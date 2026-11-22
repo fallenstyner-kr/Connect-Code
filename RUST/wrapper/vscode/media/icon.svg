@@ -1,5 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8A2.5 2.5 0 0 1 17.5 16H10l-4.5 4v-4A2.5 2.5 0 0 1 4 13.5z"/>
-  <path d="M8 8h8"/>
-  <path d="M8 11h5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="cc-grad" x1="6" y1="64" x2="122" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#36e2d8"/>
+      <stop offset="48%" stop-color="#5b9df0"/>
+      <stop offset="100%" stop-color="#a259f7"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="24" fill="#1c232d"/>
+  <path d="M 27 45 L 9 64 L 27 83" stroke="url(#cc-grad)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 27 45 L 9 64 L 27 83" stroke="#1c232d" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 101 45 L 119 64 L 101 83" stroke="url(#cc-grad)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 101 45 L 119 64 L 101 83" stroke="#1c232d" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 59 54 C 54 45, 36 45, 36 64 C 36 83, 55 83, 64 64 C 73 45, 92 45, 92 64 C 92 83, 74 83, 69 74" stroke="url(#cc-grad)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 59 54 C 54 45, 36 45, 36 64 C 36 83, 55 83, 64 64 C 73 45, 92 45, 92 64 C 92 83, 74 83, 69 74" stroke="#1c232d" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

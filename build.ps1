@@ -1,4 +1,4 @@
-# CONNECT Code — 빌드 디스패처 (desktop · vscode · vs2022)
+﻿# CONNECT Code — 빌드 디스패처 (desktop · vscode · vs2022)
 #
 # 각 타깃은 이미 자기 빌드 스크립트를 갖고 있다 (cargo workspace / wrapper/vscode/scripts/
 # build-vsix-win.mjs / vs2022/build.ps1). 이 파일은 그 셋을 한 자리에서 부르는 얇은 래퍼다 —
@@ -19,6 +19,9 @@ $dist = Join-Path $PSScriptRoot 'dist'
 function Copy-Dist([string]$pattern) {
     $found = @(Get-ChildItem $pattern -File -ErrorAction SilentlyContinue)
     if ($found.Count -eq 0) { Write-Warning "dist 복사 대상 없음: $pattern"; return }
+    if (-not (Test-Path -Path $dist -PathType Container)) {
+        New-Item -ItemType Directory -Path $dist -Force | Out-Null
+    }
     foreach ($f in $found) {
         Copy-Item $f.FullName -Destination $dist -Force
         Write-Host "dist\$($f.Name) <- $([math]::Round($f.Length / 1KB, 1)) KB"
@@ -28,21 +31,84 @@ function Copy-Dist([string]$pattern) {
 function Run-Cargo {
     Push-Location $rust
     try {
-        $flags = if ($Configuration -eq 'Release') { @('build', '-p', 'connect-desktop', '--release') } else { @('build', '-p', 'connect-desktop') }
+        $flags = if ($Configuration -eq 'Release') { @('build', '--workspace', '--release') } else { @('build', '--workspace') }
         Write-Host "cargo $($flags -join ' ')"
         & cargo @flags
         if ($LASTEXITCODE -ne 0) { throw "cargo build 실패 ($LASTEXITCODE)" }
-        Copy-Dist (Join-Path $rust "target\$Configuration\connect-desktop.exe")
+        Copy-Dist (Join-Path $rust "target\$Configuration\connect-*.exe")
+        $wvSrc = Join-Path $rust 'webview'
+        $wvDst = Join-Path $dist 'webview'
+        if (Test-Path $wvSrc) {
+            Copy-Item -Path $wvSrc -Destination $wvDst -Recurse -Force
+            Write-Host "dist\webview <- (copied)"
+        }
+        foreach ($doc in @('README.md', 'source-revision.md')) {
+            $docPath = Join-Path $rust $doc
+            if (Test-Path $docPath) {
+                Copy-Item -Path $docPath -Destination $dist -Force
+                Write-Host "dist\$doc <- (copied)"
+            }
+        }
     } finally { Pop-Location }
 }
 
 function Run-VsCode {
-    Push-Location (Join-Path $rust 'wrapper\vscode')
+    $vscRoot = Join-Path $rust 'wrapper\vscode'
+    Push-Location $vscRoot
     try {
-        Write-Host 'node scripts\build-vsix-win.mjs'
-        & node scripts\build-vsix-win.mjs
-        if ($LASTEXITCODE -ne 0) { throw "vscode 빌드 실패 ($LASTEXITCODE)" }
-        Copy-Dist (Join-Path $rust 'wrapper\vscode\vsix\connect-code-*.vsix')
+        Write-Host 'node scripts\build-vsix-win.mjs --skip-package'
+        & node scripts\build-vsix-win.mjs --skip-package
+        if ($LASTEXITCODE -ne 0) { throw "vscode 컴파일 실패 ($LASTEXITCODE)" }
+        $vsixpack = Join-Path $dist 'connect-vsixpack.exe'
+        if (-not (Test-Path $vsixpack)) {
+            $vsixpack = Join-Path $rust "target\$Configuration\connect-vsixpack.exe"
+        }
+        if (Test-Path $vsixpack) {
+            $pkg = Get-Content (Join-Path $vscRoot 'package.json') -Raw | ConvertFrom-Json
+            $ver = $pkg.version
+            $stageDir = Join-Path $PSScriptRoot 'temp\vsix-stage'
+            Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+            try {
+                foreach ($item in @('package.json','package.nls.json','package.nls.ko.json','out','assets','media','scripts')) {
+                    $srcItem = Join-Path $vscRoot $item
+                    if (Test-Path $srcItem) {
+                        Copy-Item -Path $srcItem -Destination (Join-Path $stageDir $item) -Recurse -Force
+                    }
+                }
+                foreach ($dep in @('undici','parse5')) {
+                    $depSrc = Join-Path $vscRoot "node_modules\$dep"
+                    if (Test-Path $depSrc) {
+                        $depDst = Join-Path $stageDir "node_modules\$dep"
+                        New-Item -ItemType Directory -Path (Split-Path $depDst -Parent) -Force | Out-Null
+                        Copy-Item -Path $depSrc -Destination $depDst -Recurse -Force
+                    }
+                }
+                foreach ($resRel in @('resources\icons','resources\mcp\node\context-store')) {
+                    $resSrc = Join-Path $vscRoot $resRel
+                    if (Test-Path $resSrc) {
+                        $resDst = Join-Path $stageDir $resRel
+                        New-Item -ItemType Directory -Path (Split-Path $resDst -Parent) -Force | Out-Null
+                        Copy-Item -Path $resSrc -Destination $resDst -Recurse -Force
+                    }
+                }
+                $readmeSrc = Join-Path $rust 'README.md'
+                if (Test-Path $readmeSrc) {
+                    Copy-Item -Path $readmeSrc -Destination (Join-Path $stageDir 'readme.md') -Force
+                }
+                $licenseSrc = Join-Path $vscRoot 'resources\mcp\node\context-store\LICENSE.txt'
+                if (Test-Path $licenseSrc) {
+                    Copy-Item -Path $licenseSrc -Destination (Join-Path $stageDir 'LICENSE.txt') -Force
+                }
+                $vsixOut = Join-Path $dist "connect-code-$ver.vsix"
+                & $vsixpack --stage $stageDir --out $vsixOut
+                if ($LASTEXITCODE -ne 0) { throw "vsixpack 실패 ($LASTEXITCODE)" }
+                $vf = Get-Item $vsixOut
+                Write-Host "dist\$($vf.Name) <- $([math]::Round($vf.Length / 1KB, 1)) KB"
+            } finally {
+                Remove-Item (Join-Path $PSScriptRoot 'temp') -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
     } finally { Pop-Location }
 }
 

@@ -22,11 +22,11 @@ resolver = "2"
 members = ["engine", "harness", "desktop", "tools/difftool", "wrapper/vs2022", "tools/vsixpack"]
 
 [workspace.package]
-version = "1.7.12"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
-authors = ["sh-82-lee"]
-repository = "https://example.invalid/connect-code-rust"
+authors = ["fallenstyner-kr"]
+repository = "https://github.com/fallenstyner-kr/Connect-Code"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -1,4 +1,4 @@
-﻿# Source Revision — RUST 재구현 기준
+# Source Revision — RUST 재구현 기준
 
 이 Rust 워크스페이스는 아래 원본 소스를 기준으로 재구현했다.
 
@@ -671,3 +671,36 @@ ode_modules, .connect-code, dist 등)를 제외하고 디렉터리 우선 알파
   - `cargo build --release -p connect-engine -p connect-desktop -p connect-harness`: 성공 및 `dist/` 3종 바이너리 복사 완료
   - `dist/connect-harness.exe`: **46/46 ALL PASS** (중지 후 종료 653ms, `temp/` 즉시 삭제)
   - 실제 로컬 LLM 서버(`http://127.0.0.1:8000/v1`) 실측: `dist/connect-engine.exe doctor` (`ok=True`, `HTTP 200`, `swift-1.5-iq3_xxs, qwen_3.8`) · `models` 통과
+## 2026-11-22 — Claude Code 호환 계층 (Add-on · MCP 서버 · Skill · Command)
+- **신규 모듈**: RUST/engine/src/claude_compat.rs
+  - Claude Code MCP 설정 자동 탐색 및 변환: .mcp.json, .claude/settings(.local).json, ~/.claude.json(projects[cwd].mcpServers + 최상위 mcpServers), ~/.claude/settings.json, 플러그인 .mcp.json 및 .claude-plugin/plugin.json 인라인 mcpServers (stdio/http/sse/streamable-http, env/headers 객체, disabled, ${CLAUDE_PLUGIN_ROOT}·${WORKSPACE_ROOT}·${VAR:-default} 변수 전개).
+  - Claude Code 애드온/플러그인 탐색: .claude-plugin/plugin.json, .claude/plugins/*, .connect-code/addons/*, ~/.claude/plugins/* 및 번들 skills/·commands/·.mcp.json.
+  - Claude Code 스킬/커맨드 통합: .claude/skills/, ~/.claude/skills/, 플러그인 skills/ 를 SkillIndex 에 병합; .claude/commands/, ~/.claude/commands/, 플러그인 commands/ 를 /<cmd> <args>($ARGUMENTS, $1..)로 실행 시 자동 전개.
+  - 등록 저장소(.connect-code/claude-addons.json) + /addons [list|status|register <path>|unregister <name>|inspect <name>] 배선.
+- **배선**: mcp.rs(headers HTTP 전송 + McpManager::from_settings_and_workspace/merge_configs), plugin.rs(.claude-plugin/plugin.json 탐색), 	ools.rs(uild_active_skill_index · skill_mcp_* · egister_plugin_tools), gent.rs(MCP 병합 · 커맨드 전개 · /addons), slash.rs, desktop/src/mcp_brain.rs · desktop/src/main.rs(MCP 대시보드 표시 및 연결 테스트).
+- **검증**: claude_compat 3/3 · skill_lookup 2/2 · mcp::tests · plugin::tests · slash::tests 통과, cargo check -p connect-desktop EXIT=0.
+
+## 2026-11-22 — 자율 종합 블랙박스 QA (PHASE 1~8) 결함 4건 수정
+- **BUG-001 (S1, gent.rs:386)**: /multi-edit 및 /ultrawork 가 MultiEditOrchestrator::summarize 에서 "ok": <성공 수>(정수)를 반환하는데 esult["ok"].as_bool() 만 검사해 ailed: 0 인 100% 성공 실행도 항상 status: "failed"(workflow-failed, exit 1)로 끝나던 결함 수정 (ailed == 0 && ok > 0 판정 추가).
+- **BUG-002 (S1, claude_compat.rs:363,431)**: .claude/settings.json · ~/.claude/settings.json 의 statusLine("type": "command") 등 비-MCP 최상위 객체가 평면 MCP 맵 폴백으로 오인되어 매 실행마다 잘못된 MCP 연결을 시도하던 결함 수정.
+- **BUG-003 (S2, gent.rs:386)**: /omc-agents · /hooks · /ccg · /skill 슬래시 명령이 "kind": "text" 만 반환하고 "ok" 불리언 키가 없어 정상 조회 후에도 status: "failed"(exit 1)로 표시되던 결함 수정 (kind != "error" 판정 추가).
+- **BUG-004 (S2, rgs.rs:512)**: connect-engine ui-i18n ko 실행 시 위치 인자(ko)가 host_language 에 반영되지 않아 항상 영어 번들만 반환하던 결함 수정.
+- **회귀 실측**: connect-harness.exe 46/46 ALL PASS (HARNESS_REG_EXIT=0), claude_compat 3/3 PASS, connect-desktop.exe GUI 기동·응답(RESPONDING=True, 54.1 MB, 종료 후 고아 프로세스 0).
+- **BUG-005 (S1, gent.rs:822, 2차 심층 QA)**: MCP 서버 이름에 하이픈(claude-live)·언더바(my_srv)·대문자가 포함되면 ridge_tool_name 이 	o_snake_case 로 변환하는데, 실행 시 	c.name[4..].split_once('_') 로 첫 _ 에서만 잘라 원본 lifecycle 키(claude-live)를 찾지 못하고 "mcp server not ready" 로 100% 실패하던 결함 수정 (mcp.lifecycles 의 실제 ridge_tool_name 과 대조해 매칭).
+- **BUG-006 (S1, uild.ps1:22, 2차 심층 QA)**: dist\ 폴더가 없는 상태(클린 체크아웃 등)에서 uild.ps1 실행 시 Copy-Item 이 dist\ 폴더를 만들지 않고 connect-desktop.exe 를 확장자 없는 dist 파일(7 MB)로 복사하던 결함 수정 (Test-Path -PathType Container 확인 및 디렉터리 생성 추가).
+- **BUG-007 (S2, rain.rs:222, 2차 심층 QA)**: rain_write 도구가 input["body"] 만 읽고 LLM 이 흔히 전달하는 input["content"] / input["text"] 를 무시해 본문이 빈 노트로 조용히 유실되던 결함 수정 (ody → content → 	ext 폴백 수용).
+- **2차 E2E 실측**: 실제 로컬 OpenAI 호환 HTTP/SSE 서버 + .mcp.json 실시간 Node stdio MCP 서버(claude-live) + .claude/skills + Second Brain + Office(excel_create) + Undo(신규 파일 삭제 복원) 전 항목 통과 및 	emp/ 삭제 확인(TEMP_CLEANED=True).
+
+## 2026-11-22 — 중복·별칭 설정 키 및 기능 일원화 (Engine · Desktop · Claude Code · VS Code 설정 통합)
+- **설정 정규화 단일 진입점 (config.rs::normalize_settings_value / sync_aliased_setting_keys)**:
+  - Settings::load, desktop/src/main.rs::read_config_json, desktop/src/mcp_brain.rs::read_cfg 가 모두 동일한 정규화 함수를 거치도록 통일 (기존 desktop/src/main.rs 에서 점 표기 키·connect-code-settings 봉투가 풀리지 않던 불일치 해소).
+  - 동일 기능의 별칭 키 양방향 동기화: ctiveProfile ↔ ctiveProfileId (및 프로필 
+ame/id/label), secondBrain.retrieval.mode ↔ secondBrain.retrievalMode, secondBrain.compile.extractEntities ↔ secondBrain.extractEntities, hooks.contextInjection.injectReadme ↔ hooks.contextInjection.includeReadme, untime.maxBashCallsPerRun ↔ untime.maxShellCallsPerRun, smartRouter ↔ smartRouting, erification ↔ completionVerification, contextWindow.compaction ↔ compaction, integrations.plugins ↔ plugins.
+- **MCP 설정 형식 통합 (mcp.rs::McpServerConfig)**:
+  - integrations.mcp.servers, integrations.mcp.mcpServers, mcp.servers, mcp.mcpServers, 최상위 mcpServers 를 배열([{...}])과 Claude Code 맵({"name": {...}}) 구분 없이 동일하게 파싱.
+  - env·headers 에 [["K","V"]] 튜플 배열과 {"K":"V"} 객체 모두 수용, 	ype(stdio/http/sse/streamable-http) ↔ 	ransport, disabled ↔ enabled, 	imeout/	imeoutMs ↔ equestTimeoutMs 호환.
+- **데스크톱 스킬/프로필 관리 통합 (desktop/src/main.rs)**:
+  - 데스크톱 스킬 모달(skills_view)에서 .connect-code/skills 및 skills.paths 뿐 아니라 Claude Code 호환 계층 스킬(.claude/skills, 플러그인 skills/, 등록 애드온 스킬)도 함께 조회·토글되도록 엔진과 일원화.
+  - 프로필 선택·추가·수정·삭제 시 ctiveProfile 과 ctiveProfileId, id·label·
+ame 을 함께 갱신.
+- **검증**: config::tests (신규 unified_aliased_settings_and_mcp_formats_work_identically 포함) · mcp::tests · claude_compat::tests · connect-desktop 43/43 단위 테스트 전부 통과.

@@ -179,6 +179,221 @@ pub fn expand_dotted_keys(v: &mut serde_json::Value) {
     *map = out;
 }
 
+/// 설정 JSON 정규화 — VS Code 내보내기 봉투(`type: "connect-code-settings"`), 점 표기 키(`a.b.c`),
+/// `connectCode` 래퍼를 풀고, 동일 기능을 가리키는 별칭 설정 키들을 양방향 동기화한다.
+pub fn normalize_settings_value(v: &mut serde_json::Value) {
+    if v.get("type").and_then(|t| t.as_str()) == Some("connect-code-settings") {
+        if let Some(inner) = v.get("settings").filter(|s| s.is_object()).cloned() {
+            *v = inner;
+        }
+    }
+    expand_dotted_keys(v);
+    if v.get("connectCode").and_then(|c| c.as_object()).is_some() {
+        let only_wrapper = v
+            .as_object()
+            .map(|m| m.len() == 1 && m.contains_key("connectCode"))
+            .unwrap_or(false);
+        if only_wrapper {
+            if let Some(inner) = v.get("connectCode").cloned() {
+                *v = inner;
+            }
+        } else if let Some(serde_json::Value::Object(cc)) = v.as_object_mut().and_then(|m| m.remove("connectCode")) {
+            if let Some(root) = v.as_object_mut() {
+                for (k, val) in cc {
+                    root.entry(k).or_insert(val);
+                }
+            }
+        }
+        expand_dotted_keys(v);
+    }
+    sync_aliased_setting_keys(v);
+}
+
+/// 동일한 기능/설정을 담당하는 별칭 키들을 양방향 동기화해 어느 쪽으로 작성해도 동일하게 동작하게 한다.
+pub fn sync_aliased_setting_keys(v: &mut serde_json::Value) {
+    if !v.is_object() {
+        return;
+    }
+
+    // 1. activeProfile <-> activeProfileId 및 profiles 항목의 id / label / name 정규화.
+    let active_prof = v
+        .get("activeProfile")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            v.get("activeProfileId")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(String::from);
+    if let Some(ap) = active_prof {
+        if v.get("activeProfile").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+            v["activeProfile"] = serde_json::Value::String(ap.clone());
+        }
+        if v.get("activeProfileId").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+            v["activeProfileId"] = serde_json::Value::String(ap);
+        }
+    }
+    if let Some(profiles) = v.get_mut("profiles").and_then(|p| p.as_array_mut()) {
+        for p in profiles.iter_mut() {
+            let canonical = p
+                .get("name")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| p.get("id").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()))
+                .or_else(|| p.get("label").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()))
+                .map(String::from);
+            if let Some(nm) = canonical {
+                if p.get("name").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+                    p["name"] = serde_json::Value::String(nm.clone());
+                }
+                if p.get("id").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+                    p["id"] = serde_json::Value::String(nm.clone());
+                }
+                if p.get("label").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+                    p["label"] = serde_json::Value::String(nm);
+                }
+            }
+        }
+    }
+
+    // 2. secondBrain: retrieval.mode <-> retrievalMode, compile.extractEntities <-> extractEntities.
+    if v.get("secondBrain").and_then(|s| s.as_object()).is_some() {
+        let mode = v
+            .pointer("/secondBrain/retrievalMode")
+            .and_then(|x| x.as_str())
+            .or_else(|| v.pointer("/secondBrain/retrieval/mode").and_then(|x| x.as_str()))
+            .map(String::from);
+        if let Some(m) = mode {
+            if v.pointer("/secondBrain/retrievalMode").is_none() {
+                v["secondBrain"]["retrievalMode"] = serde_json::Value::String(m.clone());
+            }
+            if v.pointer("/secondBrain/retrieval/mode").is_none() {
+                if !v["secondBrain"]["retrieval"].is_object() {
+                    v["secondBrain"]["retrieval"] = serde_json::json!({});
+                }
+                v["secondBrain"]["retrieval"]["mode"] = serde_json::Value::String(m);
+            }
+        }
+        let extract = v
+            .pointer("/secondBrain/extractEntities")
+            .and_then(|x| x.as_bool())
+            .or_else(|| v.pointer("/secondBrain/compile/extractEntities").and_then(|x| x.as_bool()));
+        if let Some(ex) = extract {
+            if v.pointer("/secondBrain/extractEntities").is_none() {
+                v["secondBrain"]["extractEntities"] = serde_json::Value::Bool(ex);
+            }
+            if v.pointer("/secondBrain/compile/extractEntities").is_none() {
+                if !v["secondBrain"]["compile"].is_object() {
+                    v["secondBrain"]["compile"] = serde_json::json!({});
+                }
+                v["secondBrain"]["compile"]["extractEntities"] = serde_json::Value::Bool(ex);
+            }
+        }
+    }
+
+    // 3. hooks.contextInjection: injectReadme <-> includeReadme.
+    let readme_inj = v
+        .pointer("/hooks/contextInjection/injectReadme")
+        .and_then(|x| x.as_bool())
+        .or_else(|| v.pointer("/hooks/contextInjection/includeReadme").and_then(|x| x.as_bool()));
+    if let Some(flag) = readme_inj {
+        if v.pointer("/hooks/contextInjection/injectReadme").is_none() {
+            v["hooks"]["contextInjection"]["injectReadme"] = serde_json::Value::Bool(flag);
+        }
+        if v.pointer("/hooks/contextInjection/includeReadme").is_none() {
+            v["hooks"]["contextInjection"]["includeReadme"] = serde_json::Value::Bool(flag);
+        }
+    }
+
+    // 4. runtime: maxBashCallsPerRun <-> maxShellCallsPerRun.
+    let shell_cap = v
+        .pointer("/runtime/maxBashCallsPerRun")
+        .and_then(|x| x.as_u64())
+        .or_else(|| v.pointer("/runtime/maxShellCallsPerRun").and_then(|x| x.as_u64()));
+    if let Some(cap) = shell_cap {
+        if v.pointer("/runtime/maxBashCallsPerRun").is_none() {
+            v["runtime"]["maxBashCallsPerRun"] = serde_json::json!(cap);
+        }
+        if v.pointer("/runtime/maxShellCallsPerRun").is_none() {
+            v["runtime"]["maxShellCallsPerRun"] = serde_json::json!(cap);
+        }
+    }
+
+    // 5. smartRouter <-> smartRouting.
+    mirror_object_pair(v, "smartRouter", "smartRouting");
+
+    // 6. verification <-> completionVerification.
+    mirror_object_pair(v, "verification", "completionVerification");
+
+    // 7. contextWindow.compaction <-> compaction.
+    if let Some(cw_comp) = v.pointer("/contextWindow/compaction").filter(|x| x.is_object()).cloned() {
+        if !v.get("compaction").map(|x| x.is_object()).unwrap_or(false) {
+            v["compaction"] = cw_comp;
+        }
+    } else if let Some(top_comp) = v.get("compaction").filter(|x| x.is_object()).cloned() {
+        if v.pointer("/contextWindow/compaction").is_none() {
+            if !v.get("contextWindow").map(|x| x.is_object()).unwrap_or(false) {
+                v["contextWindow"] = serde_json::json!({});
+            }
+            v["contextWindow"]["compaction"] = top_comp;
+        }
+    }
+
+    // 8. integrations.plugins <-> plugins.
+    if let Some(int_plug) = v.pointer("/integrations/plugins").filter(|x| x.is_object()).cloned() {
+        if !v.get("plugins").map(|x| x.is_object()).unwrap_or(false) {
+            v["plugins"] = int_plug;
+        }
+    } else if let Some(top_plug) = v.get("plugins").filter(|x| x.is_object()).cloned() {
+        if v.pointer("/integrations/plugins").is_none() {
+            if !v.get("integrations").map(|x| x.is_object()).unwrap_or(false) {
+                v["integrations"] = serde_json::json!({});
+            }
+            v["integrations"]["plugins"] = top_plug;
+        }
+    }
+
+    // 9. integrations.mcp <-> mcp & mcpServers 통합.
+    let parsed_mcp = crate::mcp::McpManager::from_settings(v);
+    let has_any_mcp_source = v.get("mcp").is_some()
+        || v.get("mcpServers").is_some()
+        || v.pointer("/integrations/mcp").is_some();
+    if has_any_mcp_source && !parsed_mcp.configs().is_empty() && v.pointer("/integrations/mcp/servers").is_none() {
+        if !v.get("integrations").map(|x| x.is_object()).unwrap_or(false) {
+            v["integrations"] = serde_json::json!({});
+        }
+        if !v["integrations"].get("mcp").map(|x| x.is_object()).unwrap_or(false) {
+            v["integrations"]["mcp"] = serde_json::json!({ "enabled": true });
+        }
+        if let Ok(arr) = serde_json::to_value(parsed_mcp.configs()) {
+            v["integrations"]["mcp"]["servers"] = arr;
+        }
+    }
+}
+
+fn mirror_object_pair(v: &mut serde_json::Value, a: &str, b: &str) {
+    let a_obj = v.get(a).filter(|x| x.is_object()).cloned();
+    let b_obj = v.get(b).filter(|x| x.is_object()).cloned();
+    match (a_obj, b_obj) {
+        (Some(ao), None) => {
+            v[b] = ao;
+        }
+        (None, Some(bo)) => {
+            v[a] = bo;
+        }
+        (Some(serde_json::Value::Object(ao)), Some(serde_json::Value::Object(bo))) => {
+            let mut merged = bo.clone();
+            for (k, val) in ao {
+                merged.insert(k, val);
+            }
+            v[a] = serde_json::Value::Object(merged.clone());
+            v[b] = serde_json::Value::Object(merged);
+        }
+        _ => {}
+    }
+}
+
 /// 설정 파일의 핵심 필드. `#[serde(default)]` 로 누락된 키는 기본값을 쓴다.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -383,7 +598,7 @@ impl Settings {
                     "backgroundTasks", "parallelAgents", "multiEdit",
                     "integrations", "verification", "profiles", "activeProfile", "activeProfileId",
                     "workspace", "recentWorkspaces",
-                    "telemetry", "otel", "mcp", "plugins", "skills", "hooks", "tools",
+                    "telemetry", "otel", "mcp", "mcpServers", "plugins", "skills", "hooks", "tools",
                     "grpc", "oauth", "calendar", "telegram", "firecrawl",
                     "memory", "cowork", "secondBrain", "vision", "interactiveControlTimeoutMs",
                     "sessions", "optional", "connectCode", "desktopUi", "promptLibrary",
@@ -395,6 +610,8 @@ impl Settings {
                         }
                     }
                 }
+                let mut json = json;
+                sync_aliased_setting_keys(&mut json);
                 s.raw = json;
                 // 활성 프로필 (`profiles` + `activeProfileId`/`activeProfile`) 에서 연결 기본값 해석.
                 // 최상위 `engine`/`baseUrl`/`model` 이 있으면 아래에서 덮어쓴다.
@@ -1565,6 +1782,81 @@ mod tests {
         // 재로딩 후에도 원문이 복원되어야 한다.
         let store2 = SecretStore::load(&dir);
         assert_eq!(store2.api_key().as_deref(), Some("sk-legacy-b64-value"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unified_aliased_settings_and_mcp_formats_work_identically() {
+        let dir = std::env::temp_dir().join(format!("connect-unified-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("settings.json");
+        let raw = serde_json::json!({
+            "type": "connect-code-settings",
+            "version": "1.7.12",
+            "settings": {
+                "activeProfileId": "p1",
+                "profiles": [
+                    { "id": "p1", "label": "Primary", "engine": "openai-compat", "baseUrl": "http://127.0.0.1:8123/v1", "model": "qwen" }
+                ],
+                "secondBrain.retrieval.mode": "vector",
+                "secondBrain.compile.extractEntities": true,
+                "hooks.contextInjection.injectReadme": true,
+                "runtime.maxShellCallsPerRun": 42,
+                "smartRouting.enabled": true,
+                "smartRouting.lightModel": "mini-1",
+                "completionVerification.commands": ["cargo check"],
+                "contextWindow.compaction.targetRatio": 0.25,
+                "plugins.enabled": true,
+                "plugins.paths": ["my-plugins"],
+                "mcpServers": {
+                    "claude-style": {
+                        "type": "sse",
+                        "url": "http://localhost:8080/mcp",
+                        "env": { "API_KEY": "dummy" },
+                        "headers": { "X-Test": "1" },
+                        "disabled": true
+                    }
+                }
+            }
+        });
+        std::fs::write(&cfg_path, raw.to_string()).unwrap();
+
+        let s = Settings::load(&Some(cfg_path)).unwrap();
+        // 1. 프로필 id/name/label 및 activeProfile/activeProfileId 양방향 동기화.
+        assert_eq!(s.raw_str("activeProfile"), Some("p1"));
+        assert_eq!(s.raw_str("activeProfileId"), Some("p1"));
+        assert_eq!(s.base_url, "http://127.0.0.1:8123/v1");
+        assert_eq!(s.raw["profiles"][0]["name"].as_str(), Some("p1"));
+
+        // 2. secondBrain retrievalMode <-> retrieval.mode, extractEntities <-> compile.extractEntities.
+        assert_eq!(s.raw_str("secondBrain.retrievalMode"), Some("vector"));
+        assert_eq!(s.raw_str("secondBrain.retrieval.mode"), Some("vector"));
+        assert!(s.raw_bool("secondBrain.extractEntities", false));
+        assert!(s.raw_bool("secondBrain.compile.extractEntities", false));
+
+        // 3. hooks.contextInjection.injectReadme <-> includeReadme.
+        assert!(s.raw_bool("hooks.contextInjection.injectReadme", false));
+        assert!(s.raw_bool("hooks.contextInjection.includeReadme", false));
+
+        // 4. runtime.maxBashCallsPerRun <-> maxShellCallsPerRun.
+        assert_eq!(s.raw_u64("runtime.maxBashCallsPerRun", 0), 42);
+        assert_eq!(s.raw_u64("runtime.maxShellCallsPerRun", 0), 42);
+
+        // 5. smartRouter <-> smartRouting, verification <-> completionVerification, compaction, plugins.
+        assert!(s.raw_bool("smartRouter.enabled", false));
+        assert_eq!(s.raw_str("smartRouter.lightModel"), Some("mini-1"));
+        assert_eq!(s.raw["verification"]["commands"][0].as_str(), Some("cargo check"));
+        assert_eq!(s.raw["compaction"]["targetRatio"].as_f64(), Some(0.25));
+        assert!(s.raw_bool("integrations.plugins.enabled", false));
+
+        // 6. Claude Code 형식 mcpServers 가 McpManager 및 integrations.mcp.servers 와 동일하게 동작.
+        let mgr = crate::mcp::McpManager::from_settings(&s.raw);
+        let srv = mgr.config("claude-style").expect("mcpServers 항목이 파싱돼야 함");
+        assert_eq!(srv.transport, "http");
+        assert!(!srv.enabled);
+        assert_eq!(srv.env, vec![("API_KEY".into(), "dummy".into())]);
+        assert_eq!(srv.headers, vec![("X-Test".into(), "1".into())]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

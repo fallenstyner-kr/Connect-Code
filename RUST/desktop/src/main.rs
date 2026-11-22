@@ -203,10 +203,17 @@ fn run_desktop(ctx: &Ctx) {
     let mut builder = EventLoopBuilder::<Cmd>::with_user_event();
     let event_loop: EventLoop<Cmd> = builder.build();
     let (init_w, init_h) = *ctx.window_size.lock().unwrap();
+    let window_icon = tao::window::Icon::from_rgba(
+        include_bytes!("../assets/icon_64x64.rgba").to_vec(),
+        64,
+        64,
+    )
+    .ok();
     let window = Arc::new(
         WindowBuilder::new()
             // 어느 폴더에서 일하는지 창 제목에 보인다 (화면 안에는 표시할 자리가 없다).
             .with_title(format!("CONNECT Code — {}", ctx.workspace))
+            .with_window_icon(window_icon)
             .with_inner_size(Size::Physical(PhysicalSize::new(init_w, init_h)))
             .with_resizable(true)
             .with_visible(true)
@@ -1301,7 +1308,7 @@ fn run_desktop(ctx: &Ctx) {
                 let _ = eval_call(
                     &proxy_w,
                     "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openMcpDashboard",
-                    &mcp_brain::mcp_view(&ctx_w.config_file),
+                    &mcp_brain::mcp_view_with_workspace(&ctx_w.config_file, Some(&ctx_w.workspace)),
                 );
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:saveMcpServer"]) {
@@ -2611,11 +2618,13 @@ fn write_abort(workspace: &str) -> std::io::Result<()> {
 
 /// 설정 파일 JSON 안전 로드 헬퍼.
 fn read_config_json(config_file: &str) -> Value {
-    std::fs::read_to_string(config_file)
+    let mut cfg = std::fs::read_to_string(config_file)
         .ok()
         .and_then(|r| serde_json::from_str::<Value>(r.trim_start_matches('\u{feff}')).ok())
         .filter(|v| v.is_object())
-        .unwrap_or_else(|| serde_json::json!({}))
+        .unwrap_or_else(|| serde_json::json!({}));
+    connect_engine::config::normalize_settings_value(&mut cfg);
+    cfg
 }
 
 /// 헤더 init 용 활성 프로필 객체 — 설정 파일의 `activeProfile` · `engine` · `baseUrl` · `model` 반영.
@@ -2899,6 +2908,7 @@ fn select_profile(config_file: &str, name: &str) -> Result<(), String> {
         .ok_or_else(|| format!("프로필을 찾을 수 없습니다: {name}"))?;
     cfg["profiles"] = Value::Array(list);
     cfg["activeProfile"] = Value::String(name.to_string());
+    cfg["activeProfileId"] = Value::String(name.to_string());
     if let Some(e) = found["engine"].as_str() {
         cfg["engine"] = Value::String(e.to_string());
     }
@@ -2929,6 +2939,8 @@ fn add_profile(config_file: &str, workspace: &str, m: &Value) -> Result<String, 
     let mut list = ensure_profile_list(&cfg);
     list.retain(|p| p["name"].as_str() != Some(name));
     list.push(serde_json::json!({
+        "id": name,
+        "label": name,
         "name": name,
         "engine": engine,
         "baseUrl": base_url,
@@ -2937,6 +2949,7 @@ fn add_profile(config_file: &str, workspace: &str, m: &Value) -> Result<String, 
     cfg["profiles"] = Value::Array(list);
     if m["applyNow"].as_bool().unwrap_or(true) {
         cfg["activeProfile"] = Value::String(name.to_string());
+        cfg["activeProfileId"] = Value::String(name.to_string());
         cfg["engine"] = Value::String(engine.to_string());
         cfg["baseUrl"] = Value::String(base_url.to_string());
         cfg["model"] = Value::String(model.to_string());
@@ -2976,6 +2989,8 @@ fn update_profile(config_file: &str, workspace: &str, m: &Value) -> Result<Strin
         return Err(format!("이미 같은 이름의 프로필이 있습니다: {new_name}"));
     }
     list[pos] = serde_json::json!({
+        "id": new_name,
+        "label": new_name,
         "name": new_name,
         "engine": engine,
         "baseUrl": base_url,
@@ -2983,12 +2998,14 @@ fn update_profile(config_file: &str, workspace: &str, m: &Value) -> Result<Strin
     });
     let prev_active = cfg["activeProfile"]
         .as_str()
+        .or_else(|| cfg["activeProfileId"].as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(orig)
         .to_string();
     let apply_now = m["applyNow"].as_bool().unwrap_or(false);
     if prev_active == orig || apply_now {
         cfg["activeProfile"] = Value::String(new_name.to_string());
+        cfg["activeProfileId"] = Value::String(new_name.to_string());
         cfg["engine"] = Value::String(engine.to_string());
         cfg["baseUrl"] = Value::String(base_url.to_string());
         cfg["model"] = Value::String(model.to_string());
@@ -3020,10 +3037,11 @@ fn delete_profile(config_file: &str, name: &str) -> Result<(), String> {
         return Err("마지막 프로필은 삭제할 수 없습니다.".to_string());
     }
     list.retain(|p| p["name"].as_str() != Some(name));
-    if cfg["activeProfile"].as_str() == Some(name) {
+    if cfg["activeProfile"].as_str() == Some(name) || cfg["activeProfileId"].as_str() == Some(name) {
         if let Some(first) = list.first() {
-            if let Some(n) = first["name"].as_str() {
+            if let Some(n) = first["name"].as_str().or_else(|| first["id"].as_str()) {
                 cfg["activeProfile"] = Value::String(n.to_string());
+                cfg["activeProfileId"] = Value::String(n.to_string());
             }
             if let Some(e) = first["engine"].as_str() {
                 cfg["engine"] = Value::String(e.to_string());
@@ -3073,6 +3091,10 @@ fn skills_view(config_file: &str, workspace: &str) -> Value {
         } else if root.is_dir() {
             collect_skills_in_dir(&root, &disabled_lower, &mut seen_paths, &mut loaded, 0);
         }
+    }
+    let claude_home = if cfg!(test) { Some(std::path::Path::new(workspace)) } else { None };
+    for rec in connect_engine::claude_compat::discover_claude_skills(std::path::Path::new(workspace), claude_home) {
+        push_skill_detail(std::path::Path::new(&rec.path), &disabled_lower, &mut seen_paths, &mut loaded);
     }
     let enabled_count = loaded.iter().filter(|s| s["enabled"] == true).count();
     let total_count = loaded.len();

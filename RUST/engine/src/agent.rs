@@ -166,7 +166,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             system_prompt.push_str(&slice);
         }
     }
-    if settings.raw_bool("hooks.contextInjection.injectReadme", false) && ctx_injected_chars < ctx_max_total {
+    let inject_readme = settings.raw_bool(
+        "hooks.contextInjection.injectReadme",
+        settings.raw_bool("hooks.contextInjection.includeReadme", false),
+    );
+    if inject_readme && ctx_injected_chars < ctx_max_total {
         let readme_path = cwd.join("README.md");
         if let Ok(readme) = std::fs::read_to_string(&readme_path) {
             let cap = ctx_max_file.min(ctx_max_total.saturating_sub(ctx_injected_chars));
@@ -304,7 +308,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut tool_call_counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     // 스마트 라우팅 — 원본 `ProviderFactory.create` 의 게이트 (`smartRouter.enabled`) 와 같다:
     // 꺼져 있으면 라우터는 모델을 정하지 않는다 (그 밖에는 본문 바이트가 동일해야 한다).
-    let smart_router_on = settings.raw["smartRouter"]["enabled"].as_bool().unwrap_or(false);
+    let smart_router_on = settings.raw["smartRouter"]["enabled"]
+        .as_bool()
+        .or_else(|| settings.raw["smartRouting"]["enabled"].as_bool())
+        .unwrap_or(false);
     let mut smart_router = build_smart_router(&settings);
     let mut run_history = crate::run_history::RunHistory::load(&cwd);
     // 원본 `DriveRecoveryLedger` — 라우터가 후보를 넘긴 수를 여기에 남긴다
@@ -312,8 +319,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut drive_ledger = crate::p17_recovery::DriveRecoveryLedger::new();
     let mut provider_attempts = 0u64;
     let mut trust = crate::trust::TrustStore::load(&cwd);
-    // MCP — 설정된 서버를 연결하고 도구를 브리지.
-    let mut mcp = McpManager::from_settings(&settings.raw);
+    // MCP — 설정된 서버 + Claude Code 호환 계층(.mcp.json · ~/.claude.json · 플러그인/등록 애드온) 연결 및 도구 브리지.
+    let mut mcp = McpManager::from_settings_and_workspace(&settings.raw, &cwd);
     let mut mcp_defs: Vec<Value> = Vec::new();
     let mcp_names: Vec<String> = mcp.configs().iter().map(|c| c.name.clone()).collect();
     for name in mcp_names {
@@ -383,7 +390,23 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
             let result = run_workflow_with_settings(workflow, &objective, &cwd, &verifier, &provider, &mut undo, &settings).await;
             // plan(진행) 이벤트 중복 제거 — 같은 상태(지문)는 한 번만.
-            let ok = result["ok"].as_bool().unwrap_or(false);
+            // - 일반 워크플로: `ok: true/false` (boolean)
+            // - multi-edit / ultrawork: `ok: <성공 수>`, `failed: <실패 수>` (numeric)
+            // - OMC 카탈로그(/omc-agents · /hooks · /ccg · /skill): `kind: "text"` (성공) / `kind: "error"` (실패)
+            let ok = result["ok"]
+                .as_bool()
+                .or_else(|| {
+                    if result["ok"].is_u64() && result["failed"].is_u64() {
+                        Some(
+                            result["failed"].as_u64().unwrap_or(1) == 0
+                                && result["ok"].as_u64().unwrap_or(0) > 0,
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| result["kind"].as_str().map(|k| k != "error"))
+                .unwrap_or(false);
             let status = if ok { "completed" } else { "failed" };
             // BUG-007: 슬래시 워크플로가 실패했는데 최종 summary 가 success: true 로 나가지 않게 한다.
             if !ok {
@@ -413,6 +436,20 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }));
             continue;
         }
+
+        // Claude Code 커스텀 슬래시 커맨드(.claude/commands/*.md · 플러그인 commands/*.md) 전개.
+        let prompt = if let Some((cmd, expanded)) =
+            crate::claude_compat::expand_claude_command(&prompt, &cwd, None)
+        {
+            journal.record(
+                crate::journal::RULE,
+                &format!("claude-command /{} ({})", cmd.name, cmd.source),
+                iterations,
+            );
+            expanded
+        } else {
+            prompt
+        };
 
         // G-08 (p9) — 회상 (원본 `TurnRecall.buildTurnRecall`): 압축이 있었던 세션의
         // 새 실제 사용자 턴에서만. 게이트 `contextStore.recall.onTurn` (기본 꺼짐).
@@ -790,13 +827,33 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         json!({ "limitExceeded": true, "limit": tool_cap }),
                     )
                 } else if tc.name.starts_with("mcp_") {
-                    let server = tc.name[4..].split_once('_').map(|(s, _)| s).unwrap_or("");
-                    match mcp.lifecycles.get(server) {
+                    // 서버 이름에 하이픈(`claude-live`)·언더바(`my_srv`)·대문자가 포함되면
+                    // `bridge_tool_name` 이 `to_snake_case` 로 변환하므로 첫 `_` 분할 대신
+                    // 등록된 lifecycle 및 도구 목록과 정확히 대조해 서버를 찾는다.
+                    let matched_lc = mcp
+                        .lifecycles
+                        .values()
+                        .find(|lc| {
+                            lc.tools.iter().any(|t| {
+                                let tn = t["name"].as_str().unwrap_or("");
+                                crate::mcp::bridge_tool_name(&lc.name, tn) == tc.name
+                            })
+                        })
+                        .or_else(|| {
+                            mcp.lifecycles.values().find(|lc| {
+                                let prefix = format!("mcp_{}_", crate::tools::to_snake_case(&lc.name));
+                                tc.name.starts_with(&prefix)
+                            })
+                        });
+                    match matched_lc {
                         Some(lc) => crate::mcp::execute_bridge_tool(&tc.name, &input, lc, &mut trace, iterations),
-                        None => tools::ToolOutcome::err(
-                            format!("mcp server not ready: {server}"),
-                            json!({}),
-                        ),
+                        None => {
+                            let server = tc.name[4..].split_once('_').map(|(s, _)| s).unwrap_or("");
+                            tools::ToolOutcome::err(
+                                format!("mcp server not ready: {server}"),
+                                json!({}),
+                            )
+                        }
                     }
                 } else {
                     executor.execute(&tc.name, &input, &cwd, settings.permission_mode)
@@ -1107,7 +1164,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
 /// C-2: 설정 `smartRouter` 섹션으로 실제 모델 후보군을 구성한다.
 fn build_smart_router(settings: &Settings) -> crate::smart_routing::SmartRouter {
-    let sr = &settings.raw["smartRouter"];
+    let sr = if settings.raw["smartRouter"].is_object() {
+        &settings.raw["smartRouter"]
+    } else {
+        &settings.raw["smartRouting"]
+    };
     let light = sr["lightModel"]
         .as_str()
         .or_else(|| sr["smallModel"].as_str())
@@ -1868,6 +1929,8 @@ fn journal_workspace(journal: &crate::journal::EventJournal) -> std::path::PathB
 fn otlp_endpoint(settings: &Value) -> String {
     settings
         .pointer("/optional/otel/endpoint")
+        .or_else(|| settings.pointer("/otel/endpoint"))
+        .or_else(|| settings.pointer("/telemetry/endpoint"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string()
@@ -2130,44 +2193,9 @@ fn slash_storage_report(cwd: &Path, sub: &str) -> Value {
     })
 }
 
-/// 원본 `src/ui/slashCommands/addonsCommand.ts` (`/addons [list|status]`).
+/// 원본 `src/ui/slashCommands/addonsCommand.ts` + Claude Code 호환 계층 (`/addons [list|status|register|unregister|inspect]`).
 fn slash_addons_report(cwd: &Path, sub: &str) -> Value {
-    let sub = if sub.is_empty() { "list" } else { sub.split_whitespace().next().unwrap_or("list") };
-    if !matches!(sub, "list" | "status" | "inspect") {
-        return json!({
-            "ok": false,
-            "kind": "error",
-            "message": format!("Unknown /addons subcommand \"{sub}\". Use: list | status | inspect <id>."),
-        });
-    }
-    let mut items: Vec<String> = Vec::new();
-    for (label, rel) in [
-        ("addon", ".connect-code/addons"),
-        ("plugin", ".connect-code/plugins"),
-        ("claude-cmd", ".claude/commands"),
-        ("skill", ".connect-code/skills"),
-    ] {
-        let dir = cwd.join(rel);
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                items.push(format!("{label}:{name}"));
-            }
-        }
-    }
-    items.sort();
-    let text = if items.is_empty() {
-        "No addons installed in this workspace (.connect-code/addons, .claude/commands, .connect-code/skills).".to_string()
-    } else {
-        format!("Installed addons/skills ({}):\n- {}", items.len(), items.join("\n- "))
-    };
-    json!({
-        "ok": true,
-        "kind": "text",
-        "count": items.len(),
-        "items": items,
-        "text": text,
-    })
+    crate::claude_compat::slash_addons(cwd, sub)
 }
 
 #[cfg(test)]

@@ -80,6 +80,10 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <IncludeInVSIX>true</IncludeInVSIX>
     </Content>
+    <Content Include="Assets\icon.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <IncludeInVSIX>true</IncludeInVSIX>
+    </Content>
     <VSCTCompile Include="ConnectCodePackage.vsct">
       <ResourceName>Menus.ctmenu</ResourceName>
     </VSCTCompile>
@@ -143,8 +147,9 @@
     `out/test` 0개) — 두 확장이 같은 기준으로 담게 둔다.
   -->
   <PropertyGroup>
-    <!-- 저장소 루트. 이 파일은 <root>\vs2022\ConnectCode.Vs2022\ 에 있다. -->
+    <!-- 저장소 루트. 이 파일은 <root>\vs2022\ConnectCode.Vs2022\ 또는 wrapper\vs2022\ConnectCode.Vs2022\ 에 있다. -->
     <ConnectRepoRoot>$(MSBuildProjectDirectory)\..\..\</ConnectRepoRoot>
+    <ConnectRepoRoot Condition="!Exists('$(ConnectRepoRoot)out\cli.js') And Exists('$(MSBuildProjectDirectory)\..\..\vscode\out\cli.js')">$(MSBuildProjectDirectory)\..\..\vscode\</ConnectRepoRoot>
     <ConnectEngineOut>$(ConnectRepoRoot)out\</ConnectEngineOut>
   </PropertyGroup>
 

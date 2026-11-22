@@ -447,10 +447,19 @@ impl Drop for McpStdioTransport {
 pub struct McpHttpTransport {
     client: reqwest::blocking::Client,
     url: String,
+    headers: Vec<(String, String)>,
 }
 
 impl McpHttpTransport {
     pub fn new(url: &str, timeout: Duration) -> Result<Self, McpError> {
+        Self::new_with_headers(url, timeout, &[])
+    }
+
+    pub fn new_with_headers(
+        url: &str,
+        timeout: Duration,
+        headers: &[(String, String)],
+    ) -> Result<Self, McpError> {
         // SSRF 방지 — http/https + localhost/127.0.0.1/::1 만.
         let parsed = url
             .parse::<reqwest::Url>()
@@ -470,16 +479,20 @@ impl McpHttpTransport {
         Ok(McpHttpTransport {
             client,
             url: url.to_string(),
+            headers: headers.to_vec(),
         })
     }
 }
 
 impl Transport for McpHttpTransport {
     fn send(&self, msg: &Value, _timeout: Duration) -> Result<Value, McpError> {
-        let resp = self
-            .client
-            .post(&self.url)
-            .json(msg)
+        let mut req = self.client.post(&self.url).json(msg);
+        for (k, v) in &self.headers {
+            if !k.trim().is_empty() {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+        let resp = req
             .send()
             .map_err(|e| McpError::Transport(e.to_string()))?;
         let status = resp.status();
@@ -556,7 +569,11 @@ impl McpLifecycle {
                 cwd,
                 &cfg.env,
             )?),
-            "http" => Box::new(McpHttpTransport::new(&cfg.url, DEFAULT_TIMEOUT)?),
+            "http" => Box::new(McpHttpTransport::new_with_headers(
+                &cfg.url,
+                DEFAULT_TIMEOUT,
+                &cfg.headers,
+            )?),
             other => return Err(McpError::Protocol(format!("unknown transport: {other}"))),
         };
         let client = McpClient::new(transport, DEFAULT_TIMEOUT);
@@ -611,6 +628,55 @@ fn default_true() -> bool {
     true
 }
 
+/// `env` · `headers` 역직렬화 — `[["K","V"]]` 배열과 `{"K":"V"}` 객체(Claude Code / VS Code 형식) 모두 수용.
+fn deserialize_kv_map_or_pairs<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let val = Value::deserialize(deserializer)?;
+    Ok(parse_kv_value(&val))
+}
+
+pub fn parse_kv_value(val: &Value) -> Vec<(String, String)> {
+    match val {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                let pair = item.as_array()?;
+                if pair.len() >= 2 {
+                    Some((
+                        pair[0].as_str()?.to_string(),
+                        pair[1]
+                            .as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| pair[1].to_string()),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            keys.into_iter()
+                .filter_map(|k| {
+                    let v = map.get(k)?;
+                    let s = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        _ => return None,
+                    };
+                    Some((k.clone(), s))
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct McpServerConfig {
@@ -618,19 +684,22 @@ pub struct McpServerConfig {
     pub name: String,
     #[serde(default)]
     pub label: Option<String>,
-    /// `stdio` · `http`.
+    /// `stdio` · `http` (`type` 별칭 및 `sse`/`streamable-http` 호환).
+    #[serde(alias = "type")]
     pub transport: String,
     #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_kv_map_or_pairs")]
     pub env: Vec<(String, String)>,
+    #[serde(default, deserialize_with = "deserialize_kv_map_or_pairs")]
+    pub headers: Vec<(String, String)>,
     #[serde(default)]
     pub url: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, alias = "timeoutMs", alias = "timeout")]
     pub request_timeout_ms: Option<u64>,
     /// 원본 schema 의 관리형 메타데이터 — 사용자 정의 서버는 이 필드들을 갖지 않는다.
     /// preflight 전체(digest 고정·금지 런처·작업공간 신뢰)가 이 판정 뒤에 있다: 가장
@@ -671,6 +740,7 @@ impl Default for McpServerConfig {
             command: String::new(),
             args: Vec::new(),
             env: Vec::new(),
+            headers: Vec::new(),
             url: String::new(),
             enabled: true,
             request_timeout_ms: None,
@@ -714,11 +784,83 @@ pub struct McpManager {
     preflight: HashMap<String, McpPreflightResult>,
 }
 
+impl McpServerConfig {
+    /// CONNECT Code 배열 항목과 Claude Code 맵 항목(`{"type":"sse","disabled":true,"env":{...}}`)을
+    /// 동일한 `McpServerConfig` 로 정규화한다.
+    pub fn from_flexible_value(
+        v: &Value,
+        fallback_name: Option<&str>,
+        default_timeout: Option<u64>,
+    ) -> Option<Self> {
+        let mut cfg: McpServerConfig = serde_json::from_value(v.clone()).ok()?;
+        if cfg.name.trim().is_empty() {
+            if let Some(fb) = fallback_name {
+                cfg.name = fb.trim().to_string();
+            }
+        }
+        // `disabled: true` 가 명시되어 있고 `enabled` 가 명시되지 않았으면 비활성화.
+        if v.get("disabled").and_then(|d| d.as_bool()) == Some(true) && v.get("enabled").is_none() {
+            cfg.enabled = false;
+        }
+        // `transport`/`type` 정규화: `sse` · `streamable-http` → `http`; 비어 있으면 `url`/`command` 로 추론.
+        let has_explicit_transport = v.get("transport").is_some() || v.get("type").is_some();
+        let norm_t = cfg.transport.trim().to_lowercase();
+        cfg.transport = match norm_t.as_str() {
+            "stdio" => {
+                if !has_explicit_transport && !cfg.url.trim().is_empty() && cfg.command.trim().is_empty() {
+                    "http".to_string()
+                } else {
+                    "stdio".to_string()
+                }
+            }
+            "http" | "sse" | "streamable-http" | "streamablehttp" => "http".to_string(),
+            "" => {
+                if !cfg.url.trim().is_empty() && cfg.command.trim().is_empty() {
+                    "http".to_string()
+                } else {
+                    "stdio".to_string()
+                }
+            }
+            other => other.to_string(),
+        };
+        if cfg.request_timeout_ms.is_none() {
+            cfg.request_timeout_ms = default_timeout;
+        }
+        Some(cfg)
+    }
+
+    /// 배열(`[{...}]`) 또는 맵(`{"name": {...}}`) 형태의 MCP 서버 정의를 파싱한다.
+    pub fn parse_list_or_map(v: &Value, default_timeout: Option<u64>) -> Vec<Self> {
+        match v {
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|item| Self::from_flexible_value(item, None, default_timeout))
+                .collect(),
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                keys.into_iter()
+                    .filter_map(|k| {
+                        let item = map.get(k)?;
+                        if !item.is_object() {
+                            return None;
+                        }
+                        Self::from_flexible_value(item, Some(k), default_timeout)
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl McpManager {
-    /// 설정 JSON(`integrations.mcp.enabled` · `servers` · `defaultRequestTimeoutMs`)에서 만든다.
+    /// 설정 JSON(`integrations.mcp.*` · `mcp.*` · `mcpServers`)에서 만든다.
+    /// 배열 형식과 Claude Code 객체 맵 형식을 모두 동일하게 수용한다.
     pub fn from_settings(settings: &Value) -> Self {
         let mcp_enabled = settings["integrations"]["mcp"]["enabled"]
             .as_bool()
+            .or_else(|| settings["mcp"]["enabled"].as_bool())
             .unwrap_or(true);
         if !mcp_enabled {
             return McpManager {
@@ -727,21 +869,25 @@ impl McpManager {
                 preflight: HashMap::new(),
             };
         }
-        let default_timeout = settings["integrations"]["mcp"]["defaultRequestTimeoutMs"].as_u64();
-        let configs: Vec<McpServerConfig> = settings["integrations"]["mcp"]["servers"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| serde_json::from_value::<McpServerConfig>(v.clone()).ok())
-                    .map(|mut c| {
-                        if c.request_timeout_ms.is_none() {
-                            c.request_timeout_ms = default_timeout;
-                        }
-                        c
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let default_timeout = settings["integrations"]["mcp"]["defaultRequestTimeoutMs"]
+            .as_u64()
+            .or_else(|| settings["mcp"]["defaultRequestTimeoutMs"].as_u64());
+        let mut configs: Vec<McpServerConfig> = Vec::new();
+        for candidate in [
+            &settings["integrations"]["mcp"]["servers"],
+            &settings["integrations"]["mcp"]["mcpServers"],
+            &settings["mcp"]["servers"],
+            &settings["mcp"]["mcpServers"],
+            &settings["mcpServers"],
+        ] {
+            for cfg in McpServerConfig::parse_list_or_map(candidate, default_timeout) {
+                if !cfg.name.is_empty()
+                    && !configs.iter().any(|c| c.name.eq_ignore_ascii_case(&cfg.name))
+                {
+                    configs.push(cfg);
+                }
+            }
+        }
         let mut mgr = McpManager {
             configs,
             lifecycles: HashMap::new(),
@@ -749,6 +895,48 @@ impl McpManager {
         };
         mgr.refresh_states();
         mgr
+    }
+
+    /// 설정 JSON + Claude Code 호환 계층(`.mcp.json`, `.claude/settings*.json`,
+    /// `~/.claude.json`, 플러그인/등록 애드온)을 합쳐 `McpManager` 를 생성한다.
+    /// 동일 이름 서버는 CONNECT Code 설정이 우선한다.
+    pub fn from_settings_and_workspace(settings: &Value, cwd: &Path) -> Self {
+        let mcp_enabled = settings["integrations"]["mcp"]["enabled"]
+            .as_bool()
+            .unwrap_or(true);
+        let mut mgr = Self::from_settings(settings);
+        if !mcp_enabled {
+            return mgr;
+        }
+        let default_timeout = settings["integrations"]["mcp"]["defaultRequestTimeoutMs"].as_u64();
+        let claude_entries = crate::claude_compat::discover_claude_mcp_servers(cwd, None);
+        let extra: Vec<McpServerConfig> = claude_entries
+            .into_iter()
+            .map(|mut e| {
+                if e.config.request_timeout_ms.is_none() {
+                    e.config.request_timeout_ms = default_timeout;
+                }
+                e.config
+            })
+            .collect();
+        mgr.merge_configs(extra);
+        mgr
+    }
+
+    /// 추가 MCP 서버 설정을 병합한다(이름이 이미 존재하면 기존 설정 우선). 추가된 수 반환.
+    pub fn merge_configs(&mut self, extra: Vec<McpServerConfig>) -> usize {
+        let mut added = 0;
+        for cfg in extra {
+            if self.configs.iter().any(|c| c.name.eq_ignore_ascii_case(&cfg.name)) {
+                continue;
+            }
+            self.configs.push(cfg);
+            added += 1;
+        }
+        if added > 0 {
+            self.refresh_states();
+        }
+        added
     }
 
     /// 서버별 상태 계산 — disabled/invalid/configured.
@@ -1651,6 +1839,7 @@ fn launch_config(cfg: &McpServerConfig, l: &McpSidecarLaunch) -> McpServerConfig
         // 원본 `[...args, ...(server.args ?? [])]` — 해석 런처 뒤로 설정 args 를 붙인다.
         args: [l.args.clone(), cfg.args.clone()].concat(),
         env: l.env.clone(),
+        headers: cfg.headers.clone(),
         url: cfg.url.clone(),
         enabled: cfg.enabled,
         request_timeout_ms: cfg.request_timeout_ms,

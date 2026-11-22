@@ -191,7 +191,7 @@ pub const KNOWN_PERMISSIONS: [&str; 8] = [
 /// 외부 프로세스를 실행하는 도구가 낮은 권한으로 위장하는 것을 막는다.
 pub const ADAPTER_MIN_PERMISSION: &str = "execute";
 
-/// 매니페스트 파일 찾기 — 원본 `findPluginManifest`. `plugin.json` 우선.
+/// 매니페스트 파일 찾기 — 원본 `findPluginManifest`. `plugin.json` 우선, 없으면 `.codex-plugin` · `.claude-plugin`.
 pub fn find_plugin_manifest(plugin_path: &std::path::Path) -> Option<std::path::PathBuf> {
     let direct = plugin_path.join("plugin.json");
     if direct.exists() {
@@ -200,6 +200,10 @@ pub fn find_plugin_manifest(plugin_path: &std::path::Path) -> Option<std::path::
     let codex = plugin_path.join(".codex-plugin").join("plugin.json");
     if codex.exists() {
         return Some(codex);
+    }
+    let claude = plugin_path.join(".claude-plugin").join("plugin.json");
+    if claude.exists() {
+        return Some(claude);
     }
     None
 }

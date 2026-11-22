@@ -35,10 +35,11 @@ impl CompletionVerifier {
         }
     }
 
-    /// 설정 JSON(`verification.commands`)에서 만든다.
+    /// 설정 JSON(`verification.commands` 또는 `completionVerification.commands`)에서 만든다.
     pub fn from_settings(settings: &Value) -> Self {
         let cmds: Vec<String> = settings["verification"]["commands"]
             .as_array()
+            .or_else(|| settings["completionVerification"]["commands"].as_array())
             .map(|a| {
                 a.iter()
                     .filter_map(|v| v.as_str().map(|s| s.to_string()))

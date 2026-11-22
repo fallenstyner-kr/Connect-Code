@@ -28,11 +28,12 @@ RUST/
 | `agent.rs` | 에이전트 루프, 도구 호출, 권한 요청, **`SmartRouter` 설정 기반 모델 라우팅**, `ContextInjectionHook`(glob/grep 포함), **실시간 TTFT·`tok/s` 계측 + `RunHistory` 기록**, **`--daemon` 상주 루프**(control.inbox 대기·핫 리로드·shutdown 종료) — 권한 분류는 실행기 레지스트리 조회(`ToolExecutor::registry()`) |
 | `tools.rs` | 도구 레지스트리 (MCP·플러그인 동적 등록은 여기에만 오른다 → `registry()` accessor), 51종 도구 핸들러 — `decode_file_bytes`(UTF-16LE/BE·UTF-8 BOM 디코딩), 셸 출력 디코딩(`powershell_script`: Windows PowerShell UTF-8 출력 머리말 · `decode_console_bytes`: UTF-8 아니면 OEM 코드페이지 대체 · `read_console_lines`: 디코딩 실패 줄에서 멈추지 않는 줄 읽기 — `run_bash_streamed` 와 데스크톱 터미널이 공유), `apply_agent_merge`(p4), `skill_lookup`(p2), `skill_mcp_list/start/stop`(p5) |
 | `provider.rs` | LLM 프로바이더, OpenAI/Anthropic 어댑터 (`GET /models` 인증 헤더·다중 응답 형식 파싱, `set_model`, **멀티모달 Vision API `expand_vision_messages`** — `p12_auth::should_send_images` 기반 OpenAI `image_url`/Anthropic base64 `image` 블록 변환) |
-| `config.rs` | 설정 로드/검증 (`SecretStore` `.connect-code/secrets.json` **프로필별 독립 API 키 `apiKey:<profile>` + 공용 폴백**, **Windows DPAPI 암호화(`dpapi:`) 및 레거시 Base64 자동 마이그레이션**, `--cwd`·`workspace`·`config_dir`·`current_dir` 다단계 탐색) |
+| `config.rs` | 설정 로드/검증 (`SecretStore` `.connect-code/secrets.json` **프로필별 독립 API 키 `apiKey:<profile>` + 공용 폴백**, **Windows DPAPI 암호화(`dpapi:`) 및 레거시 Base64 자동 마이그레이션**, `--cwd`·`workspace`·`config_dir`·`current_dir` 다단계 탐색, **`normalize_settings_value` / `sync_aliased_setting_keys` 로 VS Code 봉투·점 표기 키·동일 기능 별칭 설정 키 양방향 통합**) |
 | `webview.rs` | 웹뷰 렌더러, 이벤트 → 메시지 번역 (`usage` 에 `ttftMs`/`elapsedMs`/`tokensPerSec`/`model` 전파) — tty 모드에서 답 stdout / 진행 stderr 분리 |
 | `control.rs` | 조종 파일 처리, inbox 폴링 |
 | `i18n.rs` | 국제화 (ko-KR, en-US) — 정규식 키 1종 (`Unknown command: …`) 분기로 보유 (원본 runtimeMessages.ts:565) |
-| `mcp.rs` | MCP 프로토콜, stdio/HTTP 전송 |
+| `mcp.rs` | MCP 프로토콜, stdio/HTTP 전송 (`headers` 지원, `McpManager::from_settings_and_workspace`/`merge_configs` 로 Claude Code 호환 MCP 서버 병합) |
+| `claude_compat.rs` | **Claude Code 호환 계층** — `.mcp.json` · `.claude/settings*.json` · `~/.claude.json` · `.claude-plugin/plugin.json` · `.claude/skills/` · `.claude/commands/` · `~/.claude/` 자동 탐색, `${CLAUDE_PLUGIN_ROOT}`/`${VAR:-default}` 변수 전개, `.connect-code/claude-addons.json` 등록 저장소, `/addons` (`list|status|register|unregister|inspect`) 및 `/<cmd>` 커맨드 `$ARGUMENTS` 전개 |
 | `compact.rs` | 컨텍스트 압축, 토큰 보정, **`preflight_gate` = 송신 전 컨텍스트 게이트 단일 진입점** (p9 판정 + p11 창 학습 + p17 아는 창 + p18 안전 경계 + 품질 게이트) |
 | `journal.rs` | 이벤트 저널, 세션 리듀서 |
 | `gate.rs` | 도구 출력 게이트, 원본 보관 |
@@ -75,6 +76,7 @@ RUST/
 | `mcp_brain.rs` | MCP 서버 설정 CRUD 및 `McpManager::connect` 실연결·도구 조회 테스트, Second Brain 볼트 Markdown+Vault 개념 노트 탐색/검색/읽기/편집/생성, `LOG/run-history.jsonl` 실행 이력·성능(`tok/s`) 집계, Win32 `FlashWindowEx` 백그라운드 작업표시줄 알림 |
 | `overlay.js` | Desktop 기본 덧씌움 — 버튼·드롭다운 크기 보정, 배경 명도 기반 사고 모드 고대비 동기화(`syncThemeContrastColors`), 좌측 작업 폴더 & 파일 탐색기 사이드바(Git 배지·드래그&드롭), 설정/가져오기/프로필(키 저장 배지·연결 검사)/스킬 모달 및 `window.__connectDesktopInternal` 공유 브리지 |
 | `overlay_enhancements.js` | Desktop 고도화 UI 모듈 — `/` 슬래시·`@` 파일 플로팅 자동완성, 세션 모달 검색·고정·삭제 확장, 툴바 실시간 연결 상태 칩·테마 전환(`dark`/`light`/`system`)·Undo/Redo/Diff·터미널·MCP·활동 이력·신뢰 규칙·커맨드 팔레트(`Ctrl+K`/`Ctrl+P`), 탐색기 CRUD·내용 검색 탭, **다중 탭 모달리스 코드 편집기**(줄 번호·커서 좌표·구문 강조·`Ctrl+F` 찾기/바꾸기·최소/최대화·외부 변경 배너), 시각적 Diff 뷰어, 하단 내장 터미널 드로어(실패 시 AI 오류 수정 요청), 프롬프트 라이브러리 칩 바, MCP 대시보드, Second Brain 분할 노트 브라우저, 실시간 `⚡ tok/s · TTFT` 배지 및 활동 이력 대시보드, `window.__onMessage` 감싸기(중지 버튼 뒤 다음 `streamStart` 까지 늦게 온 실행 메시지 폐기) |
+| `../build.rs` · `../assets/` | Windows PE 실행 파일 아이콘(`icon.ico` + `app.rc` → `rc.exe`) 및 창 타이틀바/작업표시줄 아이콘(`icon_64x64.rgba` · `icon.png`) |
 
 ### tools/vsixpack/ — connect-vsixpack (D-5)
 

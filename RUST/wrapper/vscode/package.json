@@ -1,9 +1,14 @@
 {
   "name": "connect-code",
   "displayName": "CONNECT Code",
-  "publisher": "sh-82-lee",
-  "version": "1.8.5",
-  "coworkVersion": "0.6.2",
+  "publisher": "fallenstyner-kr",
+  "homepage": "https://github.com/fallenstyner-kr/Connect-Code",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fallenstyner-kr/Connect-Code.git"
+  },
+  "version": "1.0.0",
+  "coworkVersion": "1.0.0",
   "description": "%connectCode.description%",
   "license": "MIT",
   "icon": "assets/icon.png",

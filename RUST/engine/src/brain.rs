@@ -219,7 +219,11 @@ pub fn run_tool(
                 .as_array()
                 .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
                 .unwrap_or_else(Vec::new);
-            let body = input["body"].as_str().unwrap_or("");
+            let body = input["body"]
+                .as_str()
+                .or_else(|| input["content"].as_str())
+                .or_else(|| input["text"].as_str())
+                .unwrap_or("");
             let id = vault.write(title, &tags, body);
             // 저장 → 컴파일 파이프라인 (원본 규약: 저장된 노트는 배치로 컴파일된다 —
             // 여기선 저장 시점에 그 배치 진입점을 탄다. 게이트 꺼져 있으면 아무것도 안 한다).
@@ -253,6 +257,7 @@ pub fn run_tool(
             let mode = input["retrievalMode"]
                 .as_str()
                 .or_else(|| brain.get("retrievalMode").and_then(|v| v.as_str()))
+                .or_else(|| brain.pointer("/retrieval/mode").and_then(|v| v.as_str()))
                 .unwrap_or("hybrid");
             let graph = vault.graph();
             let hits_json: Vec<Value> = match mode {

@@ -942,20 +942,34 @@ impl ToolExecutor {
             .pointer("/integrations/plugins")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
-        // 원본 기본값: enabled=false · paths=[]. 꺼져 있으면 아무것도 등록하지 않는다.
-        if !plugins.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let plugins_enabled = plugins.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut paths: Vec<std::path::PathBuf> = if plugins_enabled {
+            plugins
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|p| p.as_str())
+                        .map(|p| crate::tools::resolve(workspace_root, p))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // Claude Code 호환 계층에서 탐색된 애드온 중 tools 선언이 있는 경로도 합류한다
+        // (integrations.plugins.enabled 가 켜져 있거나 명시적으로 등록된 애드온).
+        for addon in crate::claude_compat::discover_claude_addons(workspace_root, None) {
+            if addon.has_plugin_tools && (plugins_enabled || addon.source == "registered") {
+                let pb = std::path::PathBuf::from(&addon.root_dir);
+                if !paths.contains(&pb) {
+                    paths.push(pb);
+                }
+            }
+        }
+        if paths.is_empty() {
             return 0;
         }
-        let paths: Vec<std::path::PathBuf> = plugins
-            .get("paths")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|p| p.as_str())
-                    .map(|p| crate::tools::resolve(workspace_root, p))
-                    .collect()
-            })
-            .unwrap_or_default();
         let result = crate::plugin::PluginLoader::new().load(&paths);
         let tools = crate::plugin::create_plugin_tools(&result);
         let mut registered = 0;
@@ -1702,10 +1716,8 @@ pub fn execute(
                 .as_str()
                 .or_else(|| input["skillName"].as_str())
                 .unwrap_or("");
-            // 인덱스를 다시 조립해서 매니저에 반영 (원본: 매니저는 인덱스를 본다).
-            let mut index = crate::p11_runtime::SkillIndex::new();
-            load_skills_directory(&mut index, cwd);
-            index.add_promoted_generated(cwd);
+            // 인덱스를 다시 조립해서 매니저에 반영 (원본: 매니저는 인덱스를 본다 — Claude Code 스킬 포함).
+            let index = build_active_skill_index(cwd, settings);
             let mgr = crate::p15_mcp_skill::shared_manager();
             let mut mgr = mgr.lock().unwrap_or_else(|e| e.into_inner());
             // 원본: 매니저는 인덱스를 "본다" — lifecycles 는 생명주기 동안 살아있다.
@@ -1871,6 +1883,10 @@ pub fn build_active_skill_index(
         }
     }
     index.add_promoted_generated(cwd);
+    // Claude Code 호환 계층 — .claude/skills, ~/.claude/skills, 플러그인 skills/ 및 등록 스킬 병합.
+    for rec in crate::claude_compat::discover_claude_skills(cwd, None) {
+        index.add(rec);
+    }
     if let Some(s) = settings {
         if let Some(disabled) = s
             .raw

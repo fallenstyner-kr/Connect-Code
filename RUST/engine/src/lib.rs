@@ -10,6 +10,7 @@ pub mod ast_grep;
 pub mod background;
 pub mod brain;
 pub mod brain_vec;
+pub mod claude_compat;
 pub mod compact;
 pub mod compact_quality;
 pub mod config;

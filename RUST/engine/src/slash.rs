@@ -107,7 +107,7 @@ impl SlashCommandRegistry {
                 },
                 SlashCommand {
                     name: "/addons",
-                    description: "Inspect Claude Code compatible addons, skills and commands: /addons [list|status].",
+                    description: "Claude Code compatible addons, MCP servers, skills and commands: /addons [list|status|register <path>|unregister <name>|inspect <name>].",
                     workflow: "addons",
                 },
             ],

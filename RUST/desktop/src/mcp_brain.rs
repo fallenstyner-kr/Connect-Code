@@ -10,25 +10,35 @@ fn read_cfg(config_file: &str) -> Value {
         .and_then(|r| serde_json::from_str::<Value>(r.trim_start_matches('\u{feff}')).ok())
         .filter(|v| v.is_object())
         .unwrap_or_else(|| json!({}));
-    connect_engine::config::expand_dotted_keys(&mut cfg);
+    connect_engine::config::normalize_settings_value(&mut cfg);
     cfg
 }
 
 // ── C-1: MCP 서버 대시보드 ───────────────────────────────────────────────────
 
 pub fn mcp_view(config_file: &str) -> Value {
+    mcp_view_with_workspace(config_file, None)
+}
+
+pub fn mcp_view_with_workspace(config_file: &str, workspace: Option<&str>) -> Value {
     let cfg = read_cfg(config_file);
     let enabled = cfg["integrations"]["mcp"]["enabled"].as_bool().unwrap_or(true);
     let default_timeout = cfg["integrations"]["mcp"]["defaultRequestTimeoutMs"]
         .as_u64()
         .unwrap_or(30_000);
-    let mgr = connect_engine::mcp::McpManager::from_settings(&cfg);
+    let mgr = match workspace {
+        Some(ws) if !ws.trim().is_empty() => {
+            connect_engine::mcp::McpManager::from_settings_and_workspace(&cfg, Path::new(ws))
+        }
+        _ => connect_engine::mcp::McpManager::from_settings(&cfg),
+    };
     let raw_servers = cfg["integrations"]["mcp"]["servers"]
         .as_array()
         .cloned()
         .unwrap_or_default();
 
-    let servers: Vec<Value> = raw_servers
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut servers: Vec<Value> = raw_servers
         .iter()
         .map(|s| {
             let name = s["name"]
@@ -36,6 +46,7 @@ pub fn mcp_view(config_file: &str) -> Value {
                 .or_else(|| s["id"].as_str())
                 .unwrap_or("")
                 .to_string();
+            seen_names.insert(name.to_lowercase());
             let transport = s["transport"].as_str().unwrap_or("stdio");
             let srv_enabled = s["enabled"].as_bool().unwrap_or(true);
             let state = mgr.state(&name).as_str().to_string();
@@ -49,6 +60,7 @@ pub fn mcp_view(config_file: &str) -> Value {
                 obj.insert("transport".into(), json!(transport));
                 obj.insert("enabled".into(), json!(srv_enabled));
                 obj.insert("state".into(), json!(state));
+                obj.insert("source".into(), json!("connect-code"));
                 if let Some(e) = err {
                     obj.insert("error".into(), json!(e));
                 }
@@ -56,6 +68,37 @@ pub fn mcp_view(config_file: &str) -> Value {
             item
         })
         .collect();
+
+    if let Some(ws) = workspace.filter(|w| !w.trim().is_empty()) {
+        for entry in connect_engine::claude_compat::discover_claude_mcp_servers(Path::new(ws), None) {
+            if !seen_names.insert(entry.config.name.to_lowercase()) {
+                continue;
+            }
+            let state = mgr.state(&entry.config.name).as_str().to_string();
+            let err = mgr
+                .lifecycles
+                .get(&entry.config.name)
+                .and_then(|l| l.error.clone());
+            let mut item = json!({
+                "id": entry.config.name,
+                "name": entry.config.name,
+                "label": entry.config.label,
+                "transport": entry.config.transport,
+                "command": entry.config.command,
+                "args": entry.config.args,
+                "url": entry.config.url,
+                "enabled": entry.config.enabled,
+                "state": state,
+                "source": format!("claude-compat:{}", entry.source),
+                "sourcePath": entry.source_path,
+                "readOnly": true,
+            });
+            if let Some(e) = err {
+                item["error"] = json!(e);
+            }
+            servers.push(item);
+        }
+    }
 
     json!({
         "enabled": enabled,
@@ -165,9 +208,10 @@ pub fn mcp_delete_server(config_file: &str, name: &str) -> Result<Value, String>
 }
 
 /// 지정한 MCP 서버에 실제로 연결(`McpManager::connect`)하여 도구 목록을 조회한 뒤 종료한다.
+/// Claude Code 호환 계층(`.mcp.json`, `~/.claude.json`, 플러그인/등록 애드온)의 MCP 서버도 함께 지원한다.
 pub fn mcp_test_server(config_file: &str, workspace: &str, name: &str) -> Value {
     let cfg = read_cfg(config_file);
-    let mut mgr = connect_engine::mcp::McpManager::from_settings(&cfg);
+    let mut mgr = connect_engine::mcp::McpManager::from_settings_and_workspace(&cfg, Path::new(workspace));
     let started = std::time::Instant::now();
     let res = mgr.connect(name, Path::new(workspace));
     let elapsed_ms = started.elapsed().as_millis() as u64;

@@ -1,10 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" style="stop-color:#6366f1"/>
-      <stop offset="100%" style="stop-color:#a855f7"/>
+    <linearGradient id="cc-grad" x1="6" y1="64" x2="122" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#36e2d8"/>
+      <stop offset="48%" stop-color="#5b9df0"/>
+      <stop offset="100%" stop-color="#a259f7"/>
     </linearGradient>
   </defs>
-  <rect width="128" height="128" rx="24" fill="url(#g)"/>
-  <text x="64" y="78" text-anchor="middle" font-family="Arial,sans-serif" font-weight="bold" font-size="52" fill="white">✦</text>
+  <rect width="128" height="128" rx="24" fill="#1c232d"/>
+  <!-- Left angle bracket < (hollow neon tube) -->
+  <path d="M 27 45 L 9 64 L 27 83" stroke="url(#cc-grad)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 27 45 L 9 64 L 27 83" stroke="#1c232d" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Right angle bracket > (hollow neon tube) -->
+  <path d="M 101 45 L 119 64 L 101 83" stroke="url(#cc-grad)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 101 45 L 119 64 L 101 83" stroke="#1c232d" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Center infinity/connect loop ∞ (under-strand + over-strand with gap) -->
+  <path d="M 59 54 C 54 45, 36 45, 36 64 C 36 83, 55 83, 64 64 C 73 45, 92 45, 92 64 C 92 83, 74 83, 69 74" stroke="url(#cc-grad)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 59 54 C 54 45, 36 45, 36 64 C 36 83, 55 83, 64 64 C 73 45, 92 45, 92 64 C 92 83, 74 83, 69 74" stroke="#1c232d" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

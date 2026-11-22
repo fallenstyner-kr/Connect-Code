@@ -509,6 +509,9 @@ impl CliArgs {
             if a.command == "sessions" && positional.len() > 1 {
                 a.sessions_action = Some(positional[1].clone());
             }
+            if a.command == "ui-i18n" && positional.len() > 1 && a.host_language.is_none() {
+                a.host_language = Some(positional[1].clone());
+            }
             if a.command == "ui-session" {
                 // ui-session new|restore|load <id>
                 if positional.len() > 1 {
