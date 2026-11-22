@@ -48,7 +48,7 @@
 
 E2E 전 spec이 `test.skip(!isBuilt(), …)`으로 시작하므로 **빌드가 없으면 62건 전부 스킵하고
 exit 0**이 된다. 아무것도 검증하지 않은 초록이다. 이 사전검사는 dev(`out/main/main.js`) /
-packaged(`forge-out/.../CONNECTCode.exe`) 산출물이 없으면 **exit 1**로 끝낸다.
+packaged(`forge-out/.../ConnectCode.exe`) 산출물이 없으면 **exit 1**로 끝낸다.
 spec 각각의 스킵은 그대로 둔다 — 부분 체크아웃을 쓰는 사람을 위한 것이다.
 
 ## 4. `desktop/src/renderer/tabs/cowork/CoworkContext.tsx` (추가)

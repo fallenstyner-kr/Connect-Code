@@ -20,7 +20,7 @@ use std::process::Command;
 
 const ORIGINAL: &str = match option_env!("CONNECT_ORIGINAL_REPO") {
     Some(p) => p,
-    None => "D:/0.Mac_backup/CONNECT-Code_GUI",
+    None => "D:/0.Mac_backup/Connect-Code_GUI",
 };
 
 /// 사본 루트 (crate 루트 `tools/difftool` 에서 두 단계 위 `wrapper/vscode`).

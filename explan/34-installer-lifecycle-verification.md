@@ -15,7 +15,7 @@ offline 모드로 빌드한다. Forge의 `electronZipDir`는 준비된 ZIP을 �
 서명 환경변수가 있으면 타임스탬프 서버 접속 가능성이 있어 `gui:installer`가 거부한다.
 `gui:release`는 서명 가능한 기존 online installer 경로를 사용한다.
 
-`gui:installer`로 배포 산출물을 만들고, 생성된 `CONNECTCode-Setup.exe`로 **실제 설치 →
+`gui:installer`로 배포 산출물을 만들고, 생성된 `ConnectCode-Setup.exe`로 **실제 설치 →
 실행 → 제거** 수명주기를 이 PC에서 수행했다. 그 과정에서 **정적 게이트가 전부 통과하는
 상태로 숨어 있던 결함 2건**을 찾아 고쳤다.
 
@@ -74,7 +74,7 @@ LegalCopyright : 'Copyright (C) 2015 GitHub, Inc. All rights reserved.'
 ```text
 CompanyName    : 'sh-82-lee'
 LegalCopyright : 'Copyright (C) 2026 sh-82-lee. All rights reserved.'
-시작 메뉴       : …\Programs\sh-82-lee\CONNECT Code.lnk
+시작 메뉴       : …\Programs\sh-82-lee\Connect Code.lnk
 GitHub, Inc 폴더: 없음
 ```
 
@@ -115,7 +115,7 @@ userData          : 68 files 보존, connected-folders.json 해시 불변
 
 ## 3. 남은 잔여물: `.dead` 마커
 
-제거 후에도 `%LOCALAPPDATA%\CONNECTCode`에 `app-1.0.0`, `Update.exe`, `.dead`가 남는다.
+제거 후에도 `%LOCALAPPDATA%\ConnectCode`에 `app-1.0.0`, `Update.exe`, `.dead`가 남는다.
 `.dead`는 **Squirrel.Windows 자신의 은퇴 마커**다. 실행 중인 `Update.exe`가 스스로를 지울
 수 없기 때문에 폴더를 남기고 마커로 표시한다. 이 앱의 결함이 아니라 upstream 동작이며,
 재설치 시 대체된다. 우리 책임 범위(바로가기·레지스트리·사용자 데이터)는 전부 정리된다.
@@ -147,8 +147,8 @@ userData          : 68 files 보존, connected-folders.json 해시 불변
 | 패키지 e2e (staged) | 45 통과 / 16 skip / 0 실패 |
 | desktop unit / component / contract / security | **604** / 102 / 20 / 5 |
 
-`CONNECT_CODE_E2E_EXECUTABLE`을 추가해 e2e가 **설치된 사본**(`%LOCALAPPDATA%\CONNECTCode\
-app-1.0.0\CONNECTCode.exe`)도 구동할 수 있게 했다. staged와 installed는 같은 주장이 아니다 —
+`CONNECT_CODE_E2E_EXECUTABLE`을 추가해 e2e가 **설치된 사본**(`%LOCALAPPDATA%\ConnectCode\
+app-1.0.0\ConnectCode.exe`)도 구동할 수 있게 했다. staged와 installed는 같은 주장이 아니다 —
 전자는 빌드됐음을, 후자는 nupkg에서 풀려 설치기가 놓은 바이트가 동작함을 증명한다.
 
 ## 6. 이 검증이 주장하지 않는 것

@@ -173,7 +173,7 @@
       </Content>
     </ItemGroup>
 
-    <Message Importance="high" Text="CONNECT Code: 엔진 파일 @(ConnectEngineFile-&gt;Count()) 개를 VSIX 에 담습니다." />
+    <Message Importance="high" Text="Connect Code: 엔진 파일 @(ConnectEngineFile-&gt;Count()) 개를 VSIX 에 담습니다." />
   </Target>
 
   <!--
@@ -264,7 +264,7 @@
     </ItemGroup>
 
     <Message Condition="Exists('$(ConnectNodeRuntimeDir)node.exe')" Importance="high"
-             Text="CONNECT Code: Node 런타임을 VSIX 에 담습니다 ($(ConnectNodeRuntimeDir))." />
+             Text="Connect Code: Node 런타임을 VSIX 에 담습니다 ($(ConnectNodeRuntimeDir))." />
   </Target>
 
   <!--
@@ -310,7 +310,7 @@
     </ItemGroup>
 
     <Message Condition="Exists('$(ConnectEngineModulesDir)modules.json')" Importance="high"
-             Text="CONNECT Code: 엔진 npm 의존성 @(ConnectEngineModuleFile-&gt;Count()) 개 파일을 VSIX 에 담습니다." />
+             Text="Connect Code: 엔진 npm 의존성 @(ConnectEngineModuleFile-&gt;Count()) 개 파일을 VSIX 에 담습니다." />
   </Target>
 
   <!--
@@ -347,7 +347,7 @@
     </ItemGroup>
 
     <Message Condition="'$(ConnectContextStoreSidecarComplete)' == 'true'" Importance="high"
-             Text="CONNECT Code: 컨텍스트 저장소 MCP 사이드카(server.cjs, LICENSE.txt)를 VSIX 에 담습니다." />
+             Text="Connect Code: 컨텍스트 저장소 MCP 사이드카(server.cjs, LICENSE.txt)를 VSIX 에 담습니다." />
   </Target>
 
   <!--
@@ -376,6 +376,6 @@
   -->
   <Target Name="ConnectDeliverVsix" AfterTargets="Build" Condition="Exists('$(TargetVsixContainer)')">
     <Copy SourceFiles="$(TargetVsixContainer)" DestinationFolder="$(ConnectRepoRoot)vsix\" SkipUnchangedFiles="false" />
-    <Message Importance="high" Text="CONNECT Code: VSIX 를 $(ConnectRepoRoot)vsix\ 로 복사했습니다." />
+    <Message Importance="high" Text="Connect Code: VSIX 를 $(ConnectRepoRoot)vsix\ 로 복사했습니다." />
   </Target>
 </Project>

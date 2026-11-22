@@ -211,7 +211,7 @@ export async function manageProfiles(secrets?: ApiKeyStore): Promise<void> {
         description: t(ui, "Delete a saved profile", "저장된 프로필 삭제"),
         action: "remove"
       }
-    ], { placeHolder: t(ui, "CONNECT Code profile management", "CONNECT Code 프로필 관리") });
+    ], { placeHolder: t(ui, "Connect Code profile management", "Connect Code 프로필 관리") });
 
     if (!pick) return;
     if (pick.action === "select") { await selectProfile(); return; }

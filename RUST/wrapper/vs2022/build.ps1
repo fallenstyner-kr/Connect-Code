@@ -1,4 +1,4 @@
-﻿# CONNECT Code — VS2022 확장 빌드 (Plan 138 §2)
+﻿# Connect Code — VS2022 확장 빌드 (Plan 138 §2)
 #
 # `dotnet build` 로는 .vsix 가 나오지 않는다. VSSDK 빌드 태스크가 .NET Framework 어셈블리라
 # .NET SDK 의 MSBuild 에서 돌지 않기 때문이다. 그래서 Visual Studio 의 MSBuild 를 쓴다.
@@ -66,4 +66,4 @@ Write-Host "완료: $($vsix.FullName)"
 Write-Host "크기: $([math]::Round($vsix.Length / 1KB, 1)) KB"
 Write-Host ""
 Write-Host "설치: 파일을 두 번 누르거나 VSIXInstaller.exe 에 넘기세요."
-Write-Host "사용: Visual Studio 2022 에서 보기 > 다른 창 > CONNECT Code"
+Write-Host "사용: Visual Studio 2022 에서 보기 > 다른 창 > Connect Code"

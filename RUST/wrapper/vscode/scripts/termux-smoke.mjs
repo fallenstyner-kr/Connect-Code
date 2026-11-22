@@ -19,7 +19,7 @@ function record(name, ok, detail, fix) {
  * 종전에는 `--session` 없이 돌아 **공유 기본 세션**(`~/.connect-code/sessions/latest.json`)을
  * 잡으려 했다. 그런데 그 세션은 사용자가 앱을 켜 두면 VSIX 호스트가 실행 임차권을 쥐고
  * 30초마다 갱신한다. 그래서 개발자가 창을 열어 둔 동안 이 스크립트는 **항상**
- * "Another CONNECT-Code run is already active for this session" 으로 실패했다.
+ * "Another Connect-Code run is already active for this session" 으로 실패했다.
  *
  * 임차권 자체는 옳게 동작하고 있었다 — 두 호스트가 한 세션을 동시에 몰지 못하게 막는 것이
  * 그것의 일이다. 고칠 곳은 잠금이 아니라 **자기 세션을 쓰지 않던 이 스크립트**다.
@@ -48,7 +48,7 @@ const isTermux = Boolean(process.env.PREFIX?.includes("com.termux") || process.e
 const version = packageVersion();
 
 record("node", Number(process.versions.node.split(".")[0]) >= 18, `node ${process.versions.node}`, "Install Node.js 18 or newer in the local/Termux environment.");
-record("package", Boolean(version), version ? `package version ${version}` : "package.json not readable", "Run this script from the CONNECT Code project root.");
+record("package", Boolean(version), version ? `package version ${version}` : "package.json not readable", "Run this script from the Connect Code project root.");
 record("cli artifact", existsSync(cliPath), cliPath, "Run npm run compile before the smoke test.");
 
 if (existsSync(cliPath)) {
@@ -70,7 +70,7 @@ if (existsSync(cliPath)) {
 }
 
 const failed = checks.filter((check) => !check.ok);
-process.stdout.write(`CONNECT Code Termux smoke\n`);
+process.stdout.write(`Connect Code Termux smoke\n`);
 process.stdout.write(`root: ${root}\n`);
 process.stdout.write(`platform: ${process.platform} ${process.arch}${isTermux ? " termux" : ""}\n\n`);
 for (const check of checks) {

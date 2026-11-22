@@ -1,6 +1,6 @@
 [package]
 name = "connect-desktop"
-description = "CONNECT Code Rust desktop — WebView2 window + settings + in-process engine"
+description = "Connect Code Rust desktop — WebView2 window + settings + in-process engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

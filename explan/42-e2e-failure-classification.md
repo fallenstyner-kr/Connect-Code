@@ -302,7 +302,7 @@ strict mode violation으로 깨졌다.
 `e2e-runs/2026-08-10T03-52-42-909Z`: 77 pass · 1 fail, [B2]. 실패 지점은 테스트 본문이
 아니라 **beforeEach의 앱 기동 대기**다(`editor-language-services.spec.ts:42`,
 `.app-body` 30초 소진). 보존된 스크린샷이 결정적이다 — **완전한 백지**. BootSplash의
-"CONNECT Code" 텍스트도, 웰컴 화면도, 에러 UI도 없다. 배경색은 칠해졌으므로 CSS는
+"Connect Code" 텍스트도, 웰컴 화면도, 에러 UI도 없다. 배경색은 칠해졌으므로 CSS는
 도착했고, React 콘텐츠가 0이다.
 
 이것이 가르는 것: §7.4의 [B3](§17.2 폴링 마감)와 이번 [B2]는 둘 다 기전 B지만 축이
@@ -345,7 +345,7 @@ strict mode violation으로 깨졌다.
 | Chromium 렌더러 진단 | `ELECTRON_ENABLE_LOGGING` 미설정(CI만 설정) | launch env에 설정 — 리소스 로드 실패·GPU/OOM kill이 메인 stderr로 나와 위 채널에 잡힘 |
 | 청크 로드 실패 | 침묵 (`console`/`pageerror` 어느 쪽에도 안 나올 수 있음) | `requestfailed` 청취 — 백지 창의 최유력 후보(진입 청크 미도착)가 이제 이름을 남긴다 |
 | 렌더러 크래시 | "모든 locator가 타임아웃"으로만 보임 | page `crash` 이벤트 청취 |
-| CPU 경합 가설 | 검증 수단 없음 | `waitForAppBody` 실패 시점에 **일회성 프로세스 census**(electron/CONNECTCode/node 개수)를 오류에 동봉 — 매 launch 측정은 초록 회차에 비용만 내므로 실패 시점 한정 |
+| CPU 경합 가설 | 검증 수단 없음 | `waitForAppBody` 실패 시점에 **일회성 프로세스 census**(electron/ConnectCode/node 개수)를 오류에 동봉 — 매 launch 측정은 초록 회차에 비용만 내므로 실패 시점 한정 |
 
 `main-process.log`는 append 방식이다 — 프로세스가 죽어도 마지막 줄이 남는 것이
 목적이므로 버퍼링하지 않는다. **기준선 측정**: 초록 전체 회차(82/82)의 메인 로그
@@ -360,7 +360,7 @@ strict mode violation으로 깨졌다.
 
 explan/36 §5.4의 "덤프 없이는 더 좁힐 수 없다"를 실행 가능한 절차로 만들었다:
 `desktop/scripts/enable-crash-dumps.ps1`. WER LocalDumps를 HKCU에 등록해
-node.exe/electron.exe/CONNECTCode.exe의 fail-fast에서 풀 덤프를 남긴다.
+node.exe/electron.exe/ConnectCode.exe의 fail-fast에서 풀 덤프를 남긴다.
 `-Verify`가 **실제 `RaiseFailFastException`(기전 A와 같은 0xC0000409)**을 자식
 프로세스에서 일으켜 파이프라인 전체를 검증한다 — HKCU가 안 먹는 머신이면 그
 자리에서 드러나고 `-Machine`(HKLM, 관리자)으로 폴백한다.

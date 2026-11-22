@@ -69,7 +69,7 @@
 
 | export | 내는 줄 |
 | --- | --- |
-| `managedGitignoreLine(root, memoryLogPath?)` | `gitignore: managed by CONNECT Code — .connect-code/ LOG/ memory.md` · 저장소가 아니거나 파일이 없으면 그렇게 말하고, 줄이 없으면 "다음 실행에 추가된다". 세 번째 인자는 2026-08-24 결정 D로 추가됐다 — 기억 로그 경로는 설정 가능하므로(`memory.longTerm.path`) 호출부가 넘긴다 |
+| `managedGitignoreLine(root, memoryLogPath?)` | `gitignore: managed by Connect Code — .connect-code/ LOG/ memory.md` · 저장소가 아니거나 파일이 없으면 그렇게 말하고, 줄이 없으면 "다음 실행에 추가된다". 세 번째 인자는 2026-08-24 결정 D로 추가됐다 — 기억 로그 경로는 설정 가능하므로(`memory.longTerm.path`) 호출부가 넘긴다 |
 | `memoryLogLine(root, settings)` | `memory log: memory.md (exists) — NOT gitignored; …` · 설정이 꺼져 있으면 꺼진 키 이름을 낸다 |
 | `workspaceFootprintLines(root, settings)` | 위 둘을 순서대로. 호스트가 순서를 다시 정하지 않게 한다. 기억 로그 경로를 settings에서 뽑아 `managedGitignoreLine`에 넘긴다 |
 

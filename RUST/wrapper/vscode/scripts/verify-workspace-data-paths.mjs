@@ -238,7 +238,7 @@ const baseline = existsSync(baselinePath) ? JSON.parse(readFileSync(baselinePath
 const grown = Object.entries(byFile).filter(([name, count]) => count > (baseline.byFile?.[name] ?? 0));
 const shrunk = Object.entries(baseline.byFile ?? {}).filter(([name, count]) => (byFile[name] ?? 0) < count);
 
-process.stdout.write(`CONNECT Code workspace data paths (${MODE} mode)\n`);
+process.stdout.write(`Connect Code workspace data paths (${MODE} mode)\n`);
 process.stdout.write(`sites: ${sites.length} (baseline ${baseline.total ?? 0}) — ${Object.entries(byKind).map(([kind, count]) => `${kind} ${count}`).join(", ") || "none"}\n`);
 process.stdout.write(`info - home-based joins (not workspace paths): ${homeJoins}\n`);
 for (const [name, count] of grown) process.stdout.write(`grew - ${name}: ${count} (baseline ${baseline.byFile?.[name] ?? 0})\n`);

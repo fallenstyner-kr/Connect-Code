@@ -1804,15 +1804,15 @@ pub fn execute(
             }
             // 원본 applyAgentBranchMerges 순서: 계획(mergeOrder) → 저장소 확인 →
             // git status → 병합. 저장소가 아니면 병합하지 않고 skipped 로 돌려준다.
-            let tree = if crate::p13_merge::is_git_repo() {
-                match crate::p13_merge::execute_git_status() {
+            let tree = if crate::p13_merge::is_git_repo_in(cwd) {
+                match crate::p13_merge::execute_git_status_in(Some(cwd)) {
                     Ok(files) => crate::p13_merge::TreeStatus { modified_files: files },
                     Err(e) => return ToolOutcome::err(e, json!({})),
                 }
             } else {
                 crate::p13_merge::TreeStatus { modified_files: vec![] }
             };
-            let r = crate::p13_merge::apply_agent_merge(&tree, &branches, &ids, all);
+            let r = crate::p13_merge::apply_agent_merge_in(Some(cwd), &tree, &branches, &ids, all);
             let ok = r["ok"].as_bool().unwrap_or(false);
             let message = if ok {
                 format!(
@@ -1878,6 +1878,50 @@ pub fn build_active_skill_index(
                     }
                 } else if pb.is_dir() {
                     load_skills_recursive(&mut index, &pb, 0);
+                }
+            }
+        }
+    }
+    if let Some(s) = settings {
+        // integrations.plugins.paths 에 지정된 모든 플러그인(Claude plugin · marketplace.json · Codex · 표준)의 스킬 경로 병합.
+        let plugins_enabled = s
+            .raw
+            .pointer("/integrations/plugins/enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if plugins_enabled {
+            if let Some(ppaths) = s
+                .raw
+                .pointer("/integrations/plugins/paths")
+                .and_then(|a| a.as_array())
+            {
+                let resolved_paths: Vec<std::path::PathBuf> = ppaths
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|p| resolve(cwd, p))
+                    .collect();
+                let mut loader = crate::plugin::PluginLoader::new();
+                let res = loader.load(&resolved_paths);
+                for plugin in res.loaded {
+                    if !plugin.skill_paths.is_empty() {
+                        for sp in &plugin.skill_paths {
+                            let pb = std::path::PathBuf::from(sp);
+                            if pb.is_file() {
+                                if let Ok(raw) = std::fs::read_to_string(&pb) {
+                                    if let Some(rec) = crate::p11_runtime::parse_skill(&raw, &pb.to_string_lossy()) {
+                                        index.add(rec);
+                                    }
+                                }
+                            } else if pb.is_dir() {
+                                load_skills_recursive(&mut index, &pb, 0);
+                            }
+                        }
+                    } else if let Some(ref root) = plugin.root_directory {
+                        let sdir = std::path::Path::new(root).join("skills");
+                        if sdir.is_dir() {
+                            load_skills_recursive(&mut index, &sdir, 0);
+                        }
+                    }
                 }
             }
         }

@@ -31,7 +31,7 @@ export function registerPonytailCommands(registry: SlashCommandRegistry): void {
     // Preserve the user's command. ConversationRuntime inserts non-persistent instructions.
     handler: args => ({ kind: "run", prompt: `/${name}${args.trim() ? ` ${args.trim()}` : ""}` }),
   });
-  registry.register({ name: "ponytail-help", description: "Show CONNECT Ponytail commands.", usage: "/ponytail-help", category: "skill",
+  registry.register({ name: "ponytail-help", description: "Show Connect Ponytail commands.", usage: "/ponytail-help", category: "skill",
     availability: { vsix: true, cli: true }, handler: args => args.trim() ? { kind: "error", message: "Usage: /ponytail-help" } : { kind: "text", text: ponytailHelp() } });
   registry.register({ name: "ponytail-gain", description: "Published benchmark, not this workspace's measured savings.", usage: "/ponytail-gain", category: "skill",
     availability: { vsix: true, cli: true }, handler: args => args.trim() ? { kind: "error", message: "Usage: /ponytail-gain" } : {

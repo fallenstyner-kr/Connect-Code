@@ -6,7 +6,7 @@ using Task = System.Threading.Tasks.Task;
 namespace ConnectCode.Vs2022
 {
     /// <summary>
-    /// "편집기에서 고른 코드를 CONNECT Code 에 묻기" — Plan 141 ②-B.
+    /// "편집기에서 고른 코드를 Connect Code 에 묻기" — Plan 141 ②-B.
     ///
     /// VS Code 확장에는 같은 것이 이미 있다(`src/ui/commands/explainSelection.ts`). 파리티의
     /// 일부이면서, <b>호스트가 대화를 시작하는 유일한 경로</b>이기도 하다 — 웹뷰의

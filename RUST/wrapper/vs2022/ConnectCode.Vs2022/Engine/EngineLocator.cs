@@ -97,7 +97,7 @@ namespace ConnectCode.Vs2022.Engine
         {
             var lines = new List<string>
             {
-                "CONNECT Code 엔진(out/cli.js)을 찾지 못했습니다.",
+                "Connect Code 엔진(out/cli.js)을 찾지 못했습니다.",
                 "",
                 "다음 경로를 확인했습니다:",
             };

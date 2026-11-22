@@ -182,7 +182,7 @@
   3. 가져오기에만 더하는 것(작업공간 판정에 없는 키): 이름 끝이 endpoint · host · url · ref(서버 주소 · 비밀 참조)면 연결, command · path · paths · directory 면 실행 · 경로, `IMPORT_RISKY_TOGGLES`(loadMcp · loadCommands · embeddedMcp · pythonRepl · plugins · allowLoopback · allowNonGit · requireConfirmationForForce)는 안전한 값이 아니면 실행.
   이유는 모두 "설정 화면에서 직접 바꾸세요" 로 끝난다. opt-in 으로 거부 항목을 승인하는 버튼은 두지 않았다. 남은 범위: 작업공간 판정(`rejectsWorkspaceSetting`)에는 3번의 키들이 없다 — 저장소의 `.vscode/settings.json` 은 여전히 그 키를 정할 수 있다(별도 결정 필요).
 
-**로직 설명**: 비밀값 유출 방지를 위해 `SECRET_KEY_RE = /(^|\.)(api[_-]?key|token|secret|password|credential)s?($|\.)/i` 정규식으로 키 이름 자체를 검사한다. API 키는 이미 SecretStore에 저장되고 일반 설정 키에는 이 패턴이 거의 매치되지 않으므로, 이는 향후 비밀값 성격의 설정이 추가되더라도 실수로 백업에 포함되지 않도록 하는 방어적 가드다. export/import 양쪽 모두 이 정규식을 통과한 키만 다룬다. `selectApplicableSettings`는 파일이 CONNECT Code 백업 형식이 아니면 Error를 던져, 사용자가 엉뚱한 JSON을 import하는 것을 막는다.
+**로직 설명**: 비밀값 유출 방지를 위해 `SECRET_KEY_RE = /(^|\.)(api[_-]?key|token|secret|password|credential)s?($|\.)/i` 정규식으로 키 이름 자체를 검사한다. API 키는 이미 SecretStore에 저장되고 일반 설정 키에는 이 패턴이 거의 매치되지 않으므로, 이는 향후 비밀값 성격의 설정이 추가되더라도 실수로 백업에 포함되지 않도록 하는 방어적 가드다. export/import 양쪽 모두 이 정규식을 통과한 키만 다룬다. `selectApplicableSettings`는 파일이 Connect Code 백업 형식이 아니면 Error를 던져, 사용자가 엉뚱한 JSON을 import하는 것을 막는다.
 
 ### `src/config/SecretStore.ts`
 

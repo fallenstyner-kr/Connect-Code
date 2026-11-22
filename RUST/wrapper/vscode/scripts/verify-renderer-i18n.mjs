@@ -148,7 +148,7 @@ if (added.length > 0) {
   process.exit(1);
 }
 
-process.stdout.write("CONNECT Code renderer i18n\n");
+process.stdout.write("Connect Code renderer i18n\n");
 process.stdout.write(`ok - no new components render text without t() (baseline ${baseline.size})\n`);
 if (fixed.length > 0) {
   process.stdout.write(`note - ${fixed.length} baseline file(s) now translate; refresh with --write-baseline\n`);

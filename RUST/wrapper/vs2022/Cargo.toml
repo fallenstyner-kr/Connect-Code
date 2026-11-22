@@ -7,7 +7,7 @@
 # 의존성 0 (std 만) — 05 §0 표 그대로.
 [package]
 name = "connect-rust-wrapper"
-description = "CONNECT Code 래퍼 exe — 엔진 인자 패스스루 · stdout/stderr 바이트 그대로 · 종료코드 전달"
+description = "Connect Code 래퍼 exe — 엔진 인자 패스스루 · stdout/stderr 바이트 그대로 · 종료코드 전달"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

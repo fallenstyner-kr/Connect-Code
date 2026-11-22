@@ -129,9 +129,21 @@ export async function loadRuntimeSkillCatalog(options: {
 }): Promise<RuntimeSkillCatalog> {
   const sources = resolveSkillPaths(options.settings, options.workspaceRoot);
   if (options.settings.integrations.plugins.enabled) {
+    const seenSourcePaths = new Set(sources.map((entry) => path.resolve(entry.path).toLowerCase()));
+    const pushPluginSkillPath = (candidate: string): void => {
+      const resolved = path.resolve(candidate);
+      const key = resolved.toLowerCase();
+      if (seenSourcePaths.has(key)) return;
+      seenSourcePaths.add(key);
+      sources.push({ path: resolved, source: "plugin" });
+    };
     const plugins = await new PluginLoader().load(options.settings.integrations.plugins.paths);
-    for (const plugin of plugins.loaded) if (plugin.instructionAddon === "ponytail" && plugin.rootDirectory) {
-      sources.push({ path: path.join(plugin.rootDirectory, "skills"), source: "plugin" });
+    for (const plugin of plugins.loaded) {
+      if (plugin.skillPaths && plugin.skillPaths.length > 0) {
+        for (const skillPath of plugin.skillPaths) pushPluginSkillPath(skillPath);
+      } else if (plugin.rootDirectory) {
+        pushPluginSkillPath(path.join(plugin.rootDirectory, "skills"));
+      }
     }
   }
   const diagnostics: Array<{ source: SkillSource; code: string }> = [];
@@ -142,9 +154,14 @@ export async function loadRuntimeSkillCatalog(options: {
   const byId = new Map<string, { summary: RuntimeSkillSummary; record: SkillRecord }>();
   /** 같은 digest가 두 번 나오면 어느 쪽인지 정할 수 없다 — 둘 다 감춘다(fail closed). */
   const collided = new Set<string>();
+  /** 겹치는 디렉터리(예: `skills/` 와 `skills/pdf`)에서 같은 SKILL.md 파일이 중복 스캔된 경우 건너뛴다. */
+  const seenSkillFiles = new Set<string>();
   const records: SkillRecord[] = [];
 
   const admit = (record: SkillRecord, source: SkillSource): void => {
+    const fileKey = `${source}\0${(record.path.startsWith("generated:") || record.path.startsWith("addon:") ? record.path : path.resolve(record.path)).replace(/\\/g, "/").toLowerCase()}\0${record.name}`;
+    if (seenSkillFiles.has(fileKey)) return;
+    seenSkillFiles.add(fileKey);
     const id = skillIdFor(source, record.path, record.name);
     if (collided.has(id)) return;
     if (byId.has(id)) {

@@ -101,7 +101,7 @@ export function buildSbom({ rootPackage, desktopPackage, lock, includeDev }) {
         version: rootPackage.version,
         licenses: rootPackage.license ? [{ license: { id: rootPackage.license } }] : undefined,
       },
-      tools: [{ vendor: "CONNECT Code", name: "generate-sbom", version: rootPackage.version }],
+      tools: [{ vendor: "Connect Code", name: "generate-sbom", version: rootPackage.version }],
     },
     components,
   };

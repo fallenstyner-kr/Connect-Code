@@ -39,20 +39,30 @@ export async function loadSkillsFromPaths(paths: string[]): Promise<SkillRecord[
       continue;
     }
     if (info.isDirectory()) {
-      const direct = path.join(resolved, "SKILL.md");
-      if (existsSync(direct)) await appendRecord(direct, records, seen);
-      const entries = await readdir(resolved, { withFileTypes: true }).catch(() => []);
-      for (const entry of entries) {
-        if (entry.isDirectory()) {
-          const nested = path.join(resolved, entry.name, "SKILL.md");
-          if (existsSync(nested)) await appendRecord(nested, records, seen);
-        } else if (entry.isFile() && entry.name.toLowerCase() === "skill.md") {
-          await appendRecord(path.join(resolved, entry.name), records, seen);
-        }
-      }
+      await collectSkillsFromDir(resolved, records, seen, 0);
     }
   }
   return records.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function collectSkillsFromDir(
+  dir: string,
+  records: SkillRecord[],
+  seen: Set<string>,
+  depth: number,
+): Promise<void> {
+  if (depth > 3) return;
+  const direct = path.join(dir, "SKILL.md");
+  if (existsSync(direct)) await appendRecord(direct, records, seen);
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (entry.name === "node_modules" || entry.name === ".git" || entry.name === "target") continue;
+      await collectSkillsFromDir(path.join(dir, entry.name), records, seen, depth + 1);
+    } else if (entry.isFile() && entry.name.toLowerCase() === "skill.md") {
+      await appendRecord(path.join(dir, entry.name), records, seen);
+    }
+  }
 }
 
 async function appendRecord(file: string, records: SkillRecord[], seen: Set<string>): Promise<void> {

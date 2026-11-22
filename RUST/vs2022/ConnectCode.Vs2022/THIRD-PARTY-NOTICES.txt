@@ -1,13 +1,13 @@
-CONNECT Code for Visual Studio 2022 - Third-Party Notices
+Connect Code for Visual Studio 2022 - Third-Party Notices
 서드파티 고지
 
 This extension (VSIX) redistributes the following third-party binaries. The texts
 below are copied verbatim from the license files shipped inside the NuGet packages
-(Newtonsoft.Json 13.0.3, Microsoft.Web.WebView2 1.0.2365.46). CONNECT Code's own
+(Newtonsoft.Json 13.0.3, Microsoft.Web.WebView2 1.0.2365.46). Connect Code's own
 license is in LICENSE.txt.
 
 이 확장(VSIX)은 아래 서드파티 바이너리를 함께 배포합니다. 아래 본문은 해당 NuGet
-패키지에 들어 있는 라이선스 파일을 그대로 옮긴 것입니다. CONNECT Code 자체의
+패키지에 들어 있는 라이선스 파일을 그대로 옮긴 것입니다. Connect Code 자체의
 라이선스는 LICENSE.txt 에 있습니다.
 
 Other bundled components carry their own license files next to their binaries:

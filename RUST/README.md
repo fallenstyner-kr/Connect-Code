@@ -1,4 +1,4 @@
-# CONNECT Code — Rust
+# Connect Code — Rust
 
 VS Code / VS 2022 확장 · 하네스 모듈을 Rust 프로그램으로 재구현한 **독립 워크스페이스**.
 TypeScript 엔진(`src/`)과 C# 호스트(`vs2022/`)에 의존하지 않고, 같은 프로토콜을
@@ -81,7 +81,7 @@ New-Item -ItemType Directory -Path $ws | Out-Null
 
 - **Phase 0 대화 루프 5종 완료** — L-03 스트리밍 SSE 파싱(가짜 SSE 서버 4항목 + abort 1초) · L-05 p16_admission 배선(조종 분류 통일) · L-13 모드별 도구 노출(readOnly 트림) · L-14 생성 파라미터(top_p/top_k/reasoning_effort 실제 HTTP 요청) · L-15 /plan-execute 목적 전달.
 - **Phase 2 ② 인라인 정본화 확정** — 원본 자산 배선(①) 착수 전제 실측에서 main.js 요구 DOM ID 27개 중 16개 결손 확인 → 하네스 46개 전멸 예상. 계획서 되돌림 기준(40개 미만)이 착수 전에 충족 → 재질문 → 사용자 선택으로 **② 인라인 정본화 유지** 확정.
-- **Phase 3-A 데스크톱 5종 완료** — D-03 엔진 1개 유지(실행 중 프롬프트는 조종 inbox queue) · D-08 작업 폴더 선택(설정 파일 workspace 키 최우선 + 최근 5개) · D-09 설정 화면 확장(settings:save + schema 열거 검증 + API 키 SecretStore) · D-12 Home/Code/Cowork 가짜 탭 제거 · D-13 EngineHost 재사용. **데스크톱 창 GUI 실측 1회** — 창 실측 성공(CONNECT Code·814×598·고유색 147~239종), desktop/harness 동일 구성 SHA256 확인.
+- **Phase 3-A 데스크톱 5종 완료** — D-03 엔진 1개 유지(실행 중 프롬프트는 조종 inbox queue) · D-08 작업 폴더 선택(설정 파일 workspace 키 최우선 + 최근 5개) · D-09 설정 화면 확장(settings:save + schema 열거 검증 + API 키 SecretStore) · D-12 Home/Code/Cowork 가짜 탭 제거 · D-13 EngineHost 재사용. **데스크톱 창 GUI 실측 1회** — 창 실측 성공(Connect Code·814×598·고유색 147~239종), desktop/harness 동일 구성 SHA256 확인.
 - **Phase 4 미배선 4개 묶음 완료** — ① 컨텍스트 게이트(p9/p11/p17/p18/compact_quality 배선, contextWindow 이벤트) · ② 도구 정규화(provider.rs::normalize_turn, tool_name/text_tool_call) · ③ 설정(env_vars/schema/workspace_guard 배선) · ④ 되돌리기(undo.rs + /undo·/redo slash). **미배선 33 → 19**.
 - **결정 5** — dist/vscode · dist/vs2022 가짜 VSIX 삭제.
 - **미구현** — OS 자격 증명 저장소(원본은 Electron `safeStorage`) · `EngineHost` 재사용(`next_line()` 스텁).

@@ -984,7 +984,7 @@ provider  default-connect-api  attempt 1  status=error  durationMs=0
   한국어 화면 한복판에 남았다. 언어를 `"ko"`로 두는 것은 **바로 윗줄과 같은 판단**이다 — 이
   표면 전체가 한국어를 전제하고 있고(R9-7), 그 전제를 설정에 따르게 만드는 것은 이 줄 하나가
   아니라 표면 전체의 문제라 별도 항목이다.
-- **R12-10** — `StatusBar`가 `프로필 / 모델`을 조립할 때 모델이 빈 문자열이면 `CONNECT-API /` 로
+- **R12-10** — `StatusBar`가 `프로필 / 모델`을 조립할 때 모델이 빈 문자열이면 `Connect-API /` 로
   끝났다. 기본 provider 목록에 모델 없이 등록된 프로필을 고르면 **반드시** 이 상태가 된다.
   좌측 카드가 같은 상태를 이미 `nav.provider.noModel`("모델 미지정")로 말하고 있었으므로 그
   키를 함께 쓴다 — 새 문구를 만들지 않는다.
@@ -1805,7 +1805,7 @@ v1.6.49 포장본 QA 의 결함 수정이다. 변경 이력과 실측은 `source
 ## Plan 173 — `/context-store stats` · `mcp` (2026-10-24)
 
 - **슬래시 분류**: `readOnlySlashCommands.ts` 의 `context-store` 가 `stats`(지표 읽기) · `mcp`(외부 클라이언트 연결 명령 안내)를 실행 형태로 받는다. `purge` 는 dry-run 형태까지 거절한다. 지원 형태(`/context-store [status|doctor [--integrity]|search <query>|state|rule list|stats|mcp]`)를 말하고 모델에게 넘기지 않는다. purge 는 CLI · VS Code 에서 실행한다.
-- 데스크톱 설치 페이로드는 `resources/mcp` 전체를 `extraResource` 로 싣는다. 그래서 `context-store` 사이드카(`resources\mcp\node\context-store\server.cjs`)도 따라 들어간다. 다만 `CONNECTCode.exe` 는 Node 로 실행할 수 없다(`RunAsNode` 꺼짐). 외부 클라이언트가 자기 Node 로 띄운다.
+- 데스크톱 설치 페이로드는 `resources/mcp` 전체를 `extraResource` 로 싣는다. 그래서 `context-store` 사이드카(`resources\mcp\node\context-store\server.cjs`)도 따라 들어간다. 다만 `ConnectCode.exe` 는 Node 로 실행할 수 없다(`RunAsNode` 꺼짐). 외부 클라이언트가 자기 Node 로 띄운다.
 - 시험: `test/unit/qa168-context-store-slash.test.ts`.
 
 ## 편집기 crash stash 수명과 복구 선택

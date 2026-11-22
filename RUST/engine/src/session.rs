@@ -591,7 +591,7 @@ pub fn export_markdown(record: &Value) -> String {
         })
         .unwrap_or_default();
     format!(
-        "# CONNECT Code Session {}\n\n- Profile: {}\n- Mode: {}\n- Updated: {}\n\n{}\n",
+        "# Connect Code Session {}\n\n- Profile: {}\n- Mode: {}\n- Updated: {}\n\n{}\n",
         field("id"),
         field("activeProfileId"),
         field("mode"),

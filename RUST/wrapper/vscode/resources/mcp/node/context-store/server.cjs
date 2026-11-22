@@ -2040,13 +2040,13 @@ function isHookContextMessage(message) {
 }
 
 // src/engine/runtime/PlanPrompt.ts
-var PLAN_PROMPT_HEADER = "You are executing an CONNECT Code plan.";
+var PLAN_PROMPT_HEADER = "You are executing an Connect Code plan.";
 function isPlanPhasePrompt(message) {
   return message.role === "user" && typeof message.content === "string" && message.content.startsWith(PLAN_PROMPT_HEADER);
 }
 
 // src/engine/runtime/GoalPrompt.ts
-var GOAL_PROMPT_HEADER = "You are running an CONNECT Code goal iteration.";
+var GOAL_PROMPT_HEADER = "You are running an Connect Code goal iteration.";
 var LEGACY_GOAL_PROMPT_SHAPE = /\nIteration: \d+\/\d+\nStatus: [a-z_-]+\nContinue only with changes that directly advance the goal\./;
 function isGoalIterationPrompt(message) {
   if (message.role !== "user" || typeof message.content !== "string") return false;
@@ -2214,7 +2214,7 @@ var GENERATED_SETTINGS = [
   { "key": "brainPath", "type": "string", "group": "brainPath", "description": "\uC608\uC804 \uD615\uC2DD\uACFC \uD638\uD658\uD558\uAE30 \uC704\uD55C Second Brain \uACBD\uB85C \uC7AC\uC815\uC758\uC785\uB2C8\uB2E4.", "category": "memory", "tier": "experimental", "scopes": ["user"], "rendererWritable": true, "origin": "vscode", "escalationGuard": "workspaceForbidden" },
   { "key": "compatibility.claudeCompat.agentsPath", "type": "string", "group": "compatibility", "description": "Claude \uD638\uD658 agents\uC758 \uC120\uD0DD\uC801 override path\uC785\uB2C8\uB2E4. \uB2E4\uC774\uC5BC\uB85C\uADF8\uB85C \uD3F4\uB354\uB97C \uC120\uD0DD\uD558\uB824\uBA74 \uD074\uB9AD\uD558\uC138\uC694: [$(folder-opened) \uD3F4\uB354 \uC120\uD0DD\u2026](command:connectCode.selectConfigPath?%5B%22compatibility.claudeCompat.agentsPath%22%2C%22folder%22%5D)", "category": "permission", "tier": "advanced", "scopes": ["user"], "rendererWritable": true, "origin": "vscode", "escalationGuard": "workspaceForbidden" },
   { "key": "compatibility.claudeCompat.commandsPath", "type": "string", "group": "compatibility", "description": "Claude \uD638\uD658 commands\uC758 \uC120\uD0DD\uC801 override path\uC785\uB2C8\uB2E4. \uB2E4\uC774\uC5BC\uB85C\uADF8\uB85C \uD3F4\uB354\uB97C \uC120\uD0DD\uD558\uB824\uBA74 \uD074\uB9AD\uD558\uC138\uC694: [$(folder-opened) \uD3F4\uB354 \uC120\uD0DD\u2026](command:connectCode.selectConfigPath?%5B%22compatibility.claudeCompat.commandsPath%22%2C%22folder%22%5D)", "category": "permission", "tier": "advanced", "scopes": ["user"], "rendererWritable": true, "origin": "vscode", "escalationGuard": "workspaceForbidden" },
-  { "key": "compatibility.claudeCompat.enabled", "type": "boolean", "default": false, "group": "compatibility", "description": ".claude/agents, .claude/commands, .claude/skills\uB97C opt-in\uC73C\uB85C \uC784\uD3EC\uD2B8\uD569\uB2C8\uB2E4. CONNECT \uB0B4\uC7A5 \uD578\uB4E4\uB7EC\uAC00 \uC6B0\uC120\uC774\uBA70 \uCDA9\uB3CC \uC2DC \uACBD\uACE0\uB97C emit\uD569\uB2C8\uB2E4.", "category": "permission", "tier": "advanced", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode", "escalationGuard": "workspaceMayOnlyDisable" },
+  { "key": "compatibility.claudeCompat.enabled", "type": "boolean", "default": false, "group": "compatibility", "description": ".claude/agents, .claude/commands, .claude/skills\uB97C opt-in\uC73C\uB85C \uC784\uD3EC\uD2B8\uD569\uB2C8\uB2E4. Connect \uB0B4\uC7A5 \uD578\uB4E4\uB7EC\uAC00 \uC6B0\uC120\uC774\uBA70 \uCDA9\uB3CC \uC2DC \uACBD\uACE0\uB97C emit\uD569\uB2C8\uB2E4.", "category": "permission", "tier": "advanced", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode", "escalationGuard": "workspaceMayOnlyDisable" },
   { "key": "compatibility.claudeCompat.loadAgents", "type": "boolean", "default": true, "group": "compatibility", "description": "Claude compatibility\uAC00 \uD65C\uC131\uD654\uB418\uC5C8\uC744 \uB54C \uD638\uD658 .claude/agents \uD30C\uC77C\uC744 \uC784\uD3EC\uD2B8\uD569\uB2C8\uB2E4.", "category": "permission", "tier": "advanced", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode", "escalationGuard": "workspaceMayOnlyDisable" },
   { "key": "compatibility.claudeCompat.loadCommands", "type": "boolean", "default": true, "group": "compatibility", "description": "Claude compatibility\uAC00 \uD65C\uC131\uD654\uB418\uC5C8\uC744 \uB54C \uD638\uD658 .claude/commands \uD30C\uC77C\uC744 \uC784\uD3EC\uD2B8\uD569\uB2C8\uB2E4.", "category": "permission", "tier": "advanced", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode", "escalationGuard": "workspaceMayOnlyDisable" },
   { "key": "compatibility.claudeCompat.loadMcp", "type": "boolean", "default": true, "group": "compatibility", "description": "Claude compatibility\uAC00 \uD65C\uC131\uD654\uB418\uC5C8\uC744 \uB54C .claude/.mcp.json\uC744 \uD0D0\uC9C0\uD569\uB2C8\uB2E4. \uC11C\uBC84 \uC2DC\uC791\uC740 \uC5EC\uC804\uD788 \uBA85\uC2DC\uC801\uC73C\uB85C \uC218\uD589\uD574\uC57C \uD569\uB2C8\uB2E4.", "category": "permission", "tier": "advanced", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode", "escalationGuard": "workspaceMayOnlyDisable" },
@@ -2468,7 +2468,7 @@ var GENERATED_SETTINGS = [
   { "key": "secondBrain.enabled", "type": "boolean", "default": true, "group": "secondBrain", "description": "Second Brain \uC800\uC7A5 \uAC8C\uC774\uD2B8\uB97C \uCF2D\uB2C8\uB2E4.", "category": "memory", "tier": "experimental", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode" },
   { "key": "secondBrain.maxCaptureChars", "type": "number", "default": 12e3, "group": "secondBrain", "description": "Second Brain entry\uB2F9 capture\uD560 \uCD5C\uB300 \uBB38\uC790 \uC218\uC785\uB2C8\uB2E4.", "category": "memory", "tier": "experimental", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode", "min": 1e3, "max": 1e5, "integer": true },
   { "key": "secondBrain.obsidian.emitWikilinks", "type": "boolean", "default": true, "group": "secondBrain", "description": "\uC0DD\uC131\uB41C \uD398\uC774\uC9C0\uC758 OKF bundle-\uC0C1\uB300 \uB9C1\uD06C\uC640 \uD568\uAED8 \uC778\uB77C\uC778 [[concept-id]]\uB97C \uBC29\uCD9C\uD574 \uBCFC\uD2B8\uC758 Obsidian \uADF8\uB798\uD504 \uBDF0\xB7\uBC31\uB9C1\uD06C\uAC00 \uB3D9\uC791\uD558\uAC8C \uD569\uB2C8\uB2E4.", "category": "memory", "tier": "experimental", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode" },
-  { "key": "secondBrain.obsidian.writeObsidianConfig", "type": "boolean", "default": true, "group": "secondBrain", "description": "\uBCFC\uD2B8 \uACBD\uB85C \uC544\uB798 .obsidian/ \uD3F4\uB354\uAC00 \uC874\uC7AC\uD558\uB3C4\uB85D \uD569\uB2C8\uB2E4. \uD574\uB2F9 \uD3F4\uB354\uC758 \uB0B4\uC6A9\uC740 Obsidian\uC774 \uCD5C\uCD08 \uC2E4\uD589 \uC2DC \uC9C1\uC811 \uAD00\uB9AC\uD558\uBA70, CONNECT Code\uB294 \uAC00\uC0C1\uC758 Obsidian \uB0B4\uBD80 \uC124\uC815\uC744 \uC791\uC131\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.", "category": "memory", "tier": "experimental", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode" },
+  { "key": "secondBrain.obsidian.writeObsidianConfig", "type": "boolean", "default": true, "group": "secondBrain", "description": "\uBCFC\uD2B8 \uACBD\uB85C \uC544\uB798 .obsidian/ \uD3F4\uB354\uAC00 \uC874\uC7AC\uD558\uB3C4\uB85D \uD569\uB2C8\uB2E4. \uD574\uB2F9 \uD3F4\uB354\uC758 \uB0B4\uC6A9\uC740 Obsidian\uC774 \uCD5C\uCD08 \uC2E4\uD589 \uC2DC \uC9C1\uC811 \uAD00\uB9AC\uD558\uBA70, Connect Code\uB294 \uAC00\uC0C1\uC758 Obsidian \uB0B4\uBD80 \uC124\uC815\uC744 \uC791\uC131\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.", "category": "memory", "tier": "experimental", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode" },
   { "key": "secondBrain.path", "type": "string", "group": "secondBrain", "description": "Second Brain \uC800\uC7A5 \uD3F4\uB354 \uACBD\uB85C\uC785\uB2C8\uB2E4. \uB2E4\uC774\uC5BC\uB85C\uADF8\uB85C \uD3F4\uB354\uB97C \uC120\uD0DD\uD558\uB824\uBA74 \uD074\uB9AD\uD558\uC138\uC694: [$(folder-opened) \uD3F4\uB354 \uC120\uD0DD\u2026](command:connectCode.selectSecondBrainFolder)", "category": "memory", "tier": "experimental", "scopes": ["user"], "rendererWritable": true, "origin": "vscode", "escalationGuard": "workspaceForbidden" },
   { "key": "secondBrain.retrieval.injectFloor", "type": "number", "default": 2, "group": "secondBrain", "description": "\uBB34\uC74C(silent) \uC790\uB3D9 \uC8FC\uC785\uC5D0 \uD544\uC694\uD55C \uCD5C\uC18C \uAD00\uB828\uB3C4 \uC810\uC218\uC785\uB2C8\uB2E4. \uBA85\uC2DC\uC801 /brain query\xB7/brain search\uB294 \uD544\uD130 \uC5C6\uC774 \uB3D9\uC791\uD569\uB2C8\uB2E4.", "category": "memory", "tier": "experimental", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode" },
   { "key": "secondBrain.retrieval.maxNotes", "type": "number", "default": 3, "group": "secondBrain", "description": "\uD504\uB86C\uD504\uD2B8\uB2F9 \uC5D0\uC774\uC804\uD2B8 \uCEE8\uD14D\uC2A4\uD2B8\uC5D0 \uC8FC\uC785\uD560 \uCD5C\uB300 \uAC1C\uB150 \uB178\uD2B8 \uC218\uC785\uB2C8\uB2E4.", "category": "memory", "tier": "experimental", "scopes": ["user", "workspace"], "rendererWritable": true, "origin": "vscode", "max": 99, "integer": true },
@@ -9857,9 +9857,9 @@ function unavailableCause(detailCode, host, nodeVersion = process.versions.node)
     case "corrupt-quarantine-failed":
       return "the database is damaged and could not be set aside (corrupt-quarantine-failed)";
     case "schema-newer":
-      return "the store was created by a newer version of CONNECT Code (schema-newer)";
+      return "the store was created by a newer version of Connect Code (schema-newer)";
     case "schema-older":
-      return "the store has an older schema; open it once with this version of CONNECT Code to upgrade it (schema-older)";
+      return "the store has an older schema; open it once with this version of Connect Code to upgrade it (schema-older)";
     default:
       return "an unexpected error occurred (unknown)";
   }
@@ -11991,7 +11991,7 @@ var READ_ONLY_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempo
 var CONTEXT_STORE_SIDECAR_TOOLS = Object.freeze([
   {
     name: "context_search",
-    description: "Search this workspace's CONNECT Code context store (stored tool outputs, files read, earlier conversation, session events, compression blocks). Returns snippets with source, line range and hash. Read-only.",
+    description: "Search this workspace's Connect Code context store (stored tool outputs, files read, earlier conversation, session events, compression blocks). Returns snippets with source, line range and hash. Read-only.",
     inputSchema: {
       type: "object",
       required: ["queries"],
@@ -12008,7 +12008,7 @@ var CONTEXT_STORE_SIDECAR_TOOLS = Object.freeze([
   },
   {
     name: "context_restore",
-    description: "Restore a stored original from this workspace's CONNECT Code context store by the id from a search hit: exactly one of artifactId (with lineStart/lineEnd or byteOffset), messageId, chunkId, blockId (with depth/expand), cursor. Read-only.",
+    description: "Restore a stored original from this workspace's Connect Code context store by the id from a search hit: exactly one of artifactId (with lineStart/lineEnd or byteOffset), messageId, chunkId, blockId (with depth/expand), cursor. Read-only.",
     inputSchema: {
       type: "object",
       properties: {
@@ -12031,14 +12031,14 @@ var CONTEXT_STORE_SIDECAR_TOOLS = Object.freeze([
   },
   {
     name: "context_status",
-    description: "Show whether this workspace's CONNECT Code context store can be read, its schema and store generation, and how much is stored and indexed. Read-only.",
+    description: "Show whether this workspace's Connect Code context store can be read, its schema and store generation, and how much is stored and indexed. Read-only.",
     inputSchema: { type: "object", properties: {} },
     annotations: READ_ONLY_ANNOTATIONS
   }
 ]);
 var CONTEXT_STORE_SIDECAR_INDEX_TOOL = Object.freeze({
   name: "context_index",
-  description: "Index a folder of this workspace into the CONNECT Code context store (workspace-relative path; sensitive files are skipped). Writes to the store; enabled only by the --allow-index start argument.",
+  description: "Index a folder of this workspace into the Connect Code context store (workspace-relative path; sensitive files are skipped). Writes to the store; enabled only by the --allow-index start argument.",
   inputSchema: { type: "object", required: ["path"], properties: { path: { type: "string" } } },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
 });

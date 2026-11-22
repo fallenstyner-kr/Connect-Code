@@ -424,7 +424,7 @@ function createTransport(server: McpServerConfig, defaultTimeoutMs: number, work
     return new McpStdioTransport(command, [...args, ...(server.args ?? [])], workspaceRoot, timeoutMs, { ...env, ...sidecarEnv(server.catalogId, sidecarConfig) });
   }
 
-  return new McpStdioTransport(server.command ?? "", server.args ?? [], workspaceRoot, timeoutMs);
+  return new McpStdioTransport(server.command ?? "", server.args ?? [], workspaceRoot, timeoutMs, server.env);
 }
 
 function validateServer(server: McpServerConfig): string | undefined {

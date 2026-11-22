@@ -41,7 +41,7 @@ function userValue(config: ReturnType<typeof vscode.workspace.getConfiguration>,
 }
 
 const OPEN_SETTINGS_JSON = "Open settings.json";
-const OPEN_SETTINGS_UI = "Open CONNECT Code Settings";
+const OPEN_SETTINGS_UI = "Open Connect Code Settings";
 const SAVE_WORKSPACE_SETTINGS = "Save to Workspace Settings";
 
 export async function updateConnectCodeConfig(
@@ -79,7 +79,7 @@ export async function updateVsCodeConfig(
     if (workspaceFallback && shouldAutoWorkspaceFallback(error)) {
       try {
         await config.update(key, value, vscode.ConfigurationTarget.Workspace);
-        void vscode.window.showInformationMessage(`CONNECT Code saved "connectCode.${key}" to Workspace settings because User settings could not be written.`);
+        void vscode.window.showInformationMessage(`Connect Code saved "connectCode.${key}" to Workspace settings because User settings could not be written.`);
         return true;
       } catch {
         // Fall through to the interactive recovery prompt with the original, user-facing error.
@@ -89,7 +89,7 @@ export async function updateVsCodeConfig(
     if (fallback === "workspace") {
       try {
         await config.update(key, value, vscode.ConfigurationTarget.Workspace);
-        void vscode.window.showInformationMessage(`CONNECT Code saved "connectCode.${key}" to this workspace's settings.`);
+        void vscode.window.showInformationMessage(`Connect Code saved "connectCode.${key}" to this workspace's settings.`);
         return true;
       } catch (workspaceError) {
         await showConfigurationWriteError(key, workspaceError, false);
@@ -102,7 +102,7 @@ export async function updateVsCodeConfig(
 export function configurationWriteErrorMessage(key: string, error: unknown): string {
   const reason = error instanceof Error ? error.message : String(error);
   return [
-    `CONNECT Code could not save setting "connectCode.${key}".`,
+    `Connect Code could not save setting "connectCode.${key}".`,
     configurationWriteAdvice(reason),
     `Reason: ${reason}`,
   ].join(" ");

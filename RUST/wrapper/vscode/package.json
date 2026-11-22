@@ -1,14 +1,14 @@
 {
   "name": "connect-code",
-  "displayName": "CONNECT Code",
+  "displayName": "Connect Code",
   "publisher": "fallenstyner-kr",
   "homepage": "https://github.com/fallenstyner-kr/Connect-Code",
   "repository": {
     "type": "git",
     "url": "https://github.com/fallenstyner-kr/Connect-Code.git"
   },
-  "version": "1.0.0",
-  "coworkVersion": "1.0.0",
+  "version": "1.0.1",
+  "coworkVersion": "1.0.1",
   "description": "%connectCode.description%",
   "license": "MIT",
   "icon": "assets/icon.png",
@@ -143,7 +143,7 @@
       "activitybar": [
         {
           "id": "connect-code-sidebar",
-          "title": "CONNECT Code",
+          "title": "Connect Code",
           "icon": "assets/icon.svg"
         }
       ]

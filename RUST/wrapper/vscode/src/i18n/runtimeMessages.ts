@@ -577,7 +577,7 @@ const RULES: Array<{ re: RegExp; ko: string | ((substring: string, ...groups: st
   { re: /^Plan paused: stopped by user \(user_cancelled\)\.$/, ko: "사용자가 실행을 멈춰 계획을 일시 중지했습니다 (user_cancelled)." },
   // QA1029 CLI-BUG-012: lease 를 잃어 끊긴 중단 — 사용자가 멈춘 것이 아니라는 점과 할 일이 먼저 온다. 영어 사유 원문은 뒤에 둔다.
   { re: /^(Plan|Phase|Goal) paused: this run lost its session run lease \(lease_lost, ([a-z-]+)\) — you did not cancel it\. ([\s\S]+)$/,
-    ko: "실행이 이 대화의 실행 임대(lease)를 잃어 멈췄습니다 — 사용자가 멈춘 것이 아닙니다. 다른 CONNECT-Code 실행(CLI · VS Code 창 · 데스크톱 앱)이 같은 대화를 쓰고 있으면 그것을 끝낸 뒤 재개하세요. (lease_lost, $2) $3" },
+    ko: "실행이 이 대화의 실행 임대(lease)를 잃어 멈췄습니다 — 사용자가 멈춘 것이 아닙니다. 다른 Connect-Code 실행(CLI · VS Code 창 · 데스크톱 앱)이 같은 대화를 쓰고 있으면 그것을 끝낸 뒤 재개하세요. (lease_lost, $2) $3" },
   // QA1029 1.7.4 재검증 DESKTOP-R-004: 종료 코드를 하나도 확인하지 못한 검증 단계.
   { re: /^Phase paused: verification result could not be confirmed — (\d+) check command\(s\) ended with an unknown exit code [\s\S]*? then resume\. ([\s\S]*)$/,
     ko: "검증 결과를 확인할 수 없음 — 검증 명령 $1개가 모두 종료 코드를 알 수 없게 끝났고(`Select-Object -First` 같은 파이프가 출력을 끊음) 통과를 증명한 명령이 없어 이 단계를 검증됨으로 기록하지 않았습니다. `Select-Object -First` 대신 `Select-Object -Last` 를 쓰거나 전체 출력을 파일로 남겨 읽은 뒤 재개하세요. $2" },
@@ -706,8 +706,8 @@ const CONTEXT_STORE_CAUSES: Array<{ re: RegExp; ko: string | ((...groups: string
     ko: "저장소 데이터베이스가 이 작업공간의 git 에 추적되고 있어 열지 않습니다 (tracked-by-git)" },
   { re: /^no store has been created in this workspace yet \(not-created-yet\); it is created on the first run$/,
     ko: "이 작업공간에는 아직 저장소가 없습니다 (not-created-yet). 첫 실행에서 만들어집니다" },
-  { re: /^the store has an older schema; open it once with this version of CONNECT Code to upgrade it \(schema-older\)$/,
-    ko: "저장소의 스키마가 오래된 판입니다. 이 판의 CONNECT Code 로 한 번 열면 올라갑니다 (schema-older)" },
+  { re: /^the store has an older schema; open it once with this version of Connect Code to upgrade it \(schema-older\)$/,
+    ko: "저장소의 스키마가 오래된 판입니다. 이 판의 Connect Code 로 한 번 열면 올라갑니다 (schema-older)" },
   { re: /^the store could not be opened \(([a-z-]+)\); check antivirus real-time scanning, sync-folder exclusions and long paths$/,
     ko: "저장소를 열 수 없습니다 ($1). 백신 실시간 검사 제외 · 동기화 폴더 제외 · 긴 경로를 확인하세요" },
   { re: /^the store is busy \(store-busy\)$/, ko: "저장소가 사용 중입니다 (store-busy)" },
@@ -717,7 +717,7 @@ const CONTEXT_STORE_CAUSES: Array<{ re: RegExp; ko: string | ((...groups: string
     ko: "데이터베이스가 손상됐고 다른 프로세스가 아직 열고 있습니다 (corrupt-writer-alive)" },
   { re: /^the database is damaged and could not be set aside \(corrupt-quarantine-failed\)$/,
     ko: "데이터베이스가 손상됐고 따로 옮겨 두지 못했습니다 (corrupt-quarantine-failed)" },
-  { re: /^the store was created by a newer version of CONNECT Code \(schema-newer\)$/, ko: "더 새 판의 CONNECT Code 가 만든 저장소입니다 (schema-newer)" },
+  { re: /^the store was created by a newer version of Connect Code \(schema-newer\)$/, ko: "더 새 판의 Connect Code 가 만든 저장소입니다 (schema-newer)" },
   { re: /^an unexpected error occurred \(unknown\)$/, ko: "예상하지 못한 오류가 났습니다 (unknown)" },
 ];
 

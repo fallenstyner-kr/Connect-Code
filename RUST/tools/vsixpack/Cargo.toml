@@ -5,7 +5,7 @@
 # 의존성 0 (신규) — zip 0.6 · flate2 1 은 엔진이 이미 쓰는 workspace dep (실측, 05 §2 표).
 [package]
 name = "connect-vsixpack"
-description = "CONNECT Code D-5 패키징 도구 — 스테이징 트리를 .vsix (zip + manifest 2종) 로 조립한다"
+description = "Connect Code D-5 패키징 도구 — 스테이징 트리를 .vsix (zip + manifest 2종) 로 조립한다"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

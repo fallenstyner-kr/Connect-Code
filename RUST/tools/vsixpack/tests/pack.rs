@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 const ORIGINAL_REPO: &str = match option_env!("CONNECT_ORIGINAL_REPO") {
     Some(p) => p,
-    None => "D:/0.Mac_backup/CONNECT-Code_GUI",
+    None => "D:/0.Mac_backup/Connect-Code_GUI",
 };
 
 fn workspace_root() -> PathBuf {
@@ -218,7 +218,7 @@ fn rust_tool_vsix_matches_the_original_item_list_except_the_allowed_two() {
             std::fs::copy(&src_orig, &dest).unwrap();
         } else {
             // vsce license 생성 (원본 VSIX 본문과 같은 MIT 표준).
-            std::fs::write(&dest, "MIT License\n\nCopyright (c) 2026 CONNECT Code\n").unwrap();
+            std::fs::write(&dest, "MIT License\n\nCopyright (c) 2026 Connect Code\n").unwrap();
         }
     }
     // 도구 충실성: 만든 zip 의 항목 == 스테이징 입력 (루트 2종 포함).

@@ -2,7 +2,7 @@
 
 `desktop/test/e2e/launch.ts`에 `CONNECT_CODE_E2E_PACKAGED=1` 모드를 추가해, 기존 E2E
 스위트를 소스 빌드(`out/`)가 아니라 **사용자가 실제로 받는 산출물**(`forge-out/`의
-`CONNECTCode.exe`)에 대해 실행할 수 있게 했다.
+`ConnectCode.exe`)에 대해 실행할 수 있게 했다.
 
 ## 1. 왜 필요했는가
 
@@ -43,7 +43,7 @@ Playwright는 main process에 Node inspector로 부착하는데, 배포 바이�
 바이너리에 대해 확인했다 — `/json/version`이 응답하고 `page` 타깃이 존재한다.
 
 ```text
-CONNECTCode.exe --remote-debugging-port=<free> --user-data-dir=<temp>
+ConnectCode.exe --remote-debugging-port=<free> --user-data-dir=<temp>
   → /json/version 폴링
   → chromium.connectOverCDP()
   → contexts()[0].pages()[0]

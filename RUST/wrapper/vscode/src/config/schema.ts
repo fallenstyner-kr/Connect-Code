@@ -628,6 +628,7 @@ export interface McpServerConfig {
   transport: "stdio" | "http";
   command?: string;
   args?: string[];
+  env?: Record<string, string>;
   url?: string;
   enabled: boolean;
   requestTimeoutMs?: number;
@@ -766,7 +767,7 @@ export interface BrainObsidianSettings {
    * the vault's Obsidian graph view / backlinks work without any Obsidian-specific storage format. */
   emitWikilinks: boolean;
   /** When true, ensure `.obsidian/` exists under the vault path (Obsidian itself owns that
-   * directory's contents on first open; CONNECT never writes fabricated Obsidian internal config). */
+   * directory's contents on first open; Connect never writes fabricated Obsidian internal config). */
   writeObsidianConfig: boolean;
 }
 
@@ -1433,7 +1434,7 @@ export interface MemorySettings {
 export const DEFAULT_PROFILES: ServerProfile[] = [
   { id: "default-openai-compatible", label: "OpenAI-compatible", engine: "openai-compat", baseUrl: "http://127.0.0.1:8000/v1", model: "llama3" },
   { id: "default-anthropic", label: "Anthropic", engine: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-6" },
-  { id: "default-connect-api", label: "CONNECT-API", engine: "openai-compat", baseUrl: "https://api-genai.samsungsdi.net/api/llm/openai", model: "", apiKeyRef: "connectCode.sdiApiKey" },
+  { id: "default-connect-api", label: "Connect-API", engine: "openai-compat", baseUrl: "https://api-genai.samsungsdi.net/api/llm/openai", model: "", apiKeyRef: "connectCode.sdiApiKey" },
 ];
 
 export function normalizeEngine(value: string | undefined): EngineId {
@@ -1950,8 +1951,8 @@ export function createDefaultSettings(overrides: Partial<ConnectSettings> = {}):
       maxReviewRounds: 3,
       applyMergeOnAccept: true,
     },
-    // Plan 94: the plan-lock file is CONNECT-Code's own state, not a Claude Code compat artifact —
-    // it belongs under .connect-code/, matching every other CONNECT-owned store (sessions, plans, undo).
+    // Plan 94: the plan-lock file is Connect-Code's own state, not a Claude Code compat artifact —
+    // it belongs under .connect-code/, matching every other Connect-owned store (sessions, plans, undo).
     planFirst: overrides.planFirst ?? { enabled: false, requireApproval: true, planPath: ".connect-code/current-plan.md", templatePath: ".connect-code/plan-template.md", guardWriteLight: false },
     undo: overrides.undo ?? {
       enabled: true,

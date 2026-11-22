@@ -2,7 +2,7 @@ import type { ToolImplementation, ToolSpec } from "../../specs.js";
 import type { LspAdapter } from "./LspAdapter.js";
 import { LspDegradedAdapter } from "./LspDegradedAdapter.js";
 
-const LSP_UNAVAILABLE = { ok: false as const, reason: "lsp_unavailable", suggestion: "LSP tools require the CONNECT-Code VS Code extension." };
+const LSP_UNAVAILABLE = { ok: false as const, reason: "lsp_unavailable", suggestion: "LSP tools require the Connect-Code VS Code extension." };
 
 const LSP_SPECS: ToolSpec[] = [
   {

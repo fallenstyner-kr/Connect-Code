@@ -626,7 +626,7 @@
 
   // Plan 130 §13 (S-03/S-04): surface the restriction/running reason INLINE (never color-only), and tie
   // it to the select via aria-describedby so it is announced. `unsupported` reads as "N/A" (S-04) — the
-  // provider simply has no CONNECT Think Mode to apply — rather than an alarming "unsupported".
+  // provider simply has no Connect Think Mode to apply — rather than an alarming "unsupported".
   function renderThinkModeBadge(control, select, availability, busy) {
     const badge = $("thinkModeBadge");
     if (!badge) return;

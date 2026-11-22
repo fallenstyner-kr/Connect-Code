@@ -296,7 +296,7 @@ if (added.length > 0) {
   process.exit(1);
 }
 
-process.stdout.write("CONNECT Code production import graph\n");
+process.stdout.write("Connect Code production import graph\n");
 // `reached`는 진입점에서 닿은 **모든** 파일이라 src 밖까지 들어 있다.
 // 전에는 그것을 `allFiles.length`(src만)와 나란히 찍어 526/346처럼 비율이
 // 될 수 없는 수가 나왔다. 게이트는 멀줦했지만, 매번 이상한 수를 보여 주면

@@ -1,6 +1,6 @@
 # Providers (src/providers/)
 
-`src/providers/`는 CONNECT Code가 실제 LLM 백엔드와 대화하는 계층입니다. OpenAI-compatible `/v1` 서버(로컬 LLM, LM Studio, Ollama, OpenRouter 등)와 Anthropic Messages API를 각각의 provider 클래스로 감싸고, 둘 다 `ILLMProvider`라는 공통 계약(`types.ts`)으로 노출합니다. 그 위에 여러 provider 후보 중 하나를 선택하고 실패 시 다음 후보로 넘어가는 Smart Router(`SmartRoutingProvider.ts`), endpoint별 요청 동시성을 측정/제어하는 코디네이터(`ProviderRequestCoordinator.ts`), 메시지/도구 스키마 변환, SSE 파싱, HTTP 타임아웃 처리, 모델 목록 캐시 등 provider 프로토콜의 세부 사항을 흡수하는 보조 모듈들이 있습니다. 이 디렉터리의 provider들은 모두 `ProviderFactory.ts`를 거쳐서만 생성되며, 이 팩토리가 idle timeout 계산과 동시성 코디네이터 wrapping을 한 곳에서 통제합니다.
+`src/providers/`는 Connect Code가 실제 LLM 백엔드와 대화하는 계층입니다. OpenAI-compatible `/v1` 서버(로컬 LLM, LM Studio, Ollama, OpenRouter 등)와 Anthropic Messages API를 각각의 provider 클래스로 감싸고, 둘 다 `ILLMProvider`라는 공통 계약(`types.ts`)으로 노출합니다. 그 위에 여러 provider 후보 중 하나를 선택하고 실패 시 다음 후보로 넘어가는 Smart Router(`SmartRoutingProvider.ts`), endpoint별 요청 동시성을 측정/제어하는 코디네이터(`ProviderRequestCoordinator.ts`), 메시지/도구 스키마 변환, SSE 파싱, HTTP 타임아웃 처리, 모델 목록 캐시 등 provider 프로토콜의 세부 사항을 흡수하는 보조 모듈들이 있습니다. 이 디렉터리의 provider들은 모두 `ProviderFactory.ts`를 거쳐서만 생성되며, 이 팩토리가 idle timeout 계산과 동시성 코디네이터 wrapping을 한 곳에서 통제합니다.
 
 ### `src/providers/types.ts`
 

@@ -1,6 +1,6 @@
 # Engine Tools (src/engine/tools/)
 
-이 디렉터리는 CONNECT Code 런타임이 모델에게 노출하는 모든 도구(tool)의 등록·검증·실행 파이프라인을 담당한다. `specs.ts`가 도구 계약(`ToolSpec`/`ToolImplementation`/`ToolExecutionContext`)과 기본 도구 9종(`BASE_TOOL_SPECS`)을 정의하고, `ToolRegistry`가 이름/alias 충돌을 거부하며 도구를 등록하고, `ToolExecutor`가 입력 정규화 → 스키마 검증 → Plan First 게이트 → 권한 정책 → hook → undo 스냅샷 → retry/watchdog을 거쳐 실제 `execute()`를 호출한다. `ToolVisibilityPolicy`는 registry/executor 자체는 손대지 않고 provider에게 보낼 tool schema 목록만 run purpose(plan-decomposition/goal-iteration)에 따라 축소한다. 실제 도구 구현은 `impls/`(파일 IO·bash·확장 도구) 및 그 하위 `Bash/`(플랫폼별 명령 실행/검증), `Lsp/`(언어 서버 연동), `AstGrep/`(구조적 코드 검색/치환) 네 그룹으로 나뉜다.
+이 디렉터리는 Connect Code 런타임이 모델에게 노출하는 모든 도구(tool)의 등록·검증·실행 파이프라인을 담당한다. `specs.ts`가 도구 계약(`ToolSpec`/`ToolImplementation`/`ToolExecutionContext`)과 기본 도구 9종(`BASE_TOOL_SPECS`)을 정의하고, `ToolRegistry`가 이름/alias 충돌을 거부하며 도구를 등록하고, `ToolExecutor`가 입력 정규화 → 스키마 검증 → Plan First 게이트 → 권한 정책 → hook → undo 스냅샷 → retry/watchdog을 거쳐 실제 `execute()`를 호출한다. `ToolVisibilityPolicy`는 registry/executor 자체는 손대지 않고 provider에게 보낼 tool schema 목록만 run purpose(plan-decomposition/goal-iteration)에 따라 축소한다. 실제 도구 구현은 `impls/`(파일 IO·bash·확장 도구) 및 그 하위 `Bash/`(플랫폼별 명령 실행/검증), `Lsp/`(언어 서버 연동), `AstGrep/`(구조적 코드 검색/치환) 네 그룹으로 나뉜다.
 
 ## 루트 (src/engine/tools/)
 
@@ -433,7 +433,7 @@ LSP(언어 서버) 기반 symbol/definition/reference/rename 도구와 그 adapt
 **역할**: 실제 언어 서버가 없는 호스트(CLI 등)를 위한 fallback 어댑터 — 모든 메서드가 동일한 "unavailable" 오류로 reject한다.
 
 **주요 export**:
-- `class LspDegradedAdapter implements LspAdapter` — `getDiagnostics`/`getDefinition`/`getReferences`/`getSymbols`/`prepareRename`/`rename` 전부 `Promise.reject({ ok: false, reason: "lsp_unavailable", suggestion: "LSP tools require the CONNECT-Code VS Code extension." })`.
+- `class LspDegradedAdapter implements LspAdapter` — `getDiagnostics`/`getDefinition`/`getReferences`/`getSymbols`/`prepareRename`/`rename` 전부 `Promise.reject({ ok: false, reason: "lsp_unavailable", suggestion: "LSP tools require the Connect-Code VS Code extension." })`.
 
 **로직 설명**: `createLspTools()`의 기본 인자로 쓰여, VSIX가 아닌 환경에서 LSP 도구가 등록되더라도 호출 시 일관된 구조화 오류를 반환하게 한다.
 

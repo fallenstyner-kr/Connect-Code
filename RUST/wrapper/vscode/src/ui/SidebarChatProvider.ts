@@ -178,8 +178,8 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     // 첫 이주는 파일이 많으면 수십 초가 걸린다 — 그동안 화면이 멈춘 것처럼 보이지 않게 상태 표시줄에 알린다(끝난 준비는 메모된 Promise 라 깜빡이지 않는다).
     const slow = setTimeout(() => {
       try {
-        // 4차 QA Q4-19: VS Code 표시 언어가 아니라 CONNECT Code 화면 언어 설정(`language`)을 따른다.
-        vscode.window.setStatusBarMessage(hostLanguage(this.settings.language) === "ko" ? "CONNECT Code: 작업공간 데이터를 준비하는 중…" : "CONNECT Code: preparing workspace data…", preparing);
+        // 4차 QA Q4-19: VS Code 표시 언어가 아니라 Connect Code 화면 언어 설정(`language`)을 따른다.
+        vscode.window.setStatusBarMessage(hostLanguage(this.settings.language) === "ko" ? "Connect Code: 작업공간 데이터를 준비하는 중…" : "Connect Code: preparing workspace data…", preparing);
       } catch {
         // 표시일 뿐이다.
       }
@@ -191,7 +191,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
         const shownKey = workspaceRoot + "|" + notice.code;
         if (this.shownWorkspaceDataNotices.has(shownKey)) continue;
         this.shownWorkspaceDataNotices.add(shownKey);
-        const text = `CONNECT Code: ${notice.message[hostLanguage(this.settings.language) === "ko" ? "ko" : "en"]}`;
+        const text = `Connect Code: ${notice.message[hostLanguage(this.settings.language) === "ko" ? "ko" : "en"]}`;
         void (notice.level === "warn" ? vscode.window.showWarningMessage(text) : vscode.window.showInformationMessage(text));
       }
     }
@@ -398,7 +398,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     } catch (error) {
       this.announceSessionRecovery(store);
       if (!(error instanceof SessionArchiveFailedError)) throw error;
-      void Promise.resolve(vscode.window.showWarningMessage(`CONNECT Code: ${error.localized[hostLanguage(this.settings.language) === "ko" ? "ko" : "en"]}`)).catch(() => undefined);
+      void Promise.resolve(vscode.window.showWarningMessage(`Connect Code: ${error.localized[hostLanguage(this.settings.language) === "ko" ? "ko" : "en"]}`)).catch(() => undefined);
       return;
     }
     this.announceSessionRecovery(store);
@@ -569,7 +569,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     const count = Object.keys(backup.settings).length;
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     const uri = await vscode.window.showSaveDialog({
-      title: "CONNECT Code 설정 내보내기",
+      title: "Connect Code 설정 내보내기",
       saveLabel: "설정 저장",
       defaultUri: vscode.Uri.file(path.join(this.workspaceRoot(), `connect-code-settings-${stamp}.json`)),
       filters: { JSON: ["json"] },
@@ -577,16 +577,16 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     if (!uri) return;
     try {
       await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(`${JSON.stringify(backup, null, 2)}\n`));
-      void vscode.window.showInformationMessage(`CONNECT Code: 설정 ${count}개를 내보냈습니다 → ${uri.fsPath}`);
+      void vscode.window.showInformationMessage(`Connect Code: 설정 ${count}개를 내보냈습니다 → ${uri.fsPath}`);
     } catch (error) {
-      void vscode.window.showErrorMessage(`CONNECT Code: 설정을 저장하지 못했습니다. ${errorMessage(error)}`);
+      void vscode.window.showErrorMessage(`Connect Code: 설정을 저장하지 못했습니다. ${errorMessage(error)}`);
     }
   }
 
   /** Load connectCode settings from a JSON file, overwriting current values (import). */
   async importSettingsCommand(): Promise<void> {
     const picked = await vscode.window.showOpenDialog({
-      title: "CONNECT Code 설정 가져오기",
+      title: "Connect Code 설정 가져오기",
       canSelectFiles: true,
       canSelectFolders: false,
       canSelectMany: false,
@@ -599,7 +599,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
       const bytes = await vscode.workspace.fs.readFile(picked[0]);
       parsed = JSON.parse(new TextDecoder().decode(bytes));
     } catch (error) {
-      void vscode.window.showErrorMessage(`CONNECT Code: 설정 파일을 읽을 수 없습니다. ${errorMessage(error)}`);
+      void vscode.window.showErrorMessage(`Connect Code: 설정 파일을 읽을 수 없습니다. ${errorMessage(error)}`);
       return;
     }
     let selection: ReturnType<typeof selectApplicableSettings>;
@@ -616,13 +616,13 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
       };
       selection = selectApplicableSettings(parsed, collectSettingKeys(this.context.extension.packageJSON), userValueOf);
     } catch (error) {
-      void vscode.window.showErrorMessage(`CONNECT Code: ${errorMessage(error)}`);
+      void vscode.window.showErrorMessage(`Connect Code: ${errorMessage(error)}`);
       return;
     }
     // 범위 밖 · 형식이 틀린 값은 쓰지 않고 키와 이유를 말한다 (QA 2026-10-22, V-BUG-005) — 판정은 `selectApplicableSettings`.
     const rejectedNote = describeRejectedSettings(selection.rejected);
     if (selection.entries.length === 0) {
-      void vscode.window.showWarningMessage(`CONNECT Code: 적용할 설정 항목이 없습니다.${rejectedNote}`);
+      void vscode.window.showWarningMessage(`Connect Code: 적용할 설정 항목이 없습니다.${rejectedNote}`);
       return;
     }
     const confirmed = await vscode.window.showWarningMessage(
@@ -643,7 +643,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     }
     this.refreshSettings();
     const skippedNote = selection.skipped.length ? ` (모르는 키 건너뜀 ${selection.skipped.length}개)` : "";
-    const report = `CONNECT Code: 설정 ${applied}개를 가져왔습니다.${skippedNote}${rejectedNote}`;
+    const report = `Connect Code: 설정 ${applied}개를 가져왔습니다.${skippedNote}${rejectedNote}`;
     void (selection.rejected.length ? vscode.window.showWarningMessage(report) : vscode.window.showInformationMessage(report));
   }
 
@@ -808,8 +808,8 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
       this.post({
         type: "error",
         message: korean
-          ? `이 대화를 다른 CONNECT-Code 프로세스(CLI 실행이나 다른 창)가 쓰고 있습니다. 그 실행이 끝나면 풀립니다. 방금 창을 강제로 닫았다면 최대 ${seconds}초 뒤에 풀립니다. 보낸 글은 입력칸으로 되돌렸습니다.`
-          : `This session is being driven by another CONNECT-Code process (a CLI run or another window). It is released when that run finishes, or within ${seconds} seconds if a window was just force-closed. Your message is back in the input box.`,
+          ? `이 대화를 다른 Connect-Code 프로세스(CLI 실행이나 다른 창)가 쓰고 있습니다. 그 실행이 끝나면 풀립니다. 방금 창을 강제로 닫았다면 최대 ${seconds}초 뒤에 풀립니다. 보낸 글은 입력칸으로 되돌렸습니다.`
+          : `This session is being driven by another Connect-Code process (a CLI run or another window). It is released when that run finishes, or within ${seconds} seconds if a window was just force-closed. Your message is back in the input box.`,
       });
       /*
        * 조립된 글(첨부 본문이 펼쳐진 것)이 아니라 사용자가 친 글을 돌려준다 (독립 검토 B LOW-7). 첨부 목록은 웹뷰가 보낼 때 이미 비워 여기서 되살릴 수 없다 — 그렇게 말한다.
@@ -1261,7 +1261,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     // 통합 검토: VS Code 는 창(프로세스)마다 한 번만 알린다 — 보낼 때마다 뜨면 소음이다. 그 뒤로는 `/storage` · doctor 가 보인다.
     const volatileSession = this.volatileSessionAnnounced ? undefined : sessionStore.takeVolatileNotice();
     if (volatileSession) this.volatileSessionAnnounced = true;
-    if (volatileSession) void Promise.resolve(vscode.window.showWarningMessage(`CONNECT Code: ${volatileSession[hostLanguage(this.settings.language) === "ko" ? "ko" : "en"]}`)).catch(() => undefined);
+    if (volatileSession) void Promise.resolve(vscode.window.showWarningMessage(`Connect Code: ${volatileSession[hostLanguage(this.settings.language) === "ko" ? "ko" : "en"]}`)).catch(() => undefined);
     this.activeRunSession = session;
     // Plan 172 §8.3: 세션 적재 직후 압축 블록 조정(블록 모드가 아니면 아무것도 열지 · 쓰지 않는다 — D-14).
     const compressionHandle = contextStoreHandleFor({ settings: runSettings, workspaceRoot, workspaceExplicit: this.hasWorkspaceFolder(), contextStoreHost: this.contextStoreHostInfo() });
@@ -1275,7 +1275,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     const memoryLog = memoryLogFile(workspaceRoot, runSettings.memory.longTerm.path);
     const memoryWarning = memoryLogPathWarning(memoryLog);
     if (memoryWarning && takeMemoryLogPathWarning(memoryLog)) {
-      void Promise.resolve(vscode.window.showWarningMessage(`CONNECT Code: ${memoryWarning[hostLanguage(this.settings.language) === "ko" ? "ko" : "en"]}`)).catch(() => undefined);
+      void Promise.resolve(vscode.window.showWarningMessage(`Connect Code: ${memoryWarning[hostLanguage(this.settings.language) === "ko" ? "ko" : "en"]}`)).catch(() => undefined);
     }
     const recorder = new MemoryRecorder(memoryLog.file, { workspaceRoot });
     const handle = recorder.createHandle({
@@ -1779,7 +1779,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
 
     const folderPath = picked[0].fsPath;
     if (!await updateVsCodeConfig(config, "secondBrain.path", folderPath)) return;
-    void vscode.window.showInformationMessage(`CONNECT Code: Second Brain 폴더가 설정됐습니다 → ${folderPath}`);
+    void vscode.window.showInformationMessage(`Connect Code: Second Brain 폴더가 설정됐습니다 → ${folderPath}`);
   }
 
   /**
@@ -1803,7 +1803,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
       if (!picked || picked.length === 0) return;
       const next = Array.from(new Set([...current, ...picked.map((uri) => uri.fsPath)]));
       if (!await updateVsCodeConfig(config, key, next)) return;
-      void vscode.window.showInformationMessage(`CONNECT Code: ${key} → ${next.length} path(s)`);
+      void vscode.window.showInformationMessage(`Connect Code: ${key} → ${next.length} path(s)`);
       return;
     }
     // Open the dialog at the currently-configured path when one exists, so the user starts where expected.
@@ -1818,7 +1818,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     if (!picked || picked.length === 0) return;
     const target = picked[0].fsPath;
     if (!await updateVsCodeConfig(config, key, target)) return;
-    void vscode.window.showInformationMessage(`CONNECT Code: ${key} → ${target}`);
+    void vscode.window.showInformationMessage(`Connect Code: ${key} → ${target}`);
   }
 
   private async manageSkillsCommand(): Promise<void> {
@@ -1847,7 +1847,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
       const next = Array.from(new Set([...current, ...picked.map((uri) => uri.fsPath)]));
       if (!await updateVsCodeConfig(config, "skills.paths", next)) return;
       const records = await loadSkillsFromPaths(next);
-      void vscode.window.showInformationMessage(`CONNECT Code: ${records.length} skill(s) loaded from ${next.length} path(s).`);
+      void vscode.window.showInformationMessage(`Connect Code: ${records.length} skill(s) loaded from ${next.length} path(s).`);
       return;
     }
     if (action.value === "remove") {
@@ -1858,7 +1858,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
       const next = current.filter((path) => !drop.has(path));
       if (!await updateVsCodeConfig(config, "skills.paths", next)) return;
       const records = await loadSkillsFromPaths(next);
-      void vscode.window.showInformationMessage(`CONNECT Code: ${records.length} skill(s) loaded from ${next.length} path(s).`);
+      void vscode.window.showInformationMessage(`Connect Code: ${records.length} skill(s) loaded from ${next.length} path(s).`);
       return;
     }
     if (action.value === "list") {
@@ -2213,7 +2213,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     const notice = store.lastRecovery();
     if (!notice) return;
     const language = hostLanguage(this.settings.language) === "ko" ? "ko" : "en";
-    const text = `CONNECT Code: ${describeSessionRecovery(notice, language)}`;
+    const text = `Connect Code: ${describeSessionRecovery(notice, language)}`;
     /*
      * 손상은 경고 팝업이다. 다른 작업 폴더 · 프로필의 대화를 기록으로 옮긴 것은 **상태 표시줄**에 잠깐 남긴다 — 여러 창이
      * 같은 홈 `latest.json` 을 번갈아 쓰면 실행마다 일어나는 일이라(대화 id 도 매번 다르다) 팝업이면 소음이 된다
@@ -2237,7 +2237,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
   private announceSessionSaveRelocation(store: FileSessionStore, saved: boolean): void {
     // 4차 QA 재검토: 대화 내용을 잃지 않으려고 새 id 이력으로 따로 남겼으면 알린다(두 판이 갈라졌다).
     const preserved = store.takePreservedNotice();
-    if (preserved) void Promise.resolve(vscode.window.showWarningMessage(`CONNECT Code: ${preserved[hostLanguage(this.settings.language) === "ko" ? "ko" : "en"]}`)).catch(() => undefined);
+    if (preserved) void Promise.resolve(vscode.window.showWarningMessage(`Connect Code: ${preserved[hostLanguage(this.settings.language) === "ko" ? "ko" : "en"]}`)).catch(() => undefined);
     const relocation = store.takeSaveRelocation();
     if (!relocation) {
       if (saved) this.announcedSaveRelocations.delete(store.path);
@@ -2247,8 +2247,8 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     this.announcedSaveRelocations.add(relocation.from);
     this.announcedSaveRelocations.add(relocation.to);
     const text = hostLanguage(this.settings.language) === "ko"
-      ? `CONNECT Code: 대화를 ${relocation.from} 에 저장하지 못해 ${relocation.to} 에 저장했습니다. 파일이 읽기 전용이거나 권한이 없는지 확인하세요 — 고치지 않으면 다시 열 때 이 대화가 보이지 않을 수 있습니다.`
-      : `CONNECT Code: could not save this chat to ${relocation.from}, so it was saved to ${relocation.to}. Check whether the file is read-only or lacks permission — otherwise this chat may not appear when you reopen it.`;
+      ? `Connect Code: 대화를 ${relocation.from} 에 저장하지 못해 ${relocation.to} 에 저장했습니다. 파일이 읽기 전용이거나 권한이 없는지 확인하세요 — 고치지 않으면 다시 열 때 이 대화가 보이지 않을 수 있습니다.`
+      : `Connect Code: could not save this chat to ${relocation.from}, so it was saved to ${relocation.to}. Check whether the file is read-only or lacks permission — otherwise this chat may not appear when you reopen it.`;
     void Promise.resolve(vscode.window.showWarningMessage(text)).catch(() => undefined);
   }
 
@@ -2458,7 +2458,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
       onIgnored: (key) => {
         if (this.reportedIgnoredWorkspaceKeys.has(key)) return;
         this.reportedIgnoredWorkspaceKeys.add(key);
-        console.warn(`[CONNECT Code] 작업공간 설정 connectCode.${key} 를 무시했습니다 — 저장소가 정할 수 없는 값이거나 작업공간 밖을 가리킵니다.`);
+        console.warn(`[Connect Code] 작업공간 설정 connectCode.${key} 를 무시했습니다 — 저장소가 정할 수 없는 값이거나 작업공간 밖을 가리킵니다.`);
       },
     };
   }

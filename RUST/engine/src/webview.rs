@@ -832,7 +832,7 @@ mod tests {
         let ko = i18n_message(&s, &Some("ko-KR".into()));
         assert_eq!(ko["locale"], json!("ko"));
         assert!(ko["bundle"].as_object().unwrap().len() >= en["bundle"].as_object().unwrap().len());
-        assert_eq!(en["bundle"]["app.name"], json!("CONNECT Code"));
+        assert_eq!(en["bundle"]["app.name"], json!("Connect Code"));
     }
 
     #[test]

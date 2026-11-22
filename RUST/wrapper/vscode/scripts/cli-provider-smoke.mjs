@@ -35,7 +35,7 @@ assert(models.stdout.trim() === "steering-test", `models output mismatch: ${mode
  * 종전에는 `--session` 없이 돌아 **공유 기본 세션**(`~/.connect-code/sessions/latest.json`)을
  * 잡으려 했다. 그런데 그 세션은 사용자가 앱을 켜 두면 VSIX 호스트가 실행 임차권을 쥐고
  * 30초마다 갱신한다. 그래서 개발자가 창을 열어 둔 동안 이 스크립트는 **항상**
- * "Another CONNECT-Code run is already active for this session" 으로 실패했다.
+ * "Another Connect-Code run is already active for this session" 으로 실패했다.
  *
  * 임차권 자체는 옳게 동작하고 있었다 — 두 호스트가 한 세션을 동시에 몰지 못하게 막는 것이
  * 그것의 일이다. 고칠 곳은 잠금이 아니라 **자기 세션을 쓰지 않던 이 스크립트**다.
@@ -54,7 +54,7 @@ const lastMessage = requests[0].messages.at(-1);
 assert(lastMessage?.role === "user", "provider request did not end with user message");
 assert(lastMessage?.content === "provider smoke prompt", "provider request prompt mismatch");
 
-process.stdout.write("CONNECT Code CLI provider smoke\n");
+process.stdout.write("Connect Code CLI provider smoke\n");
 process.stdout.write("models: ok\n");
 process.stdout.write("chat: ok\n");
 process.stdout.write("provider request log: ok\n");

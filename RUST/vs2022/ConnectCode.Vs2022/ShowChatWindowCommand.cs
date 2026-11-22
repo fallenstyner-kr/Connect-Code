@@ -7,7 +7,7 @@ using Task = System.Threading.Tasks.Task;
 namespace ConnectCode.Vs2022
 {
     /// <summary>
-    /// "보기 &gt; 다른 창 &gt; CONNECT Code" 명령.
+    /// "보기 &gt; 다른 창 &gt; Connect Code" 명령.
     ///
     /// 창을 띄우면서 <b>솔루션 경로를 창에 알려 주는 것</b>이 이 명령이 하는 두 번째 일이다.
     /// 창이 스스로 알아낼 수도 있지만, 솔루션 서비스는 UI 스레드에서만 안전하므로 이미
@@ -40,7 +40,7 @@ namespace ConnectCode.Vs2022
             ThreadHelper.ThrowIfNotOnUIThread();
             var window = _package.FindToolWindow(typeof(ChatToolWindow), 0, true) as ChatToolWindow;
             if (window == null || window.Frame == null)
-                throw new NotSupportedException("CONNECT Code 창을 만들지 못했습니다.");
+                throw new NotSupportedException("Connect Code 창을 만들지 못했습니다.");
 
             // 배선은 한 곳에서만 한다 — Plan 154. 예전에는 이 다섯 줄이 여기 있었고,
             // VS 가 복원한 창은 이 명령을 거치지 않아 배선이 비어 있었다.

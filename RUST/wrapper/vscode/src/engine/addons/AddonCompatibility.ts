@@ -92,7 +92,7 @@ export function classifyInstructionFrontmatter(fields: ReadonlyMap<string, Front
         mark("adapted", "model-hint-ignored");
         break;
       case "mcp":
-        // CONNECT 스킬 frontmatter 의 내장 MCP 블록. 외부 애드온에서는 서버를 띄우지 않는다(레코드에서 지운다).
+        // Connect 스킬 frontmatter 의 내장 MCP 블록. 외부 애드온에서는 서버를 띄우지 않는다(레코드에서 지운다).
         mark("adapted", "embedded-mcp-ignored");
         break;
       default:

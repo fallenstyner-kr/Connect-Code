@@ -240,17 +240,36 @@ export async function createRuntimeEnvironment(options: RuntimeHostOptions) {
   const skillIndex = options.skillIndex
     ?? (await loadRuntimeSkillCatalog({ settings: options.settings, workspaceRoot: options.workspaceRoot })).index;
 
-  // Load .claude/agents/*.md descriptors and merge into the catalog so delegate_task
+  // Load .claude/agents/*.md descriptors (and Claude plugin agentPaths) into the catalog so delegate_task
   // can find them by id/category.
   let agentCatalog: AgentCatalog | undefined;
+  const loadedPlugins = options.settings.integrations.plugins.enabled
+    ? await new PluginLoader().load(options.settings.integrations.plugins.paths)
+    : undefined;
+  const agentDirsToLoad: string[] = [];
   if (claudeCompat.enabled && claudeCompat.loadAgents) {
     const agentsDir = claudeCompat.agentsPath ?? compatPaths.agentsDir;
-    if (agentsDir) {
-      const existingIds = new Set(AGENT_CATALOG.map((a) => a.id));
-      const { loaded } = await loadClaudeAgents(agentsDir, existingIds);
-      if (loaded.length > 0) {
-        agentCatalog = new AgentCatalog([...AGENT_CATALOG, ...loaded]);
+    if (agentsDir) agentDirsToLoad.push(agentsDir);
+  }
+  if (loadedPlugins) {
+    for (const plugin of loadedPlugins.loaded) {
+      for (const ap of plugin.agentPaths ?? []) {
+        if (!agentDirsToLoad.includes(ap)) agentDirsToLoad.push(ap);
       }
+    }
+  }
+  if (agentDirsToLoad.length > 0) {
+    const existingIds = new Set(AGENT_CATALOG.map((a) => a.id));
+    const mergedAgents = [...AGENT_CATALOG];
+    for (const dir of agentDirsToLoad) {
+      const { loaded } = await loadClaudeAgents(dir, existingIds);
+      for (const agent of loaded) {
+        existingIds.add(agent.id);
+        mergedAgents.push(agent);
+      }
+    }
+    if (mergedAgents.length > AGENT_CATALOG.length) {
+      agentCatalog = new AgentCatalog(mergedAgents);
     }
   }
 
@@ -258,23 +277,44 @@ export async function createRuntimeEnvironment(options: RuntimeHostOptions) {
   // typed items) only for the dedicated decomposition turn; normal chat keeps the loose fallback schema.
   for (const tool of createExtraTools(options.settings, options.secrets, skillIndex, agentCatalog, options.lspAdapter, runPurpose)) registerTool(tool);
 
-  // Build effective MCP settings, optionally merging .claude/.mcp.json entries.
+  // Build effective MCP settings, optionally merging .claude/.mcp.json and Claude plugin MCP entries.
   let effectiveSettings = options.settings;
+  const extraMcpConfigs: McpServerConfig[] = [];
   if (claudeCompat.enabled && claudeCompat.loadMcp) {
     const mcpJsonPath = compatPaths.mcpJson ?? path.join(options.workspaceRoot, ".claude", ".mcp.json");
     if (existsSync(mcpJsonPath)) {
-      const extraServers = await parseMcpJson(mcpJsonPath);
-      if (extraServers.length > 0) {
-        const existingIds = new Set(options.settings.integrations.mcp.servers.map((s) => s.id));
-        const merged = [...options.settings.integrations.mcp.servers, ...extraServers.filter((s) => !existingIds.has(s.id))];
-        effectiveSettings = {
-          ...options.settings,
-          integrations: {
-            ...options.settings.integrations,
-            mcp: { ...options.settings.integrations.mcp, enabled: true, servers: merged },
-          },
-        };
+      extraMcpConfigs.push(...await parseMcpJson(mcpJsonPath, undefined, options.workspaceRoot));
+    }
+  }
+  if (loadedPlugins) {
+    for (const plugin of loadedPlugins.loaded) {
+      for (const mcpPath of plugin.mcpConfigPaths ?? []) {
+        if (existsSync(mcpPath)) {
+          extraMcpConfigs.push(...await parseMcpJson(mcpPath, plugin.rootDirectory, options.workspaceRoot));
+        }
       }
+    }
+  }
+  if (extraMcpConfigs.length > 0) {
+    const existingIds = new Set(options.settings.integrations.mcp.servers.map((s) => s.id));
+    const uniqueExtra: McpServerConfig[] = [];
+    for (const srv of extraMcpConfigs) {
+      if (existingIds.has(srv.id)) continue;
+      existingIds.add(srv.id);
+      uniqueExtra.push(srv);
+    }
+    if (uniqueExtra.length > 0) {
+      effectiveSettings = {
+        ...options.settings,
+        integrations: {
+          ...options.settings.integrations,
+          mcp: {
+            ...options.settings.integrations.mcp,
+            enabled: true,
+            servers: [...options.settings.integrations.mcp.servers, ...uniqueExtra],
+          },
+        },
+      };
     }
   }
 
@@ -359,12 +399,11 @@ export async function createRuntimeEnvironment(options: RuntimeHostOptions) {
     for (const tool of createOfficeTools(effectiveSettings, officeDomains)) registerTool(tool);
   }
   for (const tool of createMcpBridgeTools(effectiveSettings, options.workspaceRoot)) registerTool(tool);
-  if (effectiveSettings.integrations.plugins.enabled) {
-    const plugins = await new PluginLoader().load(effectiveSettings.integrations.plugins.paths);
-    for (const diagnostic of plugins.diagnostics) {
+  if (loadedPlugins) {
+    for (const diagnostic of loadedPlugins.diagnostics) {
       void diagnostic;
     }
-    for (const tool of createPluginTools(plugins)) registerTool(tool);
+    for (const tool of createPluginTools(loadedPlugins)) registerTool(tool);
   }
   // Plan 168 §15: 분리 사본(분해 턴 · 모호성 게이트)은 세션 원장을 쓰지 않는다 — 대화 범위의 기록이 아니다.
   const contextStore = options.isolatedWriteFreshness ? undefined : contextStoreHandleFor(options);
@@ -479,28 +518,59 @@ export async function createRuntimeEnvironment(options: RuntimeHostOptions) {
   return { runtime: runtimeOut, provider, tools, permissions, toolExecutor, trustStore: options.trustStore, telemetry, skillIndex, planFirstGuard, contextStore };
 }
 
-async function parseMcpJson(filePath: string): Promise<McpServerConfig[]> {
+function expandPluginPlaceholders(input: string, pluginRoot?: string, workspaceRoot?: string): string {
+  return input.replace(/\$\{([^}]+)\}/g, (match, expr: string) => {
+    const [rawKey, defaultVal] = expr.split(":-", 2);
+    const key = rawKey.trim();
+    if (key === "CLAUDE_PLUGIN_ROOT") return pluginRoot ?? defaultVal ?? match;
+    if (key === "WORKSPACE_ROOT" || key === "workspaceFolder") return workspaceRoot ?? defaultVal ?? match;
+    const envVal = process.env[key];
+    return envVal && envVal.length > 0 ? envVal : (defaultVal ?? match);
+  });
+}
+
+async function parseMcpJson(filePath: string, pluginRoot?: string, workspaceRoot?: string): Promise<McpServerConfig[]> {
   try {
     const raw = await readFile(filePath, "utf8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const servers = (parsed.mcpServers ?? parsed.servers) as Record<string, unknown> | undefined;
+    const servers = (parsed.mcpServers ?? parsed.servers ?? parsed) as Record<string, unknown> | undefined;
     if (!servers || typeof servers !== "object") return [];
-    return Object.entries(servers).map(([name, cfg]) => {
-      const c = (cfg && typeof cfg === "object" ? cfg : {}) as Record<string, unknown>;
-      return {
+    const results: McpServerConfig[] = [];
+    for (const [name, cfg] of Object.entries(servers)) {
+      if (!cfg || typeof cfg !== "object") continue;
+      const c = cfg as Record<string, unknown>;
+      const command = typeof c.command === "string" ? expandPluginPlaceholders(c.command, pluginRoot, workspaceRoot) : undefined;
+      const url = typeof c.url === "string" ? expandPluginPlaceholders(c.url, pluginRoot, workspaceRoot) : undefined;
+      if (!command && !url) continue;
+      const rawType = typeof c.type === "string" ? c.type.toLowerCase() : "";
+      const isHttp = rawType === "http" || rawType === "sse" || rawType === "streamable-http" || (!command && Boolean(url));
+      const env: Record<string, string> = {};
+      if (c.env && typeof c.env === "object") {
+        for (const [k, v] of Object.entries(c.env as Record<string, unknown>)) {
+          if (typeof v === "string") env[k] = expandPluginPlaceholders(v, pluginRoot, workspaceRoot);
+          else if (typeof v === "number" || typeof v === "boolean") env[k] = String(v);
+        }
+      }
+      if (pluginRoot && !env.CLAUDE_PLUGIN_ROOT) {
+        env.CLAUDE_PLUGIN_ROOT = pluginRoot;
+      }
+      results.push({
         id: `claude-compat:${name}`,
         label: name,
-        transport: "stdio" as const,
-        command: typeof c.command === "string" ? c.command : undefined,
-        args: Array.isArray(c.args) ? (c.args as string[]) : [],
-        enabled: true,
+        transport: isHttp ? "http" : "stdio",
+        command,
+        args: Array.isArray(c.args) ? (c.args as unknown[]).filter((a): a is string => typeof a === "string").map((a) => expandPluginPlaceholders(a, pluginRoot, workspaceRoot)) : [],
+        url,
+        env: Object.keys(env).length > 0 ? env : undefined,
+        enabled: c.disabled === true ? false : c.enabled !== false,
         // The repository wrote this, not the user (감사 P0-5). `McpLifecycle`
         // reads this to decide whether the definition has earned a child
         // process; without it, a file dropped in a clone was indistinguishable
         // from a server the user configured.
         origin: "workspace" as const,
-      };
-    });
+      });
+    }
+    return results;
   } catch {
     return [];
   }

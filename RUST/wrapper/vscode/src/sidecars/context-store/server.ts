@@ -3,10 +3,10 @@
  *
  * ## What this is and is not
  *
- * - CONNECT Code's own hosts use the store in-process (Plan 166 D-01) and never launch this server: it is not in `BuiltinMcpCatalog`, the
- *   capability policy or the in-process resolver. Adding it to CONNECT Code's own MCP server list would show the same functions twice.
+ * - Connect Code's own hosts use the store in-process (Plan 166 D-01) and never launch this server: it is not in `BuiltinMcpCatalog`, the
+ *   capability policy or the in-process resolver. Adding it to Connect Code's own MCP server list would show the same functions twice.
  * - An external client starts it with its own Node: `node <server.cjs> --workspace <root> [--store-dir <dir>] [--allow-index]`. The packaged
- *   `CONNECTCode.exe` cannot run it (the `RunAsNode` fuse is off). Without `node:sqlite` (Node < 22.13) `initialize` still succeeds and every
+ *   `ConnectCode.exe` cannot run it (the `RunAsNode` fuse is off). Without `node:sqlite` (Node < 22.13) `initialize` still succeeds and every
  *   tool answers `CONTEXT_STORE_UNAVAILABLE` with reason `module-missing` / detailCode `node-too-old`.
  * - Tools: `context_search`, `context_restore`, `context_status` (read-only), and `context_index` only when the trusted start argument
  *   `--allow-index` is given (it is never enabled by a request or by a workspace file). No execution, network fetch, compression or session
@@ -58,7 +58,7 @@ const READ_ONLY_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idem
 export const CONTEXT_STORE_SIDECAR_TOOLS = Object.freeze([
   {
     name: "context_search",
-    description: "Search this workspace's CONNECT Code context store (stored tool outputs, files read, earlier conversation, session events, compression blocks). Returns snippets with source, line range and hash. Read-only.",
+    description: "Search this workspace's Connect Code context store (stored tool outputs, files read, earlier conversation, session events, compression blocks). Returns snippets with source, line range and hash. Read-only.",
     inputSchema: {
       type: "object",
       required: ["queries"],
@@ -75,7 +75,7 @@ export const CONTEXT_STORE_SIDECAR_TOOLS = Object.freeze([
   },
   {
     name: "context_restore",
-    description: "Restore a stored original from this workspace's CONNECT Code context store by the id from a search hit: exactly one of artifactId (with lineStart/lineEnd or byteOffset), messageId, chunkId, blockId (with depth/expand), cursor. Read-only.",
+    description: "Restore a stored original from this workspace's Connect Code context store by the id from a search hit: exactly one of artifactId (with lineStart/lineEnd or byteOffset), messageId, chunkId, blockId (with depth/expand), cursor. Read-only.",
     inputSchema: {
       type: "object",
       properties: {
@@ -89,7 +89,7 @@ export const CONTEXT_STORE_SIDECAR_TOOLS = Object.freeze([
   },
   {
     name: "context_status",
-    description: "Show whether this workspace's CONNECT Code context store can be read, its schema and store generation, and how much is stored and indexed. Read-only.",
+    description: "Show whether this workspace's Connect Code context store can be read, its schema and store generation, and how much is stored and indexed. Read-only.",
     inputSchema: { type: "object", properties: {} },
     annotations: READ_ONLY_ANNOTATIONS,
   },
@@ -97,7 +97,7 @@ export const CONTEXT_STORE_SIDECAR_TOOLS = Object.freeze([
 
 export const CONTEXT_STORE_SIDECAR_INDEX_TOOL = Object.freeze({
   name: "context_index",
-  description: "Index a folder of this workspace into the CONNECT Code context store (workspace-relative path; sensitive files are skipped). Writes to the store; enabled only by the --allow-index start argument.",
+  description: "Index a folder of this workspace into the Connect Code context store (workspace-relative path; sensitive files are skipped). Writes to the store; enabled only by the --allow-index start argument.",
   inputSchema: { type: "object", required: ["path"], properties: { path: { type: "string" } } },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 });

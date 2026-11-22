@@ -183,7 +183,7 @@ export const EXTRA_TOOL_SPECS: ToolSpec[] = [
     name: "brain_write",
     description: "Save a concept into the Second Brain vault (OKF markdown + frontmatter) for later recall. Secrets are redacted automatically. Use to persist durable knowledge (decisions, conventions, gotchas), not transient chatter.",
     inputSchema: { type: "object", required: ["content"], properties: { content: { type: "string" }, title: { type: "string" }, description: { type: "string", description: "One-sentence OKF description." }, tags: { type: "array", items: { type: "string" } }, question: { type: "string", description: "Optional originating question/prompt stored with the answer." } } },
-    // write-light: CONNECT-managed memory persistence (like the capture hook), not arbitrary workspace
+    // write-light: Connect-managed memory persistence (like the capture hook), not arbitrary workspace
     // file writing. Allowed in workspaceWrite, blocked in readOnly.
     permission: "write-light",
     hostSupport: { vsix: true, cli: true },

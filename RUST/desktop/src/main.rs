@@ -1,4 +1,4 @@
-//! CONNECT Code Rust 데스크톱 — WebView2 창 + 설정 + 인프로세스 엔진.
+//! Connect Code Rust 데스크톱 — WebView2 창 + 설정 + 인프로세스 엔진.
 //!
 //! 하네스(`connect-harness`)와 같은 스레드 모델:
 //!   - **메인 스레드**: tao 이벤트 루프 + WebView2.
@@ -212,7 +212,7 @@ fn run_desktop(ctx: &Ctx) {
     let window = Arc::new(
         WindowBuilder::new()
             // 어느 폴더에서 일하는지 창 제목에 보인다 (화면 안에는 표시할 자리가 없다).
-            .with_title(format!("CONNECT Code — {}", ctx.workspace))
+            .with_title(format!("Connect Code — {}", ctx.workspace))
             .with_window_icon(window_icon)
             .with_inner_size(Size::Physical(PhysicalSize::new(init_w, init_h)))
             .with_resizable(true)
@@ -475,7 +475,7 @@ fn run_desktop(ctx: &Ctx) {
                     {
                         ctx_w.workspace = new_ws;
                         sync_api_key_secret(&ctx_w.config_file, &ctx_w.workspace);
-                        let _ = proxy_w.send_event(Cmd::SetTitle(format!("CONNECT Code — {}", ctx_w.workspace)));
+                        let _ = proxy_w.send_event(Cmd::SetTitle(format!("Connect Code — {}", ctx_w.workspace)));
                     }
                 }
                 let _ = eval_call(
@@ -1006,7 +1006,7 @@ fn run_desktop(ctx: &Ctx) {
                         ctx_w.workspace = new_ws.clone();
                         *ctx_w.workspace_shared.lock().unwrap() = new_ws;
                         sync_api_key_secret(&ctx_w.config_file, &ctx_w.workspace);
-                        let _ = proxy_w.send_event(Cmd::SetTitle(format!("CONNECT Code — {}", ctx_w.workspace)));
+                        let _ = proxy_w.send_event(Cmd::SetTitle(format!("Connect Code — {}", ctx_w.workspace)));
                         send_workspace_tree(&ctx_w, &proxy_w);
                         send_header(&ctx_w, &proxy_w);
                         let _ = eval_call(
@@ -1038,7 +1038,7 @@ fn run_desktop(ctx: &Ctx) {
                             ctx_w.workspace = new_ws.clone();
                             *ctx_w.workspace_shared.lock().unwrap() = new_ws;
                             sync_api_key_secret(&ctx_w.config_file, &ctx_w.workspace);
-                            let _ = proxy_w.send_event(Cmd::SetTitle(format!("CONNECT Code — {}", ctx_w.workspace)));
+                            let _ = proxy_w.send_event(Cmd::SetTitle(format!("Connect Code — {}", ctx_w.workspace)));
                             send_workspace_tree(&ctx_w, &proxy_w);
                             send_header(&ctx_w, &proxy_w);
                             let _ = eval_call(
@@ -1791,7 +1791,7 @@ fn export_chat_to(messages: &[Value], dir: &std::path::Path) -> std::io::Result<
     if messages.is_empty() {
         return Ok(None);
     }
-    let mut out = String::from("# CONNECT Code 대화\n");
+    let mut out = String::from("# Connect Code 대화\n");
     for m in messages {
         let who = if m["role"] == "user" { "사용자" } else { "어시스턴트" };
         out.push_str(&format!("\n## {who}\n\n{}\n", m["content"].as_str().unwrap_or("")));
@@ -3083,6 +3083,37 @@ fn skills_view(config_file: &str, workspace: &str) -> Value {
     for p in &paths {
         roots.push(std::path::PathBuf::from(p));
     }
+    // integrations.plugins.paths 에 등록된 플러그인/마켓플레이스(.claude-plugin/marketplace.json 등)의 스킬 경로도 합류.
+    let plugins_enabled = cfg
+        .pointer("/integrations/plugins/enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if plugins_enabled {
+        if let Some(ppaths) = cfg
+            .pointer("/integrations/plugins/paths")
+            .and_then(|a| a.as_array())
+        {
+            let ws_path = std::path::Path::new(workspace);
+            let resolved_paths: Vec<std::path::PathBuf> = ppaths
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|p| {
+                    let pb = std::path::PathBuf::from(p);
+                    if pb.is_absolute() { pb } else { ws_path.join(pb) }
+                })
+                .collect();
+            let mut loader = connect_engine::plugin::PluginLoader::new();
+            for plugin in loader.load(&resolved_paths).loaded {
+                if !plugin.skill_paths.is_empty() {
+                    for sp in plugin.skill_paths {
+                        roots.push(std::path::PathBuf::from(sp));
+                    }
+                } else if let Some(root) = plugin.root_directory {
+                    roots.push(std::path::Path::new(&root).join("skills"));
+                }
+            }
+        }
+    }
     let mut loaded = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
     for root in roots {
@@ -3470,7 +3501,7 @@ fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              Add-Type -AssemblyName System.Windows.Forms; \
              $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.Description = 'CONNECT Code 작업 폴더 선택'; \
+             $d.Description = 'Connect Code 작업 폴더 선택'; \
              $d.ShowNewFolderButton = $true; \
              if (Test-Path -LiteralPath '{escaped_dir}') {{ $d.SelectedPath = '{escaped_dir}' }}; \
              if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"

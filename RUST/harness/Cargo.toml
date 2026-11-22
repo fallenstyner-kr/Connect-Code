@@ -1,6 +1,6 @@
 [package]
 name = "connect-harness"
-description = "CONNECT Code Rust harness — WebView2 button-click verification host"
+description = "Connect Code Rust harness — WebView2 button-click verification host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

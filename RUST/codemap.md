@@ -1,5 +1,5 @@
 # Code Map — RUST
-# RUST Code Map — CONNECT Code 재구현
+# RUST Code Map — Connect Code 재구현
 
 ## 구조
 
@@ -33,7 +33,7 @@ RUST/
 | `control.rs` | 조종 파일 처리, inbox 폴링 |
 | `i18n.rs` | 국제화 (ko-KR, en-US) — 정규식 키 1종 (`Unknown command: …`) 분기로 보유 (원본 runtimeMessages.ts:565) |
 | `mcp.rs` | MCP 프로토콜, stdio/HTTP 전송 (`headers` 지원, `McpManager::from_settings_and_workspace`/`merge_configs` 로 Claude Code 호환 MCP 서버 병합) |
-| `claude_compat.rs` | **Claude Code 호환 계층** — `.mcp.json` · `.claude/settings*.json` · `~/.claude.json` · `.claude-plugin/plugin.json` · `.claude/skills/` · `.claude/commands/` · `~/.claude/` 자동 탐색, `${CLAUDE_PLUGIN_ROOT}`/`${VAR:-default}` 변수 전개, `.connect-code/claude-addons.json` 등록 저장소, `/addons` (`list|status|register|unregister|inspect`) 및 `/<cmd>` 커맨드 `$ARGUMENTS` 전개 |
+| `claude_compat.rs` | **Claude Code 호환 계층** — `.mcp.json` · `.claude/settings*.json` · `~/.claude.json` · `.claude-plugin/{plugin,marketplace}.json` · `~/.claude/plugins/{installed_plugins,known_marketplaces}.json` · `~/.claude/plugins/cache/` · `skills/` · `commands/` · `agents/` 자동 탐색, `${CLAUDE_PLUGIN_ROOT}` 치환 및 `CLAUDE_PLUGIN_ROOT` env 주입, `.connect-code/claude-addons.json` 등록·활성 토글 저장소, `/plugin` · `/addons` (`list|status|install|uninstall|enable|disable|search|marketplace|inspect`) 및 `/<cmd>` 커맨드 `$ARGUMENTS` 전개 |
 | `compact.rs` | 컨텍스트 압축, 토큰 보정, **`preflight_gate` = 송신 전 컨텍스트 게이트 단일 진입점** (p9 판정 + p11 창 학습 + p17 아는 창 + p18 안전 경계 + 품질 게이트) |
 | `journal.rs` | 이벤트 저널, 세션 리듀서 |
 | `gate.rs` | 도구 출력 게이트, 원본 보관 |
@@ -50,7 +50,7 @@ RUST/
 | `integrations.rs` | Calendar, Telegram, Firecrawl — 상태 도구 5종 배선됨 (p20 디스패치 + tools.rs), secrets 는 파일 저장소, 실제 나감은 SafeFetch 경로 |
 | `optional_feature_status.rs` | 원본 `OptionalFeatureStatus.ts` 조합 모듈 — 12줄 순서 그대로 + `DOCTOR_LINES_ALREADY_PRINTED` 5종 필터 (실행 배선: doctor.rs) |
 | `web_search.rs` | DuckDuckGo 웹 검색 |
-| `plugin.rs` | 플러그인 매니페스트 파싱 + Loader/Sandbox/Tools (p6) — 실행 배선: agent.rs → `ToolExecutor::register_plugin_tools` |
+| `plugin.rs` | 플러그인 매니페스트 파싱(`plugin.json` · `.claude-plugin/{plugin,marketplace}.json` · `.codex-plugin/plugin.json`) + Loader/Sandbox/Tools (`skill_paths`/`command_paths`/`agent_paths`/`mcp_config_paths` 수집) — 실행 배선: `tools.rs::build_active_skill_index` · `register_plugin_tools` · `mcp.rs` |
 | `memory.rs` | ProjectMemory |
 | `slash.rs` | 슬래시 명령 레지스트리 |
 | `env_vars.rs` | CONNECT_ 환경 변수 파싱 — `Settings::load` 의 env 경로 (파일·시크릿 우선, env 폴백) |

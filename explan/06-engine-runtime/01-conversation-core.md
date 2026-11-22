@@ -8,14 +8,14 @@
 
 ### `src/engine/runtime/ConversationRuntime.ts`
 
-**역할**: 대화 한 턴(run)을 관장하는 CONNECT Code의 핵심 실행 루프. 프롬프트 조립부터 provider 스트리밍, tool call 실행, 모든 종류의 정체/반복 감지와 유계 복구, run-start/mid-run/idle/overflow 4갈래 컨텍스트 압축 트리거, 최종 `RuntimeSummary` 조립까지 전부 `ConversationRuntime.run()` 메서드 하나 안에서 처리되는 약 1,960줄짜리 파일이다.
+**역할**: 대화 한 턴(run)을 관장하는 Connect Code의 핵심 실행 루프. 프롬프트 조립부터 provider 스트리밍, tool call 실행, 모든 종류의 정체/반복 감지와 유계 복구, run-start/mid-run/idle/overflow 4갈래 컨텍스트 압축 트리거, 최종 `RuntimeSummary` 조립까지 전부 `ConversationRuntime.run()` 메서드 하나 안에서 처리되는 약 1,960줄짜리 파일이다.
 
 **주요 export**:
 - `interface ConversationRuntimeOptions` — `provider`/`tools`/`toolExecutor`/`settings`/`session?`/`telemetry?`/`hookExecutor?`/`runPurpose?`/`contextWindowRegistry?`/`serverCapabilityProbe?`/`tokenCalibrationStore?`/`iterationDelayWaiter?`. `iterationDelayWaiter`(Plan 132)는 **테스트 전용 seam**이다 — production 조립(`createRuntimeEnvironment`)은 넘기지 않아 rate-limit backoff와 같은 abort-aware `sleep`을 쓰고, 회귀 테스트만 이걸 주입해 벽시계 대신 호출 횟수/인자로 검증한다. `runPurpose`(`ToolRunPurpose`)는 `plan-decomposition`/`plan-phase`/`goal-iteration` 등 오케스트레이션 turn 종류를 userPromptSubmit/stop 훅과 no-tool 판정, terminal-control 판정에 전달한다. `contextWindowRegistry`가 있으면 학습된 window 한도로 압축 크기를 조정하고 `context_overflow` 에러에서 새 한도를 학습한다(없으면 선언된 window만 사용). (Plan 167) `serverCapabilityProbe`(`ServerCapabilityProbe` — `createRuntimeEnvironment` 가 `contextWindow.serverProbe` 가 꺼지지 않았고 작업공간이 있을 때만 만든다)가 있으면 run 시작에 서버가 알린 창을 한 번 조회해 압축 창에 반영하고, `tokenCalibrationStore`(`TokenCalibrationStore`)가 있으면 응답마다 토큰 추정 보정 표본을 기록한다. 둘 다 없으면 종전 동작이다.
 - `class ConversationRuntime`
   - `constructor(options: ConversationRuntimeOptions)` — 필드는 `options`만 보관, 나머지는 인스턴스 상태(`pendingSteers`, `backgroundTasks`)뿐이다.
   - `steer(text: string): void` — 실행 중인 run에 mid-run steering 텍스트를 큐잉(`pendingSteers` 배열). 큐가 `MAX_PENDING_STEERS`(32)를 넘으면 가장 오래된 항목을 버린다(misbehaving client로부터 무제한 증가 방지).
-  - `run(request: ConversationRunRequest, onEvent: (event: RuntimeEvent) => void): Promise<RuntimeSummary>` — 아래 "로직 설명" 참고. CONNECT Code의 실질적인 "한 번의 LLM 왕복+도구 실행" 단위다.
+  - `run(request: ConversationRunRequest, onEvent: (event: RuntimeEvent) => void): Promise<RuntimeSummary>` — 아래 "로직 설명" 참고. Connect Code의 실질적인 "한 번의 LLM 왕복+도구 실행" 단위다.
   - `flushBackgroundTasks(timeoutMs = 35000): Promise<void>` — Second Brain 요약 등 run 종료 후에도 계속 진행 중인 fire-and-forget 백그라운드 작업을, 개별 작업 실패는 무시(swallow)하면서, 전체 타임아웃(`Promise.race`)으로 상한을 두고 대기한다. 테스트/호스트 종료 시 결정성 확보용.
   - `private drainSteer(): string | undefined` — `pendingSteers.shift()`.
   - `private providerSpecs(): ToolSpec[]`(2026-11-08 T1b) — 모델에게 보내는 도구 목록. `providerVisibleSpecs(registry.specs(), runPurpose, { disabledTools: settings.permissions.toolAccess.disabledTools })` 이고, 송신 · 사전 측정 · 보정 키 · 저장소 도구 가시성 · 시스템 프롬프트 판정 7곳이 모두 이것을 쓴다(같은 목록을 보게). `run` 이 시작할 때 이름 지정 강제 도구(`toolChoice: { name }`, 요청 또는 프롬프트 추론)를 `forcedToolName` 에 두고 `keep` 으로 넘긴다 — 꺼진 도구여도 목록에 남아 서버가 400 을 주지 않고, 불리면 실행 거부가 이유를 말한다.

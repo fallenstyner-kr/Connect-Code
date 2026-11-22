@@ -1,6 +1,6 @@
 import type { FileEdit, LspAdapter, LspDiagnostic, LspLocation, LspSymbol, Position } from "./LspAdapter.js";
 
-const UNAVAILABLE = { ok: false, reason: "lsp_unavailable", suggestion: "LSP tools require the CONNECT-Code VS Code extension." };
+const UNAVAILABLE = { ok: false, reason: "lsp_unavailable", suggestion: "LSP tools require the Connect-Code VS Code extension." };
 
 export class LspDegradedAdapter implements LspAdapter {
   async getDiagnostics(_uri?: string): Promise<LspDiagnostic[]> {

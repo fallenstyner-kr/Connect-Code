@@ -68,7 +68,7 @@ node scripts\build-vsix-win.mjs --clean         # 이전 .vsix 정리 후 빌드
 ```
 
 - 사전 조건: `RUST/wrapper/vscode/node_modules` 설치 (프로젝트 로컬 — 전역 설치 금지). ✅ 이미 있음.
-  단 이 node_modules는 **원본 저장소(`D:\0.Mac_backup\CONNECT-Code_GUI`)로 연결**돼 있어 패키징 단계의
+  단 이 node_modules는 **원본 저장소(`D:\0.Mac_backup\Connect-Code_GUI`)로 연결**돼 있어 패키징 단계의
   `mcp:verify`(npm 트리 점검)가 원본 경로에서 실패한다 (2026-11-20 실측, exit 1) — 컴파일까지는 정상.
 - 산출물: `vsix\connect-code-<ver>.vsix` (빌드 스크립트가 루트에서 전달 폴더로 **옮긴다**).
 - 설치: `code --install-extension vsix\connect-code-<ver>.vsix` 또는 VS Code → Extensions → ⋯ → Install from VSIX.
@@ -93,7 +93,7 @@ cd RUST\wrapper\vs2022
 - 타깃 .NET Framework 4.7.2 · VSSDK buildtools 17.9.3168 (**NuGet** — 오프라인이면 막힘).
 - 상태: restore 는 성공했으나 위 `out\cli.js` 게이트에서 정지 (설계대로 조용한 빈 VSIX 대신 멈춘 것).
   정식 VS 2022 미설치(BuildTools 18.8.2만) → 이 머신에서 **완결 빌드 미검증**.
-- 사용: 설치 후 Visual Studio 2022 → 보기 > 다른 창 > CONNECT Code.
+- 사용: 설치 후 Visual Studio 2022 → 보기 > 다른 창 > Connect Code.
 
 ---
 

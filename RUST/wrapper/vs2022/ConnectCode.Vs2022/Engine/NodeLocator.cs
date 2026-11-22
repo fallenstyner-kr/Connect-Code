@@ -253,7 +253,7 @@ namespace ConnectCode.Vs2022.Engine
         public static string DescribeFailure(Result result)
         {
             var sb = new StringBuilder();
-            sb.Append("Node.js 를 찾지 못했습니다. CONNECT Code 엔진은 Node 로 실행됩니다.");
+            sb.Append("Node.js 를 찾지 못했습니다. Connect Code 엔진은 Node 로 실행됩니다.");
             sb.Append(Environment.NewLine).Append(Environment.NewLine);
             sb.Append("Node.js LTS 를 설치한 뒤 Visual Studio 를 다시 시작하세요 — ");
             sb.Append("이미 떠 있는 Visual Studio 는 설치 관리자가 바꾼 PATH 를 알지 못합니다.");

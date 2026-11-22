@@ -79,7 +79,7 @@ function powershellScript(command: string): string {
    * 실측(v55): 똑같은 `& 'pwd'` 를
    *
    * ```text
-   * exit 없음        → Path ---- D:\0.Mac_backup\CONNECT-Code_GUI
+   * exit 없음        → Path ---- D:\0.Mac_backup\Connect-Code_GUI
    * exit 즉시(종전)  → (빈 출력), 종료 코드 0
    * ```
    *

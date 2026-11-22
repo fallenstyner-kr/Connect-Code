@@ -163,7 +163,7 @@
 
 *모듈 상수/헬퍼(비-export)*
 - `DEFAULT_CLI_WORKER_TIMEOUT_MS`(30분), `CLI_WORKER_MAX_BUFFER`(10MB), `AGENT_RESULT_COMMIT_MARKER`(`"connect-code agent result"` — `commitWorktreeChanges`의 커밋 메시지와 `hasCommittedWorktreeChanges`의 증거 확인이 이 상수 하나를 공유해 구조적으로 어긋나지 않음), `NON_RETRYABLE_WORKER_FAILURES`(`worker_never_started`/`worker_heartbeat_lost`/`worker_idle_hung`/`worker_abandoned` — 환경이 응답하지 않은 것이므로 재시도해도 소용없어 리뷰 라운드를 소모하지 않고 즉시 실패), `AGENT_DEPTH_ENV`/`MAX_AGENT_DEPTH`(재귀 스폰 1단계로 제한), `SUBAGENT_MAX_ITERATIONS`(기본 30, env override 가능 — 대화형 기본 8보다 훨씬 큼).
-- `commitWorktreeChanges(task): Promise<void>` — non-git이면 no-op; `.connect-code/`(및 `.gitignore`) 제외한 실제 변경(`hasNonConnectChanges`)이 없으면 no-op; 있으면 `git add -A -- . :(exclude).connect-code :(exclude).connect-code/**` 후 인라인 identity/gpgsign/hooksPath 오버라이드로 커밋; 커밋 후 재확인해서 여전히 non-connect 변경이 남아있으면 throw(Plan 124 R-09/V-11 — CONNECT 자신의 런타임 아티팩트가 에이전트 브랜치의 payload가 되어 병합 시 사용자 워크스페이스에 세션 파일이 떨어지는 것 방지).
+- `commitWorktreeChanges(task): Promise<void>` — non-git이면 no-op; `.connect-code/`(및 `.gitignore`) 제외한 실제 변경(`hasNonConnectChanges`)이 없으면 no-op; 있으면 `git add -A -- . :(exclude).connect-code :(exclude).connect-code/**` 후 인라인 identity/gpgsign/hooksPath 오버라이드로 커밋; 커밋 후 재확인해서 여전히 non-connect 변경이 남아있으면 throw(Plan 124 R-09/V-11 — Connect 자신의 런타임 아티팩트가 에이전트 브랜치의 payload가 되어 병합 시 사용자 워크스페이스에 세션 파일이 떨어지는 것 방지).
 - `hasNonConnectChanges(porcelain): boolean` — `git status --porcelain` 출력에서 `.connect-code/`와 `.gitignore` 경로를 제외한 나머지 변경이 있는지 판정. `applyAgentBranchMerges`의 clean-tree 게이트와 `commitWorktreeChanges`의 커밋 여부 판정이 이 한 함수를 공유.
 - `runGitWorker(cwd, args)` — `execFile("git", ...)` 프라미스 래퍼(WorktreeManager.ts의 동명 `runGit`과 별개 구현).
 

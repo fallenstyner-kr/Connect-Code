@@ -183,7 +183,7 @@
 
 ### `src/engine/runtime/OmcAgentCatalog.ts`
 
-**역할**: OMC(oh-my-claudecode) 호환 에이전트 역할/티어를 CONNECT 자체 에이전트 카테고리에 매핑한 정적 조회 카탈로그(29개 역할). 라우팅 힌트일 뿐 엔진의 1급 값은 아니다.
+**역할**: OMC(oh-my-claudecode) 호환 에이전트 역할/티어를 Connect 자체 에이전트 카테고리에 매핑한 정적 조회 카탈로그(29개 역할). 라우팅 힌트일 뿐 엔진의 1급 값은 아니다.
 
 **주요 export**:
 - `type AgentTier = "low" | "medium" | "high" | "none"`
@@ -206,7 +206,7 @@
 
 ### `src/engine/runtime/OmcHookCatalog.ts`
 
-**역할**: OMC 호환 11개 훅 이벤트의 현재 CONNECT 배선 상태(active/partial/planned)를 선언하는 정적 카탈로그.
+**역할**: OMC 호환 11개 훅 이벤트의 현재 Connect 배선 상태(active/partial/planned)를 선언하는 정적 카탈로그.
 
 **주요 export**:
 - `type HookStatus = "active" | "partial" | "planned"`

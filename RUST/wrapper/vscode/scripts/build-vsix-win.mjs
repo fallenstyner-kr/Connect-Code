@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * build-vsix-win.mjs — CONNECT Code VSIX 빌드 스크립트 (Windows 전용)
+ * build-vsix-win.mjs — Connect Code VSIX 빌드 스크립트 (Windows 전용)
  *
  * 왜 별도 스크립트인가:
  *   build-vsix.mjs는 `npm run typecheck/compile/package`를 호출하고, 이 npm 스크립트들은
@@ -146,7 +146,7 @@ async function main() {
   const opts = parseArgs(process.argv);
 
   log(`\n${BOLD}╔══════════════════════════════════════╗`);
-  log(`║  CONNECT Code VSIX 빌드 (Windows)     ║`);
+  log(`║  Connect Code VSIX 빌드 (Windows)     ║`);
   log(`╚══════════════════════════════════════╝${RESET}\n`);
 
   if (process.platform !== "win32") {

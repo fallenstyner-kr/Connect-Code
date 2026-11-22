@@ -23,7 +23,7 @@ namespace ConnectCode.Vs2022
 
         public ChatToolWindow() : base(null)
         {
-            Caption = "CONNECT Code";
+            Caption = "Connect Code";
             _control = new ChatToolWindowControl();
             Content = _control;
         }

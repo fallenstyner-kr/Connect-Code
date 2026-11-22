@@ -20,12 +20,12 @@ namespace ConnectCode.Vs2022
     [Guid(PackageGuidString)]
     // 110/112 는 VSPackage.resx 의 항목이다 — 도움말 > Visual Studio 정보 에 뜨는 이름과 설명.
     // 이 특성이 참조하는 리소스가 없으면 그 화면이 빈칸으로 뜬다.
-    [InstalledProductRegistration("#110", "#112", "1.0.0")]
+    [InstalledProductRegistration("#110", "#112", "1.0.1")]
     [ProvideMenuResource("Menus.ctmenu", 1)]
-    // 도구 > 옵션 > CONNECT Code > 연결 (Plan 136 D-1)
-    [ProvideOptionPage(typeof(Options.ConnectCodeOptionsPage), "CONNECT Code", "1. 연결", 0, 0, true)]
-    // 도구 > 옵션 > CONNECT Code > 도구 (Plan 140) — package.json 에서 생성된 25키.
-    [ProvideOptionPage(typeof(Options.ConnectCodeToolsOptionsPage), "CONNECT Code", "2. 도구", 0, 0, true)]
+    // 도구 > 옵션 > Connect Code > 연결 (Plan 136 D-1)
+    [ProvideOptionPage(typeof(Options.ConnectCodeOptionsPage), "Connect Code", "1. 연결", 0, 0, true)]
+    // 도구 > 옵션 > Connect Code > 도구 (Plan 140) — package.json 에서 생성된 25키.
+    [ProvideOptionPage(typeof(Options.ConnectCodeToolsOptionsPage), "Connect Code", "2. 도구", 0, 0, true)]
     // Style=Tabbed + Window=솔루션 탐색기 GUID → 오른쪽 도킹 영역에 탭으로 붙는다.
     [ProvideToolWindow(typeof(ChatToolWindow),
         Style = VsDockStyle.Tabbed,
@@ -150,7 +150,7 @@ namespace ConnectCode.Vs2022
             control.OpenOptionsRequested += OpenOptions;
         }
 
-        /// <summary>도구 &gt; 옵션 &gt; CONNECT Code 를 연다. 웹뷰의 설정·프로필 버튼이 여기로 온다.</summary>
+        /// <summary>도구 &gt; 옵션 &gt; Connect Code 를 연다. 웹뷰의 설정·프로필 버튼이 여기로 온다.</summary>
         public void OpenOptions()
         {
             ThreadHelper.ThrowIfNotOnUIThread();

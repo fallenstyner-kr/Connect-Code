@@ -5,7 +5,7 @@ using Microsoft.VisualStudio.Shell;
 namespace ConnectCode.Vs2022.Options
 {
     /// <summary>
-    /// 도구 &gt; 옵션 &gt; CONNECT Code &gt; 도구 — Plan 140.
+    /// 도구 &gt; 옵션 &gt; Connect Code &gt; 도구 — Plan 140.
     ///
     /// 이 클래스는 <b>속성을 하나도 갖지 않는다.</b> 화면에 걸리는 것은 생성된
     /// <see cref="ToolSettings"/> 이고, <see cref="AutomationObject"/> 를 그것으로 바꾸면
@@ -44,7 +44,7 @@ namespace ConnectCode.Vs2022.Options
                     (IServiceProvider)Site ?? ServiceProvider.GlobalProvider,
                     "도구 설정을 저장하지 않았습니다." + Environment.NewLine + Environment.NewLine
                         + string.Join(Environment.NewLine, problems),
-                    "CONNECT Code",
+                    "Connect Code",
                     Microsoft.VisualStudio.Shell.Interop.OLEMSGICON.OLEMSGICON_WARNING,
                     Microsoft.VisualStudio.Shell.Interop.OLEMSGBUTTON.OLEMSGBUTTON_OK,
                     Microsoft.VisualStudio.Shell.Interop.OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);

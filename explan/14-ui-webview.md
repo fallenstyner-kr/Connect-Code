@@ -165,7 +165,7 @@ WebviewHtml.ts (renderWebviewHtml) ──generates──> HTML sent to the webvi
 
 - **S-01/S-02 (`main.js` `renderThinkMode`)**: 개별 `<option>`을 disabled로 만들던 코드(`optOn.disabled`/`optAuto.disabled = restrictedToOff`)를 제거했다. disabled 옵션은 native select가 클릭을 조용히 무시하고("환경 변경 시 클릭 불가"), 선택된 옵션이 disabled면 일부 webview 테마에서 빈 표시/무반응이 된다. 이제 세 옵션 모두 항상 선택 가능하고 `select.value = configuredMode`로 표시 값은 언제나 유효한 enabled 옵션이다. 미지원 프로필에서 ON/AUTO를 고르면 host `SidebarChatProvider.setThinkMode`의 availability-guard가 거부하고 `postThinkModeState`로 authoritative 상태를 재전송해 selector를 복원한다.
 - **S-03 (`renderThinkModeBadge`)**: `#thinkModeBadge`에 사유를 인라인으로 표시한다 — busy(실행 중), unsupported, blocked, conditional 각각에 대해 i18n 문자열을 넣고, 배지가 있을 때만 `aria-describedby="thinkModeBadge"`를 select에 건다(색상 단독 의존 금지). 배지가 비면 `aria-describedby`를 제거.
-- **S-04**: `unsupported` 배지 문구는 "N/A"(en)/"해당 없음"(ko) — 추론은 하지만 CONNECT Think Mode(Anthropic budget)가 적용 불가한 provider라는 뜻을 오해 없이 전달. 판정 로직(`resolveThinkModeViewState`)은 불변.
+- **S-04**: `unsupported` 배지 문구는 "N/A"(en)/"해당 없음"(ko) — 추론은 하지만 Connect Think Mode(Anthropic budget)가 적용 불가한 provider라는 뜻을 오해 없이 전달. 판정 로직(`resolveThinkModeViewState`)은 불변.
 - **HTML/CSS/i18n**: `index.html`·`WebviewHtml.ts` 두 소스에 `<span id="thinkModeBadge">` 추가(select 다음, `#contextGauge` 앞), `main.css`에 `.think-mode-badge`(기본 숨김, `.has-badge`일 때 표시) 스타일, `en.ts`/`ko.ts`에 `thinkMode.badge.*` 문자열.
 
 ## 10회차 권장 1~3 + R10-4 (2026-08-24)

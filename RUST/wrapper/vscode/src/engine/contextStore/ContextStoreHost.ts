@@ -104,8 +104,8 @@ export function unavailableCause(detailCode: StoreDetailCode, host: ContextStore
     case "quota-exceeded": return "the store reached contextStore.maxTotalMiB (quota-exceeded)";
     case "corrupt-writer-alive": return "the database is damaged and another process still has it open (corrupt-writer-alive)";
     case "corrupt-quarantine-failed": return "the database is damaged and could not be set aside (corrupt-quarantine-failed)";
-    case "schema-newer": return "the store was created by a newer version of CONNECT Code (schema-newer)";
-    case "schema-older": return "the store has an older schema; open it once with this version of CONNECT Code to upgrade it (schema-older)";
+    case "schema-newer": return "the store was created by a newer version of Connect Code (schema-newer)";
+    case "schema-older": return "the store has an older schema; open it once with this version of Connect Code to upgrade it (schema-older)";
     default: return "an unexpected error occurred (unknown)";
   }
 }

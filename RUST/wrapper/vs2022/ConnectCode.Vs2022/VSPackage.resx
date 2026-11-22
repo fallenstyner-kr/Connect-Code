@@ -75,7 +75,7 @@
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
   <data name="110" xml:space="preserve">
-    <value>CONNECT Code</value>
+    <value>Connect Code</value>
   </data>
   <data name="112" xml:space="preserve">
     <value>로컬 LLM 기반 AI 코딩 에이전트를 Visual Studio 2022 사이드 창에서 사용합니다.</value>

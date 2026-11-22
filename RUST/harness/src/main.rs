@@ -1,4 +1,4 @@
-//! CONNECT Code Rust 하네스 — WebView2 버튼-클릭 검증 호스트.
+//! Connect Code Rust 하네스 — WebView2 버튼-클릭 검증 호스트.
 //!
 //! 원본 `vs2022/ConnectCode.Vs2022.Harness/Program.cs` 의 재구현.
 //!
@@ -91,7 +91,7 @@ fn run_harness(ctx: &Ctx) {
     let mut builder = EventLoopBuilder::<Cmd>::with_user_event();
     let event_loop: EventLoop<Cmd> = builder.build();
     let window = WindowBuilder::new()
-        .with_title("CONNECT Harness")
+        .with_title("Connect Harness")
         .with_inner_size(Size::Physical(PhysicalSize::new(900, 900)))
         .with_position(Position::Physical(PhysicalPosition::new(-32000, -32000)))
         .with_decorations(false)

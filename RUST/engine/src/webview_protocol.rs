@@ -3,7 +3,7 @@
 //! 이 모듈은 엔진이 내보내는 모든 웹뷰 메시지 타입을 정의하고,
 //! 각 타입의 필드 모양이 원본과 일치하는지 검증하는 시험을 제공한다.
 //!
-//! 원본 기준: `D:\0.Mac_backup\CONNECT-Code_GUI\src\ui\webview\types.ts`
+//! 원본 기준: `D:\0.Mac_backup\Connect-Code_GUI\src\ui\webview\types.ts`
 //! (커밋 444e4cb, v8.1.0-336, 2026-11-12)
 
 use serde_json::{json, Value};

@@ -1,7 +1,7 @@
 //! MCP (Model Context Protocol) 연동 — 원본 `src/engine/mcp` 의 핵심.
 //!
 //! 외부 MCP 서버(stdio/HTTP)를 설정에서 읽어 연결하고, 그 도구들을
-//! CONNECT Code 의 도구 레지스트리에 브리지한다.
+//! Connect Code 의 도구 레지스트리에 브리지한다.
 //! - `McpClient` — JSON-RPC 2.0 클라이언트(initialize/listTools/callTool).
 //! - `McpStdioTransport` — stdio 프로세스, JSON Lines 봉투.
 //! - `McpHttpTransport` — HTTP POST, reqwest, localhost 한정(SSRF 방지).
@@ -785,7 +785,7 @@ pub struct McpManager {
 }
 
 impl McpServerConfig {
-    /// CONNECT Code 배열 항목과 Claude Code 맵 항목(`{"type":"sse","disabled":true,"env":{...}}`)을
+    /// Connect Code 배열 항목과 Claude Code 맵 항목(`{"type":"sse","disabled":true,"env":{...}}`)을
     /// 동일한 `McpServerConfig` 로 정규화한다.
     pub fn from_flexible_value(
         v: &Value,
@@ -899,7 +899,7 @@ impl McpManager {
 
     /// 설정 JSON + Claude Code 호환 계층(`.mcp.json`, `.claude/settings*.json`,
     /// `~/.claude.json`, 플러그인/등록 애드온)을 합쳐 `McpManager` 를 생성한다.
-    /// 동일 이름 서버는 CONNECT Code 설정이 우선한다.
+    /// 동일 이름 서버는 Connect Code 설정이 우선한다.
     pub fn from_settings_and_workspace(settings: &Value, cwd: &Path) -> Self {
         let mcp_enabled = settings["integrations"]["mcp"]["enabled"]
             .as_bool()
@@ -910,7 +910,7 @@ impl McpManager {
         }
         let default_timeout = settings["integrations"]["mcp"]["defaultRequestTimeoutMs"].as_u64();
         let claude_entries = crate::claude_compat::discover_claude_mcp_servers(cwd, None);
-        let extra: Vec<McpServerConfig> = claude_entries
+        let mut extra: Vec<McpServerConfig> = claude_entries
             .into_iter()
             .map(|mut e| {
                 if e.config.request_timeout_ms.is_none() {
@@ -919,6 +919,44 @@ impl McpManager {
                 e.config
             })
             .collect();
+        // integrations.plugins.paths 에 등록된 플러그인/마켓플레이스의 `.mcp.json` / `mcpServers` 도 병합.
+        let plugins_enabled = settings
+            .pointer("/integrations/plugins/enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if plugins_enabled {
+            if let Some(ppaths) = settings
+                .pointer("/integrations/plugins/paths")
+                .and_then(|v| v.as_array())
+            {
+                let resolved_paths: Vec<std::path::PathBuf> = ppaths
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|p| crate::tools::resolve(cwd, p))
+                    .collect();
+                let mut loader = crate::plugin::PluginLoader::new();
+                for plugin in loader.load(&resolved_paths).loaded {
+                    let root = plugin.root_directory.as_deref().map(Path::new);
+                    for mp in &plugin.mcp_config_paths {
+                        let p = Path::new(mp);
+                        if let Ok(raw) = std::fs::read_to_string(p) {
+                            for mut e in crate::claude_compat::parse_claude_mcp_json(
+                                &raw,
+                                p.parent().or(root),
+                                cwd,
+                                p,
+                                &format!("plugin:{}", plugin.name),
+                            ) {
+                                if e.config.request_timeout_ms.is_none() {
+                                    e.config.request_timeout_ms = default_timeout;
+                                }
+                                extra.push(e.config);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         mgr.merge_configs(extra);
         mgr
     }

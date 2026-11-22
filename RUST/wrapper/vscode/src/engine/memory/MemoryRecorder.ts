@@ -196,7 +196,7 @@ function createRecordHandle(ctx: RecordContext): RecordHandle {
 
 function ensureDocument(content: string): string {
   const today = new Date().toISOString().slice(0, 10);
-  const base = content.trimEnd() || `# CONNECT Code 작업 기록\n\n작성일: ${today}\n최종 갱신일: ${today}`;
+  const base = content.trimEnd() || `# Connect Code 작업 기록\n\n작성일: ${today}\n최종 갱신일: ${today}`;
   let next = base;
   if (!next.includes(AUTO_BEGIN) || !next.includes(AUTO_END)) {
     next = `${next}\n\n${AUTO_BEGIN}\n${AUTO_END}`;

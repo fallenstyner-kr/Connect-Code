@@ -9,7 +9,7 @@
       <Button guid="guidConnectCodeCmdSet" id="ShowChatWindowCommandId" priority="0x0100" type="Button">
         <Parent guid="guidSHLMainMenu" id="IDG_VS_WNDO_OTRWNDWS1" />
         <Strings>
-          <ButtonText>CONNECT Code</ButtonText>
+          <ButtonText>Connect Code</ButtonText>
         </Strings>
       </Button>
       <!--
@@ -19,7 +19,7 @@
       <Button guid="guidConnectCodeCmdSet" id="AskAboutSelectionCommandId" priority="0x0100" type="Button">
         <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_CODEWIN" />
         <Strings>
-          <ButtonText>CONNECT Code 에 묻기</ButtonText>
+          <ButtonText>Connect Code 에 묻기</ButtonText>
         </Strings>
       </Button>
     </Buttons>

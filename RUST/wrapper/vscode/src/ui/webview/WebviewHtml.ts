@@ -20,7 +20,7 @@ export function renderWebviewHtml(options: WebviewHtmlOptions): string {
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${options.cspSource} data:; style-src ${options.cspSource} 'unsafe-inline'; script-src ${options.cspSource} 'nonce-${nonce}'; font-src ${options.cspSource};">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="stylesheet" href="${options.styleUri}">
-  <title>CONNECT Code</title>
+  <title>Connect Code</title>
   <style>
     /* inline fallback so the welcome card always shows even if external CSS fails to load */
     html, body { height: 100%; margin: 0; }
@@ -53,7 +53,7 @@ export function renderWebviewHtml(options: WebviewHtmlOptions): string {
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark">*</span>
-      <span id="brandName" data-i18n="app.name">CONNECT Code</span>
+      <span id="brandName" data-i18n="app.name">Connect Code</span>
       <!-- 지금 대화의 이름 (2026-11-18). 있으면 앱 이름 자리에 보인다(main.js renderChatTitle). -->
       <span id="chatTitle" class="chat-title" hidden></span>
     </div>
@@ -94,7 +94,7 @@ export function renderWebviewHtml(options: WebviewHtmlOptions): string {
     <section id="chat" class="chat" aria-live="polite">
       <div class="welcome">
         <div class="welcome-mark">*</div>
-        <h1 data-i18n="welcome.title">CONNECT Code</h1>
+        <h1 data-i18n="welcome.title">Connect Code</h1>
         <p data-i18n="welcome.subtitle">Understands your project, writes code, and runs the tasks you approve.</p>
         <div class="welcome-examples">
           <button type="button" class="welcome-example" data-i18n="welcome.example1">Explain how this project is structured</button>

@@ -28,8 +28,8 @@ import { isWorkspaceForbiddenSetting, isWorkspaceGuardedSetting, isWorkspaceRela
 /** 작업공간 층이 이 값을 받지 않을 때 사용자에게 보이는 안내 — 키 이름만 싣는다(값 · 경로는 싣지 않는다). */
 export function workspacePinnedNotice(key: string): string {
   return isWorkspaceRelativePathKey(key)
-    ? `CONNECT Code: 작업공간 설정의 connectCode.${key} 는 작업공간 안의 상대 경로만 받습니다. 바꾸지 않았습니다 — 다른 위치는 사용자 설정에서 정하세요.`
-    : `CONNECT Code: 이 작업공간의 설정이 connectCode.${key} 를 더 엄격한 값으로 고정하고 있어 바꾸지 않았습니다. `
+    ? `Connect Code: 작업공간 설정의 connectCode.${key} 는 작업공간 안의 상대 경로만 받습니다. 바꾸지 않았습니다 — 다른 위치는 사용자 설정에서 정하세요.`
+    : `Connect Code: 이 작업공간의 설정이 connectCode.${key} 를 더 엄격한 값으로 고정하고 있어 바꾸지 않았습니다. `
       + `작업공간 설정(.vscode/settings.json)에서 그 값을 지우면 사용자 설정이 적용됩니다.`;
 }
 
@@ -41,7 +41,7 @@ export function workspacePinnedNotice(key: string): string {
  * `.vscode/settings.json` 을 고쳤는데 화면 어디에도 그 사실이 없었다. 그래서 그 경우에만 알린다. 키 이름만 싣는다.
  */
 export function workspaceWriteNotice(key: string): string {
-  return `CONNECT Code: 이 작업공간의 설정(.vscode/settings.json)이 connectCode.${key} 를 정하고 있어 그 파일에 저장했습니다 — `
+  return `Connect Code: 이 작업공간의 설정(.vscode/settings.json)이 connectCode.${key} 를 정하고 있어 그 파일에 저장했습니다 — `
     + `작업공간 설정이 사용자 설정보다 우선합니다. 모든 작업공간에 같은 값을 쓰려면 그 줄을 지우고 사용자 설정에서 정하세요.`;
 }
 

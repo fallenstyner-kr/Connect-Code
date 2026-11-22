@@ -4,7 +4,7 @@
 
 ## 원본 저장소
 
-- **저장소**: `D:\0.Mac_backup\CONNECT-Code_GUI`
+- **저장소**: `D:\0.Mac_backup\Connect-Code_GUI`
 - **커밋**: `32965b854871a9c5c2d87a5d23ab13c2392b4d09`
 - **태그**: `v8.1.0-330-g32965b8`
 - **브랜치**: `master`
@@ -29,7 +29,8 @@
   - **BUG-012 [S1] (engine/src/config.rs)**: KNOWN_TOP_KEYS 에 "desktopUi", "promptLibrary" 를 추가해 데스크톱 실행마다 채팅창에 뜨던 알 수 없는 설정 키(무시됨): desktopUi 경고 카드 제거.
   - **BUG-013 [S1] (desktop/src/overlay_enhancements.js)**: .topbar { flex: 0 0 auto !important; flex-shrink: 0 !important; height: auto !important } 적용으로 2줄 툴바가 좌측 탐색기 헤더(◀ 작업 폴더 탐색기)를 덮어쓰던 레이아웃 겹침(overlap: false) 해결.
   - **BUG-014 [S1] (desktop/src/main.rs)**: Windows Job Object (ttach_kill_on_close_job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)를 앱 진입점에 귀속시켜 강제 종료·크래시 시에도 상주 데몬(connect-engine --daemon) 고아 프로세스가 남지 않게 보장(실측 ENG_BEFORE=1 → ENG_AFTER=0).
-  - **BUG-015 [S2] (webview/i18n/ko.json · en.json · desktop/src/main.rs)**: 누락된 utoScroll.label("자동 스크롤" / "Auto-scroll") 키를 추가하고 eady 시 webview::i18n_message 를 전송해 원시 i18n 키 노출 제거.
+  - **BUG-015 [S2] (webview/i18n/ko.json · en.json · desktop/src/main.rs)**: 누락된 utoScroll.label("자동 스크롤" / "Auto-scroll") 키를 추가하고 
+eady 시 webview::i18n_message 를 전송해 원시 i18n 키 노출 제거.
   - **BUG-016 [S2] (desktop/src/main.rs)**: modelSelected 수신 시 updateConnectionStatus 를 즉시 호출해 상단 연결 상태 칩의 모델명 동기화.
   - **BUG-017 [S2] (desktop/src/main.rs · workspace_ops.rs)**: 탐색기 무시 목록에 control.inbox, LOG 및 루트 session.json, control.json 을 추가해 사용자 파일 트리 오염 제거.
   - **BUG-018 [S2] (desktop/src/overlay_enhancements.js)**: .connect-perf-badge 를 display: flex; width: fit-content; margin-top: 8px 로 변경해 응답 텍스트와 같은 줄에 붙지 않고 별도 줄에 표시.
@@ -44,9 +45,13 @@
   - **BUG-005 [S2] (desktop/src/overlay_enhancements.js)**: setSlashCommands 가 SlashCommandRegistry::quickpicks() 의 { commands: [...] } 객체와 배열 형식을 모두 수용해 엔진의 16종 슬래시 명령어 전체를 자동완성에 노출.
   - **BUG-006 [S1] (engine/src/agent.rs)**: --daemon 상주 루프가 다음 프롬프트 턴을 시작할 때 디스크에서 UndoManager::load(&cwd) 및 TrustStore::load(&cwd) 를 재로드하여 유휴 중 데스크톱 UI 에서 실행한 Undo/Redo 및 신뢰 규칙 변경이 덮어써지지 않게 수정.
   - **BUG-007 [S2] (engine/src/agent.rs · engine/tests/warm_daemon.rs)**: 데몬 2번째 이후 턴의 RunHistory::start 를 실제 프롬프트 디큐 직후에 호출해 LOG/run-history.jsonl 에 "(daemon-turn)" 대신 실제 질문이 기록되게 수정.
-  - **BUG-008 [S1] (desktop/src/main.rs)**: Ctx.latest_prompt 를 추가하고 매 streamEnd 마다 새 egenerationId 를 발급해 해당 턴의 질문에 매핑함으로써 상주 데몬 2번째 이후 답변의 [R](다시 생성) 버튼이 정확한 질문을 재실행하도록 수정.
-  - **BUG-009 [S2] (engine/src/agent.rs)**: --daemon 모드에서 프로바이더 오류 발생 시 프로세스를 즉시 종료(eturn Ok(()))하지 않고 stop_reason = "error" 로 현재 턴만 마감한 뒤 다음 프롬프트 대기 루프로 복귀하도록 수정.
-  - **BUG-010 [S2] (desktop/src/main.rs · workspace_ops.rs)**: #![cfg_attr(not(test), windows_subsystem = "windows")] 및 자식 프로세스 CREATE_NO_WINDOW( x08000000) 헬퍼(hide_console_window)를 적용해 기동·실행 시 빈 콘솔 창(conhost.exe) 생성을 제거(CHILD_CONHOSTS=0)하고, eady 시점에 send_header/send_workspace_tree/un_session 을 일원화해 초기 중복 스캔 제거 및 세션 목록 초기 로드 보장.
+  - **BUG-008 [S1] (desktop/src/main.rs)**: Ctx.latest_prompt 를 추가하고 매 streamEnd 마다 새 
+egenerationId 를 발급해 해당 턴의 질문에 매핑함으로써 상주 데몬 2번째 이후 답변의 [R](다시 생성) 버튼이 정확한 질문을 재실행하도록 수정.
+  - **BUG-009 [S2] (engine/src/agent.rs)**: --daemon 모드에서 프로바이더 오류 발생 시 프로세스를 즉시 종료(
+eturn Ok(()))하지 않고 stop_reason = "error" 로 현재 턴만 마감한 뒤 다음 프롬프트 대기 루프로 복귀하도록 수정.
+  - **BUG-010 [S2] (desktop/src/main.rs · workspace_ops.rs)**: #![cfg_attr(not(test), windows_subsystem = "windows")] 및 자식 프로세스 CREATE_NO_WINDOW( x08000000) 헬퍼(hide_console_window)를 적용해 기동·실행 시 빈 콘솔 창(conhost.exe) 생성을 제거(CHILD_CONHOSTS=0)하고, 
+eady 시점에 send_header/send_workspace_tree/
+un_session 을 일원화해 초기 중복 스캔 제거 및 세션 목록 초기 로드 보장.
   - **BUG-011 [S3] (desktop/src/overlay_enhancements.js)**: ody.vscode-light 라이트 테마 전환 시 자동완성 팝업·커맨드 팔레트·모달리스 탭 바·터미널 드로어의 밝은 배경 및 그림자 오버라이드 보강.
   - **검증**: 
 ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/1 PASS**, connect-desktop **43/43 PASS**, dist/connect-harness.exe **46/46 ALL PASS** (중지 604ms), dist/connect-desktop.exe 실기동 검증(DESKTOP_ALIVE=True, CHILD_CONHOSTS=0, STDERR_LEN=0).
@@ -87,7 +92,7 @@ ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/
   - **검증**: `node --check overlay.js` EXIT 0, `cargo test -p connect-engine --lib` **679/679 PASS**, `cargo test -p connect-desktop` **35/35 PASS**, `cargo build --release` EXIT 0, `dist/` 3종 갱신, `dist/connect-harness.exe` **46/46 ALL PASS** (603ms), `dist/connect-desktop.exe` 기동 스모크 정상(`ALIVE=True`, `ERR_LEN=0`).
 
 - **2026-11-20 데스크톱 비동작 버튼 8종 원본 동등 구현 (`desktop/src/main.rs` · `desktop/src/overlay.js`)**:
-  - 원본 `D:\0.Mac_backup\CONNECT-Code_GUI\src\ui\SidebarChatProvider.ts` 기준으로 데스크톱에서 미지원 안내 또는 무반응이던 버튼 8종을 실제 동작하도록 전환:
+  - 원본 `D:\0.Mac_backup\Connect-Code_GUI\src\ui\SidebarChatProvider.ts` 기준으로 데스크톱에서 미지원 안내 또는 무반응이던 버튼 8종을 실제 동작하도록 전환:
     1. **설정 가져오기 (`importSettings` / `desktop:importSettings`)**: `overlay.js::openImportSettings` JSON 파일 선택·붙여넣기 모달 + `import_settings_json` (`connectCode` 래핑·UTF-8 BOM·`schema` 검증·API 키 `SecretStore` 분리).
     2. **서버 프로필 관리 (`pickEngine` / `pickProfile` / `desktop:selectProfile`·`addProfile`·`deleteProfile`)**: `overlay.js::openProfiles` 모달 + CRUD(`profiles_view`/`select_profile`/`add_profile`/`delete_profile`) + 활성 프로필 삭제 시 자동 승계 + 헤더 `active_profile_object` 즉시 갱신.
     3. **스킬 관리 (`manageSkills` / `desktop:addSkillPath`·`removeSkillPath`)**: `overlay.js::openSkills` 모달 + `skills.paths` 추가/제거 + `.connect-code/skills` 및 등록 경로 `SKILL.md` 스캔·요약 표시.
@@ -102,29 +107,34 @@ ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/
   - **VS2022 (wrapper/vs2022/ConnectCode.Vs2022/Engine/UiHtmlLoader.cs)**: ui-html · ui-i18n · ui-init · ui-sessions · ui-session · ui-session rename 및 Run 의 7개 지점에 CliProcess.IsExecutableWrapper(cliPath) 분기를 추가해 NodeLocator 없이 Rust 래퍼 exe 직접 실행으로 통일.
   - **VS Code (wrapper/vscode/)**: 원본 최신 1.8.5(dd0bd25) 의 src/ · package.json · package.nls*.json 등을 동기화하고, 수정 허용 4곳(createRuntimeEnvironment.ts · RustRuntimeProxy.ts · 	est/rust-runtime-proxy.test.ts · scripts/build-vsix.mjs)을 유지 (	est/rust-runtime-proxy.test.ts 7/7 PASS, 	sc --noEmit EXIT 0, connect-vsixpack --test pack 1/1 PASS).
   - **공용 웹뷰 (RUST/webview/)**: index.html · main.js · main.css · messaging.js 를 원본 1.8.5 최신 자산(대화 이름 바꾸기 ✎ · 실행 중 복사 · 자동 스크롤 토글)으로 동기화 (contract_surface 7/7 PASS, connect-harness 46/46 ALL PASS).
-- **2026-11-20 원본(D:\0.Mac_backup\CONNECT-Code_GUI v1.8.5) 대비 부족 기능 5종 동등화**:
+- **2026-11-20 원본(D:\0.Mac_backup\Connect-Code_GUI v1.8.5) 대비 부족 기능 5종 동등화**:
   - **ui-init 5줄 초기화 (main.rs)**: init · modelsList 외에 원본 modeState · outputVisibility · optionalUi 3줄 추가.
-  - **ui-sessions & ui-session rename <id> b64:<title> (session_view.rs · session.rs · rgs.rs · main.rs)**: enameSupported: true 노출, 엄격한 base64 제목 디코딩, sessionRenameFailed / sessionList / sessionTitle 출력 구현.
+  - **ui-sessions & ui-session rename <id> b64:<title> (session_view.rs · session.rs · rgs.rs · main.rs)**: 
+enameSupported: true 노출, 엄격한 base64 제목 디코딩, sessionRenameFailed / sessionList / sessionTitle 출력 구현.
   - **ui-attach 원본 계약 (main.rs)**: 	ype: "attachedPrompt" 반환 및 웹뷰 AttachedFile base64/dataURL 객체({name, type, data}) 마크다운 펜스 조립 지원.
   - **신규 슬래시 명령 3종 (slash.rs · gent.rs)**: /rename <title> · /storage [status|migrate] · /addons [list|status|inspect] 등록 및 실행 배선 (13→16종).
 - **2026-11-20 품질 개선 3건 마감 (BUG-014 · BUG-015 · AGG-005)**:
   - **BUG-014 (agent.rs)**: save_history_delta 가 커스텀 세션 레코드에도 workspaceRoot 기록 + mirror_to_original_for 직접 연결 (sessions list --cwd 필터 정상 매칭).
   - **BUG-015 (session.rs)**: sessions export --format markdown 의 숫자 문자열 updatedAt 도 ISO-8601 로 변환.
-  - **AGG-005 (agent.rs)**: 알 수 없거나 이미 처리된 조종 응답 equestId/questionId 에 대해 [control] response for unknown or already-settled id <id> stderr 경고 출력.
+  - **AGG-005 (agent.rs)**: 알 수 없거나 이미 처리된 조종 응답 
+equestId/questionId 에 대해 [control] response for unknown or already-settled id <id> stderr 경고 출력.
 - **2026-11-20 공격적 자율 QA 결함 4건 수정 (AGG-001~004)**:
   - **AGG-001 (agent.rs)**: SessionFileLock 크로스 프로세스 RAII 파일 락 + save_history_delta 델타 병합 도입 → 동시 3개 프로세스 병렬 쓰기 100% 보존 (ound=[1:True,2:True,3:True]).
   - **AGG-002 (agent.rs)**: 세션 저장 실패 시 stderr 경고 + 오류 전파(EXIT=1)로 읽기 전용 파일 Silent Save Failure 차단.
   - **AGG-003 (config.rs)**: config.json 의 알 수 없는 최상위 키를 stderr 로 경고 (help 명세 충족).
   - **AGG-004 (agent.rs · 	ools.rs)**: --prompt-file 에 	ools::decode_file_bytes 재사용 → UTF-16LE/BE BOM 지원.
 - **2026-11-20 2차 자율 블랙박스 QA 잔여 4건 수정 (BUG-010~013)**:
-  - **BUG-010 (agent.rs)**: un - 표준입력(stdin) 읽기 + UTF-8 BOM 제거 + 빈 stdin 시 exit 2 거부 구현.
+  - **BUG-010 (agent.rs)**: 
+un - 표준입력(stdin) 읽기 + UTF-8 BOM 제거 + 빈 stdin 시 exit 2 거부 구현.
   - **BUG-011 (main.rs::ui_attach)**: --attach-input <json> JSON 페이로드({"prompt","files"}) 파싱·검증·복사·프롬프트 조립 지원 (깨진 JSON·미존재 파일 오류 반환).
-  - **BUG-012 (rgs.rs)**: un --help 의 기본 --output-format 안내를 실제 기본값(webview) 과 일치하도록 정정.
+  - **BUG-012 (rgs.rs)**: 
+un --help 의 기본 --output-format 안내를 실제 기본값(webview) 과 일치하도록 정정.
   - **BUG-013 (rgs.rs::number_value)**: 상한이 64::MAX 인 숫자 플래그 오류 문구를 >= <min> 으로 정리.
   - 검증: cargo test --workspace 0 실패 · BUG-010~ 13 블랙박스 재검증 전수 통과 · 하네스 46/46 ALL PASS · VS Code 프록시 7/7 PASS.
 - **2026-11-20 자율 블랙박스 QA 결함 9건 일괄 수정 (BUG-001~009)**:
   - **BUG-001/002 (config.rs)**: 명시된 --config 파일 미존재 및 비-객체 JSON([]) 즉시 거부.
-  - **BUG-003 (agent.rs)**: 인자 없는 /omc-agents·/hooks·/skill·/ccg 에 명령명이 서브커맨드로 덮어쓰이던 버그 수정 (aw_args 분리).
+  - **BUG-003 (agent.rs)**: 인자 없는 /omc-agents·/hooks·/skill·/ccg 에 명령명이 서브커맨드로 덮어쓰이던 버그 수정 (
+aw_args 분리).
   - **BUG-004 (main.rs)**: models 연결 실패 시 오류 은닉 제거 (unwrap_or_default → 오류 반환 및 exit 1).
   - **BUG-005 (webview.rs)**: --output-format tty stderr 의 Raw JSON 출력 제거, [error]/[tool]/[info] 텍스트 포맷으로 개선.
   - **BUG-006 (session.rs)**: ui-sessions 출력의 createdAt/updatedAt 을 ISO-8601 로 통일.
@@ -210,7 +220,7 @@ ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/
       - 원본 desktop 은 `ElectronSafeStorageSecretStore`(Electron `safeStorage`) 를 쓴다(`desktop/main.js:1149`). Rust desktop 에는 OS 자격 증명 API 가 없고 `vscode_secret_store.rs` 도 파일 폴백만 구현한다 → **OS 자격 증명 저장소는 미구현**이고 파일 저장소(base64 인코딩) 를 쓴다. 이 차이를 여기에 기록한다.
     - **D-12 가짜 탭 제거**: `index.html` 의 Home/Code/Cowork 탭 + 그 버튼 JS(죽은 버튼 9개 → 호스트에 `read_file …` 문자열 프롬프트만 전송) + `desktop:88-91` 의 Cowork 문자열 치환 제거. 제거 후 **하네스 46/46 유지** → 그 탭이 어느 검사에도 쓰이지 않음을 실측 확인. (죽은 CSS 규칙 17줄은 화면에 영향이 없어 남겼다.)
     - **D-13 `EngineHost` 재사용은 하지 않았다**: `host.rs::next_line()` 이 `None` 을 돌려주는 스텁이고 `start()` 는 stderr 를 `read_to_string` 으로 **블로킹 수집**한다(desktop 은 stdout 줄을 실시간 전파 + stderr 를 화면에 warning 으로 보내야 함). 지금 교체하면 desktop 의 실시간 전파·stderr 표기가 사라진다 → desktop 이 자기 spawn/조종 로직을 유지하고, 조종 쓰기는 `control::` 헬퍼를 공유한다.
-    - **GUI 실측 1회 수행** → `Report/QA-데스크톱-GUI-실측-2026-11-15.md`. 창 실측 성공(제목 `CONNECT Code`·핸들 3871482·814×598·고유 색상 239종·어두운 픽셀 5만 = 다크 테마 렌더링). desktop/harness **동일 구성 실측**: 같은 `index.html`(SHA256 `68D99530…`) + 같은 전파 문자열(`window.__onMessage('…')`). **승인 카드 클릭·질문 답변은 미검증으로 남긴다** — WebView2 는 자식 HWND 라 SendKeys/마우스 클릭이 내부 입력 요소에 도달하지 않았다(두 경로 모두 화면 변화 0).
+    - **GUI 실측 1회 수행** → `Report/QA-데스크톱-GUI-실측-2026-11-15.md`. 창 실측 성공(제목 `Connect Code`·핸들 3871482·814×598·고유 색상 239종·어두운 픽셀 5만 = 다크 테마 렌더링). desktop/harness **동일 구성 실측**: 같은 `index.html`(SHA256 `68D99530…`) + 같은 전파 문자열(`window.__onMessage('…')`). **승인 카드 클릭·질문 답변은 미검증으로 남긴다** — WebView2 는 자식 HWND 라 SendKeys/마우스 클릭이 내부 입력 요소에 도달하지 않았다(두 경로 모두 화면 변화 0).
   - **Phase 2 ① 은 착수하지 않았다 → ② 인라인 정본화로 확정 (2026-11-15 재질문, 사용자 선택)**:
     착수 전제 실측에서 `main.js` 가 요구하는 DOM ID 27개 중 **16개가 `index.html` 에 없음**이 결정적 장애물(§3 하단 기록). 진행 시 하네스 46개가 전멸하므로 계획서 규칙대로 사용자 승인 없이 진행하지 않았고, 재질문 결과 **② 인라인 정본화 유지**로 확정됐다. 원본 자산 4종(`main.js` 184KB·`main.css` 35KB·`formatter.js` 2.8KB·`messaging.js` 910B) 은 **참조 사본**으로만 두고 `webview/index.html`(인라인 CSS/JS) 이 **정본**이다. `codemap.md` 에 그 지위를 기록.
     - 실측 근거: `main.js` 는 `const $ = (id) => document.getElementById(id)` 로 ID 27개 요구 → `index.html` 에 16개 없음 (`attachPreview`·`contextGauge`·`contextGaugeArc`·`contextGaugeLabel`·`engineButton`·`fileInput`·`modeAutoWarning`·`modeSource`·`newChatButton`·`skillsButton`·`statusBar`·`thinkModeBadge`·`thinkModeControl`·`thinkModeSelect`·`vimButton`·`voiceButton`). 진입점 8행 안에 `$("chat")`·`$("input")`·`$("sendButton")` 을 잡고 `addEventListener` 47건 → 로드 직후 TypeError.
@@ -362,49 +372,49 @@ ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/
 
 - **무엇**:
   1. `tool_name.rs` 신규 — **ALIASES**(14개: readFile·writeFile·edit·shell·read·write·todoWrite·askUserQuestion·readfile·writefile·editfile·patchfile·todowrite·askuserquestion) + **to_snake_case**(원본 regex `[A-Z]`→`_lowercase` + `[-\s]`→`_` + 앞 `_` 제거) + **normalize_tool_name**(`ALIASES[name] ?? ALIASES[snake] ?? snake`) + **normalize_tool_input**(톱-레벨 키 snake_case) + **restore_schema_key_casing**(스키마 선언 키 casing 복원). 원본 `src/engine/tools/ToolName.ts` 정밀도.
-- **왜**: `` W1(C9) — `1` C9 잔여 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `` W1(C9) — `1` C9 잔여 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 469 lib + 56 통합 통과(기존 464+56 → +5 lib).
 
 ### 2026-11-12 — C5·D1 설정 스키마·검증기 2종(SettingsSchema·SchemaValidator)
 
 - **무엇**:
   1. `schema.rs` 신규 — **SettingsSchema**(핵심 11개 키 + `RuntimeSchema`·`ContextWindowSchema`·`CompactionSchema`·`ContextStoreSchema` 서브-섹션, 원본 기본값 + camelCase alias) + **validate**(열거: engine·permission·mode·language·blocksMode·qualityGateMode·stalePolicy / 범위: temperature·protectLastMessages·retentionDays·searchTopK·searchMaxQueries·restoreMaxBytes 등, 원본 `schema.ts` 상수와 일치). 원본 `src/config/schema.ts`. 1897줄 전체 스키마 중 자기 완결적 핵심 서브-섹션만 재구현.
-- **왜**: `` W1(C5·D1) — `1` C5·D1 잔여 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `` W1(C5·D1) — `1` C5·D1 잔여 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 464 lib + 56 통합 통과(기존 454+56 → +10 lib).
 
 ### 2026-11-12 — C4.4·C4.3 실행 되돌리기·턴 회상 2종(RunUndoManager·TurnRecall)
 
 - **무엇**:
   1. `p19_undo.rs` 신규 — **RunUndoManager**(`is_interrupted_checkpoint` pid·호스트·인스턴스 판정 + `plan_restore` undo: committed/redone/interrupted, redo: undone + `is_conflict` sha 검증) + **TurnRecall**(`select_recall_items` 예산 기반 whole-item 회상 선택 — 점수 순·큰 항목 건너뜀·delivered 제외). 원본 `src/engine/runtime` + `src/engine/contextStore`. 파일 IO·blob store·SQLite·async는 재구현 안 함(동기판).
-- **왜**: `8` §4.4·§4.3(C4.4·C4.3) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` §4.4·§4.3(C4.4·C4.3) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 454 lib + 56 통합 통과(기존 448+56 → +6 lib).
 
 ### 2026-11-12 — C5·C8 압축·병렬 2종(AutoCompact·ParallelAgentCoordinator)
 
 - **무엇**:
   1. `p18_compact.rs` 신규 — **AutoCompact**(`can_compact_safely` tool-pair-safe 판정 + `find_safe_retain_boundary` 안전 retain 경계 + `truncate_oversized_tool_messages` 과대 tool 절단 80KB) + **ParallelAgentCoordinator**(`ParallelAgentTask` ready·effective_changed_paths + `ParallelAgentTaskStore` ready_tasks·detect_conflicts + `is_pid_alive`). 원본 `src/engine/runtime`. 자동 트리거(비동기)·git worktree·프로세스 체크는 재구현 안 함(동기판).
-- **왜**: `8` §4.2·§4.5(C5·C8) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` §4.2·§4.5(C5·C8) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 448 lib + 56 통합 통과(기존 439+56 → +9 lib).
 
 ### 2026-11-12 — C5·C3 복구·창·계속 4종(KnownWindowBounds·RuntimeContinuation·RecoveryLedger·DriveRecoveryLedger)
 
 - **무엇**:
   1. `p17_recovery.rs` 신규 — **KnownWindowBounds**(`lookup_known_window_bounds` — 학습 창 + 서버 계측 창, 탐침 없음, `p11_runtime::ContextWindowRegistry` 재사용) + **RuntimeContinuation**(`no_progress_recovery_hint` 단계 상승 2종 + `accept_runtime_continuation` 진행만·재시도 예산) + **RecoveryLedger**(`failure_fingerprint` providerId:model:kind:stage + `record_phase_recovery_attempt` 지문·무진행 카운트) + **DriveRecoveryLedger**(`record`/`count`/`exhausted` shadow + `record_drive_run` failureKind→버킷). 원본 `src/engine/runtime`. async·파일 IO·서버 탐침은 재구현 안 함(동기판).
-- **왜**: `8` §4.1·§4.2·§4.3(C5·C3) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` §4.1·§4.2·§4.3(C5·C3) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 439 lib + 56 통합 통과(기존 432+56 → +7 lib).
 
 ### 2026-11-12 — C11·C12 실행 제어 4종(RunAdmissionCoordinator·PromptQueue·PendingInteractions·ControlDirectives)
 
 - **무엇**:
   1. `p16_admission.rs` 신규 — **RunAdmissionCoordinator**(`owner_digest` = sha256(host:drive), `acquire` acquired/busy, `release`, `is_held_by`) + **PromptQueue**(`enqueue` 상한 1000·오래된 것 제거, `drain`/`clear`, 3종 모드 queue/inject/abort-redirect, model·skipKeywordGate) + **PendingInteractions**(`register`/`settle` kind mismatch 감지/`abort_all`) + **ControlDirectives**(`parse_control_responses` — permission: approved 반드시 boolean, question: 답 필수, rememberForRun 정확히 true). 원본 `src/engine/runtime`. async Promise·타이머·하트비트·이벤트 리스너는 재구현 안 함(동기판).
-- **왜**: `8` §4.1(C11·C12) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` §4.1(C11·C12) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 432 lib + 56 통합 통과(기존 422+56 → +10 lib).
 
 ### 2026-11-12 — skill_mcp_*(설정·상태 추적·SSRF 체크)
 
 - **무엇**:
   1. `p15_mcp_skill.rs` 신규 — **SkillMcpManager**(`register`·`get_config`·`list_all`·`start`/`stop` 상태 추적 + SSRF 체크 — `p10_tools::is_blocked_network_address` 재사용) + **SkillMcpConfig**(transport·command·args·url) + **SkillMcpEntry**. 원본 `src/features/SkillMcpManager`. 실제 MCP 프로세스 시작(`McpLifecycle` — stdio/http)은 재구현 안 함.
-- **왜**: `8` §5.1(skill_mcp_*) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` §5.1(skill_mcp_*) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 422 lib + 56 통합 통과(기존 415+56 → +7 lib).
 
 ### 2026-11-12 — OpenKbCompiler(엔티티 본문·bullet 파싱·진단 결과) + apply_agent_merge(병합 계획·안전 게이트)
@@ -412,21 +422,21 @@ ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/
 - **무엇**:
   1. `p14_kb.rs` 신규 — **OpenKbCompiler**(`build_entity_body` — 별칭+출처 병합·중복 제거, `section_bullets`·`extract_bullet_section` — heading 아래 bullet 파싱, `unique_case_insensitive`, `CompileDiagnosticOutcome` 5종). 원본 `src/engine/runtime/OpenKbCompiler`(584줄) 의 순수 핵심. LLM 컴파일 파이프라인·프로바이더 호출은 재구현 안 함.
   2. `p13_merge.rs` 신규 — **apply_agent_merge**(`build_merge_plan` — 브랜치·파일·충돌 감지, `approve_merge` — 안전 게이트: 클린 트리 + 충돌 0, `detect_conflicts`). git 프로세스 실행은 재구현 안 함.
-- **왜**: `8` §4.6(OpenKbCompiler)·§5.1(apply_agent_merge) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` §4.6(OpenKbCompiler)·§5.1(apply_agent_merge) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 415 lib + 56 통합 통과(기존 399+56 → +16 lib).
 
 ### 2026-11-12 — C3·C13 4종(visionInput·OAuth TokenStore·PluginLoader·telemetry span)
 
 - **무엇**:
   1. `p12_auth.rs` 신규 — **visionInput**(`decide_vision_input` — auto/on/off + 원격 endpoint 동의, `is_remote_endpoint` loopback 판정) + **OAuth TokenStore**(`FileOAuthTokenStore` — 토큰 세트 + 파일 저장소, `OAuthTokenSet`) + **PluginLoader**(`load_plugins` — 매니페스트 로드 + 도구 이름 충돌 감지, `plugin::PluginManifest` 재사용) + **telemetry span**(`SpanRecord` — 시작/종료 + 소요 ms). 원본 `src/providers/visionInput`/`src/auth`/`src/engine/plugins`/`src/telemetry`.
-- **왜**: `8` C3·C13 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` C3·C13 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 399 lib + 56 통합 통과(기존 391+56 → +8 lib).
 
 ### 2026-11-12 — C2·C3·C5·C13 5종(ProviderRequestCoordinator·ContextWindowRegistry·settingsRegistry·SkillLoader·SkillIndex)
 
 - **무엇**:
   1. `p11_runtime.rs` 신규 — **ProviderRequestCoordinator**(`begin`/`end` 레인 조정 + `quarantine` 쿨다운 + `snapshot`, 동기판) + **ContextWindowRegistry**(`parse_context_overflow_limit` — "maximum context length is N tokens"에서 상한 학습 + TTL·LRU + JSON 저장) + **settingsRegistry**(`SettingsRegistry` — 설정 항목·기본값·`validate`) + **SkillLoader**(`parse_skill` — frontmatter + 16KB 절단) + **SkillIndex**(이름·설명·본문 검색). 원본 `src/providers`/`src/engine/runtime`/`src/config`/`src/skills`.
-- **왜**: `8` C2·C3·C5·C13 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` C2·C3·C5·C13 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 391 lib + 56 통합 통과(기존 381+56 → +10 lib).
 
 ### 2026-11-11 — C9·C11·C13 5종(ToolCallNormalizer·NativeToolProvider·ContextInjectionHook·MemoryContextHook·SafeFetch)
@@ -434,21 +444,21 @@ ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/
 - **무엇**:
   1. `p10_tools.rs` 신규 — **ToolCallNormalizer**(`normalize_tool_call` — snake→alias→스키마 케이스 복원 + `restore_schema_key_casing`) + **NativeToolProvider**(`ToolDomain` + `resolve_effective_provider` native 우선 + `should_register_native_tools`) + **ContextInjectionHook**(`extract_paths` 파일·glob·grep + `collect_context` AGENTS.md·README.md + `resolve_agents_file` 케이스 변형) + **MemoryContextHook**(`build_memory_inject` — Notepad + ProjectMemory, 4KB, 빈 스토어 제외) + **SafeFetch**(`parse_safe_fetch_url` + `is_loopback_address`/`is_blocked_network_address` 프라이빗·링크로컬). 원본 `src/engine/tools`/`hooks/impls`/`net`.
   2. `memory.rs` — `ProjectMemory::render` 추가(MemoryContextHook 재사용용, 원본 `ProjectMemoryStore.render` 대응).
-- **왜**: `8` C9·C11·C13 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` C9·C11·C13 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 381 lib + 56 통합 통과(기존 368+56 → +13 lib).
 
 ### 2026-11-11 — C4·C5·C6 런타임 10종(SemanticVerifier·CoverageLedger·CompactionAnchor·ContextBudgetPlanner·PreSendBudgetGate·PhaseBoundaryTelemetry·ContinuityCapsule·RequestMemorySampler·SummaryRequestMetrics·RunLease)
 
 - **무엇**:
   1. `p9_runtime.rs` 신규 — **SemanticVerifier**(`evaluate_verifier_output` — exitOk + JSON `pass` + 성공/실패 패턴 + 신뢰도) + **CoverageLedger**(mapped/extractive/omitted, balanced, 강등 방지) + **CompactionAnchor**(앵커 user 턴 판정·원문) + **ContextBudgetPlanner**(`estimate_text_weight`·`resolve_window`·`effective_output_cap`·`compute_budget`) + **PreSendBudgetGate**(`pre_send_verdict` 7단계) + **PhaseBoundaryTelemetry** + **ContinuityCapsule**(`make_capsule`) + **RequestMemorySampler**(high water) + **SummaryRequestMetrics** + **RunLease**(소유자+만료). 원본 `src/engine/runtime`.
-- **왜**: `8` C4·C5·C6 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` C4·C5·C6 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 368 lib + 56 통합 통과(기존 347+56 → +21 lib).
 
 ### 2026-11-11 — P8 contextStore 4종(ContextIndexer·IndexBatchWriter·FolderIndexer · CompressionLedger·BlockRender · StoredContentPrivacy · RuleExtractor·EventSignals)
 
 - **무엇**:
   1. `p8_context.rs` 신규 — **EventSignals**(`command_key`·`tool_key`·`test_signature`·`compile_signature`·`sha256_hex`) + **RuleExtractor**(`extract_rules` 규칙 문장) + **StoredContentPrivacy**(`inspect_stored_content` safe/restricted/unreviewable + `canonical_mask`) + **CompressionLedger/BlockRender**(`CompressionBlock`·`block_header`·`render_block`·`source_digest_of`·`summary_digest_of`) + **ContextIndexer/IndexBatchWriter/FolderIndexer**(`chunk_sha256`·`IndexBatch`·`list_indexable_files`). 원본 `src/engine/contextStore`.
-- **왜**: `8` P8 의 잔여 미구현 4종 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` P8 의 잔여 미구현 4종 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 347 lib + 56 통합 통과(기존 333+56 → +14 lib).
 
 ### 2026-11-11 — P6 OMC·스토어 10종(OmcAgentCatalog·OmcHookCatalog·OmcSkillRegistry·CcgAdvisor·MemoryRecorder·GeneratedSkillStore·NotepadStore·NotificationStore·WorkflowStore·RateLimitWaitStore)
@@ -456,7 +466,7 @@ ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/
 - **무엇**:
   1. `omc.rs` 신규 — **OMC 카탈로그**(29종 에이전트 역할·티어, 11종 훅 이벤트·배선 상태) + **OmcSkillRegistry**(번들 스킬 스캔) + **CcgAdvisor**(`run_ccg` — 어드바이저 병렬 조회 + 종합 아티팩트). 원본 `OmcAgentCatalog`/`OmcHookCatalog`/`OmcSkillRegistry`/`CcgAdvisor`.
   2. `p6_stores.rs` 신규 — **MemoryRecorder**(`memory.md` AUTO LOG) + **NotepadStore**(3티어) + **NotificationStore**(`LOG/notifications.log`) + **RateLimitWaitStore** + **WorkflowStore** + **GeneratedSkillStore**(비밀 차단). 원본 `src/engine/memory`/`runtime`.
-- **왜**: `8` P6 의 잔여 미구현(OMC 3종·CcgAdvisor·MemoryRecorder·스토어 5종) 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **왜**: `8` P6 의 잔여 미구현(OMC 3종·CcgAdvisor·MemoryRecorder·스토어 5종) 구현. 원본 `D:\0.Mac_backup\Connect-Code_GUI` 참조.
 - **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 333 lib + 56 통합 통과(기존 320+56 → +13 lib).
 
 ### 2026-11-11 — gap-status 미구현 3종(C2 SettingsPortability · C12 McpCapabilityReadiness·InstallationReport · C16 LedgerRedaction·URL 출처/체크섬)
@@ -541,7 +551,7 @@ ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/
 - **무엇**: `` 의 Phase 0(대화 루프 5종)·Phase 2(② 인라인 정본화 확정)·Phase 3-A(데스크톱 5종)·Phase 4(미배선 4개 묶음) 전종 완료.
   - **Phase 0**: L-03 스트리밍 SSE 파싱(가짜 SSE 서버 4항목 + abort 1초) · L-05 p16_admission 배선(조종 분류 통일) · L-13 모드별 도구 노출(readOnly 트림) · L-14 생성 파라미터(top_p/top_k/reasoning_effort 실제 HTTP 요청) · L-15 /plan-execute 목적 전달. **발견·수정 결함 2건**: save_history 가 system 메시지 포함해 세서 user 메시지 유실, ControlDrain::None 이 큐에 남은 후속 프롬프트 버림.
   - **Phase 2 ②**: 원본 자산 배선(①) 착수 전제 실측에서 main.js 요구 DOM ID 27개 중 16개 결손 확인 → 하네스 46개 전멸 예상. 계획서 되돌림 기준(40개 미만)이 착수 전에 충족 → 재질문 → 사용자 선택으로 **② 인라인 정본화 유지** 확정. 원본 자산 4종(191KB)은 참조 사본, index.html(인라인)이 정본.
-  - **Phase 3-A**: D-03 엔진 1개 유지(실행 중 프롬프트는 조종 inbox queue) · D-08 작업 폴더 선택(설정 파일 workspace 키 최우선 + 최근 5개) · D-09 설정 화면 확장(settings:save + schema 열거 검증 + API 키 SecretStore) · D-12 Home/Code/Cowork 가짜 탭 제거 · D-13 EngineHost 재사용. **데스크톱 창 GUI 실측 1회** — 창 실측 성공(CONNECT Code·814×598·고유색 147~239종), desktop/harness 동일 구성 SHA256 확인.
+  - **Phase 3-A**: D-03 엔진 1개 유지(실행 중 프롬프트는 조종 inbox queue) · D-08 작업 폴더 선택(설정 파일 workspace 키 최우선 + 최근 5개) · D-09 설정 화면 확장(settings:save + schema 열거 검증 + API 키 SecretStore) · D-12 Home/Code/Cowork 가짜 탭 제거 · D-13 EngineHost 재사용. **데스크톱 창 GUI 실측 1회** — 창 실측 성공(Connect Code·814×598·고유색 147~239종), desktop/harness 동일 구성 SHA256 확인.
   - **Phase 4**: ① 컨텍스트 게이트(p9/p11/p17/p18/compact_quality 배선, contextWindow 이벤트) · ② 도구 정규화(provider.rs::normalize_turn, tool_name/text_tool_call) · ③ 설정(env_vars/schema/workspace_guard 배선) · ④ 되돌리기(undo.rs + /undo·/redo slash). **미배선 33 → 19**.
   - **결정 5**: dist/vscode · dist/vs2022 가짜 VSIX 삭제.
 - **왜**: `` 의 개선 요구사항을 순서대로 실행.
@@ -563,11 +573,14 @@ ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/
   1. Settings::resolve_secret_api_key: config.json의 piKey가 비어 있으면 --cwd → config.json["workspace"] → --config 부모 폴더 → current_dir 순서로 .connect-code/secrets.json(SecretStore)을 탐색하여 API 키를 자동 로드하도록 Settings::load 및 Settings::apply_cli에 배선.
   2. Provider::get / list_models / openai_chat: 공백 piKey일 때 빈 Bearer 헤더 전송을 방지하고, list_models에서 HTTP 비정상 상태 코드 에러 보고 및 다중 응답 형식(data[].id, models[].id|name) 파싱 지원.
   3. connect-desktop save_api_key_secret & sync_api_key_secret: API 키 저장 시 <workspace>/.connect-code/secrets.json과 %APPDATA%/connect-code/.connect-code/secrets.json 양쪽에 이중 저장·기동 시 자동 동기화하여 작업 폴더 변경 시에도 API 키가 유지되도록 개선.
-  4. connect-desktop etch_models & esolve_and_sync_model & send_header: --cwd와 함께 connect-engine models를 호출하고, 현재 설정된 model이 비어 있거나 서버 목록에 없으면 활성 프로필 이름과 일치하는 모델(또는 첫 번째 모델)을 자동 선택해 config.json 및 활성 프로필에 저장한 뒤 init → modelsList 순서로 웹뷰에 전송. 서버 프로필 모달(openProfiles)에서도 서버 모델 칩/자동완성 목록을 즉시 선택 가능하도록 개선.
-  5. connect-engine un / doctor / ui-init: model이 비어 있을 때 서버 모델 목록에서 자동 선택하여 실행 및 초기화에 반영.
+  4. connect-desktop etch_models & 
+esolve_and_sync_model & send_header: --cwd와 함께 connect-engine models를 호출하고, 현재 설정된 model이 비어 있거나 서버 목록에 없으면 활성 프로필 이름과 일치하는 모델(또는 첫 번째 모델)을 자동 선택해 config.json 및 활성 프로필에 저장한 뒤 init → modelsList 순서로 웹뷰에 전송. 서버 프로필 모달(openProfiles)에서도 서버 모델 칩/자동완성 목록을 즉시 선택 가능하도록 개선.
+  5. connect-engine 
+un / doctor / ui-init: model이 비어 있을 때 서버 모델 목록에서 자동 선택하여 실행 및 초기화에 반영.
 - **검증**:
   - cargo test -p connect-engine --lib: **681 passed, 0 failed** (secret_store_api_key_is_loaded_automatically_when_config_api_key_is_empty 추가)
-  - cargo test -p connect-desktop: **37 passed, 0 failed** (esolve_and_sync_model_auto_picks_matching_profile_or_first_model 추가)
+  - cargo test -p connect-desktop: **37 passed, 0 failed** (
+esolve_and_sync_model_auto_picks_matching_profile_or_first_model 추가)
   - 실제 로컬 서버(http://127.0.0.1:8000/v1) 실측: dist/connect-engine.exe models / doctor / ui-init 실행 시 status: 200, models: ["swift-1.5-iq3_xxs", "qwen_3.8"], selected: "qwen_3.8" 정상 반환 확인.
   - dist/connect-harness.exe: **46/46 ALL PASS**
 
@@ -590,15 +603,18 @@ ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/
 - **요구사항**: 데스크톱 모드 좌측 화면 상단에 폴더 지정 버튼과 폴더 이름을 표시하고, 폴더 아래에 어떤 하위 폴더와 파일들이 있는지 확인·검색·미리보기할 수 있는 탐색기 기능 추가.
 - **구현 (RUST/desktop/src/main.rs, RUST/desktop/src/overlay.js, RUST/engine/src/tools.rs)**:
   1. **좌측 탐색기 사이드바 UI (overlay.js::ensureExplorerSidebar · updateWorkspaceTree · showFilePreview)**:
-     - 상단에 현재 작업 폴더 이름(📂 <폴더명>)과 **[📁 폴더 지정]** 버튼을 배치하고, 아래 전체 경로를 클릭하면 경로 직접 입력 또는 최근 작업 폴더(ecentWorkspaces) 드롭다운으로 즉시 전환 가능.
+     - 상단에 현재 작업 폴더 이름(📂 <폴더명>)과 **[📁 폴더 지정]** 버튼을 배치하고, 아래 전체 경로를 클릭하면 경로 직접 입력 또는 최근 작업 폴더(
+ecentWorkspaces) 드롭다운으로 즉시 전환 가능.
      - 실시간 파일/폴더 검색 필터(Filter files in folder…), 새로고침(↻), 사이드바 접기/펼치기(◀ / 📁) 버튼 제공.
      - 폴더와 파일을 계층형 트리로 표시(확장자별 아이콘 및 파일 크기 표시). 파일 클릭 시 내용 미리보기 모달(최대 64KB, UTF-8/UTF-16 BOM 자동 디코딩)이 열리며, + 버튼 또는 미리보기 모달의 **[💬 채팅 입력창에 경로 넣기]** 버튼으로 채팅 입력창에 상대 경로를 즉시 삽입.
   2. **데스크톱 호스트 백엔드 (desktop/src/main.rs)**:
      - pick_folder_dialog: Windows 네이티브 폴더 선택 대화상자(System.Windows.Forms.FolderBrowserDialog) 호출.
-     - switch_workspace: 재시작 없이 런타임에 즉시 ctx_w.workspace 및 창 제목(Cmd::SetTitle), config.json["workspace"], ecentWorkspaces, 시크릿 저장소, 세션 목록을 새 폴더로 전환하고 파일 트리를 갱신.
+     - switch_workspace: 재시작 없이 런타임에 즉시 ctx_w.workspace 및 창 제목(Cmd::SetTitle), config.json["workspace"], 
+ecentWorkspaces, 시크릿 저장소, 세션 목록을 새 폴더로 전환하고 파일 트리를 갱신.
      - workspace_tree_view / scan_workspace_dir: 불필요한 대형 폴더(.git, 	arget, 
 ode_modules, .connect-code, dist 등)를 제외하고 디렉터리 우선 알파벳순으로 최대 깊이 4·최대 500개 항목을 스캔해 전송. 에이전트 실행 완료(streamEnd) 시에도 자동 갱신.
-     - ead_file_preview: 작업 폴더 기준 파일 미리보기 데이터 반환.
+     - 
+ead_file_preview: 작업 폴더 기준 파일 미리보기 데이터 반환.
 - **검증**:
   - cargo test -p connect-desktop: **38 passed, 0 failed** (workspace_tree_switch_and_file_preview_works 추가)
   - dist/connect-harness.exe: **46/46 ALL PASS**
@@ -613,7 +629,8 @@ ode_modules, .connect-code, dist 등)를 제외하고 디렉터리 우선 알파
      - 파일 항목에 마우스를 올렸을 때 나타나는 ✏ 버튼으로도 즉시 편집 모드로 열 수 있으며, 파일을 일반 클릭해 미리보기 창을 연 뒤 상단 **[✏ 편집 모드]** 버튼으로 전환하는 것도 가능.
   2. **편집 모드 & 안전 저장 (overlay.js::showFilePreview, ileSaved, main.rs::read_file_preview, save_workspace_file)**:
      - 편집 모드에서 Tab 키 2칸 들여쓰기, Ctrl+S 저장, 수정 여부 표시(● 및 ✏ 편집 중 (수정됨) 배지), **[↩ 되돌리기]**, 미저장 변경 닫기 확인을 지원.
-     - 백엔드 save_workspace_file은 작업 폴더 경계 검사(esolve_inside_workspace), 바이너리/512KB 초과/읽기 전용 파일 보호, mtimeMs 기반 외부 변경 충돌 감지(충돌 시 **[강제 덮어쓰기]** 선택 제공)를 수행하며 저장 후 좌측 파일 트리를 자동 갱신.
+     - 백엔드 save_workspace_file은 작업 폴더 경계 검사(
+esolve_inside_workspace), 바이너리/512KB 초과/읽기 전용 파일 보호, mtimeMs 기반 외부 변경 충돌 감지(충돌 시 **[강제 덮어쓰기]** 선택 제공)를 수행하며 저장 후 좌측 파일 트리를 자동 갱신.
 - **검증**:
   - cargo test -p connect-desktop: **39 passed, 0 failed** (save_workspace_file_edits_detects_conflict_and_blocks_outside_workspace 추가)
   - cargo build --release -p connect-engine -p connect-desktop -p connect-harness: 빌드 및 dist/ 복사 성공 (COPIED=True)
@@ -625,7 +642,8 @@ ode_modules, .connect-code, dist 등)를 제외하고 디렉터리 우선 알파
 - **요구사항**: 사이드바에서 파일을 클릭하거나 우클릭해 여는 미리보기/편집 창을 배경을 막지 않는 모달리스 창으로 변경하고, 원하는 위치로 드래그 이동할 수 있도록 개선.
 - **수정 (RUST/desktop/src/overlay.js)**:
   1. showFilePreview를 .session-modal-backdrop 기반 모달에서 독립된 부동 창(.connect-dt-float-win, ria-modal="false")으로 전환하여, 파일 창을 열어 둔 채로 채팅 입력·스크롤·사이드바 탐색을 동시에 조작할 수 있게 함.
-  2. 상단 타이틀 바(.connect-dt-float-head, ⠿ 그립 표시)를 드래그해 화면 내 원하는 위치로 자유롭게 이동할 수 있고, 우측 하단 모서리로 창 크기 조절(esize: both)이 가능하며, 마지막 위치/크기(loatWindowBounds)를 기억해 다른 파일을 열 때도 같은 자리에 유지.
+  2. 상단 타이틀 바(.connect-dt-float-head, ⠿ 그립 표시)를 드래그해 화면 내 원하는 위치로 자유롭게 이동할 수 있고, 우측 하단 모서리로 창 크기 조절(
+esize: both)이 가능하며, 마지막 위치/크기(loatWindowBounds)를 기억해 다른 파일을 열 때도 같은 자리에 유지.
   3. 다른 파일을 클릭할 때 기존 창에 저장하지 않은 편집 내용이 있으면 확인 후 전환하며, 💬 경로 넣기 버튼은 창을 닫지 않고 채팅창에 경로를 삽입하도록 개선.
 - **검증**:
   - cargo test -p connect-desktop: **39 passed, 0 failed**
@@ -677,11 +695,13 @@ ode_modules, .connect-code, dist 등)를 제외하고 디렉터리 우선 알파
   - Claude Code 애드온/플러그인 탐색: .claude-plugin/plugin.json, .claude/plugins/*, .connect-code/addons/*, ~/.claude/plugins/* 및 번들 skills/·commands/·.mcp.json.
   - Claude Code 스킬/커맨드 통합: .claude/skills/, ~/.claude/skills/, 플러그인 skills/ 를 SkillIndex 에 병합; .claude/commands/, ~/.claude/commands/, 플러그인 commands/ 를 /<cmd> <args>($ARGUMENTS, $1..)로 실행 시 자동 전개.
   - 등록 저장소(.connect-code/claude-addons.json) + /addons [list|status|register <path>|unregister <name>|inspect <name>] 배선.
-- **배선**: mcp.rs(headers HTTP 전송 + McpManager::from_settings_and_workspace/merge_configs), plugin.rs(.claude-plugin/plugin.json 탐색), 	ools.rs(uild_active_skill_index · skill_mcp_* · egister_plugin_tools), gent.rs(MCP 병합 · 커맨드 전개 · /addons), slash.rs, desktop/src/mcp_brain.rs · desktop/src/main.rs(MCP 대시보드 표시 및 연결 테스트).
+- **배선**: mcp.rs(headers HTTP 전송 + McpManager::from_settings_and_workspace/merge_configs), plugin.rs(.claude-plugin/plugin.json 탐색), 	ools.rs(uild_active_skill_index · skill_mcp_* · 
+egister_plugin_tools), gent.rs(MCP 병합 · 커맨드 전개 · /addons), slash.rs, desktop/src/mcp_brain.rs · desktop/src/main.rs(MCP 대시보드 표시 및 연결 테스트).
 - **검증**: claude_compat 3/3 · skill_lookup 2/2 · mcp::tests · plugin::tests · slash::tests 통과, cargo check -p connect-desktop EXIT=0.
 
 ## 2026-11-22 — 자율 종합 블랙박스 QA (PHASE 1~8) 결함 4건 수정
-- **BUG-001 (S1, gent.rs:386)**: /multi-edit 및 /ultrawork 가 MultiEditOrchestrator::summarize 에서 "ok": <성공 수>(정수)를 반환하는데 esult["ok"].as_bool() 만 검사해 ailed: 0 인 100% 성공 실행도 항상 status: "failed"(workflow-failed, exit 1)로 끝나던 결함 수정 (ailed == 0 && ok > 0 판정 추가).
+- **BUG-001 (S1, gent.rs:386)**: /multi-edit 및 /ultrawork 가 MultiEditOrchestrator::summarize 에서 "ok": <성공 수>(정수)를 반환하는데 
+esult["ok"].as_bool() 만 검사해 ailed: 0 인 100% 성공 실행도 항상 status: "failed"(workflow-failed, exit 1)로 끝나던 결함 수정 (ailed == 0 && ok > 0 판정 추가).
 - **BUG-002 (S1, claude_compat.rs:363,431)**: .claude/settings.json · ~/.claude/settings.json 의 statusLine("type": "command") 등 비-MCP 최상위 객체가 평면 MCP 맵 폴백으로 오인되어 매 실행마다 잘못된 MCP 연결을 시도하던 결함 수정.
 - **BUG-003 (S2, gent.rs:386)**: /omc-agents · /hooks · /ccg · /skill 슬래시 명령이 "kind": "text" 만 반환하고 "ok" 불리언 키가 없어 정상 조회 후에도 status: "failed"(exit 1)로 표시되던 결함 수정 (kind != "error" 판정 추가).
 - **BUG-004 (S2, rgs.rs:512)**: connect-engine ui-i18n ko 실행 시 위치 인자(ko)가 host_language 에 반영되지 않아 항상 영어 번들만 반환하던 결함 수정.
@@ -695,10 +715,13 @@ ode_modules, .connect-code, dist 등)를 제외하고 디렉터리 우선 알파
 - **설정 정규화 단일 진입점 (config.rs::normalize_settings_value / sync_aliased_setting_keys)**:
   - Settings::load, desktop/src/main.rs::read_config_json, desktop/src/mcp_brain.rs::read_cfg 가 모두 동일한 정규화 함수를 거치도록 통일 (기존 desktop/src/main.rs 에서 점 표기 키·connect-code-settings 봉투가 풀리지 않던 불일치 해소).
   - 동일 기능의 별칭 키 양방향 동기화: ctiveProfile ↔ ctiveProfileId (및 프로필 
-ame/id/label), secondBrain.retrieval.mode ↔ secondBrain.retrievalMode, secondBrain.compile.extractEntities ↔ secondBrain.extractEntities, hooks.contextInjection.injectReadme ↔ hooks.contextInjection.includeReadme, untime.maxBashCallsPerRun ↔ untime.maxShellCallsPerRun, smartRouter ↔ smartRouting, erification ↔ completionVerification, contextWindow.compaction ↔ compaction, integrations.plugins ↔ plugins.
+ame/id/label), secondBrain.retrieval.mode ↔ secondBrain.retrievalMode, secondBrain.compile.extractEntities ↔ secondBrain.extractEntities, hooks.contextInjection.injectReadme ↔ hooks.contextInjection.includeReadme, 
+untime.maxBashCallsPerRun ↔ 
+untime.maxShellCallsPerRun, smartRouter ↔ smartRouting, erification ↔ completionVerification, contextWindow.compaction ↔ compaction, integrations.plugins ↔ plugins.
 - **MCP 설정 형식 통합 (mcp.rs::McpServerConfig)**:
   - integrations.mcp.servers, integrations.mcp.mcpServers, mcp.servers, mcp.mcpServers, 최상위 mcpServers 를 배열([{...}])과 Claude Code 맵({"name": {...}}) 구분 없이 동일하게 파싱.
-  - env·headers 에 [["K","V"]] 튜플 배열과 {"K":"V"} 객체 모두 수용, 	ype(stdio/http/sse/streamable-http) ↔ 	ransport, disabled ↔ enabled, 	imeout/	imeoutMs ↔ equestTimeoutMs 호환.
+  - env·headers 에 [["K","V"]] 튜플 배열과 {"K":"V"} 객체 모두 수용, 	ype(stdio/http/sse/streamable-http) ↔ 	ransport, disabled ↔ enabled, 	imeout/	imeoutMs ↔ 
+equestTimeoutMs 호환.
 - **데스크톱 스킬/프로필 관리 통합 (desktop/src/main.rs)**:
   - 데스크톱 스킬 모달(skills_view)에서 .connect-code/skills 및 skills.paths 뿐 아니라 Claude Code 호환 계층 스킬(.claude/skills, 플러그인 skills/, 등록 애드온 스킬)도 함께 조회·토글되도록 엔진과 일원화.
   - 프로필 선택·추가·수정·삭제 시 ctiveProfile 과 ctiveProfileId, id·label·

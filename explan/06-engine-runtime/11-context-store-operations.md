@@ -69,7 +69,7 @@ UCO 묶음(Plan 166~173)의 마지막 단계다. 저장소(168) · 도구 출력
 
 | 설치 형태 | 위치 | Node |
 | --- | --- | --- |
-| 데스크톱(Squirrel) | `%LOCALAPPDATA%\CONNECTCode\app-<버전>\resources\mcp\node\context-store\server.cjs` — 업데이트마다 `app-<버전>` 이 바뀌므로 클라이언트 설정을 다시 맞춘다 | 클라이언트의 Node 22.13+. `CONNECTCode.exe` 는 Node 로 쓸 수 없다(`RunAsNode` 꺼짐) |
+| 데스크톱(Squirrel) | `%LOCALAPPDATA%\ConnectCode\app-<버전>\resources\mcp\node\context-store\server.cjs` — 업데이트마다 `app-<버전>` 이 바뀌므로 클라이언트 설정을 다시 맞춘다 | 클라이언트의 Node 22.13+. `ConnectCode.exe` 는 Node 로 쓸 수 없다(`RunAsNode` 꺼짐) |
 | VS Code VSIX | 확장 폴더(이름에 버전 포함) 아래 `resources/mcp/node/context-store/server.cjs` | 클라이언트의 Node 22.13+ |
 | VS2022 VSIX | 확장 설치 폴더 아래 `resources\mcp\node\context-store\server.cjs`(csproj Target `ConnectCollectContextStoreSidecar`) | 번들 `Runtime\node.exe`(담긴 빌드에서만) 또는 클라이언트의 Node 22.13+ |
 | CLI · 소스 체크아웃 | `<저장소>/resources/mcp/node/context-store/server.cjs`(`npm run mcp:prepare` 뒤) | 클라이언트의 Node 22.13+ |
@@ -205,10 +205,10 @@ npm run bench:context -- [--modes baseline,tool-only,conversation-only,hybrid] [
 | 스트림은 연결되나 응답 없음 | 서버 timings · 첫 토큰 지연 · 게이트 차단 | `context-store.stats.requests` | 기존 idle 타임아웃 · 재시도 경로, 서버 로그 |
 | 통계가 이상함(바이트와 토큰 혼동) | stats 의 단위 라벨 | `context-store.stats.toolOutput` · `context-store.stats.requests` | 바이트 감소와 토큰 수를 따로 읽는다 |
 | 검색 · 복원 도구가 두 번 보임 | 이 호스트의 MCP 서버 목록 | `mcp` · `context-store.mcp.note` | 그 항목을 지운다(엔진은 저장소를 프로세스 안에서 쓴다) |
-| 외부 클라이언트에서 사이드카가 뜨지 않거나 `CONTEXT_STORE_UNAVAILABLE` | 클라이언트 Node 판, `.cjs` 경로, `--workspace` · `--store-dir`, detailCode | `context-store.mcp` · `context-store.mcp.node` | §1.1 표대로 경로 · Node 를 맞춘다. `CONNECTCode.exe` 를 Node 로 쓰지 않는다 |
+| 외부 클라이언트에서 사이드카가 뜨지 않거나 `CONTEXT_STORE_UNAVAILABLE` | 클라이언트 Node 판, `.cjs` 경로, `--workspace` · `--store-dir`, detailCode | `context-store.mcp` · `context-store.mcp.node` | §1.1 표대로 경로 · Node 를 맞춘다. `ConnectCode.exe` 를 Node 로 쓰지 않는다 |
 | 정리가 아무것도 지우지 않음 | 계획 · 참조 중 제외 · 다음 정리 | `context-store.purge.plan` · `context-store.purge.kept` · `context-store.retention` | `--yes --plan <id>` 로 실행, 참조(작업 뷰 · 블록 · 저널 · 백업)를 확인 |
 
-**CONNECT Code 자신의 MCP 설정에 context-store 사이드카를 추가하지 말 것.** 내장 도구와 같은 기능이 두 번 보인다.
+**Connect Code 자신의 MCP 설정에 context-store 사이드카를 추가하지 말 것.** 내장 도구와 같은 기능이 두 번 보인다.
 
 ## 7. 출처 미기록 점검(V-13, Plan 166 Q-4)
 

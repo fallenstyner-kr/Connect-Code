@@ -12,7 +12,7 @@ export async function showIntegrationRoadmap(): Promise<void> {
       detail: cap.summary,
       cap
     })),
-    { placeHolder: t(ui, "CONNECT Code integration status", "CONNECT Code 통합 기능 상태") }
+    { placeHolder: t(ui, "Connect Code integration status", "Connect Code 통합 기능 상태") }
   );
 
   if (!pick) return;
@@ -20,7 +20,7 @@ export async function showIntegrationRoadmap(): Promise<void> {
   const doc = await vscode.workspace.openTextDocument({
     language: "markdown",
     content: [
-      "# CONNECT Code Integration Roadmap",
+      "# Connect Code Integration Roadmap",
       "",
       integrationRoadmapMarkdown()
     ].join("\n")

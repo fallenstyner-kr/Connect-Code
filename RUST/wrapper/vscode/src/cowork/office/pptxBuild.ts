@@ -256,11 +256,11 @@ function themeXml(): string {
   const fill = `<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>`;
   const line = `<a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>`;
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
-    + `<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="CONNECT">`
+    + `<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Connect">`
     + `<a:themeElements>`
-    + `<a:clrScheme name="CONNECT">${clrScheme}</a:clrScheme>`
-    + `<a:fontScheme name="CONNECT"><a:majorFont>${font}</a:majorFont><a:minorFont>${font}</a:minorFont></a:fontScheme>`
-    + `<a:fmtScheme name="CONNECT">`
+    + `<a:clrScheme name="Connect">${clrScheme}</a:clrScheme>`
+    + `<a:fontScheme name="Connect"><a:majorFont>${font}</a:majorFont><a:minorFont>${font}</a:minorFont></a:fontScheme>`
+    + `<a:fmtScheme name="Connect">`
     + `<a:fillStyleLst>${fill}${fill}${fill}</a:fillStyleLst>`
     + `<a:lnStyleLst>${line}${line}${line}</a:lnStyleLst>`
     + `<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>`

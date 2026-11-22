@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * build-vsix.mjs — CONNECT Code VSIX 자동 빌드 스크립트
+ * build-vsix.mjs — Connect Code VSIX 자동 빌드 스크립트
  *
  * 사용법:
  *   node scripts/build-vsix.mjs              # 현재 버전으로 빌드
@@ -96,7 +96,7 @@ async function main() {
   const opts = parseArgs(process.argv);
 
   log(`\n${BOLD}╔══════════════════════════════════════╗`);
-  log(`║    CONNECT Code VSIX 자동 빌드        ║`);
+  log(`║    Connect Code VSIX 자동 빌드        ║`);
   log(`╚══════════════════════════════════════╝${RESET}\n`);
 
   // 1. package.json 읽기

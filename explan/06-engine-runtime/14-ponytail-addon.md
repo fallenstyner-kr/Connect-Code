@@ -35,7 +35,7 @@
 
 설정창에서 `Ponytail 기본 모드`를 full로 바꾸면 새 실행에 지침이 적용된다. `/ponytail off`는 현재 대화만 끄고, `/ponytail reset`은 저장된 기본값을 다시 따른다. 기본값 off(라이브러리 기본값 — 1.7.3 설치 기본값은 `ultra`)에서도 `/ponytail-review src/...`는 한 번만 리뷰 지침을 적용한다. 원본 체크아웃을 사용할 때는 기존 `integrations.plugins.enabled`와 `integrations.plugins.paths`에 해당 폴더를 등록한다. 외부 체크아웃의 skills는 카탈로그에 들어가며, 자동 모드 지침은 검증한 내장 5.3.2를 사용한다.
 
-Band/작업 보드는 Electron Home/Code에 통합했다. CLI·VS Code·VS2022의 공유 CLI 엔진에서는 같은 명령·설정·지침을 사용하며 Claude Code의 Band SDK를 설치하지 않는다. 원본의 전체 프로젝트 통합 Board/원격 webhook/Claude 세션 가져오기 기능은 CONNECT 지원 범위가 아니다. CONNECT 보드는 기존 대화 이력을 사용한다.
+Band/작업 보드는 Electron Home/Code에 통합했다. CLI·VS Code·VS2022의 공유 CLI 엔진에서는 같은 명령·설정·지침을 사용하며 Claude Code의 Band SDK를 설치하지 않는다. 원본의 전체 프로젝트 통합 Board/원격 webhook/Claude 세션 가져오기 기능은 Connect 지원 범위가 아니다. Connect 보드는 기존 대화 이력을 사용한다.
 
 ## 2026-10-29 후속 개선
 

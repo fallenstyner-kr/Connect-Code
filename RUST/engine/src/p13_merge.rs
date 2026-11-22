@@ -153,6 +153,17 @@ pub fn apply_agent_merge(
     task_ids: &[String],
     all: bool,
 ) -> Value {
+    apply_agent_merge_in(None, tree, branches, task_ids, all)
+}
+
+/// 작업 폴더(`cwd`)를 명시한 `apply_agent_merge`.
+pub fn apply_agent_merge_in(
+    cwd: Option<&Path>,
+    tree: &TreeStatus,
+    branches: &[BranchChanges],
+    task_ids: &[String],
+    all: bool,
+) -> Value {
     let selected: Vec<&BranchChanges> = if all {
         branches.iter().collect()
     } else {
@@ -175,7 +186,11 @@ pub fn apply_agent_merge(
             // 원본 applyAgentBranchMerges: 저장소 확인 → 브랜치별로 ref 검증 →
             // merge → 충돌 시 abort. 의존 순서(mergeOrder)대로 적용하므로
             // 의존 대상이 먼저 착지한다.
-            if !is_git_repo() {
+            let in_repo = match cwd {
+                Some(dir) => is_git_repo_in(dir),
+                None => is_git_repo(),
+            };
+            if !in_repo {
                 return serde_json::json!({
                     "ok": true,
                     "merged": [],
@@ -191,14 +206,14 @@ pub fn apply_agent_merge(
                 let branch = owned.iter().find(|b| &b.task_id == task_id).unwrap();
                 // 브랜치가 실재하지 않으면 (worktree 폴백으로 지어졌을 수 있다)
                 // git 의 불투명한 "not something we can merge" 대신 명확히 보고.
-                if !ref_exists(&branch.branch) {
+                if !ref_exists_in(cwd, &branch.branch) {
                     missing.push(branch.branch.clone());
                     continue;
                 }
-                match execute_git_merge(&branch.branch) {
+                match execute_git_merge_in(cwd, &branch.branch) {
                     Ok(true) => merged.push(branch.branch.clone()),
                     Ok(false) => {
-                        let _ = execute_git_merge_abort();
+                        let _ = execute_git_merge_abort_in(cwd);
                         failed.push(branch.branch.clone());
                     }
                     Err(_) => failed.push(branch.branch.clone()),
@@ -227,10 +242,27 @@ pub fn is_git_repo() -> bool {
         .unwrap_or(false)
 }
 
+/// 지정 폴더 기준 git 저장소 여부.
+pub fn is_git_repo_in(cwd: &Path) -> bool {
+    Command::new("git")
+        .current_dir(cwd)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false)
+}
+
 /// 브랜치 ref 실재 여부 — 원본 `rev-parse --verify --quiet refs/heads/<branch>`.
 fn ref_exists(branch: &str) -> bool {
-    Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", format!("refs/heads/{branch}").as_str()])
+    ref_exists_in(None, branch)
+}
+
+fn ref_exists_in(cwd: Option<&Path>, branch: &str) -> bool {
+    let mut cmd = Command::new("git");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.args(["rev-parse", "--verify", "--quiet", format!("refs/heads/{branch}").as_str()])
         .output()
         .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
         .unwrap_or(false)
@@ -258,7 +290,15 @@ pub fn approve_merge(plan: &MergePlan) -> Result<(), String> {
 /// 실제 git merge 명령어 실행 — 원본 `apply_agent_merge` 의 git 프로세스.
 /// `branch` 브랜치를 현재 브랜치에 병합. 충돌 발생 시 `Ok(false)` 반환.
 pub fn execute_git_merge(branch: &str) -> Result<bool, String> {
-    let output = Command::new("git")
+    execute_git_merge_in(None, branch)
+}
+
+pub fn execute_git_merge_in(cwd: Option<&Path>, branch: &str) -> Result<bool, String> {
+    let mut cmd = Command::new("git");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd
         .args(["merge", branch, "--no-ff", "-m"])
         .arg(format!("merge: {}", branch))
         .output()
@@ -268,14 +308,22 @@ pub fn execute_git_merge(branch: &str) -> Result<bool, String> {
         Ok(true) // 병합 성공(충돌 없음).
     } else {
         // 충돌 발생 — stderr 에 충돌 파일 목록.
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _stderr = String::from_utf8_lossy(&output.stderr);
         Ok(false) // 충돌 발생.
     }
 }
 
 /// git merge abort — 충돌 시 현재 merge 상태 취소.
 pub fn execute_git_merge_abort() -> Result<(), String> {
-    let output = Command::new("git")
+    execute_git_merge_abort_in(None)
+}
+
+pub fn execute_git_merge_abort_in(cwd: Option<&Path>) -> Result<(), String> {
+    let mut cmd = Command::new("git");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd
         .args(["merge", "--abort"])
         .output()
         .map_err(|e| format!("Failed to execute git merge --abort: {}", e))?;
@@ -290,7 +338,15 @@ pub fn execute_git_merge_abort() -> Result<(), String> {
 
 /// git status — 변경 파일 목록.
 pub fn execute_git_status() -> Result<Vec<String>, String> {
-    let output = Command::new("git")
+    execute_git_status_in(None)
+}
+
+pub fn execute_git_status_in(cwd: Option<&Path>) -> Result<Vec<String>, String> {
+    let mut cmd = Command::new("git");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd
         .args(["status", "--porcelain"])
         .output()
         .map_err(|e| format!("Failed to execute git status: {}", e))?;

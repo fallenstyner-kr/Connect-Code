@@ -1,4 +1,4 @@
-// CONNECT Code 데스크톱 전용 덧씌움.
+// Connect Code 데스크톱 전용 덧씌움.
 //
 // 공용 채팅 화면(webview/ 의 원본 자산)은 고치지 않는다.
 // 1) 데스크톱 창(1120×760)에 맞게 상단/하단 버튼 크기와 드롭다운 폭을 여유 있게 보정해
@@ -402,7 +402,7 @@
     // ── 상단 헤더 (제목 + JSON 파일 불러오기 + UI/JSON 전환 + 닫기) ──
     var head = el("div", { class: "connect-vsc-head" });
     head.appendChild(el("span", { class: "session-modal-title", id: "connectDesktopSettingsTitle" },
-      ko ? "⚙ 설정 (VS Code CONNECT Code 호환)" : "⚙ Settings (VS Code CONNECT Code)"
+      ko ? "⚙ 설정 (VS Code Connect Code 호환)" : "⚙ Settings (VS Code Connect Code)"
     ));
     var headActions = el("div", { class: "connect-vsc-head-actions" });
     var loadFileInput = el("input", { type: "file", accept: ".json,application/json", style: "display:none" });

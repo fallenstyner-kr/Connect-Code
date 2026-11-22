@@ -63,7 +63,7 @@ export function buildSettingsBackup(
 /**
  * Validate a parsed backup file and split its entries into the ones safe to apply (known, non-secret
  * keys) and the ones skipped (unknown/secret keys, e.g. from a newer/older version). Throws when the
- * file is not a recognizable CONNECT Code settings export.
+ * file is not a recognizable Connect Code settings export.
  *
  * 값도 검사한다 (QA 2026-10-22, V-BUG-005). 예전에는 키만 골라 `runtime.maxIterations: 5000` · `plan.maxPhases: "abc"` ·
  * `goal.maxIterations: 12.5` · `undo.maxCheckpoints: 0` 이 그대로 settings.json 에 쓰였고 "설정 6개를 가져왔습니다" 로
@@ -85,7 +85,7 @@ export function selectApplicableSettings(
   }
   const backup = parsed as Partial<SettingsBackup>;
   if (backup.type !== SETTINGS_BACKUP_TYPE || !backup.settings || typeof backup.settings !== "object") {
-    throw new Error("Not an CONNECT Code settings file.");
+    throw new Error("Not an Connect Code settings file.");
   }
   const known = new Set(knownKeys);
   const entries: Array<[string, unknown]> = [];

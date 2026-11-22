@@ -31,7 +31,7 @@ export async function detectOmoFiles(workspaceRoot: string): Promise<OmoDetected
   for (const name of ["oh-my-opencode.json", "oh-my-opencode.jsonc"]) {
     const p = path.join(workspaceRoot, name);
     if (existsSync(p)) {
-      results.push({ path: p, type: "oh-my-opencode-config", importable: false, unsupported: "OMO-specific config format — no CONNECT equivalent" });
+      results.push({ path: p, type: "oh-my-opencode-config", importable: false, unsupported: "OMO-specific config format — no Connect equivalent" });
     }
   }
 
@@ -97,7 +97,7 @@ export async function detectOmoFiles(workspaceRoot: string): Promise<OmoDetected
       path: settingsJson,
       type: "claude-settings",
       importable: false,
-      unsupported: "Claude Code settings format differs from CONNECT-Code",
+      unsupported: "Claude Code settings format differs from Connect-Code",
       unsafe: "May contain API keys — contents not shown",
     });
   }

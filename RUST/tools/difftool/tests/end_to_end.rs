@@ -33,7 +33,7 @@ fn running_the_tool_on_a_stub_scenario_produces_a_full_report_row() {
     std::fs::create_dir_all(&out_dir).unwrap();
     let report = out_dir.join("row.md");
 
-    let orig = Path::new("D:/0.Mac_backup/CONNECT-Code_GUI/out/cli.js");
+    let orig = Path::new("D:/0.Mac_backup/Connect-Code_GUI/out/cli.js");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_connect-difftool"));
     cmd.arg(&scenario).arg("--engine").arg(&engine).arg("--report").arg(&report);
     if orig.is_file() {

@@ -320,7 +320,7 @@ namespace ConnectCode.Vs2022
                     // VS Code 웹뷰에는 안내 문장 대신 **상태**를 보낸다 — 그 화면은 자기
                     // 환영 카드를 이미 그렸고, 필요한 것은 어느 프로필에 붙어 있는지다.
                     if (_vsCodeWebview) { SendInitState(); RestoreConversation(); }
-                    else PostNotice("CONNECT Code 준비됨. 프롬프트를 입력하세요.");
+                    else PostNotice("Connect Code 준비됨. 프롬프트를 입력하세요.");
                     // 폴백 이유를 여기서 흘려보낸다 — 이 시점에야 화면이 받을 수 있다.
                     if (_pendingNotice != null)
                     {
@@ -702,7 +702,7 @@ namespace ConnectCode.Vs2022
                 // 참조하지 않는다(참조를 늘리는 것보다 이미 있는 것을 쓰는 편이 낫다).
                 var dialog = new Microsoft.Win32.SaveFileDialog
                 {
-                    Title = "CONNECT Code 설정 내보내기",
+                    Title = "Connect Code 설정 내보내기",
                     Filter = "JSON 파일 (*.json)|*.json|모든 파일 (*.*)|*.*",
                     FileName = "connect-code-settings-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".json",
                 };
@@ -724,7 +724,7 @@ namespace ConnectCode.Vs2022
             {
                 var dialog = new Microsoft.Win32.OpenFileDialog
                 {
-                    Title = "CONNECT Code 설정 불러오기",
+                    Title = "Connect Code 설정 불러오기",
                     Filter = "JSON 파일 (*.json)|*.json|모든 파일 (*.*)|*.*",
                     CheckFileExists = true,
                 };
@@ -744,7 +744,7 @@ namespace ConnectCode.Vs2022
                 var page = _optionsPageProvider != null ? _optionsPageProvider() : null;
                 if (page == null)
                 {
-                    PostError("설정 화면을 찾지 못해 적용하지 못했습니다. 도구 > 옵션 > CONNECT Code 에서 설정 파일 경로를 직접 지정해 주세요.");
+                    PostError("설정 화면을 찾지 못해 적용하지 못했습니다. 도구 > 옵션 > Connect Code 에서 설정 파일 경로를 직접 지정해 주세요.");
                     return;
                 }
                 page.ConfigFilePath = picked;

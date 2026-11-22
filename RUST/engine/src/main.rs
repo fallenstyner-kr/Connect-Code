@@ -1,4 +1,4 @@
-//! CONNECT Code Rust engine — 엔트리포인트.
+//! Connect Code Rust engine — 엔트리포인트.
 //!
 //! 원본 `src/cli/main.ts` 에 해당하는 진입점. 하위 명령:
 //!   run        — 프롬프트를 실행(엔진 루프)

@@ -1,6 +1,6 @@
 # `src/engine/runtime/` 개요
 
-`src/engine/runtime/`은 CONNECT Code에서 가장 큰 디렉터리로, 실제로 78개 파일이 있습니다(저장소 루트 `code-map.md`가 나열한 것보다 훨씬 많습니다 — Plan 파일 링크·워크플로 저장소·second brain 관련 파일 다수가 code-map.md에는 빠져 있었습니다). 그래서 하나의 문서 대신 아래 6개 문서로 나눠 정리했습니다(07 은 이 폴더 밖 `src/engine/contextStore/` — 런타임이 압축 전후로 부르는 원장이라 여기에 둡니다). 이 폴더의 파일들은 VSIX와 CLI가 공유하는 단일 런타임(Design Rule 4)의 핵심부입니다.
+`src/engine/runtime/`은 Connect Code에서 가장 큰 디렉터리로, 실제로 78개 파일이 있습니다(저장소 루트 `code-map.md`가 나열한 것보다 훨씬 많습니다 — Plan 파일 링크·워크플로 저장소·second brain 관련 파일 다수가 code-map.md에는 빠져 있었습니다). 그래서 하나의 문서 대신 아래 6개 문서로 나눠 정리했습니다(07 은 이 폴더 밖 `src/engine/contextStore/` — 런타임이 압축 전후로 부르는 원장이라 여기에 둡니다). 이 폴더의 파일들은 VSIX와 CLI가 공유하는 단일 런타임(Design Rule 4)의 핵심부입니다.
 
 | 문서 | 다루는 파일 그룹 | 핵심 질문 |
 | --- | --- | --- |

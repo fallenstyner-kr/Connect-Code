@@ -1,6 +1,6 @@
 //! Claude Code 호환 계층 — Add-on(플러그인) · MCP 서버 · Skill · Command 자동 탐색 및 등록.
 //!
-//! Claude Code 생태계의 설정/애드온 규약을 CONNECT Code 런타임(`McpManager`, `SkillIndex`,
+//! Claude Code 생태계의 설정/애드온 규약을 Connect Code 런타임(`McpManager`, `SkillIndex`,
 //! `PluginLoader`, 슬래시 명령 실행)으로 브리지한다:
 //! - **MCP 서버**: `.mcp.json`, `.claude/settings(.local).json`, `~/.claude.json`
 //!   (프로젝트별 `projects[cwd].mcpServers` + 전역 `mcpServers`), `~/.claude/settings.json`,
@@ -42,8 +42,53 @@ pub struct ClaudeAddonRecord {
     pub source: String,
     pub skills_dirs: Vec<String>,
     pub commands_dirs: Vec<String>,
+    #[serde(default)]
+    pub agents_dirs: Vec<String>,
+    #[serde(default)]
+    pub hooks_paths: Vec<String>,
+    #[serde(default)]
+    pub mcp_config_paths: Vec<String>,
     pub mcp_server_names: Vec<String>,
     pub has_plugin_tools: bool,
+    #[serde(default)]
+    pub marketplace: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Claude Code 플러그인/워크스페이스 에이전트 정의 (`agents/*.md`).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeAgentRecord {
+    pub name: String,
+    pub description: String,
+    pub model: String,
+    pub path: String,
+    pub source: String,
+    pub plugin_name: Option<String>,
+}
+
+/// Claude Code 마켓플레이스 카탈로그 항목.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeMarketplacePlugin {
+    pub name: String,
+    pub marketplace: String,
+    pub description: String,
+    pub category: String,
+    pub local_path: Option<String>,
+    pub source_url: Option<String>,
+}
+
+/// Claude Code 등록 마켓플레이스 정보 (`~/.claude/plugins/known_marketplaces.json`).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeMarketplaceInfo {
+    pub name: String,
+    pub install_location: String,
+    pub plugins: Vec<ClaudeMarketplacePlugin>,
 }
 
 /// Claude Code 커스텀 슬래시 커맨드 (`.claude/commands/*.md` 또는 플러그인 `commands/*.md`).
@@ -81,6 +126,8 @@ pub struct AddonRegistryFile {
     pub entries: Vec<RegisteredAddonEntry>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    #[serde(default)]
+    pub disabled_plugins: Vec<String>,
 }
 
 /// 현재 워크스페이스 기준 Claude Code 호환 자산 전체 스냅샷.
@@ -91,6 +138,7 @@ pub struct ClaudeCompatSnapshot {
     pub mcp_servers: Vec<ClaudeMcpEntry>,
     pub skills: Vec<SkillRecord>,
     pub commands: Vec<ClaudeCommandRecord>,
+    pub agents: Vec<ClaudeAgentRecord>,
 }
 
 // ---------------------------------------------------------------- 홈/경로 유틸
@@ -460,7 +508,15 @@ fn convert_claude_mcp_server(
         })
         .unwrap_or_default();
 
-    let env = parse_kv_pairs(spec.get("env"), plugin_root, workspace_root);
+    let mut env = parse_kv_pairs(spec.get("env"), plugin_root, workspace_root);
+    if let Some(root) = plugin_root {
+        if !env.iter().any(|(k, _)| k == "CLAUDE_PLUGIN_ROOT") {
+            env.push((
+                "CLAUDE_PLUGIN_ROOT".to_string(),
+                root.to_string_lossy().into_owned(),
+            ));
+        }
+    }
     let headers = parse_kv_pairs(spec.get("headers"), plugin_root, workspace_root);
 
     let disabled = spec.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -563,10 +619,23 @@ pub fn discover_claude_mcp_servers(cwd: &Path, home_dir: Option<&Path>) -> Vec<C
         }
     }
 
-    // 4. 탐색된 Claude Code 애드온 / 플러그인 내부의 `.mcp.json` 및 인라인 `mcpServers`.
+    // 4. 탐색된 Claude Code 애드온 / 플러그인 내부의 `.mcp.json`, 경로 지정 `mcpServers`, 및 인라인 `mcpServers`.
     let addons = discover_claude_addons(cwd, effective_home.as_deref());
     for addon in &addons {
         let root = Path::new(&addon.root_dir);
+        for mcp_path in &addon.mcp_config_paths {
+            let p = Path::new(mcp_path);
+            let p_root = p.parent().unwrap_or(root);
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                push_unique(parse_claude_mcp_json(
+                    &raw,
+                    Some(p_root),
+                    cwd,
+                    p,
+                    &format!("addon:{}", addon.name),
+                ));
+            }
+        }
         let mcp_file = root.join(".mcp.json");
         if let Ok(raw) = std::fs::read_to_string(&mcp_file) {
             push_unique(parse_claude_mcp_json(
@@ -581,14 +650,29 @@ pub fn discover_claude_mcp_servers(cwd: &Path, home_dir: Option<&Path>) -> Vec<C
             let mp = Path::new(mpath);
             if let Ok(raw) = std::fs::read_to_string(mp) {
                 if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-                    if val.get("mcpServers").is_some() {
-                        push_unique(parse_claude_mcp_value(
-                            &val,
-                            Some(root),
-                            cwd,
-                            mp,
-                            &format!("addon:{}", addon.name),
-                        ));
+                    if let Some(ms) = val.get("mcpServers") {
+                        if ms.is_object() {
+                            push_unique(parse_claude_mcp_value(
+                                &val,
+                                Some(root),
+                                cwd,
+                                mp,
+                                &format!("addon:{}", addon.name),
+                            ));
+                        } else {
+                            for rel in extract_string_or_array(Some(ms)) {
+                                let p = root.join(&rel);
+                                if let Ok(mraw) = std::fs::read_to_string(&p) {
+                                    push_unique(parse_claude_mcp_json(
+                                        &mraw,
+                                        Some(root),
+                                        cwd,
+                                        &p,
+                                        &format!("addon:{}", addon.name),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -640,13 +724,14 @@ pub fn discover_claude_mcp_servers(cwd: &Path, home_dir: Option<&Path>) -> Vec<C
 
 // ---------------------------------------------------------------- 애드온/플러그인 탐색
 
-/// 디렉터리가 Claude Code 플러그인/애드온인지 검사하고 메타데이터를 생성한다.
+/// 디렉터리가 Claude Code 플러그인/애드온/마켓플레이스인지 검사하고 메타데이터를 생성한다.
 pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeAddonRecord> {
     if !dir.is_dir() {
         return None;
     }
     let manifest_candidates = [
         dir.join(".claude-plugin").join("plugin.json"),
+        dir.join(".claude-plugin").join("marketplace.json"),
         dir.join("plugin.json"),
         dir.join(".codex-plugin").join("plugin.json"),
     ];
@@ -663,9 +748,83 @@ pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeA
     let mut has_plugin_tools = false;
     let mut extra_skill_dirs: Vec<PathBuf> = Vec::new();
     let mut extra_cmd_dirs: Vec<PathBuf> = Vec::new();
+    let mut extra_agent_dirs: Vec<PathBuf> = Vec::new();
+    let mut extra_hooks_paths: Vec<PathBuf> = Vec::new();
+    let mut extra_mcp_paths: Vec<PathBuf> = Vec::new();
     let mut mcp_names: Vec<String> = Vec::new();
 
+    let mut collect_from_record = |base: &Path, val: &Value, mp_hint: Option<&Path>| {
+        for p in extract_string_or_array(val.get("skills")) {
+            extra_skill_dirs.push(base.join(p));
+        }
+        for p in extract_string_or_array(val.get("commands")) {
+            extra_cmd_dirs.push(base.join(p));
+        }
+        for p in extract_string_or_array(val.get("agents")) {
+            extra_agent_dirs.push(base.join(p));
+        }
+        for p in extract_string_or_array(val.get("hooks")) {
+            extra_hooks_paths.push(base.join(p));
+        }
+        if let Some(ms) = val.get("mcpServers") {
+            if ms.is_object() {
+                let src_p = mp_hint.unwrap_or(base);
+                for e in parse_claude_mcp_value(val, Some(base), cwd, src_p, "addon") {
+                    if !mcp_names.contains(&e.config.name) {
+                        mcp_names.push(e.config.name);
+                    }
+                }
+            } else {
+                for rel in extract_string_or_array(Some(ms)) {
+                    let mcp_p = base.join(&rel);
+                    if mcp_p.is_file() {
+                        extra_mcp_paths.push(mcp_p.clone());
+                        if let Ok(raw) = std::fs::read_to_string(&mcp_p) {
+                            for e in parse_claude_mcp_json(&raw, Some(base), cwd, &mcp_p, "addon") {
+                                if !mcp_names.contains(&e.config.name) {
+                                    mcp_names.push(e.config.name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let def_skills = base.join("skills");
+        if def_skills.is_dir() {
+            extra_skill_dirs.push(def_skills);
+        }
+        let def_cmds = base.join("commands");
+        if def_cmds.is_dir() {
+            extra_cmd_dirs.push(def_cmds);
+        }
+        let def_agents = base.join("agents");
+        if def_agents.is_dir() {
+            extra_agent_dirs.push(def_agents);
+        }
+        let def_hooks = base.join("hooks").join("hooks.json");
+        if def_hooks.is_file() {
+            extra_hooks_paths.push(def_hooks);
+        }
+        let def_mcp = base.join(".mcp.json");
+        if def_mcp.is_file() {
+            extra_mcp_paths.push(def_mcp.clone());
+            if let Ok(raw) = std::fs::read_to_string(&def_mcp) {
+                for e in parse_claude_mcp_json(&raw, Some(base), cwd, &def_mcp, "addon") {
+                    if !mcp_names.contains(&e.config.name) {
+                        mcp_names.push(e.config.name);
+                    }
+                }
+            }
+        }
+    };
+
     if let Some(mp) = &manifest_path {
+        let is_marketplace = mp
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("marketplace.json"))
+            .unwrap_or(false);
         if let Ok(raw) = std::fs::read_to_string(mp) {
             if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
                 if let Some(n) = val.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
@@ -675,51 +834,72 @@ pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeA
                 if let Some(i) = val.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                     id = i.to_string();
                 }
-                if let Some(v) = val.get("version").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(v) = val
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| val.get("metadata").and_then(|m| m.get("version")).and_then(|v| v.as_str()))
+                    .filter(|s| !s.is_empty())
+                {
                     version = v.to_string();
                 }
-                if let Some(d) = val.get("description").and_then(|v| v.as_str()) {
+                if let Some(d) = val
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| val.get("metadata").and_then(|m| m.get("description")).and_then(|v| v.as_str()))
+                {
                     description = d.to_string();
                 }
                 if val.get("tools").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
                     has_plugin_tools = true;
                 }
-                for p in extract_string_or_array(val.get("skills")) {
-                    extra_skill_dirs.push(dir.join(p));
-                }
-                for p in extract_string_or_array(val.get("commands")) {
-                    extra_cmd_dirs.push(dir.join(p));
-                }
-                if val.get("mcpServers").is_some() {
-                    for e in parse_claude_mcp_value(&val, Some(dir), cwd, mp, "addon") {
-                        mcp_names.push(e.config.name);
+                collect_from_record(dir, &val, Some(mp));
+                // 마켓플레이스 저장소(`.claude-plugin/marketplace.json`, 예: `skills-main`)의 로컬 플러그인 항목 전개.
+                if is_marketplace || val.get("plugins").and_then(|v| v.as_array()).is_some() {
+                    if let Some(plugins) = val.get("plugins").and_then(|v| v.as_array()) {
+                        for entry in plugins {
+                            let plugin_root = match entry.get("source").and_then(|v| v.as_str()) {
+                                Some(src) if !src.trim().is_empty() && !Path::new(src.trim()).is_absolute() => {
+                                    let rel = Path::new(src.trim());
+                                    if rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                                        continue;
+                                    }
+                                    dir.join(rel)
+                                }
+                                None => dir.to_path_buf(),
+                                _ => continue,
+                            };
+                            if !plugin_root.is_dir() {
+                                continue;
+                            }
+                            collect_from_record(&plugin_root, entry, Some(mp));
+                            let sub_mp = plugin_root.join(".claude-plugin").join("plugin.json");
+                            if let Ok(sub_raw) = std::fs::read_to_string(&sub_mp) {
+                                if let Ok(sub_val) = serde_json::from_str::<Value>(sub_raw.trim_start_matches('\u{feff}')) {
+                                    collect_from_record(&plugin_root, &sub_val, Some(&sub_mp));
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-    }
-
-    let default_skills = dir.join("skills");
-    if default_skills.is_dir() {
-        extra_skill_dirs.push(default_skills);
-    }
-    let default_cmds = dir.join("commands");
-    if default_cmds.is_dir() {
-        extra_cmd_dirs.push(default_cmds);
-    }
-    let mcp_file = dir.join(".mcp.json");
-    if let Ok(raw) = std::fs::read_to_string(&mcp_file) {
-        for e in parse_claude_mcp_json(&raw, Some(dir), cwd, &mcp_file, "addon") {
-            if !mcp_names.contains(&e.config.name) {
-                mcp_names.push(e.config.name);
-            }
-        }
+    } else {
+        collect_from_record(dir, &Value::Null, None);
     }
 
     let skills_dirs: Vec<String> = dedup_existing_dirs(extra_skill_dirs);
     let commands_dirs: Vec<String> = dedup_existing_dirs(extra_cmd_dirs);
+    let agents_dirs: Vec<String> = dedup_existing_dirs(extra_agent_dirs);
+    let hooks_paths: Vec<String> = dedup_existing_files(extra_hooks_paths);
+    let mcp_config_paths: Vec<String> = dedup_existing_files(extra_mcp_paths);
 
-    if manifest_path.is_none() && skills_dirs.is_empty() && commands_dirs.is_empty() && mcp_names.is_empty() {
+    if manifest_path.is_none()
+        && skills_dirs.is_empty()
+        && commands_dirs.is_empty()
+        && agents_dirs.is_empty()
+        && hooks_paths.is_empty()
+        && mcp_names.is_empty()
+    {
         return None;
     }
 
@@ -733,9 +913,29 @@ pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeA
         source: source.to_string(),
         skills_dirs,
         commands_dirs,
+        agents_dirs,
+        hooks_paths,
+        mcp_config_paths,
         mcp_server_names: mcp_names,
         has_plugin_tools,
+        marketplace: None,
+        scope: None,
+        enabled: true,
     })
+}
+
+fn dedup_existing_files(files: Vec<PathBuf>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for f in files {
+        if f.is_file() {
+            let key = normalize_path_key(&f);
+            if seen.insert(key) {
+                out.push(f.to_string_lossy().to_string());
+            }
+        }
+    }
+    out
 }
 
 fn extract_string_or_array(val: Option<&Value>) -> Vec<String> {
@@ -764,13 +964,74 @@ fn dedup_existing_dirs(dirs: Vec<PathBuf>) -> Vec<String> {
     out
 }
 
-/// 워크스페이스 · 등록 저장소 · 사용자 홈에서 Claude Code 애드온/플러그인을 탐색한다.
-pub fn discover_claude_addons(cwd: &Path, home_dir: Option<&Path>) -> Vec<ClaudeAddonRecord> {
+/// 설정 파일(`.claude/settings*.json`, `~/.claude/settings.json`)의 `enabledPlugins` 맵을 읽는다.
+fn load_claude_enabled_plugins_map(cwd: &Path, home_dir: Option<&Path>) -> HashMap<String, bool> {
+    let mut map = HashMap::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home_dir {
+        paths.push(home.join(".claude").join("settings.json"));
+    }
+    paths.push(cwd.join(".claude").join("settings.json"));
+    paths.push(cwd.join(".claude").join("settings.local.json"));
+    for p in paths {
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                if let Some(obj) = val.get("enabledPlugins").and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        if let Some(b) = v.as_bool() {
+                            map.insert(k.to_lowercase(), b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn is_plugin_disabled(
+    rec: &ClaudeAddonRecord,
+    disabled_list: &[String],
+    claude_enabled_map: &HashMap<String, bool>,
+) -> bool {
+    let id_l = rec.id.to_lowercase();
+    let name_l = rec.name.to_lowercase();
+    let qualified = rec
+        .marketplace
+        .as_deref()
+        .map(|m| format!("{}@{}", name_l, m.to_lowercase()));
+    for d in disabled_list {
+        let dl = d.to_lowercase();
+        if dl == id_l || dl == name_l || qualified.as_deref() == Some(dl.as_str()) {
+            return true;
+        }
+    }
+    if let Some(ref q) = qualified {
+        if let Some(&en) = claude_enabled_map.get(q) {
+            return !en;
+        }
+    }
+    if let Some(&en) = claude_enabled_map.get(&name_l) {
+        return !en;
+    }
+    false
+}
+
+/// 워크스페이스 · 등록 저장소 · 사용자 홈(`~/.claude/plugins/installed_plugins.json` · `cache/` · flat)에서
+/// 모든 Claude Code 애드온/플러그인(비활성 포함)을 탐색한다.
+pub fn discover_all_claude_addons(cwd: &Path, home_dir: Option<&Path>) -> Vec<ClaudeAddonRecord> {
     let effective_home = home_dir.map(PathBuf::from).or_else(user_home_dir);
     let mut seen_roots: HashSet<String> = HashSet::new();
     let mut addons: Vec<ClaudeAddonRecord> = Vec::new();
+    let reg = load_registry(cwd);
+    let claude_enabled_map = load_claude_enabled_plugins_map(cwd, effective_home.as_deref());
 
-    let mut try_add = |dir: &Path, source: &str| {
+    let mut try_add = |dir: &Path,
+                       source: &str,
+                       marketplace: Option<String>,
+                       scope: Option<String>,
+                       version_override: Option<String>,
+                       entry_enabled: bool| {
         if !dir.is_dir() {
             return;
         }
@@ -778,23 +1039,32 @@ pub fn discover_claude_addons(cwd: &Path, home_dir: Option<&Path>) -> Vec<Claude
         if seen_roots.contains(&key) {
             return;
         }
-        if let Some(rec) = inspect_addon_dir(dir, cwd, source) {
+        if let Some(mut rec) = inspect_addon_dir(dir, cwd, source) {
+            rec.marketplace = marketplace;
+            rec.scope = scope;
+            if let Some(v) = version_override.filter(|s| !s.is_empty()) {
+                if rec.version == "0.0.0" || rec.version.is_empty() {
+                    rec.version = v;
+                }
+            }
+            rec.enabled = entry_enabled && !is_plugin_disabled(&rec, &reg.disabled_plugins, &claude_enabled_map);
             seen_roots.insert(key);
             addons.push(rec);
         }
     };
 
-    // 1. 등록 저장소.
-    let reg = load_registry(cwd);
+    // 1. 등록 저장소(`.connect-code/claude-addons.json`).
     for entry in &reg.entries {
-        if entry.enabled && entry.kind == "addon" {
-            try_add(Path::new(&entry.path), "registered");
+        if entry.kind == "addon" {
+            try_add(Path::new(&entry.path), "registered", None, Some("project".into()), None, entry.enabled);
         }
     }
 
-    // 2. 워크스페이스 루트 자체가 `.claude-plugin/plugin.json` 인 경우.
-    if cwd.join(".claude-plugin").join("plugin.json").is_file() {
-        try_add(cwd, "workspace-plugin");
+    // 2. 워크스페이스 루트 자체가 `.claude-plugin/{plugin,marketplace}.json` 인 경우.
+    if cwd.join(".claude-plugin").join("plugin.json").is_file()
+        || cwd.join(".claude-plugin").join("marketplace.json").is_file()
+    {
+        try_add(cwd, "workspace-plugin", None, Some("project".into()), None, true);
     }
 
     // 3. 워크스페이스 애드온/플러그인 디렉터리들.
@@ -808,24 +1078,328 @@ pub fn discover_claude_addons(cwd: &Path, home_dir: Option<&Path>) -> Vec<Claude
             let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
             for d in dirs {
-                try_add(&d, label);
+                try_add(&d, label, None, Some("project".into()), None, true);
             }
         }
     }
 
-    // 4. 사용자 홈 `~/.claude/plugins/*`.
+    // 4. 사용자 홈 `~/.claude/plugins/`:
+    //    4a) `installed_plugins.json` (Claude Code v2 공식 설치 레지스트리)
+    //    4b) `cache/<marketplace>/<plugin>/<version>/` (설치 캐시 폴백)
+    //    4c) 직하위 플러그인 폴더 (`cache`/`data`/`marketplaces`/`store`/`synced` 제외)
     if let Some(home) = &effective_home {
         let user_plugins = home.join(".claude").join("plugins");
+
+        // 4a) installed_plugins.json
+        let installed_json = user_plugins.join("installed_plugins.json");
+        if let Ok(raw) = std::fs::read_to_string(&installed_json) {
+            if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                if let Some(plugins_map) = val.get("plugins").and_then(|v| v.as_object()) {
+                    let mut keys: Vec<&String> = plugins_map.keys().collect();
+                    keys.sort();
+                    for plugin_key in keys {
+                        let marketplace = plugin_key.split_once('@').map(|(_, m)| m.to_string());
+                        let entries = match plugins_map.get(plugin_key) {
+                            Some(Value::Array(arr)) => arr.as_slice(),
+                            _ => &[],
+                        };
+                        for item in entries {
+                            let Some(install_path) = item.get("installPath").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let scope = item.get("scope").and_then(|v| v.as_str()).map(String::from);
+                            let ver = item.get("version").and_then(|v| v.as_str()).map(String::from);
+                            try_add(
+                                Path::new(install_path),
+                                "claude-installed",
+                                marketplace.clone(),
+                                scope,
+                                ver,
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4b) cache/<marketplace>/<plugin>/<version>/
+        let cache_dir = user_plugins.join("cache");
+        if let Ok(mkts) = std::fs::read_dir(&cache_dir) {
+            let mut mkt_dirs: Vec<PathBuf> = mkts.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            mkt_dirs.sort();
+            for mkt_dir in mkt_dirs {
+                let mkt_name = mkt_dir.file_name().and_then(|n| n.to_str()).map(String::from);
+                if let Ok(plugs) = std::fs::read_dir(&mkt_dir) {
+                    let mut plug_dirs: Vec<PathBuf> = plugs.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+                    plug_dirs.sort();
+                    for plug_dir in plug_dirs {
+                        if let Ok(vers) = std::fs::read_dir(&plug_dir) {
+                            let mut ver_dirs: Vec<PathBuf> = vers
+                                .flatten()
+                                .map(|e| e.path())
+                                .filter(|p| p.is_dir() && !p.join(".orphaned_at").exists())
+                                .collect();
+                            ver_dirs.sort();
+                            if let Some(latest) = ver_dirs.pop() {
+                                let ver_name = latest.file_name().and_then(|n| n.to_str()).map(String::from);
+                                try_add(
+                                    &latest,
+                                    "claude-cache",
+                                    mkt_name.clone(),
+                                    Some("user".into()),
+                                    ver_name,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4c) 직하위 폴더 (예약 관리 폴더 제외)
         if let Ok(rd) = std::fs::read_dir(&user_plugins) {
             let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
             for d in dirs {
-                try_add(&d, "user-.claude/plugins");
+                let fname = d.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if matches!(fname, "cache" | "data" | "marketplaces" | "store" | "synced") {
+                    continue;
+                }
+                try_add(&d, "user-.claude/plugins", None, Some("user".into()), None, true);
             }
         }
     }
 
     addons
+}
+
+/// 활성화된 Claude Code 애드온/플러그인만 반환한다.
+pub fn discover_claude_addons(cwd: &Path, home_dir: Option<&Path>) -> Vec<ClaudeAddonRecord> {
+    discover_all_claude_addons(cwd, home_dir)
+        .into_iter()
+        .filter(|a| a.enabled)
+        .collect()
+}
+
+/// Claude Code 에이전트 정의(`.claude/agents/*.md`, 플러그인 `agents/*.md`, `~/.claude/agents/*.md`) 수집.
+pub fn discover_claude_agents(cwd: &Path, home_dir: Option<&Path>) -> Vec<ClaudeAgentRecord> {
+    let effective_home = home_dir.map(PathBuf::from).or_else(user_home_dir);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut collect_dir = |dir: &Path, source: &str, plugin_name: Option<&str>| {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if !p.is_file()
+                || !p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("md"))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let (meta, body) = split_md_frontmatter(&raw);
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("agent")
+                .to_string();
+            let raw_name = meta.get("name").cloned().unwrap_or(stem);
+            let full_name = match plugin_name {
+                Some(pn) if !pn.is_empty() => format!("{pn}:{raw_name}"),
+                _ => raw_name,
+            };
+            if !seen.insert(full_name.to_lowercase()) {
+                continue;
+            }
+            let description = meta
+                .get("description")
+                .cloned()
+                .unwrap_or_else(|| first_nonempty_line(&body));
+            let model = meta.get("model").cloned().unwrap_or_default();
+            out.push(ClaudeAgentRecord {
+                name: full_name,
+                description,
+                model,
+                path: p.to_string_lossy().to_string(),
+                source: source.to_string(),
+                plugin_name: plugin_name.map(String::from),
+            });
+        }
+    };
+
+    collect_dir(&cwd.join(".claude").join("agents"), "workspace-.claude/agents", None);
+    for addon in discover_claude_addons(cwd, effective_home.as_deref()) {
+        for adir in &addon.agents_dirs {
+            collect_dir(
+                Path::new(adir),
+                &format!("addon:{}", addon.name),
+                Some(&addon.name),
+            );
+        }
+    }
+    if let Some(home) = &effective_home {
+        collect_dir(&home.join(".claude").join("agents"), "user-.claude/agents", None);
+    }
+    out
+}
+
+/// `~/.claude/plugins/known_marketplaces.json` 에 등록된 Claude Code 마켓플레이스 카탈로그를 탐색한다.
+pub fn discover_claude_marketplaces(home_dir: Option<&Path>) -> Vec<ClaudeMarketplaceInfo> {
+    let effective_home = home_dir.map(PathBuf::from).or_else(user_home_dir);
+    let Some(home) = effective_home else {
+        return Vec::new();
+    };
+    let km_path = home.join(".claude").join("plugins").join("known_marketplaces.json");
+    let Ok(raw) = std::fs::read_to_string(&km_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    let Some(obj) = val.as_object() else {
+        return Vec::new();
+    };
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort();
+    let mut markets = Vec::new();
+    for mkt_name in keys {
+        let Some(loc) = obj
+            .get(mkt_name)
+            .and_then(|v| v.get("installLocation"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let loc_path = Path::new(loc);
+        let mut plugins = Vec::new();
+        let manifest_path = loc_path.join(".claude-plugin").join("marketplace.json");
+        if let Ok(mraw) = std::fs::read_to_string(&manifest_path) {
+            if let Ok(mval) = serde_json::from_str::<Value>(mraw.trim_start_matches('\u{feff}')) {
+                if let Some(arr) = mval.get("plugins").and_then(|v| v.as_array()) {
+                    for p in arr {
+                        let Some(pname) = p.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                            continue;
+                        };
+                        let desc = p.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let cat = p.get("category").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let (local_path, source_url) = match p.get("source") {
+                            Some(Value::String(s)) => {
+                                let resolved = loc_path.join(s.trim());
+                                let lp = if resolved.is_dir() {
+                                    Some(resolved.to_string_lossy().to_string())
+                                } else {
+                                    None
+                                };
+                                (lp, None)
+                            }
+                            Some(Value::Object(so)) => {
+                                let url = so.get("url").and_then(|v| v.as_str()).map(String::from);
+                                (None, url)
+                            }
+                            _ => (None, None),
+                        };
+                        plugins.push(ClaudeMarketplacePlugin {
+                            name: pname.to_string(),
+                            marketplace: mkt_name.clone(),
+                            description: desc,
+                            category: cat,
+                            local_path,
+                            source_url,
+                        });
+                    }
+                }
+            }
+        }
+        markets.push(ClaudeMarketplaceInfo {
+            name: mkt_name.clone(),
+            install_location: loc.to_string(),
+            plugins,
+        });
+    }
+    markets
+}
+
+/// 플러그인 활성화/비활성화 상태를 `.connect-code/claude-addons.json` 에 기록한다.
+pub fn set_plugin_enabled(cwd: &Path, target: &str, enabled: bool) -> Result<Value, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("plugin name is required".to_string());
+    }
+    let mut reg = load_registry(cwd);
+    for entry in &mut reg.entries {
+        if entry.id.eq_ignore_ascii_case(target) {
+            entry.enabled = enabled;
+        }
+    }
+    reg.disabled_plugins.retain(|d| !d.eq_ignore_ascii_case(target));
+    if !enabled {
+        reg.disabled_plugins.push(target.to_string());
+    }
+    save_registry(cwd, &reg)?;
+    let verb = if enabled { "Enabled" } else { "Disabled" };
+    Ok(json!({
+        "ok": true,
+        "kind": "text",
+        "plugin": target,
+        "enabled": enabled,
+        "text": format!("{verb} Claude plugin '{target}'."),
+    }))
+}
+
+/// 로컬 경로 또는 마켓플레이스 이름(`name` 또는 `name@marketplace`)으로 Claude 플러그인을 설치/등록한다.
+pub fn install_plugin_target(cwd: &Path, target: &str, home_dir: Option<&Path>) -> Result<Value, String> {
+    let trimmed = target.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return Err("Usage: /plugin install <local-path | plugin[@marketplace]>".to_string());
+    }
+    // 1. 로컬 경로가 실존하면 즉시 등록.
+    let candidate = PathBuf::from(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        cwd.join(&candidate)
+    };
+    if resolved.exists() {
+        return register_path(cwd, &resolved.to_string_lossy());
+    }
+    // 2. 마켓플레이스 카탈로그 검색 (`name` 또는 `name@marketplace`).
+    let (want_name, want_mkt) = match trimmed.split_once('@') {
+        Some((n, m)) => (n.trim(), Some(m.trim())),
+        None => (trimmed, None),
+    };
+    let markets = discover_claude_marketplaces(home_dir);
+    for mkt in &markets {
+        if let Some(wm) = want_mkt {
+            if !mkt.name.eq_ignore_ascii_case(wm) {
+                continue;
+            }
+        }
+        if let Some(found) = mkt.plugins.iter().find(|p| p.name.eq_ignore_ascii_case(want_name)) {
+            if let Some(lp) = &found.local_path {
+                return register_path(cwd, lp);
+            }
+            if let Some(url) = &found.source_url {
+                return Err(format!(
+                    "Plugin '{}@{}' is a remote git plugin ({url}). Clone it locally and run `/plugin install <local-path>`.",
+                    found.name, mkt.name
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Plugin or path '{trimmed}' not found locally or in known Claude marketplaces."
+    ))
 }
 
 // ---------------------------------------------------------------- 스킬/커맨드 탐색
@@ -1118,14 +1692,24 @@ impl ClaudeCompatSnapshot {
             mcp_servers: discover_claude_mcp_servers(cwd, home_dir),
             skills: discover_claude_skills(cwd, home_dir),
             commands: discover_claude_commands(cwd, home_dir),
+            agents: discover_claude_agents(cwd, home_dir),
         }
     }
 }
 
-// ---------------------------------------------------------------- /addons 슬래시 명령
+// ---------------------------------------------------------------- /plugin · /addons 슬래시 명령
 
-/// `/addons [list|status|register <path>|unregister <name>|inspect <name>]`
+/// `/plugin [list|status|install <path|name[@mkt]>|uninstall <name>|enable <name>|disable <name>|search <q>|marketplace|inspect <name|path>]`
+pub fn slash_plugin(cwd: &Path, raw_args: &str) -> Value {
+    slash_addons_with_home(cwd, raw_args, None)
+}
+
+/// `/addons [list|status|register|install|unregister|remove|enable|disable|search|marketplace|inspect]`
 pub fn slash_addons(cwd: &Path, raw_args: &str) -> Value {
+    slash_addons_with_home(cwd, raw_args, None)
+}
+
+pub fn slash_addons_with_home(cwd: &Path, raw_args: &str, home_dir: Option<&Path>) -> Value {
     let trimmed = raw_args.trim();
     let (sub, rest) = match trimmed.split_once(|c: char| c.is_whitespace()) {
         Some((s, r)) => (s.trim(), r.trim()),
@@ -1133,26 +1717,35 @@ pub fn slash_addons(cwd: &Path, raw_args: &str) -> Value {
     };
 
     match sub {
-        "list" | "status" => {
-            let snap = ClaudeCompatSnapshot::load(cwd, None);
+        "list" | "status" | "reload" => {
+            let snap = ClaudeCompatSnapshot::load(cwd, home_dir);
+            let all_addons = discover_all_claude_addons(cwd, home_dir);
             let mut lines: Vec<String> = Vec::new();
             lines.push(format!(
-                "Claude Code Compatibility Layer — {} addon(s), {} MCP server(s), {} skill(s), {} command(s)",
+                "Claude Code Plugins & Compatibility — {} plugin(s) ({} enabled), {} MCP server(s), {} skill(s), {} command(s), {} agent(s)",
+                all_addons.len(),
                 snap.addons.len(),
                 snap.mcp_servers.len(),
                 snap.skills.len(),
-                snap.commands.len()
+                snap.commands.len(),
+                snap.agents.len()
             ));
-            if !snap.addons.is_empty() {
-                lines.push("\n[Add-ons / Plugins]".to_string());
-                for a in &snap.addons {
+            if !all_addons.is_empty() {
+                lines.push("\n[Plugins / Add-ons]".to_string());
+                for a in &all_addons {
+                    let st = if a.enabled { "enabled" } else { "disabled" };
+                    let mkt = a.marketplace.as_deref().map(|m| format!("@{m}")).unwrap_or_default();
                     lines.push(format!(
-                        "- {} (v{}) [{}] — skills:{}, commands:{}, mcp:{}",
+                        "- {}{} (v{}, {}) [{}] — skills:{}, commands:{}, agents:{}, hooks:{}, mcp:{}",
                         a.name,
+                        mkt,
                         a.version,
+                        st,
                         a.source,
                         a.skills_dirs.len(),
                         a.commands_dirs.len(),
+                        a.agents_dirs.len(),
+                        a.hooks_paths.len(),
                         a.mcp_server_names.len()
                     ));
                 }
@@ -1179,25 +1772,33 @@ pub fn slash_addons(cwd: &Path, raw_args: &str) -> Value {
                     lines.push(format!("- /{} [{}] — {}", c.name, c.source, c.description));
                 }
             }
-            if snap.addons.is_empty()
+            if !snap.agents.is_empty() {
+                lines.push("\n[Agents]".to_string());
+                for ag in &snap.agents {
+                    lines.push(format!("- {} [{}] — {}", ag.name, ag.source, ag.description));
+                }
+            }
+            if all_addons.is_empty()
                 && snap.mcp_servers.is_empty()
                 && snap.skills.is_empty()
                 && snap.commands.is_empty()
+                && snap.agents.is_empty()
             {
                 lines.push(
-                    "No Claude Code addons, MCP servers, skills, or commands found. Use `/addons register <path>` or add `.mcp.json` / `.claude/skills/` / `.claude/commands/`."
+                    "No Claude Code plugins, MCP servers, skills, or commands found. Use `/plugin install <path|name[@marketplace]>` or `/plugin search <query>`."
                         .to_string(),
                 );
             }
-            let total = snap.addons.len()
+            let total = all_addons.len()
                 + snap.mcp_servers.len()
                 + snap.skills.len()
-                + snap.commands.len();
+                + snap.commands.len()
+                + snap.agents.len();
             json!({
                 "ok": true,
                 "kind": "text",
                 "count": total,
-                "addons": snap.addons,
+                "addons": all_addons,
                 "mcpServers": snap.mcp_servers,
                 "skills": snap.skills.iter().map(|s| json!({
                     "name": s.name,
@@ -1210,18 +1811,19 @@ pub fn slash_addons(cwd: &Path, raw_args: &str) -> Value {
                     "source": c.source,
                     "path": c.path,
                 })).collect::<Vec<_>>(),
+                "agents": snap.agents,
                 "text": lines.join("\n"),
             })
         }
-        "register" | "add" => match register_path(cwd, rest) {
+        "register" | "add" | "install" => match install_plugin_target(cwd, rest, home_dir) {
             Ok(v) => v,
             Err(e) => json!({ "ok": false, "kind": "error", "message": e }),
         },
-        "unregister" | "remove" => match unregister_entry(cwd, rest) {
+        "unregister" | "remove" | "uninstall" => match unregister_entry(cwd, rest) {
             Ok(true) => json!({
                 "ok": true,
                 "kind": "text",
-                "text": format!("Unregistered '{rest}' from Claude Code addon registry."),
+                "text": format!("Unregistered '{rest}' from Claude Code plugin registry."),
             }),
             Ok(false) => json!({
                 "ok": false,
@@ -1230,23 +1832,114 @@ pub fn slash_addons(cwd: &Path, raw_args: &str) -> Value {
             }),
             Err(e) => json!({ "ok": false, "kind": "error", "message": e }),
         },
+        "enable" => match set_plugin_enabled(cwd, rest, true) {
+            Ok(v) => v,
+            Err(e) => json!({ "ok": false, "kind": "error", "message": e }),
+        },
+        "disable" => match set_plugin_enabled(cwd, rest, false) {
+            Ok(v) => v,
+            Err(e) => json!({ "ok": false, "kind": "error", "message": e }),
+        },
+        "marketplace" | "marketplaces" => {
+            let markets = discover_claude_marketplaces(home_dir);
+            let mut lines = vec![format!("Known Claude Marketplaces ({})", markets.len())];
+            for m in &markets {
+                let local_cnt = m.plugins.iter().filter(|p| p.local_path.is_some()).count();
+                lines.push(format!(
+                    "- {} — {} plugin(s) ({} local) [{}]",
+                    m.name,
+                    m.plugins.len(),
+                    local_cnt,
+                    m.install_location
+                ));
+            }
+            if markets.is_empty() {
+                lines.push("No marketplaces found in ~/.claude/plugins/known_marketplaces.json.".into());
+            }
+            json!({
+                "ok": true,
+                "kind": "text",
+                "marketplaces": markets,
+                "text": lines.join("\n"),
+            })
+        }
+        "search" | "browse" => {
+            let q = rest.to_lowercase();
+            let markets = discover_claude_marketplaces(home_dir);
+            let mut hits: Vec<&ClaudeMarketplacePlugin> = Vec::new();
+            for m in &markets {
+                for p in &m.plugins {
+                    if q.is_empty()
+                        || p.name.to_lowercase().contains(&q)
+                        || p.description.to_lowercase().contains(&q)
+                        || p.category.to_lowercase().contains(&q)
+                        || p.marketplace.to_lowercase().contains(&q)
+                    {
+                        hits.push(p);
+                    }
+                }
+            }
+            let total = hits.len();
+            let shown: Vec<&ClaudeMarketplacePlugin> = hits.into_iter().take(40).collect();
+            let mut lines = vec![format!("Claude Plugin Marketplace matches: {total} (showing {})", shown.len())];
+            for p in &shown {
+                let loc = if p.local_path.is_some() { "local" } else { "git" };
+                let desc = if p.description.chars().count() > 90 {
+                    format!("{}...", p.description.chars().take(90).collect::<String>())
+                } else {
+                    p.description.clone()
+                };
+                lines.push(format!("- {}@{} [{}] — {}", p.name, p.marketplace, loc, desc));
+            }
+            json!({
+                "ok": true,
+                "kind": "text",
+                "total": total,
+                "plugins": shown,
+                "text": lines.join("\n"),
+            })
+        }
         "inspect" => {
             if rest.is_empty() {
                 return json!({
                     "ok": false,
                     "kind": "error",
-                    "message": "Usage: /addons inspect <name>",
+                    "message": "Usage: /plugin inspect <name|path>",
                 });
             }
-            let snap = ClaudeCompatSnapshot::load(cwd, None);
-            if let Some(a) = snap.addons.iter().find(|a| a.id.eq_ignore_ascii_case(rest) || a.name.eq_ignore_ascii_case(rest)) {
+            // 로컬 경로가 직접 주어졌으면 즉시 분석.
+            let candidate = PathBuf::from(rest.trim_matches('"').trim_matches('\''));
+            let resolved = if candidate.is_absolute() { candidate } else { cwd.join(&candidate) };
+            if resolved.is_dir() {
+                if let Some(a) = inspect_addon_dir(&resolved, cwd, "inspect") {
+                    return json!({
+                        "ok": true,
+                        "kind": "text",
+                        "addon": a,
+                        "text": format!(
+                            "Plugin '{}' (v{})\nRoot: {}\nManifest: {:?}\nMCP: {:?}\nSkills dirs: {:?}\nCommands dirs: {:?}\nAgents dirs: {:?}\nHooks: {:?}",
+                            a.name, a.version, a.root_dir, a.manifest_path, a.mcp_server_names, a.skills_dirs, a.commands_dirs, a.agents_dirs, a.hooks_paths
+                        ),
+                    });
+                }
+            }
+            let all_addons = discover_all_claude_addons(cwd, home_dir);
+            let snap = ClaudeCompatSnapshot::load(cwd, home_dir);
+            if let Some(a) = all_addons.iter().find(|a| {
+                a.id.eq_ignore_ascii_case(rest)
+                    || a.name.eq_ignore_ascii_case(rest)
+                    || a.marketplace
+                        .as_deref()
+                        .map(|m| format!("{}@{}", a.name, m).eq_ignore_ascii_case(rest))
+                        .unwrap_or(false)
+            }) {
                 return json!({
                     "ok": true,
                     "kind": "text",
                     "addon": a,
                     "text": format!(
-                        "Addon '{}' (v{})\nRoot: {}\nSource: {}\nMCP: {:?}\nSkills dirs: {:?}\nCommands dirs: {:?}",
-                        a.name, a.version, a.root_dir, a.source, a.mcp_server_names, a.skills_dirs, a.commands_dirs
+                        "Plugin '{}' (v{}, enabled={})\nRoot: {}\nSource: {}\nMCP: {:?}\nSkills dirs: {:?}\nCommands dirs: {:?}\nAgents dirs: {:?}\nHooks: {:?}",
+                        a.name, a.version, a.enabled, a.root_dir, a.source, a.mcp_server_names, a.skills_dirs, a.commands_dirs, a.agents_dirs, a.hooks_paths
                     ),
                 });
             }
@@ -1280,14 +1973,14 @@ pub fn slash_addons(cwd: &Path, raw_args: &str) -> Value {
             json!({
                 "ok": false,
                 "kind": "error",
-                "message": format!("No Claude Code addon, MCP server, skill, or command named '{rest}'."),
+                "message": format!("No Claude Code plugin, MCP server, skill, or command named '{rest}'."),
             })
         }
         other => json!({
             "ok": false,
             "kind": "error",
             "message": format!(
-                "Unknown /addons subcommand \"{other}\". Use: list | status | register <path> | unregister <name> | inspect <name>."
+                "Unknown /plugin subcommand \"{other}\". Use: list | status | install <path|name[@mkt]> | uninstall <name> | enable <name> | disable <name> | search <query> | marketplace | inspect <name|path>."
             ),
         }),
     }
@@ -1337,7 +2030,11 @@ mod tests {
         assert_eq!(fs_srv.config.transport, "stdio");
         assert!(fs_srv.config.args[0].contains("my-plugin"));
         assert_eq!(fs_srv.config.args[1], ws.to_string_lossy());
-        assert_eq!(fs_srv.config.env, vec![("MODE".into(), "prod".into())]);
+        assert!(fs_srv.config.env.contains(&("MODE".into(), "prod".into())));
+        assert!(fs_srv
+            .config
+            .env
+            .contains(&("CLAUDE_PLUGIN_ROOT".into(), plugin_root.to_string_lossy().into_owned())));
         assert!(fs_srv.config.enabled);
 
         let sse_srv = entries.iter().find(|e| e.config.name == "remote-sse").unwrap();
@@ -1478,5 +2175,120 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&ext);
+    }
+
+    #[test]
+    fn installed_plugins_v2_and_marketplace_search_and_toggle() {
+        let ws = temp_ws("v2-ws");
+        let fake_home = temp_ws("v2-home");
+        let plugins_root = fake_home.join(".claude").join("plugins");
+        let cache_plug = plugins_root.join("cache").join("omc").join("sample-omc").join("5.0.0");
+        std::fs::create_dir_all(cache_plug.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(cache_plug.join("skills").join("triage")).unwrap();
+        std::fs::create_dir_all(cache_plug.join("agents")).unwrap();
+        std::fs::write(
+            cache_plug.join(".claude-plugin").join("plugin.json"),
+            r#"{
+              "name": "sample-omc",
+              "version": "5.0.0",
+              "description": "Sample installed Claude plugin",
+              "mcpServers": "./.mcp.json"
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cache_plug.join(".mcp.json"),
+            r#"{"mcpServers":{"omc-bridge":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/bridge.cjs"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cache_plug.join("skills").join("triage").join("SKILL.md"),
+            "---\nname: triage-issue\ndescription: Triage bugs\n---\nInspect logs first.",
+        )
+        .unwrap();
+        std::fs::write(
+            cache_plug.join("agents").join("reviewer.md"),
+            "---\nname: reviewer\ndescription: Reviews PRs\nmodel: sonnet\n---\nCheck edge cases.",
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_root.join("installed_plugins.json"),
+            json!({
+                "version": 2,
+                "plugins": {
+                    "sample-omc@omc": [{
+                        "scope": "user",
+                        "installPath": cache_plug.to_string_lossy(),
+                        "version": "5.0.0"
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // known_marketplaces.json + local marketplace catalog
+        let mkt_dir = plugins_root.join("marketplaces").join("local-mkt");
+        std::fs::create_dir_all(mkt_dir.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(mkt_dir.join("plugins").join("doc-helper").join("skills").join("doc")).unwrap();
+        std::fs::write(
+            mkt_dir.join("plugins").join("doc-helper").join("skills").join("doc").join("SKILL.md"),
+            "---\nname: doc-gen\ndescription: Generate docs\n---\nWrite markdown docs.",
+        )
+        .unwrap();
+        std::fs::write(
+            mkt_dir.join(".claude-plugin").join("marketplace.json"),
+            json!({
+                "name": "local-mkt",
+                "plugins": [{
+                    "name": "doc-helper",
+                    "description": "Documentation helper plugin",
+                    "category": "docs",
+                    "source": "./plugins/doc-helper"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_root.join("known_marketplaces.json"),
+            json!({
+                "local-mkt": {
+                    "installLocation": mkt_dir.to_string_lossy()
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. installed_plugins.json 자동 발견 + CLAUDE_PLUGIN_ROOT env 주입 + agent/skill 발견
+        let snap = ClaudeCompatSnapshot::load(&ws, Some(&fake_home));
+        assert_eq!(snap.addons.len(), 1);
+        assert_eq!(snap.addons[0].name, "sample-omc");
+        assert_eq!(snap.addons[0].marketplace.as_deref(), Some("omc"));
+        assert!(snap.skills.iter().any(|s| s.name == "triage-issue"));
+        assert!(snap.agents.iter().any(|a| a.name == "sample-omc:reviewer"));
+        let mcp = snap.mcp_servers.iter().find(|m| m.config.name == "omc-bridge").unwrap();
+        assert!(mcp.config.env.iter().any(|(k, _)| k == "CLAUDE_PLUGIN_ROOT"));
+
+        // 2. 마켓플레이스 검색 및 이름 기반 설치
+        let search_res = slash_addons_with_home(&ws, "search doc-helper", Some(&fake_home));
+        assert_eq!(search_res["ok"], true);
+        assert_eq!(search_res["total"], 1);
+        let install_res = slash_addons_with_home(&ws, "install doc-helper@local-mkt", Some(&fake_home));
+        assert_eq!(install_res["ok"], true, "install 실패: {install_res}");
+        let skills_after = discover_claude_skills(&ws, Some(&fake_home));
+        assert!(skills_after.iter().any(|s| s.name == "doc-gen"));
+
+        // 3. disable / enable 토글
+        let dis = slash_addons_with_home(&ws, "disable sample-omc", Some(&fake_home));
+        assert_eq!(dis["ok"], true);
+        assert!(discover_claude_addons(&ws, Some(&fake_home)).iter().all(|a| a.name != "sample-omc"));
+        let en = slash_addons_with_home(&ws, "enable sample-omc", Some(&fake_home));
+        assert_eq!(en["ok"], true);
+        assert!(discover_claude_addons(&ws, Some(&fake_home)).iter().any(|a| a.name == "sample-omc"));
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&fake_home);
     }
 }

@@ -387,7 +387,7 @@ export function modelsFailureMessage(baseUrl: string | undefined, error: unknown
  *
  * 예전 문구는 이랬다:
  *
- * > Another CONNECT-Code run is already active for this session.
+ * > Another Connect-Code run is already active for this session.
  * > **Wait for it to finish**, or start with a different --session.
  *
  * 두 조언이 다 빗나간다. 강제 종료(또는 크래시)된 실행의 자리도 TTL 이 지나기 전에는 이
@@ -938,7 +938,7 @@ export class CliHarness {
             // 슬래시로 도는 실행(`/plan-execute` · `/goal` · `/autopilot` …)의 단계 런타임도 이 호출의 체크포인트에 쓴다 — 없으면 `/undo` 가 대화만 되감았다 (BUG-002).
             mutationTracker: undoTracker,
             // Forward cliPath so /goal resume, /plan-execute resume, and /agents start can
-            // spawn subagent workers using the correct CLI binary even when CONNECT-Code is
+            // spawn subagent workers using the correct CLI binary even when Connect-Code is
             // invoked from a workspace whose cwd does not contain out/cli.js.
             cliPath: resolveCliPath(),
             // 4차 QA Q4-21: 글만 돌려주는 명령(`/storage`)은 호스트 화면 언어(VS2022 의 `--host-language`)를 따른다. 단계 런타임 언어는 바꾸지 않는다.

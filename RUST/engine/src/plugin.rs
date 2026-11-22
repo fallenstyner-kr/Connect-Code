@@ -55,6 +55,18 @@ pub struct PluginManifest {
     pub instruction_addon: Option<String>,
     #[serde(default)]
     pub root_directory: Option<String>,
+    /// 플러그인/마켓플레이스가 제공하는 로컬 스킬 디렉터리·파일 경로 목록.
+    #[serde(default)]
+    pub skill_paths: Vec<String>,
+    /// 플러그인/마켓플레이스가 제공하는 로컬 커맨드 디렉터리 목록.
+    #[serde(default)]
+    pub command_paths: Vec<String>,
+    /// 플러그인/마켓플레이스가 제공하는 로컬 에이전트 디렉터리 목록.
+    #[serde(default)]
+    pub agent_paths: Vec<String>,
+    /// 플러그인/마켓플레이스가 제공하는 로컬 MCP 설정 파일 경로 목록(`.mcp.json` 등).
+    #[serde(default)]
+    pub mcp_config_paths: Vec<String>,
     /// 진입점(스크립트 경로) — 원본 필드이므로 파싱은 된다 (파이어 바깥 키는 버려짐).
     #[serde(default)]
     pub entry: String,
@@ -71,6 +83,10 @@ impl Default for PluginManifest {
             adapter: None,
             instruction_addon: None,
             root_directory: None,
+            skill_paths: Vec::new(),
+            command_paths: Vec::new(),
+            agent_paths: Vec::new(),
+            mcp_config_paths: Vec::new(),
             entry: String::new(),
         }
     }
@@ -90,6 +106,14 @@ pub fn parse_manifest(raw: &str) -> Result<PluginManifest, String> {
 
 /// 파싱된 값에서 매니페스트 생성 — 원본 `parsePluginManifest(value)`.
 pub fn parse_manifest_value(value: &Value) -> Result<PluginManifest, String> {
+    parse_manifest_value_with_ctx(value, false, false)
+}
+
+fn parse_manifest_value_with_ctx(
+    value: &Value,
+    is_claude_meta: bool,
+    is_marketplace: bool,
+) -> Result<PluginManifest, String> {
     let obj = value.as_object().ok_or("manifest must be an object")?;
     let get = |k: &str| obj.get(k);
     // Ponytail instruction-only 경로.
@@ -107,6 +131,70 @@ pub fn parse_manifest_value(value: &Value) -> Result<PluginManifest, String> {
     }
     if get("instructionAddon").is_some() || get("rootDirectory").is_some() {
         return Err("reserved instruction add-on metadata".to_string());
+    }
+    // Claude Code 마켓플레이스 매니페스트(`.claude-plugin/marketplace.json`, 예: `skills-main`).
+    let looks_like_marketplace = is_marketplace
+        || (get("plugins").and_then(|v| v.as_array()).is_some()
+            && get("name").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false)
+            && get("id").is_none()
+            && get("tools").is_none()
+            && get("adapter").is_none());
+    if looks_like_marketplace {
+        let name = get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("claude-marketplace")
+            .to_string();
+        let meta_ver = get("metadata")
+            .and_then(|m| m.get("version"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let version = get("version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(meta_ver)
+            .unwrap_or("unversioned")
+            .to_string();
+        let description = get("description")
+            .and_then(|v| v.as_str())
+            .or_else(|| get("metadata").and_then(|m| m.get("description")).and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        return Ok(PluginManifest {
+            id: name.clone(),
+            name,
+            version,
+            description,
+            instruction_addon: Some("claude-marketplace".to_string()),
+            ..Default::default()
+        });
+    }
+    // Claude Code 플러그인 매니페스트(`.claude-plugin/plugin.json` — `id` 생략, `version` 선택).
+    let looks_like_claude_plugin = is_claude_meta
+        && get("name").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false)
+        && get("id").is_none()
+        && get("tools").is_none()
+        && get("adapter").is_none();
+    if looks_like_claude_plugin {
+        let name = get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let version = get("version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unversioned")
+            .to_string();
+        let description = get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        return Ok(PluginManifest {
+            id: name.clone(),
+            name,
+            version,
+            description,
+            instruction_addon: Some("claude-plugin".to_string()),
+            ..Default::default()
+        });
     }
     for key in ["id", "name", "version"] {
         let v = get(key).and_then(|v| v.as_str()).unwrap_or("");
@@ -191,35 +279,156 @@ pub const KNOWN_PERMISSIONS: [&str; 8] = [
 /// 외부 프로세스를 실행하는 도구가 낮은 권한으로 위장하는 것을 막는다.
 pub const ADAPTER_MIN_PERMISSION: &str = "execute";
 
-/// 매니페스트 파일 찾기 — 원본 `findPluginManifest`. `plugin.json` 우선, 없으면 `.codex-plugin` · `.claude-plugin`.
+/// 매니페스트 파일 찾기 — `plugin.json` · `.claude-plugin/plugin.json` · `.codex-plugin/plugin.json` · `.claude-plugin/marketplace.json`.
 pub fn find_plugin_manifest(plugin_path: &std::path::Path) -> Option<std::path::PathBuf> {
-    let direct = plugin_path.join("plugin.json");
-    if direct.exists() {
-        return Some(direct);
-    }
-    let codex = plugin_path.join(".codex-plugin").join("plugin.json");
-    if codex.exists() {
-        return Some(codex);
-    }
-    let claude = plugin_path.join(".claude-plugin").join("plugin.json");
-    if claude.exists() {
-        return Some(claude);
-    }
-    None
+    let candidates = [
+        plugin_path.join("plugin.json"),
+        plugin_path.join(".claude-plugin").join("plugin.json"),
+        plugin_path.join(".codex-plugin").join("plugin.json"),
+        plugin_path.join(".claude-plugin").join("marketplace.json"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
 }
 
-/// 매니페스트 파일 로드 — 원본 `parsePluginManifestFile` (instruction-only 는 rootDirectory 채움).
+fn manifest_string_list(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn safe_join_within(base: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel_path = std::path::Path::new(trimmed);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    for comp in rel_path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return None;
+        }
+    }
+    Some(base.join(rel_path))
+}
+
+fn push_unique_existing(out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, p: &std::path::Path, expect_dir: Option<bool>) {
+    let ok = match expect_dir {
+        Some(true) => p.is_dir(),
+        Some(false) => p.is_file(),
+        None => p.exists(),
+    };
+    if !ok {
+        return;
+    }
+    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let key = canon.to_string_lossy().to_lowercase();
+    if seen.insert(key) {
+        out.push(p.to_string_lossy().to_string());
+    }
+}
+
+fn collect_manifest_assets(
+    root: &std::path::Path,
+    value: &Value,
+    is_marketplace: bool,
+    manifest: &mut PluginManifest,
+) {
+    let mut seen_skills = std::collections::HashSet::new();
+    let mut seen_cmds = std::collections::HashSet::new();
+    let mut seen_agents = std::collections::HashSet::new();
+    let mut seen_mcps = std::collections::HashSet::new();
+
+    let mut collect_one = |base: &std::path::Path, rec: &Value| {
+        for rel in manifest_string_list(rec.get("skills")) {
+            if let Some(p) = safe_join_within(base, &rel) {
+                push_unique_existing(&mut manifest.skill_paths, &mut seen_skills, &p, None);
+            }
+        }
+        for rel in manifest_string_list(rec.get("commands")) {
+            if let Some(p) = safe_join_within(base, &rel) {
+                push_unique_existing(&mut manifest.command_paths, &mut seen_cmds, &p, Some(true));
+            }
+        }
+        for rel in manifest_string_list(rec.get("agents")) {
+            if let Some(p) = safe_join_within(base, &rel) {
+                push_unique_existing(&mut manifest.agent_paths, &mut seen_agents, &p, Some(true));
+            }
+        }
+        for rel in manifest_string_list(rec.get("mcpServers")) {
+            if let Some(p) = safe_join_within(base, &rel) {
+                push_unique_existing(&mut manifest.mcp_config_paths, &mut seen_mcps, &p, Some(false));
+            }
+        }
+        push_unique_existing(&mut manifest.skill_paths, &mut seen_skills, &base.join("skills"), Some(true));
+        push_unique_existing(&mut manifest.command_paths, &mut seen_cmds, &base.join("commands"), Some(true));
+        push_unique_existing(&mut manifest.agent_paths, &mut seen_agents, &base.join("agents"), Some(true));
+        push_unique_existing(&mut manifest.mcp_config_paths, &mut seen_mcps, &base.join(".mcp.json"), Some(false));
+    };
+
+    collect_one(root, value);
+
+    if is_marketplace {
+        if let Some(plugins) = value.get("plugins").and_then(|v| v.as_array()) {
+            for entry in plugins {
+                let plugin_root = match entry.get("source").and_then(|v| v.as_str()) {
+                    Some(src) => match safe_join_within(root, src) {
+                        Some(p) => p,
+                        None => continue,
+                    },
+                    None => root.to_path_buf(),
+                };
+                if !plugin_root.is_dir() {
+                    continue;
+                }
+                collect_one(&plugin_root, entry);
+                let sub_manifest = plugin_root.join(".claude-plugin").join("plugin.json");
+                if let Ok(raw) = std::fs::read_to_string(&sub_manifest) {
+                    if let Ok(sub_val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                        collect_one(&plugin_root, &sub_val);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 매니페스트 파일 로드 — 원본 `parsePluginManifestFile` + Claude Code `.claude-plugin/{plugin,marketplace}.json` 지원.
 pub fn parse_plugin_manifest_file(manifest_path: &std::path::Path) -> Result<PluginManifest, String> {
     let raw = std::fs::read_to_string(manifest_path)
         .map_err(|e| format!("plugin manifest not found: {e}"))?;
-    let mut manifest = parse_manifest(&raw)?;
-    if manifest.instruction_addon.is_some() {
-        let root = if manifest_path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy() == ".codex-plugin").unwrap_or(false) {
-            manifest_path.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf())
-        } else {
-            manifest_path.parent().map(|p| p.to_path_buf())
-        };
-        manifest.root_directory = root.map(|p| p.to_string_lossy().to_string());
+    let value: Value =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| format!("JSON 파싱 실패: {e}"))?;
+    let parent_name = manifest_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let is_meta_dir = parent_name == ".codex-plugin" || parent_name == ".claude-plugin";
+    let is_claude_meta = is_meta_dir;
+    let is_marketplace = manifest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("marketplace.json"))
+        .unwrap_or(false);
+    let mut manifest = parse_manifest_value_with_ctx(&value, is_claude_meta, is_marketplace)?;
+    let root = if is_meta_dir {
+        manifest_path.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf())
+    } else {
+        manifest_path.parent().map(|p| p.to_path_buf())
+    };
+    if let Some(root_dir) = root {
+        manifest.root_directory = Some(root_dir.to_string_lossy().to_string());
+        let treat_as_marketplace =
+            is_marketplace || manifest.instruction_addon.as_deref() == Some("claude-marketplace");
+        collect_manifest_assets(&root_dir, &value, treat_as_marketplace, &mut manifest);
     }
     Ok(manifest)
 }
@@ -667,5 +876,108 @@ mod tests {
         assert_eq!(out["message"], "Plugin adapter completed.");
         assert_eq!(out["input"], serde_json::json!({ "q": 1 }));
         let _ = std::fs::remove_file(&script_file);
+    }
+
+    /// Claude Code 마켓플레이스 저장소(`.claude-plugin/marketplace.json`, 예: `skills-main`) 및
+    /// Claude Code 플러그인(`.claude-plugin/plugin.json`)이 `PluginLoader` 를 통해 정상 로드되고
+    /// `skill_paths` / `command_paths` / `agent_paths` / `mcp_config_paths` 를 수집하는지 검증.
+    #[test]
+    fn loader_accepts_claude_marketplace_and_plugin_manifests() {
+        let base = std::env::temp_dir().join(format!("connect-claude-plug-{}", uuid::Uuid::new_v4()));
+        // 1. skills-main 스타일: `.claude-plugin/marketplace.json` 만 존재 (plugin.json 없음)
+        let mkt = base.join("skills-main");
+        std::fs::create_dir_all(mkt.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(mkt.join("skills").join("pdf")).unwrap();
+        std::fs::create_dir_all(mkt.join("skills").join("xlsx")).unwrap();
+        std::fs::write(
+            mkt.join(".claude-plugin").join("marketplace.json"),
+            r#"{
+              "name": "anthropic-agent-skills",
+              "metadata": { "description": "Example skills", "version": "1.0.0" },
+              "plugins": [
+                {
+                  "name": "document-skills",
+                  "source": "./",
+                  "skills": ["./skills/pdf", "./skills/xlsx"]
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mkt.join("skills").join("pdf").join("SKILL.md"),
+            "---\nname: pdf\ndescription: PDF processing\n---\nHandle PDF files.",
+        )
+        .unwrap();
+        std::fs::write(
+            mkt.join("skills").join("xlsx").join("SKILL.md"),
+            "---\nname: xlsx\ndescription: Excel spreadsheets\n---\nHandle XLSX files.",
+        )
+        .unwrap();
+
+        // 2. Claude Code `.claude-plugin/plugin.json` (id 없음, mcpServers 가 문자열 경로)
+        let cplug = base.join("my-claude-plugin");
+        std::fs::create_dir_all(cplug.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(cplug.join("skills").join("review")).unwrap();
+        std::fs::create_dir_all(cplug.join("commands")).unwrap();
+        std::fs::create_dir_all(cplug.join("agents")).unwrap();
+        std::fs::write(
+            cplug.join(".claude-plugin").join("plugin.json"),
+            r#"{
+              "name": "my-claude-plugin",
+              "version": "2.1.0",
+              "description": "Custom Claude plugin",
+              "skills": ["./skills/review/"],
+              "commands": "./commands/",
+              "agents": "./agents/",
+              "mcpServers": "./.mcp.json"
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cplug.join(".mcp.json"),
+            r#"{"mcpServers":{"demo":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/srv.js"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cplug.join("skills").join("review").join("SKILL.md"),
+            "---\nname: code-review\ndescription: Review code\n---\nCheck diffs carefully.",
+        )
+        .unwrap();
+
+        let mut loader = PluginLoader::new();
+        let res = loader.load(&[mkt.clone(), cplug.clone()]);
+        assert!(res.diagnostics.is_empty(), "진단 없어야 함: {:?}", res.diagnostics);
+        assert_eq!(res.loaded.len(), 2);
+
+        let mkt_m = res.loaded.iter().find(|p| p.name == "anthropic-agent-skills").unwrap();
+        assert_eq!(mkt_m.instruction_addon.as_deref(), Some("claude-marketplace"));
+        assert!(!mkt_m.skill_paths.is_empty());
+
+        let plug_m = res.loaded.iter().find(|p| p.name == "my-claude-plugin").unwrap();
+        assert_eq!(plug_m.instruction_addon.as_deref(), Some("claude-plugin"));
+        assert_eq!(plug_m.version, "2.1.0");
+        assert!(!plug_m.skill_paths.is_empty());
+        assert!(!plug_m.command_paths.is_empty());
+        assert!(!plug_m.agent_paths.is_empty());
+        assert_eq!(plug_m.mcp_config_paths.len(), 1);
+
+        // build_active_skill_index 가 integrations.plugins.paths 에서 비-ponytail 스킬도 로드하는지 검증.
+        let mut settings = crate::config::Settings::default();
+        settings.raw = serde_json::json!({
+            "integrations": {
+                "plugins": {
+                    "enabled": true,
+                    "paths": [mkt.to_string_lossy(), cplug.to_string_lossy()]
+                }
+            }
+        });
+        let idx = crate::tools::build_active_skill_index(&base, Some(&settings));
+        let names: Vec<String> = idx.list().iter().map(|s| s.name.clone()).collect();
+        assert!(names.contains(&"pdf".to_string()), "pdf 스킬 로드: {names:?}");
+        assert!(names.contains(&"xlsx".to_string()), "xlsx 스킬 로드: {names:?}");
+        assert!(names.contains(&"code-review".to_string()), "code-review 스킬 로드: {names:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

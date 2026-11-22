@@ -4,7 +4,7 @@
  * - 문서 §1 의 고정 commit · 선언 버전은 **참조 데이터**다. 네트워크로 조회하지 않고, 설치된 스냅숏(로컬 폴더에서 읽은 manifest ·
  *   package.json · `.git` 커밋)과 대조만 한다.
  * - 상태는 `off / ready / partial / blocked / unverified` + 사유 코드. 실행 검증은 하지 않으므로 `ready` 도 `execution-unverified` 를 함께 단다.
- * - OMC: `omc:<command>` namespace 로만 연결하고 기존 `/team` · `/ralph` · `/autopilot` 을 덮지 않는다. 한 run 의 실행 소유자는 CONNECT 하나다
+ * - OMC: `omc:<command>` namespace 로만 연결하고 기존 `/team` · `/ralph` · `/autopilot` 을 덮지 않는다. 한 run 의 실행 소유자는 Connect 하나다
  *   (외부 orchestration 실행은 미지원 — `orchestration-owner-connect`).
  * - Ponytail: 내장 통합이 소유자다. 외부 Ponytail 이 설치돼 있어도 내장 모드가 켜져 있으면 외부 것은 런타임에 싣지 않는다
  *   (`ponytail-builtin-owner`, `AddonRuntimeSnapshot` 이 같은 판정을 쓴다). 내장이 꺼져 있을 때만 외부 지침을 `ponytail:` namespace 로 쓴다.
@@ -21,7 +21,7 @@ import type { AddonComponentKind, AddonCompatStatus } from "./AddonTypes.js";
 export type AddonProfileId = "omc" | "ponytail" | "rea";
 export type AddonConnectionState = "off" | "ready" | "partial" | "blocked" | "unverified";
 
-/** 구성요소 하나가 기존 CONNECT 어디로 연결되는가 (Plan 178 §3). */
+/** 구성요소 하나가 기존 Connect 어디로 연결되는가 (Plan 178 §3). */
 export interface ComponentBinding {
   kind: AddonComponentKind | "service";
   /** 플러그인 루트 기준 상대 경로 또는 `bundled:` · `package:` 표지. */

@@ -143,7 +143,7 @@ if (added.length > 0) {
   process.exit(1);
 }
 
-process.stdout.write("CONNECT Code renderer classes\n");
+process.stdout.write("Connect Code renderer classes\n");
 process.stdout.write(`ok - ${used.size} classes used, no new ones without a CSS rule (baseline ${baseline.size})\n`);
 if (fixed.length > 0) {
   process.stdout.write(`note - ${fixed.length} baseline class(es) now have rules; refresh with --write-baseline\n`);

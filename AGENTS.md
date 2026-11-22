@@ -4,7 +4,7 @@
 
 - 프로젝트 이름: `connect-code`
 - 목적: 로컬 LLM과 OpenAI-compatible 서버를 중심으로 동작하는 프라이빗 AI 코딩 에이전트
-- 현재 워크스페이스는 **Rust 재구현**(`RUST/`)이다. 원본(TypeScript/Node 엔진 + C# 호스트 + Electron)은 `D:\0.Mac_backup\CONNECT-Code_GUI` (커밋 `32965b8`, `v8.1.0-330`)에 있다 — `RUST/source-revision.md` 참조.
+- 현재 워크스페이스는 **Rust 재구현**(`RUST/`)이다. 원본(TypeScript/Node 엔진 + C# 호스트 + Electron)은 `D:\0.Mac_backup\Connect-Code_GUI` (커밋 `32965b8`, `v8.1.0-330`)에 있다 — `RUST/source-revision.md` 참조.
 - 호스트는 **셋**: CLI 엔진(`RUST/engine`) · WebView2 검증 하네스(`RUST/harness`) · 데스크톱 앱(`RUST/dektop`, tao/wry). 세 호스트가 `connect-engine` 하나를 공유한다.
 - 주요 언어/스택: Rust 2021 (serde · tokio · reqwest · tao/wry)
 - 실행 환경:
@@ -86,7 +86,7 @@
 - 외부 URL 다운로드 스크립트는 출처와 체크섬을 명시하는 것을 권장한다.
 - SQL/쉘 명령 조립 시 입력값 검증 또는 파라미터 바인딩을 사용한다.
 
-## 8. CONNECT Code Specific Rules
+## 8. Connect Code Specific Rules
 
 ### 8.1 Version Management
 
@@ -103,7 +103,7 @@
 
 - CLI 구현의 출처는 `RUST/engine/src/main.rs`다. 원본 `src/cli/`는 이 워크스페이스에 없다.
 - 모든 설치는 global이 아니라 venv 또는 프로젝트 로컬 환경에서 진행한다.
-- 이 워크스페이스는 git 저장소가 **아니다** — 독립 복사본이다. 커밋/푸시는 원본 저장소(`D:\0.Mac_backup\CONNECT-Code_GUI`, 기본 브랜치 `master`)에서 사용자가 요청할 때만 수행한다.
+- 이 워크스페이스는 git 저장소가 **아니다** — 독립 복사본이다. 커밋/푸시는 원본 저장소(`D:\0.Mac_backup\Connect-Code_GUI`, 기본 브랜치 `master`)에서 사용자가 요청할 때만 수행한다.
 - `.connect-code/`는 런타임 상태(세션, goal/plan, workflow, undo)가 저장되는 폴더다. **실행 로그는 그 아래가 아니라 워크스페이스 루트의 `LOG/`에 쓴다**.
 
 ## 9. Git / PR Instructions
@@ -186,7 +186,7 @@
 - **Phase 12 (v1.7.10) 실제 모델 QA 결함 수정 + 원본 화면 배선**: 다중 턴 실패(system 중복) · journal 2배 증가 · 폴더 간 세션 공유 · 오류 사유 소실 · `toolEnd` 계약 불일치 수정. 공용 화면은 **원본 자산**(`page_html()` 인라인)으로 전환 — 아래 "② 인라인 정본화" 기록은 그 이전 결정이다. engine 592 lib + desktop 21 + 통합 13개 스위트 0 실패, 하네스 46/46. **stub 만으로는 이 결함들이 드러나지 않는다** — 대화 루프를 바꾸면 `engine/tests/strict_template_server.rs` 를 함께 돌린다. 남은 것: 데스크톱 설정 편집 · 세션 목록 화면, 기본 AUTO 모드의 무승인 삭제. 보고서: `Report/QA-종합-2026-11-15-블랙박스-실모델.md`
 - **Phase 0 대화 루프 5종 완료**: L-03 스트리밍 SSE 파싱(가짜 SSE 서버 4항목 + abort 1초) · L-05 p16_admission 배선(조종 분류 통일) · L-13 모드별 도구 노출(readOnly 트림) · L-14 생성 파라미터(top_p/top_k/reasoning_effort 실제 HTTP 요청) · L-15 /plan-execute 목적 전달. **발견·수정 결함 2건**: save_history 가 system 메시지 포함해 세서 user 메시지 유실, ControlDrain::None 이 큐에 남은 후속 프롬프트 버림.
 - **Phase 2 ② 인라인 정본화 확정**: 원본 자산 배선(①) 착수 전제 실측에서 main.js 요구 DOM ID 27개 중 16개 결손 확인 → 하네스 46개 전멸 예상. 계획서 되돌림 기준(40개 미만)이 착수 전에 충족 → 재질문 → 사용자 선택으로 **② 인라인 정본화 유지** 확정.
-- **Phase 3-A 데스크톱 5종 완료**: D-03 엔진 1개 유지(실행 중 프롬프트는 조종 inbox queue) · D-08 작업 폴더 선택(설정 파일 workspace 키 최우선 + 최근 5개) · D-09 설정 화면 확장(settings:save + schema 열거 검증 + API 키 SecretStore) · D-12 Home/Code/Cowork 가짜 탭 제거 · D-13 EngineHost 재사용. **데스크톱 창 GUI 실측 1회** — 창 실측 성공(CONNECT Code·814×598·고유색 147~239종), desktop/harness 동일 구성 SHA256 확인.
+- **Phase 3-A 데스크톱 5종 완료**: D-03 엔진 1개 유지(실행 중 프롬프트는 조종 inbox queue) · D-08 작업 폴더 선택(설정 파일 workspace 키 최우선 + 최근 5개) · D-09 설정 화면 확장(settings:save + schema 열거 검증 + API 키 SecretStore) · D-12 Home/Code/Cowork 가짜 탭 제거 · D-13 EngineHost 재사용. **데스크톱 창 GUI 실측 1회** — 창 실측 성공(Connect Code·814×598·고유색 147~239종), desktop/harness 동일 구성 SHA256 확인.
 - **Phase 4 미배선 4개 묶음 완료**: ① 컨텍스트 게이트(p9/p11/p17/p18/compact_quality 배선, contextWindow 이벤트) · ② 도구 정규화(provider.rs::normalize_turn, tool_name/text_tool_call) · ③ 설정(env_vars/schema/workspace_guard 배선) · ④ 되돌리기(undo.rs + /undo·/redo slash). **미배선 33 → 19**.
 - **결정 5**: dist/vscode · dist/vs2022 가짜 VSIX 삭제.
 - **테스트**: engine 591 lib + desktop 11 + 통합 12개 스위트 전부 통과(0 실패). 하네스 46/46 ALL PASS (중지 604ms).

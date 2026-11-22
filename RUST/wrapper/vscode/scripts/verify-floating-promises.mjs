@@ -264,7 +264,7 @@ for (const [i, entry] of ALLOWLIST.entries()) {
   }
 }
 
-console.log("CONNECT Code floating promises");
+console.log("Connect Code floating promises");
 if (problems.length > 0) {
   for (const problem of problems) console.error(`  fail - ${problem}`);
   process.exit(1);

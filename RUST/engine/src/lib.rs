@@ -1,4 +1,4 @@
-//! CONNECT Code Rust engine — 라이브러리.
+//! Connect Code Rust engine — 라이브러리.
 //!
 //! CLI(`main.rs`)와 데스크톱(`desktop`)이 공유하는 엔진 코어.
 //! 프로바이더 · 도구 · 권한 · 세션 · 조종 파일 · 웹뷰 프로토콜.

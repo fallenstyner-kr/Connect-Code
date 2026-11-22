@@ -135,7 +135,7 @@ if (added.length > 0) {
   process.exit(1);
 }
 
-process.stdout.write("CONNECT Code doc citations\n");
+process.stdout.write("Connect Code doc citations\n");
 process.stdout.write(`ok - no new stale line citations (baseline ${baseline.size})\n`);
 if (fixed.length > 0) {
   process.stdout.write(`note - ${fixed.length} baseline citation(s) now resolve; refresh with --write-baseline\n`);

@@ -1,4 +1,4 @@
-# CONNECT Code — Rust port (독립 워크스페이스)
+# Connect Code — Rust port (독립 워크스페이스)
 #
 # 원본 저장소(TypeScript/Node 엔진 + C# 호스트 + Electron 데스크톱)를 Rust로 옮긴
 # 완전 독립 코드다. 이 워크스페이스는 원본 저장소의 어떤 파일도 import하지 않는다.
@@ -22,7 +22,7 @@ resolver = "2"
 members = ["engine", "harness", "desktop", "tools/difftool", "wrapper/vs2022", "tools/vsixpack"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
 authors = ["fallenstyner-kr"]

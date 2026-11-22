@@ -1,6 +1,6 @@
 //! OMC 카탈로그 · CCG — 원본 `src/engine/runtime` 의 `OmcAgentCatalog`/`OmcHookCatalog`/`OmcSkillRegistry`/`CcgAdvisor` 핵심.
 //!
-//! - `OmcAgentCatalog` — 29종 OMC 에이전트 역할 → CONNECT 카테고리·티어 매핑(조회 전용).
+//! - `OmcAgentCatalog` — 29종 OMC 에이전트 역할 → Connect 카테고리·티어 매핑(조회 전용).
 //! - `OmcHookCatalog` — 11종 훅 이벤트 + 현재 배선 상태(active/partial/planned).
 //! - `OmcSkillRegistry` — 번들 스킬(`Import/oh-my-claudecode-main/skills/*/SKILL.md`) 읽기 전용 목록.
 //! - `CcgAdvisor` — 여러 어드바이저를 병렬 조회해 응답 + 종합을 아티팩트로 기록.

@@ -62,7 +62,7 @@ export function ponytailInstructions(mode: PonytailMode, invocation?: { name: st
 
 export function ponytailHelp(): string {
   return [
-    `Ponytail ${PONYTAIL_UPSTREAM.version} · CONNECT Code`,
+    `Ponytail ${PONYTAIL_UPSTREAM.version} · Connect Code`,
     "/ponytail [off|lite|full|ultra|reset] — session mode; reset follows the saved default.",
     "/ponytail-review [target] · /ponytail-audit [target] · /ponytail-debt [marker]",
     "/ponytail-gain — published benchmark, not savings measured in this workspace.",

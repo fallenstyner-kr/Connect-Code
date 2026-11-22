@@ -857,11 +857,11 @@ export function createDefaultSlashCommandRegistry(): SlashCommandRegistry {
     availability: { vsix: true, cli: true },
     handler: omcSetupHandler,
   });
-  // Plan 56 §3.2 (+ Plan 52 #8): read-only OMC diagnostics — import source, compat state, CONNECT-native
+  // Plan 56 §3.2 (+ Plan 52 #8): read-only OMC diagnostics — import source, compat state, Connect-native
   // workflow state, and RUN/permission autonomy.
   registry.register({
     name: "omc-doctor",
-    description: "Read-only diagnostics: OMC import source, .omc compat state, CONNECT workflow state, and RUN/permission autonomy.",
+    description: "Read-only diagnostics: OMC import source, .omc compat state, Connect workflow state, and RUN/permission autonomy.",
     usage: "/omc-doctor",
     category: "base",
     availability: { vsix: true, cli: true },
@@ -1046,10 +1046,10 @@ export function createDefaultSlashCommandRegistry(): SlashCommandRegistry {
     availability: { vsix: true, cli: true },
     handler: wikiHandler,
   });
-  // Plan 55 §4: session search — search the CONNECT session store transcripts for a term (excerpts only).
+  // Plan 55 §4: session search — search the Connect session store transcripts for a term (excerpts only).
   registry.register({
     name: "session-search",
-    description: "Search CONNECT session transcripts for a term and return matching sessions with excerpts.",
+    description: "Search Connect session transcripts for a term and return matching sessions with excerpts.",
     usage: "/session-search <term>",
     category: "extension",
     availability: { vsix: true, cli: true },
@@ -1064,7 +1064,7 @@ export function createDefaultSlashCommandRegistry(): SlashCommandRegistry {
     availability: { vsix: true, cli: true },
     handler: rateLimitHandler,
   });
-  // Plan 55 §6: hook lifecycle catalog — surface the 11 OMC hook events and their CONNECT wiring status.
+  // Plan 55 §6: hook lifecycle catalog — surface the 11 OMC hook events and their Connect wiring status.
   registry.register({
     name: "hooks",
     description: "OMC hook lifecycle (11 events): list | active | fire <event> (dispatch a lifecycle event to the notification sink).",
@@ -1456,7 +1456,7 @@ async function maybeWriteSkillReport(name: string, args: string, context: SlashC
 
 function releaseSafetyPreamble(body: string): string {
   return [
-    "Safety gate: this release/deploy skill was enabled by explicit CONNECT-Code configuration. Do not run git push, deploy, merge, install, or upgrade commands without normal permission approval.",
+    "Safety gate: this release/deploy skill was enabled by explicit Connect-Code configuration. Do not run git push, deploy, merge, install, or upgrade commands without normal permission approval.",
     "",
     body,
   ].join("\n");
@@ -3503,7 +3503,7 @@ async function renderHudStatus(context: SlashCommandContext): Promise<string> {
   // Plan 56 §6: surface an active rate-limit wait-until in the HUD.
   const rlWait = await new RateLimitWaitStore(context.session.workspaceRoot).get();
   if (rlWait) segments.push(`rate-limit: waiting until ${rlWait.waitingUntil}`);
-  return `CONNECT | ${segments.join(" | ")}`;
+  return `Connect | ${segments.join(" | ")}`;
 }
 
 async function hudHandler(_args: string, context: SlashCommandContext): Promise<SlashCommandResult> {
@@ -3512,7 +3512,7 @@ async function hudHandler(_args: string, context: SlashCommandContext): Promise<
 
 /**
  * Read-only OMC diagnostics (Plan 56 §3.2, Plan 52 #8). Reports OMC import source presence, `.omc`
- * compat state, CONNECT-native workflow state, and RUN/permission autonomy. Features that are not yet
+ * compat state, Connect-native workflow state, and RUN/permission autonomy. Features that are not yet
  * implemented are reported as `n/a` rather than omitted, so the report is a faithful status map.
  */
 async function renderOmcDoctor(context: SlashCommandContext): Promise<string> {
@@ -3529,11 +3529,11 @@ async function renderOmcDoctor(context: SlashCommandContext): Promise<string> {
   if (workflows.length) {
     const counts = new Map<string, number>();
     for (const w of workflows) counts.set(w.kind, (counts.get(w.kind) ?? 0) + 1);
-    lines.push(`- CONNECT workflow state: ${workflows.length} active (${[...counts].map(([k, n]) => `${k}×${n}`).join(" ")})`);
+    lines.push(`- Connect workflow state: ${workflows.length} active (${[...counts].map(([k, n]) => `${k}×${n}`).join(" ")})`);
   } else {
-    lines.push("- CONNECT workflow state: no active workflows");
+    lines.push("- Connect workflow state: no active workflows");
   }
-  lines.push(`- CONNECT-native store: workflows/evidence under omc/ in the workspace data folder ${ok(existsSync(workspaceStatePaths(root).omc))}`);
+  lines.push(`- Connect-native store: workflows/evidence under omc/ in the workspace data folder ${ok(existsSync(workspaceStatePaths(root).omc))}`);
 
   let runLine = `- RUN/permission autonomy: mode=${s.mode}, permission=${s.permissions.defaultMode}`;
   if (s.mode === "run") runLine += `, autoApprove=${s.run.autoApprove}, confirmCritical=${s.run.confirmCritical}`;
@@ -4262,9 +4262,9 @@ function contextStoreMcpLines(context: SlashCommandContext): string[] {
     found
       ? `context-store.mcp: node "${entry}" ${args.join(" ")}`
       : `context-store.mcp: the sidecar is not installed in this build (resources/mcp/node/context-store/server.cjs) - run npm run mcp:prepare in a source checkout`,
-    "context-store.mcp.node: run it with the external client's own Node 22.13 or later (the CONNECT Code app binary cannot run it)",
+    "context-store.mcp.node: run it with the external client's own Node 22.13 or later (the Connect Code app binary cannot run it)",
     "context-store.mcp.tools: context_search, context_restore, context_status (read-only)" + (storeSettings?.mcp?.allowIndex === true ? ", context_index (contextStore.mcp.allowIndex)" : ""),
-    "context-store.mcp.note: do not add this server to CONNECT Code's own MCP servers - the same context tools are built in",
+    "context-store.mcp.note: do not add this server to Connect Code's own MCP servers - the same context tools are built in",
   ];
 }
 
@@ -4873,8 +4873,8 @@ async function wikiHandler(args: string, context: SlashCommandContext): Promise<
 }
 
 /**
- * Session search (Plan 55 §4): scan CONNECT session transcripts for a term and return matching sessions
- * with short excerpts (not full transcripts). Results are labelled `[session]` to distinguish CONNECT
+ * Session search (Plan 55 §4): scan Connect session transcripts for a term and return matching sessions
+ * with short excerpts (not full transcripts). Results are labelled `[session]` to distinguish Connect
  * project sessions from compat transcripts (Claude/OMC compat search is not implemented here).
  */
 async function sessionSearchHandler(args: string, context: SlashCommandContext): Promise<SlashCommandResult> {
@@ -4884,7 +4884,7 @@ async function sessionSearchHandler(args: string, context: SlashCommandContext):
   const { readFile, readdir, stat } = await import("node:fs/promises");
   const matches: string[] = [];
 
-  // Search CONNECT session store.
+  // Search Connect session store.
   const sessions = await context.sessions.list();
   for (const s of sessions) {
     if (matches.length >= 20) break;
@@ -6430,20 +6430,49 @@ async function oauthHandler(args: string, context: SlashCommandContext): Promise
 }
 
 async function pluginHandler(args: string, context: SlashCommandContext): Promise<SlashCommandResult> {
-  const command = args.trim() || "status";
+  const trimmed = args.trim();
+  const [command = "status", ...rest] = trimmed ? trimmed.split(/\s+/) : ["status"];
+  if (["inspect", "install", "enable", "disable", "rollback", "remove", "profiles"].includes(command)) {
+    return addonsCommand(trimmed, {
+      settings: context.settings,
+      workspaceRoot: context.session.workspaceRoot,
+      korean: slashDisplayKorean(context),
+      builtinNames: [],
+    });
+  }
   if (!context.settings.integrations.plugins.enabled) {
     return { kind: "text", text: "Plugin system enabled: false." };
   }
   const result = await new PluginLoader().load(context.settings.integrations.plugins.paths);
   if (command === "status") {
-    return { kind: "text", text: `Plugin system enabled: true.\nPaths: ${context.settings.integrations.plugins.paths.length}\nLoaded: ${result.loaded.length}\nDiagnostics: ${result.diagnostics.length}` };
+    const skillDirs = result.loaded.reduce((sum, p) => sum + (p.skillPaths?.length ?? 0), 0);
+    const cmdDirs = result.loaded.reduce((sum, p) => sum + (p.commandPaths?.length ?? 0), 0);
+    const mcpFiles = result.loaded.reduce((sum, p) => sum + (p.mcpConfigPaths?.length ?? 0), 0);
+    return {
+      kind: "text",
+      text: `Plugin system enabled: true.\nPaths: ${context.settings.integrations.plugins.paths.length}\nLoaded: ${result.loaded.length} (skills dirs: ${skillDirs}, commands dirs: ${cmdDirs}, mcp configs: ${mcpFiles})\nDiagnostics: ${result.diagnostics.length}`,
+    };
   }
   if (command === "list" || command === "reload") {
-    const plugins = result.loaded.map((plugin) => `${plugin.id}@${plugin.version}: ${plugin.name}`).join("\n") || "No plugins loaded.";
+    const plugins = result.loaded.map((plugin) => {
+      const kind = plugin.instructionAddon ? ` [${plugin.instructionAddon}]` : "";
+      const extras: string[] = [];
+      if (plugin.skillPaths?.length) extras.push(`skills:${plugin.skillPaths.length}`);
+      if (plugin.commandPaths?.length) extras.push(`commands:${plugin.commandPaths.length}`);
+      if (plugin.agentPaths?.length) extras.push(`agents:${plugin.agentPaths.length}`);
+      if (plugin.mcpConfigPaths?.length) extras.push(`mcp:${plugin.mcpConfigPaths.length}`);
+      if (plugin.marketplacePlugins?.length) extras.push(`catalog:${plugin.marketplacePlugins.length}`);
+      const suffix = extras.length ? ` (${extras.join(", ")})` : "";
+      return `${plugin.id}@${plugin.version}: ${plugin.name}${kind}${suffix}`;
+    }).join("\n") || "No plugins loaded.";
     const diagnostics = result.diagnostics.length ? `\nDiagnostics:\n${result.diagnostics.join("\n")}` : "";
     return { kind: "text", text: `${plugins}${diagnostics}` };
   }
-  return { kind: "error", message: "Unknown plugin command. Use /plugin status, /plugin list, or /plugin reload." };
+  void rest;
+  return {
+    kind: "error",
+    message: "Unknown plugin command. Use /plugin status | list | reload | inspect <path> | install <path> | enable <id> | disable <id> | remove <id>.",
+  };
 }
 
 async function agentsHandler(args: string, context: SlashCommandContext): Promise<SlashCommandResult> {

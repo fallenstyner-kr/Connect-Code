@@ -28,9 +28,9 @@ function findElectronBinary(customPath) {
 
   // Standard forge-out location for Squirrel installer
   const forgeOutPaths = [
-    "forge-out/CONNECT Code-win32-x64",      // x64 Squirrel output
+    "forge-out/Connect Code-win32-x64",      // x64 Squirrel output
     "forge-out/connect-code-desktop-win32-x64",
-    "desktop/forge-out/CONNECT Code-win32-x64",
+    "desktop/forge-out/Connect Code-win32-x64",
     "desktop/forge-out/connect-code-desktop-win32-x64",
   ];
 

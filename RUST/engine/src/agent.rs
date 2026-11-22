@@ -140,7 +140,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
     // 시스템 프롬프트 (L-12) — 도구 사용 규칙, 모드, 출력 언어, 작업 폴더 안내.
     let mut system_prompt = format!(
-        "You are CONNECT Code, a private AI coding agent. You have access to tools for file operations, bash commands, web search, and more. Use them as needed to help the user.\n\n\
+        "You are Connect Code, a private AI coding agent. You have access to tools for file operations, bash commands, web search, and more. Use them as needed to help the user.\n\n\
          Mode: {}\n\
          Permission mode: {}\n\
          Working directory: {}\n\
@@ -2109,6 +2109,7 @@ async fn run_workflow_with_settings(
         }
         "storage" => slash_storage_report(cwd, raw_args),
         "addons" => slash_addons_report(cwd, raw_args),
+        "plugin" => crate::claude_compat::slash_plugin(cwd, raw_args),
         "ponytail" => {
             // Ponytail 모드 — 최소 코드(자율 실행은 plan 기반).
             let mut orch = crate::plan::PlanOrchestrator::new(cwd);

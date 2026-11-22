@@ -1,4 +1,4 @@
-//! CONNECT Code 환경 변수 — 원본 `src/config/env.ts` 핵심.
+//! Connect Code 환경 변수 — 원본 `src/config/env.ts` 핵심.
 //!
 //! 모든 CONNECT_ 환경 변수를 파싱하고 설정으로 변환.
 
@@ -6,7 +6,7 @@ use crate::config::{EngineId, PermissionMode, RunMode, Settings};
 use std::env;
 use std::str::FromStr;
 
-/// CONNECT 환경 변수 목록 — 원본 `CONNECT_ENV_VARS`.
+/// Connect 환경 변수 목록 — 원본 `CONNECT_ENV_VARS`.
 pub const CONNECT_ENV_VARS: &[&str] = &[
     "CONNECT_API_KEY",
     "CONNECT_BASE_URL",

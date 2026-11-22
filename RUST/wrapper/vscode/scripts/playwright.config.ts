@@ -1,5 +1,5 @@
 /**
- * Playwright E2E configuration for CONNECT Code Desktop.
+ * Playwright E2E configuration for Connect Code Desktop.
  *
  * Addresses P0-4 from the GUI Implementation Audit Report:
  * - test:e2e script referenced a non-existent playwright.config.ts

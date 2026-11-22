@@ -20,7 +20,7 @@ export function buildMigrationPreview(detected: OmoDetectedFile[], settings: Con
       return { file: f.path, action: "unsafe", reason: f.unsafe };
     }
     if (!f.importable || f.unsupported) {
-      return { file: f.path, action: "unsupported", reason: f.unsupported ?? "Not supported by CONNECT-Code" };
+      return { file: f.path, action: "unsupported", reason: f.unsupported ?? "Not supported by Connect-Code" };
     }
     if (!claudeCompatEnabled) {
       return { file: f.path, action: "ignored", reason: "Set compatibility.claudeCompat.enabled=true to import" };

@@ -317,7 +317,7 @@ async function main() {
   const groups = groupByLicense(components);
   const rendered = renderNotices({
     groups,
-    appName: pkg.displayName ?? pkg.name ?? "CONNECT Code",
+    appName: pkg.displayName ?? pkg.name ?? "Connect Code",
     appVersion: pkg.version ?? "0.0.0",
     totalCount: components.length,
   });

@@ -1,6 +1,6 @@
 # MCP (Model Context Protocol) 연동
 
-`src/engine/mcp/`는 외부 MCP 서버(stdio/HTTP)를 설정에서 읽어 연결하고, 그 도구들을 CONNECT Code의 도구 레지스트리에 브리지하는 계층이다. `McpClient`가 프로토콜 클라이언트, `McpStdioTransport`/`McpHttpTransport`가 전송 구현체, `McpLifecycle`이 서버 연결의 생명주기, `McpManager`가 설정 기반 정적 상태 조회, `McpBridgeTools`가 실제 런타임 도구(`ToolImplementation`)로의 연결과 프로세스 캐싱을 담당한다.
+`src/engine/mcp/`는 외부 MCP 서버(stdio/HTTP)를 설정에서 읽어 연결하고, 그 도구들을 Connect Code의 도구 레지스트리에 브리지하는 계층이다. `McpClient`가 프로토콜 클라이언트, `McpStdioTransport`/`McpHttpTransport`가 전송 구현체, `McpLifecycle`이 서버 연결의 생명주기, `McpManager`가 설정 기반 정적 상태 조회, `McpBridgeTools`가 실제 런타임 도구(`ToolImplementation`)로의 연결과 프로세스 캐싱을 담당한다.
 
 ### `src/engine/mcp/McpManager.ts`
 
@@ -72,7 +72,7 @@
 
 ### `src/engine/mcp/McpBridgeTools.ts`
 
-**역할**: 설정된 MCP 서버들을 실제 `ToolImplementation`(CONNECT Code 런타임 도구)으로 변환하는 핵심 브리지. 모듈 스코프 캐시로 여러 런타임 실행(대화/세션) 사이에 동일 MCP 프로세스를 재사용하고, idle 상태가 되면 자동 정리한다.
+**역할**: 설정된 MCP 서버들을 실제 `ToolImplementation`(Connect Code 런타임 도구)으로 변환하는 핵심 브리지. 모듈 스코프 캐시로 여러 런타임 실행(대화/세션) 사이에 동일 MCP 프로세스를 재사용하고, idle 상태가 되면 자동 정리한다.
 
 **주요 export**:
 - `resolveServerArgs(server: McpServerConfig, workspaceRoot: string): string[]` — 기본 제공 `filesystem` 서버(command `npx`, 기본 args 길이 2)에만 workspaceRoot를 추가 인자로 append(사용자가 이미 커스텀 경로를 넣었으면 건드리지 않음).

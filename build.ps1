@@ -1,4 +1,4 @@
-﻿# CONNECT Code — 빌드 디스패처 (desktop · vscode · vs2022)
+﻿# Connect Code — 빌드 디스패처 (desktop · vscode · vs2022)
 #
 # 각 타깃은 이미 자기 빌드 스크립트를 갖고 있다 (cargo workspace / wrapper/vscode/scripts/
 # build-vsix-win.mjs / vs2022/build.ps1). 이 파일은 그 셋을 한 자리에서 부르는 얇은 래퍼다 —

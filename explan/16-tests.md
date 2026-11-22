@@ -1276,7 +1276,7 @@ production knob을 만들지 않기 위한 선택). 강제 종료는 `killHard()
 - "optional features default to disabled" — 선택 기능 기본 비활성.
 - "optional UI feature status reports UI-only and degraded states" — UI 전용/저하 상태 보고.
 - "webview html uses CSP nonce and external local assets" — CSP nonce 사용.
-- "package contributes the CONNECT Code chat webview" — package.json의 웹뷰 기여.
+- "package contributes the Connect Code chat webview" — package.json의 웹뷰 기여.
 - "VSIX webview prompt modifiers route through RuntimeController" — 프롬프트 수정자가 RuntimeController 경유.
 - "VSIX webview uses Plan 17 typed message bridge" — 타입화된 메시지 브리지.
 - "Plan 122 RC-01/RC-02: webview tool/workflow cards use stable-ID in-place lifecycle" — 카드가 안정적 ID로 in-place 갱신.
@@ -1519,7 +1519,7 @@ production knob을 만들지 않기 위한 선택). 강제 종료는 `killHard()
 - "Plan 64/98 (RC-2): posixOnlyCommandHint flags a leading POSIX command with no PowerShell alias" — 대체 없는 POSIX 명령 플래그.
 - "fix/and-chain-loop-guard: posixOnlyCommandHint ignores a POSIX-only command in a later segment" — 후속 세그먼트는 무시(단, 별도 파일에서 파이프는 힌트, 이 파일은 `&&` 체인 한정).
 - "Plan 108 (T-5): watchModeCommandHint flags dev-server/watch-mode commands, not ordinary ones" — 워치모드/개발서버 명령 플래그.
-- "Plan 64 (RC-4): decomposePlan acceptance is objective-derived, not CONNECT Code boilerplate" — acceptance가 objective 기반.
+- "Plan 64 (RC-4): decomposePlan acceptance is objective-derived, not Connect Code boilerplate" — acceptance가 objective 기반.
 - "Plan 71 (I-5): documentation objectives get a single write-the-file phase, not the build template" — 문서화 objective는 단일 phase.
 - "Plan 86 (W-1): a composite objective (plan doc + implementation) is NOT a documentation objective" — 복합 objective는 문서화로 오분류 안 됨.
 - "Plan 92 (F-1): a code-fix objective that only REFERENCES .md files is not a documentation objective" — .md 참조뿐이면 문서화 아님.

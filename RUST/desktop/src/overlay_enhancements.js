@@ -1,4 +1,4 @@
-// CONNECT Code 데스크톱 고도화 모듈 (Phase A · B · C · D).
+// Connect Code 데스크톱 고도화 모듈 (Phase A · B · C · D).
 // overlay.js 직후에 주입되며 window.__connectDesktopInternal 을 공유한다.
 (function () {
   "use strict";

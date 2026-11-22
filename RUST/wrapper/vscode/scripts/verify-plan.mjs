@@ -123,12 +123,12 @@ pass("docs state the current package version");
 const shippedManuals = [
   {
     file: "menual/connect-code-manual.html",
-    pattern: /<title>CONNECT Code ([0-9][0-9.]*) 사용 설명서<\/title>/,
+    pattern: /<title>Connect Code ([0-9][0-9.]*) 사용 설명서<\/title>/,
     rebuild: "python menual/build/assemble.py",
   },
   {
     file: "menual/connect-code-cli-manual.html",
-    pattern: /<title>CONNECT Code ([0-9][0-9.]*) CLI 사용 설명서<\/title>/,
+    pattern: /<title>Connect Code ([0-9][0-9.]*) CLI 사용 설명서<\/title>/,
     rebuild: "python menual/build/cli_manual.py",
   },
 ];
@@ -177,7 +177,7 @@ for (const manual of shippedManuals) {
  * 슬라이드는 zip(OOXML) 안에 들어 있어 문자열로 읽히지 않는다. 그래서 **30개 판이 밀리는
  * 동안 아무도 몰랐다.** 첫 장의 부제에 버전이 찍히므로 그 한 장만 펼쳐 본다.
  */
-const deckFile = "menual/CONNECT-Code-시작하기.pptx";
+const deckFile = "menual/Connect-Code-시작하기.pptx";
 const deckRebuild = "python menual/build/beginner_deck.py";
 try {
   const bytes = readFileSync(join(root, deckFile));
@@ -238,12 +238,12 @@ for (const [name, doc] of documentedRootFiles) {
 pass("documented root files exist");
 
 if (errors.length > 0) {
-  process.stderr.write(`CONNECT Code plan verification failed (${errors.length})\n`);
+  process.stderr.write(`Connect Code plan verification failed (${errors.length})\n`);
   for (const error of errors) process.stderr.write(`- ${error}\n`);
   process.exit(1);
 }
 
-process.stdout.write("CONNECT Code plan verification\n");
+process.stdout.write("Connect Code plan verification\n");
 for (const check of checks) process.stdout.write(`ok - ${check}\n`);
 process.stdout.write(`summary: ${checks.length} checks passed across ${markdownFiles.length} plan files\n`);
 

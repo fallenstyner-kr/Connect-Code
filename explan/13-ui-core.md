@@ -1,6 +1,6 @@
 # UI 핵심 (src/ui/, commands/, quickpicks/, slashCommands/)
 
-이 문서는 CONNECT Code VS Code 확장의 사이드바 챗 프로바이더, 커맨드/퀵픽 핸들러, 슬래시 커맨드 레지스트리를 다룹니다. Webview 쪽(HTML/CSS/JS/타입)은 `explan/14-ui-webview.md`를 참고하세요.
+이 문서는 Connect Code VS Code 확장의 사이드바 챗 프로바이더, 커맨드/퀵픽 핸들러, 슬래시 커맨드 레지스트리를 다룹니다. Webview 쪽(HTML/CSS/JS/타입)은 `explan/14-ui-webview.md`를 참고하세요.
 
 전체 그림: `extension.ts`가 `SidebarChatProvider`를 `connectCode.chatView`로 등록하면, 이 provider가 webview HTML을 렌더링하고 webview ↔ host 메시지(`WebviewToHost`/`HostToWebview`, 타입은 `webview/types.ts`)를 중계합니다. 사용자가 입력한 텍스트는 `runChatInput` → `runPromptLoop` → `runSinglePrompt`를 거쳐 슬래시 커맨드(`SlashCommandRegistry`)나 일반 대화 런타임(`ConversationRuntime`, `createRuntimeEnvironment`)으로 라우팅됩니다. VS Code 명령 팔레트 진입점(`commands/*.ts`)과 프로필/모델/모드 등 퀵픽(`quickpicks/*.ts`)은 모두 `SidebarChatProvider`의 공개 메서드를 호출하는 얇은 어댑터입니다.
 

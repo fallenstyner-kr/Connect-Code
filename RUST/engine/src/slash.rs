@@ -110,6 +110,11 @@ impl SlashCommandRegistry {
                     description: "Claude Code compatible addons, MCP servers, skills and commands: /addons [list|status|register <path>|unregister <name>|inspect <name>].",
                     workflow: "addons",
                 },
+                SlashCommand {
+                    name: "/plugin",
+                    description: "Claude Code plugins & marketplaces: /plugin [list|status|install <path|name[@mkt]>|uninstall <name>|enable|disable|search <q>|marketplace|inspect <name|path>].",
+                    workflow: "plugin",
+                },
             ],
         }
     }
@@ -221,8 +226,8 @@ mod tests {
         let r = SlashCommandRegistry::new();
         let q = r.quickpicks();
         let cmds = q["commands"].as_array().unwrap();
-        // 9 + G-07 (OMC 4종) + v1.8.5 (/rename · /storage · /addons 3종) = 16.
-        assert_eq!(cmds.len(), 16);
+        // 9 + G-07 (OMC 4종) + v1.8.5 (/rename · /storage · /addons 3종) + /plugin = 17.
+        assert_eq!(cmds.len(), 17);
         assert!(cmds.iter().any(|c| c["name"] == "/autopilot"));
         assert!(cmds.iter().any(|c| c["name"] == "/ponytail"));
         // Phase 4-4 — 되돌리기 명령도 UI에 노출된다.

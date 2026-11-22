@@ -102,7 +102,7 @@ export class EnvSecretStore implements ApiKeyStore {
     if (global && this.refusedRefs.has(ref) && !reportedRefusals.has(ref)) {
       reportedRefusals.add(ref);
       process.stderr.write(
-        `CONNECT Code: CONNECT_CODE_API_KEY 를 "${ref}" 에 쓰지 않았습니다 — 전역 키는 받을 서버가 하나로 정해진 참조에만 씁니다 `
+        `Connect Code: CONNECT_CODE_API_KEY 를 "${ref}" 에 쓰지 않았습니다 — 전역 키는 받을 서버가 하나로 정해진 참조에만 씁니다 `
         + `(이 참조를 쓰는 연결 대상: ${this.refusedRefs.get(ref)}곳). 프로필마다 apiKeyRef 를 다세요.\n`,
       );
     }

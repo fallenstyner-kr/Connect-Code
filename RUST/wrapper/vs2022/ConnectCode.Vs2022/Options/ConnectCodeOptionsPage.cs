@@ -8,7 +8,7 @@ using ConnectCode.Vs2022.Engine;
 namespace ConnectCode.Vs2022.Options
 {
     /// <summary>
-    /// 도구 &gt; 옵션 &gt; CONNECT Code — Plan 136.
+    /// 도구 &gt; 옵션 &gt; Connect Code — Plan 136.
     ///
     /// 이 클래스는 <b>일부러 얇다.</b> 값이 인자로 어떻게 바뀌는지는 <see cref="EngineSettings"/>
     /// 가 정하고, 키 저장은 <see cref="CredentialStore"/> 가, 연결 확인은
@@ -236,7 +236,7 @@ namespace ConnectCode.Vs2022.Options
             Microsoft.VisualStudio.Shell.VsShellUtilities.ShowMessageBox(
                 (IServiceProvider)Site ?? ServiceProvider.GlobalProvider,
                 text,
-                "CONNECT Code",
+                "Connect Code",
                 Microsoft.VisualStudio.Shell.Interop.OLEMSGICON.OLEMSGICON_INFO,
                 Microsoft.VisualStudio.Shell.Interop.OLEMSGBUTTON.OLEMSGBUTTON_OK,
                 Microsoft.VisualStudio.Shell.Interop.OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);

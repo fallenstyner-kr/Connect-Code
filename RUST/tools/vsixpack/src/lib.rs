@@ -334,7 +334,7 @@ pub fn cli(argv: Vec<String>) -> ExitCode {
 /// 원본 VSIX 경로 — drift 시험과 같은 규약 (읽기 전용 저장소, 없으면 건너뜀).
 const ORIGINAL_VSIX: &str = match option_env!("CONNECT_ORIGINAL_REPO") {
     Some(p) => p,
-    None => "D:/0.Mac_backup/CONNECT-Code_GUI",
+    None => "D:/0.Mac_backup/Connect-Code_GUI",
 };
 
 /// 항목 목록 + manifest 비교 (바이트 비교 아님 — 05 §2 리스크 명시 그대로).

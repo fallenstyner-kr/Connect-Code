@@ -134,12 +134,12 @@ if (measured && pkg.engines?.vscode) {
 }
 
 if (errors.length > 0) {
-  process.stderr.write(`CONNECT Code runtime matrix FAILED (${errors.length})\n`);
+  process.stderr.write(`Connect Code runtime matrix FAILED (${errors.length})\n`);
   for (const error of errors) process.stderr.write(`- ${error}\n`);
   process.exit(1);
 }
 
-process.stdout.write("CONNECT Code runtime matrix\n");
+process.stdout.write("Connect Code runtime matrix\n");
 process.stdout.write(`ok - undici@${undiciVersion} requires node >=${required}\n`);
 process.stdout.write(`ok - package.json engines.node, SafeFetch UNDICI_MIN_NODE, and the lockfile agree\n`);
 process.stdout.write(`ok - engines.vscode declared: ${pkg.engines.vscode}\n`);

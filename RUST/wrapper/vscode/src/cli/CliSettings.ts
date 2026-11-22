@@ -228,7 +228,7 @@ function profileDefect(item: unknown, index: number): string {
 
 function configConnectionProblem(result: { nothingApplied: boolean; connection: string[]; ignored: string[] }, path: string): string | undefined {
   if (result.nothingApplied) {
-    return `설정 파일 ${path} 에서 적용한 CONNECT Code 설정이 없습니다 — 설치 기본 서버로 API 키를 보내지 않으려고 실행하지 않습니다. `
+    return `설정 파일 ${path} 에서 적용한 Connect Code 설정이 없습니다 — 설치 기본 서버로 API 키를 보내지 않으려고 실행하지 않습니다. `
       + `${result.ignored.length > 0 ? `읽지 않은 최상위 키: ${result.ignored.map(displayKeyName).join(", ")}` : "파일이 비었거나 설정 객체가 아닙니다"}. 형식(VS Code settings.json · 점 표기 · {"connectCode":{…}})을 확인하거나 --base-url · --profile 로 서버를 정하세요.`;
   }
   if (result.connection.length > 0) {
@@ -414,11 +414,11 @@ export function reportIgnoredConfigKeys(
 ): void {
   const { ignored, nothingApplied } = source.ignoredTopLevelKeys();
   if (nothingApplied) {
-    write(`설정 파일 ${path} 에서 적용한 CONNECT Code 설정이 없습니다 — 이 파일 없이 실행하는 것과 같습니다.${ignored.length > 0 ? ` 읽지 않은 최상위 키: ${ignored.map(displayKeyName).join(", ")}` : ""}\n`);
+    write(`설정 파일 ${path} 에서 적용한 Connect Code 설정이 없습니다 — 이 파일 없이 실행하는 것과 같습니다.${ignored.length > 0 ? ` 읽지 않은 최상위 키: ${ignored.map(displayKeyName).join(", ")}` : ""}\n`);
     return;
   }
   if (ignored.length === 0) return;
-  write(`설정 파일에서 CONNECT Code 설정이 아닌 최상위 키를 건너뜁니다: ${ignored.map(displayKeyName).join(", ")}\n`);
+  write(`설정 파일에서 Connect Code 설정이 아닌 최상위 키를 건너뜁니다: ${ignored.map(displayKeyName).join(", ")}\n`);
 }
 
 export function buildCliSettings(options: CliOptions, env: Record<string, string | undefined> = process.env): ConnectSettings {
