@@ -1,4 +1,4 @@
-# Build outputs
+# Build outputs & binaries
 /RUST/target/
 **/target/
 /dist/
@@ -6,19 +6,52 @@
 **/obj/
 **/out/
 **/vsix/
+*.exe
+*.dll
+*.pdb
+*.vsix
+*.WebView2/
 
 # Dependencies & caches
 **/node_modules/
 **/__pycache__/
 *.pyc
+*.tsbuildinfo
 
-# Logs & runtime state
+# Test & QA artifacts
+**/tests/
+**/test/
+**/*Tests/
+/Report/
+/RUST/.ref/
+/RUST/.tools/
+/RUST/qa-*.ps1
+/RUST/_*.js
+/RUST/aa*
+/RUST/s*-err.txt
+/RUST/*-config.json
+/RUST/stub-scr.json
+/RUST/session.json
+/RUST/test_ui_html.html
+/RUST/victim.txt
+/plan/_*.ps1
+/plan/_*.cjs
+/plan/_*.txt
+
+# Logs, temp & runtime state
 /LOG/
 **/LOG/
 /.connect-code/
 **/.connect-code/
 /.vcheck/
+**/.omc/
+/RUST/control.inbox/
+/RUST/*-ws/
+/RUST/e-ws*/
+/temp/
+/tmp/
 *.log
+*.tmp
 
 # Secrets & local settings
 .env
