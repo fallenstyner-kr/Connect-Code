@@ -1,0 +1,29 @@
+[package]
+name = "connect-desktop"
+description = "CONNECT Code Rust desktop — WebView2 window + settings + in-process engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "connect_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "connect-desktop"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+uuid = { workspace = true }
+regex = { workspace = true }
+tokio = { workspace = true }
+connect-engine = { path = "../engine" }
+wry = "0.57"
+tao = "0.35"
+
+[target.'cfg(windows)'.dependencies]
+webview = { workspace = true }

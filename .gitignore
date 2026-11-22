@@ -1,0 +1,30 @@
+# Build outputs
+/RUST/target/
+**/target/
+/dist/
+**/bin/
+**/obj/
+**/out/
+**/vsix/
+
+# Dependencies & caches
+**/node_modules/
+**/__pycache__/
+*.pyc
+
+# Logs & runtime state
+/LOG/
+**/LOG/
+/.connect-code/
+**/.connect-code/
+/.vcheck/
+*.log
+
+# Secrets & local settings
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+connect-code-settings-*.json
+*.csproj.user

@@ -1,0 +1,387 @@
+//! ast-grep 도구 — 원본 `src/engine/tools/impls/AstGrep/` 의 핵심.
+//!
+//! `ast-grep` CLI 바이너리를 통한 구조적(AST) 코드 검색/치환.
+//! - `AstGrepRunner` — 바이너리 탐색(`find_binary`), `search`, `replace`.
+//! - 도구 3종: `ast_grep_search` · `ast_grep_preview`(dry-run) · `ast_grep_replace`.
+//! 바이너리가 없으면 graceful degradation(설치 안내, 실행은 막지 않는다).
+
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 한 매치 — 원본 `AstGrepMatch`.
+#[derive(Debug, Clone)]
+pub struct AstGrepMatch {
+    pub file: String,
+    pub text: String,
+    pub range: Value,
+}
+
+/// 검색 결과 — 원본 `AstGrepResult`.
+#[derive(Debug, Clone)]
+pub struct AstGrepResult {
+    pub matches: Vec<AstGrepMatch>,
+    pub total_matches: usize,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+impl AstGrepResult {
+    pub fn to_value(&self) -> Value {
+        json!({
+            "matches": self.matches.iter().map(|m| json!({
+                "file": m.file,
+                "text": m.text,
+                "range": m.range,
+            })).collect::<Vec<_>>(),
+            "totalMatches": self.total_matches,
+            "truncated": self.truncated,
+            "error": self.error,
+        })
+    }
+}
+
+/// 실행 옵션 — 원본 `AstGrepRunOptions`.
+#[derive(Debug, Clone, Default)]
+pub struct AstGrepRunOptions {
+    pub pattern: String,
+    pub lang: Option<String>,
+    pub paths: Vec<String>,
+    pub cwd: Option<PathBuf>,
+}
+
+/// ast-grep 러너 — 원본 `AstGrepRunner`.
+pub struct AstGrepRunner {
+    /// 설정된 바이너리 경로(원본 `configuredPath`).
+    configured: Option<String>,
+    /// 캐시된 바이너리 경로.
+    cached: Option<String>,
+}
+
+impl AstGrepRunner {
+    pub fn new(configured: Option<String>) -> Self {
+        AstGrepRunner {
+            configured,
+            cached: None,
+        }
+    }
+
+    /// 바이너리 탐색 — 원본 `findBinary`.
+    ///
+    /// 우선순위: `configured` → `<workspace>/node_modules/.bin/ast-grep` → PATH.
+    pub fn find_binary(&mut self, workspace: &Path) -> Option<String> {
+        if let Some(c) = &self.cached {
+            return Some(c.clone());
+        }
+        let found = self
+            .configured
+            .clone()
+            .filter(|p| Path::new(p).exists())
+            .or_else(|| {
+                let p = workspace.join("node_modules/.bin/ast-grep");
+                if p.exists() {
+                    Some(p.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| which("ast-grep"));
+        if let Some(f) = found {
+            self.cached = Some(f.clone());
+            return Some(f);
+        }
+        None
+    }
+
+    /// 검색 — 원본 `search`. `ast-grep run -p <pattern> --json=compact`.
+    pub fn search(&mut self, workspace: &Path, opts: &AstGrepRunOptions) -> AstGrepResult {
+        let binary = match self.find_binary(workspace) {
+            Some(b) => b,
+            None => {
+                return AstGrepResult {
+                    matches: vec![],
+                    total_matches: 0,
+                    truncated: false,
+                    error: Some(
+                        "ast-grep binary not found — install with `npm install -D @ast-grep/cli`"
+                            .into(),
+                    ),
+                }
+            }
+        };
+        let args = search_args(opts);
+        let out = run(&binary, &args, opts.cwd.as_deref().unwrap_or(workspace), REQUEST_TIMEOUT);
+        match out {
+            Ok(stdout) => parse_search(&stdout),
+            Err(e) => AstGrepResult {
+                matches: vec![],
+                total_matches: 0,
+                truncated: false,
+                error: Some(e),
+            },
+        }
+    }
+
+    /// 치환 — 원본 `replace`. `ast-grep run -p <pattern> -r <rewrite> --update-all`.
+    pub fn replace(
+        &mut self,
+        workspace: &Path,
+        opts: &AstGrepRunOptions,
+        rewrite: &str,
+    ) -> Result<(), String> {
+        let binary = match self.find_binary(workspace) {
+            Some(b) => b,
+            None => {
+                return Err(
+                    "ast-grep binary not found — install with `npm install -D @ast-grep/cli`"
+                        .into(),
+                )
+            }
+        };
+        let args = replace_args(opts, rewrite);
+        run(&binary, &args, opts.cwd.as_deref().unwrap_or(workspace), REQUEST_TIMEOUT)
+            .map(|_| ())
+    }
+}
+
+/// `search` 인자 — `run -p <pattern> --json=compact [--lang] [paths]`.
+pub fn search_args(opts: &AstGrepRunOptions) -> Vec<String> {
+    let mut a = vec!["run".into(), "-p".into(), opts.pattern.clone(), "--json=compact".into()];
+    if let Some(l) = &opts.lang {
+        a.push("--lang".into());
+        a.push(l.clone());
+    }
+    a.extend(path_args(&opts.paths));
+    a
+}
+
+/// `replace` 인자 — `run -p <pattern> -r <rewrite> --update-all [--lang] [paths]`.
+pub fn replace_args(opts: &AstGrepRunOptions, rewrite: &str) -> Vec<String> {
+    let mut a = vec![
+        "run".into(),
+        "-p".into(),
+        opts.pattern.clone(),
+        "-r".into(),
+        rewrite.to_string(),
+        "--update-all".into(),
+    ];
+    if let Some(l) = &opts.lang {
+        a.push("--lang".into());
+        a.push(l.clone());
+    }
+    a.extend(path_args(&opts.paths));
+    a
+}
+
+/// 경로 인자 — 비어 있으면 `.`(작업공간 전체).
+fn path_args(paths: &[String]) -> Vec<String> {
+    if paths.is_empty() {
+        vec![".".into()]
+    } else {
+        paths.to_vec()
+    }
+}
+
+/// `--json=compact` 출력 파싱 — 매치 배열.
+fn parse_search(stdout: &str) -> AstGrepResult {
+    let v: Value = match serde_json::from_str(stdout) {
+        Ok(v) => v,
+        Err(_) => {
+            return AstGrepResult {
+                matches: vec![],
+                total_matches: 0,
+                truncated: false,
+                error: Some(format!("ast-grep output not JSON: {}", &stdout[..stdout.len().min(200)])),
+            }
+        }
+    };
+    let arr = v.as_array().cloned().unwrap_or_default();
+    let matches: Vec<AstGrepMatch> = arr
+        .iter()
+        .filter_map(|m| {
+            Some(AstGrepMatch {
+                file: m["file"].as_str()?.to_string(),
+                text: m["text"].as_str().unwrap_or("").to_string(),
+                range: m["range"].clone(),
+            })
+        })
+        .collect();
+    AstGrepResult {
+        total_matches: matches.len(),
+        matches,
+        truncated: false,
+        error: None,
+    }
+}
+
+/// 프로세스 실행 — stdout 반환.
+fn run(binary: &str, args: &[String], cwd: &Path, timeout: Duration) -> Result<String, String> {
+    let out = Command::new(binary)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("spawn failed: {e}"))?;
+    let _ = timeout;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "ast-grep exited {}: {}",
+            out.status.code().unwrap_or(-1),
+            stderr.trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// PATH 에서 바이너리 탐색.
+fn which(name: &str) -> Option<String> {
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let var = if cfg!(windows) { "PATH" } else { "PATH" };
+    for dir in std::env::var(var).unwrap_or_default().split(';').filter(|s| !s.is_empty()) {
+        let p = Path::new(dir).join(format!("{name}{ext}"));
+        if p.exists() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- 도구
+
+/// `ast_grep_search` — 구조적 검색.
+pub fn ast_grep_search(input: &Value, cwd: &Path) -> (bool, Value) {
+    let opts = opts_from_input(input);
+    let mut runner = AstGrepRunner::new(None);
+    let r = runner.search(cwd, &opts);
+    let ok = !(r.matches.is_empty() && r.error.is_some());
+    (ok, r.to_value())
+}
+
+/// `ast_grep_preview` — dry-run(검색만, 치환은 안 함).
+pub fn ast_grep_preview(input: &Value, cwd: &Path) -> (bool, Value) {
+    let opts = opts_from_input(input);
+    let mut runner = AstGrepRunner::new(None);
+    let r = runner.search(cwd, &opts);
+    let mut v = r.to_value();
+    v["dryRun"] = json!(true);
+    let ok = !(r.matches.is_empty() && r.error.is_some());
+    (ok, v)
+}
+
+/// `ast_grep_replace` — 치환 적용.
+pub fn ast_grep_replace(input: &Value, cwd: &Path) -> (bool, Value) {
+    let opts = opts_from_input(input);
+    let rewrite = input["rewrite"].as_str().unwrap_or("");
+    let mut runner = AstGrepRunner::new(None);
+    match runner.replace(cwd, &opts, rewrite) {
+        Ok(()) => (true, json!({ "message": "Replacement applied successfully." })),
+        Err(e) => (false, json!({ "error": e })),
+    }
+}
+
+/// 입력 → 옵션.
+fn opts_from_input(input: &Value) -> AstGrepRunOptions {
+    AstGrepRunOptions {
+        pattern: input["pattern"].as_str().unwrap_or("").to_string(),
+        lang: input["lang"].as_str().map(|s| s.to_string()),
+        paths: input["paths"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default(),
+        cwd: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_args_basic() {
+        let o = AstGrepRunOptions {
+            pattern: "console.log($A)".into(),
+            lang: None,
+            paths: vec![],
+            cwd: None,
+        };
+        let a = search_args(&o);
+        assert_eq!(a, vec!["run", "-p", "console.log($A)", "--json=compact", "."]);
+    }
+
+    #[test]
+    fn search_args_with_lang_and_paths() {
+        let o = AstGrepRunOptions {
+            pattern: "x".into(),
+            lang: Some("ts".into()),
+            paths: vec!["src".into(), "lib".into()],
+            cwd: None,
+        };
+        let a = search_args(&o);
+        assert_eq!(a, vec!["run", "-p", "x", "--json=compact", "--lang", "ts", "src", "lib"]);
+    }
+
+    #[test]
+    fn replace_args_has_update_all() {
+        let o = AstGrepRunOptions {
+            pattern: "x".into(),
+            lang: None,
+            paths: vec![],
+            cwd: None,
+        };
+        let a = replace_args(&o, "y");
+        assert!(a.contains(&"--update-all".to_string()));
+        assert!(a.contains(&"y".to_string()));
+    }
+
+    #[test]
+    fn parse_search_empty() {
+        let r = parse_search("[]");
+        assert_eq!(r.total_matches, 0);
+        assert!(r.error.is_none());
+    }
+
+    #[test]
+    fn parse_search_matches() {
+        let r = parse_search(
+            r#"[{"file":"a.ts","text":"console.log(1)","range":{"start":{"line":1,"column":1},"end":{"line":1,"column":15}}}]"#,
+        );
+        assert_eq!(r.total_matches, 1);
+        assert_eq!(r.matches[0].file, "a.ts");
+        assert_eq!(r.matches[0].text, "console.log(1)");
+    }
+
+    #[test]
+    fn parse_search_bad_json() {
+        let r = parse_search("not json");
+        assert!(r.error.is_some());
+    }
+
+    #[test]
+    fn runner_missing_binary_graceful() {
+        // 존재하지 않는 설정 경로 — graceful degradation(에러, 패닉 아님).
+        let mut r = AstGrepRunner::new(Some("/nonexistent/ast-grep-xyz".into()));
+        let o = AstGrepRunOptions {
+            pattern: "x".into(),
+            lang: None,
+            paths: vec![],
+            cwd: None,
+        };
+        let res = r.search(Path::new("/tmp"), &o);
+        assert!(res.error.is_some());
+        assert!(res.error.as_ref().unwrap().contains("not found"));
+    }
+
+    #[test]
+    fn tools_graceful_without_binary() {
+        // 바이너리 없는 환경 — 도구도 에러(패닉 아님).
+        let (ok, v) = ast_grep_search(&json!({ "pattern": "x" }), Path::new("/tmp"));
+        // ast-grep 이 설치되어 있으면 ok, 없으면 에러 — 둘 다 패닉 아님.
+        let _ = (ok, v);
+        let (ok2, v2) = ast_grep_preview(&json!({ "pattern": "x", "rewrite": "y" }), Path::new("/tmp"));
+        assert_eq!(v2["dryRun"], true);
+        let _ = (ok2, v2);
+    }
+}

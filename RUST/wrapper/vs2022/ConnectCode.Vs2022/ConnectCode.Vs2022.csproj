@@ -1,0 +1,377 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="17.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- 이 import 가 없으면 $(NuGetPackageRoot) 가 평가 시점에 비어, 아래 VSSDK targets
+       import 의 Exists() 조건이 조용히 false 가 되고 .vsix 가 생기지 않는다 (Plan 138 §2). -->
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Release</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+    <ProjectGuid>{7D3A6C51-2F84-4B19-9E3D-5C8A1B2D4E60}</ProjectGuid>
+    <ProjectTypeGuids>{82b43b9b-a64c-4715-b499-d71e9ca2bd60};{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}</ProjectTypeGuids>
+    <OutputType>Library</OutputType>
+    <RootNamespace>ConnectCode.Vs2022</RootNamespace>
+    <AssemblyName>ConnectCode.Vs2022</AssemblyName>
+    <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+    <RestoreProjectStyle>PackageReference</RestoreProjectStyle>
+    <LangVersion>latest</LangVersion>
+    <GeneratePkgDefFile>true</GeneratePkgDefFile>
+    <CreateVsixContainer>true</CreateVsixContainer>
+    <DeployExtension>false</DeployExtension>
+    <IncludeAssemblyInVSIXContainer>true</IncludeAssemblyInVSIXContainer>
+    <IncludeDebugSymbolsInVSIXContainer>false</IncludeDebugSymbolsInVSIXContainer>
+    <!-- pkgdef 에 "CodeBase"="$PackageFolder$\..." 를 쓰게 한다.
+         이것이 없으면 VS 는 어셈블리를 GAC 에서 이름으로 찾는데, VSIX 로 배포된 DLL 은
+         GAC 에 없다. 그래서 리소스(Menus.ctmenu)를 읽지 못하고 명령이 등록되지 않는다 —
+         빌드는 통과하고 pkgdef 도 그럴듯해 보이지만 실험 인스턴스에서 명령이 아예 없다. -->
+    <RegisterWithCodebase>true</RegisterWithCodebase>
+    <CopyBuildOutputToOutputDirectory>true</CopyBuildOutputToOutputDirectory>
+    <StartAction>Program</StartAction>
+    <VsixTargetsDir>$(NuGetPackageRoot)microsoft.vssdk.buildtools\17.9.3168\tools\vssdk\</VsixTargetsDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- DLL 의 어셈블리 · 파일 버전. old-style csproj 는 이 특성을 만들지 않아 0.0.0.0 이었다(4차 QA). sync-version.mjs 가 맞춘다. -->
+    <Compile Include="Properties\AssemblyInfo.cs" />
+    <Compile Include="ConnectCodePackage.cs" />
+    <Compile Include="ShowChatWindowCommand.cs" />
+    <Compile Include="AskAboutSelectionCommand.cs" />
+    <Compile Include="ChatToolWindow.cs" />
+    <Compile Include="ChatToolWindowControl.cs" />
+    <Compile Include="Engine\AttachmentBuilder.cs" />
+    <Compile Include="Engine\CliProcess.cs" />
+    <Compile Include="Engine\ControlFile.cs" />
+    <Compile Include="Engine\EngineStderr.cs" />
+    <Compile Include="Engine\PromptFile.cs" />
+    <Compile Include="Engine\EngineLocator.cs" />
+    <Compile Include="Engine\RuntimeEvent.cs" />
+    <Compile Include="Engine\SessionPaths.cs" />
+    <!-- Plan 141 ②-A: VS Code 웹뷰를 WebView2 에서 그대로 쓰기 위한 부속 -->
+    <Compile Include="Engine\WebviewAssets.cs" />
+    <Compile Include="Engine\UiHtmlLoader.cs" />
+    <Compile Include="Engine\WebviewSelection.cs" />
+    <Compile Include="Engine\SelectionPrompt.cs" />
+    <Compile Include="Engine\NodeLocator.cs" />
+    <Compile Include="Engine\PermissionReason.cs" />
+    <Compile Include="Options\EngineSettings.cs" />
+    <Compile Include="Options\CredentialStore.cs" />
+    <Compile Include="Options\ConnectionTest.cs" />
+    <Compile Include="Options\ConnectCodeOptionsPage.cs" />
+    <!-- Plan 140: 생성된 도구 설정과 그 부속. ToolSettings.generated.cs 는 손으로 고치지 말 것 -->
+    <Compile Include="Options\ToolSettings.generated.cs" />
+    <Compile Include="Options\ChoiceConverter.cs" />
+    <Compile Include="Options\ConfigFile.cs" />
+    <Compile Include="Options\ConnectCodeToolsOptionsPage.cs" />
+    <Compile Include="Options\OptionsChanged.cs" />
+    <Compile Include="Options\ApiKeyField.cs" />
+    <Compile Include="Options\ModelCatalog.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="source.extension.vsixmanifest">
+      <SubType>Designer</SubType>
+    </None>
+    <Content Include="LICENSE.txt">
+      <IncludeInVSIX>true</IncludeInVSIX>
+    </Content>
+    <!-- Newtonsoft.Json · Microsoft.Web.WebView2(WebView2Loader.dll 포함)의 라이선스 원문 — 4차 QA Q4-10. 원문은 NuGet 패키지의 라이선스 파일을 그대로 옮겼고 시험이 대조한다. -->
+    <Content Include="THIRD-PARTY-NOTICES.txt">
+      <IncludeInVSIX>true</IncludeInVSIX>
+    </Content>
+    <Content Include="Assets\chat.html">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <IncludeInVSIX>true</IncludeInVSIX>
+    </Content>
+    <VSCTCompile Include="ConnectCodePackage.vsct">
+      <ResourceName>Menus.ctmenu</ResourceName>
+    </VSCTCompile>
+    <!-- MergeWithCTO 가 컴파일된 .cto 를 이 관리 리소스에 `Menus.ctmenu` 로 병합한다.
+         이것이 없으면 빌드는 통과하지만 VS 가 런타임에 네이티브 UI 라이브러리를 찾다
+         실패한다(HrLoadNativeUILibrary 0x800a006f). 실험 인스턴스에서만 드러났다. -->
+    <EmbeddedResource Include="VSPackage.resx">
+      <MergeWithCTO>true</MergeWithCTO>
+      <ManifestResourceName>VSPackage</ManifestResourceName>
+      <SubType>Designer</SubType>
+    </EmbeddedResource>
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Design" />
+    <!-- VSColorTheme.GetThemedColor 가 System.Drawing.Color 를 돌려준다 (Plan 151). -->
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Security" />
+    <Reference Include="System.Xaml" />
+    <Reference Include="WindowsBase" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.VisualStudio.SDK" Version="17.9.37000" ExcludeAssets="runtime" />
+    <PackageReference Include="Microsoft.VSSDK.BuildTools" Version="17.9.3168" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2365.46" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Import Project="$(VsixTargetsDir)Microsoft.VsSDK.targets" Condition="Exists('$(VsixTargetsDir)Microsoft.VsSDK.targets')" />
+
+  <!--
+    엔진과 웹뷰 자산을 VSIX 에 함께 담는다 — Plan 149 (사용자 보고).
+
+    ## 왜
+
+    여태 이 VSIX 는 15개 항목뿐이었다. 엔진(`out/`)을 담지 않고 **디스크에서 찾았기**
+    때문이다 — `EngineLocator` 가 열린 솔루션과 어셈블리 폴더에서 위로 올라가며
+    `out/cli.js` 를 뒤진다. 그래서 이 저장소를 체크아웃해 빌드해 둔 개발자 머신에서만
+    동작했고, 설치만 한 사용자에게는 이 문장이 떴다:
+
+        웹뷰 자산 폴더를 찾지 못했습니다. 저장소를 빌드했는지 확인하세요 (npm run compile).
+
+    확장을 설치한 사람에게 "저장소를 빌드하라" 고 말하는 것은 답이 아니다.
+
+    ## 어디에 담나
+
+    DLL 옆의 `out\` 이다. `EngineLocator` 는 이미 **어셈블리 폴더**를 탐색 출발점으로
+    쓰므로(`Locate` 의 `startDirectories`), 그 자리에 두면 C# 을 한 줄도 고치지 않고
+    찾힌다. `WebviewAssets.FolderFor` 도 `out\src\ui\webview` 를 거기서 유도한다.
+
+    탐색 순서(환경변수 → 솔루션 → 어셈블리)는 그대로 둔다. 저장소를 열어 둔 개발자는
+    자기 빌드가 이기고, 설치만 한 사용자는 번들이 걸린다 — 둘 다 원하는 대로다.
+
+    ## 무엇을 거르나
+
+    `.map` 1,254개와 `out\test\**` 를 뺀다. 실행에 쓰이지 않고 VSIX 만 부풀린다.
+    VS Code VSIX 도 같은 것을 뺀다(실측: `extension/out` 739개에 `.map` 0개,
+    `out/test` 0개) — 두 확장이 같은 기준으로 담게 둔다.
+  -->
+  <PropertyGroup>
+    <!-- 저장소 루트. 이 파일은 <root>\vs2022\ConnectCode.Vs2022\ 에 있다. -->
+    <ConnectRepoRoot>$(MSBuildProjectDirectory)\..\..\</ConnectRepoRoot>
+    <ConnectEngineOut>$(ConnectRepoRoot)out\</ConnectEngineOut>
+  </PropertyGroup>
+
+  <Target Name="ConnectCollectEngine" BeforeTargets="PrepareForBuild">
+    <!--
+      **빌드를 세운다.** 조용히 빈 VSIX 를 내보내면 설치 시점에야 드러나고, 그때는 원인이
+      빌드에 있다는 것을 알기 어렵다 — 이 저장소가 반복해서 고쳐 온 부류의 결함이다.
+    -->
+    <Error Condition="!Exists('$(ConnectEngineOut)cli.js')"
+           Text="엔진 빌드를 찾지 못했습니다: $(ConnectEngineOut)cli.js — 먼저 저장소 루트에서 `npm run compile` 을 실행하세요. VSIX 에 엔진을 담지 않으면 설치한 사용자에게 화면이 뜨지 않습니다." />
+    <Error Condition="!Exists('$(ConnectEngineOut)src\ui\webview\main.js')"
+           Text="웹뷰 자산을 찾지 못했습니다: $(ConnectEngineOut)src\ui\webview\main.js — `npm run compile` 이 자산을 복사합니다(scripts/copy-webview.mjs)." />
+
+    <ItemGroup>
+      <ConnectEngineFile Include="$(ConnectEngineOut)**\*.js;$(ConnectEngineOut)**\*.html;$(ConnectEngineOut)**\*.css;$(ConnectEngineOut)**\*.json"
+                     Exclude="$(ConnectEngineOut)**\*.map;$(ConnectEngineOut)test\**\*;$(ConnectEngineOut)sbom.cdx.json" />
+      <Content Include="@(ConnectEngineFile)">
+        <!-- VSIX 안의 경로. `out\` 아래에 원래 구조 그대로 둔다. -->
+        <Link>out\%(RecursiveDir)%(Filename)%(Extension)</Link>
+        <IncludeInVSIX>true</IncludeInVSIX>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      </Content>
+    </ItemGroup>
+
+    <Message Importance="high" Text="CONNECT Code: 엔진 파일 @(ConnectEngineFile-&gt;Count()) 개를 VSIX 에 담습니다." />
+  </Target>
+
+  <!--
+    SBOM 을 **빌드할 때 현재 버전으로 새로 만든다** — 4차 QA (VSIX 의 out/sbom.cdx.json 이 1.7.6 이었다).
+
+    ## 왜
+
+    저장소 `out\sbom.cdx.json` 은 `npm run sbom` 만 쓴다. `npm run compile` 은 쓰지 않는다. 그런데 위의 엔진 글롭이 `out\**\*.json` 을
+    통째로 담아, 마지막으로 누가 `npm run sbom` 을 돌렸던 시점(1.7.6)의 파일이 그대로 실렸다. 위 글롭은 이 파일을 제외하고, 여기서
+    `scripts/generate-sbom.mjs`(package.json 의 현재 버전을 쓴다)로 중간 폴더에 새로 만들어 같은 자리(`out\sbom.cdx.json`)에 싣는다.
+
+    ## 실패하면
+
+    만들지 못하면(Node 가 PATH 에 없는 IDE 빌드 등) **옛 파일을 싣지 않고** 그냥 뺀다 — 낡은 SBOM 보다 SBOM 없음이 낫다. 기본은 경고,
+    `ConnectRequireBundledNode=true`(배포용 빌드)면 오류다. 다른 스테이징 Target 과 같은 방침이다.
+  -->
+  <PropertyGroup>
+    <ConnectSbomDir>$(MSBuildProjectDirectory)\obj\$(Configuration)\sbom\</ConnectSbomDir>
+  </PropertyGroup>
+
+  <!--
+    Inputs/Outputs: 버전(package.json) · 잠금 파일 · 생성기가 그대로면 다시 만들지 않는다. 건너뛴 Target 에서는 항목이 만들어지지 않으므로 VSIX 에 싣는 일은
+    아래 ConnectCollectSbom 이 따로 한다. Exec 가 실패하면 옛 산출물을 남기지 않는다(낡은 SBOM 보다 SBOM 없음이 낫다).
+  -->
+  <Target Name="ConnectGenerateSbom" BeforeTargets="PrepareForBuild"
+          Inputs="$(ConnectRepoRoot)package.json;$(ConnectRepoRoot)package-lock.json;$(ConnectRepoRoot)scripts\generate-sbom.mjs"
+          Outputs="$(ConnectSbomDir)sbom.cdx.json">
+    <Exec Command="node &quot;$(ConnectRepoRoot)scripts\generate-sbom.mjs&quot; --out &quot;$(ConnectSbomDir)sbom.cdx.json&quot;"
+          ContinueOnError="true" StandardOutputImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="ConnectSbomExit" />
+    </Exec>
+    <Delete Files="$(ConnectSbomDir)sbom.cdx.json;$(ConnectSbomDir)sbom.cdx.json.sha256" Condition="'$(ConnectSbomExit)' != '0'" ContinueOnError="true" />
+    <Error Condition="'$(ConnectRequireBundledNode)' == 'true' And !Exists('$(ConnectSbomDir)sbom.cdx.json')"
+           Text="SBOM 을 만들지 못했습니다: 저장소 루트에서 `node scripts/generate-sbom.mjs` 가 되는지 확인하세요." />
+    <Warning Condition="'$(ConnectRequireBundledNode)' != 'true' And !Exists('$(ConnectSbomDir)sbom.cdx.json')"
+             Text="SBOM 을 만들지 못해 VSIX 에 담지 않습니다(옛 파일은 싣지 않습니다). Node 가 PATH 에 있는지 확인하세요." />
+  </Target>
+
+  <Target Name="ConnectCollectSbom" AfterTargets="ConnectGenerateSbom" BeforeTargets="PrepareForBuild">
+    <ItemGroup Condition="Exists('$(ConnectSbomDir)sbom.cdx.json')">
+      <Content Include="$(ConnectSbomDir)sbom.cdx.json">
+        <Link>out\sbom.cdx.json</Link>
+        <IncludeInVSIX>true</IncludeInVSIX>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      </Content>
+    </ItemGroup>
+  </Target>
+
+  <!--
+    Node 런타임을 함께 담는다 — Plan 164.
+
+    ## 왜
+
+    엔진 JS 는 담으면서 **그것을 돌릴 런타임은 담지 않았다.** 세 호스트 중 VS2022 만
+    시스템 Node 를 요구했고(VS Code 는 확장 호스트에 Node 가 있고, 데스크톱은 Electron 을
+    동봉한다), Node 가 없는 머신에서는 웹뷰가 뜨지 않고 폴백 화면으로 떨어졌다. 실측이다.
+
+    ## 어디에 담나
+
+    DLL 옆의 `Runtime\` 이다. `NodeLocator` 가 그 자리를 **마지막 후보**로 본다 — 시스템
+    Node 가 있으면 그것이 이기고, 없을 때만 이 번들이 걸린다.
+
+    ## 왜 세우지 않고 경고만 하나
+
+    엔진이 없는 VSIX 는 아무에게도 쓸모가 없어 `ConnectCollectEngine` 이 빌드를 세운다. 런타임이
+    없는 VSIX 는 다르다 — **Node 가 깔린 사용자에게는 종전과 똑같이 동작한다.** 그래서
+    F6 으로 컴파일만 하려는 개발자에게 89 MB 다운로드를 강제하지 않는다. 대신 배포용
+    빌드는 `build.ps1` 이 준비 스크립트를 먼저 돌리고, 정말 강제해야 할 때는
+    `ConnectRequireBundledNode=true` 로 세울 수 있다.
+  -->
+  <PropertyGroup>
+    <ConnectNodeRuntimeDir>$(MSBuildProjectDirectory)\Runtime\</ConnectNodeRuntimeDir>
+  </PropertyGroup>
+
+  <Target Name="ConnectCollectNodeRuntime" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(ConnectRequireBundledNode)' == 'true' And !Exists('$(ConnectNodeRuntimeDir)node.exe')"
+           Text="담을 Node 런타임을 찾지 못했습니다: $(ConnectNodeRuntimeDir)node.exe — 저장소 루트에서 `node scripts/prepare-vs2022-node.mjs` 를 먼저 실행하세요." />
+    <Warning Condition="'$(ConnectRequireBundledNode)' != 'true' And !Exists('$(ConnectNodeRuntimeDir)node.exe')"
+             Text="Node 런타임 없이 VSIX 를 만듭니다. 설치한 사용자에게 시스템 Node 가 없으면 웹뷰가 뜨지 않습니다 — `node scripts/prepare-vs2022-node.mjs` 로 담으세요." />
+
+    <ItemGroup Condition="Exists('$(ConnectNodeRuntimeDir)node.exe')">
+      <ConnectNodeRuntimeFile Include="$(ConnectNodeRuntimeDir)node.exe;$(ConnectNodeRuntimeDir)LICENSE.node.txt;$(ConnectNodeRuntimeDir)runtime.json" />
+      <Content Include="@(ConnectNodeRuntimeFile)">
+        <Link>Runtime\%(Filename)%(Extension)</Link>
+        <IncludeInVSIX>true</IncludeInVSIX>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      </Content>
+    </ItemGroup>
+
+    <Message Condition="Exists('$(ConnectNodeRuntimeDir)node.exe')" Importance="high"
+             Text="CONNECT Code: Node 런타임을 VSIX 에 담습니다 ($(ConnectNodeRuntimeDir))." />
+  </Target>
+
+  <!--
+    엔진의 npm 런타임 의존성을 함께 담는다 — Plan 165.
+
+    ## 왜
+
+    엔진 JS 는 담고 런타임도 담았는데 **그 JS 가 require 하는 패키지는 담지 않았다.**
+    VS Code VSIX 는 `vsce` 가 production 의존성을 자동으로 담으므로 두 호스트가 갈려 있었다.
+    실측: `undici` 부재로 `SafeFetch` 의 DNS pinning 이 꺼졌고(보안 태세 저하), `parse5` 부재로
+    `ImportSanitizer.js` 가 `MODULE_NOT_FOUND` 로 던졌다(지금은 CLI 경로에서 로드되지 않아
+    잠재).
+
+    ## 어디에 담나
+
+    VSIX 의 `node_modules\` — `out\` 의 형제다. `require("undici")` 는 `out\src\...` 에서
+    위로 올라가며 찾으므로 그 자리에서 해석된다(VS Code VSIX 의 `extension\node_modules` 와
+    같은 배치).
+
+    목록은 손으로 적지 않는다. `scripts/prepare-vs2022-engine-modules.mjs` 가 **폐포**를
+    따라가 스테이징한다 — `parse5` 는 `entities` 를 끌고 오고, 그것을 빠뜨리면 담겼는데
+    로드에 실패하는 더 나쁜 상태가 된다.
+
+    세우지 않고 경고만 하는 이유는 런타임과 같다: 없어도 엔진은 뜨고 degrade 를 말한다.
+  -->
+  <PropertyGroup>
+    <ConnectEngineModulesDir>$(MSBuildProjectDirectory)\EngineModules\</ConnectEngineModulesDir>
+  </PropertyGroup>
+
+  <Target Name="ConnectCollectEngineModules" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(ConnectRequireBundledNode)' == 'true' And !Exists('$(ConnectEngineModulesDir)modules.json')"
+           Text="엔진 의존성 스테이징을 찾지 못했습니다: $(ConnectEngineModulesDir) — 저장소 루트에서 `node scripts/prepare-vs2022-engine-modules.mjs` 를 먼저 실행하세요." />
+    <Warning Condition="'$(ConnectRequireBundledNode)' != 'true' And !Exists('$(ConnectEngineModulesDir)modules.json')"
+             Text="엔진 npm 의존성 없이 VSIX 를 만듭니다. undici 가 없으면 SafeFetch 의 DNS pinning 이 꺼집니다 — `node scripts/prepare-vs2022-engine-modules.mjs` 로 담으세요." />
+
+    <ItemGroup Condition="Exists('$(ConnectEngineModulesDir)modules.json')">
+      <ConnectEngineModuleFile Include="$(ConnectEngineModulesDir)**\*" Exclude="$(ConnectEngineModulesDir)modules.json" />
+      <Content Include="@(ConnectEngineModuleFile)">
+        <Link>node_modules\%(RecursiveDir)%(Filename)%(Extension)</Link>
+        <IncludeInVSIX>true</IncludeInVSIX>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      </Content>
+    </ItemGroup>
+
+    <Message Condition="Exists('$(ConnectEngineModulesDir)modules.json')" Importance="high"
+             Text="CONNECT Code: 엔진 npm 의존성 @(ConnectEngineModuleFile-&gt;Count()) 개 파일을 VSIX 에 담습니다." />
+  </Target>
+
+  <!--
+    컨텍스트 저장소 MCP 사이드카를 함께 담는다 — Plan 173 §2.3.
+
+    외부 MCP 클라이언트가 자기 Node(또는 위의 번들 `Runtime\node.exe`)로
+    `node <설치 폴더>\resources\mcp\node\context-store\server.cjs` 에 작업공간 인자를 붙여 띄운다(XML 주석이라 인자 이름은 적지 않는다 —
+    두 개 이어진 붙임표는 주석 안에 쓸 수 없다. 명령은 explan/06-engine-runtime/11-context-store-operations.md). 이 확장은 띄우지 않는다.
+    산출물은 저장소 루트에서 `npm run mcp:prepare` 가 만든다. 없을 때의 처리는 위 두 Target 과 같다 — 기본은 경고,
+    `ConnectRequireBundledNode=true` 면 오류. `prepare-vs2022-engine-modules.mjs` 의 npm 폐포(`EngineModules\`)에는 넣지 않는다(그 계약이 깨진다).
+  -->
+  <PropertyGroup>
+    <ConnectContextStoreSidecarDir>$(ConnectRepoRoot)resources\mcp\node\context-store\</ConnectContextStoreSidecarDir>
+  </PropertyGroup>
+
+  <Target Name="ConnectCollectContextStoreSidecar" BeforeTargets="PrepareForBuild">
+    <!-- 번들과 라이선스는 한 쌍이다. 라이선스 없이 번들만 싣지 않도록 둘 다 있어야 담는다 (Plan 173 리뷰). -->
+    <PropertyGroup>
+      <ConnectContextStoreSidecarComplete>false</ConnectContextStoreSidecarComplete>
+      <ConnectContextStoreSidecarComplete Condition="Exists('$(ConnectContextStoreSidecarDir)server.cjs') And Exists('$(ConnectContextStoreSidecarDir)LICENSE.txt')">true</ConnectContextStoreSidecarComplete>
+    </PropertyGroup>
+    <Error Condition="'$(ConnectRequireBundledNode)' == 'true' And '$(ConnectContextStoreSidecarComplete)' != 'true'"
+           Text="컨텍스트 저장소 사이드카를 찾지 못했습니다: $(ConnectContextStoreSidecarDir)server.cjs 와 LICENSE.txt 가 모두 있어야 합니다 — 저장소 루트에서 `npm run mcp:prepare` 를 먼저 실행하세요." />
+    <Warning Condition="'$(ConnectRequireBundledNode)' != 'true' And '$(ConnectContextStoreSidecarComplete)' != 'true'"
+             Text="컨텍스트 저장소 MCP 사이드카(server.cjs 와 LICENSE.txt) 없이 VSIX 를 만듭니다 — 외부 MCP 클라이언트 연결용 파일이 빠집니다. `npm run mcp:prepare` 로 만드세요." />
+
+    <ItemGroup Condition="'$(ConnectContextStoreSidecarComplete)' == 'true'">
+      <ConnectContextStoreSidecarFile Include="$(ConnectContextStoreSidecarDir)server.cjs;$(ConnectContextStoreSidecarDir)LICENSE.txt" />
+      <Content Include="@(ConnectContextStoreSidecarFile)">
+        <Link>resources\mcp\node\context-store\%(Filename)%(Extension)</Link>
+        <IncludeInVSIX>true</IncludeInVSIX>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      </Content>
+    </ItemGroup>
+
+    <Message Condition="'$(ConnectContextStoreSidecarComplete)' == 'true'" Importance="high"
+             Text="CONNECT Code: 컨텍스트 저장소 MCP 사이드카(server.cjs, LICENSE.txt)를 VSIX 에 담습니다." />
+  </Target>
+
+  <!--
+    빌드한 VSIX 를 전달 폴더로 복사한다 — Plan 150.
+
+    ## 왜 csproj 인가
+
+    `build.ps1` 에 두면 **IDE 로 빌드했을 때 동작하지 않는다.** 사용자가 Visual Studio 에서
+    F6 을 눌러도 같은 자리에 산출물이 놓여야 하므로 프로젝트에 둔다.
+
+    ## 왜 복사인가 (VS Code 쪽은 이동이다)
+
+    `bin\Release` 는 MSBuild 가 소유하고 매 빌드 다시 만드는 폴더다. 거기서 파일을 빼내면
+    증분 빌드가 어긋난다. 반대로 VS Code 쪽은 `vsce` 가 저장소 루트에 쓰는 것이라 옮겨도
+    되고, 옮겨야 루트에 "어느 것이 최신인가" 가 남지 않는다.
+
+    갈리는 이유는 소유권이지 취향이 아니다.
+
+    ## 왜 조건이 붙어 있나
+
+    패키징을 건너뛰는 갈래나 VSSDK 가 없는 환경에서는 `.vsix` 가 만들어지지 않는다.
+    없는 파일을 복사하려 들면 **빌드가 그 이유로 실패한다** — 실패해야 할 이유가 아니다.
+
+    (XML 주석 안에는 하이픈 두 개를 쓸 수 없어 플래그 이름을 그대로 적지 못한다.
+     실제로 이 주석에 플래그를 적었다가 `MSB4025` 로 프로젝트가 아예 로드되지 않았다.)
+  -->
+  <Target Name="ConnectDeliverVsix" AfterTargets="Build" Condition="Exists('$(TargetVsixContainer)')">
+    <Copy SourceFiles="$(TargetVsixContainer)" DestinationFolder="$(ConnectRepoRoot)vsix\" SkipUnchangedFiles="false" />
+    <Message Importance="high" Text="CONNECT Code: VSIX 를 $(ConnectRepoRoot)vsix\ 로 복사했습니다." />
+  </Target>
+</Project>

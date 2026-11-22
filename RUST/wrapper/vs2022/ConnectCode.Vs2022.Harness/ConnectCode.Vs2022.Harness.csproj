@@ -1,0 +1,58 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    웹뷰 버튼을 실제로 눌러 보는 검증 호스트 — Plan 141 ②-E.
+
+    ## 왜 별도 프로그램인가
+
+    VS 안의 WebView2 는 밖에서 건드릴 수 없다. 그래서 지금까지 "보내기·승인 **버튼 클릭**은
+    재지 못했다" 를 회차마다 적어 왔다.
+
+    같은 페이지(`ui-html`)·같은 shim(`WebviewAssets.HostApiShim`)·같은 엔진 글루
+    (`CliProcess`·`ControlFile`)를 쓰는 호스트를 따로 세우면 `ExecuteScriptAsync` 로 클릭을
+    몰 수 있다. **키보드·마우스를 쓰지 않으므로** 사용자의 다른 창에 닿을 길이 없다 —
+    앞선 회차에 SendKeys 가 사용자 창에 글자를 흘린 일이 이 선택을 만들었다.
+
+    ## 무엇을 재고 무엇을 못 재나
+
+    잰다: shim · 카드 렌더링 · 버튼이 만드는 메시지 · 그 메시지가 엔진에 닿아 실행이 이어지는 것.
+    못 잰다: VS 의 도구 창 도킹 · 옵션 화면 · 패키지 로드. 그쪽은 실험 인스턴스의 몫이다.
+
+    창은 화면 밖에 만들고 띄우지 않는다. WebView2 는 HWND 를 요구하지만 보일 필요는 없다.
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>ConnectCode.Vs2022.Harness</AssemblyName>
+    <RootNamespace>ConnectCode.Vs2022.Harness</RootNamespace>
+    <!-- 콘솔 출력을 보기 위해 WinExe 이면서도 부모 콘솔에 붙는다(Program.cs 의 AttachConsole). -->
+    <PlatformTarget>x64</PlatformTarget>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <!-- 확장이 쓰는 것과 **같은 코드**를 링크한다. 사본을 만들면 이 검증이 무의미해진다. -->
+    <Compile Include="..\ConnectCode.Vs2022\Engine\CliProcess.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Engine\ControlFile.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Engine\EngineStderr.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Engine\PromptFile.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Engine\EngineLocator.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Engine\NodeLocator.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Engine\PermissionReason.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Engine\RuntimeEvent.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Engine\SessionPaths.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Engine\UiHtmlLoader.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Engine\WebviewAssets.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Options\EngineSettings.cs" LinkBase="Options" />
+    <Compile Include="..\ConnectCode.Vs2022\Options\CredentialStore.cs" LinkBase="Options" />
+    <Compile Include="..\ConnectCode.Vs2022\Options\ConfigFile.cs" LinkBase="Options" />
+    <Compile Include="..\ConnectCode.Vs2022\Options\ChoiceConverter.cs" LinkBase="Options" />
+    <Compile Include="..\ConnectCode.Vs2022\Options\ToolSettings.generated.cs" LinkBase="Options" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2365.46" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <Reference Include="System.Security" />
+  </ItemGroup>
+</Project>

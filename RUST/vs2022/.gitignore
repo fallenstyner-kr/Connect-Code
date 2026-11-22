@@ -1,0 +1,6 @@
+# Managed by CONNECT Code — runtime state (sessions, plans, workflows, undo) must never be committed.
+.connect-code/
+# Managed by CONNECT Code — execution logs.
+LOG/
+# Managed by CONNECT Code — memory log; it records prompt excerpts.
+memory.md

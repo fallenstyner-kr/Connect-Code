@@ -1,0 +1,1570 @@
+//! 설정 — 원본 `src/config/schema.ts` 의 핵심 키만.
+//!
+//! 우선순위: **명시 플래그 > 설정 파일 > 환경변수 > 기본값**.
+//! `connectCode.` 접두사가 있으면 벗긴다(원본과 같은 규칙 — VS Code settings.json 을
+//! 그대로 가리켜도 된다).
+
+use serde::Deserialize;
+
+/// 엔진 식별자 — 원본 `EngineId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EngineId {
+    #[default]
+    OpenaiCompat,
+    Anthropic,
+}
+
+impl EngineId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EngineId::OpenaiCompat => "openai-compat",
+            EngineId::Anthropic => "anthropic",
+        }
+    }
+}
+
+impl std::fmt::Display for EngineId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for EngineId {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "openai-compat" => Ok(EngineId::OpenaiCompat),
+            "anthropic" => Ok(EngineId::Anthropic),
+            other => Err(format!("unknown engine: {other}")),
+        }
+    }
+}
+
+/// 권한 모드 — 원본 `PermissionMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PermissionMode {
+    ReadOnly,
+    #[default]
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PermissionMode::ReadOnly => "readOnly",
+            PermissionMode::WorkspaceWrite => "workspaceWrite",
+            PermissionMode::DangerFullAccess => "dangerFullAccess",
+        }
+    }
+}
+
+impl std::str::FromStr for PermissionMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "readOnly" => Ok(PermissionMode::ReadOnly),
+            "workspaceWrite" => Ok(PermissionMode::WorkspaceWrite),
+            "dangerFullAccess" => Ok(PermissionMode::DangerFullAccess),
+            other => Err(format!("unknown permission mode: {other}")),
+        }
+    }
+}
+
+/// 실행 모드 — 원본 `mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunMode {
+    Plan,
+    Edit,
+    MultiEdit,
+    Run,
+    #[default]
+    Auto,
+}
+
+impl RunMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunMode::Plan => "plan",
+            RunMode::Edit => "edit",
+            RunMode::MultiEdit => "multi-edit",
+            RunMode::Run => "run",
+            RunMode::Auto => "auto",
+        }
+    }
+    /// AUTO · RUN 은 non-critical 승인 카드를 건너뛴다(원본 `SkipsNonCriticalCards`).
+    pub fn skips_non_critical_cards(self) -> bool {
+        matches!(self, RunMode::Auto | RunMode::Run)
+    }
+}
+
+impl std::str::FromStr for RunMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "plan" => Ok(RunMode::Plan),
+            "edit" => Ok(RunMode::Edit),
+            "multi-edit" => Ok(RunMode::MultiEdit),
+            "run" => Ok(RunMode::Run),
+            "auto" => Ok(RunMode::Auto),
+            other => Err(format!("unknown run mode: {other}")),
+        }
+    }
+}
+
+/// 언어 — 원본 `LanguageSetting` / `OutputLanguageSetting`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Language {
+    #[default]
+    Auto,
+    Ko,
+    En,
+}
+
+impl Language {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Language::Auto => "auto",
+            Language::Ko => "ko",
+            Language::En => "en",
+        }
+    }
+}
+
+impl std::str::FromStr for Language {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Language::Auto),
+            "ko" => Ok(Language::Ko),
+            "en" => Ok(Language::En),
+            other => Err(format!("unknown language: {other}")),
+        }
+    }
+}
+
+/// 점 표기 키를 중첩 구조로 편다 — help 가 광고하는 경로 (`dotted keys`).
+/// VS Code settings.json 은 `"connectCode.runtime.maxIterations": 30` 처럼 평면 키로 쓰인다.
+/// 이미 중첩으로 쓰여 있으면 그대로 병합해 두고(원본 규약), 점 박힌 키만 편다.
+pub fn expand_dotted_keys(v: &mut serde_json::Value) {
+    let serde_json::Value::Object(map) = v else { return };
+    if !map.keys().any(|k| k.contains('.')) {
+        return;
+    }
+    let mut out: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    // 1) 일반(비-점표기) 키를 먼저 넣어 중첩 객체와 점표기 키가 충돌 없이 병합되게 한다.
+    let taken = std::mem::take(map);
+    let mut dotted = Vec::new();
+    for (k, val) in taken {
+        if k.contains('.') {
+            dotted.push((k, val));
+        } else {
+            out.insert(k, val);
+        }
+    }
+    for (k, val) in dotted {
+        let mut cursor = &mut out;
+        let segs: Vec<&str> = k.split('.').collect();
+        for seg in &segs[..segs.len() - 1] {
+            let entry = cursor
+                .entry(seg.to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if !entry.is_object() {
+                *entry = serde_json::Value::Object(serde_json::Map::new());
+            }
+            cursor = entry.as_object_mut().expect("dotted key segment");
+        }
+        cursor.insert(segs[segs.len() - 1].to_string(), val);
+    }
+    *map = out;
+}
+
+/// 설정 파일의 핵심 필드. `#[serde(default)]` 로 누락된 키는 기본값을 쓴다.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+struct FileSettings {
+    engine: Option<String>,
+    #[serde(rename = "baseUrl")]
+    base_url: Option<String>,
+    model: Option<String>,
+    #[serde(rename = "apiKey")]
+    api_key: Option<String>,
+    #[serde(rename = "permissionMode")]
+    permission_mode: Option<String>,
+    mode: Option<String>,
+    #[serde(rename = "outputLanguage")]
+    output_language: Option<String>,
+    language: Option<String>,
+    #[serde(rename = "maxIterations")]
+    max_iterations: Option<u32>,
+    temperature: Option<f64>,
+    #[serde(rename = "maxTokens")]
+    max_tokens: Option<u32>,
+    #[serde(rename = "maxContextFiles")]
+    max_context_files: Option<u32>,
+    #[serde(rename = "stubMode")]
+    stub_mode: Option<String>,
+    #[serde(rename = "topP")]
+    top_p: Option<f64>,
+    #[serde(rename = "topK")]
+    top_k: Option<u64>,
+    #[serde(rename = "reasoningEffort")]
+    reasoning_effort: Option<String>,
+    think: Option<String>,
+}
+
+impl Default for FileSettings {
+    fn default() -> Self {
+        FileSettings {
+            engine: None,
+            base_url: None,
+            model: None,
+            api_key: None,
+            permission_mode: None,
+            mode: None,
+            output_language: None,
+            language: None,
+            max_iterations: None,
+            temperature: None,
+            max_tokens: None,
+            max_context_files: None,
+            stub_mode: None,
+            top_p: None,
+            top_k: None,
+            reasoning_effort: None,
+            think: None,
+        }
+    }
+}
+
+/// 해석된 설정 — 플래그 · 파일 · 환경 · 기본값을 합친 최종 값.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub engine: EngineId,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub mode: RunMode,
+    pub output_language: Language,
+    pub language: Language,
+    pub max_iterations: u32,
+    pub temperature: f64,
+    pub max_tokens: u32,
+    pub max_context_files: u32,
+    /// 생성 파라미터 (L-14) — 값이 **있을 때만** 요청 본문에 실린다 (원본 규칙).
+    pub top_p: Option<f64>,
+    pub top_k: Option<u64>,
+    /// `low` · `medium` · `high` · `max` — 원본 `reasoning_effort`.
+    pub reasoning_effort: Option<String>,
+    /// Think 모드 — `off` 빈 칸 = 꺼짐, `on` · `think` = 켬, 레벨 문자열이면 그 레벨.
+    pub think: String,
+    /// `permissions.nonInteractive.defaultAction` — 원본 설치 기본값은 `auto` 다
+    /// (package.json L493·settingsRegistry L212 실측). 비대화형에서 non-critical 을
+    /// 어떻게 처리할지 결정한다 (deny · auto · fail-fast).
+    pub default_action: String,
+    /// HTTP 요청 타임아웃 (ms) — 원본 `requestTimeout`(초) / `requestTimeoutMs`. 기본 120s.
+    pub request_timeout_ms: u64,
+    /// 원본 `--interactive-control-timeout` (기본 300000) — 카드 대기 상한. 원본은
+    /// `CliHarness` 에서 읽어 프롬프터·질문 핸들러·렌더러에 넘긴다 (L676·L794).
+    pub interactive_control_timeout_ms: u64,
+    /// 스텁 모션 — `ask` 면 스텁이 `ask_user_question` 을 호출한다(하네스 질문 시나리오).
+    pub stub_mode: String,
+    /// 원본 설정 JSON — MCP(`integrations.mcp`)·검증(`verification`) 등 핵심 키 밖 설정을
+    /// 모듈이 그대로 읽는다.
+    pub raw: serde_json::Value,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            engine: EngineId::OpenaiCompat,
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            model: String::new(),
+            api_key: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            mode: RunMode::Auto,
+            output_language: Language::Auto,
+            language: Language::Auto,
+            max_iterations: 198,
+            temperature: 0.7,
+            max_tokens: 8192,
+            max_context_files: 12,
+            top_p: None,
+            top_k: None,
+            reasoning_effort: None,
+            think: String::new(),
+            default_action: "auto".into(),
+            request_timeout_ms: 120_000,
+            interactive_control_timeout_ms: 300_000,
+            stub_mode: String::new(),
+            raw: serde_json::Value::Null,
+        }
+    }
+}
+
+impl Settings {
+    /// 점 표기 경로(예: `"contextWindow.maxTokens"`)로 `self.raw` 안의 값을 조회한다.
+    pub fn raw_get(&self, dotted: &str) -> Option<&serde_json::Value> {
+        let mut cur = &self.raw;
+        for seg in dotted.split('.') {
+            cur = cur.get(seg)?;
+        }
+        Some(cur)
+    }
+
+    pub fn raw_bool(&self, dotted: &str, default: bool) -> bool {
+        self.raw_get(dotted).and_then(|v| v.as_bool()).unwrap_or(default)
+    }
+
+    pub fn raw_u64(&self, dotted: &str, default: u64) -> u64 {
+        self.raw_get(dotted)
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+            .unwrap_or(default)
+    }
+
+    pub fn raw_f64(&self, dotted: &str, default: f64) -> f64 {
+        self.raw_get(dotted).and_then(|v| v.as_f64()).unwrap_or(default)
+    }
+
+    pub fn raw_str(&self, dotted: &str) -> Option<&str> {
+        self.raw_get(dotted).and_then(|v| v.as_str())
+    }
+
+    /// 설정 파일을 읽고(없으면 빈 설정), 플래그로 덮어쓴다.
+    pub fn load(config_file: &Option<std::path::PathBuf>) -> anyhow::Result<Self> {
+        let mut s: Settings = Default::default();
+
+        // 1) 설정 파일
+        if let Some(path) = config_file {
+            if !path.is_file() {
+                anyhow::bail!("설정 파일을 찾을 수 없습니다: {}", path.display());
+            }
+            {
+                let raw = std::fs::read_to_string(path)?;
+                let raw = raw.trim_start_matches('\u{feff}');
+                let mut json: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+                    anyhow::anyhow!("설정 파일을 읽을 수 없습니다(형식이 깨졌을 수 있습니다): {}\n  ({})", path.display(), e)
+                })?;
+                if !json.is_object() {
+                    anyhow::bail!("설정 파일 최상위는 JSON 객체여야 합니다: {}", path.display());
+                }
+                // VS Code 내보내기 봉투(`type: "connect-code-settings", settings: { ... }`) 자동 언래핑.
+                if json.get("type").and_then(|v| v.as_str()) == Some("connect-code-settings") {
+                    if let Some(inner) = json.get("settings").filter(|v| v.is_object()).cloned() {
+                        json = inner;
+                    }
+                }
+                // 점 표기 키 펼치기 — help 가 광고하는 경로 ("dotted keys").
+                expand_dotted_keys(&mut json);
+                // `connectCode.` 접두사 벗기기 — 원본과 같은 규칙. 펼치기 **뒤**에 한다:
+                // VS Code 는 접두사를 점 표기 키의 일부로 쓴(`"connectCode.maxIterations": 30`)며,
+                // 펼치기 전에는 그 키가 최상위 `connectCode` 객체가 아니어서 get() 이 못 잡는다.
+                let json: serde_json::Value = match json.get("connectCode").and_then(|v| v.as_object()) {
+                    Some(obj) => serde_json::to_value(obj)?,
+                    None => json,
+                };
+                let fs: FileSettings = serde_json::from_value(json.clone()).map_err(|e| {
+                    anyhow::anyhow!("설정 파일의 키가 설정 스키마와 맞지 않습니다: {}\n  ({})", path.display(), e)
+                })?;
+                // AGG-003: help 명세("Unread top-level keys are reported on stderr") — 오타 등 알 수 없는 최상위 키 경고.
+                const KNOWN_TOP_KEYS: &[&str] = &[
+                    "engine", "baseUrl", "base_url", "server", "model", "apiKey", "api_key",
+                    "permissionMode", "permission_mode", "permissions", "mode",
+                    "outputLanguage", "output_language", "language",
+                    "requestTimeout", "requestTimeoutMs",
+                    "maxIterations", "max_iterations", "temperature", "maxTokens", "max_tokens",
+                    "maxContextFiles", "max_context_files", "topP", "top_p", "topK", "top_k",
+                    "reasoningEffort", "reasoning_effort", "think", "stubMode", "stub_mode",
+                    "generation", "anthropic", "smartRouter", "smartRouting",
+                    "runtime", "completionVerification", "ambiguityGate",
+                    "contextWindow", "compaction", "contextStore", "toolOutput", "retry",
+                    "outputVisibility", "goal", "plan", "planFirst",
+                    "backgroundTasks", "parallelAgents", "multiEdit",
+                    "integrations", "verification", "profiles", "activeProfile", "activeProfileId",
+                    "workspace", "recentWorkspaces",
+                    "telemetry", "otel", "mcp", "plugins", "skills", "hooks", "tools",
+                    "grpc", "oauth", "calendar", "telegram", "firecrawl",
+                    "memory", "cowork", "secondBrain", "vision", "interactiveControlTimeoutMs",
+                    "sessions", "optional", "connectCode", "desktopUi", "promptLibrary",
+                ];
+                if let Some(obj) = json.as_object() {
+                    for k in obj.keys() {
+                        if !KNOWN_TOP_KEYS.contains(&k.as_str()) {
+                            eprintln!("connect-engine: 알 수 없는 설정 키(무시됨): {k}");
+                        }
+                    }
+                }
+                s.raw = json;
+                // 활성 프로필 (`profiles` + `activeProfileId`/`activeProfile`) 에서 연결 기본값 해석.
+                // 최상위 `engine`/`baseUrl`/`model` 이 있으면 아래에서 덮어쓴다.
+                if let Some(profiles) = s.raw.get("profiles").and_then(|v| v.as_array()) {
+                    let active_id = s
+                        .raw
+                        .get("activeProfileId")
+                        .or_else(|| s.raw.get("activeProfile"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let chosen = profiles
+                        .iter()
+                        .find(|p| {
+                            !active_id.is_empty()
+                                && (p["id"].as_str() == Some(active_id)
+                                    || p["name"].as_str() == Some(active_id)
+                                    || p["label"].as_str() == Some(active_id))
+                        })
+                        .or_else(|| profiles.first());
+                    if let Some(p) = chosen {
+                        if let Some(e) = p["engine"].as_str().and_then(|x| x.parse::<EngineId>().ok()) {
+                            s.engine = e;
+                        }
+                        if let Some(u) = p["baseUrl"].as_str().filter(|u| !u.trim().is_empty()) {
+                            s.base_url = u.to_string();
+                        }
+                        if let Some(m) = p["model"].as_str() {
+                            s.model = m.to_string();
+                        }
+                    }
+                }
+                // 중첩 VS Code 설정 키 해석 (`generation.*`, `runtime.*`, `requestTimeout`, `permissions.*`).
+                if let Some(v) = s.raw_get("generation.temperature").and_then(|v| v.as_f64()) {
+                    s.temperature = v;
+                }
+                if let Some(v) = s.raw_get("generation.topP").and_then(|v| v.as_f64()) {
+                    s.top_p = Some(v);
+                }
+                if let Some(v) = s.raw_get("generation.topK").and_then(|v| v.as_u64()) {
+                    s.top_k = Some(v);
+                }
+                if let Some(v) = s.raw_get("generation.maxOutputTokens").and_then(|v| v.as_u64()) {
+                    if v > 0 {
+                        s.max_tokens = v as u32;
+                    }
+                }
+                if let Some(ms) = s.raw_get("requestTimeoutMs").and_then(|v| v.as_u64()) {
+                    if ms >= 1_000 {
+                        s.request_timeout_ms = ms;
+                    }
+                } else if let Some(secs) = s.raw_get("requestTimeout").and_then(|v| v.as_u64()) {
+                    if secs >= 1 {
+                        s.request_timeout_ms = secs.saturating_mul(1_000);
+                    }
+                }
+                if let Some(v) = s.raw_get("runtime.maxIterations").and_then(|v| v.as_u64()) {
+                    if v >= 1 {
+                        s.max_iterations = v.min(999) as u32;
+                    }
+                }
+                if let Some(v) = s.raw_str("permissions.defaultMode") {
+                    if let Ok(pm) = v.parse::<PermissionMode>() {
+                        s.permission_mode = pm;
+                    }
+                }
+                // 원본 `Settings.ts` L127 — 설정 키 `permissions.nonInteractive.defaultAction`.
+                // 설치 기본값은 `auto` (package.json L493 실측); 그 밖의 값은 기본값으로 돌아간다.
+                if let Some(v) = s.raw_str("permissions.nonInteractive.defaultAction") {
+                    if matches!(v, "deny" | "auto" | "fail-fast") {
+                        s.default_action = v.to_string();
+                    }
+                }
+                if let Some(v) = fs.engine {
+                    s.engine = v
+                        .parse::<EngineId>()
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                }
+                if let Some(v) = fs.base_url {
+                    s.base_url = v;
+                }
+                if let Some(v) = fs.model {
+                    s.model = v;
+                }
+                if let Some(v) = fs.api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+                    s.api_key = Some(v);
+                }
+                if let Some(v) = fs.permission_mode {
+                    s.permission_mode = v
+                        .parse::<PermissionMode>()
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                }
+                if let Some(v) = fs.mode {
+                    s.mode = v.parse::<RunMode>().map_err(|e| anyhow::anyhow!(e))?;
+                }
+                if let Some(v) = fs.output_language {
+                    s.output_language = v
+                        .parse::<Language>()
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                }
+                if let Some(v) = fs.language {
+                    s.language = v.parse::<Language>().map_err(|e| anyhow::anyhow!(e))?;
+                }
+                if let Some(v) = fs.max_iterations {
+                    s.max_iterations = v;
+                }
+                if let Some(v) = fs.temperature {
+                    s.temperature = v;
+                }
+                if let Some(v) = fs.max_tokens {
+                    s.max_tokens = v;
+                }
+                if let Some(v) = fs.max_context_files {
+                    s.max_context_files = v;
+                }
+                if let Some(v) = fs.stub_mode {
+                    s.stub_mode = v;
+                }
+                if let Some(v) = fs.top_p {
+                    s.top_p = Some(v);
+                }
+                if let Some(v) = fs.top_k {
+                    s.top_k = Some(v);
+                }
+                if let Some(v) = fs.reasoning_effort {
+                    s.reasoning_effort = Some(v);
+                }
+                if let Some(v) = fs.think {
+                    s.think = v;
+                } else if s.raw_get("hooks.thinkMode.enabled").and_then(|v| v.as_bool()) == Some(false) {
+                    s.think = "off".to_string();
+                }
+            }
+        }
+
+        // 2) SecretStore — 설정 파일에 키가 없으면 시크릿 저장소(`.connect-code/secrets.json`)에서 읽는다.
+        s.resolve_secret_api_key(config_file, &None);
+        // 3) 환경변수 — 원본과 같은 우선순위: **설정 파일·시크릿 저장소가 앞, 환경변수는 폴백**.
+        //    분기마다 `env::var` 를 스스로 읽던 코드를 `env_vars::apply_env_vars` 한 곳으로 모은다
+        //    (이 모듈이 키 이름·별칭을 소유). 단 그 함수는 값이 있으면 항상 덮어쓰므로,
+        //    파일에서 온 값을 스냅샷으로 두고 되돌려 우선순위를 지킨다.
+        let from_file = (s.api_key.clone(), s.base_url.clone(), s.model.clone());
+        crate::env_vars::apply_env_vars(&mut s);
+        let env_key = std::env::var("CONNECT_API_KEY").ok().filter(|v| !v.is_empty());
+        let env_url = std::env::var("CONNECT_BASE_URL").ok().filter(|v| !v.is_empty());
+        let env_model = std::env::var("CONNECT_MODEL").ok().filter(|v| !v.is_empty());
+        if let Some(k) = from_file.0 {
+            s.api_key = Some(k);
+        } else if let Some(k) = env_key {
+            s.api_key = Some(k);
+        }
+        if env_url.is_some() && from_file.1 == Settings::default().base_url {
+            s.base_url = env_url.unwrap();
+        } else {
+            s.base_url = from_file.1;
+        }
+        if env_model.is_some() && from_file.2.is_empty() {
+            s.model = env_model.unwrap();
+        } else {
+            s.model = from_file.2;
+        }
+
+        // 4) 스키마 검증 (Phase 4-3) — 원본 `SchemaValidator`(타입·범위·열거).
+        //    잘못된 값을 조용히 삼키지 않고 stderr 에 경고한다.
+        //    최상위 열거(engine·mode·permissionMode) 는 위 파싱에서 이미 죽으므로 여기서
+        //    도달하지 않는다 — 실제로 걸리는 것은 중첩 숫자 범위(runtime·contextWindow·
+        //    contextStore) 이고, 그 값은 `raw` 를 읽는 모듈이 기본값으로 폴백한다.
+        // shortcut: 경고만 내고 값은 그대로 둔다(모듈 폴백에 의존) — 범위 복원을 하려면
+        // schema 의 상한 표를 키 경로와 연결해야 한다. 그 필요성이 확인되면 확장.
+        let schema = crate::schema::SettingsSchema::from_value(&s.raw);
+        let report = crate::schema::validate(&schema);
+        for e in &report.errors {
+            eprintln!("connect-engine: 설정 경고 — {e}");
+        }
+
+        Ok(s)
+    }
+
+    /// 설치 기본값 — 원본 `InstallationDefaults`.
+    /// 설정 파일이 없으면 기본값으로 생성한다. 이미 있으면 그대로(덮어쓰지 않음).
+    /// 반환: `true` = 새로 생성, `false` = 이미 존재.
+    pub fn ensure_installed(config_path: &std::path::Path) -> bool {
+        if config_path.is_file() {
+            return false;
+        }
+        if let Some(parent) = config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let s = Settings::default();
+        // 기본값 JSON — `connectCode` 접두사 없이.
+        let json = serde_json::json!({
+            "engine": s.engine.as_str(),
+            "baseUrl": s.base_url,
+            "model": s.model,
+            "permissionMode": s.permission_mode.as_str(),
+            "mode": "auto",
+            "maxIterations": s.max_iterations,
+            "temperature": s.temperature,
+            "maxTokens": s.max_tokens,
+            "maxContextFiles": s.max_context_files,
+        });
+        match serde_json::to_string_pretty(&json) {
+            Ok(raw) => std::fs::write(config_path, raw).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// 플래그 값이 있으면 덮어쓴다(빈 값은 무시 — 원본 `ToFlagPairs` 규칙).
+    pub fn apply_flag(&mut self, key: &str, value: &Option<String>) {
+        if let Some(v) = value {
+            let v = v.trim();
+            if v.is_empty() {
+                return;
+            }
+            match key {
+                "engine" => self.engine = v.parse().unwrap_or(self.engine),
+                "base-url" => self.base_url = v.to_string(),
+                "model" => self.model = v.to_string(),
+                "permission-mode" => self.permission_mode = v.parse().unwrap_or(self.permission_mode),
+                "mode" => self.mode = v.parse().unwrap_or(self.mode),
+                "output-language" => self.output_language = v.parse().unwrap_or(self.output_language),
+                "language" => self.language = v.parse().unwrap_or(self.language),
+                "think" => self.think = v.to_string(),
+                "reasoning-effort" => self.reasoning_effort = Some(v.to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn apply_cli(&mut self, a: &crate::args::CliArgs) {
+        self.apply_flag("engine", &a.engine);
+        self.apply_flag("base-url", &a.base_url);
+        self.apply_flag("model", &a.model);
+        self.apply_flag("permission-mode", &a.permission_mode);
+        self.apply_flag("mode", &a.mode);
+        self.apply_flag("output-language", &a.output_language);
+        self.apply_flag("think", &a.think);
+        self.apply_flag("reasoning-effort", &a.reasoning_effort);
+        if let Some(v) = &a.top_p {
+            if let Ok(v) = v.parse::<f64>() {
+                self.top_p = Some(v);
+            }
+        }
+        if let Some(v) = &a.top_k {
+            if let Ok(v) = v.parse::<u64>() {
+                self.top_k = Some(v);
+            }
+        }
+        // help 가 광고하는 플래그 — 값이 오면 기존 소비처로 보낸다 (원본과 같은 자리).
+        if let Some(v) = &a.max_iterations {
+            if let Ok(v) = v.parse::<u32>() {
+                self.max_iterations = v;
+            }
+        }
+        if let Some(v) = &a.temperature {
+            if let Ok(v) = v.parse::<f64>() {
+                self.temperature = v;
+            }
+        }
+        // help 가 광고하는 플래그 — 값이 오면 기존 소비처로 보낸다 (원본과 같은 자리).
+        if let Some(v) = &a.interactive_control_timeout {
+            if let Ok(v) = v.parse::<u64>() {
+                self.interactive_control_timeout_ms = v;
+            }
+        }
+        // `--cwd` 또는 `--config` 인자로 시크릿 저장소 위치가 구체화되었을 수 있으므로 다시 확인한다.
+        self.resolve_secret_api_key(&a.config, &a.cwd);
+    }
+
+    /// 설정 파일에 평문 `apiKey` 가 없을 때 `.connect-code/secrets.json`(`SecretStore`)에서 API 키를 찾는다.
+    /// 탐색 순서:
+    /// 1. CLI `--cwd` 경로
+    /// 2. 설정 파일의 `"workspace"` 경로 (`connect-desktop` 이 저장한 작업공간)
+    /// 3. `--config` 파일의 부모 디렉터리 (`%APPDATA%/connect-code`)
+    /// 4. 현재 프로세스 작업 디렉터리 (`current_dir`)
+    pub fn resolve_secret_api_key(
+        &mut self,
+        config_file: &Option<std::path::PathBuf>,
+        cwd: &Option<std::path::PathBuf>,
+    ) {
+        if self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .is_some()
+        {
+            return;
+        }
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(c) = cwd {
+            candidates.push(c.clone());
+        }
+        if let Some(ws) = self
+            .raw
+            .get("workspace")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            candidates.push(std::path::PathBuf::from(ws));
+        }
+        if let Some(cfg) = config_file {
+            if let Some(parent) = cfg.parent() {
+                if !parent.as_os_str().is_empty() {
+                    candidates.push(parent.to_path_buf());
+                }
+            }
+        }
+        if let Ok(cur) = std::env::current_dir() {
+            candidates.push(cur);
+        }
+        let active_profile: Option<String> = self
+            .raw
+            .get("activeProfile")
+            .or_else(|| self.raw.get("activeProfileId"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let stores: Vec<SecretStore> = candidates.iter().map(|d| SecretStore::load(d)).collect();
+        // 1차: 활성 프로필 전용 키(`apiKey:<profile>`)를 우선 탐색한다.
+        if let Some(ref prof) = active_profile {
+            let scoped_key = profile_api_key_name(prof);
+            for store in &stores {
+                if let Some(k) = store
+                    .get(&scoped_key)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    self.api_key = Some(k);
+                    return;
+                }
+            }
+        }
+        // 2차: 기존 공용 키(`apiKey`)로 하위 호환 폴백한다.
+        for store in &stores {
+            if let Some(k) = store
+                .api_key()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                self.api_key = Some(k);
+                return;
+            }
+        }
+    }
+}
+
+
+
+/// API 키 환경변수 이름 — 원본 `CredentialStore.EnvironmentVariable`.
+pub const API_KEY_ENV: &str = "CONNECT_API_KEY";
+
+/// API 키 저장 키 — 원본 `CredentialStore.Key`.
+pub const SECRET_API_KEY: &str = "apiKey";
+
+/// 프로필별 API 키 저장 키 이름(`apiKey:<profile>`). 프로필명이 비어 있으면 공용 키를 쓴다.
+pub fn profile_api_key_name(profile: &str) -> String {
+    let trimmed = profile.trim();
+    if trimmed.is_empty() {
+        SECRET_API_KEY.to_string()
+    } else {
+        format!("{SECRET_API_KEY}:{trimmed}")
+    }
+}
+
+/// 시크릿 저장소 — 원본 `src/config/SecretStore.ts` 의 핵심.
+///
+/// 워크스페이스 `.connect-code/secrets.json` 에 API 키를 저장한다.
+/// Windows 환경에서는 DPAPI 암호화(접두사 `dpapi:`)를 우선 지원하고, 기존 Base64 항목도 하위 호환으로 읽는다.
+#[derive(Debug, Clone)]
+pub struct SecretStore {
+    secrets: std::collections::BTreeMap<String, String>,
+}
+
+impl SecretStore {
+    /// `.connect-code/secrets.json` 을 읽는다(없으면 빈 저장소).
+    pub fn load(workspace: &std::path::Path) -> Self {
+        let path = workspace.join(".connect-code").join("secrets.json");
+        let secrets: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        SecretStore { secrets }
+    }
+
+    pub fn new() -> Self {
+        SecretStore { secrets: std::collections::BTreeMap::new() }
+    }
+
+    /// 저장된 값을 디코딩해 반환 (`dpapi:` 또는 레거시 base64 지원).
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.secrets.get(key).and_then(|v| decode_secret_value(v))
+    }
+
+    /// API 키 조회 — `get(SECRET_API_KEY)`.
+    pub fn api_key(&self) -> Option<String> {
+        self.get(SECRET_API_KEY)
+    }
+
+    /// 프로필 전용 API 키 조회 — `apiKey:<profile>` 우선, 없으면 공용 `apiKey` 로 폴백.
+    pub fn api_key_for_profile(&self, profile: Option<&str>) -> Option<String> {
+        if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(k) = self
+                .get(&profile_api_key_name(p))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(k);
+            }
+        }
+        self.api_key()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 특정 프로필에 저장된 전용 키가 있는지 여부.
+    pub fn has_dedicated_profile_key(&self, profile: &str) -> bool {
+        let p = profile.trim();
+        if p.is_empty() {
+            return false;
+        }
+        self.get(&profile_api_key_name(p))
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// 특정 프로필의 전용 API 키를 저장한다.
+    pub fn set_profile_api_key(&mut self, profile: &str, value: &str) {
+        let key = profile_api_key_name(profile);
+        self.set(&key, value);
+    }
+
+    /// 키 삭제.
+    pub fn remove(&mut self, key: &str) -> bool {
+        self.secrets.remove(key).is_some()
+    }
+
+    /// `key` 에 값을 인코딩(Windows 에서는 DPAPI 암호화)해 기록한다.
+    pub fn set(&mut self, key: &str, value: &str) {
+        self.secrets.insert(key.to_string(), encode_secret_value(value));
+    }
+
+    /// 저장소 내 레거시 base64 항목이 있으면 현재 보호 방식(DPAPI 등)으로 업그레이드한다.
+    pub fn upgrade_legacy_entries(&mut self) -> bool {
+        let keys: Vec<String> = self.secrets.keys().cloned().collect();
+        let mut changed = false;
+        for k in keys {
+            if let Some(raw) = self.secrets.get(&k).cloned() {
+                if !raw.starts_with("dpapi:") {
+                    if let Some(plain) = decode_secret_value(&raw) {
+                        let next = encode_secret_value(&plain);
+                        if next != raw {
+                            self.secrets.insert(k, next);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// `.connect-code/secrets.json` 에 저장한다.
+    pub fn save(&self, workspace: &std::path::Path) -> std::io::Result<()> {
+        let dir = workspace.join(".connect-code");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("secrets.json");
+        let raw = serde_json::to_string_pretty(&self.secrets)?;
+        std::fs::write(path, raw)
+    }
+}
+
+/// 시크릿 값 보호 저장 (D-1): Windows 에서는 Win32 DPAPI (`CryptProtectData`) 로 현재 사용자 계정 전용 암호화하고,
+/// 실패하거나 비-Windows 플랫폼이면 base64 로 폴백한다.
+fn encode_secret_value(plain: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(enc) = dpapi_protect(plain.as_bytes()) {
+            return format!("dpapi:{}", base64_encode_bytes(&enc));
+        }
+    }
+    base64_encode(plain)
+}
+
+fn decode_secret_value(stored: &str) -> Option<String> {
+    if let Some(b64) = stored.strip_prefix("dpapi:") {
+        #[cfg(target_os = "windows")]
+        {
+            let cipher = base64_decode_bytes(b64)?;
+            let plain = dpapi_unprotect(&cipher)?;
+            return String::from_utf8(plain).ok();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = b64;
+            return None;
+        }
+    }
+    base64_decode(stored)
+}
+
+#[cfg(target_os = "windows")]
+mod win_dpapi {
+    #[repr(C)]
+    pub struct DataBlob {
+        pub cb_data: u32,
+        pub pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        pub fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut core::ffi::c_void,
+            p_prompt_struct: *const core::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        pub fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut core::ffi::c_void,
+            p_prompt_struct: *const core::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    pub const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+}
+
+#[cfg(target_os = "windows")]
+fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
+    use win_dpapi::*;
+    let mut input_buf = plain.to_vec();
+    let blob_in = DataBlob {
+        cb_data: input_buf.len() as u32,
+        pb_data: input_buf.as_mut_ptr(),
+    };
+    let mut blob_out = DataBlob {
+        cb_data: 0,
+        pb_data: core::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &blob_in,
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut blob_out,
+        )
+    };
+    if ok == 0 || blob_out.pb_data.is_null() {
+        return None;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(blob_out.pb_data, blob_out.cb_data as usize) };
+    let out = slice.to_vec();
+    unsafe {
+        LocalFree(blob_out.pb_data as *mut core::ffi::c_void);
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "windows")]
+fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+    use win_dpapi::*;
+    let mut input_buf = cipher.to_vec();
+    let blob_in = DataBlob {
+        cb_data: input_buf.len() as u32,
+        pb_data: input_buf.as_mut_ptr(),
+    };
+    let mut blob_out = DataBlob {
+        cb_data: 0,
+        pb_data: core::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &blob_in,
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut blob_out,
+        )
+    };
+    if ok == 0 || blob_out.pb_data.is_null() {
+        return None;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(blob_out.pb_data, blob_out.cb_data as usize) };
+    let out = slice.to_vec();
+    unsafe {
+        LocalFree(blob_out.pb_data as *mut core::ffi::c_void);
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------- base64
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// base64 바이트 인코딩 — 의존성 없는 최소 구현.
+fn base64_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(B64_ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ALPHABET[(n >> 6) as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ALPHABET[n as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// base64 문자열 인코딩.
+fn base64_encode(input: &str) -> String {
+    base64_encode_bytes(input.as_bytes())
+}
+
+/// base64 바이트 디코딩 — `=` 패딩 허용, 잘못된 문자면 `None`.
+fn base64_decode_bytes(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for c in input.chars() {
+        if c == '=' {
+            continue;
+        }
+        let v = B64_ALPHABET.iter().position(|&b| b as char == c)? as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// base64 문자열 디코딩 — `=` 패딩 허용, 잘못된 문자면 `None`.
+fn base64_decode(input: &str) -> Option<String> {
+    base64_decode_bytes(input).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// `--config` 경로가 파일인가.
+pub fn config_exists(path: &Option<std::path::PathBuf>) -> bool {
+    path.as_ref().map(|p| p.is_file()).unwrap_or(false)
+}
+
+/// 설정 이관 — 원본 `SettingsPortability` 핵심.
+/// 설정을 내보내기(export)하고 가져오기(import)한다.
+/// `apiKey` 는 내보내기 시 제외한다(비밀 — `SecretStore` 가 담당).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PortableSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "baseUrl")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "permissionMode")]
+    pub permission_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "outputLanguage")]
+    pub output_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "maxIterations")]
+    pub max_iterations: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "maxTokens")]
+    pub max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "maxContextFiles")]
+    pub max_context_files: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stub_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "topP")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "topK")]
+    pub top_k: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "reasoningEffort")]
+    pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub think: Option<String>,
+}
+
+impl PortableSettings {
+    /// `Settings` 에서 내보내기 — `apiKey` 제외.
+    pub fn from_settings(s: &Settings) -> Self {
+        PortableSettings {
+            engine: Some(s.engine.as_str().to_string()),
+            base_url: Some(s.base_url.clone()),
+            model: if s.model.is_empty() { None } else { Some(s.model.clone()) },
+            permission_mode: Some(s.permission_mode.as_str().to_string()),
+            mode: Some(s.mode.as_str().to_string()),
+            output_language: Some(s.output_language.as_str().to_string()),
+            max_iterations: Some(s.max_iterations),
+            temperature: Some(s.temperature),
+            max_tokens: Some(s.max_tokens),
+            max_context_files: Some(s.max_context_files),
+            stub_mode: if s.stub_mode.is_empty() { None } else { Some(s.stub_mode.clone()) },
+            top_p: s.top_p,
+            top_k: s.top_k,
+            reasoning_effort: s.reasoning_effort.clone(),
+            think: if s.think.is_empty() { None } else { Some(s.think.clone()) },
+        }
+    }
+
+    /// 내보내기 JSON.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// 가져오기 — JSON → `Settings` 에 적용(`apiKey` 는 안 됨).
+    pub fn apply_to(&self, s: &mut Settings) {
+        if let Some(v) = &self.engine {
+            if let Ok(e) = v.parse::<EngineId>() {
+                s.engine = e;
+            }
+        }
+        if let Some(v) = &self.base_url {
+            s.base_url = v.clone();
+        }
+        if let Some(v) = &self.model {
+            s.model = v.clone();
+        }
+        if let Some(v) = &self.permission_mode {
+            if let Ok(p) = v.parse::<PermissionMode>() {
+                s.permission_mode = p;
+            }
+        }
+        if let Some(v) = &self.mode {
+            if let Ok(m) = v.parse::<RunMode>() {
+                s.mode = m;
+            }
+        }
+        if let Some(v) = &self.output_language {
+            if let Ok(l) = v.parse::<Language>() {
+                s.output_language = l;
+            }
+        }
+        if let Some(v) = self.max_iterations {
+            s.max_iterations = v;
+        }
+        if let Some(v) = self.temperature {
+            s.temperature = v;
+        }
+        if let Some(v) = self.max_tokens {
+            s.max_tokens = v;
+        }
+        if let Some(v) = self.max_context_files {
+            s.max_context_files = v;
+        }
+        if let Some(v) = self.top_p {
+            s.top_p = Some(v);
+        }
+        if let Some(v) = self.top_k {
+            s.top_k = Some(v);
+        }
+        if let Some(v) = &self.reasoning_effort {
+            s.reasoning_effort = Some(v.clone());
+        }
+        if let Some(v) = &self.think {
+            s.think = v.clone();
+        }
+        if let Some(v) = &self.stub_mode {
+            s.stub_mode = v.clone();
+        }
+    }
+
+    /// 파일로 내보내기.
+    pub fn export(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(self)?)
+    }
+
+    /// 파일에서 가져오기.
+    pub fn import(path: &std::path::Path) -> std::io::Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_roundtrip() {
+        for s in ["", "a", "ab", "abc", "hello world", "sk-abc123.한국어"] {
+            let enc = base64_encode(s);
+            assert_eq!(base64_decode(&enc).as_deref(), Some(s));
+        }
+    }
+
+    #[test]
+    fn base64_decode_rejects_bad_char() {
+        assert_eq!(base64_decode("abc!"), None);
+    }
+
+    #[test]
+    fn secret_store_set_get() {
+        let mut s = SecretStore::new();
+        s.set(SECRET_API_KEY, "sk-test-123");
+        assert_eq!(s.api_key().as_deref(), Some("sk-test-123"));
+        // 저장된 값은 base64(평문 아님).
+        assert_ne!(s.secrets.get(SECRET_API_KEY).unwrap(), "sk-test-123");
+    }
+
+    #[test]
+    fn secret_store_save_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("connect-secret-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut s = SecretStore::new();
+        s.set(SECRET_API_KEY, "sk-persist");
+        s.save(&dir).unwrap();
+        let s2 = SecretStore::load(&dir);
+        assert_eq!(s2.api_key().as_deref(), Some("sk-persist"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_store_empty_when_absent() {
+        let dir = std::env::temp_dir().join(format!("connect-secret-none-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let s = SecretStore::load(&dir);
+        assert_eq!(s.api_key(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_settings_excludes_api_key() {
+        let mut s = Settings::default();
+        s.api_key = Some("sk-secret-123".into());
+        s.model = "my-model".into();
+        let p = PortableSettings::from_settings(&s);
+        let j = p.to_json();
+        // apiKey 는 JSON 에 안 됨.
+        assert!(j.get("apiKey").is_none());
+        assert_eq!(j["model"], "my-model");
+        assert_eq!(j["engine"], "openai-compat");
+    }
+
+    #[test]
+    fn portable_settings_roundtrip() {
+        let mut s = Settings::default();
+        s.model = "model-a".into();
+        s.max_iterations = 50;
+        s.temperature = 0.3;
+        let p = PortableSettings::from_settings(&s);
+        // 다른 설정에 적용.
+        let mut s2 = Settings::default();
+        p.apply_to(&mut s2);
+        assert_eq!(s2.model, "model-a");
+        assert_eq!(s2.max_iterations, 50);
+        assert!((s2.temperature - 0.3).abs() < 1e-9);
+        // apiKey 는 이관 안 됨.
+        assert_eq!(s2.api_key, None);
+    }
+
+    #[test]
+    fn dotted_keys_load_as_nested() {
+        // help 가 광고하는 경로: "settings file: VS Code settings.json, dotted keys, or nested JSON".
+        // VS Code settings.json 스타일 — 접두사 + 점 표기 평면 키.
+        let dir = std::env::temp_dir().join(format!("connect-dotted-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{ "connectCode.maxIterations": 30, "connectCode.temperature": 0.3 }"#,
+        )
+        .expect("write");
+        let s = Settings::load(&Some(path)).expect("점 표기 키는 읽혀야 한다");
+        assert_eq!(s.max_iterations, 30, "점 표기 키가 기본값으로 조용히 넘어갔다");
+        assert!((s.temperature - 0.3).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_errors_name_the_file_and_reason() {
+        // 수용 기준: 설정 로딩 실패 시 명확한 오류 메시지 — 파일 경로와 이유를 함께 담는다
+        // (원본 sessions export 의 "사람의 말 + 진단" 규약과 같은 자리).
+        let dir = std::env::temp_dir().join(format!("connect-cfgerr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("broken.json");
+        std::fs::write(&path, "{ not json").expect("write");
+        let err = Settings::load(&Some(path.clone())).unwrap_err().to_string();
+        assert!(err.contains(&path.display().to_string()), "경로가 없다: {err}");
+        assert!(!err.trim().is_empty(), "메시지가 비어 있다");
+        // 키 타입이 어긋난 경우 (스키마는 타입을 본다) 도 같은 자르명한 파일명을 넣는다.
+        std::fs::write(&path, r#"{ "maxIterations": "many" }"#).expect("write");
+        let err2 = Settings::load(&Some(path)).unwrap_err().to_string();
+        assert!(err2.contains("broken.json"), "경로가 없다: {err2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_settings_export_import() {
+        let dir = std::env::temp_dir().join(format!("connect-portable-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("export.json");
+        let mut s = Settings::default();
+        s.model = "model-b".into();
+        let p = PortableSettings::from_settings(&s);
+        p.export(&path).unwrap();
+        let p2 = PortableSettings::import(&path).unwrap();
+        assert_eq!(p2.model.as_deref(), Some("model-b"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_installed_creates_then_skips() {
+        let dir = std::env::temp_dir().join(format!("connect-install-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        // 없음 — 생성(true).
+        assert!(Settings::ensure_installed(&path));
+        assert!(path.is_file());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let j: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(j["engine"], "openai-compat");
+        assert!(j.get("apiKey").is_none());
+        // 이미 있음 — 덮어쓰지 않음(false).
+        assert!(!Settings::ensure_installed(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flag_beats_file_beats_default_on_the_real_path() {
+        // 문서 예제 (plan/정리.md §2 — "우선순위 플래그>파일>env>기본").
+        // 실행 경로 그대로 탄다: Settings::load(파일) → apply_cli(플래그) — agent.rs run_command.
+        // env 레이어는 프로세스 전역이라 경쟁한다 — env 매핑이 없는 키(outputLanguage) 로 잡는다.
+        let dir = std::env::temp_dir().join(format!("connect-ladder-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{ "outputLanguage": "en" }"#).expect("write");
+
+        // 파일 > 기본
+        let s = Settings::load(&Some(path.clone())).expect("파일 값이 읽혀야 한다");
+        assert_eq!(
+            s.output_language, Language::En,
+            "설정 파일 값이 기본값(Auto)으로 조용히 넘어갔다"
+        );
+
+        // 플래그 > 파일
+        let args = crate::args::CliArgs::parse(&[
+            "run".to_string(),
+            "--output-language".to_string(),
+            "ko".to_string(),
+        ])
+        .expect("플래그는 파싱돼야 한다");
+        let mut s = Settings::load(&Some(path)).expect("load");
+        s.apply_cli(&args);
+        assert_eq!(
+            s.output_language, Language::Ko,
+            "플래그(--output-language ko)가 파일 값(en)을 이기지 못했다"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vscode_full_settings_export_loads_all_sections_and_mcp() {
+        let dir = std::env::temp_dir().join(format!("connect-vsc-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("connect-code-settings.json");
+        let export = serde_json::json!({
+            "type": "connect-code-settings",
+            "version": "1.7.2",
+            "settings": {
+                "mode": "auto",
+                "language": "ko",
+                "outputLanguage": "ko",
+                "requestTimeout": 900,
+                "maxContextFiles": 256,
+                "profiles": [
+                    {
+                        "id": "default-openai-compatible",
+                        "label": "OpenAI-compatible",
+                        "engine": "openai-compat",
+                        "baseUrl": "http://127.0.0.1:8000/v1",
+                        "model": "qwen_3.8"
+                    }
+                ],
+                "activeProfileId": "default-openai-compatible",
+                "generation.temperature": 0.65,
+                "generation.topK": 20,
+                "generation.maxOutputTokens": 65536,
+                "runtime.maxIterations": 999,
+                "contextWindow.maxTokens": 300000,
+                "outputVisibility.hideNonEssentialTasks": true,
+                "integrations.mcp.enabled": true,
+                "integrations.mcp.defaultRequestTimeoutMs": 150000,
+                "integrations.mcp.servers": [
+                    {
+                        "id": "playwright",
+                        "label": "Playwright",
+                        "transport": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "@playwright/mcp@latest"],
+                        "enabled": true,
+                        "requestTimeoutMs": 30000
+                    }
+                ],
+                "secondBrain.enabled": true,
+                "secondBrain.path": "d:\\Obsidian\\Vault",
+                "skills.paths": ["d:\\skills\\a"]
+            }
+        });
+        std::fs::write(&path, export.to_string()).unwrap();
+
+        let s = Settings::load(&Some(path)).unwrap();
+        assert_eq!(s.mode, RunMode::Auto);
+        assert_eq!(s.language, Language::Ko);
+        assert_eq!(s.output_language, Language::Ko);
+        assert_eq!(s.request_timeout_ms, 900_000);
+        assert_eq!(s.max_context_files, 256);
+        assert_eq!(s.model, "qwen_3.8");
+        assert_eq!(s.base_url, "http://127.0.0.1:8000/v1");
+        assert!((s.temperature - 0.65).abs() < 1e-6);
+        assert_eq!(s.top_k, Some(20));
+        assert_eq!(s.max_tokens, 65536);
+        assert_eq!(s.max_iterations, 999);
+        assert_eq!(s.raw_u64("contextWindow.maxTokens", 0), 300_000);
+        assert!(s.raw_bool("outputVisibility.hideNonEssentialTasks", false));
+        assert_eq!(s.raw_str("secondBrain.path"), Some("d:\\Obsidian\\Vault"));
+
+        // McpManager 가 `id` 필드 기반 VS Code MCP 서버를 정상 파싱해야 한다.
+        let mgr = crate::mcp::McpManager::from_settings(&s.raw);
+        assert_eq!(mgr.configs().len(), 1);
+        assert_eq!(mgr.configs()[0].name, "playwright");
+        assert_eq!(mgr.configs()[0].request_timeout_ms, Some(30_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_store_api_key_is_loaded_automatically_when_config_api_key_is_empty() {
+        let dir = std::env::temp_dir().join(format!("connect-sec-load-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // 작업공간 `.connect-code/secrets.json` 에 base64 로 API 키를 저장.
+        let mut store = SecretStore::load(&ws);
+        store.set(SECRET_API_KEY, "sk-test-secret-from-workspace");
+        store.save(&ws).unwrap();
+
+        // 설정 파일에는 `"apiKey": ""` (빈 문자열)과 `"workspace"` 경로만 있음 (데스크톱 저장 형식).
+        let cfg_path = dir.join("config.json");
+        let cfg_json = serde_json::json!({
+            "engine": "openai-compat",
+            "baseUrl": "http://127.0.0.1:8000/v1",
+            "model": "",
+            "apiKey": "",
+            "workspace": ws.to_string_lossy(),
+        });
+        std::fs::write(&cfg_path, cfg_json.to_string()).unwrap();
+
+        // 1) Settings::load 만으로도 `"workspace"` 의 SecretStore 에서 키를 자동으로 읽어와야 한다.
+        let s1 = Settings::load(&Some(cfg_path.clone())).unwrap();
+        assert_eq!(s1.api_key.as_deref(), Some("sk-test-secret-from-workspace"));
+
+        // 2) config.json 에 `"workspace"` 가 없더라도 `--cwd` 가 주어지면 apply_cli 에서 SecretStore 키를 읽어야 한다.
+        let cfg2_path = dir.join("config2.json");
+        std::fs::write(&cfg2_path, r#"{"apiKey": ""}"#).unwrap();
+        let mut s2 = Settings::load(&Some(cfg2_path.clone())).unwrap();
+        let args = crate::args::CliArgs::parse(&[
+            "models".to_string(),
+            "--config".to_string(),
+            cfg2_path.to_string_lossy().into_owned(),
+            "--cwd".to_string(),
+            ws.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        s2.apply_cli(&args);
+        assert_eq!(s2.api_key.as_deref(), Some("sk-test-secret-from-workspace"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_scoped_secret_store_api_keys_isolate_profiles_and_fallback() {
+        let dir = std::env::temp_dir().join(format!("connect-prof-sec-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mut store = SecretStore::load(&ws);
+        store.set(SECRET_API_KEY, "sk-shared-fallback");
+        store.set_profile_api_key("prof-a", "sk-only-for-a");
+        store.set_profile_api_key("prof-b", "sk-only-for-b");
+        store.save(&ws).unwrap();
+
+        let reloaded = SecretStore::load(&ws);
+        assert_eq!(reloaded.api_key_for_profile(Some("prof-a")).as_deref(), Some("sk-only-for-a"));
+        assert_eq!(reloaded.api_key_for_profile(Some("prof-b")).as_deref(), Some("sk-only-for-b"));
+        assert_eq!(reloaded.api_key_for_profile(Some("prof-c")).as_deref(), Some("sk-shared-fallback"));
+        assert!(reloaded.has_dedicated_profile_key("prof-a"));
+        assert!(!reloaded.has_dedicated_profile_key("prof-c"));
+
+        // Settings::load 가 activeProfile 에 맞는 전용 키를 우선 선택하는지 확인.
+        let cfg_path = dir.join("config.json");
+        let cfg = serde_json::json!({
+            "activeProfile": "prof-b",
+            "workspace": ws.to_string_lossy(),
+            "apiKey": "",
+            "profiles": {
+                "prof-a": { "engine": "openai-compat", "baseUrl": "http://127.0.0.1:8001/v1", "model": "m-a" },
+                "prof-b": { "engine": "openai-compat", "baseUrl": "http://127.0.0.1:8002/v1", "model": "m-b" }
+            }
+        });
+        std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+        let loaded = Settings::load(&Some(cfg_path)).unwrap();
+        assert_eq!(loaded.api_key.as_deref(), Some("sk-only-for-b"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_store_dpapi_roundtrip_and_legacy_base64_migration() {
+        let dir = std::env::temp_dir().join(format!("connect-dpapi-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".connect-code")).unwrap();
+        let path = dir.join(".connect-code").join("secrets.json");
+
+        // 레거시 순수 base64 파일을 먼저 작성.
+        let legacy = serde_json::json!({
+            "apiKey": base64_encode("sk-legacy-b64-value")
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+
+        // 로드시 레거시 base64 를 정상 복호화해야 한다.
+        let mut store = SecretStore::load(&dir);
+        assert_eq!(store.api_key().as_deref(), Some("sk-legacy-b64-value"));
+
+        // upgrade_legacy_entries 후 Windows 에서는 dpapi: 접두사로 암호화되어 저장된다.
+        let upgraded = store.upgrade_legacy_entries();
+        store.save(&dir).unwrap();
+        #[cfg(target_os = "windows")]
+        {
+            assert!(upgraded, "Windows DPAPI 마이그레이션이 수행되어야 한다");
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(raw.contains("dpapi:"), "저장된 비밀값에 dpapi: 접두사가 있어야 한다");
+            assert!(!raw.contains("sk-legacy-b64-value"), "평문이 노출되면 안 된다");
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = upgraded;
+
+        // 재로딩 후에도 원문이 복원되어야 한다.
+        let store2 = SecretStore::load(&dir);
+        assert_eq!(store2.api_key().as_deref(), Some("sk-legacy-b64-value"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

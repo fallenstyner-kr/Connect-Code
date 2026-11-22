@@ -1,0 +1,10 @@
+{
+  "stale": [
+    "GUI_Replace/05-gui-plan-code-implementation-gap-analysis.md → DesktopAgentRuntime.ts:2230",
+    "GUI_Replace/05-gui-plan-code-implementation-gap-analysis.md → DesktopAgentRuntime.ts:2311",
+    "GUI_Replace/14-runtime-stability-audit-2026-08-02.md → DesktopAgentRuntime.ts:2630",
+    "GUI_Replace/15-cowork-pptx-failure-analysis-2026-08-02.md → DesktopAgentRuntime.ts:2308",
+    "GUI_Replace/18-runtime-stability-audit-2026-08-03.md → DesktopAgentRuntime.ts:2359",
+    "GUI_Replace/18-runtime-stability-audit-2026-08-03.md → DesktopAgentRuntime.ts:2888"
+  ]
+}

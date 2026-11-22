@@ -1,0 +1,232 @@
+# Code Map — RUST
+# RUST Code Map — CONNECT Code 재구현
+
+## 구조
+
+```
+RUST/
+├── engine/          # connect-engine (주요 CLI 엔진)
+├── harness/         # connect-harness (WebView2 검증 하네스)
+├── desktop/         # connect-desktop (tao/wry 데스크톱 앱)
+├── webview/         # 웹뷰 UI (index.html + assets)
+├── tests/           # 통합 테스트
+├── tools/difftool/  # A-1 차분 도구 — 시나리오(입력)+기대출력 앵커는 scenarios/*.json
+├── tools/vsixpack/  # D-5 패키징 도구 — 스테이징 트리 → .vsix (zip + manifest 2종) + 원본 비교 시험
+├── wrapper/vs2022/  # B-2 Rust 래퍼 exe (+ out/cli.js 673 B JS 폴백)
+├── wrapper/vscode/  # Phase C — 원본 TS 확장 사본 (수정 허용 2곳: createRuntimeEnvironment 분기 + RustRuntimeProxy.ts)
+└── Cargo.toml       # 워크스페이스 정의 (members 6)
+```
+
+## 모듈별 책임
+
+### engine/src/ — connect-engine
+
+| 파일 | 책임 |
+|------|------|
+| `main.rs` | CLI 진입점, args 파싱, 실행 모드 분기 — help/version 처리, 파싱 실패 exit 2 · 커맨드 10종 arm (원본과 같게 — `ui-i18n` 배선, `ui-session delete|pin` 포함) · 미지원 커맨드는 stderr+help+exit 1 (원본 `main.ts:504`) |
+| `args.rs` | CLI 인자 파싱 — 원본 규약(모르는 플래그·잘못된 값은 거부 → exit 2), help/version/strict/**`--daemon`/`--keep-alive`(상주 데몬 모드)** 플래그 |
+| `agent.rs` | 에이전트 루프, 도구 호출, 권한 요청, **`SmartRouter` 설정 기반 모델 라우팅**, `ContextInjectionHook`(glob/grep 포함), **실시간 TTFT·`tok/s` 계측 + `RunHistory` 기록**, **`--daemon` 상주 루프**(control.inbox 대기·핫 리로드·shutdown 종료) — 권한 분류는 실행기 레지스트리 조회(`ToolExecutor::registry()`) |
+| `tools.rs` | 도구 레지스트리 (MCP·플러그인 동적 등록은 여기에만 오른다 → `registry()` accessor), 51종 도구 핸들러 — `decode_file_bytes`(UTF-16LE/BE·UTF-8 BOM 디코딩), 셸 출력 디코딩(`powershell_script`: Windows PowerShell UTF-8 출력 머리말 · `decode_console_bytes`: UTF-8 아니면 OEM 코드페이지 대체 · `read_console_lines`: 디코딩 실패 줄에서 멈추지 않는 줄 읽기 — `run_bash_streamed` 와 데스크톱 터미널이 공유), `apply_agent_merge`(p4), `skill_lookup`(p2), `skill_mcp_list/start/stop`(p5) |
+| `provider.rs` | LLM 프로바이더, OpenAI/Anthropic 어댑터 (`GET /models` 인증 헤더·다중 응답 형식 파싱, `set_model`, **멀티모달 Vision API `expand_vision_messages`** — `p12_auth::should_send_images` 기반 OpenAI `image_url`/Anthropic base64 `image` 블록 변환) |
+| `config.rs` | 설정 로드/검증 (`SecretStore` `.connect-code/secrets.json` **프로필별 독립 API 키 `apiKey:<profile>` + 공용 폴백**, **Windows DPAPI 암호화(`dpapi:`) 및 레거시 Base64 자동 마이그레이션**, `--cwd`·`workspace`·`config_dir`·`current_dir` 다단계 탐색) |
+| `webview.rs` | 웹뷰 렌더러, 이벤트 → 메시지 번역 (`usage` 에 `ttftMs`/`elapsedMs`/`tokensPerSec`/`model` 전파) — tty 모드에서 답 stdout / 진행 stderr 분리 |
+| `control.rs` | 조종 파일 처리, inbox 폴링 |
+| `i18n.rs` | 국제화 (ko-KR, en-US) — 정규식 키 1종 (`Unknown command: …`) 분기로 보유 (원본 runtimeMessages.ts:565) |
+| `mcp.rs` | MCP 프로토콜, stdio/HTTP 전송 |
+| `compact.rs` | 컨텍스트 압축, 토큰 보정, **`preflight_gate` = 송신 전 컨텍스트 게이트 단일 진입점** (p9 판정 + p11 창 학습 + p17 아는 창 + p18 안전 경계 + 품질 게이트) |
+| `journal.rs` | 이벤트 저널, 세션 리듀서 |
+| `gate.rs` | 도구 출력 게이트, 원본 보관 |
+| `hooks.rs` | 훅 시스템 (RulesInjector, MemoryContext 등) |
+| `p6_stores.rs` | Notepad, ProjectMemory, ContentBlobStore |
+| `p8_context.rs` | 컨텍스트 관리, sha256 |
+| `p10_tools.rs` | ToolCallNormalizer, NativeToolProvider, SafeFetch |
+| `p11_runtime.rs` | ContextWindowRegistry(창 학습 · `agent.rs` 배선), ProviderRequestCoordinator, SkillLoader |
+| `p12_auth.rs` | visionInput, OAuth, PluginLoader, telemetry span |
+| `p13_merge.rs` | apply_agent_merge, git 프로세스 실행 |
+| `p14_kb.rs` | OpenKbCompiler, LLM 컴파일 파이프라인 |
+| `p15_mcp_skill.rs` | skill_mcp_*, MCP 프로세스 시작 |
+| `grpc_server.rs` | gRPC headless 서버 — 원본 규칙 상태 4종(disabled→missing_dependency→stopped/running) + 의존성 주입 시임; 이 빌드만 stopped→start 시 TCP 바인딩 후 요청을 control inbox 로 전달 |
+| `integrations.rs` | Calendar, Telegram, Firecrawl — 상태 도구 5종 배선됨 (p20 디스패치 + tools.rs), secrets 는 파일 저장소, 실제 나감은 SafeFetch 경로 |
+| `optional_feature_status.rs` | 원본 `OptionalFeatureStatus.ts` 조합 모듈 — 12줄 순서 그대로 + `DOCTOR_LINES_ALREADY_PRINTED` 5종 필터 (실행 배선: doctor.rs) |
+| `web_search.rs` | DuckDuckGo 웹 검색 |
+| `plugin.rs` | 플러그인 매니페스트 파싱 + Loader/Sandbox/Tools (p6) — 실행 배선: agent.rs → `ToolExecutor::register_plugin_tools` |
+| `memory.rs` | ProjectMemory |
+| `slash.rs` | 슬래시 명령 레지스트리 |
+| `env_vars.rs` | CONNECT_ 환경 변수 파싱 — `Settings::load` 의 env 경로 (파일·시크릿 우선, env 폴백) |
+| `vscode_secret_store.rs` | VS Code secret 연동 |
+| `workspace_guard.rs` | workspaceGuardedConfiguration — `check_permission` 에서 작업공간 밖 경로의 trust 지름길 차단 |
+| `contract.rs` | **계약 표 단일 모듈** (D-1) — 플래그 18 · env 2 · RuntimeEvent 29 · 웹뷰↔호스트 19/19 · VS2022 전용 9 + 옛 화면 7. 이름만 담고 생성 함수는 `webview_protocol.rs` 에 둔다. `lib.rs` 에서 재export, 대조 시험 `tests/contract_surface.rs` |
+| `storage.rs` | **스토리지/IO 어댑터 계층** (07-PhaseA §6 "storage 포트") — 루트 단일 지점(`root`/`path`, 그 전엔 17개 인라인) + 형식별 어댑터 3종: `JsonFile`·`JsonLines`·`BlobDir`, 공통 포트 `StorageAdapter`(read/write/delete). plan·goal·undo·trust·p6_stores·session 경로가 여기에서 나온다 |
+| `model.rs` | **공용 타입 파일** (06-계약표 §5 데이터 명세) — 세션 파일 형식 타입 4종(`SessionStore`·`SessionConversation`·`SessionMessage`·`SessionEcho`, 키는 전부 코드 실측) + 나머지 엔티티(plan/goal/undo/trust/p16/args/config) **재수출**. 선언만 담고 session.rs 는 기존 `Value` 경로 그대로 쓴다. `lib.rs` 에서 재export, 시험 `model::tests` 2건 |
+
+### harness/src/ — connect-harness
+
+| 파일 | 책임 |
+|------|------|
+| `main.rs` | WebView2 하네스, 6개 시나리오 · 46개 검사 (question-config 없이 40개). 화면은 데스크톱과 같은 `connect_engine::webview::page_html()` 을 싣는다 (엔진 라이브러리 의존) |
+
+### desktop/src/ — connect-desktop
+
+| 파일 | 책임 |
+|------|------|
+| `main.rs` | 데스크톱 앱 진입점(`windows_subsystem = "windows"`) — 원본 웹뷰 IPC 전종 디스패치(VS Code 전체 설정 7탭 저장·내보내기/가져오기·`outputVisibility` 실전파, **프로필별 `SecretStore` DPAPI 저장·동기화·마이그레이션**, `fetch_models`/`resolve_and_sync_model`/`test_profile_connection`, **상주 엔진 데몬(`--daemon --interactive-control`) 생명주기 관리(`engine_busy`/`shutdown_warm_engine`/`latest_prompt` 턴별 `regenerationId` 매핑, `stop_epoch` 중지 세대 — 중지된 엔진의 남은 출력 폐기)**, **1.5초 주기 작업 폴더 파일 감시 스레드 + 외부 변경 알림**, 창 크기 복원/저장, 좌측 작업 폴더/Git 상태 포함 파일 트리·미리보기·편집 저장, 세션 삭제/고정/검색(`renameSupported: true` 유지), Diff/Undo/Redo, 터미널·신뢰 규칙, 프롬프트 라이브러리, MCP 대시보드, Second Brain 브라우저, 활동 이력, 멀티모달 이미지 붙여넣기 `imagePasteEnabled: true`) |
+| `workspace_ops.rs` | 작업 폴더 경계 검증 기반 파일/폴더 CRUD(`create`/`rename`/`delete`), OS 탐색기 열기(`explorer /select`), Git 브랜치·파일별 변경 상태(`M`/`A`/`D`/`?`), 작업 폴더 전체 텍스트/정규식 검색(`search_in_workspace`), 내장 실행 터미널(`run_terminal_command` — 기다리는 동안 stdout/stderr 를 스레드로 비우고, 엔진 `tools::powershell_script`/`decode_console_bytes` 로 한글 출력 보존), 변경 감시용 파일 스냅샷(`workspace_file_snapshot`), Windows 자식 프로세스 콘솔 숨김 헬퍼(`hide_console_window`, `CREATE_NO_WINDOW`) |
+| `diff_undo.rs` | UI 상태(`desktopUi`: 테마·창 크기·사이드바·모달리스 좌표) 영속화, LCS 라인 단위 통합 Diff 계산(`compute_line_diff`), `UndoManager` 기반 체크포인트 조회·Undo/Redo 실행, `TrustStore`(`trust.json`) 조회/개별 제거/초기화, 프롬프트 라이브러리 CRUD |
+| `mcp_brain.rs` | MCP 서버 설정 CRUD 및 `McpManager::connect` 실연결·도구 조회 테스트, Second Brain 볼트 Markdown+Vault 개념 노트 탐색/검색/읽기/편집/생성, `LOG/run-history.jsonl` 실행 이력·성능(`tok/s`) 집계, Win32 `FlashWindowEx` 백그라운드 작업표시줄 알림 |
+| `overlay.js` | Desktop 기본 덧씌움 — 버튼·드롭다운 크기 보정, 배경 명도 기반 사고 모드 고대비 동기화(`syncThemeContrastColors`), 좌측 작업 폴더 & 파일 탐색기 사이드바(Git 배지·드래그&드롭), 설정/가져오기/프로필(키 저장 배지·연결 검사)/스킬 모달 및 `window.__connectDesktopInternal` 공유 브리지 |
+| `overlay_enhancements.js` | Desktop 고도화 UI 모듈 — `/` 슬래시·`@` 파일 플로팅 자동완성, 세션 모달 검색·고정·삭제 확장, 툴바 실시간 연결 상태 칩·테마 전환(`dark`/`light`/`system`)·Undo/Redo/Diff·터미널·MCP·활동 이력·신뢰 규칙·커맨드 팔레트(`Ctrl+K`/`Ctrl+P`), 탐색기 CRUD·내용 검색 탭, **다중 탭 모달리스 코드 편집기**(줄 번호·커서 좌표·구문 강조·`Ctrl+F` 찾기/바꾸기·최소/최대화·외부 변경 배너), 시각적 Diff 뷰어, 하단 내장 터미널 드로어(실패 시 AI 오류 수정 요청), 프롬프트 라이브러리 칩 바, MCP 대시보드, Second Brain 분할 노트 브라우저, 실시간 `⚡ tok/s · TTFT` 배지 및 활동 이력 대시보드, `window.__onMessage` 감싸기(중지 버튼 뒤 다음 `streamStart` 까지 늦게 온 실행 메시지 폐기) |
+
+### tools/vsixpack/ — connect-vsixpack (D-5)
+
+| 파일 | 책임 |
+|------|------|
+| `src/lib.rs` | 스테이징 → `.vsix` 조립 (zip·deflate — 엔진이 이미 쓰는 dep 재사용, 신규 0) · `[Content_Types].xml`+`extension.vsixmanifest` 루트 2종 · 원본 VSIX 항목 목록·manifest 비교 (바이트 비교 아님 — 계획 §2 리스크 명시) |
+| `src/main.rs` | CLI 얇은 진입점 (`--stage/--out`, `compare --mine/--against`) — 05 §3 시그니처 정본. `cli(argv)` 는 **param 을 쓴다** (2026-11-19 wiring-04-05: env::args() 재읽기 결함 정정 — 호출 지점이 시그니처를 따르게) |
+| **call site (stage4 → stage5)** | `RUST/wrapper/vscode/scripts/build-vsix.mjs` L170-171 — `CONNECT_CODE_RUST_VSIXPACK` 켜지면 `connect-vsixpack --stage . --out <vsix>`, 없으면 vsce 폴백 (계획 04 §2). 시름 시험: `tests/seam.rs` (2/0 실측) |
+| `tests/pack.rs` | D-5 시험: 만든 `.vsix` ↔ 원본 VSIX 항목 목록·manifest — 허용 차이 명시 (C-10 허용 2곳의 번들 산출물 · 대/소문자 드리프트 · 사본-최신 드리프트 · vsce Tags 파생 1건) |
+| `tests/seam.rs` | **wiring-03-04 시름 시험** — stage 3 문서 엔트리포인트(`scripts/build-vsix.mjs`) 가 스위치 켜진 상태에서 stage 4 도구를 실제로 부르는가 (실측 통과 · 무거워 `#[ignore]`). 폴백(vsce) 은 텍스트 고정 |
+
+### wrapper/vscode/ — Phase C TS 셸 (원본 사본)
+
+원본 `src/` 사본 — **수정 허용** (source-revision.md 정본): ① `src/engine/runtime/createRuntimeEnvironment.ts` 분기 (`CONNECT_CODE_RUST_ENGINE`) ② 새 파일 `src/engine/runtime/RustRuntimeProxy.ts` ③ 그 시험 `test/rust-runtime-proxy.test.ts` ④ `scripts/build-vsix.mjs` 분기 (`CONNECT_CODE_RUST_VSIXPACK` → stage 4 도구 `connect-vsixpack`, 없으면 vsce 폴백 — wiring-03-04). 그 밖의 파일은 기준선 커밋과 바이트 동일 (C-10 드리프트 시험: `tools/difftool/tests/drift.rs`). 시험: `test/` (node --test, 프로젝트 로컬 devDep).
+
+### wrapper/vs2022/ — connect-rust-wrapper
+
+| 파일 | 책임 |
+|------|------|
+| `src/main.rs` | **래퍼 exe (B-2)** — 05-Rust-구현상세 §2.2 의 7단계 그대로: 인자 패스스루 · 엔진 경로(env → `../bin/connect-engine.exe`) · stdout/stderr **자기 throughput**(§2.4 권장안 A 의 래퍼 측 절반) · 종료코드 전달 · spawn 실패 시 stderr+exit 1. 의존성 0 (std 만). 기존 JS 래퍼 `out/cli.js` 673 B 는 폴백으로 유지 |
+| `ConnectCode.Vs2022/` · `ConnectCode.Vs2022.Tests/` · `ConnectCode.Vs2022.Harness/` | **VS2022 C# 셸 사본 + B-3 배선** — `EngineLocator.cs` 가 `connect-rust-wrapper.exe` 를 최우선 탐색하고, `CliProcess.cs` · `AttachmentBuilder.cs` 가 `.exe` 래퍼일 때 `NodeLocator` 없이 직접 실행 (`out/cli.js` 폴백 유지) |
+| `tests/wrapper.rs` | 05 §6 시험 표 2건 (`wrapper doctor` == `connect-engine doctor` 필드 단위 · 강제종료 후 2초 내 엔진 소멸은 엔진 측 `engine/tests/orphan_exit.rs`) + 패스스루/경로 규칙 |
+
+### webview/
+
+| 파일 | 책임 |
+|------|------|
+| `index.html` | **원본** 화면 뼈대 (자리 표시 `__NONCE__` · `__CSP_SOURCE__` · `__STYLE_URI__` · `__*_URI__`) |
+| `main.js` · `main.css` · `formatter.js` · `messaging.js` | **원본 자산 — 실행 경로에 배선됨.** `engine/src/webview.rs::page_html()` 이 한 장으로 인라인한다(`asset_base` 가 있으면 URI 참조) |
+| `i18n/en.json` · `i18n/ko.json` | 화면 문구 묶음 — 원본 `src/i18n/{en,ko}.ts` 를 옮긴 사본. 인라인 페이지가 함께 싣고 `i18n:get` 에 스스로 답한다 |
+
+화면 ↔ 호스트 이음매는 `page_html()` 이 싣는 심 하나다: `acquireVsCodeApi`(화면 → 호스트, wry `window.ipc` / WebView2 `chrome.webview`) 와 `window.__onMessage`(호스트 → 화면, `message` 이벤트로 변환).
+
+## 핵심 프로토콜
+
+1. **조종 파일**: `<조종>.inbox/*.json`, 250ms 폴링
+2. **웹뷰 메시지**: stdout JSON Lines
+3. **IPC**: `window.chrome.webview.postMessage`
+4. **권한 모드**: readOnly · workspaceWrite · dangerFullAccess
+
+TypeScript/C# 원본과 Rust 재구현의 파일 대응.
+
+## engine/ — CLI 엔진
+
+| Rust 파일 | 원본 | 내용 |
+|---|---|---|
+| `src/main.rs` | `src/cli/main.ts` | 진입점 — run · doctor · models · sessions · ui-html · ui-init(5줄: init·modelsList·modeState·outputVisibility·optionalUi) · ui-sessions(`renameSupported: true`) · ui-session(new·load·restore·**rename `<id> b64:<title>`**) · ui-attach(`attachedPrompt` + base64 `AttachedFile` 객체 지원) · **ui-i18n** (10종) |
+| `src/args.rs` | `src/cli/CliArgs.ts` | CLI 인자 파싱 — 플래그 우선순위 |
+| `src/config.rs` | `src/config/schema.ts` | 설정 — engine · baseUrl · model · mode · permissionMode · stubMode · **점 표기 키 펼치기**(`expand_dotted_keys`, help 가 광고한 경로 — `"connectCode.maxIterations": 30` 같은 평면 키) · 로딩 실패 메시지는 파일 경로+이유를 함께 낸다 |
+| `src/provider.rs` | `src/providers/` | 프로바이더 — openai-compat · anthropic · stub |
+| `src/agent.rs` | `src/engine/agent/` + `vs2022/.../Engine/` | 에이전트 루프 — 도구 · 권한 · 질문 · 조종 파일 폴링 · AGENTS.md 시스템 주입 · `run_subagent` · **툴 루프 가드**(동일 지문 3회 반복 중단) · **실행 로그 배선** · slash 워크플로(/plan-execute · /goal · /ultrawork) |
+| `src/exec_log.rs` | `src/engine/runtime` `RunExecutionLog`/`LogRedaction` | 실행 로그 — `LOG/` JSONL(run-start/end · tool · event) + 비밀 마스킹(이름 1차 · 형태 2차) |
+| `src/host.rs` | `src/engine/runtime/createRuntimeEnvironment.ts` + `EngineLocator` | 호스트 환경 — 엔진 프로세스 스폰·관제, 조종 파일(prompt/steer/stop/승인/질문) 통신, stderr 수집 |
+| `src/tty.rs` | `src/cli` `StdinArbiter`/`CliPermissionPrompter`/`CliQuestionHandler`/`ttyRenderer` | CLI 터미널 인터랙션 — stdin 줄 중재(권한 y/n · 질문 · 조향), tool-error 접기 |
+| `src/plan_graph.rs` | `src/engine/runtime` `PlanGraph*.ts`/`PlanGraphNodes.ts` | 계획 그래프 — 노드·의존성·사이클 감지·topological 순서·ready 노드 |
+| `src/background.rs` | `src/engine/runtime` `WorkerTaskStore`/`InProcessTeammateTask` | 워커 작업 저장소 — `worker_task`·`worker_task_output`·`worker_task_stop` 도구 3종(pending→running→stopped) |
+| `src/brain.rs` | `src/engine/runtime` `OkfVaultStore`/`VaultIndexRetriever` | Second Brain — 개념 vault(`.connect-code/brain/`) + `secondBrain.retrievalMode`(`vectorless`/`vector`/`hybrid`) 기반 키워드·`BrainVectorStore` 코사인 유사도·`BrainGraph` 하이브리드 검색, `brain_write`·`brain_query`·`brain_read` 도구 3종 |
+| `src/run_history.rs` | `src/engine/runtime` `RunHistoryService` | 실행 이력 — `LOG/run-history.jsonl` + `LOG/last-run.json` (`model`·토큰·`ttftMs`·`elapsedMs`·`tokensPerSec` 포함), 타임라인 + `run_log_lookup` 도구(비밀 마스킹) |
+| `src/stable.rs` | `src/engine/runtime` `StableStringify`/`DuplicateReadShadow` | 안정 직렬화(JSON 키 순서) + 중복 읽기 지문 감지 |
+| `src/plan.rs` | `src/engine/runtime` `PlanOrchestrator`/`PlanStore` | 계획 — phase 저장/실행 + **`decompose` LLM 분해**(실패면 기본 3단계) |
+| `src/goal.rs` | `src/engine/runtime` `GoalRuntime`/`GoalStore` | 목표 — 반복 실행(최대 N회) + 저장소 — 결과에 `ok` 키(agent.rs 결과 카드가 읽는다) |
+| `src/multiedit.rs` | `src/engine/runtime` `MultiEditOrchestrator`/`SubagentRunner` | 멀티-편집 — 병렬 task + `SubagentRunner`(리포트 읽기·수용 판정) + worktree |
+| `src/compact.rs` | `src/engine/runtime` `ContextCompactor`/`BlockCompactor` | 토큰 예산 초과 시 오래된 도구 결과 압축 + 의미 map-reduce(semantic/extractive/truncate) + 블록 압축 |
+| `src/gate.rs` | `src/engine/runtime` `ToolOutputGate`/`ArtifactSink` | 큰 도구 출력 → envelope + 메모리 artifact |
+| `src/journal.rs` | `src/engine/runtime` `EventJournal`/`ResumeSnapshot` | 세션 저널 — 결정·규칙·오류 이벤트 + 재개 스냅샷 |
+| `src/recovery.rs` | `src/engine/runtime` `FailureKind`/`RetryPolicy`/`RecoveryLedger` | transient 에러 재시도 정책 |
+| `src/verify.rs` | `src/engine/runtime` `CompletionVerifier` | 완료 검증 명령 실행 |
+| `src/undo.rs` | `src/engine/runtime` `RunUndoManager`/`RunUndoStore` | 쓰기 도구 before/after 스냅샷 undo |
+| `src/permissions.rs` | `src/engine/permissions/` | 권한 정책 — 3모드 · critical 분류 · sensitive path · non-interactive · AUTO 에서도 묻는 동작(삭제 · 작업공간 밖 쓰기) |
+| `src/trust.rs` | `src/engine/permissions` `TrustStore` | 도구별 승인 신뢰 저장소 |
+| `src/mcp.rs` | `src/engine/mcp` | MCP — stdio/http + bridge 도구(`mcp_<server>_call`) |
+| `src/lsp.rs` | `src/engine/tools/impls/Lsp/` | LSP 도구 7종 |
+| `src/ast_grep.rs` | `src/engine/tools/impls/AstGrep/` | ast-grep 도구 3종 |
+| `src/web_search.rs` | `src/integrations/DuckDuckGoClient.ts` | web_search 도구 |
+| `src/tools.rs` | `src/engine/tools/` | 도구 정의 — 기본 10종 + LSP 7종 + ast-grep 3종 + web_search + **delegate_task**(SubagentRunner 배선) + **office 7종**(xlsx/pptx) |
+| `src/office.rs` | `src/engine/tools/impls/office/` | 오피스 문서 — xlsx/pptx 읽기·쓰기(zip+xml), 7개 도구 |
+| `src/omc.rs` | `src/engine/runtime` `OmcAgentCatalog`/`OmcHookCatalog`/`OmcSkillRegistry`/`CcgAdvisor` | OMC — 29종 에이전트·11종 훅 카탈로그 + 번들 스킬 + CCG(어드바이저 병렬 + 종합). **배선**: slash.rs `/omc-agents`·`/hooks`·`/ccg`·`/skill` → agent.rs run_workflow 분기 (p8) |
+| `src/p6_stores.rs` | `src/engine/memory`/`runtime` `MemoryRecorder`/`NotepadStore`/`NotificationStore`/`WorkflowStore`/`RateLimitWaitStore`/`GeneratedSkillStore` | P6 스토어 — memory.md + 5개 저장소(JSON) |
+| `src/p8_context.rs` | `src/engine/contextStore` `ContextIndexer`/`IndexBatchWriter`/`FolderIndexer`/`CompressionLedger`/`BlockRender`/`StoredContentPrivacy`/`RuleExtractor`/`EventSignals` | P8 contextStore — 신호 키·규칙 추출·비밀 판정·압축 블록·인덱스 |
+| `src/p9_runtime.rs` | `src/engine/runtime` `SemanticVerifier`/`CoverageLedger`/`CompactionAnchor`/`ContextBudgetPlanner`/`PreSendBudgetGate`/`PhaseBoundaryTelemetry`/`ContinuityCapsule`/`RequestMemorySampler`/`SummaryRequestMetrics`/`RunLease` | C4·C5·C6 런타임 — 검증기·커버리지·앵커·예산·송신 게이트·캡슐·리스 |
+| `src/p10_tools.rs` | `src/engine/tools` `ToolCallNormalizer`/`NativeToolProvider` · `hooks/impls` `ContextInjectionHook`/`MemoryContextHook` · `net` `SafeFetch` | C9·C11·C13 — 호출 정규화·프로바이더 해석·컨텍스트 주입·메모리 주입·URL/주소 판정 |
+| `src/p11_runtime.rs` | `src/providers` `ProviderRequestCoordinator` · `src/engine/runtime` `ContextWindowRegistry` · `src/config` `settingsRegistry` · `src/skills` `SkillLoader`/`SkillIndex` | C2·C3·C5·C13 — 레인 조정·창 학습·설정 레지스트리·스킬 파싱/검색 |
+| `src/p12_auth.rs` | `src/providers` `visionInput` · `src/auth` `TokenStore` · `src/engine/plugins` `PluginLoader` · `src/telemetry` `Span` | C3·C13 — 비전 판정·OAuth 토큰·플러그인 로드·스팬 측정. **배선**: agent.rs run/summary 경계 span → OtlpExporter.export (켜져 있을 때만), OAuth 3단계 실동작, doctor 의 oauth_status/otel_status |
+| `src/p13_merge.rs` | `apply_agent_merge` — 병합 계획·안전 게이트 | apply_agent_merge — 브랜치·파일·충돌 감지 + 클린 트리 판정. **배선**: 도구 디스패치 등록 (p4) — 저장소 확인 → ref 검증 → merge → 충돌 시 abort |
+| `src/p14_kb.rs` | `src/engine/runtime` `OpenKbCompiler` | OpenKbCompiler — 엔티티 본문 구성·bullet 파싱·진단 결과. **배선**: brain.rs `brain_write` 저장 시 배치 진입점 (p7) |
+| `src/p15_mcp_skill.rs` | `src/features` `SkillMcpManager` | skill_mcp_* — 스킬 MCP 설정·상태 추적·SSRF 체크. **배선**: 도구 3종 디스패치 등록 (p5), shared_manager |
+| `src/p16_admission.rs` | `src/engine/runtime` `RunAdmissionCoordinator`/`PromptQueue`/`PendingInteractions`/`ControlDirectives` | C11·C12 실행 제어 — 승인 게이트·프롬프트 큐·대기소·조종 응답 파싱 |
+| `src/p17_recovery.rs` | `src/engine/runtime` `KnownWindowBounds`/`RuntimeContinuation`/`RecoveryLedger`/`DriveRecoveryLedger` | C5·C3 복구·창·계속 — 창 조회·무진행 힌트·지문 원장·드라이브 shadow |
+| `src/p18_compact.rs` | `src/engine/runtime` `AutoCompact`/`ParallelAgentCoordinator` | C5·C8 압축·병렬 — tool-pair-safe·retain 경계·과대 tool 절단·task store·충돌 감지·의존성 스케줄러·실패 전파 |
+| `src/p19_undo.rs` | `src/engine/runtime` `RunUndoManager` + `src/engine/contextStore` `TurnRecall` | C4.4·C4.3 실행 되돌리기·턴 회상 — 중단 판정·plan_restore·충돌·예산 기반 회상. **배선**: undo.rs rewind/redo 가 plan_restore 경유 (p9), agent.rs 새 프롬프트 지점 → turn_recall_block |
+| `src/schema.rs` | `src/config` `schema.ts` | C5·D1 설정 스키마·검증기 — 전체 스키마·기본값·camelCase alias·열거/범위 검증 |
+| `src/tool_name.rs` | `src/engine/tools` `ToolName.ts` | C9 toolMapping — ALIASES·to_snake_case·normalize_tool_name·normalize_tool_input·restore_schema_key_casing |
+| `src/context_store.rs` | `src/engine/contextStore/` | 컨텍스트 저장소 — SQLite(rusqlite bundled) + FTS5, context_search · context_restore · context_status |
+| `src/control.rs` | `vs2022/.../Engine/ControlFile.cs` | 조종 파일 쓰기 — prompts · responses · inbox |
+| `src/webview.rs` | `src/cli/webviewRenderer.ts` + `src/ui/host/RuntimeEventForwarder.ts` | 웹뷰 렌더러 — 에이전트 이벤트 → 웹뷰 메시지 번역 |
+| `src/session.rs` | `src/engine/session/` · `runtime/Session.ts` | 세션 파일 — slug · 경로 · **대화 전환**(`active` · 새 대화 · 불러오기 · 목록 · 화면용 글 목록) |
+| `src/i18n.rs` | `src/i18n/` | 다국어 — ko · en |
+| `src/agents.rs` | `src/engine/runtime` `AgentCatalog` | 에이전트 카탈로그 — 9종 + `delegate_task` 유효성 |
+| `src/brain_vec.rs` | `src/engine/runtime` `BrainEmbedder`/`BrainVectorStore`/`BrainGraph` | Second Brain 벡터 — 토큰 빈도 임베딩 + 코사인 + 태그 그래프 |
+| `src/compact_quality.rs` | `src/engine/runtime` `SummaryQualityGate`/`ProtectionSet`/`RangeSelector` | 압축 품질 게이트 + 보호 세트 + 범위 선택 |
+| `src/context_index.rs` | `src/engine/contextStore` `Chunker`/`FtsQueryBuilder` | 컨텍스트 청크 + FTS5 쿼리 빌더 |
+| `src/cowork.rs` | `src/cowork/` | Cowork — 문서·이미지·오피스. 이미지 생성은 원본 `OpenAICompatImageProvider` 규칙 (생성 능력 판정 먼저, b64_json 만 후보, URL-only 거부) — 디스패치 arm 배선 |
+| `src/doctor.rs` | `src/cli/doctor.ts` | 프로바이더 연결 진단 |
+| `src/file_fact.rs` | `src/engine/runtime` `FileFactTracking`/`ResumePlanCheck` | 파일 사실 추적 + 재개 계획 검사 |
+| `src/ledger.rs` | `src/engine/runtime` `MessageLedger`/`Doctor`/`Purge` | 메시지 원장 + 정리 |
+| `src/memory.rs` | `src/engine/runtime` `ProjectMemoryStore`/`SharedMemoryStore`/`WikiStore` | 메모리 저장소 3종(JSON 파일) |
+| `src/plugin.rs` | `src/engine/plugins` `ManifestParser`·`PluginLoader`·`PluginSandbox`·`PluginTools` | 플러그인 매니페스트 파싱·검증 + 로더(경로 목록·충돌 선점) + 샌드박스(stdio 어댑터) + 도구 변환 (p6) |
+| `src/reasoning_echo.rs` | `src/engine/runtime` `ReasoningEcho` | 추론 추출 + `<thinking>` 블록 + `reasoning-echo` 이벤트 |
+| `src/skill.rs` | `src/engine/tools/impls/skillTools` | 스킬 — `SKILL.md` 스캔 + 이름·설명·본문 검색 |
+| `src/slash.rs` | `src/cli` slash 워크플로 | slash 명령 — /plan-execute · /goal · /ultrawork · /omc-agents · /hooks · /ccg · /skill · /undo · /redo · **/rename** · **/storage** · **/addons** (16종) |
+| `src/smart_routing.rs` | `src/providers` `SmartRoutingProvider` | 프롬프트 복잡도→모델 라우팅 |
+| `src/text_tool_call.rs` | `src/providers` `sseParser` text fallback | 텍스트 function-call 파싱(`tool_call` 블록 + `name({...})`) |
+| `src/trace.rs` | `src/engine/runtime` `ExecutionTrace`/`RecoveryRecipes` | 실행 트레이스 + 복구 레시피 |
+| `src/vscode_host.rs` | `vs2022/.../Engine/` (C#) | VS Code C# 호스트 — EngineLocator · ControlFile · WebviewAssets |
+| `src/worker_heartbeat.rs` | `src/engine/runtime` `WorkerHeartbeat` | 워커 하트비트 — liveness + stale 감지 |
+| `src/webview_state.rs` | `src/webview` `ThinkModeViewState`/`AutoModeWarning`/`ConfigWriteScope` | 웹뷰 상태 — think 상태 + AUTO 경고 + 설정 쓰기 범위 |
+
+## harness/ — WebView2 검증 호스트
+
+| Rust 파일 | 원본 | 내용 |
+|---|---|---|
+| `src/main.rs` | `vs2022/ConnectCode.Vs2022.Harness/Program.cs` | 4개 시나리오 — send · permission · stop · question |
+
+## desktop/ — 데스크톱 앱
+
+| Rust 파일 | 원본 | 내용 |
+|---|---|---|
+| `src/main.rs` · `src/overlay.js` | `desktop/` · `src/ui/SidebarChatProvider.ts` | WebView2 창 + 설정/가져오기/프로필/스킬/Second Brain 모달 5종 + 대화 이름 바꾸기·다시 생성·Think·파일 첨부 조립 + 인프로세스 엔진 |
+
+## webview/ — 공용 채팅 화면
+
+| 파일 | 원본 | 내용 |
+|---|---|---|
+| `index.html` · `main.js` · `main.css` · `formatter.js` · `messaging.js` | `src/ui/webview/` | 채팅 UI — 입력 · 카드 · 조향 (원본 그대로) |
+| `i18n/*.json` | `src/i18n/en.ts` · `ko.ts` | 화면 문구 |
+
+## engine/tests/ — 실행 경로 시험
+
+| 파일 | 내용 |
+|---|---|
+| `streaming_sse.rs` | 가짜 SSE 서버 — 스트리밍 · 도구 인자 조각 · 조종 · system 위치 검사(`strict_system` → 500)로 2턴 회귀 |
+| `strict_template_server.rs` | **system 은 맨 앞 하나만** 받는 가짜 서버 — 다중 턴 · 과거 세션 파일 · 저널 증가량 · 오류 표시와 종료 코드 · 폴더별 기본 세션 |
+| `contract_surface.rs` | **계약 표 ↔ 코드 대조** (7) — 플래그/env 는 `.ref/surface.json` 과 순서까지, 메시지 표 화면 자산 `webview/main.js` 대조, 인라인 재구현 4종 폐기 확인 |
+| `orphan_exit.rs` | **A-6 엔진 측 절반** — 수신자 없는 stdout 쓰기에서 엔진이 **2초 안에 스스로 끝난다** (exit 1). 래퍼가 엔진 stdout 를 자기-through 간다 (05 §2.2) |
+| `boundary.rs` | **엔진 → UI 경계 규칙** (2) — 엔진 의존성에 UI 크레이트 (connect-harness · connect-desktop · wry · tao) 0건, 엔진 코드의 UI 심볼 import 0건. 반대 방향 (UI → 엔진) 은 정상으로 확인 |
+| `wiring_closure.rs` | **A-3 · A-4 · C-5 배선 마감 시험** (2) — `--memory-log-disabled` 소비 · `--output-format json` 의 `summary` 이벤트 출력 · `sessions/latest-<key>.json` 원본 세션 미러 round-trip |
+
+## 프로토콜 흐름
+
+```
+[웹뷰] ──postMessage(IPC)──> [호스트] ──조종 파일(.inbox)──> [엔진]
+  ^                                                                        |
+  |                                                                        |
+  └──────────── stdout JSON Lines (웹뷰 렌더러) <──────────────────────────┘
+```

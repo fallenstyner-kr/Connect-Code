@@ -1,0 +1,125 @@
+{
+  "$comment": [
+    "VS2022 확장이 엔진에 전달하는 표면 선언 (Plan 136 D-4).",
+    "",
+    "왜 이 파일이 있나: 설정 표면이 다섯 번째로 늘어나기 때문이다. 이 저장소는 매니페스트를",
+    "설정의 단일 출처로 두고 생성 레지스트리가 그것을 퍼뜨리는데, CLI 는 이미 그 규율 밖에 있다",
+    "(환경변수와 플래그만 읽는다). 이번 회차에만 그 구멍에서 결함 둘이 나왔다 — CLI 에 Think",
+    "제어가 아예 없었고, CLI 가 MCP 마이그레이션을 지나지 않아 세 가드가 그 호스트에서만 꺼져",
+    "있었다. VS2022 는 CLI 를 통해 엔진을 부르므로 그 구멍을 그대로 물려받는다.",
+    "",
+    "이 파일은 그 위에 얹는 최소한의 안전장치다: VS2022 가 넘기는 플래그가 CliArgs 에 실제로",
+    "있는지 기계가 대조한다. 없는 플래그를 넘기면 조용히 무시되고, 사용자는 화면에서 고른 값이",
+    "안 먹는 것을 겪는다.",
+    "",
+    "한계(정직하게 적는다): 이 게이트는 '넘기는 플래그가 존재하는가' 한 방향만 본다.",
+    "'엔진이 읽는 설정을 VS2022 가 안 넘기는가' 는 잡지 못한다 — 그쪽은 도달성 문제라",
+    "텍스트로 판정할 수 없다. Plan 136 §7 위험 1 참조.",
+    "",
+    "C# 쪽이 인자를 더하거나 뺄 때 이 파일을 함께 고쳐야 한다. 고치지 않으면 시험이 잡는다."
+  ],
+  "cliFlags": [
+    {
+      "flag": "engine",
+      "setting": "엔진",
+      "note": "openai-compat | anthropic"
+    },
+    {
+      "flag": "base-url",
+      "setting": "엔드포인트",
+      "note": ""
+    },
+    {
+      "flag": "model",
+      "setting": "모델",
+      "note": ""
+    },
+    {
+      "flag": "think",
+      "setting": "사고 단계",
+      "note": "off|auto|xhigh|medium|low — 화면에는 새 이름만 낸다"
+    },
+    {
+      "flag": "permission-mode",
+      "setting": "권한 모드",
+      "note": ""
+    },
+    {
+      "flag": "output-language",
+      "setting": "출력 언어",
+      "note": ""
+    },
+    {
+      "flag": "mode",
+      "setting": "실행 모드",
+      "note": "Plan 141 ②-D. plan|edit|multi-edit|run|auto — 채팅 화면 헤더의 드롭다운이 고르는 값이다. 이 플래그가 없던 동안 그 드롭다운은 아무것도 하지 않았다"
+    },
+    {
+      "flag": "output-format",
+      "setting": "(고정) json 또는 webview",
+      "note": "Plan 141 ②-B: VS Code 웹뷰가 떠 있으면 webview — 엔진이 이벤트를 웹뷰 메시지로 번역해서 내므로 확장은 줄을 그대로 넘긴다. 옛 화면이면 json 이고 확장이 RuntimeEvent 를 뜯는다"
+    },
+    {
+      "flag": "prompt-file",
+      "setting": "(자동) 프롬프트 임시 파일",
+      "note": "2026-11-04 QA BUG-010: 명령줄은 약 32K자가 끝이라 프롬프트를 언제나 파일로 넘긴다. 호스트 전용(도움말에 없다), 현재 사용자만 읽고 실행 뒤 지운다"
+    },
+    {
+      "flag": "session",
+      "setting": "(자동) 솔루션별 세션",
+      "note": "임차권을 다투지 않으려면 필수 — Plan 134 D-4"
+    },
+    {
+      "flag": "queue-control-file",
+      "setting": "(자동) 조종 파일",
+      "note": "멈춤·말 걸기 — Plan 134 D-3"
+    },
+    {
+      "flag": "interactive-control",
+      "setting": "(고정) 승인 왕복",
+      "note": "permission-request/user-question 의 답을 조종 파일 responses 로 되돌린다 — Plan 137"
+    },
+    {
+      "flag": "yes",
+      "setting": "(자동) AUTO · RUN 에서만 비-critical 자동 승인",
+      "note": "2026-11-04 QA BUG-006 사용자 결정: PLAN · EDIT · MULTI-EDIT · 모드 미지정이면 붙이지 않는다 — 카드에서 사람을 기다린다. Plan 137 이후: 비-critical 만 자동 통과하고 critical 은 --interactive-control 채널로 사람에게 간다. 채널 없이 --yes 단독이면 예전처럼 critical 은 거부된다"
+    },
+    {
+      "flag": "cwd",
+      "setting": "(자동) 솔루션 루트",
+      "note": "작업공간 루트가 어긋나면 파일 도구가 엉뚱한 곳을 읽는다"
+    },
+    {
+      "flag": "memory-log-disabled",
+      "setting": "(고정) 메모리 로그 끔",
+      "note": "1단계에서 부작용을 줄인다 — Plan 134 §5.2. 2단계에서 재검토"
+    },
+    {
+      "flag": "config",
+      "setting": "설정 파일 경로 + 도구 화면",
+      "note": "Plan 140. 이 하나가 나머지 275키를 연다 — 위 플래그들이 못 넘기는 tools·undo·skills·mcp 가 여기로 간다. 사용자가 적은 파일과 도구 화면에서 바꾼 값을 ConfigFile.Resolve 가 합쳐 경로 하나로 만들고, 둘 다 비면 인자 자체를 붙이지 않는다"
+    },
+    {
+      "flag": "asset-base",
+      "setting": "(자동) 가상 호스트 주소",
+      "note": "Plan 141 ②-A. `ui-html` 전용. 확장이 WebView2 가상 호스트로 자산을 서빙하고 그 주소를 엔진에 알려 주면, 엔진이 그 주소를 박은 페이지를 낸다 — 마크업의 출처를 하나로 두기 위해서다"
+    },
+    {
+      "flag": "host-language",
+      "setting": "(자동) VS 표시 언어",
+      "note": "Plan 141 ②-A. `ui-i18n` 전용. `language: auto` 를 푸는 호스트 값. VS Code 는 vscode.env.language 를 읽지만 CLI 는 그것을 볼 수 없으므로 네 번째 호스트가 자기 UI 문화권을 넘긴다"
+    }
+  ],
+  "envVars": [
+    {
+      "name": "CONNECT_CODE_API_KEY",
+      "setting": "API 키",
+      "note": "EnvSecretStore 가 읽는 유일한 통로. 자식 프로세스에만 준다 — Plan 136 D-2"
+    },
+    {
+      "name": "NO_COLOR",
+      "setting": "(고정) 1",
+      "note": "ANSI 이스케이프가 JSON 줄에 섞이지 않게"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "version": "v24.21.0",
+  "sha256": "ba4e6d110e8c1592a1ecd390f6b05f3da124b13871a5be62b341a07a853c6c32",
+  "source": "https://nodejs.org/dist/v24.21.0/win-x64/node.exe",
+  "verifiedAgainst": "https://nodejs.org/dist/v24.21.0/SHASUMS256.txt",
+  "license": {
+    "source": "https://raw.githubusercontent.com/nodejs/node/v24.21.0/LICENSE",
+    "sha256": "5888dbb9a1d2b18f2c3e6c5f6af1b39de658372b402a0577b002777f14c62ace",
+    "note": "공식 체크섬 목록이 없어 기록만 한다"
+  },
+  "retrieved": "2026-09-20T09:09:29.143Z"
+}

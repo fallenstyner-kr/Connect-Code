@@ -1,0 +1,94 @@
+{
+  "conversations": [
+    {
+      "createdAt": "1795014055",
+      "id": "55218758803f478d9a865fea8ca43726",
+      "messages": [
+        {
+          "content": "-",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"command\":\"echo hello\"}",
+                "name": "bash"
+              },
+              "id": "stub-tc-1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "{\"command\":\"echo hello\",\"exitCode\":0,\"stderr\":\"\",\"stdout\":\"hello\",\"timedOut\":false}",
+          "role": "tool",
+          "tool_call_id": "stub-tc-1"
+        },
+        {
+          "content": "stub answer to: -",
+          "role": "assistant"
+        },
+        {
+          "content": "-",
+          "role": "user"
+        },
+        {
+          "content": "stub answer to: -",
+          "role": "assistant"
+        },
+        {
+          "content": "-",
+          "role": "user"
+        },
+        {
+          "content": "stub answer to: -",
+          "role": "assistant"
+        },
+        {
+          "content": "say ok",
+          "role": "user"
+        },
+        {
+          "content": "",
+          "role": "assistant"
+        },
+        {
+          "content": "say ok",
+          "role": "user"
+        },
+        {
+          "content": "",
+          "role": "assistant"
+        },
+        {
+          "content": "say ok",
+          "role": "user"
+        },
+        {
+          "content": "",
+          "role": "assistant"
+        },
+        {
+          "content": "say ok",
+          "role": "user"
+        },
+        {
+          "content": "",
+          "role": "assistant"
+        },
+        {
+          "content": "say ok",
+          "role": "user"
+        },
+        {
+          "content": "",
+          "role": "assistant"
+        }
+      ],
+      "updatedAt": "1795016382"
+    }
+  ]
+}

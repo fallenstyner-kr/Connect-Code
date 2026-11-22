@@ -1,0 +1,921 @@
+//! 웹뷰 렌더러 — 원본 `src/cli/webviewRenderer.ts` + `src/ui/host/RuntimeEventForwarder.ts` 의 핵심.
+//!
+//! 엔진 이벤트를 **웹뷰 프로토콜 메시지**로 번역해서 stdout 에 JSON Lines 로 낸다.
+//! 호스트(하네스 · 데스크톱)는 줄을 **그대로** WebView2 에 넣기만 한다 — 번역은
+//! 여기서 한 번만 한다(원본의 "하나의 엔진" 규율).
+//!
+//! 웹뷰가 기대하는 메시지 형식(`HostToWebview`):
+//!   streamStart · streamChunk · reasoningChunk · usage · toolStart · toolEnd ·
+//!   permissionPreparing · permissionRequest · permissionResolved · userQuestion ·
+//!   userQuestionCanceled · retry · progress · recovery · contextWindow ·
+//!   promptDelivery · failure · taskState · agentStatus · laneEvent · userMessage ·
+//!   error · goal · plan · multi-edit · slashResult · finalAnswer · streamEnd ·
+//!   queue · focusInput · incompleteRun · attachment
+
+use crate::config::{Language, Settings};
+use crate::i18n;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::Write;
+
+/// 웹뷰로 내보내는 렌더러.
+pub struct WebviewRenderer {
+    language: Language,
+    max_tokens: u32,
+    /// 도구 호출 id → 이미 보인 도구(원본 `activeToolUses`).
+    active_tool_uses: HashMap<String, Value>,
+    started: bool,
+    last_error: Option<String>,
+    relit: bool,
+    card_wait_timeout_ms: u64,
+    tty: bool,
+    /// --output-format json 모드 여부 (A-4): 종료 시 원본 `RuntimeSummary` (`type: "summary" ) 줄을 함께 낸다.
+    json_mode: bool,
+}
+
+impl WebviewRenderer {
+    pub fn new(settings: &Settings, host_language: &Option<String>) -> Self {
+        let locale: String = host_language
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| std::env::var("LANG").unwrap_or_default());
+        let language = i18n::resolve_language(settings.language, &locale);
+        WebviewRenderer {
+            language,
+            max_tokens: settings.max_tokens,
+            active_tool_uses: HashMap::new(),
+            started: false,
+            last_error: None,
+            relit: false,
+            card_wait_timeout_ms: 300_000,
+            tty: false,
+            json_mode: false,
+        }
+    }
+
+    /// --output-format json 모드 설정 (A-4).
+    pub fn set_json_mode(&mut self, json_mode: bool) {
+        self.json_mode = json_mode;
+    }
+
+    /// 원본 `ttyRenderer` 는 답을 stdout, 진행을 stderr 로 낸다.
+    /// 최소 구현: 답 줄(streamChunk·finalAnswer)만 stdout, 나머지는 stderr.
+    /// 진행은 JSON 그대로 둔다 — 사람이 읽는 진행 줄(원본의 `[status]`·`[tool]`)은
+    /// 원본 렌더러가 배선될 때까지.
+    pub fn set_tty(&mut self, tty: bool) {
+        self.tty = tty;
+    }
+
+    fn write(&mut self, message: Value) {
+        if self.tty {
+            // BUG-005: TTY 모드에서 답은 stdout, 오류·도구·안내는 사람이 읽는 텍스트로 stderr 에 낸다.
+            match message["type"].as_str().unwrap_or("") {
+                "streamChunk" | "finalAnswer" => {
+                    let t = message["value"].as_str().unwrap_or("");
+                    let _ = writeln!(std::io::stdout(), "{t}");
+                    let _ = std::io::stdout().flush();
+                }
+                "error" => {
+                    let m = message["message"].as_str().unwrap_or("");
+                    if !m.is_empty() {
+                        let _ = writeln!(std::io::stderr(), "[error] {m}");
+                        let _ = std::io::stderr().flush();
+                    }
+                }
+                "userMessage" => {
+                    let m = message["event"]["message"].as_str().or_else(|| message["message"].as_str()).unwrap_or("");
+                    let lvl = message["event"]["level"].as_str().unwrap_or("info");
+                    if !m.is_empty() {
+                        let _ = writeln!(std::io::stderr(), "[{lvl}] {m}");
+                        let _ = std::io::stderr().flush();
+                    }
+                }
+                "toolStart" => {
+                    let name = message["toolUse"]["name"].as_str().unwrap_or("tool");
+                    let _ = writeln!(std::io::stderr(), "[tool] {name}");
+                    let _ = std::io::stderr().flush();
+                }
+                "streamStart" | "streamEnd" | "contextWindow" | "queue" | "usage" => {}
+                _ => {
+                    let _ = writeln!(std::io::stderr(), "{message}");
+                    let _ = std::io::stderr().flush();
+                }
+            }
+            return;
+        }
+        let line = message.to_string();
+        if Self::write_stdout_line(&line).is_err() {
+            // 이 쓰기가 실패했다는 것은 이 줄을 받아 옮길 래퍼가 죽었다는 뜻이다 (Plan A-6 ·
+            // 05-Rust-구현상세 §2.4 권장안). 조용히 살아있지 않고 스스로 끝난다 — Windows 는
+            // 자식을 강제종료하지 않으면 자식이 살아남는다.
+            // shortcut: 다음 이벤트를 쓸 때 검출한다 — 이벤트 없는 유휴 런은 검출이 지연된다.
+            // 지연이 문제면 PID 폴링(B 안) 으로 승격.
+            // eprintln 은 stderr 가 죽으면 패닉 — 여기선 그 경로이므로 조용히 끝난다 (exit code 가 신호).
+            std::process::exit(1);
+        }
+    }
+
+    /// stdout 에 한 줄 — 실패를 돌려준다 (호출자가 종료 판단을 하게). 기존 `let _ =` 는 이 판단을 삼켰다.
+    fn write_stdout_line(line: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        out.write_all(line.as_bytes())?;
+        out.write_all(b"\n")?;
+        out.flush()
+    }
+
+    /// 엔진 이벤트 한 개를 웹뷰 메시지로.
+    /// 게이지(W-06)의 기준을 **컨텍스트 창**으로 정한다 — `settings.max_tokens` 는 출력 상한이라
+    /// 그 값으로 나누면 눈금이 부풀어 오른다. 송신 전 게이트가 해석한 창을 여기서 넘긴다.
+    pub fn set_window(&mut self, window_tokens: u32) {
+        if window_tokens > 0 {
+            self.max_tokens = window_tokens;
+        }
+    }
+
+    pub fn event(&mut self, event: &Value) {
+        let typ = event["type"].as_str().unwrap_or("");
+        let was_started = self.started;
+        if !self.started {
+            self.started = true;
+            let msg = crate::webview_protocol::make_stream_start();
+            self.write(msg);
+        }
+        match typ {
+            "text-delta" => {
+                let text = event["text"].as_str().or(event["delta"].as_str()).unwrap_or("");
+                let msg = crate::webview_protocol::make_stream_chunk(text);
+                self.write(msg);
+            }
+            "reasoning-delta" => {
+                let text = event["text"].as_str().unwrap_or("");
+                let msg = crate::webview_protocol::make_reasoning_chunk(text);
+                self.write(msg);
+            }
+            "message-stop" => {} // 원본과 같이 아무것도 안 낸다.
+            "usage" => {
+                let input = event["usage"]["inputTokens"].as_u64().unwrap_or(0);
+                let output = event["usage"]["outputTokens"].as_u64().unwrap_or(0);
+                let mut msg = crate::webview_protocol::make_usage(input, output, self.max_tokens as u64);
+                if let Some(val) = msg.as_object_mut() {
+                    for k in ["ttftMs", "elapsedMs", "tokensPerSec", "model"] {
+                        if let Some(v) = event["usage"].get(k).filter(|v| !v.is_null()) {
+                            val.insert(k.into(), v.clone());
+                        }
+                    }
+                }
+                self.write(msg);
+            }
+            "tool-call" => {
+                let id = event["toolCallId"].as_str().unwrap_or("").to_string();
+                let name = event["name"].as_str().unwrap_or("").to_string();
+                let input = event.get("input").cloned().unwrap_or(json!({}));
+                let view = json!({ "id": id, "name": name, "input": input });
+                self.active_tool_uses.insert(id.clone(), view.clone());
+                let msg = crate::webview_protocol::make_tool_start(&id, &name, &input);
+                self.write(msg);
+            }
+            "tool-result" => {
+                let id = event["toolCallId"].as_str().unwrap_or("").to_string();
+                let view = self
+                    .active_tool_uses
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| tool_view_from_event(&id, event));
+                let result = event.get("result").cloned().unwrap_or(json!(null));
+                let mut msg = crate::webview_protocol::make_tool_end(&id, true, &result);
+                msg["toolUse"] = view;
+                self.write(msg);
+            }
+            "tool-error" => {
+                let id = event["toolCallId"].as_str().unwrap_or("").to_string();
+                let view = self
+                    .active_tool_uses
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| tool_view_from_event(&id, event));
+                let msg = i18n::translate(event["message"].as_str().unwrap_or(""), self.language);
+                let result = event.get("result").cloned().unwrap_or(json!({ "message": msg }));
+                let refused = tool_error_was_not_run(event);
+                let mut r = json!({
+                    "ok": false,
+                    "content": msg,
+                    "data": result,
+                });
+                if refused {
+                    r["refused"] = json!(true);
+                }
+                let mut msg = crate::webview_protocol::make_tool_end(&id, false, &r);
+                // 화면은 `toolUse.name` 으로 카드 제목을 만든다 — id 만 실으면 시작 카드가 없는
+                // 경로(승인 거부 등)에서 "Tool result - undefined" 가 된다 (QA 2026-11-21 BUG-024).
+                msg["toolUse"] = view;
+                self.write(msg);
+            }
+            "permission-request" => {
+                let request_id = event["requestId"].as_str().unwrap_or("").to_string();
+                let reason = i18n::translate(
+                    event["reason"].as_str().unwrap_or(""),
+                    self.language,
+                );
+                let input = event.get("input").cloned().unwrap_or(json!({}));
+                let critical = event["critical"].as_bool().unwrap_or(false);
+                let msg = crate::webview_protocol::make_permission_preparing(&request_id);
+                self.write(msg);
+                let tool_name = event["tool"].as_str().unwrap_or("");
+                let mut msg = crate::webview_protocol::make_permission_request(
+                    &request_id, &reason, &stringify(&input), critical, tool_name, &input,
+                );
+                // 엔진이 "기억할 수 없음" 을 따로 알려 주면 그것을 쓴다 (삭제 · 작업공간 밖 쓰기).
+                if let Some(cannot) = event["cannotRemember"].as_bool() {
+                    msg["request"]["cannotRemember"] = json!(cannot || critical);
+                }
+                // W-07: 버튼 글자는 원본이 엔진이 준 라벨을 그대로 쓰기 때문에,
+                // 언어를 아는 여기서 번역한다(프로토콜 모듈은 언어를 모른다).
+                if let Some(label) = msg["request"]["allowForRunLabel"].as_str() {
+                    let t = i18n::translate(label, self.language);
+                    msg["request"]["allowForRunLabel"] = json!(t);
+                }
+                self.write(msg);
+            }
+            "permission-result" => {
+                let request_id = event["requestId"].as_str().unwrap_or("").to_string();
+                let decision = if event["approved"].as_bool().unwrap_or(false) {
+                    "allowOnce"
+                } else {
+                    "deny"
+                };
+                let msg = crate::webview_protocol::make_permission_resolved(&request_id, decision);
+                self.write(msg);
+            }
+            "user-question" => {
+                let request_id = event["questionId"].as_str().unwrap_or("").to_string();
+                let question = event["question"].as_str().unwrap_or("").to_string();
+                let options: Vec<&str> = event["choices"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|o| o.as_str()).collect())
+                    .unwrap_or_default();
+                let default_answer = event["defaultAnswer"].as_str();
+                let msg = crate::webview_protocol::make_user_question(
+                    &request_id, &question, &options, default_answer,
+                );
+                self.write(msg);
+            }
+            "user-answer" => {
+                let request_id = event["questionId"].as_str().unwrap_or("").to_string();
+                if event["answered"].as_bool().unwrap_or(false) {
+                    let msg = crate::webview_protocol::make_user_question(&request_id, "", &[], None);
+                    self.write(msg);
+                } else {
+                    let msg = crate::webview_protocol::make_user_question_canceled(&request_id);
+                    self.write(msg);
+                }
+            }
+            "retry" => {
+                // 엔진 루프는 값을 `event` 안에 담아 보낸다(`attempt`·`total`·`errorSummary`).
+                // 바깥 필드만 읽으면 화면에 `재시도 ?/? —` 로 나온다 (QA BUG-004).
+                let e = payload(event);
+                let attempt = e["attempt"].as_u64().unwrap_or(0) as u32;
+                let total = e["total"].as_u64().or(e["maxAttempts"].as_u64()).unwrap_or(0) as u32;
+                let error = i18n::translate(
+                    e["errorSummary"].as_str().or(e["message"].as_str()).unwrap_or(""),
+                    self.language,
+                );
+                let msg = crate::webview_protocol::make_retry(attempt, total, &error);
+                self.write(msg);
+            }
+            "progress" | "contextWindow" | "promptDelivery" | "taskState" | "agentStatus" | "laneEvent" | "userMessage" | "goal" | "plan" | "multi-edit" | "streamReplace" | "injectPrompt" | "settingsChanged" | "configNotice" | "runtimeEvent" | "optionalUi" | "outputVisibility" | "i18nUpdate" => {
+                let mut v = event.clone();
+                v["createdAt"] = event.get("timestamp").cloned().unwrap_or(Value::Null);
+                let msg = match typ {
+                    // 엔진이 보낸 필드를 **그대로** 전달한다 — 원본 `main.js` 의
+                    // `renderProgress` 는 `event.stage` 가 없으면 카드를 아예 그리지
+                    // 않는다 (빈 문자열로 채우면 진행 알림이 화면에서 사라진다).
+                    "progress" => {
+                        let e = event.get("event").cloned().unwrap_or(Value::Null);
+                        let mut msg = crate::webview_protocol::make_progress(
+                            e["taskId"].as_str().unwrap_or(""),
+                            e["stage"].as_str().unwrap_or(""),
+                            e["title"].as_str().unwrap_or(""),
+                            e["status"].as_str().unwrap_or(""),
+                            e["updateKey"].as_str(),
+                        );
+                        // 원본이 읽는 나머지 필드 (출력 · 계속 제안 · 중지 사유).
+                        if let Some(d) = e.get("detail").or_else(|| e.get("result")) {
+                            msg["event"]["detail"] = d.clone();
+                        }
+                        for key in ["continuationPrompt", "stopReason"] {
+                            if let Some(v) = e.get(key) {
+                                msg["event"][key] = v.clone();
+                            }
+                        }
+                        msg
+                    }
+                    "contextWindow" => crate::webview_protocol::make_context_window(&v),
+                    "promptDelivery" => crate::webview_protocol::make_prompt_delivery(&v),
+                    "taskState" => crate::webview_protocol::make_task_state("", "", "", "", ""),
+                    "agentStatus" => crate::webview_protocol::make_agent_status(&v),
+                    "laneEvent" => crate::webview_protocol::make_lane_event(&v),
+                    // 내용을 버리지 않는다 — 빈 값으로 채우면 안내가 빈 카드가 된다 (QA BUG-021).
+                    "userMessage" => {
+                        let e = payload(event);
+                        crate::webview_protocol::make_user_message(
+                            e["runId"].as_str().unwrap_or(""),
+                            &i18n::translate(e["message"].as_str().unwrap_or(""), self.language),
+                            e["title"].as_str().unwrap_or(""),
+                            e["level"].as_str().unwrap_or("info"),
+                        )
+                    }
+                    "goal" => crate::webview_protocol::make_goal(&v),
+                    "plan" => crate::webview_protocol::make_plan(&v),
+                    "multi-edit" => crate::webview_protocol::make_workflow(&v),
+                    _ => json!({ "type": typ, "event": v }),
+                };
+                self.write(msg);
+            }
+            "recovery" => {
+                let mut v = event.clone();
+                if let Some(e) = v.get_mut("errorSummary").and_then(|x| x.as_str()) {
+                    v["errorSummary"] = json!(i18n::translate(e, self.language));
+                }
+                let msg = crate::webview_protocol::make_recovery(&v);
+                self.write(msg);
+            }
+            "failure" => {
+                let mut v = event.clone();
+                if let Some(f) = v.get_mut("failure").and_then(|x| x.as_object_mut()) {
+                    if let Some(m) = f.get("message").and_then(|x| x.as_str()) {
+                        f["message"] = json!(i18n::translate(m, self.language));
+                    }
+                }
+                let msg = crate::webview_protocol::make_failure(&v);
+                self.write(msg);
+            }
+            "status" => {
+                let msg = i18n::translate(event["message"].as_str().unwrap_or(""), self.language);
+                let task_id = event["runId"].as_str().unwrap_or("");
+                let update_key = event["updateKey"].as_str();
+                let p = crate::webview_protocol::make_progress(task_id, &msg, &msg, "running", update_key);
+                self.write(p);
+            }
+            "session" => {
+                let id = event["sessionId"].as_str().unwrap_or("");
+                let action = event["action"].as_str().unwrap_or("");
+                let ts = crate::webview_protocol::make_task_state("session", id, action, "completed", action);
+                self.write(ts);
+            }
+            "error" => {
+                // 사유는 `event.message` 에 온다 — 바깥만 읽으면 빈 `오류` 가 된다 (QA BUG-004).
+                let raw = payload(event)["message"].as_str().unwrap_or("").to_string();
+                let msg = i18n::translate(&raw, self.language);
+                // 사유가 비면 여기서는 내지 않는다 — 실행 끝의 `summary()` 가 일반 문구를 낸다.
+                self.last_error = if msg.trim().is_empty() { None } else { Some(msg.clone()) };
+                if self.last_error.is_some() {
+                    let msg2 = crate::webview_protocol::make_error(&msg);
+                    self.write(msg2);
+                }
+                // 원본과 같이: 이미 실행 중이던 `error` 뒤에는 실행 중을 다시 켠다.
+                if was_started {
+                    self.relit = true;
+                    let q = crate::webview_protocol::make_queue(true, 0);
+                    self.write(q);
+                }
+            }
+            "undo" => {
+                let level = if matches!(event["status"].as_str(), Some("blocked") | Some("failed")) {
+                    "warning"
+                } else {
+                    "info"
+                };
+                let run_id = event["runId"].as_str().unwrap_or("");
+                let message = event["message"].as_str().unwrap_or("");
+                let title = format!("undo:{}", event["action"].as_str().unwrap_or(""));
+                let msg = crate::webview_protocol::make_user_message(run_id, message, &title, level);
+                self.write(msg);
+            }
+            _ => {}
+        }
+    }
+
+    /// 슬래시 명령 결과 — 원본 `slash()`.
+    pub fn slash(&mut self, result: &Value) {
+        self.settle_relit();
+        if let Some(text) = result["text"].as_str() {
+            let mut r = json!({ "kind": "text", "text": text });
+            if let Some(actions) = result["actions"].as_array() {
+                if !actions.is_empty() {
+                    r["actions"] = json!(actions);
+                }
+            }
+            let msg = crate::webview_protocol::make_slash_result(&r);
+            self.write(msg);
+        } else {
+            let json_result = json!({ "kind": "json", "value": result });
+            let msg = crate::webview_protocol::make_slash_result(&json_result);
+            self.write(msg);
+        }
+    }
+
+    /// 호스트 안내 — 원본 `notice()`.
+    pub fn notice(&mut self, text: &str) {
+        let msg = crate::webview_protocol::make_focus_input(text);
+        self.write(msg);
+    }
+
+    /// 대기열 — 원본 `queue()`.
+    pub fn queue(&mut self, size: usize, cancelled_all: bool, returned: &[String]) {
+        if cancelled_all && !returned.is_empty() {
+            let notice = match self.language {
+                Language::Ko => format!(
+                    "실행을 멈췄습니다. 대기 중이던 글 {}개는 실행하지 않고 입력칸으로 되돌렸습니다.",
+                    returned.len()
+                ),
+                _ => format!(
+                    "Stopped. {} queued message(s) were not run and are back in the input box.",
+                    returned.len()
+                ),
+            };
+            self.write(json!({
+                "type": "focusInput",
+                "restoreText": returned.join("\n\n"),
+                "notice": notice,
+            }));
+        }
+        self.relit = true;
+        let q = crate::webview_protocol::make_queue(true, size as u32);
+        self.write(q);
+    }
+
+    /// 실행의 끝 — 원본 `summary()`.
+    pub fn summary(&mut self, text: &str, success: bool, stop_reason: &str) {
+        if !text.is_empty() {
+            let msg = crate::webview_protocol::make_final_answer(text);
+            self.write(msg);
+        }
+        if !success {
+            if let Some(desc) = describe_run_stop(stop_reason, self.last_error.as_deref(), self.language) {
+                // 방금 낸 사유와 같은 글이면 다시 내지 않는다.
+                if self.last_error.as_deref() != Some(desc.as_str()) {
+                    let msg = crate::webview_protocol::make_error(&desc);
+                    self.write(msg);
+                }
+            }
+        }
+        self.settle_relit();
+        let msg = crate::webview_protocol::make_stream_end();
+        self.write(msg);
+        if self.json_mode {
+            self.write(json!({
+                "type": "summary",
+                "success": success,
+                "stopReason": stop_reason,
+                "text": text,
+            }));
+        }
+        self.started = false;
+        self.last_error = None;
+    }
+
+    /// 실행이 끝을 못 봤다 — 원본 `offerContinue()`.
+    pub fn offer_continue(&mut self, run_id: &str, stop_reason: &str, continuation_prompt: &str) {
+        let msg = crate::webview_protocol::make_incomplete_run(run_id, stop_reason);
+        self.write(msg);
+        self.write(json!({
+            "type": "progress",
+            "event": {
+                "taskId": run_id,
+                "stage": "incomplete",
+                "title": "Run incomplete",
+                "status": "paused",
+                "stopReason": stop_reason,
+                "continuationPrompt": continuation_prompt,
+            }
+        }));
+    }
+
+    fn settle_relit(&mut self) {
+        if self.relit {
+            self.relit = false;
+            let q = crate::webview_protocol::make_queue(false, 0);
+            self.write(q);
+        }
+    }
+}
+
+/// 이벤트의 본문 — 엔진 루프는 `{type, event:{…}}` 로, 일부 호출자는 평평하게 보낸다.
+fn payload(event: &Value) -> &Value {
+    match event.get("event") {
+        Some(e) if e.is_object() => e,
+        _ => event,
+    }
+}
+
+/// 시작 이벤트(`tool-call`)를 보지 못한 도구의 화면용 `toolUse` — 이벤트의 `name` · `input` 을 쓴다.
+fn tool_view_from_event(id: &str, event: &Value) -> Value {
+    json!({
+        "id": id,
+        "name": event["name"].as_str().unwrap_or("tool"),
+        "input": event.get("input").cloned().unwrap_or(json!({})),
+    })
+}
+
+/// 원본 `toolErrorWasNotRun` — 실행 전 거절인가.
+fn tool_error_was_not_run(event: &Value) -> bool {
+    if event.get("result").is_some() && event["result"] != Value::Null {
+        return false;
+    }
+    if event.get("policyDenied").map(|v| v.is_string()).unwrap_or(false) {
+        return true;
+    }
+    let msg = event["message"].as_str().unwrap_or("");
+    msg.starts_with("Tool '") && msg.contains("was not run")
+}
+
+/// 원본 `stringify` — 문자열은 그대로, 나머지는 pretty JSON.
+fn stringify(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+/// 원본 `describeRunStop` 의 핵심 — 설정 오류와 연결 오류를 가른다.
+fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language) -> Option<String> {
+    let err = last_error.unwrap_or("");
+    let (message, hint) = if err.contains("401") || err.contains("403") {
+        (
+            "API 키가 거부되었습니다.",
+            "설정 › Provider에서 API 키를 확인하세요.",
+        )
+    } else if err.contains("fetch failed")
+        || err.contains("connection")
+        || err.contains("error sending request")
+        || err.contains("builder error")
+    {
+        // 원인 글도 함께 보인다 — 주소 오타인지 서버가 꺼졌는지 구분할 수 있어야 한다.
+        return Some(format!(
+            "모델 서버와 통신하지 못해 실행이 멈췄습니다.\n설정 › Provider에서 주소·모델 이름·API 키를 확인하세요.\n({err})"
+        ));
+    } else if stop_reason == "max-iterations" {
+        (
+            "도구 호출 한도에 도달해 실행이 멈췄습니다.",
+            "설정에서 maxIterations 을 높이거나 실행을 이어 가세요.",
+        )
+    } else if stop_reason == "aborted" {
+        (
+            "사용자가 실행을 중지했습니다.",
+            "",
+        )
+    } else if stop_reason == "error" {
+        (
+            if err.is_empty() { "실행 중 오류가 발생했습니다." } else { err },
+            "",
+        )
+    } else {
+        return None;
+    };
+    let _ = lang; // 원문 그대로 — 원본도 모르는 문장은 원문을 낸다.
+    if hint.is_empty() {
+        Some(message.to_string())
+    } else {
+        Some(format!("{message}\n{hint}"))
+    }
+}
+
+// ---------------------------------------------------------------- 웹뷰 페이지 · 초기 메시지
+
+/// 웹뷰 페이지 HTML — 원본 `ui-html` 의 출력.
+///
+/// 원본 자산 4종(`index.html` · `main.css` · `messaging.js` · `formatter.js` · `main.js`)을
+/// 한 장으로 만든다. 자리 표시(`__NONCE__` · `__CSP_SOURCE__` · `__STYLE_URI__` ·
+/// `__MESSAGING_URI__` · `__FORMATTER_URI__` · `__MAIN_URI__`)는 원본 `WebviewHtml.ts` 와 같다.
+///
+/// - `asset_base` 없음 (데스크톱 · 하네스): CSS/JS 를 **본문에 인라인**한다. 외부 로드 0.
+/// - `asset_base` 있음 (VS 2022 등 자산을 직접 서빙하는 호스트): 그 주소를 가리키는 URI 를 쓴다.
+///
+/// 두 경우 모두 `acquireVsCodeApi` 심을 맨 앞에 싣는다 — `messaging.js` 가 그것을 부른다.
+pub fn page_html(asset_base: &Option<String>) -> anyhow::Result<String> {
+    let mut html = include_str!("../../webview/index.html").to_string();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let shim_tag = format!("<script nonce=\"{nonce}\">{ACQUIRE_API_SHIM}</script>");
+
+    match asset_base.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        Some(base) => {
+            let base = if base.ends_with('/') { base.to_string() } else { format!("{base}/") };
+            html = html.replace("__CSP_SOURCE__", &base);
+            html = html.replace("__STYLE_URI__", &format!("{base}main.css"));
+            // 심은 첫 스크립트 앞에 한 번만.
+            html = html.replacen(
+                "<script nonce=\"__NONCE__\" src=\"__MESSAGING_URI__\">",
+                &format!("{shim_tag}\n  <script nonce=\"__NONCE__\" src=\"__MESSAGING_URI__\">"),
+                1,
+            );
+            html = html.replace("__MESSAGING_URI__", &format!("{base}messaging.js"));
+            html = html.replace("__FORMATTER_URI__", &format!("{base}formatter.js"));
+            html = html.replace("__MAIN_URI__", &format!("{base}main.js"));
+            // 외부 스크립트는 nonce 만으로는 주소 허용이 안 되는 호스트가 있어 출처도 연다.
+            html = html.replace(
+                "script-src 'nonce-__NONCE__'",
+                &format!("script-src 'nonce-__NONCE__' {base}"),
+            );
+        }
+        None => {
+            html = html.replace("__CSP_SOURCE__", "'self'");
+            html = html.replace(
+                "<link rel=\"stylesheet\" href=\"__STYLE_URI__\">",
+                &format!("<style>{}</style>", include_str!("../../webview/main.css")),
+            );
+            let inline = |src: &str| format!("<script nonce=\"{nonce}\">{}</script>", escape_inline_script(src));
+            // 문구 묶음 — 원본 `src/i18n/{en,ko}.ts` 를 JSON 으로 옮긴 사본.
+            let i18n = format!(
+                "window.__connectI18n = {{ en: {}, ko: {} }};",
+                include_str!("../../webview/i18n/en.json").trim(),
+                include_str!("../../webview/i18n/ko.json").trim(),
+            );
+            html = html.replace(
+                "<script nonce=\"__NONCE__\" src=\"__MESSAGING_URI__\"></script>",
+                &format!(
+                    "{}\n  {shim_tag}\n  {}",
+                    inline(&i18n),
+                    inline(include_str!("../../webview/messaging.js"))
+                ),
+            );
+            html = html.replace(
+                "<script nonce=\"__NONCE__\" src=\"__FORMATTER_URI__\"></script>",
+                &inline(include_str!("../../webview/formatter.js")),
+            );
+            html = html.replace(
+                "<script nonce=\"__NONCE__\" src=\"__MAIN_URI__\"></script>",
+                &inline(include_str!("../../webview/main.js")),
+            );
+        }
+    }
+    html = html.replace("__NONCE__", &nonce);
+    Ok(html)
+}
+
+/// 인라인 `<script>` 안에서 HTML 파서가 스크립트를 일찍 닫지 않게 한다.
+fn escape_inline_script(src: &str) -> String {
+    src.replace("</script", "<\\/script").replace("<!--", "<\\!--")
+}
+
+/// `acquireVsCodeApi` 심 — VS Code 가 아닌 호스트(wry · WebView2)에서 원본 `messaging.js` 가 돈다.
+/// wry 는 `window.ipc.postMessage(문자열)`, WebView2 는 `chrome.webview.postMessage(객체)`.
+const ACQUIRE_API_SHIM: &str = r#"
+(function () {
+  if (typeof window.acquireVsCodeApi === "function") return;
+  var state = null;
+  // 화면 문구 — 인라인 페이지는 문구 묶음을 함께 싣고 `i18n:get` 에 스스로 답한다.
+  // (VS Code 는 확장이 답한다. 데스크톱 · 하네스에는 그 답을 해 줄 호스트 코드가 없어서
+  //  답이 없으면 화면에 `label.you` 같은 키 이름이 그대로 보인다.)
+  function answerI18n() {
+    var all = window.__connectI18n;
+    if (!all) return false;
+    var locale = (window.__connectLocale || navigator.language || "en");
+    var ko = String(locale).toLowerCase().indexOf("ko") === 0;
+    var bundle = {};
+    var k;
+    for (k in all.en) bundle[k] = all.en[k];
+    if (ko) for (k in all.ko) bundle[k] = all.ko[k];
+    // 호스트가 자기에게 맞지 않는 문구를 바꿀 수 있다 (예: 데스크톱의 "VS Code 설정 열기").
+    var over = window.__connectI18nOverride;
+    if (over) {
+      for (k in (over.en || {})) bundle[k] = over.en[k];
+      if (ko) for (k in (over.ko || {})) bundle[k] = over.ko[k];
+    }
+    setTimeout(function () {
+      window.dispatchEvent(new MessageEvent("message", {
+        data: { type: "i18n:update", bundle: bundle, locale: ko ? "ko-KR" : "en-US" }
+      }));
+    }, 0);
+    return true;
+  }
+  function send(msg) {
+    if (msg && msg.type === "i18n:get" && answerI18n()) return;
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(msg));
+    } else if (window.chrome && window.chrome.webview) {
+      window.chrome.webview.postMessage(msg);
+    }
+  }
+  window.acquireVsCodeApi = function () {
+    return {
+      getState: function () { return state; },
+      setState: function (s) { state = s; return s; },
+      postMessage: send
+    };
+  };
+  // 호스트 → 화면: 데스크톱 · 하네스는 `window.__onMessage('<json>')` 로 넣는다.
+  // 원본 화면은 `message` 이벤트를 듣는다 — 그 사이를 잇는다.
+  window.__onMessage = function (raw) {
+    var data = raw;
+    if (typeof raw === "string") {
+      try { data = JSON.parse(raw); } catch (e) { return false; }
+    }
+    window.dispatchEvent(new MessageEvent("message", { data: data }));
+    return true;
+  };
+})();
+"#;
+
+/// `init` 메시지 — 원본 `ui-init` 의 첫 줄.
+pub fn init_message(settings: &Settings) -> Value {
+    json!({
+        "type": "init",
+        "settings": {
+            "engine": settings.engine.as_str(),
+            "baseUrl": settings.base_url,
+            "model": settings.model,
+            "mode": settings.mode.as_str(),
+            "permissionMode": settings.permission_mode.as_str(),
+            "outputLanguage": settings.output_language.as_str(),
+            "language": settings.language.as_str(),
+            "maxIterations": settings.max_iterations,
+            "maxTokens": settings.max_tokens,
+        },
+        "modes": ["plan", "edit", "multi-edit", "run"],
+        "permissionModes": ["readOnly", "workspaceWrite", "dangerFullAccess"],
+        "engines": ["openai-compat", "anthropic"],
+        "slashCommands": crate::slash::SlashCommandRegistry::new().quickpicks(),
+    })
+}
+
+/// `i18n:update` 페이로드 — 원본 `UiHtmlCommand.ts::renderUiI18n` (help 가 광고하는 `ui-i18n` 커맨드,
+/// 원본 C# `UiHtmlLoader.LoadI18n` 이 이 커맨드를 부른다). 반환 형태는 원본과 같게 `{type,bundle,locale}`.
+///
+/// shortcut: 번들 사본(`webview/i18n/{en,ko}.json`, 155키) 은 원본(227키) 보다 작다 —
+/// plan/정리.md L1709 "원본 ko/en 번들을 옮기고" 가 🟡 로 이미 등재한 자리. 여기는 커맨드 배선만.
+pub fn i18n_message(settings: &Settings, host_language: &Option<String>) -> Value {
+    let locale = i18n::resolve_language(settings.language, host_language.as_deref().unwrap_or(""));
+    let en: Value =
+        serde_json::from_str(include_str!("../../webview/i18n/en.json").trim()).unwrap_or(json!({}));
+    let bundle = if locale == Language::Ko {
+        // 원본 `webviewI18nBundle`: ko 는 `{ ...en, ...ko }`.
+        let ko: Value =
+            serde_json::from_str(include_str!("../../webview/i18n/ko.json").trim()).unwrap_or(json!({}));
+        let mut merged = en;
+        if let (Some(m), Some(k)) = (merged.as_object_mut(), ko.as_object()) {
+            for (k, v) in k {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        merged
+    } else {
+        en
+    };
+    json!({ "type": "i18n:update", "bundle": bundle, "locale": locale.as_str() })
+}
+
+/// `modelsList` 메시지 — 원본 `ui-init` 의 두 번째 줄.
+/// 원본 `main.js` 계약은 `{ value: [모델이름...], selected }` 이다.
+pub fn models_list_message(settings: &Settings) -> Value {
+    let selected = settings.model.clone();
+    json!({ "type": "modelsList", "value": [], "selected": selected })
+}
+
+/// 새 대화 — 원본 `ui-session new`.
+pub fn session_new_message() -> Value {
+    json!({ "type": "session", "action": "new", "sessionId": null })
+}
+
+/// 지금 대화를 다시 그림 — 원본 `ui-session restore`.
+pub fn session_restore_message(_session_file: &std::path::Path) -> Value {
+    json!({ "type": "session", "action": "restore" })
+}
+
+/// 대화 열기 — 원본 `ui-session load <id>`.
+pub fn session_load_message(session_file: &std::path::Path, id: &str) -> Value {
+    let history = read_session_history(session_file, id);
+    json!({
+        "type": "session",
+        "action": "load",
+        "sessionId": id,
+        "history": history,
+    })
+}
+
+/// 세션 파일에서 대화 이력을 읽는다.
+fn read_session_history(session_file: &std::path::Path, id: &str) -> Vec<Value> {
+    let raw = match std::fs::read_to_string(session_file) {
+        Ok(r) => r,
+        Err(_) => return vec![],
+    };
+    let v: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return vec![],
+    };
+    v["conversations"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["id"] == id))
+        .map(|c| {
+            c["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+
+    #[test]
+    fn i18n_message_shape_matches_the_original() {
+        // 원본 renderUiI18n 의 반환 필드 3개 + ko 는 {...en, ...ko}.
+        let s = Settings::default();
+        let en = i18n_message(&s, &None);
+        assert_eq!(en["type"], json!("i18n:update"));
+        assert_eq!(en["locale"], json!("en"), "원본은 호스트 값이 없으면 영어로 떨어뜨린다");
+        let ko = i18n_message(&s, &Some("ko-KR".into()));
+        assert_eq!(ko["locale"], json!("ko"));
+        assert!(ko["bundle"].as_object().unwrap().len() >= en["bundle"].as_object().unwrap().len());
+        assert_eq!(en["bundle"]["app.name"], json!("CONNECT Code"));
+    }
+
+    #[test]
+    fn init_message_shape() {
+        let s = Settings::default();
+        let m = init_message(&s);
+        assert_eq!(m["type"], "init");
+        assert_eq!(m["settings"]["engine"], "openai-compat");
+        assert!(m["modes"].as_array().unwrap().len() == 4);
+    }
+
+    #[test]
+    fn page_has_asset_base() {
+        let html = page_html(&Some("https://connect-code.invalid/".into())).unwrap();
+        assert!(html.contains("https://connect-code.invalid/"));
+        assert!(html.contains("<!DOCTYPE html>"));
+    }
+
+    #[test]
+    fn page_has_session_picker() {
+        // U1 — 원본 화면: 세션 목록을 요청하고(`requestSessionList`), 받은 목록을
+        // 그리며(`sessionList`), 고른 세션을 연다(`loadSession`).
+        let html = page_html(&None).unwrap();
+        assert!(html.contains("requestSessionList"));
+        assert!(html.contains("case \"sessionList\""));
+        assert!(html.contains("loadSession"));
+    }
+
+    #[test]
+    fn page_has_export() {
+        // U2 — 원본 화면: 내보내기 버튼이 호스트에 `exportChat` 을 보낸다.
+        let html = page_html(&None).unwrap();
+        assert!(html.contains("exportButton"));
+        assert!(html.contains("exportChat"));
+    }
+
+    #[test]
+    fn inline_page_is_self_contained() {
+        // 자리 표시가 남지 않고, 외부 자산을 가리키지 않으며, 심이 messaging.js 보다 앞에 있다.
+        let html = page_html(&None).unwrap();
+        for p in ["__NONCE__", "__CSP_SOURCE__", "__STYLE_URI__", "__MESSAGING_URI__", "__FORMATTER_URI__", "__MAIN_URI__"] {
+            assert!(!html.contains(p), "placeholder left: {p}");
+        }
+        assert!(!html.contains(" src=\""), "inline page must not load external scripts");
+        let shim = html.find("window.acquireVsCodeApi = function").expect("shim");
+        let messaging = html.find("window.ConnectMessaging =").expect("messaging.js");
+        assert!(shim < messaging);
+        assert!(html.contains("window.__onMessage"));
+        // 모든 스크립트가 CSP 가 허용하는 같은 nonce 를 단다.
+        let nonce = html.split("'nonce-").nth(1).unwrap().split('\'').next().unwrap().to_string();
+        assert_eq!(html.matches("<script").count(), html.matches(&format!("<script nonce=\"{nonce}\">")).count());
+    }
+    #[test]
+    fn session_load_message_carries_history() {
+        // `ui-session load` 가 이력을 실어 웹뷰에 넘긴다.
+        let dir = std::env::temp_dir().join(format!("connect-wv-sess-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("session.json");
+        std::fs::write(
+            &file,
+            r#"{ "conversations": [ { "id": "c1", "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "hello" }
+            ] } ] }"#,
+        )
+        .unwrap();
+        let m = session_load_message(&file, "c1");
+        assert_eq!(m["action"], "load");
+        let h = m["history"].as_array().unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0]["role"], "user");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn describe_stop_connection() {
+        let d = describe_run_stop("error", Some("fetch failed"), Language::Ko).unwrap();
+        assert!(d.contains("통신하지 못해"));
+    }
+
+    #[test]
+    fn describe_stop_aborted() {
+        let d = describe_run_stop("aborted", None, Language::Ko).unwrap();
+        assert!(d.contains("중지"));
+    }
+}

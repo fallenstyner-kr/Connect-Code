@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<title>CONNECT Code</title>
+<style>
+  /*
+   * Plan 135 D-2: C#은 전달만 하고 그리기는 전부 여기서 한다. 색은 VS 테마에서 받아
+   * CSS 변수로 들어온다 — 어두운 셸 안에 흰 패널이 뜨는 것이 이 저장소가 데스크톱에서
+   * 이미 한 번 고친 결함이다.
+   */
+  :root {
+    --bg: #1e1e1e; --fg: #d4d4d4; --muted: #9a9a9a; --accent: #0e639c;
+    --panel: #252526; --border: #3c3c3c; --danger: #f14c4c; --ok: #4ec9b0;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--fg); display: flex; flex-direction: column;
+    font: 13px/1.5 "Segoe UI", system-ui, sans-serif;
+  }
+  #log { flex: 1; overflow-y: auto; padding: 8px; }
+  .row { margin-bottom: 6px; white-space: pre-wrap; word-break: break-word; }
+  .role { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  .assistant { }
+  .status { color: var(--muted); }
+  .tool { color: var(--ok); }
+  .error { color: var(--danger); }
+  /* 모르는 이벤트는 회색 한 줄로. 버리지 않는 것이 규칙이다(Plan 134 §5.1). */
+  .unknown { color: #6a6a6a; font-family: Consolas, monospace; font-size: 11px; }
+  #ask { border-top: 1px solid var(--border); background: var(--panel); padding: 8px; display: none; }
+  #ask.show { display: block; }
+  #ask .q { margin-bottom: 6px; }
+  #ask .crit { color: var(--danger); font-weight: 600; }
+  #bar { border-top: 1px solid var(--border); padding: 8px; display: flex; gap: 6px; }
+  textarea {
+    flex: 1; resize: none; height: 54px; background: var(--bg); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 3px; padding: 6px; font: inherit;
+  }
+  button {
+    background: var(--accent); color: #fff; border: 0; border-radius: 3px;
+    padding: 6px 12px; cursor: pointer; font: inherit;
+  }
+  button.secondary { background: #3a3d41; }
+  button:disabled { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+  <div id="log"></div>
+  <div id="ask">
+    <div class="q" id="askText"></div>
+    <div id="askButtons"></div>
+  </div>
+  <div id="bar">
+    <textarea id="input" placeholder="무엇을 할까요? (Ctrl+Enter 로 전송)"></textarea>
+    <button id="send">보내기</button>
+    <button id="stop" class="secondary" disabled>멈춤</button>
+  </div>
+<script>
+(function () {
+  var log = document.getElementById("log");
+  var input = document.getElementById("input");
+  var send = document.getElementById("send");
+  var stop = document.getElementById("stop");
+  var ask = document.getElementById("ask");
+  var askText = document.getElementById("askText");
+  var askButtons = document.getElementById("askButtons");
+  var streaming = null;
+
+  function post(msg) {
+    if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify(msg));
+  }
+
+  function atBottom() {
+    // Plan 135 D-5: 사용자가 위로 올려 읽는 중이면 따라가지 않는다.
+    return log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  }
+
+  function add(cls, text, label) {
+    var stick = atBottom();
+    var row = document.createElement("div");
+    row.className = "row " + cls;
+    if (label) {
+      var r = document.createElement("div");
+      r.className = "role";
+      r.textContent = label;
+      row.appendChild(r);
+    }
+    var body = document.createElement("span");
+    body.textContent = text;
+    row.appendChild(body);
+    log.appendChild(row);
+    if (stick) log.scrollTop = log.scrollHeight;
+    return body;
+  }
+
+  function appendDelta(text) {
+    var stick = atBottom();
+    if (!streaming) streaming = add("assistant", "", "assistant");
+    streaming.textContent += text;
+    if (stick) log.scrollTop = log.scrollHeight;
+  }
+
+  function showAsk(payload) {
+    askText.innerHTML = "";
+    var title = document.createElement("div");
+    if (payload.kind === "permission") {
+      title.className = payload.critical ? "crit" : "";
+      title.textContent = (payload.critical ? "[위험] " : "") + "승인 필요: " + (payload.tool || "") +
+        (payload.message ? " — " + payload.message : "");
+    } else {
+      title.textContent = payload.message || "질문";
+    }
+    askText.appendChild(title);
+    askButtons.innerHTML = "";
+    if (payload.kind === "permission") {
+      button("승인", function () { post({ type: "permission", requestId: payload.requestId, approved: true }); hideAsk(); });
+      button("거부", function () { post({ type: "permission", requestId: payload.requestId, approved: false }); hideAsk(); }, true);
+    } else {
+      var box = document.createElement("input");
+      box.type = "text";
+      box.style.cssText = "width:100%;margin-bottom:6px;background:var(--bg);color:var(--fg);border:1px solid var(--border);padding:5px;";
+      askButtons.appendChild(box);
+      button("답하기", function () { post({ type: "question", questionId: payload.questionId, answer: box.value }); hideAsk(); });
+      box.focus();
+    }
+    ask.classList.add("show");
+  }
+
+  function button(label, onClick, secondary) {
+    var b = document.createElement("button");
+    b.textContent = label;
+    if (secondary) b.className = "secondary";
+    b.style.marginRight = "6px";
+    b.addEventListener("click", onClick);
+    askButtons.appendChild(b);
+    return b;
+  }
+
+  function hideAsk() { ask.classList.remove("show"); }
+
+  function setRunning(on) {
+    send.disabled = on;
+    stop.disabled = !on;
+    if (!on) streaming = null;
+  }
+
+  // C# → 웹뷰
+  window.connectEvent = function (json) {
+    var e;
+    try { e = JSON.parse(json); } catch (err) { return; }
+    switch (e.type) {
+      case "text-delta": appendDelta(e.text || ""); break;
+      case "tool-call": streaming = null; add("tool", "도구: " + (e.toolName || "?"), null); break;
+      case "status": streaming = null; add("status", e.message || "", null); break;
+      case "error": streaming = null; add("error", e.message || "", "error"); break;
+      case "summary": streaming = null; add("status", "끝 — " + (e.stopReason || ""), null); setRunning(false); break;
+      case "permission-request": streaming = null; showAsk({ kind: "permission", requestId: e.requestId, tool: e.toolName, message: e.message, critical: e.critical }); break;
+      case "user-question": streaming = null; showAsk({ kind: "question", questionId: e.questionId, message: e.message }); break;
+      case "host-notice": streaming = null; add("status", e.message || "", null); break;
+      case "host-error": streaming = null; add("error", e.message || "", "오류"); setRunning(false); break;
+      case "host-running": setRunning(!!e.running); break;
+      case "host-user": add("status", e.message || "", "you"); break;
+      default:
+        // 모르는 타입도 버리지 않는다.
+        add("unknown", e.raw || JSON.stringify(e), null);
+    }
+  };
+
+  send.addEventListener("click", function () {
+    var text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    hideAsk();
+    post({ type: "send", text: text });
+  });
+  stop.addEventListener("click", function () { post({ type: "stop" }); });
+  input.addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); send.click(); }
+  });
+
+  post({ type: "ready" });
+})();
+</script>
+</body>
+</html>

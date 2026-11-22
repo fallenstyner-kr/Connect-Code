@@ -1,0 +1,24 @@
+[package]
+name = "connect-harness"
+description = "CONNECT Code Rust harness — WebView2 button-click verification host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "connect-harness"
+path = "src/main.rs"
+
+[dependencies]
+# 데스크톱과 같은 페이지(page_html)를 싣기 위해 엔진 라이브러리를 쓴다.
+connect-engine = { path = "../engine" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+uuid = { workspace = true }
+wry = "0.57"
+tao = "0.35"
+
+[target.'cfg(windows)'.dependencies]
+webview = { workspace = true }

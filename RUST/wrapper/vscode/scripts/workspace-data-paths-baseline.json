@@ -1,0 +1,14 @@
+{
+  "mode": "report",
+  "total": 10,
+  "byKind": {
+    "literal-join": 10
+  },
+  "byFile": {
+    "src/cowork/storage/CoworkStore.ts": 1,
+    "src/engine/runtime/SubagentRunner.ts": 4,
+    "src/engine/runtime/WorkerHeartbeat.ts": 1,
+    "src/engine/runtime/WorktreeManager.ts": 3,
+    "src/ui/slashCommands/SlashCommandRegistry.ts": 1
+  }
+}

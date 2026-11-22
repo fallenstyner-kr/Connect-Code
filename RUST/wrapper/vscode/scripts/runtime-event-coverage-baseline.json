@@ -1,0 +1,53 @@
+{
+  "$comment": [
+    "호스트별로 **지금 다루지 않는** RuntimeEvent 와 그 이유 — Plan 142.",
+    "",
+    "왜 이 파일이 있나: 이 저장소가 실제로 치른 대가 때문이다.",
+    "",
+    "  \"확장(SidebarChatProvider)은 agentStatus 를 예전부터 그리는데 데스크톱만 case 가",
+    "   [없었다]\" — desktop/src/agent/DesktopAgentRuntime.ts",
+    "",
+    "엔진이 이벤트를 하나 더하면 호스트들이 각자 따라가야 하는데, 한 곳만 빠뜨려도 아무",
+    "게이트가 잡지 못했다. 빠뜨린 호스트에서는 그 이벤트가 **조용히 사라진다** — 오류도",
+    "로그도 없이 화면에서 없어질 뿐이라, 결함인지 설계인지 사용자가 구분할 수 없다.",
+    "",
+    "이 파일은 오늘의 상태를 고정한다. 새 이벤트가 생겼는데 어느 호스트가 다루지 않으면",
+    "`test/runtime-event-host-coverage.test.ts` 가 떨어진다. 의도한 생략이라면 여기에",
+    "**이유와 함께** 적어야 통과한다 — 이유를 적게 하는 것이 이 파일의 핵심이다.",
+    "",
+    "반대 방향도 잡는다: 여기 적힌 것을 호스트가 다루기 시작하면 항목이 낡은 것이므로",
+    "그것도 떨어진다. 자라기만 하는 베이스라인은 아무것도 지키지 않는다."
+  ],
+  "hosts": {
+    "shared": {
+      "$label": "src/ui/host/ — VS Code 확장과 VS2022 가 함께 쓴다",
+      "paths": ["src/ui/host"],
+      "unhandled": {
+        "trace-step": "진단용 추적이다. 대화 화면에 그리면 도구 한 번에 카드가 여러 장 쌓인다 — 실행 로그(ExecutionLogStore)가 받는다.",
+        "workflow-update": "이 경로는 이벤트가 아니라 WorkflowStore 를 직접 읽어 `workflow` 카드를 만든다(SidebarChatProvider.postWorkflowStatus / CLI 의 ui-init). 같은 것을 두 통로로 받으면 카드가 두 번 갱신된다."
+      }
+    },
+    "desktop": {
+      "$label": "desktop/src/agent/ — Electron 호스트",
+      "paths": ["desktop/src/agent"],
+      "unhandled": {
+        "permission-request": "데스크톱은 승인을 **이벤트가 아니라 콜백**으로 받는다 — `DesktopInteractiveBridge implements PermissionPrompter`(agentRunShared.ts). 의도된 구조 차이다.",
+        "permission-result": "위와 같다. 결과도 콜백의 반환값으로 흐른다.",
+        "user-question": "위와 같다 — `DesktopInteractiveBridge implements UserQuestionHandler`.",
+        "user-answer": "위와 같다.",
+        "usage": "확인되지 않음. 게이지 분모는 `contextWindow` → `run.context` 로 받는다(Plan 167 F-12). 분자(입력 추정)는 컴포저의 초안 추정이라 이 이벤트를 쓰지 않는다.",
+        "message-stop": "그릴 것이 없는 이벤트다. 공용 포워더도 일부러 아무것도 내지 않는다(실행 도중에 화면이 끝난 것처럼 보이기 때문).",
+        "trace-step": "진단용 추적. 공용 포워더와 같은 이유.",
+        "failure": "확인되지 않음.",
+        "laneEvent": "확인되지 않음.",
+        "progress": "확인되지 않음. 데스크톱은 `status` 로 진행을 그린다.",
+        "promptDelivery": "확인되지 않음.",
+        "reasoning-delta": "확인되지 않음. 데스크톱에 사고 표시 채널이 있는지 확인하지 못했다.",
+        "retry": "확인되지 않음.",
+        "session": "확인되지 않음. 데스크톱은 세션을 자기 저장소로 관리한다.",
+        "taskState": "확인되지 않음.",
+        "userMessage": "확인되지 않음."
+      }
+    }
+  }
+}

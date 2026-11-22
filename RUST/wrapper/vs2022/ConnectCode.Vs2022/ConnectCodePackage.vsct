@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <Extern href="stdidcmd.h" />
+  <Extern href="vsshlids.h" />
+
+  <Commands package="guidConnectCodePackage">
+    <Buttons>
+      <!-- 보기 > 다른 창 아래에 둔다. VS2022 에서 사용자가 도구 창을 찾는 관습적 위치다. -->
+      <Button guid="guidConnectCodeCmdSet" id="ShowChatWindowCommandId" priority="0x0100" type="Button">
+        <Parent guid="guidSHLMainMenu" id="IDG_VS_WNDO_OTRWNDWS1" />
+        <Strings>
+          <ButtonText>CONNECT Code</ButtonText>
+        </Strings>
+      </Button>
+      <!--
+        편집기에서 마우스 오른쪽 버튼. VS Code 확장도 같은 자리에 둔다 — 코드를 고른 채
+        묻는 것이 이 기능의 유일한 쓰임이라, 메뉴 모음보다 여기가 손에 가깝다.
+      -->
+      <Button guid="guidConnectCodeCmdSet" id="AskAboutSelectionCommandId" priority="0x0100" type="Button">
+        <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_CODEWIN" />
+        <Strings>
+          <ButtonText>CONNECT Code 에 묻기</ButtonText>
+        </Strings>
+      </Button>
+    </Buttons>
+  </Commands>
+
+  <Symbols>
+    <GuidSymbol name="guidConnectCodePackage" value="{6f2c1d84-5b3a-4e7d-9c8f-1a2b3c4d5e6f}" />
+    <GuidSymbol name="guidConnectCodeCmdSet" value="{9c8d7e6f-5a4b-4c3d-2e1f-0a9b8c7d6e5f}">
+      <IDSymbol name="ShowChatWindowCommandId" value="0x0100" />
+      <IDSymbol name="AskAboutSelectionCommandId" value="0x0101" />
+    </GuidSymbol>
+  </Symbols>
+</CommandTable>

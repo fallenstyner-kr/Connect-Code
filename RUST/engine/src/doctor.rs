@@ -1,0 +1,209 @@
+//! doctor — 원본 `src/cli` 의 `probeProvider()`/`doctor` 명령 핵심.
+//!
+//! 엔드포인트 도달 판정:
+//! - `reachable` — 2xx 응답(모델 목록 포함)
+//! - `unreachable` — 4xx/5xx 또는 네트워크 에러
+//! - `unknown` — 판정 불가(설정 없음 등)
+//!
+//! 원본과 동등하게:
+//! - `serverProbe` 상태 줄(`reachable`/`unreachable`/`unknown`)
+//! - `preSendGate` 상태 줄(도달 시 `open`, 미도달 시 `blocked`)
+//! - 설정 모델이 목록에 없는지 경고(`modelNotInList`)
+//! - `optionalFeatureStatus` 5개 키
+//! - 관리 `.gitignore` 줄 보고
+
+use crate::config::Settings;
+use serde_json::{json, Value};
+
+/// 도달 판정 결과 — 원본 `probeProvider()` 의 반환.
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    /// 2xx 도달 여부.
+    pub reachable: bool,
+    /// HTTP 상태 코드 — 네트워크 에러면 `None`.
+    pub status: Option<u16>,
+    /// 모델 목록 — 도달 시.
+    pub models: Vec<String>,
+    /// 에러 문구 — 비도달 시.
+    pub error: Option<String>,
+    /// 소요(ms).
+    pub elapsed_ms: u64,
+}
+
+impl ProbeResult {
+    /// `reachable` · `unreachable` · `unknown` — 원본 `serverProbe` 상태.
+    pub fn server_probe_status(&self) -> &'static str {
+        if self.reachable {
+            "reachable"
+        } else if self.status.is_some() {
+            "unreachable"
+        } else {
+            "unknown"
+        }
+    }
+
+    /// `open` · `blocked` — 원본 `preSendGate` 상태.
+    pub fn pre_send_gate(&self) -> &'static str {
+        if self.reachable {
+            "open"
+        } else {
+            "blocked"
+        }
+    }
+
+    /// 설정 모델이 목록에 없는지 — 원본 `modelNotInList` 경고.
+    pub fn model_not_in_list(&self, model: &str) -> bool {
+        self.reachable && !model.is_empty() && !self.models.iter().any(|m| m == model)
+    }
+}
+
+/// doctor 보고서 — 원본 `doctor` 명령의 출력.
+pub fn doctor_report(settings: &Settings, probe: &ProbeResult) -> Value {
+    let model = settings.model.clone();
+    // 원본 doctor 는 이 합성 텍스트를 쓰기 전에 calendar/agentUniversity/telegram/otel/oauth
+    // 다섯 줄을 그 자격(certificate-aware) 버전으로 따로 출력한다 — 그래서 합성 텍스트에서는
+    // 같은 정보를 두 번 화면에 올리지 않도록 그 키들을 걷어낸다 (원본 DOCTOR_LINES_ALREADY_PRINTED).
+    let all_lines = crate::optional_feature_status::optional_feature_lines(&settings.raw);
+    let optional: Vec<&String> = all_lines
+        .iter()
+        .filter(|l| !crate::optional_feature_status::DOCTOR_LINES_ALREADY_PRINTED.contains(&l.split(':').next().unwrap_or("")))
+        .collect();
+    // 관리 .gitignore 줄 — 원본 보고.
+    let gitignore_lines = managed_gitignore_lines();
+    json!({
+        "ok": probe.reachable,
+        "engine": settings.engine.as_str(),
+        "baseUrl": settings.base_url,
+        "model": model,
+        "serverProbe": probe.server_probe_status(),
+        "preSendGate": probe.pre_send_gate(),
+        "status": probe.status,
+        "elapsedMs": probe.elapsed_ms,
+        "models": probe.models,
+        "modelNotInList": probe.model_not_in_list(&model),
+        "error": probe.error,
+        "optionalFeatureStatus": optional,
+        "gitignore": {
+            "managed": true,
+            "lines": gitignore_lines,
+        },
+    })
+}
+
+/// 관리 `.gitignore` 줄 — 원본 doctor 의 보고.
+pub fn managed_gitignore_lines() -> Vec<&'static str> {
+    vec![
+        ".connect-code/",
+        "LOG/",
+        "*.log",
+        ".env",
+        "node_modules/",
+        "target/",
+        "dist/",
+        "forge-out/",
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{EngineId, Settings};
+
+    fn reachable_probe() -> ProbeResult {
+        ProbeResult {
+            reachable: true,
+            status: Some(200),
+            models: vec!["gpt-4".into(), "gpt-3.5".into()],
+            error: None,
+            elapsed_ms: 120,
+        }
+    }
+
+    fn http_unreachable() -> ProbeResult {
+        ProbeResult {
+            reachable: false,
+            status: Some(401),
+            models: Vec::new(),
+            error: Some("HTTP 401".into()),
+            elapsed_ms: 80,
+        }
+    }
+
+    fn net_unreachable() -> ProbeResult {
+        ProbeResult {
+            reachable: false,
+            status: None,
+            models: Vec::new(),
+            error: Some("connection refused".into()),
+            elapsed_ms: 5000,
+        }
+    }
+
+    #[test]
+    fn server_probe_status_reachable() {
+        assert_eq!(reachable_probe().server_probe_status(), "reachable");
+    }
+
+    #[test]
+    fn server_probe_status_unreachable_http() {
+        assert_eq!(http_unreachable().server_probe_status(), "unreachable");
+    }
+
+    #[test]
+    fn server_probe_status_unknown_network() {
+        // 네트워크 에러(status None) — 원본은 `unknown` 으로 구분.
+        assert_eq!(net_unreachable().server_probe_status(), "unknown");
+    }
+
+    #[test]
+    fn pre_send_gate_open_when_reachable() {
+        assert_eq!(reachable_probe().pre_send_gate(), "open");
+    }
+
+    #[test]
+    fn pre_send_gate_blocked_when_not() {
+        assert_eq!(http_unreachable().pre_send_gate(), "blocked");
+        assert_eq!(net_unreachable().pre_send_gate(), "blocked");
+    }
+
+    #[test]
+    fn model_not_in_list_warns() {
+        let p = reachable_probe();
+        assert!(p.model_not_in_list("claude-3"));
+        assert!(!p.model_not_in_list("gpt-4"));
+        // 비도달이면 경고 안 함.
+        assert!(!http_unreachable().model_not_in_list("gpt-4"));
+    }
+
+    #[test]
+    fn doctor_report_shape() {
+        let mut s = Settings::default();
+        s.engine = EngineId::OpenaiCompat;
+        s.base_url = "http://localhost:11434/v1".into();
+        s.model = "gpt-4".into();
+        let r = doctor_report(&s, &reachable_probe());
+        assert_eq!(r["serverProbe"], "reachable");
+        assert_eq!(r["preSendGate"], "open");
+        assert_eq!(r["modelNotInList"], false);
+        // 원본 규칙: 이 5개 키는 doctor 가 따로 출력하므로 합성 텍스트에서 걸러진다.
+        let lines = r["optionalFeatureStatus"].as_array().unwrap();
+        assert_eq!(lines.len(), 7, "12줄 중 calendar/agentUniversity/telegram/otel/oauth 5줄 제외");
+        assert!(lines.iter().any(|l| l.as_str().unwrap().starts_with("grpc: disabled")));
+        assert!(!lines.iter().any(|l| l.as_str().unwrap().starts_with("calendar:")));
+        assert_eq!(r["gitignore"]["managed"], true);
+        assert!(r["gitignore"]["lines"].as_array().unwrap().len() > 0);
+    }
+
+    #[test]
+    fn doctor_report_unreachable_shape() {
+        let mut s = Settings::default();
+        s.engine = EngineId::OpenaiCompat;
+        s.base_url = "http://localhost:9999/v1".into();
+        s.model = "m".into();
+        let r = doctor_report(&s, &net_unreachable());
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["serverProbe"], "unknown");
+        assert_eq!(r["preSendGate"], "blocked");
+        assert!(r["error"].as_str().unwrap().contains("connection refused"));
+    }
+}

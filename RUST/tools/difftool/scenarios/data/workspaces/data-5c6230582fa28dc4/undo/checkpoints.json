@@ -1,0 +1,132 @@
+[
+  {
+    "id": "undo-1795016145497-4-101cc12c",
+    "workspaceRoot": "D:\\0.Rust\\CONNECT-Code-Rust\\RUST\\tools\\difftool\\scenarios\\data",
+    "sessionId": "session-1795016145407-3-476e21c7",
+    "prompt": "say ok",
+    "mode": "auto",
+    "activeProfileId": "default-openai-compatible",
+    "status": "committed",
+    "createdAt": "2026-11-18T15:35:45.499Z",
+    "beforeSessionBlob": {
+      "sha256": "273db355642efe150058c13c717d50e93b9118093a5b40e9c1685d7e838bcd74",
+      "bytes": 320,
+      "encoding": "utf8"
+    },
+    "files": [],
+    "warnings": [],
+    "nonReversibleEffects": [],
+    "afterSettled": true,
+    "runId": "run-1795016145623-6-49bf4c5e",
+    "afterSessionBlob": {
+      "sha256": "048b6514f479650d55ebb0c8de4580ebd49b5cf61c9f95ea181f0cbe42d315d5",
+      "bytes": 5690,
+      "encoding": "utf8"
+    },
+    "committedAt": "2026-11-18T15:35:47.832Z"
+  },
+  {
+    "id": "undo-1795016148865-3-2804dd4c",
+    "workspaceRoot": "D:\\0.Rust\\CONNECT-Code-Rust\\RUST\\tools\\difftool\\scenarios\\data",
+    "sessionId": "session-1795016145407-3-476e21c7",
+    "prompt": "say ok",
+    "mode": "auto",
+    "activeProfileId": "default-openai-compatible",
+    "status": "committed",
+    "createdAt": "2026-11-18T15:35:48.865Z",
+    "beforeSessionBlob": {
+      "sha256": "048b6514f479650d55ebb0c8de4580ebd49b5cf61c9f95ea181f0cbe42d315d5",
+      "bytes": 5690,
+      "encoding": "utf8"
+    },
+    "files": [],
+    "warnings": [],
+    "nonReversibleEffects": [],
+    "afterSettled": true,
+    "runId": "run-1795016149000-5-a348d95f",
+    "afterSessionBlob": {
+      "sha256": "b6ec33469921abed2aca1861756ff2583e83d0b503bc7ee9f20f397790a6ac9e",
+      "bytes": 8202,
+      "encoding": "utf8"
+    },
+    "committedAt": "2026-11-18T15:35:51.113Z"
+  },
+  {
+    "id": "undo-1795016383684-3-6c8b6f02",
+    "workspaceRoot": "D:\\0.Rust\\CONNECT-Code-Rust\\RUST\\tools\\difftool\\scenarios\\data",
+    "sessionId": "session-1795016145407-3-476e21c7",
+    "prompt": "say ok",
+    "mode": "auto",
+    "activeProfileId": "default-openai-compatible",
+    "status": "committed",
+    "createdAt": "2026-11-18T15:39:43.684Z",
+    "beforeSessionBlob": {
+      "sha256": "b6ec33469921abed2aca1861756ff2583e83d0b503bc7ee9f20f397790a6ac9e",
+      "bytes": 8202,
+      "encoding": "utf8"
+    },
+    "files": [],
+    "warnings": [],
+    "nonReversibleEffects": [],
+    "afterSettled": true,
+    "runId": "run-1795016383813-5-4e9532fe",
+    "afterSessionBlob": {
+      "sha256": "39537beebb9b20d662f838d3e785e8c19e6fd530aae443de5f2d854f2fcbc411",
+      "bytes": 10712,
+      "encoding": "utf8"
+    },
+    "committedAt": "2026-11-18T15:39:45.683Z"
+  },
+  {
+    "id": "undo-1795016386701-3-89828b9d",
+    "workspaceRoot": "D:\\0.Rust\\CONNECT-Code-Rust\\RUST\\tools\\difftool\\scenarios\\data",
+    "sessionId": "session-1795016145407-3-476e21c7",
+    "prompt": "say ok",
+    "mode": "auto",
+    "activeProfileId": "default-openai-compatible",
+    "status": "committed",
+    "createdAt": "2026-11-18T15:39:46.702Z",
+    "beforeSessionBlob": {
+      "sha256": "39537beebb9b20d662f838d3e785e8c19e6fd530aae443de5f2d854f2fcbc411",
+      "bytes": 10712,
+      "encoding": "utf8"
+    },
+    "files": [],
+    "warnings": [],
+    "nonReversibleEffects": [],
+    "afterSettled": true,
+    "runId": "run-1795016386829-5-5613b807",
+    "afterSessionBlob": {
+      "sha256": "ba6b97cac31c45932650002ced4c7def8a03a3a17c5c3200597a05b5066a1ce2",
+      "bytes": 13225,
+      "encoding": "utf8"
+    },
+    "committedAt": "2026-11-18T15:39:48.569Z"
+  },
+  {
+    "id": "undo-1795016389564-3-6ba62463",
+    "workspaceRoot": "D:\\0.Rust\\CONNECT-Code-Rust\\RUST\\tools\\difftool\\scenarios\\data",
+    "sessionId": "session-1795016145407-3-476e21c7",
+    "prompt": "say ok",
+    "mode": "auto",
+    "activeProfileId": "default-openai-compatible",
+    "status": "committed",
+    "createdAt": "2026-11-18T15:39:49.564Z",
+    "beforeSessionBlob": {
+      "sha256": "ba6b97cac31c45932650002ced4c7def8a03a3a17c5c3200597a05b5066a1ce2",
+      "bytes": 13225,
+      "encoding": "utf8"
+    },
+    "files": [],
+    "warnings": [],
+    "nonReversibleEffects": [],
+    "afterSettled": true,
+    "runId": "run-1795016389696-5-76a88a88",
+    "afterSessionBlob": {
+      "sha256": "a518e1482fd22c708c76c464e1cb68b84243da496b8cf4eec313230cf243cafa",
+      "bytes": 15738,
+      "encoding": "utf8"
+    },
+    "committedAt": "2026-11-18T15:39:51.179Z"
+  }
+]

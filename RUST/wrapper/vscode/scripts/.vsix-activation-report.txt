@@ -1,0 +1,5 @@
+extension: sh-82-lee.connect-code v1.7.9
+activate: ok (1347ms) · isActive=true
+commands: 15 declared · 15 registered
+views declared: 1 (connectCode.chatView)
+settings: 317 declared · 317 readable

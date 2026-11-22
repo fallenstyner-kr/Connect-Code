@@ -1,0 +1,202 @@
+# AGENTS.md
+
+## 1. Project Overview
+
+- 프로젝트 이름: `connect-code`
+- 목적: 로컬 LLM과 OpenAI-compatible 서버를 중심으로 동작하는 프라이빗 AI 코딩 에이전트
+- 현재 워크스페이스는 **Rust 재구현**(`RUST/`)이다. 원본(TypeScript/Node 엔진 + C# 호스트 + Electron)은 `D:\0.Mac_backup\CONNECT-Code_GUI` (커밋 `32965b8`, `v8.1.0-330`)에 있다 — `RUST/source-revision.md` 참조.
+- 호스트는 **셋**: CLI 엔진(`RUST/engine`) · WebView2 검증 하네스(`RUST/harness`) · 데스크톱 앱(`RUST/dektop`, tao/wry). 세 호스트가 `connect-engine` 하나를 공유한다.
+- 주요 언어/스택: Rust 2021 (serde · tokio · reqwest · tao/wry)
+- 실행 환경:
+  - OS: macOS / Linux / Windows (개발: Windows)
+  - Rust
+
+## 2. Golden Rules for Agents
+
+1. **먼저 읽고, 나중에 수정한다.**
+   - 관련 파일, README, package.json, 설정 파일을 먼저 확인한다.
+   - 전체 구조를 모른 채 대규모 리팩터링하지 않는다.
+
+2. **작게 수정하고 검증한다.**
+   - 요청 범위 밖의 변경은 하지 않는다.
+   - 한 번에 많은 파일을 바꾸기보다 작은 단위로 수정한다.
+
+3. **수정한 내용은 항상 기록을 남긴다.** 단, 어디에 남기는지가 정해져 있다.
+
+   | 파일 | 무엇을 쓰나 |
+   | --- | --- |
+   | `code-map.md` | **구조만.** 어떤 모듈이 무엇을 책임지고 어디에 있는가 |
+   | `source-revision.md` | **변경 이력.** 무엇이 언제 왜 바뀌었는가, 어떤 결함을 어떻게 고쳤는가 |
+   | `explan/` | 함수·모듈 상세와 테스트 목록 |
+
+   - 구조가 실제로 바뀌었으면 `code-map.md`의 **해당 절을 고친다**. 아래에 날짜 절을
+     덧붙이지 않는다.
+   - 판별 기준: **제목에 날짜를 쓰고 싶어졌다면 `source-revision.md`에 쓸 글이다.**
+   - 함수의 내용이 변경되었을때에는 explan폴더의 파일의 내용과 함수기능 정보등을 기록한다.
+
+4. **실행 가능한 결과를 남긴다.**
+   - 수정 후 가능한 테스트/린트/타입 체크를 실행한다.
+   - 실행하지 못한 검증은 이유와 대체 확인 방법을 보고한다.
+
+5. **비밀값을 절대 노출하지 않는다.**
+   - `.env`, API 키, 토큰, 인증서, 개인 정보는 출력/커밋하지 않는다.
+   - 예시는 반드시 더미 값으로 작성한다.
+
+6. **사용자 지시가 최우선이다.**
+   - 이 파일보다 사용자의 명시 지시가 우선한다.
+   - 하위 폴더에 더 가까운 AGENTS.md가 있으면 해당 규칙을 우선한다.
+
+7. **Temp 파일 (임시 파일)은 사용후 바로 삭제한다.**
+  - 임시파일은 임시파일 폴더(temp)에 작성한다.
+  - 임시폴더에 작성한 임시파일은 시험이 끝나는 즉시 삭제한다.
+
+## 3. Repository Map
+   - Rust 포트 구조: `RUST/codemap.md`를 참조한다.
+   - 원본(TypeScript/C#) 구조: `explan/00-INDEX.md`를 참조한다.
+   - 내용변경이 있을때 code-map 파일을 수정한다.
+
+## 4. Code Style
+
+- 명확한 이름을 사용한다.
+- 불필요하게 복잡한 추상화를 만들지 않는다.
+- 기존 코드 스타일을 우선한다.
+- 함수는 가능한 작게 유지한다.
+- 예외 처리는 구체적으로 한다.
+- 로그는 문제 해결에 필요한 수준으로 남기되, 비밀값은 마스킹한다.
+- 한국어 주석은 허용하되, 공개 라이브러리/오픈소스 코드라면 영어 주석을 우선한다.
+
+## 5. Rust Rules
+
+- 타입 힌트를 가능한 추가한다.
+- 파일/네트워크/프로세스 작업에는 예외 처리를 둔다.
+- 데이터 처리 코드는 인덱스/타임존/결측값을 명시적으로 처리한다.
+
+## 6. Frontend / Webview Rules
+
+- 접근성 기본 요소를 지킨다.
+- API 호출 실패, 로딩, 빈 데이터 상태를 처리한다.
+- 민감한 키를 프론트엔드 번들에 넣지 않는다.
+- UI 변경 시 모바일/데스크톱 레이아웃을 함께 고려한다.
+
+## 7. Security Rules
+
+- `.env`, `*.pem`, `*.key`, `id_rsa`, 토큰 파일은 커밋 금지.
+- 사용자 개인 정보, 계정, 이메일, 전화번호, 주소는 로그에 남기지 않는다.
+- 명령 실행, 파일 삭제, 대량 변경은 최소 권한 원칙을 따른다.
+- 외부 URL 다운로드 스크립트는 출처와 체크섬을 명시하는 것을 권장한다.
+- SQL/쉘 명령 조립 시 입력값 검증 또는 파라미터 바인딩을 사용한다.
+
+## 8. CONNECT Code Specific Rules
+
+### 8.1 Version Management
+
+- 버전은 `RUST/Cargo.toml`의 `[workspace.package] version` 하나에서 관리한다(하위 crate는 `version.workspace = true`).
+- 버전 갱신 규칙: `X.Y.Z` 기준. 메이저 업데이트는 `Y`를 1 올리고 `Z`를 0으로 리셋. 마이너(패치) 업데이트는 `Z`만 1 올림.
+- 예: `1.0.10` 다음 마이너는 `1.0.11`, 메이저는 `1.1.0`.
+- 갱신 전 반드시 현재 버전을 다시 읽는다(외부에서 수정될 수 있음). 다운그레이드 금지.
+
+### 8.2 Feature Flags
+
+- `Business Agent / Office UI`는 **범위에서 제거되었다(2026-08-08 사용자 지시).** "허락 전까지 보류"가 아니라 요구 사항 자체를 삭제한 것이다.
+
+### 8.3 Project Structure
+
+- CLI 구현의 출처는 `RUST/engine/src/main.rs`다. 원본 `src/cli/`는 이 워크스페이스에 없다.
+- 모든 설치는 global이 아니라 venv 또는 프로젝트 로컬 환경에서 진행한다.
+- 이 워크스페이스는 git 저장소가 **아니다** — 독립 복사본이다. 커밋/푸시는 원본 저장소(`D:\0.Mac_backup\CONNECT-Code_GUI`, 기본 브랜치 `master`)에서 사용자가 요청할 때만 수행한다.
+- `.connect-code/`는 런타임 상태(세션, goal/plan, workflow, undo)가 저장되는 폴더다. **실행 로그는 그 아래가 아니라 워크스페이스 루트의 `LOG/`에 쓴다**.
+
+## 9. Git / PR Instructions
+
+- 커밋 메시지 형식:
+
+```text
+[type] short summary
+
+- what changed
+- why changed
+- validation
+- swept        (결함 수정일 때만)
+```
+
+한쪽을 고치면 "이 결함은 해결됨"이라는 인상이 남아 나머지가 오히려 더 오래 방치된다.
+그리고 올바른 구현이 저장소 안에 이미 있다는 사실이 발견되지 않아, 다음 사람이 처음부터 설계한다.
+
+`NOT_CALLED_BY_RENDERER`가 쓰는 것과 같은 사고방식이다 — **사유와 함께 등재하고, 사유가 참이 아니게 되면 드러나게 한다.**
+
+- PR/작업 완료 보고에는 다음을 포함한다.
+  1. 변경 요약
+  2. 수정 파일 목록
+  3. 실행한 검증
+  4. 남은 리스크/주의점
+
+## 10. When Editing Existing Code
+
+1. 관련 파일을 찾는다.
+2. 실패 원인을 재현하거나 로그를 확인한다.
+3. 최소 수정안을 만든다.
+4. 테스트 또는 간단 실행으로 확인한다.
+5. 결과와 한계를 보고한다.
+
+## 11. When Adding New Features
+
+1. 요구사항을 짧게 정리한다.
+2. 기존 구조에서 들어갈 위치를 찾는다.
+3. 작은 MVP부터 구현한다.
+4. 설정/문서/테스트를 함께 갱신한다.
+5. 사용 예시를 남긴다.
+
+## 12. Forbidden Unless Explicitly Asked
+
+- 대규모 폴더 재구성
+- 의존성 대량 변경
+- 포맷터로 전체 파일 무차별 재포맷
+- 테스트 없이 핵심 로직 교체
+- 비밀값 출력 또는 커밋
+- 사용자 데이터 삭제
+- 라이선스/저작권 헤더 제거
+- VSIX 산출물 생성 (사용자 명시 전)
+
+## 13. Code Map
+
+- 코드를 변경하기 전에 코드의 현재 상태와 구조를 확인하기위해 code-map 파일을 읽는다(Rust 포트는 `RUST/codemap.md`, 원본은 `explan/00-INDEX.md`).
+- 항상 코드의 상태를 변경하거나 추가/삭제를 한 경우에는 code-map 파일을 항상 새로운 변경된 상태로 업데이트 한다.
+- `explan/` 폴더는 code-map보다 더 깊은 수준(실제 함수/클래스 이름, 입출력 파라미터, 로직)으로 **원본(TypeScript/C#)** 파일을 설명하는 문서다. 원본 코드를 변경/추가/삭제한 경우, 해당 파일을 다루는 `explan/` 문서(및 `/autopilot`·`/plan-execute`·`/goal`·`/ultrawork` 로직에 영향을 준 경우 `explan/loops/`의 관련 문서)도 함께 최신 상태로 갱신한다.
+- Rust 포트(`RUST/`) 변경은 `RUST/codemap.md`와 `RUST/source-revision.md`에 기록한다.
+
+## 14. Maintenance
+
+- AGENTS.md는 프로젝트가 바뀔 때 함께 갱신한다.
+- 불필요하게 긴 지시는 제거한다.
+- 실제로 에이전트가 따라야 하는 명령만 남긴다.
+- 루트 규칙과 하위 폴더 규칙이 충돌하지 않도록 관리한다.
+
+## 15. Recent Major Changes (2026-11-15)
+
+- **explan 기준 실행 대상 14건 구현 완료 (2026-11-16, p2~p16)**: 부분구현 8 + 미구현 6 — 각 항목의 원본 규칙 구현 + 실행 경로 배선. 상세 이력은 `RUST/source-revision.md` 2026-11-16 항목, 인벤토리는 `Report/QA-비교-2026-11-16-explan-실제구현.gaps.md`. 최종 실측: build EXIT=0 · engine 653 lib + 통합 14 스위트 0 실패 · 하네스 46/46 ALL PASS. **잔여 1건 = p3(G-02)** — 아래 "미수령" 항목 그대로. 백로그 14건은 계획 phase 수를 넘겨 미실행 (잔여 사유는 인벤토리 §C).
+- **G-04 (2026-11-16, p5) skill_mcp_* 3종 배선**: 도구 스펙+디스패치 등록 (48→51종). `SkillRecord.mcp` 필드 + frontmatter `mcp:` 블록 파서(`parse_mcp_block` — name 없으면 mcp 만 버림, args 인라인 JSON/YAML 리스트 둘 다), `SkillMcpManager::from_skill_index`/`sync_from_index`(매니저 생명주기 보존 — 원본은 생성자에서 SkillIndex 를 받는다), 호출 경로에서 shared_manager. start 는 stdio 는 실제 spawn, http 는 SSRF 검증만 (원본 그대로). 테스트 3건 (mcp 블록 파싱 / index→manager 파이프라인 / 도구 3종 디스패치 실경로). engine 613 lib + 통합 13 스위트 0 실패, 하네스 46/46.
+- **G-03 (2026-11-16, p4) apply_agent_merge 배선**: 스펙+디스패치 등록, `merge_order`(의존 순서), 원본 `applyAgentBranchMerges` 규칙(저장소 확인 → ref 검증 → merge → 충돌 시 abort → merged/failed/missing), 게이트 거절은 skipped·blocked:true. `ParallelAgentTaskStore::load`(agents.json) 추가. 테스트 4건.
+- **미수령 (p3 G-02)**: agent.rs 의 ContextInjectionHook·MemoryContextHook·SafeFetch 호출자는 여전히 0건 — p3 phase 는 완료로 표시됐지만 코드 배선이 확인되지 않았다 (아래 G-02 재실행 필요).
+
+- **G-01 (2026-11-16, p2) SkillIndex 를 명세 규칙으로**: `SkillIndex.search_input`(이름×3/설명×2/본문×1 가중치 정렬, 이름 전용 기본 1·그 외 5, 이름 정확 일치 1건일 때만 전체 본문·그 외 4KB 발췌) + `add_promoted_generated`(promoted 만, 기존 스킬 우선) 구현, `tools.rs::skill_lookup` 의 하드코딩 빈 응답을 실제 로더 경로(워크스페이스 SKILL.md + generated)로 교체. 테스트 4건. engine 606 lib + 통합 13 스위트 0 실패, 하네스 46/46. 인벤토리: `Report/QA-비교-2026-11-16-explan-실제구현.gaps.md`
+
+- **Phase 13 블랙박스 QA 잔여 (CLI 규약 · 비대화형 · 인코딩) — 2026-11-15 밤 (미릴리스, v1.7.12 위)**: 파서를 원본 규약으로 — 모르는 플래그·잘못된 값은 exit 2, `--help`/`--version`/`help <cmd>`/`--strict`(BUG-012·016). `--yes` 반영(non-critical 즉시 통과, BUG-010). tty에서 답 stdout / 진행 stderr 분리. `goal.rs::run` 결과에 `ok` 키(BUG-018). `read_file` BOM 디코딩(BUG-011). `streaming_sse.rs` 에 system 위치 검사(500) 회귀 시험 추가 — stub 은 이 결함을 통과시킨다. engine 596 lib + 통합 13 스위트 0 실패, 하네스 46/46.
+- **Phase 15 (v1.7.12) AUTO 모드 확인 규칙 (2026-11-16 사용자 결정)**: `auto` 는 유지하되 **삭제 명령과 작업공간 밖 쓰기는 항상 묻는다**(`permissions.rs::confirmation_reason`, trust 규칙으로도 건너뛰지 않음). `dangerFullAccess` · `--yes` 는 통과. 아래 항목들의 "기본 AUTO 모드의 무승인 삭제 미결정" 은 이로써 해소. engine 601 lib + desktop 25 + 통합 13개 스위트 0 실패, 하네스 46/46, 실제 모델 실측 포함.
+- **Phase 14 (v1.7.11) 데스크톱 설정 편집 · 세션 전환**: 설정 편집 모달은 `RUST/desktop/src/overlay.js`(Desktop 전용 덧씌움 — 공용 `webview/` 자산은 고치지 않는다). 세션 파일에 `active` 가 생겼고 `ui-session new|load` 가 실제로 대화를 바꾼다(`session.rs`). 내보내기 · VIM 동작, 프로필 · 스킬 · 음성 · 설정 가져오기는 미지원 안내. engine 599 lib + desktop 25 + 통합 13개 스위트 0 실패, 하네스 46/46. 아래 Phase 12 의 "남은 것" 중 설정 편집 · 세션 목록은 해소, **기본 AUTO 모드의 무승인 삭제는 미결정**.
+- **Phase 12 (v1.7.10) 실제 모델 QA 결함 수정 + 원본 화면 배선**: 다중 턴 실패(system 중복) · journal 2배 증가 · 폴더 간 세션 공유 · 오류 사유 소실 · `toolEnd` 계약 불일치 수정. 공용 화면은 **원본 자산**(`page_html()` 인라인)으로 전환 — 아래 "② 인라인 정본화" 기록은 그 이전 결정이다. engine 592 lib + desktop 21 + 통합 13개 스위트 0 실패, 하네스 46/46. **stub 만으로는 이 결함들이 드러나지 않는다** — 대화 루프를 바꾸면 `engine/tests/strict_template_server.rs` 를 함께 돌린다. 남은 것: 데스크톱 설정 편집 · 세션 목록 화면, 기본 AUTO 모드의 무승인 삭제. 보고서: `Report/QA-종합-2026-11-15-블랙박스-실모델.md`
+- **Phase 0 대화 루프 5종 완료**: L-03 스트리밍 SSE 파싱(가짜 SSE 서버 4항목 + abort 1초) · L-05 p16_admission 배선(조종 분류 통일) · L-13 모드별 도구 노출(readOnly 트림) · L-14 생성 파라미터(top_p/top_k/reasoning_effort 실제 HTTP 요청) · L-15 /plan-execute 목적 전달. **발견·수정 결함 2건**: save_history 가 system 메시지 포함해 세서 user 메시지 유실, ControlDrain::None 이 큐에 남은 후속 프롬프트 버림.
+- **Phase 2 ② 인라인 정본화 확정**: 원본 자산 배선(①) 착수 전제 실측에서 main.js 요구 DOM ID 27개 중 16개 결손 확인 → 하네스 46개 전멸 예상. 계획서 되돌림 기준(40개 미만)이 착수 전에 충족 → 재질문 → 사용자 선택으로 **② 인라인 정본화 유지** 확정.
+- **Phase 3-A 데스크톱 5종 완료**: D-03 엔진 1개 유지(실행 중 프롬프트는 조종 inbox queue) · D-08 작업 폴더 선택(설정 파일 workspace 키 최우선 + 최근 5개) · D-09 설정 화면 확장(settings:save + schema 열거 검증 + API 키 SecretStore) · D-12 Home/Code/Cowork 가짜 탭 제거 · D-13 EngineHost 재사용. **데스크톱 창 GUI 실측 1회** — 창 실측 성공(CONNECT Code·814×598·고유색 147~239종), desktop/harness 동일 구성 SHA256 확인.
+- **Phase 4 미배선 4개 묶음 완료**: ① 컨텍스트 게이트(p9/p11/p17/p18/compact_quality 배선, contextWindow 이벤트) · ② 도구 정규화(provider.rs::normalize_turn, tool_name/text_tool_call) · ③ 설정(env_vars/schema/workspace_guard 배선) · ④ 되돌리기(undo.rs + /undo·/redo slash). **미배선 33 → 19**.
+- **결정 5**: dist/vscode · dist/vs2022 가짜 VSIX 삭제.
+- **테스트**: engine 591 lib + desktop 11 + 통합 12개 스위트 전부 통과(0 실패). 하네스 46/46 ALL PASS (중지 604ms).
+- **자세한 변경 이력**: `RUST/source-revision.md` Phase 11 참조
+
+- **Phase 9 종합 QA (블랙박스) — 엔진 결함 3건 발견·수정**: BUG-001(세션 파일이 배열이면 엔진 패닉, exit 101) · BUG-002("Allow Once"가 `trust.json` 에 영구 저장 → 이후 bash 무승인 실행) · BUG-003(`ask_user_question` 이 질문 카드 대신 승인 카드). 회귀 시험 3개. 보고서: `Report/QA-종합-2026-11-14.md`
+- **데스크톱 디스패처 추가**: 승인·질문 응답 → 조종 파일, `init`·`modelsList` 전송, 엔진 stderr → warning 카드, 엔진 자식 핸들 유지. 단위 시험 6개. **데스크톱 창 GUI 실측은 미검증**
+- **Phase 10 G-등급 UI 결함 구현**: G-03 마크다운 렌더 · G-07 원형 게이지 · G-09 Allow Always · G-10 질문 자유입력·카운트다운 · G-11 도구 카드 셸 출력·접기 · G-12 진행 이벤트 수용 · G-14 설정 모달(민감 키 숨김) · G-15 카드 상한 · G-17 접근성 · G-08 파일 첨부. **G-06 Think 모드는 의도적 보류**(엔진 provider 에 reasoning 경로 0건 → 넣으면 죽은 버튼)
+- **엔진 결함 2건 추가 수정**: `make_permission_request` 의 `cannotRemember` 가 항상 `true` 라 Allow Always 가 영구 미표시 → `critical` 로 수정. `trust.rs` 매칭이 완전 일치만 봐서 Allow Always 가 사실상 무력("되는 것처럼 보이는 죽은 버튼") → 원본 `TrustStore.matches` 규칙(경로 없는 규칙 = "이 작업공간에서 이 도구")으로 정밀화. 실측: allowAlways → trust 기록 → 2차 실행 카드 0건, critical 은 규칙 있어도 재요구
+- **하네스 46/46 ALL PASS** (6시나리오 + 렌더 검사 5종, `dist/` 산출물 자체로 실행 확인). 과거 "잔여 2건은 엔진 결함 아님" 기록은 오류였고 실체가 위 BUG-002·003
+- **테스트 커버리지**: engine 585 lib + desktop 9 + 통합 스위트 (0 실패)
+- **§15 이전 판(2026-11-13)의 "29개 부분구현 항목 전체 구현 완료" 표기 주의**: 외부 의존 항목(캘린더·텔레그램·OAuth·OTLP·gRPC·플러그인·Cowork 이미지)은 스텁이며, 미배선 모듈 36종(약 10,000줄)은 단위 시험만 실행된다. 상세는 `plan/정리.md §6` §5.2
+- **자세한 변경 이력**: `RUST/source-revision.md` 참조

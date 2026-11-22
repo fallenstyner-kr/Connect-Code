@@ -1,0 +1,25 @@
+# 래퍼 exe (B-2) — vsix_plan/05-Rust-구현상세 §2.
+#
+# 하는 일: 받은 인자를 그대로 엔진에 넘기고 stdout·stderr·종료코드를 그대로 돌려준다.
+# 기존 JS 래퍼 (out/cli.js 673 B) 는 **폴백으로 남긴다** (B-1 무빌드 실측을 먼저 그쪽으로 돌리기
+# 때문 — 05 §2.1). 이 크레이트는 그 673 B 를 대체하는 것이다 (계약은 그대로, 언어만 바꾼다).
+#
+# 의존성 0 (std 만) — 05 §0 표 그대로.
+[package]
+name = "connect-rust-wrapper"
+description = "CONNECT Code 래퍼 exe — 엔진 인자 패스스루 · stdout/stderr 바이트 그대로 · 종료코드 전달"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "connect-rust-wrapper"
+path = "src/main.rs"
+
+[dependencies]
+
+[dev-dependencies]
+# §0 표: 래퍼 자체는 std 만. 아래는 §6 시험(row 1: 필드 단위 비교) 용이며 **신규 dep 가 아니다**
+# (워크스페이스에 이미 있다 — §5 "std + 이미 있는 workspace dep 만").
+serde_json = { workspace = true }

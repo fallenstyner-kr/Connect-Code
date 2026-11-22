@@ -1,0 +1,97 @@
+//! CONNECT Code Rust engine — 라이브러리.
+//!
+//! CLI(`main.rs`)와 데스크톱(`desktop`)이 공유하는 엔진 코어.
+//! 프로바이더 · 도구 · 권한 · 세션 · 조종 파일 · 웹뷰 프로토콜.
+
+pub mod agent;
+pub mod agents;
+pub mod args;
+pub mod ast_grep;
+pub mod background;
+pub mod brain;
+pub mod brain_vec;
+pub mod compact;
+pub mod compact_quality;
+pub mod config;
+pub mod context_index;
+pub mod context_store;
+pub mod contract;
+pub mod control;
+pub mod cowork;
+pub mod doctor;
+pub mod exec_log;
+pub mod file_fact;
+pub mod gate;
+pub mod host;
+pub mod goal;
+pub mod hooks;
+pub mod i18n;
+pub mod ledger;
+pub mod lsp;
+pub mod journal;
+pub mod mcp;
+pub mod memory;
+pub mod model;
+pub mod multiedit;
+pub mod office;
+pub mod omc;
+pub mod p6_stores;
+pub mod p8_context;
+pub mod p10_tools;
+pub mod p11_runtime;
+pub mod p12_auth;
+pub mod p13_merge;
+pub mod p14_kb;
+pub mod p15_mcp_skill;
+pub mod grpc_server;
+pub mod p16_admission;
+pub mod p17_recovery;
+pub mod p18_compact;
+pub mod p19_undo;
+pub mod integrations;
+pub mod optional_feature_status;
+pub mod p20_integrations;
+pub mod p9_runtime;
+pub mod schema;
+pub mod tool_name;
+pub mod permissions;
+pub mod plan;
+pub mod plan_graph;
+pub mod plugin;
+pub mod provider;
+pub mod recovery;
+pub mod reasoning_echo;
+pub mod run_history;
+pub mod session;
+pub mod skill;
+pub mod smart_routing;
+pub mod slash;
+pub mod stable;
+pub mod storage;
+pub mod text_tool_call;
+pub mod tools;
+pub mod trace;
+pub mod trust;
+pub mod tty;
+pub mod undo;
+pub mod verify;
+pub mod vscode_host;
+pub mod web_search;
+pub mod webview;
+pub mod webview_protocol;
+pub mod webview_state;
+pub mod session_view;
+pub mod runtime_event_forwarder;
+pub mod vscode_secret_store;
+pub mod workspace_guard;
+pub mod env_vars;
+pub mod worker_heartbeat;
+
+// 계약 표 정본 — 엔진 public surface 에서 재export (세 호스트가 이 표를 기준으로 시험한다).
+pub use contract::{
+    CLI_FLAGS, ENV_VARS, HOST_TO_WEBVIEW, RUNTIME_EVENT_RENAMED, RUNTIME_EVENT_SILENT,
+    RUNTIME_EVENTS, VS2022_HOST_ONLY, VS2022_LEGACY_SCREEN, WEBVIEW_TO_HOST,
+};
+
+// 공용 타입 파일 (06-계약표 §5 데이터 명세) — 세션 파일 형식 타입 + 나머지 엔티티 재수출.
+pub use model::{SessionConversation, SessionEcho, SessionMessage, SessionStore};

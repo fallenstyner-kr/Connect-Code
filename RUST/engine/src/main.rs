@@ -1,0 +1,666 @@
+//! CONNECT Code Rust engine — 엔트리포인트.
+//!
+//! 원본 `src/cli/main.ts` 에 해당하는 진입점. 하위 명령:
+//!   run        — 프롬프트를 실행(엔진 루프)
+//!   doctor     — 프로바이더 연결 진단
+//!   models     — 모델 목록
+//!   ui-html    — 웹뷰 페이지 HTML 출력
+//!   ui-init    — `init` + `modelsList` 웹뷰 메시지 출력
+//!   ui-sessions — 세션 목록 웹뷰 메시지 출력
+//!   ui-session — 세션 전환(새 대화 / 복원 / 열기)
+//!
+//! 출력은 stdout 에 JSON Lines. `--output-format webview` 면 웹뷰 프로토콜 메시지,
+//! `json` 면 런타임 이벤트 원문. stderr 는 진단 전용.
+
+use connect_engine::{agent, args, config, doctor, i18n, provider, session, webview};
+
+fn main() {
+    let code = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => match rt.block_on(run(std::env::args().skip(1).collect())) {
+            // 실행이 오류로 끝났으면 0 이 아닌 코드 — 스크립트가 실패를 알 수 있어야 한다.
+            Ok(()) => {
+                if agent::RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst) { 1 } else { 0 }
+            }
+            Err(e) => {
+                eprint!("{}\n", i18n::localize(&e.to_string()));
+                1
+            }
+        },
+        Err(e) => {
+            eprint!("runtime: {e}\n");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+async fn run(argv: Vec<String>) -> anyhow::Result<()> {
+    let args = match args::CliArgs::parse(&argv) {
+        Ok(a) => a,
+        Err(e) => {
+            // 원본: 파싱 실패는 stderr 에 내고 exit 2.
+            eprint!("{}\n", i18n::localize(&e.0));
+            std::process::exit(2);
+        }
+    };
+    // 원본 main.ts: 버전 한 줄 · 서브커맨드 도움말 · 전체 도움말 (명령 실행 전에).
+    let c = args.command.as_str();
+    if args.version || matches!(c, "--version" | "-v" | "-V" | "version") {
+        println!("connect-code-cli {}", args::VERSION);
+        return Ok(());
+    }
+    let help_target = if c == "help" {
+        args.help_target.clone()
+    } else {
+        Some(c.to_string())
+    };
+    let wants_subcommand = if c == "help" {
+        args.help_target.is_some()
+    } else {
+        args.help || (argv.len() == 2 && argv[1] == "-h")
+    };
+    if wants_subcommand {
+        if let Some(h) = help_target.as_deref().and_then(args::subcommand_help) {
+            print!("{h}");
+            return Ok(());
+        }
+    }
+    if c != "help" && args.help {
+        print!("{}", args::print_help());
+        return Ok(());
+    }
+    if c.is_empty() || matches!(c, "help" | "--help" | "-h") {
+        print!("{}", args::print_help());
+        return Ok(());
+    }
+    match args.command.as_str() {
+        "run" => {
+            // 원본 `main.ts:163` — 빈 프롬프트로는 실행하지 않는다 (exit 2) 그리고 **AUTO 경고보다
+            // 먼저** 둔다 (원본 주석 실측: 하지 않을 실행에 먼저 겁을 주는 것이 이상하다).
+            // help 가 이미 광고한 규칙("Empty input is refused (exit 2)") 이 여기다 — 종전 것은
+            // agent.rs 의 bail (exit 1) 만 잡고 있었고 경고가 먼저 나왔다 (A-1 차분 실측).
+            if args.prompt_file.is_none()
+                && args.prompt.as_deref().unwrap_or("").trim().is_empty()
+            {
+                eprintln!(
+                    "{}",
+                    i18n::localize("no prompt to send — give one as an argument, or pipe it into `run -`")
+                );
+                std::process::exit(2);
+            }
+            // 원본 `cli/main.ts` 는 AUTO 실행을 **막지 않고 적기만 한다** (스크립트·CI 용이라
+            // 확인을 기다리면 쓰임 자체가 깨진다). stdout 은 순수 JSON — stderr 로 낸다.
+            if let Ok(s) = config::Settings::load(&args.config) {
+                let is_interactive = connect_engine::tty::is_terminal()
+                    || (args.interactive_control
+                        && matches!(args.output_format.as_str(), "json" | "webview"));
+                if args.output_format != "webview" {
+                    if let Some(w) = connect_engine::webview_state::AutoModeWarning::evaluate(
+                        s.mode == config::RunMode::Auto,
+                        // 원본 `nonInteractive` — 파이프·CI 는 터미널이 아니다 (`tty::is_terminal`).
+                        !is_interactive,
+                    )
+                    .to_event()
+                    {
+                        eprintln!("[auto] {}", w["text"].as_str().unwrap_or(""));
+                    }
+                }
+            }
+            agent::run_command(&args).await
+        }
+        "doctor" => doctor(&args).await,
+        "models" => models(&args).await,
+        "ui-html" => ui_html(&args),
+        // 원본 `main.ts:491` — help 가 이미 광고하는 커맨드이고 원본 C# 호스트(UiHtmlLoader.LoadI18n)가
+        // 실제로 부른다. 종전 것은 unknown command 로 떨어졌다 (help 의 자기 목록과 모순).
+        "ui-i18n" => {
+            let settings = config::Settings::load(&args.config)?;
+            println!("{}", webview::i18n_message(&settings, &args.host_language));
+            Ok(())
+        }
+        "ui-init" => ui_init(&args).await,
+        "ui-sessions" => ui_sessions(&args),
+        "ui-session" => ui_session(&args),
+        "ui-attach" => ui_attach(&args),
+        "sessions" => sessions(&args),
+        other => {
+            // 원본 `main.ts:504` — 오타에 **사용법을 함께** 낸다 (stderr 한 줄 + printHelp), exit 1.
+            // 종전 것은 bail! 만 냈다 (exit 코드는 같지만 사용법이 없다).
+            eprintln!("{}\n", i18n::localize(&format!("Unknown command: {other}")));
+            print!("{}", args::print_help());
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
+    let mut settings = config::Settings::load(&args.config)?;
+    settings.apply_cli(args);
+    let provider = provider::Provider::connect(&settings);
+    // 엔드포인트 도달 판정 — 원본 `probeProvider()`.
+    let probe = provider.probe().await;
+    if settings.model.trim().is_empty() && !probe.models.is_empty() {
+        let active_prof = settings
+            .raw
+            .get("activeProfile")
+            .or_else(|| settings.raw.get("activeProfileId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let chosen = if !active_prof.is_empty() {
+            probe
+                .models
+                .iter()
+                .find(|m| {
+                    let ml = m.to_lowercase();
+                    ml == active_prof || ml.contains(&active_prof) || active_prof.contains(&ml)
+                })
+                .cloned()
+                .unwrap_or_else(|| probe.models[0].clone())
+        } else {
+            probe.models[0].clone()
+        };
+        settings.model = chosen;
+    }
+    let mut out = doctor::doctor_report(&settings, &probe);
+    // 원본 CLI doctor 는 컨텍스트 저장소 섹션을 별도로 받아 보고서에 얹는다 (CliHarness.ts).
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "contextStore".into(),
+            connect_engine::ledger::doctor_json(&settings.raw, &session::effective_cwd(&args.cwd)),
+        );
+    }
+    println!("{}", out);
+    // 원본: --strict 은 진단이 ok 가 아니면 exit 1 (스크립트·CI 용).
+    if args.strict && out["ok"] != serde_json::json!(true) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn models(args: &args::CliArgs) -> anyhow::Result<()> {
+    let mut settings = config::Settings::load(&args.config)?;
+    settings.apply_cli(args);
+    let provider = provider::Provider::connect(&settings);
+    let models = provider
+        .list_models()
+        .await
+        .map_err(|e| anyhow::anyhow!("모델 목록을 가져오지 못했습니다: {e}"))?;
+    let out = serde_json::json!({ "models": models });
+    println!("{}", out);
+    Ok(())
+}
+
+fn ui_html(args: &args::CliArgs) -> anyhow::Result<()> {
+    let html = webview::page_html(&args.asset_base)?;
+    print!("{html}");
+    Ok(())
+}
+
+async fn ui_init(args: &args::CliArgs) -> anyhow::Result<()> {
+    // 화면에서 고른 값(--base-url · --model · --mode …)을 함께 적용한다 —
+    // Plan 141 ②-D. 없으면 헤더가 방금 고른 값을 못 보고 되돌아간다.
+    let mut settings = config::Settings::load(&args.config)?;
+    settings.apply_cli(args);
+    let provider = provider::Provider::connect(&settings);
+    let server_models = provider.list_models().await.unwrap_or_default();
+    if settings.model.trim().is_empty() && !server_models.is_empty() {
+        let active_prof = settings
+            .raw
+            .get("activeProfile")
+            .or_else(|| settings.raw.get("activeProfileId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        settings.model = if !active_prof.is_empty() {
+            server_models
+                .iter()
+                .find(|m| {
+                    let ml = m.to_lowercase();
+                    ml == active_prof || ml.contains(&active_prof) || active_prof.contains(&ml)
+                })
+                .cloned()
+                .unwrap_or_else(|| server_models[0].clone())
+        } else {
+            server_models[0].clone()
+        };
+    }
+    let init = webview::init_message(&settings);
+    println!("{}", init);
+    let models = connect_engine::webview_protocol::make_models_list(&server_models, &settings.model);
+    println!("{}", models);
+    // 원본 src/cli/main.ts:280-282 — modeState · outputVisibility · optionalUi 3줄을 함께 낸다.
+    println!(
+        "{}",
+        serde_json::json!({
+            "type": "modeState",
+            "mode": settings.mode.as_str(),
+            "permissionMode": settings.permission_mode.as_str(),
+        })
+    );
+    println!(
+        "{}",
+        serde_json::json!({
+            "type": "outputVisibility",
+            "showReasoning": true,
+            "showToolCalls": settings.raw_bool("outputVisibility.showToolOutput", true),
+            "value": {
+                "showStatus": settings.raw_bool("outputVisibility.showStatus", true),
+                "showToolOutput": settings.raw_bool("outputVisibility.showToolOutput", true),
+                "hideNonEssentialTasks": settings.raw_bool("outputVisibility.hideNonEssentialTasks", false),
+                "hideNonEssentialMessages": settings.raw_bool("outputVisibility.hideNonEssentialMessages", false),
+                "showHiddenSummary": settings.raw_bool("outputVisibility.showHiddenSummary", false),
+            }
+        })
+    );
+    println!(
+        "{}",
+        serde_json::json!({
+            "type": "optionalUi",
+            "features": {
+                "secondBrain": true,
+                "voice": false,
+                "cowork": false,
+            }
+        })
+    );
+    Ok(())
+}
+
+/// `sessions list|export` — 원본 `sessionsCommand`. stdout 은 사람의 표(탭 구분 4열),
+/// stderr 는 진단. 종료 코드: 0 완료 · 1 대화 파일이 없거나 읽을 수 없음 · 2 잘못된 인자.
+fn sessions(args: &args::CliArgs) -> anyhow::Result<()> {
+    let file = args
+        .session
+        .clone()
+        .unwrap_or_else(|| session::default_session_file(&args.cwd));
+    match args.sessions_action.as_deref() {
+        Some("list") => {
+            // 원본 `--cwd` 는 이 목록의 **필터**다 (4차 QA). 이 저장소는 대화 목록을 파일마다
+            // 하나씩 열거하지 않고 한 파일의 `conversations` 로 본다 (`list_conversations` 는 이미
+            // updatedAt 내림차순). 작업공간을 모르는 옛 대화는 어느 쪽으로도 단정할 수 없어 뺀다 —
+            // 몇 개를 뺐는지 stderr 로 알린다 (stdout 의 표는 그대로).
+            // 이 저장소 경로가 `--cwd` 로 정해진 것이라면(= `--session` 을 받지 않았다) 그 파일의
+            // 대화들은 그 작업공간 것이다 — 원본은 파일마다 하나씩 저장해 그 사실을 기록에 담지만,
+            // 여기서는 한 파일의 대화 목록이므로 저장 위치에서 안다.
+            let store_workspace = if args.session.is_some() {
+                None
+            } else {
+                args.cwd
+                    .as_ref()
+                    .map(|c| session::normalized_workspace_path(&c.to_string_lossy()))
+            };
+            let rows = session::list_conversations(&file);
+            let kept: Vec<&serde_json::Value> = match &args.cwd {
+                Some(cwd) => {
+                    let want = session::normalized_workspace_path(&cwd.to_string_lossy());
+                    rows.iter()
+                        .filter(|r| {
+                            r.get("workspaceRoot")
+                                .and_then(|v| v.as_str())
+                                .or(store_workspace.as_deref())
+                                .map(|w| session::normalized_workspace_path(w) == want)
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                }
+                None => rows.iter().collect(),
+            };
+            if kept.len() < rows.len() {
+                eprintln!(
+                    "--cwd kept {} of {} chats (the others have an unknown workspace).",
+                    kept.len(),
+                    rows.len()
+                );
+            }
+            for r in &kept {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    r.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                    r.get("updatedAt").and_then(|v| v.as_str()).unwrap_or(""),
+                    file.display(),
+                    r.get("workspaceRoot")
+                        .and_then(|v| v.as_str())
+                        .or(store_workspace.as_deref())
+                        .unwrap_or("(unknown workspace)")
+                );
+            }
+            if kept.is_empty() {
+                println!("No sessions.");
+            }
+            Ok(())
+        }
+        Some("export") => {
+            let Some(rec) = session::export_record(&file) else {
+                // 원본은 읽지 못한 이유를 **사람의 말로** 말하고 그 이유(진단)를 뒤에 붙인다
+                // (QA v47 BUG-006) — 파일이 없는 것과 형식이 깨진 것은 사용자가 찾는 것이 다르다.
+                let detail = if !file.is_file() {
+                    "ENOENT".to_string()
+                } else {
+                    match std::fs::read_to_string(&file) {
+                        Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+                            .map(|v| format!("no active conversation in {v}"))
+                            .unwrap_or_else(|e| format!("{e}")),
+                        Err(e) => format!("{e}"),
+                    }
+                };
+                let first = if detail.starts_with("ENOENT") {
+                    "대화 파일이 없습니다"
+                } else {
+                    "대화 파일을 읽을 수 없습니다(형식이 깨졌을 수 있습니다)"
+                };
+                let shown_path = file.display().to_string();
+                eprintln!("{}: {}", first, shown_path);
+                eprintln!("내보낼 대화를 --session 으로 지정하거나, sessions list 로 있는 대화를 확인하세요.");
+                eprintln!("({detail})");
+                std::process::exit(1);
+ };
+            match args.format.as_deref().unwrap_or("markdown") {
+                "json" => println!("{}", serde_json::to_string_pretty(&rec)?),
+                _ => print!("{}", session::export_markdown(&rec)),
+            }
+            Ok(())
+        }
+        _ => {
+            eprintln!("Unknown sessions command.");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn ui_sessions(args: &args::CliArgs) -> anyhow::Result<()> {
+    let file = args
+        .session
+        .clone()
+        .unwrap_or_else(|| session::default_session_file(&args.cwd));
+    // 원본 `ui-sessions` 는 `SessionView.listSessions` 가 그린 한 줄이다.
+    connect_engine::session_view::SessionView::new(&file).list_sessions();
+    Ok(())
+}
+
+fn ui_session(args: &args::CliArgs) -> anyhow::Result<()> {
+    let file = args
+        .session
+        .clone()
+        .unwrap_or_else(|| session::default_session_file(&args.cwd));
+    let action = args.session_action.as_deref().unwrap_or("new");
+    // 원본 `ui-session`: new · load 는 대화를 **실제로 바꾸고**(지금 것은 목록에 남는다),
+    // restore 는 바꾸지 않고 다시 그리기만 한다. 출력은 화면이 그대로 받는 메시지 줄이다
+    // (`clearChat` → `restoreMessages`).
+    match action {
+        "new" => {
+            session::start_new_conversation(&file)?;
+        }
+        "restore" => {}
+        "load" => {
+            let id = args.session_id.as_deref().unwrap_or("").trim();
+            if id.is_empty() {
+                eprintln!("ui-session load requires a session id");
+                std::process::exit(2);
+            }
+            if !session::activate_conversation(&file, id)? {
+                anyhow::bail!("unknown session id: {id}");
+            }
+        }
+        "rename" => {
+            // 원본 src/cli/main.ts:417-455 — `ui-session rename <id> b64:<base64 title>`
+            let id = args.session_id.as_deref().unwrap_or("").trim();
+            let encoded = args.session_title.as_deref().unwrap_or("").trim();
+            let valid_id = !id.is_empty()
+                && id.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+                && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            let b64_part = encoded.strip_prefix("b64:");
+            let decoded_title = b64_part.and_then(decode_base64_utf8_strict);
+            if !valid_id || decoded_title.is_none() {
+                eprintln!("ui-session rename requires <id> b64:<base64 title>");
+                std::process::exit(2);
+            }
+            let title = decoded_title.unwrap();
+            match session::rename_conversation(&file, id, &title) {
+                Ok(true) => {}
+                Ok(false) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "sessionRenameFailed",
+                            "message": "대화를 찾지 못해 이름을 바꾸지 못했습니다.",
+                        })
+                    );
+                }
+                Err(_) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "sessionRenameFailed",
+                            "message": "대화 파일에 쓰지 못해 이름을 바꾸지 못했습니다.",
+                        })
+                    );
+                }
+            }
+            connect_engine::session_view::SessionView::new(&file).list_sessions();
+            let active_title = session::active_conversation_title(&file);
+            let mut title_msg = serde_json::json!({ "type": "sessionTitle" });
+            if let Some(t) = active_title {
+                title_msg["title"] = serde_json::json!(t);
+            }
+            println!("{}", title_msg);
+            return Ok(());
+        }
+        "delete" => {
+            let id = args.session_id.as_deref().unwrap_or("").trim();
+            if id.is_empty() {
+                eprintln!("ui-session delete requires a session id");
+                std::process::exit(2);
+            }
+            if !session::delete_conversation(&file, id)? {
+                anyhow::bail!("unknown session id: {id}");
+            }
+            connect_engine::session_view::SessionView::new(&file).list_sessions();
+            for line in connect_engine::session_view::SessionView::new(&file).switch_messages("load") {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        "pin" => {
+            let id = args.session_id.as_deref().unwrap_or("").trim();
+            if id.is_empty() {
+                eprintln!("ui-session pin requires a session id");
+                std::process::exit(2);
+            }
+            if session::toggle_pin_conversation(&file, id)?.is_none() {
+                anyhow::bail!("unknown session id: {id}");
+            }
+            connect_engine::session_view::SessionView::new(&file).list_sessions();
+            return Ok(());
+        }
+        other => {
+            eprintln!("ui-session requires `new`, `load <id>`, `rename <id> b64:<title>` or `restore` (got: {other})");
+            std::process::exit(2);
+        }
+    }
+    // 원본 `ui-session` 은 `SessionView.sessionSwitchMessages(record)` 를 그대로 stdout 에 쓴다.
+    for line in connect_engine::session_view::SessionView::new(&file).switch_messages(action) {
+        println!("{line}");
+    }
+    Ok(())
+}
+fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
+    let input = args
+        .attach_input
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--attach-input is required for ui-attach"))?;
+    let path = std::path::Path::new(input);
+    if !path.exists() {
+        anyhow::bail!("attachment not found: {input}");
+    }
+    // 원본과 같은 규칙: 첨부는 작업공간 데이터 폴더 아래 `attachments/` 에 복사한다.
+    let data_root = session::data_root();
+    let cwd_str = args
+        .cwd
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
+    let ws_name = session::workspace_slug(&cwd_str);
+    let dir = data_root.join("workspaces").join(ws_name).join("attachments");
+    std::fs::create_dir_all(&dir)?;
+
+    // BUG-011: VS2022 `AttachmentBuilder.cs` 가 넘기는 JSON 페이로드(`{"prompt","files":[...]}`) 처리.
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if is_json {
+        let raw = std::fs::read_to_string(path)?;
+        let raw = raw.trim_start_matches('\u{feff}');
+        let payload: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| anyhow::anyhow!("invalid attach-input JSON ({input}): {e}"))?;
+        let prompt = payload["prompt"].as_str().unwrap_or("").to_string();
+        let files = payload["files"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("attach-input JSON must contain a `files` array"))?;
+        let mut attached = Vec::new();
+        let mut assembled = prompt.clone();
+        for f in files {
+            // 원본 PromptAttachments.ts 의 AttachedFile 객체(`{name, type, data}`)와 경로 문자열을 둘 다 수용한다.
+            if let Some(obj) = f.as_object() {
+                let fname = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("attachment.bin")
+                    .to_string();
+                let mime = obj
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("application/octet-stream");
+                let data_raw = obj.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                let b64 = match data_raw.find(";base64,") {
+                    Some(idx) => &data_raw[idx + 8..],
+                    None => data_raw,
+                };
+                let bytes = decode_base64_bytes_strict(b64.trim()).unwrap_or_default();
+                let target = dir.join(&fname);
+                let _ = std::fs::write(&target, &bytes);
+                attached.push(serde_json::json!({
+                    "name": fname,
+                    "path": target.to_string_lossy(),
+                }));
+                if !assembled.is_empty() {
+                    assembled.push_str("\n\n");
+                }
+                if let Ok(text) = String::from_utf8(bytes) {
+                    if !mime.starts_with("image/") {
+                        let body: String = text.chars().take(65_536).collect();
+                        assembled.push_str(&format!("### {fname} ({mime})\n\n```\n{body}\n```"));
+                        continue;
+                    }
+                }
+                assembled.push_str(&format!("[Attachment: {}]", target.to_string_lossy()));
+                continue;
+            }
+            let fp = f
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("attach-input `files` entries must be file path strings or AttachedFile objects"))?;
+            let src = std::path::Path::new(fp);
+            if !src.is_file() {
+                anyhow::bail!("attachment file not found: {fp}");
+            }
+            let fname = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| fp.to_string());
+            let target = dir.join(&fname);
+            std::fs::copy(src, &target)?;
+            attached.push(serde_json::json!({
+                "name": fname,
+                "path": target.to_string_lossy(),
+            }));
+            if !assembled.is_empty() {
+                assembled.push('\n');
+            }
+            assembled.push_str(&format!("[Attachment: {}]", target.to_string_lossy()));
+        }
+        // 원본 src/cli/main.ts:370 (`type: "attachedPrompt"`) + 기존 `attachments`/`ok` 호환.
+        let out = serde_json::json!({
+            "ok": true,
+            "type": "attachedPrompt",
+            "prompt": assembled,
+            "attachments": attached,
+        });
+        println!("{}", out);
+        return Ok(());
+    }
+
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| input.to_string());
+    let target = dir.join(&name);
+    std::fs::copy(input, &target)?;
+    let out = serde_json::json!({
+        "type": "attachment",
+        "name": name,
+        "path": target.to_string_lossy(),
+    });
+    println!("{}", out);
+    Ok(())
+}
+
+/// 엄격한 Base64 디코더 (원본 `ui-session rename` 규약: `^[A-Za-z0-9+/]*={0,2}$` 만 허용).
+fn decode_base64_utf8_strict(s: &str) -> Option<String> {
+    let bytes = decode_base64_bytes_strict(s)?;
+    String::from_utf8(bytes).ok()
+}
+
+fn decode_base64_bytes_strict(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() {
+        return Some(Vec::new());
+    }
+    if s.len() % 4 != 0 {
+        return None;
+    }
+    let eq_count = s.chars().rev().take_while(|&c| c == '=').count();
+    if eq_count > 2 {
+        return None;
+    }
+    if !s[..s.len() - eq_count]
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
+    {
+        return None;
+    }
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let raw = s.as_bytes();
+    for chunk in raw.chunks(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return None;
+        }
+    }
+    Some(out)
+}

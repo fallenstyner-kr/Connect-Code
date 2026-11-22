@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src __CSP_SOURCE__ data:; style-src __CSP_SOURCE__ 'unsafe-inline'; script-src 'nonce-__NONCE__'; font-src __CSP_SOURCE__;">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="__STYLE_URI__">
+  <title>CONNECT Code</title>
+</head>
+<body class="is-empty">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">*</span>
+      <span id="brandName" data-i18n="app.name">CONNECT Code</span>
+      <span id="chatTitle" class="chat-title" hidden></span>
+    </div>
+    <div class="toolbar">
+      <select id="modeSelect" class="mode-select" data-i18n-aria-label="label.mode" aria-label="Mode">
+        <option value="plan">PLAN</option>
+        <option value="edit">EDIT</option>
+        <option value="multi-edit">MULTI-EDIT</option>
+        <option value="run">RUN</option>
+        <option value="auto" data-i18n-title="mode.auto.warning" title="Runs everything — file edits and commands — without asking for approval. Use RUN for work that is hard to undo.">AUTO ⚠</option>
+      </select>
+      <!-- 스크린 리더가 경고를 **듣는다** (v55). `<option>` 의 `title` 은 안정적으로
+           읽히지 않고, 그 자리가 하필 되돌릴 수 없는 실행을 켜는 모드의 경고다.
+           AUTO 가 골라졌을 때만 `aria-describedby` 로 연결한다 — 항상 연결하면
+           PLAN 을 골라도 이 경고가 읽혀 거짓말이 된다. -->
+      <span id="modeAutoWarning" class="visually-hidden" data-i18n="mode.auto.warning">Runs everything — file edits and commands — without asking for approval. Use RUN for work that is hard to undo.</span>
+      <!-- QA1029 VSCODE-BUG-003: 효력 있는 모드가 작업공간 설정에서 왔거나 그 값이 무시됐을 때만 보인다(main.js modeSourceView). -->
+      <span id="modeSource" class="mode-source" hidden></span>
+      <!--
+        실행 중 전송 방식 (49회차 QA).
+
+        기능은 원래 있었다 — Shift/Ctrl 을 누른 채 보내면 inject/abort-redirect 가
+        됐다. 그러나 화면에 아무 표시가 없어 **그 기능이 있다는 것을 알 길이 없었다.**
+        데스크톱은 같은 세 모드를 드롭다운으로 고른다. 키 조합은 빠른 길로 그대로 둔다.
+      -->
+      <select id="steerSelect" class="mode-select" data-i18n-aria-label="steer.mode" aria-label="How to send during a run" hidden>
+        <option value="queue" data-i18n="steer.queue">Queue</option>
+        <option value="inject" data-i18n="steer.inject">Inject now</option>
+        <option value="abort-redirect" data-i18n="steer.abortRedirect">Stop and redirect</option>
+      </select>
+      <select id="modelSelect" class="model-select" data-i18n-aria-label="label.model" aria-label="Model"></select>
+      <button id="engineButton" class="profile-button" data-i18n-title="action.profile" data-i18n-aria-label="action.profile" title="Profile" aria-label="Profile">🔌</button>
+      <button id="skillsButton" class="icon-button" data-i18n-title="action.skills" data-i18n-aria-label="action.skills" aria-label="Skills">🧩</button>
+      <button id="settingsButton" class="icon-button" data-i18n-title="action.settings" data-i18n-aria-label="action.settings" aria-label="Settings">⚙</button>
+      <button id="exportButton" class="icon-button" data-i18n-title="action.export" data-i18n-aria-label="action.export" aria-label="Export">⬇</button>
+      <button id="newChatButton" class="icon-button" data-i18n-title="action.newChat" data-i18n-aria-label="action.newChat" aria-label="New chat">💬</button>
+    </div>
+  </header>
+
+  <div id="statusBar" class="status-bar"></div>
+
+  <main class="main">
+    <section id="chat" class="chat" aria-live="polite">
+      <div class="welcome">
+        <div class="welcome-mark">*</div>
+        <h1 data-i18n="welcome.title">CONNECT Code</h1>
+        <p data-i18n="welcome.subtitle">Understands your project, writes code, and runs the tasks you approve.</p>
+        <div class="welcome-examples">
+          <button type="button" class="welcome-example" data-i18n="welcome.example1">Explain how this project is structured</button>
+          <button type="button" class="welcome-example" data-i18n="welcome.example2">Find and fix the bug in this file</button>
+          <button type="button" class="welcome-example" data-i18n="welcome.example3">Write tests for the code I selected</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 렌더되는 쪽(`WebviewHtml.ts`)과 같은 요소를 둔다. 이 파일은 화면에 쓰이지 않지만,
+         여기만 보고 고치는 다음 사람이 존재하지 않는 화면을 고치게 되기 때문이다 —
+         1.5.22 가 실제로 겪은 일이고, `webview-i18n-parity` 시험이 그것을 건다. -->
+    <section id="assistantPanel" class="assistant-panel" data-i18n-aria-label="label.assistantResponse" aria-label="Assistant response" hidden>
+      <div class="assistant-panel-head">
+        <span class="assistant-panel-label" data-i18n="label.assistantResponse">Assistant response</span>
+        <span class="assistant-panel-meta">Output</span>
+      </div>
+      <div id="assistantOutput" class="assistant-panel-body"></div>
+    </section>
+
+    <footer class="composer">
+      <div id="attachPreview" class="attach-preview"></div>
+      <div class="composer-box">
+        <textarea id="input" rows="1" data-i18n-placeholder="placeholder.input" placeholder="What would you like to build?"></textarea>
+        <div class="composer-footer">
+          <span class="hint" data-i18n="hint.input">Enter to send - Shift+Enter for a new line</span>
+          <label id="autoScrollToggle" class="autoscroll-toggle">
+            <input type="checkbox" checked>
+            <span data-i18n="autoScroll.label">Auto-scroll</span>
+          </label>
+          <div class="composer-actions">
+            <div id="thinkModeControl" class="think-mode-control">
+              <label for="thinkModeSelect" class="think-mode-label" data-i18n="thinkMode.label">Think:</label>
+              <select id="thinkModeSelect" class="think-mode-select" data-i18n-aria-label="thinkMode.ariaLabel" data-i18n-title="thinkMode.ariaLabel" aria-label="Think mode" title="Think mode">
+                <option value="off" data-i18n="thinkMode.option.off">Off</option>
+                <option value="auto" data-i18n="thinkMode.option.auto">Auto</option>
+                <option value="low" data-i18n="thinkMode.option.low">Low</option>
+                <option value="medium" data-i18n="thinkMode.option.medium">Medium</option>
+                <option value="xhigh" data-i18n="thinkMode.option.xhigh">xHigh</option>
+              </select>
+              <span id="thinkModeBadge" class="think-mode-badge"></span>
+            </div>
+            <div id="contextGauge" class="context-gauge" data-i18n-title="label.contextWindow" data-i18n-aria-label="label.contextWindowUsage" title="Context window" role="img" aria-label="Context window usage">
+              <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+                <circle class="cg-track" cx="10" cy="10" r="8" fill="none" stroke-width="3"></circle>
+                <circle id="contextGaugeArc" class="cg-arc" cx="10" cy="10" r="8" fill="none" stroke-width="3" stroke-linecap="round" transform="rotate(-90 10 10)" stroke-dasharray="50.265" stroke-dashoffset="50.265"></circle>
+              </svg>
+              <span id="contextGaugeLabel" class="cg-label">0%</span>
+            </div>
+            <button id="vimButton" class="icon-button" data-i18n-title="action.vim" data-i18n-aria-label="action.vim" title="VIM input mode" aria-label="VIM input mode">⌨</button>
+            <button id="voiceButton" class="icon-button" data-i18n-title="action.voice" data-i18n-aria-label="action.voice" title="Voice input" aria-label="Voice input">🎤</button>
+            <button id="attachButton" class="icon-button" data-i18n-title="action.attach" data-i18n-aria-label="action.attach" aria-label="Attach file">📎</button>
+            <button id="stopButton" class="icon-button stop" data-i18n-title="action.stop" data-i18n-aria-label="action.stop" aria-label="Stop">⏹</button>
+            <button id="sendButton" class="send-button" data-i18n-title="action.send" data-i18n-aria-label="action.send" aria-label="Send">➤</button>
+          </div>
+        </div>
+      </div>
+      <input id="fileInput" type="file" multiple hidden accept="image/*,audio/*,.txt,.md,.csv,.json,.js,.ts,.tsx,.jsx,.html,.css,.py,.java,.rs,.go,.yaml,.yml,.xml,.toml">
+    </footer>
+  </main>
+
+  <script nonce="__NONCE__" src="__MESSAGING_URI__"></script>
+  <script nonce="__NONCE__" src="__FORMATTER_URI__"></script>
+  <script nonce="__NONCE__" src="__MAIN_URI__"></script>
+</body>
+</html>

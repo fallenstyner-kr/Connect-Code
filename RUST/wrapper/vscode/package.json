@@ -1,0 +1,2506 @@
+{
+  "name": "connect-code",
+  "displayName": "CONNECT Code",
+  "publisher": "sh-82-lee",
+  "version": "1.8.5",
+  "coworkVersion": "0.6.2",
+  "description": "%connectCode.description%",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "engines": {
+    "vscode": "^1.98.0",
+    "node": ">=20.18.1"
+  },
+  "categories": [
+    "Machine Learning",
+    "Programming Languages",
+    "Chat"
+  ],
+  "keywords": [
+    "ai",
+    "agent",
+    "coding",
+    "ollama",
+    "lm-studio",
+    "anthropic",
+    "openai-compatible",
+    "local-first"
+  ],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "bin": {
+    "connect-code-cli": "./out/cli.js"
+  },
+  "files": [
+    "out/cli.js",
+    "out/cli.d.ts",
+    "out/extension.js",
+    "out/extension.d.ts",
+    "out/src/**/*.js",
+    "out/src/**/*.d.ts",
+    "out/src/ui/webview/*.html",
+    "out/src/ui/webview/*.css",
+    "package.nls.json",
+    "package.nls.ko.json",
+    "assets/icon.svg",
+    "assets/icon.png",
+    "scripts/termux-smoke.mjs",
+    "scripts/cli-steering-integration.mjs",
+    "scripts/cli-provider-smoke.mjs",
+    "scripts/verify-plan.mjs",
+    "scripts/verify-production-imports.mjs",
+    "scripts/copy-webview.mjs",
+    "README.md",
+    "LICENSE",
+    "node_modules/undici/**",
+    "node_modules/parse5/**",
+    "resources/mcp/node/context-store/server.cjs",
+    "resources/mcp/node/context-store/LICENSE.txt"
+  ],
+  "scripts": {
+    "checksums": "node scripts/generate-checksums.mjs",
+    "checksums:verify": "node scripts/generate-checksums.mjs --verify",
+    "compile": "node scripts/sync-version.mjs && node node_modules/typescript/bin/tsc -p . && node scripts/copy-webview.mjs",
+    "typecheck": "node scripts/sync-version.mjs && node node_modules/typescript/bin/tsc -p . --noEmit",
+    "test": "node scripts/run-tests.mjs",
+    "test:one": "node scripts/test-one.mjs",
+    "test:heavy": "npm run compile && node --test --test-concurrency=1 out/test/heavy/*.test.js",
+    "bench:context": "npm run compile && node scripts/bench-context.mjs",
+    "pretest": "npm run compile && npm run mcp:prepare",
+    "package": "npm run mcp:verify && vsce package --allow-missing-repository",
+    "build": "node scripts/build-vsix.mjs",
+    "build:patch": "node scripts/build-vsix.mjs --bump patch",
+    "build:minor": "node scripts/build-vsix.mjs --bump minor",
+    "build:major": "node scripts/build-vsix.mjs --bump major",
+    "build:clean": "node scripts/build-vsix.mjs --clean",
+    "build:win": "node scripts/build-vsix-win.mjs",
+    "build:win:patch": "node scripts/build-vsix-win.mjs --bump patch",
+    "build:fast": "node scripts/build-vsix.mjs --skip-check",
+    "termux:smoke": "node scripts/termux-smoke.mjs",
+    "cli:steering-smoke": "node scripts/cli-steering-integration.mjs",
+    "cli:provider-smoke": "node scripts/cli-provider-smoke.mjs",
+    "plan:verify": "node scripts/verify-plan.mjs",
+    "quality:static": "node scripts/verify-production-imports.mjs && node scripts/verify-doc-citations.mjs && node scripts/verify-floating-promises.mjs && node scripts/verify-renderer-classes.mjs && node scripts/verify-renderer-i18n.mjs && node scripts/verify-workspace-data-paths.mjs",
+    "quality:citations": "node scripts/verify-doc-citations.mjs --list",
+    "verify:runtime": "node scripts/verify-runtime-matrix.mjs",
+    "sbom": "node scripts/generate-sbom.mjs",
+    "notices": "node scripts/generate-third-party-notices.mjs",
+    "notices:check": "node scripts/generate-third-party-notices.mjs --check",
+    "cowork:typecheck": "node node_modules/typescript/bin/tsc -p tsconfig.cowork.json --noEmit",
+    "cowork:compile": "node node_modules/typescript/bin/tsc -p tsconfig.cowork.json",
+    "cowork:test": "npm run cowork:compile && node --test out/test/cowork-*.test.js",
+    "cowork:desktop:typecheck": "npm run typecheck:cowork --workspace=desktop",
+    "cowork:desktop:test": "npm run test:cowork --workspace=desktop",
+    "cowork:verify": "npm run cowork:typecheck && npm run cowork:test && npm run cowork:desktop:typecheck && npm run cowork:desktop:test",
+    "desktop:install": "npm install --workspace=desktop",
+    "desktop:build": "npm run build --workspace=desktop",
+    "desktop:typecheck": "npm run typecheck --workspace=desktop",
+    "desktop:test": "npm run test --workspace=desktop",
+    "desktop:contract": "npm run test:contract --workspace=desktop",
+    "desktop:security": "npm run test:security --workspace=desktop",
+    "desktop:component": "npm run test:component --workspace=desktop",
+    "desktop:e2e": "npm run test:e2e --workspace=desktop",
+    "desktop:test:full": "npm run desktop:build && npm run desktop:test && npm run desktop:e2e",
+    "verify:all": "npm run typecheck && node scripts/desktop-if-present.mjs desktop:typecheck && npm run quality:static && npm test && npm run test:heavy && node scripts/desktop-if-present.mjs desktop:test:full",
+    "desktop:icons": "node desktop/scripts/generate-icons.mjs",
+    "desktop:dev": "npm run dev --workspace=desktop",
+    "desktop:package": "npm run package:dir --workspace=desktop",
+    "desktop:make": "npm run make --workspace=desktop",
+    "gui:doctor": "npm run doctor --workspace=desktop",
+    "gui:exe": "npm run exe --workspace=desktop",
+    "gui:prepare:offline": "node desktop/scripts/offline-installer.mjs --prepare",
+    "gui:installer": "node desktop/scripts/offline-installer.mjs --run",
+    "gui:clean": "npm run clean:dist --workspace=desktop",
+    "gui:release": "npm run typecheck && npm run desktop:typecheck && npm run desktop:test && npm run notices:check && npm run installer --workspace=desktop && npm run gui:verify:package && npm run gui:verify:launch",
+    "gui:verify:package": "npm run verify:package --workspace=desktop",
+    "gui:verify:launch": "npm run verify:launch --workspace=desktop",
+    "settings:registry": "node scripts/generate-settings-registry.mjs",
+    "settings:registry:check": "node scripts/generate-settings-registry.mjs --check",
+    "vs2022:modules": "node scripts/prepare-vs2022-engine-modules.mjs",
+    "vs2022:modules:check": "node scripts/prepare-vs2022-engine-modules.mjs --check",
+    "vs2022:node": "node scripts/prepare-vs2022-node.mjs",
+    "vs2022:node:check": "node scripts/prepare-vs2022-node.mjs --check",
+    "vs2022:options": "node scripts/generate-vs2022-options.mjs",
+    "vs2022:options:check": "node scripts/generate-vs2022-options.mjs --check",
+    "mcp:prepare": "node scripts/prepare-builtin-mcp.mjs",
+    "mcp:python": "node scripts/vendor-python-runtime.mjs",
+    "mcp:verify": "node scripts/prepare-builtin-mcp.mjs --check",
+    "desktop:coverage": "npm run test:coverage --workspace=desktop",
+    "audit:high": "node scripts/audit-shipped.mjs",
+    "prepare": "git config core.hooksPath .githooks",
+    "verify:vsix": "node scripts/run-vsix-activation.mjs",
+    "verify:fast": "npm run typecheck && node scripts/desktop-if-present.mjs desktop:typecheck && npm run quality:static && npm run plan:verify && npm run settings:registry:check && npm run vs2022:options:check && npm run notices:check && npm run audit:high && npm run lint",
+    "lint": "node scripts/verify-lint.mjs",
+    "lint:baseline": "node scripts/verify-lint.mjs --update"
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "connect-code-sidebar",
+          "title": "CONNECT Code",
+          "icon": "assets/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "connect-code-sidebar": [
+        {
+          "id": "connectCode.chatView",
+          "name": "%connectCode.view.chat%",
+          "type": "webview"
+        }
+      ]
+    },
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "connectCode.selectConfigPath",
+          "when": "false"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "connectCode.newChat",
+          "when": "view == connectCode.chatView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "connectCode.pickMode",
+          "when": "view == connectCode.chatView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "connectCode.manageServers",
+          "when": "view == connectCode.chatView",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "connectCode.newChat",
+        "title": "%connectCode.commands.newChat%"
+      },
+      {
+        "command": "connectCode.exportChat",
+        "title": "%connectCode.commands.exportChat%"
+      },
+      {
+        "command": "connectCode.explainSelection",
+        "title": "%connectCode.commands.explainSelection%"
+      },
+      {
+        "command": "connectCode.focusChat",
+        "title": "%connectCode.commands.focusChat%"
+      },
+      {
+        "command": "connectCode.pickMode",
+        "title": "%connectCode.commands.pickMode%"
+      },
+      {
+        "command": "connectCode.manageServers",
+        "title": "%connectCode.commands.manageServers%"
+      },
+      {
+        "command": "connectCode.pickEngine",
+        "title": "%connectCode.commands.pickEngine%"
+      },
+      {
+        "command": "connectCode.pickModel",
+        "title": "%connectCode.commands.pickModel%"
+      },
+      {
+        "command": "connectCode.tuneParams",
+        "title": "%connectCode.commands.tuneParams%"
+      },
+      {
+        "command": "connectCode.setApiKey",
+        "title": "%connectCode.commands.setApiKey%"
+      },
+      {
+        "command": "connectCode.selectSecondBrainFolder",
+        "title": "%connectCode.commands.selectSecondBrainFolder%"
+      },
+      {
+        "command": "connectCode.selectConfigPath",
+        "title": "%connectCode.commands.selectConfigPath%"
+      },
+      {
+        "command": "connectCode.showIntegrationRoadmap",
+        "title": "%connectCode.commands.showIntegrationRoadmap%"
+      },
+      {
+        "command": "connectCode.exportSettings",
+        "title": "%connectCode.commands.exportSettings%"
+      },
+      {
+        "command": "connectCode.importSettings",
+        "title": "%connectCode.commands.importSettings%"
+      }
+    ],
+    "configuration": [
+      {
+        "title": "%connectCode.config.group.general%",
+        "order": 1,
+        "properties": {
+          "connectCode.mode": {
+            "type": "string",
+            "enum": [
+              "plan",
+              "edit",
+              "multi-edit",
+              "run",
+              "auto"
+            ],
+            "enumDescriptions": [
+              "%connectCode.config.mode.plan%",
+              "%connectCode.config.mode.edit%",
+              "%connectCode.config.mode.multiEdit%",
+              "%connectCode.config.mode.run%",
+              "%connectCode.config.mode.auto%"
+            ],
+            "default": "auto",
+            "markdownDescription": "%connectCode.config.mode%"
+          },
+          "connectCode.language": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "ko",
+              "en"
+            ],
+            "default": "ko",
+            "markdownDescription": "%connectCode.config.language%"
+          },
+          "connectCode.outputLanguage": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "ko",
+              "en"
+            ],
+            "default": "ko",
+            "markdownDescription": "%connectCode.config.outputLanguage%"
+          },
+          "connectCode.requestTimeout": {
+            "type": "integer",
+            "default": 900,
+            "minimum": 1,
+            "maximum": 3600,
+            "markdownDescription": "%connectCode.config.requestTimeout%"
+          },
+          "connectCode.maxContextFiles": {
+            "type": "integer",
+            "default": 256,
+            "minimum": 1,
+            "markdownDescription": "%connectCode.config.maxContextFiles%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.profiles%",
+        "order": 2,
+        "properties": {
+          "connectCode.profiles": {
+            "type": "array",
+            "markdownDescription": "%connectCode.config.profiles%",
+            "default": [
+              {
+                "id": "default-openai-compatible",
+                "label": "OpenAI-compatible",
+                "engine": "openai-compat",
+                "baseUrl": "http://127.0.0.1:8000/v1",
+                "model": "qwen_3.8",
+                "apiKeyRef": "connectCode.openai-compat.default-openai-compatible.apiKey"
+              }
+            ],
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "label",
+                "engine",
+                "baseUrl",
+                "model"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "engine": {
+                  "type": "string",
+                  "enum": [
+                    "openai-compat",
+                    "anthropic"
+                  ],
+                  "markdownDescription": "%connectCode.config.engine%"
+                },
+                "baseUrl": {
+                  "type": "string",
+                  "markdownDescription": "%connectCode.config.baseUrl%"
+                },
+                "model": {
+                  "type": "string",
+                  "markdownDescription": "%connectCode.config.model%"
+                },
+                "apiKeyRef": {
+                  "type": "string",
+                  "markdownDescription": "%connectCode.config.apiKeyRef%"
+                },
+                "contextTokens": {
+                  "type": "number",
+                  "markdownDescription": "%connectCode.config.contextTokens%"
+                }
+              }
+            }
+          },
+          "connectCode.activeProfileId": {
+            "type": "string",
+            "default": "default-openai-compatible",
+            "markdownDescription": "%connectCode.config.activeProfileId%"
+          },
+          "connectCode.generation.temperature": {
+            "type": "number",
+            "default": 0.65,
+            "minimum": 0,
+            "maximum": 2,
+            "markdownDescription": "%connectCode.config.generation.temperature%"
+          },
+          "connectCode.generation.topP": {
+            "type": "number",
+            "default": 1,
+            "minimum": 0,
+            "maximum": 1,
+            "markdownDescription": "%connectCode.config.generation.topP%"
+          },
+          "connectCode.generation.topK": {
+            "type": "integer",
+            "default": 20,
+            "minimum": 1,
+            "markdownDescription": "%connectCode.config.generation.topK%"
+          },
+          "connectCode.generation.maxOutputTokens": {
+            "type": "integer",
+            "default": 65536,
+            "minimum": 0,
+            "maximum": 1000000,
+            "markdownDescription": "%connectCode.config.generation.maxOutputTokens%"
+          },
+          "connectCode.generation.splitInlineThink": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "off"
+            ],
+            "default": "auto",
+            "markdownDescription": "%connectCode.config.generation.splitInlineThink%"
+          },
+          "connectCode.anthropic.promptCache.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.anthropic.promptCache.enabled%"
+          },
+          "connectCode.anthropic.promptCache.ttl": {
+            "type": "string",
+            "enum": [
+              "5m",
+              "1h",
+              "2h",
+              "3h",
+              "4h",
+              "5h",
+              "6h"
+            ],
+            "default": "1h",
+            "markdownDescription": "%connectCode.config.anthropic.promptCache.ttl%"
+          },
+          "connectCode.anthropic.promptCache.statsEnabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.anthropic.promptCache.statsEnabled%"
+          },
+          "connectCode.smartRouter.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.smartRouter.enabled%"
+          },
+          "connectCode.smartRouter.candidateProfileIds": {
+            "type": "array",
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "markdownDescription": "%connectCode.config.smartRouter.candidateProfileIds%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.permissions%",
+        "order": 3,
+        "properties": {
+          "connectCode.permissions.defaultMode": {
+            "type": "string",
+            "enum": [
+              "readOnly",
+              "workspaceWrite",
+              "dangerFullAccess"
+            ],
+            "default": "workspaceWrite",
+            "markdownDescription": "%connectCode.config.permissions.defaultMode%"
+          },
+          "connectCode.run.autoApprove": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.run.autoApprove%"
+          },
+          "connectCode.run.confirmCritical": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.run.confirmCritical%"
+          },
+          "connectCode.run.confirmScriptExecution": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.run.confirmScriptExecution%"
+          },
+          "connectCode.permissions.toolAccess.disabledTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "markdownDescription": "%connectCode.config.permissions.toolAccess.disabledTools%"
+          },
+          "connectCode.permissions.toolAccess.protectedTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "markdownDescription": "%connectCode.config.permissions.toolAccess.protectedTools%"
+          },
+          "connectCode.permissions.nonInteractive.defaultAction": {
+            "type": "string",
+            "enum": [
+              "deny",
+              "auto",
+              "fail-fast"
+            ],
+            "default": "auto",
+            "markdownDescription": "%connectCode.config.permissions.nonInteractive.defaultAction%"
+          },
+          "connectCode.logging.execution.enabled": {
+            "type": "boolean",
+            "default": true,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.logging.execution.enabled%"
+          },
+          "connectCode.logging.execution.retentionDays": {
+            "type": "integer",
+            "default": 30,
+            "minimum": 1,
+            "maximum": 999,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.logging.execution.retentionDays%"
+          },
+          "connectCode.logging.execution.maxEntryBytes": {
+            "type": "integer",
+            "default": 2000,
+            "minimum": 200,
+            "maximum": 20000,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.logging.execution.maxEntryBytes%"
+          },
+          "connectCode.logging.execution.level": {
+            "type": "string",
+            "enum": [
+              "action",
+              "detail",
+              "trace"
+            ],
+            "default": "detail",
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.logging.execution.level%"
+          },
+          "connectCode.logging.execution.maxTotalMiB": {
+            "type": "integer",
+            "default": 256,
+            "minimum": 16,
+            "maximum": 4096,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.logging.execution.maxTotalMiB%"
+          },
+          "connectCode.logging.execution.directory": {
+            "type": "string",
+            "default": "",
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.logging.execution.directory%"
+          },
+          "connectCode.memory.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.memory.enabled%"
+          },
+          "connectCode.memory.longTerm.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.memory.longTerm.enabled%"
+          },
+          "connectCode.memory.longTerm.path": {
+            "type": "string",
+            "default": "memory.md",
+            "markdownDescription": "%connectCode.config.memory.longTerm.path%"
+          },
+          "connectCode.memory.recall.autoInjectEnabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.memory.recall.autoInjectEnabled%"
+          },
+          "connectCode.memory.recall.toolEnabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.memory.recall.toolEnabled%"
+          },
+          "connectCode.memory.recall.maxInjectBytes": {
+            "type": "integer",
+            "default": 16000,
+            "minimum": 500,
+            "maximum": 20000,
+            "markdownDescription": "%connectCode.config.memory.recall.maxInjectBytes%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.runtime%",
+        "order": 4,
+        "properties": {
+          "connectCode.runtime.maxIterations": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 1,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxIterations%"
+          },
+          "connectCode.runtime.autoContinueUntilComplete": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.runtime.autoContinueUntilComplete%"
+          },
+          "connectCode.runtime.maxAutoContinues": {
+            "type": "integer",
+            "default": 99,
+            "minimum": 0,
+            "maximum": 1000,
+            "markdownDescription": "%connectCode.config.runtime.maxAutoContinues%"
+          },
+          "connectCode.runtime.stallWarnMs": {
+            "type": "integer",
+            "default": 15000,
+            "minimum": 0,
+            "maximum": 600000,
+            "markdownDescription": "%connectCode.config.runtime.stallWarnMs%"
+          },
+          "connectCode.runtime.streamIdleTimeoutMs": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "maximum": 3600000,
+            "markdownDescription": "%connectCode.config.runtime.streamIdleTimeoutMs%"
+          },
+          "connectCode.runtime.firstTokenTimeoutMs": {
+            "type": "integer",
+            "default": 600000,
+            "minimum": 0,
+            "maximum": 3600000,
+            "markdownDescription": "%connectCode.config.runtime.firstTokenTimeoutMs%"
+          },
+          "connectCode.runtime.absoluteProviderAttemptTimeoutMs": {
+            "type": "integer",
+            "default": 1800000,
+            "minimum": 60000,
+            "maximum": 7200000,
+            "markdownDescription": "%connectCode.config.runtime.absoluteProviderAttemptTimeoutMs%"
+          },
+          "connectCode.runtime.maxRunDurationMs": {
+            "type": "integer",
+            "default": 14400000,
+            "minimum": 300000,
+            "maximum": 86400000,
+            "markdownDescription": "%connectCode.config.runtime.maxRunDurationMs%"
+          },
+          "connectCode.runtime.maxFileReadsPerRun": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 5,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxFileReadsPerRun%"
+          },
+          "connectCode.runtime.maxBashCallsPerRun": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 5,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxBashCallsPerRun%"
+          },
+          "connectCode.runtime.maxShellCallsPerRun": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 5,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxShellCallsPerRun%"
+          },
+          "connectCode.runtime.maxWriteFileCallsPerRun": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 5,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxWriteFileCallsPerRun%"
+          },
+          "connectCode.runtime.maxEditFileCallsPerRun": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 5,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxEditFileCallsPerRun%"
+          },
+          "connectCode.runtime.maxPatchFileCallsPerRun": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 5,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxPatchFileCallsPerRun%"
+          },
+          "connectCode.runtime.maxGlobCallsPerRun": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 5,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxGlobCallsPerRun%"
+          },
+          "connectCode.runtime.maxGrepCallsPerRun": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 5,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxGrepCallsPerRun%"
+          },
+          "connectCode.runtime.maxBrainQueryCallsPerRun": {
+            "type": "integer",
+            "default": 100,
+            "minimum": 1,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxBrainQueryCallsPerRun%"
+          },
+          "connectCode.runtime.maxBrainReadCallsPerRun": {
+            "type": "integer",
+            "default": 100,
+            "minimum": 1,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxBrainReadCallsPerRun%"
+          },
+          "connectCode.runtime.maxBrainWriteCallsPerRun": {
+            "type": "integer",
+            "default": 100,
+            "minimum": 1,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxBrainWriteCallsPerRun%"
+          },
+          "connectCode.runtime.maxToolCallsPerRunDefault": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 1,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.runtime.maxToolCallsPerRunDefault%"
+          },
+          "connectCode.runtime.iterationDelayMs": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "maximum": 10000,
+            "markdownDescription": "%connectCode.config.runtime.iterationDelayMs%"
+          },
+          "connectCode.completionVerification.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.completionVerification.enabled%"
+          },
+          "connectCode.completionVerification.command": {
+            "type": "string",
+            "default": "",
+            "markdownDescription": "%connectCode.config.completionVerification.command%"
+          },
+          "connectCode.completionVerification.lightCommand": {
+            "type": "string",
+            "default": "",
+            "markdownDescription": "%connectCode.config.completionVerification.lightCommand%"
+          },
+          "connectCode.completionVerification.thoroughCommand": {
+            "type": "string",
+            "default": "",
+            "markdownDescription": "%connectCode.config.completionVerification.thoroughCommand%"
+          },
+          "connectCode.completionVerification.scope": {
+            "type": "string",
+            "enum": [
+              "full",
+              "touched"
+            ],
+            "default": "full",
+            "markdownDescription": "%connectCode.config.completionVerification.scope%"
+          },
+          "connectCode.completionVerification.mode": {
+            "type": "string",
+            "enum": [
+              "absolute",
+              "no-regression"
+            ],
+            "default": "no-regression",
+            "markdownDescription": "%connectCode.config.completionVerification.mode%"
+          },
+          "connectCode.completionVerification.maxVerificationRetries": {
+            "type": "integer",
+            "default": 30,
+            "minimum": 0,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.completionVerification.maxVerificationRetries%"
+          },
+          "connectCode.completionVerification.timeoutMs": {
+            "type": "integer",
+            "default": 180000,
+            "minimum": 1000,
+            "maximum": 1800000,
+            "markdownDescription": "%connectCode.config.completionVerification.timeoutMs%"
+          },
+          "connectCode.ambiguityGate.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.ambiguityGate.enabled%"
+          },
+          "connectCode.ambiguityGate.threshold": {
+            "type": "number",
+            "default": 0.4,
+            "minimum": 0,
+            "maximum": 1,
+            "markdownDescription": "%connectCode.config.ambiguityGate.threshold%"
+          },
+          "connectCode.ambiguityGate.maxRounds": {
+            "type": "integer",
+            "default": 6,
+            "minimum": 1,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.ambiguityGate.maxRounds%"
+          },
+          "connectCode.ambiguityGate.scope": {
+            "type": "string",
+            "enum": [
+              "plan",
+              "goal",
+              "both"
+            ],
+            "default": "both",
+            "markdownDescription": "%connectCode.config.ambiguityGate.scope%"
+          },
+          "connectCode.ambiguityGate.skipOnNonInteractive": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.ambiguityGate.skipOnNonInteractive%"
+          },
+          "connectCode.ambiguityGate.autonomousInterview": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.ambiguityGate.autonomousInterview%"
+          },
+          "connectCode.ambiguityGate.inferOnTimeout": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.ambiguityGate.inferOnTimeout%"
+          },
+          "connectCode.ambiguityGate.autonomousMaxRounds": {
+            "type": "integer",
+            "default": 6,
+            "minimum": 1,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.ambiguityGate.autonomousMaxRounds%"
+          },
+          "connectCode.contextWindow.maxTokens": {
+            "type": "integer",
+            "default": 200000,
+            "minimum": 8000,
+            "maximum": 2000000,
+            "markdownDescription": "%connectCode.config.contextWindow.maxTokens%"
+          },
+          "connectCode.contextWindow.warnThresholdRatio": {
+            "type": "number",
+            "default": 0.9,
+            "minimum": 0.1,
+            "maximum": 1,
+            "markdownDescription": "%connectCode.config.contextWindow.warnThresholdRatio%"
+          },
+          "connectCode.contextWindow.autoCompactOnOverflow": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.contextWindow.autoCompactOnOverflow%"
+          },
+          "connectCode.contextWindow.compactAtTokens": {
+            "type": "integer",
+            "default": 190000,
+            "minimum": 0,
+            "maximum": 2000000,
+            "markdownDescription": "%connectCode.config.contextWindow.compactAtTokens%"
+          },
+          "connectCode.contextWindow.compaction.mode": {
+            "type": "string",
+            "enum": [
+              "semantic",
+              "extractive"
+            ],
+            "default": "semantic",
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.mode%"
+          },
+          "connectCode.contextWindow.compaction.targetRatio": {
+            "type": "number",
+            "default": 0.3,
+            "minimum": 0.1,
+            "maximum": 0.9,
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.targetRatio%"
+          },
+          "connectCode.contextWindow.compaction.summaryMaxTokens": {
+            "type": "integer",
+            "default": 20000,
+            "minimum": 500,
+            "maximum": 100000,
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.summaryMaxTokens%"
+          },
+          "connectCode.contextWindow.compaction.timeoutMs": {
+            "type": "integer",
+            "default": 60000,
+            "minimum": 5000,
+            "maximum": 600000,
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.timeoutMs%"
+          },
+          "connectCode.contextWindow.compaction.protectLastMessages": {
+            "type": "integer",
+            "default": 4,
+            "minimum": 0,
+            "maximum": 16,
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.protectLastMessages%"
+          },
+          "connectCode.contextWindow.compaction.blocks": {
+            "type": "string",
+            "enum": [
+              "off",
+              "auto"
+            ],
+            "default": "auto",
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.blocks%"
+          },
+          "connectCode.contextWindow.compaction.qualityGate": {
+            "type": "string",
+            "enum": [
+              "shadow",
+              "enforce"
+            ],
+            "default": "shadow",
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.qualityGate%"
+          },
+          "connectCode.contextWindow.compaction.minQualityScore": {
+            "type": "number",
+            "default": 0.9,
+            "minimum": 0.5,
+            "maximum": 1,
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.minQualityScore%"
+          },
+          "connectCode.contextWindow.compaction.maxSummaryRetries": {
+            "type": "integer",
+            "default": 2,
+            "minimum": 0,
+            "maximum": 5,
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.maxSummaryRetries%"
+          },
+          "connectCode.contextWindow.compaction.maxTier": {
+            "type": "integer",
+            "default": 3,
+            "minimum": 1,
+            "maximum": 3,
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.maxTier%"
+          },
+          "connectCode.contextWindow.compaction.promoteAfterBlocks": {
+            "type": "integer",
+            "default": 6,
+            "minimum": 2,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.promoteAfterBlocks%"
+          },
+          "connectCode.contextWindow.compaction.minRangeTokens": {
+            "type": "integer",
+            "default": 4000,
+            "minimum": 500,
+            "maximum": 99999,
+            "markdownDescription": "%connectCode.config.contextWindow.compaction.minRangeTokens%"
+          },
+          "connectCode.contextWindow.serverProbe": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.contextWindow.serverProbe%"
+          },
+          "connectCode.contextWindow.preSendGate": {
+            "type": "string",
+            "enum": [
+              "enforce",
+              "warn"
+            ],
+            "default": "enforce",
+            "markdownDescription": "%connectCode.config.contextWindow.preSendGate%"
+          },
+          "connectCode.contextStore.enabled": {
+            "type": "boolean",
+            "default": true,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.contextStore.enabled%"
+          },
+          "connectCode.contextStore.directory": {
+            "type": "string",
+            "default": "",
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.contextStore.directory%"
+          },
+          "connectCode.contextStore.maxTotalMiB": {
+            "type": "integer",
+            "default": 2048,
+            "minimum": 64,
+            "maximum": 65536,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.contextStore.maxTotalMiB%"
+          },
+          "connectCode.contextStore.inlineMessageMaxKiB": {
+            "type": "integer",
+            "default": 64,
+            "minimum": 4,
+            "maximum": 128,
+            "markdownDescription": "%connectCode.config.contextStore.inlineMessageMaxKiB%"
+          },
+          "connectCode.contextStore.search.maxTotalTokens": {
+            "type": "integer",
+            "default": 2400,
+            "minimum": 200,
+            "maximum": 20000,
+            "markdownDescription": "%connectCode.config.contextStore.search.maxTotalTokens%"
+          },
+          "connectCode.contextStore.search.topK": {
+            "type": "integer",
+            "default": 4,
+            "minimum": 1,
+            "maximum": 20,
+            "markdownDescription": "%connectCode.config.contextStore.search.topK%"
+          },
+          "connectCode.contextStore.search.maxQueries": {
+            "type": "integer",
+            "default": 5,
+            "minimum": 1,
+            "maximum": 10,
+            "markdownDescription": "%connectCode.config.contextStore.search.maxQueries%"
+          },
+          "connectCode.contextStore.search.stalePolicy": {
+            "type": "string",
+            "default": "mark",
+            "scope": "machine",
+            "enum": [
+              "mark",
+              "reject",
+              "reindex"
+            ],
+            "markdownDescription": "%connectCode.config.contextStore.search.stalePolicy%"
+          },
+          "connectCode.contextStore.index.readFiles": {
+            "type": "boolean",
+            "default": true,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.contextStore.index.readFiles%"
+          },
+          "connectCode.contextStore.index.messages": {
+            "type": "boolean",
+            "default": true,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.contextStore.index.messages%"
+          },
+          "connectCode.contextStore.restore.maxBytes": {
+            "type": "integer",
+            "default": 16384,
+            "minimum": 1024,
+            "maximum": 262144,
+            "markdownDescription": "%connectCode.config.contextStore.restore.maxBytes%"
+          },
+          "connectCode.contextStore.journal.enabled": {
+            "type": "boolean",
+            "default": true,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.contextStore.journal.enabled%"
+          },
+          "connectCode.contextStore.journal.extractRules": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.contextStore.journal.extractRules%"
+          },
+          "connectCode.contextStore.resume.inject": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.contextStore.resume.inject%"
+          },
+          "connectCode.contextStore.resume.maxBytes": {
+            "type": "integer",
+            "default": 3072,
+            "minimum": 1024,
+            "maximum": 16384,
+            "markdownDescription": "%connectCode.config.contextStore.resume.maxBytes%"
+          },
+          "connectCode.contextStore.recall.onTurn": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.contextStore.recall.onTurn%"
+          },
+          "connectCode.contextStore.recall.maxBytes": {
+            "type": "integer",
+            "default": 1536,
+            "minimum": 256,
+            "maximum": 16384,
+            "markdownDescription": "%connectCode.config.contextStore.recall.maxBytes%"
+          },
+          "connectCode.contextStore.retentionDays": {
+            "type": "integer",
+            "default": 60,
+            "minimum": 0,
+            "maximum": 999,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.contextStore.retentionDays%"
+          },
+          "connectCode.contextStore.mcp.allowIndex": {
+            "type": "boolean",
+            "default": false,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.contextStore.mcp.allowIndex%"
+          },
+          "connectCode.toolOutput.gate.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.toolOutput.gate.enabled%"
+          },
+          "connectCode.toolOutput.profile": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "minimal-32k",
+              "balanced-64k",
+              "research-128k"
+            ],
+            "default": "auto",
+            "markdownDescription": "%connectCode.config.toolOutput.profile%"
+          },
+          "connectCode.toolOutput.maxRawArtifactMiB": {
+            "type": "integer",
+            "default": 100,
+            "minimum": 1,
+            "maximum": 4096,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.toolOutput.maxRawArtifactMiB%"
+          },
+          "connectCode.toolOutput.storeSmallSuccess": {
+            "type": "boolean",
+            "default": false,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.toolOutput.storeSmallSuccess%"
+          },
+          "connectCode.retry.maxAttempts": {
+            "type": "integer",
+            "default": 10,
+            "minimum": 1,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.retry.maxAttempts%"
+          },
+          "connectCode.retry.baseDelayMs": {
+            "type": "integer",
+            "default": 500,
+            "minimum": 50,
+            "maximum": 30000,
+            "markdownDescription": "%connectCode.config.retry.baseDelayMs%"
+          },
+          "connectCode.retry.enabledForTools": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.retry.enabledForTools%"
+          },
+          "connectCode.retry.enabledForLLM": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.retry.enabledForLLM%"
+          },
+          "connectCode.outputVisibility.showStatus": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.outputVisibility.showStatus%"
+          },
+          "connectCode.outputVisibility.showToolOutput": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.outputVisibility.showToolOutput%"
+          },
+          "connectCode.outputVisibility.hideNonEssentialTasks": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.outputVisibility.hideNonEssentialTasks%"
+          },
+          "connectCode.outputVisibility.hideNonEssentialMessages": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.outputVisibility.hideNonEssentialMessages%"
+          },
+          "connectCode.outputVisibility.showHiddenSummary": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.outputVisibility.showHiddenSummary%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.goal%",
+        "order": 5,
+        "properties": {
+          "connectCode.goal.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.goal.enabled%"
+          },
+          "connectCode.goal.maxIterations": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 1,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.goal.maxIterations%"
+          },
+          "connectCode.goal.maxAutoContinues": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 1,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.goal.maxAutoContinues%"
+          },
+          "connectCode.goal.tokenBudget": {
+            "type": "integer",
+            "default": 2000000,
+            "minimum": 0,
+            "maximum": 2000000,
+            "markdownDescription": "%connectCode.config.goal.tokenBudget%"
+          },
+          "connectCode.goal.verifierCommand": {
+            "type": "string",
+            "default": "",
+            "markdownDescription": "%connectCode.config.goal.verifierCommand%"
+          },
+          "connectCode.goal.verifierTimeoutMs": {
+            "type": "integer",
+            "default": 120000,
+            "minimum": 5000,
+            "maximum": 600000,
+            "markdownDescription": "%connectCode.config.goal.verifierTimeoutMs%"
+          },
+          "connectCode.goal.autoCompleteWithoutVerifier": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.goal.autoCompleteWithoutVerifier%"
+          },
+          "connectCode.goal.requireVerifierForComplete": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.goal.requireVerifierForComplete%"
+          },
+          "connectCode.goal.requireUserReviewOnNoVerifier": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.goal.requireUserReviewOnNoVerifier%"
+          },
+          "connectCode.goal.autoResumeOnStartup": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.goal.autoResumeOnStartup%"
+          },
+          "connectCode.goal.maxConsecutiveFailures": {
+            "type": "integer",
+            "default": 100,
+            "minimum": 1,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.goal.maxConsecutiveFailures%"
+          },
+          "connectCode.goal.maxVerifierFailures": {
+            "type": "integer",
+            "default": 99,
+            "minimum": 0,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.goal.maxVerifierFailures%"
+          },
+          "connectCode.goal.maxVerifierOutputBytes": {
+            "type": "integer",
+            "default": 100000,
+            "minimum": 1000,
+            "maximum": 100000,
+            "markdownDescription": "%connectCode.config.goal.maxVerifierOutputBytes%"
+          },
+          "connectCode.goal.decisionScoreThreshold": {
+            "type": "number",
+            "default": 0.75,
+            "minimum": 0,
+            "maximum": 1,
+            "markdownDescription": "%connectCode.config.goal.decisionScoreThreshold%"
+          },
+          "connectCode.goal.keepPolicy": {
+            "type": "string",
+            "enum": [
+              "pass_only",
+              "score_improvement"
+            ],
+            "default": "pass_only",
+            "markdownDescription": "%connectCode.config.goal.keepPolicy%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.plan%",
+        "order": 6,
+        "properties": {
+          "connectCode.plan.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.plan.enabled%"
+          },
+          "connectCode.plan.defaultMode": {
+            "type": "string",
+            "enum": [
+              "program",
+              "decision",
+              "mixed"
+            ],
+            "default": "mixed",
+            "markdownDescription": "%connectCode.config.plan.defaultMode%"
+          },
+          "connectCode.plan.maxPhases": {
+            "type": "integer",
+            "default": 50,
+            "minimum": 1,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.plan.maxPhases%"
+          },
+          "connectCode.plan.phaseMaxIterations": {
+            "type": "integer",
+            "default": 999,
+            "minimum": 1,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.plan.phaseMaxIterations%"
+          },
+          "connectCode.plan.planTokenBudget": {
+            "type": "integer",
+            "default": 200000,
+            "minimum": 0,
+            "maximum": 10000000,
+            "markdownDescription": "%connectCode.config.plan.planTokenBudget%"
+          },
+          "connectCode.plan.maxConsecutivePhasePauses": {
+            "type": "integer",
+            "default": 99,
+            "minimum": 1,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.plan.maxConsecutivePhasePauses%"
+          },
+          "connectCode.plan.confirmDecomposition": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.plan.confirmDecomposition%"
+          },
+          "connectCode.plan.requireUserReviewBeforeNextPhase": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.plan.requireUserReviewBeforeNextPhase%"
+          },
+          "connectCode.plan.decisionPolicy": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "ask",
+              "always"
+            ],
+            "default": "auto",
+            "markdownDescription": "%connectCode.config.plan.decisionPolicy%"
+          },
+          "connectCode.plan.decisionScoreThreshold": {
+            "type": "number",
+            "default": 0.65,
+            "minimum": 0,
+            "maximum": 1,
+            "markdownDescription": "%connectCode.config.plan.decisionScoreThreshold%"
+          },
+          "connectCode.plan.inheritGoalDefaults": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.plan.inheritGoalDefaults%"
+          },
+          "connectCode.plan.autoCompleteWithoutVerifier": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.plan.autoCompleteWithoutVerifier%"
+          },
+          "connectCode.plan.phaseModel": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.plan.phaseModel%"
+          },
+          "connectCode.plan.decompositionModel": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.plan.decompositionModel%",
+            "markdownDeprecationMessage": "%connectCode.config.plan.decompositionModel.deprecation%"
+          },
+          "connectCode.plan.llmDecomposition": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.plan.llmDecomposition%"
+          },
+          "connectCode.plan.forceToolChoice": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.plan.forceToolChoice%"
+          },
+          "connectCode.plan.noToolRetryAttempts": {
+            "type": "integer",
+            "default": 10,
+            "minimum": 0,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.plan.noToolRetryAttempts%"
+          },
+          "connectCode.plan.salvageDecomposition": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.plan.salvageDecomposition%"
+          },
+          "connectCode.plan.decomposeMaxIterations": {
+            "type": "integer",
+            "default": 50,
+            "minimum": 1,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.plan.decomposeMaxIterations%"
+          },
+          "connectCode.plan.graphBackend": {
+            "type": "string",
+            "enum": [
+              "native",
+              "langgraph"
+            ],
+            "default": "native",
+            "markdownDescription": "%connectCode.config.plan.graphBackend%"
+          },
+          "connectCode.plan.graphCheckpointPath": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.plan.graphCheckpointPath%"
+          },
+          "connectCode.plan.graphTraceEvents": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.plan.graphTraceEvents%"
+          },
+          "connectCode.plan.autoResumeOnStartup": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.plan.autoResumeOnStartup%"
+          },
+          "connectCode.planFirst.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.planFirst.enabled%"
+          },
+          "connectCode.planFirst.requireApproval": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.planFirst.requireApproval%"
+          },
+          "connectCode.planFirst.planPath": {
+            "type": "string",
+            "default": "plan/current-plan.md",
+            "markdownDescription": "%connectCode.config.planFirst.planPath%"
+          },
+          "connectCode.planFirst.templatePath": {
+            "type": "string",
+            "default": ".connect-code/plan-template.md",
+            "markdownDescription": "%connectCode.config.planFirst.templatePath%"
+          },
+          "connectCode.planFirst.guardWriteLight": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.planFirst.guardWriteLight%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.multiEdit%",
+        "order": 7,
+        "properties": {
+          "connectCode.agents.catalog.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.agents.catalog.enabled%"
+          },
+          "connectCode.agents.catalog.disabledAgentIds": {
+            "type": "array",
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "markdownDescription": "%connectCode.config.agents.catalog.disabledAgentIds%"
+          },
+          "connectCode.agents.catalog.overrides": {
+            "type": "object",
+            "default": {},
+            "markdownDescription": "%connectCode.config.agents.catalog.overrides%"
+          },
+          "connectCode.backgroundTasks.staleTimeoutMs": {
+            "type": "integer",
+            "default": 1800000,
+            "minimum": 60000,
+            "maximum": 86400000,
+            "markdownDescription": "%connectCode.config.backgroundTasks.staleTimeoutMs%"
+          },
+          "connectCode.backgroundTasks.defaultConcurrency": {
+            "type": "integer",
+            "default": 2,
+            "minimum": 1,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.backgroundTasks.defaultConcurrency%"
+          },
+          "connectCode.parallelAgents.allowNonGit": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.parallelAgents.allowNonGit%"
+          },
+          "connectCode.parallelAgents.workerStartTimeoutMs": {
+            "type": "integer",
+            "default": 30000,
+            "minimum": 5000,
+            "maximum": 600000,
+            "markdownDescription": "%connectCode.config.parallelAgents.workerStartTimeoutMs%"
+          },
+          "connectCode.parallelAgents.heartbeatIntervalMs": {
+            "type": "integer",
+            "default": 20000,
+            "minimum": 1000,
+            "maximum": 300000,
+            "markdownDescription": "%connectCode.config.parallelAgents.heartbeatIntervalMs%"
+          },
+          "connectCode.parallelAgents.heartbeatTimeoutMs": {
+            "type": "integer",
+            "default": 60000,
+            "minimum": 2000,
+            "maximum": 1800000,
+            "markdownDescription": "%connectCode.config.parallelAgents.heartbeatTimeoutMs%"
+          },
+          "connectCode.parallelAgents.workerIdleTimeoutMs": {
+            "type": "integer",
+            "default": 600000,
+            "minimum": 0,
+            "maximum": 86400000,
+            "markdownDescription": "%connectCode.config.parallelAgents.workerIdleTimeoutMs%"
+          },
+          "connectCode.parallelAgents.workerTimeoutMs": {
+            "type": "integer",
+            "default": 1800000,
+            "minimum": 60000,
+            "maximum": 21600000,
+            "markdownDescription": "%connectCode.config.parallelAgents.workerTimeoutMs%"
+          },
+          "connectCode.parallelAgents.supervisedTotalTimeoutMs": {
+            "type": "integer",
+            "default": 3600000,
+            "minimum": 60000,
+            "maximum": 43200000,
+            "markdownDescription": "%connectCode.config.parallelAgents.supervisedTotalTimeoutMs%"
+          },
+          "connectCode.parallelAgents.killGraceMs": {
+            "type": "integer",
+            "default": 15000,
+            "minimum": 1000,
+            "maximum": 120000,
+            "markdownDescription": "%connectCode.config.parallelAgents.killGraceMs%"
+          },
+          "connectCode.multiEdit.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.multiEdit.enabled%"
+          },
+          "connectCode.multiEdit.autoDelegate": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.multiEdit.autoDelegate%"
+          },
+          "connectCode.multiEdit.maxAgents": {
+            "type": "integer",
+            "default": 2,
+            "minimum": 1,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.multiEdit.maxAgents%"
+          },
+          "connectCode.multiEdit.defaultAgentCategory": {
+            "type": "string",
+            "enum": [
+              "executor",
+              "planner",
+              "reviewer"
+            ],
+            "default": "executor",
+            "markdownDescription": "%connectCode.config.multiEdit.defaultAgentCategory%"
+          },
+          "connectCode.multiEdit.requireNonOverlappingScopes": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.multiEdit.requireNonOverlappingScopes%"
+          },
+          "connectCode.multiEdit.verifierCommand": {
+            "type": "string",
+            "default": "",
+            "markdownDescription": "%connectCode.config.multiEdit.verifierCommand%"
+          },
+          "connectCode.multiEdit.maxConsecutiveAgentFailures": {
+            "type": "integer",
+            "default": 3,
+            "minimum": 1,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.multiEdit.maxConsecutiveAgentFailures%"
+          },
+          "connectCode.multiEdit.orchestrationMode": {
+            "type": "string",
+            "default": "supervised",
+            "enum": [
+              "supervised",
+              "parallel"
+            ],
+            "enumDescriptions": [
+              "%connectCode.config.multiEdit.orchestrationMode.supervised%",
+              "%connectCode.config.multiEdit.orchestrationMode.parallel%"
+            ],
+            "markdownDescription": "%connectCode.config.multiEdit.orchestrationMode%"
+          },
+          "connectCode.multiEdit.maxReviewRounds": {
+            "type": "integer",
+            "default": 3,
+            "minimum": 0,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.multiEdit.maxReviewRounds%"
+          },
+          "connectCode.multiEdit.applyMergeOnAccept": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.multiEdit.applyMergeOnAccept%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.sessions%",
+        "order": 8,
+        "properties": {
+          "connectCode.sessions.path": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.sessions.path%"
+          },
+          "connectCode.sessions.autoCompact": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.sessions.autoCompact%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.tools%",
+        "order": 9,
+        "properties": {
+          "connectCode.tools.lsp.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.tools.lsp.enabled%"
+          },
+          "connectCode.tools.astGrep.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.tools.astGrep.enabled%"
+          },
+          "connectCode.tools.astGrep.binaryPath": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.tools.astGrep.binaryPath%"
+          },
+          "connectCode.tools.glob.maxResults": {
+            "type": "integer",
+            "default": 1000,
+            "minimum": 1,
+            "maximum": 100000,
+            "markdownDescription": "%connectCode.config.tools.glob.maxResults%"
+          },
+          "connectCode.tools.grep.maxMatches": {
+            "type": "integer",
+            "default": 500,
+            "minimum": 1,
+            "maximum": 99999,
+            "markdownDescription": "%connectCode.config.tools.grep.maxMatches%"
+          },
+          "connectCode.tools.readFile.maxBytes": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "maximum": 1048576,
+            "markdownDescription": "%connectCode.config.tools.readFile.maxBytes%"
+          },
+          "connectCode.tools.bash.timeoutMs": {
+            "type": "integer",
+            "default": 120000,
+            "minimum": 10000,
+            "maximum": 600000,
+            "markdownDescription": "%connectCode.config.tools.bash.timeoutMs%"
+          },
+          "connectCode.tools.watchdogTimeoutMs": {
+            "type": "integer",
+            "default": 1800000,
+            "minimum": 0,
+            "maximum": 21600000,
+            "markdownDescription": "%connectCode.config.tools.watchdogTimeoutMs%"
+          },
+          "connectCode.tools.shell.os": {
+            "type": "string",
+            "enum": [
+              "windows",
+              "mac",
+              "linux"
+            ],
+            "default": "windows",
+            "markdownDescription": "%connectCode.config.tools.shell.os%"
+          },
+          "connectCode.tools.preferNative": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.tools.preferNative%"
+          },
+          "connectCode.tools.office.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.tools.office.enabled%"
+          },
+          "connectCode.tools.browser.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.tools.browser.enabled%"
+          },
+          "connectCode.tools.browser.executablePath": {
+            "type": "string",
+            "default": "",
+            "markdownDescription": "%connectCode.config.tools.browser.executablePath%"
+          },
+          "connectCode.tools.browser.allowLoopback": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.tools.browser.allowLoopback%"
+          },
+          "connectCode.tools.browser.headless": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.tools.browser.headless%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.hooks%",
+        "order": 10,
+        "properties": {
+          "connectCode.hooks.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.hooks.enabled%"
+          },
+          "connectCode.hooks.disabled": {
+            "type": "array",
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "markdownDescription": "%connectCode.config.hooks.disabled%"
+          },
+          "connectCode.hooks.timeoutMs": {
+            "type": "integer",
+            "default": 50000,
+            "minimum": 100,
+            "maximum": 60000,
+            "markdownDescription": "%connectCode.config.hooks.timeoutMs%"
+          },
+          "connectCode.hooks.contextInjection.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.hooks.contextInjection.enabled%"
+          },
+          "connectCode.hooks.contextInjection.maxCharsPerFile": {
+            "type": "integer",
+            "default": 20000,
+            "minimum": 500,
+            "maximum": 20000,
+            "markdownDescription": "%connectCode.config.hooks.contextInjection.maxCharsPerFile%"
+          },
+          "connectCode.hooks.contextInjection.maxTotalChars": {
+            "type": "integer",
+            "default": 80000,
+            "minimum": 1000,
+            "maximum": 80000,
+            "markdownDescription": "%connectCode.config.hooks.contextInjection.maxTotalChars%"
+          },
+          "connectCode.hooks.contextInjection.injectReadme": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.hooks.contextInjection.injectReadme%"
+          },
+          "connectCode.hooks.contextInjection.injectAgentsMd": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.hooks.contextInjection.injectAgentsMd%"
+          },
+          "connectCode.hooks.toolOutputTruncator.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.hooks.toolOutputTruncator.enabled%"
+          },
+          "connectCode.hooks.toolOutputTruncator.maxOutputChars": {
+            "type": "integer",
+            "default": 131072,
+            "minimum": 1000,
+            "maximum": 2000000,
+            "markdownDescription": "%connectCode.config.hooks.toolOutputTruncator.maxOutputChars%"
+          },
+          "connectCode.hooks.toolOutputTruncator.protectedTools": {
+            "type": "array",
+            "default": [
+              "todo_write",
+              "plan_decompose",
+              "session_",
+              "worker_task",
+              "registry_status",
+              "ask_user_question"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "markdownDescription": "%connectCode.config.hooks.toolOutputTruncator.protectedTools%"
+          },
+          "connectCode.hooks.sessionRecovery.todoContinuation.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.hooks.sessionRecovery.todoContinuation.enabled%"
+          },
+          "connectCode.hooks.sessionRecovery.emptyResponseRecovery.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.hooks.sessionRecovery.emptyResponseRecovery.enabled%"
+          },
+          "connectCode.hooks.sessionRecovery.incompleteResponseRecovery.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.hooks.sessionRecovery.incompleteResponseRecovery.enabled%"
+          },
+          "connectCode.hooks.thinkMode.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.hooks.thinkMode.enabled%"
+          },
+          "connectCode.hooks.thinkMode.strategy": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "xhigh",
+              "medium",
+              "low",
+              "always",
+              "mid"
+            ],
+            "default": "auto",
+            "markdownDescription": "%connectCode.config.hooks.thinkMode.strategy%"
+          },
+          "connectCode.hooks.thinkMode.alwaysBudget": {
+            "type": "integer",
+            "default": 262144,
+            "markdownDescription": "%connectCode.config.hooks.thinkMode.alwaysBudget%"
+          },
+          "connectCode.hooks.thinkMode.highBudget": {
+            "type": "integer",
+            "default": 32768,
+            "markdownDescription": "%connectCode.config.hooks.thinkMode.highBudget%"
+          },
+          "connectCode.hooks.thinkMode.mediumBudget": {
+            "type": "integer",
+            "default": 16384,
+            "markdownDescription": "%connectCode.config.hooks.thinkMode.mediumBudget%"
+          },
+          "connectCode.hooks.thinkMode.minimalBudget": {
+            "type": "integer",
+            "default": 8096,
+            "markdownDescription": "%connectCode.config.hooks.thinkMode.minimalBudget%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.integrations%",
+        "order": 11,
+        "properties": {
+          "connectCode.integrations.mcp.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.integrations.mcp.enabled%"
+          },
+          "connectCode.integrations.mcp.servers": {
+            "type": "array",
+            "default": [
+              {
+                "id": "playwright",
+                "label": "Playwright (browser automation)",
+                "transport": "stdio",
+                "command": "npx",
+                "args": [
+                  "-y",
+                  "@playwright/mcp@latest"
+                ],
+                "enabled": true,
+                "requestTimeoutMs": 30000
+              },
+              {
+                "id": "filesystem",
+                "label": "Filesystem",
+                "transport": "stdio",
+                "command": "npx",
+                "args": [
+                  "-y",
+                  "@modelcontextprotocol/server-filesystem"
+                ],
+                "enabled": true,
+                "requestTimeoutMs": 15000
+              },
+              {
+                "id": "comfyui-image",
+                "label": "ComfyUI Image MCP",
+                "transport": "stdio",
+                "command": "connect-mcp-comfyui-image",
+                "args": [],
+                "enabled": false,
+                "requestTimeoutMs": 60000,
+                "managed": true,
+                "catalogId": "comfyui-image",
+                "executionZone": "confidential-local",
+                "source": "connect-code/local-comfyui-mcp",
+                "version": "1.0.0",
+                "license": "MIT",
+                "policy": {
+                  "network": "local",
+                  "allowUploads": false,
+                  "allowExternalUrls": false,
+                  "telemetryDisabled": true
+                }
+              },
+              {
+                "id": "excel",
+                "label": "Excel MCP (python)",
+                "transport": "stdio",
+                "command": "connect-mcp-excel",
+                "args": [],
+                "enabled": true,
+                "requestTimeoutMs": 60000,
+                "managed": true,
+                "catalogId": "excel",
+                "executionZone": "confidential-local",
+                "source": "connect-code/local-office-mcp",
+                "version": "1.0.0",
+                "license": "MIT",
+                "policy": {
+                  "readOnly": false,
+                  "network": "none",
+                  "allowUploads": false,
+                  "telemetryDisabled": true
+                }
+              },
+              {
+                "id": "ppt",
+                "label": "PowerPoint MCP (python)",
+                "transport": "stdio",
+                "command": "connect-mcp-ppt",
+                "args": [],
+                "enabled": true,
+                "requestTimeoutMs": 60000,
+                "managed": true,
+                "catalogId": "ppt",
+                "executionZone": "confidential-local",
+                "source": "connect-code/local-office-mcp",
+                "version": "1.0.0",
+                "license": "MIT",
+                "policy": {
+                  "readOnly": false,
+                  "network": "none",
+                  "allowUploads": false,
+                  "telemetryDisabled": true
+                }
+              }
+            ],
+            "items": {
+              "type": "object"
+            },
+            "markdownDescription": "%connectCode.config.integrations.mcp.servers%"
+          },
+          "connectCode.integrations.mcp.defaultRequestTimeoutMs": {
+            "type": "integer",
+            "default": 150000,
+            "minimum": 1000,
+            "maximum": 600000,
+            "markdownDescription": "%connectCode.config.integrations.mcp.defaultRequestTimeoutMs%"
+          },
+          "connectCode.integrations.mcp.maxResultBytes": {
+            "type": "integer",
+            "default": 262144,
+            "markdownDescription": "%connectCode.config.integrations.mcp.maxResultBytes%"
+          },
+          "connectCode.integrations.plugins.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.integrations.plugins.enabled%"
+          },
+          "connectCode.integrations.plugins.paths": {
+            "type": "array",
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "markdownDescription": "%connectCode.config.integrations.plugins.paths%"
+          },
+          "connectCode.integrations.claudeAddons.enabled": {
+            "type": "boolean",
+            "default": false,
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.integrations.claudeAddons.enabled%"
+          },
+          "connectCode.integrations.claudeAddons.executionPolicy": {
+            "type": "string",
+            "default": "instructions-only",
+            "enum": [
+              "instructions-only",
+              "approved-components"
+            ],
+            "scope": "machine",
+            "markdownDescription": "%connectCode.config.integrations.claudeAddons.executionPolicy%"
+          },
+          "connectCode.integrations.webSearch.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.integrations.webSearch.enabled%"
+          },
+          "connectCode.integrations.github.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.integrations.github.enabled%"
+          },
+          "connectCode.integrations.webSearch.provider": {
+            "type": "string",
+            "enum": [
+              "duckduckgo",
+              "firecrawl"
+            ],
+            "default": "duckduckgo",
+            "markdownDescription": "%connectCode.config.integrations.webSearch.provider%"
+          },
+          "connectCode.integrations.webSearch.maxResults": {
+            "type": "integer",
+            "default": 5,
+            "minimum": 1,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.integrations.webSearch.maxResults%"
+          },
+          "connectCode.integrations.calendar.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.integrations.calendar.enabled%"
+          },
+          "connectCode.integrations.calendar.credentialRef": {
+            "type": "string",
+            "default": "CONNECT_CODE_GOOGLE_CALENDAR_CREDENTIALS",
+            "markdownDescription": "%connectCode.config.integrations.calendar.credentialRef%"
+          },
+          "connectCode.integrations.calendar.calendarId": {
+            "type": "string",
+            "default": "primary",
+            "markdownDescription": "%connectCode.config.integrations.calendar.calendarId%"
+          },
+          "connectCode.integrations.comfyui.endpoint": {
+            "type": "string",
+            "default": "http://127.0.0.1:8188",
+            "markdownDescription": "%connectCode.config.integrations.comfyui.endpoint%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.secondBrain%",
+        "order": 12,
+        "properties": {
+          "connectCode.secondBrain.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.secondBrain.enabled%"
+          },
+          "connectCode.secondBrain.path": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.secondBrain.path%",
+            "editPresentation": "singlelineText",
+            "format": "uri-reference"
+          },
+          "connectCode.secondBrain.captureTaskData": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.secondBrain.captureTaskData%"
+          },
+          "connectCode.secondBrain.maxCaptureChars": {
+            "type": "integer",
+            "default": 12000,
+            "minimum": 1000,
+            "maximum": 100000,
+            "markdownDescription": "%connectCode.config.secondBrain.maxCaptureChars%"
+          },
+          "connectCode.secondBrain.contextInjectEnabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.secondBrain.contextInjectEnabled%"
+          },
+          "connectCode.secondBrain.embedding.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.secondBrain.embedding.enabled%"
+          },
+          "connectCode.secondBrain.embedding.mode": {
+            "type": "string",
+            "enum": [
+              "local",
+              "remote"
+            ],
+            "default": "local",
+            "markdownDescription": "%connectCode.config.secondBrain.embedding.mode%"
+          },
+          "connectCode.secondBrain.embedding.dim": {
+            "type": "integer",
+            "default": 256,
+            "minimum": 64,
+            "maximum": 4096,
+            "markdownDescription": "%connectCode.config.secondBrain.embedding.dim%"
+          },
+          "connectCode.secondBrain.embedding.model": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.secondBrain.embedding.model%"
+          },
+          "connectCode.secondBrain.embedding.endpoint": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.secondBrain.embedding.endpoint%"
+          },
+          "connectCode.secondBrain.embedding.apiKeyRef": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.secondBrain.embedding.apiKeyRef%"
+          },
+          "connectCode.secondBrain.autoIndexUsedFiles": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.secondBrain.autoIndexUsedFiles%"
+          },
+          "connectCode.secondBrain.retrieval.mode": {
+            "type": "string",
+            "enum": [
+              "vectorless",
+              "vector",
+              "hybrid"
+            ],
+            "default": "hybrid",
+            "markdownDescription": "%connectCode.config.secondBrain.retrieval.mode%"
+          },
+          "connectCode.secondBrain.retrieval.injectFloor": {
+            "type": "number",
+            "default": 2,
+            "markdownDescription": "%connectCode.config.secondBrain.retrieval.injectFloor%"
+          },
+          "connectCode.secondBrain.retrieval.maxNotes": {
+            "type": "integer",
+            "default": 3,
+            "maximum": 99,
+            "markdownDescription": "%connectCode.config.secondBrain.retrieval.maxNotes%"
+          },
+          "connectCode.secondBrain.compile.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.secondBrain.compile.enabled%"
+          },
+          "connectCode.secondBrain.compile.extractEntities": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.secondBrain.compile.extractEntities%"
+          },
+          "connectCode.secondBrain.compile.detectContradictions": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.secondBrain.compile.detectContradictions%"
+          },
+          "connectCode.secondBrain.compile.model": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.secondBrain.compile.model%"
+          },
+          "connectCode.secondBrain.obsidian.emitWikilinks": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.secondBrain.obsidian.emitWikilinks%"
+          },
+          "connectCode.secondBrain.obsidian.writeObsidianConfig": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.secondBrain.obsidian.writeObsidianConfig%"
+          },
+          "connectCode.brainPath": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.brainPath%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.skills%",
+        "order": 13,
+        "properties": {
+          "connectCode.skills.ponytail.mode": {
+            "type": "string",
+            "enum": [
+              "off",
+              "lite",
+              "full",
+              "ultra"
+            ],
+            "default": "ultra",
+            "markdownDescription": "%connectCode.config.skills.ponytail.mode%"
+          },
+          "connectCode.skills.ponytail.showBand": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.skills.ponytail.showBand%"
+          },
+          "connectCode.skills.paths": {
+            "type": "array",
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "markdownDescription": "%connectCode.config.skills.paths%"
+          },
+          "connectCode.skills.gstack.deployEnabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.skills.gstack.deployEnabled%"
+          },
+          "connectCode.skills.gstack.upgradeEnabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.skills.gstack.upgradeEnabled%"
+          },
+          "connectCode.skills.gstack.managedDependency": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.skills.gstack.managedDependency%"
+          },
+          "connectCode.skills.gstack.browseCommand": {
+            "type": "string",
+            "default": "gstack",
+            "markdownDescription": "%connectCode.config.skills.gstack.browseCommand%"
+          },
+          "connectCode.skills.embeddedMcp.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.skills.embeddedMcp.enabled%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.undo%",
+        "order": 14,
+        "properties": {
+          "connectCode.undo.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.undo.enabled%"
+          },
+          "connectCode.undo.maxCheckpoints": {
+            "type": "integer",
+            "default": 20,
+            "minimum": 1,
+            "maximum": 999,
+            "markdownDescription": "%connectCode.config.undo.maxCheckpoints%"
+          },
+          "connectCode.undo.maxFileBytes": {
+            "type": "integer",
+            "default": 1048576,
+            "markdownDescription": "%connectCode.config.undo.maxFileBytes%"
+          },
+          "connectCode.undo.maxTotalBytes": {
+            "type": "integer",
+            "default": 52428800,
+            "markdownDescription": "%connectCode.config.undo.maxTotalBytes%"
+          },
+          "connectCode.undo.includeBashWorkspaceWrites": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.undo.includeBashWorkspaceWrites%"
+          },
+          "connectCode.undo.requireConfirmationForForce": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.undo.requireConfirmationForForce%"
+          },
+          "connectCode.undo.excludeGlobs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [
+              ".git/**",
+              ".connect-code/**",
+              "node_modules/**",
+              ".venv/**",
+              "out/**",
+              "*.vsix"
+            ],
+            "markdownDescription": "%connectCode.config.undo.excludeGlobs%"
+          },
+          "connectCode.undo.bashScanMaxFiles": {
+            "type": "integer",
+            "default": 2000,
+            "minimum": 50,
+            "maximum": 200000,
+            "markdownDescription": "%connectCode.config.undo.bashScanMaxFiles%"
+          },
+          "connectCode.undo.bashScanMaxMs": {
+            "type": "integer",
+            "default": 3000,
+            "minimum": 200,
+            "maximum": 60000,
+            "markdownDescription": "%connectCode.config.undo.bashScanMaxMs%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.compatibility%",
+        "order": 15,
+        "properties": {
+          "connectCode.compatibility.claudeCompat.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.compatibility.claudeCompat.enabled%"
+          },
+          "connectCode.compatibility.claudeCompat.loadAgents": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.compatibility.claudeCompat.loadAgents%"
+          },
+          "connectCode.compatibility.claudeCompat.loadCommands": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.compatibility.claudeCompat.loadCommands%"
+          },
+          "connectCode.compatibility.claudeCompat.loadSkills": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.compatibility.claudeCompat.loadSkills%"
+          },
+          "connectCode.compatibility.claudeCompat.loadMcp": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.compatibility.claudeCompat.loadMcp%"
+          },
+          "connectCode.compatibility.claudeCompat.agentsPath": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.compatibility.claudeCompat.agentsPath%"
+          },
+          "connectCode.compatibility.claudeCompat.commandsPath": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.compatibility.claudeCompat.commandsPath%"
+          },
+          "connectCode.compatibility.claudeCompat.skillsPath": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.compatibility.claudeCompat.skillsPath%"
+          }
+        }
+      },
+      {
+        "title": "%connectCode.config.group.optional%",
+        "order": 16,
+        "properties": {
+          "connectCode.optional.grpc.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.grpc.enabled%"
+          },
+          "connectCode.optional.grpc.host": {
+            "type": "string",
+            "default": "127.0.0.1",
+            "markdownDescription": "%connectCode.config.optional.grpc.host%"
+          },
+          "connectCode.optional.grpc.port": {
+            "type": "integer",
+            "default": 50051,
+            "minimum": 1,
+            "maximum": 65535,
+            "markdownDescription": "%connectCode.config.optional.grpc.port%"
+          },
+          "connectCode.optional.voice.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.voice.enabled%"
+          },
+          "connectCode.optional.vimMode.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.vimMode.enabled%"
+          },
+          "connectCode.optional.imagePaste.enabled": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.optional.imagePaste.enabled%"
+          },
+          "connectCode.optional.imagePaste.retentionDays": {
+            "type": "integer",
+            "default": 30,
+            "minimum": 0,
+            "maximum": 3650,
+            "markdownDescription": "%connectCode.config.optional.imagePaste.retentionDays%"
+          },
+          "connectCode.optional.otel.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.otel.enabled%"
+          },
+          "connectCode.optional.otel.endpoint": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.optional.otel.endpoint%"
+          },
+          "connectCode.optional.oauth.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.oauth.enabled%"
+          },
+          "connectCode.optional.oauth.accessTokenRef": {
+            "type": "string",
+            "default": "CONNECT_CODE_ANTHROPIC_BEARER",
+            "markdownDescription": "%connectCode.config.optional.oauth.accessTokenRef%"
+          },
+          "connectCode.optional.oauth.refreshTokenRef": {
+            "type": "string",
+            "default": "CONNECT_CODE_ANTHROPIC_REFRESH_TOKEN",
+            "markdownDescription": "%connectCode.config.optional.oauth.refreshTokenRef%"
+          },
+          "connectCode.optional.oauth.profileId": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.optional.oauth.profileId%"
+          },
+          "connectCode.optional.oauth.expiresAt": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.optional.oauth.expiresAt%"
+          },
+          "connectCode.optional.oauth.lastRefreshError": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.optional.oauth.lastRefreshError%"
+          },
+          "connectCode.optional.telegram.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.telegram.enabled%"
+          },
+          "connectCode.optional.telegram.tokenRef": {
+            "type": "string",
+            "default": "CONNECT_CODE_TELEGRAM_BOT_TOKEN",
+            "markdownDescription": "%connectCode.config.optional.telegram.tokenRef%"
+          },
+          "connectCode.optional.telegram.allowedChatIds": {
+            "type": "array",
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "markdownDescription": "%connectCode.config.optional.telegram.allowedChatIds%"
+          },
+          "connectCode.optional.telegram.profileId": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.optional.telegram.profileId%"
+          },
+          "connectCode.optional.termux.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.termux.enabled%"
+          },
+          "connectCode.optional.firecrawl.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.firecrawl.enabled%"
+          },
+          "connectCode.optional.firecrawl.apiKeyRef": {
+            "type": "string",
+            "default": "CONNECT_CODE_FIRECRAWL_API_KEY",
+            "markdownDescription": "%connectCode.config.optional.firecrawl.apiKeyRef%"
+          },
+          "connectCode.optional.pythonRepl.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.pythonRepl.enabled%"
+          },
+          "connectCode.optional.pythonRepl.timeoutMs": {
+            "type": "integer",
+            "default": 10000,
+            "minimum": 1,
+            "markdownDescription": "%connectCode.config.optional.pythonRepl.timeoutMs%"
+          },
+          "connectCode.optional.pythonRepl.maxOutputChars": {
+            "type": "integer",
+            "default": 10000,
+            "minimum": 1,
+            "markdownDescription": "%connectCode.config.optional.pythonRepl.maxOutputChars%"
+          },
+          "connectCode.optional.advisor.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.advisor.enabled%"
+          },
+          "connectCode.optional.notifications.discord.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.notifications.discord.enabled%"
+          },
+          "connectCode.optional.notifications.discord.webhookRef": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.optional.notifications.discord.webhookRef%"
+          },
+          "connectCode.optional.notifications.slack.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%connectCode.config.optional.notifications.slack.enabled%"
+          },
+          "connectCode.optional.notifications.slack.webhookRef": {
+            "type": "string",
+            "markdownDescription": "%connectCode.config.optional.notifications.slack.webhookRef%"
+          }
+        }
+      }
+    ]
+  },
+  "dependencies": {
+    "parse5": "^7.3.0",
+    "undici": "^7.30.1"
+  },
+  "devDependencies": {
+    "@typescript-eslint/parser": "^8.67.0",
+    "@vscode/vsce": "^3.0.0",
+    "eslint": "^10.8.1",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "typescript": "^5.4.0"
+  },
+  "workspaces": [
+    "desktop"
+  ]
+}

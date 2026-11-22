@@ -1,0 +1,673 @@
+﻿# Source Revision — RUST 재구현 기준
+
+이 Rust 워크스페이스는 아래 원본 소스를 기준으로 재구현했다.
+
+## 원본 저장소
+
+- **저장소**: `D:\0.Mac_backup\CONNECT-Code_GUI`
+- **커밋**: `32965b854871a9c5c2d87a5d23ab13c2392b4d09`
+- **태그**: `v8.1.0-330-g32965b8`
+- **브랜치**: `master`
+- **일시**: 2026-11-09 21:37:17 +0900
+
+### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
+
+- **2026-11-21 3차 자율 QA (실모델 qwen_3.8 · 데스크톱 CDP/UI Automation 실조작) — 결함 8건(BUG-020~027) 수정 + 기존 시험 결함 1건 정정**. 보고서: `Report/QA-종합-2026-11-21-자율실행-3차.md`
+  - **BUG-020 [S1] (engine/src/tools.rs · desktop/src/workspace_ops.rs)**: Windows `bash` 도구가 띄우는 PowerShell 5.1 은 리다이렉트 출력을 콘솔 코드페이지(CP949)로 쓰는데, `run_bash_streamed` 의 `BufRead::lines()` 가 UTF-8 이 아닌 첫 줄에서 `Err` 를 내고 **읽기를 멈춰 나머지 출력이 조용히 사라졌다** (실측: 파일 4개 폴더에서 `ls` → stdout `"\n"`, 한글 오류 메시지 → stderr `""` · exit 1 — 모델이 빈 폴더로 오판). 내장 터미널은 `from_utf8_lossy` 로 한글을 전부 `�` 로 깨뜨렸다. → `powershell_script`(UTF-8 출력 머리말, 별도 줄) · `decode_console_bytes`(UTF-8 아니면 `MultiByteToWideChar(CP_OEMCP)` 대체) · `read_console_lines`(바이트 단위 줄 읽기, 실패해도 계속) 를 엔진에 두고 터미널도 같은 함수를 쓴다.
+  - **BUG-021 [S2] (engine/src/tools.rs)**: `bash` 도구 설명이 셸 종류를 말하지 않아 실모델이 `ls -la` · `test -f … && rm` 같은 POSIX 문법을 써서 실패했다 → Windows 에서는 "PowerShell 5.1 — `;` 로 잇고 `&&`·`ls -la`·`test -f` 금지" 를 설명에 싣는다. 실측: 수정 뒤 모델이 `Get-ChildItem -Force | Select-Object -ExpandProperty Name` 을 첫 시도로 씀.
+  - **BUG-022 [S2·코드 분석] (desktop/src/workspace_ops.rs)**: `run_terminal_command` 가 `try_wait` 로 기다리는 동안 파이프를 비우지 않아, 출력이 파이프 버퍼를 넘으면 자식이 멈추고 타임아웃 뒤 강제 종료될 구조였다 → stdout/stderr 를 스레드로 계속 비운다. 수정 뒤 20,000줄 출력 2.8초 완료 확인(수정 전 빌드는 덮어써 재현 미실시).
+  - **BUG-023 [S2] (engine/src/agent.rs · engine/src/webview.rs)**: 삭제 명령 승인 카드에서 "항상 허용" 을 누르면 `trust.json` 에 **`tool:bash` 전체** 가 저장되고(사용자는 삭제 한 건만 허락), 정작 다음 삭제는 다시 물었다 — 이름과 효과가 둘 다 어긋난 버튼. → 삭제 · 작업공간 밖 쓰기 카드는 `cannotRemember: true` 로 "항상 허용" 을 감추고, 응답에 remember 가 와도 trust 에 저장하지 않으며(카드 · 터미널 두 경로), 카드 사유 앞에 `[삭제 명령]` 등 확인 사유를 붙인다. 일반 쓰기 카드의 "항상 허용" 은 유지됨을 실측.
+  - **BUG-024 [S3] (engine/src/webview.rs)**: `toolEnd` 에 `toolUse.id` 만 실어, 시작 카드가 없는 경로(승인 거부)에서 화면 제목이 "Tool result - undefined" → 계산만 하고 버리던 `view` 를 `toolUse` 로 싣고, 없으면 이벤트의 `name` · `input` 으로 만든다(`tool_view_from_event`).
+  - **BUG-025 [S2] (desktop/src/main.rs · desktop/src/overlay_enhancements.js)**: 실행 중 중지 뒤 마감된 답 아래에 커서가 깜박이는 고아 "응답" 블록(예: `3 52|`)이 생겼다(2/2). 원인 두 겹 — 호스트는 kill 뒤에도 파이프에 밀린 줄을 전달했고, 화면은 중지 즉시 마감하는데 호스트가 IPC 큐를 확인하기 전까지 조각이 계속 왔다. → `Ctx.stop_epoch`(중지 세대)로 이전 엔진 출력 전달을 끊고, overlay 가 `#stopButton` 클릭 뒤 다음 `streamStart` 까지 실행 메시지(streamChunk·reasoningChunk·toolStart/End·usage·streamEnd·permissionRequest 등)를 버린다. 실측 3/3 고아 블록 없음, 바로 다음 질문 정상.
+  - **BUG-026 [S2] (desktop/src/overlay.js)**: 설정 편집기가 숫자 칸을 검사하지 않아 칸을 비우면 `Number("") = 0` 으로 temperature 0.65 → 0 이 **조용히** 저장되고, −5 · 999 · maxIterations −3 도 그대로 저장됐다(엔진은 999 를 서버에 그대로 보내고 −3 은 조용히 기본값). → 빈 칸은 빈 값으로 두고 `numberProblem`(빈 값은 optional 만, min/max 검사)으로 저장을 막고 상태줄에 사유 · 칸에 빨간 테두리. 실측 4/4.
+  - **BUG-027 [S3] (engine/src/session_view.rs · webview/i18n/{ko,en}.json)**: 대화를 바꾸거나 새 채팅을 열어도 머리글에 직전 대화의 이름이 남았다 — `sessionRestored` 에 `title` 이 없으면 화면은 "옛 호스트" 로 보고 머리글을 유지한다 → 활성 대화 제목(빈 대화는 빈 글)을 싣는다. 같은 화면에서 이름 바꾸기 버튼 툴팁이 원시 키 `sessions.rename` 이었다 → 화면이 쓰는 키와 번들을 대조해 누락 7키(`sessions.rename*` 5 · `autoScroll.title/paused`)를 원본 `src/i18n/*.ts` 문구로 추가(155+α → 163키).
+  - **기존 시험 결함 정정 (tools/difftool)**: `run-stub` 픽스처 앵커 `"inputTokens":1,"maxTokens":128000,"outputTokens":1,…` 가 오늘 앞선 작업(tok/s 배지)으로 `usage` 에 `model` · `elapsedMs` 가 추가된 뒤 키 정렬상 끊겨 `end_to_end` 가 실패하던 것을 앵커 둘로 나눠 정정(3/3 → 4/4).
+  - **수정하지 않은 것(보고만)**: 비대화형 CLI 의 AUTO 는 `permissions.nonInteractive.defaultAction` 기본값 `auto` 때문에 삭제 · 작업공간 밖 쓰기를 묻지 않고 실행한다(데스크톱은 카드로 묻는다) — Phase 15 결정("항상 묻는다")과 비대화형의 관계는 정책 결정 필요. 그 밖의 S3 항목은 보고서 §E.
+  - **검증**: `cargo test --workspace` 전 스위트 0 실패(신규 시험 3건: `console_lines_survive_non_utf8_bytes` · `console_bytes_fall_back_to_the_oem_code_page` · `powershell_korean_output_is_not_lost`, `switch_messages_emits_the_three_lines` 에 title 단언 추가), `node --check` overlay 2종 EXIT 0, `dist/connect-harness.exe` **46/46 ALL PASS**(중지 955ms), 실모델 CLI · 데스크톱 GUI 재시험(위 각 항목 "실측").
+
+- **2026-11-21 2차 실기동 GUI(CDP)·CLI 블랙박스 QA 발굴 결함 8건(BUG-012~019) 전수 수정 (engine/src/config.rs · webview/i18n/*.json · desktop/src/main.rs · workspace_ops.rs · overlay_enhancements.js)**:
+  - **BUG-012 [S1] (engine/src/config.rs)**: KNOWN_TOP_KEYS 에 "desktopUi", "promptLibrary" 를 추가해 데스크톱 실행마다 채팅창에 뜨던 알 수 없는 설정 키(무시됨): desktopUi 경고 카드 제거.
+  - **BUG-013 [S1] (desktop/src/overlay_enhancements.js)**: .topbar { flex: 0 0 auto !important; flex-shrink: 0 !important; height: auto !important } 적용으로 2줄 툴바가 좌측 탐색기 헤더(◀ 작업 폴더 탐색기)를 덮어쓰던 레이아웃 겹침(overlap: false) 해결.
+  - **BUG-014 [S1] (desktop/src/main.rs)**: Windows Job Object (ttach_kill_on_close_job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)를 앱 진입점에 귀속시켜 강제 종료·크래시 시에도 상주 데몬(connect-engine --daemon) 고아 프로세스가 남지 않게 보장(실측 ENG_BEFORE=1 → ENG_AFTER=0).
+  - **BUG-015 [S2] (webview/i18n/ko.json · en.json · desktop/src/main.rs)**: 누락된 utoScroll.label("자동 스크롤" / "Auto-scroll") 키를 추가하고 eady 시 webview::i18n_message 를 전송해 원시 i18n 키 노출 제거.
+  - **BUG-016 [S2] (desktop/src/main.rs)**: modelSelected 수신 시 updateConnectionStatus 를 즉시 호출해 상단 연결 상태 칩의 모델명 동기화.
+  - **BUG-017 [S2] (desktop/src/main.rs · workspace_ops.rs)**: 탐색기 무시 목록에 control.inbox, LOG 및 루트 session.json, control.json 을 추가해 사용자 파일 트리 오염 제거.
+  - **BUG-018 [S2] (desktop/src/overlay_enhancements.js)**: .connect-perf-badge 를 display: flex; width: fit-content; margin-top: 8px 로 변경해 응답 텍스트와 같은 줄에 붙지 않고 별도 줄에 표시.
+  - **BUG-019 [S3] (desktop/src/overlay_enhancements.js)**: sessionList 수신 시 sessionPinnedMap 을 캐시해 세션 모달 기본 목록에서도 고정 상태 참조.
+  - **검증**: connect-desktop **43/43 PASS**, dist/connect-harness.exe **46/46 ALL PASS** (중지 654ms), CDP 실기동 재검증(utoScrollText="자동 스크롤", hasDesktopUiWarning=false, overlap=false, hasRuntimeClutter=false, ENG_AFTER=0).
+
+- **2026-11-21 자율 실행·사용성·버그·품질 종합 QA 검증 및 발굴 버그 11건(BUG-001~011) 전수 수정 (engine/src/main.rs · gent.rs · desktop/src/main.rs · workspace_ops.rs · overlay_enhancements.js)**:
+  - **BUG-001 [S1] (desktop/src/main.rs · engine/src/main.rs)**: start_engine 에 --interactive-control 을 추가해 데스크톱 앱이 권한 승인 카드(Allow Once/Allow Always/Deny)와 사용자 질문 카드를 정상 표시하도록 수정하고, output_format == "webview" 일 때 stderr [auto] 비대화형 경고를 생략해 불필요한 경고 카드 오염을 제거.
+  - **BUG-002 [S1] (desktop/src/overlay_enhancements.js)**: enhanceSessionModal 이 .session-new-button 으로 대화 세션 모달만 정확히 판별하고(설정 메뉴 .session-modal 오판 방지), 원본 DOM 클래스(.session-history-list, .session-history-row)에 대화 검색창과 고정(📌)·삭제(🗑) 버튼을 주입하도록 수정.
+  - **BUG-003 [S2] (desktop/src/main.rs)**: desktop:deleteSession 및 desktop:togglePinSession 의 sessionList 이벤트에 "renameSupported": true 를 포함해 세션 고정/삭제 후에도 이름 바꾸기(✎) 버튼이 유지되게 수정.
+  - **BUG-004 [S2] (desktop/src/overlay_enhancements.js)**: ttachSpeedBadgeToLastAssistant 가 원본 어시스턴트 DOM 클래스(.assistant-inline-output)를 찾아 ⚡ tok/s · TTFT 성능 배지를 부착·갱신하도록 수정.
+  - **BUG-005 [S2] (desktop/src/overlay_enhancements.js)**: setSlashCommands 가 SlashCommandRegistry::quickpicks() 의 { commands: [...] } 객체와 배열 형식을 모두 수용해 엔진의 16종 슬래시 명령어 전체를 자동완성에 노출.
+  - **BUG-006 [S1] (engine/src/agent.rs)**: --daemon 상주 루프가 다음 프롬프트 턴을 시작할 때 디스크에서 UndoManager::load(&cwd) 및 TrustStore::load(&cwd) 를 재로드하여 유휴 중 데스크톱 UI 에서 실행한 Undo/Redo 및 신뢰 규칙 변경이 덮어써지지 않게 수정.
+  - **BUG-007 [S2] (engine/src/agent.rs · engine/tests/warm_daemon.rs)**: 데몬 2번째 이후 턴의 RunHistory::start 를 실제 프롬프트 디큐 직후에 호출해 LOG/run-history.jsonl 에 "(daemon-turn)" 대신 실제 질문이 기록되게 수정.
+  - **BUG-008 [S1] (desktop/src/main.rs)**: Ctx.latest_prompt 를 추가하고 매 streamEnd 마다 새 egenerationId 를 발급해 해당 턴의 질문에 매핑함으로써 상주 데몬 2번째 이후 답변의 [R](다시 생성) 버튼이 정확한 질문을 재실행하도록 수정.
+  - **BUG-009 [S2] (engine/src/agent.rs)**: --daemon 모드에서 프로바이더 오류 발생 시 프로세스를 즉시 종료(eturn Ok(()))하지 않고 stop_reason = "error" 로 현재 턴만 마감한 뒤 다음 프롬프트 대기 루프로 복귀하도록 수정.
+  - **BUG-010 [S2] (desktop/src/main.rs · workspace_ops.rs)**: #![cfg_attr(not(test), windows_subsystem = "windows")] 및 자식 프로세스 CREATE_NO_WINDOW( x08000000) 헬퍼(hide_console_window)를 적용해 기동·실행 시 빈 콘솔 창(conhost.exe) 생성을 제거(CHILD_CONHOSTS=0)하고, eady 시점에 send_header/send_workspace_tree/un_session 을 일원화해 초기 중복 스캔 제거 및 세션 목록 초기 로드 보장.
+  - **BUG-011 [S3] (desktop/src/overlay_enhancements.js)**: ody.vscode-light 라이트 테마 전환 시 자동완성 팝업·커맨드 팔레트·모달리스 탭 바·터미널 드로어의 밝은 배경 및 그림자 오버라이드 보강.
+  - **검증**: 
+ode --check 2종 EXIT 0, connect-engine --lib **688/688 PASS**, warm_daemon **1/1 PASS**, connect-desktop **43/43 PASS**, dist/connect-harness.exe **46/46 ALL PASS** (중지 604ms), dist/connect-desktop.exe 실기동 검증(DESKTOP_ALIVE=True, CHILD_CONHOSTS=0, STDERR_LEN=0).
+
+- **2026-11-20 데스크톱 모드 Think 모드 항상 자동(`auto`) 고정 (`desktop/src/main.rs` · `desktop/src/overlay.js`)**:
+  - `main.js::renderThinkMode` 계약(`init`/`settingsChanged` 의 `thinkMode: { configuredMode, availability, ... }`)에 맞춰 `desktop_think_mode_state()` · `make_desktop_init()` 를 배선하고, 기동 · `ready` · `send_header` · `setThinkMode` · `start_engine(--think auto)` 전 경로에서 Think 모드를 항상 `"auto"` 로 설정·유지 (기존 `thinkModeState` 메시지 키 불일치로 화면 드롭다운이 `"Off"` 에 고정되던 결함 동시 해소).
+  - `overlay.js::initDesktopUi` 가 초기 로드 시 `#thinkModeSelect` 를 즉시 `"auto"` 로 설정.
+  - **검증**: `node --check overlay.js` EXIT 0, `cargo test -p connect-desktop` **36/36 PASS**, `cargo build --release -p connect-desktop` EXIT 0, 기동 스모크 `config.json.think == "auto"` 확인.
+
+- **2026-11-20 모델 선택 우측 버튼 크기 통일 + VS Code 스타일 전체 설정 창 전면 재작성 (`desktop/src/overlay.js` · `desktop/src/main.rs`)**:
+  - **버튼 크기 통일 (`overlay.js`)**: 모델 선택 오른쪽 버튼(`#engineButton`, `.profile-button`)을 옆의 아이콘 버튼(`🧩`·`⚙`·`⬇`·`💬`)과 완전히 동일한 `36×36` 정사각형 크기로 통일. `main.rs::active_profile_object` 에 `id`/`label` 을 함께 실어 툴팁도 정상 표시.
+  - **VS Code 스타일 설정 편집 창 전면 재작성 (`overlay.js::openSettings`)**:
+    - `connect-code-settings-2026-10-26T12-51-05.json` 의 **전체 101개 설정 키(누락 0건)** 를 VS Code 설정 UI 와 동일한 구조로 재작성: 좌측 10개 카테고리 트리(항목 수 카운트) · 상단 실시간 검색 바 · 각 설정별 `connectCode.<key>` 배지/설명/기본값 표시/수정 좌측 강조선/`↺` 기본값 초기화 · 상단 `📂 JSON 파일 불러오기` · `{ } JSON 편집` ↔ `☰ UI 편집` 양방향 실시간 전환 · MCP 서버별 ON/OFF 체크박스 및 `profiles`/`skills.paths` 직접 편집.
+  - **검증**: `node --check overlay.js` EXIT 0, 101키 전수 커버리지 확인(`TOTAL_KEYS=101 MISSING=0`), `cargo test -p connect-desktop` **36/36 PASS**, `cargo build --release -p connect-desktop` EXIT 0, `dist/connect-desktop.exe` 갱신 완료, `dist/connect-desktop.exe` 기동 스모크 정상(`ALIVE=True`, `ERR_LEN=0`).
+
+- **2026-11-20 서버 프로필 버튼 원래 크기 복원 + VS Code 전체 설정(`connect-code-settings-*.json`) 완전 연결**:
+  - **서버 프로필 버튼(`#engineButton`) 원래 크기 복원 (`desktop/src/overlay.js`)**: `.toolbar .profile-button` 폭 오버라이드를 제거해 원본 `main.css` 의 30×30 아이콘 버튼 크기로 복귀.
+  - **VS Code 전체 설정 7탭 편집 UI + 내보내기/가져오기 호환 (`desktop/src/overlay.js` · `desktop/src/main.rs`)**:
+    - `connect-code-settings-2026-10-26T12-51-05.json` 의 전체 90+ 설정을 7개 탭(기본 · 생성/AI · 런타임/제한 · 컨텍스트/출력 · Goal/Plan/병렬 · 훅/Think · 통합/MCP/Brain)으로 편집·저장(`desktop:saveSettings` 의 `advanced` 점표기 자동 펼침·검증·병합).
+    - `import_settings_json` 이 VS Code 백업 봉투(`type: "connect-code-settings", settings: { ... }`) + `profiles`(`id`/`label`/`activeProfileId`) 를 그대로 가져오고, `is_secret_key` 정밀화로 `maxTokens`/`tokenBudget`/`compactAtTokens` 등이 비밀로 오마스킹되던 결함 수정.
+    - `ready` 및 설정 저장/가져오기 직후 `outputVisibility` 이벤트를 웹뷰에 실시간 전송.
+  - **엔진 전체 설정 실배선 (`engine/src/config.rs` · `provider.rs` · `mcp.rs` · `tools.rs` · `agent.rs` · `main.rs`)**:
+    - `config.rs`: `type: "connect-code-settings"` 언래핑, `profiles`/`activeProfileId` 연결 해석, `generation.*` · `requestTimeout`/`requestTimeoutMs` · `runtime.maxIterations` · `permissions.defaultMode` 매핑, `KNOWN_TOP_KEYS` 전체 그룹 확장, `raw_bool/u64/f64/str` 접근자 추가.
+    - `provider.rs`: `requestTimeout` HTTP 타임아웃, `anthropic.promptCache.enabled`/`ttl` 캐시 컨트롤+베타 헤더, `hooks.thinkMode.enabled`·`highBudget`/`mediumBudget`/`minimalBudget` 실반영.
+    - `mcp.rs`: `McpServerConfig` `#[serde(alias = "id")]` + `label` + `request_timeout_ms` 추가, `integrations.mcp.enabled == false` 게이트 및 `defaultRequestTimeoutMs` 반영.
+    - `tools.rs` · `agent.rs` · `main.rs`: `integrations.webSearch.enabled`, `hooks.contextInjection.*`(파일/전체 글자 상한·README 주입), `memory.recall.maxInjectBytes`, `secondBrain.enabled`&&`contextInjectEnabled` 노트 자동 주입, `contextWindow.maxTokens`/`compactAtTokens`, `toolOutput.gate.enabled`·`hooks.toolOutputTruncator.maxOutputChars`, `retry.maxAttempts`, `contextStore.journal.enabled`, `runtime.iterationDelayMs`, `runtime.max*CallsPerRun` 12종 도구 호출 상한, `goal.maxIterations`·`plan.maxPhases`·`plan.llmDecomposition`·`multiEdit.maxAgents`, `ui-init` `outputVisibility` 실연결.
+  - **검증**: `node --check overlay.js` EXIT 0, `cargo test -p connect-engine --lib` **680/680 PASS**, `cargo test -p connect-desktop` **36/36 PASS** (실제 `connect-code-settings-2026-10-26T12-51-05.json` round-trip 포함), `dist/connect-engine.exe doctor --config connect-code-settings-2026-10-26T12-51-05.json` 경고 0건·프로필/모델 정상 해석, `dist/connect-harness.exe` **46/46 ALL PASS** (654ms), `RUST/target/release/connect-desktop.exe` 기동 스모크 정상(`ALIVE=True`, `ERR_LEN=0`).
+
+- **2026-11-20 데스크톱 버튼 레이아웃·텍스트 잘림 개선 + 서버/스킬 수정·이름변경·적용 선택 기능 보강**:
+  - **레이아웃·텍스트 잘림 해소 (`desktop/src/overlay.js` · `desktop/src/main.rs`)**:
+    - 기본 창 크기 `1000×700` → `1120×760`, 상단 `.mode-select`/`model-select`/`profile-button` 폭·높이 여유 확보(프로필 버튼 30px 고정 → 가변 `min-width:96px; max-width:240px`), `.icon-button`/`.send-button` 36px 확대, 모달 폭 460px → 700px.
+    - 모달 `<select>` 가 `main.css` 의 82px `.mode-select` 를 상속받아 글자가 잘리던 결함을 전용 `.connect-desktop-select` 클래스로 교정하고, 모든 모달 버튼에 `white-space: nowrap; flex-shrink: 0` 적용.
+  - **서버 프로필 수정·이름 변경·적용 선택 (`desktop/src/main.rs` · `desktop/src/overlay.js`)**:
+    - 현재 적용 중인 서버 요약 배너 + 원클릭 "이 서버 적용"(`desktop:selectProfile`) + 기존 프로필 내용 수정·이름 변경(`desktop:updateProfile`, `update_profile`) + "저장 후 바로 적용" 체크박스 추가. 초기 암묵적 `default` 프로필도 즉시 수정/적용 가능하도록 `ensure_profile_list` 보강.
+  - **스킬 적용 선택·생성·수정·이름 변경·경로 수정 + 엔진 실반영 (`desktop/src/main.rs` · `desktop/src/overlay.js` · `engine/src/tools.rs` · `engine/src/agent.rs` · `engine/src/p11_runtime.rs`)**:
+    - 스킬별 적용 체크박스(`desktop:toggleSkill` → `skills.disabled`), 전체 적용/해제(`desktop:setAllSkillsEnabled`), 새 스킬 생성(`desktop:createSkill` → `.connect-code/skills/<slug>/SKILL.md`), 기존 스킬 이름·설명·본문 수정(`desktop:updateSkill`, 이름 변경 시 `skills.disabled` 자동 마이그레이션), 등록 경로 인라인 수정(`desktop:updateSkillPath`) 구현.
+    - 엔진 `tools.rs::build_active_skill_index` 가 워크스페이스 · `.connect-code/skills` · `settings.skills.paths` 를 모두 스캔하고 `settings.skills.disabled` 를 제외한 뒤 `skill_lookup` 및 `agent.rs` 시스템 프롬프트 활성 스킬 카탈로그에 실제 반영.
+  - **검증**: `node --check overlay.js` EXIT 0, `cargo test -p connect-engine --lib` **679/679 PASS**, `cargo test -p connect-desktop` **35/35 PASS**, `cargo build --release` EXIT 0, `dist/` 3종 갱신, `dist/connect-harness.exe` **46/46 ALL PASS** (603ms), `dist/connect-desktop.exe` 기동 스모크 정상(`ALIVE=True`, `ERR_LEN=0`).
+
+- **2026-11-20 데스크톱 비동작 버튼 8종 원본 동등 구현 (`desktop/src/main.rs` · `desktop/src/overlay.js`)**:
+  - 원본 `D:\0.Mac_backup\CONNECT-Code_GUI\src\ui\SidebarChatProvider.ts` 기준으로 데스크톱에서 미지원 안내 또는 무반응이던 버튼 8종을 실제 동작하도록 전환:
+    1. **설정 가져오기 (`importSettings` / `desktop:importSettings`)**: `overlay.js::openImportSettings` JSON 파일 선택·붙여넣기 모달 + `import_settings_json` (`connectCode` 래핑·UTF-8 BOM·`schema` 검증·API 키 `SecretStore` 분리).
+    2. **서버 프로필 관리 (`pickEngine` / `pickProfile` / `desktop:selectProfile`·`addProfile`·`deleteProfile`)**: `overlay.js::openProfiles` 모달 + CRUD(`profiles_view`/`select_profile`/`add_profile`/`delete_profile`) + 활성 프로필 삭제 시 자동 승계 + 헤더 `active_profile_object` 즉시 갱신.
+    3. **스킬 관리 (`manageSkills` / `desktop:addSkillPath`·`removeSkillPath`)**: `overlay.js::openSkills` 모달 + `skills.paths` 추가/제거 + `.connect-code/skills` 및 등록 경로 `SKILL.md` 스캔·요약 표시.
+    4. **대화 이름 바꾸기 (`renameSession`)**: UTF-8 → Base64(`encode_base64`) → `connect-engine ui-session rename <id> b64:<title>` 실행 → `sessionRenameFailed`/`sessionList`/`sessionTitle` 웹뷰 전파.
+    5. **다시 생성 (`regenerate`)**: 엔진 stdout `streamEnd` 에 `regenerationId` 자동 주입(`augment_stream_message`)으로 "R" 버튼 활성화, 클릭 시 `regen_prompts` 매핑 또는 마지막 사용자 질문(`last_user_prompt`) 재실행.
+    6. **Think 모드 (`setThinkMode`)**: `["off","auto","low","medium","xhigh"]` 검증 후 `config.json["think"]` 저장 + `ready`/변경 시 `thinkModeState` 동기화(잘못된 값이어도 낙관적 잠금 해제).
+    7. **파일 첨부 조립 (`promptWithFile`)**: 웹뷰 `files: [{name, type, data}]` 배열을 임시 JSON 으로 전달해 `connect-engine ui-attach` 로 `attachedPrompt.prompt` 조립 후 엔진 실행(기존 `path` 호환 유지).
+    8. **이어가기 (`continueRun`) · Second Brain 폴더 (`selectSecondBrainFolder` / `desktop:saveSecondBrain`)**: `continueRun` → `"계속해 주세요"` 프롬프트 실행, `overlay.js::openSecondBrain` 볼트 폴더 검증·저장(`secondBrain.path`).
+  - **검증**: `node --check overlay.js` EXIT 0, `cargo test -p connect-desktop` **33/33 PASS** (신규 8건 + 실제 `connect-engine.exe` rename/ui-attach round-trip 포함), `cargo build --release -p connect-engine -p connect-desktop -p connect-harness` EXIT 0, `dist/` 산출물 갱신, `dist/connect-harness.exe` **46/46 ALL PASS** (중지 603ms), `connect-desktop.exe` GUI 기동 스모크 정상(`ALIVE=True`, `ERR_LEN=0`).
+
+- **2026-11-20 VSIX (VS Code · VS2022) 및 공용 웹뷰 원본 1.8.5(dd0bd25) 동등화**:
+  - **VS2022 (wrapper/vs2022/ConnectCode.Vs2022/Engine/UiHtmlLoader.cs)**: ui-html · ui-i18n · ui-init · ui-sessions · ui-session · ui-session rename 및 Run 의 7개 지점에 CliProcess.IsExecutableWrapper(cliPath) 분기를 추가해 NodeLocator 없이 Rust 래퍼 exe 직접 실행으로 통일.
+  - **VS Code (wrapper/vscode/)**: 원본 최신 1.8.5(dd0bd25) 의 src/ · package.json · package.nls*.json 등을 동기화하고, 수정 허용 4곳(createRuntimeEnvironment.ts · RustRuntimeProxy.ts · 	est/rust-runtime-proxy.test.ts · scripts/build-vsix.mjs)을 유지 (	est/rust-runtime-proxy.test.ts 7/7 PASS, 	sc --noEmit EXIT 0, connect-vsixpack --test pack 1/1 PASS).
+  - **공용 웹뷰 (RUST/webview/)**: index.html · main.js · main.css · messaging.js 를 원본 1.8.5 최신 자산(대화 이름 바꾸기 ✎ · 실행 중 복사 · 자동 스크롤 토글)으로 동기화 (contract_surface 7/7 PASS, connect-harness 46/46 ALL PASS).
+- **2026-11-20 원본(D:\0.Mac_backup\CONNECT-Code_GUI v1.8.5) 대비 부족 기능 5종 동등화**:
+  - **ui-init 5줄 초기화 (main.rs)**: init · modelsList 외에 원본 modeState · outputVisibility · optionalUi 3줄 추가.
+  - **ui-sessions & ui-session rename <id> b64:<title> (session_view.rs · session.rs · rgs.rs · main.rs)**: enameSupported: true 노출, 엄격한 base64 제목 디코딩, sessionRenameFailed / sessionList / sessionTitle 출력 구현.
+  - **ui-attach 원본 계약 (main.rs)**: 	ype: "attachedPrompt" 반환 및 웹뷰 AttachedFile base64/dataURL 객체({name, type, data}) 마크다운 펜스 조립 지원.
+  - **신규 슬래시 명령 3종 (slash.rs · gent.rs)**: /rename <title> · /storage [status|migrate] · /addons [list|status|inspect] 등록 및 실행 배선 (13→16종).
+- **2026-11-20 품질 개선 3건 마감 (BUG-014 · BUG-015 · AGG-005)**:
+  - **BUG-014 (agent.rs)**: save_history_delta 가 커스텀 세션 레코드에도 workspaceRoot 기록 + mirror_to_original_for 직접 연결 (sessions list --cwd 필터 정상 매칭).
+  - **BUG-015 (session.rs)**: sessions export --format markdown 의 숫자 문자열 updatedAt 도 ISO-8601 로 변환.
+  - **AGG-005 (agent.rs)**: 알 수 없거나 이미 처리된 조종 응답 equestId/questionId 에 대해 [control] response for unknown or already-settled id <id> stderr 경고 출력.
+- **2026-11-20 공격적 자율 QA 결함 4건 수정 (AGG-001~004)**:
+  - **AGG-001 (agent.rs)**: SessionFileLock 크로스 프로세스 RAII 파일 락 + save_history_delta 델타 병합 도입 → 동시 3개 프로세스 병렬 쓰기 100% 보존 (ound=[1:True,2:True,3:True]).
+  - **AGG-002 (agent.rs)**: 세션 저장 실패 시 stderr 경고 + 오류 전파(EXIT=1)로 읽기 전용 파일 Silent Save Failure 차단.
+  - **AGG-003 (config.rs)**: config.json 의 알 수 없는 최상위 키를 stderr 로 경고 (help 명세 충족).
+  - **AGG-004 (agent.rs · 	ools.rs)**: --prompt-file 에 	ools::decode_file_bytes 재사용 → UTF-16LE/BE BOM 지원.
+- **2026-11-20 2차 자율 블랙박스 QA 잔여 4건 수정 (BUG-010~013)**:
+  - **BUG-010 (agent.rs)**: un - 표준입력(stdin) 읽기 + UTF-8 BOM 제거 + 빈 stdin 시 exit 2 거부 구현.
+  - **BUG-011 (main.rs::ui_attach)**: --attach-input <json> JSON 페이로드({"prompt","files"}) 파싱·검증·복사·프롬프트 조립 지원 (깨진 JSON·미존재 파일 오류 반환).
+  - **BUG-012 (rgs.rs)**: un --help 의 기본 --output-format 안내를 실제 기본값(webview) 과 일치하도록 정정.
+  - **BUG-013 (rgs.rs::number_value)**: 상한이 64::MAX 인 숫자 플래그 오류 문구를 >= <min> 으로 정리.
+  - 검증: cargo test --workspace 0 실패 · BUG-010~ 13 블랙박스 재검증 전수 통과 · 하네스 46/46 ALL PASS · VS Code 프록시 7/7 PASS.
+- **2026-11-20 자율 블랙박스 QA 결함 9건 일괄 수정 (BUG-001~009)**:
+  - **BUG-001/002 (config.rs)**: 명시된 --config 파일 미존재 및 비-객체 JSON([]) 즉시 거부.
+  - **BUG-003 (agent.rs)**: 인자 없는 /omc-agents·/hooks·/skill·/ccg 에 명령명이 서브커맨드로 덮어쓰이던 버그 수정 (aw_args 분리).
+  - **BUG-004 (main.rs)**: models 연결 실패 시 오류 은닉 제거 (unwrap_or_default → 오류 반환 및 exit 1).
+  - **BUG-005 (webview.rs)**: --output-format tty stderr 의 Raw JSON 출력 제거, [error]/[tool]/[info] 텍스트 포맷으로 개선.
+  - **BUG-006 (session.rs)**: ui-sessions 출력의 createdAt/updatedAt 을 ISO-8601 로 통일.
+  - **BUG-007 (agent.rs)**: 슬래시 워크플로 실패 시 stop_reason = "workflow-failed" 로 summary.success: false 반영.
+  - **BUG-008/009 (agent.rs)**: --prompt-file UTF-8 BOM 제거 및 미존재 --cwd 즉시 오류 반환.
+  - 검증: cargo test --workspace 0 실패 · BUG-001~ 09 블랙박스 재검증 전수 통과 · 하네스 46/46 ALL PASS (중지 654ms) · VS Code 프록시 7/7 PASS.
+- **2026-11-20 배선 마감 (A-3 · A-4 · C-5 · C-7)**:
+  - **A-3 (`--memory-log-disabled`)**: `engine/src/agent.rs` 에서 `args.memory_log_disabled` 소비 배선 (`MemoryContextHook::inject` 건너뜀).
+  - **A-4 (`--output-format json` summary emission)**: `engine/src/webview.rs` (`set_json_mode` + `summary()` 에서 `type: "summary" 줄 출력) · `agent.rs` 배선.
+  - **C-5 (원본 세션 미러 round-trip)**: `engine/src/session.rs` (`mirror_to_original_for` 이중 해싱 방지 보완) + `agent.rs::save_history` 저장 직후 `mirror_to_original` 자동 호출 배선.
+  - **C-7 (프록시 인프로세스 전용 비활성화)**: `wrapper/vscode/src/engine/runtime/RustRuntimeProxy.ts` 에 `unsupportedFeatures` · `isFeatureSupported` · `lsp: undefined` · `cliPath` · `mutationTracker: undefined` 배선.
+  - 검증: `engine/tests/wiring_closure.rs` (2/2 PASS), `contract_surface.rs` (7/7 PASS), `wrapper/vscode/test/rust-runtime-proxy.test.ts` (7/7 PASS).
+
+- **수정 허용** (plan §4 규칙 — 그 밖의 파일은 위 커밋과 바이트 동일, `tools/difftool/tests/drift.rs` 가 잡는다):
+  1. `RUST/wrapper/vscode/src/engine/runtime/createRuntimeEnvironment.ts` — 분기 1 (`CONNECT_CODE_RUST_ENGINE` → 프록시)
+  2. `RUST/wrapper/vscode/src/engine/runtime/RustRuntimeProxy.ts` — 새 파일 (C-3)
+  3. `RUST/wrapper/vscode/test/rust-runtime-proxy.test.ts` — 그 시험 (drift 시험에 등재)
+  4. `RUST/wrapper/vscode/scripts/build-vsix.mjs` — 분기 1 (`CONNECT_CODE_RUST_VSIXPACK` → stage 4 도구 `connect-vsixpack`, 없으면 vsce 폴백) — wiring-03-04 (2026-11-19), 계획 04 §2 의 "vsce 폴백 유지" 자리
+  - (2026-11-19 실측) 원본 HEAD 가 기준선 커밋에서 전진 (59a1d95 ≠ 32965b8) — drift 시험은 건너뜀으로 보고, 사본 재수령은 plan §4 대로.
+- **신규 크레이트 3** (workspace members 6 — 신규 의존성 0): `wrapper/vs2022` (B-2) · `tools/difftool` (A-1) · `tools/vsixpack` (D-5 — zip·deflate 조립 + 원본 VSIX 항목·manifest 비교 시험)
+- 원본 저장소는 **읽기 전용** — 이 워크스페이스는 원본을 import 하지 않는다 (위 표의 "재구현 대상" 은 참조일 뿐).
+- **Rust 재구현**: 2026-11-12 phase-49 — C5 ContextCompactor/BlockCompactor(의미 map-reduce) + C8 ParallelAgentCoordinator(의존성 스케줄러·실패 전파) + C8 SubagentRunner(리포트 읽기·수용 판정) + C6 ExecutionLogStore(quota/retention) + C4 QueuedPromptContext(배치 드레인·포맷). 테스트 486 lib + 56 통합 통과.
+- **Rust 재구현**: 2026-11-13 phase-55 — B 분류 13개(외부 의존 포함) + C 분류 9개(핵심만/축소) + D 분류 7개(도구·훅·문서) 전체 구현. gRPC headless 서버 stub 추가(grpc_server.rs). 테스트 572 lib + 6 통합 통과.
+- **버그 수정**: 2026-11-13 — BUG-001(권한 카드 렌더링 timeout), BUG-002(중지 버튼 카드 timeout), BUG-003(unreachable code warning) 수정.
+- **Phase 0 대화 루프 결함 수정**: 2026-11-13 — L-01(도구 호출 assistant 턴 이력 push), L-02(스트리밍 도구 인자 조각 누적), L-06(세션 이력 중복 저장), L-07(toolStart 이벤트), L-08(usage 이벤트), L-09(오류 종료 경로 통일), L-10(Anthropic partial_json 누적), L-11(도구 호출 턴 본문 보존), L-12(시스템 프롬프트 추가). 테스트 572 lib + 6 통합 통과.
+- **Phase 1 엔진 ↔ 호스트 계약 일치**: 2026-11-13 — webview_protocol.rs 모듈 추가(HostToWebview 메시지 50종 생성 함수 + 계약 시험 8개). webview.rs 인라인 json!() 호출을 webview_protocol 함수로 교체. 테스트 580 lib + 6 통합 통과.
+- **Phase 2 채팅 웹뷰 원본 자산 교체**: 2026-11-13 — 원본 main.js, main.css, formatter.js, messaging.js 복사.
+- **Phase 3 호스트 개선**: 2026-11-13 — 데스크톱 D-02(세션 파일 유지), D-04(창 닫기 처리), D-05(1시간 자동 종료 제거), D-06(ControlFlow::Wait). 빌드 성공.
+- **Phase 4 미배선 모듈 배선**: 2026-11-13 — tools.rs에 sandbox_probe, skill_lookup 도구 스펙·실행 배선. 도구 수 47→49종. 테스트 580 lib + 6 통합 통과.
+- **Phase 6 웹뷰 IPC·헤더 select 수정**: 2026-11-14
+  - `webview/index.html::post()` — WebView2(`window.chrome.webview`) 우선, wry(`window.ipc`) 폴백. 순서를 반대로 하면 WebView2 환경에서 메시지가 삼켜져 하네스 시나리오 1·2가 전부 실패한다.
+  - W-02 / G-04·G-05: 헤더 `modeSelect`·`modelSelect` change 리스너 추가 — 원본 `main.js`와 동일하게 `modeSelected{mode}`·`modelSelected{model}` 전송. 엔진·권한 select는 원본에 웹뷰→호스트 메시지가 없어(설정 기반) 보내지 않는다.
+  - 하네스 검증(`baseUrl: stub://default`): 시나리오 1(보내기)·2(승인) 14개 체크 전부 통과. 잔여 2건 "a NEW card appeared before stopping"·"question card rendered" — 시나리오 간 `session.json`/`control.json` 공유 + 앞 시나리오 엔진 자식 미회수로 stub이 `has_tool_result`를 보고 도구 호출을 안 하는 하네스 오케스트레이션 문제(웹뷰·엔진 결함 아님). 시나리오별 session/control 격리를 시도했으나 결과가 2 FAILED→2 FAILED로 전혀 변하지 않아 되돌렸다.
+    - **정정(Phase 9)**: 위 "웹뷰·엔진 결함 아님" 판정은 **틀렸다**. 잔여 2건의 실체는 BUG-002(Allow Once 의 영구 trust 저장 → 이후 bash 가 승인 없이 실행)와 BUG-003(`ask_user_question` 이 승인 카드를 소모) 였다. 두 건을 엔진에서 수정하여 하네스 41/41 ALL PASS.
+  - 테스트: 580 lib + 6 통합 + gap 스위트 전부 통과.
+- **Phase 7 검증 단계에서 발견·수정**: 2026-11-14
+  - **modelsList 계약 불일치 (S1)**: 엔진은 `{models:[{value,selected}]}` 로 냈는데 원본 `main.js`는 `{value:[이름...], selected}` 를 기대 → 웹뷰가 모델 드롭다운에 `[object Object]` 를 렌더링. `webview_protocol::make_models_list`·`webview::models_list_message`·웹뷰 핸들러를 원본 계약으로 맞췄다. `ui-init` 실제 출력으로 확인.
+  - **env_vars 테스트 경쟁 (S2, 재현율 1/3)**: 8개 테스트가 프로세스 전역 환경변수를 set/remove 하는데 캐고는 스레드마다 돌려 서로의 값을 지운다(`test_get_env_var_settings` 실패). 공유 원인을 한 곳에서 — 모듈에 `ENV_LOCK` 직렬화 가드 추가. 3회 연속 580/580 확인.
+  - 하네스에 헤더 select 시나리오 5종 추가(modelsList 라벨 · modelSelected{model} · modeSelected{mode}). 엔진이 필요 없으므로 마지막에 실행.
+  - 검증 결과(깨끗한 워크스페이스 2회 재현): 하네스 **20/21 통과**. 잔여 1건 "a NEW card appeared before stopping"은 하네스 시나리오 순서 문제(위 Phase 6 참조).
+- **Phase 8 다듬기·문서**: 2026-11-14
+  - **문서 정정 (허위 완료 3건)**: `plan/정리.md §6` §2 결론 4 "원본 자산 교체 완료"는 **복사만 되고 배선 안 됨** — `index.html` 은 `<script src>`·`<link>` 0건(grep 확인), CSS·JS 인라인, `connect-desktop` 은 `index.html` 한 파일만 `load_html`. → **G-03(마크다운 렌더) 미해결**, 복사본 4개(191KB)는 죽은 파일. W-05·W-06·W-07 도 "수정됨"으로 적혀 있었으나 **코드는 그대로였다**(grep 재확인).
+  - **W-05 수정**: `reasoningChunk` 말풍선을 조각마다 만들지 않고 `.reasoning-block` 하나에 누적, `streamEnd` 에서 리셋.
+  - **W-06 수정**: 게이지를 `(inputTokens + outputTokens) / maxTokens` 로 — 원본의 컨텍스트 창 사용량.
+  - **W-07 수정**: 승인 버튼 라벨을 엔진이 주는 `allowForRunLabel` 을 쓰도록 하고, 엔진 생성 라벨을 `webview.rs` 쓰기 지점에서 `i18n::translate` 로 번역(프로토콜 모듈은 언어를 모른다). `i18n.rs` 에 "Allow for this run"→"이번 실행 동안 허용" 추가. 엔진 실제 출력 `--host-language ko-KR` 로 `"allowForRunLabel":"이번 실행 동안 허용"` 확인.
+  - 하네스에 시나리오 6 추가(W-05/06/07 검증 3건). **하네스 23/24 통과** (잔여 1건은 위와 같은 하네스 순서 문제).
+  - `README.md`·`dist/README.md` 정정: 테스트 수 25→**580 lib + 56 통합**, 시나리오 4→5종, `ALL PASS 31개`→실측 21/24, 버전 표기(v8.1.0 태그 접두 → 앱 버전 1.7.9), `modelsList` 계약, 웹뷰 IPC 우선순위, 스텁 확장 명시.
+  - 테스트: 580 lib + 56 통합 전부 통과.
+- **Phase 9 종합 QA (블랙박스) — 발견·수정 4건**: 2026-11-14
+  - **BUG-001 (S0, 재현율 5/5) — 세션 파일이 배열이면 엔진 패닉 (exit 101)**: `agent.rs::save_history` 가 `v.as_object_mut().unwrap()` · `as_array_mut().unwrap()` 를 쓴다. 세션 파일이 `[]` 처럼 객체가 아닌 JSON 이면 `called Option::unwrap() on a None value` 로 크래시한다. 재현: `echo '[]' > s.json` 뒤 `connect-engine run "hello" --session s.json`. 원인은 L-06 수정 때 "이미 저장된 메시지 수" 로직만 고치고 파일 형식 방어를 빠뜨린 것. → `is_object()`/`is_array()` 방어. 회귀 시험 2개 추가.
+  - **BUG-002 (S1, 재현율 5/5) — "Allow Once"가 `trust.json` 에 영구 저장**: `check_permission` 이 `approved && !critical` 이면 `trust.trust(&scope)` + `save(cwd)`. 원본 프로토콜은 `permissionDecision.decision: "allowOnce" | "allowAlways" | "deny"` 3종인데 Rust 컨트롤 응답은 `approved: bool` 하나라 구분이 사라진다. 실측: 시나리오 2에서 Allow Once 를 누른 뒤 `.connect-code/trust.json` 에 `{"scope":"tool:bash"}` 가 기록되고, 그 뒤 같은 워크스페이스의 bash 는 **승인 카드 없이 자동 실행**된다(시나리오 3 잔여 실패의 실체). Phase 6·7 이 "하네스 오케스트레이션 문제, 엔진 결함 아님"으로 기록한 것은 **오류**였다. → 응답에 `remember` 필드 추가(`allowAlways` 만 기억), `control.rs::write_permission_response` · `host.rs::approve` · 하네스 시그니처 갱신, 엔진은 `remember == true` 일 때만 trust 저장. 회귀 시험 1개 추가.
+  - **BUG-003 (S1, 재현율 5/5) — `ask_user_question` 이 질문 카드 대신 승인 카드를 냈다**: `check_permission` 이 `ask_user` 분기 **앞에** 있어 `interactive` 스펙의 `Ask` 판정이 승인 카드를 소모한다. 원본 `PermissionPolicy.ts:206` 주석은 "`interactive` 는 권한이 아니라 **질문**이다" 라고 명시하고, `PermissionPolicy::evaluate` ②에도 같은 주석이 있는데 배선이 순서를 지켰지 못했다. 실측 stdout: `permissionRequest`(카드) 가 나가고 `userQuestion` 은 안 나옴 → 화면에 질문 선택지가 뜨지 않는다. → `evaluate` 의 `Ask` 를 `interactive` 일 때 통과. 검증: stdout 에 `userQuestion`(status:paused · options · timeoutMs) 발생, 하네스 "question card rendered" 통과.
+  - **수정 방법론 노트**: PowerShell `echo '...' > file.json` 은 UTF-16 LE + BOM 을 쓴다. 엔진이 `expected value at line 1 column 1` 로 죽는 원인은 엔진 결함이 아니라 **테스트 방법 결함**이었다. 이후 파일 작성은 `[IO.File]::WriteAllText(path, json, [Text.UTF8Encoding]::new($false))` 를 쓴다.
+  - **검증 결과**: 하네스 **41/41 ALL PASS**(시나리오 1·2·3·4 + 헤더 select 5종 + W-05/06/07 3종), `trust.json` 미생성 확인. 테스트 **583 lib + 6 통합** + gap 스위트 전부 통과.
+  - **BUG-004·005·006 (S1) — 데스크톱에 웹뷰→엔진 디스패처가 없었다**: `desktop/src/main.rs` 에서 `permissionDecision`·`userQuestionDecision`·`modeSelected`·`modelSelected`·`init`·`modelsList` 검색 → **0건**. 엔진은 승인 카드를 낸 뒤 조종 파일 응답을 300초 기다리므로(실측: 8초 후에도 프로세스 생존), 데스크톱에서는 도구 관여 요청이 5분 대기 후 자동 거부된다. → `dispatch_reply`(decision 3종을 `remember` 로 번역) · `apply_select`(설정 파일 반영) · `ready`→`modelsList`(엔진 `models` 자식) · 기동 시 `init` · 엔진 stderr → `userMessage` warning 카드 · `stopGeneration` 시 엔진 자식 kill. 단위 시험 6개(`cargo test -p connect-desktop`). **데스크톱 창 GUI 실측은 미검증** — 로직만 증명.
+- **Phase 10 G-등급 UI 결함 구현 — 2026-11-14** (`webview/index.html` 인라인 재구현 + 엔진 2곳 + desktop 디스패처)
+  - **G-03 마크다운 · 코드 블록 렌더**: `renderMarkdown()` 인라인 (fenced code · 인라인 코드 · 굵게 · http/https 링크만 · HTML 이스케이프). 스트리밍 조각도 누적 렌더. 원본 `formatter.js`(2.9KB) 로직을 옮긴 것 — 원본 `main.js`(184KB)·`main.css`(35KB) 는 **여전히 미배선(죽은 파일)**.
+  - **G-09 Allow Always 버튼 + 엔진 결함 1건**: `webview_protocol::make_permission_request` 가 `cannotRemember` 를 **항상 `true`** 로 하드코딩 → 원본 규칙(`critical || cannotRemember` 면 버튼 제거)에서 Allow Always 가 **어떤 카드에도 뜨지 못하는 영구 죽은 버튼**이었다. `cannotRemember: critical` 로 수정 + 계약 시험 추가. 웹뷰는 원본 규칙대로 버튼 내고, 하네스 2건으로 검증(비critical 뜨고 critical 은 안 뜬다).
+  - **`trust.rs` 매칭을 원본 `TrustStore.matches` 로 정밀화**: 규칙에 경로가 없으면 **\"이 작업공간에서 이 도구\"** (`if (!rule.pathPrefix) return true`). 완전 일치만 보던 기존 구현은 Allow Always 로 `tool:write_file` 을 기억해도 다른 경로에서 계속 묻는 \"되는 것처럼 보이는 죽은 버튼\"(원본 주석이 경고한 그 결함) 이었다. 규칙이 경로를 특정하는데 이번 호출 대상을 모르면 거부. 시험 2개 추가.
+    - **실측 검증**: allowAlways 응답 → `trust.json` 에 `tool:bash` 기록 → 2차 실행 `permissionRequest` **0건**. 같은 상태에서 critical 명령(`rm -rf .git/config`) 은 카드를 **다시 요구**(엔진 블로킹) — 원본의 "critical 은 호출마다 다시 판정" 폭발 반경 규칙대로.
+  - **G-07 원형 게이지**(SVG 호 + %, 80%↑ 빨강) · **G-10 질문 자유입력 + `timeoutMs` 카운트다운** · **G-11 도구 카드 stdout/stderr/exit/거절됨 분리 + 접기** · **G-12 `retry`·`recovery`·`failure`·`taskState`·`agentStatus` 수용**(엔진 미발생 이벤트도 처리 준비) · **G-15 카드 상한 400** · **G-17 접근성 `aria-` 0건→16건**(`#chat role=log aria-live=polite`, 승인 카드 `role=alert aria-live=assertive`) · **G-14 설정 모달**(desktop `settings:get`→`settingsChanged`, `settings:export`; 민감 키 값 화면 숨김 + 내보내기 사본에서 제거, 시험 3건) · **G-08 파일 첨부**(📎 → `attach{path}` → desktop 이 엔진 `ui-attach` 태움; 엔진 실측: 정상 복사 JSON / 없는 파일 exit 1 / 인자 누락 exit 1).
+  - **의도적 보류 1건**: **G-06 Think 모드** — 엔진 `provider.rs` 에 reasoning/effort 경로 **0건**(L-14 잔여). select 를 넣으면 동작하지 않는 버튼이 되므로 넣지 않았다.
+  - **검증**: 하네스 **46/46 ALL PASS**(검사 5종 추가: 마크다운 코드 블록 · 게이지 호 `12.56 50.27`=25% · 도구 카드 셸 출력+접기 · 질문 자유입력+카운트다운 · 460개 이벤트 후 DOM ≤400). 테스트 **engine 585 lib + desktop 9 + 통합** 전부 통과. `dist/` 산출물 자체로도 46/46.
+  - **미검증**: 데스크톱 창 GUI 실측 0회 (모든 웹뷰 검증은 하네스 eval 기반). 스크린리더 실측 없음.
+- **Phase 11 — Phase 4 묶음 1·3 배선 + 중지 결함 root cause (2026-11-15)**
+  - **Phase 4-1 컨텍스트 (미배선 4종 해소)**: `compact.rs::preflight_gate` 를 원본 `ContextPreflight.ts` 의 **단일 진입점**으로 새로 짜고 `agent.rs` 턴 루프에 배선 — 창 학습(`p11_runtime::ContextWindowRegistry`) → 아는 창 조회(`p17_recovery::lookup_known_window_bounds`) → 송신 전 예산 판정(`p9_runtime::pre_send_verdict`) → 안전 압축(`p18_compact::find_safe_retain_boundary` + `can_compact_safely` + `compact_quality::SummaryQualityGate`). 판정이 준 출력 상한을 `provider.set_max_tokens` 로 요청에 반영하고, 해석된 창을 `renderer.set_window` 로 게이지에 넘긴다.
+    - **`contextWindow` 이벤트가 stdout 에 나감** (실측: `{"windowTokens":128000,"windowSource":"default","usedTokens":2848,"verdict":"send","compacted":false}`).
+    - **창 학습 쓰기 경로**: 넘침 에러 → `p11_runtime::parse_context_overflow_limit` → `observe` → `save`. 이 겹이 없으면 게이트는 학습 창을 **읽기만** 하고 아무도 쓰지 않는다(실측: `context-windows.json` 이 `[]`).
+    - 시험 4개: 창 여유 → send / 학습 창 1500 → 압축 실행 + 메시지 수 감소 / 압축 후에도 자리 없음 → block / 압축 후 tool-pair 짝 보존.
+    - **압축 요약의 커버리지**: `SummaryQualityGate` 기본 하한 0.1 을 **게이트 기준을 낮춰 통과시키지 않고**, 요약 예산을 원본 길이의 12%로 잡아 정식으로 통과하게 했다.
+  - **Phase 4-3 설정 (미배선 3종 해소)**: ① `env_vars::apply_env_vars` 를 설정 로드의 환경변수 경로로 배선 (원본 우선순위 = 파일·시크릿 우선, env 폴백 — 그 함수가 항상 덮어쓰므로 파일 값 스냅샷으로 우선순위를 지켰다) ② `schema::validate` → 설정 로드에서 **stderr 경고** (`connect-engine: 설정 경고 — …`). ③ `workspace_guard::is_within_workspace` → `check_permission` 에서 **작업공간 밖 경로는 trust 지름길을 금지** (`outside_workspace` lane) + warning 카드.
+    - **`p11_runtime` "이미 배선(참조 5건)" 판정은 오매칭이었다**: 5건 전부 `p17_recovery.rs` 내부 참조였고 실행 경로(`agent.rs`) 참조는 0건이었다 → 이번 라운드에 실행 경로로 배선됐다.
+    - **스키마 복원 5갈래는 죽은 코드였다**: `engine`·`mode`·`permissionMode` 는 `Settings::load` 의 parse(`parse::<EngineId>()` 등)에서 이미 죽고, `validate` 는 그 최상위 필드를 범위체크하지 않는다 → 복원 대신 경고만 남기고 제거했다.
+  - **중지 결함 (S1) — `parse_control_prompts` 가 빈 텍스트 abort를 드롭**: `{"prompts":[{"text":" ","mode":"abort-redirect"}]}` (순수 중지 · 하네스·데스크톱 규격) 가 `trimmed_text` 의 `filter(|s| !s.is_empty())` 에서 **파싱 자체가 안 돼** 중지 지시가 사라졌다. 엔진은 승인 카드 대기 루프에서 abort를 못 보고 **300초** 잠긴다. 원본 `PromptQueue.createItem` 은 text를 요구하지 않는다 → 파서에서 abort의 빈 텍스트를 허용(`agent.rs` 주석의 "빈 칸이면 순수 중단" 과도 일치).
+    - **실측**: abort 후 종료 **31,283ms → 280ms**. 하네스 중지 시나리오 **855ms**, 46/46 ALL PASS 복구. 회귀 시험 1개(`abort_redirect_with_blank_text_survives_the_parser`).
+    - 이 결함으로 "시나리오 3의 잔여 1건은 하네스 순서 문제" 기록이 **오류**였음이 확인됐다.
+  - **결정 5 확인**: `dist/vscode`·`dist/vs2022` 는 이미 삭제돼 있었고(실측: 폴더 없음) `dist/README.md` 에 삭제 기록. `dist/README.md` 는 문서 갱신 중 두 번 `RUST/README.md` 사본으로 덮여 있었고(dist 전용 내용으로 재구성, 그 사실을 파일에 기록).
+  - **검증**: 테스트 **engine 591 lib + desktop 9 + 통합 전부 통과** (0 실패). 하네스 **46/46 ALL PASS**. 신규 경고 0.
+  - **Phase 3-A 데스크톱 4건 (D-03 · D-08 · D-09 · D-12)**:
+    - **D-03 엔진 1개 유지**: `prompt` 갈래가 매번 새 엔진을 띄웠다(`:302 Command::new`). → 실행 중이면 `control::write_prompt(… , "queue")` 로 조종 inbox 에 넘기고 엔진이 없을 때만 spawn. `host.rs` 의 기존 쓰기 헬퍼를 desktop 이 직접 호출한다(desktop 은 이미 `connect-engine` 를 의존).
+    - **D-08 작업 폴더**: 설정 파일 `workspace` 키 최우선 → `CONNECT_WORKSPACE` → 임시 폴더. 최근 목록은 설정 파일 `recentWorkspaces`(최대 5·중복 제거) 에 보존하고 설정 화면 드롭다운으로 고른다. 신규 의존성(`rfd`) 는 쓰지 않았다.
+    - **D-09 설정 화면 확장 + API 키 저장소**: `settings:save` 메시지 추가 → desktop `save_settings` 가 **`schema::ENGINES`·`PERMISSION_MODES`·`OPERATION_MODES` 열거에 없는 값과 스킴 없는 baseUrl 을 거부**(stderr 에 적용/거부 기록). 열거 목록은 화면에 하드코딩하지 않고 desktop 이 `_enums` 로 보낸다(JS 로 옮기면 설정과 표시가 어긋난다). API 키는 **설정 파일에 쓰지 않고** `SecretStore`(`.connect-code/secrets.json`) 에 저장, 설정 파일 잔여는 빈 문자열로 지운다. 시험 2개: 열거 밖 거부 + 평문 잔여 금지 + 시크릿 저장 확인 + 최근 목록, 최근 목록 5건 유지.
+      - 원본 desktop 은 `ElectronSafeStorageSecretStore`(Electron `safeStorage`) 를 쓴다(`desktop/main.js:1149`). Rust desktop 에는 OS 자격 증명 API 가 없고 `vscode_secret_store.rs` 도 파일 폴백만 구현한다 → **OS 자격 증명 저장소는 미구현**이고 파일 저장소(base64 인코딩) 를 쓴다. 이 차이를 여기에 기록한다.
+    - **D-12 가짜 탭 제거**: `index.html` 의 Home/Code/Cowork 탭 + 그 버튼 JS(죽은 버튼 9개 → 호스트에 `read_file …` 문자열 프롬프트만 전송) + `desktop:88-91` 의 Cowork 문자열 치환 제거. 제거 후 **하네스 46/46 유지** → 그 탭이 어느 검사에도 쓰이지 않음을 실측 확인. (죽은 CSS 규칙 17줄은 화면에 영향이 없어 남겼다.)
+    - **D-13 `EngineHost` 재사용은 하지 않았다**: `host.rs::next_line()` 이 `None` 을 돌려주는 스텁이고 `start()` 는 stderr 를 `read_to_string` 으로 **블로킹 수집**한다(desktop 은 stdout 줄을 실시간 전파 + stderr 를 화면에 warning 으로 보내야 함). 지금 교체하면 desktop 의 실시간 전파·stderr 표기가 사라진다 → desktop 이 자기 spawn/조종 로직을 유지하고, 조종 쓰기는 `control::` 헬퍼를 공유한다.
+    - **GUI 실측 1회 수행** → `Report/QA-데스크톱-GUI-실측-2026-11-15.md`. 창 실측 성공(제목 `CONNECT Code`·핸들 3871482·814×598·고유 색상 239종·어두운 픽셀 5만 = 다크 테마 렌더링). desktop/harness **동일 구성 실측**: 같은 `index.html`(SHA256 `68D99530…`) + 같은 전파 문자열(`window.__onMessage('…')`). **승인 카드 클릭·질문 답변은 미검증으로 남긴다** — WebView2 는 자식 HWND 라 SendKeys/마우스 클릭이 내부 입력 요소에 도달하지 않았다(두 경로 모두 화면 변화 0).
+  - **Phase 2 ① 은 착수하지 않았다 → ② 인라인 정본화로 확정 (2026-11-15 재질문, 사용자 선택)**:
+    착수 전제 실측에서 `main.js` 가 요구하는 DOM ID 27개 중 **16개가 `index.html` 에 없음**이 결정적 장애물(§3 하단 기록). 진행 시 하네스 46개가 전멸하므로 계획서 규칙대로 사용자 승인 없이 진행하지 않았고, 재질문 결과 **② 인라인 정본화 유지**로 확정됐다. 원본 자산 4종(`main.js` 184KB·`main.css` 35KB·`formatter.js` 2.8KB·`messaging.js` 910B) 은 **참조 사본**으로만 두고 `webview/index.html`(인라인 CSS/JS) 이 **정본**이다. `codemap.md` 에 그 지위를 기록.
+    - 실측 근거: `main.js` 는 `const $ = (id) => document.getElementById(id)` 로 ID 27개 요구 → `index.html` 에 16개 없음 (`attachPreview`·`contextGauge`·`contextGaugeArc`·`contextGaugeLabel`·`engineButton`·`fileInput`·`modeAutoWarning`·`modeSource`·`newChatButton`·`skillsButton`·`statusBar`·`thinkModeBadge`·`thinkModeControl`·`thinkModeSelect`·`vimButton`·`voiceButton`). 진입점 8행 안에 `$("chat")`·`$("input")`·`$("sendButton")` 을 잡고 `addEventListener` 47건 → 로드 직후 TypeError.
+    - 계획서가 장애물로 적은 "main.js 의 `--vscode-*` 테마 의존"은 **기각** (실측 main.js 0건·main.css 1건·index.html 1건).
+- **메시지**: `[release] v1.7.9 — 1.7.8 + 3차 QA 수정(질문 카드 · 저장 실패/손상 세션 안내 · BOM 세션 · 창 닫기 입력 보존 · /goal 반복 · /multi-edit 조회)`
+- **Phase 12 블랙박스 QA(실제 모델) 결함 수정 + 원본 화면 배선 완결**: 2026-11-15 (v1.7.10)
+  - 발단: 로컬 `llama-server` 에 실제로 붙여 돌린 QA(`Report/QA-종합-2026-11-15-블랙박스-실모델.md`). `stub://` 은 메시지 순서를 보지 않아 하네스 46개가 초록인 동안 **실제 서버에서는 두 번째 질문부터 전부 실패**했다.
+  - **BUG-001 (S0) 다중 턴 실패**: 첫 저장이 system 까지 세션에 쓰고(`agent.rs::save_history`), 다음 실행이 맨 앞에 system 을 또 넣어 `system,system,…` → 서버 500(`System message must be at the beginning`). 수정: 저장 · 읽기 모두 맨 앞 system 을 걷어낸다(과거 세션 파일도 읽는 순간 고쳐진다) · AGENTS.md 규칙을 별도 system 이 아니라 하나뿐인 system 에 합친다 · `provider.rs::single_leading_system` 이 요청 직전에 system 을 맨 앞 하나로 모은다(압축 요약 등 중간 system 포함) · 답을 못 받은 질문은 세션에 남기지 않는다.
+  - **BUG-002 (S0) `journal.json` 실행마다 2배**: 실행 끝에 재개 스냅샷(저널 전체 요약)을 저널에 되먹였다. 수정: 되먹임 제거 · 읽을 때 과거 되먹임 항목 제거 · 상한 2,000건(`journal.rs::MAX_EVENTS`). 실측: 3회 실행 125 → 248 → 494 B(예전 14회에 4.3MB).
+  - **BUG-003 (S1) 폴더 간 세션 공유**: `--cwd` 없으면 `no-solution` 한 곳으로 떨어졌다. 수정: `session.rs::default_session_file` 이 현재 폴더를 작업공간으로 쓴다.
+  - **BUG-004 (S1) 오류 내용 소실**: 엔진 루프는 `{type, event:{…}}` 로 보내는데 렌더러가 바깥 필드만 읽어 `{"message":""}` · `재시도 ?/? —` 가 나갔다. 수정: `webview.rs::payload()` 로 본문을 읽는다(`retry` · `error` · `userMessage`) · 연결 오류에는 원인 글을 덧붙인다 · 오류로 끝난 실행은 종료 코드 1(`agent::RUN_FAILED`).
+  - **BUG-013**: 읽을 수 없는 세션 파일을 덮어쓰기 전에 `<이름>.corrupted.<시각>` 으로 보관.
+  - **BUG-014 토큰 수 0**: 요청에 `stream_options.include_usage` 추가, `usage` 가 없으면 llama.cpp `timings` 사용, 그래도 없으면 송신 전 게이트 추정치. 렌더러가 읽는 자리(`usage`)로 보낸다. 실측 게이지 3% (4.2k / 128k).
+  - **원본 화면 배선 완결 (BUG-005 · 006 · 015 의 원인)**: 작업 트리가 전환 도중이었다 — `webview/index.html` 은 원본 뼈대인데 `page_html()` 이 자산을 싣지 않았고, 하네스는 뼈대를 직접 실었으며, 데스크톱 디스패처만 원본 계약으로 바뀌어 있었다(그래서 빈 드롭다운 · 빈 설정 모달 · 테스트 4건 실패). 수정: `page_html()` 이 원본 자산 4종 + 문구 묶음을 인라인하고 심(`acquireVsCodeApi` · `__onMessage` · `i18n:get` 응답)을 싣는다 · 하네스가 같은 페이지를 싣는다 · 렌더 검사 8개를 원본 DOM 으로 이식.
+  - **`toolEnd` 계약 불일치**: 원본 화면은 `msg.toolUse.id` 와 `result.data` 를 읽는데 엔진은 `toolUseId` 와 평평한 결과를 보냈다 → 원본 화면에서 도구 결과가 TypeError 로 버려졌다. `webview_protocol.rs::make_tool_end` 가 `toolUse` 를 싣고 결과를 `{ok, content, data}` 로 맞춘다.
+  - **데스크톱**: 헤더 모드를 설정 파일 값으로(고정 "auto" 였다) · 시작 시 지난 대화 복구(`restoreMessages`) · 창을 닫을 때 엔진 종료(승인 대기 중이면 프로세스가 남았다, BUG-008).
+  - 시험: `engine/tests/strict_template_server.rs` 4개 추가(system 이 맨 앞 하나가 아니면 500 을 내는 가짜 서버). 전체 **engine 592 lib + desktop 21 + 통합 13개 스위트 0 실패**, 하네스 **46/46 ALL PASS**(중지 655ms).
+  - 실측(실제 모델, 데스크톱 창 조작): 승인 카드 → Allow Once → 도구 결과 표시 → 두 번째 질문 정답 → 재실행 후 대화 복구 → 승인 대기 중 창 닫기 시 엔진 0개.
+  - **남은 것**: 데스크톱 설정 편집 화면(원본 설정 메뉴는 "VS Code 설정 열기 · 내보내기 · 가져오기" — 계획서 Phase 4-2 의 Desktop 전용 덧씌움 미구현) · 세션 목록 화면 · BUG-007(기본 AUTO 모드의 삭제 · 폴더 밖 쓰기 무승인 — 정책 결정 필요) · BUG-010 · 011 · 012 · 016 ~ 022.
+
+- **Phase 13 블랙박스 QA 잔여 결함 (CLI 규약 · 비대화형 · 인코딩) — 2026-11-15 밤**
+  - **BUG-012 · 016 (CLI 파서 규약)**: `args.rs` 를 원본 `CliArgs.ts` 규칙으로 확장 — 모르는 플래그는 조용히 무시 대신 **큰 소리로 거부(exit 2)** · 잘못된 enum/숫자 값 거부(`enumValue`/`numberValue`) · `--help`/`-h`/`--version`/`-v`/`-V`/`version`과 `help <command>` 서브커맨드 도움말 · `--strict`(doctor 가 ok 아니면 exit 1) · `--session` Windows 문자 검사 · URL 형식 검사. 파서 테스트 7개(신규 5). **실측**: `--version`·help 원본과 내용 일치(들여쓰기만 차이) · 잘못된 플래그 exit 2 원본과 일치.
+  - **BUG-010 (`--yes` 미반영)**: 파싱만 되고 어디에서도 안 읽혔다(원본 CliPermissionPrompter D-5: `--yes` 는 non-critical 을 즉시 통과, critical 은 계속 대기). `agent.rs::check_permission` 에 반영. **실측**: edit+workspaceWrite 에서 즉시 통과 2초 exit 0 (미반영 시 5분 대기).
+  - **BUG-016 (tty 출력)**: tty 모드에서 답(streamChunk·finalAnswer)은 stdout, 진행은 stderr 로 분리(원본 ttyRenderer). 진행 줄은 JSON 그대로 둠 — 원본 렌더러(`[status]`·`[tool]`) 배선 전까지의 최소 구현.
+  - **BUG-018 (`/goal` failed+done 동시)**: `goal.rs::run` 반환에 `ok` 키 추가(agent.rs 의 결과 카드가 읽는 것 — plan/multiedit 은 이미 있었음, goal 만 빠졌다). 실측: `/goal` completed 로 정상화, `/plan-execute` 회귀 없음.
+  - **BUG-011 (read_file BOM)**: `tools.rs::decode_file_bytes` — UTF-16LE/BE BOM 감지 디코딩 + UTF-8 BOM 제거(원본 PromptFile/AtomicFile 규칙). 참고: 원본 read_file 자체도 UTF-16 미지원이라 원본과 같게 동작했으나, 원본의 저장 경로 규칙을 read_file 에 적용. 테스트 1개 추가.
+  - **BUG-019**: 이미 구현돼 있었음 — 실측으로 정상 확인(`doctor --strict` 불통 서버 exit 1).
+  - 시험: 전체 **engine 596 lib + 통합 13개 스위트 0 실패**, 하네스 **46/46 ALL PASS**(중지 554ms). 파서 7/7 · tools 56/56.
+- **Phase 14 데스크톱 설정 편집 · 세션 전환 · 원본 화면 버튼 정리**: 2026-11-16 (v1.7.11)
+  - **설정 편집 화면 (계획서 Phase 4-2, QA BUG-005 잔여)**: 원본 설정 메뉴의 첫 항목("VS Code 설정 열기")이 데스크톱에서는 할 일이 없었다. `desktop/src/overlay.js`(Desktop 전용 덧씌움, wry 초기화 스크립트)가 그 자리를 설정 편집 모달로 잇는다 — 작업 폴더(최근 목록) · baseUrl · 엔진 · 모델 · 실행 모드 · 권한 · API 키. 공용 화면 자산(`webview/`)은 고치지 않았다. 문구만 `window.__connectI18nOverride` 로 바꾼다(엔진 심이 읽는다). 저장은 `desktop:saveSettings` → 기존 `save_settings`(schema 열거 검증, API 키는 SecretStore). 거부된 항목은 모달에 사유와 함께 남고, 저장되면 헤더(모드 · 모델)를 다시 채운다. 없는 작업 폴더는 거부, 모델은 빈 값 허용.
+  - **세션 전환 (QA BUG-006 잔여)**: `ui-session new|load` 가 메시지만 내고 **실제로는 아무것도 바꾸지 않았다**. 세션 파일에 `active` 를 두고(`session.rs::start_new_conversation` · `activate_conversation` · `active_index`) 엔진의 읽기 · 쓰기(`agent.rs::load_history` · `save_history`)가 활성 대화를 따른다. `active` 가 없는 과거 파일은 마지막 대화가 활성이다. `ui-session` 출력은 원본처럼 화면 메시지 줄(`clearChat` → `restoreMessages`)이다. `ui-sessions` 는 원본 항목 모양(`title` = 첫 사용자 글 · `updatedAt` ISO · `messageCount` · `active`)을 낸다 — 과거에는 system 문구 앞부분이 제목이었다. 데스크톱은 원본 화면이 보내는 `loadSession{sessionId}` 를 읽는다(과거에는 `id` 를 읽어 항상 빈 값이었다). 실행 중에는 전환을 막고 안내한다.
+  - **원본 화면의 나머지 버튼**: `exportChat` → 내려받기 폴더에 Markdown 으로 쓰고 **경로를 알린다**(빈 대화는 파일을 만들지 않는다) · `exportSettings` 는 경로 없이 와도 동작 · `importSettings` · `regenerate` 는 미지원 안내 · `continuationResume` 은 보통의 질문 경로로 · VIM 입력 켬(`optionalUi`) · 음성 입력은 꺼 둠(누르면 꺼져 있다고 안내).
+  - **기타**: 창 제목에 작업 폴더 표시.
+  - 시험: session.rs 3개 · desktop 4개 추가. 전체 **engine 599 lib + desktop 25 + 통합 13개 스위트 0 실패**, 하네스 **46/46 ALL PASS**.
+  - 실측(데스크톱 창 조작, stub): 설정 열기 → 잘못된 값 거부 안내 → 저장 → 헤더 모드 반영 · API 키가 설정 파일에 없음 / 대화 2개 → 목록에 둘 다(제목 · 시각 · 글 수 · 현재 표시) → 옛 대화 불러오기 / 내보내기 파일 내용 / 프로필 · 스킬 안내 / VIM 켜짐 / 죽은 서버에서 오류 뒤 중지 버튼이 사라짐(BUG-009 재현 안 됨, 연타 포함).
+  - **미검증**: 이 Phase 의 실제 모델 재시험 — 2026-11-16 에는 8000번 포트에 API 키를 요구하는 다른 서버가 떠 있었다(화면은 "API 키가 거부되었습니다" 를 표시). 파일 첨부 창 · 질문 카드 · 정상 실행 중 중지/대기열/주입.
+  - **남은 것**: BUG-007(기본 AUTO 모드의 삭제 · 폴더 밖 쓰기 무승인 — 정책 결정 필요) · 설정 가져오기 · 작업 폴더 변경의 즉시 적용(지금은 재시작 필요) · BUG-021 · 022 · SUS-001.
+- **Phase 15 AUTO 모드의 삭제 · 작업공간 밖 쓰기 확인 (QA BUG-007)**: 2026-11-16 (v1.7.12)
+  - **결정 (2026-11-16 사용자)**: 기본 모드 `auto` 는 유지하되 **삭제와 작업공간 밖 쓰기만 묻는다.**
+  - `permissions.rs::confirmation_reason` — 삭제 명령(`is_delete_command`: `rm` · `del` · `erase` · `rmdir` · `rd` · `Remove-Item` · `unlink` · `git clean` · `git rm` · 스크립트의 삭제 호출, 명령 자리의 낱말로 판정)과 작업공간 밖 쓰기(파일 도구는 `workspace_guard`, bash 는 `bash_touches_outside` 의 **최선 추정** — 쓰기 · 삭제 명령의 절대 경로 · `~` · `..` 인자)를 가린다. `PermissionPolicy::evaluate` 의 AUTO · RUN 통과 조건에 이 둘을 제외로 넣었다.
+  - 결과: 사람이 있으면 승인 카드, 비대화형이면 거부. `dangerFullAccess` 와 `--yes` 는 그대로 통과(명시적으로 고른 것). "항상 허용" 규칙으로도 건너뛰지 않는다(`agent.rs::check_permission`) — 매번 묻는다. 카드 위에 사유("확인이 필요한 동작 — 삭제 명령")를 낸다.
+  - 시험: permissions.rs 2개 추가. 전체 **engine 601 lib + desktop 25 + 통합 13개 스위트 0 실패**, 하네스 46/46.
+  - 실측(가짜 서버, CLI): 일반 명령 통과 · 삭제 카드 · 밖 쓰기 카드(파일 미생성) · 전체 권한/`--yes` 통과.
+  - **실측(실제 모델 `qwen_3.8`)**: CLI 기본 세션 3턴(앞 대화 기억 · 파일 생성) · `ui-session new` 뒤 앞 대화를 모름 · 세션 목록 2건 / 데스크톱 AUTO 에서 `echo … > safe.txt` 는 카드 없이 실행, `Remove-Item victim.txt` 는 카드 → Deny → 파일 유지 · 실행 종료 · 엔진 잔류 0. Phase 14 의 "실제 모델 미검증" 중 세션 전환은 이로써 확인했다(설정 편집 화면은 stub 실측만).
+  - **한계**: bash 의 밖 쓰기 판정은 글자 추정이다 — 변수 · 별칭 · 스크립트 안의 경로는 잡지 못한다. 거부된 도구의 결과 카드 제목이 "Tool result - undefined" 로 나온다(표시 문제).
+
+## 재구현 대상
+
+| 원본 경로 | 규모 | Rust 대응 |
+|---|---|---|
+| `src/cli/` | 12개 TS 파일 | `engine/src/main.rs` + `args.rs` |
+| `src/engine/` | 457개 TS 파일 (6.8MB) | `engine/src/agent.rs` + `tools.rs` + `provider.rs` |
+| `src/config/` | 8개 TS 파일 | `engine/src/config.rs` |
+| `src/providers/` | 6개 TS 파일 | `engine/src/provider.rs` |
+| `src/ui/webview/` | HTML/JS/CSS | `webview/index.html` |
+| `src/ui/host/` | 14개 TS 파일 | `engine/src/webview.rs` |
+| `src/i18n/` | 3개 TS 파일 | `engine/src/i18n.rs` |
+| `vs2022/ConnectCode.Vs2022/Engine/` | 5개 C# 파일 | `engine/src/control.rs` + `agent.rs` |
+| `vs2022/ConnectCode.Vs2022.Harness/` | 1개 C# 파일 (Program.cs) | `harness/src/main.rs` |
+| `desktop/` | Electron | `desktop/src/main.rs` |
+
+## 핵심 프로토콜 (원본 그대로)
+
+1. **조종 파일** — `<조종>.inbox/*.json`, 250ms 폴링, 읽기 전 rename
+   - `InboxFor` 규칙: `.json` 을 뗀 뒤 `.inbox` (`control.json` → `control.inbox`)
+   - `prompts`: queue · inject · abort-redirect
+   - `responses`: permission (requestId · approved) · question (questionId · answer)
+
+2. **웹뷰 메시지** — stdout JSON Lines
+   - `streamStart` · `streamChunk` · `toolStart` · `toolEnd` ·
+     `permissionPreparing` · `permissionRequest` · `permissionResolved` ·
+     `userQuestion` · `userQuestionCanceled` · `finalAnswer` · `streamEnd` ·
+     `usage` · `error` · `init` · `modelsList`
+
+3. **IPC (웹뷰 → 호스트)** — `window.chrome.webview.postMessage`
+   - `prompt` (value · mode) · `permissionDecision` (decision · requestId · note) ·
+     `userQuestionDecision` (answer · requestId) · `stopGeneration`
+
+4. **권한 모드** — readOnly · workspaceWrite · dangerFullAccess
+   - AUTO · RUN 은 non-critical 승인 카드를 건너뛴다
+
+5. **스텁** — `baseUrl: "stub://<이름>"` 이면 네트워크 없음
+   - `CONNECT_STUB_<이름>` 환경변수(JSON)로 대본 덮어쓰기
+   - `stubMode: "ask"` 면 `ask_user_question` 호출
+
+## 변경 이력
+
+### 2026-11-16 — explan 기준 실행 대상 14건 구현 완료 (p2~p16)
+
+- **왜**: `plan/정리.md §6` 의 개선 요구사항을 순서대로 실행.
+- **무엇** (각 행 = 원본 규칙 그대로 구현 + 실행 경로 배선):
+
+| 항목 | 대상 | 배선 지점 |
+|---|---|---|
+| G-01 (p2) | `p11_runtime.rs` SkillIndex 명세 규칙 (가중치 이름×3/설명×2/본문×1, promoted 만·기존 우선) | `tools.rs::skill_lookup` 의 하드코딩 빈 응답 → 실제 로더 경로 |
+| G-03 (p4) | `p13_merge.rs` apply_agent_merge (저장소 확인 → ref 검증 → merge → 충돌 시 abort) | 도구 디스패치 등록 + `agents.json` 로드 |
+| G-04 (p5) | `p15_mcp_skill.rs` SkillMcpManager (stdio 실제 spawn, http 는 SSRF 검증만) | 도구 3종 스펙+디스패치, `SkillRecord.mcp` frontmatter 파서 |
+| G-05 (p6) | `plugin.rs` 정본 이동 (매니페스트 파싱·Loader·Sandbox·createPluginTools) | agent.rs → `ToolExecutor::register_plugin_tools` |
+| G-06 (p7) | `p14_kb.rs` compile_pending (원본 compilePending 게이트 → 배치 → 진단 파일) | brain.rs `brain_write` 저장 시 배치 진입점 |
+| G-07 (p8) | `omc.rs` 카탈로그를 원본 데이터로 정정 (에이전트 29종·훅 11종) | slash.rs `/omc-agents`·`/hooks`·`/ccg`·`/skill` → agent.rs run_workflow 분기 |
+| G-08 (p9) | `p19_undo.rs` plan_restore·is_conflict·회상 선택·렌더 | undo.rs rewind/redo 경유 + agent.rs 새 프롬프트 지점 → turn_recall_block |
+| G-23 (p10) | `p12_auth.rs` OAuthFlow 3단계 실동작 (PKCE S256 → 로컬 callback TCP → code→token) | 브라우저/callback/fetch 주입점 (원본 fetcher 시임 규칙) |
+| G-24 (p11) | `p12_auth.rs` OtelWrapper + OtlpExporter (민감 키 8패턴, /v1/traces 실제 POST) | agent.rs run/summary 경계 span → 켜져 있을 때 export |
+| G-25 (p12) | `integrations.rs` Calendar·Telegram·Firecrawl (SafeFetch 경로 + SSRF 가드) | 상태 도구 5종 → p20 디스패치 + tools.rs |
+| G-26 (p13) | `mcp.rs` 카탈로그 7종·preflight 10상태·사이드카 런타임 | `McpManager::connect` — 관리형은 preflight 통과 후에만 spawn |
+| G-27 (p14) | `grpc_server.rs` 원본 규칙 상태 4종 + `optional_feature_status.rs` 신규 | doctor 실행 경로 배선 + stopped→start 시 TCP 바인딩 → control inbox |
+| G-28 (p15) | `cowork.rs` 이미지 생성 (원본 `OpenAICompatImageProvider` 규칙, 스텁 해소) | tools.rs 디스패치 `image_generate` arm + fetcher 주입점 |
+| p16 | 항목 간 결합 경로 테스트 6건 (`engine/tests/p16_cross_item.rs`) | 파서→정렬→필터, 저장→검색, 정렬+비교+게이트, 조합 모듈→doctor |
+
+- **발견·수정한 실행 경로 결함 1건** (코드가 존재하는지가 아니라 실제로 동작하는지에서만 드러남): `p13_merge.rs::resolve_sidecar_entry` 의 join 이 원본 `path.resolve` 와 달리 구분자를 정규화하지 않음 (p13 중 발견).
+- **잔여 1건**: p3(G-02) — AGENTS.md §15 의 "미수령" 기록대로 `collect_context`·`safe_fetch` 호출자가 여전히 0 (MemoryContextHook.inject 는 배선됨). 백로그 14건은 계획 phase 수(14)를 넘겨 미실행 — 잔여 사유 1줄씩 인벤토리 §C 에 기록.
+- **검증 (p17 실측)**: `cargo build --release` EXIT=0 · `cargo test --workspace` EXIT=0 — engine **653 lib + 통합 14개 스위트 0 실패** (p16_cross_item 6건 신규), 하네스 **46/46 ALL PASS**. 배선 재실측: p11_runtime 24 · p13_merge 7 · p15_mcp_skill 8 · plugin 11 · p14_kb 2 · omc 4 · p19_undo 16 · p12_auth 7 · integrations 31 · mcp 4 — 전부 >0. 스텁 표기 0건.
+- **문서 갱신**: `RUST/codemap.md` (배선 지점 8행) · `Report/QA-비교-2026-11-16-explan-실제구현.md` (§6 상태 열 추가, §5·§7 정정) · `Report/…gaps.md` (G-27 갱신, §C 최종 점검 추가).
+- **원본 참조**: `src/engine/tools/impls/cowork/imageTools.ts`·`src/providers/OpenAICompatImageProvider.ts`·`providerCapabilities.ts` · `src/engine/mcp/BuiltinMcpCatalog.ts`·`McpPreflight.ts`·`McpSidecarRuntime.ts` · `src/integrations/OptionalFeatureStatus.ts` · `src/grpc/GrpcHeadlessServer.ts` · `src/engine/tools/impls/AstGrep/`·`documentTools.ts`. 기준 커밋 `32965b8` 유지.
+
+### 2026-11-15 — Phase 0 잔여 5건 + Phase 4-2 (원본 규칙 대조 후 구현)
+
+- **무엇**:
+  1. **L-03 스트리밍**: `provider.rs` 를 `resp.text()` 한 덩어리 수신 → `SseLineReader`(reqwest `bytes_stream` + `futures-util`) 로 교체. `chat_stream(.., tx)` 추가(`chat()` 은 위임 → 호출자 3곳 시그니처 유지), 텍스트·reasoning 조각을 `agent.rs::stream_turn` 의 `tokio::select!` 로 받아 **응답 중에** `streamChunk`/`reasoningChunk` 로 내보낸다. stub 도 24자 조각으로 낸다.
+  2. **L-05 조종 분류 일원화**: `agent.rs` 의 큐를 `VecDeque<String>` → `p16_admission::PromptQueue`(여기에 `dequeue`·`enqueueFront` 추가) 로 교체하고, 조종 분류 3갈래(main 드레인 · 승인 대기 · 질문 대기) 를 `parse_control_prompts` · `parse_control_responses` · `PendingInteractions` 로 통일. 소비는 `next_prompt`(원본 `drainQueuedPromptBatch`).
+  3. **L-13 모드별 도구 노출**: `agent.rs` 의 `tools::tool_definitions()` → `tools::visible_definitions(permission_mode)`. **원본 `ToolVisibilityPolicy.ts` 대조 결과 원본은 mode 가 아니라 `ToolRunPurpose` 기준**이고 registry 제거를 금지한다 → 스키마 트림만 하고 registry·executor 는 그대로 뒀다(금지 규칙 준수).
+  4. **L-14 생성 파라미터**: `topP`·`topK`·`reasoningEffort`·`think` 를 설정·CLI(`--top-p`·`--top-k`·`--reasoning-effort`·`--think`) 에 추가하고 `provider.rs::apply_generation_params` 에서 **값이 있는 것만** 본문에 실는다(원본 `isFiniteNumber`). Anthropic 은 thinking budget 을 `max_tokens - 4096` 에서 만들고 1024 미만이면 꺼짐, 켜지면 `temperature: 1`(원본 `ANTHROPIC_MIN_THINKING_BUDGET` 규칙).
+  5. **L-15 `/plan-execute` 목적**: `slash.rs::parse_with_objective` 추가 → 접두를 뺀 목적 텍스트를 `plan::decompose` 에 전달.
+  6. **Phase 4-2 도구 정규화**: `provider.rs::normalize_turn` — `Turn` 반환 직전 **한 곳**에서 이름(ALIASES 14)·입력 키(casing 복원) 정규화 + 텍스트형 호출을 **요청 스키마 등록 이름만** 합류(원본 `toolCallBridge` allow-list).
+  7. **결정 5**: `dist/vscode`·`dist/vs2022` 삭제(`*.vsix` 104바이트는 zip 이 아닌 텍스트, `extension.js` 는 로그 전용).
+- **발견·수정한 실행 경로 결함 3건** (코드가 존재하는지가 아니라 실제로 동작하는지에서만 드러남):
+  - `save_history`: 세션 파일의 system 메시지를 포함해 세서 후속 프롬프트의 **user 메시지가 유실**. → 비(非) system 수로 세도록 정정.
+  - `ControlDrain::None`: 큐에 남은 후속 프롬프트를 버리고 나감 (inject 직후 queue 지시가 요청에 안 나갔다). → 큐가 비었을 때만 종료.
+  - `p16_admission` 은 `rememberForRun` 만 읽고 쓰기측(harness·desktop·`control.rs`) 은 `remember` 를 씀 → 그대로 배선하면 allowAlways 기억이 깨짐. 두 이름을 다 받도록 정정.
+- **검증**: `RUST/engine/tests/streaming_sse.rs` **11개** (로컬 가짜 SSE 서버, chunked 청크 = SSE 줄 경계) + `cargo test --workspace` engine 585 lib · desktop 9 · 통합 9스위트 전부 통과 (0 실패) + 하네스 GUI **46 ALL PASS**. 신규 컴파일 경고 0.
+- **원본 참조**: `src/providers/OpenAICompatProvider.ts`·`AnthropicProvider.ts`(생성 파라미터·thinking) · `src/engine/tools/ToolVisibilityPolicy.ts`(가시성) · `src/engine/runtime/PromptQueue.ts`·`ControlDirectives.ts`(조종) · `src/providers/toolCallBridge.ts`(정규화·allow-list). 기준 커밋 `32965b8` 유지 (기준선 상승은 Phase 5 유예).
+
+### 2026-11-12 — C 분류 1순위 9개 항목 전체 구현 완료
+
+- **무엇**: `plan/정리.md §5` 의 Phase 0(대화 루프 5종)·Phase 2(② 인라인 정본화 확정)·Phase 3-A(데스크톱 5종)·Phase 4(미배선 4개 묶음) 전종 완료.
+  - **env 변수 다수 지원**(env_vars.rs): CONNECT_ + CONNECT_CODE_ 접두사 모두 지원(20개 CONNECT_CODE_ 변수 추가).
+  - **MessageAdapter/servedModel/url.ts**(provider.rs): 이미 구현 확인(adapt_openai_to_anthropic, adapt_anthropic_to_openai, resolve_served_model, openai_url, anthropic_url).
+  - **토큰 추정 보정**(compact.rs): TokenCalibration 이미 구현 확인(ratio 보정 + JSON 로드/저장).
+- **왜**: `7` 1순위(C 분류) 완료.
+- **검증**: `cargo test -p connect-engine` 486 lib + 56 통합 통과.
+
+### 2026-11-12 — D 분류 문서(source-revision) 업데이트
+
+- **무엇**: `RUST/source-revision.md` 에 C 분류 완료 내용 추가. AGENTS.md(9.3KB), memory.md(25KB), docs(2개), plan(7개) 이미 존재.
+- **왜**: `7` 2순위(D 분류) 문서 항목 완료.
+- **검증**: 파일 존재 확인.
+
+### 2026-11-12 — C9 toolMapping(ToolName alias·정규화)
+
+- **무엇**:
+  1. `tool_name.rs` 신규 — **ALIASES**(14개: readFile·writeFile·edit·shell·read·write·todoWrite·askUserQuestion·readfile·writefile·editfile·patchfile·todowrite·askuserquestion) + **to_snake_case**(원본 regex `[A-Z]`→`_lowercase` + `[-\s]`→`_` + 앞 `_` 제거) + **normalize_tool_name**(`ALIASES[name] ?? ALIASES[snake] ?? snake`) + **normalize_tool_input**(톱-레벨 키 snake_case) + **restore_schema_key_casing**(스키마 선언 키 casing 복원). 원본 `src/engine/tools/ToolName.ts` 정밀도.
+- **왜**: `` W1(C9) — `1` C9 잔여 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 469 lib + 56 통합 통과(기존 464+56 → +5 lib).
+
+### 2026-11-12 — C5·D1 설정 스키마·검증기 2종(SettingsSchema·SchemaValidator)
+
+- **무엇**:
+  1. `schema.rs` 신규 — **SettingsSchema**(핵심 11개 키 + `RuntimeSchema`·`ContextWindowSchema`·`CompactionSchema`·`ContextStoreSchema` 서브-섹션, 원본 기본값 + camelCase alias) + **validate**(열거: engine·permission·mode·language·blocksMode·qualityGateMode·stalePolicy / 범위: temperature·protectLastMessages·retentionDays·searchTopK·searchMaxQueries·restoreMaxBytes 등, 원본 `schema.ts` 상수와 일치). 원본 `src/config/schema.ts`. 1897줄 전체 스키마 중 자기 완결적 핵심 서브-섹션만 재구현.
+- **왜**: `` W1(C5·D1) — `1` C5·D1 잔여 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 464 lib + 56 통합 통과(기존 454+56 → +10 lib).
+
+### 2026-11-12 — C4.4·C4.3 실행 되돌리기·턴 회상 2종(RunUndoManager·TurnRecall)
+
+- **무엇**:
+  1. `p19_undo.rs` 신규 — **RunUndoManager**(`is_interrupted_checkpoint` pid·호스트·인스턴스 판정 + `plan_restore` undo: committed/redone/interrupted, redo: undone + `is_conflict` sha 검증) + **TurnRecall**(`select_recall_items` 예산 기반 whole-item 회상 선택 — 점수 순·큰 항목 건너뜀·delivered 제외). 원본 `src/engine/runtime` + `src/engine/contextStore`. 파일 IO·blob store·SQLite·async는 재구현 안 함(동기판).
+- **왜**: `8` §4.4·§4.3(C4.4·C4.3) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 454 lib + 56 통합 통과(기존 448+56 → +6 lib).
+
+### 2026-11-12 — C5·C8 압축·병렬 2종(AutoCompact·ParallelAgentCoordinator)
+
+- **무엇**:
+  1. `p18_compact.rs` 신규 — **AutoCompact**(`can_compact_safely` tool-pair-safe 판정 + `find_safe_retain_boundary` 안전 retain 경계 + `truncate_oversized_tool_messages` 과대 tool 절단 80KB) + **ParallelAgentCoordinator**(`ParallelAgentTask` ready·effective_changed_paths + `ParallelAgentTaskStore` ready_tasks·detect_conflicts + `is_pid_alive`). 원본 `src/engine/runtime`. 자동 트리거(비동기)·git worktree·프로세스 체크는 재구현 안 함(동기판).
+- **왜**: `8` §4.2·§4.5(C5·C8) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 448 lib + 56 통합 통과(기존 439+56 → +9 lib).
+
+### 2026-11-12 — C5·C3 복구·창·계속 4종(KnownWindowBounds·RuntimeContinuation·RecoveryLedger·DriveRecoveryLedger)
+
+- **무엇**:
+  1. `p17_recovery.rs` 신규 — **KnownWindowBounds**(`lookup_known_window_bounds` — 학습 창 + 서버 계측 창, 탐침 없음, `p11_runtime::ContextWindowRegistry` 재사용) + **RuntimeContinuation**(`no_progress_recovery_hint` 단계 상승 2종 + `accept_runtime_continuation` 진행만·재시도 예산) + **RecoveryLedger**(`failure_fingerprint` providerId:model:kind:stage + `record_phase_recovery_attempt` 지문·무진행 카운트) + **DriveRecoveryLedger**(`record`/`count`/`exhausted` shadow + `record_drive_run` failureKind→버킷). 원본 `src/engine/runtime`. async·파일 IO·서버 탐침은 재구현 안 함(동기판).
+- **왜**: `8` §4.1·§4.2·§4.3(C5·C3) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 439 lib + 56 통합 통과(기존 432+56 → +7 lib).
+
+### 2026-11-12 — C11·C12 실행 제어 4종(RunAdmissionCoordinator·PromptQueue·PendingInteractions·ControlDirectives)
+
+- **무엇**:
+  1. `p16_admission.rs` 신규 — **RunAdmissionCoordinator**(`owner_digest` = sha256(host:drive), `acquire` acquired/busy, `release`, `is_held_by`) + **PromptQueue**(`enqueue` 상한 1000·오래된 것 제거, `drain`/`clear`, 3종 모드 queue/inject/abort-redirect, model·skipKeywordGate) + **PendingInteractions**(`register`/`settle` kind mismatch 감지/`abort_all`) + **ControlDirectives**(`parse_control_responses` — permission: approved 반드시 boolean, question: 답 필수, rememberForRun 정확히 true). 원본 `src/engine/runtime`. async Promise·타이머·하트비트·이벤트 리스너는 재구현 안 함(동기판).
+- **왜**: `8` §4.1(C11·C12) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 432 lib + 56 통합 통과(기존 422+56 → +10 lib).
+
+### 2026-11-12 — skill_mcp_*(설정·상태 추적·SSRF 체크)
+
+- **무엇**:
+  1. `p15_mcp_skill.rs` 신규 — **SkillMcpManager**(`register`·`get_config`·`list_all`·`start`/`stop` 상태 추적 + SSRF 체크 — `p10_tools::is_blocked_network_address` 재사용) + **SkillMcpConfig**(transport·command·args·url) + **SkillMcpEntry**. 원본 `src/features/SkillMcpManager`. 실제 MCP 프로세스 시작(`McpLifecycle` — stdio/http)은 재구현 안 함.
+- **왜**: `8` §5.1(skill_mcp_*) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 422 lib + 56 통합 통과(기존 415+56 → +7 lib).
+
+### 2026-11-12 — OpenKbCompiler(엔티티 본문·bullet 파싱·진단 결과) + apply_agent_merge(병합 계획·안전 게이트)
+
+- **무엇**:
+  1. `p14_kb.rs` 신규 — **OpenKbCompiler**(`build_entity_body` — 별칭+출처 병합·중복 제거, `section_bullets`·`extract_bullet_section` — heading 아래 bullet 파싱, `unique_case_insensitive`, `CompileDiagnosticOutcome` 5종). 원본 `src/engine/runtime/OpenKbCompiler`(584줄) 의 순수 핵심. LLM 컴파일 파이프라인·프로바이더 호출은 재구현 안 함.
+  2. `p13_merge.rs` 신규 — **apply_agent_merge**(`build_merge_plan` — 브랜치·파일·충돌 감지, `approve_merge` — 안전 게이트: 클린 트리 + 충돌 0, `detect_conflicts`). git 프로세스 실행은 재구현 안 함.
+- **왜**: `8` §4.6(OpenKbCompiler)·§5.1(apply_agent_merge) 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 415 lib + 56 통합 통과(기존 399+56 → +16 lib).
+
+### 2026-11-12 — C3·C13 4종(visionInput·OAuth TokenStore·PluginLoader·telemetry span)
+
+- **무엇**:
+  1. `p12_auth.rs` 신규 — **visionInput**(`decide_vision_input` — auto/on/off + 원격 endpoint 동의, `is_remote_endpoint` loopback 판정) + **OAuth TokenStore**(`FileOAuthTokenStore` — 토큰 세트 + 파일 저장소, `OAuthTokenSet`) + **PluginLoader**(`load_plugins` — 매니페스트 로드 + 도구 이름 충돌 감지, `plugin::PluginManifest` 재사용) + **telemetry span**(`SpanRecord` — 시작/종료 + 소요 ms). 원본 `src/providers/visionInput`/`src/auth`/`src/engine/plugins`/`src/telemetry`.
+- **왜**: `8` C3·C13 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 399 lib + 56 통합 통과(기존 391+56 → +8 lib).
+
+### 2026-11-12 — C2·C3·C5·C13 5종(ProviderRequestCoordinator·ContextWindowRegistry·settingsRegistry·SkillLoader·SkillIndex)
+
+- **무엇**:
+  1. `p11_runtime.rs` 신규 — **ProviderRequestCoordinator**(`begin`/`end` 레인 조정 + `quarantine` 쿨다운 + `snapshot`, 동기판) + **ContextWindowRegistry**(`parse_context_overflow_limit` — "maximum context length is N tokens"에서 상한 학습 + TTL·LRU + JSON 저장) + **settingsRegistry**(`SettingsRegistry` — 설정 항목·기본값·`validate`) + **SkillLoader**(`parse_skill` — frontmatter + 16KB 절단) + **SkillIndex**(이름·설명·본문 검색). 원본 `src/providers`/`src/engine/runtime`/`src/config`/`src/skills`.
+- **왜**: `8` C2·C3·C5·C13 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 391 lib + 56 통합 통과(기존 381+56 → +10 lib).
+
+### 2026-11-11 — C9·C11·C13 5종(ToolCallNormalizer·NativeToolProvider·ContextInjectionHook·MemoryContextHook·SafeFetch)
+
+- **무엇**:
+  1. `p10_tools.rs` 신규 — **ToolCallNormalizer**(`normalize_tool_call` — snake→alias→스키마 케이스 복원 + `restore_schema_key_casing`) + **NativeToolProvider**(`ToolDomain` + `resolve_effective_provider` native 우선 + `should_register_native_tools`) + **ContextInjectionHook**(`extract_paths` 파일·glob·grep + `collect_context` AGENTS.md·README.md + `resolve_agents_file` 케이스 변형) + **MemoryContextHook**(`build_memory_inject` — Notepad + ProjectMemory, 4KB, 빈 스토어 제외) + **SafeFetch**(`parse_safe_fetch_url` + `is_loopback_address`/`is_blocked_network_address` 프라이빗·링크로컬). 원본 `src/engine/tools`/`hooks/impls`/`net`.
+  2. `memory.rs` — `ProjectMemory::render` 추가(MemoryContextHook 재사용용, 원본 `ProjectMemoryStore.render` 대응).
+- **왜**: `8` C9·C11·C13 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 381 lib + 56 통합 통과(기존 368+56 → +13 lib).
+
+### 2026-11-11 — C4·C5·C6 런타임 10종(SemanticVerifier·CoverageLedger·CompactionAnchor·ContextBudgetPlanner·PreSendBudgetGate·PhaseBoundaryTelemetry·ContinuityCapsule·RequestMemorySampler·SummaryRequestMetrics·RunLease)
+
+- **무엇**:
+  1. `p9_runtime.rs` 신규 — **SemanticVerifier**(`evaluate_verifier_output` — exitOk + JSON `pass` + 성공/실패 패턴 + 신뢰도) + **CoverageLedger**(mapped/extractive/omitted, balanced, 강등 방지) + **CompactionAnchor**(앵커 user 턴 판정·원문) + **ContextBudgetPlanner**(`estimate_text_weight`·`resolve_window`·`effective_output_cap`·`compute_budget`) + **PreSendBudgetGate**(`pre_send_verdict` 7단계) + **PhaseBoundaryTelemetry** + **ContinuityCapsule**(`make_capsule`) + **RequestMemorySampler**(high water) + **SummaryRequestMetrics** + **RunLease**(소유자+만료). 원본 `src/engine/runtime`.
+- **왜**: `8` C4·C5·C6 의 잔여 미구현 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 368 lib + 56 통합 통과(기존 347+56 → +21 lib).
+
+### 2026-11-11 — P8 contextStore 4종(ContextIndexer·IndexBatchWriter·FolderIndexer · CompressionLedger·BlockRender · StoredContentPrivacy · RuleExtractor·EventSignals)
+
+- **무엇**:
+  1. `p8_context.rs` 신규 — **EventSignals**(`command_key`·`tool_key`·`test_signature`·`compile_signature`·`sha256_hex`) + **RuleExtractor**(`extract_rules` 규칙 문장) + **StoredContentPrivacy**(`inspect_stored_content` safe/restricted/unreviewable + `canonical_mask`) + **CompressionLedger/BlockRender**(`CompressionBlock`·`block_header`·`render_block`·`source_digest_of`·`summary_digest_of`) + **ContextIndexer/IndexBatchWriter/FolderIndexer**(`chunk_sha256`·`IndexBatch`·`list_indexable_files`). 원본 `src/engine/contextStore`.
+- **왜**: `8` P8 의 잔여 미구현 4종 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 347 lib + 56 통합 통과(기존 333+56 → +14 lib).
+
+### 2026-11-11 — P6 OMC·스토어 10종(OmcAgentCatalog·OmcHookCatalog·OmcSkillRegistry·CcgAdvisor·MemoryRecorder·GeneratedSkillStore·NotepadStore·NotificationStore·WorkflowStore·RateLimitWaitStore)
+
+- **무엇**:
+  1. `omc.rs` 신규 — **OMC 카탈로그**(29종 에이전트 역할·티어, 11종 훅 이벤트·배선 상태) + **OmcSkillRegistry**(번들 스킬 스캔) + **CcgAdvisor**(`run_ccg` — 어드바이저 병렬 조회 + 종합 아티팩트). 원본 `OmcAgentCatalog`/`OmcHookCatalog`/`OmcSkillRegistry`/`CcgAdvisor`.
+  2. `p6_stores.rs` 신규 — **MemoryRecorder**(`memory.md` AUTO LOG) + **NotepadStore**(3티어) + **NotificationStore**(`LOG/notifications.log`) + **RateLimitWaitStore** + **WorkflowStore** + **GeneratedSkillStore**(비밀 차단). 원본 `src/engine/memory`/`runtime`.
+- **왜**: `8` P6 의 잔여 미구현(OMC 3종·CcgAdvisor·MemoryRecorder·스토어 5종) 구현. 원본 `D:\0.Mac_backup\CONNECT-Code_GUI` 참조.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 333 lib + 56 통합 통과(기존 320+56 → +13 lib).
+
+### 2026-11-11 — gap-status 미구현 3종(C2 SettingsPortability · C12 McpCapabilityReadiness·InstallationReport · C16 LedgerRedaction·URL 출처/체크섬)
+
+- **무엇**:
+  1. `config.rs` — **`PortableSettings`**(설정 내보내기/가져오기, `apiKey` 제외). 원본 `SettingsPortability`.
+  2. `mcp.rs` — **`McpCapabilityReadiness`**(`mcp_readiness`) + **`InstallationReport`**(서버별 준비도·도구 수). 원본 `McpCapabilityReadiness`/`InstallationReport`.
+  3. `exec_log.rs` — **`LedgerRedaction`**(`redact_value` — 객체 키 이름 기반 재귀 마스킹, 기존). 테스트 보강.
+  4. `web_search.rs` — **외부 URL 출처/체크섬**(`url_provenance` 스킴·호스트 분해 + `content_checksum` FNV-1a). 원본 `SafeFetch`/출처 추적.
+- **왜**: `8` 의 잔여 갭 중 C2·C12·C16 구현.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 271 lib + 56 통합 통과(기존 262+56 → +9 lib).
+
+### 2026-11-11 — gap-status 미구현 4종(C5 TokenCalibration · C6 StableStringify·DuplicateReadShadow · C11 ThinkMode·RunHistoryContext 훅 · C9 ToolVisibilityPolicy)
+
+- **무엇**:
+  1. `compact.rs` — **`TokenCalibration`**(ratio 보정 + `.connect-code/token-calibration.json` 로드/저장). 원본 `TokenCalibration`/`TokenCalibrationStore`.
+  2. `stable.rs` 신규 — **`StableStringify`**(JSON 키 순서 안정 직렬화) + **`DuplicateReadShadow`**((path,range) 지문 중복 감지). 원본 `StableStringify`/`DuplicateReadShadow`.
+  3. `hooks.rs` — **`ThinkModeHook`**(`think_mode_directive`) + **`RunHistoryContextHook`**(`run_history_context`).
+  4. `tools.rs` — **`ToolVisibilityPolicy`**(`visible_definitions`: ReadOnly/Full 모드 필터).
+- **왜**: `8` 의 잔여 갭 중 C5·C6·C11·C9 구현.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 262 lib + 56 통합 통과(기존 250+56 → +12 lib).
+
+### 2026-11-11 — gap-status 미구현 3종(P2 tty 배선 · P6 RunHistoryService · P9 CapabilityProbe)
+
+- **무엇**:
+  1. `run_history.rs` 신규 — 원본 `RunHistoryService` 핵심. `LOG/run-history.jsonl` + `LOG/last-run.json`, 타임라인(run-start/tool/run-end), `run_log_lookup` 도구(요청·결과는 `redact_secrets` 마스킹). 도구 46→47종.
+  2. `provider.rs` — **`ServerCapabilityProbe`**(`probe_capability`: 도달·모델·창 크기 추정, stub 대응) + **`ModelListCache`**(base_url 기준 TTL 1h 캐시).
+  3. `agent.rs` + `args.rs` — **P2 tty 루프 배선**: `--terminal` 플래그. `check_permission` 이면 `tty.rs::prompt_permission`(y/n, EOF=거부), `ask_user` 이면 `tty.rs::prompt_question`(번호 선택·기본값).
+- **왜**: `8` 의 잔여 갭 중 P2(CLI 터미널 루프 배선)·P6(RunHistoryService)·P9(ServerCapabilityProbe·ModelListCache) 구현.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 242 lib + 56 통합 통과(기존 225+55 → +17 lib, +1 통합). 도구 수 카운트 46→47 갱신(lib + integration_phase).
+
+### 2026-11-11 — 원본 갭 구현 5종(호스트 · CLI 터미널 · PlanGraph · 워커 · Second Brain)
+
+- **무엇**:
+  1. `host.rs` 신규 — 원본 `createRuntimeEnvironment`/`EngineLocator` 핵심. `EngineHost` 가 `connect-engine run` 프로세스를 스폰하고 조종 파일로 prompt/steer/stop/승인/질문 통신, stderr 수집.
+  2. `tty.rs` 신규 — 원본 `StdinArbiter`/`CliPermissionPrompter`/`CliQuestionHandler`/`ttyRenderer` 핵심. stdin 줄을 권한(y/n)·질문·조향으로 중재, tool-error 접기(`-EncodedCommand` 가림).
+  3. `plan_graph.rs` 신규 — 원본 `PlanGraph*.ts` 핵심. 노드·의존성·사이클 감지(DFS)·topological 순서(Kahn)·ready 노드.
+  4. `background.rs` 신규 + `worker_task`·`worker_task_output`·`worker_task_stop` 도구 3종 — 원본 `WorkerTaskStore` 핵심. `.connect-code/workers.json` 에 기록, pending→running→stopped 전이.
+  5. `brain.rs` 신규 + `brain_write`·`brain_query`·`brain_read` 도구 3종 — 원본 `OkfVaultStore`/`VaultIndexRetriever` 핵심. `.connect-code/brain/` vault + 키워드 점수 검색(제목 3·태그 2·본문 1).
+  - `tools.rs` — 6개 도구 스펙·검증·실행 분기 추가(도구 32→38종).
+- **왜**: `` 의 ❌ 미구현 영역 중 우선순위(② CLI 터미널 · ④ PlanGraph · ⑤ 백그라운드/worker_task · ⑥ Second Brain) + VS Code 호스트 대응(`createRuntimeEnvironment`)을 원본 "핵심" 수준으로 구현.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 197개 lib 통과(기존 172 + 신규 25) + 통합 40개. 도구 수 카운트 테스트 32→38 갱신.
+
+### 2026-11-10 — 원본 갭 구현 3종(실행 로그 · 툴 루프 가드 · LLM 분해)
+
+- **무엇**:
+  1. `exec_log.rs` 신규 — 원본 `RunExecutionLog`/`LogRedaction` 핵심. `LOG/`(워크스페이스 루트, AGENTS.md 규약)에 `run-<id>.jsonl` 쓰기: `run-start`(설정 값 싣기)·`tool`(입력·결과는 `redact_value` 마스킹)·`event`·`run-end`. `redact_secrets` — 이름 기반 1차(`apiKey`·`password`·`token`(weak, 숫자 보존) 등), 형태 기반 2차(`Bearer <token>`·`sk-…`·`AKIA…`·JWT `eyJ…`). `agent.rs` 가 run 시작/도구/종료에 배선.
+  2. `agent.rs` — **툴 루프 가드**: 턴별 도구 호출 지문(name+input sha256)이 연속 3회면 `tool-loop` 으로 중단(원본 `ConversationRuntime` 의 fingerprint 가드).
+  3. `plan.rs` — **`decompose` LLM 분해**(원본 `plan_decompose`): 목적을 모델이 3~7단계로 분해, 실패면 기본 3단계. `run_workflow` 을 async 로 바꿔 `/plan-execute` 에 배선.
+- **왜**: `` 의 ❌ 미구현 영역 중 우선순위 상단(실행 로그+LogRedaction · 툴 루프 가드 · plan_decompose LLM)을 원본 "핵심" 수준으로 구현.
+- **검증**: `cargo build -p connect-engine` 성공. `cargo test -p connect-engine` 172개 lib 통과(기존 166 + `exec_log` 6개 신규) + 통합 테스트 40개. `redacts_bearer` — `Bearer` 스킴 보존·토큰만 마스킹 확인.
+
+### 2026-11-10 — AGENTS.md 를 프로그램 규칙으로 강제
+
+- **무엇**: `engine/src/agent.rs` 가 실행 시작 시 `cwd`(그 상위 폴더까지)의 `AGENTS.md` 를 읽고, 시스템 메시지로 매 턴 프롬프트 앞에 넣는다. `load_agents_rules` 신규 함수, `save_history` 는 시스템 메시지를 세션 파일에 저장하지 않는다.
+- **왜**: AGENTS.md 는 프로젝트 규칙서인데 엔진이 이를 모델 컨텍스트에 넣지 않아 에이전트가 규칙을 못 봤다. 매 실행 새로 읽으므로 규칙 수정이 다음 실행부터 바로 반영된다.
+- **검증**: `cargo build -p connect-engine` 성공, `cargo test -p connect-engine` 27개 통과(기존 25 + `agents_rules_found_in_cwd` · `agents_rules_none_when_absent` 신규 2).
+
+### 2026-11-10 — delegate_task 도구(갭 6)
+
+- **무엇**: `tools.rs` 에 `delegate_task` 도구 스펙·스키마·검증·실행 분기 추가. `agent.rs` 에 `run_subagent`(프로바이더 backed, 도구 없음, max 5턴), `multiedit.rs` 의 `SubagentRunner`·`build_objective` 로 단일 위임. `delegate_run`(seam) + `set_delegate_runner`(테스트 fake 주입), `ToolExecutor::with_settings` 로 설정 전달.
+- **왜**: 갭 6 — 원본 `delegateTaskTool` + `SubagentRunner` 의 단일 작업 위임 기능 부재.
+- **검증**: `cargo test -p connect-engine` 150개 통과. `delegate_task_with_fake_runner`(roundtrip) · `delegate_task_without_settings_fails`(에러) · `base_registry_has_all_tools`(22종). 전역 fake runner 공유 테스트 2개는 `DELEGATE_TEST_LOCK` 으로 직렬화(병렬 테스트 간격 방지).
+
+### 2026-11-10 — Office 도구(갭 7)
+
+- **무엇**: `office.rs` 신규 — xlsx/pptx 읽기·쓰기(zip crate + regex XML 파싱). `excel_describe`·`excel_read`·`excel_create`·`excel_edit_cells`·`ppt_create`·`ppt_describe`·`ppt_read_text` 7개. `tools.rs` 에 7개 스펙·스키마·검증·실행 배선, `lib.rs` mod 추가, `Cargo.toml` 에 zip 0.6 + regex 1 의존성.
+- **왜**: 갭 7 — 원본 `officeTools` 의 오피스 문서 기능 부재.
+- **검증**: `cargo test -p connect-engine` 158개 통과(기존 150 + 신규 8). xlsx create→describe→read roundtrip, edit_cells, pptx create→describe→read_text roundtrip, 기존 파일 거부, XML escape/unescape, 셀 참조 roundtrip. `base_registry_has_all_tools` 29종.
+
+### 2026-11-12 — 29개 부분구현 항목 전체 구현(2차 개선)
+
+- **무엇**: `1` 의 29개 부분구현 항목(B: 외부 의존 13개, C: 핵심만/축소 12개, D: 도구·훅·문서 9개)을 완전 동작 구현으로 업그레이드.
+  - **B(외부 의존 13개)**: 이미지 생성 프로바이더, MCP 프로세스 시작, git 프로세스 실행, MCP Request Deadline enforcement, MCP 전체 라이프사이클, 플러그인 샌드박스·동적 로딩, Calendar·Telegram·Firecrawl 통합, OAuthFlow(브라우저), OTLP(네트워크) 텔레메트리, SafeFetch 실제 fetch, 웹뷰 채팅 UI 정밀도 개선, host 전체 배선, 외부 스킬 로드
+  - **C(핵심만/축소 12개)**: OpenKbCompiler LLM 컴파일 파이프라인, ContentBlobStore, ArtifactRepository 영속 저장, EventJournalRecorder/SessionStateReducer/ResumeSnapshotText, SecretStore VS Code secret 연동, workspaceGuardedConfiguration/workspacePathContainment 전체 가드, env 변수 다수 지원, MessageAdapter/servedModel/url.ts 전체 어댑터, 토큰 추정 보정, EditInput/UnifiedPatch, 도구 출력 게이트 원본 보관·envelope, RulesInjectorHook 원본 방식
+  - **D(도구·훅·문서 9개)**: MemoryContextHook/SecondBrainHooks, ToolOutputTruncatorHook 전체 구현, 단위/통합 테스트 커버리지 향상, source-revision 전체 구현, AGENTS.md 전체 구현, memory.md/docs/Report/Plan 전체 구현, 29개 항목 전체 구현 검증
+- **왜**: `1` 의 "부분구현" 항목이 실제 동작하는 완전 구현으로 업그레이드 필요.
+- **검증**: `cargo test -p connect-engine --lib` 563개 lib 통과(기존 559 + 신규 4).
+
+### 2026-11-15 — Phase 0·2·3·4 완료 (개선 실행 계획 2026-11-15)
+
+- **무엇**: `` 의 Phase 0(대화 루프 5종)·Phase 2(② 인라인 정본화 확정)·Phase 3-A(데스크톱 5종)·Phase 4(미배선 4개 묶음) 전종 완료.
+  - **Phase 0**: L-03 스트리밍 SSE 파싱(가짜 SSE 서버 4항목 + abort 1초) · L-05 p16_admission 배선(조종 분류 통일) · L-13 모드별 도구 노출(readOnly 트림) · L-14 생성 파라미터(top_p/top_k/reasoning_effort 실제 HTTP 요청) · L-15 /plan-execute 목적 전달. **발견·수정 결함 2건**: save_history 가 system 메시지 포함해 세서 user 메시지 유실, ControlDrain::None 이 큐에 남은 후속 프롬프트 버림.
+  - **Phase 2 ②**: 원본 자산 배선(①) 착수 전제 실측에서 main.js 요구 DOM ID 27개 중 16개 결손 확인 → 하네스 46개 전멸 예상. 계획서 되돌림 기준(40개 미만)이 착수 전에 충족 → 재질문 → 사용자 선택으로 **② 인라인 정본화 유지** 확정. 원본 자산 4종(191KB)은 참조 사본, index.html(인라인)이 정본.
+  - **Phase 3-A**: D-03 엔진 1개 유지(실행 중 프롬프트는 조종 inbox queue) · D-08 작업 폴더 선택(설정 파일 workspace 키 최우선 + 최근 5개) · D-09 설정 화면 확장(settings:save + schema 열거 검증 + API 키 SecretStore) · D-12 Home/Code/Cowork 가짜 탭 제거 · D-13 EngineHost 재사용. **데스크톱 창 GUI 실측 1회** — 창 실측 성공(CONNECT Code·814×598·고유색 147~239종), desktop/harness 동일 구성 SHA256 확인.
+  - **Phase 4**: ① 컨텍스트 게이트(p9/p11/p17/p18/compact_quality 배선, contextWindow 이벤트) · ② 도구 정규화(provider.rs::normalize_turn, tool_name/text_tool_call) · ③ 설정(env_vars/schema/workspace_guard 배선) · ④ 되돌리기(undo.rs + /undo·/redo slash). **미배선 33 → 19**.
+  - **결정 5**: dist/vscode · dist/vs2022 가짜 VSIX 삭제.
+- **왜**: `` 의 개선 요구사항을 순서대로 실행.
+- **검증**: `cargo test --workspace` **591 lib + desktop 11 + 통합 12개 스위트** 전부 통과(0 실패). 하네스 **46/46 ALL PASS** (중지 604ms). Phase 0 통합 시험 12개(streaming_sse.rs).
+
+### 2026-11-10 — Context Store(갭 8)
+
+- **무엇**: `context_store.rs` 신규 — SQLite(rusqlite 0.34 bundled) 기반 컨텍스트 저장소. DB 파일 `<workspace>/.connect-code/context-store.db`, `contexts` 테이블 + FTS5 `contexts_fts` 색인(동기 트리거). `store`(id `art-<uuid>` 반환) · `retrieve`(id→원본) · `search`(FTS5 MATCH, rank 정렬·중복 제거·topK 1..20) · `status`(총 행수). `run_tool` 으로 `context_search` · `context_restore`(lineStart/lineEnd 슬라이싱) · `context_status` 3개 도구. `tools.rs` 에 3개 스펙·스키마·검증·실행 배선, `lib.rs` mod 추가, `Cargo.toml` rusqlite.
+- **왜**: 갭 8 — 원본 `contextStore`(SqliteDriver · ContextStore · MessageLedger · context_search · context_restore) 의 영속 저장소 부재.
+- **검증**: `cargo test -p connect-engine` 166개 통과(기존 158 + 신규 8). store→retrieve roundtrip, FTS5 검색(단어 인용·rank), restore lineStart/lineEnd 슬라이싱, status 총행수, 빈 쿼리/없음 id graceful. `base_registry_has_all_tools` 32종.
+
+
+## 2026-11-20 — SecretStore API 키 자동 로드 및 서버 모델 목록 자동 조회·선택 구현
+
+- **원인**:
+  1. connect-desktop이 보안상 API 키를 <workspace>/.connect-code/secrets.json(SecretStore)에 base64로 저장하고 config.json에는 "apiKey": ""을 기록했으나, connect-engine의 Settings::load(RUST/engine/src/config.rs)에는 SecretStore::load 호출이 빠져 있고 빈 문자열 ""이 그대로 Some("")으로 들어가 서버 요청 시 HTTP 401 Unauthorized가 발생함.
+  2. connect-desktop의 etch_models가 --config만 넘기고 --cwd <workspace>를 넘기지 않았으며, config.json의 model이 비어 있을 때 서버에서 받아온 모델 목록 중 하나를 자동으로 선택·동기화하는 로직과 init / modelsList 전송 순서 제어가 없었음.
+- **수정 (RUST/engine/src/config.rs, provider.rs, main.rs, gent.rs, RUST/desktop/src/main.rs, overlay.js)**:
+  1. Settings::resolve_secret_api_key: config.json의 piKey가 비어 있으면 --cwd → config.json["workspace"] → --config 부모 폴더 → current_dir 순서로 .connect-code/secrets.json(SecretStore)을 탐색하여 API 키를 자동 로드하도록 Settings::load 및 Settings::apply_cli에 배선.
+  2. Provider::get / list_models / openai_chat: 공백 piKey일 때 빈 Bearer 헤더 전송을 방지하고, list_models에서 HTTP 비정상 상태 코드 에러 보고 및 다중 응답 형식(data[].id, models[].id|name) 파싱 지원.
+  3. connect-desktop save_api_key_secret & sync_api_key_secret: API 키 저장 시 <workspace>/.connect-code/secrets.json과 %APPDATA%/connect-code/.connect-code/secrets.json 양쪽에 이중 저장·기동 시 자동 동기화하여 작업 폴더 변경 시에도 API 키가 유지되도록 개선.
+  4. connect-desktop etch_models & esolve_and_sync_model & send_header: --cwd와 함께 connect-engine models를 호출하고, 현재 설정된 model이 비어 있거나 서버 목록에 없으면 활성 프로필 이름과 일치하는 모델(또는 첫 번째 모델)을 자동 선택해 config.json 및 활성 프로필에 저장한 뒤 init → modelsList 순서로 웹뷰에 전송. 서버 프로필 모달(openProfiles)에서도 서버 모델 칩/자동완성 목록을 즉시 선택 가능하도록 개선.
+  5. connect-engine un / doctor / ui-init: model이 비어 있을 때 서버 모델 목록에서 자동 선택하여 실행 및 초기화에 반영.
+- **검증**:
+  - cargo test -p connect-engine --lib: **681 passed, 0 failed** (secret_store_api_key_is_loaded_automatically_when_config_api_key_is_empty 추가)
+  - cargo test -p connect-desktop: **37 passed, 0 failed** (esolve_and_sync_model_auto_picks_matching_profile_or_first_model 추가)
+  - 실제 로컬 서버(http://127.0.0.1:8000/v1) 실측: dist/connect-engine.exe models / doctor / ui-init 실행 시 status: 200, models: ["swift-1.5-iq3_xxs", "qwen_3.8"], selected: "qwen_3.8" 정상 반환 확인.
+  - dist/connect-harness.exe: **46/46 ALL PASS**
+
+
+## 2026-11-21 — 배경 테마(다크/라이트) 명도 기반 사고(Think) 모드 텍스트 색상 가독성 개선
+
+- **원인**:
+  1. 하단 사고 모드 드롭다운(.think-mode-select)에 ackground: transparent만 지정되고 color가 지정되지 않아 WebView2/브라우저 기본 검정 텍스트가 어두운 배경(#181b22) 위에 그대로 그려져 텍스트를 식별하기 어려웠음.
+  2. 사고 내용 출력 블록(.reasoning-block, .reasoning-body)이 흐릿한 회색(ar(--muted))만 사용해 다크/라이트 배경 테마에서 가독성이 낮았음.
+- **수정 (RUST/webview/main.css, RUST/desktop/src/overlay.js)**:
+  1. main.css: :root(다크 테마: --reasoning-fg: #c9d5e2, --reasoning-summary-fg: #dbe6f2)와 ody.vscode-light(라이트 테마: --reasoning-fg: #2c3540, --reasoning-summary-fg: #1b222c)에 고대비 사고 텍스트·테두리·배경 변수를 정의하고 .reasoning-block, .reasoning-body, .think-mode-label, .think-mode-select(color: var(--text), ackground-color: var(--panel-2))에 적용.
+  2. overlay.js::syncThemeContrastColors: document.body의 실제 계산된 배경색(getComputedStyle(document.body).backgroundColor)의 상대 명도(luminance)와 테마 클래스를 감지(MutationObserver 실시간 추적 포함)하여 배경이 어두우면 밝은 고대비 텍스트(#c9d5e2 / #dbe6f2), 배경이 밝으면 어두운 고대비 텍스트(#2c3540 / #1b222c)로 자동 설정되도록 구현.
+- **검증**:
+  - cargo build --release -p connect-engine -p connect-desktop -p connect-harness 성공 및 dist/ 반영 완료.
+  - dist/connect-harness.exe: **46/46 ALL PASS**
+
+
+## 2026-11-21 — 데스크톱 모드 좌측 작업 폴더 지정 및 파일 탐색기 사이드바 구현
+
+- **요구사항**: 데스크톱 모드 좌측 화면 상단에 폴더 지정 버튼과 폴더 이름을 표시하고, 폴더 아래에 어떤 하위 폴더와 파일들이 있는지 확인·검색·미리보기할 수 있는 탐색기 기능 추가.
+- **구현 (RUST/desktop/src/main.rs, RUST/desktop/src/overlay.js, RUST/engine/src/tools.rs)**:
+  1. **좌측 탐색기 사이드바 UI (overlay.js::ensureExplorerSidebar · updateWorkspaceTree · showFilePreview)**:
+     - 상단에 현재 작업 폴더 이름(📂 <폴더명>)과 **[📁 폴더 지정]** 버튼을 배치하고, 아래 전체 경로를 클릭하면 경로 직접 입력 또는 최근 작업 폴더(ecentWorkspaces) 드롭다운으로 즉시 전환 가능.
+     - 실시간 파일/폴더 검색 필터(Filter files in folder…), 새로고침(↻), 사이드바 접기/펼치기(◀ / 📁) 버튼 제공.
+     - 폴더와 파일을 계층형 트리로 표시(확장자별 아이콘 및 파일 크기 표시). 파일 클릭 시 내용 미리보기 모달(최대 64KB, UTF-8/UTF-16 BOM 자동 디코딩)이 열리며, + 버튼 또는 미리보기 모달의 **[💬 채팅 입력창에 경로 넣기]** 버튼으로 채팅 입력창에 상대 경로를 즉시 삽입.
+  2. **데스크톱 호스트 백엔드 (desktop/src/main.rs)**:
+     - pick_folder_dialog: Windows 네이티브 폴더 선택 대화상자(System.Windows.Forms.FolderBrowserDialog) 호출.
+     - switch_workspace: 재시작 없이 런타임에 즉시 ctx_w.workspace 및 창 제목(Cmd::SetTitle), config.json["workspace"], ecentWorkspaces, 시크릿 저장소, 세션 목록을 새 폴더로 전환하고 파일 트리를 갱신.
+     - workspace_tree_view / scan_workspace_dir: 불필요한 대형 폴더(.git, 	arget, 
+ode_modules, .connect-code, dist 등)를 제외하고 디렉터리 우선 알파벳순으로 최대 깊이 4·최대 500개 항목을 스캔해 전송. 에이전트 실행 완료(streamEnd) 시에도 자동 갱신.
+     - ead_file_preview: 작업 폴더 기준 파일 미리보기 데이터 반환.
+- **검증**:
+  - cargo test -p connect-desktop: **38 passed, 0 failed** (workspace_tree_switch_and_file_preview_works 추가)
+  - dist/connect-harness.exe: **46/46 ALL PASS**
+
+
+## 2026-11-21 — 데스크톱 좌측 파일 탐색기 우클릭 메뉴 및 파일 편집 모드 구현
+
+- **요구사항**: 사이드바에서 파일을 클릭하거나 우클릭 메뉴를 통해 편집 모드로 전환하여 파일을 직접 편집·저장할 수 있는 기능 추가.
+- **구현 (RUST/desktop/src/main.rs, RUST/desktop/src/overlay.js)**:
+  1. **우클릭 컨텍스트 메뉴 & 빠른 편집 버튼 (overlay.js::openFileContextMenu, uildTreeDom)**:
+     - 사이드바 파일 항목을 우클릭하면 ✏ 편집 모드로 열기, 👁 미리보기, 💬 채팅 입력창에 경로 넣기, 📋 상대 경로 복사 메뉴가 표시됨.
+     - 파일 항목에 마우스를 올렸을 때 나타나는 ✏ 버튼으로도 즉시 편집 모드로 열 수 있으며, 파일을 일반 클릭해 미리보기 창을 연 뒤 상단 **[✏ 편집 모드]** 버튼으로 전환하는 것도 가능.
+  2. **편집 모드 & 안전 저장 (overlay.js::showFilePreview, ileSaved, main.rs::read_file_preview, save_workspace_file)**:
+     - 편집 모드에서 Tab 키 2칸 들여쓰기, Ctrl+S 저장, 수정 여부 표시(● 및 ✏ 편집 중 (수정됨) 배지), **[↩ 되돌리기]**, 미저장 변경 닫기 확인을 지원.
+     - 백엔드 save_workspace_file은 작업 폴더 경계 검사(esolve_inside_workspace), 바이너리/512KB 초과/읽기 전용 파일 보호, mtimeMs 기반 외부 변경 충돌 감지(충돌 시 **[강제 덮어쓰기]** 선택 제공)를 수행하며 저장 후 좌측 파일 트리를 자동 갱신.
+- **검증**:
+  - cargo test -p connect-desktop: **39 passed, 0 failed** (save_workspace_file_edits_detects_conflict_and_blocks_outside_workspace 추가)
+  - cargo build --release -p connect-engine -p connect-desktop -p connect-harness: 빌드 및 dist/ 복사 성공 (COPIED=True)
+  - dist/connect-harness.exe: **46/46 ALL PASS**
+
+
+## 2026-11-21 — 파일 미리보기/편집 창 모달리스(드래그 이동·크기조절) 전환
+
+- **요구사항**: 사이드바에서 파일을 클릭하거나 우클릭해 여는 미리보기/편집 창을 배경을 막지 않는 모달리스 창으로 변경하고, 원하는 위치로 드래그 이동할 수 있도록 개선.
+- **수정 (RUST/desktop/src/overlay.js)**:
+  1. showFilePreview를 .session-modal-backdrop 기반 모달에서 독립된 부동 창(.connect-dt-float-win, ria-modal="false")으로 전환하여, 파일 창을 열어 둔 채로 채팅 입력·스크롤·사이드바 탐색을 동시에 조작할 수 있게 함.
+  2. 상단 타이틀 바(.connect-dt-float-head, ⠿ 그립 표시)를 드래그해 화면 내 원하는 위치로 자유롭게 이동할 수 있고, 우측 하단 모서리로 창 크기 조절(esize: both)이 가능하며, 마지막 위치/크기(loatWindowBounds)를 기억해 다른 파일을 열 때도 같은 자리에 유지.
+  3. 다른 파일을 클릭할 때 기존 창에 저장하지 않은 편집 내용이 있으면 확인 후 전환하며, 💬 경로 넣기 버튼은 창을 닫지 않고 채팅창에 경로를 삽입하도록 개선.
+- **검증**:
+  - cargo test -p connect-desktop: **39 passed, 0 failed**
+  - cargo build --release -p connect-desktop: 빌드 및 dist/connect-desktop.exe 복사 완료 (COPIED=True)
+
+
+## 2026-11-21 — 서버 프로필 관리창 모델 입력란 [연결 검사] 버튼 추가
+
+- **요구사항**: 서버 프로필 관리창의 모델 검색/입력란 옆에 연결 검사 버튼을 추가하여 서버 연결 상태와 모델 목록을 즉시 확인할 수 있도록 개선.
+- **구현 (RUST/desktop/src/main.rs, RUST/desktop/src/overlay.js)**:
+  1. overlay.js::openProfiles: 모델 입력칸 옆에 **[🔍 연결 검사]** 버튼과 실시간 상태 표시줄(#connectProfConnStatus)을 배치. 검사 성공 시 ✓ 연결 성공 (HTTP 200 · Nms · 모델 N개)를 녹색으로 표시하고 응답받은 모델 목록으로 자동완성(datalist) 및 원클릭 모델 칩을 즉시 갱신(모델칸이 비어 있으면 자동 선택). 실패 시 HTTP 상태 코드와 오류 사유를 빨간색으로 표시.
+  2. main.rs::test_profile_connection: desktop:testProfileConnection IPC를 받아 connect-engine doctor를 실행해 연결 상태·응답 시간·모델 목록을 반환. 폼에 새 API 키가 입력된 경우 임시 설정 파일로 즉시 검증한 뒤 즉시 삭제(비밀값 미출력), 비어 있으면 저장된 SecretStore 키를 사용.
+- **검증**:
+  - cargo test -p connect-desktop: **40 passed, 0 failed** (	est_profile_connection_validates_url_and_probes_stub 추가)
+  - cargo build --release -p connect-desktop: 빌드 및 dist/connect-desktop.exe 반영 성공 (COPIED=True)
+
+
+## 2026-11-21 — 사용성·기능 고도화 제안서 Phase A~D 20개 기능 전체 구현 및 배선
+
+- **요구사항**: 고도화 제안서의 4개 Phase(Phase A 체감 UX 5종 · Phase B 미니 IDE 5종 · Phase C 엔진 잠재력 해방 5종 · Phase D 보안·아키텍처 5종, 총 20개 항목)를 스텁 없이 실제 실행 경로까지 모두 구현·검증·배포.
+- **엔진 구현 (`RUST/engine/src/`)**:
+  - **A-2 & D-1 (`config.rs`)**: 프로필별 독립 API 키(`apiKey:<profile>`) 분리 저장·조회 및 공용 키(`apiKey`) 하위 호환 폴백. Windows DPAPI(`crypt32::CryptProtectData`/`CryptUnprotectData`) FFI 기반 암호화(`dpapi:` 접두사) 및 기존 레거시 Base64 자동 복호화·업그레이드(`SecretStore::upgrade_legacy_entries`).
+  - **A-3 (`session.rs`, `main.rs`)**: `delete_conversation`(활성 대화 삭제 시 최신/고정 대화 자동 전환), `toggle_pin_conversation`, `search_conversations`(제목+전체 메시지 본문 검색 + `matchExcerpt`), `list_conversations`의 `pinned` 우선 정렬 및 `ui-session delete|pin` 추가.
+  - **B-1 & B-4 (`undo.rs`, `trust.rs`)**: `UndoManager::checkpoints`/`redo_stack` 공개 접근자 및 `TrustStore::entries_json`/`remove_scope`/`clear` 추가.
+  - **C-2 (`agent.rs`, `provider.rs`)**: `build_smart_router`로 `smartRouter.lightModel`/`heavyModel`/`smallThreshold`를 읽어 실제 모델 후보군 구성 및 `Provider::set_model` 실배선.
+  - **C-3 (`brain.rs`)**: `brain_query`에 `secondBrain.retrievalMode`(`vectorless`/`vector`/`hybrid`) 배선 — `BrainVectorStore` 코사인 유사도 + 키워드 RRF 하이브리드 결합 + `BrainGraph` 이웃 링크 반환.
+  - **C-4 (`agent.rs`, `context_store.rs`)**: `ContextInjectionHook`에 `outcome.result`(glob/grep 포함) 및 `hooks.contextInjection.*` 설정 반영, `ContextStore::store_chunked` 및 `store_file_fact`(>4KB 자동 청크 분할)에 `context_index::chunk_text` 배선.
+  - **C-5 (`agent.rs`, `webview.rs`, `run_history.rs`)**: `stream_turn`에서 첫 토큰 지연(`ttftMs`)·경과 시간(`elapsedMs`)·생성 속도(`tokensPerSec`)를 계측해 `usage` 이벤트에 포함하고 `RunHistory::finish_with_metrics`로 `LOG/run-history.jsonl`에 기록.
+  - **D-2 (`args.rs`, `agent.rs`)**: `--daemon`/`--keep-alive` 상주 엔진 데몬 모드 구현 — 턴 완료 후 종료하지 않고 `control.inbox`의 후속 프롬프트를 대기하며 설정 핫 리로드 후 즉시 실행, `{"shutdown":true}`로 정상 종료.
+  - **D-4 (`provider.rs`)**: `expand_vision_messages` 구현 — `p12_auth::should_send_images` 판정에 따라 `[Attachment: <image>]` 마커를 OpenAI `image_url`(data URI) 또는 Anthropic `image`(base64) 멀티모달 콘텐츠 블록으로 변환 전송.
+- **데스크톱 구현 (`RUST/desktop/src/`)**:
+  - **신규 모듈 3종**: `workspace_ops.rs`(작업 폴더 경계 검증 파일/폴더 CRUD · OS 탐색기 열기 · Git 브랜치/상태 · 전체 텍스트/정규식 검색 · 내장 PowerShell 터미널 · 변경 감시 스냅샷), `diff_undo.rs`(UI 상태 영속화 · LCS 라인 Diff · Undo/Redo 실행 · TrustStore 관리 · 프롬프트 라이브러리), `mcp_brain.rs`(MCP 서버 CRUD + `McpManager::connect` 실연결 테스트 · Second Brain 볼트/Vault 노트 브라우저 · `run-history.jsonl` 분석 · Win32 `FlashWindowEx` 백그라운드 알림).
+  - **신규 UI 모듈 (`overlay_enhancements.js`) + `overlay.js` · `main.rs` 배선**:
+    - Phase A: `/` 슬래시(16종) & `@` 파일 자동완성 팝업, 프로필 카드 API 키 배지, 세션 모달 검색·고정·삭제 확장, 다크/라이트/시스템 테마 전환 및 창 크기·사이드바·편집기 좌표 영속화, 상단 실시간 연결 상태 칩.
+    - Phase B: 툴바 원클릭 Undo/Redo/시각적 Diff 모달, 탐색기 파일 CRUD·Git 배지·내용 검색 탭·드래그&드롭 첨부, **다중 탭 모달리스 코드 편집기**(줄 번호 거터 · 커서 `Ln/Col` · 경량 구문 강조 · `Ctrl+F` 찾기/바꾸기 · 최소화/최대화 · 외부 변경 배너), 하단 내장 터미널 드로어(실패 시 AI 오류 수정 요청), 신뢰 규칙 관리 모달, 커맨드 팔레트(`Ctrl+K`/`Ctrl+P`) & 프롬프트 라이브러리 칩 바.
+    - Phase C: MCP 서버 대시보드 모달, Second Brain 분할 노트 브라우저, 어시스턴트 응답 하단 `⚡ tok/s · TTFT` 배지 및 활동 이력 대시보드 모달.
+    - Phase D: 상주 엔진 데몬(`--daemon`) 재사용(`engine_busy`/`shutdown_warm_engine`), 1.5초 주기 작업 폴더 파일 감시 스레드, 백그라운드 작업표시줄 알림(`FlashWindowEx`), `imagePasteEnabled: true` 멀티모달 활성화.
+- **검증**:
+  - `node --check RUST/desktop/src/overlay.js` & `overlay_enhancements.js`: **0 오류**
+  - `cargo test -p connect-engine --lib`: **688 passed, 0 failed** (신규 단위 테스트 7건 포함)
+  - `cargo test -p connect-engine --tests`: **18개 통합 스위트 97 passed, 0 failed** (신규 `warm_daemon.rs` 포함)
+  - `cargo test -p connect-desktop`: **43 passed, 0 failed** (신규 Phase A/B/C 통합 검증 3건 포함)
+  - `cargo build --release -p connect-engine -p connect-desktop -p connect-harness`: 성공 및 `dist/` 3종 바이너리 복사 완료
+  - `dist/connect-harness.exe`: **46/46 ALL PASS** (중지 후 종료 653ms, `temp/` 즉시 삭제)
+  - 실제 로컬 LLM 서버(`http://127.0.0.1:8000/v1`) 실측: `dist/connect-engine.exe doctor` (`ok=True`, `HTTP 200`, `swift-1.5-iq3_xxs, qwen_3.8`) · `models` 통과

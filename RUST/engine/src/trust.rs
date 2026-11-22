@@ -1,0 +1,216 @@
+//! 신뢰 저장소 — 원본 `src/engine/permissions` 의 핵심.
+//!
+//! 권한 승인 이력을 파일에 저장해, 같은 범위(scope)의 non-critical 도구를
+//! 다시 묻지 않는다. `isTrusted(scope, workspaceRoot)` 로 조회한다.
+
+use serde_json::{json, Value};
+use std::path::Path;
+
+/// 신뢰 저장소 — 워크스페이스별 승인 이력.
+pub struct TrustStore {
+    entries: Vec<TrustEntry>,
+    workspace_root: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+struct TrustEntry {
+    scope: String,
+    #[serde(rename = "trustedAt")]
+    trusted_at: String,
+}
+
+impl TrustStore {
+    /// `.connect-code/trust.json` 을 읽는다(없으면 빈 저장소).
+    pub fn load(workspace: &Path) -> Self {
+        let path = crate::storage::path(workspace, "trust.json");
+        let entries: Vec<TrustEntry> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        TrustStore {
+            entries,
+            workspace_root: workspace.to_string_lossy().into_owned(),
+        }
+    }
+
+    pub fn new(workspace_root: impl Into<String>) -> Self {
+        TrustStore {
+            entries: Vec::new(),
+            workspace_root: workspace_root.into(),
+        }
+    }
+
+    /// `scope` 이 신뢰 목록에 있는지 — 원본 `TrustStore.matches` 규칙.
+    ///
+    /// 원본은 규칙에 경로가 없으면 **"이 작업공간에서 이 도구"** 로 본다
+    /// (`if (!rule.pathPrefix) return true`). 완전 일치만 보면 Allow Always 로
+    /// `tool:write_file` 을 기억해도 다른 경로에서 계속 물게 된다 — 원본 주석이
+    /// "되는 것처럼 보이는 죽은 버튼" 이라 부른 그 결함이다.
+    ///
+    /// 폭발 반경은 원본과 같은 세 겹으로 남는다:
+    ///   - critical 은 호출마다 다시 판정되어 신뢰 지름길을 타지 않는다(`agent.rs`).
+    ///   - 규칙이 경로를 특정했는데 이번 호출의 대상을 모르면 허용하지 않는다(아래 `false`).
+    ///   - 워크스페이스는 저장 시점엔 단일 루트만 쓰이므로 작업공간 밖으로 새지 않는다.
+    pub fn is_trusted(&self, scope: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| scope_matches(&e.scope, scope))
+    }
+
+    /// `scope` 을 신뢰로 기록한다(중복 방지).
+    pub fn trust(&mut self, scope: &str) {
+        if !self.is_trusted(scope) {
+            self.entries.push(TrustEntry {
+                scope: scope.to_string(),
+                trusted_at: now(),
+            });
+        }
+    }
+
+    /// `.connect-code/trust.json` 에 저장한다.
+    pub fn save(&self, workspace: &Path) -> std::io::Result<()> {
+        let dir = crate::storage::root(workspace);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("trust.json");
+        let raw = serde_json::to_string_pretty(&self.entries)?;
+        std::fs::write(&path, raw)
+    }
+
+    /// 워크스페이스 루트.
+    pub fn workspace_root(&self) -> &str {
+        &self.workspace_root
+    }
+
+    /// 전체 신뢰 범위 목록.
+    pub fn scopes(&self) -> Vec<String> {
+        self.entries.iter().map(|e| e.scope.clone()).collect()
+    }
+
+    /// 상세 목록(scope + trustedAt) — 데스크톱 신뢰 규칙 관리 UI 용.
+    pub fn entries_json(&self) -> Vec<Value> {
+        self.entries
+            .iter()
+            .map(|e| json!({ "scope": e.scope, "trustedAt": e.trusted_at }))
+            .collect()
+    }
+
+    /// 특정 신뢰 범위 규칙 제거.
+    pub fn remove_scope(&mut self, scope: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.scope != scope);
+        self.entries.len() < before
+    }
+
+    /// 모든 신뢰 규칙 초기화.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn now() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_default()
+}
+
+/// 도구 scope — `tool:<이름>` 또는 `tool:<이름>:<경로>`.
+pub fn tool_scope(name: &str, path: Option<&str>) -> String {
+    match path {
+        Some(p) if !p.is_empty() => format!("tool:{name}:{}", normalize_path(p)),
+        _ => format!("tool:{name}"),
+    }
+}
+
+fn normalize_path(p: &str) -> String {
+    p.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+/// 규칙 하나와 이번 호출 scope 의 매칭 (원본 `matches`).
+fn scope_matches(rule: &str, scope: &str) -> bool {
+    if rule == scope {
+        return true;
+    }
+    let (r_tool, r_path) = split_scope(rule);
+    let (s_tool, s_path) = split_scope(scope);
+    if r_tool != s_tool {
+        return false;
+    }
+    match (r_path, s_path) {
+        // 경로 없는 규칙 = "이 작업공간에서 이 도구".
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(r), Some(s)) => s == r || s.starts_with(&format!("{r}/")),
+    }
+}
+
+/// `tool:<이름>[:<경로>]` → (이름, 경로).
+fn split_scope(scope: &str) -> (String, Option<String>) {
+    let rest = scope.strip_prefix("tool:").unwrap_or(scope);
+    match rest.split_once(':') {
+        Some((name, path)) if !path.is_empty() => (name.to_string(), Some(normalize_path(path))),
+        _ => (rest.to_string(), None),
+    }
+}
+
+/// JSON 직렬화 — 테스트/디버깅.
+pub fn to_json(store: &TrustStore) -> Value {
+    json!({ "workspaceRoot": store.workspace_root, "scopes": store.scopes() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_and_check() {
+        let mut s = TrustStore::new("/tmp/ws");
+        assert!(!s.is_trusted("tool:bash"));
+        s.trust("tool:bash");
+        assert!(s.is_trusted("tool:bash"));
+        // 중복 방지.
+        s.trust("tool:bash");
+        assert_eq!(s.scopes().len(), 1);
+    }
+
+    #[test]
+    fn tool_scope_shape() {
+        assert_eq!(tool_scope("bash", None), "tool:bash");
+        assert_eq!(tool_scope("write_file", Some("a.txt")), "tool:write_file:a.txt");
+        assert_eq!(tool_scope("write_file", Some("src\\a.txt")), "tool:write_file:src/a.txt");
+    }
+
+    #[test]
+    fn pathless_rule_covers_every_path_of_that_tool() {
+        let mut s = TrustStore::new("/tmp/ws");
+        s.trust("tool:write_file");
+        // 원본 규칙: 경로 없는 규칙은 "이 작업공간에서 이 도구".
+        assert!(s.is_trusted("tool:write_file:src/a.rs"));
+        assert!(s.is_trusted("tool:write_file"));
+        // 다른 도구는 허용하지 않는다.
+        assert!(!s.is_trusted("tool:bash"));
+    }
+
+    #[test]
+    fn path_rule_matches_prefix_and_refuses_unknown_target() {
+        let mut s = TrustStore::new("/tmp/ws");
+        s.trust("tool:write_file:src");
+        assert!(s.is_trusted("tool:write_file:src/a.rs"));
+        assert!(s.is_trusted("tool:write_file:src"));
+        assert!(!s.is_trusted("tool:write_file:docs/a.md"));
+        // 규칙이 경로를 특정했는데 이번 호출은 대상을 모르면 허용하지 않는다.
+        assert!(!s.is_trusted("tool:write_file"));
+    }
+
+    #[test]
+    fn save_and_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("connect-trust-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut s = TrustStore::new(dir.to_string_lossy().as_ref());
+        s.trust("tool:bash");
+        s.save(&dir).unwrap();
+        let s2 = TrustStore::load(&dir);
+        assert!(s2.is_trusted("tool:bash"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

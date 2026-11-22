@@ -1,0 +1,667 @@
+//! 플러그인 — 원본 `src/engine/plugins` 의 `ManifestParser` + Loader/Sandbox/Tools.
+//!
+//! 플러그인 매니페스트(`plugin.json`)를 파싱·검증하고, 어댑터(stdio)로 실행한다:
+//! - `PluginManifest` — `id`·`name`·`version` 필수, `tools`(스펙 배열), `adapter`(stdio).
+//! - `find_plugin_manifest` — `plugin.json` 우선, 없으면 `.codex-plugin/plugin.json`.
+//! - `PluginLoader::load` — 경로별 로드, 도구 이름 충돌은 전역 Set 기준 (먼저 로드된 것 선점).
+//! - `PluginSandbox` — 어댑터 없으면 `adapter_disabled`, 있으면 자식 프로세스 stdin/stdout.
+//! - `create_plugin_tools` — 플러그인 도구를 런타임 도구로 변환 (어댑터 플러그인은 최소 execute).
+//!
+//! p6(G-05) 구현. 원본 대비 축소: 어댑터 timeout 은 30초 고정 (Rust 엔진은 sync 디스패치라
+//! per-call timeout 을 스레드 없이 걸 수 없다 — `shortcut: timeoutMs 는 파싱만, 실제 강제 안 함`).
+
+use serde_json::Value;
+
+/// 어댑터 설정 — 원본 `PluginAdapterConfig`. 현재 stdio 만 지원.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PluginAdapterConfig {
+    /// "stdio" (원본도 이 값만 허용).
+    pub r#type: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// 플러그인 도구 스펙 — 원본 `ToolSpec` (manifest 가 선언하는 형태).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PluginToolSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub permission: String,
+}
+
+/// 플러그인 매니페스트 — 원본 `PluginManifest`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PluginManifest {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    /// 도구 정의 — 원본은 스펙 배열 (이름 목록 아님).
+    #[serde(default)]
+    pub tools: Vec<PluginToolSpec>,
+    /// 실행 어댑터 — 없으면 도구는 `adapter_disabled` 만 반환.
+    #[serde(default)]
+    pub adapter: Option<PluginAdapterConfig>,
+    /// 지정된 instruction-only 포맷 — upstream hooks 를 shell 로 돌리지 않는다.
+    #[serde(default)]
+    pub instruction_addon: Option<String>,
+    #[serde(default)]
+    pub root_directory: Option<String>,
+    /// 진입점(스크립트 경로) — 원본 필드이므로 파싱은 된다 (파이어 바깥 키는 버려짐).
+    #[serde(default)]
+    pub entry: String,
+}
+
+impl Default for PluginManifest {
+    fn default() -> Self {
+        PluginManifest {
+            id: String::new(),
+            name: String::new(),
+            version: String::new(),
+            description: String::new(),
+            tools: Vec::new(),
+            adapter: None,
+            instruction_addon: None,
+            root_directory: None,
+            entry: String::new(),
+        }
+    }
+}
+
+/// 매니페스트 파싱 — 원본 `parsePluginManifest`.
+///
+/// - `id`/`name`/`version` 필수 문자열.
+/// - `tools` 가 있으면 배열이어야 하고 각 tool 은 validate_tool 통과.
+/// - `adapter` 가 있으면 validate_adapter 통과 (stdio + command 필수).
+/// - `instructionAddon`/`rootDirectory` 는 예약 메타데이터 — 일반 플러그인에서 있으면 에러,
+///   다만 name=ponytail & id 없는 형태는 instruction-only 로 허용 (tools/adapter 면 에러).
+pub fn parse_manifest(raw: &str) -> Result<PluginManifest, String> {
+    let value: Value = serde_json::from_str(raw).map_err(|e| format!("JSON 파싱 실패: {e}"))?;
+    parse_manifest_value(&value)
+}
+
+/// 파싱된 값에서 매니페스트 생성 — 원본 `parsePluginManifest(value)`.
+pub fn parse_manifest_value(value: &Value) -> Result<PluginManifest, String> {
+    let obj = value.as_object().ok_or("manifest must be an object")?;
+    let get = |k: &str| obj.get(k);
+    // Ponytail instruction-only 경로.
+    if get("name").and_then(|v| v.as_str()) == Some("ponytail") && get("id").is_none() {
+        if get("tools").is_some() || get("adapter").is_some() {
+            return Err("Ponytail compatibility accepts instructions only".to_string());
+        }
+        return Ok(PluginManifest {
+            id: "ponytail".to_string(),
+            name: "ponytail".to_string(),
+            version: get("version").and_then(|v| v.as_str()).unwrap_or("unversioned").to_string(),
+            instruction_addon: Some("ponytail".to_string()),
+            ..Default::default()
+        });
+    }
+    if get("instructionAddon").is_some() || get("rootDirectory").is_some() {
+        return Err("reserved instruction add-on metadata".to_string());
+    }
+    for key in ["id", "name", "version"] {
+        let v = get(key).and_then(|v| v.as_str()).unwrap_or("");
+        if v.is_empty() {
+            return Err(format!("manifest missing {key}"));
+        }
+    }
+    let mut manifest: PluginManifest =
+        serde_json::from_value(value.clone()).map_err(|e| format!("manifest 형식 오류: {e}"))?;
+    if let Some(tools) = get("tools") {
+        if !tools.is_array() {
+            return Err("tools must be an array".to_string());
+        }
+    }
+    if let Some(adapter) = get("adapter") {
+        validate_adapter(adapter)?;
+    }
+    for tool in &mut manifest.tools {
+        validate_tool(tool)?;
+    }
+    Ok(manifest)
+}
+
+/// 어댑터 검증 — 원본 `validateAdapter`.
+fn validate_adapter(value: &Value) -> Result<(), String> {
+    let obj = value.as_object().ok_or("adapter must be an object")?;
+    if obj.get("type").and_then(|v| v.as_str()) != Some("stdio") {
+        return Err("adapter.type must be \"stdio\"".to_string());
+    }
+    if obj.get("command").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+        return Err("adapter.command is required".to_string());
+    }
+    if let Some(args) = obj.get("args") {
+        if !args.is_array() || args.as_array().unwrap().iter().any(|a| !a.is_string()) {
+            return Err("adapter.args must be a string array".to_string());
+        }
+    }
+    if let Some(t) = obj.get("timeoutMs") {
+        let t = t.as_f64().unwrap_or(f64::NAN);
+        if !(t.is_finite() && t > 0.0) {
+            return Err("adapter.timeoutMs must be a positive number".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// 도구 검증 — 원본 `validateTool`. 이름은 snake_case, description 문자열,
+/// permission 은 알려진 값 (`ADAPTER_MIN_PERMISSION` 과 같은 표).
+fn validate_tool(tool: &PluginToolSpec) -> Result<(), String> {
+    if !is_snake_case(&tool.name) {
+        return Err("plugin tool name must be snake_case".to_string());
+    }
+    if !KNOWN_PERMISSIONS.contains(&tool.permission.as_str()) {
+        return Err(format!("plugin tool {} has invalid permission", tool.name));
+    }
+    Ok(())
+}
+
+/// 원본 `^[a-z][a-z0-9_]*$`.
+fn is_snake_case(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// 원본 `isPermission` 표.
+pub const KNOWN_PERMISSIONS: [&str; 8] = [
+    "read",
+    "write",
+    "execute",
+    "network",
+    "interactive",
+    "internal",
+    "write-light",
+    "execute-light",
+];
+
+/// 어댑터 설정된 플러그인 도구의 최소 권한 — 원본 `ADAPTER_MIN_PERMISSION`.
+/// 외부 프로세스를 실행하는 도구가 낮은 권한으로 위장하는 것을 막는다.
+pub const ADAPTER_MIN_PERMISSION: &str = "execute";
+
+/// 매니페스트 파일 찾기 — 원본 `findPluginManifest`. `plugin.json` 우선.
+pub fn find_plugin_manifest(plugin_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let direct = plugin_path.join("plugin.json");
+    if direct.exists() {
+        return Some(direct);
+    }
+    let codex = plugin_path.join(".codex-plugin").join("plugin.json");
+    if codex.exists() {
+        return Some(codex);
+    }
+    None
+}
+
+/// 매니페스트 파일 로드 — 원본 `parsePluginManifestFile` (instruction-only 는 rootDirectory 채움).
+pub fn parse_plugin_manifest_file(manifest_path: &std::path::Path) -> Result<PluginManifest, String> {
+    let raw = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("plugin manifest not found: {e}"))?;
+    let mut manifest = parse_manifest(&raw)?;
+    if manifest.instruction_addon.is_some() {
+        let root = if manifest_path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy() == ".codex-plugin").unwrap_or(false) {
+            manifest_path.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf())
+        } else {
+            manifest_path.parent().map(|p| p.to_path_buf())
+        };
+        manifest.root_directory = root.map(|p| p.to_string_lossy().to_string());
+    }
+    Ok(manifest)
+}
+
+/// 플러그인 로더 — 원본 `PluginLoader`. 경로를 순회하며 각각의 manifest 를 찾고
+/// 도구 이름 충돌을 감지한다. 한 플러그인의 실패가 다른 플러그인 로드를 막지 않는다
+/// (개별 격리), 충돌은 로드 순서대로 누적되는 전역 Set 기준 — 먼저 로드된 플러그인이 선점한다.
+#[derive(Debug, Clone, Default)]
+pub struct PluginLoader {
+    tool_names: std::collections::HashSet<String>,
+}
+
+/// 로드 결과 — 원본 `PluginLoadResult`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PluginLoadResult {
+    pub loaded: Vec<PluginManifest>,
+    pub diagnostics: Vec<String>,
+}
+
+impl PluginLoader {
+    pub fn new() -> Self {
+        PluginLoader::default()
+    }
+
+    /// `paths` 는 플러그인 디렉터리 목록 (원본 `load(paths)`).
+    pub fn load(&mut self, paths: &[std::path::PathBuf]) -> PluginLoadResult {
+        let mut loaded = Vec::new();
+        let mut diagnostics = Vec::new();
+        for path in paths {
+            // 개별 격리 — 한 플러그인의 실패가 나머지를 막지 않는다.
+            let result = (|| -> Result<PluginManifest, String> {
+                let manifest_path = find_plugin_manifest(path).ok_or("plugin manifest not found")?;
+                parse_plugin_manifest_file(&manifest_path)
+            })();
+            match result {
+                Ok(m) => {
+                    let mut collision: Option<String> = None;
+                    for tool in &m.tools {
+                        if !self.tool_names.insert(tool.name.clone()) {
+                            collision = Some(format!("Tool collision: {}", tool.name));
+                            break;
+                        }
+                    }
+                    match collision {
+                        Some(c) => diagnostics.push(format!("{}: {c}", path.display())),
+                        None => loaded.push(m),
+                    }
+                }
+                Err(e) => diagnostics.push(format!("{}: {e}", path.display())),
+            }
+        }
+        PluginLoadResult { loaded, diagnostics }
+    }
+}
+
+/// 플러그인 샌드박스 — 원본 `PluginSandbox`. 어댑터 없으면 아무것도 실행하지 않고
+/// `adapter_disabled` 상태만 반환; 있으면 자식 프로세스에 요청 JSON 을 stdin 으로 쓰고
+/// stdout JSON 응답을 받는다 (execFile — shell:false, 기본 30초/4MB).
+pub struct PluginSandbox {
+    pub plugin: PluginManifest,
+}
+
+/// 샌드박스 결과 — 원본 `PluginSandboxResult`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PluginSandboxResult {
+    pub plugin_id: String,
+    pub tool: String,
+    pub input: Value,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+const DEFAULT_ADAPTER_TIMEOUT_MS: u64 = 30_000;
+const ADAPTER_MAX_BUFFER: usize = 4 * 1024 * 1024;
+
+impl PluginSandbox {
+    pub fn new(plugin: &PluginManifest) -> Self {
+        PluginSandbox { plugin: plugin.clone() }
+    }
+
+    /// 원본 `execute` — manifest 에 없는 tool 이면 throw; 어댑터 없으면 adapter_disabled.
+    pub fn execute(&mut self, tool: &str, input: &Value) -> Result<PluginSandboxResult, String> {
+        if !self.plugin.tools.iter().any(|spec| spec.name == tool) {
+            return Err(format!("Plugin tool not found: {tool}"));
+        }
+        let adapter = match &self.plugin.adapter {
+            Some(a) => a,
+            None => {
+                // 어댑터 없는 플러그인은 도구 카탈로그만 노출하고 아무것도 실행하지 않는다.
+                return Ok(PluginSandboxResult {
+                    plugin_id: self.plugin.id.clone(),
+                    tool: tool.to_string(),
+                    input: input.clone(),
+                    message: "Plugin sandbox accepted the call; executable adapters are disabled by default.".to_string(),
+                    output: None,
+                    status: Some("adapter_disabled".to_string()),
+                });
+            }
+        };
+        let output = run_stdio_adapter(adapter, input, &self.plugin.id, tool)?;
+        Ok(PluginSandboxResult {
+            plugin_id: self.plugin.id.clone(),
+            tool: tool.to_string(),
+            input: input.clone(),
+            message: "Plugin adapter completed.".to_string(),
+            output: Some(output),
+            status: None,
+        })
+    }
+}
+
+/// 원본 `runStdioAdapter` — 요청 `{plugin, tool, input}` 을 stdin 에 JSON 으로 쓰고
+/// 종료를 기다린다. stdout 가 JSON(StdioResponse) 이 아니면 non-JSON 에러,
+/// `{ok:false}` 또는 error 문자열이면 그 메시지로 실패, 그 외에는 `parsed.result`.
+/// stdin 실패 시 SIGTERM. (Rust: execFile 동등 — std::process + 파이프, timeout 은 파싱만 강제 안 함)
+fn run_stdio_adapter(adapter: &PluginAdapterConfig, input: &Value, plugin_id: &str, tool: &str) -> Result<Value, String> {
+    use std::io::Write;
+    let _ = DEFAULT_ADAPTER_TIMEOUT_MS; // shortcut: 파싱만, 자식 대기 상한은 미적용 (위 문서 주석)
+    let mut child = std::process::Command::new(&adapter.command)
+        .args(&adapter.args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Plugin adapter failed: {e}"))?;
+    let request = serde_json::json!({ "plugin": plugin_id, "tool": tool, "input": input });
+    {
+        // 원본은 stdin 에 쓰고 end() 로 닫는다 — 어댑터가 stdin 을 읽으면 EOF 를 기다리므로
+        // 쓰기 후 반드시 닫아야 한다 (여기서 drop ).
+        let mut stdin = child.stdin.take().ok_or("Plugin adapter has no stdin")?;
+        let line = format!("{}\n", request);
+        if let Err(e) = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()) {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Plugin adapter failed: {e}"));
+        }
+        drop(stdin);
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Plugin adapter failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout.len() > ADAPTER_MAX_BUFFER {
+        return Err("Plugin adapter output exceeded max buffer".to_string());
+    }
+    let parsed: Value = serde_json::from_str(&stdout)
+        .map_err(|e| format!("Plugin adapter returned non-JSON output: {e}"))?;
+    if parsed.get("ok").and_then(|v| v.as_bool()) == Some(false) || parsed.get("error").is_some() {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Plugin adapter reported failure");
+        return Err(format!("Plugin adapter failed: {err}"));
+    }
+    Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// 플러그인 도구 → 런타임 도구 변환 — 원본 `createPluginTools`. 어댑터 설정 플러그인의
+/// 도구는 manifest 가 낮은 권한을 선언해도 최소 `execute` 로 강제 격상된다.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PluginTool {
+    pub plugin: PluginSummary,
+    pub spec: PluginToolSpec,
+    /// 실행 라우팅용 — 샌드박스는 매니페스트 전체(adapter) 를 봐야 한다.
+    #[serde(skip)]
+    pub manifest: PluginManifest,
+}
+
+/// 원본 `pluginSummary` — `{id, name, version}` 만.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PluginSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+}
+
+pub fn create_plugin_tools(result: &PluginLoadResult) -> Vec<PluginTool> {
+    let mut out = Vec::new();
+    for plugin in &result.loaded {
+        for tool in &plugin.tools {
+            let mut spec = tool.clone();
+            if plugin.adapter.is_some() && !is_min_or_above(&spec.permission) {
+                spec.permission = ADAPTER_MIN_PERMISSION.to_string();
+            }
+            out.push(PluginTool {
+                plugin: PluginSummary {
+                    id: plugin.id.clone(),
+                    name: plugin.name.clone(),
+                    version: plugin.version.clone(),
+                },
+                spec,
+                manifest: plugin.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// `execute` 이상인지 — 권한 격상 비교 (원본 표 순서: read < write-light < write < execute-light < execute < …).
+fn is_min_or_above(permission: &str) -> bool {
+    const ORDER: [&str; 8] = [
+        "read",
+        "write-light",
+        "write",
+        "execute-light",
+        "execute",
+        "network",
+        "interactive",
+        "internal",
+    ];
+    ORDER.iter().position(|p| *p == permission).map(|i| i >= 4).unwrap_or(true)
+}
+
+/// 플러그인 도구 실행 — 원본 `createPluginTools` 의 execute: 샌드박스를 호출하고
+/// 결과를 `{plugin, tool, input, output, message}` 로 포장. 예외는 잡아서 ok:false.
+pub fn execute_plugin_tool(plugin: &PluginManifest, tool: &str, input: &Value) -> (bool, Value) {
+    let summary = PluginSummary {
+        id: plugin.id.clone(),
+        name: plugin.name.clone(),
+        version: plugin.version.clone(),
+    };
+    match PluginSandbox::new(plugin).execute(tool, input) {
+        Ok(r) => {
+            let ok = r.status.as_deref() != Some("adapter_disabled");
+            (
+                ok,
+                serde_json::json!({
+                    "plugin": summary,
+                    "tool": r.tool,
+                    "input": r.input,
+                    "output": r.output,
+                    "message": r.message,
+                }),
+            )
+        }
+        Err(e) => (false, serde_json::json!({ "plugin": summary, "tool": tool, "error": e })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_manifest() {
+        let raw = r#"{
+            "id": "my-plugin",
+            "name": "my-plugin",
+            "version": "1.2.0",
+            "description": "does things",
+            "tools": [{ "name": "alpha_tool", "description": "d", "permission": "read" }],
+            "adapter": { "type": "stdio", "command": "node", "args": ["server.js"] }
+        }"#;
+        let m = parse_manifest(raw).unwrap();
+        assert_eq!(m.name, "my-plugin");
+        assert_eq!(m.version, "1.2.0");
+        assert_eq!(m.tools.len(), 1);
+        assert_eq!(m.tools[0].name, "alpha_tool");
+        assert!(m.adapter.is_some());
+    }
+
+    #[test]
+    fn rejects_missing_fields_and_bad_json() {
+        // id/name/version 은 필수 (원본 규칙).
+        assert!(parse_manifest(r#"{ "id": "x", "name": "x" }"#).is_err());
+        assert!(parse_manifest(r#"{ "id": "x", "version": "1.0" }"#).is_err());
+        assert!(parse_manifest(r#"{ "name": "x", "version": "1.0" }"#).is_err());
+        assert!(parse_manifest("not json").is_err());
+        // 도구 이름은 snake_case.
+        assert!(parse_manifest(
+            r#"{ "id":"x","name":"x","version":"1","tools":[{"name":"Bad-Name","description":"d","permission":"read"}] }"#
+        )
+        .is_err());
+        // 알 수 없는 permission.
+        assert!(parse_manifest(
+            r#"{ "id":"x","name":"x","version":"1","tools":[{"name":"ok_name","description":"d","permission":"bogus"}] }"#
+        )
+        .is_err());
+        // 어댑터는 stdio + command 필수.
+        assert!(parse_manifest(
+            r#"{ "id":"x","name":"x","version":"1","adapter":{"type":"http","command":"c"} }"#
+        )
+        .is_err());
+        assert!(parse_manifest(
+            r#"{ "id":"x","name":"x","version":"1","adapter":{"type":"stdio"} }"#
+        )
+        .is_err());
+        // 예약 메타데이터 — 일반 플러그인에서 있으면 에러.
+        assert!(parse_manifest(r#"{ "id":"x","name":"x","version":"1","rootDirectory":"/a" }"#).is_err());
+    }
+
+    /// Ponytail instruction-only 경로 — name=ponytail & id 없으면 instructionAddon 으로 허용.
+    #[test]
+    fn ponytail_instruction_only() {
+        let m = parse_manifest(r#"{ "name": "ponytail" }"#).unwrap();
+        assert_eq!(m.instruction_addon.as_deref(), Some("ponytail"));
+        assert_eq!(m.version, "unversioned");
+        // tools/adapter 가 있으면 에러 (instructions only).
+        assert!(parse_manifest(r#"{ "name": "ponytail", "tools": [] }"#).is_err());
+    }
+
+    /// 로더 — 원본 규칙: 개별 격리, 충돌은 전역 Set 기준 (먼저 로드된 플러그인 선점).
+    #[test]
+    fn loader_isolates_failures_and_detects_collision() {
+        let root = std::env::temp_dir().join(format!("connect-p6-{}", uuid::Uuid::new_v4()));
+        let mk = |dir: &str, files: &[(&str, &str)]| {
+            let d = root.join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            for (name, content) in files {
+                let p = d.join(name);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, content).unwrap();
+            }
+            d
+        };
+        mk(
+            "p1",
+            &[(
+                "plugin.json",
+                r#"{ "id":"p1","name":"p1","version":"1.0.0","tools":[{"name":"tool_a","description":"d","permission":"read"}] }"#,
+            )],
+        );
+        mk(
+            "p2",
+            &[(
+                "plugin.json",
+                r#"{ "id":"p2","name":"p2","version":"1.0.0","tools":[{"name":"tool_a","description":"d","permission":"read"}] }"#,
+            )],
+        );
+        mk("p3", &[]); // manifest 없음 — 파이어만 진단에 남는다.
+        mk(
+            "p4",
+            &[
+                (
+                    ".codex-plugin/plugin.json",
+                    r#"{ "id":"p4","name":"p4","version":"1.0.0","tools":[{"name":"tool_b","description":"d","permission":"read"}] }"#,
+                ),
+                ("README.md", "x"),
+            ],
+        );
+        let paths: Vec<std::path::PathBuf> =
+            vec!["p1", "p2", "p3", "p4"].iter().map(|d| root.join(d)).collect();
+        let r = PluginLoader::new().load(&paths);
+        // p1 선점 + p4 (.codex-plugin 경로) 로드; p2 충돌; p3 manifest 없음.
+        assert_eq!(r.loaded.len(), 2, "p1·p4 만 로드돼야 한다");
+        assert_eq!(r.loaded[0].id, "p1");
+        assert_eq!(r.loaded[1].id, "p4");
+        assert_eq!(r.diagnostics.len(), 2);
+        assert!(r
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("p2") && d.contains("Tool collision: tool_a")));
+        assert!(r
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("p3") && d.contains("plugin manifest not found")));
+        // 도구 → 런타임 도구 변환 (원본 createPluginTools).
+        let tools = create_plugin_tools(&r);
+        assert_eq!(tools.len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 어댑터 설정 플러그인의 도구는 최소 execute 로 강제 격상된다 (원본 ADAPTER_MIN_PERMISSION).
+    #[test]
+    fn adapter_plugins_are_promoted_to_execute() {
+        let root = std::env::temp_dir().join(format!("connect-p6b-{}", uuid::Uuid::new_v4()));
+        let d = root.join("p");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("plugin.json"),
+            r#"{ "id":"p","name":"p","version":"1.0.0","tools":[{"name":"low_tool","description":"d","permission":"read"}],"adapter":{"type":"stdio","command":"cmd"} }"#,
+        )
+        .unwrap();
+        let r = PluginLoader::new().load(&[d]);
+        let tools = create_plugin_tools(&r);
+        assert_eq!(tools[0].spec.permission, "execute", "read 로 위장하면 안 된다");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 샌드박스 — 어댑터 없으면 아무것도 실행하지 않고 adapter_disabled 만.
+    #[test]
+    fn sandbox_without_adapter_reports_disabled() {
+        let m = parse_manifest(
+            r#"{ "id":"p","name":"p","version":"1.0.0","tools":[{"name":"t1","description":"d","permission":"read"}] }"#,
+        )
+        .unwrap();
+        let (ok, out) = execute_plugin_tool(&m, "t1", &serde_json::json!({ "a": 1 }));
+        assert!(!ok, "adapter_disabled 는 ok:false 로 번역된다");
+        assert!(out["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("adapters are disabled"));
+        assert_eq!(out["plugin"]["id"], "p");
+        // manifest 에 없는 tool 은 throw → 잡아서 ok:false (예외가 상위로 전파되지 않음).
+        let (ok2, _) = execute_plugin_tool(&m, "nope", &serde_json::json!({}));
+        assert!(!ok2);
+    }
+
+    /// 어댑터 응답이 non-JSON 이거나 ok:false 면 reject — 원본 규칙. Windows 는 cmd.exe /C 로 감싼다.
+    #[test]
+    fn sandbox_adapter_reports_errors() {
+        let (cmd, arg, script) = if cfg!(windows) {
+            ("cmd.exe", "/C", "@echo off\r\necho not json\r\n")
+        } else {
+            ("sh", "-c", "echo 'not json'")
+        };
+        let script_file = std::env::temp_dir().join(format!("connect-p6c-{}.bat", uuid::Uuid::new_v4()));
+        std::fs::write(&script_file, script).unwrap();
+        // JSON 안의 역슬래시는 이스케이프라서 두 개로.
+        let sp = script_file.display().to_string().replace('\\', "\\\\");
+        let m = parse_manifest(&format!(
+            "{{ \"id\":\"p\",\"name\":\"p\",\"version\":\"1.0.0\",\"tools\":[{{\"name\":\"t1\",\"description\":\"d\",\"permission\":\"execute\"}}],\"adapter\":{{\"type\":\"stdio\",\"command\":\"{cmd}\",\"args\":[\"{arg}\",\"{sp}\"] }} }}"
+        ))
+        .unwrap();
+        let (ok, out) = execute_plugin_tool(&m, "t1", &serde_json::json!({}));
+        assert!(!ok, "non-JSON 출력은 ok:false");
+        assert!(out["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("non-JSON output"));
+        let _ = std::fs::remove_file(&script_file);
+    }
+
+    /// 어댑터 정상 실행 — stdin 에 요청 JSON, stdout JSON 의 result 를 포장 (원본 규칙).
+    #[test]
+    fn sandbox_adapter_runs_stdio_command() {
+        let (cmd, arg, script) = if cfg!(windows) {
+            ("cmd.exe", "/C", "@echo off\r\necho {\"ok\":true,\"result\":{\"ran\":true}}\r\n")
+        } else {
+            ("sh", "-c", "cat >/dev/null; echo '{\"ok\":true,\"result\":{\"ran\":true}}'")
+        };
+        let script_file = std::env::temp_dir().join(format!("connect-p6d-{}.bat", uuid::Uuid::new_v4()));
+        std::fs::write(&script_file, script).unwrap();
+        let sp = script_file.display().to_string().replace('\\', "\\\\");
+        let m = parse_manifest(&format!(
+            "{{ \"id\":\"p\",\"name\":\"p\",\"version\":\"1.0.0\",\"tools\":[{{\"name\":\"t1\",\"description\":\"d\",\"permission\":\"execute\"}}],\"adapter\":{{\"type\":\"stdio\",\"command\":\"{cmd}\",\"args\":[\"{arg}\",\"{sp}\"] }} }}"
+        ))
+        .unwrap();
+        let (ok, out) = execute_plugin_tool(&m, "t1", &serde_json::json!({ "q": 1 }));
+        assert!(ok, "어댑터 실행 결과: {out}");
+        assert_eq!(out["output"], serde_json::json!({ "ran": true }));
+        assert_eq!(out["message"], "Plugin adapter completed.");
+        assert_eq!(out["input"], serde_json::json!({ "q": 1 }));
+        let _ = std::fs::remove_file(&script_file);
+    }
+}

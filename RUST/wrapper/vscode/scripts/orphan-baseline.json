@@ -1,0 +1,9 @@
+{
+  "orphans": [
+    "src/auth/OAuthFlow.ts",
+    "src/auth/TokenStore.ts",
+    "src/cowork/business/index.ts",
+    "src/cowork/contracts/index.ts",
+    "src/cowork/storage/index.ts"
+  ]
+}

@@ -1,0 +1,2484 @@
+// CONNECT Code 데스크톱 고도화 모듈 (Phase A · B · C · D).
+// overlay.js 직후에 주입되며 window.__connectDesktopInternal 을 공유한다.
+(function () {
+  "use strict";
+  if (window.__connectDesktopEnhancements) return;
+  var I = window.__connectDesktopInternal;
+  if (!I) return;
+
+  var ko = I.ko;
+  var post = I.post;
+  var el = I.el;
+  var field = I.field;
+  var select = I.select;
+  var textInput = I.textInput;
+
+  // ── 공통 상태 ────────────────────────────────────────────────────────────────
+  var state = {
+    theme: "dark",
+    slashCommands: [],
+    connection: { ok: null, modelsCount: 0, model: "", baseUrl: "", activeProfile: "" },
+    undoStatus: { undoCount: 0, redoCount: 0, checkpoints: [] },
+    promptLibrary: [],
+    terminalHistory: [],
+    terminalHistIdx: -1,
+    terminalRunning: false,
+    lastUsageMetrics: null,
+    sessionPinnedMap: {},
+    mcpTestCb: null,
+    searchWorkspaceCb: null,
+    brainReadCb: null,
+    brainListCb: null,
+    sessionSearchCb: null,
+    pendingJumpLine: null
+  };
+
+  // ── 0. 스타일 주입 ──────────────────────────────────────────────────────────
+  function ensureEnhancementStyle() {
+    if (document.getElementById("connectDesktopEnhStyle")) return;
+    if (!document.head) return;
+    var s = el("style", { id: "connectDesktopEnhStyle" });
+    s.textContent =
+      /* BUG-013: .topbar 가 채팅 스크롤 시 줄어들어 2줄 툴바가 좌측 탐색기 헤더를 덮어쓰는 현상 방지 */
+      ".topbar{flex:0 0 auto!important;flex-shrink:0!important;height:auto!important;position:relative;z-index:20}" +
+      /* 상단 연결 상태 칩 & 확장 버튼 */
+      ".connect-enh-conn-chip{display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 8px;border-radius:15px;" +
+      "border:1px solid var(--line);background:var(--panel-2);color:var(--text);font:inherit;font-size:11.5px;font-weight:600;" +
+      "cursor:pointer;white-space:nowrap;max-width:160px;overflow:hidden;text-overflow:ellipsis}" +
+      ".connect-enh-conn-chip:hover{border-color:var(--accent)}" +
+      ".connect-enh-dot{width:8px;height:8px;border-radius:50%;flex:0 0 8px;background:#888}" +
+      ".connect-enh-dot.is-ok{background:#34d399;box-shadow:0 0 6px rgba(52,211,153,.6)}" +
+      ".connect-enh-dot.is-warn{background:#fbbf24}" +
+      ".connect-enh-dot.is-err{background:#f87171}" +
+      ".connect-enh-tbtn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;" +
+      "min-width:30px;padding:0;border-radius:6px;border:1px solid var(--line);background:var(--panel-2);color:var(--text);" +
+      "font:inherit;font-size:13.5px;cursor:pointer;flex:0 0 auto}" +
+      ".connect-enh-tbtn:hover{border-color:var(--accent);background:var(--surface-hover)}" +
+      ".connect-enh-tbtn:disabled{opacity:.42;cursor:not-allowed}" +
+      ".connect-enh-tbadge{position:absolute;top:-4px;right:-4px;min-width:14px;height:14px;padding:0 3px;border-radius:7px;" +
+      "background:var(--accent,#28b6a6);color:#061a18;font-size:9.5px;font-weight:800;display:none;align-items:center;justify-content:center}" +
+      ".connect-enh-tbadge.is-show{display:inline-flex}" +
+      /* Git 상태 배지 */
+      ".connect-dt-git-badge{margin-left:auto;padding:0 4px;border-radius:3px;font-size:10px;font-weight:700;font-family:ui-monospace,Consolas,monospace;flex:0 0 auto}" +
+      ".connect-dt-git-badge.is-m{color:#f59e0b;background:rgba(245,158,11,.14)}" +
+      ".connect-dt-git-badge.is-a{color:#34d399;background:rgba(52,211,153,.14)}" +
+      ".connect-dt-git-badge.is-d{color:#f87171;background:rgba(248,113,113,.14)}" +
+      ".connect-dt-git-badge.is-u{color:#38bdf8;background:rgba(56,189,248,.14)}" +
+      ".connect-dt-git-branch{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:10px;font-size:10.5px;" +
+      "background:rgba(40,182,166,.14);color:var(--accent-fg,#28b6a6);font-weight:600;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      /* 탐색기 탭(트리/검색) & 프로젝트 검색 */
+      ".connect-enh-exp-tabs{display:flex;gap:4px;padding:6px 8px 0;border-bottom:1px solid var(--line)}" +
+      ".connect-enh-exp-tab{flex:1;padding:5px 6px;font:inherit;font-size:11.5px;font-weight:600;border:none;border-bottom:2px solid transparent;" +
+      "background:transparent;color:var(--muted);cursor:pointer}" +
+      ".connect-enh-exp-tab.is-active{color:var(--accent-fg,#28b6a6);border-bottom-color:var(--accent,#28b6a6)}" +
+      ".connect-enh-search-pane{display:none;flex:1 1 auto;min-height:0;flex-direction:column;gap:6px;padding:8px;overflow:hidden}" +
+      ".connect-enh-search-pane.is-open{display:flex}" +
+      ".connect-enh-search-results{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:6px}" +
+      ".connect-enh-sfile{border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--panel-2)}" +
+      ".connect-enh-sfile-head{padding:4px 8px;font-size:11.5px;font-weight:700;background:rgba(128,128,128,.08);display:flex;justify-content:space-between;gap:6px}" +
+      ".connect-enh-shit{display:flex;gap:6px;padding:4px 8px;font-family:ui-monospace,Consolas,monospace;font-size:11px;cursor:pointer;border-top:1px solid rgba(128,128,128,.12);text-align:left;width:100%;background:transparent;color:var(--text);border-left:none;border-right:none;border-bottom:none}" +
+      ".connect-enh-shit:hover{background:rgba(40,182,166,.12)}" +
+      ".connect-enh-sline{color:var(--accent-fg,#28b6a6);flex:0 0 auto;min-width:28px;text-align:right}" +
+      ".connect-enh-stext{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      /* / 및 @ 자동완성 플로팅 팝업 */
+      ".connect-enh-ac{position:fixed;z-index:12000;min-width:280px;max-width:460px;max-height:260px;overflow-y:auto;" +
+      "border-radius:8px;border:1px solid var(--line);background:var(--panel,#161b22);color:var(--text);" +
+      "box-shadow:0 12px 32px rgba(0,0,0,.45);padding:4px;display:none}" +
+      ".connect-enh-ac.is-open{display:block}" +
+      ".connect-enh-ac-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 9px;border-radius:5px;cursor:pointer;font-size:12.5px}" +
+      ".connect-enh-ac-item:hover,.connect-enh-ac-item.is-sel{background:rgba(40,182,166,.18);color:var(--text)}" +
+      ".connect-enh-ac-cmd{font-family:ui-monospace,Consolas,monospace;font-weight:700;color:var(--accent-fg,#28b6a6);white-space:nowrap}" +
+      ".connect-enh-ac-desc{font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      /* 프롬프트 라이브러리 칩 바 */
+      ".connect-enh-pbar{display:flex;align-items:center;gap:5px;padding:0 2px 5px;overflow-x:auto;scrollbar-width:thin}" +
+      ".connect-enh-pchip{font:inherit;font-size:11px;padding:3px 9px;border-radius:12px;border:1px solid var(--line);" +
+      "background:var(--panel-2);color:var(--text);cursor:pointer;white-space:nowrap;flex:0 0 auto}" +
+      ".connect-enh-pchip:hover{border-color:var(--accent);color:var(--accent-fg,#28b6a6)}" +
+      /* 세션 모달 확장(검색 · 고정 · 삭제) */
+      ".connect-enh-sess-search{display:flex;gap:6px;margin-bottom:8px}" +
+      ".connect-enh-sess-actions{display:inline-flex;gap:4px;margin-left:6px;flex:0 0 auto}" +
+      ".connect-enh-sess-btn{font:inherit;font-size:11px;padding:2px 6px;border-radius:4px;border:1px solid var(--line);background:transparent;color:var(--text);cursor:pointer}" +
+      ".connect-enh-sess-btn:hover{border-color:var(--accent)}" +
+      ".connect-enh-sess-btn.is-pinned{border-color:var(--accent);background:rgba(40,182,166,.16);color:var(--accent-fg,#28b6a6)}" +
+      ".connect-enh-sess-btn.is-del:hover{border-color:#f87171;color:#f87171}" +
+      /* 다중 탭 모달리스 편집기 */
+      ".connect-mt-tabs{display:flex;align-items:center;gap:2px;padding:4px 8px 0;background:var(--surface-sunken,#0d1015);border-bottom:1px solid var(--line);overflow-x:auto;flex:0 0 auto}" +
+      ".connect-mt-tab{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:6px 6px 0 0;font-size:12px;" +
+      "border:1px solid transparent;border-bottom:none;background:transparent;color:var(--muted);cursor:pointer;white-space:nowrap;max-width:190px}" +
+      ".connect-mt-tab.is-active{background:var(--panel);color:var(--text);border-color:var(--line);font-weight:600}" +
+      ".connect-mt-tab-x{border:none;background:transparent;color:inherit;cursor:pointer;padding:0 2px;font-size:12px;opacity:.7}" +
+      ".connect-mt-tab-x:hover{opacity:1;color:#f87171}" +
+      ".connect-mt-ext-banner{display:none;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:rgba(245,158,11,.15);border-bottom:1px solid rgba(245,158,11,.4);font-size:12px}" +
+      ".connect-mt-ext-banner.is-show{display:flex}" +
+      ".connect-mt-findbar{display:none;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 10px;background:var(--panel-2);border-bottom:1px solid var(--line);font-size:12px}" +
+      ".connect-mt-findbar.is-open{display:flex}" +
+      ".connect-mt-findbar input{min-height:26px;padding:2px 7px;font-size:12px;width:150px}" +
+      ".connect-mt-editor-wrap{display:flex;flex:1 1 auto;min-height:0;overflow:hidden;border:1px solid var(--line);border-radius:6px;background:var(--surface-sunken,#0d1015)}" +
+      ".connect-mt-gutter{width:46px;flex:0 0 46px;padding:10px 6px 10px 4px;text-align:right;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;color:var(--muted);user-select:none;overflow:hidden;border-right:1px solid var(--line);background:rgba(128,128,128,.05);white-space:pre}" +
+      ".connect-mt-textarea{flex:1 1 auto;min-width:0;min-height:0;border:none!important;border-radius:0!important;outline:none;resize:none;padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;background:transparent;color:var(--text);tab-size:2;white-space:pre;overflow:auto}" +
+      ".connect-mt-highlight{flex:1 1 auto;min-width:0;min-height:0;margin:0;padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;overflow:auto;color:var(--text);white-space:pre;display:none}" +
+      ".connect-mt-hl-kw{color:#c084fc;font-weight:600}.connect-mt-hl-str{color:#86efac}.connect-mt-hl-com{color:#6b7280;font-style:italic}.connect-mt-hl-num{color:#fbbf24}" +
+      "body.vscode-light .connect-mt-hl-kw{color:#7c3aed}body.vscode-light .connect-mt-hl-str{color:#15803d}body.vscode-light .connect-mt-hl-com{color:#64748b}body.vscode-light .connect-mt-hl-num{color:#b45309}" +
+      ".connect-dt-float-win.is-minimized{height:42px!important;min-height:42px!important;overflow:hidden!important}" +
+      ".connect-dt-float-win.is-minimized .connect-mt-tabs,.connect-dt-float-win.is-minimized .connect-dt-float-body,.connect-dt-float-win.is-minimized .connect-dt-float-foot{display:none!important}" +
+      ".connect-dt-float-win.is-maximized{left:12px!important;top:12px!important;width:calc(100vw - 24px)!important;height:calc(100vh - 24px)!important}" +
+      /* 시각적 Diff 뷰어 */
+      ".connect-diff-table{width:100%;border-collapse:collapse;font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.45}" +
+      ".connect-diff-ln{width:40px;padding:1px 6px;text-align:right;color:var(--muted);user-select:none;border-right:1px solid var(--line);vertical-align:top}" +
+      ".connect-diff-op{width:18px;padding:1px 4px;text-align:center;user-select:none;font-weight:700}" +
+      ".connect-diff-txt{padding:1px 8px;white-space:pre-wrap;word-break:break-all}" +
+      ".connect-diff-row-add{background:rgba(34,197,94,.16)}.connect-diff-row-add .connect-diff-op{color:#4ade80}" +
+      ".connect-diff-row-del{background:rgba(239,68,68,.16)}.connect-diff-row-del .connect-diff-op{color:#f87171}" +
+      "body.vscode-light .connect-diff-row-add{background:rgba(34,197,94,.2)}.body.vscode-light .connect-diff-row-del{background:rgba(239,68,68,.18)}" +
+      /* 하단 내장 터미널 드로어 */
+      ".connect-term-drawer{display:none;flex-direction:column;height:220px;min-height:130px;max-height:50vh;border-top:2px solid var(--accent,#28b6a6);background:var(--surface-sunken,#0d1015);color:var(--text);flex:0 0 auto}" +
+      ".connect-term-drawer.is-open{display:flex}" +
+      ".connect-term-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px;background:var(--panel-2);border-bottom:1px solid var(--line);font-size:12px;font-weight:600}" +
+      ".connect-term-out{flex:1 1 auto;min-height:0;overflow-y:auto;padding:8px 10px;font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word}" +
+      ".connect-term-form{display:flex;align-items:center;gap:6px;padding:6px 10px;border-top:1px solid var(--line);background:var(--panel)}" +
+      ".connect-term-form input{flex:1 1 auto;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;min-height:30px;padding:4px 8px}" +
+      /* 커맨드 팔레트 */
+      ".connect-cmd-backdrop{position:fixed;inset:0;z-index:13000;background:rgba(0,0,0,.48);display:flex;justify-content:center;align-items:flex-start;padding-top:11vh}" +
+      ".connect-cmd-box{width:min(620px,92vw);max-height:70vh;display:flex;flex-direction:column;border-radius:10px;border:1px solid var(--line);background:var(--panel,#161b22);color:var(--text);box-shadow:0 18px 48px rgba(0,0,0,.55);overflow:hidden}" +
+      ".connect-cmd-input{width:100%;border:none;border-bottom:1px solid var(--line);padding:12px 14px;font:inherit;font-size:14px;background:var(--panel-2);color:var(--text);outline:none;box-sizing:border-box}" +
+      ".connect-cmd-list{overflow-y:auto;padding:6px;display:flex;flex-direction:column;gap:2px}" +
+      ".connect-cmd-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:6px;cursor:pointer;font-size:13px;border:none;background:transparent;color:var(--text);text-align:left;width:100%}" +
+      ".connect-cmd-row:hover,.connect-cmd-row.is-sel{background:rgba(40,182,166,.18)}" +
+      ".connect-cmd-kbd{font-family:ui-monospace,Consolas,monospace;font-size:11px;padding:2px 6px;border-radius:4px;border:1px solid var(--line);color:var(--muted)}" +
+      /* BUG-018: 성능 배지 (tok/s · TTFT) 를 응답 텍스트와 같은 줄에 붙이지 않고 별도 줄에 표시 */
+      ".connect-perf-badge{display:flex;width:fit-content;align-items:center;gap:6px;margin-top:8px;padding:2px 8px;border-radius:10px;font-size:11px;font-family:ui-monospace,Consolas,monospace;color:var(--muted);background:rgba(128,128,128,.1);border:1px solid rgba(128,128,128,.18)}" +
+      ".connect-kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:8px}" +
+      ".connect-kpi-card{padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel-2);display:flex;flex-direction:column;gap:3px}" +
+      ".connect-kpi-val{font-size:18px;font-weight:800;color:var(--accent-fg,#28b6a6)}" +
+      ".connect-kpi-lbl{font-size:11px;color:var(--muted)}" +
+      /* Second Brain 분할 뷰 */
+      ".connect-brain-split{display:grid;grid-template-columns:240px 1fr;gap:10px;min-height:360px;max-height:56vh}" +
+      "@media (max-width:680px){.connect-brain-split{grid-template-columns:1fr}}" +
+      ".connect-brain-list{border:1px solid var(--line);border-radius:6px;overflow-y:auto;padding:6px;display:flex;flex-direction:column;gap:4px;background:var(--surface-sunken,#0d1015)}" +
+      ".connect-brain-item{padding:7px 8px;border-radius:5px;border:1px solid transparent;background:transparent;color:var(--text);text-align:left;cursor:pointer;font:inherit;font-size:12px}" +
+      ".connect-brain-item:hover,.connect-brain-item.is-active{background:rgba(40,182,166,.14);border-color:var(--accent)}" +
+      /* BUG-011: 라이트 테마(body.vscode-light) 오버라이드 */
+      "body.vscode-light .connect-enh-ac{background:var(--panel,#ffffff);box-shadow:0 10px 28px rgba(15,23,42,.18)}" +
+      "body.vscode-light .connect-cmd-box{background:var(--panel,#ffffff);box-shadow:0 16px 40px rgba(15,23,42,.22)}" +
+      "body.vscode-light .connect-mt-tabs,body.vscode-light .connect-mt-editor-wrap,body.vscode-light .connect-term-drawer,body.vscode-light .connect-brain-list{background:var(--surface-sunken,#f8fafc)}" +
+      "body.vscode-light .connect-enh-tbadge{color:#ffffff}";
+    document.head.appendChild(s);
+  }
+
+  // ── A-4: 테마 적용 & 영속화 ──────────────────────────────────────────────────
+  var sysDarkMql = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  function resolveIsLight(theme) {
+    if (theme === "light") return true;
+    if (theme === "dark") return false;
+    return sysDarkMql ? !sysDarkMql.matches : false;
+  }
+
+  function applyTheme(theme, persist) {
+    if (theme !== "dark" && theme !== "light" && theme !== "system") theme = "dark";
+    state.theme = theme;
+    var isLight = resolveIsLight(theme);
+    if (document.body) {
+      document.body.classList.toggle("vscode-light", isLight);
+      document.body.classList.toggle("vscode-dark", !isLight);
+    }
+    var btn = document.getElementById("connectEnhThemeBtn");
+    if (btn) {
+      btn.textContent = theme === "light" ? "☀" : (theme === "system" ? "◐" : "🌙");
+      btn.title = ko
+        ? ("테마 전환 (현재: " + (theme === "light" ? "라이트" : theme === "system" ? "시스템 자동" : "다크") + ")")
+        : ("Theme: " + theme);
+    }
+    if (typeof I.syncThemeContrastColors === "function") {
+      I.syncThemeContrastColors();
+    }
+    if (persist) {
+      post({ type: "desktop:saveUiState", theme: theme });
+    }
+  }
+
+  if (sysDarkMql && typeof sysDarkMql.addEventListener === "function") {
+    sysDarkMql.addEventListener("change", function () {
+      if (state.theme === "system") applyTheme("system", false);
+    });
+  }
+
+  // ── A-5 & B-1 & B-4 & C-1 & C-5: 상단 툴바 확장 버튼 ───────────────────────
+  var toolbarInjected = false;
+  function ensureToolbarWidgets() {
+    if (toolbarInjected) return;
+    var toolbar = document.querySelector(".toolbar");
+    if (!toolbar) return;
+    ensureEnhancementStyle();
+    toolbarInjected = true;
+
+    // 1) A-5: 실시간 서버 연결 상태 칩
+    var connChip = el("button", {
+      type: "button",
+      id: "connectEnhConnChip",
+      class: "connect-enh-conn-chip",
+      title: ko ? "서버 연결 상태 확인 / 서버 프로필 관리 열기" : "Server connection status / Open Profiles"
+    });
+    connChip.appendChild(el("span", { class: "connect-enh-dot", id: "connectEnhConnDot" }));
+    connChip.appendChild(el("span", { id: "connectEnhConnText" }, ko ? "확인 중" : "Checking"));
+    connChip.addEventListener("click", function () {
+      post({ type: "pickProfile" });
+    });
+    toolbar.appendChild(connChip);
+
+    // 2) B-1: Undo / Redo / Diff 버튼
+    var undoBtn = el("button", {
+      type: "button",
+      id: "connectEnhUndoBtn",
+      class: "connect-enh-tbtn",
+      title: ko ? "최근 AI 파일 변경 되돌리기 (Undo)" : "Undo last AI file changes"
+    }, "↩");
+    undoBtn.appendChild(el("span", { class: "connect-enh-tbadge", id: "connectEnhUndoBadge" }, "0"));
+    undoBtn.addEventListener("click", function () {
+      post({ type: "desktop:runUndo" });
+    });
+
+    var redoBtn = el("button", {
+      type: "button",
+      id: "connectEnhRedoBtn",
+      class: "connect-enh-tbtn",
+      title: ko ? "되돌린 변경 다시 적용 (Redo)" : "Redo last undone file changes"
+    }, "↪");
+    redoBtn.appendChild(el("span", { class: "connect-enh-tbadge", id: "connectEnhRedoBadge" }, "0"));
+    redoBtn.addEventListener("click", function () {
+      post({ type: "desktop:runRedo" });
+    });
+
+    var diffBtn = el("button", {
+      type: "button",
+      id: "connectEnhDiffBtn",
+      class: "connect-enh-tbtn",
+      title: ko ? "AI 파일 변경 Diff 및 체크포인트 브라우저" : "Visual Diff & Checkpoint Browser"
+    }, "±");
+    diffBtn.addEventListener("click", function () {
+      post({ type: "desktop:getUndoDiff", checkpointId: "" });
+    });
+
+    // 3) B-4: 내장 터미널 토글 + 신뢰 규칙 관리
+    var termBtn = el("button", {
+      type: "button",
+      id: "connectEnhTermBtn",
+      class: "connect-enh-tbtn",
+      title: ko ? "내장 실행 터미널 토글 (Ctrl+`)" : "Toggle Integrated Terminal (Ctrl+`)"
+    }, ">_");
+    termBtn.style.fontSize = "11px";
+    termBtn.style.fontWeight = "800";
+    termBtn.addEventListener("click", toggleTerminalDrawer);
+
+    var trustBtn = el("button", {
+      type: "button",
+      id: "connectEnhTrustBtn",
+      class: "connect-enh-tbtn",
+      title: ko ? "신뢰 규칙(trust.json) 관리" : "Manage Trust Rules"
+    }, "🛡");
+    trustBtn.addEventListener("click", function () {
+      post({ type: "desktop:getTrustRules" });
+    });
+
+    // 4) C-1: MCP 서버 관리 대시보드
+    var mcpBtn = el("button", {
+      type: "button",
+      id: "connectEnhMcpBtn",
+      class: "connect-enh-tbtn",
+      title: ko ? "MCP 서버 관리 대시보드" : "MCP Server Dashboard"
+    }, "🔗");
+    mcpBtn.addEventListener("click", function () {
+      post({ type: "desktop:getMcpView" });
+    });
+
+    // 5) C-5: 활동 이력 & 성능 대시보드
+    var histBtn = el("button", {
+      type: "button",
+      id: "connectEnhHistBtn",
+      class: "connect-enh-tbtn",
+      title: ko ? "실행 활동 이력 및 성능(tok/s) 대시보드" : "Run History & Speed Analytics"
+    }, "📊");
+    histBtn.addEventListener("click", function () {
+      post({ type: "desktop:getRunHistory", limit: 40 });
+    });
+
+    // 6) B-5: 커맨드 팔레트
+    var cmdBtn = el("button", {
+      type: "button",
+      id: "connectEnhCmdBtn",
+      class: "connect-enh-tbtn",
+      title: ko ? "커맨드 팔레트 (Ctrl+K) / 파일 열기 (Ctrl+P)" : "Command Palette (Ctrl+K)"
+    }, "⌘");
+    cmdBtn.addEventListener("click", function () { openCommandPalette("commands"); });
+
+    // 7) A-4: 다크/라이트 테마 토글
+    var themeBtn = el("button", {
+      type: "button",
+      id: "connectEnhThemeBtn",
+      class: "connect-enh-tbtn",
+      title: ko ? "다크/라이트 테마 전환" : "Toggle Dark/Light Theme"
+    }, "🌙");
+    themeBtn.addEventListener("click", function () {
+      var next = state.theme === "dark" ? "light" : (state.theme === "light" ? "system" : "dark");
+      applyTheme(next, true);
+    });
+
+    [undoBtn, redoBtn, diffBtn, termBtn, mcpBtn, histBtn, trustBtn, cmdBtn, themeBtn].forEach(function (b) {
+      toolbar.appendChild(b);
+    });
+
+    renderConnectionChip();
+    renderUndoToolbar();
+    applyTheme(state.theme, false);
+  }
+
+  function renderConnectionChip() {
+    var dot = document.getElementById("connectEnhConnDot");
+    var txt = document.getElementById("connectEnhConnText");
+    var chip = document.getElementById("connectEnhConnChip");
+    if (!dot || !txt || !chip) return;
+    var c = state.connection;
+    dot.className = "connect-enh-dot";
+    if (c.ok === true && c.modelsCount > 0) {
+      dot.classList.add("is-ok");
+      txt.textContent = c.model || c.activeProfile || (ko ? "연결됨" : "Connected");
+    } else if (c.ok === true) {
+      dot.classList.add("is-warn");
+      txt.textContent = ko ? "모델 없음" : "No models";
+    } else if (c.ok === false) {
+      dot.classList.add("is-err");
+      txt.textContent = ko ? "연결 끊김" : "Offline";
+    } else {
+      txt.textContent = ko ? "확인 중" : "Checking";
+    }
+    chip.title = (c.activeProfile ? "[" + c.activeProfile + "] " : "") +
+      (c.baseUrl || "") +
+      (c.modelsCount ? (" · " + c.modelsCount + (ko ? "개 모델" : " models")) : "") +
+      (ko ? " (클릭: 프로필 관리)" : " (Click: Profiles)");
+  }
+
+  function renderUndoToolbar() {
+    var uBtn = document.getElementById("connectEnhUndoBtn");
+    var rBtn = document.getElementById("connectEnhRedoBtn");
+    var uBadge = document.getElementById("connectEnhUndoBadge");
+    var rBadge = document.getElementById("connectEnhRedoBadge");
+    var uc = state.undoStatus.undoCount || 0;
+    var rc = state.undoStatus.redoCount || 0;
+    if (uBtn) uBtn.disabled = uc === 0;
+    if (rBtn) rBtn.disabled = rc === 0;
+    if (uBadge) {
+      uBadge.textContent = String(uc);
+      uBadge.classList.toggle("is-show", uc > 0);
+    }
+    if (rBadge) {
+      rBadge.textContent = String(rc);
+      rBadge.classList.toggle("is-show", rc > 0);
+    }
+  }
+
+  // ── A-1: / 슬래시 명령어 & @ 파일 자동완성 팝업 ─────────────────────────────
+  var acPopup = null;
+  var acItems = [];
+  var acIndex = 0;
+  var acMode = null; // "slash" | "file"
+  var acTokenStart = 0;
+
+  function flattenWorkspaceFiles(nodes, out) {
+    out = out || [];
+    (nodes || []).forEach(function (n) {
+      if (n.kind === "file") {
+        out.push(n);
+      } else if (Array.isArray(n.children)) {
+        flattenWorkspaceFiles(n.children, out);
+      }
+    });
+    return out;
+  }
+
+  function ensureAcPopup() {
+    if (acPopup) return acPopup;
+    ensureEnhancementStyle();
+    acPopup = el("div", { class: "connect-enh-ac", id: "connectEnhAcPopup", role: "listbox" });
+    document.body.appendChild(acPopup);
+    return acPopup;
+  }
+
+  function closeAcPopup() {
+    if (acPopup) acPopup.classList.remove("is-open");
+    acItems = [];
+    acMode = null;
+  }
+
+  function renderAcPopup(inputEl) {
+    var pop = ensureAcPopup();
+    pop.innerHTML = "";
+    if (!acItems.length) {
+      closeAcPopup();
+      return;
+    }
+    acItems.forEach(function (it, idx) {
+      var row = el("div", {
+        class: "connect-enh-ac-item" + (idx === acIndex ? " is-sel" : ""),
+        role: "option"
+      });
+      row.appendChild(el("span", { class: "connect-enh-ac-cmd" }, it.label));
+      row.appendChild(el("span", { class: "connect-enh-ac-desc" }, it.desc || ""));
+      row.addEventListener("mousedown", function (ev) {
+        ev.preventDefault();
+        applyAcItem(inputEl, it);
+      });
+      pop.appendChild(row);
+    });
+    var rect = inputEl.getBoundingClientRect();
+    pop.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - 360)) + "px";
+    pop.style.width = Math.min(440, Math.max(280, rect.width)) + "px";
+    pop.style.bottom = Math.max(12, window.innerHeight - rect.top + 6) + "px";
+    pop.style.top = "auto";
+    pop.classList.add("is-open");
+  }
+
+  function applyAcItem(inputEl, it) {
+    var val = inputEl.value || "";
+    var cur = typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : val.length;
+    var before = val.substring(0, acTokenStart);
+    var after = val.substring(cur);
+    var inserted = it.insertText;
+    inputEl.value = before + inserted + after;
+    var pos = (before + inserted).length;
+    inputEl.selectionStart = inputEl.selectionEnd = pos;
+    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    inputEl.focus();
+    closeAcPopup();
+  }
+
+  function bindInputAutocomplete() {
+    var inp = document.getElementById("input");
+    if (!inp || inp.dataset.connectAcBound) return;
+    inp.dataset.connectAcBound = "1";
+
+    inp.addEventListener("input", function () {
+      var val = inp.value || "";
+      var pos = typeof inp.selectionStart === "number" ? inp.selectionStart : val.length;
+      var before = val.substring(0, pos);
+
+      // 1) 슬래시 명령어 (/ 로 시작)
+      var slashMatch = before.match(/(?:^|\n)(\/[a-zA-Z0-9_-]*)$/);
+      if (slashMatch) {
+        var q = slashMatch[1].toLowerCase();
+        acTokenStart = pos - slashMatch[1].length;
+        acMode = "slash";
+        var cmds = state.slashCommands.length ? state.slashCommands : [
+          { name: "/autopilot", description: "자율 실행 (plan+goal+verify)" },
+          { name: "/plan-execute", description: "계획 분해 후 단계별 실행" },
+          { name: "/goal", description: "목표 달성까지 반복 실행" },
+          { name: "/ultrawork", description: "고강도 자율 작업" },
+          { name: "/undo", description: "직전 파일 변경 되돌리기" },
+          { name: "/redo", description: "되돌린 변경 다시 적용" },
+          { name: "/skill", description: "스킬 카탈로그 조회" },
+          { name: "/hooks", description: "훅 라이프사이클 조회" },
+          { name: "/rename", description: "현재 대화 이름 변경" }
+        ];
+        acItems = cmds.filter(function (c) {
+          return String(c.name || "").toLowerCase().indexOf(q) === 0;
+        }).slice(0, 10).map(function (c) {
+          return { label: c.name, desc: c.description || "", insertText: c.name + " " };
+        });
+        acIndex = 0;
+        renderAcPopup(inp);
+        return;
+      }
+
+      // 2) @ 파일 참조
+      var atMatch = before.match(/(?:^|\s)@([^\s@]*)$/);
+      if (atMatch) {
+        var fq = atMatch[1].toLowerCase();
+        acTokenStart = pos - atMatch[1].length - 1;
+        acMode = "file";
+        var files = flattenWorkspaceFiles(I.explorerState.tree || []);
+        acItems = files.filter(function (f) {
+          var rel = String(f.relPath || f.name || "").toLowerCase();
+          return !fq || rel.indexOf(fq) >= 0;
+        }).slice(0, 12).map(function (f) {
+          var rel = f.relPath || f.name;
+          return { label: I.fileIconFor(f.name) + " " + rel, desc: I.fmtBytes(f.size), insertText: "`" + rel + "` " };
+        });
+        acIndex = 0;
+        renderAcPopup(inp);
+        return;
+      }
+
+      closeAcPopup();
+    });
+
+    inp.addEventListener("keydown", function (ev) {
+      if (!acPopup || !acPopup.classList.contains("is-open") || !acItems.length) return;
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        acIndex = (acIndex + 1) % acItems.length;
+        renderAcPopup(inp);
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        acIndex = (acIndex - 1 + acItems.length) % acItems.length;
+        renderAcPopup(inp);
+      } else if (ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        applyAcItem(inp, acItems[acIndex]);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeAcPopup();
+      }
+    }, true);
+
+    inp.addEventListener("blur", function () {
+      setTimeout(closeAcPopup, 140);
+    });
+
+    // B-2: 파일 드래그&드롭 첨부
+    var dropTarget = inp.closest(".composer-box") || inp;
+    if (dropTarget && !dropTarget.dataset.connectDropBound) {
+      dropTarget.dataset.connectDropBound = "1";
+      dropTarget.addEventListener("dragover", function (ev) {
+        if (ev.dataTransfer && ev.dataTransfer.types && Array.prototype.indexOf.call(ev.dataTransfer.types, "application/x-connect-file") >= 0) {
+          ev.preventDefault();
+          ev.dataTransfer.dropEffect = "copy";
+          dropTarget.style.outline = "2px dashed var(--accent,#28b6a6)";
+        }
+      });
+      dropTarget.addEventListener("dragleave", function () {
+        dropTarget.style.outline = "";
+      });
+      dropTarget.addEventListener("drop", function (ev) {
+        dropTarget.style.outline = "";
+        if (!ev.dataTransfer) return;
+        var raw = ev.dataTransfer.getData("application/x-connect-file");
+        if (!raw) return;
+        ev.preventDefault();
+        try {
+          var f = JSON.parse(raw);
+          I.insertFileIntoChatInput(f.relPath || f.name || "");
+        } catch (_e) {}
+      });
+    }
+  }
+
+  // ── B-5: 프롬프트 라이브러리 칩 바 & 관리 모달 ──────────────────────────────
+  function renderPromptLibraryBar() {
+    var box = document.querySelector(".composer-box");
+    if (!box || !box.parentNode) return;
+    ensureEnhancementStyle();
+    var bar = document.getElementById("connectEnhPromptBar");
+    if (!bar) {
+      bar = el("div", { class: "connect-enh-pbar", id: "connectEnhPromptBar" });
+      box.parentNode.insertBefore(bar, box);
+    }
+    bar.innerHTML = "";
+    (state.promptLibrary || []).forEach(function (it) {
+      var chip = el("button", {
+        type: "button",
+        class: "connect-enh-pchip",
+        title: it.prompt
+      }, "✨ " + it.title);
+      chip.addEventListener("click", function () {
+        var inp = document.getElementById("input");
+        if (!inp) return;
+        inp.value = it.prompt;
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+        inp.focus();
+      });
+      bar.appendChild(chip);
+    });
+    var editChip = el("button", {
+      type: "button",
+      class: "connect-enh-pchip",
+      style: "opacity:.75",
+      title: ko ? "자주 쓰는 프롬프트 템플릿 편집" : "Edit Prompt Library"
+    }, ko ? "⚙ 템플릿" : "⚙ Prompts");
+    editChip.addEventListener("click", openPromptLibraryModal);
+    bar.appendChild(editChip);
+  }
+
+  function openPromptLibraryModal() {
+    var shell = I.createModalShell(ko ? "프롬프트 라이브러리" : "Prompt Library");
+    var wrap = el("div", { class: "connect-desktop-form" });
+    var items = (state.promptLibrary || []).map(function (x) {
+      return { id: x.id, title: x.title, prompt: x.prompt };
+    });
+    var listEl = el("div", { style: "display:flex;flex-direction:column;gap:8px" });
+
+    function redraw() {
+      listEl.innerHTML = "";
+      items.forEach(function (it, idx) {
+        var card = el("div", { class: "connect-desktop-card" });
+        var top = el("div", { class: "connect-desktop-card-top" });
+        var info = el("div", { class: "connect-desktop-card-info" });
+        info.appendChild(el("strong", {}, it.title));
+        info.appendChild(el("div", { class: "connect-desktop-hint" }, it.prompt));
+        top.appendChild(info);
+        var btns = el("div", { class: "connect-desktop-card-btns" });
+        var useBtn = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "입력창에 넣기" : "Use");
+        useBtn.addEventListener("click", function () {
+          var inp = document.getElementById("input");
+          if (inp) {
+            inp.value = it.prompt;
+            inp.dispatchEvent(new Event("input", { bubbles: true }));
+            inp.focus();
+          }
+          I.closeModal();
+        });
+        var delBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
+        delBtn.addEventListener("click", function () {
+          items.splice(idx, 1);
+          post({ type: "desktop:savePromptLibrary", items: items });
+          redraw();
+        });
+        btns.appendChild(useBtn);
+        btns.appendChild(delBtn);
+        top.appendChild(btns);
+        card.appendChild(top);
+        listEl.appendChild(card);
+      });
+    }
+    redraw();
+    wrap.appendChild(listEl);
+
+    var addSec = el("form", { class: "connect-desktop-section" });
+    addSec.appendChild(el("div", { class: "connect-desktop-section-head" }, ko ? "새 프롬프트 템플릿 추가" : "Add Template"));
+    var tIn = textInput("");
+    tIn.placeholder = ko ? "예: 버그 원인 분석" : "e.g. Bug Analysis";
+    var pIn = el("textarea", { class: "connect-desktop-input" });
+    pIn.placeholder = ko ? "자주 입력하는 지시문을 작성하세요…" : "Enter reusable prompt…";
+    addSec.appendChild(field("connectPromptTitle", ko ? "제목" : "Title", tIn));
+    addSec.appendChild(field("connectPromptBody", ko ? "프롬프트 내용" : "Prompt Text", pIn));
+    var acts = el("div", { class: "connect-desktop-actions" });
+    var closeBtn = el("button", { type: "button" }, I.TEXT.close);
+    closeBtn.addEventListener("click", I.closeModal);
+    var addBtn = el("button", { type: "submit", class: "primary" }, ko ? "추가 및 저장" : "Add & Save");
+    acts.appendChild(closeBtn);
+    acts.appendChild(addBtn);
+    addSec.appendChild(acts);
+    addSec.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      if (!tIn.value.trim() || !pIn.value.trim()) return;
+      items.push({ id: "p-" + Date.now(), title: tIn.value.trim(), prompt: pIn.value.trim() });
+      tIn.value = "";
+      pIn.value = "";
+      post({ type: "desktop:savePromptLibrary", items: items });
+      redraw();
+    });
+    wrap.appendChild(addSec);
+    shell.box.appendChild(wrap);
+    I.mountModal(shell);
+  }
+
+  // ── A-3: 세션 모달 확장 (검색 · 고정 · 삭제) ─────────────────────────────────
+  function enhanceSessionModal(modalEl) {
+    if (!modalEl || modalEl.dataset.connectSessEnhanced) return;
+    if (modalEl.classList.contains("connect-desktop-modal")) return;
+    // BUG-002: 원본 main.js 의 설정 메뉴("S" 버튼)도 .session-modal 과 .session-history-list 를 공유하므로
+    // .session-new-button 존재 여부로 실제 대화 세션 모달만 식별한다.
+    if (!modalEl.querySelector(".session-new-button")) return;
+    var listEl = modalEl.querySelector(".session-history-list, .session-list, .session-modal-list, ul");
+    if (!listEl) return;
+    modalEl.dataset.connectSessEnhanced = "1";
+    ensureEnhancementStyle();
+
+    var searchRow = el("div", { class: "connect-enh-sess-search" });
+    var qIn = textInput("");
+    qIn.placeholder = ko ? "🔍 대화 제목 · 메시지 내용 검색…" : "🔍 Search title & messages…";
+    qIn.style.minHeight = "32px";
+    var searchBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:32px;padding:4px 10px" }, ko ? "검색" : "Search");
+    searchRow.appendChild(qIn);
+    searchRow.appendChild(searchBtn);
+
+    var resultsBox = el("div", { style: "display:none;flex-direction:column;gap:5px;max-height:280px;overflow-y:auto;margin-bottom:8px" });
+    listEl.parentNode.insertBefore(searchRow, listEl);
+    listEl.parentNode.insertBefore(resultsBox, listEl);
+
+    var debounceTimer = null;
+    function triggerSearch() {
+      var q = qIn.value.trim();
+      if (!q) {
+        resultsBox.style.display = "none";
+        listEl.style.display = "";
+        return;
+      }
+      state.sessionSearchCb = function (rows) {
+        resultsBox.innerHTML = "";
+        resultsBox.style.display = "flex";
+        listEl.style.display = "none";
+        if (!rows || !rows.length) {
+          resultsBox.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:12px;text-align:center" },
+            ko ? "검색 결과가 없습니다." : "No matching sessions."
+          ));
+          return;
+        }
+        rows.forEach(function (s) {
+          var row = el("div", { class: "connect-desktop-card", style: "padding:8px 10px;cursor:pointer" });
+          var top = el("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:6px" });
+          var left = el("div", { style: "min-width:0;flex:1" });
+          left.appendChild(el("strong", { style: "font-size:12.5px" }, (s.pinned ? "📌 " : "") + (s.title || s.id)));
+          if (s.matchExcerpt) {
+            left.appendChild(el("div", { class: "connect-desktop-hint" }, s.matchExcerpt));
+          }
+          top.appendChild(left);
+          top.appendChild(buildSessionActionButtons(s.id, Boolean(s.pinned)));
+          row.appendChild(top);
+          row.addEventListener("click", function (ev) {
+            if (ev.target && ev.target.closest && ev.target.closest("button")) return;
+            post({ type: "loadSession", sessionId: s.id });
+            var closeB = modalEl.querySelector(".session-modal-close");
+            if (closeB) closeB.click();
+          });
+          resultsBox.appendChild(row);
+        });
+      };
+      post({ type: "desktop:searchSessions", query: q });
+    }
+    qIn.addEventListener("input", function () {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(triggerSearch, 180);
+    });
+    searchBtn.addEventListener("click", triggerSearch);
+
+    // 기존 세션 행(.session-history-row)에 고정(📌) / 삭제(🗑) 버튼 자동 주입
+    function injectRowButtons() {
+      var rows = listEl.querySelectorAll(".session-history-row, [data-session-id], .session-item, li");
+      rows.forEach(function (row) {
+        if (row.dataset.connectRowEnh) return;
+        var sid = row.getAttribute("data-session-id") ||
+          (row.querySelector("[data-session-id]") && row.querySelector("[data-session-id]").getAttribute("data-session-id"));
+        if (!sid) return;
+        row.dataset.connectRowEnh = "1";
+        var pinned = Boolean(state.sessionPinnedMap[sid]) || row.getAttribute("data-pinned") === "true" || (row.textContent || "").indexOf("📌") >= 0;
+        row.appendChild(buildSessionActionButtons(sid, pinned));
+      });
+    }
+    injectRowButtons();
+    var mo = new MutationObserver(injectRowButtons);
+    mo.observe(listEl, { childList: true, subtree: true });
+  }
+
+  function buildSessionActionButtons(sid, pinned) {
+    var box = el("span", { class: "connect-enh-sess-actions" });
+    var pinBtn = el("button", {
+      type: "button",
+      class: "connect-enh-sess-btn" + (pinned ? " is-pinned" : ""),
+      title: ko ? "상단 고정 / 해제" : "Pin / Unpin"
+    }, "📌");
+    pinBtn.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      post({ type: "desktop:togglePinSession", sessionId: sid });
+    });
+    var delBtn = el("button", {
+      type: "button",
+      class: "connect-enh-sess-btn is-del",
+      title: ko ? "세션 삭제" : "Delete session"
+    }, "🗑");
+    delBtn.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!window.confirm(ko ? "이 대화 세션을 삭제하시겠습니까?" : "Delete this conversation?")) return;
+      post({ type: "desktop:deleteSession", sessionId: sid });
+    });
+    box.appendChild(pinBtn);
+    box.appendChild(delBtn);
+    return box;
+  }
+
+  // ── B-2: 좌측 탐색기 확장 (CRUD · Git 브랜치 · 내용 검색 탭 · 확장 우클릭) ─
+  var explorerEnhanced = false;
+  var searchPaneDom = null;
+
+  function ensureExplorerEnhancements() {
+    var dom = I.getExplorerDom ? I.getExplorerDom() : null;
+    if (!dom || !dom.aside || explorerEnhanced) return;
+    explorerEnhanced = true;
+    ensureEnhancementStyle();
+
+    // 1) 헤더 액션에 새 파일 / 새 폴더 / OS 탐색기 열기 버튼 추가
+    var acts = dom.aside.querySelector(".connect-dt-exp-actions");
+    if (acts) {
+      var newFileBtn = el("button", {
+        type: "button",
+        class: "connect-dt-exp-iconbtn",
+        title: ko ? "새 파일 만들기" : "New File"
+      }, "📄+");
+      newFileBtn.style.fontSize = "11px";
+      newFileBtn.addEventListener("click", function () { promptCreateEntry("file", ""); });
+
+      var newDirBtn = el("button", {
+        type: "button",
+        class: "connect-dt-exp-iconbtn",
+        title: ko ? "새 폴더 만들기" : "New Folder"
+      }, "📁+");
+      newDirBtn.style.fontSize = "11px";
+      newDirBtn.addEventListener("click", function () { promptCreateEntry("dir", ""); });
+
+      var revealBtn = el("button", {
+        type: "button",
+        class: "connect-dt-exp-iconbtn",
+        title: ko ? "Windows 탐색기에서 열기" : "Reveal in OS Explorer"
+      }, "↗");
+      revealBtn.addEventListener("click", function () {
+        post({ type: "desktop:revealInExplorer", path: "" });
+      });
+
+      acts.insertBefore(revealBtn, acts.firstChild);
+      acts.insertBefore(newDirBtn, acts.firstChild);
+      acts.insertBefore(newFileBtn, acts.firstChild);
+    }
+
+    // 사이드바 접힘 상태 영속화 연결
+    var collapseBtn = dom.aside.querySelector(".connect-dt-exp-head .connect-dt-exp-iconbtn");
+    if (collapseBtn) {
+      collapseBtn.addEventListener("click", function () {
+        setTimeout(function () {
+          post({ type: "desktop:saveUiState", sidebarCollapsed: dom.aside.classList.contains("is-collapsed") });
+        }, 0);
+      });
+    }
+
+    // 2) Git 브랜치 배지
+    var wsTop = dom.aside.querySelector(".connect-dt-ws-top");
+    if (wsTop && !document.getElementById("connectEnhGitBranch")) {
+      var brEl = el("span", { class: "connect-dt-git-branch", id: "connectEnhGitBranch", style: "display:none" }, "");
+      wsTop.parentNode.insertBefore(brEl, wsTop.nextSibling);
+    }
+
+    // 3) [트리 | 내용 검색] 탭 바 & 프로젝트 전체 검색 패널
+    var filterBox = dom.aside.querySelector(".connect-dt-ws-filter");
+    if (filterBox && dom.treeWrap) {
+      var tabs = el("div", { class: "connect-enh-exp-tabs" });
+      var tTree = el("button", { type: "button", class: "connect-enh-exp-tab is-active" }, ko ? "🌲 파일 트리" : "🌲 Tree");
+      var tSearch = el("button", { type: "button", class: "connect-enh-exp-tab" }, ko ? "🔍 내용 검색" : "🔍 Search");
+      tabs.appendChild(tTree);
+      tabs.appendChild(tSearch);
+      filterBox.parentNode.insertBefore(tabs, filterBox);
+
+      var sPane = el("div", { class: "connect-enh-search-pane" });
+      var sForm = el("form", { class: "connect-desktop-row-inline" });
+      var sIn = textInput("");
+      sIn.style.minHeight = "28px";
+      sIn.style.fontSize = "12px";
+      sIn.style.padding = "3px 7px";
+      sIn.placeholder = ko ? "전체 파일 텍스트 검색…" : "Search across files…";
+      var sGo = el("button", { type: "submit", class: "connect-desktop-btn primary", style: "min-height:28px;padding:3px 9px;font-size:11.5px" }, "🔍");
+      sForm.appendChild(sIn);
+      sForm.appendChild(sGo);
+      var sOpts = el("div", { style: "display:flex;align-items:center;gap:10px;font-size:11px;color:var(--muted)" });
+      var rxChk = el("input", { type: "checkbox" });
+      var rxLab = el("label", { style: "display:inline-flex;align-items:center;gap:4px;cursor:pointer" });
+      rxLab.appendChild(rxChk);
+      rxLab.appendChild(el("span", {}, "Regex"));
+      var csChk = el("input", { type: "checkbox" });
+      var csLab = el("label", { style: "display:inline-flex;align-items:center;gap:4px;cursor:pointer" });
+      csLab.appendChild(csChk);
+      csLab.appendChild(el("span", {}, "Aa"));
+      var sCount = el("span", { style: "margin-left:auto" }, "");
+      sOpts.appendChild(rxLab);
+      sOpts.appendChild(csLab);
+      sOpts.appendChild(sCount);
+      var sRes = el("div", { class: "connect-enh-search-results" });
+      sPane.appendChild(sForm);
+      sPane.appendChild(sOpts);
+      sPane.appendChild(sRes);
+      dom.treeWrap.parentNode.insertBefore(sPane, dom.treeWrap.nextSibling);
+
+      sForm.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var q = sIn.value.trim();
+        if (!q) return;
+        sCount.textContent = ko ? "검색 중…" : "Searching…";
+        state.searchWorkspaceCb = function (res) {
+          sRes.innerHTML = "";
+          if (!res || !res.ok) {
+            sCount.textContent = (res && res.error) || (ko ? "검색 실패" : "Error");
+            return;
+          }
+          sCount.textContent = (res.totalMatches || 0) + (ko ? "건" : " hits") + (res.truncated ? "+" : "");
+          if (!res.files || !res.files.length) {
+            sRes.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:14px;text-align:center" }, ko ? "일치하는 내용이 없습니다." : "No matches."));
+            return;
+          }
+          res.files.forEach(function (f) {
+            var card = el("div", { class: "connect-enh-sfile" });
+            var head = el("div", { class: "connect-enh-sfile-head" });
+            head.appendChild(el("span", { style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", title: f.relPath }, I.fileIconFor(f.name) + " " + f.relPath));
+            head.appendChild(el("span", { style: "opacity:.7;flex:0 0 auto" }, String((f.matches || []).length)));
+            card.appendChild(head);
+            (f.matches || []).forEach(function (m) {
+              var hit = el("button", { type: "button", class: "connect-enh-shit" });
+              hit.appendChild(el("span", { class: "connect-enh-sline" }, ":" + m.line));
+              hit.appendChild(el("span", { class: "connect-enh-stext" }, m.text));
+              hit.addEventListener("click", function () {
+                state.pendingJumpLine = { path: f.path || f.relPath, line: m.line };
+                post({ type: "desktop:previewFile", path: f.path || f.relPath, edit: true });
+              });
+              card.appendChild(hit);
+            });
+            sRes.appendChild(card);
+          });
+        };
+        post({
+          type: "desktop:searchWorkspace",
+          query: q,
+          regex: rxChk.checked,
+          caseSensitive: csChk.checked
+        });
+      });
+
+      tTree.addEventListener("click", function () {
+        tTree.classList.add("is-active");
+        tSearch.classList.remove("is-active");
+        filterBox.style.display = "";
+        dom.treeWrap.style.display = "";
+        sPane.classList.remove("is-open");
+      });
+      tSearch.addEventListener("click", function () {
+        tSearch.classList.add("is-active");
+        tTree.classList.remove("is-active");
+        filterBox.style.display = "none";
+        dom.treeWrap.style.display = "none";
+        sPane.classList.add("is-open");
+        sIn.focus();
+      });
+
+      searchPaneDom = { sIn: sIn, tSearch: tSearch };
+    }
+  }
+
+  function promptCreateEntry(kind, baseDirRel) {
+    var prefix = baseDirRel ? (baseDirRel.replace(/\/+$/, "") + "/") : "";
+    var label = kind === "dir"
+      ? (ko ? "새 폴더 경로 입력:" : "New folder path:")
+      : (ko ? "새 파일 경로 입력:" : "New file path:");
+    var name = window.prompt(label, prefix);
+    if (!name || !name.trim()) return;
+    post({
+      type: kind === "dir" ? "desktop:createDir" : "desktop:createFile",
+      path: name.trim(),
+      openAfter: kind === "file"
+    });
+  }
+
+  // 확장 컨텍스트 메뉴 (파일 & 폴더 공용)
+  var enhCtxEl = null;
+  function closeEnhCtx() {
+    if (enhCtxEl) { enhCtxEl.remove(); enhCtxEl = null; }
+  }
+  document.addEventListener("mousedown", function (ev) {
+    if (enhCtxEl && !enhCtxEl.contains(ev.target)) closeEnhCtx();
+  }, true);
+
+  function openEntryContextMenu(ev, node) {
+    I.closeContextMenu();
+    closeEnhCtx();
+    ensureEnhancementStyle();
+    var isDir = node.kind === "dir";
+    var menu = el("div", { class: "connect-dt-ctx-menu", role: "menu" });
+    var items = [];
+    if (isDir) {
+      items.push({ label: ko ? "📄 여기에 새 파일" : "📄 New File Here", action: function () { promptCreateEntry("file", node.relPath || node.name); } });
+      items.push({ label: ko ? "📁 여기에 새 폴더" : "📁 New Folder Here", action: function () { promptCreateEntry("dir", node.relPath || node.name); } });
+      items.push({ sep: true });
+    } else {
+      items.push({ label: ko ? "✏ 편집 모드로 열기" : "✏ Edit File", action: function () { post({ type: "desktop:previewFile", path: node.path || node.relPath, edit: true }); } });
+      items.push({ label: ko ? "👁 미리보기" : "👁 Preview", action: function () { post({ type: "desktop:previewFile", path: node.path || node.relPath, edit: false }); } });
+      items.push({ sep: true });
+    }
+    items.push({
+      label: ko ? "🏷 이름 변경" : "🏷 Rename",
+      action: function () {
+        var next = window.prompt(ko ? "새 이름을 입력하세요:" : "Enter new name:", node.name || "");
+        if (!next || !next.trim() || next.trim() === node.name) return;
+        post({ type: "desktop:renameEntry", path: node.path || node.relPath, newName: next.trim() });
+      }
+    });
+    items.push({
+      label: ko ? "🗑 삭제" : "🗑 Delete",
+      action: function () {
+        var msg = isDir
+          ? (ko ? "폴더 '" + node.relPath + "' 와 내부 파일을 모두 삭제하시겠습니까?" : "Delete folder '" + node.relPath + "' and all contents?")
+          : (ko ? "파일 '" + node.relPath + "' 을(를) 삭제하시겠습니까?" : "Delete file '" + node.relPath + "'?");
+        if (!window.confirm(msg)) return;
+        post({ type: "desktop:deleteEntry", path: node.path || node.relPath });
+      }
+    });
+    items.push({ sep: true });
+    items.push({
+      label: ko ? "📂 OS 탐색기에서 열기" : "📂 Reveal in Explorer",
+      action: function () { post({ type: "desktop:revealInExplorer", path: node.path || node.relPath }); }
+    });
+    items.push({
+      label: ko ? "💬 채팅 입력창에 경로 넣기" : "💬 Insert Path in Chat",
+      action: function () { I.insertFileIntoChatInput(node.relPath || node.name); }
+    });
+    items.push({
+      label: ko ? "📋 상대 경로 복사" : "📋 Copy Relative Path",
+      action: function () {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(node.relPath || node.name || "").catch(function () {});
+        }
+      }
+    });
+
+    items.forEach(function (it) {
+      if (it.sep) { menu.appendChild(el("div", { class: "connect-dt-ctx-sep" })); return; }
+      var b = el("button", { type: "button", class: "connect-dt-ctx-item", role: "menuitem" }, it.label);
+      b.addEventListener("click", function () { closeEnhCtx(); it.action(); });
+      menu.appendChild(b);
+    });
+    document.body.appendChild(menu);
+    var r = menu.getBoundingClientRect();
+    menu.style.left = Math.min(ev.clientX, Math.max(8, window.innerWidth - r.width - 8)) + "px";
+    menu.style.top = Math.min(ev.clientY, Math.max(8, window.innerHeight - r.height - 8)) + "px";
+    enhCtxEl = menu;
+  }
+
+  // ── B-3: 다중 탭 모달리스 코드 편집기 (줄 번호 · 구문 강조 · Ctrl+F · 최소/최대화) ─
+  var mtWin = null;
+  var mtTabs = [];
+  var mtActiveId = null;
+  var mtUi = null;
+
+  function escapeHtml(s) {
+    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function highlightCode(code, filename) {
+    var esc = escapeHtml(code);
+    var ext = String(filename || "").split(".").pop().toLowerCase();
+    // 주석, 문자열, 숫자, 키워드 순으로 안전한 경량 토큰화
+    var kw = "";
+    if (ext === "rs") kw = "\\b(fn|let|mut|pub|struct|enum|impl|trait|match|if|else|for|while|loop|return|use|mod|async|await|const|static|where|type|true|false|Some|None|Ok|Err)\\b";
+    else if (ext === "js" || ext === "ts" || ext === "tsx" || ext === "jsx") kw = "\\b(function|var|let|const|return|if|else|for|while|switch|case|break|new|class|import|export|async|await|try|catch|true|false|null|undefined)\\b";
+    else if (ext === "py") kw = "\\b(def|class|import|from|return|if|elif|else|for|while|with|as|try|except|True|False|None|async|await)\\b";
+    else if (ext === "json") kw = "\\b(true|false|null)\\b";
+    // 줄 단위 주석 + 문자열 + 키워드
+    var lines = esc.split("\n").map(function (line) {
+      if (ext === "py" && /^\s*#/.test(line)) return '<span class="connect-mt-hl-com">' + line + "</span>";
+      if (/^\s*\/\//.test(line)) return '<span class="connect-mt-hl-com">' + line + "</span>";
+      var out = line.replace(/("(?:\\.|[^"\\])*")/g, '<span class="connect-mt-hl-str">$1</span>');
+      if (kw) {
+        out = out.replace(new RegExp(kw, "g"), '<span class="connect-mt-hl-kw">$1</span>');
+      }
+      out = out.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="connect-mt-hl-num">$1</span>');
+      return out;
+    });
+    return lines.join("\n");
+  }
+
+  function ensureMultiTabWindow() {
+    if (mtWin && mtWin.isConnected) return mtWin;
+    ensureEnhancementStyle();
+    I.ensureStyle();
+
+    var win = el("div", { class: "connect-dt-float-win", id: "connectDesktopFileWindow", role: "dialog", "aria-modal": "false" });
+    var saved = I.getFloatBounds ? I.getFloatBounds() : null;
+    var initW = saved ? saved.width : Math.min(780, Math.max(420, Math.round(window.innerWidth * 0.64)));
+    var initH = saved ? saved.height : Math.min(580, Math.max(340, Math.round(window.innerHeight * 0.74)));
+    var initL = saved ? saved.left : Math.min(280, Math.max(16, window.innerWidth - initW - 24));
+    var initT = saved ? saved.top : 58;
+    win.style.width = initW + "px";
+    win.style.height = initH + "px";
+    win.style.left = Math.max(8, Math.min(initL, Math.max(8, window.innerWidth - 140))) + "px";
+    win.style.top = Math.max(8, Math.min(initT, Math.max(8, window.innerHeight - 60))) + "px";
+
+    // 타이틀 바 (드래그 + 최소화 + 최대화 + 닫기)
+    var head = el("div", { class: "connect-dt-float-head", title: ko ? "드래그하여 이동 (더블클릭: 최대화)" : "Drag to move" });
+    var titleWrap = el("div", { class: "connect-dt-float-title-wrap" });
+    titleWrap.appendChild(el("span", { class: "connect-dt-float-grip" }, "⠿"));
+    var titleEl = el("span", { class: "connect-dt-float-title" }, ko ? "파일 편집기" : "File Editor");
+    titleWrap.appendChild(titleEl);
+    var headBtns = el("div", { style: "display:flex;align-items:center;gap:4px;flex:0 0 auto" });
+    var minBtn = el("button", { type: "button", class: "connect-enh-tbtn", style: "width:26px;height:26px;min-width:26px;font-size:12px", title: ko ? "최소화" : "Minimize" }, "—");
+    var maxBtn = el("button", { type: "button", class: "connect-enh-tbtn", style: "width:26px;height:26px;min-width:26px;font-size:12px", title: ko ? "최대화 / 복원" : "Maximize" }, "□");
+    var closeAllBtn = el("button", { type: "button", class: "connect-enh-tbtn", style: "width:26px;height:26px;min-width:26px;font-size:12px", title: ko ? "창 닫기" : "Close" }, "✕");
+    headBtns.appendChild(minBtn);
+    headBtns.appendChild(maxBtn);
+    headBtns.appendChild(closeAllBtn);
+    head.appendChild(titleWrap);
+    head.appendChild(headBtns);
+    win.appendChild(head);
+
+    minBtn.addEventListener("click", function () {
+      win.classList.remove("is-maximized");
+      win.classList.toggle("is-minimized");
+    });
+    maxBtn.addEventListener("click", function () {
+      win.classList.remove("is-minimized");
+      win.classList.toggle("is-maximized");
+    });
+    head.addEventListener("dblclick", function (ev) {
+      if (ev.target && ev.target.closest && ev.target.closest("button")) return;
+      win.classList.remove("is-minimized");
+      win.classList.toggle("is-maximized");
+    });
+
+    function persistBounds() {
+      if (!win.isConnected || win.classList.contains("is-minimized") || win.classList.contains("is-maximized")) return;
+      var r = win.getBoundingClientRect();
+      if (r.width > 120 && r.height > 120) {
+        var b = { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+        if (I.setFloatBounds) I.setFloatBounds(b);
+        post({ type: "desktop:saveUiState", floatBounds: b });
+      }
+    }
+
+    var dragging = false, dX = 0, dY = 0;
+    function onMove(ev) {
+      if (!dragging) return;
+      win.style.left = Math.max(-win.offsetWidth + 90, Math.min(ev.clientX - dX, window.innerWidth - 90)) + "px";
+      win.style.top = Math.max(0, Math.min(ev.clientY - dY, window.innerHeight - 44)) + "px";
+    }
+    function onUp() {
+      if (!dragging) return;
+      dragging = false;
+      head.classList.remove("is-dragging");
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      persistBounds();
+    }
+    head.addEventListener("mousedown", function (ev) {
+      if (ev.button !== 0 || win.classList.contains("is-maximized")) return;
+      if (ev.target && ev.target.closest && ev.target.closest("button")) return;
+      ev.preventDefault();
+      var r = win.getBoundingClientRect();
+      dragging = true;
+      dX = ev.clientX - r.left;
+      dY = ev.clientY - r.top;
+      head.classList.add("is-dragging");
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+    win.addEventListener("mouseup", persistBounds);
+
+    // 탭 바
+    var tabBar = el("div", { class: "connect-mt-tabs" });
+    win.appendChild(tabBar);
+
+    // 외부 변경 감지 배너 (D-3)
+    var extBanner = el("div", { class: "connect-mt-ext-banner" });
+    var extMsg = el("span", {}, ko ? "⚠ 이 파일이 외부에서 변경되었습니다." : "⚠ File changed externally.");
+    var extBtns = el("div", { style: "display:flex;gap:6px" });
+    var extReload = el("button", { type: "button", class: "connect-desktop-btn primary", style: "min-height:24px;padding:2px 8px;font-size:11.5px" }, ko ? "↻ 다시 불러오기" : "↻ Reload");
+    var extDismiss = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:2px 8px;font-size:11.5px" }, ko ? "무시" : "Dismiss");
+    extBtns.appendChild(extReload);
+    extBtns.appendChild(extDismiss);
+    extBanner.appendChild(extMsg);
+    extBanner.appendChild(extBtns);
+    win.appendChild(extBanner);
+
+    // 본문
+    var body = el("div", { class: "connect-dt-float-body" });
+    var bar = el("div", { class: "connect-dt-file-bar" });
+    var barLeft = el("div", { class: "connect-dt-file-bar-left" });
+    var modeBadge = el("span", { class: "connect-desktop-badge is-muted" }, "");
+    var pathSpan = el("span", { class: "connect-desktop-hint", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, "");
+    barLeft.appendChild(modeBadge);
+    barLeft.appendChild(pathSpan);
+    var barRight = el("div", { class: "connect-dt-file-bar-right" });
+    var findBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:2px 8px;font-size:11.5px", title: "Ctrl+F" }, "🔍");
+    var hlBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:2px 8px;font-size:11.5px" }, ko ? "🎨 강조" : "🎨 Highlight");
+    var revertBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:2px 8px;font-size:11.5px;display:none" }, ko ? "↩ 되돌리기" : "↩ Revert");
+    var modeBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:2px 8px;font-size:11.5px" }, "");
+    barRight.appendChild(findBtn);
+    barRight.appendChild(hlBtn);
+    barRight.appendChild(revertBtn);
+    barRight.appendChild(modeBtn);
+    bar.appendChild(barLeft);
+    bar.appendChild(barRight);
+    body.appendChild(bar);
+
+    // Ctrl+F 찾기 / 바꾸기 바
+    var findBar = el("div", { class: "connect-mt-findbar" });
+    var fIn = textInput("");
+    fIn.placeholder = ko ? "찾기 (Enter)" : "Find";
+    var rIn = textInput("");
+    rIn.placeholder = ko ? "바꾸기" : "Replace";
+    var fCount = el("span", { class: "connect-desktop-hint" }, "");
+    var fPrev = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 7px;font-size:11px" }, "↑");
+    var fNext = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 7px;font-size:11px" }, "↓");
+    var rOne = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 7px;font-size:11px" }, ko ? "바꾸기" : "Replace");
+    var rAll = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 7px;font-size:11px" }, ko ? "모두" : "All");
+    var fClose = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:1px 6px;font-size:11px" }, "✕");
+    [fIn, fPrev, fNext, fCount, rIn, rOne, rAll, fClose].forEach(function (x) { findBar.appendChild(x); });
+    body.appendChild(findBar);
+
+    // 줄 번호 + 텍스트에어리어 + 구문 강조 미리보기
+    var edWrap = el("div", { class: "connect-mt-editor-wrap" });
+    var gutter = el("div", { class: "connect-mt-gutter" }, "1");
+    var ta = el("textarea", { class: "connect-mt-textarea", spellcheck: "false" });
+    var hlPre = el("pre", { class: "connect-mt-highlight" });
+    edWrap.appendChild(gutter);
+    edWrap.appendChild(ta);
+    edWrap.appendChild(hlPre);
+    body.appendChild(edWrap);
+    win.appendChild(body);
+
+    // 하단 바
+    var foot = el("div", { class: "connect-dt-float-foot" });
+    var footLeft = el("div", { style: "display:flex;align-items:center;gap:10px;min-width:0;flex:1" });
+    var cursorInfo = el("span", { class: "connect-desktop-hint", style: "font-family:ui-monospace,Consolas,monospace;white-space:nowrap" }, "Ln 1, Col 1");
+    var statusEl = el("div", { class: "connect-desktop-status", role: "status" });
+    footLeft.appendChild(cursorInfo);
+    footLeft.appendChild(statusEl);
+    var actions = el("div", { class: "connect-desktop-actions", style: "margin-top:0" });
+    var forceBtn = el("button", { type: "button", class: "connect-desktop-btn danger", style: "display:none" }, ko ? "강제 덮어쓰기" : "Force Overwrite");
+    var saveBtn = el("button", { type: "button", class: "connect-desktop-btn primary", style: "display:none" }, ko ? "💾 저장 (Ctrl+S)" : "💾 Save (Ctrl+S)");
+    var insBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "💬 경로 넣기" : "💬 Insert Path");
+    actions.appendChild(forceBtn);
+    actions.appendChild(saveBtn);
+    actions.appendChild(insBtn);
+    foot.appendChild(footLeft);
+    foot.appendChild(actions);
+    win.appendChild(foot);
+
+    document.body.appendChild(win);
+    mtWin = win;
+
+    function curTab() {
+      for (var i = 0; i < mtTabs.length; i++) if (mtTabs[i].id === mtActiveId) return mtTabs[i];
+      return mtTabs[0] || null;
+    }
+
+    function updateGutterAndCursor() {
+      var val = ta.value || "";
+      var lineCount = val.split("\n").length;
+      var nums = [];
+      for (var i = 1; i <= lineCount; i++) nums.push(String(i));
+      gutter.textContent = nums.join("\n");
+      gutter.scrollTop = ta.scrollTop;
+      var pos = typeof ta.selectionStart === "number" ? ta.selectionStart : 0;
+      var before = val.substring(0, pos);
+      var ls = before.split("\n");
+      cursorInfo.textContent = "Ln " + ls.length + ", Col " + (ls[ls.length - 1].length + 1) + " · " + lineCount + (ko ? "줄" : " lines");
+    }
+
+    ta.addEventListener("scroll", function () { gutter.scrollTop = ta.scrollTop; });
+    ta.addEventListener("keyup", updateGutterAndCursor);
+    ta.addEventListener("click", updateGutterAndCursor);
+    ta.addEventListener("input", function () {
+      var t = curTab();
+      if (!t || !t.editing) return;
+      t.content = ta.value;
+      t.dirty = t.content !== t.origContent;
+      updateGutterAndCursor();
+      renderActiveTabUi();
+    });
+
+    function doSave(force) {
+      var t = curTab();
+      if (!t || !t.editing || t.saving) return;
+      t.saving = true;
+      t.conflict = false;
+      renderActiveTabUi();
+      statusEl.textContent = ko ? "저장하는 중…" : "Saving…";
+      statusEl.classList.remove("is-error");
+      post({
+        type: "desktop:saveFile",
+        path: t.path || t.relPath,
+        content: t.content,
+        mtimeMs: t.mtimeMs,
+        force: Boolean(force)
+      });
+    }
+
+    // 찾기 / 바꾸기 로직
+    var findMatchIdx = -1;
+    function runFind(dir) {
+      var q = fIn.value;
+      if (!q) { fCount.textContent = ""; return; }
+      var txt = ta.value || "";
+      var lowerTxt = txt.toLowerCase();
+      var lowerQ = q.toLowerCase();
+      var hits = [];
+      var idx = 0;
+      while ((idx = lowerTxt.indexOf(lowerQ, idx)) >= 0) {
+        hits.push(idx);
+        idx += lowerQ.length;
+      }
+      if (!hits.length) {
+        fCount.textContent = ko ? "0건" : "0";
+        return;
+      }
+      if (dir >= 0) findMatchIdx = (findMatchIdx + 1) % hits.length;
+      else findMatchIdx = (findMatchIdx - 1 + hits.length) % hits.length;
+      var pos = hits[findMatchIdx];
+      fCount.textContent = (findMatchIdx + 1) + "/" + hits.length;
+      ta.focus();
+      ta.setSelectionRange(pos, pos + q.length);
+      var lineNo = txt.substring(0, pos).split("\n").length;
+      ta.scrollTop = Math.max(0, (lineNo - 4) * 18.75);
+      updateGutterAndCursor();
+    }
+    fIn.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); runFind(ev.shiftKey ? -1 : 1); }
+      if (ev.key === "Escape") { findBar.classList.remove("is-open"); ta.focus(); }
+    });
+    fNext.addEventListener("click", function () { runFind(1); });
+    fPrev.addEventListener("click", function () { runFind(-1); });
+    rOne.addEventListener("click", function () {
+      var t = curTab();
+      if (!t || !t.editing || !fIn.value) return;
+      var s = ta.selectionStart, e = ta.selectionEnd;
+      if (ta.value.substring(s, e).toLowerCase() === fIn.value.toLowerCase()) {
+        ta.value = ta.value.substring(0, s) + rIn.value + ta.value.substring(e);
+        t.content = ta.value;
+        t.dirty = t.content !== t.origContent;
+        renderActiveTabUi();
+      }
+      runFind(1);
+    });
+    rAll.addEventListener("click", function () {
+      var t = curTab();
+      if (!t || !t.editing || !fIn.value) return;
+      var parts = ta.value.split(fIn.value);
+      if (parts.length <= 1) return;
+      ta.value = parts.join(rIn.value);
+      t.content = ta.value;
+      t.dirty = t.content !== t.origContent;
+      statusEl.textContent = (parts.length - 1) + (ko ? "곳을 바꿨습니다." : " replaced.");
+      updateGutterAndCursor();
+      renderActiveTabUi();
+    });
+    fClose.addEventListener("click", function () { findBar.classList.remove("is-open"); ta.focus(); });
+    findBtn.addEventListener("click", function () {
+      findBar.classList.toggle("is-open");
+      if (findBar.classList.contains("is-open")) { fIn.focus(); fIn.select(); }
+    });
+
+    ta.addEventListener("keydown", function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "f") {
+        ev.preventDefault();
+        findBar.classList.add("is-open");
+        fIn.focus();
+        fIn.select();
+        return;
+      }
+      var t = curTab();
+      if (!t || !t.editing) return;
+      if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "s") {
+        ev.preventDefault();
+        doSave(false);
+        return;
+      }
+      if (ev.key === "Tab") {
+        ev.preventDefault();
+        var s = ta.selectionStart, e = ta.selectionEnd;
+        ta.value = ta.value.substring(0, s) + "  " + ta.value.substring(e);
+        ta.selectionStart = ta.selectionEnd = s + 2;
+        t.content = ta.value;
+        t.dirty = t.content !== t.origContent;
+        renderActiveTabUi();
+      }
+    });
+
+    hlBtn.addEventListener("click", function () {
+      var t = curTab();
+      if (!t) return;
+      t.highlight = !t.highlight;
+      renderActiveTabUi();
+    });
+    revertBtn.addEventListener("click", function () {
+      var t = curTab();
+      if (!t) return;
+      t.content = t.origContent;
+      t.dirty = false;
+      t.conflict = false;
+      ta.value = t.content;
+      statusEl.textContent = ko ? "원래 내용으로 되돌렸습니다." : "Reverted.";
+      updateGutterAndCursor();
+      renderActiveTabUi();
+    });
+    modeBtn.addEventListener("click", function () {
+      var t = curTab();
+      if (!t || !t.editable) return;
+      if (t.editing && t.dirty) {
+        if (!window.confirm(ko ? "저장하지 않은 변경을 버리고 미리보기로 전환할까요?" : "Discard changes?")) return;
+        t.content = t.origContent;
+        t.dirty = false;
+      }
+      t.editing = !t.editing;
+      if (t.editing) t.highlight = false;
+      renderActiveTabUi();
+      if (t.editing) ta.focus();
+    });
+    saveBtn.addEventListener("click", function () { doSave(false); });
+    forceBtn.addEventListener("click", function () { doSave(true); });
+    insBtn.addEventListener("click", function () {
+      var t = curTab();
+      if (t) I.insertFileIntoChatInput(t.relPath || t.name);
+    });
+    extReload.addEventListener("click", function () {
+      var t = curTab();
+      if (!t) return;
+      t.externalChanged = false;
+      post({ type: "desktop:previewFile", path: t.path || t.relPath, edit: t.editing });
+    });
+    extDismiss.addEventListener("click", function () {
+      var t = curTab();
+      if (!t) return;
+      t.externalChanged = false;
+      renderActiveTabUi();
+    });
+
+    function closeTab(id) {
+      var idx = -1;
+      for (var i = 0; i < mtTabs.length; i++) if (mtTabs[i].id === id) { idx = i; break; }
+      if (idx < 0) return false;
+      if (mtTabs[idx].dirty) {
+        if (!window.confirm(ko ? "'" + mtTabs[idx].name + "' 의 저장하지 않은 변경을 버릴까요?" : "Discard unsaved changes?")) return false;
+      }
+      mtTabs.splice(idx, 1);
+      if (!mtTabs.length) {
+        persistBounds();
+        win.remove();
+        mtWin = null;
+        mtActiveId = null;
+        return true;
+      }
+      if (mtActiveId === id) {
+        mtActiveId = mtTabs[Math.min(idx, mtTabs.length - 1)].id;
+      }
+      renderActiveTabUi();
+      return true;
+    }
+
+    closeAllBtn.addEventListener("click", function () {
+      var hasDirty = mtTabs.some(function (t) { return t.dirty; });
+      if (hasDirty && !window.confirm(ko ? "저장하지 않은 파일이 있습니다. 창을 닫으시겠습니까?" : "Unsaved files exist. Close window?")) return;
+      persistBounds();
+      mtTabs = [];
+      mtActiveId = null;
+      win.remove();
+      mtWin = null;
+    });
+
+    function renderActiveTabUi() {
+      tabBar.innerHTML = "";
+      mtTabs.forEach(function (t) {
+        var tab = el("div", { class: "connect-mt-tab" + (t.id === mtActiveId ? " is-active" : ""), title: t.relPath || t.path });
+        tab.appendChild(el("span", {}, I.fileIconFor(t.name)));
+        tab.appendChild(el("span", { style: "overflow:hidden;text-overflow:ellipsis" }, (t.dirty ? "● " : "") + t.name));
+        var x = el("button", { type: "button", class: "connect-mt-tab-x", "aria-label": "close" }, "×");
+        x.addEventListener("click", function (ev) { ev.stopPropagation(); closeTab(t.id); });
+        tab.appendChild(x);
+        tab.addEventListener("click", function () { mtActiveId = t.id; renderActiveTabUi(); });
+        tabBar.appendChild(tab);
+      });
+
+      var t = curTab();
+      if (!t) return;
+      titleEl.textContent = (t.dirty ? "● " : "") + (t.relPath || t.name) + (typeof t.size === "number" ? " (" + I.fmtBytes(t.size) + ")" : "");
+      pathSpan.textContent = t.path || t.relPath || "";
+      pathSpan.title = t.path || "";
+      extBanner.classList.toggle("is-show", Boolean(t.externalChanged));
+
+      if (!t.ok) {
+        ta.value = "";
+        ta.readOnly = true;
+        ta.style.display = "block";
+        hlPre.style.display = "none";
+        statusEl.textContent = t.error || (ko ? "파일을 열 수 없습니다." : "Cannot open file.");
+        statusEl.classList.add("is-error");
+        saveBtn.style.display = "none";
+        modeBtn.style.display = "none";
+        revertBtn.style.display = "none";
+        return;
+      }
+
+      if (ta.value !== t.content) ta.value = t.content;
+      ta.readOnly = !t.editing;
+      ta.classList.toggle("is-editing", t.editing);
+      modeBadge.textContent = t.editing
+        ? (t.dirty ? (ko ? "✏ 편집 중 (수정됨)" : "✏ Editing*") : (ko ? "✏ 편집 모드" : "✏ Edit"))
+        : (ko ? "👁 미리보기" : "👁 Preview");
+      modeBadge.className = "connect-desktop-badge" + (t.editing ? "" : " is-muted");
+      modeBtn.style.display = t.editable ? "inline-flex" : "none";
+      modeBtn.textContent = t.editing ? (ko ? "👁 미리보기" : "👁 Preview") : (ko ? "✏ 편집" : "✏ Edit");
+      revertBtn.style.display = (t.editing && t.dirty) ? "inline-flex" : "none";
+      saveBtn.style.display = t.editing ? "inline-flex" : "none";
+      saveBtn.disabled = t.saving || !t.dirty;
+      forceBtn.style.display = t.conflict ? "inline-flex" : "none";
+
+      // 구문 강조 뷰 토글 (미리보기 모드에서 활성)
+      var showHl = Boolean(t.highlight && !t.editing);
+      hlBtn.style.display = t.editing ? "none" : "inline-flex";
+      hlBtn.classList.toggle("primary", showHl);
+      if (showHl) {
+        hlPre.innerHTML = highlightCode(t.content, t.name);
+        ta.style.display = "none";
+        hlPre.style.display = "block";
+      } else {
+        ta.style.display = "block";
+        hlPre.style.display = "none";
+      }
+      updateGutterAndCursor();
+    }
+
+    mtUi = {
+      render: renderActiveTabUi,
+      ta: ta,
+      statusEl: statusEl,
+      jumpToLine: function (lineNo) {
+        if (!lineNo || lineNo < 1) return;
+        var lines = (ta.value || "").split("\n");
+        var pos = 0;
+        for (var i = 0; i < Math.min(lineNo - 1, lines.length); i++) pos += lines[i].length + 1;
+        var end = pos + (lines[lineNo - 1] || "").length;
+        ta.focus();
+        ta.setSelectionRange(pos, end);
+        ta.scrollTop = Math.max(0, (lineNo - 5) * 18.75);
+        updateGutterAndCursor();
+      }
+    };
+    return win;
+  }
+
+  function showMultiTabFileEditor(report) {
+    report = report || {};
+    I.closeContextMenu();
+    closeEnhCtx();
+    var win = ensureMultiTabWindow();
+    win.classList.remove("is-minimized");
+    var id = report.path || report.relPath || ("tab-" + Date.now());
+    var existing = null;
+    for (var i = 0; i < mtTabs.length; i++) if (mtTabs[i].id === id) { existing = mtTabs[i]; break; }
+    var editable = Boolean(report.ok && report.editable !== false && !report.truncated && !report.readonly);
+    if (existing) {
+      if (!existing.dirty) {
+        existing.ok = Boolean(report.ok);
+        existing.origContent = report.content || "";
+        existing.content = report.content || "";
+        existing.mtimeMs = typeof report.mtimeMs === "number" ? report.mtimeMs : existing.mtimeMs;
+        existing.size = typeof report.size === "number" ? report.size : existing.size;
+        existing.externalChanged = false;
+      }
+      if (report.startEdit && editable) {
+        existing.editing = true;
+        existing.highlight = false;
+      }
+      mtActiveId = existing.id;
+    } else {
+      mtTabs.push({
+        id: id,
+        ok: Boolean(report.ok),
+        error: report.error || "",
+        name: report.name || report.relPath || "file",
+        path: report.path || "",
+        relPath: report.relPath || report.name || "",
+        size: typeof report.size === "number" ? report.size : null,
+        mtimeMs: typeof report.mtimeMs === "number" ? report.mtimeMs : null,
+        editable: editable,
+        editing: Boolean(editable && report.startEdit),
+        highlight: !report.startEdit,
+        origContent: report.content || "",
+        content: report.content || "",
+        dirty: false,
+        saving: false,
+        conflict: false,
+        externalChanged: false
+      });
+      mtActiveId = id;
+    }
+    if (mtUi) {
+      mtUi.statusEl.textContent = "";
+      mtUi.statusEl.classList.remove("is-error");
+      mtUi.render();
+      if (state.pendingJumpLine && (state.pendingJumpLine.path === report.path || state.pendingJumpLine.path === report.relPath)) {
+        var ln = state.pendingJumpLine.line;
+        state.pendingJumpLine = null;
+        setTimeout(function () { mtUi && mtUi.jumpToLine(ln); }, 30);
+      } else if (editable && report.startEdit) {
+        mtUi.ta.focus();
+      }
+    }
+  }
+
+  function onFileSaved(res) {
+    res = res || {};
+    var tab = null;
+    for (var i = 0; i < mtTabs.length; i++) {
+      if (mtTabs[i].path === res.path || mtTabs[i].relPath === res.path) { tab = mtTabs[i]; break; }
+    }
+    if (!tab) return;
+    tab.saving = false;
+    if (res.ok) {
+      tab.origContent = tab.content;
+      tab.dirty = false;
+      tab.conflict = false;
+      tab.externalChanged = false;
+      if (typeof res.mtimeMs === "number") tab.mtimeMs = res.mtimeMs;
+      if (typeof res.size === "number") tab.size = res.size;
+      if (mtUi) { mtUi.statusEl.textContent = ko ? "저장했습니다." : "Saved."; mtUi.statusEl.classList.remove("is-error"); }
+    } else if (res.conflict) {
+      tab.conflict = true;
+      if (typeof res.mtimeMs === "number") tab.mtimeMs = res.mtimeMs;
+      if (mtUi) { mtUi.statusEl.textContent = res.error || (ko ? "외부 변경 충돌" : "External conflict"); mtUi.statusEl.classList.add("is-error"); }
+    } else if (mtUi) {
+      mtUi.statusEl.textContent = res.error || (ko ? "저장 실패" : "Save failed");
+      mtUi.statusEl.classList.add("is-error");
+    }
+    if (mtUi) mtUi.render();
+  }
+
+  // ── B-1: 시각적 Diff & 체크포인트 브라우저 모달 ──────────────────────────────
+  function openDiffModal(report) {
+    report = report || {};
+    var shell = I.createModalShell(ko ? "AI 변경 Diff · 체크포인트 브라우저" : "Visual Diff & Checkpoints");
+    shell.box.classList.add("connect-vsc-modal");
+    var body = el("div", { style: "display:flex;flex-direction:column;flex:1 1 auto;min-height:0;padding:12px 16px;gap:10px;overflow:hidden" });
+
+    // 상단 체크포인트 선택 & Undo/Redo 버튼
+    var topBar = el("div", { style: "display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px" });
+    var cpSel = el("select", { class: "connect-desktop-select", style: "max-width:360px" });
+    var cps = state.undoStatus.checkpoints || [];
+    if (!cps.length) {
+      cpSel.appendChild(el("option", { value: "" }, ko ? "(기록된 체크포인트 없음)" : "(No checkpoints)"));
+    } else {
+      cps.forEach(function (cp, idx) {
+        var label = "#" + (cps.length - idx) + " · " + (cp.fileCount || 0) + (ko ? "개 파일" : " files") + " (" + (cp.status || "") + ")";
+        var opt = el("option", { value: cp.id }, label);
+        if (cp.id === report.checkpointId) opt.selected = true;
+        cpSel.appendChild(opt);
+      });
+    }
+    cpSel.addEventListener("change", function () {
+      post({ type: "desktop:getUndoDiff", checkpointId: cpSel.value });
+    });
+    var btnRow = el("div", { style: "display:flex;gap:6px" });
+    var uBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "↩ 최근 변경 되돌리기 (Undo)" : "↩ Undo");
+    uBtn.disabled = !(state.undoStatus.undoCount > 0);
+    uBtn.addEventListener("click", function () { post({ type: "desktop:runUndo" }); I.closeModal(); });
+    var rBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "↪ 다시 적용 (Redo)" : "↪ Redo");
+    rBtn.disabled = !(state.undoStatus.redoCount > 0);
+    rBtn.addEventListener("click", function () { post({ type: "desktop:runRedo" }); I.closeModal(); });
+    btnRow.appendChild(uBtn);
+    btnRow.appendChild(rBtn);
+    topBar.appendChild(cpSel);
+    topBar.appendChild(btnRow);
+    body.appendChild(topBar);
+
+    var files = Array.isArray(report.files) ? report.files : [];
+    if (!report.ok || !files.length) {
+      body.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:28px;text-align:center" },
+        report.error || (ko ? "AI 가 수정한 파일 체크포인트가 아직 없습니다." : "No file change checkpoints yet.")
+      ));
+    } else {
+      var fileTabs = el("div", { style: "display:flex;gap:6px;flex-wrap:wrap" });
+      var diffScroll = el("div", { style: "flex:1 1 auto;min-height:0;overflow:auto;border:1px solid var(--line);border-radius:6px;background:var(--surface-sunken,#0d1015)" });
+
+      function showFileDiff(idx) {
+        var f = files[idx];
+        Array.prototype.forEach.call(fileTabs.children, function (c, i) {
+          c.classList.toggle("primary", i === idx);
+        });
+        diffScroll.innerHTML = "";
+        var tbl = el("table", { class: "connect-diff-table" });
+        var tb = el("tbody");
+        (f.lines || []).forEach(function (ln) {
+          var tr = el("tr", { class: ln.op === "add" ? "connect-diff-row-add" : (ln.op === "del" ? "connect-diff-row-del" : "") });
+          tr.appendChild(el("td", { class: "connect-diff-ln" }, ln.oldLine ? String(ln.oldLine) : ""));
+          tr.appendChild(el("td", { class: "connect-diff-ln" }, ln.newLine ? String(ln.newLine) : ""));
+          tr.appendChild(el("td", { class: "connect-diff-op" }, ln.op === "add" ? "+" : (ln.op === "del" ? "-" : " ")));
+          tr.appendChild(el("td", { class: "connect-diff-txt" }, ln.text || ""));
+          tb.appendChild(tr);
+        });
+        tbl.appendChild(tb);
+        diffScroll.appendChild(tbl);
+      }
+
+      files.forEach(function (f, idx) {
+        var b = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:28px;padding:3px 10px;font-size:12px" },
+          f.path + " (+" + (f.added || 0) + " / -" + (f.removed || 0) + ")"
+        );
+        b.addEventListener("click", function () { showFileDiff(idx); });
+        fileTabs.appendChild(b);
+      });
+      body.appendChild(fileTabs);
+      body.appendChild(diffScroll);
+      showFileDiff(0);
+    }
+
+    var foot = el("div", { class: "connect-desktop-actions" });
+    var closeBtn = el("button", { type: "button" }, I.TEXT.close);
+    closeBtn.addEventListener("click", I.closeModal);
+    foot.appendChild(closeBtn);
+    body.appendChild(foot);
+    shell.box.appendChild(body);
+    I.mountModal(shell);
+  }
+
+  // ── B-4: 하단 내장 실행 터미널 드로어 ───────────────────────────────────────
+  var termDrawer = null;
+  var termOut = null;
+  var termIn = null;
+  var termAskFixBtn = null;
+  var lastTermFailure = null;
+
+  function ensureTerminalDrawer() {
+    if (termDrawer) return termDrawer;
+    var mainEl = document.querySelector("main.main");
+    if (!mainEl) return null;
+    ensureEnhancementStyle();
+
+    var drawer = el("section", { class: "connect-term-drawer", id: "connectEnhTermDrawer" });
+    var head = el("div", { class: "connect-term-head" });
+    head.appendChild(el("span", {}, ko ? ">_ 작업 폴더 내장 터미널 (PowerShell)" : ">_ Integrated Terminal"));
+    var hBtns = el("div", { style: "display:flex;align-items:center;gap:6px" });
+    termAskFixBtn = el("button", {
+      type: "button",
+      class: "connect-desktop-btn primary",
+      style: "min-height:24px;padding:2px 8px;font-size:11.5px;display:none"
+    }, ko ? "🤖 AI에게 오류 수정 요청" : "🤖 Ask AI to Fix Error");
+    termAskFixBtn.addEventListener("click", function () {
+      if (!lastTermFailure) return;
+      var inp = document.getElementById("input");
+      if (!inp) return;
+      inp.value = "터미널에서 `" + lastTermFailure.command + "` 실행이 종료 코드 " + lastTermFailure.exitCode +
+        " 로 실패했습니다. 아래 오류 로그를 분석하고 수정해줘:\n\n```\n" +
+        (lastTermFailure.stderr || lastTermFailure.stdout || "").slice(0, 3500) + "\n```";
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+      inp.focus();
+    });
+    var clearBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:2px 8px;font-size:11.5px" }, ko ? "지우기" : "Clear");
+    clearBtn.addEventListener("click", function () {
+      if (termOut) termOut.textContent = "";
+      termAskFixBtn.style.display = "none";
+    });
+    var closeBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:2px 8px;font-size:11.5px" }, "✕");
+    closeBtn.addEventListener("click", function () { drawer.classList.remove("is-open"); });
+    hBtns.appendChild(termAskFixBtn);
+    hBtns.appendChild(clearBtn);
+    hBtns.appendChild(closeBtn);
+    head.appendChild(hBtns);
+
+    termOut = el("div", { class: "connect-term-out" }, ko ? "작업 폴더에서 명령을 실행합니다. 예: cargo test, npm test, git status\n" : "Run commands in workspace.\n");
+    var form = el("form", { class: "connect-term-form" });
+    form.appendChild(el("span", { style: "color:var(--accent-fg,#28b6a6);font-weight:700;font-family:monospace" }, "$"));
+    termIn = textInput("");
+    termIn.placeholder = ko ? "명령 입력 후 Enter (↑/↓ 이전 명령)" : "Type command and press Enter";
+    var runBtn = el("button", { type: "submit", class: "connect-desktop-btn primary", style: "min-height:30px;padding:4px 12px;font-size:12px" }, ko ? "실행" : "Run");
+    form.appendChild(termIn);
+    form.appendChild(runBtn);
+
+    termIn.addEventListener("keydown", function (ev) {
+      if (ev.key === "ArrowUp" && state.terminalHistory.length) {
+        ev.preventDefault();
+        state.terminalHistIdx = Math.max(0, state.terminalHistIdx - 1);
+        termIn.value = state.terminalHistory[state.terminalHistIdx] || "";
+      } else if (ev.key === "ArrowDown" && state.terminalHistory.length) {
+        ev.preventDefault();
+        state.terminalHistIdx = Math.min(state.terminalHistory.length, state.terminalHistIdx + 1);
+        termIn.value = state.terminalHistory[state.terminalHistIdx] || "";
+      }
+    });
+
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var cmd = termIn.value.trim();
+      if (!cmd || state.terminalRunning) return;
+      state.terminalRunning = true;
+      state.terminalHistory.push(cmd);
+      state.terminalHistIdx = state.terminalHistory.length;
+      termIn.value = "";
+      termAskFixBtn.style.display = "none";
+      termOut.textContent += "\n$ " + cmd + "\n";
+      termOut.scrollTop = termOut.scrollHeight;
+      post({ type: "desktop:runTerminalCmd", command: cmd });
+    });
+
+    drawer.appendChild(head);
+    drawer.appendChild(termOut);
+    drawer.appendChild(form);
+    mainEl.appendChild(drawer);
+    termDrawer = drawer;
+    return drawer;
+  }
+
+  function toggleTerminalDrawer() {
+    var d = ensureTerminalDrawer();
+    if (!d) return;
+    var open = d.classList.toggle("is-open");
+    if (open && termIn) termIn.focus();
+  }
+
+  function onTerminalResult(res) {
+    res = res || {};
+    state.terminalRunning = false;
+    ensureTerminalDrawer();
+    if (!termOut) return;
+    if (res.stdout) termOut.textContent += res.stdout;
+    if (res.stderr) termOut.textContent += (res.stdout && !res.stdout.endsWith("\n") ? "\n" : "") + res.stderr;
+    termOut.textContent += "\n[exit " + res.exitCode + " · " + (res.elapsedMs || 0) + "ms" + (res.timedOut ? " · TIMEOUT" : "") + "]\n";
+    termOut.scrollTop = termOut.scrollHeight;
+    if (!res.ok) {
+      lastTermFailure = res;
+      if (termAskFixBtn) termAskFixBtn.style.display = "inline-flex";
+    }
+  }
+
+  // ── B-4: 신뢰 규칙(trust.json) 관리 모달 ────────────────────────────────────
+  function openTrustRulesModal(report) {
+    report = report || {};
+    var rules = Array.isArray(report.rules) ? report.rules : [];
+    var shell = I.createModalShell(ko ? "권한 신뢰 규칙 관리 (trust.json)" : "Trust Rules Manager");
+    var wrap = el("div", { class: "connect-desktop-form" });
+    wrap.appendChild(el("div", { class: "connect-desktop-hint" },
+      ko ? "Allow Always 로 승인된 도구 범위 목록입니다. 삭제 명령과 작업공간 밖 쓰기는 규칙과 무관하게 항상 확인합니다."
+         : "Tool scopes remembered via Allow Always. Destructive commands and outside-workspace writes always ask."
+    ));
+    if (!rules.length) {
+      wrap.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:18px;text-align:center" },
+        ko ? "저장된 신뢰 규칙이 없습니다." : "No saved trust rules."
+      ));
+    } else {
+      rules.forEach(function (r) {
+        var card = el("div", { class: "connect-desktop-card" });
+        var top = el("div", { class: "connect-desktop-card-top" });
+        var info = el("div", { class: "connect-desktop-card-info" });
+        info.appendChild(el("strong", { style: "font-family:ui-monospace,Consolas,monospace" }, r.scope));
+        if (r.trustedAt) info.appendChild(el("div", { class: "connect-desktop-hint" }, "trustedAt: " + r.trustedAt));
+        var del = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "제거" : "Remove");
+        del.addEventListener("click", function () { post({ type: "desktop:removeTrustRule", scope: r.scope }); });
+        top.appendChild(info);
+        top.appendChild(del);
+        card.appendChild(top);
+        wrap.appendChild(card);
+      });
+    }
+    var acts = el("div", { class: "connect-desktop-actions" });
+    if (rules.length) {
+      var clr = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "전체 초기화" : "Clear All");
+      clr.addEventListener("click", function () {
+        if (!window.confirm(ko ? "모든 신뢰 규칙을 초기화하시겠습니까?" : "Clear all trust rules?")) return;
+        post({ type: "desktop:clearTrustRules" });
+      });
+      acts.appendChild(clr);
+    }
+    var closeB = el("button", { type: "button" }, I.TEXT.close);
+    closeB.addEventListener("click", I.closeModal);
+    acts.appendChild(closeB);
+    wrap.appendChild(acts);
+    shell.box.appendChild(wrap);
+    I.mountModal(shell);
+  }
+
+  // ── B-5: 커맨드 팔레트 (Ctrl+K) & 빠른 파일 열기 (Ctrl+P) ────────────────────
+  var cmdBackdrop = null;
+  function closeCommandPalette() {
+    if (cmdBackdrop) { cmdBackdrop.remove(); cmdBackdrop = null; }
+  }
+
+  function openCommandPalette(initialMode) {
+    closeCommandPalette();
+    ensureEnhancementStyle();
+    var mode = initialMode || "commands"; // "commands" | "files"
+    var bd = el("div", { class: "connect-cmd-backdrop" });
+    var box = el("div", { class: "connect-cmd-box", role: "dialog", "aria-modal": "true" });
+    var input = el("input", {
+      type: "text",
+      class: "connect-cmd-input",
+      placeholder: mode === "files"
+        ? (ko ? "작업 폴더 파일 빠른 열기… (ESC 닫기)" : "Quick Open file…")
+        : (ko ? "명령어 또는 슬래시 워크플로 검색… (파일 열기: Ctrl+P)" : "Search commands & workflows…")
+    });
+    var list = el("div", { class: "connect-cmd-list" });
+    box.appendChild(input);
+    box.appendChild(list);
+    bd.appendChild(box);
+    document.body.appendChild(bd);
+    cmdBackdrop = bd;
+    bd.addEventListener("mousedown", function (ev) { if (ev.target === bd) closeCommandPalette(); });
+
+    var baseActions = [
+      { title: ko ? "⚙ 설정 열기" : "⚙ Open Settings", kbd: "", run: function () { post({ type: "openSettings" }); } },
+      { title: ko ? "🖥 서버 프로필 관리" : "🖥 Server Profiles", kbd: "", run: function () { post({ type: "pickProfile" }); } },
+      { title: ko ? "🔗 MCP 서버 대시보드" : "🔗 MCP Server Dashboard", kbd: "", run: function () { post({ type: "desktop:getMcpView" }); } },
+      { title: ko ? "🧠 Second Brain 노트 브라우저" : "🧠 Second Brain Notes", kbd: "", run: function () { post({ type: "selectSecondBrainFolder" }); } },
+      { title: ko ? "🧩 스킬 관리" : "🧩 Manage Skills", kbd: "", run: function () { post({ type: "manageSkills" }); } },
+      { title: ko ? "± AI 변경 Diff / 체크포인트 보기" : "± Visual Diff Browser", kbd: "", run: function () { post({ type: "desktop:getUndoDiff", checkpointId: "" }); } },
+      { title: ko ? "↩ 최근 변경 되돌리기 (Undo)" : "↩ Undo", kbd: "", run: function () { post({ type: "desktop:runUndo" }); } },
+      { title: ko ? "↪ 되돌린 변경 다시 적용 (Redo)" : "↪ Redo", kbd: "", run: function () { post({ type: "desktop:runRedo" }); } },
+      { title: ko ? ">_ 내장 터미널 열기/닫기" : ">_ Toggle Terminal", kbd: "Ctrl+`", run: toggleTerminalDrawer },
+      { title: ko ? "📊 활동 이력 및 성능 대시보드" : "📊 Run History", kbd: "", run: function () { post({ type: "desktop:getRunHistory", limit: 40 }); } },
+      { title: ko ? "🛡 권한 신뢰 규칙 관리" : "🛡 Trust Rules", kbd: "", run: function () { post({ type: "desktop:getTrustRules" }); } },
+      { title: ko ? "✨ 프롬프트 라이브러리 편집" : "✨ Prompt Library", kbd: "", run: openPromptLibraryModal },
+      { title: ko ? "🌓 다크 / 라이트 / 시스템 테마 전환" : "🌓 Toggle Theme", kbd: "", run: function () { applyTheme(state.theme === "dark" ? "light" : (state.theme === "light" ? "system" : "dark"), true); } },
+      { title: ko ? "📁 작업 폴더 지정" : "📁 Select Workspace Folder", kbd: "", run: function () { post({ type: "desktop:pickWorkspaceFolder" }); } },
+      { title: ko ? "📄 새 파일 만들기" : "📄 New File", kbd: "", run: function () { promptCreateEntry("file", ""); } },
+      { title: ko ? "🔍 프로젝트 전체 내용 검색" : "🔍 Search in Workspace", kbd: "Ctrl+Shift+F", run: function () { if (searchPaneDom) { searchPaneDom.tSearch.click(); searchPaneDom.sIn.focus(); } } },
+      { title: ko ? "💬 새 대화 시작" : "💬 New Chat", kbd: "", run: function () { post({ type: "newChat" }); } },
+      { title: ko ? "💾 현재 대화 Markdown 내보내기" : "💾 Export Chat", kbd: "", run: function () { post({ type: "exportChat" }); } }
+    ];
+    (state.slashCommands || []).forEach(function (c) {
+      baseActions.push({
+        title: c.name + " — " + (c.description || ""),
+        kbd: "slash",
+        run: function () {
+          var inp = document.getElementById("input");
+          if (inp) { inp.value = c.name + " "; inp.focus(); }
+        }
+      });
+    });
+
+    var shown = [];
+    var selIdx = 0;
+
+    function renderList() {
+      var q = input.value.trim().toLowerCase();
+      list.innerHTML = "";
+      if (mode === "files") {
+        var files = flattenWorkspaceFiles(I.explorerState.tree || []);
+        shown = files.filter(function (f) {
+          return !q || String(f.relPath || f.name).toLowerCase().indexOf(q) >= 0;
+        }).slice(0, 30).map(function (f) {
+          return {
+            title: I.fileIconFor(f.name) + " " + (f.relPath || f.name),
+            kbd: I.fmtBytes(f.size),
+            run: function () { post({ type: "desktop:previewFile", path: f.path || f.relPath, edit: true }); }
+          };
+        });
+      } else {
+        shown = baseActions.filter(function (a) {
+          return !q || a.title.toLowerCase().indexOf(q) >= 0;
+        }).slice(0, 24);
+      }
+      if (selIdx >= shown.length) selIdx = 0;
+      shown.forEach(function (it, i) {
+        var btn = el("button", { type: "button", class: "connect-cmd-row" + (i === selIdx ? " is-sel" : "") });
+        btn.appendChild(el("span", {}, it.title));
+        if (it.kbd) btn.appendChild(el("span", { class: "connect-cmd-kbd" }, it.kbd));
+        btn.addEventListener("click", function () { closeCommandPalette(); it.run(); });
+        list.appendChild(btn);
+      });
+    }
+
+    input.addEventListener("input", function () { selIdx = 0; renderList(); });
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") { ev.preventDefault(); closeCommandPalette(); }
+      else if (ev.key === "ArrowDown" && shown.length) { ev.preventDefault(); selIdx = (selIdx + 1) % shown.length; renderList(); }
+      else if (ev.key === "ArrowUp" && shown.length) { ev.preventDefault(); selIdx = (selIdx - 1 + shown.length) % shown.length; renderList(); }
+      else if (ev.key === "Enter" && shown.length) { ev.preventDefault(); var act = shown[selIdx]; closeCommandPalette(); act.run(); }
+    });
+    renderList();
+    input.focus();
+  }
+
+  // 전역 단축키 (Ctrl+K, Ctrl+Shift+P, Ctrl+P, Ctrl+`, Ctrl+Shift+F)
+  document.addEventListener("keydown", function (ev) {
+    var k = String(ev.key || "").toLowerCase();
+    if ((ev.ctrlKey || ev.metaKey) && k === "k") {
+      ev.preventDefault();
+      openCommandPalette("commands");
+    } else if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && k === "p") {
+      ev.preventDefault();
+      openCommandPalette("commands");
+    } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && k === "p") {
+      ev.preventDefault();
+      openCommandPalette("files");
+    } else if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && k === "f") {
+      ev.preventDefault();
+      if (searchPaneDom) { searchPaneDom.tSearch.click(); searchPaneDom.sIn.focus(); }
+    } else if ((ev.ctrlKey || ev.metaKey) && (ev.key === "`" || ev.code === "Backquote")) {
+      ev.preventDefault();
+      toggleTerminalDrawer();
+    }
+  });
+
+  // ── C-1: MCP 서버 전용 관리 대시보드 모달 ────────────────────────────────────
+  function openMcpDashboard(report) {
+    report = report || {};
+    var servers = Array.isArray(report.servers) ? report.servers : [];
+    var shell = I.createModalShell(ko ? "MCP 서버 관리 대시보드" : "MCP Server Dashboard");
+    var wrap = el("div", { class: "connect-desktop-form" });
+
+    // 전역 활성화 토글
+    var topRow = el("div", { style: "display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:6px;border:1px solid var(--line);background:var(--panel-2)" });
+    var chkLab = el("label", { style: "display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-weight:600" });
+    var globChk = el("input", { type: "checkbox" });
+    globChk.checked = report.enabled !== false;
+    globChk.addEventListener("change", function () {
+      post({ type: "desktop:setMcpEnabled", enabled: globChk.checked });
+    });
+    chkLab.appendChild(globChk);
+    chkLab.appendChild(el("span", {}, ko ? "MCP 외부 도구 연동 활성화" : "Enable MCP Integration"));
+    topRow.appendChild(chkLab);
+    topRow.appendChild(el("span", { class: "connect-desktop-hint" }, servers.length + (ko ? "개 서버 등록됨" : " servers")));
+    wrap.appendChild(topRow);
+
+    var testResultBox = el("div", { class: "connect-desktop-status", style: "white-space:pre-wrap;font-family:ui-monospace,Consolas,monospace;font-size:11.5px" });
+
+    // 서버 목록 카드
+    var editingOrig = null;
+    var fName = textInput(""), fTrans = select(["stdio", "http"], "stdio");
+    var fCmd = textInput(""), fArgs = textInput(""), fUrl = textInput("");
+
+    servers.forEach(function (srv) {
+      var card = el("div", { class: "connect-desktop-card" + (srv.enabled ? " is-active" : "") });
+      var top = el("div", { class: "connect-desktop-card-top" });
+      var info = el("div", { class: "connect-desktop-card-info" });
+      var trow = el("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" });
+      trow.appendChild(el("strong", {}, srv.name));
+      trow.appendChild(el("span", { class: "connect-desktop-badge is-muted" }, srv.transport || "stdio"));
+      trow.appendChild(el("span", { class: "connect-desktop-badge" + (srv.enabled ? "" : " is-muted") }, srv.state || (srv.enabled ? "configured" : "disabled")));
+      info.appendChild(trow);
+      var detail = srv.transport === "http"
+        ? (srv.url || "")
+        : ((srv.command || "") + " " + (Array.isArray(srv.args) ? srv.args.join(" ") : ""));
+      info.appendChild(el("div", { class: "connect-desktop-hint" }, detail.trim()));
+      if (srv.error) info.appendChild(el("div", { class: "connect-desktop-status is-error" }, srv.error));
+      top.appendChild(info);
+
+      var btns = el("div", { class: "connect-desktop-card-btns" });
+      var togBtn = el("button", { type: "button", class: "connect-desktop-btn" }, srv.enabled ? (ko ? "끄기" : "Disable") : (ko ? "켜기" : "Enable"));
+      togBtn.addEventListener("click", function () {
+        post({ type: "desktop:toggleMcpServer", name: srv.name, enabled: !srv.enabled });
+      });
+      var testBtn = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "🧪 연결 테스트" : "🧪 Test");
+      testBtn.addEventListener("click", function () {
+        testBtn.disabled = true;
+        testResultBox.className = "connect-desktop-status";
+        testResultBox.textContent = ko ? ("'" + srv.name + "' 서버에 연결하고 도구 목록을 조회하는 중…") : "Testing MCP server…";
+        state.mcpTestCb = function (res) {
+          testBtn.disabled = false;
+          if (res && res.ok) {
+            var tnames = (res.tools || []).map(function (t) { return t.name; }).join(", ");
+            testResultBox.style.color = "var(--success-fg,#64d27f)";
+            testResultBox.textContent = "✓ [" + res.name + "] " + (ko ? "연결 성공 (" : "Connected (") + res.elapsedMs + "ms · " +
+              (ko ? "도구 " : "tools: ") + res.toolCount + (ko ? "개)" : ")") + (tnames ? "\n" + tnames : "");
+          } else {
+            testResultBox.style.color = "";
+            testResultBox.className = "connect-desktop-status is-error";
+            testResultBox.textContent = "✗ [" + (res && res.name || srv.name) + "] " + ((res && res.error) || "Failed");
+          }
+        };
+        post({ type: "desktop:testMcpServer", name: srv.name });
+      });
+      var edBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "수정" : "Edit");
+      edBtn.addEventListener("click", function () {
+        editingOrig = srv.name;
+        fName.value = srv.name || "";
+        fTrans.value = srv.transport || "stdio";
+        fCmd.value = srv.command || "";
+        fArgs.value = Array.isArray(srv.args) ? srv.args.join(" ") : "";
+        fUrl.value = srv.url || "";
+        fName.focus();
+      });
+      var delBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
+      delBtn.addEventListener("click", function () {
+        if (!window.confirm(ko ? "MCP 서버 '" + srv.name + "' 을(를) 삭제할까요?" : "Delete MCP server?")) return;
+        post({ type: "desktop:deleteMcpServer", name: srv.name });
+      });
+      [togBtn, testBtn, edBtn, delBtn].forEach(function (b) { btns.appendChild(b); });
+      top.appendChild(btns);
+      card.appendChild(top);
+      wrap.appendChild(card);
+    });
+    wrap.appendChild(testResultBox);
+
+    // 추가 / 수정 폼
+    var form = el("form", { class: "connect-desktop-section" });
+    form.appendChild(el("div", { class: "connect-desktop-section-head" }, ko ? "MCP 서버 추가 / 수정" : "Add / Edit MCP Server"));
+    var g1 = el("div", { class: "connect-desktop-grid-2" });
+    g1.appendChild(field("connectMcpName", ko ? "서버 이름" : "Name", fName));
+    g1.appendChild(field("connectMcpTrans", ko ? "전송 방식" : "Transport", fTrans));
+    form.appendChild(g1);
+    var g2 = el("div", { class: "connect-desktop-grid-2" });
+    fCmd.placeholder = "npx / python / node";
+    fArgs.placeholder = "-y @playwright/mcp@latest";
+    g2.appendChild(field("connectMcpCmd", "Command (stdio)", fCmd));
+    g2.appendChild(field("connectMcpArgs", "Args (공백 구분)", fArgs));
+    form.appendChild(g2);
+    fUrl.placeholder = "http://127.0.0.1:3001/mcp";
+    form.appendChild(field("connectMcpUrl", "URL (http)", fUrl));
+    var acts = el("div", { class: "connect-desktop-actions" });
+    var closeB = el("button", { type: "button" }, I.TEXT.close);
+    closeB.addEventListener("click", I.closeModal);
+    var saveB = el("button", { type: "submit", class: "primary" }, ko ? "서버 저장" : "Save Server");
+    acts.appendChild(closeB);
+    acts.appendChild(saveB);
+    form.appendChild(acts);
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      post({
+        type: "desktop:saveMcpServer",
+        originalName: editingOrig || fName.value.trim(),
+        name: fName.value.trim(),
+        transport: fTrans.value,
+        command: fCmd.value.trim(),
+        argsText: fArgs.value.trim(),
+        url: fUrl.value.trim(),
+        enabled: true
+      });
+    });
+    wrap.appendChild(form);
+    shell.box.appendChild(wrap);
+    I.mountModal(shell);
+  }
+
+  // ── C-3: Second Brain 통합 노트 브라우저 모달 ────────────────────────────────
+  function openSecondBrainBrowser(report) {
+    report = report || {};
+    var shell = I.createModalShell(ko ? "🧠 Second Brain 지식 베이스 브라우저" : "🧠 Second Brain Note Browser");
+    shell.box.classList.add("connect-vsc-modal");
+    var body = el("div", { style: "display:flex;flex-direction:column;flex:1 1 auto;min-height:0;padding:12px 16px;gap:10px;overflow:hidden" });
+
+    // 상단 볼트 경로 설정 바
+    var pathForm = el("form", { class: "connect-desktop-row-inline" });
+    var pathIn = textInput(report.path || "");
+    pathIn.placeholder = report.resolvedRoot || (ko ? "Obsidian/Markdown 볼트 경로 (비우면 작업폴더 .connect-code/brain)" : "Vault path");
+    var savePathBtn = el("button", { type: "submit", class: "connect-desktop-btn" }, ko ? "볼트 경로 저장" : "Save Path");
+    var modePill = el("span", { class: "connect-desktop-badge" }, "Mode: " + (report.retrievalMode || "hybrid"));
+    pathForm.appendChild(pathIn);
+    pathForm.appendChild(savePathBtn);
+    pathForm.appendChild(modePill);
+    pathForm.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      post({ type: "desktop:saveSecondBrain", path: pathIn.value.trim() });
+    });
+    body.appendChild(pathForm);
+
+    // 검색 & 새 노트 바
+    var toolRow = el("div", { class: "connect-desktop-row-inline" });
+    var qIn = textInput("");
+    qIn.placeholder = ko ? "🔍 노트 제목 · 태그 · 내용 하이브리드 검색…" : "🔍 Search notes…";
+    var qBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "검색" : "Search");
+    var newBtn = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "+ 새 노트" : "+ New Note");
+    toolRow.appendChild(qIn);
+    toolRow.appendChild(qBtn);
+    toolRow.appendChild(newBtn);
+    body.appendChild(toolRow);
+
+    // 좌측 목록 + 우측 편집기 분할
+    var split = el("div", { class: "connect-brain-split" });
+    var listEl = el("div", { class: "connect-brain-list" });
+    var editorPane = el("div", { style: "display:flex;flex-direction:column;gap:6px;min-height:0" });
+    var noteTitleIn = textInput("");
+    noteTitleIn.placeholder = ko ? "노트 제목 또는 상대 경로 (예: architecture.md)" : "Note title / filename";
+    var noteBody = el("textarea", { class: "connect-desktop-input", style: "flex:1 1 auto;min-height:220px;resize:none" });
+    noteBody.placeholder = ko ? "좌측 노트를 선택하거나 '+ 새 노트' 로 지식 노트를 작성하세요…" : "Select a note or create a new one…";
+    var edFoot = el("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:8px" });
+    var bStatus = el("div", { class: "connect-desktop-status" });
+    var saveNoteBtn = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "💾 노트 저장" : "💾 Save Note");
+    edFoot.appendChild(bStatus);
+    edFoot.appendChild(saveNoteBtn);
+    editorPane.appendChild(noteTitleIn);
+    editorPane.appendChild(noteBody);
+    editorPane.appendChild(edFoot);
+    split.appendChild(listEl);
+    split.appendChild(editorPane);
+    body.appendChild(split);
+
+    var currentRelPath = "";
+
+    function renderNotes(notes) {
+      listEl.innerHTML = "";
+      if (!notes || !notes.length) {
+        listEl.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:14px;text-align:center" }, ko ? "표시할 노트가 없습니다." : "No notes found."));
+        return;
+      }
+      notes.forEach(function (n) {
+        var btn = el("button", { type: "button", class: "connect-brain-item" + (n.relPath === currentRelPath ? " is-active" : "") });
+        btn.appendChild(el("div", { style: "font-weight:600" }, (n.kind === "vault" ? "🧠 " : "📝 ") + (n.title || n.relPath)));
+        if (n.excerpt) btn.appendChild(el("div", { class: "connect-desktop-hint", style: "margin-top:2px" }, n.excerpt));
+        btn.addEventListener("click", function () {
+          currentRelPath = n.relPath || "";
+          noteTitleIn.value = n.relPath || n.title || "";
+          if (typeof n.body === "string") {
+            noteBody.value = n.body;
+          } else {
+            state.brainReadCb = function (r) {
+              if (r && r.ok) noteBody.value = r.content || "";
+              else bStatus.textContent = (r && r.error) || "Read error";
+            };
+            post({ type: "desktop:readBrainNote", relPath: n.relPath });
+          }
+          renderNotes(notes);
+        });
+        listEl.appendChild(btn);
+      });
+    }
+
+    renderNotes(report.notes || []);
+    function doSearch() {
+      state.brainListCb = function (r) { renderNotes((r && r.notes) || []); };
+      post({ type: "desktop:getBrainNotes", query: qIn.value.trim() });
+    }
+    qBtn.addEventListener("click", doSearch);
+    qIn.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); doSearch(); } });
+    newBtn.addEventListener("click", function () {
+      currentRelPath = "";
+      noteTitleIn.value = "";
+      noteBody.value = "# \n\n";
+      noteTitleIn.focus();
+    });
+    saveNoteBtn.addEventListener("click", function () {
+      var rel = noteTitleIn.value.trim();
+      if (!rel && !noteBody.value.trim()) return;
+      state.brainListCb = function (r) {
+        bStatus.textContent = ko ? "노트를 저장했습니다." : "Note saved.";
+        renderNotes((r && r.notes) || []);
+      };
+      post({
+        type: "desktop:saveBrainNote",
+        relPath: currentRelPath || rel,
+        title: rel.replace(/\.md$/i, ""),
+        content: noteBody.value
+      });
+    });
+
+    var foot = el("div", { class: "connect-desktop-actions" });
+    var closeB = el("button", { type: "button" }, I.TEXT.close);
+    closeB.addEventListener("click", I.closeModal);
+    foot.appendChild(closeB);
+    body.appendChild(foot);
+    shell.box.appendChild(body);
+    I.mountModal(shell);
+  }
+
+  // ── C-5: 실행 활동 이력 & 성능(tok/s) 대시보드 ──────────────────────────────
+  function openRunHistoryModal(report) {
+    report = report || {};
+    var runs = Array.isArray(report.runs) ? report.runs : [];
+    var shell = I.createModalShell(ko ? "📊 실행 활동 이력 및 성능 대시보드" : "📊 Run History & Analytics");
+    var wrap = el("div", { class: "connect-desktop-form" });
+
+    var grid = el("div", { class: "connect-kpi-grid" });
+    var kpis = [
+      { v: String(report.totalRuns || 0), l: ko ? "총 실행 횟수" : "Total Runs" },
+      { v: report.totalRuns ? Math.round((report.completedRuns || 0) * 100 / report.totalRuns) + "%" : "-", l: ko ? "완료율" : "Completion" },
+      { v: report.avgTokensPerSec ? (report.avgTokensPerSec + " tok/s") : "-", l: ko ? "평균 생성 속도" : "Avg Speed" },
+      { v: String(report.totalIterations || 0), l: ko ? "누적 에이전트 턴" : "Total Turns" }
+    ];
+    kpis.forEach(function (k) {
+      var c = el("div", { class: "connect-kpi-card" });
+      c.appendChild(el("div", { class: "connect-kpi-val" }, k.v));
+      c.appendChild(el("div", { class: "connect-kpi-lbl" }, k.l));
+      grid.appendChild(c);
+    });
+    wrap.appendChild(grid);
+
+    if (!runs.length) {
+      wrap.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:18px;text-align:center" },
+        ko ? "아직 기록된 실행 이력(LOG/run-history.jsonl)이 없습니다." : "No recorded runs yet."
+      ));
+    } else {
+      runs.forEach(function (r) {
+        var card = el("div", { class: "connect-desktop-card" });
+        var head = el("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap" });
+        head.appendChild(el("strong", { style: "font-size:12.5px" }, (r.request || "(no prompt)").slice(0, 72)));
+        var meta = [];
+        if (r.model) meta.push(r.model);
+        if (r.tokensPerSec) meta.push("⚡ " + r.tokensPerSec + " tok/s");
+        if (typeof r.ttftMs === "number") meta.push("TTFT " + (r.ttftMs / 1000).toFixed(2) + "s");
+        if (r.iterations) meta.push(r.iterations + " turns");
+        meta.push(r.stop_reason || "ok");
+        head.appendChild(el("span", { class: "connect-desktop-badge is-muted", style: "font-size:10.5px" }, meta.join(" · ")));
+        card.appendChild(head);
+        if (r.final_text) {
+          card.appendChild(el("div", { class: "connect-desktop-hint", style: "margin-top:4px" }, r.final_text.slice(0, 140)));
+        }
+        wrap.appendChild(card);
+      });
+    }
+
+    var acts = el("div", { class: "connect-desktop-actions" });
+    var closeB = el("button", { type: "button" }, I.TEXT.close);
+    closeB.addEventListener("click", I.closeModal);
+    acts.appendChild(closeB);
+    wrap.appendChild(acts);
+    shell.box.appendChild(wrap);
+    I.mountModal(shell);
+  }
+
+  // ── C-5: 응답 말풍선 하단에 실시간 tok/s · TTFT 배지 부착 ───────────────────
+  function attachSpeedBadgeToLastAssistant(metrics) {
+    if (!metrics) return;
+    if (!metrics.tokensPerSec && typeof metrics.ttftMs !== "number") return;
+    // BUG-004: 원본 main.js 어시스턴트 출력 요소는 .assistant-inline-output 이다.
+    var msgs = document.querySelectorAll(".assistant-inline-output, .message.assistant, .msg-assistant, [data-role='assistant']");
+    var last = msgs.length ? msgs[msgs.length - 1] : null;
+    if (!last) return;
+    var parts = [];
+    if (metrics.tokensPerSec) parts.push("⚡ " + metrics.tokensPerSec + " tok/s");
+    if (typeof metrics.ttftMs === "number") parts.push("TTFT " + (metrics.ttftMs / 1000).toFixed(2) + "s");
+    if (metrics.outputTokens) parts.push(metrics.outputTokens + " tok");
+    if (metrics.model) parts.push(metrics.model);
+    if (!parts.length) return;
+    var existing = last.querySelector(".connect-perf-badge");
+    if (existing) {
+      existing.textContent = parts.join(" · ");
+      return;
+    }
+    last.appendChild(el("div", { class: "connect-perf-badge" }, parts.join(" · ")));
+  }
+
+  // 중지 뒤 늦게 도착하는 실행 메시지 — 화면은 중지 버튼을 누르는 즉시 응답을 마감하지만, 호스트가
+  // 엔진을 끊기 전까지 이미 나온 조각이 몇 개 더 온다. 그것을 그리면 마감된 답 아래에 커서가 깜박이는
+  // 새 "응답" 블록이 생긴다 (QA 2026-11-21 BUG-025). 다음 실행의 streamStart 까지 버린다.
+  var STALE_AFTER_STOP = {
+    streamChunk: 1, reasoningChunk: 1, finalAnswer: 1, toolStart: 1, toolEnd: 1, toolProgress: 1,
+    usage: 1, contextWindow: 1, streamEnd: 1, permissionPreparing: 1, permissionRequest: 1, userQuestion: 1
+  };
+  document.addEventListener("click", function (ev) {
+    var t = ev.target;
+    if (t && t.closest && t.closest("#stopButton")) state.dropStreamAfterStop = true;
+  }, true);
+
+  function wrapOnMessageOnce() {
+    if (typeof window.__onMessage !== "function" || window.__onMessage.__connectEnhWrapped) return;
+    var orig = window.__onMessage;
+    var wrapped = function (raw) {
+      var peek = null;
+      try { peek = typeof raw === "string" ? JSON.parse(raw) : raw; } catch (_p) { peek = null; }
+      if (peek && peek.type) {
+        if (peek.type === "streamStart" || peek.type === "clearChat" || peek.type === "sessionRestored") {
+          state.dropStreamAfterStop = false;
+        } else if (state.dropStreamAfterStop && STALE_AFTER_STOP[peek.type]) {
+          return undefined;
+        }
+      }
+      var res = orig.apply(this, arguments);
+      try {
+        var obj = peek;
+        if (obj && obj.type === "sessionList" && Array.isArray(obj.sessions)) {
+          var pmap = {};
+          obj.sessions.forEach(function (s) { if (s && s.id) pmap[s.id] = Boolean(s.pinned); });
+          state.sessionPinnedMap = pmap;
+        } else if (obj && obj.type === "usage") {
+          state.lastUsageMetrics = obj.value || obj;
+          setTimeout(function () { attachSpeedBadgeToLastAssistant(state.lastUsageMetrics); }, 60);
+        } else if (obj && obj.type === "streamEnd" && state.lastUsageMetrics) {
+          var m = state.lastUsageMetrics;
+          setTimeout(function () { attachSpeedBadgeToLastAssistant(m); }, 60);
+        }
+      } catch (_e) {}
+      return res;
+    };
+    wrapped.__connectEnhWrapped = true;
+    window.__onMessage = wrapped;
+  }
+
+  // ── DOM 감시 & 부트스트랩 ────────────────────────────────────────────────────
+  function bootstrap() {
+    ensureEnhancementStyle();
+    ensureToolbarWidgets();
+    ensureExplorerEnhancements();
+    bindInputAutocomplete();
+    renderPromptLibraryBar();
+    wrapOnMessageOnce();
+  }
+
+  var bodyObserver = null;
+  function startObservers() {
+    if (bodyObserver || !document.body) return;
+    bodyObserver = new MutationObserver(function (mutations) {
+      wrapOnMessageOnce();
+      ensureToolbarWidgets();
+      ensureExplorerEnhancements();
+      bindInputAutocomplete();
+      for (var i = 0; i < mutations.length; i++) {
+        var added = mutations[i].addedNodes;
+        for (var j = 0; j < added.length; j++) {
+          var node = added[j];
+          if (node && node.nodeType === 1) {
+            if (node.classList && node.classList.contains("session-modal")) {
+              enhanceSessionModal(node);
+            } else if (node.querySelector) {
+              var sm = node.querySelector(".session-modal");
+              if (sm) enhanceSessionModal(sm);
+            }
+          }
+        }
+      }
+    });
+    bodyObserver.observe(document.body, { childList: true, subtree: true });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", function () { bootstrap(); startObservers(); });
+  } else {
+    bootstrap();
+    startObservers();
+  }
+  setTimeout(function () { bootstrap(); startObservers(); }, 350);
+
+  // ── 외부 공개 API (Rust → WebView eval_call) ────────────────────────────────
+  window.__connectDesktopEnhancements = {
+    setSlashCommands: function (cmds) {
+      // BUG-005: SlashCommandRegistry::quickpicks() 는 { commands: [...] } 객체를 반환하므로 배열과 객체 둘 다 수용한다.
+      if (Array.isArray(cmds)) {
+        state.slashCommands = cmds;
+      } else if (cmds && Array.isArray(cmds.commands)) {
+        state.slashCommands = cmds.commands;
+      } else {
+        state.slashCommands = [];
+      }
+    },
+    applyUiState: function (ui) {
+      ui = ui || {};
+      if (ui.theme) applyTheme(ui.theme, false);
+      if (ui.floatBounds && I.setFloatBounds) I.setFloatBounds(ui.floatBounds);
+      var dom = I.getExplorerDom ? I.getExplorerDom() : null;
+      if (dom && dom.aside && typeof ui.sidebarCollapsed === "boolean") {
+        dom.aside.classList.toggle("is-collapsed", ui.sidebarCollapsed);
+        var btn = dom.aside.querySelector(".connect-dt-exp-head .connect-dt-exp-iconbtn");
+        if (btn) btn.textContent = ui.sidebarCollapsed ? "📁" : "◀";
+      }
+    },
+    updateConnectionStatus: function (info) {
+      state.connection = Object.assign({}, state.connection, info || {});
+      ensureToolbarWidgets();
+      renderConnectionChip();
+    },
+    updateUndoStatus: function (status) {
+      state.undoStatus = status || { undoCount: 0, redoCount: 0, checkpoints: [] };
+      ensureToolbarWidgets();
+      renderUndoToolbar();
+    },
+    openDiffModal: openDiffModal,
+    openTrustRules: openTrustRulesModal,
+    openMcpDashboard: openMcpDashboard,
+    onMcpTestResult: function (res) { if (typeof state.mcpTestCb === "function") state.mcpTestCb(res); },
+    openSecondBrainBrowser: openSecondBrainBrowser,
+    onBrainNoteRead: function (res) { if (typeof state.brainReadCb === "function") state.brainReadCb(res); },
+    onBrainNotesList: function (res) { if (typeof state.brainListCb === "function") state.brainListCb(res); },
+    openRunHistory: openRunHistoryModal,
+    setPromptLibrary: function (report) {
+      state.promptLibrary = (report && Array.isArray(report.items)) ? report.items : [];
+      renderPromptLibraryBar();
+    },
+    onSearchWorkspaceResults: function (res) { if (typeof state.searchWorkspaceCb === "function") state.searchWorkspaceCb(res); },
+    onSessionSearchResults: function (res) { if (typeof state.sessionSearchCb === "function") state.sessionSearchCb(res); },
+    onTerminalResult: onTerminalResult,
+    openEntryContextMenu: openEntryContextMenu,
+    showMultiTabFileEditor: showMultiTabFileEditor,
+    onFileSaved: onFileSaved,
+    onWorkspaceTreeUpdated: function (report) {
+      ensureExplorerEnhancements();
+      var brEl = document.getElementById("connectEnhGitBranch");
+      if (brEl) {
+        if (report && report.gitBranch) {
+          brEl.textContent = "🌿 " + report.gitBranch;
+          brEl.style.display = "inline-flex";
+        } else {
+          brEl.style.display = "none";
+        }
+      }
+    },
+    notifyExternalFileChange: function (changedRelPaths) {
+      if (!Array.isArray(changedRelPaths) || !changedRelPaths.length || !mtTabs.length) return;
+      var changed = false;
+      mtTabs.forEach(function (t) {
+        if (changedRelPaths.indexOf(t.relPath) >= 0) {
+          t.externalChanged = true;
+          changed = true;
+        }
+      });
+      if (changed && mtUi) mtUi.render();
+    }
+  };
+})();

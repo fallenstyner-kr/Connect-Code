@@ -1,0 +1,485 @@
+//! apply_agent_merge — 안전 게이트 + 병합 계획 + 실제 git 프로세스 실행.
+//!
+//! - **MergePlan** — 병합할 브랜치 목록 + 파일 오버랩(충돌) 감지.
+//! - **check_clean_tree** — 작업 트리 깨끗한지(변경 파일 수).
+//! - **detect_conflicts** — 브랜치 간 파일 오버랩.
+//! - **build_merge_plan** — 병합 계획 생성(순서 + 파일 + 충돌).
+//! - **execute_git_merge** — 실제 git merge 명령어 실행.
+//!
+//! `std::process::Command`로 실제 git 명령어 실행.
+//! git 상태(변경 파일, 브랜치별 파일)는 호출자가 넘기고, 이 모듈은 판정+실행.
+
+use serde_json::Value;
+use std::path::Path;
+use std::collections::HashMap;
+use std::process::Command;
+
+/// 브랜치 변경 파일 — 원본 agent task 의 변경 파일 목록.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BranchChanges {
+    pub branch: String,
+    pub task_id: String,
+    pub files: Vec<String>,
+    /// 의존하는 task id — 원본 `MergeCoordinator().plan().mergeOrder`.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+/// 병합 계획 — 원본 `apply_agent_merge` 의 계획.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MergePlan {
+    pub branches: Vec<String>,
+    pub files: Vec<String>,
+    pub conflicts: Vec<String>, // 오버랩 파일.
+    pub safe: bool, // 충돌 0 + 클린 트리.
+    /// 병합 순서 (task id) — 의존성 순서.
+    #[serde(default)]
+    pub merge_order: Vec<String>,
+}
+
+impl MergePlan {
+    /// 계획 요약 — JSON.
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "branches": self.branches,
+            "files": self.files,
+            "conflicts": self.conflicts,
+            "safe": self.safe,
+            // 원본 MergePlan 은 mergeOrder 도 함께 지닌다.
+            "merge_order": self.merge_order,
+        })
+    }
+}
+
+/// 작업 트리 상태 — git status 의 변경 파일.
+#[derive(Debug, Clone)]
+pub struct TreeStatus {
+    /// 변경된 파일(추가·수정·삭제).
+    pub modified_files: Vec<String>,
+}
+
+impl TreeStatus {
+    pub fn is_clean(&self) -> bool {
+        self.modified_files.is_empty()
+    }
+}
+
+/// 브랜치 간 파일 오버랩(충돌) 감지 — 원본 `apply_agent_merge` 의 conflict-free 판정.
+/// 두 브랜치가 같은 파일을 수정하면 충돌.
+pub fn detect_conflicts(branches: &[BranchChanges]) -> Vec<String> {
+    let mut file_owners: HashMap<String, Vec<String>> = HashMap::new();
+    for b in branches {
+        for f in &b.files {
+            file_owners.entry(f.clone()).or_default().push(b.branch.clone());
+        }
+    }
+    // 2개 이상 브랜치가 같은 파일 → 충돌.
+    file_owners
+        .iter()
+        .filter(|(_, owners)| owners.len() > 1)
+        .map(|(file, _)| file.clone())
+        .collect()
+}
+
+/// 병합 계획 생성 — 원본 `apply_agent_merge`.
+/// `tree` 클린 + 충돌 0 이면 `safe: true`.
+pub fn build_merge_plan(tree: &TreeStatus, branches: &[BranchChanges]) -> MergePlan {
+    let conflicts = detect_conflicts(branches);
+    let merge_order = topological_task_order(branches);
+    let branches_list: Vec<String> = merge_order
+        .iter()
+        .filter_map(|id| branches.iter().find(|b| &b.task_id == id).map(|b| b.branch.clone()))
+        .collect();
+    let mut files: Vec<String> = Vec::new();
+    for b in branches {
+        for f in &b.files {
+            if !files.contains(f) {
+                files.push(f.clone());
+            }
+        }
+    }
+    files.sort();
+    let safe = !branches_list.is_empty() && tree.is_clean() && conflicts.is_empty();
+    MergePlan {
+        branches: branches_list,
+        files,
+        conflicts,
+        safe,
+        merge_order,
+    }
+}
+
+/// 의존성 순서 — 원본 `MergeCoordinator.plan().mergeOrder`. 의존 대상이 먼저,
+/// 그 외에는 입력 순서. 순환이 있으면 남은 것을 입력 순서로 끝까지 붙인다
+/// (실행은 게이트에서 이미 거부된 뒤라 여기서는 멈추지 않는다).
+fn topological_task_order(branches: &[BranchChanges]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while out.len() < branches.len() {
+        let mut progressed = false;
+        for b in branches {
+            if done.contains(&b.task_id) {
+                continue;
+            }
+            let ready = b
+                .depends_on
+                .iter()
+                .filter(|d| branches.iter().any(|b2| &b2.task_id == *d))
+                .all(|d| done.contains(d));
+            if ready {
+                done.insert(b.task_id.clone());
+                out.push(b.task_id.clone());
+                progressed = true;
+            }
+        }
+        if !progressed {
+            // 순환 — 남은 것을 입력 순서로 다 붙인다.
+            for b in branches {
+                if !done.contains(&b.task_id) {
+                    done.insert(b.task_id.clone());
+                    out.push(b.task_id.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// apply_agent_merge — 원본 규칙: 계획 → 게이트 → 순서대로 병합. 게이트가
+/// 막으면 병합하지 않고 거절 사유를 돌려준다 (`skipped` · `blocked:true`).
+pub fn apply_agent_merge(
+    tree: &TreeStatus,
+    branches: &[BranchChanges],
+    task_ids: &[String],
+    all: bool,
+) -> Value {
+    let selected: Vec<&BranchChanges> = if all {
+        branches.iter().collect()
+    } else {
+        branches
+            .iter()
+            .filter(|b| task_ids.iter().any(|t| t == &b.task_id))
+            .collect()
+    };
+    let owned: Vec<BranchChanges> = selected.into_iter().cloned().collect();
+    let plan = build_merge_plan(tree, &owned);
+    match approve_merge(&plan) {
+        Err(reason) => serde_json::json!({
+            "ok": false,
+            "skipped": true,
+            "blocked": true,
+            "reason": reason,
+            "plan": plan.to_json(),
+        }),
+        Ok(()) => {
+            // 원본 applyAgentBranchMerges: 저장소 확인 → 브랜치별로 ref 검증 →
+            // merge → 충돌 시 abort. 의존 순서(mergeOrder)대로 적용하므로
+            // 의존 대상이 먼저 착지한다.
+            if !is_git_repo() {
+                return serde_json::json!({
+                    "ok": true,
+                    "merged": [],
+                    "failed": plan.branches,
+                    "skipped": "workspace is not a git repo",
+                    "plan": plan.to_json(),
+                });
+            }
+            let mut merged: Vec<String> = Vec::new();
+            let mut failed: Vec<String> = Vec::new();
+            let mut missing: Vec<String> = Vec::new();
+            for task_id in &plan.merge_order {
+                let branch = owned.iter().find(|b| &b.task_id == task_id).unwrap();
+                // 브랜치가 실재하지 않으면 (worktree 폴백으로 지어졌을 수 있다)
+                // git 의 불투명한 "not something we can merge" 대신 명확히 보고.
+                if !ref_exists(&branch.branch) {
+                    missing.push(branch.branch.clone());
+                    continue;
+                }
+                match execute_git_merge(&branch.branch) {
+                    Ok(true) => merged.push(branch.branch.clone()),
+                    Ok(false) => {
+                        let _ = execute_git_merge_abort();
+                        failed.push(branch.branch.clone());
+                    }
+                    Err(_) => failed.push(branch.branch.clone()),
+                }
+            }
+            let mut out = serde_json::json!({
+                "ok": true,
+                "merged": merged,
+                "failed": failed,
+                "plan": plan.to_json(),
+            });
+            if !missing.is_empty() {
+                out["missing"] = serde_json::json!(missing);
+            }
+            out
+        }
+    }
+}
+
+/// git 저장소 여부 — 원본 `rev-parse --is-inside-work-tree`.
+pub fn is_git_repo() -> bool {
+    Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false)
+}
+
+/// 브랜치 ref 실재 여부 — 원본 `rev-parse --verify --quiet refs/heads/<branch>`.
+fn ref_exists(branch: &str) -> bool {
+    Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", format!("refs/heads/{branch}").as_str()])
+        .output()
+        .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// 병합 승인 판정 — 원본 `apply_agent_merge` 의 안전 게이트.
+/// `safe` 이면 승인, 아니면 거부 사유.
+pub fn approve_merge(plan: &MergePlan) -> Result<(), String> {
+    if !plan.branches.is_empty() && plan.safe {
+        Ok(())
+    } else if !plan.branches.is_empty() && !plan.safe {
+        if !plan.conflicts.is_empty() {
+            Err(format!(
+                "conflicts: {}",
+                plan.conflicts.join(", ")
+            ))
+        } else {
+            Err("working tree not clean".to_string())
+        }
+    } else {
+        Err("no branches to merge".to_string())
+    }
+}
+
+/// 실제 git merge 명령어 실행 — 원본 `apply_agent_merge` 의 git 프로세스.
+/// `branch` 브랜치를 현재 브랜치에 병합. 충돌 발생 시 `Ok(false)` 반환.
+pub fn execute_git_merge(branch: &str) -> Result<bool, String> {
+    let output = Command::new("git")
+        .args(["merge", branch, "--no-ff", "-m"])
+        .arg(format!("merge: {}", branch))
+        .output()
+        .map_err(|e| format!("Failed to execute git merge: {}", e))?;
+
+    if output.status.success() {
+        Ok(true) // 병합 성공(충돌 없음).
+    } else {
+        // 충돌 발생 — stderr 에 충돌 파일 목록.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Ok(false) // 충돌 발생.
+    }
+}
+
+/// git merge abort — 충돌 시 현재 merge 상태 취소.
+pub fn execute_git_merge_abort() -> Result<(), String> {
+    let output = Command::new("git")
+        .args(["merge", "--abort"])
+        .output()
+        .map_err(|e| format!("Failed to execute git merge --abort: {}", e))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("git merge --abort failed: {}", stderr))
+    }
+}
+
+/// git status — 변경 파일 목록.
+pub fn execute_git_status() -> Result<Vec<String>, String> {
+    let output = Command::new("git")
+        .args(["status", "--porcelain"])
+        .output()
+        .map_err(|e| format!("Failed to execute git status: {}", e))?;
+
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let files: Vec<String> = stdout
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        Ok(files)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("git status failed: {}", stderr))
+    }
+}
+
+/// git branch 이름 목록.
+pub fn execute_git_branches() -> Result<Vec<String>, String> {
+    let output = Command::new("git")
+        .args(["branch", "--list"])
+        .output()
+        .map_err(|e| format!("Failed to execute git branch --list: {}", e))?;
+
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let branches: Vec<String> = stdout
+            .lines()
+            .map(|line| line.trim().trim_start_matches("* ").to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        Ok(branches)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("git branch --list failed: {}", stderr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn branch(branch: &str, task_id: &str, files: &[&str]) -> BranchChanges {
+        BranchChanges {
+            branch: branch.to_string(),
+            task_id: task_id.to_string(),
+            files: files.iter().map(|s| s.to_string()).collect(),
+            depends_on: vec![],
+        }
+    }
+
+    #[test]
+    fn clean_tree_detection() {
+        let clean = TreeStatus {
+            modified_files: vec![],
+        };
+        assert!(clean.is_clean());
+        let dirty = TreeStatus {
+            modified_files: vec!["a.rs".into()],
+        };
+        assert!(!dirty.is_clean());
+    }
+
+    #[test]
+    fn no_conflict_when_disjoint() {
+        let branches = vec![
+            branch("b1", "t1", &["a.rs", "b.rs"]),
+            branch("b2", "t2", &["c.rs", "d.rs"]),
+        ];
+        assert!(detect_conflicts(&branches).is_empty());
+    }
+
+    #[test]
+    fn conflict_when_overlapping() {
+        let branches = vec![
+            branch("b1", "t1", &["a.rs", "b.rs"]),
+            branch("b2", "t2", &["b.rs", "c.rs"]), // b.rs 오버랩.
+        ];
+        let conflicts = detect_conflicts(&branches);
+        assert_eq!(conflicts, vec!["b.rs"]);
+    }
+
+    #[test]
+    fn merge_plan_safe() {
+        let tree = TreeStatus {
+            modified_files: vec![],
+        };
+        let branches = vec![
+            branch("b1", "t1", &["a.rs"]),
+            branch("b2", "t2", &["b.rs"]),
+        ];
+        let plan = build_merge_plan(&tree, &branches);
+        assert!(plan.safe);
+        assert_eq!(plan.branches, vec!["b1", "b2"]);
+        assert_eq!(plan.files, vec!["a.rs", "b.rs"]);
+        assert!(plan.conflicts.is_empty());
+        assert!(approve_merge(&plan).is_ok());
+    }
+
+    /// 의존성 순서 — 의존 대상이 먼저 착지해야 한다 (원본 mergeOrder).
+    #[test]
+    fn merge_order_respects_dependencies() {
+        let tree = TreeStatus { modified_files: vec![] };
+        let mut b2 = branch("b2", "t2", &["b.rs"]);
+        b2.depends_on = vec!["t1".to_string()];
+        let branches = vec![branch("b1", "t1", &["a.rs"]), b2.clone()];
+        let plan = build_merge_plan(&tree, &branches);
+        assert_eq!(plan.merge_order, vec!["t1", "t2"], "t1 이 먼저 병합돼야 한다");
+        assert_eq!(plan.branches, vec!["b1", "b2"]);
+        // 역순 입력이어도 순서는 보존된다.
+        let plan2 = build_merge_plan(&tree, &vec![b2, branch("b1", "t1", &["a.rs"])]);
+        assert_eq!(plan2.merge_order, vec!["t1", "t2"]);
+    }
+
+    /// 순환 의존 — 멈추지 않고 입력 순서로 마무리 (게이트에서 이미 거부된 뒤).
+    #[test]
+    fn merge_order_cycle_does_not_hang() {
+        let tree = TreeStatus { modified_files: vec![] };
+        let mut a = branch("ba", "ta", &["a.rs"]);
+        let mut b = branch("bb", "tb", &["b.rs"]);
+        a.depends_on = vec!["tb".to_string()];
+        b.depends_on = vec!["ta".to_string()];
+        let plan = build_merge_plan(&tree, &vec![a, b]);
+        assert_eq!(plan.merge_order.len(), 2);
+    }
+
+    /// 게이트가 막으면 병합하지 않고 skipped · blocked:true (원본 규칙).
+    #[test]
+    fn gate_refusal_reports_blocked() {
+        let tree = TreeStatus { modified_files: vec![] };
+        let branches = vec![
+            branch("b1", "t1", &["a.rs"]),
+            branch("b2", "t2", &["a.rs"]), // 충돌.
+        ];
+        let r = apply_agent_merge(&tree, &branches, &["t1".to_string(), "t2".to_string()], false);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["skipped"], true);
+        assert_eq!(r["blocked"], true);
+    }
+
+    #[test]
+    fn merge_plan_conflict() {
+        let tree = TreeStatus {
+            modified_files: vec![],
+        };
+        let branches = vec![
+            branch("b1", "t1", &["a.rs"]),
+            branch("b2", "t2", &["a.rs"]), // 충돌.
+        ];
+        let plan = build_merge_plan(&tree, &branches);
+        assert!(!plan.safe);
+        assert_eq!(plan.conflicts, vec!["a.rs"]);
+        let err = approve_merge(&plan).unwrap_err();
+        assert!(err.contains("conflicts"));
+    }
+
+    #[test]
+    fn merge_plan_dirty_tree() {
+        let tree = TreeStatus {
+            modified_files: vec!["x.rs".into()],
+        };
+        let branches = vec![branch("b1", "t1", &["a.rs"])];
+        let plan = build_merge_plan(&tree, &branches);
+        assert!(!plan.safe);
+        let err = approve_merge(&plan).unwrap_err();
+        assert!(err.contains("not clean"));
+    }
+
+    #[test]
+    fn merge_plan_empty() {
+        let tree = TreeStatus {
+            modified_files: vec![],
+        };
+        let plan = build_merge_plan(&tree, &[]);
+        assert!(!plan.safe);
+        let err = approve_merge(&plan).unwrap_err();
+        assert!(err.contains("no branches"));
+    }
+
+    #[test]
+    fn merge_plan_json() {
+        let tree = TreeStatus {
+            modified_files: vec![],
+        };
+        let branches = vec![branch("b1", "t1", &["a.rs"])];
+        let plan = build_merge_plan(&tree, &branches);
+        let json = plan.to_json();
+        assert_eq!(json["branches"][0], "b1");
+        assert_eq!(json["safe"], true);
+    }
+}

@@ -1,0 +1,1605 @@
+//! 프로바이더 — 원본 `src/providers` 의 핵심.
+//!
+//! 두 프로토콜: `openai-compat`(`/v1/chat/completions`, SSE 스트림)과
+//! `anthropic`(`/v1/messages`). 스트림을 엔진 이벤트(`text-delta` · `message-stop` ·
+//! `usage`)로 번역한다.
+//!
+//! **stub** — `base_url` 이 `stub://` 로 시작하면 네트워크를 나가지 않고 정해진
+//! 응답을 낸다. 시험과 하네스가 이 통로를 쓴다(원본의 스텁 서버와 같은 역할).
+//! stub 스킴은 `stub://<이름>` 과 쿼리 없이, 본문은 `STUB_<이름>` 환경변수나
+//! 기본 대본을 쓴다.
+
+use crate::config::{EngineId, Settings};
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+
+/// 한 턴의 결과.
+pub struct Turn {
+    pub text: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// 도구 호출 — `None` 이면 텍스트 답.
+    pub tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+/// 스트리밍 조각 (L-03) — 응답을 받는 동안 렌더러로 바로 넘기는 이벤트.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    TextDelta(String),
+    ReasoningDelta(String),
+}
+
+pub struct Provider {
+    settings: Settings,
+    client: reqwest::Client,
+    /// 원본 `reasoningEchoRequiredHere` — 이 인스턴스가 **배운** `strict-reasoning-echo` 모델.
+    /// 영속 기억이 없거나 쓰기에 실패해도 같은 run 에서 다시 400 을 받지 않는다 (F-15).
+    /// 원본 `chat` 시그니처(`&self`, 호출자 3곳) 를 그대로 두려면 학습 쓰기가 내부에서 일어나야 한다.
+    echo_required: std::cell::Cell<bool>,
+    /// 원본 `reasoningEchoScope(model)` — hash 입력 (origin·모델·키) 을 그대로 쓴다.
+    echo_scope: String,
+    /// 원본 `reasoningByToolCallId` — 이 run 의 메모리 (도구 호출 id → 사고).
+    reasoning_memory: std::cell::RefCell<Vec<(String, String)>>,
+    /// 원본 `persistedReasoning` — 세션 캐시에서 이 scope 의 항목만.
+    persisted_echo: std::cell::RefCell<std::collections::HashMap<String, String>>,
+}
+
+impl Provider {
+    /// 게이트가 준 출력 상한을 요청에 반영한다 (창보다 크게 요청하지 않음).
+    pub fn set_max_tokens(&mut self, cap: u32) {
+        if cap > 0 {
+            self.settings.max_tokens = cap;
+        }
+    }
+
+    /// C-2: 스마트 라우터 또는 데몬 설정 핫 리로드로 이번 턴 모델을 갱신한다.
+    pub fn set_model(&mut self, model: &str) {
+        let m = model.trim();
+        if !m.is_empty() {
+            self.settings.model = m.to_string();
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        &self.settings.model
+    }
+
+    pub fn connect(settings: &Settings) -> Self {
+        let timeout_ms = settings.request_timeout_ms.max(1_000);
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(timeout_ms))
+            .build()
+            .expect("http client");
+        Provider {
+            settings: settings.clone(),
+            client,
+            echo_required: std::cell::Cell::new(false),
+            echo_scope: crate::reasoning_echo::echo_scope(
+                settings.base_url.trim_end_matches('/'),
+                &settings.model,
+                settings.api_key.as_deref().unwrap_or(""),
+            ),
+            reasoning_memory: std::cell::RefCell::new(Vec::new()),
+            persisted_echo: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// 캐시가 이 (origin, 모델) 을 알고 있는지 — 원본 `reasoningEchoScope` 게이트: **배운**
+    /// 모델이거나 영속 캐시에 항목이 있을 때만 스코프를 준다 (그 밖에는 본문 바이트 동일).
+    pub fn echo_scope_known(&self) -> Option<&str> {
+        (self.echo_required.get() || !self.persisted_echo.borrow().is_empty()).then_some(&self.echo_scope)
+    }
+
+    /// 이 run 의 사고 기억 — 원본 `reasoningByToolCallId` (도구 호출 id → 사고).
+    pub fn echo_memory(&self) -> Vec<(String, String)> {
+        self.reasoning_memory.borrow().clone()
+    }
+
+    /// 세션 캐시를 요청 조립 전에 준다 — 원본 `persistedReasoning` (이 scope 의 항목만).
+    pub fn load_persisted_echo(&self, records: &[crate::reasoning_echo::EchoRecord]) {
+        let loaded: Vec<(String, String)> = records
+            .iter()
+            .filter(|r| r.scope == self.echo_scope)
+            .map(|r| (r.tool_call_id.clone(), r.text.clone()))
+            .collect();
+        *self.persisted_echo.borrow_mut() = loaded.into_iter().collect();
+    }
+
+    /// 도구 호출 하나의 사고 — 런 메모리가 우선, 그다음 영속 캐시 (원본 `reasoningFor`).
+    fn reasoning_for(&self, tool_call_id: &str) -> Option<String> {
+        self.reasoning_memory
+            .borrow()
+            .iter()
+            .find(|(id, _)| id == tool_call_id)
+            .map(|(_, t)| t.clone())
+            .or_else(|| self.persisted_echo.borrow().get(tool_call_id).cloned())
+    }
+
+    /// 사고를 다음 요청부터 되돌려 실어야 하는지 — 원본 `reasoningEchoScope` 게이트.
+    pub fn echo_required(&self) -> bool {
+        self.echo_required.get()
+    }
+
+    /// 캐시 항목의 scope — 원본 `echoScopeKey`.
+    pub fn echo_scope(&self) -> &str {
+        &self.echo_scope
+    }
+
+    fn is_stub(&self) -> bool {
+        self.settings.base_url.starts_with("stub://")
+    }
+
+    /// 엔드포인트 도달 판정 — 원본 `probeProvider()`.
+    /// `GET {base}/models` 로 실제 접근하고 도달/비도달을 구분한다.
+    /// stub 은 네트워크 없이 `reachable`(모델 `stub-model`)로 판정.
+    pub async fn probe(&self) -> crate::doctor::ProbeResult {
+        if self.is_stub() {
+            return crate::doctor::ProbeResult {
+                reachable: true,
+                status: None,
+                models: vec!["stub-model".into()],
+                error: None,
+                elapsed_ms: 0,
+            };
+        }
+        let url = format!("{}/models", self.settings.base_url.trim_end_matches('/'));
+        let started = std::time::Instant::now();
+        match self.get(&url).await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let models = if (200..300).contains(&status) {
+                    resp.json::<Value>().await.ok().and_then(|v| extract_models(&v))
+                } else {
+                    None
+                };
+                let reachable = (200..300).contains(&status);
+                crate::doctor::ProbeResult {
+                    reachable,
+                    status: Some(status),
+                    models: models.unwrap_or_default(),
+                    error: if reachable {
+                        None
+                    } else {
+                        Some(format!("HTTP {status}"))
+                    },
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                }
+            }
+            Err(e) => crate::doctor::ProbeResult {
+                reachable: false,
+                status: None,
+                models: Vec::new(),
+                error: Some(e.to_string()),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            },
+        }
+    }
+
+    /// 모델 목록 — 원본 `models` 명령.
+    pub async fn list_models(&self) -> anyhow::Result<Vec<String>> {
+        if self.is_stub() {
+            return Ok(vec!["stub-model".into()]);
+        }
+        let url = format!("{}/models", self.settings.base_url.trim_end_matches('/'));
+        let r = self.get(&url).await?;
+        if !r.status().is_success() {
+            let status = r.status();
+            let text = r.text().await.unwrap_or_default();
+            anyhow::bail!("HTTP {status}: {}", truncate(&text, 300));
+        }
+        let v: Value = r.json().await?;
+        Ok(extract_models(&v).unwrap_or_default())
+    }
+
+    async fn get(&self, url: &str) -> anyhow::Result<reqwest::Response> {
+        let mut req = self.client.get(url);
+        if let Some(k) = self
+            .settings
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            match self.settings.engine {
+                EngineId::OpenaiCompat => {
+                    req = req.bearer_auth(k);
+                }
+                EngineId::Anthropic => {
+                    req = req
+                        .bearer_auth(k)
+                        .header("x-api-key", k)
+                        .header("anthropic-version", "2023-06-01");
+                }
+            }
+        }
+        Ok(req.send().await?)
+    }
+
+    /// 한 턴 — 스트림을 모아서 결과로 (호출자 3곳의 시그니처는 그대로).
+    pub async fn chat(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<Turn> {
+        self.chat_stream(messages, tools, cancel, None).await
+    }
+
+    /// 한 턴 + 조각 실시간 전달 (L-03). `tx` 가 없으면 기존처럼 모아서만 돌려준다.
+    pub async fn chat_stream(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &tokio::sync::watch::Receiver<bool>,
+        tx: Option<&tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
+    ) -> anyhow::Result<Turn> {
+        if self.is_stub() {
+            return self.stub_chat(messages, tools, tx).await;
+        }
+        match self.settings.engine {
+            EngineId::OpenaiCompat => self.openai_chat(messages, tools, cancel, tx).await,
+            EngineId::Anthropic => self.anthropic_chat(messages, tools, cancel, tx).await,
+        }
+    }
+
+    /// 생성 파라미터 (L-14) — **값이 있는 것만** 본문에 실린다 (원본 `isFiniteNumber` 규칙).
+    /// Anthropic 은 thinking budget 을 max_tokens 에서 빼고 만들고(원본
+    /// `ANTHROPIC_MIN_THINKING_BUDGET` · 답 예비용), 그 자리가 없으면 꺼진다.
+    fn apply_generation_params(&self, body: &mut Value, anthropic: bool) {
+        if let Some(v) = self.settings.top_p {
+            body["top_p"] = json!(v);
+        }
+        if let Some(v) = self.settings.top_k {
+            body["top_k"] = json!(v);
+        }
+        let think_enabled = self.settings.raw_bool("hooks.thinkMode.enabled", true);
+        if anthropic {
+            let max_room = self.settings.max_tokens.saturating_sub(4096);
+            if think_enabled && max_room >= 1024 {
+                if let Some(level) = self.think_level() {
+                    let configured_budget = match level {
+                        "high" => self.settings.raw_u64("hooks.thinkMode.highBudget", max_room as u64),
+                        "low" => self.settings.raw_u64("hooks.thinkMode.minimalBudget", max_room as u64),
+                        _ => self.settings.raw_u64("hooks.thinkMode.mediumBudget", max_room as u64),
+                    } as u32;
+                    let budget = configured_budget.min(max_room).max(1024);
+                    body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+                    // 원본: extended thinking 은 temperature 1 고정.
+                    body["temperature"] = json!(1);
+                }
+            }
+        } else if think_enabled {
+            if let Some(level) = self.think_level() {
+                body["reasoning_effort"] = json!(level);
+            }
+        }
+        if let Some(v) = &self.settings.reasoning_effort {
+            body["reasoning_effort"] = json!(v);
+        }
+    }
+
+    /// Think 설정 → reasoning 레벨. 빈 칸 · `off` = 꺼짐 (원본 `thinkingLevel`).
+    fn think_level(&self) -> Option<&'static str> {
+        match self.settings.think.as_str() {
+            "" | "off" => None,
+            "max" => Some("high"),
+            "on" | "think" => Some("medium"),
+            "low" => Some("low"),
+            "high" => Some("high"),
+            _ => Some("medium"),
+        }
+    }
+
+    // ---------------------------------------------------------------- openai-compat
+
+    async fn openai_chat(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &tokio::sync::watch::Receiver<bool>,
+        tx: Option<&tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
+    ) -> anyhow::Result<Turn> {
+        let url = format!(
+            "{}/chat/completions",
+            self.settings.base_url.trim_end_matches('/')
+        );
+        let messages = expand_vision_messages(&single_leading_system(messages), &self.settings.base_url, &self.settings.raw["visionInput"], false);
+        // 원본 `toOpenAiMessages(request.messages, echoReasoning ? { reasoningFor } : undefined)` —
+        // 이 (origin, 모델) 이 `strict-reasoning-echo` 로 기록됐을 때만 assistant 메시지에
+        // `reasoning_content` 를 싣는다. 실을 사고가 없으면 본문은 종전과 바이트 동일하다.
+        let messages: Vec<Value> = if self.echo_scope_known().is_some() {
+            messages
+                .iter()
+                .map(|m| {
+                    let Some(calls) = m["tool_calls"].as_array() else {
+                        return m.clone();
+                    };
+                    let Some(text) = calls
+                        .iter()
+                        .find_map(|c| self.reasoning_for(c["id"].as_str().unwrap_or("")))
+                    else {
+                        return m.clone();
+                    };
+                    let mut m = m.clone();
+                    m["reasoning_content"] = json!(text);
+                    m
+                })
+                .collect()
+        } else {
+            messages
+        };
+        let mut body = json!({
+            "model": self.settings.model,
+            "messages": messages,
+            "stream": true,
+            // 스트리밍에서도 마지막 조각에 `usage` 를 받는다 (OpenAI 표준 필드).
+            "stream_options": { "include_usage": true },
+            "temperature": self.settings.temperature,
+        });
+        self.apply_generation_params(&mut body, false);
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
+        let mut req = self.client.post(&url).json(&body);
+        if let Some(k) = self
+            .settings
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            req = req.bearer_auth(k);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            // 원본 규칙 (F-15): 서버가 400 으로 도구 호출 턴의 사고 재전송을 요구하면
+            // 그 모델을 기억한다 — 이 run 에서 같은 400 을 한 번 더 받지 않는다.
+            if status.as_u16() == 400
+                && !self.echo_required.get()
+                && (!self.reasoning_memory.borrow().is_empty() || !self.persisted_echo.borrow().is_empty())
+                && text.to_lowercase().contains("reasoning")
+            {
+                self.echo_required.set(true);
+            }
+            anyhow::bail!("provider {status}: {}", truncate(&text, 400));
+        }
+        let mut reader = SseLineReader::new(
+            resp.bytes_stream()
+                .map(|r| r.map(|b| b.to_vec()).map_err(anyhow::Error::from)),
+        );
+        let mut text = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut input_tokens = 0u64;
+        let mut output_tokens = 0u64;
+        // 원본 `attemptReasoning` — 이 시도의 사고. 실패한 시도의 사고는 다음 시도로 넘어가지 않는다.
+        let mut reasoning = String::new();
+        // SSE 를 **바이트 스트림**으로 읽는다 (L-03) — 줄이 오면 즉시 처리하고
+        // 텍스트 조각은 렌더러로 바로 넘긴다. 취소는 줄 경계에서 확인한다.
+        loop {
+            if *cancel.borrow() == true {
+                break;
+            }
+            let Some(line) = reader.next_line().await? else {
+                break;
+            };
+            let line = line.trim();
+            if !line.starts_with("data:") {
+                continue;
+            }
+            let data = line.trim_start_matches("data:").trim();
+            if data == "[DONE]" {
+                break;
+            }
+            let v: Value = match serde_json::from_str(data) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if let Some(choices) = v["choices"].as_array() {
+                if let Some(c) = choices.first() {
+                    if let Some(delta) = c["delta"]["content"].as_str() {
+                        if !delta.is_empty() {
+                            text.push_str(delta);
+                            if let Some(tx) = tx {
+                                let _ = tx.send(StreamEvent::TextDelta(delta.to_string()));
+                            }
+                        }
+                    }
+                    if let Some(r) = c["delta"]["reasoning_content"].as_str() {
+                        if !r.is_empty() {
+                            if reasoning.chars().count() < crate::reasoning_echo::ECHO_MAX_TEXT_CHARS {
+                                reasoning.push_str(r);
+                            }
+                            if let Some(tx) = tx {
+                                let _ = tx.send(StreamEvent::ReasoningDelta(r.to_string()));
+                            }
+                        }
+                    }
+                    if let Some(tc) = c["delta"]["tool_calls"].as_array() {
+                        for t in tc {
+                            let id = t["id"].as_str().unwrap_or("").to_string();
+                            let name = t["function"]["name"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            let args = t["function"]["arguments"]
+                                .as_str()
+                                .unwrap_or("");
+                            // index 기준 조각 누적 (L-02).
+                            let index = t["index"].as_u64().unwrap_or(0) as usize;
+                            while tool_calls.len() <= index {
+                                tool_calls.push(ToolCall {
+                                    id: String::new(),
+                                    name: String::new(),
+                                    input: json!({}),
+                                });
+                            }
+                            if !id.is_empty() {
+                                tool_calls[index].id = id;
+                            }
+                            if !name.is_empty() {
+                                tool_calls[index].name = name;
+                            }
+                            if !args.is_empty() {
+                                // 조각을 문자열로 합치고 끝에서 한 번 파싱.
+                                if let Some(obj) = tool_calls[index].input.as_object() {
+                                    if let Some(existing_args) = obj.get("args_str") {
+                                        let mut new_args = existing_args.as_str().unwrap_or("").to_string();
+                                        new_args.push_str(args);
+                                        tool_calls[index].input = json!({ "args_str": new_args });
+                                    } else {
+                                        tool_calls[index].input = json!({ "args_str": args });
+                                    }
+                                } else {
+                                    tool_calls[index].input = json!({ "args_str": args });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 토큰 수 — 표준 `usage` 가 있으면 그것을, 없으면 llama.cpp 의 `timings` 를 쓴다
+            // (QA BUG-014: 스트리밍에서 `usage` 를 안 주는 서버는 게이지가 늘 0% 였다).
+            // `Map` 은 없는 키를 `[]` 로 읽으면 패닉하므로 `Value` 색인으로 읽는다.
+            if v["usage"].is_object() {
+                let u = &v["usage"];
+                input_tokens = u["prompt_tokens"].as_u64().unwrap_or(input_tokens);
+                output_tokens = u["completion_tokens"].as_u64().unwrap_or(output_tokens);
+            } else if v["timings"].is_object() {
+                let t = &v["timings"];
+                let prompt = t["prompt_n"].as_u64().unwrap_or(0) + t["cache_n"].as_u64().unwrap_or(0);
+                if prompt > 0 {
+                    input_tokens = prompt;
+                }
+                output_tokens = t["predicted_n"].as_u64().unwrap_or(output_tokens);
+            }
+        }
+        // 조각 누적된 args_str 을 최종 JSON 으로 파싱 (L-02).
+        for tc in tool_calls.iter_mut() {
+            if let Some(obj) = tc.input.as_object() {
+                if let Some(args_str) = obj.get("args_str") {
+                    let s = args_str.as_str().unwrap_or("{}");
+                    tc.input = serde_json::from_str(s).unwrap_or(json!({}));
+                }
+            }
+        }
+        // 원본 `rememberToolTurnReasoning` — 한 시도의 병렬 도구 호출은 **모두** 같은 사고에
+        // 매핑된다 (리뷰 L-1): 첫 호출에만 붙이고 비우면 둘째부터 사고 없이 나가
+        // 그것을 요구하는 서버가 400 을 낸다. 상한 64 (원본 `MAX_ECHO_REASONING_TURNS`).
+        if !reasoning.is_empty() {
+            for tc in &tool_calls {
+                let mut memory = self.reasoning_memory.borrow_mut();
+                memory.push((tc.id.clone(), reasoning.clone()));
+                if memory.len() > 64 {
+                    memory.remove(0);
+                }
+            }
+        }
+        Ok(self.normalize_turn(
+            Turn {
+                text,
+                input_tokens,
+                output_tokens,
+                tool_calls,
+            },
+            tools,
+        ))
+    }
+
+    // ---------------------------------------------------------------- anthropic
+
+    async fn anthropic_chat(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &tokio::sync::watch::Receiver<bool>,
+        tx: Option<&tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
+    ) -> anyhow::Result<Turn> {
+        let url = format!(
+            "{}/messages",
+            self.settings.base_url.trim_end_matches('/')
+        );
+        let vision_messages = expand_vision_messages(messages, &self.settings.base_url, &self.settings.raw["visionInput"], true);
+        let mut body = json!({
+            "model": self.settings.model,
+            "messages": vision_messages,
+            "max_tokens": self.settings.max_tokens,
+            "stream": true,
+        });
+        self.apply_generation_params(&mut body, true);
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
+        let prompt_cache_on = self.settings.raw_bool("anthropic.promptCache.enabled", false);
+        if prompt_cache_on {
+            let ttl = self.settings.raw_str("anthropic.promptCache.ttl").unwrap_or("5m");
+            let mut cc = json!({ "type": "ephemeral" });
+            if ttl == "1h" { cc["ttl"] = json!("1h"); }
+            if let Some(sys) = messages.iter().find(|m| m["role"] == "system").and_then(|m| m["content"].as_str()) {
+                body["system"] = json!([{ "type": "text", "text": sys, "cache_control": cc }]);
+            }
+        }
+        let mut req = self
+            .client
+            .post(&url)
+            .json(&body)
+            .header("x-api-key", self.settings.api_key.as_deref().unwrap_or(""))
+            .header("anthropic-version", "2023-06-01");
+        if prompt_cache_on {
+            req = req.header("anthropic-beta", "prompt-caching-2024-07-31");
+        }
+        let _ = &mut req;
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!("provider {status}: {}", truncate(&text, 400));
+        }
+        let mut reader = SseLineReader::new(
+            resp.bytes_stream()
+                .map(|r| r.map(|b| b.to_vec()).map_err(anyhow::Error::from)),
+        );
+        let mut text = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut input_tokens = 0u64;
+        let mut output_tokens = 0u64;
+        loop {
+            if *cancel.borrow() == true {
+                break;
+            }
+            let Some(line) = reader.next_line().await? else {
+                break;
+            };
+            let line = line.trim();
+            if !line.starts_with("data:") {
+                continue;
+            }
+            let data = line.trim_start_matches("data:").trim();
+            if data.is_empty() {
+                continue;
+            }
+            let v: Value = match serde_json::from_str(data) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            match v["type"].as_str() {
+                Some("content_block_delta") => {
+                    if let Some(t) = v["delta"]["text"].as_str() {
+                        if !t.is_empty() {
+                            text.push_str(t);
+                            if let Some(tx) = tx {
+                                let _ = tx.send(StreamEvent::TextDelta(t.to_string()));
+                            }
+                        }
+                    }
+                    if let Some(r) = v["delta"]["thinking"].as_str() {
+                        if !r.is_empty() {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(StreamEvent::ReasoningDelta(r.to_string()));
+                            }
+                        }
+                    }
+                    if let Some(p) = v["delta"]["partial_json"].as_str() {
+                        if let Some(tc) = tool_calls.last_mut() {
+                            // partial_json 조각 누적 (L-10).
+                            if let Some(obj) = tc.input.as_object() {
+                                if let Some(existing) = obj.get("args_str") {
+                                    let mut new_args = existing.as_str().unwrap_or("").to_string();
+                                    new_args.push_str(p);
+                                    tc.input = json!({ "args_str": new_args });
+                                } else {
+                                    tc.input = json!({ "args_str": p });
+                                }
+                            } else {
+                                tc.input = json!({ "args_str": p });
+                            }
+                        }
+                    }
+                }
+                Some("content_block_start") => {
+                    if v["content_block"]["type"] == "tool_use" {
+                        tool_calls.push(ToolCall {
+                            id: v["content_block"]["id"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                            name: v["content_block"]["name"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                            input: json!({}),
+                        });
+                    }
+                }
+                Some("message_delta") => {
+                    output_tokens = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                }
+                Some("message_start") => {
+                    input_tokens = v["message"]["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                }
+                _ => {}
+            }
+        }
+        // 조각 누적된 args_str 을 최종 JSON 으로 파싱 (L-10).
+        for tc in tool_calls.iter_mut() {
+            if let Some(obj) = tc.input.as_object() {
+                if let Some(args_str) = obj.get("args_str") {
+                    let s = args_str.as_str().unwrap_or("{}");
+                    tc.input = serde_json::from_str(s).unwrap_or(json!({}));
+                }
+            }
+        }
+        Ok(self.normalize_turn(
+            Turn {
+                text,
+                input_tokens,
+                output_tokens,
+                tool_calls,
+            },
+            tools,
+        ))
+    }
+
+    // ---------------------------------------------------------------- stub
+
+    /// 스텁 — `stub://<이름>`. 대본은 `CONNECT_STUB_<이름>` 환경변수(JSON) 또는 기본.
+    async fn stub_chat(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        tx: Option<&tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
+    ) -> anyhow::Result<Turn> {
+        let name = self
+            .settings
+            .base_url
+            .trim_start_matches("stub://")
+            .trim()
+            .to_string();
+        // 마지막 사용자 메시지 — 스텁이 "되읊는" 값.
+        let last_user = messages
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        // 요청 본문 스냅샷 (L-13·L-14 검증용) — `CONNECT_STUB_ECHO_REQUEST=1` 면
+        // 모델 요청에 실린 도구 이름·생성 파라미터를 stdout 이벤트로 낸다.
+        if std::env::var("CONNECT_STUB_ECHO_REQUEST").is_ok() {
+            let out = serde_json::json!({
+                "type": "stubRequest",
+                "tools": tools.iter().map(|t| t["function"]["name"].as_str().unwrap_or("")).collect::<Vec<_>>(),
+                "temperature": self.settings.temperature,
+                "maxTokens": self.settings.max_tokens,
+                "topP": self.settings.top_p,
+                "topK": self.settings.top_k,
+                "reasoningEffort": self.settings.reasoning_effort,
+                "think": self.settings.think,
+                // 분해·실행에 넘어간 목적 텍스트 (L-15 검증용).
+                "lastUserPrompt": messages
+                    .iter()
+                    .rev()
+                    .find(|m| m["role"] == "user")
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or(""),
+            });
+            println!("{out}");
+        }
+        let env_key = format!("CONNECT_STUB_{}", name.to_uppercase().replace('-', "_"));
+        // stub 도 텍스트를 조각으로 나눠 낸다 (L-03) — 하네스·통합 시험이
+        // "streamChunk 가 여러 번" 경로를 네트워크 없이도 검증할 수 있게.
+        let emit = |tx: Option<&tokio::sync::mpsc::UnboundedSender<StreamEvent>>, s: &str| {
+            if let Some(tx) = tx {
+                for chunk in chunk_text(s) {
+                    let _ = tx.send(StreamEvent::TextDelta(chunk));
+                }
+            }
+        };
+        if let Ok(script) = std::env::var(&env_key) {
+            let v: Value = serde_json::from_str(&script)?;
+            emit(tx, v["text"].as_str().unwrap_or(""));
+            return Ok(Turn {
+                text: v["text"].as_str().unwrap_or("").to_string(),
+                input_tokens: 1,
+                output_tokens: 1,
+                tool_calls: v["tool_calls"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|t| ToolCall {
+                                id: t["id"].as_str().unwrap_or("stub").to_string(),
+                                name: t["name"].as_str().unwrap_or("").to_string(),
+                                input: t.get("input").cloned().unwrap_or(json!({})),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
+        }
+        // 기본 대본: 도구 결과를 이미 받았다면 텍스트로 끝내고,
+        // 그전에는 read_file 을 한 번 호출한다.
+        // `stubMode: "ask"` 면 ask_user_question 을 호출한다(하네스 질문 시나리오).
+        let has_tool_result = messages
+            .iter()
+            .any(|m| m["role"] == "tool" && m.get("tool_call_id").is_some());
+        if tools.is_empty() || has_tool_result {
+            // 마지막 도구 결과가 평문(질문 답변)이면 그 값을 되읊는다 —
+            // 하네스 질문 시나리오가 "화면→엔진→모델" 경로를 증명하는 데 쓴다.
+            let last_tool = messages
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool");
+            let text = if let Some(t) = last_tool {
+                if let Some(content) = t["content"].as_str() {
+                    let c = content.trim_start();
+                    if !c.is_empty() && !c.starts_with('{') && !c.starts_with('[') {
+                        format!("고르신 것은: {content}")
+                    } else {
+                        format!("stub answer to: {last_user}")
+                    }
+                } else {
+                    format!("stub answer to: {last_user}")
+                }
+            } else {
+                format!("stub answer to: {last_user}")
+            };
+            emit(tx, &text);
+            Ok(Turn {
+                text,
+                input_tokens: 1,
+                output_tokens: 1,
+                tool_calls: vec![],
+            })
+        } else if self.settings.stub_mode == "ask" {
+            // 질문 시나리오 — ask_user_question 을 호출한다.
+            Ok(Turn {
+                text: String::new(),
+                input_tokens: 1,
+                output_tokens: 1,
+                tool_calls: vec![ToolCall {
+                    id: "stub-tc-1".into(),
+                    name: "ask_user_question".into(),
+                    input: json!({
+                        "question": "어느 폴더를 정리할까요?",
+                        "choices": ["임시 폴더", "프로젝트 폴더"],
+                        "defaultAnswer": "임시 폴더",
+                    }),
+                }],
+            })
+        } else {
+            // 승인 카드를 만들 도구 — bash (읽기 전용이 아님).
+            Ok(Turn {
+                text: String::new(),
+                input_tokens: 1,
+                output_tokens: 1,
+                tool_calls: vec![ToolCall {
+                    id: "stub-tc-1".into(),
+                    name: "bash".into(),
+                    input: json!({ "command": "echo hello" }),
+                }],
+            })
+        }
+    }
+
+    /// 도구 호출 정규화 (Phase 4-2) — 프로바이더가 `Turn` 을 반환하기 전 **한 곳**.
+    ///
+    /// 원본 `toolCallBridge` 규칙:
+    /// - 이름은 `normalize_tool_name`(ALIASES 14종) — registry·executor 는 그대로 두므로
+    ///   로컬 모델이 `readFile` 로 낸 호출도 `read_file` 로 실행된다.
+    /// - 입력 키는 `normalize_tool_input` + `restore_schema_key_casing` — 모델이 camelCase로
+    ///   낸 키를 스키마가 선언한 spelling 으로 되돌린다.
+    /// - 텍스트로 온 도구 호출(```tool_call 블록 · name({...})`)은 **요청 스키마에 등록된 이름**만
+    ///   합류시킨다 (원본 allow-list — 모델이 지어낸 이름은 실행하지 않는다).
+    fn normalize_turn(&self, mut turn: Turn, tools: &[Value]) -> Turn {
+        use crate::tool_name::{normalize_tool_input, normalize_tool_name, restore_schema_key_casing};
+
+        let schemas: std::collections::HashMap<String, Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let name = t["function"]["name"].as_str()?;
+                Some((name.to_string(), t["function"]["parameters"].clone()))
+            })
+            .collect();
+
+        let fix = |name: &str, input: Value| -> (String, Value) {
+            let name = normalize_tool_name(name);
+            let input = normalize_tool_input(&input);
+            let schema = schemas.get(&name).cloned();
+            (name, restore_schema_key_casing(&schema, &input))
+        };
+
+        for tc in turn.tool_calls.iter_mut() {
+            let (name, input) = fix(&tc.name, tc.input.clone());
+            tc.name = name;
+            tc.input = input;
+        }
+
+        // 텍스트형 도구 호출 — 구조화된 호출이 없을 때만, 등록된 이름만 받는다.
+        if turn.tool_calls.is_empty() && !tools.is_empty() {
+            let parsed = crate::text_tool_call::parse_text_tool_calls(&turn.text);
+            for tc in crate::text_tool_call::to_tool_calls(&parsed) {
+                let (name, input) = fix(&tc.name, tc.input.clone());
+                if schemas.contains_key(&name) {
+                    turn.tool_calls.push(ToolCall {
+                        id: tc.id,
+                        name,
+                        input,
+                    });
+                }
+            }
+        }
+        turn
+    }
+}
+
+/// 텍스트를 하네스가 "여러 번" 으로 셀 수 있게 잘라낸다 (L-03 검증용).
+/// shortcut: 24자 고정 조각 — 실제 서버의 조각 크기는 SSE 가 정한다.
+fn chunk_text(s: &str) -> Vec<String> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    s.chars()
+        .collect::<Vec<char>>()
+        .chunks(24)
+        .map(|c| c.iter().collect::<String>())
+        .collect()
+}
+
+/// SSE 를 **바이트 스트림**에서 줄 단위로 읽는다 (L-03).
+///
+/// 원본 규칙: 응답을 한 덩어리로 받지 않고 조각이 오는 대로 처리한다.
+/// TCP 경계에서 잘려 들어온 줄은 다음 조각과 이어 붙이고, 바이트 스트림이
+/// 끝나면 마지막 미완 줄도 처리한다.
+pub struct SseLineReader<S: futures_util::Stream<Item = anyhow::Result<Vec<u8>>>> {
+    stream: std::pin::Pin<Box<S>>,
+    buf: Vec<u8>,
+}
+
+impl<S: futures_util::Stream<Item = anyhow::Result<Vec<u8>>>> SseLineReader<S> {
+    fn new(stream: S) -> Self {
+        SseLineReader {
+            stream: Box::pin(stream),
+            buf: Vec::new(),
+        }
+    }
+
+    /// 다음 완전한 줄. 스트림이 끝나면 `None`.
+    async fn next_line(&mut self) -> anyhow::Result<Option<String>> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                let mut line = line;
+                while line.last() == Some(&b'\r') || line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+            }
+            match self.stream.as_mut().next().await {
+                Some(Ok(bytes)) => self.buf.extend_from_slice(&bytes),
+                Some(Err(e)) => return Err(e),
+                None => {
+                    if self.buf.is_empty() {
+                        return Ok(None);
+                    }
+                    let tail = std::mem::take(&mut self.buf);
+                    return Ok(Some(String::from_utf8_lossy(&tail).into_owned()));
+                }
+            }
+        }
+    }
+}
+
+/// 서버 기능 탐지 — 원본 `ServerCapabilityProbe` 핵심.
+/// `GET {base}/models` 로 도달 · 모델 목록 · 창 크기(추정)를 한 번에 판정한다.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ServerCapability {
+    pub reachable: bool,
+    #[serde(default)]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub window_tokens: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 모델 목록 캐시 — 원본 `ModelListCache` 핵심.
+/// TTL(기본 1h) 안에 같은 base_url 의 목록을 재사용한다.
+#[derive(Default)]
+pub struct ModelListCache {
+    entries: std::collections::HashMap<String, (Vec<String>, std::time::Instant)>,
+    ttl: std::time::Duration,
+}
+
+impl ModelListCache {
+    pub fn new(ttl: std::time::Duration) -> Self {
+        ModelListCache {
+            entries: std::collections::HashMap::new(),
+            ttl,
+        }
+    }
+
+    /// `base_url` 의 모델 목록 — 유효한 캐시면 재사용.
+    pub fn get(&self, base_url: &str) -> Option<&Vec<String>> {
+        self.entries.get(base_url).and_then(|(models, at)| {
+            if at.elapsed() < self.ttl {
+                Some(models)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn put(&mut self, base_url: &str, models: Vec<String>) {
+        self.entries
+            .insert(base_url.to_string(), (models, std::time::Instant::now()));
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// 프롬프트 캐시 통계 — 원본 `PromptCacheStats` 핵심.
+/// 입력 토큰 중 캐시 읽기(`cached_tokens`) 비율을 추적한다.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub struct PromptCacheStats {
+    #[serde(default)]
+    pub requests: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+}
+
+impl PromptCacheStats {
+    pub fn new() -> Self {
+        PromptCacheStats::default()
+    }
+
+    /// 한 요청의 토큰 기록 — `cached` 는 캐시 읽기 토큰.
+    pub fn record(&mut self, input_tokens: u64, cached_tokens: u64) {
+        self.requests += 1;
+        self.input_tokens += input_tokens;
+        self.cached_tokens += cached_tokens;
+    }
+
+    /// 캐시 비율 — 0.0~1.0.
+    pub fn cache_ratio(&self) -> f64 {
+        if self.input_tokens == 0 {
+            0.0
+        } else {
+            self.cached_tokens as f64 / self.input_tokens as f64
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "requests": self.requests,
+            "inputTokens": self.input_tokens,
+            "cachedTokens": self.cached_tokens,
+            "cacheRatio": self.cache_ratio(),
+        })
+    }
+}
+
+impl Provider {
+    /// 서버 기능 탐지 — 원본 `ServerCapabilityProbe`. stub 은 `reachable`.
+    pub async fn probe_capability(&self) -> ServerCapability {
+        if self.is_stub() {
+            return ServerCapability {
+                reachable: true,
+                status: Some(200),
+                models: vec!["stub-model".into()],
+                window_tokens: 128_000,
+                error: None,
+            };
+        }
+        let url = format!("{}/models", self.settings.base_url.trim_end_matches('/'));
+        match self.get(&url).await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let reachable = (200..300).contains(&status);
+                let models = if reachable {
+                    resp.json::<Value>().await.ok().and_then(|v| extract_models(&v)).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                ServerCapability {
+                    reachable,
+                    status: Some(status),
+                    window_tokens: 128_000, // 추정 — 원본은 헤더/프로퍼티에서.
+                    models,
+                    error: if reachable { None } else { Some(format!("HTTP {status}")) },
+                }
+            }
+            Err(e) => ServerCapability {
+                reachable: false,
+                status: None,
+                models: Vec::new(),
+                window_tokens: 0,
+                error: Some(e.to_string()),
+            },
+        }
+    }
+}
+
+/// system 메시지를 **맨 앞 하나**로 모은다.
+///
+/// 채팅 템플릿이 "system 은 첫 메시지 하나"만 받는 서버(llama.cpp 의 Jinja 템플릿 등)는
+/// 둘째 system 이나 중간의 system(압축 요약 등)에서 500 을 낸다 (QA BUG-001).
+/// 순서를 지켜 내용을 이어 붙이고, 나머지 메시지는 그대로 둔다.
+pub fn single_leading_system(messages: &[Value]) -> Vec<Value> {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut rest: Vec<Value> = Vec::with_capacity(messages.len());
+    for m in messages {
+        if m["role"] == "system" {
+            match m["content"].as_str() {
+                Some(s) if !s.trim().is_empty() => system_parts.push(s.to_string()),
+                Some(_) => {}
+                // 문자열이 아닌 content(배열 등)는 합칠 수 없으니 원문 JSON 으로 보존한다.
+                None if !m["content"].is_null() => system_parts.push(m["content"].to_string()),
+                None => {}
+            }
+        } else {
+            rest.push(m.clone());
+        }
+    }
+    if system_parts.is_empty() {
+        return rest;
+    }
+    let mut out = Vec::with_capacity(rest.len() + 1);
+    out.push(json!({ "role": "system", "content": system_parts.join("\n\n") }));
+    out.extend(rest);
+    out
+}
+
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max).collect();
+        format!("{cut} …")
+    }
+}
+
+// ---------------------------------------------------------------- MessageAdapter
+
+/// 메시지 어댑터 — 원본 `MessageAdapter`.
+/// OpenAI 형식과 Anthropic 형식 간 메시지 변환.
+
+/// OpenAI 형식 → Anthropic 형식 변환.
+pub fn adapt_openai_to_anthropic(messages: &[Value]) -> Vec<Value> {
+    let mut result = Vec::new();
+    for msg in messages {
+        let role = msg["role"].as_str().unwrap_or("user");
+        let content = msg["content"].clone();
+        match role {
+            "user" | "assistant" => {
+                result.push(json!({
+                    "role": role,
+                    "content": content,
+                }));
+            }
+            "tool" => {
+                // Anthropic: tool_result is part of assistant message.
+                let tool_call_id = msg["tool_call_id"].as_str().unwrap_or("");
+                result.push(json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": tool_call_id,
+                        "content": content,
+                    }],
+                }));
+            }
+            "system" => {
+                // Anthropic: system is separate field, not a message.
+                // Store in first message or handle separately.
+                result.push(json!({
+                    "role": "user",
+                    "content": format!("[system] {}", content),
+                }));
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+/// Anthropic 형식 → OpenAI 형식 변환.
+pub fn adapt_anthropic_to_openai(messages: &[Value]) -> Vec<Value> {
+    let mut result = Vec::new();
+    for msg in messages {
+        let role = msg["role"].as_str().unwrap_or("user");
+        let content = msg["content"].clone();
+        match role {
+            "user" | "assistant" => {
+                result.push(json!({
+                    "role": role,
+                    "content": content,
+                }));
+            }
+            "tool" => {
+                result.push(json!({
+                    "role": "tool",
+                    "content": content,
+                }));
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------- ServedModel
+
+/// 제공된 모델 정보 — 원본 `ServedModel`.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ServedModel {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub max_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+}
+
+/// 모델 ID 로 제공된 모델 정보 생성 — 원본 `resolveServedModel`.
+pub fn resolve_served_model(model_id: &str, provider: &str) -> ServedModel {
+    // Known model metadata.
+    let (name, max_tokens, context_window) = match model_id {
+        "gpt-4" | "gpt-4-0613" => ("GPT-4", Some(8192), Some(8192)),
+        "gpt-4-32k" | "gpt-4-32k-0613" => ("GPT-4 32K", Some(8192), Some(32768)),
+        "gpt-4o" => ("GPT-4o", Some(16384), Some(128000)),
+        "gpt-4o-mini" => ("GPT-4o Mini", Some(16384), Some(128000)),
+        "gpt-3.5-turbo" | "gpt-3.5-turbo-0613" => ("GPT-3.5 Turbo", Some(4096), Some(16385)),
+        "gpt-3.5-turbo-16k" => ("GPT-3.5 Turbo 16K", Some(4096), Some(16385)),
+        "claude-3-opus-20240229" => ("Claude 3 Opus", Some(4096), Some(200000)),
+        "claude-3-sonnet-20240229" => ("Claude 3 Sonnet", Some(4096), Some(200000)),
+        "claude-3-haiku-20240307" => ("Claude 3 Haiku", Some(4096), Some(200000)),
+        "claude-2.1" => ("Claude 2.1", Some(4096), Some(100000)),
+        "claude-2.0" => ("Claude 2.0", Some(4096), Some(100000)),
+        "claude-instant-1.2" => ("Claude Instant 1.2", Some(4096), Some(100000)),
+        "llama-3-70b" => ("Llama 3 70B", Some(4096), Some(8192)),
+        "llama-3-8b" => ("Llama 3 8B", Some(4096), Some(8192)),
+        "llama-3.1-70b" => ("Llama 3.1 70B", Some(8192), Some(131072)),
+        "llama-3.1-8b" => ("Llama 3.1 8B", Some(8192), Some(131072)),
+        "qwen-72b" => ("Qwen 72B", Some(8192), Some(32768)),
+        "qwen-14b" => ("Qwen 14B", Some(8192), Some(8192)),
+        "qwen-7b" => ("Qwen 7B", Some(8192), Some(8192)),
+        "qwen2-72b" => ("Qwen2 72B", Some(8192), Some(131072)),
+        "qwen2-7b" => ("Qwen2 7B", Some(8192), Some(131072)),
+        "mixtral-8x7b" => ("Mixtral 8x7B", Some(8192), Some(32768)),
+        "mixtral-8x22b" => ("Mixtral 8x22B", Some(8192), Some(65536)),
+        "phi-3-mini" => ("Phi-3 Mini", Some(4096), Some(4096)),
+        "phi-3-small" => ("Phi-3 Small", Some(4096), Some(4096)),
+        "phi-3-medium" => ("Phi-3 Medium", Some(4096), Some(4096)),
+        "phi-3-large" => ("Phi-3 Large", Some(4096), Some(4096)),
+        _ => (model_id, None, None),
+    };
+    ServedModel {
+        id: model_id.to_string(),
+        name: name.to_string(),
+        provider: provider.to_string(),
+        max_tokens,
+        context_window,
+    }
+}
+
+// ---------------------------------------------------------------- URL utilities
+
+/// API URL 빌드 — 원본 `buildApiUrl`.
+pub fn build_api_url(base_url: &str, path: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let p = if path.starts_with('/') { path } else { &format!("/{}", path) };
+    format!("{}{}", base, p)
+}
+
+/// URL 유효성 검사 — 원본 `validateUrl`.
+pub fn validate_url(url: &str) -> bool {
+    // Simple validation: must have scheme.
+    url.starts_with("http://") || url.starts_with("https://") || url.starts_with("stub://")
+}
+
+/// API 키 헤더 생성 — 원본 `apiKeyHeader`.
+pub fn api_key_header(api_key: Option<&str>) -> Option<(String, String)> {
+    api_key.map(|k| ("Authorization".to_string(), format!("Bearer {}", k)))
+}
+
+/// Anthropic API 키 헤더 생성 — 원본 `anthropicApiKeyHeader`.
+pub fn anthropic_api_key_header(api_key: Option<&str>) -> Option<(String, String)> {
+    api_key.map(|k| ("x-api-key".to_string(), k.to_string()))
+}
+
+/// 모델 목록 JSON(`data[].id`, `models[].id|name` 또는 문자열 배열)에서 모델 ID 목록을 추출한다 — `probe`/`list_models` 공유.
+fn extract_models(v: &Value) -> Option<Vec<String>> {
+    let arr = v
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| v.get("models").and_then(|d| d.as_array()))
+        .or_else(|| v.as_array())?;
+    let list: Vec<String> = arr
+        .iter()
+        .filter_map(|m| {
+            m.as_str()
+                .or_else(|| m.get("id").and_then(|s| s.as_str()))
+                .or_else(|| m.get("name").and_then(|s| s.as_str()))
+                .or_else(|| m.get("model").and_then(|s| s.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    Some(list)
+}
+
+
+/// D-4: `[Attachment: <path>]` 이미지 마커를 Vision API 멀티모달 콘텐츠 블록으로 확장한다.
+/// `p12_auth::should_send_images` 가 거짓이거나 이미지 첨부가 없으면 원문 메시지를 그대로 둔다.
+pub fn expand_vision_messages(
+    messages: &[Value],
+    base_url: &str,
+    vision_setting: &Value,
+    anthropic: bool,
+) -> Vec<Value> {
+    if !crate::p12_auth::should_send_images(vision_setting, base_url) {
+        return messages.to_vec();
+    }
+    messages
+        .iter()
+        .map(|m| {
+            if m["role"] != "user" {
+                return m.clone();
+            }
+            let Some(text) = m["content"].as_str() else {
+                return m.clone();
+            };
+            if !text.contains("[Attachment:") {
+                return m.clone();
+            }
+            let images = extract_attached_images(text);
+            if images.is_empty() {
+                return m.clone();
+            }
+            let mut out = m.clone();
+            let mut blocks: Vec<Value> = Vec::new();
+            if anthropic {
+                for (mime, b64) in images {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": mime,
+                            "data": b64,
+                        }
+                    }));
+                }
+                blocks.push(json!({ "type": "text", "text": text }));
+            } else {
+                blocks.push(json!({ "type": "text", "text": text }));
+                for (mime, b64) in images {
+                    blocks.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{mime};base64,{b64}")
+                        }
+                    }));
+                }
+            }
+            out["content"] = Value::Array(blocks);
+            out
+        })
+        .collect()
+}
+
+fn image_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn extract_attached_images(text: &str) -> Vec<(&'static str, String)> {
+    use base64::Engine as _;
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("[Attachment:") {
+        let after = &rest[start + 12..];
+        let Some(end) = after.find(']') else { break };
+        let path_str = after[..end].trim();
+        let path = std::path::Path::new(path_str);
+        if let Some(mime) = image_mime_for_path(path) {
+            if let Ok(meta) = std::fs::metadata(path) {
+                if meta.len() > 0 && meta.len() <= 10 * 1024 * 1024 {
+                    if let Ok(bytes) = std::fs::read(path) {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        out.push((mime, b64));
+                    }
+                }
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{EngineId, Settings};
+
+    fn stub_settings() -> Settings {
+        let mut s = Settings::default();
+        s.engine = EngineId::OpenaiCompat;
+        s.base_url = "stub://default".into();
+        s.model = "stub-model".into();
+        s
+    }
+
+    /// 배선 검증 — 원본 규칙 (F-15): 학습(400) 전에는 게이트가 닫혀 본문이 바이트 동일하고,
+    /// 영속 캐시 항목이 있을 때에만 열린다. 메모리는 도구 호출 id 단위로 기억된다 (리뷰 L-1).
+    #[test]
+    fn echo_gate_stays_closed_until_the_server_asks() {
+        let p = Provider::connect(&stub_settings());
+        // 학습 전 · 캐시 없음 — 게이트 닫힘 (어댑터에 조회를 넘기지 않는다).
+        assert!(p.echo_scope_known().is_none());
+        // 원본 `reasoningEchoScope` 가 주는 스코프는 sha256 hex 64 — 그 키로만 캐시가 열린다.
+        assert_eq!(p.echo_scope().len(), 64);
+        p.load_persisted_echo(&[crate::reasoning_echo::EchoRecord {
+            scope: "f".repeat(64),
+            tool_call_id: "tc-other".into(),
+            text: "other scope — not mine".into(),
+        }]);
+        assert!(p.echo_scope_known().is_none(), "남의 scope 는 로드되지 않는다");
+        p.load_persisted_echo(&[crate::reasoning_echo::EchoRecord {
+            scope: p.echo_scope().to_string(),
+            tool_call_id: "tc-1".into(),
+            text: "step one".into(),
+        }]);
+        assert!(p.echo_scope_known().is_some(), "영속 캐시에 내 항목이 있으면 게이트가 열린다");
+        // 서버가 400 으로 요구해 배운 경우 — 같은 run 에서 다시 400 을 받지 않는다.
+        let p2 = Provider::connect(&stub_settings());
+        p2.echo_required.set(true);
+        assert!(p2.echo_scope_known().is_some());
+    }
+
+    #[tokio::test]
+    async fn stub_echoes_user_message() {
+        let p = Provider::connect(&stub_settings());
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let turn = p
+            .chat(
+                &[json!({ "role": "user", "content": "hello" })],
+                &[],
+                &rx,
+            )
+            .await
+            .unwrap();
+        let _ = tx;
+        assert!(turn.text.contains("hello"));
+        assert!(turn.tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stub_calls_tool_when_tools_present() {
+        let p = Provider::connect(&stub_settings());
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let turn = p
+            .chat(
+                &[json!({ "role": "user", "content": "hi" })],
+                &[json!({ "name": "read_file" })],
+                &rx,
+            )
+            .await
+            .unwrap();
+        let _ = tx;
+        assert_eq!(turn.tool_calls.len(), 1);
+        // 스텁의 기본 도구는 bash(승인 카드를 만들 수 있는 도구).
+        assert_eq!(turn.tool_calls[0].name, "bash");
+    }
+
+    #[tokio::test]
+    async fn stub_stops_after_tool_result() {
+        // 도구 결과를 받은 뒤에는 더 이상 도구를 호출하지 않는다 — 무한 루프 방지.
+        let p = Provider::connect(&stub_settings());
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let turn = p
+            .chat(
+                &[
+                    json!({ "role": "user", "content": "hi" }),
+                    json!({ "role": "assistant", "content": "" }),
+                    json!({ "role": "tool", "tool_call_id": "stub-tc-1", "content": "ok" }),
+                ],
+                &[json!({ "name": "read_file" })],
+                &rx,
+            )
+            .await
+            .unwrap();
+        let _ = tx;
+        assert!(turn.tool_calls.is_empty());
+        assert!(!turn.text.is_empty());
+    }
+
+    #[test]
+    fn truncate_works() {
+        assert_eq!(truncate("abc", 5), "abc");
+        assert!(truncate("abcdefgh", 3).ends_with('…'));
+    }
+
+    #[test]
+    fn prompt_cache_stats_ratio() {
+        let mut s = PromptCacheStats::new();
+        assert_eq!(s.cache_ratio(), 0.0);
+        s.record(100, 40);
+        s.record(100, 20);
+        assert_eq!(s.requests, 2);
+        assert_eq!(s.input_tokens, 200);
+        assert_eq!(s.cached_tokens, 60);
+        assert!((s.cache_ratio() - 0.3).abs() < 1e-9);
+        let j = s.to_json();
+        assert_eq!(j["requests"], 2);
+        assert_eq!(j["cachedTokens"], 60);
+    }
+
+    #[test]
+    fn test_adapt_openai_to_anthropic() {
+        let messages = vec![
+            json!({"role": "user", "content": "Hello"}),
+            json!({"role": "assistant", "content": "Hi"}),
+        ];
+        let adapted = super::adapt_openai_to_anthropic(&messages);
+        assert_eq!(adapted.len(), 2);
+        assert_eq!(adapted[0]["role"], "user");
+        assert_eq!(adapted[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn test_adapt_anthropic_to_openai() {
+        let messages = vec![
+            json!({"role": "user", "content": "Hello"}),
+            json!({"role": "assistant", "content": "Hi"}),
+        ];
+        let adapted = super::adapt_anthropic_to_openai(&messages);
+        assert_eq!(adapted.len(), 2);
+        assert_eq!(adapted[0]["role"], "user");
+        assert_eq!(adapted[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn test_resolve_served_model_known() {
+        let model = super::resolve_served_model("gpt-4", "openai");
+        assert_eq!(model.id, "gpt-4");
+        assert_eq!(model.name, "GPT-4");
+        assert_eq!(model.provider, "openai");
+        assert_eq!(model.max_tokens, Some(8192));
+        assert_eq!(model.context_window, Some(8192));
+    }
+
+    #[test]
+    fn test_resolve_served_model_unknown() {
+        let model = super::resolve_served_model("custom-model", "custom");
+        assert_eq!(model.id, "custom-model");
+        assert_eq!(model.name, "custom-model");
+        assert_eq!(model.provider, "custom");
+        assert_eq!(model.max_tokens, None);
+        assert_eq!(model.context_window, None);
+    }
+
+    #[test]
+    fn test_build_api_url() {
+        assert_eq!(
+            super::build_api_url("http://example.com", "/chat/completions"),
+            "http://example.com/chat/completions"
+        );
+        assert_eq!(
+            super::build_api_url("http://example.com/", "chat/completions"),
+            "http://example.com/chat/completions"
+        );
+    }
+
+    #[test]
+    fn test_validate_url() {
+        assert!(super::validate_url("http://example.com"));
+        assert!(super::validate_url("https://example.com"));
+        assert!(super::validate_url("stub://test"));
+        assert!(!super::validate_url("example.com"));
+        assert!(!super::validate_url("ftp://example.com"));
+    }
+
+    #[test]
+    fn test_resolve_served_model_claude() {
+        let model = super::resolve_served_model("claude-3-opus-20240229", "anthropic");
+        assert_eq!(model.id, "claude-3-opus-20240229");
+        assert_eq!(model.name, "Claude 3 Opus");
+        assert_eq!(model.provider, "anthropic");
+        assert_eq!(model.max_tokens, Some(4096));
+        assert_eq!(model.context_window, Some(200000));
+    }
+
+    #[test]
+    fn test_resolve_served_model_llama() {
+        let model = super::resolve_served_model("llama-3.1-70b", "ollama");
+        assert_eq!(model.id, "llama-3.1-70b");
+        assert_eq!(model.name, "Llama 3.1 70B");
+        assert_eq!(model.provider, "ollama");
+        assert_eq!(model.max_tokens, Some(8192));
+        assert_eq!(model.context_window, Some(131072));
+    }
+
+    #[test]
+    fn test_api_key_headers() {
+        let header = super::api_key_header(Some("test-key"));
+        assert_eq!(header.as_ref().unwrap().0, "Authorization");
+        assert_eq!(header.as_ref().unwrap().1, "Bearer test-key");
+        assert!(super::api_key_header(None).is_none());
+
+        let header = super::anthropic_api_key_header(Some("test-key"));
+        assert_eq!(header.as_ref().unwrap().0, "x-api-key");
+        assert_eq!(header.as_ref().unwrap().1, "test-key");
+        assert!(super::anthropic_api_key_header(None).is_none());
+    }
+
+    #[test]
+    fn expand_vision_messages_encodes_openai_and_anthropic_blocks() {
+        let dir = std::env::temp_dir().join(format!("connect-vis-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("sample.png");
+        std::fs::write(&img, [0x89u8, b'P', b'N', b'G', 1, 2, 3, 4]).unwrap();
+        let msgs = vec![json!({
+            "role": "user",
+            "content": format!("Describe this\n[Attachment: {}]", img.display())
+        })];
+
+        // 로컬 서버(auto) → OpenAI image_url 블록 변환
+        let oai = super::expand_vision_messages(&msgs, "http://127.0.0.1:8000/v1", &json!("auto"), false);
+        let blocks = oai[0]["content"].as_array().expect("multimodal array");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1]["type"], "image_url");
+        assert!(blocks[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+
+        // Anthropic base64 image 블록 변환
+        let ant = super::expand_vision_messages(&msgs, "http://127.0.0.1:8000/v1", &json!("auto"), true);
+        let ablocks = ant[0]["content"].as_array().expect("anthropic multimodal array");
+        assert_eq!(ablocks[0]["type"], "image");
+        assert_eq!(ablocks[0]["source"]["media_type"], "image/png");
+
+        // 원격 서버(auto) 또는 off → 텍스트 원문 유지(동의 전 전송 금지)
+        let blocked = super::expand_vision_messages(&msgs, "https://api.example.com/v1", &json!("auto"), false);
+        assert!(blocked[0]["content"].is_string());
+        let off = super::expand_vision_messages(&msgs, "http://127.0.0.1:8000/v1", &json!("off"), false);
+        assert!(off[0]["content"].is_string());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

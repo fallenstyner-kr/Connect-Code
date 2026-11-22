@@ -1,0 +1,2534 @@
+// CONNECT Code 데스크톱 전용 덧씌움.
+//
+// 공용 채팅 화면(webview/ 의 원본 자산)은 고치지 않는다.
+// 1) 데스크톱 창(1120×760)에 맞게 상단/하단 버튼 크기와 드롭다운 폭을 여유 있게 보정해
+//    텍스트 잘림을 방지한다.
+// 2) 설정 편집 · 설정 가져오기 · 서버 프로필 관리(선택/추가/수정/이름 변경/삭제) ·
+//    스킬 관리(적용 토글/새 스킬/내용 수정·이름 변경/경로 수정) · Second Brain 모달을 제공한다.
+(function () {
+  "use strict";
+  if (window.__connectDesktop) return;
+
+  // 원본 문구 중 데스크톱에 맞지 않는 것만 바꾼다 (engine 의 심이 읽는다).
+  window.__connectI18nOverride = {
+    en: {
+      "settings.openVscode": "Edit settings",
+      "settings.export": "Export settings (saved to a file)",
+      "settings.import": "Import settings (from JSON file)"
+    },
+    ko: {
+      "settings.openVscode": "설정 편집",
+      "settings.export": "설정 내보내기 (파일로 저장)",
+      "settings.import": "설정 가져오기 (JSON 파일)"
+    }
+  };
+
+  var ko = String(navigator.language || "").toLowerCase().indexOf("ko") === 0;
+  var TEXT = ko
+    ? {
+        title: "설정", workspace: "작업 폴더", recent: "최근 폴더", baseUrl: "서버 주소 (baseUrl)",
+        engine: "엔진", model: "모델", mode: "실행 모드", permission: "권한",
+        apiKey: "API 키", apiKeyHint: "바꿀 때만 입력합니다. 저장된 값은 화면에 표시하지 않습니다.",
+        save: "저장", cancel: "취소", close: "닫기", saving: "저장하는 중…",
+        saved: "저장했습니다.", rejected: "저장하지 못한 항목: ",
+        restart: "작업 폴더는 앱을 다시 시작하면 적용됩니다.",
+        modeAuto: "AUTO 는 일반 파일 변경과 명령을 묻지 않고 진행합니다 (삭제·작업공간 밖 쓰기는 확인).",
+        noHost: "호스트에 연결되어 있지 않습니다."
+      }
+    : {
+        title: "Settings", workspace: "Workspace folder", recent: "Recent folders", baseUrl: "Server address (baseUrl)",
+        engine: "Engine", model: "Model", mode: "Mode", permission: "Permission",
+        apiKey: "API key", apiKeyHint: "Type only to change it. The stored value is never shown.",
+        save: "Save", cancel: "Cancel", close: "Close", saving: "Saving…",
+        saved: "Saved.", rejected: "Could not save: ",
+        restart: "The workspace folder applies after restarting the app.",
+        modeAuto: "AUTO runs normal edits/commands without asking (deletes & outside-workspace writes ask).",
+        noHost: "Not connected to the host."
+      };
+
+  var modal = null;
+  var statusEl = null;
+
+  function post(message) {
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(message));
+      return true;
+    }
+    if (window.chrome && window.chrome.webview) {
+      window.chrome.webview.postMessage(message);
+      return true;
+    }
+    return false;
+  }
+
+  function el(tag, attrs, text) {
+    var node = document.createElement(tag);
+    if (attrs) for (var k in attrs) node.setAttribute(k, attrs[k]);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function field(id, label, control, hint) {
+    var row = el("div", { class: "connect-desktop-field" });
+    var lab = el("label", { for: id }, label);
+    control.id = id;
+    row.appendChild(lab);
+    row.appendChild(control);
+    if (hint) row.appendChild(el("div", { class: "connect-desktop-hint" }, hint));
+    return row;
+  }
+
+  // 모달 내부 전용 select — main.css 의 .mode-select(max-width: 82px) 를 상속받지 않는다.
+  function select(values, current) {
+    var s = el("select", { class: "connect-desktop-select" });
+    (values || []).forEach(function (v) {
+      var o = el("option", { value: v }, v);
+      if (v === current) o.selected = true;
+      s.appendChild(o);
+    });
+    if (current && (values || []).indexOf(current) < 0) {
+      var extra = el("option", { value: current }, current);
+      extra.selected = true;
+      s.appendChild(extra);
+    }
+    return s;
+  }
+
+  function textInput(value, type) {
+    var i = el("input", {
+      type: type || "text",
+      class: "connect-desktop-input",
+      autocomplete: "off",
+      spellcheck: "false"
+    });
+    i.value = value || "";
+    return i;
+  }
+
+  // 데스크톱 창 전용 레이아웃·버튼 크기·모달 CSS (페이지 로드 즉시 주입).
+  function ensureStyle() {
+    if (document.getElementById("connectDesktopStyle")) return;
+    if (!document.head) return;
+    var style = el("style", { id: "connectDesktopStyle" });
+    style.textContent =
+      /* ── 데스크톱 상단/하단 버튼 크기 및 텍스트 잘림 방지 ── */
+      ".topbar{min-height:52px!important;padding:8px 14px!important;gap:10px!important;flex-wrap:wrap!important}" +
+      ".toolbar{gap:8px!important;flex-wrap:wrap!important;align-items:center!important}" +
+      ".toolbar .mode-select{min-width:112px!important;max-width:165px!important;height:34px!important;padding:0 10px!important;font-size:12.5px!important}" +
+      ".toolbar .model-select{min-width:160px!important;max-width:260px!important;height:34px!important;padding:0 10px!important;font-size:12.5px!important}" +
+      /* 모델 선택 오른쪽 버튼(#engineButton)을 포함한 모든 아이콘 버튼을 동일한 36x36 정사각형 크기로 통일 */
+      ".toolbar .profile-button,.icon-button,.send-button{width:36px!important;min-width:36px!important;max-width:36px!important;height:36px!important;flex:0 0 36px!important;padding:0!important;font-size:15px!important;white-space:nowrap!important}" +
+      ".composer-footer{flex-wrap:wrap!important;gap:8px!important;padding-top:4px!important}" +
+      ".composer-actions{flex-wrap:wrap!important;gap:6px!important}" +
+      ".think-mode-label{color:var(--reasoning-summary-fg,var(--text))!important;font-weight:600!important}" +
+      ".think-mode-select{min-width:84px!important;height:30px!important;padding:2px 24px 2px 10px!important;font-size:12px!important;color:var(--text)!important;background-color:var(--panel-2)!important}" +
+      ".think-mode-select option{color:var(--text)!important;background:var(--panel-2)!important}" +
+      ".reasoning-block{color:var(--reasoning-fg,var(--text))!important;background:var(--reasoning-bg,rgba(255,255,255,.03))!important;border:1px solid var(--reasoning-border,var(--line))!important;border-left:3px solid var(--accent)!important;border-radius:6px!important;padding:6px 10px!important}" +
+      ".reasoning-block>summary{color:var(--reasoning-summary-fg,var(--text))!important;font-weight:600!important}" +
+      ".reasoning-body{color:var(--reasoning-fg,var(--text))!important}" +
+      ".welcome-example{padding:10px 14px!important;line-height:1.4!important;white-space:normal!important;text-align:left!important}" +
+      /* ── 데스크톱 모달 여유 레이아웃 + VS Code 스타일 전체 설정 창 ── */
+      ".session-modal.connect-desktop-modal{max-width:760px!important;width:min(95vw,760px)!important;max-height:88vh!important;padding:18px 20px!important}" +
+      ".session-modal.connect-vsc-modal{max-width:980px!important;width:min(96vw,980px)!important;height:min(90vh,760px)!important;max-height:90vh!important;padding:0!important;gap:0!important;overflow:hidden!important;display:flex!important;flex-direction:column!important}" +
+      ".connect-vsc-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--panel-2);flex:0 0 auto}" +
+      ".connect-vsc-head-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}" +
+      ".connect-vsc-searchbar{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);background:var(--panel);flex:0 0 auto}" +
+      ".connect-vsc-searchbar .connect-desktop-input{flex:1 1 auto;min-width:0;min-height:34px}" +
+      ".connect-vsc-count{font-size:12px;color:var(--muted);white-space:nowrap;flex:0 0 auto}" +
+      ".connect-vsc-body{display:flex;flex:1 1 auto;min-height:0;overflow:hidden}" +
+      ".connect-vsc-sidebar{width:215px;flex:0 0 215px;border-right:1px solid var(--line);overflow-y:auto;padding:10px 8px;display:flex;flex-direction:column;gap:2px;background:var(--surface-sunken,#0d1015)}" +
+      "@media (max-width:680px){.connect-vsc-body{flex-direction:column}.connect-vsc-sidebar{width:100%;flex:0 0 auto;max-height:140px;border-right:none;border-bottom:1px solid var(--line);flex-direction:row;flex-wrap:wrap}}" +
+      ".connect-vsc-nav{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;padding:7px 10px;border:none;border-radius:6px;background:transparent;color:var(--text);font:inherit;font-size:12.5px;text-align:left;cursor:pointer;white-space:nowrap}" +
+      ".connect-vsc-nav:hover{background:var(--surface-hover)}" +
+      ".connect-vsc-nav.is-active{background:rgba(40,182,166,.16);color:var(--accent-fg,#28b6a6);font-weight:700}" +
+      ".connect-vsc-nav-cnt{font-size:11px;opacity:.65}" +
+      ".connect-vsc-content{flex:1 1 auto;min-width:0;overflow-y:auto;padding:14px 20px;display:flex;flex-direction:column;gap:12px}" +
+      ".connect-vsc-group-title{font-size:14px;font-weight:700;color:var(--accent-fg,#28b6a6);padding:8px 0 4px;border-bottom:1px solid var(--line);margin-top:4px}" +
+      ".connect-vsc-item{display:flex;flex-direction:column;gap:6px;padding:10px 12px 10px 14px;border-radius:6px;border:1px solid transparent;border-left:3px solid transparent;background:rgba(128,128,128,.04)}" +
+      ".connect-vsc-item:hover{background:rgba(128,128,128,.08);border-color:rgba(128,128,128,.2);border-left-color:transparent}" +
+      ".connect-vsc-item.is-modified{border-left-color:var(--accent,#28b6a6)!important;background:rgba(40,182,166,.06)}" +
+      ".connect-vsc-item-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}" +
+      ".connect-vsc-item-title{font-size:13px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:8px;flex-wrap:wrap}" +
+      ".connect-vsc-key{font-family:ui-monospace,Consolas,monospace;font-size:11px;padding:1px 6px;border-radius:4px;background:rgba(128,128,128,.18);color:var(--muted)}" +
+      ".connect-vsc-desc{font-size:12px;color:var(--muted);line-height:1.45}" +
+      ".connect-vsc-reset{font:inherit;font-size:11px;padding:2px 7px;border-radius:4px;border:1px solid var(--line);background:transparent;color:var(--muted);cursor:pointer;white-space:nowrap}" +
+      ".connect-vsc-reset:hover{border-color:var(--accent);color:var(--text)}" +
+      ".connect-vsc-control{max-width:460px;width:100%}" +
+      ".connect-vsc-control.is-wide{max-width:100%}" +
+      ".connect-vsc-json-wrap{display:none;flex:1 1 auto;min-height:0;flex-direction:column;gap:10px;padding:14px 18px}" +
+      ".connect-vsc-json-wrap.is-active{display:flex}" +
+      ".connect-vsc-json-area{flex:1 1 auto;min-height:0;width:100%;resize:none;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;padding:12px;border-radius:6px;border:1px solid var(--line);background:var(--surface-sunken,#0d1015);color:var(--text)}" +
+      ".connect-vsc-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 16px;border-top:1px solid var(--line);background:var(--panel-2);flex:0 0 auto}" +
+      ".connect-desktop-form{display:flex;flex-direction:column;gap:12px;padding:4px 2px 2px;max-height:74vh;overflow-y:auto;overflow-x:hidden}" +
+      ".connect-desktop-field{display:flex;flex-direction:column;gap:5px;min-width:0}" +
+      ".connect-desktop-field label{font-size:12.5px;font-weight:500;opacity:.88}" +
+      ".connect-desktop-input,.connect-desktop-select{width:100%;min-height:36px;box-sizing:border-box;padding:7px 10px;border-radius:6px;" +
+      "border:1px solid var(--line,rgba(128,128,128,.45));background:var(--panel-2,rgba(128,128,128,.12));" +
+      "color:var(--text,inherit);font:inherit;font-size:13px;line-height:1.4}" +
+      "textarea.connect-desktop-input{min-height:92px;resize:vertical;font-family:ui-monospace,Consolas,monospace;font-size:12.5px}" +
+      ".connect-desktop-hint{font-size:11.5px;opacity:.72;line-height:1.4;word-break:break-word}" +
+      ".connect-desktop-recent{display:flex;flex-wrap:wrap;gap:6px}" +
+      ".connect-desktop-recent button{font:inherit;font-size:12px;padding:4px 10px;border-radius:10px;cursor:pointer;" +
+      "border:1px solid var(--line,rgba(128,128,128,.4));background:transparent;color:inherit;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      ".connect-desktop-actions{display:flex;justify-content:flex-end;align-items:center;flex-wrap:wrap;gap:8px;margin-top:4px}" +
+      ".connect-desktop-btn,.connect-desktop-actions button{font:inherit;font-size:12.5px;font-weight:500;min-height:34px;padding:6px 14px;" +
+      "border-radius:6px;cursor:pointer;border:1px solid var(--line,rgba(128,128,128,.45));background:var(--panel-2,transparent);" +
+      "color:var(--text,inherit);white-space:nowrap;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;gap:5px}" +
+      ".connect-desktop-btn:hover,.connect-desktop-actions button:hover{border-color:var(--accent,#28b6a6);background:var(--surface-hover,rgba(128,128,128,.18))}" +
+      ".connect-desktop-btn.primary,.connect-desktop-actions .primary{background:var(--accent,#28b6a6);color:#071817;font-weight:700;border-color:transparent}" +
+      ".connect-desktop-btn.primary:hover,.connect-desktop-actions .primary:hover{filter:brightness(1.08)}" +
+      ".connect-desktop-btn.danger,.connect-desktop-actions .danger{border-color:var(--danger,#ff5c6c);color:var(--danger-fg,#ff5c6c)}" +
+      ".connect-desktop-banner{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:10px 12px;border-radius:8px;" +
+      "background:rgba(40,182,166,.12);border:1px solid var(--accent,#28b6a6)}" +
+      ".connect-desktop-card{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:8px;" +
+      "border:1px solid var(--line,rgba(128,128,128,.35));background:var(--surface-card,rgba(128,128,128,.06))}" +
+      ".connect-desktop-card.is-active{border-color:var(--accent,#28b6a6);background:rgba(40,182,166,.08)}" +
+      ".connect-desktop-card.is-disabled{opacity:.68}" +
+      ".connect-desktop-card-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}" +
+      ".connect-desktop-card-info{flex:1 1 240px;min-width:0;display:flex;flex-direction:column;gap:3px}" +
+      ".connect-desktop-card-btns{display:flex;align-items:center;flex-wrap:wrap;gap:6px;flex:0 0 auto}" +
+      ".connect-desktop-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;" +
+      "background:var(--accent,#28b6a6);color:#071817}" +
+      ".connect-desktop-badge.is-muted{background:rgba(128,128,128,.25);color:var(--muted,#9ba8b5)}" +
+      ".connect-desktop-row-inline{display:flex;align-items:center;gap:8px;width:100%}" +
+      ".connect-desktop-row-inline .connect-desktop-input{flex:1 1 auto;min-width:0}" +
+      ".connect-desktop-section{border-top:1px solid var(--line,rgba(128,128,128,.3));padding-top:12px;margin-top:2px;display:flex;flex-direction:column;gap:10px}" +
+      ".connect-desktop-section-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:13px;font-weight:700}" +
+      ".connect-desktop-grid-2{display:grid;grid-template-columns:1fr 1fr;gap:10px}" +
+      "@media (max-width:560px){.connect-desktop-grid-2{grid-template-columns:1fr}}" +
+      ".connect-desktop-check{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12.5px;user-select:none}" +
+      ".connect-desktop-check input[type='checkbox']{width:16px;height:16px;accent-color:var(--accent,#28b6a6);cursor:pointer;flex:0 0 auto}" +
+      ".connect-desktop-status{min-height:18px;font-size:12.5px;line-height:1.4}" +
+      ".connect-desktop-status.is-error{color:var(--danger-fg,#f48771)}" +
+      /* ── 데스크톱 좌측 작업 폴더 & 파일 탐색기 사이드바 ── */
+      ".connect-dt-split{flex:1 1 auto;min-height:0;display:flex;flex-direction:row;overflow:hidden}" +
+      ".connect-dt-split>.main{flex:1 1 auto;min-width:0}" +
+      ".connect-dt-explorer{width:268px;flex:0 0 268px;display:flex;flex-direction:column;border-right:1px solid var(--line);background:var(--surface-sunken,#0d1015);min-height:0;user-select:none}" +
+      ".connect-dt-explorer.is-collapsed{width:38px!important;flex:0 0 38px!important}" +
+      ".connect-dt-explorer.is-collapsed .connect-dt-exp-body,.connect-dt-explorer.is-collapsed .connect-dt-exp-title,.connect-dt-explorer.is-collapsed .connect-dt-exp-actions{display:none!important}" +
+      ".connect-dt-explorer.is-collapsed .connect-dt-exp-head{justify-content:center;padding:8px 4px}" +
+      ".connect-dt-exp-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line);background:var(--panel-2);flex:0 0 auto}" +
+      ".connect-dt-exp-title{font-size:11.5px;font-weight:700;letter-spacing:.03em;color:var(--muted);text-transform:uppercase;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      ".connect-dt-exp-actions{display:flex;align-items:center;gap:4px;flex:0 0 auto}" +
+      ".connect-dt-exp-iconbtn{width:26px;height:26px;padding:0;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--text);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:13px}" +
+      ".connect-dt-exp-iconbtn:hover{border-color:var(--accent);background:var(--surface-hover)}" +
+      ".connect-dt-exp-body{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;overflow:hidden}" +
+      ".connect-dt-ws-box{padding:10px;border-bottom:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;gap:7px;flex:0 0 auto}" +
+      ".connect-dt-ws-top{display:flex;align-items:center;justify-content:space-between;gap:6px}" +
+      ".connect-dt-ws-name{font-size:13.5px;font-weight:700;color:var(--accent-fg,#28b6a6);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:5px;min-width:0}" +
+      ".connect-dt-ws-pickbtn{font:inherit;font-size:11.5px;font-weight:700;padding:4px 9px;border-radius:5px;border:none;background:var(--accent,#28b6a6);color:#071817;cursor:pointer;white-space:nowrap;flex:0 0 auto;display:inline-flex;align-items:center;gap:4px}" +
+      ".connect-dt-ws-pickbtn:hover{filter:brightness(1.08)}" +
+      ".connect-dt-ws-path{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;padding:2px 4px;border-radius:4px;background:rgba(128,128,128,.08)}" +
+      ".connect-dt-ws-path:hover{color:var(--text);background:rgba(128,128,128,.16)}" +
+      ".connect-dt-ws-edit{display:none;flex-direction:column;gap:5px}" +
+      ".connect-dt-ws-edit.is-open{display:flex}" +
+      ".connect-dt-ws-filter{padding:7px 10px;border-bottom:1px solid var(--line);background:var(--panel);flex:0 0 auto}" +
+      ".connect-dt-ws-filter input{width:100%;height:28px;padding:3px 8px;border-radius:5px;border:1px solid var(--line);background:var(--panel-2);color:var(--text);font:inherit;font-size:12px}" +
+      ".connect-dt-tree-wrap{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;padding:6px 4px;user-select:text}" +
+      ".connect-dt-tree-dir{margin:1px 0}" +
+      ".connect-dt-tree-dir>summary{list-style:none;cursor:pointer;padding:4px 6px;border-radius:5px;font-size:12.5px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +
+      ".connect-dt-tree-dir>summary::-webkit-details-marker{display:none}" +
+      ".connect-dt-tree-dir>summary:hover{background:var(--surface-hover)}" +
+      ".connect-dt-tree-children{padding-left:13px;border-left:1px solid rgba(128,128,128,.22);margin-left:9px}" +
+      ".connect-dt-tree-file{display:flex;align-items:center;justify-content:space-between;gap:4px;padding:3px 6px;border-radius:5px;font-size:12px;color:var(--text);cursor:pointer}" +
+      ".connect-dt-tree-file:hover{background:var(--surface-hover)}" +
+      ".connect-dt-tree-fname{display:flex;align-items:center;gap:5px;min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      ".connect-dt-tree-fmeta{display:flex;align-items:center;gap:4px;flex:0 0 auto}" +
+      ".connect-dt-tree-fsize{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}" +
+      ".connect-dt-tree-fask{opacity:0;font:inherit;font-size:10.5px;padding:1px 5px;border-radius:4px;border:1px solid var(--accent);background:rgba(40,182,166,.14);color:var(--accent-fg,#28b6a6);cursor:pointer}" +
+      ".connect-dt-tree-file:hover .connect-dt-tree-fask{opacity:1}" +
+      ".connect-dt-exp-foot{padding:5px 10px;border-top:1px solid var(--line);font-size:11px;color:var(--muted);background:var(--panel-2);display:flex;align-items:center;justify-content:space-between;flex:0 0 auto}" +
+      /* ── 사이드바 우클릭 컨텍스트 메뉴 & 파일 편집기 ── */
+      ".connect-dt-ctx-menu{position:fixed;z-index:1200;min-width:176px;padding:4px;border-radius:8px;border:1px solid var(--line);background:var(--panel);box-shadow:0 10px 28px rgba(0,0,0,.45);display:flex;flex-direction:column;gap:2px}" +
+      ".connect-dt-ctx-item{display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;border:none;border-radius:5px;background:transparent;color:var(--text);font:inherit;font-size:12.5px;text-align:left;cursor:pointer;white-space:nowrap}" +
+      ".connect-dt-ctx-item:hover{background:var(--surface-hover);color:var(--accent-fg,#28b6a6)}" +
+      ".connect-dt-ctx-sep{height:1px;margin:3px 6px;background:var(--line)}" +
+      ".connect-dt-file-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 10px;border-radius:6px;background:var(--panel-2);border:1px solid var(--line);flex:0 0 auto}" +
+      ".connect-dt-file-bar-left{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto}" +
+      ".connect-dt-file-bar-right{display:flex;align-items:center;gap:6px;flex:0 0 auto}" +
+      ".connect-vsc-json-area.is-editing{border-color:var(--accent,#28b6a6)!important;box-shadow:0 0 0 1px rgba(40,182,166,.35)}" +
+      /* ── 모달리스 이동·크기조절 가능 파일 미리보기/편집 창 ── */
+      ".connect-dt-float-win{position:fixed;z-index:950;display:flex;flex-direction:column;min-width:360px;min-height:260px;max-width:96vw;max-height:92vh;border-radius:10px;border:1px solid var(--line);background:var(--panel);box-shadow:0 14px 40px rgba(0,0,0,.52);resize:both;overflow:hidden}" +
+      ".connect-dt-float-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 12px;border-bottom:1px solid var(--line);background:var(--panel-2);cursor:move;user-select:none;flex:0 0 auto}" +
+      ".connect-dt-float-head.is-dragging{cursor:grabbing}" +
+      ".connect-dt-float-title-wrap{display:flex;align-items:center;gap:7px;min-width:0;flex:1 1 auto}" +
+      ".connect-dt-float-grip{color:var(--muted);font-size:14px;line-height:1;flex:0 0 auto}" +
+      ".connect-dt-float-title{font-size:13px;font-weight:700;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      ".connect-dt-float-body{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:8px;padding:10px 12px;overflow:hidden}" +
+      ".connect-dt-float-editor{flex:1 1 auto;min-height:120px;width:100%;box-sizing:border-box;resize:none;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;padding:10px;border-radius:6px;border:1px solid var(--line);background:var(--surface-sunken,#0d1015);color:var(--text);white-space:pre;overflow:auto;tab-size:2}" +
+      ".connect-dt-float-editor.is-editing{border-color:var(--accent,#28b6a6)!important;box-shadow:0 0 0 1px rgba(40,182,166,.35)}" +
+      ".connect-dt-float-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:8px 12px;border-top:1px solid var(--line);background:var(--panel-2);flex:0 0 auto}";
+    document.head.appendChild(style);
+  }
+
+  // 배경색의 실제 명도(luminance)를 계산해 다크/라이트 배경 테마에 맞춰 사고(Think) 모드 텍스트 색상이
+  // 항상 선명한 대비(WCAG AA 7:1 이상)를 갖도록 동적으로 동기화한다.
+  function syncThemeContrastColors() {
+    if (!document.body || !window.getComputedStyle) return;
+    var bgStr = window.getComputedStyle(document.body).backgroundColor || "";
+    var m = bgStr.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    var isLight = document.body.classList.contains("vscode-light");
+    if (m) {
+      var r = parseInt(m[1], 10) / 255;
+      var g = parseInt(m[2], 10) / 255;
+      var b = parseInt(m[3], 10) / 255;
+      var lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      isLight = lum > 0.5;
+    }
+    var root = document.documentElement;
+    if (isLight) {
+      root.style.setProperty("--reasoning-fg", "#2c3540");
+      root.style.setProperty("--reasoning-summary-fg", "#1b222c");
+      root.style.setProperty("--reasoning-border", "#c5ced8");
+      root.style.setProperty("--reasoning-bg", "rgba(0, 0, 0, 0.03)");
+    } else {
+      root.style.setProperty("--reasoning-fg", "#c9d5e2");
+      root.style.setProperty("--reasoning-summary-fg", "#dbe6f2");
+      root.style.setProperty("--reasoning-border", "#3d4859");
+      root.style.setProperty("--reasoning-bg", "rgba(255, 255, 255, 0.03)");
+    }
+  }
+
+  function initDesktopUi() {
+    ensureStyle();
+    syncThemeContrastColors();
+    if (document.body && typeof MutationObserver === "function") {
+      new MutationObserver(syncThemeContrastColors).observe(document.body, {
+        attributes: true,
+        attributeFilter: ["class", "style"]
+      });
+    }
+    // 데스크톱 모드에서는 초기 렌더 시점부터 Think 드롭다운을 자동("auto")으로 맞춘다.
+    var thinkSel = document.getElementById("thinkModeSelect");
+    if (thinkSel) thinkSel.value = "auto";
+    ensureExplorerSidebar();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initDesktopUi);
+  } else {
+    initDesktopUi();
+  }
+
+  function close() {
+    if (!modal) return;
+    modal.remove();
+    modal = null;
+    statusEl = null;
+    activeProfileTester = null;
+    document.removeEventListener("keydown", onKey);
+  }
+
+  function onKey(event) {
+    if (event.key === "Escape") close();
+  }
+
+  function setStatus(text, isError) {
+    if (!statusEl) return;
+    statusEl.textContent = text || "";
+    statusEl.classList.toggle("is-error", Boolean(isError));
+  }
+
+  function createModalShell(titleText, titleId) {
+    close();
+    ensureStyle();
+    var backdrop = el("div", { class: "session-modal-backdrop" });
+    var boxAttrs = { class: "session-modal connect-desktop-modal", role: "dialog", "aria-modal": "true" };
+    if (titleId) boxAttrs["aria-labelledby"] = titleId;
+    var box = el("div", boxAttrs);
+    var head = el("div", { class: "session-modal-head" });
+    var titleAttrs = { class: "session-modal-title" };
+    if (titleId) titleAttrs.id = titleId;
+    head.appendChild(el("span", titleAttrs, titleText));
+    var x = el("button", { type: "button", class: "icon-button session-modal-close", "aria-label": TEXT.close }, "✕");
+    x.addEventListener("click", close);
+    head.appendChild(x);
+    box.appendChild(head);
+    backdrop.appendChild(box);
+    backdrop.addEventListener("click", function (ev) {
+      if (ev.target === backdrop) close();
+    });
+    return { backdrop: backdrop, box: box };
+  }
+
+  function mountModal(shell) {
+    document.body.appendChild(shell.backdrop);
+    modal = shell.backdrop;
+    document.addEventListener("keydown", onKey);
+  }
+
+  // ── 1. VS Code 스타일 전체 설정 편집 창 (connect-code-settings-*.json 전 항목) ──
+  function getByPath(obj, dotted, fallback) {
+    if (!obj || typeof obj !== "object") return fallback;
+    if (Object.prototype.hasOwnProperty.call(obj, dotted) && obj[dotted] !== undefined) return obj[dotted];
+    var cur = obj;
+    var parts = dotted.split(".");
+    for (var i = 0; i < parts.length; i++) {
+      if (!cur || typeof cur !== "object" || cur[parts[i]] === undefined) return fallback;
+      cur = cur[parts[i]];
+    }
+    return cur === null || cur === undefined ? fallback : cur;
+  }
+
+  function deepEqual(a, b) {
+    try { return JSON.stringify(a) === JSON.stringify(b); } catch (_) { return a === b; }
+  }
+
+  /// 숫자 설정 값의 문제 — 없으면 null. 빈 값은 선택 항목(optional)에서만 허용한다.
+  function numberProblem(spec, v) {
+    if (v === "" || v === undefined || v === null) {
+      return spec.optional ? null : (ko ? "비어 있습니다" : "empty");
+    }
+    if (typeof v !== "number" || !isFinite(v)) return ko ? "숫자가 아닙니다" : "not a number";
+    if (spec.min !== undefined && v < spec.min) return (ko ? "최솟값 " : "min ") + spec.min;
+    if (spec.max !== undefined && v > spec.max) return (ko ? "최댓값 " : "max ") + spec.max;
+    return null;
+  }
+
+  function openSettings(report) {
+    report = report || {};
+    var enums = report._enums || {};
+    close();
+    ensureStyle();
+
+    var backdrop = el("div", { class: "session-modal-backdrop" });
+    var box = el("div", {
+      class: "session-modal connect-vsc-modal",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-labelledby": "connectDesktopSettingsTitle"
+    });
+
+    // ── 상단 헤더 (제목 + JSON 파일 불러오기 + UI/JSON 전환 + 닫기) ──
+    var head = el("div", { class: "connect-vsc-head" });
+    head.appendChild(el("span", { class: "session-modal-title", id: "connectDesktopSettingsTitle" },
+      ko ? "⚙ 설정 (VS Code CONNECT Code 호환)" : "⚙ Settings (VS Code CONNECT Code)"
+    ));
+    var headActions = el("div", { class: "connect-vsc-head-actions" });
+    var loadFileInput = el("input", { type: "file", accept: ".json,application/json", style: "display:none" });
+    var loadFileBtn = el("button", { type: "button", class: "connect-desktop-btn" },
+      ko ? "📂 JSON 파일 불러오기" : "📂 Load JSON File"
+    );
+    var toggleJsonBtn = el("button", { type: "button", class: "connect-desktop-btn" },
+      ko ? "{ } JSON 편집" : "{ } Edit JSON"
+    );
+    var xBtn = el("button", { type: "button", class: "icon-button session-modal-close", "aria-label": TEXT.close }, "✕");
+    xBtn.addEventListener("click", close);
+    headActions.appendChild(loadFileInput);
+    headActions.appendChild(loadFileBtn);
+    headActions.appendChild(toggleJsonBtn);
+    headActions.appendChild(xBtn);
+    head.appendChild(headActions);
+    box.appendChild(head);
+
+    // ── 검색 바 ──
+    var searchBar = el("div", { class: "connect-vsc-searchbar" });
+    var searchIn = textInput("");
+    searchIn.placeholder = ko
+      ? "설정 검색 (예: maxIterations, temperature, mcp, secondBrain, outputVisibility, goal, plan...)"
+      : "Search settings (e.g. maxIterations, temperature, mcp, secondBrain, goal, plan...)";
+    var countBadge = el("span", { class: "connect-vsc-count" }, "");
+    var clearSearchBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "display:none" }, ko ? "지우기" : "Clear");
+    searchBar.appendChild(searchIn);
+    searchBar.appendChild(countBadge);
+    searchBar.appendChild(clearSearchBtn);
+    box.appendChild(searchBar);
+
+    // ── 카테고리 정의 (VS Code Settings 좌측 트리 구조) ──
+    var CATEGORIES = [
+      { id: "all", label: ko ? "전체 설정" : "All Settings" },
+      { id: "general", label: ko ? "일반 · 연결 · 프로필" : "General & Profiles" },
+      { id: "generation", label: ko ? "생성 · AI · 캐시" : "Generation & AI" },
+      { id: "runtime", label: ko ? "런타임 · 도구 제한" : "Runtime & Limits" },
+      { id: "context", label: ko ? "컨텍스트 · 메모리" : "Context & Memory" },
+      { id: "visibility", label: ko ? "출력 표시" : "Output Visibility" },
+      { id: "goal", label: "Goal (/goal)" },
+      { id: "plan", label: ko ? "Plan · 모호성 · 병렬" : "Plan & Parallel" },
+      { id: "hooks", label: ko ? "훅 · Think 예산" : "Hooks & Think" },
+      { id: "mcp", label: ko ? "통합 · MCP 서버" : "Integrations & MCP" },
+      { id: "brain", label: ko ? "Second Brain · 스킬" : "Second Brain & Skills" }
+    ];
+
+    // ── VS Code 전체 설정 스키마 (connect-code-settings-2026-10-26T12-51-05.json 100% 대응) ──
+    var SCHEMA = [
+      // 1) 일반 · 연결 · 프로필
+      { cat: "general", key: "workspace", type: "workspace", title: ko ? "작업 폴더" : "Workspace Folder", desc: TEXT.restart, def: "" },
+      { cat: "general", key: "baseUrl", type: "string", title: ko ? "서버 주소 (baseUrl)" : "Server URL", desc: ko ? "OpenAI 호환 또는 Anthropic API 엔드포인트 주소입니다." : "API endpoint URL.", def: "http://127.0.0.1:8000/v1" },
+      { cat: "general", key: "engine", type: "enum", choices: enums.engine || ["openai-compat", "anthropic"], title: ko ? "엔진 종류" : "Engine", desc: ko ? "사용할 LLM 프로토콜 어댑터를 선택합니다." : "LLM protocol engine.", def: "openai-compat" },
+      { cat: "general", key: "model", type: "model", title: ko ? "모델 이름" : "Model", desc: ko ? "요청에 사용할 모델 ID입니다. 비워 두면 서버 기본 모델을 사용합니다." : "Model identifier.", def: "" },
+      { cat: "general", key: "apiKey", type: "password", title: ko ? "API 키 (시크릿 저장소)" : "API Key (Secret Store)", desc: TEXT.apiKeyHint, def: "" },
+      { cat: "general", key: "mode", type: "enum", choices: enums.mode || ["plan", "edit", "multi-edit", "run", "auto"], title: ko ? "실행 모드" : "Operation Mode", desc: TEXT.modeAuto, def: "auto" },
+      { cat: "general", key: "permissionMode", type: "enum", choices: enums.permissionMode || ["readOnly", "workspaceWrite", "dangerFullAccess"], title: ko ? "권한 모드" : "Permission Mode", desc: ko ? "파일 쓰기 및 명령 실행의 기본 권한 범위입니다." : "Default permission scope.", def: "workspaceWrite" },
+      { cat: "general", key: "permissions.nonInteractive.defaultAction", type: "enum", choices: enums.nonInteractiveAction || ["auto", "deny", "fail-fast"], title: ko ? "비대화형 기본 권한 동작" : "Non-interactive Default Action", desc: ko ? "사용자 입력을 받을 수 없는 환경에서 일반 권한 요청을 처리하는 방식입니다." : "Action when non-interactive.", def: "auto" },
+      { cat: "general", key: "language", type: "enum", choices: enums.language || ["auto", "ko", "en"], title: ko ? "UI 언어" : "UI Language", desc: ko ? "인터페이스 표시 언어입니다." : "Interface language.", def: "ko" },
+      { cat: "general", key: "outputLanguage", type: "enum", choices: enums.outputLanguage || ["auto", "ko", "en"], title: ko ? "AI 응답 언어" : "Output Language", desc: ko ? "에이전트 응답의 기본 언어입니다." : "Assistant response language.", def: "ko" },
+      { cat: "general", key: "requestTimeout", type: "number", min: 5, max: 3600, step: 1, title: ko ? "요청 타임아웃 (초)" : "Request Timeout (sec)", desc: ko ? "LLM API 요청 1회의 최대 대기 시간(초)입니다." : "Provider HTTP request timeout in seconds.", def: 900 },
+      { cat: "general", key: "maxContextFiles", type: "number", min: 1, max: 1000, step: 1, title: ko ? "최대 컨텍스트 파일 수" : "Max Context Files", desc: ko ? "컨텍스트 수집 시 포함할 최대 파일 개수입니다." : "Maximum workspace files in context.", def: 256 },
+      { cat: "general", key: "activeProfileId", type: "string", title: ko ? "활성 프로필 ID" : "Active Profile ID", desc: ko ? "profiles 목록에서 기본 활성화할 프로필 ID입니다." : "Active profile ID in profiles array.", def: "default-openai-compatible" },
+      { cat: "general", key: "profiles", type: "jsonArray", title: ko ? "서버 프로필 목록 (JSON)" : "Server Profiles (JSON)", desc: ko ? "VS Code와 동일한 형식의 서버 프로필 배열입니다 (id, label, engine, baseUrl, model, apiKeyRef)." : "VS Code profiles array.", def: [] },
+
+      // 2) 생성 · AI · 캐시
+      { cat: "generation", key: "generation.temperature", type: "number", min: 0, max: 2, step: 0.05, title: ko ? "샘플링 온도 (Temperature)" : "Temperature", desc: ko ? "낮을수록 결정적·정확한 코드를, 높을수록 다양한 응답을 생성합니다." : "Sampling temperature.", def: 0.65 },
+      { cat: "generation", key: "generation.topP", type: "number", min: 0, max: 1, step: 0.05, optional: true, title: ko ? "Top-P (Nucleus Sampling)" : "Top-P", desc: ko ? "누적 확률 상한입니다. 비워 두면 요청에 싣지 않습니다." : "Nucleus sampling cutoff.", def: "" },
+      { cat: "generation", key: "generation.topK", type: "number", min: 0, max: 500, step: 1, title: ko ? "Top-K" : "Top-K", desc: ko ? "다음 토큰 후보 상위 K개만 샘플링합니다." : "Top-K sampling limit.", def: 20 },
+      { cat: "generation", key: "generation.maxOutputTokens", type: "number", min: 256, max: 1000000, step: 256, title: ko ? "최대 출력 토큰" : "Max Output Tokens", desc: ko ? "응답 1회당 생성할 최대 토큰 수입니다." : "Maximum output tokens per turn.", def: 65536 },
+      { cat: "generation", key: "anthropic.promptCache.enabled", type: "boolean", title: ko ? "Anthropic Prompt Cache 사용" : "Enable Anthropic Prompt Cache", desc: ko ? "Anthropic 시스템 프롬프트에 ephemeral cache_control 헤더를 활성화합니다." : "Enable Anthropic prompt caching.", def: false },
+      { cat: "generation", key: "anthropic.promptCache.ttl", type: "enum", choices: enums.promptCacheTtl || ["5m", "1h"], title: ko ? "Anthropic Prompt Cache TTL" : "Prompt Cache TTL", desc: ko ? "프롬프트 캐시 유지 시간(5m 또는 1h)입니다." : "Prompt cache retention TTL.", def: "1h" },
+      { cat: "generation", key: "smartRouter.enabled", type: "boolean", title: ko ? "Smart Router 활성화" : "Enable Smart Router", desc: ko ? "프롬프트 복잡도에 따라 모델을 자동 라우팅합니다." : "Route requests by complexity.", def: false },
+
+      // 3) 런타임 · 도구 제한
+      { cat: "runtime", key: "runtime.maxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "최대 에이전트 반복 횟수" : "Max Iterations", desc: ko ? "프롬프트 1회 실행 시 허용되는 최대 LLM-도구 루프 반복 수입니다." : "Max agent iterations per run.", def: 999 },
+      { cat: "runtime", key: "runtime.autoContinueUntilComplete", type: "boolean", title: ko ? "완료될 때까지 자동 이어가기" : "Auto Continue Until Complete", desc: ko ? "중간 중단 시 목표 완료까지 자동으로 이어서 실행합니다." : "Automatically continue incomplete runs.", def: true },
+      { cat: "runtime", key: "runtime.maxAutoContinues", type: "number", min: 0, max: 999, step: 1, title: ko ? "최대 자동 이어가기 횟수" : "Max Auto Continues", desc: ko ? "자동 이어가기 최대 횟수입니다." : "Maximum auto-continue rounds.", def: 99 },
+      { cat: "runtime", key: "runtime.firstTokenTimeoutMs", type: "number", min: 0, max: 3600000, step: 1000, title: ko ? "첫 토큰 타임아웃 (ms)" : "First Token Timeout (ms)", desc: ko ? "스트리밍 첫 토큰을 기다리는 최대 시간(ms)입니다." : "Timeout waiting for first streamed token.", def: 600000 },
+      { cat: "runtime", key: "runtime.iterationDelayMs", type: "number", min: 0, max: 60000, step: 100, title: ko ? "반복 간 지연 (ms)" : "Iteration Delay (ms)", desc: ko ? "연속 루프 요청 사이의 대기 시간(ms)입니다." : "Delay between iterations (ms).", def: 0 },
+      { cat: "runtime", key: "retry.maxAttempts", type: "number", min: 1, max: 99, step: 1, title: ko ? "일시 오류 최대 재시도 횟수" : "Retry Max Attempts", desc: ko ? "네트워크·5xx 등 일시 오류 발생 시 자동 재시도 횟수입니다." : "Max retry attempts on transient errors.", def: 10 },
+      { cat: "runtime", key: "completionVerification.maxVerificationRetries", type: "number", min: 0, max: 99, step: 1, title: ko ? "완료 검증 최대 재시도" : "Max Verification Retries", desc: ko ? "완료 검증 실패 시 재수정 시도 횟수입니다." : "Max completion verification retries.", def: 30 },
+      { cat: "runtime", key: "runtime.maxFileReadsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 read_file 호출 수" : "Max File Reads Per Run", desc: ko ? "단일 실행 내 read_file 도구 최대 호출 상한입니다." : "Cap on read_file calls per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxBashCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 bash 호출 수" : "Max Bash Calls Per Run", desc: ko ? "단일 실행 내 bash 도구 최대 호출 상한입니다." : "Cap on bash calls per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxShellCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 shell 호출 수" : "Max Shell Calls Per Run", desc: ko ? "단일 실행 내 shell 도구 최대 호출 상한입니다." : "Cap on shell calls per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxWriteFileCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 write_file 호출 수" : "Max Write File Calls Per Run", desc: ko ? "단일 실행 내 write_file 도구 최대 호출 상한입니다." : "Cap on write_file calls per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxEditFileCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 edit_file 호출 수" : "Max Edit File Calls Per Run", desc: ko ? "단일 실행 내 edit_file 도구 최대 호출 상한입니다." : "Cap on edit_file calls per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxPatchFileCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 patch_file 호출 수" : "Max Patch File Calls Per Run", desc: ko ? "단일 실행 내 patch_file 도구 최대 호출 상한입니다." : "Cap on patch_file calls per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxGlobCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 glob 호출 수" : "Max Glob Calls Per Run", desc: ko ? "단일 실행 내 glob 도구 최대 호출 상한입니다." : "Cap on glob calls per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxGrepCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 grep 호출 수" : "Max Grep Calls Per Run", desc: ko ? "단일 실행 내 grep 도구 최대 호출 상한입니다." : "Cap on grep calls per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxBrainQueryCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 brain_query 호출 수" : "Max Brain Query Calls", desc: ko ? "단일 실행 내 brain_query 도구 최대 호출 상한입니다." : "Cap on brain_query calls per run.", def: 100 },
+      { cat: "runtime", key: "runtime.maxBrainReadCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 brain_read 호출 수" : "Max Brain Read Calls", desc: ko ? "단일 실행 내 brain_read 도구 최대 호출 상한입니다." : "Cap on brain_read calls per run.", def: 100 },
+      { cat: "runtime", key: "runtime.maxBrainWriteCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 brain_write 호출 수" : "Max Brain Write Calls", desc: ko ? "단일 실행 내 brain_write 도구 최대 호출 상한입니다." : "Cap on brain_write calls per run.", def: 100 },
+      { cat: "runtime", key: "runtime.maxToolCallsPerRunDefault", type: "number", min: 1, max: 999, step: 1, title: ko ? "기타 도구 기본 호출 상한" : "Default Tool Calls Cap", desc: ko ? "개별 상한이 없는 기타 도구의 런당 호출 상한입니다." : "Default cap for other tools per run.", def: 999 },
+
+      // 4) 컨텍스트 · 메모리 · 저장소
+      { cat: "context", key: "contextWindow.maxTokens", type: "number", min: 8000, max: 2000000, step: 1000, title: ko ? "컨텍스트 창 최대 토큰" : "Context Window Max Tokens", desc: ko ? "모델의 컨텍스트 창 상한 토큰 수입니다." : "Maximum model context window tokens.", def: 300000 },
+      { cat: "context", key: "contextWindow.warnThresholdRatio", type: "number", min: 0.1, max: 1, step: 0.05, title: ko ? "컨텍스트 경고 비율" : "Warn Threshold Ratio", desc: ko ? "창 사용률이 이 비율을 넘으면 경고를 표시합니다." : "Ratio triggering context window warning.", def: 0.9 },
+      { cat: "context", key: "contextWindow.compactAtTokens", type: "number", min: 0, max: 2000000, step: 1000, title: ko ? "자동 압축 시작 토큰" : "Compact At Tokens", desc: ko ? "누적 토큰이 이 값을 넘으면 자동 컨텍스트 압축을 시작합니다." : "Token count triggering compaction.", def: 290000 },
+      { cat: "context", key: "contextWindow.compaction.targetRatio", type: "number", min: 0.1, max: 0.9, step: 0.05, title: ko ? "압축 목표 비율" : "Compaction Target Ratio", desc: ko ? "압축 후 컨텍스트 창 대비 목표 점유 비율입니다." : "Target ratio after compaction.", def: 0.3 },
+      { cat: "context", key: "contextWindow.compaction.summaryMaxTokens", type: "number", min: 500, max: 100000, step: 500, title: ko ? "압축 요약 최대 토큰" : "Compaction Summary Max Tokens", desc: ko ? "압축 요약 블록 생성 시 허용할 최대 토큰 수입니다." : "Max tokens for compaction summary.", def: 20000 },
+      { cat: "context", key: "contextWindow.compaction.blocks", type: "enum", choices: enums.compactionBlocks || ["off", "auto"], title: ko ? "블록 압축 모드" : "Compaction Blocks Mode", desc: ko ? "대화 이력의 블록 단위 압축 사용 여부입니다." : "Block compaction mode.", def: "auto" },
+      { cat: "context", key: "contextStore.enabled", type: "boolean", title: ko ? "컨텍스트 저장소 (SQLite FTS5) 사용" : "Enable Context Store", desc: ko ? "압축된 이력을 SQLite FTS5 저장소에 보관하고 검색·복원합니다." : "Enable persistent FTS5 context store.", def: true },
+      { cat: "context", key: "contextStore.journal.enabled", type: "boolean", title: ko ? "세션 저널 기록" : "Enable Session Journal", desc: ko ? "실행 결정·규칙·압축 이벤트를 세션 저널에 기록합니다." : "Record events to session journal.", def: true },
+      { cat: "context", key: "toolOutput.gate.enabled", type: "boolean", title: ko ? "도구 출력 게이트 활성화" : "Enable Tool Output Gate", desc: ko ? "매우 큰 도구 출력을 요약 봉투로 감싸고 원문은 보관합니다." : "Gate oversized tool outputs.", def: true },
+      { cat: "context", key: "memory.recall.maxInjectBytes", type: "number", min: 256, max: 200000, step: 512, title: ko ? "메모리 회상 최대 주입 바이트" : "Memory Recall Max Bytes", desc: ko ? "Notepad/ProjectMemory 에서 시스템 프롬프트에 주입할 최대 바이트 수입니다." : "Max memory bytes injected per run.", def: 16000 },
+
+      // 5) 출력 표시
+      { cat: "visibility", key: "outputVisibility.showStatus", type: "boolean", title: ko ? "상태 메시지 표시" : "Show Status Messages", desc: ko ? "채팅 화면에 내부 상태 진행 배너를 표시합니다." : "Show runtime status updates.", def: false },
+      { cat: "visibility", key: "outputVisibility.showToolOutput", type: "boolean", title: ko ? "도구 원문 출력 표시" : "Show Tool Output", desc: ko ? "도구 실행 결과의 원문 출력 블록을 펼친 상태로 표시합니다." : "Show raw tool outputs in chat.", def: false },
+      { cat: "visibility", key: "outputVisibility.hideNonEssentialTasks", type: "boolean", title: ko ? "비핵심 작업 카드 숨김" : "Hide Non-Essential Tasks", desc: ko ? "완료된 보조 작업 카드를 접거나 숨겨 채팅을 간결하게 유지합니다." : "Hide non-essential task cards.", def: true },
+      { cat: "visibility", key: "outputVisibility.hideNonEssentialMessages", type: "boolean", title: ko ? "비핵심 안내 메시지 숨김" : "Hide Non-Essential Messages", desc: ko ? "핵심 오류·승인·질문 외의 보조 안내 메시지를 숨깁니다." : "Hide non-essential notices.", def: true },
+
+      // 6) Goal (/goal)
+      { cat: "goal", key: "goal.maxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "Goal 최대 반복 횟수" : "Goal Max Iterations", desc: ko ? "/goal 실행 시 최대 반복 횟수입니다." : "Max /goal iterations.", def: 999 },
+      { cat: "goal", key: "goal.maxAutoContinues", type: "number", min: 1, max: 999, step: 1, title: ko ? "Goal 최대 자동 이어가기" : "Goal Max Auto Continues", desc: ko ? "/goal 실행 중 자동 이어가기 최대 횟수입니다." : "Max /goal auto continues.", def: 999 },
+      { cat: "goal", key: "goal.tokenBudget", type: "number", min: 1000, max: 10000000, step: 10000, title: ko ? "Goal 토큰 예산" : "Goal Token Budget", desc: ko ? "/goal 세션 전체에 허용할 총 토큰 예산입니다." : "Total token budget for /goal.", def: 2000000 },
+      { cat: "goal", key: "goal.requireUserReviewOnNoVerifier", type: "boolean", title: ko ? "검증기 없을 때 사용자 검토 요구" : "Require User Review Without Verifier", desc: ko ? "자동 검증 명령이 없을 때 완료 전 사용자 승인을 요청합니다." : "Ask user review when no verifier is set.", def: false },
+      { cat: "goal", key: "goal.maxConsecutiveFailures", type: "number", min: 1, max: 999, step: 1, title: ko ? "최대 연속 실패 허용" : "Max Consecutive Failures", desc: ko ? "연속 실패가 이 횟수에 도달하면 /goal 을 중단합니다." : "Stop /goal after consecutive failures.", def: 100 },
+      { cat: "goal", key: "goal.maxVerifierFailures", type: "number", min: 1, max: 99, step: 1, title: ko ? "최대 검증 실패 허용" : "Max Verifier Failures", desc: ko ? "검증 명령이 연속 실패할 수 있는 최대 횟수입니다." : "Max verifier failure count.", def: 99 },
+      { cat: "goal", key: "goal.maxVerifierOutputBytes", type: "number", min: 1000, max: 1000000, step: 1000, title: ko ? "검증 출력 최대 바이트" : "Max Verifier Output Bytes", desc: ko ? "검증 명령 출력에서 수집할 최대 바이트 수입니다." : "Max bytes captured from verifier output.", def: 100000 },
+      { cat: "goal", key: "goal.decisionScoreThreshold", type: "number", min: 0, max: 1, step: 0.05, title: ko ? "Goal 판정 점수 임계값" : "Decision Score Threshold", desc: ko ? "완료 수락 판정에 필요한 최소 점수(0~1)입니다." : "Minimum score threshold (0-1).", def: 0.75 },
+
+      // 7) Plan · 모호성 게이트 · 병렬
+      { cat: "plan", key: "plan.maxPhases", type: "number", min: 1, max: 99, step: 1, title: ko ? "Plan 최대 단계 수" : "Plan Max Phases", desc: ko ? "/plan-execute 분해 시 허용할 최대 단계 수입니다." : "Maximum phases in a plan.", def: 50 },
+      { cat: "plan", key: "plan.phaseMaxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "단계별 최대 반복 횟수" : "Phase Max Iterations", desc: ko ? "각 계획 단계가 사용할 수 있는 최대 반복 횟수입니다." : "Max iterations per plan phase.", def: 999 },
+      { cat: "plan", key: "plan.planTokenBudget", type: "number", min: 1000, max: 10000000, step: 10000, title: ko ? "Plan 총 토큰 예산" : "Plan Token Budget", desc: ko ? "계획 실행 전체에 할당할 토큰 예산입니다." : "Total token budget for /plan-execute.", def: 200000 },
+      { cat: "plan", key: "plan.maxConsecutivePhasePauses", type: "number", min: 1, max: 99, step: 1, title: ko ? "최대 연속 단계 일시중지" : "Max Consecutive Phase Pauses", desc: ko ? "단계 일시중지가 연속 허용되는 최대 횟수입니다." : "Max consecutive paused phases.", def: 99 },
+      { cat: "plan", key: "plan.confirmDecomposition", type: "boolean", title: ko ? "분해 결과 확인 받기" : "Confirm Decomposition", desc: ko ? "계획 분해 후 실행 전 사용자 확인을 요청합니다." : "Ask confirmation after decomposing plan.", def: true },
+      { cat: "plan", key: "plan.decisionPolicy", type: "enum", choices: enums.planDecisionPolicy || ["auto", "ask", "always"], title: ko ? "Plan 의사결정 정책" : "Plan Decision Policy", desc: ko ? "단계 전환·결정 게이트 처리 정책입니다." : "Decision gate policy.", def: "auto" },
+      { cat: "plan", key: "plan.llmDecomposition", type: "boolean", title: ko ? "LLM 기반 계획 분해" : "LLM Decomposition", desc: ko ? "목표를 LLM 으로 단계별 작업으로 자동 분해합니다." : "Use LLM to decompose objectives.", def: true },
+      { cat: "plan", key: "plan.noToolRetryAttempts", type: "number", min: 0, max: 99, step: 1, title: ko ? "도구 미호출 재시도 횟수" : "No-Tool Retry Attempts", desc: ko ? "실행 단계에서 도구 호출이 없을 때 재시도할 횟수입니다." : "Retries when phase makes no tool calls.", def: 10 },
+      { cat: "plan", key: "plan.decomposeMaxIterations", type: "number", min: 1, max: 99, step: 1, title: ko ? "분해 최대 반복 횟수" : "Decompose Max Iterations", desc: ko ? "계획 분해 과정에서 허용할 최대 반복 수입니다." : "Max iterations for decomposition.", def: 50 },
+      { cat: "plan", key: "plan.graphTraceEvents", type: "boolean", title: ko ? "계획 그래프 트레이스 이벤트" : "Graph Trace Events", desc: ko ? "계획 그래프 노드 전이 이벤트를 기록·표시합니다." : "Emit plan graph trace events.", def: true },
+      { cat: "plan", key: "planFirst.planPath", type: "string", title: ko ? "기본 계획 파일 경로" : "Plan-First File Path", desc: ko ? "Plan-First 워크플로에서 읽고 쓸 계획 문서 경로입니다." : "Default plan markdown file path.", def: "plan/current-plan.md" },
+      { cat: "plan", key: "ambiguityGate.enabled", type: "boolean", title: ko ? "모호성 게이트 활성화" : "Enable Ambiguity Gate", desc: ko ? "요구가 모호할 때 실행 전 명확화 질문을 수행합니다." : "Detect ambiguous goals before running.", def: true },
+      { cat: "plan", key: "ambiguityGate.threshold", type: "number", min: 0, max: 1, step: 0.05, title: ko ? "모호성 게이트 임계값" : "Ambiguity Threshold", desc: ko ? "이 점수 이상으로 모호하면 명확화를 요청합니다(0~1)." : "Ambiguity trigger threshold.", def: 0.4 },
+      { cat: "plan", key: "ambiguityGate.maxRounds", type: "number", min: 1, max: 99, step: 1, title: ko ? "모호성 인터뷰 최대 라운드" : "Ambiguity Max Rounds", desc: ko ? "대화형 명확화 질문 최대 횟수입니다." : "Max clarification rounds.", def: 6 },
+      { cat: "plan", key: "ambiguityGate.autonomousMaxRounds", type: "number", min: 1, max: 99, step: 1, title: ko ? "자율 인터뷰 최대 라운드" : "Autonomous Max Rounds", desc: ko ? "자율 모드에서 수행하는 최대 명확화 라운드입니다." : "Max autonomous interview rounds.", def: 6 },
+      { cat: "plan", key: "backgroundTasks.defaultConcurrency", type: "number", min: 1, max: 16, step: 1, title: ko ? "백그라운드 작업 기본 동시성" : "Background Concurrency", desc: ko ? "동시에 실행할 수 있는 백그라운드 워커 수입니다." : "Default background task concurrency.", def: 2 },
+      { cat: "plan", key: "parallelAgents.allowNonGit", type: "boolean", title: ko ? "비-Git 폴더에서도 병렬 에이전트 허용" : "Allow Non-Git Parallel Agents", desc: ko ? "Git 저장소가 아닌 작업공간에서도 병렬 에이전트를 허용합니다." : "Allow parallel agents outside git repos.", def: true },
+      { cat: "plan", key: "multiEdit.enabled", type: "boolean", title: ko ? "Multi-Edit 모드 활성화" : "Enable Multi-Edit", desc: ko ? "병렬 다중 에이전트 편집(multi-edit)을 활성화합니다." : "Enable parallel multi-edit.", def: false },
+      { cat: "plan", key: "multiEdit.maxAgents", type: "number", min: 1, max: 16, step: 1, title: ko ? "Multi-Edit 최대 에이전트 수" : "Multi-Edit Max Agents", desc: ko ? "병렬 편집 시 동시에 띄울 최대 하위 에이전트 수입니다." : "Max concurrent multi-edit agents.", def: 2 },
+      { cat: "plan", key: "multiEdit.maxConsecutiveAgentFailures", type: "number", min: 1, max: 99, step: 1, title: ko ? "Multi-Edit 최대 연속 실패" : "Max Consecutive Agent Failures", desc: ko ? "하위 에이전트 연속 실패 허용 한도입니다." : "Max consecutive agent failures.", def: 3 },
+
+      // 8) 훅 · Think 예산
+      { cat: "hooks", key: "hooks.timeoutMs", type: "number", min: 100, max: 600000, step: 1000, title: ko ? "훅 실행 타임아웃 (ms)" : "Hooks Timeout (ms)", desc: ko ? "라이프사이클 훅 명령의 최대 실행 시간(ms)입니다." : "Lifecycle hook timeout in ms.", def: 50000 },
+      { cat: "hooks", key: "hooks.contextInjection.maxCharsPerFile", type: "number", min: 500, max: 200000, step: 1000, title: ko ? "컨텍스트 주입 파일당 최대 글자 수" : "Max Chars Per Injected File", desc: ko ? "AGENTS.md 등 주입 파일 1개당 최대 글자 수입니다." : "Max characters per injected file.", def: 20000 },
+      { cat: "hooks", key: "hooks.contextInjection.maxTotalChars", type: "number", min: 1000, max: 500000, step: 1000, title: ko ? "컨텍스트 주입 총 최대 글자 수" : "Max Total Injected Chars", desc: ko ? "컨텍스트 주입 전체 합계 최대 글자 수입니다." : "Max total injected characters.", def: 80000 },
+      { cat: "hooks", key: "hooks.contextInjection.injectReadme", type: "boolean", title: ko ? "README.md 자동 주입" : "Inject README.md", desc: ko ? "작업공간 루트의 README.md 를 시스템 프롬프트에 자동 포함합니다." : "Auto-inject workspace README.md.", def: false },
+      { cat: "hooks", key: "hooks.toolOutputTruncator.maxOutputChars", type: "number", min: 1000, max: 2000000, step: 1024, title: ko ? "도구 출력 절단 임계 글자 수" : "Tool Output Truncator Max Chars", desc: ko ? "이 글자 수를 넘는 도구 출력은 요약 봉투로 절단됩니다." : "Max chars before tool output gating.", def: 131072 },
+      { cat: "hooks", key: "hooks.sessionRecovery.todoContinuation.enabled", type: "boolean", title: ko ? "미완료 TODO 이어가기 복구" : "Todo Continuation Recovery", desc: ko ? "남은 TODO 항목이 있을 때 세션 복구를 안내합니다." : "Enable todo continuation recovery.", def: true },
+      { cat: "hooks", key: "hooks.sessionRecovery.emptyResponseRecovery.enabled", type: "boolean", title: ko ? "빈 응답 자동 복구" : "Empty Response Recovery", desc: ko ? "모델이 빈 응답을 반환했을 때 자동 복구를 시도합니다." : "Recover from empty LLM responses.", def: true },
+      { cat: "hooks", key: "hooks.thinkMode.enabled", type: "boolean", title: ko ? "Think 모드 활성화" : "Enable Think Mode", desc: ko ? "확장 사고(Extended Thinking / reasoning_effort) 기능을 허용합니다." : "Enable Think Mode / reasoning budgets.", def: true },
+      { cat: "hooks", key: "hooks.thinkMode.highBudget", type: "number", min: 1000, max: 1000000, step: 1024, title: ko ? "Think High 토큰 예산" : "Think High Budget", desc: ko ? "xHigh/High 단계에서 사용할 사고 토큰 예산입니다." : "Thinking token budget for high.", def: 32768 },
+      { cat: "hooks", key: "hooks.thinkMode.mediumBudget", type: "number", min: 1000, max: 1000000, step: 1024, title: ko ? "Think Medium 토큰 예산" : "Think Medium Budget", desc: ko ? "Medium/Auto 단계에서 사용할 사고 토큰 예산입니다." : "Thinking token budget for medium.", def: 16384 },
+      { cat: "hooks", key: "hooks.thinkMode.minimalBudget", type: "number", min: 100, max: 1000000, step: 512, title: ko ? "Think Low/Minimal 토큰 예산" : "Think Minimal Budget", desc: ko ? "Low 단계에서 사용할 사고 토큰 예산입니다." : "Thinking token budget for low.", def: 8096 },
+
+      // 9) 통합 · MCP 서버
+      { cat: "mcp", key: "integrations.mcp.enabled", type: "boolean", title: ko ? "MCP 통합 활성화" : "Enable MCP Integration", desc: ko ? "외부 MCP 서버 연결 및 도구 브리지를 활성화합니다." : "Enable Model Context Protocol servers.", def: true },
+      { cat: "mcp", key: "integrations.mcp.defaultRequestTimeoutMs", type: "number", min: 1000, max: 600000, step: 1000, title: ko ? "MCP 기본 요청 타임아웃 (ms)" : "MCP Default Request Timeout (ms)", desc: ko ? "개별 타임아웃이 없는 MCP 서버의 기본 타임아웃입니다." : "Default timeout for MCP requests.", def: 150000 },
+      { cat: "mcp", key: "integrations.mcp.servers", type: "mcpServers", title: ko ? "MCP 서버 목록 (ON/OFF + JSON)" : "MCP Servers", desc: ko ? "Playwright, Filesystem, Excel, PowerPoint, REA 등 MCP 서버를 켜고 끄거나 JSON 을 편집합니다." : "Configure MCP servers list.", def: [] },
+      { cat: "mcp", key: "integrations.plugins.enabled", type: "boolean", title: ko ? "플러그인 통합 활성화" : "Enable Plugins", desc: ko ? "사용자 정의 플러그인 매니페스트 및 도구를 로드합니다." : "Enable plugin loader.", def: true },
+      { cat: "mcp", key: "integrations.webSearch.enabled", type: "boolean", title: ko ? "웹 검색(web_search) 활성화" : "Enable Web Search", desc: ko ? "에이전트의 web_search 도구 사용을 허용합니다." : "Allow web_search tool.", def: true },
+      { cat: "mcp", key: "integrations.github.enabled", type: "boolean", title: ko ? "GitHub 통합 활성화" : "Enable GitHub Integration", desc: ko ? "GitHub 연동 기능을 활성화합니다." : "Enable GitHub integration.", def: true },
+
+      // 10) Second Brain · 스킬
+      { cat: "brain", key: "secondBrain.enabled", type: "boolean", title: ko ? "Second Brain 활성화" : "Enable Second Brain", desc: ko ? "Obsidian / OKF 볼트 연동 및 개념 노트 기능을 켭니다." : "Enable Second Brain vault.", def: true },
+      { cat: "brain", key: "secondBrain.path", type: "string", title: ko ? "Second Brain 볼트 경로" : "Second Brain Vault Path", desc: ko ? "Obsidian 볼트 또는 노트 저장 폴더 경로입니다." : "Local vault directory path.", def: "" },
+      { cat: "brain", key: "secondBrain.contextInjectEnabled", type: "boolean", title: ko ? "Second Brain 자동 컨텍스트 주입" : "Second Brain Auto Context Inject", desc: ko ? "질문과 관련된 볼트 노트를 시스템 프롬프트에 자동 주입합니다." : "Inject relevant vault notes into prompts.", def: false },
+      { cat: "brain", key: "secondBrain.autoIndexUsedFiles", type: "boolean", title: ko ? "사용한 파일 자동 색인" : "Auto Index Used Files", desc: ko ? "대화 중 참조한 파일을 볼트 색인에 자동 반영합니다." : "Auto-index files used during runs.", def: true },
+      { cat: "brain", key: "secondBrain.retrieval.mode", type: "enum", choices: enums.secondBrainRetrievalMode || ["vectorless", "vector", "hybrid"], title: ko ? "Second Brain 검색 모드" : "Retrieval Mode", desc: ko ? "볼트 노트 검색 방식(vectorless / vector / hybrid)을 선택합니다." : "Vault retrieval algorithm.", def: "hybrid" },
+      { cat: "brain", key: "secondBrain.compile.extractEntities", type: "boolean", title: ko ? "컴파일 시 엔티티 자동 추출" : "Compile Extract Entities", desc: ko ? "OpenKbCompiler 컴파일 시 엔티티 추출을 활성화합니다." : "Extract entities during KB compilation.", def: false },
+      { cat: "brain", key: "secondBrain.obsidian.writeObsidianConfig", type: "boolean", title: ko ? "Obsidian 설정 파일 기록" : "Write Obsidian Config", desc: ko ? "볼트 초기화 시 .obsidian 설정을 함께 기록합니다." : "Write Obsidian config metadata.", def: true },
+      { cat: "brain", key: "skills.paths", type: "stringArray", title: ko ? "추가 스킬 경로 목록 (skills.paths)" : "Skill Paths (skills.paths)", desc: ko ? "한 줄에 하나씩 SKILL.md 파일 또는 스킬 폴더 경로를 입력합니다." : "One skill file/directory path per line.", def: [] },
+      { cat: "brain", key: "skills.gstack.upgradeEnabled", type: "boolean", title: ko ? "gstack 스킬 업그레이드 허용" : "gstack Upgrade Enabled", desc: ko ? "번들 gstack 워크플로 스킬 업그레이드 확인을 허용합니다." : "Allow gstack skill upgrades.", def: true }
+    ];
+
+    // 현재 값 상태 맵 (UI와 JSON 편집기 간 단일 진실 원천)
+    var state = {};
+    function loadStateFromReport(src) {
+      SCHEMA.forEach(function (spec) {
+        if (spec.key === "apiKey") {
+          state[spec.key] = "";
+          return;
+        }
+        var raw = getByPath(src, spec.key, undefined);
+        if (raw === undefined) {
+          state[spec.key] = Array.isArray(spec.def) ? spec.def.slice() : spec.def;
+        } else {
+          state[spec.key] = raw;
+        }
+      });
+    }
+    loadStateFromReport(report);
+
+    // ── 본문 Split Pane (좌측 카테고리 + 우측 항목 리스트) + JSON 편집기 ──
+    var body = el("div", { class: "connect-vsc-body" });
+    var sidebar = el("nav", { class: "connect-vsc-sidebar", "aria-label": ko ? "설정 카테고리" : "Settings categories" });
+    var content = el("div", { class: "connect-vsc-content" });
+    body.appendChild(sidebar);
+    body.appendChild(content);
+    box.appendChild(body);
+
+    var jsonWrap = el("div", { class: "connect-vsc-json-wrap" });
+    var jsonHint = el("div", { class: "connect-desktop-hint" },
+      ko
+        ? "VS Code 설정 내보내기(connect-code-settings-*.json)와 동일한 JSON 형식입니다. 직접 수정하거나 파일을 불러온 뒤 'UI에 반영' 또는 '전체 설정 저장'을 누르세요."
+        : "VS Code compatible connect-code-settings JSON. Edit directly and apply or save."
+    );
+    var jsonArea = el("textarea", { class: "connect-vsc-json-area", spellcheck: "false" });
+    var jsonBar = el("div", { class: "connect-desktop-actions", style: "justify-content:flex-start;margin-top:0" });
+    var applyJsonToUiBtn = el("button", { type: "button", class: "connect-desktop-btn" },
+      ko ? "☰ JSON 변경사항을 UI에 반영" : "☰ Apply JSON to UI"
+    );
+    jsonBar.appendChild(applyJsonToUiBtn);
+    jsonWrap.appendChild(jsonHint);
+    jsonWrap.appendChild(jsonArea);
+    jsonWrap.appendChild(jsonBar);
+    box.appendChild(jsonWrap);
+
+    var activeCat = "all";
+    var jsonMode = false;
+    var navButtons = {};
+    var navCounts = {};
+
+    CATEGORIES.forEach(function (c) {
+      var btn = el("button", { type: "button", class: "connect-vsc-nav" });
+      btn.appendChild(el("span", {}, c.label));
+      var cnt = el("span", { class: "connect-vsc-nav-cnt" }, "0");
+      btn.appendChild(cnt);
+      btn.addEventListener("click", function () {
+        activeCat = c.id;
+        renderList();
+      });
+      navButtons[c.id] = btn;
+      navCounts[c.id] = cnt;
+      sidebar.appendChild(btn);
+    });
+
+    function buildExportJsonObject() {
+      var settingsObj = {};
+      SCHEMA.forEach(function (spec) {
+        if (spec.key === "workspace" || spec.key === "apiKey") return;
+        var v = state[spec.key];
+        if (v === "" && spec.optional) return;
+        settingsObj[spec.key] = v;
+      });
+      return {
+        type: "connect-code-settings",
+        version: "1.7.12",
+        exportedAt: new Date().toISOString(),
+        settings: settingsObj
+      };
+    }
+
+    function applyJsonTextToState(rawText) {
+      var parsed = JSON.parse(rawText.replace(/^\uFEFF/, ""));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error(ko ? "JSON 최상위는 객체여야 합니다." : "Top-level JSON must be an object.");
+      }
+      var src = (parsed.type === "connect-code-settings" && parsed.settings && typeof parsed.settings === "object")
+        ? parsed.settings
+        : (parsed.connectCode && typeof parsed.connectCode === "object" ? parsed.connectCode : parsed);
+
+      // 활성 프로필에서 engine/baseUrl/model 자동 보완
+      var merged = {};
+      Object.keys(src).forEach(function (k) { merged[k] = src[k]; });
+      if (Array.isArray(src.profiles) && src.profiles.length) {
+        var aid = src.activeProfileId || src.activeProfile || "";
+        var found = src.profiles.filter(function (p) {
+          return p && (p.id === aid || p.name === aid || p.label === aid);
+        })[0] || src.profiles[0];
+        if (found) {
+          if (!merged.engine && found.engine) merged.engine = found.engine;
+          if (!merged.baseUrl && found.baseUrl) merged.baseUrl = found.baseUrl;
+          if (merged.model === undefined && found.model !== undefined) merged.model = found.model;
+        }
+      }
+      SCHEMA.forEach(function (spec) {
+        if (spec.key === "workspace" || spec.key === "apiKey") return;
+        var v = getByPath(merged, spec.key, undefined);
+        if (v !== undefined) state[spec.key] = v;
+      });
+    }
+
+    function buildControl(spec, cardEl) {
+      var wrap = el("div", {
+        class: "connect-vsc-control" + ((spec.type === "mcpServers" || spec.type === "jsonArray" || spec.type === "stringArray" || spec.type === "workspace") ? " is-wide" : "")
+      });
+      function syncMod() {
+        var mod = spec.key === "apiKey" ? Boolean(state[spec.key]) : !deepEqual(state[spec.key], spec.def);
+        cardEl.classList.toggle("is-modified", mod);
+      }
+      if (spec.type === "boolean") {
+        var lbl = el("label", { class: "connect-desktop-check" });
+        var cb = el("input", { type: "checkbox" });
+        cb.checked = Boolean(state[spec.key]);
+        cb.addEventListener("change", function () {
+          state[spec.key] = cb.checked;
+          syncMod();
+        });
+        lbl.appendChild(cb);
+        lbl.appendChild(el("span", {}, spec.desc));
+        wrap.appendChild(lbl);
+      } else if (spec.type === "enum") {
+        var sel = select(spec.choices || [], String(state[spec.key] !== undefined ? state[spec.key] : spec.def));
+        sel.addEventListener("change", function () {
+          state[spec.key] = sel.value;
+          syncMod();
+        });
+        wrap.appendChild(sel);
+      } else if (spec.type === "number") {
+        var num = el("input", { type: "number", class: "connect-desktop-input", step: String(spec.step || 1) });
+        if (spec.min !== undefined) num.min = String(spec.min);
+        if (spec.max !== undefined) num.max = String(spec.max);
+        num.value = (state[spec.key] !== undefined && state[spec.key] !== "") ? String(state[spec.key]) : "";
+        num.addEventListener("input", function () {
+          var t = num.value.trim();
+          // 빈 칸을 Number("") = 0 으로 저장하면 사용자가 지운 값이 조용히 0 이 된다
+          // (QA 2026-11-21 BUG-026). 빈 칸은 빈 값으로 두고 저장 때 검사한다.
+          if (!t) {
+            state[spec.key] = "";
+          } else {
+            var n = Number(t);
+            state[spec.key] = isNaN(n) ? t : n;
+          }
+          var problem = numberProblem(spec, state[spec.key]);
+          num.style.borderColor = problem ? "#e5534b" : "";
+          num.title = problem || "";
+          syncMod();
+        });
+        wrap.appendChild(num);
+        var meta = [];
+        if (spec.min !== undefined) meta.push("min: " + spec.min);
+        if (spec.max !== undefined) meta.push("max: " + spec.max);
+        if (spec.def !== "") meta.push((ko ? "기본값: " : "default: ") + spec.def);
+        if (meta.length) wrap.appendChild(el("div", { class: "connect-desktop-hint", style: "margin-top:3px" }, meta.join(" · ")));
+      } else if (spec.type === "workspace") {
+        var wsIn = textInput(state.workspace || "");
+        wsIn.addEventListener("input", function () { state.workspace = wsIn.value.trim(); syncMod(); });
+        wrap.appendChild(wsIn);
+        var recents = Array.isArray(report.recentWorkspaces) ? report.recentWorkspaces : [];
+        if (recents.length) {
+          var rWrap = el("div", { class: "connect-desktop-recent", style: "margin-top:6px" });
+          recents.forEach(function (rp) {
+            var rb = el("button", { type: "button", title: rp }, rp);
+            rb.addEventListener("click", function () { wsIn.value = rp; state.workspace = rp; syncMod(); });
+            rWrap.appendChild(rb);
+          });
+          wrap.appendChild(rWrap);
+        }
+      } else if (spec.type === "model") {
+        var mIn = textInput(state.model || "");
+        mIn.setAttribute("list", "connectDesktopModels");
+        var dl = el("datalist", { id: "connectDesktopModels" });
+        var hdr = document.getElementById("modelSelect");
+        if (hdr) {
+          Array.prototype.forEach.call(hdr.options, function (o) {
+            if (o.value) dl.appendChild(el("option", { value: o.value }));
+          });
+        }
+        mIn.addEventListener("input", function () { state.model = mIn.value.trim(); syncMod(); });
+        wrap.appendChild(mIn);
+        wrap.appendChild(dl);
+      } else if (spec.type === "password") {
+        var pw = textInput(state.apiKey || "", "password");
+        pw.addEventListener("input", function () { state.apiKey = pw.value.trim(); syncMod(); });
+        wrap.appendChild(pw);
+      } else if (spec.type === "string") {
+        var st = textInput(state[spec.key] !== undefined ? String(state[spec.key]) : "");
+        st.addEventListener("input", function () { state[spec.key] = st.value.trim(); syncMod(); });
+        wrap.appendChild(st);
+      } else if (spec.type === "stringArray") {
+        var arr = Array.isArray(state[spec.key]) ? state[spec.key] : [];
+        var ta = el("textarea", { class: "connect-desktop-input", rows: "4" });
+        ta.value = arr.join("\n");
+        ta.addEventListener("input", function () {
+          state[spec.key] = ta.value.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
+          syncMod();
+        });
+        wrap.appendChild(ta);
+      } else if (spec.type === "mcpServers" || spec.type === "jsonArray") {
+        var list = Array.isArray(state[spec.key]) ? state[spec.key] : [];
+        var jta = el("textarea", { class: "connect-desktop-input", rows: "6" });
+        jta.value = JSON.stringify(list, null, 2);
+        if (spec.type === "mcpServers" && list.length) {
+          var quick = el("div", { class: "connect-desktop-grid-2", style: "margin-bottom:8px" });
+          list.forEach(function (srv, idx) {
+            var ql = el("label", { class: "connect-desktop-check" });
+            var qcb = el("input", { type: "checkbox" });
+            qcb.checked = srv && srv.enabled !== false;
+            qcb.addEventListener("change", function () {
+              try {
+                var parsed = JSON.parse(jta.value);
+                if (Array.isArray(parsed) && parsed[idx]) {
+                  parsed[idx].enabled = qcb.checked;
+                  state[spec.key] = parsed;
+                  jta.value = JSON.stringify(parsed, null, 2);
+                  syncMod();
+                }
+              } catch (_) {}
+            });
+            ql.appendChild(qcb);
+            ql.appendChild(el("span", {}, (srv && (srv.label || srv.id || srv.name)) || ("server-" + idx)));
+            quick.appendChild(ql);
+          });
+          wrap.appendChild(quick);
+        }
+        jta.addEventListener("input", function () {
+          try {
+            var p = JSON.parse(jta.value);
+            if (Array.isArray(p)) {
+              state[spec.key] = p;
+              setStatus("", false);
+              syncMod();
+            }
+          } catch (e) {
+            setStatus(spec.key + " JSON 오류: " + e.message, true);
+          }
+        });
+        wrap.appendChild(jta);
+      }
+      syncMod();
+      return wrap;
+    }
+
+    function matchesQuery(spec, q) {
+      if (!q) return true;
+      var hay = (spec.key + " " + spec.title + " " + spec.desc + " " + spec.cat).toLowerCase();
+      return hay.indexOf(q) >= 0;
+    }
+
+    function renderList() {
+      var q = searchIn.value.trim().toLowerCase();
+      clearSearchBtn.style.display = q ? "inline-flex" : "none";
+
+      // 카테고리별 매칭 카운트 계산
+      var counts = { all: 0 };
+      CATEGORIES.forEach(function (c) { counts[c.id] = 0; });
+      SCHEMA.forEach(function (spec) {
+        if (matchesQuery(spec, q)) {
+          counts.all++;
+          counts[spec.cat] = (counts[spec.cat] || 0) + 1;
+        }
+      });
+      CATEGORIES.forEach(function (c) {
+        navCounts[c.id].textContent = String(counts[c.id] || 0);
+        navButtons[c.id].classList.toggle("is-active", activeCat === c.id);
+      });
+
+      content.innerHTML = "";
+      var visible = SCHEMA.filter(function (spec) {
+        return (activeCat === "all" || spec.cat === activeCat) && matchesQuery(spec, q);
+      });
+      countBadge.textContent = (ko ? visible.length + "개 설정" : visible.length + " settings");
+
+      if (!visible.length) {
+        content.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:24px;text-align:center" },
+          ko ? "검색어와 일치하는 설정이 없습니다." : "No settings matched your search."
+        ));
+        return;
+      }
+
+      var lastCat = null;
+      visible.forEach(function (spec) {
+        if (activeCat === "all" && spec.cat !== lastCat) {
+          lastCat = spec.cat;
+          var catObj = CATEGORIES.filter(function (c) { return c.id === spec.cat; })[0];
+          content.appendChild(el("div", { class: "connect-vsc-group-title" }, catObj ? catObj.label : spec.cat));
+        }
+        var card = el("div", { class: "connect-vsc-item" });
+        var top = el("div", { class: "connect-vsc-item-head" });
+        var titleWrap = el("div", { class: "connect-vsc-item-title" });
+        titleWrap.appendChild(el("span", {}, spec.title));
+        titleWrap.appendChild(el("span", { class: "connect-vsc-key" }, "connectCode." + spec.key));
+        top.appendChild(titleWrap);
+        if (spec.key !== "workspace" && spec.key !== "apiKey") {
+          var resetBtn = el("button", { type: "button", class: "connect-vsc-reset", title: ko ? "기본값으로 되돌리기" : "Reset to default" }, "↺");
+          resetBtn.addEventListener("click", function () {
+            state[spec.key] = Array.isArray(spec.def) ? spec.def.slice() : spec.def;
+            renderList();
+          });
+          top.appendChild(resetBtn);
+        }
+        card.appendChild(top);
+        if (spec.type !== "boolean") {
+          card.appendChild(el("div", { class: "connect-vsc-desc" }, spec.desc));
+        }
+        card.appendChild(buildControl(spec, card));
+        content.appendChild(card);
+      });
+    }
+
+    searchIn.addEventListener("input", renderList);
+    clearSearchBtn.addEventListener("click", function () { searchIn.value = ""; renderList(); searchIn.focus(); });
+
+    toggleJsonBtn.addEventListener("click", function () {
+      jsonMode = !jsonMode;
+      if (jsonMode) {
+        jsonArea.value = JSON.stringify(buildExportJsonObject(), null, 2);
+        body.style.display = "none";
+        searchBar.style.display = "none";
+        jsonWrap.classList.add("is-active");
+        toggleJsonBtn.textContent = ko ? "☰ UI 설정으로 돌아가기" : "☰ Switch to UI";
+      } else {
+        try {
+          applyJsonTextToState(jsonArea.value);
+          setStatus("", false);
+        } catch (err) {
+          setStatus((ko ? "JSON 구문 오류: " : "Invalid JSON: ") + err.message, true);
+          jsonMode = true;
+          return;
+        }
+        jsonWrap.classList.remove("is-active");
+        body.style.display = "flex";
+        searchBar.style.display = "flex";
+        toggleJsonBtn.textContent = ko ? "{ } JSON 편집" : "{ } Edit JSON";
+        renderList();
+      }
+    });
+
+    applyJsonToUiBtn.addEventListener("click", function () {
+      try {
+        applyJsonTextToState(jsonArea.value);
+        jsonMode = false;
+        jsonWrap.classList.remove("is-active");
+        body.style.display = "flex";
+        searchBar.style.display = "flex";
+        toggleJsonBtn.textContent = ko ? "{ } JSON 편집" : "{ } Edit JSON";
+        renderList();
+        setStatus(ko ? "JSON 내용을 UI 설정에 반영했습니다. 저장을 누르면 적용됩니다." : "Applied JSON to UI. Click Save to persist.", false);
+      } catch (err) {
+        setStatus((ko ? "JSON 구문 오류: " : "Invalid JSON: ") + err.message, true);
+      }
+    });
+
+    loadFileBtn.addEventListener("click", function () { loadFileInput.click(); });
+    loadFileInput.addEventListener("change", function () {
+      var f = loadFileInput.files && loadFileInput.files[0];
+      if (!f) return;
+      var reader = new FileReader();
+      reader.onload = function () {
+        var raw = String(reader.result || "");
+        try {
+          applyJsonTextToState(raw);
+          if (jsonMode) {
+            jsonArea.value = JSON.stringify(buildExportJsonObject(), null, 2);
+          } else {
+            renderList();
+          }
+          setStatus(ko ? ("파일을 불러왔습니다(" + f.name + "). '전체 설정 저장'을 눌러 적용하세요.") : ("Loaded " + f.name + ". Click Save to apply."), false);
+        } catch (err) {
+          setStatus((ko ? "설정 파일 읽기 오류: " : "Failed to parse file: ") + err.message, true);
+        }
+      };
+      reader.readAsText(f);
+      loadFileInput.value = "";
+    });
+
+    // ── 하단 고정 저장 바 ──
+    var footer = el("div", { class: "connect-vsc-footer" });
+    statusEl = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
+    var actions = el("div", { class: "connect-desktop-actions", style: "margin-top:0" });
+    var cancel = el("button", { type: "button" }, TEXT.cancel);
+    cancel.addEventListener("click", close);
+    var save = el("button", { type: "button", class: "primary" }, ko ? "전체 설정 저장" : "Save All Settings");
+    save.addEventListener("click", function () {
+      if (jsonMode) {
+        try {
+          applyJsonTextToState(jsonArea.value);
+        } catch (err) {
+          setStatus((ko ? "JSON 구문 오류: " : "Invalid JSON: ") + err.message, true);
+          return;
+        }
+      }
+      // 숫자 칸 검사 — 입력칸의 min/max 속성은 브라우저가 저장을 막지 않는다.
+      var problems = [];
+      SCHEMA.forEach(function (spec) {
+        if (spec.type !== "number") return;
+        var why = numberProblem(spec, state[spec.key]);
+        if (why) problems.push((spec.title || spec.key) + " — " + why);
+      });
+      if (problems.length) {
+        setStatus((ko ? "저장하지 않았습니다. 값을 확인하세요: " : "Not saved. Check: ") + problems.slice(0, 3).join(" / ") + (problems.length > 3 ? " …" : ""), true);
+        return;
+      }
+      var advanced = {};
+      SCHEMA.forEach(function (spec) {
+        if (["workspace", "baseUrl", "engine", "model", "mode", "permissionMode", "apiKey"].indexOf(spec.key) >= 0) return;
+        var v = state[spec.key];
+        if (v === "" && spec.optional) return;
+        advanced[spec.key] = v;
+      });
+      var message = {
+        type: "desktop:saveSettings",
+        workspace: String(state.workspace || "").trim(),
+        baseUrl: String(state.baseUrl || "").trim(),
+        engine: String(state.engine || "openai-compat"),
+        model: String(state.model || "").trim(),
+        mode: String(state.mode || "auto"),
+        permissionMode: String(state.permissionMode || "workspaceWrite"),
+        advanced: advanced
+      };
+      if (String(state.apiKey || "").trim()) message.apiKey = String(state.apiKey).trim();
+      save.disabled = true;
+      setStatus(TEXT.saving, false);
+      if (!post(message)) {
+        save.disabled = false;
+        setStatus(TEXT.noHost, true);
+      }
+    });
+    actions.appendChild(cancel);
+    actions.appendChild(save);
+    footer.appendChild(statusEl);
+    footer.appendChild(actions);
+    box.appendChild(footer);
+
+    renderList();
+    backdrop.appendChild(box);
+    backdrop.addEventListener("click", function (ev) { if (ev.target === backdrop) close(); });
+    document.body.appendChild(backdrop);
+    modal = backdrop;
+    document.addEventListener("keydown", onKey);
+    searchIn.focus();
+  }
+
+  function settingsSaved(result) {
+    result = result || {};
+    var rejected = result.rejected || [];
+    if (!modal) return;
+    var save = modal.querySelector(".connect-desktop-actions .primary");
+    if (save) save.disabled = false;
+    if (rejected.length) {
+      setStatus(TEXT.rejected + rejected.join(", "), true);
+      return;
+    }
+    setStatus(TEXT.saved, false);
+    setTimeout(close, 700);
+  }
+
+  // ── 2. 설정 가져오기 모달 (원본 importSettingsCommand) ────────────────────
+  function openImportSettings() {
+    var shell = createModalShell(ko ? "설정 가져오기" : "Import Settings");
+    var form = el("form", { class: "connect-desktop-form" });
+    var fileIn = el("input", { type: "file", accept: ".json,application/json", class: "connect-desktop-input" });
+    var area = el("textarea", {
+      class: "connect-desktop-input",
+      rows: "8",
+      placeholder: '{"engine":"openai-compat","baseUrl":"http://127.0.0.1:8000/v1","model":"..."}'
+    });
+    fileIn.addEventListener("change", function () {
+      var f = fileIn.files && fileIn.files[0];
+      if (!f) return;
+      var reader = new FileReader();
+      reader.onload = function () { area.value = String(reader.result || ""); };
+      reader.readAsText(f);
+    });
+    form.appendChild(field("connectImportFile", ko ? "JSON 파일 선택" : "Select JSON file", fileIn));
+    form.appendChild(field("connectImportText", ko ? "또는 JSON 내용 붙여넣기" : "Or paste JSON content", area));
+    statusEl = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
+    form.appendChild(statusEl);
+    var actions = el("div", { class: "connect-desktop-actions" });
+    var cancel = el("button", { type: "button" }, TEXT.cancel);
+    cancel.addEventListener("click", close);
+    var apply = el("button", { type: "submit", class: "primary" }, ko ? "가져오기" : "Import");
+    actions.appendChild(cancel);
+    actions.appendChild(apply);
+    form.appendChild(actions);
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var content = area.value.trim();
+      if (!content) {
+        setStatus(ko ? "가져올 JSON 내용을 입력하거나 파일을 선택하세요." : "Choose a file or paste JSON.", true);
+        return;
+      }
+      apply.disabled = true;
+      setStatus(ko ? "가져오는 중…" : "Importing…", false);
+      post({ type: "desktop:importSettings", content: content });
+    });
+    shell.box.appendChild(form);
+    mountModal(shell);
+  }
+
+  // ── 3. 서버 프로필 선택 · 추가 · 수정 · 이름 변경 · 삭제 · 연결 검사 모달 ──
+  var activeProfileTester = null;
+
+  function openProfiles(report) {
+    report = report || {};
+    var profiles = Array.isArray(report.profiles) ? report.profiles : [];
+    var active = report.activeProfile || "";
+    var enums = report._enums || {};
+    var availableModels = Array.isArray(report.availableModels) ? report.availableModels : [];
+    var editingOriginal = null;
+
+    var shell = createModalShell(ko ? "서버 프로필 관리" : "Server Profiles");
+    var wrap = el("div", { class: "connect-desktop-form" });
+
+    // 현재 적용 중인 서버 요약 배너
+    var activeObj = profiles.filter(function (p) { return p.name === active; })[0] || profiles[0];
+    if (activeObj) {
+      var banner = el("div", { class: "connect-desktop-banner" });
+      var bLeft = el("div", { class: "connect-desktop-card-info" });
+      var bHead = el("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" });
+      bHead.appendChild(el("span", { class: "connect-desktop-badge" }, ko ? "현재 적용 중" : "Active Server"));
+      bHead.appendChild(el("strong", {}, activeObj.name || "default"));
+      bLeft.appendChild(bHead);
+      bLeft.appendChild(el("div", { class: "connect-desktop-hint" },
+        (activeObj.engine || "openai-compat") + " · " + (activeObj.baseUrl || "-") +
+        (activeObj.model ? " · " + activeObj.model : "")
+      ));
+      banner.appendChild(bLeft);
+      wrap.appendChild(banner);
+    }
+
+    // 프로필 목록 (적용 선택 · 수정/이름 변경 · 삭제)
+    wrap.appendChild(el("div", { class: "connect-desktop-section-head" },
+      (ko ? "등록된 서버 목록 (" : "Saved Servers (") + profiles.length + ")"
+    ));
+
+    var formTitle = el("div", { class: "connect-desktop-section-head" }, ko ? "새 서버 프로필 추가" : "Add Server Profile");
+    var pName = textInput("");
+    var pEngine = select(enums.engine || ["openai-compat", "anthropic"], "openai-compat");
+    var pUrl = textInput("http://127.0.0.1:8000/v1");
+    var pModel = textInput("");
+    var pKey = textInput("", "password");
+    var pApplyCheck = el("input", { type: "checkbox" });
+    pApplyCheck.checked = true;
+    var submitBtn = el("button", { type: "submit", class: "primary" }, ko ? "서버 추가 및 적용" : "Add & Apply");
+    var cancelEditBtn = el("button", { type: "button", style: "display:none" }, ko ? "수정 취소" : "Cancel Edit");
+
+    function resetFormToAdd() {
+      editingOriginal = null;
+      formTitle.textContent = ko ? "새 서버 프로필 추가" : "Add Server Profile";
+      pName.value = "";
+      pEngine.value = "openai-compat";
+      pUrl.value = "http://127.0.0.1:8000/v1";
+      pModel.value = "";
+      pKey.value = "";
+      pApplyCheck.checked = true;
+      submitBtn.textContent = ko ? "서버 추가 및 적용" : "Add & Apply";
+      cancelEditBtn.style.display = "none";
+      setStatus("", false);
+    }
+
+    function startEditProfile(p) {
+      editingOriginal = p.name;
+      formTitle.textContent = (ko ? "서버 프로필 수정 / 이름 변경: " : "Edit / Rename Profile: ") + p.name;
+      pName.value = p.name || "";
+      pEngine.value = p.engine || "openai-compat";
+      pUrl.value = p.baseUrl || "";
+      pModel.value = p.model || "";
+      pKey.value = "";
+      pApplyCheck.checked = (p.name === active);
+      submitBtn.textContent = ko ? "수정 내용 저장" : "Save Changes";
+      cancelEditBtn.style.display = "inline-flex";
+      setStatus(ko ? "이름이나 서버 주소·모델을 수정한 뒤 저장하세요." : "Edit name, URL, or model and save.", false);
+      pName.focus();
+      pName.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+
+    cancelEditBtn.addEventListener("click", resetFormToAdd);
+
+    profiles.forEach(function (p) {
+      var isAct = p.name === active;
+      var card = el("div", { class: "connect-desktop-card" + (isAct ? " is-active" : "") });
+      var top = el("div", { class: "connect-desktop-card-top" });
+      var info = el("div", { class: "connect-desktop-card-info" });
+      var titleRow = el("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" });
+      titleRow.appendChild(el("strong", {}, p.name || p.id));
+      if (isAct) {
+        titleRow.appendChild(el("span", { class: "connect-desktop-badge" }, ko ? "적용 중" : "Active"));
+      }
+      if (p.hasDedicatedKey) {
+        titleRow.appendChild(el("span", { class: "connect-desktop-badge", style: "font-size:10.5px;opacity:.9" }, ko ? "🔑 전용 키 저장됨" : "🔑 Dedicated Key"));
+      } else if (p.hasApiKey) {
+        titleRow.appendChild(el("span", { class: "connect-desktop-badge is-muted", style: "font-size:10.5px" }, ko ? "🔑 공용 키 사용" : "🔑 Shared Key"));
+      } else {
+        titleRow.appendChild(el("span", { class: "connect-desktop-badge is-muted", style: "font-size:10.5px;opacity:.65" }, ko ? "키 미설정" : "No Key"));
+      }
+      info.appendChild(titleRow);
+      info.appendChild(el("div", { class: "connect-desktop-hint" },
+        (p.engine || "openai-compat") + " · " + (p.baseUrl || "") + (p.model ? " · " + p.model : "")
+      ));
+      top.appendChild(info);
+
+      var btns = el("div", { class: "connect-desktop-card-btns" });
+      if (!isAct) {
+        var useBtn = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "이 서버 적용" : "Apply");
+        useBtn.addEventListener("click", function () {
+          post({ type: "desktop:selectProfile", name: p.name });
+        });
+        btns.appendChild(useBtn);
+      }
+      var editBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "수정 / 이름변경" : "Edit / Rename");
+      editBtn.addEventListener("click", function () { startEditProfile(p); });
+      btns.appendChild(editBtn);
+
+      if (profiles.length > 1) {
+        var delBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
+        delBtn.addEventListener("click", function () {
+          post({ type: "desktop:deleteProfile", name: p.name });
+        });
+        btns.appendChild(delBtn);
+      }
+      top.appendChild(btns);
+      card.appendChild(top);
+      wrap.appendChild(card);
+    });
+
+    // 추가 / 수정 폼
+    var formSec = el("form", { class: "connect-desktop-section" });
+    formSec.appendChild(formTitle);
+    var gridA = el("div", { class: "connect-desktop-grid-2" });
+    gridA.appendChild(field("connectProfName", ko ? "프로필 이름" : "Profile Name", pName));
+    gridA.appendChild(field("connectProfEngine", TEXT.engine, pEngine));
+    formSec.appendChild(gridA);
+    formSec.appendChild(field("connectProfUrl", TEXT.baseUrl, pUrl));
+    var gridB = el("div", { class: "connect-desktop-grid-2" });
+    var modelListId = "connectProfModelDatalist";
+    pModel.setAttribute("list", modelListId);
+    pModel.placeholder = ko ? "모델 이름 입력 또는 연결 검사로 불러오기" : "Type model name or test connection";
+    var testConnBtn = el("button", {
+      type: "button",
+      class: "connect-desktop-btn",
+      id: "connectProfTestConnBtn",
+      title: ko ? "입력한 서버 주소와 API 키로 연결 및 모델 목록을 확인합니다" : "Test connection and fetch models from server"
+    }, ko ? "🔍 연결 검사" : "🔍 Test Connection");
+    var modelRow = el("div", { class: "connect-desktop-row-inline" });
+    modelRow.appendChild(pModel);
+    modelRow.appendChild(testConnBtn);
+
+    var modelField = el("div", { class: "connect-desktop-field" });
+    var modelLab = el("label", { for: "connectProfModel" }, TEXT.model);
+    pModel.id = "connectProfModel";
+    modelField.appendChild(modelLab);
+    modelField.appendChild(modelRow);
+
+    var connStatusEl = el("div", {
+      class: "connect-desktop-status",
+      id: "connectProfConnStatus",
+      role: "status",
+      "aria-live": "polite",
+      style: "font-size:11.5px;min-height:16px"
+    });
+    modelField.appendChild(connStatusEl);
+
+    var dl = el("datalist", { id: modelListId });
+    modelField.appendChild(dl);
+    var chipWrap = el("div", { style: "display:flex;gap:4px;flex-wrap:wrap;margin-top:2px" });
+    modelField.appendChild(chipWrap);
+    modelField.appendChild(el("div", { class: "connect-desktop-hint" },
+      ko ? "비워두면 서버 모델을 자동 선택합니다" : "Leave empty to auto-select from server"
+    ));
+
+    function renderAvailableModels(list) {
+      dl.innerHTML = "";
+      chipWrap.innerHTML = "";
+      (list || []).forEach(function (m) {
+        dl.appendChild(el("option", { value: m }));
+        var chip = el("button", {
+          type: "button",
+          class: "connect-desktop-btn",
+          style: "min-height:24px;height:24px;font-size:11px;padding:0 8px"
+        }, m);
+        chip.addEventListener("click", function () { pModel.value = m; });
+        chipWrap.appendChild(chip);
+      });
+    }
+    renderAvailableModels(availableModels);
+
+    testConnBtn.addEventListener("click", function () {
+      var u = pUrl.value.trim();
+      if (!u) {
+        connStatusEl.textContent = ko ? "✗ 서버 주소를 먼저 입력하세요." : "✗ Enter a server URL first.";
+        connStatusEl.className = "connect-desktop-status is-error";
+        connStatusEl.style.color = "";
+        return;
+      }
+      testConnBtn.disabled = true;
+      testConnBtn.textContent = ko ? "검사 중…" : "Testing…";
+      connStatusEl.className = "connect-desktop-status";
+      connStatusEl.style.color = "var(--muted)";
+      connStatusEl.textContent = ko ? "서버 연결 및 모델 목록을 확인하는 중…" : "Checking server connection & models…";
+      post({
+        type: "desktop:testProfileConnection",
+        profileName: editingOriginal || pName.value.trim(),
+        engine: pEngine.value,
+        baseUrl: u,
+        model: pModel.value.trim(),
+        apiKey: pKey.value.trim()
+      });
+    });
+
+    activeProfileTester = function (res) {
+      res = res || {};
+      testConnBtn.disabled = false;
+      testConnBtn.textContent = ko ? "🔍 연결 검사" : "🔍 Test Connection";
+      if (res.ok) {
+        var models = Array.isArray(res.models) ? res.models : [];
+        renderAvailableModels(models);
+        if (!pModel.value.trim() && models.length > 0) {
+          var profLower = (pName.value || "").trim().toLowerCase();
+          var picked = models[0];
+          if (profLower) {
+            for (var i = 0; i < models.length; i++) {
+              var ml = String(models[i]).toLowerCase();
+              if (ml === profLower || ml.indexOf(profLower) >= 0 || profLower.indexOf(ml) >= 0) {
+                picked = models[i];
+                break;
+              }
+            }
+          }
+          pModel.value = picked;
+        }
+        var parts = [];
+        if (typeof res.status === "number") parts.push("HTTP " + res.status);
+        if (typeof res.elapsedMs === "number") parts.push(res.elapsedMs + "ms");
+        parts.push((ko ? "모델 " : "models: ") + models.length + (ko ? "개" : ""));
+        connStatusEl.className = "connect-desktop-status";
+        connStatusEl.style.color = "var(--success-fg, #64d27f)";
+        connStatusEl.textContent = (ko ? "✓ 연결 성공" : "✓ Connected") + " (" + parts.join(" · ") + ")";
+      } else {
+        var statusPart = typeof res.status === "number" ? (" (HTTP " + res.status + ")") : "";
+        var errMsg = res.error || (ko ? "서버에 연결할 수 없습니다." : "Connection failed.");
+        connStatusEl.className = "connect-desktop-status is-error";
+        connStatusEl.style.color = "";
+        connStatusEl.textContent = (ko ? "✗ 연결 실패" : "✗ Connection failed") + statusPart + ": " + errMsg;
+      }
+    };
+
+    gridB.appendChild(modelField);
+    gridB.appendChild(field("connectProfKey", TEXT.apiKey, pKey, ko ? "변경 시에만 입력" : "Only if changing"));
+    formSec.appendChild(gridB);
+
+    var applyRow = el("label", { class: "connect-desktop-check" });
+    applyRow.appendChild(pApplyCheck);
+    applyRow.appendChild(el("span", {}, ko ? "저장 후 바로 이 서버 적용" : "Apply this server immediately after saving"));
+    formSec.appendChild(applyRow);
+
+    statusEl = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
+    formSec.appendChild(statusEl);
+    var actions = el("div", { class: "connect-desktop-actions" });
+    actions.appendChild(cancelEditBtn);
+    var closeBtn = el("button", { type: "button" }, TEXT.close);
+    closeBtn.addEventListener("click", close);
+    actions.appendChild(closeBtn);
+    actions.appendChild(submitBtn);
+    formSec.appendChild(actions);
+
+    formSec.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var nm = pName.value.trim();
+      if (!nm) {
+        setStatus(ko ? "프로필 이름을 입력하세요." : "Enter a profile name.", true);
+        return;
+      }
+      var payload = {
+        name: nm,
+        engine: pEngine.value,
+        baseUrl: pUrl.value.trim(),
+        model: pModel.value.trim(),
+        apiKey: pKey.value.trim(),
+        applyNow: pApplyCheck.checked
+      };
+      if (editingOriginal) {
+        payload.type = "desktop:updateProfile";
+        payload.originalName = editingOriginal;
+      } else {
+        payload.type = "desktop:addProfile";
+      }
+      post(payload);
+    });
+
+    wrap.appendChild(formSec);
+    shell.box.appendChild(wrap);
+    mountModal(shell);
+  }
+
+  // ── 4. 스킬 관리 모달 (적용 선택 · 새 스킬 · 수정/이름변경 · 경로 수정) ─────
+  function openSkills(report) {
+    report = report || {};
+    var paths = Array.isArray(report.paths) ? report.paths : [];
+    var loaded = Array.isArray(report.loaded) ? report.loaded : [];
+    var enabledCount = typeof report.enabledCount === "number"
+      ? report.enabledCount
+      : loaded.filter(function (s) { return s.enabled !== false; }).length;
+    var totalCount = typeof report.totalCount === "number" ? report.totalCount : loaded.length;
+
+    var shell = createModalShell(ko ? "스킬 관리 (SKILL.md)" : "Manage Skills (SKILL.md)");
+    var wrap = el("div", { class: "connect-desktop-form" });
+
+    // 상단 적용 요약 & 일괄 선택 바
+    var summary = el("div", { class: "connect-desktop-banner" });
+    var sumLeft = el("div", { class: "connect-desktop-card-info" });
+    sumLeft.appendChild(el("strong", {},
+      ko
+        ? ("적용 중인 스킬: " + enabledCount + " / " + totalCount + "개")
+        : ("Active Skills: " + enabledCount + " / " + totalCount)
+    ));
+    sumLeft.appendChild(el("div", { class: "connect-desktop-hint" },
+      ko
+        ? "체크박스로 대화에 적용할 스킬을 선택하거나, 이름·내용을 직접 수정할 수 있습니다."
+        : "Toggle checkboxes to apply skills to chats, or edit their name and instructions."
+    ));
+    summary.appendChild(sumLeft);
+    var sumBtns = el("div", { class: "connect-desktop-card-btns" });
+    if (loaded.length) {
+      var allOn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "전체 적용" : "Enable All");
+      allOn.addEventListener("click", function () { post({ type: "desktop:setAllSkillsEnabled", enabled: true }); });
+      var allOff = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "전체 해제" : "Disable All");
+      allOff.addEventListener("click", function () { post({ type: "desktop:setAllSkillsEnabled", enabled: false }); });
+      sumBtns.appendChild(allOn);
+      sumBtns.appendChild(allOff);
+    }
+    var newSkillToggle = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "+ 새 스킬 만들기" : "+ New Skill");
+    sumBtns.appendChild(newSkillToggle);
+    summary.appendChild(sumBtns);
+    wrap.appendChild(summary);
+
+    // 스킬 생성 / 수정 편집 패널 (접혀 있다가 "+ 새 스킬" 또는 "수정" 클릭 시 열림)
+    var editingSkill = null;
+    var editorBox = el("form", { class: "connect-desktop-card", style: "display:none" });
+    var editorHeading = el("div", { class: "connect-desktop-section-head" }, ko ? "새 스킬 만들기" : "Create New Skill");
+    var skName = textInput("");
+    var skDesc = textInput("");
+    var skBody = el("textarea", {
+      class: "connect-desktop-input",
+      rows: "6",
+      placeholder: ko ? "스킬 지침(Markdown) 내용을 입력하세요." : "Enter skill instructions (Markdown)."
+    });
+    var skPathHint = el("div", { class: "connect-desktop-hint" });
+    var skSaveBtn = el("button", { type: "submit", class: "primary" }, ko ? "스킬 저장" : "Save Skill");
+    var skCancelBtn = el("button", { type: "button" }, TEXT.cancel);
+
+    editorBox.appendChild(editorHeading);
+    var skGrid = el("div", { class: "connect-desktop-grid-2" });
+    skGrid.appendChild(field("sdiSkillName", ko ? "스킬 이름" : "Skill Name", skName));
+    skGrid.appendChild(field("sdiSkillDesc", ko ? "설명 (트리거/요약)" : "Description", skDesc));
+    editorBox.appendChild(skGrid);
+    editorBox.appendChild(field("sdiSkillBody", ko ? "스킬 내용 (SKILL.md 본문)" : "Skill Instructions (Markdown)", skBody));
+    editorBox.appendChild(skPathHint);
+    var edActions = el("div", { class: "connect-desktop-actions" });
+    edActions.appendChild(skCancelBtn);
+    edActions.appendChild(skSaveBtn);
+    editorBox.appendChild(edActions);
+
+    function openSkillEditor(skill) {
+      editingSkill = skill || null;
+      editorBox.style.display = "flex";
+      if (skill) {
+        editorHeading.textContent = (ko ? "스킬 수정 / 이름 변경: " : "Edit / Rename Skill: ") + skill.name;
+        skName.value = skill.name || "";
+        skDesc.value = skill.description || "";
+        skBody.value = skill.body || "";
+        skPathHint.textContent = (ko ? "파일 위치: " : "File: ") + (skill.path || "");
+        skSaveBtn.textContent = ko ? "수정 내용 저장" : "Save Changes";
+      } else {
+        editorHeading.textContent = ko ? "새 스킬 만들기 (.connect-code/skills)" : "Create New Skill (.connect-code/skills)";
+        skName.value = "";
+        skDesc.value = "";
+        skBody.value = "";
+        skPathHint.textContent = ko
+          ? "저장하면 작업공간 .connect-code/skills/<이름>/SKILL.md 파일이 생성됩니다."
+          : "Creates <workspace>/.connect-code/skills/<slug>/SKILL.md.";
+        skSaveBtn.textContent = ko ? "새 스킬 생성" : "Create Skill";
+      }
+      skName.focus();
+      editorBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    newSkillToggle.addEventListener("click", function () { openSkillEditor(null); });
+    skCancelBtn.addEventListener("click", function () {
+      editingSkill = null;
+      editorBox.style.display = "none";
+    });
+    editorBox.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var nm = skName.value.trim();
+      if (!nm) {
+        setStatus(ko ? "스킬 이름을 입력하세요." : "Enter a skill name.", true);
+        return;
+      }
+      if (editingSkill) {
+        post({
+          type: "desktop:updateSkill",
+          path: editingSkill.path,
+          originalName: editingSkill.name,
+          name: nm,
+          description: skDesc.value.trim(),
+          body: skBody.value
+        });
+      } else {
+        post({
+          type: "desktop:createSkill",
+          name: nm,
+          description: skDesc.value.trim(),
+          body: skBody.value
+        });
+      }
+    });
+    wrap.appendChild(editorBox);
+
+    // 로드된 스킬 목록 (적용 체크박스 + 수정/이름 변경 버튼)
+    wrap.appendChild(el("div", { class: "connect-desktop-section-head" },
+      (ko ? "발견된 스킬 목록 (" : "Discovered Skills (") + loaded.length + ")"
+    ));
+    if (!loaded.length) {
+      wrap.appendChild(el("div", { class: "connect-desktop-hint" },
+        ko
+          ? "로드된 스킬이 없습니다. 위의 '+ 새 스킬 만들기' 또는 아래 경로 추가로 스킬을 등록하세요."
+          : "No skills found. Create one above or register a skill folder below."
+      ));
+    } else {
+      loaded.forEach(function (sk) {
+        var isOn = sk.enabled !== false;
+        var card = el("div", { class: "connect-desktop-card" + (isOn ? " is-active" : " is-disabled") });
+        var top = el("div", { class: "connect-desktop-card-top" });
+        var info = el("div", { class: "connect-desktop-card-info" });
+
+        var headRow = el("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" });
+        var toggleLabel = el("label", { class: "connect-desktop-check" });
+        var cb = el("input", { type: "checkbox" });
+        cb.checked = isOn;
+        cb.addEventListener("change", function () {
+          post({ type: "desktop:toggleSkill", name: sk.name, enabled: cb.checked });
+        });
+        toggleLabel.appendChild(cb);
+        toggleLabel.appendChild(el("strong", {}, sk.name || "(unnamed)"));
+        headRow.appendChild(toggleLabel);
+        headRow.appendChild(el("span", { class: "connect-desktop-badge" + (isOn ? "" : " is-muted") },
+          isOn ? (ko ? "적용 중" : "Enabled") : (ko ? "미적용" : "Disabled")
+        ));
+        info.appendChild(headRow);
+        if (sk.description) info.appendChild(el("div", { class: "connect-desktop-hint" }, sk.description));
+        if (sk.path) info.appendChild(el("div", { class: "connect-desktop-hint", style: "opacity:.55" }, sk.path));
+        top.appendChild(info);
+
+        var btns = el("div", { class: "connect-desktop-card-btns" });
+        var editSkBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "수정 / 이름변경" : "Edit / Rename");
+        editSkBtn.addEventListener("click", function () { openSkillEditor(sk); });
+        btns.appendChild(editSkBtn);
+        top.appendChild(btns);
+        card.appendChild(top);
+        wrap.appendChild(card);
+      });
+    }
+
+    // 등록된 스킬 경로 관리 (추가 · 경로 수정 · 제거)
+    var pathSec = el("div", { class: "connect-desktop-section" });
+    pathSec.appendChild(el("div", { class: "connect-desktop-section-head" },
+      (ko ? "등록된 추가 스킬 경로 (" : "Registered Skill Paths (") + paths.length + ")"
+    ));
+    if (!paths.length) {
+      pathSec.appendChild(el("div", { class: "connect-desktop-hint" },
+        ko
+          ? "추가 등록된 경로가 없습니다 (작업공간 .connect-code/skills 는 자동 탐색)."
+          : "No extra paths registered (.connect-code/skills is scanned automatically)."
+      ));
+    } else {
+      paths.forEach(function (sp) {
+        var pCard = el("div", { class: "connect-desktop-card" });
+        var viewRow = el("div", { class: "connect-desktop-card-top" });
+        viewRow.appendChild(el("div", { class: "connect-desktop-card-info connect-desktop-hint", style: "opacity:1" }, sp));
+        var pBtns = el("div", { class: "connect-desktop-card-btns" });
+        var modBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "경로 수정" : "Edit Path");
+        var rmBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "제거" : "Remove");
+        rmBtn.addEventListener("click", function () { post({ type: "desktop:removeSkillPath", path: sp }); });
+        pBtns.appendChild(modBtn);
+        pBtns.appendChild(rmBtn);
+        viewRow.appendChild(pBtns);
+        pCard.appendChild(viewRow);
+
+        var editRow = el("form", { class: "connect-desktop-row-inline", style: "display:none" });
+        var editIn = textInput(sp);
+        var savePathBtn = el("button", { type: "submit", class: "connect-desktop-btn primary" }, TEXT.save);
+        var cancelPathBtn = el("button", { type: "button", class: "connect-desktop-btn" }, TEXT.cancel);
+        editRow.appendChild(editIn);
+        editRow.appendChild(savePathBtn);
+        editRow.appendChild(cancelPathBtn);
+        modBtn.addEventListener("click", function () {
+          editRow.style.display = "flex";
+          editIn.focus();
+        });
+        cancelPathBtn.addEventListener("click", function () {
+          editRow.style.display = "none";
+          editIn.value = sp;
+        });
+        editRow.addEventListener("submit", function (ev) {
+          ev.preventDefault();
+          var np = editIn.value.trim();
+          if (!np) return;
+          post({ type: "desktop:updateSkillPath", oldPath: sp, newPath: np });
+        });
+        pCard.appendChild(editRow);
+        pathSec.appendChild(pCard);
+      });
+    }
+
+    var addPathForm = el("form", { class: "connect-desktop-row-inline" });
+    var pathIn = textInput("");
+    pathIn.placeholder = ko ? "SKILL.md 파일 또는 스킬 폴더 경로 입력" : "Enter SKILL.md file or folder path";
+    var addPathBtn = el("button", { type: "submit", class: "connect-desktop-btn primary" }, ko ? "경로 추가" : "Add Path");
+    addPathForm.appendChild(pathIn);
+    addPathForm.appendChild(addPathBtn);
+    addPathForm.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      if (!pathIn.value.trim()) return;
+      post({ type: "desktop:addSkillPath", path: pathIn.value.trim() });
+    });
+    pathSec.appendChild(addPathForm);
+    wrap.appendChild(pathSec);
+
+    statusEl = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
+    wrap.appendChild(statusEl);
+    var foot = el("div", { class: "connect-desktop-actions" });
+    var closeSkillsBtn = el("button", { type: "button" }, TEXT.close);
+    closeSkillsBtn.addEventListener("click", close);
+    foot.appendChild(closeSkillsBtn);
+    wrap.appendChild(foot);
+
+    shell.box.appendChild(wrap);
+    mountModal(shell);
+  }
+
+  // ── 5. 세컨드 브레인 폴더 설정 모달 (원본 selectSecondBrainFolder) ─────────
+  function openSecondBrain(report) {
+    report = report || {};
+    var shell = createModalShell(ko ? "Second Brain 폴더 설정" : "Second Brain Folder");
+    var form = el("form", { class: "connect-desktop-form" });
+    var pathIn = textInput(report.path || "");
+    form.appendChild(field("connectBrainPath", ko ? "볼트 폴더 경로" : "Vault folder path", pathIn));
+    statusEl = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
+    form.appendChild(statusEl);
+    var actions = el("div", { class: "connect-desktop-actions" });
+    var cancel = el("button", { type: "button" }, TEXT.cancel);
+    cancel.addEventListener("click", close);
+    var save = el("button", { type: "submit", class: "primary" }, TEXT.save);
+    actions.appendChild(cancel);
+    actions.appendChild(save);
+    form.appendChild(actions);
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      post({ type: "desktop:saveSecondBrain", path: pathIn.value.trim() });
+    });
+    shell.box.appendChild(form);
+    mountModal(shell);
+    pathIn.focus();
+  }
+
+  // ── 6. 좌측 작업 폴더 지정 & 파일 탐색기 사이드바 + 파일 미리보기 ─────────────
+  var explorerState = {
+    workspace: "",
+    folderName: "",
+    recentWorkspaces: [],
+    tree: [],
+    totalEntries: 0,
+    truncated: false,
+    filter: ""
+  };
+  var explorerDom = null;
+
+  function fmtBytes(bytes) {
+    if (typeof bytes !== "number" || !isFinite(bytes) || bytes < 0) return "";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1).replace(/\.0$/, "") + " KB";
+    return (bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "") + " MB";
+  }
+
+  function fileIconFor(name) {
+    var lower = String(name || "").toLowerCase();
+    if (lower.endsWith(".rs")) return "🦀";
+    if (lower.endsWith(".ts") || lower.endsWith(".tsx") || lower.endsWith(".js") || lower.endsWith(".jsx")) return "📜";
+    if (lower.endsWith(".json") || lower.endsWith(".toml") || lower.endsWith(".yaml") || lower.endsWith(".yml")) return "⚙";
+    if (lower.endsWith(".md") || lower.endsWith(".txt")) return "📝";
+    if (lower.endsWith(".html") || lower.endsWith(".css")) return "🎨";
+    if (lower.endsWith(".py") || lower.endsWith(".sh") || lower.endsWith(".ps1")) return "⚡";
+    return "📄";
+  }
+
+  function insertFileIntoChatInput(relPath) {
+    var chatInput = document.getElementById("input");
+    if (!chatInput) return;
+    var cur = chatInput.value || "";
+    var prefix = cur && !/\s$/.test(cur) ? " " : "";
+    chatInput.value = cur + prefix + "`" + relPath + "` ";
+    chatInput.dispatchEvent(new Event("input", { bubbles: true }));
+    chatInput.focus();
+  }
+
+  function ensureExplorerSidebar() {
+    if (document.getElementById("connectDesktopExplorer")) return;
+    var mainEl = document.querySelector("main.main");
+    if (!mainEl || !mainEl.parentNode) return;
+
+    var split = el("div", { class: "connect-dt-split", id: "connectDesktopSplit" });
+    mainEl.parentNode.insertBefore(split, mainEl);
+
+    var aside = el("aside", {
+      class: "connect-dt-explorer",
+      id: "connectDesktopExplorer",
+      "aria-label": ko ? "작업 폴더 및 파일 탐색기" : "Workspace Explorer"
+    });
+
+    // 1) 상단 바 (탐색기 타이틀 + 새로고침 + 접기/펼치기)
+    var head = el("div", { class: "connect-dt-exp-head" });
+    var collapseBtn = el("button", {
+      type: "button",
+      class: "connect-dt-exp-iconbtn",
+      title: ko ? "탐색기 접기/펼치기" : "Toggle Explorer"
+    }, "◀");
+    var titleEl = el("span", { class: "connect-dt-exp-title" }, ko ? "작업 폴더 탐색기" : "Explorer");
+    var actions = el("div", { class: "connect-dt-exp-actions" });
+    var refreshBtn = el("button", {
+      type: "button",
+      class: "connect-dt-exp-iconbtn",
+      title: ko ? "파일 목록 새로고침" : "Refresh files"
+    }, "↻");
+    refreshBtn.addEventListener("click", function () {
+      post({ type: "desktop:getWorkspaceTree" });
+    });
+    collapseBtn.addEventListener("click", function () {
+      var collapsed = aside.classList.toggle("is-collapsed");
+      collapseBtn.textContent = collapsed ? "📁" : "◀";
+    });
+    actions.appendChild(refreshBtn);
+    head.appendChild(collapseBtn);
+    head.appendChild(titleEl);
+    head.appendChild(actions);
+    aside.appendChild(head);
+
+    // 2) 본문 영역
+    var body = el("div", { class: "connect-dt-exp-body" });
+
+    // 상단 폴더 이름 표시 + [폴더 지정] 버튼
+    var wsBox = el("div", { class: "connect-dt-ws-box" });
+    var wsTop = el("div", { class: "connect-dt-ws-top" });
+    var folderNameEl = el("div", { class: "connect-dt-ws-name", id: "connectDesktopFolderName" }, "📂 -");
+    var pickBtn = el("button", {
+      type: "button",
+      class: "connect-dt-ws-pickbtn",
+      id: "connectDesktopPickFolderBtn",
+      title: ko ? "작업 폴더 지정 (폴더 찾아보기)" : "Select Workspace Folder"
+    }, ko ? "📁 폴더 지정" : "📁 Select Folder");
+    pickBtn.addEventListener("click", function () {
+      post({ type: "desktop:pickWorkspaceFolder" });
+    });
+    wsTop.appendChild(folderNameEl);
+    wsTop.appendChild(pickBtn);
+    wsBox.appendChild(wsTop);
+
+    // 전체 경로 표시 (클릭 시 직접 입력/최근 폴더 전환 창 토글)
+    var wsPathEl = el("div", {
+      class: "connect-dt-ws-path",
+      id: "connectDesktopFolderPath",
+      title: ko ? "클릭하여 경로 직접 입력 또는 최근 폴더 선택" : "Click to type path or pick recent folder"
+    }, "");
+    var editWrap = el("div", { class: "connect-dt-ws-edit" });
+    var editRow = el("form", { class: "connect-desktop-row-inline" });
+    var pathInput = textInput("");
+    pathInput.style.minHeight = "28px";
+    pathInput.style.padding = "3px 7px";
+    pathInput.style.fontSize = "11.5px";
+    pathInput.placeholder = ko ? "작업 폴더 경로 입력" : "Enter folder path";
+    var applyPathBtn = el("button", {
+      type: "submit",
+      class: "connect-desktop-btn primary",
+      style: "min-height:28px;padding:3px 9px;font-size:11.5px"
+    }, ko ? "적용" : "Apply");
+    editRow.appendChild(pathInput);
+    editRow.appendChild(applyPathBtn);
+    editRow.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var target = pathInput.value.trim();
+      if (!target) return;
+      post({ type: "desktop:setWorkspaceFolder", path: target });
+      editWrap.classList.remove("is-open");
+    });
+    var recentSelect = el("select", {
+      class: "connect-desktop-select",
+      style: "min-height:28px;padding:2px 7px;font-size:11.5px;display:none"
+    });
+    recentSelect.addEventListener("change", function () {
+      if (recentSelect.value) {
+        post({ type: "desktop:setWorkspaceFolder", path: recentSelect.value });
+        editWrap.classList.remove("is-open");
+      }
+    });
+    editWrap.appendChild(editRow);
+    editWrap.appendChild(recentSelect);
+    wsPathEl.addEventListener("click", function () {
+      var open = editWrap.classList.toggle("is-open");
+      if (open) {
+        pathInput.value = explorerState.workspace || "";
+        pathInput.focus();
+      }
+    });
+    wsBox.appendChild(wsPathEl);
+    wsBox.appendChild(editWrap);
+    body.appendChild(wsBox);
+
+    // 3) 파일 검색 필터
+    var filterBox = el("div", { class: "connect-dt-ws-filter" });
+    var filterIn = el("input", {
+      type: "search",
+      placeholder: ko ? "폴더 내 파일 검색…" : "Filter files in folder…"
+    });
+    filterIn.addEventListener("input", function () {
+      explorerState.filter = (filterIn.value || "").trim().toLowerCase();
+      renderExplorerTree();
+    });
+    filterBox.appendChild(filterIn);
+    body.appendChild(filterBox);
+
+    // 4) 파일 트리 목록
+    var treeWrap = el("div", { class: "connect-dt-tree-wrap", id: "connectDesktopFileTree" });
+    body.appendChild(treeWrap);
+
+    // 5) 하단 파일 수 요약
+    var foot = el("div", { class: "connect-dt-exp-foot", id: "connectDesktopExplorerFoot" }, "");
+    body.appendChild(foot);
+
+    aside.appendChild(body);
+    split.appendChild(aside);
+    split.appendChild(mainEl);
+
+    explorerDom = {
+      aside: aside,
+      folderNameEl: folderNameEl,
+      wsPathEl: wsPathEl,
+      pathInput: pathInput,
+      recentSelect: recentSelect,
+      treeWrap: treeWrap,
+      foot: foot
+    };
+
+    post({ type: "desktop:getWorkspaceTree" });
+  }
+
+  function nodeMatchesFilter(node, q) {
+    if (!q) return true;
+    var nameMatch = String(node.name || "").toLowerCase().indexOf(q) >= 0 ||
+                    String(node.relPath || "").toLowerCase().indexOf(q) >= 0;
+    if (node.kind === "file") return nameMatch;
+    if (nameMatch) return true;
+    var children = Array.isArray(node.children) ? node.children : [];
+    for (var i = 0; i < children.length; i++) {
+      if (nodeMatchesFilter(children[i], q)) return true;
+    }
+    return false;
+  }
+
+  function buildTreeDom(nodes, q, depth) {
+    var frag = document.createDocumentFragment();
+    (nodes || []).forEach(function (node) {
+      if (!nodeMatchesFilter(node, q)) return;
+      if (node.kind === "dir") {
+        var details = el("details", { class: "connect-dt-tree-dir" });
+        if (depth === 0 || q) details.open = true;
+        var sum = el("summary", { title: node.relPath || node.name });
+        sum.appendChild(el("span", {}, "📁"));
+        sum.appendChild(el("span", { style: "overflow:hidden;text-overflow:ellipsis" }, node.name));
+        sum.addEventListener("contextmenu", function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openEntryContextMenu) {
+            window.__connectDesktopEnhancements.openEntryContextMenu(ev, node);
+          }
+        });
+        details.appendChild(sum);
+        var childrenWrap = el("div", { class: "connect-dt-tree-children" });
+        childrenWrap.appendChild(buildTreeDom(node.children || [], q, depth + 1));
+        details.appendChild(childrenWrap);
+        frag.appendChild(details);
+      } else {
+        var row = el("div", {
+          class: "connect-dt-tree-file",
+          draggable: "true",
+          "data-relpath": node.relPath || node.name || "",
+          title: (node.relPath || node.name) + (node.size !== undefined ? " (" + fmtBytes(node.size) + ")" : "")
+        });
+        row.addEventListener("dragstart", function (ev) {
+          if (ev.dataTransfer) {
+            ev.dataTransfer.setData("text/plain", node.relPath || node.name || "");
+            ev.dataTransfer.setData("application/x-connect-file", JSON.stringify({
+              path: node.path || "",
+              relPath: node.relPath || node.name || "",
+              name: node.name || ""
+            }));
+            ev.dataTransfer.effectAllowed = "copy";
+          }
+        });
+        var fname = el("div", { class: "connect-dt-tree-fname" });
+        fname.appendChild(el("span", {}, fileIconFor(node.name)));
+        fname.appendChild(el("span", { style: "overflow:hidden;text-overflow:ellipsis" }, node.name));
+        if (node.gitStatus) {
+          var gsCls = "connect-dt-git-badge is-" + String(node.gitStatus).toLowerCase().replace("?", "u");
+          fname.appendChild(el("span", { class: gsCls, title: "Git: " + node.gitStatus }, node.gitStatus));
+        }
+        row.appendChild(fname);
+
+        var fmeta = el("div", { class: "connect-dt-tree-fmeta" });
+        if (typeof node.size === "number") {
+          fmeta.appendChild(el("span", { class: "connect-dt-tree-fsize" }, fmtBytes(node.size)));
+        }
+        var editBtn = el("button", {
+          type: "button",
+          class: "connect-dt-tree-fask",
+          title: ko ? "편집 모드로 열기" : "Open in edit mode"
+        }, "✏");
+        editBtn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          closeContextMenu();
+          post({ type: "desktop:previewFile", path: node.path || node.relPath, edit: true });
+        });
+        var askBtn = el("button", {
+          type: "button",
+          class: "connect-dt-tree-fask",
+          title: ko ? "채팅 입력창에 파일 경로 넣기" : "Insert file path into chat"
+        }, "+");
+        askBtn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          closeContextMenu();
+          insertFileIntoChatInput(node.relPath || node.name);
+        });
+        fmeta.appendChild(editBtn);
+        fmeta.appendChild(askBtn);
+        row.appendChild(fmeta);
+
+        row.addEventListener("click", function () {
+          closeContextMenu();
+          post({ type: "desktop:previewFile", path: node.path || node.relPath, edit: false });
+        });
+        row.addEventListener("contextmenu", function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openEntryContextMenu) {
+            window.__connectDesktopEnhancements.openEntryContextMenu(ev, node);
+          } else {
+            openFileContextMenu(ev, node);
+          }
+        });
+        frag.appendChild(row);
+      }
+    });
+    return frag;
+  }
+
+  function renderExplorerTree() {
+    ensureExplorerSidebar();
+    if (!explorerDom) return;
+    var fname = explorerState.folderName || explorerState.workspace || (ko ? "(폴더 없음)" : "(No folder)");
+    explorerDom.folderNameEl.textContent = "📂 " + fname;
+    explorerDom.folderNameEl.title = explorerState.workspace || fname;
+    explorerDom.wsPathEl.textContent = explorerState.workspace || "";
+
+    var recents = Array.isArray(explorerState.recentWorkspaces) ? explorerState.recentWorkspaces : [];
+    explorerDom.recentSelect.innerHTML = "";
+    if (recents.length > 0) {
+      explorerDom.recentSelect.style.display = "block";
+      explorerDom.recentSelect.appendChild(el("option", { value: "" }, ko ? "최근 작업 폴더에서 선택…" : "Pick recent folder…"));
+      recents.forEach(function (r) {
+        explorerDom.recentSelect.appendChild(el("option", { value: r }, r));
+      });
+    } else {
+      explorerDom.recentSelect.style.display = "none";
+    }
+
+    explorerDom.treeWrap.innerHTML = "";
+    var tree = Array.isArray(explorerState.tree) ? explorerState.tree : [];
+    if (!tree.length) {
+      explorerDom.treeWrap.appendChild(el("div", {
+        class: "connect-desktop-hint",
+        style: "padding:16px 10px;text-align:center"
+      }, ko ? "폴더 안에 표시할 파일이 없습니다." : "No files in this folder."));
+    } else {
+      var dom = buildTreeDom(tree, explorerState.filter, 0);
+      if (!dom.childNodes.length) {
+        explorerDom.treeWrap.appendChild(el("div", {
+          class: "connect-desktop-hint",
+          style: "padding:16px 10px;text-align:center"
+        }, ko ? "검색어와 일치하는 파일이 없습니다." : "No matching files."));
+      } else {
+        explorerDom.treeWrap.appendChild(dom);
+      }
+    }
+
+    var countText = (ko ? "항목 " : "Items: ") + (explorerState.totalEntries || 0) + (ko ? "개" : "");
+    if (explorerState.truncated) countText += ko ? " (상위 500개 표시)" : " (first 500)";
+    explorerDom.foot.textContent = countText;
+  }
+
+  function updateWorkspaceTree(report) {
+    report = report || {};
+    explorerState.workspace = report.workspace || "";
+    explorerState.folderName = report.folderName || "";
+    explorerState.gitBranch = report.gitBranch || "";
+    explorerState.recentWorkspaces = Array.isArray(report.recentWorkspaces) ? report.recentWorkspaces : [];
+    explorerState.tree = Array.isArray(report.tree) ? report.tree : [];
+    explorerState.totalEntries = typeof report.totalEntries === "number" ? report.totalEntries : 0;
+    explorerState.truncated = Boolean(report.truncated);
+    renderExplorerTree();
+    if (window.__connectDesktopEnhancements && typeof window.__connectDesktopEnhancements.onWorkspaceTreeUpdated === "function") {
+      window.__connectDesktopEnhancements.onWorkspaceTreeUpdated(report);
+    }
+  }
+
+  // ── 사이드바 파일 우클릭 컨텍스트 메뉴 ──
+  var ctxMenuEl = null;
+
+  function closeContextMenu() {
+    if (!ctxMenuEl) return;
+    ctxMenuEl.remove();
+    ctxMenuEl = null;
+    document.removeEventListener("mousedown", onCtxOutside, true);
+    document.removeEventListener("keydown", onCtxKey, true);
+    window.removeEventListener("blur", closeContextMenu);
+  }
+
+  function onCtxOutside(ev) {
+    if (ctxMenuEl && !ctxMenuEl.contains(ev.target)) closeContextMenu();
+  }
+
+  function onCtxKey(ev) {
+    if (ev.key === "Escape") closeContextMenu();
+  }
+
+  function openFileContextMenu(ev, node) {
+    closeContextMenu();
+    ensureStyle();
+    var menu = el("div", { class: "connect-dt-ctx-menu", role: "menu" });
+    var items = [
+      {
+        label: ko ? "✏ 편집 모드로 열기" : "✏ Edit File",
+        action: function () {
+          post({ type: "desktop:previewFile", path: node.path || node.relPath, edit: true });
+        }
+      },
+      {
+        label: ko ? "👁 미리보기" : "👁 Preview",
+        action: function () {
+          post({ type: "desktop:previewFile", path: node.path || node.relPath, edit: false });
+        }
+      },
+      { sep: true },
+      {
+        label: ko ? "💬 채팅 입력창에 경로 넣기" : "💬 Insert Path in Chat",
+        action: function () {
+          insertFileIntoChatInput(node.relPath || node.name);
+        }
+      },
+      {
+        label: ko ? "📋 상대 경로 복사" : "📋 Copy Relative Path",
+        action: function () {
+          var p = node.relPath || node.name || "";
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(p).catch(function () {});
+          }
+        }
+      }
+    ];
+    items.forEach(function (it) {
+      if (it.sep) {
+        menu.appendChild(el("div", { class: "connect-dt-ctx-sep" }));
+        return;
+      }
+      var btn = el("button", { type: "button", class: "connect-dt-ctx-item", role: "menuitem" }, it.label);
+      btn.addEventListener("click", function () {
+        closeContextMenu();
+        it.action();
+      });
+      menu.appendChild(btn);
+    });
+    document.body.appendChild(menu);
+    var rect = menu.getBoundingClientRect();
+    var x = Math.min(ev.clientX, Math.max(8, window.innerWidth - rect.width - 8));
+    var y = Math.min(ev.clientY, Math.max(8, window.innerHeight - rect.height - 8));
+    menu.style.left = x + "px";
+    menu.style.top = y + "px";
+    ctxMenuEl = menu;
+    document.addEventListener("mousedown", onCtxOutside, true);
+    document.addEventListener("keydown", onCtxKey, true);
+    window.addEventListener("blur", closeContextMenu);
+  }
+
+  // ── 모달리스(이동·크기조절 가능) 파일 미리보기 & 편집 창 ──
+  var activeFileEditor = null;
+  var floatWindowBounds = null;
+
+  function showFilePreview(report) {
+    report = report || {};
+    closeContextMenu();
+    ensureStyle();
+
+    // 이미 열려 있는 모달리스 창에 미저장 변경 내용이 있으면 먼저 확인한다.
+    if (activeFileEditor) {
+      if (!activeFileEditor.requestClose()) {
+        return;
+      }
+    }
+
+    var baseTitle = (report.relPath || report.name || (ko ? "파일 보기" : "File View"));
+    var currentSize = typeof report.size === "number" ? report.size : null;
+    var editable = Boolean(report.ok && report.editable !== false && !report.truncated && !report.readonly);
+    var editing = Boolean(editable && report.startEdit);
+    var origContent = report.content || "";
+    var currentMtimeMs = typeof report.mtimeMs === "number" ? report.mtimeMs : null;
+    var dirty = false;
+    var saving = false;
+
+    function formatTitle() {
+      var t = baseTitle;
+      if (currentSize !== null) t += " (" + fmtBytes(currentSize) + ")";
+      if (dirty) t = "● " + t;
+      return t;
+    }
+
+    var win = el("div", {
+      class: "connect-dt-float-win",
+      id: "connectDesktopFileWindow",
+      role: "dialog",
+      "aria-modal": "false"
+    });
+
+    // 초기 위치 및 크기 (이전에 이동/조절한 위치가 있으면 유지, 화면 밖으로 나가지 않게 보정)
+    var initW = floatWindowBounds ? floatWindowBounds.width : Math.min(720, Math.max(380, Math.round(window.innerWidth * 0.62)));
+    var initH = floatWindowBounds ? floatWindowBounds.height : Math.min(560, Math.max(320, Math.round(window.innerHeight * 0.72)));
+    var initL = floatWindowBounds ? floatWindowBounds.left : Math.min(290, Math.max(16, window.innerWidth - initW - 24));
+    var initT = floatWindowBounds ? floatWindowBounds.top : 64;
+    initL = Math.max(8, Math.min(initL, Math.max(8, window.innerWidth - 120)));
+    initT = Math.max(8, Math.min(initT, Math.max(8, window.innerHeight - 60)));
+    win.style.width = initW + "px";
+    win.style.height = initH + "px";
+    win.style.left = initL + "px";
+    win.style.top = initT + "px";
+
+    // 드래그 가능한 상단 타이틀 바
+    var head = el("div", {
+      class: "connect-dt-float-head",
+      title: ko ? "드래그하여 창을 이동할 수 있습니다" : "Drag to move window"
+    });
+    var titleWrap = el("div", { class: "connect-dt-float-title-wrap" });
+    titleWrap.appendChild(el("span", { class: "connect-dt-float-grip", "aria-hidden": "true" }, "⠿"));
+    var titleEl = el("span", { class: "connect-dt-float-title" }, formatTitle());
+    titleWrap.appendChild(titleEl);
+    var closeX = el("button", {
+      type: "button",
+      class: "icon-button session-modal-close",
+      "aria-label": TEXT.close,
+      style: "width:28px!important;min-width:28px!important;max-width:28px!important;height:28px!important;flex:0 0 28px!important;font-size:13px!important"
+    }, "✕");
+    head.appendChild(titleWrap);
+    head.appendChild(closeX);
+    win.appendChild(head);
+
+    // 드래그 이동 핸들러
+    var dragging = false;
+    var dragOffX = 0;
+    var dragOffY = 0;
+
+    function onDragMove(ev) {
+      if (!dragging) return;
+      var nx = ev.clientX - dragOffX;
+      var ny = ev.clientY - dragOffY;
+      var maxL = Math.max(8, window.innerWidth - 80);
+      var maxT = Math.max(8, window.innerHeight - 44);
+      nx = Math.max(-win.offsetWidth + 80, Math.min(nx, maxL));
+      ny = Math.max(0, Math.min(ny, maxT));
+      win.style.left = nx + "px";
+      win.style.top = ny + "px";
+    }
+
+    function onDragEnd() {
+      if (!dragging) return;
+      dragging = false;
+      head.classList.remove("is-dragging");
+      window.removeEventListener("mousemove", onDragMove);
+      window.removeEventListener("mouseup", onDragEnd);
+      window.removeEventListener("blur", onDragEnd);
+      saveBounds();
+    }
+
+    head.addEventListener("mousedown", function (ev) {
+      if (ev.button !== 0) return;
+      if (ev.target && ev.target.closest && ev.target.closest("button")) return;
+      ev.preventDefault();
+      var r = win.getBoundingClientRect();
+      dragging = true;
+      dragOffX = ev.clientX - r.left;
+      dragOffY = ev.clientY - r.top;
+      head.classList.add("is-dragging");
+      window.addEventListener("mousemove", onDragMove);
+      window.addEventListener("mouseup", onDragEnd);
+      window.addEventListener("blur", onDragEnd);
+    });
+
+    function saveBounds() {
+      if (!win.isConnected) return;
+      var r = win.getBoundingClientRect();
+      if (r.width > 100 && r.height > 100) {
+        floatWindowBounds = {
+          left: Math.round(r.left),
+          top: Math.round(r.top),
+          width: Math.round(r.width),
+          height: Math.round(r.height)
+        };
+      }
+    }
+
+    var body = el("div", { class: "connect-dt-float-body" });
+    var fileStatusEl = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
+
+    function setFileStatus(text, isError) {
+      fileStatusEl.textContent = text || "";
+      fileStatusEl.classList.toggle("is-error", Boolean(isError));
+    }
+
+    var editorArea = null;
+    var modeBadge = null;
+    var toggleModeBtn = null;
+    var revertBtn = null;
+    var saveBtn = null;
+    var forceBtn = null;
+
+    function onFloatKey(ev) {
+      if (ev.key === "Escape" && !modal && win.contains(document.activeElement)) {
+        ev.preventDefault();
+        requestSafeClose();
+      }
+    }
+
+    function requestSafeClose() {
+      if (dirty) {
+        var ok = window.confirm(
+          ko ? "저장하지 않은 변경 내용이 있습니다. 닫으시겠습니까?" : "You have unsaved changes. Discard and close?"
+        );
+        if (!ok) return false;
+      }
+      saveBounds();
+      onDragEnd();
+      document.removeEventListener("keydown", onFloatKey);
+      win.remove();
+      activeFileEditor = null;
+      return true;
+    }
+
+    closeX.addEventListener("click", requestSafeClose);
+
+    function updateUiState() {
+      titleEl.textContent = formatTitle();
+      if (modeBadge) {
+        if (editing) {
+          modeBadge.textContent = dirty
+            ? (ko ? "✏ 편집 중 (수정됨)" : "✏ Editing (Modified)")
+            : (ko ? "✏ 편집 모드" : "✏ Edit Mode");
+          modeBadge.className = "connect-desktop-badge";
+        } else {
+          modeBadge.textContent = ko ? "👁 미리보기" : "👁 Preview";
+          modeBadge.className = "connect-desktop-badge is-muted";
+        }
+      }
+      if (editorArea) {
+        editorArea.readOnly = !editing;
+        editorArea.classList.toggle("is-editing", editing);
+      }
+      if (toggleModeBtn) {
+        toggleModeBtn.textContent = editing
+          ? (ko ? "👁 미리보기" : "👁 Preview")
+          : (ko ? "✏ 편집 모드" : "✏ Edit Mode");
+      }
+      if (revertBtn) {
+        revertBtn.style.display = (editing && dirty) ? "inline-flex" : "none";
+      }
+      if (saveBtn) {
+        saveBtn.style.display = editing ? "inline-flex" : "none";
+        saveBtn.disabled = saving || !dirty;
+      }
+    }
+
+    function triggerSave(force) {
+      if (!editing || !editorArea || saving) return;
+      saving = true;
+      if (forceBtn) forceBtn.style.display = "none";
+      updateUiState();
+      setFileStatus(ko ? "저장하는 중…" : "Saving…", false);
+      post({
+        type: "desktop:saveFile",
+        path: report.path || report.relPath,
+        content: editorArea.value,
+        mtimeMs: currentMtimeMs,
+        force: Boolean(force)
+      });
+    }
+
+    if (!report.ok) {
+      if (report.path) {
+        body.appendChild(el("div", { class: "connect-desktop-hint" }, report.path));
+      }
+      body.appendChild(el("div", { class: "connect-desktop-status is-error" }, report.error || (ko ? "파일을 열 수 없습니다." : "Cannot open file.")));
+    } else {
+      // 상단 모드 전환 바
+      var bar = el("div", { class: "connect-dt-file-bar" });
+      var barLeft = el("div", { class: "connect-dt-file-bar-left" });
+      modeBadge = el("span", { class: "connect-desktop-badge is-muted" }, "");
+      barLeft.appendChild(modeBadge);
+      if (report.path) {
+        barLeft.appendChild(el("span", {
+          class: "connect-desktop-hint",
+          style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap",
+          title: report.path
+        }, report.path));
+      }
+      var barRight = el("div", { class: "connect-dt-file-bar-right" });
+      if (editable) {
+        revertBtn = el("button", {
+          type: "button",
+          class: "connect-desktop-btn",
+          style: "min-height:28px;padding:3px 10px;font-size:12px;display:none"
+        }, ko ? "↩ 되돌리기" : "↩ Revert");
+        revertBtn.addEventListener("click", function () {
+          if (!editorArea) return;
+          editorArea.value = origContent;
+          dirty = false;
+          if (forceBtn) forceBtn.style.display = "none";
+          setFileStatus(ko ? "원래 내용으로 되돌렸습니다." : "Reverted changes.", false);
+          updateUiState();
+        });
+        barRight.appendChild(revertBtn);
+
+        toggleModeBtn = el("button", {
+          type: "button",
+          class: "connect-desktop-btn",
+          style: "min-height:28px;padding:3px 10px;font-size:12px"
+        }, "");
+        toggleModeBtn.addEventListener("click", function () {
+          if (editing && dirty) {
+            var ok = window.confirm(
+              ko ? "저장하지 않은 변경 내용을 버리고 미리보기로 돌아갈까요?" : "Discard unsaved changes and switch to preview?"
+            );
+            if (!ok) return;
+            editorArea.value = origContent;
+            dirty = false;
+          }
+          editing = !editing;
+          if (forceBtn) forceBtn.style.display = "none";
+          setFileStatus("", false);
+          updateUiState();
+          if (editing && editorArea) editorArea.focus();
+        });
+        barRight.appendChild(toggleModeBtn);
+      }
+      bar.appendChild(barLeft);
+      bar.appendChild(barRight);
+      body.appendChild(bar);
+
+      if (report.truncated) {
+        body.appendChild(el("div", { class: "connect-desktop-hint" },
+          ko ? "파일이 커서(512KB 초과) 앞부분만 미리 표시하며 편집은 비활성화됩니다." : "File exceeds 512KB; preview only."
+        ));
+      } else if (report.readonly) {
+        body.appendChild(el("div", { class: "connect-desktop-hint" },
+          ko ? "읽기 전용 파일입니다." : "Read-only file."
+        ));
+      }
+
+      editorArea = el("textarea", {
+        class: "connect-dt-float-editor",
+        spellcheck: "false"
+      });
+      editorArea.value = origContent;
+      editorArea.addEventListener("input", function () {
+        if (!editing) return;
+        dirty = editorArea.value !== origContent;
+        updateUiState();
+      });
+      editorArea.addEventListener("keydown", function (ev) {
+        if (!editing) return;
+        if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "s") {
+          ev.preventDefault();
+          triggerSave(false);
+          return;
+        }
+        if (ev.key === "Tab") {
+          ev.preventDefault();
+          var start = editorArea.selectionStart;
+          var end = editorArea.selectionEnd;
+          editorArea.value = editorArea.value.substring(0, start) + "  " + editorArea.value.substring(end);
+          editorArea.selectionStart = editorArea.selectionEnd = start + 2;
+          dirty = editorArea.value !== origContent;
+          updateUiState();
+        }
+      });
+      body.appendChild(editorArea);
+    }
+
+    win.appendChild(body);
+
+    // 하단 상태 및 액션 바
+    var foot = el("div", { class: "connect-dt-float-foot" });
+    foot.appendChild(fileStatusEl);
+    var actions = el("div", { class: "connect-desktop-actions", style: "margin-top:0" });
+    forceBtn = el("button", {
+      type: "button",
+      class: "connect-desktop-btn danger",
+      style: "display:none"
+    }, ko ? "강제 덮어쓰기" : "Force Overwrite");
+    forceBtn.addEventListener("click", function () { triggerSave(true); });
+    actions.appendChild(forceBtn);
+
+    if (editable) {
+      saveBtn = el("button", {
+        type: "button",
+        class: "connect-desktop-btn primary",
+        style: "display:none"
+      }, ko ? "💾 저장 (Ctrl+S)" : "💾 Save (Ctrl+S)");
+      saveBtn.addEventListener("click", function () { triggerSave(false); });
+      actions.appendChild(saveBtn);
+    }
+
+    if (report.relPath || report.name) {
+      var insertBtn = el("button", { type: "button", class: "connect-desktop-btn" },
+        ko ? "💬 경로 넣기" : "💬 Insert Path"
+      );
+      insertBtn.addEventListener("click", function () {
+        insertFileIntoChatInput(report.relPath || report.name);
+      });
+      actions.appendChild(insertBtn);
+    }
+    var closeBtn = el("button", { type: "button" }, TEXT.close);
+    closeBtn.addEventListener("click", requestSafeClose);
+    actions.appendChild(closeBtn);
+    foot.appendChild(actions);
+    win.appendChild(foot);
+
+    document.body.appendChild(win);
+    document.addEventListener("keydown", onFloatKey);
+
+    activeFileEditor = {
+      requestClose: requestSafeClose,
+      onSaved: function (res) {
+        saving = false;
+        res = res || {};
+        if (res.ok) {
+          origContent = editorArea ? editorArea.value : origContent;
+          dirty = false;
+          if (typeof res.mtimeMs === "number") currentMtimeMs = res.mtimeMs;
+          if (typeof res.size === "number") currentSize = res.size;
+          if (forceBtn) forceBtn.style.display = "none";
+          setFileStatus(ko ? "저장했습니다." : "Saved.", false);
+        } else if (res.conflict) {
+          if (typeof res.mtimeMs === "number") currentMtimeMs = res.mtimeMs;
+          if (forceBtn) forceBtn.style.display = "inline-flex";
+          setFileStatus(res.error || (ko ? "외부에서 파일이 변경되었습니다." : "File changed externally."), true);
+        } else {
+          setFileStatus(res.error || (ko ? "저장하지 못했습니다." : "Failed to save."), true);
+        }
+        updateUiState();
+      }
+    };
+
+    updateUiState();
+    if (editing && editorArea) editorArea.focus();
+  }
+
+  function fileSaved(result) {
+    if (activeFileEditor && typeof activeFileEditor.onSaved === "function") {
+      activeFileEditor.onSaved(result);
+    }
+  }
+
+  function profileConnectionResult(result) {
+    if (typeof activeProfileTester === "function") {
+      activeProfileTester(result);
+    }
+  }
+
+  window.__connectDesktopInternal = {
+    ko: ko,
+    TEXT: TEXT,
+    post: post,
+    el: el,
+    field: field,
+    select: select,
+    textInput: textInput,
+    ensureStyle: ensureStyle,
+    createModalShell: createModalShell,
+    mountModal: mountModal,
+    closeModal: close,
+    syncThemeContrastColors: syncThemeContrastColors,
+    explorerState: explorerState,
+    getExplorerDom: function () { return explorerDom; },
+    insertFileIntoChatInput: insertFileIntoChatInput,
+    fmtBytes: fmtBytes,
+    fileIconFor: fileIconFor,
+    closeContextMenu: closeContextMenu,
+    getFloatBounds: function () { return floatWindowBounds; },
+    setFloatBounds: function (b) { floatWindowBounds = b; },
+    legacyShowFilePreview: showFilePreview,
+    legacyOpenSecondBrain: openSecondBrain
+  };
+
+  window.__connectDesktop = {
+    openSettings: openSettings,
+    settingsSaved: settingsSaved,
+    closeSettings: close,
+    openImportSettings: openImportSettings,
+    openProfiles: openProfiles,
+    profileConnectionResult: profileConnectionResult,
+    openSkills: openSkills,
+    openSecondBrain: function (report) {
+      if (window.__connectDesktopEnhancements && typeof window.__connectDesktopEnhancements.openSecondBrainBrowser === "function") {
+        return window.__connectDesktopEnhancements.openSecondBrainBrowser(report);
+      }
+      return openSecondBrain(report);
+    },
+    updateWorkspaceTree: updateWorkspaceTree,
+    showFilePreview: function (report) {
+      if (window.__connectDesktopEnhancements && typeof window.__connectDesktopEnhancements.showMultiTabFileEditor === "function") {
+        return window.__connectDesktopEnhancements.showMultiTabFileEditor(report);
+      }
+      return showFilePreview(report);
+    },
+    fileSaved: function (res) {
+      if (window.__connectDesktopEnhancements && typeof window.__connectDesktopEnhancements.onFileSaved === "function") {
+        window.__connectDesktopEnhancements.onFileSaved(res);
+      }
+      return fileSaved(res);
+    }
+  };
+})();

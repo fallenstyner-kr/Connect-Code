@@ -1,0 +1,18 @@
+{
+  "name": "doctor-stub",
+  "args": ["doctor"],
+  "env": {
+    "CONNECT_STUB_ECHO": "[\"stub says ok\"]"
+  },
+  "stdin": null,
+  "controlFileWrites": [],
+  "expect": {
+    "exitCode": 0,
+    "stdoutContains": [
+      "\"ok\":true",
+      "\"serverProbe\":\"reachable\"",
+      "\"preSendGate\":\"open\"",
+      "\"status\":200"
+    ]
+  }
+}

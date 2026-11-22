@@ -1,0 +1,575 @@
+//! 컨텍스트 저장소 — 원본 `src/engine/contextStore/`.
+//!
+//! SQLite(rusqlite, bundled) 기반 영속 저장소. 도구 출력 · 파일 · 메시지를
+//! 저장하고 FTS5 로 검색(id로 복원)한다.
+//!
+//! 3개 도구: `context_search`(쿼리→히트), `context_restore`(id→원본),
+//! `context_status`(저장소 상태).
+//!
+//! DB 파일: `<workspace>/.connect-code/context-store.db`.
+
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::path::Path;
+
+/// 컨텍스트 저장소 — SQLite 연결 + 스키마.
+pub struct ContextStore {
+    conn: Connection,
+    db_path: String,
+    /// 원본 `workspaceRoot` — 노후화 판정이 파일을 다시 잰다.
+    workspace_root: std::path::PathBuf,
+}
+
+/// 검색 히트 — id + 출처 + 내용 발췌.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SearchHit {
+    pub id: String,
+    pub source: String,
+    pub tool_name: String,
+    pub content_type: String,
+    pub snippet: String,
+    pub line_count: usize,
+    pub rank: f64,
+    /// 원본 `stale` — 파일 기반 항목만, 기록 지문과 현재 지문이 다를 때 참.
+    pub stale: bool,
+}
+
+impl ContextStore {
+    /// DB 파일 경로 — `<workspace>/.connect-code/context-store.db`.
+    pub fn db_path(workspace: &Path) -> std::path::PathBuf {
+        workspace
+            .join(".connect-code")
+            .join("context-store.db")
+    }
+
+    /// 저장소 열기 — 없으면 생성 + 스키마 초기화.
+    pub fn open(workspace: &Path) -> Result<Self, String> {
+        let path = Self::db_path(workspace);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let conn = Connection::open(&path).map_err(|e| e.to_string())?;
+        Self::init_schema(&conn)?;
+        Ok(ContextStore {
+            conn,
+            db_path: path.to_string_lossy().into_owned(),
+            workspace_root: workspace.to_path_buf(),
+        })
+    }
+
+    /// 스키마 — contexts 테이블 + FTS5 색인 + 동기 트리거.
+    fn init_schema(conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS contexts (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                source TEXT,
+                tool_name TEXT,
+                content_type TEXT,
+                content TEXT,
+                created_at TEXT,
+                file_sha256 TEXT NOT NULL DEFAULT ''
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS contexts_fts USING fts5(
+                content,
+                content=contexts,
+                content_rowid=rowid
+            );
+            CREATE TRIGGER IF NOT EXISTS contexts_ai AFTER INSERT ON contexts BEGIN
+                INSERT INTO contexts_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS contexts_ad AFTER DELETE ON contexts BEGIN
+                INSERT INTO contexts_fts(contexts_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS contexts_au AFTER UPDATE ON contexts BEGIN
+                INSERT INTO contexts_fts(contexts_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+                INSERT INTO contexts_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+        // 기존 저장소 — 칼럼 추가 (이미 있으면 실패, 무시).
+        let _ = conn.execute_batch("ALTER TABLE contexts ADD COLUMN file_sha256 TEXT NOT NULL DEFAULT ''");
+        Ok(())
+    }
+
+    /// 내용 저장 — id 반환. `file_sha256` 은 파일 기반 행만 (원본 `file_sha256`, hex 만).
+    /// 원본 `FileFactTracking` — 읽은 파일의 지문으로 저장한다 (경로 = `source_locator`).
+    /// 지문 형식은 `sha256:<hex>` / `stat:<size>` — 해시가 아닌 것은 칼럼에 남기지 않는다.
+    /// 긴 파일(>4000자)은 `context_index::chunk_text` 로 줄 단위 청크 분할 인덱싱해 FTS5 검색 정밀도를 높인다.
+    pub fn store_file_fact(&self, path: &str, fingerprint: &str, content: &str) -> Result<String, String> {
+        let sha = fingerprint.strip_prefix("sha256:").unwrap_or("");
+        if content.len() > 4_000 {
+            let ids = self.store_chunked("", "files", path, "code", content, sha, 3_200)?;
+            return ids
+                .into_iter()
+                .next()
+                .ok_or_else(|| "no chunks produced".to_string());
+        }
+        self.store("", "files", path, "code", content, sha)
+    }
+
+    /// 긴 텍스트를 `context_index::chunk_text` 로 분할해 줄 범위 메타와 함께 FTS5 인덱스에 저장한다.
+    pub fn store_chunked(
+        &self,
+        session_id: &str,
+        source: &str,
+        tool_name: &str,
+        content_type: &str,
+        content: &str,
+        file_sha256: &str,
+        max_chars: usize,
+    ) -> Result<Vec<String>, String> {
+        let chunks = crate::context_index::chunk_text(content, max_chars);
+        if chunks.is_empty() {
+            return Ok(vec![self.store(session_id, source, tool_name, content_type, content, file_sha256)?]);
+        }
+        let mut ids = Vec::with_capacity(chunks.len());
+        for ch in chunks {
+            let locator = format!("{tool_name}#L{}-L{}", ch.line_start, ch.line_end);
+            let id = self.store(session_id, source, &locator, content_type, &ch.text, file_sha256)?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    pub fn store(
+        &self,
+        session_id: &str,
+        source: &str,
+        tool_name: &str,
+        content_type: &str,
+        content: &str,
+        file_sha256: &str,
+    ) -> Result<String, String> {
+        let id = format!("art-{}", uuid::Uuid::new_v4().simple());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs().to_string())
+            .unwrap_or_default();
+        self.conn
+            .execute(
+                "INSERT INTO contexts (id, session_id, source, tool_name, content_type, content, created_at, file_sha256) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, session_id, source, tool_name, content_type, content, now, file_sha256],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// id 로 원본 복원 — `None` 이면 없음.
+    pub fn retrieve(&self, id: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT content FROM contexts WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+    }
+
+    /// FTS5 검색 — 쿼리 목록 → 히트(정렬 · 중복 제거).
+    /// `allow_stale`: 원본 `filters.allowStale` — 기본 참(마크만). 거짓이면 노후화된 항목을 뺀다.
+    pub fn search(
+        &self,
+        queries: &[String],
+        top_k: usize,
+        allow_stale: bool,
+    ) -> Result<Vec<SearchHit>, String> {
+        let top_k = top_k.clamp(1, 20);
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut hits: Vec<SearchHit> = Vec::new();
+        for q in queries {
+            let q = q.trim();
+            if q.is_empty() {
+                continue;
+            }
+            // FTS5 쿼리 — 원본 `FtsQueryBuilder` (토큰 이스케이프 + OR 결합).
+            let fts_query = crate::context_index::build_fts_query(q).match_expr;
+            if fts_query.is_empty() {
+                continue;
+            }
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT c.id, c.source, c.tool_name, c.content_type, c.content, rank, c.file_sha256
+                     FROM contexts_fts f
+                     JOIN contexts c ON c.rowid = f.rowid
+                     WHERE contexts_fts MATCH ?1
+                     ORDER BY rank
+                     LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![fts_query, top_k as i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, f64>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (id, source, tool_name, content_type, content, rank, file_sha256) =
+                    row.map_err(|e| e.to_string())?;
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                // 원본 `fileIsStale` — 파일 기반 청크만 (수정 시각 → 해시). 여기서는 저장된
+                // 지문과 현재 지문을 비교한다 (한 검색 안에서 같은 파일은 한 번 잰다).
+                let stale = if source == "files" && !file_sha256.is_empty() {
+                    // 원본 `source_locator` — 파일 기반 행에는 경로를 넣는다.
+                    let current = crate::tools::file_fingerprint(&self.workspace_root, &tool_name)
+                        .unwrap_or_default();
+                    // 지문 형식은 `sha256:<hex>` — 칼럼에는 hex 만 저장된다. 확인 불가도 노후화다.
+                    current != format!("sha256:{file_sha256}")
+                } else {
+                    false
+                };
+                if stale && !allow_stale {
+                    continue;
+                }
+                let line_count = content.lines().count();
+                // 발췌 — 첫 200자.
+                let snippet: String = content.chars().take(200).collect();
+                hits.push(SearchHit {
+                    id,
+                    source,
+                    tool_name,
+                    content_type,
+                    snippet,
+                    line_count,
+                    rank,
+                    stale,
+                });
+            }
+        }
+        Ok(hits)
+    }
+
+    /// 저장소 상태 — DB 경로 + 총 행수.
+    pub fn status(&self) -> Result<Value, String> {
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM contexts", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "dbPath": self.db_path,
+            "total": total,
+            "available": true,
+        }))
+    }
+
+    /// 진단 — 총 행수 + 마지막 기록 시각(원본 `ContextStoreDoctor`).
+    pub fn doctor_counts(&self) -> (u64, String) {
+        let rows: u64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM contexts", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|v| v as u64)
+            .unwrap_or(0);
+        let last: String = self
+            .conn
+            .query_row(
+                "SELECT MAX(created_at) FROM contexts",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default();
+        (rows, last)
+    }
+
+    /// `days` 일 초과 행 정리 — 원본 `Purge`. 정리한 행 수 반환.
+    pub fn purge_older_than(&mut self, days: u64) -> u64 {
+        if days == 0 {
+            return 0;
+        }
+        // created_at 은 epoch 초 문자열. `days` 일 전의 epoch.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cutoff = now.saturating_sub(days * 86_400);
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM contexts WHERE created_at != '' AND CAST(created_at AS INTEGER) < ?1",
+                params![cutoff],
+            )
+            .unwrap_or(0);
+        n as u64
+    }
+}
+
+/// `context_search` · `context_restore` · `context_status` 도구 실행.
+pub fn run_tool(name: &str, input: &Value, workspace: &Path) -> (bool, Value) {
+    match name {
+        "context_search" => {
+            let store = match ContextStore::open(workspace) {
+                Ok(s) => s,
+                Err(e) => return (false, json!({ "error": e })),
+            };
+            let queries: Vec<String> = input["queries"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if queries.is_empty() {
+                return (false, json!({ "error": "queries must not be empty" }));
+            }
+            let top_k = input["topK"].as_u64().unwrap_or(5) as usize;
+            // 원본 `filters.allowStale` — 생략하면 기본 참(마크만), 거짓이면 노후화된 항목을 뺀다.
+            let allow_stale = input
+                .pointer("/filters/allowStale")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            match store.search(&queries, top_k, allow_stale) {
+                Ok(hits) => (
+                    true,
+                    json!({
+                        "hits": hits,
+                        "total": hits.len(),
+                    }),
+                ),
+                Err(e) => (false, json!({ "error": e })),
+            }
+        }
+        "context_restore" => {
+            let store = match ContextStore::open(workspace) {
+                Ok(s) => s,
+                Err(e) => return (false, json!({ "error": e })),
+            };
+            let id = input["artifactId"].as_str().unwrap_or("");
+            if id.is_empty() {
+                return (false, json!({ "error": "artifactId is required" }));
+            }
+            match store.retrieve(id) {
+                Some(content) => {
+                    // lineStart/lineEnd 슬라이싱.
+                    let line_start = input["lineStart"].as_u64();
+                    let line_end = input["lineEnd"].as_u64();
+                    let content = if let (Some(s), Some(e)) = (line_start, line_end) {
+                        content
+                            .lines()
+                            .enumerate()
+                            .filter(|(i, _)| {
+                                (*i as u64) + 1 >= s && (*i as u64) + 1 <= e
+                            })
+                            .map(|(_, l)| l.to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        content
+                    };
+                    (
+                        true,
+                        json!({
+                            "id": id,
+                            "content": content,
+                        }),
+                    )
+                }
+                None => (false, json!({ "error": format!("not found: {id}") })),
+            }
+        }
+        "context_status" => {
+            let store = match ContextStore::open(workspace) {
+                Ok(s) => s,
+                Err(e) => return (false, json!({ "error": e })),
+            };
+            match store.status() {
+                Ok(v) => (true, v),
+                Err(e) => (false, json!({ "error": e })),
+            }
+        }
+        _ => (false, json!({ "error": format!("unknown context tool: {name}") })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("connect-ctx-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn store_retrieve_roundtrip() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        let id = store
+            .store("s1", "tool", "bash", "log", "hello world\nline2", "")
+            .unwrap();
+        assert!(id.starts_with("art-"));
+        let got = store.retrieve(&id).unwrap();
+        assert_eq!(got, "hello world\nline2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retrieve_missing_returns_none() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        assert!(store.retrieve("art-nonexistent").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_finds_content() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        store
+            .store("s1", "tool", "bash", "log", "the quick brown fox", "")
+            .unwrap();
+        store
+            .store("s1", "tool", "read_file", "code", "fn main() {}", "")
+            .unwrap();
+        let hits = store.search(&["quick".to_string()], 5, true).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("quick"));
+        assert_eq!(hits[0].tool_name, "bash");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 배선 검증 — 쿼리 토큰은 원본 규칙대로 **OR** 결합된다 (AND 가 아니다).
+    /// 서로 다른 항목에 단어가 나눠 있어도 각각 히트된다.
+    /// 배선 검증 — 원본 규칙: 읽은 파일의 지문이 저장되고, 파일이 바뀌면 그 히트는 노후하다.
+    /// `allowStale` 은 기본 참(마크만), 거짓이면 그 히트를 뺀다 (`stalePolicy` 기본 `mark`).
+    #[test]
+    fn file_fact_marks_stale_hits_and_allow_stale_rejects_them() {
+        let dir = ws();
+        std::fs::write(dir.join("target.txt"), "needle in the file").unwrap();
+        let mut ex = crate::tools::ToolExecutor::new("session:test")
+            .with_settings(crate::config::Settings::default());
+        let out = ex.execute(
+            "read_file",
+            &json!({ "path": "target.txt" }),
+            &dir,
+            crate::config::PermissionMode::WorkspaceWrite,
+        );
+        assert!(out.ok, "{}", out.message);
+
+        let store = ContextStore::open(&dir).unwrap();
+        let hits = store.search(&["needle".to_string()], 5, true).unwrap();
+        assert_eq!(hits.len(), 1, "읽은 파일이 저장소에 들어야 한다");
+        assert!(!hits[0].stale, "바뀌지 않았다 — 노후하지 않다");
+
+        // 디스크에서 파일이 바뀌면 — 원본 `fileIsStale`: 지문이 다르면 노후.
+        std::fs::write(dir.join("target.txt"), "needle in the file, edited").unwrap();
+        let hits = store.search(&["needle".to_string()], 5, true).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].stale, "바뀐 파일 — 히트가 노후로 마크돼야 한다");
+        // 기본 정책은 마크 — 히트는 남는다. allowStale:false 는 원본 `reject` 와 같은 동작.
+        assert_eq!(run_tool("context_search", &json!({ "queries": ["needle"], "filters": { "allowStale": false } }), &dir).1["total"], json!(0));
+        assert_eq!(run_tool("context_search", &json!({ "queries": ["needle"] }), &dir).1["total"], json!(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_joins_query_tokens_with_or() {
+        let ws = ws();
+        let store = ContextStore::open(&ws).unwrap();
+        store
+            .store("s1", "tool", "read_file", "code", "alpha only here", "")
+            .unwrap();
+        store
+            .store("s2", "tool", "read_file", "code", "beta only here", "")
+            .unwrap();
+        let hits = store.search(&["alpha beta".to_string()], 5, true).unwrap();
+        assert_eq!(hits.len(), 2, "OR 결합이어야 한다 (AND 라면 0건)");
+        // 특수 문자는 이스케이프된다 — FTS5 문법 오류로 터지지 않는다 (구문 매칭이라 히트는 0).
+        let hits = store.search(&["alpha:beta".to_string()], 5, true).unwrap();
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn search_empty_query_returns_empty() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        let hits = store.search(&["".to_string()], 5, true).unwrap();
+        assert!(hits.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_tool_slices_lines() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        let id = store
+            .store("s1", "tool", "bash", "log", "l1\nl2\nl3\nl4", "")
+            .unwrap();
+        let (ok, v) = run_tool(
+            "context_restore",
+            &json!({ "artifactId": id, "lineStart": 2, "lineEnd": 3 }),
+            &dir,
+        );
+        assert!(ok);
+        assert_eq!(v["content"], "l2\nl3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_reports_total() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        store.store("s1", "t", "b", "log", "a", "").unwrap();
+        store.store("s1", "t", "b", "log", "b", "").unwrap();
+        let (ok, v) = run_tool("context_status", &json!({}), &dir);
+        assert!(ok);
+        assert_eq!(v["total"], 2);
+        assert!(v["available"].as_bool().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_tool_requires_queries() {
+        let dir = ws();
+        let (ok, v) = run_tool("context_search", &json!({ "queries": [] }), &dir);
+        assert!(!ok);
+        assert!(v["error"].as_str().unwrap().contains("queries"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_tool_requires_id() {
+        let dir = ws();
+        let (ok, v) = run_tool("context_restore", &json!({}), &dir);
+        assert!(!ok);
+        assert!(v["error"].as_str().unwrap().contains("artifactId"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_chunked_splits_large_file_for_fts5_search() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        let mut big = String::new();
+        for i in 1..=200 {
+            big.push_str(&format!("line {i:03}: ordinary padding text for chunking test\n"));
+        }
+        big.push_str("line 201: UNIQUE_SENTINEL_TOKEN_FOR_CHUNK_SEARCH\n");
+        let ids = store
+            .store_chunked("s1", "files", "src/big.rs", "code", &big, "", 1200)
+            .unwrap();
+        assert!(ids.len() >= 3, "긴 파일은 여러 청크로 분할되어야 한다");
+        let hits = store
+            .search(&["UNIQUE_SENTINEL_TOKEN_FOR_CHUNK_SEARCH".into()], 5, true)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].tool_name.contains("src/big.rs#L"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

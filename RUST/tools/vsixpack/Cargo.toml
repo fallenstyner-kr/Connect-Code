@@ -1,0 +1,19 @@
+# D-5 패키징 도구 — vsix_plan/05-Rust-구현상세 §3.
+#
+# 하는 일: 스테이징 트리를 받아 .vsix (zip) 로 조립한다 (+ 원본 VSIX 와 항목 목록·manifest 비교).
+#
+# 의존성 0 (신규) — zip 0.6 · flate2 1 은 엔진이 이미 쓰는 workspace dep (실측, 05 §2 표).
+[package]
+name = "connect-vsixpack"
+description = "CONNECT Code D-5 패키징 도구 — 스테이징 트리를 .vsix (zip + manifest 2종) 로 조립한다"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+
+[dependencies]
+zip = { workspace = true }
+serde_json = { workspace = true }
+
+# 시험은 원본 VSIX(read-only) 와 이 도구가 낸 .vsix 의 항목 목록·manifest 를 비교한다 (D-5 기준).

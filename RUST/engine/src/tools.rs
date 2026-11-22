@@ -1,0 +1,3380 @@
+//! 도구 — 원본 `src/engine/tools` 의 핵심 도구들.
+//!
+//! 등록 도구 9종: `read_file` · `write_file` · `edit_file` · `patch_file` ·
+//! `glob` · `grep` · `bash` · `list_dir` · `todo_write` · `ask_user_question`.
+//! 권한 모드가 쓰기를 막으면 쓰기 계열이 거절된다.
+//!
+//! 인프라(원본 `ToolName`/`ToolRegistry`/`ToolExecutor`/`WriteFreshnessMemory`):
+//! - `normalize_tool_name`/`normalize_tool_input` — 이름·입력 정규화 + alias.
+//! - `ToolRegistry` — 이름/alias 충돌 거부, 등록/조회.
+//! - `WriteFreshnessMemory` — 쓰기 신선도 가드(읽지 않은 파일 쓰기 차단).
+//! - `ToolExecutor` — 정규화 → 스키마 검증 → 신선도 → 실행 → 성공 후 지문 기록.
+
+use crate::config::PermissionMode;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+/// 기본 도구 스펙 — 이름 · 설명 · 권한 · alias · 필수 파라미터.
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub permission: String,
+    pub aliases: Vec<String>,
+    pub required: Vec<String>,
+}
+
+/// 기본 도구 스펙 목록(원본 `BASE_TOOL_SPECS` 9종 + todo_write).
+pub fn base_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file from the workspace (offset/limit line paging).".into(),
+            permission: "read".into(),
+            aliases: vec!["readFile".into(), "readfile".into()],
+            required: vec!["path".into()],
+        },
+        ToolSpec {
+            name: "write_file".into(),
+            description: "Write content to a file in the workspace (create/replace).".into(),
+            permission: "write".into(),
+            aliases: vec!["writeFile".into(), "writefile".into()],
+            required: vec!["path".into(), "content".into()],
+        },
+        ToolSpec {
+            name: "edit_file".into(),
+            description: "Search/replace edit. Single (search/replace/replaceAll) or batch (edits, all-or-nothing).".into(),
+            permission: "write".into(),
+            aliases: vec!["edit".into(), "editfile".into()],
+            required: vec!["path".into()],
+        },
+        ToolSpec {
+            name: "patch_file".into(),
+            description: "Apply a unified diff patch to a file.".into(),
+            permission: "write".into(),
+            aliases: vec!["patchfile".into()],
+            required: vec!["patch".into()],
+        },
+        ToolSpec {
+            name: "glob".into(),
+            description: "List workspace files by glob pattern (* and ?), paginated.".into(),
+            permission: "read".into(),
+            aliases: vec![],
+            required: vec!["pattern".into()],
+        },
+        ToolSpec {
+            name: "grep".into(),
+            description: "Search text in workspace files (substring per line).".into(),
+            permission: "read".into(),
+            aliases: vec![],
+            required: vec!["pattern".into()],
+        },
+        ToolSpec {
+            name: "bash".into(),
+            // Windows 에서는 PowerShell 5.1 이 실행한다 — 모델이 `ls -la` · `&&` · `test -f` 같은
+            // POSIX 문법을 써서 실패하지 않도록 셸 종류를 알린다 (QA 2026-11-21 BUG-021).
+            description: if cfg!(windows) {
+                "Run a command in the workspace (optional timeout 10-600s). On this machine the shell is Windows PowerShell 5.1: use PowerShell syntax (Get-ChildItem, Remove-Item, `;` to chain — not `&&`, `ls -la`, or `test -f`).".into()
+            } else {
+                "Run a shell command in the workspace (optional timeout 10-600s).".into()
+            },
+            permission: "execute".into(),
+            aliases: vec!["shell".into()],
+            required: vec!["command".into()],
+        },
+        ToolSpec {
+            name: "list_dir".into(),
+            description: "List directory entries.".into(),
+            permission: "read".into(),
+            aliases: vec![],
+            required: vec![],
+        },
+        ToolSpec {
+            name: "todo_write".into(),
+            description: "Update the task list (items array).".into(),
+            permission: "write-light".into(),
+            aliases: vec!["todoWrite".into(), "todowrite".into()],
+            required: vec!["items".into()],
+        },
+        ToolSpec {
+            name: "ask_user_question".into(),
+            description: "Ask the user a question with optional choices.".into(),
+            permission: "interactive".into(),
+            aliases: vec!["askUserQuestion".into(), "askuserquestion".into()],
+            required: vec!["question".into()],
+        },
+    ]
+}
+
+/// LSP 도구 스펙 — 원본 `lspTools`(7종).
+pub fn lsp_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "lsp_query".into(),
+            description: "LSP query dispatcher (action: diagnostics|definition|references|rename|prepareRename|symbols).".into(),
+            permission: "read".into(),
+            aliases: vec!["lspQuery".into()],
+            required: vec!["action".into(), "path".into()],
+        },
+        ToolSpec {
+            name: "lsp_diagnostics".into(),
+            description: "Get LSP diagnostics for a file.".into(),
+            permission: "read".into(),
+            aliases: vec!["lspDiagnostics".into()],
+            required: vec!["path".into()],
+        },
+        ToolSpec {
+            name: "lsp_goto_definition".into(),
+            description: "Go to definition at a position (1-based line/column).".into(),
+            permission: "read".into(),
+            aliases: vec!["lspGotoDefinition".into()],
+            required: vec!["path".into(), "line".into(), "column".into()],
+        },
+        ToolSpec {
+            name: "lsp_find_references".into(),
+            description: "Find references at a position (1-based line/column).".into(),
+            permission: "read".into(),
+            aliases: vec!["lspFindReferences".into()],
+            required: vec!["path".into(), "line".into(), "column".into()],
+        },
+        ToolSpec {
+            name: "lsp_prepare_rename".into(),
+            description: "Check if a position can be renamed.".into(),
+            permission: "read".into(),
+            aliases: vec!["lspPrepareRename".into()],
+            required: vec!["path".into(), "line".into(), "column".into()],
+        },
+        ToolSpec {
+            name: "lsp_rename".into(),
+            description: "Rename a symbol at a position and apply the edit to files.".into(),
+            permission: "write".into(),
+            aliases: vec!["lspRename".into()],
+            required: vec!["path".into(), "line".into(), "column".into(), "newName".into()],
+        },
+        ToolSpec {
+            name: "lsp_symbols".into(),
+            description: "List document symbols for a file.".into(),
+            permission: "read".into(),
+            aliases: vec!["lspSymbols".into()],
+            required: vec!["path".into()],
+        },
+    ]
+}
+
+/// ast-grep 도구 스펙 — 원본 `astGrepTools`(3종).
+pub fn ast_grep_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "ast_grep_search".into(),
+            description: "Search code using structural pattern matching (ast-grep). Finds code matching a syntactic pattern, ignoring formatting differences.".into(),
+            permission: "read".into(),
+            aliases: vec!["astGrepSearch".into()],
+            required: vec!["pattern".into()],
+        },
+        ToolSpec {
+            name: "ast_grep_preview".into(),
+            description: "Preview ast-grep rewrite matches without modifying files (dry-run, read-only).".into(),
+            permission: "read".into(),
+            aliases: vec!["astGrepPreview".into()],
+            required: vec!["pattern".into(), "rewrite".into()],
+        },
+        ToolSpec {
+            name: "ast_grep_replace".into(),
+            description: "Replace code using structural pattern matching (ast-grep). Applies a rewrite pattern to all matches. Use ast_grep_preview for a read-only dry-run.".into(),
+            permission: "write".into(),
+            aliases: vec!["astGrepReplace".into()],
+            required: vec!["pattern".into(), "rewrite".into()],
+        },
+    ]
+}
+
+/// 웹 검색 도구 스펙 — 원본 `DuckDuckGoClient`(1종).
+pub fn web_search_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "web_search".into(),
+        description: "Search the configured web search provider.".into(),
+        permission: "read".into(),
+        aliases: vec!["webSearch".into()],
+        required: vec!["query".into()],
+    }]
+}
+
+/// 통합 상태 도구 스펙 — 원본 `EXTRA_TOOL_SPECS` 의 5종 (카운트 테스트가 46→51).
+/// permission 은 원본 값 (calendar_*/telegram_status=network, otel_status/oauth_status=read).
+pub fn integration_status_specs() -> Vec<ToolSpec> {
+    let spec = |name: &str, description: &str, permission: &str| ToolSpec {
+        name: name.into(),
+        description: description.into(),
+        permission: permission.into(),
+        aliases: vec![],
+        required: vec![],
+    };
+    vec![
+        spec("calendar_status", "Report Google Calendar integration state before calendar network access.", "network"),
+        spec(
+            "calendar_list_events",
+            "List upcoming Google Calendar events when calendar integration is configured.",
+            "network",
+        ),
+        spec("telegram_status", "Report Telegram bot integration state without exposing the bot token.", "network"),
+        spec(
+            "otel_status",
+            "Report OpenTelemetry status without emitting prompts, file content, messages, or secrets.",
+            "read",
+        ),
+        spec("oauth_status", "Report OAuth credential status without exposing token values.", "read"),
+    ]
+}
+
+/// 작업 위임 도구 스펙 — 원본 `delegateTaskTool`(1종).
+pub fn delegate_task_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "delegate_task".into(),
+        description: "Delegate a task to a specialized agent. Runs a single sub-agent (no tools) and returns its final text.".into(),
+        permission: "write-light".into(),
+        aliases: vec!["delegateTask".into()],
+        required: vec!["title".into(), "prompt".into()],
+    }]
+}
+
+/// 컨텍스트 저장소 도구 스펙 — 원본 `contextStore`(3종).
+pub fn context_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "context_search".into(),
+            description: "Search stored tool outputs, files you read, and earlier conversation in this workspace.".into(),
+            permission: "read".into(),
+            aliases: vec!["contextSearch".into()],
+            required: vec!["queries".into()],
+        },
+        ToolSpec {
+            name: "context_restore".into(),
+            description: "Restore the exact stored original (tool output, file excerpt, earlier message) by id.".into(),
+            permission: "read".into(),
+            aliases: vec!["contextRestore".into()],
+            required: vec!["artifactId".into()],
+        },
+        ToolSpec {
+            name: "context_status".into(),
+            description: "Show the context store status for this workspace: availability, stored count.".into(),
+            permission: "read".into(),
+            aliases: vec!["contextStatus".into()],
+            required: vec![],
+        },
+    ]
+}
+
+/// 워커 작업 도구 스펙 — 원본 `WorkerTaskStore`(3종).
+pub fn worker_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "worker_task".into(),
+            description: "Create a teammate worker task (title+prompt) or list existing tasks (no title).".into(),
+            permission: "write-light".into(),
+            aliases: vec!["workerTask".into()],
+            required: vec![],
+        },
+        ToolSpec {
+            name: "worker_task_output".into(),
+            description: "Append output to a worker task (transitions pending→running).".into(),
+            permission: "write-light".into(),
+            aliases: vec!["workerTaskOutput".into()],
+            required: vec!["id".into(), "text".into()],
+        },
+        ToolSpec {
+            name: "worker_task_stop".into(),
+            description: "Stop a worker task (sets status=stopped).".into(),
+            permission: "write-light".into(),
+            aliases: vec!["workerTaskStop".into()],
+            required: vec!["id".into()],
+        },
+        ToolSpec {
+            name: "background_output".into(),
+            description: "Get the current status and output of a background worker task by its task ID.".into(),
+            permission: "read".into(),
+            aliases: vec!["backgroundOutput".into()],
+            required: vec!["id".into()],
+        },
+        ToolSpec {
+            name: "background_cancel".into(),
+            description: "Cancel a running background worker task.".into(),
+            permission: "write-light".into(),
+            aliases: vec!["backgroundCancel".into()],
+            required: vec!["id".into()],
+        },
+    ]
+}
+
+/// 실행 이력 도구 스펙 — 원본 `RunHistoryService`(1종).
+pub fn run_log_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "run_log_lookup".into(),
+            description: "Look up a past run: request, timeline, stop reason, final response. Pass runId or 'last'.".into(),
+            permission: "read".into(),
+            aliases: vec!["runLogLookup".into()],
+            required: vec![],
+        },
+        // G-04 (p5) — 원본 EXTRA_TOOL_SPECS 의 skill_mcp_* 3종.
+        ToolSpec {
+            name: "skill_mcp_list".into(),
+            description: "List all skill-embedded MCP server configs and their current status (stopped/running). Does not start any servers.".into(),
+            permission: "read".into(),
+            aliases: vec!["skillMcpList".into()],
+            required: vec![],
+        },
+        ToolSpec {
+            name: "skill_mcp_start".into(),
+            description: "Start a skill-embedded MCP server. Requires explicit permission approval.".into(),
+            permission: "write".into(),
+            aliases: vec!["skillMcpStart".into()],
+            required: vec!["skillName".into()],
+        },
+        ToolSpec {
+            name: "skill_mcp_stop".into(),
+            description: "Stop a running skill-embedded MCP server.".into(),
+            permission: "write-light".into(),
+            aliases: vec!["skillMcpStop".into()],
+            required: vec!["skillName".into()],
+        },
+        // G-03 — 원본 EXTRA_TOOL_SPECS 의 apply_agent_merge (write-light).
+        ToolSpec {
+            name: "apply_agent_merge".into(),
+            description: "Main-agent mode: integrate completed sub-agent work into the working tree. Safety-gated: only merges when the working tree is clean and the merge is conflict-free; otherwise it reports the branches for manual merge and changes nothing. Use { all: true } to merge every completed task.".into(),
+            permission: "write-light".into(),
+            aliases: vec!["applyAgentMerge".into()],
+            required: vec![],
+        },
+    ]
+}
+
+/// Second Brain 도구 스펙 — 원본 `OkfVaultStore`(3종).
+pub fn brain_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "brain_write".into(),
+            description: "Save a concept note (title+tags+body) into the Second Brain vault.".into(),
+            permission: "write-light".into(),
+            aliases: vec!["brainWrite".into()],
+            required: vec!["title".into()],
+        },
+        ToolSpec {
+            name: "brain_query".into(),
+            description: "Search the Second Brain vault for concepts matching a query.".into(),
+            permission: "read".into(),
+            aliases: vec!["brainQuery".into()],
+            required: vec!["query".into()],
+        },
+        ToolSpec {
+            name: "brain_read".into(),
+            description: "List recent notes, or read one by id.".into(),
+            permission: "read".into(),
+            aliases: vec!["brainRead".into()],
+            required: vec![],
+        },
+    ]
+}
+
+/// 오피스 문서 도구 스펙 — 원본 `officeTools`(7종).
+pub fn office_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "excel_describe".into(),
+            description: "List the sheets in a workspace .xlsx file with their row and column extents.".into(),
+            permission: "read".into(),
+            aliases: vec!["excelDescribe".into()],
+            required: vec!["path".into()],
+        },
+        ToolSpec {
+            name: "excel_read".into(),
+            description: "Read cell values from one sheet of a workspace .xlsx file (A1 range).".into(),
+            permission: "read".into(),
+            aliases: vec!["excelRead".into()],
+            required: vec!["path".into(), "sheet".into()],
+        },
+        ToolSpec {
+            name: "excel_create".into(),
+            description: "Create a NEW .xlsx workbook in the workspace (refuses to overwrite).".into(),
+            permission: "write".into(),
+            aliases: vec!["excelCreate".into()],
+            required: vec!["path".into(), "sheets".into()],
+        },
+        ToolSpec {
+            name: "excel_edit_cells".into(),
+            description: "Change specific cells in an EXISTING workspace .xlsx file, preserving every other part.".into(),
+            permission: "write".into(),
+            aliases: vec!["excelEditCells".into()],
+            required: vec!["path".into(), "sheet".into(), "edits".into()],
+        },
+        ToolSpec {
+            name: "ppt_create".into(),
+            description: "Create a NEW .pptx presentation in the workspace (refuses to overwrite).".into(),
+            permission: "write".into(),
+            aliases: vec!["pptCreate".into()],
+            required: vec!["path".into(), "slides".into()],
+        },
+        ToolSpec {
+            name: "ppt_describe".into(),
+            description: "List the slides in a workspace .pptx file with their leading text.".into(),
+            permission: "read".into(),
+            aliases: vec!["pptDescribe".into()],
+            required: vec!["path".into()],
+        },
+        ToolSpec {
+            name: "ppt_read_text".into(),
+            description: "Read the text of a workspace .pptx file: every text run per slide, plus speaker notes.".into(),
+            permission: "read".into(),
+            aliases: vec!["pptReadText".into()],
+            required: vec!["path".into()],
+        },
+    ]
+}
+
+/// Cowork 문서·이미지 도구 스펙 — 원본 `src/cowork/` (document·image, 6종).
+pub fn cowork_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "docx_create".into(),
+            description: "Create a NEW .docx document in the workspace from a list of paragraphs.".into(),
+            permission: "write".into(),
+            aliases: vec!["docxCreate".into()],
+            required: vec!["path".into(), "paragraphs".into()],
+        },
+        ToolSpec {
+            name: "docx_read".into(),
+            description: "Read the paragraph text of a workspace .docx file.".into(),
+            permission: "read".into(),
+            aliases: vec!["docxRead".into()],
+            required: vec!["path".into()],
+        },
+        ToolSpec {
+            name: "pdf_create".into(),
+            description: "Create a NEW single-page .pdf in the workspace from a list of text lines.".into(),
+            permission: "write".into(),
+            aliases: vec!["pdfCreate".into()],
+            required: vec!["path".into(), "lines".into()],
+        },
+        ToolSpec {
+            name: "pdf_read".into(),
+            description: "Read the text lines of a workspace .pdf file.".into(),
+            permission: "read".into(),
+            aliases: vec!["pdfRead".into()],
+            required: vec!["path".into()],
+        },
+        ToolSpec {
+            name: "image_create".into(),
+            description: "Create a NEW .png image in the workspace (solid RGB color, given width/height).".into(),
+            permission: "write".into(),
+            aliases: vec!["imageCreate".into()],
+            required: vec!["path".into(), "width".into(), "height".into()],
+        },
+        ToolSpec {
+            name: "image_read".into(),
+            description: "Read the metadata (width/height/bitDepth/colorType) of a workspace .png file.".into(),
+            permission: "read".into(),
+            aliases: vec!["imageRead".into()],
+            required: vec!["path".into()],
+        },
+    ]
+}
+
+/// 스펙 → provider 도구 정의(JSON 스키마).
+fn spec_to_definition(spec: &ToolSpec) -> Value {
+    let mut props = serde_json::Map::new();
+    for k in &spec.required {
+        props.insert(k.clone(), json!({ "type": "string" }));
+    }
+    // 도구별 추가 파라미터.
+    match spec.name.as_str() {
+        "read_file" => {
+            props.insert("offset".into(), json!({ "type": "number" }));
+            props.insert("limit".into(), json!({ "type": "number" }));
+        }
+        "edit_file" => {
+            props.insert("search".into(), json!({ "type": "string" }));
+            props.insert("replace".into(), json!({ "type": "string" }));
+            props.insert("replaceAll".into(), json!({ "type": "boolean" }));
+            props.insert(
+                "edits".into(),
+                json!({ "type": "array", "items": { "type": "object" } }),
+            );
+        }
+        "bash" => {
+            props.insert("timeout".into(), json!({ "type": "number" }));
+        }
+        "todo_write" => {
+            props.insert("items".into(), json!({ "type": "array" }));
+        }
+        "ask_user_question" => {
+            props.insert("choices".into(), json!({ "type": "array", "items": { "type": "string" } }));
+            props.insert("defaultAnswer".into(), json!({ "type": "string" }));
+        }
+        "lsp_query" => {
+            props.insert("path".into(), json!({ "type": "string" }));
+            props.insert("line".into(), json!({ "type": "number" }));
+            props.insert("column".into(), json!({ "type": "number" }));
+            props.insert("newName".into(), json!({ "type": "string" }));
+        }
+        "lsp_diagnostics" | "lsp_symbols" => {
+            props.insert("path".into(), json!({ "type": "string" }));
+        }
+        "lsp_goto_definition" | "lsp_find_references" | "lsp_prepare_rename" => {
+            props.insert("path".into(), json!({ "type": "string" }));
+            props.insert("line".into(), json!({ "type": "number" }));
+            props.insert("column".into(), json!({ "type": "number" }));
+        }
+        "lsp_rename" => {
+            props.insert("path".into(), json!({ "type": "string" }));
+            props.insert("line".into(), json!({ "type": "number" }));
+            props.insert("column".into(), json!({ "type": "number" }));
+            props.insert("newName".into(), json!({ "type": "string" }));
+        }
+        "ast_grep_search" => {
+            props.insert("lang".into(), json!({ "type": "string" }));
+            props.insert("paths".into(), json!({ "type": "array", "items": { "type": "string" } }));
+        }
+        "ast_grep_preview" | "ast_grep_replace" => {
+            props.insert("rewrite".into(), json!({ "type": "string" }));
+            props.insert("lang".into(), json!({ "type": "string" }));
+            props.insert("paths".into(), json!({ "type": "array", "items": { "type": "string" } }));
+        }
+        "web_search" => {
+            props.insert("limit".into(), json!({ "type": "number" }));
+        }
+        "delegate_task" => {
+            props.insert("category".into(), json!({ "type": "string" }));
+            props.insert("agent_id".into(), json!({ "type": "string" }));
+            props.insert("background".into(), json!({ "type": "boolean" }));
+            props.insert("write_scope".into(), json!({ "type": "array", "items": { "type": "string" } }));
+            props.insert("depends_on".into(), json!({ "type": "array", "items": { "type": "string" } }));
+            props.insert("acceptance".into(), json!({ "type": "array", "items": { "type": "string" } }));
+            props.insert("verify_command".into(), json!({ "type": "string" }));
+        }
+        "excel_read" => {
+            props.insert("range".into(), json!({ "type": "string" }));
+        }
+        "excel_create" | "excel_edit_cells" | "ppt_create" => {
+            let key = match spec.name.as_str() {
+                "excel_create" => "sheets",
+                "excel_edit_cells" => "edits",
+                _ => "slides",
+            };
+            props.insert(key.into(), json!({ "type": "array" }));
+        }
+        "ppt_read_text" => {
+            props.insert("slide".into(), json!({ "type": "number" }));
+        }
+        "context_search" => {
+            props.insert("queries".into(), json!({ "type": "array", "items": { "type": "string" } }));
+            props.insert("topK".into(), json!({ "type": "number" }));
+        }
+        "context_restore" => {
+            props.insert("lineStart".into(), json!({ "type": "number" }));
+            props.insert("lineEnd".into(), json!({ "type": "number" }));
+        }
+        _ => {}
+    }
+    json!({
+        "type": "function",
+        "function": {
+            "name": spec.name,
+            "description": spec.description,
+            "parameters": {
+                "type": "object",
+                "properties": props,
+                "required": spec.required,
+            }
+        }
+    })
+}
+
+fn sandbox_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "sandbox_probe".into(),
+            description: "Inspect runtime sandbox capabilities.".into(),
+            permission: "read".into(),
+            required: vec![],
+            aliases: vec![],
+        },
+    ]
+}
+
+fn skill_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "skill_lookup".into(),
+            description: "Search loaded SKILL.md files by name, trigger phrase, or body content.".into(),
+            permission: "read".into(),
+            required: vec![],
+            aliases: vec![],
+        },
+        // 원본 `RegistryTools.ts` 의 `skill` — 동봉 gstack 스킬 목록/본문 (GstackLoader).
+        ToolSpec {
+            name: "skill".into(),
+            description: "List or read bundled gstack workflow skill prompts.".into(),
+            permission: "read".into(),
+            required: vec![],
+            aliases: vec![],
+        },
+    ]
+}
+
+/// 도구 정의(모델에게 주는 스키마) — 기본 10종 + LSP 7종 + ast-grep 3종 + web_search 1종 + 통합 상태 5종 + delegate_task 1종 + office 7종 + context 3종 + worker 3종 + brain 3종 + sandbox 1종 + skill 2종.
+pub fn tool_definitions() -> Vec<Value> {
+    let all: Vec<ToolSpec> = base_specs()
+        .into_iter()
+        .chain(lsp_specs())
+        .chain(ast_grep_specs())
+        .chain(web_search_specs())
+        .chain(integration_status_specs())
+        .chain(delegate_task_specs())
+        .chain(office_specs())
+        .chain(cowork_specs())
+        .chain(context_specs())
+        .chain(worker_specs())
+        .chain(brain_specs())
+        .chain(run_log_specs())
+        .chain(sandbox_specs())
+        .chain(skill_specs())
+        .collect();
+    all.iter().map(spec_to_definition).collect()
+}
+
+/// 도구 가시성 정책 — 원본 `ToolVisibilityPolicy` 핵심.
+/// 모드(권한)에 따라 모델을 위해 노출할 도구를 걸러낸다.
+/// - `readOnly` — 읽기 도구만.
+/// - 그 외 — 전부(쓰기·인터랙티브 포함).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisibilityMode {
+    ReadOnly,
+    Full,
+}
+
+/// `mode` 에 맞는 도구 정의만 반환 — 원본 `ToolVisibilityPolicy`.
+pub fn visible_definitions(mode: VisibilityMode) -> Vec<Value> {
+    match mode {
+        VisibilityMode::Full => tool_definitions(),
+        VisibilityMode::ReadOnly => {
+            let reg = base_registry();
+            tool_definitions()
+                .into_iter()
+                .filter(|d| {
+                    let name = d["function"]["name"].as_str().unwrap_or("");
+                    reg.get(name).map(|s| s.permission == "read").unwrap_or(false)
+                })
+                .collect()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 이름 정규화
+
+/// camelCase/kebab-case/공백 → snake_case.
+pub fn to_snake_case(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_ascii_uppercase() {
+            let prev = if i > 0 { chars.get(i - 1).copied() } else { None };
+            if matches!(prev, Some(p) if p.is_ascii_alphanumeric() && p != '_' && p != '-' && p != ' ')
+            {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else if c == '-' || c == ' ' {
+            out.push('_');
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim_start_matches('_').to_string()
+}
+
+/// alias → canonical.
+const ALIASES: [(&str, &str); 12] = [
+    ("readFile", "read_file"),
+    ("writeFile", "write_file"),
+    ("edit", "edit_file"),
+    ("shell", "bash"),
+    ("todoWrite", "todo_write"),
+    ("askUserQuestion", "ask_user_question"),
+    ("readfile", "read_file"),
+    ("writefile", "write_file"),
+    ("editfile", "edit_file"),
+    ("patchfile", "patch_file"),
+    ("todowrite", "todo_write"),
+    ("askuserquestion", "ask_user_question"),
+];
+
+/// 도구 이름 정규화 — alias · snake_case.
+pub fn normalize_tool_name(name: &str) -> String {
+    if let Some((_, canonical)) = ALIASES.iter().find(|(a, _)| *a == name) {
+        return canonical.to_string();
+    }
+    let snake = to_snake_case(name);
+    if let Some((_, canonical)) = ALIASES.iter().find(|(a, _)| *a == snake) {
+        return canonical.to_string();
+    }
+    snake
+}
+
+/// 입력의 최상위 키를 snake_case 로.
+pub fn normalize_tool_input(input: &Value) -> Value {
+    match input {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(to_snake_case(k), v.clone());
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+// ---------------------------------------------------------------- 레지스트리
+
+/// 도구 레지스트리 — 이름/alias 충돌 거부, 등록/조회(원본 `ToolRegistry`).
+pub struct ToolRegistry {
+    tools: HashMap<String, ToolSpec>,
+    aliases: HashMap<String, String>,
+}
+
+impl ToolRegistry {
+    pub fn new() -> Self {
+        ToolRegistry {
+            tools: HashMap::new(),
+            aliases: HashMap::new(),
+        }
+    }
+
+    /// 스펙 등록 — canonical 이름 또는 alias 충돌이면 에러.
+    pub fn register(&mut self, spec: ToolSpec) -> Result<(), String> {
+        let canonical = normalize_tool_name(&spec.name);
+        if self.tools.contains_key(&canonical) {
+            return Err(format!("Tool already registered: {canonical}"));
+        }
+        for a in &spec.aliases {
+            let na = normalize_tool_name(a);
+            if self.tools.contains_key(&na) {
+                return Err(format!("Tool alias conflicts with an existing tool: {a}"));
+            }
+            if let Some(existing) = self.aliases.get(&na) {
+                if *existing != canonical {
+                    return Err(format!("Tool alias conflicts with an existing tool: {a}"));
+                }
+            }
+        }
+        for a in &spec.aliases {
+            let na = normalize_tool_name(a);
+            if na != canonical {
+                self.aliases.insert(na, canonical.clone());
+            }
+        }
+        self.tools.insert(canonical, spec);
+        Ok(())
+    }
+
+    /// 이름(또는 alias)으로 스펙 조회.
+    pub fn get(&self, name: &str) -> Option<&ToolSpec> {
+        let canonical = normalize_tool_name(name);
+        let canonical = self.aliases.get(&canonical).unwrap_or(&canonical);
+        self.tools.get(canonical)
+    }
+
+    /// 등록된 스펙 목록.
+    pub fn specs(&self) -> Vec<&ToolSpec> {
+        self.tools.values().collect()
+    }
+
+    /// canonical 이름(정렬).
+    pub fn names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.tools.keys().cloned().collect();
+        v.sort();
+        v
+    }
+}
+
+/// 기본 도구로 채운 레지스트리(기본 10종 + LSP 7종 + ast-grep 3종 + web_search 1종 + delegate_task 1종 + office 7종 + context 3종).
+pub fn base_registry() -> ToolRegistry {
+    let mut r = ToolRegistry::new();
+    for spec in base_specs()
+        .into_iter()
+        .chain(lsp_specs())
+        .chain(ast_grep_specs())
+        .chain(web_search_specs())
+        .chain(integration_status_specs())
+        .chain(delegate_task_specs())
+        .chain(office_specs())
+        .chain(cowork_specs())
+        .chain(context_specs())
+        .chain(worker_specs())
+        .chain(brain_specs())
+        .chain(run_log_specs())
+    {
+        // 기본 스펙은 충돌 없음 — 실패하면 버그.
+        r.register(spec).expect("base spec conflict");
+    }
+    r
+}
+
+// ---------------------------------------------------------------- 쓰기 신선도
+
+/// 쓰기 신선도 판정.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshnessVerdict {
+    /// 새 파일이거나 지문 일치 — 통과.
+    Ok,
+    /// 이 대화에서 읽은 적 없음 — 차단.
+    NotRead,
+    /// 읽은 뒤 디스크가 바뀌었음 — 차단.
+    Changed,
+}
+
+/// 쓰기 신선도 기억 — scope → (경로 → 지문)(원본 `WriteFreshnessMemory`).
+#[derive(Default)]
+pub struct WriteFreshnessMemory {
+    scopes: HashMap<String, HashMap<String, String>>,
+}
+
+impl WriteFreshnessMemory {
+    pub fn new() -> Self {
+        WriteFreshnessMemory::default()
+    }
+
+    /// `path` 의 지문을 `scope` 에 기록한다.
+    pub fn record_seen(&mut self, scope: &str, path: &str, fingerprint: &str) {
+        self.scopes
+            .entry(scope.to_string())
+            .or_default()
+            .insert(path.to_lowercase(), fingerprint.to_string());
+    }
+
+    /// `path` 쓰기를 판정한다. `current` 이 `None` 이면 파일 없음(새 파일 → 통과).
+    pub fn check_write(&self, scope: &str, path: &str, current: Option<&str>) -> FreshnessVerdict {
+        let key = path.to_lowercase();
+        match current {
+            None => FreshnessVerdict::Ok,
+            Some(fp) => match self.scopes.get(scope).and_then(|m| m.get(&key)) {
+                None => FreshnessVerdict::NotRead,
+                Some(seen) if seen == fp => FreshnessVerdict::Ok,
+                Some(_) => FreshnessVerdict::Changed,
+            },
+        }
+    }
+
+    /// `scope` 의 기억 전부 잊는다.
+    pub fn forget(&mut self, scope: &str) {
+        self.scopes.remove(scope);
+    }
+}
+
+/// 파일 내용 지문 — `sha256:<hex>` (1MiB 초과면 `stat:<size>`).
+pub fn file_fingerprint(cwd: &Path, path: &str) -> Option<String> {
+    let p = resolve(cwd, path);
+    let data = std::fs::read(&p).ok()?;
+    if data.len() > 1_048_576 {
+        return Some(format!("stat:{}", data.len()));
+    }
+    let mut h = Sha256::new();
+    h.update(&data);
+    Some(format!("sha256:{:x}", h.finalize()))
+}
+
+// ---------------------------------------------------------------- 실행기
+
+/// 도구 실행기 — 정규화 → 검증 → 신선도 → 실행 → 지문 기록(원본 `ToolExecutor` 핵심).
+pub struct ToolExecutor {
+    registry: ToolRegistry,
+    freshness: WriteFreshnessMemory,
+    scope: String,
+    /// `delegate_task` 용 설정 — 없으면 sub-agent 은 실행되지 않는다.
+    settings: Option<crate::config::Settings>,
+    /// 플러그인 도구 → 매니페스트 (샌드박스가 어댑터를 보려면 매니페스트가 필요).
+    plugin_tools: HashMap<String, crate::plugin::PluginManifest>,
+}
+
+impl ToolExecutor {
+    pub fn new(scope: impl Into<String>) -> Self {
+        ToolExecutor {
+            registry: base_registry(),
+            freshness: WriteFreshnessMemory::new(),
+            scope: scope.into(),
+            settings: None,
+            plugin_tools: HashMap::new(),
+        }
+    }
+
+    /// 이 실행기가 소유한 레지스트리 — 원본은 권한 판정에 **실행기의 레지스트리 조회 결과**를 쓴다
+    /// (`ToolExecutor.ts:604` → `permissions.evaluate(tool.spec, …)`). 동적으로 등록된
+    /// 플러그인·MCP 도구의 권한을 보려면 이 쪽이어야 한다 (`base_registry()` 는 기본 스펙만 안다).
+    pub fn registry(&self) -> &ToolRegistry {
+        &self.registry
+    }
+
+    /// `delegate_task` 가 실제 sub-agent 을 돌리도록 설정을 준다.
+    pub fn with_settings(mut self, settings: crate::config::Settings) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    /// MCP 브리지 도구를 레지스트리에 등록한다.
+    pub fn register_mcp(&mut self, server: &str, tools: &[Value]) -> usize {
+        crate::mcp::register_bridge_tools(&mut self.registry, server, tools)
+    }
+
+    /// 플러그인 도구 등록 — 원본 `createRuntimeEnvironment`:
+    /// `PluginLoader().load(settings.integrations.plugins.paths)` → `createPluginTools` → registerTool.
+    /// 설정 경로 목록을 순회하며 manifest 를 찾고, 도구 스펙을 레지스트리에 올리고,
+    /// 실행은 플러그인 매니페스트를 통해 샌드박스로 라우팅한다.
+    pub fn register_plugin_tools(&mut self, workspace_root: &Path) -> usize {
+        let plugins = self
+            .settings
+            .as_ref()
+            .map(|s| &s.raw)
+            .unwrap_or(&serde_json::Value::Null);
+        let plugins = plugins
+            .pointer("/integrations/plugins")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        // 원본 기본값: enabled=false · paths=[]. 꺼져 있으면 아무것도 등록하지 않는다.
+        if !plugins.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return 0;
+        }
+        let paths: Vec<std::path::PathBuf> = plugins
+            .get("paths")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| p.as_str())
+                    .map(|p| crate::tools::resolve(workspace_root, p))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let result = crate::plugin::PluginLoader::new().load(&paths);
+        let tools = crate::plugin::create_plugin_tools(&result);
+        let mut registered = 0;
+        for tool in tools {
+            let spec = ToolSpec {
+                name: tool.spec.name.clone(),
+                description: tool.spec.description.clone(),
+                permission: tool.spec.permission.clone(),
+                aliases: vec![],
+                required: vec![],
+            };
+            if self.registry.register(spec).is_err() {
+                continue; // 레지스트리 충돌 — 원본 registerTool 과 같은 거부.
+            }
+            // 매니페스트를 실행 라우팅에 필요하니 보관 (도구명 → 매니페스트).
+            self.plugin_tools
+                .insert(tool.spec.name.clone(), tool.manifest.clone());
+            registered += 1;
+        }
+        registered
+    }
+
+    /// 도구를 실행한다.
+    pub fn execute(
+        &mut self,
+        name: &str,
+        input: &Value,
+        cwd: &Path,
+        permission: PermissionMode,
+    ) -> ToolOutcome {
+        let name = normalize_tool_name(name);
+        let input = normalize_tool_input(input);
+        // 스키마 검증.
+        if let Some(err) = validate_input(&name, &input) {
+            return ToolOutcome::err(err, json!({}));
+        }
+        // 플러그인 도구 — 레지스트리에 오른 플러그인 도구는 샌드박스로 라우팅
+        // (원본 createPluginTools 의 execute). static 디스패치는 매니페스트를 모른다.
+        if let Some(manifest) = self.plugin_tools.get(&name).cloned() {
+            let (ok, result) = crate::plugin::execute_plugin_tool(&manifest, &name, &input);
+            let message = result
+                .get("message")
+                .and_then(|v| v.as_str())
+                .or_else(|| result.get("error").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            return if ok {
+                ToolOutcome::ok(message, result)
+            } else {
+                ToolOutcome::err(message, result)
+            };
+        }
+        // 쓰기 신선도 가드 — write_file.
+        if name == "write_file" {
+            let path = input["path"].as_str().unwrap_or("");
+            let fp = file_fingerprint(cwd, path);
+            match self.freshness.check_write(&self.scope, path, fp.as_deref()) {
+                FreshnessVerdict::Ok => {}
+                FreshnessVerdict::NotRead => {
+                    return ToolOutcome::denied(format!(
+                        "write_file would overwrite {path}, which has not been read in this conversation — read it first"
+                    ));
+                }
+                FreshnessVerdict::Changed => {
+                    return ToolOutcome::denied(format!(
+                        "write_file would overwrite {path}, which changed on disk since you last read it — read it again"
+                    ));
+                }
+            }
+        }
+        let outcome = execute(
+            &name,
+            &input,
+            cwd,
+            permission,
+            self.settings.as_ref(),
+        );
+        // 성공 후 지문 기록 — 쓰기/읽기 도구.
+        if outcome.ok {
+            match name.as_str() {
+                "read_file" | "write_file" | "edit_file" | "patch_file" => {
+                    let path = input["path"].as_str().unwrap_or("");
+                    if !path.is_empty() {
+                        if let Some(fp) = file_fingerprint(cwd, path) {
+                            self.freshness.record_seen(&self.scope, path, &fp);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        outcome
+    }
+}
+
+/// 스키마 검증 — 필수 파라미터 존재.
+fn validate_input(name: &str, input: &Value) -> Option<String> {
+    let required: &[&str] = match name {
+        "read_file" => &["path"],
+        "write_file" => &["path", "content"],
+        "edit_file" => &["path"],
+        "patch_file" => &["patch"],
+        "glob" => &["pattern"],
+        "grep" => &["pattern"],
+        "bash" => &["command"],
+        "list_dir" => &[],
+        "todo_write" => &["items"],
+        "ask_user_question" => &["question"],
+        "lsp_query" => &["action", "path"],
+        "lsp_diagnostics" | "lsp_symbols" => &["path"],
+        "lsp_goto_definition" | "lsp_find_references" | "lsp_prepare_rename" => &["path", "line", "column"],
+        "lsp_rename" => &["path", "line", "column", "newName"],
+        "ast_grep_search" => &["pattern"],
+        "ast_grep_preview" | "ast_grep_replace" => &["pattern", "rewrite"],
+        "web_search" => &["query"],
+        "delegate_task" => &["title", "prompt"],
+        "excel_describe" => &["path"],
+        "excel_read" => &["path", "sheet"],
+        "excel_create" => &["path", "sheets"],
+        "excel_edit_cells" => &["path", "sheet", "edits"],
+        "ppt_create" => &["path", "slides"],
+        "ppt_describe" => &["path"],
+        "ppt_read_text" => &["path"],
+        "docx_create" => &["path", "paragraphs"],
+        "docx_read" => &["path"],
+        "pdf_create" => &["path", "lines"],
+        "pdf_read" => &["path"],
+        "image_create" => &["path", "width", "height"],
+        "image_read" => &["path"],
+        "context_search" => &["queries"],
+        "context_restore" => &["artifactId"],
+        "context_status" => &[],
+        "worker_task_output" => &["id", "text"],
+        "worker_task_stop" => &["id"],
+        "background_output" => &["id"],
+        "background_cancel" => &["id"],
+        "brain_write" => &["title"],
+        "brain_query" => &["query"],
+        "run_log_lookup" => &[],
+        _ => return None,
+    };
+    for k in required {
+        if !input.get(k).map(|v| !v.is_null()).unwrap_or(false) {
+            return Some(format!("missing required parameter: {k}"));
+        }
+    }
+    if name == "edit_file" {
+        let has_single = input.get("search").and_then(|v| v.as_str()).is_some()
+            && input.get("replace").and_then(|v| v.as_str()).is_some();
+        let has_batch = input
+            .get("edits")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if !has_single && !has_batch {
+            return Some("edit_file requires search+replace or a non-empty edits array".into());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- 실행
+
+/// 도구 실행 결과.
+pub struct ToolOutcome {
+    pub ok: bool,
+    /// 구조화 결과.
+    pub result: Value,
+    /// 사람이 읽는 문구.
+    pub message: String,
+    /// 정책 거부 사유 — 있으면 `refused` 로 번역된다.
+    pub policy_denied: Option<String>,
+}
+
+impl ToolOutcome {
+    pub fn ok(message: impl Into<String>, result: Value) -> Self {
+        ToolOutcome {
+            ok: true,
+            result,
+            message: message.into(),
+            policy_denied: None,
+        }
+    }
+    pub fn denied(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        ToolOutcome {
+            ok: false,
+            result: json!({}),
+            message: reason.clone(),
+            policy_denied: Some(reason),
+        }
+    }
+    pub fn err(message: impl Into<String>, result: Value) -> Self {
+        ToolOutcome {
+            ok: false,
+            result,
+            message: message.into(),
+            policy_denied: None,
+        }
+    }
+}
+
+/// 원본 런타임이 도구 구현에 주는 settings+secrets 컨텍스트 — p20 의 ToolContext.
+/// secrets 는 vscode_secret_store (파일 저장소, 원본 ApiKeyStore 대응) 를 cwd 에서 연다.
+pub fn integration_tool_context(
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+) -> crate::p20_integrations::ToolContext {
+    crate::p20_integrations::ToolContext {
+        settings: settings.map(|s| s.raw.clone()).unwrap_or(Value::Null),
+        secrets: Some(std::boxed::Box::new({
+            // 박스된 콜백은 'static — cwd 를 owned 로 캡처한다.
+            let cwd = cwd.to_string_lossy().into_owned();
+            move |k: &str| {
+                crate::vscode_secret_store::VscodeSecretStore::new(std::path::Path::new(&cwd), false)
+                    .get(k)
+            }
+        })),
+    }
+}
+
+/// 도구를 실행한다. `cwd` 는 작업공간 루트. `settings` 는 `delegate_task` 용.
+pub fn execute(
+    name: &str,
+    input: &Value,
+    cwd: &Path,
+    permission: PermissionMode,
+    settings: Option<&crate::config::Settings>,
+) -> ToolOutcome {
+    match name {
+        "read_file" => {
+            let path = input["path"].as_str().unwrap_or("");
+            let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
+            let limit = input["limit"].as_u64().map(|l| l as usize);
+            let p = resolve(cwd, path);
+            match std::fs::read(&p).and_then(|d| decode_file_bytes(&d)) {
+                Ok(text) => {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let total = lines.len();
+                    let start = (offset - 1).min(total);
+                    let end = limit
+                        .map(|l| (start + l).min(total))
+                        .unwrap_or(total);
+                    let content: String = lines[start..end].join("\n");
+                    let truncated = end < total;
+                    let next_offset: Value = if truncated { json!(end + 1) } else { Value::Null };
+                    // 원본 `FileFactTracking` — 읽은 파일의 지문을 저장소에 남긴다 (검색이
+                    // 나중에 그 파일을 다시 잰다). 게이트는 원본 `contextStore.enabled` (기본 켜짐).
+                    let fact = settings
+                        .filter(|s| {
+                            s.raw
+                                .get("contextStore")
+                                .and_then(|c| c.get("enabled"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true)
+                        })
+                        .and_then(|_| file_fingerprint(cwd, path))
+                        .map(|fp| (fp, content.clone()));
+                    let outcome = ToolOutcome::ok(
+                        format!("read {} of {} lines", end - start, total),
+                        json!({
+                            "path": path,
+                            "content": content,
+                            "totalLines": total,
+                            "truncated": truncated,
+                            "nextOffset": next_offset,
+                        }),
+                    );
+                    if let Some((fp, body)) = fact {
+                        if let Ok(store) = crate::context_store::ContextStore::open(cwd) {
+                            let _ = store.store_file_fact(path, &fp, &body);
+                        }
+                    }
+                    outcome
+                }
+                Err(e) => ToolOutcome::err(format!("read failed: {e}"), json!({ "path": path })),
+            }
+        }
+        "write_file" => {
+            if permission == PermissionMode::ReadOnly {
+                return ToolOutcome::denied("readOnly mode: writes are disabled");
+            }
+            let path = input["path"].as_str().unwrap_or("");
+            let content = input["content"].as_str().unwrap_or("");
+            let p = resolve(cwd, path);
+            if let Some(parent) = p.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    return ToolOutcome::err(format!("mkdir failed: {e}"), json!({ "path": path }));
+                }
+            }
+            match std::fs::write(&p, content) {
+                Ok(()) => ToolOutcome::ok(
+                    format!("wrote {} bytes", content.len()),
+                    json!({ "path": path }),
+                ),
+                Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": path })),
+            }
+        }
+        "edit_file" => {
+            if permission == PermissionMode::ReadOnly {
+                return ToolOutcome::denied("readOnly mode: writes are disabled");
+            }
+            let path = input["path"].as_str().unwrap_or("");
+            let p = resolve(cwd, path);
+            let original = match std::fs::read_to_string(&p) {
+                Ok(t) => t,
+                Err(e) => return ToolOutcome::err(format!("read failed: {e}"), json!({ "path": path })),
+            };
+            // unified patch 지원 — patch 필드가 있으면 patch_file 로 처리.
+            if let Some(patch) = input["patch"].as_str() {
+                match apply_patch(&original, patch) {
+                    Ok(new_content) => match std::fs::write(&p, &new_content) {
+                        Ok(()) => ToolOutcome::ok("patch applied", json!({ "path": path })),
+                        Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": path })),
+                    },
+                    Err(e) => ToolOutcome::err(e, json!({ "path": path })),
+                }
+            } else {
+                // 배치 vs 단일.
+                let edits: Vec<(String, String, bool)> = if let Some(arr) = input["edits"].as_array() {
+                    arr.iter()
+                        .map(|e| {
+                            (
+                                e["search"].as_str().unwrap_or("").to_string(),
+                                e["replace"].as_str().unwrap_or("").to_string(),
+                                e["replaceAll"].as_bool().unwrap_or(false),
+                            )
+                        })
+                        .collect()
+                } else {
+                    vec![(
+                        input["search"].as_str().unwrap_or("").to_string(),
+                        input["replace"].as_str().unwrap_or("").to_string(),
+                        input["replace_all"]
+                            .as_bool()
+                            .or(input["replaceAll"].as_bool())
+                            .unwrap_or(false),
+                    )]
+                };
+                // 1) 전부 검증 — 하나라도 실패하면 아무것도 안 바꾼다.
+                for (i, (search, _, replace_all)) in edits.iter().enumerate() {
+                    let count = original.matches(search.as_str()).count();
+                    if count == 0 {
+                        return ToolOutcome::err(
+                            format!("edit {}: search text not found", i + 1),
+                            json!({ "path": path }),
+                        );
+                    }
+                    if count > 1 && !replace_all {
+                        return ToolOutcome::err(
+                            format!(
+                                "edit {}: search text matches {count} locations — provide longer context or replaceAll=true",
+                                i + 1
+                            ),
+                            json!({ "path": path }),
+                        );
+                    }
+                }
+                // 2) 순서대로 적용.
+                let mut content = original;
+                for (search, replace, replace_all) in &edits {
+                    content = if *replace_all {
+                        content.replace(search.as_str(), replace.as_str())
+                    } else {
+                        content.replacen(search.as_str(), replace.as_str(), 1)
+                    };
+                }
+                match std::fs::write(&p, &content) {
+                    Ok(()) => ToolOutcome::ok(
+                        format!("applied {} edit(s)", edits.len()),
+                        json!({ "path": path }),
+                    ),
+                    Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": path })),
+                }
+            }
+        }
+        "patch_file" => {
+            if permission == PermissionMode::ReadOnly {
+                return ToolOutcome::denied("readOnly mode: writes are disabled");
+            }
+            let patch = input["patch"].as_str().unwrap_or("");
+            match patch_target(patch) {
+                Some(target) => {
+                    let p = resolve(cwd, &target);
+                    let content = std::fs::read_to_string(&p).unwrap_or_default();
+                    match apply_patch(&content, patch) {
+                        Ok(new_content) => match std::fs::write(&p, &new_content) {
+                            Ok(()) => ToolOutcome::ok("patch applied", json!({ "path": target })),
+                            Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": target })),
+                        },
+                        Err(e) => ToolOutcome::err(e, json!({ "path": target })),
+                    }
+                }
+                None => ToolOutcome::err(
+                    "patch has no target (missing +++ line)",
+                    json!({}),
+                ),
+            }
+        }
+        "glob" => {
+            let pattern = input["pattern"].as_str().unwrap_or("");
+            let offset = input["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = input["limit"].as_u64().map(|l| l as usize).unwrap_or(1000);
+            let mut files: Vec<PathBuf> = Vec::new();
+            walk_files(cwd, &mut files);
+            let mut matched: Vec<String> = files
+                .iter()
+                .filter_map(|f| {
+                    let rel = f.strip_prefix(cwd).ok()?.to_string_lossy().replace('\\', "/");
+                    if glob_match(pattern, &rel) {
+                        Some(rel)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            matched.sort();
+            let total = matched.len();
+            let end = (offset + limit).min(total);
+            let page: Vec<String> = matched[offset..end].to_vec();
+            let next_offset: Value = if end < total { json!(end) } else { Value::Null };
+            ToolOutcome::ok(
+                format!("{} matches", total),
+                json!({
+                    "paths": page,
+                    "total": total,
+                    "truncated": end < total,
+                    "nextOffset": next_offset,
+                }),
+            )
+        }
+        "grep" => {
+            let pattern = input["pattern"].as_str().unwrap_or("");
+            let (matches, scanned, truncated) = grep_workspace(cwd, pattern);
+            ToolOutcome::ok(
+                format!("{} matches in {} files", matches.len(), scanned),
+                json!({ "matches": matches, "scannedFiles": scanned, "truncated": truncated }),
+            )
+        }
+        "bash" => {
+            if permission == PermissionMode::ReadOnly {
+                return ToolOutcome::denied("readOnly mode: bash is disabled");
+            }
+            let command = input["command"].as_str().unwrap_or("");
+            let timeout = clamp_timeout(input["timeout"].as_u64());
+            run_bash(command, cwd, Duration::from_secs(timeout))
+        }
+        "list_dir" => {
+            let path = input["path"].as_str().unwrap_or("");
+            let p = resolve(cwd, path);
+            match std::fs::read_dir(&p) {
+                Ok(entries) => {
+                    let names: Vec<String> = entries
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect();
+                    ToolOutcome::ok(
+                        format!("{} entries", names.len()),
+                        json!({ "path": path, "entries": names }),
+                    )
+                }
+                Err(e) => ToolOutcome::err(format!("list failed: {e}"), json!({ "path": path })),
+            }
+        }
+        "todo_write" => {
+            if permission == PermissionMode::ReadOnly {
+                return ToolOutcome::denied("readOnly mode: writes are disabled");
+            }
+            let items = input["items"].as_array().cloned().unwrap_or_default();
+            let dir = cwd.join(".connect-code");
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return ToolOutcome::err(format!("mkdir failed: {e}"), json!({}));
+            }
+            let raw = serde_json::to_string_pretty(&json!({
+                "items": items,
+                "updatedAt": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs().to_string())
+                    .unwrap_or_default(),
+            }))
+            .unwrap_or_default();
+            match std::fs::write(dir.join("todos.json"), raw) {
+                Ok(()) => ToolOutcome::ok(
+                    format!("{} todo(s) saved", items.len()),
+                    json!({ "count": items.len() }),
+                ),
+                Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({})),
+            }
+        }
+        "ask_user_question" => ToolOutcome::ok(
+            "question prepared",
+            json!({ "question": input["question"].as_str().unwrap_or("") }),
+        ),
+        // LSP 도구 — 원본 `lspTools`(lsp.rs).
+        "lsp_query" => {
+            let r = crate::lsp::lsp_query(input, cwd);
+            ToolOutcome {
+                ok: r.ok,
+                result: r.result,
+                message: r.message,
+                policy_denied: None,
+            }
+        }
+        "lsp_diagnostics" => match crate::lsp::lsp_diagnostics(input, cwd) {
+            Ok(v) => ToolOutcome::ok("diagnostics ok", v),
+            Err(e) => ToolOutcome::err(e, json!({})),
+        },
+        "lsp_goto_definition" => match crate::lsp::lsp_goto_definition(input, cwd) {
+            Ok(v) => ToolOutcome::ok("definition ok", v),
+            Err(e) => ToolOutcome::err(e, json!({})),
+        },
+        "lsp_find_references" => match crate::lsp::lsp_find_references(input, cwd) {
+            Ok(v) => ToolOutcome::ok("references ok", v),
+            Err(e) => ToolOutcome::err(e, json!({})),
+        },
+        "lsp_prepare_rename" => match crate::lsp::lsp_prepare_rename(input, cwd) {
+            Ok(v) => ToolOutcome::ok("prepare rename ok", v),
+            Err(e) => ToolOutcome::err(e, json!({})),
+        },
+        "lsp_rename" => {
+            if permission == PermissionMode::ReadOnly {
+                return ToolOutcome::denied("readOnly mode: writes are disabled");
+            }
+            match crate::lsp::lsp_rename(input, cwd) {
+                Ok(v) => ToolOutcome::ok("rename applied", v),
+                Err(e) => ToolOutcome::err(e, json!({})),
+            }
+        }
+        "lsp_symbols" => match crate::lsp::lsp_symbols(input, cwd) {
+            Ok(v) => ToolOutcome::ok("symbols ok", v),
+            Err(e) => ToolOutcome::err(e, json!({})),
+        },
+        // ast-grep 도구 — 원본 `astGrepTools`(ast_grep.rs).
+        "ast_grep_search" => {
+            let (ok, v) = crate::ast_grep::ast_grep_search(input, cwd);
+            ToolOutcome {
+                ok,
+                result: v,
+                message: if ok { "search ok".into() } else { "ast-grep search failed".into() },
+                policy_denied: None,
+            }
+        }
+        "ast_grep_preview" => {
+            let (ok, v) = crate::ast_grep::ast_grep_preview(input, cwd);
+            ToolOutcome {
+                ok,
+                result: v,
+                message: if ok { "preview ok".into() } else { "ast-grep preview failed".into() },
+                policy_denied: None,
+            }
+        }
+        "ast_grep_replace" => {
+            if permission == PermissionMode::ReadOnly {
+                return ToolOutcome::denied("readOnly mode: writes are disabled");
+            }
+            let (ok, v) = crate::ast_grep::ast_grep_replace(input, cwd);
+            ToolOutcome {
+                ok,
+                result: v,
+                message: if ok { "replace ok".into() } else { "ast-grep replace failed".into() },
+                policy_denied: None,
+            }
+        }
+        // 통합 상태 도구 — 원본 `extraTools` 디스패치 (settings + secrets 조회).
+        // ok 규칙도 원본 그대로: calendar_status/telegram_status/otel_status 는 configured,
+        // oauth_status 는 configured||refresh_required, calendar_list_events 는 호출 성공.
+        "calendar_status" | "calendar_list_events" | "telegram_status" | "otel_status" | "oauth_status" => {
+            let ctx = integration_tool_context(cwd, settings);
+            let v = match name {
+                "calendar_status" => crate::p20_integrations::calendar_status_tool(input, &ctx),
+                "calendar_list_events" => crate::p20_integrations::calendar_list_events_tool(input, &ctx),
+                "telegram_status" => crate::p20_integrations::telegram_status_tool(input, &ctx),
+                "otel_status" => crate::p20_integrations::otel_status_tool(input, &ctx),
+                _ => crate::p20_integrations::oauth_status_tool(input, &ctx),
+            };
+            let state = v["state"].as_str().unwrap_or("");
+            let ok = match name {
+                "calendar_list_events" => state == "configured" && v.get("message").is_none(),
+                "oauth_status" => state == "configured" || state == "refresh_required",
+                _ => state == "configured",
+            };
+            let message = v
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| format!("{name}: {state}"));
+            ToolOutcome {
+                ok,
+                result: v,
+                message,
+                policy_denied: None,
+            }
+        }
+        // 웹 검색 — 원본 `runWebSearch`(provider 분기: duckduckgo/firecrawl). settings+secrets.
+        "web_search" => {
+            if settings.map(|s| !s.raw_bool("integrations.webSearch.enabled", true)).unwrap_or(false) {
+                return ToolOutcome::err(
+                    "web_search is disabled by setting (integrations.webSearch.enabled = false)",
+                    json!({ "disabled": true }),
+                );
+            }
+            let ctx = integration_tool_context(cwd, settings);
+            let (ok, v) = crate::web_search::web_search_sync(input, &ctx.settings, ctx.secrets.as_deref());
+            ToolOutcome {
+                ok,
+                result: v,
+                message: if ok { "web search ok".into() } else { "web search failed".into() },
+                policy_denied: None,
+            }
+        }
+        // 작업 위임 — 원본 `delegateTaskTool` + `SubagentRunner`(multiedit.rs).
+        "delegate_task" => {
+            let title = input["title"].as_str().unwrap_or("").to_string();
+            let prompt = input["prompt"].as_str().unwrap_or("").to_string();
+            let depends_on: Vec<String> = input["depends_on"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let acceptance: Vec<String> = input["acceptance"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let verify_command = input["verify_command"].as_str().unwrap_or("").to_string();
+            // 에이전트 카탈로그 — 원본 `AgentCatalog`. `agent_id` 는 유효성 검증,
+            // `category` 는 그대로(역할 이름). 둘 다 없으면 기본 `executor`.
+            let catalog = crate::agents::AgentCatalog::default_catalog();
+            let agent = match input["agent_id"].as_str() {
+                Some(id) if catalog.is_valid(id) => id.to_string(),
+                Some(id) => id.to_string(), // 없는 id — 그대로(호출부가 판단).
+                None => input["category"]
+                    .as_str()
+                    .unwrap_or("executor")
+                    .to_string(),
+            };
+            let task_id = uuid::Uuid::new_v4().simple().to_string();
+            let objective = crate::multiedit::SubagentRunner::build_objective(
+                &title,
+                &prompt,
+                &depends_on,
+                &acceptance,
+                &verify_command,
+            );
+            match delegate_run(cwd, settings, &agent, &task_id, &objective) {
+                Some(r) => ToolOutcome::ok(
+                    format!("delegated to {agent}"),
+                    serde_json::to_value(&r).unwrap_or(json!({})),
+                ),
+                None => ToolOutcome::err(
+                    "delegate_task requires engine settings (provider) to run a sub-agent",
+                    json!({}),
+                ),
+            }
+        }
+        // 오피스 문서 — 원본 `officeTools`(office.rs).
+        "excel_describe" | "excel_read" | "excel_create" | "excel_edit_cells"
+        | "ppt_create" | "ppt_describe" | "ppt_read_text" => {
+            let path = cwd.join(input["path"].as_str().unwrap_or(""));
+            let r = match name {
+                "excel_describe" => crate::office::excel_describe(&path),
+                "excel_read" => crate::office::excel_read(
+                    &path,
+                    input["sheet"].as_str().unwrap_or(""),
+                    input["range"].as_str().unwrap_or("A1"),
+                ),
+                "excel_create" => crate::office::excel_create(&path, &input["sheets"]),
+                "excel_edit_cells" => crate::office::excel_edit_cells(
+                    &path,
+                    input["sheet"].as_str().unwrap_or(""),
+                    &input["edits"],
+                ),
+                "ppt_create" => crate::office::ppt_create(&path, &input["slides"]),
+                "ppt_describe" => crate::office::ppt_describe(&path),
+                "ppt_read_text" => crate::office::ppt_read_text(
+                    &path,
+                    input["slide"].as_u64().map(|v| v as usize),
+                ),
+                _ => unreachable!("office tool"),
+            };
+            ToolOutcome {
+                ok: r.ok,
+                result: r.value,
+                message: r.message,
+                policy_denied: None,
+            }
+        }
+        // 컨텍스트 저장소 — 원본 `contextStore`(context_store.rs).
+        "worker_task" => {
+            let (ok, result, message) = crate::background::run_tool(name, input, cwd);
+            ToolOutcome { ok, result, message, policy_denied: None }
+        }
+        "worker_task_output" | "worker_task_stop" | "background_output" | "background_cancel" => {
+            let (ok, result, message) = crate::background::run_tool(name, input, cwd);
+            ToolOutcome { ok, result, message, policy_denied: None }
+        }
+        "brain_write" | "brain_query" | "brain_read" => {
+            let (ok, result, message) = crate::brain::run_tool(name, input, cwd, settings);
+            ToolOutcome { ok, result, message, policy_denied: None }
+        }
+        "run_log_lookup" => {
+            let (ok, result, message) = crate::run_history::run_tool(input, cwd);
+            ToolOutcome { ok, result, message, policy_denied: None }
+        }
+        "docx_create" | "docx_read" | "pdf_create" | "pdf_read" | "image_create" | "image_read" | "image_generate" => {
+            // 원본 fetcher 주입점 — 없으면 이 빌드의 기본 SafeFetch 경로로 나간다.
+            let fetcher = std::boxed::Box::new(crate::integrations::DefaultIntegrationFetcher::new(false))
+                as crate::integrations::IntegrationFetcher;
+            let r = crate::cowork::run_tool(name, input, cwd, Some(&fetcher));
+            ToolOutcome {
+                ok: r.ok,
+                result: r.value,
+                message: r.message,
+                policy_denied: None,
+            }
+        }
+        "context_search" | "context_restore" | "context_status" => {
+            let (ok, v) = crate::context_store::run_tool(name, &input, cwd);
+            let message = if ok {
+                "context store ok".into()
+            } else {
+                v["error"].as_str().unwrap_or("context store failed").to_string()
+            };
+            ToolOutcome {
+                ok,
+                result: v,
+                message,
+                policy_denied: None,
+            }
+        }
+        "sandbox_probe" => {
+            ToolOutcome::ok(
+                "sandbox probe ok",
+                json!({
+                    "capabilities": ["fs", "shell", "network", "child_process"],
+                    "restricted": false,
+                    "tempDir": std::env::temp_dir().to_string_lossy().to_string(),
+                }),
+            )
+        }
+        "skill_mcp_list" | "skill_mcp_start" | "skill_mcp_stop" => {
+            // G-04 (p5) — 원본 파이프라인: SkillLoader → SkillRecord.mcp → SkillIndex
+            // → SkillMcpManager → 도구 3종. 매니저는 원본처럼 생명주기 동안 살아있다.
+            // 입력 키는 snake_case 로 정규화되므로 두 형태 다 읽는다.
+            let skill = input["skill_name"]
+                .as_str()
+                .or_else(|| input["skillName"].as_str())
+                .unwrap_or("");
+            // 인덱스를 다시 조립해서 매니저에 반영 (원본: 매니저는 인덱스를 본다).
+            let mut index = crate::p11_runtime::SkillIndex::new();
+            load_skills_directory(&mut index, cwd);
+            index.add_promoted_generated(cwd);
+            let mgr = crate::p15_mcp_skill::shared_manager();
+            let mut mgr = mgr.lock().unwrap_or_else(|e| e.into_inner());
+            // 원본: 매니저는 인덱스를 "본다" — lifecycles 는 생명주기 동안 살아있다.
+            // 호출마다 인덱스를 다시 읽고 없는 것만 등록한다 (기존 running 보존).
+            mgr.sync_from_index(&index);
+            match name {
+                "skill_mcp_list" => {
+                    let entries = mgr.list_all();
+                    ToolOutcome::ok(
+                        format!("skill mcp list ok — {} 서버", entries.len()),
+                        json!({
+                            // 원본 로그 계약: 명령줄·인자·URL 은 남기지 않는다 (transport 만).
+                            "servers": entries.iter().map(|e| json!({
+                                "skillName": e.skill_name,
+                                "mcpName": e.config.name,
+                                "transport": e.config.transport,
+                                "status": e.status,
+                            })).collect::<Vec<_>>(),
+                            "total": entries.len(),
+                        }),
+                    )
+                }
+                "skill_mcp_start" => {
+                    if skill.is_empty() {
+                        return ToolOutcome::err("skillName is required", json!({}));
+                    }
+                    match mgr.start(skill) {
+                        Ok(id) => ToolOutcome::ok(
+                            format!("MCP server for '{skill}' started."),
+                            json!({ "serverId": id }),
+                        ),
+                        // 원본: 도구 결과는 content.reason 원문 (URL 뺀 요약을 traceStep 에 남긴다 —
+                        // Rust 에는 traceStep 배선이 없어 여기선 원문만)."
+                        Err(reason) => ToolOutcome::err(&reason, json!({ "reason": reason })),
+                    }
+                }
+                _ => {
+                    if skill.is_empty() {
+                        return ToolOutcome::err("skillName is required", json!({}));
+                    }
+                    match mgr.stop(skill) {
+                        Ok(()) => ToolOutcome::ok(
+                            format!("MCP server for '{skill}' stopped."),
+                            json!({ "ok": true }),
+                        ),
+                        Err(reason) => ToolOutcome::err(&reason, json!({ "reason": reason })),
+                    }
+                }
+            }
+        }
+        "apply_agent_merge" => {
+            // G-03 — 완료된 agent task 의 브랜치를 의존성 순서(mergeOrder)대로 병합.
+            // 원본 규칙: 게이트(클린 트리 + 충돌 0)가 막으면 병합하지 않고
+            // skipped · blocked:true 로 돌려 같은 거절의 반복을 반복 방지가 멈춘다.
+            let ids: Vec<String> = input["task_ids"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let all = input["all"].as_bool().unwrap_or(false);
+            if ids.is_empty() && !all {
+                return ToolOutcome::err(
+                    "Provide task_ids (array) of completed agent tasks to merge, or all=true.",
+                    json!({}),
+                );
+            }
+            let store = crate::p18_compact::ParallelAgentTaskStore::load(cwd);
+            let branches: Vec<crate::p13_merge::BranchChanges> = store
+                .list()
+                .iter()
+                .filter(|t| t.status == "completed")
+                .filter(|t| all || ids.iter().any(|i| i == &t.id))
+                .map(|t| crate::p13_merge::BranchChanges {
+                    branch: format!("connect-medit/{}", t.id),
+                    task_id: t.id.clone(),
+                    files: t.effective_changed_paths().to_vec(),
+                    depends_on: t.depends_on.clone(),
+                })
+                .collect();
+            if branches.is_empty() {
+                return ToolOutcome::ok(
+                    "No matching completed agent tasks to merge.",
+                    json!({ "merged": [], "failed": [] }),
+                );
+            }
+            // 원본 applyAgentBranchMerges 순서: 계획(mergeOrder) → 저장소 확인 →
+            // git status → 병합. 저장소가 아니면 병합하지 않고 skipped 로 돌려준다.
+            let tree = if crate::p13_merge::is_git_repo() {
+                match crate::p13_merge::execute_git_status() {
+                    Ok(files) => crate::p13_merge::TreeStatus { modified_files: files },
+                    Err(e) => return ToolOutcome::err(e, json!({})),
+                }
+            } else {
+                crate::p13_merge::TreeStatus { modified_files: vec![] }
+            };
+            let r = crate::p13_merge::apply_agent_merge(&tree, &branches, &ids, all);
+            let ok = r["ok"].as_bool().unwrap_or(false);
+            let message = if ok {
+                format!(
+                    "apply_agent_merge: merged {} / failed {}",
+                    r["merged"].as_array().map(|a| a.len()).unwrap_or(0),
+                    r["failed"].as_array().map(|a| a.len()).unwrap_or(0),
+                )
+            } else {
+                format!("apply_agent_merge 거절: {}", r["reason"].as_str().unwrap_or(""))
+            };
+            ToolOutcome { ok, result: r, message, policy_denied: None }
+        }
+        "skill_lookup" => {
+            // 원본 `RuntimeSkillCatalog` 조립점: 스킬 경로(워크스페이스 + .connect-code/skills + settings.skills.paths)
+            // → generated(promoted) → skills.disabled 필터 → 검색.
+            let query = input["query"].as_str().unwrap_or("");
+            let name = input["name"].as_str().unwrap_or("");
+            let index = build_active_skill_index(cwd, settings);
+            let r = index.search_input(name, query, input["limit"].as_u64().map(|l| l as usize));
+            ToolOutcome::ok(
+                format!("skill lookup ok — {}", r["total"].as_u64().unwrap_or(0)),
+                r,
+            )
+        }
+        // 원본 `RegistryTools.ts::skill` — 동봉 gstack 스킬 (GstackLoader 로더 경로).
+        "skill" => {
+            let (ok, result, message) = crate::skill::skill_tool(&crate::skill::GstackLoader::new(cwd), input);
+            if ok {
+                ToolOutcome::ok(message, result)
+            } else {
+                ToolOutcome::err(message, result)
+            }
+        }
+        other => ToolOutcome::err(format!("unknown tool: {other}"), json!({})),
+    }
+}
+
+/// 워크스페이스 · `.connect-code/skills` · 설정 `skills.paths` 를 스캔하고 `skills.disabled` 를 제외한 활성 스킬 인덱스 생성.
+pub fn build_active_skill_index(
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+) -> crate::p11_runtime::SkillIndex {
+    let mut index = crate::p11_runtime::SkillIndex::new();
+    load_skills_directory(&mut index, cwd);
+    let ws_skills = cwd.join(".connect-code").join("skills");
+    if ws_skills.is_dir() {
+        load_skills_recursive(&mut index, &ws_skills, 0);
+    }
+    if let Some(s) = settings {
+        if let Some(paths) = s
+            .raw
+            .get("skills")
+            .and_then(|sk| sk.get("paths"))
+            .and_then(|a| a.as_array())
+        {
+            for p in paths.iter().filter_map(|v| v.as_str()) {
+                let pb = std::path::PathBuf::from(p);
+                if pb.is_file() {
+                    if let Ok(raw) = std::fs::read_to_string(&pb) {
+                        if let Some(rec) = crate::p11_runtime::parse_skill(&raw, &pb.to_string_lossy()) {
+                            index.add(rec);
+                        }
+                    }
+                } else if pb.is_dir() {
+                    load_skills_recursive(&mut index, &pb, 0);
+                }
+            }
+        }
+    }
+    index.add_promoted_generated(cwd);
+    if let Some(s) = settings {
+        if let Some(disabled) = s
+            .raw
+            .get("skills")
+            .and_then(|sk| sk.get("disabled"))
+            .and_then(|a| a.as_array())
+        {
+            let names: Vec<String> = disabled
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            index.retain_enabled(&names);
+        }
+    }
+    index
+}
+
+fn load_skills_recursive(index: &mut crate::p11_runtime::SkillIndex, dir: &Path, depth: usize) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("SKILL.md"))
+                .unwrap_or(false)
+        {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Some(rec) = crate::p11_runtime::parse_skill(&raw, &path.to_string_lossy()) {
+                    index.add(rec);
+                }
+            }
+        } else if path.is_dir() {
+            load_skills_recursive(index, &path, depth + 1);
+        }
+    }
+}
+
+/// `SkillIndex` 에 디렉터리의 SKILL.md 추가 — 파싱 실패는 건너뛴다 (원본: 한 경로가 읽히지
+/// 않아도 던지지 않고 나머지 스킬은 쓸 수 있다).
+fn load_skills_directory(index: &mut crate::p11_runtime::SkillIndex, dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file = if path.is_dir() { path.join("SKILL.md") } else { path.clone() };
+        let fname = file.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+        if fname != "skill.md" {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&file) else { continue };
+        if let Some(record) = crate::p11_runtime::parse_skill(&raw, &file.to_string_lossy()) {
+            index.add(record);
+            count += 1;
+        }
+    }
+    count
+}
+
+/// 원본 `PromptFile`/`AtomicFile` 규칙 — UTF-16 BOM 을 감지해 디코딩하고 UTF-8 BOM 은
+/// 벗긴다. PowerShell 5 의 `>` 로 만든 파일(UTF-16LE)을 읽기 위한 것 (BUG-011).
+pub fn decode_file_bytes(data: &[u8]) -> Result<String, std::io::Error> {
+    let text = if data.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = data[2..]
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if data.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = data[2..]
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        match std::str::from_utf8(data) {
+            Ok(s) => s.to_string(),
+            Err(_) => String::from_utf8_lossy(data).into_owned(),
+        }
+    };
+    // BOM 은 글자가 아니다 — 원본처럼 벗긴다.
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+}
+
+/// `delegate_task` 의 sub-agent 실행 seam — 테스트는 `set_delegate_runner` 로 fake 주입.
+type DelegateFn = Box<dyn Fn(&str, &str, &str) -> (bool, String) + Send + Sync>;
+static DELEGATE_RUNNER: std::sync::OnceLock<std::sync::Mutex<Option<DelegateFn>>> =
+    std::sync::OnceLock::new();
+
+fn delegate_runner() -> &'static std::sync::Mutex<Option<DelegateFn>> {
+    DELEGATE_RUNNER.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// `delegate_task` 실행 — `SubagentRunner` + sub-agent 루프.
+///
+/// 기본은 `agent::run_subagent`(프로바이더 backed). 테스트는 fake 주입.
+fn delegate_run(
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+    agent: &str,
+    task_id: &str,
+    objective: &str,
+) -> Option<crate::multiedit::SubagentResult> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("delegate runtime");
+    let result = rt.block_on(async {
+        let g = delegate_runner().lock().unwrap();
+        if let Some(f) = g.as_ref() {
+            let (ok, out) = f(agent, task_id, objective);
+            return Some((ok, out));
+        }
+        match settings {
+            Some(s) => match crate::agent::run_subagent(s, objective).await {
+                Ok(text) => Some((true, text)),
+                Err(e) => Some((false, e.to_string())),
+            },
+            None => None,
+        }
+    });
+    let (ok, out) = result?;
+    let runner = crate::multiedit::SubagentRunner::new(cwd);
+    Some(runner.run(agent, task_id, |_wt| (ok, out)))
+}
+
+/// 테스트용 — `delegate_task` 의 sub-agent 실행을 fake 로 교체한다.
+pub fn set_delegate_runner(f: Option<DelegateFn>) {
+    *delegate_runner().lock().unwrap() = f;
+}
+
+// ---------------------------------------------------------------- 헬퍼
+
+/// bash timeout — `None` 은 60초, 값은 10~600초로 고정.
+pub fn clamp_timeout(v: Option<u64>) -> u64 {
+    v.map(|t| t.clamp(10, 600)).unwrap_or(60)
+}
+
+/// 스트리밍 셸 실행 결과 — 원본 `StreamedExecFile`.
+#[derive(Debug, Clone)]
+pub struct BashStream {
+    /// stdout 라인(순서 보존).
+    pub stdout: Vec<String>,
+    /// stderr 라인(순서 보존).
+    pub stderr: Vec<String>,
+    /// 종료 코드 — 실패면 -1.
+    pub exit_code: i32,
+    /// `timeout` 초과로 kill 여부.
+    pub timed_out: bool,
+}
+
+/// Windows PowerShell 5.1 은 리다이렉트된 출력을 콘솔 코드페이지(한국어 Windows 는 CP949)로
+/// 쓴다. 이 머리말로 UTF-8 출력을 지정한다. 별도 줄에 두어 사용자 명령의 오류 위치
+/// (`At line:1 char:N`)가 머리말 길이만큼 밀리지 않게 한다 — 대신 줄 번호가 1 늘어난다.
+pub const POWERSHELL_UTF8_PRELUDE: &str =
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8\n";
+
+/// PowerShell `-Command` 에 넘길 스크립트 — UTF-8 머리말 + 사용자 명령.
+pub fn powershell_script(command: &str) -> String {
+    format!("{POWERSHELL_UTF8_PRELUDE}{command}")
+}
+
+/// 자식 프로세스 출력 바이트를 문자열로 — UTF-8 이면 그대로, 아니면 (Windows) OEM 코드페이지로
+/// 해석한다. 머리말이 적용되지 않는 경우(구문 오류로 스크립트 전체가 실행되지 않음, 네이티브
+/// exe 가 직접 CP949 로 출력 등)에도 한글이 깨지거나 잘리지 않게 하는 대체 경로다.
+pub fn decode_console_bytes(data: &[u8]) -> String {
+    match std::str::from_utf8(data) {
+        Ok(s) => s.to_string(),
+        Err(_) => decode_oem_bytes(data).unwrap_or_else(|| String::from_utf8_lossy(data).into_owned()),
+    }
+}
+
+#[cfg(windows)]
+fn decode_oem_bytes(data: &[u8]) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            src: *const u8,
+            src_len: i32,
+            dst: *mut u16,
+            dst_len: i32,
+        ) -> i32;
+    }
+    const CP_OEMCP: u32 = 1;
+    if data.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(data.len()).ok()?;
+    // SAFETY: src 는 len 바이트 유효, dst 가 null 이고 길이 0 이면 필요한 길이만 돌려준다.
+    let need = unsafe { MultiByteToWideChar(CP_OEMCP, 0, data.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if need <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; need as usize];
+    // SAFETY: buf 는 need 개 u16 을 담을 수 있다.
+    let got = unsafe { MultiByteToWideChar(CP_OEMCP, 0, data.as_ptr(), len, buf.as_mut_ptr(), need) };
+    if got <= 0 {
+        return None;
+    }
+    buf.truncate(got as usize);
+    Some(String::from_utf16_lossy(&buf))
+}
+
+#[cfg(not(windows))]
+fn decode_oem_bytes(_data: &[u8]) -> Option<String> {
+    None
+}
+
+/// 줄 하나를 바이트로 읽어 디코딩한다 — `BufRead::lines()` 는 UTF-8 이 아닌 줄에서 `Err` 를
+/// 내고, 그 지점에서 읽기를 멈추면 **나머지 출력이 조용히 사라진다**(QA 2026-11-21 BUG-020).
+fn read_console_lines(reader: impl std::io::Read, mut emit: impl FnMut(String) -> bool) {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(reader);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
+                    buf.pop();
+                }
+                if !emit(decode_console_bytes(&buf)) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// 셸 실행 — stdout/stderr 을 **라인 단위로 스트리밍**한다(원본 `StreamedExecFile`).
+/// `on_line(stream, line)` — `stream` 은 `"stdout"`/`"stderr"`. `timeout` 초과 시 kill.
+pub fn run_bash_streamed(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    on_line: &mut dyn FnMut(&str, &str),
+) -> BashStream {
+    use std::sync::mpsc;
+    let is_windows = cfg!(windows);
+    let mut cmd = if is_windows {
+        let mut c = std::process::Command::new("powershell");
+        c.arg("-NoProfile").arg("-Command").arg(powershell_script(command));
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("launch failed: {e}");
+            on_line("stderr", &msg);
+            return BashStream {
+                stdout: Vec::new(),
+                stderr: vec![msg],
+                exit_code: -1,
+                timed_out: false,
+            };
+        }
+    };
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    // stdout/stderr 을 라인 단위로 채널로 — 메인이 순서대로 받아 콜백.
+    let (tx, rx) = mpsc::channel::<(String, String)>();
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            read_console_lines(stdout, |l| tx.send(("stdout".into(), l)).is_ok());
+        });
+    }
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            read_console_lines(stderr, |l| tx.send(("stderr".into(), l)).is_ok());
+        });
+    }
+    drop(tx); // sender 종료 — reader 가 끝나면 채널도 종료.
+    let deadline = Instant::now() + timeout;
+    let mut stdout_lines: Vec<String> = Vec::new();
+    let mut stderr_lines: Vec<String> = Vec::new();
+    let mut timed_out = false;
+    let mut status: Option<std::process::ExitStatus> = None;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((stream, line)) => {
+                on_line(&stream, &line);
+                if stream == "stdout" {
+                    stdout_lines.push(line);
+                } else {
+                    stderr_lines.push(line);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // 폴링 — 종료 확인.
+                if let Ok(Some(s)) = child.try_wait() {
+                    status = Some(s);
+                    // 남은 라인 drenage.
+                    while let Ok((stream, line)) = rx.try_recv() {
+                        on_line(&stream, &line);
+                        if stream == "stdout" {
+                            stdout_lines.push(line);
+                        } else {
+                            stderr_lines.push(line);
+                        }
+                    }
+                    break;
+                }
+                if Instant::now() > deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // 모든 reader 종료 — 남은 drenage 후 종료 확인.
+                while let Ok((stream, line)) = rx.try_recv() {
+                    on_line(&stream, &line);
+                    if stream == "stdout" {
+                        stdout_lines.push(line);
+                    } else {
+                        stderr_lines.push(line);
+                    }
+                }
+                if let Ok(Some(s)) = child.try_wait() {
+                    status = Some(s);
+                    break;
+                }
+                if Instant::now() > deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    BashStream {
+        stdout: stdout_lines,
+        stderr: stderr_lines,
+        exit_code: code,
+        timed_out,
+    }
+}
+
+/// 셸 실행 — `run_bash_streamed` 호출(콜백 무시, 전체 수집). `timeout` 초과 시 kill.
+fn run_bash(command: &str, cwd: &Path, timeout: Duration) -> ToolOutcome {
+    let stream = run_bash_streamed(command, cwd, timeout, &mut |_, _| {});
+    let stdout = stream.stdout.join("\n");
+    let stderr = stream.stderr.join("\n");
+    let code = stream.exit_code;
+    ToolOutcome {
+        ok: code == 0 && !stream.timed_out,
+        result: json!({
+            "command": command,
+            "exitCode": code,
+            "stdout": stdout,
+            "stderr": stderr,
+            "timedOut": stream.timed_out,
+        }),
+        message: if stream.timed_out {
+            format!("timeout after {}s", timeout.as_secs())
+        } else if code == 0 {
+            "command succeeded".into()
+        } else {
+            format!("exit {code}")
+        },
+        policy_denied: None,
+    }
+}
+
+/// `cwd` 기준 상대 경로 해석 — 절대 경로는 그대로.
+pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    }
+}
+
+/// 디렉터리 순회 — 빌드/버전 폴더 스킵.
+fn walk_files(root: &Path, out: &mut Vec<PathBuf>) {
+    let rd = match std::fs::read_dir(root) {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if matches!(name.as_str(), ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code")
+            {
+                continue;
+            }
+            walk_files(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+/// glob 매칭 — `*`(연속, `/` 포함) · `?`(1자).
+fn glob_match(pattern: &str, path: &str) -> bool {
+    let p = pattern.as_bytes();
+    let s = path.as_bytes();
+    fn gm(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => p[1..].is_empty() || gm(&p[1..], s) || (s.len() > 0 && gm(p, &s[1..])),
+            (Some(c), Some(sc)) if *c == b'?' || *c == *sc => gm(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    gm(p, s)
+}
+
+/// 워크스페이스 텍스트 검색 — 200개 상한, 바이너리·대형 파일 스킵.
+fn grep_workspace(cwd: &Path, pattern: &str) -> (Vec<Value>, usize, bool) {
+    let mut files: Vec<PathBuf> = Vec::new();
+    walk_files(cwd, &mut files);
+    let mut matches: Vec<Value> = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    for f in &files {
+        if matches.len() >= 200 {
+            truncated = true;
+            break;
+        }
+        let meta = match std::fs::metadata(f) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.len() > 1_000_000 {
+            continue;
+        }
+        let data = match std::fs::read(f) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        // 바이너리 감지 — 앞 8KB에 null byte.
+        if data.iter().take(8192).any(|&b| b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&data);
+        let rel = f.strip_prefix(cwd).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        scanned += 1;
+        for (i, line) in text.lines().enumerate() {
+            if line.contains(pattern) {
+                matches.push(json!({
+                    "path": rel,
+                    "line": i + 1,
+                    "text": line,
+                }));
+                if matches.len() >= 200 {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+    (matches, scanned, truncated)
+}
+
+/// 패치의 대상 파일 — `+++ ` 줄에서.
+fn patch_target(patch: &str) -> Option<String> {
+    for line in patch.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let t = rest.trim();
+            return Some(t.trim_start_matches("b/").to_string());
+        }
+    }
+    None
+}
+
+/// unified diff 적용 — hunk 검증 후 교체(상단부터 하단 순).
+fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
+    struct Hunk {
+        old_start: usize,
+        old: Vec<String>,
+        new: Vec<String>,
+    }
+    let lines: Vec<&str> = patch.lines().collect();
+    let mut hunks: Vec<Hunk> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(header) = line.strip_prefix("@@") {
+            // `@@ -<start>,<count> +<start>,<count> @@`
+            let old_part = header.split('+').next().unwrap_or("").trim();
+            let start: usize = old_part
+                .trim_start_matches('-')
+                .split(',')
+                .next()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(1);
+            i += 1;
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            while i < lines.len() && !lines[i].starts_with("@@") {
+                let l = lines[i];
+                match l.chars().next() {
+                    Some(' ') => {
+                        if let Some(c) = l.strip_prefix(' ') {
+                            old.push(c.to_string());
+                            new.push(c.to_string());
+                        }
+                    }
+                    Some('-') => old.push(l[1..].to_string()),
+                    Some('+') => new.push(l[1..].to_string()),
+                    _ => {} // `\ No newline at end of file` 등 — 무시.
+                }
+                i += 1;
+            }
+            hunks.push(Hunk {
+                old_start: start,
+                old,
+                new,
+            });
+        } else {
+            i += 1;
+        }
+    }
+    if hunks.is_empty() {
+        return Err("no hunks in patch".into());
+    }
+    let mut file_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+    // 하단 hunk부터 — 위치 보존.
+    for h in hunks.iter().rev() {
+        let start = h.old_start.saturating_sub(1);
+        if h.old.is_empty() {
+            file_lines.splice(start..start, h.new.iter().cloned());
+        } else {
+            let end = start + h.old.len();
+            if file_lines.len() < end || file_lines[start..end] != h.old {
+                return Err(format!("hunk at line {} does not match file", h.old_start));
+            }
+            file_lines.splice(start..end, h.new.iter().cloned());
+        }
+    }
+    Ok(file_lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PermissionMode;
+
+    /// BUG-020: UTF-8 이 아닌 줄에서 읽기를 멈추지 않는다 — 뒤의 줄이 사라지면 안 된다.
+    #[test]
+    fn console_lines_survive_non_utf8_bytes() {
+        let data: Vec<u8> = [b"first\r\n".as_slice(), &[0xB5, 0xF0, 0xB7, 0xBA, b'\n'], b"last\n"].concat();
+        let mut got = Vec::new();
+        read_console_lines(std::io::Cursor::new(data), |l| {
+            got.push(l);
+            true
+        });
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got[0], "first");
+        assert_eq!(got[2], "last");
+        assert!(!got[1].is_empty());
+    }
+
+    /// BUG-020: Windows OEM 코드페이지 대체 — 한국어 Windows(CP949)에서 "디렉" 이 깨지지 않는다.
+    #[cfg(windows)]
+    #[test]
+    fn console_bytes_fall_back_to_the_oem_code_page() {
+        assert_eq!(decode_console_bytes("한글".as_bytes()), "한글");
+        let cp949_dir = [0xB5u8, 0xF0, 0xB7, 0xBA];
+        let decoded = decode_console_bytes(&cp949_dir);
+        if decode_oem_bytes(&[0xC7, 0xD1]).as_deref() == Some("한") {
+            assert_eq!(decoded, "디렉");
+        } else {
+            assert!(!decoded.is_empty()); // 다른 OEM 코드페이지 — 잘리지만 않으면 된다.
+        }
+    }
+
+    /// BUG-020 실경로: PowerShell 의 한글 출력과 한글 오류 메시지가 그대로 돌아온다.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_korean_output_is_not_lost() {
+        let dir = ws();
+        std::fs::write(dir.join("메모.txt"), "x").unwrap();
+        let stream = run_bash_streamed(
+            "echo 한글출력; Get-ChildItem -Name",
+            &dir,
+            Duration::from_secs(60),
+            &mut |_, _| {},
+        );
+        let out = stream.stdout.join("\n");
+        assert!(out.contains("한글출력"), "{out}");
+        assert!(out.contains("메모.txt"), "{out}");
+        let err = run_bash_streamed("Get-Item 없는파일.xyz", &dir, Duration::from_secs(60), &mut |_, _| {});
+        assert!(err.stderr.join("\n").contains("없는파일"), "{:?}", err.stderr);
+    }
+
+    fn ws() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("connect-tools-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// 확장 포인트 레지스트리 — 동적 등록(MCP·플러그인) 은 **실행기가 소유한 레지스트리**에만
+    /// 오른다. 원본 규약 (`ToolExecutor.ts:604`) 이 권한 분류를 그 조회 결과에서 가져오므로,
+    /// 런 루프의 권한 판정(`agent.rs::check_permission`) 도 이 쪽을 쓴다 — 그게 여기서 고정된다.
+    #[test]
+    fn dynamic_registrations_live_on_the_executor_registry() {
+        let dir = ws();
+        let mut exec = ToolExecutor::new("s").with_settings(crate::config::Settings::default());
+        // MCP 브리지 등록 → 레지스트리에 오른다 (원본 registerTool 과 같게, 분류는 mcp).
+        assert_eq!(exec.register_mcp("drv", &[json!({"name": "hello"})]), 1);
+        // 기본 레지스트리는 동적 등록을 모른다 — 실행기 쪽이 정본인 이유.
+        assert_eq!(exec.registry().get("mcp_drv_hello").unwrap().permission, "mcp");
+        assert!(base_registry().get("mcp_drv_hello").is_none());
+        // 중복 등록은 거부된다 (register 규약) — 등록 수가 그대로여야 한다.
+        assert_eq!(exec.register_mcp("drv", &[json!({"name": "hello"})]), 0);
+        // 미등록 키 조회는 None (위 base_registry 단언이 그 동작을 함께 고정).
+        assert!(exec.registry().get("nope_nope").is_none());
+        // alias 조회 (원본 normalize 규칙) 는 registry_register_and_lookup 가 이미 고정한다.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G-03 — apply_agent_merge 는 도구 디스패치에 등록돼 실제 게이트까지 탄다.
+    #[test]
+    fn apply_agent_merge_tool_gate_paths() {
+        let dir = ws();
+        std::fs::create_dir_all(dir.join(".connect-code")).unwrap();
+        std::fs::write(
+            dir.join(".connect-code").join("agents.json"),
+            json!([
+                { "id": "t1", "title": "a", "objective": "o", "status": "completed", "write_scope": ["a.rs"], "depends_on": ["t2"] },
+                { "id": "t2", "title": "b", "objective": "o", "status": "completed", "write_scope": ["b.rs"], "depends_on": [] }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        // 충돌 없음 + 클린 트리 → 게이트는 통과, 그러나 임시 폴더는 git 저장소가
+        // 아니다 → 원본 규칙대로 병합하지 않고 skipped 로 돌려준다.
+        let out = execute(
+            "apply_agent_merge",
+            &json!({ "all": true }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "실패: {}", out.message);
+        println!(
+            "저장소 {} 건 / out={}",
+            crate::p18_compact::ParallelAgentTaskStore::load(&dir).list().len(),
+            out.result
+        );
+        assert_eq!(out.result["skipped"], "workspace is not a git repo");
+        // 의존 순서: t2 가 t1 앞에 있어야 한다.
+        assert_eq!(out.result["plan"]["merge_order"], json!(["t2", "t1"]));
+        // task_ids 없으면 거부.
+        let out2 = execute("apply_agent_merge", &json!({}), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(!out2.ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_and_read_roundtrip() {
+        let dir = ws();
+        let out = execute(
+            "write_file",
+            &json!({ "path": "a.txt", "content": "hello" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok);
+        let out = execute("read_file", &json!({ "path": "a.txt" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(out.ok);
+        assert_eq!(out.result["content"], "hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUG-011 - PowerShell 5 > 가 만든 UTF-16LE BOM 파일과 UTF-8 BOM 파일.
+    /// G-01 — skill_lookup 은 실제 로더 경로를 탄다 (인벤토리 배선 검증).
+    /// G-05 (p6) — 설정 경로 → PluginLoader → createPluginTools → 실행 라우팅.
+    /// 원본 createRuntimeEnvironment 배선을 실측으로 확인한다.
+    #[test]
+    fn plugin_tools_register_and_execute_through_sandbox() {
+        let dir = ws();
+        let plugin_dir = dir.join("plug");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        // 어댑터는 스크립트 파일 (plugin.rs 의 통과 테스트와 같은 방식).
+        let (cmd, arg, script) = if cfg!(windows) {
+            (
+                "cmd.exe",
+                "/C",
+                "@echo off\r\necho {\"ok\":true,\"result\":\"plugged\"}\r\n",
+            )
+        } else {
+            ("sh", "-c", "cat >/dev/null; echo '{\"ok\":true,\"result\":\"plugged\"}'")
+        };
+        let script_file = dir.join("adapter.bat");
+        std::fs::write(&script_file, script).unwrap();
+        let sp = script_file.display().to_string().replace('\\', "\\\\");
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            &format!(
+                "{{ \"id\":\"plug\",\"name\":\"plug\",\"version\":\"1.0.0\",\"tools\":[{{\"name\":\"plug_tool\",\"description\":\"d\",\"permission\":\"read\"}}],\"adapter\":{{\"type\":\"stdio\",\"command\":\"{cmd}\",\"args\":[\"{arg}\",\"{sp}\"] }} }}"
+            ),
+        )
+        .unwrap();
+        let mut settings = crate::config::Settings::default();
+        settings.raw = json!({ "integrations": { "plugins": { "enabled": true, "paths": ["plug"] } } });
+        let mut exec = ToolExecutor::new("t").with_settings(settings);
+        assert_eq!(exec.register_plugin_tools(&dir), 1, "설정 경로에서 도구가 등록돼야 한다");
+        // 어댑터 플러그인은 최소 execute 로 격상된다 (원본 ADAPTER_MIN_PERMISSION).
+        assert_eq!(exec.registry.get("plug_tool").unwrap().permission, "execute");
+        // 실행 — 샌드박스를 지나 어댑터 결과까지.
+        let out = exec.execute("plug_tool", &json!({ "q": 1 }), &dir, PermissionMode::DangerFullAccess);
+        assert!(out.ok, "실패: {}", out.message);
+        assert_eq!(out.result["output"], json!("plugged"));
+        assert_eq!(out.result["plugin"]["id"], "plug");
+        // 꺼져 있으면 아무것도 등록되지 않는다 (원본 기본값 enabled=false).
+        let mut off = ToolExecutor::new("t2").with_settings(crate::config::Settings::default());
+        assert_eq!(off.register_plugin_tools(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// G-04 — skill_mcp_* 3종이 디스패치에 배선돼 실제 매니저 파이프라인을 탄다.
+    #[test]
+    fn skill_mcp_tools_pipeline() {
+        let dir = ws();
+        let skill_dir = dir.join("mcp-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: mcp-skill\ndescription: embedded mcp server\nmcp:\n  name: srv-p5\n  transport: http\n  url: https://example.com/mcp\n---\nbody",
+        )
+        .unwrap();
+        // list — frontmatter → index → manager 경로.
+        let out = execute("skill_mcp_list", &json!({}), &dir, PermissionMode::ReadOnly, None);
+        assert!(out.ok, "실패: {}", out.message);
+        assert_eq!(out.result["total"], 1, "frontmatter mcp 가 매니저까지 도달해야 한다");
+        assert_eq!(out.result["servers"][0]["mcpName"], "srv-p5");
+        assert_eq!(out.result["servers"][0]["status"], "stopped");
+        // start — 퍼블릭 http URL 은 통과 (멱등 확인 포함).
+        let out = execute("skill_mcp_start", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(out.ok, "실패: {}", out.message);
+        let out = execute("skill_mcp_start", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(out.ok, "멱등 재시작은 성공해야 한다");
+        let out = execute("skill_mcp_list", &json!({}), &dir, PermissionMode::ReadOnly, None);
+        assert_eq!(out.result["servers"][0]["status"], "running", "생명주기가 호출 사이에 살아있어야 한다");
+        // SSRF — 루프백 URL 은 거부, 사유에서 URL 은 빠진다 (로그 계약).
+        let s2 = dir.join("ssrf-skill");
+        std::fs::create_dir_all(&s2).unwrap();
+        std::fs::write(
+            s2.join("SKILL.md"),
+            "---\nname: ssrf-skill\nmcp:\n  name: srv-b\n  transport: http\n  url: http://127.0.0.1:9/mcp\n---\nbody",
+        )
+        .unwrap();
+        let out = execute("skill_mcp_start", &json!({ "skillName": "ssrf-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(!out.ok);
+        assert!(out.message.contains("SSRF blocked"), "사유: {}", out.message);
+        assert!(out.message.contains("127.0.0.1"), "address 는 남는다: {}", out.message);
+        // 원본: 도구 응답 content.reason 은 원문 (URL 빼기는 traceStep detail 용 —
+        // Rust 는 traceStep 배선이 없어 without_urls 는 아직 호출자 0, 백로그 G-13).
+        // stop — running 에서 정지, 그 후 정지는 not_running.
+        let out = execute("skill_mcp_stop", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(out.ok, "실패: {}", out.message);
+        let out = execute("skill_mcp_stop", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(!out.ok);
+        assert!(out.message.contains("not_running"));
+        // skillName 필수.
+        let out = execute("skill_mcp_start", &json!({}), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(!out.ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skill_lookup_uses_loader_paths() {
+        let dir = ws();
+        let skill_dir = dir.join("greet");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: greet\ndescription: say hello loudly\n---\nsay hi to the user",
+        )
+        .unwrap();
+        let out = execute("skill_lookup", &json!({ "query": "hello" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(out.ok, "실패: {}", out.message);
+        assert_eq!(out.result["total"], 1, "로더가 스킬을 찾아야 한다");
+        assert_eq!(out.result["matches"][0]["name"], "greet");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skill_lookup_respects_configured_paths_and_disabled_list() {
+        let dir = ws();
+        let extra = ws();
+        let ws_sk = dir.join(".connect-code").join("skills").join("alpha");
+        let ext_sk = extra.join("beta");
+        std::fs::create_dir_all(&ws_sk).unwrap();
+        std::fs::create_dir_all(&ext_sk).unwrap();
+        std::fs::write(
+            ws_sk.join("SKILL.md"),
+            "---\nname: alpha\ndescription: workspace helper\n---\nalpha body",
+        )
+        .unwrap();
+        std::fs::write(
+            ext_sk.join("SKILL.md"),
+            "---\nname: beta\ndescription: extra helper\n---\nbeta body",
+        )
+        .unwrap();
+
+        let mut s = crate::config::Settings::default();
+        s.raw = json!({
+            "skills": {
+                "paths": [extra.to_string_lossy()],
+                "disabled": ["alpha"]
+            }
+        });
+        let out = execute("skill_lookup", &json!({ "query": "helper" }), &dir, PermissionMode::ReadOnly, Some(&s));
+        assert!(out.ok);
+        assert_eq!(out.result["total"], 1, "disabled 스킬(alpha)은 제외되고 extra 경로의 beta 만 남아야 한다");
+        assert_eq!(out.result["matches"][0]["name"], "beta");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&extra);
+    }
+
+    #[test]
+    fn read_file_decodes_bom_files() {
+        let dir = ws();
+        std::fs::write(dir.join("u16.txt"), [0xFFu8, 0xFE, 0x61, 0x00, 0x0d, 0x00, 0x0a, 0x00].as_slice()).unwrap();
+        std::fs::write(dir.join("u8bom.txt"), [0xEFu8, 0xBB, 0xBF, 0x68, 0x69].as_slice()).unwrap();
+        let out = execute("read_file", &json!({ "path": "u16.txt" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(out.ok, "UTF-16LE BOM 파일을 못 읽었다: {}", out.message);
+        assert_eq!(out.result["content"], "a");
+        let out = execute("read_file", &json!({ "path": "u8bom.txt" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(out.ok);
+        assert_eq!(out.result["content"], "hi", "UTF-8 BOM 을 벗기지 않았다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_file_paging() {
+        let dir = ws();
+        std::fs::write(dir.join("p.txt"), "l1\nl2\nl3\nl4\nl5").unwrap();
+        let out = execute(
+            "read_file",
+            &json!({ "path": "p.txt", "offset": 2, "limit": 2 }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok);
+        assert_eq!(out.result["content"], "l2\nl3");
+        assert_eq!(out.result["totalLines"], 5);
+        assert_eq!(out.result["truncated"], true);
+        assert_eq!(out.result["nextOffset"], 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_denies_write() {
+        let dir = ws();
+        let out = execute(
+            "write_file",
+            &json!({ "path": "x.txt", "content": "x" }),
+            &dir,
+            PermissionMode::ReadOnly,
+            None,
+        );
+        assert!(!out.ok);
+        assert!(out.policy_denied.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_tool() {
+        let out = execute("nope", &json!({}), &std::env::temp_dir(), PermissionMode::ReadOnly, None);
+        assert!(!out.ok);
+    }
+
+    #[test]
+    fn bash_runs() {
+        let out = execute(
+            "bash",
+            &json!({ "command": if cfg!(windows) { "Write-Output hi" } else { "echo hi" } }),
+            &std::env::temp_dir(),
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(out.result["exitCode"], 0);
+    }
+
+    #[test]
+    fn bash_timeout_clamped() {
+        assert_eq!(clamp_timeout(None), 60);
+        assert_eq!(clamp_timeout(Some(5)), 10);
+        assert_eq!(clamp_timeout(Some(300)), 300);
+        assert_eq!(clamp_timeout(Some(9999)), 600);
+    }
+
+    #[test]
+    fn bash_stream_preserves_stdout_order() {
+        // 3줄을 순서대로 스트리밍 — stdout 라인 순서 보존.
+        let cmd = if cfg!(windows) { "1..3 | ForEach-Object { Write-Output \"line$_\" }" } else { "for i in 1 2 3; do echo line$i; done" };
+        let mut seen: Vec<String> = Vec::new();
+        let stream = run_bash_streamed(
+            cmd,
+            &std::env::temp_dir(),
+            Duration::from_secs(30),
+            &mut |s, l| {
+                if s == "stdout" {
+                    seen.push(l.to_string());
+                }
+            },
+        );
+        assert_eq!(stream.exit_code, 0);
+        assert!(!stream.timed_out);
+        assert_eq!(seen, vec!["line1".to_string(), "line2".to_string(), "line3".to_string()]);
+        assert_eq!(stream.stdout, seen);
+    }
+
+    #[test]
+    fn bash_stream_separates_stderr() {
+        // stdout 과 stderr 를 구분 — 각 스트림의 라인만 해당 버킷에.
+        let cmd = if cfg!(windows) { "Write-Output out; Write-Error err" } else { "echo out; echo err >&2" };
+        let mut out_seen: Vec<String> = Vec::new();
+        let mut err_seen: Vec<String> = Vec::new();
+        let stream = run_bash_streamed(
+            cmd,
+            &std::env::temp_dir(),
+            Duration::from_secs(30),
+            &mut |s, l| {
+                if s == "stdout" {
+                    out_seen.push(l.to_string());
+                } else {
+                    err_seen.push(l.to_string());
+                }
+            },
+        );
+        // stdout 에는 out만, stderr 에는 err만(Windows Write-Error 는 접두가 붙을 수 있어 포함 검사).
+        assert!(out_seen.iter().any(|l| l.contains("out")), "stdout: {out_seen:?}");
+        assert!(err_seen.iter().any(|l| l.contains("err")), "stderr: {err_seen:?}");
+        assert!(!out_seen.iter().any(|l| l.trim() == "err"));
+        assert!(!err_seen.iter().any(|l| l.trim() == "out"));
+    }
+
+    #[test]
+    fn bash_stream_terminates_with_exit_code() {
+        // 종료 — 비정상 종료 코드 전달.
+        let cmd = if cfg!(windows) { "exit 3" } else { "exit 3" };
+        let stream = run_bash_streamed(cmd, &std::env::temp_dir(), Duration::from_secs(30), &mut |_, _| {});
+        assert_eq!(stream.exit_code, 3);
+        assert!(!stream.timed_out);
+    }
+
+    #[test]
+    fn bash_stream_timeout_kills() {
+        // timeout 초과 — kill + timed_out.
+        let cmd = if cfg!(windows) { "Start-Sleep -Seconds 5" } else { "sleep 5" };
+        let stream = run_bash_streamed(cmd, &std::env::temp_dir(), Duration::from_secs(1), &mut |_, _| {});
+        assert!(stream.timed_out);
+        assert_eq!(stream.exit_code, -1);
+    }
+
+    #[test]
+    fn run_bash_wraps_stream() {
+        // run_bash(기존) — run_bash_streamed 로 감싸서 전체 수집.
+        let cmd = if cfg!(windows) { "Write-Output a; Write-Output b" } else { "echo a; echo b" };
+        let out = run_bash(cmd, &std::env::temp_dir(), Duration::from_secs(30));
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(out.result["exitCode"], 0);
+        let stdout = out.result["stdout"].as_str().unwrap();
+        // 순서 보존 — a 가 b 앞에.
+        assert!(stdout.starts_with("a"));
+        assert!(stdout.contains("b"));
+    }
+
+    #[test]
+    fn edit_file_single_replace() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "aaa bbb aaa").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "search": "bbb", "replace": "ccc" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "aaa ccc aaa");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_multiple_matches_requires_replace_all() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "x y x").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "search": "x", "replace": "z" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(!out.ok);
+        assert!(out.message.contains("2 locations"));
+        // 파일 미변경.
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "x y x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_replace_all() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "x y x").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "search": "x", "replace": "z", "replaceAll": true }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "z y z");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_batch_all_or_nothing() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "one two three").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({
+                "path": "e.txt",
+                "edits": [
+                    { "search": "one", "replace": "ONE" },
+                    { "search": "nope", "replace": "X" }
+                ]
+            }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(!out.ok);
+        assert!(out.message.contains("2"));
+        // all-or-nothing — 첫 편집도 안 적용.
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "one two three");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_batch_applies_all() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "one two three").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({
+                "path": "e.txt",
+                "edits": [
+                    { "search": "one", "replace": "ONE" },
+                    { "search": "two", "replace": "TWO" }
+                ]
+            }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "ONE TWO three");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_file_applies() {
+        let dir = ws();
+        std::fs::write(dir.join("p.txt"), "a\nb\nc").unwrap();
+        // 유효한 unified diff — 컨텍스트 줄은 leading space.
+        let patch = "--- a/p.txt\n+++ b/p.txt\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n";
+        let out = execute(
+            "patch_file",
+            &json!({ "patch": patch }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("p.txt")).unwrap(), "a\nB\nc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_unified_patch() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "a\nb\nc").unwrap();
+        let patch = "--- a/e.txt\n+++ b/e.txt\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n";
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "patch": patch }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "a\nB\nc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_patch_addition() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "a\nc").unwrap();
+        let patch = "--- a/e.txt\n+++ b/e.txt\n@@ -1,2 +1,3 @@\n a\n+b\n c\n";
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "patch": patch }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "a\nb\nc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_patch_deletion() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "a\nb\nc").unwrap();
+        let patch = "--- a/e.txt\n+++ b/e.txt\n@@ -1,3 +1,2 @@\n a\n-b\n c\n";
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "patch": patch }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "a\nc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_file_mismatch_fails() {
+        let dir = ws();
+        std::fs::write(dir.join("p.txt"), "a\nb\nc").unwrap();
+        let patch = "--- a/p.txt\n+++ b/p.txt\n@@ -1,3 +1,3 @@\n a\n-x\n+B\n c\n";
+        let out = execute(
+            "patch_file",
+            &json!({ "patch": patch }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(!out.ok);
+        assert!(out.message.contains("does not match"));
+        // 원문 유지.
+        assert_eq!(std::fs::read_to_string(dir.join("p.txt")).unwrap(), "a\nb\nc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_file_new_file() {
+        let dir = ws();
+        let patch = "--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n";
+        let out = execute(
+            "patch_file",
+            &json!({ "patch": patch }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("n.txt")).unwrap(), "hello\nworld");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_matches_and_pages() {
+        let dir = ws();
+        std::fs::write(dir.join("a.txt"), "1").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), "2").unwrap();
+        std::fs::write(dir.join("c.rs"), "3").unwrap();
+        let out = execute("glob", &json!({ "pattern": "*.txt" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(out.ok);
+        let paths = out.result["paths"].as_array().unwrap();
+        assert!(paths.iter().any(|p| p == "a.txt"));
+        assert!(paths.iter().any(|p| p == "sub/b.txt"));
+        // 페이징.
+        let out = execute(
+            "glob",
+            &json!({ "pattern": "*", "offset": 0, "limit": 1 }),
+            &dir,
+            PermissionMode::ReadOnly,
+            None,
+        );
+        assert_eq!(out.result["truncated"], true);
+        assert_eq!(out.result["nextOffset"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_finds_lines() {
+        let dir = ws();
+        std::fs::write(dir.join("g.txt"), "foo\nbar\nfoo baz").unwrap();
+        let out = execute("grep", &json!({ "pattern": "foo" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(out.ok);
+        let m = out.result["matches"].as_array().unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0]["line"], 1);
+        assert_eq!(m[1]["line"], 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn todo_write_saves_items() {
+        let dir = ws();
+        let out = execute(
+            "todo_write",
+            &json!({ "items": ["a", "b"] }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        let raw = std::fs::read_to_string(dir.join(".connect-code").join("todos.json")).unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn to_snake_case_works() {
+        assert_eq!(to_snake_case("readFile"), "read_file");
+        assert_eq!(to_snake_case("replaceAll"), "replace_all");
+        assert_eq!(to_snake_case("edit-file"), "edit_file");
+        assert_eq!(to_snake_case("bash"), "bash");
+    }
+
+    #[test]
+    fn normalize_tool_name_aliases() {
+        assert_eq!(normalize_tool_name("readFile"), "read_file");
+        assert_eq!(normalize_tool_name("shell"), "bash");
+        assert_eq!(normalize_tool_name("edit"), "edit_file");
+        assert_eq!(normalize_tool_name("WriteFile"), "write_file");
+        assert_eq!(normalize_tool_name("grep"), "grep");
+    }
+
+    #[test]
+    fn normalize_tool_input_keys() {
+        let v = normalize_tool_input(&json!({ "filePath": "a", "content": "b" }));
+        assert!(v.get("file_path").is_some());
+        assert!(v.get("content").is_some());
+    }
+
+    #[test]
+    fn registry_register_and_lookup() {
+        let mut r = ToolRegistry::new();
+        r.register(base_specs()[0].clone()).unwrap();
+        assert!(r.get("read_file").is_some());
+        assert!(r.get("readFile").is_some());
+        assert_eq!(r.names(), vec!["read_file".to_string()]);
+        // 충돌.
+        let res = r.register(base_specs()[0].clone());
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn base_registry_has_all_tools() {
+        let r = base_registry();
+        // 기본 10 + LSP 7 + ast-grep 3 + web_search 1 + 통합 상태 5 + delegate 1 + office 7 +
+        // cowork 6 + context 3 + worker 5 + brain 3 + run_log 5 (skill_mcp 4·apply_agent_merge 포함) = 56.
+        assert_eq!(r.names().len(), 56);
+        assert!(r.get("todo_write").is_some());
+        assert!(r.get("askUserQuestion").is_some());
+        assert!(r.get("lsp_query").is_some());
+        assert!(r.get("lspDiagnostics").is_some());
+        assert!(r.get("lsp_rename").is_some());
+        assert!(r.get("ast_grep_search").is_some());
+        assert!(r.get("astGrepPreview").is_some());
+        assert!(r.get("ast_grep_replace").is_some());
+        assert!(r.get("web_search").is_some());
+        assert!(r.get("delegate_task").is_some());
+        assert!(r.get("excel_describe").is_some());
+        assert!(r.get("excelRead").is_some());
+        assert!(r.get("excel_create").is_some());
+        assert!(r.get("excel_edit_cells").is_some());
+        assert!(r.get("ppt_create").is_some());
+        assert!(r.get("pptDescribe").is_some());
+        assert!(r.get("ppt_read_text").is_some());
+        assert!(r.get("context_search").is_some());
+        assert!(r.get("contextRestore").is_some());
+        assert!(r.get("context_status").is_some());
+        assert!(r.get("worker_task").is_some());
+        assert!(r.get("workerTaskOutput").is_some());
+        assert!(r.get("worker_task_stop").is_some());
+        assert!(r.get("brain_write").is_some());
+        assert!(r.get("brainQuery").is_some());
+        assert!(r.get("brain_read").is_some());
+        assert!(r.get("run_log_lookup").is_some());
+        assert!(r.get("runLogLookup").is_some());
+        assert!(r.get("docx_create").is_some());
+        assert!(r.get("docxRead").is_some());
+        assert!(r.get("pdf_create").is_some());
+        assert!(r.get("pdf_read").is_some());
+        assert!(r.get("image_create").is_some());
+        assert!(r.get("imageRead").is_some());
+        assert!(r.get("background_output").is_some());
+        assert!(r.get("backgroundCancel").is_some());
+    }
+
+    #[test]
+    fn visibility_read_only_filters_writes() {
+        let full = tool_definitions();
+        let ro = visible_definitions(VisibilityMode::ReadOnly);
+        // 읽기만 — 전부보다 적음.
+        assert!(ro.len() < full.len());
+        // 읽기 도구는 있음.
+        let names: Vec<String> = ro.iter().map(|d| d["function"]["name"].as_str().unwrap_or("").to_string()).collect();
+        assert!(names.contains(&"read_file".to_string()));
+        assert!(names.contains(&"glob".to_string()));
+        // 쓰기 도구는 없음.
+        assert!(!names.contains(&"write_file".to_string()));
+        assert!(!names.contains(&"bash".to_string()));
+    }
+
+    #[test]
+    fn visibility_full_is_all() {
+        let full = visible_definitions(VisibilityMode::Full);
+        assert_eq!(full.len(), tool_definitions().len());
+    }
+
+    // 두 delegate 테스트는 전역 fake runner 를 공유하므로 직렬 실행(병렬 테스트 간격 방지).
+    static DELEGATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn delegate_task_with_fake_runner() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap();
+        // fake runner 주입 — 프로바이더 없이 검증.
+        set_delegate_runner(Some(Box::new(|agent, _task_id, objective| {
+            (true, format!("{agent} did: {objective}"))
+        })));
+        let dir = std::env::temp_dir().join(format!("connect-dt-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = execute(
+            "delegate_task",
+            &json!({ "title": "T", "prompt": "P", "agent_id": "sisyphus" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok);
+        assert!(out.result["agent"].as_str().unwrap() == "sisyphus");
+        assert!(out.result["status"].as_str().unwrap() == "completed");
+        assert!(out.result["message"].as_str().unwrap().contains("sisyphus did: [T]"));
+        set_delegate_runner(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delegate_task_agent_id_passthrough() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap();
+        set_delegate_runner(Some(Box::new(|agent, _task_id, _objective| {
+            (true, format!("{agent} ok"))
+        })));
+        let dir = std::env::temp_dir().join(format!("connect-dt-id-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        // 유효 agent_id — 카탈로그 검증 후 그대로.
+        let out = execute(
+            "delegate_task",
+            &json!({ "title": "T", "prompt": "P", "agent_id": "oracle" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok);
+        assert!(out.result["message"].as_str().unwrap().contains("oracle"));
+        // 없는 agent_id — 그대로 통과(에러 아님).
+        let out2 = execute(
+            "delegate_task",
+            &json!({ "title": "T", "prompt": "P", "agent_id": "custom-agent" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out2.ok);
+        assert!(out2.result["message"].as_str().unwrap().contains("custom-agent"));
+        set_delegate_runner(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delegate_task_without_settings_fails() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap();
+        // settings 없음 + fake 없음 — 에러(패닉 아님).
+        set_delegate_runner(None);
+        let out = execute(
+            "delegate_task",
+            &json!({ "title": "T", "prompt": "P" }),
+            Path::new("/tmp"),
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(!out.ok);
+        assert!(out.message.contains("settings"));
+    }
+
+    #[test]
+    fn freshness_not_read_blocks_write() {
+        let dir = ws();
+        std::fs::write(dir.join("f.txt"), "orig").unwrap();
+        let mut ex = ToolExecutor::new("session:test");
+        // 읽지 않은 파일 쓰기 — 차단.
+        let out = ex.execute(
+            "write_file",
+            &json!({ "path": "f.txt", "content": "new" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+        );
+        assert!(!out.ok);
+        assert!(out.message.contains("not been read"));
+        // 원문 유지.
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "orig");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freshness_read_then_write_ok() {
+        let dir = ws();
+        std::fs::write(dir.join("f.txt"), "orig").unwrap();
+        let mut ex = ToolExecutor::new("session:test");
+        let out = ex.execute("read_file", &json!({ "path": "f.txt" }), &dir, PermissionMode::WorkspaceWrite);
+        assert!(out.ok);
+        let out = ex.execute(
+            "write_file",
+            &json!({ "path": "f.txt", "content": "new" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freshness_changed_blocks_write() {
+        let dir = ws();
+        std::fs::write(dir.join("f.txt"), "orig").unwrap();
+        let mut ex = ToolExecutor::new("session:test");
+        let _ = ex.execute("read_file", &json!({ "path": "f.txt" }), &dir, PermissionMode::WorkspaceWrite);
+        // 읽은 뒤 디스크 변경.
+        std::fs::write(dir.join("f.txt"), "changed").unwrap();
+        let out = ex.execute(
+            "write_file",
+            &json!({ "path": "f.txt", "content": "new" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+        );
+        assert!(!out.ok);
+        assert!(out.message.contains("changed on disk"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executor_validates_required() {
+        let dir = ws();
+        let mut ex = ToolExecutor::new("session:test");
+        let out = ex.execute("write_file", &json!({ "path": "x.txt" }), &dir, PermissionMode::WorkspaceWrite);
+        assert!(!out.ok);
+        assert!(out.message.contains("missing required parameter: content"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executor_normalizes_name() {
+        let dir = ws();
+        let mut ex = ToolExecutor::new("session:test");
+        // alias + camelCase 입력.
+        let out = ex.execute(
+            "readFile",
+            &json!({ "path": "n.txt" }),
+            &dir,
+            PermissionMode::ReadOnly,
+        );
+        // 파일 없음 — 에러이되 "unknown tool" 이 아니다.
+        assert!(!out.message.contains("unknown tool"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

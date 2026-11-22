@@ -1,0 +1,51 @@
+# CONNECT Code — Rust port (독립 워크스페이스)
+#
+# 원본 저장소(TypeScript/Node 엔진 + C# 호스트 + Electron 데스크톱)를 Rust로 옮긴
+# 완전 독립 코드다. 이 워크스페이스는 원본 저장소의 어떤 파일도 import하지 않는다.
+#
+# 구성:
+#   engine/   — A) Rust CLI 엔진. 원본 src/cli + src/engine 의 핵심(프로바이더 · 도구 ·
+#               권한 · 세션 · 조종 파일 · 웹뷰 렌더러)을 재구현한다.
+#   harness/  — B) Rust 하네스. 원본 vs2022/ConnectCode.Vs2022.Harness 의 WebView2
+#               버튼-클릭 검증 호스트를 재구현한다.
+#   desktop/  — C) Rust 데스크톱. 원본 desktop/(Electron)의 웹뷰 창 + 설정을 재구현한다.
+#
+# 웹뷰 자산(webview/)은 하네스 · 데스크톱이 공유하는 정적 HTML/CSS/JS다.
+# 원본의 VS Code 웹뷰(main.js 2,589줄 + main.css 1,416줄)를 Rust 호스트가 그대로
+# 쓸 수 있게, 프로토콜 호환의 기능적 웹뷰로 다시 썼다.
+
+[workspace]
+resolver = "2"
+# tools/difftool — A-1 차분 도구 (vsix_plan/05-Rust-구현상세 §5).
+# wrapper/vs2022 — B-2 래퍼 exe (05 §2.2, src/main.rs 구현됨).
+# tools/vsixpack(D-5) 는 그 Phase 에서 추가한다 (빈 크레이트를 미리 넣으면 빌드가 깨진다).
+members = ["engine", "harness", "desktop", "tools/difftool", "wrapper/vs2022", "tools/vsixpack"]
+
+[workspace.package]
+version = "1.7.12"
+edition = "2021"
+license = "MIT"
+authors = ["sh-82-lee"]
+repository = "https://example.invalid/connect-code-rust"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls", "blocking"] }
+futures-util = "0.3"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+thiserror = "1"
+anyhow = "1"
+once_cell = "1"
+webview = "0.1"
+regex = "1"
+zip = "0.6"
+flate2 = "1"
+rusqlite = { version = "0.34", features = ["bundled"] }
+base64 = "0.22"
+
+[profile.release]
+opt-level = 2
+lto = "thin"

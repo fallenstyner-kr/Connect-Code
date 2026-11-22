@@ -1,0 +1,616 @@
+//! CLI 인자 파싱 — 원본 `src/cli/CliArgs.ts` 의 핵심.
+//!
+//! 플래그 우선순위: **명시 플래그 > 설정 파일 > 환경변수 > 기본값**.
+//! 빈 값은 **전혀 넘기지 않는다** — 빈 문자열이 기본값을 덮어쓰면 안 된다.
+
+use std::path::PathBuf;
+
+#[derive(Debug, Clone)]
+pub struct CliArgs {
+    pub command: String,
+    pub prompt: Option<String>,
+    pub prompt_file: Option<PathBuf>,
+    pub output_format: String,
+    pub host_language: Option<String>,
+    pub session: Option<PathBuf>,
+    pub control_file: Option<PathBuf>,
+    pub interactive_control: bool,
+    pub terminal: bool,
+    pub yes: bool,
+    /// D-2: 상주 데몬 모드 — 턴 완료 후 종료하지 않고 control.inbox 의 다음 프롬프트를 대기한다.
+    pub daemon: bool,
+    pub cwd: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    pub client_instance: Option<String>,
+    pub context_store_disabled: bool,
+    pub memory_log_disabled: bool,
+    pub engine: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub think: Option<String>,
+    pub top_p: Option<String>,
+    pub top_k: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub mode: Option<String>,
+    pub output_language: Option<String>,
+    pub asset_base: Option<String>,
+    pub session_action: Option<String>,
+    pub session_id: Option<String>,
+    pub session_title: Option<String>,
+    pub attach_input: Option<String>,
+    // 원본 CliArgs.ts 가 받는 플래그 — 파싱 실패(모르는 플래그·잘못된 값)는 exit 2.
+    pub profile: Option<String>,
+    pub server: Option<String>,
+    pub format: Option<String>,
+    pub answer: Option<String>,
+    pub memory_log: Option<String>,
+    pub interrupt_mode: Option<String>,
+    pub tool_os: Option<String>,
+    pub strict: bool,
+    pub help: bool,
+    pub version: bool,
+    pub help_target: Option<String>,
+    /// `sessions list|export` — 원본 positional[1].
+    pub sessions_action: Option<String>,
+    // help 가 광고하는 플래그 — 원본 파서도 받기만 하는 것들이 있다 (CliOptions 필드).
+    // 파싱 실패(exit 2) 를 막는 것이 이 자리의 몫이다 (QA BUG-001). 아래 두 개는
+    // 이 저장소에 소비처가 이미 있다 (Settings.max_iterations · Settings.temperature).
+    pub max_iterations: Option<String>,
+    pub temperature: Option<String>,
+    // 그 밖의 것은 파서만 통과시킨다 — 이 저장소에 그 값을 읽는 곳이 없다.
+    pub timeout: Option<String>,
+    pub context_tokens: Option<String>,
+    pub phase_max_iterations: Option<String>,
+    pub auto_continue_until_complete: Option<String>,
+    pub max_auto_continues: Option<String>,
+    pub memory_rollup_after: Option<String>,
+    pub interactive_control_timeout: Option<String>,
+}
+
+/// 원본 `CONNECT_CODE_VERSION` — 이 워크스페이스 버전.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 원본 `CliArgumentError` — 파싱 실패는 exit 2 로 끝난다.
+#[derive(Debug)]
+pub struct CliArgumentError(pub String);
+
+/// 원본 `enumValue` — 목록에 없는 값은 큰 소리로 거부한다.
+fn enum_value(name: &str, value: &str, allowed: &[&str], shown: Option<&[&str]>) -> Result<String, CliArgumentError> {
+    if allowed.contains(&value) {
+        return Ok(value.to_string());
+    }
+    let options = shown.unwrap_or(allowed).join(", ");
+    Err(CliArgumentError(format!(
+        "Invalid value for --{name}: {value} (expected one of: {options})"
+    )))
+}
+
+/// 원본 `numberValue` — 유한하지 않거나 범위 밖이면 거부 (BUG-013: 상한 f64::MAX 는 읽기 쉽게 표기).
+fn number_value(name: &str, raw: &str, min: f64, max: f64) -> Result<f64, CliArgumentError> {
+    let range = if max >= f64::MAX / 2.0 {
+        format!(">= {min}")
+    } else {
+        format!("in [{min}, {max}]")
+    };
+    let value: f64 = raw.parse().map_err(|_| {
+        CliArgumentError(format!("Invalid value for --{name}: expected a finite number {range}."))
+    })?;
+    if !value.is_finite() || value < min || value > max {
+        return Err(CliArgumentError(format!(
+            "Invalid value for --{name}: expected a finite number {range}."
+        )));
+    }
+    Ok(value)
+}
+
+/// 원본 `assertHttpUrl` — http(s) 주소 모양만 본다(연결 여부는 여기서 보지 않는다).
+fn assert_http_url(label: &str, raw: &str) -> Result<String, CliArgumentError> {
+    if raw.trim().is_empty() {
+        return Ok(raw.to_string());
+    }
+    let v = raw.trim();
+    // 원본 `/^https?:\/\/[^\s/?#]/i` + hostname 존재.
+    let lower = v.to_ascii_lowercase();
+    let after = match lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")) {
+        Some(rest) => rest,
+        None => return Err(url_err(label, raw)),
+    };
+    let host: String = after
+        .chars()
+        .take_while(|c| !matches!(c, '/' | '?' | '#'))
+        .collect();
+    let ok = !host.is_empty() && !host.chars().next().map_or(true, |c| c.is_whitespace());
+    if !ok {
+        return Err(url_err(label, raw));
+    }
+    Ok(raw.to_string())
+}
+
+fn url_err(label: &str, raw: &str) -> CliArgumentError {
+    CliArgumentError(format!(
+        "Invalid URL for {label}: {raw} (expected an http:// or https:// address such as http://127.0.0.1:8000/v1 — add the http:// prefix if it is missing)"
+    ))
+}
+
+/// 원본 `sessionPathValue` — Windows 파일 이름에 허용하지 않는 문자 검사.
+fn session_path_value(raw: &str) -> Result<String, CliArgumentError> {
+    if !cfg!(windows) {
+        return Ok(raw.to_string());
+    }
+    // 원본 순서: \\?\ → UNC 프리픽스 → 드라이브 문자. 이걸 빼면 정상 경로가 거부된다.
+    let mut rest = raw;
+    rest = rest
+        .strip_prefix("\\\\?\\")
+        .or_else(|| rest.strip_prefix("\\\\?\\"))
+        .unwrap_or(rest);
+    if let Some(after) = rest.strip_prefix("\\\\") {
+        let seg1: String = after.chars().take_while(|c| *c != '\\' && *c != '/').collect();
+        if let Some(r3) = after[seg1.len()..].strip_prefix('\\').or_else(|| after[seg1.len()..].strip_prefix('/')) {
+            let seg2: String = r3.chars().take_while(|c| *c != '\\' && *c != '/').collect();
+            rest = &r3[seg2.len()..];
+        }
+    }
+    if rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':' {
+        rest = &rest[2..];
+    }
+    let bad = rest
+        .chars()
+        .find(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0'..='\u{1f}'));
+    if let Some(c) = bad {
+        let shown = if c <= '\u{1f}' { "control character".to_string() } else { c.to_string() };
+        return Err(CliArgumentError(format!(
+            "--session path contains a character Windows does not allow in file names ({shown}): {raw}"
+        )));
+    }
+    Ok(raw.to_string())
+}
+
+/// 원본 `printHelp` 텍스트 — 기준선 커밋의 것 그대로.
+pub fn print_help() -> String {
+    let auto_note = "\n                                    (default: auto = 승인 없이 전부 실행 · runs everything without asking, including\n                                    deletes and writes outside the folder. run asks before critical actions.\n                                    plan/edit/multi-edit ask in a terminal, but with no terminal they proceed\n                                    without asking — use --permission-mode readOnly when nothing may change)";
+    format!(
+        "connect-code-cli\n\nCommands:\n  help [command]             (usage of one command: run | doctor | models | sessions;\n                              \"<command> --help\" does the same)\n  run <prompt>\n  run -                      (read the prompt from standard input — for prompts longer than the\n                              command line allows; see \"run --help\")\n  run --prompt-file <absolute path>   (read the prompt from a file; same limits as \"run -\")\n  models\n  doctor [--strict]          (--strict: exit 1 when the diagnosis is not \"ok\", e.g. the server\n                              is unreachable; without it doctor prints the report and exits 0)\n  sessions list              (id, updated, file, workspace — tab separated;\n                              add --session <path> to list the chats stored beside that file;\n                              add --cwd <path> to keep only the chats of that workspace)\n  sessions export --session <path> --format markdown|json\n  --version | -v | -V | version   (print the version)\n\nHost integration (used by the editor extensions, not needed by hand):\n  ui-html --asset-base <url> (chat webview page; assets are served by the host)\n  ui-i18n                    (i18n:update payload for the chat webview)\n  ui-init                    (init + modelsList + modeState payloads for the chat webview)\n  ui-sessions                (sessionList payload for the chat webview)\n  ui-session new|load <id>   (switch chats; emits clearChat + restoreMessages + sessionRestored)\n  ui-session restore         (redraw the ACTIVE chat without switching — what a host calls on\n                              startup so a restored window is not blank while the model still\n                              has the context)\n\nGlobal options:\n  --profile <id-or-label>\n  --engine <openai-compat|anthropic>\n  --base-url <url>\n  --server <url>            (alias of --base-url)\n  --model <id>\n  --permission-mode <readOnly|workspaceWrite|dangerFullAccess>\n                                 (readOnly blocks writes, shell and network in every mode. workspaceWrite\n                                 keeps file tools inside the folder, not shell commands — in AUTO those\n                                 run anywhere)\n  --output-format <tty|json|webview>   (webview is for editor hosts; json|webview also\n                                 enable the control file below)\n  --mode <plan|edit|multi-edit|run|auto>{auto_note}\n  --cwd <path>\n  --timeout <seconds>        (one model request, including its retries)\n  --context-tokens <n>       (declared model context window; also CONNECT_CODE_CONTEXT_TOKENS)\n  --max-iterations <n>       (total for this run, including auto-continue)\n  --phase-max-iterations <n>  (per-phase cap for /plan-execute and /autopilot; default 40)\n  --auto-continue-until-complete <true|false>\n  --max-auto-continues <n>\n  --think <off|auto|low|medium|xhigh>  (thinking level, weakest to strongest; also\n                                 CONNECT_CODE_THINK_MODE; default auto)\n  --temperature <0-2>\n  --top-p <0-1>\n  --top-k <n>\n  --session <path>\n  --answer <value>\n  --memory-log <path>\n  --memory-log-disabled\n  --context-store-disabled       (do not use the context store for this run; parallel\n                                 workers pass it)\n  --client-instance <kind:id>    (resume-snapshot delivery identity, e.g. vs2022:<hash>;\n                                 default cli:<store id>)\n  --memory-rollup-after <days>\n  --tool-os <windows|mac|linux>  (tool execution environment; default windows → PowerShell)\n  --interrupt-mode <queue|inject|abort-redirect>\n  --config <path>                (settings file: VS Code settings.json, dotted keys, or\n                                 nested JSON, also {{\"connectCode\":{{…}}}}. Flags > this file >\n                                 env > defaults, except the profile env vars\n                                 CONNECT_CODE_ENGINE/BASE_URL/MODEL/PROFILE, which override\n                                 the file's profile. Unread top-level keys are reported\n                                 on stderr)\n  --queue-control-file <path>    (queue/steer/stop a running turn by writing to this file;\n                                 read ONLY with --output-format json|webview)\n  --interactive-control          (with --output-format json: answer permission/question\n                                 requests by writing {{\"responses\":[…]}} to the control file;\n                                 the entry format is in \"run --help\")\n  --interactive-control-timeout <ms>  (default 300000; falls back to the usual\n                                 non-interactive behavior when no answer arrives)\n  --yes                          (approve non-critical permission requests automatically; critical\n                                 ones are refused with no terminal to ask. AUTO, the default, asks\n                                 nothing at all, so destructive commands run — use --mode run to\n                                 keep critical confirmations)\n  --allow-unlisted-model         (do not fail when the server answers as a different model\n                                 than --model asked for; without it such a run still prints\n                                 its answer but exits 2, so scripts notice the substitution)\n"
+    )
+}
+
+/// 원본 `subcommandHelp` — run/doctor/models/sessions 네 개.
+pub fn subcommand_help(command: &str) -> Option<&'static str> {
+    match command {
+        "run" => Some("Usage: connect-code-cli run <prompt> [options]\n       connect-code-cli run - [options]                         (read the prompt from standard input)\n       connect-code-cli run --prompt-file <absolute path> [options]\n\nSends one prompt (or a slash command such as \"/status\") to the configured model, prints the answer, and exits.\n\nWhere the prompt can come from (use exactly one):\n  <prompt>                   an argument. The operating system limits it (about 32,000 characters on Windows).\n  -                          standard input, until it ends: type prompt.txt | connect-code-cli run -\n                             UTF-8 (a BOM is removed) or UTF-16 with a BOM; at most 64 MB; not a terminal.\n  --prompt-file <path>       a regular file (not a link) given as an ABSOLUTE path; same encoding and size rules.\nEmpty input is refused (exit 2) before anything is sent.\n\nExit codes: 0 done · 1 the run or the slash command failed · 2 bad argument or the server answered as another model ·\n            130 interrupted (Ctrl+C).\n\nOutput: --output-format webview (default; messages for editor hosts) | tty (answer on stdout, progress on stderr) | json (one JSON event per line, always\nending with a \"summary\" line).\n\nAnswering permission and question cards without a terminal (--output-format json|webview, with --interactive-control):\n  Write a JSON file to the path given by --queue-control-file. It is read once and then removed. A host that writes\n  many messages should put one file per message in \"<that path without .json>.inbox/\".\n    { \"prompts\":   [ \"text\", { \"text\": \"…\", \"mode\": \"queue|inject|abort-redirect\", \"model\": \"id\" } ],\n      \"responses\": [\n        { \"kind\": \"permission\", \"requestId\": \"<requestId of the permission-request event>\",\n          \"approved\": true, \"reason\": \"optional\", \"rememberForRun\": true },\n        { \"kind\": \"question\", \"questionId\": \"<questionId of the user-question event>\", \"answer\": \"text\" }\n      ] }\n  \"approved\" must be a real boolean (a string is ignored); \"rememberForRun\" counts only when it is exactly true;\n  \"answer\" must not be empty. Entries that do not match this shape are ignored; an id that is unknown or already\n  answered is reported on stderr as \"[control] response for unknown or already-settled id …\".\n  \"prompts\" alone also works without --interactive-control. Without an answer within\n  --interactive-control-timeout (default 300000 ms) the usual non-interactive behavior applies.\n\nGlobal options (--config, --base-url/--server, --model, --cwd, --mode, …) are listed by `connect-code-cli help`.\n"),
+        "doctor" => Some("Usage: connect-code-cli doctor [--strict] [options]\n\nPrints a diagnostic report: the active profile and server (reachable or not, whether the configured model is served),\nthe context window probe, the data folder, the memory log, optional integrations and skills. Nothing is written\ninto the workspace.\n\nExit codes: 0 after printing the report, even when the server is off (the first line, \"doctor: ok\" or \"doctor: attention - …\",\ncarries the verdict). With --strict the exit code is 1 when that first line is not \"ok\" — for scripts and CI that must stop\non a failed diagnosis. 2 for a bad argument.\n\nGlobal options (--config, --base-url/--server, --model, --cwd, --mode, …) are listed by `connect-code-cli help`.\n"),
+        "models" => Some("Usage: connect-code-cli models [options]\n\nAsks the active server which models it serves and prints one id per line.\n\nExit codes: 0 listed · 1 the server did not answer (the message names the address) · 2 bad argument.\n\nGlobal options (--config, --base-url/--server, --model, --cwd, --mode, …) are listed by `connect-code-cli help`.\n"),
+        "sessions" => Some("Usage: connect-code-cli sessions list [--session <path>] [--cwd <path>]\n       connect-code-cli sessions export --session <path> --format markdown|json\n\n  list     one chat per line, tab separated: id, updated, file, workspace. Without --session it lists the chats stored\n           beside the default chat file (chats of every workspace share that folder); with --session <path> it lists the\n           chats stored beside that file. --cwd <path> keeps only the chats whose workspace is that folder (chats whose\n           workspace is unknown are left out; a note on stderr says how many).\n  export   prints the chat in --session <path> (default: the active chat) as Markdown or JSON.\n\nExit codes: 0 done · 1 the chat file is missing or unreadable · 2 bad argument.\n\nGlobal options (--config, --base-url/--server, --model, --cwd, --mode, …) are listed by `connect-code-cli help`.\n"),
+        _ => None,
+    }
+}
+
+impl CliArgs {
+    /// 파싱 실패는 `CliArgumentError` (exit 2). help/version 은 플래그로 표시하고 호출자가 처리한다.
+    pub fn parse(argv: &[String]) -> Result<Self, CliArgumentError> {
+        let mut a = CliArgs {
+            command: String::new(),
+            prompt: None,
+            prompt_file: None,
+            output_format: "json".into(),
+            host_language: None,
+            session: None,
+            control_file: None,
+            interactive_control: false,
+            terminal: false,
+            yes: false,
+            daemon: false,
+            cwd: None,
+            config: None,
+            client_instance: None,
+            context_store_disabled: false,
+            memory_log_disabled: false,
+            engine: None,
+            base_url: None,
+            model: None,
+            think: None,
+            top_p: None,
+            top_k: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            mode: None,
+            output_language: None,
+            asset_base: None,
+            session_action: None,
+            session_id: None,
+            session_title: None,
+            attach_input: None,
+            profile: None,
+            server: None,
+            format: None,
+            answer: None,
+            memory_log: None,
+            interrupt_mode: None,
+            tool_os: None,
+            strict: false,
+            help: false,
+            version: false,
+            help_target: None,
+            sessions_action: None,
+            max_iterations: None,
+            temperature: None,
+            timeout: None,
+            context_tokens: None,
+            phase_max_iterations: None,
+            auto_continue_until_complete: None,
+            max_auto_continues: None,
+            memory_rollup_after: None,
+            interactive_control_timeout: None,
+        };
+        let mut i = 0;
+        let mut positional: Vec<String> = Vec::new();
+        while i < argv.len() {
+            let arg = &argv[i];
+            match arg.as_str() {
+                "--prompt-file" => {
+                    i += 1;
+                    a.prompt_file = Some(PathBuf::from(argv.get(i).cloned().unwrap_or_default()));
+                }
+
+                "--host-language" => {
+                    i += 1;
+                    a.host_language = Some(argv.get(i).cloned().unwrap_or_default());
+                }
+
+                "--queue-control-file" => {
+                    i += 1;
+                    a.control_file = Some(PathBuf::from(argv.get(i).cloned().unwrap_or_default()));
+                }
+                "--interactive-control" => a.interactive_control = true,
+                "--terminal" => a.terminal = true,
+                "--yes" => a.yes = true,
+                "--daemon" | "--keep-alive" => a.daemon = true,
+                "--cwd" => {
+                    i += 1;
+                    a.cwd = Some(PathBuf::from(argv.get(i).cloned().unwrap_or_default()));
+                }
+                "--config" => {
+                    i += 1;
+                    a.config = Some(PathBuf::from(argv.get(i).cloned().unwrap_or_default()));
+                }
+                "--client-instance" => {
+                    i += 1;
+                    a.client_instance = Some(argv.get(i).cloned().unwrap_or_default());
+                }
+                "--context-store-disabled" => a.context_store_disabled = true,
+                "--memory-log-disabled" => a.memory_log_disabled = true,
+
+
+                "--model" => {
+                    i += 1;
+                    a.model = Some(argv.get(i).cloned().unwrap_or_default());
+                }
+
+
+
+                "--reasoning-effort" => {
+                    i += 1;
+                    a.reasoning_effort = Some(argv.get(i).cloned().unwrap_or_default());
+                }
+
+
+
+                "--asset-base" => {
+                    i += 1;
+                    a.asset_base = Some(argv.get(i).cloned().unwrap_or_default());
+                }
+                "--attach-input" => {
+                    i += 1;
+                    a.attach_input = Some(argv.get(i).cloned().unwrap_or_default());
+                }
+                "--session" => {
+                    i += 1;
+                    a.session = Some(PathBuf::from(session_path_value(
+                        &argv.get(i).cloned().unwrap_or_default(),
+                    )?));
+                }
+                "--base-url" => {
+                    i += 1;
+                    a.base_url = Some(assert_http_url(
+                        "--base-url",
+                        &argv.get(i).cloned().unwrap_or_default(),
+                    )?);
+                }
+                "--server" => {
+                    i += 1;
+                    a.server = Some(assert_http_url(
+                        "--server",
+                        &argv.get(i).cloned().unwrap_or_default(),
+                    )?);
+                }
+                "--engine" => {
+                    i += 1;
+                    a.engine = Some(enum_value(
+                        "engine",
+                        &argv.get(i).cloned().unwrap_or_default(),
+                        &["openai-compat", "anthropic"],
+                        None,
+                    )?);
+                }
+                "--mode" => {
+                    i += 1;
+                    a.mode = Some(enum_value(
+                        "mode",
+                        &argv.get(i).cloned().unwrap_or_default(),
+                        &["plan", "edit", "multi-edit", "run", "auto"],
+                        None,
+                    )?);
+                }
+                "--permission-mode" => {
+                    i += 1;
+                    a.permission_mode = Some(enum_value(
+                        "permission-mode",
+                        &argv.get(i).cloned().unwrap_or_default(),
+                        &["readOnly", "workspaceWrite", "dangerFullAccess"],
+                        None,
+                    )?);
+                }
+                "--output-language" => {
+                    i += 1;
+                    a.output_language = Some(enum_value(
+                        "output-language",
+                        &argv.get(i).cloned().unwrap_or_default(),
+                        &["auto", "ko", "en"],
+                        None,
+                    )?);
+                }
+                "--output-format" => {
+                    i += 1;
+                    a.output_format = enum_value(
+                        "output-format",
+                        &argv.get(i).cloned().unwrap_or_default(),
+                        &["tty", "json", "webview"],
+                        None,
+                    )?;
+                }
+                "--think" => {
+                    i += 1;
+                    a.think = Some(enum_value(
+                        "think",
+                        &argv.get(i).cloned().unwrap_or_default(),
+                        &["off", "auto", "xhigh", "medium", "low", "always", "mid"],
+                        Some(&["off", "auto", "low", "medium", "xhigh"]),
+                    )?);
+                }
+                "--top-p" => {
+                    i += 1;
+                    number_value("top-p", &argv.get(i).cloned().unwrap_or_default(), 0.0, 1.0)?;
+                    a.top_p = argv.get(i).cloned();
+                }
+                "--top-k" => {
+                    i += 1;
+                    number_value("top-k", &argv.get(i).cloned().unwrap_or_default(), 0.0, 100000.0)?;
+                    a.top_k = argv.get(i).cloned();
+                }
+                "--format" => {
+                    i += 1;
+                    a.format = Some(enum_value(
+                        "format",
+                        &argv.get(i).cloned().unwrap_or_default(),
+                        &["markdown", "json"],
+                        None,
+                    )?);
+                }
+                "--interrupt-mode" => {
+                    i += 1;
+                    a.interrupt_mode = Some(enum_value(
+                        "interrupt-mode",
+                        &argv.get(i).cloned().unwrap_or_default(),
+                        &["queue", "inject", "abort-redirect"],
+                        None,
+                    )?);
+                }
+                "--tool-os" => {
+                    i += 1;
+                    a.tool_os = Some(enum_value(
+                        "tool-os",
+                        &argv.get(i).cloned().unwrap_or_default(),
+                        &["windows", "mac", "linux"],
+                        None,
+                    )?);
+                }
+                "--profile" => {
+                    i += 1;
+                    a.profile = Some(argv.get(i).cloned().unwrap_or_default());
+                }
+                "--answer" => {
+                    i += 1;
+                    a.answer = Some(argv.get(i).cloned().unwrap_or_default());
+                }
+                "--memory-log" => {
+                    i += 1;
+                    a.memory_log = Some(argv.get(i).cloned().unwrap_or_default());
+                }
+                // help 가 광고하는 플래그 9종 — 원본은 받는다 (모르는 플래그는 exit 2).
+                // 값 검증은 원본 `numberValue`/`enumValue` 와 같은 자리에서 한다.
+                "--timeout" => {
+                    i += 1;
+                    let v = argv.get(i).cloned().unwrap_or_default();
+                    number_value("timeout", &v, 0.001, f64::MAX)?;
+                    a.timeout = Some(v);
+                }
+                "--context-tokens" => {
+                    i += 1;
+                    let v = argv.get(i).cloned().unwrap_or_default();
+                    number_value("context-tokens", &v, 1.0, f64::MAX)?;
+                    a.context_tokens = Some(v);
+                }
+                "--max-iterations" => {
+                    i += 1;
+                    let v = argv.get(i).cloned().unwrap_or_default();
+                    number_value("max-iterations", &v, 1.0, 999.0)?;
+                    a.max_iterations = Some(v);
+                }
+                "--phase-max-iterations" => {
+                    i += 1;
+                    let v = argv.get(i).cloned().unwrap_or_default();
+                    number_value("phase-max-iterations", &v, 1.0, 999.0)?;
+                    a.phase_max_iterations = Some(v);
+                }
+                "--auto-continue-until-complete" => {
+                    i += 1;
+                    let v = argv.get(i).cloned().unwrap_or_default();
+                    if v != "true" && v != "false" {
+                        return Err(CliArgumentError(format!(
+                            "Invalid value for --auto-continue-until-complete: expected true or false, got {v}"
+                        )));
+                    }
+                    a.auto_continue_until_complete = Some(v);
+                }
+                "--max-auto-continues" => {
+                    i += 1;
+                    let v = argv.get(i).cloned().unwrap_or_default();
+                    number_value("max-auto-continues", &v, 0.0, 1000.0)?;
+                    a.max_auto_continues = Some(v);
+                }
+                "--temperature" => {
+                    i += 1;
+                    let v = argv.get(i).cloned().unwrap_or_default();
+                    number_value("temperature", &v, 0.0, 2.0)?;
+                    a.temperature = Some(v);
+                }
+                "--memory-rollup-after" => {
+                    i += 1;
+                    let v = argv.get(i).cloned().unwrap_or_default();
+                    number_value("memory-rollup-after", &v, 0.0, f64::MAX)?;
+                    a.memory_rollup_after = Some(v);
+                }
+                "--interactive-control-timeout" => {
+                    i += 1;
+                    let v = argv.get(i).cloned().unwrap_or_default();
+                    number_value("interactive-control-timeout", &v, 1000.0, f64::MAX)?;
+                    a.interactive_control_timeout = Some(v);
+                }
+                "--strict" => a.strict = true,
+                "--help" => a.help = true,
+                "--version" => a.version = true,
+                "--allow-unlisted-model" | "--auto-answer-default" => {}
+                s if s.starts_with("--") => {
+                    // 원본은 모르는 플래그를 큰 소리로 거부한다 (exit 2).
+                    return Err(CliArgumentError(format!("Unknown option: {s}")));
+                }
+                _ => positional.push(arg.clone()),
+            }
+            i += 1;
+        }
+        if !positional.is_empty() {
+            a.command = positional[0].clone();
+            if a.command == "run" && positional.len() > 1 {
+                a.prompt = Some(positional[1..].join(" "));
+            }
+            if a.command == "help" && positional.len() > 1 {
+                a.help_target = Some(positional[1].clone());
+            }
+            if a.command == "sessions" && positional.len() > 1 {
+                a.sessions_action = Some(positional[1].clone());
+            }
+            if a.command == "ui-session" {
+                // ui-session new|restore|load <id>
+                if positional.len() > 1 {
+                    a.session_action = Some(positional[1].clone());
+                }
+                if positional.len() > 2 {
+                    a.session_id = Some(positional[2].clone());
+                }
+                if positional.len() > 3 {
+                    a.session_title = Some(positional[3].clone());
+                }
+            }
+        }
+        if a.command.is_empty() {
+            // 원본: 인자 없으면 전체 도움말 (exit 0).
+            a.help = true;
+        }
+        Ok(a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_run_with_prompt() {
+        let a = CliArgs::parse(&s(&[
+            "run",
+            "hello",
+            "--output-format",
+            "webview",
+            "--session",
+            "/tmp/s.json",
+            "--queue-control-file",
+            "/tmp/c.json",
+            "--interactive-control",
+            "--cwd",
+            "/tmp/ws",
+        ]))
+        .unwrap();
+        assert_eq!(a.command, "run");
+        assert_eq!(a.prompt.as_deref(), Some("hello"));
+        assert_eq!(a.output_format, "webview");
+        assert!(a.interactive_control);
+        assert_eq!(a.cwd.as_ref().unwrap(), std::path::Path::new("/tmp/ws"));
+    }
+
+    #[test]
+    fn unknown_flags_are_rejected() {
+        // 원본은 모르는 플래그를 큰 소리로 거부한다 (exit 2).
+        let e = CliArgs::parse(&s(&["run", "hi", "--bogus-flag", "x"])).unwrap_err();
+        assert!(e.0.contains("Unknown option: --bogus-flag"));
+    }
+
+    #[test]
+    fn bad_enum_value_is_rejected() {
+        let e = CliArgs::parse(&s(&["run", "hi", "--mode", "banana"])).unwrap_err();
+        assert!(e.0.contains("Invalid value for --mode: banana"));
+    }
+
+    #[test]
+    fn bad_number_value_is_rejected() {
+        let e = CliArgs::parse(&s(&["run", "hi", "--top-p", "abc"])).unwrap_err();
+        assert!(e.0.contains("Invalid value for --top-p"));
+    }
+
+    #[test]
+    fn help_and_version_are_flags() {
+        let a = CliArgs::parse(&s(&["--version"])).unwrap();
+        assert!(a.version);
+        let a = CliArgs::parse(&s(&["--help"])).unwrap();
+        assert!(a.help);
+        let a = CliArgs::parse(&s(&["help", "run"])).unwrap();
+        assert_eq!(a.help_target.as_deref(), Some("run"));
+        let a = CliArgs::parse(&s(&[])).unwrap();
+        assert!(a.help);
+    }
+
+    #[test]
+    fn good_values_still_parse() {
+        let a = CliArgs::parse(&s(&[
+            "run", "hi", "--mode", "auto", "--top-p", "0.5", "--top-k", "64",
+            "--permission-mode", "readOnly", "--engine", "anthropic", "--think", "low",
+            "--output-format", "json", "--output-language", "ko", "--format", "markdown",
+            "--interrupt-mode", "inject", "--tool-os", "windows", "--strict",
+            "--allow-unlisted-model", "--answer", "yes", "--profile", "p1",
+        ]))
+        .unwrap();
+        assert_eq!(a.mode.as_deref(), Some("auto"));
+        assert_eq!(a.top_p.as_deref(), Some("0.5"));
+        assert!(a.strict);
+    }
+
+    #[test]
+    fn ui_session_action() {
+        let a = CliArgs::parse(&s(&["ui-session", "load", "abc-123"])).unwrap();
+        assert_eq!(a.session_action.as_deref(), Some("load"));
+        assert_eq!(a.session_id.as_deref(), Some("abc-123"));
+    }
+}

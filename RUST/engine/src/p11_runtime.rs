@@ -1,0 +1,1071 @@
+//! C2·C3·C5·C13 — 원본 `src/config`/`src/providers`/`src/engine/runtime`/`src/skills` 의 미구현 핵심.
+//!
+//! - **ContextWindowRegistry** (C5) — `context_overflow` 오류에서 토큰 상한 학습 + 저장(TTL·LRU).
+//! - **ProviderRequestCoordinator** (C3) — 프로바이더별 동시 요청(레인) 조정 + 격리 쿨다운.
+//! - **settingsRegistry** (C2) — 설정 항목 레지스트리(타입·기본값·검증).
+//! - **SkillLoader / SkillIndex** (C13) — SKILL.md 파싱(frontmatter + 본문 절단) + 검색 인덱스.
+//!
+//! 원본의 async 대기·파일락·네트워크는 재구현하지 않는다 — 순수·결정적 핵심만.
+//! 기존 `p8_context::sha256_hex`·`skill::SkillStore` 재사용.
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+
+// ================================================================ ContextWindowRegistry (C5)
+
+/// 최소·최대 합리적 토큰 — 원본 `MIN_PLAUSIBLE_TOKENS`/`MAX_PLAUSIBLE_TOKENS`.
+pub const MIN_PLAUSIBLE_TOKENS: u32 = 1_000;
+pub const MAX_PLAUSIBLE_TOKENS: u32 = 10_000_000;
+/// 기본 TTL — 30일.
+pub const DEFAULT_WINDOW_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// 최대 엔트리 — 원본 `MAX_ENTRIES`.
+pub const MAX_WINDOW_ENTRIES: usize = 64;
+
+/// 윈도우 키 — 원본 `WindowKey`(핵심).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowKey {
+    pub profile_id: String,
+    pub engine: String,
+    pub effective_model: String,
+    pub provider_config_digest: String,
+}
+
+/// 학습된 윈도우 기록 — 원본 `ContextWindowRecord`(핵심).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ContextWindowRecord {
+    pub window_key_digest: String,
+    pub max_tokens: u32,
+    pub limit_kind: String, // "hard-max" | "observed-reject"
+    pub observed_at: u64,
+    pub updated_at: u64,
+    pub expires_at: u64,
+}
+
+/// 프로바이더 설정 다이제스트 — 원본 `providerConfigDigest`(16 hex).
+pub fn provider_config_digest(engine: &str, base_url: &str, model: &str) -> String {
+    let joined = format!("{engine}\u{0}{base_url}\u{0}{model}");
+    let h = crate::p8_context::sha256_hex(&joined);
+    h[..16].to_string()
+}
+
+/// 윈도우 키 다이제스트 — 원본 `windowKeyDigest`(16 hex).
+pub fn window_key_digest(key: &WindowKey) -> String {
+    let joined = format!(
+        "{}\u{0}{}\u{0}{}\u{0}{}",
+        key.profile_id, key.engine, key.effective_model, key.provider_config_digest
+    );
+    let h = crate::p8_context::sha256_hex(&joined);
+    h[..16].to_string()
+}
+
+/// `context_overflow` 오류에서 토큰 상한 추출 — 원본 `parseContextOverflowLimit`.
+/// "maximum context length is 8192 tokens" 같은 명확한 문구만. 모호한 숫자는 None.
+pub fn parse_context_overflow_limit(message: &str) -> Option<u32> {
+    if message.is_empty() {
+        return None;
+    }
+    // 패턴 1: "maximum context length is <n> tokens"
+    // 패턴 2: "context window (of|is) <n> tokens"
+    // 단순화: "context" 근처의 숫자(1k~10M)를 찾되, "maximum context length" / "context window" 키워드와 함께.
+    let lower = message.to_lowercase();
+    let keywords = ["maximum context length", "context window"];
+    for kw in &keywords {
+        if let Some(pos) = lower.find(kw) {
+            // 키워드 뒤 40자 안에서 첫 숫자 시퀀스(구분자 `,` 포함). 문자열 끝 상한.
+            let end = (pos + kw.len() + 40).min(lower.len());
+            let rest = &lower[pos + kw.len()..end];
+            if let Some((byte_idx, _)) = rest.char_indices().find(|(_, c)| c.is_ascii_digit()) {
+                let digits: String = rest[byte_idx..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == ',')
+                    .filter(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(n) = digits.parse::<u32>() {
+                    if n >= MIN_PLAUSIBLE_TOKENS && n <= MAX_PLAUSIBLE_TOKENS {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 적응형 윈도우 레지스트리 — 원본 `ContextWindowRegistry`(메모리 + JSON 파일).
+#[derive(Debug, Clone, Default)]
+pub struct ContextWindowRegistry {
+    records: HashMap<String, ContextWindowRecord>,
+}
+
+impl ContextWindowRegistry {
+    pub fn new() -> Self {
+        ContextWindowRegistry {
+            records: HashMap::new(),
+        }
+    }
+
+    /// 학습 기록 — `max_tokens` 합리적 범위여야 저장. 원본 `observe`.
+    pub fn observe(&mut self, key: &WindowKey, max_tokens: u32, now_ms: u64) -> bool {
+        if max_tokens < MIN_PLAUSIBLE_TOKENS || max_tokens > MAX_PLAUSIBLE_TOKENS {
+            return false;
+        }
+        let digest = window_key_digest(key);
+        let rec = ContextWindowRecord {
+            window_key_digest: digest.clone(),
+            max_tokens,
+            limit_kind: "hard-max".to_string(),
+            observed_at: now_ms,
+            updated_at: now_ms,
+            expires_at: now_ms + DEFAULT_WINDOW_TTL_MS,
+        };
+        self.records.insert(digest, rec);
+        self.prune_lru(now_ms);
+        true
+    }
+
+    /// 학습된 창 조회 — 만료된 것은 None. 원본 `lookup`.
+    pub fn lookup(&self, key: &WindowKey, now_ms: u64) -> Option<u32> {
+        let digest = window_key_digest(key);
+        self.records.get(&digest).and_then(|r| {
+            if r.expires_at > now_ms {
+                Some(r.max_tokens)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// LRU 정리 — `MAX_WINDOW_ENTRIES` 초과면 `updated_at` 오래된 것부터 제거.
+    fn prune_lru(&mut self, _now_ms: u64) {
+        if self.records.len() <= MAX_WINDOW_ENTRIES {
+            return;
+        }
+        let mut v: Vec<(String, ContextWindowRecord)> =
+            self.records.drain().collect();
+        v.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
+        v.truncate(MAX_WINDOW_ENTRIES);
+        for (k, r) in v {
+            self.records.insert(k, r);
+        }
+    }
+
+    /// JSON 저장 — `.connect-code/context-windows.json`.
+    pub fn save(&self, workspace: &Path) {
+        let dir = workspace.join(".connect-code");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let records: Vec<&ContextWindowRecord> = self.records.values().collect();
+        if let Ok(raw) = serde_json::to_string_pretty(&records) {
+            let _ = std::fs::write(dir.join("context-windows.json"), raw);
+        }
+    }
+
+    /// JSON 로드.
+    pub fn load(workspace: &Path) -> Self {
+        let path = workspace.join(".connect-code").join("context-windows.json");
+        let records: Vec<ContextWindowRecord> = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let mut reg = ContextWindowRegistry::new();
+        for r in records {
+            reg.records.insert(r.window_key_digest.clone(), r);
+        }
+        reg
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
+// ================================================================ ProviderRequestCoordinator (C3)
+
+/// 레인 상태 — 원본 `KeyState`(핵심).
+#[derive(Debug, Clone)]
+struct LaneState {
+    current_in_flight: u32,
+    total_requests: u64,
+    max_observed: u32,
+    quarantine_until: u64,
+}
+
+/// 프로바이더 요청 조정기 — 원본 `ProviderRequestCoordinator`(동기판).
+#[derive(Debug, Clone, Default)]
+pub struct ProviderRequestCoordinator {
+    lanes: HashMap<String, LaneState>,
+}
+
+impl ProviderRequestCoordinator {
+    pub fn new() -> Self {
+        ProviderRequestCoordinator {
+            lanes: HashMap::new(),
+        }
+    }
+
+    fn ensure(&mut self, key: &str) -> &mut LaneState {
+        self.lanes.entry(key.to_string()).or_insert_with(|| LaneState {
+            current_in_flight: 0,
+            total_requests: 0,
+            max_observed: 0,
+            quarantine_until: 0,
+        })
+    }
+
+    /// 요청 시작 — 슬롯 확보. 원본 `acquire`(동기판).
+    /// `max_in_flight` 초과면 `false`(대기 필요). 격리 중이면 `false`.
+    pub fn begin(&mut self, key: &str, max_in_flight: u32, now_ms: u64) -> bool {
+        let s = self.ensure(key);
+        if now_ms < s.quarantine_until {
+            return false; // 격리 중.
+        }
+        if s.current_in_flight >= max_in_flight {
+            return false; // 용량 도달.
+        }
+        s.current_in_flight += 1;
+        s.total_requests += 1;
+        s.max_observed = s.max_observed.max(s.current_in_flight);
+        true
+    }
+
+    /// 요청 종료 — 슬롯 반환. 원본 `end`.
+    pub fn end(&mut self, key: &str) {
+        if let Some(s) = self.lanes.get_mut(key) {
+            s.current_in_flight = s.current_in_flight.saturating_sub(1);
+        }
+    }
+
+    /// 격리 — 쿨다운. 원본 `quarantine`.
+    pub fn quarantine(&mut self, key: &str, cooldown_ms: u64, now_ms: u64) {
+        let s = self.ensure(key);
+        s.quarantine_until = now_ms + cooldown_ms;
+        // 격리 진입 시 슬롯 전부 해제.
+        s.current_in_flight = 0;
+    }
+
+    /// 최대 관찰 동시 요청. 원본 `maxObservedInFlight`.
+    pub fn max_observed_in_flight(&self, key: &str) -> u32 {
+        self.lanes.get(key).map(|s| s.max_observed).unwrap_or(0)
+    }
+
+    /// 통계 스냅샷 — 원본 `snapshot`(핵심 필드).
+    pub fn snapshot(&self) -> Vec<Value> {
+        self.lanes
+            .iter()
+            .map(|(k, s)| {
+                serde_json::json!({
+                    "capacityKey": k,
+                    "inFlight": s.current_in_flight,
+                    "totalRequests": s.total_requests,
+                    "maxObserved": s.max_observed,
+                    "quarantined": s.quarantine_until > 0,
+                })
+            })
+            .collect()
+    }
+
+    /// 리셋. 원본 `reset`.
+    pub fn reset(&mut self) {
+        self.lanes.clear();
+    }
+}
+
+/// 프로바이더 용량 키 — 원본 `providerCapacityKey`.
+pub fn provider_capacity_key(engine: &str, base_url: &str) -> String {
+    format!("{engine}|{base_url}")
+}
+
+// ================================================================ settingsRegistry (C2)
+
+/// 설정 항목 — 원본 `settingsRegistry`(핵심).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SettingEntry {
+    pub key: String,
+    pub r#type: &'static str, // "string" | "number" | "boolean"
+    pub default: Value,
+    pub description: String,
+}
+
+/// 설정 레지스트리 — 원본 `settingsRegistry`(생성 코드 핵심).
+#[derive(Debug, Clone, Default)]
+pub struct SettingsRegistry {
+    entries: Vec<SettingEntry>,
+}
+
+impl SettingsRegistry {
+    pub fn new() -> Self {
+        SettingsRegistry {
+            entries: Vec::new(),
+        }
+    }
+
+    /// 항목 등록.
+    pub fn register(
+        &mut self,
+        key: &str,
+        r#type: &'static str,
+        default: Value,
+        description: &str,
+    ) {
+        self.entries.push(SettingEntry {
+            key: key.to_string(),
+            r#type,
+            default,
+            description: description.to_string(),
+        });
+    }
+
+    /// 기본값 조회.
+    pub fn default_for(&self, key: &str) -> Option<&Value> {
+        self.entries.iter().find(|e| e.key == key).map(|e| &e.default)
+    }
+
+    /// 값 검증 — 타입 일치. 원본 `validate`(핵심).
+    pub fn validate(&self, key: &str, value: &Value) -> bool {
+        let Some(e) = self.entries.iter().find(|e| e.key == key) else {
+            return false; // 미등록.
+        };
+        match e.r#type {
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            _ => false,
+        }
+    }
+
+    /// 전체 목록.
+    pub fn list(&self) -> &[SettingEntry] {
+        &self.entries
+    }
+}
+
+// ================================================================ SkillLoader / SkillIndex (C13)
+
+/// 스킬 기록 — 원본 `SkillRecord`(핵심).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SkillRecord {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub path: String,
+    /// frontmatter `mcp:` 블록 — 원본 `SkillRecord.mcp`. 없으면 이 필드만 비어 있다
+    /// (잘못된 mcp 블록이 있어도 스킬 자체는 로드된다).
+    #[serde(default)]
+    pub mcp: Option<crate::p15_mcp_skill::SkillMcpConfig>,
+}
+
+/// 본문 상한 — 원본 `MAX_BODY_BYTES`(16KB).
+pub const MAX_SKILL_BODY_BYTES: usize = 16 * 1024;
+const TRUNCATION_FOOTER: &str = "\n…(skill body truncated)";
+
+/// SKILL.md 파싱 — 원본 `parseSkill`(frontmatter + 본문 절단).
+pub fn parse_skill(raw: &str, file: &str) -> Option<SkillRecord> {
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let mut name: Option<String> = None;
+    let mut description = String::new();
+    let mut mcp: Option<crate::p15_mcp_skill::SkillMcpConfig> = None;
+    let mut body_start = 0;
+    if lines.first().map(|l| l.trim() == "---").unwrap_or(false) {
+        if let Some(end) = lines[1..].iter().position(|l| l.trim() == "---") {
+            let end = end + 1;
+            let mut i = 1;
+            while i < end {
+                let line = lines[i];
+                if let Some((k, v)) = line.split_once(':') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    match k {
+                        "name" => name = Some(v.to_string()),
+                        "description" => description = v.to_string(),
+                        // 원본: `mcp:` 는 값이 없을 때만 인접 들여쓰기 블록을 모아 넘긴다.
+                        "mcp" if v.is_empty() => {
+                            let mut block: Vec<&str> = Vec::new();
+                            let mut j = i + 1;
+                            while j < end && lines[j].starts_with(' ') {
+                                block.push(lines[j].trim_start());
+                                j += 1;
+                            }
+                            mcp = parse_mcp_block(&block);
+                            i = j;
+                            continue;
+                        }
+                        _ => {} // 원본 assignFrontmatter 는 name/description 만 채운다.
+                    }
+                }
+                i += 1;
+            }
+            body_start = end + 1;
+        }
+    }
+    // 이름 없음이면 디렉터리 이름.
+    let name = name
+        .or_else(|| {
+            Path::new(file)
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+        })
+        .unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    let body: String = lines[body_start..].join("\n").trim().to_string();
+    if body.is_empty() {
+        return None;
+    }
+    // 절단 — footer 포함 상한.
+    let body = if body.len() > MAX_SKILL_BODY_BYTES {
+        let end = MAX_SKILL_BODY_BYTES
+            .saturating_sub(TRUNCATION_FOOTER.len())
+            .min(body.len());
+        // UTF-8 경계.
+        let mut e = end;
+        while e > 0 && !body.is_char_boundary(e) {
+            e -= 1;
+        }
+        format!("{}{}", &body[..e], TRUNCATION_FOOTER)
+    } else {
+        body
+    };
+    Some(SkillRecord {
+        name,
+        description,
+        body,
+        path: file.to_string(),
+        mcp,
+    })
+}
+
+/// frontmatter `mcp:` 블록 파싱 — 원본 `parseMcpBlock`. `name` 이 없으면 전체를
+/// 버린다 (잘못된 mcp 블록이 있어도 스킬 자체는 로드되고 mcp 만 없어짐).
+/// `args` 는 인라인 JSON 배열(["-y","pkg"]) 또는 멀티라인 YAML 리스트(- "-y") 둘 다 지원.
+fn parse_mcp_block(block: &[&str]) -> Option<crate::p15_mcp_skill::SkillMcpConfig> {
+    let mut name = String::new();
+    let mut transport = String::new();
+    let mut command: Option<String> = None;
+    let mut args: Vec<String> = Vec::new();
+    let mut url: Option<String> = None;
+    let mut i = 0;
+    while i < block.len() {
+        let line = block[i];
+        if let Some((k, v)) = line.split_once(':') {
+            let v = v.trim();
+            match k.trim() {
+                "name" => name = v.to_string(),
+                "transport" => transport = v.to_string(),
+                "command" => command = Some(v.to_string()),
+                "url" => url = Some(v.to_string()),
+                "args" => {
+                    if let Some(json_part) = v.strip_prefix('[') {
+                        // 인라인 JSON 배열 — 닫는 ] 까지 모은다 (블록이 한 줄로 잘려있지 않게).
+                        let joined = block[i..].iter().fold(String::new(), |acc, l| acc + l.trim_end());
+                        if let Some(end) = joined.find(']') {
+                            let src = &joined[joined.find('[').unwrap_or(0)..=end];
+                            if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(src) {
+                                args = items.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+                            }
+                        }
+                        let _ = json_part;
+                    } else if v.is_empty() {
+                        // 멀티라인 YAML 리스트.
+                        let mut j = i + 1;
+                        while j < block.len() {
+                            let item = block[j].trim();
+                            if let Some(rest) = item.strip_prefix("- ") {
+                                args.push(rest.trim_matches('"').trim_matches('\'').to_string());
+                            } else {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if name.is_empty() {
+        return None;
+    }
+    Some(crate::p15_mcp_skill::SkillMcpConfig {
+        name,
+        transport: if transport.is_empty() { "stdio".to_string() } else { transport },
+        command,
+        args,
+        url,
+    })
+}
+
+/// 스킬 인덱스 — 원본 `SkillIndex`(검색).
+#[derive(Debug, Clone, Default)]
+pub struct SkillIndex {
+    skills: Vec<SkillRecord>,
+}
+
+impl SkillIndex {
+    pub fn new() -> Self {
+        SkillIndex { skills: Vec::new() }
+    }
+
+    pub fn add(&mut self, record: SkillRecord) {
+        if !record.path.is_empty() && self.skills.iter().any(|s| s.path == record.path) {
+            return;
+        }
+        self.skills.push(record);
+    }
+
+    /// 비활성화된 스킬 이름(소문자 비교)을 인덱스에서 제외한다.
+    pub fn retain_enabled(&mut self, disabled_names: &[String]) {
+        if disabled_names.is_empty() {
+            return;
+        }
+        let lowered: std::collections::HashSet<String> = disabled_names
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.skills
+            .retain(|s| !lowered.contains(&s.name.trim().to_lowercase()));
+    }
+
+    /// 검색 — 원본 `SkillIndex.search` 규칙: 이름 일치 ×3, 설명 ×2, 본문 ×1 가중치.
+    /// 0점 초과만, 내림차순.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<&SkillRecord> {
+        let q = query.to_lowercase();
+        let mut scored: Vec<(usize, &SkillRecord)> = self
+            .skills
+            .iter()
+            .map(|s| (score_skill(s, &q), s))
+            .filter(|(sc, _)| *sc > 0)
+            .collect();
+        scored.sort_by_key(|(sc, _)| std::cmp::Reverse(*sc));
+        scored.truncate(limit);
+        scored.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// `SkillSearchInput` 검색 — 명세 규칙 그대로 (이름 → 정확 일치, 없으면 접두어).
+    /// `name`만 있고 `query`가 없으면 기본 1, 그 외 기본 5 (1~20 clamp).
+    /// 이름 정확 일치 + 결과 정확히 1개일 때만 전체 본문, 그 외 4KB 발췌.
+    pub fn search_input(&self, name: &str, query: &str, limit: Option<usize>) -> Value {
+        let mut pool: Vec<&SkillRecord> = if self.skills.is_empty() {
+            Vec::new()
+        } else if !name.is_empty() {
+            let n = name.to_lowercase();
+            let exact: Vec<&SkillRecord> = self
+                .skills
+                .iter()
+                .filter(|s| s.name.to_lowercase() == n)
+                .collect();
+            if !exact.is_empty() {
+                exact
+            } else {
+                self.skills
+                    .iter()
+                    .filter(|s| s.name.to_lowercase().starts_with(&n))
+                    .collect()
+            }
+        } else {
+            self.skills.iter().collect()
+        };
+        if !query.is_empty() {
+            let q = query.to_lowercase();
+            let mut scored: Vec<(usize, &SkillRecord)> = pool
+                .iter()
+                .map(|s| (score_skill(s, &q), *s))
+                .filter(|(sc, _)| *sc > 0)
+                .collect();
+            scored.sort_by_key(|(sc, _)| std::cmp::Reverse(*sc));
+            pool = scored.into_iter().map(|(_, s)| s).collect();
+        }
+        let limit = limit
+            .unwrap_or(if !name.is_empty() && query.is_empty() { 1 } else { 5 })
+            .clamp(1, 20);
+        pool.truncate(limit);
+        // 이름 정확 일치 + 정확히 1개일 때만 전체 본문.
+        let full_body = !name.is_empty()
+            && pool.len() == 1
+            && pool[0].name.to_lowercase() == name.to_lowercase();
+        let matches: Vec<Value> = pool
+            .iter()
+            .map(|s| json!({
+                "id": s.name,
+                "path": s.path,
+                "name": s.name,
+                "description": s.description,
+                "body": if full_body { s.body.clone() } else { excerpt(&s.body) },
+            }))
+            .collect();
+        json!({
+            "matches": matches,
+            "total": matches.len(),
+            "truncated": false,
+            "message": if self.skills.is_empty() {
+                "No skills loaded — add a SKILL.md under a skills path or .connect-code/skills/generated (promoted)."
+            } else {
+                ""
+            },
+        })
+    }
+
+    /// 원본 `addPromotedGenerated` — 생성 스킬 저장소에서 promoted 항목만 병합
+    /// (이름 미충돌 시, 기존 스킬 우선). 본문 없으면 설명으로 대체. 추가된 수 반환.
+    pub fn add_promoted_generated(&mut self, workspace: &Path) -> usize {
+        let store = crate::p6_stores::GeneratedSkillStore::load(workspace);
+        let mut added = 0;
+        for e in store.promoted() {
+            if self.skills.iter().any(|s| s.name == e.name) {
+                continue; // 기존 스킬 우선.
+            }
+            // 원본 항목에는 본문이 없으면 설명으로 대체한다 — Rust 포터는 설명만 갖는다.
+            let body = e.description.clone();
+            self.skills.push(SkillRecord {
+                name: e.name.clone(),
+                description: e.description.clone(),
+                body,
+                path: format!(".connect-code/skills/generated/{}", e.name),
+                // 생성 스킬에는 mcp 가 없다 (원본 GeneratedSkillEntry 도 필드 없음).
+                mcp: None,
+            });
+            added += 1;
+        }
+        added
+    }
+
+    pub fn list(&self) -> &[SkillRecord] {
+        &self.skills
+    }
+}
+
+/// 명세 가중치 — 이름 ×3, 설명 ×2, 본문 ×1 (부분일치 횟수).
+fn score_skill(record: &SkillRecord, q_lower: &str) -> usize {
+    if q_lower.is_empty() {
+        return 0;
+    }
+    let count = |hay: &str| hay.to_lowercase().matches(q_lower).count();
+    count(&record.name) * 3 + count(&record.description) * 2 + count(&record.body)
+}
+
+/// 발췌본 상한 — 원본 `BODY_EXCERPT_BYTES`(4KB).
+pub const BODY_EXCERPT_BYTES: usize = 4 * 1024;
+
+fn excerpt(body: &str) -> String {
+    if body.len() <= BODY_EXCERPT_BYTES {
+        return body.to_string();
+    }
+    let mut e = BODY_EXCERPT_BYTES;
+    while e > 0 && !body.is_char_boundary(e) {
+        e -= 1;
+    }
+    body[..e].to_string()
+}
+
+/// 외부 스킬 로더 — 원본 `SkillLoader`(디렉터리 스캔 + 로드).
+#[derive(Debug, Clone, Default)]
+pub struct SkillLoader {
+    index: SkillIndex,
+    loaded_paths: Vec<String>,
+}
+
+impl SkillLoader {
+    pub fn new() -> Self {
+        SkillLoader {
+            index: SkillIndex::new(),
+            loaded_paths: Vec::new(),
+        }
+    }
+
+    /// 스킬 디렉터리 스캔 — 모든 SKILL.md 파일 로드.
+    /// 원본 `SkillLoader.loadFromDirectory`.
+    pub fn load_from_directory(&mut self, dir: &Path) -> Result<usize, String> {
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| format!("Failed to read directory '{}': {}", dir.display(), e))?;
+        let mut count = 0;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
+            let path = entry.path();
+            if path.is_dir() {
+                // 하위 디렉터리에서 SKILL.md 찾기.
+                let skill_file = path.join("SKILL.md");
+                if skill_file.exists() {
+                    match self.load_skill_file(&skill_file) {
+                        Ok(_) => count += 1,
+                        Err(e) => {
+                            eprintln!("Warning: failed to load skill from {}: {}", skill_file.display(), e);
+                        }
+                    }
+                }
+            } else if path.file_name().map(|n| n.to_string_lossy() == "SKILL.md").unwrap_or(false) {
+                // 디렉터리 루트의 SKILL.md.
+                match self.load_skill_file(&path) {
+                    Ok(_) => count += 1,
+                    Err(e) => {
+                        eprintln!("Warning: failed to load skill from {}: {}", path.display(), e);
+                    }
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    /// 단일 스킬 파일 로드 — 원본 `SkillLoader.loadSkillFile`.
+    pub fn load_skill_file(&mut self, file: &Path) -> Result<SkillRecord, String> {
+        let raw = std::fs::read_to_string(file)
+            .map_err(|e| format!("Failed to read '{}': {}", file.display(), e))?;
+        let record = parse_skill(&raw, &file.to_string_lossy())
+            .ok_or_else(|| format!("Failed to parse skill from '{}'", file.display()))?;
+        // 중복 체크 — 이름이 이미 있으면 건너뛰기.
+        let existing = self.index.search(&record.name, 1);
+        if !existing.is_empty() {
+            return Err(format!("Skill '{}' already loaded", record.name));
+        }
+        self.index.add(record.clone());
+        self.loaded_paths.push(record.path.clone());
+        Ok(record)
+    }
+
+    /// 검색 — 원본 `SkillLoader.search`.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<&SkillRecord> {
+        self.index.search(query, limit)
+    }
+
+    /// 전체 목록 — 원본 `SkillLoader.list`.
+    pub fn list(&self) -> &[SkillRecord] {
+        self.index.list()
+    }
+
+    /// 로드된 스킬 수.
+    pub fn loaded_count(&self) -> usize {
+        self.index.list().len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_overflow_limit_clear_phrase() {
+        assert_eq!(
+            parse_context_overflow_limit("maximum context length is 8192 tokens"),
+            Some(8192)
+        );
+        assert_eq!(
+            parse_context_overflow_limit("context window is 128,000 tokens"),
+            Some(128_000)
+        );
+        // 모호한 오류 — None.
+        assert_eq!(parse_context_overflow_limit("prompt is too long"), None);
+        assert_eq!(parse_context_overflow_limit(""), None);
+        // 범위 외 — None.
+        assert_eq!(
+            parse_context_overflow_limit("maximum context length is 500 tokens"),
+            None
+        );
+    }
+
+    #[test]
+    fn window_digests_stable() {
+        let d1 = provider_config_digest("openai-compat", "http://x", "m1");
+        let d2 = provider_config_digest("openai-compat", "http://x", "m1");
+        assert_eq!(d1, d2);
+        assert_eq!(d1.len(), 16);
+        // 다른 모델 — 다른 다이제스트.
+        let d3 = provider_config_digest("openai-compat", "http://x", "m2");
+        assert_ne!(d1, d3);
+        let key = WindowKey {
+            profile_id: "p".into(),
+            engine: "openai-compat".into(),
+            effective_model: "m1".into(),
+            provider_config_digest: d1,
+        };
+        let kd = window_key_digest(&key);
+        assert_eq!(kd.len(), 16);
+    }
+
+    #[test]
+    fn window_registry_observe_lookup() {
+        let mut reg = ContextWindowRegistry::new();
+        let key = WindowKey {
+            profile_id: "p".into(),
+            engine: "openai-compat".into(),
+            effective_model: "m1".into(),
+            provider_config_digest: provider_config_digest("openai-compat", "http://x", "m1"),
+        };
+        assert!(reg.observe(&key, 32_000, 1000));
+        assert_eq!(reg.lookup(&key, 2000), Some(32_000));
+        // 만료 후 — None.
+        assert_eq!(reg.lookup(&key, 1000 + DEFAULT_WINDOW_TTL_MS + 1), None);
+        // 범위 외 — 저장 안 됨.
+        assert!(!reg.observe(&key, 100, 1000));
+    }
+
+    #[test]
+    fn window_registry_save_load() {
+        let root = std::env::temp_dir().join(format!("connect-winreg-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&root);
+        let mut reg = ContextWindowRegistry::new();
+        let key = WindowKey {
+            profile_id: "p".into(),
+            engine: "e".into(),
+            effective_model: "m".into(),
+            provider_config_digest: "d".into(),
+        };
+        reg.observe(&key, 64_000, 1000);
+        reg.save(&root);
+        let loaded = ContextWindowRegistry::load(&root);
+        assert_eq!(loaded.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn coordinator_begin_end() {
+        let mut c = ProviderRequestCoordinator::new();
+        let k = provider_capacity_key("openai-compat", "http://x");
+        assert!(c.begin(&k, 2, 1000));
+        assert!(c.begin(&k, 2, 1000));
+        assert!(!c.begin(&k, 2, 1000)); // 용량 도달.
+        c.end(&k);
+        assert!(c.begin(&k, 2, 1000)); // 슬롯 반환 후.
+        assert_eq!(c.max_observed_in_flight(&k), 2);
+    }
+
+    #[test]
+    fn coordinator_quarantine() {
+        let mut c = ProviderRequestCoordinator::new();
+        let k = "k1";
+        c.quarantine(k, 5000, 1000);
+        assert!(!c.begin(k, 5, 2000)); // 격리 중.
+        assert!(c.begin(k, 5, 7000)); // 격리 해제 후.
+        let snap = c.snapshot();
+        assert!(snap.iter().any(|s| s["capacityKey"] == "k1"));
+    }
+
+    #[test]
+    fn settings_registry_validate() {
+        let mut reg = SettingsRegistry::new();
+        reg.register("model", "string", serde_json::json!("qwen"), "model name");
+        reg.register("maxTokens", "number", serde_json::json!(4096), "max tokens");
+        reg.register("verbose", "boolean", serde_json::json!(false), "verbose");
+        assert!(reg.validate("model", &serde_json::json!("x")));
+        assert!(!reg.validate("model", &serde_json::json!(123)));
+        assert!(reg.validate("maxTokens", &serde_json::json!(100)));
+        assert!(!reg.validate("maxTokens", &serde_json::json!("100")));
+        assert!(reg.validate("verbose", &serde_json::json!(true)));
+        // 미등록 — false.
+        assert!(!reg.validate("unknown", &serde_json::json!("x")));
+        assert_eq!(reg.default_for("model"), Some(&serde_json::json!("qwen")));
+    }
+
+    #[test]
+    fn parse_skill_frontmatter() {
+        let raw = "---\nname: my-skill\ndescription: does X\n---\n# Body\ncontent here";
+        let rec = parse_skill(raw, "/skills/my-skill/SKILL.md").unwrap();
+        assert_eq!(rec.name, "my-skill");
+        assert_eq!(rec.description, "does X");
+        assert!(rec.body.contains("content here"));
+        // frontmatter 없음 — 디렉터리 이름.
+        let rec2 = parse_skill("# Just body", "/skills/other/SKILL.md").unwrap();
+        assert_eq!(rec2.name, "other");
+        // 빈 본문 — None.
+        assert!(parse_skill("---\nname: x\n---\n", "/skills/x/SKILL.md").is_none());
+    }
+
+    #[test]
+    fn parse_skill_truncation() {
+        let big = "a".repeat(MAX_SKILL_BODY_BYTES + 100);
+        let rec = parse_skill(&format!("---\nname: big\n---\n{big}"), "/skills/big/SKILL.md").unwrap();
+        assert!(rec.body.len() <= MAX_SKILL_BODY_BYTES);
+        assert!(rec.body.ends_with(TRUNCATION_FOOTER));
+    }
+
+    #[test]
+    fn skill_index_search() {
+        let mut idx = SkillIndex::new();
+        idx.add(SkillRecord {
+            name: "deploy".into(),
+            description: "deploy to prod".into(),
+            body: "run deploy".into(),
+            path: "a".into(),
+            mcp: None,
+        });
+        idx.add(SkillRecord {
+            name: "test".into(),
+            description: "run tests".into(),
+            body: "cargo test".into(),
+            path: "b".into(),
+            mcp: None,
+        });
+        let r = idx.search("deploy", 5);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].name, "deploy");
+        let r2 = idx.search("nope", 5);
+        assert!(r2.is_empty());
+    }
+
+    /// 명세 규칙: frontmatter `mcp:` 블록 → SkillRecord.mcp. name 없으면 mcp 만 버린다
+    /// (스킬 자체는 로드). args 는 인라인 JSON 배열 · 멀티라인 YAML 리스트 둘 다.
+    #[test]
+    fn parse_skill_mcp_block() {
+        // 인라인 JSON args.
+        let raw = "---\nname: its-mcp\ndescription: d\nmcp:\n  name: its-mcp\n  transport: http\n  url: https://example.com/mcp\n  args: [\"-y\", \"pkg\"]\n---\nbody text";
+        let r = parse_skill(raw, "f.md").unwrap();
+        let mcp = r.mcp.clone().expect("mcp 블록이 파싱돼야 한다");
+        assert_eq!(mcp.name, "its-mcp");
+        assert_eq!(mcp.transport, "http");
+        assert_eq!(mcp.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(mcp.args, vec!["-y", "pkg"]);
+        // 멀티라인 YAML 리스트 args.
+        let raw2 = "---\nname: yaml-args\nmcp:\n  name: srv\n  command: node\n  args:\n    - \"-y\"\n    - \"pkg2\"\n---\nbody";
+        let r2 = parse_skill(raw2, "g.md").unwrap();
+        let mcp2 = r2.mcp.clone().unwrap();
+        assert_eq!(mcp2.command.as_deref(), Some("node"));
+        assert_eq!(mcp2.args, vec!["-y", "pkg2"]);
+        assert_eq!(mcp2.transport, "stdio", "transport 없으면 기본 stdio");
+        // name 없는 mcp 블록 — 스킬은 로드되고 mcp 만 없다.
+        let raw3 = "---\nname: orphan\nmcp:\n  transport: http\n  url: https://example.com\n---\nbody";
+        let r3 = parse_skill(raw3, "h.md").unwrap();
+        assert!(r3.mcp.is_none(), "name 없는 mcp 블록은 통째로 버려야 한다");
+        // mcp 없는 스킬.
+        let r4 = parse_skill("---\nname: plain\n---\nbody", "i.md").unwrap();
+        assert!(r4.mcp.is_none());
+    }
+
+    /// 명세 규칙: 이름 ×3 > 설명 ×2 > 본문 ×1 — 점수 순으로 정렬된다.
+    #[test]
+    fn search_input_scores_by_weight() {
+        let mut idx = SkillIndex::new();
+        // 이름 일치 1회 = 3점.
+        idx.add(SkillRecord { name: "beta alpha".into(), description: "x".into(), body: "x".into(), path: "a".into(), mcp: None });
+        // 설명 일치 2회 = 4점 → 이름 일치보다 위에 있어야 한다.
+        idx.add(SkillRecord { name: "zeta".into(), description: "beta beta".into(), body: "x".into(), path: "b".into(), mcp: None });
+        let r = idx.search_input("", "beta", None);
+        assert_eq!(r["total"], 2);
+        assert_eq!(r["matches"][0]["name"], "zeta", "설명이 2회 일치한 쪽이 먼저 나와야 한다");
+        // 이름 정확 일치 + 결과 1개 → 전체 본문.
+        let r2 = idx.search_input("beta alpha", "", None);
+        assert_eq!(r2["total"], 1);
+        assert_eq!(r2["matches"][0]["body"], "x");
+        // 이름이 없으면 본문을 발췌로 반환 (여기선 본문이 짧아 동일).
+        // 빈 인덱스 — 안내 메시지.
+        let empty = SkillIndex::new();
+        let r3 = empty.search_input("", "beta", None);
+        assert_eq!(r3["total"], 0);
+        assert!(r3["message"].as_str().unwrap_or("").contains("No skills loaded"));
+    }
+
+    /// 명세 규칙: 이름만 있고 query 없으면 기본 1개.
+    #[test]
+    fn search_input_name_only_defaults_to_one() {
+        let mut idx = SkillIndex::new();
+        idx.add(SkillRecord { name: "rel".into(), description: "a".into(), body: "b".into(), path: "a".into(), mcp: None });
+        idx.add(SkillRecord { name: "rel2".into(), description: "a".into(), body: "b".into(), path: "b".into(), mcp: None });
+        let r = idx.search_input("rel", "", None);
+        // 접두어 매치로 2개가 풀에 오르지만 limit 기본 1.
+        assert_eq!(r["total"], 1);
+        assert_eq!(r["matches"][0]["name"], "rel");
+    }
+
+    /// 명세 규칙: promoted 항목만 병합, 이름 미충돌 시, 기존 스킬 우선.
+    #[test]
+    fn add_promoted_generated_merges_only_promoted() {
+        let root = std::env::temp_dir().join(format!("connect-gen-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&root);
+        let mut store = crate::p6_stores::GeneratedSkillStore::default();
+        store.add("gen-a", "promoted desc", "").unwrap();
+        store.promote("gen-a");
+        store.add("gen-b", "draft desc", "").unwrap(); // draft — 병합 대상 아님
+        store.save(&root).unwrap();
+        let mut idx = SkillIndex::new();
+        idx.add(SkillRecord { name: "existing".into(), description: "d".into(), body: "b".into(), path: "p".into(), mcp: None });
+        let added = idx.add_promoted_generated(&root);
+        assert_eq!(added, 1, "promoted 1건만 병합돼야 한다");
+        assert_eq!(idx.list().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// G-04 파이프라인 — SKILL.md frontmatter mcp → SkillIndex → SkillMcpManager.
+    #[test]
+    fn skill_index_feeds_mcp_manager() {
+        let root = std::env::temp_dir().join(format!("connect-p5-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&root);
+        let d = root.join("with-mcp");
+        let _ = std::fs::create_dir_all(&d);
+        std::fs::write(
+            d.join("SKILL.md"),
+            "---\nname: with-mcp\ndescription: has embedded mcp\nmcp:\n  name: srv-a\n  transport: http\n  url: https://example.com/mcp\n---\nbody",
+        )
+        .unwrap();
+        let d2 = root.join("no-mcp");
+        let _ = std::fs::create_dir_all(&d2);
+        std::fs::write(d2.join("SKILL.md"), "---\nname: no-mcp\ndescription: plain\n---\nbody").unwrap();
+        let mut loader = SkillLoader::new();
+        assert_eq!(loader.load_from_directory(&root).unwrap(), 2);
+        let mgr = crate::p15_mcp_skill::SkillMcpManager::from_skill_index(&loader.index);
+        // 원본 listAll: .mcp 있는 스킬만.
+        let entries = mgr.list_all();
+        assert_eq!(entries.len(), 1, "mcp 있는 스킬만 목록에 올라야 한다");
+        assert_eq!(entries[0].skill_name, "with-mcp");
+        assert_eq!(entries[0].status, "stopped");
+        // http + 퍼블릭 URL — start 통과 (SSRF 아님).
+        assert!(mgr_clone_start(&entries[0].config));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn mgr_clone_start(cfg: &crate::p15_mcp_skill::SkillMcpConfig) -> bool {
+        let mut m = crate::p15_mcp_skill::SkillMcpManager::new();
+        m.register("x", cfg.clone());
+        m.start("x").is_ok()
+    }
+
+    #[test]
+    fn skill_loader_load_from_directory() {
+        let root = std::env::temp_dir().join(format!("connect-skills-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&root);
+        // 스킬 디렉터리 생성.
+        let skill_dir = root.join("my-skill");
+        let _ = std::fs::create_dir_all(&skill_dir);
+        let skill_file = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_file,
+            "---\nname: my-skill\ndescription: test skill\n---\n# My Skill\nBody content",
+        )
+        .unwrap();
+        // 로더 테스트.
+        let mut loader = SkillLoader::new();
+        let count = loader.load_from_directory(&root).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(loader.loaded_count(), 1);
+        let results = loader.search("my-skill", 5);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "my-skill");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skill_loader_duplicate_name() {
+        let root = std::env::temp_dir().join(format!("connect-skills2-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&root);
+        let skill_dir = root.join("skill1");
+        let _ = std::fs::create_dir_all(&skill_dir);
+        let skill_file = skill_dir.join("SKILL.md");
+        std::fs::write(&skill_file, "---\nname: same\n---\nBody 1").unwrap();
+        let skill_dir2 = root.join("skill2");
+        let _ = std::fs::create_dir_all(&skill_dir2);
+        let skill_file2 = skill_dir2.join("SKILL.md");
+        std::fs::write(&skill_file2, "---\nname: same\n---\nBody 2").unwrap();
+        let mut loader = SkillLoader::new();
+        loader.load_from_directory(&root).unwrap();
+        // 중복 이름 — 첫 번째만 로드.
+        assert_eq!(loader.loaded_count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

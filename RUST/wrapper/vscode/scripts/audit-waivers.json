@@ -1,0 +1,32 @@
+{
+  "$comment": [
+    "scripts/audit-shipped.mjs 가 읽는 예외 목록이다. 형식과 규칙은 그 파일 머리에 있다.",
+    "패키지 이름이 아니라 **권고 ID** 로 건다 — 같은 패키지에 새 권고가 나오면 여전히 막힌다.",
+    "만료일이 지나면 게이트가 실패한다. 연장하려면 이유를 다시 읽고 날짜를 고친다.",
+    "`guard` 는 이 예외가 성립하는 조건이다. 그 패턴이 코드에 나타나면 예외가 무너진다."
+  ],
+  "waivers": [
+    {
+      "id": "GHSA-hfvx-25r5-qc3w",
+      "package": "fabric",
+      "title": "Fabric.js Affected by Stored XSS via SVG Export (<7.2.0)",
+      "reason": "취약한 경로는 SVG 직렬화(toSVG)다. 이 앱은 그것을 어디서도 부르지 않는다 — 이미지 내보내기는 png·jpeg·webp 뿐이고(CoworkImageExportService), .svg 는 미리보기 대상에서도 일부러 빠져 있다(previewableImages). 게다가 렌더러는 CSP script-src 'self' + sandbox + contextIsolation 이다. 수정판(7.x)은 메이저 업그레이드라 CanvasEditor 이전을 따로 진행한다. 2026-10-23 재검토: fabric 은 아직 6.9.1 이고 guard 패턴(toSVG)은 desktop/src · src 어디에도 없다 — 조건이 그대로라 30일 연장한다.",
+      "until": "2026-11-22",
+      "guard": {
+        "pattern": "\\btoSVG\\b",
+        "paths": ["desktop/src", "src"]
+      }
+    },
+    {
+      "id": "GHSA-mrhx-c7xc-m3w5",
+      "package": "zod",
+      "title": "Zod can exhaust memory while validating oversized constrained collections (<4.6.6)",
+      "reason": "취약한 경로는 길이 제한 없는 배열 스키마에 아주 큰 배열을 넣어 실패 원소마다 오류 객체가 쌓이는 것이다. 이 앱에서 zod 를 import 하는 곳은 desktop/src/ipc/schemas.ts 하나이고, 그 입력은 앱 자신의 렌더러가 보내는 IPC 다 — 렌더러는 CSP script-src 'self' + sandbox + contextIsolation 이라 렌더러가 먼저 장악되어야 닿는다. 엔진(src/)은 모델·네트워크 입력을 zod 로 검증하지 않는다. 수정판(4.6.6+)은 메이저 업그레이드라 zod 4 이전을 따로 진행한다. 2026-10-24 사용자 결정으로 30일 예외.",
+      "until": "2026-11-23",
+      "guard": {
+        "pattern": "from ['\"]zod['\"]|require\\(['\"]zod['\"]\\)",
+        "paths": ["src", "desktop/src/agent", "desktop/src/main", "desktop/src/preload", "desktop/src/renderer"]
+      }
+    }
+  ]
+}

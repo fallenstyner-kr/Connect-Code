@@ -1,0 +1,16 @@
+# A-1 차분 시험 도구 — vsix_plan/05-Rust-구현상세 §1.
+#
+# 하는 일: 원본 out/cli.js 와 connect-engine.exe 에 같은 입력을 넣고
+# stdout·stderr·종료코드를 줄 단위로 나란히 놓는다. A-2 이하 검증이 여기에 매여 있다.
+#
+# 의존성 0 (신규) — std + 이미 있는 workspace dep (AGENTS.md §12 게이트에 걸리지 않게).
+[package]
+name = "connect-difftool"
+description = "CONNECT Code A-1 difftool — 원본 CLI 와 Rust 엔진 출력을 줄 단위로 나란히 놓는다"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }

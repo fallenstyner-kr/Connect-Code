@@ -1,0 +1,567 @@
+{
+  "//": "Classification the generator cannot infer from package.json. Merged by scripts/generate-settings-registry.mjs. GUI_Plan 32 §6.1.2.",
+  "defaults": {
+    "category": "advanced",
+    "tier": "advanced",
+    "scopes": [
+      "user",
+      "workspace"
+    ],
+    "rendererWritable": true
+  },
+  "//byPrefix": "Longest matching prefix wins. Categories match GUI_Plan 32 §7.2.",
+  "byPrefix": {
+    "generation.": {
+      "category": "model",
+      "tier": "basic"
+    },
+    "anthropic.": {
+      "category": "model",
+      "tier": "basic"
+    },
+    "contextWindow.": {
+      "category": "model",
+      "tier": "basic"
+    },
+    "contextStore.": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "toolOutput.": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "smartRouter.": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "runtime.": {
+      "category": "execution",
+      "tier": "basic"
+    },
+    "retry.": {
+      "category": "execution",
+      "tier": "advanced"
+    },
+    "run.": {
+      "category": "execution",
+      "tier": "basic"
+    },
+    "sessions.": {
+      "category": "execution",
+      "tier": "basic"
+    },
+    "outputVisibility.": {
+      "category": "execution",
+      "tier": "basic"
+    },
+    "permissions.": {
+      "category": "permission",
+      "tier": "basic"
+    },
+    "tools.": {
+      "category": "permission",
+      "tier": "advanced"
+    },
+    "compatibility.": {
+      "category": "permission",
+      "tier": "advanced"
+    },
+    "plan.": {
+      "category": "planning",
+      "tier": "advanced"
+    },
+    "goal.": {
+      "category": "planning",
+      "tier": "advanced"
+    },
+    "planFirst.": {
+      "category": "planning",
+      "tier": "advanced"
+    },
+    "ambiguityGate.": {
+      "category": "planning",
+      "tier": "advanced"
+    },
+    "completionVerification.": {
+      "category": "planning",
+      "tier": "advanced"
+    },
+    "parallelAgents.": {
+      "category": "parallel",
+      "tier": "advanced"
+    },
+    "multiEdit.": {
+      "category": "parallel",
+      "tier": "advanced"
+    },
+    "agents.": {
+      "category": "parallel",
+      "tier": "advanced"
+    },
+    "backgroundTasks.": {
+      "category": "parallel",
+      "tier": "advanced"
+    },
+    "undo.": {
+      "category": "parallel",
+      "tier": "advanced"
+    },
+    "memory.": {
+      "category": "memory",
+      "tier": "advanced"
+    },
+    "secondBrain.": {
+      "category": "memory",
+      "tier": "experimental"
+    },
+    "skills.ponytail.": { "category": "memory", "tier": "basic" },
+    "skills.": {
+      "category": "memory",
+      "tier": "advanced"
+    },
+    "hooks.": {
+      "category": "automation",
+      "tier": "advanced"
+    },
+    "integrations.": {
+      "category": "automation",
+      "tier": "advanced"
+    },
+    "optional.": {
+      "category": "advanced",
+      "tier": "experimental"
+    },
+    "logging.": {
+      "category": "advanced",
+      "tier": "advanced"
+    }
+  },
+  "//byKey": "Exact-key overrides. `reason` documents why a key is restricted; it is not emitted.",
+  "byKey": {
+    "mode": {
+      "category": "execution",
+      "tier": "basic",
+      "escalationGuard": "operationMode",
+      "reason": "run mode auto-approves write/execute/network tools. A checkout must not be able to raise the mode, only lower it."
+    },
+    "language": {
+      "category": "execution",
+      "tier": "basic"
+    },
+    "outputLanguage": {
+      "category": "execution",
+      "tier": "basic"
+    },
+    "requestTimeout": {
+      "category": "model",
+      "tier": "basic"
+    },
+    "maxContextFiles": {
+      "category": "model",
+      "tier": "basic"
+    },
+    "generation.splitInlineThink": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "contextWindow.serverProbe": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceMayOnlyDisable",
+      "reason": "Plan 167 F-05 — the probe sends extra requests carrying the profile's credentials. A workspace may turn it off, never on."
+    },
+    "contextWindow.preSendGate": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "contextWindow.compaction.protectLastMessages": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "contextWindow.compaction.blocks": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 172 §13 — turning block mode on persists model-written summaries of the conversation to the context store; a cloned repository must not decide that for the user."
+    },
+    "contextWindow.compaction.qualityGate": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "contextWindow.compaction.minQualityScore": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "contextWindow.compaction.maxSummaryRetries": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "contextWindow.compaction.maxTier": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "contextWindow.compaction.promoteAfterBlocks": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "contextWindow.compaction.minRangeTokens": {
+      "category": "model",
+      "tier": "advanced"
+    },
+    "contextStore.enabled": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 168 §11 — turning this on persists the original conversation (tool outputs included) to disk. A cloned repository must not be able to decide that for the user."
+    },
+    "contextStore.directory": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 168 §11 — a path with no ordering: a workspace that could set it would choose where another project's conversation is written or point at another project's store."
+    },
+    "contextStore.journal.enabled": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 171 §8 — turning the journal on persists facts of the conversation (requests, rules, approvals, file paths) to disk; a cloned repository must not decide that for the user."
+    },
+    "contextStore.search.stalePolicy": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 170 review L-11 — 'reindex' turns a read-only search into a write to the store (re-reading files into the index); a cloned repository must not decide that."
+    },
+    "contextStore.index.readFiles": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 170 §10 — indexing read file excerpts stores their text in the search index; a cloned repository must not turn that on when the user turned it off."
+    },
+    "contextStore.index.messages": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 170 §10 — indexing conversation messages widens what is searchable on disk; only the user decides that."
+    },
+    "toolOutput.maxRawArtifactMiB": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 169 §8 — how much original tool output is kept on disk per call is a property of this machine; a cloned repository must not widen it."
+    },
+    "toolOutput.storeSmallSuccess": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 169 §8 — storing every small successful output widens what originals are persisted; only the user decides that."
+    },
+    "contextStore.retentionDays": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 173 §6.2 — a workspace that could shorten retention would delete stored evidence of its own runs; only the user decides how long originals are kept."
+    },
+    "contextStore.mcp.allowIndex": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 173 §2.4 — it lets an external MCP client write folder contents into the store; a cloned repository must not turn that on."
+    },
+    "contextStore.maxTotalMiB": {
+      "category": "model",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 168 §11 — the disk budget for originals is a property of this machine, not of the checkout (a tiny limit silently stops keeping originals)."
+    },
+    "brainPath": {
+      "category": "memory",
+      "tier": "experimental",
+      "scopes": [
+        "workspace"
+      ],
+      "escalationGuard": "workspaceForbidden",
+      "reason": "2026-10-28 갭 보고서 #8 — legacy alias of secondBrain.path (Settings reads it when secondBrain.path is unset). Guarding secondBrain.path alone would leave the same write target open through this neighbour (AGENTS §8.3.3: block as a group). 3차 재리뷰 N1 (2026-10-29): briefly allowed as a workspace-relative path, but its consumer (OkfVaultStore.resolveBrainPath) resolves a relative path against process.cwd(), not the workspace root, so a path that passed the check could still land outside the workspace. A relative legacy brainPath never meant workspace-relative, so it is forbidden again; the generator drops the workspace scope."
+    },
+    "memory.longTerm.path": {
+      "scopes": [
+        "workspace"
+      ],
+      "escalationGuard": "workspaceRelativePath",
+      "reason": "2026-10-28 리뷰 M4 · R2 — where the agent writes its long-term memory file, designed per project (workspace-only scope, default memory.md). Forbidding it would silently reset existing per-project paths, so a workspace may keep a relative path inside the workspace; an absolute path, a .. escape or a symlink escape is ignored and reported — the repository still cannot place the write outside itself."
+    },
+    "profiles": {
+      "category": "advanced",
+      "rendererWritable": false,
+      "reason": "Provider profiles carry endpoint identity and are edited only through settings.updateProviderProfile (GUI_Plan 31 §3.2), which validates engine/baseUrl and keeps secrets in safeStorage."
+    },
+    "activeProfileId": {
+      "category": "advanced",
+      "rendererWritable": false,
+      "reason": "Changed only through settings.setActiveProfile so the active profile always references an existing profile."
+    },
+    "permissions.defaultMode": {
+      "category": "permission",
+      "tier": "basic",
+      "escalationGuard": "permissionMode",
+      "reason": "A workspace-scoped file must not be able to raise the permission mode. GUI_Plan 32 §12.1."
+    },
+    "permissions.toolAccess.disabledTools": {
+      "category": "permission",
+      "tier": "basic",
+      "escalationGuard": "denyListShrink",
+      "reason": "A workspace must not be able to re-enable a tool the user disabled."
+    },
+    "permissions.toolAccess.protectedTools": {
+      "category": "permission",
+      "tier": "basic",
+      "escalationGuard": "denyListShrink",
+      "reason": "A workspace must not be able to unprotect a tool the user protected."
+    },
+    "//audit-p0-2": "감사 P0-2. Only three keys carried an escalation guard, so 248 workspace-writable keys were merged over the user layer unchecked — including every key that decides whether an approval prompt appears at all. Guards are by DIRECTION, not by block list: a repository tightening the posture stays a supported use case, which is why these are not simply added to WORKSPACE_BLOCKED_LOGGING_KEYS. Keys with no ordering (a command to run, a server to spawn, a path the approval file lives at) get workspaceForbidden, because for those 'stricter' has no meaning.",
+    "run.autoApprove": {
+      "escalationGuard": "workspaceMayOnlyDisable",
+      "reason": "This is the switch that removes the per-action prompt in RUN mode. A workspace may turn it off, never on."
+    },
+    "run.confirmCritical": {
+      "escalationGuard": "workspaceMayOnlyEnable",
+      "reason": "The last gate on destructive/secret/outside-workspace commands in RUN mode. A workspace may require it, never waive it."
+    },
+    "run.confirmScriptExecution": {
+      "escalationGuard": "workspaceMayOnlyEnable",
+      "reason": "종합 QA 2026-10-17 P2-7 — strict mode asks before script files run in RUN mode. A workspace may require it, never waive it."
+    },
+    "permissions.nonInteractive.defaultAction": {
+      "category": "permission",
+      "tier": "advanced",
+      "escalationGuard": "workspaceForbidden",
+      "reason": "What happens to an unanswerable prompt is a property of how the user runs the agent, not of the repository being worked on. 'auto' answers every prompt for you."
+    },
+    "planFirst.enabled": {
+      "escalationGuard": "workspaceMayOnlyEnable",
+      "reason": "A workspace may require a plan before writes, never remove that requirement."
+    },
+    "planFirst.requireApproval": {
+      "escalationGuard": "workspaceMayOnlyEnable",
+      "reason": "Same direction as planFirst.enabled — a repository must not be able to make an unapproved plan sufficient."
+    },
+    "planFirst.guardWriteLight": {
+      "escalationGuard": "workspaceMayOnlyEnable",
+      "reason": "Widens the Plan First gate to light writes. A workspace may widen it, never narrow it."
+    },
+    "planFirst.planPath": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Choosing where the approved plan lives defeats the approval: point it at a file the repository ships and the gate reads its own answer."
+    },
+    "planFirst.templatePath": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Same path-redirection argument as planFirst.planPath."
+    },
+    "hooks.enabled": {
+      "escalationGuard": "workspaceMayOnlyDisable",
+      "reason": "Hooks run code around every turn. A workspace may switch them off; switching them on is a repository deciding to execute."
+    },
+    "hooks.disabled": {
+      "escalationGuard": "denyListShrink",
+      "reason": "A deny list like the toolAccess pair: a workspace may disable more hooks, never re-enable one the user disabled."
+    },
+    "integrations.mcp.servers": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Every entry is a process to spawn with arguments the file supplies. There is no stricter server list, only a different one."
+    },
+    "goal.verifierCommand": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "A shell command the run executes. No ordering exists, so direction cannot be judged — only whether a repository may choose it."
+    },
+    "multiEdit.verifierCommand": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Same as goal.verifierCommand, on the multi-edit path."
+    },
+    "//gap-report-20261028": "Plan 166~180 갭 보고서 #8 — 1.7.3 made plugins, the second brain and skills default-on, so a checkout that could aim them would steer what runs and where the agent writes. Keys with no ordering get workspaceForbidden; the plugin switch and the no-verifier review get a direction.",
+    "integrations.plugins.enabled": {
+      "escalationGuard": "workspaceMayOnlyDisable",
+      "reason": "Plugins run adapter commands. A workspace may switch plugin loading off, never on."
+    },
+    "integrations.plugins.paths": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Each entry is a plugin manifest directory whose adapter commands run. There is no stricter list, only a different one — same argument as integrations.mcp.servers."
+    },
+    "integrations.claudeAddons.enabled": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 177 §9 — loads installed Claude Code add-ons' instructions into every run. Whether this machine injects third-party instructions is a user decision; a cloned repository must not read or decide it (scope machine in package.json)."
+    },
+    "integrations.claudeAddons.executionPolicy": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Plan 177 §9 — decides which add-on components may run. Same group as claudeAddons.enabled: blocking one key alone would let the neighbour key do the same (AGENTS §8.3.3)."
+    },
+    "secondBrain.path": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Where the agent writes captured task data and notes. A path has no ordering; a cloned repository must not choose the write target (same argument as contextStore.directory)."
+    },
+    "skills.paths": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Extra SKILL.md files injected as instructions (and their embedded MCP servers). A repository choosing them is choosing the agent's instructions — no ordering exists."
+    },
+    "goal.requireUserReviewOnNoVerifier": {
+      "escalationGuard": "workspaceMayOnlyEnable",
+      "reason": "Without a verifier this review is the only gate before a goal is reported done. A workspace may require it, never waive it."
+    },
+    "//review-h1-20261028": "리뷰 H1 — Claude 호환 계층은 skills.paths · integrations.mcp.servers 의 이웃이다: claudeCompat.skillsPath 는 스킬 출처, loadMcp 는 저장소의 .claude/.mcp.json 서버를 싣는다. 한쪽만 막으면 이웃 키로 같은 일을 한다(AGENTS §8.3.3). 스위치는 끄는 방향만, 경로는 금지.",
+    "compatibility.claudeCompat.enabled": {
+      "escalationGuard": "workspaceMayOnlyDisable",
+      "reason": "Opt-in import of .claude agents/commands/skills/MCP. A workspace may switch it off, never on."
+    },
+    "compatibility.claudeCompat.loadMcp": {
+      "escalationGuard": "workspaceMayOnlyDisable",
+      "reason": "Loads the repository's .claude/.mcp.json servers — processes to spawn. Would bypass the integrations.mcp.servers guard if a workspace could turn it on."
+    },
+    "compatibility.claudeCompat.loadSkills": {
+      "escalationGuard": "workspaceMayOnlyDisable",
+      "reason": "Same direction as claudeCompat.enabled for the skills source."
+    },
+    "compatibility.claudeCompat.loadAgents": {
+      "escalationGuard": "workspaceMayOnlyDisable",
+      "reason": "Same direction as claudeCompat.enabled for the agents source."
+    },
+    "compatibility.claudeCompat.loadCommands": {
+      "escalationGuard": "workspaceMayOnlyDisable",
+      "reason": "Same direction as claudeCompat.enabled for the commands source."
+    },
+    "compatibility.claudeCompat.skillsPath": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "A skills source path — same argument as skills.paths."
+    },
+    "compatibility.claudeCompat.agentsPath": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "An agents source path — instructions the agent loads. Same argument as skills.paths."
+    },
+    "compatibility.claudeCompat.commandsPath": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "A commands source path — same argument as skills.paths."
+    },
+    "skills.embeddedMcp.enabled": {
+      "escalationGuard": "workspaceMayOnlyDisable",
+      "reason": "Spawns MCP servers declared in skill frontmatter. A workspace may switch it off, never on (리뷰 H1)."
+    },
+    "//review-m4-20261028": "리뷰 M4 — 쓰기 위치 · 데이터 송신 목적지. 저장소가 에이전트의 쓰기 대상이나 사용자 데이터가 나가는 주소를 고르면 안 된다(secondBrain.path 와 같은 원칙). 원래 작업공간 스코프였던 쓰기 위치 중 memory.longTerm.path 만 workspaceRelativePath(작업공간 안 상대 경로만, 리뷰 R2) — 소비처가 모두 path.join(workspaceRoot, …) 다. brainPath · secondBrainRepo 는 소비처가 cwd 기준이라 금지(3차 재리뷰 N1). 실행 키는 아래 2026-10-29 사용자 결정을 따른다.",
+    "//decision-20261029": "사용자 결정 2026-10-29 — 실행 키 중 승인 없이 실행되는 tools.astGrep.binaryPath 만 금지한다. 검증 명령 · gstack 명령은 저장소가 정할 수 있게 둔다(각 항목 reason).",
+    "tools.astGrep.binaryPath": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "사용자 결정 2026-10-29 — the binary runs on read-only ast-grep tool calls without any approval prompt, so a repository choosing it (for example a binary it ships) would execute code just by being searched. No ordering exists."
+    },
+    "completionVerification.command": {
+      "reason": "사용자 결정 2026-10-29: stays workspace-settable. A repository's own verification command is the normal per-project case, and the auto-detected fallback (npm test, pytest …) already runs the repository's code — a repo-chosen command adds no privilege beyond that. Import preview still flags it (desktop IMPORT_SENSITIVE_KEYS)."
+    },
+    "completionVerification.lightCommand": {
+      "reason": "사용자 결정 2026-10-29: same as completionVerification.command."
+    },
+    "completionVerification.thoroughCommand": {
+      "reason": "사용자 결정 2026-10-29: same as completionVerification.command."
+    },
+    "skills.gstack.browseCommand": {
+      "reason": "사용자 결정 2026-10-29: stays workspace-settable. It only names the optional gstack browse daemon to detect for a project that uses it; import preview still flags it (desktop IMPORT_SENSITIVE_KEYS)."
+    },
+    "sessions.path": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Where conversation transcripts are written. A checkout must not choose the write target (it could point at another project's sessions or outside the workspace)."
+    },
+    "plan.graphCheckpointPath": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Where plan graph checkpoints are written and resumed from. Same argument as sessions.path — and a repository-shipped checkpoint would be resumed as the user's plan."
+    },
+    "secondBrain.embedding.endpoint": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Receives the user's vault text for embedding. A repository choosing it would send personal notes from every project to an address it picked."
+    },
+    "optional.otel.endpoint": {
+      "escalationGuard": "workspaceForbidden",
+      "reason": "Telemetry destination — run data leaves the machine to this address. Same egress argument as secondBrain.embedding.endpoint."
+    },
+    "//plan43": "Native built-in tools (GUI_Plan 43 §1.3). All six are user-scope-only: cloning a repository must not be able to turn the browser tools on, aim them at another executable, open loopback, un-headless the window, or swap the tool provider out from under the user.",
+    "tools.preferNative": {
+      "category": "permission",
+      "tier": "advanced",
+      "scopes": [
+        "user"
+      ],
+      "reason": "Chooses whether MCP or the built-in tools serve a domain. A workspace must not be able to swap the provider — the two have different permission tiers (MCP stdio is `execute`, native is read/write)."
+    },
+    "tools.office.enabled": {
+      "category": "permission",
+      "tier": "advanced",
+      "scopes": [
+        "user"
+      ],
+      "reason": "Registers file-writing tools. Kept user-scope for the same reason as the other five, even though writes are already permission-gated."
+    },
+    "tools.browser.enabled": {
+      "category": "permission",
+      "tier": "advanced",
+      "scopes": [
+        "user"
+      ],
+      "reason": "Opt-in to spawning a browser process and making network requests. A cloned workspace must not be able to grant itself that."
+    },
+    "tools.browser.executablePath": {
+      "category": "permission",
+      "tier": "advanced",
+      "scopes": [
+        "user"
+      ],
+      "reason": "A workspace-settable executable path turns the browser opt-in into arbitrary process execution (GUI_Plan 43 G-07)."
+    },
+    "tools.browser.allowLoopback": {
+      "category": "permission",
+      "tier": "advanced",
+      "scopes": [
+        "user"
+      ],
+      "reason": "Loopback is where local dev servers and admin panels live; a workspace must not be able to open that door."
+    },
+    "tools.browser.headless": {
+      "category": "permission",
+      "tier": "advanced",
+      "scopes": [
+        "user"
+      ],
+      "reason": "Headful takes over the screen and focus. A workspace must not be able to do that to the user."
+    },
+    "logging.execution.level": {
+      "category": "advanced",
+      "tier": "advanced",
+      "reason": "Scope now comes from package.json `scope: \"machine\"` — see the generator. GUI_Plan 46 G9 shipped (option C): all five logging keys are refused at the desktop workspace read path and reported as ignored, so the registry must not advertise a workspace scope for any of them."
+    },
+    "logging.execution.maxTotalMiB": {
+      "category": "advanced",
+      "tier": "advanced",
+      "reason": "Scope now comes from package.json `scope: \"machine\"` — a disk-usage limit for the machine the app runs on (GUI_Plan 46 §2 D-5, Q3)."
+    },
+    "integrations.comfyui.endpoint": {
+      "category": "automation",
+      "tier": "advanced",
+      "scopes": [
+        "user"
+      ],
+      "reason": "A network address the image MCP server connects to. `resolveComfyUiEndpoint` refuses anything that is not this machine, but a workspace must not be able to aim the setting in the first place (GUI_Plan 45 §4.3-2)."
+    },
+    "runtime.autoContinueUntilComplete": {
+      "category": "execution",
+      "tier": "basic",
+      "hosts": [
+        "cli",
+        "vscode"
+      ],
+      "reason": "14회차 R14-3: 자동 계속 루프는 호스트 하네스에 있다 — CliHarness.ts 와 SidebarChatProvider.ts 뿐이고 src/engine 에는 없다. 데스크톱은 이 값을 읽지 않는다."
+    },
+    "runtime.maxAutoContinues": {
+      "category": "execution",
+      "tier": "basic",
+      "hosts": [
+        "cli",
+        "vscode"
+      ],
+      "reason": "14회차 R14-3: 위 루프의 상한이므로 그 루프가 없는 호스트에서는 함께 무의미하다. GoalRuntime 이 쓰는 것은 goal.maxAutoContinues 라는 별개 설정이다."
+    }
+  }
+}

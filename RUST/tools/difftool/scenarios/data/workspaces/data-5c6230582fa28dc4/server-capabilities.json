@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "records": [
+    {
+      "key": "685be823271119e6:anon",
+      "updatedAt": "2026-11-18T15:35:45.758Z",
+      "probe": {
+        "capabilities": {
+          "windowTokens": 131072,
+          "windowOrigin": "props",
+          "serverKind": "llama.cpp",
+          "tokenCounter": "chat-input-tokens"
+        },
+        "expiresAt": "2026-11-18T15:45:45.758Z"
+      }
+    }
+  ]
+}

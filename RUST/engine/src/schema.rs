@@ -1,0 +1,559 @@
+//! C5·D1 — 원본 `src/config/schema.ts` 의 전체 스키마 + 검증기(순수판).
+//!
+//! - **SettingsSchema** — 핵심 12개 키 + 서브-섹션(runtime·contextWindow·compaction·contextStore) 전체.
+//! - **validate** — 타입·범위·열거 검증(원본 `SchemaValidator` 정밀도).
+//!
+//! 원본의 1897줄 전체 스키마 중 **자기 완결적 핵심 서브-섹션**만 재구현.
+//! 각 필드의 min/max/default 는 원본 `schema.ts` 의 상수와 일치.
+
+use serde_json::Value;
+
+// ================================================================ 상수 (원본 schema.ts)
+
+pub const ENGINES: [&str; 2] = ["openai-compat", "anthropic"];
+pub const OPERATION_MODES: [&str; 5] = ["plan", "edit", "multi-edit", "run", "auto"];
+pub const PERMISSION_MODES: [&str; 3] = ["readOnly", "workspaceWrite", "dangerFullAccess"];
+pub const LANGUAGES: [&str; 3] = ["auto", "ko", "en"];
+pub const COMPACTION_BLOCKS_MODES: [&str; 2] = ["off", "auto"];
+pub const COMPACTION_QUALITY_GATE_MODES: [&str; 2] = ["shadow", "enforce"];
+pub const CONTEXT_STORE_STALE_POLICIES: [&str; 3] = ["mark", "reject", "reindex"];
+
+/// 원본 `PROTECT_LAST_MESSAGES` — min 0, max 16, default 4.
+pub const PROTECT_LAST_MESSAGES: (u32, u32, u32) = (0, 16, 4);
+/// 원본 `COMPACTION_MIN_QUALITY_SCORE` — min 0.5, max 1, default 0.9.
+pub const COMPACTION_MIN_QUALITY_SCORE: (f64, f64, f64) = (0.5, 1.0, 0.9);
+/// 원본 `COMPACTION_MAX_SUMMARY_RETRIES` — min 0, max 5, default 2.
+pub const COMPACTION_MAX_SUMMARY_RETRIES: (u32, u32, u32) = (0, 5, 2);
+/// 원본 `COMPACTION_MAX_TIER` — min 1, max 3, default 3.
+pub const COMPACTION_MAX_TIER: (u32, u32, u32) = (1, 3, 3);
+/// 원본 `COMPACTION_MIN_RANGE_TOKENS` — min 500, max 99999, default 4000.
+pub const COMPACTION_MIN_RANGE_TOKENS: (u32, u32, u32) = (500, 99_999, 4_000);
+/// 원본 `CONTEXT_STORE_RETENTION_DAYS` — min 0, max 999, default 60.
+pub const CONTEXT_STORE_RETENTION_DAYS: (u32, u32, u32) = (0, 999, 60);
+/// 원본 `CONTEXT_STORE_RECALL_MAX_BYTES` — min 256, max 16384, default 1536.
+pub const CONTEXT_STORE_RECALL_MAX_BYTES: (u32, u32, u32) = (256, 16_384, 1_536);
+/// 원본 `CONTEXT_STORE_SEARCH_MAX_TOTAL_TOKENS` — min 200, max 20000, default 2400.
+pub const CONTEXT_STORE_SEARCH_MAX_TOTAL_TOKENS: (u32, u32, u32) = (200, 20_000, 2_400);
+/// 원본 `CONTEXT_STORE_SEARCH_TOP_K` — min 1, max 20, default 4.
+pub const CONTEXT_STORE_SEARCH_TOP_K: (u32, u32, u32) = (1, 20, 4);
+/// 원본 `CONTEXT_STORE_SEARCH_MAX_QUERIES` — min 1, max 10, default 5.
+pub const CONTEXT_STORE_SEARCH_MAX_QUERIES: (u32, u32, u32) = (1, 10, 5);
+/// 원본 `CONTEXT_STORE_RESUME_MAX_BYTES` — min 1024, max 16384, default 3072.
+pub const CONTEXT_STORE_RESUME_MAX_BYTES: (u32, u32, u32) = (1_024, 16_384, 3_072);
+/// 원본 `CONTEXT_STORE_RESTORE_MAX_BYTES` — min 1024, max 262144, default 16384.
+pub const CONTEXT_STORE_RESTORE_MAX_BYTES: (u32, u32, u32) = (1_024, 262_144, 16_384);
+
+// ================================================================ 서브-섹션
+
+/// 원본 `RuntimeSettings` 핵심.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct RuntimeSchema {
+    #[serde(alias = "maxIterations")]
+    pub max_iterations: u32,
+    #[serde(alias = "autoContinueUntilComplete")]
+    pub auto_continue_until_complete: bool,
+    #[serde(alias = "maxAutoContinues")]
+    pub max_auto_continues: u32,
+    #[serde(alias = "stallWarnMs")]
+    pub stall_warn_ms: u64,
+    #[serde(alias = "streamIdleTimeoutMs")]
+    pub stream_idle_timeout_ms: u64,
+    #[serde(alias = "firstTokenTimeoutMs")]
+    pub first_token_timeout_ms: u64,
+    #[serde(alias = "absoluteProviderAttemptTimeoutMs")]
+    pub absolute_provider_attempt_timeout_ms: u64,
+    #[serde(alias = "maxRunDurationMs")]
+    pub max_run_duration_ms: u64,
+    #[serde(alias = "iterationDelayMs")]
+    pub iteration_delay_ms: u64,
+}
+
+impl Default for RuntimeSchema {
+    fn default() -> Self {
+        RuntimeSchema {
+            max_iterations: 198,
+            auto_continue_until_complete: true,
+            max_auto_continues: 8,
+            stall_warn_ms: 15_000,
+            stream_idle_timeout_ms: 0,
+            first_token_timeout_ms: 300_000,
+            absolute_provider_attempt_timeout_ms: 1_800_000,
+            max_run_duration_ms: 14_400_000,
+            iteration_delay_ms: 1_000,
+        }
+    }
+}
+
+/// 원본 `ContextCompactionSettings` 핵심.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct CompactionSchema {
+    #[serde(alias = "summaryMaxTokens")]
+    pub summary_max_tokens: u32,
+    #[serde(alias = "timeoutMs")]
+    pub timeout_ms: u64,
+    #[serde(alias = "protectLastMessages")]
+    pub protect_last_messages: u32,
+    #[serde(alias = "blocksMode")]
+    pub blocks_mode: String,
+    #[serde(alias = "qualityGateMode")]
+    pub quality_gate_mode: String,
+    #[serde(alias = "minQualityScore")]
+    pub min_quality_score: f64,
+    #[serde(alias = "maxSummaryRetries")]
+    pub max_summary_retries: u32,
+    #[serde(alias = "maxTier")]
+    pub max_tier: u32,
+    #[serde(alias = "minRangeTokens")]
+    pub min_range_tokens: u32,
+}
+
+impl Default for CompactionSchema {
+    fn default() -> Self {
+        CompactionSchema {
+            summary_max_tokens: 4_000,
+            timeout_ms: 120_000,
+            protect_last_messages: PROTECT_LAST_MESSAGES.2,
+            blocks_mode: COMPACTION_BLOCKS_MODES[0].into(),
+            quality_gate_mode: COMPACTION_QUALITY_GATE_MODES[0].into(),
+            min_quality_score: COMPACTION_MIN_QUALITY_SCORE.2,
+            max_summary_retries: COMPACTION_MAX_SUMMARY_RETRIES.2,
+            max_tier: COMPACTION_MAX_TIER.2,
+            min_range_tokens: COMPACTION_MIN_RANGE_TOKENS.2,
+        }
+    }
+}
+
+/// 원본 `ContextWindowSettings` 핵심.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct ContextWindowSchema {
+    #[serde(alias = "maxTokens")]
+    pub max_tokens: u32,
+    #[serde(alias = "warnThresholdRatio")]
+    pub warn_threshold_ratio: f64,
+    #[serde(alias = "autoCompact")]
+    pub auto_compact: bool,
+    #[serde(alias = "autoCompactOnOverflow")]
+    pub auto_compact_on_overflow: bool,
+    #[serde(alias = "compactAtTokens")]
+    pub compact_at_tokens: u32,
+    #[serde(alias = "serverProbe")]
+    pub server_probe: bool,
+    pub compaction: CompactionSchema,
+}
+
+impl Default for ContextWindowSchema {
+    fn default() -> Self {
+        ContextWindowSchema {
+            max_tokens: 128_000,
+            warn_threshold_ratio: 0.85,
+            auto_compact: true,
+            auto_compact_on_overflow: true,
+            compact_at_tokens: 128_000,
+            server_probe: true,
+            compaction: CompactionSchema::default(),
+        }
+    }
+}
+
+/// 원본 `ContextStoreSettings` 핵심.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct ContextStoreSchema {
+    pub enabled: bool,
+    #[serde(alias = "retentionDays")]
+    pub retention_days: u32,
+    #[serde(alias = "resumeMaxBytes")]
+    pub resume_max_bytes: u32,
+    #[serde(alias = "recallMaxBytes")]
+    pub recall_max_bytes: u32,
+    #[serde(alias = "stalePolicy")]
+    pub stale_policy: String,
+    #[serde(alias = "searchMaxTotalTokens")]
+    pub search_max_total_tokens: u32,
+    #[serde(alias = "searchTopK")]
+    pub search_top_k: u32,
+    #[serde(alias = "searchMaxQueries")]
+    pub search_max_queries: u32,
+    #[serde(alias = "restoreMaxBytes")]
+    pub restore_max_bytes: u32,
+}
+
+impl Default for ContextStoreSchema {
+    fn default() -> Self {
+        ContextStoreSchema {
+            enabled: true,
+            retention_days: CONTEXT_STORE_RETENTION_DAYS.2,
+            resume_max_bytes: CONTEXT_STORE_RESUME_MAX_BYTES.2,
+            recall_max_bytes: CONTEXT_STORE_RECALL_MAX_BYTES.2,
+            stale_policy: CONTEXT_STORE_STALE_POLICIES[0].into(),
+            search_max_total_tokens: CONTEXT_STORE_SEARCH_MAX_TOTAL_TOKENS.2,
+            search_top_k: CONTEXT_STORE_SEARCH_TOP_K.2,
+            search_max_queries: CONTEXT_STORE_SEARCH_MAX_QUERIES.2,
+            restore_max_bytes: CONTEXT_STORE_RESTORE_MAX_BYTES.2,
+        }
+    }
+}
+
+// ================================================================ 전체 스키마
+
+/// 전체 설정 스키마 — 원본 `schema.ts` 의 자기 완결적 핵심.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct SettingsSchema {
+    pub engine: String,
+    pub model: String,
+    pub base_url: String,
+    pub permission_mode: String,
+    pub mode: String,
+    pub output_language: String,
+    pub language: String,
+    #[serde(alias = "maxIterations")]
+    pub max_iterations: u32,
+    pub temperature: f64,
+    #[serde(alias = "maxTokens")]
+    pub max_tokens: u32,
+    #[serde(alias = "maxContextFiles")]
+    pub max_context_files: u32,
+    pub runtime: RuntimeSchema,
+    pub context_window: ContextWindowSchema,
+    pub context_store: ContextStoreSchema,
+}
+
+impl Default for SettingsSchema {
+    fn default() -> Self {
+        SettingsSchema {
+            engine: ENGINES[0].into(),
+            model: String::new(),
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            permission_mode: PERMISSION_MODES[1].into(),
+            mode: OPERATION_MODES[4].into(),
+            output_language: LANGUAGES[0].into(),
+            language: LANGUAGES[0].into(),
+            max_iterations: 198,
+            temperature: 0.7,
+            max_tokens: 8_192,
+            max_context_files: 12,
+            runtime: RuntimeSchema::default(),
+            context_window: ContextWindowSchema::default(),
+            context_store: ContextStoreSchema::default(),
+        }
+    }
+}
+
+impl SettingsSchema {
+    /// `Value` 에서 스키마 파싱 — 없으면 기본값.
+    pub fn from_value(v: &Value) -> Self {
+        serde_json::from_value(v.clone()).unwrap_or_default()
+    }
+}
+
+// ================================================================ 검증기 (D1)
+
+/// 검증 결과.
+#[derive(Debug, Clone, Default)]
+pub struct ValidationResult {
+    pub errors: Vec<String>,
+}
+
+impl ValidationResult {
+    pub fn is_valid(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+fn range_check(
+    errors: &mut Vec<String>,
+    field: &str,
+    value: u32,
+    bounds: (u32, u32, u32),
+) {
+    if value < bounds.0 || value > bounds.1 {
+        errors.push(format!(
+            "{field}: {value} is out of range [{}, {}]",
+            bounds.0, bounds.1
+        ));
+    }
+}
+
+fn enum_check(errors: &mut Vec<String>, field: &str, value: &str, allowed: &[&str]) {
+    if !allowed.contains(&value) {
+        errors.push(format!(
+            "{field}: '{value}' is not one of {:?}",
+            allowed
+        ));
+    }
+}
+
+/// 스키마 검증 — 원본 `SchemaValidator` 정밀도(타입·범위·열거).
+pub fn validate(schema: &SettingsSchema) -> ValidationResult {
+    let mut errors = Vec::new();
+
+    // 열거.
+    enum_check(&mut errors, "engine", &schema.engine, &ENGINES);
+    enum_check(&mut errors, "permission_mode", &schema.permission_mode, &PERMISSION_MODES);
+    enum_check(&mut errors, "mode", &schema.mode, &OPERATION_MODES);
+    enum_check(&mut errors, "output_language", &schema.output_language, &LANGUAGES);
+    enum_check(&mut errors, "language", &schema.language, &LANGUAGES);
+
+    // 범위.
+    if schema.max_iterations < 1 {
+        errors.push(format!("max_iterations: {} must be >= 1", schema.max_iterations));
+    }
+    if !(0.0..=2.0).contains(&schema.temperature) {
+        errors.push(format!("temperature: {} is out of range [0, 2]", schema.temperature));
+    }
+    if schema.max_tokens < 1 {
+        errors.push(format!("max_tokens: {} must be >= 1", schema.max_tokens));
+    }
+
+    // runtime.
+    let r = &schema.runtime;
+    if r.max_iterations < 1 {
+        errors.push(format!("runtime.max_iterations: {} must be >= 1", r.max_iterations));
+    }
+    if r.max_auto_continues > 100 {
+        errors.push(format!("runtime.max_auto_continues: {} must be <= 100", r.max_auto_continues));
+    }
+    if r.iteration_delay_ms > 10_000 {
+        errors.push(format!(
+            "runtime.iteration_delay_ms: {} must be <= 10000",
+            r.iteration_delay_ms
+        ));
+    }
+
+    // contextWindow.
+    let w = &schema.context_window;
+    if w.max_tokens < 1 {
+        errors.push(format!("contextWindow.max_tokens: {} must be >= 1", w.max_tokens));
+    }
+    if !(0.0..=1.0).contains(&w.warn_threshold_ratio) {
+        errors.push(format!(
+            "contextWindow.warnThresholdRatio: {} is out of range [0, 1]",
+            w.warn_threshold_ratio
+        ));
+    }
+    range_check(
+        &mut errors,
+        "contextWindow.compaction.protectLastMessages",
+        w.compaction.protect_last_messages,
+        PROTECT_LAST_MESSAGES,
+    );
+    enum_check(
+        &mut errors,
+        "contextWindow.compaction.blocksMode",
+        &w.compaction.blocks_mode,
+        &COMPACTION_BLOCKS_MODES,
+    );
+    enum_check(
+        &mut errors,
+        "contextWindow.compaction.qualityGateMode",
+        &w.compaction.quality_gate_mode,
+        &COMPACTION_QUALITY_GATE_MODES,
+    );
+    if !(COMPACTION_MIN_QUALITY_SCORE.0..=COMPACTION_MIN_QUALITY_SCORE.1)
+        .contains(&w.compaction.min_quality_score)
+    {
+        errors.push(format!(
+            "contextWindow.compaction.minQualityScore: {} is out of range [{}, {}]",
+            w.compaction.min_quality_score,
+            COMPACTION_MIN_QUALITY_SCORE.0,
+            COMPACTION_MIN_QUALITY_SCORE.1
+        ));
+    }
+    range_check(
+        &mut errors,
+        "contextWindow.compaction.maxSummaryRetries",
+        w.compaction.max_summary_retries,
+        COMPACTION_MAX_SUMMARY_RETRIES,
+    );
+    range_check(
+        &mut errors,
+        "contextWindow.compaction.maxTier",
+        w.compaction.max_tier,
+        COMPACTION_MAX_TIER,
+    );
+    range_check(
+        &mut errors,
+        "contextWindow.compaction.minRangeTokens",
+        w.compaction.min_range_tokens,
+        COMPACTION_MIN_RANGE_TOKENS,
+    );
+
+    // contextStore.
+    let s = &schema.context_store;
+    range_check(
+        &mut errors,
+        "contextStore.retentionDays",
+        s.retention_days,
+        CONTEXT_STORE_RETENTION_DAYS,
+    );
+    range_check(
+        &mut errors,
+        "contextStore.resumeMaxBytes",
+        s.resume_max_bytes,
+        CONTEXT_STORE_RESUME_MAX_BYTES,
+    );
+    range_check(
+        &mut errors,
+        "contextStore.recallMaxBytes",
+        s.recall_max_bytes,
+        CONTEXT_STORE_RECALL_MAX_BYTES,
+    );
+    enum_check(
+        &mut errors,
+        "contextStore.stalePolicy",
+        &s.stale_policy,
+        &CONTEXT_STORE_STALE_POLICIES,
+    );
+    range_check(
+        &mut errors,
+        "contextStore.searchMaxTotalTokens",
+        s.search_max_total_tokens,
+        CONTEXT_STORE_SEARCH_MAX_TOTAL_TOKENS,
+    );
+    range_check(
+        &mut errors,
+        "contextStore.searchTopK",
+        s.search_top_k,
+        CONTEXT_STORE_SEARCH_TOP_K,
+    );
+    range_check(
+        &mut errors,
+        "contextStore.searchMaxQueries",
+        s.search_max_queries,
+        CONTEXT_STORE_SEARCH_MAX_QUERIES,
+    );
+    range_check(
+        &mut errors,
+        "contextStore.restoreMaxBytes",
+        s.restore_max_bytes,
+        CONTEXT_STORE_RESTORE_MAX_BYTES,
+    );
+
+    ValidationResult { errors }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid() {
+        let s = SettingsSchema::default();
+        let r = validate(&s);
+        assert!(r.is_valid(), "defaults should be valid: {:?}", r.errors);
+    }
+
+    #[test]
+    fn default_values_match_original() {
+        let s = SettingsSchema::default();
+        assert_eq!(s.engine, "openai-compat");
+        assert_eq!(s.permission_mode, "workspaceWrite");
+        assert_eq!(s.mode, "auto");
+        assert_eq!(s.max_iterations, 198);
+        assert!((s.temperature - 0.7).abs() < f64::EPSILON);
+        assert_eq!(s.max_tokens, 8_192);
+        assert_eq!(s.max_context_files, 12);
+        // runtime.
+        assert_eq!(s.runtime.stall_warn_ms, 15_000);
+        assert_eq!(s.runtime.first_token_timeout_ms, 300_000);
+        assert_eq!(s.runtime.iteration_delay_ms, 1_000);
+        // contextWindow.
+        assert_eq!(s.context_window.max_tokens, 128_000);
+        assert!((s.context_window.warn_threshold_ratio - 0.85).abs() < f64::EPSILON);
+        assert_eq!(s.context_window.compaction.protect_last_messages, 4);
+        assert_eq!(s.context_window.compaction.blocks_mode, "off");
+        assert_eq!(s.context_window.compaction.quality_gate_mode, "shadow");
+        assert!((s.context_window.compaction.min_quality_score - 0.9).abs() < f64::EPSILON);
+        assert_eq!(s.context_window.compaction.max_summary_retries, 2);
+        assert_eq!(s.context_window.compaction.max_tier, 3);
+        assert_eq!(s.context_window.compaction.min_range_tokens, 4_000);
+        // contextStore.
+        assert_eq!(s.context_store.retention_days, 60);
+        assert_eq!(s.context_store.recall_max_bytes, 1_536);
+        assert_eq!(s.context_store.stale_policy, "mark");
+        assert_eq!(s.context_store.search_top_k, 4);
+        assert_eq!(s.context_store.search_max_queries, 5);
+        assert_eq!(s.context_store.restore_max_bytes, 16_384);
+    }
+
+    #[test]
+    fn validate_engine_enum() {
+        let mut s = SettingsSchema::default();
+        s.engine = "bogus".into();
+        let r = validate(&s);
+        assert!(!r.is_valid());
+        assert!(r.errors.iter().any(|e| e.starts_with("engine")));
+    }
+
+    #[test]
+    fn validate_temperature_range() {
+        let mut s = SettingsSchema::default();
+        s.temperature = 3.0;
+        let r = validate(&s);
+        assert!(!r.is_valid());
+        assert!(r.errors.iter().any(|e| e.starts_with("temperature")));
+    }
+
+    #[test]
+    fn validate_protect_last_messages_range() {
+        let mut s = SettingsSchema::default();
+        s.context_window.compaction.protect_last_messages = 20; // max 16.
+        let r = validate(&s);
+        assert!(!r.is_valid());
+        assert!(r.errors
+            .iter()
+            .any(|e| e.contains("protectLastMessages")));
+    }
+
+    #[test]
+    fn validate_compaction_blocks_mode() {
+        let mut s = SettingsSchema::default();
+        s.context_window.compaction.blocks_mode = "bogus".into();
+        let r = validate(&s);
+        assert!(!r.is_valid());
+        assert!(r.errors.iter().any(|e| e.contains("blocksMode")));
+    }
+
+    #[test]
+    fn validate_context_store_retention() {
+        let mut s = SettingsSchema::default();
+        s.context_store.retention_days = 1_000; // max 999.
+        let r = validate(&s);
+        assert!(!r.is_valid());
+        assert!(r.errors.iter().any(|e| e.contains("retentionDays")));
+    }
+
+    #[test]
+    fn validate_stale_policy_enum() {
+        let mut s = SettingsSchema::default();
+        s.context_store.stale_policy = "bogus".into();
+        let r = validate(&s);
+        assert!(!r.is_valid());
+        assert!(r.errors.iter().any(|e| e.contains("stalePolicy")));
+    }
+
+    #[test]
+    fn from_value_partial_fills_defaults() {
+        let v = serde_json::json!({ "engine": "anthropic", "maxIterations": 50 });
+        let s = SettingsSchema::from_value(&v);
+        assert_eq!(s.engine, "anthropic");
+        assert_eq!(s.max_iterations, 50);
+        // 나머지는 기본값.
+        assert_eq!(s.permission_mode, "workspaceWrite");
+        assert_eq!(s.context_store.retention_days, 60);
+        let r = validate(&s);
+        assert!(r.is_valid(), "{:?}", r.errors);
+    }
+
+    #[test]
+    fn from_value_invalid_json_gives_defaults() {
+        let v = serde_json::json!({ "engine": 123 });
+        let s = SettingsSchema::from_value(&v);
+        // engine 이 숫자면 파싱 실패 → 기본값.
+        assert_eq!(s.engine, "openai-compat");
+    }
+}

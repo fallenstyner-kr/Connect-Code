@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "records": [
+    {
+      "key": "685be823271119e6:anon",
+      "updatedAt": "2026-11-21T09:21:28.530Z",
+      "probe": {
+        "capabilities": {
+          "windowTokens": 327680,
+          "windowOrigin": "health",
+          "serverKind": "strata"
+        },
+        "expiresAt": "2026-11-21T09:31:28.530Z"
+      }
+    }
+  ]
+}

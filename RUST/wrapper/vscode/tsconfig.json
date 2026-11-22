@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM"],
+    "rootDir": ".",
+    "outDir": "out"
+  },
+  "include": ["cli.ts", "extension.ts", "src/**/*.ts", "test/**/*.ts", "src/**/*.d.ts"],
+  "exclude": ["src/desktop"]
+}

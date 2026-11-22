@@ -1,0 +1,8 @@
+{
+  "runId": "run-1795253120624-5-91d53fa3",
+  "sessionId": "session-1795011674127-3-0838b1ac",
+  "promptSummary": "say ok",
+  "stopReason": "provider_error",
+  "lastError": "OpenAI-compatible chat failed: 401 Unauthorized: missing or wrong API key",
+  "finishedAt": "2026-11-21T09:25:20.905Z"
+}

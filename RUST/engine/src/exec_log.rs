@@ -1,0 +1,596 @@
+//! 실행 로그 · 비밀 마스킹 — 원본 `src/engine/runtime` 의 `RunExecutionLog`/`LogRedaction` 핵심.
+//!
+//! - `redact_secrets` — 로그에 쓰이는 문자열의 비밀 마스킹. **이름 기반이 1차, 형태 기반이 2차**.
+//!   (원본 `LogRedaction` 의 16종 중 핵심을 재구현 — 이름 판정은 정규식 수량자가 아니라 코드로.)
+//! - `RunExecutionLog` — 세 호스트가 공유하는 실행 로그. `LOG/` (워크스페이스 루트) 에
+//!   JSON Lines 로 쓴다. `run-start`/`run-end` 경계와 도구/이벤트 기록.
+//!
+//! AGENTS.md 규약: 실행 로그는 `.connect-code/` 가 아니라 **워크스페이스 루트의 `LOG/`** 에 쓴다.
+
+use serde_json::{json, Value};
+use std::path::Path;
+
+/// 로그 디렉터리 이름 — AGENTS.md · 원본 `ExecutionLogStore.LOGS_DIR_NAME`.
+pub const LOGS_DIR_NAME: &str = "LOG";
+
+/// 비밀 값 규칙 버전 — 원본 `SECRET_VALUE_RULES_VERSION`.
+pub const SECRET_VALUE_RULES_VERSION: &str = "redact/1";
+
+/// 이름 기반 판정 — 키 이름이 비밀을 가리키면(값 형태 무관) `strong`,
+/// `token` 은 문자열 값만(숫자 카운터 `tokenBudget`·`maxOutputTokens` 보존) `weak`.
+fn classify_name(key: &str) -> Option<&'static str> {
+    let k = key.to_lowercase();
+    let seg: Vec<&str> = k.split(['_', '-', '.']).collect();
+    let strong = ["key", "secret", "password", "passwd", "passwd", "token", "api", "auth", "credential", "cert", "private"];
+    let strong_exact = ["apikey", "api_key", "secret", "password", "passwd", "token", "auth", "credential", "certificate", "privatekey", "authorization"];
+    if strong_exact.iter().any(|s| k == *s || k.ends_with(&format!("_{s}")) || k.ends_with(&format!("-{s}"))) {
+        return Some("strong");
+    }
+    // `token` 은 weak — 숫자 카운터 보존.
+    if seg.contains(&"token") {
+        return Some("weak");
+    }
+    // `api`+`key` 조합, `secret` 접미.
+    if (seg.contains(&"api") && seg.contains(&"key")) || k.contains("secret") || k.contains("password") {
+        return Some("strong");
+    }
+    let _ = &strong;
+    None
+}
+
+/// 한 줄/문자열의 비밀을 마스킹한다.
+/// - `key: value` / `"key": "value"` / `key=value` 형태 — 이름 기반.
+/// - 알려진 키 형태(`sk-…`, `Bearer …`, JWT, AWS) — 형태 기반 2차.
+pub fn redact_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    // 1차 — 이름 기반. `key`/`"key"` 뒤에 `: ` 또는 `=` 와 값.
+    out = mask_named(&out);
+    // 2차 — 형태 기반.
+    out = mask_bearer(&out);
+    out = mask_sk(&out);
+    out = mask_aws(&out);
+    out = mask_jwt(&out);
+    out = mask_github(&out);
+    out = mask_slack(&out);
+    out = mask_google(&out);
+    out = mask_pem(&out);
+    out
+}
+
+/// `name: value` · `name=value` · `"name": "value"` 의 값을 마스킹.
+fn mask_named(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let chars: Vec<char> = text.chars().collect();
+    while i < chars.len() {
+        // 키 시작 후보 — 알파벳/밑줄.
+        if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '-' || chars[i] == '.') {
+                i += 1;
+            }
+            let key: String = chars[start..i].iter().collect();
+            // 다음이 `:` 또는 `=` (선택 공백) 이면 값 영역.
+            let mut j = i;
+            while j < chars.len() && chars[j] == ' ' {
+                j += 1;
+            }
+            if j < chars.len() && (chars[j] == ':' || chars[j] == '=') {
+                if let Some(level) = classify_name(&key) {
+                    // 값 시작 — `:`/`=` 다음 공백 스킵, 인용부호 포함.
+                    let mut v = j + 1;
+                    while v < chars.len() && chars[v] == ' ' {
+                        v += 1;
+                    }
+                    let quote = chars.get(v).copied().filter(|c| *c == '"' || *c == '\'');
+                    if let Some(q) = quote {
+                        v += 1;
+                        let val_start = v;
+                        while v < chars.len() && chars[v] != q {
+                            v += 1;
+                        }
+                        let val: String = chars[val_start..v].iter().collect();
+                        if !val.trim().is_empty() {
+                            out.push_str(&chars[start..=j].iter().collect::<String>());
+                            if let Some(q) = quote {
+                                out.push(q);
+                            }
+                            out.push_str(&mask_value(&val, level));
+                            if let Some(q) = quote {
+                                out.push(q);
+                            }
+                            i = v + 1;
+                            continue;
+                        }
+                    } else {
+                        // 무인용 — 줄 끝/강 구분자까지(공백 포함 — `Bearer <token>` 같은
+                        // 두 단어 값을 통째로 마스킹해야 토큰이 안 새나간다).
+                        let val_start = v;
+                        while v < chars.len() && !matches!(chars[v], '\n' | ',' | '}' | ']') {
+                            v += 1;
+                        }
+                        let val: String = chars[val_start..v].iter().collect();
+                        if !val.trim().is_empty() {
+                            out.push_str(&chars[start..=j].iter().collect::<String>());
+                            out.push_str(&mask_value(&val, level));
+                            i = v;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_str(&chars[start..i].iter().collect::<String>());
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn mask_value(val: &str, level: &str) -> String {
+    let v = val.trim();
+    if v.is_empty() {
+        return v.to_string();
+    }
+    // weak(token) 은 숫자만 보존.
+    if level == "weak" && v.chars().all(|c| c.is_ascii_digit()) {
+        return v.to_string();
+    }
+    // `Bearer <token>` — 스킴은 보존, 토큰만 마스킹(로그 가독성).
+    if let Some(rest) = v.strip_prefix("Bearer ") {
+        if !rest.trim().is_empty() {
+            return format!("Bearer {}", mask_value(rest, level));
+        }
+    }
+    let n = v.chars().count();
+    if n <= 4 {
+        return "****".to_string();
+    }
+    let head: String = v.chars().take(4).collect();
+    format!("{head}…[redacted:{n}]")
+}
+
+/// `Bearer <token>` 형태 — `bearer ` 다음 토큰을 마스킹.
+fn mask_bearer(text: &str) -> String {
+    let needle = "bearer ";
+    let lower = text.to_lowercase();
+    match lower.find(needle) {
+        Some(idx) => {
+            let before = &text[..idx];
+            let after = &text[idx + needle.len()..];
+            let token_len = after
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+                .count();
+            let masked = if token_len > 0 {
+                format!("**[redacted:{token_len}]")
+            } else {
+                String::new()
+            };
+            format!("{before}Bearer {masked}{after}")
+        }
+        None => text.to_string(),
+    }
+}
+
+/// `sk-…` (OpenAI/Anthropic 스타일) · `sk-ant-…`.
+fn mask_sk(text: &str) -> String {
+    re_mask(text, |t: &str| t.starts_with("sk-"))
+}
+
+/// AWS `AKIA…`.
+fn mask_aws(text: &str) -> String {
+    re_mask(text, |t: &str| t.starts_with("AKIA"))
+}
+
+/// JWT `eyJ…`.
+fn mask_jwt(text: &str) -> String {
+    re_mask(text, |t: &str| t.starts_with("eyJ"))
+}
+
+/// GitHub 토큰 `ghp_…` · `gho_…` · `ghs_…` · `ghr_…`.
+fn mask_github(text: &str) -> String {
+    re_mask(text, |t: &str| {
+        t.starts_with("ghp_")
+            || t.starts_with("gho_")
+            || t.starts_with("ghs_")
+            || t.starts_with("ghr_")
+    })
+}
+
+/// Slack 토큰 `xoxb-…` · `xoxp-…` · `xoxa-…` · `xoxr-…`.
+fn mask_slack(text: &str) -> String {
+    re_mask(text, |t: &str| {
+        t.starts_with("xoxb-")
+            || t.starts_with("xoxp-")
+            || t.starts_with("xoxa-")
+            || t.starts_with("xoxr-")
+    })
+}
+
+/// Google API 키 `AIza…`.
+fn mask_google(text: &str) -> String {
+    re_mask(text, |t: &str| t.starts_with("AIza"))
+}
+
+/// PEM 프라이빗 키 `-----BEGIN … PRIVATE KEY-----`.
+fn mask_pem(text: &str) -> String {
+    re_mask(text, |t: &str| t.starts_with("-----BEGIN"))
+}
+
+/// 토큰(공백/인용부호/구두점으로 끊기는 연속) 중 `pred` 를 만족하는 것만 마스킹 —
+/// 구분자는 그대로 보존.
+fn re_mask(text: &str, pred: impl Fn(&str) -> bool) -> String {
+    let is_delim = |c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ']' | ')' | '{' | '}' | ':' | '=' | '[')
+    };
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if is_delim(chars[i]) {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !is_delim(chars[i]) {
+            i += 1;
+        }
+        let tok: String = chars[start..i].iter().collect();
+        if pred(&tok) && tok.chars().count() > 6 {
+            let n = tok.chars().count();
+            let head: String = tok.chars().take(4).collect();
+            out.push_str(&format!("{head}…[redacted:{n}]"));
+        } else {
+            out.push_str(&tok);
+        }
+    }
+    out
+}
+
+/// 실행 로그 설정 — quota/retention.
+#[derive(Debug, Clone)]
+pub struct ExecutionLogConfig {
+    /// 최대 로그 파일 수 — 초과 시 오래된 파일 삭제.
+    pub max_files: usize,
+    /// 최대 파일 크기(byte) — 초과 시 로테이션.
+    pub max_file_size: u64,
+    /// 로그 디렉터리 이름.
+    pub logs_dir_name: String,
+}
+
+impl Default for ExecutionLogConfig {
+    fn default() -> Self {
+        ExecutionLogConfig {
+            max_files: 100,
+            max_file_size: 10 * 1024 * 1024, // 10MB
+            logs_dir_name: LOGS_DIR_NAME.to_string(),
+        }
+    }
+}
+
+/// 실행 로그 — `LOG/run-<id>.jsonl`.
+pub struct RunExecutionLog {
+    path: std::path::PathBuf,
+    run_id: String,
+    started: bool,
+    config: ExecutionLogConfig,
+}
+
+impl RunExecutionLog {
+    /// `workspace` 루트의 `LOG/` 에 런 로그를 연다.
+    pub fn open(workspace: &Path, run_id: &str) -> Self {
+        Self::open_with_config(workspace, run_id, ExecutionLogConfig::default())
+    }
+
+    /// 설정과 함께 런 로그를 연다.
+    pub fn open_with_config(workspace: &Path, run_id: &str, config: ExecutionLogConfig) -> Self {
+        let dir = workspace.join(&config.logs_dir_name);
+        let _ = std::fs::create_dir_all(&dir);
+        RunExecutionLog {
+            path: dir.join(format!("run-{run_id}.jsonl")),
+            run_id: run_id.to_string(),
+            started: false,
+            config,
+        }
+    }
+
+    /// retention — 오래된 로그 파일 삭제(quota).
+    /// `max_files` 초과 시 수정 시각이 가장 오래된 파일부터 삭제.
+    pub fn retain(&self) -> Result<usize, String> {
+        let dir = self.path.parent().ok_or("no parent")?;
+        let mut files = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                    if let Ok(meta) = path.metadata() {
+                        if let Ok(modified) = meta.modified() {
+                            files.push((path, modified));
+                        }
+                    }
+                }
+            }
+        }
+        // 수정 시각 오름차순(오래된 것 먼저).
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut removed = 0;
+        while files.len() > self.config.max_files {
+            let (path, _) = files.remove(0);
+            if let Ok(_) = std::fs::remove_file(&path) {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// 현재 로그 디렉터리의 파일 수.
+    pub fn file_count(&self) -> usize {
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        let mut count = 0;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.path().extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// 파일 크기 초과 여부 — 로테이션 필요.
+    pub fn needs_rotation(&self) -> bool {
+        if let Ok(meta) = self.path.metadata() {
+            return meta.len() > self.config.max_file_size;
+        }
+        false
+    }
+
+    /// `run-start` 경계 — 설정 값을 싣는다(설정 화면의 값과 런이 쓴 값은 다른 사실).
+    pub fn run_start(&mut self, config_level: &str, settings: &Value) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        self.write(json!({
+            "event": "run-start",
+            "runId": self.run_id,
+            "at": now_iso(),
+            "configLevel": config_level,
+            "settings": settings,
+            "redactionVersion": SECRET_VALUE_RULES_VERSION,
+        }));
+    }
+
+    /// 도구 호출 기록 — 입력·결과는 마스킹.
+    pub fn tool(&mut self, name: &str, input: &Value, ok: bool, message: &str, turn: u32) {
+        self.write(json!({
+            "event": "tool",
+            "runId": self.run_id,
+            "turn": turn,
+            "tool": name,
+            "ok": ok,
+            "input": redact_value(input),
+            "message": redact_secrets(message),
+            "at": now_iso(),
+        }));
+    }
+
+    /// 일반 이벤트.
+    pub fn event(&mut self, kind: &str, detail: &str, turn: u32) {
+        self.write(json!({
+            "event": kind,
+            "runId": self.run_id,
+            "turn": turn,
+            "detail": redact_secrets(detail),
+            "at": now_iso(),
+        }));
+    }
+
+    /// `run-end` 경계 — `finally` 에서 호출, 예외를 던지지 않는다.
+    pub fn run_end(&mut self, stop_reason: &str, iterations: u32) {
+        if !self.started {
+            return;
+        }
+        self.started = false;
+        self.write(json!({
+            "event": "run-end",
+            "runId": self.run_id,
+            "stopReason": stop_reason,
+            "iterations": iterations,
+            "at": now_iso(),
+        }));
+    }
+
+    fn write(&self, v: Value) {
+        if let Ok(raw) = serde_json::to_string(&v) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                let _ = f.write_all(raw.as_bytes());
+                let _ = f.write_all(b"\n");
+            }
+        }
+    }
+
+    /// 로그 경로 — 테스트/진단.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// 값 재귀 마스킹 — 객체의 키 이름 기반.
+pub fn redact_value(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in m {
+                out.insert(k.clone(), match classify_name(k) {
+                    Some(level) if level == "strong" => Value::String("****[redacted]".into()),
+                    Some("weak") => match val {
+                        Value::String(s) if s.chars().all(|c| c.is_ascii_digit()) => val.clone(),
+                        _ => Value::String("****[redacted]".into()),
+                    },
+                    _ => redact_value(val),
+                });
+            }
+            Value::Object(out)
+        }
+        Value::Array(a) => Value::Array(a.iter().map(redact_value).collect()),
+        Value::String(s) => Value::String(redact_secrets(s)),
+        other => other.clone(),
+    }
+}
+
+fn now_iso() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_named_api_key() {
+        let out = redact_secrets(r#"{"apiKey": "sk-abc123456789"}"#);
+        assert!(!out.contains("sk-abc123456789"));
+        assert!(out.contains("redacted"));
+    }
+
+    #[test]
+    fn redacts_bearer() {
+        let out = redact_secrets("Authorization: Bearer abcdef123456789");
+        assert!(!out.contains("abcdef123456789"));
+        assert!(out.to_lowercase().contains("bearer"));
+    }
+
+    #[test]
+    fn preserves_numeric_token_counter() {
+        // weak(token) — 숫자 카운터 보존.
+        let out = redact_secrets("tokenBudget: 8000");
+        assert!(out.contains("8000"));
+    }
+
+    #[test]
+    fn redacts_provider_token_formats() {
+        // GitHub.
+        let out = redact_secrets("token=ghp_abc123def456ghi789");
+        assert!(!out.contains("ghp_abc123def456ghi789"));
+        // Slack.
+        let out2 = redact_secrets("xoxb-1234-5678-9012-abcdef");
+        assert!(!out2.contains("xoxb-1234-5678-9012-abcdef"));
+        // Google.
+        let out3 = redact_secrets("key=AIzaSyA1234567890abcdefghijklmnop");
+        assert!(!out3.contains("AIzaSyA1234567890abcdefghijklmnop"));
+        // PEM.
+        let out4 = redact_secrets("-----BEGIN RSA PRIVATE KEY-----");
+        assert!(!out4.contains("BEGIN RSA PRIVATE KEY"));
+    }
+
+    #[test]
+    fn redact_value_masks_object_keys() {
+        let v = json!({ "apiKey": "secret123", "count": 5, "nested": { "password": "pw" } });
+        let out = redact_value(&v);
+        assert_eq!(out["apiKey"], "****[redacted]");
+        assert_eq!(out["count"], 5);
+        assert_eq!(out["nested"]["password"], "****[redacted]");
+    }
+
+    #[test]
+    fn redact_value_preserves_non_secret_strings() {
+        // LedgerRedaction — 비밀이 아닌 문자열은 그대로(형태 기반 2차만 적용).
+        let v = json!({ "path": "a/b.txt", "note": "hello world" });
+        let out = redact_value(&v);
+        assert_eq!(out["path"], "a/b.txt");
+        assert_eq!(out["note"], "hello world");
+    }
+
+    #[test]
+    fn redact_value_masks_bearer_in_string() {
+        // 문자열 필드 안의 Bearer 토큰 — 형태 기반 마스킹.
+        let v = json!({ "header": "Authorization: Bearer abcdef123456789" });
+        let out = redact_value(&v);
+        assert!(!out["header"].as_str().unwrap().contains("abcdef123456789"));
+    }
+
+    #[test]
+    fn run_log_writes_to_log_dir() {
+        let dir = std::env::temp_dir().join(format!("connect-execlog-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut log = RunExecutionLog::open(&dir, "test-run");
+        assert!(log.path().starts_with(dir.join(LOGS_DIR_NAME)));
+        log.run_start("file", &json!({ "model": "m" }));
+        log.tool("bash", &json!({ "command": "echo hi" }), true, "ok", 1);
+        log.run_end("completed", 1);
+        let raw = std::fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("run-start"));
+        assert!(lines[1].contains("\"tool\""));
+        assert!(lines[2].contains("run-end"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_log_redacts_tool_input() {
+        let dir = std::env::temp_dir().join(format!("connect-execlog2-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut log = RunExecutionLog::open(&dir, "r2");
+        log.run_start("env", &json!({}));
+        log.tool("bash", &json!({ "apiKey": "leak123456" }), true, "ok", 1);
+        let raw = std::fs::read_to_string(log.path()).unwrap();
+        assert!(!raw.contains("leak123456"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execution_log_config_default() {
+        let cfg = ExecutionLogConfig::default();
+        assert_eq!(cfg.max_files, 100);
+        assert_eq!(cfg.logs_dir_name, LOGS_DIR_NAME);
+    }
+
+    #[test]
+    fn retain_removes_old_files() {
+        let dir = std::env::temp_dir().join(format!("connect-execlog3-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let config = ExecutionLogConfig {
+            max_files: 2,
+            ..Default::default()
+        };
+        // Create 4 log files in the LOG subdirectory.
+        let log_dir = dir.join(LOGS_DIR_NAME);
+        let _ = std::fs::create_dir_all(&log_dir);
+        for i in 0..4 {
+            let path = log_dir.join(format!("run-test{}.jsonl", i));
+            std::fs::write(&path, "test").unwrap();
+        }
+        let log = RunExecutionLog::open_with_config(&dir, "test", config);
+        let removed = log.retain().unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(log.file_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_count_counts_jsonl() {
+        let dir = std::env::temp_dir().join(format!("connect-execlog4-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let log_dir = dir.join(LOGS_DIR_NAME);
+        let _ = std::fs::create_dir_all(&log_dir);
+        std::fs::write(log_dir.join("run-1.jsonl"), "test").unwrap();
+        std::fs::write(log_dir.join("run-2.jsonl"), "test").unwrap();
+        std::fs::write(log_dir.join("other.txt"), "test").unwrap();
+        let log = RunExecutionLog::open(&dir, "test");
+        assert_eq!(log.file_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

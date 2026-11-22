@@ -1,0 +1,1792 @@
+:root {
+  --bg: #111318;
+  --panel: #181b22;
+  --panel-2: #20252e;
+  --text: #e8edf2;
+  --muted: #9ba8b5;
+  --line: #303844;
+  --accent: #28b6a6;
+  --accent-2: #4f8df7;
+  --accent-3: #f2b84b;
+  --warning: #f2b84b;
+  --warn: #f2b84b;
+  --danger: #ff5c6c;
+  --success: #64d27f;
+
+  /* 글자 전용. --accent 등은 배지 **배경**으로도 쓰여(8곳) 그 변수를 어둡게 하면 배지가
+     깨진다. 그래서 역할을 갈랐다. 다크 값은 위와 같으니 다크 테마는 바뀌지 않는다 —
+     라이트 값만 body.vscode-light 에서 덮는다. */
+  --accent-fg: #28b6a6;
+  --warning-fg: #f2b84b;
+  --danger-fg: #ff5c6c;
+  --success-fg: #64d27f;
+  --reasoning-fg: #c9d5e2;
+  --reasoning-summary-fg: #dbe6f2;
+  --reasoning-border: #3d4859;
+  --reasoning-bg: rgba(255, 255, 255, 0.03);
+  --shadow: rgba(0, 0, 0, 0.24);
+  --surface-sunken: #0d1015;
+  --surface-hover: #25313a;
+  --surface-card: #151922;
+  --tint-warning: #191812;
+  --tint-user: #101d1b;
+  --surface-terminal: #0f1717;
+  --tint-state: #10201e;
+  --tint-goal: #101923;
+  --tint-plan: #101b16;
+  --tint-lane: #111927;
+  --tint-recovery: #101722;
+  --tint-pending: #171913;
+  --tint-approved: #121b17;
+  --tint-danger: #1c1418;
+  --surface-user-msg: #162622;
+  --surface-raised: #1d232d;
+  --surface-inset: #20252e;
+  --surface-overlay: #181b22;
+  --surface-topbar: rgba(24, 27, 34, 0.94);
+  --surface-composer: rgba(17, 19, 24, 0.96);
+  --tint-gate: rgba(245, 194, 66, 0.1);
+  --tint-neutral: rgba(128, 128, 128, 0.08);
+  --tint-agent: rgba(80, 190, 150, 0.08);
+  --scrim: rgba(0, 0, 0, 0.5);
+  --fade-to: #0d1117;
+  --font: var(--vscode-font-family, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13px;
+  letter-spacing: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+button,
+textarea,
+select {
+  font: inherit;
+}
+
+.topbar {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-topbar);
+}
+
+.brand {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+/* 지금 대화의 이름 (2026-11-18) — 앱 이름 자리에, 길면 말줄임(전체는 title 툴팁). */
+.chat-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.brand-mark,
+.welcome-mark {
+  color: var(--accent-fg);
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.model-select,
+.mode-select {
+  max-width: 132px;
+  min-width: 74px;
+  height: 28px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0 6px;
+  outline: none;
+}
+
+.mode-select {
+  min-width: 72px;
+  max-width: 82px;
+  font-weight: 700;
+  color: #071817;
+  background: var(--accent);
+  border-color: transparent;
+}
+
+/* QA1029 VSCODE-BUG-003: 모드가 어느 설정 층에서 왔는가 — 드롭다운 옆 작은 표시. */
+.mode-source {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.mode-source.ignored { color: var(--warning-fg); }
+
+.icon-button,
+.send-button {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--panel-2);
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+
+.profile-button {
+  width: 30px;
+  min-width: 30px;
+  max-width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 30px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--panel-2);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-button:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
+
+.icon-button:hover,
+.send-button:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
+
+.icon-button:active,
+.send-button:active {
+  transform: translateY(1px);
+}
+
+.icon-button.is-active {
+  color: #071817;
+  background: var(--accent);
+  border-color: transparent;
+}
+
+.icon-button.is-disabled {
+  opacity: 0.42;
+}
+
+.send-button {
+  border-color: transparent;
+  color: #071817;
+  font-weight: 800;
+  background: linear-gradient(135deg, var(--accent), var(--accent-3));
+}
+
+.send-button.queue-mode {
+  background: linear-gradient(135deg, var(--accent-2), var(--accent-3));
+}
+
+.send-button:disabled,
+.icon-button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.stop {
+  display: none;
+  color: white;
+  background: var(--danger);
+  border-color: transparent;
+}
+
+.stop.is-visible {
+  display: inline-flex;
+}
+
+.status-bar {
+  height: 2px;
+  background: transparent;
+  position: relative;
+  overflow: hidden;
+}
+
+.status-bar.is-active::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, var(--accent), var(--accent-2), var(--accent-3), transparent);
+  animation: statusSweep 1.4s linear infinite;
+  will-change: transform;
+}
+
+@keyframes statusSweep {
+  0%   { transform: translateX(-100%); opacity: 0.5; }
+  20%  { opacity: 1; }
+  80%  { opacity: 1; }
+  100% { transform: translateX(250%); opacity: 0.5; }
+}
+
+.main {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+/*
+ * 한 실행의 카드 열 (종합 QA 2026-10-17, VSIX 웹뷰 메모리).
+ *
+ * grid 였을 때 카드가 늘수록 행 트랙 계산이 카드 수에 비례했다(격리 VS Code 실측: 600 카드에서
+ * 도구당 70ms → block 47ms). 간격은 형제 사이 위 여백으로 준다 — 출력의 아래 여백(4px)과 겹쳐
+ * 6px 이 된다(grid 에서는 더해져 10px 이었다).
+ */
+.output-sequence {
+  width: 100%;
+  display: flow-root;
+  overflow-wrap: anywhere;
+}
+
+.output-sequence > :not(:first-child) {
+  margin-top: 6px;
+}
+
+/*
+ * 화면 밖 카드는 레이아웃 · 그리기를 건너뛴다 (종합 QA 2026-10-17, VSIX 웹뷰 메모리).
+ * 진단 실측: `.tool-output` 에 이것 하나로 600 카드 렌더러 작업 집합 1,410MB → 359MB, 도구당 70 → 20ms.
+ * 글은 DOM 에 그대로 있어 찾기 · 스크린 리더는 그대로다. `auto` 는 한 번 그린 높이를 기억한다.
+ */
+.output-sequence > :not(.output-elided) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}
+
+.output-sequence > .tool-output {
+  contain-intrinsic-size: auto 160px;
+}
+
+/* 상한으로 접힌 카드 수 — 한 article 에 하나, 맨 앞. 앱의 말이므로 흐리게 둔다. */
+.output-elided {
+  padding: 4px 10px;
+  border-left: 3px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+  font-style: italic;
+}
+
+/* 앞부분만 그린 도구 출력의 "전체 보기" 손잡이 — 출력 상자 바로 아래, 같은 들여쓰기. */
+.tool-output-more {
+  display: block;
+  margin: 0 0 4px 18px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface-card);
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.output-sequence > .tool-output-more {
+  margin-top: 2px;
+}
+
+.tool-output-more:hover,
+.tool-output-more:focus-visible {
+  color: var(--text);
+}
+
+/* Plan 169 §9: 도구 출력 게이트가 보관한 원본의 ID 복사 — "전체 보기" 손잡이와 같은 모양. */
+.tool-output-artifact {
+  display: block;
+  margin: 0 0 4px 18px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface-card);
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.tool-output-artifact:hover,
+.tool-output-artifact:focus-visible {
+  color: var(--text);
+}
+
+.task-entry {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 2px;
+  padding: 7px 9px;
+  border-left: 3px solid var(--accent-2);
+  border-radius: 6px;
+  background: var(--surface-card);
+}
+
+.task-entry.completed {
+  border-left-color: var(--success);
+}
+
+.task-entry.incomplete {
+  border-left-color: var(--warning);
+}
+
+.task-entry.paused,
+.task-entry.pending {
+  border-left-color: var(--accent-3);
+}
+
+.task-entry.failed,
+.task-entry.canceled {
+  border-left-color: var(--danger);
+}
+
+.task-entry-label {
+  color: #071817;
+  background: var(--accent);
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.task-entry-title {
+  min-width: 0;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.task-entry-meta {
+  grid-column: 2;
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-output,
+.assistant-output,
+.assistant-inline-output,
+.tool-output,
+.usage-output,
+.task-state-output,
+.goal-output,
+.plan-output,
+.lane-event-output,
+.user-message-output,
+.retry-output,
+.recovery-output,
+.visibility-summary,
+.error-output {
+  margin: 0 0 4px 18px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.assistant-output,
+.assistant-inline-output {
+  white-space: normal;
+}
+
+.assistant-inline-output.stream-active {
+  border-color: rgba(40, 182, 166, 0.42);
+  background: var(--tint-user);
+}
+
+.assistant-inline-output.completed {
+  border-color: rgba(40, 182, 166, 0.22);
+}
+
+/* 답이 아직(또는 끝내) 없을 때 상자가 말하는 한 줄 (105회차 3안). 답과 섞이지 않게
+   흐리고 기울여 둔다 — 이것은 모델의 말이 아니라 앱의 말이다. */
+.assistant-placeholder {
+  color: var(--muted);
+  font-style: italic;
+  font-size: 0.92em;
+}
+
+.assistant-inline-output.duplicate-response {
+  max-height: 3.2em;
+  overflow: hidden;
+  opacity: 0.45;
+  border-color: rgba(255, 180, 60, 0.3);
+  cursor: pointer;
+  position: relative;
+}
+.assistant-inline-output.duplicate-response::after {
+  content: "(반복됨) — 클릭하여 펼치기";
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  padding: 2px 8px;
+  font-size: 10px;
+  color: rgba(255, 180, 60, 0.8);
+  background: linear-gradient(transparent, var(--fade-to) 60%);
+  text-align: center;
+}
+.assistant-inline-output.duplicate-response.expanded {
+  max-height: none;
+  overflow: visible;
+  opacity: 0.7;
+}
+.assistant-inline-output.duplicate-response.expanded::after {
+  display: none;
+}
+
+/* `/undo` 로 대화 기록에서 빠진 턴 (QA 2026-10-22, V-BUG-004). 지우지 않고 흐리게 남긴다 — 무엇을 되돌렸는지가 증거다.
+   글자색이 아니라 표시 줄로도 말한다(색만으로 구분하지 않는다). */
+.undone-turn {
+  opacity: 0.55;
+}
+.undone-badge {
+  margin: 4px 0;
+  padding: 2px 8px;
+  border-left: 3px solid var(--muted);
+  color: var(--muted);
+  font-size: 0.85em;
+  font-style: italic;
+}
+
+.tool-output {
+  max-height: 260px;
+  overflow: auto;
+  background: var(--surface-sunken);
+}
+
+.tool-output.command-output {
+  border-color: rgba(40, 182, 166, 0.42);
+  background: var(--surface-terminal);
+}
+
+.usage-output {
+  color: var(--muted);
+  background: var(--surface-card);
+}
+
+.task-state-output {
+  border-color: rgba(40, 182, 166, 0.42);
+  color: #c9fff7;
+  background: var(--tint-state);
+}
+
+.goal-output {
+  border-color: rgba(144, 202, 249, 0.45);
+  color: #e1f1ff;
+  background: var(--tint-goal);
+}
+
+.plan-output {
+  border-color: rgba(162, 220, 183, 0.46);
+  color: #e8fff0;
+  background: var(--tint-plan);
+}
+
+.plan-phase-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+
+/* The phase list now leads the card (the `Output:` summary moved to the bottom),
+   so drop the top margin that only made sense under the summary text. */
+.plan-phase-list:first-child {
+  margin-top: 0;
+}
+
+.plan-phase-list .phase {
+  margin: 3px 0;
+}
+
+.plan-phase-list .completed {
+  color: var(--success-fg);
+}
+
+.plan-phase-list .running {
+  color: var(--accent-fg);
+}
+
+.plan-phase-list .paused {
+  color: var(--warning-fg);
+}
+
+.plan-phase-list .failed {
+  color: var(--danger-fg);
+}
+
+.plan-decision-gate {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-left: 3px solid var(--warn);
+  background: var(--tint-gate);
+  color: #ffe3a3;
+  font-size: 12px;
+}
+
+.plan-graph-trace {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.plan-output-summary {
+  margin-top: 8px;
+}
+
+/* 멈춘 plan 을 되살리는 버튼 줄 (104회차). workflow 의 Resume 버튼과 같은
+   `.continue-button` 을 쓰고 여기서는 배치만 준다. */
+/* 모델의 사고 (105회차). 답과 시각적으로 구분되어야 한다 — 혼잣말이지 답이 아니다.
+   다크/라이트 배경 테마 모두에서 명확히 읽히도록 --reasoning-fg / --reasoning-summary-fg 를 사용한다. */
+.reasoning-block {
+  margin: 4px 0 8px 18px;
+  border: 1px solid var(--reasoning-border, var(--line));
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: var(--reasoning-bg, transparent);
+  color: var(--reasoning-fg, var(--text));
+  font-size: 12px;
+}
+
+.reasoning-block > summary {
+  cursor: pointer;
+  user-select: none;
+  color: var(--reasoning-summary-fg, var(--text));
+  font-weight: 600;
+}
+
+.reasoning-body {
+  margin-top: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  color: var(--reasoning-fg, var(--text));
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.plan-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.plan-output-summary:first-child {
+  margin-top: 0;
+}
+
+.multi-edit-output {
+  border-left: 3px solid #a78bfa;
+}
+.multi-edit-output-completed {
+  border-left-color: var(--success);
+}
+.multi-edit-output-failed {
+  border-left-color: var(--danger);
+}
+.multi-edit-output-paused {
+  border-left-color: var(--warn);
+}
+.multi-edit-task-table {
+  margin-top: 6px;
+  font-size: 12px;
+}
+.multi-edit-task-row {
+  padding: 2px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.multi-edit-task-completed {
+  color: var(--success-fg);
+}
+.multi-edit-task-running {
+  color: #a78bfa;
+}
+.multi-edit-task-failed {
+  color: var(--danger-fg);
+}
+.multi-edit-task-pending {
+  color: var(--muted);
+}
+.multi-edit-task-cancelled {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.lane-event-output {
+  border-color: rgba(79, 141, 247, 0.42);
+  color: #d7e6ff;
+  background: var(--tint-lane);
+}
+
+.user-message-output {
+  border-color: rgba(40, 182, 166, 0.38);
+  color: #e9fffb;
+  background: var(--tint-user);
+}
+
+.user-message-output.warning {
+  border-color: rgba(242, 184, 75, 0.56);
+  color: #ffe7b0;
+  background: var(--tint-warning);
+}
+
+.retry-output {
+  border-color: rgba(242, 184, 75, 0.48);
+  color: #ffe7b0;
+  background: var(--tint-warning);
+}
+
+.recovery-output {
+  border-color: rgba(88, 166, 255, 0.48);
+  color: #d6eaff;
+  background: var(--tint-recovery);
+}
+
+.visibility-summary {
+  border-style: dashed;
+  color: var(--muted);
+  background: var(--tint-neutral);
+}
+
+.error-output,
+.tool-output.failed {
+  border-color: rgba(255, 92, 108, 0.5);
+  color: #ffd7dc;
+}
+
+.task-output.incomplete,
+.lane-event-output.incomplete {
+  border-color: rgba(242, 184, 75, 0.58);
+  color: #ffe7b0;
+  background: var(--tint-warning);
+}
+
+.question-output,
+.permission-output {
+  display: grid;
+  gap: 8px;
+  border-color: rgba(242, 184, 75, 0.56);
+  background: var(--tint-pending);
+}
+
+.question-output.completed,
+.permission-output.completed {
+  border-color: rgba(100, 210, 127, 0.56);
+  background: var(--tint-approved);
+}
+
+.question-output.failed,
+.question-output.canceled,
+.permission-output.failed,
+.permission-output.canceled {
+  border-color: rgba(255, 92, 108, 0.56);
+  background: var(--tint-danger);
+}
+
+.question-status,
+.permission-status {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.question-text,
+.permission-reason {
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.permission-detail {
+  max-height: 180px;
+  margin: 0;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.permission-note {
+  min-height: 54px;
+  max-height: 110px;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid rgba(242, 184, 75, 0.42);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+  color: var(--text);
+}
+
+.question-actions,
+.permission-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Plan 112 (F-1/F-4): free-text answer input + timeout countdown on question cards. */
+.question-input-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+  align-items: flex-end;
+}
+
+.question-input-row[hidden] {
+  display: none;
+}
+
+.question-input {
+  flex: 1;
+  min-height: 44px;
+  resize: vertical;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--panel-2);
+  font: inherit;
+}
+
+.question-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.question-input:disabled {
+  opacity: 0.52;
+}
+
+.question-countdown {
+  margin-top: 6px;
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.question-button,
+.permission-button,
+.continue-button {
+  min-height: 28px;
+  width: auto;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--panel-2);
+  cursor: pointer;
+}
+
+.question-button:hover,
+.permission-button:hover,
+.continue-button:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
+
+.question-button:disabled,
+.permission-button:disabled,
+.continue-button:disabled {
+  cursor: default;
+  opacity: 0.52;
+}
+
+.question-button,
+.permission-button.allow-once,
+.permission-button.allow-always,
+.continue-button {
+  color: #071817;
+  border-color: transparent;
+  background: var(--accent);
+  font-weight: 800;
+}
+
+.permission-button.deny {
+  border-color: rgba(255, 92, 108, 0.6);
+  color: #ffd7dc;
+}
+
+.continue-output {
+  display: grid;
+  gap: 8px;
+}
+
+.continue-text {
+  color: #ffe7b0;
+}
+
+.chat {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  padding: 16px 12px 12px;
+  scroll-behavior: smooth;
+}
+
+.welcome {
+  min-height: 60%;
+  display: grid;
+  place-content: center;
+  gap: 8px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.welcome h1 {
+  margin: 0;
+  color: var(--text);
+  font-size: 26px;
+}
+
+.welcome p {
+  max-width: 320px;
+  margin: 0;
+  line-height: 1.55;
+}
+
+.welcome-mark {
+  font-size: 34px;
+}
+
+.msg {
+  display: grid;
+  gap: 7px;
+  margin: 0 0 16px;
+  animation: msgIn 160ms ease-out;
+}
+
+.msg-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.avatar {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--accent-fg);
+  font-size: 12px;
+}
+
+.msg-time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.msg-body {
+  width: 100%;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 11px;
+  box-shadow: 0 8px 28px var(--shadow);
+}
+
+.msg-user .msg-body {
+  background: var(--surface-user-msg);
+  border-color: rgba(40, 182, 166, 0.4);
+}
+
+/* 실행 중에 보내 아직 돌지 않은 지시 — 시작되면 표시가 떨어진다. */
+.msg-queued .msg-body {
+  opacity: 0.7;
+  border-style: dashed;
+}
+
+.msg-queued-tag,
+.msg-not-run-tag {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 0.85em;
+  font-style: italic;
+}
+
+/* 드라이브가 끝났는데 시작하지 못한 지시 (R183-07 2차 검토 N1) — 보낸 말풍선이지만 실행되지 않았다. */
+.msg-not-run .msg-body {
+  opacity: 0.7;
+  text-decoration: line-through;
+}
+
+.msg-error .msg-body {
+  border-color: rgba(255, 92, 108, 0.5);
+  color: #ffd7dc;
+}
+
+.msg-config-notice .msg-body {
+  border-color: rgba(155, 168, 181, 0.4);
+  color: var(--muted);
+}
+
+.config-change-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.config-change-list li {
+  font-family: var(--mono, monospace);
+  font-size: 12px;
+}
+
+.stream-active::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 14px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  background: var(--accent);
+  animation: caretBlink 700ms steps(1) infinite;
+}
+
+.tool-card {
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-card);
+  overflow: hidden;
+}
+
+.tool-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+}
+
+.tool-title strong {
+  color: var(--text);
+}
+
+.tool-result {
+  margin: 0;
+  padding: 9px;
+  overflow: auto;
+  max-height: 240px;
+  white-space: pre-wrap;
+  color: var(--text);
+}
+
+.tool-ok {
+  color: var(--success-fg);
+}
+
+.tool-fail {
+  color: var(--danger-fg);
+}
+
+.code-wrap {
+  position: relative;
+  margin: 9px 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-sunken);
+  overflow: hidden;
+}
+
+.code-wrap pre {
+  margin: 0;
+  padding: 14px 11px 11px;
+  overflow: auto;
+}
+
+.code-lang {
+  position: absolute;
+  top: 5px;
+  left: 8px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.copy-code {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  height: 22px;
+  width: auto;
+  min-width: 28px;
+  padding: 0 7px;
+  border-radius: 5px;
+  color: var(--muted);
+  background: var(--surface-raised);
+}
+
+code {
+  color: #9fe6d9;
+}
+
+a {
+  color: #86b7ff;
+}
+
+.regen-button {
+  width: auto;
+  margin-top: -8px;
+  padding: 0 10px;
+  color: var(--muted);
+}
+
+.composer {
+  flex: 0 0 auto;
+  padding: 10px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-composer);
+}
+
+.composer-box {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  padding: 8px;
+}
+
+textarea {
+  width: 100%;
+  min-height: 28px;
+  max-height: 150px;
+  display: block;
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+textarea::placeholder {
+  color: var(--muted);
+}
+
+.composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.hint {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-actions {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+}
+
+/* 자동 스크롤 켜기/끄기 (2026-11-18). 줄지 않는 작은 칸 — 좁으면 아래 줄바꿈 규칙이 단추 줄로 보낸다. */
+.autoscroll-toggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+.autoscroll-toggle input {
+  margin: 0;
+  cursor: pointer;
+}
+
+/*
+ * 흐르는 답 · 사고 본문의 갱신을 글 선택 때문에 미룬 동안 (2026-11-18 사용자 결정 L-3/L-13). 글은 `attr()` 로만 그려 DOM 글이 아니다 —
+ * 선택 · 복사에 섞이지 않는다. 줄바꿈되는 블록이라 좁은 폭에서도 넘치지 않고, 색은 테마 변수만 쓴다.
+ */
+.render-held::after {
+  content: attr(data-held-label);
+  display: block;
+  margin-top: 6px;
+  color: var(--warning-fg);
+  font-size: 11px;
+  font-style: italic;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: none;
+  pointer-events: none;
+}
+
+/* 켜 두었지만 위로 올려 읽는 동안 — 체크는 그대로 두고 멈춘 것만 보인다. */
+.autoscroll-toggle.is-paused {
+  color: var(--warning-fg);
+  font-style: italic;
+}
+
+/* Plan 62: context window (KV cache) usage donut at the bottom of the composer. */
+.context-gauge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 4px;
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 11px;
+  user-select: none;
+  cursor: pointer;
+}
+.context-gauge:hover .cg-track {
+  stroke: var(--accent);
+}
+.context-gauge svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+  flex: 0 0 auto;
+}
+.context-gauge .cg-track {
+  stroke: var(--line);
+}
+.context-gauge .cg-arc {
+  stroke: var(--accent);
+  transition: stroke-dashoffset 0.3s ease, stroke 0.3s ease;
+}
+.context-gauge.warn .cg-arc,
+.context-gauge.warn .cg-label { stroke: var(--warning); color: var(--warning-fg); }
+.context-gauge.full .cg-arc,
+.context-gauge.full .cg-label { stroke: var(--danger); color: var(--danger-fg); }
+.cg-label {
+  font-variant-numeric: tabular-nums;
+  min-width: 26px;
+}
+
+/* Plan 130: 3-state Think Mode selector, placed immediately before #contextGauge. */
+.think-mode-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.think-mode-label {
+  font-size: 11px;
+  color: var(--reasoning-summary-fg, var(--text));
+  font-weight: 600;
+  user-select: none;
+  white-space: nowrap;
+}
+.think-mode-select {
+  appearance: none;
+  color: var(--text);
+  background-color: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 18px 2px 8px;
+  cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text) 50%), linear-gradient(135deg, var(--text) 50%, transparent 50%);
+  background-position: right 9px center, right 5px center;
+  background-size: 4px 4px, 4px 4px;
+  background-repeat: no-repeat;
+}
+.think-mode-select option {
+  color: var(--text);
+  background: var(--panel-2);
+}
+.think-mode-select:hover { border-color: var(--accent); }
+.think-mode-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.think-mode-select:disabled { cursor: default; opacity: 0.55; }
+/* Availability styling always pairs with the option text/tooltip — never color alone. */
+.think-mode-control.conditional .think-mode-select { border-color: var(--warning); color: var(--warning-fg); }
+.think-mode-control.unsupported .think-mode-select,
+.think-mode-control.blocked .think-mode-select { color: var(--muted); opacity: 0.7; }
+.think-mode-control.pending .think-mode-select { opacity: 0.6; }
+/* Plan 130 §13 (S-03): inline reason badge — states WHY the selector is restricted/running so the
+   meaning never depends on color alone. Empty by default; shown only when renderThinkModeBadge fills it. */
+.think-mode-badge {
+  display: none;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 999px;
+  white-space: nowrap;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  user-select: none;
+}
+.think-mode-control.has-badge .think-mode-badge { display: inline-flex; align-items: center; }
+.think-mode-control.conditional .think-mode-badge { color: var(--warning-fg); border-color: var(--warning); }
+
+@media (max-width: 300px) {
+  .think-mode-label { display: none; }
+  /* Keep the reason badge (it carries meaning); drop only the redundant "Think:" label at narrow width. */
+}
+
+/*
+ * 기본 사이드바 폭에서 [보내기]가 화면 밖에 있었다 (10회차 R10-1).
+ *
+ * 실측: VS Code 기본 사이드바에서 이 웹뷰가 받는 폭은 **299px**이고, 그 안에서
+ * `#sendButton`의 왼쪽 모서리가 x=305, `#newChatButton`이 x=376이었다. 그리고
+ * `documentElement.scrollWidth === clientWidth === 299` — **가로 스크롤조차 없다.**
+ * 넘쳐서 스크롤되는 것도, 접히는 것도, 더보기로 모이는 것도 아니고 그냥 닿을 수 없었다.
+ * 필요한 폭은 보내기까지 약 430px, 새 대화까지 약 490px이다.
+ *
+ * 원인은 단순하다: `.topbar`/`.composer-footer`는 `flex-wrap`이 없고, `.icon-button`은
+ * `flex: 0 0 auto`라 줄지 않는다. 위 300px 규칙 하나가 유일한 반응형 규칙이었고, 그것은
+ * 299px에서 **실제로 발동 중이었는데도** 라벨 하나만 감췄다.
+ *
+ * ## 왜 아무것도 숨기지 않는가
+ *
+ * 숨기는 쪽이 한 줄로 끝나지만, 대체 경로를 전수 확인해 보면 숨길 수 있는 것이 거의 없다.
+ * `#newChatButton`은 `view/title` 메뉴에, `#exportButton`은 명령 팔레트에 있다. 그러나
+ * `#settingsButton`·`#skillsButton`·`#attachButton`은 **다른 길이 없고**,
+ * `#vimButton`·`#voiceButton`은 설정으로 켜야 나타나므로 켠 사용자에게서 유일한 접근을
+ * 빼앗는다. 그래서 줄바꿈을 허용한다 — 좁으면 헤더가 두 줄이 되지만 모든 버튼이 닿고,
+ * 버튼이 둘 더 생겨도(vim/voice를 켠 경우) 계속 성립한다.
+ *
+ * 380px을 경계로 삼은 이유: 실측 필요 폭(430px)보다 좁을 때만 줄바꿈이 필요하고, 300px에
+ * 맞추면 300~430px 구간이 그대로 잘린 채 남는다.
+ *
+ * 브랜드는 **통째로** 감춘다. 처음에는 글자만 감추고 별표를 남겼는데, 줄바꿈이 켜진 뒤로는
+ * 그 별표 하나가 헤더의 **한 줄을 통째로** 차지했다(실측 스크린샷). 뷰 제목 줄이 이미
+ * "CONNECT CODE: CHAT"이라고 적고 있어 여기서 이름을 잃는 것도 아니다 — 같은 별표는
+ * 빈 화면의 `.welcome-mark`에도 있다.
+ */
+@media (max-width: 380px) {
+  .topbar { flex-wrap: wrap; }
+  .toolbar { flex-wrap: wrap; }
+  /*
+   * 브랜드(별표 · 앱 이름)는 감추되 지금 대화의 이름은 남긴다 (2026-11-18 독립 검토 M-2 — 기본 사이드바 299px 에서 이름이 사라졌다).
+   * 선택자를 `.topbar` 로 한 단계 좁힌다: `WebviewHtml.ts` 의 인라인 대비 `<style>` 이 이 파일 **뒤에** 와서 같은 우선순위의
+   * `.brand { display: flex }` 로 이 규칙을 덮고 있었다(종전 `.brand { display: none }` 은 실제로 적용된 적이 없다 — R183-02 와 같은 함정).
+   */
+  .topbar .brand:not(.has-chat-title) { display: none; }
+  .topbar .brand.has-chat-title { flex: 1 1 100%; }
+  .topbar .brand.has-chat-title > :not(.chat-title) { display: none; }
+  .composer-footer { flex-wrap: wrap; }
+  .composer-actions { flex-wrap: wrap; }
+  /*
+   * `.hint`("Enter to send …")는 **감추지 않는다.**
+   *
+   * 처음에는 자리를 아끼려고 감추려 했고, placeholder에 같은 문장이 있다고 생각했다.
+   * 아니다 — placeholder는 "What would you like to build?"이고, 이 힌트가 Enter로 보낼
+   * 수 있다고 말하는 **유일한 자리**다. 폭이 좁아 버튼이 안 보이던 동안 사용자가 메시지를
+   * 보낼 수 있었던 이유가 정확히 이 한 줄이므로, 좁을수록 더 필요하다. 줄바꿈이 허용된
+   * 이상 이것은 자기 줄을 갖고 버튼은 다음 줄로 간다.
+   */
+}
+
+/*
+ * 4차 QA 묶음 B: 약 167~420px 폭에서 제목 · 모델 이름 · 입력 힌트 · 전송 단추가 잘렸다(VS2022 420px 실측).
+ * 380px 규칙(위)은 줄바꿈만 켜고 셀렉트 · 힌트 · 환영 문구의 줄어듦을 열어 두지 않았다. 레이아웃은 그대로 두고 줄바꿈 · 말줄임 · 최소 폭만 더한다.
+ */
+@media (max-width: 420px) {
+  .topbar, .toolbar, .composer-footer, .composer-actions { flex-wrap: wrap; }
+  .toolbar { min-width: 0; max-width: 100%; }
+  .model-select { flex: 1 1 96px; min-width: 0; max-width: 100%; text-overflow: ellipsis; }
+  .mode-select { min-width: 0; }
+  .hint { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; }
+  .composer-actions { min-width: 0; margin-left: auto; }
+  .send-button, .icon-button { flex-shrink: 0; }
+  /*
+   * 1.8.3 회귀 R183-02: `overflow-wrap: anywhere` 는 글자 사이도 줄바꿈 자리로 쳐서 최소 내용 폭을 글자 하나로 줄였고, 내용 크기로 열을 잡는
+   * `.welcome`(grid) 의 열이 그만큼 좁아져 167px 에서 "CONNECT Con / nect" 로 낱말이 잘렸다. 열은 폭을 다 쓰고, 제목은 폭을 따라 줄며,
+   * 낱말 안 줄바꿈은 그래도 넘칠 때만(`break-word`) 한다.
+   * 선택자를 `.chat` 으로 한 단계 좁힌다: `WebviewHtml.ts` 의 인라인 대비 `<style>` 이 이 파일 **뒤에** 와서 같은 우선순위의
+   * `.welcome h1 { font-size: 26px }` 로 이 규칙의 글자 크기를 덮고 있었다(종전 22px 도 실제로는 적용된 적이 없다).
+   */
+  .welcome { grid-template-columns: minmax(0, 1fr); }
+  .chat .welcome h1 { font-size: clamp(16px, 12vw, 22px); overflow-wrap: break-word; }
+  .welcome p, .welcome-examples { max-width: 100%; }
+}
+
+@media (max-width: 220px) {
+  /* 인라인 대비 `.welcome { padding: 24px 16px }` 가 뒤에 와서 덮으므로 한 단계 좁힌 선택자로 (R183-02 검토 #7). */
+  .chat .welcome { padding: 12px 4px; }
+  .model-select, .mode-select { flex: 1 1 100%; }
+  /*
+   * 두 줄로 접힌 placeholder 가 한 줄 높이(rows=1)에 갇혀 스크롤 화살표와 함께 잘렸다 (R183-02). line-height 1.5 × 2줄.
+   * 인라인 대비 `textarea { min-height: 28px }` 가 뒤에 오므로 한 단계 좁힌 선택자로 둔다.
+   */
+  .composer-box textarea { min-height: 3em; }
+}
+
+/* 빈 첫 화면의 예시 — 누르면 입력칸에 채워진다(보내지는 않는다). */
+.welcome-examples {
+  display: grid;
+  gap: 6px;
+  max-width: 320px;
+  margin: 8px auto 0;
+}
+
+.welcome-example {
+  min-width: 0;
+  padding: 6px 10px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: inherit;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.welcome-example:hover,
+.welcome-example:focus-visible {
+  border-color: var(--accent);
+}
+
+/* 오류 카드의 접힌 상세(원문 오류 · 종료 코드). */
+.error-details {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.error-details summary {
+  cursor: pointer;
+}
+
+.error-details pre {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.attach-preview {
+  display: none;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 7px;
+}
+
+.attach-preview.is-visible {
+  display: flex;
+}
+
+.attach-chip {
+  min-width: 0;
+  max-width: 180px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  background: var(--panel-2);
+}
+
+.attach-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attach-remove {
+  cursor: pointer;
+  color: var(--danger-fg);
+}
+
+.vim-normal {
+  border-color: rgba(242, 184, 75, 0.72);
+}
+
+.agent-status-output {
+  border-color: rgba(80, 190, 150, 0.35);
+  background: var(--tint-agent);
+}
+
+@keyframes msgIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes caretBlink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+/* ─── VS Code theme overrides ──────────────────────────────────────────────── */
+/* When VS Code uses a light theme, override dark palette with readable colors  */
+body.vscode-light {
+  --bg: #f3f3f3;
+  --panel: #ffffff;
+  --panel-2: #e8e8e8;
+  --text: #1f1f1f;
+  --muted: #6e6e6e;
+  --line: #d4d4d4;
+  --shadow: rgba(0, 0, 0, 0.08);
+  --surface-sunken: #f3f3f3;
+  --surface-hover: #e0e0e0;
+  --surface-card: #ffffff;
+  --tint-warning: #fff8e6;
+  --tint-user: #e8f5f3;
+  --surface-terminal: #f0f4f4;
+  --tint-state: #eaf6f4;
+  --tint-goal: #eef3fb;
+  --tint-plan: #eef7f0;
+  --tint-lane: #eef2fa;
+  --tint-recovery: #eef1f8;
+  --tint-pending: #fdf9e8;
+  --tint-approved: #ecf7ef;
+  --tint-danger: #fdeef0;
+  --surface-user-msg: #e8f5f3;
+  --surface-raised: #ececec;
+  --surface-inset: #e8e8e8;
+  --surface-overlay: #ffffff;
+  --surface-topbar: rgba(240, 240, 240, 0.96);
+  --surface-composer: rgba(240, 240, 240, 0.96);
+  --tint-gate: rgba(245, 194, 66, 0.18);
+  --tint-neutral: rgba(128, 128, 128, 0.12);
+  --tint-agent: rgba(40, 182, 166, 0.14);
+  --scrim: rgba(0, 0, 0, 0.32);
+  --fade-to: #ffffff;
+
+  /* 밝은 배경(#f3f3f3 / #ffffff)에서 WCAG AA(4.5)를 넘기도록 색상(hue)과 채도는 두고
+     **명도만** 낮춘 값. 눈으로 고르지 않았다 — 이 결함의 원인이 "보기에 괜찮아 보였다" 는
+     판단이었다. 실측은 test/webview-theme-contrast.test.ts 가 매번 다시 잰다. */
+  --accent-fg: #1a786e;
+  --warning-fg: #91620a;
+  --danger-fg: #d90015;
+  --success-fg: #247b39;
+  --reasoning-fg: #2c3540;
+  --reasoning-summary-fg: #1b222c;
+  --reasoning-border: #c5ced8;
+  --reasoning-bg: rgba(0, 0, 0, 0.03);
+}
+
+body.vscode-light .msg-body {
+  border-color: #d4d4d4;
+}
+
+body.vscode-light .msg-user .msg-body {
+  border-color: rgba(40, 182, 166, 0.4);
+}
+
+body.vscode-light code {
+  color: #0e6a63;
+}
+
+body.vscode-light a {
+  color: #0365d6;
+}
+
+body.vscode-light .assistant-inline-output.stream-active {
+  border-color: rgba(40, 182, 166, 0.3);
+}
+
+body.vscode-light .composer-box {
+  border-color: #d4d4d4;
+}
+
+body.vscode-light textarea {
+  color: #1f1f1f;
+}
+
+body.vscode-light select,
+body.vscode-light .model-select,
+body.vscode-light .mode-select {
+  color: #1f1f1f;
+  border-color: #d4d4d4;
+}
+
+body.vscode-light .mode-select {
+  color: #ffffff;
+}
+
+/* ─── status-pill ────────────────────────────────────────────────────────── */
+.status-pill {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--muted);
+  background: var(--panel-2);
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+/* ─── queue status bar (overrides the 2px thin bar) ─────────────────────── */
+.status-bar.has-queue {
+  height: auto;
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+  padding: 2px 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.status-bar.has-queue.is-active::before {
+  display: none;
+}
+
+/* ─── session picker modal ("+" button) ──────────────────────────────────── */
+.session-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 48px 16px 16px;
+  background: var(--scrim);
+  backdrop-filter: blur(1px);
+}
+
+.session-modal {
+  width: 100%;
+  max-width: 460px;
+  max-height: calc(100% - 32px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px var(--shadow);
+}
+
+.session-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.session-modal-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.session-new-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: filter 120ms ease;
+}
+
+.session-new-button:hover {
+  filter: brightness(1.08);
+}
+
+.session-history-heading {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.session-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+}
+
+.session-history-empty,
+.session-history-loading {
+  padding: 16px 4px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.session-history-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  width: 100%;
+  padding: 9px 11px;
+  text-align: left;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.session-history-item:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
+
+.session-history-item.is-active {
+  cursor: default;
+  opacity: 0.85;
+}
+
+/* 대화 한 줄 = 고르는 단추 + 이름 바꾸기 단추 (2026-11-18). 좁아도 고르는 단추가 줄고 이름 바꾸기 단추는 그대로다. */
+.session-history-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.session-history-row > .session-history-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.session-rename-button {
+  flex: 0 0 auto;
+}
+
+.session-rename-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  color: var(--vscode-input-foreground, var(--text));
+  background: var(--vscode-input-background, var(--panel-2));
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+}
+
+/* 선택기 안의 짧은 안내 — 이름 바꾸기 실패 · 고치던 대화가 사라짐(대화 기록에는 남기지 않는다, 2026-11-18 재검토 M-B · L-e). */
+.session-modal-notice {
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--warning-fg);
+  border: 1px solid var(--warning);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.session-item-title {
+  font-size: 13px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.session-item-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.session-item-badge {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent-fg);
+  background: transparent;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+}
+
+/*
+ * 화면에서만 숨기고 접근성 트리에는 남긴다 (v55).
+ *
+ * `display:none` 이나 `visibility:hidden` 은 스크린 리더에서도 사라지므로
+ * 쓸 수 없다. 넓이·높이를 1px 로 줄이고 잘라 내는 이 방식이 그 둘을 동시에
+ * 지키는 표준 수법이다.
+ */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.tool-context-result { white-space: normal; overflow-wrap: anywhere; }
+.tool-context-title { margin: 0 0 6px; font-weight: 600; }
+.tool-context-result details { margin: 5px 0; }
+.tool-context-result summary { cursor: pointer; }
+.tool-context-result pre { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-context-result summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

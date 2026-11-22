@@ -1,0 +1,25 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
+  <Metadata>
+    <Identity Id="ConnectCode.Vs2022.6f2c1d84-5b3a-4e7d-9c8f-1a2b3c4d5e6f" Version="1.8.4" Language="ko-KR" Publisher="sh-82-lee" />
+    <DisplayName>CONNECT Code</DisplayName>
+    <Description xml:space="preserve">로컬 LLM 기반 AI 코딩 에이전트를 Visual Studio 2022 사이드 창에서 사용합니다.</Description>
+    <License>LICENSE.txt</License>
+  </Metadata>
+  <Installation>
+    <!-- VS2022 는 ProductArchitecture 를 요구한다 (VSSDK1311). -->
+    <InstallationTarget Id="Microsoft.VisualStudio.Community" Version="[17.0,18.0)">
+      <ProductArchitecture>amd64</ProductArchitecture>
+    </InstallationTarget>
+  </Installation>
+  <Dependencies>
+    <Dependency Id="Microsoft.Framework.NDP" DisplayName="Microsoft .NET Framework" d:Source="Manual" Version="[4.7.2,)" />
+  </Dependencies>
+  <Prerequisites>
+    <Prerequisite Id="Microsoft.VisualStudio.Component.CoreEditor" Version="[17.0,18.0)" DisplayName="Visual Studio core editor" />
+  </Prerequisites>
+  <Assets>
+    <Asset Type="Microsoft.VisualStudio.VsPackage" d:Source="Project" d:ProjectName="%CurrentProject%" Path="|%CurrentProject%;PkgdefProjectOutputGroup|" />
+    <Asset Type="Microsoft.VisualStudio.Assembly" d:Source="Project" d:ProjectName="%CurrentProject%" Path="|%CurrentProject%;AssemblyName|" AssemblyName="|%CurrentProject%;AssemblyName|" />
+  </Assets>
+</PackageManifest>

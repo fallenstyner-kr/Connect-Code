@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "sidecars": [
+    {
+      "id": "filesystem",
+      "entry": "node/filesystem/server.cjs",
+      "version": "1.0.0",
+      "license": "MIT",
+      "sha256": "a5973b137d71bb53594756508754b2d3e7c6884cd1ebad9e7d3309a3a745d527"
+    },
+    {
+      "id": "comfyui-image",
+      "entry": "node/comfyui-image/server.cjs",
+      "version": "1.0.0",
+      "license": "MIT",
+      "sha256": "3dcbd220c4e4c69205d3a63e91cc6e9ef6e03aee08aa24f031d571cb1e90c70b"
+    },
+    {
+      "id": "playwright",
+      "entry": "node/playwright/lib/server.cjs",
+      "version": "1.0.0",
+      "license": "MIT AND Apache-2.0",
+      "sha256": "699a94e3ed3c27607df9100e3dba169015a0e1b6c137836e2981fcd50e3ac5f3",
+      "runtimeAssets": [
+        "browsers.json",
+        "package.json"
+      ]
+    },
+    {
+      "id": "context-store",
+      "entry": "node/context-store/server.cjs",
+      "version": "1.0.0",
+      "license": "MIT",
+      "sha256": "8ca315ba42f1087c1895310a8db5bd47b1f2108c0ff1b92cc8f5001f2eee81a4"
+    },
+    {
+      "id": "office",
+      "entry": "python/office/server.py",
+      "version": "1.0.0",
+      "license": "MIT",
+      "sha256": "f95d3e671e02c324750fe48978fdc16f91ed4657ac5d429b20dfad4275993a47"
+    }
+  ]
+}

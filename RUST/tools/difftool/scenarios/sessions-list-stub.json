@@ -1,0 +1,11 @@
+{
+  "name": "sessions-list-stub",
+  "args": ["sessions", "list"],
+  "env": { "CONNECT_BASE_URL": "stub://echo" },
+  "stdin": null,
+  "controlFileWrites": [],
+  "expect": {
+    "exitCode": 0,
+    "stdoutContains": ["No sessions."]
+  }
+}

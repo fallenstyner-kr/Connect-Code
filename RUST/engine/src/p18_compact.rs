@@ -1,0 +1,524 @@
+//! C5·C8 — 원본 `src/engine/runtime` 의 압축·병렬 에이전트 핵심(순수·동기판).
+//!
+//! - **AutoCompact** — `can_compact_safely`(tool-pair-safe) + `find_safe_retain_boundary` + `truncate_oversized_tool_messages`.
+//! - **ParallelAgentCoordinator** — `ParallelAgentTask` + `ParallelAgentTaskStore`(메모리) + `is_pid_alive`.
+//!
+//! 원본의 프로세스 체크·git worktree는 재구현하지 않는다 — 순수·결정적 판정 + `agents.json` 읽기.
+
+use serde_json::Value;
+use std::path::Path;
+
+// ================================================================ AutoCompact (C5)
+
+/// 최대 tool 메시지 char — 원본 `MAX_TOOL_MSG_CHARS`(≈20k tokens).
+pub const MAX_TOOL_MSG_CHARS: usize = 80_000;
+/// 최대 앵커 char — 원본 `MAX_ANCHOR_CHARS`.
+pub const MAX_ANCHOR_CHARS: usize = 4_000;
+
+/// 압축용 메시지 — 원본 `ChatMessage`(핵심 필드).
+#[derive(Debug, Clone)]
+pub struct CompactMessage {
+    pub role: String, // "user" | "assistant" | "tool"
+    pub content: String,
+    /// assistant 의 tool call id 목록.
+    pub tool_call_ids: Vec<String>,
+    /// tool 의 tool_call_id.
+    pub tool_call_id: Option<String>,
+}
+
+/// tool-pair-safe 판정 — 원본 `canCompactSafely`.
+/// tail(retain_count) 에서:
+/// - assistant tool_call → pending에 추가
+/// - tool result → pending에서 제거 (orphan이면 false)
+/// - 끝에서 pending이 비어 있어야 safe.
+pub fn can_compact_safely(messages: &[CompactMessage], retain_count: usize) -> bool {
+    let start = messages.len().saturating_sub(retain_count);
+    let tail = &messages[start..];
+    let mut pending: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for msg in tail {
+        if msg.role == "assistant" {
+            for id in &msg.tool_call_ids {
+                pending.insert(id.clone());
+                seen.insert(id.clone());
+            }
+        } else if msg.role == "tool" {
+            if let Some(tc_id) = &msg.tool_call_id {
+                if !seen.contains(tc_id) {
+                    return false; // orphan tool_result.
+                }
+                pending.remove(tc_id);
+            }
+        }
+    }
+    pending.is_empty()
+}
+
+/// 안전 retain 경계 — 원본 `findSafeRetainBoundary`.
+/// min_retain 부터 messages.len() 까지 1씩 늘려서 safe한 경계 반환.
+/// 없으면 전체 길이(모두 유지).
+pub fn find_safe_retain_boundary(messages: &[CompactMessage], min_retain: usize) -> usize {
+    let start = min_retain.max(1);
+    let max = messages.len();
+    for retain in start..=max {
+        if can_compact_safely(messages, retain) {
+            return retain;
+        }
+    }
+    max
+}
+
+/// 과대 tool 메시지 절단 — 원본 `truncateOversizedToolMessages`.
+/// `MAX_TOOL_MSG_CHARS` 초과 tool 메시지를 절단. 변경 여부 반환.
+pub fn truncate_oversized_tool_messages(messages: &mut [CompactMessage]) -> bool {
+    let mut changed = false;
+    for msg in messages.iter_mut() {
+        if msg.role == "tool" && msg.content.len() > MAX_TOOL_MSG_CHARS {
+            msg.content = format!(
+                "{}\n[...truncated: output exceeded context limit...]",
+                &msg.content[..MAX_TOOL_MSG_CHARS]
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
+// ================================================================ ParallelAgentCoordinator (C8)
+
+/// 병렬 에이전트 태스크 — 원본 `ParallelAgentTask`(핵심 필드).
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ParallelAgentTask {
+    pub id: String,
+    pub title: String,
+    pub objective: String,
+    /// "pending" | "running" | "completed" | "worktree_ready" | "failed" | "cancelled".
+    pub status: String,
+    #[serde(default)]
+    pub write_scope: Vec<String>,
+    /// 실제로 바꾼 파일(없으면 write_scope로).
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// 미충족 의존 id(비어 있으면 대기 아님).
+    #[serde(default)]
+    pub blocked_on_deps: Vec<String>,
+}
+
+impl ParallelAgentTask {
+    /// 실행 가능 — pending + 의존 모두 완료.
+    pub fn is_ready(&self, completed: &std::collections::HashSet<String>) -> bool {
+        self.status == "pending" && self.depends_on.iter().all(|d| completed.contains(d))
+    }
+
+    /// 실제 변경 파일 — changed_paths 비어 있으면 write_scope.
+    pub fn effective_changed_paths(&self) -> &[String] {
+        if self.changed_paths.is_empty() {
+            &self.write_scope
+        } else {
+            &self.changed_paths
+        }
+    }
+}
+
+/// 병렬 에이전트 태스크 스토어 — 원본 `ParallelAgentTaskStore`(메모리).
+#[derive(Debug, Clone, Default)]
+pub struct ParallelAgentTaskStore {
+    tasks: Vec<ParallelAgentTask>,
+}
+
+impl ParallelAgentTaskStore {
+    pub fn new() -> Self {
+        ParallelAgentTaskStore { tasks: Vec::new() }
+    }
+
+    /// 원본 규약 — `workspaceStatePaths(workspace).agents` = `.connect-code/agents.json`.
+    /// `apply_agent_merge` 가 완료된 task 의 브랜치를 여기에서 resolves.
+    pub fn load(workspace: &Path) -> Self {
+        let path = workspace.join(".connect-code").join("agents.json");
+        let tasks: Vec<ParallelAgentTask> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        ParallelAgentTaskStore { tasks }
+    }
+
+    /// 전체 목록.
+    pub fn list(&self) -> &[ParallelAgentTask] {
+        &self.tasks
+    }
+
+    /// id로 조회.
+    pub fn get(&self, id: &str) -> Option<&ParallelAgentTask> {
+        self.tasks.iter().find(|t| t.id == id)
+    }
+
+    /// 추가.
+    pub fn add(&mut self, task: ParallelAgentTask) {
+        self.tasks.push(task);
+    }
+
+    /// 전체 교체 — 원본 `saveAll`.
+    pub fn save_all(&mut self, tasks: Vec<ParallelAgentTask>) {
+        self.tasks = tasks;
+    }
+
+    /// 상태 변경.
+    pub fn set_status(&mut self, id: &str, status: &str) -> bool {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.status = status.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 실행 가능한 태스크 — pending + 의존 충족.
+    pub fn ready_tasks(&self) -> Vec<&ParallelAgentTask> {
+        let completed: std::collections::HashSet<String> = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == "completed")
+            .map(|t| t.id.clone())
+            .collect();
+        self.tasks
+            .iter()
+            .filter(|t| t.is_ready(&completed))
+            .collect()
+    }
+
+    /// 충돌 감지 — 두 태스크의 effective_changed_paths 오버랩.
+    pub fn detect_conflicts(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for i in 0..self.tasks.len() {
+            for j in (i + 1)..self.tasks.len() {
+                let a = self.tasks[i].effective_changed_paths();
+                let b = self.tasks[j].effective_changed_paths();
+                for fa in a {
+                    for fb in b {
+                        if fa == fb {
+                            out.push((
+                                self.tasks[i].id.clone(),
+                                self.tasks[j].id.clone(),
+                                fa.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 의존성 스케줄러 — 원본 `releaseReadyBackgroundDependents`.
+    ///
+    /// 완료된 태스크의 의존을 충족시켜 blocked 태스크를 해제한다.
+    /// 반환: 해제된 태스크 id 목록.
+    pub fn release_ready_dependents(&mut self) -> Vec<String> {
+        let completed: std::collections::HashSet<String> = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == "completed")
+            .map(|t| t.id.clone())
+            .collect();
+
+        let mut released = Vec::new();
+        for task in self.tasks.iter_mut() {
+            if task.blocked_on_deps.is_empty() {
+                continue;
+            }
+            // 모든 의존이 완료되었는지 확인.
+            let all_deps_met = task
+                .blocked_on_deps
+                .iter()
+                .all(|d| completed.contains(d));
+            if all_deps_met {
+                task.blocked_on_deps.clear();
+                released.push(task.id.clone());
+            }
+        }
+        released
+    }
+
+    /// 태스크 실패 — 원본 `markTaskFailed`.
+    /// 실패한 태스크의 의존을 가진 태스크도 실패로 전파.
+    pub fn mark_task_failed(&mut self, id: &str, reason: &str) -> Vec<String> {
+        let mut failed = Vec::new();
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.status = "failed".into();
+            failed.push(id.to_string());
+        }
+        // 의존 전파: 이 태스크를 의존하는 태스크도 실패.
+        for task in self.tasks.iter_mut() {
+            if task.blocked_on_deps.contains(&id.to_string()) && task.status == "pending" {
+                task.status = "failed".into();
+                failed.push(task.id.clone());
+            }
+        }
+        failed
+    }
+
+    /// 태스크 완료 — 원본 `markTaskCompleted`.
+    /// 완료 후 의존성 스케줄러 호출.
+    pub fn mark_task_completed(&mut self, id: &str) -> Vec<String> {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.status = "completed".into();
+        }
+        self.release_ready_dependents()
+    }
+}
+
+/// pid alive 판정 — 원본 `isPidAlive`(순수: pid > 0).
+/// 실제 프로세스 체크는 재구현 안 함.
+pub fn is_pid_alive(pid: u32) -> bool {
+    pid > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(content: &str) -> CompactMessage {
+        CompactMessage {
+            role: "user".into(),
+            content: content.into(),
+            tool_call_ids: vec![],
+            tool_call_id: None,
+        }
+    }
+
+    fn assistant_with_tools(ids: &[&str]) -> CompactMessage {
+        CompactMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_call_ids: ids.iter().map(|s| s.to_string()).collect(),
+            tool_call_id: None,
+        }
+    }
+
+    fn tool_result(id: &str) -> CompactMessage {
+        CompactMessage {
+            role: "tool".into(),
+            content: "result".into(),
+            tool_call_ids: vec![],
+            tool_call_id: Some(id.into()),
+        }
+    }
+
+    #[test]
+    fn can_compact_safely_all_pairs() {
+        // user + assistant(2 tools) + 2 tool results — safe.
+        let msgs = vec![
+            user("hi"),
+            assistant_with_tools(&["t1", "t2"]),
+            tool_result("t1"),
+            tool_result("t2"),
+        ];
+        assert!(can_compact_safely(&msgs, 4));
+        // retain 2 (tail: tool1, tool2) — orphan (no assistant) — unsafe.
+        assert!(!can_compact_safely(&msgs, 2));
+        // retain 3 (tail: assistant, tool1, tool2) — safe.
+        assert!(can_compact_safely(&msgs, 3));
+    }
+
+    #[test]
+    fn can_compact_safely_orphan_tool() {
+        // tool result without matching assistant call — orphan.
+        let msgs = vec![user("hi"), tool_result("t1")];
+        assert!(!can_compact_safely(&msgs, 2));
+    }
+
+    #[test]
+    fn can_compact_safely_pending_tool() {
+        // assistant with tool call but no result — pending.
+        let msgs = vec![user("hi"), assistant_with_tools(&["t1"])];
+        assert!(!can_compact_safely(&msgs, 2));
+    }
+
+    #[test]
+    fn find_safe_retain_boundary_works() {
+        let msgs = vec![
+            user("hi"),
+            assistant_with_tools(&["t1"]),
+            tool_result("t1"),
+            user("next"),
+        ];
+        // min_retain 1: retain=1 (tail: user) — safe.
+        assert_eq!(find_safe_retain_boundary(&msgs, 1), 1);
+        // min_retain 2: retain=2 (tail: tool, user) — orphan tool — unsafe; retain=3 (assistant, tool, user) — safe.
+        assert_eq!(find_safe_retain_boundary(&msgs, 2), 3);
+        // min_retain 4: retain=4 — safe.
+        assert_eq!(find_safe_retain_boundary(&msgs, 4), 4);
+    }
+
+    #[test]
+    fn truncate_oversized_tool() {
+        let mut msgs = vec![
+            user("hi"),
+            CompactMessage {
+                role: "tool".into(),
+                content: "x".repeat(MAX_TOOL_MSG_CHARS + 100),
+                tool_call_ids: vec![],
+                tool_call_id: Some("t1".into()),
+            },
+        ];
+        assert!(truncate_oversized_tool_messages(&mut msgs));
+        assert!(msgs[1].content.len() <= MAX_TOOL_MSG_CHARS + 60); // footer.
+        assert!(msgs[1].content.contains("truncated"));
+        // 이미 작은 것 — 변경 없음.
+        let mut msgs2 = vec![user("hi")];
+        assert!(!truncate_oversized_tool_messages(&mut msgs2));
+    }
+
+    #[test]
+    fn task_ready_and_conflict() {
+        let mut store = ParallelAgentTaskStore::new();
+        store.add(ParallelAgentTask {
+            id: "a".into(),
+            title: "A".into(),
+            objective: String::new(),
+            status: "pending".into(),
+            write_scope: vec!["src/a.rs".into()],
+            changed_paths: vec![],
+            depends_on: vec![],
+            blocked_on_deps: vec![],
+        });
+        store.add(ParallelAgentTask {
+            id: "b".into(),
+            title: "B".into(),
+            objective: String::new(),
+            status: "pending".into(),
+            write_scope: vec!["src/b.rs".into()],
+            changed_paths: vec![],
+            depends_on: vec!["a".into()],
+            blocked_on_deps: vec!["a".into()],
+        });
+        // a는 ready, b는 의존 미충족.
+        let ready = store.ready_tasks();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].id, "a");
+        // a 완료 후 b ready.
+        store.set_status("a", "completed");
+        let ready2 = store.ready_tasks();
+        assert_eq!(ready2.len(), 1);
+        assert_eq!(ready2[0].id, "b");
+        // 충돌 없음.
+        assert!(store.detect_conflicts().is_empty());
+    }
+
+    #[test]
+    fn task_conflict_detection() {
+        let mut store = ParallelAgentTaskStore::new();
+        store.add(ParallelAgentTask {
+            id: "a".into(),
+            title: "A".into(),
+            objective: String::new(),
+            status: "pending".into(),
+            write_scope: vec!["src/shared.rs".into()],
+            changed_paths: vec![],
+            depends_on: vec![],
+            blocked_on_deps: vec![],
+        });
+        store.add(ParallelAgentTask {
+            id: "b".into(),
+            title: "B".into(),
+            objective: String::new(),
+            status: "pending".into(),
+            write_scope: vec!["src/shared.rs".into(), "src/b.rs".into()],
+            changed_paths: vec![],
+            depends_on: vec![],
+            blocked_on_deps: vec![],
+        });
+        let conflicts = store.detect_conflicts();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].2, "src/shared.rs");
+    }
+
+    #[test]
+    fn task_effective_changed_paths() {
+        let t = ParallelAgentTask {
+            id: "a".into(),
+            title: "A".into(),
+            objective: String::new(),
+            status: "pending".into(),
+            write_scope: vec!["src/a.rs".into()],
+            changed_paths: vec!["src/actual.rs".into()],
+            depends_on: vec![],
+            blocked_on_deps: vec![],
+        };
+        // changed_paths 있음 — 그 값.
+        assert_eq!(t.effective_changed_paths(), &vec!["src/actual.rs".to_string()]);
+        // changed_paths 없음 — write_scope.
+        let t2 = ParallelAgentTask {
+            changed_paths: vec![],
+            ..t.clone()
+        };
+        assert_eq!(t2.effective_changed_paths(), &vec!["src/a.rs".to_string()]);
+    }
+
+    #[test]
+    fn is_pid_alive_rules() {
+        assert!(is_pid_alive(1234));
+        assert!(!is_pid_alive(0));
+    }
+
+    #[test]
+    fn release_ready_dependents() {
+        let mut store = ParallelAgentTaskStore::new();
+        store.add(ParallelAgentTask {
+            id: "a".into(),
+            title: "A".into(),
+            objective: String::new(),
+            status: "pending".into(),
+            write_scope: vec!["src/a.rs".into()],
+            changed_paths: vec![],
+            depends_on: vec![],
+            blocked_on_deps: vec![],
+        });
+        store.add(ParallelAgentTask {
+            id: "b".into(),
+            title: "B".into(),
+            objective: String::new(),
+            status: "pending".into(),
+            write_scope: vec!["src/b.rs".into()],
+            changed_paths: vec![],
+            depends_on: vec!["a".into()],
+            blocked_on_deps: vec!["a".into()],
+        });
+        // a 완료 → b 해제.
+        let released = store.mark_task_completed("a");
+        assert_eq!(released, vec!["b"]);
+        let b = store.get("b").unwrap();
+        assert!(b.blocked_on_deps.is_empty());
+    }
+
+    #[test]
+    fn mark_task_failed_propagates() {
+        let mut store = ParallelAgentTaskStore::new();
+        store.add(ParallelAgentTask {
+            id: "a".into(),
+            title: "A".into(),
+            objective: String::new(),
+            status: "pending".into(),
+            write_scope: vec!["src/a.rs".into()],
+            changed_paths: vec![],
+            depends_on: vec![],
+            blocked_on_deps: vec![],
+        });
+        store.add(ParallelAgentTask {
+            id: "b".into(),
+            title: "B".into(),
+            objective: String::new(),
+            status: "pending".into(),
+            write_scope: vec!["src/b.rs".into()],
+            changed_paths: vec![],
+            depends_on: vec!["a".into()],
+            blocked_on_deps: vec!["a".into()],
+        });
+        // a 실패 → b도 실패.
+        let failed = store.mark_task_failed("a", "error");
+        assert_eq!(failed, vec!["a", "b"]);
+        assert_eq!(store.get("b").unwrap().status, "failed");
+    }
+}
