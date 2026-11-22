@@ -39,6 +39,7 @@
 /plan/_*.txt
 
 # Logs, temp & runtime state
+/Gemini_Generated_Image_*.png
 /LOG/
 **/LOG/
 /.connect-code/
