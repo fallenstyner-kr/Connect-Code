@@ -569,10 +569,33 @@ fn parse_kv_pairs(
         .collect()
 }
 
+/// 전역 `~/.claude/plugins/` · `~/.claude/skills/` · `~/.claude.json` 자동 로드 여부.
+/// 기본값은 `false`(워크스페이스 로컬 `.claude/`, `.mcp.json`, 등록 애드온만 자동 로드).
+pub fn auto_load_global_claude_plugins(settings: &Value) -> bool {
+    settings
+        .pointer("/integrations/claudeCompat/autoLoadGlobalPlugins")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// 워크스페이스 · 플러그인 · 사용자 홈에서 Claude Code MCP 서버 설정을 모두 수집한다.
 /// 우선순위: 등록 저장소 > `.mcp.json` > `.claude/settings*.json` > 플러그인 > `~/.claude.json` > `~/.claude/settings.json`.
 pub fn discover_claude_mcp_servers(cwd: &Path, home_dir: Option<&Path>) -> Vec<ClaudeMcpEntry> {
-    let effective_home = home_dir.map(PathBuf::from).or_else(user_home_dir);
+    discover_claude_mcp_servers_scoped(cwd, home_dir, true)
+}
+
+/// `include_global_home` 에 따라 사용자 홈(`~/.claude.json`, `~/.claude/settings.json`, 전역 플러그인) 포함 여부를 제어하는
+/// Claude Code MCP 서버 탐색기.
+pub fn discover_claude_mcp_servers_scoped(
+    cwd: &Path,
+    home_dir: Option<&Path>,
+    include_global_home: bool,
+) -> Vec<ClaudeMcpEntry> {
+    let effective_home = if include_global_home {
+        home_dir.map(PathBuf::from).or_else(user_home_dir)
+    } else {
+        None
+    };
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<ClaudeMcpEntry> = Vec::new();
 
@@ -620,7 +643,7 @@ pub fn discover_claude_mcp_servers(cwd: &Path, home_dir: Option<&Path>) -> Vec<C
     }
 
     // 4. 탐색된 Claude Code 애드온 / 플러그인 내부의 `.mcp.json`, 경로 지정 `mcpServers`, 및 인라인 `mcpServers`.
-    let addons = discover_claude_addons(cwd, effective_home.as_deref());
+    let addons = discover_claude_addons_scoped(cwd, effective_home.as_deref(), include_global_home);
     for addon in &addons {
         let root = Path::new(&addon.root_dir);
         for mcp_path in &addon.mcp_config_paths {
@@ -1020,7 +1043,20 @@ fn is_plugin_disabled(
 /// 워크스페이스 · 등록 저장소 · 사용자 홈(`~/.claude/plugins/installed_plugins.json` · `cache/` · flat)에서
 /// 모든 Claude Code 애드온/플러그인(비활성 포함)을 탐색한다.
 pub fn discover_all_claude_addons(cwd: &Path, home_dir: Option<&Path>) -> Vec<ClaudeAddonRecord> {
-    let effective_home = home_dir.map(PathBuf::from).or_else(user_home_dir);
+    discover_all_claude_addons_scoped(cwd, home_dir, true)
+}
+
+/// `include_global_home` 에 따라 사용자 홈(`~/.claude/plugins/`) 탐색 포함 여부를 제어하는 전체 애드온 탐색기.
+pub fn discover_all_claude_addons_scoped(
+    cwd: &Path,
+    home_dir: Option<&Path>,
+    include_global_home: bool,
+) -> Vec<ClaudeAddonRecord> {
+    let effective_home = if include_global_home {
+        home_dir.map(PathBuf::from).or_else(user_home_dir)
+    } else {
+        None
+    };
     let mut seen_roots: HashSet<String> = HashSet::new();
     let mut addons: Vec<ClaudeAddonRecord> = Vec::new();
     let reg = load_registry(cwd);
@@ -1177,7 +1213,16 @@ pub fn discover_all_claude_addons(cwd: &Path, home_dir: Option<&Path>) -> Vec<Cl
 
 /// 활성화된 Claude Code 애드온/플러그인만 반환한다.
 pub fn discover_claude_addons(cwd: &Path, home_dir: Option<&Path>) -> Vec<ClaudeAddonRecord> {
-    discover_all_claude_addons(cwd, home_dir)
+    discover_claude_addons_scoped(cwd, home_dir, true)
+}
+
+/// `include_global_home` 에 따라 사용자 홈 탐색 포함 여부를 제어하며 활성화된 애드온만 반환한다.
+pub fn discover_claude_addons_scoped(
+    cwd: &Path,
+    home_dir: Option<&Path>,
+    include_global_home: bool,
+) -> Vec<ClaudeAddonRecord> {
+    discover_all_claude_addons_scoped(cwd, home_dir, include_global_home)
         .into_iter()
         .filter(|a| a.enabled)
         .collect()
@@ -1406,16 +1451,35 @@ pub fn install_plugin_target(cwd: &Path, target: &str, home_dir: Option<&Path>) 
 
 /// Claude Code 호환 스킬(`SKILL.md` 및 `.claude/skills/*.md`) 수집.
 pub fn discover_claude_skills(cwd: &Path, home_dir: Option<&Path>) -> Vec<SkillRecord> {
-    let effective_home = home_dir.map(PathBuf::from).or_else(user_home_dir);
+    discover_claude_skills_scoped(cwd, home_dir, true)
+}
+
+/// `include_global_home` 에 따라 사용자 홈(`~/.claude/skills/`, `~/.claude/plugins/`) 포함 여부를 제어하는 스킬 수집기.
+pub fn discover_claude_skills_scoped(
+    cwd: &Path,
+    home_dir: Option<&Path>,
+    include_global_home: bool,
+) -> Vec<SkillRecord> {
+    let effective_home = if include_global_home {
+        home_dir.map(PathBuf::from).or_else(user_home_dir)
+    } else {
+        None
+    };
     let mut skills: Vec<SkillRecord> = Vec::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
 
     let mut push_dedup = |items: Vec<SkillRecord>| {
         for rec in items {
             let key = normalize_path_key(Path::new(&rec.path));
-            if seen_paths.insert(key) {
-                skills.push(rec);
+            let name_key = rec.name.trim().to_lowercase();
+            if !seen_paths.insert(key) {
+                continue;
             }
+            if !name_key.is_empty() && !seen_names.insert(name_key) {
+                continue;
+            }
+            skills.push(rec);
         }
     };
 
@@ -1448,7 +1512,7 @@ pub fn discover_claude_skills(cwd: &Path, home_dir: Option<&Path>) -> Vec<SkillR
     }
 
     // 3. 탐색된 애드온/플러그인 내부의 `skills/`.
-    let addons = discover_claude_addons(cwd, effective_home.as_deref());
+    let addons = discover_claude_addons_scoped(cwd, effective_home.as_deref(), include_global_home);
     for addon in &addons {
         for sdir in &addon.skills_dirs {
             let mut tmp = Vec::new();
@@ -1481,10 +1545,10 @@ fn collect_skills_from_dir(dir: &Path, out: &mut Vec<SkillRecord>, depth: usize)
     entries.sort();
     for path in entries {
         if path.is_dir() {
-            let skip = matches!(
-                path.file_name().and_then(|n| n.to_str()),
-                Some("node_modules" | ".git" | "target")
-            );
+            let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // .trash · 숨김 폴더(.git 등) · synced 미러 · node_modules · target 은 스킬로 수집하지 않는다.
+            let skip = dir_name.starts_with('.')
+                || matches!(dir_name, "node_modules" | "target" | "synced");
             if !skip {
                 collect_skills_from_dir(&path, out, depth + 1);
             }
@@ -2290,5 +2354,115 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn discover_skills_skips_trash_synced_and_duplicates() {
+        let base = std::env::temp_dir().join(format!("connect-skill-dedup-{}", uuid::Uuid::new_v4().simple()));
+        let ws = base.join("ws");
+        let home = base.join("home");
+        let _ = std::fs::create_dir_all(ws.join(".claude/skills/alpha"));
+        let _ = std::fs::create_dir_all(home.join(".claude/skills/.trash/alpha"));
+        let _ = std::fs::create_dir_all(home.join(".claude/skills/synced/snap1/alpha"));
+        let _ = std::fs::create_dir_all(home.join(".claude/skills/alpha"));
+        let _ = std::fs::create_dir_all(home.join(".claude/skills/beta"));
+
+        std::fs::write(
+            ws.join(".claude/skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: workspace alpha\n---\nws body",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude/skills/.trash/alpha/SKILL.md"),
+            "---\nname: trashed-only\ndescription: should be skipped\n---\ntrash",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude/skills/synced/snap1/alpha/SKILL.md"),
+            "---\nname: synced-only\ndescription: should be skipped\n---\nsynced",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude/skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: user duplicate alpha\n---\nuser body",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude/skills/beta/SKILL.md"),
+            "---\nname: beta\ndescription: user beta\n---\nbeta body",
+        )
+        .unwrap();
+
+        let skills = discover_claude_skills(&ws, Some(&home));
+        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+        assert_eq!(skills[0].description, "workspace alpha");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scoped_discovery_gates_global_home_plugins_and_mcp_by_default() {
+        let base = std::env::temp_dir().join(format!("connect-scoped-gate-{}", uuid::Uuid::new_v4().simple()));
+        let ws = base.join("ws");
+        let home = base.join("home");
+        std::fs::create_dir_all(ws.join(".claude/skills/local-sk")).unwrap();
+        std::fs::create_dir_all(home.join(".claude/skills/global-sk")).unwrap();
+        std::fs::create_dir_all(home.join(".claude/plugins/global-plug/skills/plug-sk")).unwrap();
+
+        std::fs::write(
+            ws.join(".claude/skills/local-sk/SKILL.md"),
+            "---\nname: local-sk\ndescription: ws skill\n---\nlocal",
+        ).unwrap();
+        std::fs::write(
+            home.join(".claude/skills/global-sk/SKILL.md"),
+            "---\nname: global-sk\ndescription: home skill\n---\nglobal",
+        ).unwrap();
+        std::fs::write(
+            home.join(".claude/plugins/global-plug/plugin.json"),
+            r#"{"name":"global-plug","version":"1.0.0"}"#,
+        ).unwrap();
+        std::fs::write(
+            home.join(".claude/plugins/global-plug/skills/plug-sk/SKILL.md"),
+            "---\nname: plug-sk\ndescription: plugin skill\n---\nplug",
+        ).unwrap();
+        std::fs::write(
+            ws.join(".mcp.json"),
+            r#"{"mcpServers":{"local-srv":{"command":"node","args":["a.js"]}}}"#,
+        ).unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"global-srv":{"command":"node","args":["b.js"]}}}"#,
+        ).unwrap();
+
+        assert!(!auto_load_global_claude_plugins(&json!({})));
+        assert!(!auto_load_global_claude_plugins(&json!({"integrations":{"claudeCompat":{"autoLoadGlobalPlugins":false}}})));
+        assert!(auto_load_global_claude_plugins(&json!({"integrations":{"claudeCompat":{"autoLoadGlobalPlugins":true}}})));
+
+        // include_global_home = false: 워크스페이스 로컬만 로드되고 홈/전역 플러그인·MCP는 제외
+        let scoped_off_skills = discover_claude_skills_scoped(&ws, Some(&home), false);
+        assert_eq!(
+            scoped_off_skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["local-sk"]
+        );
+        let scoped_off_mcp = discover_claude_mcp_servers_scoped(&ws, Some(&home), false);
+        assert_eq!(
+            scoped_off_mcp.iter().map(|m| m.config.name.as_str()).collect::<Vec<_>>(),
+            vec!["local-srv"]
+        );
+
+        // include_global_home = true: 전역 플러그인·스킬·MCP 포함
+        let scoped_on_skills = discover_claude_skills_scoped(&ws, Some(&home), true);
+        let on_skill_names: Vec<&str> = scoped_on_skills.iter().map(|s| s.name.as_str()).collect();
+        assert!(on_skill_names.contains(&"local-sk"));
+        assert!(on_skill_names.contains(&"global-sk"));
+        assert!(on_skill_names.contains(&"plug-sk"));
+
+        let scoped_on_mcp = discover_claude_mcp_servers_scoped(&ws, Some(&home), true);
+        let on_mcp_names: Vec<&str> = scoped_on_mcp.iter().map(|m| m.config.name.as_str()).collect();
+        assert!(on_mcp_names.contains(&"local-srv"));
+        assert!(on_mcp_names.contains(&"global-srv"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

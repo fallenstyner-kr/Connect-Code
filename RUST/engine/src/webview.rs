@@ -31,6 +31,9 @@ pub struct WebviewRenderer {
     tty: bool,
     /// --output-format json 모드 여부 (A-4): 종료 시 원본 `RuntimeSummary` (`type: "summary" ) 줄을 함께 낸다.
     json_mode: bool,
+    /// 이번 차례가 처리하는 호스트 화면 지시 id (원본 `turnPromptIds`). `Some` 이면 `streamStart` 에 `promptIds` 로 싣는다 —
+    /// 웹뷰 출력 전용(빈 배열도 싣는다: 화면이 "id 를 아는 엔진" 임을 구분하는 표지).
+    turn_prompt_ids: Option<Vec<String>>,
 }
 
 impl WebviewRenderer {
@@ -52,7 +55,13 @@ impl WebviewRenderer {
             card_wait_timeout_ms: 300_000,
             tty: false,
             json_mode: false,
+            turn_prompt_ids: None,
         }
+    }
+
+    /// 이번 차례의 호스트 화면 지시 id — `None` 이면 `streamStart` 에 싣지 않는다.
+    pub fn set_turn_prompt_ids(&mut self, ids: Option<Vec<String>>) {
+        self.turn_prompt_ids = ids;
     }
 
     /// --output-format json 모드 설정 (A-4).
@@ -140,7 +149,7 @@ impl WebviewRenderer {
         let was_started = self.started;
         if !self.started {
             self.started = true;
-            let msg = crate::webview_protocol::make_stream_start();
+            let msg = crate::webview_protocol::make_stream_start_with_ids(self.turn_prompt_ids.as_deref());
             self.write(msg);
         }
         match typ {
@@ -613,6 +622,12 @@ pub fn page_html(asset_base: &Option<String>) -> anyhow::Result<String> {
             );
             html = html.replace("__MESSAGING_URI__", &format!("{base}messaging.js"));
             html = html.replace("__FORMATTER_URI__", &format!("{base}formatter.js"));
+            html = html.replace(
+                "<script nonce=\"__NONCE__\" src=\"__MAIN_URI__\"></script>",
+                &format!(
+                    "<script nonce=\"__NONCE__\" src=\"{base}main.js\"></script>\n  <script nonce=\"__NONCE__\" src=\"{base}agentManagerModal.js\"></script>"
+                ),
+            );
             html = html.replace("__MAIN_URI__", &format!("{base}main.js"));
             // 외부 스크립트는 nonce 만으로는 주소 허용이 안 되는 호스트가 있어 출처도 연다.
             html = html.replace(

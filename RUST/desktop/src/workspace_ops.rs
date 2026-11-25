@@ -209,13 +209,76 @@ pub fn reveal_in_os_explorer(workspace: &str, target: &str) -> Result<(), String
     }
 }
 
+/// Git 저장소 루트 정규화 + 비-Git / `.gitignore` 하위 폴더 오탐 방지용 경로 비교.
+fn norm_git_path(p: &str) -> String {
+    let clean = p.trim().replace('\\', "/");
+    let no_unc = clean.strip_prefix("//?/").unwrap_or(&clean);
+    let trimmed = no_unc.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// 작업 폴더의 Git 브랜치 및 파일별 변경 상태(`M`/`A`/`D`/`?`)를 조회한다.
+/// 상위 폴더가 Git 저장소이더라도 현재 폴더가 `.gitignore` 되어 있거나 홈 디렉터리 자체가 저장소인 경우에는
+/// 오탐 배지(`🌿 main`)를 표시하지 않는다.
 pub fn git_workspace_status(workspace: &str) -> (Option<String>, HashMap<String, String>) {
     let mut map = HashMap::new();
     let root = Path::new(workspace);
     if !root.is_dir() {
         return (None, map);
     }
+    let Some(toplevel_raw) = hide_console_window(&mut Command::new("git"))
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return (None, map);
+    };
+
+    // 사용자 홈 디렉터리 자체가 git 저장소로 잘못 초기화된 경우 다른 폴더에서의 오탐을 막는다.
+    let toplevel_norm = norm_git_path(&toplevel_raw);
+    for env_key in ["USERPROFILE", "HOME"] {
+        if let Ok(home_val) = std::env::var(env_key) {
+            if !home_val.trim().is_empty() && norm_git_path(&home_val) == toplevel_norm {
+                return (None, map);
+            }
+        }
+    }
+
+    // 현재 폴더가 저장소 루트가 아닐 때 `.gitignore` 로 무시되는 하위 폴더면 Git 비소속으로 간주한다.
+    let rel_prefix = hide_console_window(&mut Command::new("git"))
+        .args(["rev-parse", "--show-prefix"])
+        .current_dir(root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().replace('\\', "/"))
+        .unwrap_or_default();
+    if !rel_prefix.is_empty() {
+        let is_ignored = hide_console_window(&mut Command::new("git"))
+            .args(["check-ignore", "-q", "."])
+            .current_dir(root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if is_ignored {
+            return (None, map);
+        }
+    }
+
     let branch = hide_console_window(&mut Command::new("git"))
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(root)
@@ -230,7 +293,7 @@ pub fn git_workspace_status(workspace: &str) -> (Option<String>, HashMap<String,
         return (None, map);
     }
     if let Ok(out) = hide_console_window(&mut Command::new("git"))
-        .args(["status", "--porcelain", "-uall"])
+        .args(["status", "--porcelain", "-uall", "--", "."])
         .current_dir(root)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -244,12 +307,19 @@ pub fn git_workspace_status(workspace: &str) -> (Option<String>, HashMap<String,
                 let xy = &line[..2];
                 let raw_path = line[3..].trim();
                 // rename 형식("a -> b")이면 새 경로 사용
-                let path_part = raw_path
+                let full_rel = raw_path
                     .rsplit_once(" -> ")
                     .map(|(_, b)| b)
                     .unwrap_or(raw_path)
                     .trim_matches('"')
                     .replace('\\', "/");
+                let path_part = if rel_prefix.is_empty() {
+                    full_rel
+                } else if let Some(stripped) = full_rel.strip_prefix(&rel_prefix) {
+                    stripped.to_string()
+                } else {
+                    continue;
+                };
                 let badge = if xy == "??" {
                     "?"
                 } else if xy.contains('D') {
@@ -605,4 +675,55 @@ pub fn workspace_file_snapshot(workspace: &str) -> HashMap<String, (u64, u64)> {
     }
     scan(root, root, 0, &mut snap);
     snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_workspace_status_distinguishes_repo_ignored_sub_and_non_git() {
+        let base = std::env::temp_dir().join(format!("connect-git-stat-{}", uuid::Uuid::new_v4().simple()));
+        let non_git = base.join("outside");
+        let repo = base.join("repo");
+        let ignored_sub = repo.join("temp").join("qa-run");
+        let tracked_sub = repo.join("packages").join("app");
+        std::fs::create_dir_all(&non_git).unwrap();
+        std::fs::create_dir_all(&ignored_sub).unwrap();
+        std::fs::create_dir_all(&tracked_sub).unwrap();
+
+        // 1) 저장소 밖 일반 폴더 → None
+        let (br_out, map_out) = git_workspace_status(non_git.to_str().unwrap());
+        assert!(br_out.is_none(), "non-git dir must not have branch: {br_out:?}");
+        assert!(map_out.is_empty());
+
+        // 2) 실제 git repo + .gitignore 구성
+        let init = Command::new("git").args(["init", "-b", "main"]).current_dir(&repo).output().unwrap();
+        assert!(init.status.success());
+        Command::new("git").args(["config", "user.email", "qa@example.com"]).current_dir(&repo).output().unwrap();
+        Command::new("git").args(["config", "user.name", "QA"]).current_dir(&repo).output().unwrap();
+        std::fs::write(repo.join(".gitignore"), "/temp/\n").unwrap();
+        std::fs::write(tracked_sub.join("lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(ignored_sub.join("scratch.txt"), "tmp").unwrap();
+        Command::new("git").args(["add", ".gitignore", "packages/app/lib.rs"]).current_dir(&repo).output().unwrap();
+        Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo).output().unwrap();
+        std::fs::write(tracked_sub.join("lib.rs"), "pub fn f() { 1 }\n").unwrap();
+
+        // 저장소 루트 → Some("main") + 상대 경로 배지
+        let (br_repo, map_repo) = git_workspace_status(repo.to_str().unwrap());
+        assert_eq!(br_repo.as_deref(), Some("main"));
+        assert_eq!(map_repo.get("packages/app/lib.rs").map(String::as_str), Some("M"));
+
+        // .gitignore 된 하위 폴더 → None (상위 저장소 main 오탐 방지)
+        let (br_ign, map_ign) = git_workspace_status(ignored_sub.to_str().unwrap());
+        assert!(br_ign.is_none(), "ignored subdir must not show branch: {br_ign:?}");
+        assert!(map_ign.is_empty());
+
+        // 추적되는 하위 폴더 → Some("main") + prefix 제거된 "lib.rs"
+        let (br_sub, map_sub) = git_workspace_status(tracked_sub.to_str().unwrap());
+        assert_eq!(br_sub.as_deref(), Some("main"));
+        assert_eq!(map_sub.get("lib.rs").map(String::as_str), Some("M"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

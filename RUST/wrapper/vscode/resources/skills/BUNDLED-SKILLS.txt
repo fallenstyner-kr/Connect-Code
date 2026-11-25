@@ -1,0 +1,13 @@
+# Bundled skills
+
+These skills ship inside every Connect Code build (Desktop, VS Code, VS 2022) and are
+registered by default, so a fresh install on another PC can use and select them in
+Agent Management Mode without any user setting.
+
+- Source: Anthropic `skills` repository (Apache License 2.0 — see each skill's `LICENSE.txt`
+  and `THIRD_PARTY_NOTICES.md`). Vendored 2026-11-23 from a local checkout, `skills/` folder only.
+- Layout: `<skill-name>/SKILL.md` (+ `scripts/`, `reference/`, assets). `template/` is not bundled.
+- Single source of truth: this folder. The Rust engine embeds it at build time
+  (`engine/build.rs`); the VS Code / VS 2022 packages ship it as `resources/skills`.
+- To refresh: replace the skill folders here with the new upstream copy and rebuild.
+  Do not edit the vendored files in place.

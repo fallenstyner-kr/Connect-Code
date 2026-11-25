@@ -23,7 +23,7 @@
     }
   };
 
-  var ko = String(navigator.language || "").toLowerCase().indexOf("ko") === 0;
+  var ko = String(window.__connectLocale || navigator.language || "").toLowerCase().indexOf("ko") === 0;
   var TEXT = ko
     ? {
         title: "설정", workspace: "작업 폴더", recent: "최근 폴더", baseUrl: "서버 주소 (baseUrl)",
@@ -31,7 +31,7 @@
         apiKey: "API 키", apiKeyHint: "바꿀 때만 입력합니다. 저장된 값은 화면에 표시하지 않습니다.",
         save: "저장", cancel: "취소", close: "닫기", saving: "저장하는 중…",
         saved: "저장했습니다.", rejected: "저장하지 못한 항목: ",
-        restart: "작업 폴더는 앱을 다시 시작하면 적용됩니다.",
+        restart: "작업 폴더를 변경하면 선택·저장 즉시 적용됩니다.",
         modeAuto: "AUTO 는 일반 파일 변경과 명령을 묻지 않고 진행합니다 (삭제·작업공간 밖 쓰기는 확인).",
         noHost: "호스트에 연결되어 있지 않습니다."
       }
@@ -41,7 +41,7 @@
         apiKey: "API key", apiKeyHint: "Type only to change it. The stored value is never shown.",
         save: "Save", cancel: "Cancel", close: "Close", saving: "Saving…",
         saved: "Saved.", rejected: "Could not save: ",
-        restart: "The workspace folder applies after restarting the app.",
+        restart: "Workspace folder changes apply immediately when selected or saved.",
         modeAuto: "AUTO runs normal edits/commands without asking (deletes & outside-workspace writes ask).",
         noHost: "Not connected to the host."
       };
@@ -60,6 +60,147 @@
     }
     return false;
   }
+
+  // ── 네이티브 클립보드 복사 · Ctrl+C / navigator.clipboard 심 ──────────────────
+  // WebView2 load_html(about:blank) 환경에서는 navigator.clipboard 가 차단되거나 undefined 이고,
+  // 한글 IME 상태 등에서 Ctrl+C 복사가 누락될 수 있다. 데스크톱 호스트의 Win32 클립보드 IPC
+  // (desktop:copyText) 로 즉시 기록해 경로 복사 · 코드 복사 · Ctrl+C 를 100% 보장한다.
+  var copyToastEl = null;
+  var copyToastTimer = null;
+
+  function showCopyToast(msg) {
+    if (!msg || !document.body) return;
+    ensureStyle();
+    if (!copyToastEl || !copyToastEl.isConnected) {
+      copyToastEl = document.createElement("div");
+      copyToastEl.id = "connectDesktopCopyToast";
+      copyToastEl.className = "connect-dt-copy-toast";
+      copyToastEl.setAttribute("role", "status");
+      copyToastEl.setAttribute("aria-live", "polite");
+      document.body.appendChild(copyToastEl);
+    }
+    copyToastEl.textContent = String(msg);
+    copyToastEl.classList.add("is-show");
+    if (copyToastTimer) clearTimeout(copyToastTimer);
+    copyToastTimer = setTimeout(function () {
+      if (copyToastEl) copyToastEl.classList.remove("is-show");
+    }, 1600);
+  }
+
+  function copyText(text, toastMsg) {
+    var s = String(text == null ? "" : text);
+    var sent = post({ type: "desktop:copyText", text: s });
+    if (!sent) {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = s;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        ta.style.top = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      } catch (_e) {}
+    }
+    if (toastMsg) showCopyToast(toastMsg);
+    return true;
+  }
+
+  function getSelectedTextForCopy() {
+    var ae = document.activeElement;
+    if (ae && (ae.tagName === "TEXTAREA" || ae.tagName === "INPUT")) {
+      var t = String(ae.type || "text").toLowerCase();
+      if (t !== "checkbox" && t !== "radio" && t !== "button" && t !== "submit" && t !== "file" && t !== "range" && t !== "color") {
+        try {
+          if (typeof ae.selectionStart === "number" && typeof ae.selectionEnd === "number" && ae.selectionEnd > ae.selectionStart) {
+            return String(ae.value || "").slice(ae.selectionStart, ae.selectionEnd);
+          }
+        } catch (_e) {}
+      }
+    }
+    try {
+      var sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+      if (sel && !sel.isCollapsed) {
+        var str = sel.toString();
+        if (str) return str;
+      }
+    } catch (_e2) {}
+    return "";
+  }
+
+  function installDesktopClipboardShim() {
+    // 1) navigator.clipboard.writeText 를 네이티브 IPC 기반으로 보강 (코드 블록 Copy · 세션 ID 복사 포함)
+    try {
+      var writeFn = function (text) {
+        copyText(text);
+        return Promise.resolve();
+      };
+      var curClip = navigator.clipboard;
+      if (curClip) {
+        try {
+          Object.defineProperty(curClip, "writeText", { configurable: true, writable: true, value: writeFn });
+        } catch (_e1) {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: {
+              writeText: writeFn,
+              readText: typeof curClip.readText === "function" ? curClip.readText.bind(curClip) : function () { return Promise.resolve(""); }
+            }
+          });
+        }
+      } else {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: writeFn,
+            readText: function () { return Promise.resolve(""); }
+          }
+        });
+      }
+    } catch (_e2) {}
+
+    // 2) 전역 Ctrl+C / Cmd+C 캡처 핸들러 (한글 IME 'ㅊ' · ev.code === 'KeyC' 포함)
+    document.addEventListener("keydown", function (ev) {
+      if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.shiftKey) return;
+      var k = String(ev.key || "").toLowerCase();
+      var isCopyKey = ev.code === "KeyC" || k === "c" || k === "ㅊ" || ev.keyCode === 67;
+      if (!isCopyKey) return;
+
+      var selected = getSelectedTextForCopy();
+      if (selected) {
+        ev.preventDefault();
+        copyText(selected);
+        return;
+      }
+
+      // 선택 텍스트가 없고 파일 탐색기 항목이 선택된 상태라면 해당 항목 경로를 복사한다.
+      var target = ev.target;
+      var inExplorer = target && typeof target.closest === "function" && target.closest(".connect-dt-explorer");
+      var isInputTarget = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA");
+      if (inExplorer && !isInputTarget && explorerState && explorerState.selectedNode) {
+        var p = explorerState.selectedNode.relPath || explorerState.selectedNode.path || explorerState.selectedNode.name || "";
+        if (p) {
+          ev.preventDefault();
+          copyText(p, ko ? "상대 경로를 복사했습니다." : "Copied relative path.");
+        }
+      }
+    }, true);
+
+    // 3) 컨텍스트 메뉴 '복사' 및 잘라내기(Ctrl+X)도 네이티브 클립보드에 동기화
+    document.addEventListener("copy", function () {
+      var selected = getSelectedTextForCopy();
+      if (selected) copyText(selected);
+    }, true);
+
+    document.addEventListener("cut", function () {
+      var selected = getSelectedTextForCopy();
+      if (selected) copyText(selected);
+    }, true);
+  }
+
+  installDesktopClipboardShim();
 
   function el(tag, attrs, text) {
     var node = document.createElement(tag);
@@ -218,8 +359,14 @@
       ".connect-dt-ws-name{font-size:13.5px;font-weight:700;color:var(--accent-fg,#28b6a6);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:5px;min-width:0}" +
       ".connect-dt-ws-pickbtn{font:inherit;font-size:11.5px;font-weight:700;padding:4px 9px;border-radius:5px;border:none;background:var(--accent,#28b6a6);color:#071817;cursor:pointer;white-space:nowrap;flex:0 0 auto;display:inline-flex;align-items:center;gap:4px}" +
       ".connect-dt-ws-pickbtn:hover{filter:brightness(1.08)}" +
-      ".connect-dt-ws-path{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;padding:2px 4px;border-radius:4px;background:rgba(128,128,128,.08)}" +
+      ".connect-dt-ws-path-row{display:flex;align-items:center;gap:4px;min-width:0}" +
+      ".connect-dt-ws-path{flex:1 1 auto;min-width:0;font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;padding:2px 4px;border-radius:4px;background:rgba(128,128,128,.08);user-select:text}" +
       ".connect-dt-ws-path:hover{color:var(--text);background:rgba(128,128,128,.16)}" +
+      ".connect-dt-ws-copybtn{flex:0 0 auto;width:22px;height:22px;padding:0;border:1px solid var(--line);border-radius:4px;background:var(--panel-2);color:var(--muted);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:11px}" +
+      ".connect-dt-ws-copybtn:hover{border-color:var(--accent);color:var(--text);background:var(--surface-hover)}" +
+      ".connect-dt-copy-toast{position:fixed;right:18px;bottom:20px;z-index:16000;padding:7px 12px;border-radius:8px;border:1px solid rgba(40,182,166,.55);background:var(--panel,#161b22);color:var(--text,#e6edf3);font-size:12px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.45);opacity:0;transform:translateY(6px);transition:opacity .16s ease,transform .16s ease;pointer-events:none}" +
+      ".connect-dt-copy-toast.is-show{opacity:1;transform:translateY(0)}" +
+      ".connect-dt-tree-file.is-selected,.connect-dt-tree-dir>summary.is-selected{background:rgba(40,182,166,.16);outline:1px solid rgba(40,182,166,.4)}" +
       ".connect-dt-ws-edit{display:none;flex-direction:column;gap:5px}" +
       ".connect-dt-ws-edit.is-open{display:flex}" +
       ".connect-dt-ws-filter{padding:7px 10px;border-bottom:1px solid var(--line);background:var(--panel);flex:0 0 auto}" +
@@ -316,6 +463,7 @@
     modal = null;
     statusEl = null;
     activeProfileTester = null;
+    window.__connectSettingsWsSync = null;
     document.removeEventListener("keydown", onKey);
   }
 
@@ -482,7 +630,7 @@
       { cat: "runtime", key: "runtime.maxAutoContinues", type: "number", min: 0, max: 999, step: 1, title: ko ? "최대 자동 이어가기 횟수" : "Max Auto Continues", desc: ko ? "자동 이어가기 최대 횟수입니다." : "Maximum auto-continue rounds.", def: 99 },
       { cat: "runtime", key: "runtime.firstTokenTimeoutMs", type: "number", min: 0, max: 3600000, step: 1000, title: ko ? "첫 토큰 타임아웃 (ms)" : "First Token Timeout (ms)", desc: ko ? "스트리밍 첫 토큰을 기다리는 최대 시간(ms)입니다." : "Timeout waiting for first streamed token.", def: 600000 },
       { cat: "runtime", key: "runtime.iterationDelayMs", type: "number", min: 0, max: 60000, step: 100, title: ko ? "반복 간 지연 (ms)" : "Iteration Delay (ms)", desc: ko ? "연속 루프 요청 사이의 대기 시간(ms)입니다." : "Delay between iterations (ms).", def: 0 },
-      { cat: "runtime", key: "retry.maxAttempts", type: "number", min: 1, max: 99, step: 1, title: ko ? "일시 오류 최대 재시도 횟수" : "Retry Max Attempts", desc: ko ? "네트워크·5xx 등 일시 오류 발생 시 자동 재시도 횟수입니다." : "Max retry attempts on transient errors.", def: 10 },
+      { cat: "runtime", key: "retry.maxAttempts", type: "number", min: 1, max: 99, step: 1, title: ko ? "일시 오류 최대 재시도 횟수" : "Retry Max Attempts", desc: ko ? "네트워크·5xx 등 일시 오류 발생 시 자동 재시도 횟수입니다." : "Max retry attempts on transient errors.", def: 3 },
       { cat: "runtime", key: "completionVerification.maxVerificationRetries", type: "number", min: 0, max: 99, step: 1, title: ko ? "완료 검증 최대 재시도" : "Max Verification Retries", desc: ko ? "완료 검증 실패 시 재수정 시도 횟수입니다." : "Max completion verification retries.", def: 30 },
       { cat: "runtime", key: "runtime.maxFileReadsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 read_file 호출 수" : "Max File Reads Per Run", desc: ko ? "단일 실행 내 read_file 도구 최대 호출 상한입니다." : "Cap on read_file calls per run.", def: 999 },
       { cat: "runtime", key: "runtime.maxBashCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 bash 호출 수" : "Max Bash Calls Per Run", desc: ko ? "단일 실행 내 bash 도구 최대 호출 상한입니다." : "Cap on bash calls per run.", def: 999 },
@@ -512,8 +660,8 @@
       // 5) 출력 표시
       { cat: "visibility", key: "outputVisibility.showStatus", type: "boolean", title: ko ? "상태 메시지 표시" : "Show Status Messages", desc: ko ? "채팅 화면에 내부 상태 진행 배너를 표시합니다." : "Show runtime status updates.", def: false },
       { cat: "visibility", key: "outputVisibility.showToolOutput", type: "boolean", title: ko ? "도구 원문 출력 표시" : "Show Tool Output", desc: ko ? "도구 실행 결과의 원문 출력 블록을 펼친 상태로 표시합니다." : "Show raw tool outputs in chat.", def: false },
-      { cat: "visibility", key: "outputVisibility.hideNonEssentialTasks", type: "boolean", title: ko ? "비핵심 작업 카드 숨김" : "Hide Non-Essential Tasks", desc: ko ? "완료된 보조 작업 카드를 접거나 숨겨 채팅을 간결하게 유지합니다." : "Hide non-essential task cards.", def: true },
-      { cat: "visibility", key: "outputVisibility.hideNonEssentialMessages", type: "boolean", title: ko ? "비핵심 안내 메시지 숨김" : "Hide Non-Essential Messages", desc: ko ? "핵심 오류·승인·질문 외의 보조 안내 메시지를 숨깁니다." : "Hide non-essential notices.", def: true },
+      { cat: "visibility", key: "outputVisibility.hideNonEssentialTasks", type: "boolean", title: ko ? "비핵심 작업 카드 숨김" : "Hide Non-Essential Tasks", desc: ko ? "완료된 보조 작업 카드를 접거나 숨겨 채팅을 간결하게 유지합니다." : "Hide non-essential task cards.", def: false },
+      { cat: "visibility", key: "outputVisibility.hideNonEssentialMessages", type: "boolean", title: ko ? "비핵심 안내 메시지 숨김" : "Hide Non-Essential Messages", desc: ko ? "핵심 오류·승인·질문 외의 보조 안내 메시지를 숨깁니다." : "Hide non-essential notices.", def: false },
 
       // 6) Goal (/goal)
       { cat: "goal", key: "goal.maxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "Goal 최대 반복 횟수" : "Goal Max Iterations", desc: ko ? "/goal 실행 시 최대 반복 횟수입니다." : "Max /goal iterations.", def: 999 },
@@ -565,6 +713,7 @@
       { cat: "mcp", key: "integrations.mcp.defaultRequestTimeoutMs", type: "number", min: 1000, max: 600000, step: 1000, title: ko ? "MCP 기본 요청 타임아웃 (ms)" : "MCP Default Request Timeout (ms)", desc: ko ? "개별 타임아웃이 없는 MCP 서버의 기본 타임아웃입니다." : "Default timeout for MCP requests.", def: 150000 },
       { cat: "mcp", key: "integrations.mcp.servers", type: "mcpServers", title: ko ? "MCP 서버 목록 (ON/OFF + JSON)" : "MCP Servers", desc: ko ? "Playwright, Filesystem, Excel, PowerPoint, REA 등 MCP 서버를 켜고 끄거나 JSON 을 편집합니다." : "Configure MCP servers list.", def: [] },
       { cat: "mcp", key: "integrations.plugins.enabled", type: "boolean", title: ko ? "플러그인 통합 활성화" : "Enable Plugins", desc: ko ? "사용자 정의 플러그인 매니페스트 및 도구를 로드합니다." : "Enable plugin loader.", def: true },
+      { cat: "mcp", key: "integrations.claudeCompat.autoLoadGlobalPlugins", type: "boolean", title: ko ? "전역 Claude 플러그인·MCP 자동 로드 (~/.claude)" : "Auto-load Global Claude Plugins & MCP (~/.claude)", desc: ko ? "사용자 홈(~/.claude/plugins, ~/.claude.json)의 Claude Code 플러그인·스킬·MCP를 모든 작업공간에서 자동 활성화합니다. 끄면 로컬(.claude/, .mcp.json)만 로드해 시작 속도와 토큰 사용량을 줄입니다." : "Automatically load global ~/.claude plugins, skills, and MCP servers in every workspace. Keep off for faster startup and smaller prompts.", def: false },
       { cat: "mcp", key: "integrations.webSearch.enabled", type: "boolean", title: ko ? "웹 검색(web_search) 활성화" : "Enable Web Search", desc: ko ? "에이전트의 web_search 도구 사용을 허용합니다." : "Allow web_search tool.", def: true },
       { cat: "mcp", key: "integrations.github.enabled", type: "boolean", title: ko ? "GitHub 통합 활성화" : "Enable GitHub Integration", desc: ko ? "GitHub 연동 기능을 활성화합니다." : "Enable GitHub integration.", def: true },
 
@@ -741,9 +890,31 @@
         if (spec.def !== "") meta.push((ko ? "기본값: " : "default: ") + spec.def);
         if (meta.length) wrap.appendChild(el("div", { class: "connect-desktop-hint", style: "margin-top:3px" }, meta.join(" · ")));
       } else if (spec.type === "workspace") {
+        var wsRow = el("div", { style: "display:flex;gap:6px;align-items:center" });
         var wsIn = textInput(state.workspace || "");
+        wsIn.style.flex = "1 1 auto";
+        wsIn.style.minWidth = "0";
+        wsIn.setAttribute("data-connect-settings-ws", "1");
         wsIn.addEventListener("input", function () { state.workspace = wsIn.value.trim(); syncMod(); });
-        wrap.appendChild(wsIn);
+        var pickWsBtn = el("button", {
+          type: "button",
+          class: "connect-desktop-btn",
+          style: "flex:0 0 auto;white-space:nowrap",
+          title: ko ? "폴더 선택 대화상자 열기" : "Choose folder"
+        }, ko ? "📁 찾아보기" : "📁 Browse");
+        pickWsBtn.addEventListener("click", function () {
+          post({ type: "desktop:pickWorkspaceFolder" });
+        });
+        wsRow.appendChild(wsIn);
+        wsRow.appendChild(pickWsBtn);
+        wrap.appendChild(wsRow);
+        window.__connectSettingsWsSync = function (newWs) {
+          if (typeof newWs === "string" && newWs.trim()) {
+            state.workspace = newWs.trim();
+            if (wsIn.isConnected) wsIn.value = state.workspace;
+            syncMod();
+          }
+        };
         var recents = Array.isArray(report.recentWorkspaces) ? report.recentWorkspaces : [];
         if (recents.length) {
           var rWrap = el("div", { class: "connect-desktop-recent", style: "margin-top:6px" });
@@ -1660,7 +1831,8 @@
     tree: [],
     totalEntries: 0,
     truncated: false,
-    filter: ""
+    filter: "",
+    selectedNode: null
   };
   var explorerDom = null;
 
@@ -1753,12 +1925,27 @@
     wsTop.appendChild(pickBtn);
     wsBox.appendChild(wsTop);
 
-    // 전체 경로 표시 (클릭 시 직접 입력/최근 폴더 전환 창 토글)
+    // 전체 경로 표시 (클릭 시 직접 입력/최근 폴더 전환 창 토글) + 1클릭 경로 복사 버튼
+    var wsPathRow = el("div", { class: "connect-dt-ws-path-row" });
     var wsPathEl = el("div", {
       class: "connect-dt-ws-path",
       id: "connectDesktopFolderPath",
       title: ko ? "클릭하여 경로 직접 입력 또는 최근 폴더 선택" : "Click to type path or pick recent folder"
     }, "");
+    var wsCopyBtn = el("button", {
+      type: "button",
+      class: "connect-dt-ws-copybtn",
+      id: "connectDesktopCopyWsPathBtn",
+      title: ko ? "작업 폴더 경로 복사" : "Copy Workspace Path",
+      "aria-label": ko ? "작업 폴더 경로 복사" : "Copy Workspace Path"
+    }, "📋");
+    wsCopyBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      var ws = explorerState.workspace || "";
+      if (ws) copyText(ws, ko ? "작업 폴더 경로를 복사했습니다." : "Copied workspace path.");
+    });
+    wsPathRow.appendChild(wsPathEl);
+    wsPathRow.appendChild(wsCopyBtn);
     var editWrap = el("div", { class: "connect-dt-ws-edit" });
     var editRow = el("form", { class: "connect-desktop-row-inline" });
     var pathInput = textInput("");
@@ -1799,7 +1986,7 @@
         pathInput.focus();
       }
     });
-    wsBox.appendChild(wsPathEl);
+    wsBox.appendChild(wsPathRow);
     wsBox.appendChild(editWrap);
     body.appendChild(wsBox);
 
@@ -1854,6 +2041,15 @@
     return false;
   }
 
+  function markSelectedTreeRow(elNode, node) {
+    explorerState.selectedNode = node || null;
+    if (explorerDom && explorerDom.treeWrap) {
+      var prev = explorerDom.treeWrap.querySelectorAll(".is-selected");
+      for (var i = 0; i < prev.length; i++) prev[i].classList.remove("is-selected");
+    }
+    if (elNode) elNode.classList.add("is-selected");
+  }
+
   function buildTreeDom(nodes, q, depth) {
     var frag = document.createDocumentFragment();
     (nodes || []).forEach(function (node) {
@@ -1861,12 +2057,16 @@
       if (node.kind === "dir") {
         var details = el("details", { class: "connect-dt-tree-dir" });
         if (depth === 0 || q) details.open = true;
-        var sum = el("summary", { title: node.relPath || node.name });
+        var sum = el("summary", { title: node.relPath || node.name, tabindex: "0" });
         sum.appendChild(el("span", {}, "📁"));
         sum.appendChild(el("span", { style: "overflow:hidden;text-overflow:ellipsis" }, node.name));
+        sum.addEventListener("mousedown", function () {
+          markSelectedTreeRow(sum, node);
+        });
         sum.addEventListener("contextmenu", function (ev) {
           ev.preventDefault();
           ev.stopPropagation();
+          markSelectedTreeRow(sum, node);
           if (window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openEntryContextMenu) {
             window.__connectDesktopEnhancements.openEntryContextMenu(ev, node);
           }
@@ -1880,6 +2080,7 @@
         var row = el("div", {
           class: "connect-dt-tree-file",
           draggable: "true",
+          tabindex: "0",
           "data-relpath": node.relPath || node.name || "",
           title: (node.relPath || node.name) + (node.size !== undefined ? " (" + fmtBytes(node.size) + ")" : "")
         });
@@ -1931,13 +2132,18 @@
         fmeta.appendChild(askBtn);
         row.appendChild(fmeta);
 
+        row.addEventListener("mousedown", function () {
+          markSelectedTreeRow(row, node);
+        });
         row.addEventListener("click", function () {
           closeContextMenu();
+          markSelectedTreeRow(row, node);
           post({ type: "desktop:previewFile", path: node.path || node.relPath, edit: false });
         });
         row.addEventListener("contextmenu", function (ev) {
           ev.preventDefault();
           ev.stopPropagation();
+          markSelectedTreeRow(row, node);
           if (window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openEntryContextMenu) {
             window.__connectDesktopEnhancements.openEntryContextMenu(ev, node);
           } else {
@@ -2004,6 +2210,9 @@
     explorerState.totalEntries = typeof report.totalEntries === "number" ? report.totalEntries : 0;
     explorerState.truncated = Boolean(report.truncated);
     renderExplorerTree();
+    if (typeof window.__connectSettingsWsSync === "function" && explorerState.workspace) {
+      window.__connectSettingsWsSync(explorerState.workspace);
+    }
     if (window.__connectDesktopEnhancements && typeof window.__connectDesktopEnhancements.onWorkspaceTreeUpdated === "function") {
       window.__connectDesktopEnhancements.onWorkspaceTreeUpdated(report);
     }
@@ -2056,10 +2265,13 @@
       {
         label: ko ? "📋 상대 경로 복사" : "📋 Copy Relative Path",
         action: function () {
-          var p = node.relPath || node.name || "";
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(p).catch(function () {});
-          }
+          copyText(node.relPath || node.name || "", ko ? "상대 경로를 복사했습니다." : "Copied relative path.");
+        }
+      },
+      {
+        label: ko ? "📋 전체 경로 복사" : "📋 Copy Full Path",
+        action: function () {
+          copyText(node.path || node.relPath || node.name || "", ko ? "전체 경로를 복사했습니다." : "Copied full path.");
         }
       }
     ];
@@ -2482,6 +2694,8 @@
     ko: ko,
     TEXT: TEXT,
     post: post,
+    copyText: copyText,
+    showCopyToast: showCopyToast,
     el: el,
     field: field,
     select: select,

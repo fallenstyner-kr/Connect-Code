@@ -7,7 +7,7 @@
 |---|---|---|---|
 | **desktop** | `connect-desktop.exe` (tao/wry 창) | `cargo build -p connect-desktop` | ✅ 빌드 성공 (release 24s) |
 | **VS Code** | `connect-code-<ver>.vsix` | `node scripts\build-vsix-win.mjs` | ✅ 컴파일 성공 (tsc 13s) |
-| **VS 2022** | `ConnectCode.Vs2022.vsix` | `.\build.ps1` (MSBuild) | ⚠️ 게이트 정지 — 전제조건 아래 참조 |
+| **VS 2022** | `ConnectCode.Vs2022-<ver>.vsix` | `.\build.ps1` (MSBuild) | ⚠️ 게이트 정지 — 전제조건 아래 참조 |
 
 > **빌드 사전 점검 (이 머신 실측):** cargo 1.99.1 · node v24.15.0 · npm 11.12.1 · dotnet 9.0.318.
 > VS 2022 **정식 설치는 없고 BuildTools 18.8.2만** 설치됨 — vs2022 타깃은 이 머신에서 완결 검증 못 함.

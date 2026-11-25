@@ -46,10 +46,22 @@ fn write_json(control_file: &Path, payload: serde_json::Value) -> std::io::Resul
 
 /// 프롬프트 하나 — 원본 `WritePrompt`.
 pub fn write_prompt(control_file: &Path, text: &str, mode: &str) -> std::io::Result<()> {
-    write_json(
-        control_file,
-        json!({ "prompts": [ { "text": text, "mode": mode } ] }),
-    )
+    write_prompt_with_id(control_file, text, mode, None)
+}
+
+/// 프롬프트 하나 + 화면 지시 ID(`clientId`, R183-07) — 웹뷰가 `streamStart.promptIds` 로
+/// 자기 말풍선의 "대기 중" 표시를 떼고 그 바로 아래에 답을 그리도록 ID를 함께 전달한다.
+pub fn write_prompt_with_id(
+    control_file: &Path,
+    text: &str,
+    mode: &str,
+    prompt_id: Option<&str>,
+) -> std::io::Result<()> {
+    let mut entry = json!({ "text": text, "mode": mode });
+    if let Some(id) = prompt_id.map(str::trim).filter(|s| !s.is_empty()) {
+        entry["clientId"] = json!(id);
+    }
+    write_json(control_file, json!({ "prompts": [entry] }))
 }
 
 /// 웹뷰 조향 값을 엔진이 아는 셋으로 — 원본 `NormalizePromptMode`.
@@ -74,8 +86,8 @@ pub fn write_abort(control_file: &Path) -> std::io::Result<()> {
 }
 
 /// 승인 응답 — 원본 `WritePermissionResponse`. `approved` 는 반드시 boolean.
-/// `remember` — 원본 `permissionDecision.decision` 의 `allowAlways`(true) · `allowOnce`(false).
-/// allowOnce 는 이번 호출만 허용하고 신뢰 저장소에 남기지 않는다.
+/// `remember` — 원본 `permissionDecision.decision` 의 `allowAlways`(true, `trust.json` 영속 저장) ·
+/// `allowOnce`/`allowForRun`(false). `rememberForRun` 은 `write_permission_decision` 으로 전달한다.
 pub fn write_permission_response(
     control_file: &Path,
     request_id: &str,
@@ -83,18 +95,32 @@ pub fn write_permission_response(
     reason: &str,
     remember: bool,
 ) -> std::io::Result<()> {
-    write_json(
-        control_file,
-        json!({
-            "responses": [ {
-                "kind": "permission",
-                "requestId": request_id,
-                "approved": approved,
-                "reason": reason,
-                "remember": remember,
-            } ]
-        }),
-    )
+    write_permission_decision(control_file, request_id, approved, reason, remember, false)
+}
+
+/// 승인 응답 + 이번 실행 동안 허용(`rememberForRun`) 전달.
+///
+/// - `remember`: `allowAlways` — 디스크 `trust.json` 에 영구 기억.
+/// - `remember_for_run`: `allowForRun` — 엔진 프로세스 메모리에만 기억(디스크 저장 없음).
+pub fn write_permission_decision(
+    control_file: &Path,
+    request_id: &str,
+    approved: bool,
+    reason: &str,
+    remember: bool,
+    remember_for_run: bool,
+) -> std::io::Result<()> {
+    let mut entry = json!({
+        "kind": "permission",
+        "requestId": request_id,
+        "approved": approved,
+        "reason": reason,
+        "remember": remember,
+    });
+    if remember_for_run {
+        entry["rememberForRun"] = json!(true);
+    }
+    write_json(control_file, json!({ "responses": [entry] }))
 }
 
 /// 질문 응답 — 원본 `WriteQuestionResponse`.
@@ -185,6 +211,48 @@ mod tests {
     }
 
     #[test]
+    fn permission_decision_separates_remember_and_remember_for_run() {
+        let dir = std::env::temp_dir().join(format!("connect-rust-ctrl-dec-{}", uuid::Uuid::new_v4()));
+        let ctrl = dir.join("control.json");
+        let read_only_one = || {
+            let inbox = inbox_for(&ctrl);
+            let file = std::fs::read_dir(&inbox)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .next()
+                .unwrap();
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let _ = std::fs::remove_file(&file);
+            v
+        };
+
+        // allowOnce -> remember=false, rememberForRun absent
+        write_permission_decision(&ctrl, "req-once", true, "once", false, false).unwrap();
+        let v_once = read_only_one();
+        assert_eq!(v_once["responses"][0]["approved"], true);
+        assert_eq!(v_once["responses"][0]["remember"], false);
+        assert!(v_once["responses"][0].get("rememberForRun").is_none());
+
+        // allowForRun -> remember=false, rememberForRun=true
+        write_permission_decision(&ctrl, "req-run", true, "run", false, true).unwrap();
+        let v_run = read_only_one();
+        assert_eq!(v_run["responses"][0]["approved"], true);
+        assert_eq!(v_run["responses"][0]["remember"], false);
+        assert_eq!(v_run["responses"][0]["rememberForRun"], true);
+
+        // allowAlways -> remember=true, rememberForRun absent
+        write_permission_decision(&ctrl, "req-always", true, "always", true, false).unwrap();
+        let v_always = read_only_one();
+        assert_eq!(v_always["responses"][0]["approved"], true);
+        assert_eq!(v_always["responses"][0]["remember"], true);
+        assert!(v_always["responses"][0].get("rememberForRun").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn write_and_read_back() {
         let dir = std::env::temp_dir().join(format!("connect-rust-ctrl-{}", uuid::Uuid::new_v4()));
         let ctrl = dir.join("control.json");
@@ -200,6 +268,26 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
         assert_eq!(v["prompts"][0]["text"], "hi");
         clear_stale(&ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_prompt_with_id_preserves_client_id() {
+        let dir = std::env::temp_dir().join(format!("connect-rust-ctrl-id-{}", uuid::Uuid::new_v4()));
+        let ctrl = dir.join("control.json");
+        write_prompt_with_id(&ctrl, "run now", "abort-redirect", Some("p-abc-1")).unwrap();
+        let inbox = inbox_for(&ctrl);
+        let files: Vec<_> = std::fs::read_dir(&inbox)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(v["prompts"][0]["text"], "run now");
+        assert_eq!(v["prompts"][0]["mode"], "abort-redirect");
+        assert_eq!(v["prompts"][0]["clientId"], "p-abc-1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

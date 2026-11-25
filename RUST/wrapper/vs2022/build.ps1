@@ -34,7 +34,10 @@ Write-Host "Configuration: $Configuration"
 # 여기서 하는 이유는 배포용 산출물이 **언제나** 런타임을 담게 하기 위해서다 — csproj 는
 # 없으면 경고만 하고 진행하므로(F6 로 컴파일만 하는 개발자를 막지 않으려고), 강제는 이 자리다.
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$prepare = Join-Path $repoRoot "scripts\prepare-vs2022-node.mjs"
+# 원본 저장소는 scripts\ 가 vs2022\ 의 형제이고, 이 Rust 워크스페이스는 vscode\scripts\ 에 있다.
+$scriptsDir = Join-Path $repoRoot "scripts"
+if (-not (Test-Path $scriptsDir)) { $scriptsDir = Join-Path $repoRoot "vscode\scripts" }
+$prepare = Join-Path $scriptsDir "prepare-vs2022-node.mjs"
 if (Test-Path $prepare) {
     Write-Host "Node 런타임 준비 중"
     & node $prepare
@@ -45,20 +48,47 @@ if (Test-Path $prepare) {
 
 # Plan 165: 엔진이 require 하는 npm 패키지도 함께 담는다(undici 가 없으면 SafeFetch 의
 # DNS pinning 이 꺼진다). 목록은 스크립트가 폐포에서 만든다.
-$prepareModules = Join-Path $repoRoot "scripts\prepare-vs2022-engine-modules.mjs"
+$prepareModules = Join-Path $scriptsDir "prepare-vs2022-engine-modules.mjs"
 if (Test-Path $prepareModules) {
     Write-Host "엔진 npm 의존성 준비 중"
     & node $prepareModules
     if ($LASTEXITCODE -ne 0) { throw "엔진 의존성 준비 실패 ($LASTEXITCODE)" }
 }
 
+# 채팅 엔진은 Rust 다(사용자 결정 2026-11-23) — VSIX 의 bin\ 에 담을 래퍼와 엔진을 먼저 릴리스로 만든다.
+# 엔진은 스킬 번들(resources\skills)을 내장하므로 스킬을 바꿨다면 반드시 이 단계를 다시 거쳐야 한다.
+$rustRoot = Split-Path -Parent $repoRoot
+if (Test-Path (Join-Path $rustRoot "Cargo.toml")) {
+    Write-Host "Rust 엔진 빌드 중 (cargo build --release)"
+    Push-Location $rustRoot
+    try {
+        & cargo build --release -p connect-engine -p connect-rust-wrapper
+        if ($LASTEXITCODE -ne 0) { throw "Rust 엔진 빌드 실패 ($LASTEXITCODE)" }
+    } finally { Pop-Location }
+} else {
+    Write-Warning "Cargo.toml 을 찾지 못했습니다: $rustRoot — Rust 엔진 없이 진행합니다(Node 폴백)."
+}
+
 & $msbuild $project -t:Restore -v:minimal -nologo
 if ($LASTEXITCODE -ne 0) { throw "restore 실패 ($LASTEXITCODE)" }
 
-& $msbuild $project -t:Build -p:Configuration=$Configuration -v:minimal -nologo
+& $msbuild $project -t:Build -p:Configuration=$Configuration -p:ConnectRequireRustEngine=true -v:minimal -nologo
 if ($LASTEXITCODE -ne 0) { throw "build 실패 ($LASTEXITCODE)" }
 
-$vsix = Get-ChildItem -Path (Join-Path $projectDir "bin\$Configuration") -Filter *.vsix -ErrorAction SilentlyContinue | Select-Object -First 1
+$vsixVer = ""
+$manifestPath = Join-Path $projectDir "source.extension.vsixmanifest"
+if (Test-Path $manifestPath) {
+    $manifestRaw = Get-Content -Path $manifestPath -Raw -Encoding UTF8
+    if ($manifestRaw -match '<Identity\b[^>]*\bVersion="([^"]+)"') { $vsixVer = $Matches[1] }
+}
+$vsix = $null
+if ($vsixVer) {
+    $expectedVsix = Join-Path $projectDir "bin\$Configuration\ConnectCode.Vs2022-$vsixVer.vsix"
+    if (Test-Path $expectedVsix) { $vsix = Get-Item $expectedVsix }
+}
+if (-not $vsix) {
+    $vsix = Get-ChildItem -Path (Join-Path $projectDir "bin\$Configuration") -Filter *.vsix -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+}
 if (-not $vsix) { throw "빌드는 끝났으나 .vsix 가 생성되지 않았습니다." }
 
 Write-Host ""

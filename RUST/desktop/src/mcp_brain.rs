@@ -70,7 +70,12 @@ pub fn mcp_view_with_workspace(config_file: &str, workspace: Option<&str>) -> Va
         .collect();
 
     if let Some(ws) = workspace.filter(|w| !w.trim().is_empty()) {
-        for entry in connect_engine::claude_compat::discover_claude_mcp_servers(Path::new(ws), None) {
+        let include_global = connect_engine::claude_compat::auto_load_global_claude_plugins(&cfg);
+        for entry in connect_engine::claude_compat::discover_claude_mcp_servers_scoped(
+            Path::new(ws),
+            None,
+            include_global,
+        ) {
             if !seen_names.insert(entry.config.name.to_lowercase()) {
                 continue;
             }

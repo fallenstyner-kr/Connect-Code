@@ -348,7 +348,7 @@ impl SettingsRegistry {
 // ================================================================ SkillLoader / SkillIndex (C13)
 
 /// 스킬 기록 — 원본 `SkillRecord`(핵심).
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SkillRecord {
     pub name: String,
     pub description: String,
@@ -358,6 +358,15 @@ pub struct SkillRecord {
     /// (잘못된 mcp 블록이 있어도 스킬 자체는 로드된다).
     #[serde(default)]
     pub mcp: Option<crate::p15_mcp_skill::SkillMcpConfig>,
+    /// 에이전트 관리 모드 확장 frontmatter — 모두 선택 필드다 (없으면 빈 값, 기존 스킬과 100% 호환).
+    #[serde(default)]
+    pub skill_id: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    #[serde(default)]
+    pub required_tools: Vec<String>,
 }
 
 /// 본문 상한 — 원본 `MAX_BODY_BYTES`(16KB).
@@ -433,12 +442,22 @@ pub fn parse_skill(raw: &str, file: &str) -> Option<SkillRecord> {
     } else {
         body
     };
+    // 에이전트 관리 모드 확장 필드(`skill_id`/`version`/`triggers`/`required_tools`)는 한 곳(agent_manager)에서만 파싱한다.
+    let ext = crate::agent_manager::parse_agent_skill_md(raw, file);
+    let (skill_id, version, triggers, required_tools) = match ext {
+        Some(m) => (m.skill_id, m.version, m.triggers, m.required_tools),
+        None => (String::new(), String::new(), Vec::new(), Vec::new()),
+    };
     Some(SkillRecord {
         name,
         description,
         body,
         path: file.to_string(),
         mcp,
+        skill_id,
+        version,
+        triggers,
+        required_tools,
     })
 }
 
@@ -634,6 +653,10 @@ impl SkillIndex {
                 path: format!(".connect-code/skills/generated/{}", e.name),
                 // 생성 스킬에는 mcp 가 없다 (원본 GeneratedSkillEntry 도 필드 없음).
                 mcp: None,
+                skill_id: String::new(),
+                version: String::new(),
+                triggers: Vec::new(),
+                required_tools: Vec::new(),
             });
             added += 1;
         }
@@ -880,6 +903,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_skill_reads_agent_extension_fields_and_stays_backward_compatible() {
+        let raw = "---\nskill_id: dbg_py\nname: dbg\nversion: 1.2.0\ndescription: d\ntriggers:\n  - fix bug\n  - refactor\nrequired_tools:\n  - file_read\n---\nbody text";
+        let rec = parse_skill(raw, "/skills/dbg/SKILL.md").unwrap();
+        assert_eq!(rec.skill_id, "dbg_py");
+        assert_eq!(rec.version, "1.2.0");
+        assert_eq!(rec.triggers, vec!["fix bug", "refactor"]);
+        assert_eq!(rec.required_tools, vec!["file_read"]);
+        // 확장 필드가 없는 기존 스킬은 그대로 로드되고 새 필드는 비어 있다.
+        let old = parse_skill("---\nname: old\ndescription: x\n---\nbody", "/skills/old/SKILL.md").unwrap();
+        assert_eq!(old.name, "old");
+        assert!(old.triggers.is_empty() && old.required_tools.is_empty());
+    }
+
+    #[test]
     fn parse_skill_truncation() {
         let big = "a".repeat(MAX_SKILL_BODY_BYTES + 100);
         let rec = parse_skill(&format!("---\nname: big\n---\n{big}"), "/skills/big/SKILL.md").unwrap();
@@ -896,6 +933,7 @@ mod tests {
             body: "run deploy".into(),
             path: "a".into(),
             mcp: None,
+            ..Default::default()
         });
         idx.add(SkillRecord {
             name: "test".into(),
@@ -903,6 +941,7 @@ mod tests {
             body: "cargo test".into(),
             path: "b".into(),
             mcp: None,
+            ..Default::default()
         });
         let r = idx.search("deploy", 5);
         assert_eq!(r.len(), 1);
@@ -944,9 +983,9 @@ mod tests {
     fn search_input_scores_by_weight() {
         let mut idx = SkillIndex::new();
         // 이름 일치 1회 = 3점.
-        idx.add(SkillRecord { name: "beta alpha".into(), description: "x".into(), body: "x".into(), path: "a".into(), mcp: None });
+        idx.add(SkillRecord { name: "beta alpha".into(), description: "x".into(), body: "x".into(), path: "a".into(), mcp: None, ..Default::default() });
         // 설명 일치 2회 = 4점 → 이름 일치보다 위에 있어야 한다.
-        idx.add(SkillRecord { name: "zeta".into(), description: "beta beta".into(), body: "x".into(), path: "b".into(), mcp: None });
+        idx.add(SkillRecord { name: "zeta".into(), description: "beta beta".into(), body: "x".into(), path: "b".into(), mcp: None, ..Default::default() });
         let r = idx.search_input("", "beta", None);
         assert_eq!(r["total"], 2);
         assert_eq!(r["matches"][0]["name"], "zeta", "설명이 2회 일치한 쪽이 먼저 나와야 한다");
@@ -966,8 +1005,8 @@ mod tests {
     #[test]
     fn search_input_name_only_defaults_to_one() {
         let mut idx = SkillIndex::new();
-        idx.add(SkillRecord { name: "rel".into(), description: "a".into(), body: "b".into(), path: "a".into(), mcp: None });
-        idx.add(SkillRecord { name: "rel2".into(), description: "a".into(), body: "b".into(), path: "b".into(), mcp: None });
+        idx.add(SkillRecord { name: "rel".into(), description: "a".into(), body: "b".into(), path: "a".into(), mcp: None, ..Default::default() });
+        idx.add(SkillRecord { name: "rel2".into(), description: "a".into(), body: "b".into(), path: "b".into(), mcp: None, ..Default::default() });
         let r = idx.search_input("rel", "", None);
         // 접두어 매치로 2개가 풀에 오르지만 limit 기본 1.
         assert_eq!(r["total"], 1);
@@ -985,7 +1024,7 @@ mod tests {
         store.add("gen-b", "draft desc", "").unwrap(); // draft — 병합 대상 아님
         store.save(&root).unwrap();
         let mut idx = SkillIndex::new();
-        idx.add(SkillRecord { name: "existing".into(), description: "d".into(), body: "b".into(), path: "p".into(), mcp: None });
+        idx.add(SkillRecord { name: "existing".into(), description: "d".into(), body: "b".into(), path: "p".into(), mcp: None, ..Default::default() });
         let added = idx.add_promoted_generated(&root);
         assert_eq!(added, 1, "promoted 1건만 병합돼야 한다");
         assert_eq!(idx.list().len(), 2);

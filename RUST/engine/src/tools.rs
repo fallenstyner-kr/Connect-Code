@@ -958,8 +958,17 @@ impl ToolExecutor {
             Vec::new()
         };
         // Claude Code 호환 계층에서 탐색된 애드온 중 tools 선언이 있는 경로도 합류한다
-        // (integrations.plugins.enabled 가 켜져 있거나 명시적으로 등록된 애드온).
-        for addon in crate::claude_compat::discover_claude_addons(workspace_root, None) {
+        // (전역 ~/.claude 플러그인은 opt-in 설정이 켜졌을 때만 포함; 워크스페이스 로컬·등록 애드온은 항상 허용).
+        let include_global_claude = self
+            .settings
+            .as_ref()
+            .map(|s| crate::claude_compat::auto_load_global_claude_plugins(&s.raw))
+            .unwrap_or(false);
+        for addon in crate::claude_compat::discover_claude_addons_scoped(
+            workspace_root,
+            None,
+            include_global_claude,
+        ) {
             if addon.has_plugin_tools && (plugins_enabled || addon.source == "registered") {
                 let pb = std::path::PathBuf::from(&addon.root_dir);
                 if !paths.contains(&pb) {
@@ -1927,9 +1936,27 @@ pub fn build_active_skill_index(
         }
     }
     index.add_promoted_generated(cwd);
-    // Claude Code 호환 계층 — .claude/skills, ~/.claude/skills, 플러그인 skills/ 및 등록 스킬 병합.
-    for rec in crate::claude_compat::discover_claude_skills(cwd, None) {
+    // Claude Code 호환 계층 — 기본은 워크스페이스(.claude/skills · 등록 스킬)만 수집하고,
+    // 전역(~/.claude/skills · ~/.claude/plugins)은 `integrations.claudeCompat.autoLoadGlobalPlugins: true` 일 때만 포함한다.
+    let include_global_claude = settings
+        .map(|s| crate::claude_compat::auto_load_global_claude_plugins(&s.raw))
+        .unwrap_or(false);
+    let mut existing_names: std::collections::HashSet<String> = index
+        .list()
+        .iter()
+        .map(|r| r.name.trim().to_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    for rec in crate::claude_compat::discover_claude_skills_scoped(cwd, None, include_global_claude) {
+        let key = rec.name.trim().to_lowercase();
+        if !key.is_empty() && !existing_names.insert(key) {
+            continue;
+        }
         index.add(rec);
+    }
+    // 번들 기본 스킬 — 바이너리에 내장돼 어느 PC 에서든 등록된다. 사용자 스킬과 이름이 겹치면 사용자 것이 우선.
+    if let Some(root) = crate::bundled_skills::root(settings) {
+        add_bundled_skills(&mut index, &root);
     }
     if let Some(s) = settings {
         if let Some(disabled) = s
@@ -1946,6 +1973,19 @@ pub fn build_active_skill_index(
         }
     }
     index
+}
+
+/// 번들 스킬 루트(`<root>/<skill>/SKILL.md`)를 인덱스에 더한다. 이미 같은 이름(대소문자 무시)의 스킬이
+/// 있으면 건너뛴다 — 워크스페이스 · 사용자 설정 · 플러그인 스킬이 번들 기본값을 가린다.
+pub fn add_bundled_skills(index: &mut crate::p11_runtime::SkillIndex, root: &Path) {
+    let existing: std::collections::HashSet<String> = index.list().iter().map(|r| r.name.to_lowercase()).collect();
+    let mut bundled = crate::p11_runtime::SkillIndex::new();
+    load_skills_recursive(&mut bundled, root, 0);
+    for rec in bundled.list() {
+        if !existing.contains(&rec.name.to_lowercase()) {
+            index.add(rec.clone());
+        }
+    }
 }
 
 fn load_skills_recursive(index: &mut crate::p11_runtime::SkillIndex, dir: &Path, depth: usize) {
@@ -2771,6 +2811,39 @@ mod tests {
         assert_eq!(out.result["matches"][0]["name"], "beta");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&extra);
+    }
+
+    #[test]
+    fn bundled_skills_register_and_never_shadow_user_skills() {
+        // 번들 스킬이 모든 PC 에서 기본 등록되는 경로 — 추출 루트를 인덱스에 더한다.
+        let base = std::env::temp_dir().join(format!("cc-bundled-idx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = crate::bundled_skills::extract_into(&base).unwrap();
+
+        let mut idx = crate::p11_runtime::SkillIndex::new();
+        add_bundled_skills(&mut idx, &root);
+        let names: Vec<String> = idx.list().iter().map(|r| r.name.to_lowercase()).collect();
+        for expected in [
+            "academy-guide", "algorithmic-art", "brand-guidelines", "canvas-design", "claude-api",
+            "discernment-nudge", "doc-coauthoring", "docx", "frontend-design", "internal-comms",
+            "mcp-builder", "pdf", "pptx", "skill-creator", "slack-gif-creator", "theme-factory",
+            "web-artifacts-builder", "webapp-testing", "xlsx",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "번들 스킬 누락: {expected} (loaded: {names:?})");
+        }
+        assert_eq!(names.len(), 19, "skills-main 스킬 19종이 정확히 한 번씩: {names:?}");
+
+        // 사용자 스킬이 같은 이름이면 번들이 가리지 않는다 (대소문자 무시).
+        let mut idx2 = crate::p11_runtime::SkillIndex::new();
+        idx2.add(crate::p11_runtime::SkillRecord {
+            name: "PDF".into(),
+            path: "/user/pdf/SKILL.md".into(),
+            ..Default::default()
+        });
+        add_bundled_skills(&mut idx2, &root);
+        assert_eq!(idx2.list().len(), 19, "사용자 PDF 1 + 번들 18");
+        assert_eq!(idx2.list().iter().filter(|r| r.name.eq_ignore_ascii_case("pdf")).count(), 1);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

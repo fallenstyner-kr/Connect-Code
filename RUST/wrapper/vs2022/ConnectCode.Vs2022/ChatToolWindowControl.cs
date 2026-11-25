@@ -522,7 +522,121 @@ namespace ConnectCode.Vs2022
                 case "manageSkills":
                     OpenOptionsRequested?.Invoke();
                     break;
+
+                // 멀티에이전트 관리 모드 — Rust 엔진 `ui-agent-manager` 로 직접 위임하여
+                // Desktop · VS Code · VS 2022 간 동일한 agents_config.json / DPAPI / 연결 테스트를 공유한다.
+                case "agentManager:get":
+                    DispatchAgentManagerCommand("get", null, "agentManager:state", null);
+                    break;
+                case "agentManager:save":
+                    DispatchAgentManagerCommand("save", msg["config"] != null ? msg["config"].ToString(Formatting.None) : "{}", "agentManager:saved", null);
+                    break;
+                case "agentManager:saveSecret":
+                    DispatchAgentManagerCommand(
+                        "save-secret",
+                        JsonConvert.SerializeObject(new { agentId = (string)msg["agentId"] ?? "main_agent", apiKey = (string)msg["apiKey"] ?? string.Empty }),
+                        "agentManager:secretSaved",
+                        (string)msg["agentId"] ?? "main_agent");
+                    break;
+                case "agentManager:testConnection":
+                    DispatchAgentManagerCommand(
+                        "test",
+                        msg["server"] != null ? msg["server"].ToString(Formatting.None) : "{}",
+                        "agentManager:testResult",
+                        (string)msg["agentId"] ?? "main_agent");
+                    break;
+                case "agentManager:importSkill":
+                    DispatchAgentManagerCommand(
+                        "import-skill",
+                        JsonConvert.SerializeObject(new { fileName = (string)msg["fileName"] ?? "SKILL.md", content = (string)msg["content"] ?? string.Empty }),
+                        "agentManager:skillImported",
+                        (string)msg["agentId"]);
+                    break;
             }
+        }
+
+        private void DispatchAgentManagerCommand(string action, string stdinJson, string responseType, string agentId)
+        {
+            var located = EngineLocator.LocateBundled();
+            var cwd = !string.IsNullOrWhiteSpace(SolutionDirectory) ? SolutionDirectory : Environment.CurrentDirectory;
+            var configFile = _configFileProvider != null ? _configFileProvider(cwd) : null;
+            if (!located.Found)
+            {
+                var err = new JObject { ["type"] = responseType, ["ok"] = false, ["message"] = EngineLocator.DescribeFailure(located) };
+                if (!string.IsNullOrEmpty(agentId)) err["agentId"] = agentId;
+                PostRaw2(err.ToString(Formatting.None));
+                return;
+            }
+            var cliPath = located.CliPath;
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                JObject resultObj;
+                try
+                {
+                    var isExe = cliPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+                    var args = new StringBuilder();
+                    if (!isExe) args.Append('"').Append(cliPath).Append("\" ");
+                    args.Append("ui-agent-manager ").Append(action);
+                    if (stdinJson != null) args.Append(" -");
+                    args.Append(" --cwd \"").Append(cwd.Replace("\"", "\\\"")).Append('"');
+                    // 설정 language=auto 일 때 엔진이 UI 언어를 정할 수 있도록 VS 의 UI 로캘을 넘긴다.
+                    args.Append(" --host-language \"").Append(System.Globalization.CultureInfo.CurrentUICulture.Name).Append('"');
+                    if (!string.IsNullOrWhiteSpace(configFile) && File.Exists(configFile))
+                    {
+                        args.Append(" --config \"").Append(configFile.Replace("\"", "\\\"")).Append('"');
+                    }
+                    var psi = new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = isExe ? cliPath : "node",
+                        Arguments = args.ToString(),
+                        UseShellExecute = false,
+                        RedirectStandardInput = stdinJson != null,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8,
+                    };
+                    using (var proc = System.Diagnostics.Process.Start(psi))
+                    {
+                        if (stdinJson != null)
+                        {
+                            using (var sw = new StreamWriter(proc.StandardInput.BaseStream, new UTF8Encoding(false)))
+                            {
+                                sw.Write(stdinJson);
+                            }
+                        }
+                        var stdout = proc.StandardOutput.ReadToEnd();
+                        var stderr = proc.StandardError.ReadToEnd();
+                        proc.WaitForExit(30000);
+                        JObject parsed = null;
+                        var lines = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                        for (int i = lines.Length - 1; i >= 0; i--)
+                        {
+                            var t = lines[i].Trim();
+                            if (t.StartsWith("{", StringComparison.Ordinal))
+                            {
+                                try { parsed = JObject.Parse(t); break; } catch { }
+                            }
+                        }
+                        resultObj = parsed ?? new JObject
+                        {
+                            ["ok"] = false,
+                            ["message"] = !string.IsNullOrWhiteSpace(stderr) ? stderr.Trim() : "엔진 응답을 해석하지 못했습니다.",
+                        };
+                    }
+                }
+                catch (Exception ex)
+                {
+                    resultObj = new JObject { ["ok"] = false, ["message"] = ex.Message };
+                }
+                resultObj["type"] = responseType;
+                if (!string.IsNullOrEmpty(agentId) && resultObj["agentId"] == null)
+                {
+                    resultObj["agentId"] = agentId;
+                }
+                Dispatch(() => PostRaw2(resultObj.ToString(Formatting.None)));
+            });
         }
 
         /// <summary>

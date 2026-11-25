@@ -41,6 +41,8 @@ pub struct InteractionAnswer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remember_for_run: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub remember: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -76,12 +78,15 @@ pub fn parse_control_responses(value: &Value) -> Vec<ControlResponse> {
 fn parse_one_response(item: &Value) -> Option<ControlResponse> {
     let record = item.as_object()?;
     let reason = record.get("reason").and_then(trimmed_text);
-    // 이 워크스페이스의 쓰기측(harness·desktop·control.rs) 은 `remember` 키를 쓴다
-    // (원본 `permissionDecision` → `rememberForRun` 변환). 두 이름을 다 받는다.
-    let remember = record
+    // `rememberForRun`(allowForRun — 이번 실행 동안만 메모리 유지) 과
+    // `remember`(allowAlways — `trust.json` 에 영속 저장) 를 분리해 읽는다.
+    let remember_for_run = record
         .get("rememberForRun")
         .and_then(|v| v.as_bool())
-        .or_else(|| record.get("remember").and_then(|v| v.as_bool()));
+        .filter(|&b| b);
+    let remember = record
+        .get("remember")
+        .and_then(|v| v.as_bool());
 
     match record.get("kind")?.as_str()? {
         "permission" => {
@@ -94,7 +99,8 @@ fn parse_one_response(item: &Value) -> Option<ControlResponse> {
                     kind: InteractionKind::Permission,
                     approved: Some(approved),
                     answer: None,
-                    remember_for_run: remember,
+                    remember_for_run,
+                    remember,
                     reason,
                 },
             })
@@ -109,6 +115,7 @@ fn parse_one_response(item: &Value) -> Option<ControlResponse> {
                     approved: None,
                     answer: Some(answer),
                     remember_for_run: None,
+                    remember: None,
                     reason,
                 },
             })
@@ -118,6 +125,23 @@ fn parse_one_response(item: &Value) -> Option<ControlResponse> {
 }
 
 // ================================================================ 프롬프트 분류
+
+/// 조종 파일 항목의 화면 지시 id 전부 — `clientIds` 배열이 있으면 그것, 아니면 `clientId`, 아니면 `id`(VS 2022 호스트가 쓰는 키).
+fn control_prompt_client_ids(record: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    if let Some(arr) = record.get("clientIds").and_then(|v| v.as_array()) {
+        raw.extend(arr.iter().filter_map(|v| v.as_str().map(String::from)));
+    }
+    if raw.is_empty() {
+        for key in ["clientId", "id"] {
+            if let Some(s) = record.get(key).and_then(|v| v.as_str()) {
+                raw.push(s.to_string());
+                break;
+            }
+        }
+    }
+    raw.into_iter().filter(|s| is_prompt_client_id(s)).collect()
+}
 
 /// 조종 파일 `prompts` 분류 — 원본 `normalizeControlPrompts`.
 ///
@@ -153,6 +177,7 @@ pub fn parse_control_prompts(value: &Value) -> Vec<QueuedPrompt> {
                     .get("skipKeywordGate")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                client_ids: control_prompt_client_ids(record),
             })
         })
         .collect()
@@ -190,6 +215,19 @@ pub struct QueuedPrompt {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub skip_keyword_gate: bool,
+    /// 호스트 화면이 지시에 붙인 id (`--prompt-id` · 조종 파일의 `id`/`clientId`/`clientIds`). 웹뷰 `streamStart.promptIds`
+    /// 로 돌려줘 화면이 그 말풍선의 대기 표시만 뗀다 (원본 R183-07). 모양이 맞는 것만 담는다.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub client_ids: Vec<String>,
+}
+
+/// 호스트가 붙인 지시 id 의 모양 — 원본 `isPromptClientId`: 영문자 · 숫자로 시작하고 `[A-Za-z0-9_-]` 64자 이하.
+/// 명령줄 · 조종 파일에서 온 값이라 그대로 믿지 않는다 (`-` 로 시작하면 플래그로 읽힌다).
+pub fn is_prompt_client_id(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && value.len() <= 64
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// 프롬프트 큐 — 원본 `PromptQueue`(상한 1000, 오래된 것 제거).
@@ -217,6 +255,18 @@ impl PromptQueue {
         model: Option<String>,
         skip_keyword_gate: bool,
     ) -> QueuedPrompt {
+        self.enqueue_ids(text, mode, model, skip_keyword_gate, Vec::new())
+    }
+
+    /// `enqueue` + 호스트 화면 지시 id.
+    pub fn enqueue_ids(
+        &mut self,
+        text: &str,
+        mode: QueuedPromptMode,
+        model: Option<String>,
+        skip_keyword_gate: bool,
+        client_ids: Vec<String>,
+    ) -> QueuedPrompt {
         self.sequence += 1;
         let item = QueuedPrompt {
             id: format!("p-{}", self.sequence),
@@ -224,6 +274,7 @@ impl PromptQueue {
             mode,
             model,
             skip_keyword_gate,
+            client_ids,
         };
         self.items.push(item.clone());
         // 상한 — 가장 오래된 것 제거.
@@ -251,6 +302,18 @@ impl PromptQueue {
         model: Option<String>,
         skip_keyword_gate: bool,
     ) -> QueuedPrompt {
+        self.enqueue_front_ids(text, mode, model, skip_keyword_gate, Vec::new())
+    }
+
+    /// `enqueue_front` + 호스트 화면 지시 id.
+    pub fn enqueue_front_ids(
+        &mut self,
+        text: &str,
+        mode: QueuedPromptMode,
+        model: Option<String>,
+        skip_keyword_gate: bool,
+        client_ids: Vec<String>,
+    ) -> QueuedPrompt {
         self.sequence += 1;
         let item = QueuedPrompt {
             id: format!("p-{}", self.sequence),
@@ -258,6 +321,7 @@ impl PromptQueue {
             mode,
             model,
             skip_keyword_gate,
+            client_ids,
         };
         self.items.insert(0, item.clone());
         if self.items.len() > MAX_PROMPT_QUEUE_SIZE {
@@ -498,6 +562,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn host_prompt_ids_follow_the_queue() {
+        assert!(is_prompt_client_id("a1"));
+        assert!(is_prompt_client_id("A_b-9"));
+        assert!(!is_prompt_client_id("-a"));
+        assert!(!is_prompt_client_id(""));
+        assert!(!is_prompt_client_id("a b"));
+        assert!(!is_prompt_client_id(&"x".repeat(65)));
+        // VS 2022 호스트는 항목마다 `id` 를 싣는다; `clientIds` 배열이 있으면 그것이 우선.
+        let parsed = parse_control_prompts(&json!({ "prompts": [
+            { "text": "one", "mode": "queue", "id": "p1" },
+            { "text": "two", "mode": "queue", "clientIds": ["p2", "bad id", "p3"], "id": "ignored" },
+            { "text": "three", "mode": "queue", "id": "-nope" },
+        ]}));
+        assert_eq!(parsed[0].client_ids, vec!["p1"]);
+        assert_eq!(parsed[1].client_ids, vec!["p2", "p3"]);
+        assert!(parsed[2].client_ids.is_empty());
+        // 묶음으로 드레인돼도 항목들의 id 가 모두 남는다.
+        let mut q = PromptQueue::new();
+        for p in &parsed {
+            q.enqueue_ids(&p.text, p.mode, p.model.clone(), p.skip_keyword_gate, p.client_ids.clone());
+        }
+        let batch = drain_queued_prompt_batch(&mut q).expect("same-mode queue items batch");
+        let ids: Vec<String> = batch.items.iter().flat_map(|i| i.client_ids.clone()).collect();
+        assert_eq!(ids, vec!["p1", "p2", "p3"]);
+    }
+
+    #[test]
     fn abort_redirect_with_blank_text_survives_the_parser() {
         // 순수 중지는 `{"text":" ","mode":"abort-redirect"}` 로 온다 (하네스 · 데스크톱 규격).
         // 파서가 빈 텍스트를 드롭하면 중지 지시가 사라져 엔진이 승인 대기에 잠긴다
@@ -575,6 +666,30 @@ mod tests {
     }
 
     #[test]
+    fn parse_separates_remember_and_remember_for_run() {
+        let v1 = json!({ "responses": [
+            { "kind": "permission", "requestId": "r1", "approved": true, "rememberForRun": true, "remember": false }
+        ]});
+        let r1 = parse_control_responses(&v1);
+        assert_eq!(r1[0].answer.remember_for_run, Some(true));
+        assert_eq!(r1[0].answer.remember, Some(false));
+
+        let v2 = json!({ "responses": [
+            { "kind": "permission", "requestId": "r2", "approved": true, "remember": true }
+        ]});
+        let r2 = parse_control_responses(&v2);
+        assert_eq!(r2[0].answer.remember_for_run, None);
+        assert_eq!(r2[0].answer.remember, Some(true));
+
+        let v3 = json!({ "responses": [
+            { "kind": "permission", "requestId": "r3", "approved": true, "rememberForRun": false, "remember": false }
+        ]});
+        let r3 = parse_control_responses(&v3);
+        assert_eq!(r3[0].answer.remember_for_run, None);
+        assert_eq!(r3[0].answer.remember, Some(false));
+    }
+
+    #[test]
     fn prompt_queue_cap() {
         let mut q = PromptQueue::new();
         for i in 0..(MAX_PROMPT_QUEUE_SIZE + 5) {
@@ -620,6 +735,7 @@ mod tests {
             approved: None,
             answer: Some("x".into()),
             remember_for_run: None,
+            remember: None,
             reason: None,
         };
         assert!(!p.settle("r1", &q));
@@ -630,6 +746,7 @@ mod tests {
             approved: Some(true),
             answer: None,
             remember_for_run: None,
+            remember: None,
             reason: None,
         };
         assert!(p.settle("r1", &perm));

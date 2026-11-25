@@ -66,6 +66,7 @@ export function renderUiHtml(options: UiHtmlOptions): string {
     messagingUri: join(base, "messaging.js"),
     formatterUri: join(base, "formatter.js"),
     mainUri: join(base, "main.js"),
+    agentManagerUri: join(base, "agentManagerModal.js"),
     ...(options.nonce ? { nonce: options.nonce } : {}),
   });
 }

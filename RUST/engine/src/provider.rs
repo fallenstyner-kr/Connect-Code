@@ -20,6 +20,8 @@ pub struct Turn {
     pub output_tokens: u64,
     /// 도구 호출 — `None` 이면 텍스트 답.
     pub tool_calls: Vec<ToolCall>,
+    /// 서버 응답에 실린 실제 모델 id (`--allow-unlisted-model` 검증용).
+    pub served_model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,22 +156,31 @@ impl Provider {
         match self.get(&url).await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
-                let models = if (200..300).contains(&status) {
-                    resp.json::<Value>().await.ok().and_then(|v| extract_models(&v))
+                if (200..300).contains(&status) {
+                    match resp.json::<Value>().await {
+                        Ok(v) => crate::doctor::ProbeResult {
+                            reachable: true,
+                            status: Some(status),
+                            models: extract_models(&v).unwrap_or_default(),
+                            error: None,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        },
+                        Err(e) => crate::doctor::ProbeResult {
+                            reachable: false,
+                            status: Some(status),
+                            models: Vec::new(),
+                            error: Some(format!("HTTP {status} invalid JSON: {e}")),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        },
+                    }
                 } else {
-                    None
-                };
-                let reachable = (200..300).contains(&status);
-                crate::doctor::ProbeResult {
-                    reachable,
-                    status: Some(status),
-                    models: models.unwrap_or_default(),
-                    error: if reachable {
-                        None
-                    } else {
-                        Some(format!("HTTP {status}"))
-                    },
-                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    crate::doctor::ProbeResult {
+                        reachable: false,
+                        status: Some(status),
+                        models: Vec::new(),
+                        error: Some(format!("HTTP {status}")),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    }
                 }
             }
             Err(e) => crate::doctor::ProbeResult {
@@ -382,6 +393,10 @@ impl Provider {
         let mut output_tokens = 0u64;
         // 원본 `attemptReasoning` — 이 시도의 사고. 실패한 시도의 사고는 다음 시도로 넘어가지 않는다.
         let mut reasoning = String::new();
+        let mut saw_done = false;
+        let mut saw_finish_reason = false;
+        let mut malformed_data_lines = 0usize;
+        let mut served_model: Option<String> = None;
         // SSE 를 **바이트 스트림**으로 읽는다 (L-03) — 줄이 오면 즉시 처리하고
         // 텍스트 조각은 렌더러로 바로 넘긴다. 취소는 줄 경계에서 확인한다.
         loop {
@@ -397,14 +412,30 @@ impl Provider {
             }
             let data = line.trim_start_matches("data:").trim();
             if data == "[DONE]" {
+                saw_done = true;
                 break;
             }
             let v: Value = match serde_json::from_str(data) {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(_) => {
+                    malformed_data_lines += 1;
+                    continue;
+                }
             };
+            if served_model.is_none() {
+                if let Some(m) = v["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    served_model = Some(m.to_string());
+                }
+            }
             if let Some(choices) = v["choices"].as_array() {
                 if let Some(c) = choices.first() {
+                    if c["finish_reason"]
+                        .as_str()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                    {
+                        saw_finish_reason = true;
+                    }
                     if let Some(delta) = c["delta"]["content"].as_str() {
                         if !delta.is_empty() {
                             text.push_str(delta);
@@ -482,12 +513,27 @@ impl Provider {
                 output_tokens = t["predicted_n"].as_u64().unwrap_or(output_tokens);
             }
         }
+        if !*cancel.borrow() && !saw_done && !saw_finish_reason {
+            if malformed_data_lines > 0 {
+                anyhow::bail!("provider stream truncated: malformed SSE JSON chunk before stream end");
+            }
+            anyhow::bail!("provider stream truncated: connection closed before [DONE] or finish_reason");
+        }
         // 조각 누적된 args_str 을 최종 JSON 으로 파싱 (L-02).
         for tc in tool_calls.iter_mut() {
             if let Some(obj) = tc.input.as_object() {
                 if let Some(args_str) = obj.get("args_str") {
                     let s = args_str.as_str().unwrap_or("{}");
-                    tc.input = serde_json::from_str(s).unwrap_or(json!({}));
+                    if s.trim().is_empty() {
+                        tc.input = json!({});
+                    } else {
+                        tc.input = serde_json::from_str(s).map_err(|e| {
+                            anyhow::anyhow!(
+                                "provider stream truncated: invalid tool call arguments JSON for '{}': {e}",
+                                tc.name
+                            )
+                        })?;
+                    }
                 }
             }
         }
@@ -509,6 +555,7 @@ impl Provider {
                 input_tokens,
                 output_tokens,
                 tool_calls,
+                served_model,
             },
             tools,
         ))
@@ -571,6 +618,10 @@ impl Provider {
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
+        let mut saw_message_stop = false;
+        let mut saw_stop_reason = false;
+        let mut malformed_data_lines = 0usize;
+        let mut served_model: Option<String> = None;
         loop {
             if *cancel.borrow() == true {
                 break;
@@ -588,7 +639,10 @@ impl Provider {
             }
             let v: Value = match serde_json::from_str(data) {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(_) => {
+                    malformed_data_lines += 1;
+                    continue;
+                }
             };
             match v["type"].as_str() {
                 Some("content_block_delta") => {
@@ -640,20 +694,55 @@ impl Provider {
                     }
                 }
                 Some("message_delta") => {
+                    if v["delta"]["stop_reason"]
+                        .as_str()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                    {
+                        saw_stop_reason = true;
+                    }
                     output_tokens = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
                 }
                 Some("message_start") => {
+                    if served_model.is_none() {
+                        if let Some(m) = v["message"]["model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            served_model = Some(m.to_string());
+                        }
+                    }
                     input_tokens = v["message"]["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                }
+                Some("message_stop") => {
+                    saw_message_stop = true;
+                    break;
                 }
                 _ => {}
             }
+        }
+        if !*cancel.borrow() && !saw_message_stop && !saw_stop_reason {
+            if malformed_data_lines > 0 {
+                anyhow::bail!("provider stream truncated: malformed SSE JSON chunk before stream end");
+            }
+            anyhow::bail!("provider stream truncated: connection closed before message_stop");
         }
         // 조각 누적된 args_str 을 최종 JSON 으로 파싱 (L-10).
         for tc in tool_calls.iter_mut() {
             if let Some(obj) = tc.input.as_object() {
                 if let Some(args_str) = obj.get("args_str") {
                     let s = args_str.as_str().unwrap_or("{}");
-                    tc.input = serde_json::from_str(s).unwrap_or(json!({}));
+                    if s.trim().is_empty() {
+                        tc.input = json!({});
+                    } else {
+                        tc.input = serde_json::from_str(s).map_err(|e| {
+                            anyhow::anyhow!(
+                                "provider stream truncated: invalid tool call arguments JSON for '{}': {e}",
+                                tc.name
+                            )
+                        })?;
+                    }
                 }
             }
         }
@@ -663,6 +752,7 @@ impl Provider {
                 input_tokens,
                 output_tokens,
                 tool_calls,
+                served_model,
             },
             tools,
         ))
@@ -741,6 +831,7 @@ impl Provider {
                             .collect()
                     })
                     .unwrap_or_default(),
+                served_model: None,
             });
         }
         // 기본 대본: 도구 결과를 이미 받았다면 텍스트로 끝내고,
@@ -776,6 +867,7 @@ impl Provider {
                 input_tokens: 1,
                 output_tokens: 1,
                 tool_calls: vec![],
+                served_model: None,
             })
         } else if self.settings.stub_mode == "ask" {
             // 질문 시나리오 — ask_user_question 을 호출한다.
@@ -792,6 +884,7 @@ impl Provider {
                         "defaultAnswer": "임시 폴더",
                     }),
                 }],
+                served_model: None,
             })
         } else {
             // 승인 카드를 만들 도구 — bash (읽기 전용이 아님).
@@ -804,6 +897,7 @@ impl Provider {
                     name: "bash".into(),
                     input: json!({ "command": "echo hello" }),
                 }],
+                served_model: None,
             })
         }
     }
@@ -1601,5 +1695,101 @@ mod tests {
         assert!(off[0]["content"].is_string());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_http_once(raw_response: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(raw_response.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://127.0.0.1:{}/v1", addr.port())
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_http_200_invalid_json() {
+        let base_url = spawn_http_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{not-valid-json!",
+        )
+        .await;
+        let mut s = stub_settings();
+        s.base_url = base_url;
+        let p = Provider::connect(&s);
+        let r = p.probe().await;
+        assert!(!r.reachable);
+        assert!(r.error.unwrap_or_default().contains("invalid JSON"));
+    }
+
+    #[tokio::test]
+    async fn openai_chat_errors_on_truncated_sse_text() {
+        let body = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let base_url = spawn_http_once(Box::leak(resp.into_boxed_str())).await;
+        let mut s = stub_settings();
+        s.base_url = base_url;
+        let p = Provider::connect(&s);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let err = p
+            .chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None)
+            .await
+            .err()
+            .expect("truncated sse must fail");
+        assert!(err.to_string().contains("truncated"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn openai_chat_errors_on_truncated_sse_tool_args() {
+        let body = concat!(
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}\n\n",
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let base_url = spawn_http_once(Box::leak(resp.into_boxed_str())).await;
+        let mut s = stub_settings();
+        s.base_url = base_url;
+        let p = Provider::connect(&s);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let err = p
+            .chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None)
+            .await
+            .err()
+            .expect("malformed tool args must fail");
+        assert!(err.to_string().contains("truncated"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn openai_chat_captures_served_model_and_accepts_finish_reason_without_done() {
+        let body = concat!(
+            "data: {\"id\":\"1\",\"model\":\"other-model-99\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"id\":\"1\",\"model\":\"other-model-99\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let base_url = spawn_http_once(Box::leak(resp.into_boxed_str())).await;
+        let mut s = stub_settings();
+        s.base_url = base_url;
+        let p = Provider::connect(&s);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let turn = p
+            .chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None)
+            .await
+            .unwrap();
+        assert_eq!(turn.text, "ok");
+        assert_eq!(turn.served_model.as_deref(), Some("other-model-99"));
     }
 }

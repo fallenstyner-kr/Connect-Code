@@ -47,7 +47,9 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
-const RUNTIME_DIR = path.join(ROOT, "vs2022", "ConnectCode.Vs2022", "Runtime");
+// vs2022/ 는 원본 저장소에서는 ROOT 아래, 이 Rust 워크스페이스에서는 ROOT 의 형제(wrapper/vs2022)다.
+const VS2022_DIR = existsSync(path.join(ROOT, "vs2022")) ? path.join(ROOT, "vs2022") : path.resolve(ROOT, "..", "vs2022");
+const RUNTIME_DIR = path.join(VS2022_DIR, "ConnectCode.Vs2022", "Runtime");
 
 /** 담을 Node 버전. LTS 만 쓴다. 올릴 때 여기만 고친다. */
 const NODE_VERSION = "v24.21.0";

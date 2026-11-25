@@ -13,6 +13,14 @@ pub fn make_stream_start() -> Value {
     json!({ "type": "streamStart" })
 }
 
+/// `streamStart` + 이번 차례가 처리하는 화면 지시 id (원본 `webviewRenderer` — `turnPromptIds` 가 있을 때만 싣는다).
+pub fn make_stream_start_with_ids(prompt_ids: Option<&[String]>) -> Value {
+    match prompt_ids {
+        Some(ids) => json!({ "type": "streamStart", "promptIds": ids }),
+        None => make_stream_start(),
+    }
+}
+
 pub fn make_stream_chunk(value: &str) -> Value {
     json!({ "type": "streamChunk", "value": value })
 }
@@ -368,6 +376,16 @@ pub fn make_stream_replace(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_start_carries_prompt_ids_only_when_given() {
+        assert_eq!(make_stream_start_with_ids(None), json!({ "type": "streamStart" }));
+        assert_eq!(make_stream_start_with_ids(Some(&[])), json!({ "type": "streamStart", "promptIds": [] }));
+        assert_eq!(
+            make_stream_start_with_ids(Some(&["a1".to_string(), "b-2".to_string()])),
+            json!({ "type": "streamStart", "promptIds": ["a1", "b-2"] })
+        );
+    }
 
     #[test]
     fn stream_start_shape() {

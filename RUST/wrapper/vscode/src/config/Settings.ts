@@ -46,6 +46,7 @@ import { migrateLegacyMcpDefaults } from "../engine/mcp/McpLegacyMigration.js";
 import { DEFAULT_COMFYUI_ENDPOINT } from "../engine/mcp/ComfyUiEndpoint.js";
 import { coerceIntegerRead } from "./settingsRegistry.js";
 import { withInstallationDefaults } from "./InstallationDefaults.js";
+import { withBundledSkillsPath } from "../skills/BundledSkills.js";
 
 export interface SettingsSource {
   get<T>(key: string): T | undefined;
@@ -546,7 +547,7 @@ export class Settings {
         },
       },
       skills: {
-        paths: normalizeStringArray(source.get<unknown>("skills.paths")),
+        paths: withBundledSkillsPath(normalizeStringArray(source.get<unknown>("skills.paths"))),
         ponytail: {
           mode: enumValue(source.get<unknown>("skills.ponytail.mode"), ["off", "lite", "full", "ultra"], "off"),
           showBand: source.get<boolean>("skills.ponytail.showBand") ?? true,

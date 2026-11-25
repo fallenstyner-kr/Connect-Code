@@ -45,7 +45,9 @@ import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const packageJsonPath = path.join(repoRoot, "package.json");
-const outputPath = path.join(repoRoot, "vs2022", "ConnectCode.Vs2022", "Options", "ToolSettings.generated.cs");
+// vs2022/ 는 원본 저장소에서는 repoRoot 아래, 이 Rust 워크스페이스에서는 repoRoot 의 형제(wrapper/vs2022)다.
+const vs2022Dir = fs.existsSync(path.join(repoRoot, "vs2022")) ? path.join(repoRoot, "vs2022") : path.resolve(repoRoot, "..", "vs2022");
+const outputPath = path.join(vs2022Dir, "ConnectCode.Vs2022", "Options", "ToolSettings.generated.cs");
 
 const KEY_PREFIX = "connectCode.";
 

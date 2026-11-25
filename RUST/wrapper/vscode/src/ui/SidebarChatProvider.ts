@@ -73,6 +73,29 @@ import { MAX_UNANSWERED_CARDS, approvalStalledMessage } from "../cli/CliPermissi
 import { currentUiLanguage } from "./quickpicks/locale.js";
 import { resolveThinkModeViewState } from "./ThinkModeViewState.js";
 import { safeDiagnosticWrite } from "../engine/runtime/StreamWriteDeadline.js";
+import {
+  detectVramConflicts,
+  discoverAvailableSkills,
+  hasActiveSubAgents,
+  importSkillMarkdown,
+  loadAgentsConfig,
+  loadExistingAgentsConfig,
+  normalizeAgentsConfig,
+  saveAgentsConfig,
+  saveAgentSecret,
+  setAgentUiLanguage,
+  validateAgentsConfig,
+  workspaceAgentsConfigPath,
+  type AgentServerConfig,
+  type AgentsConfig,
+} from "../engine/agents/AgentManagerConfig.js";
+import {
+  createCallSubAgentTool,
+  HostExecutionScheduler,
+  runStageSubAgents,
+  testServerConnection,
+  type SubAgentResult,
+} from "../engine/agents/AgentOrchestrator.js";
 
 function completionVerificationRecoveryPrompt(command: string | undefined, output: string): string {
   return [
@@ -127,7 +150,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
    */
   private inFlightTurn?: { input: string; images: ImageAttachment[]; session: SessionRecord; store: FileSessionStore; settled: boolean; baseMessages: ReadonlySet<unknown>; shutdownSave?: Promise<void> };
   private readonly activeToolUses = new Map<string, ToolUseView>();
-  private readonly permissionWaiters = new Map<string, (value: { approved: boolean; reason: string; noResponse?: boolean }) => void>();
+  private readonly permissionWaiters = new Map<string, (value: { approved: boolean; reason: string; source?: "user" | "auto-policy"; rememberForRun?: boolean; noResponse?: boolean }) => void>();
   private readonly permissionRequests = new Map<string, PermissionPromptRequest>();
   private readonly questionWaiters = new Map<string, (value: UserQuestionResult) => void>();
   private readonly regenerationRequests = new Map<string, { input: string; model?: string }>();
@@ -1457,6 +1480,17 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     const trustStore = new TrustStore();
     const planStore = new PlanStore(statePaths.plans);
     const chunks: string[] = [];
+    // Multi-Agent Management Mode: activate ONLY when agents_config.json is enabled with active sub-agents.
+    const amConfig = loadExistingAgentsConfig(workspaceRoot, runSettings);
+    setAgentUiLanguage(hostLanguage(this.settings?.language));
+    const amActive = hasActiveSubAgents(amConfig) ? amConfig : undefined;
+    const amScheduler = amActive ? new HostExecutionScheduler(amActive) : undefined;
+    const emitAgentStatus = (update: { agentId: string; name: string; stage: string; status: string; latencyMs?: number; message: string }) => {
+      this.post({ type: "agentStatus", event: update as Record<string, unknown> });
+    };
+    const amAutoTool = amActive && amScheduler
+      ? createCallSubAgentTool(amActive, workspaceRoot, this.secrets, amScheduler, emitAgentStatus)
+      : undefined;
     // Build the runtime environment before starting the run controller so that any
     // initialization failure (provider error, missing secrets, etc.) throws before
     // streamStart is posted — keeping the stream lifecycle consistent.
@@ -1474,6 +1508,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
       // Plan 168 §5.1 · §15: `workspaceFolders` 가 비면 루트는 `process.cwd()` 폴백이다 — 저장소에는 그 폴백을 쓰지 않는다.
       workspaceExplicit: this.hasWorkspaceFolder(),
       contextStoreHost: this.contextStoreHostInfo(),
+      ...(amAutoTool ? { extraTools: [amAutoTool] } : {}),
     });
     this.currentRuntime = environment.runtime;
     // Undo: open a checkpoint for this run and capture file mutations through the tool executor.
@@ -1501,7 +1536,61 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
       const resume = this.resumeOnNextRun;
       this.resumeOnNextRun = false;
       this.lastRunSessionId = session.id;
-      const summary = await environment.runtime.run({ prompt: input, promptImages: images.length > 0 ? images : undefined, sessionId: session.id, abortSignal, model, continuation, ...(resume ? { resume: true } : {}) }, (event) => {
+      let effectiveInput = input;
+      let amParallelPromise: Promise<SubAgentResult[]> | undefined;
+      if (amActive && amScheduler) {
+        emitAgentStatus({
+          agentId: amActive.main_agent.id,
+          name: amActive.main_agent.name,
+          stage: "ORCHESTRATE",
+          status: "running",
+          message: "오케스트레이터 실행 시작",
+        });
+        const preResults = await runStageSubAgents(
+          "PRE_PROCESS",
+          amActive,
+          input,
+          "",
+          undefined,
+          workspaceRoot,
+          this.secrets,
+          amScheduler,
+          emitAgentStatus,
+          abortSignal,
+        );
+        if (preResults.length > 0) {
+          const blocks: string[] = [];
+          for (const r of preResults) {
+            if (r.ok && r.output.trim()) {
+              blocks.push(`### [PRE_PROCESS] ${r.name} (${r.agent_id})\n${r.output.trim()}`);
+            } else if (!r.ok) {
+              blocks.push(
+                r.fallback_used
+                  ? `### [PRE_PROCESS Fallback] ${r.name} (${r.agent_id}): 실패(${r.error ?? "error"}) — 메인 에이전트가 직접 처리하세요.`
+                  : `### [PRE_PROCESS Error] ${r.name} (${r.agent_id}): ${r.error ?? "error"}`,
+              );
+            }
+          }
+          if (blocks.length > 0) {
+            effectiveInput = `${input}\n\n[Sub-Agent Pre-Process Results]\n${blocks.join("\n\n")}`;
+          }
+        }
+        if (amActive.sub_agents.some((s) => s.execution_mode === "ALWAYS_ON" && s.execution_stage === "PARALLEL")) {
+          amParallelPromise = runStageSubAgents(
+            "PARALLEL",
+            amActive,
+            input,
+            "",
+            undefined,
+            workspaceRoot,
+            this.secrets,
+            amScheduler,
+            emitAgentStatus,
+            abortSignal,
+          ).catch(() => []);
+        }
+      }
+      const summary = await environment.runtime.run({ prompt: effectiveInput, promptImages: images.length > 0 ? images : undefined, sessionId: session.id, abortSignal, model, continuation, ...(resume ? { resume: true } : {}) }, (event) => {
         this.controller.currentRunId = event.runId;
         handle.event(event);
         if (event.type === "text-delta") chunks.push(event.text);
@@ -1511,7 +1600,49 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
         void execLog?.recordEvent(event, session.id).catch(() => undefined);
         this.forwardRuntimeEvent(event);
       });
-      this.post({ type: "finalAnswer", value: summary.text });
+      let finalAnswerText = summary.text;
+      if (amActive && amScheduler) {
+        const extraSections: string[] = [];
+        if (amParallelPromise) {
+          const parResults = await amParallelPromise;
+          for (const r of parResults) {
+            if (r.ok && r.output.trim()) {
+              extraSections.push(`### [병렬 서브 에이전트: ${r.name}]\n${r.output.trim()}`);
+            }
+          }
+        }
+        const postResults = await runStageSubAgents(
+          "POST_PROCESS",
+          amActive,
+          input,
+          "",
+          finalAnswerText,
+          workspaceRoot,
+          this.secrets,
+          amScheduler,
+          emitAgentStatus,
+          abortSignal,
+        );
+        for (const r of postResults) {
+          if (r.ok && r.output.trim()) {
+            extraSections.push(`### [후처리 검증: ${r.name}]\n${r.output.trim()}`);
+          }
+        }
+        if (extraSections.length > 0) {
+          const suffix = `\n\n---\n${extraSections.join("\n\n")}`;
+          chunks.push(suffix);
+          finalAnswerText += suffix;
+          this.post({ type: "streamChunk", value: suffix });
+        }
+        emitAgentStatus({
+          agentId: amActive.main_agent.id,
+          name: amActive.main_agent.name,
+          stage: "ORCHESTRATE",
+          status: "done",
+          message: "오케스트레이션 완료",
+        });
+      }
+      this.post({ type: "finalAnswer", value: finalAnswerText });
       // Plan 122 §5.7 (shadow): fold this run into the drive ledger (breakdown emitted at drive end).
       if (this.activeDriveLedger) {
         recordDriveRun(this.activeDriveLedger, summary);
@@ -1761,6 +1892,78 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     if (msg.type === "importSettings") return this.importSettingsCommand();
     if (msg.type === "selectSecondBrainFolder") return this.selectSecondBrainFolder();
     if (msg.type === "manageSkills") return this.manageSkillsCommand();
+    if (typeof msg.type === "string" && msg.type.startsWith("agentManager:")) {
+      setAgentUiLanguage(hostLanguage(this.settings?.language));
+    }
+    if (msg.type === "agentManager:get") {
+      const ws = this.workspaceRoot();
+      const cfg = loadAgentsConfig(ws, this.settings);
+      const skills = discoverAvailableSkills(ws, this.settings.skills?.paths ?? []).map(({ body: _body, ...meta }) => meta);
+      const vramConflicts = detectVramConflicts(cfg);
+      this.post({
+        type: "agentManager:state",
+        ok: true,
+        config: cfg,
+        availableSkills: skills,
+        vramConflicts,
+        configPath: workspaceAgentsConfigPath(ws),
+      });
+      return;
+    }
+    if (msg.type === "agentManager:save") {
+      const ws = this.workspaceRoot();
+      try {
+        const normalized = normalizeAgentsConfig((msg.config ?? {}) as Partial<AgentsConfig>, this.settings);
+        const errs = validateAgentsConfig(normalized);
+        if (errs.length > 0) {
+          this.post({ type: "agentManager:saved", ok: false, errors: errs, message: errs.join(" | ") });
+          return;
+        }
+        const savedPath = saveAgentsConfig(ws, normalized);
+        this.post({
+          type: "agentManager:saved",
+          ok: true,
+          config: normalized,
+          vramConflicts: detectVramConflicts(normalized),
+          configPath: savedPath,
+        });
+      } catch (err) {
+        this.post({ type: "agentManager:saved", ok: false, message: errorMessage(err) });
+      }
+      return;
+    }
+    if (msg.type === "agentManager:saveSecret") {
+      try {
+        const apiKeyRef = await saveAgentSecret(msg.agentId, msg.apiKey, this.secrets);
+        this.post({ type: "agentManager:secretSaved", ok: true, agentId: msg.agentId, apiKeyRef });
+      } catch (err) {
+        this.post({ type: "agentManager:secretSaved", ok: false, agentId: msg.agentId, message: errorMessage(err) });
+      }
+      return;
+    }
+    if (msg.type === "agentManager:testConnection") {
+      try {
+        const res = await testServerConnection((msg.server ?? {}) as AgentServerConfig, this.secrets);
+        this.post({ type: "agentManager:testResult", agentId: msg.agentId, ok: res.ok, result: res });
+      } catch (err) {
+        this.post({
+          type: "agentManager:testResult",
+          agentId: msg.agentId,
+          ok: false,
+          result: { ok: false, status: "unreachable", latencyMs: 0, models: [], message: errorMessage(err) },
+        });
+      }
+      return;
+    }
+    if (msg.type === "agentManager:importSkill") {
+      try {
+        const skill = importSkillMarkdown(this.workspaceRoot(), msg.fileName, msg.content);
+        this.post({ type: "agentManager:skillImported", ok: true, skill });
+      } catch (err) {
+        this.post({ type: "agentManager:skillImported", ok: false, message: errorMessage(err) });
+      }
+      return;
+    }
   }
 
   async selectSecondBrainFolder(): Promise<void> {
@@ -2077,7 +2280,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     this.requestUserStop("approval cards unanswered");
   }
 
-  private async awaitPermission(request: PermissionPromptRequest): Promise<{ approved: boolean; reason: string; noResponse?: boolean }> {
+  private async awaitPermission(request: PermissionPromptRequest): Promise<{ approved: boolean; reason: string; source?: "user" | "auto-policy"; rememberForRun?: boolean; noResponse?: boolean }> {
     return new Promise((resolve) => {
       this.permissionRequests.set(request.requestId, request);
       this.permissionWaiters.set(request.requestId, resolve);
@@ -2097,15 +2300,22 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
   }
 
   /** 사람이 사이드바 카드 · QuickPick 에서 고른 답 — Plan 171 §4.6 의 `source:"user"`(시간 초과 갈래는 출처 없음 = auto-policy). */
-  private async resolvePermissionDecision(requestId: string, decision: "allowOnce" | "allowAlways" | "deny", note = ""): Promise<{ approved: boolean; reason: string; source: "user" }> {
+  private async resolvePermissionDecision(requestId: string, decision: "allowOnce" | "allowForRun" | "allowAlways" | "deny", note = ""): Promise<{ approved: boolean; reason: string; source: "user"; rememberForRun?: boolean }> {
     return { ...(await this.decidePermission(requestId, decision, note)), source: "user" };
   }
 
-  private async decidePermission(requestId: string, decision: "allowOnce" | "allowAlways" | "deny", note = ""): Promise<{ approved: boolean; reason: string }> {
+  private async decidePermission(requestId: string, decision: "allowOnce" | "allowForRun" | "allowAlways" | "deny", note = ""): Promise<{ approved: boolean; reason: string; rememberForRun?: boolean }> {
     const request = this.permissionRequests.get(requestId);
     this.permissionRequests.delete(requestId);
     const cleanNote = note.trim();
     if (decision === "deny") return { approved: false, reason: `Permission denied from webview.${cleanNote ? ` Note: ${cleanNote}` : ""}` };
+    if (decision === "allowForRun") {
+      return {
+        approved: true,
+        rememberForRun: true,
+        reason: `Permission approved for this run.${cleanNote ? ` Note: ${cleanNote}` : ""}`,
+      };
+    }
     if (decision === "allowAlways") {
       const scope = request ? permissionScopeFrom(request) : undefined;
       if (scope && this.activeTrustStore && this.activeWorkspaceRoot && !request?.decision.critical) {
@@ -2420,6 +2630,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
       messagingUri: String(webview.asWebviewUri(vscode.Uri.joinPath(this.webviewRoot(), "messaging.js"))),
       formatterUri: String(webview.asWebviewUri(vscode.Uri.joinPath(this.webviewRoot(), "formatter.js"))),
       mainUri: String(webview.asWebviewUri(vscode.Uri.joinPath(this.webviewRoot(), "main.js"))),
+      agentManagerUri: String(webview.asWebviewUri(vscode.Uri.joinPath(this.webviewRoot(), "agentManagerModal.js"))),
     });
   }
 

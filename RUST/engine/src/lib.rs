@@ -4,12 +4,14 @@
 //! 프로바이더 · 도구 · 권한 · 세션 · 조종 파일 · 웹뷰 프로토콜.
 
 pub mod agent;
+pub mod agent_manager;
 pub mod agents;
 pub mod args;
 pub mod ast_grep;
 pub mod background;
 pub mod brain;
 pub mod brain_vec;
+pub mod bundled_skills;
 pub mod claude_compat;
 pub mod compact;
 pub mod compact_quality;

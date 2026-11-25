@@ -22,6 +22,8 @@ pub struct CliArgs {
     pub cwd: Option<PathBuf>,
     pub config: Option<PathBuf>,
     pub client_instance: Option<String>,
+    /// `--prompt-id a[,b…]` — 호스트 화면이 첫 지시에 붙인 id (원본 R183-07). 웹뷰 `streamStart.promptIds` 로 돌려준다.
+    pub prompt_ids: Vec<String>,
     pub context_store_disabled: bool,
     pub memory_log_disabled: bool,
     pub engine: Option<String>,
@@ -39,6 +41,8 @@ pub struct CliArgs {
     pub session_id: Option<String>,
     pub session_title: Option<String>,
     pub attach_input: Option<String>,
+    pub agent_manager_action: Option<String>,
+    pub agent_manager_payload: Option<String>,
     // 원본 CliArgs.ts 가 받는 플래그 — 파싱 실패(모르는 플래그·잘못된 값)는 exit 2.
     pub profile: Option<String>,
     pub server: Option<String>,
@@ -48,6 +52,7 @@ pub struct CliArgs {
     pub interrupt_mode: Option<String>,
     pub tool_os: Option<String>,
     pub strict: bool,
+    pub allow_unlisted_model: bool,
     pub help: bool,
     pub version: bool,
     pub help_target: Option<String>,
@@ -168,16 +173,17 @@ fn session_path_value(raw: &str) -> Result<String, CliArgumentError> {
 
 /// 원본 `printHelp` 텍스트 — 기준선 커밋의 것 그대로.
 pub fn print_help() -> String {
-    let auto_note = "\n                                    (default: auto = 승인 없이 전부 실행 · runs everything without asking, including\n                                    deletes and writes outside the folder. run asks before critical actions.\n                                    plan/edit/multi-edit ask in a terminal, but with no terminal they proceed\n                                    without asking — use --permission-mode readOnly when nothing may change)";
+    let auto_note = "\n                                    (default: auto = 일반 작업은 승인 없이 실행하고 삭제 명령·작업공간 밖 쓰기는 확인 ·\n                                    runs workspace edits/commands without asking, while delete commands and writes\n                                    outside the folder still ask unless --yes or dangerFullAccess is set.\n                                    run asks before critical actions. plan/edit/multi-edit ask in interactive mode.\n                                    Use --permission-mode readOnly when nothing may change)";
     format!(
-        "connect-code-cli\n\nCommands:\n  help [command]             (usage of one command: run | doctor | models | sessions;\n                              \"<command> --help\" does the same)\n  run <prompt>\n  run -                      (read the prompt from standard input — for prompts longer than the\n                              command line allows; see \"run --help\")\n  run --prompt-file <absolute path>   (read the prompt from a file; same limits as \"run -\")\n  models\n  doctor [--strict]          (--strict: exit 1 when the diagnosis is not \"ok\", e.g. the server\n                              is unreachable; without it doctor prints the report and exits 0)\n  sessions list              (id, updated, file, workspace — tab separated;\n                              add --session <path> to list the chats stored beside that file;\n                              add --cwd <path> to keep only the chats of that workspace)\n  sessions export --session <path> --format markdown|json\n  --version | -v | -V | version   (print the version)\n\nHost integration (used by the editor extensions, not needed by hand):\n  ui-html --asset-base <url> (chat webview page; assets are served by the host)\n  ui-i18n                    (i18n:update payload for the chat webview)\n  ui-init                    (init + modelsList + modeState payloads for the chat webview)\n  ui-sessions                (sessionList payload for the chat webview)\n  ui-session new|load <id>   (switch chats; emits clearChat + restoreMessages + sessionRestored)\n  ui-session restore         (redraw the ACTIVE chat without switching — what a host calls on\n                              startup so a restored window is not blank while the model still\n                              has the context)\n\nGlobal options:\n  --profile <id-or-label>\n  --engine <openai-compat|anthropic>\n  --base-url <url>\n  --server <url>            (alias of --base-url)\n  --model <id>\n  --permission-mode <readOnly|workspaceWrite|dangerFullAccess>\n                                 (readOnly blocks writes, shell and network in every mode. workspaceWrite\n                                 keeps file tools inside the folder, not shell commands — in AUTO those\n                                 run anywhere)\n  --output-format <tty|json|webview>   (webview is for editor hosts; json|webview also\n                                 enable the control file below)\n  --mode <plan|edit|multi-edit|run|auto>{auto_note}\n  --cwd <path>\n  --timeout <seconds>        (one model request, including its retries)\n  --context-tokens <n>       (declared model context window; also CONNECT_CODE_CONTEXT_TOKENS)\n  --max-iterations <n>       (total for this run, including auto-continue)\n  --phase-max-iterations <n>  (per-phase cap for /plan-execute and /autopilot; default 40)\n  --auto-continue-until-complete <true|false>\n  --max-auto-continues <n>\n  --think <off|auto|low|medium|xhigh>  (thinking level, weakest to strongest; also\n                                 CONNECT_CODE_THINK_MODE; default auto)\n  --temperature <0-2>\n  --top-p <0-1>\n  --top-k <n>\n  --session <path>\n  --answer <value>\n  --memory-log <path>\n  --memory-log-disabled\n  --context-store-disabled       (do not use the context store for this run; parallel\n                                 workers pass it)\n  --client-instance <kind:id>    (resume-snapshot delivery identity, e.g. vs2022:<hash>;\n                                 default cli:<store id>)\n  --memory-rollup-after <days>\n  --tool-os <windows|mac|linux>  (tool execution environment; default windows → PowerShell)\n  --interrupt-mode <queue|inject|abort-redirect>\n  --config <path>                (settings file: VS Code settings.json, dotted keys, or\n                                 nested JSON, also {{\"connectCode\":{{…}}}}. Flags > this file >\n                                 env > defaults, except the profile env vars\n                                 CONNECT_CODE_ENGINE/BASE_URL/MODEL/PROFILE, which override\n                                 the file's profile. Unread top-level keys are reported\n                                 on stderr)\n  --queue-control-file <path>    (queue/steer/stop a running turn by writing to this file;\n                                 read ONLY with --output-format json|webview)\n  --interactive-control          (with --output-format json: answer permission/question\n                                 requests by writing {{\"responses\":[…]}} to the control file;\n                                 the entry format is in \"run --help\")\n  --interactive-control-timeout <ms>  (default 300000; falls back to the usual\n                                 non-interactive behavior when no answer arrives)\n  --yes                          (approve non-critical permission requests automatically; critical\n                                 ones are refused with no terminal to ask. AUTO, the default, asks\n                                 nothing at all, so destructive commands run — use --mode run to\n                                 keep critical confirmations)\n  --allow-unlisted-model         (do not fail when the server answers as a different model\n                                 than --model asked for; without it such a run still prints\n                                 its answer but exits 2, so scripts notice the substitution)\n"
+        "connect-code-cli\n\nCommands:\n  help [command]             (usage of one command: run | doctor | models | sessions;\n                              \"<command> --help\" does the same)\n  run <prompt>\n  run -                      (read the prompt from standard input — for prompts longer than the\n                              command line allows; see \"run --help\")\n  run --prompt-file <absolute path>   (read the prompt from a file; same limits as \"run -\")\n  models\n  doctor [--strict]          (--strict: exit 1 when the diagnosis is not \"ok\", e.g. the server\n                              is unreachable; without it doctor prints the report and exits 0)\n  sessions list              (id, updated, file, workspace — tab separated;\n                              add --session <path> to list the chats stored beside that file;\n                              add --cwd <path> to keep only the chats of that workspace)\n  sessions export --session <path> --format markdown|json\n  --version | -v | -V | version   (print the version)
+  agents [list|test <id>|validate]   (multi-agent management mode: show, probe or validate agents_config.json)\n\nHost integration (used by the editor extensions, not needed by hand):\n  ui-html --asset-base <url> (chat webview page; assets are served by the host)\n  ui-i18n                    (i18n:update payload for the chat webview)\n  ui-init                    (init + modelsList + modeState payloads for the chat webview)\n  ui-sessions                (sessionList payload for the chat webview)\n  ui-session new|load <id>   (switch chats; emits clearChat + restoreMessages + sessionRestored)\n  ui-session restore         (redraw the ACTIVE chat without switching — what a host calls on\n                              startup so a restored window is not blank while the model still\n                              has the context)\n\nGlobal options:\n  --profile <id-or-label>\n  --engine <openai-compat|anthropic>\n  --base-url <url>\n  --server <url>            (alias of --base-url)\n  --model <id>\n  --permission-mode <readOnly|workspaceWrite|dangerFullAccess>\n                                 (readOnly blocks writes, shell and network in every mode. workspaceWrite\n                                 keeps file tools inside the folder, not shell commands — in AUTO those\n                                 run anywhere)\n  --output-format <tty|json|webview>   (webview is for editor hosts; json|webview also\n                                 enable the control file below)\n  --mode <plan|edit|multi-edit|run|auto>{auto_note}\n  --cwd <path>\n  --timeout <seconds>        (one model request, including its retries)\n  --context-tokens <n>       (declared model context window; also CONNECT_CODE_CONTEXT_TOKENS)\n  --max-iterations <n>       (total for this run, including auto-continue)\n  --phase-max-iterations <n>  (per-phase cap for /plan-execute and /autopilot; default 40)\n  --auto-continue-until-complete <true|false>\n  --max-auto-continues <n>\n  --think <off|auto|low|medium|xhigh>  (thinking level, weakest to strongest; also\n                                 CONNECT_CODE_THINK_MODE; default auto)\n  --temperature <0-2>\n  --top-p <0-1>\n  --top-k <n>\n  --session <path>\n  --answer <value>\n  --memory-log <path>\n  --memory-log-disabled\n  --context-store-disabled       (do not use the context store for this run; parallel\n                                 workers pass it)\n  --client-instance <kind:id>    (resume-snapshot delivery identity, e.g. vs2022:<hash>;\n                                 default cli:<store id>)\n  --prompt-id <id[,id…]>         (host-assigned ids of the first instruction; echoed back as\n                                 streamStart.promptIds with --output-format webview)\n  --memory-rollup-after <days>\n  --tool-os <windows|mac|linux>  (tool execution environment; default windows → PowerShell)\n  --interrupt-mode <queue|inject|abort-redirect>\n  --config <path>                (settings file: VS Code settings.json, dotted keys, or\n                                 nested JSON, also {{\"connectCode\":{{…}}}}. Flags > this file >\n                                 env > defaults, except the profile env vars\n                                 CONNECT_CODE_ENGINE/BASE_URL/MODEL/PROFILE, which override\n                                 the file's profile. Unread top-level keys are reported\n                                 on stderr)\n  --queue-control-file <path>    (queue/steer/stop a running turn by writing to this file;\n                                 read ONLY with --output-format json|webview)\n  --interactive-control          (with --output-format json: answer permission/question\n                                 requests by writing {{\"responses\":[…]}} to the control file;\n                                 the entry format is in \"run --help\")\n  --interactive-control-timeout <ms>  (default 300000, min 1000; falls back to the usual\n                                 non-interactive behavior when no answer arrives)\n  --yes                          (approve permission requests automatically, including delete\n                                 and outside-workspace confirmations; use --mode run or edit\n                                 without --yes to keep confirmations)\n  --allow-unlisted-model         (do not fail when the server answers as a different model\n                                 than --model asked for; without it such a run still prints\n                                 its answer but exits 2, so scripts notice the substitution)\n"
     )
 }
 
 /// 원본 `subcommandHelp` — run/doctor/models/sessions 네 개.
 pub fn subcommand_help(command: &str) -> Option<&'static str> {
     match command {
-        "run" => Some("Usage: connect-code-cli run <prompt> [options]\n       connect-code-cli run - [options]                         (read the prompt from standard input)\n       connect-code-cli run --prompt-file <absolute path> [options]\n\nSends one prompt (or a slash command such as \"/status\") to the configured model, prints the answer, and exits.\n\nWhere the prompt can come from (use exactly one):\n  <prompt>                   an argument. The operating system limits it (about 32,000 characters on Windows).\n  -                          standard input, until it ends: type prompt.txt | connect-code-cli run -\n                             UTF-8 (a BOM is removed) or UTF-16 with a BOM; at most 64 MB; not a terminal.\n  --prompt-file <path>       a regular file (not a link) given as an ABSOLUTE path; same encoding and size rules.\nEmpty input is refused (exit 2) before anything is sent.\n\nExit codes: 0 done · 1 the run or the slash command failed · 2 bad argument or the server answered as another model ·\n            130 interrupted (Ctrl+C).\n\nOutput: --output-format webview (default; messages for editor hosts) | tty (answer on stdout, progress on stderr) | json (one JSON event per line, always\nending with a \"summary\" line).\n\nAnswering permission and question cards without a terminal (--output-format json|webview, with --interactive-control):\n  Write a JSON file to the path given by --queue-control-file. It is read once and then removed. A host that writes\n  many messages should put one file per message in \"<that path without .json>.inbox/\".\n    { \"prompts\":   [ \"text\", { \"text\": \"…\", \"mode\": \"queue|inject|abort-redirect\", \"model\": \"id\" } ],\n      \"responses\": [\n        { \"kind\": \"permission\", \"requestId\": \"<requestId of the permission-request event>\",\n          \"approved\": true, \"reason\": \"optional\", \"rememberForRun\": true },\n        { \"kind\": \"question\", \"questionId\": \"<questionId of the user-question event>\", \"answer\": \"text\" }\n      ] }\n  \"approved\" must be a real boolean (a string is ignored); \"rememberForRun\" counts only when it is exactly true;\n  \"answer\" must not be empty. Entries that do not match this shape are ignored; an id that is unknown or already\n  answered is reported on stderr as \"[control] response for unknown or already-settled id …\".\n  \"prompts\" alone also works without --interactive-control. Without an answer within\n  --interactive-control-timeout (default 300000 ms) the usual non-interactive behavior applies.\n\nGlobal options (--config, --base-url/--server, --model, --cwd, --mode, …) are listed by `connect-code-cli help`.\n"),
+        "run" => Some("Usage: connect-code-cli run <prompt> [options]\n       connect-code-cli run - [options]                         (read the prompt from standard input)\n       connect-code-cli run --prompt-file <absolute path> [options]\n\nSends one prompt (or a slash command such as \"/status\") to the configured model, prints the answer, and exits.\n\nWhere the prompt can come from (use exactly one):\n  <prompt>                   an argument. The operating system limits it (about 32,000 characters on Windows).\n  -                          standard input, until it ends: type prompt.txt | connect-code-cli run -\n                             UTF-8 (a BOM is removed) or UTF-16 with a BOM; at most 64 MB; not a terminal.\n  --prompt-file <path>       a regular file (not a link) given as an ABSOLUTE path; same encoding and size rules.\nEmpty input is refused (exit 2) before anything is sent.\n\nExit codes: 0 done · 1 the run or the slash command failed · 2 bad argument or the server answered as another model ·\n            130 interrupted (Ctrl+C).\n\nOutput: --output-format json (default; one JSON event per line, always ending with a \"summary\" line) | webview (messages for editor hosts) | tty (answer on stdout, progress on stderr).\n\nAnswering permission and question cards without a terminal (--output-format json|webview, with --interactive-control):\n  Write a JSON file to the path given by --queue-control-file. It is read once and then removed. A host that writes\n  many messages should put one file per message in \"<that path without .json>.inbox/\".\n    { \"prompts\":   [ \"text\", { \"text\": \"…\", \"mode\": \"queue|inject|abort-redirect\", \"model\": \"id\" } ],\n      \"responses\": [\n        { \"kind\": \"permission\", \"requestId\": \"<request.requestId of permissionRequest event>\",\n          \"approved\": true, \"reason\": \"optional\", \"rememberForRun\": true },\n        { \"kind\": \"question\", \"questionId\": \"<event.requestId of userQuestion event>\", \"answer\": \"text\" }\n      ] }\n  \"approved\" must be a real boolean (a string is ignored); \"rememberForRun\" counts only when it is exactly true;\n  \"answer\" must not be empty. Entries that do not match this shape are ignored; an id that is unknown or already\n  answered is reported on stderr as \"[control] response for unknown or already-settled id …\".\n  \"prompts\" alone also works without --interactive-control. Without an answer within\n  --interactive-control-timeout (default 300000 ms, min 1000) the usual non-interactive behavior applies.\n\nGlobal options (--config, --base-url/--server, --model, --cwd, --mode, …) are listed by `connect-code-cli help`.\n"),
         "doctor" => Some("Usage: connect-code-cli doctor [--strict] [options]\n\nPrints a diagnostic report: the active profile and server (reachable or not, whether the configured model is served),\nthe context window probe, the data folder, the memory log, optional integrations and skills. Nothing is written\ninto the workspace.\n\nExit codes: 0 after printing the report, even when the server is off (the first line, \"doctor: ok\" or \"doctor: attention - …\",\ncarries the verdict). With --strict the exit code is 1 when that first line is not \"ok\" — for scripts and CI that must stop\non a failed diagnosis. 2 for a bad argument.\n\nGlobal options (--config, --base-url/--server, --model, --cwd, --mode, …) are listed by `connect-code-cli help`.\n"),
         "models" => Some("Usage: connect-code-cli models [options]\n\nAsks the active server which models it serves and prints one id per line.\n\nExit codes: 0 listed · 1 the server did not answer (the message names the address) · 2 bad argument.\n\nGlobal options (--config, --base-url/--server, --model, --cwd, --mode, …) are listed by `connect-code-cli help`.\n"),
         "sessions" => Some("Usage: connect-code-cli sessions list [--session <path>] [--cwd <path>]\n       connect-code-cli sessions export --session <path> --format markdown|json\n\n  list     one chat per line, tab separated: id, updated, file, workspace. Without --session it lists the chats stored\n           beside the default chat file (chats of every workspace share that folder); with --session <path> it lists the\n           chats stored beside that file. --cwd <path> keeps only the chats whose workspace is that folder (chats whose\n           workspace is unknown are left out; a note on stderr says how many).\n  export   prints the chat in --session <path> (default: the active chat) as Markdown or JSON.\n\nExit codes: 0 done · 1 the chat file is missing or unreadable · 2 bad argument.\n\nGlobal options (--config, --base-url/--server, --model, --cwd, --mode, …) are listed by `connect-code-cli help`.\n"),
@@ -203,6 +209,7 @@ impl CliArgs {
             cwd: None,
             config: None,
             client_instance: None,
+            prompt_ids: Vec::new(),
             context_store_disabled: false,
             memory_log_disabled: false,
             engine: None,
@@ -220,6 +227,8 @@ impl CliArgs {
             session_id: None,
             session_title: None,
             attach_input: None,
+            agent_manager_action: None,
+            agent_manager_payload: None,
             profile: None,
             server: None,
             format: None,
@@ -228,6 +237,7 @@ impl CliArgs {
             interrupt_mode: None,
             tool_os: None,
             strict: false,
+            allow_unlisted_model: false,
             help: false,
             version: false,
             help_target: None,
@@ -272,6 +282,20 @@ impl CliArgs {
                 "--config" => {
                     i += 1;
                     a.config = Some(PathBuf::from(argv.get(i).cloned().unwrap_or_default()));
+                }
+                // 표시를 위한 값이라 실행을 막지 않는다 — 값이 없거나 `--` 로 시작하면(다음 플래그) 먹지 않고,
+                // 먹은 값 중 모양이 틀린 id 는 버린다 (원본 CliArgs `prompt-id`).
+                "--prompt-id" => {
+                    if let Some(next) = argv.get(i + 1) {
+                        if !next.starts_with("--") {
+                            i += 1;
+                            a.prompt_ids = next
+                                .split(',')
+                                .filter(|s| crate::p16_admission::is_prompt_client_id(s))
+                                .map(String::from)
+                                .collect();
+                        }
+                    }
                 }
                 "--client-instance" => {
                     i += 1;
@@ -489,7 +513,8 @@ impl CliArgs {
                 "--strict" => a.strict = true,
                 "--help" => a.help = true,
                 "--version" => a.version = true,
-                "--allow-unlisted-model" | "--auto-answer-default" => {}
+                "--allow-unlisted-model" => a.allow_unlisted_model = true,
+                "--auto-answer-default" => {}
                 s if s.starts_with("--") => {
                     // 원본은 모르는 플래그를 큰 소리로 거부한다 (exit 2).
                     return Err(CliArgumentError(format!("Unknown option: {s}")));
@@ -524,6 +549,15 @@ impl CliArgs {
                     a.session_title = Some(positional[3].clone());
                 }
             }
+            if a.command == "ui-agent-manager" || a.command == "agents" {
+                // ui-agent-manager get|save|save-secret|test|models|import-skill|validate|export [json]
+                if positional.len() > 1 {
+                    a.agent_manager_action = Some(positional[1].clone());
+                }
+                if positional.len() > 2 {
+                    a.agent_manager_payload = Some(positional[2..].join(" "));
+                }
+            }
         }
         if a.command.is_empty() {
             // 원본: 인자 없으면 전체 도움말 (exit 0).
@@ -539,6 +573,19 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn prompt_id_keeps_valid_ids_and_never_eats_the_next_flag() {
+        // VS 2022 호스트가 첫 지시에 붙이는 `--prompt-id a[,b…]` (원본 CliArgs `prompt-id`).
+        let a = CliArgs::parse(&s(&["run", "hi", "--prompt-id", "a1,-bad,b_2,x y", "--yes"])).unwrap();
+        assert_eq!(a.prompt_ids, vec!["a1".to_string(), "b_2".to_string()]);
+        assert!(a.yes, "id 목록 뒤의 플래그는 그대로 읽힌다");
+        // 다음 토큰이 플래그면 먹지 않는다.
+        let b = CliArgs::parse(&s(&["run", "hi", "--prompt-id", "--yes"])).unwrap();
+        assert!(b.prompt_ids.is_empty());
+        assert!(b.yes);
+        assert!(CliArgs::parse(&s(&["run", "hi"])).unwrap().prompt_ids.is_empty());
     }
 
     #[test]
@@ -608,6 +655,10 @@ mod tests {
         assert_eq!(a.mode.as_deref(), Some("auto"));
         assert_eq!(a.top_p.as_deref(), Some("0.5"));
         assert!(a.strict);
+        assert!(a.allow_unlisted_model);
+
+        let b = CliArgs::parse(&s(&["run", "hi"])).unwrap();
+        assert!(!b.allow_unlisted_model);
     }
 
     #[test]

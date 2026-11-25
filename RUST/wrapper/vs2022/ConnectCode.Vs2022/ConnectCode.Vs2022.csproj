@@ -11,6 +11,8 @@
     <OutputType>Library</OutputType>
     <RootNamespace>ConnectCode.Vs2022</RootNamespace>
     <AssemblyName>ConnectCode.Vs2022</AssemblyName>
+    <ConnectVsixVersion Condition="'$(ConnectVsixVersion)' == '' and Exists('$(MSBuildProjectDirectory)\source.extension.vsixmanifest')">$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)\source.extension.vsixmanifest')), '(?&lt;=&lt;Identity[^&gt;]*\bVersion=")[^"]+').Value)</ConnectVsixVersion>
+    <TargetVsixContainerName Condition="'$(TargetVsixContainerName)' == '' and '$(ConnectVsixVersion)' != ''">$(AssemblyName)-$(ConnectVsixVersion).vsix</TargetVsixContainerName>
     <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
     <OutputPath>bin\$(Configuration)\</OutputPath>
     <RestoreProjectStyle>PackageReference</RestoreProjectStyle>
@@ -352,6 +354,75 @@
   </Target>
 
   <!--
+    번들 기본 스킬을 함께 담는다 (skills-main 19종, Apache-2.0).
+
+    `resources\skills\` 는 VS Code VSIX 와 같은 폴더(`BUNDLED-SKILLS.txt` 가 표지)다. 엔진(`out\src\skills\BundledSkills.js`)이
+    설치 폴더에서 위로 걸어 올라가며 이 폴더를 찾아 `skills.paths` 에 기본으로 더하므로, 다른 PC 에 설치해도 사용자 설정 없이
+    스킬이 등록된다. 없을 때의 처리는 위 Target 들과 같다 — 기본은 경고, `ConnectRequireBundledNode=true` 면 오류.
+  -->
+  <PropertyGroup>
+    <ConnectBundledSkillsDir>$(ConnectRepoRoot)resources\skills\</ConnectBundledSkillsDir>
+  </PropertyGroup>
+
+  <Target Name="ConnectCollectBundledSkills" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(ConnectRequireBundledNode)' == 'true' And !Exists('$(ConnectBundledSkillsDir)BUNDLED-SKILLS.txt')"
+           Text="번들 스킬을 찾지 못했습니다: $(ConnectBundledSkillsDir)BUNDLED-SKILLS.txt — resources\skills 폴더가 저장소에 있어야 합니다." />
+    <Warning Condition="'$(ConnectRequireBundledNode)' != 'true' And !Exists('$(ConnectBundledSkillsDir)BUNDLED-SKILLS.txt')"
+             Text="번들 스킬(resources\skills) 없이 VSIX 를 만듭니다 — 다른 PC 에서 기본 스킬이 등록되지 않습니다." />
+
+    <ItemGroup Condition="Exists('$(ConnectBundledSkillsDir)BUNDLED-SKILLS.txt')">
+      <ConnectBundledSkillFile Include="$(ConnectBundledSkillsDir)**\*" />
+      <Content Include="@(ConnectBundledSkillFile)">
+        <Link>resources\skills\%(RecursiveDir)%(Filename)%(Extension)</Link>
+        <IncludeInVSIX>true</IncludeInVSIX>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      </Content>
+    </ItemGroup>
+
+    <Message Condition="Exists('$(ConnectBundledSkillsDir)BUNDLED-SKILLS.txt')" Importance="high"
+             Text="Connect Code: 번들 스킬 @(ConnectBundledSkillFile-&gt;Count()) 개 파일을 VSIX 에 담습니다." />
+  </Target>
+
+  <!--
+    Rust 엔진을 함께 담는다 — 채팅 엔진을 Rust 로 (사용자 결정 2026-11-23).
+
+    `EngineLocator.FindInRoot` 는 `connect-rust-wrapper.exe`(루트 또는 `bin\`)를 `out\cli.js` 보다 먼저 찾는다. 그러니 VSIX 에
+    `bin\connect-rust-wrapper.exe` 와 `bin\connect-engine.exe` 를 담으면 채팅 실행 · 연결 확인 · 에이전트 관리 · UI 로더가 모두
+    Rust 엔진을 쓰고(`CliProcess.IsExecutableWrapper`), Node 는 쓰지 않는다. 래퍼는 자기 폴더의 `..\bin\connect-engine.exe` 를 띄운다
+    (`wrapper/vs2022/src/main.rs::engine_path`) — 둘 다 `bin\` 에 두면 맞는다. `out\cli.js` + 번들 Node 는 폴백으로 남는다
+    (exe 가 없거나 `CONNECT_CODE_ENGINE_ROOT` 로 저장소 빌드를 가리킬 때).
+
+    산출물은 저장소 루트(RUST)에서 릴리스 모드 `cargo build` 로 connect-engine · connect-rust-wrapper 를 만든다 — `build.ps1` 이 먼저 돌린다.
+    없을 때의 처리: 기본은 경고(IDE F6 으로 컴파일만 하는 개발자를 막지 않는다), `ConnectRequireRustEngine=true` 면 오류 — `build.ps1` 이 켠다.
+  -->
+  <PropertyGroup>
+    <ConnectRustReleaseDir>$(ConnectRepoRoot)..\..\target\release\</ConnectRustReleaseDir>
+  </PropertyGroup>
+
+  <Target Name="ConnectCollectRustEngine" BeforeTargets="PrepareForBuild">
+    <PropertyGroup>
+      <ConnectRustEngineComplete>false</ConnectRustEngineComplete>
+      <ConnectRustEngineComplete Condition="Exists('$(ConnectRustReleaseDir)connect-rust-wrapper.exe') And Exists('$(ConnectRustReleaseDir)connect-engine.exe')">true</ConnectRustEngineComplete>
+    </PropertyGroup>
+    <Error Condition="'$(ConnectRequireRustEngine)' == 'true' And '$(ConnectRustEngineComplete)' != 'true'"
+           Text="Rust 엔진을 찾지 못했습니다: $(ConnectRustReleaseDir)connect-rust-wrapper.exe 와 connect-engine.exe 가 모두 있어야 합니다 — RUST 폴더에서 `cargo build --release -p connect-engine -p connect-rust-wrapper` 를 먼저 실행하세요." />
+    <Warning Condition="'$(ConnectRequireRustEngine)' != 'true' And '$(ConnectRustEngineComplete)' != 'true'"
+             Text="Rust 엔진(connect-rust-wrapper.exe, connect-engine.exe) 없이 VSIX 를 만듭니다 — 채팅 엔진이 Node(out\cli.js)로 돌고 에이전트 관리 화면이 동작하지 않습니다." />
+
+    <ItemGroup Condition="'$(ConnectRustEngineComplete)' == 'true'">
+      <ConnectRustEngineFile Include="$(ConnectRustReleaseDir)connect-rust-wrapper.exe;$(ConnectRustReleaseDir)connect-engine.exe" />
+      <Content Include="@(ConnectRustEngineFile)">
+        <Link>bin\%(Filename)%(Extension)</Link>
+        <IncludeInVSIX>true</IncludeInVSIX>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      </Content>
+    </ItemGroup>
+
+    <Message Condition="'$(ConnectRustEngineComplete)' == 'true'" Importance="high"
+             Text="Connect Code: Rust 엔진(connect-rust-wrapper.exe, connect-engine.exe)을 VSIX 의 bin\ 에 담습니다." />
+  </Target>
+
+  <!--
     빌드한 VSIX 를 전달 폴더로 복사한다 — Plan 150.
 
     ## 왜 csproj 인가
@@ -376,7 +447,13 @@
      실제로 이 주석에 플래그를 적었다가 `MSB4025` 로 프로젝트가 아예 로드되지 않았다.)
   -->
   <Target Name="ConnectDeliverVsix" AfterTargets="Build" Condition="Exists('$(TargetVsixContainer)')">
+    <ItemGroup>
+      <_StaleOutVsix Include="$(OutDir)$(AssemblyName)*.vsix" Exclude="$(TargetVsixContainer)" />
+      <_StaleDeliveredVsix Include="$(ConnectRepoRoot)vsix\$(AssemblyName)*.vsix" Exclude="$(ConnectRepoRoot)vsix\$(TargetVsixContainerName)" />
+    </ItemGroup>
+    <Delete Files="@(_StaleOutVsix)" Condition="'@(_StaleOutVsix)' != ''" />
+    <Delete Files="@(_StaleDeliveredVsix)" Condition="'@(_StaleDeliveredVsix)' != ''" />
     <Copy SourceFiles="$(TargetVsixContainer)" DestinationFolder="$(ConnectRepoRoot)vsix\" SkipUnchangedFiles="false" />
-    <Message Importance="high" Text="Connect Code: VSIX 를 $(ConnectRepoRoot)vsix\ 로 복사했습니다." />
+    <Message Importance="high" Text="Connect Code: VSIX ($(TargetVsixContainerName)) 를 $(ConnectRepoRoot)vsix\ 로 복사했습니다." />
   </Target>
 </Project>

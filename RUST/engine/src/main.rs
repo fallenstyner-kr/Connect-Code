@@ -20,9 +20,15 @@ fn main() {
         .build()
     {
         Ok(rt) => match rt.block_on(run(std::env::args().skip(1).collect())) {
-            // 실행이 오류로 끝났으면 0 이 아닌 코드 — 스크립트가 실패를 알 수 있어야 한다.
+            // 실행이 오류로 끝났으면 1, 모델 치환 미허용이면 2, 정상 종료는 0.
             Ok(()) => {
-                if agent::RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst) { 1 } else { 0 }
+                if agent::RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
+                    1
+                } else if agent::RUN_MODEL_MISMATCH.load(std::sync::atomic::Ordering::SeqCst) {
+                    2
+                } else {
+                    0
+                }
             }
             Err(e) => {
                 eprint!("{}\n", i18n::localize(&e.to_string()));
@@ -91,6 +97,13 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
                 );
                 std::process::exit(2);
             }
+            // `--prompt-file` 인자 오류(상대경로 · 디렉터리 · 미존재 · 빈 파일)는 AUTO 경고 전에 exit 2 로 거부한다.
+            if let Some(pf) = &args.prompt_file {
+                if let Err(msg) = agent::validate_and_read_prompt_file(pf) {
+                    eprintln!("{}", i18n::localize(&msg));
+                    std::process::exit(2);
+                }
+            }
             // 원본 `cli/main.ts` 는 AUTO 실행을 **막지 않고 적기만 한다** (스크립트·CI 용이라
             // 확인을 기다리면 쓰임 자체가 깨진다). stdout 은 순수 JSON — stderr 로 낸다.
             if let Ok(s) = config::Settings::load(&args.config) {
@@ -125,6 +138,8 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
         "ui-sessions" => ui_sessions(&args),
         "ui-session" => ui_session(&args),
         "ui-attach" => ui_attach(&args),
+        "ui-agent-manager" => ui_agent_manager(&args).await,
+        "agents" => agents_cli(&args).await,
         "sessions" => sessions(&args),
         other => {
             // 원본 `main.ts:504` — 오타에 **사용법을 함께** 낸다 (stderr 한 줄 + printHelp), exit 1.
@@ -529,12 +544,11 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
         for f in files {
             // 원본 PromptAttachments.ts 의 AttachedFile 객체(`{name, type, data}`)와 경로 문자열을 둘 다 수용한다.
             if let Some(obj) = f.as_object() {
-                let fname = obj
+                let raw_name = obj
                     .get("name")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("attachment.bin")
-                    .to_string();
+                    .unwrap_or("");
+                let fname = sanitize_attachment_filename(raw_name)?;
                 let mime = obj
                     .get("type")
                     .and_then(|v| v.as_str())
@@ -546,7 +560,10 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
                 };
                 let bytes = decode_base64_bytes_strict(b64.trim()).unwrap_or_default();
                 let target = dir.join(&fname);
-                let _ = std::fs::write(&target, &bytes);
+                if target.parent() != Some(dir.as_path()) {
+                    anyhow::bail!("invalid attachment path: {raw_name}");
+                }
+                std::fs::write(&target, &bytes)?;
                 attached.push(serde_json::json!({
                     "name": fname,
                     "path": target.to_string_lossy(),
@@ -612,6 +629,239 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 사람이 쓰는 CLI — `agents [list|test <id>|validate]` (계획서 Phase 3). 호스트용 JSON 브리지는 `ui-agent-manager`.
+async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
+    use connect_engine::agent_manager;
+    let settings = config::Settings::load(&args.config).ok();
+    i18n::set_ui_language(
+        settings.as_ref().map(|s| s.language).unwrap_or(config::Language::Auto),
+        args.host_language.as_deref().unwrap_or(""),
+    );
+    let cwd = session::effective_cwd(&args.cwd);
+    let action = args.agent_manager_action.as_deref().unwrap_or("list").trim().to_ascii_lowercase();
+    match action.as_str() {
+        "list" | "status" | "vram" => {
+            let v = agent_manager::slash_agent_manager(&cwd, &action);
+            println!("{}", v["text"].as_str().unwrap_or(""));
+            Ok(())
+        }
+        "validate" => {
+            let v = agent_manager::slash_agent_manager(&cwd, "validate");
+            if v["ok"].as_bool().unwrap_or(false) {
+                println!("{}", v["text"].as_str().unwrap_or(""));
+                Ok(())
+            } else {
+                eprintln!("{}", v["message"].as_str().unwrap_or(""));
+                std::process::exit(1);
+            }
+        }
+        "test" => {
+            let id = args.agent_manager_payload.as_deref().unwrap_or("").trim();
+            if id.is_empty() {
+                eprintln!("{}", i18n::tr("사용법: agents test <agent_id>", "Usage: agents test <agent_id>"));
+                std::process::exit(2);
+            }
+            let cfg = agent_manager::load_agents_config(&cwd, settings.as_ref());
+            let server = if id == cfg.main_agent.id || id == "main" {
+                Some(cfg.main_agent.server.clone())
+            } else {
+                cfg.sub_agents.iter().find(|s| s.id == id).map(|s| s.server.clone())
+            };
+            let Some(server) = server else {
+                eprintln!("{}", i18n::tr(&format!("에이전트 '{id}' 를 찾을 수 없습니다."), &format!("Agent '{id}' not found.")));
+                std::process::exit(1);
+            };
+            let r = agent_manager::test_server_connection(&server, &cwd).await;
+            println!("[{}] {} ({}ms)", r.status, r.message, r.latency_ms);
+            if r.ok { Ok(()) } else { std::process::exit(1) }
+        }
+        other => {
+            eprintln!("Unknown agents action: {other} (expected list|test <id>|validate)");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// 멀티에이전트 관리 모드 CLI/호스트 브리지 (`ui-agent-manager <action> [json|-]`).
+/// VS 2022 · CLI · 외부 호스트가 `agents_config.json` 및 개별 서버 테스트/스킬 업로드를
+/// 단일 Rust 엔진 코어로 처리할 수 있게 한다.
+async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
+    use connect_engine::agent_manager;
+    use std::io::Read;
+
+    let settings = config::Settings::load(&args.config).ok();
+    i18n::set_ui_language(
+        settings.as_ref().map(|s| s.language).unwrap_or(config::Language::Auto),
+        args.host_language.as_deref().unwrap_or(""),
+    );
+    let cwd = session::effective_cwd(&args.cwd);
+    let action = args
+        .agent_manager_action
+        .as_deref()
+        .unwrap_or("get")
+        .trim()
+        .to_ascii_lowercase();
+
+    let read_payload = || -> anyhow::Result<String> {
+        match args.agent_manager_payload.as_deref() {
+            Some("-") | None => {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                Ok(buf)
+            }
+            Some(s) => Ok(s.to_string()),
+        }
+    };
+
+    match action.as_str() {
+        "get" => {
+            let cfg = agent_manager::load_agents_config(&cwd, settings.as_ref());
+            let skills = agent_manager::discover_available_skills(&cwd, settings.as_ref());
+            let conflicts = agent_manager::detect_vram_conflicts(&cfg);
+            let path = agent_manager::workspace_agents_config_path(&cwd);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "config": cfg,
+                    "availableSkills": skills,
+                    "vramConflicts": conflicts,
+                    "configPath": path.to_string_lossy(),
+                })
+            );
+            Ok(())
+        }
+        "save" => {
+            let raw = read_payload()?;
+            let cfg: agent_manager::AgentsConfig = serde_json::from_str(&raw)
+                .map_err(|e| anyhow::anyhow!("agents_config JSON 파싱 실패: {e}"))?;
+            if let Err(errs) = agent_manager::validate_agents_config(&cfg) {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "errors": errs,
+                        "message": errs.join(" | "),
+                    })
+                );
+                return Ok(());
+            }
+            let saved_path = agent_manager::save_agents_config(&cwd, &cfg)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let conflicts = agent_manager::detect_vram_conflicts(&cfg);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "config": cfg,
+                    "vramConflicts": conflicts,
+                    "configPath": saved_path.to_string_lossy(),
+                })
+            );
+            Ok(())
+        }
+        "save-secret" => {
+            let raw = read_payload()?;
+            let v: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| anyhow::anyhow!("save-secret JSON 파싱 실패: {e}"))?;
+            let agent_id = v["agentId"].as_str().unwrap_or("main_agent");
+            let api_key = v["apiKey"].as_str().unwrap_or("");
+            match agent_manager::save_agent_secret(&cwd, agent_id, api_key) {
+                Ok(key_ref) => println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "apiKeyRef": key_ref })
+                ),
+                Err(e) => println!(
+                    "{}",
+                    serde_json::json!({ "ok": false, "message": e })
+                ),
+            }
+            Ok(())
+        }
+        "test" | "models" => {
+            let raw = read_payload()?;
+            let v: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| anyhow::anyhow!("server JSON 파싱 실패: {e}"))?;
+            let srv_val = if v.get("server").is_some() {
+                v["server"].clone()
+            } else {
+                v
+            };
+            let srv: agent_manager::AgentServerConfig = serde_json::from_value(srv_val)
+                .map_err(|e| anyhow::anyhow!("AgentServerConfig 파싱 실패: {e}"))?;
+            let res = agent_manager::test_server_connection(&srv, &cwd).await;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": res.ok,
+                    "result": res,
+                    "models": res.models,
+                    "latencyMs": res.latency_ms,
+                    "status": res.status,
+                    "message": res.message,
+                })
+            );
+            Ok(())
+        }
+        "import-skill" => {
+            let raw = read_payload()?;
+            let v: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| anyhow::anyhow!("import-skill JSON 파싱 실패: {e}"))?;
+            let file_name = v["fileName"].as_str().unwrap_or("SKILL.md");
+            let content = v["content"].as_str().unwrap_or("");
+            match agent_manager::import_skill_markdown(&cwd, file_name, content) {
+                Ok(skill) => println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "skill": skill })
+                ),
+                Err(e) => println!(
+                    "{}",
+                    serde_json::json!({ "ok": false, "message": e })
+                ),
+            }
+            Ok(())
+        }
+        "validate" => {
+            let cfg = match args.agent_manager_payload.as_deref() {
+                Some(s) if !s.trim().is_empty() => {
+                    let raw = if s.trim() == "-" {
+                        read_payload()?
+                    } else {
+                        s.to_string()
+                    };
+                    serde_json::from_str(&raw)
+                        .map_err(|e| anyhow::anyhow!("JSON 파싱 실패: {e}"))?
+                }
+                _ => agent_manager::load_agents_config(&cwd, settings.as_ref()),
+            };
+            let conflicts = agent_manager::detect_vram_conflicts(&cfg);
+            match agent_manager::validate_agents_config(&cfg) {
+                Ok(()) => println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "errors": [], "vramConflicts": conflicts })
+                ),
+                Err(errs) => println!(
+                    "{}",
+                    serde_json::json!({ "ok": false, "errors": errs, "vramConflicts": conflicts })
+                ),
+            }
+            Ok(())
+        }
+        "export" => {
+            let cfg = agent_manager::load_agents_config(&cwd, settings.as_ref());
+            let safe = agent_manager::export_safe_config(&cfg);
+            println!(
+                "{}",
+                serde_json::json!({ "ok": true, "config": safe })
+            );
+            Ok(())
+        }
+        other => anyhow::bail!(
+            "Unknown ui-agent-manager action: {other} (expected get|save|save-secret|test|models|import-skill|validate|export)"
+        ),
+    }
+}
+
 /// 엄격한 Base64 디코더 (원본 `ui-session rename` 규약: `^[A-Za-z0-9+/]*={0,2}$` 만 허용).
 fn decode_base64_utf8_strict(s: &str) -> Option<String> {
     let bytes = decode_base64_bytes_strict(s)?;
@@ -663,4 +913,41 @@ fn decode_base64_bytes_strict(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// 첨부 JSON `name` 에서 경로 구분자 · `..` · 드라이브 문자를 차단해 `attachments/` 밖 쓰기를 막는다.
+fn sanitize_attachment_filename(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("attachment.bin".to_string());
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+    {
+        anyhow::bail!("invalid attachment filename (path traversal not allowed): {raw}");
+    }
+    let mut comps = std::path::Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(trimmed.to_string()),
+        _ => anyhow::bail!("invalid attachment filename: {raw}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_attachment_filename;
+
+    #[test]
+    fn sanitize_attachment_filename_blocks_traversal_and_allows_plain_names() {
+        assert_eq!(sanitize_attachment_filename("").unwrap(), "attachment.bin");
+        assert_eq!(sanitize_attachment_filename("한글 파일.txt").unwrap(), "한글 파일.txt");
+        assert!(sanitize_attachment_filename("../../evil.txt").is_err());
+        assert!(sanitize_attachment_filename(r"..\evil.txt").is_err());
+        assert!(sanitize_attachment_filename(r"C:\evil.txt").is_err());
+        assert!(sanitize_attachment_filename("/etc/passwd").is_err());
+        assert!(sanitize_attachment_filename("..").is_err());
+    }
 }

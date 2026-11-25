@@ -93,7 +93,7 @@ export type WebviewToHost =
   | { type: "continuationResume"; value: string; model?: string }
   | { type: "stopGeneration" }
   | { type: "regenerate"; regenerationId: string }
-  | { type: "permissionDecision"; requestId: string; decision: "allowOnce" | "allowAlways" | "deny"; note?: string }
+  | { type: "permissionDecision"; requestId: string; decision: "allowOnce" | "allowForRun" | "allowAlways" | "deny"; note?: string }
   | { type: "userQuestionDecision"; requestId: string; answer: string }
   | { type: "modeSelected"; mode: OperationMode }
   | { type: "modelSelected"; model: string }
@@ -117,7 +117,12 @@ export type WebviewToHost =
   | { type: "exportSettings" }
   | { type: "importSettings" }
   | { type: "manageSkills" }
-  | { type: "selectSecondBrainFolder" };
+  | { type: "selectSecondBrainFolder" }
+  | { type: "agentManager:get" }
+  | { type: "agentManager:save"; config: unknown }
+  | { type: "agentManager:saveSecret"; agentId: string; apiKey: string }
+  | { type: "agentManager:testConnection"; agentId: string; server: unknown }
+  | { type: "agentManager:importSkill"; agentId?: string; fileName: string; content: string };
 
 /**
  * 슬래시 결과에 붙는 손잡이 (QA v58). 라벨은 **웹뷰 i18n 키**이고 웹뷰가 `t()` 로 푼다 —
@@ -186,7 +191,7 @@ export type HostToWebview =
   | { type: "toolEnd"; toolUse: ToolUseView; result: ToolResultView }
   | { type: "permissionPreparing"; requestId: string }
   | { type: "permissionRequest"; request: PermissionRequestView }
-  | { type: "permissionResolved"; requestId: string; decision: "allowOnce" | "allowAlways" | "deny" }
+  | { type: "permissionResolved"; requestId: string; decision: "allowOnce" | "allowForRun" | "allowAlways" | "deny" }
   | { type: "permissionDenied"; toolUse: ToolUseView; reason: string }
   | { type: "permissionCanceled"; requestId: string }
   | { type: "init"; activeProfile: ProfileSummary; mode: OperationMode; modeSource?: ModeSourceView; version: string; optionalUi?: WebviewOptionalUiSettings; contextMaxTokens?: number; thinkMode?: ThinkModeViewState }
@@ -211,7 +216,12 @@ export type HostToWebview =
   // `driveEnded`: 드라이브(대기열까지 포함한 실행 묶음)가 끝났다 — 웹뷰가 시작하지 못한 말풍선을 "실행되지 않음" 으로 정리한다 (2차 검토 N1).
   | { type: "queue"; running: boolean; queued: number; driveEnded?: boolean }
   /** `cause`: 이 안내가 설명하는 원문 오류(이미 그려진 카드) — 웹뷰가 합쳐서 카드 하나로 보인다. */
-  | { type: "error"; message: string; cause?: string };
+  | { type: "error"; message: string; cause?: string }
+  | { type: "agentManager:state"; ok: boolean; config: unknown; availableSkills: unknown[]; vramConflicts: unknown[]; configPath: string }
+  | { type: "agentManager:saved"; ok: boolean; config?: unknown; vramConflicts?: unknown[]; configPath?: string; errors?: string[]; message?: string }
+  | { type: "agentManager:secretSaved"; ok: boolean; agentId: string; apiKeyRef?: string; message?: string }
+  | { type: "agentManager:testResult"; agentId: string; ok: boolean; result: unknown }
+  | { type: "agentManager:skillImported"; ok: boolean; skill?: unknown; message?: string };
 
 export interface DisplayMessage {
   role: ChatMessage["role"];

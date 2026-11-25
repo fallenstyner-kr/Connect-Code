@@ -118,7 +118,16 @@ function Run-Vs2022 {
         Write-Host ".\build.ps1 -Configuration $Configuration"
         & .\build.ps1 -Configuration $Configuration
         if ($LASTEXITCODE -ne 0) { throw "vs2022 빌드 실패 ($LASTEXITCODE)" }
-        Copy-Dist (Join-Path $rust "wrapper\vs2022\ConnectCode.Vs2022\bin\$Configuration\*.vsix")
+        $manifestPath = Join-Path $rust 'wrapper\vs2022\ConnectCode.Vs2022\source.extension.vsixmanifest'
+        $vsixPattern = '*.vsix'
+        if (Test-Path $manifestPath) {
+            $manifestRaw = Get-Content -Path $manifestPath -Raw -Encoding UTF8
+            if ($manifestRaw -match '<Identity\b[^>]*\bVersion="([^"]+)"') {
+                $vsixPattern = "ConnectCode.Vs2022-$($Matches[1]).vsix"
+            }
+        }
+        Remove-Item (Join-Path $dist 'ConnectCode.Vs2022.vsix') -Force -ErrorAction SilentlyContinue
+        Copy-Dist (Join-Path $rust "wrapper\vs2022\ConnectCode.Vs2022\bin\$Configuration\$vsixPattern")
     } finally { Pop-Location }
 }
 

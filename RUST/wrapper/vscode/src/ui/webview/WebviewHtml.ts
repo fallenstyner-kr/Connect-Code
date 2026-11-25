@@ -5,6 +5,7 @@ export interface WebviewHtmlOptions {
   messagingUri?: string;
   formatterUri?: string;
   mainUri?: string;
+  agentManagerUri?: string;
   nonce?: string;
 }
 
@@ -13,6 +14,7 @@ export function renderWebviewHtml(options: WebviewHtmlOptions): string {
   const mainUri = options.mainUri ?? options.scriptUri ?? "";
   const messagingUri = options.messagingUri ?? mainUri;
   const formatterUri = options.formatterUri ?? mainUri;
+  const agentManagerUri = options.agentManagerUri ?? (mainUri ? mainUri.replace(/main\.js(\?.*)?$/, "agentManagerModal.js$1") : "");
   return `<!DOCTYPE html>
 <html lang="en" style="height:100%;">
 <head>
@@ -82,6 +84,7 @@ export function renderWebviewHtml(options: WebviewHtmlOptions): string {
       <select id="modelSelect" class="model-select" data-i18n-aria-label="label.model" aria-label="Model"></select>
       <button id="engineButton" class="profile-button" data-i18n-title="action.profile" data-i18n-aria-label="action.profile" title="Profile" aria-label="Profile">🔌</button>
       <button id="skillsButton" class="icon-button" data-i18n-title="action.skills" data-i18n-aria-label="action.skills" aria-label="Skills">🧩</button>
+      <button id="agentManagerButton" class="icon-button" title="Agent Management Mode" aria-label="Agent Management Mode">🤖</button>
       <button id="settingsButton" class="icon-button" data-i18n-title="action.settings" data-i18n-aria-label="action.settings" aria-label="Settings">⚙</button>
       <button id="exportButton" class="icon-button" data-i18n-title="action.export" data-i18n-aria-label="action.export" aria-label="Export">⬇</button>
       <button id="newChatButton" class="icon-button" data-i18n-title="action.newChat" data-i18n-aria-label="action.newChat" aria-label="New chat">💬</button>
@@ -158,6 +161,7 @@ export function renderWebviewHtml(options: WebviewHtmlOptions): string {
   <script nonce="${nonce}" src="${messagingUri}"></script>
   <script nonce="${nonce}" src="${formatterUri}"></script>
   <script nonce="${nonce}" src="${mainUri}"></script>
+  ${agentManagerUri ? `<script nonce="${nonce}" src="${agentManagerUri}"></script>` : ""}
 </body>
 </html>`;
 }

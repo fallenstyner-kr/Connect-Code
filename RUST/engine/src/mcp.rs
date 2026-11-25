@@ -337,7 +337,8 @@ impl McpStdioTransport {
         cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            // stderr 를 소비하는 리더가 없으므로 OS 파이프 버퍼 포화 데드락·핸들 누수를 막기 위해 null 로 연결한다.
+            .stderr(Stdio::null());
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -909,7 +910,9 @@ impl McpManager {
             return mgr;
         }
         let default_timeout = settings["integrations"]["mcp"]["defaultRequestTimeoutMs"].as_u64();
-        let claude_entries = crate::claude_compat::discover_claude_mcp_servers(cwd, None);
+        let include_global = crate::claude_compat::auto_load_global_claude_plugins(settings);
+        let claude_entries =
+            crate::claude_compat::discover_claude_mcp_servers_scoped(cwd, None, include_global);
         let mut extra: Vec<McpServerConfig> = claude_entries
             .into_iter()
             .map(|mut e| {

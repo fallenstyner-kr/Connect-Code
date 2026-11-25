@@ -53,7 +53,7 @@
 ## 3. Repository Map
    - Rust 포트 구조: `RUST/codemap.md`를 참조한다.
    - 원본(TypeScript/C#) 구조: `explan/00-INDEX.md`를 참조한다.
-   - 내용변경이 있을때 code-map 파일을 수정한다.
+   - 내용변경이 있을때 codemap 파일을 수정한다.
 
 ## 4. Code Style
 

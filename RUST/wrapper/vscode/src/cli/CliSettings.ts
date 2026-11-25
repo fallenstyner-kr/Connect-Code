@@ -10,6 +10,7 @@ import { Settings } from "../config/Settings.js";
 import { FileSettingsSource } from "../config/FileSettingsSource.js";
 import { assertHttpUrl, CliArgumentError } from "./CliArgs.js";
 import { ponytailMode } from "../skills/PonytailAddon.js";
+import { withBundledSkillsPath } from "../skills/BundledSkills.js";
 
 export interface CliOptions {
   profile?: string;
@@ -774,7 +775,7 @@ export function buildCliSettings(options: CliOptions, env: Record<string, string
       },
     },
     skills: {
-      paths: resolveSkillPaths(env, base.skills.paths),
+      paths: withBundledSkillsPath(resolveSkillPaths(env, base.skills.paths), env),
       ponytail: { mode: env.CONNECT_CODE_PONYTAIL_MODE === undefined ? base.skills.ponytail?.mode ?? "off" : ponytailMode(env.CONNECT_CODE_PONYTAIL_MODE), showBand: env.CONNECT_CODE_PONYTAIL_SHOW_BAND !== "false" },
       gstack: {
         deployEnabled: env.CONNECT_CODE_GSTACK_DEPLOY_ENABLED === "true",

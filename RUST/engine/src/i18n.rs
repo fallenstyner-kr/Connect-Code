@@ -4,6 +4,41 @@
 //! 돌려준다(원본 `localizeRuntimeMessage` 과 같은 규칙 — 사본이 조용히 깨지지 않게).
 
 use crate::config::Language;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// 프로세스 전역 UI 언어 (0 = 미설정 → `CONNECT_UI_LANG` 환경변수/영어, 1 = ko, 2 = en).
+/// 호스트가 `language` 설정 · `--host-language` 를 해석한 뒤 `set_ui_language` 로 한 번 고정한다.
+static UI_LANG: AtomicU8 = AtomicU8::new(0);
+
+/// 설정값(`auto|ko|en`)과 호스트 로캘로 전역 UI 언어를 고정한다 (`auto` 해석은 `resolve_language`).
+pub fn set_ui_language(setting: Language, host_locale: &str) -> Language {
+    let lang = resolve_language(setting, host_locale);
+    UI_LANG.store(if lang == Language::Ko { 1 } else { 2 }, Ordering::Relaxed);
+    lang
+}
+
+/// 현재 UI 언어. 미설정이면 `CONNECT_UI_LANG`, 그것도 없으면 영어.
+pub fn ui_language() -> Language {
+    match UI_LANG.load(Ordering::Relaxed) {
+        1 => Language::Ko,
+        2 => Language::En,
+        _ => std::env::var("CONNECT_UI_LANG")
+            .ok()
+            .and_then(|l| l.parse::<Language>().ok())
+            .map(|l| if l == Language::Auto { Language::En } else { l })
+            .unwrap_or(Language::En),
+    }
+}
+
+/// 두 언어 문구 중 현재 UI 언어에 맞는 쪽을 고른다 (사전 키가 없는 동적 문구용).
+pub fn tr(ko: &str, en: &str) -> String {
+    pick(ui_language(), ko, en)
+}
+
+/// `tr` 의 순수 형태 — 전역 상태 없이 언어를 직접 받는다.
+pub fn pick(lang: Language, ko: &str, en: &str) -> String {
+    if lang == Language::Ko { ko.to_string() } else { en.to_string() }
+}
 
 /// `auto` 해석 — 원본 `resolveLanguageSetting`.
 pub fn resolve_language(setting: Language, host_locale: &str) -> Language {
@@ -19,11 +54,7 @@ pub fn resolve_language(setting: Language, host_locale: &str) -> Language {
 
 /// 문구 번역. 모르는 문장은 원문 그대로.
 pub fn localize(message: &str) -> String {
-    let lang = std::env::var("CONNECT_UI_LANG")
-        .ok()
-        .and_then(|l| l.parse::<Language>().ok())
-        .unwrap_or(Language::En);
-    translate(message, lang)
+    translate(message, ui_language())
 }
 
 pub fn translate(message: &str, lang: Language) -> String {
@@ -91,6 +122,14 @@ mod tests {
             "알 수 없는 명령입니다: foo"
         );
         assert_eq!(translate("Unknown command: foo", Language::En), "Unknown command: foo");
+    }
+
+    #[test]
+    fn pick_follows_language() {
+        assert_eq!(pick(Language::Ko, "가", "a"), "가");
+        assert_eq!(pick(Language::En, "가", "a"), "a");
+        // auto 는 resolve_language 를 거친 뒤에만 의미가 있다 — 그대로 오면 영어로 본다.
+        assert_eq!(pick(Language::Auto, "가", "a"), "a");
     }
 
     #[test]

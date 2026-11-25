@@ -52,14 +52,25 @@ namespace ConnectCode.Vs2022.Options
             // Plan 143: 연결 확인도 같은 길을 탄다. 여기만 이름으로 띄우면 "확인은 되는데
             // 실행은 안 된다"(또는 그 반대)가 되고, 그때 어느 쪽을 믿을지 알 수 없다.
             // Plan 168 §14: 실행과 같은 Node — 같은 설정 파일로 판정한다.
-            var node = Engine.NodeLocator.LocateFor(configFile);
-            if (!node.Found)
+            // Rust 래퍼 exe 가 엔진이면 Node 없이 그 exe 를 직접 실행한다 (인자에도 cli.js 경로가 들어가지 않는다 —
+            // CliProcess.BuildDoctorArguments 와 같은 규칙). 그렇지 않으면 종전대로 번들 Node 로 cli.js 를 돌린다.
+            string fileName;
+            if (Engine.CliProcess.IsExecutableWrapper(cliPath))
             {
-                return new Result { Ran = false, ExitCode = -1, Output = Engine.NodeLocator.DescribeFailure(node) };
+                fileName = cliPath;
+            }
+            else
+            {
+                var node = Engine.NodeLocator.LocateFor(configFile);
+                if (!node.Found)
+                {
+                    return new Result { Ran = false, ExitCode = -1, Output = Engine.NodeLocator.DescribeFailure(node) };
+                }
+                fileName = node.Path;
             }
             var info = new ProcessStartInfo
             {
-                FileName = node.Path,
+                FileName = fileName,
                 Arguments = arguments,
                 WorkingDirectory = workingDirectory ?? Path.GetDirectoryName(cliPath),
                 UseShellExecute = false,

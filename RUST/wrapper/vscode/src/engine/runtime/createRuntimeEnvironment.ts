@@ -113,6 +113,8 @@ export interface RuntimeHostOptions {
    * `ToolExecutor` 로 그대로 간다. 없으면 대화(sessionId) 범위다.
    */
   isolatedWriteFreshness?: boolean;
+  /** Optional host-injected tools (e.g., Multi-Agent Management Mode `call_sub_agent`). */
+  extraTools?: ToolImplementation[];
   /**
    * 호스트가 판정한 "명시된 작업공간" 인가 (Plan 168 §5.1 · Plan 166 D-05). `false` 면 컨텍스트 저장소는 `no-workspace` 로 꺼진다 —
    * VSIX 의 `workspaceFolders` 가 비어 `process.cwd()` 로 물러난 루트, 데스크톱의 열린 작업공간 없음. 없으면 CLI 규칙(루트가 홈 ·
@@ -225,6 +227,9 @@ export async function createRuntimeEnvironment(options: RuntimeHostOptions) {
   };
   // Plan 169 §5.4: 게이트가 켜졌을 때만 read_file 스키마에 `byteOffset` 이 생긴다 — 꺼짐이면 스키마가 수정 전과 바이트 동일(V-29).
   for (const tool of createBaseTools({ readFileByteOffset: options.settings.toolOutput?.gate.enabled === true })) registerTool(tool);
+  if (options.extraTools?.length) {
+    for (const tool of options.extraTools) registerTool(tool);
+  }
   const claudeCompat = options.settings.compatibility.claudeCompat;
   const compatPaths = claudeCompat.enabled ? detectClaudeCompatPaths(options.workspaceRoot) : {};
   /*

@@ -7,8 +7,8 @@
     "type": "git",
     "url": "https://github.com/fallenstyner-kr/Connect-Code.git"
   },
-  "version": "1.0.1",
-  "coworkVersion": "1.0.1",
+  "version": "1.0.6",
+  "coworkVersion": "1.0.6",
   "description": "%connectCode.description%",
   "license": "MIT",
   "icon": "assets/icon.png",
@@ -48,6 +48,7 @@
     "package.nls.json",
     "package.nls.ko.json",
     "assets/icon.svg",
+    "assets/activitybar.svg",
     "assets/icon.png",
     "scripts/termux-smoke.mjs",
     "scripts/cli-steering-integration.mjs",
@@ -60,7 +61,8 @@
     "node_modules/undici/**",
     "node_modules/parse5/**",
     "resources/mcp/node/context-store/server.cjs",
-    "resources/mcp/node/context-store/LICENSE.txt"
+    "resources/mcp/node/context-store/LICENSE.txt",
+    "resources/skills/**"
   ],
   "scripts": {
     "checksums": "node scripts/generate-checksums.mjs",
@@ -144,7 +146,7 @@
         {
           "id": "connect-code-sidebar",
           "title": "Connect Code",
-          "icon": "assets/icon.svg"
+          "icon": "assets/activitybar.svg"
         }
       ]
     },

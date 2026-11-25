@@ -1,0 +1,1185 @@
+// Connect Code — 에이전트 관리 모드 (Single-Window 3-Pane Modal UI).
+// Desktop WebView2 · VS Code · VS 2022 공용 구조(호스트 브리지 자동 감지).
+// 버튼 클릭 시 모달 설정 창으로만 열리므로 기존 채팅 UI · 하네스 46/46 에 영향을 주지 않는다.
+(function () {
+  "use strict";
+  if (window.__connectAgentManagerUi) return;
+
+  function toKo(locale) {
+    return /^ko/i.test(String(locale || ""));
+  }
+  // 호스트가 고정한 로캘(`window.__connectLocale`, 설정 `language`)이 우선이고, 없으면(auto) OS 로캘을 따른다.
+  function detectKo() {
+    if (window.__connectLocale) return toKo(window.__connectLocale);
+    return toKo(navigator.language || "ko");
+  }
+  var ko = detectKo();
+
+  // 화면 언어가 바뀌면(설정 `language` 변경 → `i18n:update`) 열려 있는 창과 툴바 라벨을 즉시 새 언어로 다시 그린다.
+  function relabel() {
+    var title = ko ? "에이전트 관리 모드 (멀티에이전트 · 개별 서버 · Skills)" : "Agent Management Mode";
+    var bd = document.getElementById("connectAgentManagerModal");
+    if (bd) bd.setAttribute("aria-label", ko ? "에이전트 관리 모드" : "Agent Management Mode");
+    ["connectEnhAgentsBtn", "agentManagerButton"].forEach(function (id) {
+      var b = document.getElementById(id);
+      if (b) { b.title = title; b.setAttribute("aria-label", title); }
+    });
+    var chip = document.getElementById("ccAmLiveChip");
+    if (chip) chip.title = ko ? "실행 중인 멀티에이전트 상태 보기" : "View active multi-agent status";
+  }
+
+  function applyLanguage(locale) {
+    if (!locale) return; // 로캘을 안 실은 메시지는 무시 — 추정값을 덮어쓰지 않는다.
+    var next = toKo(locale);
+    var changed = next !== ko;
+    ko = next;
+    relabel();
+    if (changed && state.open) render();
+  }
+
+  function postHost(msg) {
+    if (window.__connectDesktopInternal && typeof window.__connectDesktopInternal.post === "function") {
+      window.__connectDesktopInternal.post(msg);
+      return;
+    }
+    if (window.__connectVscodeApi && typeof window.__connectVscodeApi.postMessage === "function") {
+      window.__connectVscodeApi.postMessage(msg);
+      return;
+    }
+    if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+      window.chrome.webview.postMessage(msg);
+      return;
+    }
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(msg));
+    }
+  }
+
+  function esc(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function deepClone(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
+  var state = {
+    open: false,
+    loading: false,
+    dirty: false,
+    configPath: "",
+    config: null,
+    availableSkills: [],
+    vramConflicts: [],
+    selectedId: "main_agent",
+    activeTab: "server", // server | skills | prompt
+    mobilePane: "list",  // list | map | inspector
+    nodeStatus: {},      // agentId -> { status, latencyMs, stage, message }
+    connTest: {},        // agentId -> { testing, ok, status, latencyMs, models, message }
+    modelsCache: {},     // agentId -> [modelId, ...]
+    skillFilter: "",
+    toast: null,
+    dragSkillIdx: -1,
+    focusSel: false      // 키보드 이동 뒤 다시 그린 목록에서 선택 카드에 포커스를 돌려준다
+  };
+
+  function ensureStyle() {
+    if (document.getElementById("connectAgentManagerStyle") || !document.head) return;
+    var s = document.createElement("style");
+    s.id = "connectAgentManagerStyle";
+    s.textContent =
+      ".cc-am-backdrop{position:fixed;inset:0;z-index:12500;background:rgba(4,8,15,.68);backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;padding:14px;box-sizing:border-box}" +
+      ".cc-am-backdrop.is-open{display:flex}" +
+      ".cc-am-win{width:min(1260px,96vw);height:min(840px,92vh);display:flex;flex-direction:column;border-radius:12px;border:1px solid var(--line,#2a3240);background:var(--panel,#141922);color:var(--text,#e6edf3);box-shadow:0 24px 64px rgba(0,0,0,.6);overflow:hidden;font-family:inherit;font-size:12.5px}" +
+      "body.vscode-light .cc-am-win{background:var(--panel,#ffffff);color:var(--text,#1e293b);box-shadow:0 20px 52px rgba(15,23,42,.25)}" +
+      /* Header */
+      ".cc-am-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;background:var(--panel-2,#1b2230);border-bottom:1px solid var(--line,#2a3240);flex:0 0 auto}" +
+      ".cc-am-title-wrap{display:flex;align-items:center;gap:10px;flex-wrap:wrap}" +
+      ".cc-am-title{font-size:14px;font-weight:700;display:flex;align-items:center;gap:6px}" +
+      ".cc-am-toggle{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:14px;border:1px solid var(--line,#2a3240);background:rgba(128,128,128,.08);cursor:pointer;font-size:11.5px;font-weight:600;user-select:none}" +
+      ".cc-am-toggle.is-on{border-color:#10b981;background:rgba(16,185,129,.16);color:#34d399}" +
+      "body.vscode-light .cc-am-toggle.is-on{color:#059669}" +
+      ".cc-am-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}" +
+      ".cc-am-btn{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:6px;border:1px solid var(--line,#2a3240);background:var(--panel,#141922);color:var(--text,#e6edf3);font:inherit;font-size:12px;font-weight:600;cursor:pointer}" +
+      ".cc-am-btn:hover{border-color:var(--accent,#28b6a6)}" +
+      ".cc-am-btn.is-primary{background:var(--accent,#28b6a6);border-color:var(--accent,#28b6a6);color:#041a18}" +
+      ".cc-am-btn.is-primary:hover{filter:brightness(1.06)}" +
+      ".cc-am-btn.is-danger{color:#f87171;border-color:rgba(248,113,113,.45)}" +
+      ".cc-am-btn.is-danger:hover{background:rgba(248,113,113,.14)}" +
+      ".cc-am-btn:disabled{opacity:.45;cursor:not-allowed}" +
+      /* Policy Strip */
+      ".cc-am-policy{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:7px 14px;background:rgba(128,128,128,.05);border-bottom:1px solid var(--line,#2a3240);font-size:11.5px;flex:0 0 auto}" +
+      ".cc-am-policy label{display:inline-flex;align-items:center;gap:5px;color:var(--muted,#94a3b8)}" +
+      ".cc-am-policy input[type='number']{width:54px;padding:2px 6px;border-radius:4px;border:1px solid var(--line,#2a3240);background:var(--panel,#141922);color:var(--text,#e6edf3);font:inherit}" +
+      ".cc-am-toast{margin-left:auto;padding:2px 9px;border-radius:10px;font-size:11px;font-weight:600}" +
+      ".cc-am-toast.is-ok{background:rgba(16,185,129,.18);color:#34d399}" +
+      ".cc-am-toast.is-err{background:rgba(248,113,113,.18);color:#f87171}" +
+      /* Mobile view tabs (<780px) */
+      ".cc-am-mobile-tabs{display:none;gap:4px;padding:6px 10px;background:var(--panel-2,#1b2230);border-bottom:1px solid var(--line,#2a3240);flex:0 0 auto}" +
+      ".cc-am-mtab{flex:1;padding:6px;border-radius:6px;border:1px solid var(--line,#2a3240);background:transparent;color:var(--muted,#94a3b8);font:inherit;font-size:12px;font-weight:600;cursor:pointer}" +
+      ".cc-am-mtab.is-active{background:rgba(40,182,166,.18);border-color:var(--accent,#28b6a6);color:var(--text,#e6edf3)}" +
+      /* 3-Pane Grid */
+      ".cc-am-body{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:25% 35% 40%;overflow:hidden}" +
+      "@media (max-width:780px){.cc-am-mobile-tabs{display:flex}.cc-am-body{grid-template-columns:1fr}.cc-am-pane{display:none!important}.cc-am-pane.is-mobile-active{display:flex!important}}" +
+      ".cc-am-pane{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}" +
+      ".cc-am-left{border-right:1px solid var(--line,#2a3240);background:var(--surface-sunken,#0f141c)}" +
+      "body.vscode-light .cc-am-left{background:var(--surface-sunken,#f8fafc)}" +
+      ".cc-am-center{border-right:1px solid var(--line,#2a3240);background:var(--panel,#141922);position:relative}" +
+      ".cc-am-right{background:var(--panel,#141922)}" +
+      ".cc-am-pane-head{padding:8px 12px;font-size:11.5px;font-weight:700;color:var(--muted,#94a3b8);border-bottom:1px solid var(--line,#2a3240);display:flex;align-items:center;justify-content:space-between;flex:0 0 auto}" +
+      ".cc-am-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px}" +
+      /* Left Pane Cards */
+      ".cc-am-card{padding:9px 10px;border-radius:8px;border:1px solid var(--line,#2a3240);background:var(--panel,#141922);cursor:pointer;display:flex;flex-direction:column;gap:4px;transition:border-color .12s,background .12s}" +
+      ".cc-am-card:hover{border-color:var(--accent,#28b6a6)}" +
+      ".cc-am-card.is-sel{border-color:var(--accent,#28b6a6);background:rgba(40,182,166,.12)}" +
+      ".cc-am-card.is-disabled{opacity:.58}" +
+      ".cc-am-card:focus-visible{outline:2px solid #28b6a6;outline-offset:1px}" +
+      ".cc-am-card-top{display:flex;align-items:center;justify-content:space-between;gap:6px}" +
+      ".cc-am-card-name{font-weight:700;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:6px}" +
+      ".cc-am-dot{width:8px;height:8px;border-radius:50%;flex:0 0 8px;background:#64748b}" +
+      ".cc-am-dot.st-running{background:#38bdf8;box-shadow:0 0 8px #38bdf8}" +
+      ".cc-am-dot.st-done,.cc-am-dot.st-ok{background:#10b981}" +
+      ".cc-am-dot.st-fallback{background:#f59e0b}" +
+      ".cc-am-dot.st-error{background:#ef4444}" +
+      ".cc-am-badge{padding:1px 6px;border-radius:10px;font-size:10px;font-weight:700;white-space:nowrap}" +
+      ".cc-am-badge.m-main{background:rgba(40,182,166,.2);color:#2dd4bf}" +
+      ".cc-am-badge.m-on{background:rgba(16,185,129,.2);color:#34d399}" +
+      ".cc-am-badge.m-auto{background:rgba(59,130,246,.2);color:#60a5fa}" +
+      ".cc-am-badge.m-off{background:rgba(107,114,128,.22);color:#9ca3af}" +
+      "body.vscode-light .cc-am-badge.m-main{color:#0f766e}body.vscode-light .cc-am-badge.m-on{color:#059669}body.vscode-light .cc-am-badge.m-auto{color:#2563eb}" +
+      ".cc-am-card-meta{font-size:11px;color:var(--muted,#94a3b8);display:flex;align-items:center;justify-content:space-between;gap:6px}" +
+      ".cc-am-div{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted,#94a3b8);padding:4px 2px 2px;border-bottom:1px dashed var(--line,#2a3240)}" +
+      /* Center Pane Graph */
+      ".cc-am-map-wrap{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;padding:10px;gap:8px}" +
+      ".cc-am-svg{width:100%;min-height:280px;flex:1 1 auto;border-radius:8px;border:1px solid var(--line,#2a3240);background:radial-gradient(circle at 50% 18%,rgba(40,182,166,.08),transparent 62%),var(--surface-sunken,#0f141c)}" +
+      "body.vscode-light .cc-am-svg{background:radial-gradient(circle at 50% 18%,rgba(40,182,166,.08),transparent 62%),#f8fafc}" +
+      ".cc-am-vram-warn{padding:8px 10px;border-radius:8px;border:1px solid rgba(245,158,11,.5);background:rgba(245,158,11,.12);color:#fbbf24;font-size:11.5px;line-height:1.45}" +
+      "body.vscode-light .cc-am-vram-warn{color:#b45309}" +
+      ".cc-am-legend{display:flex;flex-wrap:wrap;gap:10px;font-size:11px;color:var(--muted,#94a3b8);padding:2px 4px}" +
+      /* Right Inspector */
+      ".cc-am-insp-head{padding:10px 12px;border-bottom:1px solid var(--line,#2a3240);display:flex;flex-direction:column;gap:8px;flex:0 0 auto}" +
+      ".cc-am-row{display:flex;align-items:center;gap:8px}" +
+      ".cc-am-row > .cc-am-input,.cc-am-row > .cc-am-select{flex:1 1 auto;min-width:0}" +
+      ".cc-am-input,.cc-am-select,.cc-am-textarea{width:100%;min-width:0;max-width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid var(--line,#2a3240);background:var(--surface-sunken,#0f141c);color:var(--text,#e6edf3);font:inherit;font-size:12px}" +
+      "body.vscode-light .cc-am-input,body.vscode-light .cc-am-select,body.vscode-light .cc-am-textarea{background:#ffffff;color:#0f172a}" +
+      ".cc-am-textarea{font-family:ui-monospace,Consolas,monospace;min-height:170px;resize:vertical;line-height:1.45}" +
+      ".cc-am-seg{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:3px;border-radius:8px;background:var(--surface-sunken,#0f141c);border:1px solid var(--line,#2a3240)}" +
+      "body.vscode-light .cc-am-seg{background:#f1f5f9}" +
+      ".cc-am-seg-btn{padding:6px 4px;border-radius:6px;border:none;background:transparent;color:var(--muted,#94a3b8);font:inherit;font-size:11.5px;font-weight:700;cursor:pointer}" +
+      ".cc-am-seg-btn.is-on{background:rgba(16,185,129,.22);color:#34d399}" +
+      ".cc-am-seg-btn.is-auto{background:rgba(59,130,246,.22);color:#60a5fa}" +
+      ".cc-am-seg-btn.is-off{background:rgba(107,114,128,.26);color:var(--text,#e6edf3)}" +
+      ".cc-am-tabs{display:flex;gap:4px;padding:6px 12px 0;border-bottom:1px solid var(--line,#2a3240);flex:0 0 auto}" +
+      ".cc-am-tab{padding:6px 10px;border:none;border-bottom:2px solid transparent;background:transparent;color:var(--muted,#94a3b8);font:inherit;font-size:12px;font-weight:600;cursor:pointer}" +
+      ".cc-am-tab.is-active{color:var(--accent-fg,#28b6a6);border-bottom-color:var(--accent,#28b6a6)}" +
+      ".cc-am-grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}" +
+      ".cc-am-grid2 > *{min-width:0}" +
+      ".cc-am-field{display:flex;flex-direction:column;gap:4px;min-width:0}" +
+      ".cc-am-label{font-size:11px;font-weight:600;color:var(--muted,#94a3b8)}" +
+      ".cc-am-test-box{padding:8px 10px;border-radius:6px;border:1px solid var(--line,#2a3240);background:var(--surface-sunken,#0f141c);font-size:11.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}" +
+      "body.vscode-light .cc-am-test-box{background:#f8fafc}" +
+      /* Skills DnD & Library */
+      ".cc-am-skill-item{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:6px;border:1px solid var(--line,#2a3240);background:var(--surface-sunken,#0f141c);font-size:11.5px}" +
+      "body.vscode-light .cc-am-skill-item{background:#f8fafc}" +
+      ".cc-am-skill-item.is-drag-over{border-color:var(--accent,#28b6a6);background:rgba(40,182,166,.12)}" +
+      ".cc-am-drag-handle{cursor:grab;color:var(--muted,#94a3b8);user-select:none;font-weight:700}" +
+      ".cc-am-skill-info{flex:1 1 auto;min-width:0}" +
+      ".cc-am-skill-name{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      ".cc-am-skill-desc{font-size:10.5px;color:var(--muted,#94a3b8);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      ".cc-am-mini-btn{padding:2px 6px;border-radius:4px;border:1px solid var(--line,#2a3240);background:transparent;color:var(--text,#e6edf3);font-size:11px;cursor:pointer}" +
+      ".cc-am-mini-btn:hover{border-color:var(--accent,#28b6a6)}" +
+      /* Live multi-agent status chip in chat bar */
+      ".cc-am-live-chip{display:none;align-items:center;gap:6px;padding:3px 9px;border-radius:12px;border:1px solid var(--accent,#28b6a6);background:rgba(40,182,166,.14);color:var(--text,#e6edf3);font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap}" +
+      ".cc-am-live-chip.is-show{display:inline-flex}";
+    document.head.appendChild(s);
+  }
+
+  function getSelectedAgent() {
+    if (!state.config) return null;
+    if (state.selectedId === state.config.main_agent.id || state.selectedId === "main_agent") {
+      return { isMain: true, agent: state.config.main_agent };
+    }
+    var subs = state.config.sub_agents || [];
+    for (var i = 0; i < subs.length; i++) {
+      if (subs[i].id === state.selectedId) {
+        return { isMain: false, index: i, agent: subs[i] };
+      }
+    }
+    state.selectedId = state.config.main_agent.id;
+    return { isMain: true, agent: state.config.main_agent };
+  }
+
+  function showToast(text, isErr) {
+    state.toast = { text: text, isErr: !!isErr };
+    render();
+    setTimeout(function () {
+      if (state.toast && state.toast.text === text) {
+        state.toast = null;
+        render();
+      }
+    }, 3500);
+  }
+
+  function addSubAgent() {
+    if (!state.config) return;
+    var n = (state.config.sub_agents || []).length + 1;
+    var id = "sub_agent_" + Date.now().toString(36).slice(-5);
+    var mainSrv = state.config.main_agent && state.config.main_agent.server ? state.config.main_agent.server : {};
+    var sub = {
+      id: id,
+      name: (ko ? "서브 에이전트 " : "Sub-Agent ") + n,
+      description: ko ? "특정 도메인 작업을 전담 처리합니다." : "Handles specialized domain tasks.",
+      execution_mode: "AUTO",
+      execution_stage: "PARALLEL",
+      server: {
+        provider_type: mainSrv.provider_type || "openai_compatible",
+        base_url: mainSrv.base_url || "http://127.0.0.1:8000/v1",
+        api_key_ref: "",
+        model_id: mainSrv.model_id || "",
+        temperature: 0.2,
+        top_p: 0.9,
+        max_tokens: 2048,
+        context_window: 32768,
+        timeout_sec: 60
+      },
+      skills: [],
+      system_prompt: "",
+      max_retries: 2
+    };
+    state.config.sub_agents.push(sub);
+    state.selectedId = id;
+    state.mobilePane = "inspector";
+    state.dirty = true;
+    render();
+  }
+
+  function duplicateSubAgent(idx) {
+    if (!state.config || !state.config.sub_agents[idx]) return;
+    var copy = deepClone(state.config.sub_agents[idx]);
+    copy.id = "sub_agent_" + Date.now().toString(36).slice(-5);
+    copy.name = copy.name + (ko ? " (복사본)" : " (Copy)");
+    state.config.sub_agents.splice(idx + 1, 0, copy);
+    state.selectedId = copy.id;
+    state.dirty = true;
+    render();
+  }
+
+  function deleteSubAgent(idx) {
+    if (!state.config || !state.config.sub_agents[idx]) return;
+    state.config.sub_agents.splice(idx, 1);
+    state.selectedId = state.config.main_agent.id;
+    state.dirty = true;
+    render();
+  }
+
+  function ensureModalDom() {
+    ensureStyle();
+    var bd = document.getElementById("connectAgentManagerModal");
+    if (bd) return bd;
+    bd = document.createElement("div");
+    bd.id = "connectAgentManagerModal";
+    bd.className = "cc-am-backdrop";
+    bd.setAttribute("role", "dialog");
+    bd.setAttribute("aria-modal", "true");
+    bd.setAttribute("aria-label", ko ? "에이전트 관리 모드" : "Agent Management Mode");
+    bd.addEventListener("click", function (ev) {
+      if (ev.target === bd) closeModal();
+    });
+    document.body.appendChild(bd);
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && state.open) {
+        closeModal();
+      }
+    });
+    return bd;
+  }
+
+  function openModal() {
+    ensureModalDom();
+    state.open = true;
+    state.loading = true;
+    render();
+    postHost({ type: "agentManager:get" });
+  }
+
+  function closeModal() {
+    state.open = false;
+    var bd = document.getElementById("connectAgentManagerModal");
+    if (bd) bd.classList.remove("is-open");
+  }
+
+  function buildGraphSvg() {
+    if (!state.config) return "";
+    var main = state.config.main_agent;
+    var subs = state.config.sub_agents || [];
+    var w = 420;
+    var rowCount = Math.max(1, subs.length);
+    var h = Math.max(300, 145 + Math.ceil(rowCount / 2) * 102);
+    var mainX = w / 2;
+    var mainY = 58;
+    var mainSt = (state.nodeStatus[main.id] || {}).status || "idle";
+    var mainRing = mainSt === "running" ? "#38bdf8" : (mainSt === "error" ? "#ef4444" : "#28b6a6");
+
+    var edges = [];
+    var nodes = [];
+
+    // Main Node
+    var mainSelected = state.selectedId === main.id;
+    nodes.push(
+      '<g class="cc-am-gnode" data-agent-id="' + esc(main.id) + '" style="cursor:pointer">' +
+      '<rect x="' + (mainX - 115) + '" y="' + (mainY - 30) + '" width="230" height="60" rx="10" fill="' +
+      (mainSelected ? "rgba(40,182,166,0.22)" : "rgba(30,41,59,0.88)") +
+      '" stroke="' + mainRing + '" stroke-width="' + (mainSelected ? "2.4" : "1.5") + '"/>' +
+      '<circle cx="' + (mainX - 96) + '" cy="' + (mainY - 8) + '" r="5" fill="' + mainRing + '"/>' +
+      '<text x="' + (mainX - 84) + '" y="' + (mainY - 4) + '" fill="currentColor" font-size="12" font-weight="700">' + esc((main.name || "Main").slice(0, 22)) + '</text>' +
+      '<text x="' + (mainX - 96) + '" y="' + (mainY + 15) + '" fill="#94a3b8" font-size="10">' + esc((main.server && main.server.model_id) || "Default Model") + ' · ' + esc(mainSt) + '</text>' +
+      '</g>'
+    );
+
+    if (subs.length === 0) {
+      nodes.push(
+        '<text x="' + mainX + '" y="' + (mainY + 110) + '" text-anchor="middle" fill="#94a3b8" font-size="12">' +
+        esc(ko ? "하위 에이전트가 없습니다. [+ 하위 에이전트 추가]로 생성하세요." : "No sub-agents yet. Click [+ Add Sub-Agent].") +
+        '</text>'
+      );
+    } else {
+      subs.forEach(function (sub, i) {
+        var col = subs.length === 1 ? 0.5 : (i % 2 === 0 ? 0 : 1);
+        var row = Math.floor(i / 2);
+        var nx = subs.length === 1 ? w / 2 : (col === 0 ? 112 : w - 112);
+        var ny = 178 + row * 98;
+        var mode = sub.execution_mode || "AUTO";
+        var edgeColor = mode === "ALWAYS_ON" ? "#10b981" : (mode === "AUTO" ? "#3b82f6" : "#64748b");
+        var dash = mode === "ALWAYS_ON" ? "" : (mode === "AUTO" ? ' stroke-dasharray="6 4"' : ' stroke-dasharray="2 5"');
+        var opacity = mode === "DISABLED" ? "0.35" : "0.9";
+        var midY = (mainY + 30 + ny - 30) / 2;
+        edges.push(
+          '<path d="M ' + mainX + ' ' + (mainY + 30) + ' C ' + mainX + ' ' + midY + ', ' + nx + ' ' + midY + ', ' + nx + ' ' + (ny - 30) +
+          '" fill="none" stroke="' + edgeColor + '" stroke-width="1.8"' + dash + ' opacity="' + opacity + '"/>'
+        );
+        var labelTxt = mode === "ALWAYS_ON" ? (sub.execution_stage || "PRE") : (mode === "AUTO" ? "AUTO" : "OFF");
+        edges.push(
+          '<text x="' + ((mainX + nx) / 2) + '" y="' + (midY - 3) + '" text-anchor="middle" fill="' + edgeColor + '" font-size="9.5" font-weight="700" opacity="' + opacity + '">' + esc(labelTxt) + '</text>'
+        );
+
+        var st = state.nodeStatus[sub.id] || {};
+        var stName = st.status || "idle";
+        var stColor = stName === "running" ? "#38bdf8" : (stName === "done" ? "#10b981" : (stName === "fallback" ? "#f59e0b" : (stName === "error" ? "#ef4444" : edgeColor)));
+        var isSel = state.selectedId === sub.id;
+        var stSuffix = st.latencyMs != null ? (" " + st.latencyMs + "ms") : "";
+        nodes.push(
+          '<g class="cc-am-gnode" data-agent-id="' + esc(sub.id) + '" style="cursor:pointer" opacity="' + (mode === "DISABLED" ? "0.55" : "1") + '">' +
+          '<rect x="' + (nx - 92) + '" y="' + (ny - 28) + '" width="184" height="56" rx="9" fill="' +
+          (isSel ? "rgba(40,182,166,0.22)" : "rgba(30,41,59,0.86)") +
+          '" stroke="' + stColor + '" stroke-width="' + (isSel ? "2.4" : "1.5") + '"/>' +
+          '<circle cx="' + (nx - 76) + '" cy="' + (ny - 8) + '" r="4.5" fill="' + stColor + '"/>' +
+          '<text x="' + (nx - 66) + '" y="' + (ny - 4) + '" fill="currentColor" font-size="11.5" font-weight="700">' + esc((sub.name || sub.id).slice(0, 18)) + '</text>' +
+          '<text x="' + (nx - 76) + '" y="' + (ny + 14) + '" fill="#94a3b8" font-size="9.5">' + esc(((sub.server && sub.server.model_id) || "model").slice(0, 18)) + ' · ' + esc(stName + stSuffix) + '</text>' +
+          '</g>'
+        );
+      });
+    }
+
+    return '<svg class="cc-am-svg" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="xMidYMin meet">' + edges.join("") + nodes.join("") + '</svg>';
+  }
+
+  function render() {
+    var bd = document.getElementById("connectAgentManagerModal");
+    if (!bd) return;
+    if (!state.open) {
+      bd.classList.remove("is-open");
+      return;
+    }
+    bd.classList.add("is-open");
+
+    if (state.loading || !state.config) {
+      bd.innerHTML =
+        '<div class="cc-am-win"><div class="cc-am-head"><div class="cc-am-title">🤖 ' +
+        esc(ko ? "에이전트 관리 모드" : "Agent Management Mode") +
+        '</div><button type="button" class="cc-am-btn" id="ccAmCloseBtn">✕</button></div>' +
+        '<div style="padding:36px;text-align:center;color:var(--muted,#94a3b8)">' +
+        esc(ko ? "에이전트 설정을 불러오는 중..." : "Loading agents configuration...") +
+        '</div></div>';
+      var cb0 = bd.querySelector("#ccAmCloseBtn");
+      if (cb0) cb0.addEventListener("click", closeModal);
+      return;
+    }
+
+    var cfg = state.config;
+    var pol = cfg.routing_policy || {};
+    var sel = getSelectedAgent();
+    var agent = sel.agent;
+    var isMain = sel.isMain;
+    var srv = agent.server || {};
+    var testInfo = state.connTest[agent.id] || null;
+    var modelsList = state.modelsCache[agent.id] || (testInfo && testInfo.models) || [];
+
+    // Left pane list HTML
+    var mainSt = (state.nodeStatus[cfg.main_agent.id] || {}).status || "idle";
+    var leftHtml =
+      '<div role="listbox" aria-label="' + esc(ko ? "에이전트 목록" : "Agents") + '">' +
+      '<div class="cc-am-card' + (state.selectedId === cfg.main_agent.id ? " is-sel" : "") + '" data-select-id="' + esc(cfg.main_agent.id) + '" role="option" tabindex="' + (state.selectedId === cfg.main_agent.id ? "0" : "-1") + '" aria-selected="' + (state.selectedId === cfg.main_agent.id ? "true" : "false") + '">' +
+      '  <div class="cc-am-card-top">' +
+      '    <span class="cc-am-card-name"><span class="cc-am-dot st-' + esc(mainSt) + '"></span>' + esc(cfg.main_agent.name || "Main Orchestrator") + '</span>' +
+      '    <span class="cc-am-badge m-main">MAIN</span>' +
+      '  </div>' +
+      '  <div class="cc-am-card-meta"><span>' + esc((cfg.main_agent.server && cfg.main_agent.server.model_id) || (ko ? "기본 모델" : "Default")) + '</span><span>' + esc(ko ? "고정" : "Fixed") + '</span></div>' +
+      '</div>' +
+      '<div class="cc-am-div" role="presentation">' + esc(ko ? ("하위 에이전트 (" + cfg.sub_agents.length + ")") : ("Sub-Agents (" + cfg.sub_agents.length + ")")) + '</div>';
+
+    cfg.sub_agents.forEach(function (sub) {
+      var mode = sub.execution_mode || "AUTO";
+      var bCls = mode === "ALWAYS_ON" ? "m-on" : (mode === "AUTO" ? "m-auto" : "m-off");
+      var bLbl = mode === "ALWAYS_ON" ? (ko ? "사용" : "ON") : (mode === "AUTO" ? (ko ? "자동" : "AUTO") : (ko ? "비사용" : "OFF"));
+      var st = (state.nodeStatus[sub.id] || {}).status || "idle";
+      var skCount = (sub.skills || []).filter(function (k) { return k.enabled !== false; }).length;
+      var stageTag = mode === "ALWAYS_ON" ? (" · " + (sub.execution_stage || "PRE_PROCESS").replace("_PROCESS", "")) : "";
+      leftHtml +=
+        '<div class="cc-am-card' + (state.selectedId === sub.id ? " is-sel" : "") + (mode === "DISABLED" ? " is-disabled" : "") + '" data-select-id="' + esc(sub.id) + '" role="option" tabindex="' + (state.selectedId === sub.id ? "0" : "-1") + '" aria-selected="' + (state.selectedId === sub.id ? "true" : "false") + '">' +
+        '  <div class="cc-am-card-top">' +
+        '    <span class="cc-am-card-name"><span class="cc-am-dot st-' + esc(st) + '"></span>' + esc(sub.name || sub.id) + '</span>' +
+        '    <span class="cc-am-badge ' + bCls + '">' + esc(bLbl) + '</span>' +
+        '  </div>' +
+        '  <div class="cc-am-card-meta"><span>' + esc((sub.server && sub.server.model_id) || "-") + esc(stageTag) + '</span><span>Skills ' + skCount + '</span></div>' +
+        '</div>';
+    });
+
+    leftHtml += '</div><button type="button" class="cc-am-btn is-primary" id="ccAmAddSubLeft" style="justify-content:center;margin-top:4px">+ ' + esc(ko ? "하위 에이전트 추가" : "Add Sub-Agent") + '</button>';
+
+    // Center pane VRAM warnings
+    var vramHtml = "";
+    if (state.vramConflicts && state.vramConflicts.length > 0) {
+      vramHtml = '<div class="cc-am-vram-warn"><strong>⚠ ' + esc(ko ? "로컬 VRAM 충돌 감지" : "Local VRAM Contention Warning") + '</strong><br/>' +
+        state.vramConflicts.map(function (c) { return esc(c.message || c.hostKey); }).join("<br/>") + '</div>';
+    }
+
+    // Right inspector tab body
+    var rightTabBody = "";
+    if (state.activeTab === "server" || (isMain && state.activeTab === "skills")) {
+      var modelOpts = '<option value="">' + esc(ko ? "-- 모델 선택 또는 아래 입력 --" : "-- Select model or enter below --") + '</option>';
+      modelsList.forEach(function (m) {
+        modelOpts += '<option value="' + esc(m) + '"' + (srv.model_id === m ? " selected" : "") + '>' + esc(m) + '</option>';
+      });
+      var testBadge = "";
+      if (testInfo) {
+        if (testInfo.testing) {
+          testBadge = '<span>⏳ ' + esc(ko ? "연결 확인 중..." : "Testing connection...") + '</span>';
+        } else {
+          var badgeCol = testInfo.ok ? "#34d399" : "#f87171";
+          testBadge = '<span style="color:' + badgeCol + ';font-weight:700">' +
+            (testInfo.ok ? "● " : "✕ ") + esc(testInfo.message || testInfo.status) +
+            (testInfo.latencyMs != null ? (" (" + testInfo.latencyMs + "ms)") : "") + '</span>';
+        }
+      } else {
+        testBadge = '<span style="color:var(--muted,#94a3b8)">' + esc(ko ? "연결 테스트로 지연시간과 모델 목록을 확인하세요." : "Run Connection Test to probe latency & models.") + '</span>';
+      }
+
+      rightTabBody =
+        '<div class="cc-am-field">' +
+        '  <span class="cc-am-label">' + esc(ko ? "프로바이더 (Provider Type)" : "Provider Type") + '</span>' +
+        '  <select class="cc-am-select" id="ccAmProvider">' +
+        '    <option value="openai_compatible"' + (srv.provider_type === "openai_compatible" ? " selected" : "") + '>OpenAI-Compatible (vLLM / LM Studio / llama.cpp)</option>' +
+        '    <option value="ollama_native"' + (srv.provider_type === "ollama_native" ? " selected" : "") + '>Ollama Native (/api/chat · /api/tags)</option>' +
+        '    <option value="anthropic"' + (srv.provider_type === "anthropic" ? " selected" : "") + '>Anthropic (/v1/messages)</option>' +
+        '    <option value="gemini"' + (srv.provider_type === "gemini" ? " selected" : "") + '>Google Gemini</option>' +
+        '  </select>' +
+        '</div>' +
+        '<div class="cc-am-field">' +
+        '  <span class="cc-am-label">Base URL</span>' +
+        '  <input class="cc-am-input" id="ccAmBaseUrl" type="text" placeholder="http://127.0.0.1:8000/v1" value="' + esc(srv.base_url || "") + '"/>' +
+        '</div>' +
+        '<div class="cc-am-field">' +
+        '  <span class="cc-am-label">' + esc(ko ? "API Key 참조 (JSON에는 키체인/환경변수 참조만 저장)" : "API Key Ref (Keychain / env:VAR only)") + '</span>' +
+        '  <input class="cc-am-input" id="ccAmKeyRef" type="text" placeholder="' + esc(ko ? "keychain:agent_id 또는 env:OPENAI_API_KEY (로컬은 비움)" : "keychain:agent_id or env:OPENAI_API_KEY (empty for local)") + '" value="' + esc(srv.api_key_ref || "") + '"/>' +
+        '  <div class="cc-am-row" style="margin-top:4px">' +
+        '    <input class="cc-am-input" id="ccAmKeyRaw" type="password" placeholder="' + esc(ko ? "새 API 키 입력 (키체인 저장)" : "Enter API key & Save Secret") + '"/>' +
+        '    <button type="button" class="cc-am-btn" id="ccAmSaveSecretBtn" style="white-space:nowrap">🔐 ' + esc(ko ? "키체인 저장" : "Save Secret") + '</button>' +
+        '  </div>' +
+        '</div>' +
+        '<div class="cc-am-field">' +
+        '  <span class="cc-am-label">Model ID</span>' +
+        '  <div class="cc-am-row">' +
+        '    <select class="cc-am-select" id="ccAmModelSelect" style="flex:1">' + modelOpts + '</select>' +
+        '    <button type="button" class="cc-am-btn" id="ccAmFetchModelsBtn" style="white-space:nowrap">↻ ' + esc(ko ? "모델 조회" : "Models") + '</button>' +
+        '  </div>' +
+        '  <input class="cc-am-input" id="ccAmModelInput" type="text" placeholder="qwen2.5-coder:14b / gpt-4o" value="' + esc(srv.model_id || "") + '"/>' +
+        '</div>' +
+        '<div class="cc-am-grid2">' +
+        '  <div class="cc-am-field"><span class="cc-am-label">Temperature (0~2)</span><input class="cc-am-input" id="ccAmTemp" type="number" step="0.05" min="0" max="2" value="' + esc(srv.temperature != null ? srv.temperature : 0.2) + '"/></div>' +
+        '  <div class="cc-am-field"><span class="cc-am-label">Top P (0~1)</span><input class="cc-am-input" id="ccAmTopP" type="number" step="0.05" min="0" max="1" value="' + esc(srv.top_p != null ? srv.top_p : 0.9) + '"/></div>' +
+        '  <div class="cc-am-field"><span class="cc-am-label">Max Tokens</span><input class="cc-am-input" id="ccAmMaxTok" type="number" min="64" max="200000" value="' + esc(srv.max_tokens != null ? srv.max_tokens : 2048) + '"/></div>' +
+        '  <div class="cc-am-field"><span class="cc-am-label">Context Window</span><input class="cc-am-input" id="ccAmCtxWin" type="number" min="1024" max="2000000" value="' + esc(srv.context_window != null ? srv.context_window : 32768) + '"/></div>' +
+        '</div>' +
+        '<div class="cc-am-test-box">' +
+        '  <div style="flex:1;min-width:140px">' + testBadge + '</div>' +
+        '  <button type="button" class="cc-am-btn is-primary" id="ccAmTestConnBtn">⚡ ' + esc(ko ? "연결 테스트" : "Test Connection") + '</button>' +
+        '</div>';
+    } else if (state.activeTab === "skills" && !isMain) {
+      var bound = (agent.skills || []).slice().sort(function (a, b) { return (a.priority || 0) - (b.priority || 0); });
+      var boundPaths = {};
+      bound.forEach(function (b) { boundPaths[(b.source_path || "").toLowerCase()] = true; boundPaths[(b.skill_id || "").toLowerCase()] = true; });
+
+      var boundHtml = bound.length === 0
+        ? '<div style="padding:10px;border:1px dashed var(--line,#2a3240);border-radius:6px;color:var(--muted,#94a3b8);text-align:center">' + esc(ko ? "장착된 스킬이 없습니다. 아래 라이브러리에서 체크하거나 .md 파일을 업로드하세요." : "No bound skills. Check skills below or upload a .md file.") + '</div>'
+        : bound.map(function (sk, idx) {
+            return (
+              '<div class="cc-am-skill-item" draggable="true" data-skill-idx="' + idx + '">' +
+              '  <span class="cc-am-drag-handle" title="Drag to reorder">☰</span>' +
+              '  <input type="checkbox" class="cc-am-sk-en" data-skill-idx="' + idx + '"' + (sk.enabled !== false ? " checked" : "") + '/>' +
+              '  <div class="cc-am-skill-info">' +
+              '    <div class="cc-am-skill-name">#' + (idx + 1) + ' ' + esc(sk.skill_id) + '</div>' +
+              '    <div class="cc-am-skill-desc">' + esc(sk.source_path) + '</div>' +
+              '  </div>' +
+              '  <button type="button" class="cc-am-mini-btn cc-am-sk-up" data-skill-idx="' + idx + '"' + (idx === 0 ? " disabled" : "") + '>↑</button>' +
+              '  <button type="button" class="cc-am-mini-btn cc-am-sk-dn" data-skill-idx="' + idx + '"' + (idx === bound.length - 1 ? " disabled" : "") + '>↓</button>' +
+              '  <button type="button" class="cc-am-mini-btn cc-am-sk-rm" data-skill-idx="' + idx + '">✕</button>' +
+              '</div>'
+            );
+          }).join("");
+
+      var filterLower = (state.skillFilter || "").trim().toLowerCase();
+      var libFiltered = (state.availableSkills || []).filter(function (m) {
+        if (!filterLower) return true;
+        return (m.name || "").toLowerCase().indexOf(filterLower) >= 0 ||
+               (m.skill_id || "").toLowerCase().indexOf(filterLower) >= 0 ||
+               (m.description || "").toLowerCase().indexOf(filterLower) >= 0;
+      });
+
+      var libHtml = libFiltered.length === 0
+        ? '<div style="color:var(--muted,#94a3b8);padding:8px">' + esc(ko ? "발견된 스킬이 없습니다." : "No skills discovered.") + '</div>'
+        : libFiltered.map(function (m, i) {
+            var isBound = !!(boundPaths[(m.source_path || "").toLowerCase()] || boundPaths[(m.skill_id || "").toLowerCase()]);
+            var trig = (m.triggers && m.triggers.length) ? (" · triggers: " + m.triggers.slice(0, 3).join(", ")) : "";
+            return (
+              '<label class="cc-am-skill-item" style="cursor:pointer">' +
+              '  <input type="checkbox" class="cc-am-lib-chk" data-lib-idx="' + i + '"' + (isBound ? " checked" : "") + '/>' +
+              '  <div class="cc-am-skill-info">' +
+              '    <div class="cc-am-skill-name">' + esc(m.name || m.skill_id) + ' <span style="font-weight:400;color:var(--muted,#94a3b8)">(' + esc(m.skill_id) + ')</span></div>' +
+              '    <div class="cc-am-skill-desc">' + esc((m.description || m.source_path) + trig) + '</div>' +
+              '  </div>' +
+              '</label>'
+            );
+          }).join("");
+
+      rightTabBody =
+        '<div class="cc-am-row" style="justify-content:space-between">' +
+        '  <span class="cc-am-label">' + esc(ko ? "장착된 Skills (드래그 또는 ↑↓로 우선순위 정렬)" : "Bound Skills (Drag or ↑↓ to reorder priority)") + '</span>' +
+        '  <button type="button" class="cc-am-btn" id="ccAmUploadSkillBtn">+ ' + esc(ko ? ".md 스킬 업로드" : "Upload .md Skill") + '</button>' +
+        '  <input type="file" id="ccAmSkillFileInput" accept=".md,text/markdown" style="display:none"/>' +
+        '</div>' +
+        '<div style="display:flex;flex-direction:column;gap:5px" id="ccAmBoundSkillsList">' + boundHtml + '</div>' +
+        '<div class="cc-am-div" style="margin-top:6px">' + esc(ko ? "스킬 라이브러리 (" + state.availableSkills.length + ")" : "Skill Library (" + state.availableSkills.length + ")") + '</div>' +
+        '<input class="cc-am-input" id="ccAmSkillSearch" type="text" placeholder="' + esc(ko ? "스킬 검색..." : "Search skills...") + '" value="' + esc(state.skillFilter) + '"/>' +
+        '<div style="display:flex;flex-direction:column;gap:5px">' + libHtml + '</div>';
+    } else {
+      // Tab 3: System Prompt & Constraints
+      var reqTools = [];
+      if (!isMain) {
+        var bSet = {};
+        (agent.skills || []).forEach(function (sk) {
+          if (sk.enabled === false) return;
+          (state.availableSkills || []).forEach(function (m) {
+            if (m.skill_id === sk.skill_id || m.source_path === sk.source_path) {
+              (m.required_tools || []).forEach(function (t) {
+                if (!bSet[t]) { bSet[t] = true; reqTools.push(t); }
+              });
+            }
+          });
+        });
+      }
+      rightTabBody =
+        '<div class="cc-am-field">' +
+        '  <span class="cc-am-label">' + esc(ko ? "시스템 프롬프트 / 페르소나 지시문" : "System Prompt / Persona Instructions") + '</span>' +
+        '  <textarea class="cc-am-textarea" id="ccAmSysPrompt" placeholder="' + esc(ko ? "이 에이전트의 역할, 제약, 출력 형식을 지시합니다..." : "Define persona, constraints, and output format...") + '">' + esc(agent.system_prompt || "") + '</textarea>' +
+        '</div>' +
+        '<div class="cc-am-grid2">' +
+        '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "타임아웃 (초)" : "Timeout (sec)") + '</span><input class="cc-am-input" id="ccAmTimeout" type="number" min="5" max="600" value="' + esc(srv.timeout_sec != null ? srv.timeout_sec : 60) + '"/></div>' +
+        (!isMain
+          ? '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "최대 재시도 (Max Retries)" : "Max Retries") + '</span><input class="cc-am-input" id="ccAmRetries" type="number" min="0" max="5" value="' + esc(agent.max_retries != null ? agent.max_retries : 2) + '"/></div>'
+          : '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "역할" : "Role") + '</span><input class="cc-am-input" type="text" value="Orchestrator (Fixed)" disabled/></div>') +
+        '</div>' +
+        (!isMain
+          ? '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "바인딩 스킬 요구 도구 (required_tools)" : "Required Tools from Bound Skills") + '</span>' +
+            '<div class="cc-am-test-box">' + esc(reqTools.length ? reqTools.join(", ") : (ko ? "없음 (순수 텍스트/분석 격리 실행)" : "None (isolated text/analysis)")) + '</div></div>'
+          : "");
+    }
+
+    // Mode segment (Sub-agent only)
+    var modeHtml = "";
+    if (!isMain) {
+      var m = agent.execution_mode || "AUTO";
+      var stg = agent.execution_stage || "PRE_PROCESS";
+      modeHtml =
+        '<div class="cc-am-seg" role="radiogroup" aria-label="Execution Mode">' +
+        '  <button type="button" class="cc-am-seg-btn' + (m === "ALWAYS_ON" ? " is-on" : "") + '" data-set-mode="ALWAYS_ON">' + esc(ko ? "사용 (ON)" : "ALWAYS ON") + '</button>' +
+        '  <button type="button" class="cc-am-seg-btn' + (m === "AUTO" ? " is-auto" : "") + '" data-set-mode="AUTO">' + esc(ko ? "자동선택 (AUTO)" : "AUTO") + '</button>' +
+        '  <button type="button" class="cc-am-seg-btn' + (m === "DISABLED" ? " is-off" : "") + '" data-set-mode="DISABLED">' + esc(ko ? "비사용 (OFF)" : "DISABLED") + '</button>' +
+        '</div>' +
+        (m === "ALWAYS_ON"
+          ? '<div class="cc-am-row"><span class="cc-am-label" style="white-space:nowrap">' + esc(ko ? "실행 단계" : "Stage") + '</span>' +
+            '<select class="cc-am-select" id="ccAmStageSelect">' +
+            '  <option value="PRE_PROCESS"' + (stg === "PRE_PROCESS" ? " selected" : "") + '>' + esc(ko ? "PRE_PROCESS — 메인 호출 전 사전 처리" : "PRE_PROCESS — Before main") + '</option>' +
+            '  <option value="PARALLEL"' + (stg === "PARALLEL" ? " selected" : "") + '>' + esc(ko ? "PARALLEL — 메인과 동시 병렬 실행" : "PARALLEL — Concurrent with main") + '</option>' +
+            '  <option value="POST_PROCESS"' + (stg === "POST_PROCESS" ? " selected" : "") + '>' + esc(ko ? "POST_PROCESS — 메인 초안 사후 검증" : "POST_PROCESS — Post-verify draft") + '</option>' +
+            '</select></div>'
+          : "");
+    }
+
+    bd.innerHTML =
+      '<div class="cc-am-win">' +
+      '  <div class="cc-am-head">' +
+      '    <div class="cc-am-title-wrap">' +
+      '      <span class="cc-am-title">🤖 ' + esc(ko ? "에이전트 관리 모드" : "Agent Management Mode") + (state.dirty ? ' <span style="color:#fbbf24;font-size:11px">●</span>' : "") + '</span>' +
+      '      <label class="cc-am-toggle' + (cfg.enabled ? " is-on" : "") + '" id="ccAmMasterToggle">' +
+      '        <input type="checkbox" id="ccAmEnabledChk"' + (cfg.enabled ? " checked" : "") + ' style="margin:0"/>' +
+      '        <span>' + esc(cfg.enabled ? (ko ? "멀티에이전트 활성" : "Multi-Agent ON") : (ko ? "비활성 (단일 모드)" : "Disabled (Single)")) + '</span>' +
+      '      </label>' +
+      '    </div>' +
+      '    <div class="cc-am-actions">' +
+      '      <button type="button" class="cc-am-btn" id="ccAmAddSubTop">+ ' + esc(ko ? "하위 에이전트 추가" : "Add Sub-Agent") + '</button>' +
+      '      <button type="button" class="cc-am-btn" id="ccAmImportBtn">' + esc(ko ? "불러오기" : "Import") + '</button>' +
+      '      <input type="file" id="ccAmImportInput" accept=".json,application/json" style="display:none"/>' +
+      '      <button type="button" class="cc-am-btn" id="ccAmExportBtn">' + esc(ko ? "내보내기" : "Export") + '</button>' +
+      '      <button type="button" class="cc-am-btn is-primary" id="ccAmSaveBtn">💾 ' + esc(ko ? "저장" : "Save") + '</button>' +
+      '      <button type="button" class="cc-am-btn" id="ccAmCloseBtn" title="ESC">✕</button>' +
+      '    </div>' +
+      '  </div>' +
+      '  <div class="cc-am-policy">' +
+      '    <label>' + esc(ko ? "최대 병렬" : "Max Parallel") + ' <input type="number" id="ccAmPolPar" min="1" max="16" value="' + esc(pol.max_parallel_sub_agents || 3) + '"/></label>' +
+      '    <label>' + esc(ko ? "기본 타임아웃(초)" : "Default Timeout(s)") + ' <input type="number" id="ccAmPolTo" min="5" max="600" value="' + esc(pol.sub_agent_timeout_sec || 60) + '"/></label>' +
+      '    <label><input type="checkbox" id="ccAmPolFb"' + (pol.fallback_to_main_on_sub_error !== false ? " checked" : "") + '/> ' + esc(ko ? "서브 오류 시 메인 폴백" : "Fallback to Main") + '</label>' +
+      '    <label><input type="checkbox" id="ccAmPolVram"' + (pol.serialize_same_host_different_models !== false ? " checked" : "") + '/> ' + esc(ko ? "동일 호스트 VRAM 순차 큐" : "VRAM Host Queue") + '</label>' +
+      (state.toast ? '<span class="cc-am-toast ' + (state.toast.isErr ? "is-err" : "is-ok") + '">' + esc(state.toast.text) + '</span>' : "") +
+      '  </div>' +
+      '  <div class="cc-am-mobile-tabs">' +
+      '    <button type="button" class="cc-am-mtab' + (state.mobilePane === "list" ? " is-active" : "") + '" data-mpane="list">' + esc(ko ? "목록" : "List") + '</button>' +
+      '    <button type="button" class="cc-am-mtab' + (state.mobilePane === "map" ? " is-active" : "") + '" data-mpane="map">' + esc(ko ? "연결 맵" : "Graph") + '</button>' +
+      '    <button type="button" class="cc-am-mtab' + (state.mobilePane === "inspector" ? " is-active" : "") + '" data-mpane="inspector">' + esc(ko ? "상세 설정" : "Inspector") + '</button>' +
+      '  </div>' +
+      '  <div class="cc-am-body">' +
+      '    <section class="cc-am-pane cc-am-left' + (state.mobilePane === "list" ? " is-mobile-active" : "") + '">' +
+      '      <div class="cc-am-pane-head"><span>' + esc(ko ? "에이전트 계층 트리" : "Agent Hierarchy") + '</span></div>' +
+      '      <div class="cc-am-scroll">' + leftHtml + '</div>' +
+      '    </section>' +
+      '    <section class="cc-am-pane cc-am-center' + (state.mobilePane === "map" ? " is-mobile-active" : "") + '">' +
+      '      <div class="cc-am-pane-head"><span>' + esc(ko ? "비주얼 연결 맵 · 실시간 상태" : "Visual Connection Map") + '</span><span style="font-weight:400">' + esc(ko ? "노드 클릭 시 편집" : "Click node to edit") + '</span></div>' +
+      '      <div class="cc-am-map-wrap">' +
+      buildGraphSvg() +
+      vramHtml +
+      '        <div class="cc-am-legend">' +
+      '          <span><strong style="color:#10b981">━━</strong> ' + esc(ko ? "사용(ON)" : "ALWAYS ON") + '</span>' +
+      '          <span><strong style="color:#3b82f6">╌╌</strong> ' + esc(ko ? "자동선택(AUTO)" : "AUTO") + '</span>' +
+      '          <span><strong style="color:#64748b">···</strong> ' + esc(ko ? "비사용(OFF · 토큰 0)" : "DISABLED") + '</span>' +
+      '        </div>' +
+      '      </div>' +
+      '    </section>' +
+      '    <section class="cc-am-pane cc-am-right' + (state.mobilePane === "inspector" ? " is-mobile-active" : "") + '">' +
+      '      <div class="cc-am-insp-head">' +
+      '        <div class="cc-am-row">' +
+      '          <input class="cc-am-input" id="ccAmAgentName" type="text" style="font-weight:700" value="' + esc(agent.name || "") + '" placeholder="' + esc(ko ? "에이전트 이름" : "Agent Name") + '"/>' +
+      (!isMain
+        ? '<button type="button" class="cc-am-btn" id="ccAmDupBtn" title="' + esc(ko ? "복제" : "Duplicate") + '">⧉</button>' +
+          '<button type="button" class="cc-am-btn is-danger" id="ccAmDelBtn" title="' + esc(ko ? "삭제" : "Delete") + '">🗑</button>'
+        : '<span class="cc-am-badge m-main" style="padding:4px 8px">MAIN</span>') +
+      '        </div>' +
+      (!isMain
+        ? '<input class="cc-am-input" id="ccAmAgentDesc" type="text" value="' + esc(agent.description || "") + '" placeholder="' + esc(ko ? "역할 설명 (AUTO 라우팅 시 메인 LLM에 제공)" : "Role description (used for AUTO routing)") + '"/>'
+        : '') +
+      modeHtml +
+      '      </div>' +
+      '      <div class="cc-am-tabs">' +
+      '        <button type="button" class="cc-am-tab' + (state.activeTab === "server" ? " is-active" : "") + '" data-tab="server">' + esc(ko ? "서버 설정" : "Server") + '</button>' +
+      (!isMain ? '<button type="button" class="cc-am-tab' + (state.activeTab === "skills" ? " is-active" : "") + '" data-tab="skills">Skills (' + (agent.skills || []).filter(function (x) { return x.enabled !== false; }).length + ')</button>' : "") +
+      '        <button type="button" class="cc-am-tab' + (state.activeTab === "prompt" ? " is-active" : "") + '" data-tab="prompt">' + esc(ko ? "시스템 프롬프트 & 제약" : "Prompt & Limits") + '</button>' +
+      '      </div>' +
+      '      <div class="cc-am-scroll">' + rightTabBody + '</div>' +
+      '    </section>' +
+      '  </div>' +
+      '</div>';
+
+    bindEvents(bd, sel);
+  }
+
+  function bindEvents(bd, sel) {
+    var cfg = state.config;
+    var agent = sel.agent;
+    var isMain = sel.isMain;
+
+    var closeBtn = bd.querySelector("#ccAmCloseBtn");
+    if (closeBtn) closeBtn.addEventListener("click", closeModal);
+
+    var enChk = bd.querySelector("#ccAmEnabledChk");
+    if (enChk) enChk.addEventListener("change", function () {
+      cfg.enabled = !!enChk.checked;
+      state.dirty = true;
+      render();
+    });
+
+    ["#ccAmAddSubTop", "#ccAmAddSubLeft"].forEach(function (q) {
+      var b = bd.querySelector(q);
+      if (b) b.addEventListener("click", addSubAgent);
+    });
+
+    var saveBtn = bd.querySelector("#ccAmSaveBtn");
+    if (saveBtn) saveBtn.addEventListener("click", function () {
+      postHost({ type: "agentManager:save", config: cfg });
+    });
+
+    var exportBtn = bd.querySelector("#ccAmExportBtn");
+    if (exportBtn) exportBtn.addEventListener("click", function () {
+      var blob = new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = "agents_config.json";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      showToast(ko ? "agents_config.json 내보내기 완료 (키체인 참조만 포함)" : "Exported agents_config.json", false);
+    });
+
+    var impBtn = bd.querySelector("#ccAmImportBtn");
+    var impIn = bd.querySelector("#ccAmImportInput");
+    if (impBtn && impIn) {
+      impBtn.addEventListener("click", function () { impIn.click(); });
+      impIn.addEventListener("change", function () {
+        var f = impIn.files && impIn.files[0];
+        if (!f) return;
+        var reader = new FileReader();
+        reader.onload = function () {
+          try {
+            var parsed = JSON.parse(String(reader.result || "{}"));
+            if (!parsed || !parsed.main_agent) throw new Error("main_agent missing");
+            state.config = parsed;
+            state.selectedId = parsed.main_agent.id || "main_agent";
+            state.dirty = true;
+            showToast(ko ? "설정을 불러왔습니다. [저장]을 눌러 적용하세요." : "Imported config. Click Save to apply.", false);
+          } catch (e) {
+            showToast((ko ? "JSON 불러오기 실패: " : "Import failed: ") + e.message, true);
+          }
+        };
+        reader.readAsText(f);
+      });
+    }
+
+    // Policy controls
+    var pPar = bd.querySelector("#ccAmPolPar");
+    var pTo = bd.querySelector("#ccAmPolTo");
+    var pFb = bd.querySelector("#ccAmPolFb");
+    var pVram = bd.querySelector("#ccAmPolVram");
+    if (pPar) pPar.addEventListener("change", function () { cfg.routing_policy.max_parallel_sub_agents = Math.max(1, Math.min(16, parseInt(pPar.value, 10) || 3)); state.dirty = true; });
+    if (pTo) pTo.addEventListener("change", function () { cfg.routing_policy.sub_agent_timeout_sec = Math.max(5, Math.min(600, parseInt(pTo.value, 10) || 60)); state.dirty = true; });
+    if (pFb) pFb.addEventListener("change", function () { cfg.routing_policy.fallback_to_main_on_sub_error = !!pFb.checked; state.dirty = true; });
+    if (pVram) pVram.addEventListener("change", function () { cfg.routing_policy.serialize_same_host_different_models = !!pVram.checked; state.dirty = true; });
+
+    // 목록 키보드 접근성 — ArrowUp/Down/Home/End 로 이동, Enter/Space 로 선택(role="listbox").
+    var kbIds = [cfg.main_agent.id].concat((cfg.sub_agents || []).map(function (s) { return s.id; }));
+    bd.querySelectorAll(".cc-am-card[data-select-id]").forEach(function (card) {
+      if (state.focusSel && card.getAttribute("data-select-id") === state.selectedId) {
+        state.focusSel = false;
+        card.focus();
+      }
+      card.addEventListener("keydown", function (ev) {
+        var cur = kbIds.indexOf(card.getAttribute("data-select-id"));
+        var nxt = -1;
+        if (ev.key === "ArrowDown") nxt = Math.min(kbIds.length - 1, cur + 1);
+        else if (ev.key === "ArrowUp") nxt = Math.max(0, cur - 1);
+        else if (ev.key === "Home") nxt = 0;
+        else if (ev.key === "End") nxt = kbIds.length - 1;
+        if (nxt >= 0) {
+          ev.preventDefault();
+          if (nxt !== cur) {
+            state.selectedId = kbIds[nxt];
+            if (state.selectedId === cfg.main_agent.id && state.activeTab === "skills") state.activeTab = "server";
+            state.focusSel = true;
+            render();
+          }
+        } else if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          card.click();
+        }
+      });
+    });
+    // Mobile pane tabs
+    bd.querySelectorAll("[data-mpane]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.mobilePane = btn.getAttribute("data-mpane") || "list";
+        render();
+      });
+    });
+
+    // Select agent from cards or SVG nodes
+    bd.querySelectorAll("[data-select-id], .cc-am-gnode").forEach(function (elNode) {
+      elNode.addEventListener("click", function () {
+        var id = elNode.getAttribute("data-select-id") || elNode.getAttribute("data-agent-id");
+        if (id) {
+          state.selectedId = id;
+          if (id === cfg.main_agent.id && state.activeTab === "skills") state.activeTab = "server";
+          state.mobilePane = "inspector";
+          render();
+        }
+      });
+    });
+
+    // Inspector header inputs
+    var nameIn = bd.querySelector("#ccAmAgentName");
+    if (nameIn) nameIn.addEventListener("input", function () { agent.name = nameIn.value; state.dirty = true; });
+    var descIn = bd.querySelector("#ccAmAgentDesc");
+    if (descIn) descIn.addEventListener("input", function () { agent.description = descIn.value; state.dirty = true; });
+
+    var dupBtn = bd.querySelector("#ccAmDupBtn");
+    if (dupBtn && !isMain) dupBtn.addEventListener("click", function () { duplicateSubAgent(sel.index); });
+    var delBtn = bd.querySelector("#ccAmDelBtn");
+    if (delBtn && !isMain) delBtn.addEventListener("click", function () { deleteSubAgent(sel.index); });
+
+    // Mode segment buttons
+    bd.querySelectorAll("[data-set-mode]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        agent.execution_mode = btn.getAttribute("data-set-mode");
+        state.dirty = true;
+        render();
+      });
+    });
+    var stgSel = bd.querySelector("#ccAmStageSelect");
+    if (stgSel) stgSel.addEventListener("change", function () {
+      agent.execution_stage = stgSel.value;
+      state.dirty = true;
+      render();
+    });
+
+    // Inspector tabs
+    bd.querySelectorAll("[data-tab]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.activeTab = btn.getAttribute("data-tab") || "server";
+        render();
+      });
+    });
+
+    // Tab 1: Server
+    var prov = bd.querySelector("#ccAmProvider");
+    var burl = bd.querySelector("#ccAmBaseUrl");
+    var kref = bd.querySelector("#ccAmKeyRef");
+    var kraw = bd.querySelector("#ccAmKeyRaw");
+    var saveSecBtn = bd.querySelector("#ccAmSaveSecretBtn");
+    var msel = bd.querySelector("#ccAmModelSelect");
+    var minp = bd.querySelector("#ccAmModelInput");
+    var temp = bd.querySelector("#ccAmTemp");
+    var topp = bd.querySelector("#ccAmTopP");
+    var maxt = bd.querySelector("#ccAmMaxTok");
+    var ctxw = bd.querySelector("#ccAmCtxWin");
+    var testBtn = bd.querySelector("#ccAmTestConnBtn");
+    var fetchBtn = bd.querySelector("#ccAmFetchModelsBtn");
+
+    if (prov) prov.addEventListener("change", function () { agent.server.provider_type = prov.value; state.dirty = true; });
+    if (burl) burl.addEventListener("input", function () { agent.server.base_url = burl.value.trim(); state.dirty = true; });
+    if (kref) kref.addEventListener("input", function () { agent.server.api_key_ref = kref.value.trim(); state.dirty = true; });
+    if (saveSecBtn && kraw) saveSecBtn.addEventListener("click", function () {
+      var rawVal = kraw.value.trim();
+      postHost({ type: "agentManager:saveSecret", agentId: agent.id, apiKey: rawVal });
+      kraw.value = "";
+    });
+    if (msel && minp) {
+      msel.addEventListener("change", function () {
+        if (msel.value) {
+          agent.server.model_id = msel.value;
+          minp.value = msel.value;
+          state.dirty = true;
+        }
+      });
+      minp.addEventListener("input", function () { agent.server.model_id = minp.value.trim(); state.dirty = true; });
+    }
+    if (temp) temp.addEventListener("change", function () { agent.server.temperature = parseFloat(temp.value) || 0.2; state.dirty = true; });
+    if (topp) topp.addEventListener("change", function () { agent.server.top_p = parseFloat(topp.value) || 0.9; state.dirty = true; });
+    if (maxt) maxt.addEventListener("change", function () { agent.server.max_tokens = parseInt(maxt.value, 10) || 2048; state.dirty = true; });
+    if (ctxw) ctxw.addEventListener("change", function () { agent.server.context_window = parseInt(ctxw.value, 10) || 32768; state.dirty = true; });
+
+    function triggerProbe() {
+      state.connTest[agent.id] = { testing: true };
+      render();
+      postHost({ type: "agentManager:testConnection", agentId: agent.id, server: agent.server });
+    }
+    if (testBtn) testBtn.addEventListener("click", triggerProbe);
+    if (fetchBtn) fetchBtn.addEventListener("click", triggerProbe);
+
+    // Tab 2: Skills
+    var upBtn = bd.querySelector("#ccAmUploadSkillBtn");
+    var upIn = bd.querySelector("#ccAmSkillFileInput");
+    if (upBtn && upIn) {
+      upBtn.addEventListener("click", function () { upIn.click(); });
+      upIn.addEventListener("change", function () {
+        var f = upIn.files && upIn.files[0];
+        if (!f) return;
+        var reader = new FileReader();
+        reader.onload = function () {
+          postHost({
+            type: "agentManager:importSkill",
+            agentId: agent.id,
+            fileName: f.name,
+            content: String(reader.result || "")
+          });
+        };
+        reader.readAsText(f);
+      });
+    }
+
+    var skSearch = bd.querySelector("#ccAmSkillSearch");
+    if (skSearch) skSearch.addEventListener("input", function () {
+      state.skillFilter = skSearch.value;
+      render();
+      var again = bd.querySelector("#ccAmSkillSearch");
+      if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+    });
+
+    function normalizePriorities() {
+      agent.skills.forEach(function (s, i) { s.priority = i + 1; });
+      state.dirty = true;
+    }
+
+    bd.querySelectorAll(".cc-am-sk-en").forEach(function (chk) {
+      chk.addEventListener("change", function () {
+        var i = parseInt(chk.getAttribute("data-skill-idx"), 10);
+        if (agent.skills[i]) { agent.skills[i].enabled = !!chk.checked; state.dirty = true; render(); }
+      });
+    });
+    bd.querySelectorAll(".cc-am-sk-up").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var i = parseInt(btn.getAttribute("data-skill-idx"), 10);
+        if (i > 0) {
+          var tmp = agent.skills[i - 1];
+          agent.skills[i - 1] = agent.skills[i];
+          agent.skills[i] = tmp;
+          normalizePriorities();
+          render();
+        }
+      });
+    });
+    bd.querySelectorAll(".cc-am-sk-dn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var i = parseInt(btn.getAttribute("data-skill-idx"), 10);
+        if (i < agent.skills.length - 1) {
+          var tmp = agent.skills[i + 1];
+          agent.skills[i + 1] = agent.skills[i];
+          agent.skills[i] = tmp;
+          normalizePriorities();
+          render();
+        }
+      });
+    });
+    bd.querySelectorAll(".cc-am-sk-rm").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var i = parseInt(btn.getAttribute("data-skill-idx"), 10);
+        agent.skills.splice(i, 1);
+        normalizePriorities();
+        render();
+      });
+    });
+
+    // HTML5 Drag & Drop skill priority reordering
+    bd.querySelectorAll("#ccAmBoundSkillsList .cc-am-skill-item").forEach(function (item) {
+      item.addEventListener("dragstart", function () {
+        state.dragSkillIdx = parseInt(item.getAttribute("data-skill-idx"), 10);
+      });
+      item.addEventListener("dragover", function (ev) {
+        ev.preventDefault();
+        item.classList.add("is-drag-over");
+      });
+      item.addEventListener("dragleave", function () {
+        item.classList.remove("is-drag-over");
+      });
+      item.addEventListener("drop", function (ev) {
+        ev.preventDefault();
+        item.classList.remove("is-drag-over");
+        var toIdx = parseInt(item.getAttribute("data-skill-idx"), 10);
+        if (state.dragSkillIdx >= 0 && state.dragSkillIdx !== toIdx) {
+          var moved = agent.skills.splice(state.dragSkillIdx, 1)[0];
+          agent.skills.splice(toIdx, 0, moved);
+          normalizePriorities();
+          render();
+        }
+        state.dragSkillIdx = -1;
+      });
+    });
+
+    // Library checkboxes
+    var filterLower = (state.skillFilter || "").trim().toLowerCase();
+    var libFiltered = (state.availableSkills || []).filter(function (m) {
+      if (!filterLower) return true;
+      return (m.name || "").toLowerCase().indexOf(filterLower) >= 0 ||
+             (m.skill_id || "").toLowerCase().indexOf(filterLower) >= 0 ||
+             (m.description || "").toLowerCase().indexOf(filterLower) >= 0;
+    });
+    bd.querySelectorAll(".cc-am-lib-chk").forEach(function (chk) {
+      chk.addEventListener("change", function () {
+        var li = parseInt(chk.getAttribute("data-lib-idx"), 10);
+        var meta = libFiltered[li];
+        if (!meta) return;
+        if (chk.checked) {
+          agent.skills.push({
+            skill_id: meta.skill_id,
+            source_path: meta.source_path,
+            priority: agent.skills.length + 1,
+            enabled: true
+          });
+        } else {
+          agent.skills = agent.skills.filter(function (s) {
+            return s.skill_id !== meta.skill_id && s.source_path !== meta.source_path;
+          });
+        }
+        normalizePriorities();
+        render();
+      });
+    });
+
+    // Tab 3: Prompt & Limits
+    var sysP = bd.querySelector("#ccAmSysPrompt");
+    if (sysP) sysP.addEventListener("input", function () { agent.system_prompt = sysP.value; state.dirty = true; });
+    var toIn = bd.querySelector("#ccAmTimeout");
+    if (toIn) toIn.addEventListener("change", function () { agent.server.timeout_sec = parseInt(toIn.value, 10) || 60; state.dirty = true; });
+    var retIn = bd.querySelector("#ccAmRetries");
+    if (retIn && !isMain) retIn.addEventListener("change", function () { agent.max_retries = Math.max(0, Math.min(5, parseInt(retIn.value, 10) || 0)); state.dirty = true; });
+  }
+
+  function updateLiveStatusChip() {
+    var chip = document.getElementById("ccAmLiveChip");
+    if (!chip) return;
+    var running = [];
+    Object.keys(state.nodeStatus).forEach(function (id) {
+      if (state.nodeStatus[id] && state.nodeStatus[id].status === "running") {
+        running.push(state.nodeStatus[id].name || id);
+      }
+    });
+    if (running.length > 0) {
+      chip.classList.add("is-show");
+      chip.textContent = "🤖 " + running.slice(0, 2).join(", ") + (running.length > 2 ? (" +" + (running.length - 2)) : "");
+    } else {
+      chip.classList.remove("is-show");
+    }
+  }
+
+  function handleAgentStatusEvent(ev) {
+    if (!ev) return;
+    var id = ev.agentId || (ev.event && ev.event.agentId);
+    if (!id) return;
+    var payload = ev.agentId ? ev : ev.event;
+    state.nodeStatus[id] = {
+      name: payload.name || id,
+      stage: payload.stage || "",
+      status: payload.status || "idle",
+      latencyMs: payload.latencyMs != null ? payload.latencyMs : null,
+      message: payload.message || ""
+    };
+    updateLiveStatusChip();
+    if (state.open) render();
+  }
+
+  // Host response handlers
+  window.__connectAgentManagerUi = {
+    open: openModal,
+    close: closeModal,
+    onConfigLoaded: function (data) {
+      state.loading = false;
+      if (data && data.config) {
+        state.config = data.config;
+        state.availableSkills = Array.isArray(data.availableSkills) ? data.availableSkills : [];
+        state.vramConflicts = Array.isArray(data.vramConflicts) ? data.vramConflicts : [];
+        state.configPath = data.configPath || "";
+        state.dirty = false;
+        if (!getSelectedAgent()) state.selectedId = state.config.main_agent.id;
+      }
+      render();
+    },
+    onConfigSaved: function (res) {
+      if (res && res.ok) {
+        if (res.config) state.config = res.config;
+        state.vramConflicts = Array.isArray(res.vramConflicts) ? res.vramConflicts : [];
+        state.dirty = false;
+        showToast(ko ? "에이전트 설정이 저장되었습니다." : "Agents configuration saved.", false);
+      } else {
+        showToast((ko ? "저장 실패: " : "Save failed: ") + ((res && (res.message || (res.errors && res.errors.join(", ")))) || "error"), true);
+      }
+    },
+    onSecretSaved: function (res) {
+      if (res && res.ok && state.config) {
+        var targetId = res.agentId || state.selectedId;
+        var tgt = targetId === state.config.main_agent.id
+          ? state.config.main_agent
+          : (state.config.sub_agents || []).find(function (s) { return s.id === targetId; });
+        if (tgt && tgt.server) {
+          tgt.server.api_key_ref = res.apiKeyRef || "";
+          state.dirty = true;
+        }
+        showToast(res.apiKeyRef ? (ko ? "OS 키체인에 안전하게 저장되었습니다 (" + res.apiKeyRef + ")" : "Saved to keychain (" + res.apiKeyRef + ")") : (ko ? "키체인에서 키를 제거했습니다." : "Secret cleared."), false);
+      } else {
+        showToast((ko ? "키체인 저장 실패: " : "Secret save failed: ") + ((res && res.message) || "error"), true);
+      }
+    },
+    onTestConnectionResult: function (res) {
+      if (!res) return;
+      var id = res.agentId || state.selectedId;
+      var r = res.result || res;
+      state.connTest[id] = {
+        testing: false,
+        ok: !!r.ok,
+        status: r.status || (r.ok ? "ok" : "error"),
+        latencyMs: r.latencyMs != null ? r.latencyMs : r.latency_ms,
+        models: Array.isArray(r.models) ? r.models : [],
+        message: r.message || ""
+      };
+      if (Array.isArray(r.models) && r.models.length > 0) {
+        state.modelsCache[id] = r.models;
+      }
+      render();
+    },
+    onSkillImported: function (res) {
+      if (res && res.ok && res.skill) {
+        state.availableSkills.push(res.skill);
+        var sel = getSelectedAgent();
+        if (sel && !sel.isMain) {
+          sel.agent.skills.push({
+            skill_id: res.skill.skill_id,
+            source_path: res.skill.source_path,
+            priority: sel.agent.skills.length + 1,
+            enabled: true
+          });
+          state.dirty = true;
+        }
+        showToast(ko ? ("스킬 업로드 완료: " + res.skill.name) : ("Skill imported: " + res.skill.name), false);
+      } else {
+        showToast((ko ? "스킬 업로드 실패: " : "Skill import failed: ") + ((res && res.message) || "error"), true);
+      }
+    },
+    onAgentStatus: handleAgentStatusEvent
+  };
+
+  // Listen for standard webview window messages (VS Code / VS 2022)
+  window.addEventListener("message", function (ev) {
+    var msg = ev && ev.data;
+    if (!msg || typeof msg !== "object" || !msg.type) return;
+    if (msg.type === "i18n:update") {
+      applyLanguage(msg.locale);
+    } else if (msg.type === "agentManager:state") {
+      window.__connectAgentManagerUi.onConfigLoaded(msg);
+    } else if (msg.type === "agentManager:saved") {
+      window.__connectAgentManagerUi.onConfigSaved(msg);
+    } else if (msg.type === "agentManager:secretSaved") {
+      window.__connectAgentManagerUi.onSecretSaved(msg);
+    } else if (msg.type === "agentManager:testResult") {
+      window.__connectAgentManagerUi.onTestConnectionResult(msg);
+    } else if (msg.type === "agentManager:skillImported") {
+      window.__connectAgentManagerUi.onSkillImported(msg);
+    } else if (msg.type === "agentStatus") {
+      handleAgentStatusEvent(msg);
+    }
+  });
+
+  // 툴바 버튼은 다른 스크립트가 늦게 만들 수 있다 — 첫 그리기 뒤에도 한 번 더 맞춘다.
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", relabel);
+  else relabel();
+  setTimeout(relabel, 500);
+})();

@@ -299,14 +299,31 @@ impl UndoManager {
         restored
     }
 
-    /// G-08 (p9) — run 경계 커밋: 파일을 기록한 open 체크포인트를 커밋으로 넘긴다.
-    /// 빈 체크포인트(쓸 것이 없는 실행)는 그대로 둔다 — 원본도 되돌릴 것이 없다.
-    pub fn commit_open(&mut self) {
-        for cp in &mut self.checkpoints {
-            if cp.status == crate::p19_undo::UndoStatus::Open.as_str() && !cp.files.is_empty() {
-                cp.status = crate::p19_undo::UndoStatus::Committed.as_str().to_string();
+    /// 실패한 도구 호출에서 `before` 와 동일하거나 `after` 가 없는 파일 스냅샷을 제거한다.
+    pub fn discard_file_if_unchanged(&mut self, path: &str) {
+        if let Some(cp) = self.checkpoints.last_mut() {
+            if cp.status == crate::p19_undo::UndoStatus::Open.as_str() {
+                cp.files
+                    .retain(|f| !(f.path == path && (f.after.is_none() || f.before == f.after)));
             }
         }
+    }
+
+    /// G-08 (p9) — run 경계 커밋: 실제로 내용이 바뀐 파일만 남기고 커밋으로 넘긴다.
+    /// 빈 체크포인트(또는 실패한 쓰기만 남아 변동이 없는 체크포인트)는 제거한다.
+    pub fn commit_open(&mut self) {
+        let open = crate::p19_undo::UndoStatus::Open.as_str();
+        let committed = crate::p19_undo::UndoStatus::Committed.as_str();
+        for cp in &mut self.checkpoints {
+            if cp.status == open {
+                cp.files.retain(|f| f.before != f.after);
+                if !cp.files.is_empty() {
+                    cp.status = committed.to_string();
+                }
+            }
+        }
+        self.checkpoints
+            .retain(|cp| !(cp.status == open && cp.files.is_empty()));
     }
 
     /// 체크포인트 수.
@@ -563,5 +580,29 @@ mod tests {
             ("b.txt".to_string(), MutationKind::Delete),
         ]);
         assert!(RunMutationTracker::new().is_empty());
+    }
+
+    #[test]
+    fn commit_open_drops_unchanged_and_empty_checkpoints() {
+        let dir = std::env::temp_dir().join(format!("connect-undo-pol-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("blocked.txt");
+        std::fs::write(&file, "V1").unwrap();
+
+        let mut um = UndoManager::new(&dir);
+        let _id = um.start_prompt();
+        um.record_before("blocked.txt");
+        // Write failed: content still "V1". Simulate discard_file_if_unchanged OR record_after(V1).
+        um.record_after("blocked.txt");
+        um.commit_open();
+        assert!(um.checkpoints().is_empty(), "변동 없는 체크포인트는 커밋되지 않아야 한다");
+
+        let _id2 = um.start_prompt();
+        um.record_before("blocked.txt");
+        um.discard_file_if_unchanged("blocked.txt");
+        um.commit_open();
+        assert!(um.checkpoints().is_empty(), "실패한 쓰기로 열린 빈 체크포인트는 제거되어야 한다");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
