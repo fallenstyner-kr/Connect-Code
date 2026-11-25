@@ -2774,25 +2774,31 @@ fn slash_storage_report(cwd: &Path, sub: &str) -> Value {
     let data_root = crate::session::data_root();
     let sess_file = crate::session::default_session_file(&Some(cwd.to_path_buf()));
     let ws_data_dir = sess_file.parent().unwrap_or(&data_root);
+    let log_dir = crate::exec_log::resolve_logs_dir(cwd);
+    let env_file = crate::session::shared_env_path();
     let mut budget = 5000usize;
     let (ws_bytes, ws_files) = measure_dir(ws_data_dir, &mut budget);
-    let (log_bytes, log_files) = measure_dir(&cwd.join("LOG"), &mut budget);
+    let (log_bytes, log_files) = measure_dir(&log_dir, &mut budget);
     let (local_bytes, local_files) = measure_dir(&cwd.join(".connect-code"), &mut budget);
     let text = format!(
-        "Storage ({sub}):\n- Data root: {}\n- Workspace data: {} ({} B, {} file(s))\n- Workspace .connect-code: {} B, {} file(s)\n- Execution logs (LOG/): {} B, {} file(s)",
+        "Storage ({sub}):\n- Shared folder: {}\n- Shared .env: {}\n- Shared logs ({}): {} B, {} file(s)\n- Workspace data: {} ({} B, {} file(s))\n- Workspace .connect-code: {} B, {} file(s)",
         data_root.display(),
+        env_file.display(),
+        log_dir.display(),
+        log_bytes,
+        log_files,
         ws_data_dir.display(),
         ws_bytes,
         ws_files,
         local_bytes,
-        local_files,
-        log_bytes,
-        log_files
+        local_files
     );
     json!({
         "ok": true,
         "kind": "text",
         "dataRoot": data_root.to_string_lossy(),
+        "sharedEnv": env_file.to_string_lossy(),
+        "logsDir": log_dir.to_string_lossy(),
         "workspaceDataDir": ws_data_dir.to_string_lossy(),
         "workspaceBytes": ws_bytes,
         "workspaceFiles": ws_files,

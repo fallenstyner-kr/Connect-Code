@@ -29,9 +29,9 @@ pub struct ExecutionTrace {
 }
 
 impl ExecutionTrace {
-    /// `LOG/run-<id>.trace.jsonl` 을 연다.
+    /// 통합 로그 폴더(`<shared_logs>/run-<id>.trace.jsonl`)를 연다.
     pub fn open(workspace: &Path, run_id: &str) -> Self {
-        let dir = workspace.join(crate::exec_log::LOGS_DIR_NAME);
+        let dir = crate::exec_log::resolve_logs_dir(workspace);
         let _ = std::fs::create_dir_all(&dir);
         ExecutionTrace {
             steps: Vec::new(),
@@ -107,6 +107,7 @@ mod tests {
 
     #[test]
     fn trace_steps_written() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-trace-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let mut t = ExecutionTrace::open(&dir, "run-1");

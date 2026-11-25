@@ -45,7 +45,7 @@ namespace ConnectCode.Vs2022.Engine
         /// <summary>옛 위치에서 복사한 뒤 남기는 표식. 있으면 다시 복사하지 않는다 — 사용자가 중앙 세션을 지워도 옛 대화가 되살아나지 않는다.</summary>
         public const string MigrationMarkerFileName = "vs2022-migrated.json";
 
-        private const string DataFolderName = ".connect-code";
+        private const string DataFolderName = "Connect Code";
         private const string WorkspacesFolderName = "workspaces";
         private const string WorkspaceManifestName = "workspace.json";
         private const int SlugMaxLength = 24;

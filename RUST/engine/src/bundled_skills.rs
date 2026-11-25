@@ -73,16 +73,7 @@ fn data_base_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os(DIR_ENV) {
         return Some(PathBuf::from(d));
     }
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library").join("Application Support"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
-    }?;
-    Some(base.join("connect-code").join("bundled-skills"))
+    Some(crate::session::data_root().join("bundled-skills"))
 }
 
 fn ensure_extracted() -> std::io::Result<PathBuf> {

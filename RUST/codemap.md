@@ -8,13 +8,14 @@ RUST/
 ├── engine/          # connect-engine (주요 CLI 엔진)
 ├── harness/         # connect-harness (WebView2 검증 하네스)
 ├── desktop/         # connect-desktop (tao/wry 데스크톱 앱)
+├── installer/       # connect-installer (Windows 자체 압축 풀기 Desktop 인스톨러 / Uninstall.exe)
 ├── webview/         # 웹뷰 UI (index.html + assets)
 ├── tests/           # 통합 테스트
 ├── tools/difftool/  # A-1 차분 도구 — 시나리오(입력)+기대출력 앵커는 scenarios/*.json
 ├── tools/vsixpack/  # D-5 패키징 도구 — 스테이징 트리 → .vsix (zip + manifest 2종) + 원본 비교 시험
 ├── wrapper/vs2022/  # B-2 Rust 래퍼 exe (+ out/cli.js 673 B JS 폴백)
 ├── wrapper/vscode/  # Phase C — 원본 TS 확장 사본 (수정 허용 2곳: createRuntimeEnvironment 분기 + RustRuntimeProxy.ts)
-└── Cargo.toml       # 워크스페이스 정의 (members 6)
+└── Cargo.toml       # 워크스페이스 정의 (members 7)
 ```
 
 ## 모듈별 책임
@@ -30,7 +31,7 @@ RUST/
 | `bundled_skills.rs` · `build.rs` | **번들 기본 스킬** — `wrapper/vscode/resources/skills/`(skills-main 19종, Apache-2.0)를 `build.rs` 가 `include_bytes!` 로 내장(`BUNDLED_FILES` · 내용 FNV 다이제스트 `BUNDLED_DIGEST`), 첫 사용 때 `<사용자 데이터>/connect-code/bundled-skills/<digest>/` 로 임시폴더→rename 방식 추출(`extract_into`, 옛 다이제스트 폴더 정리) 후 기본 스킬 루트로 등록(`tools::add_bundled_skills` — 같은 이름의 사용자 스킬이 우선). 끄기: env `CONNECT_CODE_BUNDLED_SKILLS=0` · 설정 `skills.bundled=false` · 개별은 `skills.disabled`. 에이전트 바인딩은 이식 가능한 `bundled:<skill>/SKILL.md` (`resolve_spec_in`/`to_spec_in`, `..`·절대경로·드라이브 거부). 유닛 시험(cfg test)에서는 사용자 폴더를 건드리지 않도록 꺼져 있다 |
 | `tools.rs` | 도구 레지스트리 (MCP·플러그인 동적 등록은 여기에만 오른다 → `registry()` accessor), 51종 도구 핸들러 — `decode_file_bytes`(UTF-16LE/BE·UTF-8 BOM 디코딩), 셸 출력 디코딩(`powershell_script`: Windows PowerShell UTF-8 출력 머리말 · `decode_console_bytes`: UTF-8 아니면 OEM 코드페이지 대체 · `read_console_lines`: 디코딩 실패 줄에서 멈추지 않는 줄 읽기 — `run_bash_streamed` 와 데스크톱 터미널이 공유), `apply_agent_merge`(p4), `skill_lookup`(p2), `skill_mcp_list/start/stop`(p5) |
 | `provider.rs` | LLM 프로바이더, OpenAI/Anthropic 어댑터 (`GET /models` 인증 헤더·다중 응답 형식 파싱, `probe()` HTTP 200 JSON 무결성 검증, SSE `[DONE]`/`finish_reason`/`message_stop` 절단 및 불완전 tool JSON 오류 반환, `Turn::served_model` 추적, `set_model`, **멀티모달 Vision API `expand_vision_messages`** — `p12_auth::should_send_images` 기반 OpenAI `image_url`/Anthropic base64 `image` 블록 변환) |
-| `config.rs` | 설정 로드/검증 (`SecretStore` `.connect-code/secrets.json` **프로필별 독립 API 키 `apiKey:<profile>` + 공용 폴백**, **Windows DPAPI 암호화(`dpapi:`) 및 레거시 Base64 자동 마이그레이션**, `--cwd`·`workspace`·`config_dir`·`current_dir` 다단계 탐색, **`normalize_settings_value` / `sync_aliased_setting_keys` 로 VS Code 봉투·점 표기 키·동일 기능 별칭 설정 키 양방향 통합**) |
+| `config.rs` | 설정 로드/검증 (`shared_config_path()` `<Connect Code>/config.json` 기본 폴백, `SecretStore` 작업공간 `.connect-code/secrets.json` · 공유 `<Connect Code>/secrets.json` **프로필별 독립 API 키 `apiKey:<profile>` + 공용 폴백**, **Windows DPAPI 암호화(`dpapi:`) 및 레거시 Base64 자동 마이그레이션**, `--cwd`·`workspace`·`config_dir`·`current_dir` 다단계 탐색, **`normalize_settings_value` / `sync_aliased_setting_keys` 로 VS Code 봉투·점 표기 키·동일 기능 별칭 설정 키 양방향 통합**) |
 | `webview.rs` | 웹뷰 렌더러, 이벤트 → 메시지 번역 (`usage` 에 `ttftMs`/`elapsedMs`/`tokensPerSec`/`model` 전파) — tty 모드에서 답 stdout / 진행 stderr 분리 |
 | `control.rs` | 조종 파일 처리, inbox 폴링 (`write_prompt_with_id` 로 화면 지시 `clientId` 전달, `write_permission_decision` 으로 `remember` vs `rememberForRun` 분리 전달) |
 | `i18n.rs` | 국제화 (ko-KR, en-US) — 정규식 키 1종 (`Unknown command: …`) 분기로 보유 (원본 runtimeMessages.ts:565). 전역 UI 언어 `set_ui_language`/`ui_language` + 사전 키 없는 동적 문구용 `tr(ko,en)`/`pick` |
@@ -55,7 +56,7 @@ RUST/
 | `plugin.rs` | 플러그인 매니페스트 파싱(`plugin.json` · `.claude-plugin/{plugin,marketplace}.json` · `.codex-plugin/plugin.json`) + Loader/Sandbox/Tools (`skill_paths`/`command_paths`/`agent_paths`/`mcp_config_paths` 수집) — 실행 배선: `tools.rs::build_active_skill_index` · `register_plugin_tools` · `mcp.rs` |
 | `memory.rs` | ProjectMemory |
 | `slash.rs` | 슬래시 명령 레지스트리 |
-| `env_vars.rs` | CONNECT_ 환경 변수 파싱 — `Settings::load` 의 env 경로 (파일·시크릿 우선, env 폴백) |
+| `env_vars.rs` | CONNECT_ 환경 변수 및 공용 `<Connect Code>/.env` 파싱(`parse_env_file` · `load_shared_env_file` · `CONNECT_CODE_DATA_DIR` · `CONNECT_CODE_LOG_DIR`) — `Settings::load` 의 env 경로 (파일·시크릿·프로세스 env 우선, `.env` 폴백) |
 | `vscode_secret_store.rs` | VS Code secret 연동 |
 | `workspace_guard.rs` | workspaceGuardedConfiguration — `check_permission` 에서 작업공간 밖 경로의 trust 지름길 차단 |
 | `contract.rs` | **계약 표 단일 모듈** (D-1) — 플래그 18 · env 2 · RuntimeEvent 29 · 웹뷰↔호스트 19/19 · VS2022 전용 9 + 옛 화면 7. 이름만 담고 생성 함수는 `webview_protocol.rs` 에 둔다. `lib.rs` 에서 재export, 대조 시험 `tests/contract_surface.rs` |
@@ -176,7 +177,7 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 | `src/context_store.rs` | `src/engine/contextStore/` | 컨텍스트 저장소 — SQLite(rusqlite bundled) + FTS5, context_search · context_restore · context_status |
 | `src/control.rs` | `vs2022/.../Engine/ControlFile.cs` | 조종 파일 쓰기 — prompts · responses · inbox |
 | `src/webview.rs` | `src/cli/webviewRenderer.ts` + `src/ui/host/RuntimeEventForwarder.ts` | 웹뷰 렌더러 — 에이전트 이벤트 → 웹뷰 메시지 번역 |
-| `src/session.rs` | `src/engine/session/` · `runtime/Session.ts` | 세션 파일 — slug · 경로 · **대화 전환**(`active` · 새 대화 · 불러오기 · 목록 · 화면용 글 목록) |
+| `src/session.rs` | `src/engine/session/` · `runtime/Session.ts` | 세션·공용 데이터 루트 — `%USERPROFILE%/Connect Code`(`DATA_DIR_VAR = CONNECT_CODE_DATA_DIR` · `ensure_shared_home_layout` · 레거시 마이그레이션) · slug · 경로 · **대화 전환**(`active` · 새 대화 · 불러오기 · 목록 · 화면용 글 목록) |
 | `src/i18n.rs` | `src/i18n/` | 다국어 — ko · en |
 | `src/agents.rs` | `src/engine/runtime` `AgentCatalog` | 에이전트 카탈로그 — 9종 + `delegate_task` 유효성 |
 | `src/brain_vec.rs` | `src/engine/runtime` `BrainEmbedder`/`BrainVectorStore`/`BrainGraph` | Second Brain 벡터 — 토큰 빈도 임베딩 + 코사인 + 태그 그래프 |
@@ -209,7 +210,14 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 | Rust 파일 | 원본 | 내용 |
 |---|---|---|
 | `src/main.rs` · `src/overlay.js` · `src/overlay_enhancements.js` | `desktop/` · `src/ui/SidebarChatProvider.ts` | WebView2 창 + 설정(`📁 찾아보기`·즉시 적용·`autoLoadGlobalPlugins` 토글)/가져오기/프로필/스킬/Second Brain/Diff·MCP·활동 이력·신뢰 규칙·에이전트 관리 모달 + 대화 이름 바꾸기·다시 생성(`↻ 다시 생성` 확장 라벨)·Think·파일 첨부·미연결 `#modelSelect` 플레이스홀더(`syncEmptyModelPlaceholder`)·시작 시 `getModels` 중복 제거(`last_models_fetch_at`)·크래시 미완료 입력 복원(`pending_draft.json` ↔ `restoreInterruptedDraft`) + 인프로세스 엔진 |
-| `src/workspace_ops.rs` · `src/mcp_brain.rs` | 데스크톱 작업공간·MCP·Brain 보조 | 파일 탐색기 CRUD·검색·터미널 실행·`git_workspace_status` (`--show-toplevel`/`--show-prefix`/`check-ignore` 및 홈 디렉터리 가드로 비-Git/`.gitignore` 폴더 오탐 차단), MCP 대시보드·테스트 및 Second Brain 노트 브라우저 백엔드(`auto_load_global_claude_plugins` 연동) |
+| `src/workspace_ops.rs` · `src/mcp_brain.rs` | 데스크톱 작업공간·MCP·Brain 보조 | 파일 탐색기 CRUD·검색·터미널 실행·`git_workspace_status` (`--show-toplevel`/`--show-prefix`/`check-ignore` 및 홈 디렉터리 가드로 비-Git/`.gitignore` 폴더 오탐 차단), MCP 대시보드·테스트 · Second Brain 노트 브라우저 백엔드(`auto_load_global_claude_plugins` 연동) · `run_history_view`(공유 `resolve_logs_dir` 및 레거시 폴백 조회) |
+
+## installer/ — Windows Desktop 인스톨러
+
+| 파일 | 역할 | 내용 |
+|---|---|---|
+| `src/main.rs` | 자체 압축 풀기 Setup / Uninstaller | `--pack` 페이로드 조립(`CCINST01` 트레일러 · `Uninstall.exe` 스텁 분리 추출), Win32 GUI 마법사(`PerMonitorV2` · WebView2 탐지 · 바탕 화면/시작 메뉴 바로 가기 · HKCU 제거 레지스트리), 무인 설치/제거(`--silent` · `--dir` · `--data-dir` · `--uninstall`), 공용 `%USERPROFILE%/Connect Code`(`logs/` · `workspaces/` · `.env` · `config.json`) 초기화 및 제거 시 보존 |
+| `build.rs` · `assets/installer.manifest` | Windows 리소스·매니페스트 | `rc.exe` 로 아이콘·버전 정보(`VERSIONINFO`)·Common Controls v6·`PerMonitorV2` DPI 매니페스트 내장 |
 
 ## webview/ — 공용 채팅 화면
 

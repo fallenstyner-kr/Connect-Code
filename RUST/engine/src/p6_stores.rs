@@ -222,7 +222,7 @@ pub struct NotificationStore {
 impl NotificationStore {
     pub fn open(workspace: &Path) -> Self {
         NotificationStore {
-            path: workspace.join(crate::exec_log::LOGS_DIR_NAME).join("notifications.log"),
+            path: crate::exec_log::resolve_logs_dir(workspace).join("notifications.log"),
         }
     }
 

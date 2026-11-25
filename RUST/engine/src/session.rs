@@ -1,13 +1,18 @@
-//! 세션 · 데이터 경로 — 원본 `vs2022/ConnectCode.Vs2022/Engine/SessionPaths.cs` 의 핵심.
+//! 세션 · 데이터 경로 — 사용자 공유 폴더(`<USERPROFILE>/Connect Code`) 기준.
 //!
-//! 데이터 루트: `CONNECT_CODE_DATA_DIR`(절대 경로) → `USERPROFILE`/`HOME` → 임시 폴더.
-//! 루트 아래 `.connect-code/workspaces/<slug>-<key>/` 에 세션 파일을 둔다.
+//! 데이터 루트: `CONNECT_CODE_DATA_DIR`(절대 경로) → `USERPROFILE`/`HOME` 아래 `Connect Code` → 임시 폴더.
+//! 루트 아래:
+//! - `config.json` · `.env` · `secrets.json` · `agents_config.json`
+//! - `logs/` (실행 로그 · 실행 이력 `run-history.jsonl` · 트레이스 · 알림 로그)
+//! - `workspaces/<slug>-<key>/session.json` · `sessions/latest-<key>.json`
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub const DATA_DIR_VAR: &str = "CONNECT_CODE_DATA_DIR";
-const DATA_FOLDER: &str = ".connect-code";
+pub const LOG_DIR_VAR: &str = "CONNECT_CODE_LOG_DIR";
+const DATA_FOLDER: &str = "Connect Code";
+const LEGACY_DATA_FOLDER: &str = ".connect-code";
 
 /// 데이터 루트. 디스크를 건드리지 않는다(원본과 같은 동기 probe 금지).
 pub fn data_root() -> PathBuf {
@@ -21,6 +26,83 @@ pub fn data_root() -> PathBuf {
         return home.join(DATA_FOLDER);
     }
     std::env::temp_dir().join("connect-code-volatile")
+}
+
+/// 이전 버전 호환용 레거시 사용자 폴더(`%USERPROFILE%\.connect-code`).
+pub fn legacy_data_root() -> Option<PathBuf> {
+    home_dir().map(|h| h.join(LEGACY_DATA_FOLDER))
+}
+
+/// 모든 호스트가 공유하는 설정 파일 경로(`<data_root>/config.json`).
+pub fn shared_config_path() -> PathBuf {
+    data_root().join("config.json")
+}
+
+/// 모든 호스트가 공유하는 환경 변수 파일 경로(`<data_root>/.env`).
+pub fn shared_env_path() -> PathBuf {
+    data_root().join(".env")
+}
+
+/// 모든 호스트가 공유하는 시크릿 저장소 경로(`<data_root>/secrets.json`).
+pub fn shared_secrets_path() -> PathBuf {
+    data_root().join("secrets.json")
+}
+
+/// 모든 호스트가 공유하는 통합 로그 디렉터리(`CONNECT_CODE_LOG_DIR` 우선 → `<data_root>/logs`).
+pub fn shared_logs_dir() -> PathBuf {
+    if let Ok(v) = std::env::var(LOG_DIR_VAR) {
+        let v = v.trim();
+        if !v.is_empty() && Path::new(v).is_absolute() {
+            return PathBuf::from(v);
+        }
+    }
+    data_root().join("logs")
+}
+
+/// 사용자 공유 폴더(`<data_root>/{logs,workspaces}`, `.env` 템플릿)를 초기화하고,
+/// `CONNECT_CODE_DATA_DIR` 미설정 시 레거시 `%APPDATA%/connect-code/` 의 설정/시크릿을 1회 비파괴 이관한다.
+pub fn ensure_shared_home_layout() -> PathBuf {
+    let root = data_root();
+    let _ = std::fs::create_dir_all(&root);
+    let _ = std::fs::create_dir_all(root.join("logs"));
+    let _ = std::fs::create_dir_all(root.join("workspaces"));
+
+    let env_path = root.join(".env");
+    if !env_path.exists() {
+        let template = concat!(
+            "# Connect Code shared environment variables (CLI / Desktop / IDE)\n",
+            "# Uncomment and edit values as needed. Process environment variables take precedence.\n",
+            "# CONNECT_BASE_URL=http://127.0.0.1:8000/v1\n",
+            "# CONNECT_MODEL=\n",
+            "# CONNECT_MODE=auto\n",
+            "# CONNECT_PERMISSION_MODE=workspaceWrite\n",
+            "# CONNECT_API_KEY=\n",
+        );
+        let _ = std::fs::write(&env_path, template);
+    }
+
+    // 격리 데이터 루트 오버라이드가 없을 때만 레거시 APPDATA 설정을 1회 비파괴 복사한다.
+    let has_override = std::env::var(DATA_DIR_VAR)
+        .ok()
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if !has_override {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let legacy_app = Path::new(&appdata).join("connect-code");
+            let dst_cfg = root.join("config.json");
+            let src_cfg = legacy_app.join("config.json");
+            if !dst_cfg.exists() && src_cfg.is_file() {
+                let _ = std::fs::copy(&src_cfg, &dst_cfg);
+            }
+            let dst_sec = root.join("secrets.json");
+            let src_sec = legacy_app.join(".connect-code").join("secrets.json");
+            if !dst_sec.exists() && src_sec.is_file() {
+                let _ = std::fs::copy(&src_sec, &dst_sec);
+            }
+        }
+    }
+
+    root
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -638,6 +720,9 @@ pub fn epoch_to_iso(secs: u64) -> String {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -775,5 +860,29 @@ mod tests {
         assert_eq!(active_conversation_id(&file).as_deref(), Some("c1"));
         assert!(!delete_conversation(&file, "missing").unwrap());
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn shared_data_root_layout_and_paths_work() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("connect-shared-root-{}", uuid::Uuid::new_v4().simple()));
+        let custom_root = base.join("Connect Code");
+        let prev = std::env::var_os(DATA_DIR_VAR);
+        std::env::set_var(DATA_DIR_VAR, &custom_root);
+
+        let root = ensure_shared_home_layout();
+        assert_eq!(root, custom_root);
+        assert!(root.join("logs").is_dir());
+        assert!(root.join("workspaces").is_dir());
+        assert!(shared_env_path().is_file());
+        assert_eq!(shared_config_path(), root.join("config.json"));
+        assert_eq!(shared_secrets_path(), root.join("secrets.json"));
+        assert_eq!(shared_logs_dir(), root.join("logs"));
+
+        match prev {
+            Some(v) => std::env::set_var(DATA_DIR_VAR, v),
+            None => std::env::remove_var(DATA_DIR_VAR),
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

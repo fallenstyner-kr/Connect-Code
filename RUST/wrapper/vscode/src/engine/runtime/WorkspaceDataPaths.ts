@@ -38,8 +38,8 @@ import * as path from "node:path";
 export const DATA_DIR_ENV = "CONNECT_CODE_DATA_DIR";
 /** 작업자(CLI 서브에이전트) 전용 — 부모가 정해 준 이 작업공간의 데이터 폴더. 절대 경로만. */
 export const WORKSPACE_DATA_DIR_ENV = "CONNECT_CODE_WORKSPACE_DATA_DIR";
-/** 홈 아래 데이터 루트와, 작업공간 안 레거시 상태 폴더의 이름. */
-export const DATA_DIR_NAME = ".connect-code";
+/** 홈 아래 데이터 루트(공용 `Connect Code` 폴더)와 작업공간 레거시 상태 폴더(.connect-code)의 이름. */
+export const DATA_DIR_NAME = "Connect Code";
 /** 레거시 로그 폴더 이름 — `ExecutionLogStore.LOGS_DIR_NAME` 과 같다(시험이 고정). import 하지 않는 것은 순환을 피하려고. */
 export const LEGACY_LOGS_DIR_NAME = "LOG";
 /** 데이터 루트 아래 작업공간별 폴더들의 부모. */

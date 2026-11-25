@@ -19,7 +19,7 @@ resolver = "2"
 # tools/difftool — A-1 차분 도구 (vsix_plan/05-Rust-구현상세 §5).
 # wrapper/vs2022 — B-2 래퍼 exe (05 §2.2, src/main.rs 구현됨).
 # tools/vsixpack(D-5) 는 그 Phase 에서 추가한다 (빈 크레이트를 미리 넣으면 빌드가 깨진다).
-members = ["engine", "harness", "desktop", "tools/difftool", "wrapper/vs2022", "tools/vsixpack"]
+members = ["engine", "harness", "desktop", "installer", "tools/difftool", "wrapper/vs2022", "tools/vsixpack"]
 
 [workspace.package]
 version = "1.0.6"

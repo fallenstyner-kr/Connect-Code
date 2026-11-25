@@ -247,12 +247,27 @@ pub fn workspace_agents_config_path(cwd: &Path) -> PathBuf {
 }
 
 pub fn global_agents_config_path() -> Option<PathBuf> {
-    if cfg!(test) {
+    if cfg!(test)
+        && std::env::var(crate::session::DATA_DIR_VAR)
+            .ok()
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+    {
         return None;
     }
-    std::env::var_os("APPDATA")
+    let shared = crate::session::data_root().join("agents_config.json");
+    if shared.is_file() {
+        return Some(shared);
+    }
+    if let Some(legacy) = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("HOME"))
         .map(|h| PathBuf::from(h).join("connect-code").join("agents_config.json"))
+    {
+        if legacy.is_file() {
+            return Some(legacy);
+        }
+    }
+    Some(shared)
 }
 
 /// 워크스페이스 `.connect-code/agents_config.json` 우선, 없으면 전역 설정, 없으면 Settings 기반 기본값.

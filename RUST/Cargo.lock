@@ -308,6 +308,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "connect-installer"
+version = "1.0.6"
+dependencies = [
+ "connect-engine",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "connect-rust-wrapper"
 version = "1.0.6"
 dependencies = [

@@ -546,12 +546,28 @@ impl Settings {
         self.raw_get(dotted).and_then(|v| v.as_str())
     }
 
-    /// 설정 파일을 읽고(없으면 빈 설정), 플래그로 덮어쓴다.
+    /// 설정 파일을 읽고(없으면 공유 사용자 폴더 `Connect Code/config.json` 폴백), 환경변수·플래그로 보완한다.
     pub fn load(config_file: &Option<std::path::PathBuf>) -> anyhow::Result<Self> {
         let mut s: Settings = Default::default();
 
-        // 1) 설정 파일
-        if let Some(path) = config_file {
+        // 1) 설정 파일 (명시 파일 우선, 미지정 시 실제 운영/격리 데이터 루트의 공유 config.json 폴백)
+        let resolved_config: Option<std::path::PathBuf> = match config_file {
+            Some(p) => Some(p.clone()),
+            None => {
+                let allow_shared = !cfg!(test)
+                    || std::env::var(crate::session::DATA_DIR_VAR)
+                        .ok()
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false);
+                if allow_shared {
+                    let shared = crate::session::shared_config_path();
+                    if shared.is_file() { Some(shared) } else { None }
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(ref path) = resolved_config {
             if !path.is_file() {
                 anyhow::bail!("설정 파일을 찾을 수 없습니다: {}", path.display());
             }
@@ -746,30 +762,19 @@ impl Settings {
             }
         }
 
-        // 2) SecretStore — 설정 파일에 키가 없으면 시크릿 저장소(`.connect-code/secrets.json`)에서 읽는다.
-        s.resolve_secret_api_key(config_file, &None);
-        // 3) 환경변수 — 원본과 같은 우선순위: **설정 파일·시크릿 저장소가 앞, 환경변수는 폴백**.
-        //    분기마다 `env::var` 를 스스로 읽던 코드를 `env_vars::apply_env_vars` 한 곳으로 모은다
-        //    (이 모듈이 키 이름·별칭을 소유). 단 그 함수는 값이 있으면 항상 덮어쓰므로,
-        //    파일에서 온 값을 스냅샷으로 두고 되돌려 우선순위를 지킨다.
+        // 2) SecretStore — 설정 파일에 키가 없으면 시크릿 저장소(`.connect-code/secrets.json` · 공유 `secrets.json`)에서 읽는다.
+        s.resolve_secret_api_key(&resolved_config, &None);
+        // 3) 환경변수 — 원본과 같은 우선순위: **설정 파일·시크릿 저장소가 앞, 환경변수(.env 포함)는 폴백**.
+        let default_url = Settings::default().base_url;
         let from_file = (s.api_key.clone(), s.base_url.clone(), s.model.clone());
         crate::env_vars::apply_env_vars(&mut s);
-        let env_key = std::env::var("CONNECT_API_KEY").ok().filter(|v| !v.is_empty());
-        let env_url = std::env::var("CONNECT_BASE_URL").ok().filter(|v| !v.is_empty());
-        let env_model = std::env::var("CONNECT_MODEL").ok().filter(|v| !v.is_empty());
         if let Some(k) = from_file.0 {
             s.api_key = Some(k);
-        } else if let Some(k) = env_key {
-            s.api_key = Some(k);
         }
-        if env_url.is_some() && from_file.1 == Settings::default().base_url {
-            s.base_url = env_url.unwrap();
-        } else {
+        if from_file.1 != default_url {
             s.base_url = from_file.1;
         }
-        if env_model.is_some() && from_file.2.is_empty() {
-            s.model = env_model.unwrap();
-        } else {
+        if !from_file.2.is_empty() {
             s.model = from_file.2;
         }
 
@@ -931,7 +936,15 @@ impl Settings {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
-        let stores: Vec<SecretStore> = candidates.iter().map(|d| SecretStore::load(d)).collect();
+        let mut stores: Vec<SecretStore> = candidates.iter().map(|d| SecretStore::load(d)).collect();
+        if !cfg!(test)
+            || std::env::var(crate::session::DATA_DIR_VAR)
+                .ok()
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        {
+            stores.push(SecretStore::load_shared());
+        }
         // 1차: 활성 프로필 전용 키(`apiKey:<profile>`)를 우선 탐색한다.
         if let Some(ref prof) = active_profile {
             let scoped_key = profile_api_key_name(prof);
@@ -988,14 +1001,42 @@ pub struct SecretStore {
 }
 
 impl SecretStore {
-    /// `.connect-code/secrets.json` 을 읽는다(없으면 빈 저장소).
-    pub fn load(workspace: &std::path::Path) -> Self {
-        let path = workspace.join(".connect-code").join("secrets.json");
-        let secrets: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&path)
+    /// 임의 파일 경로에서 시크릿 저장소를 읽는다(없으면 빈 저장소).
+    pub fn load_at_file(path: &std::path::Path) -> Self {
+        let secrets: std::collections::BTreeMap<String, String> = std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         SecretStore { secrets }
+    }
+
+    /// 임의 파일 경로에 시크릿 저장소를 저장한다.
+    pub fn save_at_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let raw = serde_json::to_string_pretty(&self.secrets)?;
+        std::fs::write(path, raw)
+    }
+
+    /// 사용자 공유 폴더(`<Connect Code>/secrets.json`)의 시크릿 저장소를 읽는다.
+    pub fn load_shared() -> Self {
+        let p = crate::session::shared_secrets_path();
+        if p.is_file() {
+            return Self::load_at_file(&p);
+        }
+        Self::load(&crate::session::data_root())
+    }
+
+    /// 사용자 공유 폴더(`<Connect Code>/secrets.json`)에 시크릿 저장소를 기록한다.
+    pub fn save_shared(&self) -> std::io::Result<()> {
+        self.save_at_file(&crate::session::shared_secrets_path())
+    }
+
+    /// `.connect-code/secrets.json` 을 읽는다(없으면 빈 저장소).
+    pub fn load(workspace: &std::path::Path) -> Self {
+        let path = workspace.join(".connect-code").join("secrets.json");
+        Self::load_at_file(&path)
     }
 
     pub fn new() -> Self {

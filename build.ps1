@@ -4,7 +4,7 @@
 # build-vsix-win.mjs / vs2022/build.ps1). 이 파일은 그 셋을 한 자리에서 부르는 얇은 래퍼다 —
 # 로직은 각 스크립트에 두고, 여기서는 경로만 잡는다. 상세는 BUILD.md.
 param(
-    [ValidateSet('desktop', 'vscode', 'vs2022', 'all')][string]$Target = 'all',
+    [ValidateSet('desktop', 'installer', 'vscode', 'vs2022', 'all')][string]$Target = 'all',
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release'
 )
 
@@ -131,9 +131,49 @@ function Run-Vs2022 {
     } finally { Pop-Location }
 }
 
+function Get-WorkspaceVersion {
+    $cargoToml = Get-Content (Join-Path $rust 'Cargo.toml') -Raw -Encoding UTF8
+    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { return $Matches[1] }
+    return '1.0.6'
+}
+
+function Run-Installer {
+    $stub = Join-Path $rust "target\$Configuration\connect-installer.exe"
+    $desktopExe = Join-Path $rust "target\$Configuration\connect-desktop.exe"
+    $engineExe = Join-Path $rust "target\$Configuration\connect-engine.exe"
+    if (-not (Test-Path $stub) -or -not (Test-Path $desktopExe) -or -not (Test-Path $engineExe)) {
+        Run-Cargo
+    }
+    $ver = Get-WorkspaceVersion
+    $stageDir = Join-Path $PSScriptRoot 'temp\installer-stage'
+    Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+    try {
+        Copy-Item $desktopExe -Destination $stageDir -Force
+        Copy-Item $engineExe -Destination $stageDir -Force
+        $wvSrc = Join-Path $rust 'webview'
+        if (Test-Path $wvSrc) {
+            Copy-Item -Path $wvSrc -Destination (Join-Path $stageDir 'webview') -Recurse -Force
+        }
+        $outExe = Join-Path $dist "ConnectCode-Desktop-Setup-$ver.exe"
+        Write-Host "connect-installer --pack -> $outExe"
+        $proc = Start-Process -FilePath $stub -ArgumentList @('--pack', '--stub', "`"$stub`"", '--source', "`"$stageDir`"", '--out', "`"$outExe`"") -Wait -PassThru -NoNewWindow
+        if ($proc.ExitCode -ne 0) { throw "installer 패킹 실패 ($($proc.ExitCode))" }
+        $item = Get-Item $outExe
+        Write-Host "dist\$($item.Name) <- $([math]::Round($item.Length / 1KB, 1)) KB"
+    } finally {
+        Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        $tempRoot = Join-Path $PSScriptRoot 'temp'
+        if ((Test-Path $tempRoot) -and (@(Get-ChildItem $tempRoot -Force).Count -eq 0)) {
+            Remove-Item $tempRoot -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 switch ($Target) {
-    'desktop' { Run-Cargo }
-    'vscode'  { Run-VsCode }
-    'vs2022'  { Run-Vs2022 }
-    'all'     { Run-Cargo; Run-VsCode; Run-Vs2022 }
+    'desktop'   { Run-Cargo; Run-Installer }
+    'installer' { Run-Installer }
+    'vscode'    { Run-VsCode }
+    'vs2022'    { Run-Vs2022 }
+    'all'       { Run-Cargo; Run-Installer; Run-VsCode; Run-Vs2022 }
 }

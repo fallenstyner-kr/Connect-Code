@@ -28,7 +28,10 @@ pub struct RunTimelineEntry {
 /// 한 실행의 기록.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct RunRecord {
+    #[serde(default)]
     pub run_id: String,
+    #[serde(default)]
+    pub workspace: String,
     #[serde(default)]
     pub request: String,
     #[serde(default)]
@@ -55,9 +58,9 @@ pub struct RunRecord {
     pub tokens_per_sec: Option<f64>,
 }
 
-/// `LOG/` 디렉터리 — 워크스페이스 루트 기준.
+/// 통합 로그 디렉터리 — `exec_log::resolve_logs_dir` 사용.
 fn log_dir(ws: &Path) -> std::path::PathBuf {
-    ws.join(crate::exec_log::LOGS_DIR_NAME)
+    crate::exec_log::resolve_logs_dir(ws)
 }
 
 /// 실행 이력 서비스 — 원본 `RunHistoryService`.
@@ -99,6 +102,7 @@ impl RunHistory {
             .cloned()
             .unwrap_or(RunRecord {
                 run_id: run_id.to_string(),
+                workspace: self.workspace.to_string_lossy().into_owned(),
                 request: request.to_string(),
                 stop_reason: String::new(),
                 final_text: String::new(),
@@ -270,6 +274,7 @@ mod tests {
 
     #[test]
     fn record_and_lookup() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-runhist-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let mut h = RunHistory::new(&dir);
@@ -284,6 +289,7 @@ mod tests {
 
     #[test]
     fn last_run_written() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-runhist2-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let mut h = RunHistory::new(&dir);
@@ -298,6 +304,7 @@ mod tests {
 
     #[test]
     fn persists_across_loads() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-runhist3-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         {
@@ -312,6 +319,7 @@ mod tests {
 
     #[test]
     fn run_tool_lookup() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-runhist4-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         {

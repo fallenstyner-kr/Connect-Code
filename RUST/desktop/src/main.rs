@@ -273,11 +273,11 @@ fn main() {
         std::process::exit(1);
     }
 
-    let config_dir = std::env::var("APPDATA")
-        .map(|d| format!("{d}/connect-code"))
-        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
-    let _ = std::fs::create_dir_all(&config_dir);
-    let config_file = format!("{config_dir}/config.json");
+    let shared_root = connect_engine::session::ensure_shared_home_layout();
+    let config_file = shared_root
+        .join("config.json")
+        .to_string_lossy()
+        .into_owned();
 
     // D-08: 작업 폴더 — 설정 파일의 `workspace` 키가 최우선(설정 화면에서 고른 값),
     // 그다음 `CONNECT_WORKSPACE`, 그도 없으면 임시 폴더. 최근 목록은 설정 파일에 보존된다.
@@ -1324,7 +1324,7 @@ fn run_desktop(ctx: &Ctx) {
                     if engine_is_generating(&ctx_w) {
                         let _ = eval_message(&proxy_w, &notice("실행 중에는 세션을 삭제할 수 없습니다.", "세션", "warning"));
                     } else {
-                        let sf = std::path::Path::new(&ctx_w.workspace).join("session.json");
+                        let sf = desktop_session_file(&ctx_w.workspace);
                         let was_active = connect_engine::session::active_conversation_id(&sf).as_deref() == Some(id);
                         if connect_engine::session::delete_conversation(&sf, id).unwrap_or(false) {
                             if was_active {
@@ -1342,7 +1342,7 @@ fn run_desktop(ctx: &Ctx) {
             for m in take_messages(&ctx_w.ipc, &["desktop:togglePinSession"]) {
                 let id = m["sessionId"].as_str().unwrap_or("").trim();
                 if !id.is_empty() {
-                    let sf = std::path::Path::new(&ctx_w.workspace).join("session.json");
+                    let sf = desktop_session_file(&ctx_w.workspace);
                     if connect_engine::session::toggle_pin_conversation(&sf, id).ok().flatten().is_some() {
                         let list = connect_engine::session::list_conversations(&sf);
                         let _ = eval_message(&proxy_w, &serde_json::json!({ "type": "sessionList", "sessions": list, "renameSupported": true }));
@@ -1351,7 +1351,7 @@ fn run_desktop(ctx: &Ctx) {
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:searchSessions"]) {
                 let q = m["query"].as_str().unwrap_or("");
-                let sf = std::path::Path::new(&ctx_w.workspace).join("session.json");
+                let sf = desktop_session_file(&ctx_w.workspace);
                 let hits = connect_engine::session::search_conversations(&sf, q);
                 let _ = eval_call(
                     &proxy_w,
@@ -2082,7 +2082,9 @@ fn start_engine(
     prompt: &str,
     prompt_id: Option<&str>,
 ) -> Option<std::process::Child> {
-    let session_file = format!("{}/session.json", ctx.workspace);
+    let session_file = desktop_session_file(&ctx.workspace)
+        .to_string_lossy()
+        .into_owned();
     let control_file = format!("{}/control.json", ctx.workspace);
     let _ = std::fs::remove_file(&control_file);
     let _ = std::fs::remove_dir_all(format!("{}/control.inbox", ctx.workspace));
@@ -2209,10 +2211,50 @@ fn start_engine(
     Some(child)
 }
 
+/// 작업공간의 공용 세션 파일 경로 (`<Connect Code>/workspaces/<slug>-<key>/session.json`).
+/// `cfg!(test)` 환경에서 `CONNECT_CODE_DATA_DIR` 가 비어 있으면 기존 단위 테스트 격리를 위해
+/// `<workspace>/session.json` 을 그대로 사용한다.
+/// 공용 경로에 아직 파일이 없고 레거시 위치(`<workspace>/session.json` 또는
+/// `%USERPROFILE%/.connect-code/workspaces/<slug>-<key>/session.json`)에 기존 대화가 있으면
+/// 1회 비파괴 복사로 이어받는다.
+fn desktop_session_file(workspace: &str) -> std::path::PathBuf {
+    let ws = std::path::PathBuf::from(workspace);
+    let data_dir_set = std::env::var_os(connect_engine::session::DATA_DIR_VAR)
+        .is_some_and(|v| !v.is_empty());
+    if cfg!(test) && !data_dir_set {
+        return ws.join("session.json");
+    }
+    let target = connect_engine::session::session_file_for(&Some(ws.clone()));
+    if !target.exists() {
+        let mut candidates = vec![ws.join("session.json")];
+        if let Some(legacy_root) = connect_engine::session::legacy_data_root() {
+            let slug = connect_engine::session::workspace_slug(workspace);
+            let key = connect_engine::session::workspace_key(workspace);
+            candidates.push(
+                legacy_root
+                    .join("workspaces")
+                    .join(format!("{slug}-{key}"))
+                    .join("session.json"),
+            );
+        }
+        for src in candidates {
+            if src.exists() {
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::copy(&src, &target).is_ok() {
+                    break;
+                }
+            }
+        }
+    }
+    target
+}
+
 /// 세션 파일의 마지막 대화를 화면용 목록으로 — 원본 `restoreMessages` 의 `value`.
 /// 사용자 글과 비서의 답만 싣는다. system 과 도구 원문은 화면에 그리지 않는다.
 fn restored_messages(workspace: &str) -> Vec<Value> {
-    connect_engine::session::active_display_messages(&std::path::Path::new(workspace).join("session.json"))
+    connect_engine::session::active_display_messages(&desktop_session_file(workspace))
 }
 
 /// 창이 닫힐 때 엔진을 함께 끝낸다. 승인 대기 중인 엔진은 스스로 끝나지 않아
@@ -2251,7 +2293,7 @@ fn run_session(
     id: &str,
     list: bool,
 ) -> Vec<Value> {
-    let session_file = format!("{workspace}/session.json");
+    let session_file = desktop_session_file(workspace);
     let mut cmd = Command::new(engine_bin);
     workspace_ops::hide_console_window(&mut cmd);
     if list {
@@ -2489,6 +2531,18 @@ fn save_api_key_secret_for(config_file: &str, workspace: &str, profile: Option<&
         if !cfg_dir.as_os_str().is_empty() && cfg_dir != ws {
             write_to(cfg_dir);
         }
+    }
+    let data_dir_set = std::env::var_os(connect_engine::session::DATA_DIR_VAR)
+        .is_some_and(|v| !v.is_empty());
+    if !cfg!(test) || data_dir_set {
+        let mut shared = connect_engine::config::SecretStore::load_shared();
+        if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+            shared.set_profile_api_key(p, key);
+        }
+        if profile.is_none() {
+            shared.set(connect_engine::config::SECRET_API_KEY, key);
+        }
+        let _ = shared.save_shared();
     }
 }
 
@@ -3477,7 +3531,7 @@ fn run_session_rename(
     id: &str,
     title: &str,
 ) -> Vec<Value> {
-    let session_file = format!("{workspace}/session.json");
+    let session_file = desktop_session_file(workspace);
     let encoded = format!("b64:{}", encode_base64(title.as_bytes()));
     let out = workspace_ops::hide_console_window(&mut Command::new(engine_bin))
         .arg("ui-session")
@@ -5903,6 +5957,52 @@ mod tests {
             Some(true)
         );
         assert!(connect_engine::claude_compat::auto_load_global_claude_plugins(&view));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_session_file_uses_shared_data_root_and_migrates_legacy() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tmp("shared-session");
+        let data_root = dir.join("Connect Code");
+        let ws = dir.join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data_root).unwrap();
+
+        // 기존 <workspace>/session.json 이 있으면 공용 <data_root>/workspaces/<slug>-<key>/session.json 으로 비파괴 마이그레이션.
+        let legacy_ws_session = ws.join("session.json");
+        std::fs::write(
+            &legacy_ws_session,
+            serde_json::json!({
+                "active": "legacy-1",
+                "conversations": [{
+                    "id": "legacy-1",
+                    "title": "CLI 대화",
+                    "createdAt": 1700000000u64,
+                    "updatedAt": 1700000000u64,
+                    "messages": [{ "role": "user", "content": "공유 세션 확인" }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let prev = std::env::var_os(connect_engine::session::DATA_DIR_VAR);
+        std::env::set_var(connect_engine::session::DATA_DIR_VAR, &data_root);
+        let resolved = desktop_session_file(ws.to_str().unwrap());
+        let restored = restored_messages(ws.to_str().unwrap());
+        if let Some(p) = prev {
+            std::env::set_var(connect_engine::session::DATA_DIR_VAR, p);
+        } else {
+            std::env::remove_var(connect_engine::session::DATA_DIR_VAR);
+        }
+
+        assert!(resolved.starts_with(&data_root));
+        assert!(resolved.is_file());
+        assert!(legacy_ws_session.is_file());
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0]["content"], "공유 세션 확인");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

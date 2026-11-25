@@ -475,7 +475,10 @@ pub fn brain_save_note(
 // ── C-5: 실행 이력 대시보드 (`LOG/run-history.jsonl`) ─────────────────────────
 
 pub fn run_history_view(workspace: &str, limit: usize) -> Value {
-    let log_file = Path::new(workspace).join("LOG").join("run-history.jsonl");
+    let ws_path = Path::new(workspace);
+    let primary = connect_engine::exec_log::resolve_logs_dir(ws_path).join("run-history.jsonl");
+    let legacy = ws_path.join("LOG").join("run-history.jsonl");
+    let log_file = if primary.exists() { primary } else { legacy };
     let mut records: Vec<Value> = Vec::new();
     if let Ok(raw) = std::fs::read_to_string(&log_file) {
         for line in raw.lines() {

@@ -2,16 +2,35 @@
 //!
 //! - `redact_secrets` — 로그에 쓰이는 문자열의 비밀 마스킹. **이름 기반이 1차, 형태 기반이 2차**.
 //!   (원본 `LogRedaction` 의 16종 중 핵심을 재구현 — 이름 판정은 정규식 수량자가 아니라 코드로.)
-//! - `RunExecutionLog` — 세 호스트가 공유하는 실행 로그. `LOG/` (워크스페이스 루트) 에
-//!   JSON Lines 로 쓴다. `run-start`/`run-end` 경계와 도구/이벤트 기록.
-//!
-//! AGENTS.md 규약: 실행 로그는 `.connect-code/` 가 아니라 **워크스페이스 루트의 `LOG/`** 에 쓴다.
+//! - `RunExecutionLog` — 세 호스트가 공유하는 실행 로그. 사용자 공유 폴더 `<Connect Code>/logs/` 에
+//!   JSON Lines 로 쓴다(`CONNECT_CODE_LOG_DIR` / `CONNECT_CODE_DATA_DIR` 로 재정의 가능).
 
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 로그 디렉터리 이름 — AGENTS.md · 원본 `ExecutionLogStore.LOGS_DIR_NAME`.
 pub const LOGS_DIR_NAME: &str = "LOG";
+
+/// 통합 실행 로그 디렉터리를 해석한다.
+/// 우선순위: `CONNECT_CODE_LOG_DIR` > `CONNECT_CODE_DATA_DIR/logs` > (단위 테스트 격리 시 `<workspace>/LOG`) > `%USERPROFILE%/Connect Code/logs`.
+pub fn resolve_logs_dir(workspace: &Path) -> PathBuf {
+    if let Ok(v) = std::env::var(crate::session::LOG_DIR_VAR) {
+        let v = v.trim();
+        if !v.is_empty() && Path::new(v).is_absolute() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(v) = std::env::var(crate::session::DATA_DIR_VAR) {
+        let v = v.trim();
+        if !v.is_empty() && Path::new(v).is_absolute() {
+            return PathBuf::from(v).join("logs");
+        }
+    }
+    if cfg!(test) {
+        return workspace.join(LOGS_DIR_NAME);
+    }
+    crate::session::shared_logs_dir()
+}
 
 /// 비밀 값 규칙 버전 — 원본 `SECRET_VALUE_RULES_VERSION`.
 pub const SECRET_VALUE_RULES_VERSION: &str = "redact/1";
@@ -271,27 +290,33 @@ impl Default for ExecutionLogConfig {
     }
 }
 
-/// 실행 로그 — `LOG/run-<id>.jsonl`.
+/// 실행 로그 — `<shared_logs>/run-<id>.jsonl`.
 pub struct RunExecutionLog {
     path: std::path::PathBuf,
     run_id: String,
+    workspace: String,
     started: bool,
     config: ExecutionLogConfig,
 }
 
 impl RunExecutionLog {
-    /// `workspace` 루트의 `LOG/` 에 런 로그를 연다.
+    /// 공유 로그 폴더(`resolve_logs_dir`)에 런 로그를 연다.
     pub fn open(workspace: &Path, run_id: &str) -> Self {
         Self::open_with_config(workspace, run_id, ExecutionLogConfig::default())
     }
 
     /// 설정과 함께 런 로그를 연다.
     pub fn open_with_config(workspace: &Path, run_id: &str, config: ExecutionLogConfig) -> Self {
-        let dir = workspace.join(&config.logs_dir_name);
+        let dir = if config.logs_dir_name == LOGS_DIR_NAME {
+            resolve_logs_dir(workspace)
+        } else {
+            workspace.join(&config.logs_dir_name)
+        };
         let _ = std::fs::create_dir_all(&dir);
         RunExecutionLog {
             path: dir.join(format!("run-{run_id}.jsonl")),
             run_id: run_id.to_string(),
+            workspace: workspace.to_string_lossy().into_owned(),
             started: false,
             config,
         }
@@ -357,6 +382,7 @@ impl RunExecutionLog {
         self.write(json!({
             "event": "run-start",
             "runId": self.run_id,
+            "workspace": self.workspace,
             "at": now_iso(),
             "configLevel": config_level,
             "settings": settings,
@@ -523,6 +549,7 @@ mod tests {
 
     #[test]
     fn run_log_writes_to_log_dir() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-execlog-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let mut log = RunExecutionLog::open(&dir, "test-run");
@@ -541,6 +568,7 @@ mod tests {
 
     #[test]
     fn run_log_redacts_tool_input() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-execlog2-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let mut log = RunExecutionLog::open(&dir, "r2");
@@ -560,6 +588,7 @@ mod tests {
 
     #[test]
     fn retain_removes_old_files() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-execlog3-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let config = ExecutionLogConfig {
@@ -582,6 +611,7 @@ mod tests {
 
     #[test]
     fn file_count_counts_jsonl() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-execlog4-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let log_dir = dir.join(LOGS_DIR_NAME);
@@ -592,5 +622,39 @@ mod tests {
         let log = RunExecutionLog::open(&dir, "test");
         assert_eq!(log.file_count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_logs_dir_routes_exec_history_and_trace_with_data_dir() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("connect-shared-logs-{}", uuid::Uuid::new_v4().simple()));
+        let ws = base.join("ws-alpha");
+        let data_dir = base.join("Connect Code");
+        std::fs::create_dir_all(&ws).unwrap();
+        let prev = std::env::var_os(crate::session::DATA_DIR_VAR);
+        std::env::set_var(crate::session::DATA_DIR_VAR, &data_dir);
+
+        let mut log = RunExecutionLog::open(&ws, "r-shared");
+        log.run_start("file", &json!({}));
+        let mut hist = crate::run_history::RunHistory::new(&ws);
+        hist.start("r-shared", "hi");
+        hist.finish("r-shared", "completed", "ok", 1);
+        let mut tr = crate::trace::ExecutionTrace::open(&ws, "r-shared");
+        tr.step("chat", "ok", 1);
+
+        let shared_logs = data_dir.join("logs");
+        assert!(shared_logs.join("run-r-shared.jsonl").is_file());
+        assert!(shared_logs.join("run-history.jsonl").is_file());
+        assert!(shared_logs.join("last-run.json").is_file());
+        assert!(shared_logs.join("run-r-shared.trace.jsonl").is_file());
+        assert!(!ws.join("LOG").exists(), "workspace LOG must stay unused when shared data dir active");
+        let hist_raw = std::fs::read_to_string(shared_logs.join("run-history.jsonl")).unwrap();
+        assert!(hist_raw.contains("ws-alpha"));
+
+        match prev {
+            Some(v) => std::env::set_var(crate::session::DATA_DIR_VAR, v),
+            None => std::env::remove_var(crate::session::DATA_DIR_VAR),
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

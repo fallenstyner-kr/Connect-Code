@@ -1,0 +1,14 @@
+[package]
+name = "connect-installer"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "connect-installer"
+path = "src/main.rs"
+
+[dependencies]
+zip = { workspace = true }
+serde_json = { workspace = true }
+connect-engine = { path = "../engine" }

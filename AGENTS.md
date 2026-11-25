@@ -104,7 +104,7 @@
 - CLI 구현의 출처는 `RUST/engine/src/main.rs`다. 원본 `src/cli/`는 이 워크스페이스에 없다.
 - 모든 설치는 global이 아니라 venv 또는 프로젝트 로컬 환경에서 진행한다.
 - 이 워크스페이스는 git 저장소가 **아니다** — 독립 복사본이다. 커밋/푸시는 원본 저장소(`D:\0.Mac_backup\Connect-Code_GUI`, 기본 브랜치 `master`)에서 사용자가 요청할 때만 수행한다.
-- `.connect-code/`는 런타임 상태(세션, goal/plan, workflow, undo)가 저장되는 폴더다. **실행 로그는 그 아래가 아니라 워크스페이스 루트의 `LOG/`에 쓴다**.
+- `.connect-code/`는 작업공간 내 보조 상태(`pending_draft.json` · 작업공간 스킬 · trust 등)를 담는 폴더다. 기본 공용 데이터 루트는 사용자 홈의 `Connect Code/`(`%USERPROFILE%\Connect Code` / `~/Connect Code`, env `CONNECT_CODE_DATA_DIR`로 재정의)이며 실행 로그(`logs/`, env `CONNECT_CODE_LOG_DIR`로 재정의)·실행 이력(`logs/run-history.jsonl`, `last-run.json`)·공유 환경변수(`.env`)·설정(`config.json`)·시크릿(`secrets.json`)·세션(`workspaces/<slug>-<key>/session.json`)을 CLI·Desktop·IDE가 함께 공유한다.
 
 ## 9. Git / PR Instructions
 
