@@ -2084,21 +2084,36 @@ fn delegate_run(
     task_id: &str,
     objective: &str,
 ) -> Option<crate::multiedit::SubagentResult> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("delegate runtime");
-    let result = rt.block_on(async {
-        let g = delegate_runner().lock().unwrap();
-        if let Some(f) = g.as_ref() {
-            let (ok, out) = f(agent, task_id, objective);
-            return Some((ok, out));
-        }
-        match settings {
-            Some(s) => match crate::agent::run_subagent(s, objective).await {
-                Ok(text) => Some((true, text)),
-                Err(e) => Some((false, e.to_string())),
-            },
-            None => None,
+    let result = std::thread::scope(|s| {
+        match s
+            .spawn(|| {
+                let g = delegate_runner().lock().unwrap();
+                if let Some(f) = g.as_ref() {
+                    let (ok, out) = f(agent, task_id, objective);
+                    return Some((ok, out));
+                }
+                drop(g);
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => return Some((false, format!("delegate runtime failed: {e}"))),
+                };
+                rt.block_on(async {
+                    match settings {
+                        Some(s) => match crate::agent::run_subagent(s, objective).await {
+                            Ok(text) => Some((true, text)),
+                            Err(e) => Some((false, e.to_string())),
+                        },
+                        None => None,
+                    }
+                })
+            })
+            .join()
+        {
+            Ok(res) => res,
+            Err(_) => Some((false, "delegate worker thread panicked".to_string())),
         }
     });
     let (ok, out) = result?;
@@ -3508,6 +3523,18 @@ mod tests {
         );
         // 파일 없음 — 에러이되 "unknown tool" 이 아니다.
         assert!(!out.message.contains("unknown tool"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delegate_run_does_not_panic_inside_tokio_runtime() {
+        let dir = ws();
+        // 다른 병렬 테스트가 전역 DELEGATE_RUNNER 를 설정했을 수 있으므로 반환 유무와 무관하게
+        // Tokio 런타임 내부에서 중첩 런타임 패닉 없이 완료됨을 검증한다.
+        let res = delegate_run(&dir, None, "explore", "tokio-nested", "hello");
+        if let Some(r) = res {
+            assert_eq!(r.agent, "explore");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

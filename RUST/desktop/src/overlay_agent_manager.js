@@ -17,9 +17,9 @@
 
   // 화면 언어가 바뀌면(설정 `language` 변경 → `i18n:update`) 열려 있는 창과 툴바 라벨을 즉시 새 언어로 다시 그린다.
   function relabel() {
-    var title = ko ? "에이전트 관리 모드 (멀티에이전트 · 개별 서버 · Skills)" : "Agent Management Mode";
+    var title = ko ? "에이전트 · MCP · A2A 관리 (멀티에이전트 · 개별 서버 · Skills · MCP · A2A)" : "Agent · MCP · A2A Manager";
     var bd = document.getElementById("connectAgentManagerModal");
-    if (bd) bd.setAttribute("aria-label", ko ? "에이전트 관리 모드" : "Agent Management Mode");
+    if (bd) bd.setAttribute("aria-label", ko ? "에이전트 · MCP · A2A 관리" : "Agent · MCP · A2A Manager");
     ["connectEnhAgentsBtn", "agentManagerButton"].forEach(function (id) {
       var b = document.getElementById(id);
       if (b) { b.title = title; b.setAttribute("aria-label", title); }
@@ -74,9 +74,16 @@
     configPath: "",
     config: null,
     availableSkills: [],
+    availableMcpServers: [],
+    loadWarning: null,
+    localA2aServer: null,
+    agentCards: {},
+    recentA2aTasks: [],
+    a2aDiscover: {},
+    a2aVerify: {},
     vramConflicts: [],
     selectedId: "main_agent",
-    activeTab: "server", // server | skills | prompt
+    activeTab: "server", // server | skills | mcp | a2a | prompt
     mobilePane: "list",  // list | map | inspector
     nodeStatus: {},      // agentId -> { status, latencyMs, stage, message }
     connTest: {},        // agentId -> { testing, ok, status, latencyMs, models, message }
@@ -86,6 +93,48 @@
     dragSkillIdx: -1,
     focusSel: false      // 키보드 이동 뒤 다시 그린 목록에서 선택 카드에 포커스를 돌려준다
   };
+
+  function ensureConfigShape(cfg) {
+    if (!cfg || typeof cfg !== "object") return cfg;
+    cfg.a2a = Object.assign({
+      enabled: true,
+      verify_cards_before_dispatch: false,
+      local_server_enabled: false,
+      local_server_port: 18790,
+      record_task_log: true
+    }, cfg.a2a || {});
+    if (cfg.main_agent) {
+      cfg.main_agent.role = cfg.main_agent.role || "";
+      cfg.main_agent.description = cfg.main_agent.description || "";
+      if (!Array.isArray(cfg.main_agent.skills)) cfg.main_agent.skills = [];
+      if (!Array.isArray(cfg.main_agent.mcp_bindings)) cfg.main_agent.mcp_bindings = [];
+      cfg.main_agent.a2a = Object.assign({
+        enabled: true,
+        transport: "a2a_local",
+        endpoint_url: "",
+        protocol_binding: "JSONRPC",
+        agent_card_url: "",
+        auth_ref: "",
+        verify_card_on_call: false
+      }, cfg.main_agent.a2a || {});
+    }
+    if (!Array.isArray(cfg.sub_agents)) cfg.sub_agents = [];
+    cfg.sub_agents.forEach(function (sub) {
+      sub.role = sub.role || "";
+      if (!Array.isArray(sub.skills)) sub.skills = [];
+      if (!Array.isArray(sub.mcp_bindings)) sub.mcp_bindings = [];
+      sub.a2a = Object.assign({
+        enabled: true,
+        transport: "a2a_local",
+        endpoint_url: "",
+        protocol_binding: "JSONRPC",
+        agent_card_url: "",
+        auth_ref: "",
+        verify_card_on_call: false
+      }, sub.a2a || {});
+    });
+    return cfg;
+  }
 
   function ensureStyle() {
     if (document.getElementById("connectAgentManagerStyle") || !document.head) return;
@@ -174,7 +223,7 @@
       ".cc-am-seg-btn.is-auto{background:rgba(59,130,246,.22);color:#60a5fa}" +
       ".cc-am-seg-btn.is-off{background:rgba(107,114,128,.26);color:var(--text,#e6edf3)}" +
       ".cc-am-tabs{display:flex;gap:4px;padding:6px 12px 0;border-bottom:1px solid var(--line,#2a3240);flex:0 0 auto}" +
-      ".cc-am-tab{padding:6px 10px;border:none;border-bottom:2px solid transparent;background:transparent;color:var(--muted,#94a3b8);font:inherit;font-size:12px;font-weight:600;cursor:pointer}" +
+      ".cc-am-tab{padding:6px 10px;border:none;border-bottom:2px solid transparent;background:transparent;color:var(--muted,#94a3b8);font:inherit;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;flex:0 0 auto}" +
       ".cc-am-tab.is-active{color:var(--accent-fg,#28b6a6);border-bottom-color:var(--accent,#28b6a6)}" +
       ".cc-am-grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}" +
       ".cc-am-grid2 > *{min-width:0}" +
@@ -193,7 +242,8 @@
       ".cc-am-mini-btn{padding:2px 6px;border-radius:4px;border:1px solid var(--line,#2a3240);background:transparent;color:var(--text,#e6edf3);font-size:11px;cursor:pointer}" +
       ".cc-am-mini-btn:hover{border-color:var(--accent,#28b6a6)}" +
       /* Live multi-agent status chip in chat bar */
-      ".cc-am-live-chip{display:none;align-items:center;gap:6px;padding:3px 9px;border-radius:12px;border:1px solid var(--accent,#28b6a6);background:rgba(40,182,166,.14);color:var(--text,#e6edf3);font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap}" +
+      ".cc-am-live-chip{display:none;align-items:center;gap:6px;padding:3px 9px;border-radius:12px;border:1px solid var(--accent,#28b6a6)!important;background:rgba(16,42,40,.92)!important;color:#e6edf3!important;font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap}" +
+      "body.vscode-light .cc-am-live-chip{background:rgba(240,253,250,.96)!important;color:#0f172a!important}" +
       ".cc-am-live-chip.is-show{display:inline-flex}";
     document.head.appendChild(s);
   }
@@ -232,6 +282,7 @@
     var sub = {
       id: id,
       name: (ko ? "서브 에이전트 " : "Sub-Agent ") + n,
+      role: ko ? "전담 분석 및 실행" : "Specialized execution",
       description: ko ? "특정 도메인 작업을 전담 처리합니다." : "Handles specialized domain tasks.",
       execution_mode: "AUTO",
       execution_stage: "PARALLEL",
@@ -247,6 +298,16 @@
         timeout_sec: 60
       },
       skills: [],
+      mcp_bindings: [],
+      a2a: {
+        enabled: true,
+        transport: "a2a_local",
+        endpoint_url: "",
+        protocol_binding: "JSONRPC",
+        agent_card_url: "",
+        auth_ref: "",
+        verify_card_on_call: false
+      },
       system_prompt: "",
       max_retries: 2
     };
@@ -303,6 +364,17 @@
     ensureModalDom();
     state.open = true;
     state.loading = true;
+    render();
+    postHost({ type: "agentManager:get" });
+  }
+
+  function openForAgent(agentId, tab) {
+    ensureModalDom();
+    if (agentId) state.selectedId = String(agentId);
+    if (tab) state.activeTab = String(tab);
+    state.mobilePane = "inspector";
+    state.open = true;
+    state.loading = !state.config;
     render();
     postHost({ type: "agentManager:get" });
   }
@@ -410,17 +482,23 @@
       return;
     }
 
-    var cfg = state.config;
+    var cfg = ensureConfigShape(state.config);
     var pol = cfg.routing_policy || {};
+    var a2aGlobal = cfg.a2a || {};
     var sel = getSelectedAgent();
     var agent = sel.agent;
     var isMain = sel.isMain;
     var srv = agent.server || {};
+    var agentA2a = agent.a2a || { transport: "a2a_local", protocol_binding: "JSONRPC" };
     var testInfo = state.connTest[agent.id] || null;
+    var discInfo = state.a2aDiscover[agent.id] || null;
+    var verInfo = state.a2aVerify[agent.id] || null;
     var modelsList = state.modelsCache[agent.id] || (testInfo && testInfo.models) || [];
 
     // Left pane list HTML
     var mainSt = (state.nodeStatus[cfg.main_agent.id] || {}).status || "idle";
+    var mainSkCount = (cfg.main_agent.skills || []).filter(function (k) { return k.enabled !== false; }).length;
+    var mainMcpCount = (cfg.main_agent.mcp_bindings || []).filter(function (k) { return k.enabled !== false; }).length;
     var leftHtml =
       '<div role="listbox" aria-label="' + esc(ko ? "에이전트 목록" : "Agents") + '">' +
       '<div class="cc-am-card' + (state.selectedId === cfg.main_agent.id ? " is-sel" : "") + '" data-select-id="' + esc(cfg.main_agent.id) + '" role="option" tabindex="' + (state.selectedId === cfg.main_agent.id ? "0" : "-1") + '" aria-selected="' + (state.selectedId === cfg.main_agent.id ? "true" : "false") + '">' +
@@ -428,7 +506,8 @@
       '    <span class="cc-am-card-name"><span class="cc-am-dot st-' + esc(mainSt) + '"></span>' + esc(cfg.main_agent.name || "Main Orchestrator") + '</span>' +
       '    <span class="cc-am-badge m-main">MAIN</span>' +
       '  </div>' +
-      '  <div class="cc-am-card-meta"><span>' + esc((cfg.main_agent.server && cfg.main_agent.server.model_id) || (ko ? "기본 모델" : "Default")) + '</span><span>' + esc(ko ? "고정" : "Fixed") + '</span></div>' +
+      (cfg.main_agent.role ? '<div style="font-size:10.5px;color:#2dd4bf;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(cfg.main_agent.role) + '</div>' : "") +
+      '  <div class="cc-am-card-meta"><span>' + esc((cfg.main_agent.server && cfg.main_agent.server.model_id) || (ko ? "기본 모델" : "Default")) + '</span><span>S:' + mainSkCount + ' · M:' + mainMcpCount + '</span></div>' +
       '</div>' +
       '<div class="cc-am-div" role="presentation">' + esc(ko ? ("하위 에이전트 (" + cfg.sub_agents.length + ")") : ("Sub-Agents (" + cfg.sub_agents.length + ")")) + '</div>';
 
@@ -438,14 +517,20 @@
       var bLbl = mode === "ALWAYS_ON" ? (ko ? "사용" : "ON") : (mode === "AUTO" ? (ko ? "자동" : "AUTO") : (ko ? "비사용" : "OFF"));
       var st = (state.nodeStatus[sub.id] || {}).status || "idle";
       var skCount = (sub.skills || []).filter(function (k) { return k.enabled !== false; }).length;
+      var mcpCount = (sub.mcp_bindings || []).filter(function (k) { return k.enabled !== false; }).length;
+      var a2aTag = (sub.a2a && sub.a2a.transport === "a2a_remote") ? "A2A-R" : "A2A";
       var stageTag = mode === "ALWAYS_ON" ? (" · " + (sub.execution_stage || "PRE_PROCESS").replace("_PROCESS", "")) : "";
+      var modelOrEp = (sub.a2a && sub.a2a.transport === "a2a_remote")
+        ? (sub.a2a.endpoint_url || "remote-a2a")
+        : ((sub.server && sub.server.model_id) || "-");
       leftHtml +=
         '<div class="cc-am-card' + (state.selectedId === sub.id ? " is-sel" : "") + (mode === "DISABLED" ? " is-disabled" : "") + '" data-select-id="' + esc(sub.id) + '" role="option" tabindex="' + (state.selectedId === sub.id ? "0" : "-1") + '" aria-selected="' + (state.selectedId === sub.id ? "true" : "false") + '">' +
         '  <div class="cc-am-card-top">' +
         '    <span class="cc-am-card-name"><span class="cc-am-dot st-' + esc(st) + '"></span>' + esc(sub.name || sub.id) + '</span>' +
         '    <span class="cc-am-badge ' + bCls + '">' + esc(bLbl) + '</span>' +
         '  </div>' +
-        '  <div class="cc-am-card-meta"><span>' + esc((sub.server && sub.server.model_id) || "-") + esc(stageTag) + '</span><span>Skills ' + skCount + '</span></div>' +
+        (sub.role ? '<div style="font-size:10.5px;color:#60a5fa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(sub.role) + '</div>' : "") +
+        '  <div class="cc-am-card-meta"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(modelOrEp) + esc(stageTag) + '</span><span style="white-space:nowrap">' + esc(a2aTag) + ' · S:' + skCount + ' · M:' + mcpCount + '</span></div>' +
         '</div>';
     });
 
@@ -460,7 +545,7 @@
 
     // Right inspector tab body
     var rightTabBody = "";
-    if (state.activeTab === "server" || (isMain && state.activeTab === "skills")) {
+    if (state.activeTab === "server") {
       var modelOpts = '<option value="">' + esc(ko ? "-- 모델 선택 또는 아래 입력 --" : "-- Select model or enter below --") + '</option>';
       modelsList.forEach(function (m) {
         modelOpts += '<option value="' + esc(m) + '"' + (srv.model_id === m ? " selected" : "") + '>' + esc(m) + '</option>';
@@ -479,7 +564,14 @@
         testBadge = '<span style="color:var(--muted,#94a3b8)">' + esc(ko ? "연결 테스트로 지연시간과 모델 목록을 확인하세요." : "Run Connection Test to probe latency & models.") + '</span>';
       }
 
+      var remoteBanner = (!isMain && agentA2a.transport === "a2a_remote")
+        ? '<div class="cc-am-vram-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:#93c5fd">' +
+          esc(ko ? "현재 이 에이전트는 [외부 A2A 서버(a2a_remote)] 모드로 설정되어 있습니다. 실제 호출은 [A2A 통신] 탭의 Endpoint URL로 전송됩니다." : "Remote A2A transport is active. Calls route to the Endpoint URL in the [A2A] tab.") +
+          '</div>'
+        : "";
+
       rightTabBody =
+        remoteBanner +
         '<div class="cc-am-field">' +
         '  <span class="cc-am-label">' + esc(ko ? "프로바이더 (Provider Type)" : "Provider Type") + '</span>' +
         '  <select class="cc-am-select" id="ccAmProvider">' +
@@ -519,7 +611,7 @@
         '  <div style="flex:1;min-width:140px">' + testBadge + '</div>' +
         '  <button type="button" class="cc-am-btn is-primary" id="ccAmTestConnBtn">⚡ ' + esc(ko ? "연결 테스트" : "Test Connection") + '</button>' +
         '</div>';
-    } else if (state.activeTab === "skills" && !isMain) {
+    } else if (state.activeTab === "skills") {
       var bound = (agent.skills || []).slice().sort(function (a, b) { return (a.priority || 0) - (b.priority || 0); });
       var boundPaths = {};
       bound.forEach(function (b) { boundPaths[(b.source_path || "").toLowerCase()] = true; boundPaths[(b.skill_id || "").toLowerCase()] = true; });
@@ -576,22 +668,168 @@
         '<div class="cc-am-div" style="margin-top:6px">' + esc(ko ? "스킬 라이브러리 (" + state.availableSkills.length + ")" : "Skill Library (" + state.availableSkills.length + ")") + '</div>' +
         '<input class="cc-am-input" id="ccAmSkillSearch" type="text" placeholder="' + esc(ko ? "스킬 검색..." : "Search skills...") + '" value="' + esc(state.skillFilter) + '"/>' +
         '<div style="display:flex;flex-direction:column;gap:5px">' + libHtml + '</div>';
-    } else {
-      // Tab 3: System Prompt & Constraints
-      var reqTools = [];
-      if (!isMain) {
-        var bSet = {};
-        (agent.skills || []).forEach(function (sk) {
-          if (sk.enabled === false) return;
-          (state.availableSkills || []).forEach(function (m) {
-            if (m.skill_id === sk.skill_id || m.source_path === sk.source_path) {
-              (m.required_tools || []).forEach(function (t) {
-                if (!bSet[t]) { bSet[t] = true; reqTools.push(t); }
-              });
-            }
-          });
-        });
+    } else if (state.activeTab === "mcp") {
+      // Tab 3: Per-Function MCP Bindings
+      var mcpList = Array.isArray(agent.mcp_bindings) ? agent.mcp_bindings : [];
+      var availMcps = Array.isArray(state.availableMcpServers) ? state.availableMcpServers : [];
+      var mcpCardsHtml = mcpList.length === 0
+        ? '<div style="padding:12px;border:1px dashed var(--line,#2a3240);border-radius:8px;color:var(--muted,#94a3b8);text-align:center">' +
+          esc(ko ? "이 에이전트에 연결된 MCP 서버가 없습니다. [+ MCP 기능 매핑 추가] 또는 아래 등록된 MCP 서버를 클릭해 기능별로 연결하세요." : "No MCP servers bound to this agent yet. Add a mapping or click a configured server below.") +
+          '</div>'
+        : mcpList.map(function (mb, idx) {
+            var hasPreset = availMcps.some(function (s) { return (s.name || "") === (mb.server_name || ""); });
+            var srvOpts = '<option value="">' + esc(ko ? "-- 등록된 MCP 서버 선택 --" : "-- Select configured MCP --") + '</option>';
+            availMcps.forEach(function (s) {
+              var nm = s.name || s.id || "";
+              if (!nm) return;
+              srvOpts += '<option value="' + esc(nm) + '"' + (nm === mb.server_name ? " selected" : "") + '>' + esc(nm + " (" + (s.transport || "stdio") + ")") + '</option>';
+            });
+            srvOpts += '<option value="__custom__"' + (!hasPreset && mb.server_name ? " selected" : "") + '>' + esc(ko ? "직접 입력..." : "Custom...") + '</option>';
+            var toolsStr = Array.isArray(mb.allowed_tools) ? mb.allowed_tools.join(", ") : "";
+            return (
+              '<div class="cc-am-test-box" style="flex-direction:column;align-items:stretch;gap:7px">' +
+              '  <div class="cc-am-row" style="justify-content:space-between">' +
+              '    <label style="display:inline-flex;align-items:center;gap:6px;font-weight:700">' +
+              '      <input type="checkbox" class="cc-am-mcp-en" data-mcp-idx="' + idx + '"' + (mb.enabled !== false ? " checked" : "") + '/> #' + (idx + 1) + ' MCP' +
+              '    </label>' +
+              '    <button type="button" class="cc-am-mini-btn cc-am-mcp-rm" data-mcp-idx="' + idx + '" title="' + esc(ko ? "삭제" : "Remove") + '">✕</button>' +
+              '  </div>' +
+              '  <div class="cc-am-grid2">' +
+              '    <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "MCP 서버" : "MCP Server") + '</span>' +
+              '      <select class="cc-am-select cc-am-mcp-sel" data-mcp-idx="' + idx + '">' + srvOpts + '</select>' +
+              '      <input class="cc-am-input cc-am-mcp-name" data-mcp-idx="' + idx + '" type="text" placeholder="server-name" value="' + esc(mb.server_name || "") + '" style="margin-top:4px"/>' +
+              '    </div>' +
+              '    <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "어떤 기능에 사용하나요? (Purpose)" : "Function / Purpose") + '</span>' +
+              '      <input class="cc-am-input cc-am-mcp-purpose" data-mcp-idx="' + idx + '" type="text" placeholder="' + esc(ko ? "예: GitHub PR 리뷰 · DB 스키마 조회" : "e.g. PR review, DB schema inspect") + '" value="' + esc(mb.purpose || "") + '"/>' +
+              '    </div>' +
+              '  </div>' +
+              '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "허용 도구 필터 (쉼표 구분, 비우면 서버 전체 도구 허용)" : "Allowed Tools (comma-separated, empty = all tools)") + '</span>' +
+              '    <input class="cc-am-input cc-am-mcp-tools" data-mcp-idx="' + idx + '" type="text" placeholder="query, describe_table" value="' + esc(toolsStr) + '"/>' +
+              '  </div>' +
+              '</div>'
+            );
+          }).join("");
+
+      var quickChips = availMcps.length === 0
+        ? '<span style="color:var(--muted,#94a3b8);font-size:11px">' + esc(ko ? "config.json / .mcp.json에 등록된 MCP 서버가 없습니다. 설정 → 통합 · MCP 서버에서 추가하세요." : "No configured MCP servers found in config.json / .mcp.json.") + '</span>'
+        : availMcps.map(function (s) {
+            var nm = s.name || s.id || "";
+            if (!nm) return "";
+            var st = s.state || "configured";
+            return '<button type="button" class="cc-am-btn cc-am-mcp-quick" data-mcp-srv="' + esc(nm) + '">+ ' + esc(nm) + ' <span style="opacity:.65;font-size:10px">(' + esc(st) + ')</span></button>';
+          }).join("");
+
+      rightTabBody =
+        '<div class="cc-am-row" style="justify-content:space-between">' +
+        '  <span class="cc-am-label">' + esc(ko ? "기능별 MCP 서버 바인딩 (이 에이전트가 어떤 기능에 어떤 MCP를 쓰는지 지정)" : "Per-Function MCP Bindings") + '</span>' +
+        '  <button type="button" class="cc-am-btn is-primary" id="ccAmAddMcpBtn">+ ' + esc(ko ? "MCP 기능 매핑 추가" : "Add MCP Binding") + '</button>' +
+        '</div>' +
+        '<div style="display:flex;flex-direction:column;gap:8px">' + mcpCardsHtml + '</div>' +
+        '<div class="cc-am-div" style="margin-top:6px">' + esc(ko ? "워크스페이스 / 전역 MCP 서버 빠른 연결 (" + availMcps.length + ")" : "Quick Bind Configured MCP Servers (" + availMcps.length + ")") + '</div>' +
+        '<div style="display:flex;flex-wrap:wrap;gap:6px">' + quickChips + '</div>';
+    } else if (state.activeTab === "a2a") {
+      // Tab 4: A2A Protocol Communication, AgentCard & Verification
+      var pickLatestA2a = (discInfo && (!verInfo || (discInfo.ts || 0) >= (verInfo.ts || 0))) ? discInfo : verInfo;
+      var cardObj = (pickLatestA2a && pickLatestA2a.card) || (discInfo && discInfo.card) || (verInfo && verInfo.card) || (state.agentCards && state.agentCards[agent.id]) || null;
+      var verBadge = '<span style="color:var(--muted,#94a3b8)">' + esc(ko ? "AgentCard 및 A2A 통신을 확인하세요." : "Discover or verify A2A endpoint & AgentCard.") + '</span>';
+      var activeCheck = pickLatestA2a;
+      if (activeCheck) {
+        if (activeCheck.pending) {
+          verBadge = '<span>⏳ ' + esc(ko ? "A2A 프로토콜 확인 중..." : "Checking A2A endpoint...") + '</span>';
+        } else {
+          var vCol = activeCheck.ok ? "#34d399" : "#f87171";
+          verBadge = '<span style="color:' + vCol + ';font-weight:700">' +
+            (activeCheck.ok ? "● " : "✕ ") + esc(activeCheck.message || "") +
+            (activeCheck.latencyMs != null ? (" (" + activeCheck.latencyMs + "ms)") : "") + '</span>';
+        }
       }
+      var localSrvHtml = "";
+      if (state.localA2aServer) {
+        var ls = state.localA2aServer;
+        var lsText = ls.running
+          ? ("● " + (ko ? "로컬 A2A 서버 실행 중: " : "Local A2A Server running: ") + ls.url)
+          : (ls.error
+            ? ("✕ " + (ko ? "로컬 A2A 서버 오류: " : "Local A2A Server error: ") + ls.error)
+            : (ko ? "로컬 A2A 서버 중지됨 (설정 → 에이전트 · A2A에서 켜기)" : "Local A2A Server stopped"));
+        localSrvHtml = '<div class="cc-am-test-box" style="margin-bottom:4px">' +
+          '<span style="font-weight:600;color:' + (ls.running ? "#34d399" : (ls.error ? "#f87171" : "var(--muted,#94a3b8)")) + '">' + esc(lsText) + '</span>' +
+          '</div>';
+      }
+      var tasksHtml = (state.recentA2aTasks || []).slice(0, 8).map(function (t) {
+        var stCol = t.ok ? "#34d399" : "#f87171";
+        return (
+          '<div class="cc-am-skill-item" style="justify-content:space-between">' +
+          '  <div class="cc-am-skill-info">' +
+          '    <div class="cc-am-skill-name"><span style="color:' + stCol + '">' + (t.ok ? "●" : "✕") + '</span> ' + esc(t.fromAgent || "main") + ' → ' + esc(t.toName || t.toAgent) + ' <span style="opacity:.65">[' + esc(t.stage) + ' · ' + esc(t.transport) + ']</span></div>' +
+          '    <div class="cc-am-skill-desc">' + esc(t.state) + ' · ' + esc(t.latencyMs) + 'ms · ' + esc(t.summary || t.error || "") + '</div>' +
+          '  </div>' +
+          '</div>'
+        );
+      }).join("");
+      if (!tasksHtml) {
+        tasksHtml = '<div style="color:var(--muted,#94a3b8);font-size:11px;padding:4px">' + esc(ko ? "기록된 A2A 태스크가 없습니다." : "No recent A2A tasks logged.") + '</div>';
+      }
+
+      rightTabBody =
+        localSrvHtml +
+        '<div class="cc-am-grid2">' +
+        '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "A2A 전송 방식" : "A2A Transport") + '</span>' +
+        '    <select class="cc-am-select" id="ccAmA2aTransport">' +
+        '      <option value="a2a_local"' + (agentA2a.transport !== "a2a_remote" ? " selected" : "") + '>' + esc(ko ? "로컬 A2A 버스 (자체 LLM + MCP)" : "Local A2A Bus (LLM + MCP)") + '</option>' +
+        '      <option value="a2a_remote"' + (agentA2a.transport === "a2a_remote" ? " selected" : "") + '>' + esc(ko ? "원격 A2A 서버 직접 호출 (a2a_remote)" : "Remote A2A Server (a2a_remote)") + '</option>' +
+        '    </select>' +
+        '  </div>' +
+        '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "프로토콜 바인딩" : "Protocol Binding") + '</span>' +
+        '    <select class="cc-am-select" id="ccAmA2aBinding">' +
+        '      <option value="JSONRPC"' + (agentA2a.protocol_binding !== "HTTP+JSON" ? " selected" : "") + '>JSONRPC (POST / · message/send)</option>' +
+        '      <option value="HTTP+JSON"' + (agentA2a.protocol_binding === "HTTP+JSON" ? " selected" : "") + '>HTTP+JSON (REST · /message:send)</option>' +
+        '    </select>' +
+        '  </div>' +
+        '</div>' +
+        '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "원격 A2A Endpoint URL (a2a_remote 또는 스텁 a2a-stub://label)" : "Remote A2A Endpoint URL (http(s)://... or a2a-stub://...)") + '</span>' +
+        '  <input class="cc-am-input" id="ccAmA2aEndpoint" type="text" placeholder="http://127.0.0.1:18790/agents/reviewer" value="' + esc(agentA2a.endpoint_url || "") + '"/>' +
+        '</div>' +
+        '<div class="cc-am-grid2">' +
+        '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "AgentCard URL (비우면 /.well-known/agent-card.json)" : "AgentCard URL Override") + '</span>' +
+        '    <input class="cc-am-input" id="ccAmA2aCardUrl" type="text" placeholder="/.well-known/agent-card.json" value="' + esc(agentA2a.agent_card_url || "") + '"/>' +
+        '  </div>' +
+        '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "A2A 인증 참조 (env:VAR / keychain:ID)" : "A2A Auth Ref") + '</span>' +
+        '    <input class="cc-am-input" id="ccAmA2aAuthRef" type="text" placeholder="env:A2A_TOKEN" value="' + esc(agentA2a.auth_ref || "") + '"/>' +
+        '  </div>' +
+        '</div>' +
+        '<div class="cc-am-row" style="flex-wrap:wrap">' +
+        '  <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="ccAmA2aVerifyCall"' + (agentA2a.verify_card_on_call ? " checked" : "") + '/> ' + esc(ko ? "호출 전 AgentCard 검증" : "Verify AgentCard before call") + '</label>' +
+        '  <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="ccAmA2aGlobalLog"' + (a2aGlobal.record_task_log !== false ? " checked" : "") + '/> ' + esc(ko ? "A2A 태스크 로그 기록 (a2a-tasks.jsonl)" : "Log A2A tasks") + '</label>' +
+        '</div>' +
+        '<div class="cc-am-test-box">' +
+        '  <div style="flex:1;min-width:140px">' + verBadge + '</div>' +
+        '  <div class="cc-am-row" style="gap:6px">' +
+        '    <button type="button" class="cc-am-btn" id="ccAmA2aDiscoverBtn">🔍 ' + esc(ko ? "Card 탐색" : "Discover Card") + '</button>' +
+        '    <button type="button" class="cc-am-btn is-primary" id="ccAmA2aVerifyBtn">✓ ' + esc(ko ? "A2A 통신 확인" : "Verify A2A") + '</button>' +
+        '  </div>' +
+        '</div>' +
+        '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "A2A AgentCard 미리보기 (/.well-known/agent-card.json 규격)" : "AgentCard Preview (A2A v1)") + '</span>' +
+        '  <textarea class="cc-am-textarea" id="ccAmA2aCardJson" readonly style="min-height:130px">' + esc(cardObj ? JSON.stringify(cardObj, null, 2) : "{}") + '</textarea>' +
+        '</div>' +
+        '<div class="cc-am-row" style="justify-content:space-between;margin-top:4px">' +
+        '  <span class="cc-am-label">' + esc(ko ? "최근 A2A 통신/검증 태스크" : "Recent A2A Tasks") + '</span>' +
+        '  <button type="button" class="cc-am-mini-btn" id="ccAmA2aRefreshTasks">↻ ' + esc(ko ? "새로고침" : "Refresh") + '</button>' +
+        '</div>' +
+        '<div style="display:flex;flex-direction:column;gap:5px">' + tasksHtml + '</div>';
+    } else {
+      // Tab 5: System Prompt & Constraints
+      var reqTools = [];
+      var bSet = {};
+      (agent.skills || []).forEach(function (sk) {
+        if (sk.enabled === false) return;
+        (state.availableSkills || []).forEach(function (m) {
+          if (m.skill_id === sk.skill_id || m.source_path === sk.source_path) {
+            (m.required_tools || []).forEach(function (t) {
+              if (!bSet[t]) { bSet[t] = true; reqTools.push(t); }
+            });
+          }
+        });
+      });
       rightTabBody =
         '<div class="cc-am-field">' +
         '  <span class="cc-am-label">' + esc(ko ? "시스템 프롬프트 / 페르소나 지시문" : "System Prompt / Persona Instructions") + '</span>' +
@@ -601,12 +839,10 @@
         '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "타임아웃 (초)" : "Timeout (sec)") + '</span><input class="cc-am-input" id="ccAmTimeout" type="number" min="5" max="600" value="' + esc(srv.timeout_sec != null ? srv.timeout_sec : 60) + '"/></div>' +
         (!isMain
           ? '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "최대 재시도 (Max Retries)" : "Max Retries") + '</span><input class="cc-am-input" id="ccAmRetries" type="number" min="0" max="5" value="' + esc(agent.max_retries != null ? agent.max_retries : 2) + '"/></div>'
-          : '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "역할" : "Role") + '</span><input class="cc-am-input" type="text" value="Orchestrator (Fixed)" disabled/></div>') +
+          : '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "기본 역할" : "Role") + '</span><input class="cc-am-input" type="text" value="Orchestrator (Main)" disabled/></div>') +
         '</div>' +
-        (!isMain
-          ? '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "바인딩 스킬 요구 도구 (required_tools)" : "Required Tools from Bound Skills") + '</span>' +
-            '<div class="cc-am-test-box">' + esc(reqTools.length ? reqTools.join(", ") : (ko ? "없음 (순수 텍스트/분석 격리 실행)" : "None (isolated text/analysis)")) + '</div></div>'
-          : "");
+        '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "바인딩 스킬 요구 도구 (required_tools)" : "Required Tools from Bound Skills") + '</span>' +
+        '<div class="cc-am-test-box">' + esc(reqTools.length ? reqTools.join(", ") : (ko ? "없음 (순수 텍스트/MCP 위임 실행)" : "None (text / bound MCP execution)")) + '</div></div>';
     }
 
     // Mode segment (Sub-agent only)
@@ -630,11 +866,14 @@
           : "");
     }
 
+    var skEnabledN = (agent.skills || []).filter(function (x) { return x.enabled !== false; }).length;
+    var mcpEnabledN = (agent.mcp_bindings || []).filter(function (x) { return x.enabled !== false; }).length;
+
     bd.innerHTML =
       '<div class="cc-am-win">' +
       '  <div class="cc-am-head">' +
       '    <div class="cc-am-title-wrap">' +
-      '      <span class="cc-am-title">🤖 ' + esc(ko ? "에이전트 관리 모드" : "Agent Management Mode") + (state.dirty ? ' <span style="color:#fbbf24;font-size:11px">●</span>' : "") + '</span>' +
+      '      <span class="cc-am-title">🤖 ' + esc(ko ? "에이전트 · MCP · A2A 관리" : "Agent · MCP · A2A Manager") + (state.dirty ? ' <span style="color:#fbbf24;font-size:11px">●</span>' : "") + '</span>' +
       '      <label class="cc-am-toggle' + (cfg.enabled ? " is-on" : "") + '" id="ccAmMasterToggle">' +
       '        <input type="checkbox" id="ccAmEnabledChk"' + (cfg.enabled ? " checked" : "") + ' style="margin:0"/>' +
       '        <span>' + esc(cfg.enabled ? (ko ? "멀티에이전트 활성" : "Multi-Agent ON") : (ko ? "비활성 (단일 모드)" : "Disabled (Single)")) + '</span>' +
@@ -654,8 +893,12 @@
       '    <label>' + esc(ko ? "기본 타임아웃(초)" : "Default Timeout(s)") + ' <input type="number" id="ccAmPolTo" min="5" max="600" value="' + esc(pol.sub_agent_timeout_sec || 60) + '"/></label>' +
       '    <label><input type="checkbox" id="ccAmPolFb"' + (pol.fallback_to_main_on_sub_error !== false ? " checked" : "") + '/> ' + esc(ko ? "서브 오류 시 메인 폴백" : "Fallback to Main") + '</label>' +
       '    <label><input type="checkbox" id="ccAmPolVram"' + (pol.serialize_same_host_different_models !== false ? " checked" : "") + '/> ' + esc(ko ? "동일 호스트 VRAM 순차 큐" : "VRAM Host Queue") + '</label>' +
+      '    <label><input type="checkbox" id="ccAmPolA2aVerify"' + (a2aGlobal.verify_cards_before_dispatch ? " checked" : "") + '/> ' + esc(ko ? "A2A 사전 검증" : "A2A Pre-Verify") + '</label>' +
       (state.toast ? '<span class="cc-am-toast ' + (state.toast.isErr ? "is-err" : "is-ok") + '">' + esc(state.toast.text) + '</span>' : "") +
       '  </div>' +
+      (state.loadWarning
+        ? '<div class="cc-am-policy" style="background:rgba(248,113,113,.12);color:#fca5a5;border-bottom-color:rgba(248,113,113,.35)">⚠ ' + esc(state.loadWarning) + '</div>'
+        : "") +
       '  <div class="cc-am-mobile-tabs">' +
       '    <button type="button" class="cc-am-mtab' + (state.mobilePane === "list" ? " is-active" : "") + '" data-mpane="list">' + esc(ko ? "목록" : "List") + '</button>' +
       '    <button type="button" class="cc-am-mtab' + (state.mobilePane === "map" ? " is-active" : "") + '" data-mpane="map">' + esc(ko ? "연결 맵" : "Graph") + '</button>' +
@@ -667,7 +910,7 @@
       '      <div class="cc-am-scroll">' + leftHtml + '</div>' +
       '    </section>' +
       '    <section class="cc-am-pane cc-am-center' + (state.mobilePane === "map" ? " is-mobile-active" : "") + '">' +
-      '      <div class="cc-am-pane-head"><span>' + esc(ko ? "비주얼 연결 맵 · 실시간 상태" : "Visual Connection Map") + '</span><span style="font-weight:400">' + esc(ko ? "노드 클릭 시 편집" : "Click node to edit") + '</span></div>' +
+      '      <div class="cc-am-pane-head"><span>' + esc(ko ? "비주얼 연결 맵 · 실시간 A2A 상태" : "Visual Map · A2A Status") + '</span><span style="font-weight:400">' + esc(ko ? "노드 클릭 시 편집" : "Click node to edit") + '</span></div>' +
       '      <div class="cc-am-map-wrap">' +
       buildGraphSvg() +
       vramHtml +
@@ -687,15 +930,16 @@
           '<button type="button" class="cc-am-btn is-danger" id="ccAmDelBtn" title="' + esc(ko ? "삭제" : "Delete") + '">🗑</button>'
         : '<span class="cc-am-badge m-main" style="padding:4px 8px">MAIN</span>') +
       '        </div>' +
-      (!isMain
-        ? '<input class="cc-am-input" id="ccAmAgentDesc" type="text" value="' + esc(agent.description || "") + '" placeholder="' + esc(ko ? "역할 설명 (AUTO 라우팅 시 메인 LLM에 제공)" : "Role description (used for AUTO routing)") + '"/>'
-        : '') +
+      '        <input class="cc-am-input" id="ccAmAgentRole" type="text" value="' + esc(agent.role || "") + '" placeholder="' + esc(ko ? "역할 / 수행 기능 (예: 보안 패치 검증 · DB 스키마 분석)" : "Role / Responsibility (e.g. Security audit, DB inspection)") + '"/>' +
+      '        <input class="cc-am-input" id="ccAmAgentDesc" type="text" value="' + esc(agent.description || "") + '" placeholder="' + esc(ko ? "상세 설명 (AUTO 라우팅 및 A2A AgentCard 설명에 사용)" : "Detailed description (used for AUTO routing & A2A AgentCard)") + '"/>' +
       modeHtml +
       '      </div>' +
-      '      <div class="cc-am-tabs">' +
-      '        <button type="button" class="cc-am-tab' + (state.activeTab === "server" ? " is-active" : "") + '" data-tab="server">' + esc(ko ? "서버 설정" : "Server") + '</button>' +
-      (!isMain ? '<button type="button" class="cc-am-tab' + (state.activeTab === "skills" ? " is-active" : "") + '" data-tab="skills">Skills (' + (agent.skills || []).filter(function (x) { return x.enabled !== false; }).length + ')</button>' : "") +
-      '        <button type="button" class="cc-am-tab' + (state.activeTab === "prompt" ? " is-active" : "") + '" data-tab="prompt">' + esc(ko ? "시스템 프롬프트 & 제약" : "Prompt & Limits") + '</button>' +
+      '      <div class="cc-am-tabs" style="overflow-x:auto">' +
+      '        <button type="button" class="cc-am-tab' + (state.activeTab === "server" ? " is-active" : "") + '" data-tab="server">' + esc(ko ? "서버 · 모델" : "Server") + '</button>' +
+      '        <button type="button" class="cc-am-tab' + (state.activeTab === "skills" ? " is-active" : "") + '" data-tab="skills">' + esc(ko ? "스킬" : "Skills") + ' (' + skEnabledN + ')</button>' +
+      '        <button type="button" class="cc-am-tab' + (state.activeTab === "mcp" ? " is-active" : "") + '" data-tab="mcp">MCP (' + mcpEnabledN + ')</button>' +
+      '        <button type="button" class="cc-am-tab' + (state.activeTab === "a2a" ? " is-active" : "") + '" data-tab="a2a">' + esc(ko ? "A2A 통신" : "A2A") + '</button>' +
+      '        <button type="button" class="cc-am-tab' + (state.activeTab === "prompt" ? " is-active" : "") + '" data-tab="prompt">' + esc(ko ? "프롬프트" : "Prompt") + '</button>' +
       '      </div>' +
       '      <div class="cc-am-scroll">' + rightTabBody + '</div>' +
       '    </section>' +
@@ -796,7 +1040,6 @@
           ev.preventDefault();
           if (nxt !== cur) {
             state.selectedId = kbIds[nxt];
-            if (state.selectedId === cfg.main_agent.id && state.activeTab === "skills") state.activeTab = "server";
             state.focusSel = true;
             render();
           }
@@ -820,16 +1063,24 @@
         var id = elNode.getAttribute("data-select-id") || elNode.getAttribute("data-agent-id");
         if (id) {
           state.selectedId = id;
-          if (id === cfg.main_agent.id && state.activeTab === "skills") state.activeTab = "server";
           state.mobilePane = "inspector";
           render();
         }
       });
     });
 
-    // Inspector header inputs
+    // Policy A2A pre-verify checkbox
+    var pA2aVer = bd.querySelector("#ccAmPolA2aVerify");
+    if (pA2aVer) pA2aVer.addEventListener("change", function () {
+      cfg.a2a.verify_cards_before_dispatch = !!pA2aVer.checked;
+      state.dirty = true;
+    });
+
+    // Inspector header inputs (Name, Role, Description)
     var nameIn = bd.querySelector("#ccAmAgentName");
     if (nameIn) nameIn.addEventListener("input", function () { agent.name = nameIn.value; state.dirty = true; });
+    var roleIn = bd.querySelector("#ccAmAgentRole");
+    if (roleIn) roleIn.addEventListener("input", function () { agent.role = roleIn.value; state.dirty = true; });
     var descIn = bd.querySelector("#ccAmAgentDesc");
     if (descIn) descIn.addEventListener("input", function () { agent.description = descIn.value; state.dirty = true; });
 
@@ -1036,7 +1287,119 @@
       });
     });
 
-    // Tab 3: Prompt & Limits
+    // Tab 3: MCP 기능 매핑
+    var addMcpBtn = bd.querySelector("#ccAmAddMcpBtn");
+    if (addMcpBtn) addMcpBtn.addEventListener("click", function () {
+      if (!Array.isArray(agent.mcp_bindings)) agent.mcp_bindings = [];
+      agent.mcp_bindings.push({ server_name: "", purpose: "", allowed_tools: [], enabled: true });
+      state.dirty = true;
+      render();
+    });
+    bd.querySelectorAll(".cc-am-mcp-quick").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var srvName = btn.getAttribute("data-mcp-srv") || "";
+        if (!srvName) return;
+        if (!Array.isArray(agent.mcp_bindings)) agent.mcp_bindings = [];
+        var exists = agent.mcp_bindings.some(function (b) { return (b.server_name || "").toLowerCase() === srvName.toLowerCase(); });
+        if (!exists) {
+          agent.mcp_bindings.push({ server_name: srvName, purpose: "", allowed_tools: [], enabled: true });
+          state.dirty = true;
+          render();
+        }
+      });
+    });
+    bd.querySelectorAll(".cc-am-mcp-en").forEach(function (chk) {
+      chk.addEventListener("change", function () {
+        var idx = parseInt(chk.getAttribute("data-mcp-idx"), 10);
+        if (agent.mcp_bindings[idx]) { agent.mcp_bindings[idx].enabled = !!chk.checked; state.dirty = true; render(); }
+      });
+    });
+    bd.querySelectorAll(".cc-am-mcp-sel").forEach(function (selEl) {
+      selEl.addEventListener("change", function () {
+        var idx = parseInt(selEl.getAttribute("data-mcp-idx"), 10);
+        if (!agent.mcp_bindings[idx]) return;
+        if (selEl.value && selEl.value !== "__custom__") {
+          agent.mcp_bindings[idx].server_name = selEl.value;
+          state.dirty = true;
+          render();
+        }
+      });
+    });
+    bd.querySelectorAll(".cc-am-mcp-name").forEach(function (inp) {
+      inp.addEventListener("input", function () {
+        var idx = parseInt(inp.getAttribute("data-mcp-idx"), 10);
+        if (agent.mcp_bindings[idx]) { agent.mcp_bindings[idx].server_name = inp.value.trim(); state.dirty = true; }
+      });
+    });
+    bd.querySelectorAll(".cc-am-mcp-purpose").forEach(function (inp) {
+      inp.addEventListener("input", function () {
+        var idx = parseInt(inp.getAttribute("data-mcp-idx"), 10);
+        if (agent.mcp_bindings[idx]) { agent.mcp_bindings[idx].purpose = inp.value; state.dirty = true; }
+      });
+    });
+    bd.querySelectorAll(".cc-am-mcp-tools").forEach(function (inp) {
+      inp.addEventListener("input", function () {
+        var idx = parseInt(inp.getAttribute("data-mcp-idx"), 10);
+        if (agent.mcp_bindings[idx]) {
+          agent.mcp_bindings[idx].allowed_tools = inp.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+          state.dirty = true;
+        }
+      });
+    });
+    bd.querySelectorAll(".cc-am-mcp-rm").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var idx = parseInt(btn.getAttribute("data-mcp-idx"), 10);
+        agent.mcp_bindings.splice(idx, 1);
+        state.dirty = true;
+        render();
+      });
+    });
+
+    // Tab 4: A2A 통신
+    var a2aTr = bd.querySelector("#ccAmA2aTransport");
+    var a2aPb = bd.querySelector("#ccAmA2aBinding");
+    var a2aEp = bd.querySelector("#ccAmA2aEndpoint");
+    var a2aCu = bd.querySelector("#ccAmA2aCardUrl");
+    var a2aAu = bd.querySelector("#ccAmA2aAuthRef");
+    var a2aVc = bd.querySelector("#ccAmA2aVerifyCall");
+    var a2aLog = bd.querySelector("#ccAmA2aGlobalLog");
+    var a2aDiscBtn = bd.querySelector("#ccAmA2aDiscoverBtn");
+    var a2aVerBtn = bd.querySelector("#ccAmA2aVerifyBtn");
+    var a2aRefBtn = bd.querySelector("#ccAmA2aRefreshTasks");
+
+    if (a2aTr) a2aTr.addEventListener("change", function () { agent.a2a.transport = a2aTr.value; state.dirty = true; render(); });
+    if (a2aPb) a2aPb.addEventListener("change", function () { agent.a2a.protocol_binding = a2aPb.value; state.dirty = true; });
+    if (a2aEp) a2aEp.addEventListener("input", function () { agent.a2a.endpoint_url = a2aEp.value.trim(); state.dirty = true; });
+    if (a2aCu) a2aCu.addEventListener("input", function () { agent.a2a.agent_card_url = a2aCu.value.trim(); state.dirty = true; });
+    if (a2aAu) a2aAu.addEventListener("input", function () { agent.a2a.auth_ref = a2aAu.value.trim(); state.dirty = true; });
+    if (a2aVc) a2aVc.addEventListener("change", function () { agent.a2a.verify_card_on_call = !!a2aVc.checked; state.dirty = true; });
+    if (a2aLog) a2aLog.addEventListener("change", function () { cfg.a2a.record_task_log = !!a2aLog.checked; state.dirty = true; });
+
+    if (a2aDiscBtn) a2aDiscBtn.addEventListener("click", function () {
+      state.a2aDiscover[agent.id] = { pending: true, ts: Date.now() };
+      render();
+      postHost({
+        type: "agentManager:discoverA2a",
+        agentId: agent.id,
+        endpointUrl: (agent.a2a && agent.a2a.endpoint_url) || "",
+        agentCardUrl: (agent.a2a && agent.a2a.agent_card_url) || "",
+        authRef: (agent.a2a && agent.a2a.auth_ref) || ""
+      });
+    });
+    if (a2aVerBtn) a2aVerBtn.addEventListener("click", function () {
+      state.a2aVerify[agent.id] = { pending: true, ts: Date.now() };
+      render();
+      postHost({
+        type: "agentManager:verifyA2a",
+        agentId: agent.id,
+        config: cfg
+      });
+    });
+    if (a2aRefBtn) a2aRefBtn.addEventListener("click", function () {
+      postHost({ type: "agentManager:getA2aTasks", limit: 25 });
+    });
+
+    // Tab 5: Prompt & Limits
     var sysP = bd.querySelector("#ccAmSysPrompt");
     if (sysP) sysP.addEventListener("input", function () { agent.system_prompt = sysP.value; state.dirty = true; });
     var toIn = bd.querySelector("#ccAmTimeout");
@@ -1081,12 +1444,18 @@
   // Host response handlers
   window.__connectAgentManagerUi = {
     open: openModal,
+    openForAgent: openForAgent,
     close: closeModal,
     onConfigLoaded: function (data) {
       state.loading = false;
       if (data && data.config) {
-        state.config = data.config;
+        state.config = ensureConfigShape(data.config);
         state.availableSkills = Array.isArray(data.availableSkills) ? data.availableSkills : [];
+        state.availableMcpServers = Array.isArray(data.availableMcpServers) ? data.availableMcpServers : [];
+        state.loadWarning = data.loadWarning || null;
+        state.localA2aServer = data.localA2aServer || null;
+        state.agentCards = (data.agentCards && typeof data.agentCards === "object") ? data.agentCards : {};
+        state.recentA2aTasks = Array.isArray(data.recentA2aTasks) ? data.recentA2aTasks : [];
         state.vramConflicts = Array.isArray(data.vramConflicts) ? data.vramConflicts : [];
         state.configPath = data.configPath || "";
         state.dirty = false;
@@ -1096,10 +1465,13 @@
     },
     onConfigSaved: function (res) {
       if (res && res.ok) {
-        if (res.config) state.config = res.config;
+        if (res.config) state.config = ensureConfigShape(res.config);
+        if (res.agentCards && typeof res.agentCards === "object") state.agentCards = res.agentCards;
+        if (res.localA2aServer !== undefined) state.localA2aServer = res.localA2aServer;
+        state.loadWarning = null;
         state.vramConflicts = Array.isArray(res.vramConflicts) ? res.vramConflicts : [];
         state.dirty = false;
-        showToast(ko ? "에이전트 설정이 저장되었습니다." : "Agents configuration saved.", false);
+        showToast(ko ? "에이전트 · MCP · A2A 설정이 저장되었습니다." : "Agents & A2A configuration saved.", false);
       } else {
         showToast((ko ? "저장 실패: " : "Save failed: ") + ((res && (res.message || (res.errors && res.errors.join(", ")))) || "error"), true);
       }
@@ -1140,7 +1512,8 @@
       if (res && res.ok && res.skill) {
         state.availableSkills.push(res.skill);
         var sel = getSelectedAgent();
-        if (sel && !sel.isMain) {
+        if (sel) {
+          if (!Array.isArray(sel.agent.skills)) sel.agent.skills = [];
           sel.agent.skills.push({
             skill_id: res.skill.skill_id,
             source_path: res.skill.source_path,
@@ -1152,6 +1525,43 @@
         showToast(ko ? ("스킬 업로드 완료: " + res.skill.name) : ("Skill imported: " + res.skill.name), false);
       } else {
         showToast((ko ? "스킬 업로드 실패: " : "Skill import failed: ") + ((res && res.message) || "error"), true);
+      }
+    },
+    onA2aDiscoverResult: function (res) {
+      if (!res) return;
+      var id = res.agentId || state.selectedId;
+      var r = res.result || res;
+      state.a2aDiscover[id] = {
+        pending: false,
+        ts: Date.now(),
+        ok: !!r.ok,
+        latencyMs: r.latencyMs != null ? r.latencyMs : r.latency_ms,
+        card: r.card || res.card || null,
+        message: r.message || res.message || ""
+      };
+      render();
+    },
+    onA2aVerifyResult: function (res) {
+      if (!res) return;
+      var id = res.agentId || state.selectedId;
+      var r = res.result || res;
+      state.a2aVerify[id] = {
+        pending: false,
+        ts: Date.now(),
+        ok: !!r.ok,
+        latencyMs: r.latencyMs != null ? r.latencyMs : r.latency_ms,
+        card: r.card || res.card || null,
+        message: r.message || res.message || ""
+      };
+      if (Array.isArray(res.recentA2aTasks)) {
+        state.recentA2aTasks = res.recentA2aTasks;
+      }
+      render();
+    },
+    onA2aTasksLoaded: function (res) {
+      if (res && Array.isArray(res.tasks)) {
+        state.recentA2aTasks = res.tasks;
+        if (state.open) render();
       }
     },
     onAgentStatus: handleAgentStatusEvent
@@ -1173,7 +1583,13 @@
       window.__connectAgentManagerUi.onTestConnectionResult(msg);
     } else if (msg.type === "agentManager:skillImported") {
       window.__connectAgentManagerUi.onSkillImported(msg);
-    } else if (msg.type === "agentStatus") {
+    } else if (msg.type === "agentManager:a2aDiscoverResult") {
+      window.__connectAgentManagerUi.onA2aDiscoverResult(msg);
+    } else if (msg.type === "agentManager:a2aVerifyResult") {
+      window.__connectAgentManagerUi.onA2aVerifyResult(msg);
+    } else if (msg.type === "agentManager:a2aTasks") {
+      window.__connectAgentManagerUi.onA2aTasksLoaded(msg);
+    } else if (msg.type === "agentStatus" && !msg.__amHandled) {
       handleAgentStatusEvent(msg);
     }
   });

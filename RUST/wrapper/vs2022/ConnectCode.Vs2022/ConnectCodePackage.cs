@@ -20,7 +20,7 @@ namespace ConnectCode.Vs2022
     [Guid(PackageGuidString)]
     // 110/112 는 VSPackage.resx 의 항목이다 — 도움말 > Visual Studio 정보 에 뜨는 이름과 설명.
     // 이 특성이 참조하는 리소스가 없으면 그 화면이 빈칸으로 뜬다.
-    [InstalledProductRegistration("#110", "#112", "1.0.7")]
+    [InstalledProductRegistration("#110", "#112", "1.0.9")]
     [ProvideMenuResource("Menus.ctmenu", 1)]
     // 도구 > 옵션 > Connect Code > 연결 (Plan 136 D-1)
     [ProvideOptionPage(typeof(Options.ConnectCodeOptionsPage), "Connect Code", "1. 연결", 0, 0, true)]

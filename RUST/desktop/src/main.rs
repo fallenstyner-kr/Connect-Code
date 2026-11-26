@@ -84,6 +84,311 @@ struct Ctx {
     last_models_fetch_at: Arc<Mutex<Option<std::time::Instant>>>,
     /// 웹뷰 IPC · 엔진 종료 이벤트 발생 시 워커 루프를 200ms 슬립 없이 즉시 깨운다.
     ipc_wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    /// BUG-004: 내장 로컬 A2A HTTP 서버(`127.0.0.1:<port>`) 런타임 상태 · 종료 채널.
+    local_a2a: Arc<Mutex<LocalA2aInner>>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalA2aStatus {
+    running: bool,
+    port: u16,
+    url: String,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct LocalA2aInner {
+    running: bool,
+    port: u16,
+    url: String,
+    error: Option<String>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    cards: Arc<Mutex<HashMap<String, connect_engine::a2a::AgentCard>>>,
+    default_card: Arc<Mutex<connect_engine::a2a::AgentCard>>,
+    live_cfg: Arc<Mutex<(connect_engine::agent_manager::AgentsConfig, String)>>,
+}
+
+impl LocalA2aInner {
+    fn status(&self) -> LocalA2aStatus {
+        LocalA2aStatus {
+            running: self.running,
+            port: self.port,
+            url: self.url.clone(),
+            error: self.error.clone(),
+        }
+    }
+}
+
+fn current_local_a2a_status(cell: &Arc<Mutex<LocalA2aInner>>) -> LocalA2aStatus {
+    cell.lock().map(|g| g.status()).unwrap_or_default()
+}
+
+fn sync_engine_ui_language(config_file: &str) {
+    let settings = connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(config_file))).ok();
+    let lang = settings
+        .as_ref()
+        .map(|s| s.language)
+        .unwrap_or(connect_engine::config::Language::Auto);
+    let host_lang = configured_ui_locale(config_file).unwrap_or("ko-KR");
+    connect_engine::i18n::set_ui_language(lang, host_lang);
+}
+
+fn build_cards_hashmap(
+    cfg: &connect_engine::agent_manager::AgentsConfig,
+) -> (
+    HashMap<String, connect_engine::a2a::AgentCard>,
+    connect_engine::a2a::AgentCard,
+) {
+    let cards_val = connect_engine::agent_manager::build_all_agent_cards(cfg);
+    let cards_map: HashMap<String, connect_engine::a2a::AgentCard> =
+        serde_json::from_value(cards_val).unwrap_or_default();
+    let main_card = cards_map
+        .get(&cfg.main_agent.id)
+        .cloned()
+        .unwrap_or_default();
+    (cards_map, main_card)
+}
+
+fn sync_local_a2a_server(
+    cell: &Arc<Mutex<LocalA2aInner>>,
+    cfg: &connect_engine::agent_manager::AgentsConfig,
+    workspace: &str,
+) -> LocalA2aStatus {
+    let (cards_map, main_card) = build_cards_hashmap(cfg);
+
+    if !cfg.a2a.local_server_enabled {
+        if let Ok(mut inner) = cell.lock() {
+            if let Some(tx) = inner.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            inner.running = false;
+            inner.port = cfg.a2a.local_server_port;
+            inner.url.clear();
+            inner.error = None;
+            return inner.status();
+        }
+        return LocalA2aStatus::default();
+    }
+
+    let desired_port = cfg.a2a.local_server_port.clamp(1024, 65535);
+    {
+        let mut inner = cell.lock().unwrap();
+        if inner.running && inner.port == desired_port {
+            if let Ok(mut c) = inner.cards.lock() {
+                *c = cards_map;
+            }
+            if let Ok(mut d) = inner.default_card.lock() {
+                *d = main_card;
+            }
+            if let Ok(mut lc) = inner.live_cfg.lock() {
+                *lc = (cfg.clone(), workspace.to_string());
+            }
+            return inner.status();
+        }
+        if let Some(tx) = inner.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        inner.running = false;
+        inner.url.clear();
+    }
+
+    let cards_arc = Arc::new(Mutex::new(cards_map));
+    let def_card_arc = Arc::new(Mutex::new(main_card));
+    let live_cfg_arc = Arc::new(Mutex::new((cfg.clone(), workspace.to_string())));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<u16, String>>();
+
+    let cards_t = cards_arc.clone();
+    let def_t = def_card_arc.clone();
+    let live_t = live_cfg_arc.clone();
+    thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("Tokio runtime error: {e}")));
+                return;
+            }
+        };
+        rt.block_on(async move {
+            let store = connect_engine::a2a::A2aTaskStore::new();
+            let store_h = store.clone();
+            let live_h = live_t.clone();
+            let handler: connect_engine::a2a::A2aMessageHandler = Arc::new(move |agent_id, req| {
+                let st = store_h.clone();
+                let lc = live_h.clone();
+                Box::pin(async move {
+                    let prompt_text = req.message.extract_text();
+                    let ctx_id = req.message.context_id.clone();
+                    let task = st.create_task(None, ctx_id.as_deref(), req.message.clone(), None);
+                    let (cfg_now, ws_now) = lc
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+
+                    let target_sub = agent_id.as_deref().and_then(|aid| {
+                        cfg_now
+                            .sub_agents
+                            .iter()
+                            .find(|s| {
+                                s.id.eq_ignore_ascii_case(aid)
+                                    && s.execution_mode != connect_engine::agent_manager::ExecutionMode::Disabled
+                            })
+                            .cloned()
+                    });
+
+                    if let Some(sub) = target_sub {
+                        let payload = connect_engine::agent_manager::TaskPayload {
+                            task_id: task.id.clone(),
+                            stage: "A2A_HTTP".to_string(),
+                            objective: prompt_text,
+                            context_summary: String::new(),
+                            expected_output_format: "markdown".to_string(),
+                            parent_draft: None,
+                        };
+                        let sched = connect_engine::agent_manager::HostExecutionScheduler::from_config(&cfg_now);
+                        let res = connect_engine::agent_manager::invoke_sub_agent(
+                            &sub,
+                            &payload,
+                            &cfg_now,
+                            std::path::Path::new(&ws_now),
+                            &sched,
+                        )
+                        .await;
+                        if res.ok {
+                            st.add_artifact(
+                                &task.id,
+                                connect_engine::a2a::Artifact::text("result", &res.output),
+                            );
+                            let done = st
+                                .update_status(
+                                    &task.id,
+                                    connect_engine::a2a::TaskState::Completed,
+                                    Some(&res.output),
+                                )
+                                .unwrap_or(task);
+                            return Ok(connect_engine::a2a::SendMessageResponse::from_task(done));
+                        } else {
+                            let err_msg = res.error.unwrap_or_else(|| "Sub-agent execution failed".to_string());
+                            let failed = st
+                                .update_status(
+                                    &task.id,
+                                    connect_engine::a2a::TaskState::Failed,
+                                    Some(&err_msg),
+                                )
+                                .unwrap_or(task);
+                            return Ok(connect_engine::a2a::SendMessageResponse::from_task(failed));
+                        }
+                    }
+
+                    let reply = format!(
+                        "[{}] received: {}",
+                        cfg_now.main_agent.name,
+                        prompt_text.trim()
+                    );
+                    st.add_artifact(
+                        &task.id,
+                        connect_engine::a2a::Artifact::text("response", &reply),
+                    );
+                    let done = st
+                        .update_status(
+                            &task.id,
+                            connect_engine::a2a::TaskState::Completed,
+                            Some(&reply),
+                        )
+                        .unwrap_or(task);
+                    Ok(connect_engine::a2a::SendMessageResponse::from_task(done))
+                })
+            });
+
+            match connect_engine::a2a::A2aHttpServer::bind(
+                &format!("127.0.0.1:{desired_port}"),
+                cards_t,
+                def_t,
+                store,
+                handler,
+            )
+            .await
+            {
+                Ok((addr, srv_handle)) => {
+                    let _ = ready_tx.send(Ok(addr.port()));
+                    let _ = shutdown_rx.await;
+                    srv_handle.abort();
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.to_string()));
+                }
+            }
+        });
+    });
+
+    let mut inner = cell.lock().unwrap();
+    match ready_rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(bound_port)) => {
+            inner.running = true;
+            inner.port = bound_port;
+            inner.url = format!("http://127.0.0.1:{bound_port}");
+            inner.error = None;
+            inner.shutdown_tx = Some(shutdown_tx);
+            inner.cards = cards_arc;
+            inner.default_card = def_card_arc;
+            inner.live_cfg = live_cfg_arc;
+        }
+        Ok(Err(err)) => {
+            inner.running = false;
+            inner.port = desired_port;
+            inner.url.clear();
+            inner.error = Some(err);
+        }
+        Err(_) => {
+            inner.running = false;
+            inner.port = desired_port;
+            inner.url.clear();
+            inner.error = Some(connect_engine::i18n::tr(
+                "로컬 A2A 서버 시작 시간 초과",
+                "Local A2A server startup timed out",
+            ));
+        }
+    }
+    inner.status()
+}
+
+fn shutdown_on_exit_fast(
+    size_on_loop: &Arc<Mutex<(u32, u32)>>,
+    cfg_on_exit: &str,
+    ws_on_exit: &Arc<Mutex<String>>,
+    engine_on_exit: &EngineCell,
+    busy_on_exit: &Arc<AtomicBool>,
+    local_a2a_on_exit: &Arc<Mutex<LocalA2aInner>>,
+) {
+    if let Ok(g) = size_on_loop.try_lock() {
+        let (w, h) = *g;
+        let _ = diff_undo::save_ui_state(
+            cfg_on_exit,
+            &serde_json::json!({ "windowWidth": w, "windowHeight": h }),
+        );
+    }
+    let was_busy = busy_on_exit.swap(false, Ordering::SeqCst);
+    if !was_busy {
+        if let Ok(ws_cur) = ws_on_exit.try_lock() {
+            clear_pending_draft(&ws_cur);
+        }
+    }
+    if let Ok(mut a2a) = local_a2a_on_exit.try_lock() {
+        if let Some(tx) = a2a.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        a2a.running = false;
+    }
+    if let Ok(mut guard) = engine_on_exit.try_lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+        }
+    }
 }
 
 fn wake_worker(wake: &Arc<(Mutex<bool>, std::sync::Condvar)>) {
@@ -287,6 +592,7 @@ fn main() {
         .join("config.json")
         .to_string_lossy()
         .into_owned();
+    sync_engine_ui_language(&config_file);
 
     // D-08: 작업 폴더 — 설정 파일의 `workspace` 키가 최우선(설정 화면에서 고른 값),
     // 그다음 `CONNECT_WORKSPACE`, 그도 없으면 임시 폴더. 최근 목록은 설정 파일에 보존된다.
@@ -321,6 +627,7 @@ fn main() {
         stop_epoch: Arc::new(AtomicU64::new(0)),
         last_models_fetch_at: Arc::new(Mutex::new(None)),
         ipc_wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+        local_a2a: Arc::new(Mutex::new(LocalA2aInner::default())),
     };
 
     run_desktop(&ctx);
@@ -383,6 +690,15 @@ fn run_desktop(ctx: &Ctx) {
         let _ = apply_think_mode(&ctx_w.config_file, "auto");
         // 시크릿 저장소 동기화 — 작업공간과 설정 폴더 양쪽에 API 키가 일치하도록 맞춘다.
         sync_api_key_secret(&ctx_w.config_file, &ctx_w.workspace);
+        // 로컬 A2A HTTP 서버 동기화 (`agents_config.json` 의 `a2a.local_server_enabled` 반영).
+        {
+            let st = connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(&ctx_w.config_file))).ok();
+            let init_am_cfg = connect_engine::agent_manager::load_agents_config(
+                std::path::Path::new(&ctx_w.workspace),
+                st.as_ref(),
+            );
+            let _ = sync_local_a2a_server(&ctx_w.local_a2a, &init_am_cfg, &ctx_w.workspace);
+        }
         // 엔진은 사용자 입력(prompt)이 올 때 시작한다.
         // 초기 헤더 · 파일 트리 · 세션 목록은 웹뷰가 `ready` 를 보낼 때 한 번에 전송한다(BUG-010 중복 스캔 제거).
         loop {
@@ -641,6 +957,7 @@ fn run_desktop(ctx: &Ctx) {
             // Desktop 설정 편집 화면의 저장.
             for m in take_messages(&ctx_w.ipc, &["desktop:saveSettings"]) {
                 let (applied, rejected) = save_settings(&ctx_w.config_file, &ctx_w.workspace, &m);
+                sync_engine_ui_language(&ctx_w.config_file);
                 if applied.iter().any(|k| k == "workspace") {
                     if let Some(new_ws) = read_config_json(&ctx_w.config_file)["workspace"]
                         .as_str()
@@ -654,6 +971,12 @@ fn run_desktop(ctx: &Ctx) {
                             ctx_w.workspace = new_ws.clone();
                             *ctx_w.workspace_shared.lock().unwrap() = new_ws;
                             sync_api_key_secret(&ctx_w.config_file, &ctx_w.workspace);
+                            let st = connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(&ctx_w.config_file))).ok();
+                            let am_cfg = connect_engine::agent_manager::load_agents_config(
+                                std::path::Path::new(&ctx_w.workspace),
+                                st.as_ref(),
+                            );
+                            let _ = sync_local_a2a_server(&ctx_w.local_a2a, &am_cfg, &ctx_w.workspace);
                             let _ = proxy_w.send_event(Cmd::SetTitle(format!("Connect Code — {}", ctx_w.workspace)));
                             let _ = eval_call(
                                 &proxy_w,
@@ -1660,23 +1983,35 @@ fn run_desktop(ctx: &Ctx) {
                 );
             }
 
-            // 멀티에이전트 관리 모드 IPC (agents_config.json · DPAPI SecretStore · 개별 서버 연결 테스트 · Skill 업로드)
+            // 멀티에이전트 관리 모드 IPC (agents_config.json · DPAPI SecretStore · 개별 서버 연결 테스트 · Skill 업로드 · MCP 매핑 · A2A 통신/검증)
             for _ in take_messages(&ctx_w.ipc, &["agentManager:get"]) {
                 let ws_clone = ctx_w.workspace.clone();
                 let cfg_clone = ctx_w.config_file.clone();
                 let px_clone = proxy_w.clone();
+                let a2a_clone = ctx_w.local_a2a.clone();
                 thread::spawn(move || {
+                    sync_engine_ui_language(&cfg_clone);
                     let ws_path = std::path::Path::new(&ws_clone);
                     let settings = connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(&cfg_clone))).ok();
-                    let cfg = connect_engine::agent_manager::load_agents_config(ws_path, settings.as_ref());
+                    let (cfg, load_warning) =
+                        connect_engine::agent_manager::load_agents_config_with_warning(ws_path, settings.as_ref());
+                    let a2a_status = sync_local_a2a_server(&a2a_clone, &cfg, &ws_clone);
                     let skills = connect_engine::agent_manager::discover_available_skills(ws_path, settings.as_ref());
                     let conflicts = connect_engine::agent_manager::detect_vram_conflicts(&cfg);
                     let cfg_path = connect_engine::agent_manager::workspace_agents_config_path(ws_path);
+                    let mcp_view = mcp_brain::mcp_view_with_workspace(&cfg_clone, Some(&ws_clone));
+                    let agent_cards = connect_engine::agent_manager::build_all_agent_cards(&cfg);
+                    let recent_a2a = connect_engine::a2a::read_recent_a2a_tasks(25);
                     let payload = serde_json::json!({
                         "ok": true,
                         "config": cfg,
+                        "loadWarning": load_warning,
+                        "localA2aServer": a2a_status,
                         "availableSkills": skills,
+                        "availableMcpServers": mcp_view.get("servers").cloned().unwrap_or_else(|| serde_json::json!([])),
                         "vramConflicts": conflicts,
+                        "agentCards": agent_cards,
+                        "recentA2aTasks": recent_a2a,
                         "configPath": cfg_path.to_string_lossy(),
                     });
                     let _ = eval_call(
@@ -1684,19 +2019,29 @@ fn run_desktop(ctx: &Ctx) {
                         "window.__connectAgentManagerUi && window.__connectAgentManagerUi.onConfigLoaded",
                         &payload,
                     );
+                    let _ = eval_call(
+                        &px_clone,
+                        "window.__connectDesktopSettingsAgents && window.__connectDesktopSettingsAgents.onConfigLoaded",
+                        &payload,
+                    );
                 });
             }
             for m in take_messages(&ctx_w.ipc, &["agentManager:save"]) {
+                sync_engine_ui_language(&ctx_w.config_file);
                 let ws_path = std::path::Path::new(&ctx_w.workspace);
                 let res = match serde_json::from_value::<connect_engine::agent_manager::AgentsConfig>(m["config"].clone()) {
                     Ok(cfg) => match connect_engine::agent_manager::validate_agents_config(&cfg) {
                         Ok(()) => match connect_engine::agent_manager::save_agents_config(ws_path, &cfg) {
                             Ok(saved_path) => {
                                 let conflicts = connect_engine::agent_manager::detect_vram_conflicts(&cfg);
+                                let agent_cards = connect_engine::agent_manager::build_all_agent_cards(&cfg);
+                                let a2a_status = sync_local_a2a_server(&ctx_w.local_a2a, &cfg, &ctx_w.workspace);
                                 serde_json::json!({
                                     "ok": true,
                                     "config": cfg,
+                                    "localA2aServer": a2a_status,
                                     "vramConflicts": conflicts,
+                                    "agentCards": agent_cards,
                                     "configPath": saved_path.to_string_lossy(),
                                 })
                             }
@@ -1711,6 +2056,11 @@ fn run_desktop(ctx: &Ctx) {
                     "window.__connectAgentManagerUi && window.__connectAgentManagerUi.onConfigSaved",
                     &res,
                 );
+                let _ = eval_call(
+                    &proxy_w,
+                    "window.__connectDesktopSettingsAgents && window.__connectDesktopSettingsAgents.onConfigSaved",
+                    &res,
+                );
             }
             for m in take_messages(&ctx_w.ipc, &["agentManager:saveSecret"]) {
                 let ws_path = std::path::Path::new(&ctx_w.workspace);
@@ -1723,6 +2073,11 @@ fn run_desktop(ctx: &Ctx) {
                 let _ = eval_call(
                     &proxy_w,
                     "window.__connectAgentManagerUi && window.__connectAgentManagerUi.onSecretSaved",
+                    &res,
+                );
+                let _ = eval_call(
+                    &proxy_w,
+                    "window.__connectDesktopSettingsAgents && window.__connectDesktopSettingsAgents.onSecretSaved",
                     &res,
                 );
             }
@@ -1758,6 +2113,73 @@ fn run_desktop(ctx: &Ctx) {
                     &proxy_w,
                     "window.__connectAgentManagerUi && window.__connectAgentManagerUi.onSkillImported",
                     &res,
+                );
+            }
+            for m in take_messages(&ctx_w.ipc, &["agentManager:discoverA2a"]) {
+                let agent_id = m["agentId"].as_str().unwrap_or("main_orchestrator").to_string();
+                let ws_str = ctx_w.workspace.clone();
+                let eng_bin = ctx_w.engine_bin.clone();
+                let proxy_t = proxy_w.clone();
+                let req_val = m.clone();
+                thread::spawn(move || {
+                    let payload = run_engine_agent_manager_cmd(&eng_bin, &ws_str, "a2a-discover", &req_val);
+                    let wrapped = serde_json::json!({
+                        "agentId": agent_id,
+                        "ok": payload["ok"].as_bool().unwrap_or(false),
+                        "result": payload.get("result").cloned().unwrap_or(payload),
+                    });
+                    let _ = eval_call(
+                        &proxy_t,
+                        "window.__connectAgentManagerUi && window.__connectAgentManagerUi.onA2aDiscoverResult",
+                        &wrapped,
+                    );
+                    let _ = eval_call(
+                        &proxy_t,
+                        "window.__connectDesktopSettingsAgents && window.__connectDesktopSettingsAgents.onA2aDiscoverResult",
+                        &wrapped,
+                    );
+                });
+            }
+            for m in take_messages(&ctx_w.ipc, &["agentManager:verifyA2a"]) {
+                let agent_id = m["agentId"].as_str().unwrap_or("main_orchestrator").to_string();
+                let ws_str = ctx_w.workspace.clone();
+                let eng_bin = ctx_w.engine_bin.clone();
+                let proxy_t = proxy_w.clone();
+                let req_val = m.clone();
+                thread::spawn(move || {
+                    let payload = run_engine_agent_manager_cmd(&eng_bin, &ws_str, "a2a-verify", &req_val);
+                    let recent_tasks = connect_engine::a2a::read_recent_a2a_tasks(25);
+                    let wrapped = serde_json::json!({
+                        "agentId": agent_id,
+                        "ok": payload["ok"].as_bool().unwrap_or(false),
+                        "result": payload.get("result").cloned().unwrap_or(payload),
+                        "recentA2aTasks": recent_tasks,
+                    });
+                    let _ = eval_call(
+                        &proxy_t,
+                        "window.__connectAgentManagerUi && window.__connectAgentManagerUi.onA2aVerifyResult",
+                        &wrapped,
+                    );
+                    let _ = eval_call(
+                        &proxy_t,
+                        "window.__connectDesktopSettingsAgents && window.__connectDesktopSettingsAgents.onA2aVerifyResult",
+                        &wrapped,
+                    );
+                });
+            }
+            for m in take_messages(&ctx_w.ipc, &["agentManager:getA2aTasks"]) {
+                let limit = m["limit"].as_u64().unwrap_or(30) as usize;
+                let tasks = connect_engine::a2a::read_recent_a2a_tasks(limit);
+                let payload = serde_json::json!({ "ok": true, "tasks": tasks });
+                let _ = eval_call(
+                    &proxy_w,
+                    "window.__connectAgentManagerUi && window.__connectAgentManagerUi.onA2aTasksLoaded",
+                    &payload,
+                );
+                let _ = eval_call(
+                    &proxy_w,
+                    "window.__connectDesktopSettingsAgents && window.__connectDesktopSettingsAgents.onA2aTasksLoaded",
+                    &payload,
                 );
             }
 
@@ -1864,6 +2286,7 @@ fn run_desktop(ctx: &Ctx) {
     let ws_on_exit = ctx.workspace_shared.clone();
     let cfg_on_exit = ctx.config_file.clone();
     let size_on_loop = ctx.window_size.clone();
+    let local_a2a_on_exit = ctx.local_a2a.clone();
 
     // D-06: ControlFlow::Wait — 유휴 상태에서는 CPU 사용하지 않음.
     event_loop.run(move |event, _el, cf| {
@@ -1878,13 +2301,14 @@ fn run_desktop(ctx: &Ctx) {
                 window_for_loop.set_title(&title);
             }
             Event::UserEvent(Cmd::Exit) => {
-                let (w, h) = *size_on_loop.lock().unwrap();
-                let _ = diff_undo::save_ui_state(&cfg_on_exit, &serde_json::json!({ "windowWidth": w, "windowHeight": h }));
-                let ws_cur = ws_on_exit.lock().unwrap().clone();
-                if !busy_on_exit.load(Ordering::SeqCst) {
-                    clear_pending_draft(&ws_cur);
-                }
-                shutdown_warm_engine(&ws_cur, &engine_on_exit, &busy_on_exit);
+                shutdown_on_exit_fast(
+                    &size_on_loop,
+                    &cfg_on_exit,
+                    &ws_on_exit,
+                    &engine_on_exit,
+                    &busy_on_exit,
+                    &local_a2a_on_exit,
+                );
                 *cf = ControlFlow::Exit;
                 std::process::exit(0);
             }
@@ -1894,15 +2318,16 @@ fn run_desktop(ctx: &Ctx) {
                     *size_on_loop.lock().unwrap() = (new_size.width, new_size.height);
                 }
             }
-            // D-04 / BUG-006: 창 닫기 처리 — 창 크기 저장 후 엔진도 함께 끝내고 즉시 종료(WM_CLOSE/CloseMainWindow 지연 방지).
+            // D-04 / BUG-006 / BUG-012: 창 닫기 처리 — UI 스레드 블로킹(mutex/child.wait) 없이 즉시 종료.
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                let (w, h) = *size_on_loop.lock().unwrap();
-                let _ = diff_undo::save_ui_state(&cfg_on_exit, &serde_json::json!({ "windowWidth": w, "windowHeight": h }));
-                let ws_cur = ws_on_exit.lock().unwrap().clone();
-                if !busy_on_exit.load(Ordering::SeqCst) {
-                    clear_pending_draft(&ws_cur);
-                }
-                shutdown_warm_engine(&ws_cur, &engine_on_exit, &busy_on_exit);
+                shutdown_on_exit_fast(
+                    &size_on_loop,
+                    &cfg_on_exit,
+                    &ws_on_exit,
+                    &engine_on_exit,
+                    &busy_on_exit,
+                    &local_a2a_on_exit,
+                );
                 *cf = ControlFlow::Exit;
                 std::process::exit(0);
             }
@@ -6050,5 +6475,42 @@ mod tests {
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0]["content"], "공유 세션 확인");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_a2a_server_binds_serves_agent_card_and_shuts_down() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let ws = tmp("local-a2a");
+        let a2a_cell = Arc::new(Mutex::new(LocalA2aInner::default()));
+        let mut cfg = connect_engine::agent_manager::AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.main_agent.name = "Desktop A2A Main".into();
+        cfg.a2a.local_server_enabled = true;
+        cfg.a2a.local_server_port = port;
+
+        let st = sync_local_a2a_server(&a2a_cell, &cfg, ws.to_str().unwrap());
+        assert!(st.running, "expected local A2A server running: {:?}", st.error);
+        assert_eq!(st.port, port);
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream
+            .write_all(b"GET /.well-known/agent-card.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut raw = String::new();
+        let _ = stream.read_to_string(&mut raw);
+        assert!(raw.contains("200 OK"), "unexpected HTTP response: {raw}");
+        assert!(raw.contains("Desktop A2A Main"), "missing card name: {raw}");
+
+        cfg.a2a.local_server_enabled = false;
+        let stopped = sync_local_a2a_server(&a2a_cell, &cfg, ws.to_str().unwrap());
+        assert!(!stopped.running);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

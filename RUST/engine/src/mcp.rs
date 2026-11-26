@@ -446,7 +446,7 @@ impl Drop for McpStdioTransport {
 
 /// HTTP 전송 — POST JSON-RPC, localhost 한정(SSRF 방지).
 pub struct McpHttpTransport {
-    client: reqwest::blocking::Client,
+    timeout: Duration,
     url: String,
     headers: Vec<(String, String)>,
 }
@@ -473,12 +473,8 @@ impl McpHttpTransport {
                 "mcp http url must be localhost (got {url})"
             )));
         }
-        let client = reqwest::blocking::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| McpError::Transport(e.to_string()))?;
         Ok(McpHttpTransport {
-            client,
+            timeout,
             url: url.to_string(),
             headers: headers.to_vec(),
         })
@@ -486,28 +482,39 @@ impl McpHttpTransport {
 }
 
 impl Transport for McpHttpTransport {
-    fn send(&self, msg: &Value, _timeout: Duration) -> Result<Value, McpError> {
-        let mut req = self.client.post(&self.url).json(msg);
-        for (k, v) in &self.headers {
-            if !k.trim().is_empty() {
-                req = req.header(k.as_str(), v.as_str());
-            }
-        }
-        let resp = req
-            .send()
-            .map_err(|e| McpError::Transport(e.to_string()))?;
-        let status = resp.status();
-        let body: Value = resp.json().map_err(|e| McpError::Transport(e.to_string()))?;
-        if !status.is_success() {
-            return Err(McpError::Protocol(format!("http {status}")));
-        }
-        if msg.get("id").is_none() {
-            return Ok(json!(null));
-        }
-        if let Some(err) = body.get("error") {
-            return Err(McpError::Protocol(err.to_string()));
-        }
-        Ok(body["result"].clone())
+    fn send(&self, msg: &Value, timeout: Duration) -> Result<Value, McpError> {
+        let effective_timeout = if timeout.is_zero() { self.timeout } else { timeout };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let client = reqwest::blocking::Client::builder()
+                    .timeout(effective_timeout)
+                    .build()
+                    .map_err(|e| McpError::Transport(e.to_string()))?;
+                let mut req = client.post(&self.url).json(msg);
+                for (k, v) in &self.headers {
+                    if !k.trim().is_empty() {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                }
+                let resp = req
+                    .send()
+                    .map_err(|e| McpError::Transport(e.to_string()))?;
+                let status = resp.status();
+                let body: Value = resp.json().map_err(|e| McpError::Transport(e.to_string()))?;
+                if !status.is_success() {
+                    return Err(McpError::Protocol(format!("http {status}")));
+                }
+                if msg.get("id").is_none() {
+                    return Ok(json!(null));
+                }
+                if let Some(err) = body.get("error") {
+                    return Err(McpError::Protocol(err.to_string()));
+                }
+                Ok(body["result"].clone())
+            })
+            .join()
+            .unwrap_or_else(|_| Err(McpError::Transport("mcp http worker thread panicked".into())))
+        })
     }
 
     fn shutdown(&self) {}
@@ -2229,5 +2236,19 @@ mod tests_g26 {
         let n = node_sidecar_launch(Path::new("x.cjs"), &[]);
         assert_eq!(n.args, vec!["x.cjs"]);
         assert!(n.env.is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_transport_does_not_panic_in_tokio_runtime() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let t = McpHttpTransport::new(
+            &format!("http://127.0.0.1:{port}/mcp"),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        let res = t.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }), Duration::from_millis(200));
+        assert!(res.is_err());
     }
 }

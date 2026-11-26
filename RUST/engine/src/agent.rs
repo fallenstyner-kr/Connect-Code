@@ -512,10 +512,24 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             history.push(json!({ "role": "user", "content": block }));
         }
 
-        // 멀티에이전트 관리 모드 — 활성화된 `agents_config.json` + 1개 이상 활성 서브 에이전트가 있을 때만 작동.
-        // 비활성·미설정 시 기존 단일 에이전트 동작과 100% 동일(zero-regression).
-        let am_cfg = crate::agent_manager::load_existing_agents_config(&cwd)
-            .filter(|c| c.has_active_sub_agents());
+        // 멀티에이전트 관리 모드 — 메인 에이전트 커스터마이징(`role`·`skills`·`mcp_bindings`·`system_prompt`)
+        // 및 활성 서브 에이전트 오케스트레이션을 주입. 비활성·미설정 시 기존 단일 에이전트 동작과 100% 동일(zero-regression).
+        let existing_am_cfg = crate::agent_manager::load_existing_agents_config(&cwd);
+        if let Some(ref cfg) = existing_am_cfg {
+            if cfg.enabled && (cfg.has_active_sub_agents() || cfg.has_main_agent_customizations()) {
+                let appendix = crate::agent_manager::build_main_agent_system_appendix(cfg, &cwd);
+                if !appendix.is_empty() {
+                    if let Some(sys) = history.first_mut().filter(|m| m["role"] == "system") {
+                        let existing = sys["content"].as_str().unwrap_or("");
+                        let marker = "[Main Agent Orchestrator Prompt]";
+                        if !existing.contains(marker) {
+                            sys["content"] = json!(format!("{existing}\n\n{marker}\n{appendix}"));
+                        }
+                    }
+                }
+            }
+        }
+        let am_cfg = existing_am_cfg.filter(|c| c.has_active_sub_agents());
         let am_scheduler = am_cfg
             .as_ref()
             .map(crate::agent_manager::HostExecutionScheduler::from_config);
@@ -548,18 +562,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 provider = Provider::connect(&ms);
                 provider.load_persisted_echo(&session::reasoning_echo_records(&session_file));
             }
-            if !cfg.main_agent.system_prompt.trim().is_empty() {
-                if let Some(sys) = history.first_mut().filter(|m| m["role"] == "system") {
-                    let existing = sys["content"].as_str().unwrap_or("");
-                    let marker = "[Main Agent Orchestrator Prompt]";
-                    if !existing.contains(marker) {
-                        sys["content"] = json!(format!(
-                            "{existing}\n\n{marker}\n{}",
-                            cfg.main_agent.system_prompt.trim()
-                        ));
-                    }
-                }
-            }
             renderer.event(&json!({
                 "type": "agentStatus",
                 "agentId": cfg.main_agent.id,
@@ -586,6 +588,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "status": st.status,
                         "latencyMs": st.latency_ms,
                         "message": st.message,
+                        "a2aTaskId": st.a2a_task_id,
+                        "a2aState": st.a2a_state,
+                        "protocol": st.protocol,
                     }));
                 },
             )
@@ -1014,6 +1019,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 "stage": "AUTO",
                                 "status": st_str,
                                 "latencyMs": res.latency_ms,
+                                "a2aTaskId": res.a2a_task_id,
+                                "a2aState": res.a2a_state,
+                                "protocol": res.protocol,
                                 "message": if res.ok {
                                     crate::i18n::tr(&format!("완료 ({}ms)", res.latency_ms), &format!("Done ({}ms)", res.latency_ms))
                                 } else {
@@ -1026,6 +1034,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     "agent_id": res.agent_id,
                                     "name": res.name,
                                     "latency_ms": res.latency_ms,
+                                    "protocol": res.protocol,
+                                    "a2a_task_id": res.a2a_task_id,
+                                    "a2a_state": res.a2a_state,
+                                    "mcp_tools_used": res.mcp_tools_used,
                                     "output": res.output,
                                 }))
                             } else if res.fallback_used {
@@ -1033,6 +1045,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     "ok": false,
                                     "fallback_to_main": true,
                                     "agent_id": res.agent_id,
+                                    "protocol": res.protocol,
+                                    "a2a_task_id": res.a2a_task_id,
+                                    "a2a_state": res.a2a_state,
                                     "error": res.error,
                                     "instruction": "[Sub-Agent Fallback Notice] The sub-agent call failed. The main agent must complete the task directly.",
                                 }))
@@ -1353,6 +1368,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "stage": "PARALLEL",
                             "status": st_str,
                             "latencyMs": r.latency_ms,
+                            "a2aTaskId": r.a2a_task_id,
+                            "a2aState": r.a2a_state,
+                            "protocol": r.protocol,
                             "message": if r.ok {
                                 crate::i18n::tr(&format!("완료 ({}ms)", r.latency_ms), &format!("Done ({}ms)", r.latency_ms))
                             } else {
@@ -1386,6 +1404,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "stage": st.stage,
                         "status": st.status,
                         "latencyMs": st.latency_ms,
+                        "a2aTaskId": st.a2a_task_id,
+                        "a2aState": st.a2a_state,
+                        "protocol": st.protocol,
                         "message": st.message,
                     }));
                 },
@@ -1901,17 +1922,15 @@ fn apply_permission_response(
     if !answer.approved.unwrap_or(false) {
         return PermissionDecision::Denied;
     }
-    if !critical {
-        // `allowForRun` (`rememberForRun: true`) — 프로세스 메모리에만 기억한다 (`trust.json` 미저장).
-        // 삭제 등 non-critical `guarded` 동작에서도 이번 실행 동안은 재확인 없이 허용한다.
-        if answer.remember_for_run.unwrap_or(false) {
-            *allow_for_run = true;
-        }
-        // `allowAlways` (`remember: true`) — `guarded` 가 아닐 때만 `trust.json` 에 영구 기억한다 (BUG-023).
-        if !guarded && answer.remember.unwrap_or(false) {
-            trust.trust(scope);
-            let _ = trust.save(cwd);
-        }
+    // `allowForRun` (`rememberForRun: true`) — 이번 실행 동안은 critical/외부 경로/민감 대상/guarded 를
+    // 포함한 모든 후속 확인을 무조건 허용(force-all)한다 (`trust.json` 미저장, 메모리 전용).
+    if answer.remember_for_run.unwrap_or(false) {
+        *allow_for_run = true;
+    }
+    // `allowAlways` (`remember: true`) — non-critical · non-guarded 일 때만 `trust.json` 에 영구 기억한다 (BUG-023).
+    if !critical && !guarded && answer.remember.unwrap_or(false) {
+        trust.trust(scope);
+        let _ = trust.save(cwd);
     }
     PermissionDecision::Allowed
 }
@@ -1967,6 +1986,12 @@ async fn check_permission(
         }
         crate::permissions::PolicyDecision::Ask => {}
     }
+    // 이번 실행 동안 허용 (`allowForRun`) — ReadOnly 차단 및 interactive 질문 분기를 통과한 뒤에는
+    // critical · 작업공간 밖 경로 · 민감 파일 · guarded 동작까지 전부 재확인 없이 force-all 허용한다.
+    // (메모리 전용, 디스크 `trust.json` 미저장)
+    if *allow_for_run {
+        return Ok(PermissionDecision::Allowed);
+    }
     // critical — 웹뷰 카드에 표시.
     let critical_cmd = if tc.name == "bash" {
         crate::permissions::classify_command(input["command"].as_str().unwrap_or("")).critical
@@ -1993,11 +2018,6 @@ async fn check_permission(
             "type": "userMessage",
             "event": { "message": format!("작업공간 밖 경로 — {p}", p = input["path"].as_str().unwrap_or("")), "level": "warning" },
         }));
-    }
-    // 이번 실행 동안 허용 (`allowForRun`) — critical/외부 경로/민감 파일이 아니면
-    // 카드·경고를 띄우지 않고 즉시 통과시킨다 (메모리 전용, `trust.json` 미저장).
-    if !critical && *allow_for_run {
-        return Ok(PermissionDecision::Allowed);
     }
     // 삭제 · 작업공간 밖 쓰기는 "항상 허용" 규칙으로 건너뛰지 않는다 — 매번 묻는다 (QA BUG-007).
     let guarded = crate::permissions::confirmation_reason(&spec_permission, input, cwd);
@@ -3057,7 +3077,7 @@ mod tests {
         assert!(trust.scopes().is_empty());
         assert!(!trust_file.exists());
 
-        // allowForRun with critical=true -> Allowed once, allow_for_run stays false
+        // allowForRun with critical=true -> force-all override: allow_for_run becomes true, trust.json untouched
         let mut allow_for_run_crit = false;
         let dec = apply_permission_response(
             &make_answer(true, Some(true), Some(false)),
@@ -3069,7 +3089,9 @@ mod tests {
             &mut allow_for_run_crit,
         );
         assert_eq!(dec, PermissionDecision::Allowed);
-        assert!(!allow_for_run_crit);
+        assert!(allow_for_run_crit);
+        assert!(trust.scopes().is_empty());
+        assert!(!trust_file.exists());
 
         // allowAlways with guarded=true -> Allowed, no allow_for_run, no trust persisted (BUG-023)
         let mut allow_for_run_always_g = false;
@@ -3232,7 +3254,7 @@ mod tests {
             PermissionDecision::Allowed
         );
 
-        // Critical bash -> still asks & times out -> Denied
+        // Critical bash -> allowed immediately when allow_for_run = true (force-all)
         let crit_cmd = json!({ "command": "rm -rf /" });
         assert_eq!(
             check_permission(
@@ -3252,10 +3274,10 @@ mod tests {
             )
             .await
             .unwrap(),
-            PermissionDecision::Denied
+            PermissionDecision::Allowed
         );
 
-        // Sensitive write (.env) -> still asks & times out -> Denied
+        // Sensitive write (.env) -> allowed immediately when allow_for_run = true (force-all)
         settings.mode = RunMode::Edit;
         let env_write = json!({ "path": ".env", "content": "K=V" });
         assert_eq!(
@@ -3276,10 +3298,10 @@ mod tests {
             )
             .await
             .unwrap(),
-            PermissionDecision::Denied
+            PermissionDecision::Allowed
         );
 
-        // Outside workspace write -> still asks & times out -> Denied
+        // Outside workspace write -> allowed immediately when allow_for_run = true (force-all)
         let outside_write = json!({ "path": "../escape.txt", "content": "x" });
         assert_eq!(
             check_permission(
@@ -3299,7 +3321,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            PermissionDecision::Denied
+            PermissionDecision::Allowed
         );
 
         // ReadOnly mode -> immediately Denied even with allow_for_run = true

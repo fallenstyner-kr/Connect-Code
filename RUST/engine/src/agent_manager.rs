@@ -121,6 +121,75 @@ impl Default for SkillBinding {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
+pub struct McpBinding {
+    pub server_name: String,
+    pub purpose: String,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    pub enabled: bool,
+}
+
+impl Default for McpBinding {
+    fn default() -> Self {
+        McpBinding {
+            server_name: String::new(),
+            purpose: String::new(),
+            allowed_tools: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AgentA2aConfig {
+    pub enabled: bool,
+    pub transport: String,        // "a2a_local" | "a2a_remote"
+    pub endpoint_url: String,     // remote A2A server base URL or a2a-stub://...
+    pub protocol_binding: String, // "JSONRPC" | "HTTP+JSON"
+    pub agent_card_url: String,   // optional override; empty -> {endpoint_url}/.well-known/agent-card.json
+    pub auth_ref: String,         // "" | "env:VAR" | "keychain:id"
+    pub verify_card_on_call: bool,
+}
+
+impl Default for AgentA2aConfig {
+    fn default() -> Self {
+        AgentA2aConfig {
+            enabled: true,
+            transport: "a2a_local".to_string(),
+            endpoint_url: String::new(),
+            protocol_binding: "JSONRPC".to_string(),
+            agent_card_url: String::new(),
+            auth_ref: String::new(),
+            verify_card_on_call: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct A2aGlobalConfig {
+    pub enabled: bool,
+    pub verify_cards_before_dispatch: bool,
+    pub local_server_enabled: bool,
+    pub local_server_port: u16,
+    pub record_task_log: bool,
+}
+
+impl Default for A2aGlobalConfig {
+    fn default() -> Self {
+        A2aGlobalConfig {
+            enabled: true,
+            verify_cards_before_dispatch: false,
+            local_server_enabled: false,
+            local_server_port: 18790,
+            record_task_log: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RoutingPolicy {
     pub max_parallel_sub_agents: usize,
     pub fallback_to_main_on_sub_error: bool,
@@ -144,7 +213,12 @@ impl Default for RoutingPolicy {
 pub struct MainAgentConfig {
     pub id: String,
     pub name: String,
+    pub role: String,
+    pub description: String,
     pub system_prompt: String,
+    pub skills: Vec<SkillBinding>,
+    pub mcp_bindings: Vec<McpBinding>,
+    pub a2a: AgentA2aConfig,
     pub server: AgentServerConfig,
 }
 
@@ -153,7 +227,15 @@ impl Default for MainAgentConfig {
         MainAgentConfig {
             id: "main_orchestrator".to_string(),
             name: crate::i18n::tr("메인 오케스트레이터", "Main Orchestrator"),
+            role: crate::i18n::tr("오케스트레이션 · 최종 통합", "Orchestration & Synthesis"),
+            description: crate::i18n::tr(
+                "요청을 분석하고 전문 에이전트와 MCP 도구를 조율하여 최종 응답을 작성합니다.",
+                "Analyzes user requests, coordinates sub-agents and MCP tools, and synthesizes final answers.",
+            ),
             system_prompt: crate::i18n::tr("사용자 요청을 분석하여 필요한 하위 에이전트에 위임하고, 결과를 검증하여 최종 답변을 작성합니다.", "Analyse the user request, delegate to the right sub-agents, verify their results and write the final answer."),
+            skills: Vec::new(),
+            mcp_bindings: Vec::new(),
+            a2a: AgentA2aConfig::default(),
             server: AgentServerConfig::default(),
         }
     }
@@ -164,12 +246,15 @@ impl Default for MainAgentConfig {
 pub struct SubAgentConfig {
     pub id: String,
     pub name: String,
+    pub role: String,
     pub execution_mode: ExecutionMode,
     pub execution_stage: ExecutionStage,
     pub description: String,
     pub system_prompt: String,
     pub max_retries: u32,
     pub skills: Vec<SkillBinding>,
+    pub mcp_bindings: Vec<McpBinding>,
+    pub a2a: AgentA2aConfig,
     pub server: AgentServerConfig,
 }
 
@@ -178,12 +263,15 @@ impl Default for SubAgentConfig {
         SubAgentConfig {
             id: "sub_01".to_string(),
             name: crate::i18n::tr("새 하위 에이전트", "New Sub-Agent"),
+            role: String::new(),
             execution_mode: ExecutionMode::Auto,
             execution_stage: ExecutionStage::OnDemand,
             description: String::new(),
             system_prompt: String::new(),
             max_retries: 1,
             skills: Vec::new(),
+            mcp_bindings: Vec::new(),
+            a2a: AgentA2aConfig::default(),
             server: AgentServerConfig::default(),
         }
     }
@@ -195,6 +283,7 @@ pub struct AgentsConfig {
     pub schema_version: String,
     pub enabled: bool,
     pub routing_policy: RoutingPolicy,
+    pub a2a: A2aGlobalConfig,
     pub main_agent: MainAgentConfig,
     pub sub_agents: Vec<SubAgentConfig>,
 }
@@ -205,6 +294,7 @@ impl Default for AgentsConfig {
             schema_version: SCHEMA_VERSION.to_string(),
             enabled: false,
             routing_policy: RoutingPolicy::default(),
+            a2a: A2aGlobalConfig::default(),
             main_agent: MainAgentConfig::default(),
             sub_agents: Vec::new(),
         }
@@ -238,6 +328,20 @@ impl AgentsConfig {
                 .iter()
                 .any(|s| s.execution_mode != ExecutionMode::Disabled)
     }
+
+    /// 메인 에이전트 자체 역할·설명·프롬프트·스킬·MCP 바인딩이 설정되어 있는지 여부.
+    pub fn has_main_agent_customizations(&self) -> bool {
+        self.enabled
+            && (!self.main_agent.system_prompt.trim().is_empty()
+                || !self.main_agent.role.trim().is_empty()
+                || !self.main_agent.description.trim().is_empty()
+                || self.main_agent.skills.iter().any(|s| s.enabled)
+                || self
+                    .main_agent
+                    .mcp_bindings
+                    .iter()
+                    .any(|m| m.enabled && !m.server_name.trim().is_empty()))
+    }
 }
 
 // ================================================================ 저장 · 로드 · 검증 · 비밀값
@@ -270,27 +374,69 @@ pub fn global_agents_config_path() -> Option<PathBuf> {
     Some(shared)
 }
 
-/// 워크스페이스 `.connect-code/agents_config.json` 우선, 없으면 전역 설정, 없으면 Settings 기반 기본값.
-pub fn load_agents_config(cwd: &Path, settings: Option<&Settings>) -> AgentsConfig {
-    let ws_path = workspace_agents_config_path(cwd);
-    if let Ok(raw) = std::fs::read_to_string(&ws_path) {
-        if let Ok(mut cfg) = serde_json::from_str::<AgentsConfig>(raw.trim_start_matches('\u{feff}')) {
-            normalize_agents_config(&mut cfg);
-            return cfg;
+fn try_parse_agents_config_file(path: &Path) -> Result<Option<AgentsConfig>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(crate::i18n::tr(
+                &format!("{} 읽기 실패: {e}", path.display()),
+                &format!("Failed to read {}: {e}", path.display()),
+            ))
         }
+    };
+    match serde_json::from_str::<AgentsConfig>(raw.trim_start_matches('\u{feff}')) {
+        Ok(mut cfg) => {
+            normalize_agents_config(&mut cfg);
+            Ok(Some(cfg))
+        }
+        Err(e) => Err(crate::i18n::tr(
+            &format!(
+                "손상된 agents_config.json ({}) — 기본값을 대신 표시합니다. 저장 시 기존 파일은 .bak 으로 백업됩니다. ({e})",
+                path.display()
+            ),
+            &format!(
+                "Corrupt agents_config.json ({}) — falling back to defaults. Saving will back up the original file as .bak. ({e})",
+                path.display()
+            ),
+        )),
+    }
+}
+
+/// 워크스페이스 `.connect-code/agents_config.json` 우선, 없으면 전역 설정, 없으면 Settings 기반 기본값.
+/// 손상된 JSON 이 있으면 경고 문구(`Option<String>`)를 함께 반환한다.
+pub fn load_agents_config_with_warning(
+    cwd: &Path,
+    settings: Option<&Settings>,
+) -> (AgentsConfig, Option<String>) {
+    let mut warning: Option<String> = None;
+    let ws_path = workspace_agents_config_path(cwd);
+    match try_parse_agents_config_file(&ws_path) {
+        Ok(Some(cfg)) => return (cfg, None),
+        Ok(None) => {}
+        Err(w) => warning = Some(w),
     }
     if let Some(gp) = global_agents_config_path() {
-        if let Ok(raw) = std::fs::read_to_string(&gp) {
-            if let Ok(mut cfg) = serde_json::from_str::<AgentsConfig>(raw.trim_start_matches('\u{feff}')) {
-                normalize_agents_config(&mut cfg);
-                return cfg;
+        match try_parse_agents_config_file(&gp) {
+            Ok(Some(cfg)) => return (cfg, warning),
+            Ok(None) => {}
+            Err(w) => {
+                if warning.is_none() {
+                    warning = Some(w);
+                }
             }
         }
     }
-    match settings {
+    let fallback = match settings {
         Some(s) => AgentsConfig::default_from_settings(s),
         None => AgentsConfig::default(),
-    }
+    };
+    (fallback, warning)
+}
+
+/// 워크스페이스 `.connect-code/agents_config.json` 우선, 없으면 전역 설정, 없으면 Settings 기반 기본값.
+pub fn load_agents_config(cwd: &Path, settings: Option<&Settings>) -> AgentsConfig {
+    load_agents_config_with_warning(cwd, settings).0
 }
 
 /// `agents_config.json` 이 디스크에 실제로 존재하는 경우에만 로드 (미설정 시 기존 채팅 루프 100% 무영향).
@@ -320,6 +466,11 @@ pub fn normalize_agents_config(cfg: &mut AgentsConfig) {
     if cfg.main_agent.id.trim().is_empty() {
         cfg.main_agent.id = "main_orchestrator".to_string();
     }
+    normalize_agent_a2a(&mut cfg.main_agent.a2a);
+    cfg.main_agent.skills.sort_by_key(|s| s.priority);
+    if cfg.a2a.local_server_port == 0 {
+        cfg.a2a.local_server_port = 18790;
+    }
     cfg.routing_policy.max_parallel_sub_agents =
         cfg.routing_policy.max_parallel_sub_agents.clamp(1, 16);
     cfg.routing_policy.sub_agent_timeout_sec =
@@ -336,7 +487,21 @@ pub fn normalize_agents_config(cfg: &mut AgentsConfig) {
             }
         }
         sub.skills.sort_by_key(|s| s.priority);
+        normalize_agent_a2a(&mut sub.a2a);
     }
+}
+
+fn normalize_agent_a2a(a2a: &mut AgentA2aConfig) {
+    let tr = a2a.transport.trim().to_ascii_lowercase();
+    a2a.transport = match tr.as_str() {
+        "a2a_remote" | "remote" => "a2a_remote".to_string(),
+        _ => "a2a_local".to_string(),
+    };
+    let pb = a2a.protocol_binding.trim().to_ascii_uppercase();
+    a2a.protocol_binding = match pb.as_str() {
+        "HTTP+JSON" | "HTTP_JSON" | "REST" => "HTTP+JSON".to_string(),
+        _ => "JSONRPC".to_string(),
+    };
 }
 
 pub fn validate_agents_config(cfg: &AgentsConfig) -> Result<(), Vec<String>> {
@@ -348,6 +513,8 @@ pub fn validate_agents_config(cfg: &AgentsConfig) -> Result<(), Vec<String>> {
         ));
     }
     validate_server("main_agent", &cfg.main_agent.server, &mut errors);
+    validate_mcp_bindings("main_agent", &cfg.main_agent.mcp_bindings, &mut errors);
+    validate_a2a_config("main_agent", &cfg.main_agent.a2a, false, &mut errors);
     let mut seen_ids: HashSet<String> = HashSet::new();
     seen_ids.insert(cfg.main_agent.id.to_lowercase());
     for (idx, sub) in cfg.sub_agents.iter().enumerate() {
@@ -374,14 +541,65 @@ pub fn validate_agents_config(cfg: &AgentsConfig) -> Result<(), Vec<String>> {
                 &format!("Agent '{}' has an empty name.", sub.id),
             ));
         }
+        let is_remote_a2a = sub.a2a.transport.eq_ignore_ascii_case("a2a_remote");
         if sub.execution_mode != ExecutionMode::Disabled {
-            validate_server(&sub.id, &sub.server, &mut errors);
+            if !is_remote_a2a {
+                validate_server(&sub.id, &sub.server, &mut errors);
+            }
+            validate_mcp_bindings(&sub.id, &sub.mcp_bindings, &mut errors);
+            validate_a2a_config(&sub.id, &sub.a2a, true, &mut errors);
         }
     }
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+fn validate_mcp_bindings(agent_id: &str, bindings: &[McpBinding], errors: &mut Vec<String>) {
+    for (idx, b) in bindings.iter().enumerate() {
+        if b.enabled && b.server_name.trim().is_empty() {
+            errors.push(crate::i18n::tr(
+                &format!("{agent_id}.mcp_bindings[{idx}]: server_name 이 비어 있습니다."),
+                &format!("{agent_id}.mcp_bindings[{idx}]: server_name cannot be empty."),
+            ));
+        }
+    }
+}
+
+fn validate_a2a_config(
+    agent_id: &str,
+    a2a: &AgentA2aConfig,
+    allow_remote_required: bool,
+    errors: &mut Vec<String>,
+) {
+    let pb = a2a.protocol_binding.trim().to_ascii_uppercase();
+    if !pb.is_empty() && pb != "JSONRPC" && pb != "HTTP+JSON" && pb != "HTTP_JSON" {
+        errors.push(crate::i18n::tr(
+            &format!("{agent_id}: 알 수 없는 A2A protocol_binding '{}' (JSONRPC 또는 HTTP+JSON)", a2a.protocol_binding),
+            &format!("{agent_id}: unknown A2A protocol_binding '{}' (expected JSONRPC or HTTP+JSON)", a2a.protocol_binding),
+        ));
+    }
+    if allow_remote_required && a2a.transport.eq_ignore_ascii_case("a2a_remote") {
+        let ep = a2a.endpoint_url.trim();
+        if ep.is_empty()
+            || !(ep.starts_with("http://")
+                || ep.starts_with("https://")
+                || ep.starts_with("a2a-stub://"))
+        {
+            errors.push(crate::i18n::tr(
+                &format!("{agent_id}: a2a_remote 모드에서는 endpoint_url이 http://, https:// 또는 a2a-stub:// 로 시작해야 합니다."),
+                &format!("{agent_id}: a2a_remote requires endpoint_url starting with http://, https://, or a2a-stub://."),
+            ));
+        }
+    }
+    let aref = a2a.auth_ref.trim();
+    if !aref.is_empty() && !aref.starts_with("env:") && !aref.starts_with("keychain:") {
+        errors.push(crate::i18n::tr(
+            &format!("{agent_id}: a2a.auth_ref는 빈 값, 'env:<VAR>', 또는 'keychain:<ID>' 형식이어야 합니다."),
+            &format!("{agent_id}: a2a.auth_ref must be empty, 'env:<VAR>' or 'keychain:<ID>'."),
+        ));
     }
 }
 
@@ -424,6 +642,14 @@ pub fn save_agents_config(cwd: &Path, cfg: &AgentsConfig) -> Result<PathBuf, Str
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| crate::i18n::tr(&format!("설정 디렉터리 생성 실패: {e}"), &format!("Failed to create config directory: {e}")))?;
+    }
+    if path.is_file() {
+        if let Ok(existing_raw) = std::fs::read_to_string(&path) {
+            if serde_json::from_str::<AgentsConfig>(existing_raw.trim_start_matches('\u{feff}')).is_err() {
+                let bak_path = path.with_extension("json.bak");
+                let _ = std::fs::copy(&path, &bak_path);
+            }
+        }
     }
     let body = serde_json::to_string_pretty(&normalized)
         .map_err(|e| crate::i18n::tr(&format!("JSON 직렬화 실패: {e}"), &format!("JSON serialization failed: {e}")))?;
@@ -535,7 +761,12 @@ pub fn parse_agent_skill_md(raw: &str, source_path: &str) -> Option<AgentSkillMe
                                 version = unquoted.to_string();
                             }
                         }
-                        "description" => description = unquoted.to_string(),
+                        "description" => {
+                            let (desc_val, next_i) = parse_yaml_scalar_value(val, &lines, i, end);
+                            description = desc_val;
+                            i = next_i;
+                            continue;
+                        }
                         "triggers" => {
                             let (items, next_i) = parse_yaml_string_list(val, &lines, i, end);
                             triggers = items;
@@ -595,6 +826,84 @@ pub fn parse_agent_skill_md(raw: &str, source_path: &str) -> Option<AgentSkillMe
         source_path: source_path.to_string(),
         body,
     })
+}
+
+fn parse_yaml_scalar_value(val: &str, lines: &[&str], current: usize, end: usize) -> (String, usize) {
+    let trimmed = val.trim();
+    let indicator = trimmed.split('#').next().unwrap_or("").trim();
+    let is_folded = matches!(indicator, ">" | ">-" | ">+");
+    let is_literal = matches!(indicator, "|" | "|-" | "|+");
+    if !is_folded && !is_literal {
+        return (
+            trimmed.trim_matches('"').trim_matches('\'').to_string(),
+            current + 1,
+        );
+    }
+
+    let mut block_lines: Vec<&str> = Vec::new();
+    let mut j = current + 1;
+    while j < end {
+        let raw_line = lines[j];
+        if raw_line.trim().is_empty() {
+            block_lines.push("");
+            j += 1;
+            continue;
+        }
+        if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
+            block_lines.push(raw_line);
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    while block_lines.first().map(|l| l.is_empty()).unwrap_or(false) {
+        block_lines.remove(0);
+    }
+    while block_lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        block_lines.pop();
+    }
+
+    if block_lines.is_empty() {
+        return (String::new(), j);
+    }
+
+    if is_folded {
+        let mut out = String::new();
+        for line in block_lines {
+            let t = line.trim();
+            if t.is_empty() {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                out.push_str(t);
+            }
+        }
+        (out.trim().to_string(), j)
+    } else {
+        let min_indent = block_lines
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.chars().take_while(|c| *c == ' ' || *c == '\t').count())
+            .min()
+            .unwrap_or(0);
+        let joined = block_lines
+            .iter()
+            .map(|l| {
+                if l.trim().is_empty() {
+                    String::new()
+                } else {
+                    let stripped: String = l.chars().skip(min_indent).collect();
+                    stripped.trim_end().to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (joined.trim().to_string(), j)
+    }
 }
 
 fn parse_yaml_string_list(val: &str, lines: &[&str], current: usize, end: usize) -> (Vec<String>, usize) {
@@ -814,6 +1123,11 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
     let mut id_enum = Vec::new();
     for sub in &auto_subs {
         id_enum.push(json!(sub.id));
+        let role_part = if sub.role.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" [Role: {}]", sub.role.trim())
+        };
         let skill_summaries: Vec<String> = sub
             .skills
             .iter()
@@ -832,9 +1146,31 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
         } else {
             format!(" | Skills: {}", skill_summaries.join("; "))
         };
+        let mcp_summaries: Vec<String> = sub
+            .mcp_bindings
+            .iter()
+            .filter(|m| m.enabled && !m.server_name.trim().is_empty())
+            .map(|m| {
+                if m.purpose.trim().is_empty() {
+                    m.server_name.clone()
+                } else {
+                    format!("{}: {}", m.server_name, m.purpose.trim())
+                }
+            })
+            .collect();
+        let mcp_part = if mcp_summaries.is_empty() {
+            String::new()
+        } else {
+            format!(" | MCP: {}", mcp_summaries.join("; "))
+        };
+        let a2a_part = if sub.a2a.transport.eq_ignore_ascii_case("a2a_remote") {
+            format!(" | A2A-Remote({})", sub.a2a.endpoint_url.trim())
+        } else {
+            String::new()
+        };
         catalog_lines.push(format!(
-            "- {} ({}): {}{}",
-            sub.id, sub.name, sub.description, skills_part
+            "- {} ({}){}: {}{}{}{}",
+            sub.id, sub.name, role_part, sub.description, skills_part, mcp_part, a2a_part
         ));
     }
 
@@ -885,6 +1221,41 @@ pub fn build_sub_agent_system_prompt(sub: &SubAgentConfig, cwd: &Path) -> (Strin
             sub.name
         ));
     }
+    if !sub.role.trim().is_empty() || !sub.description.trim().is_empty() {
+        parts.push(format!(
+            "## Role & Responsibility\nRole: {}\nDescription: {}",
+            if sub.role.trim().is_empty() { "-" } else { sub.role.trim() },
+            if sub.description.trim().is_empty() { "-" } else { sub.description.trim() }
+        ));
+    }
+
+    let enabled_mcp: Vec<&McpBinding> = sub
+        .mcp_bindings
+        .iter()
+        .filter(|m| m.enabled && !m.server_name.trim().is_empty())
+        .collect();
+    if !enabled_mcp.is_empty() {
+        let mut lines = Vec::new();
+        for m in enabled_mcp {
+            let tools_desc = if m.allowed_tools.is_empty() {
+                "all tools".to_string()
+            } else {
+                m.allowed_tools.join(", ")
+            };
+            let purpose_desc = if m.purpose.trim().is_empty() {
+                "general assistance".to_string()
+            } else {
+                m.purpose.trim().to_string()
+            };
+            lines.push(format!(
+                "- MCP server `{}` -> Purpose: {} (allowed tools: {})",
+                m.server_name.trim(),
+                purpose_desc,
+                tools_desc
+            ));
+        }
+        parts.push(format!("## Assigned MCP Servers & Functions\n{}", lines.join("\n")));
+    }
 
     let mut bindings: Vec<&SkillBinding> = sub.skills.iter().filter(|s| s.enabled).collect();
     bindings.sort_by_key(|s| s.priority);
@@ -907,6 +1278,65 @@ pub fn build_sub_agent_system_prompt(sub: &SubAgentConfig, cwd: &Path) -> (Strin
     }
 
     (parts.join("\n\n"), required_tools)
+}
+
+/// 메인 오케스트레이터 에이전트에 설정된 `role`, `description`, `system_prompt`, 바인딩된 `skills` 본문,
+/// 그리고 기능별 `mcp_bindings` 안내를 시스템 프롬프트 부록으로 조립한다.
+pub fn build_main_agent_system_appendix(cfg: &AgentsConfig, cwd: &Path) -> String {
+    let main = &cfg.main_agent;
+    let mut parts: Vec<String> = Vec::new();
+
+    if !main.role.trim().is_empty() || !main.description.trim().is_empty() {
+        parts.push(format!(
+            "## Main Agent Role & Responsibility\nRole: {}\nDescription: {}",
+            if main.role.trim().is_empty() { "-" } else { main.role.trim() },
+            if main.description.trim().is_empty() { "-" } else { main.description.trim() },
+        ));
+    }
+    if !main.system_prompt.trim().is_empty() {
+        parts.push(main.system_prompt.trim().to_string());
+    }
+
+    let enabled_mcp: Vec<&McpBinding> = main
+        .mcp_bindings
+        .iter()
+        .filter(|m| m.enabled && !m.server_name.trim().is_empty())
+        .collect();
+    if !enabled_mcp.is_empty() {
+        let mut lines = Vec::new();
+        for m in enabled_mcp {
+            let tools_desc = if m.allowed_tools.is_empty() {
+                "all tools".to_string()
+            } else {
+                m.allowed_tools.join(", ")
+            };
+            let purpose_desc = if m.purpose.trim().is_empty() {
+                "general assistance".to_string()
+            } else {
+                m.purpose.trim().to_string()
+            };
+            lines.push(format!(
+                "- MCP server `{}` -> Purpose: {} (allowed tools: {})",
+                m.server_name.trim(),
+                purpose_desc,
+                tools_desc
+            ));
+        }
+        parts.push(format!("## Main Agent Assigned MCP Servers\n{}", lines.join("\n")));
+    }
+
+    let mut bindings: Vec<&SkillBinding> = main.skills.iter().filter(|s| s.enabled).collect();
+    bindings.sort_by_key(|s| s.priority);
+    for binding in bindings {
+        if let Some(meta) = load_bound_skill_meta(binding, cwd) {
+            parts.push(format!(
+                "## Main Agent Skill: {} (v{}, priority {})\n{}",
+                meta.name, meta.version, binding.priority, meta.body
+            ));
+        }
+    }
+
+    parts.join("\n\n").trim().to_string()
 }
 
 fn load_bound_skill_meta(binding: &SkillBinding, cwd: &Path) -> Option<AgentSkillMeta> {
@@ -1234,7 +1664,314 @@ fn extract_models_from_response(v: &Value, is_ollama: bool) -> Vec<String> {
     out
 }
 
-// ================================================================ 서브 에이전트 실행 (컨텍스트 격리 + 병렬 + 폴백)
+// ================================================================ A2A AgentCard & 검증
+
+fn local_agent_interface_url(cfg: &AgentsConfig, agent_id: &str) -> String {
+    let port = if cfg.a2a.local_server_port == 0 {
+        18790
+    } else {
+        cfg.a2a.local_server_port
+    };
+    format!("http://127.0.0.1:{port}/agents/{agent_id}")
+}
+
+fn skills_and_mcp_to_a2a_skills(
+    agent_id: &str,
+    skills: &[SkillBinding],
+    mcp_bindings: &[McpBinding],
+) -> Vec<crate::a2a::AgentSkill> {
+    let mut out = Vec::new();
+    for sk in skills.iter().filter(|s| s.enabled && !s.skill_id.trim().is_empty()) {
+        out.push(crate::a2a::AgentSkill {
+            id: format!("{agent_id}:skill:{}", sk.skill_id.trim()),
+            name: sk.skill_id.trim().to_string(),
+            description: format!("Bound skill ({})", sk.source_path.trim()),
+            tags: vec!["skill".to_string()],
+            input_modes: vec!["text/plain".to_string()],
+            output_modes: vec!["text/plain".to_string()],
+            ..Default::default()
+        });
+    }
+    for mb in mcp_bindings.iter().filter(|m| m.enabled && !m.server_name.trim().is_empty()) {
+        let purpose = if mb.purpose.trim().is_empty() {
+            "MCP tool capability".to_string()
+        } else {
+            mb.purpose.trim().to_string()
+        };
+        let mut tags = vec!["mcp".to_string(), mb.server_name.trim().to_string()];
+        for t in &mb.allowed_tools {
+            if !t.trim().is_empty() {
+                tags.push(t.trim().to_string());
+            }
+        }
+        out.push(crate::a2a::AgentSkill {
+            id: format!("{agent_id}:mcp:{}", mb.server_name.trim()),
+            name: format!("MCP: {}", mb.server_name.trim()),
+            description: purpose,
+            tags,
+            input_modes: vec!["application/json".to_string(), "text/plain".to_string()],
+            output_modes: vec!["application/json".to_string(), "text/plain".to_string()],
+            ..Default::default()
+        });
+    }
+    out
+}
+
+pub fn build_agent_card_for_main(cfg: &AgentsConfig) -> crate::a2a::AgentCard {
+    let m = &cfg.main_agent;
+    let binding = if m.a2a.protocol_binding.trim().is_empty() {
+        "JSONRPC".to_string()
+    } else {
+        m.a2a.protocol_binding.trim().to_ascii_uppercase()
+    };
+    let endpoint = if m.a2a.transport.eq_ignore_ascii_case("a2a_remote")
+        && !m.a2a.endpoint_url.trim().is_empty()
+    {
+        m.a2a.endpoint_url.trim().to_string()
+    } else {
+        local_agent_interface_url(cfg, &m.id)
+    };
+    let desc = if !m.description.trim().is_empty() {
+        m.description.trim().to_string()
+    } else if !m.role.trim().is_empty() {
+        m.role.trim().to_string()
+    } else {
+        "Main Connect Code Orchestrator Agent".to_string()
+    };
+    crate::a2a::AgentCard {
+        name: m.name.clone(),
+        description: desc,
+        supported_interfaces: vec![crate::a2a::AgentInterface {
+            url: endpoint,
+            protocol_binding: binding,
+            tenant: None,
+            protocol_version: crate::a2a::A2A_PROTOCOL_VERSION.to_string(),
+        }],
+        provider: Some(crate::a2a::AgentProvider {
+            organization: "Connect Code".to_string(),
+            url: "https://connectcode.local".to_string(),
+        }),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        capabilities: crate::a2a::AgentCapabilities {
+            streaming: Some(true),
+            push_notifications: Some(false),
+            extended_agent_card: Some(true),
+        },
+        default_input_modes: vec!["text/plain".to_string(), "application/json".to_string()],
+        default_output_modes: vec!["text/plain".to_string(), "application/json".to_string()],
+        skills: skills_and_mcp_to_a2a_skills(&m.id, &m.skills, &m.mcp_bindings),
+        metadata: Some(json!({
+            "agentId": m.id,
+            "isMain": true,
+            "role": m.role,
+            "transport": m.a2a.transport,
+            "providerType": m.server.provider_type,
+            "modelId": m.server.model_id,
+            "mcpBindings": m.mcp_bindings,
+        })),
+        ..Default::default()
+    }
+}
+
+pub fn build_agent_card_for_sub(sub: &SubAgentConfig, cfg: &AgentsConfig) -> crate::a2a::AgentCard {
+    let binding = if sub.a2a.protocol_binding.trim().is_empty() {
+        "JSONRPC".to_string()
+    } else {
+        sub.a2a.protocol_binding.trim().to_ascii_uppercase()
+    };
+    let endpoint = if sub.a2a.transport.eq_ignore_ascii_case("a2a_remote")
+        && !sub.a2a.endpoint_url.trim().is_empty()
+    {
+        sub.a2a.endpoint_url.trim().to_string()
+    } else {
+        local_agent_interface_url(cfg, &sub.id)
+    };
+    let desc = if !sub.description.trim().is_empty() {
+        sub.description.trim().to_string()
+    } else if !sub.role.trim().is_empty() {
+        sub.role.trim().to_string()
+    } else {
+        format!("Sub-agent {}", sub.name)
+    };
+    crate::a2a::AgentCard {
+        name: sub.name.clone(),
+        description: desc,
+        supported_interfaces: vec![crate::a2a::AgentInterface {
+            url: endpoint,
+            protocol_binding: binding,
+            tenant: None,
+            protocol_version: crate::a2a::A2A_PROTOCOL_VERSION.to_string(),
+        }],
+        provider: Some(crate::a2a::AgentProvider {
+            organization: "Connect Code".to_string(),
+            url: "https://connectcode.local".to_string(),
+        }),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        capabilities: crate::a2a::AgentCapabilities {
+            streaming: Some(false),
+            push_notifications: Some(false),
+            extended_agent_card: Some(false),
+        },
+        default_input_modes: vec!["text/plain".to_string(), "application/json".to_string()],
+        default_output_modes: vec!["text/plain".to_string(), "application/json".to_string()],
+        skills: skills_and_mcp_to_a2a_skills(&sub.id, &sub.skills, &sub.mcp_bindings),
+        metadata: Some(json!({
+            "agentId": sub.id,
+            "isMain": false,
+            "role": sub.role,
+            "executionMode": sub.execution_mode,
+            "executionStage": sub.execution_stage,
+            "transport": sub.a2a.transport,
+            "providerType": sub.server.provider_type,
+            "modelId": sub.server.model_id,
+            "mcpBindings": sub.mcp_bindings,
+        })),
+        ..Default::default()
+    }
+}
+
+pub fn build_all_agent_cards(cfg: &AgentsConfig) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        cfg.main_agent.id.clone(),
+        serde_json::to_value(build_agent_card_for_main(cfg)).unwrap_or_else(|_| json!({})),
+    );
+    for sub in &cfg.sub_agents {
+        map.insert(
+            sub.id.clone(),
+            serde_json::to_value(build_agent_card_for_sub(sub, cfg)).unwrap_or_else(|_| json!({})),
+        );
+    }
+    Value::Object(map)
+}
+
+pub async fn verify_agent_a2a(
+    agent_id: &str,
+    cfg: &AgentsConfig,
+    cwd: &Path,
+) -> crate::a2a::A2aVerifyResult {
+    let started = Instant::now();
+    let is_main = agent_id == cfg.main_agent.id || agent_id == "main_agent";
+    let (card, a2a_cfg, srv_cfg, name, mcp_bindings) = if is_main {
+        (
+            build_agent_card_for_main(cfg),
+            cfg.main_agent.a2a.clone(),
+            cfg.main_agent.server.clone(),
+            cfg.main_agent.name.clone(),
+            cfg.main_agent.mcp_bindings.clone(),
+        )
+    } else if let Some(sub) = cfg.sub_agents.iter().find(|s| s.id == agent_id) {
+        (
+            build_agent_card_for_sub(sub, cfg),
+            sub.a2a.clone(),
+            sub.server.clone(),
+            sub.name.clone(),
+            sub.mcp_bindings.clone(),
+        )
+    } else {
+        return crate::a2a::A2aVerifyResult {
+            ok: false,
+            agent_id: agent_id.to_string(),
+            protocol: format!("A2A/{}", crate::a2a::A2A_PROTOCOL_VERSION),
+            protocol_binding: "JSONRPC".to_string(),
+            latency_ms: 0,
+            skills_count: 0,
+            card: None,
+            message: crate::i18n::tr(
+                &format!("에이전트 '{agent_id}' 를 찾을 수 없습니다."),
+                &format!("Agent '{agent_id}' not found."),
+            ),
+        };
+    };
+
+    let result = if a2a_cfg.transport.eq_ignore_ascii_case("a2a_remote") {
+        let bearer = resolve_api_key(&a2a_cfg.auth_ref, cwd)
+            .or_else(|| resolve_api_key(&srv_cfg.api_key_ref, cwd));
+        crate::a2a::A2aClient::verify_endpoint(
+            agent_id,
+            &a2a_cfg.endpoint_url,
+            &a2a_cfg.agent_card_url,
+            &a2a_cfg.protocol_binding,
+            bearer.as_deref(),
+            srv_cfg.timeout_sec.clamp(5, 60),
+        )
+        .await
+    } else {
+        // Local A2A agent: verify AgentCard synthesis + LLM server + configured MCP server names.
+        let conn = test_server_connection(&srv_cfg, cwd).await;
+        let settings_val = load_settings_json_for_mcp();
+        let mgr = crate::mcp::McpManager::from_settings_and_workspace(&settings_val, cwd);
+        let missing_mcp: Vec<String> = mcp_bindings
+            .iter()
+            .filter(|b| b.enabled && !b.server_name.trim().is_empty())
+            .filter(|b| {
+                !mgr.lifecycles
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(b.server_name.trim()))
+            })
+            .map(|b| b.server_name.clone())
+            .collect();
+        let skills_count = card.skills.len();
+        let binding = if a2a_cfg.protocol_binding.trim().is_empty() {
+            "JSONRPC".to_string()
+        } else {
+            a2a_cfg.protocol_binding.trim().to_ascii_uppercase()
+        };
+        let ok = conn.ok && missing_mcp.is_empty();
+        let mut msg = conn.message.clone();
+        if !missing_mcp.is_empty() {
+            msg.push_str(&crate::i18n::tr(
+                &format!(" | 미등록 MCP 서버: {}", missing_mcp.join(", ")),
+                &format!(" | Unregistered MCP servers: {}", missing_mcp.join(", ")),
+            ));
+        } else {
+            msg.push_str(&crate::i18n::tr(
+                &format!(" | A2A Card 준비 완료 (능력 {skills_count}개)"),
+                &format!(" | A2A Card ready ({skills_count} skill(s))"),
+            ));
+        }
+        crate::a2a::A2aVerifyResult {
+            ok,
+            agent_id: agent_id.to_string(),
+            protocol: format!("A2A/{}", crate::a2a::A2A_PROTOCOL_VERSION),
+            protocol_binding: binding,
+            latency_ms: started.elapsed().as_millis() as u64,
+            skills_count,
+            card: Some(card),
+            message: msg,
+        }
+    };
+
+    if cfg.a2a.record_task_log {
+        crate::a2a::append_a2a_task_log(&crate::a2a::A2aTaskLogEntry {
+            task_id: format!("verify-{}", uuid::Uuid::new_v4()),
+            context_id: "verify".to_string(),
+            from_agent: cfg.main_agent.id.clone(),
+            to_agent: agent_id.to_string(),
+            to_name: name,
+            stage: "VERIFY".to_string(),
+            transport: a2a_cfg.transport,
+            state: if result.ok {
+                "TASK_STATE_COMPLETED".to_string()
+            } else {
+                "TASK_STATE_FAILED".to_string()
+            },
+            ok: result.ok,
+            latency_ms: result.latency_ms,
+            summary: result.message.clone(),
+            error: if result.ok {
+                None
+            } else {
+                Some(result.message.clone())
+            },
+            timestamp: crate::a2a::now_rfc3339(),
+        });
+    }
+
+    result
+}
+
+// ================================================================ 서브 에이전트 실행 (A2A + MCP + 컨텍스트 격리 + 병렬 + 폴백)
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TaskPayload {
@@ -1259,6 +1996,11 @@ pub struct SubAgentResult {
     pub model_id: String,
     pub error: Option<String>,
     pub fallback_used: bool,
+    pub a2a_task_id: Option<String>,
+    pub a2a_state: Option<String>,
+    pub protocol: String,
+    #[serde(default)]
+    pub mcp_tools_used: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1270,9 +2012,47 @@ pub struct AgentStatusUpdate {
     pub status: String, // "idle" | "running" | "done" | "error" | "fallback" | "disabled"
     pub latency_ms: Option<u64>,
     pub message: String,
+    pub a2a_task_id: Option<String>,
+    pub a2a_state: Option<String>,
+    pub protocol: Option<String>,
 }
 
-/// 단일 하위 에이전트를 독립 서버·격리 컨텍스트·2단계 Skill 본문 주입으로 실행한다.
+fn load_settings_json_for_mcp() -> Value {
+    let allow_shared = !cfg!(test)
+        || std::env::var(crate::session::DATA_DIR_VAR)
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+    if !allow_shared {
+        return json!({});
+    }
+    let path = crate::session::shared_config_path();
+    let mut val = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|r| serde_json::from_str::<Value>(r.trim_start_matches('\u{feff}')).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    crate::config::normalize_settings_value(&mut val);
+    val
+}
+
+fn sanitize_mcp_fn_name(server: &str, tool: &str) -> String {
+    let raw = format!("mcp__{server}__{tool}");
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .chars()
+        .take(64)
+        .collect()
+}
+
+/// 단일 하위 에이전트를 A2A Task 생명주기 + 독립 서버/원격 A2A + 기능별 MCP + 2단계 Skill 본문 주입으로 실행한다.
 pub async fn invoke_sub_agent(
     sub: &SubAgentConfig,
     payload: &TaskPayload,
@@ -1281,6 +2061,14 @@ pub async fn invoke_sub_agent(
     scheduler: &HostExecutionScheduler,
 ) -> SubAgentResult {
     let started = Instant::now();
+    let a2a_task_id = if payload.task_id.trim().is_empty() {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        payload.task_id.clone()
+    };
+    let a2a_context_id = format!("ctx_{}", sub.id);
+    let protocol_label = format!("A2A/{}", crate::a2a::A2A_PROTOCOL_VERSION);
+
     if sub.execution_mode == ExecutionMode::Disabled {
         return SubAgentResult {
             agent_id: sub.id.clone(),
@@ -1292,14 +2080,12 @@ pub async fn invoke_sub_agent(
             model_id: sub.server.model_id.clone(),
             error: Some("Agent is DISABLED".to_string()),
             fallback_used: false,
+            a2a_task_id: Some(a2a_task_id),
+            a2a_state: Some("TASK_STATE_CANCELED".to_string()),
+            protocol: protocol_label,
+            mcp_tools_used: Vec::new(),
         };
     }
-
-    // 동일 호스트 VRAM 충돌 방지를 위한 순차 실행 락 획득(해당 호스트가 충돌 대상일 때만).
-    let _host_guard = scheduler.acquire_if_contested(&sub.server.base_url).await;
-
-    let (system_prompt, _required_tools) = build_sub_agent_system_prompt(sub, cwd);
-    let user_payload = serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.objective.clone());
 
     let timeout_sec = if sub.server.timeout_sec > 0 {
         sub.server.timeout_sec
@@ -1307,23 +2093,281 @@ pub async fn invoke_sub_agent(
         cfg.routing_policy.sub_agent_timeout_sec
     }
     .clamp(5, 600);
-
     let max_attempts = sub.max_retries.saturating_add(1).clamp(1, 4);
-    let mut last_err = String::new();
 
+    // ── A2A Remote Transport 경로 ──
+    if sub.a2a.transport.eq_ignore_ascii_case("a2a_remote") {
+        let endpoint = sub.a2a.endpoint_url.trim();
+        let bearer = resolve_api_key(&sub.a2a.auth_ref, cwd)
+            .or_else(|| resolve_api_key(&sub.server.api_key_ref, cwd));
+
+        if cfg.a2a.verify_cards_before_dispatch && sub.a2a.verify_card_on_call {
+            let ver = crate::a2a::A2aClient::verify_endpoint(
+                &sub.id,
+                endpoint,
+                &sub.a2a.agent_card_url,
+                &sub.a2a.protocol_binding,
+                bearer.as_deref(),
+                timeout_sec.min(30),
+            )
+            .await;
+            if !ver.ok {
+                let err_msg = format!("A2A AgentCard verification failed: {}", ver.message);
+                if cfg.a2a.record_task_log {
+                    crate::a2a::append_a2a_task_log(&crate::a2a::A2aTaskLogEntry {
+                        task_id: a2a_task_id.clone(),
+                        context_id: a2a_context_id,
+                        from_agent: cfg.main_agent.id.clone(),
+                        to_agent: sub.id.clone(),
+                        to_name: sub.name.clone(),
+                        stage: payload.stage.clone(),
+                        transport: "a2a_remote".to_string(),
+                        state: "TASK_STATE_REJECTED".to_string(),
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        summary: err_msg.clone(),
+                        error: Some(err_msg.clone()),
+                        timestamp: crate::a2a::now_rfc3339(),
+                    });
+                }
+                return SubAgentResult {
+                    agent_id: sub.id.clone(),
+                    name: sub.name.clone(),
+                    stage: payload.stage.clone(),
+                    ok: false,
+                    output: String::new(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    model_id: format!("a2a:{endpoint}"),
+                    error: Some(err_msg),
+                    fallback_used: cfg.routing_policy.fallback_to_main_on_sub_error,
+                    a2a_task_id: Some(a2a_task_id),
+                    a2a_state: Some("TASK_STATE_REJECTED".to_string()),
+                    protocol: protocol_label,
+                    mcp_tools_used: Vec::new(),
+                };
+            }
+        }
+
+        let user_text = if payload.context_summary.trim().is_empty() {
+            payload.objective.clone()
+        } else {
+            format!(
+                "{}\n\n[Context Summary]\n{}",
+                payload.objective, payload.context_summary
+            )
+        };
+        let req = crate::a2a::SendMessageRequest {
+            tenant: None,
+            message: crate::a2a::Message {
+                message_id: uuid::Uuid::new_v4().to_string(),
+                context_id: Some(a2a_context_id.clone()),
+                task_id: Some(a2a_task_id.clone()),
+                role: crate::a2a::Role::User,
+                parts: vec![
+                    crate::a2a::Part::text(user_text),
+                    crate::a2a::Part::data(serde_json::to_value(payload).unwrap_or_else(|_| json!({}))),
+                ],
+                metadata: Some(json!({
+                    "stage": payload.stage,
+                    "role": sub.role,
+                    "fromAgent": cfg.main_agent.id,
+                    "toAgent": sub.id,
+                })),
+                extensions: Vec::new(),
+                reference_task_ids: Vec::new(),
+            },
+            configuration: Some(crate::a2a::SendMessageConfiguration {
+                accepted_output_modes: vec!["text/plain".to_string(), "application/json".to_string()],
+                history_length: None,
+                return_immediately: Some(false),
+            }),
+            metadata: None,
+        };
+
+        let mut last_err = String::new();
+        for attempt in 0..max_attempts {
+            match crate::a2a::A2aClient::send_message(
+                endpoint,
+                &sub.a2a.protocol_binding,
+                bearer.as_deref(),
+                &req,
+                timeout_sec,
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let remote_state = resp.task_state();
+                    let remote_tid = resp
+                        .task_id()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| a2a_task_id.clone());
+                    let output = resp.extract_output_text();
+                    let ok = !matches!(
+                        remote_state,
+                        crate::a2a::TaskState::Failed
+                            | crate::a2a::TaskState::Canceled
+                            | crate::a2a::TaskState::Rejected
+                    );
+                    let latency = started.elapsed().as_millis() as u64;
+                    if cfg.a2a.record_task_log {
+                        crate::a2a::append_a2a_task_log(&crate::a2a::A2aTaskLogEntry {
+                            task_id: remote_tid.clone(),
+                            context_id: a2a_context_id,
+                            from_agent: cfg.main_agent.id.clone(),
+                            to_agent: sub.id.clone(),
+                            to_name: sub.name.clone(),
+                            stage: payload.stage.clone(),
+                            transport: "a2a_remote".to_string(),
+                            state: remote_state.as_str().to_string(),
+                            ok,
+                            latency_ms: latency,
+                            summary: truncate_utf8(output.trim(), 160),
+                            error: if ok { None } else { Some(output.clone()) },
+                            timestamp: crate::a2a::now_rfc3339(),
+                        });
+                    }
+                    return SubAgentResult {
+                        agent_id: sub.id.clone(),
+                        name: sub.name.clone(),
+                        stage: payload.stage.clone(),
+                        ok,
+                        output: if ok { output } else { String::new() },
+                        latency_ms: latency,
+                        model_id: format!("a2a:{endpoint}"),
+                        error: if ok {
+                            None
+                        } else {
+                            Some(format!("Remote A2A task ended with {}", remote_state.as_str()))
+                        },
+                        fallback_used: !ok && cfg.routing_policy.fallback_to_main_on_sub_error,
+                        a2a_task_id: Some(remote_tid),
+                        a2a_state: Some(remote_state.as_str().to_string()),
+                        protocol: protocol_label,
+                        mcp_tools_used: Vec::new(),
+                    };
+                }
+                Err(e) => {
+                    last_err = e;
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+                    }
+                }
+            }
+        }
+        let latency = started.elapsed().as_millis() as u64;
+        if cfg.a2a.record_task_log {
+            crate::a2a::append_a2a_task_log(&crate::a2a::A2aTaskLogEntry {
+                task_id: a2a_task_id.clone(),
+                context_id: a2a_context_id,
+                from_agent: cfg.main_agent.id.clone(),
+                to_agent: sub.id.clone(),
+                to_name: sub.name.clone(),
+                stage: payload.stage.clone(),
+                transport: "a2a_remote".to_string(),
+                state: "TASK_STATE_FAILED".to_string(),
+                ok: false,
+                latency_ms: latency,
+                summary: truncate_utf8(&last_err, 160),
+                error: Some(last_err.clone()),
+                timestamp: crate::a2a::now_rfc3339(),
+            });
+        }
+        return SubAgentResult {
+            agent_id: sub.id.clone(),
+            name: sub.name.clone(),
+            stage: payload.stage.clone(),
+            ok: false,
+            output: String::new(),
+            latency_ms: latency,
+            model_id: format!("a2a:{endpoint}"),
+            error: Some(last_err),
+            fallback_used: cfg.routing_policy.fallback_to_main_on_sub_error,
+            a2a_task_id: Some(a2a_task_id),
+            a2a_state: Some("TASK_STATE_FAILED".to_string()),
+            protocol: protocol_label,
+            mcp_tools_used: Vec::new(),
+        };
+    }
+
+    // ── Local A2A Bus + 독립 LLM 서버 + 바인딩 MCP 도구 실행 경로 ──
+    let store = crate::a2a::A2aTaskStore::new();
+    let user_payload =
+        serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.objective.clone());
+    store.create_task(
+        Some(&a2a_task_id),
+        Some(&a2a_context_id),
+        crate::a2a::Message::user_text(&user_payload, Some(a2a_context_id.clone())),
+        Some(json!({
+            "fromAgent": cfg.main_agent.id,
+            "toAgent": sub.id,
+            "stage": payload.stage,
+            "role": sub.role,
+        })),
+    );
+    store.update_status(&a2a_task_id, crate::a2a::TaskState::Working, None);
+
+    // 동일 호스트 VRAM 충돌 방지를 위한 순차 실행 락 획득(해당 호스트가 충돌 대상일 때만).
+    let _host_guard = scheduler.acquire_if_contested(&sub.server.base_url).await;
+
+    let (system_prompt, _required_tools) = build_sub_agent_system_prompt(sub, cwd);
+    let has_enabled_mcp = sub
+        .mcp_bindings
+        .iter()
+        .any(|m| m.enabled && !m.server_name.trim().is_empty());
+
+    let mut last_err = String::new();
     for attempt in 0..max_attempts {
-        match call_agent_server_once(&sub.server, &system_prompt, &user_payload, timeout_sec, cwd).await {
-            Ok(text) => {
+        let call_res = if has_enabled_mcp
+            && !sub.server.base_url.trim().starts_with("stub://")
+            && sub.server.provider_type == "openai_compatible"
+        {
+            invoke_sub_agent_with_mcp_tools(sub, &system_prompt, &user_payload, timeout_sec, cwd).await
+        } else {
+            call_agent_server_once(&sub.server, &system_prompt, &user_payload, timeout_sec, cwd)
+                .await
+                .map(|t| (t, Vec::new()))
+        };
+
+        match call_res {
+            Ok((text, mcp_tools_used)) => {
+                store.add_artifact(&a2a_task_id, crate::a2a::Artifact::text("result", &text));
+                store.update_status(
+                    &a2a_task_id,
+                    crate::a2a::TaskState::Completed,
+                    Some("Completed"),
+                );
+                let latency = started.elapsed().as_millis() as u64;
+                if cfg.a2a.record_task_log {
+                    crate::a2a::append_a2a_task_log(&crate::a2a::A2aTaskLogEntry {
+                        task_id: a2a_task_id.clone(),
+                        context_id: a2a_context_id,
+                        from_agent: cfg.main_agent.id.clone(),
+                        to_agent: sub.id.clone(),
+                        to_name: sub.name.clone(),
+                        stage: payload.stage.clone(),
+                        transport: "a2a_local".to_string(),
+                        state: "TASK_STATE_COMPLETED".to_string(),
+                        ok: true,
+                        latency_ms: latency,
+                        summary: truncate_utf8(text.trim(), 160),
+                        error: None,
+                        timestamp: crate::a2a::now_rfc3339(),
+                    });
+                }
                 return SubAgentResult {
                     agent_id: sub.id.clone(),
                     name: sub.name.clone(),
                     stage: payload.stage.clone(),
                     ok: true,
                     output: text,
-                    latency_ms: started.elapsed().as_millis() as u64,
+                    latency_ms: latency,
                     model_id: sub.server.model_id.clone(),
                     error: None,
                     fallback_used: false,
+                    a2a_task_id: Some(a2a_task_id),
+                    a2a_state: Some("TASK_STATE_COMPLETED".to_string()),
+                    protocol: protocol_label,
+                    mcp_tools_used,
                 };
             }
             Err(e) => {
@@ -1335,17 +2379,238 @@ pub async fn invoke_sub_agent(
         }
     }
 
+    store.update_status(
+        &a2a_task_id,
+        crate::a2a::TaskState::Failed,
+        Some(&last_err),
+    );
+    let latency = started.elapsed().as_millis() as u64;
+    if cfg.a2a.record_task_log {
+        crate::a2a::append_a2a_task_log(&crate::a2a::A2aTaskLogEntry {
+            task_id: a2a_task_id.clone(),
+            context_id: a2a_context_id,
+            from_agent: cfg.main_agent.id.clone(),
+            to_agent: sub.id.clone(),
+            to_name: sub.name.clone(),
+            stage: payload.stage.clone(),
+            transport: "a2a_local".to_string(),
+            state: "TASK_STATE_FAILED".to_string(),
+            ok: false,
+            latency_ms: latency,
+            summary: truncate_utf8(&last_err, 160),
+            error: Some(last_err.clone()),
+            timestamp: crate::a2a::now_rfc3339(),
+        });
+    }
+
     SubAgentResult {
         agent_id: sub.id.clone(),
         name: sub.name.clone(),
         stage: payload.stage.clone(),
         ok: false,
         output: String::new(),
-        latency_ms: started.elapsed().as_millis() as u64,
+        latency_ms: latency,
         model_id: sub.server.model_id.clone(),
         error: Some(last_err),
         fallback_used: cfg.routing_policy.fallback_to_main_on_sub_error,
+        a2a_task_id: Some(a2a_task_id),
+        a2a_state: Some("TASK_STATE_FAILED".to_string()),
+        protocol: protocol_label,
+        mcp_tools_used: Vec::new(),
     }
+}
+
+/// 서브 에이전트에 바인딩된 MCP 서버/도구만 연결해 최대 4라운드 tool-calling 루프를 수행한다.
+async fn invoke_sub_agent_with_mcp_tools(
+    sub: &SubAgentConfig,
+    system_prompt: &str,
+    user_content: &str,
+    timeout_sec: u64,
+    cwd: &Path,
+) -> Result<(String, Vec<String>), String> {
+    let cwd_buf = cwd.to_path_buf();
+    let bindings = sub.mcp_bindings.clone();
+
+    // Sync MCP setup inside spawn_blocking so Tokio worker threads never block.
+    let setup = tokio::task::spawn_blocking(move || {
+        let settings_val = load_settings_json_for_mcp();
+        let mut mgr = crate::mcp::McpManager::from_settings_and_workspace(&settings_val, &cwd_buf);
+        let mut tool_defs: Vec<Value> = Vec::new();
+        let mut tool_map: HashMap<String, (String, String)> = HashMap::new();
+
+        for mb in bindings.iter().filter(|b| b.enabled && !b.server_name.trim().is_empty()) {
+            let matched_name = mgr
+                .lifecycles
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(mb.server_name.trim()))
+                .cloned();
+            let Some(srv_name) = matched_name else {
+                continue;
+            };
+            if mgr.connect(&srv_name, &cwd_buf).is_err() {
+                continue;
+            }
+            let allowed_set: HashSet<String> = mb
+                .allowed_tools
+                .iter()
+                .map(|t| t.trim().to_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if let Some(lc) = mgr.lifecycles.get(&srv_name) {
+                for t in &lc.tools {
+                    let real_name = t["name"].as_str().unwrap_or("").trim().to_string();
+                    if real_name.is_empty() {
+                        continue;
+                    }
+                    if !allowed_set.is_empty() && !allowed_set.contains(&real_name.to_lowercase()) {
+                        continue;
+                    }
+                    let fn_name = sanitize_mcp_fn_name(&srv_name, &real_name);
+                    if tool_map.contains_key(&fn_name) {
+                        continue;
+                    }
+                    let desc = t["description"]
+                        .as_str()
+                        .unwrap_or("MCP tool")
+                        .to_string();
+                    let purpose_tag = if mb.purpose.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("[Purpose: {}] ", mb.purpose.trim())
+                    };
+                    let params = t
+                        .get("inputSchema")
+                        .cloned()
+                        .filter(|v| v.is_object())
+                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                    tool_defs.push(json!({
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "description": format!("{purpose_tag}{desc}"),
+                            "parameters": params,
+                        }
+                    }));
+                    tool_map.insert(fn_name, (srv_name.clone(), real_name));
+                }
+            }
+        }
+        (mgr, tool_defs, tool_map)
+    })
+    .await
+    .map_err(|e| format!("MCP setup task error: {e}"))?;
+
+    let (mgr, tool_defs, tool_map) = setup;
+    if tool_defs.is_empty() {
+        drop(mgr);
+        let text = call_agent_server_once(&sub.server, system_prompt, user_content, timeout_sec, cwd)
+            .await?;
+        return Ok((text, Vec::new()));
+    }
+
+    let mgr_arc = Arc::new(std::sync::Mutex::new(mgr));
+    let base = sub.server.base_url.trim().trim_end_matches('/');
+    let url = format!("{base}/chat/completions");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_sec))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let api_key = resolve_api_key(&sub.server.api_key_ref, cwd);
+
+    let mut messages = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({ "role": "user", "content": user_content }),
+    ];
+    let mut used_tools: Vec<String> = Vec::new();
+    let mut final_text = String::new();
+
+    for _round in 0..4 {
+        let body = json!({
+            "model": sub.server.model_id,
+            "stream": false,
+            "temperature": sub.server.temperature,
+            "top_p": sub.server.top_p,
+            "max_tokens": sub.server.max_tokens,
+            "messages": messages,
+            "tools": tool_defs,
+        });
+        let mut req = client.post(&url).json(&body);
+        if let Some(ref key) = api_key {
+            req = req.header("Authorization", format!("Bearer {key}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| crate::i18n::tr(&format!("OpenAI-compatible 요청 실패: {e}"), &format!("OpenAI-compatible request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            cleanup_mcp_manager(&mgr_arc).await;
+            return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?;
+        let msg = val["choices"][0]["message"].clone();
+        final_text = msg["content"].as_str().unwrap_or("").to_string();
+        let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        if tool_calls.is_empty() {
+            break;
+        }
+        messages.push(msg);
+
+        for tc in tool_calls {
+            let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
+            let fn_name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+            let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
+            let args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+
+            let tool_out = if let Some((srv_name, real_name)) = tool_map.get(&fn_name).cloned() {
+                used_tools.push(format!("{srv_name}.{real_name}"));
+                let mgr_c = mgr_arc.clone();
+                let res_str = tokio::task::spawn_blocking(move || {
+                    let guard = mgr_c.lock().map_err(|_| "MCP mutex poisoned".to_string())?;
+                    let lc = guard
+                        .lifecycles
+                        .get(&srv_name)
+                        .ok_or_else(|| format!("MCP lifecycle missing for {srv_name}"))?;
+                    lc.call(&real_name, &args_val)
+                        .map(|v| serde_json::to_string(&v).unwrap_or_default())
+                        .map_err(|e| e.msg())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("MCP task join error: {e}")));
+                match res_str {
+                    Ok(s) => s,
+                    Err(err) => json!({ "error": err }).to_string(),
+                }
+            } else {
+                json!({ "error": format!("Tool '{fn_name}' is not allowed for this agent") }).to_string()
+            };
+
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "content": tool_out,
+            }));
+        }
+    }
+
+    cleanup_mcp_manager(&mgr_arc).await;
+    Ok((final_text, used_tools))
+}
+
+async fn cleanup_mcp_manager(mgr_arc: &Arc<std::sync::Mutex<crate::mcp::McpManager>>) {
+    let mgr_c = mgr_arc.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(mut guard) = mgr_c.lock() {
+            for lc in guard.lifecycles.values_mut() {
+                lc.close();
+            }
+        }
+    })
+    .await;
 }
 
 async fn call_agent_server_once(
@@ -1564,6 +2829,9 @@ where
             status: "running".to_string(),
             latency_ms: None,
             message: crate::i18n::tr(&format!("{} 단계 실행 중 ({})", stage.as_str(), sub.server.model_id), &format!("Running {} stage ({})", stage.as_str(), sub.server.model_id)),
+            a2a_task_id: None,
+            a2a_state: Some("TASK_STATE_WORKING".to_string()),
+            protocol: Some(format!("A2A/{}", crate::a2a::A2A_PROTOCOL_VERSION)),
         });
     }
 
@@ -1615,6 +2883,9 @@ where
                 status,
                 latency_ms: Some(r.latency_ms),
                 message: msg,
+                a2a_task_id: r.a2a_task_id.clone(),
+                a2a_state: r.a2a_state.clone(),
+                protocol: Some(r.protocol.clone()),
             });
             results.push(r);
         }
@@ -2119,5 +3390,264 @@ required_tools:
         assert_eq!(srv.max_tokens, 2048);
         assert_eq!(srv.context_window, 16384);
         assert_eq!(srv.timeout_sec, 30);
+    }
+
+    #[test]
+    fn legacy_agents_config_deserializes_with_a2a_and_mcp_defaults() {
+        let legacy = r#"{
+            "schema_version": "1.0",
+            "enabled": true,
+            "main_agent": {
+                "id": "main_orchestrator",
+                "name": "Main",
+                "system_prompt": "hi",
+                "server": { "provider_type": "openai_compatible", "base_url": "http://127.0.0.1:8000/v1", "model_id": "qwen" }
+            },
+            "sub_agents": [
+                {
+                    "id": "sub_a",
+                    "name": "Reviewer",
+                    "execution_mode": "AUTO",
+                    "execution_stage": "ON_DEMAND",
+                    "description": "Checks bugs",
+                    "server": { "provider_type": "openai_compatible", "base_url": "http://127.0.0.1:8000/v1", "model_id": "qwen" }
+                }
+            ]
+        }"#;
+        let cfg: AgentsConfig = serde_json::from_str(legacy).unwrap();
+        assert!(cfg.a2a.enabled);
+        assert_eq!(cfg.a2a.local_server_port, 18790);
+        assert_eq!(cfg.sub_agents[0].a2a.transport, "a2a_local");
+        assert_eq!(cfg.sub_agents[0].a2a.protocol_binding, "JSONRPC");
+        assert!(cfg.sub_agents[0].mcp_bindings.is_empty());
+        assert!(validate_agents_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn mcp_binding_and_role_appear_in_agent_card_and_prompt() {
+        let ws = temp_ws("mcpcard");
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.sub_agents.push(SubAgentConfig {
+            id: "sub_db".into(),
+            name: "DB Auditor".into(),
+            role: "PostgreSQL 스키마 및 쿼리 점검".into(),
+            description: "Inspects SQL queries".into(),
+            mcp_bindings: vec![McpBinding {
+                server_name: "postgres-mcp".into(),
+                purpose: "테이블 스키마 및 EXPLAIN PLAN 조회".into(),
+                allowed_tools: vec!["query".into(), "describe_table".into()],
+                enabled: true,
+            }],
+            a2a: AgentA2aConfig {
+                transport: "a2a_remote".into(),
+                endpoint_url: "a2a-stub://db_auditor".into(),
+                protocol_binding: "JSONRPC".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(validate_agents_config(&cfg).is_ok());
+        let (sys_p, _) = build_sub_agent_system_prompt(&cfg.sub_agents[0], &ws);
+        assert!(sys_p.contains("PostgreSQL 스키마"));
+        assert!(sys_p.contains("postgres-mcp"));
+        assert!(sys_p.contains("EXPLAIN PLAN"));
+        assert!(sys_p.contains("query, describe_table"));
+
+        let card = build_agent_card_for_sub(&cfg.sub_agents[0], &cfg);
+        assert_eq!(card.name, "DB Auditor");
+        assert!(card
+            .skills
+            .iter()
+            .any(|s| s.id == "sub_db:mcp:postgres-mcp" && s.description.contains("EXPLAIN PLAN")));
+
+        let tool_def = build_auto_routing_tool_def(&cfg, &ws).unwrap();
+        let desc = tool_def["function"]["description"].as_str().unwrap();
+        assert!(desc.contains("postgres-mcp"));
+        assert!(desc.contains("A2A-Remote(a2a-stub://db_auditor)"));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn invoke_sub_agent_supports_remote_a2a_stub_and_real_loopback_server() {
+        let ws = temp_ws("a2aremote");
+        let store = crate::a2a::A2aTaskStore::new();
+        let store_h = store.clone();
+        let def_card = std::sync::Arc::new(std::sync::Mutex::new(crate::a2a::AgentCard {
+            name: "Remote Security Peer".into(),
+            description: "Verifies patches over A2A".into(),
+            supported_interfaces: vec![crate::a2a::AgentInterface {
+                url: "http://127.0.0.1".into(),
+                protocol_binding: "JSONRPC".into(),
+                tenant: None,
+                protocol_version: crate::a2a::A2A_PROTOCOL_VERSION.into(),
+            }],
+            version: "1.0.8".into(),
+            skills: vec![crate::a2a::AgentSkill {
+                id: "patch_audit".into(),
+                name: "Patch Audit".into(),
+                description: "Checks diffs".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let cards = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let handler: crate::a2a::A2aMessageHandler = std::sync::Arc::new(move |_aid, req| {
+            let st = store_h.clone();
+            Box::pin(async move {
+                let txt = req.message.extract_text();
+                let ctx_id = req.message.context_id.clone();
+                let t = st.create_task(None, ctx_id.as_deref(), req.message, None);
+                st.add_artifact(
+                    &t.id,
+                    crate::a2a::Artifact::text("audit", format!("A2A_OK:{txt}")),
+                );
+                let done = st
+                    .update_status(&t.id, crate::a2a::TaskState::Completed, Some("done"))
+                    .unwrap();
+                Ok(crate::a2a::SendMessageResponse::from_task(done))
+            })
+        });
+        let (addr, srv_handle) =
+            crate::a2a::A2aHttpServer::bind("127.0.0.1:0", cards, def_card, store, handler)
+                .await
+                .unwrap();
+
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.a2a.verify_cards_before_dispatch = true;
+        cfg.a2a.record_task_log = false;
+        cfg.sub_agents = vec![
+            SubAgentConfig {
+                id: "sub_loop".into(),
+                name: "Loopback Peer".into(),
+                role: "보안 패치 검증".into(),
+                execution_mode: ExecutionMode::Auto,
+                max_retries: 0,
+                a2a: AgentA2aConfig {
+                    enabled: true,
+                    transport: "a2a_remote".into(),
+                    endpoint_url: format!("http://{addr}"),
+                    protocol_binding: "JSONRPC".into(),
+                    verify_card_on_call: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            SubAgentConfig {
+                id: "sub_stub_fail".into(),
+                name: "Failing Peer".into(),
+                execution_mode: ExecutionMode::Auto,
+                max_retries: 0,
+                a2a: AgentA2aConfig {
+                    enabled: true,
+                    transport: "a2a_remote".into(),
+                    endpoint_url: "a2a-stub://fail_503".into(),
+                    protocol_binding: "JSONRPC".into(),
+                    verify_card_on_call: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+
+        let sched = HostExecutionScheduler::from_config(&cfg);
+        let ver = verify_agent_a2a("sub_loop", &cfg, &ws).await;
+        assert!(ver.ok, "verify failed: {}", ver.message);
+        assert_eq!(ver.skills_count, 1);
+
+        let payload = TaskPayload {
+            task_id: "t_loop_1".into(),
+            stage: "AUTO".into(),
+            objective: "verify diff".into(),
+            context_summary: "".into(),
+            expected_output_format: "markdown".into(),
+            parent_draft: None,
+        };
+        let res = invoke_sub_agent(&cfg.sub_agents[0], &payload, &cfg, &ws, &sched).await;
+        assert!(res.ok, "remote invoke failed: {:?}", res.error);
+        assert_eq!(res.a2a_state.as_deref(), Some("TASK_STATE_COMPLETED"));
+        assert!(res.output.contains("A2A_OK:verify diff"));
+
+        let res_fail = invoke_sub_agent(&cfg.sub_agents[1], &payload, &cfg, &ws, &sched).await;
+        assert!(!res_fail.ok);
+        assert!(res_fail.fallback_used);
+        assert_eq!(res_fail.a2a_state.as_deref(), Some("TASK_STATE_FAILED"));
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn parse_yaml_block_scalar_descriptions() {
+        let raw_folded = "---\nname: folded-skill\ndescription: >\n  첫째 줄 설명이며\n  둘째 줄까지 이어집니다.\n---\n\n본문입니다.";
+        let meta = parse_agent_skill_md(raw_folded, "folded-skill/SKILL.md").unwrap();
+        assert_eq!(meta.description, "첫째 줄 설명이며 둘째 줄까지 이어집니다.");
+
+        let raw_literal = "---\nname: lit-skill\ndescription: |-\n  Line one.\n  Line two.\n---\n\nBody.";
+        let meta_lit = parse_agent_skill_md(raw_literal, "lit-skill/SKILL.md").unwrap();
+        assert_eq!(meta_lit.description, "Line one.\nLine two.");
+    }
+
+    #[test]
+    fn corrupt_agents_config_returns_warning_and_creates_bak_on_save() {
+        let ws = temp_ws("corrupt-cfg");
+        let cfg_path = workspace_agents_config_path(&ws);
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        let broken = "{ not valid json !!!";
+        std::fs::write(&cfg_path, broken).unwrap();
+
+        let (loaded, warn) = load_agents_config_with_warning(&ws, None);
+        assert!(warn.is_some(), "expected warning for corrupt agents_config.json");
+        assert_eq!(loaded.schema_version, SCHEMA_VERSION);
+
+        save_agents_config(&ws, &loaded).unwrap();
+        let bak_path = cfg_path.with_extension("json.bak");
+        assert!(bak_path.is_file(), "expected .bak backup of corrupt config");
+        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), broken);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn main_agent_system_appendix_includes_role_skills_and_mcp_bindings() {
+        let ws = temp_ws("main-appendix");
+        let skill_dir = ws.join(".connect-code").join("skills").join("sec-audit");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: sec-audit\ndescription: Audit checks\n---\n\nAlways inspect auth boundaries.",
+        )
+        .unwrap();
+
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.main_agent.role = "아키텍처 총괄 및 보안 감독".into();
+        cfg.main_agent.description = "Reviews PRs and coordinates tools".into();
+        cfg.main_agent.system_prompt = "Think step by step before answering.".into();
+        cfg.main_agent.skills = vec![SkillBinding {
+            skill_id: "sec_audit".into(),
+            source_path: "./.connect-code/skills/sec-audit/SKILL.md".into(),
+            enabled: true,
+            priority: 1,
+        }];
+        cfg.main_agent.mcp_bindings = vec![McpBinding {
+            server_name: "db-mcp".into(),
+            purpose: "스키마 검증".into(),
+            allowed_tools: vec!["query".into()],
+            enabled: true,
+        }];
+
+        assert!(cfg.has_main_agent_customizations());
+        let appendix = build_main_agent_system_appendix(&cfg, &ws);
+        assert!(appendix.contains("아키텍처 총괄 및 보안 감독"));
+        assert!(appendix.contains("Think step by step before answering."));
+        assert!(appendix.contains("Always inspect auth boundaries."));
+        assert!(appendix.contains("db-mcp"));
+        assert!(appendix.contains("스키마 검증"));
+        assert!(appendix.contains("query"));
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "connect-desktop"
-version = "1.0.7"
+version = "1.0.9"
 dependencies = [
  "anyhow",
  "connect-engine",
@@ -267,14 +267,14 @@ dependencies = [
 
 [[package]]
 name = "connect-difftool"
-version = "1.0.7"
+version = "1.0.9"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "connect-engine"
-version = "1.0.7"
+version = "1.0.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "connect-harness"
-version = "1.0.7"
+version = "1.0.9"
 dependencies = [
  "anyhow",
  "connect-engine",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "connect-installer"
-version = "1.0.7"
+version = "1.0.9"
 dependencies = [
  "connect-engine",
  "serde_json",
@@ -318,14 +318,14 @@ dependencies = [
 
 [[package]]
 name = "connect-rust-wrapper"
-version = "1.0.7"
+version = "1.0.9"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "connect-vsixpack"
-version = "1.0.7"
+version = "1.0.9"
 dependencies = [
  "serde_json",
  "zip",

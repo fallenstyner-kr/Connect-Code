@@ -715,18 +715,23 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
 
     match action.as_str() {
         "get" => {
-            let cfg = agent_manager::load_agents_config(&cwd, settings.as_ref());
+            let (cfg, load_warning) = agent_manager::load_agents_config_with_warning(&cwd, settings.as_ref());
             let skills = agent_manager::discover_available_skills(&cwd, settings.as_ref());
             let conflicts = agent_manager::detect_vram_conflicts(&cfg);
             let path = agent_manager::workspace_agents_config_path(&cwd);
+            let agent_cards = agent_manager::build_all_agent_cards(&cfg);
+            let recent_a2a = connect_engine::a2a::read_recent_a2a_tasks(25);
             println!(
                 "{}",
                 serde_json::json!({
                     "ok": true,
                     "config": cfg,
+                    "loadWarning": load_warning,
                     "availableSkills": skills,
                     "vramConflicts": conflicts,
                     "configPath": path.to_string_lossy(),
+                    "agentCards": agent_cards,
+                    "recentA2aTasks": recent_a2a,
                 })
             );
             Ok(())
@@ -749,12 +754,14 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             let saved_path = agent_manager::save_agents_config(&cwd, &cfg)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let conflicts = agent_manager::detect_vram_conflicts(&cfg);
+            let agent_cards = agent_manager::build_all_agent_cards(&cfg);
             println!(
                 "{}",
                 serde_json::json!({
                     "ok": true,
                     "config": cfg,
                     "vramConflicts": conflicts,
+                    "agentCards": agent_cards,
                     "configPath": saved_path.to_string_lossy(),
                 })
             );
@@ -856,8 +863,87 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             );
             Ok(())
         }
+        "a2a-cards" => {
+            let cfg = agent_manager::load_agents_config(&cwd, settings.as_ref());
+            let cards = agent_manager::build_all_agent_cards(&cfg);
+            println!(
+                "{}",
+                serde_json::json!({ "ok": true, "agentCards": cards })
+            );
+            Ok(())
+        }
+        "a2a-discover" => {
+            let raw = read_payload()?;
+            let v: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| anyhow::anyhow!("a2a-discover JSON 파싱 실패: {e}"))?;
+            let card_ov = v["agentCardUrl"].as_str().unwrap_or("").trim();
+            let endpoint = if card_ov.is_empty() {
+                v["endpointUrl"].as_str().unwrap_or("")
+            } else {
+                card_ov
+            };
+            let auth_ref = v["authRef"].as_str().unwrap_or("");
+            let bearer = agent_manager::resolve_api_key(auth_ref, &cwd);
+            let timeout = v["timeoutSec"].as_u64().unwrap_or(15);
+            let res = connect_engine::a2a::A2aClient::discover_agent_card(
+                endpoint,
+                bearer.as_deref(),
+                timeout,
+            )
+            .await;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": res.ok,
+                    "result": res,
+                    "card": res.card,
+                    "latencyMs": res.latency_ms,
+                    "message": res.message,
+                })
+            );
+            Ok(())
+        }
+        "a2a-verify" => {
+            let raw = read_payload()?;
+            let v: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| anyhow::anyhow!("a2a-verify JSON 파싱 실패: {e}"))?;
+            let agent_id = v["agentId"].as_str().unwrap_or("main_orchestrator");
+            let cfg: agent_manager::AgentsConfig = if v.get("config").map(|c| c.is_object()).unwrap_or(false) {
+                serde_json::from_value(v["config"].clone())
+                    .unwrap_or_else(|_| agent_manager::load_agents_config(&cwd, settings.as_ref()))
+            } else {
+                agent_manager::load_agents_config(&cwd, settings.as_ref())
+            };
+            let res = agent_manager::verify_agent_a2a(agent_id, &cfg, &cwd).await;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": res.ok,
+                    "agentId": agent_id,
+                    "result": res,
+                    "card": res.card,
+                    "latencyMs": res.latency_ms,
+                    "message": res.message,
+                })
+            );
+            Ok(())
+        }
+        "a2a-tasks" => {
+            let limit = args
+                .agent_manager_payload
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v["limit"].as_u64())
+                .unwrap_or(30) as usize;
+            let tasks = connect_engine::a2a::read_recent_a2a_tasks(limit);
+            println!(
+                "{}",
+                serde_json::json!({ "ok": true, "tasks": tasks })
+            );
+            Ok(())
+        }
         other => anyhow::bail!(
-            "Unknown ui-agent-manager action: {other} (expected get|save|save-secret|test|models|import-skill|validate|export)"
+            "Unknown ui-agent-manager action: {other} (expected get|save|save-secret|test|models|import-skill|validate|export|a2a-cards|a2a-discover|a2a-verify|a2a-tasks)"
         ),
     }
 }

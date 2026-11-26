@@ -517,34 +517,41 @@ impl DefaultIntegrationFetcher {
         body: Option<&str>,
         bearer: Option<&str>,
     ) -> Result<(u16, String), String> {
-        let client = reqwest::blocking::Client::builder()
-            // 원본 safeFetch 기본 30,000ms, redirect: "manual" (리다이렉트 추격 안 함).
-            .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut req = client
-            .request(
-                reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?,
-                url,
-            )
-            .header("accept", "application/json");
-        if let Some(b) = bearer {
-            req = req.header("authorization", b);
-        }
-        if let Some(b) = body {
-            req = req.header("content-type", "application/json").body(b.to_string());
-        }
-        let resp = req.send().map_err(|e| {
-            if e.is_timeout() {
-                "fetch failed: timed out".to_string()
-            } else {
-                format!("fetch failed: {e}")
-            }
-        })?;
-        let status = resp.status().as_u16();
-        let text = resp.text().map_err(|e| e.to_string())?;
-        Ok((status, text))
+        // Tokio 런타임 스레드에서 호출되어도 reqwest::blocking::Client 생성/해제 패닉이 나지 않게 격리 OS 스레드 사용.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let client = reqwest::blocking::Client::builder()
+                    // 원본 safeFetch 기본 30,000ms, redirect: "manual" (리다이렉트 추격 안 함).
+                    .timeout(std::time::Duration::from_secs(30))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let mut req = client
+                    .request(
+                        reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?,
+                        url,
+                    )
+                    .header("accept", "application/json");
+                if let Some(b) = bearer {
+                    req = req.header("authorization", b);
+                }
+                if let Some(b) = body {
+                    req = req.header("content-type", "application/json").body(b.to_string());
+                }
+                let resp = req.send().map_err(|e| {
+                    if e.is_timeout() {
+                        "fetch failed: timed out".to_string()
+                    } else {
+                        format!("fetch failed: {e}")
+                    }
+                })?;
+                let status = resp.status().as_u16();
+                let text = resp.text().map_err(|e| e.to_string())?;
+                Ok((status, text))
+            })
+            .join()
+            .unwrap_or_else(|_| Err("integration fetch worker thread panicked".to_string()))
+        })
     }
 }
 
@@ -658,5 +665,15 @@ mod tests {
         assert_eq!(parse_access_token(r#"{"token":"t"}"#), "t");
         assert_eq!(parse_access_token(r#"{"other":"x"}"#), r#"{"other":"x"}"#); // 필드 없음 → 원문
         assert_eq!(parse_access_token("raw-token"), "raw-token"); // 파싱 실패 → 원문
+    }
+
+    #[tokio::test]
+    async fn default_fetcher_does_not_panic_inside_tokio_runtime() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let fetcher = DefaultIntegrationFetcher::new(true);
+        let res = fetcher.get(&format!("http://127.0.0.1:{port}/test"), None);
+        assert!(res.is_err());
     }
 }

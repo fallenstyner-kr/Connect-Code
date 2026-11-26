@@ -567,25 +567,30 @@ pub fn default_oauth_fetcher(
     params: &[(String, String)],
     timeout: std::time::Duration,
 ) -> Result<(u16, String), String> {
-    // blocking — 이 함수는 동기 경로에서 부른다 (async 런타임 안에서 부르면 안 됨).
-    let client = reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
-        .post(url)
-        .form(params)
-        .send()
-        .map_err(|e| {
-            if e.is_timeout() {
-                "timed out".to_string()
-            } else {
-                e.to_string()
-            }
-        })?;
-    let status = resp.status().as_u16();
-    let text = resp.text().map_err(|e| e.to_string())?;
-    Ok((status, text))
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .build()
+                .map_err(|e| e.to_string())?;
+            let resp = client
+                .post(url)
+                .form(params)
+                .send()
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        "timed out".to_string()
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+            let status = resp.status().as_u16();
+            let text = resp.text().map_err(|e| e.to_string())?;
+            Ok((status, text))
+        })
+        .join()
+        .unwrap_or_else(|_| Err("oauth worker thread panicked".to_string()))
+    })
 }
 
 /// 플랫폼 브라우저 열기 — Windows start / macOS open / linux xdg-open.
@@ -1240,23 +1245,29 @@ pub fn default_otlp_post(
     body: &str,
     timeout: std::time::Duration,
 ) -> Result<u16, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
-        .post(url)
-        .header("content-type", "application/json")
-        .body(body.to_string())
-        .send()
-        .map_err(|e| {
-            if e.is_timeout() {
-                "timed out".to_string()
-            } else {
-                e.to_string()
-            }
-        })?;
-    Ok(resp.status().as_u16())
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .build()
+                .map_err(|e| e.to_string())?;
+            let resp = client
+                .post(url)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        "timed out".to_string()
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+            Ok(resp.status().as_u16())
+        })
+        .join()
+        .unwrap_or_else(|_| Err("otlp worker thread panicked".to_string()))
+    })
 }
 
 /// 바이트 배열을 16진수 문자열로 인코딩.
@@ -1781,5 +1792,18 @@ mod tests {
         let mut w = OtelWrapper::new(&no_ep);
         w.record_span("connect.runtime.run", &json!({ "run_id": "r1" }));
         assert!(w.recorded_spans().is_empty());
+    }
+
+    #[tokio::test]
+    async fn default_otlp_post_does_not_panic_inside_tokio_runtime() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let res = default_otlp_post(
+            &format!("http://127.0.0.1:{port}/v1/traces"),
+            "{}",
+            std::time::Duration::from_millis(200),
+        );
+        assert!(res.is_err());
     }
 }

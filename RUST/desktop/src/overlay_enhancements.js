@@ -2146,7 +2146,12 @@
 
   // ── B-5: 커맨드 팔레트 (Ctrl+K) & 빠른 파일 열기 (Ctrl+P) ────────────────────
   var cmdBackdrop = null;
+  var cmdKeyHandler = null;
   function closeCommandPalette() {
+    if (cmdKeyHandler) {
+      document.removeEventListener("keydown", cmdKeyHandler, true);
+      cmdKeyHandler = null;
+    }
     if (cmdBackdrop) { cmdBackdrop.remove(); cmdBackdrop = null; }
   }
 
@@ -2180,9 +2185,18 @@
     document.body.appendChild(bd);
     cmdBackdrop = bd;
     bd.addEventListener("mousedown", function (ev) { if (ev.target === bd) closeCommandPalette(); });
+    cmdKeyHandler = function (ev) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeCommandPalette();
+      }
+    };
+    document.addEventListener("keydown", cmdKeyHandler, true);
 
     var baseActions = [
       { title: ko ? "⚙ 설정 열기" : "⚙ Open Settings", kbd: "", run: function () { post({ type: "openSettings" }); } },
+      { title: ko ? "🤖 에이전트 · MCP · A2A 관리" : "🤖 Agent · MCP · A2A Manager", kbd: "", run: function () { if (window.__connectAgentManagerUi && window.__connectAgentManagerUi.open) window.__connectAgentManagerUi.open(); } },
       { title: ko ? "🖥 서버 프로필 관리" : "🖥 Server Profiles", kbd: "", run: function () { post({ type: "pickProfile" }); } },
       { title: ko ? "🔗 MCP 서버 대시보드" : "🔗 MCP Server Dashboard", kbd: "", run: function () { post({ type: "desktop:getMcpView" }); } },
       { title: ko ? "🧠 Second Brain 노트 브라우저" : "🧠 Second Brain Notes", kbd: "", run: function () { post({ type: "selectSecondBrainFolder" }); } },
@@ -2678,16 +2692,24 @@
         } catch (_amErr) {}
         var inner = (peek.event && typeof peek.event === "object") ? peek.event : peek;
         var displayName = (typeof inner.name === "string" && inner.name.trim()) ? inner.name.trim() : inner.agentId;
+        var rawSt = String(inner.status || "").toLowerCase();
+        var mappedSt = rawSt === "running"
+          ? (ko ? "실행 중" : "Running")
+          : (rawSt === "done" || rawSt === "ok"
+            ? (ko ? "완료" : "Done")
+            : (rawSt === "error"
+              ? (ko ? "오류" : "Error")
+              : (inner.status || "")));
         var displayDetail = (typeof inner.detail === "string" && inner.detail.trim())
           ? inner.detail
-          : ((typeof inner.message === "string" && inner.message.trim()) ? inner.message : inner.status);
+          : ((typeof inner.message === "string" && inner.message.trim()) ? inner.message : mappedSt);
         var mappedInner = Object.assign({}, inner, {
           agentId: displayName,
           detail: displayDetail
         });
         var fwd = (peek.event && typeof peek.event === "object")
-          ? Object.assign({}, peek, { event: mappedInner })
-          : Object.assign({}, mappedInner, { event: mappedInner });
+          ? Object.assign({}, peek, { event: mappedInner, __amHandled: true })
+          : Object.assign({}, mappedInner, { event: mappedInner, __amHandled: true });
         var cloned = Array.prototype.slice.call(arguments);
         cloned[0] = (typeof raw === "string") ? JSON.stringify(fwd) : fwd;
         forwardArgs = cloned;
@@ -2714,12 +2736,77 @@
           state.connection.modelsCount = mcount;
           if (mcount > 0) state.connection.ok = true;
           syncEmptyModelPlaceholder();
+        } else if (obj && obj.type === "permissionRequest" && obj.request && obj.request.requestId) {
+          ensurePermissionAllowForRunButton(obj.request);
+        } else if (obj && obj.type === "permissionResolved" && obj.requestId) {
+          var escRid = String(obj.requestId).replace(/"/g, '\\"');
+          var resolvedCard = document.querySelector('.permission-output[data-request-id="' + escRid + '"], .permission-output[data-cc-rid="' + escRid + '"]');
+          if (resolvedCard) {
+            Array.prototype.forEach.call(resolvedCard.querySelectorAll("button"), function (b) { b.disabled = true; });
+          }
         }
       } catch (_e) {}
       return res;
     };
     wrapped.__connectEnhWrapped = true;
     window.__onMessage = wrapped;
+  }
+
+  // critical/외부 경로 승인 카드에서도 "이번 실행만 허용" (force-all) 버튼을 보장한다.
+  // 참고: 공용 webview/main.js 는 `.permission-output` 에 `data-request-id` 를 붙이지 않으므로
+  // `data-cc-rid` 로 최근 미표식 카드를 식별하고 DOM 비동기 렌더를 고려해 재시도한다.
+  function ensurePermissionAllowForRunButton(request) {
+    var rid = String((request && request.requestId) || "");
+    if (!rid) return;
+    var escRid = rid.replace(/"/g, '\\"');
+    var attempts = 0;
+
+    function attach() {
+      var card = document.querySelector(
+        '.permission-output[data-request-id="' + escRid + '"], .permission-output[data-cc-rid="' + escRid + '"]'
+      );
+      if (!card) {
+        var unstamped = document.querySelectorAll(".permission-output:not([data-cc-rid]):not([data-request-id])");
+        if (unstamped.length > 0) {
+          card = unstamped[unstamped.length - 1];
+        }
+      }
+      if (!card) {
+        attempts += 1;
+        if (attempts < 4) {
+          setTimeout(attach, attempts === 1 ? 0 : 40);
+        }
+        return;
+      }
+      card.setAttribute("data-cc-rid", rid);
+      if (card.querySelector(".allow-run")) return;
+      var actions = card.querySelector(".permission-actions");
+      if (!actions) return;
+      var labelText = String(request.allowForRunLabel || (ko ? "이번 실행만 허용" : "Allow for this run"));
+      var allowRunBtn = el("button", { type: "button", class: "permission-button allow-run" }, labelText);
+      var allowOnceBtn = actions.querySelector(".allow-once");
+      if (allowOnceBtn && allowOnceBtn.nextSibling) {
+        actions.insertBefore(allowRunBtn, allowOnceBtn.nextSibling);
+      } else {
+        actions.appendChild(allowRunBtn);
+      }
+      allowRunBtn.addEventListener("click", function () {
+        Array.prototype.forEach.call(card.querySelectorAll("button"), function (b) { b.disabled = true; });
+        var stEl = card.querySelector(".permission-status");
+        if (stEl) {
+          stEl.textContent = "Output: " + (ko ? "선택 내용을 보냈습니다. 멈춘 작업이 이어지길 기다리는 중입니다." : "Selection sent. Waiting for the paused task to resume.");
+        }
+        var noteEl = card.querySelector(".permission-note");
+        post({
+          type: "permissionDecision",
+          requestId: rid,
+          decision: "allowForRun",
+          note: noteEl ? noteEl.value : ""
+        });
+      });
+    }
+
+    attach();
   }
 
   // ── 대기 중인 명령어 인라인 제어 & 대기열 바 (취소 · 바로 실행) ────────────────

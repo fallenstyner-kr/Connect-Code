@@ -12,6 +12,27 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-11-27 (v1.0.9) 버전 범프 업 & 재빌드**: `RUST/Cargo.toml` `[workspace.package]` `1.0.8` → `1.0.9`, VS Code `package.json`(`version` · `coworkVersion`) · `version.ts` · `cowork/version.ts`, VS 2022 `ConnectCodePackage.cs` · `AssemblyInfo.cs` · `source.extension.vsixmanifest` 동기화 및 Release 재빌드(`dist\ConnectCode-Desktop-Setup-1.0.9.exe`).
+- **2026-11-27 (v1.0.8) 자율 블랙박스 QA 12종 결함(BUG-001~012) + P3 UX 수정 및 라이브 회귀 검증**:
+  - **BUG-001 (P0 · `overlay_enhancements.js`)**: 공용 `webview/main.js` 미수정 상태에서 `data-request-id` 부재로 무력화되던 `ensurePermissionAllowForRunButton` / `permissionResolved` 를 `data-cc-rid` 추적 + 비동기 재시도(`setTimeout`)로 교체 — 작업공간 밖 경로 쓰기 등 critical 승인 카드에서도 `.allow-run`('이번 실행 동안 허용') 1회 클릭으로 후속 호출 자동 허용 검증.
+  - **BUG-002 · BUG-003 (P1 · `overlay.js`)**: 설정 `'에이전트 · A2A'` 패널 `renderAgentsSettingsPanel()` 선두 `content.innerHTML = ""` 추가로 버튼 클릭 시 DOM 중복 누적 차단, `warnBox`/카드 `flex: 0 0 auto` 적용, `'전체 설정 저장'` 시 `pendingSettingsMessage` 직렬화로 에이전트 검증 실패 시 모달 열린 상태 유지 및 해당 탭 오류 표시.
+  - **BUG-004 (P1 · `desktop/src/main.rs` · `overlay*.js`)**: `LocalA2aInner` + `sync_local_a2a_server` 배선으로 `a2a.local_server_enabled` 활성화 시 실제 `127.0.0.1:<port>` 루프백 A2A HTTP 서버(`/.well-known/agent-card.json` · JSON-RPC · HTTP+JSON → `invoke_sub_agent`) 기동/재구성/종료 및 UI 실시간 상태 배지 표시 (`cargo test` + 라이브 `GET /.well-known/agent-card.json` 200 OK).
+  - **BUG-005 (P1 · `engine/src/agent_manager.rs` · `agent.rs`)**: `has_main_agent_customizations` + `build_main_agent_system_appendix` 추가 및 `agent.rs` 시스템 프롬프트 주입 배선으로 메인 에이전트의 `role` · `description` · `skills` 본문 · `mcp_bindings` 가 실제 LLM 요청에 전달되도록 수정.
+  - **BUG-006 · BUG-007 · P3 (`overlay_enhancements.js` · `overlay_agent_manager.js`)**: `a2aDiscover`/`a2aVerify` 타임스탬프 비교로 `Card 탐색` 결과가 `A2A 확인`에 가려지지 않게 수정; `agentStatus` 재전달 시 `__amHandled: true` 태그로 `#ccAmLiveChip` 이름 중복 제거 및 다크 테마 고대비 색 보정; `.cc-am-tab` `white-space: nowrap` · 한글 상태 라벨 · 툴바 `🤖` 툴팁 보완.
+  - **BUG-008 · BUG-012 (P2 · `desktop/src/main.rs`)**: `sync_engine_ui_language` 로 데스크톱 프로세스 내 `connect_engine::i18n` 언어 동기화(오류/기본값 한국어 일관화), `shutdown_on_exit_fast` 로 스트리밍 중 `CloseRequested`(`WM_CLOSE`) 비블로킹 즉시 종료(실측 1,195ms · exit 0).
+  - **BUG-009 · BUG-010 (`engine/src/agent_manager.rs` · `main.rs` · `desktop/src/main.rs` · `overlay*.js`)**: `parse_yaml_scalar_value` 로 YAML 멀티라인 블록 스칼라(`>`/`|`) 파싱 보완; `load_agents_config_with_warning` + 손상 파일 `.bak` 백업 + UI 경고 배너(`loadWarning`) 추가.
+  - **BUG-011 (`overlay_enhancements.js`)**: 커맨드 팔레트(`Ctrl+K`) `document` 레벨 `Escape` 닫기(포커스 이탈 포함) 및 `🤖 에이전트 · MCP · A2A 관리` 항목 추가.
+  - **검증**: `node --check` 3종 JS PASS · `cargo test -p connect-engine` 752 lib + 1 bin PASS · `cargo test -p connect-desktop` 55 PASS(로컬 A2A 서버 바인딩 시험 포함) · `cargo test --workspace --no-run` PASS · `.\build.ps1 -Target desktop` PASS · `dist\connect-harness.exe` 46/46 ALL PASS(453ms) · 라이브 WebView2 CDP + 로컬 SSE LLM/A2A/stdio MCP 회귀 전 항목(BUG-001~012 + P3) 및 스크린샷 3종 육안 검증 통과 · `temp\` 잔여물 0건.
+- **2026-11-26 (v1.0.8) 버전 범프 업 & 재빌드**: RUST/Cargo.toml [workspace.package] 1.0.7 → 1.0.8, VS Code package.json (ersion · coworkVersion), VS 2022 ConnectCodePackage.cs · AssemblyInfo.cs · source.extension.vsixmanifest 동기화 및 Release 재빌드(dist\ConnectCode-Desktop-Setup-1.0.8.exe).
+- **2026-11-26 (v1.0.7) '이번 실행만 허용'(llowForRun) force-all 적용** (engine/src/agent.rs · desktop/src/overlay_enhancements.js):
+  - **엔진 (gent.rs)**: pply_permission_response 에서 critical/guarded 여부와 무관하게 ememberForRun: true 면 llow_for_run = true 로 설정(	rust.json 미저장 유지). check_permission 은 PolicyDecision::Ask(따라서 ReadOnly 차단 및 interactive 질문은 유지) 통과 직후, outside 경고 · critical · guarded 분기 전에 if *allow_for_run { return Ok(PermissionDecision::Allowed); } 를 적용해 작업공간 밖 경로·민감 파일·critical 명령·삭제까지 재확인 없이 통과(force-all)하도록 수정.
+  - **데스크톱 UI (overlay_enhancements.js)**: 공용 RUST/webview/main.js 수정 없이 wrapOnMessageOnce 에 ensurePermissionAllowForRunButton 을 추가해 critical: true(작업공간 밖 경로 등) 승인 카드에도 .allow-run('이번 실행만 허용') 버튼을 표시하고 permissionResolved 시 비활성화 동기화.
+  - **검증**: 
+ode --check overlay_enhancements.js EXIT 0, cargo test -p connect-engine · cargo test -p connect-desktop 0 실패(llowForRun 단위 시험 갱신 + 	ools::tests::delegate_run_does_not_panic_inside_tokio_runtime 경합 보완), .\build.ps1 -Target desktop EXIT 0(ConnectCode-Desktop-Setup-1.0.7.exe 17,057.7 KB), dist\connect-harness.exe 46/46 ALL PASS(중지 553ms).
+- **2026-11-26 (v1.0.7) 중첩 Tokio 런타임 패닉(web_search.rs:139) 및 동일 패턴 4종 스윕 수정** (engine/src/{web_search,tools,integrations,mcp,p12_auth}.rs):
+  - **원인**: Tokio 멀티스레드 런타임(gent.rs) 안에서 동기 도구(web_search_sync · delegate_run)가 	okio::runtime::Builder::new_current_thread().build() + t.block_on(...) 을 직접 호출해 중첩 런타임 패닉(web_search.rs:139:8)이 발생했고, eqwest::blocking::Client 를 런타임 스레드에서 생성·해제하는 4곳도 같은 패닉 위험을 안고 있었다.
+  - **수정 (swept)**: ① web_search.rs::web_search_sync (std::thread::scope + .enable_all().build(), static_client() 제거 및 UTF-8 안전 	runcate_chars) ② 	ools.rs::delegate_run (std::thread::scope + .enable_all().build()) ③ integrations.rs::DefaultIntegrationFetcher::send (std::thread::scope) ④ mcp.rs::McpHttpTransport (	imeout 저장 후 send() 내 std::thread::scope 에서 blocking 클라이언트 생성/해제) ⑤ p12_auth.rs::default_oauth_fetcher · default_otlp_post (std::thread::scope).
+  - **검증**: 각 수정 지점 #[tokio::test] 5건 추가, cargo test -p connect-engine · cargo test -p connect-desktop 0 실패, .\build.ps1 -Target desktop EXIT 0(dist\ConnectCode-Desktop-Setup-1.0.7.exe 17,057.7 KB).
 - **2026-11-26 (v1.0.7) 버전 범프 업 & 재빌드**: RUST/Cargo.toml [workspace.package] 1.0.6 → 1.0.7, VS Code package.json (ersion · coworkVersion), VS 2022 ConnectCodePackage.cs · AssemblyInfo.cs · source.extension.vsixmanifest 동기화 및 .\build.ps1 -Target desktop 재빌드(dist\ConnectCode-Desktop-Setup-1.0.7.exe).
 - **2026-11-26 (v1.0.6) 데스크톱 명령 즉시 디스패치 & Running 시각 인디케이터 추가** (desktop/src/{main.rs,overlay_enhancements.js} · engine/src/{agent.rs,webview.rs}):
   - **명령어 대기 지연 제거**: desktop/src/main.rs 워커 루프의 무조건 200ms 	hread::sleep 을 ipc_wake (Condvar::wait_timeout) 로 교체해 IPC 수신 및 streamEnd 직후 0ms 즉시 깨어나도록 개선. eady 시 send_header · un_session 을 백그라운드 스레드로 오프로드해 초기 /models 대기 중에도 첫 프롬프트가 차단되지 않게 하고, dispatch_prompt_now 의 데몬 생존 재확인 폴백 및 queue { running: true } 즉시 송출 추가. engine/src/agent.rs 데몬 inbox 폴링을 120ms → 20ms 로 단축하고 webview::ensure_started() 를 지연 MCP 초기화 전에 선송출.
@@ -793,3 +814,18 @@ equestTimeoutMs 호환.
   - 프로필 선택·추가·수정·삭제 시 ctiveProfile 과 ctiveProfileId, id·label·
 ame 을 함께 갱신.
 - **검증**: config::tests (신규 unified_aliased_settings_and_mcp_formats_work_identically 포함) · mcp::tests · claude_compat::tests · connect-desktop 43/43 단위 테스트 전부 통과.
+
+---
+
+## 2026-11-26 — A2A(v1.0) 프로토콜 내재화 및 설정창(에이전트 · MCP 기능 매핑 · A2A) 확장
+
+- **설계 문서**: `plan/A2A-에이전트-설계-2026-11-26.md` (`D:\0.Github\A2A` `lf.a2a.v1` 명세 기준, 무추가 의존성 Rust 내재화).
+- **엔진 (`connect-engine`)**:
+  - `RUST/engine/src/a2a.rs` (신규, `lib.rs` 등록): A2A v1 데이터 모델(`AgentCard`/`AgentInterface`/`AgentSkill`/`Task`/`TaskState`/`Message`/`Part`/`Artifact`), JSON-RPC 2.0 + HTTP+JSON 코덱, 스레드 안전 `A2aTaskStore`, JSONL 감사 로그(`Connect Code/logs/a2a-tasks.jsonl`), 비동기 `A2aClient`(`discover_agent_card`/`send_message`/`get_task`/`cancel_task`/`verify_endpoint`, 오프라인 `a2a-stub://`), 순수 Tokio 루프백 `A2aHttpServer`(`/.well-known/agent-card.json`, JSON-RPC `POST /`, REST `/message:send`, `/tasks/{id}`, `/tasks/{id}:cancel`).
+  - `RUST/engine/src/agent_manager.rs`: 기존 `AgentsConfig` 와 100% 하위 호환되는 `role`, `McpBinding`(서버명·기능 목적 `purpose`·허용 도구 `allowed_tools`), `AgentA2aConfig`(`a2a_local` | `a2a_remote`), `A2aGlobalConfig` 확장; `AgentCard` 합성(`build_all_agent_cards`) 및 A2A 검증(`verify_agent_a2a`); `invoke_sub_agent` A2A 태스크 생명주기·원격 A2A 위임·바인딩 MCP 전용 OpenAI-compatible 4라운드 도구 실행 루프(`invoke_sub_agent_with_mcp_tools`) 통합.
+  - `RUST/engine/src/agent.rs` & `RUST/engine/src/main.rs`: `agentStatus` 및 `call_sub_agent` 결과에 `a2aTaskId`/`a2aState`/`protocol`/`mcp_tools_used` 전파; `ui-agent-manager` 액션 확장(`get`/`save` + `a2a-cards`/`a2a-discover`/`a2a-verify`/`a2a-tasks`).
+- **데스크톱 (`connect-desktop`)**:
+  - `RUST/desktop/src/main.rs`: `agentManager:get` 에 `availableMcpServers`·`agentCards`·`recentA2aTasks` 추가 및 `agentManager:discoverA2a`/`verifyA2a`/`getA2aTasks` IPC 추가(`__connectAgentManagerUi`·`__connectDesktopSettingsAgents` 동시 전달).
+  - `RUST/desktop/src/overlay.js`: 설정 모달(`openSettings`)에 **`에이전트 · A2A`** 카테고리 대시보드 추가(전역 A2A 정책, 에이전트별 역할·서버/모델 또는 원격 A2A·스킬·기능별 MCP 매핑·A2A 확인·최근 A2A 이력 인라인 편집 및 `"전체 설정 저장"` 연동).
+  - `RUST/desktop/src/overlay_agent_manager.js`: 역할/설명 입력 추가 및 5탭 인스펙터(`서버 · 모델` / `스킬`[메인+서브 공용] / `MCP 기능 매핑` / `A2A 통신` / `프롬프트`) + `openForAgent(agentId, tab)` API 구현.
+- **검증**: `node --check`(JS 3종) · `cargo test -p connect-engine`(749 lib + 통합 스위트 0 실패, `a2a::tests` 6건 + `agent_manager::tests` 14건 포함) · `cargo test -p connect-desktop`(54 passed) · `cargo test --workspace --no-run` · `.\build.ps1 -Target desktop` · 격리 `dist\connect-harness.exe`(46/46 ALL PASS, 503ms) · `ui-agent-manager a2a-cards/a2a-verify` · CDP 실구동 WebView2 화면 검증(`a2a-01~04` PNG 확인 완료).

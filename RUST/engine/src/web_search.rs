@@ -18,10 +18,9 @@ pub struct DuckDuckGoResult {
     pub snippet: Option<String>,
 }
 
-/// 공유 HTTP 클라이언트 — 원본 `safeFetch` 의 재사용.
-fn static_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(reqwest::Client::new)
+/// 문자 수 기준으로 안전하게 잘라낸다 (UTF-8 멀티바이트 경계 패닉 방지).
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
 /// DuckDuckGo 클라이언트 — 원본 `DuckDuckGoClient`.
@@ -43,7 +42,10 @@ impl DuckDuckGoClient {
             self.api_url,
             url_encode(query)
         );
-        let client = static_client();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("web search client init failed: {e}"))?;
         let resp = client
             .get(&url)
             .send()
@@ -55,11 +57,11 @@ impl DuckDuckGoClient {
             .await
             .map_err(|e| format!("web search read failed: {e}"))?;
         if !status.is_success() {
-            let head = &body[..body.len().min(200)];
+            let head = truncate_chars(&body, 200);
             return Err(format!("web search http {status}: {head}"));
         }
         let v: Value = serde_json::from_str(&body)
-            .map_err(|e| format!("web search json parse failed: {e}: {}", &body[..body.len().min(200)]))?;
+            .map_err(|e| format!("web search json parse failed: {e}: {}", truncate_chars(&body, 200)))?;
         Ok(normalize_duckduckgo_results(&v, limit))
     }
 }
@@ -130,13 +132,33 @@ pub fn flatten_topics(topics: &[Value]) -> Vec<DuckDuckGoResult> {
 
 /// `web_search` 도구(동기 래퍼) — `execute`(sync) 에서 호출.
 ///
-/// reqwest 는 async 이므로 현재 스레드에서 current-thread 런타임으로 블로킹.
-/// (agent 런타임은 multi-thread 이므로 별도 런타임이 안전 — 데드락 없음.)
+/// Tokio 멀티스레드 런타임 내부(`agent.rs` -> `tools::execute`)에서 불려도
+/// 중첩 런타임 패닉이 나지 않도록 격리된 OS 스레드 위에서 `current_thread` 런타임을 실행한다.
 pub fn web_search_sync(input: &Value, settings: &Value, secrets: Option<&SecretsLookup>) -> (bool, Value) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("web_search runtime");
-    rt.block_on(run_web_search(settings, secrets, input["query"].as_str().unwrap_or("")))
+    let query = input["query"].as_str().unwrap_or("");
+    std::thread::scope(|s| {
+        match s
+            .spawn(|| {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        return (
+                            false,
+                            json!({ "error": format!("web_search runtime failed: {e}") }),
+                        )
+                    }
+                };
+                rt.block_on(run_web_search(settings, secrets, query))
+            })
+            .join()
+        {
+            Ok(res) => res,
+            Err(_) => (false, json!({ "error": "web_search worker thread panicked" })),
+        }
+    })
 }
 
 /// 원본 `runWebSearch` — provider 분기 (duckduckgo 기본 / firecrawl). 상한은 설정 범위
@@ -362,5 +384,26 @@ mod tests {
         let (ok, v) = web_search(&json!({ "query": "  " })).await;
         assert!(!ok);
         assert!(v["error"].as_str().unwrap().contains("query"));
+    }
+
+    #[tokio::test]
+    async fn web_search_sync_does_not_panic_inside_tokio_runtime() {
+        let (ok_disabled, v_disabled) =
+            web_search_sync(&json!({ "query": "rust tokio" }), &Value::Null, None);
+        assert!(!ok_disabled);
+        assert_eq!(v_disabled["status"], "disabled");
+
+        let (ok_empty, v_empty) = web_search_sync(&json!({ "query": " " }), &Value::Null, None);
+        assert!(!ok_empty);
+        assert!(v_empty["error"].as_str().unwrap().contains("query"));
+
+        // enabled + firecrawl(키 없음) 경로도 Tokio 런타임 안에서 패닉 없이 정상 오류 반환.
+        let cfg_fc = json!({
+            "integrations": {
+                "webSearch": { "enabled": true, "provider": "firecrawl" }
+            }
+        });
+        let (ok_fc, _) = web_search_sync(&json!({ "query": "rust" }), &cfg_fc, None);
+        assert!(!ok_fc);
     }
 }

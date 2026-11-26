@@ -1,1 +1,1 @@
-export const COWORK_VERSION = "1.0.7";
+export const COWORK_VERSION = "1.0.9";
