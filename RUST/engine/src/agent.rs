@@ -470,6 +470,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             continue;
         }
 
+        // 지연 MCP 초기화 전에 웹뷰에 즉시 streamStart 를 알려 UI가 대기 상태로 보이지 않게 한다.
+        renderer.ensure_started();
+
         // 지연 MCP 초기화 — 슬래시 명령어 분기를 통과한 첫 실제 LLM 턴에서만 1회 연결한다.
         let mcp = mcp_opt.get_or_insert_with(|| {
             let mut m = McpManager::from_settings_and_workspace(&settings.raw, &cwd);
@@ -1601,7 +1604,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
     // D-2: 상주 데몬 모드 — 턴 완료 후 종료하지 않고 control.inbox 의 다음 프롬프트(또는 shutdown)를 대기한다.
     loop {
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let msgs = read_inbox(&control_file);
         if msgs.is_empty() {
             continue;

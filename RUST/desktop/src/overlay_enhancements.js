@@ -31,7 +31,8 @@
     brainListCb: null,
     sessionSearchCb: null,
     pendingJumpLine: null,
-    pendingQueue: []
+    pendingQueue: [],
+    isRunning: false
   };
 
   // ── 0. 스타일 주입 ──────────────────────────────────────────────────────────
@@ -61,6 +62,22 @@
       ".connect-enh-dot.is-ok{background:#34d399;box-shadow:0 0 6px rgba(52,211,153,.6)}" +
       ".connect-enh-dot.is-warn{background:#fbbf24}" +
       ".connect-enh-dot.is-err{background:#f87171}" +
+      /* 동작 중(Running) 인디케이터 — 2x2 네모 점 회전 + 깜박이는 Running 텍스트 */
+      ".connect-enh-run-chip{display:none;align-items:center;gap:6px;height:28px;padding:0 9px;border-radius:14px;" +
+      "border:1px solid rgba(40,182,166,.65);background:rgba(40,182,166,.14);color:var(--accent-fg,#2dd4bf);" +
+      "font:inherit;font-size:11.5px;font-weight:700;white-space:nowrap;flex:0 0 auto;user-select:none}" +
+      ".connect-enh-run-chip.is-running{display:inline-flex}" +
+      ".connect-enh-sq-spinner{display:grid;grid-template-columns:repeat(2,4px);grid-template-rows:repeat(2,4px);gap:2px;width:10px;height:10px;flex:0 0 10px;animation:connectSqSpin 1.6s linear infinite}" +
+      ".connect-enh-sq-dot{width:4px;height:4px;border-radius:1px;background:currentColor;opacity:.25;animation:connectSqPulse 1s ease-in-out infinite}" +
+      ".connect-enh-sq-dot.d1{animation-delay:0s}" +
+      ".connect-enh-sq-dot.d2{animation-delay:.25s}" +
+      ".connect-enh-sq-dot.d4{animation-delay:.5s}" +
+      ".connect-enh-sq-dot.d3{animation-delay:.75s}" +
+      ".connect-enh-run-text{animation:connectRunBlink 1.1s ease-in-out infinite}" +
+      "@keyframes connectSqSpin{0%{transform:rotate(0deg)}100%{transform:rotate(360deg)}}" +
+      "@keyframes connectSqPulse{0%,100%{opacity:.22;transform:scale(.82)}40%{opacity:1;transform:scale(1.08)}}" +
+      "@keyframes connectRunBlink{0%,100%{opacity:1}50%{opacity:.35}}" +
+      "body.vscode-light .connect-enh-run-chip{color:#0f766e;background:rgba(15,118,110,.1);border-color:rgba(15,118,110,.45)}" +
       ".connect-enh-tbtn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;" +
       "min-width:28px;padding:0;border-radius:6px;border:1px solid var(--line);background:var(--panel-2);color:var(--text);" +
       "font:inherit;font-size:13px;cursor:pointer;flex:0 0 auto}" +
@@ -366,6 +383,22 @@
       post({ type: "pickProfile" });
     });
     toolbar.appendChild(connChip);
+
+    var runChip = el("div", {
+      id: "connectEnhRunningChip",
+      class: "connect-enh-run-chip",
+      role: "status",
+      "aria-live": "polite",
+      title: ko ? "AI 응답 및 명령 실행 중" : "Running AI task"
+    });
+    var sqSpin = el("span", { class: "connect-enh-sq-spinner", "aria-hidden": "true" });
+    sqSpin.appendChild(el("span", { class: "connect-enh-sq-dot d1" }));
+    sqSpin.appendChild(el("span", { class: "connect-enh-sq-dot d2" }));
+    sqSpin.appendChild(el("span", { class: "connect-enh-sq-dot d3" }));
+    sqSpin.appendChild(el("span", { class: "connect-enh-sq-dot d4" }));
+    runChip.appendChild(sqSpin);
+    runChip.appendChild(el("span", { id: "connectEnhRunText", class: "connect-enh-run-text" }, "Running"));
+    toolbar.appendChild(runChip);
 
     // 2) B-1: Undo / Redo / Diff 버튼
     var undoBtn = el("button", {
@@ -2578,9 +2611,39 @@
     streamChunk: 1, reasoningChunk: 1, finalAnswer: 1, toolStart: 1, toolEnd: 1, toolProgress: 1,
     usage: 1, contextWindow: 1, streamEnd: 1, permissionPreparing: 1, permissionRequest: 1, userQuestion: 1
   };
+  function setRunningIndicator(running) {
+    state.isRunning = Boolean(running);
+    var chip = document.getElementById("connectEnhRunningChip");
+    var txt = document.getElementById("connectEnhRunText");
+    if (!chip) return;
+    if (state.isRunning) {
+      chip.classList.add("is-running");
+      if (txt) {
+        var qn = (state.pendingQueue || []).length;
+        txt.textContent = qn > 0 ? ("Running (" + qn + ")") : "Running";
+      }
+    } else {
+      chip.classList.remove("is-running");
+    }
+  }
+
   document.addEventListener("click", function (ev) {
     var t = ev.target;
-    if (t && t.closest && t.closest("#stopButton")) state.dropStreamAfterStop = true;
+    if (!t || !t.closest) return;
+    if (t.closest("#stopButton")) {
+      state.dropStreamAfterStop = true;
+      setRunningIndicator(false);
+    } else if (t.closest("#sendButton")) {
+      var inp = document.getElementById("input");
+      if (inp && inp.value && inp.value.trim()) setRunningIndicator(true);
+    }
+  }, true);
+
+  document.addEventListener("keydown", function (ev) {
+    var t = ev.target;
+    if (t && t.id === "input" && ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+      if (t.value && t.value.trim()) setRunningIndicator(true);
+    }
   }, true);
 
   function wrapOnMessageOnce() {
@@ -2590,12 +2653,17 @@
       var peek = null;
       try { peek = typeof raw === "string" ? JSON.parse(raw) : raw; } catch (_p) { peek = null; }
       if (peek && peek.type) {
-        if (peek.type === "streamStart" || peek.type === "clearChat" || peek.type === "sessionRestored") {
+        if (peek.type === "streamStart") {
           state.dropStreamAfterStop = false;
-          if (peek.type === "clearChat" || peek.type === "sessionRestored") {
-            state.pendingQueue = [];
-            setTimeout(renderPendingQueueBar, 0);
-          }
+          setRunningIndicator(true);
+        } else if (peek.type === "clearChat" || peek.type === "sessionRestored") {
+          state.dropStreamAfterStop = false;
+          state.pendingQueue = [];
+          setRunningIndicator(false);
+          setTimeout(renderPendingQueueBar, 0);
+        } else if (peek.type === "queue") {
+          var qRunning = Boolean(peek.running || (Number(peek.queued) > 0 && !peek.driveEnded));
+          setRunningIndicator(qRunning);
         } else if (state.dropStreamAfterStop && STALE_AFTER_STOP[peek.type]) {
           return undefined;
         }
@@ -2635,6 +2703,7 @@
           state.lastUsageMetrics = obj.value || obj;
           setTimeout(function () { attachSpeedBadgeToLastAssistant(state.lastUsageMetrics); }, 60);
         } else if (obj && obj.type === "streamEnd") {
+          setRunningIndicator((state.pendingQueue || []).length > 0);
           setTimeout(enhanceRegenButtons, 0);
           if (state.lastUsageMetrics) {
             var m = state.lastUsageMetrics;
@@ -2946,7 +3015,9 @@
     onPendingQueueUpdated: function (items) {
       state.pendingQueue = Array.isArray(items) ? items : [];
       renderPendingQueueBar();
+      if (state.isRunning) setRunningIndicator(true);
     },
+    setRunningIndicator: setRunningIndicator,
     removeQueuedBubbles: removeQueuedBubblesFromDom,
     resetStopDrop: function () {
       state.dropStreamAfterStop = false;

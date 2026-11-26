@@ -144,14 +144,19 @@ impl WebviewRenderer {
         }
     }
 
-    pub fn event(&mut self, event: &Value) {
-        let typ = event["type"].as_str().unwrap_or("");
-        let was_started = self.started;
+    /// 실제 턴 진입 시 아직 `streamStart` 를 내지 않았다면 즉시 1회 송출한다.
+    pub fn ensure_started(&mut self) {
         if !self.started {
             self.started = true;
             let msg = crate::webview_protocol::make_stream_start_with_ids(self.turn_prompt_ids.as_deref());
             self.write(msg);
         }
+    }
+
+    pub fn event(&mut self, event: &Value) {
+        let typ = event["type"].as_str().unwrap_or("");
+        let was_started = self.started;
+        self.ensure_started();
         match typ {
             "text-delta" => {
                 let text = event["text"].as_str().or(event["delta"].as_str()).unwrap_or("");

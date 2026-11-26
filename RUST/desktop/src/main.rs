@@ -82,6 +82,15 @@ struct Ctx {
     /// P3-3: 최근 `fetch_models_detailed` 호출 시각 — 초기 실행 시 webview 의 `ready` + `getModels`
     /// 연속 발송으로 `GET /v1/models` 가 2회 호출되는 중복을 제거한다.
     last_models_fetch_at: Arc<Mutex<Option<std::time::Instant>>>,
+    /// 웹뷰 IPC · 엔진 종료 이벤트 발생 시 워커 루프를 200ms 슬립 없이 즉시 깨운다.
+    ipc_wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+fn wake_worker(wake: &Arc<(Mutex<bool>, std::sync::Condvar)>) {
+    if let Ok(mut guard) = wake.0.lock() {
+        *guard = true;
+        wake.1.notify_all();
+    }
 }
 
 /// BUG-014: Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) 에 현재 프로세스를 귀속시켜
@@ -311,6 +320,7 @@ fn main() {
         latest_prompt: Arc::new(Mutex::new(String::new())),
         stop_epoch: Arc::new(AtomicU64::new(0)),
         last_models_fetch_at: Arc::new(Mutex::new(None)),
+        ipc_wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
     };
 
     run_desktop(&ctx);
@@ -349,6 +359,7 @@ fn run_desktop(ctx: &Ctx) {
     let html = connect_engine::webview::page_html(&None).expect("webview page html failed");
 
     let ipc = ctx.ipc.clone();
+    let ipc_wake = ctx.ipc_wake.clone();
     let proxy = event_loop.create_proxy();
 
     // 워커 스레드 — 설정 파일을 확인하고, 엔진을 시작하는 대기.
@@ -525,11 +536,7 @@ fn run_desktop(ctx: &Ctx) {
                     "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.updateUndoStatus",
                     &diff_undo::undo_status_view(&ctx_w.workspace),
                 );
-                send_header(&ctx_w, &proxy_w);
                 send_workspace_tree(&ctx_w, &proxy_w);
-                for msg in run_session(&ctx_w.engine_bin, &ctx_w.workspace, "new", "", true) {
-                    let _ = eval_message(&proxy_w, &msg);
-                }
                 // 지난 대화를 다시 그린다 (원본 `restoreMessages`). 이게 없으면 창을 닫았다
                 // 열 때 화면은 비어 있는데 엔진은 그 대화를 이어 붙인다 — 보이지 않는
                 // 이력이 다음 질문에 조용히 실린다 (QA BUG-006).
@@ -551,6 +558,15 @@ fn run_desktop(ctx: &Ctx) {
                         }),
                     );
                 }
+                // 모델 목록 조회 · 세션 목록 조회가 시작 직후 prompt 처리를 막지 않도록 백그라운드 스레드에서 실행.
+                let ctx_init = ctx_w.clone();
+                let proxy_init = proxy_w.clone();
+                thread::spawn(move || {
+                    send_header(&ctx_init, &proxy_init);
+                    for msg in run_session(&ctx_init.engine_bin, &ctx_init.workspace, "new", "", true) {
+                        let _ = eval_message(&proxy_init, &msg);
+                    }
+                });
             }
             // D-01: 헤더 select → 설정 파일에 반영 (다음 엔진 실행부터 적용).
             let selects: Vec<Value> = {
@@ -1745,8 +1761,15 @@ fn run_desktop(ctx: &Ctx) {
                 );
             }
 
-            // D-05: 1시간 자동 종료 제거 — 무한 대기.
-            thread::sleep(Duration::from_millis(200));
+            // D-05: 1시간 자동 종료 제거 — 유휴 시 대기하되 IPC/엔진 종료 신호 시 0ms 즉시 깨어난다.
+            let (lock, cvar) = &*ctx_w.ipc_wake;
+            if let Ok(mut woken) = lock.lock() {
+                if !*woken {
+                    let (g, _) = cvar.wait_timeout(woken, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
+                    woken = g;
+                }
+                *woken = false;
+            }
         }
     });
 
@@ -1829,6 +1852,7 @@ fn run_desktop(ctx: &Ctx) {
                     return;
                 }
                 ipc.lock().unwrap().push(v);
+                wake_worker(&ipc_wake);
             }
         })
         .build(&*window)
@@ -1971,17 +1995,34 @@ fn dispatch_prompt_now(
     let control_file = format!("{}/control.json", ctx.workspace);
     let alive = engine_is_running(&ctx.engine);
     ctx.engine_busy.store(true, Ordering::SeqCst);
-    if alive {
-        let _ = connect_engine::control::write_prompt_with_id(
+    let queued = ctx.pending_queue.lock().unwrap().len() as u32;
+    let _ = eval_message(
+        proxy,
+        &serde_json::json!({
+            "type": "queue",
+            "running": true,
+            "queued": queued,
+            "driveEnded": false,
+        }),
+    );
+    let sent_to_daemon = if alive {
+        let wrote = connect_engine::control::write_prompt_with_id(
             std::path::Path::new(&control_file),
             text,
             mode,
             prompt_id,
-        );
-    } else if let Some(child) = start_engine(ctx, proxy, text, prompt_id) {
-        *ctx.engine.lock().unwrap() = Some(child);
+        )
+        .is_ok();
+        wrote && engine_is_running(&ctx.engine)
     } else {
-        ctx.engine_busy.store(false, Ordering::SeqCst);
+        false
+    };
+    if !sent_to_daemon {
+        if let Some(child) = start_engine(ctx, proxy, text, prompt_id) {
+            *ctx.engine.lock().unwrap() = Some(child);
+        } else {
+            ctx.engine_busy.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -2163,6 +2204,7 @@ fn start_engine(
                         if is_stream_end {
                             clear_pending_draft(&ctx_for_tree.workspace);
                             ctx_for_tree.engine_busy.store(false, Ordering::SeqCst);
+                            wake_worker(&ctx_for_tree.ipc_wake);
                             let remaining = ctx_for_tree.pending_queue.lock().unwrap().len() as u32;
                             let _ = eval_message(
                                 &proxy,
@@ -2189,6 +2231,7 @@ fn start_engine(
                 }
             }
             ctx_for_tree.engine_busy.store(false, Ordering::SeqCst);
+            wake_worker(&ctx_for_tree.ipc_wake);
         });
     }
     // D-06: 엔진 stderr 를 화면에 알린다 — 조용히 죽는 일을 막는다.
@@ -5127,8 +5170,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    static TEST_DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn regenerate_extracts_last_user_prompt_and_augments_stream_end() {
+        let _guard = TEST_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("regen");
         let session_path = dir.join("session.json");
         std::fs::write(
@@ -5173,6 +5219,7 @@ mod tests {
 
     #[test]
     fn engine_roundtrip_rename_session_and_attach_files() {
+        let _guard = TEST_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(engine_bin) = locate_engine_bin() else {
             eprintln!("skipping engine roundtrip test: connect-engine binary not built yet");
             return;
@@ -5962,8 +6009,7 @@ mod tests {
 
     #[test]
     fn desktop_session_file_uses_shared_data_root_and_migrates_legacy() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = TEST_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("shared-session");
         let data_root = dir.join("Connect Code");
         let ws = dir.join("proj");

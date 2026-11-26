@@ -12,6 +12,12 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-11-26 (v1.0.7) 버전 범프 업 & 재빌드**: RUST/Cargo.toml [workspace.package] 1.0.6 → 1.0.7, VS Code package.json (ersion · coworkVersion), VS 2022 ConnectCodePackage.cs · AssemblyInfo.cs · source.extension.vsixmanifest 동기화 및 .\build.ps1 -Target desktop 재빌드(dist\ConnectCode-Desktop-Setup-1.0.7.exe).
+- **2026-11-26 (v1.0.6) 데스크톱 명령 즉시 디스패치 & Running 시각 인디케이터 추가** (desktop/src/{main.rs,overlay_enhancements.js} · engine/src/{agent.rs,webview.rs}):
+  - **명령어 대기 지연 제거**: desktop/src/main.rs 워커 루프의 무조건 200ms 	hread::sleep 을 ipc_wake (Condvar::wait_timeout) 로 교체해 IPC 수신 및 streamEnd 직후 0ms 즉시 깨어나도록 개선. eady 시 send_header · un_session 을 백그라운드 스레드로 오프로드해 초기 /models 대기 중에도 첫 프롬프트가 차단되지 않게 하고, dispatch_prompt_now 의 데몬 생존 재확인 폴백 및 queue { running: true } 즉시 송출 추가. engine/src/agent.rs 데몬 inbox 폴링을 120ms → 20ms 로 단축하고 webview::ensure_started() 를 지연 MCP 초기화 전에 선송출.
+  - **동작 중(Running) 인디케이터**: overlay_enhancements.js 상단 툴바(#connectEnhRunningChip)에 회전하는 2×2 네모 점 스피너(.connect-enh-sq-spinner)와 깜박이는 Running 텍스트(.connect-enh-run-text) 추가. 전송 시·streamStart·queue.running 에서 즉시 켜지고 streamEnd·stopButton·clearChat 에서 자동 숨김.
+  - **검증**: 
+ode --check overlay_enhancements.js EXIT 0, connect-engine 735 lib + 1 bin + 통합 0 실패, connect-desktop 54/54 PASS(TEST_DATA_DIR_LOCK 경합 보완), .\build.ps1 -Target desktop EXIT 0(ConnectCode-Desktop-Setup-1.0.6.exe), dist\connect-harness.exe 46/46 ALL PASS(중지 654ms), 실제 Desktop GUI UIA 전송 실측(ACTIVE_CHIP=102x36, AFTER_DONE_CHIP=HIDDEN, EXITED=True, unning-active.png 육안 확인).
 - **2026-11-25 (v1.0.6) 공용 Connect Code 폴더 통합 + Windows Desktop 인스톨러 (connect-installer) 추가** (engine/src/{session,exec_log,run_history,trace,p6_stores,env_vars,config,bundled_skills,agent_manager,agent}.rs · desktop/src/{main,mcp_brain}.rs · installer/src/main.rs · wrapper/{vscode,vs2022} · uild.ps1):
   - **공용 사용자 데이터 루트 통합 (%USERPROFILE%\Connect Code / ~/Connect Code)**: session::DATA_FOLDER 를 .connect-code → Connect Code 로 전환하고 ensure_shared_home_layout · shared_config_path · shared_env_path · shared_secrets_path · shared_logs_dir 를 추가했다. exec_log::resolve_logs_dir 로 실행 로그(un-*.jsonl · un-*.trace.jsonl · un-history.jsonl · last-run.json · 
 otifications.log)를 <Connect Code>/logs/ 로 일원화하고 RunRecord.workspace · un-start.workspace 를 기록했다. env_vars.rs::parse_env_file · load_shared_env_file 로 공용 .env 를 읽으며, config.rs::Settings::load 는 기본 config.json 폴백 · SecretStore::load_shared 조회 및 .env/CONNECT_CODE_* 폴백 우선순위 버그(기본 ase_url/빈 model 덮어쓰기)를 수정했다.
