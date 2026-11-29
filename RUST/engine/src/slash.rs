@@ -32,37 +32,37 @@ impl SlashCommandRegistry {
             commands: vec![
                 SlashCommand {
                     name: "/autopilot",
-                    description: "Full autonomous run (plan + goal + verify).",
+                    description: "Structured prompt workflow: decompose into phases and verify completion with tools.",
                     workflow: "autopilot",
                 },
                 SlashCommand {
                     name: "/plan-execute",
-                    description: "Decompose and execute a plan.",
+                    description: "Structured prompt workflow: generate a phase plan and execute steps with tools.",
                     workflow: "plan-execute",
                 },
                 SlashCommand {
                     name: "/goal",
-                    description: "Iterate toward a goal.",
+                    description: "Structured prompt workflow: work toward a goal with tool calls and completion checks.",
                     workflow: "goal",
                 },
                 SlashCommand {
                     name: "/ralph",
-                    description: "Iterate toward a goal (ralph loop).",
+                    description: "Alias of /goal: work toward a goal with tool calls and completion checks.",
                     workflow: "goal",
                 },
                 SlashCommand {
                     name: "/multi-edit",
-                    description: "Run a multi-edit orchestration.",
+                    description: "Structured prompt workflow: perform multi-file edits and run verification with tools.",
                     workflow: "multi-edit",
                 },
                 SlashCommand {
                     name: "/ultrawork",
-                    description: "High-intensity autonomous work.",
+                    description: "Structured prompt workflow: high-thoroughness execution and verification with tools.",
                     workflow: "ultrawork",
                 },
                 SlashCommand {
                     name: "/ponytail",
-                    description: "Ponytail mode — minimal code.",
+                    description: "Minimal-diff prompt workflow: make the smallest code change and verify.",
                     workflow: "ponytail",
                 },
                 SlashCommand {
@@ -72,7 +72,7 @@ impl SlashCommandRegistry {
                 },
                 SlashCommand {
                     name: "/hooks",
-                    description: "OMC hook lifecycle: list | active | fire <event>.",
+                    description: "OMC hook lifecycle: list | active | fire <event>. 작업 폴더 훅·MCP 승인: pending | trust | untrust.",
                     workflow: "hooks",
                 },
                 SlashCommand {
@@ -87,7 +87,7 @@ impl SlashCommandRegistry {
                 },
                 SlashCommand {
                     name: "/undo",
-                    description: "Rewind the last run's file changes.",
+                    description: "Rewind the last run's file changes (`/undo [--skip | --force]`).",
                     workflow: "undo",
                 },
                 SlashCommand {
@@ -124,6 +124,21 @@ impl SlashCommandRegistry {
                     name: "/agents-config",
                     description: "Alias of /agent-manager: /agents-config [status|list|validate|vram].",
                     workflow: "agent-manager",
+                },
+                SlashCommand {
+                    name: "/compact",
+                    description: "Compact conversation context memory immediately.",
+                    workflow: "compact",
+                },
+                SlashCommand {
+                    name: "/help",
+                    description: "Show available slash commands.",
+                    workflow: "help",
+                },
+                SlashCommand {
+                    name: "/version",
+                    description: "Show engine version information.",
+                    workflow: "version",
                 },
             ],
         }
@@ -236,13 +251,17 @@ mod tests {
         let r = SlashCommandRegistry::new();
         let q = r.quickpicks();
         let cmds = q["commands"].as_array().unwrap();
-        // 9 + G-07 (OMC 4종) + v1.8.5 (/rename · /storage · /addons 3종) + /plugin + /agent-manager + /agents-config = 19.
-        assert_eq!(cmds.len(), 19);
+        // 9 + G-07 (OMC 4종) + v1.8.5 (/rename · /storage · /addons 3종) + /plugin + /agent-manager + /agents-config + /compact + /help + /version = 22.
+        assert_eq!(cmds.len(), 22);
+        assert!(cmds.iter().any(|c| c["name"] == "/help"));
+        assert!(cmds.iter().any(|c| c["name"] == "/version"));
         assert!(cmds.iter().any(|c| c["name"] == "/autopilot"));
         assert!(cmds.iter().any(|c| c["name"] == "/ponytail"));
-        // Phase 4-4 — 되돌리기 명령도 UI에 노출된다.
+        // Phase 4-4 — 되돌리기·압축 명령도 UI에 노출된다.
         assert!(cmds.iter().any(|c| c["name"] == "/undo"));
         assert!(cmds.iter().any(|c| c["name"] == "/redo"));
+        assert!(cmds.iter().any(|c| c["name"] == "/compact"));
+        assert_eq!(r.parse("/compact"), Some("compact"));
     }
 
     #[test]

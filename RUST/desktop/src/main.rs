@@ -18,6 +18,10 @@
 mod workspace_ops;
 mod diff_undo;
 mod mcp_brain;
+mod live_turn;
+mod config_file;
+#[cfg(target_os = "windows")]
+mod close_forward;
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -28,7 +32,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
-use tao::dpi::{PhysicalSize, Size};
+use tao::dpi::{LogicalSize, PhysicalSize, Size};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
 use tao::window::WindowBuilder;
@@ -75,6 +79,8 @@ struct Ctx {
     regen_prompts: Arc<Mutex<HashMap<String, String>>>,
     /// BUG-008: 상주 데몬의 2번째 이후 턴도 정확한 프롬프트로 다시 생성(Regenerate)되게 추적.
     latest_prompt: Arc<Mutex<String>>,
+    /// 진행 중인 차례의 화면 메시지 — 새로고침(`ready`) 때 다시 보낸다 (BUG-606).
+    live_turn: Arc<Mutex<live_turn::LiveTurn>>,
     /// 중지 세대 — 중지할 때마다 1 늘린다. 엔진 출력 전달 스레드는 자기가 시작한 세대와 다르면
     /// 남은 줄을 버린다. kill 뒤에도 파이프에 밀려 있던 조각이 화면에 새 "응답" 블록으로
     /// 그려지던 결함 (QA 2026-11-21 BUG-025).
@@ -357,6 +363,21 @@ fn sync_local_a2a_server(
     inner.status()
 }
 
+fn physical_to_logical_window_size(width: u32, height: u32, scale_factor: f64) -> Option<(u32, u32)> {
+    let sf = if scale_factor.is_finite() && scale_factor > 0.25 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let lw = (width as f64 / sf).round() as u32;
+    let lh = (height as f64 / sf).round() as u32;
+    if lw >= 400 && lh >= 300 {
+        Some((lw, lh))
+    } else {
+        None
+    }
+}
+
 fn shutdown_on_exit_fast(
     size_on_loop: &Arc<Mutex<(u32, u32)>>,
     cfg_on_exit: &str,
@@ -372,11 +393,26 @@ fn shutdown_on_exit_fast(
             &serde_json::json!({ "windowWidth": w, "windowHeight": h }),
         );
     }
-    let was_busy = busy_on_exit.swap(false, Ordering::SeqCst);
-    if !was_busy {
-        if let Ok(ws_cur) = ws_on_exit.try_lock() {
+    let was_busy = busy_on_exit.load(Ordering::SeqCst);
+    if let Ok(ws_cur) = ws_on_exit.try_lock() {
+        if was_busy {
+            // R-02/R-03: 종료 전 실행 중인 엔진에 abort 신호를 보내 짧은 유예 시간 동안 세션/Undo 저장 기회를 준다.
+            let _ = write_abort(&ws_cur);
+        } else {
             clear_pending_draft(&ws_cur);
         }
+    }
+    if was_busy {
+        let deadline = std::time::Instant::now() + Duration::from_millis(350);
+        while busy_on_exit.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    busy_on_exit.store(false, Ordering::SeqCst);
+    if let Ok(ws_cur) = ws_on_exit.try_lock() {
+        let ctrl = desktop_control_file(&ws_cur);
+        let _ = std::fs::remove_file(&ctrl);
+        let _ = std::fs::remove_dir_all(ctrl.with_extension("inbox"));
     }
     if let Ok(mut a2a) = local_a2a_on_exit.try_lock() {
         if let Some(tx) = a2a.shutdown_tx.take() {
@@ -386,6 +422,7 @@ fn shutdown_on_exit_fast(
     }
     if let Ok(mut guard) = engine_on_exit.try_lock() {
         if let Some(mut child) = guard.take() {
+            connect_engine::tools::kill_process_tree(child.id());
             let _ = child.kill();
         }
     }
@@ -594,22 +631,30 @@ fn main() {
         .into_owned();
     sync_engine_ui_language(&config_file);
 
-    // D-08: 작업 폴더 — 설정 파일의 `workspace` 키가 최우선(설정 화면에서 고른 값),
-    // 그다음 `CONNECT_WORKSPACE`, 그도 없으면 임시 폴더. 최근 목록은 설정 파일에 보존된다.
+    // D-08: 작업 폴더 — 설정 파일의 `workspace` 키가 최우선, 그다음 `CONNECT_WORKSPACE`,
+    // 최초 실행 기본값은 임시 폴더가 아닌 전용 데이터 루트 아래 `workspace/` (`BUG-036`).
     let saved_workspace = std::fs::read_to_string(&config_file)
         .ok()
-        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .and_then(|r| serde_json::from_str::<Value>(r.trim_start_matches('\u{feff}')).ok())
         .and_then(|c| c["workspace"].as_str().map(|s| s.trim().to_string()))
         .filter(|s| !s.is_empty());
     let workspace = saved_workspace.unwrap_or_else(|| {
         std::env::var("CONNECT_WORKSPACE")
-            .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string())
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                connect_engine::session::ensure_shared_home_layout()
+                    .join("workspace")
+                    .to_string_lossy()
+                    .to_string()
+            })
     });
     let _ = std::fs::create_dir_all(&workspace);
 
     let ui_init = diff_undo::read_ui_state(&config_file);
-    let init_w = ui_init["windowWidth"].as_u64().unwrap_or(1120) as u32;
-    let init_h = ui_init["windowHeight"].as_u64().unwrap_or(760) as u32;
+    let init_w = ui_init["windowWidth"].as_u64().unwrap_or(1200).clamp(720, 2560) as f64;
+    let init_h = ui_init["windowHeight"].as_u64().unwrap_or(760).clamp(520, 1600) as f64;
 
     let ctx = Ctx {
         ipc: Arc::new(Mutex::new(Vec::new())),
@@ -621,9 +666,10 @@ fn main() {
         engine_busy: Arc::new(AtomicBool::new(false)),
         pending_queue: Arc::new(Mutex::new(Vec::new())),
         window_hwnd: Arc::new(Mutex::new(0)),
-        window_size: Arc::new(Mutex::new((init_w, init_h))),
+        window_size: Arc::new(Mutex::new((init_w as u32, init_h as u32))),
         regen_prompts: Arc::new(Mutex::new(HashMap::new())),
         latest_prompt: Arc::new(Mutex::new(String::new())),
+        live_turn: Arc::new(Mutex::new(live_turn::LiveTurn::default())),
         stop_epoch: Arc::new(AtomicU64::new(0)),
         last_models_fetch_at: Arc::new(Mutex::new(None)),
         ipc_wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
@@ -635,6 +681,11 @@ fn main() {
 
 fn run_desktop(ctx: &Ctx) {
     let mut builder = EventLoopBuilder::<Cmd>::with_user_event();
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::EventLoopBuilderExtWindows;
+        builder.with_msg_hook(close_forward::hook(ctx.window_hwnd.clone()));
+    }
     let event_loop: EventLoop<Cmd> = builder.build();
     let (init_w, init_h) = *ctx.window_size.lock().unwrap();
     let window_icon = tao::window::Icon::from_rgba(
@@ -648,7 +699,8 @@ fn run_desktop(ctx: &Ctx) {
             // 어느 폴더에서 일하는지 창 제목에 보인다 (화면 안에는 표시할 자리가 없다).
             .with_title(format!("Connect Code — {}", ctx.workspace))
             .with_window_icon(window_icon)
-            .with_inner_size(Size::Physical(PhysicalSize::new(init_w, init_h)))
+            .with_inner_size(Size::Logical(LogicalSize::new(init_w.max(720) as f64, init_h.max(520) as f64)))
+            .with_min_inner_size(Size::Logical(LogicalSize::new(720.0, 520.0)))
             .with_resizable(true)
             .with_visible(true)
             .build(&event_loop)
@@ -686,8 +738,7 @@ fn run_desktop(ctx: &Ctx) {
             });
             let _ = std::fs::write(&ctx_w.config_file, default.to_string());
         }
-        // 데스크톱 모드에서는 Think 모드를 항상 자동("auto")으로 고정한다.
-        let _ = apply_think_mode(&ctx_w.config_file, "auto");
+        seed_think_mode(&ctx_w.config_file);
         // 시크릿 저장소 동기화 — 작업공간과 설정 폴더 양쪽에 API 키가 일치하도록 맞춘다.
         sync_api_key_secret(&ctx_w.config_file, &ctx_w.workspace);
         // 로컬 A2A HTTP 서버 동기화 (`agents_config.json` 의 `a2a.local_server_enabled` 반영).
@@ -713,6 +764,10 @@ fn run_desktop(ctx: &Ctx) {
                 q.retain(|m| m["type"] != "stopGeneration");
                 drop(q);
                 stop_current_and_return_queue(&ctx_w, &proxy_w);
+            }
+            // 파일 목록은 로컬 작업이다 — 모델·세션 조회 뒤에 줄 세우지 않는다 (BUG-004 · BUG-010).
+            if !take_messages(&ctx_w.ipc, &["desktop:getWorkspaceTree"]).is_empty() {
+                spawn_workspace_tree(&ctx_w, &proxy_w);
             }
             let prompt = {
                 let q = ctx_w.ipc.lock().unwrap();
@@ -799,10 +854,10 @@ fn run_desktop(ctx: &Ctx) {
                 found
             };
             for r in replies {
-                let control = std::path::Path::new(&ctx_w.workspace).join("control.json");
+                let control = desktop_control_file(&ctx_w.workspace);
                 let _ = dispatch_reply(&control, &r);
             }
-            // D-05: 웹뷰 ready → 모델 목록을 헤더에 채운다.
+            // D-05: 웹뷰 ready → 로컬 UI 상태/탐색기/모드를 즉시 반영하고 네트워크 조회는 백그라운드로 실행한다.
             let ready = {
                 let mut q = ctx_w.ipc.lock().unwrap();
                 let hit = q.iter().any(|m| m["type"] == "ready");
@@ -812,25 +867,42 @@ fn run_desktop(ctx: &Ctx) {
                 hit
             };
             if ready {
+                spawn_workspace_tree(&ctx_w, &proxy_w);
+                if let Some(corrupt_err) = detect_corrupt_config(&ctx_w.config_file) {
+                    let _ = eval_call(
+                        &proxy_w,
+                        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onConfigCorrupt",
+                        &serde_json::json!({
+                            "path": ctx_w.config_file,
+                            "error": corrupt_err,
+                        }),
+                    );
+                }
                 // BUG-015 & BUG-004: 한국어/영문 i18n 번들에 데스크톱 전용 메뉴 오버라이드("설정 편집" 등)를 병합해 전달.
                 if let Ok(st) = connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(&ctx_w.config_file))) {
-                    let _ = eval_message(&proxy_w, &desktop_i18n_message(&st, &Some("ko-KR".to_string())));
+                    let loc = configured_ui_locale(&ctx_w.config_file).unwrap_or("ko-KR").to_string();
+                    let _ = eval_message(&proxy_w, &desktop_i18n_message(&st, &Some(loc)));
                 }
+                // 즉시 modeState & profile 을 설정 파일에서 읽어 초기 EDIT→AUTO 플리커를 방지한다.
+                let init_mode = configured_mode(&ctx_w.config_file);
+                let init_prof = active_profile_object(&ctx_w.config_file);
+                let _ = eval_message(
+                    &proxy_w,
+                    &make_desktop_init_with_ctx(
+                        &init_prof,
+                        &init_mode,
+                        configured_context_max_tokens(&ctx_w.config_file),
+                        &current_think_mode(&ctx_w.config_file),
+                    ),
+                );
+
                 // VIM 입력 · 이미지 붙여넣기(D-4) 활성화. 음성 입력은 WebView2 미검증으로 꺼 둔다.
                 let _ = eval_message(
                     &proxy_w,
                     &serde_json::json!({ "type": "optionalUi", "value": { "vimModeEnabled": true, "voiceEnabled": false, "imagePasteEnabled": true } }),
                 );
                 let _ = eval_message(&proxy_w, &output_visibility_message(&ctx_w.config_file));
-                let _ = apply_think_mode(&ctx_w.config_file, "auto");
-                let _ = eval_message(
-                    &proxy_w,
-                    &serde_json::json!({
-                        "type": "settingsChanged",
-                        "thinkMode": desktop_think_mode_state(),
-                    }),
-                );
-                // Phase A~B 초기 UI 상태 · 슬래시 명령어 · 프롬프트 라이브러리 · Undo 상태 전송.
+                // Phase A~B 초기 UI 상태 · 슬래시 명령어 · 프롬프트 라이브러리 · Undo 상태 · 탐색기 · 복원 메시지를 즉시 전송.
                 let _ = eval_call(
                     &proxy_w,
                     "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.applyUiState",
@@ -852,27 +924,53 @@ fn run_desktop(ctx: &Ctx) {
                     "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.updateUndoStatus",
                     &diff_undo::undo_status_view(&ctx_w.workspace),
                 );
-                send_workspace_tree(&ctx_w, &proxy_w);
-                // 지난 대화를 다시 그린다 (원본 `restoreMessages`). 이게 없으면 창을 닫았다
-                // 열 때 화면은 비어 있는데 엔진은 그 대화를 이어 붙인다 — 보이지 않는
-                // 이력이 다음 질문에 조용히 실린다 (QA BUG-006).
-                let restored = restored_messages(&ctx_w.workspace);
-                if !restored.is_empty() {
+                let default_ws = connect_engine::session::ensure_shared_home_layout()
+                    .join("workspace")
+                    .to_string_lossy()
+                    .to_string();
+                let cfg_has_ws = read_config_json(&ctx_w.config_file)["workspace"]
+                    .as_str()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !cfg_has_ws && ctx_w.workspace == default_ws {
                     let _ = eval_message(
                         &proxy_w,
-                        &serde_json::json!({ "type": "restoreMessages", "value": restored }),
+                        &notice(
+                            "기본 작업 폴더를 사용 중입니다. 상단 설정 또는 파일 탐색기에서 프로젝트 폴더를 선택하면 해당 프로젝트 컨텍스트로 동작합니다.",
+                            "작업 폴더 선택 안내",
+                            "info",
+                        ),
                     );
                 }
-                // K-5: 직전 실행이 응답 완료 전 비정상/강제 종료됐다면 미완료 입력을 #input 에 1회 복원.
-                if let Some(draft) = take_pending_draft(&ctx_w.workspace) {
-                    let _ = eval_call(
-                        &proxy_w,
-                        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.restoreInterruptedDraft",
-                        &serde_json::json!({
-                            "text": draft,
-                            "notice": "이전 실행이 응답 완료 전에 중단되어 미완료 입력을 입력창에 복원했습니다."
-                        }),
-                    );
+                maybe_notify_corrupt_session(&ctx_w.workspace, &proxy_w);
+                if engine_is_generating(&ctx_w) {
+                    // BUG-606: 실행 중에 화면을 새로 열었다 — 진행 중인 차례를 그대로 다시 그린다.
+                    // 중단된 실행이 아니므로 흔적 복구와 입력 복원은 하지 않는다.
+                    replay_live_turn(&ctx_w, &proxy_w);
+                } else {
+                    // 지난 대화를 다시 그린다 (원본 `restoreMessages`).
+                    let restored = restored_messages(&ctx_w.workspace);
+                    if !restored.is_empty() {
+                        let _ = eval_message(
+                            &proxy_w,
+                            &make_restore_messages(&ctx_w.workspace, restored),
+                        );
+                    }
+                    // K-5: 직전 실행이 응답 완료 전 비정상/강제 종료됐다면 미완료 입력을 #input 에 1회 복원.
+                    // 그 지시가 이미 대화에 남았으면 복원하지 않는다 — 같은 지시를 두 번 보내게 된다.
+                    let saved_history = restored_messages(&ctx_w.workspace);
+                    if let Some(draft) = take_pending_draft(&ctx_w.workspace)
+                        .filter(|draft| !already_in_history(&saved_history, draft))
+                    {
+                        let _ = eval_call(
+                            &proxy_w,
+                            "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.restoreInterruptedDraft",
+                            &serde_json::json!({
+                                "text": draft,
+                                "notice": "이전 실행이 응답 완료 전에 중단되어 미완료 입력을 입력창에 복원했습니다."
+                            }),
+                        );
+                    }
                 }
                 // 모델 목록 조회 · 세션 목록 조회가 시작 직후 prompt 처리를 막지 않도록 백그라운드 스레드에서 실행.
                 let ctx_init = ctx_w.clone();
@@ -883,6 +981,35 @@ fn run_desktop(ctx: &Ctx) {
                         let _ = eval_message(&proxy_init, &msg);
                     }
                 });
+            }
+            // BUG-008: 손상된 config.json 원클릭 백업(.bak) 후 기본값 복구.
+            for _ in take_messages(&ctx_w.ipc, &["desktop:recoverCorruptConfig"]) {
+                let bak_path = format!("{}.bak-{}", ctx_w.config_file, connect_engine::session::epoch_secs());
+                let _ = std::fs::copy(&ctx_w.config_file, &bak_path);
+                let default = serde_json::json!({
+                    "engine": "openai-compat",
+                    "baseUrl": "http://127.0.0.1:8000/v1",
+                    "model": "",
+                    "apiKey": "",
+                    "mode": "auto",
+                    "permissionMode": "workspaceWrite",
+                    "think": "auto",
+                });
+                match std::fs::write(&ctx_w.config_file, default.to_string()) {
+                    Ok(()) => {
+                        let _ = eval_call(
+                            &proxy_w,
+                            "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onConfigCorrupt",
+                            &Value::Null,
+                        );
+                        send_header(&ctx_w, &proxy_w);
+                        send_workspace_tree(&ctx_w, &proxy_w);
+                        let _ = eval_message(&proxy_w, &notice(&format!("손상된 설정을 백업({bak_path})하고 기본값으로 복구했습니다."), "설정 복구", "info"));
+                    }
+                    Err(e) => {
+                        let _ = eval_message(&proxy_w, &notice(&format!("설정 복구 실패: {e}"), "설정 복구", "warning"));
+                    }
+                }
             }
             // D-01: 헤더 select → 설정 파일에 반영 (다음 엔진 실행부터 적용).
             let selects: Vec<Value> = {
@@ -983,8 +1110,19 @@ fn run_desktop(ctx: &Ctx) {
                                 "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.updateUndoStatus",
                                 &diff_undo::undo_status_view(&ctx_w.workspace),
                             );
+                            let _ = eval_message(&proxy_w, &serde_json::json!({ "type": "clearChat" }));
+                            let restored = restored_messages(&ctx_w.workspace);
+                            maybe_notify_corrupt_session(&ctx_w.workspace, &proxy_w);
+                            let _ = eval_message(&proxy_w, &make_restore_messages(&ctx_w.workspace, restored));
                         }
                     }
+                }
+                // UI 표시 전용 키(language, outputVisibility.*) 이외의 런타임/연결/키 설정 변경 시 웜 데몬 재기동 (BUG-024).
+                let needs_engine_reload = applied.iter().any(|k| {
+                    k != "language" && !k.starts_with("outputVisibility.") && k != "workspace"
+                });
+                if needs_engine_reload && !engine_is_generating(&ctx_w) {
+                    shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
                 }
                 let _ = eval_call(
                     &proxy_w,
@@ -999,10 +1137,22 @@ fn run_desktop(ctx: &Ctx) {
                         &configured_ui_locale(&ctx_w.config_file).map(Value::from).unwrap_or(Value::Null),
                     );
                 }
-                // 헤더(모드 · 모델), 좌측 파일 탐색기 및 출력 표시 옵션을 새 설정으로 다시 채운다.
-                send_header(&ctx_w, &proxy_w);
-                send_workspace_tree(&ctx_w, &proxy_w);
+                // 출력 표시 옵션을 즉시 반영하고, 헤더(모드 · 모델)와 좌측 파일 탐색기 갱신은 백그라운드로 오프로드해 IPC 워커 블로킹을 막는다.
                 let _ = eval_message(&proxy_w, &output_visibility_message(&ctx_w.config_file));
+                let ctx_save = ctx_w.clone();
+                let proxy_save = proxy_w.clone();
+                thread::spawn(move || {
+                    send_header(&ctx_save, &proxy_save);
+                    send_workspace_tree(&ctx_save, &proxy_save);
+                });
+            }
+
+            // 웹뷰의 i18n:get 요청 응답 (언어 변경 직후 즉시 새 번들 · 로캘 전달).
+            for _ in take_messages(&ctx_w.ipc, &["i18n:get"]) {
+                if let Ok(st) = connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(&ctx_w.config_file))) {
+                    let loc = configured_ui_locale(&ctx_w.config_file).unwrap_or("ko-KR").to_string();
+                    let _ = eval_message(&proxy_w, &desktop_i18n_message(&st, &Some(loc)));
+                }
             }
 
             // 원본: importSettings — JSON 파일/붙여넣기 가져오기 모달 열기.
@@ -1198,8 +1348,7 @@ fn run_desktop(ctx: &Ctx) {
                 let files_arr = p["files"].as_array().cloned().unwrap_or_default();
                 let assembled_text = if !files_arr.is_empty() {
                     // 원본 웹뷰 📎 버튼/이미지 붙여넣기: `files: [{name, type, data}]` 를 `ui-attach` 로 조립.
-                    run_attach_files(&ctx_w.engine_bin, &ctx_w.workspace, &raw_text, &files_arr)
-                        .unwrap_or_else(|| raw_text.clone())
+                    attach_and_notify(&ctx_w, &proxy_w, &raw_text, &files_arr)
                 } else {
                     if !path.is_empty() {
                         let _ = run_attach(&ctx_w.engine_bin, &ctx_w.workspace, path);
@@ -1234,8 +1383,7 @@ fn run_desktop(ctx: &Ctx) {
                 let raw_text = qp["value"].as_str().unwrap_or("").to_string();
                 let files_arr = qp["files"].as_array().cloned().unwrap_or_default();
                 let assembled = if !files_arr.is_empty() {
-                    run_attach_files(&ctx_w.engine_bin, &ctx_w.workspace, &raw_text, &files_arr)
-                        .unwrap_or_else(|| raw_text.clone())
+                    attach_and_notify(&ctx_w, &proxy_w, &raw_text, &files_arr)
                 } else {
                     raw_text.clone()
                 };
@@ -1254,14 +1402,15 @@ fn run_desktop(ctx: &Ctx) {
                 }
             }
 
-            // 데스크톱 모드에서는 Think 모드를 항상 자동("auto")으로 유지한다.
-            for _st in take_messages(&ctx_w.ipc, &["setThinkMode"]) {
-                let _ = apply_think_mode(&ctx_w.config_file, "auto");
+            // 사고 수준 선택 — 설정에 저장한다. 다음 요청부터 엔진이 읽는다 (BUG-602).
+            // 저장하지 못해도 현재 값을 돌려줘 화면의 대기 표시를 푼다.
+            for st in take_messages(&ctx_w.ipc, &["setThinkMode"]) {
+                let mode = apply_think_mode(&ctx_w.config_file, st["mode"].as_str().unwrap_or(""));
                 let _ = eval_message(
                     &proxy_w,
                     &serde_json::json!({
                         "type": "settingsChanged",
-                        "thinkMode": desktop_think_mode_state(),
+                        "thinkMode": desktop_think_mode_state(&mode),
                     }),
                 );
             }
@@ -1550,9 +1699,6 @@ fn run_desktop(ctx: &Ctx) {
             }
 
             // 좌측 작업 폴더 & 파일 탐색기 패널 IPC 처리.
-            if !take_messages(&ctx_w.ipc, &["desktop:getWorkspaceTree"]).is_empty() {
-                send_workspace_tree(&ctx_w, &proxy_w);
-            }
             if !take_messages(&ctx_w.ipc, &["desktop:pickWorkspaceFolder"]).is_empty() {
                 if let Some(picked) = pick_folder_dialog(&ctx_w.workspace) {
                     if let Ok(new_ws) = switch_workspace(&ctx_w.config_file, &picked) {
@@ -1572,10 +1718,12 @@ fn run_desktop(ctx: &Ctx) {
                         for msg in run_session(&ctx_w.engine_bin, &ctx_w.workspace, "new", "", true) {
                             let _ = eval_message(&proxy_w, &msg);
                         }
+                        let _ = eval_message(&proxy_w, &serde_json::json!({ "type": "clearChat" }));
                         let restored = restored_messages(&ctx_w.workspace);
+                        maybe_notify_corrupt_session(&ctx_w.workspace, &proxy_w);
                         let _ = eval_message(
                             &proxy_w,
-                            &serde_json::json!({ "type": "restoreMessages", "value": restored }),
+                            &make_restore_messages(&ctx_w.workspace, restored),
                         );
                         let _ = eval_message(
                             &proxy_w,
@@ -1605,10 +1753,12 @@ fn run_desktop(ctx: &Ctx) {
                             for msg in run_session(&ctx_w.engine_bin, &ctx_w.workspace, "new", "", true) {
                                 let _ = eval_message(&proxy_w, &msg);
                             }
+                            let _ = eval_message(&proxy_w, &serde_json::json!({ "type": "clearChat" }));
                             let restored = restored_messages(&ctx_w.workspace);
+                            maybe_notify_corrupt_session(&ctx_w.workspace, &proxy_w);
                             let _ = eval_message(
                                 &proxy_w,
-                                &serde_json::json!({ "type": "restoreMessages", "value": restored }),
+                                &make_restore_messages(&ctx_w.workspace, restored),
                             );
                             let _ = eval_message(
                                 &proxy_w,
@@ -1670,7 +1820,7 @@ fn run_desktop(ctx: &Ctx) {
                                 shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
                                 let _ = eval_message(&proxy_w, &serde_json::json!({ "type": "clearChat" }));
                                 let restored = restored_messages(&ctx_w.workspace);
-                                let _ = eval_message(&proxy_w, &serde_json::json!({ "type": "restoreMessages", "value": restored }));
+                                let _ = eval_message(&proxy_w, &make_restore_messages(&ctx_w.workspace, restored));
                             }
                             let list = connect_engine::session::list_conversations(&sf);
                             let _ = eval_message(&proxy_w, &serde_json::json!({ "type": "sessionList", "sessions": list, "renameSupported": true }));
@@ -1727,12 +1877,41 @@ fn run_desktop(ctx: &Ctx) {
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:runUndo", "desktop:runRedo"]) {
                 let redo = m["type"] == "desktop:runRedo";
-                let res = diff_undo::run_undo_action(&ctx_w.workspace, redo);
+                let keep_diff_open = m["keepDiffOpen"].as_bool() == Some(true);
+                let cp_id = m["checkpointId"].as_str();
+                let force = m["force"].as_bool() == Some(true);
+                let skip = m["skip"].as_bool() == Some(true);
+                let res = diff_undo::run_undo_action_with_options(
+                    &ctx_w.workspace,
+                    redo,
+                    cp_id,
+                    force,
+                    skip,
+                );
                 let _ = eval_call(
                     &proxy_w,
                     "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.updateUndoStatus",
                     &res["status"],
                 );
+                let blocked = res["blocked"] == true;
+                if keep_diff_open || blocked {
+                    let target_cp = res["checkpointId"]
+                        .as_str()
+                        .or(cp_id)
+                        .unwrap_or("");
+                    let mut diff = diff_undo::undo_diff_view(&ctx_w.workspace, target_cp);
+                    if blocked {
+                        diff["blockedInfo"] = res.clone();
+                    } else if keep_diff_open {
+                        // 결과 안내가 창 뒤 채팅에만 남지 않게 Diff 창에도 싣는다 (N-04).
+                        diff["actionMessage"] = res["message"].clone();
+                    }
+                    let _ = eval_call(
+                        &proxy_w,
+                        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openDiffModal",
+                        &diff,
+                    );
+                }
                 let msg = res["message"].as_str().unwrap_or("");
                 let lvl = if res["ok"] == true { "info" } else { "warning" };
                 let _ = eval_message(&proxy_w, &notice(msg, if redo { "Redo" } else { "Undo" }, lvl));
@@ -1881,7 +2060,14 @@ fn run_desktop(ctx: &Ctx) {
                             &view,
                         );
                     }
-                    Err(e) => { let _ = eval_message(&proxy_w, &notice(&e, "MCP", "warning")); }
+                    Err(e) => {
+                        let _ = eval_call(
+                            &proxy_w,
+                            "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onMcpSaveError",
+                            &serde_json::json!({ "error": e }),
+                        );
+                        let _ = eval_message(&proxy_w, &notice(&e, "MCP", "warning"));
+                    }
                 }
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:toggleMcpServer"]) {
@@ -1960,8 +2146,9 @@ fn run_desktop(ctx: &Ctx) {
                 let title = m["title"].as_str().unwrap_or("");
                 let body = m["content"].as_str().unwrap_or("");
                 match mcp_brain::brain_save_note(&ctx_w.config_file, &ctx_w.workspace, rel, title, body) {
-                    Ok(_) => {
-                        let view = mcp_brain::brain_notes_view(&ctx_w.config_file, &ctx_w.workspace, "");
+                    Ok(saved) => {
+                        let mut view = mcp_brain::brain_notes_view(&ctx_w.config_file, &ctx_w.workspace, "");
+                        view["savedRelPath"] = saved["relPath"].clone();
                         let _ = eval_call(
                             &proxy_w,
                             "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onBrainNotesList",
@@ -2030,9 +2217,10 @@ fn run_desktop(ctx: &Ctx) {
                 sync_engine_ui_language(&ctx_w.config_file);
                 let ws_path = std::path::Path::new(&ctx_w.workspace);
                 let res = match serde_json::from_value::<connect_engine::agent_manager::AgentsConfig>(m["config"].clone()) {
-                    Ok(cfg) => match connect_engine::agent_manager::validate_agents_config(&cfg) {
+                    Ok(mut cfg) => match connect_engine::agent_manager::validate_agents_config(&cfg) {
                         Ok(()) => match connect_engine::agent_manager::save_agents_config(ws_path, &cfg) {
                             Ok(saved_path) => {
+                                connect_engine::agent_manager::normalize_agents_config(&mut cfg);
                                 let conflicts = connect_engine::agent_manager::detect_vram_conflicts(&cfg);
                                 let agent_cards = connect_engine::agent_manager::build_all_agent_cards(&cfg);
                                 let a2a_status = sync_local_a2a_server(&ctx_w.local_a2a, &cfg, &ctx_w.workspace);
@@ -2083,6 +2271,7 @@ fn run_desktop(ctx: &Ctx) {
             }
             for m in take_messages(&ctx_w.ipc, &["agentManager:testConnection"]) {
                 let agent_id = m["agentId"].as_str().unwrap_or("main_agent").to_string();
+                let req_seq = m.get("requestSeq").cloned().unwrap_or(Value::Null);
                 let srv_val = m["server"].clone();
                 let ws_str = ctx_w.workspace.clone();
                 let eng_bin = ctx_w.engine_bin.clone();
@@ -2091,6 +2280,7 @@ fn run_desktop(ctx: &Ctx) {
                     let payload = run_engine_agent_manager_cmd(&eng_bin, &ws_str, "test", &srv_val);
                     let wrapped = serde_json::json!({
                         "agentId": agent_id,
+                        "requestSeq": req_seq,
                         "ok": payload["ok"].as_bool().unwrap_or(false),
                         "result": payload.get("result").cloned().unwrap_or(payload),
                     });
@@ -2117,6 +2307,7 @@ fn run_desktop(ctx: &Ctx) {
             }
             for m in take_messages(&ctx_w.ipc, &["agentManager:discoverA2a"]) {
                 let agent_id = m["agentId"].as_str().unwrap_or("main_orchestrator").to_string();
+                let req_seq = m.get("requestSeq").cloned().unwrap_or(Value::Null);
                 let ws_str = ctx_w.workspace.clone();
                 let eng_bin = ctx_w.engine_bin.clone();
                 let proxy_t = proxy_w.clone();
@@ -2125,6 +2316,7 @@ fn run_desktop(ctx: &Ctx) {
                     let payload = run_engine_agent_manager_cmd(&eng_bin, &ws_str, "a2a-discover", &req_val);
                     let wrapped = serde_json::json!({
                         "agentId": agent_id,
+                        "requestSeq": req_seq,
                         "ok": payload["ok"].as_bool().unwrap_or(false),
                         "result": payload.get("result").cloned().unwrap_or(payload),
                     });
@@ -2142,6 +2334,7 @@ fn run_desktop(ctx: &Ctx) {
             }
             for m in take_messages(&ctx_w.ipc, &["agentManager:verifyA2a"]) {
                 let agent_id = m["agentId"].as_str().unwrap_or("main_orchestrator").to_string();
+                let req_seq = m.get("requestSeq").cloned().unwrap_or(Value::Null);
                 let ws_str = ctx_w.workspace.clone();
                 let eng_bin = ctx_w.engine_bin.clone();
                 let proxy_t = proxy_w.clone();
@@ -2151,6 +2344,7 @@ fn run_desktop(ctx: &Ctx) {
                     let recent_tasks = connect_engine::a2a::read_recent_a2a_tasks(25);
                     let wrapped = serde_json::json!({
                         "agentId": agent_id,
+                        "requestSeq": req_seq,
                         "ok": payload["ok"].as_bool().unwrap_or(false),
                         "result": payload.get("result").cloned().unwrap_or(payload),
                         "recentA2aTasks": recent_tasks,
@@ -2247,22 +2441,43 @@ fn run_desktop(ctx: &Ctx) {
     // 설정 `language` 가 ko/en 이면 공용 화면(`i18n:get` 응답)과 오버레이가 같은 로캘을 쓰도록 맨 앞에서 고정한다.
     // auto 는 비워 두어 웹뷰가 OS 로캘을 따른다.
     let locale_prelude = match configured_ui_locale(&ctx.config_file) {
-        Some(l) => format!("window.__connectLocale = \"{l}\";
-"),
+        Some(l) => format!("window.__connectLocale = \"{l}\";\n"),
         None => String::new(),
     };
+    let ver_prelude = format!("window.__connectAppVersion = \"{}\";\n", env!("CARGO_PKG_VERSION"));
+    let ws_name_init = std::path::Path::new(&ctx.workspace)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ctx.workspace.clone());
+    let ws_prelude = format!(
+        "window.__connectWorkspaceName = {};\n",
+        serde_json::to_string(&ws_name_init).unwrap_or_else(|_| "\"\"".into())
+    );
+    let mode_prelude = format!(
+        "window.__connectBootMode = \"{}\";\nwindow.__connectBootThinkMode = \"{}\";\n",
+        configured_mode(&ctx.config_file),
+        current_think_mode(&ctx.config_file)
+    );
     let init_script = format!(
-        "{locale_prelude}{}
-{}
-{}",
+        "{locale_prelude}{ver_prelude}{ws_prelude}{mode_prelude}{}\n{}\n{}",
         include_str!("overlay.js"),
         include_str!("overlay_enhancements.js"),
         include_str!("overlay_agent_manager.js")
     );
+    let html_bytes = Arc::new(html.into_bytes());
     let webview = WebViewBuilder::new()
         // Desktop 전용 덧씌움 — 공용 화면 자산은 고치지 않고 overlay.js + overlay_enhancements.js + overlay_agent_manager.js 를 순차 주입한다.
+        // BUG-015: about:blank(load_html) 대신 커스텀 origin 으로 서빙해 F5 새로고침 시 ready 를 안정적으로 재실행한다.
         .with_clipboard(true)
         .with_initialization_script(&init_script)
+        .with_custom_protocol("connectcode".into(), move |_id, _req| {
+            wry::http::Response::builder()
+                .status(200)
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(std::borrow::Cow::Owned((*html_bytes).clone()))
+                .unwrap()
+        })
         .with_ipc_handler(move |req: Request<String>| {
             let body = req.body().to_string();
             if let Ok(v) = serde_json::from_str::<Value>(&body) {
@@ -2277,10 +2492,10 @@ fn run_desktop(ctx: &Ctx) {
                 wake_worker(&ipc_wake);
             }
         })
+        .with_url("connectcode://localhost/")
         .build(&*window)
         .expect("webview creation failed");
-
-    webview.load_html(&html).expect("html load failed");
+    let _ = &webview;
     let engine_on_exit = ctx.engine.clone();
     let busy_on_exit = ctx.engine_busy.clone();
     let ws_on_exit = ctx.workspace_shared.clone();
@@ -2312,10 +2527,11 @@ fn run_desktop(ctx: &Ctx) {
                 *cf = ControlFlow::Exit;
                 std::process::exit(0);
             }
-            // A-4: 창 크기 변경 추적.
+            // A-4 / R-18: 창 크기 변경 추적 — 물리 픽셀이 아닌 논리 픽셀로 저장해 고DPI(125% 등)에서 배율 증폭을 막는다.
             Event::WindowEvent { event: WindowEvent::Resized(new_size), .. } => {
-                if new_size.width >= 400 && new_size.height >= 300 {
-                    *size_on_loop.lock().unwrap() = (new_size.width, new_size.height);
+                let sf = window_for_loop.scale_factor();
+                if let Some((lw, lh)) = physical_to_logical_window_size(new_size.width, new_size.height, sf) {
+                    *size_on_loop.lock().unwrap() = (lw, lh);
                 }
             }
             // D-04 / BUG-006 / BUG-012: 창 닫기 처리 — UI 스레드 블로킹(mutex/child.wait) 없이 즉시 종료.
@@ -2408,6 +2624,29 @@ fn sync_pending_queue_ui(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>
     );
 }
 
+/// 새로 열린 화면에 지난 대화 + 진행 중인 지시 + 이번 차례의 메시지를 순서대로 보낸다.
+fn replay_live_turn(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    let live = ctx.live_turn.lock().unwrap();
+    let session_file = desktop_session_file(&ctx.workspace);
+    let shown = connect_engine::session::active_display_messages(&session_file);
+    let prompt = ctx.latest_prompt.lock().unwrap().clone();
+    let shown = with_running_prompt(shown, &prompt);
+    let _ = eval_message(proxy, &make_restore_messages(&ctx.workspace, shown));
+    for message in live.messages() {
+        let _ = eval_message(proxy, message);
+    }
+    drop(live);
+    sync_pending_queue_ui(ctx, proxy);
+}
+
+/// 진행 중인 지시는 아직 세션 기록에 없을 수 있다 — 없으면 끝에 붙인다.
+fn with_running_prompt(mut shown: Vec<Value>, prompt: &str) -> Vec<Value> {
+    if !prompt.trim().is_empty() && !already_in_history(&shown, prompt) {
+        shown.push(serde_json::json!({ "role": "user", "content": prompt }));
+    }
+    shown
+}
+
 fn dispatch_prompt_now(
     ctx: &Ctx,
     proxy: &tao::event_loop::EventLoopProxy<Cmd>,
@@ -2416,8 +2655,11 @@ fn dispatch_prompt_now(
     mode: &str,
 ) {
     *ctx.latest_prompt.lock().unwrap() = text.to_string();
+    ctx.live_turn.lock().unwrap().clear();
     save_pending_draft(&ctx.workspace, text);
-    let control_file = format!("{}/control.json", ctx.workspace);
+    let control_file = desktop_control_file(&ctx.workspace)
+        .to_string_lossy()
+        .into_owned();
     let alive = engine_is_running(&ctx.engine);
     ctx.engine_busy.store(true, Ordering::SeqCst);
     let queued = ctx.pending_queue.lock().unwrap().len() as u32;
@@ -2447,6 +2689,30 @@ fn dispatch_prompt_now(
             *ctx.engine.lock().unwrap() = Some(child);
         } else {
             ctx.engine_busy.store(false, Ordering::SeqCst);
+            let _ = eval_message(
+                proxy,
+                &serde_json::json!({
+                    "type": "error",
+                    "message": "엔진 실행에 실패했습니다. 입력창에 프롬프트를 복원했습니다.",
+                }),
+            );
+            let _ = eval_message(
+                proxy,
+                &serde_json::json!({
+                    "type": "focusInput",
+                    "restoreText": text,
+                    "notice": "엔진 실행 실패 — 입력 복원됨",
+                }),
+            );
+            let _ = eval_message(
+                proxy,
+                &serde_json::json!({
+                    "type": "queue",
+                    "running": false,
+                    "queued": queued,
+                    "driveEnded": true,
+                }),
+            );
         }
     }
 }
@@ -2461,6 +2727,7 @@ fn interrupt_and_run_now(
     let _ = write_abort(&ctx.workspace);
     ctx.engine_busy.store(false, Ordering::SeqCst);
     if let Some(mut c) = ctx.engine.lock().unwrap().take() {
+        connect_engine::tools::kill_process_tree(c.id());
         let _ = c.kill();
     }
     // 이전 턴 스트림을 깨끗이 닫고 새 실행이 dropStreamAfterStop 에 걸리지 않게 해제한다.
@@ -2484,9 +2751,9 @@ fn enqueue_or_steer_running(
 ) {
     match mode {
         "inject" => {
-            let control_file = format!("{}/control.json", ctx.workspace);
+            let control_file = desktop_control_file(&ctx.workspace);
             let _ = connect_engine::control::write_prompt_with_id(
-                std::path::Path::new(&control_file),
+                &control_file,
                 assembled_text,
                 "inject",
                 prompt_id.as_deref(),
@@ -2509,13 +2776,51 @@ fn enqueue_or_steer_running(
 }
 
 fn stop_current_and_return_queue(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
-    // 엔진 프로세스 종료 — 조종 파일 abort. 세대를 먼저 올려 밀린 출력을 끊는다.
-    ctx.stop_epoch.fetch_add(1, Ordering::SeqCst);
+    // R-02: 먼저 조종 파일로 abort 를 보내 엔진이 부분 응답 + `[중단됨]` 을 session.json 에 저장하고
+    // streamEnd 를 내보낼 수 있게 최대 2000ms 기다린 뒤, 아직 살아 있거나 미저장일 때만 강제 종료한다.
     let _ = write_abort(&ctx.workspace);
-    ctx.engine_busy.store(false, Ordering::SeqCst);
+    let wait_deadline = std::time::Instant::now() + Duration::from_millis(2_000);
+    while ctx.engine_busy.load(Ordering::SeqCst) && std::time::Instant::now() < wait_deadline {
+        let exited = ctx
+            .engine
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|c| !matches!(c.try_wait(), Ok(None)))
+            .unwrap_or(true);
+        if exited {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let still_busy = ctx.engine_busy.swap(false, Ordering::SeqCst);
+    ctx.stop_epoch.fetch_add(1, Ordering::SeqCst);
     clear_pending_draft(&ctx.workspace);
+    let mut killed_engine = false;
     if let Some(mut c) = ctx.engine.lock().unwrap().take() {
-        let _ = c.kill();
+        let exited = matches!(c.try_wait(), Ok(Some(_)));
+        if !exited {
+            killed_engine = true;
+            connect_engine::tools::kill_process_tree(c.id());
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+    if still_busy {
+        let sf = desktop_session_file(&ctx.workspace);
+        // 엔진이 저장 전에 끝났으면 그 흔적(보낸 그대로의 지시)이 우선이다. 흔적이 없을 때만 보완한다.
+        if connect_engine::session::recover_interrupted_turns(&sf) == 0 {
+            let last_p = ctx.latest_prompt.lock().unwrap().clone();
+            if !last_p.trim().is_empty() {
+                let _ = connect_engine::session::append_aborted_turn(&sf, &last_p, "");
+            }
+        }
+        if killed_engine {
+            connect_engine::undo::UndoManager::mark_aborted_on_disk(
+                std::path::Path::new(&ctx.workspace),
+                "데스크톱에서 중지됨",
+            );
+        }
     }
     let returned = remove_pending_items(&ctx.pending_queue, None);
     if !returned.is_empty() {
@@ -2542,6 +2847,55 @@ fn stop_current_and_return_queue(ctx: &Ctx, proxy: &tao::event_loop::EventLoopPr
     sync_pending_queue_ui(ctx, proxy);
 }
 
+#[cfg(test)]
+fn is_desktop_test_temp_path(p: &std::path::Path) -> bool {
+    let norm = |path: &std::path::Path| -> String {
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let s = abs.to_string_lossy().replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+        if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+    };
+    let tmp = norm(&std::env::temp_dir());
+    let cand = norm(p);
+    cand == tmp || cand.starts_with(&format!("{tmp}\\")) || cand.starts_with(&format!("{tmp}/"))
+}
+
+#[cfg(test)]
+fn test_isolated_desktop_data_root() -> &'static std::path::PathBuf {
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let p = std::env::temp_dir().join(format!("connect-desktop-test-data-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&p);
+        p
+    })
+}
+
+/// 모든 엔진 자식 프로세스 생성을 일원화한다(테스트에서는 실제 `%USERPROFILE%\Connect Code` 접근을 원천 차단).
+fn engine_command(engine_bin: &std::path::Path) -> Command {
+    let mut cmd = Command::new(engine_bin);
+    workspace_ops::hide_console_window(&mut cmd);
+    #[cfg(test)]
+    {
+        let valid_override = std::env::var_os(connect_engine::session::DATA_DIR_VAR)
+            .filter(|v| !v.is_empty())
+            .map(|v| is_desktop_test_temp_path(std::path::Path::new(&v)))
+            .unwrap_or(false);
+        if !valid_override {
+            cmd.env(
+                connect_engine::session::DATA_DIR_VAR,
+                test_isolated_desktop_data_root(),
+            );
+        }
+        let outside_log_dir = std::env::var_os(connect_engine::session::LOG_DIR_VAR)
+            .map(|v| !is_desktop_test_temp_path(std::path::Path::new(&v)))
+            .unwrap_or(false);
+        if outside_log_dir {
+            cmd.env_remove(connect_engine::session::LOG_DIR_VAR);
+        }
+    }
+    cmd
+}
+
 fn start_engine(
     ctx: &Ctx,
     proxy: &tao::event_loop::EventLoopProxy<Cmd>,
@@ -2551,15 +2905,18 @@ fn start_engine(
     let session_file = desktop_session_file(&ctx.workspace)
         .to_string_lossy()
         .into_owned();
-    let control_file = format!("{}/control.json", ctx.workspace);
-    let _ = std::fs::remove_file(&control_file);
-    let _ = std::fs::remove_dir_all(format!("{}/control.inbox", ctx.workspace));
+    let control_path = desktop_control_file(&ctx.workspace);
+    let control_file = control_path.to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(&control_path);
+    let _ = std::fs::remove_dir_all(control_path.with_extension("inbox"));
+    // 레거시 <workspace>/control.inbox 가 남아 있다면 정리한다.
+    let _ = std::fs::remove_file(std::path::Path::new(&ctx.workspace).join("control.json"));
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&ctx.workspace).join("control.inbox"));
     // D-02: 세션 파일 유지 — 두 번째 질문도 앞 대화를 기억함.
 
-    let mut cmd = Command::new(&ctx.engine_bin);
-    workspace_ops::hide_console_window(&mut cmd);
+    let mut cmd = engine_command(&ctx.engine_bin);
     cmd.arg("run")
-        .arg(prompt)
+        .arg("-")
         .arg("--session")
         .arg(&session_file)
         .arg("--queue-control-file")
@@ -2569,8 +2926,6 @@ fn start_engine(
         .arg(&ctx.workspace)
         .arg("--config")
         .arg(&ctx.config_file)
-        .arg("--think")
-        .arg("auto")
         .arg("--daemon")
         .arg("--output-format")
         .arg("webview")
@@ -2580,10 +2935,23 @@ fn start_engine(
         cmd.arg("--prompt-id").arg(pid);
     }
     let mut child = cmd
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        if stdin.write_all(prompt.as_bytes()).is_err() || stdin.flush().is_err() {
+            connect_engine::tools::kill_process_tree(child.id());
+            let _ = child.kill();
+            return None;
+        }
+    } else {
+        connect_engine::tools::kill_process_tree(child.id());
+        let _ = child.kill();
+        return None;
+    }
 
     *ctx.latest_prompt.lock().unwrap() = prompt.to_string();
 
@@ -2623,11 +2991,23 @@ fn start_engine(
                         let js = format!(
                             "window.__onMessage && window.__onMessage('{escaped}')"
                         );
-                        let (tx, rx) = mpsc::channel();
-                        let _ = proxy.send_event(Cmd::Eval(js, tx));
-                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                        {
+                            // 기록과 전달을 한 잠금 안에서 한다 — 새로고침의 재전송과 섞이면
+                            // 같은 줄이 두 번 그려진다 (BUG-606).
+                            let mut live = ctx_for_tree.live_turn.lock().unwrap();
+                            live.record(&augmented);
+                            let (tx, rx) = mpsc::channel();
+                            let _ = proxy.send_event(Cmd::Eval(js, tx));
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
                         if is_stream_end {
                             clear_pending_draft(&ctx_for_tree.workspace);
+                            // BUG-002: Undo/Redo 상태를 queue(driveEnded) 보다 먼저 갱신해 툴바 Undo 버튼 지연을 없앤다.
+                            let _ = eval_call(
+                                &proxy,
+                                "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.updateUndoStatus",
+                                &diff_undo::undo_status_view(&ctx_for_tree.workspace),
+                            );
                             ctx_for_tree.engine_busy.store(false, Ordering::SeqCst);
                             wake_worker(&ctx_for_tree.ipc_wake);
                             let remaining = ctx_for_tree.pending_queue.lock().unwrap().len() as u32;
@@ -2641,11 +3021,6 @@ fn start_engine(
                                 }),
                             );
                             send_workspace_tree(&ctx_for_tree, &proxy);
-                            let _ = eval_call(
-                                &proxy,
-                                "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.updateUndoStatus",
-                                &diff_undo::undo_status_view(&ctx_for_tree.workspace),
-                            );
                         }
                         if needs_attention {
                             let hwnd = *ctx_for_tree.window_hwnd.lock().unwrap();
@@ -2685,6 +3060,44 @@ fn start_engine(
 /// 공용 경로에 아직 파일이 없고 레거시 위치(`<workspace>/session.json` 또는
 /// `%USERPROFILE%/.connect-code/workspaces/<slug>-<key>/session.json`)에 기존 대화가 있으면
 /// 1회 비파괴 복사로 이어받는다.
+fn desktop_control_file(workspace: &str) -> std::path::PathBuf {
+    let ws = std::path::PathBuf::from(workspace);
+    let data_dir_set = std::env::var_os(connect_engine::session::DATA_DIR_VAR)
+        .is_some_and(|v| !v.is_empty());
+    if cfg!(test) && !data_dir_set {
+        return ws.join("control.json");
+    }
+    let session_path = connect_engine::session::session_file_for(&Some(ws));
+    let dir = session_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| connect_engine::session::ensure_shared_home_layout().join("runtime"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("control-{}.json", std::process::id()))
+}
+
+/// 설정의 실행 모드 — 없거나 모르는 값이면 `auto`.
+fn configured_mode(config_file: &str) -> String {
+    read_config_json(config_file)["mode"]
+        .as_str()
+        .filter(|m| connect_engine::schema::OPERATION_MODES.contains(m))
+        .unwrap_or("auto")
+        .to_string()
+}
+
+fn detect_corrupt_config(config_file: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(config_file).ok()?;
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(v) if v.is_object() => None,
+        Ok(_) => Some("config.json 최상위는 JSON 객체여야 합니다.".to_string()),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
 fn desktop_session_file(workspace: &str) -> std::path::PathBuf {
     let ws = std::path::PathBuf::from(workspace);
     let data_dir_set = std::env::var_os(connect_engine::session::DATA_DIR_VAR)
@@ -2722,7 +3135,26 @@ fn desktop_session_file(workspace: &str) -> std::path::PathBuf {
 /// 세션 파일의 마지막 대화를 화면용 목록으로 — 원본 `restoreMessages` 의 `value`.
 /// 사용자 글과 비서의 답만 싣는다. system 과 도구 원문은 화면에 그리지 않는다.
 fn restored_messages(workspace: &str) -> Vec<Value> {
-    connect_engine::session::active_display_messages(&desktop_session_file(workspace))
+    let session_file = desktop_session_file(workspace);
+    connect_engine::session::recover_interrupted_turns(&session_file);
+    connect_engine::session::active_display_messages(&session_file)
+}
+
+/// 미완료 입력이 대화의 마지막 사용자 지시로 이미 남아 있는가.
+fn already_in_history(messages: &[Value], draft: &str) -> bool {
+    messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .is_some_and(|content| content.trim() == draft.trim())
+}
+
+fn maybe_notify_corrupt_session(workspace: &str, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    let sf = desktop_session_file(workspace);
+    if let Some(msg) = connect_engine::session::take_corrupt_notice(&sf) {
+        let _ = eval_message(proxy, &notice(&msg, "세션 복구", "warning"));
+    }
 }
 
 /// 창이 닫힐 때 엔진을 함께 끝낸다. 승인 대기 중인 엔진은 스스로 끝나지 않아
@@ -2762,8 +3194,7 @@ fn run_session(
     list: bool,
 ) -> Vec<Value> {
     let session_file = desktop_session_file(workspace);
-    let mut cmd = Command::new(engine_bin);
-    workspace_ops::hide_console_window(&mut cmd);
+    let mut cmd = engine_command(engine_bin);
     if list {
         cmd.arg("ui-sessions");
     } else {
@@ -2854,11 +3285,10 @@ fn engine_is_generating(ctx: &Ctx) -> bool {
 /// D-2: 상주 데몬 엔진에 shutdown 제어 메시지를 보내고 깔끔하게 종료한다.
 fn shutdown_warm_engine(workspace: &str, engine: &EngineCell, busy: &Arc<AtomicBool>) {
     busy.store(false, Ordering::SeqCst);
-    let control_file = format!("{workspace}/control.json");
-    let stem = control_file.strip_suffix(".json").unwrap_or(&control_file);
-    let inbox = format!("{stem}.inbox");
+    let control_file = desktop_control_file(workspace);
+    let inbox = control_file.with_extension("inbox");
     if std::fs::create_dir_all(&inbox).is_ok() {
-        let path = format!("{inbox}/shutdown-{}.json", uuid::Uuid::new_v4().simple());
+        let path = inbox.join(format!("shutdown-{}.json", uuid::Uuid::new_v4().simple()));
         let _ = std::fs::write(&path, r#"{"shutdown":true}"#);
     }
     stop_engine(engine);
@@ -2941,6 +3371,7 @@ fn clear_pending_draft(workspace: &str) {
 /// 먼저 `fetch_models` + `resolve_and_sync_model` 을 실행해 모델이 비어 있으면 자동 선택한 뒤
 /// `init` 과 `modelsList` 를 순서대로 보내 `#modelSelect` 가 빈 값으로 덮어써지지 않게 한다.
 fn send_header(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) -> Vec<String> {
+    *ctx.last_models_fetch_at.lock().unwrap() = Some(std::time::Instant::now());
     let (models, fetch_err) = fetch_models_detailed(&ctx.engine_bin, &ctx.config_file, &ctx.workspace);
     *ctx.last_models_fetch_at.lock().unwrap() = Some(std::time::Instant::now());
     let selected = resolve_and_sync_model(&ctx.config_file, &models);
@@ -2953,7 +3384,27 @@ fn send_header(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) -> Vec<S
         .filter(|m| connect_engine::schema::OPERATION_MODES.contains(m))
         .unwrap_or("auto");
     let profile = active_profile_object(&ctx.config_file);
-    let _ = eval_message(proxy, &make_desktop_init(&profile, mode));
+    let think = current_think_mode(&ctx.config_file);
+    let _ = eval_message(
+        proxy,
+        &make_desktop_init_with_ctx(
+            &profile,
+            mode,
+            configured_context_max_tokens(&ctx.config_file),
+            &think,
+        ),
+    );
+    // 위 메시지를 만드는 사이에 사용자가 사고 수준을 바꿨으면 화면을 다시 맞춘다 (BUG-006).
+    let think_now = current_think_mode(&ctx.config_file);
+    if think_now != think {
+        let _ = eval_message(
+            proxy,
+            &serde_json::json!({
+                "type": "settingsChanged",
+                "thinkMode": desktop_think_mode_state(&think_now),
+            }),
+        );
+    }
     let _ = eval_message(
         proxy,
         &connect_engine::webview_protocol::make_models_list(&models, &selected),
@@ -2982,6 +3433,7 @@ fn save_api_key_secret_for(config_file: &str, workspace: &str, profile: Option<&
     if key.is_empty() {
         return;
     }
+    let _ = workspace;
     let write_to = |dir: &std::path::Path| {
         let mut store = connect_engine::config::SecretStore::load(dir);
         if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2993,16 +3445,26 @@ fn save_api_key_secret_for(config_file: &str, workspace: &str, profile: Option<&
         }
         let _ = store.save(dir);
     };
-    let ws = std::path::Path::new(workspace);
-    write_to(ws);
+    // BUG-025: 작업공간(`<workspace>/.connect-code/secrets.json`)에는 API 키를 저장하지 않는다.
+    // 설정 폴더(`<data_root>` / `%APPDATA%/connect-code`)와 공유 시크릿 저장소만 사용한다.
     if let Some(cfg_dir) = std::path::Path::new(config_file).parent() {
-        if !cfg_dir.as_os_str().is_empty() && cfg_dir != ws {
+        if !cfg_dir.as_os_str().is_empty() {
             write_to(cfg_dir);
         }
     }
-    let data_dir_set = std::env::var_os(connect_engine::session::DATA_DIR_VAR)
-        .is_some_and(|v| !v.is_empty());
-    if !cfg!(test) || data_dir_set {
+    let data_dir_valid = std::env::var_os(connect_engine::session::DATA_DIR_VAR)
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            #[cfg(test)]
+            { is_desktop_test_temp_path(std::path::Path::new(&v)) }
+            #[cfg(not(test))]
+            {
+                let _ = v;
+                true
+            }
+        })
+        .unwrap_or(false);
+    if !cfg!(test) || data_dir_valid {
         let mut shared = connect_engine::config::SecretStore::load_shared();
         if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
             shared.set_profile_api_key(p, key);
@@ -3017,8 +3479,7 @@ fn save_api_key_secret_for(config_file: &str, workspace: &str, profile: Option<&
 /// 멀티에이전트 관리 모드 비동기 명령(연결 테스트 · 모델 조회)을 엔진 CLI `ui-agent-manager` 로 위임 실행.
 fn run_engine_agent_manager_cmd(engine_bin: &std::path::Path, workspace: &str, action: &str, payload: &Value) -> Value {
     use std::io::Write;
-    let mut cmd = Command::new(engine_bin);
-    workspace_ops::hide_console_window(&mut cmd);
+    let mut cmd = engine_command(engine_bin);
     let mut child = match cmd
         .arg("ui-agent-manager")
         .arg(action)
@@ -3082,7 +3543,7 @@ fn save_api_key_secret(config_file: &str, workspace: &str, api_key: &str) {
     }
 }
 
-/// 기동 시 양쪽 시크릿 저장소를 동기화하고 레거시 평문 Base64 항목을 Windows DPAPI 로 업그레이드한다(D-1).
+/// 기동 시 레거시 작업공간 키가 있고 공용 설정 폴더에 없을 때만 1회 단방향 이관하고 Windows DPAPI 로 업그레이드한다(D-1 · BUG-025).
 fn sync_api_key_secret(config_file: &str, workspace: &str) {
     let ws = std::path::Path::new(workspace);
     let mut ws_store = connect_engine::config::SecretStore::load(ws);
@@ -3105,10 +3566,8 @@ fn sync_api_key_secret(config_file: &str, workspace: &str) {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
     });
-    match (ws_key, cfg_key) {
-        (Some(k), None) => save_api_key_secret(config_file, workspace, &k),
-        (None, Some(k)) => save_api_key_secret(config_file, workspace, &k),
-        _ => {}
+    if let (Some(k), None) = (ws_key, cfg_key) {
+        save_api_key_secret(config_file, workspace, &k);
     }
 }
 
@@ -3146,13 +3605,15 @@ fn lookup_profile_secret_key(config_file: &str, workspace: &str, profile: Option
 /// 설정된 모델이 비어 있거나 서버 목록에 없으면 활성 프로필 이름과 일치하는 모델(또는 첫 번째 모델)을
 /// 자동 선택하여 `config.json` 최상위 `"model"` 및 활성 프로필의 `"model"` 에 동기화한다.
 fn resolve_and_sync_model(config_file: &str, models: &[String]) -> String {
+    let _guard = config_file::lock();
     let mut cfg = read_config_json(config_file);
     let current = cfg["model"]
         .as_str()
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    if models.is_empty() {
+    // 손상된 설정은 사용자가 복구할 때까지 덮어쓰지 않는다.
+    if models.is_empty() || detect_corrupt_config(config_file).is_some() {
         return current;
     }
     if !current.is_empty() && models.iter().any(|m| m == &current) {
@@ -3191,7 +3652,7 @@ fn resolve_and_sync_model(config_file: &str, models: &[String]) -> String {
             }
         }
     }
-    let _ = std::fs::write(config_file, cfg.to_string());
+    let _ = config_file::replace(config_file, &cfg.to_string());
     chosen
 }
 
@@ -3208,7 +3669,7 @@ fn eval_call(proxy: &tao::event_loop::EventLoopProxy<Cmd>, function: &str, arg: 
 
 /// G-08: 엔진 `ui-attach` 를 태워 파일을 작업공간에 복사하고 `attachment` 이벤트를 얻는다.
 fn run_attach(engine_bin: &std::path::Path, workspace: &str, path: &str) -> Value {
-    let out = workspace_ops::hide_console_window(&mut Command::new(engine_bin))
+    let out = engine_command(engine_bin)
         .arg("ui-attach")
         .arg("--attach-input")
         .arg(path)
@@ -3264,8 +3725,7 @@ fn fetch_models_detailed(
     config_file: &str,
     workspace: &str,
 ) -> (Vec<String>, Option<String>) {
-    let mut cmd = Command::new(engine_bin);
-    workspace_ops::hide_console_window(&mut cmd);
+    let mut cmd = engine_command(engine_bin);
     cmd.arg("models").arg("--config").arg(config_file);
     if !workspace.trim().is_empty() {
         cmd.arg("--cwd").arg(workspace);
@@ -3371,8 +3831,7 @@ fn test_profile_connection(
         config_file.to_string()
     };
 
-    let mut cmd = Command::new(engine_bin);
-    workspace_ops::hide_console_window(&mut cmd);
+    let mut cmd = engine_command(engine_bin);
     cmd.arg("doctor")
         .arg("--config")
         .arg(&cfg_arg)
@@ -3610,6 +4069,97 @@ fn output_visibility_message(config_file: &str) -> Value {
 }
 
 /// 전체 설정 저장 — 핵심 키(열거·스킴 검증 + API 키 SecretStore 분리)와
+/// 설정 화면 스키마 한 항목의 형식·범위.
+#[derive(Debug, Clone, PartialEq)]
+enum SettingRule {
+    Boolean,
+    Number { min: Option<f64>, max: Option<f64>, optional: bool },
+}
+
+/// 설정 화면(`overlay.js` 의 `SCHEMA`)에서 읽은 규칙 — 형식·범위의 출처를 하나로 둔다.
+fn setting_rules() -> &'static std::collections::BTreeMap<String, SettingRule> {
+    static RULES: std::sync::OnceLock<std::collections::BTreeMap<String, SettingRule>> =
+        std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        let line = regex::Regex::new(r#"\{ cat: "[^"]+", key: "([^"]+)", type: "(number|boolean)"([^\n]*)"#)
+            .expect("고정 정규식");
+        let bound = |rest: &str, name: &str| -> Option<f64> {
+            regex::Regex::new(&format!(r"\b{name}: (-?[0-9.]+)"))
+                .ok()?
+                .captures(rest)?
+                .get(1)?
+                .as_str()
+                .parse()
+                .ok()
+        };
+        line.captures_iter(include_str!("overlay.js"))
+            .map(|c| {
+                let rest = &c[3];
+                let rule = if &c[2] == "boolean" {
+                    SettingRule::Boolean
+                } else {
+                    SettingRule::Number {
+                        min: bound(rest, "min"),
+                        max: bound(rest, "max"),
+                        optional: rest.contains("optional: true"),
+                    }
+                };
+                (c[1].to_string(), rule)
+            })
+            .collect()
+    })
+}
+
+fn setting_problem(rule: &SettingRule, value: &Value) -> Option<String> {
+    match rule {
+        SettingRule::Boolean => (!value.is_boolean()).then(|| "true 또는 false 여야 합니다".to_string()),
+        SettingRule::Number { min, max, optional } => {
+            if *optional && (value.is_null() || value.as_str() == Some("")) {
+                return None;
+            }
+            let Some(n) = value.as_f64() else {
+                return Some("숫자여야 합니다".to_string());
+            };
+            if let Some(min) = min.filter(|m| n < *m) {
+                return Some(format!("{min} 이상이어야 합니다"));
+            }
+            max.filter(|m| n > *m).map(|max| format!("{max} 이하여야 합니다"))
+        }
+    }
+}
+
+/// `path` 의 값을 지우고, 비게 된 상위 객체도 지운다.
+fn remove_setting(root: &mut Value, path: &[&str]) {
+    let Some((head, tail)) = path.split_first() else { return };
+    let Some(map) = root.as_object_mut() else { return };
+    if tail.is_empty() {
+        map.remove(*head);
+        return;
+    }
+    if let Some(child) = map.get_mut(*head) {
+        remove_setting(child, tail);
+        if child.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+            map.remove(*head);
+        }
+    }
+}
+
+/// 스키마에 어긋나는 값을 빼고 그 이유를 돌려준다 — 저장하면 같은 설정 파일을 쓰는
+/// CLI 가 읽지 못하거나, 조용히 기본값으로 돌아간다 (`BUG-007`).
+fn drop_invalid_settings(values: &mut Value) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (key, rule) in setting_rules() {
+        let path: Vec<&str> = key.split('.').collect();
+        let found = path.iter().try_fold(&*values, |node, part| node.get(*part));
+        let Some(value) = found else { continue };
+        if let Some(problem) = setting_problem(rule, value) {
+            problems.push(format!("{key}={value} ({problem})"));
+            remove_setting(values, &path);
+        }
+    }
+    problems
+}
+
 /// VS Code 전체 설정 키(`generation.*`, `runtime.*`, `contextWindow.*`, `outputVisibility.*`,
 /// `goal.*`, `plan.*`, `hooks.*`, `integrations.*`, `secondBrain.*`, `skills.*` 등)를 함께 저장한다.
 fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>, Vec<String>) {
@@ -3629,7 +4179,7 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
     connect_engine::config::expand_dotted_keys(&mut incoming);
 
     let mut applied = Vec::new();
-    let mut rejected = Vec::new();
+    let mut rejected = drop_invalid_settings(&mut incoming);
     for key in ["engine", "baseUrl", "model", "permissionMode", "mode", "language", "outputLanguage"] {
         let Some(v) = incoming[key].as_str() else { continue };
         let ok = match key {
@@ -3672,6 +4222,7 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
         "contextStore",
         "toolOutput",
         "retry",
+        "compaction",
         "outputVisibility",
         "goal",
         "plan",
@@ -3819,6 +4370,7 @@ fn apply_select(config_file: &str, m: &Value) -> std::io::Result<()> {
         _ => return Ok(()),
     };
     let Some(v) = m[key].as_str() else { return Ok(()) };
+    let _guard = config_file::lock();
     let raw = std::fs::read_to_string(config_file)?;
     let mut cfg: Value = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
     cfg[key] = serde_json::json!(v);
@@ -3840,13 +4392,12 @@ fn apply_select(config_file: &str, m: &Value) -> std::io::Result<()> {
             }
         }
     }
-    std::fs::write(config_file, cfg.to_string())
+    config_file::replace(config_file, &cfg.to_string())
 }
 
 fn write_abort(workspace: &str) -> std::io::Result<()> {
-    let control_file = format!("{workspace}/control.json");
-    let stem = control_file.strip_suffix(".json").unwrap_or(&control_file);
-    let inbox = format!("{stem}.inbox");
+    let control_file = desktop_control_file(workspace);
+    let inbox = control_file.with_extension("inbox");
     let _ = std::fs::create_dir_all(&inbox);
     let name = format!(
         "{}-{}.json",
@@ -3856,7 +4407,7 @@ fn write_abort(workspace: &str) -> std::io::Result<()> {
             .as_nanos(),
         uuid::Uuid::new_v4().simple()
     );
-    let path = format!("{inbox}/{name}");
+    let path = inbox.join(name);
     let payload = serde_json::json!({
         "prompts": [{ "text": " ", "mode": "abort-redirect" }]
     });
@@ -3926,8 +4477,31 @@ fn last_user_prompt(workspace: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// VS Code 평탄 점표기(`connectCode.model`, `connectCode.permissions.defaultMode` 등)를 중첩 JSON 으로 정규화한다 (`BUG-016`).
+fn normalize_imported_settings_map(raw: &Value) -> Value {
+    let mut flat = serde_json::Map::new();
+    if let Some(obj) = raw.as_object() {
+        for (k, v) in obj {
+            let stripped = k.strip_prefix("connectCode.").unwrap_or(k.as_str());
+            if stripped == "permissions.defaultMode" && !obj.contains_key("permissionMode") && !obj.contains_key("connectCode.permissionMode") {
+                flat.insert("permissionMode".to_string(), v.clone());
+            } else {
+                flat.insert(stripped.to_string(), v.clone());
+            }
+        }
+    }
+    let mut val = Value::Object(flat);
+    connect_engine::config::expand_dotted_keys(&mut val);
+    if val.get("permissionMode").is_none() {
+        if let Some(dm) = val.pointer("/permissions/defaultMode").cloned() {
+            val["permissionMode"] = dm;
+        }
+    }
+    val
+}
+
 /// 설정 가져오기 (`importSettings`) — VS Code 백업(`type: "connect-code-settings"`),
-/// `connectCode` 래핑, 또는 일반 중첩/점표기 JSON 을 파싱·검증해 현재 설정에 병합한다.
+/// `connectCode` 래핑, 평탄 `"connectCode.*"` 점표기, 또는 일반 중첩/점표기 JSON 을 파싱·검증해 현재 설정에 병합한다.
 fn import_settings_json(
     config_file: &str,
     workspace: &str,
@@ -3939,16 +4513,35 @@ fn import_settings_json(
         return Err("설정 JSON 최상위는 객체여야 합니다.".to_string());
     }
     let inner = if parsed.get("type").and_then(|v| v.as_str()) == Some("connect-code-settings") {
-        parsed
+        let raw_settings = parsed
             .get("settings")
             .filter(|v| v.is_object())
-            .ok_or_else(|| "VS Code 설정 파일에 'settings' 객체가 없습니다.".to_string())?
+            .ok_or_else(|| "VS Code 설정 파일에 'settings' 객체가 없습니다.".to_string())?;
+        normalize_imported_settings_map(raw_settings)
     } else if let Some(sc) = parsed.get("connectCode").filter(|v| v.is_object()) {
-        sc
+        normalize_imported_settings_map(sc)
     } else {
-        &parsed
+        normalize_imported_settings_map(&parsed)
     };
-    let (applied, rejected) = save_settings(config_file, workspace, inner);
+    let (applied, mut rejected) = save_settings(config_file, workspace, &inner);
+    if let Some(obj) = inner.as_object() {
+        const KNOWN_TOP: &[&str] = &[
+            "engine", "baseUrl", "model", "permissionMode", "mode", "language", "outputLanguage",
+            "apiKey", "workspace", "clearWorkspace", "advanced",
+            "requestTimeout", "requestTimeoutMs", "maxContextFiles",
+            "profiles", "activeProfile", "activeProfileId", "generation", "anthropic",
+            "smartRouter", "permissions", "memory", "runtime", "completionVerification",
+            "ambiguityGate", "contextWindow", "contextStore", "toolOutput", "retry",
+            "compaction", "outputVisibility", "goal", "plan", "planFirst", "backgroundTasks",
+            "parallelAgents", "multiEdit", "hooks", "integrations", "secondBrain", "skills", "tools",
+        ];
+        for k in obj.keys() {
+            let top = k.split('.').next().unwrap_or(k.as_str());
+            if !KNOWN_TOP.contains(&top) && !applied.iter().any(|a| a == top) {
+                rejected.push(format!("ignored:{k}"));
+            }
+        }
+    }
     if applied.is_empty() && !rejected.is_empty() {
         return Err(rejected.join(", "));
     }
@@ -3956,40 +4549,102 @@ fn import_settings_json(
 }
 
 /// 데스크톱 모드 Think 상태 — 웹뷰(`main.js::renderThinkMode`) 계약에 맞춰 항상 `"auto"` 를 돌려준다.
-fn desktop_think_mode_state() -> Value {
+fn desktop_think_mode_state(configured: &str) -> Value {
     serde_json::json!({
-        "configuredMode": "auto",
+        "configuredMode": configured,
         "alwaysBudget": 32768,
         "availability": "supported",
-        "reason": "desktop-auto",
+        "reason": "configured",
         "appliesTo": "next-run",
     })
 }
 
-/// 데스크톱 `init` 메시지 — 항상 `thinkMode: auto` 를 함께 싣는다.
-fn make_desktop_init(profile: &Value, mode: &str) -> Value {
+fn configured_context_max_tokens(config_file: &str) -> Option<u64> {
+    let mut cfg = read_config_json(config_file);
+    connect_engine::config::expand_dotted_keys(&mut cfg);
+    cfg["contextWindow"]["maxTokens"]
+        .as_u64()
+        .or_else(|| cfg["contextTokens"].as_u64())
+        .filter(|&n| n > 0)
+}
+
+/// 데스크톱 `init` 메시지 — 설정된 사고 수준과 `contextMaxTokens` 를 함께 싣는다.
+fn make_desktop_init_with_ctx(
+    profile: &Value,
+    mode: &str,
+    context_max_tokens: Option<u64>,
+    think: &str,
+) -> Value {
     let mut msg = connect_engine::webview_protocol::make_init(
         profile,
         mode,
         env!("CARGO_PKG_VERSION"),
-        None,
+        context_max_tokens,
         None,
     );
-    msg["thinkMode"] = desktop_think_mode_state();
+    msg["thinkMode"] = desktop_think_mode_state(think);
     msg
 }
 
-/// Think 모드 조회/저장 (`setThinkMode`) — 데스크톱 모드에서는 항상 자동(`"auto"`)으로 유지한다.
-#[allow(dead_code)]
-fn current_think_mode(_config_file: &str) -> String {
-    "auto".to_string()
+#[cfg(test)]
+fn make_desktop_init(profile: &Value, mode: &str) -> Value {
+    make_desktop_init_with_ctx(profile, mode, None, "auto")
 }
 
-fn apply_think_mode(config_file: &str, _requested: &str) -> String {
-    let mut cfg = read_config_json(config_file);
-    cfg["think"] = Value::String("auto".to_string());
-    let _ = std::fs::write(config_file, cfg.to_string());
-    "auto".to_string()
+fn make_restore_messages(workspace: &str, restored: Vec<Value>) -> Value {
+    let estimated_tokens = if restored.is_empty() {
+        0
+    } else {
+        let session_file = desktop_session_file(workspace);
+        let full_history = connect_engine::session::export_record(&session_file)
+            .and_then(|rec| rec["messages"].as_array().cloned())
+            .unwrap_or_default();
+        let msgs = if full_history.is_empty() {
+            &restored
+        } else {
+            &full_history
+        };
+        connect_engine::compact::ContextCompactor::new(Default::default()).total_tokens(msgs)
+    };
+    serde_json::json!({
+        "type": "restoreMessages",
+        "value": restored,
+        "estimatedTokens": estimated_tokens,
+    })
+}
+
+/// 화면의 사고 수준 선택지.
+const THINK_MODES: [&str; 5] = ["off", "auto", "low", "medium", "xhigh"];
+
+/// 설정의 사고 수준을 화면 선택지로 — 없거나 모르는 값이면 `auto`.
+fn current_think_mode(config_file: &str) -> String {
+    let configured = read_config_json(config_file)["think"].as_str().unwrap_or("").to_string();
+    match configured.as_str() {
+        "max" | "high" => "xhigh".to_string(),
+        "mid" => "medium".to_string(),
+        other if THINK_MODES.contains(&other) => other.to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+/// 설정에 사고 수준이 없으면 화면이 보이는 값(`auto`)을 적는다 — 적지 않으면 엔진은
+/// 사고를 요청하지 않아 화면과 달라진다.
+fn seed_think_mode(config_file: &str) {
+    if read_config_json(config_file)["think"].as_str().is_none() {
+        apply_think_mode(config_file, "auto");
+    }
+}
+
+/// 고른 사고 수준을 설정에 저장하고 저장된 값을 돌려준다. 선택지가 아니거나 설정이
+/// 손상됐으면 아무것도 쓰지 않는다.
+fn apply_think_mode(config_file: &str, requested: &str) -> String {
+    if THINK_MODES.contains(&requested) && detect_corrupt_config(config_file).is_none() {
+        let _guard = config_file::lock();
+        let mut cfg = read_config_json(config_file);
+        cfg["think"] = Value::String(requested.to_string());
+        let _ = config_file::replace(config_file, &cfg.to_string());
+    }
+    current_think_mode(config_file)
 }
 
 /// 대화 이름 바꾸기 (`renameSession`) — `connect-engine ui-session rename <id> b64:<title>`.
@@ -4001,7 +4656,7 @@ fn run_session_rename(
 ) -> Vec<Value> {
     let session_file = desktop_session_file(workspace);
     let encoded = format!("b64:{}", encode_base64(title.as_bytes()));
-    let out = workspace_ops::hide_console_window(&mut Command::new(engine_bin))
+    let out = engine_command(engine_bin)
         .arg("ui-session")
         .arg("rename")
         .arg(id)
@@ -4054,20 +4709,45 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-/// 웹뷰 `promptWithFile.files` 배열 → 임시 JSON → `connect-engine ui-attach` → 조립된 프롬프트 반환.
+/// 첨부를 조립하고, 잘린 첨부가 있으면 화면에도 알린다. 조립에 실패하면 지시만 보낸다.
+fn attach_and_notify(
+    ctx: &Ctx,
+    proxy: &tao::event_loop::EventLoopProxy<Cmd>,
+    prompt: &str,
+    files: &[Value],
+) -> String {
+    match run_attach_files(&ctx.engine_bin, &ctx.workspace, prompt, files) {
+        Some((assembled, notices)) => {
+            for message in notices {
+                let _ = eval_message(proxy, &notice(&message, "Attachment", "warning"));
+            }
+            assembled
+        }
+        None => {
+            let _ = eval_message(
+                proxy,
+                &notice("첨부 파일을 처리하지 못해 지시만 보냅니다.", "Attachment", "warning"),
+            );
+            prompt.to_string()
+        }
+    }
+}
+
+/// 웹뷰 `promptWithFile.files` 배열 → 임시 JSON → `connect-engine ui-attach` →
+/// (조립된 프롬프트, 화면 알림) 반환.
 fn run_attach_files(
     engine_bin: &std::path::Path,
     workspace: &str,
     prompt: &str,
     files: &[Value],
-) -> Option<String> {
+) -> Option<(String, Vec<String>)> {
     let tmp_path = std::env::temp_dir().join(format!(
         "connect-dt-attach-{}.json",
         uuid::Uuid::new_v4().simple()
     ));
     let payload = serde_json::json!({ "prompt": prompt, "files": files });
     std::fs::write(&tmp_path, payload.to_string()).ok()?;
-    let out = workspace_ops::hide_console_window(&mut Command::new(engine_bin))
+    let out = engine_command(engine_bin)
         .arg("ui-attach")
         .arg("--attach-input")
         .arg(&tmp_path)
@@ -4082,7 +4762,11 @@ fn run_attach_files(
         return None;
     }
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).ok()?;
-    v["prompt"].as_str().map(String::from)
+    let notices = v["notices"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    v["prompt"].as_str().map(|p| (p.to_string(), notices))
 }
 
 /// 설정 파일에 `profiles` 배열이 비어 있으면 현재 최상위 설정으로 기본 항목 1개를 생성한다.
@@ -4274,7 +4958,12 @@ fn update_profile(config_file: &str, workspace: &str, m: &Value) -> Result<Strin
     if orig != new_name {
         if let Some(existing_key) = lookup_profile_secret_key(config_file, workspace, Some(orig)) {
             let ws_store = connect_engine::config::SecretStore::load(std::path::Path::new(workspace));
-            if ws_store.has_dedicated_profile_key(orig) {
+            let cfg_has = std::path::Path::new(config_file)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|d| connect_engine::config::SecretStore::load(d).has_dedicated_profile_key(orig))
+                .unwrap_or(false);
+            if ws_store.has_dedicated_profile_key(orig) || cfg_has {
                 save_api_key_secret_for(config_file, workspace, Some(new_name), &existing_key);
             }
         }
@@ -4478,35 +5167,69 @@ fn parse_skill_detail(
     let body: String;
 
     let lines: Vec<&str> = trimmed.lines().collect();
-    if lines.first().map(|l| l.trim()) == Some("---") {
-        if let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim() == "---") {
-            for line in &lines[1..=end_idx] {
-                let t = line.trim();
-                if let Some(v) = t.strip_prefix("name:") {
-                    let v = v.trim().trim_matches('"').trim_matches('\'');
-                    if !v.is_empty() {
-                        name = v.to_string();
+    let parse_yaml_header = |hdr_lines: &[&str]| -> (Option<String>, Option<String>) {
+        let mut parsed_name = None;
+        let mut parsed_desc = None;
+        let mut i = 0usize;
+        while i < hdr_lines.len() {
+            let line = hdr_lines[i];
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("name:") {
+                let v = v.trim().trim_matches('"').trim_matches('\'');
+                if !v.is_empty() {
+                    parsed_name = Some(v.to_string());
+                }
+            } else if let Some(v) = t.strip_prefix("description:") {
+                let val = v.trim();
+                if matches!(val, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+                    let fold = val.starts_with('>');
+                    let mut collected = Vec::new();
+                    let mut j = i + 1;
+                    while j < hdr_lines.len() {
+                        let next_raw = hdr_lines[j];
+                        if next_raw.trim().is_empty() {
+                            if !fold && !collected.is_empty() {
+                                collected.push(String::new());
+                            }
+                            j += 1;
+                            continue;
+                        }
+                        if next_raw.starts_with(' ') || next_raw.starts_with('\t') {
+                            collected.push(next_raw.trim().to_string());
+                            j += 1;
+                        } else {
+                            break;
+                        }
                     }
-                } else if let Some(v) = t.strip_prefix("description:") {
-                    desc = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                    let joined = if fold {
+                        collected.join(" ")
+                    } else {
+                        collected.join("\n")
+                    };
+                    parsed_desc = Some(joined.trim().to_string());
+                    i = j;
+                    continue;
+                } else {
+                    parsed_desc = Some(val.trim_matches('"').trim_matches('\'').to_string());
                 }
             }
+            i += 1;
+        }
+        (parsed_name, parsed_desc)
+    };
+    if lines.first().map(|l| l.trim()) == Some("---") {
+        if let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim() == "---") {
+            let (n_opt, d_opt) = parse_yaml_header(&lines[1..=end_idx]);
+            if let Some(n) = n_opt { name = n; }
+            if let Some(d) = d_opt { desc = d; }
             body = lines[(end_idx + 2)..].join("\n").trim_start_matches('\n').to_string();
         } else {
             body = trimmed.to_string();
         }
     } else {
-        for line in lines.iter().take(20) {
-            let t = line.trim();
-            if let Some(v) = t.strip_prefix("name:") {
-                let v = v.trim().trim_matches('"').trim_matches('\'');
-                if !v.is_empty() {
-                    name = v.to_string();
-                }
-            } else if let Some(v) = t.strip_prefix("description:") {
-                desc = v.trim().trim_matches('"').trim_matches('\'').to_string();
-            }
-        }
+        let (n_opt, d_opt) = parse_yaml_header(&lines[..lines.len().min(20)]);
+        if let Some(n) = n_opt { name = n; }
+        if let Some(d) = d_opt { desc = d; }
         body = trimmed.to_string();
     }
     let enabled = !disabled_lower.contains(&name.trim().to_lowercase());
@@ -4744,12 +5467,28 @@ const MAX_WORKSPACE_ENTRIES: usize = 500;
 const MAX_WORKSPACE_DEPTH: usize = 4;
 
 fn send_workspace_tree(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
-    let view = workspace_tree_view(&ctx.config_file, &ctx.workspace);
+    send_tree_report(proxy, &workspace_tree_view(&ctx.config_file, &ctx.workspace));
+}
+
+fn send_tree_report(proxy: &tao::event_loop::EventLoopProxy<Cmd>, view: &Value) {
     let _ = eval_call(
         proxy,
         "window.__connectDesktop && window.__connectDesktop.updateWorkspaceTree",
-        &view,
+        view,
     );
+}
+
+/// 파일 목록을 다른 작업을 막지 않고 보낸다. `git` 은 한 번 부르는 데 1초가 넘는 PC 가 있어
+/// 목록을 먼저 보이고 브랜치 · 변경 표시는 뒤에 채운다 (BUG-004 · BUG-010).
+fn spawn_workspace_tree(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    let ctx = ctx.clone();
+    let proxy = proxy.clone();
+    thread::spawn(move || {
+        let mut quick = workspace_tree_report(&ctx.config_file, &ctx.workspace, Default::default());
+        quick["gitPending"] = Value::Bool(true);
+        send_tree_report(&proxy, &quick);
+        send_workspace_tree(&ctx, &proxy);
+    });
 }
 
 fn switch_workspace(config_file: &str, target: &str) -> Result<String, String> {
@@ -4767,10 +5506,11 @@ fn switch_workspace(config_file: &str, target: &str) -> Result<String, String> {
             s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
         })
         .unwrap_or_else(|_| trimmed.to_string());
+    let _guard = config_file::lock();
     let mut cfg = read_config_json(config_file);
     cfg["workspace"] = Value::String(normalized.clone());
     push_recent_workspace(&mut cfg, &normalized);
-    std::fs::write(config_file, cfg.to_string()).map_err(|e| e.to_string())?;
+    config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
     Ok(normalized)
 }
 
@@ -4811,6 +5551,15 @@ fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
 }
 
 fn workspace_tree_view(config_file: &str, workspace: &str) -> Value {
+    let git = workspace_ops::git_workspace_status(workspace);
+    workspace_tree_report(config_file, workspace, git)
+}
+
+fn workspace_tree_report(
+    config_file: &str,
+    workspace: &str,
+    (git_branch, git_status_map): (Option<String>, HashMap<String, String>),
+) -> Value {
     let cfg = read_config_json(config_file);
     let recent: Vec<String> = cfg["recentWorkspaces"]
         .as_array()
@@ -4822,7 +5571,6 @@ fn workspace_tree_view(config_file: &str, workspace: &str) -> Value {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| workspace.to_string());
-    let (git_branch, git_status_map) = workspace_ops::git_workspace_status(workspace);
     let mut count = 0usize;
     let mut truncated = false;
     let tree = if root.is_dir() {
@@ -4995,37 +5743,40 @@ fn read_file_preview(workspace: &str, file_path: &str) -> Value {
     } else {
         std::path::Path::new(workspace).join(p)
     };
-    let name = resolved
+    let clean_resolved = workspace_ops::strip_verbatim_prefix(&resolved);
+    let clean_ws = workspace_ops::strip_verbatim_prefix(std::path::Path::new(workspace));
+    let name = clean_resolved
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| file_path.to_string());
-    let rel = resolved
-        .strip_prefix(workspace)
-        .unwrap_or(&resolved)
+    let rel = clean_resolved
+        .strip_prefix(&clean_ws)
+        .or_else(|_| clean_resolved.strip_prefix(workspace))
+        .unwrap_or(&clean_resolved)
         .to_string_lossy()
         .replace('\\', "/");
-    if !resolved.is_file() {
+    if !clean_resolved.is_file() {
         return serde_json::json!({
             "ok": false,
             "name": name,
-            "path": resolved.to_string_lossy(),
+            "path": clean_resolved.to_string_lossy(),
             "relPath": rel,
             "editable": false,
-            "error": format!("파일을 찾을 수 없습니다: {}", resolved.display()),
+            "error": format!("파일을 찾을 수 없습니다: {}", clean_resolved.display()),
         });
     }
-    let meta = std::fs::metadata(&resolved).ok();
+    let meta = std::fs::metadata(&clean_resolved).ok();
     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let mtime_ms = meta.as_ref().and_then(file_mtime_ms);
     let readonly = meta
         .as_ref()
         .map(|m| m.permissions().readonly())
         .unwrap_or(false);
-    let Ok(bytes) = std::fs::read(&resolved) else {
+    let Ok(bytes) = std::fs::read(&clean_resolved) else {
         return serde_json::json!({
             "ok": false,
             "name": name,
-            "path": resolved.to_string_lossy(),
+            "path": clean_resolved.to_string_lossy(),
             "relPath": rel,
             "size": size,
             "editable": false,
@@ -5036,7 +5787,7 @@ fn read_file_preview(workspace: &str, file_path: &str) -> Value {
         return serde_json::json!({
             "ok": false,
             "name": name,
-            "path": resolved.to_string_lossy(),
+            "path": clean_resolved.to_string_lossy(),
             "relPath": rel,
             "size": size,
             "binary": true,
@@ -5047,24 +5798,28 @@ fn read_file_preview(workspace: &str, file_path: &str) -> Value {
     let max_bytes = 512 * 1024;
     let truncated = bytes.len() > max_bytes;
     let slice = if truncated { &bytes[..max_bytes] } else { &bytes[..] };
-    let inside_ws = resolve_inside_workspace(workspace, &resolved.to_string_lossy()).is_ok();
-    match connect_engine::tools::decode_file_bytes(slice) {
-        Ok(text) => serde_json::json!({
+    let inside_ws = resolve_inside_workspace(workspace, &clean_resolved.to_string_lossy()).is_ok();
+    match connect_engine::tools::decode_file_with_meta(slice) {
+        Ok(decoded) => serde_json::json!({
             "ok": true,
             "name": name,
-            "path": resolved.to_string_lossy(),
+            "path": clean_resolved.to_string_lossy(),
             "relPath": rel,
             "size": size,
             "mtimeMs": mtime_ms,
             "truncated": truncated,
+            "maxPreviewBytes": max_bytes,
             "readonly": readonly,
-            "editable": !truncated && !readonly && inside_ws,
-            "content": text,
+            "encoding": decoded.encoding.as_str(),
+            "lineEnding": decoded.line_ending.as_str(),
+            "lossy": decoded.lossy,
+            "editable": !truncated && !readonly && inside_ws && !decoded.lossy,
+            "content": decoded.text,
         }),
         Err(_) => serde_json::json!({
             "ok": false,
             "name": name,
-            "path": resolved.to_string_lossy(),
+            "path": clean_resolved.to_string_lossy(),
             "relPath": rel,
             "size": size,
             "binary": true,
@@ -5074,7 +5829,7 @@ fn read_file_preview(workspace: &str, file_path: &str) -> Value {
     }
 }
 
-/// 사이드바 파일 편집기 저장 — 작업 폴더 경계 검사 및 외부 변경 충돌(`mtimeMs`) 감지.
+/// 사이드바 파일 편집기 저장 — 작업 폴더 경계 검사 및 외부 변경 충돌(`mtimeMs`) 감지 + 인코딩/BOM/줄바꿈 보존.
 fn save_workspace_file(
     workspace: &str,
     file_path: &str,
@@ -5104,10 +5859,36 @@ fn save_workspace_file(
             }
         }
     }
-    std::fs::write(&canon, content.as_bytes())
+    let out_bytes = if let Ok(orig_bytes) = std::fs::read(&canon) {
+        if let Ok(orig) = connect_engine::tools::decode_file_with_meta(&orig_bytes) {
+            if orig.lossy {
+                return Err("원본 파일 인코딩을 손실 없이 판독할 수 없어 저장이 거부되었습니다.".to_string());
+            }
+            if content.contains('\u{FFFD}') {
+                return Err("손상된 대체 문자(U+FFFD)가 포함되어 저장할 수 없습니다.".to_string());
+            }
+            match connect_engine::tools::encode_file_with_meta(content, orig.encoding, orig.line_ending) {
+                Ok(b) => b,
+                Err(_) if orig.encoding == connect_engine::tools::FileEncoding::AnsiCodePage => {
+                    connect_engine::tools::encode_file_with_meta(
+                        content,
+                        connect_engine::tools::FileEncoding::Utf8,
+                        orig.line_ending,
+                    )
+                    .map_err(|e| format!("인코딩 변환 실패: {e}"))?
+                }
+                Err(e) => return Err(format!("파일 인코딩에 실패했습니다: {e}")),
+            }
+        } else {
+            content.as_bytes().to_vec()
+        }
+    } else {
+        content.as_bytes().to_vec()
+    };
+    std::fs::write(&canon, &out_bytes)
         .map_err(|e| format!("파일을 저장하지 못했습니다: {e}"))?;
     let new_meta = std::fs::metadata(&canon).ok();
-    let new_size = new_meta.as_ref().map(|m| m.len()).unwrap_or(content.len() as u64);
+    let new_size = new_meta.as_ref().map(|m| m.len()).unwrap_or(out_bytes.len() as u64);
     let new_mtime = new_meta.as_ref().and_then(file_mtime_ms);
     Ok(serde_json::json!({
         "ok": true,
@@ -5119,6 +5900,14 @@ fn save_workspace_file(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn running_prompt_is_added_once() {
+        let history = vec![serde_json::json!({ "role": "assistant", "content": "hi" })];
+        let shown = super::with_running_prompt(history, "do it");
+        assert_eq!(shown.len(), 2);
+        assert_eq!(super::with_running_prompt(shown, "do it").len(), 2);
+    }
+
     use super::*;
     #[path = "../tests/gui_equivalence.rs"]
     mod gui_equivalence;
@@ -5262,9 +6051,10 @@ mod tests {
         assert!(!raw.contains("sk-plain-999"), "API 키는 설정 파일에 평문으로 남지 않는다");
         assert_eq!(v["apiKey"], "");
 
-        // 시크릿 저장소에 들어 있는지 (엔진이 읽는 그 경로).
-        let store = connect_engine::config::SecretStore::load(&ws);
+        // 시크릿 저장소에 들어 있는지 (설정 폴더에만 저장, 작업공간 secrets.json 미생성 BUG-025).
+        let store = connect_engine::config::SecretStore::load(&dir);
         assert_eq!(store.api_key().as_deref(), Some("sk-plain-999"));
+        assert!(!ws.join(".connect-code").join("secrets.json").exists());
 
         // D-08: 최근 목록에 이번 폴더가 앞쪽에 있다.
         assert_eq!(v["recentWorkspaces"][0], ws.to_string_lossy().to_string());
@@ -5426,6 +6216,43 @@ mod tests {
     }
 
     #[test]
+    fn setting_rules_come_from_the_settings_screen() {
+        let rules = setting_rules();
+        assert!(rules.len() > 60, "{}", rules.len());
+        assert_eq!(rules["outputVisibility.showStatus"], SettingRule::Boolean);
+        assert_eq!(
+            rules["generation.temperature"],
+            SettingRule::Number { min: Some(0.0), max: Some(2.0), optional: false }
+        );
+        assert!(matches!(rules["generation.topP"], SettingRule::Number { optional: true, .. }));
+        assert!(matches!(rules["runtime.maxIterations"], SettingRule::Number { min: Some(min), .. } if min == 1.0));
+    }
+
+    #[test]
+    fn import_rejects_wrong_types_and_ranges_and_keeps_valid_values() {
+        let dir = tmp("import-invalid");
+        let cfg = dir.join("config.json");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&cfg, "{}").unwrap();
+        let (cfg_s, ws_s) = (cfg.to_str().unwrap(), ws.to_str().unwrap());
+        let only_bad = serde_json::json!({ "connectCode.generation.temperature": "hot", "connectCode.runtime.maxIterations": -5 });
+        let err = import_settings_json(cfg_s, ws_s, &only_bad.to_string()).unwrap_err();
+        assert!(err.contains("generation.temperature") && err.contains("runtime.maxIterations"), "{err}");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert!(saved.get("generation").is_none() && saved.get("runtime").is_none(), "{saved}");
+
+        let mixed = serde_json::json!({ "generation": { "temperature": 0.4, "maxOutputTokens": 1 }, "outputVisibility": { "showStatus": "yes" } });
+        let (applied, rejected) = import_settings_json(cfg_s, ws_s, &mixed.to_string()).unwrap();
+        assert_eq!(applied, vec!["generation".to_string()]);
+        assert_eq!(rejected.len(), 2, "{rejected:?}");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved["generation"]["temperature"], 0.4);
+        assert!(saved["generation"].get("maxOutputTokens").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn import_settings_json_supports_plain_and_wrapped_and_rejects_bad_input() {
         let dir = tmp("import");
         let cfg = dir.join("config.json");
@@ -5451,8 +6278,9 @@ mod tests {
         assert!(applied.contains(&"apiKey".to_string()));
         let raw = std::fs::read_to_string(&cfg).unwrap();
         assert!(!raw.contains("sk-import-secret"));
-        let store = connect_engine::config::SecretStore::load(&ws);
+        let store = connect_engine::config::SecretStore::load(&dir);
         assert_eq!(store.api_key().as_deref(), Some("sk-import-secret"));
+        assert!(!ws.join(".connect-code").join("secrets.json").exists());
 
         // 2) UTF-8 BOM 포함 평면 JSON
         let plain = "\u{feff}{\"mode\":\"edit\",\"model\":\"m-bom\"}";
@@ -5468,18 +6296,55 @@ mod tests {
     }
 
     #[test]
-    fn think_mode_is_always_auto_in_desktop_mode() {
+    fn think_mode_is_saved_and_read_back() {
         let dir = tmp("think");
         let cfg = dir.join("config.json");
-        std::fs::write(&cfg, serde_json::json!({ "think": "off" }).to_string()).unwrap();
-        assert_eq!(current_think_mode(cfg.to_str().unwrap()), "auto");
-        // 어떤 값이 들어와도 데스크톱 모드에서는 항상 "auto" 로 저장·반환된다.
-        assert_eq!(apply_think_mode(cfg.to_str().unwrap(), "off"), "auto");
-        assert_eq!(apply_think_mode(cfg.to_str().unwrap(), "xhigh"), "auto");
-        assert_eq!(read_config_json(cfg.to_str().unwrap())["think"], "auto");
-        let init = make_desktop_init(&serde_json::json!({ "name": "local" }), "auto");
-        assert_eq!(init["thinkMode"]["configuredMode"], "auto");
+        let path = cfg.to_str().unwrap();
+        std::fs::write(&cfg, serde_json::json!({ "think": "off", "model": "m" }).to_string()).unwrap();
+        assert_eq!(current_think_mode(path), "off");
+        for mode in THINK_MODES {
+            assert_eq!(apply_think_mode(path, mode), mode);
+            assert_eq!(read_config_json(path)["think"], mode);
+        }
+        // 선택지가 아닌 값은 저장하지 않는다. 다른 설정은 그대로다.
+        assert_eq!(apply_think_mode(path, "turbo"), "xhigh");
+        assert_eq!(read_config_json(path)["model"], "m");
+        // 손상된 설정은 덮어쓰지 않는다.
+        std::fs::write(&cfg, "{ broken").unwrap();
+        assert_eq!(apply_think_mode(path, "low"), "auto");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "{ broken");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn think_mode_is_seeded_only_when_missing() {
+        let dir = tmp("think-seed");
+        let cfg = dir.join("config.json");
+        let path = cfg.to_str().unwrap();
+        std::fs::write(&cfg, "{}").unwrap();
+        seed_think_mode(path);
+        assert_eq!(read_config_json(path)["think"], "auto");
+        std::fs::write(&cfg, r#"{"think":"off"}"#).unwrap();
+        seed_think_mode(path);
+        assert_eq!(read_config_json(path)["think"], "off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_and_restore_messages_carry_state() {
+        let dir = tmp("init-state");
+        let profile = serde_json::json!({ "name": "local" });
+        let init = make_desktop_init_with_ctx(&profile, "auto", Some(32768), "low");
+        assert_eq!(init["thinkMode"]["configuredMode"], "low");
         assert_eq!(init["thinkMode"]["availability"], "supported");
+        assert_eq!(init["contextMaxTokens"], 32768);
+        assert_eq!(make_desktop_init(&profile, "auto")["thinkMode"]["configuredMode"], "auto");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let restored = vec![serde_json::json!({ "role": "user", "content": "hello world context gauge" })];
+        let msg = make_restore_messages(ws.to_str().unwrap(), restored);
+        assert_eq!(msg["type"], "restoreMessages");
+        assert!(msg["estimatedTokens"].as_u64().unwrap_or(0) > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5687,7 +6552,7 @@ mod tests {
             "type": "text/plain",
             "data": encode_base64(b"hello desktop attach")
         })];
-        let assembled = run_attach_files(&engine_bin, ws, "이 파일 요약해줘", &files)
+        let (assembled, _) = run_attach_files(&engine_bin, ws, "이 파일 요약해줘", &files)
             .expect("ui-attach should assemble prompt");
         assert!(assembled.contains("note.txt"), "assembled prompt should mention note.txt: {assembled}");
         assert!(assembled.contains("이 파일 요약해줘"));
@@ -5730,8 +6595,9 @@ mod tests {
         assert_eq!(c["activeProfile"], "local-vllm");
         assert_eq!(c["baseUrl"], "http://127.0.0.1:9000/v1");
         assert_eq!(c["model"], "qwen-coder");
-        let store = connect_engine::config::SecretStore::load(&ws);
+        let store = connect_engine::config::SecretStore::load(&dir);
         assert_eq!(store.api_key().as_deref(), Some("sk-updated"));
+        assert!(!ws.join(".connect-code").join("secrets.json").exists());
 
         // 두 번째 프로필 추가 (applyNow=false) 후 기존 이름과 중복 변경 시도 → 거부
         add_profile(
@@ -5964,12 +6830,9 @@ mod tests {
         assert_eq!(saved["model"], "qwen_3.8");
         assert_eq!(saved["profiles"][0]["model"], "qwen_3.8");
 
-        // 2) save_api_key_secret 이 작업공간과 설정 폴더 양쪽에 모두 시크릿을 저장하는지 검증
+        // 2) save_api_key_secret 이 설정 폴더에만 저장하고 작업공간에는 남기지 않는지 검증 (BUG-025)
         save_api_key_secret(cfg.to_str().unwrap(), ws.to_str().unwrap(), "sk-dual-secret");
-        assert_eq!(
-            connect_engine::config::SecretStore::load(&ws).api_key().as_deref(),
-            Some("sk-dual-secret")
-        );
+        assert!(!ws.join(".connect-code").join("secrets.json").exists());
         assert_eq!(
             connect_engine::config::SecretStore::load(&dir).api_key().as_deref(),
             Some("sk-dual-secret")
@@ -6110,6 +6973,7 @@ mod tests {
 
     #[test]
     fn phase_a_profile_keys_and_ui_state_persist() {
+        let _guard = TEST_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("phase-a");
         let cfg = dir.join("config.json");
         let ws = dir.join("ws");
@@ -6243,7 +7107,32 @@ mod tests {
 
     #[test]
     fn phase_c_mcp_brain_and_run_history_views_work() {
+        struct EnvReset {
+            data: Option<std::ffi::OsString>,
+            log: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.data.take() {
+                    Some(v) => std::env::set_var(connect_engine::session::DATA_DIR_VAR, v),
+                    None => std::env::remove_var(connect_engine::session::DATA_DIR_VAR),
+                }
+                match self.log.take() {
+                    Some(v) => std::env::set_var(connect_engine::session::LOG_DIR_VAR, v),
+                    None => std::env::remove_var(connect_engine::session::LOG_DIR_VAR),
+                }
+            }
+        }
+        let _guard = TEST_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("phase-c");
+        let data_root = dir.join("data-root");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let _env_reset = EnvReset {
+            data: std::env::var_os(connect_engine::session::DATA_DIR_VAR),
+            log: std::env::var_os(connect_engine::session::LOG_DIR_VAR),
+        };
+        std::env::set_var(connect_engine::session::DATA_DIR_VAR, &data_root);
+        std::env::remove_var(connect_engine::session::LOG_DIR_VAR);
         let cfg = dir.join("config.json");
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -6384,6 +7273,20 @@ mod tests {
     }
 
     #[test]
+    fn draft_already_saved_in_history_is_not_restored() {
+        let history = vec![
+            serde_json::json!({ "role": "user", "content": "첫 지시" }),
+            serde_json::json!({ "role": "assistant", "content": "답" }),
+            serde_json::json!({ "role": "user", "content": "중단된 지시\n" }),
+            serde_json::json!({ "role": "assistant", "content": "[중단됨]" }),
+        ];
+        assert!(already_in_history(&history, "중단된 지시"));
+        assert!(!already_in_history(&history, "첫 지시"), "마지막 지시만 본다");
+        assert!(!already_in_history(&history, "저장되지 않은 지시"));
+        assert!(!already_in_history(&[], "무엇이든"));
+    }
+
+    #[test]
     fn pending_draft_save_take_clear_roundtrip() {
         let ws = tmp("draft-rt");
         assert!(take_pending_draft(ws.to_str().unwrap()).is_none());
@@ -6512,5 +7415,38 @@ mod tests {
         let stopped = sync_local_a2a_server(&a2a_cell, &cfg, ws.to_str().unwrap());
         assert!(!stopped.running);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn parse_skill_file_reads_multiline_yaml_folded_description() {
+        let dir = tmp("skill-yaml");
+        let skill_dir = dir.join("academy-guide");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_md,
+            "---\nname: academy-guide\ndescription: >\n  Interactive academy walkthrough\n  for new developers.\n---\nBody text\n",
+        ).unwrap();
+        let parsed = parse_skill_detail(&skill_md, &std::collections::HashSet::new()).unwrap();
+        assert_eq!(parsed["name"], "academy-guide");
+        assert_eq!(parsed["description"], "Interactive academy walkthrough for new developers.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_corrupt_config_catches_invalid_json() {
+        let dir = tmp("corrupt-cfg-detect");
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{\"baseUrl\": \"http://127.0.0.1").unwrap();
+        assert!(detect_corrupt_config(cfg.to_str().unwrap()).is_some());
+        std::fs::write(&cfg, "{\"baseUrl\":\"http://127.0.0.1:8000/v1\"}").unwrap();
+        assert!(detect_corrupt_config(cfg.to_str().unwrap()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r18_physical_to_logical_window_size_scales_dpi() {
+        assert_eq!(physical_to_logical_window_size(1125, 813, 1.25), Some((900, 650)));
+        assert_eq!(physical_to_logical_window_size(0, 800, 1.0), None);
     }
 }

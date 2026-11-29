@@ -92,7 +92,8 @@
   let sending = false;
   // Plan 130: authoritative state from the host; thinkModePending is local-only (set on user
   // change, cleared once the host resends state) so the select never shows an unconfirmed value.
-  let currentThinkMode = { configuredMode: "off", alwaysBudget: 8000, availability: "supported", reason: "anthropic", appliesTo: "next-run" };
+  // 데스크톱은 첫 상태가 오기 전에도 설정값을 알려 준다 — 없으면 이전과 같이 "off".
+  let currentThinkMode = { configuredMode: window.__connectBootThinkMode || "off", alwaysBudget: 8000, availability: "supported", reason: "anthropic", appliesTo: "next-run" };
   let thinkModePending = false;
   let pendingFiles = [];
   /*
@@ -114,6 +115,10 @@
   /** 이 호스트가 `streamStart.promptIds` 를 보낸 적이 있다 — 그러면 드라이브 끝은 `queue.driveEnded` 로만 안다. */
   let hostSendsPromptIds = false;
   let vimMode = false;
+  let vimSubMode = "insert";
+  let vimPendingOp = "";
+  let vimUndoStack = [];
+  let vimModeBadgeEl = null;
   let voiceRecognition;
   let streamEl = null;
   // 지금 답에 붙어 있는 사고 영역. 답이 새로 시작하면 새로 만든다(_owner 로 판별).
@@ -522,6 +527,9 @@
   function applyI18n(bundle, locale) {
     i18n = bundle || {};
     if (locale) uiLocale = locale;
+    document.querySelectorAll(".msg-time[data-time]").forEach((el) => {
+      el.textContent = getTime(Number(el.dataset.time));
+    });
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       el.textContent = t(el.getAttribute("data-i18n"));
     });
@@ -701,7 +709,8 @@
     responseEntryEl = appendTaskEntry(t("task.response"), {
       key: `response-${Date.now()}`,
       status: "running",
-      kind: "assistant"
+      kind: "assistant",
+      titleI18n: "task.response"
     });
     const el = document.createElement("div");
     el.className = "assistant-inline-output stream-active";
@@ -727,7 +736,12 @@
   chat.addEventListener("click", (event) => {
     const example = event.target && event.target.closest ? event.target.closest(".welcome-example") : null;
     if (!example) return;
-    input.value = example.textContent.trim();
+    const nextText = example.textContent.trim();
+    if (input.value.trim() && input.value.trim() !== nextText) {
+      const ok = window.confirm("작성 중인 입력 내용을 예시 문장으로 덮어쓸까요?");
+      if (!ok) return;
+    }
+    input.value = nextText;
     autosize();
     input.focus();
   });
@@ -740,8 +754,14 @@
     }
   }
 
-  function getTime() {
-    return new Date().toLocaleTimeString(uiLocale, { hour: "2-digit", minute: "2-digit" });
+  function getTime(at) {
+    return new Date(at === undefined ? Date.now() : at).toLocaleTimeString(uiLocale, { hour: "2-digit", minute: "2-digit" });
+  }
+
+  /* 시각은 만든 순간을 함께 남긴다 — 언어를 바꾸면 이미 그린 것도 새 로캘로 다시 쓴다. */
+  function timeSpan() {
+    const at = Date.now();
+    return `<span class="msg-time" data-time="${at}">${getTime(at)}</span>`;
   }
 
   /*
@@ -758,7 +778,7 @@
       <div class="msg-head">
         <span class="avatar">${isUser ? "U" : "*"}</span>
         <span data-i18n="${isUser ? "label.you" : "label.assistant"}">${isUser ? t("label.you") : t("label.assistant")}</span>
-        <span class="msg-time">${restored ? "" : getTime()}</span>
+        ${restored ? '<span class="msg-time"></span>' : timeSpan()}
       </div>
       <div class="msg-body"></div>
     `;
@@ -813,7 +833,7 @@
       <div class="msg-head">
         <span class="avatar">⚙</span>
         <span data-i18n="notice.configChanged">${t("notice.configChanged")}</span>
-        <span class="msg-time">${getTime()}</span>
+        ${timeSpan()}
       </div>
       <div class="msg-body"><ul class="config-change-list">${items}</ul></div>
     `;
@@ -829,7 +849,7 @@
       <div class="msg-head">
         <span class="avatar">*</span>
         <span data-i18n="label.assistant">${t("label.assistant")}</span>
-        <span class="msg-time">${getTime()}</span>
+        ${timeSpan()}
       </div>
       <div class="output-sequence"></div>
     `;
@@ -901,7 +921,9 @@
     entry.className = `task-entry ${options.status || "running"}`;
     const meta = options.meta ? `<span class="task-entry-meta">${ConnectFormatter.escapeHtml(options.meta)}</span>` : "";
     entry.innerHTML = `<span class="task-entry-label" data-i18n="label.task">${t("label.task")}</span><span class="task-entry-title"></span>${meta}`;
-    entry.querySelector(".task-entry-title").textContent = title;
+    const titleEl = entry.querySelector(".task-entry-title");
+    titleEl.textContent = title;
+    if (options.titleI18n) titleEl.setAttribute("data-i18n", options.titleI18n);
     // 상한이 응답 글과 활동 카드를 따로 센다 — className 은 상태 전환마다 통째로 바뀌므로 속성으로 둔다.
     entry._cardKind = options.kind || "task";
     outputSequenceEl.appendChild(entry);
@@ -1172,6 +1194,40 @@
     updateHiddenSummary();
   }
 
+  function syncVimUi() {
+    if (!vimModeBadgeEl && vimButton && vimButton.parentNode) {
+      vimModeBadgeEl = document.createElement("span");
+      vimModeBadgeEl.id = "vimModeBadge";
+      vimModeBadgeEl.className = "vim-mode-badge";
+      vimModeBadgeEl.setAttribute("aria-live", "polite");
+      vimModeBadgeEl.hidden = true;
+      vimButton.parentNode.insertBefore(vimModeBadgeEl, vimButton);
+    }
+    if (!optionalUi.vimModeEnabled || !vimMode) {
+      vimSubMode = "insert";
+      vimPendingOp = "";
+      vimButton.classList.remove("is-active");
+      input.classList.remove("vim-normal");
+      if (vimModeBadgeEl) {
+        vimModeBadgeEl.hidden = true;
+        vimModeBadgeEl.textContent = "";
+        vimModeBadgeEl.classList.remove("is-normal", "is-insert");
+      }
+      return;
+    }
+    const isNormal = vimSubMode === "normal";
+    vimButton.classList.add("is-active");
+    input.classList.toggle("vim-normal", isNormal);
+    if (vimModeBadgeEl) {
+      vimModeBadgeEl.hidden = false;
+      vimModeBadgeEl.textContent = isNormal
+        ? (vimPendingOp ? `-- NORMAL (${vimPendingOp}) --` : "-- NORMAL --")
+        : "-- INSERT --";
+      vimModeBadgeEl.classList.toggle("is-normal", isNormal);
+      vimModeBadgeEl.classList.toggle("is-insert", !isNormal);
+    }
+  }
+
   function configureOptionalUi(value) {
     optionalUi = {
       voiceEnabled: Boolean(value && value.voiceEnabled),
@@ -1189,9 +1245,8 @@
     vimButton.setAttribute("aria-disabled", String(!optionalUi.vimModeEnabled));
     if (!optionalUi.vimModeEnabled) {
       vimMode = false;
-      vimButton.classList.remove("is-active");
-      input.classList.remove("vim-normal");
     }
+    syncVimUi();
   }
 
   function appendInputWarning(message) {
@@ -1627,6 +1682,11 @@
         continue;
       }
       if (inFence || !line.trim()) {
+        output.push(line);
+        continue;
+      }
+      // 마크다운 블록 구조(헤딩·목록·인용·구분선·표)는 문장 줄바꿈으로 깨지지 않게 그대로 둔다 (BUG-029).
+      if (/^\s*(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\||([-*_]){3,}\s*$)/.test(line)) {
         output.push(line);
         continue;
       }
@@ -3448,6 +3508,27 @@
     return String(value || "").replace(/\s+$/g, "");
   }
 
+  // 엔진의 신뢰 범위(`tool:bash:cmd:git status` 등)를 사람이 읽는 말로 바꾼다.
+  function describeAllowAlwaysScope(scope) {
+    const text = String(scope || "");
+    const fill = (key, fallback, values) => Object.entries(values || {})
+      .reduce((out, [name, value]) => out.split(`{${name}}`).join(value), tt(key, fallback));
+    if (text.startsWith("exec:")) {
+      return tt("permission.scope.exec", "Allow Always: run this in this folder until its content changes.");
+    }
+    if (text.startsWith("tool:bash:cmd:")) {
+      return fill("permission.scope.command", "Allow Always: commands starting with \"{value}\" in this folder.", { value: text.slice("tool:bash:cmd:".length) });
+    }
+    const match = text.match(/^tool:([^:]+)(?::(.*))?$/);
+    if (match && match[2]) {
+      return fill("permission.scope.path", "Allow Always: {tool} on \"{value}\" (and below) in this folder.", { tool: match[1], value: match[2] });
+    }
+    if (match) {
+      return fill("permission.scope.tool", "Allow Always: every {tool} call in this folder.", { tool: match[1] });
+    }
+    return tt("permission.allowAlwaysScope", "Remembers only this exact path or command. Anything else still asks.");
+  }
+
   function renderPermissionRequest(request) {
     if (!request || !request.requestId || !request.toolUse) {
       return;
@@ -3471,17 +3552,19 @@
         <button type="button" class="permission-button allow-always"></button>
         <button type="button" class="permission-button deny"></button>
       </div>
+      <div class="permission-scope"></div>
     `;
     card.querySelector(".permission-status").textContent = `Output: ${tt("permission.paused", "Task paused. Review this permission request to continue.")}`;
     card.querySelector(".permission-note").setAttribute("placeholder", tt("permission.notePlaceholder", "Optional: add direction for the AI before this task continues"));
     card.querySelector(".allow-once").textContent = tt("permission.allowOnce", "Allow Once");
     card.querySelector(".deny").textContent = tt("permission.deny", "Deny");
-    // "항상 허용" 이 무엇을 기억하는지 말한다 — 이 경로 · 이 명령만이다 (4차 QA 기존 항목).
+    // "항상 허용" 이 무엇을 기억하는지 말한다 (BUG-013).
     const allowAlwaysButton = card.querySelector(".allow-always");
     allowAlwaysButton.textContent = tt("permission.allowAlways", "Allow Always");
-    const allowAlwaysScope = tt("permission.allowAlwaysScope", "Remembers only this exact path or command. Anything else still asks.");
+    const allowAlwaysScope = describeAllowAlwaysScope(request.allowAlwaysScope);
     allowAlwaysButton.setAttribute("title", allowAlwaysScope);
     allowAlwaysButton.setAttribute("aria-label", `${allowAlwaysButton.textContent} — ${allowAlwaysScope}`);
+    card.querySelector(".permission-scope").textContent = allowAlwaysScope;
     card.querySelector(".permission-reason").textContent = request.reason || "This tool needs approval before it can run.";
     card.querySelector(".permission-detail").textContent = request.detail || "{}";
     // Plan 103 (F-4): critical approvals are intentionally never remembered (the host approves them
@@ -3489,6 +3572,7 @@
     // the reported "always를 선택해도 계속 승인해야 하는" bug. Remove the button for critical requests.
     if (request.critical || request.cannotRemember) {
       card.querySelector(".allow-always").remove();
+      card.querySelector(".permission-scope").remove();
     }
     // VS2022 전용: 파일에 남기지 않고 이번 실행 동안만 기억한다. 호스트가 글자를 보낼 때만 나온다 — VS Code 카드는 그대로다.
     if (request.allowForRunLabel && !request.critical) {
@@ -3954,21 +4038,252 @@
     });
   }
 
+  function vimLineBounds(val, pos) {
+    const clamped = Math.max(0, Math.min(pos, val.length));
+    const nlBefore = val.lastIndexOf("\n", Math.max(0, clamped - 1));
+    const start = clamped > 0 && val[clamped - 1] === "\n" ? clamped : (nlBefore === -1 ? 0 : nlBefore + 1);
+    const nlAfter = val.indexOf("\n", start);
+    const end = nlAfter === -1 ? val.length : nlAfter;
+    return { start, end };
+  }
+
+  function vimFirstNonSpace(val, start, end) {
+    let i = start;
+    while (i < end && (val[i] === " " || val[i] === "\t")) i += 1;
+    return i;
+  }
+
+  function vimNextWordStart(val, pos) {
+    let i = pos;
+    const n = val.length;
+    if (i >= n) return n;
+    const isWord = (ch) => /[A-Za-z0-9_\u3131-\uD79D]/.test(ch);
+    if (isWord(val[i])) {
+      while (i < n && isWord(val[i])) i += 1;
+    } else if (!/\s/.test(val[i])) {
+      while (i < n && !/\s/.test(val[i]) && !isWord(val[i])) i += 1;
+    }
+    while (i < n && /\s/.test(val[i])) i += 1;
+    return i;
+  }
+
+  function vimPrevWordStart(val, pos) {
+    let i = Math.max(0, Math.min(pos, val.length));
+    if (i === 0) return 0;
+    const isWord = (ch) => /[A-Za-z0-9_\u3131-\uD79D]/.test(ch);
+    i -= 1;
+    while (i > 0 && /\s/.test(val[i])) i -= 1;
+    if (isWord(val[i])) {
+      while (i > 0 && isWord(val[i - 1])) i -= 1;
+    } else if (!/\s/.test(val[i])) {
+      while (i > 0 && !/\s/.test(val[i - 1]) && !isWord(val[i - 1])) i -= 1;
+    }
+    return i;
+  }
+
+  function pushVimUndo() {
+    vimUndoStack.push({ value: input.value, pos: input.selectionStart || 0 });
+    if (vimUndoStack.length > 50) vimUndoStack.shift();
+  }
+
+  function setVimCaret(pos) {
+    const p = Math.max(0, Math.min(pos, input.value.length));
+    input.setSelectionRange(p, p);
+  }
+
+  function applyVimTextChange(nextVal, nextPos) {
+    pushVimUndo();
+    input.value = nextVal;
+    setVimCaret(nextPos);
+    autosize();
+  }
+
+  function handleVimNormalKey(event) {
+    const key = event.key;
+    const val = input.value;
+    const pos = input.selectionStart || 0;
+    const bounds = vimLineBounds(val, pos);
+
+    if (vimPendingOp === "d") {
+      vimPendingOp = "";
+      if (key === "d") {
+        let delStart = bounds.start;
+        let delEnd = bounds.end;
+        if (delEnd < val.length && val[delEnd] === "\n") {
+          delEnd += 1;
+        } else if (delStart > 0 && val[delStart - 1] === "\n") {
+          delStart -= 1;
+        }
+        const nextVal = val.slice(0, delStart) + val.slice(delEnd);
+        const nb = vimLineBounds(nextVal, Math.min(delStart, nextVal.length));
+        applyVimTextChange(nextVal, nb.start);
+      } else if (key === "w") {
+        const nextW = Math.min(vimNextWordStart(val, pos), bounds.end);
+        const cutEnd = nextW > pos ? nextW : bounds.end;
+        applyVimTextChange(val.slice(0, pos) + val.slice(cutEnd), pos);
+      } else if (key === "$") {
+        applyVimTextChange(val.slice(0, pos) + val.slice(bounds.end), Math.max(bounds.start, pos - 1));
+      } else if (key === "0") {
+        applyVimTextChange(val.slice(0, bounds.start) + val.slice(pos), bounds.start);
+      }
+      syncVimUi();
+      return true;
+    }
+
+    if (vimPendingOp === "g") {
+      vimPendingOp = "";
+      if (key === "g") {
+        setVimCaret(0);
+      }
+      syncVimUi();
+      return true;
+    }
+
+    switch (key) {
+      case "h":
+      case "ArrowLeft":
+        setVimCaret(Math.max(bounds.start, pos - 1));
+        break;
+      case "l":
+      case "ArrowRight":
+        setVimCaret(Math.min(Math.max(bounds.start, bounds.end - 1), pos + 1));
+        break;
+      case "j":
+      case "ArrowDown": {
+        if (bounds.end < val.length) {
+          const col = pos - bounds.start;
+          const nextBounds = vimLineBounds(val, bounds.end + 1);
+          const nextMax = Math.max(nextBounds.start, nextBounds.end - 1);
+          setVimCaret(Math.min(nextMax, nextBounds.start + col));
+        }
+        break;
+      }
+      case "k":
+      case "ArrowUp": {
+        if (bounds.start > 0) {
+          const col = pos - bounds.start;
+          const prevBounds = vimLineBounds(val, bounds.start - 1);
+          const prevMax = Math.max(prevBounds.start, prevBounds.end - 1);
+          setVimCaret(Math.min(prevMax, prevBounds.start + col));
+        }
+        break;
+      }
+      case "0":
+        setVimCaret(bounds.start);
+        break;
+      case "^":
+        setVimCaret(vimFirstNonSpace(val, bounds.start, bounds.end));
+        break;
+      case "$":
+        setVimCaret(Math.max(bounds.start, bounds.end - 1));
+        break;
+      case "w":
+        setVimCaret(vimNextWordStart(val, pos));
+        break;
+      case "b":
+        setVimCaret(vimPrevWordStart(val, pos));
+        break;
+      case "G": {
+        const lastStart = val.lastIndexOf("\n");
+        setVimCaret(lastStart === -1 ? 0 : lastStart + 1);
+        break;
+      }
+      case "g":
+        vimPendingOp = "g";
+        break;
+      case "d":
+        vimPendingOp = "d";
+        break;
+      case "x":
+      case "Delete":
+        if (pos < bounds.end) {
+          const nextVal = val.slice(0, pos) + val.slice(pos + 1);
+          const nb = vimLineBounds(nextVal, pos);
+          applyVimTextChange(nextVal, Math.min(pos, Math.max(nb.start, nb.end - 1)));
+        }
+        break;
+      case "D":
+        if (pos < bounds.end) {
+          applyVimTextChange(val.slice(0, pos) + val.slice(bounds.end), Math.max(bounds.start, pos - 1));
+        }
+        break;
+      case "C":
+        if (pos < bounds.end) {
+          applyVimTextChange(val.slice(0, pos) + val.slice(bounds.end), pos);
+        }
+        vimSubMode = "insert";
+        break;
+      case "u": {
+        const snap = vimUndoStack.pop();
+        if (snap) {
+          input.value = snap.value;
+          setVimCaret(snap.pos);
+          autosize();
+        }
+        break;
+      }
+      case "i":
+        vimSubMode = "insert";
+        break;
+      case "a":
+        setVimCaret(Math.min(bounds.end, pos + 1));
+        vimSubMode = "insert";
+        break;
+      case "I":
+        setVimCaret(vimFirstNonSpace(val, bounds.start, bounds.end));
+        vimSubMode = "insert";
+        break;
+      case "A":
+        setVimCaret(bounds.end);
+        vimSubMode = "insert";
+        break;
+      case "o":
+        applyVimTextChange(val.slice(0, bounds.end) + "\n" + val.slice(bounds.end), bounds.end + 1);
+        vimSubMode = "insert";
+        break;
+      case "O":
+        applyVimTextChange(val.slice(0, bounds.start) + "\n" + val.slice(bounds.start), bounds.start);
+        vimSubMode = "insert";
+        break;
+      default:
+        if (key === "Backspace") {
+          setVimCaret(Math.max(0, pos - 1));
+        }
+        break;
+    }
+    syncVimUi();
+    return true;
+  }
+
   input.addEventListener("input", autosize);
   input.addEventListener("keydown", (event) => {
-    if (optionalUi.vimModeEnabled && vimMode && event.key === "Escape") {
-      event.preventDefault();
-      input.blur();
-      vimButton.classList.add("is-active");
-      input.classList.add("vim-normal");
-      return;
-    }
-    if (optionalUi.vimModeEnabled && vimMode && document.activeElement !== input && event.key.toLowerCase() === "i") {
-      event.preventDefault();
-      input.focus();
-      vimButton.classList.remove("is-active");
-      input.classList.remove("vim-normal");
-      return;
+    if (optionalUi.vimModeEnabled && vimMode) {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        vimPendingOp = "";
+        vimSubMode = "normal";
+        const pos = input.selectionStart || 0;
+        const b = vimLineBounds(input.value, pos);
+        if (pos > b.start) setVimCaret(pos - 1);
+        syncVimUi();
+        return;
+      }
+      if (vimSubMode === "normal") {
+        if (event.ctrlKey || event.metaKey || event.altKey || event.key === "Tab") {
+          return;
+        }
+        if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          send(event);
+          return;
+        }
+        if (event.key.length === 1 || event.key === "Backspace" || event.key === "Delete" || event.key.startsWith("Arrow")) {
+          event.preventDefault();
+          handleVimNormalKey(event);
+          return;
+        }
+      }
     }
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
@@ -3979,11 +4294,12 @@
     // 다른 입력 칸(이름 바꾸기 칸 · 질문 카드 입력 · 드롭다운)에 친 'i' 는 그 칸의 글이다 — 가로채면 그 칸이 blur 로 확정됐다(검토 L-2).
     const target = event.target;
     if (isTextEntry(target)) return; // 재검토 L-f: 포커스 보호와 같은 판정
-    if (optionalUi.vimModeEnabled && vimMode && document.activeElement !== input && event.key.toLowerCase() === "i") {
+    if (optionalUi.vimModeEnabled && vimMode && document.activeElement !== input && event.key === "i" && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
+      vimPendingOp = "";
+      vimSubMode = "insert";
       input.focus();
-      vimButton.classList.remove("is-active");
-      input.classList.remove("vim-normal");
+      syncVimUi();
     }
   });
   sendButton.addEventListener("click", send);
@@ -3998,8 +4314,9 @@
       return;
     }
     vimMode = !vimMode;
-    vimButton.classList.toggle("is-active", vimMode);
-    input.classList.toggle("vim-normal", vimMode && document.activeElement !== input);
+    vimSubMode = "insert";
+    vimPendingOp = "";
+    syncVimUi();
     input.focus();
   });
   voiceButton.addEventListener("click", () => {
@@ -4140,9 +4457,15 @@
         if (msg.value && msg.value.length) {
           document.body.classList.remove("is-empty");
           msg.value.forEach((item) => addRestoredMessage(item));
+          if (typeof msg.estimatedTokens === "number" && msg.estimatedTokens > 0) {
+            contextUsedTokens = msg.estimatedTokens;
+            updateContextGauge();
+          }
         } else {
           document.body.classList.add("is-empty");
           chat.innerHTML = welcomeHtml();
+          contextUsedTokens = 0;
+          updateContextGauge();
         }
         scrollToBottomForUser(); // 대화를 새로 그렸다 — 자동 스크롤이 꺼져 있어도 끝에서 시작한다.
         break;
@@ -4234,7 +4557,8 @@
            */
           $("engineButton").title = [msg.activeProfile.label, msg.activeProfile.model].filter(Boolean).join(" - ") || t("action.profile");
         }
-        applyModeToSelect(msg.mode, msg.modeSource);
+        /* 모드를 싣지 않은 `settingsChanged`(사고 수준 등)가 선택을 EDIT 으로 바꾸지 않게 한다. */
+        if (msg.type === "init" || msg.mode !== undefined) applyModeToSelect(msg.mode, msg.modeSource);
         if (msg.thinkMode) renderThinkMode(msg.thinkMode);
         // Plan 62: learn the context-window limit so the gauge has a denominator before any usage.
         // Plan 167 F-12: a run's reported window wins for the same profile; switching profile drops it.
@@ -4272,9 +4596,15 @@
         if (msg.messages && msg.messages.length) {
           document.body.classList.remove("is-empty");
           msg.messages.forEach((item) => addRestoredMessage(item));
+          if (typeof msg.estimatedTokens === "number" && msg.estimatedTokens > 0) {
+            contextUsedTokens = msg.estimatedTokens;
+            updateContextGauge();
+          }
         } else {
           document.body.classList.add("is-empty");
           chat.innerHTML = welcomeHtml();
+          contextUsedTokens = 0;
+          updateContextGauge();
         }
         scrollToBottomForUser();
         break;

@@ -240,8 +240,14 @@ fn now() -> String {
 /// 도구 실행 — `run_log_lookup`.
 pub fn run_tool(input: &Value, workspace: &Path) -> (bool, Value, String) {
     let history = RunHistory::load(workspace);
-    let run_id = input["runId"].as_str().unwrap_or("last");
-    let max = input["maxEntries"].as_u64().unwrap_or(30) as usize;
+    let run_id = input["run_id"]
+        .as_str()
+        .or_else(|| input["runId"].as_str())
+        .unwrap_or("last");
+    let max = input["max_entries"]
+        .as_u64()
+        .or_else(|| input["maxEntries"].as_u64())
+        .unwrap_or(30) as usize;
     match history.lookup(run_id) {
         Some(r) => {
             let timeline: Vec<Value> = r

@@ -254,8 +254,9 @@ pub fn run_tool(
             let text = input["query"].as_str().unwrap_or("");
             let limit = input["limit"].as_u64().unwrap_or(5).max(1) as usize;
             let brain = brain_settings(settings);
-            let mode = input["retrievalMode"]
+            let mode = input["retrieval_mode"]
                 .as_str()
+                .or_else(|| input["retrievalMode"].as_str())
                 .or_else(|| brain.get("retrievalMode").and_then(|v| v.as_str()))
                 .or_else(|| brain.pointer("/retrieval/mode").and_then(|v| v.as_str()))
                 .unwrap_or("hybrid");

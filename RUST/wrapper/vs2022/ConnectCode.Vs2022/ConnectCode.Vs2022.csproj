@@ -392,7 +392,7 @@
     (`wrapper/vs2022/src/main.rs::engine_path`) — 둘 다 `bin\` 에 두면 맞는다. `out\cli.js` + 번들 Node 는 폴백으로 남는다
     (exe 가 없거나 `CONNECT_CODE_ENGINE_ROOT` 로 저장소 빌드를 가리킬 때).
 
-    산출물은 저장소 루트(RUST)에서 릴리스 모드 `cargo build` 로 connect-engine · connect-rust-wrapper 를 만든다 — `build.ps1` 이 먼저 돌린다.
+    산출물은 저장소 루트(RUST)에서 릴리스 모드 `cargo build` 로 connect-engine · connect-rust-wrapper 를 만든다(워크스페이스 전체 빌드) — `build.ps1` 이 먼저 돌린다.
     없을 때의 처리: 기본은 경고(IDE F6 으로 컴파일만 하는 개발자를 막지 않는다), `ConnectRequireRustEngine=true` 면 오류 — `build.ps1` 이 켠다.
   -->
   <PropertyGroup>
@@ -405,7 +405,7 @@
       <ConnectRustEngineComplete Condition="Exists('$(ConnectRustReleaseDir)connect-rust-wrapper.exe') And Exists('$(ConnectRustReleaseDir)connect-engine.exe')">true</ConnectRustEngineComplete>
     </PropertyGroup>
     <Error Condition="'$(ConnectRequireRustEngine)' == 'true' And '$(ConnectRustEngineComplete)' != 'true'"
-           Text="Rust 엔진을 찾지 못했습니다: $(ConnectRustReleaseDir)connect-rust-wrapper.exe 와 connect-engine.exe 가 모두 있어야 합니다 — RUST 폴더에서 `cargo build --release -p connect-engine -p connect-rust-wrapper` 를 먼저 실행하세요." />
+           Text="Rust 엔진을 찾지 못했습니다: $(ConnectRustReleaseDir)connect-rust-wrapper.exe 와 connect-engine.exe 가 모두 있어야 합니다 — RUST 폴더에서 `cargo build --release --workspace` 를 먼저 실행하세요." />
     <Warning Condition="'$(ConnectRequireRustEngine)' != 'true' And '$(ConnectRustEngineComplete)' != 'true'"
              Text="Rust 엔진(connect-rust-wrapper.exe, connect-engine.exe) 없이 VSIX 를 만듭니다 — 채팅 엔진이 Node(out\cli.js)로 돌고 에이전트 관리 화면이 동작하지 않습니다." />
 

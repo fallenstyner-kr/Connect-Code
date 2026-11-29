@@ -170,7 +170,11 @@ fn run_tests(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
         check(&mut failed, "webview says ready", true, None);
     }
 
-    failed += test_send_button(ctx, proxy);
+    let mut _children: Vec<ChildGuard> = Vec::new();
+    if let Some(c) = test_send_button(ctx, proxy) {
+        _children.push(c);
+    }
+    failed += if _children.is_empty() { 1 } else { 0 };
     failed += test_permission_button(ctx, proxy);
     failed += test_stop_button(ctx, proxy);
     if let Some(qc) = &ctx.question_config {
@@ -178,6 +182,7 @@ fn run_tests(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
     } else {
         println!("       (질문 시나리오 건너뜀 — question-config.json 을 주지 않았다)");
     }
+    drop(_children);
     // 헤더 select 는 엔진이 필요 없다 — 마지막에 돌린다(앞 시나리오의 타이밍을 건드리지 않게).
     failed += test_header_selects(ctx, proxy);
     failed += test_render_details(ctx, proxy);
@@ -331,6 +336,27 @@ fn start_engine(
     Some(child)
 }
 
+/// 자식 엔진 프로세스 안전 래퍼 — Drop 시 남은 하위 프로세스 트리까지 정리(BUG-012).
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn as_mut(&mut self) -> Option<&mut std::process::Child> {
+        self.0.as_mut()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            if matches!(c.try_wait(), Ok(None)) {
+                connect_engine::tools::kill_process_tree(c.id());
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+}
+
 /// 자식 프로세스 대기 — timeout.
 fn wait_child(child: &mut std::process::Child, timeout_ms: u64) -> Option<i32> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -339,6 +365,7 @@ fn wait_child(child: &mut std::process::Child, timeout_ms: u64) -> Option<i32> {
             Ok(Some(status)) => return status.code(),
             Ok(None) => {
                 if Instant::now() > deadline {
+                    connect_engine::tools::kill_process_tree(child.id());
                     let _ = child.kill();
                     return None;
                 }
@@ -465,10 +492,13 @@ fn test_render_details(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
     );
 
     // W-06: 게이지는 입력 토큰 / 창 크기 (원본 규칙 — 입력이 곧 창 사용량이다).
+    // 앞선 시나리오의 실엔진이 `contextWindow` 로 `contextMaxFromRun` 을 켰으므로(main.js:4243),
+    // 프로필 변경 `init` 으로 리셋해 `usage.maxTokens` 경로를 순수 검증한다.
     let gauge = eval(
         ctx,
         proxy,
-        "(function(){window.__onMessage(JSON.stringify({type:'usage',\
+        "(function(){window.__onMessage(JSON.stringify({type:'init',activeProfile:{id:'__harness-usage-reset__',model:'stub'}}));\
+         window.__onMessage(JSON.stringify({type:'usage',\
          inputTokens:100,outputTokens:100,maxTokens:800}));\
          return document.getElementById('contextGaugeLabel').textContent;})()",
     );
@@ -584,7 +614,7 @@ fn test_render_details(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
 
 // ---------------------------------------------------------------- 1. 보내기 버튼
 
-fn test_send_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
+fn test_send_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> Option<ChildGuard> {
     let mut failed = 0u32;
     clear_ipc(&ctx.ipc);
 
@@ -607,13 +637,17 @@ fn test_send_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
         );
     }
     if prompt.is_none() {
-        return failed;
+        return None;
     }
 
     let prompt_text = prompt.unwrap()["value"].as_str().unwrap_or("").to_string();
-    let _child = start_engine(ctx, proxy, &prompt_text, &ctx.config_file);
-    check(&mut failed, "run started", _child.is_some(), None);
-    failed
+    let child = start_engine(ctx, proxy, &prompt_text, &ctx.config_file);
+    check(&mut failed, "run started", child.is_some(), None);
+    if failed > 0 {
+        child.map(|c| ChildGuard(Some(c)))
+    } else {
+        child.map(|c| ChildGuard(Some(c)))
+    }
 }
 
 // ---------------------------------------------------------------- 2. 승인 버튼
@@ -742,10 +776,11 @@ fn test_stop_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
         return failed;
     }
     let prompt_text = prompt.unwrap()["value"].as_str().unwrap_or("").to_string();
-    let mut child = start_engine(ctx, proxy, &prompt_text, &ctx.config_file);
-    if child.is_none() {
+    let mut child_opt = start_engine(ctx, proxy, &prompt_text, &ctx.config_file);
+    if child_opt.is_none() {
         return failed;
     }
+    let mut child = ChildGuard(child_opt.take());
 
     let before: u32 = eval(
         ctx,
@@ -839,10 +874,11 @@ fn test_question_button(
         return failed;
     }
     let prompt_text = prompt.unwrap()["value"].as_str().unwrap_or("").to_string();
-    let mut child = start_engine(ctx, proxy, &prompt_text, question_config);
-    if child.is_none() {
+    let mut child_opt = start_engine(ctx, proxy, &prompt_text, question_config);
+    if child_opt.is_none() {
         return failed;
     }
+    let mut child = ChildGuard(child_opt.take());
 
     let text = wait_for_dom(
         ctx,

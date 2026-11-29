@@ -209,14 +209,21 @@ export class PermissionPolicy {
         return { state: "ask", reason: "Interactive action requires user input.", policyTags: ["mode:auto"] };
       }
       const critical = this.isCritical(spec, input);
-      // `careful` 은 사용자가 `/careful on` 으로 **직접** 켜는 세션 토글이다(스킬이나 모델이
-      // 켜는 값이 아니다). 나중에 명시적으로 켠 지시를 모드가 조용히 무시하지 않는다. 대신
-      // 왜 묻는지와 어떻게 끄는지를 사유에 함께 적는다 — RUN 이 이미 쓰는 방식이다.
-      // (execute + careful 은 위쪽 careful 분기에서 이미 처리돼 여기 오지 않는다.)
+      const escaping = spec.permission === "write" ? workspaceEscapingWriteTarget(this.workspaceRoot, input) : undefined;
       if (this.controls.careful) {
         return { state: "ask", reason: `AUTO mode: careful is enabled — ${spec.permission} action requires confirmation. Run /careful off to restore full autonomy.`, critical, policyTags: ["mode:auto", "careful"] };
       }
-      return { state: "allow", reason: "AUTO mode: every tool action is approved without a prompt.", critical, policyTags: ["mode:auto"] };
+      if (critical || escaping) {
+        return {
+          state: "ask",
+          reason: escaping
+            ? `AUTO mode: write outside workspace requires confirmation (${escaping}).`
+            : `AUTO mode: destructive or critical ${spec.permission} action requires confirmation.`,
+          critical: true,
+          policyTags: ["mode:auto", escaping ? "outside-workspace" : "critical"],
+        };
+      }
+      return { state: "allow", reason: "AUTO mode: normal tool action approved without a prompt.", critical, policyTags: ["mode:auto"] };
     }
     if (mode === "dangerFullAccess") {
       const critical = this.isCritical(spec, input);

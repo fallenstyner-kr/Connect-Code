@@ -49,7 +49,14 @@ pub fn mcp_view_with_workspace(config_file: &str, workspace: Option<&str>) -> Va
             seen_names.insert(name.to_lowercase());
             let transport = s["transport"].as_str().unwrap_or("stdio");
             let srv_enabled = s["enabled"].as_bool().unwrap_or(true);
-            let state = mgr.state(&name).as_str().to_string();
+            let raw_state = mgr.state(&name).as_str();
+            let state = if !srv_enabled {
+                "disabled".to_string()
+            } else if raw_state == "disabled" {
+                "configured".to_string()
+            } else {
+                raw_state.to_string()
+            };
             let err = mgr
                 .lifecycles
                 .get(&name)
@@ -112,6 +119,60 @@ pub fn mcp_view_with_workspace(config_file: &str, workspace: Option<&str>) -> Va
     })
 }
 
+/// BUG-004: 따옴표(`"..."` · `'...'`) 및 공백 포함 단일 파일 경로를 보존하며 인자 문자열을 토큰화한다.
+pub fn parse_args_text(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let has_quotes = trimmed.contains('"') || trimmed.contains('\'');
+    if !has_quotes {
+        let lower = trimmed.to_lowercase();
+        let looks_like_single_path = Path::new(trimmed).exists()
+            || ((trimmed.starts_with('/')
+                || trimmed.starts_with(r"\\")
+                || (trimmed.len() >= 3
+                    && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                    && trimmed.as_bytes()[1] == b':'))
+                && !trimmed.contains(" -")
+                && [".js", ".mjs", ".cjs", ".py", ".ts", ".exe", ".ps1", ".cmd", ".bat", ".sh"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext)));
+        if looks_like_single_path {
+            return vec![trimmed.to_string()];
+        }
+        return trimmed.split_whitespace().map(String::from).collect();
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+    for ch in trimmed.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            in_token = true;
+        } else if ch.is_whitespace() {
+            if in_token {
+                out.push(std::mem::take(&mut cur));
+                in_token = false;
+            }
+        } else {
+            cur.push(ch);
+            in_token = true;
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    out
+}
+
 pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
     let name = m["name"].as_str().unwrap_or("").trim();
     if name.is_empty() {
@@ -132,7 +193,7 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
     let args: Vec<String> = if let Some(a) = m["args"].as_array() {
         a.iter().filter_map(|v| v.as_str().map(String::from)).collect()
     } else if let Some(s) = m["argsText"].as_str() {
-        s.split_whitespace().map(String::from).collect()
+        parse_args_text(s)
     } else {
         Vec::new()
     };
@@ -150,10 +211,24 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let orig = m["originalName"].as_str().unwrap_or(name).trim();
+    let orig = m["originalName"].as_str().unwrap_or("").trim();
+    let overwrite = m["overwrite"].as_bool() == Some(true);
+    let duplicate_exists = servers.iter().any(|s| {
+        let existing = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("").trim();
+        !existing.is_empty()
+            && existing.eq_ignore_ascii_case(name)
+            && (orig.is_empty() || !existing.eq_ignore_ascii_case(orig))
+    });
+    if duplicate_exists && !overwrite {
+        return Err(format!(
+            "이미 같은 이름의 MCP 서버가 존재합니다: '{name}'. 다른 이름을 입력하거나 기존 서버를 수정하세요."
+        ));
+    }
     servers.retain(|s| {
-        let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("");
-        n != orig && n != name
+        let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("").trim();
+        let remove_orig = !orig.is_empty() && n.eq_ignore_ascii_case(orig);
+        let remove_dup = overwrite && n.eq_ignore_ascii_case(name);
+        !(remove_orig || remove_dup)
     });
     let mut entry = json!({
         "id": name,
@@ -215,7 +290,24 @@ pub fn mcp_delete_server(config_file: &str, name: &str) -> Result<Value, String>
 /// 지정한 MCP 서버에 실제로 연결(`McpManager::connect`)하여 도구 목록을 조회한 뒤 종료한다.
 /// Claude Code 호환 계층(`.mcp.json`, `~/.claude.json`, 플러그인/등록 애드온)의 MCP 서버도 함께 지원한다.
 pub fn mcp_test_server(config_file: &str, workspace: &str, name: &str) -> Value {
-    let cfg = read_cfg(config_file);
+    let mut cfg = read_cfg(config_file);
+    // 비활성(enabled: false) 상태의 서버도 연결 테스트 시에는 임시로 활성 복사본에서 프로브할 수 있게 허용한다.
+    let mut found_in_cfg = false;
+    if let Some(servers) = cfg["integrations"]["mcp"]["servers"].as_array_mut() {
+        for s in servers.iter_mut() {
+            let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("");
+            if n == name {
+                found_in_cfg = true;
+                s["enabled"] = json!(true);
+            }
+        }
+    }
+    if found_in_cfg {
+        if !cfg["integrations"]["mcp"].is_object() {
+            cfg["integrations"]["mcp"] = json!({});
+        }
+        cfg["integrations"]["mcp"]["enabled"] = json!(true);
+    }
     let mut mgr = connect_engine::mcp::McpManager::from_settings_and_workspace(&cfg, Path::new(workspace));
     let started = std::time::Instant::now();
     let res = mgr.connect(name, Path::new(workspace));
@@ -441,19 +533,44 @@ pub fn brain_save_note(
     if rel_clean.contains("..") {
         return Err("상위 경로(..)는 허용되지 않습니다.".to_string());
     }
-    let filename = if rel_clean.is_empty() {
-        let slug: String = title
-            .trim()
+    let sanitize_name = |raw: &str| -> String {
+        raw.trim()
             .chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-            .collect();
-        let slug = slug.trim_matches('-');
-        let base = if slug.is_empty() { "note" } else { slug };
-        format!("{base}.md")
-    } else if rel_clean.to_lowercase().ends_with(".md") {
-        rel_clean.to_string()
+            .map(|c| {
+                if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control() {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .trim_matches(['-', ' ', '.'])
+            .to_string()
+    };
+    let filename = if rel_clean.is_empty() {
+        let base = sanitize_name(title);
+        let stem = if base.is_empty() {
+            format!("note-{}", connect_engine::session::epoch_secs())
+        } else {
+            base
+        };
+        if stem.to_lowercase().ends_with(".md") {
+            stem
+        } else {
+            format!("{stem}.md")
+        }
     } else {
-        format!("{rel_clean}.md")
+        let safe_rel = sanitize_name(rel_clean).replace('\\', "/");
+        let stem = if safe_rel.is_empty() {
+            format!("note-{}", connect_engine::session::epoch_secs())
+        } else {
+            safe_rel
+        };
+        if stem.to_lowercase().ends_with(".md") {
+            stem
+        } else {
+            format!("{stem}.md")
+        }
     };
     let target = root.join(filename.trim_start_matches(['/', '\\']));
     if let Some(parent) = target.parent() {
@@ -465,10 +582,11 @@ pub fn brain_save_note(
         content.to_string()
     };
     std::fs::write(&target, body.as_bytes()).map_err(|e| format!("노트 저장 실패: {e}"))?;
+    let clean_target = crate::workspace_ops::strip_verbatim_prefix(&target);
     Ok(json!({
         "ok": true,
         "relPath": filename.replace('\\', "/"),
-        "path": target.to_string_lossy(),
+        "path": clean_target.to_string_lossy(),
     }))
 }
 
@@ -568,3 +686,114 @@ pub fn flash_window_if_unfocused(hwnd_isize: isize) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn flash_window_if_unfocused(_hwnd_isize: isize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_text_preserves_quotes_and_spaces_in_paths() {
+        assert_eq!(
+            parse_args_text(r#"d:\0.Rust\Connect Code\temp\mock-mcp.mjs"#),
+            vec![r#"d:\0.Rust\Connect Code\temp\mock-mcp.mjs"#.to_string()]
+        );
+        assert_eq!(
+            parse_args_text(r#""d:\0.Rust\Connect Code\a.js" --port 3000"#),
+            vec![r#"d:\0.Rust\Connect Code\a.js"#.to_string(), "--port".to_string(), "3000".to_string()]
+        );
+        assert_eq!(
+            parse_args_text("-y @playwright/mcp@latest"),
+            vec!["-y".to_string(), "@playwright/mcp@latest".to_string()]
+        );
+    }
+
+    #[test]
+    fn mcp_view_marks_enabled_idle_server_as_configured_not_disabled() {
+        let dir = std::env::temp_dir().join(format!("connect-mcp-view-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(
+            &cfg,
+            json!({
+                "integrations": {
+                    "mcp": {
+                        "enabled": true,
+                        "servers": [{ "name": "qa-srv", "transport": "stdio", "command": "node", "args": [], "enabled": true }]
+                    }
+                }
+            }).to_string(),
+        ).unwrap();
+        let view = mcp_view(cfg.to_str().unwrap());
+        assert_eq!(view["servers"][0]["enabled"], true);
+        assert_eq!(view["servers"][0]["state"], "configured");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brain_save_note_keeps_korean_and_explicit_filename() {
+        let dir = std::env::temp_dir().join(format!("connect-brain-save-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let saved = brain_save_note(
+            cfg.to_str().unwrap(),
+            ws.to_str().unwrap(),
+            "qa-korean-note.md",
+            "QA 메모",
+            "본문",
+        ).unwrap();
+        assert_eq!(saved["relPath"], "qa-korean-note.md");
+        assert!(ws.join(".connect-code").join("brain").join("qa-korean-note.md").is_file());
+        let saved_kor = brain_save_note(
+            cfg.to_str().unwrap(),
+            ws.to_str().unwrap(),
+            "",
+            "아키텍처 노트",
+            "내용",
+        ).unwrap();
+        assert_eq!(saved_kor["relPath"], "아키텍처 노트.md");
+        assert!(ws.join(".connect-code").join("brain").join("아키텍처 노트.md").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14_mcp_rejects_empty_and_duplicate_server_names() {
+        let dir = std::env::temp_dir().join(format!("connect-mcp-dup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let cfg_s = cfg.to_str().unwrap();
+
+        let err_empty = mcp_save_server(cfg_s, &json!({
+            "name": "   ",
+            "transport": "stdio",
+            "command": "node"
+        }));
+        assert!(err_empty.is_err(), "empty MCP name must fail");
+
+        let ok_first = mcp_save_server(cfg_s, &json!({
+            "name": "MyServer",
+            "transport": "stdio",
+            "command": "node"
+        }));
+        assert!(ok_first.is_ok());
+
+        let err_dup = mcp_save_server(cfg_s, &json!({
+            "name": "myserver",
+            "transport": "stdio",
+            "command": "npx"
+        }));
+        assert!(err_dup.is_err(), "case-insensitive duplicate MCP name must fail");
+
+        let ok_edit = mcp_save_server(cfg_s, &json!({
+            "name": "MyServer",
+            "originalName": "MyServer",
+            "transport": "stdio",
+            "command": "python"
+        }));
+        assert!(ok_edit.is_ok(), "editing existing server with matching originalName must succeed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -341,6 +341,26 @@ pub fn execute_git_status() -> Result<Vec<String>, String> {
     execute_git_status_in(None)
 }
 
+/// Connect Code 자체 실행 상태 폴더(`.connect-code/`)는 git clean 여부 판정에서 제외한다.
+fn is_connect_runtime_status_line(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    if trimmed.trim().is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let rest = if bytes.len() > 3 && bytes[2] == b' ' {
+        trimmed[3..].trim()
+    } else if trimmed.trim_start().starts_with("?? ") {
+        trimmed.trim_start()[3..].trim()
+    } else {
+        trimmed.trim()
+    };
+    let path_part = rest.split(" -> ").last().unwrap_or(rest).trim();
+    let unquoted = path_part.trim_matches('"').replace('\\', "/");
+    let clean = unquoted.trim_start_matches("./");
+    clean == ".connect-code" || clean.starts_with(".connect-code/")
+}
+
 pub fn execute_git_status_in(cwd: Option<&Path>) -> Result<Vec<String>, String> {
     let mut cmd = Command::new("git");
     if let Some(dir) = cwd {
@@ -355,8 +375,8 @@ pub fn execute_git_status_in(cwd: Option<&Path>) -> Result<Vec<String>, String> 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let files: Vec<String> = stdout
             .lines()
-            .map(|line| line.trim().to_string())
-            .filter(|line| !line.is_empty())
+            .map(|line| line.trim_end().to_string())
+            .filter(|line| !line.trim().is_empty() && !is_connect_runtime_status_line(line))
             .collect();
         Ok(files)
     } else {
@@ -537,5 +557,14 @@ mod tests {
         let json = plan.to_json();
         assert_eq!(json["branches"][0], "b1");
         assert_eq!(json["safe"], true);
+    }
+
+    #[test]
+    fn ignore_connect_runtime_status_lines() {
+        assert!(is_connect_runtime_status_line("?? .connect-code/agents.json"));
+        assert!(is_connect_runtime_status_line(" M .connect-code/session.json"));
+        assert!(is_connect_runtime_status_line("?? \".connect-code/undo/cp1.json\""));
+        assert!(!is_connect_runtime_status_line("?? src/main.rs"));
+        assert!(!is_connect_runtime_status_line(" M README.md"));
     }
 }

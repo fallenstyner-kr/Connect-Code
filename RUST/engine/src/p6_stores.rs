@@ -727,6 +727,7 @@ mod tests {
 
     #[test]
     fn notification_record_and_read() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-notif-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let s = NotificationStore::open(&dir);

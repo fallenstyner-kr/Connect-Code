@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const PROTOCOL_VERSION: i32 = 3;
+const INIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------- 어댑터
@@ -24,6 +25,7 @@ pub struct LspAdapter {
     child: Mutex<Option<Child>>,
     stdin: Mutex<Box<dyn Write + Send>>,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
+    last_stderr: Arc<Mutex<String>>,
     shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
     /// 열린 문서 — `uri → text`.
     open: Mutex<HashMap<String, String>>,
@@ -47,10 +49,26 @@ impl LspAdapter {
         let stdout = child.stdout.take().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::Other, "no stdout")
         })?;
+        let stderr_pipe = child.stderr.take();
 
         let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let last_stderr: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        if let Some(err_stream) = stderr_pipe {
+            let err_buf = Arc::clone(&last_stderr);
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = String::new();
+                let mut reader = BufReader::new(err_stream);
+                let _ = reader.take(8192).read_to_string(&mut buf);
+                if !buf.trim().is_empty() {
+                    if let Ok(mut g) = err_buf.lock() {
+                        *g = buf.trim().to_string();
+                    }
+                }
+            });
+        }
         let p2 = Arc::clone(&pending);
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -79,25 +97,30 @@ impl LspAdapter {
                     break;
                 }
             }
+            // BUG-017: stdout EOF(프로세스 조기 종료) 시 대기 중인 모든 요청의 Sender 를 즉시 drop 해
+            // 30초 타임아웃을 기다리지 않고 Disconnected 오류를 반환하게 한다.
+            p2.lock().unwrap().clear();
         });
 
         let adapter = LspAdapter {
             child: Mutex::new(Some(child)),
             stdin: Mutex::new(Box::new(stdin)),
             pending,
+            last_stderr,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             open: Mutex::new(HashMap::new()),
         };
         // initialize 핸드셰이크.
         let root_uri = format!("file:///{}", cwd.to_string_lossy().replace('\\', "/"));
         let init = adapter
-            .request(
+            .request_with_timeout(
                 "initialize",
                 &json!({
                     "processId": std::process::id(),
                     "rootUri": root_uri,
                     "capabilities": {}
                 }),
+                INIT_TIMEOUT,
             )
             .ok();
         if let Some(result) = init {
@@ -109,16 +132,31 @@ impl LspAdapter {
 
     /// JSON-RPC 요청 — `result` 반환(에러면 `Err`).
     pub fn request(&self, method: &str, params: &Value) -> Result<Value, String> {
+        self.request_with_timeout(method, params, REQUEST_TIMEOUT)
+    }
+
+    /// 지정 타임아웃 JSON-RPC 요청 — 자식 프로세스가 이미 종료됐으면 즉시 에러 반환.
+    pub fn request_with_timeout(&self, method: &str, params: &Value, timeout: Duration) -> Result<Value, String> {
+        if let Ok(mut g) = self.child.lock() {
+            if let Some(ch) = g.as_mut() {
+                if let Ok(Some(_)) = ch.try_wait() {
+                    drop(g);
+                    return Err(self.exit_message());
+                }
+            }
+        }
         let id = {
-            let mut p = self.pending.lock().unwrap();
-            let id = p.len() as u64 + 1;
-            id
+            let p = self.pending.lock().unwrap();
+            p.len() as u64 + 1
         };
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, tx);
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        self.write_line(&msg)?;
-        match rx.recv_timeout(REQUEST_TIMEOUT) {
+        if let Err(error) = self.write_line(&msg) {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(error);
+        }
+        match rx.recv_timeout(timeout) {
             Ok(v) => {
                 if let Some(err) = v.get("error") {
                     Err(err.to_string())
@@ -126,10 +164,58 @@ impl LspAdapter {
                     Ok(v["result"].clone())
                 }
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.pending.lock().unwrap().remove(&id);
-                Err("lsp timeout".into())
+                Err(self.exit_message())
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.pending.lock().unwrap().remove(&id);
+                let err_detail = self
+                    .last_stderr
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                if err_detail.is_empty() {
+                    Err("lsp timeout".into())
+                } else {
+                    Err(format!("lsp timeout: {err_detail}"))
+                }
+            }
+        }
+    }
+
+    fn exited_within(&self, limit: Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            let exited = self
+                .child
+                .lock()
+                .ok()
+                .and_then(|mut c| c.as_mut().map(|ch| matches!(ch.try_wait(), Ok(Some(_)))))
+                .unwrap_or(true);
+            if exited || std::time::Instant::now() >= deadline {
+                return exited;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 서버가 바로 끝났을 때의 안내 — 서버가 남긴 오류 출력을 함께 싣는다.
+    fn exit_message(&self) -> String {
+        // 오류 출력을 읽는 스레드가 마칠 시간을 잠깐 준다.
+        let mut detail = String::new();
+        for _ in 0..20 {
+            detail = self.last_stderr.lock().map(|s| s.clone()).unwrap_or_default();
+            if !detail.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let head = "LSP server exited prematurely — 언어 서버가 설치되어 실행되는지 확인하세요";
+        if detail.is_empty() {
+            head.to_string()
+        } else {
+            format!("{head}: {detail}")
         }
     }
 
@@ -140,13 +226,23 @@ impl LspAdapter {
     }
 
     fn write_line(&self, msg: &Value) -> Result<(), String> {
-        let mut stdin = self.stdin.lock().unwrap();
         let line = msg.to_string();
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush())
-            .map_err(|e| e.to_string())
+        let written = {
+            let mut stdin = self.stdin.lock().unwrap();
+            stdin
+                .write_all(line.as_bytes())
+                .and_then(|_| stdin.write_all(b"\n"))
+                .and_then(|_| stdin.flush())
+        };
+        // 서버가 죽어 파이프가 닫힌 것이면 운영체제 오류 번호가 아니라 원인을 알린다 (BUG-015).
+        // 요청과 알림(`didOpen` 등) 모두 이 함수를 지난다.
+        written.map_err(|error| {
+            if self.exited_within(Duration::from_millis(500)) {
+                self.exit_message()
+            } else {
+                error.to_string()
+            }
+        })
     }
 
     /// 문서 열기 — `didOpen`(첫 요청 전에).
@@ -212,6 +308,14 @@ where
 {
     let guard = global_adapter();
     let mut g = guard.lock().unwrap();
+    let dead = g
+        .as_ref()
+        .and_then(|a| a.child.lock().ok())
+        .and_then(|mut c| c.as_mut().and_then(|ch| ch.try_wait().ok().flatten()))
+        .is_some();
+    if dead {
+        g.take();
+    }
     if g.is_none() {
         match LspAdapter::spawn("rust-analyzer", &[], cwd) {
             Ok(a) => {
@@ -225,6 +329,20 @@ where
         }
     }
     f(g.as_ref().unwrap())
+}
+
+fn ensure_rust_lsp_target(input: &Value) -> Result<(), String> {
+    if let Some(path) = input["path"].as_str() {
+        let p = Path::new(path);
+        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            if !ext.eq_ignore_ascii_case("rs") {
+                return Err(format!(
+                    "no LSP server configured for '.{ext}' ({path}); built-in default only supports Rust (.rs) files"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 헬퍼
@@ -305,31 +423,37 @@ pub fn lsp_query(input: &Value, cwd: &Path) -> ToolResult {
 
 /// `lsp_diagnostics` — 파일 진단(전역 어댑터).
 pub fn lsp_diagnostics(input: &Value, cwd: &Path) -> Result<Value, String> {
+    ensure_rust_lsp_target(input)?;
     with_adapter(cwd, |a| diagnostics(a, input, cwd))
 }
 
 /// `lsp_goto_definition` — 위치의 정의(전역 어댑터).
 pub fn lsp_goto_definition(input: &Value, cwd: &Path) -> Result<Value, String> {
+    ensure_rust_lsp_target(input)?;
     with_adapter(cwd, |a| goto_definition(a, input, cwd))
 }
 
 /// `lsp_find_references` — 위치의 참조(전역 어댑터).
 pub fn lsp_find_references(input: &Value, cwd: &Path) -> Result<Value, String> {
+    ensure_rust_lsp_target(input)?;
     with_adapter(cwd, |a| find_references(a, input, cwd))
 }
 
 /// `lsp_prepare_rename` — 리네임 가능 여부(전역 어댑터).
 pub fn lsp_prepare_rename(input: &Value, cwd: &Path) -> Result<Value, String> {
+    ensure_rust_lsp_target(input)?;
     with_adapter(cwd, |a| prepare_rename(a, input, cwd))
 }
 
 /// `lsp_rename` — 리네임 적용(전역 어댑터).
 pub fn lsp_rename(input: &Value, cwd: &Path) -> Result<Value, String> {
+    ensure_rust_lsp_target(input)?;
     with_adapter(cwd, |a| rename(a, input, cwd))
 }
 
 /// `lsp_symbols` — 문서 심볼(전역 어댑터).
 pub fn lsp_symbols(input: &Value, cwd: &Path) -> Result<Value, String> {
+    ensure_rust_lsp_target(input)?;
     with_adapter(cwd, |a| symbols(a, input, cwd))
 }
 
@@ -401,7 +525,10 @@ pub fn prepare_rename(a: &LspAdapter, input: &Value, cwd: &Path) -> Result<Value
 /// 리네임 적용 — `textDocument/rename` → `WorkspaceEdit` → 파일 쓰기.
 pub fn rename(a: &LspAdapter, input: &Value, cwd: &Path) -> Result<Value, String> {
     let path = input["path"].as_str().ok_or("missing path")?;
-    let new_name = input["newName"].as_str().ok_or("missing newName")?;
+    let new_name = input["new_name"]
+        .as_str()
+        .or_else(|| input["newName"].as_str())
+        .ok_or("missing newName")?;
     let uri = a.ensure_open(path, cwd)?;
     let (line, character) = position(input);
     let edit = a.request(
@@ -549,6 +676,22 @@ while ($null -ne ($line = $reader.ReadLine())) {
     }
 
     #[test]
+    fn exited_server_is_reported_for_requests_and_notifications() {
+        let cwd = std::env::temp_dir().join(format!("connect-lsp-exit-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&cwd);
+        let (command, flag) = if cfg!(windows) { ("cmd", "/c") } else { ("sh", "-c") };
+        let a = LspAdapter::spawn(command, &[flag.into(), "exit 1".into()], &cwd).unwrap();
+        assert!(a.exited_within(Duration::from_secs(5)));
+        let request = a.request("textDocument/documentSymbol", &json!({})).unwrap_err();
+        assert!(request.contains("설치"), "{request}");
+        // 문서를 여는 알림이 요청보다 먼저 나가므로 알림 경로도 같은 안내여야 한다.
+        let big = json!({ "text": "x".repeat(256 * 1024) });
+        let notice = a.notify("textDocument/didOpen", &big).unwrap_err();
+        assert!(notice.contains("설치"), "{notice}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
     fn path_to_uri_works() {
         assert_eq!(path_to_uri(Path::new("/tmp/x.rs")), "file:///tmp/x.rs");
         assert!(path_to_uri(Path::new("a/b.rs")).starts_with("file:///"));
@@ -558,5 +701,16 @@ while ($null -ne ($line = $reader.ReadLine())) {
     fn position_defaults() {
         assert_eq!(position(&json!({})), (0, 0));
         assert_eq!(position(&json!({ "line": 3, "column": 5 })), (2, 4));
+    }
+
+    #[test]
+    fn non_rust_file_fails_fast_without_spawning() {
+        let t0 = std::time::Instant::now();
+        let cwd = std::env::temp_dir().join(format!("connect-lsp-py-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&cwd);
+        let res = lsp_diagnostics(&json!({ "path": "sample.py" }), &cwd);
+        assert!(res.is_err());
+        assert!(t0.elapsed() < Duration::from_millis(500), "expected fast failure, took {:?}", t0.elapsed());
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

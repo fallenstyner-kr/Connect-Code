@@ -64,7 +64,7 @@ impl JsonFile {
 impl StorageAdapter for JsonFile {
     fn read(&self) -> Option<Value> {
         let raw = std::fs::read_to_string(&self.path).ok()?;
-        serde_json::from_str(&raw).ok()
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
     }
     /// 쓰기 — 기존 스토어 중 가장 엄격한 쪽(session.rs) 에 맞춘다: 디렉터리 생성·
     /// 직렬화 실패를 조용히 삼키지 않고 전파한다 (데이터 손실을 막는 자리).

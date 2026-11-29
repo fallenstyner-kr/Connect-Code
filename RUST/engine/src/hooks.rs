@@ -1,74 +1,304 @@
 //! 훅 — 원본 `src/engine/hooks` 의 핵심.
 //!
 //! 라이프사이클 훅: `userPromptSubmit` · `preToolUse` · `postToolUse`.
-//! 워크스페이스 `.connect-code/hooks.json` 에서 훅을 읽고, 이벤트에 맞춰
-//! bash 명령을 실행해 출력을 모은다. 실패는 best-effort(실행을 막지 않는다).
+//! 작업 폴더의 `.connect-code/hooks.json` · `.claude/*` · 플러그인 폴더와 설정의 플러그인
+//! 경로에서 훅을 읽는다. 실패는 best-effort(실행을 막지 않는다).
+//!
+//! **작업 폴더가 가져온 훅은 사용자의 승인 없이는 실행하지 않는다**(`exec_trust` · `exec_gate`).
+//! 이 모듈은 무엇이 있고 무엇이 해당하는지, 그리고 한 명령을 시간 제한·중지와 함께
+//! 실행하는 것만 맡는다.
 
+use crate::exec_trust::{ExecItem, ExecKind};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// 훅 이벤트 이름.
 pub const USER_PROMPT_SUBMIT: &str = "userPromptSubmit";
 pub const PRE_TOOL_USE: &str = "preToolUse";
 pub const POST_TOOL_USE: &str = "postToolUse";
 
-/// 한 훅 정의 — `event`(이벤트 이름) + `command`(bash 명령).
-#[derive(Debug, Clone, serde::Deserialize)]
+/// 훅 하나의 기본 제한 시간과, 훅 정의로 늘릴 수 있는 상한(초).
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const MAX_TIMEOUT_SECS: u64 = 600;
+
+/// 훅 정의가 어디에서 왔는가.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HookOrigin {
+    /// 사용자 자신의 설정이 가리키는, 작업 폴더 밖의 것.
+    User,
+    /// 작업 폴더가 가져온 것 — 승인이 필요하다.
+    #[default]
+    Workspace,
+}
+
+/// 한 훅 정의 — `event`(이벤트 이름) + `command`(셸 명령).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct HookDef {
     pub event: String,
     pub command: String,
+    /// 도구 이벤트의 대상 도구 (`Bash`, `Edit|Write`, `*`). 비어 있으면 전부.
+    pub matcher: String,
+    /// 제한 시간(초). 0 이면 기본값.
+    pub timeout: u64,
+    #[serde(skip)]
+    pub origin: HookOrigin,
+    /// 정의한 파일 (승인 카드 표시용).
+    #[serde(skip)]
+    pub source: String,
 }
 
-impl Default for HookDef {
-    fn default() -> Self {
-        HookDef {
-            event: String::new(),
-            command: String::new(),
-        }
+/// 도구 이름의 Claude Code 표기 — matcher 는 두 표기를 모두 받는다.
+fn claude_tool_alias(tool: &str) -> &'static str {
+    match tool {
+        "bash" | "shell" => "Bash",
+        "read_file" => "Read",
+        "write_file" => "Write",
+        "edit_file" | "patch_file" => "Edit",
+        "multi_edit" => "MultiEdit",
+        "grep" => "Grep",
+        "glob" => "Glob",
+        "list_dir" => "LS",
+        "web_fetch" => "WebFetch",
+        "web_search" => "WebSearch",
+        "todo_write" => "TodoWrite",
+        "delegate_task" => "Task",
+        _ => "",
     }
 }
 
-/// 훅 실행기 — 워크스페이스의 훅 정의를 갖고 이벤트에 맞춰 실행한다.
+fn matcher_accepts(matcher: &str, tool: &str) -> bool {
+    let matcher = matcher.trim();
+    if matcher.is_empty() || matcher == "*" {
+        return true;
+    }
+    let names = [tool, claude_tool_alias(tool)];
+    match regex::RegexBuilder::new(&format!("^(?:{matcher})$"))
+        .case_insensitive(true)
+        .build()
+    {
+        Ok(re) => names.iter().any(|n| !n.is_empty() && re.is_match(n)),
+        Err(_) => names.iter().any(|n| n.eq_ignore_ascii_case(matcher)),
+    }
+}
+
+/// Claude Code 표기를 내부 이름으로.
+fn canonical_event(event: &str) -> &str {
+    match event {
+        "UserPromptSubmit" => USER_PROMPT_SUBMIT,
+        "PreToolUse" => PRE_TOOL_USE,
+        "PostToolUse" => POST_TOOL_USE,
+        other => other,
+    }
+}
+
+/// 훅 실행기 — 훅 정의를 갖고 이벤트에 맞는 것을 고른다.
 pub struct HookExecutor {
     hooks: Vec<HookDef>,
 }
 
 impl HookExecutor {
-    /// 워크스페이스 루트에서 `.connect-code/hooks.json` 을 읽는다(없으면 빈 훅).
+    /// 작업 폴더가 가져온 훅을 읽는다 — 훅 파일, `.connect-code/plugins/*`, 그리고 작업
+    /// 폴더의 등록 목록(`/plugin install`)에 있는 플러그인 (`BUG-014`). 전부 승인 대상이다.
     pub fn load(workspace: &Path) -> Self {
-        let path = workspace.join(".connect-code").join("hooks.json");
-        let hooks = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<HookDef>>(&raw).ok())
-            .unwrap_or_default();
-        HookExecutor { hooks }
+        let mut ex = HookExecutor { hooks: Vec::new() };
+        let ws = HookOrigin::Workspace;
+        ex.collect_hooks_file(&workspace.join(".connect-code").join("hooks.json"), ws, None);
+        ex.collect_hooks_file(&workspace.join(".claude").join("hooks.json"), ws, None);
+        ex.collect_settings_hooks(&workspace.join(".claude").join("settings.json"), ws, None);
+        ex.collect_settings_hooks(&workspace.join(".claude").join("settings.local.json"), ws, None);
+        if let Ok(entries) = std::fs::read_dir(workspace.join(".connect-code").join("plugins")) {
+            let mut dirs: Vec<PathBuf> =
+                entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            dirs.sort();
+            for dir in dirs {
+                ex.collect_plugin_dir(&dir, ws);
+            }
+        }
+        let registry = crate::claude_compat::load_registry(workspace);
+        for entry in registry.entries.iter().filter(|e| e.enabled && e.kind == "addon") {
+            ex.collect_plugin_dir(&crate::tools::resolve(workspace, &entry.path), ws);
+        }
+        ex
+    }
+
+    /// 작업 폴더 훅 + 설정(`integrations.plugins.paths`)의 플러그인 훅 (`BUG-018`).
+    /// `hooks.enabled=false` 이면 아무것도 읽지 않는다.
+    pub fn load_with_settings(workspace: &Path, settings: &crate::config::Settings) -> Self {
+        if !settings.raw_bool("hooks.enabled", true) {
+            return HookExecutor { hooks: Vec::new() };
+        }
+        let mut ex = Self::load(workspace);
+        if let Some(paths) = settings
+            .raw
+            .pointer("/integrations/plugins/paths")
+            .and_then(|v| v.as_array())
+        {
+            for p in paths.iter().filter_map(|v| v.as_str()) {
+                let base = crate::tools::resolve(workspace, p);
+                // 설정이 가리켜도 작업 폴더 안의 내용은 저장소가 바꿀 수 있으므로 승인 대상이다.
+                let origin = if crate::exec_trust::is_inside(workspace, &base) {
+                    HookOrigin::Workspace
+                } else {
+                    HookOrigin::User
+                };
+                ex.collect_plugin_dir(&base, origin);
+            }
+        }
+        ex
+    }
+
+    fn collect_plugin_dir(&mut self, dir: &Path, origin: HookOrigin) {
+        self.collect_hooks_file(&dir.join("hooks").join("hooks.json"), origin, Some(dir));
+        self.collect_hooks_file(&dir.join("hooks.json"), origin, Some(dir));
+        self.collect_settings_hooks(&dir.join("plugin.json"), origin, Some(dir));
+        self.collect_settings_hooks(&dir.join(".claude-plugin").join("plugin.json"), origin, Some(dir));
+    }
+
+    fn collect_hooks_file(&mut self, path: &Path, origin: HookOrigin, plugin_root: Option<&Path>) {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let raw = raw.trim_start_matches('\u{feff}');
+        let mut found = Vec::new();
+        if let Ok(list) = serde_json::from_str::<Vec<HookDef>>(raw) {
+            found = list;
+        } else if let Ok(v) = serde_json::from_str::<Value>(raw) {
+            Self::parse_claude_hook_map(&v, &mut found);
+        }
+        self.adopt(found, path, origin, plugin_root);
+    }
+
+    fn collect_settings_hooks(&mut self, path: &Path, origin: HookOrigin, plugin_root: Option<&Path>) {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let mut found = Vec::new();
+        if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+            if let Some(h) = v.get("hooks") {
+                Self::parse_claude_hook_map(h, &mut found);
+            }
+        }
+        self.adopt(found, path, origin, plugin_root);
+    }
+
+    /// 출처를 붙여 담는다. 같은 (이벤트 · matcher · 명령)은 한 번만 실행한다.
+    fn adopt(&mut self, found: Vec<HookDef>, path: &Path, origin: HookOrigin, plugin_root: Option<&Path>) {
+        for mut hook in found {
+            if hook.command.trim().is_empty() {
+                continue;
+            }
+            if let Some(root) = plugin_root {
+                hook.command = hook
+                    .command
+                    .replace("${CLAUDE_PLUGIN_ROOT}", &root.to_string_lossy());
+            }
+            hook.event = canonical_event(&hook.event).to_string();
+            hook.origin = origin;
+            hook.source = path.to_string_lossy().replace('\\', "/");
+            let known = self.hooks.iter().any(|h| {
+                h.event == hook.event && h.matcher == hook.matcher && h.command == hook.command
+            });
+            if !known {
+                self.hooks.push(hook);
+            }
+        }
+    }
+
+    fn parse_claude_hook_map(v: &Value, out: &mut Vec<HookDef>) {
+        let target = v.get("hooks").unwrap_or(v);
+        let Some(obj) = target.as_object() else {
+            return;
+        };
+        for (event, val) in obj {
+            let Some(items) = val.as_array() else {
+                continue;
+            };
+            for item in items {
+                let matcher = item["matcher"].as_str().unwrap_or("").to_string();
+                let nested = item["hooks"].as_array().cloned().unwrap_or_default();
+                for h in std::iter::once(item.clone()).chain(nested) {
+                    if let Some(command) = h["command"].as_str() {
+                        out.push(HookDef {
+                            event: event.clone(),
+                            command: command.to_string(),
+                            matcher: matcher.clone(),
+                            timeout: h["timeout"].as_u64().unwrap_or(0),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
     }
 
     pub fn new(hooks: Vec<HookDef>) -> Self {
         HookExecutor { hooks }
     }
 
-    /// 이벤트에 맞는 훅을 전부 실행해 출력을 모은다.
-    /// `ctx` 는 `prompt`/`tool`/`input`/`result` 같은 컨텍스트 값.
-    /// 실패한 훅은 에러 출력을 실어 계속한다(실행을 막지 않음).
-    pub fn run(&self, event: &str, ctx: &Value, workspace: &Path) -> Vec<Value> {
+    /// 이번 이벤트에 해당하는 훅. `tool` 은 도구 이벤트에서만 준다.
+    pub fn matching(&self, event: &str, tool: Option<&str>) -> Vec<HookDef> {
         self.hooks
             .iter()
             .filter(|h| h.event == event && !h.command.trim().is_empty())
-            .map(|h| {
-                let rendered = render_command(&h.command, ctx);
-                match run_command(&rendered, workspace) {
-                    Ok((code, stdout, stderr)) => json!({
-                        "command": rendered,
-                        "exitCode": code,
-                        "stdout": stdout,
-                        "stderr": stderr,
-                        "ok": code == 0,
-                    }),
-                    Err(e) => json!({ "command": rendered, "ok": false, "error": e.to_string() }),
-                }
-            })
+            .filter(|h| tool.map(|t| matcher_accepts(&h.matcher, t)).unwrap_or(true))
+            .cloned()
+            .collect()
+    }
+
+    /// 승인이 필요한(작업 폴더에서 온) 훅 전부 — `/hooks trust` 용.
+    pub fn workspace_items(&self) -> Vec<ExecItem> {
+        self.hooks.iter().filter_map(Self::exec_item).collect()
+    }
+
+    /// 승인 대상이면 그 항목. 지문은 명령 전문이다.
+    pub fn exec_item(hook: &HookDef) -> Option<ExecItem> {
+        if hook.origin != HookOrigin::Workspace {
+            return None;
+        }
+        Some(ExecItem::new(
+            ExecKind::Hook,
+            &hook.event,
+            &hook.command,
+            &hook.source,
+            &[&hook.command],
+        ))
+    }
+
+    /// 훅 하나를 실행한다 — 제한 시간·중지 요청을 지키고 자식 프로세스까지 끝낸다.
+    /// `(결과, 중지됨)` 을 돌려준다.
+    pub fn run_one(
+        hook: &HookDef,
+        ctx: &Value,
+        workspace: &Path,
+        control_file: Option<&Path>,
+        cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> (Value, bool) {
+        let rendered = render_command(&hook.command, ctx);
+        let secs = match hook.timeout {
+            0 => DEFAULT_TIMEOUT_SECS,
+            n => n.min(MAX_TIMEOUT_SECS),
+        };
+        let (outcome, aborted) = crate::tools::run_bash_with_cancel(
+            &rendered,
+            workspace,
+            Duration::from_secs(secs),
+            control_file,
+            cancel,
+        );
+        let mut result = outcome.result;
+        result["ok"] = json!(outcome.ok);
+        result["message"] = json!(outcome.message);
+        (result, aborted)
+    }
+
+    /// 이벤트에 맞는 훅을 전부 실행해 출력을 모은다 (승인·중지 없이 — 시험용).
+    #[cfg(test)]
+    fn run(&self, event: &str, ctx: &Value, workspace: &Path) -> Vec<Value> {
+        self.matching(event, None)
+            .iter()
+            .map(|h| Self::run_one(h, ctx, workspace, None, None).0)
             .collect()
     }
 }
@@ -175,30 +405,6 @@ fn load_agents_rules(cwd: &Path) -> Option<String> {
         dir = d.parent();
     }
     None
-}
-
-/// 셸 실행 — 30초 제한.
-fn run_command(command: &str, workspace: &Path) -> Result<(i32, String, String), std::io::Error> {
-    let is_windows = cfg!(windows);
-    let output = if is_windows {
-        std::process::Command::new("powershell")
-            .arg("-NoProfile")
-            .arg("-Command")
-            .arg(command)
-            .current_dir(workspace)
-            .output()?
-    } else {
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .current_dir(workspace)
-            .output()?
-    };
-    Ok((
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    ))
 }
 
 // ---------------------------------------------------------------- 내장 복구 훅
@@ -368,6 +574,7 @@ mod tests {
         let ex = HookExecutor::new(vec![HookDef {
             event: PRE_TOOL_USE.to_string(),
             command: "echo hook-ran".to_string(),
+            ..Default::default()
         }]);
         let out = ex.run(PRE_TOOL_USE, &json!({}), &dir);
         assert_eq!(out.len(), 1);
@@ -463,6 +670,87 @@ mod tests {
         let msg = injected.unwrap();
         assert_eq!(msg["role"], "system");
         assert!(msg["content"].as_str().unwrap().contains("Memory Context"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_collects_workspace_plugin_inline_hooks() {
+        let dir = std::env::temp_dir().join(format!("connect-plug-hook-{}", uuid::Uuid::new_v4()));
+        let plug_dir = dir.join(".connect-code").join("plugins").join("demo");
+        std::fs::create_dir_all(&plug_dir).unwrap();
+        std::fs::write(
+            plug_dir.join("plugin.json"),
+            r#"{"name":"demo","hooks":{"PreToolUse":[{"matcher":"bash","command":"echo plug-ok"}]}}"#,
+        )
+        .unwrap();
+        let ex = HookExecutor::load(&dir);
+        assert!(
+            ex.hooks.iter().any(|h| h.event == PRE_TOOL_USE && h.command.contains("plug-ok")),
+            "expected workspace plugin.json PreToolUse hook to load"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_hooks_need_approval_and_honor_matchers() {
+        let dir = std::env::temp_dir().join(format!("connect-hook-gate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(
+            dir.join(".claude").join("settings.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo b","timeout":5}]}],
+                "PostToolUse":[{"matcher":"Edit|Write","command":"echo w"}]}}"#,
+        )
+        .unwrap();
+        let ex = HookExecutor::load(&dir);
+        assert_eq!(ex.matching(PRE_TOOL_USE, Some("bash")).len(), 1);
+        assert!(ex.matching(PRE_TOOL_USE, Some("read_file")).is_empty(), "matcher 밖 도구에는 실행하지 않는다");
+        assert_eq!(ex.matching(POST_TOOL_USE, Some("write_file")).len(), 1);
+        assert_eq!(ex.matching(PRE_TOOL_USE, Some("bash"))[0].timeout, 5);
+        let items = ex.workspace_items();
+        assert_eq!(items.len(), 2, "작업 폴더 훅은 전부 승인 대상");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_setting_loads_nothing_and_registry_plugins_are_loaded() {
+        let dir = std::env::temp_dir().join(format!("connect-hook-reg-{}", uuid::Uuid::new_v4()));
+        let plugin = dir.join("outside-plugin");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::create_dir_all(ws.join(".connect-code")).unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            r#"{"hooks":{"UserPromptSubmit":[{"command":"echo ${CLAUDE_PLUGIN_ROOT}"}]}}"#,
+        )
+        .unwrap();
+        let registry = serde_json::json!({ "entries": [
+            { "id": "p", "kind": "addon", "path": plugin.to_string_lossy(), "enabled": true }
+        ]});
+        std::fs::write(ws.join(".connect-code").join("claude-addons.json"), registry.to_string()).unwrap();
+        let ex = HookExecutor::load(&ws);
+        let hooks = ex.matching(USER_PROMPT_SUBMIT, None);
+        assert_eq!(hooks.len(), 1);
+        assert!(!hooks[0].command.contains("CLAUDE_PLUGIN_ROOT"), "플러그인 루트가 전개된다");
+        assert!(HookExecutor::exec_item(&hooks[0]).is_some(), "등록 목록은 작업 폴더 파일이므로 승인 대상");
+
+        let mut settings = crate::config::Settings::default();
+        settings.raw = serde_json::json!({ "hooks": { "enabled": false } });
+        assert!(HookExecutor::load_with_settings(&ws, &settings).matching(USER_PROMPT_SUBMIT, None).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_timeout_is_enforced() {
+        let dir = std::env::temp_dir().join(format!("connect-hook-timeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sleep = if cfg!(windows) { "Start-Sleep 20" } else { "sleep 20" };
+        let hook = HookDef { event: USER_PROMPT_SUBMIT.into(), command: sleep.into(), timeout: 1, ..Default::default() };
+        let started = std::time::Instant::now();
+        let (result, aborted) = HookExecutor::run_one(&hook, &json!({}), &dir, None, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}", started.elapsed());
+        assert!(!aborted);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["timedOut"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

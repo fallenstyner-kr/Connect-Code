@@ -67,6 +67,15 @@ impl EngineHost {
         // 실행 시작 직전에 낡은 조종/세션 정리 — 원본 `ClearStale`.
         crate::control::clear_stale(&self.control_file());
         let mut cmd = Command::new(self.engine_path(engine_bin));
+        if crate::session::is_cargo_test_process() {
+            cmd.env(
+                crate::session::DATA_DIR_VAR,
+                crate::session::test_default_data_root(),
+            );
+            if crate::session::log_dir_override().is_none() {
+                cmd.env_remove(crate::session::LOG_DIR_VAR);
+            }
+        }
         cmd.arg("run")
             .arg(prompt)
             .arg("--cwd")

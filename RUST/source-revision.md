@@ -12,6 +12,46 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-11-28 (v1.0.12 위 · 5차 블랙박스 QA 2차 추가 개선 7건 + `tests_g26` 락 격리 및 `dist/` 재빌드)**:
+  - **`outputVisibility` 설정 기본값 일치 (`desktop/src/overlay.js`)**: `outputVisibility.showStatus` 와 `outputVisibility.showToolOutput` 의 UI 스키마 기본값을 `desktop/src/main.rs`(`unwrap_or(true)`)와 동일하게 `def: true` 로 맞춰 언어 등 다른 설정 저장 시 상태·도구 출력이 꺼지는 현상 방지.
+  - **중복 `Error handling` 카드 병합 (`engine/src/webview.rs`)**: `WebviewRenderer::summary` 가 `last_error` 와 다른 친절 안내를 낼 때 `"cause"` 에 직전 원문 오류를 함께 실어 `webview/main.js::renderFriendlyError` 가 기존 오류 카드 1장 안에서 `<details>` 로 접어 교체하도록 수정.
+  - **무서버/모델 0개 초기 온보딩 배너 & 재생성 버튼 여백 (`desktop/src/overlay_enhancements.js`)**: `renderOnboardingBanner` 를 연결 실패(`c.ok === false`)뿐 아니라 로드된 모델 0개(`modelsCount === 0`)에서도 초기 기동 직후 즉시 표시하고, `.connect-enh-regen-btn` 에 `margin: 6px 0 2px 4px` 추가.
+  - **`TASK 응답` 실시간 다국어 번역 (`webview/main.js`)**: `appendTaskEntry` 가 `options.titleI18n` 을 `.task-entry-title[data-i18n]` 에 기록하고 `ensureAssistantInline` 이 `titleI18n: "task.response"` 를 전달해 `ko ↔ en` 전환 시 이미 그려진 `응답` 헤더도 `Response` 로 즉시 갱신.
+  - **에이전트 설명 다중 행 `<textarea>` (`desktop/src/overlay_agent_manager.js`)**: `#ccAmAgentDesc` 를 `<input>` 에서 `<textarea class="cc-am-input cc-am-desc-ta" rows="2">` 로 전환해 긴 한국어 설명 잘림 해소.
+  - **작업공간 `.connect-code/plugins/<name>/plugin.json` 인라인 훅 로드 (`engine/src/hooks.rs`)**: `HookExecutor::load` 가 `.connect-code/plugins/*/{plugin.json,.claude-plugin/plugin.json,hooks/hooks.json,hooks.json}` 을 스캔하고 `load_with_settings` 도 `<plugin>/plugin.json` 을 포함하도록 확장 (`PreToolUse` 실동작 검증).
+  - **병렬 테스트 환경변수 경합 해소 (`engine/src/mcp.rs`)**: `tests_g26` 4개 테스트(`preflight_routes_by_in_process_form`, `python_runtime_absent_is_terminal`, `packaged_artifact_needs_the_artifact`, `load_packaged_node_sidecar_is_none_here`)에도 `RESOURCE_ROOT_TEST_LOCK` 적용.
+  - **검증 (`dist/` 릴리스 재빌드 포함, VSIX 미생성)**: `node --check` 4종 PASS · `cargo test -p connect-engine --lib` 822 passed · `tests_g26` 14 passed · `cargo test -p connect-desktop` 67 passed · `.\build.ps1 -Target desktop` EXIT 0 · `verify_round2.mjs` 4/4 ALL PASS(초기 배너 · 단일 Error handling · `outputVisibility` 유지 · `TASK 응답→Response` + `marginLeft=4/marginTop=6` + `<textarea>` 46px · 플러그인 `PreToolUse` 실실행 · `connect-harness` 46/46 · `STRAY_ALL=0`) · `temp/` 삭제 및 `%USERPROFILE%\Connect Code` 무변경(545개).
+- **2026-11-28 (v1.0.12 위 · 5차 블랙박스 QA 주요 결함 BUG-001~012 개선 및 `dist/` 재빌드)**:
+  - **BUG-001 (`engine/src/tools.rs` · `engine/src/compact.rs` · `engine/src/agent.rs`)**: 턴 루프에서 `tools_schema` 조립 전에 `probe_context_window()` · `configured_window` · `ContextWindowRegistry` 로 `effective_window` 를 선결해 `effective_window <= 16_384` 이거나 도구 스키마가 창의 45%를 넘으면 코어 10종 축약 정의(`tools::visible_definitions_compact`)와 시스템 프롬프트(>35%) 슬림화를 적용하고 `PreflightOptions::window_from_server` 로 `"windowSource":"server"` 출처를 정확히 전파 (`req_tools_count=10`, HTTP 400 초과 재시도 복구 확인).
+  - **BUG-002 (`webview/main.css` · `desktop/src/overlay_agent_manager.js`)**: `body.vscode-light` 에 `.error-output` · `.tool-output.failed` · `.msg-error .msg-body` · `.permission-button.deny` · `.retry-output` · `.task-state-output` · `.goal-output` · `.plan-output` 등 고대비 어두운 전경색(`#8c0615` 등)을 추가하고, 에이전트 관리 모달 SVG 그래프 노드(`renderGraph`)에 라이트 테마 흰색 카드/짙은 글자색 분기 적용.
+  - **BUG-003 · BUG-011 인스톨러 (`installer/src/main.rs`)**: `Action::Help`(`--help`/`-h`/`/?`) 추가 및 Windows `AttachConsole(0xFFFF_FFFF)` 로 콘솔 도움말 출력(`exit 0`); `resolve_uninstall_target_with_exe` 가 `--dir` 미지정 시 `Uninstall.exe` 자기 폴더를 우선 대상으로 삼고 `remove_file_with_retry`(8회×150ms) 후 잔존 오류 시 `exit 1` 반환 (`Uninstall.exe --uninstall --silent` 3/3 즉시 삭제 검증).
+  - **BUG-004 원인 확인 (`desktop/src/main.rs`)**: `EnumWindows` 추적 결과 `.NET Process.MainWindowHandle` 이 Windows IME `UAC_InputIndicatorOverlayWnd` 를 잡아 발생한 타임아웃으로 확인 — 실제 최상위 `Connect Code` 창(`Window Class`) HWND 로 `WM_CLOSE` 전송 시 903ms(3초 이내) 정상 종료 확인.
+  - **BUG-005 (`engine/src/p13_merge.rs`)**: `execute_git_status_in` 에 `is_connect_runtime_status_line` 필터를 추가해 `.connect-code/` 런타임 상태 파일이 `apply_agent_merge` 의 working tree dirty 검사에 오탐되지 않도록 개선.
+  - **BUG-006 (`desktop/src/main.rs` · `desktop/src/overlay.js`)**: `init_script` 에 `window.__connectWorkspaceName` 을 주입해 `config.json` 손상 시에도 좌측 탐색기 헤더가 `📂 -` 대신 작업 폴더명(`📂 ws`)을 표시하고, `ready`/`desktop:recoverCorruptConfig` 에서 탐색기 트리를 갱신; `ready` 및 `desktop:saveSettings` 의 동기 `send_workspace_tree`·`send_header` 블로킹을 백그라운드 스레드로 오프로드해 초기 복원 지연을 제거.
+  - **BUG-007 (`desktop/src/overlay_enhancements.js`)**: `toolbarRefs` 에 `runChip` 을 등록해 `applyEnhancementLanguage` 가 `#connectEnhRunningChip.title`, `#connectOnboardingBanner` + `.connect-onboard-close`, `#connectDraftRestoreBanner` 닫기 `aria-label`, 기존 `.connect-enh-regen-btn`(`↻ 다시 생성` ↔ `↻ Regenerate`)을 즉시 재번역 (`en` 전환 감사 55/55 한국어 잔존 0건).
+  - **BUG-008 · BUG-011 엔진 (`engine/src/lsp.rs` · `engine/src/config.rs` · `engine/src/tools.rs` · `engine/src/main.rs`)**: `INIT_TIMEOUT`(5s)·`child.try_wait()` 죽은 어댑터 즉시 축출·`ensure_rust_lsp_target` 비-`.rs` 1.5s 미만 빠른 실패; `KNOWN_TOP_KEYS` 및 별칭 동기화에 `"lsp"`/`"contextTokens"` 추가; `clamp_timeout` 하한 `10s → 1s`; `connect-engine sessions` 단독 실행 시 `list` 기본 폴백(`exit 0`).
+  - **BUG-009 (`engine/src/session_view.rs` · `desktop/src/main.rs` · `webview/main.js`)**: `make_desktop_init_with_ctx`(`contextMaxTokens`), `SessionView::switch_messages` 및 `desktop::make_restore_messages`(`estimatedTokens` — 전체 활성 이력 기반) 를 `restoreMessages`/`sessionRestored` 에 모두 실어 새로고침/복원 후에도 컨텍스트 게이지가 `0%` 로 초기화되지 않도록 수정(`6% → reload 후 36%`).
+  - **BUG-010 (`webview/main.css`)**: `.msg-user .msg-body` `max-height: 280px; overflow-y: auto` (`45KB → clientHeight 278px`) 및 `.tool-output` / `.tool-output pre, code` / `.tool-result` `overflow-wrap: anywhere; word-break: break-word` 적용 (`640px` 가로 오버플로 `0`).
+  - **BUG-012 (`harness/src/main.rs`)**: `ChildGuard` 래퍼(`Drop` · `wait_child` 타임아웃 시 `kill_process_tree`)로 하네스 타임아웃/비정상 종료 시 하위 `connect-engine` 고아 프로세스 방지 (`46/46 ALL PASS`).
+  - **검증 (`dist/` 릴리스 재빌드 포함, VSIX 미생성)**: `node --check` 4종 PASS · `cargo test -p connect-engine --lib` 820 passed · `cargo test -p connect-desktop` 67 passed · `cargo test -p connect-installer` 7 passed(`installer/src/main.rs` 수정 직후) · `.\build.ps1 -Target desktop` EXIT 0(`dist/*.exe`, `dist/webview/`, `dist/ConnectCode-Desktop-Setup-1.0.12.exe`) · 라이브 CDP `verify_desktop_ui.mjs` 6/6 ALL PASS · `verify_all_fixes.py` 5/5 ALL PASS (`connect-harness` 46/46, `STRAY_ALL=0`) · `temp/` 삭제 및 `%USERPROFILE%\Connect Code` 무변경(545개·`secrets.json` 무수정).
+- **2026-11-27 (v1.0.10 · 종합 블랙박스 QA 결함 9건 + 추가 실측 결함 4건 + 컨텍스트 메모리 압축 · `/compact` 게이지 · `compatibility`/`theme` 키 일괄 개선)**:
+  - **BUG-001 (`desktop/src/diff_undo.rs` · `desktop/src/main.rs` · `overlay_enhancements.js`)**: `undo_status_view` 에 `redoCheckpoints` 를 포함하고 `undo_diff_view` 가 Undo 이후 `redo_stack()` 으로 폴백 조회하도록 수정; `keepDiffOpen: true` 로 Diff 모달에서 Undo/Redo 실행 시 모달을 닫지 않고 `[Redo #N]` 제자리 갱신.
+  - **BUG-002 (`engine/src/agent.rs` · `desktop/src/main.rs`)**: `agent.rs` 에서 `save_history_delta` 와 `undo.save(&cwd)` 를 `renderer.summary`(`streamEnd`) 이전에 실행해 레이스 조건을 제거하고, `desktop/src/main.rs` `is_stream_end` 에서 `updateUndoStatus` 를 `queue(driveEnded)` 보다 먼저 송출해 툴바 Undo 버튼·배지 즉시 활성화 보장.
+  - **BUG-003 · BUG-004 + MCP 별칭 충돌 (`engine/src/mcp.rs` · `desktop/src/mcp_brain.rs` · `overlay_enhancements.js`)**: `parse_args_text` 로 따옴표·공백 포함 Windows/Unix 경로 보존, 활성 유휴 MCP 상태 `"configured"`(`활성`/`enabled`) 매핑, `mcp_test_server` 비활성 서버 임시 활성 프로브, 그리고 `McpServerConfig::from_flexible_value` 에서 `id`/`name` · `type`/`transport` · timeout 별칭 동시 존재 시 Serde `duplicate field` 오류로 서버가 통째로 누락되던 근본 결함 수정.
+  - **BUG-005 (`desktop/src/workspace_ops.rs` · `desktop/src/main.rs`)**: `strip_verbatim_prefix` 를 추가해 탐색기 파일/폴더 생성·이름변경·미리보기의 `\\?\` 접두사 노출 제거.
+  - **BUG-006 (`desktop/src/mcp_brain.rs` · `overlay_enhancements.js`)**: `brain_save_note` 가 한글/명시 파일명을 보존하고 미지정 시 `note-<epoch>.md` 로 폴백하며, `onBrainNotesList` 에 `savedRelPath` 를 실어 Second Brain 편집기 상태 동기화.
+  - **BUG-007 (`overlay.js` · `overlay_enhancements.js` · `overlay_agent_manager.js`)**: `TEXT`/`ko` 동적 재생성, 탐색기·툴바·에이전트 관리 창 `applyLanguage` 계단식 갱신, 그리고 `webview.rs::answerI18n()` 이 `window.dispatchEvent(new MessageEvent("message"))` 로 직접 보내는 `i18n:update` 를 `window.addEventListener("message")` 로도 수신해 재시작 없이 전체 화면 실시간 언어 전환(`ko ↔ en`) 완료.
+  - **BUG-008 (`desktop/src/main.rs` · `desktop/src/diff_undo.rs` · `overlay_enhancements.js`)**: `detect_corrupt_config` 로 손상된 `config.json` 감지 시 `onConfigCorrupt` 경고 배너 표출 및 `save_ui_state`/`apply_think_mode` 의 무음 덮어쓰기 차단 + `[백업(.bak) 후 기본값 복구]` (`desktop:recoverCorruptConfig`) 구현.
+  - **BUG-009 (`desktop/src/main.rs` · `overlay.js`)**: `window.__connectAppVersion` (`1.0.10`) 주입 및 내보내기 JSON 하드코딩(`1.7.12`) 제거; 버전 `1.0.9 → 1.0.10` 범프업(Cargo + VS Code/VS2022 매니페스트 7개 파일).
+  - **UX·성능 개선 (`recovery.rs` · `webview.rs` · `i18n.rs` · `agent_manager.rs` · `main.rs` · `diff_undo.rs` · `overlay*.js`)**: 연결 거부(10061/ECONNREFUSED) `Permanent` 즉시 분류 및 `"설정 › 일반 · 연결 · 프로필"` 안내 문구 교정, 원격 `a2a_remote` 에이전트 로컬 VRAM 충돌 제외, `desktop_control_file` 공용 `runtime/<slug>-<key>/control.json` 격리로 사용자 작업폴더 `control.inbox` 오염 차단, `ready` 즉시 UI 하이드레이션(641~1270ms), 기본 창 너비 `1200px` + `⋯` 도구 팝오버(896px 1줄 상단바), `.connect-enh-pbar` OS 스크롤바 숨김, `Usage check` 카드 기본 숨김, 멀티라인 YAML(`>`/`|`) 스킬 설명 파싱.
+  - **설정 키·컨텍스트 메모리 압축 및 `/compact` 게이지 연동 (`engine/src/config.rs` · `engine/src/compact.rs` · `engine/src/slash.rs` · `engine/src/agent.rs` · `harness/src/main.rs`)**: `KNOWN_TOP_KEYS` 에 `compatibility`·`agents`·`brainPath`·`logging`·`run`·`undo`·`theme` 추가 및 `compatibility.claudeCompat`/`brainPath` 브리지 적용(`알 수 없는 설정 키(무시됨): theme` 경고 제거); `preflight_gate` 선행 `system` 보존 + `default` 창에서도 `compactAtTokens`/예산 초과 시 2단계 압축(오래된 도구 결과 절단 → 비례 `extractive_summary`), `SlashCommandRegistry` 에 `/compact`(20종) 및 `compact::manual_compact` 배선으로 하단 게이지(`#contextGauge`) 클릭 시 LLM 호출 없이 즉시 압축·UI `contextWindow` 이벤트(`maxTokens`·`estimatedTokens`·`status`) 반영, 데몬 핫 리로드(`build_compactor`) 및 압축 후 `replace_session_history` 디스크 영속화·`saved_cursor` 재동기화, 하네스 W-06 `init` 리셋 보정.
+  - **검증**: `node --check` 3종 0오류 · `cargo test -p connect-engine --lib` **758 passed, 0 failed** · `cargo test -p connect-desktop` **62 passed, 0 failed** · `.\build.ps1 -Target desktop` 성공(`connect-engine.exe --version` = `connect-code-cli 1.0.10`, `ConnectCode-Desktop-Setup-1.0.10.exe` 18,103 KB) · `connect-harness.exe` **46/46 ALL PASS** (중지 503ms) · 라이브 CDP 14/14 체크(`ALL_CDP_CHECKS_PASSED`) · 라이브 압축 E2E(`ScenarioA`: HTTP `69,220B → 55,136B`, `17499→9876 tok`, 후속 턴 세션 정상 추가 / `ScenarioB` Desktop CDP: 게이지 클릭 `45% → 31%`, `session.json` `33,812B → 17,715B`, 자동 압축 `21776→10805 tok`, HTTP `86,363B → 75,306B`, 종료 후 `40,738B` 유지) 및 스크린샷 4종 육안 검증 통과 · `temp/` 0항목 정리.
+- **2026-11-27 (v1.0.9 위 미릴리스 · 공격적 QA 4건 ADV-001~004 개선)**:
+  - **ADV-001 (S1 비동기 역전 덮어쓰기 · `desktop/src/main.rs` · `overlay_agent_manager.js` · `overlay.js`)**: `testConnection`/`discoverA2a`/`verifyA2a` 에 단조 증가 `requestSeq` 를 실어 늦게 도착한 이전 응답(`res.requestSeq < latestSeq`)을 폐기하고 `pickLatestA2a` 가 `seq` 우선 비교를 쓰도록 수정.
+  - **ADV-002 (S2 모달 ESC 연쇄 닫힘 · `overlay_agent_manager.js`)**: 3단 창 `Escape` 키 리스너를 캡처 단계(`true`)로 옮기고 `stopImmediatePropagation()` 처리(단, 커맨드 팔레트 `.connect-cmd-backdrop` 가 위면 양보)해 3중 모달 스택(`커맨드 팔레트 → 3단 창 → 설정`)이 한 계층씩만 닫히도록 수정.
+  - **ADV-003 (S2 저장 응답 미정규화 에코 · `engine/src/main.rs` · `desktop/src/main.rs`)**: `validate_agents_config` 후 `save_agents_config` 성공 시 `normalize_agents_config(&mut cfg)` 를 반환 경로에도 적용(`port: 0 → 18790`, VRAM/AgentCard 동기화).
+  - **ADV-004 (S2 설정↔3단 창 초안 인계 · `overlay.js` · `overlay_agent_manager.js`)**: 설정 `'에이전트 · A2A'` 에서 수정 중이던 미저장 초안(`agentsState.dirty`)을 `"3단 상세 편집 창"` / `"⚙ 상세 편집"` 호출 시 `pendingDraft` 로 인계해 유실 없이 이어 편집/저장 가능하게 개선.
+  - **검증**: `node --check` 3종 PASS · `cargo test -p connect-engine` 752 lib + 1 bin PASS · `cargo test -p connect-desktop` 55 PASS · `.\build.ps1 -Target desktop` PASS · `dist\connect-harness.exe` 46/46 ALL PASS(`503ms`) · 라이브 CDP+CLI(`ADV-001` 느린→빠른 역전 0건 · `ADV-002` `Esc 1/2/3` 계층 분리 · `ADV-003` `local_server_port=18790` · `ADV-004` 양측 편집 동시 저장) 통과 · `TEMP_REMAINING=0`.
 - **2026-11-27 (v1.0.9) 버전 범프 업 & 재빌드**: `RUST/Cargo.toml` `[workspace.package]` `1.0.8` → `1.0.9`, VS Code `package.json`(`version` · `coworkVersion`) · `version.ts` · `cowork/version.ts`, VS 2022 `ConnectCodePackage.cs` · `AssemblyInfo.cs` · `source.extension.vsixmanifest` 동기화 및 Release 재빌드(`dist\ConnectCode-Desktop-Setup-1.0.9.exe`).
 - **2026-11-27 (v1.0.8) 자율 블랙박스 QA 12종 결함(BUG-001~012) + P3 UX 수정 및 라이브 회귀 검증**:
   - **BUG-001 (P0 · `overlay_enhancements.js`)**: 공용 `webview/main.js` 미수정 상태에서 `data-request-id` 부재로 무력화되던 `ensurePermissionAllowForRunButton` / `permissionResolved` 를 `data-cc-rid` 추적 + 비동기 재시도(`setTimeout`)로 교체 — 작업공간 밖 경로 쓰기 등 critical 승인 카드에서도 `.allow-run`('이번 실행 동안 허용') 1회 클릭으로 후속 호출 자동 허용 검증.
@@ -829,3 +869,171 @@ ame 을 함께 갱신.
   - `RUST/desktop/src/overlay.js`: 설정 모달(`openSettings`)에 **`에이전트 · A2A`** 카테고리 대시보드 추가(전역 A2A 정책, 에이전트별 역할·서버/모델 또는 원격 A2A·스킬·기능별 MCP 매핑·A2A 확인·최근 A2A 이력 인라인 편집 및 `"전체 설정 저장"` 연동).
   - `RUST/desktop/src/overlay_agent_manager.js`: 역할/설명 입력 추가 및 5탭 인스펙터(`서버 · 모델` / `스킬`[메인+서브 공용] / `MCP 기능 매핑` / `A2A 통신` / `프롬프트`) + `openForAgent(agentId, tab)` API 구현.
 - **검증**: `node --check`(JS 3종) · `cargo test -p connect-engine`(749 lib + 통합 스위트 0 실패, `a2a::tests` 6건 + `agent_manager::tests` 14건 포함) · `cargo test -p connect-desktop`(54 passed) · `cargo test --workspace --no-run` · `.\build.ps1 -Target desktop` · 격리 `dist\connect-harness.exe`(46/46 ALL PASS, 503ms) · `ui-agent-manager a2a-cards/a2a-verify` · CDP 실구동 WebView2 화면 검증(`a2a-01~04` PNG 확인 완료).
+## 2026-11-27 (v1.0.10 후속 — 명령 중간 무오류 정지 원인 일괄 수정)
+
+- **원인**:
+  1. `compact.rs::preflight_gate` / `manual_compact` 2단계 요약 압축 시 초기 사용자 목표가 40자로 축소되고 `kept[0]` 이 `user` 일 때 연속 `user, user` 메시지가 생성되던 문제.
+  2. `agent.rs` 에서 `pre.max_output` 이 `provider.set_max_tokens(cap)` 을 영구 덮어써 이후 턴 및 `--daemon` 후속 명령의 출력 상한이 복원되지 않던 문제.
+  3. `provider.rs` 가 `finish_reason`/`stop_reason` 문자열(`"length"`, `"max_tokens"`)을 버리고 `Turn` 에 전달하지 않던 문제.
+  4. `agent.rs` 턴 루프에 `runtime.autoContinueUntilComplete` · `IncompleteResponseRecovery` · `empty_response_recovery` · `todo_continuation` · 미완결 약속 후속 이어가기 · `CompletionVerifier` 재시도 · `tool-loop` 1차 회복 힌트가 미배선되어 있었고, `--auto-continue-until-complete`/`--max-auto-continues` CLI 플래그와 `recovery.rs` 의 스트림 잘림/429/504 일시 오류 분류가 빠져 있던 문제.
+- **수정 파일**:
+  - `RUST/engine/src/provider.rs`: `Turn.finish_reason` / `Turn::is_truncated()` 추가 (`openai_chat` · `anthropic_chat` · `stub_chat`).
+  - `RUST/engine/src/config.rs`: `Settings::apply_cli` 에 `--auto-continue-until-complete` / `--max-auto-continues` 반영.
+  - `RUST/engine/src/recovery.rs`: `stream truncated` · `broken pipe` · `unexpected eof` · `429` · `504` 등 `Transient` 분류 보강.
+  - `RUST/engine/src/compact.rs`: `assemble_compacted_history` 로 연속 `user` 방지, `extractive_summary` 에서 최초/후속 사용자 목표 우선 보존.
+  - `RUST/engine/src/tools.rs`: `todo_write` 결과 페이로드에 `items` 포함.
+  - `RUST/engine/src/agent.rs`: 기본 시스템 프롬프트 완결 지시 보강, `base_max_tokens` 기반 매 턴 `max_tokens` 복원(데몬 핫리로드 포함), `detect_unfinished_promise`, `autoContinueUntilComplete` 4종 복구/이어가기 루프(`incomplete`, `empty_response_recovery`, `todo_continuation`, `detect_unfinished_promise`, `CompletionVerifier` 재시도, `no-progress` 가드) 및 `tool-loop` 1차 회복 배선.
+- **검증**:
+  - `cargo test --manifest-path RUST/Cargo.toml -p connect-engine --lib`: **766 passed / 0 failed** (신규 회귀 테스트 9건 포함)
+  - `cargo test --manifest-path RUST/Cargo.toml -p connect-desktop`: **62 passed / 0 failed**
+  - `cargo build --manifest-path RUST/Cargo.toml -p connect-engine -p connect-harness -p connect-desktop`: **EXIT=0**
+  - `RUST/target/debug/connect-harness.exe`: **46/46 ALL PASS** (중지 후 종료 606ms)
+
+## 2026-11-27 (v1.0.11 — 전체 버전 범프업 및 릴리스 전체 재빌드)
+
+- **버전 범프업 (`1.0.10` → `1.0.11`)**:
+  - `RUST/Cargo.toml` (`[workspace.package].version`)
+  - `RUST/wrapper/vscode/package.json` (`version`, `coworkVersion`)
+  - `RUST/wrapper/vs2022/ConnectCode.Vs2022/source.extension.vsixmanifest` (`Identity.Version`)
+  - `RUST/wrapper/vs2022/ConnectCode.Vs2022/Properties/AssemblyInfo.cs` · `ConnectCodePackage.cs`
+- **릴리스 빌드 (`.\build.ps1 -Target all -Configuration Release`, EXIT=0)**:
+  - `dist/connect-engine.exe`, `dist/connect-desktop.exe`, `dist/connect-harness.exe`, `dist/connect-installer.exe`, `dist/connect-difftool.exe`, `dist/connect-rust-wrapper.exe`, `dist/connect-vsixpack.exe`
+  - `dist/ConnectCode-Desktop-Setup-1.0.11.exe`
+  - `dist/connect-code-1.0.11.vsix`
+  - `dist/ConnectCode.Vs2022-1.0.11.vsix`
+- **릴리스 검증**:
+  - `dist/connect-engine.exe --version`: `1.0.11` 확인
+  - `dist/connect-harness.exe`: **46/46 ALL PASS**
+
+## 2026-11-27 (v1.0.11 블랙박스 QA 종합 결함 개선 — BUG-001~050)
+
+- **배경**: `Report/QA-종합-2026-11-27-v1.0.11-블랙박스.md` 에서 보고된 데이터 유실·권한 우회·도구 실패 은폐·워크플로/서브에이전트 스텁·인코딩 훼손·UI 라이트 테마 대비·세션/설정 일관성·테스트 경합 등 전수 결함(`P0`/`P1`/`P2` 및 구체 `P3`) 개선 (버전 `1.0.11` 유지).
+- **데이터 무결성 · 설치기 · 인코딩 · Undo (`BUG-001`, `BUG-002`, `BUG-007`, `BUG-008`, `BUG-009`, `BUG-012`, `BUG-013`, `BUG-015`, `BUG-016`, `BUG-020`, `BUG-033`, `BUG-040`, `BUG-050`)**:
+  - `RUST/installer/src/main.rs`: 설치 마커 검증 + 매니페스트/앱 바이너리 기반 안전 제거(사전 사용자 파일 보존, 빈 폴더만 정리), `resolve_uninstall_target` 바이너리 이름 가드, 설치 찾아보기 폴더 정규화.
+  - `RUST/engine/src/tools.rs`, `RUST/desktop/src/{main.rs,workspace_ops.rs,overlay_enhancements.js}`: CP949(Win32 ACP 엄격 변환)/UTF-16LE·BE BOM/UTF-8 BOM 및 `\r\n`·끝 줄바꿈 무손실 보존 읽기/쓰기/편집/패치, Windows 예약 파일명·금지 문자 거부, 512KB 초과/손실 미리보기 안내.
+  - `RUST/engine/src/undo.rs`, `RUST/engine/src/agent.rs`, `RUST/desktop/src/{diff_undo.rs,main.rs,overlay_enhancements.js}`: 바이트 기반 Base64 스냅샷 + 기존/대용량 파일 절대 삭제 금지(`before_existed==Some(false)`만 삭제), 모든 쓰기/오피스/변환/bash 도구 스냅샷·즉시 저장, 부분 충돌 복구 + `rewind_with_override(force/skip)` 및 Diff 모달 강제/건너뛰기 UI, `owner_pid` 추적, 동시 저장 병합 및 30건/10MB 상한.
+- **권한 안전장치 (`BUG-004`, `BUG-010`)**:
+  - `RUST/engine/src/permissions.rs`, `RUST/engine/src/agent.rs`: 비대화형 AUTO 에서 `critical || sensitive || guarded` 모두 거부, `RunMode::Plan` 쓰기/실행 차단, `.delete(`/git 파괴 명령/`Move-Item`/동적 난독화 탐지 확장, 정책 거부 시 `PolicyDenied` 사유 구분 출력.
+- **도구 · 워크플로 · 서브에이전트 · 슬래시 · 컨텍스트 복원 (`BUG-003`, `BUG-005`, `BUG-006`, `BUG-011`, `BUG-014`, `BUG-026`, `BUG-027`, `BUG-035`)**:
+  - `RUST/engine/src/office.rs`: `excel_create`/`excel_edit_cells` 원시값·무타입 셀·실수(`f64`) 지원 및 잘못된 셀/참조 명시적 오류 반환.
+  - `RUST/engine/src/tools.rs`: `glob`(`**/`·`{a,b}`·`path` 필터·미존재 경로 오류) 및 `grep`(정규식·`path`·`caseSensitive`·인코딩 보존 디코딩·잘못된 정규식 오류), 도구 스키마 상세화, 미설정 통합 스텁 5종 스키마 숨김(`visible_definitions_with_settings`).
+  - `RUST/engine/src/{context_store.rs,agent.rs}`: 게이트된 대형 도구 출력 `ArtifactRepository` 디스크 영속화 및 `context_restore` 폴백 조회, 실패 도구 `ok:false`/`error` 모델 전달 보장, `run_subagent` 실제 도구 실행(12턴 + `PermissionPolicy`), `/plan-execute`·`/goal`·`/ralph`·`/autopilot`·`/ultrawork`·`/multi-edit`·`/ponytail` 빈 목표 검증 및 실제 LLM+도구 루프 합류, `/help`·`/version` 및 미등록 슬래시 명령 거부.
+- **엔진 복구 · 프로바이더 · 세션 · 데스크톱 UI (`BUG-017`~`BUG-025`, `BUG-028`, `BUG-029`, `BUG-031`, `BUG-032`, `BUG-034`, `BUG-036`~`BUG-038`, `BUG-041`, `BUG-043`~`BUG-045`, `BUG-048`, `BUG-049`)**:
+  - `RUST/engine/src/{config.rs,provider.rs,agent.rs,session.rs,storage.rs,skill.rs,p11_runtime.rs}`: `--timeout` 배선 및 SSE `next_line` 타임아웃, 명시적 `max_tokens` 송신, SSE 내장 `error` 청크 즉시 실패, 잘림 이어쓰기 중복 제거 및 잘못된 도구 인자 JSON 2회 복구, 중단 시 부분 응답 보존(`[중단됨]`), BOM 제거·손상 세션 `.corrupt-*.bak` 백업·내부 복구 프롬프트 표시 필터, YAML 멀티라인 스칼라(`|`/`>`) 파싱.
+  - `RUST/desktop/src/{main.rs,overlay.js,overlay_agent_manager.js,overlay_enhancements.js}`, `RUST/webview/{main.css,formatter.js,main.js}`: 라이트 테마 WCAG AA 대비 보정, 최초 실행 전용 `workspace/` 기본값 및 `LogicalSize`(최소 720×520), 작업 폴더 전환 `clearChat` + PID별 조종 파일, API 키 작업공간 미저장(`SecretStore` 공용/설정 폴더 전용) + 설정 변경 시 웜 데몬 재기동, 설정 스키마 기본값 정렬·알 수 없는 JSON 키/타입 거부·MCP 중복 이름 경고, 에이전트 관리자 미저장 닫기 확인·템플릿 덮어쓰기 확인, 마크다운 제목/목록/표/구분선 렌더링 및 문장 줄바꿈 블록 보호.
+  - `RUST/tools/difftool/{scenarios/run-stub.json,tests/end_to_end.rs}`, `RUST/engine/src/{mcp.rs,exec_log.rs,omc.rs,p6_stores.rs,session.rs,env_vars.rs}`: `difftool` 스텁 JSON·앵커 및 데이터 격리 수정, 테스트 전역 환경변수·로그 경합 락 및 RAII 복구 보완.
+- **검증**: `cargo build -p connect-engine -p connect-harness -p connect-desktop -p connect-installer` EXIT 0 · `cargo test --workspace` 0 실패(`connect-engine` 774 lib + 1 bin, `connect-desktop` 62, `connect-installer` 4, `connect-difftool` 4 unit + drift 1 + end_to_end 1, `connect-vsixpack` pack 1 + seam 1 PASS / 1 ignored) · `connect-harness.exe` **46/46 ALL PASS** (중지 605ms) · `node --check` 5종 JS 0오류 · `temp/` 0항목.
+## 2026-11-27 (QA 재확인 전수 수정 — 0.1/0.3/R-01~R-23/BUG-039)
+- **키 복구 및 시험 데이터 복원 (`0.1` · `0.3`)**: `%USERPROFILE%\Connect Code\secrets.json`(688B → `.bak-20261127-1820` 백업)을 레거시 `.connect-code\secrets.json`(758B)으로 복원. 삭제 상태이던 `RUST/tools/difftool/scenarios/data` 50개 추적 파일을 `git checkout` 으로 복원(`git status -s` 0건). `RUST/tools/difftool/src/main.rs` 는 시나리오별 `std::env::temp_dir()` 격리 디렉터리 + RAII 정리로 전환(`R-23`).
+- **전 크레이트 테스트 격리 (`0.1` S0)**: `engine/src/session.rs` (`is_cargo_test_process()` · `is_under_temp_dir()` · `shared_logs_dir()` 포함), `config.rs` (`SecretStore::save_shared`), `host.rs` (`Host::start`), `desktop/src/main.rs` (`engine_command()` · `TEST_DATA_DIR_LOCK` · `phase_c_mcp_brain_and_run_history_views_work`) 를 보강해 종속 크레이트 테스트 실행 중에도 실제 사용자 홈(`%USERPROFILE%\Connect Code`) 기록을 차단 (`HOME_DIFF_COUNT=0` 실측).
+- **S1 결함 완전 수정 (`R-01`~`R-06`, `R-09`, `R-10`)**:
+  - `R-01` (`webview/formatter.js`): `escapeHtml` 순수 문자열 치환(개행 보존) + `@@BLOCK_i@@`/`@@INLINE_i@@` 분리 + blockquote/기울임/CRLF 코드블록 지원.
+  - `R-02` (`engine/src/{session.rs,agent.rs}`, `desktop/src/main.rs`): `has_pending_abort` 폴링, `[중단됨]` 턴 저장, 중단 경로 일원화(`break 'outer` 로 undo/session 저장 후 단일 `streamEnd`), 데스크톱 중지·종료 유예 대기 + fallback 저장.
+  - `R-03` (`p18_compact.rs`, `undo.rs`, `agent.rs`): Win32 `is_os_pid_alive`, `UndoManager::load` 시 죽은 PID open 체크포인트 승격, 도구 실행 전 `undo.save`.
+  - `R-04` (`undo.rs`, `diff_undo.rs`, `desktop/src/main.rs`, `overlay_enhancements.js`, `slash.rs`, `agent.rs`): 강제 되감기 시 `.connect-code/undo-conflict-backup/<ts>/` 백업 및 Redo `after` 갱신, `/undo --skip|--force` 및 충돌 배너 UI.
+  - `R-05` · `R-09` · `R-10` (`permissions.rs`, `agent.rs`, `args.rs`): 따옴표/인라인 러너/파괴적 git/변수 대입/리다이렉션/닷넷 IO 우회 탐지 및 `iex '...'`·인용 오탐 제거, `--yes` 를 `PermissionPolicy` 와 `outside` 에 정밀 반영, 따옴표 내 `critical` 오탐 방지 및 `PermissionPolicy::evaluate` `--yes` 일치 수정.
+  - `R-06` (`undo.rs`, `agent.rs`): `bash` 실행 전후 `capture_workspace_snapshot` / `record_bash_diff` 자동 추적.
+- **S2·S3·VIM 결함 완전 수정 (`R-07`, `R-08`, `R-11`~`R-22`, `BUG-039`)**: `camelCase`/`snake_case` 도구 파라미터 정규화(`R-07`·`R-08`), 512KB 초과 외부 blob 및 10MB 초과 `unreadable_reason` + 레거시 `None` 비삭제·손상 `undo.json` 백업(`R-11`·`R-12`), Windows 예약어/끝 점·공백 경로 차단(`R-13`), MCP 빈 이름/대소문자 중복 차단(`R-14`), 워크플로 종료 `progress` 및 거부 시 실패 처리(`R-15`), `excel_create` 엄격 스키마 검증(`R-16`), 손상 `session.json` 백업 + UI 경고 1회 노출(`R-17`), HiDPI 물리→논리 창 크기 환산(`R-18`), 예제 클릭 덮어쓰기 확인(`R-19`), `LineEnding::Mixed` 보존(`R-20`), `tool-error` `input` 포함(`R-21`), `connectCode.` JSON 접두사 제거 + `\\?\` 접두사 제거(`R-22`), VIM 모달 편집(`BUG-039`: `-- NORMAL --`/`-- INSERT --` 배지, 포커스 유지 `Escape`, `h/j/k/l/0/^/$/w/b/gg/G`, `x/dd/dw/d$/d0/D/C/u`, `i/a/I/A/o/O`).
+- **검증**: `cargo build -p connect-engine -p connect-harness -p connect-desktop -p connect-installer` EXIT 0 · `cargo test --workspace` **868 passed, 0 failed** (1 ignored; engine 790+1, desktop 65, difftool 6, installer 4, vsixpack 2) · `node --check` 5종 EXIT 0 + `qa_js_check.mjs` `JS_QA_ALL_PASS` · `connect-harness.exe` **46/46 ALL PASS** (중지 558ms) · CLI `--help`·손상 세션 백업 확인 · `HOME_DIFF_COUNT=0` · `difftool` `git status` 0건 · `temp/` 0항목.
+## 2026-11-27 (v1.0.12 릴리스 · 설치기 · VSIX 2종 재빌드)
+- **버전 범프 (`1.0.11` → `1.0.12`)**: `RUST/Cargo.toml` (`[workspace.package] version`), `RUST/wrapper/vscode/package.json` (`version` · `coworkVersion`, `sync-version.mjs` 로 `src/version.ts` · `src/cowork/version.ts` 동기화 확인), `RUST/wrapper/vs2022/ConnectCode.Vs2022/source.extension.vsixmanifest`, `ConnectCodePackage.cs`, `Properties/AssemblyInfo.cs` 일괄 갱신.
+- **전체 릴리스 빌드 (`.\build.ps1 -Target all -Configuration Release`, EXIT 0)**:
+  - `dist/connect-engine.exe` (`26,307.0 KB`, `--version` = `connect-code-cli 1.0.12`) · `dist/connect-desktop.exe` (`19,596.5 KB`) · `dist/connect-harness.exe` (`1,433.0 KB`) · `dist/connect-installer.exe` (`1,415.5 KB`) · `dist/connect-rust-wrapper.exe` (`242.5 KB`) · `dist/connect-vsixpack.exe` (`1,079.5 KB`) · `dist/connect-difftool.exe` (`374.5 KB`)
+  - `dist/ConnectCode-Desktop-Setup-1.0.12.exe` (`18,436.5 KB`)
+  - `dist/connect-code-1.0.12.vsix` (`6,219.2 KB`)
+  - `dist/ConnectCode.Vs2022-1.0.12.vsix` (`52,486.2 KB`)
+- **검증**: 릴리스 `dist/connect-harness.exe` **46/46 ALL PASS** (중지 후 종료 `654ms`, 격리 `CONNECT_CODE_DATA_DIR`) · `%USERPROFILE%\Connect Code\secrets.json` 758B 유지 · `temp/` 0항목 정리.
+## 2026-11-28 (3차 확인 보고서 N-01~N-08 · 경미 항목 수정, 버전 1.0.12 유지)
+
+- **배경**: `Report/QA-3차확인-2026-11-27-v1.0.12.md`. 버전·`dist/` 는 바꾸지 않았다(재빌드 전).
+- **N-01 (S0) 셸 Undo 가 손대지 않은 파일을 삭제** — 원인: 목록을 3,000개에서 끊고, 전후 목록의 차이를 생성·삭제로 판정. 수정(`engine/src/undo.rs`): 목록 수집(100,000)과 내용 보관(3,000개/32MB, 명령이 언급한 파일 → 최근 파일 순)을 분리. 목록이 잘리거나 변경이 2,000개를 넘으면 그 명령은 통째로 추적 제외 + 안내. 삭제 대상은 이 명령이 새로 만든 파일(만든 시각)·이름 바꾸기 짝(원본 내용 보관)뿐이고, 옮겨 온 파일은 남기고 알린다. 목록에서 빠졌어도 디스크에 있으면 삭제로 보지 않는다.
+- **N-02 (S1) 따옴표 중첩 셸의 무확인 삭제** — 원인: 따옴표 내용을 지운 뒤, `powershell -command` 처럼 붙은 문자열일 때만 원문을 다시 검사. 수정: 신규 `engine/src/shell_parse.rs`(낱말 분리 · 중첩 스크립트 추출), `permissions.rs` 의 삭제·밖 쓰기·critical·난독화 판정이 깊이 4까지 재귀. Windows 에서 `\"` 를 이스케이프로 보지 않고(`"C:\x\"; del y` 가려짐 방지) 낱말 속 백틱을 제거. `$py='python'; & $py` 오탐 해결(글자 그대로 대입한 변수는 펼쳐서 검사). `python -c "x=1; del x"` 오탐도 해결.
+- **N-03 (S1) 셸 중 사용자 작업까지 되돌림** — 누가 바꿨는지는 알 수 없으므로 **막지 않고 보존**: 셸에서 관찰한 파일(`FileSnapshot::shell`)은 되돌리기 전에 `.connect-code/undo-backup/<ts>/` 에 보관(최근 30개), 결과에 위치를 알림. 보관 못 한 파일은 건드리지 않는다. `refresh_after_for_open_files` 는 그 명령 중에 바뀐 파일만 갱신(명령 밖의 사용자 편집은 충돌로 남음).
+- **N-04 (S1) Diff 창 Undo·Redo 무동작** — 원인: 체크포인트 id 를 `rewind_last`/`redo_last` 의 세션 id 인자에 전달. `desktop/src/diff_undo.rs` 는 `None`(최근 변경)을 넘기고, id 는 강제·건너뛰기에만 사용. 결과 문구를 Diff 창에도 표시.
+- **N-05 (S2) `context_restore` 원문 미전달** — 복원 결과를 출력 게이트에서 제외, 게이트 보관본(JSON 한 줄)을 본문으로 되돌려 20,000자 단위로 `nextLineStart` 와 함께 반환.
+- **N-06 (S2) `undo-blobs` 누적** — 저장 때 참조가 끊긴 blob 삭제(최근 5초 사용분 제외, 출처 모를 것은 10분 후). 재사용 시 수정시각 갱신.
+- **N-07 (S2) 테스트 격리·재현성** — `CONNECT_CODE_LOG_DIR`·`CONNECT_CODE_DATA_DIR` 로 쓰는 경로 해석을 `session::{log,data}_dir_override` 로 모으고 테스트는 임시 폴더 밖 값을 무시(처음엔 로그 변수만 막았더니 `exec_log` 가 데이터 변수를 직접 읽어 6건 실패·8개 파일 기록 → 함께 수정). 자식 프로세스(Host · desktop · difftool)에도 로그 변수 전달 차단. difftool e2e 는 필요한 엔진을 스스로 빌드.
+- **확인 중 발견(수정 전부터 있던 빈틈)** — `Tee-Object` · `Export-Csv` 로 작업공간 밖에 쓰는 명령이 묻지 않고 실행됨(`dist/` 1.0.12 에서도 같음). `permissions.rs` 쓰기 목록에 `tee-object`·`export-csv`·`export-clixml`·`-outfile`·`start-transcript`·`compress-archive`·`expand-archive` 추가.
+- **N-08 (S2) 확장의 낡은 마크다운 렌더러** — `wrapper/vscode/src/ui/webview/formatter.js` 를 공용본과 동일하게 갱신, 어긋나면 실패하는 시험 추가. VSIX 는 만들지 않았다.
+- **경미**: 부분 되돌리기 사유에 실제 원인 표기 · 셸 Undo 안내에 제외 폴더 명시 · 강제 종료된 턴을 다음 시작 때 `[중단됨]` 으로 복구(`session::mark_turn_in_flight`/`recover_interrupted_turns`) · 이미 이력에 남은 지시는 입력창에 복원하지 않음 · MCP 연결 중/실패 안내.
+- **검증**: `cargo test --workspace` **889 passed, 0 failed** (1 ignored, 가짜 홈) · 새로 복사한 저장소에서 `CONNECT_CODE_DATA_DIR`/`LOG_DIR` 를 사용자 폴더로 지정해도 889/0, 그 폴더 기록 0건 · 릴리스 빌드(별도 target) 하네스 **46/46** 2회 · CLI 권한 139/139 · 중첩 셸 35종 × 헤드리스·AUTO·RUN 35/35 · 3,500개 파일 Undo 재현 8건 통과 · 앱 화면(Diff 창 Undo/Redo, 닫기·강제 종료 4회) · 로컬 모델 7/7.
+- **남은 것**: `dist/`·VSIX·설치본은 재빌드 전 · 셸 판정은 문자열 분석이라 스크립트 파일 안의 삭제는 볼 수 없음 · 셸 변경의 작성자는 구분할 수 없어 N-03 은 백업으로 대응.
+
+### 2026-11-28 — 4차 블랙박스 QA 결함 22건(`BUG-001`~`BUG-022`), 설치기, S3 UI 개선
+- **중지·프로세스·Undo·출력 게이트 (`BUG-001`, `BUG-006`, `BUG-007`, `BUG-011`, `BUG-020`)**:
+  - `engine/src/tools.rs`: Win32 `ChildJobGuard`(`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `kill_process_tree`, `BoundedLineCollector`(256KB 캡), `run_bash_with_cancel` · UTF-8 PowerShell 프리앰블(`$PSDefaultParameterValues['*:Encoding']='utf8'`) · `control::has_pending_abort` 즉시 취소 체크.
+  - `engine/src/undo.rs`: 변경 없이 중지된 턴 `last_aborted_note` 가드(`rewind_last` 오되돌림 차단).
+  - `engine/src/agent.rs`, `desktop/src/main.rs`: bash 전 디스크 `undo.save`, 실패 출력 게이트 통합, 데스크톱 Stop/Exit 시 자식 트리 정리 및 미변경 중지 기록.
+- **Office·PDF 수정 (`BUG-002`, `BUG-003`, `BUG-004`, `BUG-022 pdf_read`)**:
+  - `engine/src/office.rs`, `tools.rs`: `[Content_Types].xml` `+xml` 접미사 · `xl/styles.xml` 추가 · `excel_read` 빈 `range` 전체 시트 기본 조회 · `resolve_workbook_rel_target` · PPT OOXML 도형(`p:nvSpPr`, `p:spPr`, `p:sldLayoutIdLst`, `p:txStyles`) 보강.
+  - `engine/src/cowork.rs`: PDF 자동 줄바꿈·46줄 페이지네이션·한글 CIDFont(`/UniKS-UTF16-H` UTF-16BE `<hex>`)·`%PDF-` 헤더 검증·`FlateDecode` 읽기 지원.
+- **컨텍스트 압축·창 학습·Anthropic (`BUG-005`, `BUG-009`)**:
+  - `engine/src/compact.rs`, `p11_runtime.rs`, `config.rs`, `provider.rs`, `agent.rs`: 숫자/구두점/비ASCII 가중 토큰 추정, 도구 스키마 토큰 합산, `TokenCalibration::observe`, 3단계 강제 축소(`shrink_oversized_entries`), `--context-tokens` · `/props` `n_ctx` 탐색, `parse_context_overflow_limit` 확장 및 동일 런 압축 재시도, `build_anthropic_payload`(`system`·`tool_use`·`tool_result`·도구 스키마 변환 및 연속 role 병합).
+- **프롬프트 전달·첨부·워크트리·기타 (`BUG-008`, `BUG-010`, `BUG-012`~`BUG-022`, 설치기, S3)**:
+  - `desktop/src/main.rs`: `run -` 표준입력 파이프 및 스폰 실패 시 `focusInput` 복원, `connectcode://localhost/` 커스텀 프로토콜(`BUG-015`), `import_settings_json` `connectCode.*` 점표기 정규화(`BUG-016`), `i18n:get` 응답 및 시작 로캘 유지.
+  - `engine/src/main.rs`: `ui-attach` CP949/UTF-16/BOM 디코딩 및 65,536자 절단 안내(`BUG-021`).
+  - `engine/src/multiedit.rs`, `tools.rs`, `p18_compact.rs`, `background.rs`: `WorktreeManager::create_git_checked`·`commit_worktree`, `ParallelAgentTaskStore::save`, `delegate_task` `background: true` 비동기 워커.
+  - `engine/src/trust.rs`, `session.rs`, `lsp.rs`, `hooks.rs`, `claude_compat.rs`, `PermissionPolicy.ts`, `installer/src/main.rs`, `webview/main.css`, `overlay_enhancements.js`: 명령 접두사 기반 bash trust(`BUG-012`), `\\?\` 제거 작업공간 키 일치(`BUG-013`), AUTO 삭제/외부쓰기 확인(`PermissionPolicy.ts`), LSP stderr+즉시 EOF 실패(`BUG-017`), 플러그인 훅 병합(`BUG-018`), `skill` 활성 인덱스+스키마(`BUG-019`), `read_file` 디렉터리 오류·`/plugin help`·슬래시 `final_text`(`BUG-022`), 설치기 `install-manifest.json` 제거 플래그, `<select>:focus-visible` 및 좁은 화면·다국어 툴팁.
+- **검증**: `node --check` 3종 EXIT 0, VS Code TS `build-vsix-win.mjs --skip-package` EXIT 0, `cargo build`(4종) EXIT 0, `cargo test --workspace -- --test-threads=4` 0 실패(engine lib 815 + bin 1 · desktop 67 · installer 5 · vsixpack 1+1 · difftool · doc-tests), `connect-harness` 46/46 PASS, `openpyxl` + PPTX XML + WinRT `PdfDocument`(2쪽 · 한글 글리프 19,850px) PASS, `%USERPROFILE%\Connect Code` 무변경(`HOME_DIFF_COUNT=0`).
+
+## 2026-11-29 (6차 블랙박스 QA 보고서 개선 — BUG-001~007, 009~018, 버전 1.0.12 유지)
+
+- **배경**: `Report/QA-종합-2026-11-28-블랙박스-6차.md`. 버전·`dist/`·VSIX 는 바꾸지 않았다.
+- **BUG-002 폴더 훅 무단 실행** — 원인: 작업 폴더의 훅 명령을 승인 없이, 읽기 전용에서도 실행. 신규 `engine/src/exec_trust.rs`·`exec_gate.rs`: 작업 폴더·실행 내용 지문별 승인(저장 위치는 작업 폴더 밖), 답할 사람이 없으면 실행하지 않음(`--yes` 도 승인 아님), 읽기 전용·계획 모드는 모든 훅 미실행, `/hooks pending|trust|untrust`. `hooks.rs`: matcher·시간 제한(기본 30초, 최대 600초)·중지 연동·`hooks.enabled=false`. **같은 신뢰 경계라 함께 수정**: 폴더가 선언한 MCP 서버(`.mcp.json`·`.claude/settings.json`·`claude-addons.json`)도 승인 후에만 시작(`mcp.rs`, `agent.rs`, `agent_manager.rs`). 확인 중 발견: `이번 실행 동안 허용` 이 권한 모드를 바꿔도 남음 → 도구 승인과 같이 취소.
+- **BUG-001 Excel 수정 시 칸 소실** — 원인: 문자열 치환 방식이 빈 태그 칸 등을 잘못 해석. 신규 `engine/src/xlsx.rs`(XML 구조 해석): 대상 칸만 교체, 서식 유지, 바뀌지 않은 부품은 원본 그대로, 임시 파일 후 교체. 공유/배열 수식·표 머리글 칸 편집은 거부.
+- **BUG-003 Undo 가 이전 작업을 지움** — 셸 실행 전 상태를 `.connect-code/bash-inflight-*.bin` 에 남겨 강제 종료 후에도 복구, 중단 표시를 모든 중지 경로에 남김. 변경 없이 중단된 요청은 Undo 가 한 번 알리고 멈추며 다시 누르면 이전 작업을 되돌림.
+- **BUG-004 셸이 CP949 파일을 깨뜨림** — 전역 `*:Encoding=utf8` 제거, 신규 `engine/src/ps_prelude.ps1` 이 대상 파일 인코딩을 판별(UTF-8·UTF-16·ANSI, 바이너리는 그대로). 명령이 U+FFFD 를 남기면 Undo 에서 경고.
+- **BUG-005 PDF 한글** — 신규 `engine/src/pdf_font.rs`: 시스템 TrueType 의 필요한 글자만 넣음(Type0/CIDFontType2 + ToUnicode, 폭 기준 줄바꿈). 없는 글자는 `?` 로 바꾸고 알림, 쓸 글꼴이 없으면 오류.
+- **BUG-006·018 Anthropic** — 공백 블록 제거, 실패한 도구 결과에 `is_error`.
+- **BUG-007 설정 가져오기** — `desktop/src/main.rs` 가 `overlay.js` 의 설정 정의로 형식·범위를 검사해 맞지 않는 값은 저장하지 않고 이유를 알림. **보고서 정정**: "CLI 는 모든 실행이 실패" 는 틀렸다(앱이 저장하는 중첩 키는 무시되고 기본값으로 동작, 실패는 최상위 평면 키를 직접 쓴 경우).
+- **BUG-009~011** — 잘린 입력·첨부와 줄어든 도구 안내, `worker_task` 실행 및 1회 실행의 백그라운드 완료 대기(`backgroundTasks.maxWaitMs`), `skill` 읽기 본문 반환.
+- **BUG-012~017** — 다시 생성 버튼 폭(grid 부모라 `justify-self` 필요), `항상 허용` 범위 표시, 설치한 플러그인 훅 실행(승인 후), LSP 부재 안내(요청과 알림 경로 모두), 밝은 테마 코드 대비.
+- **하지 않은 것**: BUG-008(VSIX 갱신) — VSIX 생성은 사용자 요청 전 금지.
+- **검증**: `cargo test --workspace --locked` **934 passed, 0 failed**(1 ignored, 가짜 홈) · 릴리스 빌드 성공 · 하네스 46/46 · 실행 재현(승인 절차 45, 기타 12, Excel 20, 셸 인코딩 39, Anthropic 13, 도구 8 등 모의 서버) · 앱 화면(중지·Undo, 명령 중 창 닫기 3종, 설정 가져오기, 승인 카드, 밝은 테마) · PDF 는 Windows PDF 엔진 렌더로 KS X 1001 한글 2,350자 확인.
+- **남은 것(수정하지 않음, 확인됨)**: ① 작업 폴더의 `node_modules/.bin/ast-grep` 이 읽기 전용에서도 승인 없이 실행 ② 작업 폴더가 등록한 플러그인 도구의 어댑터 명령이 AUTO 에서 승인 없이 실행(EDIT 는 카드, 읽기 전용은 거부) ③ 설정 오류로 엔진이 바로 끝나면 데스크톱이 `Running` 에 머묾(`start_engine` stdout 종료 시 화면에 종료를 알리지 않음, 이번 수정 전부터).
+- **남은 것(그 밖)**: `dist/`·설치본·VSIX 는 재빌드 전 · Excel 앱에서의 열기는 미확인 · 상주 엔진은 훅 정의를 시작할 때 읽으므로 바꾼 훅은 앱 재시작 후 반영 · macOS·Linux 미검증.
+
+## 2026-11-29 (v1.0.12 재빌드 — 실행 파일 · 설치기 · VSIX 2종)
+
+- **배경**: 6차 보고서 개선 반영본의 배포 산출물 재생성(사용자 요청). 버전은 1.0.12 그대로다. 소스는 바꾸지 않았다.
+- **빌드**: 루트 `build.ps1`(desktop → installer → vscode → vs2022), 이전 산출물을 지운 상태에서 처음부터. `dist/` 에 실행 파일 7종 · `ConnectCode-Desktop-Setup-1.0.12.exe` · `connect-code-1.0.12.vsix` · `ConnectCode.Vs2022-1.0.12.vsix`.
+- **BUG-008 해소**: 두 VSIX 의 권한 정책에서 옛 문구(`every tool action is approved without a prompt`)가 없고 AUTO 의 삭제·작업 폴더 밖 쓰기 확인이 들어 있다.
+- **검증**: 새 하네스 46/46 2회 · 설치 파일을 격리 폴더에 설치(설치된 실행 파일·화면 자산이 `dist/` 와 동일) 후 제거 · 폴더 훅 미승인 실행 차단(`dist` 엔진과 VS 2022 동봉 엔진) · VSIX 압축 해제 후 버전 확인, VS Code 확장을 대역 `vscode` 모듈로 로드(`activate` 노출, `undici`·`parse5` 로드), VS 2022 동봉 Node 로 의존성 로드. 소스는 934 통과 때와 동일.
+- **미확인**: VS Code · Visual Studio 2022 에 실제 설치해 실행.
+
+## 2026-11-29 (덮어써진 6차 보고서 BUG-601~611 개선, 버전 1.0.12 유지)
+
+- **배경**: `Report/QA-종합-2026-11-28-블랙박스-6차.md` 가 2026-11-29 00:05 에 다른 내용(`BUG-601~611`)으로 덮어써졌다. 위 "6차" 두 항목은 덮어써지기 전 목록 기준이다.
+- **601 터미널 출력** — 신규 `engine/src/tty_output.rs`: 답은 stdout 에 한 번, `reasoningChunk` 는 `[thinking]` 한 줄, 그 밖의 진행은 사람이 읽는 줄. 원시 JSON 을 내지 않는다.
+- **602 사고 수준** (사용자 결정: 선택값 반영 — 2026-11-20 의 "데스크톱 항상 auto" 해제) — 선택을 `config.json` `think` 에 저장, `--think auto` 고정 제거, 상주 엔진이 다음 요청부터 다시 읽음(`Provider::set_think`). 설정에 값이 없으면 데스크톱이 `auto` 를 적는다. **함께 수정**: 엔진이 `xhigh` 를 medium 으로 보내던 것을 high 로.
+- **603 표준입력** — `run -` 가 `--prompt-file` 과 같은 디코더(UTF-8/UTF-16 BOM·ACP, 64MB, 터미널 거절)를 쓴다. 도움말 예시 `/status` → `/help`.
+- **606 새로고침** — 신규 `desktop/src/live_turn.rs`: 실행 중 `ready` 면 지난 대화 + 진행 중 지시 + 이번 차례 메시지(승인 카드 포함)를 다시 보내고, 중단 흔적 복구·입력 복원은 하지 않는다.
+- **607 `/undo`** — 결과에 사람이 읽는 `message`, 되돌릴 것이 없으면 성공. 거절된 슬래시 명령에는 "이어서 실행" 카드를 붙이지 않는다(`command-failed`·`unknown-command`).
+- **608 폴더 밖 읽기** — 읽기 도구(`read_file`·`grep`·`glob`·`list_dir`·Office·PDF·LSP 등)가 작업 폴더 밖을 읽으려면 승인이 필요하다(`readOnly`·`workspaceWrite`, 답할 사람이 없으면 거부, `--yes`·`dangerFullAccess` 는 통과). 예외: 첨부 복사본, 켜진 스킬 폴더, 작업 트리의 원래 프로젝트. **함께 수정**: 아직 없는 절대 경로를 작업 폴더 밖으로 판정하던 `is_within_workspace`. **동작 변화**: 폴더 밖 파일을 자유롭게 읽던 AUTO 실행이 이제 묻거나 거부된다.
+- **609 첫 화면** — 모드·사고 수준·폴더 이름을 호스트가 첫 화면에 주입, 확인 중에는 "모델 확인 중…"·"파일 목록을 불러오는 중…". 모드를 싣지 않은 `settingsChanged` 가 선택을 EDIT 으로 바꾸던 원인 수정(`webview/main.js`). 손상 설정에서 파일 트리가 비는 현상은 재현되지 않았다(약 2.5초 안에 표시).
+- **610** — 프로필 창 저장 버튼을 아래에 고정, 모델 없이 답한 명령(`/help`·`/version`·`/compact`·오류·워크플로 결과)은 화면에 카드 한 번, 언어를 바꾸면 이미 그린 시각도 다시 씀.
+- **611** — 신규 `desktop/src/close_forward.rs`: 내부 창으로 간 `WM_CLOSE` 를 본 창으로 넘김(그 창에 보내면 앱이 끝나지 않는 것을 재현). `/plugin` 목록은 전역 자동 로드를 켠 경우에만 `~/.claude` 항목 표시. 터미널 출력의 훅 건너뜀 안내를 한 번만.
+- **604·605** 는 코드 변경 없음(재빌드·이전 수정으로 해소 확인).
+- **검증**: `cargo test --workspace` **950 passed, 0 failed**(1 ignored, 가짜 홈) · 디버그 빌드로 실행 확인 — CLI 36, 데스크톱 26, 사고 수준 16, 하네스 46/46 (모의 모델, 격리 폴더).
+- **남은 것(이번 범위 밖, 수정하지 않음)**: ① 작업 폴더의 `node_modules/.bin/ast-grep` 이 읽기 전용에서도 승인 없이 실행 ② 플러그인 도구 어댑터가 AUTO 에서 승인 없이 실행 ③ 설정 오류로 엔진이 바로 끝나면 `Running` 에 머묾 ④ 슬래시 자동완성을 Enter 로 고르면 아무것도 보내지 않고 `Running` 표시 ⑤ CLI 도움말의 `--think` 기본값 `auto` 와 실제 CLI 기본값(요청 없음) 불일치 ⑥ 폴더 밖 읽기 제한은 파일 도구에만 적용 — 셸 명령은 제한하지 않는다.
+
+## 2026-11-29 (v1.0.13 범프 · 전체 재빌드)
+
+- **버전**: 1.0.12 → 1.0.13 (패치) — `Cargo.toml`·`Cargo.lock`, `wrapper/vscode`(`package.json` 의 `version`·`coworkVersion`, `version.ts` 2개), `wrapper/vs2022`(매니페스트·`ConnectCodePackage.cs`·`AssemblyInfo.cs`). `RUST/vs2022/`(빌드하지 않는 옛 트리, 1.0.1)는 그대로 둔다.
+- **포함 범위**: 위 2026-11-29 항목들의 수정과 아이콘 파일 교체(이 저장소 작업 밖에서 바뀐 것을 사용자 결정으로 포함 — 데스크톱이 11-25 부터 쓰던 아이콘으로 확장 쪽을 맞춤).
+- **빌드**: 이전 산출물(`dist/`, `target/release`, 확장의 `out/`·`bin/`·`obj/`)을 지운 상태에서 루트 `build.ps1`.
+
+## 2026-11-29 (7차 블랙박스 QA 보고서 개선, v1.0.13)
+
+- **배경**: `Report/QA-종합-2026-11-29-블랙박스-7차.md` (`BUG-001~010`, 검증 대상은 1.0.12 `dist/`). 번호는 앞 보고서들과 별개다.
+- **001 `agents validate` 거짓 통과** — 손상된 `agents_config.json` 을 기본값으로 바꿔 검사하던 것을, 읽기 경고가 있으면 실패(`exit 1`, 호스트 브리지는 `ok:false`)로. `agents list`·`test` 는 경고를 함께 낸다.
+- **002 엔진 바이너리 불일치** — 원인은 보고서 추정(빌드 뒤 소스 수정)과 달리, `wrapper/vs2022/build.ps1` 이 `-p connect-engine -p connect-rust-wrapper` 로 다시 빌드해 의존성 기능 조합이 달라진 것. `--workspace` 로 바꿔 `dist/` 와 VS 2022 VSIX 가 같은 파일을 담는다. VS Code VSIX 에 엔진이 없는 것은 확장이 자체 TypeScript 엔진을 쓰는 설계라 바꾸지 않았다.
+- **003 새로고침 뒤 원시 JSON** — 슬래시 명령 결과를 대화에 문장으로 저장(`session::command_result_text`), 이전 버전의 `/<명령>/ 실행 결과: {…}` 기록은 화면에서 문장으로 바꿔 보인다.
+- **004·010 파일 목록 지연** — 보고서의 "무한 로딩" 은 재현되지 않았다(약 2.5~3초에 표시). 지연 원인은 `git` 호출(검증 PC 에서 1회 약 1.2초)을 목록이 기다린 것. 목록을 먼저 보내고(`gitPending`) 브랜치·변경 표시는 뒤에 채우며, 모델·세션 조회 뒤에 줄 서지 않게 했다. 새로고침 후 약 0.8초 → 0.12초, 첫 실행 약 2.7초 → 1.7초.
+- **006 사고 수준 덮어쓰기** — 재현되지 않았다(느린 모델 조회를 포함해 5가지 시점). 코드에 있던 경합(백그라운드 모델 동기화와 화면 선택의 설정 쓰기가 겹침)을 `desktop/src/config_file.rs` 로 막고, 시작 메시지를 만드는 사이 바뀐 값은 화면에 다시 보낸다. 모델 동기화는 손상된 설정을 덮어쓰지 않는다.
+- **007 편집기 번역** — 열려 있는 편집 창의 고정 문구를 그릴 때마다 다시 적고 언어 변경 때 다시 그린다. 저장하지 않은 탭은 색으로도 표시.
+- **008** — `--context-tokens` 상한 10,000,000 (`exit 2`). 종전에도 실행 시에는 2,000,000 으로 잘렸다.
+- **009** — 에이전트 관리 오른쪽 칸 아래에 흐림 끝단(더 있음을 알림).
+- **고치지 않음**: **005** `.NET CloseMainWindow` — 릴리스 빌드 5회 모두 1.4~1.8초에 종료(`exit 0`), 보이는 창은 본 창과 내부 창(전달 처리됨)뿐이었다. 어떤 창이 신호를 받는지 모른 채 전달 범위를 넓히면 입력기 보조 창의 신호로 앱이 꺼질 수 있어 바꾸지 않았다. **010 의 무서버 배너** — 메시지를 보내지 않아도 연결 확인 후(약 5초) 표시됨을 확인. 보고서 F 절의 UX 제안(되돌리기 버튼 배치, 승인 대기 상단 배너)은 범위 밖.
+- **검증**: `cargo test --workspace` 955 passed, 0 failed(1 ignored, 가짜 홈) · 디버그 빌드 실행 확인 25(모의 모델, 격리 폴더). 릴리스 재빌드 결과는 아래.
+- **릴리스 재빌드 (2026-11-29, v1.0.13)**: 이전 산출물 삭제 후 루트 `build.ps1` EXIT 0. `dist/connect-engine.exe` · `target/release` · VS 2022 VSIX · 설치 파일 속 엔진의 해시가 모두 같다(002 해소). `dist/` 로 실행 확인 25/25, 하네스 46/46.

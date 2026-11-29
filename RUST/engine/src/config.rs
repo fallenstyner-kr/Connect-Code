@@ -354,6 +354,16 @@ pub fn sync_aliased_setting_keys(v: &mut serde_json::Value) {
         }
     }
 
+    // 8b. contextTokens -> contextWindow.maxTokens.
+    if let Some(ct) = v.get("contextTokens").and_then(|x| x.as_u64()).filter(|&n| n >= 2_048) {
+        if v.pointer("/contextWindow/maxTokens").is_none() {
+            if !v.get("contextWindow").map(|x| x.is_object()).unwrap_or(false) {
+                v["contextWindow"] = serde_json::json!({});
+            }
+            v["contextWindow"]["maxTokens"] = serde_json::json!(ct);
+        }
+    }
+
     // 9. integrations.mcp <-> mcp & mcpServers 통합.
     let parsed_mcp = crate::mcp::McpManager::from_settings(v);
     let has_any_mcp_source = v.get("mcp").is_some()
@@ -368,6 +378,33 @@ pub fn sync_aliased_setting_keys(v: &mut serde_json::Value) {
         }
         if let Ok(arr) = serde_json::to_value(parsed_mcp.configs()) {
             v["integrations"]["mcp"]["servers"] = arr;
+        }
+    }
+
+    // 10. VS Code `compatibility.claudeCompat` -> `integrations.claudeCompat`.
+    if let Some(compat_cc) = v.pointer("/compatibility/claudeCompat").filter(|x| x.is_object()).cloned() {
+        if !v.get("integrations").map(|x| x.is_object()).unwrap_or(false) {
+            v["integrations"] = serde_json::json!({});
+        }
+        if let Some(target_cc) = v["integrations"].get_mut("claudeCompat").and_then(|x| x.as_object_mut()) {
+            if let Some(src_obj) = compat_cc.as_object() {
+                for (k, val) in src_obj {
+                    target_cc.entry(k.clone()).or_insert_with(|| val.clone());
+                }
+            }
+        } else {
+            v["integrations"]["claudeCompat"] = compat_cc;
+        }
+    }
+
+    // 11. 최상위 `brainPath` -> `secondBrain.path`.
+    if let Some(bp) = v.get("brainPath").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string) {
+        let cur_empty = v.pointer("/secondBrain/path").and_then(|x| x.as_str()).map(str::trim).unwrap_or("").is_empty();
+        if cur_empty {
+            if !v.get("secondBrain").map(|x| x.is_object()).unwrap_or(false) {
+                v["secondBrain"] = serde_json::json!({});
+            }
+            v["secondBrain"]["path"] = serde_json::json!(bp);
         }
     }
 }
@@ -466,6 +503,7 @@ pub struct Settings {
     pub max_iterations: u32,
     pub temperature: f64,
     pub max_tokens: u32,
+    pub max_tokens_explicit: bool,
     pub max_context_files: u32,
     /// 생성 파라미터 (L-14) — 값이 **있을 때만** 요청 본문에 실린다 (원본 규칙).
     pub top_p: Option<f64>,
@@ -504,6 +542,7 @@ impl Default for Settings {
             max_iterations: 198,
             temperature: 0.7,
             max_tokens: 8192,
+            max_tokens_explicit: false,
             max_context_files: 12,
             top_p: None,
             top_k: None,
@@ -614,10 +653,11 @@ impl Settings {
                     "backgroundTasks", "parallelAgents", "multiEdit",
                     "integrations", "verification", "profiles", "activeProfile", "activeProfileId",
                     "workspace", "recentWorkspaces",
-                    "telemetry", "otel", "mcp", "mcpServers", "plugins", "skills", "hooks", "tools",
-                    "grpc", "oauth", "calendar", "telegram", "firecrawl",
+                    "telemetry", "otel", "mcp", "mcpServers", "plugins", "skills", "hooks", "tools", "lsp",
+                    "contextTokens", "grpc", "oauth", "calendar", "telegram", "firecrawl",
                     "memory", "cowork", "secondBrain", "vision", "interactiveControlTimeoutMs",
                     "sessions", "optional", "connectCode", "desktopUi", "promptLibrary",
+                    "compatibility", "agents", "brainPath", "logging", "run", "undo", "theme",
                 ];
                 if let Some(obj) = json.as_object() {
                     for k in obj.keys() {
@@ -672,6 +712,7 @@ impl Settings {
                 if let Some(v) = s.raw_get("generation.maxOutputTokens").and_then(|v| v.as_u64()) {
                     if v > 0 {
                         s.max_tokens = v as u32;
+                        s.max_tokens_explicit = true;
                     }
                 }
                 if let Some(ms) = s.raw_get("requestTimeoutMs").and_then(|v| v.as_u64()) {
@@ -738,6 +779,7 @@ impl Settings {
                 }
                 if let Some(v) = fs.max_tokens {
                     s.max_tokens = v;
+                    s.max_tokens_explicit = true;
                 }
                 if let Some(v) = fs.max_context_files {
                     s.max_context_files = v;
@@ -879,6 +921,51 @@ impl Settings {
         if let Some(v) = &a.interactive_control_timeout {
             if let Ok(v) = v.parse::<u64>() {
                 self.interactive_control_timeout_ms = v;
+            }
+        }
+        if let Some(v) = &a.timeout {
+            if let Ok(secs) = v.trim().parse::<u64>() {
+                if secs >= 1 {
+                    self.request_timeout_ms = secs.saturating_mul(1_000);
+                }
+            }
+        }
+        if let Some(v) = &a.auto_continue_until_complete {
+            let enabled = v.trim().eq_ignore_ascii_case("true");
+            if !self.raw.is_object() {
+                self.raw = serde_json::json!({});
+            }
+            if !self.raw.get("runtime").map(|r| r.is_object()).unwrap_or(false) {
+                self.raw["runtime"] = serde_json::json!({});
+            }
+            self.raw["runtime"]["autoContinueUntilComplete"] = serde_json::json!(enabled);
+        }
+        if let Some(v) = &a.max_auto_continues {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                if !self.raw.is_object() {
+                    self.raw = serde_json::json!({});
+                }
+                if !self.raw.get("runtime").map(|r| r.is_object()).unwrap_or(false) {
+                    self.raw["runtime"] = serde_json::json!({});
+                }
+                self.raw["runtime"]["maxAutoContinues"] = serde_json::json!(n);
+            }
+        }
+        let ctx_raw = a.context_tokens.clone().or_else(|| {
+            std::env::var("CONNECT_CODE_CONTEXT_TOKENS")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+        if let Some(v) = ctx_raw {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                let clamped = n.clamp(2_048, 2_000_000);
+                if !self.raw.is_object() {
+                    self.raw = serde_json::json!({});
+                }
+                if !self.raw.get("contextWindow").map(|r| r.is_object()).unwrap_or(false) {
+                    self.raw["contextWindow"] = serde_json::json!({});
+                }
+                self.raw["contextWindow"]["maxTokens"] = serde_json::json!(clamped);
             }
         }
         // `--cwd` 또는 `--config` 인자로 시크릿 저장소 위치가 구체화되었을 수 있으므로 다시 확인한다.
@@ -1030,7 +1117,14 @@ impl SecretStore {
 
     /// 사용자 공유 폴더(`<Connect Code>/secrets.json`)에 시크릿 저장소를 기록한다.
     pub fn save_shared(&self) -> std::io::Result<()> {
-        self.save_at_file(&crate::session::shared_secrets_path())
+        let target = crate::session::shared_secrets_path();
+        if crate::session::is_cargo_test_process() && !crate::session::is_under_temp_dir(&target) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to write real shared secrets.json during tests",
+            ));
+        }
+        self.save_at_file(&target)
     }
 
     /// `.connect-code/secrets.json` 을 읽는다(없으면 빈 저장소).
@@ -1899,5 +1993,53 @@ mod tests {
         assert_eq!(srv.headers, vec![("X-Test".into(), "1".into())]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compatibility_and_vscode_top_level_keys_bridge_cleanly() {
+        let dir = std::env::temp_dir().join(format!("connect-compat-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let raw = serde_json::json!({
+            "compatibility": {
+                "claudeCompat": {
+                    "enabled": true,
+                    "loadSkills": false,
+                    "skillsPath": "./custom-skills"
+                }
+            },
+            "brainPath": "C:/vault/notes",
+            "theme": "dark",
+            "agents": {},
+            "logging": {},
+            "run": {},
+            "undo": {}
+        });
+        std::fs::write(&cfg_path, raw.to_string()).unwrap();
+
+        let s = Settings::load(&Some(cfg_path)).unwrap();
+        assert_eq!(s.raw["integrations"]["claudeCompat"]["enabled"], true);
+        assert_eq!(s.raw["integrations"]["claudeCompat"]["loadSkills"], false);
+        assert_eq!(s.raw["integrations"]["claudeCompat"]["skillsPath"], "./custom-skills");
+        assert_eq!(s.raw_str("secondBrain.path"), Some("C:/vault/notes"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_auto_continue_flags_override_raw_runtime_settings() {
+        let mut s = Settings::default();
+        let mut args = crate::args::CliArgs::parse(&["run".into(), "hi".into()]).unwrap();
+        args.auto_continue_until_complete = Some("false".into());
+        args.max_auto_continues = Some("12".into());
+        s.apply_cli(&args);
+        assert!(!s.raw_bool("runtime.autoContinueUntilComplete", true));
+        assert_eq!(s.raw_u64("runtime.maxAutoContinues", 99), 12);
+
+        args.auto_continue_until_complete = Some("true".into());
+        args.max_auto_continues = Some("45".into());
+        s.apply_cli(&args);
+        assert!(s.raw_bool("runtime.autoContinueUntilComplete", false));
+        assert_eq!(s.raw_u64("runtime.maxAutoContinues", 99), 45);
     }
 }

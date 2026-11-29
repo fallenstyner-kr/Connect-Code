@@ -1763,9 +1763,26 @@ impl ClaudeCompatSnapshot {
 
 // ---------------------------------------------------------------- /plugin · /addons 슬래시 명령
 
-/// `/plugin [list|status|install <path|name[@mkt]>|uninstall <name>|enable <name>|disable <name>|search <q>|marketplace|inspect <name|path>]`
-pub fn slash_plugin(cwd: &Path, raw_args: &str) -> Value {
-    slash_addons_with_home(cwd, raw_args, None)
+/// `/plugin` · `/addons` — `[list|status|install <path|name[@mkt]>|uninstall <name>|enable <name>|disable <name>|search <q>|marketplace|inspect <name|path>]`
+///
+/// 목록은 실제로 읽히는 것만 보인다: 전역 `~/.claude` 는
+/// `integrations.claudeCompat.autoLoadGlobalPlugins` 를 켠 경우에만 (BUG-611).
+/// 설치 · 검색 같은 하위 명령은 전역 저장소를 계속 쓴다.
+pub fn slash_plugin_scoped(cwd: &Path, raw_args: &str, include_global_home: bool) -> Value {
+    let sub = raw_args.split_whitespace().next().unwrap_or("list");
+    if include_global_home || !matches!(sub, "list" | "status" | "reload") {
+        return slash_addons_with_home(cwd, raw_args, None);
+    }
+    // 없는 폴더를 홈으로 주면 전역 항목이 없는 목록이 된다.
+    let no_home = cwd.join(".connect-code").join("no-global-claude-home");
+    let mut report = slash_addons_with_home(cwd, raw_args, Some(&no_home));
+    let note = "\n\n전역 ~/.claude 항목은 읽지 않으므로 표시하지 않습니다 (설정 integrations.claudeCompat.autoLoadGlobalPlugins 를 켜면 포함됩니다).";
+    for key in ["text", "message"] {
+        if let Some(text) = report[key].as_str().map(|t| format!("{t}{note}")) {
+            report[key] = Value::String(text);
+        }
+    }
+    report
 }
 
 /// `/addons [list|status|register|install|unregister|remove|enable|disable|search|marketplace|inspect]`
@@ -1781,6 +1798,15 @@ pub fn slash_addons_with_home(cwd: &Path, raw_args: &str, home_dir: Option<&Path
     };
 
     match sub {
+        "help" | "--help" | "-h" => {
+            let text = "Usage: /plugin [list|status|install <src>|enable <name>|disable <name>|remove <name>|search <q>|inspect <name>|reload]\nAlias: /addons";
+            json!({
+                "ok": true,
+                "kind": "info",
+                "text": text,
+                "message": text,
+            })
+        }
         "list" | "status" | "reload" => {
             let snap = ClaudeCompatSnapshot::load(cwd, home_dir);
             let all_addons = discover_all_claude_addons(cwd, home_dir);

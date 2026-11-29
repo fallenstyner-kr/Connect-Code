@@ -164,6 +164,16 @@ impl ParallelAgentTaskStore {
         self.tasks = tasks;
     }
 
+    /// `.connect-code/agents.json` 에 현재 태스크 목록을 영속화한다.
+    pub fn save(&self, workspace: &Path) {
+        let dir = workspace.join(".connect-code");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            if let Ok(raw) = serde_json::to_string_pretty(&self.tasks) {
+                let _ = std::fs::write(dir.join("agents.json"), raw);
+            }
+        }
+    }
+
     /// 상태 변경.
     pub fn set_status(&mut self, id: &str, status: &str) -> bool {
         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
@@ -270,9 +280,49 @@ impl ParallelAgentTaskStore {
 }
 
 /// pid alive 판정 — 원본 `isPidAlive`(순수: pid > 0).
-/// 실제 프로세스 체크는 재구현 안 함.
+/// 순수 단위 규칙 보존; 실제 OS 프로세스 생존 판정은 `is_os_pid_alive` 를 쓴다.
 pub fn is_pid_alive(pid: u32) -> bool {
     pid > 0
+}
+
+/// 실제 OS 프로세스 생존 판정 — 죽은 PID 의 `open` 체크포인트를 중단 복구 대상으로 식별한다 (R-03).
+pub fn is_os_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn GetExitCodeProcess(process: isize, exit_code: *mut u32) -> i32;
+            fn CloseHandle(object: isize) -> i32;
+            fn GetLastError() -> u32;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h == 0 {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            ok != 0 && code == STILL_ACTIVE
+        }
+    }
+    #[cfg(all(unix, not(windows)))]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]

@@ -60,22 +60,33 @@ impl SessionView {
     pub fn switch_messages(&self, action: &str) -> Vec<Value> {
         let id = crate::session::active_conversation_id(&self.session_file);
         let shown = crate::session::active_display_messages(&self.session_file);
+        let title = crate::session::active_conversation_title(&self.session_file).unwrap_or_default();
+        let estimated_tokens = if shown.is_empty() {
+            0
+        } else {
+            let full_history = id
+                .as_deref()
+                .map(|sid| self.read_session_history(sid))
+                .unwrap_or_default();
+            let msgs = if full_history.is_empty() { &shown } else { &full_history };
+            crate::compact::ContextCompactor::new(Default::default()).total_tokens(msgs)
+        };
         let mut lines = Vec::new();
         // `restore` 는 떠나지 않으니 지울 것이 없다 (빈 대화면 지울 것도 없고).
         if action != "restore" || !shown.is_empty() {
             lines.push(json!({ "type": "clearChat" }));
         }
         if !shown.is_empty() {
-            lines.push(json!({ "type": "restoreMessages", "value": shown }));
+            lines.push(json!({ "type": "restoreMessages", "value": shown, "estimatedTokens": estimated_tokens }));
         }
         // `title` 이 없으면 화면은 "옛 호스트" 로 보고 머리글을 그대로 둔다 — 그래서 대화를 바꿔도
         // 직전 대화의 이름이 남았다 (QA 2026-11-21 BUG-027). 빈 글이면 앱 이름으로 돌아간다.
-        let title = crate::session::active_conversation_title(&self.session_file).unwrap_or_default();
         lines.push(json!({
             "type": "sessionRestored",
             "sessionId": id.map(Value::from).unwrap_or(Value::Null),
             "title": title,
             "messages": shown,
+            "estimatedTokens": estimated_tokens,
         }));
         lines
     }
@@ -134,6 +145,7 @@ mod tests {
         assert_eq!(lines[2]["messages"].as_array().unwrap().len(), 1);
         // BUG-027: 전환한 대화의 이름이 실린다 — 없으면 머리글에 직전 대화 이름이 남는다.
         assert_eq!(lines[2]["title"], "hello");
+        assert!(lines[2]["estimatedTokens"].as_u64().unwrap_or(0) > 0);
 
         // 빈 대화의 `restore` — clearChat 없음, sessionRestored 는 남는다.
         let empty = std::env::temp_dir().join(format!("connect-sv3-{}", uuid::Uuid::new_v4()));
@@ -143,6 +155,7 @@ mod tests {
         // 빈 대화는 빈 이름 — 화면은 앱 이름으로 돌아간다.
         assert_eq!(lines2[0]["title"], "");
         assert_eq!(lines2[0]["type"], "sessionRestored");
+        assert_eq!(lines2[0]["estimatedTokens"], 0);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&empty);
     }

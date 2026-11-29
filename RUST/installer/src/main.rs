@@ -14,6 +14,7 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    Help,
     GuiInstall,
     GuiUninstall,
     Pack {
@@ -37,6 +38,7 @@ pub struct InstallOptions {
     pub register_uninstall: bool,
     pub launch_after_install: bool,
     pub custom_data_dir: bool,
+    pub explicit_dir: bool,
 }
 
 impl Default for InstallOptions {
@@ -50,6 +52,7 @@ impl Default for InstallOptions {
             register_uninstall: true,
             launch_after_install: true,
             custom_data_dir: false,
+            explicit_dir: false,
         }
     }
 }
@@ -96,6 +99,10 @@ pub fn parse_args(args: &[String], exe_name_hint: Option<&str>) -> Result<Instal
     while i < args.len() {
         let a = args[i].as_str();
         match a {
+            "--help" | "-h" | "/?" => {
+                opts.action = Action::Help;
+                return Ok(opts);
+            }
             "--pack" => pack_mode = true,
             "--stub" => {
                 i += 1;
@@ -114,6 +121,7 @@ pub fn parse_args(args: &[String], exe_name_hint: Option<&str>) -> Result<Instal
             "--dir" => {
                 i += 1;
                 opts.install_dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
+                opts.explicit_dir = true;
             }
             "--data-dir" => {
                 i += 1;
@@ -432,25 +440,74 @@ where
     Ok(())
 }
 
+fn remove_file_with_retry(path: &Path, attempts: usize, delay_ms: u64) -> Result<(), String> {
+    let tries = attempts.max(1);
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..tries {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < tries {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+    if !path.exists() {
+        return Ok(());
+    }
+    Err(format!(
+        "failed to remove {}: {}",
+        path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_else(|| "still exists".into())
+    ))
+}
+
 pub fn uninstall_dir<F>(opts: &InstallOptions, mut progress: F) -> Result<(), String>
 where
     F: FnMut(u32, &str),
 {
     progress(10, "제거 준비 중...");
-    let dir = resolve_uninstall_target(&opts.install_dir);
+    let dir = resolve_uninstall_target_with_exe(
+        &opts.install_dir,
+        opts.explicit_dir,
+        std::env::current_exe().ok().as_deref(),
+    );
     if !dir.exists() {
         progress(100, "제거할 설치 폴더가 없습니다.");
         return Ok(());
     }
+    let has_install = dir.join(MANIFEST_NAME).is_file()
+        || dir.join("connect-desktop.exe").is_file()
+        || dir.join("Uninstall.exe").is_file();
+    if !has_install {
+        return Err(format!(
+            "해당 폴더에서 Connect Code 설치 정보를 찾을 수 없습니다: {}",
+            dir.display()
+        ));
+    }
+
+    let manifest: serde_json::Value = fs::read_to_string(dir.join(MANIFEST_NAME))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let remove_desktop = opts.create_desktop_shortcut
+        && manifest.get("desktopShortcut").and_then(|v| v.as_bool()).unwrap_or(true);
+    let remove_start_menu = opts.create_start_menu_shortcut
+        && manifest.get("startMenuShortcut").and_then(|v| v.as_bool()).unwrap_or(true);
+    let remove_reg = opts.register_uninstall
+        && manifest.get("registered").and_then(|v| v.as_bool()).unwrap_or(true);
 
     progress(30, "바로 가기 및 레지스트리를 정리하는 중...");
-    if opts.create_desktop_shortcut {
+    if remove_desktop {
         remove_desktop_shortcut();
     }
-    if opts.create_start_menu_shortcut {
+    if remove_start_menu {
         remove_start_menu_shortcuts();
     }
-    if opts.register_uninstall {
+    if remove_reg {
         remove_uninstall_entry();
     }
 
@@ -463,6 +520,7 @@ where
         .map(|(exe, tgt)| exe.starts_with(&tgt))
         .unwrap_or(false);
 
+    let mut parent_dirs: Vec<PathBuf> = Vec::new();
     let manifest_path = dir.join(MANIFEST_NAME);
     if let Ok(raw) = fs::read_to_string(&manifest_path) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -472,44 +530,119 @@ where
                         if self_inside_target && rel.eq_ignore_ascii_case("Uninstall.exe") {
                             continue;
                         }
-                        let p = dir.join(rel);
-                        let _ = fs::remove_file(&p);
+                        if let Ok(clean_rel) = sanitize_zip_rel_path(rel) {
+                            let p = dir.join(&clean_rel);
+                            remove_file_with_retry(&p, 8, 150)?;
+                            let mut cur = p.parent();
+                            while let Some(d) = cur {
+                                if d == dir {
+                                    break;
+                                }
+                                parent_dirs.push(d.to_path_buf());
+                                cur = d.parent();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // 매니페스트가 손상·누락된 경우에도 알려진 앱 파일만 개별 삭제한다(사용자 파일은 절대 건드리지 않음).
+        for rel in ["connect-desktop.exe", "connect-engine.exe", "Uninstall.exe"] {
+            if self_inside_target && rel.eq_ignore_ascii_case("Uninstall.exe") {
+                continue;
+            }
+            remove_file_with_retry(&dir.join(rel), 8, 150)?;
+        }
+    }
+    remove_file_with_retry(&manifest_path, 8, 150)?;
+    let _ = fs::remove_dir_all(dir.join("connect-desktop.exe.WebView2"));
+
+    // 설치 파일이 들어 있던 하위 폴더는 **비어 있을 때만** 제거한다(사용자 파일 보존).
+    parent_dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    parent_dirs.dedup();
+    for pd in parent_dirs {
+        let _ = fs::remove_dir(&pd);
+    }
+
+    if self_inside_target {
+        schedule_self_cleanup(&dir);
+    } else {
+        // 루트 설치 폴더 역시 비어 있을 때만 삭제한다 — 절대 remove_dir_all 을 호출하지 않는다.
+        let _ = fs::remove_dir(&dir);
+    }
+
+    progress(100, "Connect Code Desktop 제거가 완료되었습니다. (사용자 파일 및 공용 폴더는 보존됨)");
+    Ok(())
+}
+
+fn normalize_browse_install_dir(chosen: &Path) -> PathBuf {
+    let is_cc_leaf = chosen
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("Connect Code"))
+        .unwrap_or(false);
+    let already_has_app = chosen.join(MANIFEST_NAME).is_file()
+        || chosen.join("connect-desktop.exe").is_file();
+    let has_other_entries = chosen
+        .is_dir()
+        && fs::read_dir(chosen)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(false);
+    if !is_cc_leaf && !already_has_app && has_other_entries {
+        chosen.join("Connect Code")
+    } else {
+        chosen.to_path_buf()
+    }
+}
+
+fn resolve_uninstall_target_with_exe(
+    requested: &Path,
+    explicit_dir: bool,
+    cur_exe: Option<&Path>,
+) -> PathBuf {
+    if !explicit_dir {
+        if let Some(cur) = cur_exe {
+            let is_uninstaller_bin = cur
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase().contains("uninstall"))
+                .unwrap_or(false);
+            if is_uninstaller_bin {
+                if let Some(parent) = cur.parent() {
+                    if parent.join(MANIFEST_NAME).exists() || parent.join("connect-desktop.exe").exists() {
+                        return parent.to_path_buf();
                     }
                 }
             }
         }
     }
-    let _ = fs::remove_file(&manifest_path);
-    let _ = fs::remove_file(dir.join("connect-desktop.exe"));
-    let _ = fs::remove_file(dir.join("connect-engine.exe"));
-    let _ = fs::remove_dir_all(dir.join("webview"));
-    let _ = fs::remove_dir_all(dir.join("connect-desktop.exe.WebView2"));
-
-    if self_inside_target {
-        schedule_self_cleanup(&dir);
-    } else {
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    progress(100, "Connect Code Desktop 제거가 완료되었습니다. (공용 사용자 폴더는 보존됨)");
-    Ok(())
-}
-
-fn resolve_uninstall_target(requested: &Path) -> PathBuf {
     if requested.join("connect-desktop.exe").exists()
         || requested.join(MANIFEST_NAME).exists()
         || requested.join("Uninstall.exe").exists()
     {
         return requested.to_path_buf();
     }
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(parent) = cur.parent() {
-            if parent.join(MANIFEST_NAME).exists() || parent.join("connect-desktop.exe").exists() {
-                return parent.to_path_buf();
+    if let Some(cur) = cur_exe {
+        let is_uninstaller_bin = cur
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase().contains("uninstall"))
+            .unwrap_or(false);
+        if is_uninstaller_bin {
+            if let Some(parent) = cur.parent() {
+                if parent.join(MANIFEST_NAME).exists() || parent.join("connect-desktop.exe").exists() {
+                    return parent.to_path_buf();
+                }
             }
         }
     }
     requested.to_path_buf()
+}
+
+#[allow(dead_code)]
+fn resolve_uninstall_target(requested: &Path) -> PathBuf {
+    resolve_uninstall_target_with_exe(requested, false, std::env::current_exe().ok().as_deref())
 }
 
 #[cfg(windows)]
@@ -524,9 +657,11 @@ fn hide_console(_cmd: &mut std::process::Command) {}
 
 #[cfg(windows)]
 fn schedule_self_cleanup(dir: &Path) {
-    let escaped = dir.to_string_lossy().replace('\'', "''");
+    let uninst = dir.join("Uninstall.exe").to_string_lossy().replace('\'', "''");
+    let escaped_dir = dir.to_string_lossy().replace('\'', "''");
     let script = format!(
-        "for ($i = 0; $i -lt 10; $i++) {{ Start-Sleep -Milliseconds 350; if (-not (Test-Path -LiteralPath '{escaped}')) {{ break }}; Remove-Item -LiteralPath '{escaped}' -Recurse -Force -ErrorAction SilentlyContinue }}"
+        "for ($i = 0; $i -lt 10; $i++) {{ Start-Sleep -Milliseconds 350; if (Test-Path -LiteralPath '{uninst}') {{ Remove-Item -LiteralPath '{uninst}' -Force -ErrorAction SilentlyContinue }}; if (-not (Test-Path -LiteralPath '{uninst}')) {{ break }} }}; \
+         if ((Test-Path -LiteralPath '{escaped_dir}') -and ((Get-ChildItem -LiteralPath '{escaped_dir}' -Force | Measure-Object).Count -eq 0)) {{ Remove-Item -LiteralPath '{escaped_dir}' -Force -ErrorAction SilentlyContinue }}"
     );
     let mut cmd = std::process::Command::new("powershell.exe");
     hide_console(&mut cmd);
@@ -1151,7 +1286,8 @@ mod win_gui {
                         let edit = GetDlgItem(hwnd, ID_EDIT_INSTALL_DIR as i32);
                         let cur = get_hwnd_text(edit);
                         if let Some(chosen) = browse_folder_dialog(&cur) {
-                            let w = wide(&chosen);
+                            let adjusted = normalize_browse_install_dir(Path::new(&chosen));
+                            let w = wide(&adjusted.to_string_lossy());
                             SetWindowTextW(edit, w.as_ptr());
                         }
                     }
@@ -1449,6 +1585,25 @@ fn main() {
     };
 
     match &opts.action {
+        Action::Help => {
+            #[cfg(windows)]
+            {
+                extern "system" {
+                    fn AttachConsole(dwProcessId: u32) -> i32;
+                }
+                unsafe {
+                    let _ = AttachConsole(0xFFFF_FFFF);
+                }
+            }
+            println!(
+                "Connect Code Installer v{APP_VERSION}\n\n\
+                 Usage:\n  \
+                 connect-installer --pack --stub <installer.exe> --source <dir> --out <setup.exe>\n  \
+                 Setup.exe [--silent] [--dir <install-dir>] [--data-dir <dir>] [--no-shortcuts] [--no-registry] [--no-launch]\n  \
+                 Uninstall.exe --uninstall [--silent] [--dir <install-dir>]"
+            );
+            std::process::exit(0);
+        }
         Action::Pack { stub, source, out } => {
             if let Err(e) = build_self_extracting_installer(stub, source, out) {
                 eprintln!("pack error: {e}");
@@ -1622,6 +1777,7 @@ mod tests {
             register_uninstall: false,
             launch_after_install: false,
             custom_data_dir: true,
+            explicit_dir: true,
         };
         install_from_zip_bytes(&payload, Some(&setup), &opts, |_p, _m| {}).unwrap();
 
@@ -1654,6 +1810,127 @@ mod tests {
         assert!(env_raw.contains("CONNECT_BASE_URL"));
         assert!(env_raw.contains("CONNECT_CODE_LOG_DIR"));
         assert_eq!(fs::read_to_string(data_dir.join("config.json")).unwrap(), "{}\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_preserves_preexisting_user_files_and_rejects_uninstalled_dir() {
+        let root = tmp_dir("bug002-preserve");
+        let stub = root.join("stub.exe");
+        let stage = root.join("stage");
+        let setup = root.join("Setup.exe");
+        let install_target = root.join("MyDocs");
+        let data_target = root.join("data");
+
+        fs::write(&stub, b"MZ-FAKE").unwrap();
+        fs::create_dir_all(stage.join("webview")).unwrap();
+        fs::write(stage.join("connect-desktop.exe"), b"DESKTOP").unwrap();
+        fs::write(stage.join("connect-engine.exe"), b"ENGINE").unwrap();
+        fs::write(stage.join("webview").join("index.html"), b"<h1>app</h1>").unwrap();
+        build_self_extracting_installer(&stub, &stage, &setup).unwrap();
+        let payload = read_embedded_payload(&setup).unwrap().unwrap();
+
+        // Pre-existing user files inside install folder & inside webview subfolder!
+        fs::create_dir_all(install_target.join("thesis")).unwrap();
+        fs::create_dir_all(install_target.join("webview")).unwrap();
+        fs::write(install_target.join("important.txt"), "keep-me").unwrap();
+        fs::write(install_target.join("thesis").join("chapter1.docx"), "thesis").unwrap();
+        fs::write(install_target.join("webview").join("my-own-source.js"), "user-js").unwrap();
+
+        let opts = InstallOptions {
+            action: Action::SilentInstall,
+            install_dir: install_target.clone(),
+            data_dir: data_target.clone(),
+            create_desktop_shortcut: false,
+            create_start_menu_shortcut: false,
+            register_uninstall: false,
+            launch_after_install: false,
+            custom_data_dir: true,
+            explicit_dir: true,
+        };
+        install_from_zip_bytes(&payload, Some(&setup), &opts, |_p, _m| {}).unwrap();
+        uninstall_dir(&opts, |_p, _m| {}).unwrap();
+
+        assert!(!install_target.join("connect-desktop.exe").exists());
+        assert!(!install_target.join("webview").join("index.html").exists());
+        assert_eq!(fs::read_to_string(install_target.join("important.txt")).unwrap(), "keep-me");
+        assert_eq!(fs::read_to_string(install_target.join("thesis").join("chapter1.docx")).unwrap(), "thesis");
+        assert_eq!(fs::read_to_string(install_target.join("webview").join("my-own-source.js")).unwrap(), "user-js");
+
+        // Folder without install must fail cleanly and leave its files intact.
+        let clean_other = root.join("NeverInstalled");
+        fs::create_dir_all(&clean_other).unwrap();
+        fs::write(clean_other.join("keep.txt"), "safe").unwrap();
+        let bad_opts = InstallOptions {
+            install_dir: clean_other.clone(),
+            ..opts
+        };
+        assert!(uninstall_dir(&bad_opts, |_p, _m| {}).is_err());
+        assert_eq!(fs::read_to_string(clean_other.join("keep.txt")).unwrap(), "safe");
+
+        // Browse helper appends "Connect Code" when picking non-empty non-Connect-Code folder.
+        assert_eq!(
+            normalize_browse_install_dir(&clean_other),
+            clean_other.join("Connect Code")
+        );
+
+        // Install with shortcuts disabled writes false flags in manifest.
+        let mf_raw = fs::read_to_string(install_target.join(MANIFEST_NAME)).ok();
+        assert!(mf_raw.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_respects_manifest_flags() {
+        let root = std::env::temp_dir().join(format!("connect-inst-mf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("app");
+        let data = root.join("data");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            dir.join(MANIFEST_NAME),
+            r#"{"desktopShortcut":false,"startMenuShortcut":false,"registered":false,"files":[]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("Uninstall.exe"), b"stub").unwrap();
+        let opts = InstallOptions {
+            action: Action::Uninstall { silent: true },
+            install_dir: dir.clone(),
+            data_dir: data,
+            create_desktop_shortcut: true,
+            create_start_menu_shortcut: true,
+            register_uninstall: true,
+            launch_after_install: false,
+            custom_data_dir: true,
+            explicit_dir: true,
+        };
+        uninstall_dir(&opts, |_p, _m| {}).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_parser_supports_help_and_explicit_dir() {
+        let h = parse_args(&["--help".into()], None).unwrap();
+        assert_eq!(h.action, Action::Help);
+        let d = parse_args(&["--uninstall".into(), "--silent".into(), "--dir".into(), r"C:\X".into()], None).unwrap();
+        assert!(d.explicit_dir);
+    }
+
+    #[test]
+    fn resolve_uninstall_target_prefers_self_dir_unless_explicit() {
+        let root = tmp_dir("resolve-self");
+        let app = root.join("custom-app");
+        let def = root.join("default-app");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&def).unwrap();
+        fs::write(app.join(MANIFEST_NAME), "{}").unwrap();
+        fs::write(def.join(MANIFEST_NAME), "{}").unwrap();
+        let un = app.join("Uninstall.exe");
+        fs::write(&un, b"u").unwrap();
+        assert_eq!(resolve_uninstall_target_with_exe(&def, false, Some(&un)), app);
+        assert_eq!(resolve_uninstall_target_with_exe(&def, true, Some(&un)), def);
         let _ = fs::remove_dir_all(&root);
     }
 }

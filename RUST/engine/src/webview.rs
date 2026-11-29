@@ -14,9 +14,9 @@
 
 use crate::config::{Language, Settings};
 use crate::i18n;
+use crate::tty_output::TtyOutput;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::Write;
 
 /// 웹뷰로 내보내는 렌더러.
 pub struct WebviewRenderer {
@@ -28,12 +28,17 @@ pub struct WebviewRenderer {
     last_error: Option<String>,
     relit: bool,
     card_wait_timeout_ms: u64,
-    tty: bool,
+    /// `--output-format tty` 일 때만 `Some`.
+    tty: Option<TtyOutput>,
     /// --output-format json 모드 여부 (A-4): 종료 시 원본 `RuntimeSummary` (`type: "summary" ) 줄을 함께 낸다.
     json_mode: bool,
+    /// 카드로 이미 보인 명령의 답.
+    shown_reply: Option<String>,
     /// 이번 차례가 처리하는 호스트 화면 지시 id (원본 `turnPromptIds`). `Some` 이면 `streamStart` 에 `promptIds` 로 싣는다 —
     /// 웹뷰 출력 전용(빈 배열도 싣는다: 화면이 "id 를 아는 엔진" 임을 구분하는 표지).
     turn_prompt_ids: Option<Vec<String>>,
+    #[cfg(test)]
+    captured: Option<Vec<Value>>,
 }
 
 impl WebviewRenderer {
@@ -53,10 +58,20 @@ impl WebviewRenderer {
             last_error: None,
             relit: false,
             card_wait_timeout_ms: 300_000,
-            tty: false,
+            tty: None,
             json_mode: false,
+            shown_reply: None,
             turn_prompt_ids: None,
+            #[cfg(test)]
+            captured: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_capturing(settings: &Settings) -> Self {
+        let mut r = Self::new(settings, &Some("en".into()));
+        r.captured = Some(Vec::new());
+        r
     }
 
     /// 이번 차례의 호스트 화면 지시 id — `None` 이면 `streamStart` 에 싣지 않는다.
@@ -69,48 +84,29 @@ impl WebviewRenderer {
         self.json_mode = json_mode;
     }
 
-    /// 원본 `ttyRenderer` 는 답을 stdout, 진행을 stderr 로 낸다.
-    /// 최소 구현: 답 줄(streamChunk·finalAnswer)만 stdout, 나머지는 stderr.
-    /// 진행은 JSON 그대로 둔다 — 사람이 읽는 진행 줄(원본의 `[status]`·`[tool]`)은
-    /// 원본 렌더러가 배선될 때까지.
+    /// 터미널 출력인가 — 이때 안내는 사람이 읽는 줄로 stderr 에 나간다.
+    pub fn is_tty(&self) -> bool {
+        self.tty.is_some()
+    }
+
+    /// 원본 `ttyRenderer` 는 답을 stdout, 진행을 stderr 로 낸다 — 출력 규칙은 [`TtyOutput`].
     pub fn set_tty(&mut self, tty: bool) {
-        self.tty = tty;
+        self.tty = tty.then(TtyOutput::default);
     }
 
     fn write(&mut self, message: Value) {
-        if self.tty {
-            // BUG-005: TTY 모드에서 답은 stdout, 오류·도구·안내는 사람이 읽는 텍스트로 stderr 에 낸다.
-            match message["type"].as_str().unwrap_or("") {
-                "streamChunk" | "finalAnswer" => {
-                    let t = message["value"].as_str().unwrap_or("");
-                    let _ = writeln!(std::io::stdout(), "{t}");
-                    let _ = std::io::stdout().flush();
-                }
-                "error" => {
-                    let m = message["message"].as_str().unwrap_or("");
-                    if !m.is_empty() {
-                        let _ = writeln!(std::io::stderr(), "[error] {m}");
-                        let _ = std::io::stderr().flush();
-                    }
-                }
-                "userMessage" => {
-                    let m = message["event"]["message"].as_str().or_else(|| message["message"].as_str()).unwrap_or("");
-                    let lvl = message["event"]["level"].as_str().unwrap_or("info");
-                    if !m.is_empty() {
-                        let _ = writeln!(std::io::stderr(), "[{lvl}] {m}");
-                        let _ = std::io::stderr().flush();
-                    }
-                }
-                "toolStart" => {
-                    let name = message["toolUse"]["name"].as_str().unwrap_or("tool");
-                    let _ = writeln!(std::io::stderr(), "[tool] {name}");
-                    let _ = std::io::stderr().flush();
-                }
-                "streamStart" | "streamEnd" | "contextWindow" | "queue" | "usage" => {}
-                _ => {
-                    let _ = writeln!(std::io::stderr(), "{message}");
-                    let _ = std::io::stderr().flush();
-                }
+        #[cfg(test)]
+        if let Some(buf) = &mut self.captured {
+            buf.push(message);
+            return;
+        }
+        if let Some(tty) = &mut self.tty {
+            if tty
+                .render(&message, &mut std::io::stdout(), &mut std::io::stderr())
+                .is_err()
+            {
+                // 받는 쪽(파이프)이 닫혔다 — 아래 JSON 경로와 같이 끝낸다.
+                std::process::exit(1);
             }
             return;
         }
@@ -244,6 +240,10 @@ impl WebviewRenderer {
                 // 엔진이 "기억할 수 없음" 을 따로 알려 주면 그것을 쓴다 (삭제 · 작업공간 밖 쓰기).
                 if let Some(cannot) = event["cannotRemember"].as_bool() {
                     msg["request"]["cannotRemember"] = json!(cannot || critical);
+                }
+                // 엔진이 정한 기억 범위(작업 폴더 훅·MCP 승인 등)가 있으면 카드에 그것을 보인다.
+                if let Some(scope) = event["allowAlwaysScope"].as_str() {
+                    msg["request"]["allowAlwaysScope"] = json!(scope);
                 }
                 // W-07: 버튼 글자는 원본이 엔진이 준 라벨을 그대로 쓰기 때문에,
                 // 언어를 아는 여기서 번역한다(프로토콜 모듈은 언어를 모른다).
@@ -412,6 +412,28 @@ impl WebviewRenderer {
         }
     }
 
+    /// 모델 없이 답한 명령의 글 — 화면에 한 번만 보인다 (BUG-610). 터미널의 성공 답은
+    /// `summary()` 가 stdout 에 쓴다.
+    pub fn command_reply(&mut self, message: &str, failed: bool) {
+        self.ensure_started();
+        if self.tty.is_some() && !failed {
+            return;
+        }
+        self.event(&json!({
+            "type": "userMessage",
+            "event": { "message": message, "level": if failed { "error" } else { "info" } },
+        }));
+        self.reply_shown(message, failed);
+    }
+
+    /// 이 답은 카드로 이미 보였다 — `summary()` 가 답으로 다시 내지 않는다.
+    /// JSON 출력은 읽는 프로그램을 위해 항상 `finalAnswer` 를 낸다.
+    pub fn reply_shown(&mut self, text: &str, failed: bool) {
+        if !self.json_mode && (self.tty.is_none() || failed) {
+            self.shown_reply = Some(text.to_string());
+        }
+    }
+
     /// 슬래시 명령 결과 — 원본 `slash()`.
     pub fn slash(&mut self, result: &Value) {
         self.settle_relit();
@@ -463,7 +485,8 @@ impl WebviewRenderer {
 
     /// 실행의 끝 — 원본 `summary()`.
     pub fn summary(&mut self, text: &str, success: bool, stop_reason: &str) {
-        if !text.is_empty() {
+        let repeated = self.shown_reply.take().as_deref() == Some(text);
+        if !text.is_empty() && !repeated {
             let msg = crate::webview_protocol::make_final_answer(text);
             self.write(msg);
         }
@@ -471,7 +494,10 @@ impl WebviewRenderer {
             if let Some(desc) = describe_run_stop(stop_reason, self.last_error.as_deref(), self.language) {
                 // 방금 낸 사유와 같은 글이면 다시 내지 않는다.
                 if self.last_error.as_deref() != Some(desc.as_str()) {
-                    let msg = crate::webview_protocol::make_error(&desc);
+                    let mut msg = crate::webview_protocol::make_error(&desc);
+                    if let Some(cause) = self.last_error.as_deref() {
+                        msg["cause"] = json!(cause);
+                    }
                     self.write(msg);
                 }
             }
@@ -557,39 +583,64 @@ fn stringify(value: &Value) -> String {
 /// 원본 `describeRunStop` 의 핵심 — 설정 오류와 연결 오류를 가른다.
 fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language) -> Option<String> {
     let err = last_error.unwrap_or("");
+    let is_en = lang == Language::En;
     let (message, hint) = if err.contains("401") || err.contains("403") {
-        (
-            "API 키가 거부되었습니다.",
-            "설정 › Provider에서 API 키를 확인하세요.",
-        )
+        if is_en {
+            (
+                "API key was rejected.",
+                "Check API key in Settings › General · Connection · Profiles (or 🔌 Profiles).",
+            )
+        } else {
+            (
+                "API 키가 거부되었습니다.",
+                "설정 › 일반 · 연결 · 프로필 (또는 상단 🔌 프로필)에서 API 키를 확인하세요.",
+            )
+        }
     } else if err.contains("fetch failed")
         || err.contains("connection")
         || err.contains("error sending request")
         || err.contains("builder error")
     {
         // 원인 글도 함께 보인다 — 주소 오타인지 서버가 꺼졌는지 구분할 수 있어야 한다.
-        return Some(format!(
-            "모델 서버와 통신하지 못해 실행이 멈췄습니다.\n설정 › Provider에서 주소·모델 이름·API 키를 확인하세요.\n({err})"
-        ));
+        return Some(if is_en {
+            format!(
+                "Stopped because the model server could not be reached.\nCheck baseUrl, model, and API key in Settings › General · Connection · Profiles (or 🔌 Profiles).\n({err})"
+            )
+        } else {
+            format!(
+                "모델 서버와 통신하지 못해 실행이 멈췄습니다.\n설정 › 일반 · 연결 · 프로필 (또는 상단 🔌 프로필)에서 주소·모델 이름·API 키를 확인하세요.\n({err})"
+            )
+        });
     } else if stop_reason == "max-iterations" {
-        (
-            "도구 호출 한도에 도달해 실행이 멈췄습니다.",
-            "설정에서 maxIterations 을 높이거나 실행을 이어 가세요.",
-        )
+        if is_en {
+            (
+                "Stopped after reaching the tool call limit.",
+                "Raise maxIterations in Settings or continue the run.",
+            )
+        } else {
+            (
+                "도구 호출 한도에 도달해 실행이 멈췄습니다.",
+                "설정에서 maxIterations 을 높이거나 실행을 이어 가세요.",
+            )
+        }
     } else if stop_reason == "aborted" {
-        (
-            "사용자가 실행을 중지했습니다.",
-            "",
-        )
+        if is_en {
+            ("Run was stopped by the user.", "")
+        } else {
+            ("사용자가 실행을 중지했습니다.", "")
+        }
     } else if stop_reason == "error" {
         (
-            if err.is_empty() { "실행 중 오류가 발생했습니다." } else { err },
+            if err.is_empty() {
+                if is_en { "An error occurred during the run." } else { "실행 중 오류가 발생했습니다." }
+            } else {
+                err
+            },
             "",
         )
     } else {
         return None;
     };
-    let _ = lang; // 원문 그대로 — 원본도 모르는 문장은 원문을 낸다.
     if hint.is_empty() {
         Some(message.to_string())
     } else {
@@ -842,6 +893,18 @@ mod tests {
     use super::*;
     use crate::config::Settings;
 
+    /// N-08 — VS Code 확장은 같은 렌더러의 사본을 따로 싣는다. 한쪽만 고치면 확장에는 수정이
+    /// 빠진 채 패키징되므로, 두 파일이 달라지면 여기서 드러난다 (줄바꿈 차이는 무시).
+    #[test]
+    fn extension_formatter_matches_the_shared_webview_formatter() {
+        let shared = include_str!("../../webview/formatter.js").replace("\r\n", "\n");
+        let extension = include_str!("../../wrapper/vscode/src/ui/webview/formatter.js").replace("\r\n", "\n");
+        assert!(
+            shared == extension,
+            "wrapper/vscode/src/ui/webview/formatter.js 를 webview/formatter.js 와 같게 맞춰야 한다"
+        );
+    }
+
     #[test]
     fn i18n_message_shape_matches_the_original() {
         // 원본 renderUiI18n 의 반환 필드 3개 + ko 는 {...en, ...ko}.
@@ -937,5 +1000,39 @@ mod tests {
     fn describe_stop_aborted() {
         let d = describe_run_stop("aborted", None, Language::Ko).unwrap();
         assert!(d.contains("중지"));
+    }
+
+    #[test]
+    fn r21_tool_error_without_tool_call_preserves_input() {
+        let settings = Settings::default();
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        renderer.event(&json!({
+            "type": "tool-error",
+            "toolCallId": "call_r21",
+            "name": "bash",
+            "input": { "command": "rm foo" },
+            "message": "Permission denied by user.",
+            "policyDenied": "user",
+        }));
+        let out = renderer.captured.expect("capture enabled");
+        let end_msg = out.iter().find(|m| m["type"] == "toolEnd").expect("toolEnd emitted");
+        assert_eq!(end_msg["toolUse"]["id"], "call_r21");
+        assert_eq!(end_msg["toolUse"]["name"], "bash");
+        assert_eq!(end_msg["toolUse"]["input"]["command"], "rm foo");
+    }
+
+    #[test]
+    fn summary_error_attaches_last_error_as_cause() {
+        let settings = Settings::default();
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        renderer.event(&json!({
+            "type": "error",
+            "message": "fetch failed: connection refused",
+        }));
+        renderer.summary("", false, "error");
+        let out = renderer.captured.expect("capture enabled");
+        let errors: Vec<&Value> = out.iter().filter(|m| m["type"] == "error").collect();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[1]["cause"], "fetch failed: connection refused");
     }
 }

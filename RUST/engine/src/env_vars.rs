@@ -315,6 +315,18 @@ mod tests {
 
     #[test]
     fn apply_env_vars_loads_shared_env_with_process_override() {
+        struct Reset {
+            dir: Option<std::ffi::OsString>,
+            model: Option<std::ffi::OsString>,
+            url: Option<std::ffi::OsString>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                match self.dir.take() { Some(v) => env::set_var(crate::session::DATA_DIR_VAR, v), None => env::remove_var(crate::session::DATA_DIR_VAR) }
+                match self.model.take() { Some(v) => env::set_var("CONNECT_MODEL", v), None => env::remove_var("CONNECT_MODEL") }
+                match self.url.take() { Some(v) => env::set_var("CONNECT_BASE_URL", v), None => env::remove_var("CONNECT_BASE_URL") }
+            }
+        }
         let _g = env_guard();
         let base = std::env::temp_dir().join(format!("connect-envfile-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&base).unwrap();
@@ -322,9 +334,11 @@ mod tests {
             base.join(".env"),
             "CONNECT_MODEL=from-env-file\nCONNECT_BASE_URL=http://127.0.0.1:9123/v1\n",
         ).unwrap();
-        let prev_dir = env::var_os(crate::session::DATA_DIR_VAR);
-        let prev_model = env::var_os("CONNECT_MODEL");
-        let prev_url = env::var_os("CONNECT_BASE_URL");
+        let _reset = Reset {
+            dir: env::var_os(crate::session::DATA_DIR_VAR),
+            model: env::var_os("CONNECT_MODEL"),
+            url: env::var_os("CONNECT_BASE_URL"),
+        };
         env::set_var(crate::session::DATA_DIR_VAR, &base);
         env::remove_var("CONNECT_MODEL");
         env::set_var("CONNECT_BASE_URL", "http://127.0.0.1:9999/v1");
@@ -334,9 +348,7 @@ mod tests {
         assert_eq!(settings.model, "from-env-file");
         assert_eq!(settings.base_url, "http://127.0.0.1:9999/v1");
 
-        match prev_dir { Some(v) => env::set_var(crate::session::DATA_DIR_VAR, v), None => env::remove_var(crate::session::DATA_DIR_VAR) }
-        match prev_model { Some(v) => env::set_var("CONNECT_MODEL", v), None => env::remove_var("CONNECT_MODEL") }
-        match prev_url { Some(v) => env::set_var("CONNECT_BASE_URL", v), None => env::remove_var("CONNECT_BASE_URL") }
+        drop(_reset);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

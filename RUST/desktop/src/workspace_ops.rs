@@ -8,6 +8,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// BUG-005: Windows `std::fs::canonicalize` 가 붙이는 `\\?\` · `\\?\UNC\` verbatim 접두사를 제거해
+/// 사용자 UI(편집기 탭/헤더/경로)에 원시 UNC 접두사가 노출되지 않게 정규화한다.
+pub fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+        p.to_path_buf()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        p.to_path_buf()
+    }
+}
+
 /// BUG-010: Windows GUI 에서 자식 프로세스(git, powershell 등) 실행 시 콘솔 창 깜빡임을 막는다.
 pub fn hide_console_window(cmd: &mut Command) -> &mut Command {
     #[cfg(target_os = "windows")]
@@ -30,11 +50,44 @@ pub fn resolve_existing_inside(workspace: &str, target: &str) -> Result<PathBuf,
         Path::new(workspace).join(p)
     };
     let canon = std::fs::canonicalize(&candidate)
-        .map_err(|_| format!("대상을 찾을 수 없습니다: {}", candidate.display()))?;
+        .map_err(|_| format!("대상을 찾을 수 없습니다: {}", strip_verbatim_prefix(&candidate).display()))?;
     if !canon.starts_with(&ws_root) {
         return Err("작업 폴더 밖의 경로는 조작할 수 없습니다.".to_string());
     }
     Ok(canon)
+}
+
+fn is_reserved_windows_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// 새로 생성될 파일/폴더의 대상 경로가 작업 폴더 내부인지 검증한다.
@@ -45,6 +98,20 @@ pub fn resolve_new_inside(workspace: &str, rel_or_abs: &str) -> Result<PathBuf, 
     }
     if trimmed.contains("..") {
         return Err("상위 폴더(..) 경로는 허용되지 않습니다.".to_string());
+    }
+    for seg in trimmed.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        if seg.contains(':') && !(seg.len() == 2 && seg.as_bytes()[0].is_ascii_alphabetic() && seg.as_bytes()[1] == b':') {
+            return Err(format!("잘못된 경로 구분자가 포함되어 있습니다: {seg}"));
+        }
+        if seg.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
+            return Err(format!("파일 이름에 사용할 수 없는 문자가 있습니다: {seg}"));
+        }
+        if seg != "." && (seg.ends_with('.') || seg.ends_with(' ')) {
+            return Err(format!("파일/폴더 이름은 '.' 또는 공백으로 끝날 수 없습니다: {seg}"));
+        }
+        if !(seg.len() == 2 && seg.as_bytes()[1] == b':') && is_reserved_windows_name(seg) {
+            return Err(format!("Windows 예약 장치 이름은 파일/폴더로 사용할 수 없습니다: {seg}"));
+        }
     }
     let ws_root = std::fs::canonicalize(workspace)
         .map_err(|e| format!("작업 폴더를 확인할 수 없습니다: {e}"))?;
@@ -74,7 +141,10 @@ pub fn resolve_new_inside(workspace: &str, rel_or_abs: &str) -> Result<PathBuf, 
 pub fn create_workspace_file(workspace: &str, rel_path: &str, initial_content: &str) -> Result<Value, String> {
     let target = resolve_new_inside(workspace, rel_path)?;
     if target.exists() {
-        return Err(format!("이미 같은 이름의 파일 또는 폴더가 있습니다: {}", target.display()));
+        return Err(format!(
+            "이미 같은 이름의 파일 또는 폴더가 있습니다: {}",
+            strip_verbatim_prefix(&target).display()
+        ));
     }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
@@ -83,14 +153,16 @@ pub fn create_workspace_file(workspace: &str, rel_path: &str, initial_content: &
     std::fs::write(&target, initial_content.as_bytes())
         .map_err(|e| format!("파일을 생성하지 못했습니다: {e}"))?;
     let ws_root = std::fs::canonicalize(workspace).unwrap_or_else(|_| PathBuf::from(workspace));
-    let rel = target
-        .strip_prefix(&ws_root)
-        .unwrap_or(&target)
+    let clean_target = strip_verbatim_prefix(&target);
+    let clean_ws = strip_verbatim_prefix(&ws_root);
+    let rel = clean_target
+        .strip_prefix(&clean_ws)
+        .unwrap_or(&clean_target)
         .to_string_lossy()
         .replace('\\', "/");
     Ok(json!({
         "ok": true,
-        "path": target.to_string_lossy(),
+        "path": clean_target.to_string_lossy(),
         "relPath": rel,
     }))
 }
@@ -99,19 +171,21 @@ pub fn create_workspace_file(workspace: &str, rel_path: &str, initial_content: &
 pub fn create_workspace_dir(workspace: &str, rel_path: &str) -> Result<Value, String> {
     let target = resolve_new_inside(workspace, rel_path)?;
     if target.exists() {
-        return Err(format!("이미 존재하는 경로입니다: {}", target.display()));
+        return Err(format!("이미 존재하는 경로입니다: {}", strip_verbatim_prefix(&target).display()));
     }
     std::fs::create_dir_all(&target)
         .map_err(|e| format!("폴더를 생성하지 못했습니다: {e}"))?;
     let ws_root = std::fs::canonicalize(workspace).unwrap_or_else(|_| PathBuf::from(workspace));
-    let rel = target
-        .strip_prefix(&ws_root)
-        .unwrap_or(&target)
+    let clean_target = strip_verbatim_prefix(&target);
+    let clean_ws = strip_verbatim_prefix(&ws_root);
+    let rel = clean_target
+        .strip_prefix(&clean_ws)
+        .unwrap_or(&clean_target)
         .to_string_lossy()
         .replace('\\', "/");
     Ok(json!({
         "ok": true,
-        "path": target.to_string_lossy(),
+        "path": clean_target.to_string_lossy(),
         "relPath": rel,
     }))
 }
@@ -141,21 +215,24 @@ pub fn rename_workspace_entry(workspace: &str, old_path: &str, new_name_or_rel: 
         cand
     };
     if dst.exists() {
-        return Err(format!("이미 같은 이름이 존재합니다: {}", dst.display()));
+        return Err(format!("이미 같은 이름이 존재합니다: {}", strip_verbatim_prefix(&dst).display()));
     }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::rename(&src, &dst).map_err(|e| format!("이름을 변경하지 못했습니다: {e}"))?;
-    let rel = dst
-        .strip_prefix(&ws_root)
-        .unwrap_or(&dst)
+    let clean_src = strip_verbatim_prefix(&src);
+    let clean_dst = strip_verbatim_prefix(&dst);
+    let clean_ws = strip_verbatim_prefix(&ws_root);
+    let rel = clean_dst
+        .strip_prefix(&clean_ws)
+        .unwrap_or(&clean_dst)
         .to_string_lossy()
         .replace('\\', "/");
     Ok(json!({
         "ok": true,
-        "oldPath": src.to_string_lossy(),
-        "path": dst.to_string_lossy(),
+        "oldPath": clean_src.to_string_lossy(),
+        "path": clean_dst.to_string_lossy(),
         "relPath": rel,
     }))
 }
@@ -723,6 +800,19 @@ mod tests {
         let (br_sub, map_sub) = git_workspace_status(tracked_sub.to_str().unwrap());
         assert_eq!(br_sub.as_deref(), Some("main"));
         assert_eq!(map_sub.get("lib.rs").map(String::as_str), Some("M"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r22_workspace_create_error_strips_verbatim_prefix() {
+        let base = std::env::temp_dir().join(format!("connect-ws-verbatim-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = base.to_str().unwrap();
+        std::fs::write(base.join("dup.txt"), "hello").unwrap();
+
+        let err = create_workspace_file(ws, "dup.txt", "new").unwrap_err();
+        assert!(!err.contains(r"\\?\"), "error message must strip Windows verbatim prefix: {err}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

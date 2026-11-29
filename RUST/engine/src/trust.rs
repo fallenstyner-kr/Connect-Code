@@ -122,6 +122,72 @@ pub fn tool_scope(name: &str, path: Option<&str>) -> String {
     }
 }
 
+/// 셸 연쇄·리다이렉션이 없는 단일 bash 명령에서 접두사(예: `git status`, `cargo test`, `ls`)를 추출한다 (`BUG-012`).
+/// 연쇄(`&&`, `||`, `;`, `|`, `$(`, 백틱, `>`, `<`, 개행)가 있으면 넓은 `tool:bash` 기억을 막기 위해 `None` 반환.
+pub fn bash_command_prefix(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const UNSAFE: [&str; 9] = ["&&", "||", ";", "|", "$(", "`", "\n", "\r", ">"];
+    if UNSAFE.iter().any(|tok| trimmed.contains(tok)) || trimmed.contains('<') {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace().peekable();
+    // 앞쪽 KEY=VAL 환경변수 대입 건너뛰기
+    while let Some(&tok) = parts.peek() {
+        if let Some((k, _)) = tok.split_once('=') {
+            if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                parts.next();
+                continue;
+            }
+        }
+        break;
+    }
+    let first_raw = parts.next()?;
+    let base = first_raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first_raw)
+        .trim_matches(|c| c == '"' || c == '\'')
+        .strip_suffix(".exe")
+        .unwrap_or(
+            first_raw
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(first_raw)
+                .trim_matches(|c| c == '"' || c == '\''),
+        )
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return None;
+    }
+    const SUBCMD_TOOLS: [&str; 15] = [
+        "git", "cargo", "npm", "npx", "yarn", "pnpm", "pip", "pip3", "python", "python3", "py",
+        "dotnet", "kubectl", "docker", "gh",
+    ];
+    if SUBCMD_TOOLS.contains(&base.as_str()) {
+        if let Some(sub) = parts.next() {
+            if !sub.starts_with('-') && !sub.is_empty() {
+                return Some(format!("{base} {}", sub.to_ascii_lowercase()));
+            }
+        }
+    }
+    Some(base)
+}
+
+/// 도구와 입력 인자(`path` 또는 `bash` 명령 접두사)에서 정밀한 trust scope 를 생성한다 (`BUG-012`).
+pub fn tool_scope_for_input(name: &str, input: &Value) -> String {
+    if name == "bash" {
+        let cmd = input["command"].as_str().unwrap_or("");
+        if let Some(prefix) = bash_command_prefix(cmd) {
+            return format!("tool:bash:cmd:{prefix}");
+        }
+        return format!("tool:bash:exact:{}", cmd.trim());
+    }
+    tool_scope(name, input["path"].as_str())
+}
+
 fn normalize_path(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_string()
 }
@@ -131,15 +197,22 @@ fn scope_matches(rule: &str, scope: &str) -> bool {
     if rule == scope {
         return true;
     }
+    if rule.starts_with("tool:bash:exact:") || scope.starts_with("tool:bash:exact:") {
+        if rule == "tool:bash" {
+            return true;
+        }
+        return rule == scope;
+    }
     let (r_tool, r_path) = split_scope(rule);
     let (s_tool, s_path) = split_scope(scope);
     if r_tool != s_tool {
         return false;
     }
     match (r_path, s_path) {
-        // 경로 없는 규칙 = "이 작업공간에서 이 도구".
+        // 경로/명령 없는 레거시 규칙 = "이 작업공간에서 이 도구".
         (None, _) => true,
         (Some(_), None) => false,
+        (Some(r), Some(s)) if r.starts_with("cmd:") || s.starts_with("cmd:") => r == s,
         (Some(r), Some(s)) => s == r || s.starts_with(&format!("{r}/")),
     }
 }
@@ -212,5 +285,19 @@ mod tests {
         let s2 = TrustStore::load(&dir);
         assert!(s2.is_trusted("tool:bash"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bash_command_prefix_and_scoped_trust() {
+        assert_eq!(bash_command_prefix("git status -s"), Some("git status".into()));
+        assert_eq!(bash_command_prefix("cargo test --lib"), Some("cargo test".into()));
+        assert_eq!(bash_command_prefix("git status && rm -rf /tmp/x"), None);
+        let mut s = TrustStore::new("/tmp/ws");
+        let scope = tool_scope_for_input("bash", &json!({ "command": "git status" }));
+        assert_eq!(scope, "tool:bash:cmd:git status");
+        s.trust(&scope);
+        assert!(s.is_trusted(&tool_scope_for_input("bash", &json!({ "command": "git status -s" }))));
+        assert!(!s.is_trusted(&tool_scope_for_input("bash", &json!({ "command": "git push origin main" }))));
+        assert!(!s.is_trusted(&tool_scope_for_input("bash", &json!({ "command": "git status && echo hi" }))));
     }
 }

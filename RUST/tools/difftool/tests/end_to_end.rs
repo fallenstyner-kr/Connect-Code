@@ -20,21 +20,47 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// 이 시험은 다른 크레이트의 실행 파일이 필요하다. 새로 받은 저장소에서도 `cargo test` 한 번으로
+/// 돌도록, 같은 target 폴더 · 같은 프로파일로 엔진을 (다시) 빌드한다 — 낡은 실행 파일도 막는다.
+fn build_engine(root: &Path) -> PathBuf {
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_connect-difftool"))
+        .parent()
+        .expect("difftool 실행 파일 폴더")
+        .to_path_buf();
+    let target_dir = bin_dir.parent().expect("target 폴더");
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo
+        .current_dir(root)
+        .args(["build", "-p", "connect-engine", "--bin", "connect-engine", "--target-dir"])
+        .arg(target_dir);
+    if bin_dir.file_name().is_some_and(|n| n == "release") {
+        cargo.arg("--release");
+    }
+    let status = cargo.status().expect("cargo build 실행");
+    assert!(status.success(), "엔진 빌드 실패: {status}");
+    let engine = bin_dir.join(format!("connect-engine{}", std::env::consts::EXE_SUFFIX));
+    assert!(engine.is_file(), "빌드한 엔진이 없다: {}", engine.display());
+    engine
+}
+
 #[test]
 fn running_the_tool_on_a_stub_scenario_produces_a_full_report_row() {
     let root = workspace_root();
     let scenario = root.join("tools").join("difftool").join("scenarios").join("run-stub.json");
     assert!(scenario.is_file(), "시나리오가 있어야 한다: {}", scenario.display());
-    let engine = root.join("target").join("debug").join("connect-engine.exe");
-    assert!(engine.is_file(), "우측 실행 대상이 없다 (먼저 빌드): {}", engine.display());
+    let engine = build_engine(&root);
 
     let out_dir = std::env::temp_dir().join("connect-difftool-e2e");
     let _ = std::fs::remove_dir_all(&out_dir);
     std::fs::create_dir_all(&out_dir).unwrap();
+    let data_dir = out_dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
     let report = out_dir.join("row.md");
 
     let orig = Path::new("D:/0.Mac_backup/Connect-Code_GUI/out/cli.js");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_connect-difftool"));
+    cmd.env("CONNECT_CODE_DATA_DIR", &data_dir);
+    cmd.env_remove("CONNECT_CODE_LOG_DIR");
     cmd.arg(&scenario).arg("--engine").arg(&engine).arg("--report").arg(&report);
     if orig.is_file() {
         cmd.arg("--orig").arg(orig);

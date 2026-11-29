@@ -8,9 +8,36 @@ use serde_json::{json, Value};
 /// 창 크기 기본값 — 학습·서버 값이 없을 때의 기준 (원본 기본 창과 같은 규모).
 pub const DEFAULT_WINDOW_TOKENS: u32 = 128_000;
 
-/// 토큰 추정 — 4자/토큰(간단한 근사).
+/// 토큰 추정 — 문자/숫자/구두점/비ASCII 가중치 근사.
+/// - 영문/공백: 4자/토큰
+/// - 숫자/구두점(CSV·JSON): 2자/토큰 (숫자열과 구분자는 LLM BPE에서 1~2자당 1토큰)
+/// - 비ASCII(한글·CJK 등): 1자/토큰 근사
 pub fn estimate_tokens(text: &str) -> u64 {
-    text.len() as u64 / 4
+    if text.is_empty() {
+        return 0;
+    }
+    let mut ascii_plain = 0u64;
+    let mut dense_ascii = 0u64;
+    let mut non_ascii = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii_alphabetic() || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            ascii_plain += 1;
+        } else if ch.is_ascii_digit() || ch.is_ascii_punctuation() {
+            dense_ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    let est = (ascii_plain / 4) + ((dense_ascii + 1) / 2) + non_ascii;
+    est.max(if text.trim().is_empty() { 0 } else { 1 })
+}
+
+/// 도구 정의 스키마 토큰 추정.
+pub fn estimate_tools_tokens(tools: &[Value]) -> u64 {
+    tools
+        .iter()
+        .map(|t| estimate_tokens(&t.to_string()) + 4)
+        .sum()
 }
 
 /// 보정된 토큰 추정 — UTF-8 문자 수 기반 + 모델별 보정.
@@ -100,6 +127,30 @@ impl TokenCalibration {
     /// 정확한 토큰 추정(UTF-8 문자 수 기반 + 모델별 보정).
     pub fn estimate_corrected(&self, text: &str) -> u64 {
         (estimate_tokens_corrected(text) as f64 * self.ratio) as u64
+    }
+
+    /// 실측 입력 토큰을 반영해 모델별 토큰 비율을 갱신한다(EMA).
+    pub fn observe(&mut self, estimated_tokens: u64, actual_input_tokens: u64, key_digest: &str) {
+        if !key_digest.is_empty() && !self.key_digest.is_empty() && self.key_digest != key_digest {
+            self.ratio = 1.0;
+            self.samples = 0;
+        }
+        if !key_digest.is_empty() {
+            self.key_digest = key_digest.to_string();
+        }
+        if estimated_tokens < 64 || actual_input_tokens < 64 {
+            return;
+        }
+        let sample_ratio = (actual_input_tokens as f64 / estimated_tokens as f64).clamp(0.5, 6.0);
+        let alpha = if self.samples == 0 {
+            1.0
+        } else if self.samples < 4 {
+            0.5
+        } else {
+            0.25
+        };
+        self.ratio = (self.ratio * (1.0 - alpha) + sample_ratio * alpha).clamp(0.5, 6.0);
+        self.samples = self.samples.saturating_add(1);
     }
 
     /// 저장.
@@ -271,14 +322,11 @@ impl ContextCompactor {
         result
     }
 
-    /// 대화 전체 토큰 추정.
+    /// 대화 전체 토큰 추정(메시지 + 인자 JSON).
     pub fn total_tokens(&self, messages: &[Value]) -> u64 {
         messages
             .iter()
-            .map(|m| {
-                let s = m.to_string();
-                estimate_tokens(&s)
-            })
+            .map(|m| estimate_tokens(&m.to_string()) + 4)
             .sum()
     }
 
@@ -458,9 +506,177 @@ pub struct PreflightGate {
     pub note: String,
 }
 
+/// 문자열을 `max_chars` 이하로 가운데를 줄여 앞·뒤 핵심을 보존한다.
+fn middle_shrink(text: &str, max_chars: usize, label: &str) -> Option<String> {
+    let total = text.chars().count();
+    if total <= max_chars || max_chars < 64 {
+        return None;
+    }
+    let head_len = (max_chars * 2) / 3;
+    let tail_len = max_chars.saturating_sub(head_len).saturating_sub(48);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = if tail_len > 0 {
+        text.chars()
+            .rev()
+            .take(tail_len)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    } else {
+        String::new()
+    };
+    let omitted = total.saturating_sub(head_len + tail_len);
+    Some(format!("{head}\n…[{label}: {total}자 중 {omitted}자 생략]…\n{tail}"))
+}
+
+/// 이번 지시가 컨텍스트 창에 맞지 않아 줄어 보내지면 (원래 글자 수, 보낸 글자 수).
+pub fn prompt_cut(messages: &[Value], prompt: &str) -> Option<(usize, usize)> {
+    let total = prompt.chars().count();
+    if total < 1_024 {
+        return None;
+    }
+    let users = || {
+        messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+    };
+    if users().any(|c| c.contains(prompt)) {
+        return None;
+    }
+    let head: String = prompt.chars().take(64).collect();
+    users()
+        .filter(|c| c.starts_with(&head) && c.contains("[컨텍스트 압축:"))
+        .map(|c| (total, c.chars().count()))
+        .last()
+}
+
+/// 3단계 강제 축소 — 최신 도구 결과, 과대 `tool_calls[].function.arguments`,
+/// 그리고 거대한 단일 user/assistant 메시지까지 목표 토큰 이하로 줄인다.
+fn shrink_oversized_entries(
+    messages: &mut Vec<Value>,
+    sys_count: usize,
+    compactor: &ContextCompactor,
+    target_msg_tokens: u64,
+    cal_ratio: f64,
+) -> bool {
+    let scaled_tokens = |msgs: &[Value]| -> u64 {
+        ((compactor.total_tokens(msgs) as f64) * cal_ratio.clamp(0.5, 6.0)).ceil() as u64
+    };
+    if scaled_tokens(messages) <= target_msg_tokens || messages.len() <= sys_count {
+        return false;
+    }
+    let mut changed = false;
+    let char_budget = (((target_msg_tokens as f64) / cal_ratio.clamp(0.5, 6.0)) * 1.8) as usize;
+    let tool_cap = compactor.config.max_tool_result_chars.min(char_budget.max(512)).max(256);
+
+    for m in messages.iter_mut().skip(sys_count) {
+        if m["role"] == "tool" {
+            if let Some(s) = m["content"].as_str() {
+                if s.chars().count() > tool_cap {
+                    if let Some(shrunk) = middle_shrink(s, tool_cap, "도구 출력 압축") {
+                        m["content"] = Value::String(shrunk);
+                        changed = true;
+                    }
+                }
+            }
+        } else if m["role"] == "assistant" {
+            if let Some(tcs) = m.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+                for tc in tcs.iter_mut() {
+                    if let Some(args_s) = tc["function"]["arguments"].as_str() {
+                        if args_s.chars().count() > 1_200 {
+                            let preview: String = args_s.chars().take(400).collect();
+                            let compact_json = serde_json::json!({
+                                "_compacted": true,
+                                "originalChars": args_s.chars().count(),
+                                "preview": preview,
+                            })
+                            .to_string();
+                            tc["function"]["arguments"] = Value::String(compact_json);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if scaled_tokens(messages) > target_msg_tokens {
+        let len = messages.len();
+        let per_msg_cap = (char_budget / 2).max(1_024);
+        for pass in 0..2 {
+            let cap = if pass == 0 {
+                per_msg_cap
+            } else {
+                (char_budget / 2).max(512).min(per_msg_cap / 2)
+            };
+            for idx in sys_count..len {
+                if pass == 0 && idx + 1 == len {
+                    continue;
+                }
+                {
+                    let m = &mut messages[idx];
+                    let role = m["role"].as_str().unwrap_or("");
+                    if matches!(role, "user" | "assistant" | "tool") {
+                        if let Some(s) = m["content"].as_str() {
+                            if s.chars().count() > cap {
+                                if let Some(shrunk) = middle_shrink(s, cap, "컨텍스트 압축") {
+                                    m["content"] = Value::String(shrunk);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if scaled_tokens(messages) <= target_msg_tokens {
+                    break;
+                }
+            }
+            if scaled_tokens(messages) <= target_msg_tokens {
+                break;
+            }
+        }
+    }
+    changed
+}
+
+/// `preflight_gate_with_options` 확장 옵션.
+#[derive(Debug, Clone)]
+pub struct PreflightOptions {
+    /// 도구 정의 JSON 스키마가 차지하는 추정 토큰.
+    pub tools_tokens: u64,
+    /// 실측 기반 토큰 보정 배율 (기본 1.0).
+    pub calibration_ratio: f64,
+    /// 설정 `contextWindow.maxTokens` 가 명시되었는지 여부.
+    pub window_configured: bool,
+    /// 서버 프로브(`/props`·`/models`)로 컨텍스트 창을 탐지했는지 여부.
+    pub window_from_server: bool,
+    /// 설정 `compaction.enabled`.
+    pub compaction_enabled: bool,
+    /// 설정 `compaction.triggerRatio` (예: 0.78).
+    pub trigger_ratio: f64,
+    /// 설정 `compaction.targetRatio` (예: 0.55).
+    pub target_ratio: f64,
+}
+
+impl Default for PreflightOptions {
+    fn default() -> Self {
+        PreflightOptions {
+            tools_tokens: 0,
+            calibration_ratio: 1.0,
+            window_configured: false,
+            window_from_server: false,
+            compaction_enabled: true,
+            trigger_ratio: 0.78,
+            target_ratio: 0.55,
+        }
+    }
+}
+
 /// 송신 전 컨텍스트 게이트 — 원본 `ContextPreflight.ts` 의 단일 진입점 (Phase 4-1).
 ///
-/// 창 학습(p11) → 아는 창 조회(p17) → 송신 전 예산 판정(p9) → 안전 압축(p18 + 품질 게이트)
+/// 창 학습(p11) → 아는 창 조회(p17) → 송신 전 예산 판정(p9) → 안전 압축(p18 + 품질 게이트 + 강제 축소)
 /// 를 한 곳에서 돌린다. `history` 를 압축하면 제자리에서 교체한다.
 #[allow(clippy::too_many_arguments)]
 pub fn preflight_gate(
@@ -472,23 +688,75 @@ pub fn preflight_gate(
     default_window: u32,
     configured_max_tokens: u32,
 ) -> PreflightGate {
+    preflight_gate_with_options(
+        compactor,
+        history,
+        registry,
+        key,
+        now_ms,
+        default_window,
+        configured_max_tokens,
+        &PreflightOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_gate_with_options(
+    compactor: &ContextCompactor,
+    history: &mut Vec<Value>,
+    registry: &mut crate::p11_runtime::ContextWindowRegistry,
+    key: &crate::p11_runtime::WindowKey,
+    now_ms: u64,
+    default_window: u32,
+    configured_max_tokens: u32,
+    opts: &PreflightOptions,
+) -> PreflightGate {
     use crate::p18_compact::{can_compact_safely, find_safe_retain_boundary, CompactMessage};
     use crate::p9_runtime::{pre_send_verdict, PreSendInput, PreSendVerdict};
     use crate::p17_recovery::lookup_known_window_bounds;
 
+    let cal_ratio = opts.calibration_ratio.clamp(0.5, 6.0);
+    let calc_total = |msgs: &[Value]| -> u64 {
+        let msg_tok = ((compactor.total_tokens(msgs) as f64) * cal_ratio).ceil() as u64;
+        msg_tok.saturating_add(opts.tools_tokens)
+    };
+
     let bounds = lookup_known_window_bounds(registry, key, now_ms, None, false);
-    let resolved = crate::p9_runtime::resolve_window(default_window, bounds.learned_max_tokens, None);
-    let total = compactor.total_tokens(history);
+    let mut resolved = crate::p9_runtime::resolve_window(default_window, bounds.learned_max_tokens, None);
+    if resolved.source == "default" && opts.window_configured {
+        resolved.source = if opts.window_from_server {
+            "server"
+        } else {
+            "config"
+        };
+    }
+    let window_known = resolved.source != "default";
+    let total = calc_total(history);
     // 원본 `ContextBudgetPlanner`: safetyReserve = max(256, 0.10W).
     let safety_reserve = 256u32.max((resolved.tokens as f64 * 0.10) as u32);
     let mut compacted = false;
-    let mut note = String::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    // 선행 `system` 메시지는 압축으로 잘려나가면 안 된다(항상 index 0 보존).
+    let sys_count = history.iter().take_while(|m| m["role"] == "system").count();
+    let window_room = resolved.tokens.saturating_sub(safety_reserve) as u64;
+    let ratio_trigger = ((resolved.tokens as f64) * opts.trigger_ratio.clamp(0.3, 0.95)) as u64;
+    let trigger_tokens = if compactor.config.budget_tokens > 0 {
+        compactor.config.budget_tokens.min(window_room.max(1)).min(ratio_trigger.max(1))
+    } else {
+        window_room
+            .saturating_sub(crate::p9_runtime::MIN_ANSWER_TOKENS as u64)
+            .min(ratio_trigger.max(1))
+            .max(1)
+    };
+    let target_total = ((resolved.tokens as f64) * opts.target_ratio.clamp(0.25, 0.85)) as u64;
+    let target_msg_tokens = target_total.saturating_sub(opts.tools_tokens).max(512);
 
     let verdict = pre_send_verdict(&PreSendInput {
         window_tokens: resolved.tokens,
-        window_known: resolved.source != "default",
-        prompt_lower: total as u32,
-        prompt_upper: total as u32,
+        window_known,
+        prompt_lower: total.min(u32::MAX as u64) as u32,
+        prompt_upper: total.min(u32::MAX as u64) as u32,
         safety_reserve,
         configured_max_tokens,
         min_answer_tokens: crate::p9_runtime::MIN_ANSWER_TOKENS,
@@ -496,43 +764,107 @@ pub fn preflight_gate(
         compaction_attempted: false,
     });
 
-    // 압축이 필요하면: tool-pair-safe 경계(p18) 안에서만 잘라내고, 품질 게이트를 통과해야 받아들인다.
-    let verdict = if matches!(verdict, PreSendVerdict::Compact { .. }) {
-        let msgs: Vec<CompactMessage> = history.iter().map(to_compact_message).collect();
-        let retain = find_safe_retain_boundary(&msgs, 8);
-        if can_compact_safely(&msgs, retain) {
-            let kept: Vec<Value> = history.split_off(history.len().saturating_sub(retain));
-            let dropped: Vec<Value> = std::mem::take(history);
-            let summary = extractive_summary(&dropped);
-            let gate = crate::compact_quality::SummaryQualityGate::default();
-            let original_text: String = dropped
-                .iter()
-                .map(|m| m["content"].as_str().unwrap_or(""))
-                .collect::<Vec<_>>()
-                .join("\n");
-            match gate.check(&original_text, &summary) {
-                crate::compact_quality::QualityVerdict::Pass => {
-                    *history = kept;
-                    history.insert(0, summary_message(&summary));
-                    compacted = true;
-                    note = format!("{}건 압축 (보류 {}건)", dropped.len(), retain);
-                }
-                crate::compact_quality::QualityVerdict::Reject(why) => {
-                    *history = dropped;
-                    history.extend(kept);
-                    note = format!("압축 보류 — {why}");
+    // 창이 default 여도 설정 예산(`compactAtTokens`/triggerRatio)을 넘으면 선제 압축을 실행한다.
+    let should_compact = opts.compaction_enabled
+        && (matches!(verdict, PreSendVerdict::Compact { .. }) || total >= trigger_tokens);
+    let verdict = if should_compact && history.len() > sys_count {
+        // 1단계: 최신 도구 결과를 제외한 오래된 과대 도구 결과 문자열을 먼저 절단한다(짝 유지).
+        let stage1_compactor = ContextCompactor::new(CompactConfig {
+            budget_tokens: compactor
+                .total_tokens(history)
+                .saturating_sub(1)
+                .min(trigger_tokens.saturating_sub(opts.tools_tokens)),
+            max_tool_result_chars: compactor.config.max_tool_result_chars,
+        });
+        let truncated_body = stage1_compactor.compact(&history[sys_count..]);
+        let mut stage1_cand = history[..sys_count].to_vec();
+        stage1_cand.extend(truncated_body);
+        let after_stage1_tokens = calc_total(&stage1_cand);
+        if after_stage1_tokens < total {
+            *history = stage1_cand;
+            compacted = true;
+            notes.push(format!("도구 출력 절단 ({total}→{after_stage1_tokens} tok)"));
+        }
+
+        // 2단계: 여전히 예산을 넘거나 `Compact` 판정이면 오래된 대화 구간을 추출 요약으로 압축한다.
+        let total_after_s1 = calc_total(history);
+        let verdict_after_s1 = pre_send_verdict(&PreSendInput {
+            window_tokens: resolved.tokens,
+            window_known,
+            prompt_lower: total_after_s1.min(u32::MAX as u64) as u32,
+            prompt_upper: total_after_s1.min(u32::MAX as u64) as u32,
+            safety_reserve,
+            configured_max_tokens,
+            min_answer_tokens: crate::p9_runtime::MIN_ANSWER_TOKENS,
+            optional_injects_remaining: false,
+            compaction_attempted: false,
+        });
+        if matches!(verdict_after_s1, PreSendVerdict::Compact { .. }) || total_after_s1 >= trigger_tokens {
+            let body = &history[sys_count..];
+            if body.len() > 2 {
+                let min_retain = if body.len() > 8 {
+                    8
+                } else if body.len() > 4 {
+                    4
+                } else {
+                    2
+                };
+                let msgs: Vec<CompactMessage> = body.iter().map(to_compact_message).collect();
+                let retain = find_safe_retain_boundary(&msgs, min_retain);
+                if retain < body.len() && can_compact_safely(&msgs, retain) {
+                    let split_at = body.len().saturating_sub(retain);
+                    let dropped: Vec<Value> = body[..split_at].to_vec();
+                    let kept: Vec<Value> = body[split_at..].to_vec();
+                    let summary = extractive_summary(&dropped);
+                    let gate = crate::compact_quality::SummaryQualityGate::default();
+                    let original_text: String = dropped
+                        .iter()
+                        .map(|m| m["content"].as_str().unwrap_or(""))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    match gate.check(&original_text, &summary) {
+                        crate::compact_quality::QualityVerdict::Pass => {
+                            let candidate = assemble_compacted_history(&history[..sys_count], &kept, &summary);
+                            let after_s2_tokens = calc_total(&candidate);
+                            if after_s2_tokens < total_after_s1 {
+                                *history = candidate;
+                                compacted = true;
+                                notes.push(format!(
+                                    "{}건 요약 압축 (보류 {}건 · {total_after_s1}→{after_s2_tokens} tok)",
+                                    dropped.len(),
+                                    retain
+                                ));
+                            } else {
+                                notes.push("압축 보류 — 요약 후 토큰 감소 없음".to_string());
+                            }
+                        }
+                        crate::compact_quality::QualityVerdict::Reject(why) => {
+                            notes.push(format!("압축 보류 — {why}"));
+                        }
+                    }
+                } else {
+                    notes.push("압축 보류 — tool pair 경계가 안전하지 않음".to_string());
                 }
             }
-        } else {
-            note = "압축 보류 — tool pair 경계가 안전하지 않음".to_string();
         }
+
+        // 3단계: 1·2단계 후에도 여전히 예산을 넘기면 최신 도구 결과·tool_calls 인자·과대 메시지를 축소한다.
+        let total_after_s2 = calc_total(history);
+        if total_after_s2 >= trigger_tokens
+            && shrink_oversized_entries(history, sys_count, compactor, target_msg_tokens, cal_ratio)
+        {
+            let after_s3 = calc_total(history);
+            compacted = true;
+            notes.push(format!("과대 항목 압축 ({total_after_s2}→{after_s3} tok)"));
+        }
+
         // 압축 후 재판정 (2차 압축 시도는 하지 않는다).
-        let total2 = compactor.total_tokens(history);
+        let total2 = calc_total(history);
         pre_send_verdict(&PreSendInput {
             window_tokens: resolved.tokens,
-            window_known: resolved.source != "default",
-            prompt_lower: total2 as u32,
-            prompt_upper: total2 as u32,
+            window_known,
+            prompt_lower: total2.min(u32::MAX as u64) as u32,
+            prompt_upper: total2.min(u32::MAX as u64) as u32,
             safety_reserve,
             configured_max_tokens,
             min_answer_tokens: crate::p9_runtime::MIN_ANSWER_TOKENS,
@@ -543,6 +875,7 @@ pub fn preflight_gate(
         verdict
     };
 
+    let note = notes.join(" / ");
     let (name, max_output) = match &verdict {
         PreSendVerdict::Send { max_tokens, .. } => ("send", *max_tokens),
         PreSendVerdict::TrimInjects => ("trim-injects", None),
@@ -553,11 +886,115 @@ pub fn preflight_gate(
         verdict: name,
         window: resolved.tokens,
         window_source: resolved.source,
-        total_tokens: compactor.total_tokens(history),
+        total_tokens: calc_total(history),
         max_output,
         compacted,
         note,
     }
+}
+
+/// 수동 `/compact` 실행용 즉시 컨텍스트 압축 — 예산 초과 여부와 무관하게
+/// 오래된 도구 결과 절단 및 오래된 대화 턴 요약 압축을 1회 수행한다.
+/// 반환: `(압축 여부, 압축 전 토큰, 압축 후 토큰, 안내 문구)`.
+pub fn manual_compact(compactor: &ContextCompactor, history: &mut Vec<Value>) -> (bool, u64, u64, String) {
+    manual_compact_with_budget(compactor, history, 0, 1.0)
+}
+
+pub fn manual_compact_with_budget(
+    compactor: &ContextCompactor,
+    history: &mut Vec<Value>,
+    tools_tokens: u64,
+    calibration_ratio: f64,
+) -> (bool, u64, u64, String) {
+    use crate::p18_compact::{can_compact_safely, find_safe_retain_boundary, CompactMessage};
+
+    let cal_ratio = calibration_ratio.clamp(0.5, 6.0);
+    let calc_total = |msgs: &[Value]| -> u64 {
+        ((compactor.total_tokens(msgs) as f64) * cal_ratio).ceil() as u64 + tools_tokens
+    };
+    let before_tokens = calc_total(history);
+    let sys_count = history.iter().take_while(|m| m["role"] == "system").count();
+    if history.len() <= sys_count {
+        return (false, before_tokens, before_tokens, "압축할 대화 이력이 없습니다.".to_string());
+    }
+
+    let mut compacted = false;
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1단계: 최신 도구 결과를 제외한 오래된 큰 도구 결과를 즉시 절단한다.
+    let stage1_compactor = ContextCompactor::new(CompactConfig {
+        budget_tokens: 0,
+        max_tool_result_chars: compactor.config.max_tool_result_chars,
+    });
+    let truncated_body = stage1_compactor.compact(&history[sys_count..]);
+    let mut stage1_cand = history[..sys_count].to_vec();
+    stage1_cand.extend(truncated_body);
+    let after_s1 = calc_total(&stage1_cand);
+    if after_s1 < before_tokens {
+        *history = stage1_cand;
+        compacted = true;
+        notes.push(format!("도구 출력 절단 ({before_tokens}→{after_s1} tok)"));
+    }
+
+    // 2단계: 선행 system 과 최근 안전 경계만 남기고 오래된 대화 턴을 추출 요약으로 압축한다.
+    let current_tokens = calc_total(history);
+    let body = &history[sys_count..];
+    if body.len() > 2 {
+        let min_retain = if body.len() > 6 { 4 } else { 2 };
+        let msgs: Vec<CompactMessage> = body.iter().map(to_compact_message).collect();
+        let retain = find_safe_retain_boundary(&msgs, min_retain);
+        if retain < body.len() && can_compact_safely(&msgs, retain) {
+            let split_at = body.len().saturating_sub(retain);
+            let dropped: Vec<Value> = body[..split_at].to_vec();
+            let kept: Vec<Value> = body[split_at..].to_vec();
+            let summary = extractive_summary(&dropped);
+            let gate = crate::compact_quality::SummaryQualityGate::default();
+            let original_text: String = dropped
+                .iter()
+                .map(|m| m["content"].as_str().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let crate::compact_quality::QualityVerdict::Pass = gate.check(&original_text, &summary) {
+                let candidate = assemble_compacted_history(&history[..sys_count], &kept, &summary);
+                let after_s2 = calc_total(&candidate);
+                if after_s2 < current_tokens {
+                    *history = candidate;
+                    compacted = true;
+                    notes.push(format!(
+                        "{}건 요약 압축 (보류 {}건 · {current_tokens}→{after_s2} tok)",
+                        dropped.len(),
+                        retain
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3단계: 여전히 예산 초과이거나 이력이 1~2턴뿐이라 요약 못 했지만 거대한 메시지가 있으면 직접 축소한다.
+    let after_s2 = calc_total(history);
+    let msg_budget = compactor.config.budget_tokens.saturating_sub(tools_tokens).max(512);
+    if after_s2 > compactor.config.budget_tokens
+        && shrink_oversized_entries(history, sys_count, compactor, msg_budget, cal_ratio)
+    {
+        let after_s3 = calc_total(history);
+        compacted = true;
+        notes.push(format!("과대 항목 압축 ({after_s2}→{after_s3} tok)"));
+    }
+
+    let after_tokens = calc_total(history);
+    let note = if notes.is_empty() {
+        if history.len() <= sys_count + 1 && after_tokens <= compactor.config.budget_tokens {
+            return (false, before_tokens, after_tokens, "압축할 이전 대화가 충분하지 않습니다.".to_string());
+        }
+        if after_tokens > compactor.config.budget_tokens {
+            format!("예산 초과 상태 ({after_tokens} tok / 예산 {})", compactor.config.budget_tokens)
+        } else {
+            format!("이미 간결한 상태 ({after_tokens} tok)")
+        }
+    } else {
+        notes.join(" / ")
+    };
+    (compacted, before_tokens, after_tokens, note)
 }
 
 fn to_compact_message(m: &Value) -> crate::p18_compact::CompactMessage {
@@ -576,32 +1013,96 @@ fn to_compact_message(m: &Value) -> crate::p18_compact::CompactMessage {
     }
 }
 
+fn is_synthetic_user_prefix(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with(crate::p9_runtime::ANCHOR_PREFIX)
+        || t.starts_with("[Context:")
+        || t.starts_with("[Memory")
+        || t.starts_with("[Todo Continuation]")
+        || t.starts_with("[Incomplete Response Recovery]")
+        || t.starts_with("[Empty Response Recovery]")
+        || t.starts_with("[Auto Continue]")
+        || t.starts_with("[Completion Verification Failed]")
+}
+
+/// 요약 메시지와 보존(`kept`) 구간을 합칠 때 연속 `user` 역할이 생기지 않도록 보정한다.
+fn assemble_compacted_history(sys_prefix: &[Value], kept: &[Value], summary: &str) -> Vec<Value> {
+    let mut candidate = sys_prefix.to_vec();
+    if kept.first().and_then(|m| m["role"].as_str()) == Some("user") {
+        let mut merged = kept[0].clone();
+        if let Some(arr) = merged["content"].as_array_mut() {
+            arr.insert(0, json!({ "type": "text", "text": format!("{summary}\n\n---") }));
+        } else {
+            let existing = merged["content"].as_str().unwrap_or("");
+            let combined = if existing.is_empty() {
+                summary.to_string()
+            } else {
+                format!("{summary}\n\n---\n{existing}")
+            };
+            merged["content"] = json!(combined);
+        }
+        candidate.push(merged);
+        candidate.extend(kept[1..].iter().cloned());
+    } else {
+        candidate.push(summary_message(summary));
+        candidate.extend(kept.iter().cloned());
+    }
+    candidate
+}
+
 /// 압축된 구간을 한 덩어리 요약으로 줄인다 — 원본 `extractive_compact` 의 추출 방식.
 ///
 /// 요약 예산을 **원본 길이의 12%** 로 잡는다 — `SummaryQualityGate` 의 커버리지 하한(0.1)을
 /// 정식으로 통과하게 하기 위해서다. 게이트 기준을 낮춰서 통과시키는 것은 압축 품질을
 /// 약화시키는 것이므로 쓰지 않는다.
+/// 최초 사용자 목표(`body[0]` 등의 첫 실제 `user` 메시지)와 후속 `user` 지시는
+/// 큰 도구 출력에 밀려 40자로 잘리지 않도록 우선 예산을 배정한다.
 /// shortcut: 4자/토큰 근사(`estimate_tokens`) 기준으로 산정한 비율 — 실제 토큰화로 압축을
 /// 재설계할 때 이 비율을 다시 계산해야 한다.
 fn extractive_summary(messages: &[Value]) -> String {
-    let total: usize = messages
+    let total_chars: usize = messages
+        .iter()
+        .map(|m| m["content"].as_str().unwrap_or("").chars().count())
+        .sum();
+    let total_bytes: usize = messages
         .iter()
         .map(|m| m["content"].as_str().unwrap_or("").len())
         .sum();
-    let budget = ((total as f64 * 0.12) as usize).max(400);
-    let per = (budget / messages.len().max(1)).max(80);
+    let first_real_user_idx = messages.iter().position(|m| {
+        m["role"].as_str() == Some("user")
+            && !is_synthetic_user_prefix(m["content"].as_str().unwrap_or(""))
+    });
+    let budget = ((total_chars as f64 * 0.14) as usize).max(400);
     let mut out = String::new();
-    for m in messages {
+    for (idx, m) in messages.iter().enumerate() {
         let role = m["role"].as_str().unwrap_or("?");
         let text = m["content"].as_str().unwrap_or("");
-        let head: String = text.chars().take(per).collect();
+        let msg_chars = text.chars().count();
+        if msg_chars == 0 {
+            continue;
+        }
+        let prop_share = if total_chars > 0 {
+            ((budget as f64) * (msg_chars as f64 / total_chars as f64)).round() as usize
+        } else {
+            0
+        };
+        let min_share = if Some(idx) == first_real_user_idx {
+            800.min(msg_chars)
+        } else if role == "user" && !is_synthetic_user_prefix(text) {
+            240.min(msg_chars)
+        } else {
+            40.min(msg_chars)
+        };
+        // 메시지 길이 비율대로 요약 예산을 배분하되, 최초/후속 사용자 지시는 우선 보존한다.
+        let share = prop_share.max(min_share).min(msg_chars);
+        let head: String = text.chars().take(share).collect();
         out.push_str(&format!("{role}: {head}\n"));
     }
     format!(
-        "{}이전 대화 {}건 압축 — 각 메시지의 앞부분 추출(원본 {}자의 12%).\n{}",
+        "{}이전 대화 {}건 압축 — 각 메시지의 비례 요약 추출(원본 {}B의 ~14%).\n{}",
         crate::p9_runtime::ANCHOR_PREFIX,
         messages.len(),
-        total,
+        total_bytes,
         out
     )
 }
@@ -1006,5 +1507,157 @@ mod tests {
         // window None — Reject 분기 없음(Compact).
         let r4 = c.preflight(&mid_msgs, None);
         assert_eq!(r4.verdict, PreflightVerdict::Compact);
+    }
+
+    #[test]
+    fn gate_proactively_compacts_on_default_window_when_over_budget_and_preserves_system() {
+        let c = ContextCompactor::new(CompactConfig {
+            budget_tokens: 4_000,
+            max_tool_result_chars: 1_000,
+        });
+        let mut reg = crate::p11_runtime::ContextWindowRegistry::new();
+        let mut h = vec![json!({ "role": "system", "content": "You are Connect Code system prompt." })];
+        h.extend(big_history(12));
+        let before_tokens = c.total_tokens(&h);
+        assert!(before_tokens > 4_000);
+        let g = preflight_gate(&c, &mut h, &mut reg, &key(), 1, DEFAULT_WINDOW_TOKENS, 8192);
+        assert_eq!(g.window_source, "default");
+        assert!(g.compacted, "기본 창에서도 compactAtTokens 예산을 넘으면 선제 압축이 실행돼야 한다");
+        assert!(g.total_tokens < before_tokens, "압축 후 토큰이 감소해야 한다");
+        assert_eq!(h[0]["role"], "system", "history[0] system 메시지는 반드시 보존돼야 한다");
+        assert_eq!(h[0]["content"], "You are Connect Code system prompt.");
+    }
+
+    #[test]
+    fn gate_compacts_skewed_large_tool_outputs_without_quality_rollback() {
+        let c = ContextCompactor::new(CompactConfig {
+            budget_tokens: 4_000,
+            max_tool_result_chars: 1_500,
+        });
+        let mut reg = crate::p11_runtime::ContextWindowRegistry::new();
+        let mut h = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "시작" }),
+            json!({ "role": "assistant", "content": "읽을게요", "tool_calls": [{ "id": "tbig", "name": "read_file", "input": {} }] }),
+            json!({ "role": "tool", "tool_call_id": "tbig", "content": "Z".repeat(60_000) }),
+        ];
+        for i in 0..15 {
+            h.push(json!({ "role": "user", "content": format!("질문 {i}") }));
+            h.push(json!({ "role": "assistant", "content": format!("답변 {i}") }));
+        }
+        let before_tokens = c.total_tokens(&h);
+        let g = preflight_gate(&c, &mut h, &mut reg, &key(), 1, DEFAULT_WINDOW_TOKENS, 8192);
+        assert!(g.compacted, "편중된 대형 도구 출력도 요약 품질 게이트 거부 없이 압축돼야 한다");
+        assert!(g.total_tokens < before_tokens);
+        assert_eq!(h[0]["role"], "system");
+    }
+
+    #[test]
+    fn manual_compact_shrinks_history_and_preserves_system_and_tool_pairs() {
+        let c = ContextCompactor::new(CompactConfig {
+            budget_tokens: 200_000,
+            max_tool_result_chars: 1_000,
+        });
+        let mut h = vec![json!({ "role": "system", "content": "You are Connect Code." })];
+        h.extend(big_history(8));
+        let before = c.total_tokens(&h);
+        let (ok, b_tok, a_tok, note) = manual_compact(&c, &mut h);
+        assert!(ok, "수동 /compact 는 예산과 무관하게 압축을 수행해야 함 (note={note})");
+        assert_eq!(b_tok, before);
+        assert!(a_tok < b_tok);
+        assert_eq!(h[0]["role"], "system");
+        assert_eq!(h[0]["content"], "You are Connect Code.");
+        for (i, m) in h.iter().enumerate().skip(1) {
+            if m["role"] == "tool" {
+                let id = m["tool_call_id"].as_str().unwrap();
+                assert!(
+                    h[..i].iter().any(|x| x["tool_calls"].as_array().map(|a| a.iter().any(|tc| tc["id"] == id)).unwrap_or(false)),
+                    "orphan tool result {id} 발생"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_preserves_initial_goal_and_avoids_consecutive_user_roles() {
+        let c = ContextCompactor::new(CompactConfig {
+            budget_tokens: 3_500,
+            max_tool_result_chars: 1_500,
+        });
+        let mut reg = crate::p11_runtime::ContextWindowRegistry::new();
+        let goal = "MULTI_STEP_GOAL_UNIQUE_MARKER: 1) inspect src, 2) fix all callers, 3) update tests and run verification until everything passes cleanly.";
+        let mut h = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": format!("{goal} {}", "extra context ".repeat(35)) }),
+            json!({ "role": "assistant", "content": "working", "tool_calls": [{ "id": "t1", "name": "read_file", "input": {} }] }),
+            json!({ "role": "tool", "tool_call_id": "t1", "content": "X".repeat(25_000) }),
+        ];
+        // Add enough turns so retain boundary falls on a `role: "user"` message!
+        for i in 0..8 {
+            h.push(json!({ "role": "user", "content": format!("후속 질문 {i}: {}", "세부 설명 ".repeat(20)) }));
+            h.push(json!({ "role": "assistant", "content": format!("답변 {i}: {}", "진행 내용 ".repeat(20)) }));
+        }
+        let g = preflight_gate(&c, &mut h, &mut reg, &key(), 1, DEFAULT_WINDOW_TOKENS, 8192);
+        assert!(g.compacted, "압축이 실행돼야 함");
+        // No consecutive `user` messages anywhere!
+        for pair in h.windows(2) {
+            assert!(
+                !(pair[0]["role"] == "user" && pair[1]["role"] == "user"),
+                "압축 후 연속 user 메시지가 생기면 안 됨: {:?} -> {:?}",
+                pair[0]["content"],
+                pair[1]["content"]
+            );
+        }
+        let joined: String = h
+            .iter()
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("MULTI_STEP_GOAL_UNIQUE_MARKER")
+                && joined.contains("update tests and run verification"),
+            "초기 사용자 목표가 40자로 잘리지 않고 보존돼야 함: {joined}"
+        );
+    }
+
+    #[test]
+    fn numeric_csv_single_turn_compacts_below_window_with_tools_budget() {
+        let c = ContextCompactor::new(CompactConfig {
+            budget_tokens: 4_000,
+            max_tool_result_chars: 1_500,
+        });
+        let mut reg = crate::p11_runtime::ContextWindowRegistry::new();
+        let big_csv: String = (0..10_000).map(|i| format!("{i},{},{}", i * 2, i * 3)).collect::<Vec<_>>().join("\n");
+        let mut h = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": big_csv }),
+        ];
+        let opts = PreflightOptions {
+            tools_tokens: 1_500,
+            calibration_ratio: 1.0,
+            window_configured: true,
+            window_from_server: false,
+            compaction_enabled: true,
+            trigger_ratio: 0.78,
+            target_ratio: 0.55,
+        };
+        let g = preflight_gate_with_options(&c, &mut h, &mut reg, &key(), 1, 8_192, 2_048, &opts);
+        assert!(g.compacted, "single oversized numeric turn must compact");
+        assert!(g.total_tokens <= 8_192, "compacted total {} should fit window", g.total_tokens);
+    }
+
+    #[test]
+    fn window_from_server_marks_source_as_server() {
+        let c = ContextCompactor::new(CompactConfig::default());
+        let mut reg = crate::p11_runtime::ContextWindowRegistry::new();
+        let mut h = vec![json!({ "role": "user", "content": "hello" })];
+        let opts = PreflightOptions {
+            window_configured: true,
+            window_from_server: true,
+            ..Default::default()
+        };
+        let g = preflight_gate_with_options(&c, &mut h, &mut reg, &key(), 1, 8_192, 2_048, &opts);
+        assert_eq!(g.window_source, "server");
+        assert_eq!(g.verdict, "send");
     }
 }

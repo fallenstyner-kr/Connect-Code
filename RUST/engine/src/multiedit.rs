@@ -17,12 +17,14 @@ pub struct TaskResult {
 
 /// 워크트리 관리자 — 작업별 임시 디렉터리.
 pub struct WorktreeManager {
+    workspace: std::path::PathBuf,
     root: std::path::PathBuf,
 }
 
 impl WorktreeManager {
     pub fn new(root: &Path) -> Self {
         WorktreeManager {
+            workspace: root.to_path_buf(),
             root: root.join(".connect-code").join("worktrees"),
         }
     }
@@ -34,27 +36,68 @@ impl WorktreeManager {
         dir
     }
 
-    /// git 격리 워크트리 생성 — 원본 `WorktreeManager` 의 git 격리.
-    /// `root` 의 부모가 git 저장소이면 `git worktree add` 로 격리 브랜치를 만들고,
-    /// 실패(비 git 저장소 등) 하면 평범한 디렉터리로 폴백한다.
-    /// shortcut: git 저장소만 격리, 비 git 은 디렉터리 폴백 — CI/git 없는 환경 대응.
-    pub fn create_git(&self, id: &str) -> std::path::PathBuf {
+    /// git 격리 워크트리 생성 + 사용된 브랜치명 반환(`None` 이면 디렉터리 폴백).
+    pub fn create_git_checked(&self, id: &str) -> (std::path::PathBuf, Option<String>) {
+        let _ = std::fs::create_dir_all(&self.root);
         let dir = self.root.join(id);
-        // `root` 의 상위(워크스페이스)에서 git worktree add 시도.
-        let branch = format!("connect-wt-{id}");
+        let branch = format!("connect-medit/{id}");
         let path = dir.to_string_lossy().to_string();
         if let Ok(out) = std::process::Command::new("git")
             .args(["worktree", "add", "-b", branch.as_str(), path.as_str()])
-            .current_dir(&self.root)
+            .current_dir(&self.workspace)
             .output()
         {
             if out.status.success() {
-                return dir;
+                return (dir, Some(branch));
             }
         }
-        // 폴백 — 평범한 디렉터리.
         let _ = std::fs::create_dir_all(&dir);
-        dir
+        (dir, None)
+    }
+
+    /// 워크트리 내부의 변경을 `git add -A` + `git commit` 으로 브랜치에 기록하고 변경 파일 목록을 반환한다.
+    pub fn commit_worktree(wt: &Path, message: &str) -> Vec<String> {
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(wt)
+            .output();
+        let Ok(st) = status else {
+            return Vec::new();
+        };
+        if !st.status.success() {
+            return Vec::new();
+        }
+        let raw = String::from_utf8_lossy(&st.stdout);
+        let files: Vec<String> = raw
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.get(3..)?.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+            .collect();
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let _ = std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(wt)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-m", message])
+            .current_dir(wt)
+            .output();
+        files
+    }
+
+    /// git 격리 워크트리 생성 — 원본 `WorktreeManager` 의 git 격리.
+    /// git 저장소이면 `git worktree add` 로 격리 브랜치를 만들고,
+    /// 실패(비 git 저장소 등) 하면 평범한 디렉터리로 폴백한다.
+    pub fn create_git(&self, id: &str) -> std::path::PathBuf {
+        self.create_git_checked(id).0
     }
 
     /// 모든 워크트리 삭제.

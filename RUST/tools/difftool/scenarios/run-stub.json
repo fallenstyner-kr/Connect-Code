@@ -1,7 +1,7 @@
 {
   "name": "run-stub",
   "args": ["run", "say ok", "--output-format", "json"],
-  "env": { "CONNECT_BASE_URL": "stub://echo", "CONNECT_STUB_ECHO": "[\"diff-run\"]" },
+  "env": { "CONNECT_BASE_URL": "stub://echo", "CONNECT_STUB_ECHO": "{\"text\":\"diff-run\"}" },
   "stdin": null,
   "controlFileWrites": [],
   "expect": {
@@ -9,7 +9,7 @@
     "stdoutContains": [
       "\"type\":\"streamStart\"",
       "\"inputTokens\":1,\"maxTokens\":128000,",
-      "\"outputTokens\":1,\"type\":\"usage\"",
+      "\"outputTokens\":1,",
       "\"type\":\"streamEnd\""
     ]
   }

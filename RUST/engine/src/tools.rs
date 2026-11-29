@@ -253,7 +253,7 @@ pub fn context_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "context_restore".into(),
-            description: "Restore the exact stored original (tool output, file excerpt, earlier message) by id.".into(),
+            description: "Restore the stored original (tool output, file excerpt, earlier message) by id. Large originals come back in pieces: pass lineStart (and optionally lineEnd); the reply gives totalLines and nextLineStart.".into(),
             permission: "read".into(),
             aliases: vec!["contextRestore".into()],
             required: vec!["artifactId".into()],
@@ -273,7 +273,7 @@ pub fn worker_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "worker_task".into(),
-            description: "Create a teammate worker task (title+prompt) or list existing tasks (no title).".into(),
+            description: "Start a sub-agent worker task in the background (title+prompt) and read its result with background_output; without a title, list existing tasks.".into(),
             permission: "write-light".into(),
             aliases: vec!["workerTask".into()],
             required: vec![],
@@ -453,7 +453,7 @@ pub fn cowork_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "pdf_create".into(),
-            description: "Create a NEW single-page .pdf in the workspace from a list of text lines.".into(),
+            description: "Create a NEW .pdf in the workspace from a list of text lines (wraps long lines, adds pages, embeds fonts for Korean/CJK text). Characters no installed font has are replaced with ? and reported.".into(),
             permission: "write".into(),
             aliases: vec!["pdfCreate".into()],
             required: vec!["path".into(), "lines".into()],
@@ -554,16 +554,78 @@ fn spec_to_definition(spec: &ToolSpec) -> Value {
             props.insert("acceptance".into(), json!({ "type": "array", "items": { "type": "string" } }));
             props.insert("verify_command".into(), json!({ "type": "string" }));
         }
+        "glob" => {
+            props.insert("path".into(), json!({ "type": "string" }));
+            props.insert("offset".into(), json!({ "type": "number" }));
+            props.insert("limit".into(), json!({ "type": "number" }));
+        }
+        "grep" => {
+            props.insert("path".into(), json!({ "type": "string" }));
+            props.insert("caseSensitive".into(), json!({ "type": "boolean" }));
+        }
         "excel_read" => {
             props.insert("range".into(), json!({ "type": "string" }));
         }
-        "excel_create" | "excel_edit_cells" | "ppt_create" => {
-            let key = match spec.name.as_str() {
-                "excel_create" => "sheets",
-                "excel_edit_cells" => "edits",
-                _ => "slides",
-            };
-            props.insert(key.into(), json!({ "type": "array" }));
+        "excel_create" => {
+            props.insert(
+                "sheets".into(),
+                json!({
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "rows": { "type": "array", "items": { "type": "array" } }
+                        }
+                    }
+                }),
+            );
+        }
+        "excel_edit_cells" => {
+            props.insert(
+                "edits".into(),
+                json!({
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "cell": { "type": "string" },
+                            "type": { "type": "string", "enum": ["string", "number", "boolean", "blank"] },
+                            "value": {}
+                        },
+                        "required": ["cell"]
+                    }
+                }),
+            );
+        }
+        "ppt_create" => {
+            props.insert("slides".into(), json!({ "type": "array", "items": { "type": "object" } }));
+        }
+        "docx_create" => {
+            props.insert("paragraphs".into(), json!({ "type": "array", "items": { "type": "string" } }));
+        }
+        "pdf_create" => {
+            props.insert("lines".into(), json!({ "type": "array", "items": { "type": "string" } }));
+        }
+        "image_create" => {
+            props.insert("width".into(), json!({ "type": "number" }));
+            props.insert("height".into(), json!({ "type": "number" }));
+            props.insert("r".into(), json!({ "type": "number" }));
+            props.insert("g".into(), json!({ "type": "number" }));
+            props.insert("b".into(), json!({ "type": "number" }));
+        }
+        "brain_write" => {
+            props.insert("tags".into(), json!({ "type": "array", "items": { "type": "string" } }));
+            props.insert("body".into(), json!({ "type": "string" }));
+        }
+        "brain_read" => {
+            props.insert("id".into(), json!({ "type": "string" }));
+            props.insert("limit".into(), json!({ "type": "number" }));
+        }
+        "worker_task" => {
+            props.insert("title".into(), json!({ "type": "string" }));
+            props.insert("prompt".into(), json!({ "type": "string" }));
+            props.insert("agent".into(), json!({ "type": "string" }));
         }
         "ppt_read_text" => {
             props.insert("slide".into(), json!({ "type": "number" }));
@@ -575,6 +637,37 @@ fn spec_to_definition(spec: &ToolSpec) -> Value {
         "context_restore" => {
             props.insert("lineStart".into(), json!({ "type": "number" }));
             props.insert("lineEnd".into(), json!({ "type": "number" }));
+        }
+        "skill_lookup" => {
+            props.insert("name".into(), json!({ "type": "string" }));
+            props.insert("query".into(), json!({ "type": "string" }));
+            props.insert("limit".into(), json!({ "type": "number" }));
+        }
+        "skill" => {
+            props.insert("action".into(), json!({ "type": "string", "enum": ["list", "read"] }));
+            props.insert("name".into(), json!({ "type": "string" }));
+        }
+        "skill_mcp_list" | "skill_mcp_start" => {
+            props.insert("skillName".into(), json!({ "type": "string" }));
+        }
+        "skill_mcp_call" => {
+            props.insert("skillName".into(), json!({ "type": "string" }));
+            props.insert("toolName".into(), json!({ "type": "string" }));
+            props.insert("arguments".into(), json!({ "type": "object" }));
+        }
+        "apply_agent_merge" => {
+            props.insert("taskIds".into(), json!({ "type": "array", "items": { "type": "string" } }));
+            props.insert("all".into(), json!({ "type": "boolean" }));
+        }
+        "list_dir" | "docx_read" | "pdf_read" | "image_read" => {
+            props.insert("path".into(), json!({ "type": "string" }));
+        }
+        "web_fetch" => {
+            props.insert("maxChars".into(), json!({ "type": "number" }));
+        }
+        "run_log_lookup" => {
+            props.insert("limit".into(), json!({ "type": "number" }));
+            props.insert("runId".into(), json!({ "type": "string" }));
         }
         _ => {}
     }
@@ -670,6 +763,67 @@ pub fn visible_definitions(mode: VisibilityMode) -> Vec<Value> {
                 .collect()
         }
     }
+}
+
+/// 설정 상태를 반영해 미구성/비활성 통합 스텁 도구를 스키마에서 숨긴다 (`BUG-027`).
+pub fn visible_definitions_with_settings(mode: VisibilityMode, raw: &Value) -> Vec<Value> {
+    let cal_on = raw.pointer("/integrations/calendar/enabled").and_then(|v| v.as_bool()) == Some(true)
+        || std::env::var("GOOGLE_CALENDAR_TOKEN").map(|s| !s.is_empty()).unwrap_or(false);
+    let tg_on = raw.pointer("/integrations/telegram/enabled").and_then(|v| v.as_bool()) == Some(true)
+        || std::env::var("TELEGRAM_BOT_TOKEN").map(|s| !s.is_empty()).unwrap_or(false);
+    let otel_on = raw.pointer("/otel/enabled").and_then(|v| v.as_bool()) == Some(true)
+        || std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").map(|s| !s.is_empty()).unwrap_or(false);
+    let oauth_on = raw.pointer("/oauth/enabled").and_then(|v| v.as_bool()) == Some(true);
+    visible_definitions(mode)
+        .into_iter()
+        .filter(|d| {
+            let name = d["function"]["name"].as_str().unwrap_or("");
+            match name {
+                "calendar_status" | "calendar_list_events" => cal_on,
+                "telegram_status" => tg_on,
+                "otel_status" => otel_on,
+                "oauth_status" => oauth_on,
+                _ => true,
+            }
+        })
+        .collect()
+}
+
+/// 8K 등 소형 컨텍스트 창용 경량 코어 도구 스키마 (BUG-001).
+pub fn visible_definitions_compact(mode: VisibilityMode) -> Vec<Value> {
+    const CORE_TOOLS: &[&str] = &[
+        "read_file",
+        "write_file",
+        "edit_file",
+        "patch_file",
+        "glob",
+        "grep",
+        "list_dir",
+        "bash",
+        "todo_write",
+        "ask_user_question",
+    ];
+    let reg = base_registry();
+    tool_definitions()
+        .into_iter()
+        .filter(|d| {
+            let name = d["function"]["name"].as_str().unwrap_or("");
+            if !CORE_TOOLS.contains(&name) {
+                return false;
+            }
+            match mode {
+                VisibilityMode::ReadOnly => reg.get(name).map(|s| s.permission == "read").unwrap_or(false),
+                VisibilityMode::Full => true,
+            }
+        })
+        .map(|mut d| {
+            if let Some(desc) = d["function"]["description"].as_str() {
+                let short: String = desc.chars().take(80).collect();
+                d["function"]["description"] = Value::String(short);
+            }
+            d
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- 이름 정규화
@@ -874,11 +1028,11 @@ impl WriteFreshnessMemory {
     }
 }
 
-/// 파일 내용 지문 — `sha256:<hex>` (1MiB 초과면 `stat:<size>`).
+/// 파일 내용 지문 — `sha256:<hex>` (10MiB 초과면 `stat:<size>`).
 pub fn file_fingerprint(cwd: &Path, path: &str) -> Option<String> {
     let p = resolve(cwd, path);
     let data = std::fs::read(&p).ok()?;
-    if data.len() > 1_048_576 {
+    if data.len() > 10 * 1024 * 1024 {
         return Some(format!("stat:{}", data.len()));
     }
     let mut h = Sha256::new();
@@ -1121,7 +1275,13 @@ fn validate_input(name: &str, input: &Value) -> Option<String> {
         _ => return None,
     };
     for k in required {
-        if !input.get(k).map(|v| !v.is_null()).unwrap_or(false) {
+        let snake = to_snake_case(k);
+        if !input
+            .get(k)
+            .or_else(|| input.get(&snake))
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
+        {
             return Some(format!("missing required parameter: {k}"));
         }
     }
@@ -1214,9 +1374,15 @@ pub fn execute(
             let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
             let limit = input["limit"].as_u64().map(|l| l as usize);
             let p = resolve(cwd, path);
-            match std::fs::read(&p).and_then(|d| decode_file_bytes(&d)) {
-                Ok(text) => {
-                    let lines: Vec<&str> = text.lines().collect();
+            if p.is_dir() {
+                return ToolOutcome::err(
+                    format!("path is a directory (use list_dir): {path}"),
+                    json!({ "path": path, "isDir": true }),
+                );
+            }
+            match std::fs::read(&p).and_then(|d| decode_file_with_meta(&d)) {
+                Ok(decoded) => {
+                    let lines: Vec<&str> = decoded.text.lines().collect();
                     let total = lines.len();
                     let start = (offset - 1).min(total);
                     let end = limit
@@ -1237,16 +1403,25 @@ pub fn execute(
                         })
                         .and_then(|_| file_fingerprint(cwd, path))
                         .map(|fp| (fp, content.clone()));
-                    let outcome = ToolOutcome::ok(
-                        format!("read {} of {} lines", end - start, total),
-                        json!({
-                            "path": path,
-                            "content": content,
-                            "totalLines": total,
-                            "truncated": truncated,
-                            "nextOffset": next_offset,
-                        }),
-                    );
+                    let mut res = json!({
+                        "path": path,
+                        "content": content,
+                        "totalLines": total,
+                        "truncated": truncated,
+                        "nextOffset": next_offset,
+                        "encoding": decoded.encoding.as_str(),
+                        "lineEnding": decoded.line_ending.as_str(),
+                        "lossy": decoded.lossy,
+                    });
+                    if decoded.lossy {
+                        res["warning"] = json!("일부 바이트를 손실 없이 디코딩할 수 없었습니다(비UTF-8/손상 바이트).");
+                    }
+                    let msg = if decoded.lossy {
+                        format!("read {} of {} lines (warning: lossy decode)", end - start, total)
+                    } else {
+                        format!("read {} of {} lines", end - start, total)
+                    };
+                    let outcome = ToolOutcome::ok(msg, res);
                     if let Some((fp, body)) = fact {
                         if let Ok(store) = crate::context_store::ContextStore::open(cwd) {
                             let _ = store.store_file_fact(path, &fp, &body);
@@ -1262,6 +1437,9 @@ pub fn execute(
                 return ToolOutcome::denied("readOnly mode: writes are disabled");
             }
             let path = input["path"].as_str().unwrap_or("");
+            if let Err(e) = crate::workspace_guard::validate_safe_write_path(path) {
+                return ToolOutcome::err(e, json!({ "path": path }));
+            }
             let content = input["content"].as_str().unwrap_or("");
             let p = resolve(cwd, path);
             if let Some(parent) = p.parent() {
@@ -1269,9 +1447,37 @@ pub fn execute(
                     return ToolOutcome::err(format!("mkdir failed: {e}"), json!({ "path": path }));
                 }
             }
-            match std::fs::write(&p, content) {
+            let out_bytes: Vec<u8> = if p.is_file() {
+                if let Ok(existing) = std::fs::read(&p) {
+                    if let Ok(orig) = decode_file_with_meta(&existing) {
+                        if content.contains('\u{FFFD}') && !orig.lossy {
+                            return ToolOutcome::err(
+                                "refusing to overwrite intact file with U+FFFD replacement characters",
+                                json!({ "path": path }),
+                            );
+                        }
+                        match encode_file_with_meta(content, orig.encoding, orig.line_ending) {
+                            Ok(b) => b,
+                            Err(_) if orig.encoding == FileEncoding::AnsiCodePage => {
+                                encode_file_with_meta(content, FileEncoding::Utf8, orig.line_ending)
+                                    .unwrap_or_else(|_| content.as_bytes().to_vec())
+                            }
+                            Err(e) => {
+                                return ToolOutcome::err(format!("encode failed: {e}"), json!({ "path": path }));
+                            }
+                        }
+                    } else {
+                        content.as_bytes().to_vec()
+                    }
+                } else {
+                    content.as_bytes().to_vec()
+                }
+            } else {
+                content.as_bytes().to_vec()
+            };
+            match std::fs::write(&p, &out_bytes) {
                 Ok(()) => ToolOutcome::ok(
-                    format!("wrote {} bytes", content.len()),
+                    format!("wrote {} bytes", out_bytes.len()),
                     json!({ "path": path }),
                 ),
                 Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": path })),
@@ -1282,36 +1488,68 @@ pub fn execute(
                 return ToolOutcome::denied("readOnly mode: writes are disabled");
             }
             let path = input["path"].as_str().unwrap_or("");
+            if let Err(e) = crate::workspace_guard::validate_safe_write_path(path) {
+                return ToolOutcome::err(e, json!({ "path": path }));
+            }
             let p = resolve(cwd, path);
-            let original = match std::fs::read_to_string(&p) {
-                Ok(t) => t,
+            let raw_bytes = match std::fs::read(&p) {
+                Ok(b) => b,
                 Err(e) => return ToolOutcome::err(format!("read failed: {e}"), json!({ "path": path })),
             };
+            let decoded = match decode_file_with_meta(&raw_bytes) {
+                Ok(d) => d,
+                Err(e) => return ToolOutcome::err(format!("decode failed: {e}"), json!({ "path": path })),
+            };
+            if decoded.lossy {
+                return ToolOutcome::err(
+                    "file bytes could not be decoded losslessly — refusing edit to avoid corruption",
+                    json!({ "path": path }),
+                );
+            }
+            let original = decoded.text.replace("\r\n", "\n");
             // unified patch 지원 — patch 필드가 있으면 patch_file 로 처리.
             if let Some(patch) = input["patch"].as_str() {
-                match apply_patch(&original, patch) {
-                    Ok(new_content) => match std::fs::write(&p, &new_content) {
-                        Ok(()) => ToolOutcome::ok("patch applied", json!({ "path": path })),
-                        Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": path })),
-                    },
+                let applied = if decoded.line_ending == LineEnding::Mixed {
+                    apply_patch_preserving_mixed(&decoded.text, patch)
+                } else {
+                    apply_patch(&original, patch)
+                };
+                match applied {
+                    Ok(new_content) => {
+                        let out_bytes = match encode_file_with_meta(&new_content, decoded.encoding, decoded.line_ending) {
+                            Ok(b) => b,
+                            Err(_) if decoded.encoding == FileEncoding::AnsiCodePage => {
+                                encode_file_with_meta(&new_content, FileEncoding::Utf8, decoded.line_ending)
+                                    .unwrap_or_else(|_| new_content.into_bytes())
+                            }
+                            Err(e) => return ToolOutcome::err(format!("encode failed: {e}"), json!({ "path": path })),
+                        };
+                        match std::fs::write(&p, out_bytes) {
+                            Ok(()) => ToolOutcome::ok("patch applied", json!({ "path": path })),
+                            Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": path })),
+                        }
+                    }
                     Err(e) => ToolOutcome::err(e, json!({ "path": path })),
                 }
             } else {
-                // 배치 vs 단일.
+                // 배치 vs 단일 (CRLF 파일에서도 LF 검색문이 매칭되도록 정규화).
                 let edits: Vec<(String, String, bool)> = if let Some(arr) = input["edits"].as_array() {
                     arr.iter()
                         .map(|e| {
                             (
-                                e["search"].as_str().unwrap_or("").to_string(),
-                                e["replace"].as_str().unwrap_or("").to_string(),
-                                e["replaceAll"].as_bool().unwrap_or(false),
+                                e["search"].as_str().unwrap_or("").replace("\r\n", "\n"),
+                                e["replace"].as_str().unwrap_or("").replace("\r\n", "\n"),
+                                e["replace_all"]
+                                    .as_bool()
+                                    .or(e["replaceAll"].as_bool())
+                                    .unwrap_or(false),
                             )
                         })
                         .collect()
                 } else {
                     vec![(
-                        input["search"].as_str().unwrap_or("").to_string(),
-                        input["replace"].as_str().unwrap_or("").to_string(),
+                        input["search"].as_str().unwrap_or("").replace("\r\n", "\n"),
+                        input["replace"].as_str().unwrap_or("").replace("\r\n", "\n"),
                         input["replace_all"]
                             .as_bool()
                             .or(input["replaceAll"].as_bool())
@@ -1337,16 +1575,33 @@ pub fn execute(
                         );
                     }
                 }
-                // 2) 순서대로 적용.
-                let mut content = original;
-                for (search, replace, replace_all) in &edits {
-                    content = if *replace_all {
-                        content.replace(search.as_str(), replace.as_str())
-                    } else {
-                        content.replacen(search.as_str(), replace.as_str(), 1)
-                    };
-                }
-                match std::fs::write(&p, &content) {
+                // 2) 순서대로 적용 후 원래 인코딩 · BOM · 줄바꿈으로 기록(혼합 줄바꿈은 손대지 않은 줄 보존).
+                let content = if decoded.line_ending == LineEnding::Mixed {
+                    let mut mixed = decoded.text.clone();
+                    for (search, replace, replace_all) in &edits {
+                        mixed = apply_mixed_edit(&mixed, search, replace, *replace_all);
+                    }
+                    mixed
+                } else {
+                    let mut content = original;
+                    for (search, replace, replace_all) in &edits {
+                        content = if *replace_all {
+                            content.replace(search.as_str(), replace.as_str())
+                        } else {
+                            content.replacen(search.as_str(), replace.as_str(), 1)
+                        };
+                    }
+                    content
+                };
+                let out_bytes = match encode_file_with_meta(&content, decoded.encoding, decoded.line_ending) {
+                    Ok(b) => b,
+                    Err(_) if decoded.encoding == FileEncoding::AnsiCodePage => {
+                        encode_file_with_meta(&content, FileEncoding::Utf8, decoded.line_ending)
+                            .unwrap_or_else(|_| content.into_bytes())
+                    }
+                    Err(e) => return ToolOutcome::err(format!("encode failed: {e}"), json!({ "path": path })),
+                };
+                match std::fs::write(&p, out_bytes) {
                     Ok(()) => ToolOutcome::ok(
                         format!("applied {} edit(s)", edits.len()),
                         json!({ "path": path }),
@@ -1362,13 +1617,56 @@ pub fn execute(
             let patch = input["patch"].as_str().unwrap_or("");
             match patch_target(patch) {
                 Some(target) => {
+                    if let Err(e) = crate::workspace_guard::validate_safe_write_path(&target) {
+                        return ToolOutcome::err(e, json!({ "path": target }));
+                    }
                     let p = resolve(cwd, &target);
-                    let content = std::fs::read_to_string(&p).unwrap_or_default();
-                    match apply_patch(&content, patch) {
-                        Ok(new_content) => match std::fs::write(&p, &new_content) {
-                            Ok(()) => ToolOutcome::ok("patch applied", json!({ "path": target })),
-                            Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": target })),
-                        },
+                    let decoded = if p.is_file() {
+                        let bytes = match std::fs::read(&p) {
+                            Ok(b) => b,
+                            Err(e) => return ToolOutcome::err(format!("read failed: {e}"), json!({ "path": target })),
+                        };
+                        match decode_file_with_meta(&bytes) {
+                            Ok(d) => {
+                                if d.lossy {
+                                    return ToolOutcome::err(
+                                        "file bytes could not be decoded losslessly — refusing patch",
+                                        json!({ "path": target }),
+                                    );
+                                }
+                                d
+                            }
+                            Err(e) => return ToolOutcome::err(format!("decode failed: {e}"), json!({ "path": target })),
+                        }
+                    } else {
+                        DecodedTextFile {
+                            text: String::new(),
+                            encoding: FileEncoding::Utf8,
+                            line_ending: LineEnding::Lf,
+                            lossy: false,
+                        }
+                    };
+                    let applied = if decoded.line_ending == LineEnding::Mixed {
+                        apply_patch_preserving_mixed(&decoded.text, patch)
+                    } else {
+                        let norm = decoded.text.replace("\r\n", "\n");
+                        apply_patch(&norm, patch)
+                    };
+                    match applied {
+                        Ok(new_content) => {
+                            let out_bytes = match encode_file_with_meta(&new_content, decoded.encoding, decoded.line_ending) {
+                                Ok(b) => b,
+                                Err(_) if decoded.encoding == FileEncoding::AnsiCodePage => {
+                                    encode_file_with_meta(&new_content, FileEncoding::Utf8, decoded.line_ending)
+                                        .unwrap_or_else(|_| new_content.into_bytes())
+                                }
+                                Err(e) => return ToolOutcome::err(format!("encode failed: {e}"), json!({ "path": target })),
+                            };
+                            match std::fs::write(&p, out_bytes) {
+                                Ok(()) => ToolOutcome::ok("patch applied", json!({ "path": target })),
+                                Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": target })),
+                            }
+                        }
                         Err(e) => ToolOutcome::err(e, json!({ "path": target })),
                     }
                 }
@@ -1382,14 +1680,46 @@ pub fn execute(
             let pattern = input["pattern"].as_str().unwrap_or("");
             let offset = input["offset"].as_u64().unwrap_or(0) as usize;
             let limit = input["limit"].as_u64().map(|l| l as usize).unwrap_or(1000);
+            let sub_path = input["path"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let search_root = match sub_path {
+                Some(p) => {
+                    let resolved = resolve(cwd, p);
+                    if !resolved.exists() {
+                        return ToolOutcome::err(
+                            format!("glob path does not exist: {p}"),
+                            json!({ "path": p }),
+                        );
+                    }
+                    resolved
+                }
+                None => cwd.to_path_buf(),
+            };
             let mut files: Vec<PathBuf> = Vec::new();
-            walk_files(cwd, &mut files);
+            if search_root.is_file() {
+                files.push(search_root.clone());
+            } else {
+                walk_files(&search_root, &mut files);
+            }
             let mut matched: Vec<String> = files
                 .iter()
                 .filter_map(|f| {
-                    let rel = f.strip_prefix(cwd).ok()?.to_string_lossy().replace('\\', "/");
-                    if glob_match(pattern, &rel) {
-                        Some(rel)
+                    let rel_from_cwd = f
+                        .strip_prefix(cwd)
+                        .unwrap_or(f.as_path())
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let rel_from_root = f
+                        .strip_prefix(&search_root)
+                        .unwrap_or(f.as_path())
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let rel_match = if sub_path.is_some() {
+                        glob_match(pattern, &rel_from_root) || glob_match(pattern, &rel_from_cwd)
+                    } else {
+                        glob_match(pattern, &rel_from_cwd)
+                    };
+                    if rel_match {
+                        Some(rel_from_cwd)
                     } else {
                         None
                     }
@@ -1412,11 +1742,31 @@ pub fn execute(
         }
         "grep" => {
             let pattern = input["pattern"].as_str().unwrap_or("");
-            let (matches, scanned, truncated) = grep_workspace(cwd, pattern);
-            ToolOutcome::ok(
-                format!("{} matches in {} files", matches.len(), scanned),
-                json!({ "matches": matches, "scannedFiles": scanned, "truncated": truncated }),
-            )
+            let sub_path = input["path"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let search_root = match sub_path {
+                Some(p) => {
+                    let resolved = resolve(cwd, p);
+                    if !resolved.exists() {
+                        return ToolOutcome::err(
+                            format!("grep path does not exist: {p}"),
+                            json!({ "path": p }),
+                        );
+                    }
+                    resolved
+                }
+                None => cwd.to_path_buf(),
+            };
+            let case_sensitive = input["case_sensitive"]
+                .as_bool()
+                .or_else(|| input["caseSensitive"].as_bool())
+                .unwrap_or(true);
+            match grep_workspace_in(cwd, &search_root, pattern, case_sensitive) {
+                Ok((matches, scanned, truncated)) => ToolOutcome::ok(
+                    format!("{} matches in {} files", matches.len(), scanned),
+                    json!({ "matches": matches, "scannedFiles": scanned, "truncated": truncated }),
+                ),
+                Err(e) => ToolOutcome::err(format!("invalid regex pattern: {e}"), json!({ "pattern": pattern })),
+            }
         }
         "bash" => {
             if permission == PermissionMode::ReadOnly {
@@ -1463,7 +1813,7 @@ pub fn execute(
             match std::fs::write(dir.join("todos.json"), raw) {
                 Ok(()) => ToolOutcome::ok(
                     format!("{} todo(s) saved", items.len()),
-                    json!({ "count": items.len() }),
+                    json!({ "count": items.len(), "items": items }),
                 ),
                 Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({})),
             }
@@ -1593,6 +1943,11 @@ pub fn execute(
         "delegate_task" => {
             let title = input["title"].as_str().unwrap_or("").to_string();
             let prompt = input["prompt"].as_str().unwrap_or("").to_string();
+            let background = input["background"].as_bool().unwrap_or(false);
+            let write_scope: Vec<String> = input["write_scope"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
             let depends_on: Vec<String> = input["depends_on"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
@@ -1621,7 +1976,44 @@ pub fn execute(
                 &acceptance,
                 &verify_command,
             );
-            match delegate_run(cwd, settings, &agent, &task_id, &objective) {
+            if background {
+                let has_runner = delegate_runner().lock().unwrap().is_some() || settings.is_some();
+                if !has_runner {
+                    return ToolOutcome::err(
+                        "delegate_task requires engine settings (provider) to run a sub-agent",
+                        json!({}),
+                    );
+                }
+                let wid = spawn_background_delegate(
+                    cwd,
+                    settings,
+                    if title.is_empty() { &agent } else { &title },
+                    &agent,
+                    &task_id,
+                    &objective,
+                    &write_scope,
+                    &depends_on,
+                );
+                return ToolOutcome::ok(
+                    format!("background delegate started: {wid}"),
+                    json!({
+                        "id": wid,
+                        "taskId": task_id,
+                        "agent": agent,
+                        "status": "running",
+                        "background": true,
+                    }),
+                );
+            }
+            match delegate_run_with_meta(
+                cwd,
+                settings,
+                &agent,
+                &task_id,
+                &objective,
+                &write_scope,
+                &depends_on,
+            ) {
                 Some(r) => ToolOutcome::ok(
                     format!("delegated to {agent}"),
                     serde_json::to_value(&r).unwrap_or(json!({})),
@@ -1635,13 +2027,19 @@ pub fn execute(
         // 오피스 문서 — 원본 `officeTools`(office.rs).
         "excel_describe" | "excel_read" | "excel_create" | "excel_edit_cells"
         | "ppt_create" | "ppt_describe" | "ppt_read_text" => {
-            let path = cwd.join(input["path"].as_str().unwrap_or(""));
+            let rel_p = input["path"].as_str().unwrap_or("");
+            if matches!(name, "excel_create" | "excel_edit_cells" | "ppt_create") {
+                if let Err(e) = crate::workspace_guard::validate_safe_write_path(rel_p) {
+                    return ToolOutcome::err(e, json!({ "path": rel_p }));
+                }
+            }
+            let path = cwd.join(rel_p);
             let r = match name {
                 "excel_describe" => crate::office::excel_describe(&path),
                 "excel_read" => crate::office::excel_read(
                     &path,
                     input["sheet"].as_str().unwrap_or(""),
-                    input["range"].as_str().unwrap_or("A1"),
+                    input["range"].as_str().unwrap_or(""),
                 ),
                 "excel_create" => crate::office::excel_create(&path, &input["sheets"]),
                 "excel_edit_cells" => crate::office::excel_edit_cells(
@@ -1666,8 +2064,31 @@ pub fn execute(
         }
         // 컨텍스트 저장소 — 원본 `contextStore`(context_store.rs).
         "worker_task" => {
-            let (ok, result, message) = crate::background::run_tool(name, input, cwd);
-            ToolOutcome { ok, result, message, policy_denied: None }
+            let title = input["title"].as_str().unwrap_or("").trim();
+            let prompt = input["prompt"].as_str().unwrap_or("").trim();
+            // 제목이 없으면 목록.
+            if title.is_empty() {
+                let (ok, result, message) = crate::background::run_tool(name, input, cwd);
+                return ToolOutcome { ok, result, message, policy_denied: None };
+            }
+            if prompt.is_empty() {
+                return ToolOutcome::err("worker_task requires a prompt with the title", json!({}));
+            }
+            // 만든 작업은 실행한다 — 기록만 남기면 "맡겼다"고 보이면서 아무것도 하지 않는다 (`BUG-010`).
+            if delegate_runner().lock().unwrap().is_none() && settings.is_none() {
+                return ToolOutcome::err(
+                    "worker_task requires engine settings (provider) to run a sub-agent",
+                    json!({}),
+                );
+            }
+            let agent = input["agent"].as_str().unwrap_or("executor").to_string();
+            let task_id = uuid::Uuid::new_v4().simple().to_string();
+            let objective = crate::multiedit::SubagentRunner::build_objective(title, prompt, &[], &[], "");
+            let wid = spawn_background_delegate(cwd, settings, title, &agent, &task_id, &objective, &[], &[]);
+            ToolOutcome::ok(
+                format!("worker task started: {wid}"),
+                json!({ "id": wid, "taskId": task_id, "agent": agent, "status": "running" }),
+            )
         }
         "worker_task_output" | "worker_task_stop" | "background_output" | "background_cancel" => {
             let (ok, result, message) = crate::background::run_tool(name, input, cwd);
@@ -1682,6 +2103,14 @@ pub fn execute(
             ToolOutcome { ok, result, message, policy_denied: None }
         }
         "docx_create" | "docx_read" | "pdf_create" | "pdf_read" | "image_create" | "image_read" | "image_generate" => {
+            if matches!(name, "docx_create" | "pdf_create" | "image_create" | "image_generate") {
+                let rel_p = input["path"].as_str().unwrap_or("");
+                if !rel_p.is_empty() {
+                    if let Err(e) = crate::workspace_guard::validate_safe_write_path(rel_p) {
+                        return ToolOutcome::err(e, json!({ "path": rel_p }));
+                    }
+                }
+            }
             // 원본 fetcher 주입점 — 없으면 이 빌드의 기본 SafeFetch 경로로 나간다.
             let fetcher = std::boxed::Box::new(crate::integrations::DefaultIntegrationFetcher::new(false))
                 as crate::integrations::IntegrationFetcher;
@@ -1846,13 +2275,44 @@ pub fn execute(
                 r,
             )
         }
-        // 원본 `RegistryTools.ts::skill` — 동봉 gstack 스킬 (GstackLoader 로더 경로).
+        // 원본 `RegistryTools.ts::skill` — 활성 스킬 카탈로그 + 동봉 gstack 스킬.
         "skill" => {
-            let (ok, result, message) = crate::skill::skill_tool(&crate::skill::GstackLoader::new(cwd), input);
-            if ok {
-                ToolOutcome::ok(message, result)
+            let action = input["action"].as_str().unwrap_or("list");
+            let sname = input["name"].as_str().unwrap_or("");
+            let index = build_active_skill_index(cwd, settings);
+            if action == "list" && !index.list().is_empty() {
+                let mut combined = crate::skill::skill_tool(&crate::skill::GstackLoader::new(cwd), input).1;
+                let names: Vec<Value> = index
+                    .list()
+                    .iter()
+                    .map(|s| json!({ "name": s.name, "description": s.description, "path": s.path }))
+                    .collect();
+                if let Some(arr) = combined.get_mut("skills").and_then(|v| v.as_array_mut()) {
+                    arr.extend(names);
+                } else {
+                    combined = json!({ "skills": names });
+                }
+                let count = combined["skills"].as_array().map(|a| a.len()).unwrap_or(0);
+                ToolOutcome::ok(format!("{count} skill(s) available"), combined)
+            } else if action == "read" && !sname.is_empty() {
+                let r = index.search_input(sname, "", Some(1));
+                if r["total"].as_u64().unwrap_or(0) > 0 {
+                    ToolOutcome::ok(format!("loaded skill: {sname}"), r["matches"][0].clone())
+                } else {
+                    let (ok, result, message) = crate::skill::skill_tool(&crate::skill::GstackLoader::new(cwd), input);
+                    if ok {
+                        ToolOutcome::ok(message, result)
+                    } else {
+                        ToolOutcome::err(message, result)
+                    }
+                }
             } else {
-                ToolOutcome::err(message, result)
+                let (ok, result, message) = crate::skill::skill_tool(&crate::skill::GstackLoader::new(cwd), input);
+                if ok {
+                    ToolOutcome::ok(message, result)
+                } else {
+                    ToolOutcome::err(message, result)
+                }
             }
         }
         other => ToolOutcome::err(format!("unknown tool: {other}"), json!({})),
@@ -1975,6 +2435,38 @@ pub fn build_active_skill_index(
     index
 }
 
+/// 작업 폴더 밖이지만 읽기 도구가 묻지 않고 읽는 곳 — 이 작업 폴더의 첨부 복사본, 켜진 스킬,
+/// 그리고 `.connect-code/worktrees/<id>` 에서 도는 하위 에이전트에게는 원래 프로젝트.
+/// `SKILL.md` 는 그 폴더(참고 파일 포함), 낱개 스킬 파일은 그 파일만 연다.
+pub fn outside_read_roots(cwd: &Path, settings: &crate::config::Settings) -> Vec<PathBuf> {
+    let mut roots = vec![crate::session::attachments_dir(&cwd.to_string_lossy())];
+    roots.extend(worktree_project(cwd));
+    for skill in build_active_skill_index(cwd, Some(settings)).list() {
+        let file = Path::new(&skill.path);
+        if skill.path.is_empty() {
+            continue;
+        }
+        let is_skill_folder = file
+            .file_name()
+            .map(|name| name.eq_ignore_ascii_case("SKILL.md"))
+            .unwrap_or(false);
+        let root = if is_skill_folder { file.parent() } else { Some(file) };
+        roots.extend(root.map(Path::to_path_buf));
+    }
+    roots
+}
+
+/// 작업 폴더가 `<프로젝트>/.connect-code/worktrees/<id>` 이면 그 프로젝트.
+fn worktree_project(cwd: &Path) -> Option<PathBuf> {
+    let worktrees = cwd.parent()?;
+    let state = worktrees.parent()?;
+    let named = |dir: &Path, name: &str| dir.file_name().is_some_and(|n| n == name);
+    if !named(worktrees, "worktrees") || !named(state, ".connect-code") {
+        return None;
+    }
+    state.parent().map(Path::to_path_buf)
+}
+
 /// 번들 스킬 루트(`<root>/<skill>/SKILL.md`)를 인덱스에 더한다. 이미 같은 이름(대소문자 무시)의 스킬이
 /// 있으면 건너뛴다 — 워크스페이스 · 사용자 설정 · 플러그인 스킬이 번들 기본값을 가린다.
 pub fn add_bundled_skills(index: &mut crate::p11_runtime::SkillIndex, root: &Path) {
@@ -2038,31 +2530,281 @@ fn load_skills_directory(index: &mut crate::p11_runtime::SkillIndex, dir: &Path)
     count
 }
 
-/// 원본 `PromptFile`/`AtomicFile` 규칙 — UTF-16 BOM 을 감지해 디코딩하고 UTF-8 BOM 은
-/// 벗긴다. PowerShell 5 의 `>` 로 만든 파일(UTF-16LE)을 읽기 위한 것 (BUG-011).
-pub fn decode_file_bytes(data: &[u8]) -> Result<String, std::io::Error> {
-    let text = if data.starts_with(&[0xFF, 0xFE]) {
+/// 파일 텍스트 인코딩 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16LeBom,
+    Utf16BeBom,
+    AnsiCodePage,
+}
+
+impl FileEncoding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileEncoding::Utf8 => "utf-8",
+            FileEncoding::Utf8Bom => "utf-8-bom",
+            FileEncoding::Utf16LeBom => "utf-16le",
+            FileEncoding::Utf16BeBom => "utf-16be",
+            FileEncoding::AnsiCodePage => "ansi-cp",
+        }
+    }
+}
+
+/// 줄바꿈 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    CrLf,
+    Mixed,
+}
+
+impl LineEnding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LineEnding::Lf => "lf",
+            LineEnding::CrLf => "crlf",
+            LineEnding::Mixed => "mixed",
+        }
+    }
+}
+
+/// 디코딩된 텍스트 파일 + 원본 인코딩/BOM/줄바꿈 메타데이터.
+#[derive(Debug, Clone)]
+pub struct DecodedTextFile {
+    pub text: String,
+    pub encoding: FileEncoding,
+    pub line_ending: LineEnding,
+    pub lossy: bool,
+}
+
+/// 바이트 배열을 인코딩 · BOM · 줄바꿈 메타데이터와 함께 디코딩한다.
+pub fn decode_file_with_meta(data: &[u8]) -> Result<DecodedTextFile, std::io::Error> {
+    let (raw_text, encoding, lossy) = if data.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = data[2..]
             .chunks(2)
             .filter(|c| c.len() == 2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        String::from_utf16_lossy(&units)
+        (String::from_utf16_lossy(&units), FileEncoding::Utf16LeBom, false)
     } else if data.starts_with(&[0xFE, 0xFF]) {
         let units: Vec<u16> = data[2..]
             .chunks(2)
             .filter(|c| c.len() == 2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
-        String::from_utf16_lossy(&units)
+        (String::from_utf16_lossy(&units), FileEncoding::Utf16BeBom, false)
+    } else if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        match std::str::from_utf8(&data[3..]) {
+            Ok(s) => (s.to_string(), FileEncoding::Utf8Bom, false),
+            Err(_) => {
+                let (s, l) = decode_acp_bytes(&data[3..]);
+                (s, FileEncoding::Utf8Bom, l)
+            }
+        }
     } else {
         match std::str::from_utf8(data) {
-            Ok(s) => s.to_string(),
-            Err(_) => String::from_utf8_lossy(data).into_owned(),
+            Ok(s) => (s.to_string(), FileEncoding::Utf8, false),
+            Err(_) => {
+                let (s, l) = decode_acp_bytes(data);
+                (s, FileEncoding::AnsiCodePage, l)
+            }
         }
     };
-    // BOM 은 글자가 아니다 — 원본처럼 벗긴다.
-    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+    let clean = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text).to_string();
+    let has_crlf = clean.contains("\r\n");
+    let clean_bytes = clean.as_bytes();
+    let has_bare_lf = clean_bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\n' && (i == 0 || clean_bytes[i - 1] != b'\r'));
+    let line_ending = if has_crlf && has_bare_lf {
+        LineEnding::Mixed
+    } else if has_crlf {
+        LineEnding::CrLf
+    } else {
+        LineEnding::Lf
+    };
+    Ok(DecodedTextFile {
+        text: clean,
+        encoding,
+        line_ending,
+        lossy,
+    })
+}
+
+/// 텍스트를 원래의 인코딩 · BOM · 줄바꿈 규칙대로 바이트로 인코딩한다.
+pub fn encode_file_with_meta(
+    text: &str,
+    encoding: FileEncoding,
+    line_ending: LineEnding,
+) -> Result<Vec<u8>, std::io::Error> {
+    let normalized = match line_ending {
+        LineEnding::CrLf => text.replace("\r\n", "\n").replace('\n', "\r\n"),
+        LineEnding::Lf => text.replace("\r\n", "\n"),
+        LineEnding::Mixed => text.to_string(),
+    };
+    let clean = normalized.strip_prefix('\u{feff}').unwrap_or(&normalized);
+    match encoding {
+        FileEncoding::Utf8 => Ok(clean.as_bytes().to_vec()),
+        FileEncoding::Utf8Bom => {
+            let mut out = Vec::with_capacity(3 + clean.len());
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.extend_from_slice(clean.as_bytes());
+            Ok(out)
+        }
+        FileEncoding::Utf16LeBom => {
+            let mut out = vec![0xFF, 0xFE];
+            for u in clean.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            Ok(out)
+        }
+        FileEncoding::Utf16BeBom => {
+            let mut out = vec![0xFE, 0xFF];
+            for u in clean.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            Ok(out)
+        }
+        FileEncoding::AnsiCodePage => encode_acp_bytes(clean),
+    }
+}
+
+/// 원본 `PromptFile`/`AtomicFile` 규칙 — UTF-16 BOM / UTF-8 BOM / ACP(CP949) 를 디코딩한다.
+pub fn decode_file_bytes(data: &[u8]) -> Result<String, std::io::Error> {
+    decode_file_with_meta(data).map(|d| d.text)
+}
+
+#[cfg(windows)]
+fn decode_acp_bytes(data: &[u8]) -> (String, bool) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            src: *const u8,
+            src_len: i32,
+            dst: *mut u16,
+            dst_len: i32,
+        ) -> i32;
+    }
+    const CP_ACP: u32 = 0;
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    if data.is_empty() {
+        return (String::new(), false);
+    }
+    let Ok(len) = i32::try_from(data.len()) else {
+        return (String::from_utf8_lossy(data).into_owned(), true);
+    };
+    let strict_need = unsafe {
+        MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, data.as_ptr(), len, std::ptr::null_mut(), 0)
+    };
+    if strict_need > 0 {
+        let mut buf = vec![0u16; strict_need as usize];
+        let got = unsafe {
+            MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, data.as_ptr(), len, buf.as_mut_ptr(), strict_need)
+        };
+        if got > 0 {
+            buf.truncate(got as usize);
+            return (String::from_utf16_lossy(&buf), false);
+        }
+    }
+    let lossy_need = unsafe {
+        MultiByteToWideChar(CP_ACP, 0, data.as_ptr(), len, std::ptr::null_mut(), 0)
+    };
+    if lossy_need > 0 {
+        let mut buf = vec![0u16; lossy_need as usize];
+        let got = unsafe {
+            MultiByteToWideChar(CP_ACP, 0, data.as_ptr(), len, buf.as_mut_ptr(), lossy_need)
+        };
+        if got > 0 {
+            buf.truncate(got as usize);
+            return (String::from_utf16_lossy(&buf), true);
+        }
+    }
+    (String::from_utf8_lossy(data).into_owned(), true)
+}
+
+#[cfg(not(windows))]
+fn decode_acp_bytes(data: &[u8]) -> (String, bool) {
+    (String::from_utf8_lossy(data).into_owned(), true)
+}
+
+#[cfg(windows)]
+fn encode_acp_bytes(text: &str) -> Result<Vec<u8>, std::io::Error> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetACP() -> u32;
+        fn WideCharToMultiByte(
+            code_page: u32,
+            flags: u32,
+            src: *const u16,
+            src_len: i32,
+            dst: *mut u8,
+            dst_len: i32,
+            default_char: *const u8,
+            used_default_char: *mut i32,
+        ) -> i32;
+    }
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let acp = unsafe { GetACP() };
+    if acp == 65001 {
+        return Ok(text.as_bytes().to_vec());
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let Ok(wlen) = i32::try_from(wide.len()) else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "text too large"));
+    };
+    let mut used_default: i32 = 0;
+    let need = unsafe {
+        WideCharToMultiByte(
+            0,
+            0,
+            wide.as_ptr(),
+            wlen,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &mut used_default,
+        )
+    };
+    if need <= 0 || used_default != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "text contains characters not representable in system ANSI code page",
+        ));
+    }
+    let mut out = vec![0u8; need as usize];
+    let mut used2: i32 = 0;
+    let got = unsafe {
+        WideCharToMultiByte(
+            0,
+            0,
+            wide.as_ptr(),
+            wlen,
+            out.as_mut_ptr(),
+            need,
+            std::ptr::null(),
+            &mut used2,
+        )
+    };
+    if got <= 0 || used2 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "failed to encode text to system ANSI code page",
+        ));
+    }
+    out.truncate(got as usize);
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+fn encode_acp_bytes(text: &str) -> Result<Vec<u8>, std::io::Error> {
+    Ok(text.as_bytes().to_vec())
 }
 
 /// `delegate_task` 의 sub-agent 실행 seam — 테스트는 `set_delegate_runner` 로 fake 주입.
@@ -2074,9 +2816,9 @@ fn delegate_runner() -> &'static std::sync::Mutex<Option<DelegateFn>> {
     DELEGATE_RUNNER.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// `delegate_task` 실행 — `SubagentRunner` + sub-agent 루프.
-///
-/// 기본은 `agent::run_subagent`(프로바이더 backed). 테스트는 fake 주입.
+/// `delegate_task` 실행 — 격리 git 워크트리를 먼저 만들고 그 안에서 sub-agent 루프를 돌린 뒤
+/// 변경분을 커밋하고 `ParallelAgentTaskStore` (`.connect-code/agents.json`) 에 기록한다.
+#[allow(dead_code)]
 fn delegate_run(
     cwd: &Path,
     settings: Option<&crate::config::Settings>,
@@ -2084,13 +2826,30 @@ fn delegate_run(
     task_id: &str,
     objective: &str,
 ) -> Option<crate::multiedit::SubagentResult> {
-    let result = std::thread::scope(|s| {
+    delegate_run_with_meta(cwd, settings, agent, task_id, objective, &[], &[])
+}
+
+fn delegate_run_with_meta(
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+    agent: &str,
+    task_id: &str,
+    objective: &str,
+    write_scope: &[String],
+    depends_on: &[String],
+) -> Option<crate::multiedit::SubagentResult> {
+    let has_fake = delegate_runner().lock().unwrap().is_some();
+    if !has_fake && settings.is_none() {
+        return None;
+    }
+    let wm = crate::multiedit::WorktreeManager::new(cwd);
+    let (wt_dir, branch_opt) = wm.create_git_checked(task_id);
+    let (ok, out) = std::thread::scope(|s| {
         match s
             .spawn(|| {
                 let g = delegate_runner().lock().unwrap();
                 if let Some(f) = g.as_ref() {
-                    let (ok, out) = f(agent, task_id, objective);
-                    return Some((ok, out));
+                    return f(agent, task_id, objective);
                 }
                 drop(g);
                 let rt = match tokio::runtime::Builder::new_current_thread()
@@ -2098,27 +2857,137 @@ fn delegate_run(
                     .build()
                 {
                     Ok(rt) => rt,
-                    Err(e) => return Some((false, format!("delegate runtime failed: {e}"))),
+                    Err(e) => return (false, format!("delegate runtime failed: {e}")),
                 };
                 rt.block_on(async {
                     match settings {
-                        Some(s) => match crate::agent::run_subagent(s, objective).await {
-                            Ok(text) => Some((true, text)),
-                            Err(e) => Some((false, e.to_string())),
+                        Some(st) => match crate::agent::run_subagent(st, &wt_dir, objective).await {
+                            Ok(text) => (true, text),
+                            Err(e) => (false, e.to_string()),
                         },
-                        None => None,
+                        None => (false, "delegate_task requires engine settings".into()),
                     }
                 })
             })
             .join()
         {
             Ok(res) => res,
-            Err(_) => Some((false, "delegate worker thread panicked".to_string())),
+            Err(_) => (false, "delegate worker thread panicked".to_string()),
         }
     });
-    let (ok, out) = result?;
-    let runner = crate::multiedit::SubagentRunner::new(cwd);
-    Some(runner.run(agent, task_id, |_wt| (ok, out)))
+
+    let changed_paths = if branch_opt.is_some() {
+        crate::multiedit::WorktreeManager::commit_worktree(
+            &wt_dir,
+            &format!("connect-medit: {agent} ({task_id})"),
+        )
+    } else {
+        Vec::new()
+    };
+
+    let mut store = crate::p18_compact::ParallelAgentTaskStore::load(cwd);
+    store.add(crate::p18_compact::ParallelAgentTask {
+        id: task_id.to_string(),
+        title: objective.lines().next().unwrap_or(agent).to_string(),
+        objective: objective.to_string(),
+        status: if ok { "completed" } else { "failed" }.to_string(),
+        write_scope: write_scope.to_vec(),
+        changed_paths,
+        depends_on: depends_on.to_vec(),
+        blocked_on_deps: Vec::new(),
+    });
+    store.save(cwd);
+
+    Some(crate::multiedit::SubagentResult {
+        agent: agent.to_string(),
+        task_id: task_id.to_string(),
+        status: if ok { "completed" } else { "failed" }.to_string(),
+        worktree_path: wt_dir.to_string_lossy().into_owned(),
+        message: out.clone(),
+        error: if ok { None } else { Some(out) },
+        rounds: 1,
+        report: None,
+    })
+}
+
+/// 이 프로세스에서 돌고 있는 백그라운드 위임 — (작업 id, 스레드, 작업공간).
+type BackgroundJob = (String, std::thread::JoinHandle<()>, PathBuf);
+static BACKGROUND_JOBS: std::sync::Mutex<Vec<BackgroundJob>> = std::sync::Mutex::new(Vec::new());
+
+/// 작업 기록을 만들고 별도 스레드에서 하위 에이전트를 돌린다. 기록 id 를 돌려준다.
+#[allow(clippy::too_many_arguments)]
+fn spawn_background_delegate(
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+    title: &str,
+    agent: &str,
+    task_id: &str,
+    objective: &str,
+    write_scope: &[String],
+    depends_on: &[String],
+) -> String {
+    let mut store = crate::background::WorkerTaskStore::load(cwd);
+    let wid = store.create(title, objective);
+    let _ = store.append_output(&wid, &format!("started delegate agent '{agent}' ({task_id})"));
+    let (cwd_bg, settings_bg) = (cwd.to_path_buf(), settings.cloned());
+    let (agent_bg, objective_bg) = (agent.to_string(), objective.to_string());
+    let (wid_bg, task_bg) = (wid.clone(), task_id.to_string());
+    let (scope_bg, deps_bg) = (write_scope.to_vec(), depends_on.to_vec());
+    let handle = std::thread::spawn(move || {
+        let result = delegate_run_with_meta(
+            &cwd_bg,
+            settings_bg.as_ref(),
+            &agent_bg,
+            &task_bg,
+            &objective_bg,
+            &scope_bg,
+            &deps_bg,
+        );
+        let mut store = crate::background::WorkerTaskStore::load(&cwd_bg);
+        match result {
+            Some(r) => {
+                let _ = store.complete(&wid_bg, r.status == "completed", &r.message);
+            }
+            None => {
+                let _ = store.complete(&wid_bg, false, "delegate runner unavailable");
+            }
+        }
+    });
+    if let Ok(mut jobs) = BACKGROUND_JOBS.lock() {
+        jobs.push((wid.clone(), handle, cwd.to_path_buf()));
+    }
+    wid
+}
+
+/// 아직 끝나지 않은 백그라운드 위임 수.
+pub fn running_background_jobs() -> usize {
+    BACKGROUND_JOBS
+        .lock()
+        .map(|jobs| jobs.iter().filter(|(_, h, _)| !h.is_finished()).count())
+        .unwrap_or(0)
+}
+
+/// 프로세스를 끝내기 전에 백그라운드 위임을 기다린다 — 끝내면 스레드가 죽어 일이 사라진다.
+/// `limit` 이 지나거나 `stop` 이 참이면 남은 작업을 실패로 기록하고 그 수를 돌려준다.
+pub fn finish_background_jobs(limit: Duration, stop: &dyn Fn() -> bool) -> usize {
+    let deadline = Instant::now() + limit;
+    while running_background_jobs() > 0 && Instant::now() < deadline && !stop() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let Ok(mut jobs) = BACKGROUND_JOBS.lock() else {
+        return 0;
+    };
+    let mut unfinished = 0;
+    for (id, handle, workspace) in jobs.drain(..) {
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            unfinished += 1;
+            let mut store = crate::background::WorkerTaskStore::load(&workspace);
+            let _ = store.complete(&id, false, "실행이 끝나 작업을 마치지 못하고 중단했습니다.");
+        }
+    }
+    unfinished
 }
 
 /// 테스트용 — `delegate_task` 의 sub-agent 실행을 fake 로 교체한다.
@@ -2128,9 +2997,203 @@ pub fn set_delegate_runner(f: Option<DelegateFn>) {
 
 // ---------------------------------------------------------------- 헬퍼
 
-/// bash timeout — `None` 은 60초, 값은 10~600초로 고정.
+/// bash timeout — `None` 은 60초, 값은 1~600초로 고정.
 pub fn clamp_timeout(v: Option<u64>) -> u64 {
-    v.map(|t| t.clamp(10, 600)).unwrap_or(60)
+    v.map(|t| t.clamp(1, 600)).unwrap_or(60)
+}
+
+/// 셸 명령을 실행할 때 프로세스 트리를 함께 종료할 수 있도록 자식과 손자 프로세스를 정리한다 (`BUG-001` · `BUG-007`).
+pub fn kill_process_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("pkill")
+            .args(["-TERM", "-P", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct ChildJobGuard(isize);
+
+#[cfg(target_os = "windows")]
+impl ChildJobGuard {
+    fn attach(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct BasicLimitInfo {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+        #[repr(C)]
+        struct ExtendedLimitInfo {
+            basic: BasicLimitInfo,
+            io: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+        extern "system" {
+            fn CreateJobObjectW(attrs: *const core::ffi::c_void, name: *const u16) -> isize;
+            fn SetInformationJobObject(
+                job: isize,
+                class: u32,
+                info: *const core::ffi::c_void,
+                len: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+            fn TerminateJobObject(job: isize, exit_code: u32) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        unsafe {
+            let job = CreateJobObjectW(core::ptr::null(), core::ptr::null());
+            if job == 0 {
+                return None;
+            }
+            let mut info: ExtendedLimitInfo = core::mem::zeroed();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let _ = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info as *const _ as *const core::ffi::c_void,
+                core::mem::size_of::<ExtendedLimitInfo>() as u32,
+            );
+            let proc_handle = child.as_raw_handle() as isize;
+            if AssignProcessToJobObject(job, proc_handle) == 0 {
+                let _ = TerminateJobObject(job, 1);
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(ChildJobGuard(job))
+        }
+    }
+
+    fn terminate(&self) {
+        extern "system" {
+            fn TerminateJobObject(job: isize, exit_code: u32) -> i32;
+        }
+        if self.0 != 0 {
+            unsafe {
+                let _ = TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ChildJobGuard {
+    fn drop(&mut self) {
+        extern "system" {
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+/// 셸 실행 최대 수집 바이트(스트림당 머리 128KB + 꼬리 128KB) (`BUG-007`).
+const MAX_BASH_STREAM_COLLECT_BYTES: usize = 256 * 1024;
+const MAX_BASH_HALF_BYTES: usize = MAX_BASH_STREAM_COLLECT_BYTES / 2;
+
+struct BoundedLineCollector {
+    head: Vec<String>,
+    head_bytes: usize,
+    tail: std::collections::VecDeque<String>,
+    tail_bytes: usize,
+    omitted_lines: usize,
+    omitted_bytes: usize,
+    truncated: bool,
+}
+
+impl BoundedLineCollector {
+    fn new() -> Self {
+        Self {
+            head: Vec::new(),
+            head_bytes: 0,
+            tail: std::collections::VecDeque::new(),
+            tail_bytes: 0,
+            omitted_lines: 0,
+            omitted_bytes: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, line: String) {
+        let len = line.len().saturating_add(1);
+        if !self.truncated && self.head_bytes + len <= MAX_BASH_HALF_BYTES {
+            self.head_bytes += len;
+            self.head.push(line);
+            return;
+        }
+        self.truncated = true;
+        // 단일 줄이 너무 길면 꼬리 한도 안으로 잘라 저장해 메모리 폭증을 막는다.
+        let clipped = if line.len() > MAX_BASH_HALF_BYTES {
+            let cut: String = line.chars().take(MAX_BASH_HALF_BYTES / 2).collect();
+            self.omitted_bytes += line.len().saturating_sub(cut.len());
+            format!("{cut}…[line truncated]")
+        } else {
+            line
+        };
+        let c_len = clipped.len().saturating_add(1);
+        self.tail_bytes += c_len;
+        self.tail.push_back(clipped);
+        while self.tail_bytes > MAX_BASH_HALF_BYTES && self.tail.len() > 1 {
+            if let Some(old) = self.tail.pop_front() {
+                self.tail_bytes = self.tail_bytes.saturating_sub(old.len().saturating_add(1));
+                self.omitted_lines += 1;
+                self.omitted_bytes += old.len().saturating_add(1);
+            }
+        }
+    }
+
+    fn into_vec(mut self) -> Vec<String> {
+        if self.truncated && (self.omitted_lines > 0 || self.omitted_bytes > 0) {
+            self.head.push(format!(
+                "... [output truncated: omitted {} line(s) / {} bytes due to 256KB stream cap] ...",
+                self.omitted_lines, self.omitted_bytes
+            ));
+        }
+        self.head.extend(self.tail);
+        self.head
+    }
 }
 
 /// 스트리밍 셸 실행 결과 — 원본 `StreamedExecFile`.
@@ -2144,17 +3207,23 @@ pub struct BashStream {
     pub exit_code: i32,
     /// `timeout` 초과로 kill 여부.
     pub timed_out: bool,
+    /// 사용자/제어 채널 중지 요청으로 kill 여부 (`BUG-001`).
+    pub aborted: bool,
 }
 
-/// Windows PowerShell 5.1 은 리다이렉트된 출력을 콘솔 코드페이지(한국어 Windows 는 CP949)로
-/// 쓴다. 이 머리말로 UTF-8 출력을 지정한다. 별도 줄에 두어 사용자 명령의 오류 위치
-/// (`At line:1 char:N`)가 머리말 길이만큼 밀리지 않게 한다 — 대신 줄 번호가 1 늘어난다.
-pub const POWERSHELL_UTF8_PRELUDE: &str =
-    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8\n";
+/// Windows PowerShell 5.1 의 파일 cmdlet 은 인코딩을 **파일마다 보지 않는다**(읽기·쓰기는 ANSI,
+/// `>`·`Out-File` 은 UTF-16LE). 하나로 강제하면 한쪽 파일이 깨진다 — UTF-8 강제는 CP949 파일의
+/// 한글을 파괴했다 (`BUG-004`). 머리말은 `Get/Set/Add-Content` · `Import/Export-Csv` 가 대상 파일의
+/// 인코딩을 판별해 그대로 읽고 쓰게 하고, 새 파일은 UTF-8 로 만든다 (`BUG-011`).
+pub const POWERSHELL_PRELUDE: &str = include_str!("ps_prelude.ps1");
 
-/// PowerShell `-Command` 에 넘길 스크립트 — UTF-8 머리말 + 사용자 명령.
+/// PowerShell `-Command` 에 넘길 스크립트 — 머리말 + 사용자 명령 + 종료 코드 보존(`$LASTEXITCODE` ·
+/// `$?`, `BUG-020`). 마지막 명령의 성공 여부를 머리말 함수 호출이 가리지 않도록 명령은 그대로 둔다.
 pub fn powershell_script(command: &str) -> String {
-    format!("{POWERSHELL_UTF8_PRELUDE}{command}")
+    let prelude = POWERSHELL_PRELUDE.replace('\r', "");
+    format!(
+        "{prelude}\n$global:LASTEXITCODE=0\n{command}\nif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nif (-not $?) {{ exit 1 }}"
+    )
 }
 
 /// 자식 프로세스 출력 바이트를 문자열로 — UTF-8 이면 그대로, 아니면 (Windows) OEM 코드페이지로
@@ -2236,6 +3305,18 @@ pub fn run_bash_streamed(
     timeout: Duration,
     on_line: &mut dyn FnMut(&str, &str),
 ) -> BashStream {
+    run_bash_streamed_cancellable(command, cwd, timeout, None, None, on_line)
+}
+
+/// 취소/제어 파일/타임아웃(연속 출력 중 포함)/프로세스 트리 종료를 지원하는 셸 스트리밍 실행기 (`BUG-001` · `BUG-007`).
+pub fn run_bash_streamed_cancellable(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    control_file: Option<&Path>,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    on_line: &mut dyn FnMut(&str, &str),
+) -> BashStream {
     use std::sync::mpsc;
     let is_windows = cfg!(windows);
     let mut cmd = if is_windows {
@@ -2248,8 +3329,15 @@ pub fn run_bash_streamed(
         c
     };
     cmd.current_dir(cwd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -2260,12 +3348,16 @@ pub fn run_bash_streamed(
                 stderr: vec![msg],
                 exit_code: -1,
                 timed_out: false,
+                aborted: false,
             };
         }
     };
+    let child_pid = child.id();
+    #[cfg(target_os = "windows")]
+    let job_guard = ChildJobGuard::attach(&child);
+
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    // stdout/stderr 을 라인 단위로 채널로 — 메인이 순서대로 받아 콜백.
     let (tx, rx) = mpsc::channel::<(String, String)>();
     {
         let tx = tx.clone();
@@ -2279,92 +3371,132 @@ pub fn run_bash_streamed(
             read_console_lines(stderr, |l| tx.send(("stderr".into(), l)).is_ok());
         });
     }
-    drop(tx); // sender 종료 — reader 가 끝나면 채널도 종료.
+    drop(tx);
     let deadline = Instant::now() + timeout;
-    let mut stdout_lines: Vec<String> = Vec::new();
-    let mut stderr_lines: Vec<String> = Vec::new();
+    let mut stdout_col = BoundedLineCollector::new();
+    let mut stderr_col = BoundedLineCollector::new();
     let mut timed_out = false;
+    let mut aborted = false;
     let mut status: Option<std::process::ExitStatus> = None;
+    let mut last_abort_probe = Instant::now() - Duration::from_millis(100);
+
+    let kill_all = |ch: &mut std::process::Child| {
+        #[cfg(target_os = "windows")]
+        if let Some(ref j) = job_guard {
+            j.terminate();
+        }
+        kill_process_tree(child_pid);
+        let _ = ch.kill();
+        let _ = ch.wait();
+    };
+
     loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
+        // 연속 출력이 들어오는 중에도 중단/타임아웃을 놓치지 않도록 매 반복마다 확인한다 (`BUG-001` · `BUG-007`).
+        let is_aborted = cancel.map(|r| *r.borrow()).unwrap_or(false)
+            || (last_abort_probe.elapsed() >= Duration::from_millis(40) && {
+                last_abort_probe = Instant::now();
+                control_file
+                    .map(crate::control::has_pending_abort)
+                    .unwrap_or(false)
+            });
+        if is_aborted {
+            aborted = true;
+            kill_all(&mut child);
+            break;
+        }
+        if Instant::now() > deadline {
+            timed_out = true;
+            kill_all(&mut child);
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(35)) {
             Ok((stream, line)) => {
                 on_line(&stream, &line);
                 if stream == "stdout" {
-                    stdout_lines.push(line);
+                    stdout_col.push(line);
                 } else {
-                    stderr_lines.push(line);
+                    stderr_col.push(line);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // 폴링 — 종료 확인.
                 if let Ok(Some(s)) = child.try_wait() {
                     status = Some(s);
-                    // 남은 라인 drenage.
                     while let Ok((stream, line)) = rx.try_recv() {
                         on_line(&stream, &line);
                         if stream == "stdout" {
-                            stdout_lines.push(line);
+                            stdout_col.push(line);
                         } else {
-                            stderr_lines.push(line);
+                            stderr_col.push(line);
                         }
                     }
                     break;
                 }
-                if Instant::now() > deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                // 모든 reader 종료 — 남은 drenage 후 종료 확인.
                 while let Ok((stream, line)) = rx.try_recv() {
                     on_line(&stream, &line);
                     if stream == "stdout" {
-                        stdout_lines.push(line);
+                        stdout_col.push(line);
                     } else {
-                        stderr_lines.push(line);
+                        stderr_col.push(line);
                     }
                 }
                 if let Ok(Some(s)) = child.try_wait() {
                     status = Some(s);
-                    break;
-                }
-                if Instant::now() > deadline {
+                } else if Instant::now() > deadline {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
+                    kill_all(&mut child);
+                } else if let Ok(s) = child.wait() {
+                    status = Some(s);
                 }
+                break;
             }
         }
     }
-    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    let code = if timed_out || aborted {
+        -1
+    } else {
+        status.and_then(|s| s.code()).unwrap_or(-1)
+    };
     BashStream {
-        stdout: stdout_lines,
-        stderr: stderr_lines,
+        stdout: stdout_col.into_vec(),
+        stderr: stderr_col.into_vec(),
         exit_code: code,
         timed_out,
+        aborted,
     }
 }
 
 /// 셸 실행 — `run_bash_streamed` 호출(콜백 무시, 전체 수집). `timeout` 초과 시 kill.
 fn run_bash(command: &str, cwd: &Path, timeout: Duration) -> ToolOutcome {
-    let stream = run_bash_streamed(command, cwd, timeout, &mut |_, _| {});
+    run_bash_with_cancel(command, cwd, timeout, None, None).0
+}
+
+/// 취소·제어 파일을 감시하면서 bash 를 실행하고 `(ToolOutcome, aborted)` 를 반환한다 (`BUG-001` · `BUG-007`).
+pub fn run_bash_with_cancel(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    control_file: Option<&Path>,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> (ToolOutcome, bool) {
+    let stream = run_bash_streamed_cancellable(command, cwd, timeout, control_file, cancel, &mut |_, _| {});
     let stdout = stream.stdout.join("\n");
     let stderr = stream.stderr.join("\n");
     let code = stream.exit_code;
-    ToolOutcome {
-        ok: code == 0 && !stream.timed_out,
+    let outcome = ToolOutcome {
+        ok: code == 0 && !stream.timed_out && !stream.aborted,
         result: json!({
             "command": command,
             "exitCode": code,
             "stdout": stdout,
             "stderr": stderr,
             "timedOut": stream.timed_out,
+            "aborted": stream.aborted,
         }),
-        message: if stream.timed_out {
+        message: if stream.aborted {
+            "command aborted by user".into()
+        } else if stream.timed_out {
             format!("timeout after {}s", timeout.as_secs())
         } else if code == 0 {
             "command succeeded".into()
@@ -2372,7 +3504,8 @@ fn run_bash(command: &str, cwd: &Path, timeout: Duration) -> ToolOutcome {
             format!("exit {code}")
         },
         policy_denied: None,
-    }
+    };
+    (outcome, stream.aborted)
 }
 
 /// `cwd` 기준 상대 경로 해석 — 절대 경로는 그대로.
@@ -2406,25 +3539,89 @@ fn walk_files(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// glob 매칭 — `*`(연속, `/` 포함) · `?`(1자).
+/// glob 매칭 — `**/`(0개 이상 디렉터리), `*`, `?`, `{a,b}` 중괄호 전개 지원 (`BUG-011`).
+/// 패턴에 `/` 나 `**` 가 없으면 파일명 또는 전체 경로(`*.txt` → `sub/b.txt`)를 매칭해 기존 규약과 호환한다.
 fn glob_match(pattern: &str, path: &str) -> bool {
-    let p = pattern.as_bytes();
-    let s = path.as_bytes();
-    fn gm(p: &[u8], s: &[u8]) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    let pat = pat.trim_start_matches("./");
+    let target = path.replace('\\', "/");
+    let target = target.trim_start_matches("./");
+    for expanded in expand_glob_braces(pat) {
+        if glob_match_single(&expanded, target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn expand_glob_braces(pattern: &str) -> Vec<String> {
+    if let (Some(open), Some(close_rel)) = (pattern.find('{'), pattern[pattern.find('{').unwrap_or(0)..].find('}')) {
+        let close = open + close_rel;
+        let prefix = &pattern[..open];
+        let inner = &pattern[open + 1..close];
+        let suffix = &pattern[close + 1..];
+        let mut out = Vec::new();
+        for part in inner.split(',') {
+            let combined = format!("{prefix}{part}{suffix}");
+            out.extend(expand_glob_braces(&combined));
+        }
+        return out;
+    }
+    vec![pattern.to_string()]
+}
+
+fn glob_match_single(pattern: &str, path: &str) -> bool {
+    if !pattern.contains('/') && !pattern.contains("**") {
+        // 단일 segment 패턴 (`*.txt`, `Cargo.*`)은 전체 경로 또는 basename에 매칭.
+        let basename = path.rsplit('/').next().unwrap_or(path);
+        return wildcard_match(pattern, basename) || wildcard_match(pattern, path);
+    }
+    let p_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let s_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    fn match_segs(p: &[&str], s: &[&str]) -> bool {
         match (p.first(), s.first()) {
             (None, None) => true,
-            (Some(b'*'), _) => p[1..].is_empty() || gm(&p[1..], s) || (s.len() > 0 && gm(p, &s[1..])),
-            (Some(c), Some(sc)) if *c == b'?' || *c == *sc => gm(&p[1..], &s[1..]),
+            (Some(&"**"), _) => {
+                match_segs(&p[1..], s) || (!s.is_empty() && match_segs(p, &s[1..]))
+            }
+            (Some(ps), Some(ss)) => wildcard_match(ps, ss) && match_segs(&p[1..], &s[1..]),
             _ => false,
         }
     }
-    gm(p, s)
+    match_segs(&p_segs, &s_segs)
 }
 
-/// 워크스페이스 텍스트 검색 — 200개 상한, 바이너리·대형 파일 스킵.
-fn grep_workspace(cwd: &Path, pattern: &str) -> (Vec<Value>, usize, bool) {
+fn wildcard_match(pat: &str, text: &str) -> bool {
+    let p = pat.as_bytes();
+    let s = text.as_bytes();
+    fn wm(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => p[1..].is_empty() || wm(&p[1..], s) || (!s.is_empty() && wm(p, &s[1..])),
+            (Some(c), Some(sc)) if *c == b'?' || *c == *sc => wm(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    wm(p, s)
+}
+
+/// 워크스페이스 정규식 텍스트 검색 (`BUG-011`) — 200개 상한, 바이너리·대형 파일 스킵, 인코딩 보존 디코딩.
+fn grep_workspace_in(
+    cwd: &Path,
+    root: &Path,
+    pattern: &str,
+    case_sensitive: bool,
+) -> Result<(Vec<Value>, usize, bool), String> {
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|e| e.to_string())?;
     let mut files: Vec<PathBuf> = Vec::new();
-    walk_files(cwd, &mut files);
+    if root.is_file() {
+        files.push(root.to_path_buf());
+    } else {
+        walk_files(root, &mut files);
+    }
     let mut matches: Vec<Value> = Vec::new();
     let mut scanned = 0usize;
     let mut truncated = false;
@@ -2444,15 +3641,23 @@ fn grep_workspace(cwd: &Path, pattern: &str) -> (Vec<Value>, usize, bool) {
             Ok(d) => d,
             Err(_) => continue,
         };
-        // 바이너리 감지 — 앞 8KB에 null byte.
-        if data.iter().take(8192).any(|&b| b == 0) {
+        // UTF-16 BOM이 없는 파일에서만 null-byte 바이너리 스킵.
+        let is_u16 = data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]);
+        if !is_u16 && data.iter().take(8192).any(|&b| b == 0) {
             continue;
         }
-        let text = String::from_utf8_lossy(&data);
-        let rel = f.strip_prefix(cwd).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let text = match decode_file_with_meta(&data) {
+            Ok(d) => d.text,
+            Err(_) => String::from_utf8_lossy(&data).into_owned(),
+        };
+        let rel = f
+            .strip_prefix(cwd)
+            .unwrap_or(f.as_path())
+            .to_string_lossy()
+            .replace('\\', "/");
         scanned += 1;
         for (i, line) in text.lines().enumerate() {
-            if line.contains(pattern) {
+            if re.is_match(line) {
                 matches.push(json!({
                     "path": rel,
                     "line": i + 1,
@@ -2465,7 +3670,7 @@ fn grep_workspace(cwd: &Path, pattern: &str) -> (Vec<Value>, usize, bool) {
             }
         }
     }
-    (matches, scanned, truncated)
+    Ok((matches, scanned, truncated))
 }
 
 /// 패치의 대상 파일 — `+++ ` 줄에서.
@@ -2479,14 +3684,17 @@ fn patch_target(patch: &str) -> Option<String> {
     None
 }
 
-/// unified diff 적용 — hunk 검증 후 교체(상단부터 하단 순).
+/// unified diff 적용 — hunk 검증 후 교체(상단부터 하단 순, 끝 줄바꿈 보존).
 fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
     struct Hunk {
         old_start: usize,
         old: Vec<String>,
         new: Vec<String>,
     }
-    let lines: Vec<&str> = patch.lines().collect();
+    let norm_content = content.replace("\r\n", "\n");
+    let had_trailing_nl = norm_content.ends_with('\n');
+    let norm_patch = patch.replace("\r\n", "\n");
+    let lines: Vec<&str> = norm_patch.lines().collect();
     let mut hunks: Vec<Hunk> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -2530,7 +3738,7 @@ fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
     if hunks.is_empty() {
         return Err("no hunks in patch".into());
     }
-    let mut file_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+    let mut file_lines: Vec<String> = norm_content.lines().map(|s| s.to_string()).collect();
     // 하단 hunk부터 — 위치 보존.
     for h in hunks.iter().rev() {
         let start = h.old_start.saturating_sub(1);
@@ -2544,7 +3752,198 @@ fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
             file_lines.splice(start..end, h.new.iter().cloned());
         }
     }
-    Ok(file_lines.join("\n"))
+    let mut out = file_lines.join("\n");
+    if had_trailing_nl && !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// 혼재된 줄바꿈(CRLF + LF) 파일에서 손대지 않은 줄의 줄바꿈을 보존하며 검색·치환한다 (`R-20`).
+fn apply_mixed_edit(raw_text: &str, search_lf: &str, replace_lf: &str, replace_all: bool) -> String {
+    if search_lf.is_empty() {
+        return raw_text.to_string();
+    }
+    let mut lf_text = String::with_capacity(raw_text.len());
+    let mut lf_to_raw: Vec<usize> = Vec::with_capacity(raw_text.len() + 1);
+    let raw_bytes = raw_text.as_bytes();
+    let mut pos = 0usize;
+    while pos < raw_bytes.len() {
+        if raw_bytes[pos] == b'\r' && pos + 1 < raw_bytes.len() && raw_bytes[pos + 1] == b'\n' {
+            lf_text.push('\n');
+            lf_to_raw.push(pos);
+            pos += 2;
+            continue;
+        }
+        let ch = raw_text[pos..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        let start_byte = lf_text.len();
+        lf_text.push(ch);
+        let added = lf_text.len() - start_byte;
+        for b in 0..added {
+            lf_to_raw.push(pos + b);
+        }
+        pos += ch_len;
+    }
+    lf_to_raw.push(raw_bytes.len());
+
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut scan = 0usize;
+    while let Some(rel) = lf_text[scan..].find(search_lf) {
+        let s = scan + rel;
+        let e = s + search_lf.len();
+        spans.push((lf_to_raw[s], lf_to_raw[e]));
+        if !replace_all {
+            break;
+        }
+        scan = e.max(s + 1);
+    }
+    if spans.is_empty() {
+        return raw_text.to_string();
+    }
+    let mut out = String::with_capacity(raw_text.len());
+    let mut prev = 0usize;
+    for (rs, re) in spans {
+        out.push_str(&raw_text[prev..rs]);
+        let matched_raw = &raw_text[rs..re];
+        let use_crlf = matched_raw.contains("\r\n") && {
+            let mb = matched_raw.as_bytes();
+            !mb.iter().enumerate().any(|(i, &b)| b == b'\n' && (i == 0 || mb[i - 1] != b'\r'))
+        };
+        if use_crlf {
+            out.push_str(&replace_lf.replace('\n', "\r\n"));
+        } else {
+            out.push_str(replace_lf);
+        }
+        prev = re;
+    }
+    out.push_str(&raw_text[prev..]);
+    out
+}
+
+/// 혼재된 줄바꿈(CRLF + LF) 파일에서 unified diff 를 적용하면서 건드리지 않은 줄의 끝을 보존한다 (`R-20`).
+fn apply_patch_preserving_mixed(raw_text: &str, patch: &str) -> Result<String, String> {
+    struct LineItem {
+        text: String,
+        ending: &'static str,
+    }
+    struct Hunk {
+        old_start: usize,
+        old: Vec<String>,
+        new: Vec<String>,
+    }
+    let mut items: Vec<LineItem> = Vec::new();
+    let mut rest = raw_text;
+    while !rest.is_empty() {
+        if let Some(pos) = rest.find('\n') {
+            if pos > 0 && rest.as_bytes()[pos - 1] == b'\r' {
+                items.push(LineItem {
+                    text: rest[..pos - 1].to_string(),
+                    ending: "\r\n",
+                });
+            } else {
+                items.push(LineItem {
+                    text: rest[..pos].to_string(),
+                    ending: "\n",
+                });
+            }
+            rest = &rest[pos + 1..];
+        } else {
+            items.push(LineItem {
+                text: rest.to_string(),
+                ending: "",
+            });
+            break;
+        }
+    }
+
+    let norm_patch = patch.replace("\r\n", "\n");
+    let lines: Vec<&str> = norm_patch.lines().collect();
+    let mut hunks: Vec<Hunk> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(header) = line.strip_prefix("@@") {
+            let old_part = header.split('+').next().unwrap_or("").trim();
+            let start: usize = old_part
+                .trim_start_matches('-')
+                .split(',')
+                .next()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(1);
+            i += 1;
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            while i < lines.len() && !lines[i].starts_with("@@") {
+                let l = lines[i];
+                match l.chars().next() {
+                    Some(' ') => {
+                        if let Some(c) = l.strip_prefix(' ') {
+                            old.push(c.to_string());
+                            new.push(c.to_string());
+                        }
+                    }
+                    Some('-') => old.push(l[1..].to_string()),
+                    Some('+') => new.push(l[1..].to_string()),
+                    _ => {}
+                }
+                i += 1;
+            }
+            hunks.push(Hunk { old_start: start, old, new });
+        } else {
+            i += 1;
+        }
+    }
+    if hunks.is_empty() {
+        return Err("no hunks in patch".into());
+    }
+    for h in hunks.iter().rev() {
+        let start = h.old_start.saturating_sub(1);
+        let end = start + h.old.len();
+        if !h.old.is_empty() {
+            if items.len() < end
+                || !items[start..end]
+                    .iter()
+                    .zip(h.old.iter())
+                    .all(|(it, o)| &it.text == o)
+            {
+                return Err(format!("hunk at line {} does not match file", h.old_start));
+            }
+        }
+        let default_end = items
+            .get(start)
+            .map(|it| it.ending)
+            .filter(|e| !e.is_empty())
+            .unwrap_or("\n");
+        let rep: Vec<LineItem> = h
+            .new
+            .iter()
+            .enumerate()
+            .map(|(k, t)| {
+                let ending = items
+                    .get(start + k)
+                    .filter(|_| k < h.old.len())
+                    .map(|it| it.ending)
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or(default_end);
+                LineItem {
+                    text: t.clone(),
+                    ending,
+                }
+            })
+            .collect();
+        items.splice(start..end, rep);
+    }
+    let mut out = String::with_capacity(raw_text.len() + 64);
+    for (idx, it) in items.iter().enumerate() {
+        out.push_str(&it.text);
+        if idx + 1 < items.len() && it.ending.is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str(it.ending);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2895,6 +4294,15 @@ mod tests {
     }
 
     #[test]
+    fn a_worktree_may_read_its_project_but_nothing_above_it() {
+        let project = Path::new("home").join("project");
+        let worktree = project.join(".connect-code").join("worktrees").join("task-1");
+        assert_eq!(worktree_project(&worktree), Some(project.clone()));
+        assert_eq!(worktree_project(&project), None);
+        assert_eq!(worktree_project(&project.join("worktrees").join("task-1")), None);
+    }
+
+    #[test]
     fn read_only_denies_write() {
         let dir = ws();
         let out = execute(
@@ -2931,7 +4339,8 @@ mod tests {
     #[test]
     fn bash_timeout_clamped() {
         assert_eq!(clamp_timeout(None), 60);
-        assert_eq!(clamp_timeout(Some(5)), 10);
+        assert_eq!(clamp_timeout(Some(0)), 1);
+        assert_eq!(clamp_timeout(Some(5)), 5);
         assert_eq!(clamp_timeout(Some(300)), 300);
         assert_eq!(clamp_timeout(Some(9999)), 600);
     }
@@ -3536,5 +4945,176 @@ mod tests {
             assert_eq!(r.agent, "explore");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_supports_double_star_braces_and_path_scope() {
+        let dir = ws();
+        std::fs::create_dir_all(dir.join("src").join("sub")).unwrap();
+        std::fs::write(dir.join("root.rs"), "fn r() {}").unwrap();
+        std::fs::write(dir.join("src").join("a.rs"), "fn a() {}").unwrap();
+        std::fs::write(dir.join("src").join("sub").join("b.toml"), "k = 1").unwrap();
+
+        let out_rs = execute("glob", &json!({ "pattern": "**/*.rs" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(out_rs.ok);
+        let paths = out_rs.result["paths"].as_array().unwrap();
+        assert!(paths.iter().any(|p| p == "root.rs"), "** must match 0 dirs");
+        assert!(paths.iter().any(|p| p == "src/a.rs"));
+
+        let out_brace = execute("glob", &json!({ "pattern": "**/*.{rs,toml}" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(out_brace.ok);
+        let bpaths = out_brace.result["paths"].as_array().unwrap();
+        assert!(bpaths.iter().any(|p| p == "src/sub/b.toml"));
+
+        let out_sub = execute("glob", &json!({ "pattern": "*.toml", "path": "src" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(out_sub.ok);
+        assert_eq!(out_sub.result["paths"].as_array().unwrap(), &vec![json!("src/sub/b.toml")]);
+
+        let out_missing = execute("glob", &json!({ "pattern": "*", "path": "does-not-exist" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(!out_missing.ok);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_supports_regex_path_scope_and_invalid_regex_error() {
+        let dir = ws();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("top.txt"), "fn top_fn()\n").unwrap();
+        std::fs::write(dir.join("src").join("mod.rs"), "pub fn helper_one() {}\n").unwrap();
+        // UTF-16LE BOM file
+        let mut u16_bytes = vec![0xFFu8, 0xFE];
+        for ch in "fn wide_target\n".encode_utf16() {
+            u16_bytes.extend_from_slice(&ch.to_le_bytes());
+        }
+        std::fs::write(dir.join("src").join("wide.txt"), u16_bytes).unwrap();
+
+        let re_out = execute("grep", &json!({ "pattern": "fn\\s+helper_one", "path": "src" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(re_out.ok, "{}", re_out.message);
+        let ms = re_out.result["matches"].as_array().unwrap();
+        assert_eq!(ms.len(), 1);
+        assert_eq!(ms[0]["path"], "src/mod.rs");
+
+        let wide_out = execute("grep", &json!({ "pattern": "wide_target", "path": "src" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(wide_out.ok);
+        assert_eq!(wide_out.result["matches"].as_array().unwrap().len(), 1);
+
+        let bad_re = execute("grep", &json!({ "pattern": "[unclosed" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(!bad_re.ok);
+
+        let bad_path = execute("grep", &json!({ "pattern": "fn", "path": "missing_dir" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(!bad_path.ok);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r07_r08_camel_case_and_snake_case_tool_inputs() {
+        let dir = ws();
+        let store = crate::context_store::ContextStore::open(&dir).unwrap();
+        let art_id = store
+            .store("", "test", "read_file", "code", "line1\nline2\nline3\nline4", "")
+            .unwrap();
+
+        let camel = execute(
+            "context_restore",
+            &json!({ "artifactId": art_id, "lineStart": 2, "lineEnd": 3 }),
+            &dir,
+            PermissionMode::ReadOnly,
+            None,
+        );
+        assert!(camel.ok, "camelCase context_restore failed: {}", camel.message);
+        let camel_text = camel.result["content"].as_str().unwrap_or("");
+        assert!(camel_text.contains("line2") && camel_text.contains("line3"));
+
+        let snake = execute(
+            "context_restore",
+            &json!({ "artifact_id": art_id, "line_start": 2, "line_end": 3 }),
+            &dir,
+            PermissionMode::ReadOnly,
+            None,
+        );
+        assert!(snake.ok, "snake_case context_restore failed: {}", snake.message);
+        assert_eq!(snake.result["content"], camel.result["content"]);
+
+        std::fs::write(dir.join("grep_ci.txt"), "hello world\n").unwrap();
+        let ci = execute(
+            "grep",
+            &json!({ "pattern": "HELLO", "caseSensitive": false }),
+            &dir,
+            PermissionMode::ReadOnly,
+            None,
+        );
+        assert!(ci.ok, "camelCase grep caseSensitive failed: {}", ci.message);
+        assert_eq!(ci.result["matches"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r13_windows_reserved_and_trailing_dot_space_paths_rejected() {
+        let dir = ws();
+        for bad in ["CON", "NUL.txt", "foo.", "bar "] {
+            let out = execute(
+                "write_file",
+                &json!({ "path": bad, "content": "x" }),
+                &dir,
+                PermissionMode::WorkspaceWrite,
+                None,
+            );
+            assert!(!out.ok, "dangerous path '{bad}' should be rejected");
+        }
+        let ok = execute(
+            "write_file",
+            &json!({ "path": "ok.txt", "content": "x" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(ok.ok, "normal path should succeed: {}", ok.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r20_mixed_line_endings_preserved_on_edit_and_patch() {
+        let dir = ws();
+        let f = dir.join("mixed.txt");
+        std::fs::write(&f, b"a\r\nb\nc\r\nd\n").unwrap();
+
+        let edited = execute(
+            "edit_file",
+            &json!({ "path": "mixed.txt", "search": "c", "replace": "c2" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(edited.ok, "mixed edit_file failed: {}", edited.message);
+        assert_eq!(std::fs::read(&f).unwrap(), b"a\r\nb\nc2\r\nd\n");
+
+        let diff = "--- a/mixed.txt\n+++ b/mixed.txt\n@@ -1,4 +1,4 @@\n a\n-b\n+b2\n c2\n d\n";
+        let patched = execute(
+            "patch_file",
+            &json!({ "patch": diff }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(patched.ok, "mixed patch_file failed: {}", patched.message);
+        assert_eq!(std::fs::read(&f).unwrap(), b"a\r\nb2\nc2\r\nd\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_tool_definitions_fit_under_8k_budget() {
+        let defs = visible_definitions_compact(VisibilityMode::Full);
+        assert!(defs.len() <= 10);
+        let tokens = crate::compact::estimate_tools_tokens(&defs);
+        assert!(tokens < 2_500, "compact tool tokens should stay under 2500, got {tokens}");
+        let ro = visible_definitions_compact(VisibilityMode::ReadOnly);
+        assert!(ro.iter().all(|d| {
+            let n = d["function"]["name"].as_str().unwrap_or("");
+            matches!(n, "read_file" | "glob" | "grep" | "list_dir")
+        }));
     }
 }

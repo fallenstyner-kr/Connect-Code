@@ -157,79 +157,604 @@ pub fn docx_read(path: &Path) -> CoworkResult {
 
 // ---------------------------------------------------------------- pdf
 
-/// .pdf 생성 — 원본 `cowork/document` 의 pdf 생성.
-/// 단일 페이지, Helvetica, 줄 단위로 배치.
-pub fn pdf_create(path: &Path, lines: &[Value]) -> CoworkResult {
-    let text_lines: Vec<String> = lines
-        .iter()
-        .filter_map(|l| l.as_str().map(|s| s.to_string()))
-        .collect();
-    if text_lines.is_empty() {
-        return CoworkResult::err("pdf_create requires at least one line");
-    }
-    // 콘텐츠 스트림 — 각 줄을 y 로 내리며 배치.
-    let mut content = String::from("BT\n/F1 12 Tf\n14 TL\n");
-    let mut y = 720.0;
-    for line in &text_lines {
-        let esc = pdf_escape(line);
-        content.push_str(&format!("1 0 0 1 72 {y} Tm ({esc}) Tj\n"));
-        y -= 14.0;
-    }
-    content.push_str("ET\n");
-    let content_len = content.len();
+const PDF_FONT_SIZE: f64 = 11.0;
+/// 본문 폭 (612pt 용지 − 좌우 여백 56pt).
+const PDF_TEXT_WIDTH: f64 = 500.0;
+const PDF_LINES_PER_PAGE: usize = 46;
 
-    let objects: Vec<String> = vec![
-        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".into(),
-        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".into(),
-        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".into(),
-        format!("4 0 obj\n<< /Length {content_len} >>\nstream\n{content}endstream\nendobj\n"),
-        "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".into(),
+/// Helvetica 의 ASCII 32~126 글자 폭 (Adobe AFM, 1000 단위).
+#[rustfmt::skip]
+const HELVETICA_WIDTHS: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+];
+
+/// 폭에 맞춰 줄을 나눈다 — 가능하면 낱말 경계에서.
+fn wrap_pdf_line(line: &str, width_of: &dyn Fn(char) -> f64) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current: Vec<char> = Vec::new();
+    let mut width = 0.0;
+    for ch in line.chars() {
+        let w = width_of(ch);
+        if width + w > PDF_TEXT_WIDTH && !current.is_empty() {
+            let space = current.iter().rposition(|c| *c == ' ').filter(|i| *i > 0);
+            let rest = match space {
+                Some(i) => current.split_off(i + 1),
+                None => Vec::new(),
+            };
+            out.push(current.iter().collect::<String>().trim_end().to_string());
+            current = rest;
+            width = current.iter().map(|c| width_of(*c)).sum();
+            if width + w > PDF_TEXT_WIDTH && !current.is_empty() {
+                out.push(current.iter().collect());
+                current = Vec::new();
+                width = 0.0;
+            }
+        }
+        current.push(ch);
+        width += w;
+    }
+    if !current.is_empty() || out.is_empty() {
+        out.push(current.iter().collect());
+    }
+    out
+}
+
+/// 조판 결과 — 줄마다 출력 연산, 글꼴 객체, 대체한 글자.
+struct PdfLayout {
+    /// 줄 하나 = `Tm` 뒤에 붙는 연산들.
+    lines: Vec<String>,
+    /// 3번부터 차례로 붙는 객체 본문.
+    font_objects: Vec<Vec<u8>>,
+    /// 페이지의 `/Font` 자원.
+    font_resources: String,
+    font_names: Vec<String>,
+    unsupported: Vec<char>,
+}
+
+fn layout_helvetica(lines: &[String]) -> PdfLayout {
+    let width_of = |c: char| {
+        let units = HELVETICA_WIDTHS.get((c as usize).wrapping_sub(32)).copied().unwrap_or(556);
+        units as f64 * PDF_FONT_SIZE / 1000.0
+    };
+    let lines = lines
+        .iter()
+        .flat_map(|l| wrap_pdf_line(l, &width_of))
+        .map(|l| format!("({}) Tj", pdf_escape(&l)))
+        .collect();
+    PdfLayout {
+        lines,
+        font_objects: vec![b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec()],
+        font_resources: "/F1 3 0 R".into(),
+        font_names: vec!["Helvetica".into()],
+        unsupported: Vec::new(),
+    }
+}
+
+/// 글꼴을 넣는 조판에서 쓰는 글꼴 하나.
+struct UsedFont {
+    font: crate::pdf_font::TrueType,
+    name: String,
+    /// 글리프 → 원래 글자 (복사·검색·읽기용).
+    glyphs: std::collections::BTreeMap<u16, char>,
+}
+
+/// 필요한 글꼴을 차례로 열어 글자를 배정한다.
+struct FontSet {
+    pending: std::vec::IntoIter<std::path::PathBuf>,
+    open: Vec<UsedFont>,
+    chosen: std::collections::HashMap<char, Option<(usize, u16)>>,
+}
+
+impl FontSet {
+    fn new(candidates: Vec<std::path::PathBuf>) -> Self {
+        FontSet { pending: candidates.into_iter(), open: Vec::new(), chosen: Default::default() }
+    }
+
+    fn find(&mut self, ch: char) -> Option<(usize, u16)> {
+        if let Some(found) = self.chosen.get(&ch) {
+            return *found;
+        }
+        let mut found = self
+            .open
+            .iter()
+            .enumerate()
+            .find_map(|(i, used)| used.font.glyph(ch).map(|g| (i, g)));
+        while found.is_none() {
+            let Some(path) = self.pending.next() else { break };
+            let Some(font) = std::fs::read(&path).ok().and_then(crate::pdf_font::TrueType::parse) else {
+                continue;
+            };
+            let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            found = font.glyph(ch).map(|g| (self.open.len(), g));
+            self.open.push(UsedFont { font, name, glyphs: Default::default() });
+        }
+        if let Some((index, glyph)) = found {
+            self.open[index].glyphs.entry(glyph).or_insert(ch);
+        }
+        self.chosen.insert(ch, found);
+        found
+    }
+}
+
+fn zlib(data: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).and_then(|_| encoder.finish()).map_err(|e| e.to_string())
+}
+
+fn stream_object(extra: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    let packed = zlib(data)?;
+    let mut out = format!("<< /Length {} /Filter /FlateDecode{extra} >>\nstream\n", packed.len()).into_bytes();
+    out.extend(packed);
+    out.extend_from_slice(b"\nendstream");
+    Ok(out)
+}
+
+fn to_unicode_cmap(glyphs: &std::collections::BTreeMap<u16, char>) -> String {
+    let mut out = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+    );
+    let pairs: Vec<(&u16, &char)> = glyphs.iter().collect();
+    for block in pairs.chunks(100) {
+        out.push_str(&format!("{} beginbfchar\n", block.len()));
+        for (glyph, ch) in block {
+            let mut units = [0u16; 2];
+            let hex: String = ch.encode_utf16(&mut units).iter().map(|u| format!("{u:04X}")).collect();
+            out.push_str(&format!("<{glyph:04X}> <{hex}>\n"));
+        }
+        out.push_str("endbfchar\n");
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    out
+}
+
+/// 글꼴 하나의 객체 5개 (Type0 · CIDFont · 설명 · 글꼴 파일 · ToUnicode). `first` 는 첫 객체 번호.
+fn embedded_font_objects(index: usize, used: &UsedFont, first: usize) -> Result<Vec<Vec<u8>>, String> {
+    let glyphs: std::collections::BTreeSet<u16> = used.glyphs.keys().copied().collect();
+    let file = used
+        .font
+        .subset(&glyphs)
+        .ok_or_else(|| format!("글꼴 {} 에서 글자를 꺼내지 못했습니다", used.name))?;
+    let metrics = used
+        .font
+        .metrics()
+        .ok_or_else(|| format!("글꼴 {} 의 치수를 읽지 못했습니다", used.name))?;
+    // 부분집합 글꼴 이름에는 대문자 6자리 표식이 붙는다.
+    let tag: String = (0..6).map(|i| (b'A' + ((index + i * 7) % 26) as u8) as char).collect();
+    let name = format!("{tag}+{}", used.name);
+    let widths: String = glyphs.iter().map(|g| format!("{g} [{}] ", used.font.width(*g))).collect();
+    let [x0, y0, x1, y1] = metrics.bbox;
+    Ok(vec![
+        format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H /DescendantFonts [{} 0 R] /ToUnicode {} 0 R >>",
+            first + 1,
+            first + 4
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /CIDToGIDMap /Identity /DW 1000 /W [{}] >>",
+            first + 2,
+            widths.trim_end()
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /FontDescriptor /FontName /{name} /Flags 4 /FontBBox [{x0} {y0} {x1} {y1}] /ItalicAngle 0 /Ascent {} /Descent {} /CapHeight {} /StemV 80 /FontFile2 {} 0 R >>",
+            metrics.ascent,
+            metrics.descent,
+            metrics.cap_height,
+            first + 3
+        )
+        .into_bytes(),
+        stream_object(&format!(" /Length1 {}", file.len()), &file)?,
+        stream_object("", to_unicode_cmap(&used.glyphs).as_bytes())?,
+    ])
+}
+
+fn layout_embedded(lines: &[String], candidates: Vec<std::path::PathBuf>) -> Result<PdfLayout, String> {
+    let mut fonts = FontSet::new(candidates);
+    let mut unsupported: Vec<char> = Vec::new();
+    // 넣을 글꼴에 없는 글자는 '?' 로 바꾸고 결과에 알린다.
+    let mut replaced: Vec<String> = Vec::new();
+    for line in lines {
+        let mut text = String::new();
+        for ch in line.chars() {
+            if ch == ' ' || fonts.find(ch).is_some() {
+                text.push(ch);
+            } else {
+                if !unsupported.contains(&ch) {
+                    unsupported.push(ch);
+                }
+                text.push('?');
+            }
+        }
+        replaced.push(text);
+    }
+    fonts.find(' ');
+    fonts.find('?');
+    if fonts.open.iter().all(|f| f.glyphs.is_empty()) {
+        return Err(
+            "이 컴퓨터에서 PDF에 넣을 수 있는 글꼴(TrueType)을 찾지 못해, 한글 등 비ASCII 문서를 만들 수 없습니다."
+                .to_string(),
+        );
+    }
+    let widths: std::collections::HashMap<char, f64> = fonts
+        .chosen
+        .iter()
+        .filter_map(|(c, found)| {
+            let (index, glyph) = (*found)?;
+            Some((*c, fonts.open[index].font.width(glyph) as f64 * PDF_FONT_SIZE / 1000.0))
+        })
+        .collect();
+    let width_of = |c: char| widths.get(&c).copied().unwrap_or(PDF_FONT_SIZE);
+    let wrapped: Vec<String> = replaced.iter().flat_map(|l| wrap_pdf_line(l, &width_of)).collect();
+
+    // 실제로 쓰인 글꼴만 넣고, 번호를 다시 매긴다.
+    let used: Vec<usize> = (0..fonts.open.len()).filter(|i| !fonts.open[*i].glyphs.is_empty()).collect();
+    let mut out_lines = Vec::with_capacity(wrapped.len());
+    for line in &wrapped {
+        let mut ops = String::new();
+        let mut run: Option<(usize, String)> = None;
+        for ch in line.chars() {
+            let Some((index, glyph)) = fonts.find(ch) else { continue };
+            let slot = used.iter().position(|i| *i == index).unwrap_or(0) + 1;
+            match &mut run {
+                Some((current, hex)) if *current == slot => hex.push_str(&format!("{glyph:04X}")),
+                _ => {
+                    if let Some((current, hex)) = run.take() {
+                        ops.push_str(&format!("/F{current} 11 Tf <{hex}> Tj "));
+                    }
+                    run = Some((slot, format!("{glyph:04X}")));
+                }
+            }
+        }
+        if let Some((current, hex)) = run {
+            ops.push_str(&format!("/F{current} 11 Tf <{hex}> Tj"));
+        }
+        out_lines.push(ops.trim_end().to_string());
+    }
+    let mut font_objects = Vec::new();
+    let mut resources = Vec::new();
+    let mut names = Vec::new();
+    for (slot, index) in used.iter().enumerate() {
+        let first = 3 + font_objects.len();
+        resources.push(format!("/F{} {first} 0 R", slot + 1));
+        names.push(fonts.open[*index].name.clone());
+        font_objects.extend(embedded_font_objects(slot, &fonts.open[*index], first)?);
+    }
+    Ok(PdfLayout {
+        lines: out_lines,
+        font_objects,
+        font_resources: resources.join(" "),
+        font_names: names,
+        unsupported,
+    })
+}
+
+/// 카탈로그·페이지를 붙여 파일 바이트와 쪽 수를 만든다.
+fn assemble_pdf(layout: &PdfLayout) -> (Vec<u8>, usize) {
+    let chunks: Vec<&[String]> = layout.lines.chunks(PDF_LINES_PER_PAGE).collect();
+    let first_page = 3 + layout.font_objects.len();
+    let kids: Vec<String> = (0..chunks.len()).map(|i| format!("{} 0 R", first_page + i * 2)).collect();
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), chunks.len()).into_bytes(),
     ];
-    // xref 오프셋 계산.
-    let mut pdf = String::from("%PDF-1.4\n");
-    let mut offsets: Vec<usize> = Vec::new();
-    for obj in &objects {
+    objects.extend(layout.font_objects.iter().cloned());
+    for (index, chunk) in chunks.iter().enumerate() {
+        let content_id = first_page + index * 2 + 1;
+        let mut content = format!("BT\n/F1 {PDF_FONT_SIZE} Tf\n14.5 TL\n");
+        let mut y = 738.0f64;
+        for ops in *chunk {
+            content.push_str(&format!("1 0 0 1 56 {y:.1} Tm {ops}\n"));
+            y -= 14.5;
+        }
+        content.push_str("ET\n");
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content_id} 0 R /Resources << /Font << {} >> >> >>",
+                layout.font_resources
+            )
+            .into_bytes(),
+        );
+        objects.push(format!("<< /Length {} >>\nstream\n{content}endstream", content.len()).into_bytes());
+    }
+
+    // 머리말 둘째 줄은 순수 ASCII 주석 — ASCII 문서를 글로 검사할 수 있게 한다.
+    let mut pdf = Vec::<u8>::from(b"%PDF-1.4\n%connect-code\n".as_slice());
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (index, body) in objects.iter().enumerate() {
         offsets.push(pdf.len());
-        pdf.push_str(obj);
+        pdf.extend(format!("{} 0 obj\n", index + 1).into_bytes());
+        pdf.extend(body);
+        pdf.extend_from_slice(b"\nendobj\n");
     }
     let xref_start = pdf.len();
-    pdf.push_str(&format!("xref\n0 {}\n", objects.len() + 1));
-    pdf.push_str("0000000000 65535 f \n");
-    for off in &offsets {
-        pdf.push_str(&format!("{:010} 00000 n \n", off));
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+    for offset in &offsets {
+        pdf.extend(format!("{offset:010} 00000 n \n").into_bytes());
     }
-    pdf.push_str(&format!(
-        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%%%EOF\n",
-        objects.len() + 1,
-        xref_start
-    ));
+    pdf.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_start}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .into_bytes(),
+    );
+    (pdf, chunks.len())
+}
+
+/// .pdf 생성 — 자동 줄바꿈 · 다중 페이지. 비ASCII 문서는 시스템 글꼴의 필요한 글자를 파일에
+/// 넣는다 (`BUG-005`).
+pub fn pdf_create(path: &Path, lines: &[Value]) -> CoworkResult {
+    pdf_create_with_fonts(path, lines, crate::pdf_font::system_font_candidates())
+}
+
+fn pdf_create_with_fonts(path: &Path, lines: &[Value], candidates: Vec<std::path::PathBuf>) -> CoworkResult {
+    let raw_lines: Vec<&str> = lines.iter().filter_map(|l| l.as_str()).collect();
+    if raw_lines.is_empty() {
+        return CoworkResult::err("pdf_create requires at least one line");
+    }
+    // 줄 안의 줄바꿈은 나누고, 탭은 공백으로, 그 밖의 제어 문자는 뺀다.
+    let source: Vec<String> = raw_lines
+        .iter()
+        .flat_map(|l| l.split('\n'))
+        .map(|l| l.replace('\t', "    ").chars().filter(|c| !c.is_control()).collect())
+        .collect();
+    let layout = if source.iter().all(|l| l.is_ascii()) {
+        layout_helvetica(&source)
+    } else {
+        match layout_embedded(&source, candidates) {
+            Ok(layout) => layout,
+            Err(e) => return CoworkResult::err(e),
+        }
+    };
+    let (pdf, pages) = assemble_pdf(&layout);
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             return CoworkResult::err(e.to_string());
         }
     }
-    match std::fs::write(path, pdf) {
-        Ok(()) => CoworkResult::ok(json!({ "path": path.to_string_lossy(), "lines": text_lines.len() })),
-        Err(e) => CoworkResult::err(e.to_string()),
+    if let Err(e) = std::fs::write(path, pdf) {
+        return CoworkResult::err(e.to_string());
     }
+    let mut result = json!({
+        "path": path.to_string_lossy(),
+        "lines": raw_lines.len(),
+        "wrappedLines": layout.lines.len(),
+        "pages": pages,
+        "fonts": layout.font_names,
+    });
+    if !layout.unsupported.is_empty() {
+        let listed: String = layout.unsupported.iter().take(30).collect();
+        result["unsupportedCharacters"] = json!(listed);
+        result["warning"] = json!(format!(
+            "글꼴에 없는 글자 {}종을 '?' 로 바꿨습니다: {listed}",
+            layout.unsupported.len()
+        ));
+    }
+    CoworkResult::ok(result)
 }
 
-/// .pdf 텍스트 읽기 — `Tj` 연산자의 `(...)` 추출.
+/// PDF 객체 하나 — 사전 글과 (압축을 푼) 스트림.
+struct PdfObject {
+    id: u32,
+    dict: String,
+    stream: Option<Vec<u8>>,
+}
+
+fn pdf_objects(raw: &[u8]) -> Vec<PdfObject> {
+    let find = |from: usize, needle: &[u8]| {
+        raw.get(from..)?.windows(needle.len()).position(|w| w == needle).map(|p| from + p)
+    };
+    let header = regex::bytes::Regex::new(r"(?-u)(\d+)\s+\d+\s+obj\b").expect("고정 정규식");
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while let Some(found) = header.captures_at(raw, at) {
+        let whole = found.get(0).expect("전체 일치");
+        let id = std::str::from_utf8(&found[1]).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let body = whole.end();
+        let end = find(body, b"endobj").unwrap_or(raw.len());
+        match find(body, b"stream").filter(|s| *s < end) {
+            None => {
+                out.push(PdfObject { id, dict: String::from_utf8_lossy(&raw[body..end]).into_owned(), stream: None });
+                at = end;
+            }
+            Some(start) => {
+                let dict = String::from_utf8_lossy(&raw[body..start]).into_owned();
+                let mut data_at = start + b"stream".len();
+                while matches!(raw.get(data_at), Some(b'\r' | b'\n')) {
+                    data_at += 1;
+                }
+                // 길이가 직접 적혀 있으면 그것을, 아니면 끝 표시를 찾는다.
+                let declared = regex::Regex::new(r"/Length\s+(\d+)\s*(?:/|>>)")
+                    .ok()
+                    .and_then(|re| re.captures(&dict).and_then(|c| c[1].parse::<usize>().ok()))
+                    .filter(|n| data_at + n <= raw.len());
+                let data_end = declared
+                    .map(|n| data_at + n)
+                    .or_else(|| find(data_at, b"endstream"))
+                    .unwrap_or(raw.len());
+                let data = &raw[data_at..data_end];
+                let stream = if dict.contains("/FlateDecode") {
+                    use std::io::Read;
+                    let mut plain = Vec::new();
+                    flate2::read::ZlibDecoder::new(data)
+                        .take(64 * 1024 * 1024)
+                        .read_to_end(&mut plain)
+                        .ok()
+                        .map(|_| plain)
+                } else {
+                    Some(data.to_vec())
+                };
+                out.push(PdfObject { id, dict, stream });
+                at = find(data_end, b"endobj").unwrap_or(raw.len());
+            }
+        }
+    }
+    out
+}
+
+fn hex_units(hex: &str) -> Vec<u16> {
+    let clean: Vec<u8> = hex.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
+    clean
+        .chunks(4)
+        .filter_map(|c| u16::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
+        .collect()
+}
+
+/// ToUnicode CMap 의 `bfchar` · `bfrange` → 코드 → 글.
+fn parse_to_unicode(cmap: &str) -> std::collections::HashMap<u16, String> {
+    let mut map = std::collections::HashMap::new();
+    let token = regex::Regex::new(r"<([0-9A-Fa-f\s]*)>").expect("고정 정규식");
+    for (open, close, width) in [("beginbfchar", "endbfchar", 2usize), ("beginbfrange", "endbfrange", 3)] {
+        for block in cmap.split(open).skip(1) {
+            let block = block.split(close).next().unwrap_or("");
+            let tokens: Vec<Vec<u16>> = token.captures_iter(block).map(|c| hex_units(&c[1])).collect();
+            for entry in tokens.chunks(width) {
+                if entry.len() < width || entry[0].is_empty() {
+                    continue;
+                }
+                let target = &entry[width - 1];
+                let first = entry[0][0];
+                let last = if width == 3 { entry[1].first().copied().unwrap_or(first) } else { first };
+                for (step, code) in (first..=last).enumerate().take(4096) {
+                    let mut units = target.clone();
+                    if let Some(tail) = units.last_mut() {
+                        *tail = tail.wrapping_add(step as u16);
+                    }
+                    map.insert(code, String::from_utf16_lossy(&units));
+                }
+            }
+        }
+    }
+    map
+}
+
+/// ToUnicode 가 있는 PDF 의 글 — `Tm` 하나가 한 줄이고, 글꼴마다 다른 표로 해석한다.
+fn extract_mapped_text(objects: &[PdfObject]) -> Option<Vec<String>> {
+    let reference = regex::Regex::new(r"/ToUnicode\s+(\d+)\s+\d+\s+R").expect("고정 정규식");
+    let mut tables = std::collections::HashMap::new();
+    for object in objects {
+        let Some(found) = reference.captures(&object.dict) else { continue };
+        let target: u32 = found[1].parse().unwrap_or(0);
+        if let Some(cmap) = objects.iter().find(|o| o.id == target).and_then(|o| o.stream.as_ref()) {
+            tables.insert(object.id, parse_to_unicode(&String::from_utf8_lossy(cmap)));
+        }
+    }
+    if tables.is_empty() {
+        return None;
+    }
+    let fonts = regex::Regex::new(r"/Font\s*<<([^>]*)>>").expect("고정 정규식");
+    let resource = regex::Regex::new(r"/([A-Za-z0-9_.+-]+)\s+(\d+)\s+\d+\s+R").expect("고정 정규식");
+    let mut names = std::collections::HashMap::new();
+    for object in objects {
+        for block in fonts.captures_iter(&object.dict) {
+            for entry in resource.captures_iter(&block[1]) {
+                names.insert(entry[1].to_string(), entry[2].parse::<u32>().unwrap_or(0));
+            }
+        }
+    }
+    let operator = regex::Regex::new(r"/([A-Za-z0-9_.+-]+)\s+[\d.]+\s+Tf|<([0-9A-Fa-f\s]*)>\s*Tj|\sTm\b|\sT[dD]\b|T\*")
+        .expect("고정 정규식");
+    let mut lines = Vec::new();
+    for object in objects {
+        let Some(stream) = &object.stream else { continue };
+        let content = String::from_utf8_lossy(stream);
+        if !content.contains("BT") || content.contains("begincmap") {
+            continue;
+        }
+        let mut font = String::new();
+        let mut line = String::new();
+        for found in operator.captures_iter(&content) {
+            if let Some(name) = found.get(1) {
+                font = name.as_str().to_string();
+            } else if let Some(hex) = found.get(2) {
+                match names.get(&font).and_then(|id| tables.get(id)) {
+                    Some(table) => {
+                        for code in hex_units(hex.as_str()) {
+                            line.push_str(table.get(&code).map(String::as_str).unwrap_or("\u{fffd}"));
+                        }
+                    }
+                    None => line.push_str(&decode_pdf_hex(hex.as_str()).unwrap_or_default()),
+                }
+            } else if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    Some(lines)
+}
+
+/// .pdf 텍스트 읽기 — `%PDF-` 시그니처 검증 후, 글자표(ToUnicode)가 있으면 그것으로, 없으면
+/// `(ascii) Tj` 및 `<utf16be-hex> Tj` 를 읽는다 (`BUG-003` · `BUG-022`).
 pub fn pdf_read(path: &Path) -> CoworkResult {
     let raw = match std::fs::read(path) {
         Ok(r) => r,
         Err(e) => return CoworkResult::err(e.to_string()),
     };
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let lines: Vec<String> = extract_pdf_text(&text);
-    CoworkResult::ok(json!({ "path": path.to_string_lossy(), "lines": lines }))
+    let head_check = &raw[..raw.len().min(64)];
+    if !head_check.windows(5).any(|w| w == b"%PDF-") {
+        return CoworkResult::err(format!("not a valid PDF file (missing %PDF- header): {}", path.display()));
+    }
+    let objects = pdf_objects(&raw);
+    let lines = extract_mapped_text(&objects).unwrap_or_else(|| {
+        let mut lines = extract_pdf_text(&String::from_utf8_lossy(&raw));
+        // 압축된 스트림은 푼 뒤에 읽는다.
+        for object in objects.iter().filter(|o| o.dict.contains("/FlateDecode")) {
+            if let Some(stream) = &object.stream {
+                lines.extend(extract_pdf_text(&String::from_utf8_lossy(stream)));
+            }
+        }
+        lines
+    });
+    let page = regex::Regex::new(r"/Type\s*/Page\b").expect("고정 정규식");
+    let pages = objects
+        .iter()
+        .filter(|o| page.is_match(&o.dict))
+        .count()
+        .max(if lines.is_empty() { 0 } else { 1 });
+    CoworkResult::ok(json!({
+        "path": path.to_string_lossy(),
+        "pages": pages,
+        "text": lines.join("\n"),
+        "lines": lines,
+    }))
 }
 
 fn pdf_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
 }
 
-/// PDF 콘텐츠의 `(text) Tj` 에서 텍스트 추출.
+fn decode_pdf_hex(hex_str: &str) -> Option<String> {
+    let clean: String = hex_str.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.is_empty() || clean.len() % 2 != 0 {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..clean.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).ok())
+        .collect();
+    let bytes = bytes?;
+    if bytes.len() >= 2 && bytes.len() % 2 == 0 {
+        let slice = if bytes.starts_with(&[0xFE, 0xFF]) { &bytes[2..] } else { &bytes[..] };
+        let units: Vec<u16> = slice.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        if let Ok(s) = String::from_utf16(&units) {
+            return Some(s);
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// PDF 콘텐츠의 `(text) Tj` 및 `<hex> Tj` 에서 텍스트 추출.
 fn extract_pdf_text(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
@@ -248,8 +773,30 @@ fn extract_pdf_text(text: &str) -> Vec<String> {
                 buf.push(bytes[j]);
                 j += 1;
             }
-            out.push(String::from_utf8_lossy(&buf).to_string());
+            let after = text.get(j + 1..).unwrap_or("").trim_start();
+            if after.starts_with("Tj") || after.starts_with("TJ") {
+                out.push(String::from_utf8_lossy(&buf).to_string());
+            }
             i = j + 1;
+        } else if bytes[i] == b'<' && bytes.get(i + 1) != Some(&b'<') {
+            let start = i + 1;
+            if let Some(end_rel) = bytes[start..].iter().position(|&b| b == b'>') {
+                let end = start + end_rel;
+                let inner = String::from_utf8_lossy(&bytes[start..end]);
+                let after = text[end + 1..].trim_start();
+                if (after.starts_with("Tj") || after.starts_with("TJ"))
+                    && inner.chars().all(|c| c.is_ascii_hexdigit() || c.is_ascii_whitespace())
+                {
+                    if let Some(decoded) = decode_pdf_hex(&inner) {
+                        if !decoded.is_empty() {
+                            out.push(decoded);
+                        }
+                    }
+                }
+                i = end + 1;
+            } else {
+                i += 1;
+            }
         } else {
             i += 1;
         }
@@ -618,6 +1165,63 @@ mod tests {
     }
 
     #[test]
+    fn pdf_embeds_fonts_for_korean_and_reads_back_exactly() {
+        // 넣을 글꼴이 없는 환경에서는 확인할 대상이 없다.
+        if crate::pdf_font::system_font_candidates().is_empty() {
+            return;
+        }
+        let d = ws();
+        let p = d.join("k.pdf");
+        let lines = [
+            json!("2026년 영업 실적 보고서 (Q3 SUMMARY)"),
+            json!("씀씀이를 줄였고 글로벌 밀착 영업을 강화했다."),
+            json!("Revenue: $1,234 / €98,000 / ₩5,000 — OK"),
+        ];
+        let r = pdf_create(&p, &lines);
+        assert!(r.ok, "{}", r.message);
+        assert!(r.value.get("unsupportedCharacters").is_none() || cfg!(not(windows)), "{}", r.value);
+        let raw = std::fs::read(&p).unwrap();
+        let has = |needle: &[u8]| raw.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"/FontFile2"), "글꼴이 파일에 들어간다");
+        assert!(has(b"/ToUnicode"));
+        assert!(!has(b"UniKS"));
+        assert!(raw.len() < 600 * 1024, "필요한 글자만 넣는다: {} bytes", raw.len());
+        let read = pdf_read(&p);
+        let got: Vec<&str> = read.value["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        if cfg!(windows) {
+            assert_eq!(got, lines.iter().map(|l| l.as_str().unwrap()).collect::<Vec<_>>());
+        }
+        assert_eq!(read.value["pages"], 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pdf_reports_missing_glyphs_and_missing_fonts() {
+        let d = ws();
+        let none = pdf_create_with_fonts(&d.join("n.pdf"), &[json!("한글")], Vec::new());
+        assert!(!none.ok, "글꼴이 없으면 깨진 문서를 만들지 않는다");
+        assert!(!d.join("n.pdf").exists());
+        if !crate::pdf_font::system_font_candidates().is_empty() {
+            let r = pdf_create(&d.join("m.pdf"), &[json!("가 \u{10FFFD} 나")]);
+            assert!(r.ok, "{}", r.message);
+            assert!(r.value["warning"].as_str().unwrap_or("").contains("?"), "{}", r.value);
+            let read = pdf_read(&d.join("m.pdf"));
+            assert!(read.value["text"].as_str().unwrap().contains('?'));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pdf_wrapping_keeps_every_line_inside_the_page() {
+        let width = |c: char| if c == 'W' { 10.4 } else { 3.0 };
+        let wrapped = wrap_pdf_line(&"W".repeat(120), &width);
+        assert!(wrapped.iter().all(|l| l.chars().count() as f64 * 10.4 <= PDF_TEXT_WIDTH), "{wrapped:?}");
+        assert_eq!(wrapped.concat().len(), 120);
+        let words = wrap_pdf_line(&"alpha beta ".repeat(40), &|_| 6.0);
+        assert!(words.iter().all(|l| l.split(' ').all(|w| w.is_empty() || w == "alpha" || w == "beta")), "{words:?}");
+    }
+
+    #[test]
     fn image_create_and_read() {
         let d = ws();
         let p = d.join("t.png");
@@ -773,6 +1377,29 @@ mod tests {
         assert!(r.ok, "{}", r.message);
         assert_eq!(r.value["model"], "dall-e-2");
         assert_eq!(r.value["prompt"], "a bird");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pdf_create_korean_paginates_and_pdf_read_rejects_non_pdf() {
+        let d = ws();
+        let pdf = d.join("multi-korean.pdf");
+        let lines: Vec<Value> = (1..=65)
+            .map(|i| Value::String(format!("제 {i} 줄 — 한국어 보고서 테스트 문장입니다. 한글과 English 12345 혼합.")))
+            .collect();
+        let r = pdf_create(&pdf, &lines);
+        assert!(r.ok, "pdf_create failed: {}", r.message);
+        let read_r = pdf_read(&pdf);
+        assert!(read_r.ok, "pdf_read failed: {}", read_r.message);
+        let pages = read_r.value["pages"].as_u64().unwrap_or(0);
+        assert!(pages >= 2, "expected multi-page PDF, got {pages}");
+        let txt = read_r.value["text"].as_str().unwrap_or("");
+        assert!(txt.contains("한국어 보고서"), "decoded Korean missing: {txt}");
+
+        let fake_pdf = d.join("fake.pdf");
+        std::fs::write(&fake_pdf, "plain text renamed to pdf").unwrap();
+        let bad = pdf_read(&fake_pdf);
+        assert!(!bad.ok, "non-PDF must be rejected");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -1396,6 +1396,10 @@ pub fn detect_vram_conflicts(cfg: &AgentsConfig) -> Vec<VramConflict> {
         if sub.execution_mode == ExecutionMode::Disabled {
             continue;
         }
+        // 원격 A2A 에이전트는 로컬 호스트 GPU VRAM 을 공유하지 않으므로 충돌 판정에서 제외한다.
+        if sub.a2a.transport.eq_ignore_ascii_case("a2a_remote") {
+            continue;
+        }
         let hk = normalize_host_key(&sub.server.base_url);
         if hk.is_empty() || sub.server.model_id.trim().is_empty() {
             continue;
@@ -2435,6 +2439,14 @@ async fn invoke_sub_agent_with_mcp_tools(
     let setup = tokio::task::spawn_blocking(move || {
         let settings_val = load_settings_json_for_mcp();
         let mut mgr = crate::mcp::McpManager::from_settings_and_workspace(&settings_val, &cwd_buf);
+        // 하위 에이전트는 승인을 물을 수 없으므로, 작업 폴더가 정의한 서버는 이미 승인한 것만 띄운다.
+        let blocked = mgr.block_unapproved(&cwd_buf, &crate::exec_trust::ExecTrust::load());
+        if !blocked.is_empty() {
+            eprintln!(
+                "[trust] 승인하지 않은 작업 폴더 MCP 서버는 띄우지 않습니다: {} (`/hooks trust` 로 승인)",
+                blocked.join(", ")
+            );
+        }
         let mut tool_defs: Vec<Value> = Vec::new();
         let mut tool_map: HashMap<String, (String, String)> = HashMap::new();
 
@@ -2896,8 +2908,17 @@ where
 /// `/agent-manager [status|list|validate|vram]` 슬래시 명령 핸들러.
 pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
     let sub = raw_args.split_whitespace().next().unwrap_or("status");
-    let cfg = load_agents_config(cwd, None);
+    // 손상된 파일은 기본값으로 대신하지만, 검증은 그 사실로 실패해야 한다 (BUG-001).
+    let (cfg, load_warning) = load_agents_config_with_warning(cwd, None);
     let conflicts = detect_vram_conflicts(&cfg);
+    if let Some(warning) = load_warning.as_ref().filter(|_| sub == "validate") {
+        return json!({
+            "ok": false,
+            "kind": "error",
+            "errors": [warning],
+            "message": warning,
+        });
+    }
     match sub {
         "status" | "list" => {
             let always_n = cfg.sub_agents.iter().filter(|s| s.execution_mode == ExecutionMode::AlwaysOn).count();
@@ -2912,6 +2933,9 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
                     "- {} ({}) [{:?}/{:?}] server={} model={} skills={}",
                     s.id, s.name, s.execution_mode, s.execution_stage, s.server.base_url, s.server.model_id, s.skills.len()
                 ));
+            }
+            if let Some(warning) = &load_warning {
+                lines.insert(0, format!("[warning] {warning}"));
             }
             if !conflicts.is_empty() {
                 lines.push("\n[VRAM Conflicts]".to_string());
@@ -2962,6 +2986,25 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_fails_on_a_corrupt_config_file() {
+        let ws = std::env::temp_dir().join(format!("connect-am-corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(ws.join(".connect-code")).unwrap();
+        std::fs::write(workspace_agents_config_path(&ws), "{BROKEN_JSON!").unwrap();
+        let result = slash_agent_manager(&ws, "validate");
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(result["message"].as_str().unwrap().contains("agents_config.json"));
+        let listed = slash_agent_manager(&ws, "list");
+        assert!(listed["text"].as_str().unwrap().starts_with("[warning]"), "{listed}");
+        std::fs::write(
+            workspace_agents_config_path(&ws),
+            serde_json::to_string(&AgentsConfig::default()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(slash_agent_manager(&ws, "validate")["ok"], true);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 
     fn temp_ws(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("connect-am-{tag}-{}", uuid::Uuid::new_v4()));
@@ -3649,5 +3692,25 @@ required_tools:
         assert!(appendix.contains("query"));
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn remote_a2a_agent_excluded_from_local_vram_conflicts() {
+        let mut cfg = AgentsConfig::default();
+        cfg.main_agent.server.base_url = "http://127.0.0.1:8000/v1".into();
+        cfg.main_agent.server.model_id = "qwen-main".into();
+        let mut sub = SubAgentConfig {
+            id: "remote-a2a".into(),
+            name: "RemoteA2A".into(),
+            role: "Review".into(),
+            execution_mode: ExecutionMode::Auto,
+            ..Default::default()
+        };
+        sub.a2a.transport = "a2a_remote".into();
+        sub.a2a.endpoint_url = "http://127.0.0.1:18790".into();
+        sub.server.base_url = "http://127.0.0.1:8000/v1".into();
+        sub.server.model_id = "qwen-sub".into();
+        cfg.sub_agents.push(sub);
+        assert!(detect_vram_conflicts(&cfg).is_empty());
     }
 }

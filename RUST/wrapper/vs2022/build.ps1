@@ -62,7 +62,9 @@ if (Test-Path (Join-Path $rustRoot "Cargo.toml")) {
     Write-Host "Rust 엔진 빌드 중 (cargo build --release)"
     Push-Location $rustRoot
     try {
-        & cargo build --release -p connect-engine -p connect-rust-wrapper
+        # 루트 `build.ps1` 과 같은 범위로 빌드한다 — 일부 패키지만 지정하면 의존성 기능 조합이 달라져
+        # `dist\` 의 엔진과 다른 바이너리가 만들어진다.
+        & cargo build --release --workspace
         if ($LASTEXITCODE -ne 0) { throw "Rust 엔진 빌드 실패 ($LASTEXITCODE)" }
     } finally { Pop-Location }
 } else {

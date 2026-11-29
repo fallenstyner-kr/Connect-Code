@@ -722,6 +722,40 @@ pub struct McpServerConfig {
     pub policy: Option<McpServerPolicy>,
 }
 
+/// 작업 폴더가 정의한 서버의 승인 항목 — 실행 내용을 바꾸는 값이 모두 지문에 들어간다.
+fn workspace_item(config: &McpServerConfig, source: &str) -> crate::exec_trust::ExecItem {
+    let joined = |pairs: &[(String, String)]| {
+        let mut lines: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        lines.sort();
+        lines.join("\n")
+    };
+    let args = config.args.join("\u{1f}");
+    // 환경 변수 값은 비밀일 수 있으므로 카드에는 이름만 싣는다.
+    let env_names: Vec<&str> = config.env.iter().map(|(k, _)| k.as_str()).collect();
+    let mut detail = if config.url.trim().is_empty() {
+        format!("{} {}", config.command, config.args.join(" ")).trim().to_string()
+    } else {
+        config.url.clone()
+    };
+    if !env_names.is_empty() {
+        detail.push_str(&format!(" (환경 변수: {})", env_names.join(", ")));
+    }
+    crate::exec_trust::ExecItem::new(
+        crate::exec_trust::ExecKind::McpServer,
+        &config.name,
+        &detail,
+        &source.replace('\\', "/"),
+        &[
+            &config.transport,
+            &config.command,
+            &args,
+            &joined(&config.env),
+            &config.url,
+            &joined(&config.headers),
+        ],
+    )
+}
+
 /// 원본 `McpServerConfig.policy`.
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -790,6 +824,8 @@ pub struct McpManager {
     configs: Vec<McpServerConfig>,
     pub lifecycles: HashMap<String, McpLifecycle>,
     preflight: HashMap<String, McpPreflightResult>,
+    /// 작업 폴더의 파일이 정의한 서버(이름 → 승인 항목). 승인 없이는 띄우지 않는다.
+    workspace_items: HashMap<String, crate::exec_trust::ExecItem>,
 }
 
 impl McpServerConfig {
@@ -800,7 +836,37 @@ impl McpServerConfig {
         fallback_name: Option<&str>,
         default_timeout: Option<u64>,
     ) -> Option<Self> {
-        let mut cfg: McpServerConfig = serde_json::from_value(v.clone()).ok()?;
+        let mut cleaned = v.clone();
+        if let Some(map) = cleaned.as_object_mut() {
+            // `#[serde(alias = "id")]` · `alias = "type"` · `alias = "timeoutMs"` 는
+            // 원본 키와 별칭 키가 한 객체에 같이 들어오면 `duplicate field` 오류를 낸다.
+            let has_non_empty = |m: &serde_json::Map<String, Value>, k: &str| {
+                m.get(k)
+                    .and_then(|val| val.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            };
+            if has_non_empty(map, "name") {
+                map.remove("id");
+            } else if map.contains_key("id") {
+                map.remove("name");
+            }
+            if has_non_empty(map, "transport") {
+                map.remove("type");
+            } else if map.contains_key("type") {
+                map.remove("transport");
+            }
+            let timeout_val = ["requestTimeoutMs", "timeoutMs", "timeout"]
+                .iter()
+                .find_map(|k| map.get(*k).filter(|val| !val.is_null()).cloned());
+            map.remove("requestTimeoutMs");
+            map.remove("timeoutMs");
+            map.remove("timeout");
+            if let Some(tv) = timeout_val {
+                map.insert("requestTimeoutMs".to_string(), tv);
+            }
+        }
+        let mut cfg: McpServerConfig = serde_json::from_value(cleaned).ok()?;
         if cfg.name.trim().is_empty() {
             if let Some(fb) = fallback_name {
                 cfg.name = fb.trim().to_string();
@@ -875,6 +941,7 @@ impl McpManager {
                 configs: Vec::new(),
                 lifecycles: HashMap::new(),
                 preflight: HashMap::new(),
+                workspace_items: HashMap::new(),
             };
         }
         let default_timeout = settings["integrations"]["mcp"]["defaultRequestTimeoutMs"]
@@ -900,6 +967,7 @@ impl McpManager {
             configs,
             lifecycles: HashMap::new(),
             preflight: HashMap::new(),
+            workspace_items: HashMap::new(),
         };
         mgr.refresh_states();
         mgr
@@ -920,13 +988,17 @@ impl McpManager {
         let include_global = crate::claude_compat::auto_load_global_claude_plugins(settings);
         let claude_entries =
             crate::claude_compat::discover_claude_mcp_servers_scoped(cwd, None, include_global);
-        let mut extra: Vec<McpServerConfig> = claude_entries
+        // (설정, 정의 파일, 작업 폴더에서 왔는가)
+        let mut extra: Vec<(McpServerConfig, String, bool)> = claude_entries
             .into_iter()
             .map(|mut e| {
                 if e.config.request_timeout_ms.is_none() {
                     e.config.request_timeout_ms = default_timeout;
                 }
-                e.config
+                // 등록 목록(`registered*`)은 작업 폴더 안의 파일이 정한다.
+                let from_workspace = e.source.starts_with("registered")
+                    || crate::exec_trust::is_inside(cwd, Path::new(&e.source_path));
+                (e.config, e.source_path, from_workspace)
             })
             .collect();
         // integrations.plugins.paths 에 등록된 플러그인/마켓플레이스의 `.mcp.json` / `mcpServers` 도 병합.
@@ -960,15 +1032,55 @@ impl McpManager {
                                 if e.config.request_timeout_ms.is_none() {
                                     e.config.request_timeout_ms = default_timeout;
                                 }
-                                extra.push(e.config);
+                                let from_workspace = crate::exec_trust::is_inside(cwd, p);
+                                extra.push((e.config, mp.clone(), from_workspace));
                             }
                         }
                     }
                 }
             }
         }
-        mgr.merge_configs(extra);
+        for (config, source, from_workspace) in extra {
+            let item = from_workspace.then(|| workspace_item(&config, &source));
+            let name = config.name.clone();
+            if mgr.merge_configs(vec![config]) == 1 {
+                if let Some(item) = item {
+                    mgr.workspace_items.insert(name, item);
+                }
+            }
+        }
         mgr
+    }
+
+    /// 작업 폴더가 정의했고 켜져 있는 서버 — 띄우기 전에 승인이 필요하다.
+    pub fn workspace_items(&self) -> Vec<(String, crate::exec_trust::ExecItem)> {
+        self.configs
+            .iter()
+            .filter(|c| c.enabled)
+            .filter_map(|c| self.workspace_items.get(&c.name).map(|i| (c.name.clone(), i.clone())))
+            .collect()
+    }
+
+    /// 이번 실행에서 서버를 끈다 (승인하지 않은 서버).
+    pub fn block(&mut self, name: &str) {
+        for cfg in self.configs.iter_mut().filter(|c| c.name == name) {
+            cfg.enabled = false;
+        }
+        self.refresh_states();
+    }
+
+    /// 승인 기록이 없는 작업 폴더 서버를 모두 끄고 그 이름을 돌려준다 (물을 수 없는 경로).
+    pub fn block_unapproved(&mut self, workspace: &Path, trust: &crate::exec_trust::ExecTrust) -> Vec<String> {
+        let blocked: Vec<String> = self
+            .workspace_items()
+            .into_iter()
+            .filter(|(_, item)| !trust.is_trusted(workspace, item))
+            .map(|(name, _)| name)
+            .collect();
+        for name in &blocked {
+            self.block(name);
+        }
+        blocked
     }
 
     /// 추가 MCP 서버 설정을 병합한다(이름이 이미 존재하면 기존 설정 우선). 추가된 수 반환.
@@ -2087,8 +2199,11 @@ mod tests_g26 {
         assert_eq!(preflight_definition(&d).status, McpPreflightStatus::ForbiddenLauncher);
     }
 
+    static RESOURCE_ROOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn resource_root_and_entry_rules() {
+        let _guard = RESOURCE_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 전역 시임을 쓰는 테스트들이 있으니 명시적으로 비우고 시작한다.
         set_mcp_resource_root_override(None);
         // 이 빌드에 resources/mcp 는 없다 (실측) — 없음이 정당한 답이고,
@@ -2109,6 +2224,8 @@ mod tests_g26 {
 
     #[test]
     fn preflight_routes_by_in_process_form() {
+        let _guard = RESOURCE_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_mcp_resource_root_override(None);
         // 이 빌드에는 resources/mcp 가 없다 (실측). 원본 규칙대로:
         //  - host-bundle 은 산출물 없이도 ready (서버 모듈이 호스트에 컴파일됨).
         //  - packaged-artifact 는 산출물이 곧 그 서버이므로 missing-sidecar.
@@ -2124,6 +2241,8 @@ mod tests_g26 {
 
     #[test]
     fn python_runtime_absent_is_terminal() {
+        let _guard = RESOURCE_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_mcp_resource_root_override(None);
         let d = get_builtin_mcp_definition("excel").unwrap();
         let r = preflight_definition(&d);
         // 해석기 없음 → runtime-unavailable (강등이 아니라 사실).
@@ -2133,6 +2252,8 @@ mod tests_g26 {
 
     #[test]
     fn packaged_artifact_needs_the_artifact() {
+        let _guard = RESOURCE_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_mcp_resource_root_override(None);
         // packaged-artifact + 산출물 없음 → missing-sidecar (in-process 형식이
         // '원리상 존재'라는 이유로 ready 를 주면 안 된다 — 첫 도구 호출에서 죽는다).
         let sidecar = BuiltinMcpSidecar {
@@ -2156,6 +2277,8 @@ mod tests_g26 {
 
     #[test]
     fn load_packaged_node_sidecar_is_none_here() {
+        let _guard = RESOURCE_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_mcp_resource_root_override(None);
         assert!(load_packaged_node_sidecar("node/playwright/lib/server.cjs", &["createServer"], None).is_none());
     }
 
@@ -2163,6 +2286,7 @@ mod tests_g26 {
     /// 연결된다. 통과하지 못하면 spawn 하지 않고 상태를 남긴다 (원본 `McpLifecycle` 규칙).
     #[test]
     fn manager_connect_gates_managed_servers() {
+        let _guard = RESOURCE_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_mcp_resource_root_override(None);
         let settings = json!({ "integrations": { "mcp": { "enabled": true, "servers": [
             { "name": "managed", "transport": "stdio", "command": "connect-mcp-filesystem", "managed": true, "catalogId": "filesystem" },
@@ -2188,6 +2312,7 @@ mod tests_g26 {
     /// 대체한다 (PATH 조회 아님). digest 없는 개발 트리는 검사 생략 → ready + launch.
     #[test]
     fn resolved_launch_replaces_the_path_lookup() {
+        let _guard = RESOURCE_ROOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("connect-g26-{}", uuid::Uuid::new_v4()));
         let entry_dir = root.join("node").join("filesystem");
         std::fs::create_dir_all(&entry_dir).unwrap();
@@ -2250,5 +2375,37 @@ mod tests_g26 {
         .unwrap();
         let res = t.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }), Duration::from_millis(200));
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn from_flexible_value_deduplicates_id_and_name_aliases() {
+        let raw = json!({
+            "id": "qa-mock-mcp",
+            "name": "qa-mock-mcp",
+            "transport": "stdio",
+            "type": "stdio",
+            "command": "node",
+            "args": ["d:\\0.Rust\\Connect Code\\temp\\mock-mcp.mjs"],
+            "enabled": true,
+            "requestTimeoutMs": 15000,
+            "timeoutMs": 15000
+        });
+        let cfg = McpServerConfig::from_flexible_value(&raw, None, None)
+            .expect("both id and name present must not trigger serde duplicate field");
+        assert_eq!(cfg.name, "qa-mock-mcp");
+        assert_eq!(cfg.transport, "stdio");
+        assert_eq!(cfg.request_timeout_ms, Some(15000));
+
+        let settings = json!({
+            "integrations": {
+                "mcp": {
+                    "enabled": true,
+                    "servers": [raw]
+                }
+            }
+        });
+        let mgr = McpManager::from_settings(&settings);
+        assert_eq!(mgr.configs().len(), 1);
+        assert_eq!(mgr.config("qa-mock-mcp").unwrap().command, "node");
     }
 }

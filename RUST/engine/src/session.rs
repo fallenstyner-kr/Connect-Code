@@ -14,16 +14,66 @@ pub const LOG_DIR_VAR: &str = "CONNECT_CODE_LOG_DIR";
 const DATA_FOLDER: &str = "Connect Code";
 const LEGACY_DATA_FOLDER: &str = ".connect-code";
 
+pub(crate) fn is_cargo_test_process() -> bool {
+    cfg!(test)
+        || (std::env::var_os("CARGO_PKG_NAME").is_some()
+            && std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().and_then(|d| d.file_name()).map(|n| n == "deps"))
+                .unwrap_or(false))
+}
+
+pub(crate) fn is_under_temp_dir(p: &Path) -> bool {
+    let norm = |path: &Path| -> String {
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let s = abs.to_string_lossy().replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+        if cfg!(windows) {
+            s.to_ascii_lowercase()
+        } else {
+            s
+        }
+    };
+    let tmp = norm(&std::env::temp_dir());
+    let cand = norm(p);
+    cand == tmp || cand.starts_with(&format!("{tmp}\\")) || cand.starts_with(&format!("{tmp}/"))
+}
+
+pub(crate) fn test_default_data_root() -> PathBuf {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        std::env::temp_dir().join(format!("connect-code-test-home-{}", std::process::id()))
+    })
+    .clone()
+}
+
 /// 데이터 루트. 디스크를 건드리지 않는다(원본과 같은 동기 probe 금지).
 pub fn data_root() -> PathBuf {
+    let in_test = is_cargo_test_process();
     if let Ok(v) = std::env::var(DATA_DIR_VAR) {
         let v = v.trim();
         if !v.is_empty() && Path::new(v).is_absolute() {
-            return PathBuf::from(v);
+            let p = PathBuf::from(v);
+            if in_test {
+                if is_under_temp_dir(&p) {
+                    return p;
+                }
+                return test_default_data_root();
+            }
+            return p;
         }
     }
     if let Some(home) = home_dir() {
+        if in_test {
+            if is_under_temp_dir(&home) {
+                return home.join(DATA_FOLDER);
+            }
+            return test_default_data_root();
+        }
         return home.join(DATA_FOLDER);
+    }
+    if in_test {
+        return test_default_data_root();
     }
     std::env::temp_dir().join("connect-code-volatile")
 }
@@ -48,15 +98,31 @@ pub fn shared_secrets_path() -> PathBuf {
     data_root().join("secrets.json")
 }
 
+/// 폴더 재정의 환경 변수(절대 경로). 테스트 프로세스는 임시 폴더 밖의 값을 무시한다 —
+/// 개발자가 지정해 둔 실제 폴더에 시험이 쓰지 않게 한다 (`N-07`). 경로를 **쓰는** 곳은
+/// 변수를 직접 읽지 말고 이 함수들을 거친다.
+fn dir_override(var: &str) -> Option<PathBuf> {
+    let v = std::env::var(var).ok()?;
+    let p = PathBuf::from(v.trim());
+    if !p.is_absolute() || (is_cargo_test_process() && !is_under_temp_dir(&p)) {
+        return None;
+    }
+    Some(p)
+}
+
+/// `CONNECT_CODE_DATA_DIR` 재정의.
+pub(crate) fn data_dir_override() -> Option<PathBuf> {
+    dir_override(DATA_DIR_VAR)
+}
+
+/// `CONNECT_CODE_LOG_DIR` 재정의.
+pub(crate) fn log_dir_override() -> Option<PathBuf> {
+    dir_override(LOG_DIR_VAR)
+}
+
 /// 모든 호스트가 공유하는 통합 로그 디렉터리(`CONNECT_CODE_LOG_DIR` 우선 → `<data_root>/logs`).
 pub fn shared_logs_dir() -> PathBuf {
-    if let Ok(v) = std::env::var(LOG_DIR_VAR) {
-        let v = v.trim();
-        if !v.is_empty() && Path::new(v).is_absolute() {
-            return PathBuf::from(v);
-        }
-    }
-    data_root().join("logs")
+    log_dir_override().unwrap_or_else(|| data_root().join("logs"))
 }
 
 /// 사용자 공유 폴더(`<data_root>/{logs,workspaces}`, `.env` 템플릿)를 초기화하고,
@@ -86,7 +152,7 @@ pub fn ensure_shared_home_layout() -> PathBuf {
         .ok()
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
-    if !has_override {
+    if !has_override && !is_cargo_test_process() {
         if let Ok(appdata) = std::env::var("APPDATA") {
             let legacy_app = Path::new(&appdata).join("connect-code");
             let dst_cfg = root.join("config.json");
@@ -125,19 +191,50 @@ pub fn workspace_key(workspace_path: &str) -> String {
     digest16(&normalized)
 }
 
-/// 정규화 — 원본 `NormalizedWorkspacePath`.
+/// 정규화 — 원본 `WorkspaceDataPaths.ts::normalizeWorkspaceRoot` 와 동일한 계약 (`BUG-013`).
+/// `\\?\` · `\\?\UNC\` verbatim 접두사와 끝 구분자(`\`, `/`)를 제거하고, Windows 에서는 소문자로 정규화한다.
 pub fn normalized_workspace_path(workspace_path: &str) -> String {
-    let p = std::fs::canonicalize(workspace_path)
-        .unwrap_or_else(|_| PathBuf::from(workspace_path));
-    p.to_string_lossy().to_lowercase()
+    let p = PathBuf::from(workspace_path);
+    let abs = if p.is_absolute() {
+        p
+    } else if let Ok(cd) = std::env::current_dir() {
+        cd.join(p)
+    } else {
+        p
+    };
+    let mut comps = std::path::PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                comps.pop();
+            }
+            other => comps.push(other.as_os_str()),
+        }
+    }
+    let mut s = comps.to_string_lossy().into_owned();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    let s = s.trim_end_matches(['\\', '/']);
+    #[cfg(windows)]
+    {
+        s.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.to_string()
+    }
 }
 
-/// 폴더 이름 슬러그 — 원본 `WorkspaceSlug` 의 핵심(글자·숫자·`._-` 만, 최대 24자, 비면 `ws`).
+/// 폴더 이름 슬러그 — 원본 `WorkspaceSlug` 의 핵심(유니코드 글자·숫자·`._-`, 최대 24자, 비면 `ws`).
 pub fn workspace_slug(workspace_path: &str) -> String {
     let name = base_name(workspace_path);
     let mut slug = String::new();
     for c in name.chars().take(24) {
-        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+        if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') {
             slug.push(c);
         } else {
             slug.push('_');
@@ -186,6 +283,14 @@ pub fn effective_cwd(cwd: &Option<PathBuf>) -> PathBuf {
     cwd.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
+/// 이 작업 폴더의 첨부 복사본이 놓이는 곳 — `ui-attach` 가 쓰고, 읽기 권한 판정이 허용한다.
+pub fn attachments_dir(workspace_path: &str) -> PathBuf {
+    data_root()
+        .join("workspaces")
+        .join(workspace_slug(workspace_path))
+        .join("attachments")
+}
+
 /// sha256 앞 16 hex — 원본 `Digest`.
 pub fn digest16(value: &str) -> String {
     let mut h = Sha256::new();
@@ -213,17 +318,243 @@ pub fn client_instance(workspace_root: &Option<PathBuf>) -> Option<String> {
 use crate::storage::StorageAdapter;
 use serde_json::{json, Value};
 
-fn read_store(session_file: &Path) -> Value {
-    // 어댑터 경유 (storage::StorageAdapter::read) — 파일 없거나 파싱 불가면 None,
-    // 그 아래 기본값은 그대로 (과거 판 파일과 호환 규약).
-    let v = crate::storage::JsonFile::at(session_file.to_path_buf())
-        .read()
-        .unwrap_or(Value::Null);
-    if v.is_object() && v["conversations"].is_array() {
-        v
-    } else {
-        json!({ "conversations": [] })
+static CORRUPT_NOTICES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, String>>> =
+    std::sync::OnceLock::new();
+
+fn corrupt_notice_map() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, String>> {
+    CORRUPT_NOTICES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_corrupt_notice(session_file: &Path, bak: &Path) {
+    let msg = format!(
+        "손상된 세션 파일을 백업({})하고 새 대화 저장소로 초기화했습니다.",
+        bak.display()
+    );
+    if let Ok(mut map) = corrupt_notice_map().lock() {
+        map.insert(session_file.to_path_buf(), msg.clone());
+        if let Ok(canon) = std::fs::canonicalize(session_file) {
+            map.insert(canon, msg);
+        }
     }
+}
+
+/// 손상 세션 백업 시 기록된 사용자 안내 문구를 1회 꺼낸다 (`BUG-034` / `R-17`).
+pub fn take_corrupt_notice(session_file: &Path) -> Option<String> {
+    let mut map = corrupt_notice_map().lock().ok()?;
+    if let Some(msg) = map.remove(session_file) {
+        if let Ok(canon) = std::fs::canonicalize(session_file) {
+            map.remove(&canon);
+        }
+        return Some(msg);
+    }
+    if let Ok(canon) = std::fs::canonicalize(session_file) {
+        return map.remove(&canon);
+    }
+    None
+}
+
+/// 중단 Fallback 등에서 대화 턴 `(user, assistant)` 를 세션에 안전히 추가한다 (`R-02`).
+pub fn append_aborted_turn(session_file: &Path, user_prompt: &str, assistant_text: &str) -> std::io::Result<()> {
+    append_aborted_turn_in(session_file, None, user_prompt, assistant_text)
+}
+
+/// `conversation` 이 있으면 그 대화에, 없거나 사라졌으면 활성 대화에 넣는다.
+fn append_aborted_turn_in(
+    session_file: &Path,
+    conversation: Option<&str>,
+    user_prompt: &str,
+    assistant_text: &str,
+) -> std::io::Result<()> {
+    let user_t = user_prompt.trim();
+    if user_t.is_empty() {
+        return Ok(());
+    }
+    let mut store = read_store(session_file);
+    if !store["conversations"].is_array() {
+        store["conversations"] = json!([]);
+    }
+    let now = epoch_secs().to_string();
+    let named = conversation.and_then(|id| {
+        store["conversations"]
+            .as_array()
+            .and_then(|list| list.iter().position(|c| c["id"].as_str() == Some(id)))
+    });
+    let idx = match named.or_else(|| active_index(&store)) {
+        Some(i) => i,
+        None => {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            store["active"] = json!(id);
+            store["conversations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "id": id, "createdAt": now, "updatedAt": now, "messages": [] }));
+            store["conversations"].as_array().unwrap().len() - 1
+        }
+    };
+    let conv = &mut store["conversations"][idx];
+    if !conv["messages"].is_array() {
+        conv["messages"] = json!([]);
+    }
+    let msgs = conv["messages"].as_array_mut().unwrap();
+    let last_is_same_user = msgs
+        .last()
+        .map(|m| m["role"] == "user" && m["content"].as_str() == Some(user_t))
+        .unwrap_or(false);
+    let last_pair_already_saved = msgs.len() >= 2
+        && msgs[msgs.len() - 2]["role"] == "user"
+        && msgs[msgs.len() - 2]["content"].as_str() == Some(user_t)
+        && msgs[msgs.len() - 1]["role"] == "assistant"
+        && msgs[msgs.len() - 1]["content"].as_str().unwrap_or("").contains("[중단됨]");
+    if last_pair_already_saved {
+        return Ok(());
+    }
+    if !last_is_same_user {
+        msgs.push(json!({ "role": "user", "content": user_t }));
+    }
+    let asst = if assistant_text.trim().is_empty() {
+        "[중단됨]".to_string()
+    } else if assistant_text.contains("[중단됨]") {
+        assistant_text.to_string()
+    } else {
+        format!("{}\n\n[중단됨]", assistant_text.trim_end())
+    };
+    msgs.push(json!({ "role": "assistant", "content": asst }));
+    conv["updatedAt"] = json!(now);
+    write_store(session_file, &store)?;
+    let _ = mirror_to_original(session_file);
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 실행 중인 턴의 흔적
+//
+// 대화 이력은 턴이 끝날 때 한 번에 저장한다(동시 실행이 섞이지 않게). 그래서 강제 종료되면 그 턴이
+// 사라진다. 실행 중에는 `<세션파일>.inflight-<pid>.json` 에 지시를 적어 두고, 저장하면 지운다.
+// 남아 있고 그 프로세스가 죽었으면 다음 시작 때 "지시 + [중단됨]" 으로 이력에 넣는다.
+
+fn inflight_prefix(session_file: &Path) -> Option<String> {
+    Some(format!("{}.inflight-", session_file.file_name()?.to_string_lossy()))
+}
+
+fn inflight_path(session_file: &Path, pid: u32) -> Option<PathBuf> {
+    Some(session_file.with_file_name(format!("{}{pid}.json", inflight_prefix(session_file)?)))
+}
+
+/// 모델에게 보내기 직전의 사용자 지시를 적어 둔다. 실패해도 실행은 계속한다.
+pub fn mark_turn_in_flight(session_file: &Path, prompt: &str) {
+    let Some(path) = inflight_path(session_file, std::process::id()) else {
+        return;
+    };
+    let mut doc = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(|v| v["prompts"].is_array())
+        .unwrap_or_else(|| {
+            let conversation = std::fs::read_to_string(session_file)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| active_index(&v).map(|i| v["conversations"][i]["id"].clone()))
+                .unwrap_or(Value::Null);
+            json!({ "conversation": conversation, "prompts": [] })
+        });
+    if let Some(list) = doc["prompts"].as_array_mut() {
+        list.push(json!(prompt));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, doc.to_string());
+}
+
+/// 이 프로세스의 턴이 세션 파일에 반영됐다.
+pub fn clear_turns_in_flight(session_file: &Path) {
+    if let Some(path) = inflight_path(session_file, std::process::id()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// 죽은 프로세스가 남긴 턴을 이력에 `[중단됨]` 으로 넣는다. 넣은 턴 수를 돌려준다.
+pub fn recover_interrupted_turns(session_file: &Path) -> usize {
+    recover_interrupted_turns_with(session_file, crate::p18_compact::is_os_pid_alive)
+}
+
+fn recover_interrupted_turns_with(session_file: &Path, alive: impl Fn(u32) -> bool) -> usize {
+    let (Some(prefix), Some(dir)) = (inflight_prefix(session_file), session_file.parent()) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut recovered = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == std::process::id() || alive(pid) {
+            continue;
+        }
+        // 이름을 바꿔 먼저 차지한 쪽만 복구한다 (동시에 시작한 두 프로세스).
+        let claimed = entry.path().with_extension("recovering");
+        if std::fs::rename(entry.path(), &claimed).is_err() {
+            continue;
+        }
+        let doc = std::fs::read_to_string(&claimed)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .unwrap_or(Value::Null);
+        let conversation = doc["conversation"].as_str();
+        for prompt in doc["prompts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if append_aborted_turn_in(session_file, conversation, prompt, "").is_ok() {
+                recovered += 1;
+            }
+        }
+        let _ = std::fs::remove_file(claimed);
+    }
+    recovered
+}
+
+fn read_store(session_file: &Path) -> Value {
+    // 어댑터 경유 (storage::StorageAdapter::read) — 파일이 손상되었을 때만 백업 후 초기화 (`BUG-034`).
+    if let Some(v) = crate::storage::JsonFile::at(session_file.to_path_buf()).read() {
+        if v.is_object() && v["conversations"].is_array() {
+            return v;
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bak = session_file.with_extension(format!("corrupt-{ts}.bak"));
+        if let Ok(raw) = std::fs::read_to_string(session_file) {
+            if !raw.trim().is_empty() {
+                let _ = std::fs::write(&bak, raw);
+                record_corrupt_notice(session_file, &bak);
+                eprintln!("[session] backed up non-object session file to {}", bak.display());
+            }
+        }
+        return json!({ "conversations": [] });
+    }
+    if let Ok(raw) = std::fs::read_to_string(session_file) {
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
+        if !trimmed.is_empty() {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let bak = session_file.with_extension(format!("corrupt-{ts}.bak"));
+            let _ = std::fs::write(&bak, raw);
+            record_corrupt_notice(session_file, &bak);
+            eprintln!(
+                "[session] failed to parse session JSON {}; backed up to {}",
+                session_file.display(),
+                bak.display()
+            );
+        }
+    }
+    json!({ "conversations": [] })
 }
 
 fn write_store(session_file: &Path, v: &Value) -> std::io::Result<()> {
@@ -242,7 +573,41 @@ pub fn active_index(store: &Value) -> Option<usize> {
     Some(by_id.unwrap_or(convs.len() - 1))
 }
 
-/// 화면에 그릴 글만 — 사용자 글과 비서의 답. system · 도구 원문 · 빈 글은 뺀다.
+fn is_internal_synthetic_prompt(text: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "[Incomplete Response Recovery]",
+        "[Empty Response Recovery]",
+        "[Todo Continuation]",
+        "[Tool Loop Recovery]",
+        "[Tool Arguments Recovery]",
+        "[No Progress Recovery]",
+        "[Context Injection]",
+        "[Memory Context]",
+    ];
+    PREFIXES.iter().any(|p| text.starts_with(p))
+}
+
+/// 화면에 그릴 글만 — 사용자 글과 비서의 답. system · 도구 원문 · 내부 복구 프롬프트 · 빈 글은 뺀다 (`BUG-031`).
+/// 슬래시 명령 결과를 대화에 남기는 글 — 결과 JSON 이 아니라 사람이 읽는 문장이다 (BUG-003).
+pub fn command_result_text(command: &str, result: &Value, ok: bool) -> String {
+    let said = ["text", "message", "error", "reason"]
+        .iter()
+        .find_map(|key| result[*key].as_str().filter(|s| !s.trim().is_empty()));
+    let summary = said.unwrap_or(if ok { "완료" } else { "실패" });
+    format!("/{command} 실행 결과: {summary}")
+}
+
+/// 이전 버전이 남긴 `/undo/ 실행 결과: {…}` 를 화면에서는 문장으로 보인다.
+fn readable_command_result(text: &str) -> Option<String> {
+    let (command, raw) = text.strip_prefix('/')?.split_once("/ 실행 결과: ")?;
+    if command.is_empty() || command.contains(char::is_whitespace) {
+        return None;
+    }
+    let result: Value = serde_json::from_str(raw).ok()?;
+    let ok = result["ok"].as_bool().unwrap_or(true);
+    Some(command_result_text(command, &result, ok))
+}
+
 fn display_messages_of(conv: &Value) -> Vec<Value> {
     conv["messages"]
         .as_array()
@@ -254,7 +619,14 @@ fn display_messages_of(conv: &Value) -> Vec<Value> {
                     if text.is_empty() || !(role == "user" || role == "assistant") {
                         return None;
                     }
-                    Some(json!({ "role": role, "content": text }))
+                    if role == "user" && is_internal_synthetic_prompt(text) {
+                        return None;
+                    }
+                    let readable = (role == "assistant")
+                        .then(|| readable_command_result(text))
+                        .flatten();
+                    let content = readable.as_deref().unwrap_or(text);
+                    Some(json!({ "role": role, "content": content }))
                 })
                 .collect()
         })
@@ -726,6 +1098,30 @@ pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 mod tests {
     use super::*;
 
+    #[test]
+    fn command_results_are_stored_and_shown_as_sentences() {
+        let undo = json!({ "ok": true, "message": "되돌리기 완료: 1개 파일 (a.txt)", "restored": ["a.txt"] });
+        assert_eq!(command_result_text("undo", &undo, true), "/undo 실행 결과: 되돌리기 완료: 1개 파일 (a.txt)");
+        assert_eq!(command_result_text("goal", &json!({ "status": "done" }), true), "/goal 실행 결과: 완료");
+        assert_eq!(command_result_text("goal", &json!({}), false), "/goal 실행 결과: 실패");
+        // 이전 버전의 기록.
+        let old = format!("/undo/ 실행 결과: {undo}");
+        assert_eq!(
+            readable_command_result(&old).as_deref(),
+            Some("/undo 실행 결과: 되돌리기 완료: 1개 파일 (a.txt)")
+        );
+        for other in ["/usr/bin/ 실행 결과: 없음", "그냥 답", "/a b/ 실행 결과: {}"] {
+            assert_eq!(readable_command_result(other), None, "{other}");
+        }
+        let conv = json!({ "messages": [
+            { "role": "assistant", "content": old },
+            { "role": "user", "content": "/undo/ 실행 결과: {}" },
+        ] });
+        let shown = display_messages_of(&conv);
+        assert_eq!(shown[0]["content"], "/undo 실행 결과: 되돌리기 완료: 1개 파일 (a.txt)");
+        assert_eq!(shown[1]["content"], "/undo/ 실행 결과: {}", "사용자가 친 글은 그대로");
+    }
+
     fn tmp_session(tag: &str, body: &Value) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("connect-sess-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -794,6 +1190,17 @@ mod tests {
         assert_eq!(k.len(), 16);
         assert!(k.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(k, workspace_key("/tmp/ws"));
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalized_workspace_path(r"\\?\D:\Temp\TestWs\"),
+                r"d:\temp\testws"
+            );
+            assert_eq!(
+                workspace_key(r"D:\Temp\TestWs\"),
+                workspace_key(r"\\?\d:\temp\testws")
+            );
+        }
     }
 
     #[test]
@@ -864,10 +1271,19 @@ mod tests {
 
     #[test]
     fn shared_data_root_layout_and_paths_work() {
+        struct Reset(Option<std::ffi::OsString>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(DATA_DIR_VAR, v),
+                    None => std::env::remove_var(DATA_DIR_VAR),
+                }
+            }
+        }
         let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("connect-shared-root-{}", uuid::Uuid::new_v4().simple()));
         let custom_root = base.join("Connect Code");
-        let prev = std::env::var_os(DATA_DIR_VAR);
+        let _reset = Reset(std::env::var_os(DATA_DIR_VAR));
         std::env::set_var(DATA_DIR_VAR, &custom_root);
 
         let root = ensure_shared_home_layout();
@@ -879,10 +1295,110 @@ mod tests {
         assert_eq!(shared_secrets_path(), root.join("secrets.json"));
         assert_eq!(shared_logs_dir(), root.join("logs"));
 
-        match prev {
-            Some(v) => std::env::set_var(DATA_DIR_VAR, v),
-            None => std::env::remove_var(DATA_DIR_VAR),
-        }
+        drop(_reset);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_data_root_refuses_real_user_home() {
+        struct Reset(Option<std::ffi::OsString>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(DATA_DIR_VAR, v),
+                    None => std::env::remove_var(DATA_DIR_VAR),
+                }
+            }
+        }
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = Reset(std::env::var_os(DATA_DIR_VAR));
+        let fake_home = if cfg!(windows) {
+            r"C:\Users\some_real_user\Connect Code"
+        } else {
+            "/home/some_real_user/Connect Code"
+        };
+        std::env::set_var(DATA_DIR_VAR, fake_home);
+        let root = data_root();
+        assert_eq!(root, test_default_data_root());
+        assert!(is_under_temp_dir(&root));
+    }
+
+    #[test]
+    fn corrupt_session_records_take_corrupt_notice() {
+        let dir = std::env::temp_dir().join(format!("connect-corrupt-sess-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        std::fs::write(&file, "{invalid json").unwrap();
+
+        let store = read_store(&file);
+        assert_eq!(store["conversations"].as_array().unwrap().len(), 0);
+
+        let has_bak = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(has_bak, "corrupt session.json must create a .corrupt-*.bak backup");
+
+        let notice1 = take_corrupt_notice(&file);
+        assert!(notice1.is_some(), "take_corrupt_notice must return backup message once");
+        assert!(take_corrupt_notice(&file).is_none(), "second take_corrupt_notice must be None");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_turn_of_dead_process_is_recovered_once() {
+        let dir = std::env::temp_dir().join(format!("connect-inflight-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        append_aborted_turn(&file, "earlier", "done").unwrap();
+        mark_turn_in_flight(&file, "killed while running");
+
+        // 살아 있는 프로세스(자기 자신 포함)의 것은 건드리지 않는다.
+        assert_eq!(recover_interrupted_turns_with(&file, |_| false), 0);
+        // 같은 내용을 죽은 pid 의 것으로 옮긴다.
+        let mine = inflight_path(&file, std::process::id()).unwrap();
+        let dead = inflight_path(&file, 4_000_000).unwrap();
+        std::fs::rename(&mine, &dead).unwrap();
+        assert_eq!(recover_interrupted_turns_with(&file, |_| true), 0);
+        assert_eq!(recover_interrupted_turns_with(&file, |_| false), 1);
+        assert_eq!(recover_interrupted_turns_with(&file, |_| false), 0);
+        let messages = active_display_messages(&file);
+        let n = messages.len();
+        assert_eq!(messages[n - 2]["content"], "killed while running");
+        assert!(messages[n - 1]["content"].as_str().unwrap().contains("[중단됨]"));
+
+        // 정상 저장 경로는 흔적을 남기지 않는다.
+        mark_turn_in_flight(&file, "saved normally");
+        clear_turns_in_flight(&file);
+        assert!(!mine.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_aborted_turn_appends_user_and_aborted_marker() {
+        let dir = std::env::temp_dir().join(format!("connect-abort-turn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+
+        append_aborted_turn(&file, "run partial job", "halfway output").unwrap();
+        let store = read_store(&file);
+        let hist = store["conversations"][0]["messages"].as_array().unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0]["role"], "user");
+        assert_eq!(hist[0]["content"], "run partial job");
+        assert_eq!(hist[1]["role"], "assistant");
+        let asst = hist[1]["content"].as_str().unwrap_or("");
+        assert!(asst.contains("halfway output"));
+        assert!(asst.contains("[중단됨]"));
+
+        // Re-invoking with the same aborted turn is idempotent.
+        append_aborted_turn(&file, "run partial job", "halfway output").unwrap();
+        assert_eq!(
+            read_store(&file)["conversations"][0]["messages"].as_array().unwrap().len(),
+            2
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

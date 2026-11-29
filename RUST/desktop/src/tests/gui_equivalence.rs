@@ -87,10 +87,9 @@ fn desktop_handles_set_think_mode() {
     let dir = tmp("gui-think");
     let cfg = dir.join("config.json");
     std::fs::write(&cfg, "{}").unwrap();
-    // 데스크톱 모드에서는 Think 모드가 항상 "auto" 로 유지된다.
     let applied = apply_think_mode(cfg.to_str().unwrap(), "medium");
-    assert_eq!(applied, "auto");
-    assert_eq!(current_think_mode(cfg.to_str().unwrap()), "auto");
+    assert_eq!(applied, "medium");
+    assert_eq!(current_think_mode(cfg.to_str().unwrap()), "medium");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -23,7 +23,9 @@ pub mod contract;
 pub mod control;
 pub mod cowork;
 pub mod doctor;
+pub mod exec_gate;
 pub mod exec_log;
+pub mod exec_trust;
 pub mod file_fact;
 pub mod gate;
 pub mod host;
@@ -55,10 +57,12 @@ pub mod p19_undo;
 pub mod integrations;
 pub mod optional_feature_status;
 pub mod p20_integrations;
+pub mod pdf_font;
 pub mod p9_runtime;
 pub mod schema;
 pub mod tool_name;
 pub mod permissions;
+mod shell_parse;
 pub mod plan;
 pub mod plan_graph;
 pub mod plugin;
@@ -77,6 +81,7 @@ pub mod tools;
 pub mod trace;
 pub mod trust;
 pub mod tty;
+pub mod tty_output;
 pub mod undo;
 pub mod verify;
 pub mod vscode_host;
@@ -90,6 +95,7 @@ pub mod vscode_secret_store;
 pub mod workspace_guard;
 pub mod env_vars;
 pub mod worker_heartbeat;
+pub mod xlsx;
 
 // 계약 표 정본 — 엔진 public surface 에서 재export (세 호스트가 이 표를 기준으로 시험한다).
 pub use contract::{

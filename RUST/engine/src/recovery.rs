@@ -24,15 +24,33 @@ impl FailureKind {
         }
     }
 
-    /// 에러 문구에서 실패 종류를 추론한다 — 네트워크/타임아웃은 transient.
+    /// 에러 문구에서 실패 종류를 추론한다 — 네트워크/타임아웃은 transient,
+    /// 연결 거부(`connection refused` / `os error 10061`)는 서버가 꺼져 있으므로 즉시 permanent.
     pub fn from_error(msg: &str) -> Self {
         let m = msg.to_lowercase();
+        if m.contains("connection refused")
+            || m.contains("actively refused")
+            || m.contains("os error 10061")
+            || m.contains("econnrefused")
+        {
+            return FailureKind::Permanent;
+        }
         if m.contains("timeout")
             || m.contains("timed out")
             || m.contains("connection")
             || m.contains("fetch failed")
             || m.contains("unreachable")
             || m.contains("reset")
+            || m.contains("stream truncated")
+            || m.contains("broken pipe")
+            || m.contains("unexpected eof")
+            || m.contains("early eof")
+            || m.contains("connection closed")
+            || m.contains("rate limit")
+            || m.contains("too many requests")
+            || m.contains("gateway")
+            || m.contains("429")
+            || m.contains("504")
             || m.contains("503")
             || m.contains("502")
             || m.contains("500")
@@ -167,6 +185,18 @@ mod tests {
         assert_eq!(FailureKind::from_error("HTTP 503"), FailureKind::Transient);
         assert_eq!(FailureKind::from_error("permission denied"), FailureKind::Permanent);
         assert_eq!(FailureKind::from_error("bad input"), FailureKind::Permanent);
+        assert_eq!(
+            FailureKind::from_error("error sending request: tcp connect error: No connection could be made because the target machine actively refused it. (os error 10061)"),
+            FailureKind::Permanent
+        );
+        assert_eq!(FailureKind::from_error("connection refused (ECONNREFUSED)"), FailureKind::Permanent);
+        assert_eq!(
+            FailureKind::from_error("provider stream truncated: invalid tool call arguments JSON for 'write_file': EOF"),
+            FailureKind::Transient
+        );
+        assert_eq!(FailureKind::from_error("provider 429 Too Many Requests"), FailureKind::Transient);
+        assert_eq!(FailureKind::from_error("HTTP 504 Gateway Timeout"), FailureKind::Transient);
+        assert_eq!(FailureKind::from_error("provider 401 Unauthorized"), FailureKind::Permanent);
     }
 
     #[test]

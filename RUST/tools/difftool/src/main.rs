@@ -77,6 +77,10 @@ fn run_side(
     // 공통 조건 (05 §1) — 시나리오 env 가 우선하도록 위에 얹는다.
     cmd.env("NO_COLOR", "1");
     cmd.env("CONNECT_CODE_DATA_DIR", cwd.join("data"));
+    // 바깥에서 물려받은 로그 폴더도 끊는다 — 시나리오가 지정한 것만 따른다.
+    if !env.contains_key("CONNECT_CODE_LOG_DIR") {
+        cmd.env_remove("CONNECT_CODE_LOG_DIR");
+    }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
 
@@ -242,8 +246,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     let mut rows: Vec<Row> = Vec::new();
-    for sc in &scenarios {
+    for (idx, sc) in scenarios.iter().enumerate() {
         let raw = std::fs::read_to_string(sc)?;
         let v: Value = serde_json::from_str(&raw)?;
         let name = v["name"].as_str().unwrap_or("(무명)").to_string();
@@ -262,9 +273,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let stdin = v["stdin"].as_str().map(String::from);
         let expect_exit = v["expect"]["exitCode"].as_i64();
 
-        // 워크스페이스 안 임시 cwd (05 §1: .vcheck/<scenario>) — 시나리오 파일이 워크스페이스에
-        // 있으니 그 자리에서 실행한다 (원본 트리는 읽기 전용 기준, 여기에 쓰지 않는다).
-        let cwd = sc.parent().unwrap_or(Path::new(".")).to_path_buf();
+        // 격리 임시 cwd — 소스 트리(RUST/tools/difftool/scenarios/data)에 파일을 남기지 않는다 (R-23).
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cwd = std::env::temp_dir().join(format!(
+            "connect-difftool-run-{}-{}-{}",
+            std::process::id(),
+            idx,
+            nanos
+        ));
+        let _cwd_guard = TempDirGuard(cwd.clone());
         std::fs::create_dir_all(cwd.join("data"))?;
 
         // controlFileWrites: 실행 전에 시나리오가 준 파일을 쓴다 (조종 파일 경로).

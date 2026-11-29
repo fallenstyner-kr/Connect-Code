@@ -50,9 +50,13 @@ fn read_zip(path: &Path) -> Result<HashMap<String, String>, String> {
         }
         let mut buf = String::new();
         use std::io::Read;
-        entry
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("binary entry {name}: {e}"))?;
+        if let Err(e) = entry.read_to_string(&mut buf) {
+            // 그림·인쇄 설정 같은 이진 부품은 글로 읽지 않는다. XML 이 깨졌으면 알린다.
+            if name.ends_with(".xml") || name.ends_with(".rels") {
+                return Err(format!("unreadable entry {name}: {e}"));
+            }
+            continue;
+        }
         out.insert(name, buf);
     }
     Ok(out)
@@ -139,50 +143,29 @@ pub fn excel_describe(path: &Path) -> OfficeResult {
         .get("xl/_rels/workbook.xml.rels")
         .map(|s| s.as_str())
         .unwrap_or("");
-    // 시트 — 이름 + rId. (속성 순서 두 경우 모두 처리)
-    let sheets: Vec<(String, String)> =
-        regex::Regex::new(
-            r#"<sheet [^>]*?name="([^"]*)"[^>]*?r:id="([^"]*)"[^>]*?/>|<sheet [^>]*?r:id="([^"]*)"[^>]*?name="([^"]*)"[^>]*?/>"#,
-        )
-        .ok()
-        .map(|re| {
-            re.captures_iter(wb)
-                .filter_map(|c| {
-                    // 그룹 1,2 = name-first / 그룹 3,4 = rId-first.
-                    let name = c.get(1).or_else(|| c.get(4))?.as_str().to_string();
-                    let rid = c.get(2).or_else(|| c.get(3))?.as_str().to_string();
-                    Some((name, rid))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // rId → 타겟. (속성 순서 두 경우 모두 처리)
-    let rel_map: HashMap<String, String> =
-        regex::Regex::new(
-            r#"<Relationship [^>]*?Id="([^"]*)"[^>]*?Target="([^"]*)"[^>]*?/>|<Relationship [^>]*?Target="([^"]*)"[^>]*?Id="([^"]*)"[^>]*?/>"#,
-        )
-        .ok()
-        .map(|re| {
-            re.captures_iter(rels)
-                .filter_map(|c| {
-                    let id = c.get(1).or_else(|| c.get(4))?.as_str().to_string();
-                    let target = c.get(2).or_else(|| c.get(3))?.as_str().to_string();
-                    Some((id, target))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let sheets = match crate::xlsx::workbook_sheets(wb) {
+        Ok(s) => s,
+        Err(e) => return OfficeResult::err(format!("not a valid xlsx: {e}")),
+    };
+    let rel_map: HashMap<String, String> = crate::xlsx::relationships(rels)
+        .into_iter()
+        .map(|(id, _, target)| (id, target))
+        .collect();
     let mut out = Vec::new();
     for (name, rid) in &sheets {
-        let target = rel_map.get(rid).cloned().unwrap_or_else(|| {
-            format!("worksheets/sheet{}.xml", out.len() + 1)
-        });
-        let sheet_path = if target.starts_with('/') {
-            format!("xl{}", target)
-        } else {
-            format!("xl/{}", target.trim_start_matches('/'))
+        let target = rel_map
+            .get(rid)
+            .cloned()
+            .unwrap_or_else(|| format!("worksheets/sheet{}.xml", out.len() + 1));
+        let sheet_path = resolve_workbook_rel_target(&target);
+        let cells = match entries.get(&sheet_path) {
+            Some(xml) => match crate::xlsx::read_cells(xml, &[]) {
+                Ok(c) => c,
+                Err(e) => return OfficeResult::err(format!("{sheet_path}: {e}")),
+            },
+            None => Vec::new(),
         };
-        let (rows, cols) = sheet_extent(entries.get(&sheet_path).map(|s| s.as_str()).unwrap_or(""));
+        let (rows, cols) = sheet_extent(&cells);
         out.push(json!({ "name": name, "rows": rows, "columns": cols }));
     }
     OfficeResult::ok(json!({
@@ -191,31 +174,9 @@ pub fn excel_describe(path: &Path) -> OfficeResult {
     }))
 }
 
-/// 시트 XML → (최대 행, 최대 열).
-fn sheet_extent(sheet_xml: &str) -> (usize, usize) {
-    let re = regex::Regex::new(r#"<c r="([A-Z]+)(\d+)""#).ok();
-    let mut max_row = 0usize;
-    let mut max_col = 0usize;
-    if let Some(re) = re {
-        for c in re.captures_iter(sheet_xml) {
-            let col = c.get(1).and_then(|m| col_from_letters(m.as_str())).unwrap_or(0);
-            let row: usize = c.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-            max_row = max_row.max(row);
-            max_col = max_col.max(col);
-        }
-    }
-    (max_row, max_col)
-}
-
-fn col_from_letters(s: &str) -> Option<usize> {
-    let mut col = 0usize;
-    for c in s.chars() {
-        if !c.is_ascii_alphabetic() {
-            return None;
-        }
-        col = col * 26 + (c.to_ascii_uppercase() as usize - 'A' as usize + 1);
-    }
-    Some(col)
+/// 읽은 칸 → (최대 행, 최대 열).
+fn sheet_extent(cells: &[crate::xlsx::CellValue]) -> (usize, usize) {
+    cells.iter().fold((0, 0), |(r, c), cell| (r.max(cell.row), c.max(cell.column)))
 }
 
 /// xlsx 셀 읽기 — 범위 → 값 목록.
@@ -233,155 +194,82 @@ pub fn excel_read(path: &Path, sheet: &str, range: &str) -> OfficeResult {
         Some(s) => s.clone(),
         None => return OfficeResult::err(format!("sheet file missing: {sheet_path}")),
     };
-    let shared = load_shared_strings(&entries);
-    // 범위 파싱 — "A1" 또는 "A1:C50".
-    let (start, end) = parse_range(range);
+    let shared = match load_shared_strings(&entries) {
+        Ok(s) => s,
+        Err(e) => return OfficeResult::err(e),
+    };
+    let cells = match crate::xlsx::read_cells(&sheet_xml, &shared) {
+        Ok(c) => c,
+        Err(e) => return OfficeResult::err(format!("{sheet_path}: {e}")),
+    };
+    // 범위 파싱 — 생략 시 시트 전체 범위, 지정 시 "A1" 또는 "A1:C50" (`BUG-004`).
+    let effective_range = if range.trim().is_empty() {
+        let (max_row, max_col) = sheet_extent(&cells);
+        if max_row == 0 || max_col == 0 {
+            "A1".to_string()
+        } else {
+            format!("A1:{}", make_ref(max_col, max_row))
+        }
+    } else {
+        range.trim().to_string()
+    };
+    let (start, end) = parse_range(&effective_range);
     let (sc, sr) = start;
     let (ec, er) = end;
-    let cells = parse_cells(&sheet_xml, &shared);
     let mut out: Vec<Value> = Vec::new();
-    for (col, row, value) in &cells {
-        if *col < sc || *col > ec || *row < sr || *row > er {
+    for cell in &cells {
+        if cell.column < sc || cell.column > ec || cell.row < sr || cell.row > er {
             continue;
         }
-        if value.is_empty() {
+        if cell.value.is_empty() {
             continue;
         }
         out.push(json!({
-            "ref": make_ref(*col, *row),
-            "value": value,
+            "ref": make_ref(cell.column, cell.row),
+            "value": cell.value,
         }));
     }
     OfficeResult::ok(json!({
         "path": path.to_string_lossy().to_string(),
         "sheet": sheet,
-        "range": range,
+        "range": effective_range,
         "cells": out,
     }))
 }
 
+fn resolve_workbook_rel_target(target: &str) -> String {
+    let normalized = target.replace('\\', "/");
+    if let Some(abs) = normalized.strip_prefix('/') {
+        abs.to_string()
+    } else if normalized.starts_with("xl/") {
+        normalized
+    } else {
+        format!("xl/{}", normalized.trim_start_matches("./"))
+    }
+}
+
 /// 시트 이름 → xl/worksheets/sheetN.xml.
 fn find_sheet_path(entries: &HashMap<String, String>, sheet: &str) -> Option<String> {
-    let wb = entries.get("xl/workbook.xml")?;
+    let sheets = crate::xlsx::workbook_sheets(entries.get("xl/workbook.xml")?).ok()?;
+    let (_, rid) = sheets.into_iter().find(|(name, _)| name == sheet)?;
     let rels = entries
         .get("xl/_rels/workbook.xml.rels")
         .map(|s| s.as_str())
         .unwrap_or("");
-    let sheet_re = regex::Regex::new(
-        r#"<sheet [^>]*?name="([^"]*)"[^>]*?r:id="([^"]*)"[^>]*?/>|<sheet [^>]*?r:id="([^"]*)"[^>]*?name="([^"]*)"[^>]*?/>"#,
-    )
-    .ok()?;
-    let rel_re = regex::Regex::new(
-        r#"<Relationship [^>]*?Id="([^"]*)"[^>]*?Target="([^"]*)"[^>]*?/>|<Relationship [^>]*?Target="([^"]*)"[^>]*?Id="([^"]*)"[^>]*?/>"#,
-    )
-    .ok()?;
-    let rel_map: HashMap<String, String> = rel_re
-        .captures_iter(rels)
-        .filter_map(|c| {
-            Some((
-                c.get(1).or_else(|| c.get(4))?.as_str().to_string(),
-                c.get(2).or_else(|| c.get(3))?.as_str().to_string(),
-            ))
-        })
-        .collect();
-    for c in sheet_re.captures_iter(wb) {
-        let name = c.get(1).or_else(|| c.get(4))?.as_str();
-        if name == sheet {
-            let rid = c.get(2).or_else(|| c.get(3))?.as_str().to_string();
-            let target = rel_map.get(&rid).cloned().unwrap_or_else(|| {
-                format!("worksheets/sheet1.xml")
-            });
-            return Some(if target.starts_with('/') {
-                format!("xl{}", target)
-            } else {
-                format!("xl/{}", target.trim_start_matches('/'))
-            });
-        }
-    }
-    None
+    let target = crate::xlsx::relationships(rels)
+        .into_iter()
+        .find(|(id, _, _)| *id == rid)
+        .map(|(_, _, target)| target)
+        .unwrap_or_else(|| "worksheets/sheet1.xml".to_string());
+    Some(resolve_workbook_rel_target(&target))
 }
 
-/// sharedStrings.xml → 문자열 목록.
-fn load_shared_strings(entries: &HashMap<String, String>) -> Vec<String> {
-    let Some(xml) = entries.get("xl/sharedStrings.xml") else {
-        return Vec::new();
-    };
-    let re = regex::Regex::new(r#"(?s)<si>(.*?)</si>"#).ok();
-    let Some(re) = re else {
-        return Vec::new();
-    };
-    re.captures_iter(xml)
-        .filter_map(|c| {
-            let inner = c.get(1)?.as_str();
-            // <t>…</t> — 여러 개일 수 있음(리치 텍스트).
-            let t_re = regex::Regex::new(r#"(?s)<t[^>]*>(.*?)</t>"#).ok()?;
-            let mut s = String::new();
-            for t in t_re.captures_iter(inner) {
-                s.push_str(t.get(1)?.as_str());
-            }
-            Some(unescape_xml(&s))
-        })
-        .collect()
-}
-
-/// 셀 목록 — (열, 행, 값).
-fn parse_cells(sheet_xml: &str, shared: &[String]) -> Vec<(usize, usize, String)> {
-    let re = regex::Regex::new(r#"<c r="([A-Z]+)(\d+)"([^>]*)>(.*?)</c>|<c r="([A-Z]+)(\d+)"([^>]*)/>"#)
-        .ok();
-    let Some(re) = re else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for c in re.captures_iter(sheet_xml) {
-        // self-closing (<c …/>) vs paired (<c …>…</c>).
-        let (col_s, row_s, attrs, body) = if c.get(1).is_some() {
-            (
-                c.get(1).unwrap().as_str(),
-                c.get(2).unwrap().as_str(),
-                c.get(3).unwrap().as_str(),
-                c.get(4).unwrap().as_str(),
-            )
-        } else {
-            (
-                c.get(5).unwrap().as_str(),
-                c.get(6).unwrap().as_str(),
-                c.get(7).unwrap().as_str(),
-                "",
-            )
-        };
-        let col = col_from_letters(col_s).unwrap_or(0);
-        let row: usize = row_s.parse().unwrap_or(0);
-        let t = regex::Regex::new(r#"t="([^"]*)""#)
-            .ok()
-            .and_then(|re| re.captures(attrs).map(|m| m.get(1).unwrap().as_str().to_string()))
-            .unwrap_or_default();
-        let v_re = regex::Regex::new(r#"(?s)<v>(.*?)</v>"#).ok();
-        let v = v_re
-            .as_ref()
-            .and_then(|re| re.captures(body))
-            .map(|m| m.get(1).unwrap().as_str().to_string());
-        let t_re = regex::Regex::new(r#"(?s)<t[^>]*>(.*?)</t>"#).ok();
-        let t_val = t_re
-            .as_ref()
-            .and_then(|re| re.captures(body))
-            .map(|m| m.get(1).unwrap().as_str().to_string());
-        let value = match t.as_str() {
-            "s" => v
-                .as_ref()
-                .and_then(|v| v.parse::<usize>().ok())
-                .and_then(|i| shared.get(i).cloned())
-                .unwrap_or_default(),
-            "inlineStr" => t_val.unwrap_or_default(),
-            "b" => match v.as_deref() {
-                Some("1") => "true".into(),
-                Some("0") => "false".into(),
-                _ => v.unwrap_or_default(),
-            },
-            _ => v.unwrap_or_default(),
-        };
-        out.push((col, row, value));
+/// sharedStrings.xml → 문자열 목록. 파일이 없으면 빈 목록, 깨졌으면 오류.
+fn load_shared_strings(entries: &HashMap<String, String>) -> Result<Vec<String>, String> {
+    match entries.get("xl/sharedStrings.xml") {
+        Some(xml) => crate::xlsx::shared_strings(xml).map_err(|e| format!("xl/sharedStrings.xml: {e}")),
+        None => Ok(Vec::new()),
     }
-    out
 }
 
 /// "A1" 또는 "A1:C50" → ((열,행), (열,행)).
@@ -399,6 +287,60 @@ fn parse_range(range: &str) -> ((usize, usize), (usize, usize)) {
 
 // ---------------------------------------------------------------- xlsx 쓰기
 
+fn format_excel_number(v: Option<&Value>) -> Result<String, String> {
+    let val = v.ok_or_else(|| "missing numeric cell value".to_string())?;
+    if let Some(i) = val.as_i64() {
+        return Ok(i.to_string());
+    }
+    if let Some(u) = val.as_u64() {
+        return Ok(u.to_string());
+    }
+    if let Some(f) = val.as_f64() {
+        if !f.is_finite() {
+            return Err("non-finite excel numeric value".to_string());
+        }
+        return Ok(f.to_string());
+    }
+    Err(format!("expected numeric cell value, got: {val}"))
+}
+
+fn infer_cell_type_and_value(cell: &Value) -> Result<(String, Option<Value>), String> {
+    match cell {
+        Value::Null => Ok(("blank".to_string(), None)),
+        Value::String(s) if s.encode_utf16().count() > crate::xlsx::MAX_CELL_TEXT => Err(format!(
+            "cell text is longer than Excel allows ({} characters)",
+            crate::xlsx::MAX_CELL_TEXT
+        )),
+        Value::String(s) => Ok(("string".to_string(), Some(Value::String(s.clone())))),
+        Value::Bool(b) => Ok(("boolean".to_string(), Some(Value::Bool(*b)))),
+        Value::Number(n) => Ok(("number".to_string(), Some(Value::Number(n.clone())))),
+        Value::Object(map) => {
+            let explicit = map.get("type").and_then(|v| v.as_str()).map(str::trim);
+            let val_opt = map.get("value").cloned();
+            let t = match explicit {
+                Some(t) if !t.is_empty() => t.to_string(),
+                _ => match val_opt.as_ref() {
+                    Some(Value::Null) => "blank".to_string(),
+                    Some(Value::String(_)) => "string".to_string(),
+                    Some(Value::Bool(_)) => "boolean".to_string(),
+                    Some(Value::Number(_)) => "number".to_string(),
+                    Some(other) => {
+                        return Err(format!("unsupported excel cell value: {other}"));
+                    }
+                    None => {
+                        return Err("excel cell object must provide 'value' or 'type'".to_string());
+                    }
+                },
+            };
+            if !matches!(t.as_str(), "string" | "number" | "boolean" | "blank") {
+                return Err(format!("unsupported excel cell type: {t}"));
+            }
+            Ok((t, val_opt))
+        }
+        other => Err(format!("invalid excel cell entry: {other}")),
+    }
+}
+
 /// 새 xlsx 생성.
 pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
     if path.exists() {
@@ -411,25 +353,67 @@ pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
     if sheets_arr.is_empty() {
         return OfficeResult::err("sheets must not be empty");
     }
-    // sharedStrings — 모든 문자열 수집.
+    // 파싱 + sharedStrings 수집 (BUG-006: 원시값 · 무타입 객체 · float 지원 + 잘못된 입력 명시 오류).
+    let mut parsed_sheets: Vec<(String, Vec<Vec<(String, Option<Value>)>>)> = Vec::new();
     let mut shared: Vec<String> = Vec::new();
     let mut shared_index: HashMap<String, usize> = HashMap::new();
-    for sh in sheets_arr {
-        for row in sh.get("rows").and_then(|r| r.as_array()).into_iter().flatten() {
-            for cell in row.as_array().into_iter().flatten() {
-                if cell["type"] == "string" {
-                    let v = cell["value"].as_str().unwrap_or("").to_string();
-                    if !shared_index.contains_key(&v) {
-                        shared_index.insert(v.clone(), shared.len());
-                        shared.push(v);
-                    }
-                }
+    for (idx, sh) in sheets_arr.iter().enumerate() {
+        let Some(sh_obj) = sh.as_object() else {
+            return OfficeResult::err(format!("sheet {} must be an object", idx + 1));
+        };
+        for key in sh_obj.keys() {
+            if !matches!(key.as_str(), "name" | "rows") {
+                return OfficeResult::err(format!(
+                    "sheet {} has unsupported key '{}'; expected 'name' and 'rows'",
+                    idx + 1,
+                    key
+                ));
             }
         }
+        let name = sh_obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Sheet1")
+            .to_string();
+        let Some(rows_val) = sh_obj.get("rows") else {
+            return OfficeResult::err(format!("sheet '{}' is missing required 'rows' array", name));
+        };
+        let Some(rows_arr) = rows_val.as_array() else {
+            return OfficeResult::err("sheet 'rows' must be an array");
+        };
+        let mut parsed_rows = Vec::new();
+        for row in rows_arr {
+            let Some(cells_arr) = row.as_array() else {
+                return OfficeResult::err("each row in 'rows' must be an array");
+            };
+            let mut parsed_row = Vec::with_capacity(cells_arr.len());
+            for cell in cells_arr {
+                let (t, v) = match infer_cell_type_and_value(cell) {
+                    Ok(tv) => tv,
+                    Err(e) => return OfficeResult::err(e),
+                };
+                if t == "string" {
+                    let s = v.as_ref().and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if !shared_index.contains_key(&s) {
+                        shared_index.insert(s.clone(), shared.len());
+                        shared.push(s);
+                    }
+                } else if t == "number" {
+                    if let Err(e) = format_excel_number(v.as_ref()) {
+                        return OfficeResult::err(e);
+                    }
+                }
+                parsed_row.push((t, v));
+            }
+            parsed_rows.push(parsed_row);
+        }
+        parsed_sheets.push((name, parsed_rows));
     }
     // sharedStrings.xml.
-    let mut ss = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"0\" uniqueCount=\"0\">",
+    let mut ss = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{}\" uniqueCount=\"{}\">",
+        shared.len(),
+        shared.len()
     );
     for s in &shared {
         ss.push_str(&format!("<si><t xml:space=\"preserve\">{}</t></si>", escape_xml(s)));
@@ -438,37 +422,29 @@ pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
     // 시트 XML.
     let mut sheet_xmls: Vec<String> = Vec::new();
     let mut wb_sheets = String::new();
-    for (i, sh) in sheets_arr.iter().enumerate() {
-        let name = sh["name"].as_str().unwrap_or("Sheet1");
+    for (i, (name, rows)) in parsed_sheets.iter().enumerate() {
         let mut xml = String::from(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>",
         );
-        for (r, row) in sh
-            .get("rows")
-            .and_then(|r| r.as_array())
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
+        for (r, row) in rows.iter().enumerate() {
             xml.push_str(&format!("<row r=\"{}\">", r + 1));
-            for (c, cell) in row.as_array().into_iter().flatten().enumerate() {
+            for (c, (t, val_opt)) in row.iter().enumerate() {
                 let ref_ = make_ref(c + 1, r + 1);
-                match cell["type"].as_str().unwrap_or("blank") {
+                match t.as_str() {
                     "string" => {
-                        let v = cell["value"].as_str().unwrap_or("");
+                        let v = val_opt.as_ref().and_then(|x| x.as_str()).unwrap_or("");
                         let idx = shared_index.get(v).copied().unwrap_or(0);
                         xml.push_str(&format!(
                             "<c r=\"{ref_}\" t=\"s\"><v>{idx}</v></c>"
                         ));
                     }
                     "number" => {
-                        let v = cell["value"].as_i64().or_else(|| cell["value"].as_u64().map(|v| v as i64));
-                        if let Some(n) = v {
-                            xml.push_str(&format!("<c r=\"{ref_}\"><v>{n}</v></c>"));
+                        if let Ok(num_str) = format_excel_number(val_opt.as_ref()) {
+                            xml.push_str(&format!("<c r=\"{ref_}\"><v>{num_str}</v></c>"));
                         }
                     }
                     "boolean" => {
-                        let v = cell["value"].as_bool().unwrap_or(false);
+                        let v = val_opt.as_ref().and_then(|x| x.as_bool()).unwrap_or(false);
                         xml.push_str(&format!(
                             "<c r=\"{ref_}\" t=\"b\"><v>{}</v></c>",
                             if v { 1 } else { 0 }
@@ -507,20 +483,24 @@ pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
     rels.push_str(
         "<Relationship Id=\"rId100\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>",
     );
+    rels.push_str(
+        "<Relationship Id=\"rId101\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>",
+    );
     rels.push_str("</Relationships>");
-    // [Content_Types].xml.
+    // [Content_Types].xml — 모든 XML 파트에 `+xml` 접미사를 포함한다 (`BUG-002`).
     let mut ct = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main\"/>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>",
     );
     for i in 0..sheets_arr.len() {
         ct.push_str(&format!(
-            "<Override PartName=\"/xl/worksheets/sheet{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet\"/>",
+            "<Override PartName=\"/xl/worksheets/sheet{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>",
             i + 1
         ));
     }
     ct.push_str(
-        "<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings\"/></Types>",
+        "<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>",
     );
+    let styles_xml: String = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs></styleSheet>".into();
     // root rels.
     let root_rels: String = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>".into();
     // 파일 작성.
@@ -530,6 +510,7 @@ pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
     entries.insert("xl/workbook.xml".into(), wb);
     entries.insert("xl/_rels/workbook.xml.rels".into(), rels);
     entries.insert("xl/sharedStrings.xml".into(), ss);
+    entries.insert("xl/styles.xml".into(), styles_xml);
     for (i, xml) in sheet_xmls.iter().enumerate() {
         entries.insert(format!("xl/worksheets/sheet{}.xml", i + 1), xml.clone());
     }
@@ -542,137 +523,148 @@ pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
     }
 }
 
-/// 기존 xlsx 셀 수정.
+/// 기존 xlsx 셀 수정 — 대상 칸만 바꾸고 서식·수식·다른 부품은 그대로 둔다 (`BUG-001`).
+/// 안전하게 바꿀 수 없는 구조면 **파일을 건드리지 않고** 사유를 돌려준다.
 pub fn excel_edit_cells(path: &Path, sheet: &str, edits: &Value) -> OfficeResult {
-    let entries = match read_zip(path) {
-        Ok(e) => e,
-        Err(e) => return OfficeResult::err(e),
-    };
-    let sheet_path = match find_sheet_path(&entries, sheet) {
-        Some(p) => p,
-        None => return OfficeResult::err(format!("sheet not found: {sheet}")),
-    };
-    let mut sheet_xml = match entries.get(&sheet_path) {
-        Some(s) => s.clone(),
-        None => return OfficeResult::err(format!("sheet file missing: {sheet_path}")),
-    };
-    let mut shared = load_shared_strings(&entries);
-    let mut shared_index: HashMap<String, usize> = HashMap::new();
-    for (i, s) in shared.iter().enumerate() {
-        shared_index.insert(s.clone(), i);
-    }
-    let edits_arr = match edits.as_array() {
-        Some(a) => a,
-        None => return OfficeResult::err("edits must be an array"),
-    };
-    let mut removed_formulas: Vec<String> = Vec::new();
-    for edit in edits_arr {
-        let cell_ref = edit["cell"].as_str().unwrap_or("");
-        let (col, row) = match parse_ref(cell_ref) {
-            Some(r) => r,
-            None => continue,
-        };
-        let ref_ = make_ref(col, row);
-        let type_ = edit["type"].as_str().unwrap_or("blank");
-        // 기존 셀 찾기.
-        let cell_re = regex::Regex::new(&format!(r#"<c r="{ref_}"([^>]*)>(.*?)</c>|<c r="{ref_}"([^>]*)/>"#))
-            .ok();
-        if let Some(re) = cell_re {
-            if let Some(c) = re.captures(&sheet_xml) {
-                // formula 제거.
-                let attrs = c.get(1).map(|m| m.as_str()).unwrap_or("");
-                if attrs.contains("t=\"str\"") || sheet_xml.contains(&format!(r#"<c r="{ref_}" t="str">"#)) {
-                    // formula 셀 — 제거.
-                }
-                // <f> 태그 있으면 formula.
-                let body = c.get(2).map(|m| m.as_str()).unwrap_or("");
-                if body.contains("<f>") {
-                    removed_formulas.push(ref_.clone());
-                }
-                // 새 값으로 교체.
-                let new_cell = build_cell(&ref_, type_, edit.get("value"), &mut shared, &mut shared_index);
-                sheet_xml = re.replace(&sheet_xml, new_cell).to_string();
-                continue;
-            }
-        }
-        // 새 셀 — 행에 삽입.
-        let new_cell = build_cell(&ref_, type_, edit.get("value"), &mut shared, &mut shared_index);
-        insert_cell_into_row(&mut sheet_xml, row, &new_cell);
-    }
-    // sharedStrings 갱신.
-    let mut ss = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"0\" uniqueCount=\"0\">",
-    );
-    for s in &shared {
-        ss.push_str(&format!("<si><t xml:space=\"preserve\">{}</t></si>", escape_xml(s)));
-    }
-    ss.push_str("</sst>");
-    // 파일 재작성.
-    let mut new_entries = entries;
-    new_entries.insert(sheet_path, sheet_xml);
-    new_entries.insert("xl/sharedStrings.xml".into(), ss);
-    match write_zip(path, &new_entries) {
-        Ok(()) => OfficeResult::ok(json!({
-            "path": path.to_string_lossy().to_string(),
-            "sheet": sheet,
-            "edits": edits_arr.len(),
-            "removedFormulas": removed_formulas,
-        })),
+    match edit_workbook(path, sheet, edits) {
+        Ok(value) => OfficeResult::ok(value),
         Err(e) => OfficeResult::err(e),
     }
 }
 
-/// 셀 XML 생성.
-fn build_cell(
-    ref_: &str,
-    type_: &str,
-    value: Option<&Value>,
-    shared: &mut Vec<String>,
-    shared_index: &mut HashMap<String, usize>,
-) -> String {
-    match type_ {
-        "string" => {
-            let v = value.and_then(|v| v.as_str()).unwrap_or("");
-            if !shared_index.contains_key(v) {
-                shared_index.insert(v.to_string(), shared.len());
-                shared.push(v.to_string());
-            }
-            let idx = shared_index[v];
-            format!("<c r=\"{ref_}\" t=\"s\"><v>{idx}</v></c>")
-        }
-        "number" => {
-            let v = value
-                .and_then(|v| v.as_i64())
-                .or_else(|| value.and_then(|v| v.as_u64()).map(|v| v as i64))
-                .unwrap_or(0);
-            format!("<c r=\"{ref_}\"><v>{v}</v></c>")
-        }
-        "boolean" => {
-            let v = value.and_then(|v| v.as_bool()).unwrap_or(false);
-            format!(
-                "<c r=\"{ref_}\" t=\"b\"><v>{}</v></c>",
-                if v { 1 } else { 0 }
-            )
-        }
-        _ => format!("<c r=\"{ref_}\"/>"),
-    }
+/// 입력 한 건 → 편집 명령.
+fn parse_edit(edit: &Value) -> Result<crate::xlsx::CellEdit, String> {
+    use crate::xlsx::NewValue;
+    let reference = edit["cell"].as_str().unwrap_or("");
+    let (column, row) = crate::xlsx::parse_cell_ref(reference)
+        .ok_or_else(|| format!("invalid cell reference: {reference}"))?;
+    let (kind, value) = infer_cell_type_and_value(edit)?;
+    let value = value.as_ref();
+    let value = match kind.as_str() {
+        "string" => NewValue::Text(
+            value
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("{reference}: expected text value"))?
+                .to_string(),
+        ),
+        "number" => NewValue::Number(format_excel_number(value)?),
+        "boolean" => NewValue::Bool(
+            value
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| format!("{reference}: expected boolean value"))?,
+        ),
+        _ => NewValue::Blank,
+    };
+    Ok(crate::xlsx::CellEdit { column, row, value })
 }
 
-/// 행에 셀 삽입.
-fn insert_cell_into_row(sheet_xml: &mut String, row: usize, cell: &str) {
-    let row_re = regex::Regex::new(&format!(r#"<row r="{row}"[^>]*>"#)).ok();
-    if let Some(re) = row_re {
-        if let Some(c) = re.captures(sheet_xml) {
-            let pos = c.get(0).unwrap().end();
-            sheet_xml.insert_str(pos, cell);
-            return;
+/// 시트에 놓인 표의 머리글 범위.
+fn table_headers(
+    entries: &HashMap<String, String>,
+    sheet_path: &str,
+) -> Vec<((usize, usize), (usize, usize))> {
+    let Some((folder, file)) = sheet_path.rsplit_once('/') else {
+        return Vec::new();
+    };
+    let Some(rels) = entries.get(&format!("{folder}/_rels/{file}.rels")) else {
+        return Vec::new();
+    };
+    crate::xlsx::relationships(rels)
+        .into_iter()
+        .filter(|(_, kind, _)| kind.ends_with("/table"))
+        .filter_map(|(_, _, target)| {
+            let part = match target.strip_prefix('/') {
+                Some(absolute) => absolute.to_string(),
+                None => format!("xl/{}", target.trim_start_matches("../")),
+            };
+            let root = crate::xlsx::parse_document(entries.get(&part)?).ok()?;
+            if root.attr("headerRowCount").as_deref() == Some("0") {
+                return None;
+            }
+            let (from, to) = crate::xlsx::parse_area(&root.attr("ref")?)?;
+            Some((from, (to.0, from.1)))
+        })
+        .collect()
+}
+
+fn edit_workbook(path: &Path, sheet: &str, edits: &Value) -> Result<Value, String> {
+    let entries = read_zip(path)?;
+    let sheet_path =
+        find_sheet_path(&entries, sheet).ok_or_else(|| format!("sheet not found: {sheet}"))?;
+    let sheet_xml = entries
+        .get(&sheet_path)
+        .ok_or_else(|| format!("sheet file missing: {sheet_path}"))?;
+    let edits_arr = edits.as_array().ok_or("edits must be an array")?;
+    let parsed = edits_arr.iter().map(parse_edit).collect::<Result<Vec<_>, _>>()?;
+    let result = crate::xlsx::edit_sheet(sheet_xml, &parsed, &table_headers(&entries, &sheet_path))?;
+
+    let mut changed: HashMap<String, String> = HashMap::new();
+    let mut removed: Vec<String> = Vec::new();
+    // 바꾼 값을 참조하는 수식이 낡은 결과를 보이지 않게 한다.
+    let has_formula = entries.iter().any(|(name, xml)| {
+        name.starts_with("xl/worksheets/") && (xml.contains("<f>") || xml.contains("<f ") || xml.contains(":f>"))
+    });
+    if has_formula || !result.removed_formulas.is_empty() {
+        if let Some(workbook) = entries.get("xl/workbook.xml") {
+            changed.insert("xl/workbook.xml".into(), crate::xlsx::force_full_calculation(workbook)?);
         }
     }
-    // 행 없음 — sheetData에 추가.
-    let new_row = format!("<row r=\"{row}\">{cell}</row>");
-    if let Some(pos) = sheet_xml.find("</sheetData>") {
-        sheet_xml.insert_str(pos, &new_row);
+    // 수식을 지웠으면 계산 순서 목록(calcChain)이 어긋난다 — 지우면 Excel 이 다시 만든다.
+    if !result.removed_formulas.is_empty() && entries.contains_key("xl/calcChain.xml") {
+        removed.push("xl/calcChain.xml".into());
+        for (part, attribute) in [("xl/_rels/workbook.xml.rels", "Target"), ("[Content_Types].xml", "PartName")] {
+            if let Some(xml) = entries.get(part) {
+                let cleaned = crate::xlsx::remove_children(xml, |e| {
+                    e.attr(attribute).map(|v| v.ends_with("calcChain.xml")).unwrap_or(false)
+                })?;
+                changed.insert(part.to_string(), cleaned);
+            }
+        }
     }
+    changed.insert(sheet_path, result.xml);
+    rewrite_zip(path, &changed, &removed)?;
+    Ok(json!({
+        "path": path.to_string_lossy().to_string(),
+        "sheet": sheet,
+        "edits": edits_arr.len(),
+        "removedFormulas": result.removed_formulas,
+    }))
+}
+
+/// 바뀐 부품만 새로 쓰고 나머지는 압축된 원본 그대로 옮긴 뒤, 임시 파일을 원본 위에 바꿔 놓는다.
+/// 중간에 실패하면 원본은 그대로다.
+fn rewrite_zip(path: &Path, changed: &HashMap<String, String>, removed: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    let temp = path.with_extension(format!("xlsx.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let result = (|| -> Result<(), String> {
+        let source = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(source).map_err(|e| e.to_string())?;
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&temp).map_err(|e| e.to_string())?);
+        let options = zip::write::FileOptions::default();
+        for index in 0..archive.len() {
+            let entry = archive.by_index_raw(index).map_err(|e| e.to_string())?;
+            let name = entry.name().to_string();
+            if removed.contains(&name) {
+                continue;
+            }
+            match changed.get(&name) {
+                Some(content) => {
+                    writer.start_file(name.as_str(), options).map_err(|e| e.to_string())?;
+                    writer.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+                }
+                None => writer.raw_copy_file(entry).map_err(|e| e.to_string())?,
+            }
+        }
+        writer.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    })()
+    .and_then(|()| {
+        std::fs::rename(&temp, path).map_err(|e| format!("파일을 바꿔 쓰지 못했습니다(다른 프로그램이 열고 있을 수 있습니다): {e}"))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 // ---------------------------------------------------------------- pptx
@@ -819,47 +811,60 @@ pub fn ppt_create(path: &Path, slides: &Value) -> OfficeResult {
             .unwrap_or_default();
         let table = sh.get("table").and_then(|t| t.get("rows")).and_then(|r| r.as_array());
         let mut sp_tree = String::new();
-        // 제목.
+        let mut next_shape_id: u32 = 2;
+        let mut cur_y: i64 = 457_200;
+        // 제목 (필수 nvSpPr · spPr · lstStyle 포함 — `BUG-002`).
         if !title.is_empty() {
+            let sid = next_shape_id;
+            next_shape_id += 1;
             sp_tree.push_str(&format!(
-                "<p:sp><p:txBody><a:bodyPr/><a:p><a:r><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>",
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"{sid}\" name=\"Title {sid}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"685800\" y=\"{cur_y}\"/><a:ext cx=\"10820400\" cy=\"914400\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap=\"square\"/><a:lstStyle/><a:p><a:r><a:rPr lang=\"ko-KR\" sz=\"2800\" b=\"1\" dirty=\"0\"/><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>",
                 escape_xml(title)
             ));
+            cur_y += 1_066_800;
         }
         // 불릿.
         for b in &bullets {
+            let sid = next_shape_id;
+            next_shape_id += 1;
             sp_tree.push_str(&format!(
-                "<p:sp><p:txBody><a:bodyPr/><a:p><a:r><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>",
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"{sid}\" name=\"Body {sid}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"685800\" y=\"{cur_y}\"/><a:ext cx=\"10820400\" cy=\"548640\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap=\"square\"/><a:lstStyle/><a:p><a:r><a:rPr lang=\"ko-KR\" sz=\"1800\" dirty=\"0\"/><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>",
                 escape_xml(b)
             ));
+            cur_y += 580_000;
         }
         // 테이블.
         if let Some(rows) = table {
+            let sid = next_shape_id;
             let mut grid = String::new();
             let mut rows_xml = String::new();
-            if let Some(first) = rows.first() {
-                for _ in first.as_array().into_iter().flatten() {
-                    grid.push_str("<a:gridCol w=\"100000\"/>");
-                }
+            let col_count = rows
+                .first()
+                .and_then(|r| r.as_array())
+                .map(|a| a.len().max(1))
+                .unwrap_or(1);
+            let col_w = 10_820_400i64 / (col_count as i64);
+            for _ in 0..col_count {
+                grid.push_str(&format!("<a:gridCol w=\"{col_w}\"/>"));
             }
-            for (ri, row) in rows.iter().enumerate() {
-                rows_xml.push_str(&format!("<a:tr h=\"370840\">"));
+            for row in rows {
+                rows_xml.push_str("<a:tr h=\"370840\">");
                 for cell in row.as_array().into_iter().flatten() {
                     let v = cell.as_str().unwrap_or("");
                     rows_xml.push_str(&format!(
-                        "<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>{}</a:t></a:r></a:p></a:txBody></a:tc>",
+                        "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"ko-KR\" sz=\"1400\" dirty=\"0\"/><a:t>{}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>",
                         escape_xml(v)
                     ));
                 }
                 rows_xml.push_str("</a:tr>");
-                let _ = ri;
             }
+            let table_cy = (rows.len().max(1) as i64) * 370_840;
             sp_tree.push_str(&format!(
-                "<p:graphicFrame><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblGrid>{grid}</a:tblGrid>{rows_xml}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+                "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{sid}\" name=\"Table {sid}\"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"685800\" y=\"{cur_y}\"/><a:ext cx=\"10820400\" cy=\"{table_cy}\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr firstRow=\"1\" bandRow=\"1\"/><a:tblGrid>{grid}</a:tblGrid>{rows_xml}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
             ));
         }
         let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{}</p:spTree></p:cSld></p:sld>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>{}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>",
             sp_tree
         );
         slide_xmls.push(xml);
@@ -889,11 +894,11 @@ pub fn ppt_create(path: &Path, slides: &Value) -> OfficeResult {
         ));
     }
     pres_rels.push_str("</Relationships>");
-    // slideMaster.
-    let master = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sldMaster xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/></p:sldMaster>";
+    // slideMaster (layout 목록 · txStyles 포함).
+    let master = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sldMaster xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/><p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst><p:txStyles><p:titleStyle/><p:bodyStyle/><p:otherStyle/></p:txStyles></p:sldMaster>";
     let master_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"../theme/theme1.xml\"/></Relationships>";
     // slideLayout.
-    let layout = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sldLayout xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" type=\"blank\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sldLayout>";
+    let layout = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sldLayout xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" type=\"blank\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>";
     let layout_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>";
     // theme.
     let theme = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"Theme\"><a:themeElements><a:clrScheme name=\"Office\"><a:dk1><a:sysClr val=\"windowText\" lastClr=\"000000\"/></a:dk1><a:lt1><a:sysClr val=\"window\" lastClr=\"FFFFFF\"/></a:lt1><a:dk2><a:srgbClr val=\"44546A\"/></a:dk2><a:lt2><a:srgbClr val=\"E7E6E6\"/></a:lt2><a:accent1><a:srgbClr val=\"4472C4\"/></a:accent1><a:accent2><a:srgbClr val=\"ED7D31\"/></a:accent2><a:accent3><a:srgbClr val=\"A5A5A5\"/></a:accent3><a:accent4><a:srgbClr val=\"FFC000\"/></a:accent4><a:accent5><a:srgbClr val=\"5B9BD5\"/></a:accent5><a:accent6><a:srgbClr val=\"70AD47\"/></a:accent6><a:hlink><a:srgbClr val=\"0563C1\"/></a:hlink><a:folHlink><a:srgbClr val=\"954F72\"/></a:folHlink></a:clrScheme><a:fontScheme name=\"Office\"><a:majorFont><a:latin typeface=\"Calibri Light\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:majorFont><a:minorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:minorFont></a:fontScheme><a:fmtScheme name=\"Office\"><a:fillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w=\"6350\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln><a:ln w=\"12700\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln><a:ln w=\"19050\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>";
@@ -944,19 +949,12 @@ pub fn ppt_create(path: &Path, slides: &Value) -> OfficeResult {
 // ---------------------------------------------------------------- XML 헬퍼
 
 fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    // XML 1.0 이 담을 수 없는 제어 문자가 섞이면 문서가 열리지 않는다.
+    crate::xlsx::escape_text(s)
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    crate::xlsx::decode_text(s)
 }
 
 #[cfg(test)]
@@ -1110,5 +1108,62 @@ mod tests {
     fn xml_escape_unescape() {
         assert_eq!(escape_xml("a<b>&\"'"), "a&lt;b&gt;&amp;&quot;&apos;");
         assert_eq!(unescape_xml("a&lt;b&gt;&amp;&quot;&apos;"), "a<b>&\"'");
+    }
+
+    #[test]
+    fn r16_excel_create_rejects_missing_rows_and_unknown_data_key() {
+        let missing_rows_path = tmp("r16-missing-rows.xlsx");
+        let r1 = excel_create(&missing_rows_path, &json!([{ "name": "Sheet1" }]));
+        assert!(!r1.ok, "missing rows must be rejected");
+        assert!(!missing_rows_path.exists());
+
+        let data_key_path = tmp("r16-data-key.xlsx");
+        let r2 = excel_create(
+            &data_key_path,
+            &json!([{ "name": "Sheet1", "data": [["A1", "B1"]] }]),
+        );
+        assert!(!r2.ok, "unknown sheets[].data key must be rejected");
+        assert!(!data_key_path.exists());
+
+        let valid_path = tmp("r16-valid.xlsx");
+        let r3 = excel_create(
+            &valid_path,
+            &json!([{ "name": "Sheet1", "rows": [[{"type": "string", "value": "OK"}]] }]),
+        );
+        assert!(r3.ok, "valid rows should succeed: {}", r3.message);
+        let _ = std::fs::remove_file(&valid_path);
+    }
+
+    #[test]
+    fn excel_empty_range_reads_all_and_ppt_has_ooxml_shapes() {
+        let xlsx = tmp("full-range.xlsx");
+        let sheets = json!([{
+            "name": "Data",
+            "rows": [
+                [{"type": "string", "value": "HeaderA"}, {"type": "string", "value": "HeaderB"}],
+                [{"type": "string", "value": "R2"}, {"type": "number", "value": 99}],
+                [{"type": "string", "value": "R3"}, {"type": "boolean", "value": true}],
+            ]
+        }]);
+        assert!(excel_create(&xlsx, &sheets).ok);
+        let rd = excel_read(&xlsx, "Data", "");
+        assert!(rd.ok, "{}", rd.message);
+        assert!(rd.value["cells"].as_array().unwrap().len() >= 6);
+        let _ = std::fs::remove_file(&xlsx);
+
+        let pptx = tmp("ooxml-shapes.pptx");
+        let slides = json!([{
+            "title": "제목",
+            "bullets": ["항목 1", "항목 2"],
+            "table": { "headers": ["열1", "열2"], "rows": [["A", "B"]] }
+        }]);
+        let pr = ppt_create(&pptx, &slides);
+        assert!(pr.ok, "{}", pr.message);
+        let f = std::fs::File::open(&pptx).unwrap();
+        let mut zip = zip::ZipArchive::new(f).unwrap();
+        let mut s1 = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("ppt/slides/slide1.xml").unwrap(), &mut s1).unwrap();
+        assert!(s1.contains("<p:nvSpPr>") && s1.contains("<p:spPr>") && s1.contains("<p:nvGraphicFramePr>"));
+        let _ = std::fs::remove_file(&pptx);
     }
 }

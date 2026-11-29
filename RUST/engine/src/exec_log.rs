@@ -14,17 +14,11 @@ pub const LOGS_DIR_NAME: &str = "LOG";
 /// 통합 실행 로그 디렉터리를 해석한다.
 /// 우선순위: `CONNECT_CODE_LOG_DIR` > `CONNECT_CODE_DATA_DIR/logs` > (단위 테스트 격리 시 `<workspace>/LOG`) > `%USERPROFILE%/Connect Code/logs`.
 pub fn resolve_logs_dir(workspace: &Path) -> PathBuf {
-    if let Ok(v) = std::env::var(crate::session::LOG_DIR_VAR) {
-        let v = v.trim();
-        if !v.is_empty() && Path::new(v).is_absolute() {
-            return PathBuf::from(v);
-        }
+    if let Some(p) = crate::session::log_dir_override() {
+        return p;
     }
-    if let Ok(v) = std::env::var(crate::session::DATA_DIR_VAR) {
-        let v = v.trim();
-        if !v.is_empty() && Path::new(v).is_absolute() {
-            return PathBuf::from(v).join("logs");
-        }
+    if let Some(p) = crate::session::data_dir_override() {
+        return p.join("logs");
     }
     if cfg!(test) {
         return workspace.join(LOGS_DIR_NAME);
@@ -624,14 +618,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn shared_logs_dir_routes_exec_history_and_trace_with_data_dir() {
+    #[tokio::test]
+    async fn shared_logs_dir_routes_exec_history_and_trace_with_data_dir() {
+        struct Reset(Option<std::ffi::OsString>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(crate::session::DATA_DIR_VAR, v),
+                    None => std::env::remove_var(crate::session::DATA_DIR_VAR),
+                }
+            }
+        }
+        let _ag = crate::agent::tests::AGENT_RUN_MUTEX.lock().await;
         let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("connect-shared-logs-{}", uuid::Uuid::new_v4().simple()));
         let ws = base.join("ws-alpha");
         let data_dir = base.join("Connect Code");
         std::fs::create_dir_all(&ws).unwrap();
-        let prev = std::env::var_os(crate::session::DATA_DIR_VAR);
+        let _reset = Reset(std::env::var_os(crate::session::DATA_DIR_VAR));
         std::env::set_var(crate::session::DATA_DIR_VAR, &data_dir);
 
         let mut log = RunExecutionLog::open(&ws, "r-shared");
@@ -651,10 +655,7 @@ mod tests {
         let hist_raw = std::fs::read_to_string(shared_logs.join("run-history.jsonl")).unwrap();
         assert!(hist_raw.contains("ws-alpha"));
 
-        match prev {
-            Some(v) => std::env::set_var(crate::session::DATA_DIR_VAR, v),
-            None => std::env::remove_var(crate::session::DATA_DIR_VAR),
-        }
+        drop(_reset);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

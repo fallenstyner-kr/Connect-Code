@@ -6,7 +6,7 @@
 //! - `PermissionPolicy` — 도구 호출마다 allow/deny/ask 판정.
 
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------- 민감 경로
 
@@ -69,10 +69,10 @@ pub fn is_sensitive_relative_path(rel: &str, opts: SensitivePathOptions) -> bool
     false
 }
 
-/// 쓰기 대상 추출 — `path` · `from` · `to` · `paths` · patch 의 `+++ b/…`.
+/// 쓰기 대상 추출 — `path` · `from` · `to` · `paths` · `output` · `outputPath` · `dest` · patch 의 `+++ b/…`.
 pub fn write_targets_of(input: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    for k in ["path", "from", "to"] {
+    for k in ["path", "from", "to", "output", "outputPath", "dest", "destination", "target", "targetPath"] {
         if let Some(s) = input.get(k).and_then(|v| v.as_str()) {
             out.push(s.to_string());
         }
@@ -114,20 +114,339 @@ pub fn is_sensitive_write_target(input: &Value, cwd: &Path) -> bool {
 
 // ---------------------------------------------------------------- 확인이 필요한 동작 (AUTO 에서도 묻는다)
 
-/// 삭제 명령인가 — `rm` · `del` · `erase` · `rmdir` · `rd` · `Remove-Item`(`ri`) · `unlink` ·
-/// `git clean` · `git rm` · 스크립트의 삭제 호출. 단어 경계로 본다(`format` 안의 `rm` 은 아니다).
-pub fn is_delete_command(command: &str) -> bool {
-    let cmd = command.to_lowercase();
-    const CALLS: &[&str] = &[
-        "git clean", "git rm", "rmtree", "os.remove", "os.unlink", "unlinksync", "rmsync",
-        "::delete(", "remove-item", "clear-content", "clear-recyclebin",
+/// 따옴표(`'...'`, `"..."`) 내부 리터럴을 공백으로 치환하되 따옴표 기호는 남긴다 (`R-10`).
+fn strip_quoted_literals(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let chars: Vec<char> = command.chars().collect();
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            // PowerShell(Windows)은 `"` 안에서 백틱, 그 밖의 셸은 역슬래시가 이스케이프다. Windows 에서
+            // 역슬래시를 이스케이프로 보면 `"C:\x\"; del y` 의 뒷부분이 따옴표 안으로 가려진다.
+            let next = chars.get(i + 1).copied();
+            let escape = if cfg!(windows) {
+                q == '"' && ch == '`'
+            } else {
+                ch == '\\' && (q == '"' || next == Some('\''))
+            };
+            if escape && i + 1 < chars.len() {
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+                out.push(ch);
+            } else {
+                out.push(' ');
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            out.push(ch);
+        } else if !(ch == '`' && cfg!(windows)) {
+            // 낱말 속 백틱(`Re`move-Item`)은 PowerShell 이 지운다 — 분석에서도 지운다.
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn has_inline_code_runner(stripped_lower: &str) -> bool {
+    const RUNNERS: &[&str] = &[
+        "python -c", "python3 -c", "py -c", "node -e", "ruby -e", "perl -e",
+        "powershell -c", "powershell -command", "pwsh -c", "pwsh -command",
+        "bash -c", "sh -c", "cmd /c",
     ];
-    if CALLS.iter().any(|c| cmd.contains(c)) {
+    RUNNERS.iter().any(|r| stripped_lower.contains(r))
+}
+
+/// 중첩 셸을 따라 들어가는 최대 깊이. 더 깊으면 난독화로 보고 묻는다.
+const MAX_NESTING: usize = 4;
+
+/// 파이프/세미콜론/개행 단위로 나눈 각 git 세그먼트가 작업트리 삭제/덮어쓰기 동작인지 분석한다 (`R-05` · `R-10`).
+fn is_destructive_git_segment(words: &[&str]) -> bool {
+    let mut tokens: Vec<&str> = words.to_vec();
+    // 앞의 래퍼 (`sudo`, `cmd /c`, `call`, `exec`) 건너뜀
+    while let Some(&first) = tokens.first() {
+        let fl = first.trim_matches(|c| matches!(c, '(' | ')' | '"' | '\'')).to_ascii_lowercase();
+        if matches!(fl.as_str(), "sudo" | "cmd" | "/c" | "call" | "exec" | "command") {
+            tokens.remove(0);
+        } else {
+            break;
+        }
+    }
+    let Some(&cmd0) = tokens.first() else {
+        return false;
+    };
+    let c0 = cmd0.trim_matches(|c| matches!(c, '"' | '\'' | '(')).to_ascii_lowercase();
+    let base0 = c0.rsplit(['/', '\\']).next().unwrap_or(&c0);
+    if base0 != "git" && base0 != "git.exe" {
+        return false;
+    }
+    // 글로벌 git 옵션(-C <dir>, -c <k=v>, --git-dir <p>, --work-tree <p> 등) 건너뛰기
+    let mut idx = 1usize;
+    while idx < tokens.len() {
+        let t = tokens[idx];
+        let tl = t.to_ascii_lowercase();
+        if matches!(tl.as_str(), "-c" | "--git-dir" | "--work-tree" | "--namespace")
+            || t == "-C"
+        {
+            idx += 2;
+            continue;
+        }
+        if tl.starts_with("--git-dir=")
+            || tl.starts_with("--work-tree=")
+            || tl.starts_with("--namespace=")
+            || tl == "--no-pager"
+            || tl == "-p"
+            || tl == "--bare"
+        {
+            idx += 1;
+            continue;
+        }
+        if t.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(&sub) = tokens.get(idx) else {
+        return false;
+    };
+    let sub_l = sub.to_ascii_lowercase();
+    let args = &tokens[idx + 1..];
+    match sub_l.as_str() {
+        "rm" => true,
+        "clean" => {
+            let dry = args.iter().any(|a| *a == "-n" || *a == "--dry-run");
+            let force = args.iter().any(|a| *a == "-f" || *a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f')));
+            !dry || force
+        }
+        "reset" => args.iter().any(|a| {
+            let al = a.to_ascii_lowercase();
+            al == "--hard" || al == "--merge"
+        }),
+        "switch" => args.iter().any(|a| {
+            let al = a.to_ascii_lowercase();
+            al == "-f" || al == "--force" || al == "--discard-changes"
+        }),
+        "branch" => args.iter().any(|a| {
+            let al = a.to_ascii_lowercase();
+            al == "-d" || al == "--delete" || al == "-f" || al == "--force"
+                || (a.starts_with('-') && !a.starts_with("--") && (a.contains('D') || a.contains('d') || a.contains('f')))
+        }),
+        "restore" => {
+            let staged = args.iter().any(|a| *a == "--staged" || *a == "-S");
+            let worktree = args.iter().any(|a| *a == "--worktree" || *a == "-W");
+            !staged || worktree
+        }
+        "stash" => args.iter().any(|a| {
+            let al = a.to_ascii_lowercase();
+            al == "drop" || al == "clear"
+        }),
+        "checkout" => {
+            let creates_branch = args.iter().any(|a| *a == "-b" || *a == "-B" || *a == "--orphan");
+            let has_force_or_dashdash = args.iter().any(|a| {
+                let al = a.to_ascii_lowercase();
+                al == "--" || al == "-f" || al == "--force" || *a == "."
+            });
+            if has_force_or_dashdash {
+                return true;
+            }
+            if creates_branch {
+                return false;
+            }
+            let positionals: Vec<&str> = args
+                .iter()
+                .copied()
+                .filter(|a| !a.starts_with('-'))
+                .collect();
+            if positionals.len() >= 2 {
+                return true;
+            }
+            positionals.iter().any(|p| {
+                let t = p.trim_matches(|c| matches!(c, '"' | '\''));
+                t == "."
+                    || t.starts_with("./")
+                    || t.starts_with(".\\")
+                    || t.starts_with("../")
+                    || t.contains('\\')
+                    || t.contains('.')
+            })
+        }
+        _ => false,
+    }
+}
+
+/// 삭제 호출로 보는 부분 문자열 (셸 · 인터프리터 공통).
+const DELETE_CALLS: &[&str] = &[
+    "rmtree", "os.remove", "os.unlink", "unlinksync", "rmsync",
+    "::delete(", ".delete(", "remove-item", "clear-content", "clear-recyclebin",
+];
+
+/// 인터프리터 코드에서만 추가로 보는 삭제 호출.
+const CODE_DELETE_CALLS: &[&str] = &[
+    "os.rmdir", "os.removedirs", ".rmdir(", "rmdirsync", "fs.unlink", "fs.rm(",
+    "unlink(", "unlink ", "file.delete", "fileutils.rm",
+];
+
+/// 명령 자리에 오면 삭제인 낱말.
+const DELETE_WORDS: &[&str] = &["rm", "del", "erase", "rmdir", "rd", "ri", "unlink", "shred"];
+
+/// 삭제 명령인가 — `rm` · `del` · `erase` · `rmdir` · `rd` · `Remove-Item`(`ri`) · `unlink` ·
+/// 위험한 `git` 작업트리 덮어쓰기/삭제 · 스크립트의 삭제 호출 (`R-05` · `R-10` · `N-02`).
+/// 다른 셸·인터프리터에 문자열로 넘긴 스크립트까지 따라 들어간다.
+pub fn is_delete_command(command: &str) -> bool {
+    deletes_within(command, 0)
+}
+
+fn deletes_within(command: &str, depth: usize) -> bool {
+    if deletes_here(command) {
         return true;
     }
-    const WORDS: &[&str] = &["rm", "del", "erase", "rmdir", "rd", "ri", "unlink", "shred"];
-    let found = command_words(&cmd).any(|(word, at_start)| at_start && WORDS.contains(&word));
-    found
+    if depth >= MAX_NESTING {
+        return false;
+    }
+    let nested = crate::shell_parse::nested(command);
+    nested.shell.iter().any(|s| deletes_within(s, depth + 1))
+        || nested.code.iter().any(|code| {
+            let lower = code.to_lowercase();
+            DELETE_CALLS.iter().chain(CODE_DELETE_CALLS).any(|c| lower.contains(c))
+                || crate::shell_parse::shell_strings_in_code(code)
+                    .iter()
+                    .any(|s| deletes_within(s, depth + 1))
+        })
+}
+
+/// 이 단계의 글자만 본다 (따옴표 안 글은 제외).
+fn deletes_here(command: &str) -> bool {
+    let stripped = strip_quoted_literals(command).to_lowercase();
+    if DELETE_CALLS.iter().any(|c| stripped.contains(c)) {
+        return true;
+    }
+    if command_words(&stripped).any(|(word, at_start)| at_start && DELETE_WORDS.contains(&word)) {
+        return true;
+    }
+    crate::shell_parse::segments(command).iter().any(|seg| {
+        // git 하위명령은 낱말(따옴표를 벗긴 인자 포함)로 정확히 판정한다.
+        let words: Vec<&str> = seg.tokens.iter().map(|t| t.text.as_str()).collect();
+        if is_destructive_git_segment(&words) {
+            return true;
+        }
+        // 괄호·중괄호 안의 명령 자리와 `& "del"`.
+        let at = crate::shell_parse::command_index(&seg.tokens);
+        let assigns = seg.tokens.get(at + 1).map(|t| t.text == "=").unwrap_or(false);
+        !assigns
+            && seg
+                .tokens
+                .get(at)
+                .and_then(crate::shell_parse::program_name)
+                .map(|name| DELETE_WORDS.contains(&name.as_str()))
+                .unwrap_or(false)
+    })
+}
+
+/// PowerShell `Invoke-Expression 'safe-literal'` 또는 `iex 'safe-literal'` 형태의 무해한 단일 리터럴 호출인지 판정 (`R-10`).
+fn is_benign_single_quoted_iex(command: &str) -> bool {
+    let trimmed = command.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("invoke-expression")
+        && trimmed
+            .get("invoke-expression".len()..)
+            .and_then(|s| s.chars().next())
+            .map(char::is_whitespace)
+            .unwrap_or(false)
+    {
+        trimmed["invoke-expression".len()..].trim()
+    } else if lower.starts_with("iex")
+        && trimmed
+            .get(3..)
+            .and_then(|s| s.chars().next())
+            .map(char::is_whitespace)
+            .unwrap_or(false)
+    {
+        trimmed[3..].trim()
+    } else {
+        return false;
+    };
+    if !rest.starts_with('\'') || !rest.ends_with('\'') || rest.len() < 2 {
+        return false;
+    }
+    let inner = &rest[1..rest.len() - 1];
+    let inner_lower = inner.to_ascii_lowercase();
+    if inner_lower.contains("''")
+        || inner_lower.contains('$')
+        || inner_lower.contains('>')
+        || inner_lower.contains("iex")
+        || inner_lower.contains("invoke-expression")
+        || inner_lower.contains("-enc")
+        || inner_lower.contains("frombase64")
+        || is_delete_command(inner)
+    {
+        return false;
+    }
+    !inner_lower.split_whitespace().any(|tok| {
+        tok.starts_with("..\\")
+            || tok.starts_with("../")
+            || tok == ".."
+            || tok.starts_with("~/")
+    })
+}
+
+/// 동적 난독화 / 인코딩 우회 셸 실행 패턴 탐지 (`BUG-010` · `R-10`).
+fn has_dynamic_shell_obfuscation(command: &str) -> bool {
+    obfuscated_within(command, 0)
+}
+
+fn obfuscated_within(command: &str, depth: usize) -> bool {
+    if is_benign_single_quoted_iex(command) {
+        return false;
+    }
+    if obfuscated_here(command) {
+        return true;
+    }
+    if depth >= MAX_NESTING {
+        return true;
+    }
+    let nested = crate::shell_parse::nested(command);
+    nested.opaque || nested.shell.iter().any(|s| obfuscated_within(s, depth + 1))
+}
+
+fn obfuscated_here(command: &str) -> bool {
+    let stripped_lower = strip_quoted_literals(command).to_lowercase();
+    if stripped_lower.contains(" -enc ") || stripped_lower.contains(" -encodedcommand ") {
+        return true;
+    }
+    if stripped_lower.contains("& (") || stripped_lower.contains("&(") {
+        return true;
+    }
+    if stripped_lower.contains("iex ")
+        || stripped_lower.contains("iex(")
+        || stripped_lower.contains("|iex")
+        || stripped_lower.contains("| iex")
+        || stripped_lower.contains("invoke-expression")
+    {
+        return true;
+    }
+    if stripped_lower.contains("& $") {
+        // 일반 실행(`& $py --version`)은 허용한다. 문자열 조합이 있거나, 부르는 변수를 같은 명령에서
+        // 글자 그대로가 아닌 방식으로 대입했으면 의심한다. 글자 그대로의 값은 펼쳐서 따로 검사한다.
+        if ["[char]", "-join", "frombase64", "+", "-replace"]
+            .iter()
+            .any(|m| stripped_lower.contains(m))
+        {
+            return true;
+        }
+        let assigned = crate::shell_parse::assignments(command);
+        return crate::shell_parse::invoked_variables(command)
+            .iter()
+            .any(|name| matches!(assigned.get(name), Some(None)));
+    }
+    false
 }
 
 /// 명령줄을 낱말로 — `(낱말, 명령 자리인가)`. 명령 자리는 줄 처음과 `;` `|` `&` `(` 뒤.
@@ -154,12 +473,29 @@ fn command_words(cmd: &str) -> impl Iterator<Item = (&str, bool)> {
 /// bash 명령이 작업공간 **밖**에 쓰는 것으로 보이는가 (최선의 추정).
 /// 쓰기 · 삭제 명령일 때, 절대 경로 · `~` · `..` 로 시작하는 인자 중 작업공간 밖인 것이 있으면 참.
 pub fn bash_touches_outside(command: &str, cwd: &Path) -> bool {
+    touches_outside_within(command, cwd, 0)
+}
+
+fn touches_outside_within(command: &str, cwd: &Path, depth: usize) -> bool {
+    if touches_outside_here(command, cwd) {
+        return true;
+    }
+    depth < MAX_NESTING
+        && crate::shell_parse::nested(command)
+            .shell
+            .iter()
+            .any(|s| touches_outside_within(s, cwd, depth + 1))
+}
+
+fn touches_outside_here(command: &str, cwd: &Path) -> bool {
     let lane = classify_command(command).lane;
     if lane == "safe" && !is_delete_command(command) {
         return false;
     }
     command
-        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | ';' | '|' | '&' | '(' | ')' | '='))
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '>' | ';' | '|' | '&' | '(' | ')' | '=' | ',')
+        })
         .filter(|t| !t.is_empty())
         .any(|token| {
             let t = token.replace('\\', "/");
@@ -177,8 +513,8 @@ pub fn bash_touches_outside(command: &str, cwd: &Path) -> bool {
         })
 }
 
-/// AUTO · RUN 모드에서도 **사람에게 묻는** 동작인가 — 삭제와 작업공간 밖 쓰기.
-/// (2026-11-16 사용자 결정: AUTO 는 유지하되 이 둘만 묻는다.) 사유를 돌려준다.
+/// AUTO · RUN 모드에서도 **사람에게 묻는** 동작인가 — 삭제 · 작업공간 밖 쓰기 · 동적 난독화.
+/// (2026-11-16 사용자 결정: AUTO 는 유지하되 이 동작만 묻는다.) 사유를 돌려준다.
 pub fn confirmation_reason(spec_permission: &str, input: &Value, cwd: &Path) -> Option<&'static str> {
     match spec_permission {
         "execute" => {
@@ -187,6 +523,8 @@ pub fn confirmation_reason(spec_permission: &str, input: &Value, cwd: &Path) -> 
                 Some("삭제 명령")
             } else if bash_touches_outside(cmd, cwd) {
                 Some("작업공간 밖 경로에 쓰는 명령")
+            } else if has_dynamic_shell_obfuscation(cmd) {
+                Some("동적 셸 실행/난독화 의심 명령")
             } else {
                 None
             }
@@ -195,8 +533,27 @@ pub fn confirmation_reason(spec_permission: &str, input: &Value, cwd: &Path) -> 
             .iter()
             .any(|t| !crate::workspace_guard::is_within_workspace(cwd, Path::new(t)))
             .then_some("작업공간 밖 경로에 쓰기"),
+        "read" => reads_outside(input, cwd, &[]).then_some("작업공간 밖 파일 읽기"),
         _ => None,
     }
+}
+
+/// 파일 읽기 도구가 작업 폴더와 허용 폴더(`allowed`) 밖을 읽으려 하는가 (BUG-608).
+pub fn reads_outside(input: &Value, cwd: &Path, allowed: &[PathBuf]) -> bool {
+    // 읽기 도구의 경로 인자(`path` · `paths`)는 쓰기 도구와 같은 이름이다.
+    write_targets_of(input).iter().any(|target| {
+        if target.is_empty()
+            || crate::workspace_guard::is_within_workspace(cwd, Path::new(target))
+        {
+            return false;
+        }
+        // 허용 폴더와는 절대 경로로 비교한다 — 상대 경로는 허용 폴더가 아니라 작업 폴더 기준이다.
+        let full = crate::tools::resolve(cwd, target);
+        let full = std::path::absolute(&full).unwrap_or(full);
+        !allowed
+            .iter()
+            .any(|root| crate::workspace_guard::is_within_workspace(root, &full))
+    })
 }
 
 // ---------------------------------------------------------------- bash 분류
@@ -209,20 +566,80 @@ pub struct CriticalAction {
     pub reason: String,
 }
 
+fn has_unquoted_redirection(stripped: &str) -> bool {
+    let b = stripped.as_bytes();
+    for i in 0..b.len() {
+        if b[i] == b'>' {
+            // `->`, `=>` 는 리다이렉션이 아님
+            if i > 0 && (b[i - 1] == b'-' || b[i - 1] == b'=') {
+                continue;
+            }
+            // `>&2` / `>&1` 같은 파일 디스크립터 복제는 무시
+            if b.get(i + 1) == Some(&b'&') {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// bash 커맨드를 위험도로 분류한다.
 ///
 /// lane: `safe` · `write` · `execute` · `critical` · `outside_workspace`
 pub fn classify_command(command: &str) -> CriticalAction {
+    classify_within(command, 0)
+}
+
+/// 시스템 파괴 · 포맷 · 부트로 보는 부분 문자열.
+const CRITICAL_MARKERS: &[&str] = &[
+    "rm -rf /", "rm -rf ~", "rm -rf $home", "rm -fr /", "rm -fr ~",
+    "format c:", "format d:", "mkfs", "dd if=", ":(){", "shutdown", "reboot",
+    "drop database", "drop table", "del /f /s /q c:\\", "rmdir /s /q c:\\",
+    "del /", "rmdir /s",
+];
+
+fn classify_within(command: &str, depth: usize) -> CriticalAction {
+    let mut top = classify_here(command);
+    if top.critical || depth >= MAX_NESTING {
+        return top;
+    }
+    let nested = crate::shell_parse::nested(command);
+    let critical = |reason: &str| CriticalAction {
+        critical: true,
+        lane: "critical".into(),
+        reason: reason.to_string(),
+    };
+    for script in &nested.shell {
+        let inner = classify_within(script, depth + 1);
+        if inner.critical {
+            return inner;
+        }
+    }
+    for code in &nested.code {
+        let lower = code.to_lowercase();
+        if CRITICAL_MARKERS.iter().any(|d| lower.contains(d)) {
+            return critical("시스템 파괴 · 포맷 · 부트 명령");
+        }
+    }
+    if top.lane == "safe" && !(nested.shell.is_empty() && nested.code.is_empty()) {
+        top.lane = "execute".into();
+        top.reason = "스크립트 · 셸 실행".into();
+    }
+    top
+}
+
+fn classify_here(command: &str) -> CriticalAction {
     let cmd = command.to_lowercase();
+    let stripped = strip_quoted_literals(command).to_lowercase();
 
     // critical — 시스템 파괴 · 포맷 · 부트.
-    const CRITICAL: &[&str] = &[
-        "rm -rf /", "rm -rf ~", "rm -rf $home", "rm -fr /", "rm -fr ~",
-        "format c:", "format d:", "mkfs", "dd if=", ":(){", "shutdown", "reboot",
-        "drop database", "drop table", "del /f /s /q c:\\", "rmdir /s /q c:\\",
-        "del /", "rmdir /s",
-    ];
-    if CRITICAL.iter().any(|d| cmd.contains(d)) {
+    let crit_scan = if has_inline_code_runner(&stripped) {
+        &cmd
+    } else {
+        &stripped
+    };
+    if CRITICAL_MARKERS.iter().any(|d| crit_scan.contains(d)) {
         return CriticalAction {
             critical: true,
             lane: "critical".into(),
@@ -234,7 +651,7 @@ pub fn classify_command(command: &str) -> CriticalAction {
     const OUTSIDE: &[&str] = &[
         "rm -rf", "rm -fr", "del /f", "rmdir /s",
     ];
-    if OUTSIDE.iter().any(|d| cmd.contains(d)) {
+    if OUTSIDE.iter().any(|d| stripped.contains(d)) {
         return CriticalAction {
             critical: true,
             lane: "critical".into(),
@@ -242,13 +659,14 @@ pub fn classify_command(command: &str) -> CriticalAction {
         };
     }
 
-    // execute — 셸 · 스크립트 실행.
+    // execute — 셸 · 스크립트 실행 (`Invoke-Expression 'safe'` 는 제외).
     const EXECUTE: &[&str] = &[
         "powershell", "pwsh", "bash -c", "sh -c", "cmd /c",
         "node -e", "python -c", "python3 -c", "ruby -e",
-        "iex", "invoke-expression",
     ];
-    if EXECUTE.iter().any(|d| cmd.contains(d)) {
+    let has_iex = !is_benign_single_quoted_iex(command)
+        && (stripped.contains("iex ") || stripped.contains("iex(") || stripped.contains("invoke-expression"));
+    if has_iex || EXECUTE.iter().any(|d| stripped.contains(d)) {
         return CriticalAction {
             critical: false,
             lane: "execute".into(),
@@ -256,12 +674,22 @@ pub fn classify_command(command: &str) -> CriticalAction {
         };
     }
 
-    // write — 파일 쓰기.
+    // write — 파일 쓰기/복사/이동 (.NET IO, Copy-Item, sc/ac, 리다이렉션 포함, `R-05`).
     const WRITE: &[&str] = &[
-        " > ", " >> ", "set-content", "add-content", "out-file",
-        "tee ", "cp ", "move ", "mv ", "copy ",
+        "set-content", "add-content", "out-file", "new-item",
+        "copy-item", "move-item", "rename-item",
+        "::writealltext", "::writeallbytes", "::writealllines", "::appendalltext",
+        "::copy(", "::move(", "::create(", ".moveto(", ".copyto(", "streamwriter",
+        "tee-object", "export-csv", "export-clixml", "-outfile", "start-transcript",
+        "compress-archive", "expand-archive",
     ];
-    if WRITE.iter().any(|d| cmd.contains(d)) {
+    const WRITE_WORDS: &[&str] = &[
+        "cp", "mv", "copy", "move", "xcopy", "robocopy", "tee", "sc", "ac", "cpi", "mi", "rni",
+    ];
+    if has_unquoted_redirection(&stripped)
+        || WRITE.iter().any(|d| stripped.contains(d))
+        || command_words(&stripped).any(|(w, at_start)| at_start && WRITE_WORDS.contains(&w))
+    {
         return CriticalAction {
             critical: false,
             lane: "write".into(),
@@ -338,6 +766,10 @@ pub struct PermissionPolicy {
     /// `--interactive-control` (host-driven 일 때) — 원본 `pending`. 켜져 있으면
     /// **답을 받을 수 있는 자리**이므로 카드를 내고 기다린다 (Plan 137 D-3).
     pub interactive_control: bool,
+    /// `--yes` 플래그 (`R-09`: non-critical · guarded 동작 승인, critical · readOnly 는 여전히 차단).
+    pub yes: bool,
+    /// 작업 폴더 밖이지만 묻지 않고 읽는 곳 (첨부 복사본 · 켜진 스킬 폴더).
+    pub read_roots: Vec<PathBuf>,
 }
 
 impl PermissionPolicy {
@@ -352,6 +784,8 @@ impl PermissionPolicy {
             non_interactive: detect_non_interactive(true, false),
             default_action: "auto".into(),
             interactive_control: false,
+            yes: false,
+            read_roots: Vec::new(),
         }
     }
 
@@ -371,7 +805,21 @@ impl PermissionPolicy {
             non_interactive: detect_non_interactive(stdin_is_tty, json_output),
             default_action: default_action.to_string(),
             interactive_control,
+            yes: false,
+            read_roots: Vec::new(),
         }
+    }
+
+    /// `--yes` 플래그 반영 (`R-09`).
+    pub fn with_yes(mut self, yes: bool) -> Self {
+        self.yes = yes;
+        self
+    }
+
+    /// 묻지 않고 읽는 작업 폴더 밖 위치를 정한다.
+    pub fn with_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.read_roots = roots;
+        self
     }
 
     /// 도구 호출에 대한 판정.
@@ -386,16 +834,31 @@ impl PermissionPolicy {
         input: &Value,
         cwd: &Path,
     ) -> PolicyDecision {
-        // ① read · internal — 무조건 allow.
-        if spec_permission == "read" || spec_permission == "internal" {
+        // ① internal 과 작업 폴더 안의 읽기는 allow. 밖을 읽는 것은 dangerFullAccess ·
+        //    `--yes` 가 아니면 사람에게 묻고, 물을 곳이 없으면 거부한다 (BUG-608).
+        if spec_permission == "internal" {
             return PolicyDecision::Allow;
+        }
+        if spec_permission == "read" {
+            let free = self.permission_mode == crate::config::PermissionMode::DangerFullAccess
+                || self.yes
+                || !reads_outside(input, cwd, &self.read_roots);
+            return if free {
+                PolicyDecision::Allow
+            } else if self.non_interactive.interactive || self.interactive_control {
+                PolicyDecision::Ask
+            } else {
+                PolicyDecision::Deny
+            };
         }
         // ② interactive — 항상 ask(권한이 아니라 질문).
         if spec_permission == "interactive" {
             return PolicyDecision::Ask;
         }
-        // ③ readOnly 모드 — write/execute 는 deny, write-light 는 ask.
-        if self.permission_mode == crate::config::PermissionMode::ReadOnly {
+        // ③ readOnly 모드 또는 plan 모드 — write/execute/mcp 는 deny, write-light 는 ask (BUG-010).
+        if self.permission_mode == crate::config::PermissionMode::ReadOnly
+            || self.run_mode == crate::config::RunMode::Plan
+        {
             return match spec_permission {
                 "write-light" => PolicyDecision::Ask,
                 _ => PolicyDecision::Deny,
@@ -414,8 +877,13 @@ impl PermissionPolicy {
             && is_sensitive_write_target(input, cwd);
         // ⑥ AUTO · RUN — non-critical · non-sensitive 는 allow.
         //    단, 삭제와 작업공간 밖 쓰기는 AUTO 에서도 묻는다 (QA BUG-007).
+        //    (`--yes` 지정 시 critical/sensitive 가 아닌 guarded 동작은 자동 승인 — `R-09`).
         let guarded = confirmation_reason(spec_permission, input, cwd).is_some();
-        if self.run_mode.skips_non_critical_cards() && !critical && !sensitive && !guarded {
+        if (self.run_mode.skips_non_critical_cards() || self.yes)
+            && !critical
+            && !sensitive
+            && (!guarded || self.yes)
+        {
             return PolicyDecision::Allow;
         }
         // ⑦ dangerFullAccess — critical 만 ask (전체 권한을 고른 사용자에게는 삭제를 묻지 않는다).
@@ -425,16 +893,26 @@ impl PermissionPolicy {
             }
             return PolicyDecision::Allow;
         }
-        // ⑧ 비대화형 — 원본 `CliPermissionPrompter`: critical 은 genuine approval 이 없어
-        // 거부, non-critical 은 `defaultAction` 으로 결정한다 (설치 기본값 auto = 승인).
+        // ⑧ 비대화형 — 원본 `CliPermissionPrompter`: critical/sensitive 는 genuine approval 이 없어
+        // 거부, guarded(삭제·작업공간 밖)는 `--yes` 시 승인 · 미지정 시 거부, 일반은 `--yes`/`auto` 면 승인 (`R-09`).
         if !self.non_interactive.interactive {
             // 조종 채널이 켜져 있으면 사람이 답을 받을 수 있다 — 원본은 여기서 카드를 낸다
             // (Plan 137 D-3). 꺼져 있을 때만 기본값(deny · auto · fail-fast) 으로 결정한다.
             if self.interactive_control {
                 return PolicyDecision::Ask;
             }
-            if critical {
+            if critical || sensitive {
                 return PolicyDecision::Deny;
+            }
+            if guarded {
+                return if self.yes {
+                    PolicyDecision::Allow
+                } else {
+                    PolicyDecision::Deny
+                };
+            }
+            if self.yes {
+                return PolicyDecision::Allow;
             }
             return match self.default_action.as_str() {
                 "auto" => PolicyDecision::Allow,
@@ -489,6 +967,94 @@ mod tests {
         for c in ["echo hi > a.txt", "cargo fmt", "grep rm file.txt", "echo del", "ls", "git status", "npm run format"] {
             assert!(!is_delete_command(c), "{c}");
         }
+    }
+
+    /// N-02 — 따옴표 · 플래그 사이에 숨은 중첩 셸의 삭제도 AUTO 에서 묻는다.
+    #[test]
+    fn n02_nested_shell_deletes_require_confirmation() {
+        let dir = std::env::temp_dir().join(format!("connect-perm-n02-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for command in [
+            r#"cmd /c "del victim.txt""#,
+            r#"cmd.exe /C "erase victim.txt""#,
+            r#"cmd /d /s /c "del victim.txt""#,
+            r#"powershell -NoProfile -Command "Remove-Item victim.txt""#,
+            r#"powershell -NoProfile -Command 'Remove-Item victim.txt'"#,
+            r#"pwsh -NoProfile -Command "Remove-Item victim.txt""#,
+            r#"powershell.exe -NoProfile /c "Remove-Item victim.txt""#,
+            r#"powershell -NoProfile "Remove-Item victim.txt""#,
+            r#"powershell -NoProfile -Command "del victim.txt""#,
+            r#"powershell -ExecutionPolicy Bypass -Command "rm victim.txt""#,
+            r#"& "C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -c "del victim.txt""#,
+            r#"bash -c "rm victim.txt""#,
+            r#"bash -lc 'cd sub && rm victim.txt'"#,
+            r#"powershell -NoProfile -Command "git reset --hard""#,
+            r#"Start-Process cmd -ArgumentList '/c del victim.txt' -Wait"#,
+            r#"Invoke-Command -ScriptBlock ([scriptblock]::Create('Remove-Item victim.txt'))"#,
+            r#"cmd /c "powershell -NoProfile -Command ""del victim.txt""""#,
+            r#"python -X utf8 -c "import os; os.remove('victim.txt')""#,
+            r#"python -c "import os; os.system('del victim.txt')""#,
+            r#"python -c "import subprocess; subprocess.run(['cmd','/c','del','victim.txt'])""#,
+            r#"$c = 'Remove-Item'; & $c victim.txt"#,
+            r#"if (Test-Path a) { del victim.txt }"#,
+        ] {
+            assert!(is_delete_command(command), "must be a delete: {command}");
+            let input = serde_json::json!({ "command": command });
+            assert!(confirmation_reason("execute", &input, &dir).is_some(), "{command}");
+        }
+        // 중첩 안의 작업공간 밖 쓰기 · 내용을 볼 수 없는 실행.
+        for command in [
+            r#"cmd.exe /C "copy a.txt ..\outside.txt""#,
+            r#"powershell -NoProfile -Command "Set-Content ..\outside.txt x""#,
+            r#"'x' | Tee-Object ..\outside.txt"#,
+            r#"$rows | Export-Csv ..\outside.csv -Force"#,
+            r#"Invoke-WebRequest http://127.0.0.1/x -OutFile ..\outside.bin"#,
+            r#"powershell -NoProfile -e cgBtAA=="#,
+            r#"Get-Content script.ps1 | powershell -NoProfile"#,
+        ] {
+            let input = serde_json::json!({ "command": command });
+            assert!(confirmation_reason("execute", &input, &dir).is_some(), "must ask: {command}");
+        }
+        assert!(classify_command(r#"cmd.exe /C "rmdir /s /q build""#).critical);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-10 · N-02 — 글자일 뿐인 낱말과 무해한 중첩 실행은 묻지 않는다.
+    #[test]
+    fn n02_harmless_commands_do_not_ask() {
+        let dir = std::env::temp_dir().join(format!("connect-perm-n02f-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for command in [
+            "git status",
+            "git restore --staged a.txt",
+            "git checkout -b feature-x",
+            r#"git commit -m "bash -c rm; git reset --hard""#,
+            r#"Write-Output "cmd /c del a.txt""#,
+            r#"Write-Output "call .delete( later""#,
+            r#"Select-String -Path *.txt -Pattern 'Remove-Item'"#,
+            "echo 'how to use rm -r safely'",
+            "Get-Process powershell",
+            r#"powershell -NoProfile -Command "Get-Date""#,
+            r#"cmd /c "echo del""#,
+            r#"bash -c "echo hi""#,
+            r#"python -c "x = 1; del x""#,
+            r#"python -c "print('rm is a command')""#,
+            r#"python -c "d={'a':1}; d.pop('a'); print(d)""#,
+            r#"python -m pytest -c pytest.ini"#,
+            r#"node -e "console.log('ok')""#,
+            "$py = 'python'; & $py --version",
+            r#"& "git" status"#,
+            "Invoke-Expression 'Get-Date'",
+            "$x = 'a'; Write-Output $x",
+            "$files = Get-ChildItem; $files.Count",
+            "Get-ChildItem | Where-Object { $_.Name -like '*.txt' } | Measure-Object",
+            r"Move-Item a.txt sub\a.txt",
+            "@{ del = 1 }",
+        ] {
+            let input = serde_json::json!({ "command": command });
+            assert_eq!(confirmation_reason("execute", &input, &dir), None, "must not ask: {command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -614,6 +1180,43 @@ mod tests {
     }
 
     #[test]
+    fn reading_outside_the_workspace_needs_approval() {
+        use crate::config::{PermissionMode, RunMode};
+        let root = std::env::temp_dir().join(format!("connect-perm-read-{}", uuid::Uuid::new_v4()));
+        let (ws, allowed) = (root.join("ws"), root.join("skill"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&allowed).unwrap();
+        let read = |policy: &PermissionPolicy, path: &str| {
+            policy.evaluate("read_file", "read", &serde_json::json!({ "path": path }), &ws)
+        };
+        let outside = "../secret.txt";
+        for mode in [PermissionMode::WorkspaceWrite, PermissionMode::ReadOnly] {
+            let policy = PermissionPolicy::new(mode, RunMode::Auto);
+            assert_eq!(read(&policy, "notes.txt"), PolicyDecision::Allow);
+            assert_eq!(read(&policy, "not/yet/there.txt"), PolicyDecision::Allow);
+            assert_eq!(read(&policy, outside), PolicyDecision::Ask);
+            let nobody = PermissionPolicy::new_with(mode, RunMode::Auto, false, true, "auto", false);
+            assert_eq!(read(&nobody, outside), PolicyDecision::Deny);
+            assert_eq!(read(&nobody.with_yes(true), outside), PolicyDecision::Allow);
+            let host = PermissionPolicy::new_with(mode, RunMode::Edit, false, true, "auto", true);
+            assert_eq!(read(&host, outside), PolicyDecision::Ask);
+        }
+        let full = PermissionPolicy::new(PermissionMode::DangerFullAccess, RunMode::Auto);
+        assert_eq!(read(&full, outside), PolicyDecision::Allow);
+        // 허용 폴더(첨부 · 스킬) 안은 묻지 않는다. 형제 폴더로 빠지는 것은 아니다.
+        let policy = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Auto)
+            .with_read_roots(vec![allowed.clone()]);
+        let inside_allowed = allowed.join("ref.md").to_string_lossy().into_owned();
+        assert_eq!(read(&policy, &inside_allowed), PolicyDecision::Allow);
+        let sneaky = allowed.join("..").join("secret.txt").to_string_lossy().into_owned();
+        assert_eq!(read(&policy, &sneaky), PolicyDecision::Ask);
+        // `paths` 배열도 본다.
+        let many = serde_json::json!({ "paths": ["a.txt", outside] });
+        assert_eq!(policy.evaluate("image_read", "read", &many, &ws), PolicyDecision::Ask);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn policy_readonly_denies_write() {
         let p = PermissionPolicy::new(
             crate::config::PermissionMode::ReadOnly,
@@ -663,5 +1266,151 @@ mod tests {
         // non-critical.
         let card2 = PermissionPrompter::card_payload("req-2", "write_file", &serde_json::json!({"path":"a.txt"}), false);
         assert_eq!(card2["critical"], false);
+    }
+
+    #[test]
+    fn noninteractive_auto_denies_sensitive_delete_and_outside_writes() {
+        let dir = std::env::temp_dir().join(format!("connect-perm-ni-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join("outside-target.txt");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = PermissionPolicy::new_with(
+            crate::config::PermissionMode::WorkspaceWrite,
+            crate::config::RunMode::Auto,
+            false,
+            true,
+            "auto",
+            false,
+        );
+        // Normal inside write allowed
+        assert_eq!(p.evaluate("write_file", "write", &serde_json::json!({ "path": "ok.txt" }), &dir), PolicyDecision::Allow);
+        // Sensitive, delete, git reset, outside, obfuscation must be DENIED in non-interactive
+        for (spec, input) in [
+            ("write", serde_json::json!({ "path": ".env" })),
+            ("write", serde_json::json!({ "path": outside.to_string_lossy() })),
+            ("execute", serde_json::json!({ "command": "Remove-Item notes.txt" })),
+            ("execute", serde_json::json!({ "command": "git reset --hard HEAD" })),
+            ("execute", serde_json::json!({ "command": "$f='rm'; & $f a.txt" })),
+            ("execute", serde_json::json!({ "command": "[IO.File]::Delete('x') ; $x.Delete()" })),
+        ] {
+            assert_eq!(p.evaluate("t", spec, &input, &dir), PolicyDecision::Deny, "{input}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_mode_denies_write_and_execute() {
+        let dir = Path::new("/tmp");
+        let p = PermissionPolicy::new_with(
+            crate::config::PermissionMode::WorkspaceWrite,
+            crate::config::RunMode::Plan,
+            false,
+            false,
+            "auto",
+            false,
+        );
+        assert_eq!(p.evaluate("read_file", "read", &serde_json::json!({}), dir), PolicyDecision::Allow);
+        assert_eq!(p.evaluate("write_file", "write", &serde_json::json!({ "path": "a.txt" }), dir), PolicyDecision::Deny);
+        assert_eq!(p.evaluate("bash", "execute", &serde_json::json!({ "command": "ls" }), dir), PolicyDecision::Deny);
+    }
+
+    #[test]
+    fn r05_shell_bypasses_require_confirmation() {
+        let dir = std::env::temp_dir().join(format!("connect-perm-r05-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = PermissionPolicy::new(
+            crate::config::PermissionMode::WorkspaceWrite,
+            crate::config::RunMode::Auto,
+        );
+        let bypasses = [
+            r#"cmd /c del a.txt"#,
+            r#"powershell -Command "Remove-Item a.txt""#,
+            r#"pwsh -enc cwBhAHkAIABoAGkA"#,
+            r#"python -c "import os; os.remove('a.txt')""#,
+            r#"node -e "require('fs').unlinkSync('a.txt')""#,
+            r#"echo hi > ../outside.txt"#,
+            r#"[System.IO.File]::WriteAllText('../x','1')"#,
+            r#"Copy-Item a.txt ../b.txt"#,
+            r#"git reset --hard"#,
+            r#"git clean -fd"#,
+            r#"$f='a.txt'; rm $f"#,
+        ];
+        for cmd in bypasses {
+            let input = serde_json::json!({ "command": cmd });
+            assert_eq!(
+                p.evaluate("bash", "execute", &input, &dir),
+                PolicyDecision::Ask,
+                "bypass should ask confirmation: {cmd}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r09_yes_flag_approves_delete_and_outside_but_blocks_critical_and_readonly() {
+        let dir = std::env::temp_dir().join(format!("connect-perm-r09-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join("r09-outside-target.txt");
+        let _ = std::fs::create_dir_all(&dir);
+
+        let p_yes = PermissionPolicy::new(
+            crate::config::PermissionMode::WorkspaceWrite,
+            crate::config::RunMode::Auto,
+        )
+        .with_yes(true);
+
+        assert_eq!(
+            p_yes.evaluate("bash", "execute", &serde_json::json!({ "command": "rm notes.txt" }), &dir),
+            PolicyDecision::Allow,
+            "--yes should allow non-critical delete in WorkspaceWrite+Auto"
+        );
+        assert_eq!(
+            p_yes.evaluate("write_file", "write", &serde_json::json!({ "path": outside.to_string_lossy() }), &dir),
+            PolicyDecision::Allow,
+            "--yes should allow outside write in WorkspaceWrite+Auto"
+        );
+        assert_eq!(
+            p_yes.evaluate("bash", "execute", &serde_json::json!({ "command": "rm -rf /" }), &dir),
+            PolicyDecision::Ask,
+            "--yes must NOT bypass critical commands"
+        );
+
+        let p_ro = PermissionPolicy::new(
+            crate::config::PermissionMode::ReadOnly,
+            crate::config::RunMode::Auto,
+        )
+        .with_yes(true);
+        assert_eq!(
+            p_ro.evaluate("write_file", "write", &serde_json::json!({ "path": "a.txt" }), &dir),
+            PolicyDecision::Deny,
+            "--yes must NOT bypass ReadOnly policy"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_benign_commands_do_not_false_positive() {
+        let dir = std::env::temp_dir().join(format!("connect-perm-r10-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = PermissionPolicy::new(
+            crate::config::PermissionMode::WorkspaceWrite,
+            crate::config::RunMode::Auto,
+        );
+        let benign = [
+            r#"git status"#,
+            r#"git log --oneline -n 5"#,
+            r#"echo "rm -rf /""#,
+            r#"rg "del " src/"#,
+            r#"cargo test"#,
+            r#"ls -la"#,
+        ];
+        for cmd in benign {
+            let input = serde_json::json!({ "command": cmd });
+            assert_eq!(
+                p.evaluate("bash", "execute", &input, &dir),
+                PolicyDecision::Allow,
+                "benign command should be allowed without confirmation: {cmd}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

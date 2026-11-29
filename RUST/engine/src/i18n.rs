@@ -78,7 +78,7 @@ pub fn translate(message: &str, lang: Language) -> String {
         (
             "no model configured",
             Language::Ko,
-        ) => "모델이 지정되어 있지 않습니다. 설정 › Provider에서 모델 이름을 확인하세요".into(),
+        ) => "모델이 지정되어 있지 않습니다. 설정 › 일반 · 연결 · 프로필에서 모델 이름을 확인하세요".into(),
         (
             "connection failed",
             Language::Ko,

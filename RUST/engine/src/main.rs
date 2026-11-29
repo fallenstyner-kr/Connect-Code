@@ -295,7 +295,7 @@ fn sessions(args: &args::CliArgs) -> anyhow::Result<()> {
         .clone()
         .unwrap_or_else(|| session::default_session_file(&args.cwd));
     match args.sessions_action.as_deref() {
-        Some("list") => {
+        None | Some("list") => {
             // 원본 `--cwd` 는 이 목록의 **필터**다 (4차 QA). 이 저장소는 대화 목록을 파일마다
             // 하나씩 열거하지 않고 한 파일의 `conversations` 로 본다 (`list_conversations` 는 이미
             // updatedAt 내림차순). 작업공간을 모르는 옛 대화는 어느 쪽으로도 단정할 수 없어 뺀다 —
@@ -514,14 +514,12 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
         anyhow::bail!("attachment not found: {input}");
     }
     // 원본과 같은 규칙: 첨부는 작업공간 데이터 폴더 아래 `attachments/` 에 복사한다.
-    let data_root = session::data_root();
     let cwd_str = args
         .cwd
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-    let ws_name = session::workspace_slug(&cwd_str);
-    let dir = data_root.join("workspaces").join(ws_name).join("attachments");
+    let dir = session::attachments_dir(&cwd_str);
     std::fs::create_dir_all(&dir)?;
 
     // BUG-011: VS2022 `AttachmentBuilder.cs` 가 넘기는 JSON 페이로드(`{"prompt","files":[...]}`) 처리.
@@ -540,6 +538,8 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("attach-input JSON must contain a `files` array"))?;
         let mut attached = Vec::new();
+        // 화면에 알릴 것 — 모델에만 적으면 사용자는 잘린 줄 모른다 (`BUG-009`).
+        let mut notices: Vec<String> = Vec::new();
         let mut assembled = prompt.clone();
         for f in files {
             // 원본 PromptAttachments.ts 의 AttachedFile 객체(`{name, type, data}`)와 경로 문자열을 둘 다 수용한다.
@@ -571,11 +571,32 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
                 if !assembled.is_empty() {
                     assembled.push_str("\n\n");
                 }
-                if let Ok(text) = String::from_utf8(bytes) {
-                    if !mime.starts_with("image/") {
-                        let body: String = text.chars().take(65_536).collect();
-                        assembled.push_str(&format!("### {fname} ({mime})\n\n```\n{body}\n```"));
-                        continue;
+                let is_utf16_bom = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+                let looks_binary = mime.starts_with("image/")
+                    || bytes.starts_with(b"%PDF-")
+                    || bytes.starts_with(b"PK\x03\x04")
+                    || (!is_utf16_bom && bytes.iter().take(4096).any(|&b| b == 0));
+                if !looks_binary {
+                    if let Ok(decoded) = connect_engine::tools::decode_file_with_meta(&bytes) {
+                        if !decoded.lossy {
+                            let total_chars = decoded.text.chars().count();
+                            const ATTACH_CHAR_LIMIT: usize = 65_536;
+                            let mut body: String = decoded.text.chars().take(ATTACH_CHAR_LIMIT).collect();
+                            if total_chars > ATTACH_CHAR_LIMIT {
+                                notices.push(format!(
+                                    "첨부 {fname}: {total_chars}자 중 앞 {ATTACH_CHAR_LIMIT}자만 모델에 보냅니다. 전체 파일은 {} 에 저장했습니다.",
+                                    target.to_string_lossy()
+                                ));
+                                body.push_str(&format!(
+                                    "\n\n[Truncated: showing {} of {} characters; full file saved at {}]",
+                                    ATTACH_CHAR_LIMIT,
+                                    total_chars,
+                                    target.to_string_lossy()
+                                ));
+                            }
+                            assembled.push_str(&format!("### {fname} ({mime})\n\n```\n{body}\n```"));
+                            continue;
+                        }
                     }
                 }
                 assembled.push_str(&format!("[Attachment: {}]", target.to_string_lossy()));
@@ -609,6 +630,7 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
             "type": "attachedPrompt",
             "prompt": assembled,
             "attachments": attached,
+            "notices": notices,
         });
         println!("{}", out);
         return Ok(());
@@ -661,7 +683,11 @@ async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
                 eprintln!("{}", i18n::tr("사용법: agents test <agent_id>", "Usage: agents test <agent_id>"));
                 std::process::exit(2);
             }
-            let cfg = agent_manager::load_agents_config(&cwd, settings.as_ref());
+            let (cfg, load_warning) =
+                agent_manager::load_agents_config_with_warning(&cwd, settings.as_ref());
+            if let Some(warning) = load_warning {
+                eprintln!("[warning] {warning}");
+            }
             let server = if id == cfg.main_agent.id || id == "main" {
                 Some(cfg.main_agent.server.clone())
             } else {
@@ -738,7 +764,7 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
         }
         "save" => {
             let raw = read_payload()?;
-            let cfg: agent_manager::AgentsConfig = serde_json::from_str(&raw)
+            let mut cfg: agent_manager::AgentsConfig = serde_json::from_str(&raw)
                 .map_err(|e| anyhow::anyhow!("agents_config JSON 파싱 실패: {e}"))?;
             if let Err(errs) = agent_manager::validate_agents_config(&cfg) {
                 println!(
@@ -753,6 +779,7 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             }
             let saved_path = agent_manager::save_agents_config(&cwd, &cfg)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+            agent_manager::normalize_agents_config(&mut cfg);
             let conflicts = agent_manager::detect_vram_conflicts(&cfg);
             let agent_cards = agent_manager::build_all_agent_cards(&cfg);
             println!(
@@ -829,6 +856,7 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             Ok(())
         }
         "validate" => {
+            let mut load_warning = None;
             let cfg = match args.agent_manager_payload.as_deref() {
                 Some(s) if !s.trim().is_empty() => {
                     let raw = if s.trim() == "-" {
@@ -839,10 +867,19 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
                     serde_json::from_str(&raw)
                         .map_err(|e| anyhow::anyhow!("JSON 파싱 실패: {e}"))?
                 }
-                _ => agent_manager::load_agents_config(&cwd, settings.as_ref()),
+                _ => {
+                    let (cfg, warning) =
+                        agent_manager::load_agents_config_with_warning(&cwd, settings.as_ref());
+                    load_warning = warning;
+                    cfg
+                }
             };
             let conflicts = agent_manager::detect_vram_conflicts(&cfg);
-            match agent_manager::validate_agents_config(&cfg) {
+            let result = match load_warning {
+                Some(warning) => Err(vec![warning]),
+                None => agent_manager::validate_agents_config(&cfg),
+            };
+            match result {
                 Ok(()) => println!(
                     "{}",
                     serde_json::json!({ "ok": true, "errors": [], "vramConflicts": conflicts })

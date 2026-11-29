@@ -238,19 +238,64 @@ pub fn skill_tool(loader: &GstackLoader, input: &Value) -> (bool, Value, String)
     }
 }
 
-/// `---` 프론트마터(key: value) 분리.
+/// `---` 프론트마터(key: value + YAML multiline `|`/`>`/들여쓰기 연속줄 지원, `BUG-041`) 분리.
 fn split_frontmatter(raw: &str) -> (std::collections::BTreeMap<String, String>, String) {
     let mut meta = std::collections::BTreeMap::new();
-    let body = raw;
-    if let Some(rest) = raw.strip_prefix("---") {
-        if let Some(end) = rest.find("---") {
-            for line in rest[..end].lines() {
-                if let Some((k, v)) = line.split_once(':') {
-                    meta.insert(k.trim().to_string(), v.trim().to_string());
+    let stripped = raw.trim_start_matches('\u{feff}');
+    if let Some(rest) = stripped.strip_prefix("---") {
+        let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')).unwrap_or(rest);
+        let lines: Vec<&str> = rest.lines().collect();
+        if let Some(end_idx) = lines.iter().position(|l| l.trim() == "---") {
+            let mut i = 0;
+            while i < end_idx {
+                let line = lines[i];
+                if !line.starts_with(' ') && !line.starts_with('\t') {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim().to_string();
+                        let val_trim = v.trim();
+                        if matches!(val_trim, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+                            let folded = val_trim.starts_with('>');
+                            let mut parts = Vec::new();
+                            let mut j = i + 1;
+                            while j < end_idx && (lines[j].starts_with(' ') || lines[j].starts_with('\t') || lines[j].trim().is_empty()) {
+                                parts.push(lines[j].trim());
+                                j += 1;
+                            }
+                            let joined = if folded { parts.join(" ") } else { parts.join("\n") };
+                            meta.insert(key, joined.trim().to_string());
+                            i = j;
+                            continue;
+                        } else if val_trim.is_empty() {
+                            let mut parts = Vec::new();
+                            let mut j = i + 1;
+                            while j < end_idx && (lines[j].starts_with(' ') || lines[j].starts_with('\t')) {
+                                parts.push(lines[j].trim());
+                                j += 1;
+                            }
+                            meta.insert(key, parts.join(" "));
+                            i = j;
+                            continue;
+                        } else {
+                            let unquoted = val_trim
+                                .strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                                .or_else(|| val_trim.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                                .unwrap_or(val_trim);
+                            let mut combined = vec![unquoted.to_string()];
+                            let mut j = i + 1;
+                            while j < end_idx && (lines[j].starts_with(' ') || lines[j].starts_with('\t')) {
+                                combined.push(lines[j].trim().to_string());
+                                j += 1;
+                            }
+                            meta.insert(key, combined.join(" "));
+                            i = j;
+                            continue;
+                        }
+                    }
                 }
+                i += 1;
             }
-            let _ = body;
-            return (meta, rest[end + 3..].trim_start().to_string());
+            let body = lines[end_idx + 1..].join("\n").trim_start().to_string();
+            return (meta, body);
         }
     }
     (meta, raw.to_string())
@@ -277,6 +322,22 @@ pub fn lookup_tool(store: &SkillStore, input: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_frontmatter_supports_multiline_yaml_scalars() {
+        let raw = "---\nname: multi-skill\ndescription: |\n  First line of description\n  Second line of description\ntrigger: >\n  folded one\n  folded two\n---\n# Body\nHello";
+        let (meta, body) = split_frontmatter(raw);
+        assert_eq!(meta.get("name").map(String::as_str), Some("multi-skill"));
+        assert_eq!(
+            meta.get("description").map(String::as_str),
+            Some("First line of description\nSecond line of description")
+        );
+        assert_eq!(
+            meta.get("trigger").map(String::as_str),
+            Some("folded one folded two")
+        );
+        assert!(body.starts_with("# Body"));
+    }
 
     fn make_skill(dir: &Path, name: &str, desc: &str, body: &str) {
         let d = dir.join(name);

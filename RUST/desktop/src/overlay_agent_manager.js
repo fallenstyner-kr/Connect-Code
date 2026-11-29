@@ -30,11 +30,18 @@
 
   function applyLanguage(locale) {
     if (!locale) return; // 로캘을 안 실은 메시지는 무시 — 추정값을 덮어쓰지 않는다.
+    window.__connectLocale = locale;
     var next = toKo(locale);
     var changed = next !== ko;
     ko = next;
     relabel();
-    if (changed && state.open) render();
+    if (changed) {
+      if (state.open) render();
+      else {
+        var bd = document.getElementById("connectAgentManagerModal");
+        if (bd) bd.innerHTML = "";
+      }
+    }
   }
 
   function postHost(msg) {
@@ -91,7 +98,12 @@
     skillFilter: "",
     toast: null,
     dragSkillIdx: -1,
-    focusSel: false      // 키보드 이동 뒤 다시 그린 목록에서 선택 카드에 포커스를 돌려준다
+    focusSel: false,      // 키보드 이동 뒤 다시 그린 목록에서 선택 카드에 포커스를 돌려준다
+    pendingDraft: null,
+    reqSeq: 0,
+    latestConnSeq: {},
+    latestDiscoverSeq: {},
+    latestVerifySeq: {}
   };
 
   function ensureConfigShape(cfg) {
@@ -181,6 +193,8 @@
       ".cc-am-right{background:var(--panel,#141922)}" +
       ".cc-am-pane-head{padding:8px 12px;font-size:11.5px;font-weight:700;color:var(--muted,#94a3b8);border-bottom:1px solid var(--line,#2a3240);display:flex;align-items:center;justify-content:space-between;flex:0 0 auto}" +
       ".cc-am-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px}" +
+      /* 아래에 더 있으면 흐려지는 끝단으로 알린다 — 입력칸이 반토막 난 것처럼 보이지 않게 (BUG-009). */
+      ".cc-am-right .cc-am-scroll::after{content:\"\";flex:0 0 28px;position:sticky;bottom:-10px;margin-bottom:-10px;pointer-events:none;background:linear-gradient(transparent,var(--panel,#141922))}" +
       /* Left Pane Cards */
       ".cc-am-card{padding:9px 10px;border-radius:8px;border:1px solid var(--line,#2a3240);background:var(--panel,#141922);cursor:pointer;display:flex;flex-direction:column;gap:4px;transition:border-color .12s,background .12s}" +
       ".cc-am-card:hover{border-color:var(--accent,#28b6a6)}" +
@@ -216,6 +230,7 @@
       ".cc-am-input,.cc-am-select,.cc-am-textarea{width:100%;min-width:0;max-width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid var(--line,#2a3240);background:var(--surface-sunken,#0f141c);color:var(--text,#e6edf3);font:inherit;font-size:12px}" +
       "body.vscode-light .cc-am-input,body.vscode-light .cc-am-select,body.vscode-light .cc-am-textarea{background:#ffffff;color:#0f172a}" +
       ".cc-am-textarea{font-family:ui-monospace,Consolas,monospace;min-height:170px;resize:vertical;line-height:1.45}" +
+      ".cc-am-desc-ta{min-height:44px;max-height:96px;resize:vertical;line-height:1.4;font-family:inherit}" +
       ".cc-am-seg{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:3px;border-radius:8px;background:var(--surface-sunken,#0f141c);border:1px solid var(--line,#2a3240)}" +
       "body.vscode-light .cc-am-seg{background:#f1f5f9}" +
       ".cc-am-seg-btn{padding:6px 4px;border-radius:6px;border:none;background:transparent;color:var(--muted,#94a3b8);font:inherit;font-size:11.5px;font-weight:700;cursor:pointer}" +
@@ -354,24 +369,37 @@
 
     document.addEventListener("keydown", function (ev) {
       if (ev.key === "Escape" && state.open) {
+        if (document.querySelector(".connect-cmd-backdrop")) return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
         closeModal();
       }
-    });
+    }, true);
     return bd;
   }
 
-  function openModal() {
+  function openModal(initialDraft) {
     ensureModalDom();
+    state.pendingDraft = (initialDraft && typeof initialDraft === "object") ? deepClone(initialDraft) : null;
+    if (state.pendingDraft) {
+      state.config = ensureConfigShape(state.pendingDraft);
+      state.dirty = true;
+    }
     state.open = true;
-    state.loading = true;
+    state.loading = !state.config;
     render();
     postHost({ type: "agentManager:get" });
   }
 
-  function openForAgent(agentId, tab) {
+  function openForAgent(agentId, tab, initialDraft) {
     ensureModalDom();
     if (agentId) state.selectedId = String(agentId);
     if (tab) state.activeTab = String(tab);
+    state.pendingDraft = (initialDraft && typeof initialDraft === "object") ? deepClone(initialDraft) : null;
+    if (state.pendingDraft) {
+      state.config = ensureConfigShape(state.pendingDraft);
+      state.dirty = true;
+    }
     state.mobilePane = "inspector";
     state.open = true;
     state.loading = !state.config;
@@ -380,7 +408,13 @@
   }
 
   function closeModal() {
+    if (state.dirty) {
+      var msg = ko ? "저장하지 않은 에이전트/MCP 변경 사항이 있습니다. 저장하지 않고 닫을까요?" : "You have unsaved Agent/MCP changes. Discard and close?";
+      if (!window.confirm(msg)) return;
+      state.dirty = false;
+    }
     state.open = false;
+    state.pendingDraft = null;
     var bd = document.getElementById("connectAgentManagerModal");
     if (bd) bd.classList.remove("is-open");
   }
@@ -400,22 +434,27 @@
     var edges = [];
     var nodes = [];
 
+    var isLight = document.body && document.body.classList.contains("vscode-light");
+    var nodeFillDefault = isLight ? "rgba(255,255,255,0.96)" : "rgba(30,41,59,0.88)";
+    var subFillDefault = isLight ? "rgba(255,255,255,0.94)" : "rgba(30,41,59,0.86)";
+    var subTextColor = isLight ? "#475569" : "#94a3b8";
+
     // Main Node
     var mainSelected = state.selectedId === main.id;
     nodes.push(
       '<g class="cc-am-gnode" data-agent-id="' + esc(main.id) + '" style="cursor:pointer">' +
       '<rect x="' + (mainX - 115) + '" y="' + (mainY - 30) + '" width="230" height="60" rx="10" fill="' +
-      (mainSelected ? "rgba(40,182,166,0.22)" : "rgba(30,41,59,0.88)") +
+      (mainSelected ? "rgba(40,182,166,0.22)" : nodeFillDefault) +
       '" stroke="' + mainRing + '" stroke-width="' + (mainSelected ? "2.4" : "1.5") + '"/>' +
       '<circle cx="' + (mainX - 96) + '" cy="' + (mainY - 8) + '" r="5" fill="' + mainRing + '"/>' +
       '<text x="' + (mainX - 84) + '" y="' + (mainY - 4) + '" fill="currentColor" font-size="12" font-weight="700">' + esc((main.name || "Main").slice(0, 22)) + '</text>' +
-      '<text x="' + (mainX - 96) + '" y="' + (mainY + 15) + '" fill="#94a3b8" font-size="10">' + esc((main.server && main.server.model_id) || "Default Model") + ' · ' + esc(mainSt) + '</text>' +
+      '<text x="' + (mainX - 96) + '" y="' + (mainY + 15) + '" fill="' + subTextColor + '" font-size="10">' + esc((main.server && main.server.model_id) || "Default Model") + ' · ' + esc(mainSt) + '</text>' +
       '</g>'
     );
 
     if (subs.length === 0) {
       nodes.push(
-        '<text x="' + mainX + '" y="' + (mainY + 110) + '" text-anchor="middle" fill="#94a3b8" font-size="12">' +
+        '<text x="' + mainX + '" y="' + (mainY + 110) + '" text-anchor="middle" fill="' + subTextColor + '" font-size="12">' +
         esc(ko ? "하위 에이전트가 없습니다. [+ 하위 에이전트 추가]로 생성하세요." : "No sub-agents yet. Click [+ Add Sub-Agent].") +
         '</text>'
       );
@@ -447,11 +486,11 @@
         nodes.push(
           '<g class="cc-am-gnode" data-agent-id="' + esc(sub.id) + '" style="cursor:pointer" opacity="' + (mode === "DISABLED" ? "0.55" : "1") + '">' +
           '<rect x="' + (nx - 92) + '" y="' + (ny - 28) + '" width="184" height="56" rx="9" fill="' +
-          (isSel ? "rgba(40,182,166,0.22)" : "rgba(30,41,59,0.86)") +
+          (isSel ? "rgba(40,182,166,0.22)" : subFillDefault) +
           '" stroke="' + stColor + '" stroke-width="' + (isSel ? "2.4" : "1.5") + '"/>' +
           '<circle cx="' + (nx - 76) + '" cy="' + (ny - 8) + '" r="4.5" fill="' + stColor + '"/>' +
           '<text x="' + (nx - 66) + '" y="' + (ny - 4) + '" fill="currentColor" font-size="11.5" font-weight="700">' + esc((sub.name || sub.id).slice(0, 18)) + '</text>' +
-          '<text x="' + (nx - 76) + '" y="' + (ny + 14) + '" fill="#94a3b8" font-size="9.5">' + esc(((sub.server && sub.server.model_id) || "model").slice(0, 18)) + ' · ' + esc(stName + stSuffix) + '</text>' +
+          '<text x="' + (nx - 76) + '" y="' + (ny + 14) + '" fill="' + subTextColor + '" font-size="9.5">' + esc(((sub.server && sub.server.model_id) || "model").slice(0, 18)) + ' · ' + esc(stName + stSuffix) + '</text>' +
           '</g>'
         );
       });
@@ -729,7 +768,7 @@
         '<div style="display:flex;flex-wrap:wrap;gap:6px">' + quickChips + '</div>';
     } else if (state.activeTab === "a2a") {
       // Tab 4: A2A Protocol Communication, AgentCard & Verification
-      var pickLatestA2a = (discInfo && (!verInfo || (discInfo.ts || 0) >= (verInfo.ts || 0))) ? discInfo : verInfo;
+      var pickLatestA2a = (discInfo && (!verInfo || (discInfo.seq || 0) > (verInfo.seq || 0) || ((discInfo.seq || 0) === (verInfo.seq || 0) && (discInfo.ts || 0) >= (verInfo.ts || 0)))) ? discInfo : verInfo;
       var cardObj = (pickLatestA2a && pickLatestA2a.card) || (discInfo && discInfo.card) || (verInfo && verInfo.card) || (state.agentCards && state.agentCards[agent.id]) || null;
       var verBadge = '<span style="color:var(--muted,#94a3b8)">' + esc(ko ? "AgentCard 및 A2A 통신을 확인하세요." : "Discover or verify A2A endpoint & AgentCard.") + '</span>';
       var activeCheck = pickLatestA2a;
@@ -931,7 +970,7 @@
         : '<span class="cc-am-badge m-main" style="padding:4px 8px">MAIN</span>') +
       '        </div>' +
       '        <input class="cc-am-input" id="ccAmAgentRole" type="text" value="' + esc(agent.role || "") + '" placeholder="' + esc(ko ? "역할 / 수행 기능 (예: 보안 패치 검증 · DB 스키마 분석)" : "Role / Responsibility (e.g. Security audit, DB inspection)") + '"/>' +
-      '        <input class="cc-am-input" id="ccAmAgentDesc" type="text" value="' + esc(agent.description || "") + '" placeholder="' + esc(ko ? "상세 설명 (AUTO 라우팅 및 A2A AgentCard 설명에 사용)" : "Detailed description (used for AUTO routing & A2A AgentCard)") + '"/>' +
+      '        <textarea class="cc-am-input cc-am-desc-ta" id="ccAmAgentDesc" rows="2" placeholder="' + esc(ko ? "상세 설명 (AUTO 라우팅 및 A2A AgentCard 설명에 사용)" : "Detailed description (used for AUTO routing & A2A AgentCard)") + '">' + esc(agent.description || "") + '</textarea>' +
       modeHtml +
       '      </div>' +
       '      <div class="cc-am-tabs" style="overflow-x:auto">' +
@@ -1151,9 +1190,11 @@
     if (ctxw) ctxw.addEventListener("change", function () { agent.server.context_window = parseInt(ctxw.value, 10) || 32768; state.dirty = true; });
 
     function triggerProbe() {
-      state.connTest[agent.id] = { testing: true };
+      var seq = ++state.reqSeq;
+      state.latestConnSeq[agent.id] = seq;
+      state.connTest[agent.id] = { testing: true, seq: seq };
       render();
-      postHost({ type: "agentManager:testConnection", agentId: agent.id, server: agent.server });
+      postHost({ type: "agentManager:testConnection", agentId: agent.id, server: agent.server, requestSeq: seq });
     }
     if (testBtn) testBtn.addEventListener("click", triggerProbe);
     if (fetchBtn) fetchBtn.addEventListener("click", triggerProbe);
@@ -1376,22 +1417,28 @@
     if (a2aLog) a2aLog.addEventListener("change", function () { cfg.a2a.record_task_log = !!a2aLog.checked; state.dirty = true; });
 
     if (a2aDiscBtn) a2aDiscBtn.addEventListener("click", function () {
-      state.a2aDiscover[agent.id] = { pending: true, ts: Date.now() };
+      var seq = ++state.reqSeq;
+      state.latestDiscoverSeq[agent.id] = seq;
+      state.a2aDiscover[agent.id] = { pending: true, ts: Date.now(), seq: seq };
       render();
       postHost({
         type: "agentManager:discoverA2a",
         agentId: agent.id,
+        requestSeq: seq,
         endpointUrl: (agent.a2a && agent.a2a.endpoint_url) || "",
         agentCardUrl: (agent.a2a && agent.a2a.agent_card_url) || "",
         authRef: (agent.a2a && agent.a2a.auth_ref) || ""
       });
     });
     if (a2aVerBtn) a2aVerBtn.addEventListener("click", function () {
-      state.a2aVerify[agent.id] = { pending: true, ts: Date.now() };
+      var seq = ++state.reqSeq;
+      state.latestVerifySeq[agent.id] = seq;
+      state.a2aVerify[agent.id] = { pending: true, ts: Date.now(), seq: seq };
       render();
       postHost({
         type: "agentManager:verifyA2a",
         agentId: agent.id,
+        requestSeq: seq,
         config: cfg
       });
     });
@@ -1446,10 +1493,18 @@
     open: openModal,
     openForAgent: openForAgent,
     close: closeModal,
+    applyLanguage: applyLanguage,
     onConfigLoaded: function (data) {
       state.loading = false;
       if (data && data.config) {
-        state.config = ensureConfigShape(data.config);
+        if (state.pendingDraft) {
+          state.config = ensureConfigShape(state.pendingDraft);
+          state.dirty = true;
+          state.pendingDraft = null;
+        } else {
+          state.config = ensureConfigShape(data.config);
+          state.dirty = false;
+        }
         state.availableSkills = Array.isArray(data.availableSkills) ? data.availableSkills : [];
         state.availableMcpServers = Array.isArray(data.availableMcpServers) ? data.availableMcpServers : [];
         state.loadWarning = data.loadWarning || null;
@@ -1458,7 +1513,6 @@
         state.recentA2aTasks = Array.isArray(data.recentA2aTasks) ? data.recentA2aTasks : [];
         state.vramConflicts = Array.isArray(data.vramConflicts) ? data.vramConflicts : [];
         state.configPath = data.configPath || "";
-        state.dirty = false;
         if (!getSelectedAgent()) state.selectedId = state.config.main_agent.id;
       }
       render();
@@ -1494,9 +1548,13 @@
     onTestConnectionResult: function (res) {
       if (!res) return;
       var id = res.agentId || state.selectedId;
+      if (typeof res.requestSeq === "number" && state.latestConnSeq[id] && res.requestSeq < state.latestConnSeq[id]) {
+        return;
+      }
       var r = res.result || res;
       state.connTest[id] = {
         testing: false,
+        seq: res.requestSeq || state.latestConnSeq[id] || 0,
         ok: !!r.ok,
         status: r.status || (r.ok ? "ok" : "error"),
         latencyMs: r.latencyMs != null ? r.latencyMs : r.latency_ms,
@@ -1530,10 +1588,14 @@
     onA2aDiscoverResult: function (res) {
       if (!res) return;
       var id = res.agentId || state.selectedId;
+      if (typeof res.requestSeq === "number" && state.latestDiscoverSeq[id] && res.requestSeq < state.latestDiscoverSeq[id]) {
+        return;
+      }
       var r = res.result || res;
       state.a2aDiscover[id] = {
         pending: false,
         ts: Date.now(),
+        seq: res.requestSeq || state.latestDiscoverSeq[id] || 0,
         ok: !!r.ok,
         latencyMs: r.latencyMs != null ? r.latencyMs : r.latency_ms,
         card: r.card || res.card || null,
@@ -1544,18 +1606,22 @@
     onA2aVerifyResult: function (res) {
       if (!res) return;
       var id = res.agentId || state.selectedId;
+      if (Array.isArray(res.recentA2aTasks)) {
+        state.recentA2aTasks = res.recentA2aTasks;
+      }
+      if (typeof res.requestSeq === "number" && state.latestVerifySeq[id] && res.requestSeq < state.latestVerifySeq[id]) {
+        return;
+      }
       var r = res.result || res;
       state.a2aVerify[id] = {
         pending: false,
         ts: Date.now(),
+        seq: res.requestSeq || state.latestVerifySeq[id] || 0,
         ok: !!r.ok,
         latencyMs: r.latencyMs != null ? r.latencyMs : r.latency_ms,
         card: r.card || res.card || null,
         message: r.message || res.message || ""
       };
-      if (Array.isArray(res.recentA2aTasks)) {
-        state.recentA2aTasks = res.recentA2aTasks;
-      }
       render();
     },
     onA2aTasksLoaded: function (res) {

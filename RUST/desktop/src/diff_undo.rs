@@ -21,7 +21,7 @@ pub fn read_ui_state(config_file: &str) -> Value {
         .as_str()
         .filter(|t| matches!(*t, "dark" | "light" | "system"))
         .unwrap_or("dark");
-    let width = ui["windowWidth"].as_u64().unwrap_or(1120).clamp(720, 3840);
+    let width = ui["windowWidth"].as_u64().unwrap_or(1200).clamp(720, 3840);
     let height = ui["windowHeight"].as_u64().unwrap_or(760).clamp(520, 2160);
     let sidebar_collapsed = ui["sidebarCollapsed"].as_bool().unwrap_or(false);
     let float_bounds = ui.get("floatBounds").cloned().unwrap_or(Value::Null);
@@ -35,7 +35,15 @@ pub fn read_ui_state(config_file: &str) -> Value {
 }
 
 /// UI 상태 부분 패치를 `config.json["desktopUi"]` 에 병합 저장한다.
+/// 기존 `config.json` 이 존재하지만 손상된 JSON 인 경우 무음 덮어쓰기로 원본이 유실되지 않게 건너뛴다.
 pub fn save_ui_state(config_file: &str, patch: &Value) -> Value {
+    if let Ok(raw) = std::fs::read_to_string(config_file) {
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
+        if !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_err() {
+            return read_ui_state(config_file);
+        }
+    }
+    let guard = crate::config_file::lock();
     let mut cfg = read_cfg(config_file);
     if !cfg["desktopUi"].is_object() {
         cfg["desktopUi"] = json!({});
@@ -60,7 +68,8 @@ pub fn save_ui_state(config_file: &str, patch: &Value) -> Value {
             ui.insert("floatBounds".into(), fb.clone());
         }
     }
-    let _ = std::fs::write(config_file, cfg.to_string());
+    let _ = crate::config_file::replace(config_file, &cfg.to_string());
+    drop(guard);
     read_ui_state(config_file)
 }
 
@@ -158,9 +167,9 @@ pub fn undo_status_view(workspace: &str) -> Value {
                 .files
                 .iter()
                 .map(|f| {
-                    let kind = match (&f.before, &f.after) {
-                        (None, Some(_)) => "created",
-                        (Some(_), None) => "deleted",
+                    let kind = match (f.had_before(), f.had_after()) {
+                        (false, true) => "created",
+                        (true, false) => "deleted",
                         _ => "modified",
                     };
                     json!({ "path": f.path, "kind": kind })
@@ -175,19 +184,51 @@ pub fn undo_status_view(workspace: &str) -> Value {
             })
         })
         .collect();
-    let redo_count = um.redo_stack().iter().filter(|c| !c.files.is_empty()).count();
+    let redo_cps: Vec<Value> = um
+        .redo_stack()
+        .iter()
+        .rev()
+        .filter(|c| !c.files.is_empty())
+        .map(|c| {
+            let files: Vec<Value> = c
+                .files
+                .iter()
+                .map(|f| {
+                    let kind = match (f.had_before(), f.had_after()) {
+                        (false, true) => "created",
+                        (true, false) => "deleted",
+                        _ => "modified",
+                    };
+                    json!({ "path": f.path, "kind": kind })
+                })
+                .collect();
+            json!({
+                "id": c.id,
+                "createdAt": c.createdAt,
+                "status": "undone",
+                "fileCount": files.len(),
+                "files": files,
+            })
+        })
+        .collect();
+    let redo_count = redo_cps.len();
     json!({
         "undoCount": cps.len(),
         "redoCount": redo_count,
         "checkpoints": cps,
+        "redoCheckpoints": redo_cps,
     })
 }
 
-/// 특정 체크포인트(비어 있으면 가장 최근 체크포인트)의 파일별 Diff 목록을 계산한다.
+/// 특정 체크포인트(비어 있으면 가장 최근 체크포인트 또는 Undo 직후 redo 스택 최상단)의 파일별 Diff 목록을 계산한다.
 pub fn undo_diff_view(workspace: &str, checkpoint_id: &str) -> Value {
     let um = connect_engine::undo::UndoManager::load(Path::new(workspace));
     let target = if checkpoint_id.trim().is_empty() {
-        um.checkpoints().iter().rev().find(|c| !c.files.is_empty())
+        um.checkpoints()
+            .iter()
+            .rev()
+            .find(|c| !c.files.is_empty())
+            .or_else(|| um.redo_stack().iter().rev().find(|c| !c.files.is_empty()))
     } else {
         um.checkpoints()
             .iter()
@@ -203,14 +244,14 @@ pub fn undo_diff_view(workspace: &str, checkpoint_id: &str) -> Value {
     };
     let mut files = Vec::new();
     for f in &cp.files {
-        let before = f.before.as_deref().unwrap_or("");
-        let after = f.after.as_deref().unwrap_or("");
-        let lines = compute_line_diff(before, after);
+        let before = f.before_display_in(Path::new(workspace));
+        let after = f.after_display_in(Path::new(workspace));
+        let lines = compute_line_diff(&before, &after);
         let added = lines.iter().filter(|l| l["op"] == "add").count();
         let removed = lines.iter().filter(|l| l["op"] == "del").count();
-        let kind = match (&f.before, &f.after) {
-            (None, Some(_)) => "created",
-            (Some(_), None) => "deleted",
+        let kind = match (f.had_before(), f.had_after()) {
+            (false, true) => "created",
+            (true, false) => "deleted",
             _ => "modified",
         };
         files.push(json!({
@@ -232,38 +273,76 @@ pub fn undo_diff_view(workspace: &str, checkpoint_id: &str) -> Value {
 
 /// 작업 폴더의 Undo 또는 Redo 를 실행하고 저장한다.
 pub fn run_undo_action(workspace: &str, redo: bool) -> Value {
+    run_undo_action_with_options(workspace, redo, None, false, false)
+}
+
+/// 체크포인트 ID / 충돌 강제 덮어쓰기(force) / 충돌 파일 건너뛰기(skip) 옵션 포함 Undo/Redo 실행.
+pub fn run_undo_action_with_options(
+    workspace: &str,
+    redo: bool,
+    checkpoint_id: Option<&str>,
+    force: bool,
+    skip: bool,
+) -> Value {
     let ws = Path::new(workspace);
     let mut um = connect_engine::undo::UndoManager::load(ws);
+    let cp_opt = checkpoint_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut backup_dir: Option<String> = None;
+    // 일반 Undo·Redo 는 "가장 최근 변경" 이다. `rewind_last`·`redo_last` 의 인자는 **세션 id** 라서
+    // 체크포인트 id 를 넘기면 대상이 0개가 된다(N-04). 체크포인트 id 는 강제·건너뛰기에만 쓴다.
     let res = if redo {
         um.redo_last(None)
+    } else if force || skip {
+        um.rewind_with_override_detail(cp_opt, force, skip).map(|(files, bak)| {
+            backup_dir = bak;
+            files
+        })
     } else {
         um.rewind_last(None)
+    };
+    let undo_notice = um.take_undo_notice();
+    let with_notice = |msg: String| match &undo_notice {
+        Some(n) => format!("{msg} — {n}"),
+        None => msg,
     };
     match res {
         Ok(restored) => {
             let _ = um.save(ws);
             let action = if redo { "다시 적용(Redo)" } else { "되돌리기(Undo)" };
-            let msg = if restored.is_empty() {
+            let mut msg = if skip && restored.is_empty() {
+                "충돌 체크포인트를 건너뛰었습니다. 이전 체크포인트를 되돌리려면 Undo 를 다시 누르세요.".to_string()
+            } else if restored.is_empty() {
                 format!("{action} 할 파일 변경이 없습니다.")
             } else {
                 format!("{action} 완료: {}개 파일 ({})", restored.len(), restored.join(", "))
             };
+            if let Some(ref bdir) = backup_dir {
+                msg.push_str(&format!(" — 사용자 수정본은 {bdir} 에 백업했습니다."));
+            }
             json!({
-                "ok": !restored.is_empty(),
+                "ok": !restored.is_empty() || skip,
                 "action": if redo { "redo" } else { "undo" },
                 "restored": restored,
-                "message": msg,
+                "skipped": skip,
+                "backupDir": backup_dir,
+                "message": with_notice(msg),
                 "status": undo_status_view(workspace),
             })
         }
         Err(block) => {
+            let _ = um.save(ws);
             let reason = block["reason"]
                 .as_str()
                 .unwrap_or("파일이 이후에 외부에서 수정되어 되돌릴 수 없습니다.");
+            // 중단 보호 안내는 충돌이 아니다 — 강제·건너뛰기 선택지를 띄우지 않고 글로만 알린다.
+            let guard = block["abortedTurnGuard"].as_bool().unwrap_or(false);
             json!({
                 "ok": false,
-                "blocked": true,
-                "message": reason,
+                "blocked": !guard,
+                "abortedTurnGuard": guard,
+                "checkpointId": block["checkpointId"],
+                "conflictedFiles": block["conflictedFiles"],
+                "message": with_notice(reason.to_string()),
                 "status": undo_status_view(workspace),
             })
         }
@@ -369,4 +448,84 @@ pub fn save_prompt_library(config_file: &str, items: &Value) -> Result<Value, St
     cfg["promptLibrary"] = Value::Array(cleaned.clone());
     std::fs::write(config_file, cfg.to_string()).map_err(|e| e.to_string())?;
     Ok(json!({ "ok": true, "items": cleaned }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_diff_view_falls_back_to_redo_stack_after_undo() {
+        let dir = std::env::temp_dir().join(format!("connect-diff-redo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fpath = dir.join("created.txt");
+        let mut um = connect_engine::undo::UndoManager::load(&dir);
+        let id = um.start_prompt();
+        um.record_before("created.txt");
+        std::fs::write(&fpath, "hello\n").unwrap();
+        um.record_after("created.txt");
+        um.commit(&id);
+        um.save(&dir).unwrap();
+
+        let undo_res = run_undo_action(dir.to_str().unwrap(), false);
+        assert_eq!(undo_res["ok"], true);
+        assert!(!fpath.exists());
+        assert_eq!(undo_res["status"]["redoCount"], 1);
+        assert_eq!(undo_res["status"]["redoCheckpoints"].as_array().unwrap().len(), 1);
+
+        let view = undo_diff_view(dir.to_str().unwrap(), "");
+        assert_eq!(view["ok"], true);
+        assert_eq!(view["files"][0]["path"], "created.txt");
+
+        let redo_res = run_undo_action(dir.to_str().unwrap(), true);
+        assert_eq!(redo_res["ok"], true);
+        assert!(fpath.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N-04 — Diff 창의 Undo·Redo 는 선택된 체크포인트 id 를 함께 보낸다. 그 id 를 세션 id 자리에
+    /// 넘기면 "되돌릴 파일 변경이 없습니다" 가 되어 버튼이 동작하지 않았다.
+    #[test]
+    fn diff_window_undo_and_redo_with_checkpoint_id_act_on_latest_change() {
+        let dir = std::env::temp_dir().join(format!("connect-diff-btn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fpath = dir.join("a.txt");
+        std::fs::write(&fpath, "one\n").unwrap();
+        let mut um = connect_engine::undo::UndoManager::load(&dir);
+        let id = um.start_prompt();
+        um.record_before("a.txt");
+        std::fs::write(&fpath, "two\n").unwrap();
+        um.record_after("a.txt");
+        um.commit(&id);
+        um.save(&dir).unwrap();
+        let ws = dir.to_str().unwrap();
+
+        let undo = run_undo_action_with_options(ws, false, Some(id.as_str()), false, false);
+        assert_eq!(undo["ok"], true, "{undo}");
+        assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "one\n");
+
+        let redo = run_undo_action_with_options(ws, true, Some(id.as_str()), false, false);
+        assert_eq!(redo["ok"], true, "{redo}");
+        assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "two\n");
+
+        // 충돌이면 막고, 그 체크포인트 id 를 돌려줘 배너의 건너뛰기·강제가 쓸 수 있어야 한다.
+        std::fs::write(&fpath, "user\n").unwrap();
+        let blocked = run_undo_action_with_options(ws, false, Some(id.as_str()), false, false);
+        assert_eq!(blocked["blocked"], true, "{blocked}");
+        assert_eq!(blocked["checkpointId"], json!(id));
+        assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "user\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_ui_state_does_not_overwrite_corrupt_config() {
+        let dir = std::env::temp_dir().join(format!("connect-corrupt-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        let broken = "{\"baseUrl\": \"http://127.0.0.1";
+        std::fs::write(&cfg, broken).unwrap();
+        let _ = save_ui_state(cfg.to_str().unwrap(), &json!({ "theme": "light" }));
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -22,6 +22,21 @@ pub struct Turn {
     pub tool_calls: Vec<ToolCall>,
     /// 서버 응답에 실린 실제 모델 id (`--allow-unlisted-model` 검증용).
     pub served_model: Option<String>,
+    /// 서버가 보고한 종료 사유 (`stop`, `length`, `max_tokens`, `tool_calls`, `end_turn` 등).
+    pub finish_reason: Option<String>,
+}
+
+impl Turn {
+    /// 출력 토큰 상한으로 응답이 중간에 잘렸는지 여부.
+    pub fn is_truncated(&self) -> bool {
+        matches!(
+            self.finish_reason
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("length") | Some("max_tokens")
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +69,11 @@ pub struct Provider {
 }
 
 impl Provider {
+    /// 상주 실행 중에 바뀐 사고 수준을 다음 요청부터 쓴다.
+    pub fn set_think(&mut self, think: &str) {
+        self.settings.think = think.to_string();
+    }
+
     /// 게이트가 준 출력 상한을 요청에 반영한다 (창보다 크게 요청하지 않음).
     pub fn set_max_tokens(&mut self, cap: u32) {
         if cap > 0 {
@@ -209,6 +229,85 @@ impl Provider {
         Ok(extract_models(&v).unwrap_or_default())
     }
 
+    /// 서버의 실제 컨텍스트 창 크기(`n_ctx` / `context_length` / `max_model_len`)를 1회 탐색한다.
+    pub async fn probe_context_window(&self) -> Option<u32> {
+        if self.is_stub() || matches!(self.settings.engine, EngineId::Anthropic) {
+            return None;
+        }
+        let base = self.settings.base_url.trim_end_matches('/');
+        if base.is_empty() {
+            return None;
+        }
+        let origin = base
+            .strip_suffix("/v1")
+            .or_else(|| base.strip_suffix("/api/v1"))
+            .unwrap_or(base);
+        let timeout = std::time::Duration::from_millis(1_500);
+
+        // 1) llama.cpp `/props` (실제 구동 중인 슬롯의 `n_ctx`)
+        let props_url = format!("{origin}/props");
+        if let Ok(resp) = self.client.get(&props_url).timeout(timeout).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    let n_ctx = v["default_generation_settings"]["n_ctx"]
+                        .as_u64()
+                        .or_else(|| v["n_ctx"].as_u64());
+                    if let Some(n) = n_ctx {
+                        if (2_048..=2_000_000).contains(&n) {
+                            return Some(n as u32);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) OpenAI 호환 `/models` 메타데이터 (`context_length`, `max_model_len`, `context_window`, `n_ctx`)
+        let models_url = format!("{base}/models");
+        let mut req = self.client.get(&models_url).timeout(timeout);
+        if let Some(k) = self
+            .settings
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            req = req.bearer_auth(k);
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v["data"].as_array() {
+                        let target = self.settings.model.trim().to_ascii_lowercase();
+                        let picked = arr
+                            .iter()
+                            .find(|m| {
+                                !target.is_empty()
+                                    && m["id"]
+                                        .as_str()
+                                        .map(|s| s.eq_ignore_ascii_case(&target))
+                                        .unwrap_or(false)
+                            })
+                            .or_else(|| arr.first());
+                        if let Some(m) = picked {
+                            let cand = m["context_length"]
+                                .as_u64()
+                                .or_else(|| m["max_model_len"].as_u64())
+                                .or_else(|| m["context_window"].as_u64())
+                                .or_else(|| m["n_ctx"].as_u64())
+                                .or_else(|| m["meta"]["n_ctx_train"].as_u64());
+                            if let Some(n) = cand {
+                                if (2_048..=2_000_000).contains(&n) {
+                                    return Some(n as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     async fn get(&self, url: &str) -> anyhow::Result<reqwest::Response> {
         let mut req = self.client.get(url);
         if let Some(k) = self
@@ -300,7 +399,7 @@ impl Provider {
     fn think_level(&self) -> Option<&'static str> {
         match self.settings.think.as_str() {
             "" | "off" => None,
-            "max" => Some("high"),
+            "max" | "xhigh" => Some("high"),
             "on" | "think" => Some("medium"),
             "low" => Some("low"),
             "high" => Some("high"),
@@ -354,6 +453,9 @@ impl Provider {
             "stream_options": { "include_usage": true },
             "temperature": self.settings.temperature,
         });
+        if self.settings.max_tokens_explicit || self.settings.max_tokens != 8192 {
+            body["max_tokens"] = json!(self.settings.max_tokens);
+        }
         self.apply_generation_params(&mut body, false);
         if !tools.is_empty() {
             body["tools"] = json!(tools);
@@ -381,7 +483,7 @@ impl Provider {
             {
                 self.echo_required.set(true);
             }
-            anyhow::bail!("provider {status}: {}", truncate(&text, 400));
+            anyhow::bail!("{}", format_provider_http_error(status, &text));
         }
         let mut reader = SseLineReader::new(
             resp.bytes_stream()
@@ -395,6 +497,7 @@ impl Provider {
         let mut reasoning = String::new();
         let mut saw_done = false;
         let mut saw_finish_reason = false;
+        let mut finish_reason: Option<String> = None;
         let mut malformed_data_lines = 0usize;
         let mut served_model: Option<String> = None;
         // SSE 를 **바이트 스트림**으로 읽는다 (L-03) — 줄이 오면 즉시 처리하고
@@ -403,7 +506,11 @@ impl Provider {
             if *cancel.borrow() == true {
                 break;
             }
-            let Some(line) = reader.next_line().await? else {
+            let stream_timeout = std::time::Duration::from_millis(self.settings.request_timeout_ms.max(1_000));
+            let next = tokio::time::timeout(stream_timeout, reader.next_line())
+                .await
+                .map_err(|_| anyhow::anyhow!("provider stream timeout after {}ms", stream_timeout.as_millis()))??;
+            let Some(line) = next else {
                 break;
             };
             let line = line.trim();
@@ -422,6 +529,13 @@ impl Provider {
                     continue;
                 }
             };
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                let err_msg = err["message"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| err.to_string());
+                anyhow::bail!("provider stream error: {}", truncate(&err_msg, 400));
+            }
             if served_model.is_none() {
                 if let Some(m) = v["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     served_model = Some(m.to_string());
@@ -429,12 +543,13 @@ impl Provider {
             }
             if let Some(choices) = v["choices"].as_array() {
                 if let Some(c) = choices.first() {
-                    if c["finish_reason"]
+                    if let Some(reason) = c["finish_reason"]
                         .as_str()
-                        .map(|s| !s.trim().is_empty())
-                        .unwrap_or(false)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     {
                         saw_finish_reason = true;
+                        finish_reason = Some(reason.to_string());
                     }
                     if let Some(delta) = c["delta"]["content"].as_str() {
                         if !delta.is_empty() {
@@ -556,6 +671,7 @@ impl Provider {
                 output_tokens,
                 tool_calls,
                 served_model,
+                finish_reason,
             },
             tools,
         ))
@@ -575,23 +691,29 @@ impl Provider {
             self.settings.base_url.trim_end_matches('/')
         );
         let vision_messages = expand_vision_messages(messages, &self.settings.base_url, &self.settings.raw["visionInput"], true);
+        let (system_text, anthropic_messages, anthropic_tools) =
+            build_anthropic_payload(&vision_messages, tools);
         let mut body = json!({
             "model": self.settings.model,
-            "messages": vision_messages,
+            "messages": anthropic_messages,
             "max_tokens": self.settings.max_tokens,
             "stream": true,
         });
         self.apply_generation_params(&mut body, true);
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
+        if !anthropic_tools.is_empty() {
+            body["tools"] = json!(anthropic_tools);
         }
         let prompt_cache_on = self.settings.raw_bool("anthropic.promptCache.enabled", false);
-        if prompt_cache_on {
-            let ttl = self.settings.raw_str("anthropic.promptCache.ttl").unwrap_or("5m");
-            let mut cc = json!({ "type": "ephemeral" });
-            if ttl == "1h" { cc["ttl"] = json!("1h"); }
-            if let Some(sys) = messages.iter().find(|m| m["role"] == "system").and_then(|m| m["content"].as_str()) {
+        if let Some(sys) = system_text {
+            if prompt_cache_on {
+                let ttl = self.settings.raw_str("anthropic.promptCache.ttl").unwrap_or("5m");
+                let mut cc = json!({ "type": "ephemeral" });
+                if ttl == "1h" {
+                    cc["ttl"] = json!("1h");
+                }
                 body["system"] = json!([{ "type": "text", "text": sys, "cache_control": cc }]);
+            } else {
+                body["system"] = json!(sys);
             }
         }
         let mut req = self
@@ -608,7 +730,7 @@ impl Provider {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("provider {status}: {}", truncate(&text, 400));
+            anyhow::bail!("{}", format_provider_http_error(status, &text));
         }
         let mut reader = SseLineReader::new(
             resp.bytes_stream()
@@ -620,13 +742,18 @@ impl Provider {
         let mut output_tokens = 0u64;
         let mut saw_message_stop = false;
         let mut saw_stop_reason = false;
+        let mut finish_reason: Option<String> = None;
         let mut malformed_data_lines = 0usize;
         let mut served_model: Option<String> = None;
         loop {
             if *cancel.borrow() == true {
                 break;
             }
-            let Some(line) = reader.next_line().await? else {
+            let stream_timeout = std::time::Duration::from_millis(self.settings.request_timeout_ms.max(1_000));
+            let next = tokio::time::timeout(stream_timeout, reader.next_line())
+                .await
+                .map_err(|_| anyhow::anyhow!("provider stream timeout after {}ms", stream_timeout.as_millis()))??;
+            let Some(line) = next else {
                 break;
             };
             let line = line.trim();
@@ -694,12 +821,13 @@ impl Provider {
                     }
                 }
                 Some("message_delta") => {
-                    if v["delta"]["stop_reason"]
+                    if let Some(reason) = v["delta"]["stop_reason"]
                         .as_str()
-                        .map(|s| !s.trim().is_empty())
-                        .unwrap_or(false)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     {
                         saw_stop_reason = true;
+                        finish_reason = Some(reason.to_string());
                     }
                     output_tokens = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
                 }
@@ -719,7 +847,22 @@ impl Provider {
                     saw_message_stop = true;
                     break;
                 }
-                _ => {}
+                Some("error") => {
+                    let err_msg = v["error"]["message"]
+                        .as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| v["error"].to_string());
+                    anyhow::bail!("provider stream error: {}", truncate(&err_msg, 400));
+                }
+                _ => {
+                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                        let err_msg = err["message"]
+                            .as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| err.to_string());
+                        anyhow::bail!("provider stream error: {}", truncate(&err_msg, 400));
+                    }
+                }
             }
         }
         if !*cancel.borrow() && !saw_message_stop && !saw_stop_reason {
@@ -753,6 +896,7 @@ impl Provider {
                 output_tokens,
                 tool_calls,
                 served_model,
+                finish_reason,
             },
             tools,
         ))
@@ -832,6 +976,7 @@ impl Provider {
                     })
                     .unwrap_or_default(),
                 served_model: None,
+                finish_reason: v["finish_reason"].as_str().map(String::from),
             });
         }
         // 기본 대본: 도구 결과를 이미 받았다면 텍스트로 끝내고,
@@ -868,6 +1013,7 @@ impl Provider {
                 output_tokens: 1,
                 tool_calls: vec![],
                 served_model: None,
+                finish_reason: Some("stop".to_string()),
             })
         } else if self.settings.stub_mode == "ask" {
             // 질문 시나리오 — ask_user_question 을 호출한다.
@@ -885,6 +1031,7 @@ impl Provider {
                     }),
                 }],
                 served_model: None,
+                finish_reason: Some("tool_calls".to_string()),
             })
         } else {
             // 승인 카드를 만들 도구 — bash (읽기 전용이 아님).
@@ -898,6 +1045,7 @@ impl Provider {
                     input: json!({ "command": "echo hello" }),
                 }],
                 served_model: None,
+                finish_reason: Some("tool_calls".to_string()),
             })
         }
     }
@@ -1189,6 +1337,217 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 /// 메시지 어댑터 — 원본 `MessageAdapter`.
 /// OpenAI 형식과 Anthropic 형식 간 메시지 변환.
+
+/// 공급자 HTTP 오류 응답 본문에서 사람이 읽을 수 있는 요약을 추출한다.
+pub fn format_provider_http_error(status: reqwest::StatusCode, text: &str) -> String {
+    let trimmed = text.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        let msg = v["error"]["message"]
+            .as_str()
+            .or_else(|| v["message"].as_str())
+            .or_else(|| v["detail"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let code = v["error"]["code"]
+            .as_str()
+            .or_else(|| v["error"]["type"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(m) = msg {
+            return match code {
+                Some(c) => format!("provider {status} ({c}): {}", truncate(m, 400)),
+                None => format!("provider {status}: {}", truncate(m, 400)),
+            };
+        }
+    }
+    format!("provider {status}: {}", truncate(trimmed, 400))
+}
+
+/// Anthropic 이 거절하는 빈(공백뿐인) 글 블록인가 (`BUG-006`).
+fn is_blank_text_block(block: &Value) -> bool {
+    block["type"] == "text" && block["text"].as_str().map(|t| t.trim().is_empty()).unwrap_or(true)
+}
+
+/// 도구 결과 글이 실패를 말하는가 — `{"ok": false, …}` 또는 권한 거부 문구.
+fn is_failed_tool_result(content: &str) -> bool {
+    if content.starts_with("Permission denied") {
+        return true;
+    }
+    serde_json::from_str::<Value>(content)
+        .map(|v| v["ok"] == false)
+        .unwrap_or(false)
+}
+
+/// Anthropic Messages API 요청용 페이로드 빌더 (`system` 분리, `tool` → `tool_result`,
+/// `assistant.tool_calls` → `tool_use`, 연속 role 병합, OpenAI 도구 스키마 → Anthropic `input_schema`).
+pub fn build_anthropic_payload(messages: &[Value], tools: &[Value]) -> (Option<String>, Vec<Value>, Vec<Value>) {
+    let mut sys_parts: Vec<String> = Vec::new();
+    let mut raw_out: Vec<Value> = Vec::new();
+
+    for msg in messages {
+        let role = msg["role"].as_str().unwrap_or("user");
+        match role {
+            "system" => {
+                if let Some(s) = msg["content"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    sys_parts.push(s.to_string());
+                } else if let Some(arr) = msg["content"].as_array() {
+                    for b in arr {
+                        if let Some(t) = b["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            sys_parts.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            "tool" => {
+                let tool_use_id = msg["tool_call_id"]
+                    .as_str()
+                    .or_else(|| msg["tool_use_id"].as_str())
+                    .unwrap_or("");
+                let content_str = match &msg["content"] {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let mut result = json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": content_str,
+                });
+                // 실패를 알려야 모델이 성공으로 읽지 않는다 (`BUG-018`).
+                if is_failed_tool_result(result["content"].as_str().unwrap_or("")) {
+                    result["is_error"] = json!(true);
+                }
+                raw_out.push(json!({ "role": "user", "content": [result] }));
+            }
+            "assistant" => {
+                let mut blocks: Vec<Value> = Vec::new();
+                if let Some(arr) = msg["content"].as_array() {
+                    blocks.extend(arr.iter().filter(|b| !is_blank_text_block(b)).cloned());
+                } else if let Some(s) = msg["content"].as_str() {
+                    if !s.trim().is_empty() {
+                        blocks.push(json!({ "type": "text", "text": s }));
+                    }
+                }
+                if let Some(tcs) = msg["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let id = tc["id"].as_str().unwrap_or("");
+                        let name = tc["function"]["name"]
+                            .as_str()
+                            .or_else(|| tc["name"].as_str())
+                            .unwrap_or("");
+                        let input = if let Some(args_s) = tc["function"]["arguments"].as_str() {
+                            serde_json::from_str::<Value>(args_s)
+                                .ok()
+                                .filter(|v| v.is_object())
+                                .unwrap_or_else(|| json!({ "_raw": args_s }))
+                        } else if tc["function"]["arguments"].is_object() {
+                            tc["function"]["arguments"].clone()
+                        } else if tc["input"].is_object() {
+                            tc["input"].clone()
+                        } else {
+                            json!({})
+                        };
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": id,
+                            "name": name,
+                            "input": input,
+                        }));
+                    }
+                }
+                if !blocks.is_empty() {
+                    raw_out.push(json!({ "role": "assistant", "content": blocks }));
+                }
+            }
+            _ => {
+                let content = if let Some(arr) = msg["content"].as_array() {
+                    Value::Array(arr.iter().filter(|b| !is_blank_text_block(b)).cloned().collect())
+                } else if let Some(s) = msg["content"].as_str() {
+                    Value::String(s.to_string())
+                } else {
+                    Value::String(msg["content"].to_string())
+                };
+                let blank = match &content {
+                    Value::String(s) => s.trim().is_empty(),
+                    Value::Array(a) => a.is_empty(),
+                    _ => false,
+                };
+                if !blank {
+                    raw_out.push(json!({ "role": "user", "content": content }));
+                }
+            }
+        }
+    }
+
+    // Anthropic 규약: 연속된 같은 role(예: 병렬 tool_result 2건)을 하나로 병합한다.
+    let to_blocks = |v: &Value| -> Vec<Value> {
+        match v {
+            Value::Array(arr) => arr.clone(),
+            Value::String(s) if !s.trim().is_empty() => vec![json!({ "type": "text", "text": s })],
+            Value::String(_) => Vec::new(),
+            other => vec![json!({ "type": "text", "text": other.to_string() })],
+        }
+    };
+    let mut merged: Vec<Value> = Vec::with_capacity(raw_out.len());
+    for msg in raw_out {
+        let same_role = merged
+            .last()
+            .and_then(|last| last["role"].as_str())
+            .map(|r| Some(r) == msg["role"].as_str())
+            .unwrap_or(false);
+        if same_role {
+            if let Some(last) = merged.last_mut() {
+                let mut combined = to_blocks(&last["content"]);
+                combined.extend(to_blocks(&msg["content"]));
+                last["content"] = Value::Array(combined);
+            }
+        } else {
+            merged.push(msg);
+        }
+    }
+
+    let anthropic_tools: Vec<Value> = tools
+        .iter()
+        .filter_map(|t| {
+            if let Some(f) = t.get("function").filter(|v| v.is_object()) {
+                let name = f["name"].as_str()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let schema = f
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                Some(json!({
+                    "name": name,
+                    "description": f["description"].as_str().unwrap_or(""),
+                    "input_schema": schema,
+                }))
+            } else {
+                let name = t["name"].as_str()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let schema = t
+                    .get("input_schema")
+                    .or_else(|| t.get("parameters"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                Some(json!({
+                    "name": name,
+                    "description": t["description"].as_str().unwrap_or(""),
+                    "input_schema": schema,
+                }))
+            }
+        })
+        .collect();
+
+    let sys_opt = if sys_parts.is_empty() {
+        None
+    } else {
+        Some(sys_parts.join("\n\n"))
+    };
+    (sys_opt, merged, anthropic_tools)
+}
 
 /// OpenAI 형식 → Anthropic 형식 변환.
 pub fn adapt_openai_to_anthropic(messages: &[Value]) -> Vec<Value> {
@@ -1791,5 +2150,99 @@ mod tests {
             .unwrap();
         assert_eq!(turn.text, "ok");
         assert_eq!(turn.served_model.as_deref(), Some("other-model-99"));
+        assert_eq!(turn.finish_reason.as_deref(), Some("stop"));
+        assert!(!turn.is_truncated());
+    }
+
+    #[tokio::test]
+    async fn openai_chat_preserves_finish_reason_length_as_truncated() {
+        let body = concat!(
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half \"}}]}\n\n",
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let base_url = spawn_http_once(Box::leak(resp.into_boxed_str())).await;
+        let mut s = stub_settings();
+        s.base_url = base_url;
+        let p = Provider::connect(&s);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let turn = p
+            .chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None)
+            .await
+            .unwrap();
+        assert_eq!(turn.text, "half ");
+        assert_eq!(turn.finish_reason.as_deref(), Some("length"));
+        assert!(turn.is_truncated());
+    }
+
+    #[test]
+    fn anthropic_payload_drops_blank_text_and_flags_failed_results() {
+        let messages = vec![
+            json!({ "role": "user", "content": "go" }),
+            json!({ "role": "assistant", "content": "\n\n", "tool_calls": [
+                { "id": "t1", "function": { "name": "read_file", "arguments": "{\"path\":\"nope\"}" } },
+                { "id": "t2", "function": { "name": "read_file", "arguments": "{\"path\":\"ok\"}" } },
+                { "id": "t3", "function": { "name": "bash", "arguments": "{}" } }
+            ]}),
+            json!({ "role": "tool", "tool_call_id": "t1", "content": "{\"ok\":false,\"error\":\"missing\"}" }),
+            json!({ "role": "tool", "tool_call_id": "t2", "content": "{\"content\":\"ok: false\"}" }),
+            json!({ "role": "tool", "tool_call_id": "t3", "content": "Permission denied by user." }),
+            json!({ "role": "assistant", "content": "   " }),
+            json!({ "role": "user", "content": [{ "type": "text", "text": " " }] }),
+            json!({ "role": "user", "content": "next" }),
+        ];
+        let (_, out, _) = build_anthropic_payload(&messages, &[]);
+        let blank = out.iter().flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+            .any(|b| is_blank_text_block(&b));
+        assert!(!blank, "{out:?}");
+        let assistant = out[1]["content"].as_array().unwrap();
+        assert_eq!(assistant.len(), 3, "도구 호출만 남는다: {assistant:?}");
+        let results = out[2]["content"].as_array().unwrap();
+        assert_eq!(results[0]["is_error"], true);
+        assert!(results[1].get("is_error").is_none());
+        assert_eq!(results[2]["is_error"], true);
+        assert_eq!(out.len(), 3, "빈 assistant · user 는 보내지 않는다: {out:?}");
+    }
+
+    #[test]
+    fn build_anthropic_payload_converts_system_tools_and_tool_results() {
+        let msgs = vec![
+            json!({ "role": "system", "content": "Be concise." }),
+            json!({ "role": "user", "content": "Read a.txt and b.txt" }),
+            json!({
+                "role": "assistant",
+                "content": "Checking both.",
+                "tool_calls": [
+                    { "id": "tc_1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"a.txt\"}" } },
+                    { "id": "tc_2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"b.txt\"}" } }
+                ]
+            }),
+            json!({ "role": "tool", "tool_call_id": "tc_1", "content": "alpha" }),
+            json!({ "role": "tool", "tool_call_id": "tc_2", "content": "beta" }),
+        ];
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }
+        })];
+        let (sys, out_msgs, out_tools) = build_anthropic_payload(&msgs, &tools);
+        assert_eq!(sys.as_deref(), Some("Be concise."));
+        assert_eq!(out_msgs.len(), 3, "parallel tool results must merge into one user msg");
+        assert_eq!(out_msgs[1]["role"], "assistant");
+        assert_eq!(out_msgs[1]["content"][1]["type"], "tool_use");
+        assert_eq!(out_msgs[1]["content"][1]["input"]["path"], "a.txt");
+        assert_eq!(out_msgs[2]["role"], "user");
+        assert_eq!(out_msgs[2]["content"][0]["type"], "tool_result");
+        assert_eq!(out_msgs[2]["content"][1]["tool_use_id"], "tc_2");
+        assert_eq!(out_tools[0]["name"], "read_file");
+        assert!(out_tools[0].get("input_schema").is_some());
+        assert!(out_tools[0].get("function").is_none());
     }
 }

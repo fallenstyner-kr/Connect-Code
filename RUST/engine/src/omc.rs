@@ -326,13 +326,18 @@ const HOOK_NOTIFY_EVENTS: [&str; 5] = [
     "PreCompact",
 ];
 
-/// `/hooks [list|active] | fire <event>` — 원본 `hooksCatalogHandler`.
+/// `/hooks [list|active] | fire <event> | pending | trust | untrust` — 원본 `hooksCatalogHandler`
+/// + 작업 폴더 훅·MCP 서버의 승인 관리.
 /// `permission_mode` 는 원본처럼 live 설정에서 읽는다 (readOnly 는 fire 거부).
 pub fn slash_hooks(workspace: &Path, permission_mode: &str, args: &str) -> Value {
     let mut it = args.trim().split_whitespace();
     let sub = it.next().unwrap_or("list").to_lowercase();
     let rest: Vec<&str> = it.collect();
     let all: &[OmcHookEvent] = HOOK_CATALOG;
+    if matches!(sub.as_str(), "pending" | "trust" | "untrust") {
+        let settings = crate::config::Settings::load(&None).unwrap_or_default();
+        return crate::exec_gate::slash_trust(workspace, &settings, &sub);
+    }
     match sub.as_str() {
         "list" | "active" => {
             let events: Vec<&OmcHookEvent> = if sub == "active" {
@@ -378,7 +383,7 @@ pub fn slash_hooks(workspace: &Path, permission_mode: &str, args: &str) -> Value
             crate::p6_stores::NotificationStore::open(workspace).record(event, &note, &[]);
             json!({ "kind": "text", "text": format!("Hook {} dispatched → recorded to notification log.", known.event) })
         }
-        _ => json!({ "kind": "error", "message": format!("Unknown /hooks subcommand \"{sub}\". Use: list | active | fire <event>.") }),
+        _ => json!({ "kind": "error", "message": format!("Unknown /hooks subcommand \"{sub}\". Use: list | active | fire <event> | pending | trust | untrust.") }),
     }
 }
 
@@ -598,6 +603,7 @@ mod tests {
     /// G-07 (p8) — 슬래시 핸들러 4종이 카탈로그를 실제로 탄다 (원본 규칙).
     #[test]
     fn slash_handlers_wire_the_catalogs() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("connect-omc-wire-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
 

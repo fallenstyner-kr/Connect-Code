@@ -60,20 +60,24 @@ pub fn window_key_digest(key: &WindowKey) -> String {
 }
 
 /// `context_overflow` 오류에서 토큰 상한 추출 — 원본 `parseContextOverflowLimit`.
-/// "maximum context length is 8192 tokens" 같은 명확한 문구만. 모호한 숫자는 None.
+/// llama.cpp("available context size"), OpenAI/vLLM("maximum context length", "context window") 등 지원.
 pub fn parse_context_overflow_limit(message: &str) -> Option<u32> {
     if message.is_empty() {
         return None;
     }
-    // 패턴 1: "maximum context length is <n> tokens"
-    // 패턴 2: "context window (of|is) <n> tokens"
-    // 단순화: "context" 근처의 숫자(1k~10M)를 찾되, "maximum context length" / "context window" 키워드와 함께.
     let lower = message.to_lowercase();
-    let keywords = ["maximum context length", "context window"];
+    let keywords = [
+        "available context size",
+        "maximum context length",
+        "context window",
+        "context size",
+        "context_length",
+        "max_context",
+        "n_ctx",
+    ];
     for kw in &keywords {
         if let Some(pos) = lower.find(kw) {
-            // 키워드 뒤 40자 안에서 첫 숫자 시퀀스(구분자 `,` 포함). 문자열 끝 상한.
-            let end = (pos + kw.len() + 40).min(lower.len());
+            let end = (pos + kw.len() + 48).min(lower.len());
             let rest = &lower[pos + kw.len()..end];
             if let Some((byte_idx, _)) = rest.char_indices().find(|(_, c)| c.is_ascii_digit()) {
                 let digits: String = rest[byte_idx..]
@@ -90,6 +94,26 @@ pub fn parse_context_overflow_limit(message: &str) -> Option<u32> {
         }
     }
     None
+}
+
+/// 서버 응답 오류가 컨텍스트/프롬프트 길이 초과인지 판정한다.
+pub fn is_context_overflow_error(message: &str) -> bool {
+    if parse_context_overflow_limit(message).is_some() {
+        return true;
+    }
+    let lower = message.to_lowercase();
+    [
+        "available context size",
+        "maximum context length",
+        "context_length_exceeded",
+        "context length exceeded",
+        "exceeds the context",
+        "prompt is too long",
+        "too many tokens",
+        "exceed_context_size_error",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 /// 적응형 윈도우 레지스트리 — 원본 `ContextWindowRegistry`(메모리 + JSON 파일).
@@ -390,8 +414,45 @@ pub fn parse_skill(raw: &str, file: &str) -> Option<SkillRecord> {
                     let k = k.trim();
                     let v = v.trim();
                     match k {
-                        "name" => name = Some(v.to_string()),
-                        "description" => description = v.to_string(),
+                        "name" => {
+                            let mut val = v.trim_matches('"').trim_matches('\'').to_string();
+                            if val.is_empty() {
+                                let mut j = i + 1;
+                                while j < end && (lines[j].starts_with(' ') || lines[j].starts_with('\t')) {
+                                    if !val.is_empty() { val.push(' '); }
+                                    val.push_str(lines[j].trim());
+                                    j += 1;
+                                }
+                                i = j;
+                                name = Some(val);
+                                continue;
+                            }
+                            name = Some(val);
+                        }
+                        "description" => {
+                            if matches!(v, "|" | ">" | "|-" | ">-" | "|+" | ">+") || v.is_empty() {
+                                let folded = !v.starts_with('|');
+                                let mut parts = Vec::new();
+                                let mut j = i + 1;
+                                while j < end && (lines[j].starts_with(' ') || lines[j].starts_with('\t') || (v != "" && lines[j].trim().is_empty())) {
+                                    parts.push(lines[j].trim());
+                                    j += 1;
+                                }
+                                description = if folded { parts.join(" ") } else { parts.join("\n") }.trim().to_string();
+                                i = j;
+                                continue;
+                            }
+                            let mut val = v.trim_matches('"').trim_matches('\'').to_string();
+                            let mut j = i + 1;
+                            while j < end && (lines[j].starts_with(' ') || lines[j].starts_with('\t')) {
+                                if !val.is_empty() { val.push(' '); }
+                                val.push_str(lines[j].trim());
+                                j += 1;
+                            }
+                            description = val;
+                            i = j;
+                            continue;
+                        }
                         // 원본: `mcp:` 는 값이 없을 때만 인접 들여쓰기 블록을 모아 넘긴다.
                         "mcp" if v.is_empty() => {
                             let mut block: Vec<&str> = Vec::new();

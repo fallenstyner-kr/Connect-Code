@@ -101,6 +101,9 @@ pub fn make_permission_request(
     tool_name: &str,
     tool_input: &Value,
 ) -> Value {
+    let scope = crate::trust::tool_scope_for_input(tool_name, tool_input);
+    let bash_unbounded = tool_name == "bash"
+        && crate::trust::bash_command_prefix(tool_input["command"].as_str().unwrap_or("")).is_none();
     json!({
         "type": "permissionRequest",
         "request": {
@@ -109,8 +112,8 @@ pub fn make_permission_request(
             "detail": detail,
             "critical": critical,
             // 원본 `main.js` 는 critical || cannotRemember 일 때 Allow Always 를 뺀다.
-            // 항상 true 로 두면 그 버튼이 어떤 카드에도 뜨지 못해 `remember` 경로가 죽는다.
-            "cannotRemember": critical,
+            "cannotRemember": critical || bash_unbounded,
+            "allowAlwaysScope": scope,
             "allowForRunLabel": "Allow for this run",
             "toolUse": { "id": request_id, "name": tool_name, "input": tool_input },
         }

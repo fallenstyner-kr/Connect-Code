@@ -85,6 +85,31 @@ pub fn write_abort(control_file: &Path) -> std::io::Result<()> {
     write_prompt(control_file, " ", "abort-redirect")
 }
 
+/// 조종 inbox 에 `abort-redirect` 신호가 들어왔는지 비파괴로 확인한다(일반 queue/inject 는 건드리지 않는다, `R-02`).
+pub fn has_pending_abort(control_file: &Path) -> bool {
+    let inbox = inbox_for(control_file);
+    let Ok(rd) = std::fs::read_dir(&inbox) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
+                if crate::p16_admission::parse_control_prompts(&v)
+                    .iter()
+                    .any(|pr| pr.mode == crate::p16_admission::QueuedPromptMode::AbortRedirect)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// 승인 응답 — 원본 `WritePermissionResponse`. `approved` 는 반드시 boolean.
 /// `remember` — 원본 `permissionDecision.decision` 의 `allowAlways`(true, `trust.json` 영속 저장) ·
 /// `allowOnce`/`allowForRun`(false). `rememberForRun` 은 `write_permission_decision` 으로 전달한다.

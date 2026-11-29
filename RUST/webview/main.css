@@ -502,8 +502,19 @@ select {
 
 .tool-output {
   max-height: 260px;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   background: var(--surface-sunken);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.tool-output pre,
+.tool-output code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .tool-output.command-output {
@@ -780,6 +791,13 @@ select {
   gap: 6px;
 }
 
+.permission-scope {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 /* Plan 112 (F-1/F-4): free-text answer input + timeout countdown on question cards. */
 .question-input-row {
   display: flex;
@@ -949,6 +967,8 @@ select {
 .msg-user .msg-body {
   background: var(--surface-user-msg);
   border-color: rgba(40, 182, 166, 0.4);
+  max-height: 280px;
+  overflow-y: auto;
 }
 
 /* 실행 중에 보내 아직 돌지 않은 지시 — 시작되면 표시가 떨어진다. */
@@ -1029,6 +1049,8 @@ select {
   overflow: auto;
   max-height: 240px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   color: var(--text);
 }
 
@@ -1258,7 +1280,8 @@ textarea::placeholder {
   background: var(--panel-2);
 }
 .think-mode-select:hover { border-color: var(--accent); }
-.think-mode-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.think-mode-select:focus-visible,
+select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .think-mode-select:disabled { cursor: default; opacity: 0.55; }
 /* Availability styling always pairs with the option text/tooltip — never color alone. */
 .think-mode-control.conditional .think-mode-select { border-color: var(--warning); color: var(--warning-fg); }
@@ -1459,6 +1482,35 @@ textarea::placeholder {
   border-color: rgba(242, 184, 75, 0.72);
 }
 
+.vim-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--border);
+  color: var(--fg-muted, #9aa4b2);
+  background: var(--bg-elevated, rgba(128, 128, 128, 0.12));
+  user-select: none;
+  white-space: nowrap;
+}
+.vim-mode-badge[hidden] {
+  display: none;
+}
+.vim-mode-badge.is-normal {
+  border-color: rgba(242, 184, 75, 0.72);
+  color: #f2b84b;
+  background: rgba(242, 184, 75, 0.12);
+}
+.vim-mode-badge.is-insert {
+  border-color: rgba(80, 190, 150, 0.55);
+  color: #50be96;
+  background: rgba(80, 190, 150, 0.1);
+}
+
 .agent-status-output {
   border-color: rgba(80, 190, 150, 0.35);
   background: var(--tint-agent);
@@ -1561,6 +1613,81 @@ body.vscode-light .mode-select {
 body.vscode-light .mode-select {
   color: #ffffff;
 }
+
+/* Light-theme WCAG AA contrast overrides (BUG-021, BUG-045) */
+body.vscode-light .warn,
+body.vscode-light .notice.is-warning,
+body.vscode-light .connect-desktop-badge.warn {
+  color: #7a4b00;
+}
+body.vscode-light .err,
+body.vscode-light .bad,
+body.vscode-light .notice.is-error,
+body.vscode-light .is-error,
+body.vscode-light .error-output,
+body.vscode-light .tool-output.failed,
+body.vscode-light .msg-error .msg-body {
+  color: #8c0615;
+}
+body.vscode-light .permission-button.deny {
+  color: #8c0615;
+  border-color: rgba(168, 7, 26, 0.55);
+  background: rgba(168, 7, 26, 0.08);
+}
+body.vscode-light .permission-button.deny:hover {
+  background: rgba(168, 7, 26, 0.16);
+}
+body.vscode-light .user-message-output {
+  color: #0b4f49;
+}
+body.vscode-light .user-message-output.warning,
+body.vscode-light .retry-output,
+body.vscode-light .task-output.incomplete,
+body.vscode-light .lane-event-output.incomplete,
+body.vscode-light .continue-text,
+body.vscode-light .plan-decision-gate {
+  color: #7a4b00;
+}
+body.vscode-light .task-state-output {
+  color: #0b4f49;
+}
+body.vscode-light .goal-output,
+body.vscode-light .recovery-output,
+body.vscode-light .lane-event-output {
+  color: #0b4a85;
+}
+body.vscode-light .plan-output {
+  color: #14532d;
+}
+body.vscode-light .ok,
+body.vscode-light .good,
+body.vscode-light .msg-tool-card.is-ok .msg-tool-status {
+  color: #14532d;
+}
+body.vscode-light .accent,
+body.vscode-light .accent-fg,
+body.vscode-light .btn-link,
+body.vscode-light .status-pill.is-accent {
+  color: #0b4f49;
+}
+body.vscode-light .info,
+body.vscode-light .notice.is-info,
+body.vscode-light .msg-queued-tag {
+  color: #0b4a85;
+}
+body.vscode-light .status-pill,
+body.vscode-light .badge {
+  color: #1e3a8a;
+}
+body.vscode-light a {
+  color: #0b3d6e;
+}
+
+/* 코드 강조색은 formatter 가 글자에 직접 입힌다 — 밝은 배경에서는 어두운 색으로 바꾼다 (BUG-016). */
+body.vscode-light span[style="color:#7f8da3"] { color: #4b5563 !important; }
+body.vscode-light span[style="color:#d7c56f"] { color: #7a5c00 !important; }
+body.vscode-light span[style="color:#86b7ff"] { color: #1d4ed8 !important; }
+body.vscode-light span[style="color:#f2b84b"] { color: #8a4b00 !important; }
 
 /* ─── status-pill ────────────────────────────────────────────────────────── */
 .status-pill {

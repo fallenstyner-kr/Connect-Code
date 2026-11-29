@@ -308,6 +308,82 @@ impl ContextStore {
     }
 }
 
+/// `context_restore` 한 번이 돌려주는 본문 상한(글자). 복원 결과는 출력 게이트를 거치지 않으므로
+/// 여기서 크기를 정한다 — 넘으면 `nextLineStart` 로 이어 받는다.
+pub const RESTORE_MAX_CHARS: usize = 20_000;
+
+/// 보관본이 도구 결과 JSON 이면 모델이 원래 보려던 본문(여러 줄)을 꺼낸다 (`N-05`).
+fn restorable_text(raw: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    if let Some(s) = value.as_str() {
+        return s.to_string();
+    }
+    let parts: Vec<(&str, &str)> = ["content", "stdout", "stderr", "output", "text"]
+        .into_iter()
+        .filter_map(|key| {
+            let s = value.get(key)?.as_str()?;
+            (!s.is_empty()).then_some((key, s))
+        })
+        .collect();
+    match parts.as_slice() {
+        [] => serde_json::to_string_pretty(&value).unwrap_or_else(|_| raw.to_string()),
+        [(_, only)] => (*only).to_string(),
+        many => many
+            .iter()
+            .map(|(key, s)| format!("--- {key} ---\n{s}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// 요청한 줄 범위를 상한까지 잘라 돌려준다. 잘렸으면 이어 받을 줄 번호를 함께 싣는다.
+fn restore_page(id: &str, content: &str, line_start: Option<u64>, line_end: Option<u64>) -> Value {
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let start = (line_start.unwrap_or(1).max(1) as usize).min(total.max(1));
+    let end = line_end.map(|e| e as usize).unwrap_or(total).min(total);
+    if line_start.is_none() && line_end.is_none() && content.chars().count() <= RESTORE_MAX_CHARS {
+        return json!({ "id": id, "content": content, "totalLines": total, "truncated": false });
+    }
+    let mut body = String::new();
+    let mut used = 0usize;
+    let mut last = start.saturating_sub(1);
+    let mut cut_line = false;
+    for (offset, line) in lines.iter().take(end).skip(start.saturating_sub(1)).enumerate() {
+        let len = line.chars().count() + 1;
+        if used + len > RESTORE_MAX_CHARS {
+            // 첫 줄부터 상한보다 길면 앞부분만이라도 돌려준다.
+            if offset == 0 {
+                body.extend(line.chars().take(RESTORE_MAX_CHARS));
+                last = start;
+                cut_line = true;
+            }
+            break;
+        }
+        if offset > 0 {
+            body.push('\n');
+        }
+        body.push_str(line);
+        used += len;
+        last = start + offset;
+    }
+    let truncated = cut_line || last < end;
+    let mut out = json!({
+        "id": id,
+        "content": body,
+        "totalLines": total,
+        "lineStart": start,
+        "lineEnd": last,
+        "truncated": truncated,
+    });
+    if last < end {
+        out["nextLineStart"] = json!(last + 1);
+    }
+    out
+}
+
 /// `context_search` · `context_restore` · `context_status` 도구 실행.
 pub fn run_tool(name: &str, input: &Value, workspace: &Path) -> (bool, Value) {
     match name {
@@ -327,10 +403,14 @@ pub fn run_tool(name: &str, input: &Value, workspace: &Path) -> (bool, Value) {
             if queries.is_empty() {
                 return (false, json!({ "error": "queries must not be empty" }));
             }
-            let top_k = input["topK"].as_u64().unwrap_or(5) as usize;
+            let top_k = input["top_k"]
+                .as_u64()
+                .or_else(|| input["topK"].as_u64())
+                .unwrap_or(5) as usize;
             // 원본 `filters.allowStale` — 생략하면 기본 참(마크만), 거짓이면 노후화된 항목을 뺀다.
             let allow_stale = input
-                .pointer("/filters/allowStale")
+                .pointer("/filters/allow_stale")
+                .or_else(|| input.pointer("/filters/allowStale"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             match store.search(&queries, top_k, allow_stale) {
@@ -349,35 +429,29 @@ pub fn run_tool(name: &str, input: &Value, workspace: &Path) -> (bool, Value) {
                 Ok(s) => s,
                 Err(e) => return (false, json!({ "error": e })),
             };
-            let id = input["artifactId"].as_str().unwrap_or("");
+            let id = input["artifact_id"]
+                .as_str()
+                .or_else(|| input["artifactId"].as_str())
+                .unwrap_or("");
             if id.is_empty() {
                 return (false, json!({ "error": "artifactId is required" }));
             }
-            match store.retrieve(id) {
+            // 게이트가 보관한 것은 도구 결과 JSON 한 줄이다 — 본문(여러 줄)으로 되돌려야 줄 범위가 통한다.
+            let retrieved = store.retrieve(id).or_else(|| {
+                crate::gate::ArtifactRepository::open(workspace)
+                    .get(id)
+                    .ok()
+                    .map(|raw| restorable_text(&raw))
+            });
+            match retrieved {
                 Some(content) => {
-                    // lineStart/lineEnd 슬라이싱.
-                    let line_start = input["lineStart"].as_u64();
-                    let line_end = input["lineEnd"].as_u64();
-                    let content = if let (Some(s), Some(e)) = (line_start, line_end) {
-                        content
-                            .lines()
-                            .enumerate()
-                            .filter(|(i, _)| {
-                                (*i as u64) + 1 >= s && (*i as u64) + 1 <= e
-                            })
-                            .map(|(_, l)| l.to_string())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    } else {
-                        content
-                    };
-                    (
-                        true,
-                        json!({
-                            "id": id,
-                            "content": content,
-                        }),
-                    )
+                    let line_start = input["line_start"]
+                        .as_u64()
+                        .or_else(|| input["lineStart"].as_u64());
+                    let line_end = input["line_end"]
+                        .as_u64()
+                        .or_else(|| input["lineEnd"].as_u64());
+                    (true, restore_page(id, &content, line_start, line_end))
                 }
                 None => (false, json!({ "error": format!("not found: {id}") })),
             }
@@ -518,6 +592,40 @@ mod tests {
         );
         assert!(ok);
         assert_eq!(v["content"], "l2\nl3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N-05 — 게이트가 보관한 도구 결과(JSON 한 줄)를 본문으로 되돌리고, 크면 나눠 준다.
+    #[test]
+    fn restore_returns_tool_output_text_in_pages() {
+        let dir = ws();
+        let body: String = (1..=2000).map(|i| format!("def fn_{i}(): pass  # filler\n")).collect();
+        let raw = json!({ "path": "m.py", "content": body, "totalLines": 2000 }).to_string();
+        crate::gate::ArtifactRepository::open(&dir).put("art-read_file-x", &raw).unwrap();
+
+        let (ok, first) = run_tool("context_restore", &json!({ "artifactId": "art-read_file-x" }), &dir);
+        assert!(ok);
+        assert!(first["content"].as_str().unwrap().starts_with("def fn_1()"));
+        assert_eq!(first["totalLines"], 2000);
+        assert_eq!(first["truncated"], true);
+        let next = first["nextLineStart"].as_u64().unwrap();
+        assert!(next > 500, "한 번에 상당한 분량을 줘야 한다: {next}");
+
+        let (_, second) = run_tool(
+            "context_restore",
+            &json!({ "artifactId": "art-read_file-x", "lineStart": next }),
+            &dir,
+        );
+        assert!(second["content"].as_str().unwrap().starts_with(&format!("def fn_{next}()")));
+
+        let (_, range) = run_tool(
+            "context_restore",
+            &json!({ "artifactId": "art-read_file-x", "lineStart": 1000, "lineEnd": 1002 }),
+            &dir,
+        );
+        assert_eq!(range["content"].as_str().unwrap().lines().count(), 3);
+        assert!(range["content"].as_str().unwrap().contains("fn_1001"));
+        assert_eq!(range["truncated"], false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

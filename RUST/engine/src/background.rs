@@ -19,6 +19,8 @@ pub const RUNNING: &str = "running";
 pub const STOPPED: &str = "stopped";
 /// 완료 — 워커가 정상 종료.
 pub const COMPLETED: &str = "completed";
+/// 실패 — 워커가 오류로 종료.
+pub const FAILED: &str = "failed";
 
 /// 취소 등록소 — 원본 `CancellationRegistry`.
 /// `id` → 취소 플래그. 워커가 매 출력에서 확인한다.
@@ -270,6 +272,23 @@ impl WorkerTaskStore {
     pub fn stop(&mut self, id: &str) -> bool {
         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
             t.status = STOPPED.into();
+            self.save();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 완료/실패 기록 — 백그라운드 실행이 끝난 후 상태와 최종 출력을 갱신한다.
+    pub fn complete(&mut self, id: &str, ok: bool, final_output: &str) -> bool {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            if t.status == STOPPED {
+                return true;
+            }
+            t.status = if ok { COMPLETED } else { FAILED }.into();
+            if !final_output.is_empty() {
+                t.output.push(final_output.to_string());
+            }
             self.save();
             true
         } else {

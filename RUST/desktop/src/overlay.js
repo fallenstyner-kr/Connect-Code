@@ -24,27 +24,60 @@
   };
 
   var ko = String(window.__connectLocale || navigator.language || "").toLowerCase().indexOf("ko") === 0;
-  var TEXT = ko
-    ? {
-        title: "설정", workspace: "작업 폴더", recent: "최근 폴더", baseUrl: "서버 주소 (baseUrl)",
-        engine: "엔진", model: "모델", mode: "실행 모드", permission: "권한",
-        apiKey: "API 키", apiKeyHint: "바꿀 때만 입력합니다. 저장된 값은 화면에 표시하지 않습니다.",
-        save: "저장", cancel: "취소", close: "닫기", saving: "저장하는 중…",
-        saved: "저장했습니다.", rejected: "저장하지 못한 항목: ",
-        restart: "작업 폴더를 변경하면 선택·저장 즉시 적용됩니다.",
-        modeAuto: "AUTO 는 일반 파일 변경과 명령을 묻지 않고 진행합니다 (삭제·작업공간 밖 쓰기는 확인).",
-        noHost: "호스트에 연결되어 있지 않습니다."
+  function buildTextTable(isKo) {
+    return isKo
+      ? {
+          title: "설정", workspace: "작업 폴더", recent: "최근 폴더", baseUrl: "서버 주소 (baseUrl)",
+          engine: "엔진", model: "모델", mode: "실행 모드", permission: "권한",
+          apiKey: "API 키", apiKeyHint: "바꿀 때만 입력합니다. 저장된 값은 화면에 표시하지 않습니다.",
+          save: "저장", cancel: "취소", close: "닫기", saving: "저장하는 중…",
+          saved: "저장했습니다.", rejected: "저장하지 못한 항목: ",
+          restart: "작업 폴더를 변경하면 선택·저장 즉시 적용됩니다.",
+          modeAuto: "AUTO 는 일반 파일 변경과 명령을 묻지 않고 진행합니다 (삭제·작업공간 밖 쓰기는 확인).",
+          noHost: "호스트에 연결되어 있지 않습니다."
+        }
+      : {
+          title: "Settings", workspace: "Workspace folder", recent: "Recent folders", baseUrl: "Server address (baseUrl)",
+          engine: "Engine", model: "Model", mode: "Mode", permission: "Permission",
+          apiKey: "API key", apiKeyHint: "Type only to change it. The stored value is never shown.",
+          save: "Save", cancel: "Cancel", close: "Close", saving: "Saving…",
+          saved: "Saved.", rejected: "Could not save: ",
+          restart: "Workspace folder changes apply immediately when selected or saved.",
+          modeAuto: "AUTO runs normal edits/commands without asking (deletes & outside-workspace writes ask).",
+          noHost: "Not connected to the host."
+        };
+  }
+  var TEXT = buildTextTable(ko);
+
+  function applyDesktopLanguage(locale) {
+    if (!locale) return;
+    window.__connectLocale = locale;
+    ko = String(locale).toLowerCase().indexOf("ko") === 0;
+    TEXT = buildTextTable(ko);
+    if (window.__connectDesktopInternal) {
+      window.__connectDesktopInternal.ko = ko;
+      window.__connectDesktopInternal.TEXT = TEXT;
+    }
+    if (explorerDom) {
+      explorerDom.aside.setAttribute("aria-label", ko ? "작업 폴더 및 파일 탐색기" : "Workspace Explorer");
+      if (explorerDom.collapseBtn) explorerDom.collapseBtn.title = ko ? "탐색기 접기/펼치기" : "Toggle Explorer";
+      if (explorerDom.titleEl) explorerDom.titleEl.textContent = ko ? "작업 폴더 탐색기" : "Explorer";
+      if (explorerDom.refreshBtn) explorerDom.refreshBtn.title = ko ? "파일 목록 새로고침" : "Refresh files";
+      if (explorerDom.pickBtn) {
+        explorerDom.pickBtn.title = ko ? "작업 폴더 지정 (폴더 찾아보기)" : "Select Workspace Folder";
+        explorerDom.pickBtn.textContent = ko ? "📁 폴더 지정" : "📁 Select Folder";
       }
-    : {
-        title: "Settings", workspace: "Workspace folder", recent: "Recent folders", baseUrl: "Server address (baseUrl)",
-        engine: "Engine", model: "Model", mode: "Mode", permission: "Permission",
-        apiKey: "API key", apiKeyHint: "Type only to change it. The stored value is never shown.",
-        save: "Save", cancel: "Cancel", close: "Close", saving: "Saving…",
-        saved: "Saved.", rejected: "Could not save: ",
-        restart: "Workspace folder changes apply immediately when selected or saved.",
-        modeAuto: "AUTO runs normal edits/commands without asking (deletes & outside-workspace writes ask).",
-        noHost: "Not connected to the host."
-      };
+      if (explorerDom.wsPathEl) explorerDom.wsPathEl.title = ko ? "클릭하여 경로 직접 입력 또는 최근 폴더 선택" : "Click to type path or pick recent folder";
+      if (explorerDom.wsCopyBtn) {
+        explorerDom.wsCopyBtn.title = ko ? "작업 폴더 경로 복사" : "Copy Workspace Path";
+        explorerDom.wsCopyBtn.setAttribute("aria-label", explorerDom.wsCopyBtn.title);
+      }
+      if (explorerDom.pathInput) explorerDom.pathInput.placeholder = ko ? "작업 폴더 경로 입력" : "Enter folder path";
+      if (explorerDom.applyPathBtn) explorerDom.applyPathBtn.textContent = ko ? "적용" : "Apply";
+      if (explorerDom.filterIn) explorerDom.filterIn.placeholder = ko ? "폴더 내 파일 검색…" : "Filter files in folder…";
+      renderExplorerTree();
+    }
+  }
 
   var modal = null;
   var statusEl = null;
@@ -312,6 +345,7 @@
       ".connect-desktop-recent button{font:inherit;font-size:12px;padding:4px 10px;border-radius:10px;cursor:pointer;" +
       "border:1px solid var(--line,rgba(128,128,128,.4));background:transparent;color:inherit;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
       ".connect-desktop-actions{display:flex;justify-content:flex-end;align-items:center;flex-wrap:wrap;gap:8px;margin-top:4px}" +
+      ".connect-desktop-sticky-foot{position:sticky;bottom:-2px;z-index:2;background:var(--panel);padding:6px 0 4px}" +
       ".connect-desktop-btn,.connect-desktop-actions button{font:inherit;font-size:12.5px;font-weight:500;min-height:34px;padding:6px 14px;" +
       "border-radius:6px;cursor:pointer;border:1px solid var(--line,rgba(128,128,128,.45));background:var(--panel-2,transparent);" +
       "color:var(--text,inherit);white-space:nowrap;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;gap:5px}" +
@@ -445,9 +479,12 @@
         attributeFilter: ["class", "style"]
       });
     }
-    // 데스크톱 모드에서는 초기 렌더 시점부터 Think 드롭다운을 자동("auto")으로 맞춘다.
+    // 첫 화면부터 설정의 실행 모드를 보인다 — 호스트의 `init` 을 기다리면 모드가 바뀌어 보인다 (BUG-609).
+    var modeSel = document.getElementById("modeSelect");
+    if (modeSel && window.__connectBootMode) modeSel.value = window.__connectBootMode;
+    // 사고 수준도 첫 화면부터 설정값을 보인다.
     var thinkSel = document.getElementById("thinkModeSelect");
-    if (thinkSel) thinkSel.value = "auto";
+    if (thinkSel) thinkSel.value = window.__connectBootThinkMode || "auto";
     ensureExplorerSidebar();
   }
 
@@ -618,10 +655,10 @@
       { cat: "general", key: "profiles", type: "jsonArray", title: ko ? "서버 프로필 목록 (JSON)" : "Server Profiles (JSON)", desc: ko ? "VS Code와 동일한 형식의 서버 프로필 배열입니다 (id, label, engine, baseUrl, model, apiKeyRef)." : "VS Code profiles array.", def: [] },
 
       // 2) 생성 · AI · 캐시
-      { cat: "generation", key: "generation.temperature", type: "number", min: 0, max: 2, step: 0.05, title: ko ? "샘플링 온도 (Temperature)" : "Temperature", desc: ko ? "낮을수록 결정적·정확한 코드를, 높을수록 다양한 응답을 생성합니다." : "Sampling temperature.", def: 0.65 },
+      { cat: "generation", key: "generation.temperature", type: "number", min: 0, max: 2, step: 0.05, title: ko ? "샘플링 온도 (Temperature)" : "Temperature", desc: ko ? "낮을수록 결정적·정확한 코드를, 높을수록 다양한 응답을 생성합니다." : "Sampling temperature.", def: 0.7 },
       { cat: "generation", key: "generation.topP", type: "number", min: 0, max: 1, step: 0.05, optional: true, title: ko ? "Top-P (Nucleus Sampling)" : "Top-P", desc: ko ? "누적 확률 상한입니다. 비워 두면 요청에 싣지 않습니다." : "Nucleus sampling cutoff.", def: "" },
       { cat: "generation", key: "generation.topK", type: "number", min: 0, max: 500, step: 1, title: ko ? "Top-K" : "Top-K", desc: ko ? "다음 토큰 후보 상위 K개만 샘플링합니다." : "Top-K sampling limit.", def: 20 },
-      { cat: "generation", key: "generation.maxOutputTokens", type: "number", min: 256, max: 1000000, step: 256, title: ko ? "최대 출력 토큰" : "Max Output Tokens", desc: ko ? "응답 1회당 생성할 최대 토큰 수입니다." : "Maximum output tokens per turn.", def: 65536 },
+      { cat: "generation", key: "generation.maxOutputTokens", type: "number", min: 256, max: 1000000, step: 256, title: ko ? "최대 출력 토큰" : "Max Output Tokens", desc: ko ? "응답 1회당 생성할 최대 토큰 수입니다." : "Maximum output tokens per turn.", def: 8192 },
       { cat: "generation", key: "anthropic.promptCache.enabled", type: "boolean", title: ko ? "Anthropic Prompt Cache 사용" : "Enable Anthropic Prompt Cache", desc: ko ? "Anthropic 시스템 프롬프트에 ephemeral cache_control 헤더를 활성화합니다." : "Enable Anthropic prompt caching.", def: false },
       { cat: "generation", key: "anthropic.promptCache.ttl", type: "enum", choices: enums.promptCacheTtl || ["5m", "1h"], title: ko ? "Anthropic Prompt Cache TTL" : "Prompt Cache TTL", desc: ko ? "프롬프트 캐시 유지 시간(5m 또는 1h)입니다." : "Prompt cache retention TTL.", def: "1h" },
       { cat: "generation", key: "smartRouter.enabled", type: "boolean", title: ko ? "Smart Router 활성화" : "Enable Smart Router", desc: ko ? "프롬프트 복잡도에 따라 모델을 자동 라우팅합니다." : "Route requests by complexity.", def: false },
@@ -648,9 +685,9 @@
       { cat: "runtime", key: "runtime.maxToolCallsPerRunDefault", type: "number", min: 1, max: 999, step: 1, title: ko ? "기타 도구 기본 호출 상한" : "Default Tool Calls Cap", desc: ko ? "개별 상한이 없는 기타 도구의 런당 호출 상한입니다." : "Default cap for other tools per run.", def: 999 },
 
       // 4) 컨텍스트 · 메모리 · 저장소
-      { cat: "context", key: "contextWindow.maxTokens", type: "number", min: 8000, max: 2000000, step: 1000, title: ko ? "컨텍스트 창 최대 토큰" : "Context Window Max Tokens", desc: ko ? "모델의 컨텍스트 창 상한 토큰 수입니다." : "Maximum model context window tokens.", def: 300000 },
+      { cat: "context", key: "contextWindow.maxTokens", type: "number", min: 8000, max: 2000000, step: 1000, title: ko ? "컨텍스트 창 최대 토큰" : "Context Window Max Tokens", desc: ko ? "모델의 컨텍스트 창 상한 토큰 수입니다." : "Maximum model context window tokens.", def: 128000 },
       { cat: "context", key: "contextWindow.warnThresholdRatio", type: "number", min: 0.1, max: 1, step: 0.05, title: ko ? "컨텍스트 경고 비율" : "Warn Threshold Ratio", desc: ko ? "창 사용률이 이 비율을 넘으면 경고를 표시합니다." : "Ratio triggering context window warning.", def: 0.9 },
-      { cat: "context", key: "contextWindow.compactAtTokens", type: "number", min: 0, max: 2000000, step: 1000, title: ko ? "자동 압축 시작 토큰" : "Compact At Tokens", desc: ko ? "누적 토큰이 이 값을 넘으면 자동 컨텍스트 압축을 시작합니다." : "Token count triggering compaction.", def: 290000 },
+      { cat: "context", key: "contextWindow.compactAtTokens", type: "number", min: 0, max: 2000000, step: 1000, title: ko ? "자동 압축 시작 토큰" : "Compact At Tokens", desc: ko ? "누적 토큰이 이 값을 넘으면 자동 컨텍스트 압축을 시작합니다." : "Token count triggering compaction.", def: 108000 },
       { cat: "context", key: "contextWindow.compaction.targetRatio", type: "number", min: 0.1, max: 0.9, step: 0.05, title: ko ? "압축 목표 비율" : "Compaction Target Ratio", desc: ko ? "압축 후 컨텍스트 창 대비 목표 점유 비율입니다." : "Target ratio after compaction.", def: 0.3 },
       { cat: "context", key: "contextWindow.compaction.summaryMaxTokens", type: "number", min: 500, max: 100000, step: 500, title: ko ? "압축 요약 최대 토큰" : "Compaction Summary Max Tokens", desc: ko ? "압축 요약 블록 생성 시 허용할 최대 토큰 수입니다." : "Max tokens for compaction summary.", def: 20000 },
       { cat: "context", key: "contextWindow.compaction.blocks", type: "enum", choices: enums.compactionBlocks || ["off", "auto"], title: ko ? "블록 압축 모드" : "Compaction Blocks Mode", desc: ko ? "대화 이력의 블록 단위 압축 사용 여부입니다." : "Block compaction mode.", def: "auto" },
@@ -660,8 +697,8 @@
       { cat: "context", key: "memory.recall.maxInjectBytes", type: "number", min: 256, max: 200000, step: 512, title: ko ? "메모리 회상 최대 주입 바이트" : "Memory Recall Max Bytes", desc: ko ? "Notepad/ProjectMemory 에서 시스템 프롬프트에 주입할 최대 바이트 수입니다." : "Max memory bytes injected per run.", def: 16000 },
 
       // 5) 출력 표시
-      { cat: "visibility", key: "outputVisibility.showStatus", type: "boolean", title: ko ? "상태 메시지 표시" : "Show Status Messages", desc: ko ? "채팅 화면에 내부 상태 진행 배너를 표시합니다." : "Show runtime status updates.", def: false },
-      { cat: "visibility", key: "outputVisibility.showToolOutput", type: "boolean", title: ko ? "도구 원문 출력 표시" : "Show Tool Output", desc: ko ? "도구 실행 결과의 원문 출력 블록을 펼친 상태로 표시합니다." : "Show raw tool outputs in chat.", def: false },
+      { cat: "visibility", key: "outputVisibility.showStatus", type: "boolean", title: ko ? "상태 메시지 표시" : "Show Status Messages", desc: ko ? "채팅 화면에 내부 상태 진행 배너를 표시합니다." : "Show runtime status updates.", def: true },
+      { cat: "visibility", key: "outputVisibility.showToolOutput", type: "boolean", title: ko ? "도구 원문 출력 표시" : "Show Tool Output", desc: ko ? "도구 실행 결과의 원문 출력 블록을 펼친 상태로 표시합니다." : "Show raw tool outputs in chat.", def: true },
       { cat: "visibility", key: "outputVisibility.hideNonEssentialTasks", type: "boolean", title: ko ? "비핵심 작업 카드 숨김" : "Hide Non-Essential Tasks", desc: ko ? "완료된 보조 작업 카드를 접거나 숨겨 채팅을 간결하게 유지합니다." : "Hide non-essential task cards.", def: false },
       { cat: "visibility", key: "outputVisibility.hideNonEssentialMessages", type: "boolean", title: ko ? "비핵심 안내 메시지 숨김" : "Hide Non-Essential Messages", desc: ko ? "핵심 오류·승인·질문 외의 보조 안내 메시지를 숨깁니다." : "Hide non-essential notices.", def: false },
 
@@ -792,7 +829,9 @@
       availableMcpServers: [],
       agentCards: {},
       recentA2aTasks: [],
-      verifyMap: {}
+      verifyMap: {},
+      verifySeq: 0,
+      latestVerifySeq: {}
     };
     window.__connectDesktopSettingsAgents = {
       onConfigLoaded: function (data) {
@@ -853,6 +892,10 @@
       onA2aVerifyResult: function (res) {
         if (!res) return;
         var aid = res.agentId || "";
+        if (typeof res.requestSeq === "number" && agentsState.latestVerifySeq[aid] && res.requestSeq < agentsState.latestVerifySeq[aid]) {
+          if (Array.isArray(res.recentA2aTasks)) agentsState.recentA2aTasks = res.recentA2aTasks;
+          return;
+        }
         var r = res.result || res;
         agentsState.verifyMap[aid] = {
           pending: false,
@@ -866,6 +909,9 @@
       onA2aDiscoverResult: function (res) {
         if (!res) return;
         var aid = res.agentId || "";
+        if (typeof res.requestSeq === "number" && agentsState.latestVerifySeq[aid] && res.requestSeq < agentsState.latestVerifySeq[aid]) {
+          return;
+        }
         var r = res.result || res;
         agentsState.verifyMap[aid] = {
           pending: false,
@@ -907,7 +953,7 @@
       });
       return {
         type: "connect-code-settings",
-        version: "1.7.12",
+        version: window.__connectAppVersion || "1.0.10",
         exportedAt: new Date().toISOString(),
         settings: settingsObj
       };
@@ -924,7 +970,21 @@
 
       // 활성 프로필에서 engine/baseUrl/model 자동 보완
       var merged = {};
-      Object.keys(src).forEach(function (k) { merged[k] = src[k]; });
+      function assignDotPath(obj, dotKey, val) {
+        if (!dotKey || dotKey.indexOf(".") < 0) {
+          obj[dotKey] = val;
+          return;
+        }
+        obj[dotKey] = val;
+      }
+      Object.keys(src).forEach(function (k) {
+        if (k.indexOf("connectCode.") === 0) {
+          var subKey = k.slice("connectCode.".length);
+          if (subKey) assignDotPath(merged, subKey, src[k]);
+        } else {
+          merged[k] = src[k];
+        }
+      });
       if (Array.isArray(src.profiles) && src.profiles.length) {
         var aid = src.activeProfileId || src.activeProfile || "";
         var found = src.profiles.filter(function (p) {
@@ -936,10 +996,52 @@
           if (merged.model === undefined && found.model !== undefined) merged.model = found.model;
         }
       }
+      // 스키마 외 알 수 없는 키 및 타입 불일치 거부 (BUG-032)
+      var knownExact = { activeProfile: true, activeProfileId: true, mcpServers: true, recentWorkspaces: true, theme: true };
+      SCHEMA.forEach(function (spec) { knownExact[spec.key] = true; });
+      function collectLeafKeys(obj, prefix, out) {
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+        Object.keys(obj).forEach(function (k) {
+          var full = prefix ? (prefix + "." + k) : k;
+          if (knownExact[full]) {
+            out.push(full);
+            return;
+          }
+          var val = obj[k];
+          if (val && typeof val === "object" && !Array.isArray(val)) {
+            collectLeafKeys(val, full, out);
+          } else {
+            out.push(full);
+          }
+        });
+      }
+      var flatKeys = [];
+      collectLeafKeys(merged, "", flatKeys);
+      var unknown = flatKeys.filter(function (k) { return !knownExact[k]; });
+      if (unknown.length) {
+        throw new Error((ko ? "알 수 없는 설정 키: " : "Unknown setting keys: ") + unknown.slice(0, 5).join(", "));
+      }
       SCHEMA.forEach(function (spec) {
         if (spec.key === "workspace" || spec.key === "apiKey") return;
         var v = getByPath(merged, spec.key, undefined);
-        if (v !== undefined) state[spec.key] = v;
+        if (v === undefined) return;
+        if (spec.type === "boolean" && typeof v !== "boolean") {
+          throw new Error(spec.key + (ko ? ": boolean 값이 필요합니다." : ": expected boolean."));
+        }
+        if (spec.type === "number" && v !== "") {
+          if (typeof v !== "number" || !isFinite(v)) {
+            throw new Error(spec.key + (ko ? ": 숫자 값이 필요합니다." : ": expected finite number."));
+          }
+          var prob = numberProblem(spec, v);
+          if (prob) throw new Error(spec.key + ": " + prob);
+        }
+        if (spec.type === "enum" && Array.isArray(spec.choices) && spec.choices.indexOf(v) < 0) {
+          throw new Error(spec.key + (ko ? ": 허용되지 않은 값입니다: " : ": invalid enum value: ") + String(v));
+        }
+        if ((spec.type === "jsonArray" || spec.type === "mcpServers" || spec.type === "stringArray") && !Array.isArray(v)) {
+          throw new Error(spec.key + (ko ? ": 배열이어야 합니다." : ": expected array."));
+        }
+        state[spec.key] = v;
       });
     }
 
@@ -1093,7 +1195,26 @@
             var p = JSON.parse(jta.value);
             if (Array.isArray(p)) {
               state[spec.key] = p;
-              setStatus("", false);
+              if (spec.type === "mcpServers") {
+                var seenNames = {};
+                var dupName = "";
+                var emptyName = false;
+                for (var si = 0; si < p.length; si++) {
+                  var sn = p[si] && String(p[si].name || p[si].id || "").trim();
+                  if (!sn) { emptyName = true; break; }
+                  if (seenNames[sn]) { dupName = sn; break; }
+                  seenNames[sn] = true;
+                }
+                if (emptyName) {
+                  setStatus(ko ? "MCP 서버 이름(name/id)이 비어 있는 항목이 있습니다." : "MCP server entry has empty name/id.", true);
+                } else if (dupName) {
+                  setStatus((ko ? "중복된 MCP 서버 이름: " : "Duplicate MCP server name: ") + dupName, true);
+                } else {
+                  setStatus("", false);
+                }
+              } else {
+                setStatus("", false);
+              }
               syncMod();
             }
           } catch (e) {
@@ -1197,7 +1318,8 @@
       var open3PaneBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "🗗 3단 상세 편집 창" : "🗗 Open 3-Pane Editor");
       open3PaneBtn.addEventListener("click", function () {
         if (window.__connectAgentManagerUi && typeof window.__connectAgentManagerUi.open === "function") {
-          window.__connectAgentManagerUi.open();
+          var draft = (agentsState.dirty && cfg) ? JSON.parse(JSON.stringify(cfg)) : null;
+          window.__connectAgentManagerUi.open(draft);
         }
       });
       bBtns.appendChild(refreshBtn);
@@ -1283,16 +1405,19 @@
         var btns = el("div", { class: "connect-desktop-card-btns" });
         var verBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "✓ A2A 확인" : "✓ Verify A2A");
         verBtn.addEventListener("click", function () {
+          var seq = ++agentsState.verifySeq;
+          agentsState.latestVerifySeq[ag.id] = seq;
           agentsState.verifyMap[ag.id] = { pending: true };
           renderAgentsSettingsPanel();
-          post({ type: "agentManager:verifyA2a", agentId: ag.id, config: cfg });
+          post({ type: "agentManager:verifyA2a", agentId: ag.id, config: cfg, requestSeq: seq });
         });
         btns.appendChild(verBtn);
 
         var editDetailBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "⚙ 상세 편집" : "⚙ Edit Details");
         editDetailBtn.addEventListener("click", function () {
           if (window.__connectAgentManagerUi && typeof window.__connectAgentManagerUi.openForAgent === "function") {
-            window.__connectAgentManagerUi.openForAgent(ag.id, "server");
+            var draft = (agentsState.dirty && cfg) ? JSON.parse(JSON.stringify(cfg)) : null;
+            window.__connectAgentManagerUi.openForAgent(ag.id, "server", draft);
           }
         });
         btns.appendChild(editDetailBtn);
@@ -1808,8 +1933,10 @@
 
     var formTitle = el("div", { class: "connect-desktop-section-head" }, ko ? "새 서버 프로필 추가" : "Add Server Profile");
     var pName = textInput("");
+    pName.placeholder = ko ? "예: 로컬 Ollama / 사내 vLLM" : "e.g. Local Ollama / vLLM";
     var pEngine = select(enums.engine || ["openai-compat", "anthropic"], "openai-compat");
     var pUrl = textInput("http://127.0.0.1:8000/v1");
+    pUrl.placeholder = "http://127.0.0.1:8000/v1";
     var pModel = textInput("");
     var pKey = textInput("", "password");
     var pApplyCheck = el("input", { type: "checkbox" });
@@ -2027,14 +2154,17 @@
     formSec.appendChild(applyRow);
 
     statusEl = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
-    formSec.appendChild(statusEl);
+    // 저장 버튼은 창 높이가 낮아도 스크롤 경계에 걸리지 않게 아래에 붙인다 (BUG-610).
+    var foot = el("div", { class: "connect-desktop-sticky-foot" });
+    foot.appendChild(statusEl);
     var actions = el("div", { class: "connect-desktop-actions" });
     actions.appendChild(cancelEditBtn);
     var closeBtn = el("button", { type: "button" }, TEXT.close);
     closeBtn.addEventListener("click", close);
     actions.appendChild(closeBtn);
     actions.appendChild(submitBtn);
-    formSec.appendChild(actions);
+    foot.appendChild(actions);
+    formSec.appendChild(foot);
 
     formSec.addEventListener("submit", function (ev) {
       ev.preventDefault();
@@ -2339,7 +2469,9 @@
   // ── 6. 좌측 작업 폴더 지정 & 파일 탐색기 사이드바 + 파일 미리보기 ─────────────
   var explorerState = {
     workspace: "",
-    folderName: "",
+    // 첫 목록이 오기 전에도 폴더 이름은 호스트가 알려 준 값을 보인다 (BUG-609).
+    folderName: window.__connectWorkspaceName || "",
+    loaded: false,
     recentWorkspaces: [],
     tree: [],
     totalEntries: 0,
@@ -2424,7 +2556,8 @@
     // 상단 폴더 이름 표시 + [폴더 지정] 버튼
     var wsBox = el("div", { class: "connect-dt-ws-box" });
     var wsTop = el("div", { class: "connect-dt-ws-top" });
-    var folderNameEl = el("div", { class: "connect-dt-ws-name", id: "connectDesktopFolderName" }, "📂 -");
+    var initFolderName = (window.__connectWorkspaceName && String(window.__connectWorkspaceName).trim()) || "-";
+    var folderNameEl = el("div", { class: "connect-dt-ws-name", id: "connectDesktopFolderName" }, "📂 " + initFolderName);
     var pickBtn = el("button", {
       type: "button",
       class: "connect-dt-ws-pickbtn",
@@ -2530,6 +2663,13 @@
 
     explorerDom = {
       aside: aside,
+      collapseBtn: collapseBtn,
+      titleEl: titleEl,
+      refreshBtn: refreshBtn,
+      pickBtn: pickBtn,
+      wsCopyBtn: wsCopyBtn,
+      applyPathBtn: applyPathBtn,
+      filterIn: filterIn,
       folderNameEl: folderNameEl,
       wsPathEl: wsPathEl,
       pathInput: pathInput,
@@ -2538,6 +2678,8 @@
       foot: foot
     };
 
+    // 첫 목록이 올 때까지 빈 칸이 아니라 불러오는 중임을 보인다.
+    renderExplorerTree();
     post({ type: "desktop:getWorkspaceTree" });
   }
 
@@ -2691,7 +2833,12 @@
 
     explorerDom.treeWrap.innerHTML = "";
     var tree = Array.isArray(explorerState.tree) ? explorerState.tree : [];
-    if (!tree.length) {
+    if (!explorerState.loaded) {
+      explorerDom.treeWrap.appendChild(el("div", {
+        class: "connect-desktop-hint",
+        style: "padding:16px 10px;text-align:center"
+      }, ko ? "파일 목록을 불러오는 중…" : "Loading files…"));
+    } else if (!tree.length) {
       explorerDom.treeWrap.appendChild(el("div", {
         class: "connect-desktop-hint",
         style: "padding:16px 10px;text-align:center"
@@ -2708,13 +2855,16 @@
       }
     }
 
-    var countText = (ko ? "항목 " : "Items: ") + (explorerState.totalEntries || 0) + (ko ? "개" : "");
+    var countText = !explorerState.loaded ? "" : (ko ? "항목 " : "Items: ") + (explorerState.totalEntries || 0) + (ko ? "개" : "");
     if (explorerState.truncated) countText += ko ? " (상위 500개 표시)" : " (first 500)";
     explorerDom.foot.textContent = countText;
   }
 
   function updateWorkspaceTree(report) {
     report = report || {};
+    // git 표시가 아직 없는 첫 목록은 빈 화면을 채울 때만 쓴다 — 이미 보이는 표시를 지우지 않는다.
+    if (report.gitPending && explorerState.loaded && explorerState.workspace === (report.workspace || "")) return;
+    explorerState.loaded = true;
     explorerState.workspace = report.workspace || "";
     explorerState.folderName = report.folderName || "";
     explorerState.gitBranch = report.gitBranch || "";
@@ -3205,6 +3355,8 @@
 
   window.__connectDesktopInternal = {
     ko: ko,
+    isKo: function () { return ko; },
+    applyLanguage: applyDesktopLanguage,
     TEXT: TEXT,
     post: post,
     copyText: copyText,
