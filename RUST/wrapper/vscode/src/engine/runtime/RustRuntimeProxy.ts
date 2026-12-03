@@ -29,10 +29,67 @@ import type { PermissionScope } from "../permissions/PermissionPolicy.js";
 type ControlMessage = {
   prompts?: Array<string | { text: string; mode?: string; model?: string }>;
   responses?: Array<
-    | { kind: "permission"; requestId: string; approved: boolean; reason?: string; rememberForRun?: boolean }
+    // W-2(코드감사 2026-12-03 3차): `remember` = "항상 허용". 엔진은 이 값이 true 일 때만
+    // 자기 `trust.json`(`<작업공간>/.connect-code/trust.json`)에 규칙을 남긴다 (`control.rs` · `p16_admission.rs`).
+    | { kind: "permission"; requestId: string; approved: boolean; reason?: string; rememberForRun?: boolean; remember?: boolean }
     | { kind: "question"; questionId: string; answer: string }
   >;
 };
+
+/**
+ * W-4(코드감사 2026-12-03 3차): 대화마다 엔진 세션 파일을 따로 둔다.
+ *
+ * 예전에는 모든 대화가 `<작업공간>/.connect-code/session.json` 하나를 썼다. 그래서 New Chat 이나
+ * 대화 전환을 해도 엔진은 이전 대화 기록을 계속 모델에 보냈다. 확장의 `FileSessionStore` 는 대화를
+ * `<id>.json` 으로 구분한다 — 같은 id 로 이름을 지어 둘이 같은 대화를 가리키게 한다.
+ * TS 저장소 폴더(`~/.connect-code/sessions`)에는 쓰지 않는다 — 엔진 파일은 형식이 달라 그 목록을 깨뜨린다.
+ * id 가 없으면 예전 파일 그대로다.
+ */
+export function engineSessionFileFor(workspace: string, sessionId: string | undefined): string {
+  const safe = (sessionId ?? "").replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "");
+  if (!safe) return path.join(workspace, ".connect-code", "session.json");
+  return path.join(workspace, ".connect-code", "sessions", `${safe}.json`);
+}
+
+/** 엔진 `provider.rs::image_mime_for_path` 가 그림으로 읽는 확장자. */
+const ENGINE_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+
+/**
+ * W-6(코드감사 2026-12-03 3차): 첨부 그림을 엔진이 아는 표식으로 프롬프트에 붙인다.
+ *
+ * 엔진은 사용자 메시지 안의 `[Attachment: <경로>]` 를 찾아 그 파일을 읽고 그림 블록으로 바꾼다
+ * (`provider.rs::expand_vision_messages`, `ui-attach` 가 내는 것과 같은 표식). 그림은 호출자
+ * (`PromptAttachments.stageImageAttachment`)가 이미 디스크에 저장해 두었으므로 경로만 붙이면 된다.
+ * 엔진이 그림으로 읽지 못하는 확장자(bmp 등)는 돌려주어 호출자가 안내하게 한다.
+ */
+export function promptWithImageMarkers(
+  prompt: string,
+  images: ReadonlyArray<{ path: string }> | undefined,
+): { prompt: string; skipped: string[] } {
+  const markers: string[] = [];
+  const skipped: string[] = [];
+  for (const image of images ?? []) {
+    const file = image?.path;
+    if (!file) continue;
+    if (ENGINE_IMAGE_EXTENSIONS.has(path.extname(file).toLowerCase())) markers.push(`[Attachment: ${path.resolve(file)}]`);
+    else skipped.push(file);
+  }
+  return { prompt: markers.length ? `${prompt}\n\n${markers.join("\n")}` : prompt, skipped };
+}
+
+/**
+ * W-8(코드감사 2026-12-03 3차): 답이 없을 때 엔진에 보낼 글.
+ *
+ * 엔진은 빈 답을 유효한 답으로 받지 않는다 (`p16_admission.rs::parse_one_response`, trim 후 빈 문자열 거절).
+ * 그래서 예전처럼 아무것도 안 쓰거나 빈 답을 쓰면 엔진은 `CARD_WAIT_MS`(5분) 동안 기다렸다.
+ * 인프로세스 런타임은 같은 경우 도구를 "답 없음" 으로 끝낸다 — 그 뜻을 글로 전한다.
+ */
+export function questionControlAnswer(result: { answered?: boolean; answer?: unknown; reason?: string }): string {
+  const answer = typeof result.answer === "string" ? result.answer : result.answer === undefined || result.answer === null ? "" : String(result.answer);
+  if (answer.trim()) return answer;
+  const reason = (result.reason ?? "").trim() || "The user canceled the question.";
+  return `(No answer: ${reason})`;
+}
 
 export interface RustRuntimeProxy {
   run(request: ConversationRunRequest, onEvent: (event: RuntimeEvent) => void): Promise<RuntimeSummary>;
@@ -96,11 +153,28 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
     },
 
     async run(request, onEvent): Promise<RuntimeSummary> {
+      // W-7(코드감사 2026-12-03 3차): 엔진 `summary` 줄에는 `runId` 가 없고, 매 실행마다 오는 다른
+      // 식별자도 없다 (`incompleteRun.runId` 는 실패한 일부 실행에서만, 그것도 summary 뒤에 온다).
+      // 그래서 이 실행의 id 를 여기서 한 번 만들고 번역한 이벤트와 summary 에 같이 싣는다 —
+      // 인프로세스 런타임처럼 `event.runId === summary.runId` 가 되고, 실행마다 다르다.
+      const runId = `${request.sessionId ?? "rust-proxy"}:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
       const promptFile = path.join(workspace, ".connect-code", `prompt-${request.sessionId ?? "run"}.json`);
       fs.mkdirSync(path.dirname(promptFile), { recursive: true });
-      fs.writeFileSync(promptFile, request.prompt);
+      const attached = promptWithImageMarkers(request.prompt, request.promptImages);
+      fs.writeFileSync(promptFile, attached.prompt);
+      if (attached.skipped.length > 0) {
+        // 조용히 버리지 않는다 — 엔진이 그림으로 못 읽는 형식임을 화면에 알린다.
+        onEvent({
+          type: "status",
+          timestamp: new Date().toISOString(),
+          runId,
+          updateKey: "vision",
+          message: `Rust engine mode cannot send these images to the model (supported: png, jpeg, webp, gif): ${attached.skipped.map((f) => path.basename(f)).join(", ")}`,
+        });
+      }
 
-      const sessionFile = path.join(workspace, ".connect-code", "session.json");
+      const sessionFile = engineSessionFileFor(workspace, request.sessionId);
+      fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
       const configFile = path.join(workspace, ".connect-code", "config.json");
       // 설정 → 엔진이 읽는 파일 (A-5 — 원본과 같은 형식: 중첩 JSON, `connectCode` 감쌈 허용).
       // SH-05(코드감사 2026-12-01): `existsSync` 로 "없을 때만" 썼다 — 최초 1회 생성 이후
@@ -157,10 +231,10 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
           if (!line) continue;
           let event: Record<string, unknown>;
           try { event = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
-          if (event.type === "summary") { summary = event as unknown as RuntimeSummary; continue; }
+          if (event.type === "summary") { summary = withRunId(event, runId); continue; }
           // LB-4(코드감사 2026-12-02 2차): 엔진 웹뷰 프로토콜 → RuntimeEvent 번역. 대응이 없는
           // 제어성 메시지(streamStart 등)는 `undefined` 로 건너뛴다.
-          const translated = translateEngineEventToRuntimeEvent(event, request.sessionId ?? "rust-proxy");
+          const translated = translateEngineEventToRuntimeEvent(event, runId);
           if (translated) onEvent(translated);
           // C-4 — 엔진이 카드를 물으면 **확장의 처리기**에 넘기고 답을 조종 파일로 쓴다.
           // SX-4(코드감사 2026-12-02): settleCard 가 던지는 예외를 그냥 흘리면(unhandled
@@ -199,13 +273,13 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
       if (buffer.trim()) {
         try {
           const last = JSON.parse(buffer.trim()) as Record<string, unknown>;
-          if (last.type === "summary") summary = last as unknown as RuntimeSummary;
+          if (last.type === "summary") summary = withRunId(last, runId);
         } catch { /* 마지막 줄이 잘렸을 수 있다 — summary 는 이미 받았을 가능성이 높다 */ }
       }
 
       if (spawnError) {
         return {
-          runId: request.sessionId ?? "rust-proxy",
+          runId,
           stopReason: "provider_error",
           success: false,
           text: `Failed to start engine (${engine}): ${spawnError.message}`,
@@ -215,7 +289,7 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
       // 엔진이 summary 줄 없이 끝난 경우 (실측: stub 런은 streamStart·contextWindow·usage·streamEnd
       // 만 내고 summary 를 안 낸다 — plan 06 §3 emission 격차, A-4 잔여). 완결 못 함을 그대로 알린다.
       return summary ?? {
-        runId: request.sessionId ?? "rust-proxy",
+        runId,
         stopReason: "incomplete",
         success: false,
         text: "",
@@ -237,7 +311,16 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
  * lastError·execLog 집계)도 같이 동작한다. 엔진 쪽 JSON 은 `runId`/`timestamp` 를 싣지 않으므로
  * 이 실행의 세션 id 와 수신 시각으로 채운다 — 정렬·표시에는 충분하다.
  */
-function translateEngineEventToRuntimeEvent(raw: Record<string, unknown>, runId: string): RuntimeEvent | undefined {
+/**
+ * W-7(코드감사 2026-12-03 3차): 엔진 `summary` 줄에 이 실행의 id 를 채운다. 엔진이 언젠가 `runId` 를
+ * 실어 보내면 그것을 그대로 쓴다.
+ */
+export function withRunId(raw: Record<string, unknown>, runId: string): RuntimeSummary {
+  const engineRunId = typeof raw.runId === "string" && raw.runId.trim() ? raw.runId : undefined;
+  return { ...raw, runId: engineRunId ?? runId } as unknown as RuntimeSummary;
+}
+
+export function translateEngineEventToRuntimeEvent(raw: Record<string, unknown>, runId: string): RuntimeEvent | undefined {
   const timestamp = new Date().toISOString();
   const base = { runId, timestamp };
   const type = String(raw.type ?? "");
@@ -260,18 +343,28 @@ function translateEngineEventToRuntimeEvent(raw: Record<string, unknown>, runId:
     case "toolEnd": {
       const toolUse = (raw.toolUse as { id?: string; name?: string } | undefined) ?? {};
       const toolCallId = String(raw.toolUseId ?? toolUse.id ?? "");
-      const result = (raw.result as { ok?: boolean; content?: unknown; data?: unknown; error?: unknown } | undefined) ?? {};
+      const result = (raw.result as { ok?: boolean; content?: unknown; data?: unknown; error?: unknown; refused?: unknown; policyDenied?: unknown } | undefined) ?? {};
       const ok = raw.ok !== false && result.ok !== false;
       const name = String(toolUse.name ?? raw.name ?? "");
       if (ok) {
         return { ...base, type: "tool-result", toolCallId, name, result: result.data ?? result.content };
+      }
+      const message = String(result.error ?? result.content ?? "");
+      // W-5(코드감사 2026-12-03 3차, QA1029 VSCODE-R2-001 재발): 엔진은 실행 전에 막힌 도구에
+      // `refused: true` 를 단다 (`webview.rs::tool_error_was_not_run`). 그런데 그 때 `data` 는 구조화
+      // 결과가 아니라 `{message}` 뿐이다. 그것을 `result` 로 넘기면 `toolErrorWasNotRun` 이 "실행됨" 으로
+      // 읽어 "Exit: unknown / 실행 실패" 셸 카드를 그렸다. 거절이면 `result` 를 비우고 `policyDenied` 를 단다 —
+      // `toolErrorWasNotRun` 이 보는 두 칸이다.
+      const policyDenied = typeof result.policyDenied === "string" && result.policyDenied ? result.policyDenied : undefined;
+      if (result.refused === true || policyDenied) {
+        return { ...base, type: "tool-error", toolCallId, name, message, policyDenied: policyDenied ?? "refused" };
       }
       return {
         ...base,
         type: "tool-error",
         toolCallId,
         name,
-        message: String(result.error ?? result.content ?? ""),
+        message,
         result: result.data,
       };
     }
@@ -285,6 +378,8 @@ function translateEngineEventToRuntimeEvent(raw: Record<string, unknown>, runId:
         tool: String(toolUse.name ?? ""),
         reason: String(request.reason ?? ""),
         critical: request.critical === true,
+        // W-2: 엔진이 "기억할 수 없음" 이라고 하면 카드가 "항상 허용" 을 숨기게 넘긴다 (예전엔 여기서 버려졌다).
+        ...(request.cannotRemember === true ? { cannotRemember: true } : {}),
         input: toolUse.input,
         runScope: typeof request.allowAlwaysScope === "string" ? (request.allowAlwaysScope as string) : undefined,
       };
@@ -395,7 +490,7 @@ function permissionRequestFromEngineEvent(event: Record<string, unknown>, reques
 }
 
 /** 엔진 이벤트 → 확장의 처리기 → 답을 조종 파일로 (C-4). 처리기가 없으면 엔진이 자기 규칙대로 처리한다. */
-async function settleCard(
+export async function settleCard(
   event: Record<string, unknown>,
   options: RuntimeHostOptions,
   writeControl: (msg: ControlMessage) => void,
@@ -416,8 +511,21 @@ async function settleCard(
     // userQuestion 쪽(바로 아래)은 이미 같은 방식으로 변환하는데 permission 쪽만 빠져 있었다.
     const permRequest = permissionRequestFromEngineEvent(event, requestId);
     const answer = await options.prompter.requestPermission(permRequest);
-    const remember = (answer as { rememberForRun?: boolean }).rememberForRun;
-    writeControl({ responses: [{ kind: "permission", requestId, approved: answer.approved === true, ...(remember ? { rememberForRun: true } : {}) }] });
+    const rememberForRun = answer.rememberForRun === true;
+    // W-2(코드감사 2026-12-03 3차): "항상 허용" 은 `remember: true` 로 엔진에 넘겨야 엔진이 자기 trust.json 에
+    // 남긴다. 예전에는 이 값이 빠져 "항상 허용" 이 다음 실행에서 또 물었다(죽은 버튼). 엔진이 "기억할 수 없음"
+    // (`cannotRemember`)이라고 한 요청은 넘기지 않는다 — 숨겨진 사이드바의 QuickPick 은 그 표식을 모른다.
+    const rawRequest = (event.request as Record<string, unknown> | undefined) ?? event;
+    const remember = answer.approved === true && answer.remember === true && rawRequest.cannotRemember !== true && rawRequest.critical !== true;
+    writeControl({
+      responses: [{
+        kind: "permission",
+        requestId,
+        approved: answer.approved === true,
+        ...(rememberForRun ? { rememberForRun: true } : {}),
+        ...(remember ? { remember: true } : {}),
+      }],
+    });
     return;
   }
   if ((event.type === "user-question" || event.type === "userQuestion") && options.questionHandler?.askUserQuestion) {
@@ -439,6 +547,7 @@ async function settleCard(
       defaultAnswer,
       input: undefined,
     } as never);
-    if (result.answer) writeControl({ responses: [{ kind: "question", questionId, answer: String(result.answer) }] });
+    // W-8(코드감사 2026-12-03 3차): 취소 · 빈 답에도 반드시 응답을 쓴다 (`questionControlAnswer` 머리말).
+    writeControl({ responses: [{ kind: "question", questionId, answer: questionControlAnswer(result) }] });
   }
 }

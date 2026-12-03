@@ -90,6 +90,23 @@ pub fn prompt_permission(read_line: &mut dyn FnMut() -> Option<String>, tool: &s
     }
 }
 
+/// 터미널 질문 문구 — 선택지는 한 줄에 하나씩 번호를 **한 번만** 붙인다.
+///
+/// RC-14(실행 QA 4차 2026-12-03): 예전 형식 문자열 `" {}\n  {}. {c}"` 가 번호를 두 번 찍어
+/// `[질문] Q? 1 / 1. a 2 / 2. b` 처럼 보였다.
+pub fn format_question_prompt(question: &str, choices: &[String], default: &str) -> String {
+    let mut out = format!("[질문] {question}");
+    for (i, c) in choices.iter().enumerate() {
+        out.push_str(&format!("\n  {}. {c}", i + 1));
+    }
+    if choices.is_empty() {
+        out.push_str(&format!(" [기본: {default}] "));
+    } else {
+        out.push_str(&format!("\n  [기본: {default}] "));
+    }
+    out
+}
+
 /// 터미널 질문 — 원본 `CliQuestionHandler`.
 /// 선택지가 있으면 번호로, 없으면 자유 텍스트. 타임아웃 대신 EOF → `default`.
 pub fn prompt_question(
@@ -98,15 +115,7 @@ pub fn prompt_question(
     choices: &[String],
     default: &str,
 ) -> String {
-    eprint!("[질문] {question}");
-    if !choices.is_empty() {
-        for (i, c) in choices.iter().enumerate() {
-            eprint!(" {}\n  {}. {c}", i + 1, i + 1);
-        }
-        eprint!(" [기본: {default}] ");
-    } else {
-        eprint!(" [기본: {default}] ");
-    }
+    eprint!("{}", format_question_prompt(question, choices, default));
     let _ = std::io::Write::flush(&mut std::io::stderr());
     loop {
         let line = match read_line() {
@@ -286,6 +295,16 @@ mod tests {
         let mut read = move || lines.next();
         let ans = prompt_question(&mut read, "폴더?", &["임시".into(), "프로젝트".into()], "임시");
         assert_eq!(ans, "프로젝트");
+    }
+
+    /// RC-14(실행 QA 4차): 번호는 선택지마다 한 번만 — `1 / 1. a` 같은 이중 번호 없음.
+    #[test]
+    fn rc14_question_prompt_numbers_each_choice_once() {
+        let s = format_question_prompt("Q?", &["a".into(), "b".into()], "a");
+        assert_eq!(s, "[질문] Q?\n  1. a\n  2. b\n  [기본: a] ");
+        assert_eq!(s.matches("1.").count(), 1);
+        assert!(!s.contains("1\n"), "a bare number must not precede the numbered line: {s:?}");
+        assert_eq!(format_question_prompt("q?", &[], "x"), "[질문] q? [기본: x] ");
     }
 
     #[test]

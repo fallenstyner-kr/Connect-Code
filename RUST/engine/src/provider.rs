@@ -70,6 +70,61 @@ async fn wait_cancelled(cancel: &tokio::sync::watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+/// `runtime.firstTokenTimeoutMs` 의 키가 없을 때 쓰는 값 — 스키마(`schema.rs`) 기본값과 같다.
+/// E-1(QA 3차 2026-12-03): 예전 폴백 0(=무제한)이라 설정 화면을 한 번도 저장하지 않은
+/// CLI · 새 설치 환경에서 헤더를 안 보내는 서버를 영원히 기다렸다.
+pub const DEFAULT_FIRST_TOKEN_TIMEOUT_MS: u64 = 300_000;
+
+/// 첫 토큰 대기 상한(ms). 키가 없으면 [`DEFAULT_FIRST_TOKEN_TIMEOUT_MS`],
+/// 사용자가 명시한 `0` 은 그대로 "무제한"이다.
+fn first_token_timeout_ms(settings: &Settings) -> u64 {
+    settings.raw_u64("runtime.firstTokenTimeoutMs", DEFAULT_FIRST_TOKEN_TIMEOUT_MS)
+}
+
+/// 모델 목록 · 도달 확인 같은 메타데이터 GET 의 상한(ms) — RC-12.
+/// 생성 요청 상한(`request_timeout_ms`, 기본 120초)보다 길지 않게, 최대 20초(데스크톱 헤더의
+/// 모델 조회 상한과 같다). 사용자가 `--timeout` 으로 더 짧게 주면 그 값(최소 1초)을 쓴다.
+pub const METADATA_TIMEOUT_MS: u64 = 20_000;
+
+fn metadata_timeout_ms(request_timeout_ms: u64) -> u64 {
+    request_timeout_ms.clamp(1_000, METADATA_TIMEOUT_MS)
+}
+
+/// 응답 헤더가 한 바이트도 오지 않아 실패한 뒤의 **재시도**에서 헤더를 기다리는 상한(ms) — RC-13.
+///
+/// 첫 시도는 설정값(기본 300초) 그대로 기다린다 — 모델을 올리는 중인 서버에 충분한 시간을 준다.
+/// 그 시간 동안 응답 헤더조차 없었다면 같은 시간을 두 번 더 기다리는 것은 의미가 없다(예전: 300초 × 3
+/// = 902초). 재시도는 "이제 살아났는가" 만 보면 되고, 살아 있는 서버는 헤더를 곧바로 보낸다.
+/// 헤더가 온 뒤의 첫 토큰 대기는 줄이지 않는다(긴 프롬프트를 처리 중인 느린 서버 보호).
+pub const SILENT_RETRY_HEADER_TIMEOUT_MS: u64 = 30_000;
+
+/// 이번 시도의 응답 헤더 대기 상한. `0`(무제한)은 사용자가 명시한 것이라 그대로 둔다.
+fn header_wait_limit_ms(first_token_ms: u64, retry_after_silence: bool) -> u64 {
+    if first_token_ms == 0 || !retry_after_silence {
+        first_token_ms
+    } else {
+        first_token_ms.min(SILENT_RETRY_HEADER_TIMEOUT_MS)
+    }
+}
+
+/// 헤더 대기 시간 초과 오류에 붙는 표식 — 호출자(재시도 루프)가 "응답 없음" 을 가려낸다.
+pub const NO_RESPONSE_HEADERS: &str = "no response headers";
+
+/// 실패 응답(비-2xx)의 본문 읽기 — 취소 신호 · 시간 제한과 경쟁시킨다 (E-1).
+/// 헤더만 보내고 본문을 멈춘 서버 때문에 오류 보고 단계에서 실행이 멈추지 않게 한다.
+/// 시간 초과 · 취소 · 읽기 실패면 빈 문자열(상태 코드만으로 오류를 보고한다).
+async fn read_error_body(
+    resp: reqwest::Response,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+    timeout_ms: u64,
+) -> String {
+    let limit = std::time::Duration::from_millis(timeout_ms.max(1_000));
+    tokio::select! {
+        r = tokio::time::timeout(limit, resp.text()) => r.ok().and_then(|t| t.ok()).unwrap_or_default(),
+        _ = wait_cancelled(cancel) => String::new(),
+    }
+}
+
 pub struct Provider {
     settings: Settings,
     client: reqwest::Client,
@@ -83,9 +138,17 @@ pub struct Provider {
     reasoning_memory: std::cell::RefCell<Vec<(String, String)>>,
     /// 원본 `persistedReasoning` — 세션 캐시에서 이 scope 의 항목만.
     persisted_echo: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    /// RC-13: 이번 요청이 "응답 헤더 없음" 실패 뒤의 재시도인가 — 재시도 루프(`agent.rs`)가 정한다.
+    retry_after_silence: std::cell::Cell<bool>,
 }
 
 impl Provider {
+    /// RC-13: 다음 요청이 응답 헤더를 한 바이트도 받지 못한 시도의 재시도인지 알린다.
+    /// 참이면 헤더 대기를 [`SILENT_RETRY_HEADER_TIMEOUT_MS`] 로 줄인다(첫 시도 · 다른 실패 뒤는 그대로).
+    pub fn set_retry_after_silence(&self, on: bool) {
+        self.retry_after_silence.set(on);
+    }
+
     /// 상주 실행 중에 바뀐 사고 수준을 다음 요청부터 쓴다.
     pub fn set_think(&mut self, think: &str) {
         self.settings.think = think.to_string();
@@ -134,6 +197,7 @@ impl Provider {
             ),
             reasoning_memory: std::cell::RefCell::new(Vec::new()),
             persisted_echo: std::cell::RefCell::new(std::collections::HashMap::new()),
+            retry_after_silence: std::cell::Cell::new(false),
         }
     }
 
@@ -335,7 +399,12 @@ impl Provider {
     async fn get(&self, url: &str) -> anyhow::Result<reqwest::Response> {
         // SH-02: 클라이언트에서 전체 기본 타임아웃을 뗐으므로(스트리밍 보호), 이 짧은
         // 메타데이터 호출은 기존처럼 유한 시간에 끝나도록 자기 타임아웃을 직접 둔다.
-        let timeout = std::time::Duration::from_millis(self.settings.request_timeout_ms.max(1_000));
+        // RC-12(실행 QA 4차 2026-12-03): 그 값이 생성 요청용 `request_timeout_ms`(기본 120초)라
+        // 연결만 받고 답하지 않는 서버에 `models` · `doctor` · `ui-init` 이 120초 조용히 멈췄다
+        // (호스트가 시작할 때 부르는 `ui-init` 이면 2분 동안 빈 화면). 목록 조회는 생성이 아니므로
+        // `metadata_timeout_ms` 로 묶는다.
+        let timeout_ms = metadata_timeout_ms(self.settings.request_timeout_ms);
+        let timeout = std::time::Duration::from_millis(timeout_ms);
         let mut req = self.client.get(url).timeout(timeout);
         if let Some(k) = self
             .settings
@@ -356,7 +425,17 @@ impl Provider {
                 }
             }
         }
-        Ok(req.send().await?)
+        // 시간 초과는 "error sending request" 가 아니라 시간 초과라고 말한다 (원인이 다르다).
+        req.send().await.map_err(|e| {
+            if e.is_timeout() && !e.is_connect() {
+                anyhow::anyhow!(
+                    "timed out after {}s waiting for {url} (the server accepted the connection but did not answer)",
+                    timeout_ms / 1_000
+                )
+            } else {
+                anyhow::Error::from(e)
+            }
+        })
     }
 
     /// 한 턴 — 스트림을 모아서 결과로 (호출자 3곳의 시그니처는 그대로).
@@ -503,14 +582,18 @@ impl Provider {
         if *cancel.borrow() {
             anyhow::bail!("cancelled before the request was sent");
         }
-        let first_token_ms = self.settings.raw_u64("runtime.firstTokenTimeoutMs", 0);
+        let first_token_ms = first_token_timeout_ms(&self.settings);
         let first_token_limit = (first_token_ms > 0).then(|| std::time::Duration::from_millis(first_token_ms.max(1_000)));
         let first_token_deadline = first_token_limit.map(|d| tokio::time::Instant::now() + d);
         let mut received_first_token = false;
-        let resp = match first_token_limit {
+        // RC-13: 직전 시도가 응답 헤더 없이 끝났으면 이번 헤더 대기만 짧게 (`header_wait_limit_ms`).
+        let header_limit = first_token_limit.map(|d| {
+            std::time::Duration::from_millis(header_wait_limit_ms(d.as_millis() as u64, self.retry_after_silence.get()))
+        });
+        let resp = match header_limit {
             Some(limit) => tokio::select! {
                 r = tokio::time::timeout(limit, req.send()) => {
-                    r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms", limit.as_millis()))??
+                    r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis()))??
                 }
                 _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
             },
@@ -521,7 +604,7 @@ impl Provider {
         };
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_error_body(resp, cancel, self.settings.request_timeout_ms).await;
             // 원본 규칙 (F-15): 서버가 400 으로 도구 호출 턴의 사고 재전송을 요구하면
             // 그 모델을 기억한다 — 이 run 에서 같은 400 을 한 번 더 받지 않는다.
             if status.as_u16() == 400
@@ -807,14 +890,18 @@ impl Provider {
         if *cancel.borrow() {
             anyhow::bail!("cancelled before the request was sent");
         }
-        let first_token_ms = self.settings.raw_u64("runtime.firstTokenTimeoutMs", 0);
+        let first_token_ms = first_token_timeout_ms(&self.settings);
         let first_token_limit = (first_token_ms > 0).then(|| std::time::Duration::from_millis(first_token_ms.max(1_000)));
         let first_token_deadline = first_token_limit.map(|d| tokio::time::Instant::now() + d);
         let mut received_first_token = false;
-        let resp = match first_token_limit {
+        // RC-13: 직전 시도가 응답 헤더 없이 끝났으면 이번 헤더 대기만 짧게 (`header_wait_limit_ms`).
+        let header_limit = first_token_limit.map(|d| {
+            std::time::Duration::from_millis(header_wait_limit_ms(d.as_millis() as u64, self.retry_after_silence.get()))
+        });
+        let resp = match header_limit {
             Some(limit) => tokio::select! {
                 r = tokio::time::timeout(limit, req.send()) => {
-                    r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms", limit.as_millis()))??
+                    r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis()))??
                 }
                 _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
             },
@@ -825,7 +912,7 @@ impl Provider {
         };
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_error_body(resp, cancel, self.settings.request_timeout_ms).await;
             anyhow::bail!("{}", format_provider_http_error(status, &text));
         }
         let mut reader = SseLineReader::new(
@@ -2463,6 +2550,143 @@ mod tests {
             err.to_string().contains("first token timeout"),
             "unexpected error: {err}"
         );
+        srv.abort();
+    }
+
+    /// E-1(QA 3차): 키가 없으면 스키마 기본값(300초)으로 제한한다 — 예전 폴백 0 은 무제한 대기였다.
+    /// 사용자가 명시한 0 은 여전히 무제한이다.
+    #[test]
+    fn e1_first_token_timeout_defaults_to_schema_value_when_key_is_absent() {
+        let mut settings = crate::config::Settings::default();
+        assert_eq!(first_token_timeout_ms(&settings), DEFAULT_FIRST_TOKEN_TIMEOUT_MS);
+        assert_eq!(
+            DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
+            crate::schema::SettingsSchema::default().runtime.first_token_timeout_ms,
+            "engine fallback must match the documented schema default"
+        );
+        settings.raw["runtime"]["firstTokenTimeoutMs"] = json!(0);
+        assert_eq!(first_token_timeout_ms(&settings), 0, "explicit 0 keeps meaning unlimited");
+        settings.raw["runtime"]["firstTokenTimeoutMs"] = json!(1234);
+        assert_eq!(first_token_timeout_ms(&settings), 1234);
+    }
+
+    /// 연결은 받고 아무것도 보내지 않는 서버 — `hold` 동안 연결을 쥐고 있는다.
+    async fn spawn_silent_server(hold: std::time::Duration) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            let until = tokio::time::Instant::now() + hold;
+            while let Ok(Ok((s, _))) = tokio::time::timeout_at(until, listener.accept()).await {
+                held.push(s);
+            }
+            drop(held);
+        });
+        (addr, srv)
+    }
+
+    /// RC-12(실행 QA 4차): 메타데이터 GET 은 생성 상한(기본 120초)이 아니라 최대 20초.
+    #[test]
+    fn rc12_metadata_timeout_is_bounded_and_honors_a_shorter_request_timeout() {
+        assert_eq!(metadata_timeout_ms(120_000), METADATA_TIMEOUT_MS);
+        assert_eq!(metadata_timeout_ms(900_000), METADATA_TIMEOUT_MS);
+        assert_eq!(metadata_timeout_ms(5_000), 5_000);
+        assert_eq!(metadata_timeout_ms(0), 1_000);
+    }
+
+    /// RC-12(실행 QA 4차): 연결만 받고 답하지 않는 서버 — 기본 설정의 `models` 경로가 120초가 아니라
+    /// 20초에 끝나고, 오류는 "error sending request" 가 아니라 시간 초과라고 말한다.
+    #[tokio::test]
+    async fn rc12_list_models_against_a_silent_server_times_out_quickly_and_says_so() {
+        let (addr, srv) = spawn_silent_server(std::time::Duration::from_secs(60)).await;
+        let mut settings = crate::config::Settings::default();
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "mock".into();
+        assert_eq!(settings.request_timeout_ms, 120_000, "default generation timeout");
+        let provider = Provider::connect(&settings);
+        let started = std::time::Instant::now();
+        let err = provider.list_models().await.expect_err("silent server must fail");
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(35), "took {elapsed:?}");
+        assert!(elapsed >= std::time::Duration::from_secs(15), "returned too early: {elapsed:?} ({err})");
+        assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
+        srv.abort();
+    }
+
+    /// RC-13(실행 QA 4차): 헤더가 한 바이트도 오지 않았던 시도의 재시도는 헤더를 30초만 기다린다.
+    /// 첫 시도 · 무제한(0) · 더 짧은 설정은 그대로.
+    #[test]
+    fn rc13_header_wait_shrinks_only_on_a_retry_after_silence() {
+        assert_eq!(header_wait_limit_ms(300_000, false), 300_000);
+        assert_eq!(header_wait_limit_ms(300_000, true), SILENT_RETRY_HEADER_TIMEOUT_MS);
+        assert_eq!(header_wait_limit_ms(10_000, true), 10_000);
+        assert_eq!(header_wait_limit_ms(0, true), 0, "explicit unlimited stays unlimited");
+        // 기본 설정의 최악: 300 + 30 + 30 초 (+ 재시도 지연) — 예전 300 × 3 = 900 초.
+        let worst: u64 = (0..3).map(|i| header_wait_limit_ms(DEFAULT_FIRST_TOKEN_TIMEOUT_MS, i > 0)).sum();
+        assert_eq!(worst, 360_000);
+    }
+
+    /// RC-13(실행 QA 4차): 실제 요청 경로 — 재시도 표식이 켜지면 설정(120초)이 아니라 30초에 끝나고,
+    /// 오류에 "응답 헤더 없음" 표식이 붙어 재시도 루프가 알아본다.
+    #[tokio::test]
+    async fn rc13_retry_after_silence_waits_for_headers_only_30s() {
+        let (addr, srv) = spawn_silent_server(std::time::Duration::from_secs(90)).await;
+        let mut settings = crate::config::Settings::default();
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "mock".into();
+        settings.raw["runtime"]["firstTokenTimeoutMs"] = json!(120_000);
+        let provider = Provider::connect(&settings);
+        provider.set_retry_after_silence(true);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let started = std::time::Instant::now();
+        let err = provider
+            .chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None)
+            .await
+            .err()
+            .expect("silent server must fail");
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(45), "took {elapsed:?}");
+        assert!(err.to_string().contains(NO_RESPONSE_HEADERS), "unexpected error: {err}");
+        assert!(err.to_string().contains("first token timeout after 30000ms"), "unexpected error: {err}");
+        srv.abort();
+    }
+
+    /// E-1(QA 3차): 실패 응답의 헤더만 보내고 본문을 멈춘 서버 — 오류 본문 읽기가
+    /// 시간 제한 없이 영원히 기다렸다. 이제 제한 시간 뒤 상태 코드로 오류를 낸다.
+    #[tokio::test]
+    async fn e1_stalled_error_body_does_not_hang_the_request() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+                // 본문 1000 바이트를 약속하고 7 바이트만 보낸 뒤 멈춘다.
+                let _ = s
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 1000\r\n\r\npartial")
+                    .await;
+                let _ = s.flush().await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                drop(s);
+            }
+        });
+        let mut settings = crate::config::Settings::default();
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "mock".into();
+        settings.request_timeout_ms = 1_000;
+        let provider = Provider::connect(&settings);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            provider.chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None),
+        )
+        .await
+        .expect("a stalled error body must not hang the request");
+        let err = res.err().expect("a 500 must be reported as an error");
+        assert!(err.to_string().contains("500"), "unexpected error: {err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
         srv.abort();
     }
 }

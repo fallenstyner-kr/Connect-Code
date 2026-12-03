@@ -254,6 +254,7 @@ name = "connect-desktop"
 version = "1.0.21"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "connect-engine",
  "regex",
  "serde",

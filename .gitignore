@@ -19,9 +19,6 @@
 *.tsbuildinfo
 
 # Test & QA artifacts
-**/tests/
-**/test/
-**/*Tests/
 /Report/
 /RUST/.ref/
 /RUST/.tools/

@@ -132,29 +132,25 @@ impl BackgroundTaskQueue {
             t.status = RUNNING.into();
         }
         self.store.save();
-        let store_path = self.store.workspace.join(".connect-code").join("workers.json");
+        let workspace = self.store.workspace.clone();
         let id_owned = id.to_string();
         let prompt_owned = prompt.to_string();
         let heartbeats = self.heartbeats.clone();
         std::thread::spawn(move || {
             let cancelled = flag.clone();
             let outputs = runner(id_owned.clone(), prompt_owned, cancelled.clone());
-            // 결과를 저장소에 반영 — 파일 직접 읽기·수정·쓰기(스레드 안전).
-            let mut tasks: Vec<WorkerTask> = std::fs::read_to_string(&store_path)
-                .ok()
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_default();
-            if let Some(t) = tasks.iter_mut().find(|t| t.id == id_owned) {
-                t.output.extend(outputs);
-                t.status = if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                    STOPPED.into()
-                } else {
-                    COMPLETED.into()
-                };
-            }
-            if let Ok(raw) = serde_json::to_string_pretty(&tasks) {
-                let _ = std::fs::write(&store_path, raw);
-            }
+            // 결과를 저장소에 반영 — 읽기·수정·쓰기를 한 잠금 안에서 (E-5).
+            WorkerTaskStore::update(&workspace, |store| {
+                if let Some(t) = store.tasks.iter_mut().find(|t| t.id == id_owned) {
+                    t.output.extend(outputs);
+                    t.status = if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                        STOPPED.into()
+                    } else {
+                        COMPLETED.into()
+                    };
+                }
+                store.save();
+            });
             // 워커가 끝났다 — 생존 감시 대상에서 뺀다.
             heartbeats.lock().unwrap_or_else(|e| e.into_inner()).remove(&id_owned);
         });
@@ -240,6 +236,8 @@ fn default_wt_status() -> String {
 pub struct WorkerTaskStore {
     tasks: Vec<WorkerTask>,
     workspace: std::path::PathBuf,
+    /// `update` 가 이미 `WORKER_STORE_LOCK` 을 쥐고 있다 — `save` 가 다시 잠그면 교착이다.
+    lock_held: bool,
 }
 
 impl WorkerTaskStore {
@@ -252,6 +250,7 @@ impl WorkerTaskStore {
         WorkerTaskStore {
             tasks,
             workspace: workspace.to_path_buf(),
+            lock_held: false,
         }
     }
 
@@ -259,7 +258,19 @@ impl WorkerTaskStore {
         WorkerTaskStore {
             tasks: Vec::new(),
             workspace: workspace.to_path_buf(),
+            lock_held: false,
         }
+    }
+
+    /// 읽기 → 수정 → 저장을 **한 잠금 안에서** 한다 (E-5, QA 3차 2026-12-03).
+    /// 예전엔 `load`(잠금 없음) → 수정 → `save`(쓰기만 잠금) 였다 — 백그라운드 위임 둘이
+    /// 거의 동시에 끝나면 늦게 저장하는 쪽이 낡은 스냅샷으로 먼저 끝난 쪽의 완료 기록을
+    /// 덮어써, 이미 끝난 작업이 영구 "running" 으로 남았다. `f` 안의 `save` 는 다시 잠그지 않는다.
+    pub fn update<R>(workspace: &Path, f: impl FnOnce(&mut WorkerTaskStore) -> R) -> R {
+        let _guard = worker_store_lock();
+        let mut store = WorkerTaskStore::load(workspace);
+        store.lock_held = true;
+        f(&mut store)
     }
 
     /// 새 작업 생성 — `worker_task`. id 없으면 자동 부여.
@@ -340,7 +351,8 @@ impl WorkerTaskStore {
     }
 
     pub fn save(&self) {
-        let _guard = worker_store_lock();
+        // `update` 안이면 잠금을 이미 쥐고 있다.
+        let _guard = (!self.lock_held).then(worker_store_lock);
         let dir = self.workspace.join(".connect-code");
         if std::fs::create_dir_all(&dir).is_ok() {
             if let Ok(raw) = serde_json::to_string_pretty(&self.tasks) {
@@ -353,7 +365,11 @@ impl WorkerTaskStore {
 /// 도구 실행 — `worker_task` · `worker_task_output` · `worker_task_stop`.
 /// `(ok, result, message)`.
 pub fn run_tool(name: &str, input: &Value, workspace: &Path) -> (bool, Value, String) {
-    let mut store = WorkerTaskStore::load(workspace);
+    // E-5: 도구 하나의 읽기·수정·저장을 한 잠금 안에서 (`WorkerTaskStore::update`).
+    WorkerTaskStore::update(workspace, |store| run_tool_on(name, input, store))
+}
+
+fn run_tool_on(name: &str, input: &Value, store: &mut WorkerTaskStore) -> (bool, Value, String) {
     match name {
         "worker_task" => {
             let title = input["title"].as_str().unwrap_or("");
@@ -495,6 +511,42 @@ mod tests {
         let (ok3, r3, _) = run_tool("worker_task_stop", &json!({ "id": id }), &dir);
         assert!(ok3);
         assert_eq!(r3["status"], STOPPED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E-5(QA 3차 2026-12-03): 두 작업이 거의 동시에 끝나도 두 완료 기록이 모두 남아야 한다.
+    /// 수정 단계 안에서 일부러 잠시 쉬어 경쟁 구간을 넓힌다 — 예전 load→수정→save(쓰기만 잠금)
+    /// 방식이면 늦게 저장하는 쪽이 낡은 스냅샷으로 다른 쪽 완료를 "running" 으로 되돌린다.
+    #[test]
+    fn e5_concurrent_completions_are_not_lost() {
+        let dir = std::env::temp_dir().join(format!("connect-worker-e5-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (a, b) = WorkerTaskStore::update(&dir, |s| {
+            let a = s.create("a", "p");
+            let b = s.create("b", "p");
+            s.append_output(&a, "start");
+            s.append_output(&b, "start");
+            (a, b)
+        });
+        let handles: Vec<_> = [a.clone(), b.clone()]
+            .into_iter()
+            .map(|id| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    WorkerTaskStore::update(&dir, |s| {
+                        // 읽은 뒤 · 저장 전 — 다른 스레드가 끼어들 틈.
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        assert!(s.complete(&id, true, "done"));
+                    });
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let s = WorkerTaskStore::load(&dir);
+        assert_eq!(s.get(&a).unwrap().status, COMPLETED, "first completion was lost");
+        assert_eq!(s.get(&b).unwrap().status, COMPLETED, "second completion was lost");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

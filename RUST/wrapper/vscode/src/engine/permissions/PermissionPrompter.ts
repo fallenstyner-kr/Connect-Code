@@ -32,6 +32,11 @@ export interface PermissionAnswer {
   /** "이번 실행 동안 허용" 선택 시 true — 호스트 프록시(RustRuntimeProxy)가 제어 파일 `rememberForRun` 으로 전달한다. */
   rememberForRun?: boolean;
   /**
+   * "항상 허용" 을 엔진이 직접 기억해야 할 때 true (W-2, 코드감사 2026-12-03 3차). Rust 엔진 모드에서만 쓴다 —
+   * 호스트 프록시(RustRuntimeProxy)가 제어 파일 `remember: true` 로 넘기고, 엔진이 자기 trust.json 에 남긴다.
+   */
+  remember?: boolean;
+  /**
    * 사람이 답하지 않아 시간 상한에서 풀린 거부다(4차 QA Q4-14). 사람의 결정이 아니므로 "권한 거부" 횟수에 넣지 않는다 —
    * 연속 무응답은 호스트의 무응답 종료(`onApprovalStalled`)가 따로 끝낸다.
    */

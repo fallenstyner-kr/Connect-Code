@@ -128,6 +128,16 @@ impl ParallelAgentTask {
     }
 }
 
+/// `agents.json` 읽기-수정-저장 전체를 감싸는 프로세스 내 잠금 (RC-8).
+static AGENTS_STORE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn agents_store_lock() -> std::sync::MutexGuard<'static, ()> {
+    AGENTS_STORE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// 병렬 에이전트 태스크 스토어 — 원본 `ParallelAgentTaskStore`(메모리).
 #[derive(Debug, Clone, Default)]
 pub struct ParallelAgentTaskStore {
@@ -170,13 +180,27 @@ impl ParallelAgentTaskStore {
         self.tasks = tasks;
     }
 
+    /// 읽기 → 수정 → 저장을 **한 잠금 안에서** 한다 — `background::WorkerTaskStore::update` (E-5) 와 같은 방식.
+    ///
+    /// RC-8(실행 QA 4차 2026-12-03): 예전 호출부는 `load`(잠금 없음) → `add` → `save`(쓰기만 잠금)
+    /// 였다. 백그라운드 위임 둘이 거의 동시에 끝나면 늦게 저장하는 쪽이 낡은 스냅샷으로 먼저 끝난
+    /// 쪽의 기록을 덮어써 `agents.json` 에서 작업 하나가 사라졌다(15회 중 3회). `f` 가 끝나면 저장한다.
+    pub fn update<R>(workspace: &Path, f: impl FnOnce(&mut ParallelAgentTaskStore) -> R) -> R {
+        let _guard = agents_store_lock();
+        let mut store = ParallelAgentTaskStore::load(workspace);
+        let out = f(&mut store);
+        store.write_unlocked(workspace);
+        out
+    }
+
     /// `.connect-code/agents.json` 에 현재 태스크 목록을 영속화한다.
     pub fn save(&self, workspace: &Path) {
-        static AGENTS_STORE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        let _guard = AGENTS_STORE_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = agents_store_lock();
+        self.write_unlocked(workspace);
+    }
+
+    /// 잠금은 호출자가 쥔다 (`save` · `update`). std `Mutex` 는 재진입이 안 된다.
+    fn write_unlocked(&self, workspace: &Path) {
         let dir = workspace.join(".connect-code");
         if std::fs::create_dir_all(&dir).is_ok() {
             if let Ok(raw) = serde_json::to_string_pretty(&self.tasks) {
@@ -460,6 +484,44 @@ mod tests {
         assert!(truncate_oversized_tool_messages(&mut msgs));
         assert!(msgs[0].content.contains("truncated"));
         assert!(msgs[0].content.is_char_boundary(0)); // 잘린 본문이 여전히 유효한 UTF-8 이어야 한다.
+    }
+
+    /// RC-8(실행 QA 4차): 동시에 끝난 두 위임이 각자 `agents.json` 에 기록해도 둘 다 남는다.
+    /// 수정 단계 안에서 80ms 쉬어 경쟁 구간을 강제한다 — 예전 방식(load → add → save)이면
+    /// 늦게 저장하는 쪽이 낡은 스냅샷으로 덮어써 한쪽이 확정적으로 사라진다.
+    #[test]
+    fn rc8_concurrent_agent_records_are_not_lost() {
+        let dir = std::env::temp_dir().join(format!("connect-agents-rc8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handles: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|id| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    ParallelAgentTaskStore::update(&dir, |store| {
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        store.add(ParallelAgentTask {
+                            id: id.into(),
+                            title: id.into(),
+                            objective: String::new(),
+                            status: "completed".into(),
+                            write_scope: vec![],
+                            changed_paths: vec![],
+                            depends_on: vec![],
+                            blocked_on_deps: vec![],
+                        });
+                    });
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let store = ParallelAgentTaskStore::load(&dir);
+        assert!(store.get("a").is_some(), "first record was lost: {:?}", store.list());
+        assert!(store.get("b").is_some(), "second record was lost: {:?}", store.list());
+        assert_eq!(store.list().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

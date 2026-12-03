@@ -85,17 +85,31 @@ pub fn write_abort(control_file: &Path) -> std::io::Result<()> {
     write_prompt(control_file, " ", "abort-redirect")
 }
 
-/// 조종 inbox 에 `abort-redirect` 신호가 들어왔는지 비파괴로 확인한다(일반 queue/inject 는 건드리지 않는다, `R-02`).
-pub fn has_pending_abort(control_file: &Path) -> bool {
-    let inbox = inbox_for(control_file);
-    let Ok(rd) = std::fs::read_dir(&inbox) else {
-        return false;
+/// 엔진이 읽을 조종 메시지 파일 — inbox 의 `*.json`(이름 순) 다음에 `--queue-control-file` 경로 자체.
+///
+/// RC-3(실행 QA 4차 2026-12-03): `run --help` 는 "그 경로에 JSON 파일을 쓰면 한 번 읽고 지운다" 고
+/// 적지만 엔진은 inbox 만 봤다 — 그 경로에 쓴 응답 · 프롬프트는 영원히 읽히지 않았다. 원본
+/// `RuntimeController` 도 inbox 와 조종 파일을 차례로 폴링했다(`ControlFile.cs` 주석). 호스트 셋
+/// (데스크톱 · VS Code · VS 2022)은 모두 inbox 에 쓰므로 그 동작은 바뀌지 않는다.
+pub fn pending_message_files(control_file: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(inbox_for(control_file)) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
+            .collect(),
+        Err(_) => Vec::new(),
     };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("json") {
-            continue;
-        }
+    files.sort();
+    if !control_file.as_os_str().is_empty() && control_file.is_file() {
+        files.push(control_file.to_path_buf());
+    }
+    files
+}
+
+/// 조종 inbox(와 조종 파일 자체)에 `abort-redirect` 신호가 들어왔는지 비파괴로 확인한다(일반 queue/inject 는 건드리지 않는다, `R-02`).
+pub fn has_pending_abort(control_file: &Path) -> bool {
+    for p in pending_message_files(control_file) {
         if let Ok(raw) = std::fs::read_to_string(&p) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
                 if crate::p16_admission::parse_control_prompts(&v)
@@ -293,6 +307,24 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
         assert_eq!(v["prompts"][0]["text"], "hi");
         clear_stale(&ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC-3(실행 QA 4차): `--queue-control-file` 경로 자체에 쓴 메시지도 읽는다 — inbox 다음 순서.
+    #[test]
+    fn rc3_plain_control_file_is_a_pending_message_and_an_abort_there_is_seen() {
+        let dir = std::env::temp_dir().join(format!("connect-rust-ctrl-plain-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctrl = dir.join("control.json");
+        assert!(pending_message_files(&ctrl).is_empty());
+        assert!(!has_pending_abort(&ctrl));
+        write_prompt(&ctrl, "via inbox", "queue").unwrap();
+        std::fs::write(&ctrl, r#"{"prompts":[{"text":"","mode":"abort-redirect"}]}"#).unwrap();
+        let files = pending_message_files(&ctrl);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files.last().unwrap(), &ctrl, "the plain file comes after the inbox files");
+        assert!(has_pending_abort(&ctrl), "an abort written to the documented path must be seen");
+        assert!(ctrl.exists(), "has_pending_abort must not consume anything");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

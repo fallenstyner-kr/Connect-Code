@@ -1304,6 +1304,12 @@ impl ToolExecutor {
     }
 }
 
+/// `ToolExecutor::execute` 밖에서 실행되는 도구(`agent.rs` 의 `bash` · `delegate_task`)용 —
+/// `execute` 와 같은 이름 · 입력 정규화 뒤 같은 필수 파라미터 검사 (RC-10).
+pub(crate) fn validate_tool_input(name: &str, input: &Value) -> Option<String> {
+    validate_input(&normalize_tool_name(name), &normalize_tool_input(input))
+}
+
 /// 스키마 검증 — 필수 파라미터 존재.
 fn validate_input(name: &str, input: &Value) -> Option<String> {
     let required: &[&str] = match name {
@@ -3206,18 +3212,19 @@ fn delegate_run_with_meta(
         Vec::new()
     };
 
-    let mut store = crate::p18_compact::ParallelAgentTaskStore::load(cwd);
-    store.add(crate::p18_compact::ParallelAgentTask {
-        id: task_id.to_string(),
-        title: objective.lines().next().unwrap_or(agent).to_string(),
-        objective: objective.to_string(),
-        status: if ok { "completed" } else { "failed" }.to_string(),
-        write_scope: write_scope.to_vec(),
-        changed_paths,
-        depends_on: depends_on.to_vec(),
-        blocked_on_deps: Vec::new(),
+    // RC-8(실행 QA 4차): 읽기·추가·저장을 한 잠금 안에서 — 동시에 끝난 다른 위임의 기록을 덮지 않는다.
+    crate::p18_compact::ParallelAgentTaskStore::update(cwd, |store| {
+        store.add(crate::p18_compact::ParallelAgentTask {
+            id: task_id.to_string(),
+            title: objective.lines().next().unwrap_or(agent).to_string(),
+            objective: objective.to_string(),
+            status: if ok { "completed" } else { "failed" }.to_string(),
+            write_scope: write_scope.to_vec(),
+            changed_paths,
+            depends_on: depends_on.to_vec(),
+            blocked_on_deps: Vec::new(),
+        });
     });
-    store.save(cwd);
 
     Some(crate::multiedit::SubagentResult {
         agent: agent.to_string(),
@@ -3317,9 +3324,12 @@ fn spawn_background_delegate(
             "backgroundTasks.defaultConcurrency limit ({max_concurrency}) reached"
         ));
     }
-    let mut store = crate::background::WorkerTaskStore::load(cwd);
-    let wid = store.create(title, objective);
-    let _ = store.append_output(&wid, &format!("started delegate agent '{agent}' ({task_id})"));
+    // E-5(QA 3차): 읽기·수정·저장을 한 잠금 안에서 — 동시에 끝나는 다른 위임의 기록을 덮지 않는다.
+    let wid = crate::background::WorkerTaskStore::update(cwd, |store| {
+        let wid = store.create(title, objective);
+        let _ = store.append_output(&wid, &format!("started delegate agent '{agent}' ({task_id})"));
+        wid
+    });
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     if let Ok(mut map) = background_cancels().lock() {
         map.insert(wid.clone(), cancel_tx);
@@ -3346,14 +3356,9 @@ fn spawn_background_delegate(
                 Some(cancel_rx),
             )
         }));
-        let mut store = crate::background::WorkerTaskStore::load(&cwd_bg);
-        match result {
-            Ok(Some(r)) => {
-                let _ = store.complete(&wid_bg, r.status == "completed", &r.message);
-            }
-            Ok(None) => {
-                let _ = store.complete(&wid_bg, false, "delegate runner unavailable");
-            }
+        let (ok, message) = match result {
+            Ok(Some(r)) => (r.status == "completed", r.message),
+            Ok(None) => (false, "delegate runner unavailable".to_string()),
             Err(panic) => {
                 let msg = panic
                     .downcast_ref::<&str>()
@@ -3361,9 +3366,13 @@ fn spawn_background_delegate(
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "delegate task panicked".to_string());
                 eprintln!("[background-delegate] task {wid_bg} panicked: {msg}");
-                let _ = store.complete(&wid_bg, false, &format!("delegate task panicked: {msg}"));
+                (false, format!("delegate task panicked: {msg}"))
             }
-        }
+        };
+        // E-5(QA 3차): 완료 기록은 최신 파일 위에서, 한 잠금 안에서 (낡은 스냅샷으로 덮지 않는다).
+        crate::background::WorkerTaskStore::update(&cwd_bg, |store| {
+            let _ = store.complete(&wid_bg, ok, &message);
+        });
     });
     if let Ok(mut jobs) = BACKGROUND_JOBS.lock() {
         jobs.push((wid.clone(), handle, cwd.to_path_buf()));
@@ -3395,8 +3404,9 @@ pub fn finish_background_jobs(limit: Duration, stop: &dyn Fn() -> bool) -> usize
             let _ = handle.join();
         } else {
             unfinished += 1;
-            let mut store = crate::background::WorkerTaskStore::load(&workspace);
-            let _ = store.complete(&id, false, "실행이 끝나 작업을 마치지 못하고 중단했습니다.");
+            crate::background::WorkerTaskStore::update(&workspace, |store| {
+                let _ = store.complete(&id, false, "실행이 끝나 작업을 마치지 못하고 중단했습니다.");
+            });
         }
     }
     unfinished
@@ -3679,7 +3689,8 @@ fn decode_oem_bytes(_data: &[u8]) -> Option<String> {
 
 /// 줄 하나를 바이트로 읽어 디코딩한다 — `BufRead::lines()` 는 UTF-8 이 아닌 줄에서 `Err` 를
 /// 내고, 그 지점에서 읽기를 멈추면 **나머지 출력이 조용히 사라진다**(QA 2026-11-21 BUG-020).
-fn read_console_lines(reader: impl std::io::Read, mut emit: impl FnMut(String) -> bool) {
+/// MCP stdio 읽기 스레드(`mcp.rs`)도 같은 이유로 이 함수를 쓴다 (E-2, QA 3차 2026-12-03).
+pub(crate) fn read_console_lines(reader: impl std::io::Read, mut emit: impl FnMut(String) -> bool) {
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(reader);
     let mut buf: Vec<u8> = Vec::new();
@@ -3697,6 +3708,32 @@ fn read_console_lines(reader: impl std::io::Read, mut emit: impl FnMut(String) -
             }
             Err(_) => break,
         }
+    }
+}
+
+/// 자식이 끝난 뒤 읽기 스레드의 마지막 줄을 기다리는 최대 시간 (E-6).
+/// 자식이 띄운 손자 프로세스가 파이프를 계속 쥐고 있어도 이 시간 뒤엔 끝낸다.
+const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// 채널이 닫힐 때까지(모든 읽기 스레드가 EOF) 받되 `grace` 를 넘기지 않는다.
+/// 시간이 다 돼도 그때 이미 채널에 있는 줄은 마저 비운다 (E-6, QA 3차 2026-12-03).
+fn drain_until_closed(
+    rx: &std::sync::mpsc::Receiver<(String, String)>,
+    grace: Duration,
+    mut push: impl FnMut(String, String),
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let until = Instant::now() + grace;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok((stream, line)) => push(stream, line),
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => break,
+        }
+    }
+    while let Ok((stream, line)) = rx.try_recv() {
+        push(stream, line);
     }
 }
 
@@ -3824,14 +3861,17 @@ pub fn run_bash_streamed_cancellable(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(Some(s)) = child.try_wait() {
                     status = Some(s);
-                    while let Ok((stream, line)) = rx.try_recv() {
+                    // E-6(QA 3차 2026-12-03): 예전엔 이 순간 채널에 있던 것만 비우고 끝냈다 — 읽기
+                    // 스레드가 아직 보내는 중인 마지막 줄이 사라질 수 있었다. 읽기 스레드가 EOF 로
+                    // 채널을 닫을 때까지(최대 `EXIT_DRAIN_GRACE`) 받는다.
+                    drain_until_closed(&rx, EXIT_DRAIN_GRACE, |stream, line| {
                         on_line(&stream, &line);
                         if stream == "stdout" {
                             stdout_col.push(line);
                         } else {
                             stderr_col.push(line);
                         }
-                    }
+                    });
                     break;
                 }
             }
@@ -4410,7 +4450,7 @@ fn apply_patch_preserving_mixed(raw_text: &str, patch: &str) -> Result<String, S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::PermissionMode;
 
@@ -4505,6 +4545,36 @@ mod tests {
         assert_eq!(got[0], "first");
         assert_eq!(got[2], "last");
         assert!(!got[1].is_empty());
+    }
+
+    /// E-6(QA 3차 2026-12-03): 자식이 끝난 순간 아직 읽기 스레드가 보내는 중인 마지막 줄도 받는다.
+    /// 예전엔 그 순간 채널에 있던 것만 `try_recv` 로 비워 늦게 온 줄을 버렸다.
+    #[test]
+    fn e6_drain_waits_for_a_late_final_line() {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+        tx.send(("stdout".into(), "early".into())).unwrap();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            tx.send(("stdout".into(), "RESULT: 3 failed".into())).unwrap();
+            // tx 가 여기서 사라진다 = 읽기 스레드 EOF.
+        });
+        let mut got = Vec::new();
+        drain_until_closed(&rx, Duration::from_millis(2_000), |_, l| got.push(l));
+        late.join().unwrap();
+        assert_eq!(got, vec!["early".to_string(), "RESULT: 3 failed".to_string()]);
+    }
+
+    /// E-6: 파이프를 계속 쥐는 손자 프로세스가 있어도 대기는 `grace` 안에서 끝난다.
+    #[test]
+    fn e6_drain_is_bounded_when_the_channel_never_closes() {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+        tx.send(("stderr".into(), "x".into())).unwrap();
+        let started = Instant::now();
+        let mut got = Vec::new();
+        drain_until_closed(&rx, Duration::from_millis(150), |_, l| got.push(l));
+        assert_eq!(got, vec!["x".to_string()]);
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        drop(tx);
     }
 
     /// BUG-020: Windows OEM 코드페이지 대체 — 한국어 Windows(CP949)에서 "디렉" 이 깨지지 않는다.
@@ -5331,7 +5401,7 @@ mod tests {
     }
 
     // 두 delegate 테스트는 전역 fake runner 를 공유하므로 직렬 실행(병렬 테스트 간격 방지).
-    static DELEGATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static DELEGATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn delegate_task_with_fake_runner() {

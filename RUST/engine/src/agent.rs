@@ -707,6 +707,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             &control_file,
                             &confirm_q,
                             args.terminal,
+                            has_host_control(args),
+                            args.answer.as_deref(),
                             settings.interactive_control_timeout_ms,
                             &mut queue,
                             &cancel_tx,
@@ -753,7 +755,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     );
                 } else {
                     if workflow == "goal" {
-                        goal_target_iters = settings.raw_u64("goal.maxIterations", 5).clamp(1, 50) as u32;
+                        goal_target_iters = goal_max_iterations(&settings);
                         let mut goal_store = crate::goal::GoalStore::load(&cwd);
                         let gid = goal_store.create(obj);
                         goal_store.update(&gid, "running", 1, "started");
@@ -1517,8 +1519,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             note_progress(&session_file, &history, saved_cursor);
             // `--timeout` 은 한 번의 모델 요청 전체(재시도 · 대기 포함)의 한도다.
             let request_deadline = request_budget(args.timeout.as_deref()).map(|budget| tokio::time::Instant::now() + budget);
+            // RC-13(실행 QA 4차 2026-12-03): 직전 시도가 응답 헤더를 한 바이트도 받지 못했으면 다음
+            // 시도의 헤더 대기를 줄인다 (`provider::header_wait_limit_ms`). 매 턴 첫 시도는 전체 대기.
+            let mut retry_after_silence = false;
             let (turn, turn_ttft, turn_elapsed) = loop {
                 attempt += 1;
+                provider.set_retry_after_silence(retry_after_silence);
                 let call = stream_turn(
                     &provider,
                     &history,
@@ -1536,8 +1542,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     None => call.await,
                 };
                 match outcome {
-                    Ok(t) => break t,
+                    Ok(t) => {
+                        provider.set_retry_after_silence(false);
+                        break t;
+                    }
                     Err(e) => {
+                        provider.set_retry_after_silence(false);
                         if *cancel_rx.borrow() {
                             stop_reason = "aborted".to_string();
                             final_text = turn_text.clone();
@@ -1550,6 +1560,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             break 'outer;
                         }
                         let msg = e.to_string();
+                        retry_after_silence = msg.contains(crate::provider::NO_RESPONSE_HEADERS);
                         if msg.contains("invalid tool call arguments JSON") && invalid_args_recoveries < 2 {
                             invalid_args_recoveries += 1;
                             auto_continues += 1;
@@ -2258,6 +2269,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         &control_file,
                         &input,
                         args.terminal,
+                        has_host_control(args),
+                        args.answer.as_deref(),
                         settings.interactive_control_timeout_ms,
                         &mut queue,
                         &cancel_tx,
@@ -2409,11 +2422,22 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 let cur_count = tool_call_counts.entry(tc.name.clone()).or_insert(0);
                 *cur_count += 1;
                 // 실행 — 상한 초과 시 오류 반환, 아니면 MCP/executor 실행.
+                // RC-10(실행 QA 4차 2026-12-03): `bash` · `delegate_task` 는 `executor.execute` 를 거치지
+                // 않고 아래에서 따로 실행돼 그 안의 필수 파라미터 검사(`read_file {}` 이 받는 것)를
+                // 건너뛰었다 — `bash {}` 가 빈 명령으로 ok, `delegate_task {}` 가 "[]" 제목의 하위
+                // 에이전트를 실제로 돌렸다. 같은 검사를 먼저 한다.
+                let missing_required = if matches!(tools::normalize_tool_name(&tc.name).as_str(), "bash" | "delegate_task") {
+                    tools::validate_tool_input(&tc.name, &input)
+                } else {
+                    None
+                };
                 let outcome = if *cur_count > tool_cap {
                     tools::ToolOutcome::err(
                         format!("tool call limit exceeded for '{}' ({}/{tool_cap})", tc.name, *cur_count),
                         json!({ "limitExceeded": true, "limit": tool_cap }),
                     )
+                } else if let Some(err) = missing_required {
+                    tools::ToolOutcome::err(err, json!({}))
                 } else if tc.name.starts_with("mcp_") {
                     // 서버 이름에 하이픈(`claude-live`)·언더바(`my_srv`)·대문자가 포함되거나 같은
                     // 서버 안에 이름이 뭉개지는 도구(번호 붙음, BUG-105)가 있을 수 있어 첫 `_` 분할
@@ -2551,7 +2575,52 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     // 에이전트의 LLM 호출·재시도가 그대로 계속됐다. 이 턴의 실제
                     // `cancel_rx`를 직접 넘긴다(배경 위임 분기는 이 값을 쓰지 않는다 —
                     // 설계대로 메인 턴의 중지에 영향받지 않는다).
-                    tools::dispatch_delegate_task(&input, &cwd, Some(&settings), Some(cancel_rx.clone()))
+                    //
+                    // RC-2(실행 QA 4차 2026-12-03): 그런데 그 `cancel_rx` 를 켜 줄 쪽이 없었다 — 이
+                    // 호출은 동기라 위임이 끝날 때까지 이 턴은 조종 파일을 보지 않는다(스트리밍 ·
+                    // bash 는 각자 `has_pending_abort` 를 폴링한다). 위임이 도는 동안 옆 스레드가 같은
+                    // 폴링을 하고 Stop 이 오면 `cancel_tx` 를 켠다 — 하위 에이전트의 모델 호출 · bash 가
+                    // 그 신호로 즉시 끝난다.
+                    let delegate_done = std::sync::atomic::AtomicBool::new(false);
+                    let delegated = std::thread::scope(|s| {
+                        s.spawn(|| {
+                            while !delegate_done.load(std::sync::atomic::Ordering::SeqCst) {
+                                if *cancel_rx.borrow() {
+                                    break;
+                                }
+                                if control::has_pending_abort(&control_file) {
+                                    let _ = cancel_tx.send(true);
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        });
+                        let out = tools::dispatch_delegate_task(&input, &cwd, Some(&settings), Some(cancel_rx.clone()));
+                        delegate_done.store(true, std::sync::atomic::Ordering::SeqCst);
+                        out
+                    });
+                    if *cancel_rx.borrow() {
+                        // bash 중지와 같은 마감 — 하위 에이전트가 중단됐다.
+                        let message = "사용자가 실행을 중지했습니다.";
+                        history.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json!({ "ok": false, "aborted": true, "error": message }).to_string(),
+                        }));
+                        renderer.event(&json!({
+                            "type": "tool-error",
+                            "toolCallId": tc.id,
+                            "name": tc.name,
+                            "input": input,
+                            "message": message,
+                            "result": delegated.result,
+                        }));
+                        stop_reason = "aborted".to_string();
+                        final_text = turn_text.clone();
+                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        break 'outer;
+                    }
+                    delegated
                 } else if tc.name == "tool_search" {
                     // 사용자 지시(2026-12-03): 창이 작아 도구를 줄였을 때 매번 안내 문구를
                     // 띄우는 대신, 모델이 필요하다고 판단하면 직접 찾아 쓰게 한다. 찾은 도구
@@ -2986,9 +3055,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let mut goal_continuing_iter = false;
         let mut goal_final_status: Option<&'static str> = None;
         if let Some(ref gid) = goal_session_id.clone() {
-            let max_auto = settings.raw_u64("goal.maxAutoContinues", 5).clamp(0, 50) as u32;
+            let max_auto = goal_max_auto_continues(&settings);
             let token_budget = settings.raw_u64("goal.tokenBudget", 0);
-            let max_consec_fail = settings.raw_u64("goal.maxConsecutiveFailures", 3).clamp(1, 50) as u32;
+            let max_consec_fail = goal_max_consecutive_failures(&settings);
             let tokens_spent = usage_input
                 .saturating_add(usage_output)
                 .saturating_sub(goal_token_start);
@@ -3034,9 +3103,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 let note = if is_complete_marker { "completed" } else { st };
                 goal_store.update(gid, st, goal_iter, note);
                 goal_final_status = Some(st);
+                // RC-7(실행 QA 4차 2026-12-03): 목표에 닿지 못하고 끝났는데(정체 · 반복 한도) 턴이
+                // 정상 종료라 stopReason 이 "completed" 로 남아 summary 가 success:true · exit 0 이었다
+                // (진행 이벤트는 이미 "/goal 실행 실패"). 실행 결과도 같은 판정을 따른다.
+                if st != "done" {
+                    stop_reason = st.to_string();
+                }
             } else if token_budget > 0 && tokens_spent >= token_budget {
                 goal_store.update(gid, "budget-exceeded", goal_iter, "token budget reached");
                 goal_final_status = Some("budget-exceeded");
+                stop_reason = "budget-exceeded".to_string();
             } else if !*cancel_rx.borrow() {
                 goal_iter += 1;
                 goal_auto_continues += 1;
@@ -3851,8 +3927,7 @@ fn gate_context<'a>(
         workspace: cwd,
         control_file,
         terminal: args.terminal,
-        host_control: args.interactive_control
-            && matches!(args.output_format.as_str(), "json" | "webview"),
+        host_control: has_host_control(args),
         timeout_ms: settings.interactive_control_timeout_ms,
         restricted,
     }
@@ -3882,17 +3957,9 @@ fn next_prompt(queue: &mut crate::p16_admission::PromptQueue) -> Option<(String,
 }
 
 /// inbox 의 모든 메시지를 rename → read → delete 로 꺼낸다 — 원본 엔진의 폴링 규칙.
+/// RC-3: inbox 다음에 `--queue-control-file` 경로 자체도 같은 규칙으로 한 번 읽고 지운다.
 pub(crate) fn read_inbox(control_file: &Path) -> Vec<Value> {
-    let inbox = control::inbox_for(control_file);
-    let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(&inbox) {
-        Ok(rd) => rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
-            .collect(),
-        Err(_) => return vec![],
-    };
-    files.sort();
+    let files = control::pending_message_files(control_file);
     let mut out = Vec::new();
     for f in files {
         // 읽기 전에 rename — 원본과 같은 경합 회피.
@@ -4200,17 +4267,27 @@ async fn check_permission(
 
 /// 질문 — 웹뷰에 내고 조종 파일에서 답을 기다린다.
 /// `None` 은 중단 — 조종 파일에서 `abort-redirect` 가 왔다.
+#[allow(clippy::too_many_arguments)]
 async fn ask_user(
     renderer: &mut WebviewRenderer,
     control_file: &Path,
     input: &Value,
     terminal: bool,
+    // RC-1(실행 QA 4차 2026-12-03): 답을 받을 통로(조종 채널 — `--interactive-control` +
+    // json|webview)가 있는가. 없으면 카드를 기다릴 이유가 없다.
+    host_control: bool,
+    // RC-5: `--answer <value>` — 실행 전에 사용자가 명시한 답. 원본 `CliQuestionHandler` 처럼
+    // 다른 모든 갈래보다 먼저 쓴다(명시 지정이 채널보다 우선하는 저장소 규칙).
+    cli_answer: Option<&str>,
     card_wait_ms: u64,
     // DL-03(코드감사 2026-12-01): 질문 대기 중 도착한 `queue`/`inject` 프롬프트와
     // `abort-redirect`의 새 지시문을 버리지 않고 여기 적재한다.
     queue: &mut crate::p16_admission::PromptQueue,
     cancel_tx: &tokio::sync::watch::Sender<bool>,
 ) -> anyhow::Result<Option<String>> {
+    if let Some(answer) = cli_answer {
+        return Ok(Some(answer.to_string()));
+    }
     // 터미널 모드 — stdin 에서 답변(원본 `CliQuestionHandler`).
     if terminal {
         let question = input["question"].as_str().unwrap_or("");
@@ -4218,12 +4295,9 @@ async fn ask_user(
             .as_array()
             .map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect())
             .unwrap_or_default();
-        let default = input["default_answer"]
-        .as_str()
-        .or_else(|| input["defaultAnswer"].as_str())
-        .unwrap_or("");
+        let default = question_default_answer(input);
         let mut read = crate::tty::stdin_lines();
-        return Ok(Some(crate::tty::prompt_question(&mut read, question, &choices, default)));
+        return Ok(Some(crate::tty::prompt_question(&mut read, question, &choices, &default)));
     }
     let question_id = uuid::Uuid::new_v4().simple().to_string();
     renderer.event(&json!({
@@ -4233,6 +4307,18 @@ async fn ask_user(
         "choices": input.get("choices").cloned().unwrap_or(json!([])),
         "defaultAnswer": input.get("defaultAnswer").cloned().unwrap_or(Value::Null),
     }));
+    // RC-1: 비대화형(조종 채널 없음 · 터미널 아님) — 아무도 답할 수 없으므로 상한(기본 300초)을
+    // 기다리지 않고 바로 기본 답으로 진행한다. 승인 카드가 비대화형에서 즉시 결정되는 것과 같다.
+    // 결과는 예전의 "상한 경과" 갈래와 같다(기본 답, 없으면 빈 답 — answered:false).
+    if !host_control {
+        let default = question_default_answer(input);
+        renderer.event(&json!({
+            "type": "user-answer",
+            "questionId": question_id,
+            "answered": !default.is_empty(),
+        }));
+        return Ok(Some(default));
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_millis(card_wait_ms);
     let mut pending = crate::p16_admission::PendingInteractions::new();
     pending.register(&question_id, crate::p16_admission::InteractionKind::Question);
@@ -4287,7 +4373,7 @@ async fn ask_user(
             }
         }
         if tokio::time::Instant::now() > deadline {
-            let default = input["defaultAnswer"].as_str().unwrap_or("").to_string();
+            let default = question_default_answer(input);
             renderer.event(&json!({
                 "type": "user-answer",
                 "questionId": question_id,
@@ -4297,6 +4383,20 @@ async fn ask_user(
         }
         tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
     }
+}
+
+/// 질문 도구 입력의 기본 답 — `defaultAnswer` 또는 `default_answer`, 없으면 빈 문자열.
+fn question_default_answer(input: &Value) -> String {
+    input["defaultAnswer"]
+        .as_str()
+        .or_else(|| input["default_answer"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 이 실행에 질문 · 승인 카드를 받을 조종 채널이 있는가 — `gate_context` 의 `host_control` 과 같은 판정.
+fn has_host_control(args: &crate::args::CliArgs) -> bool {
+    args.interactive_control && matches!(args.output_format.as_str(), "json" | "webview")
 }
 
 /// 중단/잘림 이어쓰기 시 이전 응답 꼬리와 새 응답 머리 간 중복 구간(16~400자)을 제거해 병합 (`BUG-048`).
@@ -4413,9 +4513,30 @@ pub async fn run_subagent(
                 .get(&tc.name)
                 .map(|s| s.permission.as_str())
                 .unwrap_or("write");
+            if *cancel_rx.borrow() {
+                break;
+            }
             match policy.evaluate(&tc.name, spec_perm, &tc.input, cwd) {
                 crate::permissions::PolicyDecision::Allow => {
-                    let outcome = executor.execute(&tc.name, &tc.input, cwd, settings.permission_mode);
+                    // RC-2(실행 QA 4차 2026-12-03): `executor.execute` 의 bash 는 취소를 모른다 — 하위
+                    // 에이전트가 `Start-Sleep 40` 을 돌리면 Stop 뒤에도 40초를 다 채웠다. 메인 턴의
+                    // bash 와 같은 취소 가능 실행기로 돌린다(입력 검사가 통과한 정상 호출만).
+                    let cancellable_bash = tools::normalize_tool_name(&tc.name) == "bash"
+                        && settings.permission_mode != crate::config::PermissionMode::ReadOnly
+                        && tools::validate_tool_input(&tc.name, &tc.input).is_none();
+                    let outcome = if cancellable_bash {
+                        let normalized = tools::normalize_tool_input(&tc.input);
+                        let command = normalized["command"].as_str().unwrap_or("").to_string();
+                        let timeout = Duration::from_secs(tools::clamp_timeout(normalized["timeout"].as_u64()));
+                        let (cwd_c, rx_c) = (cwd.to_path_buf(), cancel_rx.clone());
+                        tokio::task::spawn_blocking(move || {
+                            tools::run_bash_with_cancel(&command, &cwd_c, timeout, None, Some(&rx_c)).0
+                        })
+                        .await
+                        .unwrap_or_else(|e| tools::ToolOutcome::err(format!("bash worker panicked: {e}"), json!({})))
+                    } else {
+                        executor.execute(&tc.name, &tc.input, cwd, settings.permission_mode)
+                    };
                     let content = if outcome.ok {
                         outcome.result.to_string()
                     } else {
@@ -4927,6 +5048,26 @@ async fn run_workflow(
     run_workflow_with_settings(name, objective, cwd, None, verifier, provider, undo, &default_settings).await
 }
 
+/// `goal.*` 반복 설정의 상한 — 원본 `Settings.ts`(`clampNumber(..., 1, 999, ...)`)·VS Code 설정
+/// 레지스트리·데스크톱 설정 화면이 모두 999 다. E-4(QA 3차 2026-12-03): `/goal` 실행 경로만
+/// 50 으로 조용히 줄여, 화면에서 고른 값이 경고 없이 무시됐다. 상한을 이 하나로 모은다.
+pub(crate) const GOAL_SETTING_MAX: u64 = 999;
+
+/// `goal.maxIterations` (기본 5, 1..=999).
+pub(crate) fn goal_max_iterations(settings: &Settings) -> u32 {
+    settings.raw_u64("goal.maxIterations", 5).clamp(1, GOAL_SETTING_MAX) as u32
+}
+
+/// `goal.maxAutoContinues` (기본 5, 0..=999).
+pub(crate) fn goal_max_auto_continues(settings: &Settings) -> u32 {
+    settings.raw_u64("goal.maxAutoContinues", 5).clamp(0, GOAL_SETTING_MAX) as u32
+}
+
+/// `goal.maxConsecutiveFailures` (기본 3, 1..=999).
+pub(crate) fn goal_max_consecutive_failures(settings: &Settings) -> u32 {
+    settings.raw_u64("goal.maxConsecutiveFailures", 3).clamp(1, GOAL_SETTING_MAX) as u32
+}
+
 /// 워크플로 실행 — `goal.*` · `plan.*` · `multiEdit.*` 설정 반영.
 async fn run_workflow_with_settings(
     name: &str,
@@ -4944,7 +5085,7 @@ async fn run_workflow_with_settings(
     let objective = if raw_args.is_empty() { name } else { raw_args };
     let max_phases = settings.raw_u64("plan.maxPhases", 8).clamp(1, 99) as usize;
     let llm_decomp = settings.raw_bool("plan.llmDecomposition", true);
-    let goal_max_iter = settings.raw_u64("goal.maxIterations", 5).clamp(1, 999) as u32;
+    let goal_max_iter = goal_max_iterations(settings);
     let multi_agents = settings.raw_u64("multiEdit.maxAgents", 2).clamp(1, 16) as usize;
     match name {
         "plan-execute" => {
@@ -4975,19 +5116,25 @@ async fn run_workflow_with_settings(
                 match undo.rewind_with_override_detail(None, force, skip) {
                     Ok((restored, backup_dir)) => {
                         let _ = undo.save(cwd);
-                        json!({
+                        let nothing_restored = restored.is_empty();
+                        let mut o = json!({
                             "ok": !restored.is_empty() || skip,
                             "restored": restored,
                             "rewind": true,
                             "skipped": skip,
                             "forced": force,
                             "backupDir": backup_dir,
-                            "message": if skip {
-                                "충돌 체크포인트를 건너뛰었습니다. 이전 체크포인트를 되돌리려면 `/undo` 를 다시 실행하세요."
-                            } else {
-                                "강제 되돌리기를 완료했습니다(사용자 수정본은 백업됨)."
-                            },
-                        })
+                        });
+                        // RC-9(실행 QA 4차 2026-12-03): 되돌릴 것이 없는 `--force` 도 "강제 되돌리기를
+                        // 완료했습니다" 를 붙이고 ok:false(exit 1)였다 — 하지 않은 일을 했다고 말하면서
+                        // 오류로 끝났다. 그 경우는 문구를 비워 아래 `describe_restore` 가 `/undo` 와 같은
+                        // "되돌릴 파일 변경이 없습니다"(실패 아님) 로 채운다.
+                        if skip {
+                            o["message"] = json!("충돌 체크포인트를 건너뛰었습니다. 이전 체크포인트를 되돌리려면 `/undo` 를 다시 실행하세요.");
+                        } else if !nothing_restored {
+                            o["message"] = json!("강제 되돌리기를 완료했습니다(사용자 수정본은 백업됨).");
+                        }
+                        o
                     }
                     Err(blocked) => blocked,
                 }
@@ -5069,7 +5216,7 @@ async fn run_workflow_with_settings(
                 |phase| (true, format!("{phase} 완료")),
                 Some(verifier),
             );
-            let mut rt = crate::goal::GoalRuntime::new(cwd, goal_max_iter.min(50));
+            let mut rt = crate::goal::GoalRuntime::new(cwd, goal_max_iter);
             let goal = rt.run("autopilot", |_g, i| (format!("iter {i}"), i >= 1));
             json!({ "ok": true, "plan": plan, "goal": goal })
         }
@@ -5907,6 +6054,14 @@ pub(crate) mod tests {
                             "data: [DONE]\n\n"
                         ).to_string()
                     });
+                    // `DELAY_MS:<n>\n<본문>` — 그만큼 기다렸다가 답한다(느린 모델 흉내, RC-2 시험).
+                    let sse = match sse.strip_prefix("DELAY_MS:").and_then(|rest| rest.split_once('\n')) {
+                        Some((ms, body)) => {
+                            tokio::time::sleep(Duration::from_millis(ms.trim().parse().unwrap_or(0))).await;
+                            body.to_string()
+                        }
+                        None => sse,
+                    };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
                         sse.len()
@@ -6342,6 +6497,37 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// E-4(QA 3차 2026-12-03): `/goal` 실행 경로가 화면 · 원본 상한(999)을 무시하고 50 으로 줄였다.
+    /// 세 설정 모두 같은 상한 999 를 쓰고, 기본값 · 하한은 그대로다.
+    #[test]
+    fn e4_goal_settings_share_the_999_upper_bound() {
+        let mut s = Settings::default();
+        assert_eq!(goal_max_iterations(&s), 5);
+        assert_eq!(goal_max_auto_continues(&s), 5);
+        assert_eq!(goal_max_consecutive_failures(&s), 3);
+
+        s.raw["goal"]["maxIterations"] = json!(999);
+        s.raw["goal"]["maxAutoContinues"] = json!(999);
+        s.raw["goal"]["maxConsecutiveFailures"] = json!(100);
+        assert_eq!(goal_max_iterations(&s), 999, "999 from the settings screen must not shrink to 50");
+        assert_eq!(goal_max_auto_continues(&s), 999);
+        assert_eq!(goal_max_consecutive_failures(&s), 100);
+
+        s.raw["goal"]["maxIterations"] = json!(5000);
+        s.raw["goal"]["maxAutoContinues"] = json!(5000);
+        s.raw["goal"]["maxConsecutiveFailures"] = json!(5000);
+        assert_eq!(goal_max_iterations(&s), GOAL_SETTING_MAX as u32);
+        assert_eq!(goal_max_auto_continues(&s), GOAL_SETTING_MAX as u32);
+        assert_eq!(goal_max_consecutive_failures(&s), GOAL_SETTING_MAX as u32);
+
+        s.raw["goal"]["maxIterations"] = json!(0);
+        s.raw["goal"]["maxAutoContinues"] = json!(0);
+        s.raw["goal"]["maxConsecutiveFailures"] = json!(0);
+        assert_eq!(goal_max_iterations(&s), 1);
+        assert_eq!(goal_max_auto_continues(&s), 0);
+        assert_eq!(goal_max_consecutive_failures(&s), 1);
+    }
+
     #[tokio::test]
     async fn qa14_goal_max_iterations_finalizes_goal_store_without_running_stuck() {
         let _guard = AGENT_RUN_MUTEX.lock().await;
@@ -6440,5 +6626,247 @@ pub(crate) mod tests {
         let disk = std::fs::read_to_string(&sess_path).unwrap();
         assert!(disk.contains("Turn3MustPersist"), "saved_cursor resync must persist Turn 3 after truncation: {disk}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------- 실행 QA 4차 (RC-*)
+
+    fn tool_message_content(req: &Value, tool_call_id: &str) -> String {
+        req["messages"]
+            .as_array()
+            .and_then(|msgs| msgs.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == tool_call_id))
+            .map(|m| m["content"].as_str().map(String::from).unwrap_or_else(|| m["content"].to_string()))
+            .unwrap_or_default()
+    }
+
+    /// RC-1 · RC-5(실행 QA 4차): 답할 통로가 없는 실행의 질문은 상한(기본 300초)을 기다리지 않고
+    /// 즉시 기본 답으로, `--answer` 가 있으면 그 값으로 진행한다. 조종 채널이 있는 실행은 여전히 기다린다.
+    #[tokio::test]
+    async fn rc1_rc5_unanswerable_question_resolves_at_once_and_answer_flag_wins() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let ask = json!({ "question": "Color?", "choices": ["red", "green"], "defaultAnswer": "red" });
+        // (--answer, 조종 채널, 기대 답, 최소 · 최대 소요)
+        let cases: [(Option<&str>, bool, &str, u64, u64); 3] = [
+            (None, false, "red", 0, 20),
+            (Some("green"), false, "green", 0, 20),
+            (None, true, "red", 1, 20),
+        ];
+        for (answer, host_control, expected, min_s, max_s) in cases {
+            RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!("connect-rc1-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (base_url, reqs) = spawn_scripted_sse_server(vec![
+                sse_tool_turn("q1", "ask_user_question", ask.clone()),
+                sse_text_turn("ok", "stop"),
+            ])
+            .await;
+            let mut args = make_test_args(&dir, "pick a color", &base_url, json!({}));
+            args.answer = answer.map(String::from);
+            args.interactive_control = host_control;
+            // 조종 채널이 있는 실행은 상한까지 기다린다 — 시험에서는 1.5초. 비대화형 경우는 기본
+            // 상한(300초)을 그대로 둔다: 예전 동작이면 20초 안에 끝나지 못해 시험이 실패한다.
+            if host_control {
+                args.interactive_control_timeout = Some("1500".into());
+            }
+            let started = std::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(60), run_command(&args))
+                .await
+                .expect("run must not hang on the question")
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert!(elapsed >= Duration::from_secs(min_s), "{answer:?}/{host_control}: answered too early ({elapsed:?})");
+            assert!(elapsed < Duration::from_secs(max_s), "{answer:?}/{host_control}: took {elapsed:?}");
+            let captured = reqs.lock().await;
+            assert_eq!(captured.len(), 2, "{answer:?}/{host_control}");
+            assert_eq!(tool_message_content(&captured[1], "q1"), expected, "{answer:?}/{host_control}");
+            drop(captured);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// RC-3 · RC-4(실행 QA 4차): `--queue-control-file` 경로 **자체**에 쓴 메시지가 읽히고(한 번 읽고
+    /// 지운다), 문자열형 `"prompts": ["text"]` 가 실제로 다음 턴으로 실행된다.
+    #[tokio::test]
+    async fn rc3_rc4_plain_control_file_and_string_prompt_entries_are_run() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-rc3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_text_turn("ACK1", "stop"),
+            sse_text_turn("ACK2", "stop"),
+        ])
+        .await;
+        let sess_path = dir.join("rc3-session.json");
+        let ctl_path = dir.join("ctl.json");
+        let mut args = make_test_args(&dir, "Turn1Prompt", &base_url, json!({}));
+        args.daemon = true;
+        args.session = Some(sess_path.clone());
+        args.control_file = Some(ctl_path.clone());
+
+        let (sess_d, ctl_d, reqs_d) = (sess_path.clone(), ctl_path.clone(), reqs.clone());
+        let driver = tokio::spawn(async move {
+            let mut wrote_follow = false;
+            for _ in 0..400 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let n = reqs_d.lock().await.len();
+                if !wrote_follow && n >= 1 && sess_d.exists() {
+                    // 문서대로 — inbox 가 아니라 그 경로 자체에, 문자열 항목으로.
+                    std::fs::write(&ctl_d, r#"{"prompts":["follow one"]}"#).unwrap();
+                    wrote_follow = true;
+                } else if wrote_follow && n >= 2 && !ctl_d.exists() {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    std::fs::write(&ctl_d, r#"{"shutdown":true}"#).unwrap();
+                    return;
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(30), run_command(&args))
+            .await
+            .expect("daemon must read the plain control file (follow-up and shutdown)")
+            .unwrap();
+        let _ = driver.await;
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 2, "the string-form prompt must run a second turn");
+        let last_user = captured[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("")
+            .to_string();
+        assert!(last_user.contains("follow one"), "second turn must carry the queued text: {last_user}");
+        assert!(!ctl_path.exists(), "the plain control file is read once and then removed");
+        drop(captured);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC-7(실행 QA 4차): `/goal` 이 정체(같은 답 반복)로 끝나면 실행도 실패다 — 예전엔 진행
+    /// 이벤트만 "실패" 고 summary 는 success:true · exit 0 이었다.
+    #[tokio::test]
+    async fn rc7_stagnated_goal_reports_failure() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-rc7-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let same = sse_text_turn("Still tidying the files.", "stop");
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![same.clone(), same]).await;
+        let args = make_test_args(&dir, "/goal tidy the workspace", &base_url, json!({ "goal": { "maxIterations": 5 } }));
+        run_command(&args).await.unwrap();
+        assert_eq!(reqs.lock().await.len(), 2);
+        let gs = crate::goal::GoalStore::load(&dir);
+        assert_eq!(gs.last().expect("goal persisted").status, "stagnated");
+        assert!(
+            RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst),
+            "a stagnated goal must end the run as failed (summary success:false, exit 1)"
+        );
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC-9(실행 QA 4차): 되돌릴 것이 없는 `/undo --force` 는 "완료했습니다" 라고 말하지 않고
+    /// 실패(exit 1)로 끝나지도 않는다 — `/undo` 와 같은 "되돌릴 파일 변경이 없습니다".
+    #[tokio::test]
+    async fn rc9_force_undo_with_nothing_left_is_a_clean_no_op() {
+        let dir = std::env::temp_dir().join(format!("connect-rc9-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = CompletionVerifier::new(vec![]);
+        let p = stub_provider();
+        let mut undo = crate::undo::UndoManager::new(&dir);
+        let r = run_workflow_with_settings("undo", "--force", &dir, None, &v, &p, &mut undo, &Settings::default()).await;
+        assert_eq!(r["ok"], true, "{r}");
+        let m = r["message"].as_str().unwrap_or("");
+        assert!(!m.contains("완료했습니다"), "must not claim a completed undo: {m}");
+        assert!(m.contains("되돌릴 파일 변경이 없습니다") || m.contains("no file change"), "{m}");
+
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![]).await;
+        let args = make_test_args(&dir, "/undo --force", &base_url, json!({}));
+        run_command(&args).await.unwrap();
+        assert_eq!(reqs.lock().await.len(), 0);
+        assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst), "nothing to undo is not an error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC-10(실행 QA 4차): `bash {}` · `delegate_task {task:…}` 은 필수 파라미터 누락으로 거절된다 —
+    /// 빈 명령을 실행하거나 "[]" 제목의 하위 에이전트를 돌리지 않는다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rc10_missing_required_parameters_are_refused_for_bash_and_delegate_task() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-rc10-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("b1", "bash", json!({})),
+            sse_tool_turn("d1", "delegate_task", json!({ "task": "say hi" })),
+            sse_text_turn("done", "stop"),
+        ])
+        .await;
+        let args = make_test_args(&dir, "do it", &base_url, json!({}));
+        tokio::time::timeout(Duration::from_secs(60), run_command(&args))
+            .await
+            .expect("run must finish")
+            .unwrap();
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 3, "no sub-agent request may be made");
+        let bash = tool_message_content(&captured[1], "b1");
+        assert!(bash.contains("missing required parameter: command"), "{bash}");
+        let delegate = tool_message_content(&captured[2], "d1");
+        assert!(delegate.contains("missing required parameter: title"), "{delegate}");
+        assert!(!dir.join(".connect-code").join("agents.json").exists(), "no delegate record may be written");
+        drop(captured);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC-2(실행 QA 4차): 포그라운드 `delegate_task` 중의 Stop 이 하위 에이전트까지 닿는다 —
+    /// 느린 모델 응답(30초)과 하위 에이전트의 `Start-Sleep 30` 둘 다 몇 초 안에 끝난다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rc2_stop_during_a_foreground_delegate_reaches_the_sub_agent() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let _delegate_guard = crate::tools::tests::DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::tools::set_delegate_runner(None);
+        let sleep_cmd = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
+        let variants: [(&str, String); 2] = [
+            ("slow model", format!("DELAY_MS:30000\n{}", sse_text_turn("late", "stop"))),
+            ("sub-agent bash", sse_tool_turn("s1", "bash", json!({ "command": sleep_cmd }))),
+        ];
+        for (label, sub_agent_turn) in variants {
+            RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!("connect-rc2-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (base_url, reqs) = spawn_scripted_sse_server(vec![
+                sse_tool_turn("d1", "delegate_task", json!({ "title": "slow", "prompt": "take your time" })),
+                sub_agent_turn,
+            ])
+            .await;
+            let args = make_test_args(&dir, "delegate it", &base_url, json!({}));
+            let ctl = args.control_file.clone().unwrap();
+            let reqs_d = reqs.clone();
+            let driver = tokio::spawn(async move {
+                for _ in 0..600 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if reqs_d.lock().await.len() >= 2 {
+                        // 하위 에이전트가 모델을 기다리거나 bash 를 돌리는 중.
+                        tokio::time::sleep(Duration::from_millis(1_500)).await;
+                        crate::control::write_abort(&ctl).unwrap();
+                        return Some(std::time::Instant::now());
+                    }
+                }
+                None
+            });
+            tokio::time::timeout(Duration::from_secs(60), run_command(&args))
+                .await
+                .unwrap_or_else(|_| panic!("{label}: run did not end"))
+                .unwrap();
+            let ended = std::time::Instant::now();
+            let aborted_at = driver.await.unwrap().unwrap_or_else(|| panic!("{label}: sub-agent never called the model"));
+            let after_stop = ended.saturating_duration_since(aborted_at);
+            assert!(after_stop < Duration::from_secs(8), "{label}: Stop took {after_stop:?} to end the run");
+            assert_eq!(reqs.lock().await.len(), 2, "{label}: the sub-agent must not keep calling the model after Stop");
+            assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst), "{label}: a stop is not a failure");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

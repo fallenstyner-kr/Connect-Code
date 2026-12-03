@@ -202,6 +202,8 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
 
     // DL-09(코드감사 2026-12-01): 읽기~쓰기 전체를 잠근다.
     let _guard = crate::config_file::lock();
+    // D-2(QA 3차): 손상된 config.json 을 빈 설정으로 덮어쓰지 않는다.
+    crate::ensure_config_writable(config_file)?;
     let mut cfg = read_cfg(config_file);
     if !cfg["integrations"].is_object() {
         cfg["integrations"] = json!({});
@@ -275,6 +277,7 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
 
 pub fn mcp_toggle_server(config_file: &str, name: &str, enabled: bool) -> Result<Value, String> {
     let _guard = crate::config_file::lock();
+    crate::ensure_config_writable(config_file)?;
     let mut cfg = read_cfg(config_file);
     if let Some(servers) = cfg["integrations"]["mcp"]["servers"].as_array_mut() {
         for s in servers.iter_mut() {
@@ -291,6 +294,7 @@ pub fn mcp_toggle_server(config_file: &str, name: &str, enabled: bool) -> Result
 
 pub fn mcp_set_global_enabled(config_file: &str, enabled: bool) -> Result<Value, String> {
     let _guard = crate::config_file::lock();
+    crate::ensure_config_writable(config_file)?;
     let mut cfg = read_cfg(config_file);
     if !cfg["integrations"].is_object() {
         cfg["integrations"] = json!({});
@@ -306,6 +310,7 @@ pub fn mcp_set_global_enabled(config_file: &str, enabled: bool) -> Result<Value,
 
 pub fn mcp_delete_server(config_file: &str, name: &str) -> Result<Value, String> {
     let _guard = crate::config_file::lock();
+    crate::ensure_config_writable(config_file)?;
     let mut cfg = read_cfg(config_file);
     if let Some(servers) = cfg["integrations"]["mcp"]["servers"].as_array_mut() {
         servers.retain(|s| {

@@ -130,7 +130,7 @@ RUST/
 
 ## 핵심 프로토콜
 
-1. **조종 파일**: `<조종>.inbox/*.json`, 250ms 폴링
+1. **조종 파일**: `<조종>.inbox/*.json`(이름 순) 다음에 `--queue-control-file` 경로 자체 — 둘 다 한 번 읽고 지운다(`control::pending_message_files`), 250ms 폴링. 호스트 셋은 inbox 에 쓴다
 2. **웹뷰 메시지**: stdout JSON Lines
 3. **IPC**: `window.chrome.webview.postMessage`
 4. **권한 모드**: readOnly · workspaceWrite · dangerFullAccess
@@ -147,7 +147,7 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 | `src/provider.rs` | `src/providers/` | 프로바이더 — openai-compat · anthropic · stub |
 | `src/agent.rs` | `src/engine/agent/` + `vs2022/.../Engine/` | 에이전트 루프 — 도구 · 권한 · 질문 · 조종 파일 폴링 · AGENTS.md 시스템 주입 · **사전 창 크기 탐지(`effective_window <= 16_384` 시 코어 도구 축약 및 시스템 프롬프트 슬림화)** · `run_subagent` · **툴 루프 가드**(동일 지문 3회 반복 중단) · **실행 로그 배선** · slash 워크플로(/plan-execute · /goal · /ultrawork) |
 | `src/exec_log.rs` | `src/engine/runtime` `RunExecutionLog`/`LogRedaction` | 실행 로그 — `LOG/` JSONL(run-start/end · tool · event) + 비밀 마스킹(이름 1차 · 형태 2차) |
-| `src/host.rs` | `src/engine/runtime/createRuntimeEnvironment.ts` + `EngineLocator` | 호스트 환경 — 엔진 프로세스 스폰·관제, 조종 파일(prompt/steer/stop/승인/질문) 통신, stderr 수집 |
+| `src/host.rs` | `src/engine/runtime/createRuntimeEnvironment.ts` + `EngineLocator` | 호스트 환경 — 엔진 프로세스 스폰·관제, 조종 파일(prompt/steer/stop/승인/질문) 통신, stderr 수집(백그라운드 스레드). **실사용 호출자 0건**(자체 테스트만) — 데스크톱은 `desktop/src/main.rs` 가 엔진을 직접 띄운다. 연결 대비 예비 계층 |
 | `src/tty.rs` | `src/cli` `StdinArbiter`/`CliPermissionPrompter`/`CliQuestionHandler`/`ttyRenderer` | CLI 터미널 인터랙션 — stdin 줄 중재(권한 y/n · 질문 · 조향), tool-error 접기 |
 | `src/plan_graph.rs` | `src/engine/runtime` `PlanGraph*.ts`/`PlanGraphNodes.ts` | 계획 그래프 — 노드·의존성·사이클 감지·topological 순서·ready 노드 |
 | `src/background.rs` | `src/engine/runtime` `WorkerTaskStore`/`InProcessTeammateTask` | 워커 작업 저장소 — `worker_task`·`worker_task_output`·`worker_task_stop` 도구 3종(pending→running→stopped) |
@@ -253,6 +253,7 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 | `orphan_exit.rs` | **A-6 엔진 측 절반** — 수신자 없는 stdout 쓰기에서 엔진이 **2초 안에 스스로 끝난다** (exit 1). 래퍼가 엔진 stdout 를 자기-through 간다 (05 §2.2) |
 | `boundary.rs` | **엔진 → UI 경계 규칙** (2) — 엔진 의존성에 UI 크레이트 (connect-harness · connect-desktop · wry · tao) 0건, 엔진 코드의 UI 심볼 import 0건. 반대 방향 (UI → 엔진) 은 정상으로 확인 |
 | `wiring_closure.rs` | **A-3 · A-4 · C-5 배선 마감 시험** (2) — `--memory-log-disabled` 소비 · `--output-format json` 의 `summary` 이벤트 출력 · `sessions/latest-<key>.json` 원본 세션 미러 round-trip |
+| `qa4_cli.rs` | **실행 QA 4차 CLI 시험** (3) — 실제 바이너리를 샌드박스(데이터 · 로그 · 홈 임시 폴더)로 띄운다: 조종 파일 없는 `--interactive-control` · 폴더인 `--session` 은 모델 호출 전 exit 2, 답하지 않는 서버에 `models` 는 약 20초에 "timed out" 으로 exit 1 |
 
 ## 프로토콜 흐름
 

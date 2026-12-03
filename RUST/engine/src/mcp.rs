@@ -19,7 +19,7 @@
 use crate::tools::{ToolOutcome, ToolRegistry, ToolSpec};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -403,18 +403,15 @@ impl McpStdioTransport {
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
         let p2 = Arc::clone(&pending);
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(line) => {
-                        let line = line.trim().to_string();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        let v: Value = match serde_json::from_str(&line) {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
+            // E-2(QA 3차 2026-12-03): 예전 `BufReader::lines()` 는 UTF-8 이 아닌 줄(예: CP949 로그)
+            // 하나에서 `Err` 를 내고 루프를 끝냈다 — 서버는 살아 있어 "ready" 로 보이는데 이후 모든
+            // 호출이 타임아웃까지 조용히 멈췄다. bash 쪽 BUG-020 수정과 같은 바이트 단위 읽기를 쓴다:
+            // 깨진 줄은 디코딩만 되고(JSON 이 아니면 아래에서 건너뜀) 읽기는 계속된다.
+            crate::tools::read_console_lines(stdout, |line| {
+                let line = line.trim();
+                if !line.is_empty() {
+                    // JSON 이 아닌 줄(로그 등)은 건너뛴다 — 예전 `Err(_) => continue` 와 같다.
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
                         if let Some(id) = v.get("id").and_then(|i| i.as_u64()) {
                             if let Some(tx) = p2.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
                                 if let Some(err) = v.get("error") {
@@ -425,12 +422,10 @@ impl McpStdioTransport {
                             }
                         }
                     }
-                    Err(_) => break,
                 }
-                if shutdown_rx.try_recv().is_ok() {
-                    break;
-                }
-            }
+                // 종료 신호를 받았을 때만 멈춘다(보낸 쪽이 사라진 것은 종료가 아니다).
+                shutdown_rx.try_recv().is_err()
+            });
             // SH-09(코드감사 2026-12-01): 자식이 죽어 루프가 끝나도 이전엔 `pending`을
             // 비우지 않았다 — 그 순간 블로킹 중이던 `send()`의 `rx.recv_timeout`은 서버가
             // 다시는 응답하지 않을 것을 모른 채 타임아웃 끝까지 무언 대기했다. 즉시
@@ -1712,6 +1707,55 @@ while ($null -ne ($line = $reader.ReadLine())) {
         assert_eq!(res["content"][0]["text"], "echo:hi");
         client.shutdown();
         let _ = std::fs::remove_file(&script_path);
+    }
+
+    /// E-2(QA 3차 2026-12-03): 서버가 UTF-8 이 아닌 줄(CP949 로그 등)을 stdout 에 섞어 내면
+    /// 예전 읽기 스레드(`BufReader::lines()`)가 그 자리에서 영구 종료됐다 — 서버는 살아 있어
+    /// "ready" 인데 이후 모든 호출이 타임아웃으로 실패했다. 깨진 줄을 건너뛰고 계속 읽어야 한다.
+    #[test]
+    fn e2_non_utf8_stdout_line_does_not_kill_the_reader_thread() {
+        let cwd = std::env::temp_dir();
+        let script = r#"
+$stdin = [System.Console]::OpenStandardInput()
+$stdout = [System.Console]::OpenStandardOutput()
+$reader = New-Object System.IO.StreamReader($stdin, [System.Text.Encoding]::UTF8)
+while ($null -ne ($line = $reader.ReadLine())) {
+  if ([string]::IsNullOrEmpty($line)) { continue }
+  try { $req = $line | ConvertFrom-Json } catch { continue }
+  # Invalid UTF-8 log line (CP949 bytes + 0xFF) before every response.
+  $junk = [byte[]](0xC7, 0xD1, 0xB1, 0xDB, 0xFF, 0x0A)
+  $stdout.Write($junk, 0, $junk.Length)
+  $id = $req.id
+  $result = $null
+  switch ($req.method) {
+    'initialize' { $result = @{ protocolVersion = '2025-03-26'; capabilities = @{}; serverInfo = @{ name = 'cp949'; version = '1' } } }
+    'tools/list' { $result = @{ tools = @(@{ name = 'echo'; description = 'echoes' }) } }
+    default { $result = @{} }
+  }
+  $out = @{ jsonrpc = '2.0'; id = $id; result = $result } | ConvertTo-Json -Compress -Depth 8
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($out + "`n")
+  $stdout.Write($bytes, 0, $bytes.Length)
+  $stdout.Flush()
+}
+"#;
+        let script_path = std::env::temp_dir().join(format!("connect-mcp-cp949-{}.ps1", uuid::Uuid::new_v4()));
+        std::fs::write(&script_path, script).unwrap();
+        let args = vec![
+            "-NoProfile".into(), "-ExecutionPolicy".into(), "Bypass".into(),
+            "-File".into(), script_path.to_string_lossy().into_owned(),
+        ];
+        let transport = McpStdioTransport::spawn("powershell", &args, &cwd, &[]).unwrap();
+        let client = McpClient::new(Box::new(transport), Duration::from_secs(20));
+        // 첫 응답 앞에 깨진 줄이 온다 — 예전 코드는 여기서 타임아웃.
+        let init = client.initialize();
+        // 두 번째 호출 — 읽기 스레드가 살아 있어야 받는다.
+        let tools = client.list_tools();
+        client.shutdown();
+        let _ = std::fs::remove_file(&script_path);
+        assert_eq!(init.unwrap()["protocolVersion"], "2025-03-26");
+        let tools = tools.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "echo");
     }
 
     #[test]

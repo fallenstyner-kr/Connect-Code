@@ -111,10 +111,17 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
                     std::process::exit(2);
                 }
             }
+            // RC-6 · RC-11(실행 QA 4차): 답할 수 없는 조종 채널 · 폴더인 세션 경로는 보내기 전에 exit 2.
+            if let Err(e) = args.validate_run_options() {
+                eprintln!("{}", i18n::localize(&e.0));
+                std::process::exit(2);
+            }
             // 원본 `cli/main.ts` 는 AUTO 실행을 **막지 않고 적기만 한다** (스크립트·CI 용이라
             // 확인을 기다리면 쓰임 자체가 깨진다). stdout 은 순수 JSON — stderr 로 낸다.
             if let Ok(s) = config::Settings::load(&args.config) {
+                // `--terminal` 은 stdin 으로 카드에 답한다 — "승인 카드 없이 실행" 안내는 틀린 말이다.
                 let is_interactive = connect_engine::tty::is_terminal()
+                    || args.terminal
                     || (args.interactive_control
                         && matches!(args.output_format.as_str(), "json" | "webview"));
                 if args.output_format != "webview" {

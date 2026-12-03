@@ -11,8 +11,10 @@
 //!   `EngineStderr`(stderr 수집) 에 대응.
 
 use serde_json::{json, Value};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 /// 엔진 바이너리 이름 — 원본 `EngineLocator`.
 pub const ENGINE_BIN: &str = "connect-engine";
@@ -22,11 +24,17 @@ pub const CONTROL_FILE: &str = "control.json";
 pub const SESSION_FILE: &str = "session.json";
 
 /// 엔진 프로세스 관제 — 원본 `createRuntimeEnvironment` + `EngineStderr`.
+///
+/// 현재(2026-12-03) 엔진·데스크톱 어디에서도 실제로 쓰지 않는다(테스트만) — 언젠가 연결될
+/// 때 바로 쓸 수 있도록 E-7(QA 3차) 결함 두 개를 고쳐 두었다.
 pub struct EngineHost {
     workspace: PathBuf,
     child: Option<Child>,
-    /// stderr 수집 — 원본 `EngineStderr`.
-    pub stderr: String,
+    /// stdout 줄 읽기 — **하나의** `BufReader` 를 계속 쓴다. E-7: 예전엔 `next_line` 마다 새로
+    /// 만들어, 앞 호출의 버퍼에 이미 읽혀 있던 줄이 버려졌다.
+    stdout: Option<BufReader<ChildStdout>>,
+    /// stderr 수집 — 원본 `EngineStderr`. 백그라운드 스레드가 채운다.
+    stderr: Arc<Mutex<String>>,
 }
 
 impl EngineHost {
@@ -35,8 +43,34 @@ impl EngineHost {
         EngineHost {
             workspace: workspace.into(),
             child: None,
-            stderr: String::new(),
+            stdout: None,
+            stderr: Arc::new(Mutex::new(String::new())),
         }
+    }
+
+    /// 지금까지 모은 엔진 stderr.
+    pub fn stderr(&self) -> String {
+        self.stderr.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 띄운 자식을 넘겨받는다 — stdout 리더를 만들고 stderr 는 스레드에서 모은다.
+    /// E-7(QA 3차 2026-12-03): 예전 `start` 는 stderr 를 EOF 까지(=엔진이 끝날 때까지) 그 자리에서
+    /// 읽어 돌아오지 않았고, 그 사이 stdout 파이프가 차면 엔진과 서로 기다리며 멈출 수 있었다.
+    fn adopt(&mut self, mut child: Child) {
+        self.stdout = child.stdout.take().map(BufReader::new);
+        let buf = Arc::new(Mutex::new(String::new()));
+        self.stderr = Arc::clone(&buf);
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                crate::tools::read_console_lines(stderr, |line| {
+                    let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+                    b.push_str(&line);
+                    b.push('\n');
+                    true
+                });
+            });
+        }
+        self.child = Some(child);
     }
 
     fn control_file(&self) -> PathBuf {
@@ -99,15 +133,9 @@ impl EngineHost {
         if let Some(c) = config {
             cmd.arg("--config").arg(c);
         }
-        let mut child = cmd.spawn()?;
-        // stderr 수집 — 원본 `EngineStderr`.
-        if let Some(mut stderr) = child.stderr.take() {
-            let mut buf = String::new();
-            use std::io::Read;
-            let _ = stderr.read_to_string(&mut buf);
-            self.stderr = buf;
-        }
-        self.child = Some(child);
+        let child = cmd.spawn()?;
+        // stderr 수집 — 원본 `EngineStderr`. 스레드에서 모으고 여기서는 바로 돌아온다 (E-7).
+        self.adopt(child);
         Ok(())
     }
 
@@ -142,6 +170,7 @@ impl EngineHost {
             let _ = c.kill();
             let _ = c.wait();
         }
+        self.stdout = None;
     }
 
     /// 실행 중인가.
@@ -154,10 +183,7 @@ impl EngineHost {
 
     /// stdout 한 줄(웹뷰 JSONL) — `None` 이면 스트림 끝.
     pub fn next_line(&mut self) -> Option<String> {
-        let child = self.child.as_mut()?;
-        let stdout = child.stdout.as_mut()?;
-        use std::io::BufRead;
-        let mut reader = std::io::BufReader::new(stdout);
+        let reader = self.stdout.as_mut()?;
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) => None,
@@ -171,7 +197,7 @@ impl EngineHost {
         json!({
             "workspace": self.workspace.to_string_lossy(),
             "running": self.child.is_some(),
-            "stderr": crate::exec_log::redact_secrets(&self.stderr),
+            "stderr": crate::exec_log::redact_secrets(&self.stderr()),
         })
     }
 }
@@ -230,6 +256,71 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
         assert_eq!(v["prompts"][0]["mode"], "abort-redirect");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 테스트용 셸 자식 — stdout/stderr 파이프.
+    fn spawn_shell(script: &str) -> Child {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.arg("-NoProfile").arg("-Command").arg(script);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(script);
+            c
+        };
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.spawn().expect("spawn test shell")
+    }
+
+    /// E-7(QA 3차 2026-12-03): 두 줄이 한 번에 쓰이면 첫 `next_line` 의 버퍼에 둘 다 들어온다.
+    /// 예전엔 호출마다 새 `BufReader` 를 만들어 두 번째 줄이 버려졌다.
+    #[test]
+    fn e7_next_line_keeps_buffered_lines_between_calls() {
+        let dir = std::env::temp_dir().join(format!("connect-host-e7a-{}", uuid::Uuid::new_v4()));
+        let mut h = EngineHost::new(&dir);
+        let script = if cfg!(windows) {
+            "[Console]::Out.Write(\"line1`nline2`n\"); [Console]::Out.Flush()"
+        } else {
+            "printf 'line1\\nline2\\n'"
+        };
+        h.adopt(spawn_shell(script));
+        let first = h.next_line().map(|l| l.trim_end().to_string());
+        let second = h.next_line().map(|l| l.trim_end().to_string());
+        assert_eq!(first.as_deref(), Some("line1"));
+        assert_eq!(second.as_deref(), Some("line2"), "the buffered second line was dropped");
+        h.kill();
+    }
+
+    /// E-7: 시작은 엔진이 끝날 때까지 기다리지 않는다 — stderr 는 스레드가 모은다.
+    /// 예전 `start` 는 stderr EOF(=자식 종료)까지 그 자리에서 막혔다.
+    #[test]
+    fn e7_adopt_returns_immediately_and_collects_stderr_in_background() {
+        let dir = std::env::temp_dir().join(format!("connect-host-e7b-{}", uuid::Uuid::new_v4()));
+        let mut h = EngineHost::new(&dir);
+        let script = if cfg!(windows) {
+            "[Console]::Error.WriteLine('engine-warning'); [Console]::Error.Flush(); Start-Sleep -Seconds 10"
+        } else {
+            "echo engine-warning 1>&2; sleep 10"
+        };
+        let started = std::time::Instant::now();
+        h.adopt(spawn_shell(script));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "adopt blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(h.is_running());
+        let mut seen = false;
+        for _ in 0..100 {
+            if h.stderr().contains("engine-warning") {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        h.kill();
+        assert!(seen, "stderr was not collected: {:?}", h.stderr());
     }
 
     #[test]

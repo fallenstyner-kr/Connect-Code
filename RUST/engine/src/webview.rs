@@ -287,14 +287,14 @@ impl WebviewRenderer {
                 self.write(msg);
             }
             "user-answer" => {
+                // W-1(코드감사 2026-12-03): 답변 확인(answered:true)에도 빈 질문 모양의
+                // `make_user_question`을 썼더니 새 질문과 구분이 안 돼 호스트가 또 물었다.
+                // 답변/취소 둘 다 "이 질문은 끝났다"는 신호일 뿐이라 같은 settle 이벤트를
+                // 쓴다 — 웹뷰는 이미 답변 순간 카드를 settled 로 표시해 뒤늦은 settle 은
+                // 무시한다(`isQuestionSettled` 가드, `webview/main.js`).
                 let request_id = event["questionId"].as_str().unwrap_or("").to_string();
-                if event["answered"].as_bool().unwrap_or(false) {
-                    let msg = crate::webview_protocol::make_user_question(&request_id, "", &[], None);
-                    self.write(msg);
-                } else {
-                    let msg = crate::webview_protocol::make_user_question_canceled(&request_id);
-                    self.write(msg);
-                }
+                let msg = crate::webview_protocol::make_user_question_canceled(&request_id);
+                self.write(msg);
             }
             "retry" => {
                 // 엔진 루프는 값을 `event` 안에 담아 보낸다(`attempt`·`total`·`errorSummary`).
@@ -819,6 +819,23 @@ pub fn init_message(settings: &Settings) -> Value {
         "permissionModes": ["readOnly", "workspaceWrite", "dangerFullAccess"],
         "engines": ["openai-compat", "anthropic"],
         "slashCommands": crate::slash::SlashCommandRegistry::new().quickpicks(),
+        // W-3(코드감사 2026-12-03): 웹뷰(`main.js`)는 `init`/`settingsChanged`의
+        // `msg.thinkMode`가 있을 때만 Think 선택기 낙관적 잠금을 푼다. 이 줄이 없으면
+        // (VS2022 호스트가 CLI `ui-init`을 그대로 띄워 쓰는 경로) 선택기를 한 번만
+        // 바꿔도 다시 열기 전까지 영원히 잠긴다. 데스크톱의 `desktop_think_mode_state`와
+        // 같은 모양으로 맞춘다.
+        "thinkMode": think_mode_state(&settings.think),
+    })
+}
+
+/// `thinkMode` 상태 — `init`/`settingsChanged`가 공유하는 모양(데스크톱 `desktop_think_mode_state`와 동일).
+fn think_mode_state(configured: &str) -> Value {
+    json!({
+        "configuredMode": if configured.is_empty() { "auto" } else { configured },
+        "alwaysBudget": 32768,
+        "availability": "supported",
+        "reason": "configured",
+        "appliesTo": "next-run",
     })
 }
 
@@ -938,6 +955,17 @@ mod tests {
     }
 
     #[test]
+    fn w3_init_message_carries_think_mode_so_the_selector_does_not_lock_forever() {
+        let mut s = Settings::default();
+        s.think = "low".to_string();
+        let m = init_message(&s);
+        assert_eq!(m["thinkMode"]["configuredMode"], "low");
+        let mut s2 = Settings::default();
+        s2.think = String::new();
+        assert_eq!(init_message(&s2)["thinkMode"]["configuredMode"], "auto");
+    }
+
+    #[test]
     fn page_has_asset_base() {
         let html = page_html(&Some("https://connect-code.invalid/".into())).unwrap();
         assert!(html.contains("https://connect-code.invalid/"));
@@ -1044,5 +1072,20 @@ mod tests {
         let errors: Vec<&Value> = out.iter().filter(|m| m["type"] == "error").collect();
         assert_eq!(errors.len(), 2);
         assert_eq!(errors[1]["cause"], "fetch failed: connection refused");
+    }
+
+    #[test]
+    fn w1_answered_user_question_settles_instead_of_asking_again() {
+        let settings = Settings::default();
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        renderer.event(&json!({
+            "type": "user-answer",
+            "questionId": "q-w1",
+            "answered": true,
+        }));
+        let out = renderer.captured.expect("capture enabled");
+        assert!(out.iter().all(|m| m["type"] != "userQuestion"), "answered ack must not be re-asked as a fresh question");
+        let settle = out.iter().find(|m| m["type"] == "userQuestionCanceled").expect("settle event emitted");
+        assert_eq!(settle["requestId"], "q-w1");
     }
 }

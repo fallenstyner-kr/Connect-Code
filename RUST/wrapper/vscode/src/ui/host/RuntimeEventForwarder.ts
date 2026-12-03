@@ -165,7 +165,8 @@ export function forwardRuntimeEvent(event: RuntimeEvent, ctx: ForwardContext): v
       post({ type: "permissionPreparing", requestId: event.requestId });
       // Plan 103 (F-4): `critical` 을 함께 보내 카드가 "항상 허용" 을 숨기게 한다 — critical
       // 승인은 기억되지 않으므로 그 버튼은 지킬 수 없는 약속이었다("always 를 눌러도 또 묻는다").
-      post({ type: "permissionRequest", request: { requestId: event.requestId, reason: localizeRuntimeMessage(event.reason, ctx.language), detail: stringify(event.input), critical: event.critical === true, toolUse: { id: event.requestId, name: event.tool, input: event.input } } });
+      // W-2(코드감사 2026-12-03 3차): 엔진이 보낸 `cannotRemember` 도 넘긴다 — 웹뷰는 critical || cannotRemember 일 때 "항상 허용" 을 숨긴다.
+      post({ type: "permissionRequest", request: { requestId: event.requestId, reason: localizeRuntimeMessage(event.reason, ctx.language), detail: stringify(event.input), critical: event.critical === true, ...(event.cannotRemember === true ? { cannotRemember: true } : {}), toolUse: { id: event.requestId, name: event.tool, input: event.input } } });
       return;
     case "permission-result":
       post({ type: "permissionResolved", requestId: event.requestId, decision: event.approved ? "allowOnce" : "deny" });

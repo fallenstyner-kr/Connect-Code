@@ -1673,3 +1673,162 @@ ame 을 함께 갱신.
 - `cargo test --workspace --no-fail-fast`: engine lib 945/946(기존 플레이키 1건, 무관) · desktop bin **106 passed** · 그 외 전부 0 failed.
 - `cargo build --release` + `dist/connect-harness.exe`: EXIT 0, **46/46 ALL PASS**.
 - 버전/VSIX 변경 없음 — 동작만 수정. `dist/` 재빌드는 다음 번 명시적 요청 때 같이.
+
+## 2026-12-03 — 엔진 QA 3차(E-1~E-7) 수정 — 사용자 지시
+
+- **감사 보고서**: `Report/코드감사-2026-12-03-무언정지-기능미실행-QA-3차.md` "엔진 (E-1~E-7)" 절. 7건 전부 수정, 보류 0건. 데스크톱(D-*)·래퍼(W-*)는 다른 작업자 담당이라 손대지 않았다.
+
+### 수정 내역
+
+- **E-1 (`P1` · `provider.rs` · 모델 서버가 헤더를 안 보내면 영원히 "Running")**: `runtime.firstTokenTimeoutMs` 키가 없을 때의 폴백이 0(=무제한)이었다 — CLI·새 설치 환경은 이 키가 없어서 헤더를 안 보내는 서버를 끝없이 기다렸다. 폴백을 `DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 300_000`(스키마 `schema.rs` 기본값과 같음)으로 바꾸고 openai·anthropic 두 자리를 `first_token_timeout_ms()` 하나로 모았다. 사용자가 **명시한 0** 은 그대로 무제한. 실패 응답(비-2xx)의 본문 읽기(`resp.text().await`)도 시간 제한 없이 기다리던 자리라 `read_error_body()`로 감싸 취소 신호·시간 제한(`request_timeout_ms`, 최소 1초)과 경쟁시킨다 — 시간 초과면 빈 본문으로 상태 코드만 보고한다. 참고: 데스크톱 설정 화면(`overlay.js:748`)이 보여주는 기본값 600000 은 여전히 엔진·스키마(300000)와 다르다 — 데스크톱 담당 쪽 정리 필요.
+- **E-2 (`P1` · `mcp.rs` · UTF-8 이 아닌 줄 하나로 MCP 읽기 스레드 영구 종료)**: stdio 읽기 스레드가 `BufReader::lines()` 를 써서, 서버가 CP949 로그 같은 깨진 줄을 한 번만 내도 `Err(InvalidData)` 로 루프가 끝났다(서버는 살아 있어 "ready" 인데 이후 모든 호출이 타임아웃). bash 쪽 BUG-020 수정에 이미 있던 바이트 단위 읽기 `tools::read_console_lines`(`pub(crate)` 로 공개)를 그대로 쓰도록 바꿨다 — 깨진 줄은 디코딩만 되고 JSON 이 아니라 건너뛰며, 읽기는 계속된다. JSON 이 아닌 줄을 건너뛰는 기존 동작은 그대로. 쓰지 않게 된 `BufRead`·`BufReader` import 제거.
+- **E-3 (`P2` · `schema.rs` · 설정 검증기가 `contextWindow`/`contextStore` 를 못 읽음)**: `SettingsSchema` 의 다섯 필드(`base_url`·`permission_mode`·`output_language`·`context_window`·`context_store`)에 camelCase 별칭이 없어, 실제 설정(`Settings.raw`, camelCase)의 값이 아니라 늘 기본값만 검사했다(경고 0건). 요청은 `rename_all = "camelCase"` 였지만, 그러면 지금 받는 snake_case 표기를 더는 못 받고 이미 `alias = "maxIterations"` 등이 붙은 필드와 겹친다 — 같은 구조체의 다른 필드와 같은 방식(`#[serde(alias = "...")]`)으로 다섯 필드에만 별칭을 달았다(두 표기 모두 받음). 하위 구조체(`ContextWindowSchema` 등)는 이미 필드별 별칭이 있어 손대지 않음. 바뀐 열거 검사(`permissionMode`·`outputLanguage`)의 허용값은 `config.rs` 파서(`PermissionMode`·`Language::from_str`)와 같아 거짓 경고가 생기지 않음을 확인. **남은 문제(보류)**: `from_value` 의 `unwrap_or_default()` 는 필드 하나만 타입이 틀려도 스키마 전체를 조용히 기본값으로 만든다 — 고치려면 필드별로 실패를 견디는 파서로 바꿔야 해서(설계 변경) 이번에는 하지 않았다. 기존 `from_value_invalid_json_gives_defaults` 시험도 그대로.
+- **E-4 (`P2` · `agent.rs` · Goal 설정 999 를 엔진이 경고 없이 50 으로 줄임)**: **999 를 맞는 상한으로 판단했다.** 근거: 원본 `wrapper/vscode/src/config/Settings.ts:235-244` 가 `goal.maxIterations`·`goal.maxAutoContinues`·`goal.maxConsecutiveFailures` 를 모두 `clampNumber(..., 1, 999, ...)` 로 묶고, VS Code 설정 레지스트리(`settingsRegistry.generated.ts`)와 데스크톱 설정 화면도 max 999 다. 같은 엔진의 `run_workflow_with_settings` 도 이미 `clamp(1, 999)` 였다. 50 은 근거(주석·상수)가 없는 낡은 값이었다. 상한 상수 `GOAL_SETTING_MAX = 999` 와 helper 3개(`goal_max_iterations`·`goal_max_auto_continues`·`goal_max_consecutive_failures`)로 모아 `/goal` 실행 경로(756행·2989-2991행)와 워크플로 경로(4947행)가 같은 함수를 쓴다. autopilot 의 `goal_max_iter.min(50)` 도 제거(이미 999 로 묶인 값). 기본값(5/5/3)과 하한(1/0/1)은 바꾸지 않음 — 원본 기본값(12/100/3)·하한(1/1/1)과는 다르지만 이번 결함 범위 밖. `overlay.js` 는 이미 max 999 라 고칠 필요 없음.
+- **E-5 (`P2` · `background.rs` · `WorkerTaskStore` 읽기-수정-저장 미잠금)**: `load`(잠금 없음) → 수정 → `save`(쓰기만 잠금) 사이에 다른 스레드가 끼어들면 낡은 스냅샷으로 완료 기록을 덮어써 끝난 작업이 영구 "running" 으로 남았다. `WorkerTaskStore::update(workspace, |store| ...)` 를 추가 — `WORKER_STORE_LOCK` 을 쥔 채로 load·수정·save 를 한 번에 한다(안의 `save` 는 `lock_held` 플래그로 다시 잠그지 않음 — std `Mutex` 는 재진입이 안 된다). 코드베이스에 따라 할 기존 "한 잠금으로 읽기-수정-쓰기" 관례는 없었다(`p18_compact.rs` 도 쓰기만 잠금). 바꾼 호출부: `tools.rs` 백그라운드 위임 시작(create+append)·완료(complete)·`finish_background_jobs` 의 강제 실패 기록, `background::run_tool`(도구 하나 전체), `BackgroundTaskQueue::spawn` 의 워커 완료 기록(예전엔 잠금 없이 파일을 직접 읽고 `fs::write` — 이제 같은 `update` + 원자적 저장). 남은 한계: `BackgroundTaskQueue` 는 인스턴스에 스냅샷(`store`)을 오래 들고 있어 `cancel` 이 그 스냅샷을 저장한다 — 큐 설계 문제라 손대지 않음(실사용은 테스트뿐).
+- **E-6 (`P2` · `tools.rs::run_bash_streamed_cancellable` · 셸 마지막 출력 줄 소실)**: 자식 종료를 감지하면 그 순간 채널에 있던 것만 `try_recv` 로 비우고 끝내, 읽기 스레드가 아직 보내는 중인 마지막 줄을 버릴 수 있었다. `drain_until_closed()` 추가 — 읽기 스레드가 EOF 로 채널을 닫을 때까지 받되 최대 `EXIT_DRAIN_GRACE`(500ms)까지만 기다리고, 시간이 다 돼도 이미 와 있는 줄은 마저 비운다. 자식이 띄운 손자 프로세스가 파이프를 계속 쥐는 경우에도 이 상한 때문에 무한 대기는 없다.
+- **E-7 (`P2` · `host.rs::EngineHost` · 호출자 0건 + 그대로 쓰면 블로킹/줄 손실)**: 실사용 호출자가 없음을 재확인했다(`grep EngineHost` — 자체 테스트뿐. `codemap.md` 의 설명은 사용 중인 것처럼 읽혀 "실사용 호출자 0건" 을 그 행에 적었다). 문서가 예비 계층으로 다루므로 지우지 않고 그 자리에서 고쳤다: ① `start()` 가 stderr 를 EOF(=엔진 종료)까지 그 자리에서 읽어 돌아오지 않던 것 → 새 `adopt()` 가 stderr 를 백그라운드 스레드(`read_console_lines`, `Arc<Mutex<String>>` 에 누적)로 모으고 바로 돌아온다. `pub stderr: String` 필드는 `stderr()` 메서드로 바꿈(호출자 0건이라 영향 없음). ② `next_line()` 이 호출마다 새 `BufReader` 를 만들어 앞 호출 버퍼에 들어온 줄을 버리던 것 → `BufReader<ChildStdout>` 하나를 구조체 필드로 두고 계속 쓴다. 지금은 호출자가 없어 사용자 눈에 보이는 변화는 없다(나중에 연결했을 때를 위한 수정).
+
+### 검증
+
+- 신규 회귀 시험 10건(전부 통과): `provider::tests::e1_first_token_timeout_defaults_to_schema_value_when_key_is_absent` · `provider::tests::e1_stalled_error_body_does_not_hang_the_request`(500 헤더 + 본문 7/1000바이트에서 멈추는 가짜 서버) · `mcp::tests::e2_non_utf8_stdout_line_does_not_kill_the_reader_thread`(응답마다 앞에 CP949+0xFF 줄을 내는 PowerShell 가짜 MCP 서버, initialize + tools/list 둘 다 성공) · `schema::tests::e3_camel_case_context_sections_are_actually_validated` · `agent::tests::e4_goal_settings_share_the_999_upper_bound` · `background::tests::e5_concurrent_completions_are_not_lost`(두 스레드가 수정 단계 안에서 80ms 쉬어 경쟁 구간을 강제 — 예전 방식이면 한쪽 완료가 확정적으로 사라짐) · `tools::tests::e6_drain_waits_for_a_late_final_line` · `tools::tests::e6_drain_is_bounded_when_the_channel_never_closes` · `host::tests::e7_next_line_keeps_buffered_lines_between_calls`(한 번에 쓴 두 줄) · `host::tests::e7_adopt_returns_immediately_and_collects_stderr_in_background`(stderr 를 쓰고 10초 자는 자식).
+- E-6 의 실제 경쟁(자식 종료와 마지막 줄 전송의 타이밍)은 결정적으로 재현할 수 없어, 드레인 함수를 떼어 내 채널로 직접 시험했다. 기존 셸 시험(BUG-020 한글 출력 실경로 포함)이 모두 통과해 일반 명령 동작이 바뀌지 않았음을 대체 확인.
+- `cargo build -p connect-engine --release`: EXIT 0. 경고 42건은 전부 기존 것(바꾼 줄에서 나온 경고 0건).
+- `cargo test -p connect-engine --lib`: **957 passed / 1 failed** — 실패 1건은 같은 기존 플레이키 `mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default`(전체 동시 실행 부하에서 500ms 설정의 `connect` 가 PowerShell 시작보다 먼저 끝남). 단독 재실행 3회 모두 통과.
+- 버전/VSIX/`dist/` 변경 없음 — 동작만 수정. 커밋 없음.
+
+## 2026-12-03 — VSCode 래퍼 QA 3차(W-2,W-4~W-8) 수정
+
+대상: `Report/코드감사-2026-12-03-무언정지-기능미실행-QA-3차.md` 의 "VSCode/VS2022 래퍼" 절. 모두 `CONNECT_CODE_RUST_ENGINE` (Rust 엔진 모드) 경로의 결함이다. 엔진(`engine/src`) 파일은 고치지 않았다 — 전부 래퍼 쪽에서 엔진이 이미 아는 형식으로 맞췄다.
+W-1(답한 질문의 "답함" 알림이 새 질문으로 재등장) · W-3(VS2022 Think 선택기 영구 잠김)은 같은 시각 다른 작업자가 엔진 쪽(`engine/src/webview.rs`: `user-answer` → `userQuestionCanceled`, `init` 에 `thinkMode` 추가)에서 따로 고쳤다.
+
+### 수정 내역
+
+- **W-2 (`P1`) "항상 허용" 이 죽은 버튼**: `RustRuntimeProxy.ts::settleCard` 가 `approved`/`rememberForRun` 만 넘기고 `remember` 를 빠뜨려, 엔진이 자기 `trust.json` 에 규칙을 남기지 않았다. `PermissionAnswer.remember` 필드를 추가하고, `SidebarChatProvider.decidePermission("allowAlways")` 는 Rust 엔진 모드(`createRuntimeEnvironment` 와 같은 `CONNECT_CODE_RUST_ENGINE` 스위치)에서 TS `TrustStore` 에 쓰지 않고 `remember: true` 만 돌려준다 — TS 저장소는 엔진이 읽지 않는 다른 파일이라, 쓰면 "기억됨" 이라 말하고 엔진은 또 묻는다. 프록시는 이것을 조종 파일 `remember: true` 로 넘긴다(엔진이 `critical`/`cannotRemember` 라 한 요청은 넘기지 않음). 번역 과정에서 버려지던 엔진의 `cannotRemember` 도 `permission-request` 이벤트 → `RuntimeEventForwarder` → 웹뷰 카드까지 전달해, 기억할 수 없는 요청에서는 "항상 허용" 단추가 숨는다.
+- **W-4 (`P1`) 새 대화/전환해도 엔진 맥락이 이어짐**: `--session` 이 항상 `<작업공간>/.connect-code/session.json` 하나였다. `engineSessionFileFor()` 로 `<작업공간>/.connect-code/sessions/<sessionId>.json` 을 쓴다(`FileSessionStore` 의 `<id>.json` 이름 규칙과 같은 id, 경로 문자는 `_` 로 바꿈). 새 대화 = 새 id = 없는 파일 = 빈 기록, 전환 = 그 대화의 파일. id 가 없으면 예전 파일 그대로.
+- **W-5 (`P2`) 거부된 도구가 "Exit: unknown / 실행 실패" 카드로 보임 (QA1029 VSCODE-R2-001 재발)**: `toolEnd` 번역이 엔진의 `refused: true` 를 버리고 `{message}` 를 `result` 로 넘겨 `toolErrorWasNotRun` 이 "실행됨" 으로 읽었다. 거절이면 `result` 를 비우고 `policyDenied` (엔진 값이 있으면 그것, 없으면 `"refused"`)를 단다 — `toolErrorWasNotRun` 이 보는 두 칸이다. 실제로 실행되고 실패한 도구의 구조화 결과는 그대로 둔다.
+- **W-6 (`P2`) 이미지 첨부가 조용히 버려짐**: 프록시가 `promptImages` 를 보지 않았다. 그림은 호출자가 이미 디스크에 저장해 두므로, `promptWithImageMarkers()` 가 프롬프트 끝에 `[Attachment: <절대경로>]` 를 붙인다 — 엔진 `provider.rs::expand_vision_messages` 가 이 표식을 읽어 그림 블록으로 보낸다(`ui-attach` 와 같은 표식, 엔진 변경 없음). 엔진이 그림으로 못 읽는 형식(bmp 등)은 `status` 이벤트로 화면에 알린다.
+- **W-7 (`P2`) "이어서 하기" 가 뜨지 않음**: 엔진 `summary` 줄에 `runId` 가 없고, 매 실행마다 오는 다른 엔진 식별자도 없다(`incompleteRun.runId` 는 일부 실패 실행에서만, summary 뒤에 온다). 그래서 프록시가 실행마다 `<sessionId>:<시각><난수>` id 를 한 번 만들어 번역한 이벤트와 summary 에 같이 싣는다(`withRunId()` — 엔진이 나중에 `runId` 를 보내면 그것이 우선). 이제 `setIncompleteRun` · `writeLastRun` · 메모리 · 되돌리기 체크포인트가 실제 id 를 받는다.
+- **W-8 (`P2`) 질문 취소 시 엔진이 5분 멈춤**: 답이 없으면 조종 파일에 아무것도 안 썼다. 엔진은 빈 답도 거절한다(`p16_admission.rs::parse_one_response`). `questionControlAnswer()` 가 취소/빈 답일 때 `(No answer: <사유>)` 를 보내 엔진이 바로 진행한다 — 인프로세스 런타임이 "답 없음" 으로 도구를 끝내는 것과 같은 뜻이다.
+
+### 남은 주의점
+
+- W-4: 이 수정 전에 만든 대화로 전환하면, 그 대화의 엔진 기록은 예전 공용 `session.json` 에 섞여 있어 새 파일은 빈 기록으로 시작한다(이전 맥락을 모델이 못 봄). 옮겨 주려면 TS 대화 기록을 엔진 형식으로 바꾸는 별도 작업이 필요하다.
+- W-2: 사이드바가 숨은 상태의 QuickPick 은 `cannotRemember` 를 몰라 "Allow Always" 를 보일 수 있다. 다만 그 경우 프록시가 `remember` 를 넘기지 않으므로 거짓 저장은 없다(한 번 허용으로 동작).
+
+### 검증
+
+- `npm run typecheck` (`wrapper/vscode`): 수정 전 EXIT 0 → 수정 후 EXIT 0.
+- 신규 회귀 시험 `wrapper/vscode/test/rustRuntimeProxy.qa3.test.ts` (10건: W-2 ×4, W-4, W-5 ×2, W-6, W-7, W-8): 스크래치 폴더로 컴파일(`out/` 은 건드리지 않음) 후 `node --test` — **10/10 pass, 0 fail**. 이 작업공간 사본에는 기존 래퍼 시험(`test/`)이 없어 비교할 기존 실패 건수는 없다.
+- 정리: 스크래치 컴파일 산출물 삭제. 버전/`dist/`/VSIX 변경 없음.
+
+## 2026-12-03 — 데스크톱 QA 3차(D-1~D-9) 수정
+
+대상: `Report/코드감사-2026-12-03-무언정지-기능미실행-QA-3차.md` 의 "데스크톱 (D-1~D-9)" 절. 9건 전부 수정, 보류 0건. 고친 파일은 `desktop/src/main.rs` · `desktop/src/mcp_brain.rs` · `desktop/src/diff_undo.rs` 셋뿐이다. JS(`overlay.js` · `overlay_enhancements.js`)는 고치지 않았다 — 기존 `settingsSaved` 의 `rejected` 표시와 `onMcpSaveError` 로 충분했다. 엔진(`engine/src`)·래퍼는 다른 작업자 담당이라 손대지 않았다.
+
+### 수정 내역
+
+- **D-1 (`P1`) 실행 중 프로필/MCP 변경 → 답변이 조용히 끊기고 "실행 중" 에 고착**: 프로필 4종(`selectProfile` · `updateProfile` · `addProfile` · `deleteProfile`)과 MCP 4종(`saveMcpServer` · `toggleMcpServer` · `setMcpEnabled` · `deleteMcpServer`)이 실행 중이면 **저장 전에** 거절한다. `loadSession` · `newChat` · `deleteSession` 과 같은 `engine_is_generating` 판정이며, 8곳이 같은 문구를 쓰도록 `busy_change_refusal()` 하나로 모았다. 거절 시 경고 안내를 띄우고, 프로필 창에는 `settingsSaved` 의 `rejected` 로, MCP 편집 폼에는 `onMcpSaveError` 로 사유를 보인다. `setMcpEnabled` 는 화면 체크가 먼저 바뀌어 있으므로 디스크 기준으로 대시보드를 다시 그린다. `shutdown_warm_engine` 의 순서(kill 전에 `engine_busy=false`)는 바꾸지 않았다 — 영향 범위가 넓다.
+- **D-2 (`P1`) 손상된 config.json 을 저장 경로들이 거의 빈 설정으로 덮어씀**: 공용 판정 `ensure_config_writable()` 을 추가했다(기존 `detect_corrupt_config` 를 그대로 쓴다 — `apply_think_mode` · `resolve_and_sync_model` 과 같은 판정. 파일이 없거나 비었거나 BOM 만 붙은 정상 파일은 통과). 잠금을 쥔 뒤 읽기 전에 부르는 곳 16개: `save_settings` · 프로필 4종 · 스킬 5종(`set_skill_enabled` · `set_all_skills_enabled` · `add_skill_path` · `update_skill_path` · `remove_skill_path`) · `save_second_brain_path` · `switch_workspace` · `mcp_brain.rs` 의 MCP 4종. 손상이면 아무것도 쓰지 않고 사유를 돌려준다. 프로필 추가·수정·삭제에서는 판정이 API 키 저장/삭제보다 앞에 있어 시크릿도 건드리지 않는다. 이미 안전하던 `diff_undo::save_ui_state` 는 그대로 두었다. `desktop:recoverCorruptConfig` 는 백업 복사(`std::fs::copy`) 결과를 확인한다 — 실패하면 복구를 멈추고 "원본은 그대로 두었다" 고 알린다(예전에는 백업이 실패해도 기본값으로 덮어쓰고 "백업했습니다" 라고 했다). 원본 파일이 아예 없으면 지킬 것이 없으므로 그대로 진행한다.
+- **D-3 (`P1`) 설정 저장이 쓰기 실패를 숨기고 "저장했습니다" 후 창을 닫음**: `save_settings` 끝의 `let _ = config_file::replace(...)` 를 결과 확인으로 바꿨다. 실패하면 적용하려던 키 목록을 한 줄 사유로 `rejected` 에 넣고 `applied` 를 비운다. 화면은 기존 처리대로 "저장하지 못한 항목: …" 을 띄우고 창을 닫지 않는다. `applied` 가 비므로 호출부의 엔진 재시작·작업 폴더 전환도 일어나지 않는다 — 감사가 지적한 "저장 실패인데 엔진은 옛 설정으로 재시작" 문제도 같이 해소.
+- **D-4 (`P1`) 신뢰 규칙 삭제가 쓰기 실패를 숨겨 승인 철회가 무효**: `diff_undo::remove_trust_rule` · `clear_trust_rules` 가 `Result<Value, String>` 을 돌려준다(저장 실패면 `Err`, "규칙은 아직 적용 중입니다" 문구). 호출부는 `send_trust_rules_result()` 로 실패 시 경고를 띄우고 목록을 **디스크 기준**(`trust_rules_view`)으로 다시 그린다 — 지워지지 않은 규칙이 화면에서만 사라지지 않는다. 기존 시험 1곳(`remove_trust_rule(...)["ok"]`)을 `.unwrap()` 으로 맞췄다.
+- **D-5 (`P2`) BOM 붙은 config 에서 모델/모드 선택이 조용히 저장 안 됨**: `apply_select` 가 다른 읽기 함수처럼 `trim_start_matches('\u{feff}')` 후 파싱한다. 최상위가 객체가 아니면(예: 배열) 키 대입으로 패닉하던 것도 실패로 돌려준다. 호출부의 `let _ =` 를 바꿔, 실패하면 경고를 띄우고 상단 연결 칩을 새 모델명으로 바꾸지 않는다.
+- **D-6 (`P2`) 승인/질문 응답 · inject 쓰기 실패를 버림**: 응답(`dispatch_reply`) 쓰기 실패 시 `reply_failure_notice()` 경고 — 카드는 이미 닫혀 다시 누를 수 없으므로 "엔진이 응답 대기 시간이 끝나면 기본 결정으로 처리한다, 기다리지 않으려면 중지 후 다시 실행" 이라고 알린다. inject 쓰기 실패 시 `inject_failure_messages()` 로 경고와 함께 입력을 입력창에 되돌린다(엔진 실행 실패 때 쓰는 기존 `focusInput` · `restoreText` 방식).
+- **D-7 (`P2`) IPC 워커가 `send_header`(모델 조회 최대 20초)를 직접 호출**: 6곳(프로필 4종 · `importSettings` · `recoverCorruptConfig`)을 백그라운드로 옮겼다. `saveSettings` 가 이미 쓰던 방식(`ctx`/`proxy` 를 복제해 `thread::spawn`)과 같다. `spawn_send_header()`, 그리고 프로필 창을 다시 그리는 데 모델 목록이 필요한 프로필 4종용 `spawn_profiles_refresh()`(헤더 갱신 → `profiles_view` → `openProfiles`, `onlyIfOpen` 유지)를 추가했다. 엔진 재시작(`shutdown_warm_engine`)과 완료 안내는 워커에서 그대로 즉시 한다.
+- **D-8 (`P2`) 스킬 토글/전체 적용/경로 제거의 저장 실패를 버림**: `report_skill_save_error()` 가 옆의 `addSkillPath` · `updateSkillPath` 와 같은 모양(`settingsSaved` 에 `{applied: [], rejected: [사유]}`)으로 보낸다. 화면을 디스크 기준으로 다시 그린(`openSkills`) **뒤에** 보내야 문구가 남는다. 성공이면 보내지 않는다(빈 `rejected` 는 창을 닫는다).
+- **D-9 (`P2`) "저장 후 바로 적용" 을 꺼도 "전환했습니다" + 엔진 재시작**: `add_profile_applies_now()`(값이 없으면 적용 — 예전 기본값 유지)를 `add_profile` 과 호출부가 같이 쓴다. 바로 적용이 아니면 엔진을 다시 띄우지 않고, 안내는 `added_profile_message()` 의 "'{name}'을(를) 추가했습니다" 로 나간다.
+
+### 남은 주의점
+
+- D-7: 작업 폴더 전환 공용 함수 `after_workspace_switch` 도 `send_header` 를 그 자리에서 부른다(설정 화면의 작업 폴더 변경 · 사이드바 폴더 전환). 이번 6곳 범위 밖이라 그대로 두었다 — 폴더 전환 중에는 여전히 최대 20초 동안 다른 지시가 밀릴 수 있다.
+- D-2: `setMcpEnabled` 가 손상 등으로 저장에 실패하면 안내는 뜨지만 전체 켜기/끄기 체크는 바뀐 채로 남는다(실패 분기는 다시 그리지 않음. 실행 중 거절 분기는 다시 그린다).
+- D-1: 실행 중에는 "바로 적용" 을 끈 프로필 추가도 거절한다(8곳 같은 규칙). 엔진을 다시 띄우지 않는 경우라 엄밀히는 허용해도 되지만, 규칙을 하나로 두었다.
+- D-6: 응답 쓰기를 자동으로 다시 시도하지는 않는다. 실패 시 엔진은 여전히 대기 시간(기본 5분)을 다 채운다 — 이제 사용자가 그 사실을 알고 중지할 수 있을 뿐이다.
+
+### 검증
+
+- 신규 회귀 시험 9건(전부 통과): `qa3_d1_profile_and_mcp_changes_are_refused_while_a_run_is_active` · `qa3_d2_config_writers_never_overwrite_a_corrupt_config`(쉼표 하나로 깨진 파일에 16개 저장 경로를 모두 호출 → 전부 실패, 파일 바이트 그대로; BOM 붙은 정상 파일·없는 파일은 통과) · `qa3_d3_save_settings_reports_a_failed_write_as_rejected`(상위 폴더 없는 경로) · `qa3_d4_trust_rule_removal_reports_a_failed_save`(읽기 전용 `trust.json` → 삭제·전체 삭제 `Err`, 디스크에 규칙 남음; 권한 복구 후 성공) · `qa3_d5_apply_select_reads_a_bom_prefixed_config` · `qa3_d6_control_write_failures_are_reported_and_input_is_restored`(폴더 자리에 파일 → `dispatch_reply` · `write_prompt_with_id` 가 실제로 `Err`) · `qa3_d7_ipc_worker_never_calls_send_header_directly`(소스 검사) · `qa3_d8_skill_save_failure_becomes_a_rejected_payload` · `qa3_d9_add_profile_without_apply_now_does_not_claim_a_switch`.
+- `cargo build -p connect-desktop --release`: EXIT 0. desktop 경고 5건은 전부 기존 것(`PhysicalSize` · `Cmd::Exit` · `current_local_a2a_status` · `second_brain_view` · `run_undo_action` — 바꾼 줄에서 나온 경고 0건). 나머지 경고는 `engine/src`.
+- `cargo test -p connect-desktop --bin connect-desktop`: **115 passed / 0 failed**.
+- JS 파일은 바꾸지 않아 `node --check` 대상 없음. 버전/VSIX/`dist/` 변경 없음. 커밋 없음.
+
+## 2026-12-03 — QA 3차 24건(E-1~E-7·D-1~D-9·W-1~W-8) 전체 통합 검증 — 사용자 지시
+
+세 작업자(엔진·데스크톱·래퍼)가 병렬로 수정한 뒤 "전체 개선 후 재 QA" 지시에 따라 통합 검증을 진행했다. 코드 추가 수정은 없음 — 검증만.
+
+### 검증
+
+- `cargo build --release`(워크스페이스 전체): EXIT 0, 기존 경고만.
+- `cargo test --workspace --no-fail-fast --release`: 2건 실패 — `mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default`(기존 플레이키, 동시 빌드·테스트로 시스템 부하가 높을 때만 재현 — 부하가 가라앉은 뒤 단독 재실행 3/3 통과) · `close_forward::tests::a_stray_window_with_an_unrelated_class_name_is_also_disowned`(아무도 건드리지 않은 파일, 같은 이유로 단독 재실행 시 통과) — 둘 다 "동시 cargo 실행 자원 경합" 범주(이미 알려진 패턴, 과거 QA14 항목과 동일 성격)로 재확인, 회귀 아님.
+- `connect-harness.exe` 46개 시나리오: **44 PASS, 2 FAIL**. 실패 2건(`permission card rendered`, `a NEW card appeared before stopping`)을 조사한 결과 — 하네스가 쓰는 스텁 기본 시나리오(bash `echo hello`)가 `permissions.rs::PolicyDecision::Allow`(안전 명령 자동 허용 — 원본 `PermissionPolicy.ts` 규칙, 기존 단위 시험 `classify_execute`가 `echo hi > a.txt` 를 `Allow` 로 고정)에 걸려 카드 자체가 뜨지 않는다. `git diff` 로 `permissions.rs`·`exec_gate.rs`·`trust.rs` 가 이번 QA 3차에서 전혀 수정되지 않았음을 확인 — **이번에 고친 24건과 무관한, 기존에 있던 하네스 픽스처/정책 불일치**다(언제부터인지는 조사하지 않음). 이번 QA 3차 범위 밖이라 고치지 않았고, 그 24건과 직접 연관된 시나리오(권한 번역·질문 응답·세션 분리 등)는 전부 영향받지 않는 나머지 44건에 포함되어 통과했다.
+- **사고 기록**: 위 하네스 점검 1차 시도에서 `connect-harness.exe` 를 잘못된 플래그(`--workspace`/`--config`)로 불러 올바른 위치 인자(`<workspace> <config.json> [question-config.json]`) 규칙을 놓쳤고, 샌드박스 환경변수(`CONNECT_CODE_DATA_DIR` 등)도 먼저 세팅하지 않아 **실제 사용자 설정(로컬 모델 `qwen_3.8`)에 두 번 연결**됐다(파괴적 동작은 없었음 — 모델이 삭제 확인을 되물어서 끝남). 실제 `~/Connect Code/logs` 에 생긴 산출물 2개(`run-d46fb60f18b845d8b4dd514c0e732757.jsonl`, `run-5d822dbaade24b8a89fbc0645bd9bb18.jsonl`)는 확인 후 삭제했다. 이후 `verify` 스킬 안내대로 샌드박스 환경변수 + 올바른 위치 인자 + `baseUrl:"stub://..."` 스텁 설정으로 다시 실행해 위 44/46 결과를 얻었다.
+- 버전/VSIX/`dist/` 변경 없음. 커밋·푸시 없음(다음 사용자 지시 때).
+
+## 2026-12-03 — 실행 QA 4차: 이미지 뷰어 실제 미동작(RD-2) + 프롬프트 라이브러리 손상 config 덮어씀(RD-1) 수정 — 사용자 지시
+
+CLI·데스크톱을 실제로 구동해 무언정지·기능미실행·오동작·알수없는정지를 찾는 동적 QA 4차(상세는 다음 서브 에이전트 보고 — 파일로는 남기지 않음, 대화 기록 참조) 중 발견된 두 건을 바로 고쳤다. 나머지(RD-3·RD-4·RC-1~14)는 보고만 하고 수정하지 않음 — 사용자 결정 대기.
+
+- **RD-2 (P1) 이미지 뷰어가 실제 화면에서 전혀 동작하지 않음**: `overlay.js::showFilePreview`(public, 이번 세션에 이미지 분기를 넣은 그 함수)는 `window.__connectDesktopEnhancements.showMultiTabFileEditor` 가 있으면 **항상 그쪽으로 넘기고 자기 내부 함수는 안 쓴다**(`overlay.js:3843-3847`) — 실제 런타임엔 항상 enhancements 가 로드돼 있어 내가 고친 내부 함수는 죽은 코드였다. 단위 테스트가 이 사실을 못 잡은 이유도 같다. `overlay_enhancements.js::showMultiTabFileEditor`(실제 화면 경로)에 `report.image`/`report.dataUrl` 을 탭 객체에 저장하고, `renderActiveTabUi()`에 이미지 분기(편집기 숨기고 `<img>` 표시, 저장/편집/찾기/강조 버튼 숨김)를 추가해 고쳤다.
+- **RD-1 (P1) 프롬프트 라이브러리 저장이 손상된 config.json 을 덮어씀**: D-2 가 고친 16개 경로에 `diff_undo::save_prompt_library`(main.rs 가 아니라 diff_undo.rs 소유)가 빠져 있었다. 손상 상태에서 템플릿을 저장하면 `{"promptLibrary":[...]}` 하나만 남은 파일로 통째로 바뀌어 프로필·MCP·생성 설정이 백업·경고 없이 사라졌다. 함수 맨 앞에 `crate::ensure_config_writable(config_file)?` 를 추가 — 호출부(`main.rs:2502-2516`)는 이미 `Err` 를 `notice()` 로 보고하고 있어 추가 수정 불필요.
+
+### 검증
+
+- `cargo build -p connect-desktop --release`: EXIT 0(신규 경고 없음). `node --check overlay_enhancements.js` 통과.
+- `cargo test -p connect-desktop --bin connect-desktop --release`: 115/115 통과. `qa3_d2_config_writers_never_overwrite_a_corrupt_config` 에 `save_prompt_library` 를 17번째 경로로 추가해 재확인.
+- RD-2 는 단위 테스트로 재현이 어려운 "실제 UI 경로가 다른 함수로 바뀌는" 유형이라 CDP 실측(다음 QA 라운드)으로 재확인 권장 — 이번엔 코드 경로 추적 + 빌드/테스트로만 확인.
+- 버전/VSIX/`dist/` 변경 없음. 커밋·푸시 없음.
+
+## 2026-12-03 — 실행 QA 4차 CLI(RC-1~RC-14) 수정 — 사용자 지시
+
+대상: 실행 QA 4차(`Report/QA-실행중-무언정지-기능미실행-4차-2026-12-03.md`, 상세는 대화 기록)의 CLI 14건. 14건 전부 수정, 보류 0건. 고친 파일은 `engine/src` 의 `agent.rs` · `args.rs` · `control.rs` · `main.rs` · `p16_admission.rs` · `p18_compact.rs` · `provider.rs` · `tools.rs` · `tty.rs` 와 새 시험 `engine/tests/qa4_cli.rs`. 데스크톱 · 래퍼는 손대지 않았다.
+
+### 수정 내역
+
+- **RC-1 (`P1` · `agent.rs::ask_user`) 비대화형 질문이 5분 멈춤**: 답할 통로(조종 채널 = `--interactive-control` + json|webview, 또는 `--terminal`)가 없으면 상한을 기다리지 않고 바로 기본 답(`defaultAnswer`/`default_answer`, 없으면 빈 답 — 예전 "상한 경과" 갈래와 같은 결과)으로 진행한다. 판정은 `gate_context` 의 `host_control` 과 같은 `has_host_control(args)` 하나로 모았다. 조종 채널이 있는 실행은 그대로 상한까지 기다린다.
+- **RC-2 (`P1` · `agent.rs` delegate 분기 · `run_subagent`) 포그라운드 `delegate_task` 중 Stop 무시**: SH-10 이 하위 에이전트에 넘긴 `cancel_rx` 를 켜 줄 쪽이 없었다(위임 호출이 동기라 턴이 조종 파일을 보지 않음). 위임이 도는 동안 옆 스레드(`std::thread::scope`)가 `control::has_pending_abort` 를 50ms 마다 보고 Stop 이면 `cancel_tx` 를 켠다. 위임이 끝난 뒤 취소돼 있으면 bash 중지와 같은 마감(`aborted`, `[중단됨]`). 하위 에이전트의 bash 는 `executor.execute`(취소 모름) 대신 `tools::run_bash_with_cancel(.., Some(&cancel_rx))` 로 돌리고, 도구 호출 사이에서도 취소를 본다.
+- **RC-3 (`P1` · `control.rs` · `agent.rs::read_inbox`) `--queue-control-file` 경로 자체가 안 읽힘**: 조사 결과 호스트 셋(데스크톱 `main.rs` · VS Code `RustRuntimeProxy.ts` · VS 2022 `ControlFile.cs`)은 모두 `.inbox/` 에만 쓴다. 그러나 원본 엔진(`RuntimeController`)은 inbox 와 조종 파일을 차례로 폴링했고(`ControlFile.cs` 주석), `run --help` 도 그 경로를 1차 방식으로 문서화한다 — 도움말을 고치는 대신 문서대로 구현했다(호스트 동작은 그대로). `control::pending_message_files()` = inbox `*.json`(이름 순) + 조종 파일 자체. `read_inbox` 는 같은 rename → read → delete 로 둘 다 소비하고, `has_pending_abort` 도 둘 다 본다(스트리밍 · bash · 위임 중 Stop). 실행 시작 시 그 자리에 이미 있던 파일은 원본 `ClearStale` 대로 지난 실행의 찌꺼기로 지운다(바꾸지 않음).
+- **RC-4 (`P2` · `p16_admission.rs::parse_control_prompts`) 문자열형 `"prompts": ["text"]` 가 버려짐**: 원본 `normalizeControlPrompts` 처럼 문자열 항목을 `{ text, mode: queue }` 로 받는다(빈 문자열은 건너뜀).
+- **RC-5 (`P2` · `ask_user`) `--answer` 미사용**: 원본 `CliQuestionHandler` 규칙대로 다른 모든 갈래(터미널 · 조종 채널 · 기본 답)보다 먼저 그 값으로 답한다 — 도구 질문과 `/plan-execute` 분해 확인 질문 둘 다.
+- **RC-6 (`P2` · `args.rs::validate_run_options` · `main.rs`) 조종 파일 없는 `--interactive-control`**: `run` 시작 전에(빈 프롬프트 검사와 같은 자리) exit 2 + 안내.
+- **RC-7 (`P2` · `agent.rs` /goal 종결) 정체로 끝난 `/goal` 이 success:true · exit 0**: 목표 상태가 `done` 이 아닌 종결(`stagnated` · `max-iterations` · `budget-exceeded`)이면 그 상태를 `stopReason` 으로 둔다 — summary `success:false`, exit 1, "이어서 하기" 제안. 진행 이벤트("/goal 실행 실패")와 같은 판정이다. `max-iterations` · `budget-exceeded` 도 같은 결함(진행 이벤트는 실패, summary 는 성공)이라 함께 고쳤다.
+- **RC-8 (`P2` · `p18_compact.rs` · `tools.rs::delegate_run_with_meta`) `agents.json` 기록 유실**: E-5 와 같은 방식 — `ParallelAgentTaskStore::update(workspace, |store| …)` 가 모듈 잠금(`AGENTS_STORE_LOCK`)을 쥔 채 load → 수정 → 저장한다(`save` 는 같은 잠금, 안쪽 쓰기는 `write_unlocked`). 위임 완료 기록 호출부를 `update` 로 바꿨다. `WorkerTaskStore` 와는 다른 파일이라 잠금도 따로다.
+- **RC-9 (`P2` · `agent.rs` `/undo --force`) 되돌릴 것 없는데 "완료했습니다" + exit 1**: 되돌린 파일이 없으면 문구를 비워 `describe_restore` 가 `/undo` 와 같은 "되돌릴 파일 변경이 없습니다"(ok:true, exit 0 — "되돌릴 것이 없는 것은 실패가 아니다" 라는 기존 규칙)로 채운다. 실제로 되돌린 경우의 문구 · `--skip` 은 그대로.
+- **RC-10 (`P2` · `agent.rs` · `tools.rs::validate_tool_input`) `bash` · `delegate_task` 필수 파라미터 미검사**: 둘 다 `executor.execute` 밖에서 실행돼 그 안의 `validate_input` 을 건너뛰었다. 같은 정규화 + 검사를 하는 `validate_tool_input` 을 열어 실행 전에 부른다 — `read_file {}` 과 같은 "missing required parameter: …" 오류.
+- **RC-11 (`P2` · `validate_run_options` · `main.rs`) `--session` 이 폴더**: 모델 호출 전에 exit 2 + 안내(예전: 답을 받은 뒤 저장에서 "액세스 거부" 두 번, json summary 없음).
+- **RC-12 (`P2` · `provider.rs::get`) `models` · `doctor` · `ui-init` 이 응답 없는 서버에 120초 대기**: 원인은 메타데이터 GET 이 생성용 `request_timeout_ms`(기본 120초)를 그대로 쓴 것. `metadata_timeout_ms()` = `request_timeout_ms` 를 1~20초로 묶는다(`METADATA_TIMEOUT_MS = 20_000` — 데스크톱 헤더의 모델 조회 상한과 같은 값; 목록 조회는 생성이 아니다. `--timeout` 이 더 짧으면 그 값). 시간 초과(연결 시간 초과 제외)는 "error sending request" 대신 "timed out after 20s waiting for … (the server accepted the connection but did not answer)" 로 말한다. `ui-init` 이 실패해도 exit 0 으로 화면 페이로드를 내는 기존 설계는 그대로(이제 최대 약 20초).
+- **RC-13 (`P2` · `provider.rs` · `agent.rs` 재시도 루프) 응답 헤더 없는 서버에 902초**: 판단 — 첫 시도는 설정값(기본 300초) 그대로 기다린다(모델을 올리는 중인 서버 보호). 그 동안 **응답 헤더가 한 바이트도 없었다면** 재시도는 "살아났는가" 만 보면 되므로 헤더 대기를 `SILENT_RETRY_HEADER_TIMEOUT_MS = 30_000` 으로 줄인다(`header_wait_limit_ms`). 헤더 대기 시간 초과 오류에 `no response headers` 표식을 붙여 재시도 루프가 알아보고 `Provider::set_retry_after_silence` 로 다음 시도에만 적용, 성공 · 다른 실패 뒤에는 해제(매 턴 첫 시도는 전체 대기). 헤더가 온 뒤의 첫 토큰 대기 · 스트림 중 멈춤은 줄이지 않았다(긴 프롬프트를 처리 중인 느린 서버 보호). 사용자가 명시한 0(무제한)은 그대로. 기본 설정 최악: 300 + 30 + 30 초 + 재시도 지연 ≈ 6분(예전 902초 ≈ 15분, 스트림 중 멈춤 경로의 362초와 비슷한 수준). 재시도 횟수는 바꾸지 않았다.
+- **RC-14 (`P2` · `tty.rs`) `--terminal` 질문의 이중 번호**: 문구 조립을 `format_question_prompt()` 로 떼고 선택지마다 번호를 한 번만(`\n  1. a\n  2. b\n  [기본: a] `) 찍는다.
+- **덧붙인 작은 것 (`main.rs`)**: `--terminal` 실행에도 "AUTO 모드 + 비대화형 환경 — 승인 카드 없이 실행됩니다" 를 찍던 조건에 `args.terminal` 을 대화형으로 넣었다(터미널 모드는 stdin 으로 카드에 답한다).
+
+### 조사만 하고 고치지 않은 것 (사소 항목)
+
+- 조종 파일 Stop 의 exit 0(stopReason `aborted`): help 의 130 은 "interrupted (Ctrl+C)" 이고, 엔진은 `aborted` 를 일부러 실패로 세지 않는다(`!success && stop_reason != "aborted"`) — 호스트가 보낸 정상 중지. 의도된 동작으로 보고 그대로 둠.
+- 조종 파일로 큐에 든 `/cancel` → `unknown-command` exit 1: 중지 명령 번역은 호스트 몫이다(데스크톱 · VS 2022 가 `is_stop_command`/`IsStopCommand` 로 이미 번역 — 원본도 호스트 쪽 규칙). 엔진 쪽 결함 아님.
+- 손상 세션 파일 백업 2개(`session.rs::read_store` 의 `*.corrupt-<ts>.bak` · `agent.rs::save_history_delta` 의 `*.json.corrupted.<ms>`): 두 경로가 서로 다른 시점(읽기 · 저장)에 독립적으로 백업한다. 하나로 합치려면 두 경로의 순서 · 실패 갈래를 같이 바꿔야 해 2분짜리 변경이 아니라 그대로 둠.
+
+### 검증
+
+- 신규 회귀 시험 19건(전부 통과):
+  - 실제 바이너리(`engine/tests/qa4_cli.rs`, 데이터 · 로그 · 홈 임시 폴더 샌드박스): `rc6_interactive_control_without_a_control_file_exits_2_before_any_request` · `rc11_session_path_that_is_a_folder_exits_2_before_any_request`(둘 다 exit 2 + 모델 서버 연결 0건) · `rc12_models_against_a_silent_server_ends_in_about_20s_and_says_timed_out`(연결만 받는 소켓, exit 1, 40초 미만, "timed out").
+  - `run_command` 실경로 + 가짜 SSE 서버(`agent.rs`): `rc1_rc5_unanswerable_question_resolves_at_once_and_answer_flag_wins`(기본 상한 300초 그대로 두고 20초 안에 "red", `--answer green` → "green", 조종 채널 있으면 1.5초 상한까지 기다림) · `rc3_rc4_plain_control_file_and_string_prompt_entries_are_run`(데몬 실행에 조종 파일 경로 자체로 `{"prompts":["follow one"]}` → 2번째 턴 실행, 파일 삭제, 같은 경로의 shutdown 으로 종료) · `rc2_stop_during_a_foreground_delegate_reaches_the_sub_agent`(하위 에이전트의 30초 지연 응답 · `Start-Sleep 30` 두 변형 모두 Stop 후 8초 안에 종료, 하위 에이전트 추가 모델 요청 0건) · `rc7_stagnated_goal_reports_failure` · `rc9_force_undo_with_nothing_left_is_a_clean_no_op` · `rc10_missing_required_parameters_are_refused_for_bash_and_delegate_task`(하위 에이전트 요청 0건, `agents.json` 없음).
+  - 단위: `control::tests::rc3_plain_control_file_is_a_pending_message_and_an_abort_there_is_seen` · `p16_admission::tests::rc4_string_prompt_entries_are_queued_not_dropped` · `p18_compact::tests::rc8_concurrent_agent_records_are_not_lost`(수정 단계 안 80ms 대기로 경쟁 강제) · `args::tests::rc6_rc11_run_option_combinations_are_validated_up_front` · `provider::tests::rc12_metadata_timeout_is_bounded_and_honors_a_shorter_request_timeout` · `provider::tests::rc12_list_models_against_a_silent_server_times_out_quickly_and_says_so` · `provider::tests::rc13_header_wait_shrinks_only_on_a_retry_after_silence` · `provider::tests::rc13_retry_after_silence_waits_for_headers_only_30s`(설정 120초, 재시도 표식 → 30초에 `no response headers`) · `tty::tests::rc14_question_prompt_numbers_each_choice_once`.
+- `cargo build -p connect-engine --release`: EXIT 0. 경고 42건은 전부 기존 것(바꾼 줄에서 나온 경고 0건). `cargo check -p connect-desktop -p connect-harness`: EXIT 0.
+- `cargo test -p connect-engine --no-fail-fast`: lib **972 passed / 1 failed** — 실패 1건은 기존 플레이키 `mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default`(전체 동시 실행 부하), 단독 재실행 3/3 통과. bin 1/1, `tests/qa4_cli.rs` 3/3, doc 0.
+- `codemap.md`: 핵심 프로토콜의 조종 파일 줄(경로 자체도 읽음)과 `engine/tests/` 표에 `qa4_cli.rs` 행을 고쳤다. 버전/VSIX/`dist/` 변경 없음. 커밋 없음.
+
+## 2026-12-03 — 실행 QA 4차 전체(엔진 RC-1~RC-14 + 데스크톱 RD-3·RD-4) 통합 검증 — 사용자 지시
+
+RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~RC-14(엔진 CLI)를 모두 고친 뒤 "전체 수정 진행" 지시에 따라 통합 검증했다. 추가 코드 수정은 RD-3·RD-4 2건(아래) 외엔 없음.
+
+### RD-3·RD-4 수정 (데스크톱, 내가 직접)
+
+- **RD-3 (P2) 스킬 창에 지난 실패 문구가 남음**: `overlay.js::connectSkillUpdate`(디스크 기준 새 목록이 올 때마다 호출)가 체크 표시만 갱신하고 상태줄은 그대로 뒀다. 맨 앞에 `setStatus("", false)`를 추가 — 이번이 실패라면 뒤따르는 `settingsSaved`가 다시 채운다(D-8 순서: redraw가 오류 안내보다 항상 먼저 온다).
+- **RD-4 (P2) 프로필 추가 버튼 문구가 체크박스를 안 따라감**: `pApplyCheck`에 `change` 리스너를 추가해 add 모드에서만 체크 여부에 따라 "서버 추가 및 적용"/"서버 추가"로 바꾼다(수정 모드 문구 "수정 내용 저장"은 적용 여부를 말하지 않아 그대로 둠).
+- 검증: `node --check overlay.js` 통과. JS 전용 변경이라 cargo 테스트 대상 아님.
+
+### 통합 검증
+
+- `cargo build --release`(워크스페이스 전체): EXIT 0, 기존 경고만.
+- `cargo test --workspace --no-fail-fast --release`: 2건 실패 — `mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default` · `close_forward::tests::a_stray_window_with_an_unrelated_class_name_is_also_disowned` — QA 3차 때와 동일한 "동시 cargo 실행 자원 경합" 플레이키, 둘 다 단독 재실행 시 통과 확인(회귀 아님).
+- `connect-harness.exe` 46개 시나리오: **44 PASS, 2 FAIL** — QA 3차에서 이미 "오늘 수정분과 무관한 기존 하네스 픽스처/정책 불일치"로 확인된 바로 그 2건(`permission card rendered`, `a NEW card appeared before stopping`)과 동일. RC-1~RC-14 수정이 여기 영향을 주지 않았음을 재확인.
+- **발견(수정하지 않음)**: QA4 CLI 수정 에이전트가 `.gitignore:24`(`**/*Tests/`)가 Windows의 대소문자 무시로 `engine/tests/`까지 걸러낸다는 것을 발견했다 — 신규 `engine/tests/qa4_cli.rs`와 `codemap.md`가 이미 언급하던 다른 `engine/tests/*.rs` 전부가 커밋 대상에서 빠지고 있었다는 뜻. `.gitignore` 수정은 이번 지시 범위 밖이라 건드리지 않음 — 사용자 확인 필요.
+- 버전/VSIX/`dist/` 변경 없음. 커밋·푸시 없음.

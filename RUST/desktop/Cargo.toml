@@ -21,6 +21,7 @@ anyhow = { workspace = true }
 uuid = { workspace = true }
 regex = { workspace = true }
 tokio = { workspace = true }
+base64 = { workspace = true }
 connect-engine = { path = "../engine" }
 wry = "0.57"
 tao = "0.35"

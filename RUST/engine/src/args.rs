@@ -572,6 +572,32 @@ impl CliArgs {
     }
 }
 
+impl CliArgs {
+    /// `run` 전에 하는 옵션 조합 · 경로 검사 (실패는 exit 2 — 모델 호출 전에).
+    ///
+    /// - RC-6(실행 QA 4차 2026-12-03): `--interactive-control` 은 답을 `--queue-control-file` 로
+    ///   받는다. 그 경로 없이 켜면 카드에 답할 방법이 없어 상한(기본 300초) 동안 그냥 멈췄다.
+    /// - RC-11: `--session` 이 폴더면 모델 답을 받은 **뒤** 저장에서 "액세스 거부" 로 죽어 답과
+    ///   json 의 summary 줄이 사라졌다. 보내기 전에 거절한다.
+    pub fn validate_run_options(&self) -> Result<(), CliArgumentError> {
+        if self.interactive_control && self.control_file.is_none() {
+            return Err(CliArgumentError(
+                "--interactive-control needs --queue-control-file <path>: answers to permission and question cards are read from that file (see \"run --help\")."
+                    .to_string(),
+            ));
+        }
+        if let Some(session) = &self.session {
+            if session.is_dir() {
+                return Err(CliArgumentError(format!(
+                    "--session must be a file path, but this is a folder: {}",
+                    session.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 값이 필요한 옵션 — 값이 없거나, 비었거나, 다음 옵션이면 거절한다.
 ///
 /// 받아들이면 스크립트의 빈 변수가 기본 설정(다른 모델 · 서버 · 폴더)의 실행이 된다(BUG-013).
@@ -648,6 +674,27 @@ mod tests {
         assert_eq!(a.output_format, "webview");
         assert!(a.interactive_control);
         assert_eq!(a.cwd.as_ref().unwrap(), std::path::Path::new("/tmp/ws"));
+    }
+
+    /// RC-6 · RC-11(실행 QA 4차): 조종 파일 없는 `--interactive-control`, 폴더인 `--session` 은
+    /// 모델을 부르기 전에 거절한다.
+    #[test]
+    fn rc6_rc11_run_option_combinations_are_validated_up_front() {
+        let ok = CliArgs::parse(&s(&["run", "hi", "--interactive-control", "--queue-control-file", "/tmp/c.json"])).unwrap();
+        assert!(ok.validate_run_options().is_ok());
+        let missing = CliArgs::parse(&s(&["run", "hi", "--interactive-control"])).unwrap();
+        let e = missing.validate_run_options().unwrap_err();
+        assert!(e.0.contains("--queue-control-file"), "{}", e.0);
+
+        let dir = std::env::temp_dir().join(format!("connect-args-sessdir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        let as_dir = CliArgs::parse(&s(&["run", "hi", "--session", &d])).unwrap();
+        let e = as_dir.validate_run_options().unwrap_err();
+        assert!(e.0.contains("folder"), "{}", e.0);
+        let f = dir.join("session.json").to_string_lossy().into_owned();
+        assert!(CliArgs::parse(&s(&["run", "hi", "--session", &f])).unwrap().validate_run_options().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

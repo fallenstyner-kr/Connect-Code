@@ -1756,6 +1756,14 @@
     edWrap.appendChild(ta);
     edWrap.appendChild(hlPre);
     body.appendChild(edWrap);
+    // 이미지 뷰어 — showMultiTabFileEditor 가 실제 화면 경로라 이미지 분기가 여기 있어야 한다.
+    var imgWrap = el("div", { class: "connect-dt-float-imgwrap", style: "display:none" });
+    var imgEl = el("img", { class: "connect-dt-float-img" });
+    imgEl.addEventListener("error", function () {
+      setMtStatus(ko ? "이미지를 표시할 수 없습니다." : "Could not render the image.", "Could not render the image.", true);
+    });
+    imgWrap.appendChild(imgEl);
+    body.appendChild(imgWrap);
     win.appendChild(body);
 
     // 하단 바
@@ -2053,6 +2061,8 @@
       extReload.style.display = t.deleted ? "none" : "";
 
       if (!t.ok) {
+        imgWrap.style.display = "none";
+        edWrap.style.display = "";
         ta.value = "";
         ta.readOnly = true;
         ta.style.display = "block";
@@ -2063,8 +2073,30 @@
         saveBtn.style.display = "none";
         modeBtn.style.display = "none";
         revertBtn.style.display = "none";
+        hlBtn.style.display = "none";
+        findBtn.style.display = "none";
         return;
       }
+
+      if (t.image) {
+        edWrap.style.display = "none";
+        findBar.classList.remove("is-open");
+        imgWrap.style.display = "flex";
+        imgEl.src = t.dataUrl || "";
+        imgEl.alt = t.name || "";
+        modeBadge.textContent = ko ? "🖼 이미지" : "🖼 Image";
+        modeBadge.className = "connect-desktop-badge is-muted";
+        saveBtn.style.display = "none";
+        modeBtn.style.display = "none";
+        revertBtn.style.display = "none";
+        forceBtn.style.display = "none";
+        hlBtn.style.display = "none";
+        findBtn.style.display = "none";
+        return;
+      }
+      imgWrap.style.display = "none";
+      edWrap.style.display = "";
+      findBtn.style.display = "inline-flex";
 
       if (ta.value !== t.content) ta.value = t.content;
       ta.readOnly = !t.editing;
@@ -2172,6 +2204,8 @@
         existing.truncated = Boolean(report.truncated);
         existing.lossy = Boolean(report.lossy);
         existing.readonly = Boolean(report.readonly);
+        existing.image = Boolean(report.image);
+        existing.dataUrl = report.dataUrl || null;
         if (!editable) existing.editing = false;
         existing.dirty = false;
         existing.conflict = false;
@@ -2197,6 +2231,8 @@
         truncated: Boolean(report.truncated),
         lossy: Boolean(report.lossy),
         readonly: Boolean(report.readonly),
+        image: Boolean(report.image),
+        dataUrl: report.dataUrl || null,
         editing: Boolean(editable && report.startEdit),
         highlight: !report.startEdit,
         origContent: text,

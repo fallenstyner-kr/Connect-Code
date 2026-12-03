@@ -1237,7 +1237,11 @@ fn run_desktop(ctx: &Ctx) {
             };
             for r in replies {
                 let control = desktop_control_file(&ctx_w.workspace);
-                let _ = dispatch_reply(&control, &r);
+                // D-6(QA 3차): 화면은 카드를 이미 닫았다 — 쓰기 실패를 버리면 엔진은 응답 대기 시간
+                // (기본 5분)이 끝날 때까지 아무 안내 없이 기다린다.
+                if let Err(e) = dispatch_reply(&control, &r) {
+                    let _ = eval_message(&proxy_w, &reply_failure_notice(&e.to_string()));
+                }
             }
             // D-05: 웹뷰 ready → 로컬 UI 상태/탐색기/모드를 즉시 반영하고 네트워크 조회는 백그라운드로 실행한다.
             let ready = {
@@ -1379,7 +1383,17 @@ fn run_desktop(ctx: &Ctx) {
             // BUG-008: 손상된 config.json 원클릭 백업(.bak) 후 기본값 복구.
             for _ in take_messages(&ctx_w.ipc, &["desktop:recoverCorruptConfig"]) {
                 let bak_path = format!("{}.bak-{}", ctx_w.config_file, connect_engine::session::epoch_secs());
-                let _ = std::fs::copy(&ctx_w.config_file, &bak_path);
+                // D-2(QA 3차): 백업이 실패했는데 기본값으로 덮어쓰면 원본이 영영 사라진다 — 백업에
+                // 성공했을 때만 복구한다. 원본 파일이 아예 없으면 지킬 것이 없으니 그대로 진행한다.
+                let backup = if std::path::Path::new(&ctx_w.config_file).exists() {
+                    std::fs::copy(&ctx_w.config_file, &bak_path).map(|_| ())
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = backup {
+                    let _ = eval_message(&proxy_w, &notice(&tr!("설정 백업({bak_path})에 실패해 복구를 멈췄습니다. 원본 설정은 그대로 두었습니다: {e}", "Recovery stopped: the settings backup ({bak_path}) failed. The original settings were left as they were: {e}"), &tr!("설정 복구", "Settings recovery"), "warning"));
+                    continue;
+                }
                 let default = serde_json::json!({
                     "engine": "openai-compat",
                     "baseUrl": "http://127.0.0.1:8000/v1",
@@ -1400,7 +1414,8 @@ fn run_desktop(ctx: &Ctx) {
                             "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onConfigCorrupt",
                             &Value::Null,
                         );
-                        send_header(&ctx_w, &proxy_w);
+                        // D-7(QA 3차): 모델 조회(최대 20초)는 IPC 워커 밖에서 — 그동안 중지·승인 응답이 막힌다.
+                        spawn_send_header(&ctx_w, &proxy_w);
                         spawn_workspace_tree(&ctx_w, &proxy_w);
                         let _ = eval_message(&proxy_w, &notice(&tr!("손상된 설정을 백업({bak_path})하고 기본값으로 복구했습니다.", "The damaged settings were backed up ({bak_path}) and reset to defaults."), &tr!("설정 복구", "Settings recovery"), "info"));
                     }
@@ -1421,7 +1436,11 @@ fn run_desktop(ctx: &Ctx) {
                 found
             };
             for s in selects {
-                let _ = apply_select(&ctx_w.config_file, &s);
+                // D-5(QA 3차): 저장 실패를 버리면 화면만 새 값으로 바뀌고 실제로는 저장되지 않는다.
+                if let Err(e) = apply_select(&ctx_w.config_file, &s) {
+                    let _ = eval_message(&proxy_w, &notice(&tr!("선택을 설정 파일에 저장하지 못했습니다: {e}", "Could not save the selection to the settings file: {e}"), &tr!("설정", "Settings"), "warning"));
+                    continue;
+                }
                 // BUG-016: 모델 드롭다운 변경 시 상단 연결 상태 칩에도 새 모델명을 즉시 반영한다.
                 if s["type"] == "modelSelected" {
                     if let Some(m) = s["model"].as_str().filter(|v| !v.trim().is_empty()) {
@@ -1580,7 +1599,8 @@ fn run_desktop(ctx: &Ctx) {
                             "window.__connectDesktop && window.__connectDesktop.settingsSaved",
                             &serde_json::json!({ "applied": applied, "rejected": rejected }),
                         );
-                        send_header(&ctx_w, &proxy_w);
+                        // D-7(QA 3차): 모델 조회는 IPC 워커 밖에서.
+                        spawn_send_header(&ctx_w, &proxy_w);
                         let _ = eval_message(&proxy_w, &output_visibility_message(&ctx_w.config_file));
                         let _ = eval_message(
                             &proxy_w,
@@ -1888,21 +1908,23 @@ fn run_desktop(ctx: &Ctx) {
                     );
                 });
             }
+            // D-1(QA 3차): 아래 프로필 4종은 저장 뒤 엔진을 다시 띄운다 — 실행 중이면 저장 전에 거절한다.
+            // D-7(QA 3차): 헤더 · 프로필 창 갱신(모델 조회, 최대 20초)은 백그라운드에서 한다.
             for m in take_messages(&ctx_w.ipc, &["desktop:selectProfile"]) {
                 if let Some(name) = m["name"].as_str() {
+                    if let Some(reason) = busy_change_refusal(&ctx_w) {
+                        let _ = eval_message(&proxy_w, &notice(&reason, &tr!("프로필", "Profile"), "warning"));
+                        let _ = eval_call(
+                            &proxy_w,
+                            "window.__connectDesktop && window.__connectDesktop.settingsSaved",
+                            &serde_json::json!({ "applied": [], "rejected": [reason] }),
+                        );
+                        continue;
+                    }
                     match select_profile(&ctx_w.config_file, name) {
                         Ok(()) => {
                             shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
-                            let models = send_header(&ctx_w, &proxy_w);
-                            let mut pv = profiles_view(&ctx_w.config_file, &ctx_w.workspace);
-                            pv["availableModels"] = Value::Array(models.into_iter().map(Value::String).collect());
-                            // 그 사이에 창을 닫았으면 다시 열지 않는다.
-                            pv["onlyIfOpen"] = Value::Bool(true);
-                            let _ = eval_call(
-                                &proxy_w,
-                                "window.__connectDesktop && window.__connectDesktop.openProfiles",
-                                &pv,
-                            );
+                            spawn_profiles_refresh(&ctx_w, &proxy_w);
                             let _ = eval_message(&proxy_w, &notice(&tr!("서버 프로필 '{name}'을(를) 적용했습니다.", "Server profile '{name}' applied."), &tr!("프로필", "Profile"), "info"));
                         }
                         Err(err) => {
@@ -1916,19 +1938,19 @@ fn run_desktop(ctx: &Ctx) {
                 }
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:updateProfile"]) {
+                if let Some(reason) = busy_change_refusal(&ctx_w) {
+                    let _ = eval_message(&proxy_w, &notice(&reason, &tr!("프로필", "Profile"), "warning"));
+                    let _ = eval_call(
+                        &proxy_w,
+                        "window.__connectDesktop && window.__connectDesktop.settingsSaved",
+                        &serde_json::json!({ "applied": [], "rejected": [reason] }),
+                    );
+                    continue;
+                }
                 match update_profile(&ctx_w.config_file, &ctx_w.workspace, &m) {
                     Ok(name) => {
                         shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
-                        let models = send_header(&ctx_w, &proxy_w);
-                        let mut pv = profiles_view(&ctx_w.config_file, &ctx_w.workspace);
-                        pv["availableModels"] = Value::Array(models.into_iter().map(Value::String).collect());
-                        // 그 사이에 창을 닫았으면 다시 열지 않는다.
-                        pv["onlyIfOpen"] = Value::Bool(true);
-                        let _ = eval_call(
-                            &proxy_w,
-                            "window.__connectDesktop && window.__connectDesktop.openProfiles",
-                            &pv,
-                        );
+                        spawn_profiles_refresh(&ctx_w, &proxy_w);
                         let _ = eval_message(&proxy_w, &notice(&tr!("프로필 '{name}'을(를) 수정했습니다.", "Profile '{name}' updated."), &tr!("프로필", "Profile"), "info"));
                     }
                     Err(err) => {
@@ -1941,20 +1963,25 @@ fn run_desktop(ctx: &Ctx) {
                 }
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:addProfile"]) {
+                if let Some(reason) = busy_change_refusal(&ctx_w) {
+                    let _ = eval_message(&proxy_w, &notice(&reason, &tr!("프로필", "Profile"), "warning"));
+                    let _ = eval_call(
+                        &proxy_w,
+                        "window.__connectDesktop && window.__connectDesktop.settingsSaved",
+                        &serde_json::json!({ "applied": [], "rejected": [reason] }),
+                    );
+                    continue;
+                }
                 match add_profile(&ctx_w.config_file, &ctx_w.workspace, &m) {
                     Ok(name) => {
-                        shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
-                        let models = send_header(&ctx_w, &proxy_w);
-                        let mut pv = profiles_view(&ctx_w.config_file, &ctx_w.workspace);
-                        pv["availableModels"] = Value::Array(models.into_iter().map(Value::String).collect());
-                        // 그 사이에 창을 닫았으면 다시 열지 않는다.
-                        pv["onlyIfOpen"] = Value::Bool(true);
-                        let _ = eval_call(
-                            &proxy_w,
-                            "window.__connectDesktop && window.__connectDesktop.openProfiles",
-                            &pv,
-                        );
-                        let _ = eval_message(&proxy_w, &notice(&tr!("프로필 '{name}'을(를) 추가하고 전환했습니다.", "Profile '{name}' added and activated."), &tr!("프로필", "Profile"), "info"));
+                        // D-9(QA 3차): "저장 후 바로 적용" 을 끄고 추가하면 활성 프로필이 그대로다 —
+                        // 엔진을 다시 띄우지 않고, "전환했습니다" 라고도 하지 않는다.
+                        let apply_now = add_profile_applies_now(&m);
+                        if apply_now {
+                            shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
+                        }
+                        spawn_profiles_refresh(&ctx_w, &proxy_w);
+                        let _ = eval_message(&proxy_w, &notice(&added_profile_message(&name, apply_now), &tr!("프로필", "Profile"), "info"));
                     }
                     Err(err) => {
                         let _ = eval_call(
@@ -1967,19 +1994,19 @@ fn run_desktop(ctx: &Ctx) {
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:deleteProfile"]) {
                 if let Some(name) = m["name"].as_str() {
+                    if let Some(reason) = busy_change_refusal(&ctx_w) {
+                        let _ = eval_message(&proxy_w, &notice(&reason, &tr!("프로필", "Profile"), "warning"));
+                        let _ = eval_call(
+                            &proxy_w,
+                            "window.__connectDesktop && window.__connectDesktop.settingsSaved",
+                            &serde_json::json!({ "applied": [], "rejected": [reason] }),
+                        );
+                        continue;
+                    }
                     match delete_profile(&ctx_w.config_file, name) {
                         Ok(()) => {
                             shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
-                            let models = send_header(&ctx_w, &proxy_w);
-                            let mut pv = profiles_view(&ctx_w.config_file, &ctx_w.workspace);
-                            pv["availableModels"] = Value::Array(models.into_iter().map(Value::String).collect());
-                            // 그 사이에 창을 닫았으면 다시 열지 않는다.
-                            pv["onlyIfOpen"] = Value::Bool(true);
-                            let _ = eval_call(
-                                &proxy_w,
-                                "window.__connectDesktop && window.__connectDesktop.openProfiles",
-                                &pv,
-                            );
+                            spawn_profiles_refresh(&ctx_w, &proxy_w);
                         }
                         Err(err) => {
                             let _ = eval_call(
@@ -2045,12 +2072,13 @@ fn run_desktop(ctx: &Ctx) {
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:removeSkillPath"]) {
                 if let Some(sp) = m["path"].as_str() {
-                    let _ = remove_skill_path(&ctx_w.config_file, sp);
+                    let saved = remove_skill_path(&ctx_w.config_file, sp);
                     let _ = eval_call(
                         &proxy_w,
                         "window.__connectDesktop && window.__connectDesktop.openSkills",
                         &skills_view(&ctx_w.config_file, &ctx_w.workspace),
                     );
+                    report_skill_save_error(&proxy_w, saved);
                 }
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:updateSkillPath"]) {
@@ -2077,22 +2105,24 @@ fn run_desktop(ctx: &Ctx) {
                 let name = m["name"].as_str().unwrap_or("").trim();
                 let enabled = m["enabled"].as_bool().unwrap_or(true);
                 if !name.is_empty() {
-                    let _ = set_skill_enabled(&ctx_w.config_file, name, enabled);
+                    let saved = set_skill_enabled(&ctx_w.config_file, name, enabled);
                     let _ = eval_call(
                         &proxy_w,
                         "window.__connectDesktop && window.__connectDesktop.openSkills",
                         &skills_view(&ctx_w.config_file, &ctx_w.workspace),
                     );
+                    report_skill_save_error(&proxy_w, saved);
                 }
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:setAllSkillsEnabled"]) {
                 let enabled = m["enabled"].as_bool().unwrap_or(true);
-                let _ = set_all_skills_enabled(&ctx_w.config_file, &ctx_w.workspace, enabled);
+                let saved = set_all_skills_enabled(&ctx_w.config_file, &ctx_w.workspace, enabled);
                 let _ = eval_call(
                     &proxy_w,
                     "window.__connectDesktop && window.__connectDesktop.openSkills",
                     &skills_view(&ctx_w.config_file, &ctx_w.workspace),
                 );
+                report_skill_save_error(&proxy_w, saved);
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:createSkill"]) {
                 match create_skill(&ctx_w.workspace, &m) {
@@ -2453,20 +2483,12 @@ fn run_desktop(ctx: &Ctx) {
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:removeTrustRule"]) {
                 let scope = m["scope"].as_str().unwrap_or("");
-                let view = diff_undo::remove_trust_rule(&ctx_w.workspace, scope);
-                let _ = eval_call(
-                    &proxy_w,
-                    "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openTrustRules",
-                    &view,
-                );
+                let result = diff_undo::remove_trust_rule(&ctx_w.workspace, scope);
+                send_trust_rules_result(&ctx_w, &proxy_w, result);
             }
             if !take_messages(&ctx_w.ipc, &["desktop:clearTrustRules"]).is_empty() {
-                let view = diff_undo::clear_trust_rules(&ctx_w.workspace);
-                let _ = eval_call(
-                    &proxy_w,
-                    "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openTrustRules",
-                    &view,
-                );
+                let result = diff_undo::clear_trust_rules(&ctx_w.workspace);
+                send_trust_rules_result(&ctx_w, &proxy_w, result);
             }
 
             // B-5: 프롬프트 라이브러리
@@ -2518,7 +2540,18 @@ fn run_desktop(ctx: &Ctx) {
             for m in take_messages(&ctx_w.ipc, &["desktop:approveMcp"]) {
                 approve_mcp_server(&ctx_w, m["name"].as_str().unwrap_or(""));
             }
+            // D-1(QA 3차): 아래 MCP 4종은 저장 뒤 엔진을 다시 띄운다 — 실행 중이면 저장 전에 거절한다.
             for m in take_messages(&ctx_w.ipc, &["desktop:saveMcpServer"]) {
+                if let Some(reason) = busy_change_refusal(&ctx_w) {
+                    // 편집 중인 폼은 그대로 두고(다시 그리지 않는다) 폼에 사유를 띄운다.
+                    let _ = eval_call(
+                        &proxy_w,
+                        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onMcpSaveError",
+                        &serde_json::json!({ "error": reason }),
+                    );
+                    let _ = eval_message(&proxy_w, &notice(&reason, "MCP", "warning"));
+                    continue;
+                }
                 match mcp_brain::mcp_save_server(&ctx_w.config_file, &m) {
                     Ok(view) => {
                         shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
@@ -2541,6 +2574,10 @@ fn run_desktop(ctx: &Ctx) {
             for m in take_messages(&ctx_w.ipc, &["desktop:toggleMcpServer"]) {
                 let nm = m["name"].as_str().unwrap_or("");
                 let en = m["enabled"].as_bool().unwrap_or(true);
+                if let Some(reason) = busy_change_refusal(&ctx_w) {
+                    let _ = eval_message(&proxy_w, &notice(&reason, "MCP", "warning"));
+                    continue;
+                }
                 // SX-3(코드감사 2026-12-02): 실패를 삼키면 버튼 클릭이 조용히 아무 일도 안 한 것처럼 보인다.
                 match mcp_brain::mcp_toggle_server(&ctx_w.config_file, nm, en) {
                     Ok(view) => {
@@ -2558,6 +2595,18 @@ fn run_desktop(ctx: &Ctx) {
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:setMcpEnabled"]) {
                 let en = m["enabled"].as_bool().unwrap_or(true);
+                if let Some(reason) = busy_change_refusal(&ctx_w) {
+                    let _ = eval_message(&proxy_w, &notice(&reason, "MCP", "warning"));
+                    // 화면의 전체 켜기/끄기 체크는 이미 바뀌어 있다 — 디스크 기준으로 되돌려 그린다.
+                    let mut view = mcp_brain::mcp_view_with_workspace(&ctx_w.config_file, Some(&ctx_w.workspace));
+                    view["live"] = Value::Array(ctx_w.mcp_host.get().map(|h| h.snapshot()).unwrap_or_default());
+                    let _ = eval_call(
+                        &proxy_w,
+                        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openMcpDashboard",
+                        &view,
+                    );
+                    continue;
+                }
                 match mcp_brain::mcp_set_global_enabled(&ctx_w.config_file, en) {
                     Ok(view) => {
                         shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
@@ -2574,6 +2623,10 @@ fn run_desktop(ctx: &Ctx) {
             }
             for m in take_messages(&ctx_w.ipc, &["desktop:deleteMcpServer"]) {
                 let nm = m["name"].as_str().unwrap_or("");
+                if let Some(reason) = busy_change_refusal(&ctx_w) {
+                    let _ = eval_message(&proxy_w, &notice(&reason, "MCP", "warning"));
+                    continue;
+                }
                 match mcp_brain::mcp_delete_server(&ctx_w.config_file, nm) {
                     Ok(view) => {
                         shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
@@ -3410,12 +3463,17 @@ fn enqueue_or_steer_running(
     match mode {
         "inject" => {
             let control_file = desktop_control_file(&ctx.workspace);
-            let _ = connect_engine::control::write_prompt_with_id(
+            // D-6(QA 3차): 쓰기에 실패하면 입력이 그대로 사라졌다 — 알리고 입력창에 되돌린다.
+            if let Err(e) = connect_engine::control::write_prompt_with_id(
                 &control_file,
                 assembled_text,
                 "inject",
                 prompt_id.as_deref(),
-            );
+            ) {
+                for msg in inject_failure_messages(display_text, &e.to_string()) {
+                    let _ = eval_message(proxy, &msg);
+                }
+            }
         }
         "abort-redirect" => {
             interrupt_and_run_now(ctx, proxy, assembled_text, prompt_id.as_deref());
@@ -4187,6 +4245,65 @@ fn clear_pending_draft(workspace: &str) {
 /// 헤더(모드 · 모델 목록)를 서버의 모델 목록과 설정 파일의 현재 값으로 채운다.
 /// 먼저 `fetch_models` + `resolve_and_sync_model` 을 실행해 모델이 비어 있으면 자동 선택한 뒤
 /// `init` 과 `modelsList` 를 순서대로 보내 `#modelSelect` 가 빈 값으로 덮어써지지 않게 한다.
+/// D-7(QA 3차): `send_header` 는 엔진 `models` 를 불러 최대 20초 걸린다. IPC 워커가 직접 부르면
+/// 그동안 중지 · 승인 응답 · 탐색기 같은 다른 지시가 전부 밀린다 — 백그라운드에서 돌린다
+/// (`saveSettings` 의 기존 처리와 같은 방식).
+fn spawn_send_header(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    let ctx = ctx.clone();
+    let proxy = proxy.clone();
+    thread::spawn(move || {
+        send_header(&ctx, &proxy);
+    });
+}
+
+/// D-7(QA 3차): 프로필 저장 · 전환 뒤의 헤더 갱신과 프로필 창 다시 그리기를 백그라운드에서 한다.
+/// 프로필 창은 서버 모델 목록이 필요해 `send_header` 를 기다려야 하므로 둘을 같은 스레드에 둔다.
+fn spawn_profiles_refresh(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    let ctx = ctx.clone();
+    let proxy = proxy.clone();
+    thread::spawn(move || {
+        let models = send_header(&ctx, &proxy);
+        let mut pv = profiles_view(&ctx.config_file, &ctx.workspace);
+        pv["availableModels"] = Value::Array(models.into_iter().map(Value::String).collect());
+        // 그 사이에 창을 닫았으면 다시 열지 않는다.
+        pv["onlyIfOpen"] = Value::Bool(true);
+        let _ = eval_call(
+            &proxy,
+            "window.__connectDesktop && window.__connectDesktop.openProfiles",
+            &pv,
+        );
+    });
+}
+
+/// D-1(QA 3차): 엔진을 다시 띄우는 설정 변경(프로필 · MCP)을 실행 중에 받으면 거절할 사유.
+/// `shutdown_warm_engine` 은 kill 전에 `engine_busy` 를 끄므로, 실행 중에 부르면 답변이 안내 없이
+/// 끊기고 "실행 중" 표시가 남는다. `loadSession` · `newChat` · `deleteSession` 과 같은 규칙이다.
+fn busy_change_refusal(ctx: &Ctx) -> Option<String> {
+    engine_is_generating(ctx).then(|| {
+        tr!(
+            "실행 중에는 바꿀 수 없습니다. 먼저 중지하세요.",
+            "Cannot change this while a run is active. Stop it first."
+        )
+    })
+}
+
+/// D-4(QA 3차): 신뢰 규칙 삭제 결과를 화면에 보낸다. 저장에 실패하면 경고를 띄우고 목록은
+/// **디스크 기준**으로 다시 그린다 — 지워지지 않은 규칙이 화면에서만 사라지면 안 된다.
+fn send_trust_rules_result(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>, result: Result<Value, String>) {
+    let view = match result {
+        Ok(view) => view,
+        Err(err) => {
+            let _ = eval_message(proxy, &notice(&err, &tr!("신뢰 규칙", "Trust rules"), "warning"));
+            diff_undo::trust_rules_view(&ctx.workspace)
+        }
+    };
+    let _ = eval_call(
+        proxy,
+        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openTrustRules",
+        &view,
+    );
+}
+
 fn send_header(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) -> Vec<String> {
     *ctx.last_models_fetch_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     let (models, fetch_err) = fetch_models_detailed(&ctx.engine_bin, &ctx.config_file, &ctx.workspace);
@@ -4775,6 +4892,32 @@ fn dispatch_reply(control: &std::path::Path, m: &Value) -> std::io::Result<()> {
     }
 }
 
+/// D-6(QA 3차): 승인 · 질문 응답을 조종 파일에 쓰지 못했을 때의 안내. 카드는 이미 닫혀 다시 누를 수
+/// 없으므로, 엔진이 기다리는 동안 무엇을 하면 되는지(중지 후 다시 실행)를 알린다.
+fn reply_failure_notice(err: &str) -> Value {
+    notice(
+        &tr!(
+            "응답을 엔진에 전달하지 못했습니다: {err}\n엔진은 응답 대기 시간이 끝날 때까지 기다린 뒤 기본 결정으로 처리합니다. 기다리지 않으려면 중지한 뒤 다시 실행하세요.",
+            "Could not deliver your response to the engine: {err}\nThe engine will wait until its response timeout and then use the default decision. To skip the wait, stop the run and try again."
+        ),
+        &tr!("응답 전달 실패", "Response not delivered"),
+        "warning",
+    )
+}
+
+/// D-6(QA 3차): 실행 중 "지금 반영"(inject) 지시를 쓰지 못했을 때 — 안내와 함께 입력을 입력창에
+/// 되돌린다(엔진 실행 실패 때의 `focusInput` · `restoreText` 와 같은 방식).
+fn inject_failure_messages(text: &str, err: &str) -> Vec<Value> {
+    let reason = tr!(
+        "입력을 실행 중인 작업에 전달하지 못했습니다: {err}\n입력창에 되돌렸습니다. 다시 보내 주세요.",
+        "Could not deliver your input to the running task: {err}\nIt was put back in the input box. Please send it again."
+    );
+    vec![
+        notice(&reason, &tr!("전달 실패", "Not delivered"), "warning"),
+        serde_json::json!({ "type": "focusInput", "restoreText": text, "notice": reason }),
+    ]
+}
+
 /// 민감한 비밀 키 판정 — `maxTokens`/`tokenBudget`/`apiKeyRef` 같은 일반 설정은 가리지 않는다.
 fn is_secret_key(key: &str) -> bool {
     let leaf = key.rsplit('.').next().unwrap_or(key).to_lowercase();
@@ -5144,6 +5287,10 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
     // 함수들은 `config_file::lock()` 을 쥐지 않는다(재진입하면 그대로 멈춘다 — 이 주석을
     // 지우기 전에 반드시 다시 확인할 것).
     let _guard = config_file::lock();
+    // D-2(QA 3차): 손상된 파일을 거의 빈 설정으로 덮어쓰지 않는다 — 아무것도 바꾸지 않고 사유를 돌려준다.
+    if let Err(err) = ensure_config_writable(config_file) {
+        return (Vec::new(), vec![err]);
+    }
     let mut cfg = read_config_json(config_file);
     connect_engine::config::expand_dotted_keys(&mut cfg);
     adopt_legacy_generation_keys(&mut cfg);
@@ -5285,7 +5432,17 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
             applied.push("apiKey".to_string());
         }
     }
-    let _ = config_file::replace(config_file, &cfg.to_string());
+    // D-3(QA 3차): 쓰기 결과를 버리면 화면은 "저장했습니다" 후 창을 닫고, 엔진은 옛 설정으로
+    // 다시 뜬다. 실패하면 이번에 적용하려던 키를 전부 거절 목록으로 옮긴다 — `applied` 가 비면
+    // 호출자는 엔진 재시작·작업 폴더 전환도 하지 않는다.
+    if let Err(e) = config_file::replace(config_file, &cfg.to_string()) {
+        rejected.push(tr!(
+            "설정 파일에 쓰지 못했습니다 ({}): {e}",
+            "Could not write the settings file ({}): {e}",
+            applied.join(", ")
+        ));
+        applied.clear();
+    }
     (applied, rejected)
 }
 
@@ -5360,7 +5517,14 @@ fn apply_select(config_file: &str, m: &Value) -> std::io::Result<()> {
     let Some(v) = m[key].as_str() else { return Ok(()) };
     let _guard = config_file::lock();
     let raw = std::fs::read_to_string(config_file)?;
-    let mut cfg: Value = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
+    // D-5(QA 3차): 다른 설정 읽기(`read_config_json` · `detect_corrupt_config`)처럼 BOM 을 떼고 읽는다.
+    // PowerShell 5.1 `Out-File -Encoding utf8` 로 저장한 파일은 BOM 이 붙어 여기서만 늘 실패했다.
+    let mut cfg: Value =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(std::io::Error::other)?;
+    if !cfg.is_object() {
+        // 배열 등에 키로 값을 넣으면 패닉한다 — 쓰지 않고 실패로 돌려준다.
+        return Err(std::io::Error::other("config.json top level is not a JSON object"));
+    }
     cfg[key] = serde_json::json!(v);
     if key == "model" && !v.trim().is_empty() {
         let active_name = cfg["activeProfile"]
@@ -5412,6 +5576,20 @@ fn configured_ui_locale(config_file: &str) -> Option<&'static str> {
         Some("ko") => Some("ko-KR"),
         Some("en") => Some("en-US"),
         _ => None,
+    }
+}
+
+/// D-2(QA 3차, 2026-12-03): `read_config_json` 은 손상된 파일을 `{}` 로 읽는다 — 그 값에 바뀐
+/// 키 하나만 얹어 통째로 저장하면 프로필·MCP 서버·나머지 설정이 백업 없이 사라진다.
+/// 설정 파일을 "읽고-고치고-통째로 쓰는" 경로는 쓰기 전에 이것을 부른다
+/// (`apply_think_mode`/`resolve_and_sync_model` 과 같은 `detect_corrupt_config` 판정).
+fn ensure_config_writable(config_file: &str) -> Result<(), String> {
+    match detect_corrupt_config(config_file) {
+        None => Ok(()),
+        Some(err) => Err(tr!(
+            "설정 파일(config.json)이 손상되어 저장하지 않았습니다 — 그대로 저장하면 기존 설정이 지워집니다. 파일을 고치거나 '설정 복구'를 먼저 실행하세요. ({err})",
+            "Not saved: config.json is damaged, and saving now would erase your other settings. Fix the file or run settings recovery first. ({err})"
+        )),
     }
 }
 
@@ -5924,6 +6102,7 @@ fn select_profile(config_file: &str, name: &str) -> Result<(), String> {
     // DL-09(코드감사 2026-12-01): 읽기~쓰기 전체를 잠근다(이 안에서 다른 잠그는 함수를
     // 부르지 않는다 — 재진입하면 그대로 멈춘다).
     let _guard = config_file::lock();
+    ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     let list = ensure_profile_list(&cfg);
     let found = list
@@ -5946,6 +6125,21 @@ fn select_profile(config_file: &str, name: &str) -> Result<(), String> {
     config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())
 }
 
+/// "저장 후 바로 적용"(`applyNow`) 값 — 빠지면 적용한다(예전 화면과의 호환). `add_profile` 과
+/// 그 호출자(안내 문구 · 엔진 재시작)가 같은 규칙을 쓰도록 한곳에 둔다 (D-9, QA 3차).
+fn add_profile_applies_now(m: &Value) -> bool {
+    m["applyNow"].as_bool().unwrap_or(true)
+}
+
+/// D-9(QA 3차): 프로필 추가 뒤의 안내 — 바로 적용하지 않았으면 "전환했습니다" 라고 하지 않는다.
+fn added_profile_message(name: &str, apply_now: bool) -> String {
+    if apply_now {
+        tr!("프로필 '{name}'을(를) 추가하고 전환했습니다.", "Profile '{name}' added and activated.")
+    } else {
+        tr!("프로필 '{name}'을(를) 추가했습니다.", "Profile '{name}' added.")
+    }
+}
+
 fn add_profile(config_file: &str, workspace: &str, m: &Value) -> Result<String, String> {
     // DL-09(코드감사 2026-12-01): 읽기~쓰기 전체를 잠근다. `forget_profile_key`/
     // `save_api_key_secret_for` 는 `SecretStore` 만 건드려 재진입 위험이 없다.
@@ -5963,6 +6157,7 @@ fn add_profile(config_file: &str, workspace: &str, m: &Value) -> Result<String, 
         return Err(tr!("올바른 서버 주소가 아닙니다: {base_url}", "Invalid server address: {base_url}"));
     }
     let model = m["model"].as_str().unwrap_or("").trim();
+    ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     let mut list = ensure_profile_list(&cfg);
     // 덮어쓰면 그 이름에 저장된 API 키가 새 주소로 간다 — 바꾸려면 "수정" 을 쓴다 (BUG-008).
@@ -5980,7 +6175,7 @@ fn add_profile(config_file: &str, workspace: &str, m: &Value) -> Result<String, 
         "model": model,
     }));
     cfg["profiles"] = Value::Array(list);
-    if m["applyNow"].as_bool().unwrap_or(true) {
+    if add_profile_applies_now(m) {
         cfg["activeProfile"] = Value::String(name.to_string());
         cfg["activeProfileId"] = Value::String(name.to_string());
         cfg["engine"] = Value::String(engine.to_string());
@@ -5989,7 +6184,7 @@ fn add_profile(config_file: &str, workspace: &str, m: &Value) -> Result<String, 
     }
     if let Some(k) = m["apiKey"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         save_api_key_secret_for(config_file, workspace, Some(name), k);
-        if m["applyNow"].as_bool().unwrap_or(true) {
+        if add_profile_applies_now(m) {
             save_api_key_secret_for(config_file, workspace, None, k);
         }
     }
@@ -6016,6 +6211,7 @@ fn update_profile(config_file: &str, workspace: &str, m: &Value) -> Result<Strin
         return Err(tr!("올바른 서버 주소가 아닙니다: {base_url}", "Invalid server address: {base_url}"));
     }
     let model = m["model"].as_str().unwrap_or("").trim();
+    ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     let mut list = ensure_profile_list(&cfg);
     let Some(pos) = list.iter().position(|p| p["name"].as_str() == Some(orig)) else {
@@ -6094,6 +6290,7 @@ fn delete_profile(config_file: &str, name: &str) -> Result<(), String> {
     // DL-09(코드감사 2026-12-01): 읽기~쓰기 전체를 잠근다. `forget_profile_key` 는
     // `SecretStore` 만 건드려 재진입 위험이 없다.
     let _guard = config_file::lock();
+    ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     let mut list: Vec<Value> = cfg["profiles"].as_array().cloned().unwrap_or_default();
     if list.len() <= 1 {
@@ -6383,9 +6580,31 @@ fn skill_slug(name: &str) -> String {
     }
 }
 
+/// D-8(QA 3차): 스킬 저장 실패 시 화면에 보낼 `settingsSaved` 값 — `addSkillPath` · `updateSkillPath`
+/// 와 같은 모양(`rejected` 에 사유)이다. 성공이면 아무것도 보내지 않는다(빈 `rejected` 는 창을 닫는다).
+fn skill_save_rejection(saved: &Result<(), String>) -> Option<Value> {
+    saved
+        .as_ref()
+        .err()
+        .map(|err| serde_json::json!({ "applied": [], "rejected": [err] }))
+}
+
+/// D-8(QA 3차): 저장 실패를 버리면 체크 표시가 설명 없이 되돌아간다 — 사유를 스킬 창에 띄운다.
+/// 화면을 디스크 기준으로 다시 그린(`openSkills`) **뒤에** 불러야 문구가 남는다.
+fn report_skill_save_error(proxy: &tao::event_loop::EventLoopProxy<Cmd>, saved: Result<(), String>) {
+    if let Some(payload) = skill_save_rejection(&saved) {
+        let _ = eval_call(
+            proxy,
+            "window.__connectDesktop && window.__connectDesktop.settingsSaved",
+            &payload,
+        );
+    }
+}
+
 /// 개별 스킬 적용 ON/OFF 토글 (`skills.disabled` 갱신).
 fn set_skill_enabled(config_file: &str, skill_name: &str, enabled: bool) -> Result<(), String> {
     let _guard = config_file::lock();
+    ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     let mut disabled: Vec<String> = cfg
         .get("skills")
@@ -6409,6 +6628,7 @@ fn set_skill_enabled(config_file: &str, skill_name: &str, enabled: bool) -> Resu
 fn set_all_skills_enabled(config_file: &str, workspace: &str, enabled: bool) -> Result<(), String> {
     let view = skills_view(config_file, workspace);
     let _guard = config_file::lock();
+    ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     if !cfg["skills"].is_object() {
         cfg["skills"] = serde_json::json!({});
@@ -6496,6 +6716,7 @@ fn add_skill_path(config_file: &str, skill_path: &str) -> Result<(), String> {
         return Err(tr!("스킬 경로를 찾을 수 없습니다: {skill_path}", "Skill path not found: {skill_path}"));
     }
     let _guard = config_file::lock();
+    ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     let mut list: Vec<String> = cfg
         .get("skills")
@@ -6518,6 +6739,7 @@ fn update_skill_path(config_file: &str, old_path: &str, new_path: &str) -> Resul
         return Err(tr!("변경할 스킬 경로를 찾을 수 없습니다: {new_path}", "New skill path not found: {new_path}"));
     }
     let _guard = config_file::lock();
+    ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     let mut list: Vec<String> = cfg
         .get("skills")
@@ -6545,6 +6767,7 @@ fn update_skill_path(config_file: &str, old_path: &str, new_path: &str) -> Resul
 
 fn remove_skill_path(config_file: &str, skill_path: &str) -> Result<(), String> {
     let _guard = config_file::lock();
+    ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     let mut list: Vec<String> = cfg
         .get("skills")
@@ -6576,6 +6799,7 @@ fn save_second_brain_path(config_file: &str, path: &str) -> Result<(), String> {
         return Err(tr!("폴더가 존재하지 않습니다: {path}", "The folder does not exist: {path}"));
     }
     let _guard = config_file::lock();
+    ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     if !cfg["secondBrain"].is_object() {
         cfg["secondBrain"] = serde_json::json!({});
@@ -6660,6 +6884,7 @@ fn switch_workspace(config_file: &str, target: &str) -> Result<String, String> {
         })
         .unwrap_or_else(|_| trimmed.to_string());
     let _guard = config_file::lock();
+    ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     cfg["workspace"] = Value::String(normalized.clone());
     push_recent_workspace(&mut cfg, &normalized);
@@ -6885,6 +7110,22 @@ fn is_likely_binary(bytes: &[u8]) -> bool {
     sample.contains(&0)
 }
 
+/// 파일명 확장자로 이미지 MIME 을 판단한다 — 웹뷰 `<img>` 로 바로 그릴 수 있는 형식만.
+fn image_mime_for(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
 fn resolve_inside_workspace(workspace: &str, file_path: &str) -> Result<std::path::PathBuf, String> {
     let ws_root = std::fs::canonicalize(workspace)
         .map_err(|e| tr!("작업 폴더를 확인할 수 없습니다: {e}", "Could not resolve the work folder: {e}"))?;
@@ -6955,6 +7196,36 @@ fn read_file_preview(workspace: &str, file_path: &str) -> Value {
             });
         }
     };
+    if let Some(mime) = image_mime_for(&name) {
+        const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return serde_json::json!({
+                "ok": false,
+                "name": name,
+                "path": clean_resolved.to_string_lossy(),
+                "relPath": rel,
+                "size": size,
+                "image": true,
+                "editable": false,
+                "error": tr!("이미지가 너무 커서 미리볼 수 없습니다(20MB 초과).", "Image is too large to preview (over 20MB)."),
+            });
+        }
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return serde_json::json!({
+            "ok": true,
+            "name": name,
+            "path": clean_resolved.to_string_lossy(),
+            "relPath": rel,
+            "size": size,
+            "mtimeMs": mtime_ms,
+            "readonly": readonly,
+            "image": true,
+            "mime": mime,
+            "dataUrl": format!("data:{mime};base64,{b64}"),
+            "editable": false,
+        });
+    }
     if is_likely_binary(&bytes) {
         return serde_json::json!({
             "ok": false,
@@ -8658,7 +8929,7 @@ mod tests {
         ts.trust("tool:write_file");
         ts.save(&ws).unwrap();
         assert_eq!(diff_undo::trust_rules_view(ws_s)["rules"].as_array().unwrap().len(), 1);
-        assert_eq!(diff_undo::remove_trust_rule(ws_s, "tool:write_file")["ok"], true);
+        assert_eq!(diff_undo::remove_trust_rule(ws_s, "tool:write_file").unwrap()["ok"], true);
         assert_eq!(diff_undo::trust_rules_view(ws_s)["rules"].as_array().unwrap().len(), 0);
 
         let term = workspace_ops::run_terminal_command(ws_s, "echo CONNECT_TERM_OK", 15, &AtomicBool::new(false));
@@ -9180,5 +9451,214 @@ mod tests {
     fn r18_physical_to_logical_window_size_scales_dpi() {
         assert_eq!(physical_to_logical_window_size(1125, 813, 1.25), Some((900, 650)));
         assert_eq!(physical_to_logical_window_size(0, 800, 1.0), None);
+    }
+
+    // ── QA 3차(2026-12-03) 데스크톱 D-1~D-9 회귀 시험 ─────────────────────────────
+
+    fn qa3_ctx(dir: &std::path::Path) -> Ctx {
+        Ctx {
+            ipc: Arc::new(Mutex::new(Vec::new())),
+            engine_bin: std::path::PathBuf::new(),
+            workspace_shared: Arc::new(Mutex::new(dir.to_string_lossy().to_string())),
+            workspace: dir.to_string_lossy().to_string(),
+            config_file: String::new(),
+            engine: Arc::new(Mutex::new(None)),
+            engine_busy: Arc::new(AtomicBool::new(false)),
+            engine_crash_recovering: Arc::new(AtomicBool::new(false)),
+            pending_queue: Arc::new(Mutex::new(Vec::new())),
+            window_hwnd: Arc::new(Mutex::new(0)),
+            window_size: Arc::new(Mutex::new((1200, 760))),
+            regen_prompts: Arc::new(Mutex::new(HashMap::new())),
+            latest_prompt: Arc::new(Mutex::new(String::new())),
+            current_prompt_id: Arc::new(Mutex::new(String::new())),
+            live_turn: Arc::new(Mutex::new(live_turn::LiveTurn::default())),
+            stop_epoch: Arc::new(AtomicU64::new(0)),
+            last_models_fetch_at: Arc::new(Mutex::new(None)),
+            ipc_wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            local_a2a: Arc::new(Mutex::new(LocalA2aInner::default())),
+            unsaved: Arc::new(Mutex::new(Vec::new())),
+            unsaved_windows: Arc::new(Mutex::new(Vec::new())),
+            mcp_host: Arc::default(),
+            missing_workspace: Arc::new(Mutex::new(None)),
+            terminal: Arc::new(Mutex::new(TerminalState::default())),
+        }
+    }
+
+    /// D-1: 프로필 · MCP 변경은 실행 중이면 거절된다(같은 `engine_is_generating` 판정).
+    #[test]
+    fn qa3_d1_profile_and_mcp_changes_are_refused_while_a_run_is_active() {
+        let dir = tmp("qa3-d1");
+        let ctx = qa3_ctx(&dir);
+        assert!(busy_change_refusal(&ctx).is_none(), "idle — the change may proceed");
+        ctx.engine_crash_recovering.store(true, Ordering::SeqCst);
+        assert!(engine_is_generating(&ctx));
+        let reason = busy_change_refusal(&ctx).expect("a run is active — the change must be refused");
+        assert!(!reason.trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-2: 손상된 config.json 은 어느 저장 경로로도 덮어쓰지 않는다(파일 내용이 그대로 남는다).
+    #[test]
+    fn qa3_d2_config_writers_never_overwrite_a_corrupt_config() {
+        let dir = tmp("qa3-d2");
+        let cfg_path = dir.join("config.json");
+        let cfg = cfg_path.to_str().unwrap();
+        let ws = dir.to_str().unwrap();
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_s = sub.to_str().unwrap();
+        // 손으로 고치다 남긴 쉼표 하나 — 프로필 · MCP 서버가 들어 있다.
+        let corrupt = r#"{"profiles":[{"name":"a","engine":"openai-compat","baseUrl":"http://x"},{"name":"b","engine":"openai-compat","baseUrl":"http://y"}],"activeProfile":"a","integrations":{"mcp":{"servers":[{"name":"s1","command":"x"}]}},}"#;
+        std::fs::write(&cfg_path, corrupt).unwrap();
+        let unchanged = || assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), corrupt, "corrupt config.json was overwritten");
+
+        let (applied, rejected) = save_settings(cfg, ws, &serde_json::json!({ "model": "m2" }));
+        assert!(applied.is_empty() && rejected.len() == 1, "applied={applied:?} rejected={rejected:?}");
+        unchanged();
+        let profile = serde_json::json!({ "name": "c", "originalName": "a", "engine": "openai-compat", "baseUrl": "http://z", "applyNow": true });
+        assert!(select_profile(cfg, "b").is_err());
+        assert!(add_profile(cfg, ws, &profile).is_err());
+        assert!(update_profile(cfg, ws, &profile).is_err());
+        assert!(delete_profile(cfg, "b").is_err());
+        assert!(set_skill_enabled(cfg, "x", false).is_err());
+        assert!(set_all_skills_enabled(cfg, ws, false).is_err());
+        assert!(add_skill_path(cfg, sub_s).is_err());
+        assert!(update_skill_path(cfg, "old", sub_s).is_err());
+        assert!(remove_skill_path(cfg, "old").is_err());
+        assert!(save_second_brain_path(cfg, sub_s).is_err());
+        assert!(switch_workspace(cfg, sub_s).is_err());
+        assert!(mcp_brain::mcp_save_server(cfg, &serde_json::json!({ "name": "s2", "command": "y" })).is_err());
+        assert!(mcp_brain::mcp_toggle_server(cfg, "s1", false).is_err());
+        assert!(mcp_brain::mcp_set_global_enabled(cfg, false).is_err());
+        assert!(mcp_brain::mcp_delete_server(cfg, "s1").is_err());
+        // RD-1(실행 QA 4차 2026-12-03): 16곳을 고칠 때 빠졌던 17번째 경로 — 손상 상태에서
+        // 프롬프트 템플릿을 저장하면 `{"promptLibrary":[...]}` 하나만 남은 파일로 통째로
+        // 덮어써 프로필·MCP 서버가 사라졌다.
+        assert!(diff_undo::save_prompt_library(cfg, &serde_json::json!([{ "title": "t", "prompt": "p" }])).is_err());
+        unchanged();
+
+        // BOM 이 붙은 정상 파일과 아직 없는 파일은 손상이 아니다 — 저장이 그대로 된다.
+        std::fs::write(&cfg_path, "\u{feff}{\"skills\":{}}").unwrap();
+        assert!(ensure_config_writable(cfg).is_ok());
+        assert!(set_skill_enabled(cfg, "x", false).is_ok());
+        assert!(ensure_config_writable(dir.join("missing.json").to_str().unwrap()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-3: 설정 파일 쓰기가 실패하면 "적용됨" 이 아니라 거절로 돌려준다(엔진 재시작도 일어나지 않는다).
+    #[test]
+    fn qa3_d3_save_settings_reports_a_failed_write_as_rejected() {
+        let dir = tmp("qa3-d3");
+        // 상위 폴더가 없어 임시 파일조차 만들 수 없다.
+        let cfg = dir.join("no-such-dir").join("config.json");
+        let (applied, rejected) =
+            save_settings(cfg.to_str().unwrap(), dir.to_str().unwrap(), &serde_json::json!({ "model": "m2", "mode": "edit" }));
+        assert!(applied.is_empty(), "nothing was saved, so nothing may be reported as applied: {applied:?}");
+        assert_eq!(rejected.len(), 1, "{rejected:?}");
+        assert!(rejected[0].contains("model") && rejected[0].contains("mode"), "{rejected:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-4: `trust.json` 쓰기에 실패하면 삭제 · 전체 삭제가 실패로 돌아오고, 규칙은 남아 있다.
+    #[test]
+    fn qa3_d4_trust_rule_removal_reports_a_failed_save() {
+        let dir = tmp("qa3-d4");
+        let ws = dir.to_str().unwrap();
+        let mut ts = connect_engine::trust::TrustStore::load(&dir);
+        ts.trust("tool:bash");
+        ts.save(&dir).unwrap();
+        let trust_file = dir.join(".connect-code").join("trust.json");
+        let set_readonly = |ro: bool| {
+            let mut perm = std::fs::metadata(&trust_file).unwrap().permissions();
+            perm.set_readonly(ro);
+            std::fs::set_permissions(&trust_file, perm).unwrap();
+        };
+        set_readonly(true);
+        assert!(diff_undo::remove_trust_rule(ws, "tool:bash").is_err());
+        assert!(diff_undo::clear_trust_rules(ws).is_err());
+        assert_eq!(diff_undo::trust_rules_view(ws)["rules"].as_array().unwrap().len(), 1, "the rule is still on disk");
+        set_readonly(false);
+        let ok = diff_undo::remove_trust_rule(ws, "tool:bash").unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(diff_undo::trust_rules_view(ws)["rules"].as_array().unwrap().len(), 0);
+        assert!(diff_undo::clear_trust_rules(ws).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-5: BOM 이 붙은 config.json 에서도 모델 · 모드 선택이 저장된다. 객체가 아닌 파일은 패닉 대신 실패.
+    #[test]
+    fn qa3_d5_apply_select_reads_a_bom_prefixed_config() {
+        let dir = tmp("qa3-d5");
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "\u{feff}{\"model\":\"a\",\"mode\":\"edit\"}").unwrap();
+        apply_select(cfg.to_str().unwrap(), &serde_json::json!({ "type": "modelSelected", "model": "b" })).unwrap();
+        assert_eq!(read_config_json(cfg.to_str().unwrap())["model"], "b");
+        std::fs::write(&cfg, "[1,2]").unwrap();
+        assert!(apply_select(cfg.to_str().unwrap(), &serde_json::json!({ "type": "modeSelected", "mode": "plan" })).is_err());
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "[1,2]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-6: 조종 파일 쓰기 실패가 실제로 `Err` 로 올라오고, 그때 보낼 안내가 입력을 되돌린다.
+    #[test]
+    fn qa3_d6_control_write_failures_are_reported_and_input_is_restored() {
+        let dir = tmp("qa3-d6");
+        // 폴더가 있어야 할 자리에 파일이 있다 — 받은편지함 폴더를 만들 수 없다.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let control = blocker.join("control.json");
+        let reply = serde_json::json!({ "type": "permissionDecision", "requestId": "r1", "decision": "allowOnce" });
+        let err = dispatch_reply(&control, &reply).expect_err("the inbox cannot be created");
+        assert!(reply_failure_notice(&err.to_string()).to_string().contains("warning"));
+        assert!(connect_engine::control::write_prompt_with_id(&control, "steer", "inject", Some("p1")).is_err());
+        let msgs = inject_failure_messages("내 입력", "denied");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["type"], "focusInput");
+        assert_eq!(msgs[1]["restoreText"], "내 입력");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-7: IPC 워커가 `send_header`(모델 조회, 최대 20초)를 직접 부르지 않는다 — 모두 백그라운드 스레드.
+    #[test]
+    fn qa3_d7_ipc_worker_never_calls_send_header_directly() {
+        let src = include_str!("main.rs");
+        let needle = concat!("send_header(&ctx", "_w");
+        let direct = src
+            .match_indices(needle)
+            .filter(|(i, _)| !src[..*i].ends_with("spawn_"))
+            .count();
+        assert_eq!(direct, 0, "the IPC worker must use spawn_send_header / spawn_profiles_refresh");
+    }
+
+    /// D-8: 스킬 저장 실패는 `addSkillPath` 와 같은 `rejected` 모양으로 화면에 간다. 성공이면 보내지 않는다.
+    #[test]
+    fn qa3_d8_skill_save_failure_becomes_a_rejected_payload() {
+        assert!(skill_save_rejection(&Ok(())).is_none(), "an empty rejected list would close the modal");
+        let p = skill_save_rejection(&Err("disk full".to_string())).unwrap();
+        assert_eq!(p["applied"], serde_json::json!([]));
+        assert_eq!(p["rejected"], serde_json::json!(["disk full"]));
+    }
+
+    /// D-9: "저장 후 바로 적용" 을 끄고 추가하면 활성 프로필이 그대로고, 안내도 "전환" 이라고 하지 않는다.
+    #[test]
+    fn qa3_d9_add_profile_without_apply_now_does_not_claim_a_switch() {
+        assert!(add_profile_applies_now(&serde_json::json!({})), "missing flag keeps the old default (apply)");
+        assert!(!add_profile_applies_now(&serde_json::json!({ "applyNow": false })));
+        let quiet = added_profile_message("p2", false);
+        assert!(!quiet.contains("전환") && !quiet.contains("activated"), "{quiet}");
+        let loud = added_profile_message("p2", true);
+        assert!(loud.contains("전환") || loud.contains("activated"), "{loud}");
+
+        let dir = tmp("qa3-d9");
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, r#"{"profiles":[{"name":"p1","engine":"openai-compat","baseUrl":"http://a"}],"activeProfile":"p1"}"#).unwrap();
+        add_profile(
+            cfg.to_str().unwrap(),
+            dir.to_str().unwrap(),
+            &serde_json::json!({ "name": "p2", "engine": "openai-compat", "baseUrl": "http://b", "applyNow": false }),
+        )
+        .unwrap();
+        assert_eq!(read_config_json(cfg.to_str().unwrap())["activeProfile"], "p1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

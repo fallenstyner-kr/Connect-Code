@@ -360,30 +360,37 @@ pub fn trust_rules_view(workspace: &str) -> Value {
     })
 }
 
-pub fn remove_trust_rule(workspace: &str, scope: &str) -> Value {
+/// D-4(QA 3차): 저장에 실패하면 `Err` 를 돌려준다. 예전에는 실패를 버리고 메모리에서 지운 목록으로
+/// 화면을 다시 그려, 규칙이 사라진 것처럼 보였지만 `trust.json` 에는 남아 계속 자동 승인됐다.
+pub fn remove_trust_rule(workspace: &str, scope: &str) -> Result<Value, String> {
     let ws = Path::new(workspace);
     let mut store = connect_engine::trust::TrustStore::load(ws);
     let removed = store.remove_scope(scope);
     if removed {
-        let _ = store.save(ws);
+        store
+            .save(ws)
+            .map_err(|e| tr!("신뢰 규칙을 지우지 못했습니다 — 규칙은 아직 적용 중입니다: {e}", "Could not remove the trust rule — it is still in effect: {e}"))?;
     }
-    json!({
+    Ok(json!({
         "ok": removed,
         "workspace": workspace,
         "rules": store.entries_json(),
-    })
+    }))
 }
 
-pub fn clear_trust_rules(workspace: &str) -> Value {
+/// D-4(QA 3차): `remove_trust_rule` 과 같다 — 저장 실패를 성공으로 보이지 않는다.
+pub fn clear_trust_rules(workspace: &str) -> Result<Value, String> {
     let ws = Path::new(workspace);
     let mut store = connect_engine::trust::TrustStore::load(ws);
     store.clear();
-    let _ = store.save(ws);
-    json!({
+    store
+        .save(ws)
+        .map_err(|e| tr!("신뢰 규칙을 모두 지우지 못했습니다 — 규칙은 아직 적용 중입니다: {e}", "Could not clear the trust rules — they are still in effect: {e}"))?;
+    Ok(json!({
         "ok": true,
         "workspace": workspace,
         "rules": store.entries_json(),
-    })
+    }))
 }
 
 // ── B-5: 프롬프트 라이브러리(즐겨찾기 템플릿) ────────────────────────────────
@@ -425,6 +432,10 @@ pub fn prompt_library_view(config_file: &str) -> Value {
 }
 
 pub fn save_prompt_library(config_file: &str, items: &Value) -> Result<Value, String> {
+    // RD-1(실행 QA 4차 2026-12-03): D-2 가 고친 16곳에 이 경로가 빠져 있었다 — 손상된
+    // config.json 이 `{"promptLibrary":[...]}` 하나만 남은 파일로 통째로 바뀌어 프로필·MCP·
+    // 생성 설정이 경고 없이 사라졌다.
+    crate::ensure_config_writable(config_file)?;
     let Some(arr) = items.as_array() else {
         return Err(tr!("프롬프트 목록 형식이 올바르지 않습니다.", "The prompt list is not in the expected format."));
     };

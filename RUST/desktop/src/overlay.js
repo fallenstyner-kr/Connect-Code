@@ -440,6 +440,8 @@
       ".connect-dt-float-body{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:8px;padding:10px 12px;overflow:hidden}" +
       ".connect-dt-float-editor{flex:1 1 auto;min-height:120px;width:100%;box-sizing:border-box;resize:none;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;padding:10px;border-radius:6px;border:1px solid var(--line);background:var(--surface-sunken,#0d1015);color:var(--text);white-space:pre;overflow:auto;tab-size:2}" +
       ".connect-dt-float-editor.is-editing{border-color:var(--accent,#28b6a6)!important;box-shadow:0 0 0 1px rgba(40,182,166,.35)}" +
+      ".connect-dt-float-imgwrap{flex:1 1 auto;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;overflow:auto;border-radius:6px;border:1px solid var(--line);background-color:var(--surface-sunken,#0d1015);background-image:linear-gradient(45deg,rgba(255,255,255,.06) 25%,transparent 25%,transparent 75%,rgba(255,255,255,.06) 75%),linear-gradient(45deg,rgba(255,255,255,.06) 25%,transparent 25%,transparent 75%,rgba(255,255,255,.06) 75%);background-size:16px 16px;background-position:0 0,8px 8px}" +
+      ".connect-dt-float-img{max-width:100%;max-height:100%;object-fit:contain}" +
       ".connect-dt-float-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:8px 12px;border-top:1px solid var(--line);background:var(--panel-2);flex:0 0 auto}";
     document.head.appendChild(style);
   }
@@ -2174,6 +2176,16 @@
     var submitBtn = el("button", { type: "submit", class: "primary" }, ko ? "서버 추가 및 적용" : "Add & Apply");
     var cancelEditBtn = el("button", { type: "button", style: "display:none" }, ko ? "수정 취소" : "Cancel Edit");
 
+    // RD-4(실행 QA 4차 2026-12-03): "저장 후 바로 적용"을 꺼도(D-9 덕에 실제로 전환 안 함)
+    // 버튼 글자는 그대로 "서버 추가 및 적용"으로 남아 동작과 안내가 어긋났다 — add 모드에서만
+    // 체크 상태를 따라간다(수정 모드 문구 "수정 내용 저장"은 적용 여부를 말하지 않아 그대로 둔다).
+    pApplyCheck.addEventListener("change", function () {
+      if (editingOriginal) return;
+      submitBtn.textContent = pApplyCheck.checked
+        ? (ko ? "서버 추가 및 적용" : "Add & Apply")
+        : (ko ? "서버 추가" : "Add");
+    });
+
     // LB-5(코드감사 2026-12-02 2차): 아래 X버튼/배경클릭/Esc 는 `createModalShell`이
     // 이미 `requestClose`로 묻지만, 이 폼엔 `closeGuard`가 등록된 적이 없어 입력 중
     // (API 키 포함)에도 바로 닫혔다. 폼 상태를 열었을 때/add-edit 전환 때마다 다시 찍어
@@ -2743,6 +2755,11 @@
     shell.box.appendChild(wrap);
     shell.backdrop.connectSkillShape = shape;
     shell.backdrop.connectSkillUpdate = function (list, on, all) {
+      // RD-3(실행 QA 4차 2026-12-03): 실패 뒤 성공한 다음 토글에도 지난 오류 문구가 남아
+      // 성공한 걸 실패로 보이게 했다. 디스크 기준 새 목록이 왔다는 것 자체가 이 토글은
+      // 끝났다는 뜻이라 먼저 지운다 — 이번이 실패라면 바로 뒤에 오는 `settingsSaved` 가
+      // 다시 채운다(redraw 가 항상 오류 안내보다 먼저 온다, D-8).
+      setStatus("", false);
       counter.textContent = countText(on, all);
       // 같은 이름이 둘일 수 있다 — 순서가 같으므로 자리로 맞춘다.
       rows.forEach(function (row, i) {
@@ -3540,7 +3557,10 @@
     function updateUiState() {
       titleEl.textContent = formatTitle();
       if (modeBadge) {
-        if (editing) {
+        if (report.image) {
+          modeBadge.textContent = ko ? "🖼 이미지" : "🖼 Image";
+          modeBadge.className = "connect-desktop-badge is-muted";
+        } else if (editing) {
           modeBadge.textContent = dirty
             ? (ko ? "✏ 편집 중 (수정됨)" : "✏ Editing (Modified)")
             : (ko ? "✏ 편집 모드" : "✏ Edit Mode");
@@ -3646,44 +3666,58 @@
       bar.appendChild(barRight);
       body.appendChild(bar);
 
-      if (report.truncated) {
-        body.appendChild(el("div", { class: "connect-desktop-hint" },
-          ko ? "파일이 커서(512KB 초과) 앞부분만 미리 표시하며 편집은 비활성화됩니다." : "File exceeds 512KB; preview only."
-        ));
-      } else if (report.readonly) {
-        body.appendChild(el("div", { class: "connect-desktop-hint" },
-          ko ? "읽기 전용 파일입니다." : "Read-only file."
-        ));
-      }
-
-      editorArea = el("textarea", {
-        class: "connect-dt-float-editor",
-        spellcheck: "false"
-      });
-      editorArea.value = origContent;
-      editorArea.addEventListener("input", function () {
-        if (!editing) return;
-        dirty = editorArea.value !== origContent;
-        updateUiState();
-      });
-      editorArea.addEventListener("keydown", function (ev) {
-        if (!editing) return;
-        if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "s") {
-          ev.preventDefault();
-          triggerSave(false);
-          return;
+      if (report.image) {
+        var imgWrap = el("div", { class: "connect-dt-float-imgwrap" });
+        var imgEl = el("img", {
+          class: "connect-dt-float-img",
+          src: report.dataUrl || "",
+          alt: report.name || ""
+        });
+        imgEl.addEventListener("error", function () {
+          setFileStatus(ko ? "이미지를 표시할 수 없습니다." : "Could not render the image.", true);
+        });
+        imgWrap.appendChild(imgEl);
+        body.appendChild(imgWrap);
+      } else {
+        if (report.truncated) {
+          body.appendChild(el("div", { class: "connect-desktop-hint" },
+            ko ? "파일이 커서(512KB 초과) 앞부분만 미리 표시하며 편집은 비활성화됩니다." : "File exceeds 512KB; preview only."
+          ));
+        } else if (report.readonly) {
+          body.appendChild(el("div", { class: "connect-desktop-hint" },
+            ko ? "읽기 전용 파일입니다." : "Read-only file."
+          ));
         }
-        if (ev.key === "Tab") {
-          ev.preventDefault();
-          var start = editorArea.selectionStart;
-          var end = editorArea.selectionEnd;
-          editorArea.value = editorArea.value.substring(0, start) + "  " + editorArea.value.substring(end);
-          editorArea.selectionStart = editorArea.selectionEnd = start + 2;
+
+        editorArea = el("textarea", {
+          class: "connect-dt-float-editor",
+          spellcheck: "false"
+        });
+        editorArea.value = origContent;
+        editorArea.addEventListener("input", function () {
+          if (!editing) return;
           dirty = editorArea.value !== origContent;
           updateUiState();
-        }
-      });
-      body.appendChild(editorArea);
+        });
+        editorArea.addEventListener("keydown", function (ev) {
+          if (!editing) return;
+          if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "s") {
+            ev.preventDefault();
+            triggerSave(false);
+            return;
+          }
+          if (ev.key === "Tab") {
+            ev.preventDefault();
+            var start = editorArea.selectionStart;
+            var end = editorArea.selectionEnd;
+            editorArea.value = editorArea.value.substring(0, start) + "  " + editorArea.value.substring(end);
+            editorArea.selectionStart = editorArea.selectionEnd = start + 2;
+            dirty = editorArea.value !== origContent;
+            updateUiState();
+          }
+        });
+        body.appendChild(editorArea);
+      }
     }
 
     win.appendChild(body);

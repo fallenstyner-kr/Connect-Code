@@ -154,6 +154,23 @@ pub fn parse_control_prompts(value: &Value) -> Vec<QueuedPrompt> {
     };
     raw.iter()
         .filter_map(|item| {
+            // RC-4(실행 QA 4차 2026-12-03): `run --help` 가 보여 주는 `"prompts": [ "text", {…} ]` 의
+            // 문자열 항목 — 원본 `normalizeControlPrompts` 처럼 `{ text, mode: queue }` 로 받는다.
+            // 예전엔 `as_object()?` 가 조용히 버려 파일은 지워지고 지시는 실행되지 않았다.
+            if let Some(s) = item.as_str() {
+                let text = s.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                return Some(QueuedPrompt {
+                    id: String::new(),
+                    text: text.to_string(),
+                    mode: QueuedPromptMode::Queue,
+                    model: None,
+                    skip_keyword_gate: false,
+                    client_ids: Vec::new(),
+                });
+            }
             let record = item.as_object()?;
             let mode = record
                 .get("mode")
@@ -633,6 +650,18 @@ mod tests {
         assert_eq!(p3.len(), 2);
         assert_eq!(p3[0].mode, QueuedPromptMode::Inject);
         assert_eq!(p3[0].text, "이어서");
+    }
+
+    /// RC-4(실행 QA 4차): help 의 혼합 배열 `["text", {…}]` — 문자열 항목도 queue 로 받는다.
+    #[test]
+    fn rc4_string_prompt_entries_are_queued_not_dropped() {
+        let v = json!({ "prompts": ["  follow one  ", { "text": "follow two", "mode": "inject" }, "   ", 7] });
+        let p = parse_control_prompts(&v);
+        assert_eq!(p.len(), 2, "blank strings and non-string/non-object entries are skipped: {p:?}");
+        assert_eq!(p[0].text, "follow one");
+        assert_eq!(p[0].mode, QueuedPromptMode::Queue);
+        assert_eq!(p[1].text, "follow two");
+        assert_eq!(p[1].mode, QueuedPromptMode::Inject);
     }
 
     #[test]

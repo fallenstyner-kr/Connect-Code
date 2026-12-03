@@ -136,7 +136,7 @@ export type RuntimeEvent =
    * 오케스트레이터는 이것을 "마지막 도구 실패" 로 세지 않는다 (종합 QA 2026-10-17, 1.6.48 회귀 · 검토 LOW-2).
    */
   | { type: "tool-error"; timestamp: string; runId: string; toolCallId: string; name: string; message: string; result?: unknown; policyDenied?: string; softBlock?: true }
-  | { type: "permission-request"; timestamp: string; runId: string; requestId: string; tool: string; reason: string; critical?: boolean; input: unknown; /** bash: "이번 실행 동안 허용" 이 기억할 명령 종류. */ runScope?: string }
+  | { type: "permission-request"; timestamp: string; runId: string; requestId: string; tool: string; reason: string; critical?: boolean; /** 엔진이 "항상 허용" 을 기억할 수 없다고 한 요청 (W-2) — 카드가 그 단추를 숨긴다. */ cannotRemember?: boolean; input: unknown; /** bash: "이번 실행 동안 허용" 이 기억할 명령 종류. */ runScope?: string }
   /**
    * Plan 171 §4.6(선택 필드): `toolCallId` — 이 승인이 걸린 도구 호출, `decisionSource` — 누가 답했나(`user` = 사람이 실제로 답함,
    * `stored-rule` = 저장된 신뢰 규칙, `auto-policy` = `--yes` · 비대화 정책 · 자동 승인). 출처가 없으면 `auto-policy` 로 읽는다(거짓 사용자 결정 금지).

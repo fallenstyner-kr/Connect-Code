@@ -150,7 +150,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
    */
   private inFlightTurn?: { input: string; images: ImageAttachment[]; session: SessionRecord; store: FileSessionStore; settled: boolean; baseMessages: ReadonlySet<unknown>; shutdownSave?: Promise<void> };
   private readonly activeToolUses = new Map<string, ToolUseView>();
-  private readonly permissionWaiters = new Map<string, (value: { approved: boolean; reason: string; source?: "user" | "auto-policy"; rememberForRun?: boolean; noResponse?: boolean }) => void>();
+  private readonly permissionWaiters = new Map<string, (value: { approved: boolean; reason: string; source?: "user" | "auto-policy"; rememberForRun?: boolean; remember?: boolean; noResponse?: boolean }) => void>();
   private readonly permissionRequests = new Map<string, PermissionPromptRequest>();
   private readonly questionWaiters = new Map<string, (value: UserQuestionResult) => void>();
   private readonly regenerationRequests = new Map<string, { input: string; model?: string }>();
@@ -2280,7 +2280,7 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
     this.requestUserStop("approval cards unanswered");
   }
 
-  private async awaitPermission(request: PermissionPromptRequest): Promise<{ approved: boolean; reason: string; source?: "user" | "auto-policy"; rememberForRun?: boolean; noResponse?: boolean }> {
+  private async awaitPermission(request: PermissionPromptRequest): Promise<{ approved: boolean; reason: string; source?: "user" | "auto-policy"; rememberForRun?: boolean; remember?: boolean; noResponse?: boolean }> {
     return new Promise((resolve) => {
       this.permissionRequests.set(request.requestId, request);
       this.permissionWaiters.set(request.requestId, resolve);
@@ -2300,11 +2300,11 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
   }
 
   /** 사람이 사이드바 카드 · QuickPick 에서 고른 답 — Plan 171 §4.6 의 `source:"user"`(시간 초과 갈래는 출처 없음 = auto-policy). */
-  private async resolvePermissionDecision(requestId: string, decision: "allowOnce" | "allowForRun" | "allowAlways" | "deny", note = ""): Promise<{ approved: boolean; reason: string; source: "user"; rememberForRun?: boolean }> {
+  private async resolvePermissionDecision(requestId: string, decision: "allowOnce" | "allowForRun" | "allowAlways" | "deny", note = ""): Promise<{ approved: boolean; reason: string; source: "user"; rememberForRun?: boolean; remember?: boolean }> {
     return { ...(await this.decidePermission(requestId, decision, note)), source: "user" };
   }
 
-  private async decidePermission(requestId: string, decision: "allowOnce" | "allowForRun" | "allowAlways" | "deny", note = ""): Promise<{ approved: boolean; reason: string; rememberForRun?: boolean }> {
+  private async decidePermission(requestId: string, decision: "allowOnce" | "allowForRun" | "allowAlways" | "deny", note = ""): Promise<{ approved: boolean; reason: string; rememberForRun?: boolean; remember?: boolean }> {
     const request = this.permissionRequests.get(requestId);
     this.permissionRequests.delete(requestId);
     const cleanNote = note.trim();
@@ -2317,6 +2317,15 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
       };
     }
     if (decision === "allowAlways") {
+      /*
+       * W-2(코드감사 2026-12-03 3차): Rust 엔진 모드(`createRuntimeEnvironment` 와 같은 스위치)에서는 엔진이 규칙을 직접 남긴다 —
+       * `remember: true` 를 받으면 자기가 읽는 `<작업공간>/.connect-code/trust.json` 에 쓴다. TS TrustStore 는 다른 파일
+       * (`<사용자 데이터 루트>/trust.json`)에 쓰고 엔진은 그것을 읽지 않으므로, 여기서는 쓰지 않는다 — 쓰면 "기억됨" 이라 말하면서
+       * 엔진은 다음 실행에 또 묻는다.
+       */
+      if (process.env.CONNECT_CODE_RUST_ENGINE && !request?.decision.critical) {
+        return { approved: true, remember: true, reason: `Permission approved; the engine will remember it.${cleanNote ? ` Note: ${cleanNote}` : ""}` };
+      }
       const scope = request ? permissionScopeFrom(request) : undefined;
       if (scope && this.activeTrustStore && this.activeWorkspaceRoot && !request?.decision.critical) {
         try {

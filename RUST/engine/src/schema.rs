@@ -205,9 +205,15 @@ impl Default for ContextStoreSchema {
 pub struct SettingsSchema {
     pub engine: String,
     pub model: String,
+    // E-3(QA 3차 2026-12-03): 실제 설정(`Settings.raw`)은 camelCase 키를 쓴다. 별칭이 없던
+    // 다섯 필드(baseUrl·permissionMode·outputLanguage·contextWindow·contextStore)는 실제 값을
+    // 못 읽고 늘 기본값만 검사했다. 다른 필드와 같은 방식(alias)으로 두 표기를 모두 받는다.
+    #[serde(alias = "baseUrl")]
     pub base_url: String,
+    #[serde(alias = "permissionMode")]
     pub permission_mode: String,
     pub mode: String,
+    #[serde(alias = "outputLanguage")]
     pub output_language: String,
     pub language: String,
     #[serde(alias = "maxIterations")]
@@ -218,7 +224,9 @@ pub struct SettingsSchema {
     #[serde(alias = "maxContextFiles")]
     pub max_context_files: u32,
     pub runtime: RuntimeSchema,
+    #[serde(alias = "contextWindow")]
     pub context_window: ContextWindowSchema,
+    #[serde(alias = "contextStore")]
     pub context_store: ContextStoreSchema,
 }
 
@@ -570,6 +578,33 @@ mod tests {
         assert_eq!(s.context_store.retention_days, 60);
         let r = validate(&s);
         assert!(r.is_valid(), "{:?}", r.errors);
+    }
+
+    /// E-3(QA 3차 2026-12-03): 실제 설정 모양(camelCase 중첩 객체)의 범위 밖 값이 경고로 잡혀야 한다.
+    /// 예전엔 `contextWindow`/`contextStore` 를 못 읽어 기본값만 검사했고 경고가 0건이었다.
+    #[test]
+    fn e3_camel_case_context_sections_are_actually_validated() {
+        let v = serde_json::json!({
+            "contextWindow": { "maxTokens": 64000, "compaction": { "protectLastMessages": 20 } },
+            "contextStore": { "retentionDays": 1000, "stalePolicy": "bogus" },
+            "permissionMode": "readOnly",
+            "outputLanguage": "en",
+            "baseUrl": "http://127.0.0.1:9000/v1"
+        });
+        let s = SettingsSchema::from_value(&v);
+        assert_eq!(s.context_window.max_tokens, 64_000, "contextWindow must be read");
+        assert_eq!(s.context_store.retention_days, 1_000, "contextStore must be read");
+        assert_eq!(s.permission_mode, "readOnly");
+        assert_eq!(s.output_language, "en");
+        assert_eq!(s.base_url, "http://127.0.0.1:9000/v1");
+        let r = validate(&s);
+        assert!(r.errors.iter().any(|e| e.contains("protectLastMessages")), "{:?}", r.errors);
+        assert!(r.errors.iter().any(|e| e.contains("retentionDays")), "{:?}", r.errors);
+        assert!(r.errors.iter().any(|e| e.contains("stalePolicy")), "{:?}", r.errors);
+
+        // snake_case 표기도 계속 받는다.
+        let v2 = serde_json::json!({ "context_store": { "retentionDays": 30 } });
+        assert_eq!(SettingsSchema::from_value(&v2).context_store.retention_days, 30);
     }
 
     #[test]
