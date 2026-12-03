@@ -42,7 +42,6 @@ const COMMAND_FAILED: &str = "command-failed";
 fn offers_continue(stop_reason: &str) -> bool {
     !matches!(stop_reason, "aborted" | "unknown-command" | COMMAND_FAILED)
 }
-const CARD_WAIT_MS: u64 = 300_000;
 
 /// `--prompt-file` 인자를 검증(절대 경로 · 비심볼릭링크 · 일반 파일 · <=64MB · BOM/UTF-16 디코딩 · 비어 있지 않음)하고 읽는다.
 pub fn validate_and_read_prompt_file(p: &Path) -> Result<String, String> {
@@ -107,11 +106,155 @@ pub fn models_equivalent(requested: &str, served: &str) -> bool {
     r == sn || s == rn
 }
 
+/// 시스템 프롬프트 조립 — 초기 실행과 `--daemon` 2턴차+ 경계가 공유한다 (`QA14-01`).
+fn build_system_prompt(
+    cwd: &Path,
+    settings: &Settings,
+    args: &crate::args::CliArgs,
+    prompt_for_brain: &str,
+) -> String {
+    let mut system_prompt = format!(
+        "You are Connect Code, a private AI coding agent. You have access to tools for file operations, bash commands, web search, and more. Use them as needed to help the user.\n\
+         Complete the user's entire request thoroughly before finishing. Do not stop with a partial progress update or plan when more tool calls or edits are needed; keep invoking tools until all requested steps are done and verified.\n\n\
+         Mode: {}\n\
+         Permission mode: {}\n\
+         Working directory: {}\n\
+         Output language: {}",
+        settings.mode.as_str(),
+        settings.permission_mode.as_str(),
+        cwd.display(),
+        settings.output_language.as_str()
+    );
+    let ctx_max_file = settings.raw_u64("hooks.contextInjection.maxCharsPerFile", 20_000) as usize;
+    let ctx_max_total = settings.raw_u64("hooks.contextInjection.maxTotalChars", 80_000) as usize;
+    let mut ctx_injected_chars = 0usize;
+    if let Some(rules_msg) = crate::hooks::RulesInjectorHook::inject(cwd) {
+        if let Some(rules) = rules_msg["content"].as_str() {
+            let cap = ctx_max_file.min(ctx_max_total.saturating_sub(ctx_injected_chars));
+            let slice: String = rules.chars().take(cap).collect();
+            ctx_injected_chars += slice.chars().count();
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&slice);
+        }
+    }
+    let inject_readme = settings.raw_bool(
+        "hooks.contextInjection.injectReadme",
+        settings.raw_bool("hooks.contextInjection.includeReadme", false),
+    );
+    if inject_readme && ctx_injected_chars < ctx_max_total {
+        let readme_path = cwd.join("README.md");
+        if let Ok(readme) = std::fs::read_to_string(&readme_path) {
+            let cap = ctx_max_file.min(ctx_max_total.saturating_sub(ctx_injected_chars));
+            let slice: String = readme.chars().take(cap).collect();
+            if !slice.trim().is_empty() {
+                system_prompt.push_str("\n\n[README.md]\n");
+                system_prompt.push_str(&slice);
+            }
+        }
+    }
+    if !args.memory_log_disabled {
+        if let Some(mem_msg) = crate::hooks::MemoryContextHook::inject(cwd) {
+            if let Some(mem) = mem_msg["content"].as_str() {
+                let max_bytes = settings.raw_u64("memory.recall.maxInjectBytes", 16_000) as usize;
+                let mem_slice = if mem.len() > max_bytes {
+                    let mut end = max_bytes;
+                    while end > 0 && !mem.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    &mem[..end]
+                } else {
+                    mem
+                };
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(mem_slice);
+            }
+        }
+    }
+    if settings.raw_bool("secondBrain.enabled", false)
+        && settings.raw_bool("secondBrain.contextInjectEnabled", false)
+    {
+        if let Some(brain_msg) = crate::hooks::SecondBrainHooks::query_and_inject(cwd, prompt_for_brain) {
+            if let Some(btxt) = brain_msg["content"].as_str() {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(btxt);
+            }
+        }
+    }
+    let active_skills = crate::tools::build_active_skill_index(cwd, Some(settings));
+    let skills_catalog = format_active_skills_catalog(active_skills.list());
+    if !skills_catalog.is_empty() {
+        system_prompt.push_str(&skills_catalog);
+    }
+    system_prompt
+}
+
+fn build_window_key(settings: &Settings) -> crate::p11_runtime::WindowKey {
+    crate::p11_runtime::WindowKey {
+        profile_id: settings
+            .raw_str("activeProfileId")
+            .or_else(|| settings.raw_str("activeProfile"))
+            .or_else(|| settings.raw_str("profile"))
+            .unwrap_or("")
+            .to_string(),
+        engine: settings.engine.as_str().to_string(),
+        effective_model: settings.model.clone(),
+        provider_config_digest: crate::p11_runtime::provider_config_digest(
+            settings.engine.as_str(),
+            &settings.base_url,
+            &settings.model,
+        ),
+    }
+}
+
+/// `/goal` 실행 중 조기 오류·한도·중단으로 루프를 벗어날 때 `goals.json` 이 `"running"` 으로 남지 않게 마감한다 (`QA14-02`).
+#[allow(clippy::too_many_arguments)]
+fn finalize_running_goal_if_any(
+    cwd: &Path,
+    goal_session_id: &Option<String>,
+    goal_iter: u32,
+    stop_reason: &str,
+    final_text: &str,
+    run_id: &str,
+    workflow_objective: &str,
+    renderer: &mut WebviewRenderer,
+) {
+    let Some(ref gid) = goal_session_id else {
+        return;
+    };
+    let mut goal_store = crate::goal::GoalStore::load(cwd);
+    let still_running = goal_store
+        .get(gid)
+        .map(|g| g.status == "running")
+        .unwrap_or(false);
+    if !still_running {
+        return;
+    }
+    let final_st = match stop_reason {
+        "aborted" => "aborted",
+        "max-iterations" => "max-iterations",
+        "completed" if final_text.contains("GOAL_COMPLETE") => "done",
+        _ => "failed",
+    };
+    goal_store.update(gid, final_st, goal_iter, stop_reason);
+    let wf_ok = final_st == "done";
+    renderer.event(&json!({
+        "type": "progress",
+        "event": {
+            "taskId": run_id,
+            "stage": "goal",
+            "title": format!("/goal 실행 {}", if wf_ok { "완료" } else { "실패" }),
+            "status": if wf_ok { "completed" } else { "failed" },
+            "detail": workflow_objective,
+        },
+    }));
+}
+
 /// `run` 명령.
 pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
     RUN_MODEL_MISMATCH.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut settings = Settings::load(&args.config)?;
+    settings.select_profile(args)?;
     settings.apply_cli(args);
 
     // BUG-009: 명시된 --cwd 경로가 실제로 존재하지 않으면 즉시 오류로 알린다.
@@ -216,89 +359,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // AGG-001: 동시 실행 프로세스 간 덮어쓰기 방지를 위해 이번 런에서 새로 추가된 메시지 시작점 추적.
     let mut saved_cursor = history.len();
 
-    // 시스템 프롬프트 (L-12) — 도구 사용 규칙, 모드, 출력 언어, 작업 폴더 안내.
-    let mut system_prompt = format!(
-        "You are Connect Code, a private AI coding agent. You have access to tools for file operations, bash commands, web search, and more. Use them as needed to help the user.\n\
-         Complete the user's entire request thoroughly before finishing. Do not stop with a partial progress update or plan when more tool calls or edits are needed; keep invoking tools until all requested steps are done and verified.\n\n\
-         Mode: {}\n\
-         Permission mode: {}\n\
-         Working directory: {}\n\
-         Output language: {}",
-        settings.mode.as_str(),
-        settings.permission_mode.as_str(),
-        cwd.display(),
-        settings.output_language.as_str()
-    );
-    // AGENTS.md — 프로그램 규칙. RulesInjectorHook 로 주입 (`hooks.contextInjection.*` 상한 반영).
-    // 세션 파일에는 저장하지 않고 매 실행 새로 읽는다(규칙 수정이 바로 반영).
-    // **시스템 메시지는 하나로 합친다** — 채팅 템플릿이 "system 은 맨 앞 하나"만
-    // 받는 서버(llama.cpp Jinja 등)는 둘째 system 에서 500 을 낸다 (QA BUG-001).
-    let ctx_max_file = settings.raw_u64("hooks.contextInjection.maxCharsPerFile", 20_000) as usize;
-    let ctx_max_total = settings.raw_u64("hooks.contextInjection.maxTotalChars", 80_000) as usize;
-    let mut ctx_injected_chars = 0usize;
-    if let Some(rules_msg) = crate::hooks::RulesInjectorHook::inject(&cwd) {
-        if let Some(rules) = rules_msg["content"].as_str() {
-            let cap = ctx_max_file.min(ctx_max_total.saturating_sub(ctx_injected_chars));
-            let slice: String = rules.chars().take(cap).collect();
-            ctx_injected_chars += slice.chars().count();
-            system_prompt.push_str("\n\n");
-            system_prompt.push_str(&slice);
-        }
-    }
-    let inject_readme = settings.raw_bool(
-        "hooks.contextInjection.injectReadme",
-        settings.raw_bool("hooks.contextInjection.includeReadme", false),
-    );
-    if inject_readme && ctx_injected_chars < ctx_max_total {
-        let readme_path = cwd.join("README.md");
-        if let Ok(readme) = std::fs::read_to_string(&readme_path) {
-            let cap = ctx_max_file.min(ctx_max_total.saturating_sub(ctx_injected_chars));
-            let slice: String = readme.chars().take(cap).collect();
-            if !slice.trim().is_empty() {
-                system_prompt.push_str("\n\n[README.md]\n");
-                system_prompt.push_str(&slice);
-            }
-        }
-    }
-    // Notepad/ProjectMemory — 원본 `MemoryContextHook`(userPromptSubmit, 상시 켜짐). 메모리가
-    // 없으면 None 이므로 기본 동작은 그대로다. `--memory-log-disabled` (A-3) 이면 건너뛴다.
-    // `memory.recall.maxInjectBytes` 상한을 적용한다.
-    if !args.memory_log_disabled {
-        if let Some(mem_msg) = crate::hooks::MemoryContextHook::inject(&cwd) {
-            if let Some(mem) = mem_msg["content"].as_str() {
-                let max_bytes = settings.raw_u64("memory.recall.maxInjectBytes", 16_000) as usize;
-                let mem_slice = if mem.len() > max_bytes {
-                    let mut end = max_bytes;
-                    while end > 0 && !mem.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    &mem[..end]
-                } else {
-                    mem
-                };
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(mem_slice);
-            }
-        }
-    }
-    // Second Brain — `secondBrain.enabled` && `secondBrain.contextInjectEnabled` 둘 다 켜진 경우 관련 노트 주입.
-    if settings.raw_bool("secondBrain.enabled", false)
-        && settings.raw_bool("secondBrain.contextInjectEnabled", false)
-    {
-        if let Some(brain_msg) = crate::hooks::SecondBrainHooks::query_and_inject(&cwd, &initial_prompt) {
-            if let Some(btxt) = brain_msg["content"].as_str() {
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(btxt);
-            }
-        }
-    }
-    // 활성화된 스킬 카탈로그 주입 (`skills.paths` + `.connect-code/skills`, `skills.disabled` 제외).
-    // 활성 스킬이 하나도 없으면 시스템 프롬프트를 건드리지 않는다.
-    let active_skills = crate::tools::build_active_skill_index(&cwd, Some(&settings));
-    let skills_catalog = format_active_skills_catalog(active_skills.list());
-    if !skills_catalog.is_empty() {
-        system_prompt.push_str(&skills_catalog);
-    }
+    // 시스템 프롬프트 (L-12 · QA14-01) — 단일 헬퍼로 조립해 데몬 2턴차+ 와 공유한다.
+    let system_prompt = build_system_prompt(&cwd, &settings, args, &initial_prompt);
     history.insert(0, json!({ "role": "system", "content": system_prompt }));
     let mut run_id = uuid::Uuid::new_v4().simple().to_string();
 
@@ -333,7 +395,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 되돌리기 (Phase 4-4) — 엔진은 프롬프트마다 새로 뜨므로 이전 실행의
     // 체크포인트를 `.connect-code/undo.json` 에서 복원해 `/undo`·`/redo` 가 동작하게 한다.
     let mut undo = UndoManager::load(&cwd);
-    let hooks = HookExecutor::load_with_settings(&cwd, &settings);
+    let mut hooks = HookExecutor::load_with_settings(&cwd, &settings);
     // 작업 폴더가 가져온 실행 항목(훅 · MCP 서버)은 승인한 것만 돌린다 (`BUG-002`).
     let mut exec_gate = crate::exec_gate::ExecGate::new();
     let journal_enabled = settings.raw_bool("contextStore.journal.enabled", true);
@@ -353,21 +415,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut server_window: Option<u32> = None;
     let mut server_window_probed = false;
     let mut last_window: u32 = crate::compact::DEFAULT_WINDOW_TOKENS;
-    let window_key = crate::p11_runtime::WindowKey {
-        profile_id: settings
-            .raw_str("activeProfileId")
-            .or_else(|| settings.raw_str("activeProfile"))
-            .or_else(|| settings.raw_str("profile"))
-            .unwrap_or("")
-            .to_string(),
-        engine: settings.engine.as_str().to_string(),
-        effective_model: settings.model.clone(),
-        provider_config_digest: crate::p11_runtime::provider_config_digest(
-            settings.engine.as_str(),
-            &settings.base_url,
-            &settings.model,
-        ),
-    };
+    let mut window_key = build_window_key(&settings);
     // 플러그인 — 원본 createRuntimeEnvironment: 설정 경로에서 manifest 를 읽고
     // 도구를 레지스트리에 등록한다 (실행은 샌드박스로 라우팅).
     executor.register_plugin_tools(&cwd);
@@ -397,6 +445,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 첫 실제 LLM 턴 진입 시에만 1회 연결해 도구 브리지를 등록한다.
     let mut mcp_opt: Option<McpManager> = None;
     let mut mcp_defs: Vec<Value> = Vec::new();
+    // 앱이 서버를 띄워 두는 실행: 목록이 바뀌면 다시 읽고, 못 쓰는 이유는 한 번씩만 알린다.
+    if let Some(dir) = &args.host_mcp {
+        crate::mcp_host::use_host(dir.clone());
+    }
+    let mut mcp_revision = 0u64;
+    let mut mcp_told: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
 
     // 대기열 — 조종 파일에서 온 후속 프롬프트 (L-05).
     // 원본 `PromptQueue` 를 그대로 쓴다: mode(queue · inject · abort-redirect) ·
@@ -408,9 +462,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // G-08 — 세션당 같은 항목 1회 (recall_deliveries).
     let mut delivered_recall: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
-    // G-02 — ContextInjectionHook: 파일 도구 경로의 AGENTS.md 중복 주입 방지.
+    // G-02 — ContextInjectionHook: 파일 도구 경로의 AGENTS.md 중복 주입 방지 및 총량 상한 추적.
     let mut injected_context_paths: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut injected_context_chars: usize = 0;
 
     let mut iterations = 0u32;
     let mut usage_input = 0u64;
@@ -426,7 +481,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut aborted_ids: Option<Vec<String>> = None;
     let mut active_workflow: Option<String> = None;
     let mut workflow_objective = String::new();
+    let mut goal_session_id: Option<String> = None;
+    let mut goal_iter: u32 = 0;
     let mut goal_target_iters: u32 = 0;
+    let mut goal_auto_continues: u32 = 0;
+    let mut goal_consecutive_failures: u32 = 0;
+    let mut goal_token_start: u64 = 0;
+    let mut goal_prev_text = String::new();
+    let mut next_is_goal_continuation = false;
+    let mut active_plan_id: Option<(String, Vec<String>)> = None;
     let mut warned_large_undo: std::collections::HashSet<String> = std::collections::HashSet::new();
     // 툴 루프 가드 — 원본 `ConversationRuntime` 의 동일 fingerprint 반복 감지.
     // 같은 도구 호출 세트가 연속 3회면 무한 루프로 보고 중단.
@@ -435,11 +498,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     const TOOL_LOOP_LIMIT: u32 = 3;
     // plan(진행) 이벤트 중복 제거 — 원본 `ttyRenderer`(터미널 렌더러).
     let mut plan_dedup = crate::tty::PlanDeduper::new();
-    // 작은 창 때문에 도구를 줄였다는 알림은 실행당 한 번 (`BUG-017`).
-    let mut reduced_tools_reported = false;
+    // 작은 창에서 `tool_search` 로 찾아 "풀어 준" 도구 이름 — 이번 실행 내내 유지된다
+    // (사용자 지시, 2026-12-03: 창이 작아 도구를 줄였다는 안내를 매번 띄우는 대신,
+    // 모델이 필요할 때 `tool_search` 로 찾아 쓰게 한다).
+    let mut unlocked_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     'daemon_session: loop {
     'outer: while let Some((prompt, prompt_ids)) = next_prompt(&mut queue) {
+        stop_reason = "completed".to_string();
         if ids_aware {
             renderer.set_turn_prompt_ids(Some(prompt_ids));
         }
@@ -452,9 +518,20 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             _ => prompt,
         };
         run_history.start(&run_id, &prompt);
-        active_workflow = None;
-        workflow_objective.clear();
-        goal_target_iters = 0;
+        let is_goal_cont = std::mem::take(&mut next_is_goal_continuation);
+        if is_goal_cont {
+            active_workflow = Some("goal".to_string());
+        } else {
+            active_workflow = None;
+            workflow_objective.clear();
+            goal_session_id = None;
+            goal_iter = 0;
+            goal_target_iters = 0;
+            goal_auto_continues = 0;
+            goal_consecutive_failures = 0;
+            goal_prev_text.clear();
+            active_plan_id = None;
+        }
 
         if let Some(msg) = corrupt_session_notice.take() {
             renderer.ensure_started();
@@ -581,14 +658,86 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     let max_phases = settings.raw_u64("plan.maxPhases", 8).clamp(1, 99) as usize;
                     let llm_decomp = settings.raw_bool("plan.llmDecomposition", true);
                     let mut phases = if llm_decomp {
-                        crate::plan::decompose(obj, &provider)
-                            .await
-                            .unwrap_or_else(|| vec!["분석".into(), "구현".into(), "검증".into()])
+                        let poll_ctl = control_file.clone();
+                        let poll_tx = cancel_tx.clone();
+                        let abort_poller = tokio::spawn(async move {
+                            loop {
+                                if control::has_pending_abort(&poll_ctl) {
+                                    let _ = poll_tx.send(true);
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        });
+                        let decomp = crate::plan::decompose(obj, &provider, &cancel_rx).await;
+                        abort_poller.abort();
+                        if *cancel_rx.borrow() || control::has_pending_abort(&control_file) {
+                            let _ = cancel_tx.send(true);
+                            let _ = consume_abort(
+                                &control_file,
+                                &mut queue,
+                                &mut aborted_text,
+                                &mut aborted_ids,
+                                &cancel_tx,
+                            )
+                            .await;
+                            undo.drop_last_checkpoint();
+                            renderer.ensure_started();
+                            stop_reason = "aborted".to_string();
+                            break 'outer;
+                        }
+                        decomp.unwrap_or_else(|| vec!["분석".into(), "구현".into(), "검증".into()])
                     } else {
                         vec!["분석".into(), "구현".into(), "검증".into()]
                     };
                     phases.truncate(max_phases);
                     let phases_str = phases.join(" → ");
+                    if settings.raw_bool("plan.confirmDecomposition", true)
+                        && !args.yes
+                        && (args.terminal || args.interactive_control)
+                    {
+                        renderer.ensure_started();
+                        let confirm_q = json!({
+                            "question": format!("/{workflow} 단계 분해 결과:\n{phases_str}\n\n이 계획대로 실행할까요?"),
+                            "choices": ["진행", "중단"],
+                            "defaultAnswer": "진행",
+                        });
+                        match ask_user(
+                            &mut renderer,
+                            &control_file,
+                            &confirm_q,
+                            args.terminal,
+                            settings.interactive_control_timeout_ms,
+                            &mut queue,
+                            &cancel_tx,
+                        )
+                        .await
+                        {
+                            Ok(Some(ans)) if ans.trim().eq_ignore_ascii_case("중단")
+                                || ans.trim().eq_ignore_ascii_case("cancel")
+                                || ans.trim().eq_ignore_ascii_case("no") =>
+                            {
+                                undo.drop_last_checkpoint();
+                                renderer.ensure_started();
+                                stop_reason = "aborted".to_string();
+                                renderer.command_reply("계획 실행을 취소했습니다.", false);
+                                final_text = "계획 실행을 취소했습니다.".to_string();
+                                break 'outer;
+                            }
+                            Ok(None) => {
+                                undo.drop_last_checkpoint();
+                                stop_reason = "aborted".to_string();
+                                break 'outer;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut plan_store = crate::plan::PlanStore::load(&cwd);
+                    let plan_id = plan_store.create(obj, phases.clone());
+                    if !phases.is_empty() {
+                        plan_store.set_phase(&plan_id, "p1", "running", "executing");
+                    }
+                    active_plan_id = Some((plan_id, phases.clone()));
                     renderer.event(&json!({
                         "type": "progress",
                         "event": {
@@ -605,6 +754,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 } else {
                     if workflow == "goal" {
                         goal_target_iters = settings.raw_u64("goal.maxIterations", 5).clamp(1, 50) as u32;
+                        let mut goal_store = crate::goal::GoalStore::load(&cwd);
+                        let gid = goal_store.create(obj);
+                        goal_store.update(&gid, "running", 1, "started");
+                        goal_session_id = Some(gid);
+                        goal_iter = 1;
+                        goal_auto_continues = 0;
+                        goal_consecutive_failures = 0;
+                        goal_token_start = usage_input.saturating_add(usage_output);
+                        goal_prev_text.clear();
                     }
                     renderer.event(&json!({
                         "type": "progress",
@@ -620,6 +778,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         prompt = format!(
                             "[워크플로 /ponytail] 목표: {obj}\n불필요한 변경을 피하고 최소 범위 코드만 도구로 수정한 뒤 검증하세요."
                         );
+                    } else if matches!(workflow, "multi-edit" | "ultrawork") {
+                        let max_agents = settings.raw_u64("multiEdit.maxAgents", 2).clamp(1, 16);
+                        prompt = format!(
+                            "[워크플로 /{workflow}] 목표: {obj}\n최대 병렬 에이전트 상한: {max_agents}개 (delegate_task 동시 위임 시 준수)\n도구를 사용해 작업을 실행하고 테스트/검증으로 목표 완결을 확인하세요."
+                        );
+                    } else if workflow == "goal" {
+                        prompt = format!(
+                            "[워크플로 /goal] 목표: {obj}\n도구를 사용해 작업을 실행하고 테스트/검증으로 목표 완결을 확인하세요. 목표가 완전히 끝나면 마지막에 GOAL_COMPLETE 를 포함하세요."
+                        );
                     } else {
                         prompt = format!(
                             "[워크플로 /{workflow}] 목표: {obj}\n도구를 사용해 작업을 실행하고 테스트/검증으로 목표 완결을 확인하세요."
@@ -627,7 +794,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                 }
             } else {
-                let result = run_workflow_with_settings(workflow, &objective, &cwd, &verifier, &provider, &mut undo, &settings).await;
+                let result = run_workflow_with_settings(workflow, &objective, &cwd, Some(&session_file), &verifier, &provider, &mut undo, &settings).await;
                 let ok = result["ok"]
                     .as_bool()
                     .or_else(|| {
@@ -680,6 +847,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     &format!("workflow /{}: {}", workflow, result["ok"]),
                     iterations,
                 );
+                // BUG-005(13차 QA): `role: "assistant"` 만 history에 추가하면 `system -> assistant` 또는
+                // `assistant -> assistant` 구조가 되어 엄격한 Jinja chat template 서버에서 다음 턴
+                // HTTP 400 이 발생한다. 짝이 되는 `user` 발화를 먼저 넣는다.
+                if history.last().is_none_or(|m| m["role"] != "user") {
+                    history.push(json!({
+                        "role": "user",
+                        "content": prompt.clone(),
+                    }));
+                }
                 history.push(json!({
                     "role": "assistant",
                     "content": crate::session::command_result_text(workflow, &result, ok),
@@ -719,13 +895,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
         // 지연 MCP 초기화 — 슬래시 명령어 분기를 통과한 첫 실제 LLM 턴에서만 1회 연결한다.
         // 응답 없는 서버는 시간 초과까지 기다리게 되므로, 무엇을 기다리는지와 실패를 알린다.
-        if mcp_opt.is_none() {
+        let hosted = crate::mcp_host::hosted();
+        let revision = crate::mcp_host::revision();
+        if mcp_opt.is_none() || revision != mcp_revision {
+            mcp_revision = revision;
+            mcp_defs.clear();
             let mut manager = McpManager::from_settings_and_workspace(&settings.raw, &cwd);
-            // 작업 폴더가 정의한 서버는 띄우기 전에 승인을 받는다.
+            // 작업 폴더가 정의한 서버는 띄우기 전에 승인을 받는다. 앱이 띄우는 실행에서는 앱이 받는다.
             let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
             let mut stopped = false;
-            for (name, item) in manager.workspace_items() {
-                match exec_gate.approve(&mut renderer, &gate_ctx, &item).await {
+            for (name, item) in manager.workspace_items().into_iter().filter(|_| !hosted) {
+                match exec_gate.approve(&mut renderer, &gate_ctx, &item, &mut queue, &cancel_tx).await {
                     crate::exec_gate::Approval::Run => {}
                     crate::exec_gate::Approval::Skip => manager.block(&name),
                     crate::exec_gate::Approval::Aborted => {
@@ -748,7 +928,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             let mcp_names: Vec<(String, bool)> =
                 manager.configs().iter().map(|c| (c.name.clone(), c.enabled)).collect();
             for (name, enabled) in mcp_names {
-                if enabled {
+                if enabled && !hosted {
                     renderer.event(&json!({
                         "type": "userMessage",
                         "event": { "message": format!("MCP 서버 '{name}' 에 연결하는 중입니다…"), "level": "info" },
@@ -758,10 +938,25 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 match manager.connect(&name, &cwd) {
                     Ok(()) => {
                         if let Some(lc) = manager.lifecycles.get(&name) {
-                            for t in &lc.tools {
-                                mcp_defs.push(crate::mcp::bridge_definition(&name, t));
+                            // 같은 서버 안에서 이름이 뭉개지는 도구가 있으면 번호로 구분한다(BUG-105).
+                            for (nm, t) in crate::mcp::bridge_tool_names(&name, &lc.tools).into_iter().zip(&lc.tools) {
+                                mcp_defs.push(crate::mcp::bridge_definition_named(&nm, &name, t));
                             }
                             let _ = executor.register_mcp(&name, &lc.tools);
+                        }
+                    }
+                    Err(e) if enabled && hosted => {
+                        if mcp_told.insert((name.clone(), e.msg())) {
+                            renderer.event(&json!({
+                                "type": "userMessage",
+                                "event": {
+                                    "message": crate::i18n::tr(
+                                        &format!("MCP 서버 '{name}': {} — 이번 요청에는 이 서버의 도구가 없습니다. 상태는 🔗 MCP 창에서 확인하세요.", e.msg()),
+                                        &format!("MCP server '{name}': {} — its tools are not available for this request. See the 🔗 MCP window.", e.msg()),
+                                    ),
+                                    "level": "warning",
+                                },
+                            }));
                         }
                     }
                     Err(e) if enabled => {
@@ -808,7 +1003,23 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
         // 멀티에이전트 관리 모드 — 메인 에이전트 커스터마이징(`role`·`skills`·`mcp_bindings`·`system_prompt`)
         // 및 활성 서브 에이전트 오케스트레이션을 주입. 비활성·미설정 시 기존 단일 에이전트 동작과 100% 동일(zero-regression).
-        let existing_am_cfg = crate::agent_manager::load_existing_agents_config(&cwd);
+        let mut existing_am_cfg = crate::agent_manager::load_existing_agents_config(&cwd);
+        // 작업 폴더의 설정이 대화 · 자격 증명을 다른 곳으로 보내면 승인한 경우에만 쓴다.
+        let redirect = existing_am_cfg
+            .as_ref()
+            .and_then(|c| crate::workspace_exec::agents_item(&cwd, c, &settings));
+        if let Some(item) = redirect {
+            let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
+            match exec_gate.approve(&mut renderer, &gate_ctx, &item, &mut queue, &cancel_tx).await {
+                crate::exec_gate::Approval::Run => {}
+                crate::exec_gate::Approval::Skip => existing_am_cfg = None,
+                crate::exec_gate::Approval::Aborted => {
+                    let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
+                    stop_reason = "aborted".to_string();
+                    break 'outer;
+                }
+            }
+        }
         if let Some(ref cfg) = existing_am_cfg {
             if cfg.enabled && (cfg.has_active_sub_agents() || cfg.has_main_agent_customizations()) {
                 let appendix = crate::agent_manager::build_main_agent_system_appendix(cfg, &cwd);
@@ -827,9 +1038,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let am_scheduler = am_cfg
             .as_ref()
             .map(crate::agent_manager::HostExecutionScheduler::from_config);
-        let mut am_parallel_handle: Option<
-            tokio::task::JoinHandle<Vec<crate::agent_manager::SubAgentResult>>,
-        > = None;
+        struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+        let mut am_parallel_handle: AbortOnDrop<Vec<crate::agent_manager::SubAgentResult>> =
+            AbortOnDrop(None);
         let mut effective_prompt = prompt.clone();
         let mut base_max_tokens = settings.max_tokens;
         if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
@@ -867,7 +1085,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 "message": crate::i18n::tr("오케스트레이터 실행 시작", "Orchestration started"),
             }));
             // 1) ALWAYS_ON (PRE_PROCESS) — 메인 LLM 호출 전 선행 실행.
-            let pre_results = crate::agent_manager::run_stage_sub_agents(
+            let pre_results = crate::agent_manager::run_stage_sub_agents_with_cancel(
                 crate::agent_manager::ExecutionStage::PreProcess,
                 cfg,
                 &prompt,
@@ -875,6 +1093,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 None,
                 &cwd,
                 sched,
+                Some(cancel_rx.clone()),
                 |st| {
                     renderer.event(&json!({
                         "type": "agentStatus",
@@ -891,6 +1110,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 },
             )
             .await;
+            if *cancel_rx.borrow() {
+                stop_reason = "aborted".to_string();
+                break 'outer;
+            }
             // 폴백이 꺼진(`fallback_to_main_on_sub_error=false`) 필수 서브의 실패는 요청을 중단한다.
             if let Some(msg) = crate::agent_manager::required_failure(&pre_results) {
                 renderer.event(&json!({
@@ -958,8 +1181,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 let prompt_bg = prompt.clone();
                 let cwd_bg = cwd.clone();
                 let sched_bg = sched.clone();
-                am_parallel_handle = Some(tokio::spawn(async move {
-                    crate::agent_manager::run_stage_sub_agents(
+                let cancel_bg = cancel_rx.clone();
+                am_parallel_handle = AbortOnDrop(Some(tokio::spawn(async move {
+                    crate::agent_manager::run_stage_sub_agents_with_cancel(
                         crate::agent_manager::ExecutionStage::Parallel,
                         &cfg_bg,
                         &prompt_bg,
@@ -967,10 +1191,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         None,
                         &cwd_bg,
                         &sched_bg,
+                        Some(cancel_bg),
                         |_| {},
                     )
                     .await
-                }));
+                })));
             }
         }
 
@@ -991,6 +1216,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             None,
             &json!({ "prompt": prompt }),
             &cancel_rx,
+            &mut queue,
+            &cancel_tx,
         )
         .await;
         if prompt_hooks.ran > 0 {
@@ -1105,22 +1332,24 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
             let mut tools_tokens = crate::compact::estimate_tools_tokens(&tools_schema);
             if effective_window <= 16_384 || tools_tokens > ((effective_window as u64) * 45) / 100 {
-                let before = tools_schema.len();
+                // 전체 목록은 `tool_search` 검색 대상으로 남겨 둔다 — 아래에서 줄인 뒤
+                // 이번 실행에서 이미 찾아 쓴 도구(`unlocked_tools`)를 다시 섞어 넣는다.
+                let full_catalog = tools_schema.clone();
                 tools_schema = tools::visible_definitions_compact(visibility);
-                tools_tokens = crate::compact::estimate_tools_tokens(&tools_schema);
-                if tools_schema.len() < before && !reduced_tools_reported {
-                    reduced_tools_reported = true;
-                    renderer.event(&json!({
-                        "type": "userMessage",
-                        "event": {
-                            "message": format!(
-                                "컨텍스트 창이 작아(약 {effective_window} 토큰) 도구를 {before}개에서 {}개(파일·검색·셸 중심)로 줄였습니다. 문서·위임·MCP 도구는 이번에 쓸 수 없습니다.",
-                                tools_schema.len()
-                            ),
-                            "level": "info",
-                        },
-                    }));
+                tools_schema.push(tools::tool_search_definition());
+                if !unlocked_tools.is_empty() {
+                    let have: std::collections::HashSet<String> = tools_schema
+                        .iter()
+                        .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+                        .collect();
+                    for def in &full_catalog {
+                        let name = def["function"]["name"].as_str().unwrap_or("");
+                        if unlocked_tools.contains(name) && !have.contains(name) {
+                            tools_schema.push(def.clone());
+                        }
+                    }
                 }
+                tools_tokens = crate::compact::estimate_tools_tokens(&tools_schema);
             }
             let sys_cnt = leading_system_count(&history);
             let max_sys_tokens = ((effective_window as u64) * 35) / 100;
@@ -1147,6 +1376,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     .raw
                     .pointer("/compaction/triggerRatio")
                     .and_then(|v| v.as_f64())
+                    .or_else(|| settings.raw.pointer("/contextWindow/warnThresholdRatio").and_then(|v| v.as_f64()))
                     .or_else(|| settings.raw.pointer("/contextWindow/warningRatio").and_then(|v| v.as_f64()))
                     .unwrap_or(0.78),
                 target_ratio: settings
@@ -1250,6 +1480,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "level": "error",
                     },
                 }));
+                // DL-10(코드감사 2026-12-01): 바로 위 `preflight_gate_with_options` 호출보다
+                // *먼저*(L1203-1210) 이번 턴의 user 메시지를 압축 전 상태로 세션에 선제
+                // 커밋해 뒀다 — 차단으로 끝나면 그 메시지는 영원히 응답을 못 받은 채
+                // 세션에 남아, 다음에 짧은 질문을 보내도 같은 거대 메시지가 계속 끼어
+                // 세션이 영구 차단되거나 user→user 연속 역할로 HTTP 400/500 이 반복됐다.
+                // 메모리와 디스크 양쪽에서 지운다(그 메시지는 언제나 `history`의 마지막
+                // 항목이다 — 이 턴 시작 시 `effective_prompt`를 push한 뒤로 그 사이에
+                // user 메시지를 더 넣는 코드가 없다).
+                if history.last().map(|m| m["role"] == "user").unwrap_or(false) {
+                    history.pop();
+                    let _ = replace_session_history(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd));
+                }
                 stop_reason = "context-blocked".to_string();
                 break 'outer;
             }
@@ -1272,9 +1514,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
             // provider.chat() — transient 에러는 재시도(RecoveryLedger).
             let mut attempt = 0u32;
+            note_progress(&session_file, &history, saved_cursor);
+            // `--timeout` 은 한 번의 모델 요청 전체(재시도 · 대기 포함)의 한도다.
+            let request_deadline = request_budget(args.timeout.as_deref()).map(|budget| tokio::time::Instant::now() + budget);
             let (turn, turn_ttft, turn_elapsed) = loop {
                 attempt += 1;
-                match stream_turn(
+                let call = stream_turn(
                     &provider,
                     &history,
                     &tools_schema,
@@ -1282,8 +1527,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     Some(&cancel_tx),
                     Some(&control_file),
                     &mut renderer,
-                )
-                .await {
+                    PartialAnswer::new(&session_file),
+                );
+                let outcome = match request_deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, call).await.unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("model request exceeded --timeout {}s", args.timeout.as_deref().unwrap_or("")))
+                    }),
+                    None => call.await,
+                };
+                match outcome {
                     Ok(t) => break t,
                     Err(e) => {
                         if *cancel_rx.borrow() {
@@ -1385,8 +1637,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 kind.as_str(),
                             );
                         }
-                        if recovery.can_retry(&run_id, &retry_policy) {
-                            let delay = retry_policy.delay_for(attempt);
+                        let delay = retry_policy.delay_for(attempt);
+                        let in_time = request_deadline
+                            .map_or(true, |deadline| tokio::time::Instant::now() + Duration::from_millis(delay) < deadline);
+                        if in_time && recovery.can_retry(&run_id, &retry_policy) {
                             renderer.event(&json!({
                                 "type": "retry",
                                 "event": {
@@ -1396,9 +1650,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 },
                             }));
                             let mut rx = cancel_rx.clone();
-                            let cancelled = tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_millis(delay)) => false,
-                                _ = rx.changed() => *rx.borrow(),
+                            let cancelled = if *rx.borrow_and_update() {
+                                true
+                            } else {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(delay)) => false,
+                                    res = rx.wait_for(|v| *v) => res.is_ok(),
+                                }
                             };
                             if cancelled {
                                 stop_reason = "aborted".to_string();
@@ -1427,10 +1685,21 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             stop_reason = "error".to_string();
                             break 'outer;
                         }
+                        finalize_running_goal_if_any(
+                            &cwd,
+                            &goal_session_id,
+                            goal_iter,
+                            "error",
+                            &turn_text,
+                            &run_id,
+                            &workflow_objective,
+                            &mut renderer,
+                        );
                         renderer.summary(&turn_text, false, "error");
                         save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd))?;
                         exec_log.run_end("error", iterations);
                         journal.save();
+                        crate::storage::ignore_generated_state(&cwd);
                         RUN_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
                         return Ok(());
                     }
@@ -1705,6 +1974,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if !turn.text.is_empty() {
                 turn_text.push_str(&turn.text);
             }
+            note_progress(&session_file, &history, saved_cursor);
 
             // 툴 루프 가드 — 이번 턴의 도구 호출 지문을 센다.
             let fp: String = turn
@@ -1804,8 +2074,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 parent_draft: None,
                             };
                             let res =
-                                crate::agent_manager::invoke_sub_agent(sub, &payload, cfg, &cwd, sched)
-                                    .await;
+                                crate::agent_manager::invoke_sub_agent_with_cancel(
+                                    sub,
+                                    &payload,
+                                    cfg,
+                                    &cwd,
+                                    sched,
+                                    Some(&cancel_rx),
+                                )
+                                .await;
                             let st_str = if res.ok {
                                 "done"
                             } else if res.fallback_used {
@@ -1910,6 +2187,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     &executor.registry().get(&tc.name).map(|s| s.permission.clone()),
                     args.interactive_control
                         && matches!(args.output_format.as_str(), "json" | "webview"),
+                    &mut queue,
+                    &cancel_tx,
                 )
                 .await? {
                     PermissionDecision::Aborted => {
@@ -1980,6 +2259,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         &input,
                         args.terminal,
                         settings.interactive_control_timeout_ms,
+                        &mut queue,
+                        &cancel_tx,
                     )
                     .await? {
                         None => {
@@ -2010,20 +2291,46 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }
                     }
                 }
-                // preToolUse 훅.
                 let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
-                let pre_hooks = crate::exec_gate::run_hooks(
-                    &mut exec_gate,
-                    &mut renderer,
-                    &gate_ctx,
-                    &hooks,
-                    crate::hooks::PRE_TOOL_USE,
-                    Some(&tc.name),
-                    &json!({ "tool": tc.name, "input": input }),
-                    &cancel_rx,
-                )
-                .await;
-                if pre_hooks.aborted {
+                // 작업 폴더의 프로그램을 실행하게 되는 호출은 훅 · MCP 서버와 같이 승인받는다.
+                let approval = match executor.exec_item(&tc.name, &input, &cwd) {
+                    Some(item) => exec_gate.approve(&mut renderer, &gate_ctx, &item, &mut queue, &cancel_tx).await,
+                    None => crate::exec_gate::Approval::Run,
+                };
+                if approval == crate::exec_gate::Approval::Skip {
+                    let msg = "작업 폴더의 실행 항목을 승인하지 않아 도구를 실행하지 않았습니다.";
+                    history.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json!({ "ok": false, "error": msg }).to_string(),
+                    }));
+                    renderer.event(&json!({
+                        "type": "tool-error",
+                        "toolCallId": tc.id,
+                        "name": tc.name,
+                        "input": input,
+                        "message": msg,
+                        "policyDenied": "workspaceExec",
+                    }));
+                    continue;
+                }
+                // preToolUse 훅.
+                if approval == crate::exec_gate::Approval::Aborted
+                    || crate::exec_gate::run_hooks(
+                        &mut exec_gate,
+                        &mut renderer,
+                        &gate_ctx,
+                        &hooks,
+                        crate::hooks::PRE_TOOL_USE,
+                        Some(&tc.name),
+                        &json!({ "tool": tc.name, "input": input }),
+                        &cancel_rx,
+                        &mut queue,
+                        &cancel_tx,
+                    )
+                    .await
+                    .aborted
+                {
                     let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
                     history.push(json!({
                         "role": "tool",
@@ -2108,18 +2415,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         json!({ "limitExceeded": true, "limit": tool_cap }),
                     )
                 } else if tc.name.starts_with("mcp_") {
-                    // 서버 이름에 하이픈(`claude-live`)·언더바(`my_srv`)·대문자가 포함되면
-                    // `bridge_tool_name` 이 `to_snake_case` 로 변환하므로 첫 `_` 분할 대신
-                    // 등록된 lifecycle 및 도구 목록과 정확히 대조해 서버를 찾는다.
+                    // 서버 이름에 하이픈(`claude-live`)·언더바(`my_srv`)·대문자가 포함되거나 같은
+                    // 서버 안에 이름이 뭉개지는 도구(번호 붙음, BUG-105)가 있을 수 있어 첫 `_` 분할
+                    // 대신 `bridge_tool_names`(그 서버의 전체 목록)와 정확히 대조해 서버를 찾는다.
                     let matched_lc = mcp
                         .lifecycles
                         .values()
-                        .find(|lc| {
-                            lc.tools.iter().any(|t| {
-                                let tn = t["name"].as_str().unwrap_or("");
-                                crate::mcp::bridge_tool_name(&lc.name, tn) == tc.name
-                            })
-                        })
+                        .find(|lc| crate::mcp::bridge_tool_names(&lc.name, &lc.tools).iter().any(|n| n == &tc.name))
                         .or_else(|| {
                             mcp.lifecycles.values().find(|lc| {
                                 let prefix = format!("mcp_{}_", crate::tools::to_snake_case(&lc.name));
@@ -2127,7 +2429,37 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             })
                         });
                     match matched_lc {
-                        Some(lc) => crate::mcp::execute_bridge_tool(&tc.name, &input, lc, &mut trace, iterations),
+                        Some(lc) => {
+                            // BUG-111: 바쉬와 같은 모양 — 호출이 사용자 중지로 깨어났으면(아래
+                            // "aborted" 결과 필드) 강제 종료 뒤 세션 복구를 기다리지 않고 그 자리에서
+                            // 바로 "사용자가 실행을 중지했습니다" 로 턴을 닫는다.
+                            let out = crate::mcp::execute_bridge_tool_cancellable(&tc.name, &input, lc, &mut trace, iterations, &cancel_rx).await;
+                            if out.result["aborted"].as_bool().unwrap_or(false) {
+                                history.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "content": json!({ "ok": false, "aborted": true, "error": out.message }).to_string(),
+                                }));
+                                renderer.event(&json!({
+                                    "type": "tool-error",
+                                    "toolCallId": tc.id,
+                                    "name": tc.name,
+                                    "input": input,
+                                    "message": out.message,
+                                    "result": out.result,
+                                }));
+                                stop_reason = "aborted".to_string();
+                                final_text = turn_text.clone();
+                                let partial = if turn_text.trim().is_empty() {
+                                    "[중단됨]".to_string()
+                                } else {
+                                    format!("{turn_text}\n\n[중단됨]")
+                                };
+                                history.push(json!({ "role": "assistant", "content": partial }));
+                                break 'outer;
+                            }
+                            out
+                        }
                         None => {
                             let server = tc.name[4..].split_once('_').map(|(s, _)| s).unwrap_or("");
                             tools::ToolOutcome::err(
@@ -2196,6 +2528,82 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }
                         out
                     }
+                } else if tc.name == "lsp_rename" {
+                    // DL-07(코드감사 2026-12-01): 어떤 파일이 바뀔지는 LSP 서버가
+                    // `WorkspaceEdit`를 계산해야 알 수 있어(입력은 위치 하나뿐) `write_file`
+                    // 류처럼 호출 전에 `write_targets_of(&input)`로 미리 알 수 없다 —
+                    // `lsp_rename`/`apply_workspace_edit` 안에서 직접 before/after를 남기게
+                    // `undo`를 그대로 넘긴다.
+                    if settings.permission_mode == crate::config::PermissionMode::ReadOnly {
+                        tools::ToolOutcome::denied("readOnly mode: writes are disabled")
+                    } else {
+                        let _ = undo.save(&cwd);
+                        let result = crate::lsp::lsp_rename(&input, &cwd, Some(&mut undo));
+                        let _ = undo.save(&cwd);
+                        match result {
+                            Ok(v) => tools::ToolOutcome::ok("rename applied", v),
+                            Err(e) => tools::ToolOutcome::err(e, json!({})),
+                        }
+                    }
+                } else if tc.name == "delegate_task" {
+                    // SH-10(코드감사 2026-12-01): `execute()`를 거치면 이 호출은 취소를
+                    // 전혀 모른다 — 포그라운드 위임(배경이 아닌)이 Stop 을 눌러도 하위
+                    // 에이전트의 LLM 호출·재시도가 그대로 계속됐다. 이 턴의 실제
+                    // `cancel_rx`를 직접 넘긴다(배경 위임 분기는 이 값을 쓰지 않는다 —
+                    // 설계대로 메인 턴의 중지에 영향받지 않는다).
+                    tools::dispatch_delegate_task(&input, &cwd, Some(&settings), Some(cancel_rx.clone()))
+                } else if tc.name == "tool_search" {
+                    // 사용자 지시(2026-12-03): 창이 작아 도구를 줄였을 때 매번 안내 문구를
+                    // 띄우는 대신, 모델이 필요하다고 판단하면 직접 찾아 쓰게 한다. 찾은 도구
+                    // 이름은 `unlocked_tools` 에 적어 두고, 다음 턴의 스키마 구성(이 루프
+                    // 위쪽)에서 그 전체 정의를 다시 섞어 넣는다 — MCP·서브에이전트 위임
+                    // 도구까지 포함해 검색 대상으로 삼으려면 이 자리(전체 맥락을 쥔 agent.rs)
+                    // 에서 직접 전체 카탈로그를 다시 모아야 한다(`tools.rs::execute` 는
+                    // mcp_defs·am_cfg 를 모른다).
+                    let query = input["query"].as_str().unwrap_or("").trim().to_lowercase();
+                    let mut full_catalog = tools::visible_definitions_with_settings(visibility, &settings.raw);
+                    full_catalog.extend(mcp_defs.iter().cloned());
+                    if let Some(ref cfg) = am_cfg {
+                        if let Some(sub_tool) = crate::agent_manager::build_auto_routing_tool_def(cfg, &cwd) {
+                            full_catalog.push(sub_tool);
+                        }
+                    }
+                    let already_visible: std::collections::HashSet<&str> = tools_schema
+                        .iter()
+                        .filter_map(|d| d["function"]["name"].as_str())
+                        .collect();
+                    let matches: Vec<Value> = full_catalog
+                        .iter()
+                        .filter(|d| {
+                            let name = d["function"]["name"].as_str().unwrap_or("");
+                            if already_visible.contains(name) {
+                                return false;
+                            }
+                            if query.is_empty() {
+                                return true;
+                            }
+                            let desc = d["function"]["description"].as_str().unwrap_or("").to_lowercase();
+                            name.to_lowercase().contains(&query) || desc.contains(&query)
+                        })
+                        .take(12)
+                        .map(|d| json!({ "name": d["function"]["name"], "description": d["function"]["description"] }))
+                        .collect();
+                    for m in &matches {
+                        if let Some(n) = m["name"].as_str() {
+                            unlocked_tools.insert(n.to_string());
+                        }
+                    }
+                    if matches.is_empty() {
+                        tools::ToolOutcome::ok(
+                            "no matching hidden tool found",
+                            json!({ "matches": [], "note": "no hidden tool matched this query — try a different keyword" }),
+                        )
+                    } else {
+                        tools::ToolOutcome::ok(
+                            format!("{} tool(s) found — now callable starting next turn", matches.len()),
+                            json!({ "matches": matches }),
+                        )
+                    }
                 } else {
                     executor.execute(&tc.name, &input, &cwd, settings.permission_mode)
                 };
@@ -2205,15 +2613,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 // undo — after 스냅샷 + 즉시 디스크 반영 (BUG-007 · BUG-016 · BUG-015).
                 if is_undo_tracked_tool && !undo_targets.is_empty() {
                     for p in &undo_targets {
-                        if outcome.ok {
-                            undo.record_after(p);
-                        } else {
+                        // 실패해도 일부를 썼을 수 있다 — 지금 내용을 읽고, 그대로면 기록을 지운다.
+                        undo.record_after(p);
+                        if !outcome.ok {
                             undo.discard_file_if_unchanged(p);
                         }
                     }
-                    if outcome.ok {
-                        let _ = undo.save(&cwd);
-                    }
+                    // 실행 전에 적어 둔 기록이 디스크에 남아 있으므로 실패했을 때도 저장한다.
+                    let _ = undo.save(&cwd);
                 } else if let Some(ref pre) = bash_pre_snap {
                     undo.record_bash_diff(pre);
                     undo.refresh_after_for_open_files(pre);
@@ -2239,11 +2646,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         newly_unreadable.len() - 5
                     ));
                 }
-                for message in undo_warnings {
-                    renderer.event(&json!({
-                        "type": "userMessage",
-                        "event": { "message": message, "level": "warning" },
-                    }));
+                if settings.raw_bool("undo.showWarnings", true) {
+                    for message in undo_warnings {
+                        renderer.event(&json!({
+                            "type": "userMessage",
+                            "event": { "message": message, "level": "warning" },
+                        }));
+                    }
                 }
                 // postToolUse 훅.
                 let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
@@ -2256,6 +2665,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     Some(&tc.name),
                     &json!({ "tool": tc.name, "ok": outcome.ok }),
                     &cancel_rx,
+                    &mut queue,
+                    &cancel_tx,
                 )
                 .await;
                 // 실행 로그 — 도구 호출(입력·결과는 마스킹).
@@ -2311,6 +2722,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     "tool_call_id": tc.id,
                     "content": tool_content.to_string()
                 }));
+                note_progress(&session_file, &history, saved_cursor);
                 if outcome.ok {
                     renderer.event(&json!({
                         "type": "tool-result",
@@ -2341,6 +2753,27 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 // 지시가 그중 하나. 주입은 도구 메시지 뒤에 붙이고 엔진이 지은 글이라 user 턴으로
                 // 둔다 (BUG-K). 원본은 여기에 SyntheticTurn 표식을 붙이지만 Rust 에는 그 모듈이
                 // 없다 — 복원 화면에서 사용자 말풍선으로 보이는 한계는 원본과 같다.
+                let normalized_tool = tools::normalize_tool_name(&tc.name);
+                if outcome.ok
+                    && !args.context_store_disabled
+                    && matches!(normalized_tool.as_str(), "read_file" | "write_file" | "edit_file" | "patch_file")
+                    && settings.raw_bool("secondBrain.autoIndexUsedFiles", true)
+                {
+                    if let Some(rel_p) = input["path"]
+                        .as_str()
+                        .or_else(|| input["file_path"].as_str())
+                        .filter(|p| !p.trim().is_empty())
+                    {
+                        let target_p = cwd.join(rel_p);
+                        if target_p.starts_with(&cwd) && target_p.is_file() {
+                            if let Ok(content) = std::fs::read_to_string(&target_p) {
+                                if let Ok(cs) = crate::context_store::ContextStore::open(&cwd) {
+                                    let _ = cs.store_file_fact(rel_p, "", &content);
+                                }
+                            }
+                        }
+                    }
+                }
                 if outcome.ok {
                     // G-02 — 원본 `ContextInjectionHook` (postToolUse): 파일 도구가 접근한
                     // 하위 폴더의 AGENTS.md (및 설정 시 README.md) 를 1회 주입한다.
@@ -2350,10 +2783,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         let ci_max_chars = settings
                             .raw_u64("hooks.contextInjection.maxCharsPerFile", 4000)
                             .clamp(256, 32000) as usize;
+                        let ci_max_total = settings
+                            .raw_u64("hooks.contextInjection.maxTotalChars", 80_000)
+                            .clamp(512, 500_000) as usize;
                         let ci_max_depth = settings
                             .raw_u64("hooks.contextInjection.maxDepth", 3)
                             .clamp(1, 10) as usize;
                         for p in crate::p10_tools::extract_paths(&tc.name, &input, &outcome.result) {
+                            if injected_context_chars >= ci_max_total {
+                                break;
+                            }
                             let abs = if Path::new(&p).is_absolute() {
                                 std::path::PathBuf::from(&p)
                             } else {
@@ -2365,10 +2804,20 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 abs.parent().unwrap_or(&cwd).to_path_buf()
                             };
                             for ctx in crate::p10_tools::collect_context(&dir, ci_readme, ci_max_chars, ci_max_depth) {
+                                if injected_context_chars >= ci_max_total {
+                                    break;
+                                }
                                 if injected_context_paths.insert(ctx.path.clone()) {
+                                    let remain = ci_max_total.saturating_sub(injected_context_chars);
+                                    let body: String = ctx.content.chars().take(remain).collect();
+                                    let len = body.chars().count();
+                                    if len == 0 {
+                                        break;
+                                    }
+                                    injected_context_chars += len;
                                     history.push(json!({
                                         "role": "user",
-                                        "content": format!("[Context: {}]\n{}", ctx.path, ctx.content)
+                                        "content": format!("[Context: {}]\n{}", ctx.path, body)
                                     }));
                                 }
                             }
@@ -2390,8 +2839,26 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
             let mut extra_sections: Vec<String> = Vec::new();
             let mut required_fail: Option<String> = None;
-            if let Some(handle) = am_parallel_handle.take() {
-                if let Ok(par_results) = handle.await {
+            if let Some(handle) = am_parallel_handle.0.take() {
+                let abort_handle = handle.abort_handle();
+                let mut rx = cancel_rx.clone();
+                let par_joined = if *rx.borrow_and_update() {
+                    abort_handle.abort();
+                    None
+                } else {
+                    tokio::select! {
+                        r = handle => r.ok(),
+                        res = rx.wait_for(|v| *v) => {
+                            if res.is_ok() {
+                                abort_handle.abort();
+                                None
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+                if let Some(par_results) = par_joined {
                     required_fail = crate::agent_manager::required_failure(&par_results);
                     for r in &par_results {
                         let st_str = if r.ok {
@@ -2428,7 +2895,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                 }
             }
-            let post_results = crate::agent_manager::run_stage_sub_agents(
+            let post_results = crate::agent_manager::run_stage_sub_agents_with_cancel(
                 crate::agent_manager::ExecutionStage::PostProcess,
                 cfg,
                 &prompt,
@@ -2436,6 +2903,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 Some(turn_text.clone()),
                 &cwd,
                 sched,
+                Some(cancel_rx.clone()),
                 |st| {
                     renderer.event(&json!({
                         "type": "agentStatus",
@@ -2513,21 +2981,119 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         {
             stop_reason = "workflow-failed".to_string();
         }
-        // R-15: 워크플로 진행 상태가 `running` 에서 멈추지 않도록 완료/실패 종결 이벤트를 항상 내보낸다.
-        if let Some(ref wf) = active_workflow {
-            let wf_ok = stop_reason == "completed";
-            renderer.event(&json!({
-                "type": "progress",
-                "event": {
-                    "taskId": run_id,
-                    "stage": wf,
-                    "title": format!("/{wf} 실행 {}", if wf_ok { "완료" } else { "실패" }),
-                    "status": if wf_ok { "completed" } else { "failed" },
-                    "detail": workflow_objective,
-                },
-            }));
+        // GoalStore 영속화 + `goal.*` 정책에 따른 반복 continuation (`/goal` · QA14-02).
+        // progress 종결 이벤트보다 먼저 평가해야 중간 반복에서 "실행 완료"를 조기 방출하지 않는다.
+        let mut goal_continuing_iter = false;
+        let mut goal_final_status: Option<&'static str> = None;
+        if let Some(ref gid) = goal_session_id.clone() {
+            let max_auto = settings.raw_u64("goal.maxAutoContinues", 5).clamp(0, 50) as u32;
+            let token_budget = settings.raw_u64("goal.tokenBudget", 0);
+            let max_consec_fail = settings.raw_u64("goal.maxConsecutiveFailures", 3).clamp(1, 50) as u32;
+            let tokens_spent = usage_input
+                .saturating_add(usage_output)
+                .saturating_sub(goal_token_start);
+            let is_complete_marker = final_text.contains("GOAL_COMPLETE");
+            let is_stagnated = !goal_prev_text.is_empty() && final_text.trim() == goal_prev_text.trim();
+            goal_prev_text = final_text.clone();
+            let mut goal_store = crate::goal::GoalStore::load(&cwd);
+            if stop_reason == "aborted" {
+                goal_store.update(gid, "aborted", goal_iter, "aborted");
+                goal_final_status = Some("aborted");
+            } else if stop_reason != "completed" {
+                goal_consecutive_failures += 1;
+                if goal_consecutive_failures < max_consec_fail
+                    && goal_iter < goal_target_iters
+                    && goal_auto_continues < max_auto
+                    && (token_budget == 0 || tokens_spent < token_budget)
+                    && !*cancel_rx.borrow()
+                {
+                    goal_iter += 1;
+                    goal_auto_continues += 1;
+                    goal_store.update(gid, "running", goal_iter, &format!("retry after {stop_reason}"));
+                    next_is_goal_continuation = true;
+                    goal_continuing_iter = true;
+                    queue.enqueue_front_ids(
+                        &format!("[/goal 반복 {goal_iter}/{goal_target_iters}] 직전 시도가 '{stop_reason}'로 끝났습니다. 남은 작업을 이어서 완료하고 마지막에 GOAL_COMPLETE 를 포함하세요."),
+                        crate::p16_admission::QueuedPromptMode::Inject,
+                        None,
+                        true,
+                        Vec::new(),
+                    );
+                } else {
+                    goal_store.update(gid, "failed", goal_iter, &stop_reason);
+                    goal_final_status = Some("failed");
+                }
+            } else if is_complete_marker || is_stagnated || goal_iter >= goal_target_iters || goal_auto_continues >= max_auto {
+                let st = if is_complete_marker {
+                    "done"
+                } else if is_stagnated {
+                    "stagnated"
+                } else {
+                    "max-iterations"
+                };
+                let note = if is_complete_marker { "completed" } else { st };
+                goal_store.update(gid, st, goal_iter, note);
+                goal_final_status = Some(st);
+            } else if token_budget > 0 && tokens_spent >= token_budget {
+                goal_store.update(gid, "budget-exceeded", goal_iter, "token budget reached");
+                goal_final_status = Some("budget-exceeded");
+            } else if !*cancel_rx.borrow() {
+                goal_iter += 1;
+                goal_auto_continues += 1;
+                goal_consecutive_failures = 0;
+                goal_store.update(gid, "running", goal_iter, "continuing");
+                next_is_goal_continuation = true;
+                goal_continuing_iter = true;
+                queue.enqueue_front_ids(
+                    &format!("[/goal 반복 {goal_iter}/{goal_target_iters}] 목표가 아직 완료 표식(GOAL_COMPLETE)에 도달하지 않았습니다. 검증·남은 수정을 계속 진행하고 완료되면 마지막에 GOAL_COMPLETE 를 포함하세요."),
+                    crate::p16_admission::QueuedPromptMode::Inject,
+                    None,
+                    true,
+                    Vec::new(),
+                );
+            }
         }
-        let _ = goal_target_iters;
+        // R-15 · QA14-02: 워크플로 진행 상태가 `running` 에서 멈추지 않도록 완료/실패 종결 이벤트를 내보내되,
+        // `/goal` 중간 반복 중에는 아직 실행 중이므로 `"completed"`를 방출하지 않는다.
+        if let Some(ref wf) = active_workflow {
+            if wf == "goal" && goal_continuing_iter {
+                renderer.event(&json!({
+                    "type": "progress",
+                    "event": {
+                        "taskId": run_id,
+                        "stage": wf,
+                        "title": format!("/goal 반복 {goal_iter}/{goal_target_iters}"),
+                        "status": "running",
+                        "detail": workflow_objective,
+                    },
+                }));
+            } else {
+                let wf_ok = if wf == "goal" {
+                    goal_final_status == Some("done")
+                } else {
+                    stop_reason == "completed"
+                };
+                renderer.event(&json!({
+                    "type": "progress",
+                    "event": {
+                        "taskId": run_id,
+                        "stage": wf,
+                        "title": format!("/{wf} 실행 {}", if wf_ok { "완료" } else { "실패" }),
+                        "status": if wf_ok { "completed" } else { "failed" },
+                        "detail": workflow_objective,
+                    },
+                }));
+            }
+        }
+        // PlanStore 완료/실패 영속화 (`plan-execute` · `autopilot`).
+        if let Some((ref pid, ref phases)) = active_plan_id {
+            let mut plan_store = crate::plan::PlanStore::load(&cwd);
+            let st = if stop_reason == "completed" { "done" } else { "failed" };
+            let note = if stop_reason == "completed" { "completed" } else { stop_reason.as_str() };
+            for i in 0..phases.len() {
+                plan_store.set_phase(pid, &format!("p{}", i + 1), st, note);
+            }
+        }
         // stdin 중재 — 터미널 모드에서 후속 프롬프트 · 중단(원본 `StdinArbiter`).
         if args.terminal {
             if let Some(line) = crate::tty::read_steer(Duration::from_millis(200)) {
@@ -2567,6 +3133,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         match control_drain {
             ControlDrain::Aborted(text) => {
                 stop_reason = "aborted".to_string();
+                next_is_goal_continuation = false;
+                if let Some(ref gid) = goal_session_id {
+                    let mut goal_store = crate::goal::GoalStore::load(&cwd);
+                    goal_store.update(gid, "aborted", goal_iter, "aborted");
+                }
                 // abort-redirect 의 텍스트가 있으면 큐 맨 앞에 넣어 즉시 다음 턴으로 실행한다.
                 if text.trim().is_empty() {
                     if final_text.is_empty() {
@@ -2614,11 +3185,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
             ControlDrain::More => {
                 if !queue.is_empty() {
-                    // 이전 턴 스트림을 마감(streamEnd + started=false)해 다음 프롬프트가
-                    // 자기 promptIds 로 새 streamStart 를 열어 말풍선 아래에 답을 그리게 한다.
                     undo.commit_open();
                     let _ = undo.save(&cwd);
-                    renderer.summary(&turn_text, true, "completed");
+                    if !next_is_goal_continuation {
+                        // 이전 턴 스트림을 마감(streamEnd + started=false)해 다음 프롬프트가
+                        // 자기 promptIds 로 새 streamStart 를 열어 말풍선 아래에 답을 그리게 한다.
+                        renderer.summary(&turn_text, true, "completed");
+                    }
                     continue;
                 }
                 break 'outer;
@@ -2632,13 +3205,27 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 undo.commit_open();
                 let _ = undo.save(&cwd);
-                renderer.summary(&turn_text, true, "completed");
+                if !next_is_goal_continuation {
+                    renderer.summary(&turn_text, true, "completed");
+                }
                 continue;
             }
         }
     }
 
     // 끝.
+    // QA14-02: 도구 한도(`--max-iterations`)나 프로바이더 오류 등으로 루프를 조기 탈출한 경우에도
+    // `GoalStore` 가 `"running"` 으로 영구 고착되지 않게 최종 상태를 기록한다.
+    finalize_running_goal_if_any(
+        &cwd,
+        &goal_session_id,
+        goal_iter,
+        &stop_reason,
+        &final_text,
+        &run_id,
+        &workflow_objective,
+        &mut renderer,
+    );
     // 상주하지 않는 실행은 끝나면 백그라운드 스레드가 함께 죽는다 — 맡긴 일을 마치고 끝낸다 (`BUG-010`).
     if !args.daemon {
         let running = tools::running_background_jobs();
@@ -2692,6 +3279,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 세션 저널 — `contextStore.journal.enabled` 가 켜져 있을 때만 저장.
     if journal_enabled {
         journal.save();
+        crate::storage::ignore_generated_state(&cwd);
     }
     // 원본 `mergeReasoningEcho` (finally) — 이 (origin, 모델) 이 `strict-reasoning-echo` 로
     // 기록됐을 때(배웠거나 영속 캐시에 항목이 있을 때) 만 배운 것을 세션 캐시에 남긴다.
@@ -2806,33 +3394,68 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
         }
         if should_exit {
+            tools::cancel_all_background_jobs();
             break 'daemon_session;
         }
         if !queue.is_empty() {
+            tools::prune_finished_background_jobs();
             // 설정 파일에서 model/mode/permissionMode 변경 사항을 핫 리로드한다.
             if let Ok(mut reloaded) = Settings::load(&args.config) {
+                // 실행 중에 그 프로필이 지워졌으면 이번 설정을 그대로 쓴다.
+                if reloaded.select_profile(args).is_err() {
+                    reloaded = settings.clone();
+                }
                 reloaded.apply_cli(args);
-                if !reloaded.model.trim().is_empty() {
-                    provider.set_model(&reloaded.model);
+                let prev_model = settings.model.clone();
+                if reloaded.model.trim().is_empty() {
+                    reloaded.model = prev_model.clone();
                 }
-                if reloaded.permission_mode != settings.permission_mode {
-                    allow_for_run = false;
-                    exec_gate.revoke_run_approval();
+                // DL-05(코드감사 2026-12-01): `baseUrl`/`apiKey`/`engine` 변경은 예전엔
+                // 무시됐다(model/think/max_tokens 만 개별 setter 로 반영) — 연결 자체를
+                // 다시 만들어 전부(헤더·엔드포인트·엔진 분기 포함) 새 설정을 따르게 한다.
+                let reconnect_needed = reloaded.base_url != settings.base_url
+                    || reloaded.api_key != settings.api_key
+                    || reloaded.engine != settings.engine;
+                let model_changed = reloaded.model != prev_model;
+                settings = reloaded;
+                if reconnect_needed {
+                    provider = Provider::connect(&settings);
+                    provider.load_persisted_echo(&session::reasoning_echo_records(&session_file));
+                } else {
+                    if !settings.model.trim().is_empty() {
+                        provider.set_model(&settings.model);
+                    }
+                    provider.set_think(&settings.think);
+                    provider.set_max_tokens(settings.max_tokens);
                 }
-                settings.mode = reloaded.mode;
-                settings.permission_mode = reloaded.permission_mode;
-                settings.max_tokens = reloaded.max_tokens;
-                settings.max_iterations = reloaded.max_iterations;
-                settings.raw = reloaded.raw;
-                settings.think = reloaded.think;
-                provider.set_think(&settings.think);
-                provider.set_max_tokens(settings.max_tokens);
+                if reconnect_needed || model_changed {
+                    server_window = None;
+                    server_window_probed = false;
+                    window_key = build_window_key(&settings);
+                }
                 compactor = build_compactor(&settings, gate_threshold);
+                hooks = HookExecutor::load_with_settings(&cwd, &settings);
             }
             // BUG-006: 유휴 중에 데스크톱 UI 가 디스크의 undo.json / trust.json 을 수정했을 수 있으므로 재로드한다.
             undo = UndoManager::load(&cwd);
             trust = crate::trust::TrustStore::load(&cwd);
             exec_gate.reload();
+            // DL-05 · QA14-01: `history`/`journal`/`run_history` 재로드 + `saved_cursor` 동기화 +
+            // `history[0]` 시스템 프롬프트(`AGENTS.md`·스킬·언어 규칙·오케스트레이터 슬롯) 재조립.
+            history = load_history(&session_file);
+            saved_cursor = history.len();
+            let next_prompt_text = queue.peek_text().unwrap_or("");
+            let sys_prompt = build_system_prompt(&cwd, &settings, args, next_prompt_text);
+            history.insert(0, json!({ "role": "system", "content": sys_prompt }));
+            journal = EventJournal::load(&cwd);
+            run_history = crate::run_history::RunHistory::load(&cwd);
+            // DL-05: `allow_for_run`("이번 실행 동안 허용")과 도구별 호출 상한은 턴 경계마다
+            // 초기화해야 한다 — 예전엔 `permission_mode`가 바뀐 경우에만 껐다. 데몬 수명
+            // 내내 유지되면 이전 턴에서 다른 사용자 확인으로 연 허용 범위가 새 턴에도
+            // 그대로 적용돼 승인 없이 넘어간다.
+            allow_for_run = false;
+            exec_gate.revoke_run_approval();
+            tool_call_counts.clear();
             let _ = cancel_tx.send(false);
             iterations = 0;
             usage_output = 0;
@@ -2845,6 +3468,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             aborted_text = None;
             aborted_ids = None;
             run_id = uuid::Uuid::new_v4().simple().to_string();
+            executor = ToolExecutor::new(format!("session:{run_id}")).with_settings(settings.clone());
+            executor.register_plugin_tools(&cwd);
             break;
         }
     }
@@ -2912,6 +3537,41 @@ fn is_workflow_refusal(text: &str) -> bool {
         || EN_REFUSALS.iter().any(|p| lower.contains(p))
 }
 
+/// `--timeout <seconds>` 의 길이. 1초보다 짧은 값은 1초로 본다(HTTP 요청 한도와 같다).
+fn request_budget(flag: Option<&str>) -> Option<Duration> {
+    let seconds: f64 = flag?.trim().parse().ok()?;
+    Duration::try_from_secs_f64(seconds.max(1.0)).ok()
+}
+
+/// 아직 세션에 넣지 않은 메시지를 세션 옆에 적는다 — 강제 종료 뒤에도 실행한 도구가 이력에 남는다.
+fn note_progress(session_file: &Path, history: &[Value], saved_cursor: usize) {
+    let body = &history[leading_system_count(history)..];
+    if body.len() > saved_cursor {
+        crate::session::save_turn_progress(session_file, &body[saved_cursor..]);
+    }
+}
+
+/// 흘러오는 답을 0.5초에 한 번 세션 옆에 적는다 (BUG-018).
+struct PartialAnswer<'a> {
+    session_file: &'a Path,
+    text: String,
+    written: Option<std::time::Instant>,
+}
+
+impl<'a> PartialAnswer<'a> {
+    fn new(session_file: &'a Path) -> Self {
+        PartialAnswer { session_file, text: String::new(), written: None }
+    }
+
+    fn push(&mut self, delta: &str) {
+        self.text.push_str(delta);
+        if self.written.map_or(true, |at| at.elapsed() >= Duration::from_millis(500)) {
+            self.written = Some(std::time::Instant::now());
+            crate::session::save_turn_partial(self.session_file, &self.text);
+        }
+    }
+}
+
 /// 한 턴 받기 + 조각 실시간 전달 (L-03) + TTFT/경과 시간 계측 (C-5) + 스트리밍 중 조종 파일 중단 감시 (`R-02`).
 ///
 /// 응답을 받는 **동안** 조각을 렌더러로 넘긴다 — provider 를 await 하는 동안
@@ -2924,6 +3584,7 @@ async fn stream_turn(
     cancel_tx: Option<&tokio::sync::watch::Sender<bool>>,
     control_file: Option<&Path>,
     renderer: &mut WebviewRenderer,
+    mut partial: PartialAnswer<'_>,
 ) -> anyhow::Result<(crate::provider::Turn, Option<u64>, u64)> {
     let started = std::time::Instant::now();
     let mut first_token_ms: Option<u64> = None;
@@ -2947,6 +3608,7 @@ async fn stream_turn(
                 }
                 match ev {
                     crate::provider::StreamEvent::TextDelta(d) => {
+                        partial.push(&d);
                         renderer.event(&json!({ "type": "text-delta", "text": d }));
                     }
                     crate::provider::StreamEvent::ReasoningDelta(d) => {
@@ -3302,6 +3964,10 @@ async fn check_permission(
     // 실행기 레지스트리의 분류 (`ToolExecutor::registry()`) — 없으면 "write" (기존 동작).
     registry_permission: &Option<String>,
     host_control: bool,
+    // DL-03(코드감사 2026-12-01): 승인 대기 중 도착한 `queue`/`inject` 프롬프트와
+    // `abort-redirect`의 새 지시문을 버리지 않고 여기 적재한다.
+    queue: &mut crate::p16_admission::PromptQueue,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
 ) -> anyhow::Result<PermissionDecision> {
     // 권한 정책 — 원본 `PermissionPolicy`(민감 경로 · critical 분류 · 비대화형 · `--yes`).
     let policy = crate::permissions::PermissionPolicy::new_with(
@@ -3319,7 +3985,11 @@ async fn check_permission(
         .clone()
         .unwrap_or_else(|| "write".to_string());
     // 작업 폴더 밖을 읽을 때만 허용 폴더를 모은다 (스킬 폴더를 훑으므로).
-    let policy = if spec_permission == "read" && crate::permissions::reads_outside(input, cwd, &[]) {
+    let outside_read = (spec_permission == "read"
+        && crate::permissions::reads_outside(input, cwd, &[]))
+        || (spec_permission == "execute"
+            && crate::permissions::shell_reads_outside(input["command"].as_str().unwrap_or(""), cwd, &[]));
+    let policy = if outside_read {
         policy.with_read_roots(tools::outside_read_roots(cwd, settings))
     } else {
         policy
@@ -3380,18 +4050,25 @@ async fn check_permission(
         && crate::permissions::is_sensitive_write_target(input, cwd);
     let critical = critical_cmd || sensitive;
     if outside {
+        let p = input["path"].as_str().unwrap_or("");
+        let message = crate::i18n::tr(&format!("작업공간 밖 경로 — {p}"), &format!("Path outside the workspace — {p}"));
         renderer.event(&json!({
             "type": "userMessage",
-            "event": { "message": format!("작업공간 밖 경로 — {p}", p = input["path"].as_str().unwrap_or("")), "level": "warning" },
+            "event": { "message": message, "level": "warning" },
         }));
     }
     // 삭제 · 작업공간 밖 쓰기는 "항상 허용" 규칙으로 건너뛰지 않는다 — 매번 묻는다 (QA BUG-007).
-    let guarded = crate::permissions::confirmation_reason(&spec_permission, input, cwd);
+    let guarded = crate::permissions::confirmation_reason_within(
+        &spec_permission,
+        input,
+        cwd,
+        &policy.read_roots,
+    );
     if let Some(reason) = guarded {
         if !outside {
             renderer.event(&json!({
                 "type": "userMessage",
-                "event": { "message": format!("확인이 필요한 동작 — {reason}"), "level": "warning" },
+                "event": { "message": crate::i18n::tr(&format!("확인이 필요한 동작 — {reason}"), &format!("This action needs confirmation — {reason}")), "level": "warning" },
             }));
         }
     }
@@ -3442,24 +4119,47 @@ async fn check_permission(
     let mut pending = crate::p16_admission::PendingInteractions::new();
     pending.register(&request_id, crate::p16_admission::InteractionKind::Permission);
     loop {
-        for msg in read_inbox(control_file) {
-            // 중단 — 승인 대기를 풀어야 실행이 신속히 끝난다(원본 ②-C).
-            // 조종 분류는 `parse_control_prompts` 한 곳을 쓴다.
-            let aborted = crate::p16_admission::parse_control_prompts(&msg)
-                .iter()
-                .any(|p| p.mode == crate::p16_admission::QueuedPromptMode::AbortRedirect);
-            if aborted {
-                // 웹뷰 카드가 paused 로 남지 않게 결과를 내보낸다.
-                pending.abort_all();
-                renderer.event(&json!({
-                    "type": "permission-result",
-                    "requestId": request_id,
-                    "approved": false,
-                }));
-                return Ok(PermissionDecision::Aborted);
+        let msgs = read_inbox(control_file);
+        // DL-03(코드감사 2026-12-01): 이전엔 이 inbox 배치에서 `AbortRedirect` 여부만 보고
+        // 나머지(`queue`/`inject` 프롬프트, abort-redirect 가 데려온 새 지시문 텍스트)는
+        // 디스크에서 지워진 채로 완전히 버렸다 — `drain_control`과 같은 분류를 여기서도
+        // 적용해 큐에 적재한다. abort 는 배치 전체를 먼저 훑어 판정한다(원본 두 단계 그대로).
+        let mut abort_found: Option<(String, Vec<String>)> = None;
+        for msg in &msgs {
+            for p in crate::p16_admission::parse_control_prompts(msg) {
+                match p.mode {
+                    crate::p16_admission::QueuedPromptMode::AbortRedirect => {
+                        abort_found = Some((p.text.clone(), p.client_ids.clone()));
+                    }
+                    crate::p16_admission::QueuedPromptMode::Inject => {
+                        queue.enqueue_front_ids(&p.text, p.mode, p.model, p.skip_keyword_gate, p.client_ids.clone());
+                    }
+                    crate::p16_admission::QueuedPromptMode::Queue => {
+                        queue.enqueue_ids(&p.text, p.mode, p.model, p.skip_keyword_gate, p.client_ids.clone());
+                    }
+                }
             }
+        }
+        if let Some((text, ids)) = abort_found {
+            // 중단 — 승인 대기를 풀어야 실행이 신속히 끝난다(원본 ②-C).
+            pending.abort_all();
+            if !text.trim().is_empty() {
+                // 새 지시문이 딸려 왔으면 큐 맨 앞에 넣어 다음 턴이 그대로 집어가게 한다
+                // (`consume_abort`와 같은 규칙).
+                queue.enqueue_front_ids(&text, crate::p16_admission::QueuedPromptMode::Queue, None, false, ids);
+            }
+            let _ = cancel_tx.send(true);
+            // 웹뷰 카드가 paused 로 남지 않게 결과를 내보낸다.
+            renderer.event(&json!({
+                "type": "permission-result",
+                "requestId": request_id,
+                "approved": false,
+            }));
+            return Ok(PermissionDecision::Aborted);
+        }
+        for msg in &msgs {
             // 응답 매칭 — 원본 `parseControlResponses`(L-05).
-            for r in crate::p16_admission::parse_control_responses(&msg) {
+            for r in crate::p16_admission::parse_control_responses(msg) {
                 if r.id != request_id {
                     eprintln!("[control] response for unknown or already-settled id {}", r.id);
                     continue;
@@ -3506,6 +4206,10 @@ async fn ask_user(
     input: &Value,
     terminal: bool,
     card_wait_ms: u64,
+    // DL-03(코드감사 2026-12-01): 질문 대기 중 도착한 `queue`/`inject` 프롬프트와
+    // `abort-redirect`의 새 지시문을 버리지 않고 여기 적재한다.
+    queue: &mut crate::p16_admission::PromptQueue,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
 ) -> anyhow::Result<Option<String>> {
     // 터미널 모드 — stdin 에서 답변(원본 `CliQuestionHandler`).
     if terminal {
@@ -3533,22 +4237,42 @@ async fn ask_user(
     let mut pending = crate::p16_admission::PendingInteractions::new();
     pending.register(&question_id, crate::p16_admission::InteractionKind::Question);
     loop {
-        for msg in read_inbox(control_file) {
-            // 조종 분류는 `parse_control_prompts` 한 곳 (L-05).
-            let aborted = crate::p16_admission::parse_control_prompts(&msg)
-                .iter()
-                .any(|p| p.mode == crate::p16_admission::QueuedPromptMode::AbortRedirect);
-            if aborted {
-                // 웹뷰 질문 카드가 남지 않게 취소 결과를 내보낸다.
-                pending.abort_all();
-                renderer.event(&json!({
-                    "type": "user-answer",
-                    "questionId": question_id,
-                    "answered": false,
-                }));
-                return Ok(None);
+        let msgs = read_inbox(control_file);
+        // DL-03(코드감사 2026-12-01): 질문 카드 대기 중에도 check_permission 과 같은 분류를
+        // 적용한다 — `queue`/`inject` 는 큐에 적재하고, abort-redirect 의 새 지시문은
+        // 카드를 취소하며 큐 맨 앞에 넣는다(둘 다 이전엔 조용히 사라졌다).
+        let mut abort_found: Option<(String, Vec<String>)> = None;
+        for msg in &msgs {
+            for p in crate::p16_admission::parse_control_prompts(msg) {
+                match p.mode {
+                    crate::p16_admission::QueuedPromptMode::AbortRedirect => {
+                        abort_found = Some((p.text.clone(), p.client_ids.clone()));
+                    }
+                    crate::p16_admission::QueuedPromptMode::Inject => {
+                        queue.enqueue_front_ids(&p.text, p.mode, p.model, p.skip_keyword_gate, p.client_ids.clone());
+                    }
+                    crate::p16_admission::QueuedPromptMode::Queue => {
+                        queue.enqueue_ids(&p.text, p.mode, p.model, p.skip_keyword_gate, p.client_ids.clone());
+                    }
+                }
             }
-            for r in crate::p16_admission::parse_control_responses(&msg) {
+        }
+        if let Some((text, ids)) = abort_found {
+            // 웹뷰 질문 카드가 남지 않게 취소 결과를 내보낸다.
+            pending.abort_all();
+            if !text.trim().is_empty() {
+                queue.enqueue_front_ids(&text, crate::p16_admission::QueuedPromptMode::Queue, None, false, ids);
+            }
+            let _ = cancel_tx.send(true);
+            renderer.event(&json!({
+                "type": "user-answer",
+                "questionId": question_id,
+                "answered": false,
+            }));
+            return Ok(None);
+        }
+        for msg in &msgs {
+            for r in crate::p16_admission::parse_control_responses(msg) {
                 if r.id != question_id || !pending.settle(&r.id, &r.answer) {
                     eprintln!("[control] response for unknown or already-settled id {}", r.id);
                     continue;
@@ -3602,7 +4326,12 @@ fn append_dedup_overlap(acc: &mut String, piece: &str) {
 /// 단일 sub-agent 실행 — 원본 `SubagentRunner`(delegate_task, `BUG-026`).
 ///
 /// 작업공간 도구를 최대 12턴 실행하고 `PermissionPolicy`를 준수한 뒤 최종 텍스트를 반환한다.
-pub async fn run_subagent(settings: &Settings, cwd: &Path, objective: &str) -> anyhow::Result<String> {
+pub async fn run_subagent(
+    settings: &Settings,
+    cwd: &Path,
+    objective: &str,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> anyhow::Result<String> {
     let provider = Provider::connect(settings);
     let mut executor = tools::ToolExecutor::new(&format!("subagent:{}", uuid::Uuid::new_v4().simple()))
         .with_settings(settings.clone());
@@ -3633,9 +4362,22 @@ pub async fn run_subagent(settings: &Settings, cwd: &Path, objective: &str) -> a
         }),
         json!({ "role": "user", "content": objective }),
     ];
+    // SH-10(코드감사 2026-12-01): 예전엔 반복마다 더미 채널을 새로 만들어 아무도 보내지
+    // 않는 채로 썼다 — 사용자가 Stop 을 눌러도 하위 에이전트의 LLM 호출·재시도(최대
+    // 12턴)가 그대로 계속됐다. 호출자가 실제 취소 채널을 주면 그걸 쓴다.
+    let (_dummy_cancel_tx, cancel_rx) = match cancel_rx {
+        Some(rx) => (None, rx),
+        None => {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            (Some(tx), rx)
+        }
+    };
     let mut final_text = String::new();
     for _ in 0..12 {
-        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        if *cancel_rx.borrow() {
+            final_text = "[중단됨]".to_string();
+            break;
+        }
         let turn = provider.chat(&history, &sub_tools, &cancel_rx).await?;
         if turn.tool_calls.is_empty() {
             final_text = turn.text;
@@ -3922,6 +4664,7 @@ fn build_compactor(settings: &Settings, gate_threshold: usize) -> ContextCompact
         .raw
         .pointer("/compaction/triggerRatio")
         .and_then(|v| v.as_f64())
+        .or_else(|| settings.raw.pointer("/contextWindow/warnThresholdRatio").and_then(|v| v.as_f64()))
         .or_else(|| settings.raw.pointer("/contextWindow/warningRatio").and_then(|v| v.as_f64()))
         .unwrap_or(0.78)
         .clamp(0.30, 0.95);
@@ -3931,10 +4674,14 @@ fn build_compactor(settings: &Settings, gate_threshold: usize) -> ContextCompact
         ((configured_window_u64 as f64) * ratio) as u64
     }
     .max(1_024);
+    let summary_max_tokens = settings
+        .raw_u64("contextWindow.compaction.summaryMaxTokens", 20_000)
+        .clamp(500, 100_000);
     ContextCompactor::new(crate::compact::CompactConfig {
         budget_tokens: compact_budget,
         max_tool_result_chars: (gate_threshold / 4).clamp(1_000, 16_000),
     })
+    .with_summary_max_tokens(summary_max_tokens)
 }
 
 /// 압축 후 `history` 를 세션 파일의 활성 대화 `messages` 로 통째로 교체해 영속화한다.
@@ -4177,7 +4924,7 @@ async fn run_workflow(
     undo: &mut UndoManager,
 ) -> Value {
     let default_settings = Settings::default();
-    run_workflow_with_settings(name, objective, cwd, verifier, provider, undo, &default_settings).await
+    run_workflow_with_settings(name, objective, cwd, None, verifier, provider, undo, &default_settings).await
 }
 
 /// 워크플로 실행 — `goal.*` · `plan.*` · `multiEdit.*` 설정 반영.
@@ -4185,6 +4932,7 @@ async fn run_workflow_with_settings(
     name: &str,
     objective: &str,
     cwd: &Path,
+    session_file: Option<&Path>,
     verifier: &CompletionVerifier,
     provider: &Provider,
     undo: &mut UndoManager,
@@ -4201,8 +4949,9 @@ async fn run_workflow_with_settings(
     match name {
         "plan-execute" => {
             let mut orch = crate::plan::PlanOrchestrator::new(cwd);
+            let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
             let mut phases = if llm_decomp {
-                crate::plan::decompose(objective, provider)
+                crate::plan::decompose(objective, provider, &cancel_rx)
                     .await
                     .unwrap_or_else(|| vec!["분석".into(), "구현".into(), "검증".into()])
             } else {
@@ -4305,8 +5054,9 @@ async fn run_workflow_with_settings(
         "autopilot" => {
             // 전체 자율 — plan + goal + verify.
             let mut orch = crate::plan::PlanOrchestrator::new(cwd);
+            let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
             let mut phases = if llm_decomp {
-                crate::plan::decompose(objective, provider)
+                crate::plan::decompose(objective, provider, &cancel_rx)
                     .await
                     .unwrap_or_else(|| vec!["분석".into(), "구현".into(), "검증".into()])
             } else {
@@ -4354,7 +5104,9 @@ async fn run_workflow_with_settings(
                     "message": "Usage: /rename <title>",
                 })
             } else {
-                let sf = crate::session::default_session_file(&Some(cwd.to_path_buf()));
+                let sf = session_file
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| crate::session::default_session_file(&Some(cwd.to_path_buf())));
                 let ok = crate::session::rename_active_conversation(&sf, raw_args).unwrap_or(false);
                 json!({
                     "ok": ok,
@@ -4789,6 +5541,8 @@ pub(crate) mod tests {
         settings.interactive_control_timeout_ms = 60;
         let mut renderer = WebviewRenderer::new(&settings, &None);
         let mut trust = crate::trust::TrustStore::load(&dir);
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
 
         let tc = |name: &str, input: Value| ToolCall {
             id: "tc-1".into(),
@@ -4813,6 +5567,8 @@ pub(crate) mod tests {
             false,
             &Some("write".into()),
             true,
+            &mut queue,
+            &cancel_tx,
         )
         .await
         .unwrap();
@@ -4836,6 +5592,8 @@ pub(crate) mod tests {
                 false,
                 &Some("write".into()),
                 true,
+                &mut queue,
+                &cancel_tx,
             )
             .await
             .unwrap(),
@@ -4857,6 +5615,8 @@ pub(crate) mod tests {
                 false,
                 &Some("write".into()),
                 true,
+                &mut queue,
+                &cancel_tx,
             )
             .await
             .unwrap(),
@@ -4880,6 +5640,8 @@ pub(crate) mod tests {
                 false,
                 &Some("execute".into()),
                 true,
+                &mut queue,
+                &cancel_tx,
             )
             .await
             .unwrap(),
@@ -4903,6 +5665,8 @@ pub(crate) mod tests {
                 false,
                 &Some("execute".into()),
                 true,
+                &mut queue,
+                &cancel_tx,
             )
             .await
             .unwrap(),
@@ -4927,6 +5691,8 @@ pub(crate) mod tests {
                 false,
                 &Some("write".into()),
                 true,
+                &mut queue,
+                &cancel_tx,
             )
             .await
             .unwrap(),
@@ -4950,6 +5716,8 @@ pub(crate) mod tests {
                 false,
                 &Some("write".into()),
                 true,
+                &mut queue,
+                &cancel_tx,
             )
             .await
             .unwrap(),
@@ -4973,6 +5741,8 @@ pub(crate) mod tests {
                 false,
                 &Some("write".into()),
                 true,
+                &mut queue,
+                &cancel_tx,
             )
             .await
             .unwrap(),
@@ -4980,6 +5750,58 @@ pub(crate) mod tests {
         );
 
         assert!(!crate::storage::path(&dir, "trust.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dl03_check_permission_wait_preserves_queued_prompts_and_abort_redirect_text() {
+        // DL-03(코드감사 2026-12-01): 승인 카드 대기 중 도착한 `queue` 프롬프트와
+        // abort-redirect 가 데려온 새 지시문이 예전엔 inbox 에서 지워진 채로 완전히
+        // 사라졌다 — 이제는 `queue`(호출자가 넘긴 PromptQueue)에 들어가 있어야 한다.
+        use crate::config::{PermissionMode, RunMode};
+        let dir = std::env::temp_dir().join(format!("connect-dl03-chk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control_file = dir.join("control.json");
+        let mut settings = Settings::default();
+        settings.mode = RunMode::Edit;
+        settings.permission_mode = PermissionMode::WorkspaceWrite;
+        settings.interactive_control_timeout_ms = 3_000;
+        let mut renderer = WebviewRenderer::new(&settings, &None);
+        let mut trust = crate::trust::TrustStore::load(&dir);
+        let mut allow_for_run = false;
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        let tc = ToolCall { id: "tc-1".into(), name: "write_file".into(), input: json!({}) };
+        let write = json!({ "path": "src/a.rs", "content": "x" });
+
+        crate::control::write_prompt(&control_file, "queued while waiting", "queue").unwrap();
+        crate::control::write_prompt(&control_file, "steer now", "inject").unwrap();
+        crate::control::write_prompt(&control_file, "new direction", "abort-redirect").unwrap();
+
+        let decision = check_permission(
+            &mut renderer,
+            &control_file,
+            &settings,
+            &tc,
+            &write,
+            &mut trust,
+            &mut allow_for_run,
+            &dir,
+            false,
+            false,
+            false,
+            &Some("write".into()),
+            true,
+            &mut queue,
+            &cancel_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decision, PermissionDecision::Aborted);
+        let texts: Vec<&str> = queue.pending().iter().map(|p| p.text.as_str()).collect();
+        assert!(texts.contains(&"queued while waiting"), "{texts:?}");
+        assert!(texts.contains(&"steer now"), "{texts:?}");
+        assert!(texts.contains(&"new direction"), "{texts:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5130,6 +5952,30 @@ pub(crate) mod tests {
             "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
         });
         format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+    }
+
+    #[tokio::test]
+    async fn sh10_run_subagent_honors_a_real_cancel_signal_instead_of_a_dummy_channel() {
+        // SH-10(코드감사 2026-12-01): 예전엔 반복마다 더미 채널을 새로 만들어 아무도
+        // 보내지 않았다 — 실제 취소 채널을 넘기면 첫 반복에서부터 즉시 멈춰야 한다
+        // (LLM 호출 자체에 닿지 않아야 한다).
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-subagent-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![]).await;
+        let mut settings = Settings::default();
+        settings.engine = crate::config::EngineId::OpenaiCompat;
+        settings.base_url = base_url;
+        settings.model = "mock-gpt".into();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tx.send(true).unwrap();
+        let started = std::time::Instant::now();
+        let result = run_subagent(&settings, &dir, "do something", Some(rx)).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(result, "[중단됨]");
+        assert_eq!(reqs.lock().await.len(), 0, "cancelled before the first turn must never reach the LLM");
+        assert!(elapsed < std::time::Duration::from_secs(2), "took {elapsed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn make_test_args(dir: &std::path::Path, prompt: &str, base_url: &str, extra_cfg: Value) -> crate::args::CliArgs {
@@ -5307,6 +6153,48 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn dl10_a_context_blocked_turn_does_not_leave_the_oversized_prompt_stuck_in_the_session() {
+        // DL-10(코드감사 2026-12-01): preflight 가 압축 전에 이번 턴의 user 메시지를 먼저
+        // session.json 에 커밋해 둔다 — 그 턴이 "창 초과"로 막히면 그 메시지가 응답 없이
+        // 영원히 남아, 다음 턴도 같은 거대 메시지 때문에 계속 막혔다. 막힌 뒤 새(짧은)
+        // 프롬프트가 정상적으로 LLM 에 도달하는지로 확인한다.
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-ac-ctxblock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let huge_prompt = "X".repeat(200_000);
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![]).await;
+        let args1 = make_test_args(
+            &dir,
+            &huge_prompt,
+            &base_url,
+            json!({ "contextTokens": 2048 }),
+        );
+        run_command(&args1).await.unwrap();
+        assert_eq!(reqs.lock().await.len(), 0, "an oversized prompt must block before ever reaching the LLM");
+        assert!(RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst), "a context-blocked turn must be reported as failed");
+
+        let session_file = dir.join("session.json");
+        let raw = std::fs::read_to_string(&session_file).unwrap_or_default();
+        assert!(!raw.contains("XXXXXXXXXX"), "the oversized blocked prompt must not remain stuck in the session");
+
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ok_sse = "data: {\"id\":\"1\",\"model\":\"mock-gpt\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi there\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+        // 되돌아올 때는 평범한(충분히 큰) 창을 쓴다 — 이 시험이 확인하려는 것은 끼어
+        // 있던 거대 메시지가 세션에서 사라졌는가이고, 위 raw.contains 확인이 그걸 직접
+        // 본다. 여기서는 그 메시지가 없으면 정상적인 설정에서 실행이 실제로 이어지는지를
+        // 한 번 더 확인한다.
+        let (base_url2, reqs2) = spawn_scripted_sse_server(vec![ok_sse]).await;
+        let mut args2 = make_test_args(&dir, "hello again", &base_url2, json!({ "contextTokens": 128_000 }));
+        args2.session = Some(session_file.clone());
+        run_command(&args2).await.unwrap();
+        assert_eq!(reqs2.lock().await.len(), 1, "a short follow-up prompt must reach the LLM instead of being blocked again by the stuck message");
+        assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn small_8k_server_window_slims_tools_and_succeeds() {
         let _guard = AGENT_RUN_MUTEX.lock().await;
         let dir = std::env::temp_dir().join(format!("connect-ac-8k-{}", uuid::Uuid::new_v4()));
@@ -5329,8 +6217,228 @@ pub(crate) mod tests {
         let captured = reqs.lock().await;
         assert_eq!(captured.len(), 1, "8K model turn 1 must reach LLM instead of preflight block");
         let sent_tools = captured[0]["tools"].as_array().unwrap().len();
-        assert!(sent_tools <= 10, "expected compact tools for 8K window, got {sent_tools}");
+        // 10 CORE_TOOLS + `tool_search`(사용자 지시, 2026-12-03 — 줄어든 도구를 모델이 직접
+        // 찾아 쓸 수 있게 하는 메타 도구).
+        assert!(sent_tools <= 11, "expected compact tools for 8K window, got {sent_tools}");
         assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 사용자 지시(2026-12-03): 창이 작아 도구를 줄였다는 안내를 매번 띄우는 대신, 모델이
+    /// `tool_search` 로 찾으면 그 도구가 다음 턴부터 바로 보이는지 확인한다.
+    #[tokio::test]
+    async fn tool_search_unlocks_a_hidden_tool_for_the_next_turn_under_a_small_window() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-ac-toolsearch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("s1", "tool_search", json!({ "query": "skill" })),
+            sse_text_turn("done", "stop"),
+        ])
+        .await;
+        let args = make_test_args(
+            &dir,
+            "hello",
+            &base_url,
+            json!({
+                "engine": "openai-compat",
+                "model": "mock-8k",
+                "contextTokens": 8192
+            }),
+        );
+        run_command(&args).await.unwrap();
+
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 2);
+        let turn1_tools: Vec<&str> = captured[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(turn1_tools.contains(&"tool_search"), "tool_search itself must be visible under a small window: {turn1_tools:?}");
+        assert!(!turn1_tools.contains(&"skill_lookup"), "skill_lookup must be hidden before it is searched: {turn1_tools:?}");
+
+        let turn2_tools: Vec<&str> = captured[1]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(turn2_tools.contains(&"skill_lookup"), "tool_search('skill') must unlock skill_lookup for the next turn: {turn2_tools:?}");
+        // 코어 도구 노출은 계속 유지된다 — 찾은 도구는 "더하는" 것이지 코어를 대체하지 않는다.
+        assert!(turn2_tools.contains(&"read_file"));
+        assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_compactor_reads_warn_threshold_ratio_and_summary_max_tokens() {
+        let mut s = Settings::default();
+        s.raw["contextWindow"]["maxTokens"] = json!(100_000);
+        s.raw["contextWindow"]["warnThresholdRatio"] = json!(0.50);
+        s.raw["contextWindow"]["compaction"]["summaryMaxTokens"] = json!(4_000);
+        let c = build_compactor(&s, 20_000);
+        assert_eq!(c.config.budget_tokens, 50_000);
+        assert_eq!(c.summary_max_tokens, 4_000);
+    }
+
+    #[tokio::test]
+    async fn slash_storage_writes_paired_user_assistant_and_rename_honors_custom_session() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-ac-slash-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let custom_sess = dir.join("custom-session.json");
+        let ok_sse = "data: {\"id\":\"1\",\"model\":\"mock-gpt\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"AFTER_SLASH\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![ok_sse]).await;
+
+        let mut args1 = make_test_args(&dir, "/storage status", &base_url, json!({}));
+        args1.session = Some(custom_sess.clone());
+        run_command(&args1).await.unwrap();
+        assert_eq!(reqs.lock().await.len(), 0);
+
+        let mut args2 = make_test_args(&dir, "/rename Custom Title", &base_url, json!({}));
+        args2.session = Some(custom_sess.clone());
+        run_command(&args2).await.unwrap();
+
+        let mut args3 = make_test_args(&dir, "follow up", &base_url, json!({}));
+        args3.session = Some(custom_sess.clone());
+        run_command(&args3).await.unwrap();
+
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 1);
+        let msgs = captured[0]["messages"].as_array().unwrap();
+        // Skip optional leading system messages and verify strict user -> assistant alternation.
+        let non_sys: Vec<&str> = msgs
+            .iter()
+            .filter_map(|m| m["role"].as_str())
+            .filter(|r| *r != "system")
+            .collect();
+        for pair in non_sys.windows(2) {
+            assert_ne!(pair[0], pair[1], "adjacent duplicate roles in history: {non_sys:?}");
+        }
+        assert_eq!(non_sys.first().copied(), Some("user"), "must start with user role: {non_sys:?}");
+        let raw_sess = std::fs::read_to_string(&custom_sess).unwrap();
+        assert!(raw_sess.contains("Custom Title"), "custom session must be renamed: {raw_sess}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn goal_workflow_persists_goal_store_and_finishes_on_goal_complete() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-ac-goal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_sse = "data: {\"id\":\"1\",\"model\":\"mock-gpt\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Finished task. GOAL_COMPLETE\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![ok_sse]).await;
+        let args = make_test_args(&dir, "/goal finish sample", &base_url, json!({}));
+        run_command(&args).await.unwrap();
+        assert_eq!(reqs.lock().await.len(), 1);
+        let gs = crate::goal::GoalStore::load(&dir);
+        let last = gs.last().expect("GoalStore must persist goal");
+        assert_eq!(last.title, "finish sample");
+        assert_eq!(last.status, "done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qa14_goal_max_iterations_finalizes_goal_store_without_running_stuck() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-ac-goalmax-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s1 = "data: {\"id\":\"1\",\"model\":\"mock-gpt\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Step one progress\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+        let s2 = "data: {\"id\":\"2\",\"model\":\"mock-gpt\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Step two progress\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![s1, s2]).await;
+        let args = make_test_args(&dir, "/goal incomplete target", &base_url, json!({ "goal": { "maxIterations": 2 } }));
+        run_command(&args).await.unwrap();
+        assert_eq!(reqs.lock().await.len(), 2);
+        let gs = crate::goal::GoalStore::load(&dir);
+        let last = gs.last().expect("GoalStore must persist goal");
+        assert_eq!(last.status, "max-iterations", "must not report done or remain running: {last:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qa14_daemon_turn2_keeps_system_prompt_and_resyncs_saved_cursor() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-ac-daemon-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "RULE: QA14_UNIT_SYSTEM_MARKER").unwrap();
+        let sse = |txt: &str| {
+            format!("data: {{\"id\":\"1\",\"model\":\"mock-gpt\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{txt}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n")
+        };
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![sse("ACK1"), sse("ACK2"), sse("ACK3")]).await;
+        let sess_path = dir.join("daemon-session.json");
+        let ctl_path = dir.join("ctl.json");
+        let inbox = ctl_path.with_extension("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+
+        let mut args = make_test_args(&dir, "Turn1Prompt", &base_url, json!({}));
+        args.daemon = true;
+        args.session = Some(sess_path.clone());
+        args.control_file = Some(ctl_path.clone());
+
+        let sess_driver = sess_path.clone();
+        let inbox_driver = inbox.clone();
+        let reqs_driver = reqs.clone();
+        let driver = tokio::spawn(async move {
+            let mut turn1_done = false;
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if !turn1_done && reqs_driver.lock().await.len() >= 1 && sess_driver.exists() {
+                    turn1_done = true;
+                    let _ = std::fs::write(
+                        inbox_driver.join("01-t2.json"),
+                        r#"{"prompts":[{"text":"Turn2Prompt","mode":"queue"}]}"#,
+                    );
+                } else if turn1_done && reqs_driver.lock().await.len() >= 2 {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    if let Ok(raw) = std::fs::read_to_string(&sess_driver) {
+                        if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                            if let Some(arr) = v["conversations"][0]["messages"].as_array_mut() {
+                                if arr.len() >= 4 {
+                                    arr.truncate(1);
+                                    let _ = std::fs::write(&sess_driver, v.to_string());
+                                    let _ = std::fs::write(
+                                        inbox_driver.join("02-t3.json"),
+                                        r#"{"prompts":[{"text":"Turn3MustPersist","mode":"queue"}]}"#,
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if reqs_driver.lock().await.len() >= 3 {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let _ = std::fs::write(inbox_driver.join("03-sd.json"), r#"{"shutdown":true}"#);
+                    break;
+                }
+            }
+        });
+
+        run_command(&args).await.unwrap();
+        let _ = driver.await;
+
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 3, "expected 3 turns in daemon run");
+        for (i, req) in captured.iter().enumerate() {
+            let msgs = req["messages"].as_array().unwrap();
+            assert_eq!(msgs[0]["role"].as_str(), Some("system"), "turn {} missing system message", i + 1);
+            assert!(
+                msgs[0]["content"].as_str().unwrap_or("").contains("QA14_UNIT_SYSTEM_MARKER"),
+                "turn {} system prompt lost AGENTS marker",
+                i + 1
+            );
+        }
+        let disk = std::fs::read_to_string(&sess_path).unwrap();
+        assert!(disk.contains("Turn3MustPersist"), "saved_cursor resync must persist Turn 3 after truncation: {disk}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

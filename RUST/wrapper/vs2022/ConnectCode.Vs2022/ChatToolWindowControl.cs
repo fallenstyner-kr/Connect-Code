@@ -606,9 +606,21 @@ namespace ConnectCode.Vs2022
                                 sw.Write(stdinJson);
                             }
                         }
-                        var stdout = proc.StandardOutput.ReadToEnd();
-                        var stderr = proc.StandardError.ReadToEnd();
-                        proc.WaitForExit(30000);
+                        // SH-06(코드감사 2026-12-01): `WaitForExit` 전에 `StandardOutput.ReadToEnd()`
+                        // 를 동기로 부르면, 자식이 stderr 버퍼를 다 채우고 우리가 그걸 읽어 줘야
+                        // 다음 stdout 을 더 쓸 수 있는 상황에서 양쪽 다 서로를 기다리며 영원히
+                        // 멈춘다(고전적 .NET Process 교착). 두 스트림을 비동기로 동시에 비운
+                        // 뒤에 기다린다.
+                        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                        var stderrTask = proc.StandardError.ReadToEndAsync();
+                        var exited = proc.WaitForExit(30000);
+                        if (!exited)
+                        {
+                            try { proc.Kill(); } catch { }
+                        }
+                        System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[] { stdoutTask, stderrTask }, 5000);
+                        var stdout = stdoutTask.Status == System.Threading.Tasks.TaskStatus.RanToCompletion ? stdoutTask.Result : string.Empty;
+                        var stderr = stderrTask.Status == System.Threading.Tasks.TaskStatus.RanToCompletion ? stderrTask.Result : string.Empty;
                         JObject parsed = null;
                         var lines = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
                         for (int i = lines.Length - 1; i >= 0; i--)
@@ -651,13 +663,22 @@ namespace ConnectCode.Vs2022
             if (!_vsCodeWebview) return;
             var located = EngineLocator.LocateBundled();
             if (!located.Found) return;
-            var lines = UiHtmlLoader.LoadInit(
-                located.CliPath,
-                _configFileProvider != null ? _configFileProvider(SolutionDirectory) : null,
-                _settingsProvider != null ? _settingsProvider() : null,
-                SolutionDirectory);
-            if (lines == null) return;
-            foreach (var line in lines) PostRaw2(line);
+            var cliPath = located.CliPath;
+            var configFile = _configFileProvider != null ? _configFileProvider(SolutionDirectory) : null;
+            var settings = _settingsProvider != null ? _settingsProvider() : null;
+            var solutionDir = SolutionDirectory;
+            // SH-06(코드감사 2026-12-01): `UiHtmlLoader.LoadInit` 의 엔진 호출은
+            // `UiHtmlLoader.TimeoutMs`(20초)까지 동기로 멈출 수 있다 — 이 메서드는 VS
+            // 메인 UI 스레드에서 직접 불린다(`Dispatch(() => ...)` 안에서도 그렇다). 엔진
+            // 호출만 백그라운드로 돌리고, 받은 줄만 다시 UI 스레드로 들여온다.
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                string[] lines;
+                try { lines = UiHtmlLoader.LoadInit(cliPath, configFile, settings, solutionDir); }
+                catch { lines = null; }
+                if (lines == null) return;
+                Dispatch(() => { foreach (var line in lines) PostRaw2(line); });
+            });
         }
 
         /// <summary>도구 &gt; 옵션 화면을 열어 달라는 요청. 패키지가 꽂아 준다.</summary>
@@ -1369,8 +1390,24 @@ namespace ConnectCode.Vs2022
         {
             if (_run == null || !_run.IsRunning) return;
             _stopRequested = true;
+            var runSnapshot = _run;
             // 정상 경로는 조종 파일이다 — 엔진이 스스로 정리하고 세션을 남긴다.
-            try { ControlFile.WriteAbort(ControlPath()); }
+            try
+            {
+                ControlFile.WriteAbort(ControlPath());
+                // SH-06(코드감사 2026-12-01): 정상 종료 신호만 쓰고 끝내면, 엔진이
+                // 무응답(행)일 때 VS 2022를 재시작할 때까지 멈췄다 — 유예 시간 뒤에도
+                // 아직 돌고 있으면 강제 종료한다.
+                System.Threading.Tasks.Task.Run(async () =>
+                {
+                    await System.Threading.Tasks.Task.Delay(2000).ConfigureAwait(false);
+                    try
+                    {
+                        if (runSnapshot != null && runSnapshot.IsRunning) runSnapshot.Kill();
+                    }
+                    catch { /* 그 사이 스스로 끝났으면 무시 */ }
+                });
+            }
             catch (Exception ex) { PostError("멈춤 신호를 쓰지 못했습니다: " + ex.Message); _run.Kill(); }
         }
 

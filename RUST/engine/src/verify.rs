@@ -98,27 +98,31 @@ impl CompletionVerifier {
     }
 }
 
+/// SH-07(코드감사 2026-12-01): 검증 명령에 상한이 없었다 — 대화형 입력을 기다리거나
+/// 끝나지 않는 명령(`cargo watch`처럼 포그라운드에 계속 떠 있는 것 등)을 설정하면
+/// 영원히 멈췄다. CI 스타일 검증 명령이 보통 끝나는 시간보다 넉넉하게 10분을 둔다.
+const VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 fn run_cmd(command: &str, workspace: &Path) -> Result<(i32, String, String), std::io::Error> {
-    let is_windows = cfg!(windows);
-    let output = if is_windows {
-        std::process::Command::new("powershell")
-            .arg("-NoProfile")
-            .arg("-Command")
-            .arg(command)
-            .current_dir(workspace)
-            .output()?
-    } else {
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .current_dir(workspace)
-            .output()?
-    };
-    Ok((
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    ))
+    // SH-07: `.output()`은 타임아웃·취소 감시·자식 트리 정리가 없고 stdin 도 상속해
+    // 대화형 입력을 기다리면 영원히 멈췄다. `tools::run_bash_streamed_cancellable`
+    // (stdin 격리 + 타임아웃 + `ChildJobGuard`/`kill_process_tree`)로 바꾼다.
+    let stream = crate::tools::run_bash_streamed_cancellable(
+        command,
+        workspace,
+        VERIFY_TIMEOUT,
+        None,
+        None,
+        &mut |_which, _line| {},
+    );
+    let mut stderr = stream.stderr.join("\n");
+    if stream.timed_out {
+        if !stderr.is_empty() {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!("verification command timed out after {}s", VERIFY_TIMEOUT.as_secs()));
+    }
+    Ok((stream.exit_code, stream.stdout.join("\n"), stderr))
 }
 
 #[cfg(test)]
@@ -162,5 +166,24 @@ mod tests {
         let out = v.verify(&std::env::temp_dir());
         assert!(out.ran);
         assert!(!out.ok);
+    }
+
+    #[test]
+    fn sh07_a_command_that_waits_on_stdin_does_not_hang_the_run() {
+        // SH-07(코드감사 2026-12-01): 예전 `.output()`은 stdin 을 상속해, 대화형 입력을
+        // 기다리는 검증 명령을 설정하면 영원히 멈췄다. stdin 을 격리하면 즉시 EOF 를
+        // 받아 바로 끝난다 — `VERIFY_TIMEOUT`(10분) 까지 기다릴 필요가 없다는 것으로
+        // 확인한다(시간 안에 끝나지 않으면 이 시험 자체가 그만큼 멈춰 실패를 드러낸다).
+        let cmd = if cfg!(windows) {
+            "[Console]::In.ReadLine() | Out-Null; Write-Output done"
+        } else {
+            "read line; echo done"
+        };
+        let v = CompletionVerifier::new(vec![cmd.to_string()]);
+        let started = std::time::Instant::now();
+        let out = v.verify(&std::env::temp_dir());
+        let elapsed = started.elapsed();
+        assert!(out.ran);
+        assert!(elapsed < std::time::Duration::from_secs(10), "took {elapsed:?} — stdin must be isolated, not inherited");
     }
 }

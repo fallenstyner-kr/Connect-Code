@@ -7,7 +7,7 @@
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -53,6 +53,9 @@ pub struct AstGrepRunOptions {
     pub cwd: Option<PathBuf>,
 }
 
+/// 작업 폴더에 설치된 ast-grep — 쓰려면 승인이 필요하다 (`workspace_exec`).
+pub const WORKSPACE_BINARY: &str = "node_modules/.bin/ast-grep";
+
 /// ast-grep 러너 — 원본 `AstGrepRunner`.
 pub struct AstGrepRunner {
     /// 설정된 바이너리 경로(원본 `configuredPath`).
@@ -81,7 +84,7 @@ impl AstGrepRunner {
             .clone()
             .filter(|p| Path::new(p).exists())
             .or_else(|| {
-                let p = workspace.join("node_modules/.bin/ast-grep");
+                let p = workspace.join(WORKSPACE_BINARY);
                 if p.exists() {
                     Some(p.to_string_lossy().into_owned())
                 } else {
@@ -112,6 +115,14 @@ impl AstGrepRunner {
                 }
             }
         };
+        if let Some(bad) = flag_like_path(&opts.paths) {
+            return AstGrepResult {
+                matches: vec![],
+                total_matches: 0,
+                truncated: false,
+                error: Some(format!("path must not start with '-': {bad}")),
+            };
+        }
         let args = search_args(opts);
         let out = run(&binary, &args, opts.cwd.as_deref().unwrap_or(workspace), REQUEST_TIMEOUT);
         match out {
@@ -141,6 +152,9 @@ impl AstGrepRunner {
                 )
             }
         };
+        if let Some(bad) = flag_like_path(&opts.paths) {
+            return Err(format!("path must not start with '-': {bad}"));
+        }
         let args = replace_args(opts, rewrite);
         run(&binary, &args, opts.cwd.as_deref().unwrap_or(workspace), REQUEST_TIMEOUT)
             .map(|_| ())
@@ -149,10 +163,11 @@ impl AstGrepRunner {
 
 /// `search` 인자 — `run -p <pattern> --json=compact [--lang] [paths]`.
 pub fn search_args(opts: &AstGrepRunOptions) -> Vec<String> {
-    let mut a = vec!["run".into(), "-p".into(), opts.pattern.clone(), "--json=compact".into()];
+    let mut a = vec!["run".into()];
+    push_value(&mut a, "-p", "--pattern", &opts.pattern);
+    a.push("--json=compact".into());
     if let Some(l) = &opts.lang {
-        a.push("--lang".into());
-        a.push(l.clone());
+        push_value(&mut a, "--lang", "--lang", l);
     }
     a.extend(path_args(&opts.paths));
     a
@@ -160,20 +175,30 @@ pub fn search_args(opts: &AstGrepRunOptions) -> Vec<String> {
 
 /// `replace` 인자 — `run -p <pattern> -r <rewrite> --update-all [--lang] [paths]`.
 pub fn replace_args(opts: &AstGrepRunOptions, rewrite: &str) -> Vec<String> {
-    let mut a = vec![
-        "run".into(),
-        "-p".into(),
-        opts.pattern.clone(),
-        "-r".into(),
-        rewrite.to_string(),
-        "--update-all".into(),
-    ];
+    let mut a = vec!["run".into()];
+    push_value(&mut a, "-p", "--pattern", &opts.pattern);
+    push_value(&mut a, "-r", "--rewrite", rewrite);
+    a.push("--update-all".into());
     if let Some(l) = &opts.lang {
-        a.push("--lang".into());
-        a.push(l.clone());
+        push_value(&mut a, "--lang", "--lang", l);
     }
     a.extend(path_args(&opts.paths));
     a
+}
+
+/// 플래그와 값. `-` 로 시작하는 값은 `--이름=값` 한 인자로 붙여 다른 플래그로 읽히지 않게 한다.
+fn push_value(args: &mut Vec<String>, short: &str, long: &str, value: &str) {
+    if value.starts_with('-') {
+        args.push(format!("{long}={value}"));
+    } else {
+        args.push(short.into());
+        args.push(value.to_string());
+    }
+}
+
+/// `-` 로 시작하는 경로는 플래그로 읽힌다 — 받지 않는다.
+fn flag_like_path(paths: &[String]) -> Option<&String> {
+    paths.iter().find(|p| p.starts_with('-'))
 }
 
 /// 경로 인자 — 비어 있으면 `.`(작업공간 전체).
@@ -218,13 +243,32 @@ fn parse_search(stdout: &str) -> AstGrepResult {
 }
 
 /// 프로세스 실행 — stdout 반환.
+///
+/// SH-07(코드감사 2026-12-01): `let _ = timeout;`로 타임아웃이 버려져 있었고 stdin 도
+/// 상속해, `ast-grep` 바이너리가 대화형 입력을 기다리거나 끝나지 않으면 영원히 멈췄다.
+/// stdin 을 격리하고 `timeout`을 실제로 적용한다 — stdout/stderr 는 배경 스레드가
+/// 안전하게 비우고, 여기서는 그 결과를 `recv_timeout`으로만 기다린다.
 fn run(binary: &str, args: &[String], cwd: &Path, timeout: Duration) -> Result<String, String> {
-    let out = Command::new(binary)
+    let mut child = Command::new(binary)
         .args(args)
         .current_dir(cwd)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("spawn failed: {e}"))?;
-    let _ = timeout;
+    let child_id = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(timeout) {
+        Ok(result) => result.map_err(|e| format!("ast-grep failed: {e}"))?,
+        Err(_) => {
+            crate::tools::kill_process_tree(child_id);
+            return Err(format!("ast-grep timed out after {}ms", timeout.as_millis()));
+        }
+    };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
@@ -300,6 +344,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_values_are_never_read_as_flags() {
+        let o = AstGrepRunOptions {
+            pattern: "-U".into(),
+            lang: Some("--config=x".into()),
+            paths: vec![],
+            cwd: None,
+        };
+        assert_eq!(
+            search_args(&o),
+            vec!["run", "--pattern=-U", "--json=compact", "--lang=--config=x", "."]
+        );
+        let bad = AstGrepRunOptions { pattern: "x".into(), lang: None, paths: vec!["-U".into()], cwd: None };
+        let mut runner = AstGrepRunner::new(None);
+        let dir = std::env::temp_dir();
+        assert!(runner.replace(&dir, &bad, "y").is_err());
+    }
+
+    #[test]
     fn search_args_basic() {
         let o = AstGrepRunOptions {
             pattern: "console.log($A)".into(),
@@ -357,6 +419,35 @@ mod tests {
     fn parse_search_bad_json() {
         let r = parse_search("not json");
         assert!(r.error.is_some());
+    }
+
+    #[test]
+    fn sh07_run_still_captures_stdout_after_the_timeout_rewrite() {
+        // SH-07(코드감사 2026-12-01): `.output()` → `.spawn()` + 배경 스레드로 바꾸면서
+        // stdout 을 명시적으로 `Stdio::piped()` 하지 않으면 캡처가 조용히 비게 된다 —
+        // 실제 명령으로 출력이 그대로 돌아오는지 직접 확인한다.
+        let (bin, args): (&str, Vec<String>) = if cfg!(windows) {
+            ("cmd", vec!["/C".into(), "echo hello-from-run".into()])
+        } else {
+            ("sh", vec!["-c".into(), "echo hello-from-run".into()])
+        };
+        let out = run(bin, &args, Path::new("."), Duration::from_secs(10)).unwrap();
+        assert!(out.contains("hello-from-run"), "{out}");
+    }
+
+    #[test]
+    fn sh07_run_times_out_instead_of_hanging_on_a_stdin_wait() {
+        // SH-07: stdin 을 상속했다면 이 명령은 입력이 올 때까지 영원히 멈췄을 것이다 —
+        // 격리돼 있으면 즉시 EOF 를 받아 끝나거나, 끝나지 않는다면 timeout 안에 끊긴다.
+        let (bin, args): (&str, Vec<String>) = if cfg!(windows) {
+            ("powershell", vec!["-NoProfile".into(), "-Command".into(), "[Console]::In.ReadLine() | Out-Null".into()])
+        } else {
+            ("sh", vec!["-c".into(), "read line".into()])
+        };
+        let started = std::time::Instant::now();
+        let _ = run(bin, &args, Path::new("."), Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(10), "took {elapsed:?} — must not hang waiting for stdin");
     }
 
     #[test]

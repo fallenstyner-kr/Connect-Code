@@ -358,6 +358,137 @@ pub fn append_aborted_turn(session_file: &Path, user_prompt: &str, assistant_tex
     append_aborted_turn_in(session_file, None, user_prompt, assistant_text)
 }
 
+/// `conversation` 이 있으면 그 대화, 없거나 사라졌으면 활성 대화(없으면 새로 만든다). `messages` 는 배열이다.
+fn conversation_index(store: &mut Value, conversation: Option<&str>, now: &str) -> usize {
+    if !store["conversations"].is_array() {
+        store["conversations"] = json!([]);
+    }
+    let named = conversation.and_then(|id| {
+        store["conversations"]
+            .as_array()
+            .and_then(|list| list.iter().position(|c| c["id"].as_str() == Some(id)))
+    });
+    let idx = match named.or_else(|| active_index(store)) {
+        Some(i) => i,
+        None => {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            store["active"] = json!(id);
+            let list = store["conversations"].as_array_mut().unwrap();
+            list.push(json!({ "id": id, "createdAt": now, "updatedAt": now, "messages": [] }));
+            list.len() - 1
+        }
+    };
+    if !store["conversations"][idx]["messages"].is_array() {
+        store["conversations"][idx]["messages"] = json!([]);
+    }
+    idx
+}
+
+/// 모든 도구 호출 바로 뒤에 그 결과가 오게 한다 — 응답이 빠진 호출이 있으면 서버가 다음 요청을 거절한다.
+///
+/// `unknown_reason` 이 있으면(BUG-111: 사용자가 먼저 중지를 눌러 조종 파일에 abort 를 써 둔 뒤 복구하는
+/// 경우) 결과가 빠진 호출에 그 문구를 쓴다 — 바쉬 도구 중지와 달리 MCP 호출은 즉시 취소할 수 없어 결과를
+/// 못 남기고 죽는데, 이 경로가 아니면 "앱이 종료되어 결과를 알 수 없습니다"(진짜 비정상 종료용 문구)가
+/// 붙어 모델에 "강제 종료로 복구함"처럼 전달됐다. 없으면(진짜 비정상 종료 복구) 원래 문구를 쓴다.
+fn close_tool_calls(messages: Vec<Value>, unknown_reason: Option<&str>) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut i = 0;
+    while i < messages.len() {
+        let message = &messages[i];
+        i += 1;
+        let calls = message["tool_calls"].as_array().filter(|_| message["role"] == "assistant");
+        let Some(calls) = calls else {
+            // 호출 없는 결과는 버린다.
+            if message["role"] != "tool" {
+                out.push(message.clone());
+            }
+            continue;
+        };
+        out.push(message.clone());
+        let end = messages[i..].iter().position(|m| m["role"] == "assistant").map_or(messages.len(), |n| i + n);
+        let following = &messages[i..end];
+        for call in calls {
+            let id = &call["id"];
+            let result = following.iter().find(|m| m["role"] == "tool" && &m["tool_call_id"] == id);
+            out.push(result.cloned().unwrap_or_else(|| {
+                let unknown = unknown_reason.map(str::to_string).unwrap_or_else(|| {
+                    crate::i18n::tr(
+                        "앱이 종료되어 결과를 알 수 없습니다. 이미 실행됐을 수 있으니 다시 실행하기 전에 상태를 확인하세요.",
+                        "The app exited, so the result is unknown. It may already have run; check the state before running it again.",
+                    )
+                });
+                json!({ "role": "tool", "tool_call_id": id, "content": json!({ "ok": false, "aborted": true, "error": unknown }).to_string() })
+            }));
+        }
+        out.extend(following.iter().filter(|m| m["role"] != "tool").cloned());
+        i = end;
+    }
+    out
+}
+
+/// 끊기기 전에 시작한 도구들 — 복원 화면에는 도구 카드가 없으므로 글로 남긴다.
+fn started_tools(messages: &[Value]) -> Vec<String> {
+    let calls = messages.iter().filter_map(|m| m["tool_calls"].as_array()).flatten();
+    calls
+        .map(|call| {
+            let name = call["function"]["name"].as_str().unwrap_or("?");
+            let arguments: Value = call["function"]["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or(Value::Null);
+            let target = arguments["command"].as_str().or_else(|| arguments["path"].as_str()).unwrap_or("");
+            let short: String = target.replace(['\r', '\n'], " ").chars().take(80).collect();
+            if short.is_empty() { name.to_string() } else { format!("{name}: {short}") }
+        })
+        .collect()
+}
+
+/// 끊긴 턴의 메시지(지시 · 도구 호출 · 결과)를 그대로 이력에 넣고 `[중단됨]` 으로 닫는다.
+fn append_interrupted_messages(
+    session_file: &Path,
+    conversation: Option<&str>,
+    turn: &[Value],
+    partial: &str,
+    unknown_reason: Option<&str>,
+) -> std::io::Result<()> {
+    let mut store = read_store(session_file);
+    let now = epoch_secs().to_string();
+    let idx = conversation_index(&mut store, conversation, &now);
+    let conv = &mut store["conversations"][idx];
+    let mut msgs = conv["messages"].as_array().cloned().unwrap_or_default();
+    // 호스트가 먼저 "지시 + [중단됨]" 을 넣었으면 더 자세한 이 기록으로 바꾼다.
+    if let Some(prompt) = turn.first().filter(|m| m["role"] == "user") {
+        let same = |m: &Value| m["role"] == "user" && m["content"] == prompt["content"];
+        let n = msgs.len();
+        if n >= 2 && same(&msgs[n - 2]) && msgs[n - 1]["content"].as_str().unwrap_or("").contains("[중단됨]") {
+            msgs.truncate(n - 2);
+        } else if msgs.last().is_some_and(same) {
+            msgs.pop();
+        }
+    }
+    msgs.extend(turn.iter().filter(|m| m["role"] != "system").cloned());
+    let mut msgs = close_tool_calls(msgs, unknown_reason);
+    let mut closing = partial.trim_end().to_string();
+    if !closing.is_empty() {
+        closing.push_str("\n\n");
+    }
+    closing.push_str("[중단됨]");
+    let started = started_tools(turn);
+    if !started.is_empty() {
+        let head = crate::i18n::tr("중단 전에 시작한 작업", "Started before the interruption");
+        closing.push_str(&format!("\n\n{head}:\n- {}", started.join("\n- ")));
+    }
+    match msgs.last_mut() {
+        Some(last) if last["role"] == "assistant" && last["tool_calls"].is_null() => {
+            let text = last["content"].as_str().unwrap_or("").trim_end().to_string();
+            last["content"] = json!(if text.is_empty() { closing } else { format!("{text}\n\n{closing}") });
+        }
+        _ => msgs.push(json!({ "role": "assistant", "content": closing })),
+    }
+    conv["messages"] = Value::Array(msgs);
+    conv["updatedAt"] = json!(now);
+    write_store(session_file, &store)?;
+    let _ = mirror_to_original(session_file);
+    Ok(())
+}
+
 /// `conversation` 이 있으면 그 대화에, 없거나 사라졌으면 활성 대화에 넣는다.
 fn append_aborted_turn_in(
     session_file: &Path,
@@ -370,31 +501,9 @@ fn append_aborted_turn_in(
         return Ok(());
     }
     let mut store = read_store(session_file);
-    if !store["conversations"].is_array() {
-        store["conversations"] = json!([]);
-    }
     let now = epoch_secs().to_string();
-    let named = conversation.and_then(|id| {
-        store["conversations"]
-            .as_array()
-            .and_then(|list| list.iter().position(|c| c["id"].as_str() == Some(id)))
-    });
-    let idx = match named.or_else(|| active_index(&store)) {
-        Some(i) => i,
-        None => {
-            let id = uuid::Uuid::new_v4().simple().to_string();
-            store["active"] = json!(id);
-            store["conversations"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({ "id": id, "createdAt": now, "updatedAt": now, "messages": [] }));
-            store["conversations"].as_array().unwrap().len() - 1
-        }
-    };
+    let idx = conversation_index(&mut store, conversation, &now);
     let conv = &mut store["conversations"][idx];
-    if !conv["messages"].is_array() {
-        conv["messages"] = json!([]);
-    }
     let msgs = conv["messages"].as_array_mut().unwrap();
     let last_is_same_user = msgs
         .last()
@@ -439,12 +548,14 @@ fn inflight_path(session_file: &Path, pid: u32) -> Option<PathBuf> {
     Some(session_file.with_file_name(format!("{}{pid}.json", inflight_prefix(session_file)?)))
 }
 
-/// 모델에게 보내기 직전의 사용자 지시를 적어 둔다. 실패해도 실행은 계속한다.
-pub fn mark_turn_in_flight(session_file: &Path, prompt: &str) {
-    let Some(path) = inflight_path(session_file, std::process::id()) else {
-        return;
-    };
-    let mut doc = std::fs::read_to_string(&path)
+/// 흘러오는 답은 따로 적는다 — 0.5초마다 큰 이력(첨부 이미지 등)을 다시 쓰지 않는다.
+fn partial_path(inflight: &Path) -> PathBuf {
+    inflight.with_extension("partial")
+}
+
+/// 이 프로세스의 흔적 문서. 없으면 지금의 활성 대화를 가리키는 빈 문서.
+fn inflight_doc(session_file: &Path, path: &Path) -> Value {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .filter(|v| v["prompts"].is_array())
@@ -455,29 +566,81 @@ pub fn mark_turn_in_flight(session_file: &Path, prompt: &str) {
                 .and_then(|v| active_index(&v).map(|i| v["conversations"][i]["id"].clone()))
                 .unwrap_or(Value::Null);
             json!({ "conversation": conversation, "prompts": [] })
-        });
+        })
+}
+
+/// 쓰다가 죽어도 이전 내용이 남게 임시 파일을 거쳐 바꾼다.
+fn write_inflight(path: &Path, doc: &Value) {
+    let _ = crate::storage::atomic_write(path, doc.to_string().as_bytes());
+}
+
+/// 모델에게 보내기 직전의 사용자 지시를 적어 둔다. 실패해도 실행은 계속한다.
+pub fn mark_turn_in_flight(session_file: &Path, prompt: &str) {
+    let Some(path) = inflight_path(session_file, std::process::id()) else {
+        return;
+    };
+    let mut doc = inflight_doc(session_file, &path);
     if let Some(list) = doc["prompts"].as_array_mut() {
         list.push(json!(prompt));
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(list) = doc["messages"].as_array_mut() {
+        list.push(json!({ "role": "user", "content": prompt }));
     }
-    let _ = std::fs::write(path, doc.to_string());
+    write_inflight(&path, &doc);
+}
+
+/// 아직 세션에 넣지 않은 메시지(지시 · 도구 호출 · 결과)를 적어 둔다 — 죽으면 그대로 이력에 넣는다.
+pub fn save_turn_progress(session_file: &Path, unsaved: &[Value]) {
+    if unsaved.is_empty() {
+        return;
+    }
+    let Some(path) = inflight_path(session_file, std::process::id()) else {
+        return;
+    };
+    let mut doc = inflight_doc(session_file, &path);
+    doc["messages"] = json!(unsaved);
+    write_inflight(&path, &doc);
+    // 지금까지의 답은 위 메시지에 들어 있다.
+    let _ = std::fs::remove_file(partial_path(&path));
+}
+
+/// 흘러오는 답을 적어 둔다 — 프로세스가 죽으면 `[중단됨]` 표시와 함께 이력에 남는다(BUG-018).
+pub fn save_turn_partial(session_file: &Path, text: &str) {
+    let Some(path) = inflight_path(session_file, std::process::id()) else {
+        return;
+    };
+    if path.is_file() {
+        let _ = std::fs::write(partial_path(&path), text);
+    }
 }
 
 /// 이 프로세스의 턴이 세션 파일에 반영됐다.
 pub fn clear_turns_in_flight(session_file: &Path) {
     if let Some(path) = inflight_path(session_file, std::process::id()) {
+        let _ = std::fs::remove_file(partial_path(&path));
         let _ = std::fs::remove_file(path);
     }
 }
 
 /// 죽은 프로세스가 남긴 턴을 이력에 `[중단됨]` 으로 넣는다. 넣은 턴 수를 돌려준다.
 pub fn recover_interrupted_turns(session_file: &Path) -> usize {
-    recover_interrupted_turns_with(session_file, crate::p18_compact::is_os_pid_alive)
+    recover_interrupted_turns_with_reason(session_file, crate::p18_compact::is_os_pid_alive, None)
 }
 
+/// BUG-111: 호출자가 "지금 막 사용자가 중지를 눌러 조종 파일에 abort 를 쓴 뒤 강제 종료했다"는 것을 이미
+/// 알 때 쓴다(데스크톱 `stop_current_and_return_queue`) — 결과가 빠진 MCP 도구 호출 등에 진짜 비정상
+/// 종료 문구가 아니라 "사용자가 실행을 중지했습니다." 를 남긴다.
+pub fn recover_interrupted_turns_after_user_stop(session_file: &Path) -> usize {
+    let reason = crate::i18n::tr("사용자가 실행을 중지했습니다.", "The user stopped the run.");
+    recover_interrupted_turns_with_reason(session_file, crate::p18_compact::is_os_pid_alive, Some(&reason))
+}
+
+#[cfg(test)]
 fn recover_interrupted_turns_with(session_file: &Path, alive: impl Fn(u32) -> bool) -> usize {
+    recover_interrupted_turns_with_reason(session_file, alive, None)
+}
+
+fn recover_interrupted_turns_with_reason(session_file: &Path, alive: impl Fn(u32) -> bool, unknown_reason: Option<&str>) -> usize {
     let (Some(prefix), Some(dir)) = (inflight_prefix(session_file), session_file.parent()) else {
         return 0;
     };
@@ -507,37 +670,59 @@ fn recover_interrupted_turns_with(session_file: &Path, alive: impl Fn(u32) -> bo
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .unwrap_or(Value::Null);
         let conversation = doc["conversation"].as_str();
-        for prompt in doc["prompts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if append_aborted_turn_in(session_file, conversation, prompt, "").is_ok() {
-                recovered += 1;
+        let partial_file = partial_path(&entry.path());
+        let partial = std::fs::read_to_string(&partial_file).unwrap_or_default();
+        let prompts: Vec<&str> = doc["prompts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        match doc["messages"].as_array().filter(|m| !m.is_empty()) {
+            Some(turn) => {
+                if append_interrupted_messages(session_file, conversation, turn, &partial, unknown_reason).is_ok() {
+                    recovered += prompts.len().max(1);
+                }
+            }
+            None => {
+                for (i, prompt) in prompts.iter().enumerate() {
+                    // 흘러오던 답은 마지막 지시의 것이다.
+                    let partial = if i + 1 == prompts.len() { partial.as_str() } else { "" };
+                    if append_aborted_turn_in(session_file, conversation, prompt, partial).is_ok() {
+                        recovered += 1;
+                    }
+                }
             }
         }
+        let _ = std::fs::remove_file(partial_file);
         let _ = std::fs::remove_file(claimed);
     }
     recovered
 }
 
-fn read_store(session_file: &Path) -> Value {
-    // 어댑터 경유 (storage::StorageAdapter::read) — 파일이 손상되었을 때만 백업 후 초기화 (`BUG-034`).
-    if let Some(v) = crate::storage::JsonFile::at(session_file.to_path_buf()).read() {
-        if v.is_object() && v["conversations"].is_array() {
-            return v;
-        }
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let bak = session_file.with_extension(format!("corrupt-{ts}.bak"));
-        if let Ok(raw) = std::fs::read_to_string(session_file) {
-            if !raw.trim().is_empty() {
-                let _ = std::fs::write(&bak, raw);
-                record_corrupt_notice(session_file, &bak);
-                eprintln!("[session] backed up non-object session file to {}", bak.display());
+/// DL-04(코드감사 2026-12-01): 파일이 분명히 있는데 읽기가 실패하면(백신·인덱서·동시
+/// 실행 중인 다른 CLI 의 일시 공유 잠금 — `ERROR_SHARING_VIOLATION`) 몇 번 재시도한다.
+/// 재시도 전에는 "파일이 없다"와 "있는데 못 읽는다"를 구분하지 않아, 있는데 못 읽을
+/// 때도 곧장 빈 스토어로 덮어써 대화 목록 전체가 증발했다.
+fn read_to_string_retrying(path: &Path) -> std::io::Result<String> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::read_to_string(path) {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
             }
         }
-        return json!({ "conversations": [] });
     }
-    if let Ok(raw) = std::fs::read_to_string(session_file) {
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("read_to_string_retrying: no attempt made")))
+}
+
+fn read_store(session_file: &Path) -> Value {
+    // 어댑터 경유 (storage::StorageAdapter::read) — 파일이 손상되었을 때만 백업 후 초기화 (`BUG-034`).
+    if let Ok(raw) = read_to_string_retrying(session_file) {
+        if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+            if v.is_object() && v["conversations"].is_array() {
+                return v;
+            }
+        }
         let trimmed = raw.trim_start_matches('\u{feff}').trim();
         if !trimmed.is_empty() {
             let ts = std::time::SystemTime::now()
@@ -548,11 +733,30 @@ fn read_store(session_file: &Path) -> Value {
             let _ = std::fs::write(&bak, raw);
             record_corrupt_notice(session_file, &bak);
             eprintln!(
-                "[session] failed to parse session JSON {}; backed up to {}",
-                session_file.display(),
+                "[session] backed up non-object or unparsable session file to {}",
                 bak.display()
             );
         }
+        return json!({ "conversations": [] });
+    }
+    // DL-04: 재시도 끝에도 못 읽었다 — 파일이 존재한다면 "파일이 없어서 새로 만든다"가
+    // 아니라 "있는데 못 읽는다"다. 내용을 모르니 그대로 덮어쓰면 안 되지만, 호출자는
+    // `Value`를 받아야 하므로 원본 바이트를 그대로(디코드 없이) 백업해 적어도 복구
+    // 가능하게 남기고, 빈 스토어 대신 호출자가 알아챌 수 있게 경고를 남긴다.
+    if session_file.is_file() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bak = session_file.with_extension(format!("unreadable-{ts}.bak"));
+        if std::fs::copy(session_file, &bak).is_ok() {
+            record_corrupt_notice(session_file, &bak);
+        }
+        eprintln!(
+            "[session] could not read existing session file {} after retries; backed up raw bytes to {} and returned an empty store for this call",
+            session_file.display(),
+            bak.display()
+        );
     }
     json!({ "conversations": [] })
 }
@@ -1368,10 +1572,120 @@ mod tests {
         assert_eq!(messages[n - 2]["content"], "killed while running");
         assert!(messages[n - 1]["content"].as_str().unwrap().contains("[중단됨]"));
 
+        // 흘러오던 답은 중단 표시와 함께 남는다.
+        mark_turn_in_flight(&file, "first of two");
+        mark_turn_in_flight(&file, "second of two");
+        save_turn_partial(&file, "half an ans");
+        std::fs::rename(&mine, &dead).unwrap();
+        std::fs::rename(partial_path(&mine), partial_path(&dead)).unwrap();
+        assert_eq!(recover_interrupted_turns_with(&file, |_| false), 2);
+        let messages = active_display_messages(&file);
+        let texts: Vec<&str> = messages.iter().filter_map(|m| m["content"].as_str()).collect();
+        let tail = &texts[texts.len() - 4..];
+        assert!(!tail[1].contains("half an ans") && tail[3].contains("half an ans") && tail[3].contains("[중단됨]"), "{tail:?}");
+
         // 정상 저장 경로는 흔적을 남기지 않는다.
         mark_turn_in_flight(&file, "saved normally");
         clear_turns_in_flight(&file);
         assert!(!mine.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_killed_turn_keeps_its_tool_calls_and_results() {
+        let dir = std::env::temp_dir().join(format!("connect-killed-tools-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let mine = inflight_path(&file, std::process::id()).unwrap();
+        let dead = inflight_path(&file, 4_000_000).unwrap();
+        append_aborted_turn(&file, "earlier", "done").unwrap();
+        mark_turn_in_flight(&file, "append once");
+        let call = |id: &str, cmd: &str| json!({ "id": id, "type": "function", "function": { "name": "bash", "arguments": json!({ "command": cmd }).to_string() } });
+        save_turn_progress(&file, &[
+            json!({ "role": "user", "content": "append once" }),
+            json!({ "role": "assistant", "content": "appending", "tool_calls": [call("a", "Add-Content log.txt x")] }),
+            json!({ "role": "tool", "tool_call_id": "a", "content": "{\"ok\":true}" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [call("b", "Start-Sleep 40")] }),
+        ]);
+        save_turn_partial(&file, "half");
+        // 호스트가 먼저 적은 "지시 + [중단됨]" 은 겹쳐 남지 않는다.
+        append_aborted_turn(&file, "append once", "").unwrap();
+        std::fs::rename(&mine, &dead).unwrap();
+        std::fs::rename(partial_path(&mine), partial_path(&dead)).unwrap();
+        assert_eq!(recover_interrupted_turns_with(&file, |_| false), 1);
+        assert!(!partial_path(&dead).exists());
+
+        let store = read_store(&file);
+        let msgs = store["conversations"][0]["messages"].as_array().unwrap();
+        let roles: Vec<&str> = msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant", "tool", "assistant", "tool", "assistant"], "{msgs:?}");
+        assert_eq!(msgs[4]["tool_call_id"], "a");
+        assert!(msgs[6]["content"].as_str().unwrap().contains("aborted"));
+        let closing = msgs[7]["content"].as_str().unwrap();
+        assert!(closing.starts_with("half") && closing.contains("[중단됨]") && closing.contains("Add-Content log.txt x"), "{closing}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_stop_recovery_uses_the_clean_stop_text_not_the_crash_placeholder() {
+        // BUG-111: MCP 호출처럼 즉시 취소되지 않는 도구 호출이 끊겼을 때, 데스크톱이 방금 자기가 abort 를
+        // 써서 이 종료를 일으켰다는 걸 알리면(reason 있음) "앱이 종료되어 결과를 알 수 없습니다" 가 아니라
+        // "사용자가 실행을 중지했습니다." 가 남아야 한다 — 바쉬 도구의 자체 중지 문구와 같은 급이어야 한다.
+        let dir = std::env::temp_dir().join(format!("connect-userstop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let mine = inflight_path(&file, std::process::id()).unwrap();
+        let dead = inflight_path(&file, 4_000_000).unwrap();
+        let call = |id: &str| json!({ "id": id, "type": "function", "function": { "name": "mcp_srv_slow_tool", "arguments": "{}" } });
+        mark_turn_in_flight(&file, "call the slow mcp tool");
+        save_turn_progress(&file, &[
+            json!({ "role": "user", "content": "call the slow mcp tool" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [call("m1")] }),
+        ]);
+        std::fs::rename(&mine, &dead).unwrap();
+
+        let stop_reason = crate::i18n::tr("사용자가 실행을 중지했습니다.", "The user stopped the run.");
+        let crash_text = crate::i18n::tr(
+            "앱이 종료되어 결과를 알 수 없습니다. 이미 실행됐을 수 있으니 다시 실행하기 전에 상태를 확인하세요.",
+            "The app exited, so the result is unknown. It may already have run; check the state before running it again.",
+        );
+        assert_eq!(recover_interrupted_turns_with_reason(&file, |_| false, Some(&stop_reason)), 1);
+        let store = read_store(&file);
+        let msgs = store["conversations"][0]["messages"].as_array().unwrap();
+        let tool_msg = msgs.iter().find(|m| m["role"] == "tool").unwrap();
+        let content = tool_msg["content"].as_str().unwrap();
+        assert!(content.contains(&stop_reason), "{content}");
+        assert!(!content.contains(&crash_text), "{content}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_recovery_without_a_reason_keeps_the_original_unknown_text() {
+        let dir = std::env::temp_dir().join(format!("connect-crash-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let mine = inflight_path(&file, std::process::id()).unwrap();
+        let dead = inflight_path(&file, 4_000_000).unwrap();
+        let call = |id: &str| json!({ "id": id, "type": "function", "function": { "name": "mcp_srv_slow_tool", "arguments": "{}" } });
+        mark_turn_in_flight(&file, "call the slow mcp tool");
+        save_turn_progress(&file, &[
+            json!({ "role": "user", "content": "call the slow mcp tool" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [call("m1")] }),
+        ]);
+        std::fs::rename(&mine, &dead).unwrap();
+
+        assert_eq!(recover_interrupted_turns_with(&file, |_| false), 1);
+        let store = read_store(&file);
+        let msgs = store["conversations"][0]["messages"].as_array().unwrap();
+        let tool_msg = msgs.iter().find(|m| m["role"] == "tool").unwrap();
+        let content = tool_msg["content"].as_str().unwrap();
+        let crash_text = crate::i18n::tr(
+            "앱이 종료되어 결과를 알 수 없습니다. 이미 실행됐을 수 있으니 다시 실행하기 전에 상태를 확인하세요.",
+            "The app exited, so the result is unknown. It may already have run; check the state before running it again.",
+        );
+        let stop_text = crate::i18n::tr("사용자가 실행을 중지했습니다.", "The user stopped the run.");
+        assert!(content.contains(&crash_text), "{content}");
+        assert!(!content.contains(&stop_text), "{content}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

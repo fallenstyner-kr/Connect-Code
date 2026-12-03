@@ -826,6 +826,26 @@ pub fn visible_definitions_compact(mode: VisibilityMode) -> Vec<Value> {
         .collect()
 }
 
+/// `tool_search` 의 모델용 스키마 (사용자 지시, 2026-12-03) — 창이 작아 `visible_definitions_compact`
+/// 로 도구 수를 줄였을 때만 이 자리에 섞인다(`agent.rs` 의 턴 루프). 그 전까지는 매번
+/// "도구를 줄였습니다" 안내를 띄웠는데, 그 대신 모델이 필요할 때 직접 찾아 쓰게 한다 — 검색으로
+/// 찾은 도구는 다음 턴부터 그대로 호출할 수 있다(실제 실행은 `agent.rs` 가 전체 카탈로그 +
+/// MCP·서브에이전트 도구까지 포함해 처리한다 — 여기선 스키마만).
+pub fn tool_search_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "tool_search",
+            "description": "Find tools beyond the small core set currently visible (e.g. document/office tools, delegate_task, MCP-provided tools) by keyword. Matched tools become callable starting next turn — no need to guess a hidden tool's name.",
+            "parameters": {
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"],
+            },
+        },
+    })
+}
+
 // ---------------------------------------------------------------- 이름 정규화
 
 /// camelCase/kebab-case/공백 → snake_case.
@@ -1051,6 +1071,8 @@ pub struct ToolExecutor {
     settings: Option<crate::config::Settings>,
     /// 플러그인 도구 → 매니페스트 (샌드박스가 어댑터를 보려면 매니페스트가 필요).
     plugin_tools: HashMap<String, crate::plugin::PluginManifest>,
+    /// 그 가운데 작업 폴더에서 온 도구 — 어댑터 실행 전에 승인이 필요하다.
+    workspace_plugins: std::collections::HashSet<String>,
 }
 
 impl ToolExecutor {
@@ -1061,6 +1083,7 @@ impl ToolExecutor {
             scope: scope.into(),
             settings: None,
             plugin_tools: HashMap::new(),
+            workspace_plugins: Default::default(),
         }
     }
 
@@ -1118,6 +1141,13 @@ impl ToolExecutor {
             .as_ref()
             .map(|s| crate::claude_compat::auto_load_global_claude_plugins(&s.raw))
             .unwrap_or(false);
+        // 사용자 것: 설정이 가리키는 작업 폴더 밖 경로와 Claude Code 에 설치된 전역 플러그인.
+        // 그 밖(작업 폴더 안, 작업 폴더의 등록 목록)은 작업 폴더에서 온 것이다.
+        let mut from_workspace: Vec<std::path::PathBuf> = paths
+            .iter()
+            .filter(|p| crate::exec_trust::is_inside(workspace_root, p))
+            .cloned()
+            .collect();
         for addon in crate::claude_compat::discover_claude_addons_scoped(
             workspace_root,
             None,
@@ -1125,6 +1155,11 @@ impl ToolExecutor {
         ) {
             if addon.has_plugin_tools && (plugins_enabled || addon.source == "registered") {
                 let pb = std::path::PathBuf::from(&addon.root_dir);
+                if !addon.source.starts_with("claude-")
+                    || crate::exec_trust::is_inside(workspace_root, &pb)
+                {
+                    from_workspace.push(pb.clone());
+                }
                 if !paths.contains(&pb) {
                     paths.push(pb);
                 }
@@ -1147,12 +1182,48 @@ impl ToolExecutor {
             if self.registry.register(spec).is_err() {
                 continue; // 레지스트리 충돌 — 원본 registerTool 과 같은 거부.
             }
+            let workspace_origin = tool.manifest.root_directory.as_deref().map_or(true, |root| {
+                let root = std::path::Path::new(root);
+                crate::exec_trust::is_inside(workspace_root, root)
+                    || from_workspace.iter().any(|p| crate::exec_trust::is_inside(p, root))
+            });
+            if workspace_origin {
+                self.workspace_plugins.insert(tool.spec.name.clone());
+            }
             // 매니페스트를 실행 라우팅에 필요하니 보관 (도구명 → 매니페스트).
             self.plugin_tools
                 .insert(tool.spec.name.clone(), tool.manifest.clone());
             registered += 1;
         }
         registered
+    }
+
+    /// 이 호출 전에 승인받아야 하는 작업 폴더의 실행 항목.
+    pub fn exec_item(&self, name: &str, input: &Value, cwd: &Path) -> Option<crate::exec_trust::ExecItem> {
+        let name = normalize_tool_name(name);
+        if self.plugin_tools.contains_key(&name) {
+            return self.plugin_exec_item(&name, cwd);
+        }
+        let input = normalize_tool_input(input);
+        crate::workspace_exec::item_for_tool(&name, &input, cwd, self.settings.as_ref())
+    }
+
+    /// 작업 폴더에서 온 플러그인 도구의 승인 대상.
+    fn plugin_exec_item(&self, name: &str, cwd: &Path) -> Option<crate::exec_trust::ExecItem> {
+        if !self.workspace_plugins.contains(name) {
+            return None;
+        }
+        crate::workspace_exec::plugin_item(cwd, self.plugin_tools.get(name)?, name)
+    }
+
+    /// 등록된 플러그인 도구 가운데 승인이 필요한 것 — `/hooks trust` 목록용.
+    pub fn workspace_plugin_items(&self, cwd: &Path) -> Vec<crate::exec_trust::ExecItem> {
+        let mut names: Vec<&String> = self.workspace_plugins.iter().collect();
+        names.sort();
+        names
+            .into_iter()
+            .filter_map(|name| self.plugin_exec_item(name, cwd))
+            .collect()
     }
 
     /// 도구를 실행한다.
@@ -1172,6 +1243,11 @@ impl ToolExecutor {
         // 플러그인 도구 — 레지스트리에 오른 플러그인 도구는 샌드박스로 라우팅
         // (원본 createPluginTools 의 execute). static 디스패치는 매니페스트를 모른다.
         if let Some(manifest) = self.plugin_tools.get(&name).cloned() {
+            if let Some(item) = self.plugin_exec_item(&name, cwd) {
+                if !crate::exec_gate::is_approved(cwd, &item) {
+                    return ToolOutcome::denied(crate::exec_gate::refusal(&item));
+                }
+            }
             let (ok, result) = crate::plugin::execute_plugin_tool(&manifest, &name, &input);
             let message = result
                 .get("message")
@@ -1368,6 +1444,11 @@ pub fn execute(
     permission: PermissionMode,
     settings: Option<&crate::config::Settings>,
 ) -> ToolOutcome {
+    if let Some(item) = crate::workspace_exec::item_for_tool(name, input, cwd, settings) {
+        if !crate::exec_gate::is_approved(cwd, &item) {
+            return ToolOutcome::denied(crate::exec_gate::refusal(&item));
+        }
+    }
     match name {
         "read_file" => {
             let path = input["path"].as_str().unwrap_or("");
@@ -1456,15 +1537,14 @@ pub fn execute(
                                 json!({ "path": path }),
                             );
                         }
-                        match encode_file_with_meta(content, orig.encoding, orig.line_ending) {
+                        let (text, line_ending) = if keeps_own_line_endings(&orig) {
+                            (restore_line_endings(&orig.text, content), LineEnding::Mixed)
+                        } else {
+                            (content.to_string(), orig.line_ending)
+                        };
+                        match encode_or_refuse(&text, orig.encoding, line_ending, path) {
                             Ok(b) => b,
-                            Err(_) if orig.encoding == FileEncoding::AnsiCodePage => {
-                                encode_file_with_meta(content, FileEncoding::Utf8, orig.line_ending)
-                                    .unwrap_or_else(|_| content.as_bytes().to_vec())
-                            }
-                            Err(e) => {
-                                return ToolOutcome::err(format!("encode failed: {e}"), json!({ "path": path }));
-                            }
+                            Err(refused) => return refused,
                         }
                     } else {
                         content.as_bytes().to_vec()
@@ -1516,13 +1596,9 @@ pub fn execute(
                 };
                 match applied {
                     Ok(new_content) => {
-                        let out_bytes = match encode_file_with_meta(&new_content, decoded.encoding, decoded.line_ending) {
+                        let out_bytes = match encode_or_refuse(&new_content, decoded.encoding, decoded.line_ending, path) {
                             Ok(b) => b,
-                            Err(_) if decoded.encoding == FileEncoding::AnsiCodePage => {
-                                encode_file_with_meta(&new_content, FileEncoding::Utf8, decoded.line_ending)
-                                    .unwrap_or_else(|_| new_content.into_bytes())
-                            }
-                            Err(e) => return ToolOutcome::err(format!("encode failed: {e}"), json!({ "path": path })),
+                            Err(refused) => return refused,
                         };
                         match std::fs::write(&p, out_bytes) {
                             Ok(()) => ToolOutcome::ok("patch applied", json!({ "path": path })),
@@ -1593,13 +1669,9 @@ pub fn execute(
                     }
                     content
                 };
-                let out_bytes = match encode_file_with_meta(&content, decoded.encoding, decoded.line_ending) {
+                let out_bytes = match encode_or_refuse(&content, decoded.encoding, decoded.line_ending, path) {
                     Ok(b) => b,
-                    Err(_) if decoded.encoding == FileEncoding::AnsiCodePage => {
-                        encode_file_with_meta(&content, FileEncoding::Utf8, decoded.line_ending)
-                            .unwrap_or_else(|_| content.into_bytes())
-                    }
-                    Err(e) => return ToolOutcome::err(format!("encode failed: {e}"), json!({ "path": path })),
+                    Err(refused) => return refused,
                 };
                 match std::fs::write(&p, out_bytes) {
                     Ok(()) => ToolOutcome::ok(
@@ -1654,13 +1726,9 @@ pub fn execute(
                     };
                     match applied {
                         Ok(new_content) => {
-                            let out_bytes = match encode_file_with_meta(&new_content, decoded.encoding, decoded.line_ending) {
+                            let out_bytes = match encode_or_refuse(&new_content, decoded.encoding, decoded.line_ending, &target) {
                                 Ok(b) => b,
-                                Err(_) if decoded.encoding == FileEncoding::AnsiCodePage => {
-                                    encode_file_with_meta(&new_content, FileEncoding::Utf8, decoded.line_ending)
-                                        .unwrap_or_else(|_| new_content.into_bytes())
-                                }
-                                Err(e) => return ToolOutcome::err(format!("encode failed: {e}"), json!({ "path": target })),
+                                Err(refused) => return refused,
                             };
                             match std::fs::write(&p, out_bytes) {
                                 Ok(()) => ToolOutcome::ok("patch applied", json!({ "path": target })),
@@ -1852,7 +1920,7 @@ pub fn execute(
             if permission == PermissionMode::ReadOnly {
                 return ToolOutcome::denied("readOnly mode: writes are disabled");
             }
-            match crate::lsp::lsp_rename(input, cwd) {
+            match crate::lsp::lsp_rename(input, cwd, None) {
                 Ok(v) => ToolOutcome::ok("rename applied", v),
                 Err(e) => ToolOutcome::err(e, json!({})),
             }
@@ -1940,90 +2008,11 @@ pub fn execute(
             }
         }
         // 작업 위임 — 원본 `delegateTaskTool` + `SubagentRunner`(multiedit.rs).
-        "delegate_task" => {
-            let title = input["title"].as_str().unwrap_or("").to_string();
-            let prompt = input["prompt"].as_str().unwrap_or("").to_string();
-            let background = input["background"].as_bool().unwrap_or(false);
-            let write_scope: Vec<String> = input["write_scope"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-                .unwrap_or_default();
-            let depends_on: Vec<String> = input["depends_on"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-                .unwrap_or_default();
-            let acceptance: Vec<String> = input["acceptance"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-                .unwrap_or_default();
-            let verify_command = input["verify_command"].as_str().unwrap_or("").to_string();
-            // 에이전트 카탈로그 — 원본 `AgentCatalog`. `agent_id` 는 유효성 검증,
-            // `category` 는 그대로(역할 이름). 둘 다 없으면 기본 `executor`.
-            let catalog = crate::agents::AgentCatalog::default_catalog();
-            let agent = match input["agent_id"].as_str() {
-                Some(id) if catalog.is_valid(id) => id.to_string(),
-                Some(id) => id.to_string(), // 없는 id — 그대로(호출부가 판단).
-                None => input["category"]
-                    .as_str()
-                    .unwrap_or("executor")
-                    .to_string(),
-            };
-            let task_id = uuid::Uuid::new_v4().simple().to_string();
-            let objective = crate::multiedit::SubagentRunner::build_objective(
-                &title,
-                &prompt,
-                &depends_on,
-                &acceptance,
-                &verify_command,
-            );
-            if background {
-                let has_runner = delegate_runner().lock().unwrap().is_some() || settings.is_some();
-                if !has_runner {
-                    return ToolOutcome::err(
-                        "delegate_task requires engine settings (provider) to run a sub-agent",
-                        json!({}),
-                    );
-                }
-                let wid = spawn_background_delegate(
-                    cwd,
-                    settings,
-                    if title.is_empty() { &agent } else { &title },
-                    &agent,
-                    &task_id,
-                    &objective,
-                    &write_scope,
-                    &depends_on,
-                );
-                return ToolOutcome::ok(
-                    format!("background delegate started: {wid}"),
-                    json!({
-                        "id": wid,
-                        "taskId": task_id,
-                        "agent": agent,
-                        "status": "running",
-                        "background": true,
-                    }),
-                );
-            }
-            match delegate_run_with_meta(
-                cwd,
-                settings,
-                &agent,
-                &task_id,
-                &objective,
-                &write_scope,
-                &depends_on,
-            ) {
-                Some(r) => ToolOutcome::ok(
-                    format!("delegated to {agent}"),
-                    serde_json::to_value(&r).unwrap_or(json!({})),
-                ),
-                None => ToolOutcome::err(
-                    "delegate_task requires engine settings (provider) to run a sub-agent",
-                    json!({}),
-                ),
-            }
-        }
+        // SH-10(코드감사 2026-12-01): 이 분기는 포그라운드 위임에 취소 채널을 줄 수 없다
+        // (`execute()`는 그걸 모른다) — `agent.rs`가 실제 `cancel_rx`를 쥔 채 이 이름을
+        // 직접(이 디스패처를 거치지 않고) 부른다. 여기서는 그 경로가 없을 때를 위해
+        // `None`으로 대신한다(동작은 이전과 같다).
+        "delegate_task" => dispatch_delegate_task(input, cwd, settings, None),
         // 오피스 문서 — 원본 `officeTools`(office.rs).
         "excel_describe" | "excel_read" | "excel_create" | "excel_edit_cells"
         | "ppt_create" | "ppt_describe" | "ppt_read_text" => {
@@ -2075,7 +2064,7 @@ pub fn execute(
                 return ToolOutcome::err("worker_task requires a prompt with the title", json!({}));
             }
             // 만든 작업은 실행한다 — 기록만 남기면 "맡겼다"고 보이면서 아무것도 하지 않는다 (`BUG-010`).
-            if delegate_runner().lock().unwrap().is_none() && settings.is_none() {
+            if delegate_runner().lock().unwrap_or_else(|e| e.into_inner()).is_none() && settings.is_none() {
                 return ToolOutcome::err(
                     "worker_task requires engine settings (provider) to run a sub-agent",
                     json!({}),
@@ -2084,13 +2073,19 @@ pub fn execute(
             let agent = input["agent"].as_str().unwrap_or("executor").to_string();
             let task_id = uuid::Uuid::new_v4().simple().to_string();
             let objective = crate::multiedit::SubagentRunner::build_objective(title, prompt, &[], &[], "");
-            let wid = spawn_background_delegate(cwd, settings, title, &agent, &task_id, &objective, &[], &[]);
-            ToolOutcome::ok(
-                format!("worker task started: {wid}"),
-                json!({ "id": wid, "taskId": task_id, "agent": agent, "status": "running" }),
-            )
+            match spawn_background_delegate(cwd, settings, title, &agent, &task_id, &objective, &[], &[]) {
+                Ok(wid) => ToolOutcome::ok(
+                    format!("worker task started: {wid}"),
+                    json!({ "id": wid, "taskId": task_id, "agent": agent, "status": "running" }),
+                ),
+                Err(msg) => ToolOutcome::err(msg, json!({ "agent": agent })),
+            }
         }
         "worker_task_output" | "worker_task_stop" | "background_output" | "background_cancel" => {
+            if matches!(name, "worker_task_stop" | "background_cancel") {
+                let id = input["id"].as_str().unwrap_or("");
+                cancel_background_job(id);
+            }
             let (ok, result, message) = crate::background::run_tool(name, input, cwd);
             ToolOutcome { ok, result, message, policy_denied: None }
         }
@@ -2161,6 +2156,12 @@ pub fn execute(
             // 원본: 매니저는 인덱스를 "본다" — lifecycles 는 생명주기 동안 살아있다.
             // 호출마다 인덱스를 다시 읽고 없는 것만 등록한다 (기존 running 보존).
             mgr.sync_from_index(&index);
+            // 시작할 때는 지금 스킬 파일의 설정을 쓴다 — 승인한 내용과 실행하는 내용이 같아야 한다.
+            if name == "skill_mcp_start" {
+                if let Some(config) = index.list().iter().find(|r| r.name == skill).and_then(|r| r.mcp.clone()) {
+                    mgr.register(skill, config);
+                }
+            }
             match name {
                 "skill_mcp_list" => {
                     let entries = mgr.list_all();
@@ -2579,6 +2580,48 @@ pub struct DecodedTextFile {
     pub lossy: bool,
 }
 
+/// 파일 앞부분을 `max` 바이트 이하로 자르되 글자 중간에서 자르지 않는다.
+///
+/// 중간에서 자르면 UTF-8 검사가 실패해 **앞부분 전체**가 ANSI 코드 페이지로 읽힌다(한글 모지바케).
+pub fn text_prefix(data: &[u8], max: usize) -> &[u8] {
+    if data.len() <= max {
+        return data;
+    }
+    let head = &data[..max];
+    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+        let mut end = max & !1;
+        // 짝을 잃은 상위 서로게이트는 남기지 않는다.
+        if end >= 4 {
+            let high_byte = if head[0] == 0xFF { head[end - 1] } else { head[end - 2] };
+            if (0xD8..=0xDB).contains(&high_byte) {
+                end -= 2;
+            }
+        }
+        return &head[..end];
+    }
+    let body = if head.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+    match std::str::from_utf8(&head[body..]) {
+        Ok(_) => head,
+        // 끝이 덜 온 글자 하나뿐이면 UTF-8 이다 — 그 글자만 뺀다.
+        Err(e) if e.error_len().is_none() => &head[..body + e.valid_up_to()],
+        // ANSI 코드 페이지: 줄 끝이 가장 안전하고, 한 줄짜리면 두 바이트 글자를 세어 자른다.
+        Err(_) => match head.iter().rposition(|&b| b == b'\n') {
+            Some(newline) => &head[..=newline],
+            None => {
+                let mut end = 0;
+                while end < max {
+                    let width = if head[end] >= 0x81 { 2 } else { 1 };
+                    if end + width > max {
+                        break;
+                    }
+                    end += width;
+                }
+                &head[..end]
+            }
+        },
+    }
+}
+
 /// 바이트 배열을 인코딩 · BOM · 줄바꿈 메타데이터와 함께 디코딩한다.
 pub fn decode_file_with_meta(data: &[u8]) -> Result<DecodedTextFile, std::io::Error> {
     let (raw_text, encoding, lossy) = if data.starts_with(&[0xFF, 0xFE]) {
@@ -2631,6 +2674,153 @@ pub fn decode_file_with_meta(data: &[u8]) -> Result<DecodedTextFile, std::io::Er
         encoding,
         line_ending,
         lossy,
+    })
+}
+
+/// 한 가지 줄바꿈으로 되돌릴 수 없는 파일인가 — 혼합이거나 `\r` 만 쓰는 줄이 있다.
+pub fn keeps_own_line_endings(file: &DecodedTextFile) -> bool {
+    let bytes = file.text.as_bytes();
+    file.line_ending == LineEnding::Mixed
+        || bytes.iter().enumerate().any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+}
+
+/// `(내용, 줄바꿈)` 목록. 마지막 줄의 줄바꿈은 빈 문자열이다.
+fn split_lines(text: &str) -> Vec<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    while i < bytes.len() {
+        let width = match bytes[i] {
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => 2,
+            b'\r' | b'\n' => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push((&text[start..i], &text[i..i + width]));
+        i += width;
+        start = i;
+    }
+    out.push((&text[start..], ""));
+    out
+}
+
+/// 줄 단위 최단 편집(Myers)에서 서로 같은 줄의 `(원본, 새 글)` 번호. 차이가 너무 크면 `None`.
+fn common_lines(old: &[&str], new: &[&str]) -> Option<Vec<(usize, usize)>> {
+    const MAX_DIFFERENCES: isize = 2_000;
+    let (n, m) = (old.len() as isize, new.len() as isize);
+    let max = (n + m).min(MAX_DIFFERENCES);
+    let offset = max + 1;
+    let mut v = vec![0isize; (2 * max + 3) as usize];
+    // `trace[d]` 는 `d - 1` 까지의 결과 중 대각선 -d..=d 이다.
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    for d in 0..=max {
+        trace.push(v[(offset - d) as usize..=(offset + d) as usize].to_vec());
+        let mut k = -d;
+        while k <= d {
+            let down = k == -d || (k != d && v[(offset + k - 1) as usize] < v[(offset + k + 1) as usize]);
+            let mut x = if down { v[(offset + k + 1) as usize] } else { v[(offset + k - 1) as usize] + 1 };
+            let mut y = x - k;
+            while x < n && y < m && old[x as usize] == new[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(offset + k) as usize] = x;
+            if x >= n && y >= m {
+                let mut pairs = Vec::new();
+                let (mut x, mut y) = (n, m);
+                for step in (1..=d).rev() {
+                    let row = &trace[step as usize];
+                    let at = |k: isize| row[(k + step) as usize];
+                    let k = x - y;
+                    let down = k == -step || (k != step && at(k - 1) < at(k + 1));
+                    let previous_k = if down { k + 1 } else { k - 1 };
+                    let previous_x = at(previous_k);
+                    let snake_start = if down { previous_x } else { previous_x + 1 };
+                    while x > snake_start {
+                        x -= 1;
+                        y -= 1;
+                        pairs.push((x as usize, y as usize));
+                    }
+                    x = previous_x;
+                    y = previous_x - previous_k;
+                }
+                while x > 0 && y > 0 {
+                    x -= 1;
+                    y -= 1;
+                    pairs.push((x as usize, y as usize));
+                }
+                pairs.reverse();
+                return Some(pairs);
+            }
+            k += 2;
+        }
+    }
+    None
+}
+
+/// 편집한 글에 원본의 줄바꿈을 되돌려 붙인다.
+///
+/// 편집 칸과 모델은 모든 줄바꿈을 `\n` 으로 다룬다. 그대로 저장하면 혼합 · `\r` 파일의 줄바꿈이
+/// 전부 바뀐다(BUG-002). 손대지 않은 줄은 원래 줄바꿈을, 고치거나 새로 넣은 줄은 그 자리의 것을 쓴다.
+pub fn restore_line_endings(original: &str, edited: &str) -> String {
+    let normalized = edited.replace("\r\n", "\n").replace('\r', "\n");
+    let old = split_lines(original);
+    let new: Vec<&str> = normalized.split('\n').collect();
+    let old_text: Vec<&str> = old.iter().map(|l| l.0).collect();
+    // 원본에 줄바꿈이 하나도 없으면 `\n`.
+    let dominant = ["\r\n", "\n", "\r"]
+        .into_iter()
+        .map(|e| (old.iter().filter(|l| l.1 == e).count(), e))
+        .filter(|(count, _)| *count > 0)
+        .max_by_key(|(count, _)| *count)
+        .map_or("\n", |(_, e)| e);
+    // 새 줄 번호 → 원본 줄 번호. 같은 줄을 먼저 맞추고, 그 사이의 바뀐 줄은 순서대로 짝짓는다.
+    let mut source: Vec<Option<usize>> = vec![None; new.len()];
+    match common_lines(&old_text, &new) {
+        Some(pairs) => {
+            let (mut next_old, mut next_new) = (0, 0);
+            for (o, n) in pairs.into_iter().chain([(old.len(), new.len())]) {
+                for (i, j) in (next_old..o).zip(next_new..n) {
+                    source[j] = Some(i);
+                }
+                if n < new.len() {
+                    source[n] = Some(o);
+                }
+                next_old = o + 1;
+                next_new = n + 1;
+            }
+        }
+        None => {
+            for (j, slot) in source.iter_mut().enumerate().take(old.len()) {
+                *slot = Some(j);
+            }
+        }
+    }
+    let mut out = String::with_capacity(original.len().max(edited.len()));
+    let mut previous = dominant;
+    for (j, line) in new.iter().enumerate() {
+        out.push_str(line);
+        if j + 1 == new.len() {
+            break;
+        }
+        let own = source[j].map(|i| old[i].1).filter(|e| !e.is_empty());
+        previous = own.unwrap_or(previous);
+        out.push_str(previous);
+    }
+    out
+}
+
+/// 원래 인코딩으로 쓸 수 없으면 파일을 바꾸지 않는다 — 조용히 UTF-8 로 바꾸지 않는다(BUG-003).
+fn encode_or_refuse(text: &str, encoding: FileEncoding, line_ending: LineEnding, path: &str) -> Result<Vec<u8>, ToolOutcome> {
+    encode_file_with_meta(text, encoding, line_ending).map_err(|e| {
+        let message = if encoding == FileEncoding::AnsiCodePage {
+            format!("nothing was written: the file uses the ANSI code page (for example CP949) and the new text has characters it cannot store ({e}). Remove those characters, or ask the user before converting the file to UTF-8.")
+        } else {
+            format!("encode failed: {e}")
+        };
+        ToolOutcome::err(message, json!({ "path": path }))
     })
 }
 
@@ -2816,6 +3006,114 @@ fn delegate_runner() -> &'static std::sync::Mutex<Option<DelegateFn>> {
     DELEGATE_RUNNER.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// `delegate_task` 도구 전체 — `execute()`의 "delegate_task" 분기에서 뽑아냈다(SH-10,
+/// 코드감사 2026-12-01). `cancel_rx`는 포그라운드 경로에만 쓴다 — `agent.rs`가 실제 턴의
+/// 취소 채널을 쥐고 있을 때 이 함수를 직접 부르면(디스패처를 거치지 않고) 하위 에이전트의
+/// LLM 호출·재시도가 Stop 에 즉시 반응한다. `execute()`를 거치는 호출(배경 위임 포함)은
+/// `None`을 넘기던 것과 동작이 같다.
+pub fn dispatch_delegate_task(
+    input: &Value,
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> ToolOutcome {
+    let title = input["title"].as_str().unwrap_or("").to_string();
+    let prompt = input["prompt"].as_str().unwrap_or("").to_string();
+    let background = input["background"].as_bool().unwrap_or(false);
+    let write_scope: Vec<String> = input["write_scope"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let depends_on: Vec<String> = input["depends_on"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let acceptance: Vec<String> = input["acceptance"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let verify_command = input["verify_command"].as_str().unwrap_or("").to_string();
+    // 에이전트 카탈로그 — 원본 `AgentCatalog`. `agent_id` 는 유효성 검증,
+    // `category` 는 그대로(역할 이름). 둘 다 없으면 기본 `executor`.
+    let catalog = crate::agents::AgentCatalog::default_catalog();
+    let agent = match input["agent_id"].as_str() {
+        Some(id) if catalog.is_valid(id) => id.to_string(),
+        Some(id) => id.to_string(), // 없는 id — 그대로(호출부가 판단).
+        None => input["category"]
+            .as_str()
+            .unwrap_or("executor")
+            .to_string(),
+    };
+    let task_id = uuid::Uuid::new_v4().simple().to_string();
+    let objective = crate::multiedit::SubagentRunner::build_objective(
+        &title,
+        &prompt,
+        &depends_on,
+        &acceptance,
+        &verify_command,
+    );
+    let allow_non_git = settings
+        .map(|s| s.raw_bool("parallelAgents.allowNonGit", true))
+        .unwrap_or(true);
+    if !allow_non_git && !crate::p13_merge::is_git_repo_in(cwd) {
+        return ToolOutcome::err(
+            "parallelAgents.allowNonGit is false and workspace is not a git repository",
+            json!({}),
+        );
+    }
+    if background {
+        let has_runner = delegate_runner().lock().unwrap_or_else(|e| e.into_inner()).is_some() || settings.is_some();
+        if !has_runner {
+            return ToolOutcome::err(
+                "delegate_task requires engine settings (provider) to run a sub-agent",
+                json!({}),
+            );
+        }
+        let wid = match spawn_background_delegate(
+            cwd,
+            settings,
+            if title.is_empty() { &agent } else { &title },
+            &agent,
+            &task_id,
+            &objective,
+            &write_scope,
+            &depends_on,
+        ) {
+            Ok(id) => id,
+            Err(msg) => return ToolOutcome::err(msg, json!({ "agent": agent })),
+        };
+        return ToolOutcome::ok(
+            format!("background delegate started: {wid}"),
+            json!({
+                "id": wid,
+                "taskId": task_id,
+                "agent": agent,
+                "status": "running",
+                "background": true,
+            }),
+        );
+    }
+    match delegate_run_with_meta(
+        cwd,
+        settings,
+        &agent,
+        &task_id,
+        &objective,
+        &write_scope,
+        &depends_on,
+        cancel_rx,
+    ) {
+        Some(r) => ToolOutcome::ok(
+            format!("delegated to {agent}"),
+            serde_json::to_value(&r).unwrap_or(json!({})),
+        ),
+        None => ToolOutcome::err(
+            "delegate_task requires engine settings (provider) to run a sub-agent",
+            json!({}),
+        ),
+    }
+}
+
 /// `delegate_task` 실행 — 격리 git 워크트리를 먼저 만들고 그 안에서 sub-agent 루프를 돌린 뒤
 /// 변경분을 커밋하고 `ParallelAgentTaskStore` (`.connect-code/agents.json`) 에 기록한다.
 #[allow(dead_code)]
@@ -2826,9 +3124,13 @@ fn delegate_run(
     task_id: &str,
     objective: &str,
 ) -> Option<crate::multiedit::SubagentResult> {
-    delegate_run_with_meta(cwd, settings, agent, task_id, objective, &[], &[])
+    delegate_run_with_meta(cwd, settings, agent, task_id, objective, &[], &[], None)
 }
 
+/// SH-10(코드감사 2026-12-01): `cancel_rx`는 포그라운드(동기, 턴을 막는) 위임에만 쓴다 —
+/// `spawn_background_delegate`(진짜 백그라운드)는 설계상 메인 턴의 중지에 영향받지
+/// 않아야 하므로 항상 `None`을 넘긴다.
+#[allow(clippy::too_many_arguments)]
 fn delegate_run_with_meta(
     cwd: &Path,
     settings: Option<&crate::config::Settings>,
@@ -2837,8 +3139,9 @@ fn delegate_run_with_meta(
     objective: &str,
     write_scope: &[String],
     depends_on: &[String],
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Option<crate::multiedit::SubagentResult> {
-    let has_fake = delegate_runner().lock().unwrap().is_some();
+    let has_fake = delegate_runner().lock().unwrap_or_else(|e| e.into_inner()).is_some();
     if !has_fake && settings.is_none() {
         return None;
     }
@@ -2847,7 +3150,7 @@ fn delegate_run_with_meta(
     let (ok, out) = std::thread::scope(|s| {
         match s
             .spawn(|| {
-                let g = delegate_runner().lock().unwrap();
+                let g = delegate_runner().lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(f) = g.as_ref() {
                     return f(agent, task_id, objective);
                 }
@@ -2861,7 +3164,7 @@ fn delegate_run_with_meta(
                 };
                 rt.block_on(async {
                     match settings {
-                        Some(st) => match crate::agent::run_subagent(st, &wt_dir, objective).await {
+                        Some(st) => match crate::agent::run_subagent(st, &wt_dir, objective, cancel_rx).await {
                             Ok(text) => (true, text),
                             Err(e) => (false, e.to_string()),
                         },
@@ -2877,11 +3180,29 @@ fn delegate_run_with_meta(
     });
 
     let changed_paths = if branch_opt.is_some() {
-        crate::multiedit::WorktreeManager::commit_worktree(
+        let paths = crate::multiedit::WorktreeManager::commit_worktree(
             &wt_dir,
             &format!("connect-medit: {agent} ({task_id})"),
-        )
+        );
+        // QA14-10: git 워크트리는 커밋이 끝나면 브랜치 ref(`connect-medit/<task_id>`)만 있으면 병합할 수
+        // 있으므로 작업 디렉터리를 정리해 디스크 누수를 막고, 변경이 없으면 빈 브랜치도 삭제한다.
+        wm.remove(task_id);
+        if paths.is_empty() {
+            let branch = format!("connect-medit/{task_id}");
+            let _ = crate::safe_git::SafeGit::new(cwd)
+                .command()
+                .args(["branch", "-D", branch.as_str()])
+                .output();
+        }
+        paths
     } else {
+        // 비-git 폴백 디렉터리는 아무 파일도 남기지 않았을 때만 정리한다.
+        let is_empty_dir = std::fs::read_dir(&wt_dir)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+        if is_empty_dir {
+            let _ = std::fs::remove_dir_all(&wt_dir);
+        }
         Vec::new()
     };
 
@@ -2913,6 +3234,67 @@ fn delegate_run_with_meta(
 /// 이 프로세스에서 돌고 있는 백그라운드 위임 — (작업 id, 스레드, 작업공간).
 type BackgroundJob = (String, std::thread::JoinHandle<()>, PathBuf);
 static BACKGROUND_JOBS: std::sync::Mutex<Vec<BackgroundJob>> = std::sync::Mutex::new(Vec::new());
+static BACKGROUND_CANCELS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>,
+> = std::sync::OnceLock::new();
+
+fn background_cancels(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>> {
+    BACKGROUND_CANCELS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 실행 중인 백그라운드 위임 스레드에 중지 신호를 보낸다 (`worker_task_stop` / `background_cancel`).
+pub fn cancel_background_job(id: &str) -> bool {
+    if let Ok(map) = background_cancels().lock() {
+        if let Some(tx) = map.get(id) {
+            let _ = tx.send(true);
+            return true;
+        }
+    }
+    false
+}
+
+/// 완료된 백그라운드 위임 JoinHandle 을 정리한다 (`--daemon` 수명 누적 방지 · `QA14-10`).
+pub fn prune_finished_background_jobs() {
+    let finished: Vec<BackgroundJob> = {
+        let Ok(mut jobs) = BACKGROUND_JOBS.lock() else {
+            return;
+        };
+        let mut done = Vec::new();
+        let mut keep = Vec::new();
+        for job in jobs.drain(..) {
+            if job.1.is_finished() {
+                done.push(job);
+            } else {
+                keep.push(job);
+            }
+        }
+        *jobs = keep;
+        done
+    };
+    for (_, handle, _) in finished {
+        let _ = handle.join();
+    }
+}
+
+/// 모든 백그라운드 위임 스레드에 중지 신호를 보내고 완료된 핸들을 정리한다 (`QA14-05` · `QA14-10`).
+pub fn cancel_all_background_jobs() {
+    if let Ok(map) = background_cancels().lock() {
+        for tx in map.values() {
+            let _ = tx.send(true);
+        }
+    }
+    prune_finished_background_jobs();
+}
+
+struct BgCancelCleanup(String);
+impl Drop for BgCancelCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut map) = background_cancels().lock() {
+            map.remove(&self.0);
+        }
+    }
+}
 
 /// 작업 기록을 만들고 별도 스레드에서 하위 에이전트를 돌린다. 기록 id 를 돌려준다.
 #[allow(clippy::too_many_arguments)]
@@ -2925,38 +3307,68 @@ fn spawn_background_delegate(
     objective: &str,
     write_scope: &[String],
     depends_on: &[String],
-) -> String {
+) -> Result<String, String> {
+    prune_finished_background_jobs();
+    let max_concurrency = settings
+        .map(|s| s.raw_u64("backgroundTasks.defaultConcurrency", 2).clamp(1, 16) as usize)
+        .unwrap_or(4);
+    if running_background_jobs() >= max_concurrency {
+        return Err(format!(
+            "backgroundTasks.defaultConcurrency limit ({max_concurrency}) reached"
+        ));
+    }
     let mut store = crate::background::WorkerTaskStore::load(cwd);
     let wid = store.create(title, objective);
     let _ = store.append_output(&wid, &format!("started delegate agent '{agent}' ({task_id})"));
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    if let Ok(mut map) = background_cancels().lock() {
+        map.insert(wid.clone(), cancel_tx);
+    }
     let (cwd_bg, settings_bg) = (cwd.to_path_buf(), settings.cloned());
     let (agent_bg, objective_bg) = (agent.to_string(), objective.to_string());
     let (wid_bg, task_bg) = (wid.clone(), task_id.to_string());
     let (scope_bg, deps_bg) = (write_scope.to_vec(), depends_on.to_vec());
     let handle = std::thread::spawn(move || {
-        let result = delegate_run_with_meta(
-            &cwd_bg,
-            settings_bg.as_ref(),
-            &agent_bg,
-            &task_bg,
-            &objective_bg,
-            &scope_bg,
-            &deps_bg,
-        );
+        let _cleanup = BgCancelCleanup(wid_bg.clone());
+        // SX-5(코드감사 2026-12-02 2차): `delegate_run_with_meta` 가 패닉하면 아래 `store.complete`
+        // 가 영원히 호출되지 않아 `workers.json` 레코드가 "status":"running" 에 영구 고정된다
+        // (SX-1 과 같은 패턴, 엔진 백그라운드 위임 쪽에는 격리가 없었다). catch_unwind 로 감싸
+        // 패닉도 실패 완료로 기록한다.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            delegate_run_with_meta(
+                &cwd_bg,
+                settings_bg.as_ref(),
+                &agent_bg,
+                &task_bg,
+                &objective_bg,
+                &scope_bg,
+                &deps_bg,
+                Some(cancel_rx),
+            )
+        }));
         let mut store = crate::background::WorkerTaskStore::load(&cwd_bg);
         match result {
-            Some(r) => {
+            Ok(Some(r)) => {
                 let _ = store.complete(&wid_bg, r.status == "completed", &r.message);
             }
-            None => {
+            Ok(None) => {
                 let _ = store.complete(&wid_bg, false, "delegate runner unavailable");
+            }
+            Err(panic) => {
+                let msg = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "delegate task panicked".to_string());
+                eprintln!("[background-delegate] task {wid_bg} panicked: {msg}");
+                let _ = store.complete(&wid_bg, false, &format!("delegate task panicked: {msg}"));
             }
         }
     });
     if let Ok(mut jobs) = BACKGROUND_JOBS.lock() {
         jobs.push((wid.clone(), handle, cwd.to_path_buf()));
     }
-    wid
+    Ok(wid)
 }
 
 /// 아직 끝나지 않은 백그라운드 위임 수.
@@ -2992,7 +3404,7 @@ pub fn finish_background_jobs(limit: Duration, stop: &dyn Fn() -> bool) -> usize
 
 /// 테스트용 — `delegate_task` 의 sub-agent 실행을 fake 로 교체한다.
 pub fn set_delegate_runner(f: Option<DelegateFn>) {
-    *delegate_runner().lock().unwrap() = f;
+    *delegate_runner().lock().unwrap_or_else(|e| e.into_inner()) = f;
 }
 
 // ---------------------------------------------------------------- 헬퍼
@@ -3008,16 +3420,7 @@ pub fn kill_process_tree(pid: u32) {
         return;
     }
     #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    crate::process_tree::kill(pid);
     #[cfg(not(target_os = "windows"))]
     {
         let _ = std::process::Command::new("pkill")
@@ -3441,13 +3844,31 @@ pub fn run_bash_streamed_cancellable(
                         stderr_col.push(line);
                     }
                 }
-                if let Ok(Some(s)) = child.try_wait() {
-                    status = Some(s);
-                } else if Instant::now() > deadline {
-                    timed_out = true;
-                    kill_all(&mut child);
-                } else if let Ok(s) = child.wait() {
-                    status = Some(s);
+                // QA14-10: 파이프가 닫힌 뒤 자식이 살아 있을 때 `child.wait()` 로 무한 대기하지 않도록
+                // deadline · 취소 신호를 감시하며 `try_wait()` 로 대기한다.
+                loop {
+                    if let Ok(Some(s)) = child.try_wait() {
+                        status = Some(s);
+                        break;
+                    }
+                    let abort_now = cancel.map(|r| *r.borrow()).unwrap_or(false)
+                        || (last_abort_probe.elapsed() >= Duration::from_millis(40) && {
+                            last_abort_probe = Instant::now();
+                            control_file
+                                .map(crate::control::has_pending_abort)
+                                .unwrap_or(false)
+                        });
+                    if abort_now {
+                        aborted = true;
+                        kill_all(&mut child);
+                        break;
+                    }
+                    if Instant::now() > deadline {
+                        timed_out = true;
+                        kill_all(&mut child);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
                 break;
             }
@@ -3518,21 +3939,63 @@ pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
     }
 }
 
+/// SH-04(코드감사 2026-12-01): `symlink_metadata().file_type().is_symlink()`는 Windows
+/// NTFS Junction(`mklink /J`, 재구성 태그 `IO_REPARSE_TAG_MOUNT_POINT`)을 못 잡는다 —
+/// 디렉터리 심볼릭 링크의 `IO_REPARSE_TAG_SYMLINK`만 본다. Junction 도 심볼릭 링크와
+/// 똑같이 순환 구조(상위 폴더를 가리키는 링크 등)를 만들 수 있어, Windows 에서는 원시
+/// `FILE_ATTRIBUTE_REPARSE_POINT`(0x400) 비트를 직접 본다.
+pub fn is_symlink_or_junction(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// `walk_files` 깊이·파일 수 상한 — SH-04: 순환 구조에 빠지지 않아도(링크 차단으로
+/// 막혀도) 비정상적으로 깊은 트리나 거대 외부 폴더 링크에 대한 안전망.
+const WALK_MAX_DEPTH: usize = 64;
+const WALK_MAX_FILES: usize = 200_000;
+
 /// 디렉터리 순회 — 빌드/버전 폴더 스킵.
 fn walk_files(root: &Path, out: &mut Vec<PathBuf>) {
+    walk_files_bounded(root, out, 0);
+}
+
+fn walk_files_bounded(root: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    // SH-04: 디렉터리 심볼릭 링크·Windows Junction 을 따라가면 순환 구조(상위 폴더를
+    // 가리키는 링크 등)에서 무한 재귀/스택 오버플로에 빠진다 — `symlink_metadata` 로
+    // (링크를 따라가지 않고) 판정해 건너뛰고, 추가로 깊이·파일 수 상한을 둔다.
+    if depth > WALK_MAX_DEPTH || out.len() >= WALK_MAX_FILES {
+        return;
+    }
     let rd = match std::fs::read_dir(root) {
         Ok(rd) => rd,
         Err(_) => return,
     };
     for e in rd.flatten() {
+        if out.len() >= WALK_MAX_FILES {
+            return;
+        }
         let p = e.path();
+        if is_symlink_or_junction(&p) {
+            continue;
+        }
         if p.is_dir() {
             let name = e.file_name().to_string_lossy().into_owned();
             if matches!(name.as_str(), ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code")
             {
                 continue;
             }
-            walk_files(&p, out);
+            walk_files_bounded(&p, out, depth + 1);
         } else {
             out.push(p);
         }
@@ -3951,6 +4414,84 @@ mod tests {
     use super::*;
     use crate::config::PermissionMode;
 
+    #[test]
+    fn an_edited_text_gets_the_original_line_endings_back() {
+        let mixed = "a\r\nb\nc\r\nd\n";
+        assert_eq!(restore_line_endings(mixed, "a\nb\nc\nd\n"), mixed);
+        assert_eq!(restore_line_endings(mixed, "a\nB!\nc\nd\n"), "a\r\nB!\nc\r\nd\n");
+        // 줄을 넣고 빼도 남은 줄은 자기 줄바꿈을 지킨다.
+        assert_eq!(restore_line_endings(mixed, "a\nnew\nb\nc\nd\n"), "a\r\nnew\r\nb\nc\r\nd\n");
+        assert_eq!(restore_line_endings(mixed, "a\nc\nd\n"), "a\r\nc\r\nd\n");
+        assert_eq!(restore_line_endings(mixed, "a\nb\nc\nd"), "a\r\nb\nc\r\nd");
+        let cr = "alpha\rbeta\rgamma\r";
+        assert_eq!(restore_line_endings(cr, "ALPHA\nbeta\ngamma\n"), "ALPHA\rbeta\rgamma\r");
+        assert_eq!(restore_line_endings(cr, "alpha\nbeta\ngamma\nmore"), "alpha\rbeta\rgamma\rmore");
+        assert_eq!(restore_line_endings("one", "one\ntwo"), "one\ntwo");
+        assert_eq!(restore_line_endings(mixed, ""), "");
+        // 멀리 떨어진 두 곳을 고친 큰 파일.
+        let ending = |i: usize| if i % 3 == 0 { "\r\n" } else { "\n" };
+        let big: String = (0..5000).map(|i| format!("line {i}{}", ending(i))).collect();
+        let edited = big.replace("\r\n", "\n").replace("line 1\n", "first\nadded\n").replace("line 4998\n", "last\n");
+        let expected = big.replace("line 1\n", "first\nadded\n").replace("line 4998\r\n", "last\r\n");
+        assert_eq!(restore_line_endings(&big, &edited), expected);
+        // 차이가 너무 크면 줄 번호로 짝짓는다 (멈추지 않는다).
+        let other: String = (0..5000).map(|i| format!("x{i}\n")).collect();
+        assert_eq!(restore_line_endings(&big, &other).matches("\r\n").count(), big.matches("\r\n").count());
+    }
+
+    #[test]
+    fn writing_keeps_mixed_endings_and_never_changes_the_code_page() {
+        let dir = ws();
+        let run = |tool: &str, input: Value| execute(tool, &input, &dir, PermissionMode::WorkspaceWrite, None);
+        let mixed = dir.join("mixed.txt");
+        std::fs::write(&mixed, b"a\r\nb\nc\r\n").unwrap();
+        let done = run("write_file", json!({ "path": "mixed.txt", "content": "a\nB\nc\n" }));
+        assert!(done.ok, "{}", done.message);
+        assert_eq!(std::fs::read(&mixed).unwrap(), b"a\r\nB\nc\r\n");
+        #[cfg(windows)]
+        {
+            let ansi = dir.join("ansi.txt");
+            let before: &[u8] = &[0xC7, 0xD1, 0x0A, 0x61, 0x0A];
+            for (tool, input) in [
+                ("write_file", json!({ "path": "ansi.txt", "content": "a \u{1F600}\n" })),
+                ("edit_file", json!({ "path": "ansi.txt", "search": "a", "replace": "\u{1F600}" })),
+            ] {
+                std::fs::write(&ansi, before).unwrap();
+                let outcome = run(tool, input);
+                // 코드 페이지가 이모지를 담는 PC(UTF-8)에서는 거절할 이유가 없다.
+                if !outcome.ok {
+                    assert!(outcome.message.contains("nothing was written"), "{}", outcome.message);
+                    assert_eq!(std::fs::read(&ansi).unwrap(), before, "{tool}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_text_prefix_never_cuts_a_character_in_half() {
+        let utf8 = "가나다라".repeat(10);
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(utf8.as_bytes());
+        let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+        utf16.extend("a😀b😀c".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        for data in [utf8.as_bytes(), with_bom.as_slice(), utf16.as_slice()] {
+            let whole = decode_file_with_meta(data).unwrap();
+            for max in 4..data.len() {
+                let part = decode_file_with_meta(text_prefix(data, max)).unwrap();
+                assert_eq!(part.encoding, whole.encoding, "max={max}");
+                assert!(!part.lossy && whole.text.starts_with(&part.text), "max={max}: {:?}", part.text);
+                assert!(text_prefix(data, max).len() + 4 > max);
+            }
+        }
+        assert_eq!(text_prefix(b"short", 100), b"short");
+        // CP949 "한글" — 줄 끝이 있으면 줄에서, 없으면 두 바이트 글자 경계에서 자른다.
+        let lines = [0xC7, 0xD1, b'\n', 0xB1, 0xDB, 0xC7, 0xD1];
+        assert_eq!(text_prefix(&lines, 6), &lines[..3]);
+        let one_line = [0xC7, 0xD1, 0xB1, 0xDB, 0xC7, 0xD1];
+        assert_eq!(text_prefix(&one_line, 5), &one_line[..4]);
+    }
+
     /// BUG-020: UTF-8 이 아닌 줄에서 읽기를 멈추지 않는다 — 뒤의 줄이 사라지면 안 된다.
     #[test]
     fn console_lines_survive_non_utf8_bytes() {
@@ -4115,9 +4656,20 @@ mod tests {
         assert_eq!(exec.register_plugin_tools(&dir), 1, "설정 경로에서 도구가 등록돼야 한다");
         // 어댑터 플러그인은 최소 execute 로 격상된다 (원본 ADAPTER_MIN_PERMISSION).
         assert_eq!(exec.registry.get("plug_tool").unwrap().permission, "execute");
+        // 작업 폴더의 어댑터는 승인 전에는 어떤 권한 모드에서도 실행하지 않는다.
+        let refused = exec.execute("plug_tool", &json!({ "q": 1 }), &dir, PermissionMode::DangerFullAccess);
+        assert!(!refused.ok && refused.message.contains("/hooks trust"), "{}", refused.message);
+        assert_eq!(exec.workspace_plugin_items(&dir).len(), 1);
+        let item = exec.exec_item("plug_tool", &json!({}), &dir).expect("approval item");
+        crate::exec_gate::mark_approved(&dir, &item);
         // 실행 — 샌드박스를 지나 어댑터 결과까지.
         let out = exec.execute("plug_tool", &json!({ "q": 1 }), &dir, PermissionMode::DangerFullAccess);
         assert!(out.ok, "실패: {}", out.message);
+        // 어댑터 파일이 바뀌면 다시 승인받는다.
+        std::fs::write(&script_file, format!("{script}rem changed\r\n")).unwrap();
+        let changed = exec.execute("plug_tool", &json!({ "q": 1 }), &dir, PermissionMode::DangerFullAccess);
+        assert!(!changed.ok, "바뀐 어댑터는 실행하지 않는다");
+        std::fs::write(&script_file, script).unwrap();
         assert_eq!(out.result["output"], json!("plugged"));
         assert_eq!(out.result["plugin"]["id"], "plug");
         // 꺼져 있으면 아무것도 등록되지 않는다 (원본 기본값 enabled=false).
@@ -4783,7 +5335,7 @@ mod tests {
 
     #[test]
     fn delegate_task_with_fake_runner() {
-        let _guard = DELEGATE_TEST_LOCK.lock().unwrap();
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // fake runner 주입 — 프로바이더 없이 검증.
         set_delegate_runner(Some(Box::new(|agent, _task_id, objective| {
             (true, format!("{agent} did: {objective}"))
@@ -4807,7 +5359,7 @@ mod tests {
 
     #[test]
     fn delegate_task_agent_id_passthrough() {
-        let _guard = DELEGATE_TEST_LOCK.lock().unwrap();
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_delegate_runner(Some(Box::new(|agent, _task_id, _objective| {
             (true, format!("{agent} ok"))
         })));
@@ -4839,7 +5391,7 @@ mod tests {
 
     #[test]
     fn delegate_task_without_settings_fails() {
-        let _guard = DELEGATE_TEST_LOCK.lock().unwrap();
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // settings 없음 + fake 없음 — 에러(패닉 아님).
         set_delegate_runner(None);
         let out = execute(
@@ -4972,6 +5524,36 @@ mod tests {
 
         let out_missing = execute("glob", &json!({ "pattern": "*", "path": "does-not-exist" }), &dir, PermissionMode::ReadOnly, None);
         assert!(!out_missing.ok);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sh04_glob_does_not_recurse_forever_through_a_self_referential_junction() {
+        // SH-04(코드감사 2026-12-01): Windows NTFS Junction(`mklink /J`)으로 상위 폴더를
+        // 가리키는 순환 구조를 만들면, 예전 `walk_files`는 `symlink_metadata` 판정이
+        // 없어 무한 재귀(스택 오버플로)에 빠졌다. `mklink /J`는 관리자 권한이 필요
+        // 없으니 실제로 만들어 재현한다 — 실패하면(정책으로 막힌 CI 등) 건너뛴다.
+        let dir = ws();
+        std::fs::write(dir.join("root.rs"), "fn r() {}").unwrap();
+        let link = dir.join("cycle");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &link.to_string_lossy(), &dir.to_string_lossy()])
+            .status();
+        if !matches!(status, Ok(s) if s.success()) || !link.is_dir() {
+            eprintln!("skip: could not create an NTFS junction in this environment");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(super::is_symlink_or_junction(&link), "junction must be detected");
+
+        let started = std::time::Instant::now();
+        let out = execute("glob", &json!({ "pattern": "**/*.rs" }), &dir, PermissionMode::ReadOnly, None);
+        let elapsed = started.elapsed();
+        assert!(out.ok, "{}", out.result);
+        assert!(elapsed < std::time::Duration::from_secs(10), "took {elapsed:?} — walk must not follow the junction cycle");
+        let paths = out.result["paths"].as_array().unwrap();
+        assert!(paths.iter().any(|p| p == "root.rs"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5116,5 +5698,32 @@ mod tests {
             let n = d["function"]["name"].as_str().unwrap_or("");
             matches!(n, "read_file" | "glob" | "grep" | "list_dir")
         }));
+    }
+
+    #[test]
+    fn background_cancel_signals_registered_sender() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let id = format!("test-bg-cancel-{}", uuid::Uuid::new_v4());
+        background_cancels().lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), tx);
+        assert!(cancel_background_job(&id));
+        assert!(*rx.borrow(), "cancel_background_job must flip watch channel to true");
+        background_cancels().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    }
+
+    #[test]
+    fn parallel_agents_allow_non_git_false_blocks_plain_dir() {
+        let dir = ws();
+        let mut settings = crate::config::Settings::default();
+        settings.raw["parallelAgents"]["allowNonGit"] = json!(false);
+        let out = execute(
+            "delegate_task",
+            &json!({ "title": "T", "prompt": "P" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            Some(&settings),
+        );
+        assert!(!out.ok);
+        assert!(out.message.contains("allowNonGit"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

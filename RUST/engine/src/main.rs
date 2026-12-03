@@ -40,6 +40,13 @@ fn main() {
             1
         }
     };
+    // SH-08(코드감사 2026-12-01): `--daemon`이 아니든 턴마다 재기동하는 데몬이든, 스킬이
+    // 띄운 MCP 자식이 엔진 종료 뒤에도 떠 있을 수 있었다(Windows 는 부모가 죽어도 자식을
+    // 자동으로 거두지 않는다) — 종료 전에 정리한다.
+    connect_engine::p15_mcp_skill::shared_manager()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stop_all();
     std::process::exit(code);
 }
 
@@ -153,6 +160,7 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
 
 async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
     let mut settings = config::Settings::load(&args.config)?;
+    settings.select_profile(args)?;
     settings.apply_cli(args);
     let provider = provider::Provider::connect(&settings);
     // 엔드포인트 도달 판정 — 원본 `probeProvider()`.
@@ -199,6 +207,7 @@ async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
 
 async fn models(args: &args::CliArgs) -> anyhow::Result<()> {
     let mut settings = config::Settings::load(&args.config)?;
+    settings.select_profile(args)?;
     settings.apply_cli(args);
     let provider = provider::Provider::connect(&settings);
     let models = provider
@@ -220,6 +229,7 @@ async fn ui_init(args: &args::CliArgs) -> anyhow::Result<()> {
     // 화면에서 고른 값(--base-url · --model · --mode …)을 함께 적용한다 —
     // Plan 141 ②-D. 없으면 헤더가 방금 고른 값을 못 보고 되돌아간다.
     let mut settings = config::Settings::load(&args.config)?;
+    settings.select_profile(args)?;
     settings.apply_cli(args);
     let provider = provider::Provider::connect(&settings);
     let server_models = provider.list_models().await.unwrap_or_default();
@@ -688,6 +698,14 @@ async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
             if let Some(warning) = load_warning {
                 eprintln!("[warning] {warning}");
             }
+            // 작업 폴더의 설정이 자격 증명을 다른 곳으로 보내면 승인 전에는 접속하지 않는다.
+            let own = settings.clone().unwrap_or_default();
+            if let Some(item) = connect_engine::workspace_exec::agents_item(&cwd, &cfg, &own) {
+                if !connect_engine::exec_gate::is_approved(&cwd, &item) {
+                    eprintln!("{}", connect_engine::exec_gate::refusal(&item));
+                    std::process::exit(1);
+                }
+            }
             let server = if id == cfg.main_agent.id || id == "main" {
                 Some(cfg.main_agent.server.clone())
             } else {
@@ -779,6 +797,10 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             }
             let saved_path = agent_manager::save_agents_config(&cwd, &cfg)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+            connect_engine::workspace_exec::trust_saved_agents_config(
+                &cwd,
+                &settings.clone().unwrap_or_default(),
+            );
             agent_manager::normalize_agents_config(&mut cfg);
             let conflicts = agent_manager::detect_vram_conflicts(&cfg);
             let agent_cards = agent_manager::build_all_agent_cards(&cfg);

@@ -130,15 +130,20 @@ impl PlanStore {
 }
 
 /// LLM 분해 — 원본 `plan_decompose` (Plan 104 F-8a).
-/// 목적을 받아 모델이 단계 목록을 만든다. 실패면 `None`.
-pub async fn decompose(objective: &str, provider: &crate::provider::Provider) -> Option<Vec<String>> {
+/// 목적을 받아 모델이 단계 목록을 만든다. 실패하거나 취소되면 `None`.
+pub async fn decompose(
+    objective: &str,
+    provider: &crate::provider::Provider,
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+) -> Option<Vec<String>> {
+    if *cancel_rx.borrow() {
+        return None;
+    }
     let prompt = format!(
         "다음 목적을 실행 단계(3~7개)로 분해해라. 각 단계는 한 줄 명령문이다. \n단계만 줄 단위로 출력하고 설명을 붙이지 마라.\n\n목적: {objective}"
     );
     let history = vec![serde_json::json!({ "role": "user", "content": prompt })];
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let turn = provider.chat(&history, &[], &rx).await.ok()?;
-    let _ = tx;
+    let turn = provider.chat(&history, &[], cancel_rx).await.ok()?;
     let phases: Vec<String> = turn
         .text
         .lines()
@@ -477,5 +482,13 @@ mod tests {
         assert!(!gate.is_ambiguous("충분히 긴 목표 설명"));
         assert!(gate.check("짧음").is_err());
         assert!(gate.check("충분히 긴 목표 설명").is_ok());
+    }
+
+    #[tokio::test]
+    async fn decompose_aborts_immediately_when_cancelled() {
+        let s = crate::config::Settings::default();
+        let provider = crate::provider::Provider::connect(&s);
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        assert!(decompose("sample objective", &provider, &rx).await.is_none());
     }
 }

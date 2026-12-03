@@ -19,6 +19,8 @@ pub struct CliArgs {
     pub yes: bool,
     /// D-2: 상주 데몬 모드 — 턴 완료 후 종료하지 않고 control.inbox 의 다음 프롬프트를 대기한다.
     pub daemon: bool,
+    /// 앱이 띄워 둔 MCP 서버를 쓰는 통로 폴더 (`mcp_host`).
+    pub host_mcp: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub config: Option<PathBuf>,
     pub client_instance: Option<String>,
@@ -176,10 +178,10 @@ fn session_path_value(raw: &str) -> Result<String, CliArgumentError> {
 
 /// 원본 `printHelp` 텍스트 — 기준선 커밋의 것 그대로.
 pub fn print_help() -> String {
-    let auto_note = "\n                                    (default: auto = 일반 작업은 승인 없이 실행하고 삭제 명령·작업공간 밖 쓰기는 확인 ·\n                                    runs workspace edits/commands without asking, while delete commands and writes\n                                    outside the folder still ask unless --yes or dangerFullAccess is set.\n                                    run asks before critical actions. plan/edit/multi-edit ask in interactive mode.\n                                    Use --permission-mode readOnly when nothing may change)";
+    let auto_note = "\n                                    (default: auto = 일반 작업은 승인 없이 실행하고 삭제 명령·작업공간 밖 읽기/쓰기는 확인 ·\n                                    runs workspace edits/commands without asking, while delete commands and reads or writes\n                                    outside the folder still ask unless --yes or dangerFullAccess is set.\n                                    run asks before critical actions. plan/edit/multi-edit ask in interactive mode.\n                                    Use --permission-mode readOnly when nothing may change)";
     format!(
         "connect-code-cli\n\nCommands:\n  help [command]             (usage of one command: run | doctor | models | sessions;\n                              \"<command> --help\" does the same)\n  run <prompt>\n  run -                      (read the prompt from standard input — for prompts longer than the\n                              command line allows; see \"run --help\")\n  run --prompt-file <absolute path>   (read the prompt from a file; same limits as \"run -\")\n  models\n  doctor [--strict]          (--strict: exit 1 when the diagnosis is not \"ok\", e.g. the server\n                              is unreachable; without it doctor prints the report and exits 0)\n  sessions list              (id, updated, file, workspace — tab separated;\n                              add --session <path> to list the chats stored beside that file;\n                              add --cwd <path> to keep only the chats of that workspace)\n  sessions export --session <path> --format markdown|json\n  --version | -v | -V | version   (print the version)
-  agents [list|test <id>|validate]   (multi-agent management mode: show, probe or validate agents_config.json)\n\nHost integration (used by the editor extensions, not needed by hand):\n  ui-html --asset-base <url> (chat webview page; assets are served by the host)\n  ui-i18n                    (i18n:update payload for the chat webview)\n  ui-init                    (init + modelsList + modeState payloads for the chat webview)\n  ui-sessions                (sessionList payload for the chat webview)\n  ui-session new|load <id>   (switch chats; emits clearChat + restoreMessages + sessionRestored)\n  ui-session restore         (redraw the ACTIVE chat without switching — what a host calls on\n                              startup so a restored window is not blank while the model still\n                              has the context)\n\nGlobal options:\n  --profile <id-or-label>\n  --engine <openai-compat|anthropic>\n  --base-url <url>\n  --server <url>            (alias of --base-url)\n  --model <id>\n  --permission-mode <readOnly|workspaceWrite|dangerFullAccess>\n                                 (readOnly blocks writes, shell and network in every mode. workspaceWrite\n                                 keeps file tools inside the folder: reading outside it asks first\n                                 (readOnly too; attachments and skill folders stay open) and is refused\n                                 when nobody can answer, unless --yes. Shell commands are not confined —\n                                 in AUTO those run anywhere; shell delete/outside detection is best-effort static\n                                 inspection and cannot catch arbitrary scripts, so use readOnly for strict guarantees)\n  --output-format <tty|json|webview>   (webview is for editor hosts; json|webview also\n                                 enable the control file below)\n  --mode <plan|edit|multi-edit|run|auto>{auto_note}\n  --cwd <path>\n  --timeout <seconds>        (one model request, including its retries)\n  --context-tokens <n>       (declared model context window, at most 10000000; also CONNECT_CODE_CONTEXT_TOKENS)\n  --max-iterations <n>       (total for this run, including auto-continue)\n  --phase-max-iterations <n>  (per-phase cap for /plan-execute and /autopilot; default 40)\n  --auto-continue-until-complete <true|false>\n  --max-auto-continues <n>\n  --think <off|auto|low|medium|xhigh>  (thinking level, weakest to strongest; also\n                                 CONNECT_CODE_THINK_MODE; default auto)\n  --temperature <0-2>\n  --top-p <0-1>\n  --top-k <n>\n  --session <path>\n  --answer <value>\n  --memory-log <path>\n  --memory-log-disabled\n  --context-store-disabled       (do not use the context store for this run; parallel\n                                 workers pass it)\n  --client-instance <kind:id>    (resume-snapshot delivery identity, e.g. vs2022:<hash>;\n                                 default cli:<store id>)\n  --prompt-id <id[,id…]>         (host-assigned ids of the first instruction; echoed back as\n                                 streamStart.promptIds with --output-format webview)\n  --memory-rollup-after <days>\n  --tool-os <windows|mac|linux>  (tool execution environment; default windows → PowerShell)\n  --interrupt-mode <queue|inject|abort-redirect>\n  --config <path>                (settings file: VS Code settings.json, dotted keys, or\n                                 nested JSON, also {{\"connectCode\":{{…}}}}. Flags > this file >\n                                 env > defaults, except the profile env vars\n                                 CONNECT_CODE_ENGINE/BASE_URL/MODEL/PROFILE, which override\n                                 the file's profile. Unread top-level keys are reported\n                                 on stderr)\n  --queue-control-file <path>    (queue/steer/stop a running turn by writing to this file;\n                                 read ONLY with --output-format json|webview)\n  --interactive-control          (with --output-format json: answer permission/question\n                                 requests by writing {{\"responses\":[…]}} to the control file;\n                                 the entry format is in \"run --help\")\n  --interactive-control-timeout <ms>  (default 300000, min 1000; falls back to the usual\n                                 non-interactive behavior when no answer arrives)\n  --yes                          (approve permission requests automatically, including delete\n                                 and outside-workspace confirmations; critical system commands stay blocked;\n                                 use --mode run or edit without --yes to keep confirmations)\n  --allow-unlisted-model         (do not fail when the server answers as a different model\n                                 than --model asked for; without it such a run still prints\n                                 its answer but exits 2, so scripts notice the substitution)\n"
+  agents [list|test <id>|validate]   (multi-agent management mode: show, probe or validate agents_config.json)\n\nHost integration (used by the editor extensions, not needed by hand):\n  ui-html --asset-base <url> (chat webview page; assets are served by the host)\n  ui-i18n                    (i18n:update payload for the chat webview)\n  ui-init                    (init + modelsList + modeState payloads for the chat webview)\n  ui-sessions                (sessionList payload for the chat webview)\n  ui-session new|load <id>   (switch chats; emits clearChat + restoreMessages + sessionRestored)\n  ui-session restore         (redraw the ACTIVE chat without switching — what a host calls on\n                              startup so a restored window is not blank while the model still\n                              has the context)\n\nGlobal options:\n  --profile <id-or-label>\n  --engine <openai-compat|anthropic>\n  --base-url <url>\n  --server <url>            (alias of --base-url)\n  --model <id>\n  --permission-mode <readOnly|workspaceWrite|dangerFullAccess>\n                                 (readOnly blocks writes, shell and network in every mode. workspaceWrite\n                                 keeps file tools inside the folder: reading outside it asks first\n                                 (readOnly too; attachments and skill folders stay open) and is refused\n                                 when nobody can answer, unless --yes. Shell commands are not confined,\n                                 but one that shows a path outside the folder asks first and is refused when\n                                 nobody can answer, unless --yes. That check is best-effort static inspection:\n                                 variables, scripts and programs can hide a path, so use readOnly for strict\n                                 guarantees)\n  --output-format <tty|json|webview>   (webview is for editor hosts; json|webview also\n                                 enable the control file below)\n  --mode <plan|edit|multi-edit|run|auto>{auto_note}\n  --cwd <path>\n  --timeout <seconds>        (one model request, including its retries)\n  --context-tokens <n>       (declared model context window, at most 10000000; also CONNECT_CODE_CONTEXT_TOKENS)\n  --max-iterations <n>       (total for this run, including auto-continue)\n  --phase-max-iterations <n>  (per-phase cap for /plan-execute and /autopilot; default 40)\n  --auto-continue-until-complete <true|false>\n  --max-auto-continues <n>\n  --think <off|auto|low|medium|xhigh>  (thinking level, weakest to strongest; also\n                                 CONNECT_CODE_THINK_MODE; default auto)\n  --temperature <0-2>\n  --top-p <0-1>\n  --top-k <n>\n  --session <path>\n  --answer <value>\n  --memory-log <path>\n  --memory-log-disabled\n  --context-store-disabled       (do not use the context store for this run; parallel\n                                 workers pass it)\n  --client-instance <kind:id>    (resume-snapshot delivery identity, e.g. vs2022:<hash>;\n                                 default cli:<store id>)\n  --prompt-id <id[,id…]>         (host-assigned ids of the first instruction; echoed back as\n                                 streamStart.promptIds with --output-format webview)\n  --memory-rollup-after <days>\n  --tool-os <windows|mac|linux>  (tool execution environment; default windows → PowerShell)\n  --interrupt-mode <queue|inject|abort-redirect>\n  --config <path>                (settings file: VS Code settings.json, dotted keys, or\n                                 nested JSON, also {{\"connectCode\":{{…}}}}. Flags > this file >\n                                 env > defaults, except the profile env vars\n                                 CONNECT_CODE_ENGINE/BASE_URL/MODEL/PROFILE, which override\n                                 the file's profile. Unread top-level keys are reported\n                                 on stderr)\n  --queue-control-file <path>    (queue/steer/stop a running turn by writing to this file;\n                                 read ONLY with --output-format json|webview)\n  --interactive-control          (with --output-format json: answer permission/question\n                                 requests by writing {{\"responses\":[…]}} to the control file;\n                                 the entry format is in \"run --help\")\n  --interactive-control-timeout <ms>  (default 300000, min 1000; falls back to the usual\n                                 non-interactive behavior when no answer arrives)\n  --yes                          (approve permission requests automatically, including delete\n                                 and outside-workspace confirmations; critical system commands stay blocked;\n                                 use --mode run or edit without --yes to keep confirmations)\n  --allow-unlisted-model         (do not fail when the server answers as a different model\n                                 than --model asked for; without it such a run still prints\n                                 its answer but exits 2, so scripts notice the substitution)\n"
     )
 }
 
@@ -209,6 +211,7 @@ impl CliArgs {
             terminal: false,
             yes: false,
             daemon: false,
+            host_mcp: None,
             cwd: None,
             config: None,
             client_instance: None,
@@ -262,7 +265,7 @@ impl CliArgs {
             match arg.as_str() {
                 "--prompt-file" => {
                     i += 1;
-                    a.prompt_file = Some(PathBuf::from(argv.get(i).cloned().unwrap_or_default()));
+                    a.prompt_file = Some(PathBuf::from(required_value("--prompt-file", argv.get(i))?));
                 }
 
                 "--host-language" => {
@@ -278,13 +281,17 @@ impl CliArgs {
                 "--terminal" => a.terminal = true,
                 "--yes" => a.yes = true,
                 "--daemon" | "--keep-alive" => a.daemon = true,
+                "--host-mcp" => {
+                    i += 1;
+                    a.host_mcp = Some(PathBuf::from(required_value("--host-mcp", argv.get(i))?));
+                }
                 "--cwd" => {
                     i += 1;
-                    a.cwd = Some(PathBuf::from(argv.get(i).cloned().unwrap_or_default()));
+                    a.cwd = Some(PathBuf::from(required_value("--cwd", argv.get(i))?));
                 }
                 "--config" => {
                     i += 1;
-                    a.config = Some(PathBuf::from(argv.get(i).cloned().unwrap_or_default()));
+                    a.config = Some(PathBuf::from(required_value("--config", argv.get(i))?));
                 }
                 // 표시를 위한 값이라 실행을 막지 않는다 — 값이 없거나 `--` 로 시작하면(다음 플래그) 먹지 않고,
                 // 먹은 값 중 모양이 틀린 id 는 버린다 (원본 CliArgs `prompt-id`).
@@ -310,7 +317,7 @@ impl CliArgs {
 
                 "--model" => {
                     i += 1;
-                    a.model = Some(argv.get(i).cloned().unwrap_or_default());
+                    a.model = Some(required_value("--model", argv.get(i))?);
                 }
 
 
@@ -332,23 +339,18 @@ impl CliArgs {
                 }
                 "--session" => {
                     i += 1;
-                    a.session = Some(PathBuf::from(session_path_value(
-                        &argv.get(i).cloned().unwrap_or_default(),
-                    )?));
+                    a.session = Some(PathBuf::from(session_path_value(&required_value(
+                        "--session",
+                        argv.get(i),
+                    )?)?));
                 }
                 "--base-url" => {
                     i += 1;
-                    a.base_url = Some(assert_http_url(
-                        "--base-url",
-                        &argv.get(i).cloned().unwrap_or_default(),
-                    )?);
+                    a.base_url = Some(assert_http_url("--base-url", &required_value("--base-url", argv.get(i))?)?);
                 }
                 "--server" => {
                     i += 1;
-                    a.server = Some(assert_http_url(
-                        "--server",
-                        &argv.get(i).cloned().unwrap_or_default(),
-                    )?);
+                    a.server = Some(assert_http_url("--server", &required_value("--server", argv.get(i))?)?);
                 }
                 "--engine" => {
                     i += 1;
@@ -443,7 +445,7 @@ impl CliArgs {
                 }
                 "--profile" => {
                     i += 1;
-                    a.profile = Some(argv.get(i).cloned().unwrap_or_default());
+                    a.profile = Some(required_value("--profile", argv.get(i))?);
                 }
                 "--answer" => {
                     i += 1;
@@ -570,9 +572,33 @@ impl CliArgs {
     }
 }
 
+/// 값이 필요한 옵션 — 값이 없거나, 비었거나, 다음 옵션이면 거절한다.
+///
+/// 받아들이면 스크립트의 빈 변수가 기본 설정(다른 모델 · 서버 · 폴더)의 실행이 된다(BUG-013).
+fn required_value(flag: &str, value: Option<&String>) -> Result<String, CliArgumentError> {
+    match value {
+        Some(v) if !v.trim().is_empty() && !v.starts_with("--") => Ok(v.clone()),
+        _ => Err(CliArgumentError(format!("Missing value for {flag}."))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_option_that_needs_a_value_refuses_none_empty_or_the_next_option() {
+        for flag in ["--model", "--base-url", "--server", "--profile", "--session", "--cwd", "--config", "--prompt-file"] {
+            for tail in [vec![flag], vec![flag, ""], vec![flag, "  "], vec![flag, "--yes"]] {
+                let mut argv = vec!["run", "hi"];
+                argv.extend(tail);
+                let error = CliArgs::parse(&s(&argv)).err().unwrap_or_else(|| panic!("{argv:?} was accepted"));
+                assert!(error.0.contains(flag), "{argv:?}: {}", error.0);
+            }
+        }
+        let a = CliArgs::parse(&s(&["run", "hi", "--model", "m", "--profile", "p", "--cwd", "."])).unwrap();
+        assert_eq!((a.model.as_deref(), a.profile.as_deref()), (Some("m"), Some("p")));
+    }
 
     #[test]
     fn context_tokens_has_an_upper_bound() {

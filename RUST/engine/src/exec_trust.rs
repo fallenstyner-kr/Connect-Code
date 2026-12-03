@@ -15,6 +15,16 @@ const STORE_FILE: &str = "exec-trust.json";
 pub enum ExecKind {
     Hook,
     McpServer,
+    /// 작업 폴더에 든 실행 파일 · 네이티브 라이브러리를 쓰는 도구.
+    LocalProgram,
+    /// 작업 폴더의 빌드 스크립트를 실행하는 언어 서버.
+    LanguageServer,
+    /// 작업 폴더가 가져온 플러그인의 실행 어댑터.
+    PluginTool,
+    /// 작업 폴더의 스킬이 띄우는 MCP 서버.
+    SkillMcp,
+    /// 대화와 자격 증명이 갈 곳을 정하는 작업 폴더의 에이전트 설정.
+    AgentServers,
 }
 
 impl ExecKind {
@@ -22,6 +32,11 @@ impl ExecKind {
         match self {
             ExecKind::Hook => "hook",
             ExecKind::McpServer => "mcp-server",
+            ExecKind::LocalProgram => "local-program",
+            ExecKind::LanguageServer => "language-server",
+            ExecKind::PluginTool => "plugin-tool",
+            ExecKind::SkillMcp => "skill-mcp",
+            ExecKind::AgentServers => "agent-servers",
         }
     }
 }
@@ -166,7 +181,7 @@ fn comparable(path: &Path) -> String {
     }
 }
 
-fn workspace_key(workspace: &Path) -> String {
+pub(crate) fn workspace_key(workspace: &Path) -> String {
     comparable(workspace)
 }
 

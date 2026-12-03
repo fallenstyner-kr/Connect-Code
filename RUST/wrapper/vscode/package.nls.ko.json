@@ -322,6 +322,7 @@
   "connectCode.config.undo.excludeGlobs": "undo 스냅샷에서 제외할 glob 패턴(.git, node_modules, 빌드 산출물 등).",
   "connectCode.config.undo.bashScanMaxFiles": "bash 전/후 워크스페이스 스캔이 이 파일 수를 넘으면 포기합니다(무제한 스캔 대신 해당 명령을 non-reversible로 강등).",
   "connectCode.config.undo.bashScanMaxMs": "bash 전/후 워크스페이스 스캔이 이 밀리초를 넘으면 포기합니다(무제한 스캔 대신 해당 명령을 non-reversible로 강등).",
+  "connectCode.config.undo.showWarnings": "되돌리기 관련 경고(인코딩 손상 의심, Undo 대상 제외 등)를 채팅에 표시합니다. 꺼도 되돌리기 자체는 그대로 동작합니다.",
   "connectCode.config.integrations.webSearch.enabled": "선택 기능인 웹 검색 도구를 활성화합니다. 실제 요청 전에는 여전히 네트워크 권한이 필요합니다.",
   "connectCode.config.integrations.github.enabled": "도구가 GitHub에 닿는 것을 허용합니다. 기본은 켜짐입니다. 끄면 web_fetch는 GitHub 주소를 거절하고, GitHub에 닿는 셸 명령(gh CLI, GitHub 주소, GitHub 원격으로의 git push/pull/fetch)도 거절합니다. 그 밖의 동작은 영향받지 않습니다.",
   "connectCode.config.integrations.webSearch.provider": "웹 검색 provider입니다. Firecrawl은 별도 API key 설정이 필요합니다.",

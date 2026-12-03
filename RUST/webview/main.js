@@ -4888,6 +4888,11 @@
 
   function setQueueState(message = {}) {
     const running = Boolean(message.running);
+    // SH-01(코드감사 2026-12-01): 엔진이 streamEnd 없이 죽으면(크래시) `runInFlight` 는 그걸로만
+    // 꺼지므로 영구 true 로 남아, 복구 뒤 새 프롬프트를 보내도 죽은 말풍선 아래에 자리만
+    // 만들고(L3802 분기) 새 스트림을 시작하지 않는다. 호스트가 "아무것도 안 돈다"(running:false)
+    // 고 말하면 그 자체가 진실이므로 여기서도 같이 꺼 둔다.
+    if (!running) runInFlight = false;
     const queued = Number.isFinite(Number(message.queued)) ? Math.max(0, Number(message.queued)) : 0;
     const text = running ? `running${queued ? ` · queue: ${queued}` : ""}` : queued ? `queue: ${queued}` : "";
     let chip = $("queueChip");

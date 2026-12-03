@@ -191,18 +191,36 @@ impl RunHistory {
         self.save();
     }
 
+    /// DL-05(코드감사 2026-12-01): 이 파일은 사용자 공유 로그 디렉터리 하나를 모든
+    /// 작업공간·동시 실행 프로세스가 같이 쓴다(`.jsonl` 이지만 실제로는 매 호출마다 전체를
+    /// 다시 쓴다). 메모리에 든 스냅샷만으로 통째로 덮어쓰면, 이 프로세스가 시작된 뒤
+    /// 다른 프로세스(다른 작업공간 · 다른 CLI 실행)가 남긴 기록이 사라진다 — 쓰기
+    /// 직전에 디스크를 다시 읽어, 이 프로세스가 모르는 다른 run_id 기록은 살리고
+    /// 이 프로세스가 아는 run_id(자기 자신의 진행 중인 실행)만 메모리 값으로 덮어써
+    /// 합친다. 완전한 해법(동시 쓰기 자체를 막는 파일 잠금)은 아니지만, 지금의 "항상
+    /// 전부 잃는다"를 "같은 run_id 를 동시에 쓰는 경우에만 좁게 경합한다"로 줄인다.
     pub fn save(&self) {
         let dir = log_dir(&self.workspace);
-        if let Ok(_) = std::fs::create_dir_all(&dir) {
-            let raw: String = self
-                .records
-                .iter()
-                .filter_map(|r| serde_json::to_string(r).ok())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !raw.is_empty() {
-                let _ = std::fs::write(dir.join(HISTORY_FILE), raw + "\n");
-            }
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let path = dir.join(HISTORY_FILE);
+        let on_disk: Vec<RunRecord> = std::fs::read_to_string(&path)
+            .ok()
+            .map(|raw| raw.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+            .unwrap_or_default();
+        let mut merged: Vec<RunRecord> = on_disk
+            .into_iter()
+            .filter(|r| !self.records.iter().any(|m| m.run_id == r.run_id))
+            .collect();
+        merged.extend(self.records.iter().cloned());
+        let raw: String = merged
+            .iter()
+            .filter_map(|r| serde_json::to_string(r).ok())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !raw.is_empty() {
+            let _ = crate::storage::atomic_write(&path, format!("{raw}\n").as_bytes());
         }
     }
 
@@ -320,6 +338,34 @@ mod tests {
         }
         let h2 = RunHistory::load(&dir);
         assert_eq!(h2.last().unwrap().run_id, "run-b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dl05_a_second_process_writing_a_different_run_id_is_not_erased() {
+        // DL-05(코드감사 2026-12-01): 이 로그는 여러 프로세스가 공유한다. `save()`가
+        // 메모리 스냅샷만으로 파일 전체를 덮어쓰면, 이 핸들이 시작된 뒤 다른 프로세스가
+        // 쓴 run_id 가 사라졌다 — 두 핸들을 서로 다른 순서로 저장해도 둘 다 남는지 확인한다.
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-runhist-concurrent-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // "프로세스 A" 가 먼저 시작해 메모리에 자기 run만 들고 있다.
+        let mut handle_a = RunHistory::new(&dir);
+        handle_a.start("run-a", "req-a");
+
+        // "프로세스 B" 가 나중에 시작해 자기 run을 쓰고 끝낸다 — A 는 이 사실을 모른다.
+        let mut handle_b = RunHistory::new(&dir);
+        handle_b.start("run-b", "req-b");
+        handle_b.finish("run-b", "completed", "ok-b", 1);
+
+        // A 가 자기 run 을 마무리하며 다시 저장한다 — B 의 기록을 지우면 안 된다.
+        handle_a.finish("run-a", "completed", "ok-a", 1);
+
+        let reloaded = RunHistory::load(&dir);
+        assert!(reloaded.lookup("run-a").is_some(), "run-a must survive");
+        assert!(reloaded.lookup("run-b").is_some(), "run-b must survive A's later save, not be erased");
+        assert_eq!(reloaded.lookup("run-b").unwrap().final_text, "ok-b");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

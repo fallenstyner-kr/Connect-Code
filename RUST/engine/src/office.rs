@@ -342,6 +342,25 @@ fn infer_cell_type_and_value(cell: &Value) -> Result<(String, Option<Value>), St
 }
 
 /// 새 xlsx 생성.
+/// Excel 시트 이름 규칙 — 31자 이하, `\ / ? * [ ] :` 금지, 앞뒤 작은따옴표 금지, 비어 있으면 안 됨.
+/// 이를 어기면 Excel·openpyxl 모두 그 통합 문서를 열지 못한다(BUG-108).
+fn validate_sheet_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("sheet name must not be empty".into());
+    }
+    if name.chars().count() > 31 {
+        return Err(format!("sheet name '{name}' is longer than Excel allows (31 characters)"));
+    }
+    const FORBIDDEN: &[char] = &['\\', '/', '?', '*', '[', ']', ':'];
+    if let Some(c) = name.chars().find(|c| FORBIDDEN.contains(c)) {
+        return Err(format!("sheet name '{name}' contains a character Excel does not allow: '{c}'"));
+    }
+    if name.starts_with('\'') || name.ends_with('\'') {
+        return Err(format!("sheet name '{name}' cannot start or end with a single quote"));
+    }
+    Ok(())
+}
+
 pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
     if path.exists() {
         return OfficeResult::err(format!("file already exists: {}", path.display()));
@@ -373,8 +392,13 @@ pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
         let name = sh_obj
             .get("name")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or("Sheet1")
             .to_string();
+        // BUG-108: Excel 이 금지하는 문자 · 길이를 받아 주면 엑셀도 openpyxl 도 열지 못하는 파일이 된다.
+        if let Err(e) = validate_sheet_name(&name) {
+            return OfficeResult::err(e);
+        }
         let Some(rows_val) = sh_obj.get("rows") else {
             return OfficeResult::err(format!("sheet '{}' is missing required 'rows' array", name));
         };
@@ -1056,6 +1080,37 @@ mod tests {
         assert!(!r.ok);
         assert!(r.message.contains("already exists"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn excel_create_refuses_a_sheet_name_excel_cannot_open() {
+        // 13차 QA BUG-108: 시트 이름의 금지 문자를 검증하지 않아 openpyxl 조차 열지 못하는 파일이 생겼다.
+        for bad in ["a/b", "a\\b", "a?b", "a*b", "a[b]", "a:b", "'leading", "trailing'", &"x".repeat(32)] {
+            let path = tmp(&format!("badname-{:x}.xlsx", {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                bad.hash(&mut h);
+                h.finish()
+            }));
+            let _ = std::fs::remove_file(&path);
+            let sheets = json!([{ "name": bad, "rows": [[1]] }]);
+            let r = excel_create(&path, &sheets);
+            assert!(!r.ok, "'{bad}' should have been refused");
+            assert!(!path.exists(), "'{bad}' must not create a file");
+        }
+        // 31자까지는 허용하고, 이름을 아예 생략하거나 빈 글자를 주면 기본 이름을 쓴다.
+        let path = tmp("goodname.xlsx");
+        let _ = std::fs::remove_file(&path);
+        let sheets = json!([{ "name": "x".repeat(31), "rows": [[1]] }]);
+        let r = excel_create(&path, &sheets);
+        assert!(r.ok, "{}", r.message);
+        let _ = std::fs::remove_file(&path);
+
+        let path2 = tmp("emptyname.xlsx");
+        let _ = std::fs::remove_file(&path2);
+        let r2 = excel_create(&path2, &json!([{ "name": "", "rows": [[1]] }]));
+        assert!(r2.ok, "{}", r2.message);
+        let _ = std::fs::remove_file(&path2);
     }
 
     #[test]

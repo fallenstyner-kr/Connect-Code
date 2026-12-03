@@ -182,50 +182,59 @@ impl PlanDeduper {
     }
 }
 
-/// stdin 을 줄 단위로 읽는 클로저 — 테스트 주입용.
+/// SH-03(코드감사 2026-12-01): 예전엔 `read_steer`와 `stdin_lines`가 각자 새
+/// `BufReader::new(stdin())`로 **동기 블로킹** 읽기를 했다 — (1) `read_steer`는 `timeout`
+/// 을 두고도 그 안의 `reader.read()` 자체가 입력이 없으면 영원히 멈춰(폴링 루프는
+/// 호출 "사이"만 쟀다), 턴이 끝날 때마다 Enter 를 칠 때까지 영구 정지했다. (2) 한 번에
+/// 여러 줄을 붙여넣으면 첫 줄 뒤의 버퍼가 그 호출의 지역 `buf`/`line`과 함께 버려졌다.
+///
+/// 프로세스당 단 하나의 상주 스레드가 stdin 을 줄 단위로 계속 읽어 채널에 적재하고,
+/// 조향 폴링(`read_steer`)과 권한/질문 프롬프트(`stdin_lines`)는 **같은** 채널에서만
+/// 받는다 — 그래야 실제 stdin 핸들을 두 번 열어 서로 입력을 빼앗지 않는다. 채널은
+/// 무제한 버퍼라 여러 줄을 한꺼번에 붙여넣어도 하나도 사라지지 않고 순서대로 쌓인다.
+fn steer_channel() -> &'static std::sync::Mutex<std::sync::mpsc::Receiver<String>> {
+    static RX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Receiver<String>>> = std::sync::OnceLock::new();
+    RX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(l).is_err() {
+                            break; // 받는 쪽이 전부 사라졌다(프로세스 종료 중) — 끝낸다.
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        std::sync::Mutex::new(rx)
+    })
+}
+
+/// stdin 을 줄 단위로 읽는 클로저 — `prompt_permission`/`prompt_question` 가 받는 그대로.
+/// 상주 리더 스레드의 공유 채널에서 받는다(새 `BufReader` 를 열지 않음) — `read_steer`
+/// 와 같은 스트림을 보게 해 서로 입력을 빼앗지 않는다. 답이 올 때까지(또는 EOF 까지)
+/// 그대로 블로킹한다 — 권한/질문 대기는 원래도 사용자 응답을 기다리는 자리다.
 pub fn stdin_lines() -> impl FnMut() -> Option<String> {
-    use std::io::BufRead;
-    let mut lines = std::io::BufReader::new(std::io::stdin()).lines();
-    move || lines.next().map(|l| l.unwrap_or_default())
+    move || {
+        let rx = steer_channel().lock().unwrap_or_else(|e| e.into_inner());
+        rx.recv().ok()
+    }
 }
 
 /// stdin 에서 한 줄을 `timeout` 안에 읽는다 — 원본 `StdinArbiter` 의 루프 배선.
 /// 시간 내 입력이 없으면 `None`(루프를 계속). 터미널이 아닌(파이프·테스트) 환경은
 /// 즉시 `None` — stdin 을 가로막지 않는다.
 pub fn read_steer(timeout: std::time::Duration) -> Option<String> {
-    use std::io::Read;
     // 터미널이 아니면(파이프·테스트) 즉시 None — stdin 을 가로막지 않는다.
     if !is_terminal() {
         return None;
     }
-    let mut reader = std::io::BufReader::new(std::io::stdin());
-    let mut buf = [0u8; 4096];
-    let mut line = Vec::new();
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        // 남은 시간.
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        // 짧은 대기 후 읽기 시도 — 비동기 stdin 은 없으므로 폴링.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        match reader.read(&mut buf) {
-            Ok(0) => return None, // EOF.
-            Ok(n) => {
-                for &b in &buf[..n] {
-                    if b == b'\n' {
-                        return Some(String::from_utf8_lossy(&line).into_owned());
-                    }
-                    if b == b'\r' {
-                        continue;
-                    }
-                    line.push(b);
-                }
-            }
-            Err(_) => return None,
-        }
-    }
+    let rx = steer_channel().lock().unwrap_or_else(|e| e.into_inner());
+    rx.recv_timeout(timeout).ok()
 }
 
 /// stdin 이 터미널인가 — 원본 `process.stdin.isTTY` 판정.

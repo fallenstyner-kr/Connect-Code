@@ -67,6 +67,14 @@ impl EngineHost {
         // 실행 시작 직전에 낡은 조종/세션 정리 — 원본 `ClearStale`.
         crate::control::clear_stale(&self.control_file());
         let mut cmd = Command::new(self.engine_path(engine_bin));
+        // 콘솔 서브시스템 엔진 바이너리를 띄울 때 창이 깜빡이지 않게 — `safe_git.rs`·
+        // `lsp.rs`·`desktop/src/workspace_ops.rs::hide_console_window` 와 같은 관례.
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         if crate::session::is_cargo_test_process() {
             cmd.env(
                 crate::session::DATA_DIR_VAR,

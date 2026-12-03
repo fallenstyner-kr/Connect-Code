@@ -41,6 +41,13 @@ pub struct WebviewRenderer {
     captured: Option<Vec<Value>>,
 }
 
+fn cleanup_before_forced_exit() {
+    crate::tools::cancel_all_background_jobs();
+    if let Ok(mut mgr) = crate::p15_mcp_skill::shared_manager().try_lock() {
+        mgr.stop_all();
+    }
+}
+
 impl WebviewRenderer {
     pub fn new(settings: &Settings, host_language: &Option<String>) -> Self {
         let locale: String = host_language
@@ -91,7 +98,8 @@ impl WebviewRenderer {
 
     /// 원본 `ttyRenderer` 는 답을 stdout, 진행을 stderr 로 낸다 — 출력 규칙은 [`TtyOutput`].
     pub fn set_tty(&mut self, tty: bool) {
-        self.tty = tty.then(TtyOutput::default);
+        // 파이프 · 파일로 받는 stdout 은 지울 수 없는 실패 시도를 남기지 않게 차례가 끝날 때 쓴다.
+        self.tty = tty.then(|| TtyOutput::new(!std::io::IsTerminal::is_terminal(&std::io::stdout())));
     }
 
     fn write(&mut self, message: Value) {
@@ -105,7 +113,8 @@ impl WebviewRenderer {
                 .render(&message, &mut std::io::stdout(), &mut std::io::stderr())
                 .is_err()
             {
-                // 받는 쪽(파이프)이 닫혔다 — 아래 JSON 경로와 같이 끝낸다.
+                // 받는 쪽(파이프)이 닫혔다 — 아래 JSON 경로와 같이 정리 후 끝낸다.
+                cleanup_before_forced_exit();
                 std::process::exit(1);
             }
             return;
@@ -118,6 +127,7 @@ impl WebviewRenderer {
             // shortcut: 다음 이벤트를 쓸 때 검출한다 — 이벤트 없는 유휴 런은 검출이 지연된다.
             // 지연이 문제면 PID 폴링(B 안) 으로 승격.
             // eprintln 은 stderr 가 죽으면 패닉 — 여기선 그 경로이므로 조용히 끝난다 (exit code 가 신호).
+            cleanup_before_forced_exit();
             std::process::exit(1);
         }
     }

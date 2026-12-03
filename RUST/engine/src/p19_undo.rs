@@ -132,11 +132,14 @@ pub fn plan_restore<'a>(
             }
         })
         .collect();
-    // createdAt 내림차순 — 최신.
-    candidates
-        .iter()
-        .max_by(|a, b| a.created_at.cmp(&b.created_at))
-        .copied()
+    // undo 는 가장 최근에 만든 것부터. redo 는 그 반대 순서다 — 되돌린 것 중 가장 먼저 만든 것이
+    // 가장 나중에 되돌린 것이다(BUG-005: 최신을 고르면 중간 상태가 되거나 충돌로 막혔다).
+    let by_time = |a: &&&UndoCheckpoint, b: &&&UndoCheckpoint| a.created_at.cmp(&b.created_at);
+    if action == "redo" {
+        candidates.iter().min_by(by_time).copied()
+    } else {
+        candidates.iter().max_by(by_time).copied()
+    }
 }
 
 /// 충돌 판정 — 원본 `isConflict`.
@@ -310,9 +313,15 @@ mod tests {
         let u = plan_restore(&cps, "undo", None, |_| false);
         assert!(u.is_some());
         assert_eq!(u.unwrap().created_at, "2026-01-03T00:00:00Z");
-        // redo — 최신 undone.
+        // redo — 가장 나중에 되돌린 것(되돌린 것 중 가장 먼저 만든 것).
         let r = plan_restore(&cps, "redo", None, |_| false);
         assert!(r.is_some());
+        assert_eq!(r.unwrap().created_at, "2026-01-02T00:00:00Z");
+        let two_undone = vec![
+            cp(UndoStatus::Undone, "2026-01-03T00:00:00Z"),
+            cp(UndoStatus::Undone, "2026-01-02T00:00:00Z"),
+        ];
+        let r = plan_restore(&two_undone, "redo", None, |_| false);
         assert_eq!(r.unwrap().created_at, "2026-01-02T00:00:00Z");
         // session 필터 — 다른 세션만.
         let other = vec![cp(UndoStatus::Committed, "2026-01-01T00:00:00Z")];

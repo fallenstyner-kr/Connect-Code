@@ -74,9 +74,15 @@ pub fn truncate_oversized_tool_messages(messages: &mut [CompactMessage]) -> bool
     let mut changed = false;
     for msg in messages.iter_mut() {
         if msg.role == "tool" && msg.content.len() > MAX_TOOL_MSG_CHARS {
+            // 한글 등 멀티바이트 문자가 상한 바로 앞에 걸치면 그 중간을 자르게 되어 패닉한다
+            // (실사용 보고, 2026-12-03) — UTF-8 글자 경계로 내린다(`p11_runtime.rs` 등과 같은 관례).
+            let mut end = MAX_TOOL_MSG_CHARS;
+            while end > 0 && !msg.content.is_char_boundary(end) {
+                end -= 1;
+            }
             msg.content = format!(
                 "{}\n[...truncated: output exceeded context limit...]",
-                &msg.content[..MAX_TOOL_MSG_CHARS]
+                &msg.content[..end]
             );
             changed = true;
         }
@@ -166,10 +172,27 @@ impl ParallelAgentTaskStore {
 
     /// `.connect-code/agents.json` 에 현재 태스크 목록을 영속화한다.
     pub fn save(&self, workspace: &Path) {
+        static AGENTS_STORE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = AGENTS_STORE_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = workspace.join(".connect-code");
         if std::fs::create_dir_all(&dir).is_ok() {
             if let Ok(raw) = serde_json::to_string_pretty(&self.tasks) {
-                let _ = std::fs::write(dir.join("agents.json"), raw);
+                let path = dir.join("agents.json");
+                let tmp = path.with_extension(format!(
+                    "tmp.{}.{}",
+                    std::process::id(),
+                    uuid::Uuid::new_v4().simple()
+                ));
+                if std::fs::write(&tmp, &raw).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&path);
+                    if std::fs::rename(&tmp, &path).is_err() {
+                        let _ = std::fs::write(&path, &raw);
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
             }
         }
     }
@@ -419,6 +442,24 @@ mod tests {
         // 이미 작은 것 — 변경 없음.
         let mut msgs2 = vec![user("hi")];
         assert!(!truncate_oversized_tool_messages(&mut msgs2));
+    }
+
+    /// 실사용 재현(2026-12-03): 한글(3바이트) 등 멀티바이트 문자로 가득 찬 tool 출력은
+    /// `MAX_TOOL_MSG_CHARS` 바이트 위치가 글자 중간에 걸릴 확률이 높다 — 고치기 전에는
+    /// `byte index … is not a char boundary` 로 패닉했다.
+    #[test]
+    fn truncate_oversized_tool_message_on_multibyte_text_does_not_panic_on_a_utf8_boundary() {
+        let content = "가".repeat(MAX_TOOL_MSG_CHARS / 3 + 20);
+        assert!(content.len() > MAX_TOOL_MSG_CHARS);
+        let mut msgs = vec![CompactMessage {
+            role: "tool".into(),
+            content,
+            tool_call_ids: vec![],
+            tool_call_id: Some("t1".into()),
+        }];
+        assert!(truncate_oversized_tool_messages(&mut msgs));
+        assert!(msgs[0].content.contains("truncated"));
+        assert!(msgs[0].content.is_char_boundary(0)); // 잘린 본문이 여전히 유효한 UTF-8 이어야 한다.
     }
 
     #[test]

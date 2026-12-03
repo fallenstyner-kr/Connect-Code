@@ -49,13 +49,50 @@ window.ConnectFormatter = (() => {
     const html = escapeHtml(value);
     const lines = html.split(/\r?\n/);
     const out = [];
-    const renderInline = (s) => s
+    // `_기울임_` 은 낱말 앞뒤에서만 — `snake_case` · `__init__` · 주소 속의 밑줄은 글자다.
+    const emphasize = (s) => s
       .replace(/\*\*([^*\r\n]+)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[^*])\*([^*\r\n]+)\*(?!\*)/g, "$1<em>$2</em>")
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, (_, label, url) => {
+      .replace(/~~(?=[^\s~])([^~\r\n]*[^\s~])~~/g, "<del>$1</del>")
+      .replace(/(^|[\s([{;,.:!?])_(?![\s_])([^_\r\n]*[^\s_])_(?![\p{L}\p{N}_/\\])/gu, "$1<em>$2</em>");
+    const renderInline = (s) => {
+      // 링크는 먼저 떼어 둔다 — 주소 속의 `*` · `_` · `~` 가 강조로 바뀌면 주소가 달라진다.
+      const links = [];
+      const held = s.replace(/(!?)\[([^\]]*)\]\((https?:\/\/[^)]+)\)/g, (all, bang, label, url) => {
+        if (!bang && !label) return all;
         const safe = safeHttpUrl(url);
-        return safe ? `<a href="${safe}">${label}</a>` : label;
+        // 그림은 내려받지 않고 링크로 보인다 — 답을 읽는 것만으로 바깥에 요청이 나가면 안 된다.
+        const text = bang ? `🖼 ${label || url}` : emphasize(label);
+        links.push(safe ? `<a href="${safe}">${text}</a>` : text);
+        return `\u0001${links.length - 1}\u0001`;
       });
+      return emphasize(held).replace(/\u0001(\d+)\u0001/g, (_, i) => links[Number(i)] ?? "");
+    };
+    const listItem = /^(\s*)([-*+]|\d+\.)\s+(.*)$/;
+    // 들여쓴 항목은 바로 위 항목 안의 목록이 된다.
+    const renderList = (items) => {
+      let html = "";
+      const open = [];
+      const close = () => { html += `</li></${open.pop().tag}>`; };
+      for (const item of items) {
+        const tag = item.ordered ? "ol" : "ul";
+        while (open.length && item.indent < open[open.length - 1].indent) close();
+        let top = open[open.length - 1];
+        if (top && item.indent === top.indent && top.tag !== tag) {
+          close();
+          top = null;
+        }
+        if (!top || item.indent > top.indent) {
+          html += `<${tag} class="md-list">`;
+          open.push({ indent: item.indent, tag });
+        } else {
+          html += "</li>";
+        }
+        html += `<li>${renderInline(item.text)}`;
+      }
+      while (open.length) close();
+      return html;
+    };
     const isTableStart = (i) =>
       i + 1 < lines.length
       && lines[i].trim().startsWith("|")
@@ -116,22 +153,15 @@ window.ConnectFormatter = (() => {
         out.push(`<blockquote class="md-quote">${qLines.join("<br>")}</blockquote>`);
         continue;
       }
-      if (/^\s*[-*+]\s+/.test(ln)) {
+      if (listItem.test(ln)) {
         const items = [];
-        while (idx < lines.length && /^\s*[-*+]\s+/.test(lines[idx])) {
-          items.push(`<li>${renderInline(lines[idx].replace(/^\s*[-*+]\s+/, ""))}</li>`);
+        while (idx < lines.length) {
+          const found = lines[idx].match(listItem);
+          if (!found) break;
+          items.push({ indent: found[1].replace(/\t/g, "    ").length, ordered: /\d/.test(found[2]), text: found[3] });
           idx++;
         }
-        out.push(`<ul class="md-list">${items.join("")}</ul>`);
-        continue;
-      }
-      if (/^\s*\d+\.\s+/.test(ln)) {
-        const items = [];
-        while (idx < lines.length && /^\s*\d+\.\s+/.test(lines[idx])) {
-          items.push(`<li>${renderInline(lines[idx].replace(/^\s*\d+\.\s+/, ""))}</li>`);
-          idx++;
-        }
-        out.push(`<ol class="md-list">${items.join("")}</ol>`);
+        out.push(renderList(items));
         continue;
       }
       if (trimmed === "") {

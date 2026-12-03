@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -17,18 +18,55 @@ use std::time::Duration;
 const PROTOCOL_VERSION: i32 = 3;
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_LSP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// LSP 표준 프레이밍(`Content-Length: <바이트>\r\n\r\n` + 본문)으로 메시지 하나를 읽는다
+/// (SH-09, 코드감사 2026-12-01). 헤더 줄을 모두 읽을 때까지(빈 줄 전까지) 모으고
+/// `Content-Length`만 쓴다(그 외 헤더는 LSP 에서 쓰이지 않아 무시). `Ok(None)` 은 EOF.
+fn read_framed_message<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+    let mut content_length: Option<usize> = None;
+    loop {
+        let mut header_line = String::new();
+        if reader.read_line(&mut header_line)? == 0 {
+            return Ok(None); // EOF — 헤더를 읽다가 끝남.
+        }
+        let trimmed = header_line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break; // 헤더 구간의 끝(빈 줄).
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let Some(len) = content_length else {
+        // Content-Length 가 없는 메시지 — 규약 위반이니 본문 없이 건너뛴다(연결은 유지).
+        return Ok(Some(Vec::new()));
+    };
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("LSP Content-Length {len} exceeds limit {MAX_LSP_MESSAGE_BYTES}"),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    Ok(Some(body))
+}
 
 // ---------------------------------------------------------------- 어댑터
 
 /// LSP 서버 프로세스 + JSON-RPC 채널.
 pub struct LspAdapter {
     child: Mutex<Option<Child>>,
-    stdin: Mutex<Box<dyn Write + Send>>,
+    stdin: Arc<Mutex<Box<dyn Write + Send>>>,
+    next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
     last_stderr: Arc<Mutex<String>>,
     shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
-    /// 열린 문서 — `uri → text`.
-    open: Mutex<HashMap<String, String>>,
+    /// 열린 문서 — `uri → (version, text)` (`QA14-06`: 수정 후 `didChange` 전송).
+    open: Mutex<HashMap<String, (i32, String)>>,
 }
 
 impl LspAdapter {
@@ -42,6 +80,14 @@ impl LspAdapter {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // 사용자 보고(2026-12-03): 콘솔 서브시스템 LSP 서버(예: rust-analyzer)를 띄울 때
+        // 창이 깜빡였다 — `safe_git.rs`·`mcp.rs` 등과 같은 관례로 숨긴다.
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::Other, "no stdin")
@@ -69,28 +115,42 @@ impl LspAdapter {
                 }
             });
         }
+        let stdin_arc: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(stdin)));
         let p2 = Arc::clone(&pending);
+        let stdin_reply = Arc::clone(&stdin_arc);
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(line) => {
-                        let line = line.trim().to_string();
-                        if line.is_empty() {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_framed_message(&mut reader) {
+                    Ok(Some(body)) => {
+                        if body.is_empty() {
                             continue;
                         }
-                        let v: Value = match serde_json::from_str(&line) {
+                        let v: Value = match serde_json::from_slice(&body) {
                             Ok(v) => v,
                             Err(_) => continue,
                         };
-                        // 응답(id 있음) — pending 에 전달.
+                        if let Some(req_id) = v.get("id").filter(|_| v.get("method").is_some()).cloned() {
+                            // QA14-06: 서버→클라이언트 요청(`workspace/configuration` 등)은 pending 응답과 충돌시키지 않고
+                            // null 결과로 응답해 서버가 멈추지 않게 한다.
+                            let reply = json!({ "jsonrpc": "2.0", "id": req_id, "result": Value::Null }).to_string();
+                            let hdr = format!("Content-Length: {}\r\n\r\n", reply.len());
+                            if let Ok(mut s) = stdin_reply.lock() {
+                                let _ = s.write_all(hdr.as_bytes());
+                                let _ = s.write_all(reply.as_bytes());
+                                let _ = s.flush();
+                            }
+                            continue;
+                        }
+                        // 응답(id 있음 & method 없음) — pending 에 전달.
                         if let Some(id) = v.get("id").and_then(|i| i.as_u64()) {
-                            if let Some(tx) = p2.lock().unwrap().remove(&id) {
+                            if let Some(tx) = p2.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
                                 let _ = tx.send(v);
                             }
                         }
                         // 알림(publishDiagnostics 등) — id 없음. 무시(단순 구현).
                     }
+                    Ok(None) => break, // EOF.
                     Err(_) => break,
                 }
                 if shutdown_rx.try_recv().is_ok() {
@@ -99,12 +159,13 @@ impl LspAdapter {
             }
             // BUG-017: stdout EOF(프로세스 조기 종료) 시 대기 중인 모든 요청의 Sender 를 즉시 drop 해
             // 30초 타임아웃을 기다리지 않고 Disconnected 오류를 반환하게 한다.
-            p2.lock().unwrap().clear();
+            p2.lock().unwrap_or_else(|e| e.into_inner()).clear();
         });
 
         let adapter = LspAdapter {
             child: Mutex::new(Some(child)),
-            stdin: Mutex::new(Box::new(stdin)),
+            stdin: stdin_arc,
+            next_id: AtomicU64::new(1),
             pending,
             last_stderr,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
@@ -145,15 +206,12 @@ impl LspAdapter {
                 }
             }
         }
-        let id = {
-            let p = self.pending.lock().unwrap();
-            p.len() as u64 + 1
-        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if let Err(error) = self.write_line(&msg) {
-            self.pending.lock().unwrap().remove(&id);
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(error);
         }
         match rx.recv_timeout(timeout) {
@@ -165,11 +223,11 @@ impl LspAdapter {
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 Err(self.exit_message())
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 let err_detail = self
                     .last_stderr
                     .lock()
@@ -226,12 +284,18 @@ impl LspAdapter {
     }
 
     fn write_line(&self, msg: &Value) -> Result<(), String> {
-        let line = msg.to_string();
+        // SH-09(코드감사 2026-12-01): LSP 표준 프레이밍은 `Content-Length: <바이트>\r\n\r\n`
+        // + 본문이다 — 개행 구분 JSON 이 아니다. `rust-analyzer` 등 실제 LSP 서버는 이
+        // 헤더가 없는 메시지를 이해하지 못해, 실제 호출마다 응답을 못 받고 매번
+        // `REQUEST_TIMEOUT`(30초)까지 멈췄다. 가짜 스크립트 서버로 하는 시험은 이 규약을
+        // 몰라도 되게 짜여 있어 이 결함이 드러나지 않았다.
+        let body = msg.to_string();
+        let header = format!("Content-Length: {}\r\n\r\n", body.as_bytes().len());
         let written = {
-            let mut stdin = self.stdin.lock().unwrap();
+            let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
             stdin
-                .write_all(line.as_bytes())
-                .and_then(|_| stdin.write_all(b"\n"))
+                .write_all(header.as_bytes())
+                .and_then(|_| stdin.write_all(body.as_bytes()))
                 .and_then(|_| stdin.flush())
         };
         // 서버가 죽어 파이프가 닫힌 것이면 운영체제 오류 번호가 아니라 원인을 알린다 (BUG-015).
@@ -245,31 +309,54 @@ impl LspAdapter {
         })
     }
 
-    /// 문서 열기 — `didOpen`(첫 요청 전에).
+    /// 문서 열기 또는 변경 통지 — 이미 열린 파일이 수정됐으면 `didChange` 를 보낸다 (`QA14-06`).
     fn ensure_open(&self, path: &str, cwd: &Path) -> Result<String, String> {
         let abs = cwd.join(path);
         let text = std::fs::read_to_string(&abs)
             .map_err(|e| format!("cannot read {path}: {e}"))?;
         let uri = path_to_uri(&abs);
-        let mut open = self.open.lock().unwrap();
-        if !open.contains_key(&uri) {
-            open.insert(uri.clone(), text.clone());
-            self.notify(
-                "textDocument/didOpen",
-                &json!({
-                    "textDocument": { "uri": uri, "text": text, "version": 1, "languageId": "rust" }
-                }),
-            )?;
+        let action = {
+            let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+            match open.get_mut(&uri) {
+                None => {
+                    open.insert(uri.clone(), (1, text.clone()));
+                    Some((1, false))
+                }
+                Some((ver, prev_text)) if *prev_text != text => {
+                    *ver += 1;
+                    *prev_text = text.clone();
+                    Some((*ver, true))
+                }
+                Some(_) => None,
+            }
+        };
+        if let Some((ver, is_change)) = action {
+            if is_change {
+                self.notify(
+                    "textDocument/didChange",
+                    &json!({
+                        "textDocument": { "uri": uri, "version": ver },
+                        "contentChanges": [{ "text": text }]
+                    }),
+                )?;
+            } else {
+                self.notify(
+                    "textDocument/didOpen",
+                    &json!({
+                        "textDocument": { "uri": uri, "text": text, "version": ver, "languageId": "rust" }
+                    }),
+                )?;
+            }
         }
         Ok(uri)
     }
 
     pub fn shutdown(&self) {
         let _ = self.notify("exit", &json!({}));
-        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
+        if let Some(tx) = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = tx.send(());
         }
-        if let Some(mut child) = self.child.lock().unwrap().take() {
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -307,7 +394,7 @@ where
     F: FnOnce(&LspAdapter) -> Result<Value, String>,
 {
     let guard = global_adapter();
-    let mut g = guard.lock().unwrap();
+    let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
     let dead = g
         .as_ref()
         .and_then(|a| a.child.lock().ok())
@@ -319,6 +406,15 @@ where
     if g.is_none() {
         match LspAdapter::spawn("rust-analyzer", &[], cwd) {
             Ok(a) => {
+                let dead_now = a
+                    .child
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.as_mut().and_then(|ch| ch.try_wait().ok().flatten()))
+                    .is_some();
+                if dead_now {
+                    return Err(a.exit_message());
+                }
                 g.replace(a);
             }
             Err(e) => {
@@ -329,6 +425,11 @@ where
         }
     }
     f(g.as_ref().unwrap())
+}
+
+/// 이 호출이 언어 서버를 시작하는가 — 아니면 승인을 묻지 않는다.
+pub(crate) fn starts_server(input: &Value) -> bool {
+    ensure_rust_lsp_target(input).is_ok()
 }
 
 fn ensure_rust_lsp_target(input: &Value) -> Result<(), String> {
@@ -355,8 +456,29 @@ fn position(input: &Value) -> (u64, u64) {
     )
 }
 
+/// 각 줄이 시작하는 바이트 오프셋 — DL-07(코드감사 2026-12-01): 예전엔 `content.lines()`
+/// 로 쪼갠(그래서 `\r`이 빠진) 줄 길이에 구분자를 `+1`(`\n` 고정)로 더해 CRLF 파일에서는
+/// 줄 수만큼 오프셋이 밀렸다. 원본 바이트를 그대로 스캔해 실제 구분자 길이(1 또는 2)를
+/// 세면 LF/CRLF 어느 쪽이든 정확하다.
+fn line_start_byte_offsets(content: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (i, b) in content.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
 /// `WorkspaceEdit` 의 `changes` 를 파일에 적용한다. 변경된 파일 목록 반환.
-fn apply_workspace_edit(edit: &Value, cwd: &Path) -> Vec<String> {
+///
+/// DL-07(코드감사 2026-12-01): 예전엔 반복마다 **원본 `content`를 다시 복제**해 한 건만
+/// 치환하고 그 결과를 그대로 `lines`에 덮어썼다 — 한 파일에 2곳 이상 바꿀 때 마지막
+/// 반복(맨 앞쪽 위치)의 결과만 남고 그 전 모든 치환이 사라졌다. 이제는 누적 버퍼
+/// 위에서 뒤(나중 줄)에서부터 차례로 치환해 전부 남긴다 — 아직 처리하지 않은(앞쪽)
+/// 오프셋은 뒤쪽 치환으로 흔들리지 않으므로 다시 계산할 필요가 없다. `lines()`/`join`
+/// 재구성도 걷어내 CRLF 줄바꿈이 파일 전체에서 LF 로 뒤바뀌는 일도 없앴다.
+fn apply_workspace_edit(edit: &Value, cwd: &Path, mut undo: Option<&mut crate::undo::UndoManager>) -> Vec<String> {
     let mut changed = Vec::new();
     if let Some(changes) = edit["changes"].as_object() {
         for (uri, edits) in changes {
@@ -365,43 +487,66 @@ fn apply_workspace_edit(edit: &Value, cwd: &Path) -> Vec<String> {
                 .or_else(|| uri.strip_prefix("file://"))
                 .unwrap_or(uri);
             let path = PathBuf::from(p);
-            let content = match std::fs::read_to_string(&path) {
+            let mut buf = match std::fs::read_to_string(&path) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-            // 위치 내림차순 — 앞 변경이 뒤 위치를 흐리지 않게.
+            let line_starts = line_start_byte_offsets(&buf);
             let mut sorted: Vec<&Value> = edits.as_array().map(|a| a.iter().collect()).unwrap_or_default();
+            // 위치 내림차순(줄 → 칸) — 뒤쪽 변경을 먼저 적용해 아직 처리하지 않은 앞쪽
+            // 오프셋이 흔들리지 않게 한다.
             sorted.sort_by(|a, b| {
-                b["range"]["start"]["line"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .cmp(&a["range"]["start"]["line"].as_u64().unwrap_or(0))
+                let bl = b["range"]["start"]["line"].as_u64().unwrap_or(0);
+                let al = a["range"]["start"]["line"].as_u64().unwrap_or(0);
+                bl.cmp(&al).then_with(|| {
+                    let bc = b["range"]["start"]["character"].as_u64().unwrap_or(0);
+                    let ac = a["range"]["start"]["character"].as_u64().unwrap_or(0);
+                    bc.cmp(&ac)
+                })
             });
+            let rel = relative_path_str(&path, cwd);
+            if let Some(u) = undo.as_deref_mut() {
+                u.record_before(&rel);
+            }
+            let mut any_applied = false;
             for e in sorted {
                 let sl = e["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
                 let sc = e["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
                 let el = e["range"]["end"]["line"].as_u64().unwrap_or(0) as usize;
                 let ec = e["range"]["end"]["character"].as_u64().unwrap_or(0) as usize;
-                if sl >= lines.len() {
+                let (Some(&line_start_s), Some(&line_start_e)) = (line_starts.get(sl), line_starts.get(el)) else {
                     continue;
-                }
-                let start = lines[..sl].iter().map(|l| l.len() + 1).sum::<usize>() + sc;
-                let end = lines[..el].iter().map(|l| l.len() + 1).sum::<usize>() + ec;
+                };
+                let start = line_start_s + sc;
+                let end = line_start_e + ec;
                 let text = e["newText"].as_str().unwrap_or("");
-                if start <= content.len() && end <= content.len() && start <= end {
-                    let mut new = content.clone();
-                    new.replace_range(start..end, text);
-                    lines = new.lines().map(|s| s.to_string()).collect();
+                if start <= end
+                    && end <= buf.len()
+                    && buf.is_char_boundary(start)
+                    && buf.is_char_boundary(end)
+                {
+                    buf.replace_range(start..end, text);
+                    any_applied = true;
                 }
             }
-            if std::fs::write(&path, lines.join("\n")).is_ok() {
+            if any_applied && std::fs::write(&path, &buf).is_ok() {
                 changed.push(uri.clone());
+                if let Some(u) = undo.as_deref_mut() {
+                    u.record_after(&rel);
+                }
+            } else if let Some(u) = undo.as_deref_mut() {
+                u.discard_file_if_unchanged(&rel);
             }
         }
     }
-    let _ = cwd;
     changed
+}
+
+/// Undo 기록은 작업공간 기준 상대 경로를 쓴다(`write_targets_of`가 쓰는 것과 같은 규칙).
+fn relative_path_str(path: &Path, cwd: &Path) -> String {
+    path.strip_prefix(cwd)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.to_string_lossy().into_owned())
 }
 
 // ---------------------------------------------------------------- 도구
@@ -413,7 +558,7 @@ pub fn lsp_query(input: &Value, cwd: &Path) -> ToolResult {
         "diagnostics" => lsp_diagnostics(input, cwd),
         "definition" => lsp_goto_definition(input, cwd),
         "references" => lsp_find_references(input, cwd),
-        "rename" => lsp_rename(input, cwd),
+        "rename" => lsp_rename(input, cwd, None),
         "prepareRename" => lsp_prepare_rename(input, cwd),
         "symbols" => lsp_symbols(input, cwd),
         other => Err(format!("unknown lsp action: {other}")),
@@ -446,9 +591,13 @@ pub fn lsp_prepare_rename(input: &Value, cwd: &Path) -> Result<Value, String> {
 }
 
 /// `lsp_rename` — 리네임 적용(전역 어댑터).
-pub fn lsp_rename(input: &Value, cwd: &Path) -> Result<Value, String> {
+///
+/// DL-07(코드감사 2026-12-01): `undo`를 넘기면 바뀌는 각 파일에 before/after 스냅샷을
+/// 남겨 `/undo`로 되돌릴 수 있다 — 어떤 파일이 바뀔지는 LSP 서버가 `WorkspaceEdit`를
+/// 계산해야 알 수 있어(입력엔 위치 하나뿐) `write_file`류처럼 호출 전에 미리 알 수 없다.
+pub fn lsp_rename(input: &Value, cwd: &Path, undo: Option<&mut crate::undo::UndoManager>) -> Result<Value, String> {
     ensure_rust_lsp_target(input)?;
-    with_adapter(cwd, |a| rename(a, input, cwd))
+    with_adapter(cwd, |a| rename(a, input, cwd, undo))
 }
 
 /// `lsp_symbols` — 문서 심볼(전역 어댑터).
@@ -523,7 +672,12 @@ pub fn prepare_rename(a: &LspAdapter, input: &Value, cwd: &Path) -> Result<Value
 }
 
 /// 리네임 적용 — `textDocument/rename` → `WorkspaceEdit` → 파일 쓰기.
-pub fn rename(a: &LspAdapter, input: &Value, cwd: &Path) -> Result<Value, String> {
+pub fn rename(
+    a: &LspAdapter,
+    input: &Value,
+    cwd: &Path,
+    undo: Option<&mut crate::undo::UndoManager>,
+) -> Result<Value, String> {
     let path = input["path"].as_str().ok_or("missing path")?;
     let new_name = input["new_name"]
         .as_str()
@@ -539,7 +693,7 @@ pub fn rename(a: &LspAdapter, input: &Value, cwd: &Path) -> Result<Value, String
             "newName": new_name
         }),
     )?;
-    let changed = apply_workspace_edit(&edit, cwd);
+    let changed = apply_workspace_edit(&edit, cwd, undo);
     Ok(json!({ "path": path, "newName": new_name, "changedFiles": changed }))
 }
 
@@ -583,13 +737,81 @@ impl ToolResult {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sh09_read_framed_message_parses_content_length_and_handles_eof() {
+        let msg1 = b"{\"id\":1,\"a\":2}";
+        let msg2 = b"{\"b\":3}";
+        let raw = format!(
+            "Content-Length: {}\r\n\r\n{}Content-Length: {}\r\n\r\n{}",
+            msg1.len(),
+            String::from_utf8_lossy(msg1),
+            msg2.len(),
+            String::from_utf8_lossy(msg2),
+        );
+        let mut cursor = std::io::Cursor::new(raw.into_bytes());
+        let first = read_framed_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(first, msg1);
+        // 다음 메시지의 헤더부터 정확히 이어 읽는다 — 앞 메시지의 바이트가 섞여 들지 않는다.
+        let second = read_framed_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(second, msg2);
+        let eof = read_framed_message(&mut cursor).unwrap();
+        assert!(eof.is_none(), "empty stream must report EOF, not hang or error");
+    }
+
+    #[test]
+    fn sh09_read_framed_message_is_case_insensitive_and_ignores_other_headers() {
+        let raw = b"Content-Type: application/vscode-jsonrpc\r\ncontent-length: 7\r\n\r\n{\"x\":1}";
+        let mut cursor = std::io::Cursor::new(raw.to_vec());
+        let msg = read_framed_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(msg, b"{\"x\":1}");
+    }
+
     fn fake_lsp_script() -> PathBuf {
+        // SH-09(코드감사 2026-12-01): 실제 `rust-analyzer`와 같은 LSP 표준 프레이밍
+        // (`Content-Length: <바이트>\r\n\r\n` + 본문)으로 읽고 쓴다 — 개행 구분 JSON 을
+        // 쓰던 예전 가짜 서버는 실제 서버가 겪는 타임아웃 결함을 시험에서 숨겼다.
         let script = r#"$stdin = [System.Console]::OpenStandardInput()
 $stdout = [System.Console]::OpenStandardOutput()
-$reader = New-Object System.IO.StreamReader($stdin, [System.Text.Encoding]::UTF8)
-while ($null -ne ($line = $reader.ReadLine())) {
-  if ([string]::IsNullOrEmpty($line)) { continue }
-  try { $req = $line | ConvertFrom-Json } catch { continue }
+
+function Read-HeaderLine {
+  $bytes = New-Object System.Collections.Generic.List[byte]
+  while ($true) {
+    $b = $stdin.ReadByte()
+    if ($b -eq -1) { return $null }
+    if ($b -eq 10) { break }
+    if ($b -ne 13) { $bytes.Add([byte]$b) }
+  }
+  return [System.Text.Encoding]::ASCII.GetString($bytes.ToArray())
+}
+
+function Write-Framed($obj) {
+  $json = $obj | ConvertTo-Json -Compress -Depth 10
+  $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+  $header = "Content-Length: $($bodyBytes.Length)`r`n`r`n"
+  $headerBytes = [System.Text.Encoding]::ASCII.GetBytes($header)
+  $stdout.Write($headerBytes, 0, $headerBytes.Length)
+  $stdout.Write($bodyBytes, 0, $bodyBytes.Length)
+  $stdout.Flush()
+}
+
+while ($true) {
+  $contentLength = 0
+  while ($true) {
+    $line = Read-HeaderLine
+    if ($null -eq $line) { exit }
+    if ($line -eq '') { break }
+    if ($line -match '^[Cc]ontent-[Ll]ength:\s*(\d+)') { $contentLength = [int]$Matches[1] }
+  }
+  if ($contentLength -le 0) { continue }
+  $buf = New-Object byte[] $contentLength
+  $read = 0
+  while ($read -lt $contentLength) {
+    $n = $stdin.Read($buf, $read, $contentLength - $read)
+    if ($n -le 0) { exit }
+    $read += $n
+  }
+  $bodyStr = [System.Text.Encoding]::UTF8.GetString($buf)
+  try { $req = $bodyStr | ConvertFrom-Json } catch { continue }
   $id = $req.id
   $result = $null
   $m = $req.method
@@ -611,10 +833,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
     $result = @(@{ name = 'fn main'; kind = 12 })
   }
   if ($null -ne $id) {
-    $out = @{ jsonrpc = '2.0'; id = $id; result = $result } | ConvertTo-Json -Compress -Depth 10
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($out + "`n")
-    $stdout.Write($bytes, 0, $bytes.Length)
-    $stdout.Flush()
+    Write-Framed(@{ jsonrpc = '2.0'; id = $id; result = $result })
   }
 }
 "#;
@@ -653,12 +872,87 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let syms = symbols(&a, &json!({ "path": "main.rs" }), &cwd).unwrap();
         assert_eq!(syms["count"], 1);
         // rename — 파일 적용.
-        let rn = rename(&a, &json!({ "path": "main.rs", "line": 1, "column": 4, "newName": "fn renamed" }), &cwd).unwrap();
+        let rn = rename(&a, &json!({ "path": "main.rs", "line": 1, "column": 4, "newName": "fn renamed" }), &cwd, None).unwrap();
         assert_eq!(rn["changedFiles"].as_array().unwrap().len(), 1);
         let content = std::fs::read_to_string(cwd.join("main.rs")).unwrap();
         assert!(content.contains("renamed"));
         a.shutdown();
         let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn dl07_apply_workspace_edit_keeps_every_edit_in_the_same_file() {
+        // DL-07(코드감사 2026-12-01): 예전엔 반복마다 원본을 다시 복제해 한 건만 치환하고
+        // 그 결과를 통째로 덮어써, 같은 파일 안의 여러 변경 중 마지막(맨 앞쪽 위치)
+        // 것만 남고 나머지는 사라졌다.
+        let cwd = std::env::temp_dir().join(format!("connect-lsp-multi-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("a.rs");
+        std::fs::write(&file, "let old = 1;\nprintln!(\"{}\", old);\nlet y = old + 1;\n").unwrap();
+        let uri = format!("file:///{}", file.to_string_lossy().replace('\\', "/"));
+        // 세 군데 모두 "old" → "new_name" 로 바꾸는 WorkspaceEdit (서로 다른 줄).
+        let edit = json!({ "changes": { uri.clone(): [
+            { "range": { "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 7 } }, "newText": "new_name" },
+            { "range": { "start": { "line": 1, "character": 15 }, "end": { "line": 1, "character": 18 } }, "newText": "new_name" },
+            { "range": { "start": { "line": 2, "character": 8 }, "end": { "line": 2, "character": 11 } }, "newText": "new_name" },
+        ] } });
+        let changed = apply_workspace_edit(&edit, &cwd, None);
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            content,
+            "let new_name = 1;\nprintln!(\"{}\", new_name);\nlet y = new_name + 1;\n",
+            "all three occurrences must survive, not just one"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn dl07_apply_workspace_edit_computes_correct_offsets_on_crlf_files() {
+        // DL-07(코드감사 2026-12-01): `content.lines()`는 `\r\n`을 떼는데 오프셋 계산은
+        // `+1`(`\n` 가정)로 고정해 더해, CRLF 파일에서는 줄 번호만큼 바이트 오프셋이
+        // 밀려 엉뚱한 자리가 잘리거나(패닉) 파일이 깨졌다.
+        let cwd = std::env::temp_dir().join(format!("connect-lsp-crlf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("b.rs");
+        // CRLF 줄바꿈 — 3번째 줄(인덱스 2)의 "old"를 바꾼다.
+        std::fs::write(&file, "fn one() {}\r\nfn two() {}\r\nlet old = 1;\r\n").unwrap();
+        let uri = format!("file:///{}", file.to_string_lossy().replace('\\', "/"));
+        let edit = json!({ "changes": { uri: [
+            { "range": { "start": { "line": 2, "character": 4 }, "end": { "line": 2, "character": 7 } }, "newText": "renamed" },
+        ] } });
+        let changed = apply_workspace_edit(&edit, &cwd, None);
+        assert_eq!(changed.len(), 1);
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            content,
+            "fn one() {}\r\nfn two() {}\r\nlet renamed = 1;\r\n",
+            "CRLF offset must land on \"old\", and CRLF endings must survive elsewhere"
+        );
+    }
+
+    #[test]
+    fn dl07_apply_workspace_edit_records_undo_snapshots() {
+        // DL-07(코드감사 2026-12-01): `lsp_rename`은 Undo 추적이 전혀 없어 `/undo`로
+        // 되돌릴 수 없었다 — before/after 스냅샷이 열린 체크포인트에 남는지 확인한다.
+        let cwd = std::env::temp_dir().join(format!("connect-lsp-undo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("c.rs");
+        std::fs::write(&file, "let old = 1;\n").unwrap();
+        let uri = format!("file:///{}", file.to_string_lossy().replace('\\', "/"));
+        let edit = json!({ "changes": { uri: [
+            { "range": { "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 7 } }, "newText": "renamed" },
+        ] } });
+        let mut undo = crate::undo::UndoManager::new(&cwd);
+        undo.start_prompt();
+        let changed = apply_workspace_edit(&edit, &cwd, Some(&mut undo));
+        assert_eq!(changed.len(), 1);
+        let cps = undo.checkpoints();
+        let cp = cps.last().expect("an open checkpoint must exist");
+        let snap = cp.files.iter().find(|f| f.path == "c.rs").expect("c.rs must have a snapshot");
+        assert_eq!(snap.before.as_deref(), Some("let old = 1;\n"), "before snapshot must be the pre-rename content");
+        assert_eq!(snap.after.as_deref(), Some("let renamed = 1;\n"), "after snapshot must be the post-rename content");
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
@@ -711,6 +1005,33 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let res = lsp_diagnostics(&json!({ "path": "sample.py" }), &cwd);
         assert!(res.is_err());
         assert!(t0.elapsed() < Duration::from_millis(500), "expected fast failure, took {:?}", t0.elapsed());
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn qa14_rejects_oversized_content_length_and_tracks_did_change() {
+        let raw = format!("Content-Length: {}\r\n\r\n", MAX_LSP_MESSAGE_BYTES + 1);
+        let mut cursor = std::io::Cursor::new(raw.as_bytes());
+        let err = read_framed_message(&mut cursor).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // ensure_open tracks (version, text) cleanly in memory when file changes.
+        let cwd = std::env::temp_dir().join(format!("connect-lsp-chg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let rs = cwd.join("m.rs");
+        std::fs::write(&rs, "fn a() {}\n").unwrap();
+        let (command, flag) = if cfg!(windows) { ("cmd", "/c") } else { ("sh", "-c") };
+        let a = LspAdapter::spawn(command, &[flag.into(), "more".into()], &cwd).unwrap();
+        assert_eq!(a.next_id.fetch_add(1, Ordering::Relaxed), 2);
+        assert_eq!(a.next_id.fetch_add(1, Ordering::Relaxed), 3);
+        let _ = a.ensure_open("m.rs", &cwd);
+        std::fs::write(&rs, "fn b() {}\n").unwrap();
+        let _ = a.ensure_open("m.rs", &cwd);
+        let uri = path_to_uri(&cwd.join("m.rs"));
+        let open = a.open.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(open.get(&uri).map(|(v, t)| (*v, t.as_str())), Some((2, "fn b() {}\n")));
+        drop(open);
+        a.shutdown();
         let _ = std::fs::remove_dir_all(&cwd);
     }
 }

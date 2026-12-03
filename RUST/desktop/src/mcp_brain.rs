@@ -176,19 +176,19 @@ pub fn parse_args_text(raw: &str) -> Vec<String> {
 pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
     let name = m["name"].as_str().unwrap_or("").trim();
     if name.is_empty() {
-        return Err("MCP 서버 이름을 입력하세요.".to_string());
+        return Err(tr!("MCP 서버 이름을 입력하세요.", "Enter an MCP server name."));
     }
     let transport = m["transport"].as_str().unwrap_or("stdio").trim();
     if !matches!(transport, "stdio" | "http") {
-        return Err(format!("지원하지 않는 전송 방식입니다: {transport}"));
+        return Err(tr!("지원하지 않는 전송 방식입니다: {transport}", "Unsupported transport: {transport}"));
     }
     let command = m["command"].as_str().unwrap_or("").trim();
     let url = m["url"].as_str().unwrap_or("").trim();
     if transport == "stdio" && command.is_empty() {
-        return Err("stdio 방식은 실행 명령(command)을 입력해야 합니다.".to_string());
+        return Err(tr!("stdio 방식은 실행 명령(command)을 입력해야 합니다.", "The stdio transport needs a command."));
     }
     if transport == "http" && !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("http 방식은 http:// 또는 https:// 로 시작하는 URL 을 입력해야 합니다.".to_string());
+        return Err(tr!("http 방식은 http:// 또는 https:// 로 시작하는 URL 을 입력해야 합니다.", "The http transport needs a URL starting with http:// or https://."));
     }
     let args: Vec<String> = if let Some(a) = m["args"].as_array() {
         a.iter().filter_map(|v| v.as_str().map(String::from)).collect()
@@ -200,6 +200,8 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
     let enabled = m["enabled"].as_bool().unwrap_or(true);
     let timeout_ms = m["requestTimeoutMs"].as_u64();
 
+    // DL-09(코드감사 2026-12-01): 읽기~쓰기 전체를 잠근다.
+    let _guard = crate::config_file::lock();
     let mut cfg = read_cfg(config_file);
     if !cfg["integrations"].is_object() {
         cfg["integrations"] = json!({});
@@ -220,35 +222,59 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
             && (orig.is_empty() || !existing.eq_ignore_ascii_case(orig))
     });
     if duplicate_exists && !overwrite {
-        return Err(format!(
-            "이미 같은 이름의 MCP 서버가 존재합니다: '{name}'. 다른 이름을 입력하거나 기존 서버를 수정하세요."
+        return Err(tr!("이미 같은 이름의 MCP 서버가 존재합니다: '{name}'. 다른 이름을 입력하거나 기존 서버를 수정하세요.", "An MCP server named '{name}' already exists. Use another name or edit the existing server."
         ));
     }
+    // DL-01(코드감사 2026-12-01): 기존에는 여기서 7개 필드만으로 완전히 새 객체를 만들어 밀어
+    // 넣었기 때문에, 폼이 다루지 않는 `env`/`headers`/`cwd`/`label` 등은 매 저장마다 무경고로
+    // 사라졌다 — 수정 전 기존 항목을 먼저 찾아 그 객체를 베이스로 쓰고, 이 함수가 아는 필드만
+    // 덮어쓴다. `m` 이 `env`/`headers`/`cwd`/`label` 을 실제로 보내는 경로(향후 대시보드 확장)는
+    // 여전히 그 값으로 덮어써 수정할 수 있다.
+    let existing = servers
+        .iter()
+        .find(|s| {
+            let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("").trim();
+            let matches_orig = !orig.is_empty() && n.eq_ignore_ascii_case(orig);
+            let matches_self = orig.is_empty() && n.eq_ignore_ascii_case(name);
+            matches_orig || matches_self
+        })
+        .cloned();
     servers.retain(|s| {
         let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("").trim();
         let remove_orig = !orig.is_empty() && n.eq_ignore_ascii_case(orig);
         let remove_dup = overwrite && n.eq_ignore_ascii_case(name);
         !(remove_orig || remove_dup)
     });
-    let mut entry = json!({
-        "id": name,
-        "name": name,
-        "transport": transport,
-        "command": command,
-        "args": args,
-        "url": url,
-        "enabled": enabled,
-    });
+    let mut entry = existing.unwrap_or_else(|| json!({}));
+    if !entry.is_object() {
+        entry = json!({});
+    }
+    entry["id"] = json!(name);
+    entry["name"] = json!(name);
+    entry["transport"] = json!(transport);
+    entry["command"] = json!(command);
+    entry["args"] = json!(args);
+    entry["url"] = json!(url);
+    entry["enabled"] = json!(enabled);
     if let Some(t) = timeout_ms {
         entry["requestTimeoutMs"] = json!(t);
     }
+    for extra in ["env", "headers", "cwd", "label"] {
+        if let Some(v) = m.get(extra) {
+            if !v.is_null() {
+                entry[extra] = v.clone();
+            }
+        }
+    }
     servers.push(entry);
     cfg["integrations"]["mcp"]["servers"] = Value::Array(servers);
-    std::fs::write(config_file, cfg.to_string()).map_err(|e| e.to_string())?;
+    crate::config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
+    drop(_guard);
     Ok(mcp_view(config_file))
 }
 
 pub fn mcp_toggle_server(config_file: &str, name: &str, enabled: bool) -> Result<Value, String> {
+    let _guard = crate::config_file::lock();
     let mut cfg = read_cfg(config_file);
     if let Some(servers) = cfg["integrations"]["mcp"]["servers"].as_array_mut() {
         for s in servers.iter_mut() {
@@ -258,11 +284,13 @@ pub fn mcp_toggle_server(config_file: &str, name: &str, enabled: bool) -> Result
             }
         }
     }
-    std::fs::write(config_file, cfg.to_string()).map_err(|e| e.to_string())?;
+    crate::config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
+    drop(_guard);
     Ok(mcp_view(config_file))
 }
 
 pub fn mcp_set_global_enabled(config_file: &str, enabled: bool) -> Result<Value, String> {
+    let _guard = crate::config_file::lock();
     let mut cfg = read_cfg(config_file);
     if !cfg["integrations"].is_object() {
         cfg["integrations"] = json!({});
@@ -271,11 +299,13 @@ pub fn mcp_set_global_enabled(config_file: &str, enabled: bool) -> Result<Value,
         cfg["integrations"]["mcp"] = json!({});
     }
     cfg["integrations"]["mcp"]["enabled"] = json!(enabled);
-    std::fs::write(config_file, cfg.to_string()).map_err(|e| e.to_string())?;
+    crate::config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
+    drop(_guard);
     Ok(mcp_view(config_file))
 }
 
 pub fn mcp_delete_server(config_file: &str, name: &str) -> Result<Value, String> {
+    let _guard = crate::config_file::lock();
     let mut cfg = read_cfg(config_file);
     if let Some(servers) = cfg["integrations"]["mcp"]["servers"].as_array_mut() {
         servers.retain(|s| {
@@ -283,7 +313,8 @@ pub fn mcp_delete_server(config_file: &str, name: &str) -> Result<Value, String>
             n != name
         });
     }
-    std::fs::write(config_file, cfg.to_string()).map_err(|e| e.to_string())?;
+    crate::config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
+    drop(_guard);
     Ok(mcp_view(config_file))
 }
 
@@ -490,7 +521,7 @@ pub fn brain_read_note(config_file: &str, workspace: &str, rel_path: &str) -> Re
     if let Some(vid) = rel_path.strip_prefix("vault:") {
         let vault = connect_engine::brain::BrainVault::load(Path::new(workspace));
         let Some(note) = vault.get(vid) else {
-            return Err(format!("노트를 찾을 수 없습니다: {vid}"));
+            return Err(tr!("노트를 찾을 수 없습니다: {vid}", "Note not found: {vid}"));
         };
         return Ok(json!({
             "ok": true,
@@ -503,12 +534,12 @@ pub fn brain_read_note(config_file: &str, workspace: &str, rel_path: &str) -> Re
     }
     let root = resolve_vault_root(config_file, workspace);
     let canon_root = std::fs::canonicalize(&root)
-        .map_err(|_| format!("볼트 폴더를 찾을 수 없습니다: {}", root.display()))?;
+        .map_err(|_| tr!("볼트 폴더를 찾을 수 없습니다: {}", "Vault folder not found: {}", root.display()))?;
     let target = canon_root.join(rel_path.trim_start_matches(['/', '\\']));
     let canon = std::fs::canonicalize(&target)
-        .map_err(|_| format!("노트 파일을 찾을 수 없습니다: {rel_path}"))?;
+        .map_err(|_| tr!("노트 파일을 찾을 수 없습니다: {rel_path}", "Note file not found: {rel_path}"))?;
     if !canon.starts_with(&canon_root) {
-        return Err("볼트 폴더 밖의 파일은 읽을 수 없습니다.".to_string());
+        return Err(tr!("볼트 폴더 밖의 파일은 읽을 수 없습니다.", "Files outside the vault folder cannot be read."));
     }
     let content = std::fs::read_to_string(&canon).map_err(|e| e.to_string())?;
     Ok(json!({
@@ -527,11 +558,23 @@ pub fn brain_save_note(
     title: &str,
     content: &str,
 ) -> Result<Value, String> {
+    // DL-11(코드감사 2026-12-01): `brain_read_note`가 받는 `vault:<id>` 경로를 이 함수는
+    // 전혀 모르고 일반 파일 경로로 처리했다 — `:` 가 금지 문자라 `sanitize_name`이
+    // `vault-<id>.md`라는 별도 파일을 새로 만들고, 사용자가 실제로 고치고 있던 원본
+    // vault 노트는 전혀 안 바뀐 채 남았다("저장했는데 안 바뀜").
+    if let Some(vid) = rel_path.strip_prefix("vault:") {
+        let mut vault = connect_engine::brain::BrainVault::load(Path::new(workspace));
+        let tags = vault.get(vid).map(|n| n.tags.clone()).unwrap_or_default();
+        if !vault.update(vid, title, &tags, content) {
+            return Err(tr!("노트를 찾을 수 없습니다: {vid}", "Note not found: {vid}"));
+        }
+        return Ok(json!({ "ok": true, "kind": "vault", "relPath": rel_path }));
+    }
     let root = resolve_vault_root(config_file, workspace);
-    std::fs::create_dir_all(&root).map_err(|e| format!("볼트 폴더 생성 실패: {e}"))?;
+    std::fs::create_dir_all(&root).map_err(|e| tr!("볼트 폴더 생성 실패: {e}", "Could not create the vault folder: {e}"))?;
     let rel_clean = rel_path.trim();
-    if rel_clean.contains("..") {
-        return Err("상위 경로(..)는 허용되지 않습니다.".to_string());
+    if crate::workspace_ops::climbs_up(rel_clean) {
+        return Err(tr!("상위 경로(..)는 허용되지 않습니다.", "Parent (..) paths are not allowed."));
     }
     let sanitize_name = |raw: &str| -> String {
         raw.trim()
@@ -554,10 +597,29 @@ pub fn brain_save_note(
         } else {
             base
         };
-        if stem.to_lowercase().ends_with(".md") {
+        let candidate = if stem.to_lowercase().ends_with(".md") {
             stem
         } else {
             format!("{stem}.md")
+        };
+        // DL-11(코드감사 2026-12-01): "+ 새 노트"는 명시적인 경로가 없어 제목만으로 파일명을
+        // 만든다 — 같은(또는 비슷해 sanitize 뒤 같아지는) 제목으로 두 번째 노트를 저장하면
+        // 경고 없이 첫 번째 파일을 덮어썼다. 이미 있으면 번호를 붙여 새 파일로 만든다
+        // (명시적 경로로 "이 파일을 고친다"고 말한 아래 분기는 그대로 덮어쓴다 — 거기선
+        // 덮어쓰기가 사용자의 의도다).
+        if root.join(&candidate).exists() {
+            let dot = candidate.rfind('.').unwrap_or(candidate.len());
+            let (base_name, ext) = (&candidate[..dot], &candidate[dot..]);
+            let mut n = 2;
+            loop {
+                let next = format!("{base_name}-{n}{ext}");
+                if !root.join(&next).exists() {
+                    break next;
+                }
+                n += 1;
+            }
+        } else {
+            candidate
         }
     } else {
         let safe_rel = sanitize_name(rel_clean).replace('\\', "/");
@@ -581,7 +643,7 @@ pub fn brain_save_note(
     } else {
         content.to_string()
     };
-    std::fs::write(&target, body.as_bytes()).map_err(|e| format!("노트 저장 실패: {e}"))?;
+    std::fs::write(&target, body.as_bytes()).map_err(|e| tr!("노트 저장 실패: {e}", "Could not save the note: {e}"))?;
     let clean_target = crate::workspace_ops::strip_verbatim_prefix(&target);
     Ok(json!({
         "ok": true,
@@ -754,6 +816,94 @@ mod tests {
         ).unwrap();
         assert_eq!(saved_kor["relPath"], "아키텍처 노트.md");
         assert!(ws.join(".connect-code").join("brain").join("아키텍처 노트.md").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dl11_brain_save_note_vault_path_updates_the_original_note_in_place() {
+        // DL-11(코드감사 2026-12-01): `vault:<id>` 경로를 모르는 채 저장하면 `:` 가
+        // 금지 문자라 `vault-<id>.md` 라는 별도 파일을 새로 만들고, 사용자가 실제로
+        // 고치고 있던 원본 vault 노트는 전혀 안 바뀐 채 남았다.
+        let dir = std::env::temp_dir().join(format!("connect-brain-vault-save-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let mut vault = connect_engine::brain::BrainVault::new(&ws);
+        let id = vault.write("Old Title", &["tag1".to_string()], "old body");
+        let rel = format!("vault:{id}");
+        let saved = brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), &rel, "New Title", "new body").unwrap();
+        assert_eq!(saved["kind"], "vault");
+        let reloaded = connect_engine::brain::BrainVault::load(&ws);
+        let note = reloaded.get(&id).expect("original vault note must still exist under the same id");
+        assert_eq!(note.title, "New Title");
+        assert_eq!(note.body, "new body");
+        assert_eq!(note.tags, vec!["tag1".to_string()], "tags not exposed by the save form must be preserved");
+        // 잘못된 "vault-<id>.md" 파일이 따로 생기지 않았는지 확인한다.
+        let stray = ws.join(".connect-code").join("brain").join(format!("vault-{id}.md"));
+        assert!(!stray.exists(), "no stray vault-<id>.md file must be created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dl11_brain_save_note_does_not_silently_clobber_an_existing_note_with_the_same_title() {
+        // DL-11(코드감사 2026-12-01): "+ 새 노트" 저장은 명시적 경로가 없어 제목만으로
+        // 파일명을 만든다 — 같은 제목으로 두 번째 노트를 저장하면 경고 없이 첫 번째
+        // 파일을 덮어썼다.
+        let dir = std::env::temp_dir().join(format!("connect-brain-dup-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let first = brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), "", "Same Title", "first body").unwrap();
+        let second = brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), "", "Same Title", "second body").unwrap();
+        assert_ne!(first["relPath"], second["relPath"], "a duplicate title must not silently overwrite the first file");
+        let brain_dir = ws.join(".connect-code").join("brain");
+        let first_content = std::fs::read_to_string(brain_dir.join(first["relPath"].as_str().unwrap())).unwrap();
+        assert!(first_content.contains("first body"), "the first note must survive the second save: {first_content}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dl01_mcp_save_server_edit_preserves_env_headers_not_in_the_form() {
+        // DL-01(코드감사 2026-12-01): 수정 전에는 7개 필드만으로 새 객체를 만들어 밀어 넣어
+        // 대시보드 폼이 다루지 않는 env/headers/cwd/label 이 매 저장마다 무경고로 사라졌다.
+        let dir = std::env::temp_dir().join(format!("connect-mcp-save-preserve-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(
+            &cfg,
+            json!({
+                "integrations": { "mcp": { "servers": [
+                    {
+                        "id": "srv-a", "name": "srv-a", "transport": "stdio", "command": "node",
+                        "args": [], "enabled": true,
+                        "env": { "GITHUB_TOKEN": "real-secret" },
+                        "headers": [["Authorization", "Bearer real-secret"]],
+                        "cwd": "d:/work", "label": "My Server"
+                    }
+                ] } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg_s = cfg.to_str().unwrap();
+        // 대시보드 "수정" 저장 — 폼은 7개 필드만 보낸다(env/headers/cwd/label 모름).
+        let edit = json!({
+            "name": "srv-a", "originalName": "srv-a", "transport": "stdio",
+            "command": "node", "args": ["--inspect"], "enabled": false,
+        });
+        let result = mcp_save_server(cfg_s, &edit).unwrap();
+        let saved_cfg = read_cfg(cfg_s);
+        let srv = &saved_cfg["integrations"]["mcp"]["servers"][0];
+        assert_eq!(srv["command"], "node");
+        assert_eq!(srv["args"][0], "--inspect", "{srv}");
+        assert_eq!(srv["enabled"], false, "{srv}");
+        assert_eq!(srv["env"]["GITHUB_TOKEN"], "real-secret", "env 는 폼이 안 보냈으니 보존돼야 함: {srv}");
+        assert_eq!(srv["headers"][0][1], "Bearer real-secret", "{srv}");
+        assert_eq!(srv["cwd"], "d:/work", "{srv}");
+        assert_eq!(srv["label"], "My Server", "{srv}");
+        let _ = result;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -7,10 +7,12 @@
 //! - 답할 사람이 없으면 **실행하지 않고** 승인 방법을 알린다. `--yes` 도 승인하지 않는다.
 
 use crate::exec_trust::{ExecItem, ExecKind, ExecTrust};
+use crate::i18n::tr;
 use crate::webview::WebviewRenderer;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const POLL_MS: u64 = 100;
@@ -33,6 +35,39 @@ pub struct GateContext<'a> {
     pub timeout_ms: u64,
     /// 읽기 전용 · 계획 모드면 그 이름.
     pub restricted: Option<&'static str>,
+}
+
+/// 이번 프로세스에서 "실행해도 된다" 고 결정된 항목 — (작업 폴더, 지문).
+/// 실행 지점은 승인 절차를 거치지 않은 호출(하위 에이전트 등)도 여기서 거절한다.
+fn run_approvals() -> std::sync::MutexGuard<'static, HashSet<(String, String)>> {
+    static APPROVED: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+    APPROVED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn approval_key(workspace: &Path, item: &ExecItem) -> (String, String) {
+    (crate::exec_trust::workspace_key(workspace), item.fingerprint.clone())
+}
+
+/// 이 항목을 지금 실행해도 되는가 — 저장된 승인이거나 이번 실행에서 허용한 것.
+pub fn is_approved(workspace: &Path, item: &ExecItem) -> bool {
+    run_approvals().contains(&approval_key(workspace, item))
+        || ExecTrust::load().is_trusted(workspace, item)
+}
+
+pub(crate) fn mark_approved(workspace: &Path, item: &ExecItem) {
+    run_approvals().insert(approval_key(workspace, item));
+}
+
+/// 승인하지 않은 항목을 실행하려 할 때 돌려주는 사유.
+pub fn refusal(item: &ExecItem) -> String {
+    let (kind, label, detail) = (kind_name(item.kind), &item.label, &item.detail);
+    tr(
+        &format!("승인하지 않은 {kind} '{label}' 은(는) 실행하지 않습니다. 대화형 화면에서 허용하거나, 내용을 확인한 뒤 `/hooks trust` 를 실행하세요 — {detail}"),
+        &format!("The unapproved {kind} '{label}' is not run. Allow it in an interactive screen, or review it and run `/hooks trust` — {detail}"),
+    )
 }
 
 /// 한 실행 동안의 승인 상태.
@@ -62,6 +97,7 @@ impl ExecGate {
     pub fn reload(&mut self) {
         self.trust = ExecTrust::load();
         self.decided.clear();
+        run_approvals().clear();
     }
 
     /// 권한 모드가 바뀌면 `이번 실행 동안 허용` 을 거둔다 — 도구 승인(`allow_for_run`)과 같은 규칙.
@@ -74,11 +110,29 @@ impl ExecGate {
         self.announced.insert(key.to_string())
     }
 
+    /// 승인 절차를 거쳐 실행 여부를 정한다. 허용한 항목은 실행 지점에서도 통과한다.
     pub async fn approve(
         &mut self,
         renderer: &mut WebviewRenderer,
         ctx: &GateContext<'_>,
         item: &ExecItem,
+        queue: &mut crate::p16_admission::PromptQueue,
+        cancel_tx: &tokio::sync::watch::Sender<bool>,
+    ) -> Approval {
+        let approval = self.decide(renderer, ctx, item, queue, cancel_tx).await;
+        if approval == Approval::Run {
+            mark_approved(ctx.workspace, item);
+        }
+        approval
+    }
+
+    async fn decide(
+        &mut self,
+        renderer: &mut WebviewRenderer,
+        ctx: &GateContext<'_>,
+        item: &ExecItem,
+        queue: &mut crate::p16_admission::PromptQueue,
+        cancel_tx: &tokio::sync::watch::Sender<bool>,
     ) -> Approval {
         if self.trust.is_trusted(ctx.workspace, item) {
             return Approval::Run;
@@ -87,7 +141,8 @@ impl ExecGate {
             return if *run { Approval::Run } else { Approval::Skip };
         }
         if let Some(mode) = ctx.restricted {
-            self.skip(renderer, item, &format!("{mode}에서는 새로 승인하지 않습니다"));
+            let why = tr(&format!("{mode}에서는 새로 승인하지 않습니다"), &format!("nothing new is approved in {mode}"));
+            self.skip(renderer, item, &why);
             return Approval::Skip;
         }
         if self.allow_all_for_run {
@@ -97,24 +152,25 @@ impl ExecGate {
             return self.ask_terminal(renderer, ctx, item);
         }
         if ctx.host_control {
-            return self.ask_host(renderer, ctx, item).await;
+            return self.ask_host(renderer, ctx, item, queue, cancel_tx).await;
         }
         self.skip(
             renderer,
             item,
-            "승인이 필요하지만 지금은 물을 수 없습니다. 대화형 화면에서 허용하거나, 내용을 확인한 뒤 `/hooks trust` 를 실행하세요",
+            &tr(
+                "승인이 필요하지만 지금은 물을 수 없습니다. 대화형 화면에서 허용하거나, 내용을 확인한 뒤 `/hooks trust` 를 실행하세요",
+                "approval is needed but nobody can be asked now. Allow it in an interactive screen, or review it and run `/hooks trust`",
+            ),
         );
         Approval::Skip
     }
 
     fn skip(&mut self, renderer: &mut WebviewRenderer, item: &ExecItem, why: &str) {
         self.decided.insert(item.fingerprint.clone(), false);
-        let message = format!(
-            "작업 폴더의 {} '{}' 을(를) 실행하지 않았습니다 — {why}.\n정의: {}\n내용: {}",
-            kind_name(item.kind),
-            item.label,
-            item.source,
-            item.detail
+        let (kind, label, source, detail) = (kind_name(item.kind), &item.label, &item.source, &item.detail);
+        let message = tr(
+            &format!("작업 폴더의 {kind} '{label}' 을(를) 실행하지 않았습니다 — {why}.\n정의: {source}\n내용: {detail}"),
+            &format!("Did not run the workspace {kind} '{label}' — {why}.\nDefined in: {source}\nContent: {detail}"),
         );
         // 터미널 출력은 아래 이벤트를 stderr 에 쓰므로 한 번만 낸다.
         if !renderer.is_tty() {
@@ -141,14 +197,15 @@ impl ExecGate {
     ) -> Approval {
         let mut read = crate::tty::stdin_lines();
         let reason = format!("{} ({}) — {}", item.detail, item.label, item.source);
-        let title = format!("작업 폴더의 {}", kind_name(item.kind));
+        let kind = kind_name(item.kind);
+        let title = tr(&format!("작업 폴더의 {kind}"), &format!("Workspace {kind}"));
         match crate::tty::prompt_permission(&mut read, &title, &reason) {
             Some(true) => {
                 self.remember(ctx, item);
                 Approval::Run
             }
             _ => {
-                self.skip(renderer, item, "사용자가 거부했습니다");
+                self.skip(renderer, item, &tr("사용자가 거부했습니다", "you denied it"));
                 Approval::Skip
             }
         }
@@ -159,6 +216,8 @@ impl ExecGate {
         renderer: &mut WebviewRenderer,
         ctx: &GateContext<'_>,
         item: &ExecItem,
+        queue: &mut crate::p16_admission::PromptQueue,
+        cancel_tx: &tokio::sync::watch::Sender<bool>,
     ) -> Approval {
         let request_id = uuid::Uuid::new_v4().simple().to_string();
         renderer.event(&permission_card(&request_id, item));
@@ -166,23 +225,44 @@ impl ExecGate {
         let mut pending = crate::p16_admission::PendingInteractions::new();
         pending.register(&request_id, crate::p16_admission::InteractionKind::Permission);
         loop {
-            for msg in crate::agent::read_inbox(ctx.control_file) {
-                if crate::p16_admission::parse_control_prompts(&msg)
-                    .iter()
-                    .any(|p| p.mode == crate::p16_admission::QueuedPromptMode::AbortRedirect)
-                {
-                    pending.abort_all();
-                    resolve_card(renderer, &request_id, false);
-                    return Approval::Aborted;
+            let msgs = crate::agent::read_inbox(ctx.control_file);
+            // DL-03(코드감사 2026-12-01): `check_permission`/`ask_user`와 같은 결함 — 훅·작업
+            // 폴더 실행 승인 대기 중에도 `queue`/`inject` 프롬프트와 abort-redirect 의 새
+            // 지시문을 버리지 않고 적재한다.
+            let mut abort_found: Option<(String, Vec<String>)> = None;
+            for msg in &msgs {
+                for p in crate::p16_admission::parse_control_prompts(msg) {
+                    match p.mode {
+                        crate::p16_admission::QueuedPromptMode::AbortRedirect => {
+                            abort_found = Some((p.text.clone(), p.client_ids.clone()));
+                        }
+                        crate::p16_admission::QueuedPromptMode::Inject => {
+                            queue.enqueue_front_ids(&p.text, p.mode, p.model, p.skip_keyword_gate, p.client_ids.clone());
+                        }
+                        crate::p16_admission::QueuedPromptMode::Queue => {
+                            queue.enqueue_ids(&p.text, p.mode, p.model, p.skip_keyword_gate, p.client_ids.clone());
+                        }
+                    }
                 }
-                for response in crate::p16_admission::parse_control_responses(&msg) {
+            }
+            if let Some((text, ids)) = abort_found {
+                pending.abort_all();
+                if !text.trim().is_empty() {
+                    queue.enqueue_front_ids(&text, crate::p16_admission::QueuedPromptMode::Queue, None, false, ids);
+                }
+                let _ = cancel_tx.send(true);
+                resolve_card(renderer, &request_id, false);
+                return Approval::Aborted;
+            }
+            for msg in &msgs {
+                for response in crate::p16_admission::parse_control_responses(msg) {
                     if response.id != request_id || !pending.settle(&response.id, &response.answer) {
                         continue;
                     }
                     let approved = response.answer.approved.unwrap_or(false);
                     resolve_card(renderer, &request_id, approved);
                     if !approved {
-                        self.skip(renderer, item, "사용자가 거부했습니다");
+                        self.skip(renderer, item, &tr("사용자가 거부했습니다", "you denied it"));
                         return Approval::Skip;
                     }
                     if response.answer.remember.unwrap_or(false) {
@@ -197,7 +277,7 @@ impl ExecGate {
             }
             if tokio::time::Instant::now() > deadline {
                 resolve_card(renderer, &request_id, false);
-                self.skip(renderer, item, "승인 대기 시간이 지났습니다");
+                self.skip(renderer, item, &tr("승인 대기 시간이 지났습니다", "the approval request timed out"));
                 return Approval::Skip;
             }
             tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
@@ -231,6 +311,8 @@ pub async fn run_hooks(
     tool: Option<&str>,
     vars: &Value,
     cancel: &tokio::sync::watch::Receiver<bool>,
+    queue: &mut crate::p16_admission::PromptQueue,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
 ) -> HookRun {
     let mut run = HookRun::default();
     let matching = hooks.matching(event, tool);
@@ -241,14 +323,14 @@ pub async fn run_hooks(
         if gate.first_notice("hooks-restricted") {
             renderer.event(&json!({
                 "type": "userMessage",
-                "event": { "message": format!("{mode}에서는 훅을 실행하지 않습니다."), "level": "info" },
+                "event": { "message": tr(&format!("{mode}에서는 훅을 실행하지 않습니다."), &format!("Hooks are not run in {mode}.")), "level": "info" },
             }));
         }
         return run;
     }
     for hook in matching {
         if let Some(item) = crate::hooks::HookExecutor::exec_item(&hook) {
-            match gate.approve(renderer, ctx, &item).await {
+            match gate.approve(renderer, ctx, &item, queue, cancel_tx).await {
                 Approval::Run => {}
                 Approval::Skip => continue,
                 Approval::Aborted => {
@@ -296,9 +378,18 @@ pub async fn run_hooks(
 }
 
 fn kind_name(kind: ExecKind) -> &'static str {
-    match kind {
-        ExecKind::Hook => "훅 명령",
-        ExecKind::McpServer => "MCP 서버",
+    let (ko, en) = match kind {
+        ExecKind::Hook => ("훅 명령", "hook command"),
+        ExecKind::McpServer => ("MCP 서버", "MCP server"),
+        ExecKind::LocalProgram => ("실행 파일", "program"),
+        ExecKind::LanguageServer => ("언어 서버", "language server"),
+        ExecKind::PluginTool => ("플러그인 도구", "plugin tool"),
+        ExecKind::SkillMcp => ("스킬 MCP 서버", "skill MCP server"),
+        ExecKind::AgentServers => ("에이전트 설정", "agent settings"),
+    };
+    match crate::i18n::ui_language() {
+        crate::config::Language::Ko => ko,
+        _ => en,
     }
 }
 
@@ -306,15 +397,19 @@ fn permission_card(request_id: &str, item: &ExecItem) -> Value {
     let tool = match item.kind {
         ExecKind::Hook => "workspace_hook",
         ExecKind::McpServer => "workspace_mcp_server",
+        ExecKind::LocalProgram => "workspace_program",
+        ExecKind::LanguageServer => "workspace_language_server",
+        ExecKind::PluginTool => "workspace_plugin_tool",
+        ExecKind::SkillMcp => "workspace_skill_mcp_server",
+        ExecKind::AgentServers => "workspace_agents_config",
     };
     json!({
         "type": "permission-request",
         "requestId": request_id,
         "tool": tool,
-        "reason": format!(
-            "[작업 폴더의 {}] 이 폴더의 파일이 아래 내용을 실행하려고 합니다. 직접 확인한 경우에만 허용하세요. 정의: {}",
-            kind_name(item.kind),
-            item.source
+        "reason": tr(
+            &format!("[작업 폴더의 {}] 이 폴더의 파일이 아래 내용을 실행하려고 합니다. 직접 확인한 경우에만 허용하세요. 정의: {}", kind_name(item.kind), item.source),
+            &format!("[Workspace {}] A file in this folder wants to run the content below. Allow it only if you have checked it. Defined in: {}", kind_name(item.kind), item.source),
         ),
         "input": { "command": item.detail, "event": item.label, "source": item.source },
         "critical": false,
@@ -336,6 +431,7 @@ fn workspace_items(workspace: &Path, settings: &crate::config::Settings) -> Vec<
     let mut items = crate::hooks::HookExecutor::load_with_settings(workspace, settings).workspace_items();
     let manager = crate::mcp::McpManager::from_settings_and_workspace(&settings.raw, workspace);
     items.extend(manager.workspace_items().into_iter().map(|(_, item)| item));
+    items.extend(crate::workspace_exec::all_items(workspace, settings));
     items
 }
 
@@ -345,24 +441,24 @@ pub fn slash_trust(workspace: &Path, settings: &crate::config::Settings, sub: &s
     if sub == "untrust" {
         let removed = store.untrust_workspace(workspace);
         return match store.save() {
-            Ok(()) => json!({ "kind": "text", "text": format!("이 작업 폴더의 실행 승인 {removed}개를 취소했습니다.") }),
-            Err(e) => json!({ "kind": "error", "message": format!("승인 저장 실패: {e}") }),
+            Ok(()) => json!({ "kind": "text", "text": tr(&format!("이 작업 폴더의 실행 승인 {removed}개를 취소했습니다."), &format!("Revoked {removed} execution approval(s) for this folder.")) }),
+            Err(e) => json!({ "kind": "error", "message": tr(&format!("승인 저장 실패: {e}"), &format!("Could not save the approval: {e}")) }),
         };
     }
     let items = workspace_items(workspace, settings);
     if items.is_empty() {
-        return json!({ "kind": "text", "text": "이 작업 폴더에는 승인이 필요한 훅·MCP 서버가 없습니다." });
+        return json!({ "kind": "text", "text": tr("이 작업 폴더에는 승인이 필요한 실행 항목이 없습니다.", "Nothing in this folder needs execution approval.") });
     }
     let approve = sub == "trust";
     let lines: Vec<String> = items
         .iter()
         .map(|item| {
             let state = if approve {
-                "승인함"
+                tr("승인함", "approved now")
             } else if store.is_trusted(workspace, item) {
-                "승인됨"
+                tr("승인됨", "approved")
             } else {
-                "미승인"
+                tr("미승인", "not approved")
             };
             format!("- [{state}] {} '{}' — {}\n    {}", kind_name(item.kind), item.label, item.source, item.detail)
         })
@@ -372,13 +468,19 @@ pub fn slash_trust(workspace: &Path, settings: &crate::config::Settings, sub: &s
             store.trust(workspace, item);
         }
         if let Err(e) = store.save() {
-            return json!({ "kind": "error", "message": format!("승인 저장 실패: {e}") });
+            return json!({ "kind": "error", "message": tr(&format!("승인 저장 실패: {e}"), &format!("Could not save the approval: {e}")) });
         }
     }
     let head = if approve {
-        "아래 항목을 이 작업 폴더에서 실행하도록 승인했습니다 (내용이 바뀌면 다시 확인합니다)."
+        tr(
+            "아래 항목을 이 작업 폴더에서 실행하도록 승인했습니다 (내용이 바뀌면 다시 확인합니다).",
+            "Approved the items below to run in this folder (a change asks again).",
+        )
     } else {
-        "이 작업 폴더의 실행 항목입니다. 확인한 뒤 `/hooks trust` 로 승인하세요."
+        tr(
+            "이 작업 폴더의 실행 항목입니다. 확인한 뒤 `/hooks trust` 로 승인하세요.",
+            "Items this folder wants to run. Review them, then approve with `/hooks trust`.",
+        )
     };
     json!({ "kind": "text", "text": format!("{head}\n{}", lines.join("\n")) })
 }
@@ -405,11 +507,13 @@ mod tests {
         let (dir, mut gate, item) = setup("headless");
         let control = dir.join("control.json");
         let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
-        assert_eq!(gate.approve(&mut renderer, &ctx(&dir, &control, false, None), &item).await, Approval::Skip);
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        assert_eq!(gate.approve(&mut renderer, &ctx(&dir, &control, false, None), &item, &mut queue, &cancel_tx).await, Approval::Skip);
         let (dir2, mut gate2, item2) = setup("restricted");
         let control2 = dir2.join("control.json");
         let restricted = ctx(&dir2, &control2, true, Some("읽기 전용 모드"));
-        assert_eq!(gate2.approve(&mut renderer, &restricted, &item2).await, Approval::Skip);
+        assert_eq!(gate2.approve(&mut renderer, &restricted, &item2, &mut queue, &cancel_tx).await, Approval::Skip);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }
@@ -420,8 +524,10 @@ mod tests {
         gate.trust.trust(&dir, &item);
         let control = dir.join("control.json");
         let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
         let restricted = ctx(&dir, &control, false, Some("계획 모드"));
-        assert_eq!(gate.approve(&mut renderer, &restricted, &item).await, Approval::Run);
+        assert_eq!(gate.approve(&mut renderer, &restricted, &item, &mut queue, &cancel_tx).await, Approval::Run);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -430,11 +536,13 @@ mod tests {
         let (dir, mut gate, item) = setup("revoke");
         let control = dir.join("control.json");
         let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
         let headless = ctx(&dir, &control, false, None);
         gate.allow_all_for_run = true;
-        assert_eq!(gate.approve(&mut renderer, &headless, &item).await, Approval::Run);
+        assert_eq!(gate.approve(&mut renderer, &headless, &item, &mut queue, &cancel_tx).await, Approval::Run);
         gate.revoke_run_approval();
-        assert_eq!(gate.approve(&mut renderer, &headless, &item).await, Approval::Skip);
+        assert_eq!(gate.approve(&mut renderer, &headless, &item, &mut queue, &cancel_tx).await, Approval::Skip);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -443,8 +551,29 @@ mod tests {
         let (dir, mut gate, item) = setup("host");
         let control = dir.join("control.json");
         let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
         crate::control::write_abort(&control).unwrap();
-        assert_eq!(gate.approve(&mut renderer, &ctx(&dir, &control, true, None), &item).await, Approval::Aborted);
+        assert_eq!(gate.approve(&mut renderer, &ctx(&dir, &control, true, None), &item, &mut queue, &cancel_tx).await, Approval::Aborted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dl03_host_approval_wait_preserves_queued_prompts_and_abort_redirect_text() {
+        // DL-03(코드감사 2026-12-01): 작업 폴더 실행 항목 승인 대기 중 도착한 `queue` 프롬프트와
+        // `abort-redirect`의 새 지시문이 예전엔 inbox 에서 지워진 채로 완전히 사라졌다.
+        let (dir, mut gate, item) = setup("preserve");
+        let control = dir.join("control.json");
+        let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        crate::control::write_prompt(&control, "do this too", "queue").unwrap();
+        crate::control::write_prompt(&control, "new direction", "abort-redirect").unwrap();
+        let approval = gate.approve(&mut renderer, &ctx(&dir, &control, true, None), &item, &mut queue, &cancel_tx).await;
+        assert_eq!(approval, Approval::Aborted);
+        let texts: Vec<&str> = queue.pending().iter().map(|p| p.text.as_str()).collect();
+        assert!(texts.contains(&"do this too"), "{texts:?}");
+        assert!(texts.contains(&"new direction"), "{texts:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

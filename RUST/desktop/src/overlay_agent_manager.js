@@ -113,7 +113,8 @@
       verify_cards_before_dispatch: false,
       local_server_enabled: false,
       local_server_port: 18790,
-      record_task_log: true
+      record_task_log: true,
+      require_token: false
     }, cfg.a2a || {});
     if (cfg.main_agent) {
       cfg.main_agent.role = cfg.main_agent.role || "";
@@ -406,6 +407,10 @@
     render();
     postHost({ type: "agentManager:get" });
   }
+
+  (window.__connectUnsavedWindows = window.__connectUnsavedWindows || []).push(function () {
+    return state.open && state.dirty ? (ko ? "에이전트 · MCP · A2A 관리 창" : "Agent · MCP · A2A window") : "";
+  });
 
   function closeModal() {
     if (state.dirty) {
@@ -785,13 +790,22 @@
       var localSrvHtml = "";
       if (state.localA2aServer) {
         var ls = state.localA2aServer;
+        // BUG-114: "설정 → 에이전트 · A2A에서 켜기"로 다른 창을 가리키던 자리 — 위 정책 줄에 직접
+        // 토글이 생겼으니 더는 다른 창을 가리키지 않는다.
         var lsText = ls.running
           ? ("● " + (ko ? "로컬 A2A 서버 실행 중: " : "Local A2A Server running: ") + ls.url)
           : (ls.error
             ? ("✕ " + (ko ? "로컬 A2A 서버 오류: " : "Local A2A Server error: ") + ls.error)
-            : (ko ? "로컬 A2A 서버 중지됨 (설정 → 에이전트 · A2A에서 켜기)" : "Local A2A Server stopped"));
+            : (ko ? "로컬 A2A 서버 중지됨 (위에서 켜기)" : "Local A2A Server stopped (turn it on above)"));
         localSrvHtml = '<div class="cc-am-test-box" style="margin-bottom:4px">' +
           '<span style="font-weight:600;color:' + (ls.running ? "#34d399" : (ls.error ? "#f87171" : "var(--muted,#94a3b8)")) + '">' + esc(lsText) + '</span>' +
+          (ls.running && ls.token
+            ? '<div style="display:flex;align-items:center;gap:6px;margin-top:6px">' +
+              '<span style="color:var(--muted,#94a3b8)">' + esc(ko ? "토큰(신뢰하는 원격 에이전트에 똑같이 설정):" : "Token (set the same value on a trusted remote agent):") + '</span>' +
+              '<input type="text" readonly id="ccAmLocalSrvToken" value="' + esc(ls.token) + '" style="flex:1 1 160px;font-family:monospace;min-height:24px;padding:2px 6px"/>' +
+              '<button type="button" class="cc-am-btn" id="ccAmCopyTokenBtn">' + esc(ko ? "복사" : "Copy") + '</button>' +
+              '</div>'
+            : "") +
           '</div>';
       }
       var tasksHtml = (state.recentA2aTasks || []).slice(0, 8).map(function (t) {
@@ -933,6 +947,10 @@
       '    <label><input type="checkbox" id="ccAmPolFb"' + (pol.fallback_to_main_on_sub_error !== false ? " checked" : "") + '/> ' + esc(ko ? "서브 오류 시 메인 폴백" : "Fallback to Main") + '</label>' +
       '    <label><input type="checkbox" id="ccAmPolVram"' + (pol.serialize_same_host_different_models !== false ? " checked" : "") + '/> ' + esc(ko ? "동일 호스트 VRAM 순차 큐" : "VRAM Host Queue") + '</label>' +
       '    <label><input type="checkbox" id="ccAmPolA2aVerify"' + (a2aGlobal.verify_cards_before_dispatch ? " checked" : "") + '/> ' + esc(ko ? "A2A 사전 검증" : "A2A Pre-Verify") + '</label>' +
+      '    <label><input type="checkbox" id="ccAmPolLocalSrv"' + (a2aGlobal.local_server_enabled ? " checked" : "") + '/> ' + esc(ko ? "로컬 A2A HTTP 서버" : "Local A2A HTTP Server") + '</label>' +
+      '    <label>' + esc(ko ? "포트" : "Port") + ' <input type="number" id="ccAmPolLocalPort" min="1024" max="65535" value="' + esc(a2aGlobal.local_server_port || 18790) + '" style="width:72px"/></label>' +
+      '    <label><input type="checkbox" id="ccAmPolRecordLog"' + (a2aGlobal.record_task_log !== false ? " checked" : "") + '/> ' + esc(ko ? "A2A 통신 이력 기록" : "Record A2A Task Log") + '</label>' +
+      '    <label><input type="checkbox" id="ccAmPolToken"' + (a2aGlobal.require_token ? " checked" : "") + '/> ' + esc(ko ? "다른 프로그램의 접근을 토큰으로 제한" : "Restrict access with a token") + '</label>' +
       (state.toast ? '<span class="cc-am-toast ' + (state.toast.isErr ? "is-err" : "is-ok") + '">' + esc(state.toast.text) + '</span>' : "") +
       '  </div>' +
       (state.loadWarning
@@ -1113,6 +1131,22 @@
     if (pA2aVer) pA2aVer.addEventListener("change", function () {
       cfg.a2a.verify_cards_before_dispatch = !!pA2aVer.checked;
       state.dirty = true;
+    });
+
+    // BUG-114: 전역 A2A 정책 중 로컬 서버·토큰 보호는 이 창에 없고 ⚙ 설정 → "에이전트 · A2A" 탭에만
+    // 있어, 이 전용 창만 쓰는 사용자는 그 기능이 있는지조차 모를 수 있었다 — 여기에도 직접 둔다.
+    var pLocalSrv = bd.querySelector("#ccAmPolLocalSrv");
+    if (pLocalSrv) pLocalSrv.addEventListener("change", function () { cfg.a2a.local_server_enabled = !!pLocalSrv.checked; state.dirty = true; });
+    var pLocalPort = bd.querySelector("#ccAmPolLocalPort");
+    if (pLocalPort) pLocalPort.addEventListener("change", function () { cfg.a2a.local_server_port = Math.max(1024, Math.min(65535, parseInt(pLocalPort.value, 10) || 18790)); state.dirty = true; });
+    var pRecordLog = bd.querySelector("#ccAmPolRecordLog");
+    if (pRecordLog) pRecordLog.addEventListener("change", function () { cfg.a2a.record_task_log = !!pRecordLog.checked; state.dirty = true; });
+    var pToken = bd.querySelector("#ccAmPolToken");
+    if (pToken) pToken.addEventListener("change", function () { cfg.a2a.require_token = !!pToken.checked; state.dirty = true; });
+    var copyTokenBtn = bd.querySelector("#ccAmCopyTokenBtn");
+    if (copyTokenBtn) copyTokenBtn.addEventListener("click", function () {
+      var tokenIn = bd.querySelector("#ccAmLocalSrvToken");
+      if (tokenIn) postHost({ type: "desktop:copyText", text: tokenIn.value });
     });
 
     // Inspector header inputs (Name, Role, Description)

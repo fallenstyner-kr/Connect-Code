@@ -174,6 +174,10 @@ pub struct A2aGlobalConfig {
     pub local_server_enabled: bool,
     pub local_server_port: u16,
     pub record_task_log: bool,
+    /// BUG-112: 기본은 꺼짐(기존 연동과 100% 호환) — 켜면 로컬 서버가 discovery(`/.well-known/...`)
+    /// 외의 모든 요청에 `Authorization: Bearer <토큰>` 일치를 요구한다. 토큰 값 자체는 평문
+    /// 설정 파일에 두지 않고 `SecretStore`(`a2a-local-token` 키)에 둔다.
+    pub require_token: bool,
 }
 
 impl Default for A2aGlobalConfig {
@@ -184,6 +188,7 @@ impl Default for A2aGlobalConfig {
             local_server_enabled: false,
             local_server_port: 18790,
             record_task_log: true,
+            require_token: false,
         }
     }
 }
@@ -1439,6 +1444,30 @@ pub fn detect_vram_conflicts(cfg: &AgentsConfig) -> Vec<VramConflict> {
     conflicts
 }
 
+/// Returns `true` if cancellation was signaled.
+pub fn is_cancelled_opt(cancel: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
+    cancel.map(|rx| *rx.borrow()).unwrap_or(false)
+}
+
+/// Wait until optional `watch::Receiver<bool>` observes `true`.
+/// Never fires on initial `false` or sender drop without `true`.
+async fn wait_cancelled_opt(cancel: Option<&tokio::sync::watch::Receiver<bool>>) {
+    let Some(rx_src) = cancel else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let mut rx = rx_src.clone();
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 /// 동일 호스트 상이 모델 동시 호출 시 순차 실행을 보장하는 호스트별 비동기 락 테이블.
 #[derive(Clone, Default)]
 pub struct HostExecutionScheduler {
@@ -1464,12 +1493,26 @@ impl HostExecutionScheduler {
         &self,
         base_url: &str,
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.acquire_if_contested_with_cancel(base_url, None)
+            .await
+            .unwrap_or(None)
+    }
+
+    /// Acquire host mutex if contested, aborting wait immediately when `cancel` fires.
+    pub async fn acquire_if_contested_with_cancel(
+        &self,
+        base_url: &str,
+        cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
+        if is_cancelled_opt(cancel) {
+            return Err("cancelled".to_string());
+        }
         if !self.serialize_enabled {
-            return None;
+            return Ok(None);
         }
         let hk = normalize_host_key(base_url);
         if !self.contested_hosts.contains(&hk) {
-            return None;
+            return Ok(None);
         }
         let host_lock = {
             let mut map = self.locks.lock().await;
@@ -1477,7 +1520,10 @@ impl HostExecutionScheduler {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
-        Some(host_lock.lock_owned().await)
+        tokio::select! {
+            guard = host_lock.lock_owned() => Ok(Some(guard)),
+            _ = wait_cancelled_opt(cancel) => Err("cancelled".to_string()),
+        }
     }
 }
 
@@ -2064,6 +2110,19 @@ pub async fn invoke_sub_agent(
     cwd: &Path,
     scheduler: &HostExecutionScheduler,
 ) -> SubAgentResult {
+    invoke_sub_agent_with_cancel(sub, payload, cfg, cwd, scheduler, None).await
+}
+
+/// Cancel-aware `invoke_sub_agent` — immediately aborts retry sleeps, host locks,
+/// and outgoing HTTP/A2A requests when `cancel` becomes `true`.
+pub async fn invoke_sub_agent_with_cancel(
+    sub: &SubAgentConfig,
+    payload: &TaskPayload,
+    cfg: &AgentsConfig,
+    cwd: &Path,
+    scheduler: &HostExecutionScheduler,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> SubAgentResult {
     let started = Instant::now();
     let a2a_task_id = if payload.task_id.trim().is_empty() {
         uuid::Uuid::new_v4().to_string()
@@ -2072,6 +2131,24 @@ pub async fn invoke_sub_agent(
     };
     let a2a_context_id = format!("ctx_{}", sub.id);
     let protocol_label = format!("A2A/{}", crate::a2a::A2A_PROTOCOL_VERSION);
+
+    if is_cancelled_opt(cancel) {
+        return SubAgentResult {
+            agent_id: sub.id.clone(),
+            name: sub.name.clone(),
+            stage: payload.stage.clone(),
+            ok: false,
+            output: String::new(),
+            latency_ms: 0,
+            model_id: sub.server.model_id.clone(),
+            error: Some("cancelled".to_string()),
+            fallback_used: false,
+            a2a_task_id: Some(a2a_task_id),
+            a2a_state: Some("TASK_STATE_CANCELED".to_string()),
+            protocol: protocol_label,
+            mcp_tools_used: Vec::new(),
+        };
+    }
 
     if sub.execution_mode == ExecutionMode::Disabled {
         return SubAgentResult {
@@ -2106,15 +2183,33 @@ pub async fn invoke_sub_agent(
             .or_else(|| resolve_api_key(&sub.server.api_key_ref, cwd));
 
         if cfg.a2a.verify_cards_before_dispatch && sub.a2a.verify_card_on_call {
-            let ver = crate::a2a::A2aClient::verify_endpoint(
-                &sub.id,
-                endpoint,
-                &sub.a2a.agent_card_url,
-                &sub.a2a.protocol_binding,
-                bearer.as_deref(),
-                timeout_sec.min(30),
-            )
-            .await;
+            let ver = tokio::select! {
+                r = crate::a2a::A2aClient::verify_endpoint(
+                    &sub.id,
+                    endpoint,
+                    &sub.a2a.agent_card_url,
+                    &sub.a2a.protocol_binding,
+                    bearer.as_deref(),
+                    timeout_sec.min(30),
+                ) => r,
+                _ = wait_cancelled_opt(cancel) => {
+                    return SubAgentResult {
+                        agent_id: sub.id.clone(),
+                        name: sub.name.clone(),
+                        stage: payload.stage.clone(),
+                        ok: false,
+                        output: String::new(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        model_id: format!("a2a:{endpoint}"),
+                        error: Some("cancelled".to_string()),
+                        fallback_used: false,
+                        a2a_task_id: Some(a2a_task_id),
+                        a2a_state: Some("TASK_STATE_CANCELED".to_string()),
+                        protocol: protocol_label,
+                        mcp_tools_used: Vec::new(),
+                    };
+                }
+            };
             if !ver.ok {
                 let err_msg = format!("A2A AgentCard verification failed: {}", ver.message);
                 if cfg.a2a.record_task_log {
@@ -2190,14 +2285,50 @@ pub async fn invoke_sub_agent(
 
         let mut last_err = String::new();
         for attempt in 0..max_attempts {
-            match crate::a2a::A2aClient::send_message(
-                endpoint,
-                &sub.a2a.protocol_binding,
-                bearer.as_deref(),
-                &req,
-                timeout_sec,
-            )
-            .await
+            if is_cancelled_opt(cancel) {
+                return SubAgentResult {
+                    agent_id: sub.id.clone(),
+                    name: sub.name.clone(),
+                    stage: payload.stage.clone(),
+                    ok: false,
+                    output: String::new(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    model_id: format!("a2a:{endpoint}"),
+                    error: Some("cancelled".to_string()),
+                    fallback_used: false,
+                    a2a_task_id: Some(a2a_task_id),
+                    a2a_state: Some("TASK_STATE_CANCELED".to_string()),
+                    protocol: protocol_label,
+                    mcp_tools_used: Vec::new(),
+                };
+            }
+            let send_res = tokio::select! {
+                r = crate::a2a::A2aClient::send_message(
+                    endpoint,
+                    &sub.a2a.protocol_binding,
+                    bearer.as_deref(),
+                    &req,
+                    timeout_sec,
+                ) => r,
+                _ = wait_cancelled_opt(cancel) => {
+                    return SubAgentResult {
+                        agent_id: sub.id.clone(),
+                        name: sub.name.clone(),
+                        stage: payload.stage.clone(),
+                        ok: false,
+                        output: String::new(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        model_id: format!("a2a:{endpoint}"),
+                        error: Some("cancelled".to_string()),
+                        fallback_used: false,
+                        a2a_task_id: Some(a2a_task_id),
+                        a2a_state: Some("TASK_STATE_CANCELED".to_string()),
+                        protocol: protocol_label,
+                        mcp_tools_used: Vec::new(),
+                    };
+                }
+            };
+            match send_res
             {
                 Ok(resp) => {
                     let remote_state = resp.task_state();
@@ -2253,7 +2384,26 @@ pub async fn invoke_sub_agent(
                 Err(e) => {
                     last_err = e;
                     if attempt + 1 < max_attempts {
-                        tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))) => {}
+                            _ = wait_cancelled_opt(cancel) => {
+                                return SubAgentResult {
+                                    agent_id: sub.id.clone(),
+                                    name: sub.name.clone(),
+                                    stage: payload.stage.clone(),
+                                    ok: false,
+                                    output: String::new(),
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    model_id: format!("a2a:{endpoint}"),
+                                    error: Some("cancelled".to_string()),
+                                    fallback_used: false,
+                                    a2a_task_id: Some(a2a_task_id),
+                                    a2a_state: Some("TASK_STATE_CANCELED".to_string()),
+                                    protocol: protocol_label,
+                                    mcp_tools_used: Vec::new(),
+                                };
+                            }
+                        }
                     }
                 }
             }
@@ -2311,7 +2461,30 @@ pub async fn invoke_sub_agent(
     store.update_status(&a2a_task_id, crate::a2a::TaskState::Working, None);
 
     // 동일 호스트 VRAM 충돌 방지를 위한 순차 실행 락 획득(해당 호스트가 충돌 대상일 때만).
-    let _host_guard = scheduler.acquire_if_contested(&sub.server.base_url).await;
+    let _host_guard = match scheduler
+        .acquire_if_contested_with_cancel(&sub.server.base_url, cancel)
+        .await
+    {
+        Ok(g) => g,
+        Err(_) => {
+            store.update_status(&a2a_task_id, crate::a2a::TaskState::Canceled, Some("cancelled"));
+            return SubAgentResult {
+                agent_id: sub.id.clone(),
+                name: sub.name.clone(),
+                stage: payload.stage.clone(),
+                ok: false,
+                output: String::new(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                model_id: sub.server.model_id.clone(),
+                error: Some("cancelled".to_string()),
+                fallback_used: false,
+                a2a_task_id: Some(a2a_task_id),
+                a2a_state: Some("TASK_STATE_CANCELED".to_string()),
+                protocol: protocol_label,
+                mcp_tools_used: Vec::new(),
+            };
+        }
+    };
 
     let (system_prompt, _required_tools) = build_sub_agent_system_prompt(sub, cwd);
     let has_enabled_mcp = sub
@@ -2320,14 +2493,20 @@ pub async fn invoke_sub_agent(
         .any(|m| m.enabled && !m.server_name.trim().is_empty());
 
     let mut last_err = String::new();
+    let mut was_cancelled = false;
     for attempt in 0..max_attempts {
+        if is_cancelled_opt(cancel) {
+            was_cancelled = true;
+            last_err = "cancelled".to_string();
+            break;
+        }
         let call_res = if has_enabled_mcp
             && !sub.server.base_url.trim().starts_with("stub://")
             && sub.server.provider_type == "openai_compatible"
         {
-            invoke_sub_agent_with_mcp_tools(sub, &system_prompt, &user_payload, timeout_sec, cwd).await
+            invoke_sub_agent_with_mcp_tools(sub, &system_prompt, &user_payload, timeout_sec, cwd, cancel).await
         } else {
-            call_agent_server_once(&sub.server, &system_prompt, &user_payload, timeout_sec, cwd)
+            call_agent_server_once(&sub.server, &system_prompt, &user_payload, timeout_sec, cwd, cancel)
                 .await
                 .map(|t| (t, Vec::new()))
         };
@@ -2375,19 +2554,37 @@ pub async fn invoke_sub_agent(
                 };
             }
             Err(e) => {
+                if e == "cancelled" || is_cancelled_opt(cancel) {
+                    was_cancelled = true;
+                    last_err = "cancelled".to_string();
+                    break;
+                }
                 last_err = e;
                 if attempt + 1 < max_attempts {
-                    tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))) => {}
+                        _ = wait_cancelled_opt(cancel) => {
+                            was_cancelled = true;
+                            last_err = "cancelled".to_string();
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
 
-    store.update_status(
-        &a2a_task_id,
-        crate::a2a::TaskState::Failed,
-        Some(&last_err),
-    );
+    let final_state = if was_cancelled {
+        crate::a2a::TaskState::Canceled
+    } else {
+        crate::a2a::TaskState::Failed
+    };
+    let final_state_str = if was_cancelled {
+        "TASK_STATE_CANCELED"
+    } else {
+        "TASK_STATE_FAILED"
+    };
+    store.update_status(&a2a_task_id, final_state, Some(&last_err));
     let latency = started.elapsed().as_millis() as u64;
     if cfg.a2a.record_task_log {
         crate::a2a::append_a2a_task_log(&crate::a2a::A2aTaskLogEntry {
@@ -2398,7 +2595,7 @@ pub async fn invoke_sub_agent(
             to_name: sub.name.clone(),
             stage: payload.stage.clone(),
             transport: "a2a_local".to_string(),
-            state: "TASK_STATE_FAILED".to_string(),
+            state: final_state_str.to_string(),
             ok: false,
             latency_ms: latency,
             summary: truncate_utf8(&last_err, 160),
@@ -2416,9 +2613,9 @@ pub async fn invoke_sub_agent(
         latency_ms: latency,
         model_id: sub.server.model_id.clone(),
         error: Some(last_err),
-        fallback_used: cfg.routing_policy.fallback_to_main_on_sub_error,
+        fallback_used: !was_cancelled && cfg.routing_policy.fallback_to_main_on_sub_error,
         a2a_task_id: Some(a2a_task_id),
-        a2a_state: Some("TASK_STATE_FAILED".to_string()),
+        a2a_state: Some(final_state_str.to_string()),
         protocol: protocol_label,
         mcp_tools_used: Vec::new(),
     }
@@ -2431,6 +2628,7 @@ async fn invoke_sub_agent_with_mcp_tools(
     user_content: &str,
     timeout_sec: u64,
     cwd: &Path,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(String, Vec<String>), String> {
     let cwd_buf = cwd.to_path_buf();
     let bindings = sub.mcp_bindings.clone();
@@ -2513,9 +2711,14 @@ async fn invoke_sub_agent_with_mcp_tools(
     .map_err(|e| format!("MCP setup task error: {e}"))?;
 
     let (mgr, tool_defs, tool_map) = setup;
+    if is_cancelled_opt(cancel) {
+        let mgr_arc = Arc::new(std::sync::Mutex::new(mgr));
+        cleanup_mcp_manager(&mgr_arc).await;
+        return Err("cancelled".to_string());
+    }
     if tool_defs.is_empty() {
         drop(mgr);
-        let text = call_agent_server_once(&sub.server, system_prompt, user_content, timeout_sec, cwd)
+        let text = call_agent_server_once(&sub.server, system_prompt, user_content, timeout_sec, cwd, cancel)
             .await?;
         return Ok((text, Vec::new()));
     }
@@ -2550,10 +2753,13 @@ async fn invoke_sub_agent_with_mcp_tools(
         if let Some(ref key) = api_key {
             req = req.header("Authorization", format!("Bearer {key}"));
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| crate::i18n::tr(&format!("OpenAI-compatible 요청 실패: {e}"), &format!("OpenAI-compatible request failed: {e}")))?;
+        let resp = tokio::select! {
+            r = req.send() => r.map_err(|e| crate::i18n::tr(&format!("OpenAI-compatible 요청 실패: {e}"), &format!("OpenAI-compatible request failed: {e}")))?,
+            _ = wait_cancelled_opt(cancel) => {
+                cleanup_mcp_manager(&mgr_arc).await;
+                return Err("cancelled".to_string());
+            }
+        };
         if !resp.status().is_success() {
             let code = resp.status();
             let txt = resp.text().await.unwrap_or_default();
@@ -2631,7 +2837,11 @@ async fn call_agent_server_once(
     user_content: &str,
     timeout_sec: u64,
     cwd: &Path,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> Result<String, String> {
+    if is_cancelled_opt(cancel) {
+        return Err("cancelled".to_string());
+    }
     let base = server.base_url.trim().trim_end_matches('/');
     // 테스트/하네스용 결정적 스텁 서버 (`stub://<label>`).
     if let Some(stub_name) = base.strip_prefix("stub://") {
@@ -2673,7 +2883,10 @@ async fn call_agent_server_once(
             if let Some(key) = api_key {
                 req = req.header("Authorization", format!("Bearer {key}"));
             }
-            let resp = req.send().await.map_err(|e| crate::i18n::tr(&format!("Ollama 요청 실패: {e}"), &format!("Ollama request failed: {e}")))?;
+            let resp = tokio::select! {
+                r = req.send() => r.map_err(|e| crate::i18n::tr(&format!("Ollama 요청 실패: {e}"), &format!("Ollama request failed: {e}")))?,
+                _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+            };
             if !resp.status().is_success() {
                 let code = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
@@ -2700,7 +2913,10 @@ async fn call_agent_server_once(
             if let Some(key) = api_key {
                 req = req.header("x-api-key", key);
             }
-            let resp = req.send().await.map_err(|e| crate::i18n::tr(&format!("Anthropic 요청 실패: {e}"), &format!("Anthropic request failed: {e}")))?;
+            let resp = tokio::select! {
+                r = req.send() => r.map_err(|e| crate::i18n::tr(&format!("Anthropic 요청 실패: {e}"), &format!("Anthropic request failed: {e}")))?,
+                _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+            };
             if !resp.status().is_success() {
                 let code = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
@@ -2733,12 +2949,10 @@ async fn call_agent_server_once(
                     "maxOutputTokens": server.max_tokens,
                 }
             });
-            let resp = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| crate::i18n::tr(&format!("Gemini 요청 실패: {e}"), &format!("Gemini request failed: {e}")))?;
+            let resp = tokio::select! {
+                r = client.post(&url).json(&body).send() => r.map_err(|e| crate::i18n::tr(&format!("Gemini 요청 실패: {e}"), &format!("Gemini request failed: {e}")))?,
+                _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+            };
             if !resp.status().is_success() {
                 let code = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
@@ -2774,10 +2988,10 @@ async fn call_agent_server_once(
             if let Some(key) = api_key {
                 req = req.header("Authorization", format!("Bearer {key}"));
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| crate::i18n::tr(&format!("OpenAI-compatible 요청 실패: {e}"), &format!("OpenAI-compatible request failed: {e}")))?;
+            let resp = tokio::select! {
+                r = req.send() => r.map_err(|e| crate::i18n::tr(&format!("OpenAI-compatible 요청 실패: {e}"), &format!("OpenAI-compatible request failed: {e}")))?,
+                _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+            };
             if !resp.status().is_success() {
                 let code = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
@@ -2815,12 +3029,41 @@ pub async fn run_stage_sub_agents<F>(
     parent_draft: Option<String>,
     cwd: &Path,
     scheduler: &HostExecutionScheduler,
+    on_status: F,
+) -> Vec<SubAgentResult>
+where
+    F: FnMut(AgentStatusUpdate),
+{
+    run_stage_sub_agents_with_cancel(
+        stage,
+        cfg,
+        objective,
+        context_summary,
+        parent_draft,
+        cwd,
+        scheduler,
+        None,
+        on_status,
+    )
+    .await
+}
+
+/// Cancel-aware stage runner — propagates `cancel` into every spawned sub-agent task.
+pub async fn run_stage_sub_agents_with_cancel<F>(
+    stage: ExecutionStage,
+    cfg: &AgentsConfig,
+    objective: &str,
+    context_summary: &str,
+    parent_draft: Option<String>,
+    cwd: &Path,
+    scheduler: &HostExecutionScheduler,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
     mut on_status: F,
 ) -> Vec<SubAgentResult>
 where
     F: FnMut(AgentStatusUpdate),
 {
-    if !cfg.enabled {
+    if !cfg.enabled || is_cancelled_opt(cancel.as_ref()) {
         return Vec::new();
     }
     let targets: Vec<SubAgentConfig> = cfg
@@ -2859,6 +3102,7 @@ where
         let cfg_c = cfg_arc.clone();
         let cwd_c = cwd_buf.clone();
         let sched_c = scheduler.clone();
+        let cancel_c = cancel.clone();
         let payload = TaskPayload {
             task_id: format!("{}_{}", stage.as_str().to_lowercase(), idx + 1),
             stage: stage.as_str().to_string(),
@@ -2869,7 +3113,7 @@ where
         };
         join_set.spawn(async move {
             let _permit = sem_c.acquire_owned().await.ok();
-            invoke_sub_agent(&sub, &payload, &cfg_c, &cwd_c, &sched_c).await
+            invoke_sub_agent_with_cancel(&sub, &payload, &cfg_c, &cwd_c, &sched_c, cancel_c.as_ref()).await
         });
     }
 
@@ -3276,7 +3520,7 @@ required_tools:
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
                     let _ = sock.shutdown().await;
-                    log.hits.lock().unwrap().push((path, started, Instant::now()));
+                    log.hits.lock().unwrap_or_else(|e| e.into_inner()).push((path, started, Instant::now()));
                 });
             }
         });
@@ -3342,7 +3586,7 @@ required_tools:
         let sched = HostExecutionScheduler::from_config(&cfg);
         let rs = run_stage_sub_agents(ExecutionStage::PreProcess, &cfg, "q", "", None, &ws, &sched, |_| {}).await;
         assert!(rs.iter().all(|r| r.ok), "{rs:?}");
-        let mut spans: Vec<_> = log.hits.lock().unwrap().iter().filter(|h| h.0.ends_with("/chat/completions")).cloned().collect();
+        let mut spans: Vec<_> = log.hits.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|h| h.0.ends_with("/chat/completions")).cloned().collect();
         assert_eq!(spans.len(), 2);
         spans.sort_by_key(|h| h.1);
         assert!(spans[1].1 >= spans[0].2, "같은 호스트의 두 요청 구간이 겹쳤다");
@@ -3357,8 +3601,8 @@ required_tools:
         let sched = HostExecutionScheduler::from_config(&cfg);
         let rs = run_stage_sub_agents(ExecutionStage::PreProcess, &cfg, "q", "", None, &ws, &sched, |_| {}).await;
         assert!(rs.iter().all(|r| r.ok));
-        let a = l1.hits.lock().unwrap().iter().find(|h| h.0.ends_with("/chat/completions")).cloned().unwrap();
-        let b = l2.hits.lock().unwrap().iter().find(|h| h.0.ends_with("/chat/completions")).cloned().unwrap();
+        let a = l1.hits.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|h| h.0.ends_with("/chat/completions")).cloned().unwrap();
+        let b = l2.hits.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|h| h.0.ends_with("/chat/completions")).cloned().unwrap();
         assert!(a.1 < b.2 && b.1 < a.2, "서로 다른 호스트는 병렬이어야 한다");
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -3377,7 +3621,7 @@ required_tools:
         assert!(rs.is_empty());
         assert!(build_auto_routing_tool_def(&cfg, &ws).is_none());
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(log.hits.lock().unwrap().is_empty(), "DISABLED 는 요청 0건이어야 한다");
+        assert!(log.hits.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "DISABLED 는 요청 0건이어야 한다");
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -3553,7 +3797,7 @@ required_tools:
             })
         });
         let (addr, srv_handle) =
-            crate::a2a::A2aHttpServer::bind("127.0.0.1:0", cards, def_card, store, handler)
+            crate::a2a::A2aHttpServer::bind("127.0.0.1:0", cards, def_card, store, handler, std::sync::Arc::new(std::sync::Mutex::new(None)))
                 .await
                 .unwrap();
 
@@ -3712,5 +3956,59 @@ required_tools:
         sub.server.model_id = "qwen-sub".into();
         cfg.sub_agents.push(sub);
         assert!(detect_vram_conflicts(&cfg).is_empty());
+    }
+
+    #[tokio::test]
+    async fn acquire_if_contested_and_invoke_abort_immediately_on_cancel() {
+        let ws = temp_ws("cancel-prop");
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.routing_policy.serialize_same_host_different_models = true;
+        cfg.main_agent.server.base_url = "http://127.0.0.1:18899/v1".into();
+        cfg.main_agent.server.model_id = "model-a".into();
+        let sub = SubAgentConfig {
+            id: "sub_cancel".into(),
+            name: "CancelTest".into(),
+            role: "Tester".into(),
+            execution_mode: ExecutionMode::Auto,
+            server: AgentServerConfig {
+                base_url: "http://127.0.0.1:18899/v1".into(),
+                model_id: "model-b".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.sub_agents.push(sub.clone());
+        let sched = HostExecutionScheduler::from_config(&cfg);
+        // Hold the contested host lock.
+        let held = sched.acquire_if_contested("http://127.0.0.1:18899/v1").await;
+        assert!(held.is_some());
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let sched2 = sched.clone();
+        let ws2 = ws.clone();
+        let cfg2 = cfg.clone();
+        let h = tokio::spawn(async move {
+            let payload = TaskPayload {
+                task_id: "t1".into(),
+                stage: "AUTO".into(),
+                objective: "obj".into(),
+                context_summary: String::new(),
+                expected_output_format: "markdown".into(),
+                parent_draft: None,
+            };
+            invoke_sub_agent_with_cancel(&sub, &payload, &cfg2, &ws2, &sched2, Some(&rx)).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let _ = tx.send(true);
+        let res = tokio::time::timeout(std::time::Duration::from_millis(300), h)
+            .await
+            .expect("invoke_sub_agent_with_cancel must abort promptly on cancel")
+            .unwrap();
+        assert!(!res.ok);
+        assert_eq!(res.error.as_deref(), Some("cancelled"));
+        assert!(!res.fallback_used);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

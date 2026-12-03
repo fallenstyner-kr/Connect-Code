@@ -22,6 +22,8 @@ import * as path from "node:path";
 // (A1-차분표 run-stub 원본 85줄). → 이 파일은 **어떤 Rust 전용 이름도 코드에 적지 않는다**.
 import type { ConversationRunRequest, RuntimeEvent, RuntimeSummary } from "./MessageTypes.js";
 import type { RuntimeHostOptions } from "./createRuntimeEnvironment.js";
+import type { PermissionPromptRequest } from "../permissions/PermissionPrompter.js";
+import type { PermissionScope } from "../permissions/PermissionPolicy.js";
 
 /** 조종 파일 규약 (args.rs help 실측) — 한 메시지 한 파일, `.inbox/` 에 쓴다. */
 type ControlMessage = {
@@ -101,9 +103,10 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
       const sessionFile = path.join(workspace, ".connect-code", "session.json");
       const configFile = path.join(workspace, ".connect-code", "config.json");
       // 설정 → 엔진이 읽는 파일 (A-5 — 원본과 같은 형식: 중첩 JSON, `connectCode` 감쌈 허용).
-      if (!fs.existsSync(configFile)) {
-        fs.writeFileSync(configFile, JSON.stringify(options.settings));
-      }
+      // SH-05(코드감사 2026-12-01): `existsSync` 로 "없을 때만" 썼다 — 최초 1회 생성 이후
+      // VS Code 에서 바꾼 설정이 이 파일에 전혀 반영되지 않았다. 매 실행마다 최신
+      // `options.settings` 로 덮어쓴다.
+      fs.writeFileSync(configFile, JSON.stringify(options.settings));
 
       const args = [
         "run",
@@ -111,10 +114,10 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
         "--output-format", "json",
         "--session", sessionFile,
         "--cwd", workspace,
+        "--config", configFile,
         "--queue-control-file", controlFile,
         "--interactive-control", // 승인·질문 왕복을 이 경로로 받는다 (Plan 137 D-3, 이번 세션 배선)
       ];
-      if (fs.existsSync(configFile)) args.push("--config", configFile);
 
       // stderr 는 별도 스레드로 뽑아낸다 — 한 쪽만 읽으면 파이프가 채여서 데드락 (Windows 버퍼 ~4KB).
       // 이 코드베이스의 규약 그대로 (wrapper/vs2022/src/main.rs::copy_bytes).
@@ -134,6 +137,15 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
       });
 
       let summary: RuntimeSummary | undefined;
+      let childExited = false;
+      let spawnError: Error | undefined;
+      // SX-2(코드감사 2026-12-02): spawn 자체가 실패하면(바이너리 경로 오류 등) Node 는
+      // 'error' 이벤트를 낸다 — 리스너가 없으면 uncaught exception 으로 확장 호스트가 죽는다.
+      child.on("error", (err: Error) => {
+        spawnError = err;
+        childExited = true;
+      });
+      child.on("close", () => { childExited = true; });
       let buffer = "";
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
@@ -146,26 +158,58 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
           let event: Record<string, unknown>;
           try { event = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
           if (event.type === "summary") { summary = event as unknown as RuntimeSummary; continue; }
-          onEvent(event as unknown as RuntimeEvent);
+          // LB-4(코드감사 2026-12-02 2차): 엔진 웹뷰 프로토콜 → RuntimeEvent 번역. 대응이 없는
+          // 제어성 메시지(streamStart 등)는 `undefined` 로 건너뛴다.
+          const translated = translateEngineEventToRuntimeEvent(event, request.sessionId ?? "rust-proxy");
+          if (translated) onEvent(translated);
           // C-4 — 엔진이 카드를 물으면 **확장의 처리기**에 넘기고 답을 조종 파일로 쓴다.
-          void settleCard(event, options, writeControl);
+          // SX-4(코드감사 2026-12-02): settleCard 가 던지는 예외를 그냥 흘리면(unhandled
+          // rejection) 이 호스트 프로세스엔 전역 핸들러가 없어 조용히 사라지거나 프로세스가 죽는다.
+          settleCard(event, options, writeControl).catch((err) => {
+            process.stderr.write(`[rust-proxy] settleCard failed: ${err instanceof Error ? err.message : String(err)}\n`);
+          });
         }
       });
 
       if (request.abortSignal) {
-        request.abortSignal.addEventListener("abort", () => {
+        // SH-05(코드감사 2026-12-01): `addEventListener`만 걸면 (1) 이 코드에 닿기 전에
+        // 이미 중단된 신호는 다시는 "abort" 이벤트를 내지 않아 영원히 못 보고, (2) 조종
+        // 파일에 쓴 뒤에도 유예 시간 뒤 강제 종료가 없어 엔진이 행(hang)이면
+        // `child.on("close")`가 영원히 안 온다.
+        const onAbort = () => {
           // 중단은 조종 파일 후 프로세스 종료 (계획 §2 그림).
           writeControl({ prompts: [{ text: " ", mode: "abort-redirect" }] });
-        });
+          setTimeout(() => {
+            if (!childExited) child.kill();
+          }, 2000);
+        };
+        if (request.abortSignal.aborted) {
+          onAbort();
+        } else {
+          request.abortSignal.addEventListener("abort", onAbort);
+        }
       }
 
       drainStderr(child as never);
-      await new Promise<void>((resolve) => child.on("close", () => resolve()));
+      // SX-2: 'error'(spawn 실패)만 나고 'close' 가 전혀 오지 않는 경우도 있으므로 둘 다에서 풀어준다.
+      await new Promise<void>((resolve) => {
+        child.on("close", () => resolve());
+        child.on("error", () => resolve());
+      });
       if (buffer.trim()) {
         try {
           const last = JSON.parse(buffer.trim()) as Record<string, unknown>;
           if (last.type === "summary") summary = last as unknown as RuntimeSummary;
         } catch { /* 마지막 줄이 잘렸을 수 있다 — summary 는 이미 받았을 가능성이 높다 */ }
+      }
+
+      if (spawnError) {
+        return {
+          runId: request.sessionId ?? "rust-proxy",
+          stopReason: "provider_error",
+          success: false,
+          text: `Failed to start engine (${engine}): ${spawnError.message}`,
+        };
       }
 
       // 엔진이 summary 줄 없이 끝난 경우 (실측: stub 런은 streamStart·contextWindow·usage·streamEnd
@@ -179,6 +223,175 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
     },
   };
   return proxy;
+}
+
+/**
+ * LB-4(코드감사 2026-12-02 2차): 엔진이 stdout 에 내는 줄은 **웹뷰 프로토콜**(HostToWebview,
+ * `webview_protocol.rs`)이지 `RuntimeEvent`(`MessageTypes.ts`, in-process 런타임이 쓰는 kebab-case
+ * 계약)가 아니다. `run()`은 이걸 "그대로 onEvent 에 넘긴다"고 되어 있었지만 실은 이름과 모양이
+ * 전혀 다르다 — `forwardRuntimeEvent`(유일한 소비자)의 `switch(event.type)`는 kebab-case만 알아서
+ * 엔진 이벤트가 전부 조용히 버려졌다(스트리밍·도구카드·권한/질문카드 전부 무응답).
+ *
+ * 여기서 `RuntimeEvent` 모양으로 번역해 둔다 — 그래야 `forwardRuntimeEvent`뿐 아니라
+ * `SidebarChatProvider.run()` 콜백의 인라인 검사(`event.type === "text-delta"` 등, chunks·lastTool·
+ * lastError·execLog 집계)도 같이 동작한다. 엔진 쪽 JSON 은 `runId`/`timestamp` 를 싣지 않으므로
+ * 이 실행의 세션 id 와 수신 시각으로 채운다 — 정렬·표시에는 충분하다.
+ */
+function translateEngineEventToRuntimeEvent(raw: Record<string, unknown>, runId: string): RuntimeEvent | undefined {
+  const timestamp = new Date().toISOString();
+  const base = { runId, timestamp };
+  const type = String(raw.type ?? "");
+
+  switch (type) {
+    case "streamChunk":
+      return { ...base, type: "text-delta", text: String(raw.value ?? "") };
+    case "reasoningChunk":
+      return { ...base, type: "reasoning-delta", text: String(raw.value ?? "") };
+    case "usage":
+      return {
+        ...base,
+        type: "usage",
+        usage: { inputTokens: raw.inputTokens as number | undefined, outputTokens: raw.outputTokens as number | undefined },
+      };
+    case "toolStart": {
+      const toolUse = (raw.toolUse as { id?: string; name?: string; input?: unknown } | undefined) ?? {};
+      return { ...base, type: "tool-call", toolCallId: String(toolUse.id ?? ""), name: String(toolUse.name ?? ""), input: toolUse.input };
+    }
+    case "toolEnd": {
+      const toolUse = (raw.toolUse as { id?: string; name?: string } | undefined) ?? {};
+      const toolCallId = String(raw.toolUseId ?? toolUse.id ?? "");
+      const result = (raw.result as { ok?: boolean; content?: unknown; data?: unknown; error?: unknown } | undefined) ?? {};
+      const ok = raw.ok !== false && result.ok !== false;
+      const name = String(toolUse.name ?? raw.name ?? "");
+      if (ok) {
+        return { ...base, type: "tool-result", toolCallId, name, result: result.data ?? result.content };
+      }
+      return {
+        ...base,
+        type: "tool-error",
+        toolCallId,
+        name,
+        message: String(result.error ?? result.content ?? ""),
+        result: result.data,
+      };
+    }
+    case "permissionRequest": {
+      const request = (raw.request as Record<string, unknown> | undefined) ?? raw;
+      const toolUse = (request.toolUse as { name?: string; input?: unknown } | undefined) ?? {};
+      return {
+        ...base,
+        type: "permission-request",
+        requestId: String(request.requestId ?? ""),
+        tool: String(toolUse.name ?? ""),
+        reason: String(request.reason ?? ""),
+        critical: request.critical === true,
+        input: toolUse.input,
+        runScope: typeof request.allowAlwaysScope === "string" ? (request.allowAlwaysScope as string) : undefined,
+      };
+    }
+    case "permissionResolved":
+      return {
+        ...base,
+        type: "permission-result",
+        requestId: String(raw.requestId ?? ""),
+        tool: "",
+        approved: raw.decision !== "deny",
+        reason: "",
+      };
+    case "userQuestion": {
+      const q = (raw.event as Record<string, unknown> | undefined) ?? raw;
+      const requestId = String(q.requestId ?? "");
+      return {
+        ...base,
+        type: "user-question",
+        questionId: requestId,
+        toolCallId: requestId,
+        question: String(q.question ?? ""),
+        choices: q.options as string[] | undefined,
+        defaultAnswer: q.defaultAnswer as string | undefined,
+        input: undefined,
+      };
+    }
+    case "userQuestionCanceled":
+      return {
+        ...base,
+        type: "user-answer",
+        questionId: String(raw.requestId ?? ""),
+        toolCallId: String(raw.requestId ?? ""),
+        answered: false,
+        reason: "canceled",
+      };
+    case "error":
+      return { ...base, type: "error", message: String(raw.message ?? ""), fatal: true };
+    case "retry": {
+      const e = (raw.event as Record<string, unknown> | undefined) ?? raw;
+      return { ...base, type: "retry", attempt: Number(e.attempt ?? 0), message: String(e.errorSummary ?? ""), maxAttempts: e.total as number | undefined };
+    }
+    // 아래는 엔진도 RuntimeEvent 와 같은 type 이름을 쓰지만 `{type, event:{...}}` 로 한 겹
+    // 더 감싼다(웹뷰가 바로 펼쳐 쓰는 모양) — 평평하게 펴기만 하면 된다.
+    case "progress":
+    case "recovery":
+    case "contextWindow":
+    case "promptDelivery":
+    case "failure":
+    case "taskState":
+    case "agentStatus":
+    case "laneEvent":
+    case "userMessage":
+    case "goal":
+    case "plan":
+    case "status": {
+      const e = (raw.event as Record<string, unknown> | undefined) ?? {};
+      return { ...base, type, ...e } as unknown as RuntimeEvent;
+    }
+    default:
+      // streamStart·permissionPreparing·permissionDenied·permissionCanceled·slashResult·
+      // finalAnswer·streamEnd·queue·focusInput·incompleteRun·attachment·modelsList·init 등은
+      // `RuntimeEvent` 에 대응이 없다 — 웹뷰 카드가 아니라 프로토콜 제어용이므로 건너뛴다.
+      return undefined;
+  }
+}
+
+/**
+ * LB-1(코드감사 2026-12-02): 엔진의 `tool:<name>[:cmd:<prefix>|:exact:<cmd>|:<path>]` 형태
+ * 문자열 scope(`trust.rs::tool_scope_for_input` 실측)를 TS `PermissionScope` 객체로 되살린다.
+ * 완벽한 역변환은 아니지만(예: workspaceOnly 는 엔진이 안 보내 추정), "Allow Always" 클릭 시
+ * `permissionScopeFrom` 이 `undefined.tool` 로 죽지 않게 하는 것이 목적이다.
+ */
+function parseEngineScope(raw: unknown, toolName: string): PermissionScope {
+  const scopeStr = typeof raw === "string" ? raw : "";
+  const m = scopeStr.match(/^tool:([^:]+)(?::(.*))?$/);
+  if (!m) return { tool: toolName, workspaceOnly: true };
+  const [, tool, rest] = m;
+  if (rest === undefined) return { tool, workspaceOnly: true };
+  if (tool === "bash") {
+    if (rest.startsWith("cmd:")) return { tool, commandPrefix: rest.slice(4) };
+    if (rest.startsWith("exact:")) return { tool, commandPrefix: rest.slice(6) };
+    return { tool, workspaceOnly: true };
+  }
+  return { tool, pathPrefix: rest, workspaceOnly: true };
+}
+
+/**
+ * LB-1: 엔진 `permissionRequest` 이벤트(`event.request`)를 실제 프롬프터가 기대하는
+ * `PermissionPromptRequest` 모양으로 바꾼다. userQuestion 쪽의 기존 변환(SH-05)과 같은 이유다.
+ */
+function permissionRequestFromEngineEvent(event: Record<string, unknown>, requestId: string): PermissionPromptRequest {
+  const raw = (event.request as Record<string, unknown> | undefined) ?? event;
+  const toolUse = (raw.toolUse as { id?: string; name?: string; input?: unknown } | undefined) ?? {};
+  const tool = String(toolUse.name ?? "");
+  const critical = raw.critical === true;
+  return {
+    requestId,
+    tool,
+    input: toolUse.input,
+    decision: {
+      state: "ask",
+      reason: String(raw.reason ?? raw.detail ?? ""),
+      critical,
+      suggestedScope: parseEngineScope(raw.allowAlwaysScope, tool),
+    },
+  };
 }
 
 /** 엔진 이벤트 → 확장의 처리기 → 답을 조종 파일로 (C-4). 처리기가 없으면 엔진이 자기 규칙대로 처리한다. */
@@ -195,15 +408,37 @@ async function settleCard(
     // 최상위 requestId 는 permissionPreparing 에만 있다 — 두 곳 다 본다.
     const requestId = String(event.requestId ?? (event.request as { requestId?: string } | undefined)?.requestId ?? "");
     if (!requestId) return;
-    const answer = await options.prompter.requestPermission(((event.request as never) ?? event) as never);
+    // LB-1(코드감사 2026-12-02): `webview_protocol.rs::make_permission_request` 가 내는 모양은
+    // `{requestId, reason, detail, critical, cannotRemember, allowAlwaysScope, toolUse:{id,name,input}}`
+    // 인데, 실제 프롬프터(`PermissionPromptRequest`)가 기대하는 모양은
+    // `{requestId, tool, input, decision:{state,reason,critical,suggestedScope}}` 다. `tool`·`decision`
+    // 필드가 아예 없어 그대로 넘기면 프롬프터가 `request.decision.critical` 등을 읽는 순간 TypeError —
+    // userQuestion 쪽(바로 아래)은 이미 같은 방식으로 변환하는데 permission 쪽만 빠져 있었다.
+    const permRequest = permissionRequestFromEngineEvent(event, requestId);
+    const answer = await options.prompter.requestPermission(permRequest);
     const remember = (answer as { rememberForRun?: boolean }).rememberForRun;
     writeControl({ responses: [{ kind: "permission", requestId, approved: answer.approved === true, ...(remember ? { rememberForRun: true } : {}) }] });
     return;
   }
   if ((event.type === "user-question" || event.type === "userQuestion") && options.questionHandler?.askUserQuestion) {
-    const questionId = String(event.questionId ?? (event.request as { questionId?: string } | undefined)?.questionId ?? "");
+    // SH-05(코드감사 2026-12-01): 엔진이 실제로 내는 모양은 `permissionRequest`와 다르다 —
+    // `webview_protocol.rs::make_user_question`는 `requestId`/`question`/`options`/
+    // `defaultAnswer` 를 `event.request` 가 아니라 **`event.event`** 아래 둔다. 이 코드가
+    // `event.request`·`questionId`만 찾아 항상 빈 문자열로 조기 return 했던 탓에
+    // 질문마다 아무도 답하지 않아 엔진이 `CARD_WAIT_MS`(5분) 내내 멈췄다.
+    const nested = (event.event as Record<string, unknown> | undefined) ?? (event.request as Record<string, unknown> | undefined) ?? event;
+    const questionId = String(nested.requestId ?? nested.questionId ?? event.questionId ?? "");
     if (!questionId) return;
-    const result = await options.questionHandler.askUserQuestion(((event.request as never) ?? event) as never);
+    const choices = (nested.options as string[] | undefined) ?? (nested.choices as string[] | undefined) ?? [];
+    const defaultAnswer = (nested.defaultAnswer as string | undefined) ?? undefined;
+    const result = await options.questionHandler.askUserQuestion({
+      questionId,
+      toolCallId: questionId,
+      question: String(nested.question ?? ""),
+      choices,
+      defaultAnswer,
+      input: undefined,
+    } as never);
     if (result.answer) writeControl({ responses: [{ kind: "question", questionId, answer: String(result.answer) }] });
   }
 }

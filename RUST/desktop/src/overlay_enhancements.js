@@ -23,6 +23,7 @@
     terminalHistory: [],
     terminalHistIdx: -1,
     terminalRunning: false,
+    terminalCwd: "",
     lastUsageMetrics: null,
     sessionPinnedMap: {},
     mcpTestCb: null,
@@ -300,7 +301,8 @@
     var existing = document.getElementById("connectOnboardingBanner");
     var c = state.connection || {};
     var noModels = Boolean(c.ok === true && Number(c.modelsCount || 0) === 0);
-    var shouldShow = Boolean((c.ok === false || noModels) && !state.onboardingDismissed);
+    var configError = c.configError ? String(c.configError) : "";
+    var shouldShow = Boolean((c.ok === false || noModels || configError) && !state.onboardingDismissed);
     if (!existing && !shouldShow) return;
     if (!existing) {
       existing = el("div", {
@@ -324,11 +326,13 @@
     var msgBox = el("div", { class: "connect-onboard-msg" });
     var errText = c.error ? String(c.error) : "";
     var isAuthErr = Boolean(errText && (/401|403|unauthorized|forbidden|인증/i).test(errText));
-    var titleText = noModels
-      ? (ko ? "⚠ 연결된 서버에 로드된 모델이 없습니다" : "⚠ No models loaded on server")
-      : (isAuthErr
-        ? (ko ? "🔒 LLM 서버 인증이 필요합니다" : "🔒 LLM server authentication required")
-        : (ko ? "🔌 LLM 서버에 연결되지 않았습니다" : "🔌 No LLM server connected"));
+    var titleText = configError
+      ? (ko ? "⚠ 설정 파일에 읽을 수 없는 값이 있습니다" : "⚠ A setting in the config file cannot be read")
+      : noModels
+        ? (ko ? "⚠ 연결된 서버에 로드된 모델이 없습니다" : "⚠ No models loaded on server")
+        : (isAuthErr
+          ? (ko ? "🔒 LLM 서버 인증이 필요합니다" : "🔒 LLM server authentication required")
+          : (ko ? "🔌 LLM 서버에 연결되지 않았습니다" : "🔌 No LLM server connected"));
     msgBox.appendChild(el("strong", {}, titleText));
     var basePrefix = c.baseUrl ? ((ko ? "현재 주소: " : "Current baseUrl: ") + c.baseUrl + " — ") : "";
     var errDetail = errText ? (errText + " · ") : "";
@@ -337,7 +341,11 @@
       : (isAuthErr
         ? (ko ? "설정 편집 또는 프로필 관리에서 API 키를 입력·저장하세요." : "Enter and save a valid API key in Settings or Server Profiles.")
         : (ko ? "설정 편집 또는 프로필 관리에서 로컬 LLM(Ollama · LM Studio · vLLM)이나 API 키를 먼저 설정하세요." : "Configure a local LLM or API server in Settings or Server Profiles to start."));
-    msgBox.appendChild(el("span", {}, basePrefix + errDetail + guide));
+    var detail = configError
+      ? configError + " · " + (c.configPath || "") + " — " +
+        (ko ? "설정 편집에서 값을 고치거나 파일을 직접 수정하세요." : "Fix the value in Edit Settings or edit the file.")
+      : basePrefix + errDetail + guide;
+    msgBox.appendChild(el("span", {}, detail));
 
     var acts = el("div", { class: "connect-onboard-actions" });
     var settingsBtn = el("button", { type: "button", class: "connect-onboard-btn primary" }, ko ? "⚙ 설정 편집" : "⚙ Edit Settings");
@@ -693,18 +701,6 @@
   var acMode = null; // "slash" | "file"
   var acTokenStart = 0;
 
-  function flattenWorkspaceFiles(nodes, out) {
-    out = out || [];
-    (nodes || []).forEach(function (n) {
-      if (n.kind === "file") {
-        out.push(n);
-      } else if (Array.isArray(n.children)) {
-        flattenWorkspaceFiles(n.children, out);
-      }
-    });
-    return out;
-  }
-
   function ensureAcPopup() {
     if (acPopup) return acPopup;
     ensureEnhancementStyle();
@@ -804,16 +800,18 @@
         var fq = atMatch[1].toLowerCase();
         acTokenStart = pos - atMatch[1].length - 1;
         acMode = "file";
-        var files = flattenWorkspaceFiles(I.explorerState.tree || []);
-        acItems = files.filter(function (f) {
-          var rel = String(f.relPath || f.name || "").toLowerCase();
-          return !fq || rel.indexOf(fq) >= 0;
-        }).slice(0, 12).map(function (f) {
-          var rel = f.relPath || f.name;
-          return { label: I.fileIconFor(f.name) + " " + rel, desc: I.fmtBytes(f.size), insertText: "`" + rel + "` " };
+        var typed = inp.value, tokenStart = acTokenStart;
+        I.searchFiles(fq, 12, function (files) {
+          if (inp.value !== typed) return; // 그사이 더 쳤다
+          acMode = "file";
+          acTokenStart = tokenStart;
+          acItems = files.map(function (f) {
+            var rel = f.relPath || f.name;
+            return { label: I.fileIconFor(f.name) + " " + rel, desc: I.fmtBytes(f.size), insertText: "`" + rel + "` " };
+          });
+          acIndex = 0;
+          renderAcPopup(inp);
         });
-        acIndex = 0;
-        renderAcPopup(inp);
         return;
       }
 
@@ -935,6 +933,11 @@
     bar.appendChild(editChip);
   }
 
+  var promptDraft = null;
+  (window.__connectUnsavedWindows = window.__connectUnsavedWindows || []).push(function () {
+    return promptDraft ? promptDraft() : "";
+  });
+
   function openPromptLibraryModal() {
     var shell = I.createModalShell(ko ? "프롬프트 라이브러리" : "Prompt Library");
     var wrap = el("div", { class: "connect-desktop-form" });
@@ -965,6 +968,7 @@
         });
         var delBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
         delBtn.addEventListener("click", function () {
+          if (!window.confirm(ko ? "템플릿 '" + it.title + "' 을(를) 삭제할까요?" : "Delete the template '" + it.title + "'?")) return;
           items.splice(idx, 1);
           post({ type: "desktop:savePromptLibrary", items: items });
           redraw();
@@ -989,11 +993,17 @@
     addSec.appendChild(field("connectPromptBody", ko ? "프롬프트 내용" : "Prompt Text", pIn));
     var acts = el("div", { class: "connect-desktop-actions" });
     var closeBtn = el("button", { type: "button" }, I.TEXT.close);
-    closeBtn.addEventListener("click", I.closeModal);
+    // LB-3(코드감사 2026-12-02): closeModal 을 직접 부르면 closeGuard 를 건너뛴다 — requestCloseModal 이어야
+    // 아래 setCloseGuard 가 실제로 Esc·배경클릭·X 전부에 적용된다(createModalShell 의 X·배경클릭은 이미
+    // requestClose 를 쓰므로, 여기 버튼만 맞춰 준다).
+    closeBtn.addEventListener("click", I.requestCloseModal || I.closeModal);
     var addBtn = el("button", { type: "submit", class: "primary" }, ko ? "추가 및 저장" : "Add & Save");
     acts.appendChild(closeBtn);
     acts.appendChild(addBtn);
     addSec.appendChild(acts);
+    promptDraft = function () {
+      return tIn.isConnected && (tIn.value.trim() || pIn.value.trim()) ? (ko ? "프롬프트 템플릿 (추가하지 않음)" : "Prompt template (not added)") : "";
+    };
     addSec.addEventListener("submit", function (ev) {
       ev.preventDefault();
       if (!tIn.value.trim() || !pIn.value.trim()) return;
@@ -1006,6 +1016,17 @@
     wrap.appendChild(addSec);
     shell.box.appendChild(wrap);
     I.mountModal(shell);
+    // LB-3: 입력 중이던 제목/본문이 있는데 Esc·배경클릭·X 로 그냥 닫으면 경고 없이 소실됐다.
+    if (typeof I.setCloseGuard === "function") {
+      I.setCloseGuard(
+        function () {
+          var draft = promptDraft();
+          if (!draft) return true;
+          return window.confirm(ko ? "저장하지 않은 프롬프트 템플릿이 있습니다. 닫으시겠습니까?" : "You have an unsaved prompt template. Close anyway?");
+        },
+        promptDraft
+      );
+    }
   }
 
   // ── A-3: 세션 모달 확장 (검색 · 고정 · 삭제) ─────────────────────────────────
@@ -1234,7 +1255,16 @@
             sCount.textContent = (res && res.error) || (ko ? "검색 실패" : "Error");
             return;
           }
-          sCount.textContent = (res.totalMatches || 0) + (ko ? "건" : " hits") + (res.truncated ? "+" : "");
+          var total = res.totalMatches || 0;
+          var shown = res.shownMatches || 0;
+          var more = res.complete === false ? "+" : "";
+          sCount.textContent = total + more + (ko ? "건" : " hits") +
+            (shown < total ? (ko ? " (" + shown + "건 표시)" : " (" + shown + " shown)") : "");
+          var notes = [];
+          if (shown < total) notes.push(ko ? "파일마다 앞의 일부 결과만 표시합니다." : "Only the first results of each file are listed.");
+          if (res.complete === false) notes.push(ko ? "검색 한도에 도달해 일부 파일은 확인하지 못했습니다." : "The search limit was reached; some files were not checked.");
+          if (res.skippedLarge) notes.push(ko ? "4MB 를 넘는 파일 " + res.skippedLarge + "개는 검색하지 않았습니다." : res.skippedLarge + " file(s) over 4 MB were not searched.");
+          if (notes.length) sRes.appendChild(el("div", { class: "connect-desktop-hint connect-enh-search-note", role: "status" }, "⚠ " + notes.join(" ")));
           if (!res.files || !res.files.length) {
             sRes.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:14px;text-align:center" }, ko ? "일치하는 내용이 없습니다." : "No matches."));
             return;
@@ -1243,7 +1273,9 @@
             var card = el("div", { class: "connect-enh-sfile" });
             var head = el("div", { class: "connect-enh-sfile-head" });
             head.appendChild(el("span", { style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", title: f.relPath }, I.fileIconFor(f.name) + " " + f.relPath));
-            head.appendChild(el("span", { style: "opacity:.7;flex:0 0 auto" }, String((f.matches || []).length)));
+            var listed = (f.matches || []).length;
+            var count = f.matchCount || listed;
+            head.appendChild(el("span", { style: "opacity:.7;flex:0 0 auto" }, listed < count ? listed + "/" + count : String(count)));
             card.appendChild(head);
             (f.matches || []).forEach(function (m) {
               var hit = el("button", { type: "button", class: "connect-enh-shit" });
@@ -1408,8 +1440,8 @@
       label: ko ? "🗑 삭제" : "🗑 Delete",
       action: function () {
         var msg = isDir
-          ? (ko ? "폴더 '" + node.relPath + "' 와 내부 파일을 모두 삭제하시겠습니까?" : "Delete folder '" + node.relPath + "' and all contents?")
-          : (ko ? "파일 '" + node.relPath + "' 을(를) 삭제하시겠습니까?" : "Delete file '" + node.relPath + "'?");
+          ? (ko ? "폴더 '" + node.relPath + "' 와 내부 파일을 모두 휴지통으로 옮길까요?" : "Move folder '" + node.relPath + "' and all its contents to the recycle bin?")
+          : (ko ? "파일 '" + node.relPath + "' 을(를) 휴지통으로 옮길까요?" : "Move file '" + node.relPath + "' to the recycle bin?");
         if (!window.confirm(msg)) return;
         post({ type: "desktop:deleteEntry", path: node.path || node.relPath });
       }
@@ -1454,6 +1486,84 @@
   var mtTabs = [];
   var mtActiveId = null;
   var mtUi = null;
+  var mtStatus = null; // 편집기 상태 줄의 두 언어 문구 — 언어가 바뀌면 다시 적는다.
+
+  function setMtStatus(koText, enText, isError) {
+    mtStatus = [koText, enText];
+    if (!mtUi) return;
+    mtUi.statusEl.textContent = ko ? koText : enText;
+    mtUi.statusEl.classList.toggle("is-error", Boolean(isError));
+  }
+
+  // 저장하지 않은 파일 목록을 호스트에 알린다 — 창 닫기 · 폴더 전환 전에 묻는 근거다.
+  var reportedUnsaved = JSON.stringify([[], []]);
+  function reportUnsaved() {
+    var files = mtTabs.filter(function (t) { return t.dirty; }).map(function (t) { return t.relPath || t.name; });
+    // 저장 전 입력이 있는 창은 각자 이름(없으면 빈 글)을 돌려주는 함수를 등록한다.
+    var windows = (window.__connectUnsavedWindows || []).map(function (name) { return name(); }).filter(Boolean);
+    var key = JSON.stringify([files, windows]);
+    if (key === reportedUnsaved) return;
+    reportedUnsaved = key;
+    post({ type: "desktop:unsaved", files: files, windows: windows });
+  }
+  // 입력 직후 창을 닫아도 알 수 있게, 각 입력을 처리한 바로 뒤에 다시 본다.
+  ["input", "change", "click"].forEach(function (kind) {
+    document.addEventListener(kind, function () { setTimeout(reportUnsaved, 0); }, true);
+  });
+  setInterval(reportUnsaved, 500);
+
+  function closeEditorWindow() {
+    mtTabs = [];
+    mtActiveId = null;
+    if (mtWin) { mtWin.remove(); mtWin = null; }
+    reportUnsaved();
+  }
+
+  function sameOrInside(rel, base) {
+    var a = String(rel || "").replace(/\\/g, "/").toLowerCase();
+    var b = String(base || "").replace(/\\/g, "/").toLowerCase();
+    return Boolean(b) && (a === b || a.indexOf(b + "/") === 0);
+  }
+
+  // 탐색기에서 이름을 바꾸면 열린 탭도 새 이름을 따라간다.
+  function onEntryRenamed(res) {
+    if (!res || !res.oldRelPath) return;
+    var changed = false;
+    mtTabs.forEach(function (t) {
+      if (!sameOrInside(t.relPath, res.oldRelPath)) return;
+      var rest = String(t.relPath).slice(res.oldRelPath.length);
+      var wasActive = mtActiveId === t.id;
+      t.relPath = res.relPath + rest;
+      t.path = res.path + rest.replace(/\//g, "\\");
+      t.id = t.path;
+      t.name = t.relPath.split("/").pop();
+      t.deleted = false;
+      t.externalChanged = false;
+      if (wasActive) mtActiveId = t.id;
+      changed = true;
+    });
+    if (changed && mtUi) { mtUi.render(); }
+  }
+
+  // 지운 파일의 탭은 닫는다. 저장하지 않은 내용이 있으면 남겨 다시 만들 수 있게 한다.
+  function onEntryDeleted(res) {
+    if (!res || !res.relPath || !mtTabs.length) return;
+    mtTabs = mtTabs.filter(function (t) {
+      if (!sameOrInside(t.relPath, res.relPath)) return true;
+      if (!t.dirty) return false;
+      t.deleted = true;
+      t.externalChanged = true;
+      return true;
+    });
+    if (!mtTabs.length) { closeEditorWindow(); return; }
+    if (!mtTabs.some(function (t) { return t.id === mtActiveId; })) mtActiveId = mtTabs[0].id;
+    if (mtUi) mtUi.render();
+  }
+
+  function closeEditor() {
+    closeEditorWindow();
+    state.terminalCwd = "";
+  }
 
   function escapeHtml(s) {
     return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -1481,6 +1591,21 @@
     });
     return lines.join("\n");
   }
+
+  /* 편집기가 화면 밖으로 나가지 않게 크기와 위치를 줄인다. 최대화 상태는 CSS 가 맞춘다. */
+  function keepEditorInView() {
+    var win = mtWin;
+    if (!win || !win.isConnected || win.classList.contains("is-maximized")) return;
+    var maxW = Math.max(200, window.innerWidth - 16);
+    var maxH = Math.max(120, window.innerHeight - 16);
+    win.style.minWidth = Math.min(360, maxW) + "px";
+    if (win.offsetWidth > maxW) win.style.width = maxW + "px";
+    if (!win.classList.contains("is-minimized") && win.offsetHeight > maxH) win.style.height = maxH + "px";
+    var box = win.getBoundingClientRect();
+    win.style.left = Math.max(8, Math.min(box.left, window.innerWidth - box.width - 8)) + "px";
+    win.style.top = Math.max(8, Math.min(box.top, window.innerHeight - box.height - 8)) + "px";
+  }
+  window.addEventListener("resize", keepEditorInView);
 
   function ensureMultiTabWindow() {
     if (mtWin && mtWin.isConnected) return mtWin;
@@ -1518,15 +1643,18 @@
     minBtn.addEventListener("click", function () {
       win.classList.remove("is-maximized");
       win.classList.toggle("is-minimized");
+      keepEditorInView();
     });
     maxBtn.addEventListener("click", function () {
       win.classList.remove("is-minimized");
       win.classList.toggle("is-maximized");
+      keepEditorInView();
     });
     head.addEventListener("dblclick", function (ev) {
       if (ev.target && ev.target.closest && ev.target.closest("button")) return;
       win.classList.remove("is-minimized");
       win.classList.toggle("is-maximized");
+      keepEditorInView();
     });
 
     function persistBounds() {
@@ -1650,6 +1778,7 @@
 
     document.body.appendChild(win);
     mtWin = win;
+    keepEditorInView();
 
     function curTab() {
       for (var i = 0; i < mtTabs.length; i++) if (mtTabs[i].id === mtActiveId) return mtTabs[i];
@@ -1686,16 +1815,19 @@
       if (!t || !t.editing || t.saving) return;
       t.saving = true;
       t.conflict = false;
-      renderActiveTabUi();
-      statusEl.textContent = ko ? "저장하는 중…" : "Saving…";
-      statusEl.classList.remove("is-error");
-      post({
+      // 응답이 오기 전에 더 입력할 수 있다 — 저장된 것은 지금 보내는 내용까지다.
+      t.sentContent = t.content;
+      t.saveRequest = {
         type: "desktop:saveFile",
         path: t.path || t.relPath,
         content: t.content,
         mtimeMs: t.mtimeMs,
+        diskHash: t.diskHash,
         force: Boolean(force)
-      });
+      };
+      renderActiveTabUi();
+      setMtStatus("저장하는 중…", "Saving…");
+      post(t.saveRequest);
     }
 
     // 찾기 / 바꾸기 로직
@@ -1752,7 +1884,7 @@
       ta.value = parts.join(rIn.value);
       t.content = ta.value;
       t.dirty = t.content !== t.origContent;
-      statusEl.textContent = (parts.length - 1) + (ko ? "곳을 바꿨습니다." : " replaced.");
+      setMtStatus((parts.length - 1) + "곳을 바꿨습니다.", (parts.length - 1) + " replaced.");
       updateGutterAndCursor();
       renderActiveTabUi();
     });
@@ -1801,7 +1933,7 @@
       t.dirty = false;
       t.conflict = false;
       ta.value = t.content;
-      statusEl.textContent = ko ? "원래 내용으로 되돌렸습니다." : "Reverted.";
+      setMtStatus("원래 내용으로 되돌렸습니다.", "Reverted.");
       updateGutterAndCursor();
       renderActiveTabUi();
     });
@@ -1827,6 +1959,10 @@
     extReload.addEventListener("click", function () {
       var t = curTab();
       if (!t) return;
+      if (t.dirty) {
+        if (!window.confirm(ko ? "'" + t.name + "' 의 저장하지 않은 변경을 버리고 다시 불러올까요?" : "Discard unsaved changes to '" + t.name + "' and reload?")) return;
+        t.reloadRequested = true;
+      }
       t.externalChanged = false;
       post({ type: "desktop:previewFile", path: t.path || t.relPath, edit: t.editing });
     });
@@ -1850,6 +1986,7 @@
         win.remove();
         mtWin = null;
         mtActiveId = null;
+        reportUnsaved();
         return true;
       }
       if (mtActiveId === id) {
@@ -1863,10 +2000,7 @@
       var hasDirty = mtTabs.some(function (t) { return t.dirty; });
       if (hasDirty && !window.confirm(ko ? "저장하지 않은 파일이 있습니다. 창을 닫으시겠습니까?" : "Unsaved files exist. Close window?")) return;
       persistBounds();
-      mtTabs = [];
-      mtActiveId = null;
-      win.remove();
-      mtWin = null;
+      closeEditorWindow();
     });
 
     // 창을 만든 뒤에 언어가 바뀔 수 있다 — 고정 문구는 그릴 때마다 다시 적는다 (BUG-007).
@@ -1889,7 +2023,9 @@
       rAll.textContent = ko ? "모두" : "All";
     }
 
+    var tabNotice = false;
     function renderActiveTabUi() {
+      reportUnsaved();
       relabelEditor();
       tabBar.innerHTML = "";
       mtTabs.forEach(function (t) {
@@ -1909,6 +2045,12 @@
       pathSpan.textContent = t.path || t.relPath || "";
       pathSpan.title = t.path || "";
       extBanner.classList.toggle("is-show", Boolean(t.externalChanged));
+      if (t.deleted) {
+        extMsg.textContent = ko
+          ? "⚠ 이 파일이 삭제되었거나 이름이 바뀌었습니다. 저장하면 같은 이름으로 다시 만들 수 있습니다."
+          : "⚠ This file was deleted or renamed. Saving can create it again under the same name.";
+      }
+      extReload.style.display = t.deleted ? "none" : "";
 
       if (!t.ok) {
         ta.value = "";
@@ -1917,6 +2059,7 @@
         hlPre.style.display = "none";
         statusEl.textContent = t.error || (ko ? "파일을 열 수 없습니다." : "Cannot open file.");
         statusEl.classList.add("is-error");
+        tabNotice = true;
         saveBtn.style.display = "none";
         modeBtn.style.display = "none";
         revertBtn.style.display = "none";
@@ -1926,16 +2069,29 @@
       if (ta.value !== t.content) ta.value = t.content;
       ta.readOnly = !t.editing;
       ta.classList.toggle("is-editing", t.editing);
+      var why = "";
       if (t.truncated) {
-        statusEl.textContent = ko
+        why = ko
           ? "512KB 초과 파일은 앞부분만 읽기 전용으로 표시됩니다."
           : "File exceeds 512KB; showing truncated read-only preview.";
-        statusEl.classList.remove("is-error");
       } else if (t.lossy) {
-        statusEl.textContent = ko
+        why = ko
           ? "알 수 없는 바이트가 있어 손상 방지를 위해 읽기 전용으로 열렸습니다."
           : "Opened read-only because undecodable bytes were detected.";
-        statusEl.classList.add("is-error");
+      } else if (t.readonly) {
+        why = ko
+          ? "읽기 전용 속성이 있는 파일입니다. 속성을 해제한 뒤 탐색기에서 다시 선택하면 편집할 수 있습니다."
+          : "This file has the read-only attribute. Clear it, then select the file again to edit.";
+      }
+      if (why) {
+        statusEl.textContent = why;
+        statusEl.classList.toggle("is-error", Boolean(t.lossy && !t.truncated));
+        tabNotice = true;
+      } else if (tabNotice) {
+        // 앞 탭의 이유가 남지 않게 지금 상태로 되돌린다.
+        tabNotice = false;
+        statusEl.textContent = mtStatus ? (ko ? mtStatus[0] : mtStatus[1]) : "";
+        statusEl.classList.remove("is-error");
       }
       modeBadge.textContent = t.editing
         ? (t.dirty ? (ko ? "✏ 편집 중 (수정됨)" : "✏ Editing*") : (ko ? "✏ 편집 모드" : "✏ Edit"))
@@ -1945,7 +2101,7 @@
       modeBtn.textContent = t.editing ? (ko ? "👁 미리보기" : "👁 Preview") : (ko ? "✏ 편집" : "✏ Edit");
       revertBtn.style.display = (t.editing && t.dirty) ? "inline-flex" : "none";
       saveBtn.style.display = t.editing ? "inline-flex" : "none";
-      saveBtn.disabled = t.saving || !t.dirty;
+      saveBtn.disabled = t.saving || (!t.dirty && !t.deleted);
       forceBtn.style.display = t.conflict ? "inline-flex" : "none";
 
       // 구문 강조 뷰 토글 (미리보기 모드에서 활성)
@@ -1988,17 +2144,37 @@
     closeEnhCtx();
     var win = ensureMultiTabWindow();
     win.classList.remove("is-minimized");
+    keepEditorInView();
     var id = report.path || report.relPath || ("tab-" + Date.now());
     var existing = null;
     for (var i = 0; i < mtTabs.length; i++) if (mtTabs[i].id === id) { existing = mtTabs[i]; break; }
     var editable = Boolean(report.ok && report.editable !== false && !report.truncated && !report.readonly);
+    var reloadError = "";
+    var text = String(report.content || "").replace(/\r\n?/g, "\n");
     if (existing) {
-      if (!existing.dirty) {
+      // 저장하지 않은 내용은 사용자가 버리겠다고 했고 새 내용을 실제로 읽었을 때만 바꾼다.
+      var discard = Boolean(existing.reloadRequested && report.ok);
+      if (existing.reloadRequested && !report.ok) reloadError = report.error || "";
+      existing.reloadRequested = false;
+      if (!existing.dirty || discard) {
         existing.ok = Boolean(report.ok);
-        existing.origContent = report.content || "";
-        existing.content = report.content || "";
+        existing.error = report.error || "";
+        existing.origContent = text;
+        existing.content = text;
+        existing.encoding = report.encoding || existing.encoding;
+        existing.lineEnding = report.lineEnding || existing.lineEnding;
+        existing.deleted = false;
         existing.mtimeMs = typeof report.mtimeMs === "number" ? report.mtimeMs : existing.mtimeMs;
+        existing.diskHash = report.diskHash || null;
         existing.size = typeof report.size === "number" ? report.size : existing.size;
+        // 그사이 512KB 를 넘었거나 읽기 전용이 됐을 수 있다 — 잘린 내용을 저장하면 파일이 잘린다.
+        existing.editable = editable;
+        existing.truncated = Boolean(report.truncated);
+        existing.lossy = Boolean(report.lossy);
+        existing.readonly = Boolean(report.readonly);
+        if (!editable) existing.editing = false;
+        existing.dirty = false;
+        existing.conflict = false;
         existing.externalChanged = false;
       }
       if (report.startEdit && editable) {
@@ -2016,13 +2192,18 @@
         relPath: report.relPath || report.name || "",
         size: typeof report.size === "number" ? report.size : null,
         mtimeMs: typeof report.mtimeMs === "number" ? report.mtimeMs : null,
+        diskHash: report.diskHash || null,
         editable: editable,
         truncated: Boolean(report.truncated),
         lossy: Boolean(report.lossy),
+        readonly: Boolean(report.readonly),
         editing: Boolean(editable && report.startEdit),
         highlight: !report.startEdit,
-        origContent: report.content || "",
-        content: report.content || "",
+        origContent: text,
+        content: text,
+        encoding: report.encoding || "utf-8",
+        lineEnding: report.lineEnding || "lf",
+        deleted: false,
         dirty: false,
         saving: false,
         conflict: false,
@@ -2031,8 +2212,7 @@
       mtActiveId = id;
     }
     if (mtUi) {
-      mtUi.statusEl.textContent = "";
-      mtUi.statusEl.classList.remove("is-error");
+      setMtStatus(reloadError, reloadError, Boolean(reloadError));
       mtUi.render();
       if (state.pendingJumpLine && (state.pendingJumpLine.path === report.path || state.pendingJumpLine.path === report.relPath)) {
         var ln = state.pendingJumpLine.line;
@@ -2053,22 +2233,49 @@
     if (!tab) return;
     tab.saving = false;
     if (res.ok) {
-      tab.origContent = tab.content;
-      tab.dirty = false;
+      tab.origContent = typeof tab.sentContent === "string" ? tab.sentContent : tab.content;
+      tab.dirty = tab.content !== tab.origContent;
       tab.conflict = false;
       tab.externalChanged = false;
+      tab.deleted = false;
       if (typeof res.mtimeMs === "number") tab.mtimeMs = res.mtimeMs;
+      if (res.diskHash) tab.diskHash = res.diskHash;
       if (typeof res.size === "number") tab.size = res.size;
-      if (mtUi) { mtUi.statusEl.textContent = ko ? "저장했습니다." : "Saved."; mtUi.statusEl.classList.remove("is-error"); }
+      if (res.converted) {
+        tab.encoding = "utf-8";
+        setMtStatus("UTF-8 로 바꿔 저장했습니다.", "Converted to UTF-8 and saved.");
+      } else {
+        setMtStatus("저장했습니다.", "Saved.");
+      }
+    } else if (res.needsConversion) {
+      setMtStatus(res.error, res.error, true);
+      askToSaveAgain(tab, (ko ? "\n\nUTF-8 로 바꿔 저장할까요?" : "\n\nConvert to UTF-8 and save?"), res.error, { convertToUtf8: true });
+    } else if (res.missing) {
+      tab.deleted = true;
+      tab.externalChanged = true;
+      setMtStatus(res.error, res.error, true);
+      askToSaveAgain(tab, (ko ? "\n\n다시 만들까요?" : "\n\nCreate it again?"), res.error,
+        { recreate: true, encoding: tab.encoding, lineEnding: tab.lineEnding });
     } else if (res.conflict) {
+      // 탭의 mtimeMs 는 그대로 둔다 — 디스크 시각을 받아 적으면 다음 저장이 묻지 않고 덮어쓴다.
       tab.conflict = true;
-      if (typeof res.mtimeMs === "number") tab.mtimeMs = res.mtimeMs;
-      if (mtUi) { mtUi.statusEl.textContent = res.error || (ko ? "외부 변경 충돌" : "External conflict"); mtUi.statusEl.classList.add("is-error"); }
-    } else if (mtUi) {
-      mtUi.statusEl.textContent = res.error || (ko ? "저장 실패" : "Save failed");
-      mtUi.statusEl.classList.add("is-error");
+      setMtStatus(res.error || "외부 변경 충돌", res.error || "External conflict", true);
+    } else {
+      setMtStatus(res.error || "저장 실패", res.error || "Save failed", true);
     }
     if (mtUi) mtUi.render();
+  }
+
+  // 저장을 거절한 이유를 알리고, 동의하면 같은 내용을 조건을 더해 다시 보낸다.
+  function askToSaveAgain(tab, question, reason, extra) {
+    setTimeout(function () {
+      if (mtTabs.indexOf(tab) < 0 || tab.saving || !tab.saveRequest) return;
+      if (!window.confirm(reason + question)) return;
+      tab.saveRequest = Object.assign({}, tab.saveRequest, extra);
+      tab.saving = true;
+      if (mtUi) mtUi.render();
+      post(tab.saveRequest);
+    }, 0);
   }
 
   function renderUndoConflictBanner(banner, info) {
@@ -2226,6 +2433,25 @@
   var termIn = null;
   var termAskFixBtn = null;
   var lastTermFailure = null;
+  var termStopBtn = null;
+  var termRunning = null; // 실행 중 표시
+  var termTimer = null;
+
+  function renderTerminalRunning(startedAt) {
+    clearInterval(termTimer);
+    termTimer = null;
+    var on = Boolean(startedAt);
+    if (termStopBtn) { termStopBtn.style.display = on ? "inline-flex" : "none"; termStopBtn.disabled = false; }
+    if (!termRunning) return;
+    termRunning.style.display = on ? "inline" : "none";
+    if (!on) return;
+    var tick = function () {
+      var secs = Math.floor((Date.now() - startedAt) / 1000);
+      termRunning.textContent = ko ? "⏳ 실행 중 " + secs + "초 / 제한 60초" : "⏳ Running " + secs + "s / limit 60s";
+    };
+    tick();
+    termTimer = setInterval(tick, 500);
+  }
 
   function ensureTerminalDrawer() {
     if (termDrawer) return termDrawer;
@@ -2237,6 +2463,8 @@
     var head = el("div", { class: "connect-term-head" });
     var titleSpan = el("span", {}, ko ? ">_ 작업 폴더 내장 터미널 (PowerShell)" : ">_ Integrated Terminal");
     head.appendChild(titleSpan);
+    termRunning = el("span", { class: "connect-desktop-hint", id: "connectEnhTermRunning", role: "status", style: "display:none;margin-left:8px;margin-right:auto" }, "");
+    head.appendChild(termRunning);
     var hBtns = el("div", { style: "display:flex;align-items:center;gap:6px" });
     termAskFixBtn = el("button", {
       type: "button",
@@ -2260,12 +2488,25 @@
     });
     var closeBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:24px;padding:2px 8px;font-size:11.5px" }, "✕");
     closeBtn.addEventListener("click", function () { drawer.classList.remove("is-open"); });
+    termStopBtn = el("button", {
+      type: "button",
+      id: "connectEnhTermStop",
+      class: "connect-desktop-btn danger",
+      style: "min-height:24px;padding:2px 8px;font-size:11.5px;display:none"
+    }, ko ? "■ 중지" : "■ Stop");
+    termStopBtn.addEventListener("click", function () {
+      termStopBtn.disabled = true;
+      post({ type: "desktop:stopTerminalCmd" });
+    });
+    hBtns.appendChild(termStopBtn);
     hBtns.appendChild(termAskFixBtn);
     hBtns.appendChild(clearBtn);
     hBtns.appendChild(closeBtn);
     head.appendChild(hBtns);
 
-    termOut = el("div", { class: "connect-term-out" }, ko ? "작업 폴더에서 명령을 실행합니다. 예: cargo test, npm test, git status\n" : "Run commands in workspace.\n");
+    termOut = el("div", { class: "connect-term-out" }, ko
+      ? "작업 폴더에서 명령을 실행합니다. 예: cargo test, npm test, git status\n명령마다 새 셸에서 실행합니다 — cd 한 위치는 유지되고, 환경 변수는 유지되지 않습니다. 제한 시간 60초.\n"
+      : "Run commands in the workspace.\nEach command runs in a new shell: the folder set by cd is kept, environment variables are not. 60 second limit.\n");
     var form = el("form", { class: "connect-term-form" });
     form.appendChild(el("span", { style: "color:var(--accent-fg,#28b6a6);font-weight:700;font-family:monospace" }, "$"));
     termIn = textInput("");
@@ -2290,13 +2531,21 @@
     form.addEventListener("submit", function (ev) {
       ev.preventDefault();
       var cmd = termIn.value.trim();
-      if (!cmd || state.terminalRunning) return;
+      if (!cmd) return;
+      if (state.terminalRunning) {
+        termOut.textContent += ko
+          ? "\n[앞의 명령이 실행 중입니다. 끝나기를 기다리거나 '중지' 를 누르세요]\n"
+          : "\n[A command is still running. Wait for it or press Stop]\n";
+        termOut.scrollTop = termOut.scrollHeight;
+        return;
+      }
       state.terminalRunning = true;
+      renderTerminalRunning(Date.now());
       state.terminalHistory.push(cmd);
       state.terminalHistIdx = state.terminalHistory.length;
       termIn.value = "";
       termAskFixBtn.style.display = "none";
-      termOut.textContent += "\n$ " + cmd + "\n";
+      termOut.textContent += "\n" + (state.terminalCwd ? state.terminalCwd + " " : "") + "$ " + cmd + "\n";
       termOut.scrollTop = termOut.scrollHeight;
       post({ type: "desktop:runTerminalCmd", command: cmd });
     });
@@ -2320,12 +2569,17 @@
     res = res || {};
     state.terminalRunning = false;
     ensureTerminalDrawer();
+    renderTerminalRunning(0);
     if (!termOut) return;
+    if (res.cwd) state.terminalCwd = res.cwd;
+    if (res.error) termOut.textContent += res.error + "\n";
     if (res.stdout) termOut.textContent += res.stdout;
     if (res.stderr) termOut.textContent += (res.stdout && !res.stdout.endsWith("\n") ? "\n" : "") + res.stderr;
-    termOut.textContent += "\n[exit " + res.exitCode + " · " + (res.elapsedMs || 0) + "ms" + (res.timedOut ? " · TIMEOUT" : "") + "]\n";
+    var ending = res.timedOut ? (ko ? " · 제한 시간 초과로 중단" : " · stopped at the time limit")
+      : (res.stopped ? (ko ? " · 사용자가 중지" : " · stopped by you") : "");
+    termOut.textContent += "\n[exit " + res.exitCode + " · " + (res.elapsedMs || 0) + "ms" + ending + "]\n";
     termOut.scrollTop = termOut.scrollHeight;
-    if (!res.ok) {
+    if (!res.ok && !res.stopped) {
       lastTermFailure = res;
       if (termAskFixBtn) termAskFixBtn.style.display = "inline-flex";
     }
@@ -2338,8 +2592,8 @@
     var shell = I.createModalShell(ko ? "권한 신뢰 규칙 관리 (trust.json)" : "Trust Rules Manager");
     var wrap = el("div", { class: "connect-desktop-form" });
     wrap.appendChild(el("div", { class: "connect-desktop-hint" },
-      ko ? "Allow Always 로 승인된 도구 범위 목록입니다. 삭제 명령과 작업공간 밖 쓰기는 규칙과 무관하게 항상 확인합니다."
-         : "Tool scopes remembered via Allow Always. Destructive commands and outside-workspace writes always ask."
+      ko ? "Allow Always 로 승인된 도구 범위 목록입니다. 삭제 명령과 작업공간 밖 읽기/쓰기는 규칙과 무관하게 항상 확인합니다."
+         : "Tool scopes remembered via Allow Always. Destructive commands and outside-workspace reads/writes always ask."
     ));
     if (!rules.length) {
       wrap.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:18px;text-align:center" },
@@ -2433,7 +2687,10 @@
       { title: ko ? "🖥 서버 프로필 관리" : "🖥 Server Profiles", kbd: "", run: function () { post({ type: "pickProfile" }); } },
       { title: ko ? "🔗 MCP 서버 대시보드" : "🔗 MCP Server Dashboard", kbd: "", run: function () { post({ type: "desktop:getMcpView" }); } },
       { title: ko ? "🧠 Second Brain 노트 브라우저" : "🧠 Second Brain Notes", kbd: "", run: function () { post({ type: "selectSecondBrainFolder" }); } },
-      { title: ko ? "🧩 스킬 관리" : "🧩 Manage Skills", kbd: "", run: function () { post({ type: "manageSkills" }); } },
+      { title: ko ? "🧩 스킬 관리" : "🧩 Manage Skills", kbd: "", run: function () {
+        if (window.__connectDesktop && window.__connectDesktop.showSkillsLoading) window.__connectDesktop.showSkillsLoading();
+        post({ type: "manageSkills" });
+      } },
       { title: ko ? "± AI 변경 Diff / 체크포인트 보기" : "± Visual Diff Browser", kbd: "", run: function () { post({ type: "desktop:getUndoDiff", checkpointId: "" }); } },
       { title: ko ? "↩ 최근 변경 되돌리기 (Undo)" : "↩ Undo", kbd: "", run: function () { post({ type: "desktop:runUndo" }); } },
       { title: ko ? "↪ 되돌린 변경 다시 적용 (Redo)" : "↪ Redo", kbd: "", run: function () { post({ type: "desktop:runRedo" }); } },
@@ -2464,23 +2721,28 @@
 
     function renderList() {
       var q = input.value.trim().toLowerCase();
-      list.innerHTML = "";
       if (mode === "files") {
-        var files = flattenWorkspaceFiles(I.explorerState.tree || []);
-        shown = files.filter(function (f) {
-          return !q || String(f.relPath || f.name).toLowerCase().indexOf(q) >= 0;
-        }).slice(0, 30).map(function (f) {
-          return {
-            title: I.fileIconFor(f.name) + " " + (f.relPath || f.name),
-            kbd: I.fmtBytes(f.size),
-            run: function () { post({ type: "desktop:previewFile", path: f.path || f.relPath, edit: true }); }
-          };
+        I.searchFiles(q, 30, function (files) {
+          if (input.value.trim().toLowerCase() !== q) return;
+          shown = files.map(function (f) {
+            return {
+              title: I.fileIconFor(f.name) + " " + (f.relPath || f.name),
+              kbd: I.fmtBytes(f.size),
+              run: function () { post({ type: "desktop:previewFile", path: f.path || f.relPath, edit: true }); }
+            };
+          });
+          paintList();
         });
-      } else {
-        shown = baseActions.filter(function (a) {
-          return !q || a.title.toLowerCase().indexOf(q) >= 0;
-        }).slice(0, 24);
+        return;
       }
+      shown = baseActions.filter(function (a) {
+        return !q || a.title.toLowerCase().indexOf(q) >= 0;
+      }).slice(0, 24);
+      paintList();
+    }
+
+    function paintList() {
+      list.innerHTML = "";
       if (selIdx >= shown.length) selIdx = 0;
       shown.forEach(function (it, i) {
         var btn = el("button", { type: "button", class: "connect-cmd-row" + (i === selIdx ? " is-sel" : "") });
@@ -2494,8 +2756,8 @@
     input.addEventListener("input", function () { selIdx = 0; renderList(); });
     input.addEventListener("keydown", function (ev) {
       if (ev.key === "Escape") { ev.preventDefault(); closeCommandPalette(); }
-      else if (ev.key === "ArrowDown" && shown.length) { ev.preventDefault(); selIdx = (selIdx + 1) % shown.length; renderList(); }
-      else if (ev.key === "ArrowUp" && shown.length) { ev.preventDefault(); selIdx = (selIdx - 1 + shown.length) % shown.length; renderList(); }
+      else if (ev.key === "ArrowDown" && shown.length) { ev.preventDefault(); selIdx = (selIdx + 1) % shown.length; paintList(); }
+      else if (ev.key === "ArrowUp" && shown.length) { ev.preventDefault(); selIdx = (selIdx - 1 + shown.length) % shown.length; paintList(); }
       else if (ev.key === "Enter" && shown.length) { ev.preventDefault(); var act = shown[selIdx]; closeCommandPalette(); act.run(); }
     });
     renderList();
@@ -2544,6 +2806,15 @@
     topRow.appendChild(el("span", { class: "connect-desktop-hint" }, servers.length + (ko ? "개 서버 등록됨" : " servers")));
     wrap.appendChild(topRow);
 
+    var statusBox = el("div", { id: "connectMcpStatus", class: "connect-desktop-section" });
+    if (report && Array.isArray(report.live)) state.mcpLive = report.live;
+    renderMcpStatus(statusBox);
+    updateMcpBadge();
+    wrap.appendChild(statusBox);
+    // 저장 · 켜기 · 끄기 뒤의 화면에는 상태가 실려 오지 않는다 — 바로 다시 묻는다.
+    post({ type: "desktop:getMcpStatus" });
+    if (servers.length) wrap.appendChild(el("div", { class: "connect-desktop-section-head" }, ko ? "등록된 서버 설정" : "Server settings"));
+
     var testResultBox = el("div", { class: "connect-desktop-status", style: "white-space:pre-wrap;font-family:ui-monospace,Consolas,monospace;font-size:11.5px" });
 
     // 서버 목록 카드
@@ -2556,6 +2827,12 @@
       role: "alert",
       style: "display:none;margin-top:6px"
     });
+    // LB-5(코드감사 2026-12-02 2차): 이 인라인 추가/수정 폼에는 closeGuard 가 없어
+    // 작성 중 내용이 X/배경클릭/Esc 로 바로 사라졌다 — "서버 프로필" 폼과 같은 패턴.
+    function mcpFormState() {
+      return [fName.value, fTrans.value, fCmd.value, fArgs.value, fUrl.value].join("\u0000");
+    }
+    var openedMcpFormState = mcpFormState();
     function showMcpErr(msg) {
       if (!msg) {
         mcpFormErr.style.display = "none";
@@ -2620,6 +2897,7 @@
         fArgs.value = Array.isArray(srv.args) ? srv.args.join(" ") : "";
         fUrl.value = srv.url || "";
         fName.focus();
+        openedMcpFormState = mcpFormState();
       });
       var delBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
       delBtn.addEventListener("click", function () {
@@ -2650,7 +2928,7 @@
     form.appendChild(field("connectMcpUrl", "URL (http)", fUrl));
     var acts = el("div", { class: "connect-desktop-actions" });
     var closeB = el("button", { type: "button" }, I.TEXT.close);
-    closeB.addEventListener("click", I.closeModal);
+    closeB.addEventListener("click", I.requestCloseModal || I.closeModal);
     var saveB = el("button", { type: "submit", class: "primary" }, ko ? "서버 저장" : "Save Server");
     acts.appendChild(closeB);
     acts.appendChild(saveB);
@@ -2705,7 +2983,115 @@
     wrap.appendChild(form);
     shell.box.appendChild(wrap);
     I.mountModal(shell);
+    if (I.setCloseGuard) {
+      I.setCloseGuard(function () {
+        return mcpFormState() === openedMcpFormState ||
+          window.confirm(ko ? "저장하지 않은 MCP 서버 변경사항이 있습니다. 닫으시겠습니까?" : "You have unsaved MCP server changes. Close anyway?");
+      }, function () {
+        return mcpFormState() !== openedMcpFormState ? (ko ? "MCP 서버 편집" : "MCP server editor") : "";
+      });
+    }
   }
+
+  // ── MCP 연결 상태 — 서버는 앱이 띄워 두며, 상태가 바뀔 때마다 호스트가 보낸다 ──
+  var MCP_STATES = {
+    ready: { ko: "연결됨", en: "Connected", color: "var(--success-fg,#64d27f)" },
+    connecting: { ko: "연결 중…", en: "Connecting…", color: "#d7c56f" },
+    failed: { ko: "연결 실패", en: "Failed", color: "#ff7b72" },
+    approval: { ko: "승인 필요", en: "Needs approval", color: "#f2b84b" },
+    disabled: { ko: "꺼짐", en: "Off", color: "#7f8da3" }
+  };
+
+  function mcpDuration(seconds) {
+    if (typeof seconds !== "number") return "";
+    if (seconds < 60) return seconds + (ko ? "초" : "s");
+    if (seconds < 3600) return Math.floor(seconds / 60) + (ko ? "분" : "m");
+    return Math.floor(seconds / 3600) + (ko ? "시간 " : "h ") + Math.floor((seconds % 3600) / 60) + (ko ? "분" : "m");
+  }
+
+  function updateMcpBadge() {
+    var btn = document.getElementById("connectEnhMcpBtn");
+    if (!btn) return;
+    var list = state.mcpLive || [];
+    var used = list.filter(function (s) { return s.state !== "disabled"; });
+    var ready = used.filter(function (s) { return s.state === "ready"; }).length;
+    var trouble = used.some(function (s) { return s.state === "failed" || s.state === "approval"; });
+    var badge = btn.querySelector(".connect-mcp-count");
+    if (!badge) {
+      badge = el("span", { class: "connect-mcp-count", style: "margin-left:3px;font-size:10px;font-weight:700" }, "");
+      btn.appendChild(badge);
+    }
+    badge.textContent = used.length ? ready + "/" + used.length : "";
+    badge.style.color = trouble ? MCP_STATES.failed.color : (ready === used.length ? MCP_STATES.ready.color : MCP_STATES.connecting.color);
+    btn.title = (ko ? "MCP 서버 상태 · 관리" : "MCP servers: status and settings") +
+      (used.length ? (ko ? " — 연결 " : " — connected ") + ready + " / " + used.length : "");
+  }
+
+  function renderMcpStatus(box) {
+    var list = state.mcpLive || [];
+    var open = {};
+    Array.prototype.forEach.call(box.querySelectorAll("details[open]"), function (d) { open[d.dataset.name] = true; });
+    box.innerHTML = "";
+    box.appendChild(el("div", { class: "connect-desktop-section-head" }, ko ? "연결 상태" : "Connection status"));
+    box.appendChild(el("div", { class: "connect-desktop-hint" }, ko
+      ? "서버는 앱을 실행할 때 연결해 계속 유지합니다. 설정이나 작업 폴더가 바뀌면 달라진 서버만 다시 연결합니다."
+      : "Servers connect when the app starts and stay connected. Only changed servers reconnect after a settings or folder change."));
+    if (!list.length) {
+      box.appendChild(el("div", { class: "connect-desktop-hint" }, ko ? "연결할 서버가 없습니다(등록한 서버가 없거나 MCP 가 꺼져 있습니다)." : "No servers to connect (none registered, or MCP is off)."));
+      return;
+    }
+    list.forEach(function (s) {
+      var look = MCP_STATES[s.state] || MCP_STATES.disabled;
+      var row = el("div", { class: "connect-desktop-card connect-mcp-status-row", "data-name": s.name, "data-state": s.state });
+      var top = el("div", { class: "connect-desktop-card-top" });
+      var info = el("div", { class: "connect-desktop-card-info" });
+      var head = el("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" });
+      head.appendChild(el("span", { style: "color:" + look.color + ";font-size:14px", "aria-hidden": "true" }, "●"));
+      head.appendChild(el("strong", {}, s.name));
+      head.appendChild(el("span", { class: "connect-desktop-badge connect-mcp-state", style: "background:transparent;border:1px solid " + look.color + ";color:" + look.color }, ko ? look.ko : look.en));
+      if (s.state === "ready") {
+        head.appendChild(el("span", { class: "connect-desktop-hint" },
+          (ko ? "도구 " : "tools ") + s.toolCount + (ko ? "개 · 연결 " : " · up ") + mcpDuration(s.connectedSeconds)));
+      }
+      info.appendChild(head);
+      if (s.detail) info.appendChild(el("div", { class: "connect-desktop-hint connect-mcp-cmd", title: s.detail }, s.detail));
+      if (s.error) info.appendChild(el("div", { class: "connect-desktop-status is-error" }, s.error));
+      if (s.toolCount) {
+        var more = el("details", { "data-name": s.name });
+        if (open[s.name]) more.open = true;
+        more.appendChild(el("summary", { class: "connect-desktop-hint" }, ko ? "도구 목록" : "Tools"));
+        (s.tools || []).forEach(function (t) {
+          more.appendChild(el("div", { class: "connect-desktop-hint", title: t.description || "" }, "• " + t.name));
+        });
+        info.appendChild(more);
+      }
+      top.appendChild(info);
+      var btns = el("div", { class: "connect-desktop-card-btns" });
+      if (s.state === "approval") {
+        var ok = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "승인하고 연결" : "Approve & connect");
+        ok.addEventListener("click", function () { post({ type: "desktop:approveMcp", name: s.name }); });
+        btns.appendChild(ok);
+      } else if (s.state === "ready" || s.state === "failed") {
+        var again = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "↻ 다시 연결" : "↻ Reconnect");
+        again.addEventListener("click", function () { again.disabled = true; post({ type: "desktop:reconnectMcp", name: s.name }); });
+        btns.appendChild(again);
+      }
+      top.appendChild(btns);
+      row.appendChild(top);
+      box.appendChild(row);
+    });
+  }
+
+  function onMcpStatus(payload) {
+    state.mcpLive = (payload && payload.servers) || [];
+    updateMcpBadge();
+    var box = document.getElementById("connectMcpStatus");
+    if (box) renderMcpStatus(box);
+  }
+  // 연결 시간 표시를 갱신한다 — 창이 열려 있을 때만 묻는다.
+  setInterval(function () {
+    if (document.getElementById("connectMcpStatus")) post({ type: "desktop:getMcpStatus" });
+  }, 5000);
 
   // ── C-3: Second Brain 통합 노트 브라우저 모달 ────────────────────────────────
   function openSecondBrainBrowser(report) {
@@ -2761,6 +3147,10 @@
     body.appendChild(split);
 
     var currentRelPath = "";
+    var noteDirty = false;
+    [noteTitleIn, noteBody].forEach(function (inp) {
+      inp.addEventListener("input", function () { noteDirty = true; });
+    });
 
     function renderNotes(notes) {
       listEl.innerHTML = "";
@@ -2773,6 +3163,10 @@
         btn.appendChild(el("div", { style: "font-weight:600" }, (n.kind === "vault" ? "🧠 " : "📝 ") + (n.title || n.relPath)));
         if (n.excerpt) btn.appendChild(el("div", { class: "connect-desktop-hint", style: "margin-top:2px" }, n.excerpt));
         btn.addEventListener("click", function () {
+          if (noteDirty && !window.confirm(ko ? "저장하지 않은 노트 변경사항이 있습니다. 다른 노트로 전환할까요?" : "You have unsaved note changes. Switch anyway?")) {
+            return;
+          }
+          noteDirty = false;
           currentRelPath = n.relPath || "";
           noteTitleIn.value = n.relPath || n.title || "";
           if (typeof n.body === "string") {
@@ -2781,6 +3175,7 @@
             state.brainReadCb = function (r) {
               if (r && r.ok) noteBody.value = r.content || "";
               else bStatus.textContent = (r && r.error) || "Read error";
+              noteDirty = false;
             };
             post({ type: "desktop:readBrainNote", relPath: n.relPath });
           }
@@ -2798,6 +3193,10 @@
     qBtn.addEventListener("click", doSearch);
     qIn.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); doSearch(); } });
     newBtn.addEventListener("click", function () {
+      if (noteDirty && !window.confirm(ko ? "저장하지 않은 노트 변경사항이 있습니다. 새 노트를 만들까요?" : "You have unsaved note changes. Start a new note?")) {
+        return;
+      }
+      noteDirty = false;
       currentRelPath = "";
       noteTitleIn.value = "";
       noteBody.value = "# \n\n";
@@ -2806,7 +3205,15 @@
     saveNoteBtn.addEventListener("click", function () {
       var rel = noteTitleIn.value.trim();
       if (!rel && !noteBody.value.trim()) return;
+      bStatus.textContent = "";
+      bStatus.classList.remove("is-error");
       state.brainListCb = function (r) {
+        if (r && r.saveError) {
+          bStatus.textContent = (ko ? "저장하지 못했습니다: " : "Not saved: ") + r.saveError;
+          bStatus.classList.add("is-error");
+          return;
+        }
+        noteDirty = false;
         if (r && r.savedRelPath) currentRelPath = r.savedRelPath;
         bStatus.textContent = (ko ? "노트를 저장했습니다: " : "Note saved: ") + (currentRelPath || "");
         renderNotes((r && r.notes) || []);
@@ -2821,11 +3228,22 @@
 
     var foot = el("div", { class: "connect-desktop-actions" });
     var closeB = el("button", { type: "button" }, I.TEXT.close);
-    closeB.addEventListener("click", I.closeModal);
+    closeB.addEventListener("click", I.requestCloseModal || I.closeModal);
     foot.appendChild(closeB);
     body.appendChild(foot);
     shell.box.appendChild(body);
     I.mountModal(shell);
+    if (typeof I.setCloseGuard === "function") {
+      I.setCloseGuard(
+        function () {
+          if (!noteDirty) return true;
+          return window.confirm(ko ? "저장하지 않은 Second Brain 노트가 있습니다. 닫으시겠습니까?" : "You have unsaved Second Brain edits. Close anyway?");
+        },
+        function () {
+          return noteDirty ? (ko ? "Second Brain 편집기" : "Second Brain editor") : "";
+        }
+      );
+    }
   }
 
   // ── C-5: 실행 활동 이력 & 성능(tok/s) 대시보드 ──────────────────────────────
@@ -3065,7 +3483,10 @@
     if (window.__connectAgentManagerUi && typeof window.__connectAgentManagerUi.applyLanguage === "function") {
       window.__connectAgentManagerUi.applyLanguage(locale);
     }
-    if (mtUi && mtWin && mtWin.isConnected) mtUi.render();
+    if (mtUi && mtWin && mtWin.isConnected) {
+      if (mtStatus) mtUi.statusEl.textContent = ko ? mtStatus[0] : mtStatus[1];
+      mtUi.render();
+    }
   }
 
   window.addEventListener("message", function (ev) {
@@ -3095,13 +3516,22 @@
         } else if (peek.type === "streamStart") {
           state.dropStreamAfterStop = false;
           setRunningIndicator(true);
-        } else if (peek.type === "clearChat" || peek.type === "sessionRestored") {
+        } else if (peek.type === "clearChat" || peek.type === "sessionRestored" || peek.type === "restoreMessages") {
+          // SH-11: `restoreMessages`(작업공간 전환·새 세션 등)도 "이전 스트림은 끝났다"는
+          // 뜻이다 — 여기 끼지 않으면 복원된 메시지들을 보여 준 뒤에도 게이트가 계속 켜져
+          // 있을 수 있다.
           state.dropStreamAfterStop = false;
           state.pendingQueue = [];
           setRunningIndicator(false);
           setTimeout(renderPendingQueueBar, 0);
         } else if (peek.type === "queue") {
           var qRunning = Boolean(peek.running || (Number(peek.queued) > 0 && !peek.driveEnded));
+          // SH-11(코드감사 2026-12-01): `dropStreamAfterStop`은 `streamStart`/`clearChat`/
+          // `sessionRestored`에서만 풀렸다 — 엔진이 streamEnd 없이 죽어 그 세 가지가 전혀
+          // 안 오는 경로(복구는 "queue" 로만 idle을 알린다)에서는 영원히 켜진 채로 남아
+          // 다음 턴의 정상 조각까지 계속 삼켰다. 호스트가 "아무것도 안 돈다"(running:false)
+          // 고 말하면 그 자체가 진실이므로 여기서도 같이 꺼 둔다(`runInFlight`와 같은 규칙).
+          if (!qRunning) state.dropStreamAfterStop = false;
           setRunningIndicator(qRunning);
         } else if (state.dropStreamAfterStop && STALE_AFTER_STOP[peek.type]) {
           return undefined;
@@ -3358,10 +3788,81 @@
     }
   }
 
+  // ── Esc: 도구 메뉴와 터미널 서랍 ──────────────────────────────────────────────
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key !== "Escape" || ev.defaultPrevented) return;
+    var menu = document.getElementById("connectEnhMoreMenu");
+    if (menu && menu.classList.contains("is-open")) {
+      ev.preventDefault();
+      menu.classList.remove("is-open");
+      return;
+    }
+    if (!termDrawer || !termDrawer.classList.contains("is-open")) return;
+    // 다른 창이 위에 있거나 다른 입력에 있을 때의 Esc 는 그쪽 것이다.
+    if (document.querySelector(".session-modal, .connect-cmd-backdrop")) return;
+    if (ev.target !== document.body && !termDrawer.contains(ev.target)) return;
+    ev.preventDefault();
+    termDrawer.classList.remove("is-open");
+  });
+
+  // ── 바깥 링크 — 화면은 이동하지 않고 호스트가 확인한 뒤 기본 브라우저로 연다 ──
+  function interceptLink(ev) {
+    var a = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+    if (!a || a.hasAttribute("download") || !/^https?:$/.test(a.protocol) || a.origin === location.origin) return;
+    ev.preventDefault();
+    if (ev.type === "click") post({ type: "desktop:openLink", url: a.href });
+  }
+  // 가운데 버튼과 끌기는 이동만 막는다.
+  ["click", "auxclick", "dragstart"].forEach(function (kind) {
+    document.addEventListener(kind, interceptLink, true);
+  });
+
+  // ── 보내지 않은 입력 초안 — 호스트가 작업 폴더별 파일로 보관한다 ───────────────
+  var draft = { workspace: "", saved: "", timer: null };
+  function saveDraft() {
+    var inp = document.getElementById("input");
+    if (!draft.workspace || !inp) return;
+    var text = inp.value.trim() ? inp.value : "";
+    if (text === draft.saved) return;
+    draft.saved = text;
+    post({ type: "desktop:draft", workspace: draft.workspace, text: text });
+  }
+  function useDraft(payload) {
+    var inp = document.getElementById("input");
+    if (!inp || !payload || !payload.workspace) return;
+    var switched = Boolean(draft.workspace) && draft.workspace !== payload.workspace;
+    // 폴더를 옮기면 쓰던 글은 앞 폴더의 것으로 마저 적고, 입력칸은 새 폴더의 것으로 바꾼다.
+    if (switched) saveDraft();
+    draft.workspace = payload.workspace;
+    draft.saved = payload.text || "";
+    // 처음 열 때는 이미 치고 있던 글을 덮지 않는다.
+    var replace = switched ? inp.value !== draft.saved : Boolean(draft.saved) && !inp.value.trim();
+    if (replace) {
+      inp.value = draft.saved;
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    saveDraft();
+  }
+  // 치는 동안에는 0.25초에 한 번.
+  document.addEventListener("input", function (ev) {
+    if (!ev.target || ev.target.id !== "input" || draft.timer) return;
+    saveDraft();
+    draft.timer = setTimeout(function () { draft.timer = null; saveDraft(); }, 250);
+  }, true);
+  // 보내기는 입력칸을 이벤트 없이 비운다.
+  document.addEventListener("click", function (ev) {
+    if (ev.target && ev.target.closest && ev.target.closest("#sendButton")) setTimeout(saveDraft, 0);
+  }, true);
+  document.addEventListener("keydown", function (ev) {
+    if (ev.target && ev.target.id === "input" && ev.key === "Enter") setTimeout(saveDraft, 0);
+  }, true);
+  setInterval(saveDraft, 500);
+
   // ── DOM 감시 & 부트스트랩 ────────────────────────────────────────────────────
   function bootstrap() {
     ensureEnhancementStyle();
     ensureToolbarWidgets();
+    if (state.mcpLive) updateMcpBadge();
     ensureExplorerEnhancements();
     bindInputAutocomplete();
     renderOnboardingBanner();
@@ -3504,6 +4005,7 @@
     openTrustRules: openTrustRulesModal,
     openMcpDashboard: openMcpDashboard,
     onMcpTestResult: function (res) { if (typeof state.mcpTestCb === "function") state.mcpTestCb(res); },
+    onMcpStatus: onMcpStatus,
     openSecondBrainBrowser: openSecondBrainBrowser,
     onBrainNoteRead: function (res) { if (typeof state.brainReadCb === "function") state.brainReadCb(res); },
     onBrainNotesList: function (res) { if (typeof state.brainListCb === "function") state.brainListCb(res); },
@@ -3518,6 +4020,10 @@
     openEntryContextMenu: openEntryContextMenu,
     showMultiTabFileEditor: showMultiTabFileEditor,
     onFileSaved: onFileSaved,
+    onEntryRenamed: onEntryRenamed,
+    onEntryDeleted: onEntryDeleted,
+    closeEditor: closeEditor,
+    useDraft: useDraft,
     onWorkspaceTreeUpdated: function (report) {
       ensureExplorerEnhancements();
       var brEl = document.getElementById("connectEnhGitBranch");
@@ -3530,14 +4036,17 @@
         }
       }
     },
-    notifyExternalFileChange: function (changedRelPaths) {
-      if (!Array.isArray(changedRelPaths) || !changedRelPaths.length || !mtTabs.length) return;
+    notifyExternalFileChange: function (changes) {
+      if (!Array.isArray(changes) || !changes.length || !mtTabs.length) return;
       var changed = false;
       mtTabs.forEach(function (t) {
-        if (changedRelPaths.indexOf(t.relPath) >= 0) {
-          t.externalChanged = true;
+        changes.forEach(function (c) {
+          if (!c || c.path !== t.relPath) return;
+          // 탭이 이미 담고 있는 판(방금 저장했거나 방금 읽은 것)이면 외부 변경이 아니다.
+          t.deleted = Boolean(c.deleted);
+          t.externalChanged = t.deleted || !(c.mtimeMs === t.mtimeMs && c.size === t.size);
           changed = true;
-        }
+        });
       });
       if (changed && mtUi) mtUi.render();
     },

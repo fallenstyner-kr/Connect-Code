@@ -568,7 +568,7 @@ mod tests {
 
     impl IntegrationFetcherTrait for TestFetcher {
         fn get(&self, url: &str, bearer: Option<&str>) -> Result<(u16, String), String> {
-            self.seen.lock().unwrap().push((url.to_string(), bearer.map(String::from)));
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push((url.to_string(), bearer.map(String::from)));
             Ok((
                 200,
                 format!(
@@ -578,7 +578,7 @@ mod tests {
             ))
         }
         fn post(&self, url: &str, _body: &str, bearer: &str) -> Result<(u16, String), String> {
-            self.seen.lock().unwrap().push((url.to_string(), Some(bearer.to_string())));
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push((url.to_string(), Some(bearer.to_string())));
             Ok((200, r#"{"data":[{"url":"https://x.example/a","title":"T","description":"d"}]}"#.to_string()))
         }
     }
@@ -609,13 +609,13 @@ mod tests {
         assert_eq!(r["events"][0]["start"], "2026-01-01T09:00:00Z");
         // 요청 URL 은 원본 규칙: singleEvents=true&orderBy=startTime&maxResults(clamp 1~50).
         // (guard 를 즉시 버려야 아래 두 번째 lock 이 산다 — std Mutex 는 비재진입.)
-        let (url, auth) = seen.lock().unwrap()[0].clone();
+        let (url, auth) = seen.lock().unwrap_or_else(|e| e.into_inner())[0].clone();
         assert!(url.contains("/calendars/primary/events?singleEvents=true&orderBy=startTime&maxResults=3"), "{url}");
         assert_eq!(auth.as_deref(), Some("Bearer tok"));
         // secrets 없으면 (원본 규칙대로) fetch 하지 않고 missing_auth.
         let r = calendar_list_events(&settings, None, &json!({}), &fetcher);
         assert_eq!(r["state"], "missing_auth");
-        assert_eq!(seen.lock().unwrap().len(), 1, "fetch 하면 안 됨");
+        assert_eq!(seen.lock().unwrap_or_else(|e| e.into_inner()).len(), 1, "fetch 하면 안 됨");
     }
 
     /// G-25 — 기본 fetcher 는 실제 HTTP 다 (원본 SafeFetch 경로). 결정적으로:

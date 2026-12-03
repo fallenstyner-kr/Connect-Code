@@ -5,7 +5,7 @@
  * Overrides: scripts/settings-registry-overrides.json
  * Regenerate: npm run settings:registry
  *
- * 319 agent settings. Keys are stored without the
+ * 320 agent settings. Keys are stored without the
  * `connectCode.` prefix because that is the form `Settings.load()` requests.
  */
 
@@ -331,4 +331,5 @@ export const GENERATED_SETTINGS: readonly SettingDescriptor[] = [
   {"key":"undo.maxFileBytes","type":"number","default":1048576,"group":"undo","description":"스냅샷 대상 파일당 바이트 한도. 초과 파일은 warning으로 기록되고 복원에서 제외됩니다.","category":"parallel","tier":"advanced","scopes":["user","workspace"],"rendererWritable":true,"origin":"vscode","integer":true},
   {"key":"undo.maxTotalBytes","type":"number","default":52428800,"group":"undo","description":"단일 체크포인트가 캡처하는 파일 총 바이트 예산. bash 광범위 스캔은 이 한도를 넘으면 내용 캡처를 중단합니다.","category":"parallel","tier":"advanced","scopes":["user","workspace"],"rendererWritable":true,"origin":"vscode","integer":true},
   {"key":"undo.requireConfirmationForForce","type":"boolean","default":true,"group":"undo","description":"/undo --force, /redo --force가 현재 변경을 덮어쓰기 전에 권한 prompt를 요구합니다.","category":"parallel","tier":"advanced","scopes":["user","workspace"],"rendererWritable":true,"origin":"vscode"},
+  {"key":"undo.showWarnings","type":"boolean","default":true,"group":"undo","description":"되돌리기 관련 경고(인코딩 손상 의심, Undo 대상 제외 등)를 채팅에 표시합니다. 꺼도 되돌리기 자체는 그대로 동작합니다.","category":"parallel","tier":"advanced","scopes":["user","workspace"],"rendererWritable":true,"origin":"vscode"},
 ];

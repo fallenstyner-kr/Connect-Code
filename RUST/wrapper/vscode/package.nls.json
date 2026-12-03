@@ -322,6 +322,7 @@
   "connectCode.config.undo.excludeGlobs": "Glob patterns excluded from undo snapshots (e.g. .git, node_modules, build output).",
   "connectCode.config.undo.bashScanMaxFiles": "Abandon a bash before/after workspace scan once it has visited this many files (degrades that command to non-reversible instead of scanning unboundedly).",
   "connectCode.config.undo.bashScanMaxMs": "Abandon a bash before/after workspace scan once it has run this many milliseconds (degrades that command to non-reversible instead of scanning unboundedly).",
+  "connectCode.config.undo.showWarnings": "Show undo-related warnings in chat (suspected encoding damage, files excluded from undo tracking). Undo itself keeps working when this is off.",
   "connectCode.config.integrations.webSearch.enabled": "Enable the optional web search tool. Network permission is still required before live requests.",
   "connectCode.config.integrations.github.enabled": "Allow tools to reach GitHub. Enabled by default. When disabled: web_fetch refuses GitHub URLs, and shell commands that reach GitHub (the gh CLI, a GitHub URL, or git push/pull/fetch against a GitHub remote) are refused. Everything else is unaffected.",
   "connectCode.config.integrations.webSearch.provider": "Web search provider. Firecrawl requires its optional API key setting.",

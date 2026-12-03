@@ -661,10 +661,20 @@ pub struct PluginSandbox {
 }
 
 impl PluginSandbox {
-    /// 새 샌드박스 생성 — 플러그인 외부 프로세스 시작.
+    /// 새 샌드박스 생성 — 플러그인 외부 프로세스를 stdio 파이프 연결 상태로 시작한다 (`QA14-09`).
     pub fn new(plugin_name: &str, command: &str, args: &[String]) -> Result<Self, String> {
-        let process = std::process::Command::new(command)
-            .args(args)
+        let mut cmd = std::process::Command::new(command);
+        cmd.args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let process = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn plugin '{}': {}", plugin_name, e))?;
         Ok(PluginSandbox {
@@ -673,43 +683,75 @@ impl PluginSandbox {
         })
     }
 
-    /// 플러그인 호출 — JSON-RPC 요청 전송.
+    /// 플러그인 호출 — JSON-RPC 요청 전송 후 타임아웃·줄 단위 읽기로 응답을 받는다 (`QA14-09`).
     pub fn call(&mut self, method: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
-        if let Some(process) = &mut self.process {
-            // stdin 에 JSON-RPC 요청 전송.
-            if let Some(stdin) = process.stdin.as_mut() {
-                let request = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": method,
-                    "params": params
-                });
-                let request_str = serde_json::to_string(&request).unwrap() + "\n";
-                use std::io::Write;
-                stdin.write_all(request_str.as_bytes())
-                    .map_err(|e| format!("Failed to write to plugin '{}': {}", self.plugin_name, e))?;
-                stdin.flush()
-                    .map_err(|e| format!("Failed to flush plugin '{}': {}", self.plugin_name, e))?;
-            }
-            // stdout 에서 응답 읽기.
-            if let Some(stdout) = process.stdout.as_mut() {
-                use std::io::Read;
-                let mut buffer = [0u8; 4096];
-                let n = stdout.read(&mut buffer)
-                    .map_err(|e| format!("Failed to read from plugin '{}': {}", self.plugin_name, e))?;
-                if n > 0 {
-                    let response_str = String::from_utf8_lossy(&buffer[..n]);
-                    let response: serde_json::Value = serde_json::from_str(&response_str)
-                        .map_err(|e| format!("Failed to parse plugin '{}' response: {}", self.plugin_name, e))?;
-                    Ok(response)
-                } else {
-                    Err(format!("Plugin '{}' returned no response", self.plugin_name))
-                }
-            } else {
-                Err(format!("Plugin '{}' has no stdout", self.plugin_name))
-            }
+        const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+        let plugin_name = self.plugin_name.clone();
+        let Some(process) = &mut self.process else {
+            return Err(format!("Plugin '{}' is not running", self.plugin_name));
+        };
+        if let Some(stdin) = process.stdin.as_mut() {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params
+            });
+            let request_str = serde_json::to_string(&request).unwrap() + "\n";
+            use std::io::Write;
+            stdin
+                .write_all(request_str.as_bytes())
+                .map_err(|e| format!("Failed to write to plugin '{}': {}", plugin_name, e))?;
+            stdin
+                .flush()
+                .map_err(|e| format!("Failed to flush plugin '{}': {}", plugin_name, e))?;
         } else {
-            Err(format!("Plugin '{}' is not running", self.plugin_name))
+            return Err(format!("Plugin '{}' has no stdin", plugin_name));
+        }
+        let Some(stdout) = process.stdout.take() else {
+            return Err(format!("Plugin '{}' has no stdout", plugin_name));
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read};
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let res = (&mut reader)
+                .take((MAX_RESPONSE_BYTES + 1) as u64)
+                .read_line(&mut line)
+                .map(|n| (n, line));
+            let _ = tx.send((res, reader.into_inner()));
+        });
+        match rx.recv_timeout(CALL_TIMEOUT) {
+            Ok((Ok((n, line)), stdout_back)) => {
+                process.stdout = Some(stdout_back);
+                if n == 0 {
+                    return Err(format!("Plugin '{}' returned no response", plugin_name));
+                }
+                if line.len() > MAX_RESPONSE_BYTES {
+                    return Err(format!(
+                        "Plugin '{}' response exceeded {} bytes",
+                        plugin_name, MAX_RESPONSE_BYTES
+                    ));
+                }
+                serde_json::from_str(line.trim())
+                    .map_err(|e| format!("Failed to parse plugin '{}' response: {}", plugin_name, e))
+            }
+            Ok((Err(e), stdout_back)) => {
+                process.stdout = Some(stdout_back);
+                Err(format!("Failed to read from plugin '{}': {}", plugin_name, e))
+            }
+            Err(_) => {
+                crate::tools::kill_process_tree(process.id());
+                let _ = process.kill();
+                let _ = process.wait();
+                Err(format!(
+                    "Plugin '{}' timed out after {}s",
+                    plugin_name,
+                    CALL_TIMEOUT.as_secs()
+                ))
+            }
         }
     }
 
@@ -1453,7 +1495,7 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen2 = seen.clone();
         let fetcher = move |url: &str, params: &[(String, String)], _t: std::time::Duration| {
-            seen2.lock().unwrap().push((url.to_string(), params.to_vec()));
+            seen2.lock().unwrap_or_else(|e| e.into_inner()).push((url.to_string(), params.to_vec()));
             Ok((200, body.clone()))
         };
         (Box::new(fetcher), seen)
@@ -1481,7 +1523,7 @@ mod tests {
         // expires_in → expiresAt = 지금 + 초 (원본 규칙).
         assert!(tokens.expires_at.as_deref().unwrap().ends_with('Z'));
         // 요청: 원본 grant_type/code/client_id/redirect_uri/code_verifier 5종.
-        let (url, params) = &seen.lock().unwrap()[0];
+        let (url, params) = &seen.lock().unwrap_or_else(|e| e.into_inner())[0];
         assert_eq!(url, "https://oauth2.googleapis.com/token");
         let map: std::collections::HashMap<_, _> = params.iter().cloned().collect();
         assert_eq!(map.get("grant_type").map(String::as_str), Some("authorization_code"));
@@ -1526,11 +1568,11 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(0));
         let seen_c = seen_ms.clone();
         let f3: OAuthFetcher = Box::new(move |_, _, d| {
-            *seen_c.lock().unwrap() = d.as_millis();
+            *seen_c.lock().unwrap_or_else(|e| e.into_inner()) = d.as_millis();
             Ok((200, r#"{"access_token":"a"}"#.to_string()))
         });
         f2.refresh("rt", &f3, None).unwrap();
-        assert_eq!(*seen_ms.lock().unwrap(), 1);
+        assert_eq!(*seen_ms.lock().unwrap_or_else(|e| e.into_inner()), 1);
     }
 
     /// 원본 `start` — 64바이트 verifier → SHA-256 S256 challenge → URL 조립 (네트워크 없음).
@@ -1612,7 +1654,7 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let opened2 = opened.clone();
         let opener: BrowserOpener = Box::new(move |url: &str| {
-            opened2.lock().unwrap().push(url.to_string());
+            opened2.lock().unwrap_or_else(|e| e.into_inner()).push(url.to_string());
             Ok(())
         });
         let callback = |f: &OAuthFlow| -> Result<String, String> {
@@ -1623,11 +1665,11 @@ mod tests {
         let tokens = flow.run_flow(&store, &opener, &callback, &fetcher).unwrap();
         assert_eq!(tokens.access_token, "tok-9");
         // 1단계: 브라우저로 연 URL 은 PKCE 세션의 URL 이어야 한다 (state·challenge 포함).
-        let url = opened.lock().unwrap()[0].clone();
+        let url = opened.lock().unwrap_or_else(|e| e.into_inner())[0].clone();
         assert!(url.contains("code_challenge_method=S256"), "{url}");
         assert!(url.contains("response_type=code"), "{url}");
         // 3단계: exchangeCode 는 code_verifier 를 쓴다 (PKCE — start 의 verifier).
-        let map: std::collections::HashMap<_, _> = seen.lock().unwrap()[0].1.iter().cloned().collect();
+        let map: std::collections::HashMap<_, _> = seen.lock().unwrap_or_else(|e| e.into_inner())[0].1.iter().cloned().collect();
         assert_eq!(map.get("code").map(String::as_str), Some("injected-code"));
         assert_eq!(map.get("grant_type").map(String::as_str), Some("authorization_code"));
         assert!(map.get("code_verifier").map(String::as_str).unwrap().len() == 86);
@@ -1805,5 +1847,27 @@ mod tests {
             std::time::Duration::from_millis(200),
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn plugin_sandbox_pipes_stdio_and_parses_jsonrpc() {
+        let (cmd, args): (&str, Vec<String>) = if cfg!(windows) {
+            (
+                "powershell",
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "$l = [Console]::In.ReadLine(); if ($l) { [Console]::Out.WriteLine($l); [Console]::Out.Flush() }".into(),
+                ],
+            )
+        } else {
+            ("head", vec!["-n".into(), "1".into()])
+        };
+        let mut sb = PluginSandbox::new("echo-plugin", cmd, &args).unwrap();
+        let resp = sb.call("ping", &json!({ "v": 1 })).unwrap();
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["method"], "ping");
+        assert_eq!(resp["params"]["v"], 1);
+        sb.shutdown();
     }
 }

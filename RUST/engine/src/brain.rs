@@ -103,6 +103,21 @@ impl BrainVault {
         self.notes.iter().find(|n| n.id == id)
     }
 
+    /// DL-11(코드감사 2026-12-01): 기존 vault 노트를 제자리에서 고친다 — `brain_save_note`
+    /// 가 `vault:<id>` 경로를 이것 없이 그냥 `write`(새 노트)로 떨어뜨리면, 원본 노트는
+    /// 그대로 남고 `vault-<id>.md`라는 전혀 다른(그리고 혼란스러운) 파일이 하나 더 생긴다.
+    /// id 가 없으면 `false`(호출자가 안내 문구를 고른다).
+    pub fn update(&mut self, id: &str, title: &str, tags: &[String], body: &str) -> bool {
+        let Some(note) = self.notes.iter_mut().find(|n| n.id == id) else {
+            return false;
+        };
+        note.title = title.to_string();
+        note.tags = tags.to_vec();
+        note.body = body.to_string();
+        self.save();
+        true
+    }
+
     /// 키워드 검색 — 원본 `VaultIndexRetriever`.
     /// 점수: 제목 일치 3 · 태그 2 · 본문 1 (쿼리 토큰당).
     pub fn query(&self, text: &str, limit: usize) -> Vec<(usize, &BrainNote)> {
@@ -200,6 +215,20 @@ impl BrainVault {
     }
 }
 
+fn ensure_obsidian_config(workspace: &Path, settings: Option<&crate::config::Settings>) {
+    let write_cfg = settings
+        .map(|s| s.raw_bool("secondBrain.obsidian.writeObsidianConfig", true))
+        .unwrap_or(true);
+    if !write_cfg {
+        return;
+    }
+    let obs_dir = brain_dir(workspace).join(".obsidian");
+    let app_json = obs_dir.join("app.json");
+    if !app_json.exists() && std::fs::create_dir_all(&obs_dir).is_ok() {
+        let _ = std::fs::write(&app_json, "{}\n");
+    }
+}
+
 /// 도구 실행 — `brain_write` · `brain_query` · `brain_read`.
 /// `settings` 는 컴파일 게이트 (`secondBrain`) 를 live 로 읽는 데 쓴다 (원본 규약).
 pub fn run_tool(
@@ -225,6 +254,7 @@ pub fn run_tool(
                 .or_else(|| input["text"].as_str())
                 .unwrap_or("");
             let id = vault.write(title, &tags, body);
+            ensure_obsidian_config(workspace, settings);
             // 저장 → 컴파일 파이프라인 (원본 규약: 저장된 노트는 배치로 컴파일된다 —
             // 여기선 저장 시점에 그 배치 진입점을 탄다. 게이트 꺼져 있으면 아무것도 안 한다).
             let brain = brain_settings(settings);
@@ -554,6 +584,34 @@ mod tests {
         assert_eq!(res_k["retrievalMode"], "vectorless");
         assert_eq!(res_k["hits"][0]["title"], "DPAPI Vault");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_obsidian_config_setting_controls_dot_obsidian_creation() {
+        let dir = std::env::temp_dir().join(format!("connect-brain-obs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s_off = crate::config::Settings::default();
+        s_off.raw["secondBrain"]["obsidian"]["writeObsidianConfig"] = json!(false);
+        let (ok1, _, _) = run_tool(
+            "brain_write",
+            &json!({ "title": "OffNote", "body": "x" }),
+            &dir,
+            Some(&s_off),
+        );
+        assert!(ok1);
+        assert!(!dir.join(".connect-code/brain/.obsidian/app.json").exists());
+
+        let mut s_on = crate::config::Settings::default();
+        s_on.raw["secondBrain"]["obsidian"]["writeObsidianConfig"] = json!(true);
+        let (ok2, _, _) = run_tool(
+            "brain_write",
+            &json!({ "title": "OnNote", "body": "y" }),
+            &dir,
+            Some(&s_on),
+        );
+        assert!(ok2);
+        assert!(dir.join(".connect-code/brain/.obsidian/app.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

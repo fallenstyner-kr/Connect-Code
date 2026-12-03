@@ -49,6 +49,9 @@ impl ContextStore {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let conn = Connection::open(&path).map_err(|e| e.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))
+            .map_err(|e| e.to_string())?;
+        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
         Self::init_schema(&conn)?;
         Ok(ContextStore {
             conn,
@@ -678,6 +681,19 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].tool_name.contains("src/big.rs#L"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_sets_busy_timeout_to_5000ms() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        let timeout: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5_000);
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

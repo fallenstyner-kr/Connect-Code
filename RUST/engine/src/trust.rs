@@ -129,7 +129,8 @@ pub fn bash_command_prefix(cmd: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    const UNSAFE: [&str; 9] = ["&&", "||", ";", "|", "$(", "`", "\n", "\r", ">"];
+    // `&` 하나도 연쇄(bash)이거나 호출 연산자(PowerShell)다 — 그 뒤에서 무엇이 실행될지 첫 낱말로는 알 수 없다.
+    const UNSAFE: [&str; 9] = ["&", "||", ";", "|", "$(", "`", "\n", "\r", ">"];
     if UNSAFE.iter().any(|tok| trimmed.contains(tok)) || trimmed.contains('<') {
         return None;
     }
@@ -159,7 +160,16 @@ pub fn bash_command_prefix(cmd: &str) -> Option<String> {
                 .trim_matches(|c| c == '"' || c == '\''),
         )
         .to_ascii_lowercase();
-    if base.is_empty() {
+    if base.is_empty() || base.starts_with(['$', '{', '(']) {
+        return None;
+    }
+    // 뒤에 오는 것이 실제로 실행되는 낱말 — 첫 낱말을 기억하면 무엇이든 허용하게 된다.
+    const RUNNERS: &[&str] = &[
+        ".", "powershell", "pwsh", "cmd", "bash", "sh", "zsh", "wsl", "node", "deno", "bun", "ruby", "perl",
+        "iex", "invoke-expression", "invoke-command", "icm", "start-process", "start", "saps", "sudo", "env",
+        "xargs", "call", "exec", "command", "time", "nohup",
+    ];
+    if RUNNERS.contains(&base.as_str()) {
         return None;
     }
     const SUBCMD_TOOLS: [&str; 15] = [
@@ -172,8 +182,19 @@ pub fn bash_command_prefix(cmd: &str) -> Option<String> {
                 return Some(format!("{base} {}", sub.to_ascii_lowercase()));
             }
         }
+        // 이름 뒤에 진짜 하위 명령이 없다(전역 플래그가 먼저 옴, 또는 `python -c` 처럼 뒤가 코드다) —
+        // "git"·"npx" 하나로 묶으면 그 프로그램의 어떤 호출이든 허용하게 된다(BUG-103). 재사용하지 않는다.
+        return None;
     }
-    Some(base)
+    // 하위 명령 개념이 없는 낱말(제어문(`if`·`foreach`·`try`) · PowerShell 커맨드릿 · 일반 프로그램)은
+    // 지금 이 호출이 읽기 전용으로 보일 때만 이름으로 기억한다. 분류는 저장하지 않고 매번 새로 본다 —
+    // 그래야 "Get-Date" 승인이 "Get-Date (Set-Content x y)" 처럼 안에 쓰기를 숨긴 같은 이름의 호출까지
+    // 자동으로 통과시키지 않는다(BUG-103).
+    if crate::permissions::classify_command(cmd).lane == "safe" {
+        Some(base)
+    } else {
+        None
+    }
 }
 
 /// 도구와 입력 인자(`path` 또는 `bash` 명령 접두사)에서 정밀한 trust scope 를 생성한다 (`BUG-012`).
@@ -285,6 +306,57 @@ mod tests {
         let s2 = TrustStore::load(&dir);
         assert!(s2.is_trusted("tool:bash"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rule_is_never_made_from_a_word_that_runs_something_else() {
+        for c in [
+            "& 'git' --version",
+            "&'rm' x",
+            ". .\\script.ps1",
+            "git status & del x",
+            "powershell -NoProfile -c ls",
+            "cmd /c dir",
+            "node -e 1",
+            "python -c pass",
+            "Start-Process notepad",
+            "iex $x",
+            "$tool --version",
+        ] {
+            assert_eq!(bash_command_prefix(c), None, "{c}");
+        }
+        assert_eq!(bash_command_prefix("python build.py"), Some("python build.py".into()));
+        // robocopy 는 쓰기 도구다(WRITE_WORDS) — 이름 하나로 묶지 않는다.
+        assert_eq!(bash_command_prefix("robocopy a b /E"), None);
+        // 예전에 저장된 `&` 규칙은 어떤 호출에도 맞지 않는다.
+        let mut s = TrustStore::new("/tmp/ws");
+        s.trust("tool:bash:cmd:&");
+        assert!(!s.is_trusted(&tool_scope_for_input("bash", &json!({ "command": "& 'Remove-Item' x" }))));
+        assert!(!s.is_trusted(&tool_scope_for_input("bash", &json!({ "command": "& 'git' --version" }))));
+    }
+
+    #[test]
+    fn a_reusable_scope_never_covers_a_write_hidden_behind_the_same_leading_word() {
+        // 13차 QA BUG-103: "Get-Date" 승인이 "Get-Date (Set-Content ...)" 까지 덮었다.
+        // 바깥 낱말이 같아도, 지금 이 호출이 실제로 쓰기/실행을 하면 재사용 범위를 주지 않는다.
+        for (safe, unsafe_) in [
+            ("Get-Date", "Get-Date (Set-Content important.txt overwritten)"),
+            ("Write-Output hi", "Write-Output (Set-Content important.txt overwritten)"),
+            ("if ($true) { Get-Date }", "if ($true) { Set-Content important.txt overwritten }"),
+            ("foreach ($i in 1..2) { $i }", "foreach ($f in Get-ChildItem *.txt) { Set-Content $f overwritten }"),
+            ("try { Get-Date } catch {}", "try { Set-Content important.txt overwritten } catch {}"),
+        ] {
+            let safe_scope = bash_command_prefix(safe);
+            assert!(safe_scope.is_some(), "{safe}");
+            assert_eq!(bash_command_prefix(unsafe_), None, "{unsafe_}");
+            let mut s = TrustStore::new("/tmp/ws");
+            s.trust(&tool_scope_for_input("bash", &json!({ "command": safe })));
+            assert!(!s.is_trusted(&tool_scope_for_input("bash", &json!({ "command": unsafe_ }))), "{unsafe_}");
+        }
+        // 전역 플래그가 먼저 오면 git/npx 도 하위 명령으로 좁히지 못해 재사용하지 않는다.
+        for c in ["git --no-pager log -1", "git -c user.name=x commit -qam x", "npx --version", "npx --yes node -e 1"] {
+            assert_eq!(bash_command_prefix(c), None, "{c}");
+        }
     }
 
     #[test]

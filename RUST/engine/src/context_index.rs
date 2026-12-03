@@ -95,14 +95,30 @@ fn split_long_line(line: &str, max_chars: usize) -> Vec<String> {
     let mut rest = line;
     while rest.len() > max_chars {
         // max_chars 안의 마지막 공백에서 자른다.
-        let cut = rest
+        let space_cut = rest
             .char_indices()
             .take_while(|(i, _)| *i < max_chars)
             .filter(|(_, c)| *c == ' ')
             .last()
-            .map(|(i, _)| i)
-            .unwrap_or(max_chars);
-        let cut = cut.max(1);
+            .map(|(i, _)| i);
+        // 공백이 없으면(한글처럼 띄어쓰기 없이 긴 구간) `max_chars` 를 그대로 자르는 자리로
+        // 썼는데, 그 바이트 위치가 멀티바이트 글자 중간이면 패닉한다(실사용 보고,
+        // 2026-12-03). `p11_runtime.rs` 등과 같은 관례로 글자 경계로 내리고, 내린 결과가
+        // 0이면(첫 글자 자체가 max_chars 보다 크다) 그 글자 하나는 통과시켜 무한 루프를 막는다.
+        let cut = match space_cut {
+            Some(c) if c >= 1 => c,
+            _ => {
+                let mut e = max_chars.min(rest.len());
+                while e > 0 && !rest.is_char_boundary(e) {
+                    e -= 1;
+                }
+                if e == 0 {
+                    rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1)
+                } else {
+                    e
+                }
+            }
+        };
         let (head, tail) = rest.split_at(cut);
         out.push(head.trim().to_string());
         rest = tail.trim_start();
@@ -184,6 +200,21 @@ mod tests {
         // 모든 단어 보존(공백 제외).
         let joined: String = chunks.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" ");
         assert!(joined.contains("aa") && joined.contains("ff"));
+    }
+
+    /// 실사용 재현(2026-12-03): 한글처럼 띄어쓰기 없이 길게 이어진 멀티바이트 글줄은
+    /// `max_chars` 안에 공백이 없어 강제 절단으로 빠지는데, 고치기 전에는 그 바이트 위치가
+    /// 글자 중간이면 `byte index … is not a char boundary` 로 패닉했다.
+    #[test]
+    fn chunk_long_korean_line_without_spaces_does_not_panic_on_a_utf8_boundary() {
+        let text = "가".repeat(500); // 공백 없음, 500*3=1500 바이트.
+        let chunks = chunk_text(text.as_str(), 37); // 37 은 "가"(3바이트) 경계가 아니다.
+        assert!(!chunks.is_empty());
+        for c in &chunks {
+            assert!(c.text.chars().all(|ch| ch == '가'));
+        }
+        let joined: String = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(joined, text);
     }
 
     #[test]

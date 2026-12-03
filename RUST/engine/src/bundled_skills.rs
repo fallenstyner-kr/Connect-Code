@@ -121,7 +121,12 @@ fn prune_stale(base: &Path) {
     let Ok(rd) = std::fs::read_dir(base) else { return };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
+        // 다른 도구가 이 폴더에 멀티바이트(한글 등) 이름의 디렉터리를 같이 둘 수 있다 —
+        // 바이트 길이만 보고 `name[..16]`로 바로 자르면 그 디렉터리명이 글자 중간에서
+        // 잘릴 때 패닉한다(실사용 보고, 2026-12-03). 글자 경계가 아니면 다이제스트 폴더가
+        // 아닌 것으로 본다(가지치기 대상에서 제외 — 안전한 쪽으로).
         let is_digest_dir = name.len() >= 16
+            && name.is_char_boundary(16)
             && name[..16].chars().all(|c| c.is_ascii_hexdigit())
             && (name.len() == 16 || name[16..].starts_with(".tmp-"));
         if is_digest_dir && !name.starts_with(data::BUNDLED_DIGEST) && entry.path().is_dir() {
@@ -188,11 +193,16 @@ mod tests {
         std::fs::create_dir_all(base.join("0123456789abcdef")).unwrap();
         std::fs::create_dir_all(base.join("0123456789abcdef.tmp-1")).unwrap();
         std::fs::create_dir_all(base.join("not-a-digest-dir")).unwrap();
+        // 실사용 재현(2026-12-03): 이 폴더 바로 옆에 다른 도구가 둔 한글 이름 폴더가 있으면
+        // 바이트 길이만 보고 16바이트로 자르던 예전 코드가 글자 중간에서 패닉했다
+        // (`가나다라마바사` 는 21바이트, 16바이트 자리는 6번째 글자 중간).
+        std::fs::create_dir_all(base.join("가나다라마바사")).unwrap();
         let root = extract_into(&base).unwrap();
         assert!(root.is_dir());
         assert!(!base.join("0123456789abcdef").exists());
         assert!(!base.join("0123456789abcdef.tmp-1").exists());
         assert!(base.join("not-a-digest-dir").exists(), "unrelated folders are left alone");
+        assert!(base.join("가나다라마바사").exists(), "multibyte-named folders are left alone, not panicked on");
         let _ = std::fs::remove_dir_all(&base);
     }
 

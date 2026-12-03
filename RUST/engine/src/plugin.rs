@@ -549,13 +549,19 @@ impl PluginSandbox {
 /// stdin 실패 시 SIGTERM. (Rust: execFile 동등 — std::process + 파이프, timeout 은 파싱만 강제 안 함)
 fn run_stdio_adapter(adapter: &PluginAdapterConfig, input: &Value, plugin_id: &str, tool: &str) -> Result<Value, String> {
     use std::io::Write;
-    let _ = DEFAULT_ADAPTER_TIMEOUT_MS; // shortcut: 파싱만, 자식 대기 상한은 미적용 (위 문서 주석)
-    let mut child = std::process::Command::new(&adapter.command)
-        .args(&adapter.args)
+    let mut cmd = std::process::Command::new(&adapter.command);
+    cmd.args(&adapter.args)
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Plugin adapter failed: {e}"))?;
+        .stdout(std::process::Stdio::piped());
+    // 사용자 보고(2026-12-03): 콘솔 서브시스템 플러그인 어댑터를 띄울 때 창이 깜빡였다 —
+    // `safe_git.rs`·`lsp.rs` 등과 같은 관례로 숨긴다.
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Plugin adapter failed: {e}"))?;
     let request = serde_json::json!({ "plugin": plugin_id, "tool": tool, "input": input });
     {
         // 원본은 stdin 에 쓰고 end() 로 닫는다 — 어댑터가 stdin 을 읽으면 EOF 를 기다리므로
@@ -570,9 +576,23 @@ fn run_stdio_adapter(adapter: &PluginAdapterConfig, input: &Value, plugin_id: &s
         }
         drop(stdin);
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("Plugin adapter failed: {e}"))?;
+    // SH-07(코드감사 2026-12-01): `DEFAULT_ADAPTER_TIMEOUT_MS`가 선언만 되고 실제로는
+    // 버려져("파싱만, 자식 대기 상한은 미적용") `wait_with_output()`이 무한정 멈출 수
+    // 있었다 — 자식이 응답 없이 떠 있으면(대화형 입력 대기 등) 영원히 행이었다. 이제는
+    // 그 상한을 실제로 적용한다 — stdout 은 배경 스레드가 계속 안전하게 비우고, 여기서는
+    // 그 결과를 `recv_timeout` 으로만 기다린다(타임아웃이면 프로세스 트리를 죽인다).
+    let child_id = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(std::time::Duration::from_millis(DEFAULT_ADAPTER_TIMEOUT_MS)) {
+        Ok(result) => result.map_err(|e| format!("Plugin adapter failed: {e}"))?,
+        Err(_) => {
+            crate::tools::kill_process_tree(child_id);
+            return Err(format!("Plugin adapter timed out after {DEFAULT_ADAPTER_TIMEOUT_MS}ms"));
+        }
+    };
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if stdout.len() > ADAPTER_MAX_BUFFER {
         return Err("Plugin adapter output exceeded max buffer".to_string());

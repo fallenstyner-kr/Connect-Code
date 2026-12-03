@@ -39,6 +39,56 @@ pub fn path(workspace: &Path, file: &str) -> PathBuf {
     root(workspace).join(file)
 }
 
+/// 이 앱이 작업 폴더에 만드는 상태 파일 — 사용자의 git 에 올라가면 안 되는 것들.
+/// 사람이 만들어 함께 쓰는 것(`skills/` · `agents_config.json` · `hooks.json` · `plugins/` 등)은 넣지 않는다.
+const GENERATED_STATE: &[&str] = &[
+    "*.bak",
+    "*.corrupt*",
+    "*.lock",
+    "*.tmp",
+    "artifacts/",
+    "blobs/",
+    "brain/",
+    "context-store.db*",
+    "context-windows.json",
+    "journal.json",
+    "memory/",
+    "pending_draft.json",
+    "secrets.json",
+    "token-calibration.json",
+    "todos.json",
+    "trust.json",
+    "undo*",
+    "worktrees/",
+    "workers.json",
+    "agents.json",
+    "goals.json",
+    "plans.json",
+    "report.json",
+];
+
+/// 사람이 만드는 폴더 — 안의 이름이 상태 파일 규칙(`memory/` · `undo*`)과 겹쳐도 git 에서 빼지 않는다.
+const USER_CONTENT: &[&str] = &["!/skills/**", "!/plugins/**", "!/commands/**"];
+
+/// `.connect-code` 가 있으면 그 안의 `.gitignore` 에 상태 파일을 적는다. Undo 백업은 사용자 파일의
+/// 사본이라 `git add .` 로 커밋될 수 있었다(BUG-019). 사용자가 고친 `.gitignore` 는 건드리지 않는다.
+pub fn ignore_generated_state(workspace: &Path) {
+    let dir = root(workspace);
+    let ignore = dir.join(".gitignore");
+    if !dir.is_dir() {
+        return;
+    }
+    let state_only = format!(
+        "# Connect Code 가 만드는 상태 파일 (이 파일은 고쳐도 덮어쓰지 않는다)\n.gitignore\n{}\n",
+        GENERATED_STATE.join("\n")
+    );
+    // 앞서 만든 글 그대로면 새 규칙으로 바꾼다.
+    if std::fs::read_to_string(&ignore).map_or(ignore.exists(), |now| now != state_only) {
+        return;
+    }
+    let _ = std::fs::write(ignore, format!("{state_only}{}\n", USER_CONTENT.join("\n")));
+}
+
 // ================================================================ JSON 문서
 
 /// JSON 문서 어댑터 — `.connect-code/<file>.json`.
@@ -68,15 +118,65 @@ impl StorageAdapter for JsonFile {
     }
     /// 쓰기 — 기존 스토어 중 가장 엄격한 쪽(session.rs) 에 맞춘다: 디렉터리 생성·
     /// 직렬화 실패를 조용히 삼키지 않고 전파한다 (데이터 손실을 막는 자리).
+    ///
+    /// DL-04/DL-08(코드감사 2026-12-01): `std::fs::write` 는 대상 파일을 먼저 0바이트로
+    /// 자른 뒤 쓴다 — 그 찰나에 다른 프로세스(백신·인덱서·동시 실행 중인 CLI)가 같은
+    /// 파일을 읽으면 빈 내용을 본다. 같은 디렉터리에 임시 파일로 먼저 쓰고 `rename` 으로
+    /// 바꿔 치운다(Windows 에서도 대상이 있으면 교체한다) — 어느 시점에 봐도 이전 내용
+    /// 아니면 새 내용이지, 빈 파일은 없다.
     fn write(&self, value: &Value) -> std::io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&self.path, serde_json::to_string_pretty(value).map_err(std::io::Error::other)?)
+        atomic_write(&self.path, serde_json::to_string_pretty(value).map_err(std::io::Error::other)?.as_bytes())
     }
     fn delete(&self) -> std::io::Result<()> {
         delete_if_present(&self.path)
     }
+}
+
+/// DL-04/DL-08(코드감사 2026-12-01): 같은 디렉터리에 `.tmp-<pid>-<seq>` 로 먼저 쓰고
+/// `rename` 으로 원자적으로 바꿔 치운다 — 쓰는 도중 죽거나 다른 프로세스가 동시에 읽어도
+/// 0바이트/반쪽 내용을 볼 수 없다.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp_name = format!(
+        "{}.tmp-{}-{seq}",
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let write_result = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        use std::io::Write;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    // Windows 에서도 대상이 이미 있으면 `rename` 이 바꿔 치운다. 공유 잠금 등으로 잠깐
+    // 실패할 수 있어 몇 번 재시도한다 — 끝까지 실패하면 임시 파일을 지우고 그대로 전파한다
+    // (여기서 비원자적 `fs::write` 로 되돌아가면 이 함수를 만든 이유가 없어진다).
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic_write: rename failed")))
 }
 
 // ================================================================ JSONL
@@ -208,6 +308,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("connect-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("tmpdir");
         dir
+    }
+
+    #[test]
+    fn the_ignore_file_keeps_user_content_and_only_upgrades_what_the_app_wrote() {
+        let ws = tmp("ignore-rules");
+        std::fs::create_dir_all(root(&ws)).unwrap();
+        let ignore = root(&ws).join(".gitignore");
+        ignore_generated_state(&ws);
+        let written = std::fs::read_to_string(&ignore).unwrap();
+        // 뒤의 규칙이 이긴다 — 사용자 폴더의 예외는 상태 규칙보다 뒤에 있어야 한다.
+        assert!(written.find("memory/").unwrap() < written.find("!/skills/**").unwrap(), "{written}");
+
+        let earlier = written.split("!/skills/**").next().unwrap();
+        std::fs::write(&ignore, earlier).unwrap();
+        ignore_generated_state(&ws);
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), written);
+
+        std::fs::write(&ignore, "mine\n").unwrap();
+        ignore_generated_state(&ws);
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "mine\n");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

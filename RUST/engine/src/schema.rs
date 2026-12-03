@@ -314,8 +314,11 @@ pub fn validate(schema: &SettingsSchema) -> ValidationResult {
     if r.max_iterations < 1 {
         errors.push(format!("runtime.max_iterations: {} must be >= 1", r.max_iterations));
     }
-    if r.max_auto_continues > 100 {
-        errors.push(format!("runtime.max_auto_continues: {} must be <= 100", r.max_auto_continues));
+    // 원본 `package.json` 의 `connectCode.runtime.maxAutoContinues`(minimum 0, maximum 1000) 과
+    // 맞춘다 — 여기 상한이 100으로 더 좁아 데스크톱 설정 화면(최대 999)에서 고른 값이 멀쩡히
+    // 저장된 뒤에도 "설정 경고"로 거절되는 실사용 결함이 있었다.
+    if r.max_auto_continues > 1000 {
+        errors.push(format!("runtime.max_auto_continues: {} must be <= 1000", r.max_auto_continues));
     }
     if r.iteration_delay_ms > 10_000 {
         errors.push(format!(
@@ -507,6 +510,26 @@ mod tests {
         assert!(r.errors
             .iter()
             .any(|e| e.contains("protectLastMessages")));
+    }
+
+    /// 실사용 결함: `runtime.maxAutoContinues` 상한이 100으로 너무 좁아, 원본
+    /// `package.json`(`connectCode.runtime.maxAutoContinues` minimum 0 maximum 1000)·데스크톱
+    /// 설정 화면(최대 999)에서 고른 999가 "설정 경고"로 거절됐다.
+    #[test]
+    fn validate_max_auto_continues_allows_up_to_the_original_1000_bound() {
+        let mut s = SettingsSchema::default();
+        s.runtime.max_auto_continues = 999;
+        let r = validate(&s);
+        assert!(r.is_valid(), "999 should be valid: {:?}", r.errors);
+
+        s.runtime.max_auto_continues = 1000;
+        let r = validate(&s);
+        assert!(r.is_valid(), "1000 (the original's own maximum) should be valid: {:?}", r.errors);
+
+        s.runtime.max_auto_continues = 1001;
+        let r = validate(&s);
+        assert!(!r.is_valid());
+        assert!(r.errors.iter().any(|e| e.starts_with("runtime.max_auto_continues")));
     }
 
     #[test]

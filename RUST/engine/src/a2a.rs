@@ -1376,6 +1376,7 @@ impl A2aHttpServer {
         default_card: Arc<Mutex<AgentCard>>,
         store: A2aTaskStore,
         handler: A2aMessageHandler,
+        required_token: Arc<Mutex<Option<String>>>,
     ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
@@ -1388,12 +1389,53 @@ impl A2aHttpServer {
                 let def_c = default_card.clone();
                 let store_c = store.clone();
                 let handler_c = handler.clone();
+                let token_c = required_token.clone();
                 tokio::spawn(async move {
-                    let _ = handle_http_conn(stream, cards_c, def_c, store_c, handler_c).await;
+                    let _ = handle_http_conn(stream, cards_c, def_c, store_c, handler_c, token_c).await;
                 });
             }
         });
         Ok((addr, handle))
+    }
+}
+
+/// HTTP `Transfer-Encoding: chunked` 본문을 디코딩한다.
+/// - `Ok(Some(bytes))`: 종료 청크(`0\r\n\r\n`)까지 완결
+/// - `Ok(None)`: 아직 더 읽어야 함
+/// - `Err(())`: 형식 오류
+fn decode_chunked_body(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end]).map_err(|_| ())?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| ())?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            // Optional trailers terminated by \r\n (or empty \r\n right after 0\r\n).
+            if raw[pos..].starts_with(b"\r\n") {
+                return Ok(Some(out));
+            }
+            if let Some(tr_end) = raw[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
+                let _ = tr_end;
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+            return Err(());
+        }
+        if raw.len() < pos + chunk_len + 2 {
+            return Ok(None);
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        if &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+            return Err(());
+        }
+        pos += chunk_len + 2;
     }
 }
 
@@ -1403,43 +1445,98 @@ async fn handle_http_conn(
     default_card: Arc<Mutex<AgentCard>>,
     store: A2aTaskStore,
     handler: A2aMessageHandler,
+    required_token: Arc<Mutex<Option<String>>>,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut content_length: usize = 0;
+    let mut is_chunked = false;
+    let mut decoded_chunked: Option<Vec<u8>> = None;
 
-    loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if header_end.is_none() {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                header_end = Some(pos + 4);
-                let head_str = String::from_utf8_lossy(&buf[..pos]);
-                content_length = head_str
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            v.trim().parse::<usize>().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0)
-                    .min(MAX_HTTP_BODY_BYTES);
-            }
-        }
-        if let Some(he) = header_end {
-            if buf.len() >= he + content_length {
+    let read_res = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
                 break;
             }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let head_str = String::from_utf8_lossy(&buf[..pos]);
+                    content_length = head_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0)
+                        .min(MAX_HTTP_BODY_BYTES);
+                    is_chunked = head_str.lines().any(|line| {
+                        let Some((k, v)) = line.split_once(':') else {
+                            return false;
+                        };
+                        k.trim().eq_ignore_ascii_case("transfer-encoding")
+                            && v.to_ascii_lowercase().contains("chunked")
+                    });
+                }
+            }
+            if let Some(he) = header_end {
+                if is_chunked {
+                    match decode_chunked_body(&buf[he..]) {
+                        Ok(Some(decoded)) => {
+                            decoded_chunked = Some(decoded);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            return write_json_response(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                &json!({ "error": "invalid chunked body" }),
+                            )
+                            .await
+                            .map(|()| false);
+                        }
+                    }
+                } else if buf.len() >= he + content_length {
+                    break;
+                }
+            }
+            if buf.len() > MAX_HTTP_BODY_BYTES + 16_384 {
+                return write_json_response(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    &json!({ "error": "payload too large" }),
+                )
+                .await
+                .map(|()| false);
+            }
         }
-        if buf.len() > MAX_HTTP_BODY_BYTES + 16_384 {
-            return write_json_response(&mut stream, 413, "Payload Too Large", &json!({ "error": "payload too large" })).await;
+        Ok::<bool, std::io::Error>(true)
+    })
+    .await;
+
+    match read_res {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return Ok(()),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            let _ = write_json_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                &json!({ "error": "request read timed out" }),
+            )
+            .await;
+            return Ok(());
         }
     }
 
@@ -1452,7 +1549,33 @@ async fn handle_http_conn(
     let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
     let raw_target = parts.next().unwrap_or("/");
     let path = raw_target.split('?').next().unwrap_or("/");
-    let body_slice = &buf[he..buf.len().min(he + content_length)];
+    let body_slice: &[u8] = match &decoded_chunked {
+        Some(v) => v.as_slice(),
+        None => &buf[he..buf.len().min(he + content_length)],
+    };
+
+    // BUG-112: 이 서버는 127.0.0.1 에 열려 있다는 것만으로는 보호되지 않는다 — 같은 PC의 다른 브라우저
+    // 탭이 보통 HTML 요청으로 호출할 수 있다(드라이브-바이 CSRF/DNS 리바인딩). 외부 A2A 클라이언트는
+    // 브라우저가 아니므로 Origin 헤더를 보내지 않는다 — 그런 요청은 그대로 통과시키고, 브라우저가 보낸
+    // Origin 이 이 루프백 서버 자신이 아닐 때만 막는다.
+    if !origin_is_same_loopback_server_or_absent(&head_str) {
+        return write_json_response(&mut stream, 403, "Forbidden", &json!({ "error": "cross-origin request blocked" })).await;
+    }
+
+    // BUG-112: Origin 검사는 브라우저발 요청만 막는다 — 같은 PC의 다른 "프로그램"(Origin 헤더를
+    // 안 보냄)까지 막으려면 공유 비밀 토큰이 필요하다. 사용자가 설정에서 켰을 때만 요구하고,
+    // discovery(`/.well-known/...`)는 A2A 스펙상 공개가 맞으므로 예외로 둔다.
+    let is_discovery = method == "GET"
+        && (path == WELL_KNOWN_AGENT_CARD_PATH
+            || (path.starts_with("/agents/") && path.ends_with(WELL_KNOWN_AGENT_CARD_PATH)));
+    if !is_discovery {
+        let token_now = required_token.lock().ok().and_then(|g| g.clone());
+        if let Some(token) = token_now {
+            if !bearer_token_matches(&head_str, &token) {
+                return write_json_response(&mut stream, 401, "Unauthorized", &json!({ "error": "missing or incorrect bearer token" })).await;
+            }
+        }
+    }
 
     if method == "GET" && path == WELL_KNOWN_AGENT_CARD_PATH {
         let card = default_card.lock().map(|c| c.clone()).unwrap_or_default();
@@ -1695,6 +1818,37 @@ async fn handle_http_conn(
     .await
 }
 
+/// 요청의 `Origin` 헤더가 없으면(브라우저가 아닌 보통의 A2A 클라이언트) 통과시키고, 있으면 그 출처의
+/// 호스트가 루프백(`127.0.0.1` · `localhost` · `[::1]`)일 때만 통과시킨다(BUG-112).
+fn origin_is_same_loopback_server_or_absent(head_str: &str) -> bool {
+    let Some(origin) = head_str.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("origin").then(|| v.trim().to_string())
+    }) else {
+        return true;
+    };
+    let host = origin
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("");
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+}
+
+/// `Authorization: Bearer <token>` 헤더가 정확히 일치하는가(BUG-112). 대소문자 구분 없이 헤더
+/// 이름을 찾고, 값은 그대로(토큰은 대소문자 구분) 비교한다.
+fn bearer_token_matches(head_str: &str, token: &str) -> bool {
+    head_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+        })
+        .and_then(|v| v.strip_prefix("Bearer ").map(str::to_string))
+        .is_some_and(|got| got == token)
+}
+
 async fn write_json_response(
     stream: &mut TcpStream,
     code: u16,
@@ -1713,6 +1867,18 @@ async fn write_json_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_origin_browser_requests_are_blocked_but_originless_clients_pass() {
+        // 비브라우저 A2A 클라이언트(Origin 헤더 없음) — 통과.
+        assert!(origin_is_same_loopback_server_or_absent("POST /message:send HTTP/1.1\r\nHost: 127.0.0.1:18790\r\n"));
+        // 이 루프백 서버 자신에서 보낸(같은 포트의 페이지 등) Origin — 통과.
+        assert!(origin_is_same_loopback_server_or_absent("POST /message:send HTTP/1.1\r\nOrigin: http://127.0.0.1:18790\r\n"));
+        assert!(origin_is_same_loopback_server_or_absent("POST /message:send HTTP/1.1\r\nOrigin: http://localhost:18790\r\n"));
+        // BUG-112: 공격자 페이지(다른 Origin)에서 보낸 드라이브-바이 요청 — 막는다.
+        assert!(!origin_is_same_loopback_server_or_absent("POST /message:send HTTP/1.1\r\nOrigin: http://attacker.example\r\n"));
+        assert!(!origin_is_same_loopback_server_or_absent("POST /message:send HTTP/1.1\r\nOrigin: null\r\n"));
+    }
 
     #[test]
     fn agent_card_json_roundtrip_and_v1_camel_case() {
@@ -1898,7 +2064,7 @@ mod tests {
         });
 
         let (addr, server_handle) =
-            A2aHttpServer::bind("127.0.0.1:0", cards, def_card, store.clone(), handler)
+            A2aHttpServer::bind("127.0.0.1:0", cards, def_card, store.clone(), handler, Arc::new(Mutex::new(None)))
                 .await
                 .unwrap();
         let base = format!("http://{addr}");
@@ -1974,7 +2140,7 @@ mod tests {
         });
 
         let (addr, server_handle) =
-            A2aHttpServer::bind("127.0.0.1:0", cards, def_card, store, handler)
+            A2aHttpServer::bind("127.0.0.1:0", cards, def_card, store, handler, Arc::new(Mutex::new(None)))
                 .await
                 .unwrap();
         let base = format!("http://{addr}");
@@ -1996,5 +2162,89 @@ mod tests {
         assert_eq!(got.status.state, TaskState::Completed);
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn real_loopback_server_rejects_a_cross_origin_browser_request_but_still_serves_a_normal_client() {
+        // BUG-112: 실제로 떠 있는 로컬 A2A 서버에 (1) 공격자 페이지가 보냈을 법한 요청(Origin: 다른 출처,
+        // 인증 헤더 없음)을 보내면 403 으로 막히고, (2) Origin 헤더가 없는 보통의 A2A 클라이언트는 그대로
+        // 처리된다는 것을 실제 TCP 연결로 확인한다(순수 함수 단위 시험이 아니라 서버 자체로).
+        let store = A2aTaskStore::new();
+        let def_card = Arc::new(Mutex::new(AgentCard::default()));
+        let cards = Arc::new(Mutex::new(HashMap::new()));
+        let handler: A2aMessageHandler = Arc::new(move |_aid, req| {
+            Box::pin(async move { Ok(SendMessageResponse::from_task(A2aTaskStore::new().create_task(None, None, req.message, None))) })
+        });
+        let (addr, server_handle) = A2aHttpServer::bind("127.0.0.1:0", cards, def_card, store, handler, Arc::new(Mutex::new(None))).await.unwrap();
+
+        let raw_request = |extra_headers: &str| {
+            format!(
+                "GET /.well-known/agent-card.json HTTP/1.1\r\nHost: {addr}\r\n{extra_headers}Connection: close\r\n\r\n"
+            )
+        };
+        let send_and_read_status = |req: String| async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).lines().next().unwrap_or("").to_string()
+        };
+
+        let blocked = send_and_read_status(raw_request("Origin: http://attacker.example\r\n")).await;
+        assert!(blocked.contains("403"), "{blocked}");
+
+        let allowed = send_and_read_status(raw_request("")).await;
+        assert!(allowed.contains("200"), "{allowed}");
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn real_loopback_server_with_a_required_token_blocks_non_browser_callers_without_it() {
+        // BUG-112: Origin 검사는 브라우저만 막는다 — 같은 PC의 다른 "프로그램"(Origin 헤더 없음)은
+        // 토큰을 요구해야 막힌다. discovery 는 토큰 없이도 통과해야 한다(A2A 스펙상 공개).
+        let store = A2aTaskStore::new();
+        let def_card = Arc::new(Mutex::new(AgentCard::default()));
+        let cards = Arc::new(Mutex::new(HashMap::new()));
+        let handler: A2aMessageHandler = Arc::new(move |_aid, req| {
+            Box::pin(async move { Ok(SendMessageResponse::from_task(A2aTaskStore::new().create_task(None, None, req.message, None))) })
+        });
+        let token = Arc::new(Mutex::new(Some("s3cr3t".to_string())));
+        let (addr, server_handle) = A2aHttpServer::bind("127.0.0.1:0", cards, def_card, store, handler, token.clone()).await.unwrap();
+
+        let send = |req: String| async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).lines().next().unwrap_or("").to_string()
+        };
+
+        let no_header = send(format!("GET /tasks HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
+        assert!(no_header.contains("401"), "{no_header}");
+
+        let wrong_token = send(format!("GET /tasks HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer nope\r\nConnection: close\r\n\r\n")).await;
+        assert!(wrong_token.contains("401"), "{wrong_token}");
+
+        let right_token = send(format!("GET /tasks HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer s3cr3t\r\nConnection: close\r\n\r\n")).await;
+        assert!(right_token.contains("200"), "{right_token}");
+
+        let discovery_without_token = send(format!("GET {WELL_KNOWN_AGENT_CARD_PATH} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
+        assert!(discovery_without_token.contains("200"), "discovery must stay public: {discovery_without_token}");
+
+        // 재시작 없이 꺼질 수 있어야 한다(데스크톱이 사용자가 체크박스를 끌 때 쓰는 경로).
+        *token.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let now_allowed = send(format!("GET /tasks HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
+        assert!(now_allowed.contains("200"), "{now_allowed}");
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn decode_chunked_body_decodes_chunks_and_rejects_malformed() {
+        let raw = b"5\r\nhello\r\n1\r\n \r\n5\r\nworld\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(raw).unwrap().unwrap(), b"hello world");
+        assert!(decode_chunked_body(b"5\r\nhel").unwrap().is_none());
+        assert!(decode_chunked_body(b"ZZZ\r\nbad\r\n0\r\n\r\n").is_err());
     }
 }

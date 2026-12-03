@@ -233,9 +233,14 @@ pub fn apply_agent_merge_in(
     }
 }
 
+/// 작업 폴더의 git 설정이 명령을 실행하지 못하게 한 `git`.
+fn git(cwd: Option<&Path>) -> Command {
+    crate::safe_git::SafeGit::new(cwd.unwrap_or_else(|| Path::new("."))).command()
+}
+
 /// git 저장소 여부 — 원본 `rev-parse --is-inside-work-tree`.
 pub fn is_git_repo() -> bool {
-    Command::new("git")
+    git(None)
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
@@ -244,8 +249,7 @@ pub fn is_git_repo() -> bool {
 
 /// 지정 폴더 기준 git 저장소 여부.
 pub fn is_git_repo_in(cwd: &Path) -> bool {
-    Command::new("git")
-        .current_dir(cwd)
+    git(Some(cwd))
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
@@ -258,11 +262,8 @@ fn ref_exists(branch: &str) -> bool {
 }
 
 fn ref_exists_in(cwd: Option<&Path>, branch: &str) -> bool {
-    let mut cmd = Command::new("git");
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    cmd.args(["rev-parse", "--verify", "--quiet", format!("refs/heads/{branch}").as_str()])
+    git(cwd)
+        .args(["rev-parse", "--verify", "--quiet", format!("refs/heads/{branch}").as_str()])
         .output()
         .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
         .unwrap_or(false)
@@ -294,11 +295,7 @@ pub fn execute_git_merge(branch: &str) -> Result<bool, String> {
 }
 
 pub fn execute_git_merge_in(cwd: Option<&Path>, branch: &str) -> Result<bool, String> {
-    let mut cmd = Command::new("git");
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    let output = cmd
+    let output = git(cwd)
         .args(["merge", branch, "--no-ff", "-m"])
         .arg(format!("merge: {}", branch))
         .output()
@@ -319,11 +316,7 @@ pub fn execute_git_merge_abort() -> Result<(), String> {
 }
 
 pub fn execute_git_merge_abort_in(cwd: Option<&Path>) -> Result<(), String> {
-    let mut cmd = Command::new("git");
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    let output = cmd
+    let output = git(cwd)
         .args(["merge", "--abort"])
         .output()
         .map_err(|e| format!("Failed to execute git merge --abort: {}", e))?;
@@ -362,11 +355,7 @@ fn is_connect_runtime_status_line(line: &str) -> bool {
 }
 
 pub fn execute_git_status_in(cwd: Option<&Path>) -> Result<Vec<String>, String> {
-    let mut cmd = Command::new("git");
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    let output = cmd
+    let output = git(cwd)
         .args(["status", "--porcelain"])
         .output()
         .map_err(|e| format!("Failed to execute git status: {}", e))?;
@@ -387,7 +376,7 @@ pub fn execute_git_status_in(cwd: Option<&Path>) -> Result<Vec<String>, String> 
 
 /// git branch 이름 목록.
 pub fn execute_git_branches() -> Result<Vec<String>, String> {
-    let output = Command::new("git")
+    let output = git(None)
         .args(["branch", "--list"])
         .output()
         .map_err(|e| format!("Failed to execute git branch --list: {}", e))?;
@@ -566,5 +555,13 @@ mod tests {
         assert!(is_connect_runtime_status_line("?? \".connect-code/undo/cp1.json\""));
         assert!(!is_connect_runtime_status_line("?? src/main.rs"));
         assert!(!is_connect_runtime_status_line(" M README.md"));
+    }
+
+    #[test]
+    fn is_git_repo_in_returns_false_for_plain_dir() {
+        let dir = std::env::temp_dir().join(format!("connect-nongit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_git_repo_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

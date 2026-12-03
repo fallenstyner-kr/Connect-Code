@@ -145,8 +145,25 @@ impl SkillMcpManager {
         }
         // stdio transport — 실제 프로세스 시작.
         if let Some(cmd) = &config.command {
-            let mut child = Command::new(cmd)
+            // SH-08(코드감사 2026-12-01): stdin/stdout/stderr 를 그대로 물려주면 이
+            // 매니저는 자식 출력과 통신하지 않는데도(여기선 생명주기만 다룬다) 자식이
+            // 엔진 자신의 JSONL stdout 에 직접 쓸 수 있어 호스트가 읽는 프로토콜을
+            // 깨뜨린다. 더 심각한 건, 엔진이 `process::exit` 로 죽은 뒤에도 이 자식이
+            // 같은 stdout 파이프 핸들을 쥐고 있으면 그 핸들의 OS 레벨 참조가 하나 더
+            // 남아, EOF 를 기다리는 상위 호스트가 이 자식도 죽을 때까지 영원히 멈춘다.
+            let mut cmd_builder = Command::new(cmd);
+            cmd_builder
                 .args(&config.args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd_builder.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = cmd_builder
                 .spawn()
                 .map_err(|e| format!("Failed to spawn MCP process '{}': {}", cmd, e))?;
             // 프로세스가 즉시 종료되었는지 확인.
@@ -194,6 +211,18 @@ impl SkillMcpManager {
     /// running 여부.
     pub fn is_running(&self, skill_name: &str) -> bool {
         self.running.contains(skill_name)
+    }
+
+    /// SH-08(코드감사 2026-12-01): 엔진 종료 시 떠 있는 스킬 MCP 자식을 전부 정리한다 —
+    /// 이전엔 호출하는 곳이 없어 엔진이 끝나도 이 자식들이 계속 살아 있을 수 있었다
+    /// (Windows 는 부모가 죽어도 자식을 자동으로 거두지 않는다).
+    pub fn stop_all(&mut self) {
+        for (_, mut child) in self.processes.drain() {
+            crate::tools::kill_process_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.running.clear();
     }
 }
 
@@ -275,6 +304,21 @@ mod tests {
         assert!(!m.is_running("a"));
         // 이미 정지 — not_running.
         assert_eq!(m.stop("a").unwrap_err(), "not_running");
+    }
+
+    #[test]
+    fn sh08_stop_all_clears_running_processes() {
+        // SH-08(코드감사 2026-12-01): 엔진 종료 전 떠 있는 스킬 MCP 자식을 정리하는
+        // 길이 전혀 없었다 — `stop_all`이 실제로 모두 멈추고 상태를 비우는지 확인한다.
+        let mut m = SkillMcpManager::new();
+        m.register("a", stdio_cfg());
+        m.register("b", stdio_cfg());
+        assert_eq!(m.start("a").unwrap(), "a");
+        assert_eq!(m.start("b").unwrap(), "b");
+        assert!(m.is_running("a") && m.is_running("b"));
+        m.stop_all();
+        assert!(!m.is_running("a") && !m.is_running("b"));
+        assert!(m.processes.is_empty(), "stop_all must drain the process table too");
     }
 
     #[test]

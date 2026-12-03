@@ -42,9 +42,9 @@ impl WorktreeManager {
         let dir = self.root.join(id);
         let branch = format!("connect-medit/{id}");
         let path = dir.to_string_lossy().to_string();
-        if let Ok(out) = std::process::Command::new("git")
+        if let Ok(out) = crate::safe_git::SafeGit::new(&self.workspace)
+            .command()
             .args(["worktree", "add", "-b", branch.as_str(), path.as_str()])
-            .current_dir(&self.workspace)
             .output()
         {
             if out.status.success() {
@@ -57,10 +57,8 @@ impl WorktreeManager {
 
     /// 워크트리 내부의 변경을 `git add -A` + `git commit` 으로 브랜치에 기록하고 변경 파일 목록을 반환한다.
     pub fn commit_worktree(wt: &Path, message: &str) -> Vec<String> {
-        let status = std::process::Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(wt)
-            .output();
+        let git = crate::safe_git::SafeGit::new(wt);
+        let status = git.command().args(["status", "--porcelain"]).output();
         let Ok(st) = status else {
             return Vec::new();
         };
@@ -82,14 +80,8 @@ impl WorktreeManager {
         if files.is_empty() {
             return Vec::new();
         }
-        let _ = std::process::Command::new("git")
-            .args(["add", "-A"])
-            .current_dir(wt)
-            .output();
-        let _ = std::process::Command::new("git")
-            .args(["commit", "-m", message])
-            .current_dir(wt)
-            .output();
+        let _ = git.command().args(["add", "-A"]).output();
+        let _ = git.command().args(["commit", "-m", message]).output();
         files
     }
 
@@ -98,6 +90,21 @@ impl WorktreeManager {
     /// 실패(비 git 저장소 등) 하면 평범한 디렉터리로 폴백한다.
     pub fn create_git(&self, id: &str) -> std::path::PathBuf {
         self.create_git_checked(id).0
+    }
+
+    /// 단일 워크트리 정리 (`git worktree remove --force` + 디렉터리 제거, `QA14-10`).
+    pub fn remove(&self, id: &str) {
+        let dir = self.root.join(id);
+        let path_str = dir.to_string_lossy().to_string();
+        let git = crate::safe_git::SafeGit::new(&self.workspace);
+        let _ = git
+            .command()
+            .args(["worktree", "remove", "--force", path_str.as_str()])
+            .output();
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let _ = git.command().args(["worktree", "prune"]).output();
     }
 
     /// 모든 워크트리 삭제.
@@ -139,7 +146,7 @@ impl MultiEditOrchestrator {
                 let wt = self.worktrees.create(&id);
                 let c = Arc::clone(&closure);
                 std::thread::spawn(move || {
-                    let (ok, output) = c.lock().unwrap()(&id, &wt);
+                    let (ok, output) = c.lock().unwrap_or_else(|e| e.into_inner())(&id, &wt);
                     TaskResult { id, ok, output }
                 })
             })

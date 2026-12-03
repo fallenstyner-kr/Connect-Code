@@ -28,6 +28,19 @@ function Copy-Dist([string]$pattern) {
     }
 }
 
+# 12차 QA BUG-002: 버전이 파일 이름에 박힌 산출물(설치기 · VSIX)은 새 버전을 복사해도 전
+# 버전 파일이 `dist\` 에 그대로 남아, 사용자가 `dist\` 를 통째로 받으면 구버전을 고를 수
+# 있었다. 새로 만들 파일과 같은 패턴이면서 이름이 다른(= 버전이 다른) 파일만 지운다 —
+# `$keepName` 자신은 지우지 않는다.
+function Remove-StaleVersioned([string]$globPattern, [string]$keepName) {
+    Get-ChildItem (Join-Path $dist $globPattern) -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne $keepName } |
+        ForEach-Object {
+            Write-Host "dist\$($_.Name) 제거 (구버전)"
+            Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+        }
+}
+
 function Run-Cargo {
     Push-Location $rust
     try {
@@ -105,6 +118,7 @@ function Run-VsCode {
                 if ($LASTEXITCODE -ne 0) { throw "vsixpack 실패 ($LASTEXITCODE)" }
                 $vf = Get-Item $vsixOut
                 Write-Host "dist\$($vf.Name) <- $([math]::Round($vf.Length / 1KB, 1)) KB"
+                Remove-StaleVersioned 'connect-code-*.vsix' $vf.Name
             } finally {
                 Remove-Item (Join-Path $PSScriptRoot 'temp') -Recurse -Force -ErrorAction SilentlyContinue
             }
@@ -128,6 +142,7 @@ function Run-Vs2022 {
         }
         Remove-Item (Join-Path $dist 'ConnectCode.Vs2022.vsix') -Force -ErrorAction SilentlyContinue
         Copy-Dist (Join-Path $rust "wrapper\vs2022\ConnectCode.Vs2022\bin\$Configuration\$vsixPattern")
+        Remove-StaleVersioned 'ConnectCode.Vs2022-*.vsix' $vsixPattern
     } finally { Pop-Location }
 }
 
@@ -161,6 +176,7 @@ function Run-Installer {
         if ($proc.ExitCode -ne 0) { throw "installer 패킹 실패 ($($proc.ExitCode))" }
         $item = Get-Item $outExe
         Write-Host "dist\$($item.Name) <- $([math]::Round($item.Length / 1KB, 1)) KB"
+        Remove-StaleVersioned 'ConnectCode-Desktop-Setup-*.exe' $item.Name
     } finally {
         Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
         $tempRoot = Join-Path $PSScriptRoot 'temp'

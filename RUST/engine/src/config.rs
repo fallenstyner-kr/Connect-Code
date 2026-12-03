@@ -567,6 +567,30 @@ impl Settings {
         Some(cur)
     }
 
+    /// `generation.*` · `runtime.maxIterations` — 설정 화면과 VS Code 설정이 쓰는 중첩 키.
+    fn apply_nested_generation(&mut self) {
+        if let Some(v) = self.raw_get("generation.temperature").and_then(|v| v.as_f64()) {
+            self.temperature = v;
+        }
+        if let Some(v) = self.raw_get("generation.topP").and_then(|v| v.as_f64()) {
+            self.top_p = Some(v);
+        }
+        if let Some(v) = self.raw_get("generation.topK").and_then(|v| v.as_u64()) {
+            self.top_k = Some(v);
+        }
+        if let Some(v) = self.raw_get("generation.maxOutputTokens").and_then(|v| v.as_u64()) {
+            if v > 0 {
+                self.max_tokens = v as u32;
+                self.max_tokens_explicit = true;
+            }
+        }
+        if let Some(v) = self.raw_get("runtime.maxIterations").and_then(|v| v.as_u64()) {
+            if v >= 1 {
+                self.max_iterations = v.min(999) as u32;
+            }
+        }
+    }
+
     pub fn raw_bool(&self, dotted: &str, default: bool) -> bool {
         self.raw_get(dotted).and_then(|v| v.as_bool()).unwrap_or(default)
     }
@@ -700,21 +724,6 @@ impl Settings {
                     }
                 }
                 // 중첩 VS Code 설정 키 해석 (`generation.*`, `runtime.*`, `requestTimeout`, `permissions.*`).
-                if let Some(v) = s.raw_get("generation.temperature").and_then(|v| v.as_f64()) {
-                    s.temperature = v;
-                }
-                if let Some(v) = s.raw_get("generation.topP").and_then(|v| v.as_f64()) {
-                    s.top_p = Some(v);
-                }
-                if let Some(v) = s.raw_get("generation.topK").and_then(|v| v.as_u64()) {
-                    s.top_k = Some(v);
-                }
-                if let Some(v) = s.raw_get("generation.maxOutputTokens").and_then(|v| v.as_u64()) {
-                    if v > 0 {
-                        s.max_tokens = v as u32;
-                        s.max_tokens_explicit = true;
-                    }
-                }
                 if let Some(ms) = s.raw_get("requestTimeoutMs").and_then(|v| v.as_u64()) {
                     if ms >= 1_000 {
                         s.request_timeout_ms = ms;
@@ -722,11 +731,6 @@ impl Settings {
                 } else if let Some(secs) = s.raw_get("requestTimeout").and_then(|v| v.as_u64()) {
                     if secs >= 1 {
                         s.request_timeout_ms = secs.saturating_mul(1_000);
-                    }
-                }
-                if let Some(v) = s.raw_get("runtime.maxIterations").and_then(|v| v.as_u64()) {
-                    if v >= 1 {
-                        s.max_iterations = v.min(999) as u32;
                     }
                 }
                 if let Some(v) = s.raw_str("permissions.defaultMode") {
@@ -793,6 +797,8 @@ impl Settings {
                 if let Some(v) = fs.top_k {
                     s.top_k = Some(v);
                 }
+                // 설정 화면이 쓰는 중첩 키가 같은 뜻의 옛 최상위 키보다 앞선다 (BUG-801).
+                s.apply_nested_generation();
                 if let Some(v) = fs.reasoning_effort {
                     s.reasoning_effort = Some(v);
                 }
@@ -887,6 +893,62 @@ impl Settings {
         }
     }
 
+    /// `--profile <id-or-label>` (또는 `CONNECT_CODE_PROFILE`) 의 서버 설정과 전용 키를 적용한다.
+    /// `apply_cli` 보다 먼저 부른다 — 함께 준 `--base-url` · `--model` 이 앞선다.
+    ///
+    /// 없는 프로필을 `--profile` 로 지정하면 실패한다. 조용히 기본 서버로 실행하지 않는다(BUG-013).
+    pub fn select_profile(&mut self, a: &crate::args::CliArgs) -> anyhow::Result<()> {
+        let from_env = std::env::var(PROFILE_ENV).ok().filter(|v| !v.trim().is_empty());
+        let Some(wanted) = a.profile.clone().or_else(|| from_env.clone()) else {
+            return Ok(());
+        };
+        let wanted = wanted.trim().to_string();
+        let profiles = self.raw.get("profiles").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let named = |p: &serde_json::Value| ["id", "name", "label"].iter().any(|k| p[*k].as_str() == Some(wanted.as_str()));
+        let Some(profile) = profiles.iter().find(|p| named(p)) else {
+            let known: Vec<&str> = profiles
+                .iter()
+                .filter_map(|p| p["name"].as_str().or_else(|| p["id"].as_str()))
+                .collect();
+            let message = format!(
+                "프로필을 찾을 수 없습니다 / unknown profile: {wanted} (known: {})",
+                if known.is_empty() { "none".to_string() } else { known.join(", ") }
+            );
+            if a.profile.is_none() {
+                eprintln!("connect-engine: {PROFILE_ENV} — {message}");
+                return Ok(());
+            }
+            anyhow::bail!(message);
+        };
+        if let Some(e) = profile["engine"].as_str().and_then(|x| x.parse::<EngineId>().ok()) {
+            self.engine = e;
+        }
+        if let Some(u) = profile["baseUrl"].as_str().filter(|u| !u.trim().is_empty()) {
+            self.base_url = u.to_string();
+        }
+        if let Some(m) = profile["model"].as_str() {
+            self.model = m.to_string();
+        }
+        let id = ["id", "name", "label"]
+            .iter()
+            .find_map(|k| profile[*k].as_str())
+            .unwrap_or(wanted.as_str())
+            .to_string();
+        self.raw["activeProfile"] = serde_json::Value::String(id.clone());
+        self.raw["activeProfileId"] = serde_json::Value::String(id);
+        // 앞서 고른 키는 다른 프로필의 것일 수 있다 — 이 프로필 기준으로 다시 찾는다.
+        let previous = self.api_key.take();
+        self.resolve_secret_api_key(&a.config, &a.cwd);
+        if self.api_key.is_none() {
+            let in_file = self.raw.get("apiKey").and_then(|v| v.as_str()).map(str::to_string);
+            let from_environment = std::env::var(API_KEY_ENV).ok();
+            self.api_key = in_file
+                .or(from_environment)
+                .filter(|k| !k.trim().is_empty() && previous.as_deref() == Some(k.trim()));
+        }
+        Ok(())
+    }
+
     pub fn apply_cli(&mut self, a: &crate::args::CliArgs) {
         self.apply_flag("engine", &a.engine);
         self.apply_flag("base-url", &a.base_url);
@@ -924,9 +986,10 @@ impl Settings {
             }
         }
         if let Some(v) = &a.timeout {
-            if let Ok(secs) = v.trim().parse::<u64>() {
-                if secs >= 1 {
-                    self.request_timeout_ms = secs.saturating_mul(1_000);
+            // 소수도 받는다 — 정수만 읽으면 `--timeout 2.5` 가 조용히 무시된다.
+            if let Ok(secs) = v.trim().parse::<f64>() {
+                if secs > 0.0 {
+                    self.request_timeout_ms = (secs.max(1.0) * 1_000.0).min(u64::MAX as f64) as u64;
                 }
             }
         }
@@ -1062,6 +1125,9 @@ impl Settings {
 
 
 
+/// 프로필을 고르는 환경변수 (`help` 가 알리는 이름).
+pub const PROFILE_ENV: &str = "CONNECT_CODE_PROFILE";
+
 /// API 키 환경변수 이름 — 원본 `CredentialStore.EnvironmentVariable`.
 pub const API_KEY_ENV: &str = "CONNECT_API_KEY";
 
@@ -1089,21 +1155,41 @@ pub struct SecretStore {
 
 impl SecretStore {
     /// 임의 파일 경로에서 시크릿 저장소를 읽는다(없으면 빈 저장소).
+    ///
+    /// DL-08(코드감사 2026-12-01): `Settings::load`와 달리 BOM 을 떼지 않았고, 파일이
+    /// 있는데 읽기/파싱이 실패해도 조용히 빈 맵을 돌려줬다 — 이 상태로 프로필 키 하나만
+    /// 저장하면 `save_at_file` 이 그 빈 맵 위에 한 키만 올려 기존에 저장된 다른 모든
+    /// API 키를 덮어써 영구 삭제했다. 있는데 못 읽는 경우는 백업을 남기고 빈 맵으로
+    /// "새로 만드는" 것과 구분되게 알린다(세션 스토어의 `read_store`와 같은 규칙).
     pub fn load_at_file(path: &std::path::Path) -> Self {
-        let secrets: std::collections::BTreeMap<String, String> = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        SecretStore { secrets }
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return SecretStore { secrets: Default::default() };
+        };
+        let trimmed = raw.trim_start_matches('\u{feff}');
+        if let Ok(secrets) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(trimmed) {
+            return SecretStore { secrets };
+        }
+        // 파일은 있는데 파싱이 안 된다 — 빈 맵으로 조용히 "새로 만들지" 않고 백업을 남긴다.
+        if !raw.trim().is_empty() {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let bak = path.with_extension(format!("corrupt-{ts}.bak"));
+            let _ = std::fs::write(&bak, &raw);
+            eprintln!(
+                "[secrets] failed to parse secrets file {}; backed up to {} instead of overwriting it with an empty store",
+                path.display(),
+                bak.display()
+            );
+        }
+        SecretStore { secrets: Default::default() }
     }
 
     /// 임의 파일 경로에 시크릿 저장소를 저장한다.
     pub fn save_at_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let raw = serde_json::to_string_pretty(&self.secrets)?;
-        std::fs::write(path, raw)
+        crate::storage::atomic_write(path, raw.as_bytes())
     }
 
     /// 사용자 공유 폴더(`<Connect Code>/secrets.json`)의 시크릿 저장소를 읽는다.
@@ -1572,6 +1658,27 @@ mod tests {
     }
 
     #[test]
+    fn nested_generation_keys_win_over_legacy_top_level_keys() {
+        let dir = std::env::temp_dir().join(format!("connect-nested-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{ "temperature": 0.2, "topP": 0.1, "topK": 5, "maxTokens": 100, "maxIterations": 3,
+                 "generation": { "temperature": 0.9, "topP": 0.8, "topK": 40, "maxOutputTokens": 200 },
+                 "runtime": { "maxIterations": 7 } }"#,
+        )
+        .expect("write");
+        let s = Settings::load(&Some(path)).expect("load");
+        assert!((s.temperature - 0.9).abs() < 1e-9);
+        assert_eq!(s.top_p, Some(0.8));
+        assert_eq!(s.top_k, Some(40));
+        assert_eq!(s.max_tokens, 200);
+        assert_eq!(s.max_iterations, 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn secret_store_set_get() {
         let mut s = SecretStore::new();
         s.set(SECRET_API_KEY, "sk-test-123");
@@ -1598,6 +1705,35 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let s = SecretStore::load(&dir);
         assert_eq!(s.api_key(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dl08_secret_store_strips_bom_and_backs_up_instead_of_silently_wiping_on_parse_failure() {
+        // DL-08(코드감사 2026-12-01): BOM 이 있으면 파싱이 깨져 빈 맵으로 읍 — 그 상태에서
+        // 다른 키 하나만 `set`+`save`하면 기존 키가 전부 영구 삭제됐다.
+        let dir = std::env::temp_dir().join(format!("connect-secret-bom-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let secrets_path = dir.join(".connect-code").join("secrets.json");
+        std::fs::create_dir_all(secrets_path.parent().unwrap()).unwrap();
+        let bom_json = format!(
+            "\u{feff}{}",
+            serde_json::json!({ SECRET_API_KEY: encode_secret_value("sk-bom-value") })
+        );
+        std::fs::write(&secrets_path, bom_json).unwrap();
+        let s = SecretStore::load(&dir);
+        assert_eq!(s.api_key().as_deref(), Some("sk-bom-value"), "BOM 이 있어도 읽혀야 한다");
+
+        // 손상된(파싱 불가) 파일은 빈 맵으로 조용히 "새로 만들지" 않고 백업을 남긴다.
+        std::fs::write(&secrets_path, "{not valid json").unwrap();
+        let s2 = SecretStore::load(&dir);
+        assert_eq!(s2.api_key(), None);
+        let backups: Vec<_> = std::fs::read_dir(secrets_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert!(!backups.is_empty(), "손상된 파일은 지우지 말고 백업을 남겨야 한다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1696,6 +1832,40 @@ mod tests {
         // 이미 있음 — 덮어쓰지 않음(false).
         assert!(!Settings::ensure_installed(&path));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_flag_selects_that_server_and_refuses_an_unknown_name() {
+        let dir = std::env::temp_dir().join(format!("connect-profile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"activeProfile":"a","profiles":[
+                {"id":"a","name":"a","baseUrl":"http://127.0.0.1:1/v1","model":"ma"},
+                {"id":"b","name":"b","label":"Second","baseUrl":"http://127.0.0.1:2/v1","model":"mb"}]}"#,
+        )
+        .unwrap();
+        let load = |extra: &[&str]| {
+            let mut argv = vec!["run".to_string(), "hi".to_string()];
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            let args = crate::args::CliArgs::parse(&argv).unwrap();
+            let mut s = Settings::load(&Some(path.clone())).unwrap();
+            s.select_profile(&args).map(|()| {
+                s.apply_cli(&args);
+                s
+            })
+        };
+        assert_eq!(load(&[]).unwrap().model, "ma");
+        for name in ["b", "Second"] {
+            let s = load(&["--profile", name]).unwrap();
+            assert_eq!((s.model.as_str(), s.base_url.as_str()), ("mb", "http://127.0.0.1:2/v1"), "{name}");
+            assert_eq!(s.raw_str("activeProfile"), Some("b"));
+        }
+        assert_eq!(load(&["--profile", "b", "--model", "x"]).unwrap().model, "x");
+        let error = load(&["--profile", "nope"]).err().expect("unknown profile").to_string();
+        assert!(error.contains("nope") && error.contains("a, b"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2022,6 +2192,27 @@ mod tests {
         assert_eq!(s.raw["integrations"]["claudeCompat"]["loadSkills"], false);
         assert_eq!(s.raw["integrations"]["claudeCompat"]["skillsPath"], "./custom-skills");
         assert_eq!(s.raw_str("secondBrain.path"), Some("C:/vault/notes"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `undo.showWarnings` 는 agent.rs 가 인코딩 손상 의심 · Undo 대상 제외 등 되돌리기 경고
+    /// 카드를 보일지 결정하는 데 쓰는 유일한 설정 키다 — 오타가 나도 컴파일 타임에 안 걸린다
+    /// (`raw_bool` 은 문자열 경로를 받는다). 기본값(설정 없음 → 표시)과 꺼짐을 둘 다 못 박는다.
+    #[test]
+    fn undo_show_warnings_key_and_default_are_pinned() {
+        let dir = std::env::temp_dir().join(format!("connect-undo-warn-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let default_path = dir.join("default.json");
+        std::fs::write(&default_path, serde_json::json!({}).to_string()).unwrap();
+        let s_default = Settings::load(&Some(default_path)).unwrap();
+        assert!(s_default.raw_bool("undo.showWarnings", true), "설정이 없으면 기본은 켜짐이어야 한다");
+
+        let off_path = dir.join("off.json");
+        std::fs::write(&off_path, serde_json::json!({ "undo": { "showWarnings": false } }).to_string()).unwrap();
+        let s_off = Settings::load(&Some(off_path)).unwrap();
+        assert!(!s_off.raw_bool("undo.showWarnings", true), "undo.showWarnings:false 는 꺼짐으로 읽혀야 한다");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

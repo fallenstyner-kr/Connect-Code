@@ -138,7 +138,26 @@ pub fn parse_args(args: &[String], exe_name_hint: Option<&str>) -> Result<Instal
             "--no-launch" => opts.launch_after_install = false,
             "--launch" => force_launch = true,
             other => {
-                return Err(format!("unknown argument: {other}"));
+                if let Some(v) = other.strip_prefix("--stub=") {
+                    if v.is_empty() { return Err("--stub requires a path".into()); }
+                    stub = Some(PathBuf::from(v));
+                } else if let Some(v) = other.strip_prefix("--source=") {
+                    if v.is_empty() { return Err("--source requires a path".into()); }
+                    source = Some(PathBuf::from(v));
+                } else if let Some(v) = other.strip_prefix("--out=") {
+                    if v.is_empty() { return Err("--out requires a path".into()); }
+                    out = Some(PathBuf::from(v));
+                } else if let Some(v) = other.strip_prefix("--dir=") {
+                    if v.is_empty() { return Err("--dir requires a path".into()); }
+                    opts.install_dir = PathBuf::from(v);
+                    opts.explicit_dir = true;
+                } else if let Some(v) = other.strip_prefix("--data-dir=") {
+                    if v.is_empty() { return Err("--data-dir requires a path".into()); }
+                    opts.data_dir = PathBuf::from(v);
+                    opts.custom_data_dir = true;
+                } else {
+                    return Err(format!("unknown argument: {other}"));
+                }
             }
         }
         i += 1;
@@ -390,8 +409,7 @@ where
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut out = File::create(&dest)
-                .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
+            let mut out = File::create(&dest).map_err(|e| file_error("write", &dest, &e))?;
             std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
             installed_files.push(rel.to_string_lossy().replace('\\', "/"));
         }
@@ -458,11 +476,21 @@ fn remove_file_with_retry(path: &Path, attempts: usize, delay_ms: u64) -> Result
     if !path.exists() {
         return Ok(());
     }
-    Err(format!(
-        "failed to remove {}: {}",
-        path.display(),
-        last_err.map(|e| e.to_string()).unwrap_or_else(|| "still exists".into())
-    ))
+    let error = last_err.unwrap_or_else(|| std::io::Error::other("still exists"));
+    Err(file_error("remove", path, &error))
+}
+
+/// 파일을 바꾸지 못한 이유. 잠금(32)과 거부(5)는 무엇을 해야 하는지 먼저 알린다.
+fn file_error(action: &str, path: &Path, error: &std::io::Error) -> String {
+    let original = format!("failed to {action} {}: {error}", path.display());
+    if cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32)) {
+        format!(
+            "파일이 사용 중이거나 바꿀 권한이 없습니다. Connect Code 를 모두 종료한 뒤 다시 실행하세요. \
+             (Close Connect Code and run this again.)\n{original}"
+        )
+    } else {
+        original
+    }
 }
 
 pub fn uninstall_dir<F>(opts: &InstallOptions, mut progress: F) -> Result<(), String>
@@ -1684,6 +1712,17 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_is_reported_with_what_to_do() {
+        for code in [5, 32] {
+            let text = file_error("write", Path::new("app.exe"), &std::io::Error::from_raw_os_error(code));
+            assert!(text.contains("Close Connect Code") && text.contains("failed to write app.exe") && text.contains(&format!("os error {code}")), "{text}");
+        }
+        let other = file_error("write", Path::new("app.exe"), &std::io::Error::from_raw_os_error(112));
+        assert!(!other.contains("Close Connect Code") && other.starts_with("failed to write app.exe"), "{other}");
+    }
+
     fn tmp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "connect-installer-{tag}-{}",
@@ -1916,6 +1955,19 @@ mod tests {
         assert_eq!(h.action, Action::Help);
         let d = parse_args(&["--uninstall".into(), "--silent".into(), "--dir".into(), r"C:\X".into()], None).unwrap();
         assert!(d.explicit_dir);
+        let eq = parse_args(
+            &[
+                r"--dir=C:\Custom Path\Connect".into(),
+                r"--data-dir=D:\Data".into(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(eq.explicit_dir);
+        assert!(eq.custom_data_dir);
+        assert_eq!(eq.install_dir, PathBuf::from(r"C:\Custom Path\Connect"));
+        assert_eq!(eq.data_dir, PathBuf::from(r"D:\Data"));
+        assert!(parse_args(&["--dir=".into()], None).is_err());
     }
 
     #[test]

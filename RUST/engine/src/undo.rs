@@ -552,10 +552,12 @@ fn walk_workspace_for_bash(root: &Path, dir: &Path, limit: usize, out: &mut Vec<
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() {
+        let path = entry.path();
+        // SH-04(코드감사 2026-12-01): `ft.is_symlink()`는 Windows NTFS Junction을 못
+        // 잡는다 — `crate::tools::is_symlink_or_junction`로 둘 다 건너뛴다.
+        if ft.is_symlink() || crate::tools::is_symlink_or_junction(&path) {
             continue;
         }
-        let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if ft.is_dir() {
             if !BASH_SKIP_DIRS.contains(&name.as_str())
@@ -1490,14 +1492,17 @@ impl UndoManager {
 
     /// 되감은 마지막을 되살린다 — after 로 복원 (`/redo`).
     pub fn redo_last(&mut self, session_id: Option<&str>) -> Result<Vec<String>, Value> {
-        let Some(target) = self.select_target("redo", session_id) else {
+        // 되돌린 순서의 반대로 되살린다. 시각은 같은 초에 겹칠 수 있어 쌓인 순서를 그대로 쓴다.
+        let Some(idx) = self.redo_stack.iter().rposition(|c| {
+            session_id.map_or(true, |s| c.session_id == s)
+                && crate::p19_undo::UndoStatus::from_str(&c.status) == crate::p19_undo::UndoStatus::Undone
+        }) else {
             return Ok(vec![]);
         };
-        let target_id = target.id.clone();
-        if let Some(reason) = self.restore_block_reason(target, "redo") {
+        let target_id = self.redo_stack[idx].id.clone();
+        if let Some(reason) = self.restore_block_reason(&self.redo_stack[idx], "redo") {
             return Err(json!({ "blocked": true, "reason": reason, "checkpointId": target_id }));
         }
-        let idx = self.redo_stack.iter().position(|c| c.id == target_id).unwrap();
         let mut cp = self.redo_stack.remove(idx);
         let restored = self.apply_snapshots(&cp.files, SnapshotSide::After);
         cp.status = crate::p19_undo::UndoStatus::Redone.as_str().to_string();
@@ -1505,7 +1510,7 @@ impl UndoManager {
         Ok(restored)
     }
 
-    /// 원본 `selectTarget` — p19 규칙 (undo: committed/redone/중단, redo: undone, createdAt 최신).
+    /// 원본 `selectTarget` — p19 규칙 (undo: committed/redone/중단 중 최신). redo 는 `redo_last` 가 쌓인 순서로 고른다.
     fn select_target(&self, action: &str, session_id: Option<&str>) -> Option<&Checkpoint> {
         let to_cp = |c: &Checkpoint| crate::p19_undo::UndoCheckpoint {
             id: c.id.clone(),

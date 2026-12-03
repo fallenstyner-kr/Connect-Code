@@ -289,6 +289,24 @@ impl PromptQueue {
         std::mem::take(&mut self.items)
     }
 
+    /// DL-02(코드감사 2026-12-01): `pred`에 맞는 항목만 큐에서 빼내 반환하고, 나머지는
+    /// 원래 순서 그대로 큐에 남긴다 — `drain()` 뒤 선별해 쓰면 선별에서 빠진 항목이
+    /// 큐에 되돌려지지 않아 조용히 사라진다.
+    pub fn take_matching<F: Fn(&QueuedPrompt) -> bool>(&mut self, pred: F) -> Vec<QueuedPrompt> {
+        let all = std::mem::take(&mut self.items);
+        let mut matched = Vec::new();
+        let mut remaining = Vec::new();
+        for item in all {
+            if pred(&item) {
+                matched.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.items = remaining;
+        matched
+    }
+
     /// 정지 — 원본 `clear`.
     pub fn clear(&mut self) {
         self.items.clear();
@@ -349,6 +367,11 @@ impl PromptQueue {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
+
+    /// 다음 꺼낼 항목의 텍스트 미리보기(제거하지 않는다).
+    pub fn peek_text(&self) -> Option<&str> {
+        self.items.first().map(|item| item.text.as_str())
+    }
 }
 
 // ================================================================ QueuedPromptContext
@@ -367,18 +390,16 @@ pub fn drain_queued_prompt_batch(queue: &mut PromptQueue) -> Option<QueuedPrompt
         return None;
     }
     let first_model = first.model.clone();
-    let all = queue.drain();
 
-    // 같은 mode/model 의 queue 항목만 묶음.
-    let mut items = Vec::new();
-    for item in all {
-        if item.mode == QueuedPromptMode::Queue
+    // DL-02(코드감사 2026-12-01): 예전엔 `drain()`으로 큐 전체를 비운 뒤 조건에 맞는 것만
+    // 추려 썼다 — `Inject`/다른 model 지정/`/compact` 같은 슬래시 명령은 조건에 안 맞아
+    // 큐에 되돌려지지 않고 함수 종료와 함께 완전히 사라졌다. `take_matching`은 조건에
+    // 맞는 항목만 빼내고 나머지는 원래 순서 그대로 큐에 남긴다.
+    let items = queue.take_matching(|item| {
+        item.mode == QueuedPromptMode::Queue
             && item.model == first_model
             && !looks_like_slash_command(&item.text)
-        {
-            items.push(item);
-        }
-    }
+    });
 
     if items.is_empty() {
         return None;
@@ -823,6 +844,9 @@ mod tests {
         // Slash command not batched with normal.
         assert_eq!(batch.items.len(), 1);
         assert_eq!(batch.items[0].text, "normal");
+        // DL-02(코드감사 2026-12-01): 묶이지 않은 항목은 사라지지 않고 큐에 남아야 한다.
+        assert_eq!(q.pending().len(), 1, "{:?}", q.pending());
+        assert_eq!(q.pending()[0].text, "/command");
     }
 
     #[test]
@@ -834,6 +858,27 @@ mod tests {
         // Different models not batched.
         assert_eq!(batch.items.len(), 1);
         assert_eq!(batch.model, Some("m1".into()));
+        // DL-02(코드감사 2026-12-01): 다른 model 지정 항목도 사라지지 않고 큐에 남아야 한다.
+        assert_eq!(q.pending().len(), 1, "{:?}", q.pending());
+        assert_eq!(q.pending()[0].text, "second");
+    }
+
+    #[test]
+    fn dl02_queued_prompt_batch_leaves_inject_and_abort_redirect_in_queue() {
+        // DL-02(코드감사 2026-12-01): 예전 `drain()` 기반 구현은 큐 전체를 비운 뒤 조건에
+        // 맞는 것만 골라 썼기 때문에, 선두 뒤에 낀 Inject/AbortRedirect 조향 메시지가
+        // 완전히 사라졌다(함수 종료와 함께 무언 Drop).
+        let mut q = PromptQueue::new();
+        q.enqueue("first", QueuedPromptMode::Queue, None, false);
+        q.enqueue("steer now", QueuedPromptMode::Inject, None, false);
+        q.enqueue("second", QueuedPromptMode::Queue, None, false);
+        let batch = drain_queued_prompt_batch(&mut q).unwrap();
+        assert_eq!(batch.items.len(), 2);
+        assert_eq!(batch.items[0].text, "first");
+        assert_eq!(batch.items[1].text, "second");
+        assert_eq!(q.pending().len(), 1, "{:?}", q.pending());
+        assert_eq!(q.pending()[0].text, "steer now");
+        assert_eq!(q.pending()[0].mode, QueuedPromptMode::Inject);
     }
 
     #[test]

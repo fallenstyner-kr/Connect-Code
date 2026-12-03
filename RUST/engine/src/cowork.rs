@@ -1290,7 +1290,7 @@ mod tests {
             RecordingFetcher::new(&calls, 200, r#"{"data":[{"b64_json":"AAA="},{"b64_json":"BBB="}]}"#);
         let r = image_generate_with("a cat", "dall-e-3", Some("1792x1024"), 3, Some(&fetcher), Some("http://127.0.0.1:9999/v1"));
         assert!(r.ok, "{}", r.message);
-        let calls = calls.lock().unwrap();
+        let calls = calls.lock().unwrap_or_else(|e| e.into_inner());
         let (url, body) = &calls[0];
         assert_eq!(url, "http://127.0.0.1:9999/v1/images/generations");
         let sent: Value = serde_json::from_str(body).unwrap();
@@ -1327,7 +1327,7 @@ mod tests {
         let r = image_generate_with("x", "gpt-4o", None, 1, Some(&fetcher), Some("http://127.0.0.1:9999/v1"));
         assert!(!r.ok);
         assert!(r.message.starts_with("IMAGE_CAPABILITY_NOT_SUPPORTED"), "{}", r.message);
-        assert!(calls.lock().unwrap().is_empty(), "요청이 나가면 안 된다");
+        assert!(calls.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "요청이 나가면 안 된다");
     }
 
     /// 비-200 은 IMAGE_PROVIDER_ERROR (원본 fetchJson 규칙).
@@ -1357,11 +1357,11 @@ mod tests {
 
     impl crate::integrations::IntegrationFetcherTrait for RecordingFetcher {
         fn get(&self, url: &str, _bearer: Option<&str>) -> Result<(u16, String), String> {
-            self.calls.lock().unwrap().push((url.into(), String::new()));
+            self.calls.lock().unwrap_or_else(|e| e.into_inner()).push((url.into(), String::new()));
             Ok((self.status, self.response.clone()))
         }
         fn post(&self, url: &str, body: &str, _bearer: &str) -> Result<(u16, String), String> {
-            self.calls.lock().unwrap().push((url.into(), body.into()));
+            self.calls.lock().unwrap_or_else(|e| e.into_inner()).push((url.into(), body.into()));
             Ok((self.status, self.response.clone()))
         }
     }

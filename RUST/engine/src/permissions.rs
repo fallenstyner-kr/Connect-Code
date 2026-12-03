@@ -221,6 +221,9 @@ fn is_destructive_git_segment(words: &[&str]) -> bool {
     let args = &tokens[idx + 1..];
     match sub_l.as_str() {
         "rm" => true,
+        // 색인의 내용으로 작업 파일을 덮어쓴다.
+        "read-tree" => args.iter().any(|a| *a == "-u" || a.eq_ignore_ascii_case("--reset")),
+        "checkout-index" => args.iter().any(|a| *a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))),
         "clean" => {
             let dry = args.iter().any(|a| *a == "-n" || *a == "--dry-run");
             let force = args.iter().any(|a| *a == "-f" || *a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f')));
@@ -238,6 +241,15 @@ fn is_destructive_git_segment(words: &[&str]) -> bool {
             let al = a.to_ascii_lowercase();
             al == "-d" || al == "--delete" || al == "-f" || al == "--force"
                 || (a.starts_with('-') && !a.starts_with("--") && (a.contains('D') || a.contains('d') || a.contains('f')))
+        }),
+        // 원격 기록을 덮어쓰거나(강제 push) 원격 브랜치를 지운다 — 되돌리기 어렵다(BUG-104).
+        "push" => args.iter().any(|a| {
+            let al = a.to_ascii_lowercase();
+            al == "-f" || al == "--force" || al == "--delete"
+                || al.starts_with("--force-with-lease")
+                || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+                || a.starts_with('+')
+                || a.starts_with(':')
         }),
         "restore" => {
             let staged = args.iter().any(|a| *a == "--staged" || *a == "-S");
@@ -297,6 +309,40 @@ const CODE_DELETE_CALLS: &[&str] = &[
 /// 명령 자리에 오면 삭제인 낱말.
 const DELETE_WORDS: &[&str] = &["rm", "del", "erase", "rmdir", "rd", "ri", "unlink", "shred"];
 
+/// 따옴표로 불러도(`& 'Remove-Item' x`) 삭제인 cmdlet. 따옴표 밖의 표기는 `DELETE_CALLS` 가 본다.
+const DELETE_CMDLETS: &[&str] = &["remove-item", "clear-content", "clear-recyclebin"];
+
+/// `robocopy` 에서 대상이나 원본의 파일을 지우는 스위치.
+const ROBOCOPY_DELETES: &[&str] = &["/mir", "/purge", "/mov", "/move"];
+
+/// 이 낱말이 삭제 cmdlet 인가 — 모듈을 붙인 이름(`Module\Remove-Item`)도 같다.
+fn names_delete_cmdlet(token: &crate::shell_parse::Token) -> bool {
+    let name = token.text.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+    DELETE_CMDLETS.contains(&name.as_str())
+}
+
+/// `robocopy … /MIR` 처럼 복사 명령이 지우기까지 하는가. `Start-Process robocopy -ArgumentList` 도 본다.
+fn mirrors_with_deletion(tokens: &[crate::shell_parse::Token], at: usize) -> bool {
+    let Some(first) = tokens.get(at).and_then(crate::shell_parse::program_name) else {
+        return false;
+    };
+    let rest = &tokens[at + 1..];
+    let robocopy = match first.as_str() {
+        "robocopy" => 0,
+        "start-process" | "start" | "saps" => {
+            match rest.iter().position(|t| crate::shell_parse::program_name(t).as_deref() == Some("robocopy")) {
+                Some(found) => found,
+                None => return false,
+            }
+        }
+        _ => return false,
+    };
+    rest[robocopy..]
+        .iter()
+        .flat_map(|t| t.text.split_whitespace())
+        .any(|arg| ROBOCOPY_DELETES.contains(&arg.to_ascii_lowercase().as_str()))
+}
+
 /// 삭제 명령인가 — `rm` · `del` · `erase` · `rmdir` · `rd` · `Remove-Item`(`ri`) · `unlink` ·
 /// 위험한 `git` 작업트리 덮어쓰기/삭제 · 스크립트의 삭제 호출 (`R-05` · `R-10` · `N-02`).
 /// 다른 셸·인터프리터에 문자열로 넘긴 스크립트까지 따라 들어간다.
@@ -340,13 +386,17 @@ fn deletes_here(command: &str) -> bool {
         // 괄호·중괄호 안의 명령 자리와 `& "del"`.
         let at = crate::shell_parse::command_index(&seg.tokens);
         let assigns = seg.tokens.get(at + 1).map(|t| t.text == "=").unwrap_or(false);
-        !assigns
-            && seg
-                .tokens
-                .get(at)
-                .and_then(crate::shell_parse::program_name)
-                .map(|name| DELETE_WORDS.contains(&name.as_str()))
-                .unwrap_or(false)
+        if assigns {
+            return false;
+        }
+        let Some(command) = seg.tokens.get(at) else {
+            return false;
+        };
+        // `$name = 'Remove-Item'` 은 값이다 — 부르는 것(`& $name`)은 따로 검사한다.
+        let value = command.quoted && at > 0 && seg.tokens[at - 1].text == "=";
+        (!value && names_delete_cmdlet(command))
+            ||crate::shell_parse::program_name(command).is_some_and(|name| DELETE_WORDS.contains(&name.as_str()))
+            || mirrors_with_deletion(&seg.tokens, at)
     })
 }
 
@@ -516,15 +566,35 @@ fn touches_outside_here(command: &str, cwd: &Path) -> bool {
 /// AUTO · RUN 모드에서도 **사람에게 묻는** 동작인가 — 삭제 · 작업공간 밖 쓰기 · 동적 난독화.
 /// (2026-11-16 사용자 결정: AUTO 는 유지하되 이 동작만 묻는다.) 사유를 돌려준다.
 pub fn confirmation_reason(spec_permission: &str, input: &Value, cwd: &Path) -> Option<&'static str> {
+    confirmation_reason_within(spec_permission, input, cwd, &[])
+}
+
+/// 확인 사유는 화면 언어를 따른다 (BUG-805).
+fn pick(ko: &'static str, en: &'static str) -> &'static str {
+    match crate::i18n::ui_language() {
+        crate::config::Language::Ko => ko,
+        _ => en,
+    }
+}
+
+/// [`confirmation_reason`] 과 같되, 셸 명령이 `allowed` 폴더(첨부 · 스킬)를 읽는 것은 묻지 않는다.
+pub fn confirmation_reason_within(
+    spec_permission: &str,
+    input: &Value,
+    cwd: &Path,
+    allowed: &[PathBuf],
+) -> Option<&'static str> {
     match spec_permission {
         "execute" => {
             let cmd = input["command"].as_str().unwrap_or("");
             if is_delete_command(cmd) {
-                Some("삭제 명령")
+                Some(pick("삭제 명령", "delete command"))
             } else if bash_touches_outside(cmd, cwd) {
-                Some("작업공간 밖 경로에 쓰는 명령")
+                Some(pick("작업공간 밖 경로에 쓰는 명령", "command that writes outside the workspace"))
             } else if has_dynamic_shell_obfuscation(cmd) {
-                Some("동적 셸 실행/난독화 의심 명령")
+                Some(pick("동적 셸 실행/난독화 의심 명령", "dynamic or obfuscated shell execution"))
+            } else if shell_reads_outside(cmd, cwd, allowed) {
+                Some(pick("작업공간 밖 경로를 읽는 명령", "command that reads a path outside the workspace"))
             } else {
                 None
             }
@@ -532,10 +602,85 @@ pub fn confirmation_reason(spec_permission: &str, input: &Value, cwd: &Path) -> 
         "write" | "write-light" => write_targets_of(input)
             .iter()
             .any(|t| !crate::workspace_guard::is_within_workspace(cwd, Path::new(t)))
-            .then_some("작업공간 밖 경로에 쓰기"),
-        "read" => reads_outside(input, cwd, &[]).then_some("작업공간 밖 파일 읽기"),
+            .then_some(pick("작업공간 밖 경로에 쓰기", "write outside the workspace")),
+        "read" => reads_outside(input, cwd, &[])
+            .then_some(pick("작업공간 밖 파일 읽기", "file read outside the workspace")),
         _ => None,
     }
+}
+
+/// 셸 명령의 인자에 작업 폴더(와 `allowed`) 밖 경로가 드러나는가.
+///
+/// 최선의 추정이다 — 변수나 스크립트 파일에 숨긴 경로는 보지 못한다. 실행 프로그램 자리의
+/// 경로(`& "C:\\…\\tool.exe"`)는 읽는 대상이 아니므로 보지 않는다.
+pub fn shell_reads_outside(command: &str, cwd: &Path, allowed: &[PathBuf]) -> bool {
+    reads_outside_within(command, cwd, allowed, 0)
+}
+
+fn reads_outside_within(command: &str, cwd: &Path, allowed: &[PathBuf], depth: usize) -> bool {
+    let here = crate::shell_parse::segments(command).iter().any(|segment| {
+        let program = crate::shell_parse::command_index(&segment.tokens);
+        segment
+            .tokens
+            .iter()
+            .enumerate()
+            .any(|(i, token)| i != program && word_reaches_outside(&token.text, cwd, allowed))
+    });
+    here || (depth < MAX_NESTING
+        && crate::shell_parse::nested(command)
+            .shell
+            .iter()
+            .any(|script| reads_outside_within(script, cwd, allowed, depth + 1)))
+}
+
+/// 낱말 하나(`C:\\x` · `--file=../x` · `-Path:~/x` · `>..\\x`)에 작업 폴더 밖 경로가 있는가.
+fn word_reaches_outside(word: &str, cwd: &Path, allowed: &[PathBuf]) -> bool {
+    let mut word = word.trim_start_matches(['<', '>']);
+    if word.starts_with('-') {
+        match word.split_once([':', '=']) {
+            Some((_, value)) => word = value,
+            None => return false,
+        }
+    }
+    word.split([',', '=', '>', '<']).any(|piece| {
+        let path = piece.trim().replace('\\', "/");
+        let lower = path.to_ascii_lowercase();
+        // 값을 알 수 없는 위치 — 사용자 폴더와 환경 변수 아래.
+        if lower == "~"
+            || lower.starts_with("~/")
+            || lower.starts_with("$home/")
+            || (lower.starts_with("$env:") && lower.contains('/'))
+            || (lower.starts_with('%') && lower.contains("%/"))
+        {
+            return true;
+        }
+        let bytes = path.as_bytes();
+        // 바이트 비교만 한다 — `&path[1..3]` 처럼 문자열을 바이트 범위로 자르면, 그 앞에 여러
+        // 바이트짜리 문자(한글 등)가 있을 때 글자 경계를 벗어나 패닉한다(실사용 결함 — 한글이
+        // 섞인 명령에서 'end byte index N is not a char boundary').
+        let drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/';
+        let share = path.len() > 2 && path.starts_with("//") && bytes[2].is_ascii_alphanumeric();
+        // `/c` 같은 cmd 스위치와 버리는 곳은 읽는 경로가 아니다.
+        // `/api/users` 같은 검색어는 경로가 아니다 — 첫 마디가 실제로 있을 때만 경로로 본다.
+        let rooted = path.starts_with('/')
+            && path.len() > 3
+            && path[1..]
+                .split_once('/')
+                .is_some_and(|(first, _)| cwd.join(format!("/{first}")).exists());
+        let parent = path == ".." || path.starts_with("../") || path.contains("/../");
+        if !(drive || share || rooted || parent) || path == "/dev/null" {
+            return false;
+        }
+        let full = Path::new(piece.trim());
+        !crate::workspace_guard::is_within_workspace(cwd, full)
+            && !allowed.iter().any(|root| {
+                let full = crate::tools::resolve(cwd, piece.trim());
+                crate::workspace_guard::is_within_workspace(root, &full)
+            })
+    })
 }
 
 /// 파일 읽기 도구가 작업 폴더와 허용 폴더(`allowed`) 밖을 읽으려 하는가 (BUG-608).
@@ -878,7 +1023,8 @@ impl PermissionPolicy {
         // ⑥ AUTO · RUN — non-critical · non-sensitive 는 allow.
         //    단, 삭제와 작업공간 밖 쓰기는 AUTO 에서도 묻는다 (QA BUG-007).
         //    (`--yes` 지정 시 critical/sensitive 가 아닌 guarded 동작은 자동 승인 — `R-09`).
-        let guarded = confirmation_reason(spec_permission, input, cwd).is_some();
+        let guarded =
+            confirmation_reason_within(spec_permission, input, cwd, &self.read_roots).is_some();
         if (self.run_mode.skips_non_critical_cards() || self.yes)
             && !critical
             && !sensitive
@@ -957,6 +1103,58 @@ impl PermissionPrompter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_cmdlets_mirroring_copies_and_index_checkouts_count_as_deletion() {
+        for c in [
+            "& 'Remove-Item' victim.txt",
+            ". 'Remove-Item' victim.txt",
+            r#"& "Remove-Item" -Recurse -Force .\keep"#,
+            r#"& 'Microsoft.PowerShell.Management\Remove-Item' x"#,
+            "& 'Clear-Content' notes.txt",
+            "x.exe; & 'Clear-RecycleBin' -Force",
+            "robocopy emptydir . /MIR",
+            "robocopy emptydir . /purge /E",
+            r#"& "C:\Windows\System32\robocopy.exe" a b /MOVE"#,
+            "robocopy.exe a b /MOV",
+            r#"cmd /c "robocopy emptydir . /MIR""#,
+            "Start-Process robocopy -ArgumentList 'emptydir . /MIR' -Wait",
+            "git read-tree --reset -u HEAD",
+            "git checkout-index -f -a",
+        ] {
+            assert!(is_delete_command(c), "{c}");
+        }
+        for c in [
+            "robocopy src backup /E",
+            "robocopy src backup /XD node_modules",
+            r#"Write-Output "robocopy a b /MIR""#,
+            "Select-String -Path *.txt -Pattern 'Remove-Item'",
+            "$name = 'Remove-Item'",
+            "git read-tree HEAD",
+            "git checkout-index --stdin",
+        ] {
+            assert!(!is_delete_command(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn force_or_delete_push_is_a_delete_command() {
+        // 13차 QA BUG-104: 원격 기록을 덮어쓰거나 지우는 push 가 전혀 확인되지 않았다.
+        for c in [
+            "git push --force origin main",
+            "git push -f origin main",
+            "git push --force-with-lease origin main",
+            "git push origin +main",
+            "git push origin :old-branch",
+            "git push --delete origin old-branch",
+            "git push -fu origin main",
+        ] {
+            assert!(is_delete_command(c), "{c}");
+        }
+        for c in ["git push", "git push origin main", "git push -u origin main", "git push --tags"] {
+            assert!(!is_delete_command(c), "{c}");
+        }
+    }
 
     #[test]
     fn delete_commands_are_recognized() {
@@ -1213,6 +1411,71 @@ mod tests {
         // `paths` 배열도 본다.
         let many = serde_json::json!({ "paths": ["a.txt", outside] });
         assert_eq!(policy.evaluate("image_read", "read", &many, &ws), PolicyDecision::Ask);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 실사용 결함 재현: 드라이브 경로 판정(`word_reaches_outside`)이 `&path[1..3]` 로 문자열을
+    /// 바이트 범위로 잘랐는데, `X:` 바로 뒤에 여러 바이트짜리 문자(한글)가 오면 그 경계 한가운데를
+    /// 잘라 패닉했다("end byte index 3 is not a char boundary; it is inside '가'"). 바이트 비교로
+    /// 고친 뒤에는 패닉 없이 정상적으로 판정해야 한다(이 값 자체는 드라이브 경로가 아니므로 거짓).
+    #[test]
+    fn a_korean_character_right_after_a_drive_letter_does_not_panic_on_a_utf8_boundary() {
+        let ws = std::env::temp_dir().join(format!("connect-perm-utf8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        for command in [
+            "echo D:가나다라.txt",
+            "git commit -m \"한글 설명 D:가나다\"",
+            "Get-Content D:가",
+        ] {
+            let _ = shell_reads_outside(command, &ws, &[]); // 패닉하지 않으면 통과.
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn shell_commands_that_show_an_outside_path_ask() {
+        let root = std::env::temp_dir().join(format!("connect-perm-shell-{}", uuid::Uuid::new_v4()));
+        let (ws, allowed) = (root.join("ws"), root.join("skill"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&allowed).unwrap();
+        let inside = ws.join("a.txt").display().to_string();
+        let outside = root.join("secret.txt").display().to_string();
+        let skill = allowed.join("ref.md").display().to_string();
+        for command in [
+            format!("Get-Content \"{outside}\""),
+            format!("type {outside}"),
+            "Get-Content ..\\secret.txt".into(),
+            "cat ../secret.txt".into(),
+            "Get-Content ~/.ssh/id_rsa".into(),
+            "Get-Content $env:USERPROFILE\\.ssh\\id_rsa".into(),
+            "type %USERPROFILE%\\secret.txt".into(),
+            format!("Get-ChildItem -Path:{outside}"),
+            format!("python tool.py --input={outside}"),
+            format!("cmd /c \"type {outside}\""),
+            "Get-Content \\\\server\\share\\x.txt".into(),
+            if cfg!(windows) { "type /Windows/win.ini".into() } else { "cat /etc/hosts".into() },
+        ] {
+            assert!(shell_reads_outside(&command, &ws, &[]), "must ask: {command}");
+            let input = serde_json::json!({ "command": command });
+            assert!(confirmation_reason("execute", &input, &ws).is_some(), "{command}");
+        }
+        for command in [
+            "Get-Content a.txt".to_string(),
+            format!("Get-Content \"{inside}\""),
+            "& \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" --version".into(),
+            "cmd /c dir".into(),
+            "echo $env:PATH".into(),
+            "git log --format=%H -1".into(),
+            "curl https://example.com/a/b".into(),
+            "ls 2>/dev/null".into(),
+            "git commit -m \"see the docs for details\"".into(),
+            "Select-String -Pattern '/no-such-root-9f3a/users' a.txt".into(),
+        ] {
+            assert!(!shell_reads_outside(&command, &ws, &[]), "must not ask: {command}");
+        }
+        let read_skill = format!("Get-Content \"{skill}\"");
+        assert!(shell_reads_outside(&read_skill, &ws, &[]));
+        assert!(!shell_reads_outside(&read_skill, &ws, &[allowed.clone()]));
         let _ = std::fs::remove_dir_all(&root);
     }
 

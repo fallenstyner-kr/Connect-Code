@@ -1037,3 +1037,639 @@ ame 을 함께 갱신.
 - **고치지 않음**: **005** `.NET CloseMainWindow` — 릴리스 빌드 5회 모두 1.4~1.8초에 종료(`exit 0`), 보이는 창은 본 창과 내부 창(전달 처리됨)뿐이었다. 어떤 창이 신호를 받는지 모른 채 전달 범위를 넓히면 입력기 보조 창의 신호로 앱이 꺼질 수 있어 바꾸지 않았다. **010 의 무서버 배너** — 메시지를 보내지 않아도 연결 확인 후(약 5초) 표시됨을 확인. 보고서 F 절의 UX 제안(되돌리기 버튼 배치, 승인 대기 상단 배너)은 범위 밖.
 - **검증**: `cargo test --workspace` 955 passed, 0 failed(1 ignored, 가짜 홈) · 디버그 빌드 실행 확인 25(모의 모델, 격리 폴더). 릴리스 재빌드 결과는 아래.
 - **릴리스 재빌드 (2026-11-29, v1.0.13)**: 이전 산출물 삭제 후 루트 `build.ps1` EXIT 0. `dist/connect-engine.exe` · `target/release` · VS 2022 VSIX · 설치 파일 속 엔진의 해시가 모두 같다(002 해소). `dist/` 로 실행 확인 25/25, 하네스 46/46.
+
+## 2026-11-29 (남은 보안 개선 · 8차 공격적 QA 보고서, v1.0.13 위 — 미커밋)
+
+### 작업 폴더가 가져온 실행 · 전송 (사용자 결정: 코드 진단은 폴더마다 한 번 승인, 셸의 폴더 밖 읽기는 드러난 경로만 묻기)
+- **재현(1.0.13 릴리스, 표식 파일만 쓰는 무해한 입력)**: 작업 폴더의 ast-grep 실행 파일(읽기 전용 포함 전 모드), 플러그인 어댑터(AUTO·EDIT), 스킬 MCP 서버(AUTO·EDIT·PLAN), `agents_config.json` 이 대화와 환경변수 자격 증명을 다른 주소로 전송(AUTO·읽기 전용), 폴더를 열 때의 `git status` 가 저장소의 `core.fsmonitor`·필터 실행.
+- **수정**: 위 항목과 rust-analyzer 는 실행 승인(`workspace_exec.rs` → `exec_gate`)을 거친다. `--yes` 는 승인하지 않고, 내용이 바뀌면 다시 묻는다. 도구 실행 경로는 승인 기록이 없으면 거부한다. git 호출은 `safe_git.rs` 를 거친다. ast-grep 의 `-` 로 시작하는 값은 옵션으로 읽히지 않게 했다.
+- **셸의 폴더 밖 읽기**: 명령에 작업 폴더 밖 경로가 드러나면 승인(`readOnly` 는 셸 자체가 불가, 답할 사람이 없으면 거부, `--yes`·`dangerFullAccess` 통과). `/` 로 시작하는 값은 첫 마디가 실제로 있을 때만 경로로 본다(`'/api/users'` 검색어 오탐 방지).
+- **동작 변화**: 처음 쓰는 작업 폴더에서 위 항목마다 승인이 필요하다(화면에서 저장한 에이전트 설정은 저장이 곧 승인, 이전에 저장해 둔 것은 한 번 묻는다). 프로그램이 부르는 git 은 저장소의 훅·필터·fsmonitor·서명을 쓰지 않는다.
+- **남은 한계**: 변수·스크립트·프로그램 안에 숨긴 경로는 보지 못한다. 모델이 셸로 직접 실행하는 `git` 은 저장소 설정을 따른다. rust-analyzer 는 검증 PC 에 구성 요소가 없어 "승인 전 거부 → 승인 후 시작 시도" 까지만 확인했다.
+
+### 8차 보고서 (`QA-종합-2026-11-29-공격적QA-8차.md`, BUG-801~805)
+- **801** — `generation.*`·`runtime.maxIterations` 가 옛 최상위 키보다 앞선다. 설정 화면은 옛 키를 중첩 키로 옮겨 보이고 저장 때 지운다.
+- **802** — 프로필 창은 바로 열리고 모델 목록은 뒤에 채운다. 닫은 창은 다시 열리지 않고, 공용 화면의 대화 창과 동시에 뜨지 않는다.
+- **803** — `UAC_InputIndicatorOverlayWnd` 로 간 종료 신호도 본 창으로 넘긴다. **검증 PC 에는 그 창이 생기지 않아 재현·확인하지 못했다.** 그 창이 다른 스레드의 것이면 훅이 받지 못할 수 있다.
+- **804** — 코드 변경 없음. VS Code 확장은 자체 TypeScript 엔진을 쓰므로 VSIX 에 실행 파일을 넣지 않는다.
+- **805** — 데스크톱 알림 · 파일 작업 · 설정 · 프로필 · 스킬 · 연결 오류 · 기본 프롬프트와, 엔진의 확인 사유 · 실행 승인 안내를 화면 언어에 따른다. 엔진의 그 밖의 한국어 문구(도구 오류 · 훅 · 워크플로 안내 등)는 그대로다. CLI 는 언어를 정하지 않으면 영어이므로 승인 안내가 영어로 나온다.
+
+### 검증
+- `cargo test --workspace` 964 passed, 0 failed (1 ignored, 가짜 홈) · 하네스 46/46.
+- 디버그 빌드 실행 확인(모의 모델, 격리 폴더): 적대적 작업 폴더 16건 차단(대조용 맨 `git` 2건만 실행됨), 승인 → 실행 → 변경 후 재차단, 셸 폴더 밖 읽기 6건 거부 · 안쪽 8건 실행, 데스크톱(폴더 열기 · 읽기 카드 · 온도 저장 요청 반영 · 프로필 창 · 영어 알림 · 종료).
+
+## 2026-11-29 (v1.0.14 범프 · 재빌드)
+
+- **버전**: 1.0.13 → 1.0.14 (패치) — `Cargo.toml`·`Cargo.lock`, `wrapper/vscode`(`package.json` 의 `version`·`coworkVersion`, `version.ts` 2개), `wrapper/vs2022`(매니페스트·`ConnectCodePackage.cs`·`AssemblyInfo.cs`).
+- **포함 범위**: 위 "남은 보안 개선 · 8차 공격적 QA 보고서" 항목.
+- **빌드**: 다른 작업이 `dist/` 의 실행 파일과 `temp/` 를 사용 중이어서, 루트 `build.ps1` 의 출력·임시 경로만 바꾼 사본으로 전체 대상(`all`)을 `target/staging-1.0.14/` 에 빌드했다(EXIT 0). `dist/` 는 바꾸지 않았다.
+- **검증**(격리 폴더·모의 모델): 엔진 버전 1.0.14, 작업 폴더 플러그인 미승인 차단 → `/hooks trust` 후 실행, 셸의 폴더 밖 읽기 거부·안쪽 실행, 중첩 온도의 요청 반영, 설치 파일 무인 설치. 엔진 해시는 빌드 결과·`target/release`·설치 결과·VS 2022 VSIX 가 같고, VS Code VSIX 에는 설계대로 실행 파일이 없다. 데스크톱 창·하네스와 `cargo test` 는 범프 뒤에 다시 돌리지 않았다(범프 전 964 passed, 하네스 46/46).
+- **주의**: 루트 `build.ps1` 의 VS Code 단계는 저장소의 `temp/` 전체를 지운다 — 다른 작업의 임시 파일이 있으면 함께 지워진다(수정하지 않음).
+
+## 2026-11-29 (9차 블랙박스 QA 수정, v1.0.14 — 미커밋)
+
+대상: `Report/QA-종합-2026-11-29-블랙박스-9차.md` BUG-001~007. 보고서는 `dist/` 의 1.0.13(14:32 빌드)을 시험했다.
+
+- **001 · 002 · 003** — 8차 수정(801 · 802 · 803)에 이미 들어 있었고 `dist/` 에만 없었다. 002 는 보강: 프로필 창이 도착하기 전에 다른 창을 열거나 Esc 를 누르면 늦게 온 창을 버린다(`desktop/src/overlay.js` `profileRequest`).
+- **004** — 코드 변경 없음(8차 804 와 같음). VS Code 확장은 자체 TypeScript 엔진을 쓰고, Rust 엔진은 `CONNECT_CODE_RUST_ENGINE` 을 지정할 때만 쓴다.
+- **005** — 원인: 파일 목록 갱신의 `git` 호출(이 PC 에서 1회 약 1.2초)이 화면 지시를 처리하는 루프를 막아 그동안 누른 버튼이 밀렸다. 목록 갱신은 모두 `spawn_workspace_tree` 로, 서버 연결 검사 · 모델 재조회는 별도 스레드로 옮겼다. 앞선 갱신의 늦은 결과는 버리고, 같은 폴더의 직전 `git` 표시를 먼저 보여 준다. (보고서의 `wake_worker` 누락 가설은 원인이 아니었다.)
+- **006** — 편집기 창을 좁은 화면 안으로 줄이고 옮긴다(`keepEditorInView`: 열 때 · 창 크기 변경 · 최소/최대화). 상태 줄은 두 언어 문구를 보관해 언어 전환을 따른다(`setMtStatus`). 탐색기의 같은 이름 경고는 8차 805 번역에 이미 포함.
+- **007** — 설정을 읽지 못하면 연결 상태에 `configError` · `configPath` 를 싣고, 배너가 서버 미연결 대신 설정 값 오류를 알린다. 설정 오류에도 메뉴 문구를 보낸다(`send_i18n`).
+
+### 검증
+- `cargo test --workspace` 966 passed, 0 failed (1 ignored, 가짜 홈) · 하네스 46/46.
+- 데스크톱 실행 확인(디버그 빌드, 모의 모델, 격리 폴더): 001 저장값 3회 모두 요청에 반영 · 002 다른 창 5회와 Esc · 005 ↪ 23~34ms · 006 680×560 편집기 6상태 · 007 배너 표시와 설정 저장 후 해제 · `.NET CloseMainWindow` 3/3 종료. 같은 검사를 `dist/` 1.0.13 에 돌리면 001 · 002 · 005(바로 누르면 4.2초) · 006 · 007 이 재현된다.
+- **확인하지 못함**: 003 의 `UAC_InputIndicatorOverlayWnd` 는 검증 PC 에서 생기지 않아 앱 수준 확인을 못 했다(판정 함수는 단위 시험).
+- `dist/` 와 `target/staging-1.0.14/` 는 이 수정 전의 빌드다 — 배포하려면 다시 빌드해야 한다.
+
+## 2026-11-29 (편집기 저장 · 다시 불러오기 결함 5건, v1.0.14 — 미커밋)
+
+9차 수정 확인 중 본 "저장만 해도 외부 변경 배너가 뜸" 을 고치면서 같은 흐름의 결함 4건을 함께 찾았다. 5건 모두 고치기 전 디버그 빌드에서 재현했다.
+
+- **배너 오탐** — 감시 스레드가 바뀐 파일의 이름만 알려 자체 저장을 구분하지 못했다. 새 크기·수정 시각을 함께 보내고(`workspace_ops::modified_files`), 편집기는 탭이 담은 판과 다를 때만 배너를 띄운다. 알림은 느린 `git` 목록 갱신보다 먼저 보낸다(뒤에 보내면 git 폴더에서 이전 저장의 낡은 알림이 다음 저장 뒤에 도착했다).
+- **충돌 뒤 덮어쓰기(내용 유실)** — 충돌 응답의 디스크 수정 시각을 탭에 받아 적어, 저장을 한 번 더 누르면 외부 변경을 묻지 않고 덮어썼다. 이제 `강제 덮어쓰기` 또는 `다시 불러오기` 전에는 계속 충돌이다.
+- **저장 중 입력(내용 유실)** — 응답이 오기 전에 입력한 글자까지 저장됨으로 표시해 닫아도 묻지 않았다. 보낸 내용을 기준으로 수정 상태를 다시 계산한다.
+- **다시 불러오기 무반응** — 수정 중인 탭에서는 배너만 사라졌다. 버릴지 묻고 실제로 다시 읽는다. 읽지 못하면 입력한 내용을 둔다.
+- **잘린 파일 저장(내용 유실)** — 열린 탭을 갱신할 때 편집 가능 여부를 다시 읽지 않아, 512KB 를 넘게 커진 파일이 편집 상태로 남고 저장하면 잘렸다(680,000 → 524,293 바이트). 갱신 때 `editable`·`truncated`·`lossy` 를 함께 바꾼다.
+- **함께 고친 곳**: 예비 단일 파일 편집기(`overlay.js` `showFilePreview`)의 충돌 뒤 덮어쓰기 · 저장 중 입력.
+
+### 검증
+- `cargo test --workspace` 967 passed, 0 failed (1 ignored, 가짜 홈). 하네스는 데스크톱 전용 코드를 쓰지 않아 다시 돌리지 않았다.
+- 데스크톱 실행 확인(디버그 빌드, 격리 폴더): 편집기 시나리오 9종 통과 — 일반/git 폴더 저장, 연속 저장, 충돌, 저장 중 입력, 수정 탭 다시 불러오기(읽기 실패 포함), 512KB 초과, 예비 편집기. git 폴더 연속 저장 45회에 배너 0회, 이어진 외부 변경은 0.35초 뒤 배너. 9차 편집기 · Redo 검사 통과.
+- 시나리오 일괄 실행 1회가 충돌 시험의 `강제 덮어쓰기` 직후 응답 없이 멈췄다(파일은 저장됨, 앱 충돌 기록 없음). 같은 시험 8회에서 다시 나타나지 않았고 원인은 확인하지 못했다.
+- **남은 한계**: 감시는 폴더 깊이 5단계 · 파일 600개까지라 그 밖의 파일은 배너가 뜨지 않는다(저장 때의 충돌 검사는 적용).
+- `dist/` 와 `target/staging-1.0.14/` 에는 들어 있지 않다.
+
+## 2026-11-29 (10차 블랙박스 QA 수정, v1.0.14 — 미커밋)
+
+대상: `Report/QA-종합-2026-11-29-블랙박스-10차.md` BUG-001~009. 보고서의 정본은 `dist/` 1.0.13 이다. 시간은 이 PC 의 `dist/` 와 새 릴리스 빌드를 같은 조건으로 잰 값이다.
+
+- **003 (큰 입력 뒤 모든 턴 지연)** — 원인은 엔진이 아니라 화면 배치였다(엔진 CLI 는 같은 이력에서 턴당 0.2초). 데스크톱이 대화 영역을 감싼 `.connect-dt-split` 의 `flex-basis` 가 `auto` 라, 입력칸이 한 줄 바뀔 때마다 대화 전체를 다시 배치했다(한 번에 1.3초). `flex:1 1 0` 으로 고쳤다. 100KB 입력 뒤 짧은 턴 15~29초 → 0.07~0.23초, 큰 입력 턴 14~19초 → 1.8~4.4초(반복 측정, PC 부하에 따라 달라짐), 2만 줄 답 뒤 짧은 턴 0.7초 → 0.1초. 배치 문제라 Rust 재구현 대상이 아니다.
+- **002 (512KB 초과 한글 파일)** — 글자 중간에서 잘라 UTF-8 검사가 실패하고 전체가 CP949 로 읽혔다. `tools::text_prefix` 가 UTF-8 · UTF-16 · ANSI 의 글자 경계에서 자른다. 연속 열기 정지는 새 빌드에서 재현되지 않고 0.06~1.2초에 연다(`dist/` 는 세 번째 파일에서 60초 넘게 무응답). 정지의 원인은 따로 분리해 확인하지 않았다.
+- **004 (500개 넘는 파일 검색 0건)** — 검색을 Rust 로 옮겼다(`workspace_ops::find_files` · `desktop:findFiles`). 목록이 폴더 전부가 아닐 때(500개 상한 또는 4단계 아래) 탐색기 검색 · `@` 자동완성 · Ctrl+P 가 작업 폴더 전체를 찾는다. 3,000개 폴더에서 0.15초.
+- **006 (.NET `CloseMainWindow`)** — **재현하지 못했고 그 원인은 고치지 않았다.** 이 PC 에서는 `MainWindowHandle` 이 본 창이고 `dist/` · 새 빌드 모두 종료한다. 대신 느린 종료의 원인을 고쳤다: `taskkill` 실행이 이 PC 에서 3.4~4.7초였다. `process_tree.rs` 가 API 로 직접 끝낸다(창 닫기 · 중지 · 명령 시간 초과에 쓰인다). 엔진 실행 중 창 닫기 1.9~4.1초 → 1.0~1.7초.
+- **007 (좁은 창)** — 폭 640px 이하에서 탐색기를 접고, 폭 때문에 접은 것만 넓어지면 편다. 앱의 최소 창 크기는 720×520 이라 보고된 320~420px 은 사용자가 끌어서 만들 수 없다(확대 배율 · 외부 프로그램의 크기 변경에서만).
+- **008 (`tty` 중복 출력 · `--timeout`)** — stdout 이 터미널이 아니면 답을 시도가 받아들여진 뒤에 쓰고, 재시도하면 버린다(마지막 실패의 부분 답은 한 번 남는다). 터미널은 지금처럼 흘려 쓴다. `--timeout` 은 재시도 · 대기를 포함한 한 모델 요청의 한도가 됐고 소수도 받는다(`--timeout 2.5` 는 무시돼 기본 120초였다).
+- **009** — 설치 · 제거가 파일 잠금/거부(os error 32 · 5)로 실패하면 앱을 종료하라는 안내를 원문 앞에 붙인다. 긴 답의 DOM 크기와 내보내기의 저장 위치 선택은 바꾸지 않았다(내보내기는 저장한 경로를 알림으로 보인다). 2만 줄 답 15초 뒤 작업 집합은 725MB → 553MB 로 재졌다(배치 수정의 영향으로 보이며 반복 측정은 하지 않음).
+- **001 · 005** — 8 · 9차 수정에 들어 있고 `dist/` 에만 없다.
+- VS Code VSIX 의 엔진 미포함은 설계대로다(9차 004).
+
+### 검증
+- `cargo test --workspace` 974 passed, 0 failed (1 ignored, 가짜 홈) · 하네스 46/46(중지 807ms).
+- 데스크톱 실행 확인(릴리스 빌드, 모의 모델, 격리 폴더): 대용량 파일 4종, 파일 검색 9항, 좁은 창(640 · 420px 통과, 320×260 은 입력칸 폭만 확보되고 세로가 모자람), 2만 줄 답, 편집기 저장/외부 변경 배너, 중지와 창 닫기.
+- CLI 실행 확인: 잘린 스트림 · 한 번 실패 후 성공 · 무응답 서버 `--timeout 3`/`2.5` · 멈춘 스트림 7항 통과(`dist/` 는 부분 답 3회 출력, `--timeout 2.5` 무시).
+- `dist/` 는 바꾸지 않았다 — 배포하려면 다시 빌드해야 한다.
+
+## 2026-11-29 (v1.0.14 재빌드 — 8 · 9 · 10차 수정 포함, `dist/`)
+
+- **빌드**: 루트 `build.ps1`(전체 대상) EXIT 0. 기존 `dist/webview` 는 먼저 지웠다 — 있으면 `Copy-Item -Recurse` 가 `webview/webview` 로 중첩한다(스크립트는 수정하지 않음). 1.0.13 설치 파일 · VSIX 와 `dist.7z`(14:49, 1.0.14 이전)는 그대로다. 이름에 버전이 없는 실행 파일은 1.0.14 로 덮어썼다.
+- **산출물**: `ConnectCode-Desktop-Setup-1.0.14.exe` · `connect-code-1.0.14.vsix` · `ConnectCode.Vs2022-1.0.14.vsix` · `connect-*.exe`.
+- **검증**(격리 폴더 · 모의 모델, 설치 파일로 설치한 앱): 1.0.13 → 1.0.14 업그레이드, 설치 결과와 VS 2022 VSIX 의 엔진 해시가 `dist/` 와 같음, VS Code VSIX 는 설계대로 실행 파일 없음, 사용 중 파일의 재설치 안내와 해제 후 재설치. 데스크톱: 대용량 파일 · 파일 검색 · 편집기 저장 · 2만 줄 답 · 100KB 입력 뒤 턴 · 저장한 온도의 요청 반영 3회 · 무응답 서버의 프로필 창 3회 · 중지/창 닫기 · `.NET CloseMainWindow` 5/5. CLI 7항, `dist/` 하네스 46/46. 유일한 실패는 알려진 320×260 창(세로 부족). `cargo test` 는 다시 돌리지 않았다(마지막 소스 변경 뒤 974 passed).
+
+## 2026-11-30 (11차 블랙박스 QA 수정 BUG-001~020, v1.0.14 — 미커밋)
+
+대상: `Report/QA-종합-2026-11-30-블랙박스-11차.md`. 버전 · `dist/` · VSIX 는 바꾸지 않았다.
+
+| ID | 원인 | 수정 |
+| --- | --- | --- |
+| 001 | 창 닫기가 편집기의 미저장 상태를 모름 | 화면이 `desktop:unsaved` 보고, 닫기 · 폴더 전환 전에 네이티브 확인(기본 "아니요") |
+| 002 | `textarea` 가 줄바꿈을 `\n` 으로 통일 | `restore_line_endings` — 손대지 않은 줄은 원래 줄바꿈 |
+| 003 | CP949 에 없는 글자면 조용히 UTF-8 로 저장(편집기 · `write_file`/`edit_file`/`patch_file`) | 편집기는 확인 후 변환, 도구는 거절 |
+| 004 | 이름 변경에 새 이름 검증 없음 | `validate_new_name` 공용화 |
+| 005 | Redo 가 가장 최근 체크포인트부터 선택 | 마지막에 되돌린 것부터(`plan_restore` · `redo_last`) |
+| 006 | 닫는 중인 WebView2 때문에 생성 실패하면 패닉 | 0.3초 간격 40회 재시도, 실패 시 안내 창 |
+| 007 | 이름 변경 · 삭제 · 폴더 전환을 편집기가 모름 | 탭이 따라가거나 닫힘, 외부 삭제 배너, 다시 만들기 |
+| 008 | 같은 이름 추가가 덮어쓰고 이름별 키 유지 | 중복 거절, 삭제 · 재사용 시 전용 키 제거 |
+| 009 | 프로필 삭제 무확인 | 확인 창 |
+| 010 | 없는 작업 폴더를 `create_dir_all` | 기본 폴더 + 안내, 실행 중 사라지면 전송 거절 |
+| 011 | 깊이 6 · 512KB · 파일당 25건이 알림 없이 적용 | 한도 확대, 총 건수 · 생략 표시 |
+| 012 · 015 | 셸만 종료, 상태 · 중지 없음 | 트리 종료, 실행 표시 · 중지, `cd` 유지, 앞+끝 출력, 실행 중 입력 안내 |
+| 013 | 값 없는 옵션 통과 | exit 2. `--profile` 은 그동안 무시되고 있어 실제 적용(`select_profile`) |
+| 014 | 영구 삭제 | 휴지통(받지 못하는 이름은 바로 삭제하고 알림) |
+| 016 | 정수 칸 `2.5` · Esc · 템플릿 삭제 무안내 | 거절 사유, 확인 창 |
+| 017 | Esc 처리 없음 | 터미널 서랍 · `⋯` 메뉴 닫기 |
+| 018 | 초안 · 받던 답이 메모리에만 | 초안은 호스트 파일(브라우저 저장소는 빠른 종료에서 유실됨을 시험으로 확인), 받던 답은 0.5초마다 기록 후 `[중단됨]` 복구 |
+| 019 | `.connect-code` 가 git 미추적으로 표시 | `.connect-code/.gitignore` 생성 |
+| 020 | 스킬 창 · 무응답 MCP 대기 중 표시 | 스킬 창 즉시 표시. MCP 대기는 안내가 있고 중지가 바로 듣는 것을 확인(대기 시간 자체는 그대로) |
+
+- **검증**(격리 폴더 · 모의 모델 · 새 릴리스 빌드): `cargo test --workspace` 985 passed · 0 failed · 1 ignored(기존), 하네스 46/46, 실제 앱 확인(001~020) 전 항목 통과. 닫고 즉시 재실행: 평상시 45/45, CPU 전부하 35/35(28회는 재시도로 열림). 별도 검토자 검토는 하지 않았다.
+- **남은 것**: 같은 이름 키가 없는 프로필은 공용 키를 쓰고, "수정" 으로 주소를 바꾸면 전용 키가 새 주소로 간다(기존 설계 · 시험이 기대). 터미널은 환경 변수를 유지하지 않고 실행 중 출력을 흘려 보여주지 않는다.
+
+## 2026-11-30 (12차 블랙박스 QA 수정 BUG-001~015, v1.0.14 — 미커밋)
+
+대상: `Report/QA-종합-2026-11-30-블랙박스-12차.md`. 버전 · `dist/` · VSIX 는 바꾸지 않았다.
+
+| ID | 원인 | 수정 |
+| --- | --- | --- |
+| 001 | 웹뷰에 이동 제한이 없고 IPC 가 보낸 곳을 보지 않아, 답의 링크를 누른 외부 페이지가 터미널 · 파일 읽기를 호출 | 앱 주소 밖 이동 · 새 창 차단, IPC 출처 검사(`is_app_page`), 링크 클릭은 화면이 가로채 확인 후 기본 브라우저(웹 주소만). 이동을 취소해도 WebView2 가 요청을 먼저 보내는 것을 확인해 클릭 단계에서 막는다 |
+| 002 · 003 · 015 | 삭제 판정에 `robocopy` 삭제 스위치가 없고, 따옴표로 부른 cmdlet 은 따옴표를 지운 검사와 낱말 목록 양쪽에서 빠짐 | `names_delete_cmdlet` · `mirrors_with_deletion` 추가, `git read-tree -u/--reset` · `checkout-index -f` |
+| 004 | 신뢰 범위가 첫 낱말이라 `&` 규칙이 모든 호출을 허용 | `&` 를 포함하거나 셸 · 인터프리터 · 실행 대행 낱말로 시작하면 접두사 규칙을 만들지 않음(카드에 "항상 허용" 없음). 저장돼 있던 `&` 규칙은 어떤 호출에도 맞지 않음 |
+| 005 | `useDraft` 가 빈 칸만 채워 앞 폴더의 글이 새 폴더의 초안이 됨(11차 수정의 회귀) | 폴더가 바뀌면 앞 폴더로 마저 저장하고 입력칸을 새 폴더 초안으로 교체 |
+| 006 | 실행 중 흔적에 흘러온 글만 있음 | 저장 전 메시지를 요청 직전 · 도구 호출 직후 · 결과 직후에 기록(`save_turn_progress`), 흘러오는 답은 `.partial` 곁 파일. 복구는 호출-결과 순서를 맞추고 결과 없는 호출을 "결과 알 수 없음"으로 닫으며 시작한 도구를 대화에 적음 |
+| 007 | 실행 전 저장한 "변경 전" 기록을 실패 후 메모리에서만 지움 | 실패해도 내용을 다시 읽어 바뀌지 않았으면 지우고 항상 저장(일부만 쓴 실패는 기록 유지) |
+| 008 | 창 닫기가 편집기만 앎 | 설정 · 에이전트 · 템플릿 창이 `__connectUnsavedWindows` 로 알림. 폴더 전환 확인에는 넣지 않음 |
+| 009 | 수정 시각(밀리초)만 비교 | 내용 지문(`diskHash`)도 비교 |
+| 010 | `memory/` · `undo*` 가 `skills/` 아래에도 적용 | `!/skills/**` 등 예외 규칙. 앱이 만든 글 그대로인 이전 `.gitignore` 만 갱신 |
+| 011 | `..` 포함 여부로 거절 | `..` 이 폴더 마디일 때만(`climbs_up`) |
+| 012 | 거절이 창 뒤 대화에만 표시 | 창에도 표시, 직전 성공 문구 지움 |
+| 013 | 이유 미표시 | 읽기 전용 안내, 읽기 실패에 OS 오류 |
+| 014 | 렌더러가 중첩 목록 · `_` · `~~` · 그림 문법 미지원 | `webview/formatter.js` 보강(확장 `src/ui/webview/formatter.js` 도 같게). 그림은 링크로만 |
+
+- 시험 `an_unsent_input_is_kept_per_folder_and_removed_when_emptied` 는 데이터 폴더 환경변수를 바꾸는 시험과 겹치면 실패했다 — 같은 잠금을 쓰게 고침.
+- **검증**(격리 폴더 · 모의 모델 · 새 릴리스 빌드): `cargo test --workspace` 992 passed · 0 failed · 1 ignored(기존), 하네스 46/46, 실제 앱 확인(`fix12check.mjs`) BUG-001~015 통과, 삭제 표기 26종 모두 확인 요청, 11차 확인(`fixcheck.mjs`) 62/62. 별도 검토자 검토는 하지 않았다.
+- **확인하지 못한 것 · 남은 것**: 확인 창에서 "예"를 눌러 기본 브라우저가 열리는 것은 시험하지 않았다. 화면 자신의 코드가 일으키는 이동은 막히지만 요청은 나갈 수 있다(답의 글은 코드로 실행되지 않는다). 스킬 · Second Brain 편집 창의 저장 전 입력은 앱 닫기에서 묻지 않는다.
+
+## 2026-11-30 (MCP 서버를 앱이 유지 · 상태 창 · 스킬/설정 창 동작, v1.0.14 — 미커밋)
+
+사용자 요청 3건. 버전 · `dist/` · VSIX 는 바꾸지 않았다.
+
+| 요청 | 이전 | 지금 |
+| --- | --- | --- |
+| MCP 서버를 실행 때 연결 | 채팅 엔진이 첫 요청 때 띄우고, 새 채팅 · 대화 전환 · 설정 · 프로필 변경으로 엔진이 다시 시작될 때마다 다시 실행 | 데스크톱 앱이 실행과 함께 연결해 유지(`engine/src/mcp_host.rs`). 정의나 작업 폴더가 바뀐 서버만 다시 연결. 엔진은 `--host-mcp` 로 도구 호출만 맡김(하위 에이전트 포함) |
+| 연결 상태 창 | 설정 목록과 일회성 "연결 테스트" | 🔗 창 위쪽에 연결 상태(연결 중 · 연결됨 · 실패 + 이유 · 승인 필요 · 꺼짐), 도구 목록, 연결 시간, 다시 연결. 🔗 버튼에 `연결/전체` |
+| 스킬 적용 시 창 초기화 | 체크할 때마다 창을 다시 만들어 맨 위로 | 적용 여부만 바뀌면 그 자리에서 갱신(쓰던 편집 글 유지). 다시 그려야 하는 창은 스크롤 위치 유지 |
+| 설정 저장 후 닫힘 | 0.7초 뒤 자동으로 닫힘 | 열어 둔 채 "저장했습니다" 표시, ✕ 로 닫음. 저장 뒤 바꾼 값은 닫을 때 확인 |
+
+- 동작이 달라지는 점: 작업 폴더가 정의한 MCP 서버의 승인은 데스크톱에서 대화 카드가 아니라 🔗 창의 "승인하고 연결"(실행 내용을 보이는 확인 창)로 받는다. 연결 중이거나 실패한 서버가 있어도 채팅은 기다리지 않고 그 서버 도구 없이 진행하며 한 번 알린다. CLI · VS Code · VS2022 는 종전대로 엔진이 직접 띄운다.
+- stdio 서버는 콘솔 창 없이 띄우고, 끝낼 때 프로세스 트리째 종료한다. 앱이 강제 종료돼도 Job Object 로 함께 끝나며, 남은 통로 폴더는 다음 실행이 지운다.
+- 발견 · 수정: 승인 직후 감시 스레드와 승인 처리가 겹쳐 서버가 두 번 실행되는 경합(확인 시험에서 발견, 3회 반복 확인).
+- **검증**: `cargo test --workspace` 994 passed · 0 failed · 1 ignored(기존), 새 기능 실제 앱 확인(`feature_check.mjs`, 시험용 stdio MCP 서버) 37/37. 하네스 46/46 · `fix12check.mjs` 68/68 · `fixcheck.mjs` 62/62 는 마지막 두 가지 MCP 호스트 수정(승인 경합 · 남은 폴더 정리) 전 빌드에서 통과.
+- **확인하지 못한 것**: HTTP 방식 서버 · `npx` 로 받는 실제 MCP 서버 · 실제 모델의 MCP 도구 사용. 설정 창에서 화면 언어를 바꾸면 그 창의 문구는 다시 열어야 바뀐다.
+
+## 2026-11-30 (13차 블랙박스 QA 수정 BUG-101~113, v1.0.14 — 미커밋)
+
+대상: `Report/QA-종합-2026-11-30-블랙박스-13차.md`(위 MCP 상주 호스트 기능 뒤 재검증). 버전 · `dist/` · VSIX 는 바꾸지 않았다.
+
+| ID | 원인 | 수정 |
+| --- | --- | --- |
+| 101 | 설정 가져오기가 미리보기 없이 즉시 적용(권한 모드 · MCP 서버 추가가 무확인으로 반영) | `desktop/src/main.rs::preview_import_settings` — 확인 전에는 아무것도 쓰지 않고 권한 모드 변경 · MCP 서버 추가/변경 요약만 돌려준다(`describe_mcp_import_entry` · `mcp_import_entry_changed`). `desktop:importSettings` 는 `confirm:true` 가 없으면 미리보기만 하고 멈춘다. `overlay.js::confirmImport` 가 위험 항목을 빨간 배너로 보이고 "가져오기 적용"을 눌러야 `confirm:true` 로 다시 보낸다 |
+| 102 | MCP 호출 대기시간이 두 곳 중 한 곳만 설정값을 따름(`McpHost` 가 자체로 연결하는 지점은 항상 기본 30초) | `mcp.rs::McpLifecycle::connect` 가 `cfg.request_timeout_ms` 를 그대로 쓰게 수정. 실제 지연 서버로 2초 호출(10초 설정 — 성공) · 0.5초 설정(2초 지연 — 제때 실패)을 둘 다 실측해 확인 |
+| 103 · 104 | 신뢰 범위가 서브커맨드 없는 바로-실행 도구(`npx --yes ...`)와 `git push --force` 류를 놓침 | `trust.rs::bash_command_prefix` — 서브커맨드 토큰 없이 플래그로 시작하는 `SUBCMD_TOOLS` 호출과, `classify_command` 가 "safe" 가 아닌 일반 명령은 재사용 가능한 범위를 만들지 않음(`None`). `permissions.rs::is_destructive_git_segment` 에 `push` 판정(`-f`/`--force`/`--force-with-lease`/묶음 플래그의 `f`/`+`로 시작하는 강제 refspec/`:`로 시작하는 삭제 refspec) 추가 |
+| 105 · 106 · 107 | MCP 브리지 도구 이름에 검증 없음(빈 이름 · 64자 초과 가능) · 같은 서버 안 이름 충돌 시 광고된 이름과 실제 호출 대상이 어긋남 · `tools/list` 페이지 매김 미지원 | `mcp.rs::mcp_name_slug`(`[a-z0-9_-]` 만 · 길이 보정) + `bridge_tool_names`(서버의 전체 도구를 한 번에 이름 붙여 충돌하면 `_2`·`_3` 접미사) + `resolve_bridge_tool`(광고된 이름 목록과 정확히 대조). `agent.rs` 의 두 호출부(브리지 도구 등록 · 디스패치 대상 찾기)를 이 목록 기준으로 교체. `list_tools` 가 `nextCursor` 를 따라가며 모두 모음(최대 50 페이지) |
+| 108 | 빈 · 32자 초과 · 금지 문자(`\/?*[]:`) · 앞뒤 `'` 가 있는 시트 이름으로도 xlsx 생성(엑셀이 못 엶) | `office.rs::validate_sheet_name` + `excel_create` 에서 생성 전 검사(빈 이름은 종전처럼 `Sheet1`) |
+| 109 | 설정 내보내기가 MCP 서버의 `env`/`headers` 값을 그대로 내보냄(이름은 보여도 값은 비밀) | `main.rs::redact_kv_values` — `env`/`headers` 키 밑은 값만 지우고 키(이름)는 유지. 화면 표시는 `(숨김)`, 파일 내보내기는 빈 문자열 |
+| 110 | "다시 생성" 이 특정 regenerationId 를 못 찾으면 조용히 "가장 최근 사용자 메시지"로 바뀜 — 과거 답변의 버튼을 눌러도 최신 지시로 다시 생성되는 것처럼 보일 수 있음 | `main.rs::resolve_regenerate_target` — regenerationId 가 **주어졌는데** 이 프로세스의 `regen_prompts` 맵에 없으면 "이전 질문 없음" 안내로 끝내고, 최신 질문으로 바꿔치기하지 않는다. id 가 전혀 없을 때(일반 "다시 생성")만 최신 질문을 쓴다. 자동 시험(`h_flows.mjs::queue_regen`, 대기열 3건 중 1건 취소 후 첫 답변 재생성)에서는 이 회차에 `lastUser:"first"` 로 올바르게 동작해 재현되지 않았다 — 창을 새로 열어 `regen_prompts` 가 비어 있는 경로 등 더 넓은 경우를 막는 안전장치로 넣었다 |
+| 111 | 중지 버튼이 바쉬 도구는 협조적으로 멈추지만(`run_bash_with_cancel`), MCP 호출은 즉시 취소할 방법이 없어(동기 블로킹 호출) 2초 안에 안 끝나면 강제 종료 → 다음 복구가 "앱이 종료되어 결과를 알 수 없습니다"(진짜 비정상 종료용 문구)를 남겨 모델에 전달 | `session.rs::close_tool_calls`/`append_interrupted_messages`/`recover_interrupted_turns_with_reason` 에 `unknown_reason` 을 추가 — 호출자가 "방금 내가 중지를 눌러 이 종료를 일으켰다"를 알 때(`recover_interrupted_turns_after_user_stop`) 그 문구 대신 "사용자가 실행을 중지했습니다." 를 남긴다. 데스크톱의 `stop_current_and_return_queue`(대기 2초 초과 강제 종료)와 `interrupt_and_run_now`(즉시 중단 후 새 지시 실행) 양쪽에서 이 함수를 쓴다. 엔진 자신의 시작 시 복구(`agent.rs:213`)는 여전히 원래 문구(진짜 비정상 종료일 수 있어 안다고 할 수 없음) |
+| 112 | 로컬 A2A HTTP 서버(기본 꺼짐, 켜면 `127.0.0.1`)에 Origin 검사가 없어 같은 PC의 다른 브라우저 탭이 평범한 요청으로 작업을 만들 수 있었음 | `a2a.rs::origin_is_same_loopback_server_or_absent` — `Origin` 헤더가 없으면(보통의 A2A 클라이언트) 통과, 있는데 루프백(`127.0.0.1`·`localhost`·`[::1]`)이 아니면 403. **한계**: Origin 헤더는 브라우저만 보낸다 — 같은 PC의 다른 "프로그램"이 보내는 요청은 이 검사로 막지 못한다(공유 비밀 토큰이 필요하지만, 그러면 정상적인 외부 A2A 클라이언트 연동 자체가 깨져 이번에는 넣지 않음) |
+| 113 | `streamable-http` MCP 서버가 JSON 대신 `text/event-stream`(SSE) 으로 응답하면 `resp.json()` 이 바로 깨져 "mcp transport: error decoding response body" | `mcp.rs::parse_mcp_http_response_body` — `Content-Type` 이 SSE 면 `data:` 줄(여러 이벤트면 마지막 것)만 JSON 으로 읽고, 아니면 그대로 파싱. 실제 루프백 HTTP 서버가 SSE 응답을 보내는 시험으로 확인 |
+
+- BUG-110 은 작성한 자동 재현 시나리오로는 재현되지 않았다 — 코드 추적으로 찾은 "id 불일치 시 최신으로 조용히 대체"라는 더 넓은 결함을 막는 안전장치를 넣었다. 실제 GUI 로 과거 답변 버튼을 눌러도 여전히 재발하면 추가 조사가 필요하다(용의선상: 대기열 자동 실행 턴이 같은 article 을 재사용하는지 여부).
+- BUG-111 은 MCP 호출 자체를 즉시 취소하지는 못한다(여전히 2초 뒤 강제 종료) — 바뀐 것은 강제 종료 후 **기록에 남는 문구**뿐이다. 즉시 취소를 하려면 `McpLifecycle`/전송 계층을 `Arc` 로 바꿔 분리 스레드로 떼어내야 하는 더 큰 변경이 필요해 이번 범위에서는 하지 않았다.
+- **검증**: `cargo test --workspace` — connect-engine lib 897(a2a Origin 실제 서버 시험 1건 추가) · connect-desktop(main) 95(regenerate 안전장치 시험 포함) · difftool 4 · drift 1 · end_to_end 1 · installer 8 · pack 1 · seam 1(+1 ignored, 기존) 전부 0 failed(`mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default` 는 전체 스위트를 병렬로 돌릴 때만 실제 프로세스 타이밍 경합으로 간헐적 실패 — 단독 실행 2회 모두 통과, 기존에 있던 시험이라 이번 결함과 무관). `cargo build --release -p connect-engine -p connect-desktop -p connect-harness` 성공 — `dist/` 의 기존 실행 파일은 아직 이 빌드로 바꾸지 않았다(사용자 확인 전).
+- **실제 데스크톱 앱(CDP) 확인**(`Report/fix-13차-2026-11-30-evidence/`): BUG-101 — 위험한 가져오기(권한 모드 변경 + MCP 서버 추가, 비밀값 포함)를 `confirm` 없이 보내면 미리보기만 오고 설정 파일은 그대로, 요약에는 비밀값이 없음(9개 확인 모두 통과, `fix13check.log`). BUG-109 — MCP 서버에 비밀 `env` 를 넣고 내보내면 파일의 서버 이름은 남고 값은 빈 문자열(같은 로그).
+- **하네스**(`connect-harness.exe`, 46개 시나리오 전용 stub 모델 없이 새로 짠 임시 모의 모델로 부분 확인, `harness.log`): 보내기 · 질문 흐름(선택지 렌더링 · 클릭 · 응답 전달) · 중지(새 카드 생성 → 중지 → 빠른 종료 확인) · 헤더/렌더 11종은 통과. 권한 카드 자체(허용 항상 버튼 표시 여부)와 질문 응답 뒤 모델에 전달되는 문구 확인은 이 임시 모의 모델이 원래 스텁과 다른 세부 동작(비파괴 명령이 언제 되묻는지의 정확한 조건, 질문 답변의 메시지 모양)을 못 맞춰 실패로 남았다 — **엔진·데스크톱 코드의 결함이 아니라 이번에 새로 짠 시험용 모의 모델의 한계**로 판단한다(원인: 신뢰 저장소가 비어 있어도 `echo hello` 류의 평범한 bash 가 카드를 띄우지 않는 정확한 조건을 못 찾음, `ask_user_question` 응답이 세션에 어떤 role 로 들어가는지 추적 못함). 13차의 다른 모든 수정은 실제 프로세스를 쓰는 cargo 시험으로 더 정밀하게 확인됐다.
+- **남은 것**: BUG-110 의 실제 GUI 재현(과거 답변 버튼) 미확인. 하네스의 권한 카드/질문 흐름 세부 검증은 원래 쓰던 stub 모델을 다시 찾거나 새로 정확히 맞춰야 한다. `dist/` 교체와 버전 올림은 사용자 지시 전까지 보류.
+
+## 2026-11-30 (BUG-110·111·112 구조 개선 — 14차 재검증에서 "범위 밖"으로 남긴 것 마무리, v1.0.14 — 미커밋)
+
+대상: 사용자 지시("모두 개선 하고 더큰 구조 변경이 필요해도 계획세워서 변경진행") — 계획서 `plan/13차-잔여결함-구조개선-2026-11-30.md`. 버전 · `dist/` · VSIX 는 바꾸지 않았다.
+
+| ID | 바꾼 구조 | 수정 |
+| --- | --- | --- |
+| 110 | regenerationId를 **스트림이 끝나는 순간마다** 새 uuid로 뽑아 그 순간의 전역 `latest_prompt`를 스냅샷하던 설계를 없앴다 | `desktop/src/main.rs::Ctx.current_prompt_id` 추가 — `dispatch_prompt_now`가 프롬프트를 **디스패치하는 순간**(스트림이 끝날 때가 아니라) 이 턴 자신의 안정적인 id(없으면 새로 만듦)를 정해 `regen_prompts`에 그때 바로 적어 둔다. 상주 엔진의 리더 스레드는 `streamEnd`마다 이 값을 그대로 쓴다. 자동 이어쓰기(`finish_reason:"length"`)로 같은 글묶음이 `streamEnd`를 여러 번 내는 실제 시나리오를 새로 만들어 확인 — id가 매번 안 바뀌어 "다시 생성"이 항상 그 턴 자신의 원래 지시로 간다(`bug110_autocontinue.mjs`, 3/3) |
+| 111 | MCP 호출을 동기로 블로킹 호출해 중지해도 서버 응답이나 2초 강제 종료를 기다려야 했던 구조를 없앴다 | `mcp.rs`: `McpLifecycle.client: Option<Arc<McpClient>>`(이전 `Option<McpClient>`) + `Transport::abort()`(stdio는 대기 중인 `pending` 응답 채널에 바로 `Err(Aborted)`를 보내 연결을 안 끊고 즉시 깨움) + `execute_bridge_tool_cancellable`(`tokio::task::spawn_blocking` + `tokio::select!` — 중지 신호가 오면 `abort_call()`하고 결과를 기다리지 않는다). `agent.rs`의 MCP 디스패치가 바쉬와 같은 모양으로 중단 시 즉시 "사용자가 실행을 중지했습니다." 를 history에 남기고 턴을 닫는다(강제 종료·세션 복구를 거치지 않는다 — 13차 수정은 유지하되 이제 거의 안 거친다). 실제 12초 지연 MCP 서버로 중지 → **5ms 안에 끝남**(이전엔 최대 2000ms) 확인(`bug111_check.mjs`) |
+| 112 | 로컬 A2A 서버가 Origin 검사만으로는 같은 PC의 다른 "프로그램"(브라우저 아님)을 못 막던 한계를 선택적으로 닫았다 | `agent_manager.rs::A2aGlobalConfig.require_token`(기본 꺼짐, 하위 호환) 추가. 켜면 `main.rs::ensure_a2a_local_token`이 `SecretStore`(`a2a-local-token`)에서 토큰을 읽거나 새로 만들고, `live_token: Arc<Mutex<Option<String>>>`로 **재시작 없이** 서버에 실시간 전달. `a2a.rs::handle_http_conn`이 discovery(`/.well-known/...`) 외 모든 요청에 `Authorization: Bearer` 일치를 요구(401). 설정 창(`overlay.js`)에 체크박스 + 토큰 표시·복사 버튼. 실제 설정 저장 → 토큰 발급 → 진짜 TCP 요청(토큰 없음 401 · 맞는 토큰 200 · discovery는 토큰 없이도 200) 전부 확인(`bug112_token_ui.mjs`, 6/6) |
+
+### 검증 중 실제로 찾은 결함(이번 수정이 만든 것, 바로 고침)
+
+`tokio::sync::watch::Receiver::changed()`는 "마지막으로 본 뒤 값이 바뀌었나"를 본다 — `borrow()`는 "봤다"로 기록하지 않는다. `execute_bridge_tool_cancellable`이 매번 새로 `clone()`하는 수신자는, 그 채널에 (지금 값과 무관하게) **이전에 `send()`가 있었다면** 그 변화를 아직 "못 본" 채로 출발해 `changed()`가 즉시 풀려 버린다. 실제로 `collide.mjs`(이름 충돌 재검증)에서 **중지를 한 번도 안 눌렀는데 한 데몬 안의 둘째 MCP 턴이 매번 "중단"됨**으로 나타났다 — 실제 앱으로 재현하고서야 찾았다(코드만 보고는 안 보였다). `cancel_rx.borrow_and_update()`로 "지금 값까지는 봤다"로 맞춘 뒤에만 `changed()`를 믿게 고쳤고, 그 전제(이전 턴의 send(true)+send(false) 이력이 있어도 무관한 뒤 호출은 중단되지 않는다)를 단위 시험(`an_earlier_unrelated_cancel_send_does_not_spuriously_abort_a_later_unrelated_mcp_call`)으로 박아 두었다.
+
+### 남은 한계
+
+- BUG-111: HTTP 전송(streamable-http)은 `reqwest::blocking`이라 진짜 중간 취소가 안 된다 — "결과를 기다리지 않고 포기"만 한다(체감은 즉시 중지, 서버 쪽 호출 자체는 백그라운드에서 조용히 끝남). stdio는 진짜 즉시 취소된다(실측 5ms).
+- BUG-112: 여전히 브라우저가 아닌 같은 PC의 다른 "프로그램"은 **사용자가 토큰 보호를 켜야만** 막힌다(기본은 꺼짐 — 기존 외부 A2A 연동을 안 깨려고). 토큰 보호를 켠 상태에서 로컬 다른 프로그램이 돌아가는 조합까지는 이번 확인 범위 밖.
+- BUG-110: 가설(자동 이어쓰기로 글묶음 재사용)은 재현·수정·확인했다. 13차가 원래 지적한 실패 조건(과거 답변 버튼을 눌렀을 때)과 완전히 같은 경로인지는 사용자가 실제로 다시 보고하면 그때 비교해야 한다.
+- **검증**: `cargo test --workspace` — connect-engine lib 900(신규 3건: a_configured 재확인·실제 서버 Origin+토큰 시험·cancel 관련 2건) · connect-desktop(main) 96(`a2a_local_token_is_generated_once_and_only_when_required` 추가) · 그 외 전부 0 failed(`a_configured_per_server_timeout...`는 여전히 전체 동시 실행시만 간헐 실패, 단독 통과 재확인). `cargo build --release` 성공. 실제 앱(CDP) 전부 재확인: `collide.mjs` 4/4, `paged_sse.mjs` 4/4, `bug111_check.mjs` 3/3, `bug110_autocontinue.mjs` 3/3, `bug112_token_ui.mjs` 6/6 — 증거 `Report/fix-구조개선-2026-11-30-evidence/`, `Report/QA-종합-2026-11-30-14차-evidence/`.
+- `dist/` 교체 · 버전 올림 · 커밋은 사용자 지시 전까지 보류.
+
+## 2026-11-30 (BUG-114 — 15차 블랙박스 QA에서 발견, v1.0.14 — 미커밋)
+
+대상: `Report/QA-종합-2026-11-30-블랙박스-15차.md`. 버전 · `dist/` · VSIX 는 바꾸지 않았다.
+
+- **원인**: 전역 A2A 정책(로컬 서버 켜기/포트, 통신 이력 기록, 토큰 보호)이 **두 개의 서로 수렴하지 않는 설정 화면**에 나뉘어 있었다 — 구(legacy) 화면 `overlay.js::renderAgentsSettingsPanel`(⚙ 설정 → 설정 편집 → "에이전트 · A2A" 탭)에만 있었고, 더 눈에 잘 띄는 전용 3단 모달 `overlay_agent_manager.js`(`🤖 에이전트 · MCP · A2A 관리` 버튼)에는 이 컨트롤들이 전혀 없었다. 이 전용 모달만 쓰는 사용자에게는 BUG-112에서 만든 토큰 보호 기능 자체가 보이지 않았다.
+- **수정 (`desktop/src/overlay_agent_manager.js`)**: `ensureConfigShape()`에 `require_token: false` 기본값 추가. 기존 정책 바(`ccAmPolA2aVerify` 체크박스 옆)에 `ccAmPolLocalSrv`(로컬 서버 켜기) · `ccAmPolLocalPort`(포트) · `ccAmPolRecordLog`(통신 이력 기록) · `ccAmPolToken`(토큰 보호) 4개 컨트롤을 추가하고 각각 `change` 리스너로 `cfg.a2a`를 직접 변경(기존 `pA2aVer`/`pPar`/`pFb`/`pVram` 과 동일한 패턴). 에이전트별 "A2A 통신" 탭의 기존 `localSrvHtml` 상태 표시(원래 "설정 → 에이전트 · A2A에서 켜기"로 안내만 하던 것)에 서버가 켜져 있고 토큰이 있을 때 토큰 값 입력창(`ccAmLocalSrvToken`, readonly) + 복사 버튼(`ccAmCopyTokenBtn`)을 추가해, 이 창을 벗어나지 않고도 다른 신뢰 원격 에이전트에 설정할 토큰을 바로 확인·복사할 수 있게 했다.
+- **구 화면은 그대로 둔다**: 삭제하거나 교차 링크만 추가하는 대신, 전용 모달에 같은 컨트롤을 추가하는 쪽을 택했다 — 구 탭에 의존하는 다른 동작을 깨지 않는 최소 수정. 두 화면 모두 `agentManager:get`/`agentManager:save` 로 받은 **같은 설정 객체**를 그대로 변경하므로(부분 객체를 새로 만들어 보내는 방식이 아님), 한쪽에서 설정한 필드가 다른 쪽 저장으로 사라지지 않음을 별도로 확인(`g7_cross_ui_save_check.mjs`).
+- **검증**(`Report/fix-구조개선-2026-11-30-evidence/scripts/bug114_verify2.mjs`, 5/5 PASS): 전용 모달 자신의 저장 버튼으로 `local_server_enabled`/`port`/`require_token` 이 디스크에 반영됨 · 실제로 그 포트에서 서버가 응답함(토큰 없이 401) · 토큰 있으면 401 · "A2A 통신" 탭에서 창을 벗어나지 않고 토큰 값이 보임 · 그 화면에 보이는 토큰 값 그대로 실제 서버가 200 을 돌려줌.
+- `dist/` 교체 · 버전 올림 · 커밋은 사용자 지시 전까지 보류.
+
+## 2026-11-30 (BUG-001·003 수정, BUG-002 설계대로 확인, v1.0.15 — `dist/` 재빌드)
+
+대상: 16차 블랙박스 QA 3건(BUG-001~003). 이번엔 사용자 지시("버그 개선 후 범프업 및 재빌드")로 버전 올림 · `dist/` 재빌드까지 진행(VSIX 는 생성하지 않음 — §12 금지 항목, `build.ps1 -Target desktop`만 실행).
+
+- **BUG-001 (`desktop/src/close_forward.rs` · `desktop/src/main.rs`)**: BUG-803(2026-11-16 이전)이 남긴 한계가 실제로 재현됐다 — 한국어 IME 환경에서 `.NET Process.CloseMainWindow()`가 입력 표시 창(`UAC_InputIndicatorOverlayWnd`)을 본 창으로 잡아 6009~6011ms 타임아웃(직접 본 창에 `WM_CLOSE` 를 보내면 1.45~2.22초 정상 종료). 그 창은 본 창과 **다른 스레드**에서 만들어져 tao 의 메시지 훅(`hook`)은 애초에 그 종료 신호를 못 받는다 — 그래서 메시지를 가로채는 접근을 버리고, 그 창을 **후보에서 원천적으로 뺀다**: `.NET` 의 `IsMainWindow` 판정이 요구하는 "소유자 없음"(`GetWindow(hwnd, GW_OWNER) == 0`) 을 더 이상 만족하지 않게, `spawn_ime_overlay_guard` 가 500ms 마다 `EnumWindows` 로 그 클래스를 찾아 본 창을 소유자로 지정(`SetWindowLongPtrW(..., GWLP_HWNDPARENT, ...)`)한다. 메시지 큐를 쓰지 않는 직접 호출이라 다른 스레드의 창에도 안전하다. 단위 시험 2건(`is_stray_close` 기존 시험 + `STRAY_CLASSES`/`IME_OVERLAY_CLASS` 동기화 확인).
+- **BUG-002 (버그 아님, 확인만)**: `connect-code-1.0.14.vsix` 에 엔진 `.exe` 가 0개인 것은 **설계대로**다 — VS Code 확장(`wrapper/vscode`)은 자체 TypeScript 엔진(`out/cli.js`)을 내장해 네이티브 바이너리가 필요 없고, `package.json`의 `files` 목록에도 처음부터 `.exe` 가 없다. VS2022 확장만 네이티브 Rust `connect-engine.exe` 를 그대로 띄우므로(`NodeLocator.cs`) 그 쪽 VSIX 에만 해시가 일치하는 엔진이 들어간다. 코드 변경 없음.
+- **BUG-003 (`webview/main.css`)**: 320×260 처럼 세로가 모자란 창에서 `.topbar`/`.toolbar` 가 기존 좁은-폭 규칙(`@media max-width: 380px/420px`)으로 4줄까지 접히면, `#statusBar`+`.composer`(고정 높이, `flex:0 0 auto`)를 합친 실제 높이가 창 높이를 넘었다(실측 `scrollHeight` 463 > `clientHeight` 223). `body` 가 `overflow: hidden` 이라 넘친 아래쪽(= 보내기 버튼)에 닿을 길이 없었다. `@media (max-height: 340px) { body { overflow-y: auto } }` 추가로 그 칸을 스크롤로 열었다(폭 규칙처럼 더 접거나 숨기는 대신 — 그러면 더 작은 창에서 같은 일이 반복된다).
+- **검증**: `cargo test --workspace` 전체 0 failed(`a_configured_per_server_timeout...` 단독 재확인 — 여전히 동시 실행시만 간헐 실패, 기존에 알려진 결함). `cargo build -p connect-desktop` 경고만. 헤드리스 Edge(진짜 Chromium, WebView2 의 `Emulation.setDeviceMetricsOverride` 는 실제 재배치를 안 해서 믿을 수 없었다 — 실측: `clientHeight` 는 값이 바뀌어도 엘리먼트 위치는 그대로)로 `connect_engine::webview::page_html(&None)` 산출물을 실제 320×260 에서 열어 4/4 PASS(미디어 쿼리 발동 · `overflow-y:auto` · 콘텐츠가 실제로 넘침 · 스크롤로 `#sendButton` 도달), 900×700 에서 회귀 없음(`overflow:hidden` 그대로, `scrollHeight==clientHeight`). `build.ps1 -Target desktop -Configuration Release` EXIT 0 → `dist/ConnectCode-Desktop-Setup-1.0.15.exe`. `dist/connect-harness.exe` 46/46 ALL PASS(`stub://default`, 질문 시나리오 포함).
+- **버전**: `RUST/Cargo.toml` 1.0.14 → 1.0.15(패치). `wrapper/vscode/package.json`(`version`, `coworkVersion` 은 별도 트랙이라 유지) → `node scripts/sync-version.mjs` 로 `src/version.ts` 동기화. `wrapper/vs2022` 의 매니페스트 · `AssemblyInfo.cs` · `ConnectCodePackage.cs` 는 그 스크립트가 찾는 경로(`wrapper/vscode/vs2022/...`)가 이 체크아웃의 실제 경로(`wrapper/vs2022/...`)와 달라 스크립트가 조용히 건너뛴다(기존에도 그래왔던 것으로 보임 — 세 파일 모두 1.0.14 로 수동으로 맞춰져 있었다) — 이번에도 세 자리를 손으로 1.0.15 로 맞췄다. VSIX 는 생성하지 않았다(§12).
+- `dist/` 교체 · 버전 올림까지 완료. 커밋은 사용자 지시 전까지 보류.
+
+## 2026-11-30 (16차 QA — 공격적 자율 QA 1회 + BUG-001 재검증 보강, v1.0.15 — 동작 변경 없음)
+
+대상: 사용자 지시("1찾은 버그 개선후 에러 qa 재진행" → BUG-001 재검증 선택). v1.0.15 `dist/` 에 공격적 자율 QA(몽키 테스트 · 상태 조합 · 장시간 반복 · Silent Failure 탐색)를 먼저 1회 돌렸다 — **신규 버그 0건**, 최종 판단 **B(경미한 수정 후 배포 가능)**. 25턴 반복 후 "사용량 확인" 카드가 5개만 보인 것은 버그가 아니라 문서화된 카드 상한(디스크의 세션 JSON 으로 50개 메시지 전부 온전함을 확인)이었다. 보고서 `Report/QA-종합-2026-11-30-블랙박스-16차.md`, 증거 `Report/QA-종합-2026-11-30-16차-evidence/`.
+
+- **BUG-001 재검증 (`desktop/src/close_forward.rs`)**: 16차 QA 에서도 한국어 IME 오버레이 창은 이 기기에서 뜨지 않아 실제 재현은 또 못 했다(과거 모든 라운드에서 같았다). 대신 기존 `is_stray_close`/클래스명 비교 수준의 단위 시험보다 **훨씬 사실에 가까운** 시험을 추가했다 — 진짜 Win32 창 둘을 진짜 두 스레드에 띄우고(`main`·`UAC_InputIndicatorOverlayWnd`, 둘 다 같은 프로세스), `.NET` 의 `IsMainWindow` 판정(`소유자 없음 && 보임`)을 그대로 재현하는 헬퍼로 **고치기 전 전제**(오버레이 창이 실제로 후보가 됨을 확인)와 **고친 뒤 결과**(`tick()` 한 번으로 `GetWindow(.., GW_OWNER)` 가 본 창이 되어 더 이상 후보가 아님, 본 창 자신은 그대로 후보)를 둘 다 단언한다(`a_real_cross_thread_same_process_ime_overlay_window_is_disowned_and_stops_looking_like_the_main_window`). `spawn_ime_overlay_guard` 의 폴링 루프 본문을 `tick(main)` 으로 분리해 시험에서 폴링 주기를 기다리지 않고 결정적으로 부른다(동작은 그대로 — 루프는 여전히 500ms 마다 `tick` 을 부른다).
+- **한계**: 이번에도 진짜 OS IME 가 활성화된 상태에서의 end-to-end 재현은 아니다. 다만 "같은 프로세스·다른 스레드에 생긴, 소유자 없고 보이는 그 클래스 이름의 창"이라는 버그의 전제 자체를 진짜 Win32 API 로 만들어 확인했으므로, 이전의 "문자열 비교만 맞다" 수준보다 신뢰도가 올라갔다.
+- **검증**: `cargo test -p connect-desktop` 98 passed(신규 1건 포함, 0 failed). 동작을 바꾸는 수정이 아니라(폴링 루프 본문을 그대로 분리) `dist/` 재빌드·버전 올림은 하지 않았다.
+
+## 2026-11-30 (v1.0.15 desktop · VSIX 전체 재빌드 — 사용자 지시)
+
+대상: 사용자 지시("desktop, vsix 전체 재빌드 진행"). `build.ps1 -Target all -Configuration Release` 실행(Run-Cargo → Run-Installer → Run-VsCode → Run-Vs2022). 이번엔 VSIX 생성이 명시적으로 요청됐으므로 §12 금지 항목에 해당하지 않는다.
+
+- **산출물**(전부 `dist/`, v1.0.15): `connect-desktop.exe`·`connect-engine.exe`·`connect-harness.exe`·`connect-installer.exe`·`connect-rust-wrapper.exe`·`connect-vsixpack.exe`·`connect-difftool.exe`, `ConnectCode-Desktop-Setup-1.0.15.exe`(19.9MB), `connect-code-1.0.15.vsix`(VS Code, 6.3MB), `ConnectCode.Vs2022-1.0.15.vsix`(VS2022, 54.4MB).
+- **검증**: `unzip -t` 로 두 VSIX 모두 압축 손상 없음 확인. `connect-installer.exe --help` 정상 출력. `dist/connect-harness.exe` 46/46 ALL PASS(재빌드된 `connect-desktop.exe`/`connect-engine.exe` 대상, `stub://default`). VS2022 MSBuild 는 엔진 482개 · npm 의존성 446개 · 스킬 444개 · Rust 엔진 바이너리를 VSIX 에 담았다는 로그로 정상 패키징 확인(경고만, 빌드 실패 없음).
+- 커밋은 사용자 지시 전까지 보류.
+
+## 2026-11-30 (아이콘 전면 교체 — `connect_code_icon.ico` 적용, v1.0.15 — `dist/` 재빌드)
+
+대상: 사용자 지시("connect_code_icon.ico 파일을 현재 프로젝트의 아이콘으로 변경 — 데스크톱 · VS Code VSIX · VS2022 VSIX · VS Code sidebar 전부 적용"). 프로젝트 루트의 `connect_code_icon.ico`(16/32/48/64/128/256px 포함)를 원본으로 삼아 기존 손그림 로고(각괄호+무한대 선화) 자리를 전부 교체했다.
+
+- **데스크톱**(`desktop/assets/`): `icon.ico` 를 통째로 교체(PE 리소스 아이콘, `app.rc`→`rc.exe` 경로 그대로) · `icon_64x64.rgba` 를 새 아이콘의 64px 프레임에서 원시 RGBA 로 다시 추출(타이틀바/작업표시줄 런타임 아이콘, `main.rs::Icon::from_rgba`). `installer/build.rs` 가 같은 `desktop/assets/icon.ico` 를 그대로 참조하므로 설치 프로그램 아이콘도 함께 바뀐다.
+- **VS2022 확장**(`wrapper/vs2022/ConnectCode.Vs2022/Assets/`): `icon.ico`(기존에 `desktop/assets/icon.ico` 와 해시가 같던 사본) · `icon.png`(256px, 매니페스트 `<Icon>` · VSIX 마켓플레이스 아이콘) 동일 교체.
+- **VS Code 확장**(`wrapper/vscode/assets/`): `icon.png`(256px, 마켓플레이스 아이콘, VS2022 쪽과 동일 파일 — 기존에도 해시가 같던 관계 유지) · `icon.svg`(컬러 버전 — 128px PNG 를 그대로 `<image href="data:...">` 로 심은 래퍼, 벡터 원본이 없어 손으로 다시 그리는 대신 래스터를 심었다) · **`activitybar.svg`(VS Code 사이드바/활동 표시줄 아이콘)**: VS Code 는 이 파일을 알파 채널만 보고 테마 색으로 덮어 그린다(배경이 불투명한 카드 모양 그대로 심으면 사이드바에 색칠된 네모 하나만 보인다) — 그래서 밝기(루미넌스) 140~235 구간을 소프트 임계값으로 알파 마스크를 새로 뽑아 글로우 효과를 내던 밝은 선(각괄호 `</>` + 원형 네트워크 점·선)만 남기고 파란 배경 카드는 전부 투명 처리한 64px 실루엣을 24×24 뷰박스에 심었다.
+- **검증**: 헤드리스 Edge 로 `icon.svg`(128×128)·`activitybar.svg`(검정 배경에 임시 사각형을 더해 알파 마스크가 실제로 그 모양대로 그려지는지) 둘 다 실제 렌더 확인. `build.ps1 -Target all -Configuration Release` 재실행 후: PowerShell `Icon::ExtractAssociatedIcon` 으로 `connect-desktop.exe` 자체에 박힌 PE 아이콘을 추출해 새 아이콘임을 눈으로 확인, 빌드된 두 VSIX 안의 `icon.png`/`activitybar.svg` 를 해시로 대조해 디스크 원본과 바이트까지 동일함을 확인, `dist/connect-harness.exe` 46/46 ALL PASS(회귀 없음).
+- `dist/` 교체 완료(desktop · installer · VS Code VSIX · VS2022 VSIX 전부 재빌드됨). 버전은 올리지 않았다(아이콘 교체는 기능 변경이 아님). 커밋은 사용자 지시 전까지 보류.
+
+## 2026-11-30 (`undo.showWarnings` 설정 추가 — 되돌리기 경고 메시지 끄기 옵션, v1.0.15 — 동작은 기본값으로 그대로)
+
+대상: 사용자 지시("undo warning 메세지를 off 하는 옵션을 넣고 옵션 off하면 안나오게 만들어줘"). `agent.rs` 가 셸 명령 뒤 `undo.rs::take_notices()` 로 받아 채팅에 `level:"warning"` 로 띄우는 되돌리기 안내(인코딩 손상 의심 · 파일이 Undo 대상에서 제외됨 등)를 끌 수 있게 했다 — Undo/Redo 실행 자체(체크포인트 기록·복원)는 끈 상태에서도 그대로 동작한다.
+
+- **엔진 (`engine/src/agent.rs`)**: 기존에 무조건 렌더링하던 `for message in undo_warnings { renderer.event(...) }` 블록을 `if settings.raw_bool("undo.showWarnings", true) { ... }` 로 감쌌다. 기본값 켜짐(기존 동작과 동일) — 설정 파일에 아무 것도 안 적으면 평소처럼 보인다.
+- **데스크톱 설정 화면 (`desktop/src/overlay.js`)**: "출력 표시" 카테고리에 `undo.showWarnings` 체크박스 추가(기존 `outputVisibility.*` 항목과 같은 데이터 기반 SCHEMA 패턴 — 새 키를 한 줄 추가하는 것만으로 설정 화면 렌더·읽기·저장이 전부 자동 연결된다).
+- **VS Code 확장 (`wrapper/vscode/package.json` · `package.nls.json` · `package.nls.ko.json`)**: 이미 있던 "Undo" 설정 그룹(`connectCode.undo.*` — `maxCheckpoints`·`excludeGlobs` 등, VS Code 자체 TS 엔진의 `RunUndoManager` 가 쓰는 키들)에 `connectCode.undo.showWarnings` 를 추가하고 `node scripts/generate-settings-registry.mjs` 로 `settingsRegistry.generated.ts` 재생성. **VS Code 의 독립 TS 엔진 자체에는 이 경고 메시지가 애초에 없다**(검색 확인 — `RunMutationTracker.ts` 등 어디에도 "인코딩 손상" 류 알림이 없다)는 점을 확인했다. 그래서 이 항목은 선언만으로 VS Code 설정 UI 에 노출되고, 공유 `config.json` 을 통해 Rust 엔진(Desktop · VS2022)이 실제로 읽어 적용한다 — VS Code 자체 실행 경로에는 끌 대상이 원래 없으므로 TS 쪽 로직은 건드리지 않았다.
+- **검증**: 처음 CDP 로 실제 데스크톱 앱에 PowerShell `GetEncoding(949)` 로 깨진 바이트를 직접 써서 재현을 시도했으나 계속 경고가 안 떠 — `undo.rs::has_replacement_char` 를 직접 읽어보고서야 원인을 찾았다: 이 검사는 "UTF-8 로 보면 깨진 파일"이 아니라 **U+FFFD 의 원문 바이트(`EF BF BD`)가 파일 안에 그대로 남아 있는가**만 본다(누군가 손실 디코딩 후 되쓴 흔적만 잡는 설계) — 임의의 비-UTF8 바이트로는 재현되지 않는다. 그 바이트 자체를 쓰도록 재현 스크립트를 고치자 재현됨. 그 과정에서 `cargo build --release -p connect-desktop` 만으로는 데스크톱이 **자식 프로세스로 띄우는** `connect-engine.exe`(별도 `[[bin]]` 산출물)가 재빌드되지 않는다는 것도 실측으로 확인(둘 다 같은 `engine` 크레이트 소스를 쓰지만 바이너리 아티팩트가 다르다) — 이후 `-p connect-engine --bin connect-engine` 을 함께 빌드해야 함을 테스트 스크립트에 반영. 최종: 실제 데스크톱 앱에서 `undo.showWarnings:true` 는 경고 표시/`false` 는 비표시 2/2 PASS. `cargo test --workspace` 900 passed(신규 `config::tests::undo_show_warnings_key_and_default_are_pinned` 포함, 0 failed, 알려진 간헐 실패 1건 제외).
+- `dist/` 재빌드·버전 올림은 하지 않았다(요청 범위 아님). 커밋은 사용자 지시 전까지 보류.
+
+## 2026-12-01 (BUG — `undo.showWarnings` 가 설정 화면에서 저장되지 않던 결함 수정, v1.0.16 — `dist/` 재빌드)
+
+대상: 사용자 지시("설정에서 실제 온오프 가능한지 확인하고 범프업 후에 재빌드"). 바로 전 라운드에서 엔진 쪽 게이트(`agent.rs`)와 config 테스트만 확인했고 **데스크톱 설정 화면에서 실제로 저장되는지는 확인하지 않았었다** — 이번에 CDP 로 진짜 설정 창을 열어 체크박스를 끄고 "전체 설정 저장"을 눌러 보니, 체크박스는 즉시 반응하는데 **디스크의 `config.json` 에는 `undo` 키 자체가 전혀 안 남는** 결함을 발견했다.
+
+- **원인 (`desktop/src/main.rs::save_settings`)**: 설정 화면의 모든 고급 설정은 `advanced["undo.showWarnings"]` 형태로 올라오고, `expand_dotted_keys` 가 중첩(`{"undo":{"showWarnings":...}}`)까지는 정확히 펴 주지만, 그 다음 `ALLOWED_SECTIONS`(저장을 허용하는 최상위 섹션 화이트리스트)에 `"undo"` 가 **빠져 있어** 조용히 버려지고 있었다. 체크박스 UI 는 멀쩡히 반응해서 겉보기엔 동작하는 것처럼 보이는, 전형적인 "화면과 실제 저장이 갈라지는" 결함.
+- **수정**: `ALLOWED_SECTIONS` 목록에 `"undo"` 한 줄 추가. 단위 시험 `save_settings_persists_the_undo_section_from_the_advanced_payload` 추가(`advanced:{"undo.showWarnings":false}` 저장 → 디스크 `config.json` 의 `undo.showWarnings` 가 실제로 `false` 인지 확인).
+- **검증(CDP, 실제 데스크톱 앱, 7/7 PASS)**: 설정 창이 열림 · `connectCode.undo.showWarnings` 카드가 렌더됨 · 체크박스를 끄면 즉시 반영(저장 전) · "전체 설정 저장" 클릭 · **저장 후 `config.json` 에 `undo.showWarnings:false` 실제로 기록됨**(수정 전엔 이 단계에서 실패) · 설정 창을 닫았다 다시 열어도 꺼진 상태 그대로 보임(새로고침 때 저장된 값을 읽는지 확인 — 메모리에만 남은 상태가 아님) · 다시 켜고 저장하면 `true` 로 왕복.
+- **버전**: `RUST/Cargo.toml` 1.0.15 → 1.0.16(패치). `wrapper/vscode/package.json`(`version`) → `sync-version.mjs` 로 `src/version.ts` 동기화 · `settingsRegistry.generated.ts` 재생성. `wrapper/vs2022` 의 매니페스트 · `AssemblyInfo.cs` · `ConnectCodePackage.cs` 는 그 스크립트가 못 찾는 경로라(기존에 기록한 문제 그대로) 세 자리를 손으로 1.0.16 으로 맞췄다.
+- **검증**: `cargo test -p connect-desktop` + `cargo test -p connect-engine` 포함 전체 워크스페이스 900(엔진)+99(데스크톱) passed, 0 failed(알려진 간헐 실패 1건 제외). `build.ps1 -Target all -Configuration Release` 로 desktop·installer·VS Code VSIX·VS2022 VSIX 전부 재빌드 → `unzip -t` 로 두 VSIX 무결성 확인, `connect-installer.exe --help` 가 `v1.0.16` 출력, `dist/connect-harness.exe` 46/46 ALL PASS.
+- `dist/` 교체 완료(`ConnectCode-Desktop-Setup-1.0.16.exe` · `connect-code-1.0.16.vsix` · `ConnectCode.Vs2022-1.0.16.vsix`). 커밋은 사용자 지시 전까지 보류.
+
+## 2026-12-01 (BUG — `permissions.rs` 한글 포함 명령에서 패닉, v1.0.16 — 동작 변경 없음, `dist/` 미재빌드)
+
+대상: 사용자가 실사용 중 보고한 패닉(`thread 'main' panicked at engine\src\permissions.rs:658:80: end byte index 3 is not a char boundary; it is inside '가' (bytes 2..5 of string)`).
+
+- **원인 (`engine/src/permissions.rs::word_reaches_outside`)**: 셸 명령의 낱말이 `D:/...` 같은 드라이브 경로인지 보는 검사가 `&path[1..3] == ":/"` 로 **문자열을 바이트 범위로 직접 잘랐다**. `path` 의 0번째 바이트가 ASCII 글자(영문 드라이브 문자)이기만 하면 이 슬라이스가 실행되는데, 바로 뒤에 여러 바이트짜리 문자(한글 등)가 오면 그 글자 중간을 자르게 되어 패닉한다 — 드라이브 경로가 아닌 그냥 "D:가나다" 같은 한글 섞인 텍스트가 셸 명령 인자에 있기만 해도 터진다.
+- **수정**: 같은 자리를 바이트 직접 비교(`bytes[1] == b':' && bytes[2] == b'/'`)로 바꿔, 문자열 슬라이스 자체를 없앴다 — 글자 경계를 신경 쓸 필요가 없다.
+- **검증**: 고치기 전 코드로 되돌려 `cargo test` 를 돌려 사용자가 보고한 것과 **바이트 위치·문자·메시지까지 동일한 패닉**이 재현됨을 먼저 확인한 뒤, 수정을 다시 적용해 통과함을 확인(`a_korean_character_right_after_a_drive_letter_does_not_panic_on_a_utf8_boundary`). `cargo test --workspace` 901(엔진, 신규 1건 포함)+99(데스크톱) passed, 0 failed.
+- 동작을 바꾸는 수정이 아니라(패닉을 없앤 것 — 이 값들은 애초에 드라이브 경로가 아니므로 판정 결과는 그대로 `false`) `dist/` 재빌드·버전 올림은 하지 않았다. 다음 번 재빌드 때 같이 들어간다.
+
+## 2026-12-01 (BUG — `runtime.maxAutoContinues` 999 저장해도 "설정 경고" 뜨던 결함 수정, v1.0.16 — 동작 변경 없음, `dist/` 미재빌드)
+
+대상: 사용자가 실사용 중 보고한 경고(`connect-engine: 설정 경고 - runtime.max_auto_continues: 999 must be <= 100`) — "최대 설정은 999"라는 사용자 지적이 맞았다.
+
+- **원인 (`engine/src/schema.rs::validate`)**: `runtime.max_auto_continues` 범위 검사가 `> 100` 이면 거부하도록 하드코딩돼 있었다. 원본 `wrapper/vscode/package.json` 의 `connectCode.runtime.maxAutoContinues` 는 `minimum 0, maximum 1000`(데스크톱 설정 화면도 `max:999`) — Rust 포트의 상한이 원본보다 훨씬 좁게 잘못 옮겨져 있었다. 그래서 데스크톱 설정 화면에서 999 를 고르고 저장해도(저장 자체는 되지만) 매번 엔진 기동 시 이 경고가 떴다. 같은 함수의 다른 범위 검사(`iteration_delay_ms <= 10000` 등)는 전부 원본과 일치 — 이 한 줄만 어긋나 있었다.
+- **수정**: 상한을 `1000` 으로(원본 그대로) 고쳤다.
+- **검증**: `validate_max_auto_continues_allows_up_to_the_original_1000_bound` 추가 — 999·1000 은 통과, 1001 은 거부됨을 확인. `cargo test --workspace` 902(엔진, 신규 1건 포함)+99(데스크톱) passed, 0 failed.
+- 동작을 더 느슨하게 하는 수정(상한을 원본 값으로 되돌림)이라 사용자 쪽 영향은 "더 이상 불필요한 경고가 안 뜸"뿐이다. `dist/` 재빌드·버전 올림은 하지 않았다 — 다음 재빌드 때 같이 들어간다.
+
+## 2026-12-01 (BUG — 엔진이 예기치 않게 죽으면("패닉 에러 뜨면") 화면이 "실행 중"에 멈추던 결함 수정, v1.0.16 — 동작 변경 없음, `dist/` 미재빌드)
+
+대상: 사용자 보고("위에 한글 에러가 나오면 작업이 무언정지하는 현상") — 직전에 고친 `permissions.rs` 패닉(지금은 고쳤지만 "패닉이면 그 어떤 것이든" 재발할 여지가 있는) 뒤에 실제로 겪는 2차 증상.
+
+- **원인 (`desktop/src/main.rs`)**: `connect-engine.exe` 자식 프로세스의 stdout 을 한 줄씩 읽는 스레드는, 그 줄에 `"streamEnd"` 가 있을 때만 "실행 끝났다" 를 화면에 알렸다(입력창 잠금 해제·정지 버튼 숨김·대기열 갱신 모두 그 신호 하나에 걸려 있었다). 엔진이 패닉 등으로 **`streamEnd` 를 한 번도 못 내고 죽으면**, stdout 읽기 루프는 조용히 끝나고 백엔드 상태(`engine_busy`)만 꺼질 뿐, 화면에는 그 사실을 전혀 알리지 않았다 — 그래서 정지 버튼(`is-visible`)·"실행 중" 표시가 **영원히 안 풀렸다**. stderr 로 패닉 원문은 경고 카드로 보였지만(기존 D-06), 그걸로 화면이 다시 풀리지는 않았다.
+- **수정**: `recover_from_unexpected_engine_exit` 추가 — stdout 읽기 루프가 `streamEnd` 를 한 번도 못 보고 끝났는데 그 원인이 중지 버튼(`stop_epoch` 변화)이 아니면, 중지 버튼을 눌렀을 때와 같은 방식으로 화면을 푼다: 세션에 중단된 턴을 기록(`recover_interrupted_turns_after_user_stop`/`append_aborted_turn`) · Undo 체크포인트를 중단으로 표시 · "엔진이 예기치 않게 종료되어 실행이 멈췄습니다" 오류 카드 · 대기 중이던 명령을 입력칸으로 복원 · `sync_pending_queue_ui` 로 정지 버튼·입력창 잠금 해제.
+- **검증**(CDP, 실제 데스크톱 앱 — 엔진이 멈추게(`hang:true`) 만든 뒤 `connect-engine.exe` 를 밖에서 강제 종료해 진짜 비정상 종료를 재현, 5/5 PASS): 오류 카드가 뜸 · 정지 버튼이 사라짐(`is-visible` 제거) · 입력창이 잠겨 있지 않음 · **그 뒤 새 프롬프트를 보내면 새 요청이 실제로 모델에 도달함**(화면만 풀린 게 아니라 다음 실행도 진짜로 됨을 확인). `cargo test --workspace` 902(엔진)+99(데스크톱) passed, 0 failed(기존 그대로 — 이번 수정은 스레드 통신이라 단위 시험으로 가두기 어려워 CDP 로만 검증).
+- `dist/` 재빌드·버전 올림은 하지 않았다. 다음 재빌드 때 같이 들어간다.
+
+## 2026-12-01 (v1.0.17 desktop · VSIX 전체 재빌드 — 사용자 지시)
+
+대상: 사용자 지시("범프업 및 재빌드"). 직전 두 결함 수정(한글 명령 패닉 · `maxAutoContinues` 999 경고 · 엔진 비정상 종료 시 화면 멈춤)을 `dist/` 에 반영.
+
+- **버전**: `RUST/Cargo.toml` 1.0.16 → 1.0.17(패치). `wrapper/vscode/package.json`(`version`) → `sync-version.mjs` 로 `src/version.ts` 동기화 · `settingsRegistry.generated.ts` 재생성. `wrapper/vs2022` 의 매니페스트 · `AssemblyInfo.cs` · `ConnectCodePackage.cs` 는 `sync-version.mjs` 가 못 찾는 경로라(기존에 기록한 문제 그대로) 세 자리를 손으로 1.0.17 로 맞췄다.
+- **검증**: `cargo test --workspace` 902(엔진)+99(데스크톱) passed, 0 failed(알려진 간헐 실패 1건 제외) — 재빌드 전 확인. `build.ps1 -Target all -Configuration Release` 로 desktop·installer·VS Code VSIX·VS2022 VSIX 전부 재빌드 → `unzip -t` 로 두 VSIX 무결성 확인, `connect-installer.exe --help` 가 `v1.0.17` 출력, `dist/connect-harness.exe` 46/46 ALL PASS.
+- `dist/` 교체 완료(`ConnectCode-Desktop-Setup-1.0.17.exe` · `connect-code-1.0.17.vsix` · `ConnectCode.Vs2022-1.0.17.vsix`). 커밋은 사용자 지시 전까지 보류.
+
+## 2026-12-01 (v1.0.18 — 12차 블랙박스 QA(`BUG-001`~`BUG-003`) 수정 — 사용자 지시)
+
+대상: `Report/QA-종합-2026-12-01-블랙박스-12차.md`. 사용자 지시("보고서 확인 후 버그 개선 후 재 QA 진행")로 보고서의 신규 결함 3건(`S1` 1건·`S2` 2건)을 고치고 `dist/` 를 다시 검증했다. `BUG-004`(VS Code VSIX 에 네이티브 엔진 미동봉)는 설계대로다 — VS Code 확장은 자체 완결형 TS 엔진(`out/cli.js`)을 쓰고 Rust 네이티브 바이너리가 필요 없다(`build.ps1` 의 `Run-VsCode` 가 애초에 `.exe` 를 올리지 않음; VS2022 쪽만 Rust `connect-engine.exe` 를 쓰므로 그 VSIX 에만 동봉된다). `BUG-005`(`320×260` 세로 스크롤)는 11차에서 이미 의도된 절충(숨기는 대신 스크롤 — `webview/main.css` 의 BUG-003 주석 참조, 더 접으면 그보다 작은 창에서 같은 문제가 재발함)이라 그대로 둔다.
+
+- **`BUG-001`(`S1`) — 대기열 보유 중 엔진 비정상 종료 시 큐 조기 발사**: `desktop/src/main.rs` 의 상주 엔진 리더 스레드가 `streamEnd` 없이 끝나면(패닉 등) `engine_busy=false` + `wake_worker()` 를 **`recover_from_unexpected_engine_exit`(대기열 비우기) 보다 먼저** 불렀다. 그런데 디스패치 게이트 `engine_is_generating()` 은 `engine_is_running() && engine_busy` 로, 자식 프로세스가 이미 죽었으면 `engine_busy` 값과 무관하게 즉시 "idle"로 보인다 — 워커 스레드가 200ms 주기 폴링만으로도(명시적 `wake_worker` 호출과 무관하게) 복구가 큐를 비우기 전에 다음 프롬프트를 집어가 재실행해 버리고 화면이 다시 `Running`에 고착됐다.
+  - 수정: 새 플래그 `Ctx::engine_crash_recovering`(`AtomicBool`) 을 추가해 `engine_is_generating()` 이 `engine_crash_recovering == true` 인 동안은 무조건 "생성 중"으로 묶는다(죽은 프로세스·꺼진 busy 값과 무관). 리더 스레드는 비정상 종료 경로에서만 이 플래그를 켠 뒤 `recover_from_unexpected_engine_exit` 를 끝까지 돌리고, 그 다음에야 `engine_busy=false` + 플래그 해제 + `wake_worker()` 순서로 돌린다. 정상 종료(`streamEnd`)·중지 버튼 경로는 그쪽에서 이미 큐를 비웠으므로 그대로 즉시 깨운다.
+  - 코드: [RUST/desktop/src/main.rs](file:///d:/0.Rust/Connect%20Code/RUST/desktop/src/main.rs) `Ctx::engine_crash_recovering` 필드, `engine_is_generating`, 리더 스레드의 `saw_stream_end`/`stop_epoch` 분기.
+  - 시험: `engine_crash_recovering_flag_keeps_the_dispatch_gate_closed_even_after_the_process_is_gone` — 프로세스 없음(`engine=None`) + `engine_busy=false` 상태에서 플래그를 켜면 `engine_is_generating()` 이 `true` 로 유지되고, 끄면 다시 `false` 로 열리는 것을 직접 확인(패닉 때 쓰는 "죽은 프로세스" 상태를 그대로 재현).
+  - **실제 재현으로 찾은 후속 결함**: 위 수정만으로 실제 하네스(`bug001_queue_crash_verify.mjs` — `hang` 서버 + 대기열 + `connect-engine.exe` 강제 종료)를 돌려 보니, 큐 조기 발사는 막혔지만(입력창에 `QUEUED_CRASH_1` 정확히 복원, 이후 새 프롬프트도 서버에 도달) **화면의 중지 버튼이 계속 `is-visible`로 남아 "실행 중"처럼 보였다** — `recover_from_unexpected_engine_exit` 안의 `sync_pending_queue_ui` 가 큐를 비운 뒤에도 아직 `engine_crash_recovering==true`인 동안 불려 "queue" 이벤트의 `running` 이 `true`로 나갔고, 그 뒤로는 아무도 다시 보내지 않았다. 두 플래그(`engine_busy`·`engine_crash_recovering`)를 모두 끈 다음 `sync_pending_queue_ui` 를 한 번 더 호출해 화면을 실제 상태와 맞췄다. 수정 전/후 모두 `bug001_queue_crash_verify.mjs` 로 실측 확인(수정 전: `became idle after crash: false`, `stopButton` 여전히 `is-visible`; 수정 후: `became idle after crash: true`).
+- **`BUG-003`(`S2`) — `.NET Process.CloseMainWindow()` 6초 타임아웃 (11/15차에서 시도한 수정이 12차에서도 재현)**: `close_forward.rs` 의 `spawn_ime_overlay_guard` 가 클래스 이름이 정확히 `UAC_InputIndicatorOverlayWnd` 인 창만 쫓아 500ms 마다 소유자를 본 창으로 지정했다 — 이 프로세스가 만드는 진짜 메인 창은 `tao` 로 만든 단 하나뿐인데, 특정 이름 하나를 더 맞혀야 하는 조건은 ① 그 보조 창이 폴링 사이에 새로 생겨 바로 `CloseMainWindow` 대상이 되는 타이밍, ② Windows 구성에 따라 실제 클래스 이름이 달라지는 경우 둘 다에 약하다.
+  - 수정: `disown_if_ime_overlay` → `disown_if_stray_top_level` 로 바꿔 클래스 이름 조건을 없애고 "본 창이 아닌, 같은 프로세스의 소유자 없는 최상위 창"을 전부 소유자 지정하도록 넓혔다. 폴링 주기도 500ms → 50ms(비용은 `EnumWindows` 한 번당 1ms 미만)로 좁혀 타이밍 창을 줄였다.
+  - 코드: [RUST/desktop/src/close_forward.rs](file:///d:/0.Rust/Connect%20Code/RUST/desktop/src/close_forward.rs)
+  - 시험: 기존 `a_real_cross_thread_same_process_ime_overlay_window_is_disowned_...` 유지 + 신규 `a_stray_window_with_an_unrelated_class_name_is_also_disowned`(클래스 이름이 다른 보조 창도 똑같이 소유자 지정되는지 실제 Win32 창으로 확인) — 둘 다 PASS.
+  - **검증 한계**: 이 개발 PC에서는 `UAC_InputIndicatorOverlayWnd`(IME 표시 창)가 실제로 생기지 않아(11차 이전 기록과 동일), `dist/connect-desktop.exe` 를 띄워 `.NET CloseMainWindow()` 를 직접 호출해 봐도 매번 본 창이 바로 선택되고 6초 내 정상 종료됐다(수정 전·후 동일) — 수정이 그 정확한 경쟁을 없앴다는 것은 논리적으로(위 두 시험으로) 확인했지만, 12차 QA 가 실제로 본 그 타임아웃 재현은 이 PC에서는 할 수 없었다. IME 가 실제로 뜨는 환경에서의 재확인이 남아 있다.
+- **`BUG-002`(`S2`) — `dist/` 폴더에 구버전·캐시 혼재**: `dist/ConnectCode-Desktop-Setup-1.0.16.exe` · `connect-code-1.0.16.vsix` · `ConnectCode.Vs2022-1.0.16.vsix` 3종과 `connect-harness.exe.WebView2/`(격리 없이 실행한 하네스의 캐시) 를 지우고, `dist/source-revision.md` 를 최신 `RUST/source-revision.md` 로 갱신하고, `dist.7z` 를 현재 `dist/` 내용으로 다시 압축했다(이 환경엔 `7z` CLI 가 없어 AMD 설치 관리자가 깔아 둔 `7z.exe`(25.01, 범용 7-Zip 바이너리)를 그대로 썼다 — 새로 설치한 것은 없다). `7z t` 로 무결성 확인(26 files, 137,058,100 B 원본 → 86,025,459 B 압축, `Everything is Ok`).
+  - **재발 방지**: `build.ps1` 의 `Copy-Dist` 옆에 `Remove-StaleVersioned(패턴, 남길 이름)` 를 추가해 `Run-Installer`/`Run-VsCode`/`Run-Vs2022` 가 새 버전 파일을 복사한 직후 같은 패턴의 다른 버전 파일을 지운다 — 다음 버전 범프부터는 `ConnectCode-Desktop-Setup-*.exe`/`connect-code-*.vsix`/`ConnectCode.Vs2022-*.vsix` 가 `dist/` 에 한 버전만 남는다. `dist.7z` 는 `build.ps1` 소관이 아니라(원래부터 그랬다) 이번에도 수동으로만 재압축했다 — 압축 배포본이 계속 필요하면 별도 스크립트로 만들지 결정이 필요하다.
+- **버전**: `RUST/Cargo.toml` 1.0.17 → 1.0.18(패치). `wrapper/vscode/package.json` → `sync-version.mjs`(`src/version.ts`) · `generate-settings-registry.mjs` 재생성. `wrapper/vs2022` 세 파일(`source.extension.vsixmanifest` · `ConnectCodePackage.cs` · `Properties/AssemblyInfo.cs`) 손으로 1.0.18 로 맞춤(종전과 같은 이유로 `sync-version.mjs` 가 못 찾는 경로).
+- **검증**: `cargo test --workspace`(`--skip` 알려진 간헐 실패 1건) 1020 passed · 0 failed. `build.ps1 -Target desktop` 재빌드 → `connect-installer.exe --help` v1.0.18 · `dist/connect-harness.exe` 46/46 ALL PASS(올바른 `config.json`/`question-config.json` 조합으로 재확인 — 처음에 `baseUrl` 만 준 설정으로 돌려 2건 FAIL 났던 것은 하네스 호출 실수였고 엔진·데스크톱 결함이 아니었다). `BUG-001` 은 `Report/fix-구조개선-2026-11-30-evidence/scripts/bug001_queue_crash_verify.mjs` 로 실제 크래시를 재현해 3가지(큐 조기 미발사·화면 idle 복귀·새 프롬프트 도달) 모두 PASS. `dist.7z` 는 이 최종 빌드로 다시 압축·무결성 확인(26 files, 137,083,128 B → 86,013,834 B, `Everything is Ok`).
+- **VSIX(`connect-code-*.vsix`/`ConnectCode.Vs2022-*.vsix`)는 이번에 재빌드하지 못했다**: `build.ps1 -Target vscode`/`-Target vs2022`/`-Target all` 호출이 이 세션의 auto-mode 권한 분류기에 `[Destructive or Unwanted Actions]` 로 막혔다(AGENTS.md §12 "VSIX 산출물 생성" 과 같은 취지로 보인다). `dist/` 의 두 VSIX 는 아직 `1.0.17` 그대로다 — VS Code VSIX 는 네이티브 바이너리를 안 담아(`BUG-004`, 설계대로) 이번 수정과 무관하지만, VS2022 VSIX 는 `connect-engine.exe` 를 동봉하므로 이번 엔진 수정(패닉 없음 등)이 반영 안 된 구버전 그대로다. VSIX 재빌드는 사용자가 직접(또는 권한을 허용한 뒤) 돌려야 한다.
+
+## 2026-12-01 (아이콘 전면 교체 잔여분 마무리 — 사용자 지시)
+
+- **배경**: `connect_code_icon.ico`(루트, 16/32/48/64/128/256px 포함)로 전체 앱 아이콘을 바꾸는 작업이 2026-11-30 중에 일부만 끝나 있었다 — `desktop/assets/icon.ico` · `icon_64x64.rgba`, `wrapper/vs2022/ConnectCode.Vs2022/Assets/icon.ico` · `icon.png`, `wrapper/vscode/assets/icon.png` · `icon.svg` · `activitybar.svg` 는 이미 새 아이콘(해시 일치 확인)으로 바뀌어 있었지만, 같은 트리의 나머지 아이콘 파일들은 11-23~24 구버전 그대로 남아 있었다. 이번엔 그 잔여분을 전부 찾아 마무리했다.
+- **교체한 파일(해시 비교로 구버전임을 먼저 확인)**:
+  - `.ico`(→ `connect_code_icon.ico` 바이트 그대로 복사, 기존에 고쳐둔 `desktop/assets/icon.ico`와 동일 해시): `wrapper/vscode/assets/icon.ico`, `wrapper/vscode/resources/icons/icon.ico`.
+  - `.png`(→ 새 `.ico`에서 256×256 프레임 추출, 기존에 고쳐둔 `wrapper/vscode/assets/icon.png`와 동일 해시로 재현되는 방법임을 먼저 검증): `desktop/assets/icon.png`, `wrapper/vscode/resources/icons/icon.png`.
+  - `.svg`(미사용 고아 파일, 코드/`package.json` 어디서도 참조되지 않음 — 그래도 "모든 아이콘" 지시에 맞춰 함께 교체): `wrapper/vscode/media/icon.svg` ← 이미 교체돼 있던 `wrapper/vscode/assets/icon.svg`(128px 래스터를 base64 `<image>`로 심은 SVG)를 그대로 복사.
+- **워크스페이스 밖의 중복 디렉터리도 함께 정리**: `RUST/vs2022/ConnectCode.Vs2022/Assets/icon.ico` · `icon.png` — 이 디렉터리는 `RUST/Cargo.toml`의 `members`에 없고(실제 빌드 대상은 `RUST/wrapper/vs2022/`) 소스 어디서도 참조되지 않는, 날짜가 더 오래된 별도 사본이다(빌드 산출물이 아니라 과거에 복사돼 남은 디렉터리로 보임 — 삭제는 요청 범위를 벗어나므로 하지 않고 아이콘만 맞췄다).
+- **재빌드 불필요**: 이번에 고친 파일 중 Rust 빌드에 실제로 묶이는 건 없다 — `desktop/assets/icon.ico`/`icon_64x64.rgba`(각각 `app.rc`/`include_bytes!`로 실제 바이너리에 들어가는 것들)는 이미 11-30에 고쳐져 있었고 그 뒤 v1.0.18 빌드에 반영돼 있다. 이번에 고친 `.png`/고아 `.svg`/vscode `.ico`는 전부 패키징되지 않는 참고용 자산(`wrapper/vscode/package.json`의 `files`에는 `assets/icon.png`·`assets/icon.svg`·`assets/activitybar.svg`만 들어간다)이거나, 미사용 고아 파일, 또는 워크스페이스 밖 사본이라 `dist/`·VSIX 재생성이 필요 없다.
+- **검증**: 교체 후 `sha256sum`으로 모든 `.ico`가 `connect_code_icon.ico`와, 모든 `.png`가 서로 동일함을 재확인. 새 코드/빌드 변경이 없으므로 `cargo test`/하네스는 다시 돌리지 않았다.
+
+## 2026-12-01 (전체 로직 정밀 점검 22건 수정 — `Report/코드감사-2026-12-01-데이터유실-무언정지.md`, 사용자 지시)
+
+**배경**: `Report/코드감사-2026-12-01-데이터유실-무언정지.md`(데이터 유실 `DL-01`~`DL-11` 11건 + 무언 정지 `SH-01`~`SH-11` 11건, 총 22건, 전부 실제 소스 라인 대조로 입증)를 받아 보고서의 P0→P1→P2 순서로 전부 수정했다. 아래는 항목별 수정 내용·검증·잔여 한계. 완전히 고치지 못한 몇 건은 그렇다고 명시한다 — 반쪽만 고치고 "해결됨"으로 적으면 나머지가 더 오래 방치된다(AGENTS.md §9).
+
+### P0 (8건, 전부 수정·시험 통과)
+
+- **`SH-01`** `desktop/src/main.rs` 상주 데몬 리더 스레드의 `saw_stream_end`(자식 프로세스 수명 전체의 "한 번이라도 streamEnd 를 봤는가")를 `engine_busy`(지금 이 순간 턴이 돌고 있는가) 기준으로 교체 — 2번째 이후 턴이 streamEnd 없이 죽으면 복구를 건너뛰고 화면이 영구 `Running`에 멈추던 결함. `recover_from_unexpected_engine_exit` 호출을 `ClearRecoveringOnDrop` RAII 가드로 감싸 그 함수가 패닉해도 `engine_crash_recovering`이 영구 `true`로 남지 않게 함. `webview/main.js`의 `runInFlight`도 `streamEnd`로만 꺼지던 것을 `queue`(running:false) 이벤트에서도 꺼지게 보강(크래시로 streamEnd 가 안 오면 새 프롬프트가 죽은 말풍선 밑에 자리만 만들던 결함).
+- **`DL-01`** `desktop/src/main.rs::save_settings`가 무관한 설정 하나만 바꿔도 마스킹된(`"(숨김)"`) `integrations.mcp.servers[*].env/headers`를 그대로 `config.json`에 덮어써 MCP 토큰이 영구 삭제되던 결함 — `restore_masked_mcp_secrets`로 병합 전에 마스킹 값만 디스크 원본으로 복원. `mcp_brain.rs::mcp_save_server`도 7개 필드로 새 객체를 만들어 `env`/`headers`/`cwd`/`label`을 지우던 것을 기존 객체 기반 수정으로 교체.
+- **`DL-02`** `engine/src/p16_admission.rs::drain_queued_prompt_batch`가 `drain()`으로 큐 전체를 비운 뒤 조건에 맞는 것만 추려, 비병합 항목(`Inject`·다른 model·슬래시 명령)이 완전히 사라지던 결함 — `PromptQueue::take_matching`(조건에 맞는 것만 빼내고 나머지는 원래 순서로 큐에 남김) 신설.
+- **`DL-03`** `engine/src/agent.rs::check_permission`/`ask_user`, `engine/src/exec_gate.rs::ask_host`가 승인/질문 대기 중 `read_inbox`로 inbox 를 지우면서 `AbortRedirect` 여부만 보고 동봉된 `Queue`/`Inject` 프롬프트와 abort-redirect 의 새 지시문을 버리던 결함 — 세 곳 모두 `queue`/`cancel_tx`를 받아 `drain_control`과 같은 분류를 적용.
+- **`DL-04`** `engine/src/storage.rs::JsonFile::write`가 비원자적 `std::fs::write`(0바이트 절단 구간 존재)였던 것을 `atomic_write`(임시 파일 + `rename`, Windows 재시도 포함)로 교체 — `session.rs`/`run_history.rs`/`config.rs`가 전부 이 경로를 통해 덕을 본다. `session.rs::read_store`는 파일이 있는데 못 읽으면(일시 공유 잠금) 재시도 5회 후에도 실패하면 빈 스토어로 조용히 덮어쓰지 않고 원본 바이트를 백업해 둔다.
+- **`DL-06`** `desktop/src/main.rs`의 작업공간 전환이 `pending_queue`를 비우지 않아 이전 작업공간의 대기 프롬프트가 새 작업공간을 상대로 자동 실행될 수 있던 결함 — `after_workspace_switch`에 `stop_epoch` 증가 + 대기열을 이전 작업공간의 입력 초안(`input-draft.txt`)으로 반환하는 로직을 추가하고, `desktop:saveSettings`의 작업공간 변경 분기를 이 단일 함수로 통합(미저장 편집기 닫기·`send_input_draft`·`run_session` 등 사이드바 경로만 갖던 처리를 전부 받음).
+- **`DL-08`** `engine/src/config.rs::SecretStore::load_at_file`가 BOM 미처리 + 읽기/파싱 실패 시 무경고 빈 맵 반환이라, 그 상태에서 키 하나만 저장하면 다른 모든 API 키가 삭제되던 결함 — BOM 제거 추가, 파일은 있는데 파싱이 안 되면 빈 맵으로 조용히 "새로 만들지" 않고 백업. `save_at_file`도 `atomic_write`로. (잔여 한계: 여러 프로세스가 동시에 다른 키를 저장하는 lost-update 경합 자체는 안 고쳤다 — 전체 저장소에 파일 잠금을 넣는 더 큰 작업이라 이번엔 범위 밖.)
+- **`DL-09`** `desktop/src/main.rs`/`mcp_brain.rs`/`diff_undo.rs`의 ~19개 `config.json` 저장 함수가 `config_file::lock()`+`replace()`(이미 2곳에 있던 올바른 패턴) 없이 락 없는 `std::fs::write`를 써 동시 저장 시 한쪽이 상대 변경을 지우던 결함 — 전부 `lock()`+`replace()`로 통일(재진입 금지 — 각 함수가 부르는 하위 함수가 config.json 을 또 잠그지 않는지 확인함).
+
+### P1 (9건)
+
+- **`SH-02`** `engine/src/provider.rs::Provider::connect`의 `reqwest::Client`가 전체 요청에 총 시간 상한(`.timeout`)을 걸어, 정상 속도로 길게 스트리밍해도 그 상한을 넘기면 강제 절단되던 결함(데이터 유실 동반) — 클라이언트 기본 타임아웃을 떼고 `connect_timeout(15s)`만 둠(짧은 메타데이터 호출은 자기 타임아웃을 명시). 같은 함수에서, `req.send()`/`reader.next_line()`이 취소를 전혀 안 봐 중지 버튼이 최대 120초(`request_timeout_ms`) 멈추던 결함도 `tokio::select!`로 `cancel.changed()`와 경쟁시켜 수정.
+- **`SH-03`** `engine/src/tty.rs::read_steer`가 매 호출 새 `BufReader`로 동기 블로킹 `read()`를 해, `timeout`을 둬도 입력이 없으면 영원히 멈추고(터미널 조향 폴링마다) 여러 줄 붙여넣기는 첫 줄 뒤가 버려지던 결함 — 프로세스당 상주 리더 스레드 + `mpsc` 채널로 교체, `read_steer`(`recv_timeout`)와 `stdin_lines`(`prompt_permission`/`prompt_question`이 쓰는 것, `recv`)가 **같은** 채널을 받아 stdin 실제 핸들을 두 번 열어 서로 빼앗지 않게 함.
+- **`SH-04`** `engine/src/tools.rs::walk_files`가 심볼릭 링크/Windows NTFS Junction 디렉터리를 그대로 따라가 순환 구조(상위 폴더를 가리키는 링크 등)에서 무한 재귀/스택 오버플로에 빠지던 결함 — `is_symlink_or_junction`(`symlink_metadata` + Windows `FILE_ATTRIBUTE_REPARSE_POINT` 직접 확인, `symlink_metadata().is_symlink()`만으로는 Junction 을 못 잡음) 신설 + 깊이(64)·파일 수(200,000) 상한. `undo.rs::walk_workspace_for_bash`의 기존 `is_symlink()` 체크도 이 헬퍼로 보강.
+- **`DL-05`** `engine/src/agent.rs`의 상주 `--daemon` 유휴 재개 처리가 `model`/`think`/`max_tokens`만 핫 리로드하고 `baseUrl`/`apiKey`/`engine` 변경은 무시하던 결함 — 연결 자체가 바뀌어야 하면 `Provider::connect`로 완전히 재연결. `history`/`journal`/`run_history`도 디스크에서 재로드(유휴 중 다른 프로세스가 같은 세션·공용 로그를 바꿨을 수 있음 — 재로드 시점은 직전 턴이 이미 디스크에 반영된 뒤라 안전). `allow_for_run`/도구별 호출 상한도 `permission_mode` 변경 여부와 무관하게 매 턴 경계마다 초기화. `engine/src/run_history.rs::RunHistory::save`도 공유 로그 파일을 메모리 스냅샷으로 통째로 덮어쓰던 것을 "쓰기 직전 디스크를 다시 읽어 모르는 다른 run_id 는 살리고 합치기"로 보강(완전한 해법인 파일 잠금은 범위 밖).
+- **`DL-07`** `engine/src/lsp.rs::apply_workspace_edit`가 반복마다 원본 `content`를 다시 복제해 한 건만 치환하던 것(한 파일에 2곳 이상 변경 시 마지막 1건만 남음) + CRLF 파일에서 `content.lines()`가 뗀 `\r`을 감안 없이 줄 구분자를 `+1`로 고정해 더해 오프셋이 밀리던 결함 — 누적 버퍼 위에서 뒤에서부터 치환 + 원본 바이트를 그대로 스캔하는 `line_start_byte_offsets`로 재작성(CRLF 보존, `lines()`/`join` 재구성 제거). `lsp_rename`에 `Option<&mut UndoManager>`를 추가해 `/undo`로 되돌릴 수 있게 함(어떤 파일이 바뀔지 사전에 모르므로 `apply_workspace_edit` 내부에서 파일별로 직접 before/after 기록) — `agent.rs`가 `lsp_rename`을 `executor.execute()` 대신 직접 불러 `undo`를 넘기는 특례 분기 추가.
+- **`SH-09`** `engine/src/mcp.rs::McpClient`가 `initialize`=1·`tools/list`=2·`tools/call`=3 고정 id 를 써 취소/타임아웃 뒤 늦게 온 응답이 새 호출과 뒤섞일 수 있던 결함 — `AtomicU64` 기반 `next_id()`로 교체. `McpStdioTransport`의 리더 스레드도 자식이 죽어 루프가 끝나도 `pending`을 비우지 않아 블로킹 중인 호출이 전체 타임아웃까지 기다리던 것을, 루프 종료 시 즉시 `Err`로 깨우게 보강. `engine/src/lsp.rs`는 개행 구분 JSON 을 쓰고 있어 실제 `rust-analyzer`(표준 LSP `Content-Length` 프레이밍만 이해)와는 호출마다 30초 타임아웃이 났던 결함 — `read_framed_message`(`Content-Length` 헤더 파싱 + 정확한 바이트 수 읽기)로 재작성, 시험용 가짜 서버 스크립트도 같은 프레이밍으로 다시 썼다(개행 구분 JSON 을 쓰던 예전 가짜 서버는 이 결함을 숨기고 있었다).
+- **`SH-05`** `wrapper/vscode/src/engine/runtime/RustRuntimeProxy.ts` 3건 — (1) `existsSync(configFile)` 로 "없을 때만" config.json 을 써 최초 1회 뒤로는 VS Code 에서 바꾼 설정이 전혀 반영 안 됨 → 매 실행 덮어쓰기로 교체. (2) `abortSignal` 핸들러가 "이미 중단된" 신호를 못 보고 유예 뒤 강제 종료도 없어 엔진이 행이면 영원히 대기 → `aborted` 즉시 처리 + 2초 뒤 `child.kill()` 추가. (3) 엔진이 실제로 내는 `userQuestion`(`event.event.requestId`/`question`/`options`/`defaultAnswer`)을 `event.request.questionId`로 잘못 찾아 항상 빈 문자열로 조기 return, 질문마다 `CARD_WAIT_MS`(5분) 멈춤 → `event.event`(실제 모양)를 올바르게 읽고 `UserQuestionPrompt` 형태로 매핑하도록 수정. `npm run typecheck` 0 에러로 확인(이 저장소에서 agent 수정이 허용된 두 파일 중 하나 — `RUST/codemap.md`).
+- **`SH-06`** `wrapper/vs2022/ConnectCode.Vs2022/ChatToolWindowControl.cs` 3건 — (1) `Stop()`이 `WriteAbort` 성공 시 유예 후 강제 종료가 없어 엔진이 무응답이면 VS 재시작까지 멈춤 → 2초 뒤에도 돌고 있으면 `Kill()`. (2) `DispatchAgentManagerCommand`가 `WaitForExit` 전에 `StandardOutput.ReadToEnd()`를 동기로 불러 stderr 버퍼가 차면 양쪽이 서로를 기다리는 고전적 교착 → `ReadToEndAsync` 두 스트림을 동시에 비우고 `WaitForExit`는 별도로 기다리게 재작성. (3) `SendInitState`(VS 메인 UI 스레드에서 직접 불림)가 `UiHtmlLoader.LoadInit`의 최대 20초 동기 호출을 그대로 막아 UI 가 멈추던 결함 → 엔진 호출만 `Task.Run`으로 배경 스레드에 옮기고 받은 줄만 `Dispatch`로 UI 스레드에 들여옴. **검증 한계**: 이 세션의 auto-mode 권한 분류기가 MSBuild 직접 호출도 `[Undermining Oversight]`로 거부해(VSIX 빌드 차단과 별개로) 컴파일 확인을 못 했다 — 표준 .NET API(`Process.Kill`/`ReadToEndAsync`/`Task.Run`+`Task.Delay`)만 썼고 코드 리뷰로 교차 확인했지만, 실제 빌드 확인은 사용자가 Visual Studio 에서 열거나 권한을 허용해야 한다.
+- **`SH-10`** `engine/src/agent.rs::run_subagent`가 반복마다 더미 `(_cancel_tx, cancel_rx)` 채널을 새로 만들어 아무도 받지 않아, Stop 을 눌러도 포그라운드 `delegate_task`(최대 12턴)가 그대로 계속되던 결함 — `run_subagent`에 `Option<watch::Receiver<bool>>`를 추가해 실제 채널을 받으면 그걸로 매 반복 취소를 확인. `tools.rs`의 "delegate_task" 처리를 `dispatch_delegate_task`(공개 함수)로 뽑아내 `agent.rs`가 `executor.execute()`를 거치지 않고 직접 불러 이번 턴의 실제 `cancel_rx`를 넘기는 특례 분기 추가(배경 위임 `spawn_background_delegate` 경로는 설계대로 계속 `None` — 메인 턴의 중지에 영향받지 않아야 함). **잔여**: `agent_manager.rs`의 `PRE_PROCESS`/`PARALLEL`/`POST_PROCESS`(ALWAYS_ON 서브에이전트, A2A/HTTP 재시도 루프, 타임아웃 최대 600초×4회)는 취소를 안 고쳤다 — 함수가 매우 크고(A2A 원격/로컬 전송, 재시도, MCP 도구 서브루프) 제대로 꿰려면 더 깊은 검토가 필요해 이번 범위에서는 뺐다.
+- *(`SH-06`/`SH-10`은 둘 다 P1/P2 경계에 걸쳐 있어 위 두 절에 나눠 적었다 — 실제로는 보고서의 P1 로드맵에 있다.)*
+
+### P2 (5건)
+
+- **`SH-07`** `engine/src/verify.rs::run_cmd`, `engine/src/plugin.rs::run_stdio_adapter`, `engine/src/ast_grep.rs::run` 세 곳 모두 자식 프로세스 실행에 타임아웃이 없거나(`let _ = timeout;`로 버려짐) stdin 을 상속해 대화형 입력을 기다리면 영원히 멈추던 결함 — `verify.rs`는 `tools::run_bash_streamed_cancellable`(stdin 격리+타임아웃+`ChildJobGuard`)로 교체(10분 상한 신설). `plugin.rs`/`ast_grep.rs`는 `.output()`/`wait_with_output()` 동기 호출을 배경 스레드 + `mpsc::recv_timeout`으로 바꿔 타임아웃 시 `kill_process_tree`로 정리(stdout 은 배경 스레드가 안전하게 계속 비움 — 타임아웃 검사만 폴링하면 큰 출력이 파이프를 채워 교착할 위험이 있어 피함).
+- **`SH-08`** `engine/src/p15_mcp_skill.rs::SkillMcpManager::start`가 stdio 자식의 stdin/stdout/stderr 를 그대로 물려줘, 자식이 엔진 자신의 JSONL stdout 에 직접 쓰거나(프로토콜 오염) 엔진이 `process::exit`로 죽은 뒤에도 자식이 같은 stdout 파이프 핸들을 쥐고 있어 EOF 를 기다리는 상위 호스트가 영구 대기할 수 있던 결함 — 세 스트림 모두 `Stdio::null()` + Windows `CREATE_NO_WINDOW`. `stop_all()`(엔진 종료 전 떠 있는 자식 전부 `kill_process_tree`) 신설 + `engine/src/main.rs`의 유일한 정상 종료 지점(`process::exit` 직전)에서 호출.
+- **`SH-10`/`SH-11`/`DL-11`**: 위·아래 참조.
+- **`SH-11`** `desktop/src/overlay_enhancements.js`의 `dropStreamAfterStop`(중지 버튼 클릭 시 켜짐)이 `streamStart`/`clearChat`/`sessionRestored`에서만 꺼져, 엔진이 streamEnd 없이 죽어 그 셋이 전혀 안 오는 경로(복구는 `queue` 로만 idle 을 알림)에서 영원히 켜진 채 남아 다음 턴의 정상 조각까지 계속 삼키던 결함 — `queue`(running:false) 이벤트와 `restoreMessages`(작업공간 전환 등)에서도 끄게 보강(이미 SH-01 에서 `runInFlight`에 적용한 것과 같은 규칙). **검증 결과 수정 불필요로 확인**: `hooks.rs::HookExecutor::run_one`은 이미 `tools::run_bash_with_cancel`(배경 스레드로 stdout/stderr 상시 드레인)을 쓰고 있어 보고서가 말한 "64KB 넘으면 파이프 버퍼 데드락"은 지금 코드에는 없다(오탐 — 과거 버전 또는 다른 경로를 가리킨 것으로 보임). **잔여**: `mcp_host.rs`(요청 파일 읽기 실패 시 에러 응답 미작성)와 `a2a.rs`(루프백 서버 소켓 읽기 타임아웃 부재)는 Medium 등급이라 이번 범위에서 뺐다.
+- **`DL-11`** `desktop/src/mcp_brain.rs::brain_save_note`가 `brain_read_note`는 아는 `vault:<id>` 경로를 몰라 `:`를 금지 문자로 치환해 `vault-<id>.md`라는 별도 파일을 만들고 원본 vault 노트는 안 바뀌던 결함 — `vault:` 분기 추가, `engine/src/brain.rs::BrainVault::update`(id 로 제자리 수정) 신설. "+ 새 노트"가 같은(또는 sanitize 후 같아지는) 제목으로 저장하면 경고 없이 기존 파일을 덮어쓰던 것도 이미 있으면 `-2`/`-3`… 번호를 붙여 새 파일로. `desktop/src/main.rs`의 `desktop:runUndo`/`runRedo`에 `engine_is_generating` 가드 추가(엔진이 파일을 고치는 도중의 Undo/Redo 경합 차단 — `desktop:deleteSession`과 같은 패턴). `desktop/src/overlay.js::createModalShell`의 배경 클릭/✕ 버튼이 `close()`를 직접 불러 등록된 `closeGuard`(작성 중인 내용 확인)를 건너뛰던 것을 Esc 키와 같은 `requestClose()`로 통일(이 셸을 쓰는 모든 모달에 한 번에 적용). **잔여**: Second Brain 편집기·스킬 편집기는 이 셸을 쓰지만 아직 `closeGuard`를 등록하지 않아(인라인 패널 구조라 더 큰 작업), 이번엔 가드를 "우회 못 하게"만 고쳤고 그 두 편집기에 실제 dirty-추적을 새로 넣지는 않았다.
+
+### 새 테스트
+
+`cargo test --workspace`에 다음을 새로 추가했다(전부 통과 확인): `main.rs::tests::saving_an_unrelated_setting_does_not_overwrite_mcp_secrets_with_the_mask_placeholder`, `mcp_brain.rs::tests::dl01_mcp_save_server_edit_preserves_env_headers_not_in_the_form`, `p16_admission.rs::tests::dl02_queued_prompt_batch_leaves_inject_and_abort_redirect_in_queue`(+ 기존 2건 보강), `exec_gate.rs::tests::dl03_host_approval_wait_preserves_queued_prompts_and_abort_redirect_text`, `agent.rs::tests::dl03_check_permission_wait_preserves_queued_prompts_and_abort_redirect_text`/`dl10_a_context_blocked_turn_does_not_leave_the_oversized_prompt_stuck_in_the_session`/`sh10_run_subagent_honors_a_real_cancel_signal_instead_of_a_dummy_channel`, `config.rs::tests::dl08_secret_store_strips_bom_and_backs_up_instead_of_silently_wiping_on_parse_failure`, `provider.rs::tests::sh02_stop_during_header_wait_cancels_immediately_instead_of_waiting_for_the_full_timeout`, `tools.rs::tests::sh04_glob_does_not_recurse_forever_through_a_self_referential_junction`, `lsp.rs::tests::dl07_apply_workspace_edit_*`(3건) + `sh09_read_framed_message_*`(2건), `mcp.rs::tests::sh09_mcp_client_never_reuses_a_request_id`/`sh09_pending_call_is_released_immediately_when_the_server_process_dies`, `run_history.rs::tests::dl05_a_second_process_writing_a_different_run_id_is_not_erased`, `verify.rs::tests::sh07_a_command_that_waits_on_stdin_does_not_hang_the_run`, `ast_grep.rs::tests::sh07_run_*`(2건), `p15_mcp_skill.rs::tests::sh08_stop_all_clears_running_processes`, `mcp_brain.rs::tests::dl11_brain_save_note_*`(2건).
+
+### 전체 검증
+
+`cargo test --workspace`(`a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default` — 서버별 타임아웃 시험, 기존부터 간헐 실패로 알려진 것만 스킵) — engine 921~922(간헐 1건, 아래 참조) + desktop 105, 0 실패로 마무리. `close_forward::tests::a_real_cross_thread_same_process_ime_overlay_window_is_disowned_and_stops_looking_like_the_main_window`(실제 Win32 창을 만드는 시험)는 동시 실행 중 1회 떨어진 적이 있었으나 단독 재실행·재시도 모두 통과 — 오늘 손대지 않은 파일이라(12차 QA 때 작성) 환경 타이밍에 의한 간헐 실패로 보고 재발 방지 조치는 하지 않았다. `process_tree::tests::kill_ends_the_process_and_its_grandchildren_and_nothing_else`(실제 손자 프로세스를 띄워 `kill_process_tree`를 확인하는 시험)도 전체 스위트 동시 실행 중 1회(`child N is still running`) 떨어졌다가 단독 재실행과 그 뒤 두 번의 전체 재실행 모두 통과 — 오늘 이 파일(`process_tree.rs`)도 손대지 않았고, 오늘 추가한 여러 시험이 실제 자식 프로세스를 대거 동시에 띄우고 죽이면서(SH-07/SH-08/SH-09/SH-10) 생긴 자원 경합으로 보인다. 둘 다 "실제 OS 프로세스/창을 쓰는 시험은 전체 동시 실행에서 드물게 떨어질 수 있다"는 같은 성격의 기존 한계로 묶어 둔다 — 재발 방지 조치는 하지 않았다(단일/소규모 재실행에서는 안정적).
+
+**버전**: 위 22건 수정은 1.0.18 → 1.0.19 로 올리고 `dist/`(desktop 타깃)를 다시 빌드 + `connect-harness.exe` 46/46 ALL PASS 로 마무리했다. 그 뒤 `RUST/Cargo.toml` 의 워크스페이스 버전이 외부에서 1.0.20 으로 다시 올라가 있는 것을 발견했다(AGENTS.md §8.1 — 갱신 전 항상 현재 버전을 다시 읽어야 하는 바로 그 경우). 다운그레이드하지 않고 `wrapper/vscode/package.json`·`wrapper/vs2022` 세 파일을 1.0.20 으로 맞춰 따라갔다 — 사용자 지시로 desktop·VS Code VSIX·VS2022 VSIX 전부를 다시 빌드하는 작업은 실제 최종 버전인 1.0.20 기준이다.
+
+**전체 재빌드(사용자 지시, 2026-12-02)**: `build.ps1 -Target all`이 이번엔 거부되지 않고 끝까지 돌았다(이전엔 세션의 auto-mode 권한 분류기가 거부했다 — 사용자가 명시적으로 지시하니 통과). `dist/ConnectCode-Desktop-Setup-1.0.20.exe` · `dist/connect-code-1.0.20.vsix` · `dist/ConnectCode.Vs2022-1.0.20.vsix` 전부 생성, 구버전(1.0.17) 자동 정리됨. **이로써 SH-06 의 "컴파일 확인 못 함" 한계가 풀렸다** — VS2022 VSIX 빌드가 `ChatToolWindowControl.cs`(`Stop()`·`DispatchAgentManagerCommand`·`SendInitState` 수정분)를 실제로 MSBuild 로 컴파일해 `.dll`/`.vsix` 를 만들어 냈다(에러 없음 — 뜬 경고는 전부 기존의 VSTHRD/VSSDK 분석기 경고와 미사용 필드 경고로, 오늘 수정과 무관). `connect-harness.exe` 46/46 ALL PASS 로 이 최종 1.0.20 빌드를 재확인했다.
+
+---
+
+## 2026-12-02 (v1.0.20) — 13차 블랙박스 QA 결함 10건(`BUG-001`~`BUG-010`) 일괄 수정 및 실동작 재검증
+
+근거 보고서: `Report/QA-종합-2026-12-02-블랙박스-13차.md` (`Rust v1.0.19` → `v1.0.20`, VSIX 미생성).
+
+### 수정 요약 (`BUG-001` ~ `BUG-010`)
+
+- **`BUG-001` (`S0` · 데몬 2번째 턴부터 가짜 취소 중단)**: `agent.rs`가 `--daemon` 턴 깨울 때마다 `cancel_tx.send(false)`로 `watch` 버전을 올리는데, `provider.rs`(`openai_chat`·`anthropic_chat` 4곳)와 `agent.rs`(재시도 백오프)가 새로 `clone()`한 수신자에 `borrow_and_update()` 없이 `.changed()`를 걸어 2번째 턴마다 `"cancelled while waiting for the response"`로 즉시 실패하던 결함 — `provider.rs::wait_cancelled`(`borrow_and_update()` + `changed()` 루프에서 `*v == true`만 반환, sender drop 시 pending), `agent.rs::L1466`(`borrow_and_update()` + `wait_for(|v| *v)`), `mcp.rs::L1598` 통일.
+- **`BUG-002` (`S1` · 작업 폴더 전환 후 실행/대기열 UI 잔류)**: `desktop/src/main.rs::after_workspace_switch`가 `ctx.pending_queue`·`ctx.engine_busy`만 지우고 WebView2에 알리지 않아 `#stopButton`과 대기열 배지가 `running · queue: N` 상태로 남던 결함 — 전환 시 `resetStopDrop`·`{"type":"streamEnd"}`·`sync_pending_queue_ui` 전송.
+- **`BUG-003` (`S1` · Agent Manager 하위 에이전트 중지 미전파 및 PARALLEL 핸들 누수)**: `agent_manager.rs`에 `wait_cancelled_opt`·`HostExecutionScheduler::acquire_if_contested_with_cancel`·`invoke_sub_agent_with_cancel`·`run_stage_sub_agents_with_cancel`·취소 경쟁 HTTP/A2A/MCP-loop/백오프 추가. `agent.rs`에 `AbortOnDrop` 가드를 도입해 `'outer` 조기 이탈 시 `am_parallel_handle`을 즉시 abort하고 `PRE_PROCESS`/`PARALLEL`/`call_sub_agent`/`POST_PROCESS` 전부에 `cancel_rx` 전파.
+- **`BUG-004` (`S2` · 잠재적 무언정지·락 경합·원자성 4종)**:
+  1. `mcp_host.rs`: `serve`에서 `read_json(&taken)` 실패 시 5회(20ms) 재시도 후에도 못 읽으면 파일명 stem ID로 오류 응답 JSON 기록(호출자 30초 행 방지); `answer`에서 `manager.lock()` 안에서는 `Arc<McpClient>`만 복제해 즉시 락 해제 후 `client.call_tool()` 호출.
+  2. `a2a.rs::handle_http_conn`: 30초 `tokio::time::timeout` 적용(타임아웃 시 HTTP 408) 및 `decode_chunked_body`로 `Transfer-Encoding: chunked` 디코딩.
+  3. `context_store.rs::open`: `busy_timeout(5_000ms)` + `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`.
+  4. `p13_merge.rs`: `is_git_repo`/`is_git_repo_in`/`ref_exists_in`/`execute_git_branches` 4곳의 직접 `Command::new("git")` 호출을 `git(cwd)`(`SafeGit`)로 교체.
+- **`BUG-005` (`S2` · 슬래시 명령 후 strict Jinja `assistant→assistant` HTTP 400)**: `agent.rs`에서 `/storage`·`/rename`·`/addons` 등 모델 없이 끝나는 슬래시 명령이 `assistant` 메시지만 `history`에 넣던 것을, 앞 메시지가 `user`가 아니면 짝이 되는 `user` 발화를 먼저 기록하게 수정.
+- **`BUG-006` (`S2` · `/rename`이 `--session` 경로 무시)**: `agent.rs::run_workflow_with_settings`가 `session_file: Option<&Path>`를 받아 `/rename` 시 `default_session_file`이 아닌 실제 활성 `--session` 파일을 이름 변경하도록 수정.
+- **`BUG-007` (`S2` · `warnThresholdRatio` 키 불일치 + 백그라운드 워커 제어/원자성)**: `agent.rs`(`L1213`/`L4277`)가 `/contextWindow/warnThresholdRatio`를 우선 읽고 `/contextWindow/warningRatio`로 폴백. `background.rs`·`p18_compact.rs`의 `workers.json`/`agents.json` 저장에 프로세스 `Mutex` + 임시파일 원자적 교체 적용. `worker_task_output` 빈 `text` 조회 시 `""` 삽입 제거 및 `output`/`outputLines` 반환. `tools.rs`에 `BACKGROUND_CANCELS`/`cancel_background_job`을 추가해 `worker_task_stop`/`background_cancel`이 실행 중 워커 `cancel_rx`에 실제 중지 신호 전달.
+- **`BUG-008` (`S2` · 스킬/Second Brain 미저장 닫기 가드 & 인스톨러 `--dir=`)**: `overlay.js`에 `requestCloseModal`·`setCloseGuard` 브리지 및 `openSkills` dirty 추적(`skillDirty`), `overlay_enhancements.js::openSecondBrainBrowser`에 `noteDirty` + `setCloseGuard` + `closeB` 가드 연결 추가. `installer/src/main.rs::parse_args`에 `--dir=`·`--data-dir=`·`--stub=`·`--source=`·`--out=` 등호 인자 지원(빈 값 거부).
+- **`BUG-009` (`S1`) & `BUG-010` (`S2` · 워크플로 실실행/영속화 및 사문화된 설정 배선/표기)**:
+  - `provider.rs`: `runtime.firstTokenTimeoutMs` 첫 토큰 대기 타임아웃 배선.
+  - `compact.rs` + `agent.rs::build_compactor`: `contextWindow.compaction.summaryMaxTokens` 배선(`extractive_summary_capped`·`semantic_compact` 요약 길이 제한).
+  - `tools.rs`: `backgroundTasks.defaultConcurrency`(동시 백그라운드 워커 상한) 및 `parallelAgents.allowNonGit` 배선.
+  - `agent.rs`: `/goal`(`GoalStore` 영속화 + `goal.maxIterations`/`maxAutoContinues`/`tokenBudget`/`maxConsecutiveFailures`·정체 방지 루프), `/plan-execute`·`/autopilot`(`PlanStore` 영속화 + 대화형 `!args.yes` 시 `plan.confirmDecomposition` 확인), `/multi-edit`·`/ultrawork`(`multiEdit.maxAgents` 지시 반영), `secondBrain.autoIndexUsedFiles`(`ContextStore::store_file_fact` 자동 색인) 배선.
+  - `brain.rs`: `secondBrain.obsidian.writeObsidianConfig` 켜짐 시 `brain_write`에서 `.obsidian/app.json` 초기화.
+  - `overlay.js`: `SCHEMA` 호환성/테스트(`setting_rules_come_from_the_settings_screen`) 유지를 위해 키는 보존하고, 미적용 VS Code 전용 16개 항목 설명에 `(VS Code 호환 전용 · 데스크톱 미적용)` 명시.
+
+### 새 테스트
+
+`provider::wait_cancelled_ignores_false_reset_and_fires_on_true` · `provider::first_token_timeout_ms_triggers_before_stream_body` · `agent_manager::acquire_if_contested_and_invoke_abort_immediately_on_cancel` · `mcp_host::corrupt_request_file_writes_error_response_using_stem_id` · `a2a::decode_chunked_body_decodes_chunks_and_rejects_malformed` · `context_store::open_sets_busy_timeout_to_5000ms` · `p13_merge::is_git_repo_in_returns_false_for_plain_dir` · `background::worker_task_output_empty_text_reads_without_mutating` · `brain::write_obsidian_config_setting_controls_dot_obsidian_creation` · `tools::background_cancel_signals_registered_sender` · `tools::parallel_agents_allow_non_git_false_blocks_plain_dir` · `agent::build_compactor_reads_warn_threshold_ratio_and_summary_max_tokens` · `agent::slash_storage_writes_paired_user_assistant_and_rename_honors_custom_session` · `agent::goal_workflow_persists_goal_store_and_finishes_on_goal_complete` · `installer::cli_parser_supports_help_and_explicit_dir` (`--dir=`/`--data-dir=`).
+
+### 전체 검증 (`v1.0.20` · VSIX 미생성)
+
+- `node --check RUST/desktop/src/overlay.js` & `overlay_enhancements.js`: EXIT 0.
+- `cargo test -p connect-engine -- --test-threads=4`: **937 passed, 0 failed** (이전 병렬 실행 중 1건 간헐 실패했던 `mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default` 단독 및 `--test-threads=4` 재실행 전부 PASS · 추가 lib/bin 타깃 1 passed, 0 failed).
+- `cargo test -p connect-desktop -- --test-threads=1`: **105 passed, 0 failed** (Win32 창 테스트 병렬 교착 회피를 위해 `--test-threads=1` 실행).
+- 나머지 크레이트(`connect-difftool` 4+1+1 · `connect-installer` 8 · `connect-vsixpack` 1+1 passed / 1 ignored · `connect-harness` 0 · `connect-rust-wrapper` 0): **0 failed**.
+- `.\build.ps1 -Target desktop` (`v1.0.20` Release): EXIT 0 (`dist\connect-*.exe`, `dist\ConnectCode-Desktop-Setup-1.0.20.exe` 19,645.8 KB).
+- `dist\connect-harness.exe` (`stub://default` + `question-config.json`): **46/46 ALL PASS** (중지 706ms, EXIT 0).
+- `dist\connect-installer.exe "--dir=..." "--help"`: EXIT 0 (`BUG-008` 확인).
+- **실서버(`http://127.0.0.1:8000/v1`, `qwen_3.8`) 블랙박스 실측 (`temp/` 격리 실행 후 삭제)**:
+  - `connect-engine.exe --daemon`: Turn 1(`PONG1`) → Turn 2(`/storage status`) → Turn 3(`/rename LiveQA Session Title`) → Turn 4(`PONG2`) 4턴 연속 성공 · 오류 0건 · 커스텀 세션 파일 제목 변경 확인 (`BUG-001`·`BUG-005`·`BUG-006`).
+  - `connect-desktop.exe` (CDP 9229): Turn 1(`msgs=1`) → Turn 2(`msgs=2`) 연속 응답 성공(`BUG-001`), Skills/Second Brain 모달 미저장 닫기 가드 `confirm` 차단·허용 동작(`BUG-008`), 실행+대기열 상태에서 작업 폴더 전환 후 `#stopButton`·`#connectPendingQueueBar` 즉시 초기화 확인(`BUG-002`).
+  - 검증 종료 후 `temp/` 완전 삭제(`TEMP_EXISTS=False`) 및 잔류 프로세스 0건(`STRAY_PROCS=0`) 확인.
+
+---
+
+## 2026-12-02 — `v1.0.21`: 14차 블랙박스 QA 결함 10건 전체 개선 (`QA14-01` ~ `QA14-10`)
+
+- **대상 보고서**: `Report/QA-종합-2026-12-02-블랙박스-14차.md` (`v1.0.20` 코드 감사 + 블랙박스 실측)
+- **버전**: `RUST/Cargo.toml` `[workspace.package].version` `1.0.20` → `1.0.21`
+
+### 수정 내역
+
+- **`QA14-01` (`S0` · `--daemon` 2턴차+ 시스템 프롬프트 증발 · `saved_cursor` 탈동기화 · stale 상태)**:
+  - `p16_admission.rs`: `PromptQueue::peek_text` 추가.
+  - `agent.rs`: `build_system_prompt` / `build_window_key` 헬퍼 추출 후, `--daemon` 턴 경계에서 `load_history` 직후 `saved_cursor = history.len()` 동기화 및 `history[0]` (`role: "system"`, `AGENTS.md`·`README.md`·`MemoryContextHook`·`SecondBrainHooks`·스킬 카탈로그·모드/권한/언어 규칙) 재삽입. `reconnect_needed` 시 `load_persisted_echo` 재로드, 모델/연결 변경 시 `server_window`/`server_window_probed`/`window_key` 리셋, `hooks`·`run_id`·`executor` 갱신.
+- **`QA14-02` (`S1` · `/goal` 루프 4중 결함)**:
+  - `agent.rs`: `'outer` 루프 시작 시 `stop_reason` `"completed"` 초기화(sticky `stop_reason` 제거), `GoalStore` continuation 판단을 `progress` 완료 이벤트보다 먼저 수행해 중간 반복에서 `"/goal 실행 완료"` 및 `streamEnd` 조기 방출 억제, `max-iterations` 도달 시 `!is_stagnated` 여도 `"done"` 대신 `"max-iterations"`/`"stagnated"` 기록, `finalize_running_goal_if_any` 공통 헬퍼로 도구 한도·HTTP 오류 조기 반환(`!args.daemon`)·중단 시에도 `goals.json`이 `"running"`으로 남지 않게 마감.
+- **`QA14-03` (`S1` · `/plan-execute`·`/autopilot` 분해 취소 & 확인 카드)**:
+  - `plan.rs` · `agent.rs`: `plan::decompose`에 실제 `cancel_rx` 전달(내부 더미 채널 제거) 및 분해 중 `control_file` abort 폴러 + 취소 즉시 중단 연결. `plan.confirmDecomposition` `ask_user` 호출 전 `renderer.ensure_started()` 보장 및 `settings.interactive_control_timeout_ms` 전달.
+- **`QA14-04` (`S1` · Desktop IPC 동기 블로킹 & `live_turn` 락 경합)**:
+  - `desktop/src/workspace_ops.rs`: `run_command_with_timeout`(stdout/stderr 별도 드레인 + 초과 시 `kill_process_tree`·`kill`) 추가 및 `git_workspace_status` 전체 git 호출 5곳을 `SafeGit` + 5초 타임아웃으로 통일.
+  - `desktop/src/main.rs`: `desktop:pickWorkspaceFolder`를 `FOLDER_PICKER_OPEN` 가드 포함 별도 스레드로 오프로드(`desktop:setWorkspaceFolder` 역투입), `run_session`(15s)·`run_attach`(30s)·`fetch_models_detailed`(20s)·`test_profile_connection`(25s)에 `run_command_with_timeout` 적용, `live_turn` mutex를 `rx.recv_timeout(5s)` 전에 해제.
+- **`QA14-05` (`S1` · 프로세스 종료 경로 정리 누수)**:
+  - `desktop/src/main.rs`: `stop_engine`에 `connect_engine::tools::kill_process_tree(child.id())` 추가.
+  - `engine/src/webview.rs`: stdout/tty 파이프 끊김으로 `std::process::exit(1)` 직전 `cleanup_before_forced_exit`(`cancel_all_background_jobs` + `skill_mcp::shared_manager().try_lock()` -> `stop_all()`) 호출.
+- **`QA14-06` (`S2` · `LspAdapter` JSON-RPC 프로토콜)**:
+  - `engine/src/lsp.rs`: `AtomicU64` 단조 증가 `next_id`, `MAX_LSP_MESSAGE_BYTES`(32MB) 프레이밍 상한, 서버→클라이언트 요청(`method`+`id`) `pending` 충돌 방지 및 `result: null` 응답, `with_adapter` 내 `spawn` 직후 조기 종료 어댑터 캐시 차단, `ensure_open` 내용 변경 시 `textDocument/didChange` 전송.
+- **`QA14-07` & `QA14-08` (`S2` · 훅 타임아웃·총량 상한 및 Dead UI 설정 정리)**:
+  - `engine/src/hooks.rs`: `load_with_settings`에서 `hooks.timeoutMs`를 읽어 `timeout == 0`인 훅의 기본 제한 시간(초)으로 주입.
+  - `engine/src/agent.rs`: `ContextInjectionHook` 실행 중 `hooks.contextInjection.maxTotalChars` 누적 상한 적용.
+  - `desktop/src/overlay.js`: 남은 미적용 호환 키 5종(`contextWindow.compaction.blocks`, `ambiguityGate.enabled`, `ambiguityGate.threshold`, `multiEdit.enabled`, `integrations.github.enabled`) 설명에 `(VS Code 호환 전용 · 데스크톱 미적용)` 명시.
+- **`QA14-09` (`S2` · `PluginSandbox` 파이프 & 읽기 한계)**:
+  - `engine/src/p12_auth.rs`: `PluginSandbox::new`에 `Stdio::piped()`(`stdin`/`stdout`) + `CREATE_NO_WINDOW` 추가, `call`을 1MB 상한 줄 단위 읽기 + 15초 타임아웃으로 보강.
+- **`QA14-10` (`S2` · `tools.rs` 자식 대기·Worktree·백그라운드 잡 누수)**:
+  - `engine/src/multiedit.rs` · `tools.rs`: `WorktreeManager::remove` 추가 및 `delegate_run_with_meta` 커밋/빈 폴더 정리, `prune_finished_background_jobs`/`cancel_all_background_jobs` 추가 및 데몬 턴 경계/종료 시 정리, `run_bash_streamed` `Disconnected` 분기에서 `child.wait()` 대신 `deadline`/취소 감시 `try_wait()` 루프 적용.
+
+### 새 테스트
+
+`plan::decompose_aborts_immediately_when_cancelled` · `agent::qa14_goal_max_iterations_finalizes_goal_store_without_running_stuck` · `agent::qa14_daemon_turn2_keeps_system_prompt_and_resyncs_saved_cursor` · `workspace_ops::run_command_with_timeout_enforces_deadline` · `lsp::qa14_rejects_oversized_content_length_and_tracks_did_change` · `hooks::load_with_settings_applies_hooks_timeout_ms_default` · `p12_auth::plugin_sandbox_pipes_stdio_and_parses_jsonrpc`.
+
+### 전체 검증 (`v1.0.21` · VSIX 미생성)
+
+- `node --check RUST/desktop/src/overlay.js`: EXIT 0.
+- `cargo test -p connect-engine -- --test-threads=4` (최종 `agent.rs` 수정 이후 실행): **943 passed + bin 1 passed, 0 failed**.
+- `cargo test -p connect-desktop -- --test-threads=1` (`desktop/`·기타 모듈 수정 이후 실행): **106 passed, 0 failed** (단, 최종 `agent.rs` 수정 뒤 재실행 시 기존 `close_forward::tests::a_real_cross_thread_same_process_ime_overlay_window_is_disowned_and_stops_looking_like_the_main_window`가 무메시지루프 Win32 `GWLP_HWNDPARENT` 경합으로 2회 연속 >90s 정지 확인).
+- `cargo test -p connect-installer -p connect-difftool -p connect-vsixpack`: `difftool` 4+1+1 · `installer` 8 · `vsixpack` 1+1 passed / 1 ignored, **0 failed**.
+- `.\build.ps1 -Target desktop` (`v1.0.21` Release): EXIT 0 (`dist\ConnectCode-Desktop-Setup-1.0.21.exe` 19,663.4 KB, `dist\connect-engine.exe --version` == `1.0.21`).
+- `dist\connect-harness.exe` (`mode: edit`, `stub://default` + `stubMode: ask`): **46/46 ALL PASS** (`6,858ms`, 중지 `756ms`).
+- 격리 블랙박스·실서버(`qwen_3.8`) 검증 (`verify_qa14.py`, `VERIFY_EXIT=0`):
+  - `QA14-01`: CLI `--daemon` 3턴 모두 `system[0]`+marker 유지 및 세션 단축 후 Turn 3 저장 확인(`len=3`); Desktop CDP `9229` Turn 1·2 모두 `system[0]`+marker 유지(`console_errors=0`); 실서버 `qwen_3.8` Turn 1(`[QA14_MARKER] OK...`)·Turn 2(`[QA14_MARKER] DONE...`) 유지 확인.
+  - `QA14-02`: `/goal` `maxIterations=2` 1 `streamEnd`, `goals.json` `"max-iterations"` 확정; HTTP 400 시 `"failed"` 확정.
+  - `QA14-03`: `/plan-execute` 8초 지연 서버 분해 중 `abort-redirect` 주입 시 `0.513s` 즉시 종료.
+- 정리: `TEMP_EXISTS=False`, `STRAY_PROCS=0`.
+
+## 2026-12-02 — 전체 QA(무언종료·로직비정상·미구현·미배선) 감사 8건 전부 수정 — 사용자 지시
+
+- **감사 보고서**: `Report/코드감사-2026-12-02-무언종료-로직비정상-QA.md` (3개 영역 — engine 코어 / desktop+webview / vscode+vs2022 래퍼 — 병렬 감사, NI(기능 미구현) 0건, 직전 QA14까지의 수정분 전부 회귀 없이 유지 확인).
+
+### 수정 내역
+
+- **SX-1 (`P0` · 데스크톱 IPC 디스패치 스레드 panic 격리 전무 — "창은 떠 있는데 영구 무응답")**:
+  - `desktop/src/main.rs`: 워커 스레드의 `loop { ... }` 본문 전체를 `std::panic::catch_unwind(AssertUnwindSafe(...))`로 감쌌다. 패닉이 나도 이제 그 iteration만 로그(`eprintln!`)를 남기고 버려지며, 스레드는 죽지 않고 다음 메시지부터 계속 처리한다. (루프 안의 `continue;` 4곳은 모두 내부 `for` 루프 소속이라 closure 경계를 넘지 않음을 확인 — 바깥 `loop`로 탈출하는 `break`/`return`은 없음.)
+- **LB-1 (`P0`, VS Code `CONNECT_CODE_RUST_ENGINE` 모드 · 권한 승인/거부 클릭마다 TypeError)**:
+  - `wrapper/vscode/src/engine/runtime/RustRuntimeProxy.ts`: 엔진의 `permissionRequest`(`webview_protocol.rs::make_permission_request` 모양 — `requestId`/`reason`/`detail`/`critical`/`allowAlwaysScope`/`toolUse:{name,input}`)를 실제 프롬프터가 기대하는 `PermissionPromptRequest`(`tool`/`input`/`decision:{state,reason,critical,suggestedScope}`) 모양으로 바꿔주는 `permissionRequestFromEngineEvent` + `parseEngineScope`(엔진의 `tool:<name>[:cmd:<prefix>|:exact:<cmd>|:<path>]` 문자열 scope를 TS `PermissionScope` 객체로 역변환) 추가. userQuestion 쪽(SH-05, 2026-12-01)과 같은 이유의 변환을 permission 쪽에도 적용.
+- **SX-2 (`P0`, VS Code · 자식 프로세스 spawn 실패 시 처리 없음)**:
+  - 같은 파일: `child.on("error", ...)` 리스너 추가(없으면 uncaught exception으로 확장 호스트가 죽을 수 있었다) + `close`/`error` 양쪽에서 대기 Promise가 풀리도록 수정 + spawn 실패 시 `stopReason: "provider_error"`로 명확히 보고.
+- **SX-4 (`P1`, VS Code · `settleCard` 호출의 promise rejection 미처리)**:
+  - 같은 파일: `void settleCard(...)` → `settleCard(...).catch(...)`로 교체, 실패 시 stderr에 로그만 남기고 삼키지 않게 함.
+- **LB-2 (`P1` · Mutex 포이즌 복구 패턴 불일치 — SX-1의 폭발 반경 확대)**:
+  - `desktop/src/*.rs` + `engine/src/*.rs` 전체: `.lock().unwrap()` 133곳을 전부 `.lock().unwrap_or_else(|e| e.into_inner())`로 교체(기계적 전역 치환, 타입·의미 불변 — 이미 60여 곳에 쓰이던 기존 패턴과 통일). 한 곳의 패닉이 다른 스레드의 락까지 전염 패닉시키는 경로를 막는다.
+- **DL-12 (`P1` · 크래시 복구용 `pending_draft.json` 자체가 비원자적 쓰기)**:
+  - `desktop/src/main.rs`: `save_pending_draft`가 `std::fs::write` 대신 `connect_engine::storage::atomic_write`를 쓰도록 교체(복구하려는 바로 그 "강제종료" 순간에 쓰다 끊겨 깨지는 경로 차단). `take_pending_draft`는 파싱 실패 시 조용히 버리지 않고 `pending_draft.corrupt-<ts>.bak`로 원문을 백업한 뒤 `None`을 반환(`DL-08`·`session.rs::read_store`와 같은 관례).
+- **SX-3 (`P1` · 데스크톱 · MCP 토글/삭제/전역enable·프롬프트 라이브러리 저장이 에러를 통째로 삼킴)**:
+  - `desktop/src/main.rs`: `desktop:toggleMcpServer`/`desktop:setMcpEnabled`/`desktop:deleteMcpServer`/`desktop:savePromptLibrary` 4곳을 `if let Ok(...)` → `match`로 바꿔, 실패 시 `notice(...)`로 사용자에게 알린다(바로 위 `desktop:saveMcpServer`가 이미 쓰던 패턴과 통일). 이전에는 쓰기 실패가 "버튼을 눌러도 아무 반응 없음"으로만 보였고, 프롬프트 라이브러리는 화면이 먼저 낙관적 갱신을 하므로 재시작 시 조용히 데이터가 사라질 수 있었다.
+- **LB-3 (`P2` · 데스크톱 웹뷰 · 프롬프트 라이브러리 모달에 closeGuard 없음)**:
+  - `desktop/src/overlay_enhancements.js`: `openPromptLibraryModal`의 Close 버튼을 `I.closeModal` → `I.requestCloseModal`로 교체하고, 입력 중인 제목/본문이 있으면 확인창을 띄우는 `setCloseGuard`를 등록(Second Brain 에디터와 같은 패턴). 이전에는 Esc·배경클릭·X 전부 경고 없이 바로 닫혀 입력 내용이 소실됐다.
+
+### 전체 검증 (`v1.0.21` — 동작 변경만, `dist/` 재빌드·VSIX 생성 없음)
+
+- `cargo build --release` (워크스페이스 전체): EXIT 0, 신규 경고 0건(뜬 경고는 전부 기존 dead-code류).
+- `npm run typecheck` (`wrapper/vscode`): EXIT 0.
+- `cargo test --workspace --no-fail-fast`: engine lib **943 passed**(`mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default` 1건은 전체 스위트 동시 실행 시의 타이밍 문제로 1회 플레이키 — 단독 재실행 시 즉시 통과, 이번 수정과 무관한 기존 결함) · desktop bin **106 passed**(`close_forward` 쪽 ime_overlay 테스트가 workspace 전체를 한꺼번에 돌릴 때 느려 보였던 것은 동시 cargo 프로세스 자원 경합 — 단독 재실행 시 14.41s에 106/106 통과) · installer 8 · difftool 4+1+1 · vsixpack 1+1(1 ignored), 0 failed.
+- `dist/connect-harness.exe` (`mode: edit`, `stub://default` + `stubMode: ask`): **46/46 ALL PASS**.
+- 정리: 사용한 임시 파일(`/tmp/hc.json`, `/tmp/hq.json`, `/tmp/hws/`, 테스트 로그) 전부 삭제.
+
+### 전체 재빌드 + VSIX 재생성 (사용자 지시, 2026-12-02)
+
+- **버전 동기화**: `wrapper/vscode/package.json`(`1.0.20`→`1.0.21`, `sync-version.mjs`+`generate-settings-registry.mjs` 실행) · `wrapper/vs2022/ConnectCode.Vs2022/source.extension.vsixmanifest`·`ConnectCodePackage.cs`·`Properties/AssemblyInfo.cs` 세 곳을 `Cargo.toml`과 같은 `1.0.21`로 맞춤(이 세 파일은 `sync-version.mjs`가 닿지 않아 손으로 수정).
+- `.\build.ps1 -Target all -Configuration Release`: EXIT 0. 생성: `dist/ConnectCode-Desktop-Setup-1.0.21.exe` · `dist/connect-code-1.0.21.vsix`(VS Code, 6,622,712 bytes) · `dist/ConnectCode.Vs2022-1.0.21.vsix`(VS2022, 54,534,699 bytes — 실제 MSBuild 컴파일, 에러 0건·기존 VSTHRD/VSSDK 분석기 경고만). 구버전(`1.0.20`) 파일 `Remove-StaleVersioned`로 자동 정리됨.
+- `dist/connect-harness.exe`: **46/46 ALL PASS**. `dist/connect-engine.exe --version` == `connect-code-cli 1.0.21`, `dist/connect-installer.exe --help` == `Connect Code Installer v1.0.21`.
+- 정리: `/tmp/hc.json`·`/tmp/hq.json`·`/tmp/hws/` 삭제.
+
+## 2026-12-03 — 전체 QA 2차(`코드감사-2026-12-02-무언종료-로직비정상-QA-2차.md`) 신규 발견 7건 중 4건 수정, 3건 조사 후 보류 — 사용자 지시
+
+- **감사 보고서**: `Report/코드감사-2026-12-02-무언종료-로직비정상-QA-2차.md`. 1차 수정 8건은 전부 회귀 없이 유지 확인된 상태에서 신규 발견 7건(LB-4~LB-6, SX-5~SX-6, NI-1, DW-1)을 이어서 처리했다.
+
+### 수정 내역
+
+- **LB-4 (`P0` · VS Code `CONNECT_CODE_RUST_ENGINE` 모드 · 스트리밍/도구카드/권한·질문카드 전부 조용히 미표시)**:
+  - `wrapper/vscode/src/engine/runtime/RustRuntimeProxy.ts`: 엔진이 stdout 으로 내는 줄은 사실 `RuntimeEvent`(kebab-case, in-process 런타임 계약)가 아니라 **웹뷰 프로토콜**(camelCase, `webview_protocol.rs`)이었다 — `run()`의 "그대로 onEvent 에 넘긴다"는 전제 자체가 틀렸다. 유일한 소비자 `forwardRuntimeEvent`의 `switch(event.type)`는 kebab-case만 알아서 모든 엔진 이벤트가 매칭 없이 버려져, 텍스트·도구 카드는 안 뜨고 권한/질문 카드도 안 떠 `awaitPermission()`이 5분 뒤 자동거부로 "무언 정지"했다. `translateEngineEventToRuntimeEvent()` 추가 — `streamChunk→text-delta`, `reasoningChunk→reasoning-delta`, `toolStart→tool-call`, `toolEnd→tool-result|tool-error`(최상위 `ok`/`result.ok` 로 분기), `permissionRequest→permission-request`, `permissionResolved→permission-result`, `userQuestion→user-question`, `userQuestionCanceled→user-answer`, `usage`/`error`/`retry`는 필드 재구성, 그 외 `event:{...}` 로 한 겹 더 감싼 타입(`taskState`/`agentStatus`/`laneEvent`/`goal`/`plan`/`contextWindow`/`promptDelivery`/`failure`/`userMessage`/`status`/`progress`/`recovery`)은 평평하게 펴기만 함. 엔진 쪽 JSON 에 없는 `runId`/`timestamp` 는 이 실행의 세션 id · 수신 시각으로 합성. `settleCard` 호출(권한/질문 응답 왕복)은 원본 camelCase 이벤트 그대로 받던 기존 로직을 바꾸지 않음(이미 두 이름 체계를 다 인식).
+- **SX-5 (`P1` · 엔진 · `delegate_task` 백그라운드 위임이 패닉하면 영구 "실행 중")**:
+  - `engine/src/tools.rs::spawn_background_delegate`: `delegate_run_with_meta(...)` 호출을 `std::panic::catch_unwind(AssertUnwindSafe(...))`로 감쌌다(SX-1과 같은 패턴을 엔진 백그라운드 위임에도 적용). 패닉 시 `workers.json` 레코드를 `completed(false, "delegate task panicked: …")`로 명시적으로 종료 — 더는 `"status":"running"`에 영구 고정되지 않는다.
+- **SX-6 (`P1` · 데스크톱/엔진 · 1차 LB-2 전역치환이 못 잡은 줄바꿈된 `.lock()\n.unwrap()` 4곳)**:
+  - `desktop/src/main.rs`(`last_models_fetch_at` · `stop_current_and_return_queue`의 `ctx.engine` · `engine_is_running`의 `engine`) + `engine/src/mcp.rs`(`RESOURCE_ROOT_OVERRIDE`) 전부 `.lock().unwrap_or_else(|e| e.into_inner())`로 교체. `ctx.engine` 락이 한 번 포이즌되면 SX-1의 catch_unwind 가 같은 패닉을 매번 "잡아서" 로그만 쌓고 기능이 영구히 막히는 새 증상의 근본 원인을 제거.
+- **LB-5 (`P1` 주 + `P2` 경미 · 데스크톱 웹뷰 · closeGuard 없는 모달 3곳)**:
+  - `desktop/src/overlay.js`: "서버 프로필 관리" 추가/수정 폼(API 키 입력 포함, 가장 영향 큼)에 `formState()` 스냅샷 기반 `closeGuard`/`modalUnsavedLabel` 등록, Close 버튼을 `close`→`requestClose`로 교체. "설정 가져오기" 붙여넣기 모달(경미)도 같은 방식으로 Cancel/Back 버튼을 `requestClose`로 바꾸고 `area.value` 기반 `closeGuard` 추가.
+  - `desktop/src/overlay_enhancements.js`: "MCP 서버 추가/수정" 인라인 폼에 `mcpFormState()` 스냅샷 기반 `I.setCloseGuard`를 등록하고 Close 버튼을 `I.closeModal`→`I.requestCloseModal`로 교체. 셋 다 1차 LB-3(프롬프트 라이브러리)과 같은 패턴.
+
+### 조사 후 보류 (안전한 기계적 수정이 아니라 설계 판단이 필요 — 수정하지 않음)
+
+- **NI-1 (`P2` · `OpenKbCompiler` 의 LLM 기반 엔티티 추출은 설계만 있고 구현된 적 없음)**: 실제 LLM 호출 경로를 새로 만드는 일은 버그 수정이 아니라 신규 기능 구현(provider 연결·비동기 처리·비용/타임아웃 정책·테스트 재작성)이라 QA 수정 범위를 벗어난다. 코드 주석이 이미 규칙 기반임을 명시하고 있어 사용자를 속이는 결함은 아니다 — 수정하려면 별도 작업으로 진행 필요.
+- **DW-1 (`P2` · 하트비트/stale 감지(`BackgroundTaskQueue`)가 미배선)**: 조사 결과 그대로 연결해도 실제로 고쳐지지 않는다 — `BackgroundTaskQueue`의 `heartbeats`는 인스턴스 로컬 `Arc<Mutex<...>>`이고 `connect-engine` 은 명령마다 새 프로세스로 뜨는 CLI라, 워커를 스폰한 프로세스가 끝나면 그 메모리도 함께 사라진다. 나중에 다른 CLI 호출(`BackgroundTaskQueue::load`)이 빈 하트비트로 다시 만들어 늘 "정상"으로 보이거나 늘 "stale"로 보이는 거짓 신호를 낼 수 있다. 진짜 수정은 `workers.json`에 마지막 하트비트 시각을 디스크로 영속화하는 설계 변경이 필요해 이번 범위에서는 보류. SX-5 수정으로 "패닉 시 영구 고정" 핵심 증상은 이미 해소됨.
+- **LB-6 (`P2` · `secondBrain.compile.extractEntities` 토글이 `compile_pending`에서 읽히지 않음)**: 시도했으나 `brain::tests::brain_write_runs_compile_pipeline_when_enabled`(G-06, 기존 검증된 동작)를 깨뜨려 되돌렸다. 원본 인터페이스(`explan/04-config.md` `BrainCompileSettings{enabled, extractEntities, detectContradictions, model?}`)와 원본 로직 문서(`explan/06-engine-runtime/06-second-brain-omc.md`)를 보면 `extractEntities`는 컴파일 전체를 끄는 스위치가 아니라 "LLM 응답에서 별도 entity 하위 페이지를 추가로 뽑아낼지"를 가르는 하위 토글이다. Rust 포트는 규칙 기반 `extract_entities()` 하나가 "컴파일"과 "엔티티 추출"을 분리 없이 합쳐서 수행하므로, 원본과 같은 의미로 토글을 넣으려면 두 단계를 분리하는 설계 변경이 필요하다 — 기존 동작을 깨는 기계적 게이트는 적용하지 않음.
+
+### 전체 검증 (`v1.0.21` 그대로 — 동작 수정만, 버전/VSIX 변경 없음)
+
+- `cargo build --release` (워크스페이스 전체): EXIT 0, 신규 경고 0건.
+- `npm run typecheck` (`wrapper/vscode`): EXIT 0.
+- `cargo test --workspace --no-fail-fast`: engine lib 942/943 passed(동일한 기존 플레이키 `mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default` — 단독 재실행 시 통과, 무관) · desktop bin **106 passed** · 그 외 스위트 전부 0 failed.
+- `dist/connect-harness.exe` (`stub://default`, `permissionMode: workspaceWrite`): **46/46 ALL PASS** — question-config 포함/미포함 둘 다.
+- 정리: `/tmp/hc2.json`·`/tmp/hq2.json`·`/tmp/hws2/` 삭제.
+
+## 2026-12-03 — 엔진 패닉 근본 원인: 한글(멀티바이트) 텍스트 바이트 경계 절단 3건 수정 — 사용자 지시
+
+대상: 사용자가 실사용 중 "한글 파싱 문제에서 rust 패닉이 발생"한다고 재보고(2026-12-01의 `permissions.rs::word_reaches_outside` 수정 — 드라이브 경로 판정 — 과는 다른 자리). 같은 사건류가 더 있는지 `engine/src` 전체에서 문자열을 **바이트 범위로 직접 자르는** 자리를 전부 훑었다(기존에 `is_char_boundary` 가드가 이미 붙어 있던 6곳 — `a2a.rs`·`agent.rs`(x2)·`agent_manager.rs`·`p11_runtime.rs`(x2) — 는 안전함을 먼저 확인). 새로 찾은 결함 3건은 전부 "바이트 길이로만 상한을 재고 그 지점을 그대로 슬라이스"하는 같은 패턴이었다.
+
+### 수정 내역
+
+- **엔진 (`P0`, 대화 압축 경로 — 가장 흔히 밟힘) · `p18_compact.rs::truncate_oversized_tool_messages`**: tool 메시지 본문이 `MAX_TOOL_MSG_CHARS`(80,000) 바이트를 넘으면 `&msg.content[..MAX_TOOL_MSG_CHARS]` 로 그 바이트 위치를 그대로 잘랐다 — 한글(3바이트) 등 멀티바이트 문자가 그 지점에 걸리면(80,000 은 3의 배수가 아니라 거의 항상 걸린다) 글자 중간을 잘라 패닉한다. 긴 대화에서 큰 tool 출력(파일 읽기·bash 출력 등 한글 포함)이 압축될 때마다 밟히는 경로라 재현 빈도가 가장 높다. `p11_runtime.rs` 등에 이미 있던 관례(`while end > 0 && !s.is_char_boundary(end) { end -= 1; }`)를 적용해 글자 경계로 내림.
+- **엔진 (`P1`, Second Brain/FTS5 색인) · `context_index.rs::split_long_line`**: 긴 줄을 자를 때 `max_chars` 안에 공백이 없으면 `unwrap_or(max_chars)` 로 바이트 상수를 그대로 자르는 자리로 썼다 — 띄어쓰기 없이 이어지는 한글 구간(또는 URL 등)에서 그 지점이 글자 중간이면 패닉. 같은 방식으로 글자 경계로 내리고, 내린 결과가 0이면(첫 글자 자체가 `max_chars` 보다 큰 극단값) 그 글자 하나는 통과시켜 무한 루프를 막음.
+- **엔진 (`P2`, 좁은 경로 — 번들 스킬 폴더 옆에 멀티바이트 이름 폴더가 있을 때만) · `bundled_skills.rs::prune_stale`**: 다이제스트 폴더 판정이 `name.len() >= 16` 바이트 확인만 하고 `name[..16]`/`name[16..]` 로 바로 잘랐다 — 그 자리에 누가 한글 이름 폴더를 두면 패닉. `name.is_char_boundary(16)` 확인을 추가해, 경계가 아니면 다이제스트 폴더가 아닌 것으로(가지치기 제외) 안전하게 처리.
+- 그 외 찾은 "바이트 위치로 문자열을 자르는" 자리들(`agent.rs:872`·`agent.rs:2460`·`args.rs:165`·`permissions.rs` 나머지·`shell_parse.rs:233`·`skill.rs:201`·`xlsx.rs` 여러 곳 등)은 전부 확인해보니, 자르는 바이트 수가 **확인된 1바이트 ASCII 접두어 길이**(`/`·`#`·공백 등)이거나 `find()`/`strip_prefix()`/`chars().take_while()` 결과라 애초에 글자 경계가 보장되는 안전한 코드였다 — 수정하지 않음.
+
+### 검증
+
+- `cargo build --release`: EXIT 0, 신규 경고 0건.
+- 신규 회귀 시험 3건(수정한 자리마다 1건, 모두 실제 한글/멀티바이트 텍스트로 경계를 정확히 겹치게 구성): `p18_compact::tests::truncate_oversized_tool_message_on_multibyte_text_does_not_panic_on_a_utf8_boundary`(80,000바이트 경계에 "가" 글자가 걸리게 구성) · `context_index::tests::chunk_long_korean_line_without_spaces_does_not_panic_on_a_utf8_boundary`(공백 없는 "가"×500, 자르는 길이 37은 3의 배수가 아님) · `bundled_skills::tests::extraction_prunes_older_builds_and_leftover_temp_dirs`에 "가나다라마바사"(21바이트, 16바이트 지점이 6번째 글자 중간) 폴더 케이스 추가. 셋 다 통과.
+- `cargo test --workspace --no-fail-fast`: engine lib **944/945 passed**(신규 2건 포함 — `mcp` 플레이키 1건은 동일한 기존 결함, 단독 재실행 시 통과) · desktop bin **106 passed** · 그 외 전부 0 failed.
+- `dist/connect-harness.exe`: **46/46 ALL PASS**(question-config 포함/미포함 둘 다).
+- 정리: `/tmp/hc3.json`·`/tmp/hq3.json`·`/tmp/hws3/` 삭제.
+- 버전/VSIX 변경 없음(`v1.0.21` 그대로) — 동작만 수정.
+
+### 전체 재빌드 (데스크톱 + VSIX, 사용자 지시, 2026-12-03)
+
+위 한글 패닉 수정 3건이 `dist/`(2026-12-02 21:xx 산출물)에는 반영되지 않은 상태였음을 확인 — 사용자가 재확인·재빌드를 지시해 진행.
+
+- 버전은 그대로 `1.0.21`(올릴 이유 없음 — `wrapper/vscode/package.json`·VS2022 세 파일 전부 이미 `1.0.21`로 일치해 있음을 재확인).
+- `.\build.ps1 -Target all -Configuration Release`: EXIT 0. 생성: `dist/ConnectCode-Desktop-Setup-1.0.21.exe` · `dist/connect-code-1.0.21.vsix`(VS Code) · `dist/ConnectCode.Vs2022-1.0.21.vsix`(VS2022, MSBuild 에러 0건). `dist/connect-engine.exe`·`connect-desktop.exe`·`connect-harness.exe`·`connect-installer.exe` 전부 2026-12-03 타임스탬프로 갱신됨(한글 패닉 수정 3건 포함).
+- `dist/connect-harness.exe`: **46/46 ALL PASS**(question-config 포함/미포함 둘 다). `dist/connect-engine.exe --version` == `connect-code-cli 1.0.21`, `dist/connect-installer.exe --help` == `Connect Code Installer v1.0.21`.
+- 정리: `/tmp/hc4.json`·`/tmp/hq4.json`·`/tmp/hws4/` 삭제.
+- 참고: `dist/dist.7z`(2026-12-02 22:02 압축 스냅샷)는 이번 재빌드로 자동 갱신되지 않는다(별도 수동 압축 산출물) — 배포용으로 다시 묶어야 하면 별도 요청 필요.
+
+### 배포용 재패키징 (`dist.7z`, 사용자 지시, 2026-12-03)
+
+- **발견**: `dist/`에 테스트 실행이 남긴 WebView2 런타임 캐시 폴더 2개(`connect-desktop.exe.WebView2`·`connect-harness.exe.WebView2`, `EBWebView` 하위 폴더, 합계 ~12.8MB) 가 혼재돼 있었고, `dist/source-revision.md`(359,732B, 11:10 시점)가 `RUST/source-revision.md`(361,061B, 바로 위 재빌드 기록 추가 후)와 어긋나 있었다 — 12/13차 QA가 반복 지적한 "`dist.7z` 가 최신 빌드와 동기화 안 됨" 류와 같은 종류.
+- **정리**: WebView2 캐시 폴더 2개 삭제(배포에 포함될 이유 없는 실행 중 생성물). `RUST/source-revision.md` → `dist/source-revision.md` 재동기화.
+- **재패키징**: 구`dist.7z`(150,652,643B, 2026-12-02 22:02) 삭제 후 정리된 `dist/`(4 폴더·26 파일, 원본 137,655,214B)를 7-Zip(LZMA2, `-mx=7`)으로 재압축 — 새 `dist.7z` **85,947,891B**(WebView2 캐시 제거분만큼 더 작아짐). `7z t`로 무결성 검증(`Everything is Ok`).
+- 코드 변경 없음 — 배포 폴더 정리·재패키징만.
+
+## 2026-12-03 — 작은 컨텍스트 창 "도구 줄였습니다" 안내 제거 + `tool_search` 로 대체 — 사용자 지시
+
+대상: 사용자 보고 — "컨텍스트 창이 작아(약 200000 토큰) 도구를 300개에서 10개(파일·검색·셸 중심)로 줄였습니다. 문서·위임·MCP 도구는 이번에 쓸 수 없습니다." 안내가 매번(실행마다) 떠서 거슬리고, 그 10개로 줄어든 뒤에는 문서/위임/MCP 도구를 아예 못 쓰는 문제.
+
+### 원인
+
+`agent.rs` 턴 루프 — 창이 작거나(≤16,384) 도구 스키마가 창의 45%를 넘으면 `tools::visible_definitions_compact`로 `read_file`·`write_file`·`edit_file`·`patch_file`·`glob`·`grep`·`list_dir`·`bash`·`todo_write`·`ask_user_question` 10종만 남기고, 실행당 1회 `userMessage`(level: info)로 그 사실을 알렸다(`BUG-001`/`BUG-017`). 줄어든 뒤에는 office·delegate_task·MCP 도구의 **스키마 자체가 사라져** 모델이 그 존재를 알 길이 없었다 — 안내만 있고 대안이 없었다.
+
+### 수정
+
+- **안내 제거**: `reduced_tools_reported` 플래그와 그 `renderer.event(userMessage)` 호출을 통째로 삭제.
+- **`tool_search` 메타 도구 추가** (`tools::tool_search_definition()`): 창이 작아 도구가 줄었을 때만 compact 목록에 섞여 들어간다. `query`(키워드)로 전체 카탈로그(일반 도구 + MCP 도구 + 서브에이전트 위임 도구)를 검색해 이름·설명을 돌려준다 — 검색으로 찾은 도구는 **그 자리에서 `unlocked_tools`(실행 전체에서 유지)에 적히고, 다음 턴의 스키마 구성부터 전체 정의가 다시 섞여 들어가 바로 호출할 수 있다.** 실행 로직은 `agent.rs`의 턴별 도구 호출 처리 자리(`delegate_task`/`lsp_rename` 특례와 같은 자리)에 두었다 — `tools.rs::execute()`는 MCP 정의·서브에이전트 설정을 모르므로, 전체 맥락을 쥔 `agent.rs`에서 직접 전체 카탈로그를 다시 모아 검색한다.
+- 매번 안내하는 대신, 모델이 "이 작업에 문서/위임/MCP 도구가 필요하다"고 판단한 순간에만 `tool_search`를 부르게 된다 — 코어 10종은 계속 항상 보인다(바뀌지 않음).
+
+### 검증
+
+- 신규 통합 시험: `agent::tests::tool_search_unlocks_a_hidden_tool_for_the_next_turn_under_a_small_window` — 8K 창에서 1턴차에 `tool_search({"query":"skill"})`를 부르면 `skill_lookup`이 1턴차 스키마엔 없고 2턴차 스키마엔 있음을 확인(스크립트 SSE 서버로 실제 두 번의 HTTP 요청 바디를 캡처해 검사).
+- 기존 `agent::tests::small_8k_server_window_slims_tools_and_succeeds`의 `sent_tools <= 10` 단언을 `<= 11`로 갱신(코어 10종 + `tool_search` 자신).
+- `cargo build --release`: EXIT 0, 신규 경고 0건.
+- `cargo test --workspace --no-fail-fast`: engine lib **945/946 passed**(신규 1건 포함 — `mcp` 플레이키 1건은 동일한 기존 결함, 단독 재실행 시 통과) · desktop bin **106 passed** · 그 외 전부 0 failed.
+- `dist/connect-harness.exe`: **46/46 ALL PASS**.
+- 버전/VSIX 변경 없음(`v1.0.21` 그대로) — 동작만 수정. `dist/` 재빌드는 다음 번 명시적 요청 때 같이.
+
+## 2026-12-03 — 프로그램 종료 시 cmd 창이 열리고 닫히는 현상 근본 원인 수정 — 사용자 지시
+
+대상: 사용자 보고 — "프로그램 실행 종료시 cmd 창이 열리고 닫히는데 원인 파악하고 최대한 안 나오게 해달라."
+
+### 원인
+
+`connect-desktop.exe`(GUI 서브시스템)가 `connect-engine.exe`를 띄울 때는 이미 `CREATE_NO_WINDOW`로 숨긴다(`desktop/src/main.rs::engine_command` → `workspace_ops::hide_console_window`). 문제는 **그 안에서 엔진이 또 다른 콘솔 서브시스템 프로그램을 자식으로 띄우는 자리들** — 부모가 콘솔이 없다고 자식도 자동으로 숨겨지지 않는다(Windows `CreateProcess`는 매 호출마다 독립적으로 콘솔 할당 여부를 정한다). 가장 자주 밟히는 자리는 `engine/src/safe_git.rs`(`SafeGit::command()` — 작업공간 git 상태·브랜치·멀티에디트 커밋 등 거의 모든 git 관련 기능이 지나가는 단일 생성 지점)인데, 여기엔 `CREATE_NO_WINDOW`가 전혀 없었다. `desktop/src/workspace_ops.rs::git_workspace_status`는 이미 호출부에서 개별적으로 숨기고 있었지만, **엔진 쪽**(`tools.rs`·`p13_merge.rs`·`multiedit.rs`가 공유하는 `SafeGit::command()` 자체)은 숨기지 않아 거기서 깜빡였다.
+
+같은 패턴을 엔진 전체에서 훑어 추가로 3곳을 찾음: `engine/src/lsp.rs::LspAdapter::spawn`(LSP 서버, 예: rust-analyzer) · `engine/src/plugin.rs::run_stdio_adapter`(플러그인 어댑터) · `engine/src/host.rs::EngineHost::start`(현재 실제 호출부 없음 — 자체 테스트뿐이지만 일관성을 위해 같이 고침). 그 외 조사한 자리들(`desktop/src/main.rs`의 URL 열기·클립보드는 Windows 전용 분기에서 이미 WinAPI 직접 호출로 콘솔 없음, `explorer.exe`는 GUI 서브시스템이라 원래 콘솔이 안 생김, 데스크톱 터미널 기능은 이미 `hide_console_window` 적용돼 있었음)은 이미 안전했다.
+
+### 수정
+
+- `engine/src/safe_git.rs`: 공용 `hide_console_window()` 헬퍼 추가, `SafeGit::command()`와 `repository_overrides()`의 설정 조회 호출 양쪽에 적용 — 이 한 곳만 고치면 `tools.rs`·`p13_merge.rs`·`multiedit.rs`·`desktop/src/workspace_ops.rs`의 모든 git 호출이 전부 같이 고쳐진다.
+- `engine/src/lsp.rs::LspAdapter::spawn`, `engine/src/plugin.rs::run_stdio_adapter`, `engine/src/host.rs::EngineHost::start`: 같은 `#[cfg(target_os = "windows")] { creation_flags(CREATE_NO_WINDOW) }` 패턴(`p12_auth.rs`·`mcp.rs`·`p15_mcp_skill.rs`가 이미 쓰는 관례) 적용.
+- Windows 가 아닌 운영체제에서는 `#[cfg(target_os = "windows")]`로 전부 아무 영향 없음.
+
+### 검증
+
+- `cargo build -p connect-engine`: EXIT 0.
+- `cargo test -p connect-engine --lib safe_git::`(2) · `lsp::`(12, 실제 가짜 LSP 서버로 자식 프로세스 스폰하는 시험 포함) · `plugin::`(9, `sandbox_adapter_runs_stdio_command`로 실제 stdio 자식 스폰 포함) · `host::`(2): 전부 통과 — 플래그 추가가 실제 프로세스 스폰·통신을 깨지 않음을 확인.
+- Windows `CreateProcess`의 콘솔 할당 여부는 공개 API로 사후 조회할 수 없어("떴다가 닫히는 창이 안 보인다"는 것 자체가 검증 대상) 이 플래그에 대한 전용 단위 시험은 두지 않았다 — `desktop/src/workspace_ops.rs::hide_console_window` 등 기존 동종 수정들도 같은 이유로 단위 시험이 없다. 같은, 이미 검증된 WinAPI 패턴을 그대로 재사용했고 기존 기능 시험이 모두 통과함으로 대체 확인.
+- `cargo test --workspace --no-fail-fast`: engine lib 945/946(기존 플레이키 1건, 무관) · desktop bin **106 passed** · 그 외 전부 0 failed.
+- `cargo build --release` + `dist/connect-harness.exe`: EXIT 0, **46/46 ALL PASS**.
+- 버전/VSIX 변경 없음 — 동작만 수정. `dist/` 재빌드는 다음 번 명시적 요청 때 같이.

@@ -1399,6 +1399,21 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .composer-box textarea { min-height: 3em; }
 }
 
+/*
+ * 15차 QA BUG-003: 320×260 처럼 **세로가** 모자란 창에서 `.topbar`/`.toolbar` 가 위 규칙으로
+ * 4줄까지 접히면, 그 높이만으로 `#statusBar` + `.composer`(입력칸·버튼줄)를 합친 값이
+ * 창 높이를 넘는다(실측 `scrollHeight` 463 > `clientHeight` 223). `.chat` 은
+ * `flex:1; min-height:0` 이라 0까지 줄지만 `.composer` 는 `flex:0 0 auto`(고정)라 줄지
+ * 않고, `body` 가 `overflow: hidden` 이라 넘친 부분(= 보내기 버튼)에 닿을 길이 없었다.
+ *
+ * 위 폭 규칙들처럼 숨기거나 줄을 더 접는 대신 — 그러면 320px 보다 더 좁은/짧은 창에서
+ * 또 같은 일이 난다 — `body` 자체를 세로로 스크롤되게 연다. `.chat` 의 자체 스크롤과
+ * 겹쳐도 바깥 스크롤은 "화면에 안 보이는 아래쪽 칸(= 보내기)" 하나만을 위한 것이라 무해하다.
+ */
+@media (max-height: 340px) {
+  body { overflow-y: auto; overflow-x: hidden; }
+}
+
 /* 빈 첫 화면의 예시 — 누르면 입력칸에 채워진다(보내지는 않는다). */
 .welcome-examples {
   display: grid;

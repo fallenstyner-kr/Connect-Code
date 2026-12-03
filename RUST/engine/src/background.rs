@@ -126,7 +126,7 @@ impl BackgroundTaskQueue {
           + 'static,
     {
         let flag = self.cancellations.register(id);
-        self.heartbeats.lock().unwrap().beat(id);
+        self.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).beat(id);
         // 저장소 상태 running.
         if let Some(t) = self.store.tasks.iter_mut().find(|t| &t.id == id) {
             t.status = RUNNING.into();
@@ -156,7 +156,7 @@ impl BackgroundTaskQueue {
                 let _ = std::fs::write(&store_path, raw);
             }
             // 워커가 끝났다 — 생존 감시 대상에서 뺀다.
-            heartbeats.lock().unwrap().remove(&id_owned);
+            heartbeats.lock().unwrap_or_else(|e| e.into_inner()).remove(&id_owned);
         });
         id.to_string()
     }
@@ -169,7 +169,7 @@ impl BackgroundTaskQueue {
                 "title": t.title,
                 "status": t.status,
                 "output": t.output,
-                "stale": self.heartbeats.lock().unwrap().is_stale(id),
+                "stale": self.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).is_stale(id),
             })
         })
     }
@@ -177,7 +177,7 @@ impl BackgroundTaskQueue {
     /// 워커 생존 보고 — 원본 하트비트. 워커가 일을 진행할 때마다 불러야 하며,
     /// 이를 안 부른 워커는 `STALE_AFTER` 뒤에 stale 로 잡힌다.
     pub fn beat(&mut self, id: &str) {
-        self.heartbeats.lock().unwrap().beat(id);
+        self.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).beat(id);
     }
 
     /// `id` 취소 — `background_cancel`. 실행 중이면 플래그, 이미 종료면 상태만.
@@ -189,6 +189,32 @@ impl BackgroundTaskQueue {
             self.store.stop(id);
         }
         known
+    }
+}
+
+static WORKER_STORE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn worker_store_lock() -> std::sync::MutexGuard<'static, ()> {
+    WORKER_STORE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn atomic_write_json(path: &Path, raw: &str) {
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    if std::fs::write(&tmp, raw).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(path);
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::write(path, raw);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
 }
 
@@ -314,10 +340,11 @@ impl WorkerTaskStore {
     }
 
     pub fn save(&self) {
+        let _guard = worker_store_lock();
         let dir = self.workspace.join(".connect-code");
-        if let Ok(_) = std::fs::create_dir_all(&dir) {
+        if std::fs::create_dir_all(&dir).is_ok() {
             if let Ok(raw) = serde_json::to_string_pretty(&self.tasks) {
-                let _ = std::fs::write(dir.join("workers.json"), raw);
+                atomic_write_json(&dir.join("workers.json"), &raw);
             }
         }
     }
@@ -346,14 +373,37 @@ pub fn run_tool(name: &str, input: &Value, workspace: &Path) -> (bool, Value, St
         "worker_task_output" => {
             let id = input["id"].as_str().unwrap_or("");
             let text = input["text"].as_str().unwrap_or("");
-            if store.append_output(id, text) {
+            if !text.is_empty() {
+                if !store.append_output(id, text) {
+                    return (false, json!({}), format!("unknown worker task: {id}"));
+                }
+                let t = store.get(id).unwrap();
                 (
                     true,
-                    json!({ "id": id, "status": store.get(id).map(|t| t.status.clone()).unwrap_or_default() }),
+                    json!({
+                        "id": t.id,
+                        "title": t.title,
+                        "status": t.status,
+                        "output": t.output,
+                        "outputLines": t.output.len(),
+                    }),
                     "output appended".into(),
                 )
             } else {
-                (false, json!({}), format!("unknown worker task: {id}"))
+                match store.get(id) {
+                    Some(t) => (
+                        true,
+                        json!({
+                            "id": t.id,
+                            "title": t.title,
+                            "status": t.status,
+                            "output": t.output,
+                            "outputLines": t.output.len(),
+                        }),
+                        "worker output".into(),
+                    ),
+                    None => (false, json!({}), format!("unknown worker task: {id}")),
+                }
             }
         }
         "worker_task_stop" => {
@@ -522,15 +572,15 @@ mod tests {
             let _ = rx.recv();
             vec![]
         });
-        assert!(q.heartbeats.lock().unwrap().len() == 1, "spawn must register a heartbeat");
-        assert!(!q.heartbeats.lock().unwrap().is_stale(&id));
+        assert!(q.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).len() == 1, "spawn must register a heartbeat");
+        assert!(!q.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).is_stale(&id));
         // 하트비트 갱신 — stale 아님.
         q.beat(&id);
         assert!(q.status_of(&id).unwrap()["stale"] == json!(false));
         // 워커가 끝나면 감시에서 빠진다.
         tx.send(()).unwrap();
         assert!(wait_status(&dir, &id, COMPLETED), "not completed");
-        assert_eq!(q.heartbeats.lock().unwrap().len(), 0);
+        assert_eq!(q.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -575,6 +625,24 @@ mod tests {
         let (ok4, _, msg) = run_tool("background_output", &json!({ "id": "nope" }), &dir);
         assert!(!ok4);
         assert!(msg.contains("unknown"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_task_output_empty_text_reads_without_mutating() {
+        let dir = std::env::temp_dir().join(format!("connect-wt-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ok, r, _) = run_tool("worker_task", &json!({ "title": "t", "prompt": "p" }), &dir);
+        assert!(ok);
+        let id = r["id"].as_str().unwrap().to_string();
+        let (ok2, r2, _) = run_tool("worker_task_output", &json!({ "id": id, "text": "line-1" }), &dir);
+        assert!(ok2);
+        assert_eq!(r2["output"], json!(["line-1"]));
+        // Empty text read must NOT push "" or change outputLines.
+        let (ok3, r3, _) = run_tool("worker_task_output", &json!({ "id": id, "text": "" }), &dir);
+        assert!(ok3);
+        assert_eq!(r3["output"], json!(["line-1"]));
+        assert_eq!(r3["outputLines"], json!(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

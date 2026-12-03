@@ -7,8 +7,8 @@
     "type": "git",
     "url": "https://github.com/fallenstyner-kr/Connect-Code.git"
   },
-  "version": "1.0.13",
-  "coworkVersion": "1.0.13",
+  "version": "1.0.21",
+  "coworkVersion": "1.0.14",
   "description": "%connectCode.description%",
   "license": "MIT",
   "icon": "assets/icon.png",
@@ -2290,6 +2290,11 @@
             "minimum": 200,
             "maximum": 60000,
             "markdownDescription": "%connectCode.config.undo.bashScanMaxMs%"
+          },
+          "connectCode.undo.showWarnings": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "%connectCode.config.undo.showWarnings%"
           }
         }
       },

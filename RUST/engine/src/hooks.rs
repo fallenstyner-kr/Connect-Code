@@ -146,6 +146,15 @@ impl HookExecutor {
                 ex.collect_plugin_dir(&base, origin);
             }
         }
+        // QA14-07: 설정 `hooks.timeoutMs` 를 개별 timeout 이 0 인 훅에 기본 제한 시간(초)으로 주입한다.
+        if let Some(ms) = settings.raw_get("hooks.timeoutMs").and_then(|v| v.as_u64()) {
+            let secs = (ms.saturating_add(999) / 1000).clamp(1, MAX_TIMEOUT_SECS);
+            for h in &mut ex.hooks {
+                if h.timeout == 0 {
+                    h.timeout = secs;
+                }
+            }
+        }
         ex
     }
 
@@ -751,6 +760,25 @@ mod tests {
         assert!(!aborted);
         assert_eq!(result["ok"], false);
         assert_eq!(result["timedOut"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_with_settings_applies_hooks_timeout_ms_default() {
+        let dir = std::env::temp_dir().join(format!("connect-hook-ms-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".connect-code")).unwrap();
+        std::fs::write(
+            dir.join(".connect-code").join("hooks.json"),
+            r#"[{"event":"postToolUse","matcher":"*","command":"echo hi"},{"event":"postToolUse","matcher":"*","command":"echo custom","timeout":9}]"#,
+        )
+        .unwrap();
+        let mut settings = crate::config::Settings::default();
+        settings.raw = serde_json::json!({ "hooks": { "enabled": true, "timeoutMs": 5000 } });
+        let ex = HookExecutor::load_with_settings(&dir, &settings);
+        let hooks = ex.matching(POST_TOOL_USE, Some("bash"));
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[0].timeout, 5, "hooks.timeoutMs must populate timeout==0 hooks");
+        assert_eq!(hooks[1].timeout, 9, "explicit per-hook timeout must stay intact");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

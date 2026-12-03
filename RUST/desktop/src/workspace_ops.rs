@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// BUG-005: Windows `std::fs::canonicalize` 가 붙이는 `\\?\` · `\\?\UNC\` verbatim 접두사를 제거해
@@ -39,10 +41,62 @@ pub fn hide_console_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// 단기 자식 프로세스를 제한 시간 내에만 실행한다 (`QA14-04`).
+/// stdout/stderr 를 별도 스레드에서 드레인해 파이프 교착을 막고, 초과 시 프로세스 트리를 정리한다.
+pub fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(s) => break s,
+            None if Instant::now() >= deadline => {
+                connect_engine::tools::kill_process_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("command timed out after {}ms", timeout.as_millis()),
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(15)),
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// 작업 폴더 내부의 기존 파일 또는 폴더 경로를 검증해 돌려준다.
 pub fn resolve_existing_inside(workspace: &str, target: &str) -> Result<PathBuf, String> {
     let ws_root = std::fs::canonicalize(workspace)
-        .map_err(|e| format!("작업 폴더를 확인할 수 없습니다: {e}"))?;
+        .map_err(|e| tr!("작업 폴더를 확인할 수 없습니다: {e}", "Could not resolve the work folder: {e}"))?;
     let p = Path::new(target);
     let candidate = if p.is_absolute() {
         p.to_path_buf()
@@ -50,9 +104,9 @@ pub fn resolve_existing_inside(workspace: &str, target: &str) -> Result<PathBuf,
         Path::new(workspace).join(p)
     };
     let canon = std::fs::canonicalize(&candidate)
-        .map_err(|_| format!("대상을 찾을 수 없습니다: {}", strip_verbatim_prefix(&candidate).display()))?;
+        .map_err(|_| tr!("대상을 찾을 수 없습니다: {}", "Target not found: {}", strip_verbatim_prefix(&candidate).display()))?;
     if !canon.starts_with(&ws_root) {
-        return Err("작업 폴더 밖의 경로는 조작할 수 없습니다.".to_string());
+        return Err(tr!("작업 폴더 밖의 경로는 조작할 수 없습니다.", "Paths outside the work folder cannot be changed."));
     }
     Ok(canon)
 }
@@ -90,31 +144,49 @@ fn is_reserved_windows_name(name: &str) -> bool {
     )
 }
 
+/// 새로 만들거나 바꿀 이름의 모든 마디를 검사한다 — 만들기와 이름 바꾸기가 같은 규칙을 쓴다.
+///
+/// 어긋난 이름(`NUL` · `a.` 등)의 파일은 탐색기와 대부분의 도구가 열거나 지우지 못한다(BUG-004).
+fn validate_new_name(path: &str) -> Result<(), String> {
+    for seg in path.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        let drive = seg.len() == 2 && seg.as_bytes()[0].is_ascii_alphabetic() && seg.as_bytes()[1] == b':';
+        if drive {
+            continue;
+        }
+        if seg.contains(':') {
+            return Err(tr!("잘못된 경로 구분자가 포함되어 있습니다: {seg}", "Invalid path separator: {seg}"));
+        }
+        if seg.chars().any(|c| c < ' ' || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
+            return Err(tr!("파일 이름에 사용할 수 없는 문자가 있습니다: {seg}", "The file name contains characters that are not allowed: {seg}"));
+        }
+        if seg != "." && (seg.ends_with('.') || seg.ends_with(' ')) {
+            return Err(tr!("파일/폴더 이름은 '.' 또는 공백으로 끝날 수 없습니다: {seg}", "A file or folder name cannot end with '.' or a space: {seg}"));
+        }
+        if is_reserved_windows_name(seg) {
+            return Err(tr!("Windows 예약 장치 이름은 파일/폴더로 사용할 수 없습니다: {seg}", "Windows reserved device names cannot be used for files or folders: {seg}"));
+        }
+    }
+    Ok(())
+}
+
+/// `..` 이 폴더 마디로 쓰였는가 — `v1..v2.diff` 같은 이름은 괜찮다. Windows 는 마디 끝의 점과 공백을
+/// 버리므로 점 · 공백뿐인 마디(`.. ` · `...`)도 같은 것으로 본다.
+pub(crate) fn climbs_up(path: &str) -> bool {
+    path.split(['/', '\\']).any(|segment| segment.contains("..") && segment.trim_matches(['.', ' ']).is_empty())
+}
+
 /// 새로 생성될 파일/폴더의 대상 경로가 작업 폴더 내부인지 검증한다.
 pub fn resolve_new_inside(workspace: &str, rel_or_abs: &str) -> Result<PathBuf, String> {
     let trimmed = rel_or_abs.trim();
     if trimmed.is_empty() {
-        return Err("이름 또는 경로가 비어 있습니다.".to_string());
+        return Err(tr!("이름 또는 경로가 비어 있습니다.", "The name or path is empty."));
     }
-    if trimmed.contains("..") {
-        return Err("상위 폴더(..) 경로는 허용되지 않습니다.".to_string());
+    if climbs_up(trimmed) {
+        return Err(tr!("상위 폴더(..) 경로는 허용되지 않습니다.", "Parent folder (..) paths are not allowed."));
     }
-    for seg in trimmed.split(['/', '\\']).filter(|s| !s.is_empty()) {
-        if seg.contains(':') && !(seg.len() == 2 && seg.as_bytes()[0].is_ascii_alphabetic() && seg.as_bytes()[1] == b':') {
-            return Err(format!("잘못된 경로 구분자가 포함되어 있습니다: {seg}"));
-        }
-        if seg.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
-            return Err(format!("파일 이름에 사용할 수 없는 문자가 있습니다: {seg}"));
-        }
-        if seg != "." && (seg.ends_with('.') || seg.ends_with(' ')) {
-            return Err(format!("파일/폴더 이름은 '.' 또는 공백으로 끝날 수 없습니다: {seg}"));
-        }
-        if !(seg.len() == 2 && seg.as_bytes()[1] == b':') && is_reserved_windows_name(seg) {
-            return Err(format!("Windows 예약 장치 이름은 파일/폴더로 사용할 수 없습니다: {seg}"));
-        }
-    }
+    validate_new_name(trimmed)?;
     let ws_root = std::fs::canonicalize(workspace)
-        .map_err(|e| format!("작업 폴더를 확인할 수 없습니다: {e}"))?;
+        .map_err(|e| tr!("작업 폴더를 확인할 수 없습니다: {e}", "Could not resolve the work folder: {e}"))?;
     let p = Path::new(trimmed);
     let candidate = if p.is_absolute() {
         p.to_path_buf()
@@ -126,13 +198,13 @@ pub fn resolve_new_inside(workspace: &str, rel_or_abs: &str) -> Result<PathBuf, 
     while !probe.exists() {
         match probe.parent() {
             Some(parent) => probe = parent,
-            None => return Err("유효하지 않은 경로입니다.".to_string()),
+            None => return Err(tr!("유효하지 않은 경로입니다.", "Invalid path.")),
         }
     }
     let canon_ancestor = std::fs::canonicalize(probe)
-        .map_err(|e| format!("상위 폴더를 확인할 수 없습니다: {e}"))?;
+        .map_err(|e| tr!("상위 폴더를 확인할 수 없습니다: {e}", "Could not resolve the parent folder: {e}"))?;
     if !canon_ancestor.starts_with(&ws_root) {
-        return Err("작업 폴더 밖에는 파일이나 폴더를 만들 수 없습니다.".to_string());
+        return Err(tr!("작업 폴더 밖에는 파일이나 폴더를 만들 수 없습니다.", "Files and folders cannot be created outside the work folder."));
     }
     Ok(candidate)
 }
@@ -141,17 +213,16 @@ pub fn resolve_new_inside(workspace: &str, rel_or_abs: &str) -> Result<PathBuf, 
 pub fn create_workspace_file(workspace: &str, rel_path: &str, initial_content: &str) -> Result<Value, String> {
     let target = resolve_new_inside(workspace, rel_path)?;
     if target.exists() {
-        return Err(format!(
-            "이미 같은 이름의 파일 또는 폴더가 있습니다: {}",
+        return Err(tr!("이미 같은 이름의 파일 또는 폴더가 있습니다: {}", "A file or folder with that name already exists: {}",
             strip_verbatim_prefix(&target).display()
         ));
     }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| format!("상위 폴더를 생성하지 못했습니다: {e}"))?;
+            .map_err(|e| tr!("상위 폴더를 생성하지 못했습니다: {e}", "Could not create the parent folder: {e}"))?;
     }
     std::fs::write(&target, initial_content.as_bytes())
-        .map_err(|e| format!("파일을 생성하지 못했습니다: {e}"))?;
+        .map_err(|e| tr!("파일을 생성하지 못했습니다: {e}", "Could not create the file: {e}"))?;
     let ws_root = std::fs::canonicalize(workspace).unwrap_or_else(|_| PathBuf::from(workspace));
     let clean_target = strip_verbatim_prefix(&target);
     let clean_ws = strip_verbatim_prefix(&ws_root);
@@ -171,10 +242,10 @@ pub fn create_workspace_file(workspace: &str, rel_path: &str, initial_content: &
 pub fn create_workspace_dir(workspace: &str, rel_path: &str) -> Result<Value, String> {
     let target = resolve_new_inside(workspace, rel_path)?;
     if target.exists() {
-        return Err(format!("이미 존재하는 경로입니다: {}", strip_verbatim_prefix(&target).display()));
+        return Err(tr!("이미 존재하는 경로입니다: {}", "The path already exists: {}", strip_verbatim_prefix(&target).display()));
     }
     std::fs::create_dir_all(&target)
-        .map_err(|e| format!("폴더를 생성하지 못했습니다: {e}"))?;
+        .map_err(|e| tr!("폴더를 생성하지 못했습니다: {e}", "Could not create the folder: {e}"))?;
     let ws_root = std::fs::canonicalize(workspace).unwrap_or_else(|_| PathBuf::from(workspace));
     let clean_target = strip_verbatim_prefix(&target);
     let clean_ws = strip_verbatim_prefix(&ws_root);
@@ -193,67 +264,132 @@ pub fn create_workspace_dir(workspace: &str, rel_path: &str) -> Result<Value, St
 /// 파일 또는 폴더 이름 변경(같은 부모 내 또는 워크스페이스 내 이동).
 pub fn rename_workspace_entry(workspace: &str, old_path: &str, new_name_or_rel: &str) -> Result<Value, String> {
     let ws_root = std::fs::canonicalize(workspace)
-        .map_err(|e| format!("작업 폴더를 확인할 수 없습니다: {e}"))?;
+        .map_err(|e| tr!("작업 폴더를 확인할 수 없습니다: {e}", "Could not resolve the work folder: {e}"))?;
     let src = resolve_existing_inside(workspace, old_path)?;
     if src == ws_root {
-        return Err("작업 폴더 루트 자체의 이름은 바꿀 수 없습니다.".to_string());
+        return Err(tr!("작업 폴더 루트 자체의 이름은 바꿀 수 없습니다.", "The work folder itself cannot be renamed."));
     }
     let trimmed = new_name_or_rel.trim();
-    if trimmed.is_empty() || trimmed.contains("..") {
-        return Err("올바르지 않은 새 이름입니다.".to_string());
+    if trimmed.is_empty() || climbs_up(trimmed) {
+        return Err(tr!("올바르지 않은 새 이름입니다.", "The new name is not valid."));
     }
     let dst = if trimmed.contains('/') || trimmed.contains('\\') {
         resolve_new_inside(workspace, trimmed)?
     } else {
         let parent = src
             .parent()
-            .ok_or_else(|| "상위 폴더를 확인할 수 없습니다.".to_string())?;
+            .ok_or_else(|| tr!("상위 폴더를 확인할 수 없습니다.", "Could not resolve the parent folder."))?;
+        validate_new_name(trimmed)?;
         let cand = parent.join(trimmed);
         if !cand.starts_with(&ws_root) {
-            return Err("작업 폴더 밖으로는 이동할 수 없습니다.".to_string());
+            return Err(tr!("작업 폴더 밖으로는 이동할 수 없습니다.", "Items cannot be moved outside the work folder."));
         }
         cand
     };
-    if dst.exists() {
-        return Err(format!("이미 같은 이름이 존재합니다: {}", strip_verbatim_prefix(&dst).display()));
+    // 대소문자만 바꾸는 것은 같은 파일이다.
+    if dst.exists() && std::fs::canonicalize(&dst).ok().as_deref() != Some(src.as_path()) {
+        return Err(tr!("이미 같은 이름이 존재합니다: {}", "That name already exists: {}", strip_verbatim_prefix(&dst).display()));
     }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::rename(&src, &dst).map_err(|e| format!("이름을 변경하지 못했습니다: {e}"))?;
+    std::fs::rename(&src, &dst).map_err(|e| tr!("이름을 변경하지 못했습니다: {e}", "Could not rename: {e}"))?;
     let clean_src = strip_verbatim_prefix(&src);
     let clean_dst = strip_verbatim_prefix(&dst);
     let clean_ws = strip_verbatim_prefix(&ws_root);
-    let rel = clean_dst
-        .strip_prefix(&clean_ws)
-        .unwrap_or(&clean_dst)
-        .to_string_lossy()
-        .replace('\\', "/");
+    let relative = |path: &Path| path.strip_prefix(&clean_ws).unwrap_or(path).to_string_lossy().replace('\\', "/");
     Ok(json!({
         "ok": true,
         "oldPath": clean_src.to_string_lossy(),
+        "oldRelPath": relative(&clean_src),
         "path": clean_dst.to_string_lossy(),
-        "relPath": rel,
+        "relPath": relative(&clean_dst),
     }))
 }
 
 /// 작업 폴더 내부 파일 또는 폴더 삭제.
 pub fn delete_workspace_entry(workspace: &str, target: &str) -> Result<Value, String> {
     let ws_root = std::fs::canonicalize(workspace)
-        .map_err(|e| format!("작업 폴더를 확인할 수 없습니다: {e}"))?;
+        .map_err(|e| tr!("작업 폴더를 확인할 수 없습니다: {e}", "Could not resolve the work folder: {e}"))?;
     let canon = resolve_existing_inside(workspace, target)?;
     if canon == ws_root {
-        return Err("작업 폴더 루트는 삭제할 수 없습니다.".to_string());
+        return Err(tr!("작업 폴더 루트는 삭제할 수 없습니다.", "The work folder itself cannot be deleted."));
     }
-    if canon.is_dir() {
-        std::fs::remove_dir_all(&canon).map_err(|e| format!("폴더를 삭제하지 못했습니다: {e}"))?;
+    let shown = strip_verbatim_prefix(&canon);
+    let inside = shown
+        .strip_prefix(strip_verbatim_prefix(&ws_root))
+        .unwrap_or(&shown)
+        .to_string_lossy()
+        .into_owned();
+    // 어긋난 이름의 항목은 휴지통이 받지 못한다 — 앱에서 지울 수 있게 바로 지운다.
+    let permanent = cfg!(not(windows)) || validate_new_name(&inside).is_err();
+    // 시험은 사용자의 휴지통에 파일을 쌓지 않는다.
+    if permanent || cfg!(test) {
+        if canon.is_dir() {
+            std::fs::remove_dir_all(&canon).map_err(|e| tr!("폴더를 삭제하지 못했습니다: {e}", "Could not delete the folder: {e}"))?;
+        } else {
+            std::fs::remove_file(&canon).map_err(|e| tr!("파일을 삭제하지 못했습니다: {e}", "Could not delete the file: {e}"))?;
+        }
     } else {
-        std::fs::remove_file(&canon).map_err(|e| format!("파일을 삭제하지 못했습니다: {e}"))?;
+        move_to_recycle_bin(&shown)?;
     }
     Ok(json!({
         "ok": true,
-        "deleted": canon.to_string_lossy(),
+        "deleted": shown.to_string_lossy(),
+        "relPath": inside.replace('\\', "/"),
+        "permanent": permanent,
     }))
+}
+
+/// 휴지통으로 옮긴다. 휴지통에 담을 수 없는 위치(네트워크 드라이브 · 너무 큰 항목)면 Windows 가
+/// 영구 삭제를 묻는다.
+#[cfg(windows)]
+fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct FileOperation {
+        window: isize,
+        operation: u32,
+        from: *const u16,
+        to: *const u16,
+        flags: u16,
+        aborted: i32,
+        mappings: *const std::ffi::c_void,
+        title: *const u16,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHFileOperationW(operation: *mut FileOperation) -> i32;
+    }
+    const DELETE: u32 = 3;
+    const SILENT: u16 = 0x0004;
+    const NO_CONFIRMATION: u16 = 0x0010;
+    const ALLOW_UNDO: u16 = 0x0040;
+    const NO_ERROR_UI: u16 = 0x0400;
+    const WARN_IF_PERMANENT: u16 = 0x4000;
+    // 목록은 빈 문자열로 끝난다.
+    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut operation = FileOperation {
+        window: 0,
+        operation: DELETE,
+        from: from.as_ptr(),
+        to: std::ptr::null(),
+        flags: ALLOW_UNDO | NO_CONFIRMATION | SILENT | NO_ERROR_UI | WARN_IF_PERMANENT,
+        aborted: 0,
+        mappings: std::ptr::null(),
+        title: std::ptr::null(),
+    };
+    // SAFETY: 구조체와 경로 버퍼는 호출이 끝날 때까지 살아 있다.
+    let code = unsafe { SHFileOperationW(&mut operation) };
+    if code != 0 || operation.aborted != 0 || path.exists() {
+        return Err(tr!("휴지통으로 옮기지 못했습니다 (코드 {code}).", "Could not move it to the recycle bin (code {code})."));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_to_recycle_bin(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// OS 탐색기에서 대상 파일/폴더를 선택해 연다.
@@ -276,13 +412,13 @@ pub fn reveal_in_os_explorer(workspace: &str, target: &str) -> Result<(), String
         } else {
             cmd.arg(&clean);
         }
-        cmd.spawn().map_err(|e| format!("탐색기를 열지 못했습니다: {e}"))?;
+        cmd.spawn().map_err(|e| tr!("탐색기를 열지 못했습니다: {e}", "Could not open the file explorer: {e}"))?;
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = clean;
-        Err("이 운영체제에서는 탐색기 열기가 지원되지 않습니다.".to_string())
+        Err(tr!("이 운영체제에서는 탐색기 열기가 지원되지 않습니다.", "Opening the file explorer is not supported on this operating system."))
     }
 }
 
@@ -302,17 +438,17 @@ fn norm_git_path(p: &str) -> String {
 /// 상위 폴더가 Git 저장소이더라도 현재 폴더가 `.gitignore` 되어 있거나 홈 디렉터리 자체가 저장소인 경우에는
 /// 오탐 배지(`🌿 main`)를 표시하지 않는다.
 pub fn git_workspace_status(workspace: &str) -> (Option<String>, HashMap<String, String>) {
+    const GIT_TIMEOUT: Duration = Duration::from_secs(5);
     let mut map = HashMap::new();
     let root = Path::new(workspace);
     if !root.is_dir() {
         return (None, map);
     }
-    let Some(toplevel_raw) = hide_console_window(&mut Command::new("git"))
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
+    // QA14-04: 모든 git 조회를 SafeGit + 제한 시간(5초)으로 통일해 IPC 워커 정지를 막는다.
+    let safe_git = connect_engine::safe_git::SafeGit::new(root);
+    let mut cmd_top = safe_git.command();
+    hide_console_window(&mut cmd_top).args(["rev-parse", "--show-toplevel"]);
+    let Some(toplevel_raw) = run_command_with_timeout(&mut cmd_top, GIT_TIMEOUT)
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -332,36 +468,27 @@ pub fn git_workspace_status(workspace: &str) -> (Option<String>, HashMap<String,
     }
 
     // 현재 폴더가 저장소 루트가 아닐 때 `.gitignore` 로 무시되는 하위 폴더면 Git 비소속으로 간주한다.
-    let rel_prefix = hide_console_window(&mut Command::new("git"))
-        .args(["rev-parse", "--show-prefix"])
-        .current_dir(root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
+    let mut cmd_prefix = safe_git.command();
+    hide_console_window(&mut cmd_prefix).args(["rev-parse", "--show-prefix"]);
+    let rel_prefix = run_command_with_timeout(&mut cmd_prefix, GIT_TIMEOUT)
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().replace('\\', "/"))
         .unwrap_or_default();
     if !rel_prefix.is_empty() {
-        let is_ignored = hide_console_window(&mut Command::new("git"))
-            .args(["check-ignore", "-q", "."])
-            .current_dir(root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
+        let mut cmd_ign = safe_git.command();
+        hide_console_window(&mut cmd_ign).args(["check-ignore", "-q", "."]);
+        let is_ignored = run_command_with_timeout(&mut cmd_ign, GIT_TIMEOUT)
+            .map(|o| o.status.success())
             .unwrap_or(false);
         if is_ignored {
             return (None, map);
         }
     }
 
-    let branch = hide_console_window(&mut Command::new("git"))
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
+    let mut cmd_branch = safe_git.command();
+    hide_console_window(&mut cmd_branch).args(["rev-parse", "--abbrev-ref", "HEAD"]);
+    let branch = run_command_with_timeout(&mut cmd_branch, GIT_TIMEOUT)
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -369,13 +496,9 @@ pub fn git_workspace_status(workspace: &str) -> (Option<String>, HashMap<String,
     if branch.is_none() {
         return (None, map);
     }
-    if let Ok(out) = hide_console_window(&mut Command::new("git"))
-        .args(["status", "--porcelain", "-uall", "--", "."])
-        .current_dir(root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    {
+    let mut cmd_status = safe_git.command();
+    hide_console_window(&mut cmd_status).args(["status", "--porcelain", "-uall", "--ignore-submodules=all", "--", "."]);
+    if let Ok(out) = run_command_with_timeout(&mut cmd_status, GIT_TIMEOUT) {
         if out.status.success() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 if line.len() < 4 {
@@ -434,6 +557,102 @@ fn is_ignored_dir(name: &str) -> bool {
     )
 }
 
+const MAX_INDEXED_FILES: usize = 200_000;
+/// 글자를 칠 때마다 폴더를 다시 훑지 않는 시간.
+const INDEX_TTL: Duration = Duration::from_secs(5);
+
+struct FileIndex {
+    workspace: String,
+    built: Instant,
+    /// `(작업 폴더 기준 경로, 그 소문자, 크기)`
+    files: Arc<Vec<(String, String, u64)>>,
+    complete: bool,
+}
+
+static FILE_INDEX: Mutex<Option<FileIndex>> = Mutex::new(None);
+
+fn index_files(workspace: &str) -> (Arc<Vec<(String, String, u64)>>, bool) {
+    // 잠금을 쥔 채 훑는다 — 연달아 친 글자들이 같은 훑기를 나눠 쓴다.
+    let mut cache = FILE_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = cache.as_ref().filter(|c| c.workspace == workspace && c.built.elapsed() < INDEX_TTL) {
+        return (hit.files.clone(), hit.complete);
+    }
+    let root = Path::new(workspace);
+    let mut files = Vec::new();
+    let mut complete = true;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            if files.len() >= MAX_INDEXED_FILES {
+                complete = false;
+                pending.clear();
+                break;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                if !is_ignored_dir(&entry.file_name().to_string_lossy()) {
+                    pending.push(entry.path());
+                }
+            } else if ft.is_file() {
+                let path = entry.path();
+                let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                // Windows 의 디렉터리 항목은 크기를 함께 주므로 파일을 다시 열지 않는다.
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let lower = rel.to_lowercase();
+                files.push((rel, lower, size));
+            }
+        }
+    }
+    let files = Arc::new(files);
+    *cache = Some(FileIndex {
+        workspace: workspace.to_string(),
+        built: Instant::now(),
+        files: files.clone(),
+        complete,
+    });
+    (files, complete)
+}
+
+/// 작업 폴더 전체에서 경로에 `query` 가 든 파일 — 이름이 맞는 것, 짧은 경로 순.
+///
+/// 화면의 파일 목록은 500개 · 4단계에서 끊긴다. 그 목록만 거르면 있는 파일이 "없음" 이 된다.
+pub fn find_files(workspace: &str, query: &str, limit: usize) -> Value {
+    let needle = query.trim().replace('\\', "/").to_lowercase();
+    if needle.is_empty() {
+        return json!({ "query": query, "entries": [], "total": 0, "complete": true });
+    }
+    let (files, complete) = index_files(workspace);
+    let mut hits: Vec<(bool, &(String, String, u64))> = files
+        .iter()
+        .filter(|(_, lower, _)| lower.contains(&needle))
+        .map(|file| (!file.1.rsplit('/').next().unwrap_or("").contains(&needle), file))
+        .collect();
+    let total = hits.len();
+    hits.sort_by(|a, b| (a.0, a.1 .1.len(), &a.1 .1).cmp(&(b.0, b.1 .1.len(), &b.1 .1)));
+    let entries: Vec<Value> = hits
+        .into_iter()
+        .take(limit)
+        .map(|(_, (rel, _, size))| {
+            json!({
+                "name": rel.rsplit('/').next().unwrap_or(rel),
+                "path": Path::new(workspace).join(rel).to_string_lossy(),
+                "relPath": rel,
+                "kind": "file",
+                "size": size,
+            })
+        })
+        .collect();
+    json!({ "query": query, "entries": entries, "total": total, "complete": complete })
+}
+
+/// 내용 검색의 한도 — 넘으면 결과에 그 사실을 싣는다.
+const MAX_SEARCHED_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SEARCHED_FILES: usize = 30_000;
+const MAX_COUNTED_MATCHES: usize = 10_000;
+const SHOWN_PER_FILE: usize = 25;
+const SEARCH_BUDGET: Duration = Duration::from_secs(8);
+
 /// 작업 폴더 전체 텍스트 파일 검색(대소문자 무시 또는 정규식).
 pub fn search_in_workspace(
     workspace: &str,
@@ -458,7 +677,7 @@ pub fn search_in_workspace(
                 return json!({
                     "ok": false,
                     "query": q,
-                    "error": format!("정규식 오류: {e}"),
+                    "error": tr!("정규식 오류: {e}", "Regular expression error: {e}"),
                     "totalMatches": 0,
                     "files": [],
                 });
@@ -468,152 +687,161 @@ pub fn search_in_workspace(
         None
     };
     let needle_lower = q.to_lowercase();
+    let matches_line = |line: &str| -> Option<usize> {
+        if let Some(re) = &regex_compiled {
+            re.find(line).map(|m| m.start())
+        } else if case_sensitive {
+            line.find(q)
+        } else {
+            line.to_lowercase().find(&needle_lower)
+        }
+    };
     let root = Path::new(workspace);
+    let shown_limit = max_results.clamp(10, 500);
     let mut files_out: Vec<Value> = Vec::new();
-    let mut total_matches = 0usize;
-    let mut truncated = false;
-    let limit = max_results.clamp(10, 500);
-
-    fn walk(
-        root: &Path,
-        dir: &Path,
-        depth: usize,
-        q: &str,
-        needle_lower: &str,
-        regex_compiled: &Option<regex::Regex>,
-        case_sensitive: bool,
-        limit: usize,
-        total_matches: &mut usize,
-        truncated: &mut bool,
-        files_out: &mut Vec<Value>,
-    ) {
-        if depth > 6 || *total_matches >= limit {
-            return;
+    let (mut total, mut shown, mut visited, mut skipped_large) = (0usize, 0usize, 0usize, 0usize);
+    let mut complete = true;
+    let started = Instant::now();
+    // 이름 순으로 깊이 우선 — 뒤에 넣은 것부터 꺼내므로 거꾸로 쌓는다.
+    let mut pending = vec![root.to_path_buf()];
+    'walk: while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            let Ok(rd) = std::fs::read_dir(&path) else { continue };
+            let mut entries: Vec<_> = rd
+                .flatten()
+                .filter(|e| match e.file_type() {
+                    Ok(t) if t.is_dir() => !is_ignored_dir(&e.file_name().to_string_lossy()),
+                    Ok(t) => t.is_file(),
+                    Err(_) => false,
+                })
+                .collect();
+            entries.sort_by_key(|e| std::cmp::Reverse(e.file_name().to_string_lossy().to_lowercase()));
+            pending.extend(entries.into_iter().map(|e| e.path()));
+            continue;
         }
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
-        for entry in entries {
-            if *total_matches >= limit {
-                *truncated = true;
-                return;
-            }
-            let p = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_dir() {
-                if !is_ignored_dir(&name) {
-                    walk(
-                        root,
-                        &p,
-                        depth + 1,
-                        q,
-                        needle_lower,
-                        regex_compiled,
-                        case_sensitive,
-                        limit,
-                        total_matches,
-                        truncated,
-                        files_out,
-                    );
-                }
-            } else if ft.is_file() {
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                if size == 0 || size > 512 * 1024 {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(&p) else { continue };
-                if bytes[..bytes.len().min(4096)].contains(&0) {
-                    continue;
-                }
-                let Ok(text) = connect_engine::tools::decode_file_bytes(&bytes) else { continue };
-                let mut matches = Vec::new();
-                for (idx, line) in text.lines().enumerate() {
-                    let hit_col = if let Some(re) = regex_compiled {
-                        re.find(line).map(|m| m.start())
-                    } else if case_sensitive {
-                        line.find(q)
-                    } else {
-                        line.to_lowercase().find(needle_lower)
-                    };
-                    if let Some(col) = hit_col {
-                        let snippet: String = line.chars().take(180).collect();
-                        matches.push(json!({
-                            "line": idx + 1,
-                            "column": col + 1,
-                            "text": snippet,
-                        }));
-                        *total_matches += 1;
-                        if matches.len() >= 25 || *total_matches >= limit {
-                            if *total_matches >= limit {
-                                *truncated = true;
-                            }
-                            break;
-                        }
-                    }
-                }
-                if !matches.is_empty() {
-                    let rel = p
-                        .strip_prefix(root)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    files_out.push(json!({
-                        "name": name,
-                        "path": p.to_string_lossy(),
-                        "relPath": rel,
-                        "matches": matches,
-                    }));
-                }
+        if visited >= MAX_SEARCHED_FILES || total >= MAX_COUNTED_MATCHES || started.elapsed() >= SEARCH_BUDGET {
+            complete = false;
+            break 'walk;
+        }
+        visited += 1;
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size == 0 {
+            continue;
+        }
+        if size > MAX_SEARCHED_FILE_BYTES {
+            skipped_large += 1;
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let utf16 = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+        if !utf16 && bytes[..bytes.len().min(4096)].contains(&0) {
+            continue;
+        }
+        let Ok(text) = connect_engine::tools::decode_file_bytes(&bytes) else { continue };
+        let mut matches = Vec::new();
+        let mut in_file = 0usize;
+        for (idx, line) in text.lines().enumerate() {
+            let Some(col) = matches_line(line) else { continue };
+            in_file += 1;
+            if matches.len() < SHOWN_PER_FILE && shown < shown_limit {
+                let snippet: String = line.chars().take(180).collect();
+                matches.push(json!({ "line": idx + 1, "column": col + 1, "text": snippet }));
+                shown += 1;
             }
         }
-    }
-
-    if root.is_dir() {
-        walk(
-            root,
-            root,
-            0,
-            q,
-            &needle_lower,
-            &regex_compiled,
-            case_sensitive,
-            limit,
-            &mut total_matches,
-            &mut truncated,
-            &mut files_out,
-        );
+        total += in_file;
+        if in_file > 0 {
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            files_out.push(json!({
+                "name": rel.rsplit('/').next().unwrap_or(&rel),
+                "path": path.to_string_lossy(),
+                "relPath": rel,
+                "matches": matches,
+                "matchCount": in_file,
+            }));
+        }
     }
 
     json!({
         "ok": true,
         "query": q,
-        "totalMatches": total_matches,
-        "truncated": truncated,
+        "totalMatches": total,
+        "shownMatches": shown,
+        "truncated": shown < total || !complete || skipped_large > 0,
+        "complete": complete,
+        "skippedLarge": skipped_large,
         "files": files_out,
     })
 }
 
-/// 내장 실행 터미널 드로어 명령 실행 (타임아웃 보호, 출력 길이 제한).
-pub fn run_terminal_command(workspace: &str, command: &str, timeout_secs: u64) -> Value {
+/// 파이프를 기다리는 동안 계속 비운다 — 비우지 않으면 출력이 파이프 버퍼를 넘는 순간 자식이 쓰기에서
+/// 멈춘다 (QA 2026-11-21 BUG-022). 읽은 만큼은 파이프가 닫히지 않아도 꺼낼 수 있다.
+fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let sink = collected.clone();
+    let reader = std::thread::spawn(move || {
+        let Some(mut pipe) = pipe else { return };
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = std::io::Read::read(&mut pipe, &mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
+            // 끝없이 쓰는 명령이 메모리를 다 쓰지 않게 앞부분을 버린다.
+            if sink.len() > 8 * 1024 * 1024 {
+                let half = sink.len() / 2;
+                sink.drain(..half);
+            }
+            sink.extend_from_slice(&chunk[..n]);
+        }
+    });
+    (collected, reader)
+}
+
+/// 긴 출력은 앞과 끝을 남긴다 — 오류는 대개 끝에 있다.
+fn clip_output(text: &str) -> String {
+    const HALF: usize = 16_000;
+    let total = text.chars().count();
+    if total <= HALF * 2 {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(HALF).collect();
+    let tail: String = text.chars().skip(total - HALF).collect();
+    let omitted = total - HALF * 2;
+    format!("{head}\n{}\n{tail}", tr!("… (출력이 길어 가운데 {omitted}자를 생략했습니다) …", "… ({omitted} characters omitted from the middle) …"))
+}
+
+/// 내장 실행 터미널 드로어 명령 실행 (타임아웃 · 중지 보호, 출력 길이 제한).
+///
+/// 명령마다 새 셸이다. 끝난 위치를 `cwd` 로 돌려주어 다음 명령이 이어 쓴다.
+pub fn run_terminal_command(directory: &str, command: &str, timeout_secs: u64, stop: &AtomicBool) -> Value {
     let trimmed = command.trim();
     if trimmed.is_empty() {
-        return json!({ "ok": false, "error": "실행할 명령을 입력하세요." });
+        return json!({ "ok": false, "error": tr!("실행할 명령을 입력하세요.", "Enter a command to run.") });
     }
     let started = Instant::now();
     let max_wait = Duration::from_secs(timeout_secs.clamp(5, 120));
+    let cwd_file = std::env::temp_dir().join(format!("connect-term-{}.cwd", uuid::Uuid::new_v4().simple()));
+    let quoted = cwd_file.to_string_lossy().replace('\'', "''");
 
     #[cfg(target_os = "windows")]
-    let spawn_res = hide_console_window(&mut Command::new("powershell"))
-        .args(["-NoProfile", "-Command", &connect_engine::tools::powershell_script(trimmed)])
-        .current_dir(workspace)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    let spawn_res = {
+        let prelude = connect_engine::tools::POWERSHELL_PRELUDE.replace('\r', "");
+        // `$?` 는 바로 앞 문장의 것이므로 명령 직후에 잡는다.
+        let script = format!(
+            "{prelude}\n$global:LASTEXITCODE=0\n{trimmed}\n$ccOk=$?; $ccCode=$LASTEXITCODE\ntry {{ [IO.File]::WriteAllText('{quoted}', (Get-Location).ProviderPath) }} catch {{}}\nif ($null -ne $ccCode -and $ccCode -ne 0) {{ exit $ccCode }}\nif (-not $ccOk) {{ exit 1 }}"
+        );
+        hide_console_window(&mut Command::new("powershell"))
+            .args(["-NoProfile", "-Command", &script])
+            .current_dir(directory)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
     #[cfg(not(target_os = "windows"))]
     let spawn_res = Command::new("sh")
-        .args(["-lc", trimmed])
-        .current_dir(workspace)
+        .args(["-lc", &format!("{trimmed}\n__cc=$?\npwd > '{quoted}'\nexit $__cc")])
+        .current_dir(directory)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn();
@@ -624,7 +852,7 @@ pub fn run_terminal_command(workspace: &str, command: &str, timeout_secs: u64) -
             return json!({
                 "ok": false,
                 "command": trimmed,
-                "error": format!("명령을 시작하지 못했습니다: {e}"),
+                "error": tr!("명령을 시작하지 못했습니다: {e}", "Could not start the command: {e}"),
                 "exitCode": -1,
                 "stdout": "",
                 "stderr": "",
@@ -633,61 +861,65 @@ pub fn run_terminal_command(workspace: &str, command: &str, timeout_secs: u64) -
         }
     };
 
-    // 파이프는 기다리는 동안 계속 비워야 한다 — 비우지 않으면 출력이 파이프 버퍼를 넘는 순간
-    // 자식이 쓰기에서 멈추고, 타임아웃까지 기다린 뒤 강제 종료된다 (QA 2026-11-21 BUG-022).
-    fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = std::io::Read::read_to_end(&mut p, &mut buf);
-            }
-            buf
-        })
-    }
-    let stdout_reader = drain(child.stdout.take());
-    let stderr_reader = drain(child.stderr.take());
+    let (stdout, stdout_reader) = drain(child.stdout.take());
+    let (stderr, stderr_reader) = drain(child.stderr.take());
 
     let mut timed_out = false;
+    let mut stopped = false;
+    let mut exited = None;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Ok(s),
-            Ok(None) => {
-                if started.elapsed() >= max_wait {
-                    timed_out = true;
-                    let _ = child.kill();
-                    break child.wait();
-                }
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(found) => exited = found,
+                Err(e) => break Err(e),
+            }
+        }
+        // 셸이 끝나도 남은 자손이 파이프를 쥐고 있으면 출력은 끝나지 않은 것이다.
+        if let Some(status) = exited {
+            if stdout_reader.is_finished() && stderr_reader.is_finished() {
+                break Ok(status);
+            }
+        }
+        stopped = stop.load(Ordering::SeqCst);
+        timed_out = !stopped && started.elapsed() >= max_wait;
+        if stopped || timed_out {
+            // 셸만 끝내면 자손(ping · 개발 서버 등)이 남아 결과가 계속 오지 않는다(BUG-012).
+            connect_engine::tools::kill_process_tree(child.id());
+            let _ = child.kill();
+            let status = child.wait();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && !(stdout_reader.is_finished() && stderr_reader.is_finished()) {
                 std::thread::sleep(Duration::from_millis(40));
             }
-            Err(e) => break Err(e),
+            break status;
         }
+        std::thread::sleep(Duration::from_millis(40));
     };
-    let stdout_bytes = stdout_reader.join().unwrap_or_default();
-    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    let cwd = std::fs::read_to_string(&cwd_file)
+        .ok()
+        .map(|s| s.trim_start_matches('\u{feff}').trim().to_string())
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir());
+    let _ = std::fs::remove_file(&cwd_file);
+    let take = |buffer: &Arc<Mutex<Vec<u8>>>| {
+        // PowerShell 출력은 머리말로 UTF-8 이지만, 머리말이 적용되지 않은 경우를 위해
+        // OEM 코드페이지(CP949) 대체 디코딩을 쓴다 — `from_utf8_lossy` 는 한글을 전부 깨뜨렸다.
+        let bytes = buffer.lock().unwrap_or_else(|e| e.into_inner());
+        clip_output(&connect_engine::tools::decode_console_bytes(&bytes))
+    };
 
     match status {
         Ok(status) => {
-            // PowerShell 출력은 머리말로 UTF-8 이지만, 머리말이 적용되지 않은 경우를 위해
-            // OEM 코드페이지(CP949) 대체 디코딩을 쓴다 — `from_utf8_lossy` 는 한글을 전부 깨뜨렸다.
-            let stdout = connect_engine::tools::decode_console_bytes(&stdout_bytes);
-            let stderr = connect_engine::tools::decode_console_bytes(&stderr_bytes);
-            let clip = |s: &str| -> String {
-                if s.len() > 64 * 1024 {
-                    let mut cut: String = s.chars().take(32_000).collect();
-                    cut.push_str("\n… (출력이 길어 일부 생략됨)");
-                    cut
-                } else {
-                    s.to_string()
-                }
-            };
-            let code = status.code().unwrap_or(if timed_out { 124 } else { -1 });
+            let code = status.code().unwrap_or(-1);
+            let code = if timed_out { 124 } else if stopped { 130 } else { code };
             json!({
-                "ok": !timed_out && code == 0,
+                "ok": status.success() && !timed_out && !stopped,
                 "command": trimmed,
                 "exitCode": code,
                 "timedOut": timed_out,
-                "stdout": clip(&stdout),
-                "stderr": clip(&stderr),
+                "stopped": stopped,
+                "cwd": cwd,
+                "stdout": take(&stdout),
+                "stderr": take(&stderr),
                 "elapsedMs": started.elapsed().as_millis() as u64,
             })
         }
@@ -697,11 +929,13 @@ pub fn run_terminal_command(workspace: &str, command: &str, timeout_secs: u64) -
             "exitCode": -1,
             "timedOut": timed_out,
             "stdout": "",
-            "stderr": format!("출력 수집 실패: {e}"),
+            "stderr": tr!("출력 수집 실패: {e}", "Could not collect the output: {e}"),
             "elapsedMs": started.elapsed().as_millis() as u64,
         }),
     }
 }
+
+const SNAPSHOT_LIMIT: usize = 600;
 
 /// Phase D-3: 경량 작업 폴더 변경 감시용 스냅샷 맵 (`relPath -> (size, mtime_ms)`).
 pub fn workspace_file_snapshot(workspace: &str) -> HashMap<String, (u64, u64)> {
@@ -711,12 +945,12 @@ pub fn workspace_file_snapshot(workspace: &str) -> HashMap<String, (u64, u64)> {
         return snap;
     }
     fn scan(root: &Path, dir: &Path, depth: usize, snap: &mut HashMap<String, (u64, u64)>) {
-        if depth > 4 || snap.len() >= 600 {
+        if depth > 4 || snap.len() >= SNAPSHOT_LIMIT {
             return;
         }
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for entry in rd.flatten() {
-            if snap.len() >= 600 {
+            if snap.len() >= SNAPSHOT_LIMIT {
                 return;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -754,9 +988,173 @@ pub fn workspace_file_snapshot(workspace: &str) -> HashMap<String, (u64, u64)> {
     snap
 }
 
+/// 두 스냅샷 사이에 내용이 바뀐 파일 목록(`{path, size, mtimeMs}`).
+///
+/// 이름만 알리면 편집기가 자기가 방금 저장한 파일까지 "외부 변경"으로 보게 된다 —
+/// 바뀐 뒤의 크기·수정 시각을 함께 보내 화면이 이미 알고 있는 판인지 가리게 한다.
+pub fn modified_files(prev: &HashMap<String, (u64, u64)>, next: &HashMap<String, (u64, u64)>) -> Vec<Value> {
+    let changed = next
+        .iter()
+        .filter(|(rel, now)| !rel.starts_with("d:") && prev.get(*rel).is_some_and(|before| before != *now))
+        .map(|(rel, (size, mtime_ms))| json!({ "path": rel, "size": size, "mtimeMs": mtime_ms }));
+    // 파일 수 상한에 걸린 목록에서 빠진 것은 지워진 것이 아닐 수 있다.
+    let capped = prev.len() >= SNAPSHOT_LIMIT || next.len() >= SNAPSHOT_LIMIT;
+    let deleted = prev
+        .keys()
+        .filter(|rel| !capped && !rel.starts_with("d:") && !next.contains_key(*rel))
+        .map(|rel| json!({ "path": rel, "deleted": true }));
+    changed.chain(deleted).collect()
+}
+
+#[cfg(test)]
+mod climb_tests {
+    use super::climbs_up;
+
+    #[test]
+    fn only_a_dot_segment_climbs_up() {
+        for path in ["..", "../x", "a\\..\\b", "a/ .. /b", "...", "x/.. "] {
+            assert!(climbs_up(path), "{path:?}");
+        }
+        for path in ["v1..v2.diff", "notes..old.txt", "..hidden", "a/b..c/d", "./x"] {
+            assert!(!climbs_up(path), "{path:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_files_searches_the_whole_folder_and_puts_name_matches_first() {
+        let base = std::env::temp_dir().join(format!("connect-find-{}", uuid::Uuid::new_v4().simple()));
+        let deep = base.join("a/b/c/d/e/f/needle-dir");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(base.join("node_modules")).unwrap();
+        std::fs::write(deep.join("plain.txt"), "1").unwrap();
+        std::fs::write(deep.join("Needle.md"), "22").unwrap();
+        std::fs::write(base.join("node_modules/needle.js"), "3").unwrap();
+        for i in 0..600 {
+            std::fs::write(base.join(format!("f{i:04}.txt")), "").unwrap();
+        }
+        let ws = base.to_str().unwrap();
+
+        let found = find_files(ws, "NEEDLE", 10);
+        let paths: Vec<&str> = found["entries"].as_array().unwrap().iter().map(|e| e["relPath"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["a/b/c/d/e/f/needle-dir/Needle.md", "a/b/c/d/e/f/needle-dir/plain.txt"]);
+        assert_eq!(found["entries"][0]["size"], 2);
+        assert_eq!(found["total"], 2);
+        assert_eq!(found["complete"], true);
+
+        // 화면 목록의 상한(500개) 뒤에 있는 파일도 찾는다. 결과는 요청한 수까지만 보낸다.
+        assert_eq!(find_files(ws, "f0599", 10)["total"], 1);
+        let many = find_files(ws, ".txt", 5);
+        assert_eq!(many["entries"].as_array().unwrap().len(), 5);
+        assert_eq!(many["total"], 601);
+        assert_eq!(find_files(ws, "  ", 5)["total"], 0);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn modified_files_reports_the_new_size_and_time_of_changed_files_only() {
+        let prev = HashMap::from([
+            ("same.txt".to_string(), (1, 10)),
+            ("edited.txt".to_string(), (2, 20)),
+            ("removed.txt".to_string(), (3, 30)),
+            ("d:sub".to_string(), (0, 0)),
+        ]);
+        let next = HashMap::from([
+            ("same.txt".to_string(), (1, 10)),
+            ("edited.txt".to_string(), (5, 50)),
+            ("added.txt".to_string(), (4, 40)),
+            ("d:sub".to_string(), (0, 0)),
+        ]);
+        let changes = modified_files(&prev, &next);
+        assert_eq!(changes, vec![json!({ "path": "edited.txt", "size": 5, "mtimeMs": 50 }), json!({ "path": "removed.txt", "deleted": true })]);
+    }
+
+    fn temp_folder(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("connect-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn renaming_follows_the_same_name_rules_as_creating() {
+        let dir = temp_folder("rename-rules");
+        std::fs::write(dir.join("a.txt"), "1").unwrap();
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let ws = dir.to_str().unwrap();
+        for bad in ["NUL", "con", "aux.txt", "COM1", "trailing.", "a:b.txt", "q?.txt", "sub/PRN", "sub\\lpt1.md"] {
+            for source in ["a.txt", "folder"] {
+                assert!(rename_workspace_entry(ws, source, bad).is_err(), "{source} -> {bad}");
+                assert!(create_workspace_file(ws, bad, "").is_err(), "create {bad}");
+            }
+        }
+        assert!(dir.join("a.txt").is_file() && dir.join("folder").is_dir());
+        // 대소문자만 바꾸기와 보통 이름은 된다.
+        rename_workspace_entry(ws, "a.txt", "A.txt").unwrap();
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name() == "A.txt"));
+        rename_workspace_entry(ws, "A.txt", "console.txt").unwrap();
+        assert!(dir.join("console.txt").is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn content_search_covers_deep_folders_and_says_what_it_left_out() {
+        let dir = temp_folder("search");
+        let deep = dir.join("1/2/3/4/5/6/7/8/9");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("deep.txt"), "needle\n").unwrap();
+        std::fs::write(dir.join("many.txt"), "needle\n".repeat(100)).unwrap();
+        std::fs::write(dir.join("mid.log"), format!("{}\nneedle\n", "x".repeat(700 * 1024))).unwrap();
+        std::fs::write(dir.join("huge.log"), format!("{}\nneedle\n", "x".repeat(5 * 1024 * 1024))).unwrap();
+        let found = search_in_workspace(dir.to_str().unwrap(), "needle", false, false, 200);
+        assert_eq!(found["totalMatches"], 102, "{found}");
+        assert_eq!(found["shownMatches"], 27);
+        assert_eq!(found["skippedLarge"], 1);
+        assert_eq!(found["truncated"], true);
+        assert_eq!(found["complete"], true);
+        let names: Vec<&str> = found["files"].as_array().unwrap().iter().map(|f| f["relPath"].as_str().unwrap()).collect();
+        assert_eq!(names, ["1/2/3/4/5/6/7/8/9/deep.txt", "many.txt", "mid.log"]);
+        assert_eq!(found["files"][1]["matchCount"], 100);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_terminal_limit_and_stop_end_child_processes_and_cd_is_reported() {
+        let dir = temp_folder("terminal");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let ws = dir.to_str().unwrap();
+        let keep_going = AtomicBool::new(false);
+        let moved = run_terminal_command(ws, "cd sub", 30, &keep_going);
+        assert!(moved["cwd"].as_str().is_some_and(|c| c.ends_with("sub")), "{moved}");
+        let failed = run_terminal_command(ws, "cmd /c exit 3", 30, &keep_going);
+        assert_eq!((failed["exitCode"].as_i64(), failed["ok"].as_bool()), (Some(3), Some(false)), "{failed}");
+        #[cfg(windows)]
+        {
+            let long = "cmd /c ping -n 60 127.0.0.1";
+            let started = Instant::now();
+            let timed = run_terminal_command(ws, long, 6, &keep_going);
+            assert_eq!(timed["timedOut"], true, "{timed}");
+            assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+            let stop = AtomicBool::new(false);
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_secs(3));
+                    stop.store(true, Ordering::SeqCst);
+                });
+                let stopped = run_terminal_command(ws, long, 60, &stop);
+                assert_eq!((stopped["stopped"].as_bool(), stopped["exitCode"].as_i64()), (Some(true), Some(130)), "{stopped}");
+            });
+            assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+        }
+        let long_output = "x".repeat(50_000);
+        let clipped = clip_output(&format!("head{long_output}tail"));
+        assert!(clipped.starts_with("head") && clipped.ends_with("tail") && clipped.len() < 34_000);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn git_workspace_status_distinguishes_repo_ignored_sub_and_non_git() {
@@ -815,5 +1213,23 @@ mod tests {
         assert!(!err.contains(r"\\?\"), "error message must strip Windows verbatim prefix: {err}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_command_with_timeout_enforces_deadline() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 8 127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 8"]);
+            c
+        };
+        hide_console_window(&mut cmd);
+        let t0 = Instant::now();
+        let err = run_command_with_timeout(&mut cmd, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(4), "timeout must return promptly: {:?}", t0.elapsed());
     }
 }

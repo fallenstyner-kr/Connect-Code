@@ -53,6 +53,23 @@ pub enum StreamEvent {
     ReasoningDelta(String),
 }
 
+/// Wait until `cancel` observes `true`. Marks the current value as seen first
+/// so a prior `cancel_tx.send(false)` (e.g. daemon turn reset) never causes
+/// a false-positive cancellation.
+async fn wait_cancelled(cancel: &tokio::sync::watch::Receiver<bool>) {
+    let mut rx = cancel.clone();
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+    // Sender dropped while value was still false — do not treat drop as cancel.
+    std::future::pending::<()>().await;
+}
+
 pub struct Provider {
     settings: Settings,
     client: reqwest::Client,
@@ -94,9 +111,16 @@ impl Provider {
     }
 
     pub fn connect(settings: &Settings) -> Self {
-        let timeout_ms = settings.request_timeout_ms.max(1_000);
+        // SH-02(코드감사 2026-12-01): 예전엔 클라이언트 전체에 총 시간 상한(`.timeout`)을
+        // 걸어 뒀다 — reqwest 에서 이건 "요청 시작부터 스트림이 끝날 때까지"다. 로컬 모델이
+        // 끊김 없이 정상 속도로 길게 스트리밍해도 총 생성 시간이 이 상한을 넘기면 중간에
+        // 강제 절단되어 부분 출력이 날아갔다. 스트리밍 요청(`openai_chat`/`anthropic_chat`)
+        // 은 이 기본값에 의존하지 않고 개별 줄 사이의 유휴 시간만 `stream_timeout`으로
+        // 따로 재는 대신, 연결 자체가 죽은 호스트에 영원히 매달리지 않게 `connect_timeout`
+        // 만 둔다. 짧은 메타데이터 호출(`get`)은 이 기본값을 여전히 쓰던 그대로 자기
+        // 타임아웃을 명시해 기존 동작을 유지한다.
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(timeout_ms))
+            .connect_timeout(std::time::Duration::from_secs(15))
             .build()
             .expect("http client");
         Provider {
@@ -309,7 +333,10 @@ impl Provider {
     }
 
     async fn get(&self, url: &str) -> anyhow::Result<reqwest::Response> {
-        let mut req = self.client.get(url);
+        // SH-02: 클라이언트에서 전체 기본 타임아웃을 뗐으므로(스트리밍 보호), 이 짧은
+        // 메타데이터 호출은 기존처럼 유한 시간에 끝나도록 자기 타임아웃을 직접 둔다.
+        let timeout = std::time::Duration::from_millis(self.settings.request_timeout_ms.max(1_000));
+        let mut req = self.client.get(url).timeout(timeout);
         if let Some(k) = self
             .settings
             .api_key
@@ -470,7 +497,28 @@ impl Provider {
         {
             req = req.bearer_auth(k);
         }
-        let resp = req.send().await?;
+        // SH-02(코드감사 2026-12-01) + BUG-001(13차 QA): 헤더/응답 대기 중 취소와 경쟁시키되,
+        // `wait_cancelled`로 `borrow_and_update()` 후 `*v == true`만 취급해 `--daemon` 2번째 턴
+        // `cancel_tx.send(false)`로 인한 가짜 중단을 막는다.
+        if *cancel.borrow() {
+            anyhow::bail!("cancelled before the request was sent");
+        }
+        let first_token_ms = self.settings.raw_u64("runtime.firstTokenTimeoutMs", 0);
+        let first_token_limit = (first_token_ms > 0).then(|| std::time::Duration::from_millis(first_token_ms.max(1_000)));
+        let first_token_deadline = first_token_limit.map(|d| tokio::time::Instant::now() + d);
+        let mut received_first_token = false;
+        let resp = match first_token_limit {
+            Some(limit) => tokio::select! {
+                r = tokio::time::timeout(limit, req.send()) => {
+                    r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms", limit.as_millis()))??
+                }
+                _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
+            },
+            None => tokio::select! {
+                r = req.send() => r?,
+                _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
+            },
+        };
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -501,15 +549,39 @@ impl Provider {
         let mut malformed_data_lines = 0usize;
         let mut served_model: Option<String> = None;
         // SSE 를 **바이트 스트림**으로 읽는다 (L-03) — 줄이 오면 즉시 처리하고
-        // 텍스트 조각은 렌더러로 바로 넘긴다. 취소는 줄 경계에서 확인한다.
+        // 텍스트 조각은 렌더러로 바로 넘긴다.
         loop {
-            if *cancel.borrow() == true {
+            if *cancel.borrow() {
                 break;
             }
             let stream_timeout = std::time::Duration::from_millis(self.settings.request_timeout_ms.max(1_000));
-            let next = tokio::time::timeout(stream_timeout, reader.next_line())
-                .await
-                .map_err(|_| anyhow::anyhow!("provider stream timeout after {}ms", stream_timeout.as_millis()))??;
+            let (wait_limit, is_first_token_cap) = if !received_first_token {
+                if let Some(deadline) = first_token_deadline {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem <= stream_timeout {
+                        (rem, true)
+                    } else {
+                        (stream_timeout, false)
+                    }
+                } else {
+                    (stream_timeout, false)
+                }
+            } else {
+                (stream_timeout, false)
+            };
+            let next = tokio::select! {
+                r = tokio::time::timeout(wait_limit, reader.next_line()) => {
+                    r.map_err(|_| {
+                        if is_first_token_cap {
+                            let ms = first_token_limit.map(|d| d.as_millis()).unwrap_or(wait_limit.as_millis());
+                            anyhow::anyhow!("first token timeout after {}ms", ms)
+                        } else {
+                            anyhow::anyhow!("provider stream timeout after {}ms", stream_timeout.as_millis())
+                        }
+                    })??
+                }
+                _ = wait_cancelled(cancel) => break,
+            };
             let Some(line) = next else {
                 break;
             };
@@ -553,6 +625,7 @@ impl Provider {
                     }
                     if let Some(delta) = c["delta"]["content"].as_str() {
                         if !delta.is_empty() {
+                            received_first_token = true;
                             text.push_str(delta);
                             if let Some(tx) = tx {
                                 let _ = tx.send(StreamEvent::TextDelta(delta.to_string()));
@@ -561,6 +634,7 @@ impl Provider {
                     }
                     if let Some(r) = c["delta"]["reasoning_content"].as_str() {
                         if !r.is_empty() {
+                            received_first_token = true;
                             if reasoning.chars().count() < crate::reasoning_echo::ECHO_MAX_TEXT_CHARS {
                                 reasoning.push_str(r);
                             }
@@ -570,6 +644,9 @@ impl Provider {
                         }
                     }
                     if let Some(tc) = c["delta"]["tool_calls"].as_array() {
+                        if !tc.is_empty() {
+                            received_first_token = true;
+                        }
                         for t in tc {
                             let id = t["id"].as_str().unwrap_or("").to_string();
                             let name = t["function"]["name"]
@@ -726,7 +803,26 @@ impl Provider {
             req = req.header("anthropic-beta", "prompt-caching-2024-07-31");
         }
         let _ = &mut req;
-        let resp = req.send().await?;
+        // SH-02(코드감사 2026-12-01) + BUG-001(13차 QA): `openai_chat`과 같은 가짜 중단 방지 + firstTokenTimeoutMs 적용.
+        if *cancel.borrow() {
+            anyhow::bail!("cancelled before the request was sent");
+        }
+        let first_token_ms = self.settings.raw_u64("runtime.firstTokenTimeoutMs", 0);
+        let first_token_limit = (first_token_ms > 0).then(|| std::time::Duration::from_millis(first_token_ms.max(1_000)));
+        let first_token_deadline = first_token_limit.map(|d| tokio::time::Instant::now() + d);
+        let mut received_first_token = false;
+        let resp = match first_token_limit {
+            Some(limit) => tokio::select! {
+                r = tokio::time::timeout(limit, req.send()) => {
+                    r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms", limit.as_millis()))??
+                }
+                _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
+            },
+            None => tokio::select! {
+                r = req.send() => r?,
+                _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
+            },
+        };
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -746,13 +842,37 @@ impl Provider {
         let mut malformed_data_lines = 0usize;
         let mut served_model: Option<String> = None;
         loop {
-            if *cancel.borrow() == true {
+            if *cancel.borrow() {
                 break;
             }
             let stream_timeout = std::time::Duration::from_millis(self.settings.request_timeout_ms.max(1_000));
-            let next = tokio::time::timeout(stream_timeout, reader.next_line())
-                .await
-                .map_err(|_| anyhow::anyhow!("provider stream timeout after {}ms", stream_timeout.as_millis()))??;
+            let (wait_limit, is_first_token_cap) = if !received_first_token {
+                if let Some(deadline) = first_token_deadline {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem <= stream_timeout {
+                        (rem, true)
+                    } else {
+                        (stream_timeout, false)
+                    }
+                } else {
+                    (stream_timeout, false)
+                }
+            } else {
+                (stream_timeout, false)
+            };
+            let next = tokio::select! {
+                r = tokio::time::timeout(wait_limit, reader.next_line()) => {
+                    r.map_err(|_| {
+                        if is_first_token_cap {
+                            let ms = first_token_limit.map(|d| d.as_millis()).unwrap_or(wait_limit.as_millis());
+                            anyhow::anyhow!("first token timeout after {}ms", ms)
+                        } else {
+                            anyhow::anyhow!("provider stream timeout after {}ms", stream_timeout.as_millis())
+                        }
+                    })??
+                }
+                _ = wait_cancelled(cancel) => break,
+            };
             let Some(line) = next else {
                 break;
             };
@@ -775,6 +895,7 @@ impl Provider {
                 Some("content_block_delta") => {
                     if let Some(t) = v["delta"]["text"].as_str() {
                         if !t.is_empty() {
+                            received_first_token = true;
                             text.push_str(t);
                             if let Some(tx) = tx {
                                 let _ = tx.send(StreamEvent::TextDelta(t.to_string()));
@@ -783,12 +904,16 @@ impl Provider {
                     }
                     if let Some(r) = v["delta"]["thinking"].as_str() {
                         if !r.is_empty() {
+                            received_first_token = true;
                             if let Some(tx) = tx {
                                 let _ = tx.send(StreamEvent::ReasoningDelta(r.to_string()));
                             }
                         }
                     }
                     if let Some(p) = v["delta"]["partial_json"].as_str() {
+                        if !p.is_empty() {
+                            received_first_token = true;
+                        }
                         if let Some(tc) = tool_calls.last_mut() {
                             // partial_json 조각 누적 (L-10).
                             if let Some(obj) = tc.input.as_object() {
@@ -2071,6 +2196,47 @@ mod tests {
         format!("http://127.0.0.1:{}/v1", addr.port())
     }
 
+    /// 연결은 받아 주지만 응답을 영원히 보내지 않는 서버 — `req.send()` 가 헤더를
+    /// 기다리며 멈춰 있는 상태를 재현한다.
+    async fn spawn_http_hang() -> (String, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = listener.accept().await {
+                let _ = close_rx.await;
+                drop(sock);
+            }
+        });
+        (format!("http://127.0.0.1:{}/v1", addr.port()), close_tx)
+    }
+
+    #[tokio::test]
+    async fn sh02_stop_during_header_wait_cancels_immediately_instead_of_waiting_for_the_full_timeout() {
+        // SH-02(코드감사 2026-12-01): `req.send()`가 취소를 보지 않아, 서버가 응답 헤더를
+        // 영원히 안 보내면 중지를 눌러도 최대 request_timeout_ms(기본 120초)만큼 멈췄다.
+        let (base_url, _keep_open) = spawn_http_hang().await;
+        let mut s = stub_settings();
+        s.base_url = base_url;
+        s.request_timeout_ms = 120_000;
+        let p = Provider::connect(&s);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let _ = tx.send(true);
+        });
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            p.chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(result.is_ok(), "cancellation must unblock the call well before the outer 5s test timeout, not hang for 120s");
+        assert!(result.unwrap().is_err(), "cancelled request must return an error, not a fabricated success");
+        assert!(elapsed < std::time::Duration::from_secs(3), "took {elapsed:?}, should return almost immediately after cancel");
+    }
+
     #[tokio::test]
     async fn probe_rejects_http_200_invalid_json() {
         let base_url = spawn_http_once(
@@ -2244,5 +2410,59 @@ mod tests {
         assert_eq!(out_tools[0]["name"], "read_file");
         assert!(out_tools[0].get("input_schema").is_some());
         assert!(out_tools[0].get("function").is_none());
+    }
+
+    #[tokio::test]
+    async fn wait_cancelled_ignores_false_reset_and_fires_on_true() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        // Simulate daemon turn reset before cloned receiver starts awaiting.
+        let _ = tx.send(false);
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            wait_cancelled(&rx),
+        )
+        .await;
+        assert!(timed_out.is_err(), "send(false) must NOT trigger wait_cancelled");
+
+        let rx2 = rx.clone();
+        let h = tokio::spawn(async move {
+            wait_cancelled(&rx2).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_millis(250), h)
+            .await
+            .expect("send(true) must resolve wait_cancelled promptly")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_token_timeout_ms_triggers_before_stream_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((s, _)) = listener.accept().await {
+                // Accept connection and stall intentionally without sending HTTP response.
+                let _ = tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                drop(s);
+            }
+        });
+        let mut settings = crate::config::Settings::default();
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "mock".into();
+        settings.request_timeout_ms = 60_000;
+        settings.raw["runtime"]["firstTokenTimeoutMs"] = json!(1000);
+        let provider = Provider::connect(&settings);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let err = provider
+            .chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None)
+            .await
+            .err()
+            .expect("should hit firstTokenTimeoutMs");
+        assert!(
+            err.to_string().contains("first token timeout"),
+            "unexpected error: {err}"
+        );
+        srv.abort();
     }
 }

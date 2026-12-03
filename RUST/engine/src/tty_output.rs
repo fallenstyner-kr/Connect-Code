@@ -17,9 +17,20 @@ pub struct TtyOutput {
     thinking_noted: bool,
     /// 같은 진행·오류 줄을 두 번 쓰지 않기 위한 기억 (차례가 끝나면 비운다).
     noted: HashSet<String>,
+    /// 흘러오는 답을 모았다가 그 시도가 받아들여진 뒤에 쓴다 (stdout 이 터미널이 아닐 때).
+    deferred: bool,
+    /// 아직 쓰지 않은 이번 시도의 글.
+    pending: String,
 }
 
 impl TtyOutput {
+    pub fn new(deferred: bool) -> Self {
+        TtyOutput {
+            deferred,
+            ..Default::default()
+        }
+    }
+
     /// 웹뷰 메시지 한 개를 터미널에 쓴다.
     pub fn render(
         &mut self,
@@ -28,10 +39,22 @@ impl TtyOutput {
         err: &mut dyn Write,
     ) -> io::Result<()> {
         let event = &message["event"];
-        match message["type"].as_str().unwrap_or("") {
+        let kind = message["type"].as_str().unwrap_or("");
+        if matches!(
+            kind,
+            "toolStart" | "finalAnswer" | "slashResult" | "streamEnd" | "permissionRequest" | "userQuestion"
+        ) {
+            let accepted = std::mem::take(&mut self.pending);
+            self.answer(&accepted, out)?;
+        }
+        match kind {
             "streamChunk" => {
                 self.thinking_noted = false;
-                self.answer(text_of(&message["value"]), out)?;
+                if self.deferred {
+                    self.pending.push_str(text_of(&message["value"]));
+                } else {
+                    self.answer(text_of(&message["value"]), out)?;
+                }
             }
             "reasoningChunk" => {
                 if !self.thinking_noted {
@@ -111,6 +134,8 @@ impl TtyOutput {
                     event["total"].as_u64().unwrap_or(0),
                     text_of(&event["errorSummary"]),
                 );
+                // 다시 받을 답이다 — 실패한 시도의 글은 쓰지 않는다.
+                self.pending.clear();
                 self.close_line(out)?;
                 self.note(&line, err)?;
             }
@@ -276,6 +301,45 @@ mod tests {
         ]);
         assert!(out.is_empty());
         assert_eq!(err, "[thinking]\n");
+    }
+
+    #[test]
+    fn a_piped_answer_keeps_only_the_attempt_that_was_not_retried() {
+        let retry = json!({"type": "retry", "event": {"attempt": 1, "total": 3}});
+        let part = json!({"type": "streamChunk", "value": "partial"});
+        let messages = [
+            part.clone(),
+            retry.clone(),
+            part.clone(),
+            retry,
+            part,
+            json!({"type": "error", "message": "stream ended early"}),
+            json!({"type": "streamEnd"}),
+        ];
+        let mut piped = TtyOutput::new(true);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for (i, m) in messages.iter().enumerate() {
+            piped.render(m, &mut out, &mut err).unwrap();
+            assert!(i + 1 == messages.len() || out.is_empty(), "message {i} wrote early");
+        }
+        assert_eq!(out, b"partial\n");
+        // 터미널은 지금처럼 흘려 쓴다.
+        assert_eq!(run(&messages).0, "partial\npartial\npartial\n");
+    }
+
+    #[test]
+    fn a_piped_answer_is_written_before_the_tool_that_follows_it() {
+        let mut piped = TtyOutput::new(true);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for m in [
+            json!({"type": "streamChunk", "value": "reading"}),
+            json!({"type": "toolStart", "toolUse": {"name": "read_file"}}),
+            json!({"type": "streamChunk", "value": "done"}),
+            json!({"type": "finalAnswer", "value": "reading\n\ndone"}),
+        ] {
+            piped.render(&m, &mut out, &mut err).unwrap();
+        }
+        assert_eq!(out, b"reading\ndone\n");
     }
 
     #[test]

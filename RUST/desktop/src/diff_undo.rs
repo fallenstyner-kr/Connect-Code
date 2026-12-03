@@ -238,7 +238,7 @@ pub fn undo_diff_view(workspace: &str, checkpoint_id: &str) -> Value {
     let Some(cp) = target else {
         return json!({
             "ok": false,
-            "error": "표시할 변경 체크포인트가 없습니다.",
+            "error": tr!("표시할 변경 체크포인트가 없습니다.", "There is no change checkpoint to show."),
             "files": [],
         });
     };
@@ -308,16 +308,16 @@ pub fn run_undo_action_with_options(
     match res {
         Ok(restored) => {
             let _ = um.save(ws);
-            let action = if redo { "다시 적용(Redo)" } else { "되돌리기(Undo)" };
+            let action = if redo { &tr!("다시 적용(Redo)", "Redo") } else { &tr!("되돌리기(Undo)", "Undo") };
             let mut msg = if skip && restored.is_empty() {
-                "충돌 체크포인트를 건너뛰었습니다. 이전 체크포인트를 되돌리려면 Undo 를 다시 누르세요.".to_string()
+                tr!("충돌 체크포인트를 건너뛰었습니다. 이전 체크포인트를 되돌리려면 Undo 를 다시 누르세요.", "Skipped the conflicting checkpoint. Press Undo again to revert the previous one.")
             } else if restored.is_empty() {
-                format!("{action} 할 파일 변경이 없습니다.")
+                tr!("{action} 할 파일 변경이 없습니다.", "{action}: there are no file changes.")
             } else {
-                format!("{action} 완료: {}개 파일 ({})", restored.len(), restored.join(", "))
+                tr!("{action} 완료: {}개 파일 ({})", "{action} done: {} file(s) ({})", restored.len(), restored.join(", "))
             };
             if let Some(ref bdir) = backup_dir {
-                msg.push_str(&format!(" — 사용자 수정본은 {bdir} 에 백업했습니다."));
+                msg.push_str(&tr!(" — 사용자 수정본은 {bdir} 에 백업했습니다.", " — your edited copies were backed up to {bdir}."));
             }
             json!({
                 "ok": !restored.is_empty() || skip,
@@ -333,7 +333,8 @@ pub fn run_undo_action_with_options(
             let _ = um.save(ws);
             let reason = block["reason"]
                 .as_str()
-                .unwrap_or("파일이 이후에 외부에서 수정되어 되돌릴 수 없습니다.");
+                .map(str::to_string)
+            .unwrap_or_else(|| tr!("파일이 이후에 외부에서 수정되어 되돌릴 수 없습니다.", "The file was changed outside the app afterwards, so it cannot be undone."));
             // 중단 보호 안내는 충돌이 아니다 — 강제·건너뛰기 선택지를 띄우지 않고 글로만 알린다.
             let guard = block["abortedTurnGuard"].as_bool().unwrap_or(false);
             json!({
@@ -391,23 +392,23 @@ fn default_prompt_library() -> Vec<Value> {
     vec![
         json!({
             "id": "builtin-review",
-            "title": "코드 리뷰",
-            "prompt": "현재 작업 폴더의 최근 변경 사항이나 핵심 파일을 분석하고 버그 위험·개선점을 정리해줘."
+            "title": tr!("코드 리뷰", "Code review"),
+            "prompt": tr!("현재 작업 폴더의 최근 변경 사항이나 핵심 파일을 분석하고 버그 위험·개선점을 정리해줘.", "Review the recent changes or key files in this work folder and list bug risks and improvements.")
         }),
         json!({
             "id": "builtin-test",
-            "title": "테스트 작성",
-            "prompt": "핵심 로직에 대한 단위 테스트를 작성하고 실제로 실행해 통과 여부를 검증해줘."
+            "title": tr!("테스트 작성", "Write tests"),
+            "prompt": tr!("핵심 로직에 대한 단위 테스트를 작성하고 실제로 실행해 통과 여부를 검증해줘.", "Write unit tests for the core logic, run them, and confirm whether they pass.")
         }),
         json!({
             "id": "builtin-explain",
-            "title": "구조 설명",
-            "prompt": "이 프로젝트의 디렉터리 구조와 핵심 데이터 흐름을 초보자도 이해하기 쉽게 요약해줘."
+            "title": tr!("구조 설명", "Explain structure"),
+            "prompt": tr!("이 프로젝트의 디렉터리 구조와 핵심 데이터 흐름을 초보자도 이해하기 쉽게 요약해줘.", "Summarize the directory structure and main data flow of this project so a newcomer can follow it.")
         }),
         json!({
             "id": "builtin-fix",
-            "title": "빌드 오류 해결",
-            "prompt": "빌드 또는 테스트를 실행해서 실패 원인을 찾고 최소 범위로 수정한 뒤 다시 검증해줘."
+            "title": tr!("빌드 오류 해결", "Fix build errors"),
+            "prompt": tr!("빌드 또는 테스트를 실행해서 실패 원인을 찾고 최소 범위로 수정한 뒤 다시 검증해줘.", "Run the build or tests, find why they fail, make the smallest fix, and verify again.")
         }),
     ]
 }
@@ -425,7 +426,7 @@ pub fn prompt_library_view(config_file: &str) -> Value {
 
 pub fn save_prompt_library(config_file: &str, items: &Value) -> Result<Value, String> {
     let Some(arr) = items.as_array() else {
-        return Err("프롬프트 목록 형식이 올바르지 않습니다.".to_string());
+        return Err(tr!("프롬프트 목록 형식이 올바르지 않습니다.", "The prompt list is not in the expected format."));
     };
     let cleaned: Vec<Value> = arr
         .iter()
@@ -444,9 +445,11 @@ pub fn save_prompt_library(config_file: &str, items: &Value) -> Result<Value, St
             Some(json!({ "id": id, "title": title, "prompt": prompt }))
         })
         .collect();
+    // DL-09(코드감사 2026-12-01): 읽기~쓰기 전체를 잠근다.
+    let _guard = crate::config_file::lock();
     let mut cfg = read_cfg(config_file);
     cfg["promptLibrary"] = Value::Array(cleaned.clone());
-    std::fs::write(config_file, cfg.to_string()).map_err(|e| e.to_string())?;
+    crate::config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
     Ok(json!({ "ok": true, "items": cleaned }))
 }
 

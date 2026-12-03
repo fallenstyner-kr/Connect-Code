@@ -197,6 +197,8 @@ pub enum CompactStrategy {
 pub struct ContextCompactor {
     pub config: CompactConfig,
     pub strategy: CompactStrategy,
+    /// 압축 요약 블록 최대 토큰 수 (`contextWindow.compaction.summaryMaxTokens`).
+    pub summary_max_tokens: u64,
 }
 
 impl ContextCompactor {
@@ -204,7 +206,14 @@ impl ContextCompactor {
         ContextCompactor {
             config,
             strategy: CompactStrategy::Truncate,
+            summary_max_tokens: 20_000,
         }
+    }
+
+    /// 요약 최대 토큰 수를 설정한다 (`contextWindow.compaction.summaryMaxTokens`).
+    pub fn with_summary_max_tokens(mut self, summary_max_tokens: u64) -> Self {
+        self.summary_max_tokens = summary_max_tokens.clamp(500, 100_000);
+        self
     }
 
     /// 의미 기반 요약 — 원본 `ContextCompactor` 의 semantic 압축 핵심.
@@ -252,9 +261,15 @@ impl ContextCompactor {
         // reduce: 요약 + 최근 메시지 병합.
         let mut result = Vec::new();
         if !summary.is_empty() {
+            let max_chars = (self.summary_max_tokens as usize).saturating_mul(4);
+            let capped: String = if summary.chars().count() > max_chars {
+                summary.chars().take(max_chars).collect()
+            } else {
+                summary
+            };
             result.push(json!({
                 "role": "system",
-                "content": format!("[요약] 이전 대화 요약:\n{}", summary)
+                "content": format!("[요약] 이전 대화 요약:\n{}", capped)
             }));
         }
         result.extend(recent.iter().cloned());
@@ -815,7 +830,7 @@ pub fn preflight_gate_with_options(
                     let split_at = body.len().saturating_sub(retain);
                     let dropped: Vec<Value> = body[..split_at].to_vec();
                     let kept: Vec<Value> = body[split_at..].to_vec();
-                    let summary = extractive_summary(&dropped);
+                    let summary = extractive_summary_capped(&dropped, compactor.summary_max_tokens);
                     let gate = crate::compact_quality::SummaryQualityGate::default();
                     let original_text: String = dropped
                         .iter()
@@ -947,7 +962,7 @@ pub fn manual_compact_with_budget(
             let split_at = body.len().saturating_sub(retain);
             let dropped: Vec<Value> = body[..split_at].to_vec();
             let kept: Vec<Value> = body[split_at..].to_vec();
-            let summary = extractive_summary(&dropped);
+            let summary = extractive_summary_capped(&dropped, compactor.summary_max_tokens);
             let gate = crate::compact_quality::SummaryQualityGate::default();
             let original_text: String = dropped
                 .iter()
@@ -1060,6 +1075,10 @@ fn assemble_compacted_history(sys_prefix: &[Value], kept: &[Value], summary: &st
 /// shortcut: 4자/토큰 근사(`estimate_tokens`) 기준으로 산정한 비율 — 실제 토큰화로 압축을
 /// 재설계할 때 이 비율을 다시 계산해야 한다.
 fn extractive_summary(messages: &[Value]) -> String {
+    extractive_summary_capped(messages, 20_000)
+}
+
+fn extractive_summary_capped(messages: &[Value], summary_max_tokens: u64) -> String {
     let total_chars: usize = messages
         .iter()
         .map(|m| m["content"].as_str().unwrap_or("").chars().count())
@@ -1072,7 +1091,8 @@ fn extractive_summary(messages: &[Value]) -> String {
         m["role"].as_str() == Some("user")
             && !is_synthetic_user_prefix(m["content"].as_str().unwrap_or(""))
     });
-    let budget = ((total_chars as f64 * 0.14) as usize).max(400);
+    let max_chars = (summary_max_tokens.clamp(500, 100_000) as usize).saturating_mul(4);
+    let budget = ((total_chars as f64 * 0.14) as usize).max(400).min(max_chars);
     let mut out = String::new();
     for (idx, m) in messages.iter().enumerate() {
         let role = m["role"].as_str().unwrap_or("?");
@@ -1374,6 +1394,7 @@ mod tests {
                 max_tool_result_chars: 100,
             },
             strategy: CompactStrategy::Semantic,
+            summary_max_tokens: 20_000,
         };
         let msgs = vec![
             json!({ "role": "user", "content": "a".repeat(100) }),
@@ -1397,6 +1418,7 @@ mod tests {
                 max_tool_result_chars: 100,
             },
             strategy: CompactStrategy::Semantic,
+            summary_max_tokens: 20_000,
         };
         let msgs = vec![json!({ "role": "user", "content": "hi" })];
         let out = c.semantic_compact(&msgs, |_prompt| "요약".to_string());
@@ -1411,6 +1433,7 @@ mod tests {
                 max_tool_result_chars: 100,
             },
             strategy: CompactStrategy::Extractive,
+            summary_max_tokens: 20_000,
         };
         let msgs = vec![
             json!({ "role": "user", "content": "hi" }),
@@ -1434,6 +1457,7 @@ mod tests {
                 max_tool_result_chars: 100,
             },
             strategy: CompactStrategy::Truncate,
+            summary_max_tokens: 20_000,
         };
         // Two tool messages: first gets compacted, last preserved.
         let msgs = vec![
@@ -1453,6 +1477,7 @@ mod tests {
                 max_tool_result_chars: 100,
             },
             strategy: CompactStrategy::Truncate,
+            summary_max_tokens: 20_000,
         };
         let bc = BlockCompactor::new(2, compactor);
         let msgs = vec![
