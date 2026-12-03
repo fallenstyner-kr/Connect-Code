@@ -713,18 +713,13 @@ async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
                     std::process::exit(1);
                 }
             }
-            let server = if id == cfg.main_agent.id || id == "main" {
-                Some(cfg.main_agent.server.clone())
-            } else {
-                cfg.sub_agents.iter().find(|s| s.id == id).map(|s| s.server.clone())
-            };
-            let Some(server) = server else {
+            // RC5-15: 원격 A2A 에이전트는 실제 실행이 쓰는 A2A 끝점을 확인한다.
+            let Some((ok, line)) = agent_manager::test_agent_connection(&cfg, id, &cwd).await else {
                 eprintln!("{}", i18n::tr(&format!("에이전트 '{id}' 를 찾을 수 없습니다."), &format!("Agent '{id}' not found.")));
                 std::process::exit(1);
             };
-            let r = agent_manager::test_server_connection(&server, &cwd).await;
-            println!("[{}] {} ({}ms)", r.status, r.message, r.latency_ms);
-            if r.ok { Ok(()) } else { std::process::exit(1) }
+            println!("{line}");
+            if ok { Ok(()) } else { std::process::exit(1) }
         }
         other => {
             eprintln!("Unknown agents action: {other} (expected list|test <id>|validate)");

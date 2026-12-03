@@ -1218,8 +1218,14 @@
       });
       minp.addEventListener("input", function () { agent.server.model_id = minp.value.trim(); state.dirty = true; });
     }
-    if (temp) temp.addEventListener("change", function () { agent.server.temperature = parseFloat(temp.value) || 0.2; state.dirty = true; });
-    if (topp) topp.addEventListener("change", function () { agent.server.top_p = parseFloat(topp.value) || 0.9; state.dirty = true; });
+    // RD5-7(실행 QA 5차 2026-12-03): `parseFloat(...) || 기본값` 은 올바른 값 0 도 거짓으로 보고
+    // 기본값(0.2 · 0.9)으로 바꿔 저장했다. 숫자가 아닐 때(NaN)만 기본값을 쓴다.
+    function numberOr(raw, fallback) {
+      var v = parseFloat(raw);
+      return Number.isNaN(v) ? fallback : v;
+    }
+    if (temp) temp.addEventListener("change", function () { agent.server.temperature = numberOr(temp.value, 0.2); state.dirty = true; });
+    if (topp) topp.addEventListener("change", function () { agent.server.top_p = numberOr(topp.value, 0.9); state.dirty = true; });
     if (maxt) maxt.addEventListener("change", function () { agent.server.max_tokens = parseInt(maxt.value, 10) || 2048; state.dirty = true; });
     if (ctxw) ctxw.addEventListener("change", function () { agent.server.context_window = parseInt(ctxw.value, 10) || 32768; state.dirty = true; });
 

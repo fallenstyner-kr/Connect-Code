@@ -1405,6 +1405,16 @@ impl UndoManager {
         }))
     }
 
+    /// 되돌릴 대상(`checkpoint_id` 또는 다음 Undo 대상)이 충돌로 막혀 있는가 — `--skip` 이 실제로
+    /// 건너뛸지 판단한다 (RC5-11).
+    pub fn target_is_blocked(&self, checkpoint_id: Option<&str>) -> bool {
+        let target = match checkpoint_id.filter(|s| !s.trim().is_empty()) {
+            Some(cid) => self.checkpoints.iter().find(|c| c.id == cid),
+            None => self.select_target("undo", None),
+        };
+        target.map(|cp| self.restore_block_reason(cp, "undo").is_some()).unwrap_or(false)
+    }
+
     /// 충돌 경고로 막힌 체크포인트를 강제로 되돌리거나(`force=true`), 건너뛰어(`skip=true`)
     /// 이전 체크포인트로 Undo 를 계속할 수 있게 한다 (BUG-015 / R-04).
     pub fn rewind_with_override(
@@ -1436,7 +1446,9 @@ impl UndoManager {
             return Ok((vec![], None));
         };
         let mut cp = self.checkpoints.remove(pos);
-        if skip {
+        // RC5-11(실행 QA 5차): `--skip` 은 **충돌한** 체크포인트를 건너뛰는 선택지다. 예전엔 충돌이
+        // 없어도 체크포인트를 버려, 멀쩡한 변경을 되돌릴 길이 사라졌다. 충돌이 없으면 일반 되돌리기로 간다.
+        if skip && self.restore_block_reason(&cp, "undo").is_some() {
             self.removed_ids.insert(cp.id);
             self.last_aborted_note = None;
             return Ok((vec![], None));

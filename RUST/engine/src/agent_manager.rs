@@ -1895,6 +1895,34 @@ pub fn build_all_agent_cards(cfg: &AgentsConfig) -> Value {
     Value::Object(map)
 }
 
+/// 원격 A2A 로 실행되는 에이전트인가 (끝점이 있어야 실제로 원격 경로를 탄다).
+fn is_remote_a2a(a2a: &AgentA2aConfig) -> bool {
+    a2a.transport.eq_ignore_ascii_case("a2a_remote") && !a2a.endpoint_url.trim().is_empty()
+}
+
+/// `agents test <id>` 의 연결 확인 — RC5-15(실행 QA 5차): 원격 A2A 에이전트는 실제 실행과 같은
+/// 끝점(`a2a.endpoint_url` 의 Agent Card)을 확인한다. 예전엔 언제나 `server.base_url`(쓰이지 않는
+/// 기본 LLM 서버)을 확인해 엉뚱한 `[unreachable]` 을 냈다. 에이전트가 없으면 `None`.
+/// 돌려주는 값: (성공, 출력 한 줄).
+pub async fn test_agent_connection(cfg: &AgentsConfig, id: &str, cwd: &Path) -> Option<(bool, String)> {
+    let is_main = id == cfg.main_agent.id || id == "main";
+    let (a2a, server) = if is_main {
+        (cfg.main_agent.a2a.clone(), cfg.main_agent.server.clone())
+    } else {
+        let sub = cfg.sub_agents.iter().find(|s| s.id == id)?;
+        (sub.a2a.clone(), sub.server.clone())
+    };
+    if is_remote_a2a(&a2a) {
+        let agent_id = if is_main { cfg.main_agent.id.clone() } else { id.to_string() };
+        let r = verify_agent_a2a(&agent_id, cfg, cwd).await;
+        let status = if r.ok { "ok" } else { "unreachable" };
+        let line = format!("[{status}] A2A {} — {} ({}ms)", a2a.endpoint_url.trim(), r.message, r.latency_ms);
+        return Some((r.ok, line));
+    }
+    let r = test_server_connection(&server, cwd).await;
+    Some((r.ok, format!("[{}] {} ({}ms)", r.status, r.message, r.latency_ms)))
+}
+
 pub async fn verify_agent_a2a(
     agent_id: &str,
     cfg: &AgentsConfig,
@@ -3173,9 +3201,16 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
                 cfg.enabled, cfg.main_agent.name, cfg.main_agent.server.model_id, cfg.sub_agents.len()
             )];
             for s in &cfg.sub_agents {
+                // RC5-15(실행 QA 5차): 원격 A2A 하위 에이전트는 LLM 서버를 쓰지 않는다 — 실제로 부르는
+                // 끝점을 보인다(예전엔 쓰이지 않는 기본 `server.base_url` 을 보였다).
+                let target = if is_remote_a2a(&s.a2a) {
+                    format!("a2a={}", s.a2a.endpoint_url.trim())
+                } else {
+                    format!("server={}", s.server.base_url)
+                };
                 lines.push(format!(
-                    "- {} ({}) [{:?}/{:?}] server={} model={} skills={}",
-                    s.id, s.name, s.execution_mode, s.execution_stage, s.server.base_url, s.server.model_id, s.skills.len()
+                    "- {} ({}) [{:?}/{:?}] {target} model={} skills={}",
+                    s.id, s.name, s.execution_mode, s.execution_stage, s.server.model_id, s.skills.len()
                 ));
             }
             if let Some(warning) = &load_warning {
@@ -3753,6 +3788,42 @@ required_tools:
         assert!(desc.contains("postgres-mcp"));
         assert!(desc.contains("A2A-Remote(a2a-stub://db_auditor)"));
 
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// RC5-15(실행 QA 5차): `agents test` · `agents list` 는 원격 A2A 하위 에이전트의 실제 끝점을
+    /// 본다 — 쓰이지 않는 기본 `server.base_url`(127.0.0.1:11434)이 아니다.
+    #[tokio::test]
+    async fn rc5_15_agents_test_and_list_use_the_a2a_endpoint_for_remote_agents() {
+        let ws = temp_ws("rc5-15");
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.sub_agents.push(SubAgentConfig {
+            id: "rev".into(),
+            name: "Reviewer".into(),
+            a2a: AgentA2aConfig {
+                enabled: true,
+                transport: "a2a_remote".into(),
+                endpoint_url: "a2a-stub://reviewer".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let (ok, line) = test_agent_connection(&cfg, "rev", &ws).await.expect("agent exists");
+        assert!(ok, "{line}");
+        assert!(line.contains("a2a-stub://reviewer"), "{line}");
+        assert!(!line.contains("11434"), "{line}");
+        cfg.sub_agents[0].a2a.endpoint_url = "a2a-stub://fail_down".into();
+        let (ok, line) = test_agent_connection(&cfg, "rev", &ws).await.unwrap();
+        assert!(!ok && line.starts_with("[unreachable] A2A a2a-stub://fail_down"), "{line}");
+        assert!(test_agent_connection(&cfg, "nobody", &ws).await.is_none());
+
+        cfg.sub_agents[0].a2a.endpoint_url = "a2a-stub://reviewer".into();
+        save_agents_config(&ws, &cfg).unwrap();
+        let listed = slash_agent_manager(&ws, "list");
+        let text = listed["text"].as_str().unwrap_or("");
+        assert!(text.contains("a2a=a2a-stub://reviewer"), "{text}");
+        assert!(!text.contains("server=http://127.0.0.1:11434"), "{text}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

@@ -28,8 +28,11 @@
     sessionPinnedMap: {},
     mcpTestCb: null,
     searchWorkspaceCb: null,
+    searchWorkspaceReqId: 0,
+    searchWorkspaceSeq: 0,
     brainReadCb: null,
     brainListCb: null,
+    brainPathErrCb: null,
     sessionSearchCb: null,
     pendingJumpLine: null,
     pendingQueue: [],
@@ -846,8 +849,15 @@
     var dropTarget = inp.closest(".composer-box") || inp;
     if (dropTarget && !dropTarget.dataset.connectDropBound) {
       dropTarget.dataset.connectDropBound = "1";
+      // RD5-9(실행 QA 5차): 탐색기에서 끌어온 OS 파일(`Files`)도 받는다. 예전에는 앱 내부 탐색기의
+      // MIME 만 받아 OS 파일을 놓으면 아무 반응이 없었다(기본 동작은 웹뷰를 파일로 이동시키려는 것이라
+      // 이동 차단에 막혀 사라진다). 📎 버튼과 같은 길 — 공용 화면의 `fileInput` change 처리
+      // (읽기 → 첨부 칩 → 전송 시 `ui-attach`) — 를 그대로 태운다.
+      var hasType = function (ev, type) {
+        return !!(ev.dataTransfer && ev.dataTransfer.types && Array.prototype.indexOf.call(ev.dataTransfer.types, type) >= 0);
+      };
       dropTarget.addEventListener("dragover", function (ev) {
-        if (ev.dataTransfer && ev.dataTransfer.types && Array.prototype.indexOf.call(ev.dataTransfer.types, "application/x-connect-file") >= 0) {
+        if (hasType(ev, "application/x-connect-file") || hasType(ev, "Files")) {
           ev.preventDefault();
           ev.dataTransfer.dropEffect = "copy";
           dropTarget.style.outline = "2px dashed var(--accent,#28b6a6)";
@@ -860,13 +870,40 @@
         dropTarget.style.outline = "";
         if (!ev.dataTransfer) return;
         var raw = ev.dataTransfer.getData("application/x-connect-file");
-        if (!raw) return;
+        if (raw) {
+          ev.preventDefault();
+          try {
+            var f = JSON.parse(raw);
+            I.insertFileIntoChatInput(f.relPath || f.name || "");
+          } catch (_e) {}
+          return;
+        }
+        var dropped = ev.dataTransfer.files;
+        if (!dropped || !dropped.length) return;
         ev.preventDefault();
+        var picker = document.getElementById("fileInput");
+        if (!picker) {
+          I.showCopyToast && I.showCopyToast(ko ? "파일 첨부 입력을 찾지 못했습니다." : "The file attach input was not found.");
+          return;
+        }
         try {
-          var f = JSON.parse(raw);
-          I.insertFileIntoChatInput(f.relPath || f.name || "");
-        } catch (_e) {}
+          picker.files = dropped;
+          picker.dispatchEvent(new Event("change", { bubbles: true }));
+        } catch (_e) {
+          I.showCopyToast && I.showCopyToast(ko ? "끌어놓은 파일을 첨부하지 못했습니다. 📎 버튼으로 첨부해 주세요." : "Could not attach the dropped file. Use the 📎 button instead.");
+        }
       });
+      // 입력창 밖에 놓은 OS 파일은 웹뷰가 그 파일로 이동하려 들지 않게 막는다(이동 차단에 걸려 화면이 깜빡일 뿐 무반응).
+      if (!window.__connectDropGuard) {
+        window.__connectDropGuard = true;
+        ["dragover", "drop"].forEach(function (name) {
+          window.addEventListener(name, function (ev) {
+            if (!hasType(ev, "Files") || (ev.target && ev.target.closest && ev.target.closest(".composer-box"))) return;
+            ev.preventDefault();
+            if (ev.dataTransfer) ev.dataTransfer.dropEffect = "none";
+          });
+        });
+      }
     }
   }
 
@@ -1249,7 +1286,10 @@
         var q = sIn.value.trim();
         if (!q) return;
         sCount.textContent = ko ? "검색 중…" : "Searching…";
+        var reqId = ++state.searchWorkspaceSeq;
+        state.searchWorkspaceReqId = reqId;
         state.searchWorkspaceCb = function (res) {
+          if (!res || res.requestId !== state.searchWorkspaceReqId) return;
           sRes.innerHTML = "";
           if (!res || !res.ok) {
             sCount.textContent = (res && res.error) || (ko ? "검색 실패" : "Error");
@@ -1294,7 +1334,8 @@
           type: "desktop:searchWorkspace",
           query: q,
           regex: rxChk.checked,
-          caseSensitive: csChk.checked
+          caseSensitive: csChk.checked,
+          requestId: reqId
         });
       });
 
@@ -3147,6 +3188,21 @@
     pathForm.appendChild(modePill);
     pathForm.addEventListener("submit", function (ev) {
       ev.preventDefault();
+      // RD5-3(실행 QA 5차 2026-12-03): 경로 저장에 성공하면 호스트가 이 창을 새로 그린다
+      // (`openSecondBrain` → `createModalShell` → `close()`) — 그 길은 닫기 가드를 거치지 않아
+      // 저장하지 않은 노트가 말없이 사라졌다. 닫기 · 새 노트와 같은 확인을 먼저 받는다.
+      if (noteDirty && !window.confirm(ko ? "저장하지 않은 노트 변경사항이 있습니다. 볼트 경로를 저장하면 사라집니다. 계속할까요?" : "You have unsaved note changes. Saving the vault path will discard them. Continue?")) {
+        return;
+      }
+      // RD5-4(실행 QA 5차 2026-12-03): 실패 사유는 이 창의 상태 줄에 쓴다. 공용
+      // `settingsSaved` 는 전역 `statusEl` 에만 쓰는데 이 창은 그것을 쓰지 않아 실패가
+      // 아무 데도 보이지 않았다.
+      bStatus.textContent = "";
+      bStatus.classList.remove("is-error");
+      state.brainPathErrCb = function (err) {
+        bStatus.textContent = (ko ? "볼트 경로를 저장하지 못했습니다: " : "Vault path not saved: ") + err;
+        bStatus.classList.add("is-error");
+      };
       post({ type: "desktop:saveSecondBrain", path: pathIn.value.trim() });
     });
     body.appendChild(pathForm);
@@ -3184,12 +3240,27 @@
 
     var currentRelPath = "";
     var noteDirty = false;
+    var lastTruncated = report;
     [noteTitleIn, noteBody].forEach(function (inp) {
       inp.addEventListener("input", function () { noteDirty = true; });
     });
 
+    // RD5-5(실행 QA 5차 2026-12-03): 스캔 상한(깊이 · 개수)에 걸려 빠진 노트가 있으면
+    // 말없이 빼지 않고 목록 위에 알린다.
+    function truncationHint(info) {
+      if (!info || !info.truncated) return null;
+      var parts = [];
+      if (info.depthLimited) parts.push(ko ? ("폴더 깊이 " + info.maxDepth + "단계보다 깊은 노트") : ("notes deeper than " + info.maxDepth + " folder levels"));
+      if (info.countLimited) parts.push(ko ? ("처음 " + info.maxNotes + "개 이후의 노트") : ("notes after the first " + info.maxNotes));
+      return el("div", { class: "connect-desktop-hint is-error", role: "status", style: "padding:6px 8px" },
+        ko ? ("⚠ 표시되지 않은 노트가 더 있습니다 — " + parts.join(", ") + ". 검색어로 좁혀 보세요.")
+          : ("⚠ Some notes are not shown — " + parts.join(", ") + ". Narrow it down with a search."));
+    }
+
     function renderNotes(notes) {
       listEl.innerHTML = "";
+      var hint = truncationHint(lastTruncated);
+      if (hint) listEl.appendChild(hint);
       if (!notes || !notes.length) {
         listEl.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:14px;text-align:center" }, ko ? "표시할 노트가 없습니다." : "No notes found."));
         return;
@@ -3204,7 +3275,10 @@
           }
           noteDirty = false;
           currentRelPath = n.relPath || "";
-          noteTitleIn.value = n.relPath || n.title || "";
+          // RD5-2(실행 QA 5차 2026-12-03): vault 노트의 `relPath` 는 `vault:<id>` 라는 경로
+          // 표식이다 — 그것을 제목 칸에 넣으면 저장 때 새 제목이 되어 원래 제목이 사라졌다.
+          // vault 노트는 실제 제목을 보이고, 어느 노트인지는 `currentRelPath` 로만 기억한다.
+          noteTitleIn.value = n.kind === "vault" ? (n.title || "") : (n.relPath || n.title || "");
           if (typeof n.body === "string") {
             noteBody.value = n.body;
           } else {
@@ -3223,7 +3297,7 @@
 
     renderNotes(report.notes || []);
     function doSearch() {
-      state.brainListCb = function (r) { renderNotes((r && r.notes) || []); };
+      state.brainListCb = function (r) { lastTruncated = r; renderNotes((r && r.notes) || []); };
       post({ type: "desktop:getBrainNotes", query: qIn.value.trim() });
     }
     qBtn.addEventListener("click", doSearch);
@@ -3252,12 +3326,15 @@
         noteDirty = false;
         if (r && r.savedRelPath) currentRelPath = r.savedRelPath;
         bStatus.textContent = (ko ? "노트를 저장했습니다: " : "Note saved: ") + (currentRelPath || "");
+        lastTruncated = r;
         renderNotes((r && r.notes) || []);
       };
+      // RD5-2: vault 노트는 제목 칸이 제목이다 — 경로는 고르던 노트의 `vault:<id>` 그대로 보낸다.
+      var editingVault = currentRelPath.indexOf("vault:") === 0;
       post({
         type: "desktop:saveBrainNote",
-        relPath: rel || currentRelPath,
-        title: rel.replace(/\.md$/i, ""),
+        relPath: editingVault ? currentRelPath : (rel || currentRelPath),
+        title: editingVault ? rel : rel.replace(/\.md$/i, ""),
         content: noteBody.value
       });
     });
@@ -4045,6 +4122,11 @@
     openSecondBrainBrowser: openSecondBrainBrowser,
     onBrainNoteRead: function (res) { if (typeof state.brainReadCb === "function") state.brainReadCb(res); },
     onBrainNotesList: function (res) { if (typeof state.brainListCb === "function") state.brainListCb(res); },
+    // RD5-4: 볼트 경로 저장 실패 — 노트 브라우저의 상태 줄로 보낸다.
+    onSecondBrainPathError: function (res) {
+      var err = (res && res.error) || "";
+      if (typeof state.brainPathErrCb === "function") state.brainPathErrCb(err);
+    },
     openRunHistory: openRunHistoryModal,
     setPromptLibrary: function (report) {
       state.promptLibrary = (report && Array.isArray(report.items)) ? report.items : [];

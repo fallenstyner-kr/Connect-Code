@@ -758,14 +758,31 @@ fn find_slides(pres: &str, rels: &str) -> Vec<String> {
 }
 
 /// 슬라이드 XML → 텍스트(모든 run + 테이블 셀).
+/// RC5-14(실행 QA 5차): 문단(`<a:p>`)끼리는 줄바꿈으로 나눈다 — 예전엔 모든 `<a:t>` 를 이어 붙여
+/// 제목 · 불릿이 `"제목ab"` 처럼 붙었다. 한 문단 안의 run(굵게 + 보통 등)은 그대로 잇는다.
 fn extract_slide_text(xml: &str) -> String {
-    let re = regex::Regex::new(r#"(?s)<a:t>(.*?)</a:t>"#).ok();
-    let Some(re) = re else {
+    let (Ok(para_re), Ok(run_re)) = (
+        regex::Regex::new(r#"(?s)<a:p(?:\s[^>]*)?>(.*?)</a:p>"#),
+        regex::Regex::new(r#"(?s)<a:t(?:\s[^>]*)?>(.*?)</a:t>"#),
+    ) else {
         return String::new();
     };
-    re.captures_iter(xml)
-        .map(|c| unescape_xml(c.get(1).unwrap().as_str()))
-        .collect()
+    let paragraph_text = |inner: &str| -> String {
+        run_re
+            .captures_iter(inner)
+            .map(|c| unescape_xml(c.get(1).map(|m| m.as_str()).unwrap_or("")))
+            .collect()
+    };
+    let paragraphs: Vec<String> = para_re
+        .captures_iter(xml)
+        .map(|c| paragraph_text(c.get(1).map(|m| m.as_str()).unwrap_or("")))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if paragraphs.is_empty() {
+        // 문단 표식이 없는 조각(일부 도구가 만든 XML) — 예전처럼 run 만 모은다.
+        return paragraph_text(xml);
+    }
+    paragraphs.join("\n")
 }
 
 /// pptx 슬라이드 텍스트 읽기.
@@ -811,6 +828,9 @@ pub fn ppt_read_text(path: &Path, slide: Option<usize>) -> OfficeResult {
     }))
 }
 
+/// `ppt_create` 의 슬라이드 필드 — 도구 스키마(`tools.rs`)와 같은 목록.
+pub const PPT_SLIDE_FIELDS: [&str; 4] = ["title", "bullets", "body", "table"];
+
 /// 새 pptx 생성.
 pub fn ppt_create(path: &Path, slides: &Value) -> OfficeResult {
     if path.exists() {
@@ -822,7 +842,20 @@ pub fn ppt_create(path: &Path, slides: &Value) -> OfficeResult {
     };
     // 슬라이드 XML 생성.
     let mut slide_xmls: Vec<String> = Vec::new();
-    for sh in slides_arr {
+    // RC5-14(실행 QA 5차): 모르는 필드(예: 예전의 `body`)를 말없이 버리지 않고 결과에 알린다.
+    let mut warnings: Vec<String> = Vec::new();
+    for (slide_index, sh) in slides_arr.iter().enumerate() {
+        if let Some(obj) = sh.as_object() {
+            for key in obj.keys() {
+                if !PPT_SLIDE_FIELDS.contains(&key.as_str()) {
+                    warnings.push(format!(
+                        "slide {}: ignored unsupported field '{key}' (supported: {})",
+                        slide_index + 1,
+                        PPT_SLIDE_FIELDS.join(", ")
+                    ));
+                }
+            }
+        }
         let title = sh["title"].as_str().unwrap_or("");
         let bullets: Vec<&str> = sh
             .get("bullets")
@@ -833,7 +866,24 @@ pub fn ppt_create(path: &Path, slides: &Value) -> OfficeResult {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let table = sh.get("table").and_then(|t| t.get("rows")).and_then(|r| r.as_array());
+        // `body` — 본문 텍스트(문자열 또는 문자열 배열). 줄마다 한 문단.
+        let body_lines: Vec<String> = match sh.get("body") {
+            Some(Value::String(s)) => s.lines().map(str::to_string).collect(),
+            Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        // `table` — `{ headers?: [...], rows: [[...]] }`. 머리글은 첫 행이 된다(예전엔 버려졌다).
+        let table_rows: Option<Vec<Value>> = sh.get("table").and_then(|t| {
+            let rows = t.get("rows").and_then(|r| r.as_array());
+            let headers = t.get("headers").filter(|h| h.is_array());
+            if rows.is_none() && headers.is_none() {
+                return None;
+            }
+            let mut all: Vec<Value> = headers.into_iter().cloned().collect();
+            all.extend(rows.into_iter().flatten().cloned());
+            Some(all)
+        });
+        let table = table_rows.as_ref();
         let mut sp_tree = String::new();
         let mut next_shape_id: u32 = 2;
         let mut cur_y: i64 = 457_200;
@@ -856,6 +906,25 @@ pub fn ppt_create(path: &Path, slides: &Value) -> OfficeResult {
                 escape_xml(b)
             ));
             cur_y += 580_000;
+        }
+        // 본문 — 한 텍스트 상자에 줄마다 문단.
+        if !body_lines.is_empty() {
+            let sid = next_shape_id;
+            next_shape_id += 1;
+            let paragraphs: String = body_lines
+                .iter()
+                .map(|line| {
+                    format!(
+                        "<a:p><a:r><a:rPr lang=\"ko-KR\" sz=\"1800\" dirty=\"0\"/><a:t>{}</a:t></a:r></a:p>",
+                        escape_xml(line)
+                    )
+                })
+                .collect();
+            let cy = (body_lines.len() as i64) * 400_000;
+            sp_tree.push_str(&format!(
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"{sid}\" name=\"Text {sid}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"685800\" y=\"{cur_y}\"/><a:ext cx=\"10820400\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap=\"square\"/><a:lstStyle/>{paragraphs}</p:txBody></p:sp>"
+            ));
+            cur_y += cy + 180_000;
         }
         // 테이블.
         if let Some(rows) = table {
@@ -962,10 +1031,16 @@ pub fn ppt_create(path: &Path, slides: &Value) -> OfficeResult {
         );
     }
     match write_zip(path, &entries) {
-        Ok(()) => OfficeResult::ok(json!({
-            "path": path.to_string_lossy().to_string(),
-            "slides": slides_arr.len(),
-        })),
+        Ok(()) => {
+            let mut value = json!({
+                "path": path.to_string_lossy().to_string(),
+                "slides": slides_arr.len(),
+            });
+            if !warnings.is_empty() {
+                value["warnings"] = json!(warnings);
+            }
+            OfficeResult::ok(value)
+        }
         Err(e) => OfficeResult::err(e),
     }
 }
@@ -1146,6 +1221,32 @@ mod tests {
         assert_eq!(rt2.value["slides"].as_array().unwrap().len(), 1);
         assert!(rt2.value["slides"][0]["text"].as_str().unwrap().contains("Point C"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// RC5-14(실행 QA 5차): 문단은 줄바꿈으로 나뉘어 읽히고, `body` 는 파일에 들어가며,
+    /// 지원하지 않는 필드는 말없이 버리지 않고 경고로 알린다.
+    #[test]
+    fn rc5_14_paragraph_breaks_survive_and_body_is_written() {
+        let path = tmp("rc5-14.pptx");
+        let slides = json!([
+            { "title": "제목", "bullets": ["a", "b"] },
+            { "title": "T2", "body": "x\ny", "notes": "speaker" },
+            { "table": { "headers": ["H1", "H2"], "rows": [["c1", "c2"]] } }
+        ]);
+        let r = ppt_create(&path, &slides);
+        assert!(r.ok, "{}", r.message);
+        let warnings = r.value["warnings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].as_str().unwrap().contains("'notes'"));
+        let rt = ppt_read_text(&path, None);
+        assert!(rt.ok, "{}", rt.message);
+        assert_eq!(rt.value["slides"][0]["text"], "제목\na\nb");
+        assert_eq!(rt.value["slides"][1]["text"], "T2\nx\ny");
+        assert_eq!(rt.value["slides"][2]["text"], "H1\nH2\nc1\nc2");
+        let _ = std::fs::remove_file(&path);
+        // 한 문단 안의 여러 run 은 붙여 읽는다(굵게 + 보통).
+        let xml = "<a:p><a:r><a:t>Hello </a:t></a:r><a:r><a:rPr b=\"1\"/><a:t xml:space=\"preserve\">World</a:t></a:r></a:p><a:p><a:pPr/><a:r><a:t>Next</a:t></a:r></a:p>";
+        assert_eq!(extract_slide_text(xml), "Hello World\nNext");
     }
 
     #[test]

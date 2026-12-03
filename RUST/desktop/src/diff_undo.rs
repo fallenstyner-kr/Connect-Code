@@ -154,9 +154,38 @@ pub fn compute_line_diff(before: &str, after: &str) -> Vec<Value> {
     out
 }
 
+/// RD5-10(실행 QA 5차 2026-12-03): 엔진의 `redo_last` 가 다음에 고를 체크포인트 — redo 스택에서
+/// 가장 늦게 쌓인 `undone` 항목(엔진과 같은 규칙).
+fn next_redo_target(um: &connect_engine::undo::UndoManager) -> Option<&connect_engine::undo::Checkpoint> {
+    um.redo_stack().iter().rev().find(|c| c.status == "undone")
+}
+
+/// RD5-10: 이 redo 체크포인트가 되돌린 파일을, 그보다 **나중에 만든** 체크포인트(되돌린 뒤 AI 가
+/// 다음 턴에 쓴 것)가 다시 바꿨는가. 그렇다면 그 Redo 는 이미 갈라진 기록이라 성공할 수 없다 —
+/// 보통의 undo/redo 처럼 새 변경이 redo 를 무효로 만든다.
+///
+/// 엔진(`connect_engine::undo`)은 새 체크포인트를 기록할 때 redo 스택을 비우지 않는다. 그 근본
+/// 수정은 엔진 쪽 일이라, 데스크톱은 무효가 된 Redo 를 배지 · 버튼에 내놓지 않고 눌러도 "외부에서
+/// 변경" 이라는 잘못된 사유 대신 실제 사유를 알린다.
+fn redo_superseded(um: &connect_engine::undo::UndoManager, redo: &connect_engine::undo::Checkpoint) -> bool {
+    let Ok(redo_at) = redo.createdAt.trim().parse::<u64>() else {
+        return false;
+    };
+    let redo_paths: std::collections::HashSet<&str> = redo.files.iter().map(|f| f.path.as_str()).collect();
+    um.checkpoints().iter().any(|c| {
+        c.status != "undone"
+            && c.status != "discarded"
+            && c.createdAt.trim().parse::<u64>().map_or(false, |t| t > redo_at)
+            && c.files.iter().any(|f| redo_paths.contains(f.path.as_str()))
+    })
+}
+
 /// 현재 작업 폴더의 Undo/Redo 체크포인트 요약 목록.
 pub fn undo_status_view(workspace: &str) -> Value {
     let um = connect_engine::undo::UndoManager::load(Path::new(workspace));
+    // RD5-10: 다음 Redo 가 이미 무효(이후 AI 변경이 같은 파일을 다시 씀)면 Redo 는 없는 것으로 보인다 —
+    // 엔진은 항상 맨 위 항목부터 되살리므로 그 아래 항목도 버튼으로는 닿지 않는다.
+    let redo_blocked = next_redo_target(&um).map_or(false, |cp| redo_superseded(&um, cp));
     let cps: Vec<Value> = um
         .checkpoints()
         .iter()
@@ -188,7 +217,7 @@ pub fn undo_status_view(workspace: &str) -> Value {
         .redo_stack()
         .iter()
         .rev()
-        .filter(|c| !c.files.is_empty())
+        .filter(|c| !redo_blocked && !c.files.is_empty())
         .map(|c| {
             let files: Vec<Value> = c
                 .files
@@ -290,6 +319,26 @@ pub fn run_undo_action_with_options(
     let mut backup_dir: Option<String> = None;
     // 일반 Undo·Redo 는 "가장 최근 변경" 이다. `rewind_last`·`redo_last` 의 인자는 **세션 id** 라서
     // 체크포인트 id 를 넘기면 대상이 0개가 된다(N-04). 체크포인트 id 는 강제·건너뛰기에만 쓴다.
+    // RD5-10: 무효가 된 Redo 는 엔진에 맡기지 않는다 — 엔진은 "외부에서 변경되어" 라고 막고
+    // Diff 창이 강제 되돌리기(새 AI 결과를 옛 내용으로 덮어쓰기)를 권했다.
+    if redo {
+        if let Some(cp) = next_redo_target(&um).filter(|cp| redo_superseded(&um, cp)) {
+            let files: Vec<&str> = cp.files.iter().map(|f| f.path.as_str()).collect();
+            return json!({
+                "ok": false,
+                "action": "redo",
+                "blocked": false,
+                "superseded": true,
+                "checkpointId": cp.id,
+                "message": tr!(
+                    "되돌린 뒤 AI 가 다음 작업에서 같은 파일({})을 다시 바꿨습니다 — 이 Redo 는 더 이상 적용할 수 없어 현재 내용을 그대로 둡니다.",
+                    "After the undo, a later AI turn changed the same file(s) ({}) again — this redo no longer applies, so the current content is kept.",
+                    files.join(", ")
+                ),
+                "status": undo_status_view(workspace),
+            });
+        }
+    }
     let res = if redo {
         um.redo_last(None)
     } else if force || skip {
@@ -420,13 +469,15 @@ fn default_prompt_library() -> Vec<Value> {
     ]
 }
 
+/// RD5-8(실행 QA 5차 2026-12-03): 키가 **없을 때만** 기본 템플릿 4개를 보인다. 예전에는 빈 배열도
+/// "설정 없음"으로 보고 기본값을 채워, 사용자가 전부 지운 목록(`"promptLibrary": []`)이 앱을 다시
+/// 켜면 되살아났다(디스크는 `[]` 그대로).
 pub fn prompt_library_view(config_file: &str) -> Value {
     let cfg = read_cfg(config_file);
     let items = cfg
         .get("promptLibrary")
         .and_then(|v| v.as_array())
         .cloned()
-        .filter(|a| !a.is_empty())
         .unwrap_or_else(default_prompt_library);
     json!({ "items": items })
 }
@@ -540,6 +591,85 @@ mod tests {
         std::fs::write(&cfg, broken).unwrap();
         let _ = save_ui_state(cfg.to_str().unwrap(), &json!({ "theme": "light" }));
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RD5-8 — 일부러 비운 목록(`[]`)은 비어 있어야 하고, 키가 없을 때만 기본 템플릿을 보인다.
+    #[test]
+    fn rd5_8_emptied_prompt_library_stays_empty_but_missing_key_shows_defaults() {
+        let dir = std::env::temp_dir().join(format!("connect-plib-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+
+        std::fs::write(&cfg, r#"{"model":"m"}"#).unwrap();
+        assert_eq!(prompt_library_view(cfg.to_str().unwrap())["items"].as_array().unwrap().len(), 4);
+
+        // 화면에서 전부 지운 결과 — 앱을 다시 켜도(다시 읽어도) 비어 있어야 한다.
+        save_prompt_library(cfg.to_str().unwrap(), &json!([])).unwrap();
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(on_disk["promptLibrary"], json!([]));
+        assert_eq!(prompt_library_view(cfg.to_str().unwrap())["items"], json!([]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RD5-10 — Undo 뒤 AI 의 다음 턴이 같은 파일을 다시 쓰면 그 Redo 는 무효다: 배지에서 빠지고,
+    /// 눌러도 "외부에서 변경" 이 아닌 실제 사유를 알리며 새 내용을 건드리지 않는다(강제 선택지 없음).
+    #[test]
+    fn rd5_10_new_ai_change_after_undo_invalidates_the_stale_redo() {
+        let dir = std::env::temp_dir().join(format!("connect-redo-stale-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.to_str().unwrap();
+        let b = dir.join("b.txt");
+
+        // 턴 1: b.txt 생성.
+        let mut um = connect_engine::undo::UndoManager::load(&dir);
+        let id1 = um.start_prompt();
+        um.record_before("b.txt");
+        std::fs::write(&b, "B v1\n").unwrap();
+        um.record_after("b.txt");
+        um.commit(&id1);
+        um.save(&dir).unwrap();
+        // 체크포인트 시각은 초 단위다 — 같은 초에 겹치지 않게 턴 1 을 과거로 옮긴다.
+        let undo_json = dir.join(".connect-code").join("undo.json");
+        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&undo_json).unwrap()).unwrap();
+        doc["checkpoints"][0]["createdAt"] = json!("1000");
+        std::fs::write(&undo_json, doc.to_string()).unwrap();
+
+        let undo = run_undo_action(ws, false);
+        assert_eq!(undo["ok"], true, "{undo}");
+        assert!(!b.exists());
+        assert_eq!(undo["status"]["redoCount"], 1);
+
+        // 다른 파일만 바꾼 다음 턴은 b.txt 의 Redo 를 막지 않는다.
+        let mut um = connect_engine::undo::UndoManager::load(&dir);
+        let id_other = um.start_prompt();
+        um.record_before("c.txt");
+        std::fs::write(dir.join("c.txt"), "C\n").unwrap();
+        um.record_after("c.txt");
+        um.commit(&id_other);
+        um.save(&dir).unwrap();
+        assert_eq!(undo_status_view(ws)["redoCount"], 1, "an unrelated change must not hide the redo");
+
+        // 턴 2: AI 가 b.txt 를 새로 쓴다.
+        let mut um = connect_engine::undo::UndoManager::load(&dir);
+        let id2 = um.start_prompt();
+        um.record_before("b.txt");
+        std::fs::write(&b, "B NEW\n").unwrap();
+        um.record_after("b.txt");
+        um.commit(&id2);
+        um.save(&dir).unwrap();
+
+        let status = undo_status_view(ws);
+        assert_eq!(status["redoCount"], 0, "the stale redo must no longer be offered: {status}");
+        assert_eq!(status["redoCheckpoints"], json!([]));
+
+        let redo = run_undo_action(ws, true);
+        assert_eq!(redo["ok"], false, "{redo}");
+        assert_eq!(redo["blocked"], false, "no force-overwrite path may be offered: {redo}");
+        assert_eq!(redo["superseded"], true, "{redo}");
+        let msg = redo["message"].as_str().unwrap();
+        assert!(!msg.contains("외부") && !msg.contains("outside"), "must not blame an external program: {msg}");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "B NEW\n", "the newer AI content must be kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

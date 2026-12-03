@@ -1672,11 +1672,10 @@ fn run_desktop(ctx: &Ctx) {
                         let _ = eval_message(&proxy_w, &notice(&tr!("Second Brain 폴더를 저장했습니다: {path}", "Second Brain folder saved: {path}"), "Second Brain", "info"));
                     }
                     Err(err) => {
-                        let _ = eval_call(
-                            &proxy_w,
-                            "window.__connectDesktop && window.__connectDesktop.settingsSaved",
-                            &serde_json::json!({ "applied": [], "rejected": [err] }),
-                        );
+                        for (function, arg) in second_brain_path_error_calls(&err) {
+                            let _ = eval_call(&proxy_w, function, &arg);
+                        }
+                        let _ = eval_message(&proxy_w, &notice(&err, "Second Brain", "warning"));
                     }
                 }
             }
@@ -2453,10 +2452,12 @@ fn run_desktop(ctx: &Ctx) {
                 let q = m["query"].as_str().unwrap_or("").to_string();
                 let rx = m["regex"].as_bool().unwrap_or(false);
                 let cs = m["caseSensitive"].as_bool().unwrap_or(false);
+                let request_id = m["requestId"].clone();
                 let ws_clone = ctx_w.workspace.clone();
                 let px_clone = proxy_w.clone();
                 thread::spawn(move || {
-                    let res = workspace_ops::search_in_workspace(&ws_clone, &q, rx, cs, 200);
+                    let mut res = workspace_ops::search_in_workspace(&ws_clone, &q, rx, cs, 200);
+                    res["requestId"] = request_id;
                     let _ = eval_call(
                         &px_clone,
                         "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onSearchWorkspaceResults",
@@ -5904,6 +5905,11 @@ fn apply_think_mode(config_file: &str, requested: &str) -> String {
     current_think_mode(config_file)
 }
 
+/// QA15-02: `ui-session` 계열 메타데이터 호출의 제한 시간 — `run_session_command` 와 같다.
+const SESSION_RENAME_TIMEOUT: Duration = Duration::from_secs(15);
+/// QA15-02: `ui-attach` 제한 시간 — 같은 하위 명령을 쓰는 `run_attach` 와 같다.
+const ATTACH_FILES_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 대화 이름 바꾸기 (`renameSession`) — `connect-engine ui-session rename <id> b64:<title>`.
 fn run_session_rename(
     engine_bin: &std::path::Path,
@@ -5911,20 +5917,32 @@ fn run_session_rename(
     id: &str,
     title: &str,
 ) -> Vec<Value> {
+    run_session_rename_with_timeout(engine_bin, workspace, id, title, SESSION_RENAME_TIMEOUT)
+}
+
+/// QA15-02(15차 코드 감사 2026-12-03): 예전에는 `.output()` 을 제한 시간 없이 불렀다 — 이 함수는
+/// 모든 `desktop:*` 메시지를 처리하는 단 하나의 IPC 작업 스레드에서 돈다. 엔진 자식이 멈추면
+/// 그 스레드가 영원히 묶여 앱의 모든 버튼이 말없이 멈췄다(무언정지). 다른 엔진 호출처럼
+/// `run_command_with_timeout`(초과 시 프로세스 트리 종료)을 거친다.
+fn run_session_rename_with_timeout(
+    engine_bin: &std::path::Path,
+    workspace: &str,
+    id: &str,
+    title: &str,
+    timeout: Duration,
+) -> Vec<Value> {
     let session_file = desktop_session_file(workspace);
     let encoded = format!("b64:{}", encode_base64(title.as_bytes()));
-    let out = engine_command(engine_bin)
-        .arg("ui-session")
+    let mut cmd = engine_command(engine_bin);
+    cmd.arg("ui-session")
         .arg("rename")
         .arg(id)
         .arg(&encoded)
         .arg("--session")
         .arg(&session_file)
         .arg("--cwd")
-        .arg(workspace)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+        .arg(workspace);
+    let out = workspace_ops::run_command_with_timeout(&mut cmd, timeout);
     match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
             .lines()
@@ -5939,6 +5957,15 @@ fn run_session_rename(
                 "warning",
             )]
         }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => vec![notice(
+            &tr!(
+                "엔진이 {}초 안에 응답하지 않아 대화 이름 바꾸기를 중단했습니다.",
+                "The engine did not respond within {}s, so renaming the conversation was cancelled.",
+                timeout.as_secs().max(1)
+            ),
+            &tr!("세션", "Session"),
+            "warning",
+        )],
         Err(e) => vec![notice(&tr!("엔진을 실행하지 못했습니다: {e}", "Could not run the engine: {e}"), &tr!("세션", "Session"), "warning")],
     }
 }
@@ -5998,21 +6025,31 @@ fn run_attach_files(
     prompt: &str,
     files: &[Value],
 ) -> Option<(String, Vec<String>)> {
+    run_attach_files_with_timeout(engine_bin, workspace, prompt, files, ATTACH_FILES_TIMEOUT)
+}
+
+/// QA15-02: `run_session_rename_with_timeout` 과 같은 이유 — 제한 시간 없는 `.output()` 이
+/// 단일 IPC 작업 스레드를 묶을 수 있었다. 초과하면 `None`(호출자는 "지시만 보냅니다" 안내).
+fn run_attach_files_with_timeout(
+    engine_bin: &std::path::Path,
+    workspace: &str,
+    prompt: &str,
+    files: &[Value],
+    timeout: Duration,
+) -> Option<(String, Vec<String>)> {
     let tmp_path = std::env::temp_dir().join(format!(
         "connect-dt-attach-{}.json",
         uuid::Uuid::new_v4().simple()
     ));
     let payload = serde_json::json!({ "prompt": prompt, "files": files });
     std::fs::write(&tmp_path, payload.to_string()).ok()?;
-    let out = engine_command(engine_bin)
-        .arg("ui-attach")
+    let mut cmd = engine_command(engine_bin);
+    cmd.arg("ui-attach")
         .arg("--attach-input")
         .arg(&tmp_path)
         .arg("--cwd")
-        .arg(workspace)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+        .arg(workspace);
+    let out = workspace_ops::run_command_with_timeout(&mut cmd, timeout);
     let _ = std::fs::remove_file(&tmp_path);
     let o = out.ok()?;
     if !o.status.success() {
@@ -6806,6 +6843,24 @@ fn save_second_brain_path(config_file: &str, path: &str) -> Result<(), String> {
     }
     cfg["secondBrain"]["path"] = Value::String(path.to_string());
     config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())
+}
+
+/// RD5-4(실행 QA 5차 2026-12-03): 볼트 경로 저장 실패를 화면에 돌려줄 호출들 (JS 함수, 인자).
+/// 예전에는 `settingsSaved` 만 불렀는데, 그것은 전역 `statusEl` 에만 쓰고 노트 브라우저 창은
+/// 자기 상태 줄(`bStatus`)을 따로 써서 실패가 아무 데도 보이지 않았다. 브라우저 창의 상태 줄로
+/// 보내고(`onSecondBrainPathError`), 옛 폴더 설정 창을 위해 `settingsSaved` 도 유지한다.
+/// 호출자는 대화 영역 경고(`notice`)도 함께 낸다.
+fn second_brain_path_error_calls(err: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onSecondBrainPathError",
+            serde_json::json!({ "error": err }),
+        ),
+        (
+            "window.__connectDesktop && window.__connectDesktop.settingsSaved",
+            serde_json::json!({ "applied": [], "rejected": [err] }),
+        ),
+    ]
 }
 
 // ── 좌측 작업 폴더 & 파일 탐색기 패널 ──────────────────────────────────────────
@@ -8261,6 +8316,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// RD5-4 — 설정 파일이 손상된 채 볼트 경로를 저장하면 거절하고(D-2), 그 사유가 노트
+    /// 브라우저 창의 상태 줄로 가는 함수(`onSecondBrainPathError`)에 실려야 한다.
+    #[test]
+    fn rd5_4_vault_path_save_failure_reaches_the_brain_browser_status() {
+        let dir = tmp("rd5-4");
+        let cfg = dir.join("config.json");
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let broken = "{\"model\": \"x\",}";
+        std::fs::write(&cfg, broken).unwrap();
+
+        let err = save_second_brain_path(cfg.to_str().unwrap(), vault.to_str().unwrap()).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), broken, "corrupt config must not be overwritten");
+        let calls = second_brain_path_error_calls(&err);
+        let to_browser = calls
+            .iter()
+            .find(|(f, _)| f.contains("__connectDesktopEnhancements.onSecondBrainPathError"))
+            .expect("the error must be routed to the brain browser's own status line");
+        assert_eq!(to_browser.1["error"], err.as_str());
+        let enh = include_str!("overlay_enhancements.js");
+        assert!(enh.contains("onSecondBrainPathError: function"), "JS side must expose the handler");
+        assert!(enh.contains("state.brainPathErrCb = function (err)"), "browser must register where to show it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RD5-2 · RD5-3 · RD5-7 — 화면 쪽 수정이 남아 있는지 확인한다(이 JS 들은 단위 시험 틀이 없다).
+    #[test]
+    fn rd5_overlay_fixes_are_present() {
+        let enh = include_str!("overlay_enhancements.js");
+        // RD5-2: vault 노트는 제목 칸에 실제 제목을 넣는다(경로 표식 `vault:<id>` 아님).
+        assert!(enh.contains("noteTitleIn.value = n.kind === \"vault\" ? (n.title || \"\")"));
+        assert!(!enh.contains("noteTitleIn.value = n.relPath || n.title || \"\";"));
+        // RD5-3: 볼트 경로 저장 전에 저장하지 않은 노트를 확인한다.
+        let submit = enh.find("pathForm.addEventListener(\"submit\"").unwrap();
+        let post_at = enh[submit..].find("desktop:saveSecondBrain").unwrap() + submit;
+        assert!(enh[submit..post_at].contains("noteDirty && !window.confirm("), "dirty check must precede the save");
+        // RD5-7: 0 은 올바른 온도 · top_p 다 — `|| 기본값` 으로 바꾸지 않는다.
+        let am = include_str!("overlay_agent_manager.js");
+        assert!(!am.contains("parseFloat(temp.value) || 0.2"));
+        assert!(!am.contains("parseFloat(topp.value) || 0.9"));
+        // RD5-9: OS 파일 드롭을 받아 📎 버튼과 같은 `fileInput` change 길로 태운다.
+        assert!(enh.contains("hasType(ev, \"Files\")"), "dragover must accept OS files");
+        assert!(enh.contains("picker.files = dropped;"));
+        assert!(enh.contains("picker.dispatchEvent(new Event(\"change\", { bubbles: true }))"));
+        assert!(enh.contains("window.__connectDropGuard"), "drops outside the composer must not navigate the webview");
+    }
+
     static TEST_DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
@@ -8397,6 +8499,48 @@ mod tests {
             .expect("ui-attach should assemble prompt");
         assert!(assembled.contains("note.txt"), "assembled prompt should mention note.txt: {assembled}");
         assert!(assembled.contains("이 파일 요약해줘"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// QA15-02 — 멈춘 "엔진"(몇 초 동안 끝나지 않는 스크립트)을 줘도 이름 바꾸기와 첨부 조립은
+    /// 제한 시간 안에 돌아와야 한다. 예전에는 `.output()` 이 자식이 끝날 때까지 IPC 작업 스레드를
+    /// 묶었다(앱 전체 무언정지).
+    #[test]
+    fn qa15_02_rename_and_attach_return_promptly_when_engine_hangs() {
+        let dir = tmp("qa15-02-hang");
+        let ws = dir.to_str().unwrap();
+        let fake_engine = if cfg!(windows) {
+            let p = dir.join("slow-engine.cmd");
+            std::fs::write(&p, "@ping -n 9 127.0.0.1 >nul\r\n").unwrap();
+            p
+        } else {
+            let p = dir.join("slow-engine.sh");
+            std::fs::write(&p, "#!/bin/sh\nsleep 8\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+
+        let t0 = std::time::Instant::now();
+        let msgs = run_session_rename_with_timeout(&fake_engine, ws, "sess-1", "새 제목", Duration::from_millis(400));
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "rename must not wait for the hung engine: {elapsed:?}");
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert_eq!(msgs[0]["event"]["level"], "warning", "{msgs:?}");
+        let text = msgs[0]["event"]["message"].as_str().unwrap_or("");
+        // 실행 실패가 아니라 제한 시간 초과 경로여야 한다(스크립트가 아예 안 떴다면 이 시험은 무의미).
+        assert!(text.contains("응답하지 않아") || text.contains("did not respond"), "{text}");
+
+        let t1 = std::time::Instant::now();
+        let files = vec![serde_json::json!({ "name": "a.txt", "type": "text/plain", "data": encode_base64(b"x") })];
+        let attached = run_attach_files_with_timeout(&fake_engine, ws, "요약", &files, Duration::from_millis(400));
+        let elapsed = t1.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "attach must not wait for the hung engine: {elapsed:?}");
+        assert!(attached.is_none(), "a timed-out attach must fall back to the plain prompt");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -329,14 +329,15 @@ const HOOK_NOTIFY_EVENTS: [&str; 5] = [
 /// `/hooks [list|active] | fire <event> | pending | trust | untrust` — 원본 `hooksCatalogHandler`
 /// + 작업 폴더 훅·MCP 서버의 승인 관리.
 /// `permission_mode` 는 원본처럼 live 설정에서 읽는다 (readOnly 는 fire 거부).
-pub fn slash_hooks(workspace: &Path, permission_mode: &str, args: &str) -> Value {
+/// RC5-5: `settings` 는 이번 실행에 실제로 적용된 설정(`--config` · `--permission-mode` 반영)이다 —
+/// 예전엔 여기서 기본 설정 파일을 다시 읽어 CLI 재정의가 사라졌다.
+pub fn slash_hooks(workspace: &Path, permission_mode: &str, settings: &crate::config::Settings, args: &str) -> Value {
     let mut it = args.trim().split_whitespace();
     let sub = it.next().unwrap_or("list").to_lowercase();
     let rest: Vec<&str> = it.collect();
     let all: &[OmcHookEvent] = HOOK_CATALOG;
     if matches!(sub.as_str(), "pending" | "trust" | "untrust") {
-        let settings = crate::config::Settings::load(&None).unwrap_or_default();
-        return crate::exec_gate::slash_trust(workspace, &settings, &sub);
+        return crate::exec_gate::slash_trust(workspace, settings, &sub);
     }
     match sub.as_str() {
         "list" | "active" => {
@@ -620,24 +621,24 @@ mod tests {
 
         // /hooks — list / active / fire (알림 로그 기록은 HOOK_NOTIFY_EVENTS 만).
         // 원본 카탈로그 active = 6 (UserPromptSubmit·SessionStart·PostToolUse·PreCompact·Stop·SessionEnd).
-        let r = slash_hooks(&dir, "workspaceWrite", "list");
+        let r = slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "list");
         assert!(r["text"].as_str().unwrap().contains("11 events, 6 active"));
-        let r = slash_hooks(&dir, "workspaceWrite", "active");
+        let r = slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "active");
         assert!(r["text"].as_str().unwrap().contains("(6 events, 6 active)"));
         // readOnly 는 fire 거부.
-        let r = slash_hooks(&dir, "readOnly", "fire SessionEnd");
+        let r = slash_hooks(&dir, "readOnly", &crate::config::Settings::default(), "fire SessionEnd");
         assert_eq!(r["kind"], "error");
         // 알림 로그 대상 아닌 이벤트 — 기록 없이 dispatched 만.
-        let r = slash_hooks(&dir, "workspaceWrite", "fire PreToolUse");
+        let r = slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "fire PreToolUse");
         assert!(r["text"].as_str().unwrap().contains("not one /hooks fire records"));
         // 알림 로그 대상 — 기록된다 (SessionEnd → session-end).
-        let r = slash_hooks(&dir, "workspaceWrite", "fire SessionEnd my note");
+        let r = slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "fire SessionEnd my note");
         assert!(r["text"].as_str().unwrap().contains("recorded to notification log"));
         let logged = crate::p6_stores::NotificationStore::open(&dir).read(None);
         assert_eq!(logged.len(), 1);
         assert_eq!(logged[0].event, "session-end");
         assert_eq!(logged[0].message, "my note");
-        assert!(slash_hooks(&dir, "workspaceWrite", "fire Bogus")["kind"] == "error");
+        assert!(slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "fire Bogus")["kind"] == "error");
 
         // /ccg — 게이트 off (원본 기본값) → 요청 없이 메시지; on + 쓰기 → 아티팩트.
         let off = json!({ "optional": { "advisor": { "enabled": false } } });

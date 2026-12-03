@@ -1,6 +1,7 @@
 //! 훅 — 원본 `src/engine/hooks` 의 핵심.
 //!
-//! 라이프사이클 훅: `userPromptSubmit` · `preToolUse` · `postToolUse`.
+//! 라이프사이클 훅: `userPromptSubmit` · `preToolUse` · `postToolUse` · `sessionStart` · `stop` · `sessionEnd`.
+//! 훅 명령에는 컨텍스트 값을 문자열로 끼워 넣지 않는다 — `CONNECT_HOOK_*` 환경 변수로만 준다(RC5-1).
 //! 작업 폴더의 `.connect-code/hooks.json` · `.claude/*` · 플러그인 폴더와 설정의 플러그인
 //! 경로에서 훅을 읽는다. 실패는 best-effort(실행을 막지 않는다).
 //!
@@ -17,6 +18,11 @@ use std::time::Duration;
 pub const USER_PROMPT_SUBMIT: &str = "userPromptSubmit";
 pub const PRE_TOOL_USE: &str = "preToolUse";
 pub const POST_TOOL_USE: &str = "postToolUse";
+/// RC5-10: 실행 시작 · 실행 끝(완료 · 중지 · 오류 모두) · 세션 끝 — 원본 `HookEventType` 의
+/// `sessionStart` · `stop` · `sessionEnd`. Claude Code 표기(`SessionStart` · `Stop` · `SessionEnd`)도 받는다.
+pub const SESSION_START: &str = "sessionStart";
+pub const STOP: &str = "stop";
+pub const SESSION_END: &str = "sessionEnd";
 
 /// 훅 하나의 기본 제한 시간과, 훅 정의로 늘릴 수 있는 상한(초).
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -89,6 +95,9 @@ fn canonical_event(event: &str) -> &str {
         "UserPromptSubmit" => USER_PROMPT_SUBMIT,
         "PreToolUse" => PRE_TOOL_USE,
         "PostToolUse" => POST_TOOL_USE,
+        "SessionStart" => SESSION_START,
+        "Stop" => STOP,
+        "SessionEnd" => SESSION_END,
         other => other,
     }
 }
@@ -284,17 +293,21 @@ impl HookExecutor {
         control_file: Option<&Path>,
         cancel: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> (Value, bool) {
+        // RC5-1: 컨텍스트 값(모델이 정한 도구 입력 · 사용자 프롬프트)은 명령 문자열에 넣지 않는다 —
+        // 환경 변수로만 넘기고, 템플릿의 `{{key}}` 는 그 변수를 가리키는 셸 참조로 바뀐다.
         let rendered = render_command(&hook.command, ctx);
+        let env = hook_env(&hook.event, ctx);
         let secs = match hook.timeout {
             0 => DEFAULT_TIMEOUT_SECS,
             n => n.min(MAX_TIMEOUT_SECS),
         };
-        let (outcome, aborted) = crate::tools::run_bash_with_cancel(
+        let (outcome, aborted) = crate::tools::run_bash_with_cancel_env(
             &rendered,
             workspace,
             Duration::from_secs(secs),
             control_file,
             cancel,
+            &env,
         );
         let mut result = outcome.result;
         result["ok"] = json!(outcome.ok);
@@ -312,17 +325,446 @@ impl HookExecutor {
     }
 }
 
-/// 명령의 `{{key}}` 를 컨텍스트 값으로 치환한다.
-fn render_command(command: &str, ctx: &Value) -> String {
-    let mut out = command.to_string();
+// ------------------------------------------------------------ 훅 명령 렌더링 (RC5-1)
+//
+// 예전에는 `{{input}}` 같은 자리 표시자를 값 문자열로 그대로 바꿔 넣었다. 값은 모델이 정한
+// 도구 입력이라 `x'; Set-Content INJECTED ...; '` 로 훅 템플릿의 따옴표를 닫고 두 번째 명령을
+// 승인 없이 실행할 수 있었다(승인 지문은 자리 표시자가 남은 템플릿만 본다).
+//
+// 지금 규칙 — **값은 절대 명령 문자열에 들어가지 않는다.**
+// - 각 값은 환경 변수 `CONNECT_HOOK_<KEY>` 로, 전체 컨텍스트는 `CONNECT_HOOK_CONTEXT`(JSON)로,
+//   이벤트 이름은 `CONNECT_HOOK_EVENT` 로 자식 프로세스에 준다.
+// - 템플릿의 `{{key}}` 는 그 변수를 가리키는 셸 참조로 바뀐다(PowerShell `${env:NAME}`, sh
+//   `${NAME}`). 셸은 변수 확장 결과를 다시 구문 분석하지 않으므로 값이 무엇이든 명령이 되지 않는다.
+// - 작은따옴표 문자열 안의 자리 표시자는 확장되지 않으므로, PowerShell 은 그 문자열을 큰따옴표
+//   문자열로 바꿔 쓰고(템플릿 문자만 이스케이프), sh 는 따옴표를 잠시 닫고 `"${NAME}"` 를 끼운다.
+// 출력은 언제나 "승인된 템플릿의 문자 + 변수 참조" 뿐이다. 아래 분석기가 문맥을 잘못 읽어도
+// 생기는 일은 표시 형태가 달라지는 것뿐, 값이 명령으로 실행되는 일은 없다.
+
+/// 환경 변수 하나의 최대 길이 — Windows 의 변수 한 개 상한(32,767)보다 작게 둔다.
+const HOOK_ENV_MAX_CHARS: usize = 30_000;
+
+/// 컨텍스트 키 → 환경 변수 이름 (`input` → `CONNECT_HOOK_INPUT`).
+fn hook_env_name(key: &str) -> String {
+    let mut name = String::from("CONNECT_HOOK_");
+    for ch in key.chars() {
+        if ch.is_ascii_alphanumeric() {
+            name.push(ch.to_ascii_uppercase());
+        } else {
+            name.push('_');
+        }
+    }
+    name
+}
+
+fn hook_env_value(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|c| *c != '\0').collect();
+    if clean.chars().count() <= HOOK_ENV_MAX_CHARS {
+        return clean;
+    }
+    let mut cut: String = clean.chars().take(HOOK_ENV_MAX_CHARS).collect();
+    cut.push_str("…[truncated]");
+    cut
+}
+
+/// 훅 프로세스에 줄 환경 변수 — 컨텍스트 값은 이 길로만 전달된다.
+fn hook_env(event: &str, ctx: &Value) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("CONNECT_HOOK_EVENT".to_string(), hook_env_value(event)),
+        ("CONNECT_HOOK_CONTEXT".to_string(), hook_env_value(&ctx.to_string())),
+    ];
     if let Some(obj) = ctx.as_object() {
         for (k, v) in obj {
-            let token = format!("{{{{{k}}}}}");
             let val = match v.as_str() {
                 Some(s) => s.to_string(),
                 None => v.to_string(),
             };
-            out = out.replace(&token, &val);
+            env.push((hook_env_name(k), hook_env_value(&val)));
+        }
+    }
+    env
+}
+
+/// 명령의 `{{key}}`(컨텍스트에 있는 키만)를 환경 변수 참조로 바꾼다. 값은 넣지 않는다.
+fn render_command(command: &str, ctx: &Value) -> String {
+    let keys: Vec<String> = ctx
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    if cfg!(windows) {
+        render_powershell(command, &keys)
+    } else {
+        render_posix(command, &keys)
+    }
+}
+
+/// `chars[i..]` 가 컨텍스트 키의 `{{key}}` 이면 (키, 길이).
+fn placeholder_at<'k>(chars: &[char], i: usize, keys: &'k [String]) -> Option<(&'k str, usize)> {
+    if chars.get(i) != Some(&'{') || chars.get(i + 1) != Some(&'{') {
+        return None;
+    }
+    keys.iter().find_map(|k| {
+        let n = k.chars().count();
+        let inner_ok = chars.len() >= i + 2 + n + 2
+            && chars[i + 2..i + 2 + n].iter().copied().eq(k.chars())
+            && chars[i + 2 + n] == '}'
+            && chars[i + 3 + n] == '}';
+        inner_ok.then_some((k.as_str(), n + 4))
+    })
+}
+
+fn contains_placeholder(chars: &[char], keys: &[String]) -> bool {
+    (0..chars.len()).any(|i| placeholder_at(chars, i, keys).is_some())
+}
+
+fn ps_is_sq(c: char) -> bool {
+    matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+fn ps_is_dq(c: char) -> bool {
+    matches!(c, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}')
+}
+
+fn ps_env_ref(key: &str) -> String {
+    format!("${{env:{}}}", hook_env_name(key))
+}
+
+/// `#` 이 주석을 시작하는 위치인가 (토큰 앞).
+fn at_token_start(chars: &[char], i: usize) -> bool {
+    i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], ';' | '|' | '&' | '(' | ')' | '{' | '}')
+}
+
+#[derive(Clone, Copy)]
+enum PsCtx {
+    /// 명령/식 문맥. `sub` 면 큰따옴표 문자열 안의 `$( … )`.
+    Bare { sub: bool, parens: u32 },
+    Dq,
+    DqHere,
+}
+
+/// PowerShell 템플릿 렌더링.
+fn render_powershell(command: &str, keys: &[String]) -> String {
+    let c: Vec<char> = command.chars().collect();
+    let mut out = String::with_capacity(command.len() + 32);
+    let mut stack = vec![PsCtx::Bare { sub: false, parens: 0 }];
+    let mut i = 0;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while i < c.len() {
+        if let Some((key, len)) = placeholder_at(&c, i, keys) {
+            out.push_str(&ps_env_ref(key));
+            i += len;
+            continue;
+        }
+        let ch = c[i];
+        let next = c.get(i + 1).copied();
+        if line_comment {
+            line_comment = ch != '\n';
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if block_comment {
+            if ch == '#' && next == Some('>') {
+                block_comment = false;
+                out.push_str("#>");
+                i += 2;
+            } else {
+                out.push(ch);
+                i += 1;
+            }
+            continue;
+        }
+        let top = *stack.last().unwrap_or(&PsCtx::Bare { sub: false, parens: 0 });
+        match top {
+            PsCtx::Bare { sub, parens } => {
+                if ch == '`' {
+                    out.push(ch);
+                    if let Some(n) = next {
+                        out.push(n);
+                    }
+                    i += 2;
+                } else if ch == '@' && next.map(ps_is_sq).unwrap_or(false) {
+                    i = ps_sq_here_string(&c, i, keys, &mut out);
+                } else if ch == '@' && next.map(ps_is_dq).unwrap_or(false) {
+                    stack.push(PsCtx::DqHere);
+                    out.push(ch);
+                    out.push(next.unwrap_or('"'));
+                    i += 2;
+                } else if ps_is_sq(ch) {
+                    i = ps_sq_string(&c, i, keys, &mut out);
+                } else if ps_is_dq(ch) {
+                    stack.push(PsCtx::Dq);
+                    out.push(ch);
+                    i += 1;
+                } else if ch == '<' && next == Some('#') {
+                    block_comment = true;
+                    out.push_str("<#");
+                    i += 2;
+                } else if ch == '#' && at_token_start(&c, i) {
+                    line_comment = true;
+                    out.push(ch);
+                    i += 1;
+                } else {
+                    if sub {
+                        if ch == '(' {
+                            stack.pop();
+                            stack.push(PsCtx::Bare { sub, parens: parens + 1 });
+                        } else if ch == ')' {
+                            stack.pop();
+                            if parens > 1 {
+                                stack.push(PsCtx::Bare { sub, parens: parens - 1 });
+                            }
+                        }
+                    }
+                    out.push(ch);
+                    i += 1;
+                }
+            }
+            PsCtx::Dq | PsCtx::DqHere => {
+                let here = matches!(top, PsCtx::DqHere);
+                if ch == '`' {
+                    out.push(ch);
+                    if let Some(n) = next {
+                        out.push(n);
+                    }
+                    i += 2;
+                } else if ch == '$' && next == Some('(') {
+                    stack.push(PsCtx::Bare { sub: true, parens: 1 });
+                    out.push_str("$(");
+                    i += 2;
+                } else if ch == '$' && next == Some('{') {
+                    // 중괄호 변수 이름 — `}` 까지 그대로.
+                    while i < c.len() {
+                        out.push(c[i]);
+                        i += 1;
+                        if c[i - 1] == '}' {
+                            break;
+                        }
+                    }
+                } else if !here && ps_is_dq(ch) {
+                    if next.map(ps_is_dq).unwrap_or(false) {
+                        out.push(ch);
+                        out.push(next.unwrap_or('"'));
+                        i += 2;
+                    } else {
+                        stack.pop();
+                        out.push(ch);
+                        i += 1;
+                    }
+                } else if here && ch == '\n' && c.get(i + 1).copied().map(ps_is_dq).unwrap_or(false) && c.get(i + 2) == Some(&'@') {
+                    stack.pop();
+                    out.push('\n');
+                    out.push(c[i + 1]);
+                    out.push('@');
+                    i += 3;
+                } else {
+                    out.push(ch);
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 큰따옴표 문자열 안에 넣을 템플릿 문자 하나.
+fn ps_push_dq_literal(out: &mut String, ch: char) {
+    if ch == '`' || ch == '$' || ps_is_dq(ch) {
+        out.push('`');
+    }
+    out.push(ch);
+}
+
+/// `c[start]` 의 작은따옴표 문자열을 처리하고 다음 위치를 돌려준다. 자리 표시자가 있으면
+/// 같은 뜻의 큰따옴표 문자열로 바꿔 쓴다.
+fn ps_sq_string(c: &[char], start: usize, keys: &[String], out: &mut String) -> usize {
+    let mut j = start + 1;
+    let mut closed = false;
+    while j < c.len() {
+        if ps_is_sq(c[j]) {
+            if c.get(j + 1).copied().map(ps_is_sq).unwrap_or(false) {
+                j += 2;
+                continue;
+            }
+            closed = true;
+            break;
+        }
+        j += 1;
+    }
+    let inner = &c[start + 1..j];
+    let end = if closed { j + 1 } else { j };
+    if !contains_placeholder(inner, keys) {
+        out.extend(&c[start..end]);
+        return end;
+    }
+    out.push('"');
+    let mut k = 0;
+    while k < inner.len() {
+        if let Some((key, len)) = placeholder_at(inner, k, keys) {
+            out.push_str(&ps_env_ref(key));
+            k += len;
+            continue;
+        }
+        let ch = inner[k];
+        if ps_is_sq(ch) && inner.get(k + 1).copied().map(ps_is_sq).unwrap_or(false) {
+            out.push(ch);
+            k += 2;
+            continue;
+        }
+        ps_push_dq_literal(out, ch);
+        k += 1;
+    }
+    if closed {
+        out.push('"');
+    }
+    end
+}
+
+/// `@'…'@` 작은따옴표 here-string — 자리 표시자가 있으면 `@"…"@` 로 바꿔 쓴다.
+fn ps_sq_here_string(c: &[char], start: usize, keys: &[String], out: &mut String) -> usize {
+    // 끝: 줄 처음의 `'@`.
+    let mut j = start + 2;
+    let mut end = c.len();
+    let mut body_end = c.len();
+    while j < c.len() {
+        if c[j] == '\n' && c.get(j + 1).copied().map(ps_is_sq).unwrap_or(false) && c.get(j + 2) == Some(&'@') {
+            body_end = j;
+            end = j + 3;
+            break;
+        }
+        j += 1;
+    }
+    let body = &c[start + 2..body_end];
+    if !contains_placeholder(body, keys) {
+        out.extend(&c[start..end]);
+        return end;
+    }
+    out.push_str("@\"");
+    let mut k = 0;
+    while k < body.len() {
+        if let Some((key, len)) = placeholder_at(body, k, keys) {
+            out.push_str(&ps_env_ref(key));
+            k += len;
+            continue;
+        }
+        ps_push_dq_literal(out, body[k]);
+        k += 1;
+    }
+    if end > body_end {
+        out.push_str("\n\"@");
+    }
+    end
+}
+
+#[derive(Clone, Copy)]
+enum ShCtx {
+    Bare { sub: bool, parens: u32 },
+    Dq,
+}
+
+/// POSIX sh 템플릿 렌더링.
+fn render_posix(command: &str, keys: &[String]) -> String {
+    let c: Vec<char> = command.chars().collect();
+    let mut out = String::with_capacity(command.len() + 32);
+    let mut stack = vec![ShCtx::Bare { sub: false, parens: 0 }];
+    let mut i = 0;
+    let mut line_comment = false;
+    while i < c.len() {
+        let top = *stack.last().unwrap_or(&ShCtx::Bare { sub: false, parens: 0 });
+        if let Some((key, len)) = placeholder_at(&c, i, keys) {
+            let name = hook_env_name(key);
+            match top {
+                ShCtx::Dq => out.push_str(&format!("${{{name}}}")),
+                ShCtx::Bare { .. } => out.push_str(&format!("\"${{{name}}}\"")),
+            }
+            i += len;
+            continue;
+        }
+        let ch = c[i];
+        let next = c.get(i + 1).copied();
+        if line_comment {
+            line_comment = ch != '\n';
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        match top {
+            ShCtx::Bare { sub, parens } => {
+                if ch == '\\' {
+                    out.push(ch);
+                    if let Some(n) = next {
+                        out.push(n);
+                    }
+                    i += 2;
+                } else if ch == '\'' {
+                    // 작은따옴표는 이스케이프가 없다 — 다음 `'` 까지.
+                    let mut j = i + 1;
+                    while j < c.len() && c[j] != '\'' {
+                        j += 1;
+                    }
+                    let inner = &c[i + 1..j.min(c.len())];
+                    out.push('\'');
+                    let mut k = 0;
+                    while k < inner.len() {
+                        if let Some((key, len)) = placeholder_at(inner, k, keys) {
+                            out.push_str(&format!("'\"${{{}}}\"'", hook_env_name(key)));
+                            k += len;
+                            continue;
+                        }
+                        out.push(inner[k]);
+                        k += 1;
+                    }
+                    if j < c.len() {
+                        out.push('\'');
+                        i = j + 1;
+                    } else {
+                        i = j;
+                    }
+                } else if ch == '"' {
+                    stack.push(ShCtx::Dq);
+                    out.push(ch);
+                    i += 1;
+                } else if ch == '#' && at_token_start(&c, i) {
+                    line_comment = true;
+                    out.push(ch);
+                    i += 1;
+                } else {
+                    if sub {
+                        if ch == '(' {
+                            stack.pop();
+                            stack.push(ShCtx::Bare { sub, parens: parens + 1 });
+                        } else if ch == ')' {
+                            stack.pop();
+                            if parens > 1 {
+                                stack.push(ShCtx::Bare { sub, parens: parens - 1 });
+                            }
+                        }
+                    }
+                    out.push(ch);
+                    i += 1;
+                }
+            }
+            ShCtx::Dq => {
+                if ch == '\\' {
+                    out.push(ch);
+                    if let Some(n) = next {
+                        out.push(n);
+                    }
+                    i += 2;
+                } else if ch == '$' && next == Some('(') {
+                    stack.push(ShCtx::Bare { sub: true, parens: 1 });
+                    out.push_str("$(");
+                    i += 2;
+                } else if ch == '"' {
+                    stack.pop();
+                    out.push(ch);
+                    i += 1;
+                } else {
+                    out.push(ch);
+                    i += 1;
+                }
+            }
         }
     }
     out
@@ -370,7 +812,17 @@ pub struct SecondBrainHooks;
 impl SecondBrainHooks {
     /// 쿼리에 관련된 Second Brain 노트를 찾아 컨텍스트로 변환.
     pub fn query_and_inject(workspace: &Path, query: &str) -> Option<Value> {
-        let vault = crate::brain::BrainVault::load(workspace);
+        Self::query_and_inject_with(workspace, query, None)
+    }
+
+    /// RD5-6: `secondBrain.path`(Markdown 볼트 위치)를 받는 형태 — `vault.json` 개념 노트와
+    /// 볼트의 `.md` 노트를 함께 찾는다.
+    pub fn query_and_inject_with(
+        workspace: &Path,
+        query: &str,
+        markdown_vault: Option<&str>,
+    ) -> Option<Value> {
+        let vault = crate::brain::BrainVault::load_with_markdown(workspace, markdown_vault);
         let notes = vault.query(query, 5);
         if notes.is_empty() {
             return None;
@@ -565,15 +1017,109 @@ mod tests {
     }
 
     #[test]
-    fn render_command_substitutes_ctx() {
-        let ctx = json!({ "prompt": "hello world" });
-        assert_eq!(render_command("echo {{prompt}}", &ctx), "echo hello world");
+    fn render_command_references_env_instead_of_values() {
+        // RC5-1: 값은 명령 문자열에 들어가지 않는다 — 환경 변수 참조만 들어간다.
+        let ctx = json!({ "prompt": "hello'; evil; '" });
+        let rendered = render_command("echo {{prompt}}", &ctx);
+        assert!(!rendered.contains("evil"), "{rendered}");
+        if cfg!(windows) {
+            assert_eq!(rendered, "echo ${env:CONNECT_HOOK_PROMPT}");
+        } else {
+            assert_eq!(rendered, "echo \"${CONNECT_HOOK_PROMPT}\"");
+        }
+        let env = hook_env(PRE_TOOL_USE, &ctx);
+        assert!(env.contains(&("CONNECT_HOOK_PROMPT".to_string(), "hello'; evil; '".to_string())));
+        assert!(env.iter().any(|(k, _)| k == "CONNECT_HOOK_CONTEXT"));
+        assert!(env.contains(&("CONNECT_HOOK_EVENT".to_string(), PRE_TOOL_USE.to_string())));
     }
 
     #[test]
     fn render_command_leaves_unknown_token() {
         let ctx = json!({});
         assert_eq!(render_command("echo {{nope}}", &ctx), "echo {{nope}}");
+    }
+
+    #[test]
+    fn powershell_render_rewrites_single_quoted_strings_and_keeps_contexts() {
+        let keys = vec!["tool".to_string(), "input".to_string()];
+        // 작은따옴표 → 같은 뜻의 큰따옴표 문자열. 템플릿 문자 `$` · `"` 는 이스케이프, `''` 는 `'`.
+        assert_eq!(
+            render_powershell("Add-Content -Path p.txt -Value 'pre {{tool}} it''s $x \"q\"'", &keys),
+            "Add-Content -Path p.txt -Value \"pre ${env:CONNECT_HOOK_TOOL} it's `$x `\"q`\"\""
+        );
+        // 자리 표시자 없는 작은따옴표 문자열은 그대로.
+        assert_eq!(render_powershell("echo 'a $b' {{tool}}", &keys), "echo 'a $b' ${env:CONNECT_HOOK_TOOL}");
+        // 큰따옴표 · 부분식 안.
+        assert_eq!(
+            render_powershell("echo \"t=$('{{tool}}')\"", &keys),
+            "echo \"t=$(\"${env:CONNECT_HOOK_TOOL}\")\""
+        );
+        // here-string.
+        assert_eq!(
+            render_powershell("@'\nv {{input}} $y\n'@ | Out-File o.txt", &keys),
+            "@\"\nv ${env:CONNECT_HOOK_INPUT} `$y\n\"@ | Out-File o.txt"
+        );
+    }
+
+    #[test]
+    fn posix_render_breaks_out_of_single_quotes_only_for_env_refs() {
+        let keys = vec!["input".to_string()];
+        assert_eq!(render_posix("echo 'pre {{input}} end'", &keys), "echo 'pre '\"${CONNECT_HOOK_INPUT}\"' end'");
+        assert_eq!(render_posix("echo \"v={{input}}\"", &keys), "echo \"v=${CONNECT_HOOK_INPUT}\"");
+        assert_eq!(render_posix("echo {{input}}", &keys), "echo \"${CONNECT_HOOK_INPUT}\"");
+    }
+
+    /// RC5-1 재현 그대로 — 모델이 정한 도구 입력이 훅 템플릿의 따옴표를 닫고 두 번째 명령을
+    /// 실행하던 결함. 같은 입력으로 실제 셸을 돌려 주입 파일이 생기지 않고, 정상 값은 그대로
+    /// 전달되는지 본다.
+    #[test]
+    fn rc5_1_model_input_cannot_inject_commands_into_hook_templates() {
+        let dir = std::env::temp_dir().join(format!("connect-hook-inject-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (template, payload, bare_template) = if cfg!(windows) {
+            (
+                "Add-Content -Path pre.txt -Value 'pre {{tool}} {{input}}'",
+                "x'; Set-Content -Path INJECTED_BY_MODEL.txt -Value pwned; '",
+                "Add-Content -Path bare.txt -Value {{input}}",
+            )
+        } else {
+            (
+                "printf '%s\\n' 'pre {{tool}} {{input}}' >> pre.txt",
+                "x'; touch INJECTED_BY_MODEL.txt; '",
+                "printf '%s\\n' {{input}} >> bare.txt",
+            )
+        };
+        let hook = HookDef { event: PRE_TOOL_USE.into(), command: template.into(), matcher: "write_file".into(), ..Default::default() };
+        let ctx = json!({ "tool": "write_file", "input": { "path": "c.txt", "content": payload } });
+        let (result, _) = HookExecutor::run_one(&hook, &ctx, &dir, None, None);
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(!dir.join("INJECTED_BY_MODEL.txt").exists(), "model input escaped the hook template: {result}");
+        // PowerShell 머리말은 UTF-8 BOM 을 쓴다.
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.join(name)).unwrap().trim_start_matches('\u{feff}').trim_end().to_string()
+        };
+        let written = read("pre.txt");
+        let expected_input = ctx["input"].to_string();
+        assert_eq!(written, format!("pre write_file {expected_input}"), "the value must arrive verbatim");
+
+        // 따옴표 없는 자리 표시자에 명령 구분자를 넣어도 한 개의 값일 뿐이다.
+        let bare = HookDef { event: USER_PROMPT_SUBMIT.into(), command: bare_template.into(), ..Default::default() };
+        let evil = if cfg!(windows) { "a; Set-Content -Path INJECTED_2.txt -Value x" } else { "a; touch INJECTED_2.txt" };
+        let (result, _) = HookExecutor::run_one(&bare, &json!({ "input": evil }), &dir, None, None);
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(!dir.join("INJECTED_2.txt").exists());
+        assert_eq!(read("bare.txt"), evil);
+
+        // 평범한 값은 예전처럼 그대로 들어간다.
+        let plain = HookDef {
+            event: USER_PROMPT_SUBMIT.into(),
+            command: if cfg!(windows) { "Add-Content -Path plain.txt -Value \"p={{prompt}}\"".into() } else { "printf '%s\\n' \"p={{prompt}}\" >> plain.txt".into() },
+            ..Default::default()
+        };
+        let (result, _) = HookExecutor::run_one(&plain, &json!({ "prompt": "hello world" }), &dir, None, None);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(read("plain.txt"), "p=hello world");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

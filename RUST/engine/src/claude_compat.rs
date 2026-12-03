@@ -1382,6 +1382,26 @@ pub fn set_plugin_enabled(cwd: &Path, target: &str, enabled: bool) -> Result<Val
         return Err("plugin name is required".to_string());
     }
     let mut reg = load_registry(cwd);
+    // RC5-12(실행 QA 5차): 없는 플러그인을 켜도 "Enabled …" 라고 답했다(등록 파일은 그대로).
+    // 등록 항목 · 꺼 둔 목록 · 발견된 애드온(작업 폴더 · 사용자 홈) 어디에도 없으면 실패로 알린다 —
+    // `/plugin uninstall` 과 같은 규칙.
+    if enabled {
+        let lower = target.to_lowercase();
+        let known = reg.entries.iter().any(|e| e.id.eq_ignore_ascii_case(target))
+            || reg.disabled_plugins.iter().any(|d| d.eq_ignore_ascii_case(target))
+            || discover_all_claude_addons(cwd, None).iter().any(|rec| {
+                rec.id.to_lowercase() == lower
+                    || rec.name.to_lowercase() == lower
+                    || rec
+                        .marketplace
+                        .as_deref()
+                        .map(|m| format!("{}@{}", rec.name, m).to_lowercase() == lower)
+                        .unwrap_or(false)
+            });
+        if !known {
+            return Err(format!("No registered or installed plugin found matching '{target}'."));
+        }
+    }
     for entry in &mut reg.entries {
         if entry.id.eq_ignore_ascii_case(target) {
             entry.enabled = enabled;
@@ -2380,6 +2400,22 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    /// RC5-12(실행 QA 5차): 없는 플러그인을 켜면 실패이고 등록 파일은 바뀌지 않는다.
+    #[test]
+    fn rc5_12_enabling_an_unknown_plugin_fails_without_touching_the_registry() {
+        let ws = std::env::temp_dir().join(format!("connect-plugin-ghost-{}", uuid::Uuid::new_v4().simple()));
+        let home = ws.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let r = slash_addons_with_home(&ws, "enable ghost-plugin-rc5-12", Some(&home));
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["message"].as_str().unwrap_or("").contains("ghost-plugin-rc5-12"), "{r}");
+        assert!(!ws.join(".connect-code").join("claude-addons.json").exists(), "a failed enable must not write the registry");
+        // 꺼 둔 플러그인은 다시 켤 수 있다.
+        assert_eq!(slash_addons_with_home(&ws, "disable ghost-plugin-rc5-12", Some(&home))["ok"], true);
+        assert_eq!(slash_addons_with_home(&ws, "enable ghost-plugin-rc5-12", Some(&home))["ok"], true);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

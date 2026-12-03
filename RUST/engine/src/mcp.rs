@@ -353,12 +353,45 @@ impl InstallationReport {
 
 // ---------------------------------------------------------------- stdio
 
+type PendingMap = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, McpError>>>>>;
+
+/// 실행 중인 서버 프로세스 하나 — 죽으면 통째로 바꾼다 (RC5-16).
+struct StdioProcess {
+    child: Child,
+    stdin: Box<dyn Write + Send>,
+    shutdown_tx: mpsc::Sender<()>,
+    /// 이 프로세스에 보낸 요청 — 프로세스마다 따로 둔다. 늦게 끝난 이전 프로세스의 읽기 스레드가
+    /// 새 프로세스의 대기 요청을 xited 로 깨우지 않게.
+    pending: PendingMap,
+    /// 읽기 스레드가 stdout 끝(EOF)을 보았다 — 자식이 아직 정리 중이어도 이미 쓸 수 없다.
+    eof: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// 다시 띄울 때 쓰는 실행 정보.
+struct StdioLaunch {
+    command: String,
+    args: Vec<String>,
+    cwd: std::path::PathBuf,
+    env: Vec<(String, String)>,
+}
+
+/// 재시작 후 핸드셰이크에 쓰는 요청 id — 클라이언트 id(1 부터)와 겹치지 않는 범위.
+static RESPAWN_HANDSHAKE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+
 /// stdio 전송 — 자식 프로세스의 stdin/stdout 으로 JSON Lines.
+///
+/// RC5-16(실행 QA 5차): 서버 프로세스가 세션 중간에 끝나면, 예전엔 끝난 프로세스의 stdin 에 계속
+/// 써서 이후 모든 호출이 "파이프가 닫히는 중입니다 (os error 232)" 같은 날 OS 오류로 실패했다.
+/// 원본 `McpStdioTransport` 는 `exit` 에서 프로세스를 비워 **다음 요청이 새로 띄우게** 한다(M-08).
+/// 같은 규칙: 다음 요청에서 같은 명령으로 다시 띄우고, 처음 받았던 `initialize` 핸드셰이크를
+/// 다시 보낸 뒤 요청을 보낸다. 다시 띄우지 못하면 분명한 문구로 실패한다.
 pub struct McpStdioTransport {
-    child: Mutex<Option<Child>>,
-    stdin: Mutex<Box<dyn Write + Send>>,
-    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, McpError>>>>>,
-    shutdown_tx: Mutex<Option<mpsc::Sender<()>>>,
+    process: Mutex<Option<StdioProcess>>,
+    launch: StdioLaunch,
+    /// 처음 받은 `initialize` 요청 — 재시작한 서버에 같은 핸드셰이크를 보낸다.
+    init_request: Mutex<Option<Value>>,
+    /// `shutdown()` 뒤에는 다시 띄우지 않는다.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl McpStdioTransport {
@@ -369,6 +402,24 @@ impl McpStdioTransport {
         cwd: &Path,
         env: &[(String, String)],
     ) -> Result<Self, McpError> {
+        let launch = StdioLaunch {
+            command: command.to_string(),
+            args: args.to_vec(),
+            cwd: cwd.to_path_buf(),
+            env: env.to_vec(),
+        };
+        let process = Self::launch(&launch)?;
+        Ok(McpStdioTransport {
+            process: Mutex::new(Some(process)),
+            launch,
+            init_request: Mutex::new(None),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn launch(launch: &StdioLaunch) -> Result<StdioProcess, McpError> {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (command, args, cwd, env) = (&launch.command, &launch.args, &launch.cwd, &launch.env);
         let mut cmd = Command::new(command);
         for a in args {
             cmd.arg(a);
@@ -398,10 +449,10 @@ impl McpStdioTransport {
             .take()
             .ok_or_else(|| McpError::Transport("no stdout".into()))?;
 
-        let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, McpError>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
         let p2 = Arc::clone(&pending);
+        let eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let eof2 = Arc::clone(&eof);
         std::thread::spawn(move || {
             // E-2(QA 3차 2026-12-03): 예전 `BufReader::lines()` 는 UTF-8 이 아닌 줄(예: CP949 로그)
             // 하나에서 `Err` 를 내고 루프를 끝냈다 — 서버는 살아 있어 "ready" 로 보이는데 이후 모든
@@ -430,67 +481,133 @@ impl McpStdioTransport {
             // 비우지 않았다 — 그 순간 블로킹 중이던 `send()`의 `rx.recv_timeout`은 서버가
             // 다시는 응답하지 않을 것을 모른 채 타임아웃 끝까지 무언 대기했다. 즉시
             // `Err`로 깨운다(`abort()`와 같은 방식).
+            eof2.store(true, std::sync::atomic::Ordering::SeqCst);
             let orphaned: Vec<_> = p2.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
             for (_, tx) in orphaned {
                 let _ = tx.send(Err(McpError::Transport("mcp server process exited".into())));
             }
         });
 
-        Ok(McpStdioTransport {
-            child: Mutex::new(Some(child)),
-            stdin: Mutex::new(Box::new(stdin)),
-            pending,
-            shutdown_tx: Mutex::new(Some(shutdown_tx)),
-        })
+        Ok(StdioProcess { child, stdin: Box::new(stdin), shutdown_tx, pending, eof })
+    }
+
+    fn process_alive(process: &mut StdioProcess) -> bool {
+        !process.eof.load(std::sync::atomic::Ordering::SeqCst) && matches!(process.child.try_wait(), Ok(None))
+    }
+
+    /// 프로세스가 끝났으면 다시 띄우고 핸드셰이크를 다시 보낸다 (RC5-16).
+    fn ensure_running(&self, timeout: Duration) -> Result<(), McpError> {
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(McpError::Transport("mcp server was shut down".into()));
+        }
+        {
+            let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_mut().is_some_and(Self::process_alive) {
+                return Ok(());
+            }
+            if let Some(mut dead) = guard.take() {
+                let _ = dead.shutdown_tx.send(());
+                // stdout 을 닫고도 아직 살아 있는(정리 중인) 프로세스는 끝낸다.
+                if matches!(dead.child.try_wait(), Ok(None)) {
+                    crate::tools::kill_process_tree(dead.child.id());
+                    let _ = dead.child.kill();
+                }
+                let _ = dead.child.wait();
+            }
+            let fresh = Self::launch(&self.launch).map_err(|e| {
+                McpError::Transport(format!("mcp server process exited and could not be restarted: {}", e.msg()))
+            })?;
+            *guard = Some(fresh);
+        }
+        let init = self.init_request.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(mut init) = init {
+            init["id"] = json!(RESPAWN_HANDSHAKE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            self.request(&init, timeout).map_err(|e| {
+                McpError::Transport(format!("mcp server process exited; restarting it failed: {}", e.msg()))
+            })?;
+            self.write_line(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
+        }
+        Ok(())
     }
 
     fn write_line(&self, msg: &Value) -> Result<(), McpError> {
-        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(process) = guard.as_mut() else {
+            return Err(McpError::Transport("mcp server process exited".into()));
+        };
         let line = msg.to_string();
-        stdin
+        let written = process
+            .stdin
             .write_all(line.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush())
-            .map_err(|e| McpError::Transport(e.to_string()))
+            .and_then(|_| process.stdin.write_all(b"\n"))
+            .and_then(|_| process.stdin.flush());
+        match written {
+            Ok(()) => Ok(()),
+            // 쓰는 사이에 끝났으면 날 OS 오류(파이프 닫힘 등) 대신 같은 분명한 문구로.
+            Err(e)
+                if !Self::process_alive(process)
+                    || e.kind() == std::io::ErrorKind::BrokenPipe
+                    // Windows: ERROR_BROKEN_PIPE(109) · ERROR_NO_DATA(232, "파이프가 닫히는 중입니다").
+                    || matches!(e.raw_os_error(), Some(109) | Some(232)) =>
+            {
+                Err(McpError::Transport("mcp server process exited".into()))
+            }
+            Err(e) => Err(McpError::Transport(e.to_string())),
+        }
+    }
+
+    /// id 있는 요청 하나 — 응답을 기다린다.
+    fn request(&self, msg: &Value, timeout: Duration) -> Result<Value, McpError> {
+        let id = msg["id"].as_u64().unwrap_or(0);
+        let pending = match self.process.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(process) => Arc::clone(&process.pending),
+            None => return Err(McpError::Transport("mcp server process exited".into())),
+        };
+        let (tx, rx) = mpsc::channel();
+        pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        if let Err(e) = self.write_line(msg) {
+            pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            return Err(e);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(_) => {
+                pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                Err(McpError::Timeout)
+            }
+        }
     }
 }
 
 impl Transport for McpStdioTransport {
     fn send(&self, msg: &Value, timeout: Duration) -> Result<Value, McpError> {
+        if msg["method"].as_str() == Some("initialize") {
+            *self.init_request.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+        }
+        self.ensure_running(timeout)?;
         // 알림(응답 없음) — id 없이.
         if msg.get("id").is_none() {
             return self.write_line(msg).map(|_| json!(null));
         }
-        let id = msg["id"].as_u64().unwrap_or(0);
-        let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-        self.write_line(msg)?;
-        match rx.recv_timeout(timeout) {
-            Ok(res) => res,
-            Err(_) => {
-                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                Err(McpError::Timeout)
-            }
-        }
+        self.request(msg, timeout)
     }
 
     fn shutdown(&self) {
-        if let Some(tx) = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = tx.send(());
-        }
-        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(mut process) = self.process.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = process.shutdown_tx.send(());
             // `npx` 처럼 자식을 더 띄우는 실행기는 트리째 끝낸다.
-            if matches!(child.try_wait(), Ok(None)) {
-                crate::tools::kill_process_tree(child.id());
+            if matches!(process.child.try_wait(), Ok(None)) {
+                crate::tools::kill_process_tree(process.child.id());
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = process.child.kill();
+            let _ = process.child.wait();
         }
     }
 
     fn alive(&self) -> bool {
-        match self.child.lock() {
-            Ok(mut guard) => guard.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None))),
+        match self.process.lock() {
+            Ok(mut guard) => guard.as_mut().is_some_and(Self::process_alive),
             Err(_) => false,
         }
     }
@@ -500,7 +617,16 @@ impl Transport for McpStdioTransport {
     /// 서버가 나중에 진짜로 응답해도(이미 id 가 사라졌으니) `write_line`의 쓰기 스레드만 조용히
     /// 버린다 — 연결은 안 끊는다.
     fn abort(&self) {
-        let pending: Vec<_> = self.pending.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+        let Some(map) = self
+            .process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| Arc::clone(&p.pending))
+        else {
+            return;
+        };
+        let pending: Vec<_> = map.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
         for (_, tx) in pending {
             let _ = tx.send(Err(McpError::Aborted));
         }
@@ -1830,6 +1956,68 @@ while ($null -ne ($line = $reader.ReadLine())) {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), ids.len(), "every id must be unique: {ids:?}");
+        client.shutdown();
+    }
+
+    /// RC5-16(실행 QA 5차): 세션 중간에 끝난 stdio 서버는 다음 호출에서 다시 띄워지고(원본 M-08),
+    /// 핸드셰이크를 다시 받는다. 다시 띄우지 못하면 날 OS 오류(os error 232) 대신 분명한 문구로 실패한다.
+    #[test]
+    fn rc5_16_dead_stdio_server_is_restarted_on_the_next_call() {
+        let cwd = std::env::temp_dir();
+        let script = r#"
+$stdin = [System.Console]::OpenStandardInput()
+$stdout = [System.Console]::OpenStandardOutput()
+$reader = New-Object System.IO.StreamReader($stdin, [System.Text.Encoding]::UTF8)
+$inited = $false
+while ($null -ne ($line = $reader.ReadLine())) {
+  if ([string]::IsNullOrEmpty($line)) { continue }
+  try { $req = $line | ConvertFrom-Json } catch { continue }
+  if ($null -eq $req.id) { continue }
+  $id = $req.id
+  $result = $null
+  switch ($req.method) {
+    'initialize' { $inited = $true; $result = @{ protocolVersion = '2025-03-26'; capabilities = @{}; serverInfo = @{ name = 'mortal'; version = '1' } } }
+    'tools/call' {
+      if ($req.params.name -eq 'die') { exit 3 }
+      if (-not $inited) { $result = @{ isError = $true; content = @(@{ type = 'text'; text = 'not initialized' }) } }
+      else { $result = @{ content = @(@{ type = 'text'; text = "pid:" + $PID }) } }
+    }
+    default { $result = @{} }
+  }
+  $out = @{ jsonrpc = '2.0'; id = $id; result = $result } | ConvertTo-Json -Compress -Depth 8
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($out + "`n")
+  $stdout.Write($bytes, 0, $bytes.Length)
+  $stdout.Flush()
+}
+"#;
+        let script_path = std::env::temp_dir().join(format!("connect-mcp-mortal-{}.ps1", uuid::Uuid::new_v4()));
+        std::fs::write(&script_path, script).unwrap();
+        let args = vec![
+            "-NoProfile".into(), "-ExecutionPolicy".into(), "Bypass".into(),
+            "-File".into(), script_path.to_string_lossy().into_owned(),
+        ];
+        let transport = McpStdioTransport::spawn("powershell", &args, &cwd, &[]).unwrap();
+        let client = McpClient::new(Box::new(transport), Duration::from_secs(20));
+        client.initialize().unwrap();
+        let first = client.call_tool("echo", &json!({})).unwrap();
+        let first_pid = first["content"][0]["text"].as_str().unwrap().to_string();
+        // 서버가 이 호출 도중 끝난다 — 이 호출은 "exited" 로 실패한다.
+        let died = client.call_tool("die", &json!({})).unwrap_err();
+        assert!(died.msg().contains("exited"), "{}", died.msg());
+        // 다음 호출 — 다시 띄우고 핸드셰이크를 다시 보낸 뒤 성공한다(초기화 없으면 서버가 거절한다).
+        let again = client.call_tool("echo", &json!({})).expect("the server must be restarted on the next call");
+        let again_pid = again["content"][0]["text"].as_str().unwrap().to_string();
+        assert_ne!(first_pid, again_pid, "a new server process must answer");
+        assert!(client.call_tool("echo", &json!({})).is_ok());
+
+        // 다시 띄울 수 없으면(스크립트가 사라짐) 분명한 문구 — 날 OS 파이프 오류가 아니다.
+        let _ = client.call_tool("die", &json!({}));
+        std::fs::remove_file(&script_path).unwrap();
+        for _ in 0..2 {
+            let err = client.call_tool("echo", &json!({})).unwrap_err().msg();
+            assert!(err.contains("mcp server process exited"), "{err}");
+            assert!(!err.contains("os error"), "{err}");
+        }
         client.shutdown();
     }
 

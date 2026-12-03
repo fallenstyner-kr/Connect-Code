@@ -1078,6 +1078,43 @@ fn extractive_summary(messages: &[Value]) -> String {
     extractive_summary_capped(messages, 20_000)
 }
 
+/// RC5-2(실행 QA 5차): 원 요청 원문 블록의 표식. 첫 압축이 원 요청 앞부분(최소 800자)을 이 블록에
+/// 그대로 넣고, 이후 압축은 블록을 **다시 요약하지 않고 그대로 옮긴다**. 예전엔 요약 메시지 자체가
+/// `ANCHOR_PREFIX` 로 시작해 다음 압축에서 "합성 메시지"(40자)로 분류됐고, 압축이 거듭되면 원 요청이
+/// 사라진 채 "Original request" 머리말만 남았다.
+const ORIGINAL_REQUEST_OPEN: &str = "<original-request>\n";
+const ORIGINAL_REQUEST_CLOSE: &str = "\n</original-request>\n";
+
+/// 이전 압축 요약(앵커)이 지니고 온 원 요청 원문.
+fn carried_original_request(messages: &[Value]) -> Option<String> {
+    messages
+        .iter()
+        .filter(|m| m["role"].as_str() == Some("user"))
+        .find_map(|m| {
+            let c = m["content"].as_str()?;
+            if !c.trim_start().starts_with(crate::p9_runtime::ANCHOR_PREFIX) {
+                return None;
+            }
+            let start = c.find(ORIGINAL_REQUEST_OPEN)? + ORIGINAL_REQUEST_OPEN.len();
+            let end = start + c[start..].find(ORIGINAL_REQUEST_CLOSE)?;
+            Some(c[start..end].to_string())
+        })
+}
+
+/// 앵커 메시지에서 원 요청 블록을 뺀 나머지 — 블록은 따로 옮기므로 비례 추출에서 다시 자르지 않는다.
+fn without_original_block(text: &str) -> std::borrow::Cow<'_, str> {
+    let Some(start) = text.find(ORIGINAL_REQUEST_OPEN) else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    match text[start..].find(ORIGINAL_REQUEST_CLOSE) {
+        Some(rel) => {
+            let end = start + rel + ORIGINAL_REQUEST_CLOSE.len();
+            std::borrow::Cow::Owned(format!("{}{}", &text[..start], &text[end..]))
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
 fn extractive_summary_capped(messages: &[Value], summary_max_tokens: u64) -> String {
     let total_chars: usize = messages
         .iter()
@@ -1091,12 +1128,17 @@ fn extractive_summary_capped(messages: &[Value], summary_max_tokens: u64) -> Str
         m["role"].as_str() == Some("user")
             && !is_synthetic_user_prefix(m["content"].as_str().unwrap_or(""))
     });
+    // 원 요청: 이전 압축이 옮겨 온 원문이 있으면 그대로, 없으면(첫 압축) 첫 실제 user 메시지.
+    let mut original_request = carried_original_request(messages);
+    let original_idx = if original_request.is_none() { first_real_user_idx } else { None };
     let max_chars = (summary_max_tokens.clamp(500, 100_000) as usize).saturating_mul(4);
     let budget = ((total_chars as f64 * 0.14) as usize).max(400).min(max_chars);
     let mut out = String::new();
     for (idx, m) in messages.iter().enumerate() {
         let role = m["role"].as_str().unwrap_or("?");
-        let text = m["content"].as_str().unwrap_or("");
+        let raw = m["content"].as_str().unwrap_or("");
+        let text_owned = if role == "user" { without_original_block(raw) } else { std::borrow::Cow::Borrowed(raw) };
+        let text: &str = &text_owned;
         let msg_chars = text.chars().count();
         if msg_chars == 0 {
             continue;
@@ -1116,11 +1158,21 @@ fn extractive_summary_capped(messages: &[Value], summary_max_tokens: u64) -> Str
         // 메시지 길이 비율대로 요약 예산을 배분하되, 최초/후속 사용자 지시는 우선 보존한다.
         let share = prop_share.max(min_share).min(msg_chars);
         let head: String = text.chars().take(share).collect();
+        if Some(idx) == original_idx {
+            // 원 요청은 아래 원문 블록에 한 번만 싣는다(중복으로 예산을 쓰지 않는다).
+            original_request = Some(head);
+            out.push_str("user: (original request — preserved verbatim above)\n");
+            continue;
+        }
         out.push_str(&format!("{role}: {head}\n"));
     }
+    let original_block = original_request
+        .map(|o| format!("{ORIGINAL_REQUEST_OPEN}{o}{ORIGINAL_REQUEST_CLOSE}"))
+        .unwrap_or_default();
     format!(
-        "{}이전 대화 {}건 압축 — 각 메시지의 비례 요약 추출(원본 {}B의 ~14%).\n{}",
+        "{}{}이전 대화 {}건 압축 — 각 메시지의 비례 요약 추출(원본 {}B의 ~14%).\n{}",
         crate::p9_runtime::ANCHOR_PREFIX,
+        original_block,
         messages.len(),
         total_bytes,
         out
@@ -1162,6 +1214,40 @@ impl ContextCompactor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// RC5-2(실행 QA 5차): 압축을 여러 번 거듭해도 원 요청 원문(최소 800자)이 글자 그대로 남는다.
+    #[test]
+    fn rc5_2_original_request_survives_repeated_compaction_verbatim() {
+        let marker = "ORIGINAL-REQUEST-MARKER-7f3a";
+        let original = format!("{marker} please refactor the parser. {}", "detail ".repeat(200));
+        let preserved: String = original.chars().take(800).collect();
+        let filler = |tag: usize| {
+            vec![
+                json!({ "role": "assistant", "content": format!("working on step {tag} {}", "z".repeat(6000)) }),
+                json!({ "role": "user", "content": format!("follow-up {tag}") }),
+                json!({ "role": "assistant", "content": format!("answer {tag} {}", "y".repeat(6000)) }),
+            ]
+        };
+        let mut history = vec![json!({ "role": "system", "content": "sys" }), json!({ "role": "user", "content": original.clone() })];
+        history.extend(filler(0));
+        for round in 1..=4 {
+            let body = history[1..].to_vec();
+            let (dropped, kept) = body.split_at(body.len() - 1);
+            let summary = extractive_summary_capped(dropped, 20_000);
+            assert!(summary.starts_with(crate::p9_runtime::ANCHOR_PREFIX));
+            assert!(
+                summary.contains(&preserved),
+                "round {round}: the original request must stay verbatim, got: {}",
+                summary.chars().take(300).collect::<String>()
+            );
+            history = assemble_compacted_history(&history[..1], kept, &summary);
+            history.extend(filler(round));
+        }
+        // 앵커는 원문을 한 번만 싣는다(라운드마다 겹겹이 감싸지 않는다).
+        let anchor = history[1]["content"].as_str().unwrap_or("");
+        assert_eq!(anchor.matches(marker).count(), 1, "{}", anchor.chars().take(400).collect::<String>());
+        assert_eq!(carried_original_request(&history).as_deref(), Some(preserved.as_str()));
+    }
 
     fn big_history(turns: usize) -> Vec<Value> {
         let mut v = vec![json!({ "role": "user", "content": "시작 요청" })];

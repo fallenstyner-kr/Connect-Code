@@ -598,8 +598,30 @@ fn spec_to_definition(spec: &ToolSpec) -> Value {
                 }),
             );
         }
+        // RC5-14(실행 QA 5차): 슬라이드 필드를 밝힌다 — 예전엔 속성 없는 객체라 모델이 `body` 같은
+        // 필드를 알 길이 없었고, 지원하지 않는 필드는 말없이 버려졌다 (`office::PPT_SLIDE_FIELDS`).
         "ppt_create" => {
-            props.insert("slides".into(), json!({ "type": "array", "items": { "type": "object" } }));
+            props.insert(
+                "slides".into(),
+                json!({
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string", "description": "Slide title." },
+                            "bullets": { "type": "array", "items": { "type": "string" }, "description": "One line per bullet." },
+                            "body": { "type": "string", "description": "Body text; each line becomes a paragraph." },
+                            "table": {
+                                "type": "object",
+                                "properties": {
+                                    "headers": { "type": "array", "items": { "type": "string" } },
+                                    "rows": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } }
+                                }
+                            }
+                        }
+                    }
+                }),
+            );
         }
         "docx_create" => {
             props.insert("paragraphs".into(), json!({ "type": "array", "items": { "type": "string" } }));
@@ -2257,9 +2279,18 @@ pub fn execute(
             } else {
                 crate::p13_merge::TreeStatus { modified_files: vec![] }
             };
-            let r = crate::p13_merge::apply_agent_merge_in(Some(cwd), &tree, &branches, &ids, all);
+            let mut r = crate::p13_merge::apply_agent_merge_in(Some(cwd), &tree, &branches, &ids, all);
             let ok = r["ok"].as_bool().unwrap_or(false);
-            let message = if ok {
+            // RC5-4(실행 QA 5차): 원본 규칙대로 비-git 은 병합하지 않고 skipped(ok) 지만, 아무것도 적용되지
+            // 않았다는 사실을 성공 문구 뒤에 숨기지 않는다 — 경고를 싣고 그 문구를 메시지로 쓴다.
+            let skipped_non_git = r["skipped"].as_str() == Some("workspace is not a git repo");
+            if skipped_non_git {
+                let dir = cwd.join(".connect-code").join("worktrees");
+                r["warning"] = json!(non_git_delegate_warning(&dir.to_string_lossy()));
+            }
+            let message = if skipped_non_git {
+                format!("apply_agent_merge: nothing merged — {}", r["warning"].as_str().unwrap_or(""))
+            } else if ok {
                 format!(
                     "apply_agent_merge: merged {} / failed {}",
                     r["merged"].as_array().map(|a| a.len()).unwrap_or(0),
@@ -3109,15 +3140,41 @@ pub fn dispatch_delegate_task(
         &depends_on,
         cancel_rx,
     ) {
-        Some(r) => ToolOutcome::ok(
-            format!("delegated to {agent}"),
-            serde_json::to_value(&r).unwrap_or(json!({})),
-        ),
+        Some(r) => {
+            let mut value = serde_json::to_value(&r).unwrap_or(json!({}));
+            // RC5-4(실행 QA 5차): git 저장소가 아닌 작업 폴더에서는 위임 결과가 작업 폴더로 옮겨지지
+            // 않는다(원본도 non-git 은 디렉터리 폴백뿐이고 되옮기는 단계가 없다). 그 사실을 숨기지 않는다.
+            let wt = Path::new(&r.worktree_path);
+            if !crate::p13_merge::is_git_repo_in(cwd) && wt.is_dir() && non_git_worktree_has_files(wt) {
+                value["warning"] = json!(non_git_delegate_warning(&r.worktree_path));
+            }
+            if r.status == "completed" {
+                ToolOutcome::ok(format!("delegated to {agent}"), value)
+            } else {
+                // RC5-3: 실패한 위임(커밋 실패 포함)을 성공으로 돌려주지 않는다.
+                let why = r.error.clone().unwrap_or_else(|| r.message.clone());
+                ToolOutcome::err(&format!("delegate_task to {agent} failed: {why}"), value)
+            }
+        }
         None => ToolOutcome::err(
             "delegate_task requires engine settings (provider) to run a sub-agent",
             json!({}),
         ),
     }
+}
+
+/// 비-git 폴백 워크트리에 파일이 남았는가 (`.connect-code` 같은 상태 폴더만 있으면 아니다).
+fn non_git_worktree_has_files(wt: &Path) -> bool {
+    std::fs::read_dir(wt)
+        .map(|it| it.flatten().any(|e| e.file_name() != ".connect-code"))
+        .unwrap_or(false)
+}
+
+/// RC5-4: 비-git 작업 폴더에서 위임 결과가 적용되지 않았다는 경고.
+fn non_git_delegate_warning(worktree: &str) -> String {
+    format!(
+        "This workspace is not a git repository, so the delegated changes were NOT applied to the workspace. They remain in {worktree} — copy them over manually, or initialize git (`git init` + an initial commit) so delegated work can be merged."
+    )
 }
 
 /// `delegate_task` 실행 — 격리 git 워크트리를 먼저 만들고 그 안에서 sub-agent 루프를 돌린 뒤
@@ -3185,22 +3242,36 @@ fn delegate_run_with_meta(
         }
     });
 
+    let (mut ok, mut out) = (ok, out);
     let changed_paths = if branch_opt.is_some() {
-        let paths = crate::multiedit::WorktreeManager::commit_worktree(
+        match crate::multiedit::WorktreeManager::commit_worktree(
             &wt_dir,
             &format!("connect-medit: {agent} ({task_id})"),
-        );
-        // QA14-10: git 워크트리는 커밋이 끝나면 브랜치 ref(`connect-medit/<task_id>`)만 있으면 병합할 수
-        // 있으므로 작업 디렉터리를 정리해 디스크 누수를 막고, 변경이 없으면 빈 브랜치도 삭제한다.
-        wm.remove(task_id);
-        if paths.is_empty() {
-            let branch = format!("connect-medit/{task_id}");
-            let _ = crate::safe_git::SafeGit::new(cwd)
-                .command()
-                .args(["branch", "-D", branch.as_str()])
-                .output();
+        ) {
+            Ok(paths) => {
+                // QA14-10: git 워크트리는 커밋이 끝나면 브랜치 ref(`connect-medit/<task_id>`)만 있으면 병합할 수
+                // 있으므로 작업 디렉터리를 정리해 디스크 누수를 막고, 변경이 없으면 빈 브랜치도 삭제한다.
+                wm.remove(task_id);
+                if paths.is_empty() {
+                    let branch = format!("connect-medit/{task_id}");
+                    let _ = crate::safe_git::SafeGit::new(cwd)
+                        .command()
+                        .args(["branch", "-D", branch.as_str()])
+                        .output();
+                }
+                paths
+            }
+            Err(why) => {
+                // RC5-3(실행 QA 5차): 기록하지 못한 변경은 워크트리에만 있다 — 지우지 않고 남겨 두며,
+                // 결과도 실패로 알린다(병합할 브랜치가 없으므로 `changed_paths` 는 비운다).
+                ok = false;
+                out = format!(
+                    "{out}\n\n[delegate] The sub-agent's changes could not be committed ({why}). They were NOT merged and are kept uncommitted in {} — nothing was deleted.",
+                    wt_dir.display()
+                );
+                Vec::new()
+            }
         }
-        paths
     } else {
         // 비-git 폴백 디렉터리는 아무 파일도 남기지 않았을 때만 정리한다.
         let is_empty_dir = std::fs::read_dir(&wt_dir)
@@ -3208,6 +3279,9 @@ fn delegate_run_with_meta(
             .unwrap_or(false);
         if is_empty_dir {
             let _ = std::fs::remove_dir_all(&wt_dir);
+        } else if non_git_worktree_has_files(&wt_dir) {
+            // RC5-4: 백그라운드(worker_task) 기록에도 남도록 결과 문구에 싣는다.
+            out = format!("{out}\n\n[delegate] {}", non_git_delegate_warning(&wt_dir.to_string_lossy()));
         }
         Vec::new()
     };
@@ -3757,6 +3831,20 @@ pub fn run_bash_streamed_cancellable(
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
     on_line: &mut dyn FnMut(&str, &str),
 ) -> BashStream {
+    run_bash_streamed_cancellable_env(command, cwd, timeout, control_file, cancel, &[], on_line)
+}
+
+/// `run_bash_streamed_cancellable` + 자식 프로세스에 줄 환경 변수 (`RC5-1`: 훅 컨텍스트 값은
+/// 명령 문자열이 아니라 환경 변수로만 전달한다).
+pub fn run_bash_streamed_cancellable_env(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    control_file: Option<&Path>,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    env: &[(String, String)],
+    on_line: &mut dyn FnMut(&str, &str),
+) -> BashStream {
     use std::sync::mpsc;
     let is_windows = cfg!(windows);
     let mut cmd = if is_windows {
@@ -3772,6 +3860,9 @@ pub fn run_bash_streamed_cancellable(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -3941,7 +4032,20 @@ pub fn run_bash_with_cancel(
     control_file: Option<&Path>,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> (ToolOutcome, bool) {
-    let stream = run_bash_streamed_cancellable(command, cwd, timeout, control_file, cancel, &mut |_, _| {});
+    run_bash_with_cancel_env(command, cwd, timeout, control_file, cancel, &[])
+}
+
+/// `run_bash_with_cancel` + 자식 프로세스 환경 변수 (`RC5-1`).
+pub fn run_bash_with_cancel_env(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    control_file: Option<&Path>,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    env: &[(String, String)],
+) -> (ToolOutcome, bool) {
+    let stream =
+        run_bash_streamed_cancellable_env(command, cwd, timeout, control_file, cancel, env, &mut |_, _| {});
     let stdout = stream.stdout.join("\n");
     let stderr = stream.stderr.join("\n");
     let code = stream.exit_code;
@@ -4666,6 +4770,9 @@ pub(crate) mod tests {
             out.result
         );
         assert_eq!(out.result["skipped"], "workspace is not a git repo");
+        // RC5-4: 아무것도 병합하지 않았다는 경고가 실린다.
+        assert!(out.result["warning"].as_str().unwrap_or("").contains("NOT applied"), "{}", out.result);
+        assert!(out.message.contains("nothing merged"), "{}", out.message);
         // 의존 순서: t2 가 t1 앞에 있어야 한다.
         assert_eq!(out.result["plan"]["merge_order"], json!(["t2", "t1"]));
         // task_ids 없으면 거부.
@@ -5456,6 +5563,108 @@ pub(crate) mod tests {
         assert!(out2.ok);
         assert!(out2.result["message"].as_str().unwrap().contains("custom-agent"));
         set_delegate_runner(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC5-3(실행 QA 5차): 위임 작업의 커밋이 실패하면 "completed" 라고 하지 않고, 워크트리와 그 안의
+    /// 파일을 지우지 않는다. 사용자 이름 · 이메일이 없는 저장소에서도 커밋은 기록된다(원본처럼 인라인 identity).
+    #[test]
+    fn rc5_3_failed_worktree_commit_is_reported_and_keeps_the_work() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-rc5-3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git").args(args).current_dir(&dir).output().unwrap()
+        };
+        if !git(&["init", "-q"]).status.success() {
+            eprintln!("git not available — skipping");
+            return;
+        }
+        std::fs::write(dir.join("base.txt"), "base").unwrap();
+        git(&["add", "base.txt"]);
+        let init = git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
+        assert!(init.status.success());
+        // 이 저장소에만 이름 · 이메일을 비워 둔다(전역 설정은 건드리지 않는다).
+        git(&["config", "user.name", ""]);
+        git(&["config", "user.email", ""]);
+
+        // 1) 커밋 자체가 실패하는 경우 — 워크트리의 index 를 잠가 `git add` 가 실패하게 한다.
+        let ws = dir.clone();
+        set_delegate_runner(Some(Box::new(move |_agent, task_id, _objective| {
+            let wt = ws.join(".connect-code").join("worktrees").join(task_id);
+            std::fs::write(wt.join("w1.txt"), "work").unwrap();
+            let lock = ws.join(".git").join("worktrees").join(task_id).join("index.lock");
+            std::fs::write(lock, "").unwrap();
+            (true, "wrote w1.txt".into())
+        })));
+        let out = execute(
+            "delegate_task",
+            &json!({ "title": "T", "prompt": "write w1", "agent_id": "sisyphus" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        set_delegate_runner(None);
+        assert_ne!(out.result["status"], "completed", "a failed commit must not be reported as completed: {}", out.result);
+        let wt_path = out.result["worktreePath"]
+            .as_str()
+            .or_else(|| out.result["worktree_path"].as_str())
+            .map(std::path::PathBuf::from)
+            .expect("worktree path reported");
+        assert!(wt_path.join("w1.txt").is_file(), "the uncommitted work must be kept on disk");
+        let store = crate::p18_compact::ParallelAgentTaskStore::load(&dir);
+        let rec = store.list().last().expect("task recorded");
+        assert_eq!(rec.status, "failed");
+        assert!(rec.changed_paths.is_empty(), "nothing was captured on the branch");
+
+        // 2) 이름 · 이메일이 없는 저장소 — 인라인 identity 로 커밋이 기록된다.
+        let ws = dir.clone();
+        set_delegate_runner(Some(Box::new(move |_agent, task_id, _objective| {
+            let wt = ws.join(".connect-code").join("worktrees").join(task_id);
+            std::fs::write(wt.join("w2.txt"), "work").unwrap();
+            (true, "wrote w2.txt".into())
+        })));
+        let out = execute(
+            "delegate_task",
+            &json!({ "title": "T2", "prompt": "write w2", "agent_id": "sisyphus" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        set_delegate_runner(None);
+        assert_eq!(out.result["status"], "completed", "{}", out.result);
+        let log = git(&["log", "--all", "--name-only", "--format=%s"]);
+        assert!(String::from_utf8_lossy(&log.stdout).contains("w2.txt"), "the delegate's commit must exist");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC5-4(실행 QA 5차): 비-git 작업 폴더의 위임 결과는 작업 폴더에 적용되지 않는다 — 그 사실을
+    /// 경고로 싣는다(파일은 워크트리 폴더에 남는다).
+    #[test]
+    fn rc5_4_non_git_delegate_result_carries_a_not_applied_warning() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-rc5-4-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.clone();
+        set_delegate_runner(Some(Box::new(move |_agent, task_id, _objective| {
+            let wt = ws.join(".connect-code").join("worktrees").join(task_id);
+            let _ = std::fs::create_dir_all(&wt);
+            std::fs::write(wt.join("w1.txt"), "work").unwrap();
+            (true, "wrote w1.txt".into())
+        })));
+        let out = execute(
+            "delegate_task",
+            &json!({ "title": "T", "prompt": "write w1", "agent_id": "sisyphus" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        set_delegate_runner(None);
+        assert!(out.ok, "{}", out.message);
+        let warning = out.result["warning"].as_str().unwrap_or("");
+        assert!(warning.contains("NOT applied"), "{}", out.result);
+        assert!(out.result["message"].as_str().unwrap_or("").contains("NOT applied"));
+        assert!(!dir.join("w1.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

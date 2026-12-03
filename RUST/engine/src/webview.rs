@@ -38,7 +38,7 @@ pub struct WebviewRenderer {
     /// 웹뷰 출력 전용(빈 배열도 싣는다: 화면이 "id 를 아는 엔진" 임을 구분하는 표지).
     turn_prompt_ids: Option<Vec<String>>,
     #[cfg(test)]
-    captured: Option<Vec<Value>>,
+    pub(crate) captured: Option<Vec<Value>>,
 }
 
 fn cleanup_before_forced_exit() {
@@ -178,6 +178,12 @@ impl WebviewRenderer {
             "usage" => {
                 let input = event["usage"]["inputTokens"].as_u64().unwrap_or(0);
                 let output = event["usage"]["outputTokens"].as_u64().unwrap_or(0);
+                // RC5-13(실행 QA 5차): 엔진이 이벤트에 실은 컨텍스트 창(`maxTokens`)을 기준으로 쓴다.
+                // 예전엔 턴 루프의 `set_window` 를 거치지 않는 슬래시 명령 경로(`/compact` 등)에서
+                // 출력 상한(`settings.max_tokens`)으로 나눠 게이지가 100% 를 넘었다.
+                if let Some(window) = event["usage"]["maxTokens"].as_u64().filter(|w| *w > 0) {
+                    self.set_window(window.min(u32::MAX as u64) as u32);
+                }
                 let mut msg = crate::webview_protocol::make_usage(input, output, self.max_tokens as u64);
                 if let Some(val) = msg.as_object_mut() {
                     for k in ["ttftMs", "elapsedMs", "tokensPerSec", "model"] {
@@ -1038,6 +1044,26 @@ mod tests {
     fn describe_stop_aborted() {
         let d = describe_run_stop("aborted", None, Language::Ko).unwrap();
         assert!(d.contains("중지"));
+    }
+
+    /// RC5-13(실행 QA 5차): 슬래시 명령 뒤의 usage 이벤트는 출력 상한(8192)이 아니라 이벤트가
+    /// 실은 컨텍스트 창을 분모로 쓴다.
+    #[test]
+    fn rc5_13_usage_denominator_is_the_context_window_not_the_output_cap() {
+        let mut settings = Settings::default();
+        settings.max_tokens = 8192;
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        renderer.event(&json!({
+            "type": "usage",
+            "usage": { "inputTokens": 9247, "outputTokens": 0, "totalTokens": 9247, "maxTokens": 128000 },
+        }));
+        // 창을 싣지 않은 이벤트도 앞서 알게 된 창을 유지한다.
+        renderer.event(&json!({ "type": "usage", "usage": { "inputTokens": 10, "outputTokens": 1 } }));
+        let out = renderer.captured.expect("capture enabled");
+        let usage: Vec<&Value> = out.iter().filter(|m| m["type"] == "usage").collect();
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage[0]["maxTokens"], 128000, "{:?}", usage[0]);
+        assert_eq!(usage[1]["maxTokens"], 128000, "{:?}", usage[1]);
     }
 
     #[test]

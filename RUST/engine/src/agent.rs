@@ -36,6 +36,20 @@ pub static RUN_MODEL_MISMATCH: std::sync::atomic::AtomicBool = std::sync::atomic
 const POLL_MS: u64 = 250;
 /// 모델 없이 끝난 슬래시 명령의 실패.
 const COMMAND_FAILED: &str = "command-failed";
+/// RC5-6: `/plan-execute` · `/autopilot` 이 도구를 하나도 실행하지 않고 끝났다.
+const PLAN_NOT_EXECUTED: &str = "plan-not-executed";
+
+/// RC5-7: `/plan-execute` · `/autopilot` 단계당 턴 상한 — `--phase-max-iterations` →
+/// `CONNECT_CODE_PLAN_PHASE_MAX_ITERATIONS` → 설정 `plan.phaseMaxIterations` → 40 (1..=999, 원본 `buildCliSettings`).
+fn phase_max_iterations(args: &crate::args::CliArgs, settings: &Settings) -> u32 {
+    args.phase_max_iterations
+        .clone()
+        .or_else(|| std::env::var("CONNECT_CODE_PLAN_PHASE_MAX_ITERATIONS").ok())
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|v| v as u64)
+        .unwrap_or_else(|| settings.raw_u64("plan.phaseMaxIterations", 40))
+        .clamp(1, 999) as u32
+}
 
 /// "이어서 실행" 을 권할 수 있는 중단인가 — 사용자가 멈췄거나 명령 자체가 거절된 것은
 /// 이어 갈 대화가 없다 (BUG-610).
@@ -173,7 +187,11 @@ fn build_system_prompt(
     if settings.raw_bool("secondBrain.enabled", false)
         && settings.raw_bool("secondBrain.contextInjectEnabled", false)
     {
-        if let Some(brain_msg) = crate::hooks::SecondBrainHooks::query_and_inject(cwd, prompt_for_brain) {
+        if let Some(brain_msg) = crate::hooks::SecondBrainHooks::query_and_inject_with(
+            cwd,
+            prompt_for_brain,
+            settings.raw_str("secondBrain.path"),
+        ) {
             if let Some(btxt) = brain_msg["content"].as_str() {
                 system_prompt.push_str("\n\n");
                 system_prompt.push_str(btxt);
@@ -490,6 +508,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut goal_prev_text = String::new();
     let mut next_is_goal_continuation = false;
     let mut active_plan_id: Option<(String, Vec<String>)> = None;
+    // RC5-6(실행 QA 5차): `/plan-execute` · `/autopilot` 실행 중 실제로 실행된 도구 호출 수 — 0 이면
+    // 단계를 "done" 으로 일괄 표시하지 않는다.
+    let mut plan_tool_calls: u32 = 0;
+    // RC5-7: `--phase-max-iterations` — (계획 시작 시 iterations, 계획 전체 턴 상한 = 단계당 상한 × 단계 수).
+    let mut plan_iteration_cap: Option<(u32, u32)> = None;
     let mut warned_large_undo: std::collections::HashSet<String> = std::collections::HashSet::new();
     // 툴 루프 가드 — 원본 `ConversationRuntime` 의 동일 fingerprint 반복 감지.
     // 같은 도구 호출 세트가 연속 3회면 무한 루프로 보고 중단.
@@ -502,6 +525,25 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // (사용자 지시, 2026-12-03: 창이 작아 도구를 줄였다는 안내를 매번 띄우는 대신,
     // 모델이 필요할 때 `tool_search` 로 찾아 쓰게 한다).
     let mut unlocked_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // RC5-10(실행 QA 5차): `SessionStart` 훅 — 예전엔 등록·승인만 되고 어디서도 실행되지 않았다.
+    // 실행(세션) 시작에 한 번 돈다. 승인 · 읽기 전용 규칙은 다른 훅과 같다(`exec_gate::run_hooks`).
+    {
+        let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
+        let _ = crate::exec_gate::run_hooks(
+            &mut exec_gate,
+            &mut renderer,
+            &gate_ctx,
+            &hooks,
+            crate::hooks::SESSION_START,
+            None,
+            &json!({ "cwd": cwd.to_string_lossy(), "sessionFile": session_file.to_string_lossy(), "runId": run_id }),
+            &cancel_rx,
+            &mut queue,
+            &cancel_tx,
+        )
+        .await;
+    }
 
     'daemon_session: loop {
     'outer: while let Some((prompt, prompt_ids)) = next_prompt(&mut queue) {
@@ -531,6 +573,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             goal_consecutive_failures = 0;
             goal_prev_text.clear();
             active_plan_id = None;
+            plan_tool_calls = 0;
+            plan_iteration_cap = None;
         }
 
         if let Some(msg) = corrupt_session_notice.take() {
@@ -578,6 +622,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     .raw_u64("contextWindow.maxTokens", crate::compact::DEFAULT_WINDOW_TOKENS as u64)
                     .clamp(2_048, 2_000_000) as u32;
                 last_window = server_window.map(|s| configured_window.min(s)).unwrap_or(configured_window);
+                renderer.set_window(last_window);
                 renderer.event(&json!({
                     "type": "contextWindow",
                     "maxTokens": last_window,
@@ -739,6 +784,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     if !phases.is_empty() {
                         plan_store.set_phase(&plan_id, "p1", "running", "executing");
                     }
+                    plan_tool_calls = 0;
+                    // RC5-7: 단계들은 한 번의 프롬프트로 이어서 실행되므로, 단계당 상한을 단계 수만큼 곱한
+                    // 값을 이 계획 전체의 턴 상한으로 쓴다(전역 `--max-iterations` 도 그대로 적용된다).
+                    let per_phase = phase_max_iterations(args, &settings);
+                    plan_iteration_cap = Some((iterations, per_phase.saturating_mul(phases.len().max(1) as u32)));
                     active_plan_id = Some((plan_id, phases.clone()));
                     renderer.event(&json!({
                         "type": "progress",
@@ -1288,6 +1338,22 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if iterations > settings.max_iterations {
                 stop_reason = "max-iterations".to_string();
                 break 'outer;
+            }
+            if let Some((start, cap)) = plan_iteration_cap {
+                if iterations.saturating_sub(start) > cap {
+                    stop_reason = "max-iterations".to_string();
+                    renderer.event(&json!({
+                        "type": "userMessage",
+                        "event": {
+                            "message": crate::i18n::tr(
+                                &format!("계획 실행이 턴 상한({cap}회 = 단계당 상한 × 단계 수)에 도달해 멈췄습니다."),
+                                &format!("The plan stopped at its turn cap ({cap} = per-phase cap × phases)."),
+                            ),
+                            "level": "warning",
+                        },
+                    }));
+                    break 'outer;
+                }
             }
             if iterations > 1 && iteration_delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(iteration_delay_ms)).await;
@@ -2195,7 +2261,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     args.output_format == "json",
                     // 원본 규약 (`ToolExecutor.ts:604`) — 권한 분류는 **실행기가 소유한
                     // 레지스트리 조회 결과**에서 온다 (플러그인·MCP 도구는 거기에만 등록된다).
-                    &executor.registry().get(&tc.name).map(|s| s.permission.clone()),
+                    // RC5-8(실행 QA 5차): `tool_search` 는 레지스트리 밖의 메타 도구라 분류가 없어
+                    // 기본값 "write" 로 읽혀 readOnly 에서 거절됐다. 다른 도구의 스키마를 보여 줄 뿐
+                    // 아무것도 실행하지 않으므로 `read_file` · `glob` 과 같은 "read" 로 분류한다.
+                    &executor
+                        .registry()
+                        .get(&tc.name)
+                        .map(|s| s.permission.clone())
+                        .or_else(|| (tc.name == "tool_search").then(|| "read".to_string())),
                     args.interactive_control
                         && matches!(args.output_format.as_str(), "json" | "webview"),
                     &mut queue,
@@ -2421,6 +2494,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     .max(1) as u32;
                 let cur_count = tool_call_counts.entry(tc.name.clone()).or_insert(0);
                 *cur_count += 1;
+                plan_tool_calls = plan_tool_calls.saturating_add(1);
                 // 실행 — 상한 초과 시 오류 반환, 아니면 MCP/executor 실행.
                 // RC-10(실행 QA 4차 2026-12-03): `bash` · `delegate_task` 는 `executor.execute` 를 거치지
                 // 않고 아래에서 따로 실행돼 그 안의 필수 파라미터 검사(`read_file {}` 이 받는 것)를
@@ -2720,6 +2794,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         renderer.event(&json!({
                             "type": "userMessage",
                             "event": { "message": message, "level": "warning" },
+                        }));
+                    }
+                }
+                // RC5-4(실행 QA 5차): 위임 · 병합 결과가 작업 폴더에 적용되지 않았으면(비-git) 사용자에게도
+                // 경고로 보인다 — 전체 요약이 "성공" 이어도 변경이 워크트리에 남았다는 것을 알 수 있게.
+                if matches!(tc.name.as_str(), "delegate_task" | "apply_agent_merge" | "worker_task") {
+                    if let Some(warning) = outcome.result["warning"].as_str() {
+                        renderer.event(&json!({
+                            "type": "userMessage",
+                            "event": { "message": warning, "level": "warning" },
                         }));
                     }
                 }
@@ -3129,6 +3213,22 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 );
             }
         }
+        // RC5-6(실행 QA 5차): 계획은 단계마다 따로 도는 루프가 아니라 한 프롬프트로 실행된다 — 예전엔 그
+        // 프롬프트가 "completed" 로 끝나면 도구를 한 번도 쓰지 않았어도 모든 단계를 done 으로 표시했다.
+        // 도구 실행이 하나도 없으면 계획이 수행된 증거가 없으므로 실패로 알린다.
+        if active_plan_id.is_some() && stop_reason == "completed" && plan_tool_calls == 0 {
+            stop_reason = PLAN_NOT_EXECUTED.to_string();
+            renderer.event(&json!({
+                "type": "userMessage",
+                "event": {
+                    "message": crate::i18n::tr(
+                        "계획의 어떤 단계도 도구를 실행하지 않았습니다 — 단계를 완료로 표시하지 않습니다.",
+                        "No tool was run for any phase of the plan — the phases are not marked done.",
+                    ),
+                    "level": "warning",
+                },
+            }));
+        }
         // R-15 · QA14-02: 워크플로 진행 상태가 `running` 에서 멈추지 않도록 완료/실패 종결 이벤트를 내보내되,
         // `/goal` 중간 반복 중에는 아직 실행 중이므로 `"completed"`를 방출하지 않는다.
         if let Some(ref wf) = active_workflow {
@@ -3290,6 +3390,50 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     }
 
     // 끝.
+    // RC5-10(실행 QA 5차): `Stop` 훅 — 완료 · 중지 · 오류 어느 쪽으로 끝나도 한 번 돈다. 이미 받은
+    // 중지 신호로 곧바로 죽지 않도록 이 훅 전용의 취소 채널을 쓴다(조종 파일의 새 중지는 여전히 지킨다).
+    {
+        let (stop_cancel_tx, stop_cancel_rx) = tokio::sync::watch::channel(false);
+        let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
+        let _ = crate::exec_gate::run_hooks(
+            &mut exec_gate,
+            &mut renderer,
+            &gate_ctx,
+            &hooks,
+            crate::hooks::STOP,
+            None,
+            &json!({ "stopReason": stop_reason, "text": final_text, "runId": run_id }),
+            &stop_cancel_rx,
+            &mut queue,
+            &stop_cancel_tx,
+        )
+        .await;
+        if !args.daemon {
+            let _ = crate::exec_gate::run_hooks(
+                &mut exec_gate,
+                &mut renderer,
+                &gate_ctx,
+                &hooks,
+                crate::hooks::SESSION_END,
+                None,
+                &json!({ "cwd": cwd.to_string_lossy(), "stopReason": stop_reason, "runId": run_id }),
+                &stop_cancel_rx,
+                &mut queue,
+                &stop_cancel_tx,
+            )
+            .await;
+        }
+    }
+    // RC5-7: 턴 상한 등으로 루프를 조기 탈출하면 위의 PlanStore 기록을 건너뛴다 — 단계가 "running" 에
+    // 고착되지 않게 여기서 실패로 닫는다.
+    if let Some((ref pid, ref phases)) = active_plan_id {
+        if stop_reason != "completed" {
+            let mut plan_store = crate::plan::PlanStore::load(&cwd);
+            for i in 0..phases.len() {
+                plan_store.set_phase(pid, &format!("p{}", i + 1), "failed", stop_reason.as_str());
+            }
+        }
+    }
     // QA14-02: 도구 한도(`--max-iterations`)나 프로바이더 오류 등으로 루프를 조기 탈출한 경우에도
     // `GoalStore` 가 `"running"` 으로 영구 고착되지 않게 최종 상태를 기록한다.
     finalize_running_goal_if_any(
@@ -3550,6 +3694,25 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         }
     }
     } // end 'daemon_session
+    // RC5-10: `SessionEnd` 훅 — 상주(데몬) 세션이 끝날 때 한 번. 한 번 실행하고 끝나는 실행은
+    // 위 `Stop` 바로 뒤(요약 전)에서 낸다.
+    if args.daemon {
+        let (end_cancel_tx, end_cancel_rx) = tokio::sync::watch::channel(false);
+        let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
+        let _ = crate::exec_gate::run_hooks(
+            &mut exec_gate,
+            &mut renderer,
+            &gate_ctx,
+            &hooks,
+            crate::hooks::SESSION_END,
+            None,
+            &json!({ "cwd": cwd.to_string_lossy(), "stopReason": stop_reason, "runId": run_id }),
+            &end_cancel_rx,
+            &mut queue,
+            &end_cancel_tx,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -5111,7 +5274,9 @@ async fn run_workflow_with_settings(
         "undo" => {
             let tokens: Vec<&str> = raw_args.split_whitespace().collect();
             let force = tokens.contains(&"--force");
-            let skip = tokens.contains(&"--skip");
+            // RC5-11(실행 QA 5차): 충돌이 없으면 `--skip` 은 건너뛸 것이 없다 — 일반 `/undo` 로 처리한다
+            // (예전엔 멀쩡한 체크포인트를 버리고 "건너뛰었습니다" 라고 답했다).
+            let skip = tokens.contains(&"--skip") && undo.target_is_blocked(None);
             let mut outcome = if force || skip {
                 match undo.rewind_with_override_detail(None, force, skip) {
                     Ok((restored, backup_dir)) => {
@@ -5230,18 +5395,12 @@ async fn run_workflow_with_settings(
         // G-07 (p8) — OMC 카탈로그 4종 배선: 원본 SlashCommandRegistry 의 슬래시 커맨드 4종.
         // permission/설정 게이트는 원본처럼 live 설정에서 읽는다.
         "omc-agents" => crate::omc::slash_omc_agents(raw_args),
-        "hooks" => {
-            let s = crate::config::Settings::load(&None).unwrap_or_default();
-            crate::omc::slash_hooks(cwd, s.permission_mode.as_str(), raw_args)
-        }
-        "ccg" => {
-            let s = crate::config::Settings::load(&None).unwrap_or_default();
-            crate::omc::slash_ccg(cwd, s.permission_mode.as_str(), &s.raw, raw_args)
-        }
-        "skill" => {
-            let s = crate::config::Settings::load(&None).unwrap_or_default();
-            crate::omc::slash_skill(cwd, s.permission_mode.as_str(), raw_args)
-        }
+        // RC5-5(실행 QA 5차 2026-12-03): 예전엔 여기서 `Settings::load(&None)` 으로 기본 설정 파일만
+        // 다시 읽어 `--permission-mode` · `--config` 재정의가 사라졌다(readOnly 인데 쓰기 허용).
+        // 이번 실행에 실제로 적용된 `settings` 를 그대로 쓴다.
+        "hooks" => crate::omc::slash_hooks(cwd, settings.permission_mode.as_str(), settings, raw_args),
+        "ccg" => crate::omc::slash_ccg(cwd, settings.permission_mode.as_str(), &settings.raw, raw_args),
+        "skill" => crate::omc::slash_skill(cwd, settings.permission_mode.as_str(), raw_args),
         // 원본 v1.8.2~v1.8.5 추가 슬래시 명령 3종 (/rename · /storage · /addons).
         "rename" => {
             if raw_args.is_empty() {
@@ -6868,5 +7027,193 @@ pub(crate) mod tests {
             assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst), "{label}: a stop is not a failure");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// RC5-5(실행 QA 5차): `/skill` · `/hooks` 는 이번 실행의 권한 모드(`--permission-mode` ·
+    /// `--config`)를 따른다 — 기본 설정 파일을 다시 읽어 readOnly 를 놓치지 않는다.
+    #[tokio::test]
+    async fn rc5_5_slash_commands_honor_the_effective_permission_mode() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-rc5-5-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![]).await;
+
+        let mut args = make_test_args(&dir, "/skill add viaflag does things", &base_url, json!({}));
+        args.permission_mode = Some("readOnly".into());
+        run_command(&args).await.unwrap();
+        let args = make_test_args(&dir, "/skill add viaconfig does things", &base_url, json!({ "permissionMode": "readOnly" }));
+        run_command(&args).await.unwrap();
+        assert!(
+            crate::p6_stores::GeneratedSkillStore::load(&dir).entries.is_empty(),
+            "readOnly (flag or --config) must refuse /skill add"
+        );
+        // 대조: 쓰기 모드면 기록된다.
+        let args = make_test_args(&dir, "/skill add allowed does things", &base_url, json!({}));
+        run_command(&args).await.unwrap();
+        assert_eq!(crate::p6_stores::GeneratedSkillStore::load(&dir).entries.len(), 1);
+        assert_eq!(reqs.lock().await.len(), 0);
+
+        let v = CompletionVerifier::new(vec![]);
+        let p = stub_provider();
+        let mut undo = crate::undo::UndoManager::new(&dir);
+        let mut ro = Settings::default();
+        ro.permission_mode = crate::config::PermissionMode::ReadOnly;
+        let r = run_workflow_with_settings("hooks", "fire SessionEnd", &dir, None, &v, &p, &mut undo, &ro).await;
+        assert_eq!(r["kind"], "error", "{r}");
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC5-8(실행 QA 5차): `tool_search` 는 다른 도구의 스키마를 보여 줄 뿐이라 readOnly 에서도 허용된다.
+    #[tokio::test]
+    async fn rc5_8_tool_search_is_allowed_in_read_only_mode() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-rc5-8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("s1", "tool_search", json!({ "query": "excel" })),
+            sse_text_turn("done", "stop"),
+        ])
+        .await;
+        let args = make_test_args(
+            &dir,
+            "hello",
+            &base_url,
+            json!({ "model": "mock-8k", "contextTokens": 8192, "permissionMode": "readOnly" }),
+        );
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 2);
+        let msgs = captured[1]["messages"].as_array().unwrap();
+        let tool_msg = msgs.iter().rev().find(|m| m["role"] == "tool").expect("tool result sent back");
+        let content = tool_msg["content"].as_str().unwrap_or("");
+        assert!(!content.contains("Permission denied"), "tool_search must not be refused in readOnly: {content}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC5-10(실행 QA 5차): Claude 호환 `SessionStart` · `Stop` 훅이 실제로 실행된다.
+    #[tokio::test]
+    async fn rc5_10_session_start_and_stop_hooks_actually_run() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let base = std::env::temp_dir().join(format!("connect-rc5-10-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        let plugin = base.join("plugin");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        let touch = |name: &str| {
+            if cfg!(windows) {
+                format!("Set-Content -Path {name}.txt -Value x")
+            } else {
+                format!("touch {name}.txt")
+            }
+        };
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            json!({ "hooks": {
+                "SessionStart": [{ "hooks": [{ "type": "command", "command": touch("session_started") }] }],
+                "Stop": [{ "hooks": [{ "type": "command", "command": touch("stopped") }] }],
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let (base_url, _reqs) = spawn_scripted_sse_server(vec![sse_text_turn("hi", "stop")]).await;
+        // 작업 폴더 밖의 플러그인(사용자 설정) — 승인 대상이 아니다.
+        let args = make_test_args(
+            &ws,
+            "hello",
+            &base_url,
+            json!({ "integrations": { "plugins": { "paths": [plugin.to_string_lossy()] } } }),
+        );
+        run_command(&args).await.unwrap();
+        assert!(ws.join("session_started.txt").exists(), "SessionStart hook must run at the start of a run");
+        assert!(ws.join("stopped.txt").exists(), "Stop hook must run at the end of a run");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// RC5-6(실행 QA 5차): 도구를 하나도 실행하지 않은 `/plan-execute` 는 단계를 done 으로 표시하지
+    /// 않고 실패로 끝난다. 도구를 실행했으면 예전처럼 done.
+    #[tokio::test]
+    async fn rc5_6_plan_execute_without_any_tool_call_is_not_marked_done() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-rc5-6-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, _reqs) = spawn_scripted_sse_server(vec![
+            sse_text_turn("1. create file\n2. verify file\n3. report", "stop"),
+            sse_text_turn("I created the file and verified it.", "stop"),
+        ])
+        .await;
+        let args = make_test_args(&dir, "/plan-execute make a file RC56MARK", &base_url, json!({}));
+        run_command(&args).await.unwrap();
+        let store = crate::plan::PlanStore::load(&dir);
+        let plan = store.last().expect("plan persisted");
+        assert!(!plan.phases.is_empty());
+        assert!(plan.phases.iter().all(|p| p.status != "done"), "{:?}", plan.phases);
+        assert!(RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst), "a plan with zero tool calls must not end as success");
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // 대조: 도구를 실제로 실행하면 done.
+        let (base_url, _reqs) = spawn_scripted_sse_server(vec![
+            sse_text_turn("1. look\n2. report", "stop"),
+            sse_tool_turn("l1", "list_dir", json!({ "path": "." })),
+            sse_text_turn("Listed and reported.", "stop"),
+        ])
+        .await;
+        let args = make_test_args(&dir, "/plan-execute look at the folder", &base_url, json!({}));
+        run_command(&args).await.unwrap();
+        let store = crate::plan::PlanStore::load(&dir);
+        let plan = store.last().expect("plan persisted");
+        assert!(plan.phases.iter().all(|p| p.status == "done"), "{:?}", plan.phases);
+        assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC5-7(실행 QA 5차): `--phase-max-iterations` 가 실제로 계획의 턴 수를 제한한다.
+    #[tokio::test]
+    async fn rc5_7_phase_max_iterations_caps_the_plan_turns() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-rc5-7-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_text_turn("1. only step", "stop"),
+            sse_tool_turn("l1", "list_dir", json!({ "path": "." })),
+            sse_tool_turn("l2", "glob", json!({ "pattern": "*" })),
+            sse_text_turn("done", "stop"),
+        ])
+        .await;
+        let mut args = make_test_args(&dir, "/plan-execute look around", &base_url, json!({}));
+        args.phase_max_iterations = Some("1".into());
+        run_command(&args).await.unwrap();
+        // 분해 1회 + 계획 턴 1회 — 두 번째 턴은 상한(1 × 1단계)으로 막힌다.
+        assert_eq!(reqs.lock().await.len(), 2);
+        let store = crate::plan::PlanStore::load(&dir);
+        let plan = store.last().expect("plan persisted");
+        assert!(plan.phases.iter().all(|p| p.status == "failed"), "{:?}", plan.phases);
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC5-11(실행 QA 5차): 충돌이 없는 `/undo --skip` 은 체크포인트를 버리지 않고 일반 Undo 처럼 되돌린다.
+    #[tokio::test]
+    async fn rc5_11_undo_skip_without_a_conflict_restores_instead_of_discarding() {
+        let dir = std::env::temp_dir().join(format!("connect-rc5-11-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut undo = crate::undo::UndoManager::new(&dir);
+        let id = undo.start_prompt();
+        undo.record_before("u.txt");
+        std::fs::write(dir.join("u.txt"), "made by the model").unwrap();
+        undo.record_after("u.txt");
+        undo.commit(&id);
+        let v = CompletionVerifier::new(vec![]);
+        let p = stub_provider();
+        let r = run_workflow_with_settings("undo", "--skip", &dir, None, &v, &p, &mut undo, &Settings::default()).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(!dir.join("u.txt").exists(), "the file written by the turn must be undone: {r}");
+        let m = r["message"].as_str().unwrap_or("");
+        assert!(!m.contains("건너뛰었습니다"), "nothing was skipped: {m}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

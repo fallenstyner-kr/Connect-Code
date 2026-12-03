@@ -348,6 +348,7 @@ pub async fn run_hooks(
                 },
             }));
         }
+        let hook_command = hook.command.clone();
         let (vars, workspace) = (vars.clone(), ctx.workspace.to_path_buf());
         let (control, cancel) = (ctx.control_file.to_path_buf(), cancel.clone());
         let outcome = tokio::task::spawn_blocking(move || {
@@ -365,6 +366,13 @@ pub async fn run_hooks(
                             "level": "warning",
                         },
                     }));
+                } else if !aborted && result["ok"] == false {
+                    // RC5-9(실행 QA 5차): 실패한 훅(0 이 아닌 종료 코드 · 구문 오류)이 성공과 구별되지
+                    // 않았다 — 시간 초과만 경고였다. 훅은 best-effort 라 실행은 계속하되 경고로 알린다.
+                    renderer.event(&json!({
+                        "type": "userMessage",
+                        "event": { "message": hook_failure_message(event, &hook_command, &result), "level": "warning" },
+                    }));
                 }
                 if aborted {
                     run.aborted = true;
@@ -375,6 +383,21 @@ pub async fn run_hooks(
         }
     }
     run
+}
+
+/// 실패한 훅의 경고 문구 — 종료 코드와 stderr 첫 줄(있으면).
+fn hook_failure_message(event: &str, command: &str, result: &Value) -> String {
+    let code = result["exitCode"].as_i64().unwrap_or(-1);
+    let stderr = result["stderr"]
+        .as_str()
+        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+        .map(|l| l.chars().take(300).collect::<String>())
+        .unwrap_or_default();
+    let detail = if stderr.is_empty() { String::new() } else { format!(" — {stderr}") };
+    tr(
+        &format!("훅 실패 ({event}, 종료 코드 {code}): {command}{detail}"),
+        &format!("Hook failed ({event}, exit code {code}): {command}{detail}"),
+    )
 }
 
 fn kind_name(kind: ExecKind) -> &'static str {
@@ -555,6 +578,58 @@ mod tests {
         let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
         crate::control::write_abort(&control).unwrap();
         assert_eq!(gate.approve(&mut renderer, &ctx(&dir, &control, true, None), &item, &mut queue, &cancel_tx).await, Approval::Aborted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RC5-9(실행 QA 5차): 0 이 아닌 코드로 끝난 훅은 정보가 아니라 경고로 알린다.
+    #[tokio::test]
+    async fn rc5_9_failing_hook_emits_a_warning_with_its_exit_code() {
+        let (dir, mut gate, _item) = setup("hookfail");
+        let control = dir.join("control.json");
+        let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let hooks = crate::hooks::HookExecutor::new(vec![
+            crate::hooks::HookDef {
+                event: crate::hooks::USER_PROMPT_SUBMIT.into(),
+                command: "exit 7".into(),
+                origin: crate::hooks::HookOrigin::User,
+                ..Default::default()
+            },
+            crate::hooks::HookDef {
+                event: crate::hooks::USER_PROMPT_SUBMIT.into(),
+                command: "exit 0".into(),
+                origin: crate::hooks::HookOrigin::User,
+                ..Default::default()
+            },
+        ]);
+        let run = run_hooks(
+            &mut gate,
+            &mut renderer,
+            &ctx(&dir, &control, false, None),
+            &hooks,
+            crate::hooks::USER_PROMPT_SUBMIT,
+            None,
+            &json!({ "prompt": "p" }),
+            &cancel_rx,
+            &mut queue,
+            &cancel_tx,
+        )
+        .await;
+        assert_eq!(run.ran, 2);
+        let events = renderer.captured.take().unwrap_or_default();
+        let warnings: Vec<String> = events
+            .iter()
+            .map(|e| e.to_string())
+            .filter(|s| s.contains("warning"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "exactly the failing hook warns: {events:?}");
+        assert!(
+            warnings[0].contains("exit code 7") || warnings[0].contains("종료 코드 7"),
+            "{}",
+            warnings[0]
+        );
+        assert!(warnings[0].contains("exit 7"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

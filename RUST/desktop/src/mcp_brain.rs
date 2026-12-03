@@ -387,6 +387,17 @@ pub fn mcp_test_server(config_file: &str, workspace: &str, name: &str) -> Value 
 }
 
 // ── C-3: Second Brain 노트 브라우저 ──────────────────────────────────────────
+//
+// RD5-6(실행 QA 5차 2026-12-03): "Second Brain" 이라는 같은 이름 아래 저장소가 **둘**이다.
+//   1. Markdown 볼트 — 이 화면이 만들고 읽는 `.md` 파일. 위치는 `resolve_vault_root`
+//      (`secondBrain.path`, 비었으면 `<작업폴더>/.connect-code/brain`).
+//   2. 개념 노트 저장소 — `<작업폴더>/.connect-code/brain/vault.json`
+//      (`connect_engine::brain::BrainVault`).
+// 예전에는 엔진의 `brain_query` · `brain_read` 와 `SecondBrainHooks::query_and_inject` 가 2 만
+// 읽어 이 화면에서 만든 `.md` 노트가 엔진 검색에 나오지 않았다. 이제 엔진이
+// `BrainVault::load_with_markdown` 으로 1 도 함께 훑는다(읽기 전용, 같은 볼트 위치 규칙).
+// 이 화면은 `BrainVault::load`(2 만)를 그대로 써서 두 갈래를 따로 보여 준다 — `.md` 노트가
+// 목록에 두 번 나오지 않는다.
 
 fn resolve_vault_root(config_file: &str, workspace: &str) -> PathBuf {
     let cfg = read_cfg(config_file);
@@ -419,71 +430,17 @@ pub fn brain_notes_view(config_file: &str, workspace: &str, query: &str) -> Valu
         .to_string();
     let root = resolve_vault_root(config_file, workspace);
     let q = query.trim().to_lowercase();
-    let mut notes = Vec::new();
 
     // 1) 볼트 디렉터리의 Markdown(.md) 노트 스캔
+    //
+    // RD5-5(실행 QA 5차 2026-12-03): 예전에는 깊이 4 · 200개에서 말없이 잘라 5단계 이상
+    // 폴더의 노트가 목록에도 검색에도 나오지 않았다(Obsidian 볼트는 흔히 더 깊다). 상한을
+    // 넉넉히 올리고, 그래도 상한에 걸리면 `truncated` 로 화면에 알린다.
+    let mut scan = MdScan::default();
     if root.is_dir() {
-        fn scan_md(root: &Path, dir: &Path, depth: usize, q: &str, out: &mut Vec<Value>) {
-            if depth > 4 || out.len() >= 200 {
-                return;
-            }
-            let Ok(rd) = std::fs::read_dir(dir) else { return };
-            let mut entries: Vec<_> = rd.flatten().collect();
-            entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
-            for entry in entries {
-                if out.len() >= 200 {
-                    break;
-                }
-                let p = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let Ok(ft) = entry.file_type() else { continue };
-                if ft.is_dir() {
-                    scan_md(root, &p, depth + 1, q, out);
-                } else if ft.is_file() && name.to_lowercase().ends_with(".md") {
-                    let content = std::fs::read_to_string(&p).unwrap_or_default();
-                    let rel = p
-                        .strip_prefix(root)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let title = content
-                        .lines()
-                        .find_map(|l| l.trim().strip_prefix("# ").map(str::trim))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| name.trim_end_matches(".md"))
-                        .to_string();
-                    if !q.is_empty()
-                        && !title.to_lowercase().contains(q)
-                        && !rel.to_lowercase().contains(q)
-                        && !content.to_lowercase().contains(q)
-                    {
-                        continue;
-                    }
-                    let excerpt: String = content
-                        .lines()
-                        .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
-                        .take(2)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(140)
-                        .collect();
-                    out.push(json!({
-                        "kind": "markdown",
-                        "id": rel,
-                        "relPath": rel,
-                        "title": title,
-                        "excerpt": excerpt,
-                        "size": content.len(),
-                    }));
-                }
-            }
-        }
-        scan_md(&root, &root, 0, &q, &mut notes);
+        scan_md(&root, &root, 0, &q, &mut scan);
     }
+    let mut notes = std::mem::take(&mut scan.notes);
 
     // 2) 작업공간 BrainVault(vault.json) 개념 노트도 함께 포함
     let vault = connect_engine::brain::BrainVault::load(Path::new(workspace));
@@ -519,7 +476,94 @@ pub fn brain_notes_view(config_file: &str, workspace: &str, query: &str) -> Valu
         "resolvedRoot": root.to_string_lossy(),
         "retrievalMode": retrieval_mode,
         "notes": notes,
+        // RD5-5: 상한에 걸려 빠진 노트가 있으면 화면이 "더 있다"고 알린다.
+        "truncated": scan.depth_limited || scan.count_limited,
+        "depthLimited": scan.depth_limited,
+        "countLimited": scan.count_limited,
+        "maxDepth": BRAIN_SCAN_MAX_DEPTH,
+        "maxNotes": BRAIN_SCAN_MAX_NOTES,
     })
+}
+
+/// RD5-5: Markdown 볼트 스캔 상한 — 폴더 깊이(볼트 루트 = 0)와 목록 노트 수.
+const BRAIN_SCAN_MAX_DEPTH: usize = 16;
+const BRAIN_SCAN_MAX_NOTES: usize = 500;
+
+#[derive(Default)]
+struct MdScan {
+    notes: Vec<Value>,
+    /// 깊이 상한 때문에 들어가지 않은 하위 폴더가 있다.
+    depth_limited: bool,
+    /// 노트 수 상한 때문에 더 담지 못한 일치 노트가 있다.
+    count_limited: bool,
+}
+
+fn scan_md(root: &Path, dir: &Path, depth: usize, q: &str, scan: &mut MdScan) {
+    if depth > BRAIN_SCAN_MAX_DEPTH {
+        scan.depth_limited = true;
+        return;
+    }
+    if scan.count_limited {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
+    for entry in entries {
+        if scan.count_limited {
+            return;
+        }
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            scan_md(root, &p, depth + 1, q, scan);
+        } else if ft.is_file() && name.to_lowercase().ends_with(".md") {
+            let content = std::fs::read_to_string(&p).unwrap_or_default();
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let title = content
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("# ").map(str::trim))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| name.trim_end_matches(".md"))
+                .to_string();
+            if !q.is_empty()
+                && !title.to_lowercase().contains(q)
+                && !rel.to_lowercase().contains(q)
+                && !content.to_lowercase().contains(q)
+            {
+                continue;
+            }
+            if scan.notes.len() >= BRAIN_SCAN_MAX_NOTES {
+                scan.count_limited = true;
+                return;
+            }
+            let excerpt: String = content
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(140)
+                .collect();
+            scan.notes.push(json!({
+                "kind": "markdown",
+                "id": rel,
+                "relPath": rel,
+                "title": title,
+                "excerpt": excerpt,
+                "size": content.len(),
+            }));
+        }
+    }
 }
 
 pub fn brain_read_note(config_file: &str, workspace: &str, rel_path: &str) -> Result<Value, String> {
@@ -569,7 +613,17 @@ pub fn brain_save_note(
     // vault 노트는 전혀 안 바뀐 채 남았다("저장했는데 안 바뀜").
     if let Some(vid) = rel_path.strip_prefix("vault:") {
         let mut vault = connect_engine::brain::BrainVault::load(Path::new(workspace));
-        let tags = vault.get(vid).map(|n| n.tags.clone()).unwrap_or_default();
+        let existing = vault.get(vid).map(|n| (n.tags.clone(), n.title.clone()));
+        let (tags, old_title) = existing.unwrap_or_default();
+        // RD5-2(실행 QA 5차 2026-12-03): 화면이 제목 칸에 실제 제목 대신 경로 표식
+        // (`vault:<id>`)을 넣어 보냈고, 그 값이 그대로 새 제목이 되어 원래 제목이 영구히
+        // 사라졌다. 화면도 고쳤지만, 비었거나 경로 표식 그대로인 제목은 받지 않는다.
+        let incoming = title.trim();
+        let title = if incoming.is_empty() || incoming == rel_path.trim() {
+            old_title.as_str()
+        } else {
+            incoming
+        };
         if !vault.update(vid, title, &tags, content) {
             return Err(tr!("노트를 찾을 수 없습니다: {vid}", "Note not found: {vid}"));
         }
@@ -643,7 +697,11 @@ pub fn brain_save_note(
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let body = if !title.trim().is_empty() && !content.trim_start().starts_with("# ") {
+    // RD5-1(실행 QA 5차 2026-12-03): 머리말(`---` YAML frontmatter)로 시작하는 노트 앞에
+    // `# 제목` 을 붙이면 `---` 가 첫 줄이 아니게 되어 Obsidian 등이 머리말로 읽지 않는다 —
+    // 저장할 때마다 태그·속성이 본문 글자로 바뀌었다. 머리말이 있으면 손대지 않는다.
+    let has_frontmatter = starts_with_frontmatter(content);
+    let body = if !has_frontmatter && !title.trim().is_empty() && !content.trim_start().starts_with("# ") {
         format!("# {}\n\n{}\n", title.trim(), content.trim_end())
     } else {
         content.to_string()
@@ -655,6 +713,12 @@ pub fn brain_save_note(
         "relPath": filename.replace('\\', "/"),
         "path": clean_target.to_string_lossy(),
     }))
+}
+
+/// 내용이 YAML 머리말(`---` 줄)로 시작하는가 — BOM · 앞 공백은 건너뛴다.
+fn starts_with_frontmatter(content: &str) -> bool {
+    let t = content.trim_start_matches('\u{feff}').trim_start();
+    t.starts_with("---\n") || t.starts_with("---\r\n")
 }
 
 // ── C-5: 실행 이력 대시보드 (`LOG/run-history.jsonl`) ─────────────────────────
@@ -949,6 +1013,83 @@ mod tests {
         }));
         assert!(ok_edit.is_ok(), "editing existing server with matching originalName must succeed");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn brain_tmp(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("connect-brain-{tag}-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        (dir, ws, cfg)
+    }
+
+    /// RD5-1 — 머리말이 있는 노트를 저장해도 `---` 가 파일의 첫 줄로 남아야 한다.
+    #[test]
+    fn rd5_1_saving_a_frontmatter_note_keeps_the_frontmatter_first() {
+        let (dir, ws, cfg) = brain_tmp("rd5-1");
+        let content = "---\ntags: [x]\n---\nObsidian note body\nadded line\n";
+        brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), "obs.md", "obs", content).unwrap();
+        let saved = std::fs::read_to_string(ws.join(".connect-code").join("brain").join("obs.md")).unwrap();
+        assert!(saved.starts_with("---\ntags: [x]\n---\n"), "frontmatter must stay the first lines: {saved:?}");
+        assert!(!saved.contains("# obs"), "no heading may be inserted: {saved:?}");
+        assert_eq!(saved, content);
+
+        // CRLF 머리말도 같다.
+        let crlf = "---\r\ntags: [y]\r\n---\r\nbody\r\n";
+        brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), "crlf.md", "crlf", crlf).unwrap();
+        let saved = std::fs::read_to_string(ws.join(".connect-code").join("brain").join("crlf.md")).unwrap();
+        assert_eq!(saved, crlf);
+
+        // 머리말 없는 노트는 예전처럼 제목 줄을 붙인다.
+        brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), "plain.md", "plain", "just body").unwrap();
+        let saved = std::fs::read_to_string(ws.join(".connect-code").join("brain").join("plain.md")).unwrap();
+        assert!(saved.starts_with("# plain\n\n"), "{saved:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RD5-2 — 경로 표식(`vault:<id>`)이나 빈 제목이 와도 vault 노트의 원래 제목은 남는다.
+    #[test]
+    fn rd5_2_saving_a_vault_note_keeps_its_real_title() {
+        let (dir, ws, cfg) = brain_tmp("rd5-2");
+        let mut vault = connect_engine::brain::BrainVault::new(&ws);
+        let id = vault.write("Alpha concept", &[], "old body");
+        let rel = format!("vault:{id}");
+        for sent_title in [rel.as_str(), "", "   "] {
+            brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), &rel, sent_title, "edited body").unwrap();
+            let note = connect_engine::brain::BrainVault::load(&ws).get(&id).cloned().unwrap();
+            assert_eq!(note.title, "Alpha concept", "title sent as {sent_title:?} must not replace the real title");
+            assert_eq!(note.body, "edited body");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RD5-5 — 깊은 폴더(7단계)의 노트도 목록 · 검색에 나오고, 상한에 걸리면 `truncated` 로 알린다.
+    #[test]
+    fn rd5_5_deeply_nested_notes_are_listed_and_limits_are_reported() {
+        let (dir, ws, cfg) = brain_tmp("rd5-5");
+        let root = ws.join(".connect-code").join("brain");
+        let deep = root.join("a/b/c/d/e/f/g");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("deep.md"), "zebramarker deep\n").unwrap();
+        std::fs::write(root.join("a/b/c/d/shallow.md"), "zebramarker shallow\n").unwrap();
+        let view = brain_notes_view(cfg.to_str().unwrap(), ws.to_str().unwrap(), "zebramarker");
+        let rels: Vec<&str> = view["notes"].as_array().unwrap().iter().filter_map(|n| n["relPath"].as_str()).collect();
+        assert!(rels.contains(&"a/b/c/d/e/f/g/deep.md"), "{rels:?}");
+        assert!(rels.contains(&"a/b/c/d/shallow.md"), "{rels:?}");
+        assert_eq!(view["truncated"], false);
+
+        // 깊이 상한을 넘는 폴더가 있으면 말없이 빼지 않고 알린다.
+        let mut too_deep = root.clone();
+        for i in 0..=BRAIN_SCAN_MAX_DEPTH {
+            too_deep = too_deep.join(format!("l{i}"));
+        }
+        std::fs::create_dir_all(&too_deep).unwrap();
+        std::fs::write(too_deep.join("hidden.md"), "zebramarker hidden\n").unwrap();
+        let view = brain_notes_view(cfg.to_str().unwrap(), ws.to_str().unwrap(), "zebramarker");
+        assert_eq!(view["truncated"], true, "{view}");
+        assert_eq!(view["depthLimited"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

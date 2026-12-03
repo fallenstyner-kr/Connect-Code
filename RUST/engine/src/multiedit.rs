@@ -56,14 +56,19 @@ impl WorktreeManager {
     }
 
     /// 워크트리 내부의 변경을 `git add -A` + `git commit` 으로 브랜치에 기록하고 변경 파일 목록을 반환한다.
-    pub fn commit_worktree(wt: &Path, message: &str) -> Vec<String> {
+    ///
+    /// RC5-3(실행 QA 5차): 예전엔 `git commit` 결과를 버려(`let _ =`), 커밋이 실패해도(예: git 사용자
+    /// 정보 없음) 변경 목록을 돌려줬고 호출자는 곧바로 워크트리를 강제 삭제했다 — 하위 에이전트의 작업이
+    /// 사라진 채 "completed" 로 보고됐다. 이제 기록하지 못하면 `Err`(사유)를 돌려준다.
+    pub fn commit_worktree(wt: &Path, message: &str) -> Result<Vec<String>, String> {
         let git = crate::safe_git::SafeGit::new(wt);
         let status = git.command().args(["status", "--porcelain"]).output();
-        let Ok(st) = status else {
-            return Vec::new();
-        };
+        let st = status.map_err(|e| format!("git status failed: {e}"))?;
         if !st.status.success() {
-            return Vec::new();
+            return Err(format!(
+                "git status failed: {}",
+                String::from_utf8_lossy(&st.stderr).trim()
+            ));
         }
         let raw = String::from_utf8_lossy(&st.stdout);
         let files: Vec<String> = raw
@@ -78,11 +83,46 @@ impl WorktreeManager {
             })
             .collect();
         if files.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let _ = git.command().args(["add", "-A"]).output();
-        let _ = git.command().args(["commit", "-m", message]).output();
-        files
+        // 원본 `commitWorktreeChanges` 는 인라인 identity · gpgsign 덮어쓰기로 커밋해 전역 git 설정에
+        // 기대지 않는다. 사용자의 이름 · 이메일이 설정돼 있으면 그대로 쓰고(작성자 보존), 없는 것만 채운다.
+        let configured = |key: &str| {
+            git.command()
+                .args(["config", "--get", key])
+                .output()
+                .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                .unwrap_or(false)
+        };
+        let mut commit_cfg: Vec<String> = vec!["-c".into(), "commit.gpgsign=false".into()];
+        if !configured("user.name") {
+            commit_cfg.extend(["-c".into(), "user.name=Connect Code".into()]);
+        }
+        if !configured("user.email") {
+            commit_cfg.extend(["-c".into(), "user.email=connect-code@localhost".into()]);
+        }
+        let run = |args: &[&str]| -> Result<(), String> {
+            let mut cmd = git.command();
+            if args[0] == "commit" {
+                cmd.args(&commit_cfg);
+            }
+            let out = cmd
+                .args(args)
+                .output()
+                .map_err(|e| format!("git {} failed: {e}", args[0]))?;
+            if out.status.success() {
+                return Ok(());
+            }
+            let detail = [out.stderr.as_slice(), out.stdout.as_slice()]
+                .iter()
+                .map(|b| String::from_utf8_lossy(b).trim().to_string())
+                .find(|s| !s.is_empty())
+                .unwrap_or_default();
+            Err(format!("git {} failed: {detail}", args[0]))
+        };
+        run(&["add", "-A"])?;
+        run(&["commit", "-m", message])?;
+        Ok(files)
     }
 
     /// git 격리 워크트리 생성 — 원본 `WorktreeManager` 의 git 격리.
