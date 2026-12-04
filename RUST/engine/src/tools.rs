@@ -2288,24 +2288,62 @@ pub fn execute(
                     json!({}),
                 );
             }
-            let store = crate::p18_compact::ParallelAgentTaskStore::load(cwd);
-            let branches: Vec<crate::p13_merge::BranchChanges> = store
-                .list()
-                .iter()
-                .filter(|t| t.status == "completed")
-                .filter(|t| all || ids.iter().any(|i| i == &t.id))
-                .map(|t| crate::p13_merge::BranchChanges {
-                    branch: format!("connect-medit/{}", t.id),
-                    task_id: t.id.clone(),
-                    files: t.effective_changed_paths().to_vec(),
-                    depends_on: t.depends_on.clone(),
-                })
-                .collect();
+            let load_branches = |ids: &[String]| -> Vec<crate::p13_merge::BranchChanges> {
+                crate::p18_compact::ParallelAgentTaskStore::load(cwd)
+                    .list()
+                    .iter()
+                    .filter(|t| t.status == "completed")
+                    .filter(|t| all || ids.iter().any(|i| i == &t.id))
+                    .map(|t| crate::p13_merge::BranchChanges {
+                        branch: format!("connect-medit/{}", t.id),
+                        task_id: t.id.clone(),
+                        files: t.effective_changed_paths().to_vec(),
+                        depends_on: t.depends_on.clone(),
+                    })
+                    .collect()
+            };
+            let mut branches = load_branches(&ids);
+            // 전체점검 QA item8: delegate_task(background:true) 는 실제 완료 시점에만
+            // ParallelAgentTaskStore 에 기록된다 — apply_agent_merge(task_ids=[...]) 가 아직
+            // 돌고 있는 그 id를 그 순간에 지정하면 "없음"으로 보여, 나중에 완료돼도 자동으로
+            // 다시 병합되지 않는 경쟁이 생겼다. 지정한 task_ids 중 아직 안 보이는 게 있고 백그라운드
+            // 위임이 실제로 돌고 있으면, 짧게(최대 10초, 300ms 간격) 다시 읽어 그 사이 끝나면 같은
+            // 호출에서 병합한다 — 그래도 안 끝나면 "No matching" 침묵 대신 `pending` 으로 알려
+            // 다시 호출하게 한다.
+            let mut pending: Vec<String> = Vec::new();
+            if !all {
+                pending = ids
+                    .iter()
+                    .filter(|i| !branches.iter().any(|b| &b.task_id == *i))
+                    .cloned()
+                    .collect();
+                if !pending.is_empty() && running_background_jobs() > 0 {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !pending.is_empty() && running_background_jobs() > 0 && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(300));
+                        branches = load_branches(&ids);
+                        pending = ids
+                            .iter()
+                            .filter(|i| !branches.iter().any(|b| &b.task_id == *i))
+                            .cloned()
+                            .collect();
+                    }
+                }
+            }
             if branches.is_empty() {
-                return ToolOutcome::ok(
-                    "No matching completed agent tasks to merge.",
-                    json!({ "merged": [], "failed": [] }),
-                );
+                let mut result = json!({ "merged": [], "failed": [] });
+                if !pending.is_empty() {
+                    result["pending"] = json!(pending);
+                }
+                let message = if pending.is_empty() {
+                    "No matching completed agent tasks to merge.".to_string()
+                } else {
+                    format!(
+                        "No matching completed agent tasks to merge yet — still running: {}. Call apply_agent_merge again once it finishes.",
+                        pending.join(", ")
+                    )
+                };
+                return ToolOutcome::ok(message, result);
             }
             // 원본 applyAgentBranchMerges 순서: 계획(mergeOrder) → 저장소 확인 →
             // git status → 병합. 저장소가 아니면 병합하지 않고 skipped 로 돌려준다.
@@ -2319,6 +2357,9 @@ pub fn execute(
             };
             let mut r = crate::p13_merge::apply_agent_merge_in(Some(cwd), &tree, &branches, &ids, all);
             let ok = r["ok"].as_bool().unwrap_or(false);
+            if !pending.is_empty() {
+                r["pending"] = json!(pending);
+            }
             // RC5-4(실행 QA 5차): 원본 규칙대로 비-git 은 병합하지 않고 skipped(ok) 지만, 아무것도 적용되지
             // 않았다는 사실을 성공 문구 뒤에 숨기지 않는다 — 경고를 싣고 그 문구를 메시지로 쓴다.
             let skipped_non_git = r["skipped"].as_str() == Some("workspace is not a git repo");
@@ -2326,11 +2367,16 @@ pub fn execute(
                 let dir = cwd.join(".connect-code").join("worktrees");
                 r["warning"] = json!(non_git_delegate_warning(&dir.to_string_lossy()));
             }
+            let pending_suffix = if pending.is_empty() {
+                String::new()
+            } else {
+                format!(" (still running, call again later: {})", pending.join(", "))
+            };
             let message = if skipped_non_git {
                 format!("apply_agent_merge: nothing merged — {}", r["warning"].as_str().unwrap_or(""))
             } else if ok {
                 format!(
-                    "apply_agent_merge: merged {} / failed {}",
+                    "apply_agent_merge: merged {} / failed {}{pending_suffix}",
                     r["merged"].as_array().map(|a| a.len()).unwrap_or(0),
                     r["failed"].as_array().map(|a| a.len()).unwrap_or(0),
                 )
@@ -4828,6 +4874,68 @@ pub(crate) mod tests {
         // task_ids 없으면 거부.
         let out2 = execute("apply_agent_merge", &json!({}), &dir, PermissionMode::WorkspaceWrite, None);
         assert!(!out2.ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 전체점검 QA item8: delegate_task(background:true) 가 아직 agents.json 에 완료를 기록하기 전에
+    /// apply_agent_merge(task_ids=[그 id]) 를 부르면, 수정 전에는 그 순간 "없음"으로 보여
+    /// `{merged:[],failed:[]}` 로 조용히 끝나고 — 완료 후 자동으로 다시 병합되지 않았다. 지금은
+    /// 백그라운드 위임이 돌고 있으면 짧게 폴링해 같은 호출 안에서 병합한다.
+    #[test]
+    fn item8_apply_agent_merge_waits_for_a_still_running_background_delegate_to_land() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-item8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&dir).output().unwrap();
+        if !git(&["init", "-q"]).status.success() {
+            eprintln!("git not available — skipping");
+            return;
+        }
+        std::fs::write(dir.join("base.txt"), "base").unwrap();
+        git(&["add", "base.txt"]);
+        let init = git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
+        assert!(init.status.success());
+
+        let ws = dir.clone();
+        set_delegate_runner(Some(Box::new(move |agent, task_id, objective| {
+            // 실제 백그라운드 위임처럼 눈에 보이게 오래 걸리게 한다 — apply_agent_merge 가
+            // 바로 호출돼도 아직 완료 전이어야 경쟁을 재현한다.
+            std::thread::sleep(Duration::from_millis(900));
+            let wt = ws.join(".connect-code").join("worktrees").join(task_id);
+            std::fs::write(wt.join("w8.txt"), "work").unwrap();
+            (true, format!("{agent} did: {objective}"))
+        })));
+
+        let start = execute(
+            "delegate_task",
+            &json!({ "title": "BgTask", "prompt": "do it", "agent_id": "executor", "background": true }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(start.ok, "{}", start.message);
+        assert_eq!(start.result["status"], "running");
+        let task_id = start.result["taskId"].as_str().unwrap().to_string();
+
+        let out = execute(
+            "apply_agent_merge",
+            &json!({ "task_ids": [task_id.clone()] }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert!(out.result.get("pending").is_none(), "should have waited for it to land: {}", out.result);
+        assert_eq!(
+            out.result["merged"],
+            json!([format!("connect-medit/{task_id}")]),
+            "{}",
+            out.result
+        );
+
+        set_delegate_runner(None);
+        let log = git(&["log", "--all", "--name-only", "--format=%s"]);
+        assert!(String::from_utf8_lossy(&log.stdout).contains("w8.txt"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

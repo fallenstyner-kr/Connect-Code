@@ -738,9 +738,25 @@ impl Transport for McpHttpTransport {
                         req = req.header(k.as_str(), v.as_str());
                     }
                 }
-                let resp = req
-                    .send()
-                    .map_err(|e| McpError::Transport(e.to_string()))?;
+                // 17차 QA(2026-12-04, CH-03D-SSE): keep-alive `text/event-stream` 응답은 바이트가
+                // 꾸준히 들어오므로 "멈춘 것"처럼 보이지 않지만, 실제 JSON-RPC 데이터 이벤트가
+                // 오지 않으면 결국 `effective_timeout` 에서 끊긴다 — 문제는 그때 reqwest 가 내는
+                // 에러가 "error decoding response body" 처럼 시간 초과라고 알아보기 어려운
+                // 문구라, 로그/사용자에게 원인(시간 초과 vs 실제 네트워크 오류)이 가려졌다.
+                // `provider.rs::call_chat_completions_raw` 와 같은 패턴으로 `is_timeout()` 을 먼저
+                // 보고 분명한 문구로 바꾼다 (동작 자체는 이미 유한 시간 안에 끊기고 있었다).
+                let timeout_err = |e: reqwest::Error| -> McpError {
+                    if e.is_timeout() {
+                        McpError::Transport(format!(
+                            "timed out after {}s waiting for {} (keep-alive bytes may have kept arriving without a final JSON-RPC response)",
+                            effective_timeout.as_secs(),
+                            self.url
+                        ))
+                    } else {
+                        McpError::Transport(e.to_string())
+                    }
+                };
+                let resp = req.send().map_err(timeout_err)?;
                 let status = resp.status();
                 let content_type = resp
                     .headers()
@@ -748,7 +764,7 @@ impl Transport for McpHttpTransport {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
-                let text = resp.text().map_err(|e| McpError::Transport(e.to_string()))?;
+                let text = resp.text().map_err(timeout_err)?;
                 // 8차 QA(M-RT-03, 2026-12-04): 상태 코드를 먼저 본다 — 전엔 본문을 JSON/SSE 로
                 // 해석(`parse_mcp_http_response_body`)한 결과가 있어야만 상태 코드를 봤다. 4xx/5xx
                 // 가 평문 에러 바디(흔히 HTTP 401/403/500 기본 오류 페이지)를 보내면 그 JSON 파싱
@@ -3354,6 +3370,45 @@ mod tests_g26 {
         let err = res.unwrap_err().msg();
         assert!(err.contains("401"), "the status code must survive, got: {err}");
         assert!(!err.contains("expected value"), "must not be masked by a JSON parse error, got: {err}");
+    }
+
+    /// 17차 QA(2026-12-04, CH-03D-SSE): keep-alive 주석만 계속 보내고 실제 JSON-RPC
+    /// `data:` 이벤트는 끝내 오지 않는 `text/event-stream` 서버 — 전엔 `effective_timeout`
+    /// 에서 끊기긴 했지만(무한 정지는 아님) reqwest 가 내는 "error decoding response body"
+    /// 라는 문구가 시간 초과임을 알아보기 어려웠다. `is_timeout()` 판정을 거친 뒤에는 유한
+    /// 시간 안에 "timed out" 이 분명히 드러난 메시지로 끊긴다.
+    #[test]
+    fn streamable_http_transport_times_out_clearly_on_a_keep_alive_stream_that_never_completes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            // 진짜 데이터 이벤트 없이 keep-alive 주석만 — 클라이언트가 시간 초과로 끊을 때까지.
+            for _ in 0..5 {
+                if stream.write_all(b"6\r\n: hi\n\n\r\n").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let t = McpHttpTransport::new(&format!("http://127.0.0.1:{port}/mcp"), Duration::from_millis(300)).unwrap();
+        let started = std::time::Instant::now();
+        let res = t.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), Duration::from_millis(300));
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+        let err = res.unwrap_err().msg();
+        assert!(err.contains("timed out"), "must clearly say it timed out, got: {err}");
+        assert!(
+            !err.contains("decoding response body"),
+            "must not leak the confusing raw reqwest wording, got: {err}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "must not hang past the configured timeout: {elapsed:?}");
     }
 
     #[test]

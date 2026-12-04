@@ -91,6 +91,9 @@ struct Ctx {
     window_hwnd: Arc<Mutex<isize>>,
     /// A-4: 현재 창 크기 추적(종료 시 config.json 에 저장).
     window_size: Arc<Mutex<(u32, u32)>>,
+    /// 전체점검 QA item11: 창 위치(모니터 좌표, 음수 가능)도 크기와 같은 방식으로 추적 — 전엔
+    /// `WindowEvent::Moved` 핸들러가 없어 창 크기만 저장되고 위치는 매번 OS 기본값으로 열렸다.
+    window_position: Arc<Mutex<Option<(i32, i32)>>>,
     regen_prompts: Arc<Mutex<HashMap<String, String>>>,
     /// BUG-008: 상주 데몬의 2번째 이후 턴도 정확한 프롬프트로 다시 생성(Regenerate)되게 추적.
     latest_prompt: Arc<Mutex<String>>,
@@ -636,6 +639,7 @@ fn physical_to_logical_window_size(width: u32, height: u32, scale_factor: f64) -
 
 fn shutdown_on_exit_fast(
     size_on_loop: &Arc<Mutex<(u32, u32)>>,
+    position_on_loop: &Arc<Mutex<Option<(i32, i32)>>>,
     cfg_on_exit: &str,
     ws_on_exit: &Arc<Mutex<String>>,
     engine_on_exit: &EngineCell,
@@ -644,10 +648,16 @@ fn shutdown_on_exit_fast(
 ) {
     if let Ok(g) = size_on_loop.try_lock() {
         let (w, h) = *g;
-        let _ = diff_undo::save_ui_state(
-            cfg_on_exit,
-            &serde_json::json!({ "windowWidth": w, "windowHeight": h }),
-        );
+        // 전체점검 QA item11: 크기와 같은 저장 호출에 위치(windowX/windowY)도 함께 싣는다 —
+        // 전엔 이 자리가 크기만 알아 위치는 저장도 복원도 되지 않았다.
+        let mut state = serde_json::json!({ "windowWidth": w, "windowHeight": h });
+        if let Ok(pg) = position_on_loop.try_lock() {
+            if let Some((x, y)) = *pg {
+                state["windowX"] = serde_json::json!(x);
+                state["windowY"] = serde_json::json!(y);
+            }
+        }
+        let _ = diff_undo::save_ui_state(cfg_on_exit, &state);
     }
     let was_busy = busy_on_exit.load(Ordering::SeqCst);
     if let Ok(ws_cur) = ws_on_exit.try_lock() {
@@ -912,6 +922,12 @@ fn main() {
     let ui_init = diff_undo::read_ui_state(&config_file);
     let init_w = ui_init["windowWidth"].as_u64().unwrap_or(1200).clamp(720, 2560) as f64;
     let init_h = ui_init["windowHeight"].as_u64().unwrap_or(760).clamp(520, 1600) as f64;
+    // 전체점검 QA item11: 저장된 위치가 있으면 그 자리에, 없으면 OS 기본 배치(= None, 생성 때
+    // `.with_position`을 안 부른다)로 연다.
+    let init_pos = match (ui_init["windowX"].as_i64(), ui_init["windowY"].as_i64()) {
+        (Some(x), Some(y)) => Some((x as i32, y as i32)),
+        _ => None,
+    };
 
     let ctx = Ctx {
         ipc: Arc::new(Mutex::new(Vec::new())),
@@ -925,6 +941,7 @@ fn main() {
         pending_queue: Arc::new(Mutex::new(Vec::new())),
         window_hwnd: Arc::new(Mutex::new(0)),
         window_size: Arc::new(Mutex::new((init_w as u32, init_h as u32))),
+        window_position: Arc::new(Mutex::new(init_pos)),
         regen_prompts: Arc::new(Mutex::new(HashMap::new())),
         latest_prompt: Arc::new(Mutex::new(String::new())),
         current_prompt_id: Arc::new(Mutex::new(String::new())),
@@ -1062,24 +1079,28 @@ fn run_desktop(ctx: &Ctx) {
     }
     let event_loop: EventLoop<Cmd> = builder.build();
     let (init_w, init_h) = *ctx.window_size.lock().unwrap_or_else(|e| e.into_inner());
+    let init_pos = *ctx.window_position.lock().unwrap_or_else(|e| e.into_inner());
     let window_icon = tao::window::Icon::from_rgba(
         include_bytes!("../assets/icon_64x64.rgba").to_vec(),
         64,
         64,
     )
     .ok();
-    let window = Arc::new(
-        WindowBuilder::new()
-            // 어느 폴더에서 일하는지 창 제목에 보인다 (화면 안에는 표시할 자리가 없다).
-            .with_title(format!("Connect Code — {}", ctx.workspace))
-            .with_window_icon(window_icon)
-            .with_inner_size(Size::Logical(LogicalSize::new(init_w.max(720) as f64, init_h.max(520) as f64)))
-            .with_min_inner_size(Size::Logical(LogicalSize::new(720.0, 520.0)))
-            .with_resizable(true)
-            .with_visible(true)
-            .build(&event_loop)
-            .expect("window creation failed"),
-    );
+    let mut window_builder = WindowBuilder::new()
+        // 어느 폴더에서 일하는지 창 제목에 보인다 (화면 안에는 표시할 자리가 없다).
+        .with_title(format!("Connect Code — {}", ctx.workspace))
+        .with_window_icon(window_icon)
+        .with_inner_size(Size::Logical(LogicalSize::new(init_w.max(720) as f64, init_h.max(520) as f64)))
+        .with_min_inner_size(Size::Logical(LogicalSize::new(720.0, 520.0)))
+        .with_resizable(true)
+        .with_visible(true);
+    // 전체점검 QA item11: 저장된 위치가 있으면 그 자리에 연다 — 없으면(최초 실행 등) OS 기본 배치.
+    if let Some((x, y)) = init_pos {
+        window_builder = window_builder.with_position(tao::dpi::Position::Logical(
+            tao::dpi::LogicalPosition::new(x as f64, y as f64),
+        ));
+    }
+    let window = Arc::new(window_builder.build(&event_loop).expect("window creation failed"));
     #[cfg(target_os = "windows")]
     {
         use tao::platform::windows::WindowExtWindows;
@@ -3128,6 +3149,7 @@ fn run_desktop(ctx: &Ctx) {
     let ws_on_exit = ctx.workspace_shared.clone();
     let cfg_on_exit = ctx.config_file.clone();
     let size_on_loop = ctx.window_size.clone();
+    let position_on_loop = ctx.window_position.clone();
     let local_a2a_on_exit = ctx.local_a2a.clone();
     let mcp_on_exit = ctx.mcp_host.clone();
     let unsaved_on_close = ctx.unsaved.clone();
@@ -3158,6 +3180,7 @@ fn run_desktop(ctx: &Ctx) {
                 }
                 shutdown_on_exit_fast(
                     &size_on_loop,
+                    &position_on_loop,
                     &cfg_on_exit,
                     &ws_on_exit,
                     &engine_on_exit,
@@ -3173,6 +3196,14 @@ fn run_desktop(ctx: &Ctx) {
                 if let Some((lw, lh)) = physical_to_logical_window_size(new_size.width, new_size.height, sf) {
                     *size_on_loop.lock().unwrap_or_else(|e| e.into_inner()) = (lw, lh);
                 }
+            }
+            // 전체점검 QA item11: 창 위치 변경 추적 — Resized 와 같은 이유로 논리 픽셀로 저장한다.
+            // 이 핸들러가 없어 창 크기만 기억하고 위치는 매번 OS 기본 배치로 열리던 결함.
+            Event::WindowEvent { event: WindowEvent::Moved(new_pos), .. } => {
+                let sf = window_for_loop.scale_factor();
+                let logical: tao::dpi::LogicalPosition<f64> = new_pos.to_logical(sf);
+                *position_on_loop.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((logical.x.round() as i32, logical.y.round() as i32));
             }
             // D-04 / BUG-006 / BUG-012: 창 닫기 처리 — UI 스레드 블로킹(mutex/child.wait) 없이 즉시 종료.
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
@@ -3190,6 +3221,7 @@ fn run_desktop(ctx: &Ctx) {
                 }
                 shutdown_on_exit_fast(
                     &size_on_loop,
+                    &position_on_loop,
                     &cfg_on_exit,
                     &ws_on_exit,
                     &engine_on_exit,
@@ -7838,6 +7870,7 @@ mod tests {
             pending_queue: Arc::new(Mutex::new(Vec::new())),
             window_hwnd: Arc::new(Mutex::new(0)),
             window_size: Arc::new(Mutex::new((1200, 760))),
+            window_position: Arc::new(Mutex::new(None)),
             regen_prompts: Arc::new(Mutex::new(HashMap::new())),
             latest_prompt: Arc::new(Mutex::new(String::new())),
             current_prompt_id: Arc::new(Mutex::new(String::new())),
@@ -9129,6 +9162,24 @@ mod tests {
         assert_eq!(saved["windowWidth"], 1340);
         assert_eq!(saved["windowHeight"], 820);
         assert_eq!(saved["sidebarCollapsed"], true);
+        // 전체점검 QA item11: 위치 없이 저장하면 복원할 위치가 없다는 뜻으로 null 이어야 한다
+        // ("저장 안 됨" 과 "0,0 에 저장됨" 을 구분).
+        assert!(saved["windowX"].is_null());
+        assert!(saved["windowY"].is_null());
+
+        // 창을 둘째 모니터(주 모니터 왼쪽)로 옮긴 경우처럼 음수 좌표도 그대로 저장·복원된다.
+        let saved2 = diff_undo::save_ui_state(
+            cfg.to_str().unwrap(),
+            &serde_json::json!({ "windowX": -1200, "windowY": 80 }),
+        );
+        assert_eq!(saved2["windowX"], -1200);
+        assert_eq!(saved2["windowY"], 80);
+        // 재시작 후 다시 읽어도 유지된다.
+        let reread = diff_undo::read_ui_state(cfg.to_str().unwrap());
+        assert_eq!(reread["windowX"], -1200);
+        assert_eq!(reread["windowY"], 80);
+        // 이전 저장분(windowWidth 등)은 이 부분 패치로 지워지지 않는다.
+        assert_eq!(reread["windowWidth"], 1340);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9776,6 +9827,7 @@ mod tests {
             pending_queue: Arc::new(Mutex::new(Vec::new())),
             window_hwnd: Arc::new(Mutex::new(0)),
             window_size: Arc::new(Mutex::new((1200, 760))),
+            window_position: Arc::new(Mutex::new(None)),
             regen_prompts: Arc::new(Mutex::new(HashMap::new())),
             latest_prompt: Arc::new(Mutex::new(String::new())),
             current_prompt_id: Arc::new(Mutex::new(String::new())),

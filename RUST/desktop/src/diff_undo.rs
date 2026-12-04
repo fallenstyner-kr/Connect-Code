@@ -13,7 +13,9 @@ fn read_cfg(config_file: &str) -> Value {
 
 // ── A-4: 테마 · 창 크기 · UI 레이아웃 영속화 ─────────────────────────────────
 
-/// 저장된 UI 상태(`theme`, `windowWidth`, `windowHeight`, `sidebarCollapsed`, `floatBounds`)를 읽는다.
+/// 저장된 UI 상태(`theme`, `windowWidth`, `windowHeight`, `windowX`, `windowY`,
+/// `sidebarCollapsed`, `floatBounds`)를 읽는다. `windowX`/`windowY`(전체점검 QA item11)는 저장된
+/// 적이 없으면 `null` — 호출부가 "복원할 위치 없음"과 "저장된 좌표 0,0"을 구분한다.
 pub fn read_ui_state(config_file: &str) -> Value {
     let cfg = read_cfg(config_file);
     let ui = cfg.get("desktopUi").cloned().unwrap_or_else(|| json!({}));
@@ -23,12 +25,16 @@ pub fn read_ui_state(config_file: &str) -> Value {
         .unwrap_or("dark");
     let width = ui["windowWidth"].as_u64().unwrap_or(1200).clamp(720, 3840);
     let height = ui["windowHeight"].as_u64().unwrap_or(760).clamp(520, 2160);
+    let pos_x = ui.get("windowX").and_then(|v| v.as_i64());
+    let pos_y = ui.get("windowY").and_then(|v| v.as_i64());
     let sidebar_collapsed = ui["sidebarCollapsed"].as_bool().unwrap_or(false);
     let float_bounds = ui.get("floatBounds").cloned().unwrap_or(Value::Null);
     json!({
         "theme": theme,
         "windowWidth": width,
         "windowHeight": height,
+        "windowX": pos_x,
+        "windowY": pos_y,
         "sidebarCollapsed": sidebar_collapsed,
         "floatBounds": float_bounds,
     })
@@ -59,6 +65,13 @@ pub fn save_ui_state(config_file: &str, patch: &Value) -> Value {
     }
     if let Some(h) = patch["windowHeight"].as_u64() {
         ui.insert("windowHeight".into(), json!(h.clamp(520, 2160)));
+    }
+    // 전체점검 QA item11: 위치는 음수일 수 있다(두 번째 모니터가 주 모니터 왼쪽/위에 있을 때) — i64 로 받는다.
+    if let Some(x) = patch["windowX"].as_i64() {
+        ui.insert("windowX".into(), json!(x));
+    }
+    if let Some(y) = patch["windowY"].as_i64() {
+        ui.insert("windowY".into(), json!(y));
     }
     if let Some(c) = patch["sidebarCollapsed"].as_bool() {
         ui.insert("sidebarCollapsed".into(), json!(c));

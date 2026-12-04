@@ -51,9 +51,16 @@ fn read_zip(path: &Path) -> Result<HashMap<String, String>, String> {
         }
         let mut buf = String::new();
         use std::io::Read;
-        entry
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("binary entry {name}: {e}"))?;
+        // 전체점검 QA(2026-12-04): `office.rs::read_zip`(같은 zip+xml 방식, "중복" 구현)는 이미 이진
+        // 부품(썸네일·미디어 등)을 조용히 건너뛰는데, 이 복사본은 안 그래서 첫 이진 엔트리에서
+        // 전체 아카이브 읽기가 바로 실패했다 — 썸네일이 포함된 흔한 python-docx 기본 출력도
+        // 읽지 못했다. XML/rels 가 아니면 디코딩 실패를 그냥 건너뛴다(XML 이 깨졌으면 알린다).
+        if let Err(e) = entry.read_to_string(&mut buf) {
+            if name.ends_with(".xml") || name.ends_with(".rels") {
+                return Err(format!("unreadable entry {name}: {e}"));
+            }
+            continue;
+        }
         out.insert(name, buf);
     }
     Ok(out)
@@ -148,11 +155,47 @@ pub fn docx_read(path: &Path) -> CoworkResult {
         Some(d) => d,
         None => return CoworkResult::err("not a docx: word/document.xml missing"),
     };
-    let text: Vec<String> = extract_between(doc, "<w:t xml:space=\"preserve\">", "</w:t>")
+    let text: Vec<String> = extract_w_t_runs(doc)
         .into_iter()
         .map(|s| xml_unescape(&s))
         .collect();
     CoworkResult::ok(json!({ "path": path.to_string_lossy(), "paragraphs": text }))
+}
+
+/// `<w:t ...>...</w:t>` 런을 문서 순서대로 뽑는다 — 전체점검 QA(2026-12-04): 예전엔
+/// `xml:space="preserve"` 속성이 **반드시** 있는 여는 태그만 찾아, 그 속성을 꼭 필요할 때만
+/// 붙이는(이 포팅의 `docx_create`는 항상 붙이지만, 그래서 자체 왕복 시험은 늘 통과했다)
+/// python-docx 기본 출력 같은 평범한 `<w:t>해당 없음`을 전부 건너뛰어 본문이 통째로
+/// 빈 걸로 나왔다. 속성 유무·self-closing(빈 런, `<w:t/>`)과 무관하게 잡되, `<w:tbl>`·
+/// `<w:tc>`·`<w:tr>` 같은 다른 "w:t" 로 시작하는 태그는 건드리지 않는다.
+fn extract_w_t_runs(doc: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = doc;
+    loop {
+        let Some(s) = rest.find("<w:t") else { break };
+        let after_prefix = &rest[s + 4..];
+        match after_prefix.chars().next() {
+            Some('>') | Some('/') | Some(' ') | Some('\t') | Some('\n') | Some('\r') => {}
+            _ => {
+                // `<w:tbl>`/`<w:tc>`/`<w:tr>` 등 — 이 시작 지점만 건너뛰고 계속 찾는다.
+                rest = after_prefix;
+                continue;
+            }
+        }
+        let tag_region = &rest[s..];
+        let Some(gt) = tag_region.find('>') else { break };
+        let self_closing = tag_region[..gt].trim_end().ends_with('/');
+        let after_open = &tag_region[gt + 1..];
+        if self_closing {
+            out.push(String::new());
+            rest = after_open;
+            continue;
+        }
+        let Some(close) = after_open.find("</w:t>") else { break };
+        out.push(after_open[..close].to_string());
+        rest = &after_open[close + "</w:t>".len()..];
+    }
+    out
 }
 
 // ---------------------------------------------------------------- pdf
@@ -581,23 +624,77 @@ fn pdf_objects(raw: &[u8]) -> Vec<PdfObject> {
                     .or_else(|| find(data_at, b"endstream"))
                     .unwrap_or(raw.len());
                 let data = &raw[data_at..data_end];
-                let stream = if dict.contains("/FlateDecode") {
-                    use std::io::Read;
-                    let mut plain = Vec::new();
-                    flate2::read::ZlibDecoder::new(data)
-                        .take(64 * 1024 * 1024)
-                        .read_to_end(&mut plain)
-                        .ok()
-                        .map(|_| plain)
+                // 전체점검 QA(2026-12-04): `/Filter`가 배열로 체이닝되면(`[/ASCII85Decode
+                // /FlateDecode]`, reportlab 기본 출력에서 흔함) 예전엔 `/FlateDecode`가
+                // dict 문자열에 있다는 것만 보고 **원본(아직 ASCII85 인) 바이트**를 바로
+                // zlib 해제해 항상 실패했다(`.ok()`가 그 실패를 조용히 삼켜 스트림이
+                // `None`이 되고, 본문 추출이 그 객체를 그냥 건너뛰어 전체 텍스트가 비었는데도
+                // `ok:true`로 돌아갔다). 배열 안의 순서대로 ASCII85 → Flate 를 차례로 푼다.
+                let ascii85_decoded = if dict.contains("/ASCII85Decode") || dict.contains("/A85") {
+                    decode_ascii85(data)
                 } else {
                     Some(data.to_vec())
                 };
+                let stream = ascii85_decoded.and_then(|bytes| {
+                    if dict.contains("/FlateDecode") {
+                        use std::io::Read;
+                        let mut plain = Vec::new();
+                        flate2::read::ZlibDecoder::new(bytes.as_slice())
+                            .take(64 * 1024 * 1024)
+                            .read_to_end(&mut plain)
+                            .ok()
+                            .map(|_| plain)
+                    } else {
+                        Some(bytes)
+                    }
+                });
                 out.push(PdfObject { id, dict, stream });
                 at = find(data_end, b"endobj").unwrap_or(raw.len());
             }
         }
     }
     out
+}
+
+/// Adobe ASCII85(Base85) 디코더 — PDF `/ASCII85Decode` 필터. `z`는 4바이트 0 묶음 하나,
+/// `~`(보통 `~>`)는 끝 표시, 앞의 `<~` 시작 표시는(있으면) 건너뛴다. 마지막 불완전한 묶음은
+/// `u`(최댓값)로 채워 디코딩한 뒤 원래 글자 수만큼만 쓴다(표준 규약).
+fn decode_ascii85(data: &[u8]) -> Option<Vec<u8>> {
+    let data = data.strip_prefix(b"<~").unwrap_or(data);
+    let mut out = Vec::new();
+    let mut group = [0u8; 5];
+    let mut group_len = 0usize;
+    for &b in data {
+        if b == b'~' {
+            break;
+        }
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'z' && group_len == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        if !(b'!'..=b'u').contains(&b) {
+            return None;
+        }
+        group[group_len] = b - b'!';
+        group_len += 1;
+        if group_len == 5 {
+            let value = group.iter().fold(0u32, |acc, &g| acc.wrapping_mul(85).wrapping_add(g as u32));
+            out.extend_from_slice(&value.to_be_bytes());
+            group_len = 0;
+        }
+    }
+    if group_len > 0 {
+        let n = group_len;
+        for g in group.iter_mut().skip(n) {
+            *g = 84; // 'u' - '!' — 남은 자리를 최댓값으로 채운다(표준 규약).
+        }
+        let value = group.iter().fold(0u32, |acc, &g| acc.wrapping_mul(85).wrapping_add(g as u32));
+        out.extend_from_slice(&value.to_be_bytes()[..n - 1]);
+    }
+    Some(out)
 }
 
 fn hex_units(hex: &str) -> Vec<u16> {
@@ -1147,6 +1244,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// 손으로 docx 비슷한 zip 을 지어(`zip` 크레이트로 직접) python-docx 기본 출력에 가깝게
+    /// 만든다 — 평범한(속성 없는) `<w:t>`, 표 태그(`<w:tbl>`/`<w:tc>`), 그리고 흔한 썸네일 같은
+    /// **이진** 엔트리를 섞는다.
+    fn write_pseudo_python_docx(path: &std::path::Path, document_xml: &str, with_binary_thumbnail: bool) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::FileOptions::default();
+        use std::io::Write;
+        zip.start_file("[Content_Types].xml", options).unwrap();
+        zip.write_all(b"<Types/>").unwrap();
+        zip.start_file("word/document.xml", options).unwrap();
+        zip.write_all(document_xml.as_bytes()).unwrap();
+        if with_binary_thumbnail {
+            zip.start_file("docProps/thumbnail.jpeg", options).unwrap();
+            // 유효한 UTF-8 이 아닌 바이트(JPEG 매직 넘버 포함) — read_to_string 이 반드시 실패해야 한다.
+            zip.write_all(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xDB]).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    /// 전체점검 QA(2026-12-04): 썸네일(이진 엔트리)이 하나라도 있으면 `read_zip`이 그 자리에서 전체
+    /// 읽기를 실패시켜, 본문(`word/document.xml`)은 멀쩩한데도 docx_read 가 통째로 에러였다.
+    #[test]
+    fn docx_read_tolerates_a_binary_thumbnail_entry() {
+        let d = ws();
+        let p = d.join("with-thumb.docx");
+        let doc_xml = "<w:document><w:body><w:p><w:r><w:t>안녕 world</w:t></w:r></w:p></w:body></w:document>";
+        write_pseudo_python_docx(&p, doc_xml, true);
+        let r = docx_read(&p);
+        assert!(r.ok, "썸네일이 있어도 읽혀야 한다: {}", r.message);
+        assert_eq!(r.value["paragraphs"][0].as_str().unwrap(), "안녕 world");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 전체점검 QA(2026-12-04): python-docx 기본 출력은 꼭 필요할 때만 `xml:space="preserve"`를
+    /// 붙인다 — 그 속성이 없는 평범한 `<w:t>`도 읽혀야 하고, `<w:tbl>`/`<w:tc>`/`<w:tr>` 같은
+    /// 다른 "w:t"로 시작하는 태그를 엉뚱하게 잡으면 안 된다.
+    #[test]
+    fn docx_read_handles_plain_w_t_without_preserve_attribute_and_ignores_table_tags() {
+        let d = ws();
+        let p = d.join("plain.docx");
+        let doc_xml = "<w:document><w:body>\
+            <w:tbl><w:tr><w:tc><w:p><w:r><w:t>cell one</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+            <w:p><w:r><w:t>first run</w:t></w:r><w:r><w:t xml:space=\"preserve\"> second run </w:t></w:r></w:p>\
+            <w:p><w:r><w:t/></w:r></w:p>\
+            </w:body></w:document>";
+        write_pseudo_python_docx(&p, doc_xml, false);
+        let r = docx_read(&p);
+        assert!(r.ok, "{}", r.message);
+        let paras: Vec<&str> = r.value["paragraphs"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(paras, vec!["cell one", "first run", " second run ", ""]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn pdf_create_and_read() {
         let d = ws();
@@ -1161,6 +1312,74 @@ mod tests {
         let lines = r2.value["lines"].as_array().unwrap();
         assert!(lines.iter().any(|l| l.as_str().unwrap() == "hello"));
         assert!(lines.iter().any(|l| l.as_str().unwrap() == "world"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 테스트 전용 — 표준 Adobe ASCII85 인코더(위의 `decode_ascii85`과 짝). `z` 생략은 안 쓴다
+    /// (디코더 쪽 경로를 더 넓게 타게).
+    fn encode_ascii85(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunks = data.chunks_exact(4);
+        for chunk in &mut chunks {
+            let value = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let mut digits = [0u8; 5];
+            let mut v = value;
+            for i in (0..5).rev() {
+                digits[i] = (v % 85) as u8;
+                v /= 85;
+            }
+            out.extend(digits.iter().map(|d| d + b'!'));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut padded = [0u8; 4];
+            padded[..rem.len()].copy_from_slice(rem);
+            let value = u32::from_be_bytes(padded);
+            let mut digits = [0u8; 5];
+            let mut v = value;
+            for i in (0..5).rev() {
+                digits[i] = (v % 85) as u8;
+                v /= 85;
+            }
+            out.extend(digits.iter().take(rem.len() + 1).map(|d| d + b'!'));
+        }
+        out
+    }
+
+    /// 전체점검 QA(2026-12-04): reportlab 기본 출력처럼 콘텐츠 스트림이 ASCII85 로 한 번 더 감싸인
+    /// 뒤 Flate 로 압축된(`/Filter [/ASCII85Decode /FlateDecode]`) PDF 는, 예전엔 ASCII85 계층을
+    /// 안 풀고 바로 zlib 해제를 시도해 항상 실패 → 본문이 통째로 비었는데도 `ok:true`를 돌려줬다.
+    #[test]
+    fn pdf_read_decodes_ascii85_then_flate_chained_streams() {
+        let d = ws();
+        let p = d.join("chained.pdf");
+        let content = b"BT /F1 11 Tf 72 700 Td (Hello ASCII85 chain) Tj ET";
+        let compressed = zlib(content).unwrap();
+        let encoded = encode_ascii85(&compressed);
+        let mut encoded_with_terminator = encoded.clone();
+        encoded_with_terminator.extend_from_slice(b"~>");
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n");
+        pdf.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} /Filter [/ASCII85Decode /FlateDecode] >>\nstream\n", encoded_with_terminator.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(&encoded_with_terminator);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(b"%%EOF");
+        std::fs::write(&p, &pdf).unwrap();
+
+        let r = pdf_read(&p);
+        assert!(r.ok, "{}", r.message);
+        let lines = r.value["lines"].as_array().unwrap();
+        assert!(
+            lines.iter().any(|l| l.as_str().unwrap().contains("Hello ASCII85 chain")),
+            "ASCII85+Flate 체이닝된 본문을 읽어야 한다: {:?}",
+            lines
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

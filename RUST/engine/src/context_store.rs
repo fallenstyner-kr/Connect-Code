@@ -102,6 +102,13 @@ impl ContextStore {
     /// 지문 형식은 `sha256:<hex>` / `stat:<size>` — 해시가 아닌 것은 칼럼에 남기지 않는다.
     /// 긴 파일(>4000자)은 `context_index::chunk_text` 로 줄 단위 청크 분할 인덱싱해 FTS5 검색 정밀도를 높인다.
     pub fn store_file_fact(&self, path: &str, fingerprint: &str, content: &str) -> Result<String, String> {
+        // 전체점검 QA(2026-12-04): 같은 파일을 다시 읽을 때마다(세션이 길어질수록 아주 흔하다) 예전엔
+        // 그냥 새 행을 추가만 해서 `contexts` 테이블이 무제한으로 쌓였다 — 검색도 `id`로만 중복
+        // 제거해(위 `search()`) 같은 파일의 예전 복사본들이 `top_k` 결과를 잡아먹었다. 같은 경로의
+        // 기존 행(평범한 것 + 길어서 쪼갠 조각의 `<path>#L..` locator)을 먼저 지우고 최신 내용만
+        // 남긴다 — "현재 상태 추적"이라는 원래 용도(`FileFactTracking`)에 맞게, 오래된 버전을
+        // 검색 가능한 기록으로 남기는 설계가 아니다(조각 처리를 봐도 매번 전체를 다시 쓴다).
+        self.remove_file_fact(path);
         let sha = fingerprint.strip_prefix("sha256:").unwrap_or("");
         if content.len() > 4_000 {
             let ids = self.store_chunked("", "files", path, "code", content, sha, 3_200)?;
@@ -111,6 +118,17 @@ impl ContextStore {
                 .ok_or_else(|| "no chunks produced".to_string());
         }
         self.store("", "files", path, "code", content, sha)
+    }
+
+    /// `store_file_fact`가 새로 쓰기 전에 같은 경로의 기존 행을 지운다 — 평범한 저장(`tool_name
+    /// == path`)과 길어서 쪼갠 조각(`tool_name == "<path>#L<시작>-L<끝>"`) 둘 다. `contexts_fts`
+    /// 는 `contexts_ad` 트리거가 같이 지워 준다(수동으로 손댈 필요 없음).
+    fn remove_file_fact(&self, path: &str) {
+        let chunk_pattern = format!("{}#L%", path.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let _ = self.conn.execute(
+            "DELETE FROM contexts WHERE source = 'files' AND (tool_name = ?1 OR tool_name LIKE ?2 ESCAPE '\\')",
+            params![path, chunk_pattern],
+        );
     }
 
     /// 긴 텍스트를 `context_index::chunk_text` 로 분할해 줄 범위 메타와 함께 FTS5 인덱스에 저장한다.
@@ -501,6 +519,60 @@ mod tests {
         let dir = ws();
         let store = ContextStore::open(&dir).unwrap();
         assert!(store.retrieve("art-nonexistent").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 전체점검 QA(2026-12-04): 같은 파일을 여러 번 읽으면(`secondBrain.autoIndexUsedFiles`) 예전엔
+    /// 매번 새 행을 추가만 해서 무제한으로 쌓였고, 검색 결과도 같은 파일의 예전 복사본들로
+    /// `top_k` 가 채워졌다 — 재저장은 기존 행을 지우고 최신 것만 남겨야 한다.
+    #[test]
+    fn store_file_fact_replaces_the_previous_entry_for_the_same_path_instead_of_accumulating() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        for i in 0..5 {
+            store.store_file_fact("notes.md", "", &format!("version {i} unique_marker_token")).unwrap();
+        }
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM contexts WHERE source='files' AND tool_name='notes.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "같은 경로를 5번 다시 저장해도 행이 하나만 남아야 한다");
+
+        let hits = store.search(&["unique_marker_token".to_string()], 20, true).unwrap();
+        let matching: Vec<_> = hits.iter().filter(|h| h.snippet.contains("unique_marker_token")).collect();
+        assert_eq!(matching.len(), 1, "검색 결과에도 같은 파일의 중복이 남으면 안 된다: {matching:?}");
+        assert!(matching[0].snippet.contains("version 4"), "최신 내용이어야 한다: {}", matching[0].snippet);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 쪼갠(긴 파일) 경로의 예전 조각들도 다시 저장할 때 같이 지워져야 한다.
+    #[test]
+    fn store_file_fact_replaces_chunked_entries_for_long_files_too() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        let long_v1 = "alpha_unique_token\n".repeat(400); // > 4000자 — 조각 분할 경로를 탄다.
+        store.store_file_fact("big.md", "", &long_v1).unwrap();
+        let count_v1: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM contexts WHERE source='files' AND tool_name LIKE 'big.md%'", [], |r| r.get(0))
+            .unwrap();
+        assert!(count_v1 > 1, "긴 파일은 조각이 여러 개여야 한다(설정 가정 확인): {count_v1}");
+
+        let long_v2 = "beta_unique_token\n".repeat(400);
+        store.store_file_fact("big.md", "", &long_v2).unwrap();
+        let rows: Vec<String> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT content FROM contexts WHERE source='files' AND tool_name LIKE 'big.md%'")
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().filter_map(|r| r.ok()).collect()
+        };
+        assert!(!rows.iter().any(|c| c.contains("alpha_unique_token")), "예전 조각이 남으면 안 된다");
+        assert!(rows.iter().any(|c| c.contains("beta_unique_token")), "새 조각은 있어야 한다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

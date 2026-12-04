@@ -424,6 +424,14 @@ impl WebviewRenderer {
                 let msg = crate::webview_protocol::make_user_message(run_id, message, &title, level);
                 self.write(msg);
             }
+            // 17차 QA(2026-12-04, BUG-1): 머리글 갱신용 웹뷰 프로토콜 메시지 — `progress` 등 위의
+            // "엔진 이벤트" 번역 목록에 없어 `_ => {}` 로 조용히 버려졌다(대화창 `/rename` 뒤
+            // `#chatTitle` 미갱신). `ui-session rename` CLI 브리지(`main.rs`)가 직접 찍는 것과
+            // 같은 꼴을 그대로 전달한다 — 번역할 "엔진 이벤트" 필드가 따로 없다.
+            "sessionTitle" => {
+                let msg = json!({ "type": "sessionTitle", "title": event["title"].as_str().unwrap_or("") });
+                self.write(msg);
+            }
             _ => {}
         }
     }

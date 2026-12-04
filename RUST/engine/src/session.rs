@@ -1248,9 +1248,13 @@ pub fn export_markdown(record: &Value) -> String {
             _ => None,
         })
         .unwrap_or_default();
+    // 전체점검 QA item10: json 내보내기는 레코드를 그대로 찍어 `/rename` 이 바꾼 title 을 반영하지만,
+    // markdown 쪽은 헤더를 직접 조립하면서 title 필드를 아예 참조하지 않아 이름을 바꿔도 그대로였다.
+    let title = field("title");
     format!(
-        "# Connect Code Session {}\n\n- Profile: {}\n- Mode: {}\n- Updated: {}\n\n{}\n",
+        "# Connect Code Session {}\n\n- Title: {}\n- Profile: {}\n- Mode: {}\n- Updated: {}\n\n{}\n",
         field("id"),
+        title,
         field("activeProfileId"),
         field("mode"),
         updated,
@@ -1339,6 +1343,31 @@ mod tests {
         assert_eq!(epoch_to_iso(0), "1970-01-01T00:00:00Z");
         assert_eq!(epoch_to_iso(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(epoch_to_iso(1_794_748_758), "2026-11-15T13:19:18Z");
+    }
+
+    /// 전체점검 QA item10: `sessions export --format json` 은 레코드를 그대로 찍어 `/rename` 이
+    /// 바꾼 title 을 반영하지만, markdown 쪽은 헤더를 직접 조립하며 title 을 전혀 참조하지
+    /// 않아 이름을 바꿔도 예전 이름(또는 공백)이 나왔다.
+    #[test]
+    fn export_markdown_reflects_a_renamed_session_title_like_the_json_export_does() {
+        let file = tmp_session(
+            "rename-export",
+            &json!({ "active": "s1", "conversations": [
+                { "id": "s1", "title": "Old Title", "updatedAt": "0", "messages": [
+                    { "role": "user", "content": "hi" },
+                ] },
+            ] }),
+        );
+        assert!(rename_active_conversation(&file, "New Title").unwrap());
+
+        let rec = export_record(&file).expect("record");
+        assert_eq!(rec["title"], "New Title");
+
+        let md = export_markdown(&rec);
+        assert!(md.contains("New Title"), "markdown export must show the renamed title: {md}");
+        assert!(!md.contains("Old Title"), "{md}");
+
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]

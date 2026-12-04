@@ -469,6 +469,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     }
     let mut mcp_revision = 0u64;
     let mut mcp_told: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    // 전체점검 QA(2026-12-04): `agents_config.json`의 `a2a.localServerEnabled`/포트/`requireToken`
+    // 은 승인 카드까지는 뜨지만(`workspace_exec::agents_item`), 실제로 서버를 띄우는 코드가
+    // 데스크톱(별도 프로세스에서 자체 구동)에만 있고 이 CLI/데몬 경로엔 전혀 없어 승인해도
+    // 조용히 아무 일도 안 일어났다. 데스크톱이 관리하는 실행(`--host-mcp`)이면 데스크톱이
+    // 이미 자기 프로세스에서 띄우므로 중복으로 띄우지 않는다.
+    let mut local_a2a_handle: Option<tokio::task::JoinHandle<()>> = None;
 
     // 대기열 — 조종 파일에서 온 후속 프롬프트 (L-05).
     // 원본 `PromptQueue` 를 그대로 쓴다: mode(queue · inject · abort-redirect) ·
@@ -865,6 +871,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 if !ok {
                     stop_reason = COMMAND_FAILED.to_string();
                 }
+                // 17차 QA(2026-12-04, BUG-1): 대화창 `/rename` 은 `progress` 결과 카드 안에만
+                // 새 제목을 담아 보냈다 — 웹뷰 머리글(`#chatTitle`)은 `sessionTitle` 타입 메시지
+                // 만 보고 갱신하므로(`renderChatTitle`), 세션 목록(`✎`)으로 바꾼 이름과 달리
+                // 대화창 안의 `/rename` 뒤에는 머리글이 즉시 갱신되지 않았다.
+                if workflow == "rename" && ok {
+                    renderer.event(&json!({
+                        "type": "sessionTitle",
+                        "title": result["title"].as_str().unwrap_or(""),
+                    }));
+                }
                 if let Some(notice) = result["notice"].as_str() {
                     renderer.ensure_started();
                     renderer.event(&json!({
@@ -1072,6 +1088,42 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
             }
         }
+        // 전체점검 QA(2026-12-04): 승인된(또는 승인이 필요 없는) `agents_config.json`이 로컬 A2A
+        // 서버를 요청하면 실제로 띄운다 — 위 승인 절차를 통과(`existing_am_cfg`가 `Some`으로
+        // 남아 있음)했을 때만, 데스크톱이 관리하는 실행(`--host-mcp`, 데스크톱이 자기 프로세스
+        // 에서 이미 띄운다)이 아닐 때만, 아직 안 띄웠을 때만 한 번 띄운다. 이번 데몬 프로세스
+        // 수명 동안만 유지(세션 중 설정 변경 반영은 다음 라운드 과제로 남긴다).
+        if local_a2a_handle.is_none() && !crate::mcp_host::hosted() {
+            if let Some(cfg) = existing_am_cfg.as_ref().filter(|c| c.a2a.local_server_enabled) {
+                match start_local_a2a_server(cfg, &cwd).await {
+                    Ok((addr, handle)) => {
+                        local_a2a_handle = Some(handle);
+                        renderer.event(&json!({
+                            "type": "userMessage",
+                            "event": {
+                                "message": crate::i18n::tr(
+                                    &format!("로컬 A2A 서버가 http://{addr} 에서 시작됐습니다."),
+                                    &format!("Local A2A server started at http://{addr}."),
+                                ),
+                                "level": "info",
+                            },
+                        }));
+                    }
+                    Err(e) => {
+                        renderer.event(&json!({
+                            "type": "userMessage",
+                            "event": {
+                                "message": crate::i18n::tr(
+                                    &format!("로컬 A2A 서버를 시작하지 못했습니다: {e}"),
+                                    &format!("Could not start the local A2A server: {e}"),
+                                ),
+                                "level": "warning",
+                            },
+                        }));
+                    }
+                }
+            }
+        }
         if let Some(ref cfg) = existing_am_cfg {
             if cfg.enabled && (cfg.has_active_sub_agents() || cfg.has_main_agent_customizations()) {
                 let appendix = crate::agent_manager::build_main_agent_system_appendix(cfg, &cwd);
@@ -1104,8 +1156,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let mut base_max_tokens = settings.max_tokens;
         if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
             // 메인 에이전트 개별 서버 설정이 지정돼 있고 스텁 테스트가 아니면 프로바이더에 반영.
+            // 전체점검 QA(2026-12-04): 빈 문자열뿐 아니라 서브에이전트용 최후 수단 기본값(ollama)도
+            // "설정 안 됨"으로 본다 — `is_base_url_configured()` 참조.
             if !settings.base_url.starts_with("stub://")
-                && !cfg.main_agent.server.base_url.trim().is_empty()
+                && cfg.main_agent.server.is_base_url_configured()
             {
                 let mut ms = settings.clone();
                 ms.base_url = cfg.main_agent.server.base_url.trim().to_string();
@@ -3868,6 +3922,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         )
         .await;
     }
+    // 전체점검 QA(2026-12-04): 떠 있다면 로컬 A2A 서버를 정리한다 — 프로세스가 곧바로 끝나는 1회성
+    // 실행은 어차피 OS 가 정리하지만, 데몬은 이 지점을 지나 상위 호출부로 계속 돌아갈 수 있다.
+    if let Some(h) = local_a2a_handle.take() {
+        h.abort();
+    }
     Ok(())
 }
 
@@ -4227,6 +4286,107 @@ fn aborted_partial(turn_text: &str) -> String {
     }
 }
 
+/// 전체점검 QA(2026-12-04): CLI/데몬 경로에서 `agents_config.json`의 로컬 A2A 서버를 실제로
+/// 띄운다 — 데스크톱의 `sync_local_a2a_server`(desktop/src/main.rs)와 같은 핸들러 로직
+/// (서브에이전트로 위임, 아니면 메인 에이전트 이름으로 에코)을 쓴다. 토큰은 데스크톱과 같은
+/// `SecretStore` 키(`a2a-local-token`)를 공유 — 어느 호스트로 켜든 같은 토큰이 유지된다.
+async fn start_local_a2a_server(
+    cfg: &crate::agent_manager::AgentsConfig,
+    cwd: &Path,
+) -> anyhow::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+    let cards_val = crate::agent_manager::build_all_agent_cards(cfg);
+    let cards_map: std::collections::HashMap<String, crate::a2a::AgentCard> =
+        serde_json::from_value(cards_val).unwrap_or_default();
+    let main_card = cards_map.get(&cfg.main_agent.id).cloned().unwrap_or_default();
+
+    let token = if cfg.a2a.require_token {
+        let mut store = crate::config::SecretStore::load(cwd);
+        const A2A_LOCAL_TOKEN_KEY: &str = "a2a-local-token";
+        match store.get(A2A_LOCAL_TOKEN_KEY).filter(|s| !s.trim().is_empty()) {
+            Some(existing) => Some(existing),
+            None => {
+                let fresh = uuid::Uuid::new_v4().simple().to_string();
+                store.set(A2A_LOCAL_TOKEN_KEY, &fresh);
+                let _ = store.save(cwd);
+                Some(fresh)
+            }
+        }
+    } else {
+        None
+    };
+
+    let store = crate::a2a::A2aTaskStore::new();
+    let store_h = store.clone();
+    let cfg_owned = cfg.clone();
+    let cwd_owned = cwd.to_path_buf();
+    let handler: crate::a2a::A2aMessageHandler = std::sync::Arc::new(move |agent_id, req| {
+        let st = store_h.clone();
+        let cfg_now = cfg_owned.clone();
+        let ws_now = cwd_owned.clone();
+        Box::pin(async move {
+            let prompt_text = req.message.extract_text();
+            let ctx_id = req.message.context_id.clone();
+            let task = st.create_task(None, ctx_id.as_deref(), req.message.clone(), None);
+
+            let target_sub = agent_id.as_deref().and_then(|aid| {
+                cfg_now
+                    .sub_agents
+                    .iter()
+                    .find(|s| {
+                        s.id.eq_ignore_ascii_case(aid)
+                            && s.execution_mode != crate::agent_manager::ExecutionMode::Disabled
+                    })
+                    .cloned()
+            });
+
+            if let Some(sub) = target_sub {
+                let payload = crate::agent_manager::TaskPayload {
+                    task_id: task.id.clone(),
+                    stage: "A2A_HTTP".to_string(),
+                    objective: prompt_text,
+                    context_summary: String::new(),
+                    expected_output_format: "markdown".to_string(),
+                    parent_draft: None,
+                };
+                let sched = crate::agent_manager::HostExecutionScheduler::from_config(&cfg_now);
+                let res = crate::agent_manager::invoke_sub_agent(&sub, &payload, &cfg_now, &ws_now, &sched).await;
+                return if res.ok {
+                    st.add_artifact(&task.id, crate::a2a::Artifact::text("result", &res.output));
+                    let done = st
+                        .update_status(&task.id, crate::a2a::TaskState::Completed, Some(&res.output))
+                        .unwrap_or(task);
+                    Ok(crate::a2a::SendMessageResponse::from_task(done))
+                } else {
+                    let err_msg = res.error.unwrap_or_else(|| "Sub-agent execution failed".to_string());
+                    let failed = st
+                        .update_status(&task.id, crate::a2a::TaskState::Failed, Some(&err_msg))
+                        .unwrap_or(task);
+                    Ok(crate::a2a::SendMessageResponse::from_task(failed))
+                };
+            }
+
+            let reply = format!("[{}] received: {}", cfg_now.main_agent.name, prompt_text.trim());
+            st.add_artifact(&task.id, crate::a2a::Artifact::text("response", &reply));
+            let done = st
+                .update_status(&task.id, crate::a2a::TaskState::Completed, Some(&reply))
+                .unwrap_or(task);
+            Ok(crate::a2a::SendMessageResponse::from_task(done))
+        })
+    });
+
+    let desired_port = cfg.a2a.local_server_port.clamp(1024, 65535);
+    let (addr, handle) = crate::a2a::A2aHttpServer::bind(
+        &format!("127.0.0.1:{desired_port}"),
+        std::sync::Arc::new(std::sync::Mutex::new(cards_map)),
+        std::sync::Arc::new(std::sync::Mutex::new(main_card)),
+        store,
+        handler,
+        std::sync::Arc::new(std::sync::Mutex::new(token)),
+    )
+    .await?;
+    Ok((addr, handle))
+}
+
 /// 훅 · 작업 폴더 MCP 서버의 승인에 쓰는 실행 환경.
 fn gate_context<'a>(
     settings: &Settings,
@@ -4498,6 +4658,18 @@ async fn check_permission(
         // 삭제 · 작업공간 밖 쓰기 · 연쇄 bash 명령은 넓은 trust 규칙 저장을 허용하지 않는다.
         "cannotRemember": critical || guarded.is_some() || bash_unbounded,
     }));
+    // 18차 QA(2026-12-04, E-03): 비대화형(조종 채널 없음) — 아무도 이 카드에 답할 수 없으므로
+    // 상한(기본 5분)을 기다리지 않고 바로 결정한다. `ask_user`(RC-1)와 같은 단축 경로 —
+    // 결과는 예전의 "상한 경과" 갈래와 정확히 같다(거부, 아래 타임아웃 분기 참고). 시작 배너
+    // ("승인 카드 없이 실행됩니다")가 critical/삭제류에는 거짓이었던 비대칭을 없앤다.
+    if !host_control {
+        renderer.event(&json!({
+            "type": "permission-result",
+            "requestId": request_id,
+            "approved": false,
+        }));
+        return Ok(PermissionDecision::Denied);
+    }
     // 조종 파일에서 응답을 기다린다. `abort-redirect` 가 오면 대기를 풀고 중단.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(settings.interactive_control_timeout_ms);
     // 대기 등록 — 원본 `PendingInteractions`(L-05): 이 카드가 대기 중임을 한 곳에 기록한다.
@@ -5683,6 +5855,40 @@ fn slash_storage_report(cwd: &Path, sub: &str) -> Value {
 pub(crate) mod tests {
     use super::*;
 
+    /// 전체점검 QA(2026-12-04): `agents_config.json`의 로컬 A2A 서버가 CLI/데몬 경로에서도 실제로
+    /// 뜨는지 — 전엔 승인 카드까지는 떴지만 실제로 띄우는 코드가 데스크톱에만 있어 조용히
+    /// 아무 일도 안 일어났다. 직접 `start_local_a2a_server`를 불러 실제 TCP 로 discovery
+    /// 엔드포인트가 응답하는지 확인한다.
+    #[tokio::test]
+    async fn start_local_a2a_server_actually_binds_and_serves_discovery() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ws = std::env::temp_dir().join(format!("connect-local-a2a-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        // 빈 포트를 하나 골라서 쓴다 — `local_server_port`는 `clamp(1024, 65535)`를 거치므로
+        // 0 을 그대로 "OS 가 골라라"로 못 쓴다(그러면 1024 로 밀려 충돌할 수 있다).
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut cfg = crate::agent_manager::AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.a2a.local_server_enabled = true;
+        cfg.a2a.local_server_port = free_port;
+
+        let (addr, handle) = start_local_a2a_server(&cfg, &ws).await.expect("로컬 A2A 서버가 떠야 한다");
+
+        let req = format!("GET /.well-known/agent-card.json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(resp.starts_with("HTTP/1.1 200"), "실제로 응답해야 한다: {resp}");
+        assert!(resp.contains(&cfg.main_agent.name), "discovery 응답에 에이전트 카드가 실려야 한다: {resp}");
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     #[test]
     fn agents_rules_found_in_cwd() {
         let dir = std::env::temp_dir().join("connect-agents-test");
@@ -6211,6 +6417,64 @@ pub(crate) mod tests {
         );
 
         assert!(!crate::storage::path(&dir, "trust.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 18차 QA(2026-12-04, E-03): 비대화형(`host_control: false`) 이고 아무도 답할 수 없을 때,
+    /// `ask_user`(RC-1)엔 있던 "상한을 기다리지 않고 바로 결정" 단축 경로가 `check_permission`
+    /// 에는 없어서, critical/삭제류 명령이 항상 5분(여기선 테스트용으로 짧게 둔 상한) 가득 대기
+    /// 했다 — 시작 배너("승인 카드 없이 실행됩니다")와 실제 동작이 달랐다. 이제는 그 상한을
+    /// 기다리지 않고 즉시 거부(= 상한 경과 시의 기존 결과와 동일)로 끝나야 한다.
+    #[tokio::test]
+    async fn check_permission_decides_immediately_without_host_control_instead_of_waiting_the_full_timeout() {
+        use crate::config::{PermissionMode, RunMode};
+        let dir = std::env::temp_dir().join(format!("connect-e03-chk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control_file = dir.join("control.json");
+        let mut settings = Settings::default();
+        settings.mode = RunMode::Auto;
+        settings.permission_mode = PermissionMode::DangerFullAccess;
+        // 상한을 길게 둔다 — 수정 전이었다면 반드시 이 상한을 다 기다렸을 것, 수정 후에는
+        // 상한과 무관하게 거의 즉시 끝나야 한다(시간으로 "대기 생략"과 "대기함"을 구분).
+        settings.interactive_control_timeout_ms = 20_000;
+        let mut renderer = WebviewRenderer::new(&settings, &None);
+        let mut trust = crate::trust::TrustStore::load(&dir);
+        let mut allow_for_run = false;
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        let tc = ToolCall { id: "tc-1".into(), name: "bash".into(), input: json!({}) };
+        let crit_cmd = json!({ "command": "rm -rf /" });
+
+        let started = std::time::Instant::now();
+        let decision = tokio::time::timeout(
+            Duration::from_secs(10),
+            check_permission(
+                &mut renderer,
+                &control_file,
+                &settings,
+                &tc,
+                &crit_cmd,
+                &mut trust,
+                &mut allow_for_run,
+                &dir,
+                false, // terminal
+                false, // yes
+                false, // json_output
+                &Some("execute".into()),
+                false, // host_control — 아무도 답할 수 없다
+                &mut queue,
+                &cancel_tx,
+            ),
+        )
+        .await
+        .expect("must not block for the full 20s timeout")
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(decision, PermissionDecision::Denied);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "20초 상한을 기다리지 않고 바로 결정했어야 한다 — 실제: {elapsed:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

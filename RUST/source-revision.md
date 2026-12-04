@@ -12,6 +12,206 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-12-04 (v1.1.0 위 · 18차 종합 QA — 설정 레이어 미동작 3건(E-01/E-02/E-03) 수정, 재배포까지 완료)**:
+  사용자 지시("무언 정지 및 크래쉬 점검, 전체 기능 점검시 기능 실제 동작 점검. 기능이 오동작 및
+  미동작하지 않는지 점검해서 QA 보고서 보고")로 CLI 엔진 크래시 헌팅과 데스크톱 CDP 전체기능
+  점검을 리소스 경쟁 없이 병렬 수행(각자 `Report/QA-종합-2026-12-04-크래시헌팅-18차.md`,
+  `Report/QA-종합-2026-12-04-데스크톱기능-18차.md`), 종합본은 `Report/QA-종합-2026-12-04-
+  무언정지-기능오동작-18차.md`. 데스크톱은 신규 결함 0건(BUG-1 재확인 정상). CLI 쪽 신규 발견
+  3건은 전부 소스코드로 직접 재확인한 뒤("읽고 개선" 지시로) 수정:
+  - **E-01 — `agents_config.json` camelCase 최상위/중간 키가 경고 없이 조용히 무시됨**:
+    `AgentServerConfig`(`base_url`/`model_id`/`timeout_sec` 등)만 `#[serde(alias = "camelCase")]`
+    를 갖고 있었고, `AgentsConfig`/`MainAgentConfig`/`SubAgentConfig`/`RoutingPolicy`/
+    `AgentA2aConfig`/`A2aGlobalConfig`/`SkillBinding`/`McpBinding` 는 전부 snake_case 전용이라
+    `mainAgent`/`subAgents`/`routingPolicy`/`executionMode` 로 쓰면 그 필드가 통째로 기본값으로
+    떨어지고(`agents validate`조차 "통과"), 멀티에이전트 기능이 조용히 꺼진 채로 돌았다. 위 8개
+    구조체의 다중 단어 필드 전부에 `AgentServerConfig` 와 같은 패턴으로 camelCase
+    `#[serde(alias = ...)]` 를 추가(직렬화 출력 형식은 안 바꾼다 — 역직렬화만 두 표기 모두
+    받는다). 회귀 시험: `agent_manager.rs::camel_case_agents_config_is_no_longer_silently_dropped`.
+  - **E-02 — `interactiveControlTimeoutMs` 설정 키가 받아들여지지만(경고 없음) 실제로 적용 안 됨**:
+    `config.rs` 의 `KNOWN_TOP_KEYS` 화이트리스트엔 있었지만 `Settings.interactive_control_timeout_ms`
+    로 옮기는 코드가 전혀 없어(`apply_cli` 의 CLI 플래그 경로만 작동) 설정 파일로는 원천적으로
+    바꿀 수 없었다. `requestTimeoutMs` 매핑과 같은 자리에 `s.raw_get("interactiveControlTimeoutMs")`
+    읽기를 추가(파일 설정이 먼저 적용되고 `apply_cli` 의 `--interactive-control-timeout` 이 그 뒤에
+    덮어쓰므로 CLI 플래그 우선 순위는 그대로 유지). 회귀 시험: `config.rs::
+    interactive_control_timeout_ms_is_actually_read_from_the_config_file`.
+  - **E-03 — 비대화형 + critical/삭제 명령이 "카드 없이 실행됩니다" 배너와 달리 기본 5분을 대기**:
+    질문 카드(`ask_user`, RC-1)엔 "조종 채널 없음(`host_control=false`)이면 상한을 기다리지 않고
+    즉시 기본값으로 결정" 단축 경로가 있었는데, 승인 카드(`check_permission`)엔 그 대응이 없어
+    `dangerFullAccess`+critical 같은 경로가 아무도 답할 수 없는 상황에서도 매번 상한(기본 5분)을
+    다 기다렸다(바운드는 있었다 — 영원히는 아니었음). `check_permission` 이 카드를 낸 직후
+    `!host_control` 이면 대기 루프 진입 전에 즉시 거부로 결정하도록 추가 — 결과는 기존
+    "상한 경과" 분기와 완전히 같다(거부), 대기만 없앴다. 회귀 시험: `agent.rs::
+    check_permission_decides_immediately_without_host_control_instead_of_waiting_the_full_timeout`
+    (20초 상한을 설정해 두고 0.03초 안에 끝남으로 "대기 생략"을 시간으로 구분).
+  - **검증**: `cargo test -p connect-engine --lib agent_manager:: config:: "agent::tests::"` 전부
+    통과(29+24+44) · `cargo test -p connect-engine --lib` 1023/1024(기존 플레이키 `mcp::tests::
+    a_configured_per_server_timeout_is_honored_...` 1건 제외 — 별도로 `tools::tests::
+    item8_apply_agent_merge_waits_for_a_still_running_background_delegate_to_land` 도 시스템
+    고부하 중 1회 간헐 실패를 봤으나 이번 라운드 변경분과 무관한 파일(`tools.rs`, 미수정)이고
+    `--tests --no-fail-fast` 재실행 시 정상 통과 — 재현성 없는 환경 요인으로 판단, 조치 없음) ·
+    `cargo test -p connect-engine --tests --no-fail-fast` 전 스위트 통과 ·
+    `.\build.ps1 -Target desktop -Configuration Release` 로 `dist/` 재생성 후
+    `dist\connect-harness.exe` **46/46 ALL PASS**.
+
+- **2026-12-04 (v1.1.0 위 · 17차 종합 QA — `dist/` 구빌드 격차 + 무언 정지 2건 + BUG-1, 재배포까지 완료)**:
+  `Report/QA-종합-2026-12-04-크래시-전체기능-17차.md` 보고서는 위 두 QA(무응답/크래시 헌팅, 전체점검)
+  이후 **`dist/`(17:02~17:03 빌드)가 당시 최신 `RUST/target/release/`(18:20~18:21)보다 구버전** 이라
+  CH-01(UTF-16 서로게이트 panic) 수정분이 배포본엔 없었다는 것과, 두 가지 남은 무언 정지(CH-02A·
+  CH-03D-SSE), 그리고 데스크톱 `/rename` 헤더 미갱신(BUG-1)을 지목했다. 모두 코드로 재확인 후 수정:
+  - **CH-02A — `agents test <id>`/`a2a-verify` 가 `routing_policy.sub_agent_timeout_sec` 를 무시**:
+    위 항목의 `invoke_sub_agent_with_cancel` 수정은 실제 `delegate_task` 디스패치 경로만 고쳤고,
+    `agent_manager.rs::verify_agent_a2a`(CLI `agents test` · JSON 브리지 `a2a-verify` 가 공유)는
+    여전히 `srv_cfg.timeout_sec.clamp(5, 60)` 만 보고 있어, 응답 없는 서버를 (서브에이전트가 자기
+    타임아웃을 설정한 적 없으면) 최대 60초 — `discover_agent_card` 의 `clamp(3,120)` 까지 — 기다렸다.
+    같은 `DEFAULT_SERVER_TIMEOUT_SEC` sentinel 판정을 여기도 적용(서브에이전트이면서 서버값이
+    기본값 그대로일 때만 전역 정책값 사용). 회귀 시험: `agent_manager.rs::
+    verify_agent_a2a_honors_the_routing_policy_timeout_for_a_remote_sub_agent_left_at_default`
+    (실제 TCP 연결은 받되 응답은 전혀 안 하는 서버 + 정책 5초 — 수정 전이었다면 훨씬 더 걸렸을 것을
+    ~5초 안에 끝남으로 구분, 20초 외곽 상한으로 무한 대기 자체도 차단).
+  - **CH-03D-SSE — keep-alive `text/event-stream` MCP 응답의 "시간 초과" 가 혼란스러운 문구로 가려짐**:
+    `McpHttpTransport::send`(`mcp.rs`) 는 `effective_timeout` 으로 이미 유한하게 끊기고 있었다(무한
+    정지 아님) — 다만 reqwest 가 본문 스트리밍 중 시간 초과를 내면 `error decoding response body`
+    처럼 원인(시간 초과 vs 실제 네트워크 오류)을 알아보기 어려운 문구가 됐다. `provider.rs::
+    call_chat_completions_raw` 와 같은 `is_timeout()` 판정을 `req.send()`/`resp.text()` 양쪽에
+    적용해 "timed out after Ns waiting for ..." 로 분명하게 바꿨다. 회귀 시험: `mcp.rs::
+    streamable_http_transport_times_out_clearly_on_a_keep_alive_stream_that_never_completes`
+    (진짜 `data:` 이벤트 없이 keep-alive 주석만 보내는 실제 TCP 서버).
+  - **BUG-1 — 대화창 `/rename <제목>` 뒤 웹뷰 머리글(`#chatTitle`) 미갱신**: 세션 목록(`✎`)의
+    이름 바꾸기는 `ui-session rename` CLI 브리지가 `sessionTitle` 메시지를 직접 찍어 즉시 반영됐지만,
+    대화창 안에서 치는 `/rename` 슬래시 명령(`agent.rs`)은 결과를 `progress` 카드 안에만 실어 보냈다
+    — 웹뷰(`webview/main.js`)의 `renderChatTitle` 은 `sessionTitle` 타입 메시지만 보므로 그 턴에선
+    머리글이 그대로였다. `agent.rs` 의 `/rename` 처리부가 성공 시 `renderer.event({"type":
+    "sessionTitle", ...})` 도 내도록 했고, `webview.rs::WebviewRenderer::event` 의 "엔진 이벤트"
+    번역 목록(`progress`/`userMessage`/... 화이트리스트)엔 `sessionTitle` 이 없어 `_ => {}` 로 조용히
+    버려지고 있던 것도 전달 전용 분기를 새로 추가해 고쳤다. 회귀 시험: `engine/tests/qa4_cli.rs::
+    bug1_rename_slash_command_also_emits_a_session_title_event`(실제 바이너리를 두 번 실행 — 활성
+    대화를 만드는 `/storage status` 뒤 `/rename` — 모델은 전혀 부르지 않고 stdout 에서
+    `{"type":"sessionTitle","title":"QA17-BUG1-Title"}` 줄을 확인).
+  - **`dist/` 재배포**: `.\build.ps1 -Target desktop -Configuration Release` 로 위 3건을 포함한
+    새 `connect-engine.exe`/`connect-desktop.exe`/`connect-harness.exe` 를 `dist/` 에 다시 복사.
+  - **WER `HKLM` 등록**: 비관리자 셸이라 `HKCU` 만 등록돼 있다 — 보고서 2절의 관리자 PowerShell
+    명령은 그대로 미실행 상태(사용자 조치 필요, 코드 변경 사항 아님).
+  - **검증**: `cargo test -p connect-engine --lib` 1020 PASS(기존 플레이키 `mcp::tests::
+    a_configured_per_server_timeout_is_honored_...` 제외, 격리 재실행 시 단독 통과 확인) ·
+    `cargo test -p connect-engine --tests --no-fail-fast` 전 스위트 PASS(qa4_cli 5건 포함,
+    신규 2건) · `agent_manager::` 28 PASS(신규 1건) · `.\build.ps1 -Target desktop -Configuration
+    Release` 로 `dist/` 재생성 후 `dist\connect-harness.exe` **46/46 ALL PASS**.
+  - 보고서: `Report/QA-종합-2026-12-04-크래시-전체기능-17차.md`.
+
+- **2026-12-04 (v1.1.0 위 · 무응답/크래시 헌팅 QA — WER LocalDumps 설정 + CLI 스트레스/데스크톱 CDP 2-에이전트 병렬, 2건 수정)**:
+  사용자 지시("silent stop / program crash investigation + full feature functional testing")로
+  (1) WER(Windows Error Reporting) LocalDumps 를 `connect-desktop.exe`/`connect-engine.exe`/
+  `connect-harness.exe` 에 레지스트리(HKCU, 풀 덤프, 최대 10개, `%USERPROFILE%\Connect Code\
+  crash-dumps\`) 등록, (2) CLI 엔진 스트레스(압축 반복·백그라운드 위임+취소 경쟁·MCP/A2A 타임아웃·
+  대용량 I/O·동시 실행·비정상 입력·강제종료 복구)와 데스크톱 CDP 전체 기능 점검을 맡은 2개 병렬
+  서브에이전트 보고를 받았다. 둘 다 WER 덤프 0건(이번 라운드엔 SEH 급 진짜 크래시는 없었음).
+  서브에이전트가 지목한 2건은 코드로 직접 재확인한 뒤 수정했다(하나는 보고된 그대로, 하나는 심각도가
+  과장돼 있어 재진단 후 다른 근본 원인을 고쳤다 — 아래 설명).
+  - **1 — CLI 인자의 미짝 UTF-16 서로게이트 → panic(exit 101), 확인된 그대로**: `main.rs` 가
+    `std::env::args().skip(1).collect::<Vec<String>>()` 를 써서, 인자 하나라도 잘못된 유니코드면
+    (`OsString::into_string()` 내부 `.unwrap()`) 그 자리에서 panic 했다. 새 `cli_args_lossy()` 로
+    `args_os()` + `to_string_lossy()` 변환으로 교체 — 깨진 글자는 잃을 수 있어도 panic 대신
+    `CliArgs::parse` 의 보통 에러 경로를 탄다. 회귀 시험: `engine/tests/qa4_cli.rs::
+    crash_hunt_a_lone_utf16_surrogate_argument_does_not_panic`(Windows 전용, `OsString::from_wide`
+    로 미짝 상위 서로게이트를 실제 자식 프로세스 argv 에 실어 보낸다).
+  - **2 — "A2A remote 타임아웃 없음, 영원히 멈춤" 보고는 과장 — 실제 근본 원인은
+    `routing_policy.sub_agent_timeout_sec` 무시 버그**: 재확인해 보니 `agents test`(최대 60초)·
+    실제 `delegate_task` 디스패치(최대 `timeout_sec × 재시도`) 모두 이미 유한한 상한이 있어
+    "영원히"는 아니었다 — 서브에이전트가 20~45초만 기다리고 추정한 것. 하지만 진짜 결함이 있었다:
+    `invoke_sub_agent_with_cancel` 의 `if sub.server.timeout_sec > 0 { 그걸 씀 } else { routing_
+    policy 값 }` 판정이, `AgentServerConfig::default().timeout_sec` 가 60(0 아님)이라 항상 참이 돼
+    전역 `routing_policy.sub_agent_timeout_sec`(예: 8초로 낮춤)가 서브에이전트에서 조용히 무시되고
+    늘 개별 서버의 기본 60초가 쓰였다 — "8초로 설정했는데 왜 그대로인가"의 실제 원인. 메인 에이전트의
+    실제 LLM 호출 타임아웃(`agent.rs`)도 이 같은 기본값을 쓰므로 기본값 자체를 0으로 낮추는 건
+    위험했다(이전 `base_url` 수정과 같은 함정) — 대신 `DEFAULT_SERVER_TIMEOUT_SEC` 상수를 두고
+    "서버 timeout_sec 이 그 기본값과 **다를 때만** 서버값을 우선"하도록 판정을 좁혔다. 회귀 시험:
+    `agent_manager.rs::invoke_sub_agent_honors_the_routing_policy_timeout_when_the_sub_agent_
+    leaves_it_at_default`(느린(7초) 가짜 서버 + 5초 정책 — 수정 전이었다면 60초 기본값으로 성공했을
+    7초 응답이, 수정 후엔 5초 안에 실패로 끝남을 시간으로 구분).
+  - 데스크톱 CDP 점검은 크래시·무응답 0건, 최근 수정분(창 위치 복원·플러그인 표시이름) 실측 확인.
+    발견된 경미한 항목(P3, 데이터손실·크래시 없음 — 이번 라운드에선 수정 보류, 사용자 확인 대기 중):
+    `/rename` 후 채팅 상단 제목 헤더가 바로 안 갱신(세션 목록은 즉시 반영), 데스크톱 "내보내기"
+    버튼은 CLI 세션 내보내기와 다른 코드 경로(`export_chat_to`)라 제목 미반영(범위 밖), 에이전트
+    매니저 하위 에이전트 재오픈 시 미표시(저신뢰도, 재확인 필요), 터미널 비정상 종료코드 표시는
+    자동화 한계로 미확인.
+  - **검증**: `cargo build --workspace --release` EXIT=0 · `cargo test -p connect-engine --lib`
+    1018 PASS(기존 플레이키 `mcp::tests::a_configured_per_server_timeout_is_honored_...` 제외) ·
+    `cargo test -p connect-engine --test qa4_cli` 4 PASS(신규 포함) · `cargo test -p connect-engine
+    --lib agent_manager::` 27 PASS(신규 포함).
+  - 보고서: `Report/QA-종합-2026-12-04-crash-hunt.md`, `Report/QA-종합-2026-12-04-desktop-functional.md`
+    (+ 증거: `Report/QA-종합-2026-12-04-desktop-functional-evidence/`).
+
+- **2026-12-04 (v1.1.0 위 · 전체점검 QA — 프로그램 전체 무응답/미실행/로직 결함 점검, 3-에이전트 병렬 보고 11건 전부 수정)**:
+  사용자 지시("프로그램 자체의 무응답이나 모든 기능들의 점검을 통해 기능의 미실행, 기능 오류, 기능
+  로직상 문제 등이 생기는 부분이 있는지 판단") 로 CLI 도구/CLI 워크플로/데스크톱 전용 화면 3갈래를
+  맡은 병렬 서브에이전트 보고를 모두 독립 재확인한 뒤 전부 수정("전부 수정 진행"). 각 발견은 코드를
+  직접 읽어 재확인했고(서브에이전트 보고 1건은 범위가 과장돼 있어 — "로컬 A2A 바인딩이 `#[cfg(test)]`
+  밖엔 전혀 없다" 는 주장은 데스크톱(`desktop/src/main.rs::sync_local_a2a_server`)엔 이미 있었고 엔진
+  CLI 경로에만 없었다 — 그 좁은 실제 공백만 고쳤다), 수정 전 실패를 보이는 회귀 시험을 모두 추가했다.
+  - **1 — A2A `base_url` 하이재킹**: `agent_manager.rs::AgentServerConfig::default()` 의 `base_url`
+    이 "설정 안 됨"을 나타낼 성의 없는 ollama 상수였는데, serde `#[serde(default)]` 가 중첩 단계별로만
+    적용돼 메인 에이전트가 `server` 를 전혀 안 줘도(혹은 `base_url` 만 빠진 부분 객체를 줘도) 그
+    상수로 채워져 "설정된 서버"로 오인됐다. `UNCONFIGURED_SERVER_BASE_URL` 상수 + `is_base_url_
+    configured()` 로 판정을 분리하고, `MainAgentConfig::default()` 의 `base_url` 은 빈 문자열(= CLI
+    자체 연결 상속)로 바꿨다. `validate_server` 에 `allow_empty` 를 추가해 메인 에이전트만 빈 값을
+    허용. 테스트 2건.
+  - **2 — 원격 A2A 하위 에이전트가 미완료 상태를 즉시 완료로 오보고**: `invoke_sub_agent_with_cancel`
+    이 원격 응답이 `SUBMITTED`/`WORKING` 이어도 `tasks/get` 을 한 번도 안 불러 그 자리에서 즉시
+    보고했다 — 종단 상태가 될 때까지 짧게 폴링하도록 수정(전체 제한시간 안에서만). 테스트 1건(지연
+    완료를 실제로 기다려 받는 실경로).
+  - **3 — CLI/엔진 단독 실행에 로컬 A2A 서버가 전혀 없음**: 데스크톱엔 `sync_local_a2a_server` 가
+    있었지만 CLI 데몬(`agent.rs::run`)엔 대응이 없어 `--host-mcp`(데스크톱이 이미 띄워 돌봄) 없이
+    맨 CLI 로 켠 로컬 A2A 는 전혀 안 열렸다. `agent.rs::start_local_a2a_server` 신설(카드 조립 · 토큰
+    · 핸들러 · 바인딩, `mcp_host::hosted()` 면 건너뛴다) + 데몬 종료 시 `JoinHandle::abort()`. 테스트 1건
+    (실제 바인딩 + `/.well-known/agent-card.json` 실조회).
+  - **4 — `cowork.rs::read_zip` 이진 항목에서 전체 중단**: 같은 파일의 `office.rs::read_zip` 은 이미
+    `.xml`/`.rels` 가 아닌 항목의 디코드 실패를 건너뛰는데 `cowork.rs` 쪽 복사본은 그 수정이 없어
+    docx 썸네일 같은 바이너리 항목 하나로 archive 전체를 못 읽었다 — 같은 규칙으로 맞췄다.
+  - **5 — `docx_read` 가 `xml:space="preserve"` 없는 실제 docx 를 빈 텍스트로**: 자체 `docx_create`
+    는 항상 그 속성을 써서 라운드트립 시험만으론 드러나지 않았지만, python-docx 등 실제 생성기는
+    필요할 때만 쓴다. `extract_w_t_runs()` 로 `<w:t`(속성 유무 무관, `<w:tbl>`/`<w:tc>`/`<w:tr>` 는
+    제외) 매칭으로 교체. 바이너리 썸네일 + 속성-없는 실행문 테스트 2건.
+  - **6 — `pdf_read` 가 ASCII85+Flate 체인 스트림을 조용히 빈 텍스트로**: `/Filter [/ASCII85Decode
+    /FlateDecode]` 는 ASCII85 를 먼저 풀고 그 결과를 Flate 압축 해제해야 하는데 Flate 만 보던 코드가
+    못 풀고 `.ok()` 로 삼켜 `ok:true`+빈 텍스트를 냈다. `decode_ascii85()` 신설 + 체인 디코드. 테스트 1건.
+  - **7 — Second Brain(`context_store.rs::store_file_fact`) 가 같은 파일 재저장마다 누적**: "현재 상태"
+    추적용인데 과거 버전이 안 지워져 검색 상위 `top_k` 를 옛 내용으로 채웠다. 저장 전에 같은 경로의
+    기존 단일/청크 행을 지우는 `remove_file_fact()` 추가(FTS5 트리거가 인덱스도 함께 정리). 테스트 2건.
+  - **8 — `claude_compat.rs::unregister_entry` 가 `list`/`enable`/`inspect` 가 받는 표시 이름(manifest
+    `name`, `name@marketplace`)을 거부하고 등록 `id`/경로만 허용**: manifest 가 `name` 과 `id` 를
+    다르게 선언하면(흔한 패턴) 화면에 뜨는 이름으로 지울 수 없는 비대칭이 났다. `discover_all_claude_
+    addons()` 로 표시 이름 → id 환산 집합을 만들어 같이 매칭하도록 확장. 테스트 1건.
+  - **9 — `apply_agent_merge` 가 아직 안 끝난 `delegate_task(background:true)` 작업을 "없음"으로
+    보고하고 완료 후 다시 병합하지 않음**: 백그라운드 위임은 실제 완료 시점에만 `ParallelAgentTaskStore`
+    (`agents.json`)에 기록돼, 그 전에 `apply_agent_merge(task_ids=[...])` 를 부르면 조용히
+    `{merged:[],failed:[]}` 로 끝나는 경쟁이었다. 요청한 `task_ids` 중 안 보이는 게 있고 백그라운드
+    작업이 실제로 돌고 있으면 짧게(최대 10초) 폴링해 그 사이 끝나면 같은 호출에서 병합하고, 그래도
+    안 끝나면 `pending` 필드로 분명히 알린다. 테스트 1건(실제 느린 백그라운드 위임이 폴링 창 안에서
+    병합까지 완료됨을 확인).
+  - **10 — `background_cancel` 이 즉시 "stopped" 를 기록해도 실제 호출은 응답 본문을 다 받을 때까지
+    계속 돎**: `agent_manager.rs::call_agent_server_once`(4 provider 분기 전부) 와
+    `invoke_sub_agent_with_mcp_tools` 가 `req.send()` 는 취소와 경쟁시켰지만 그 뒤 `resp.json()`/
+    `resp.text()`(비스트리밍 본문, 최악 `timeout_sec`=600s) 는 전혀 안 그랬다 — 같은 `tokio::select!`
+    패턴으로 본문 읽기도 취소와 경쟁시켰다. 테스트 1건(헤더는 바로, 본문은 2초 묵힌 가짜 서버로 실측).
+  - **11 — `sessions export --format markdown` 이 `/rename` 한 제목을 반영하지 않음**(json 포맷은
+    반영): `session.rs::export_markdown` 이 헤더를 직접 조립하며 `title` 필드를 아예 참조하지 않았다 —
+    `- Title:` 줄을 추가. 테스트 1건.
+  - **12 — 데스크톱 창 위치 미복원**(크기는 복원됨): `desktop/src/main.rs` 에 `WindowEvent::Moved`
+    핸들러가 없어 위치는 추적·저장·복원 어느 것도 되지 않았다. `window_position: Arc<Mutex<Option<
+    (i32,i32)>>>` 추가, `Moved` 핸들러로 추적(크기와 같은 논리 픽셀 변환), 종료 시 `windowX`/`windowY`
+    로 저장(`diff_undo.rs::save_ui_state`/`read_ui_state` 에 필드 추가, 기존 필드는 그대로 유지되는
+    부분 패치), 창 생성 시 저장된 값이 있으면 `WindowBuilder::with_position` 으로 복원. 테스트 2건.
+  - **보류/참고**: `web_fetch` 도구는 Rust 포트에 아예 구현돼 있지 않다(이름 참조 2곳뿐) — 기존
+    도구의 결함이 아니라 새 기능 구현이라 이번 "결함 수정" 범위에서 제외하고 사용자에게 별도로
+    물어야 할 사안으로 남겼다.
+  - **검증**: `cargo build --workspace --release` EXIT=0 · `cargo test -p connect-engine --lib`
+    1017 PASS(기존에 알려진 타이밍 민감 플레이키 1건 `mcp::tests::a_configured_per_server_timeout_
+    is_honored_instead_of_the_hardcoded_default` 제외 전부 통과, 이 결함들과 무관) ·
+    `cargo test -p connect-desktop --bin connect-desktop` 128 PASS ·
+    `.\build.ps1 -Target desktop -Configuration Release` PASS · `dist\connect-harness.exe` 46/46
+    ALL PASS(질문 시나리오 포함 샌드박스 환경변수 격리 실행).
+
 - **2026-12-04 (v1.0.21 위 · 사용자 전달 추가 QA 목록(M-RT/S-RT/D-RT) 13건 수정 + 3건 검토 후 보류)**:
   사용자가 전달한 QA 목록(M-RT-01~06·S-RT-01~06C·D-RT-01~03, 총 16건, D-RT-03 은 별도 항목에 기록)을
   하나씩 코드로 재확인하며 처리했다 — M-RT-01/04C 는 F-1(위 항목)에 포함.

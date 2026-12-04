@@ -19,7 +19,7 @@ fn main() {
         .enable_all()
         .build()
     {
-        Ok(rt) => match rt.block_on(run(std::env::args().skip(1).collect())) {
+        Ok(rt) => match rt.block_on(run(cli_args_lossy())) {
             // 실행이 오류로 끝났으면 1, 모델 치환 미허용이면 2, 정상 종료는 0.
             Ok(()) => {
                 if agent::RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -48,6 +48,17 @@ fn main() {
         .unwrap_or_else(|e| e.into_inner())
         .stop_all();
     std::process::exit(code);
+}
+
+/// 전체점검 QA(2026-12-04, crash-hunt): `std::env::args()`는 인자 하나라도 잘못된 유니코드
+/// (예: 미짝 UTF-16 서로게이트)면 그 자리에서 panic(exit 101)한다 — `args_os()` + 손실 허용
+/// 변환으로 바꿔, 깨진 인자는 글자를 잃을 수 있어도 최소한 panic 없이 파싱 단계(`CliArgs::parse`)
+/// 까지 넘어가 사람이 읽을 수 있는 에러로 처리되게 한다.
+fn cli_args_lossy() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
 }
 
 async fn run(argv: Vec<String>) -> anyhow::Result<()> {

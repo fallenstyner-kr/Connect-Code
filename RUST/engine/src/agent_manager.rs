@@ -83,26 +83,53 @@ pub struct AgentServerConfig {
     pub timeout_sec: u64,
 }
 
+/// 서브에이전트가 자기 서버를 전혀 지정하지 않았을 때 쓰는 최후 수단 기본값 — 메인 에이전트의
+/// "설정 안 됨" 판정(아래 `is_base_url_configured`)은 이 값도 "설정 안 됨"으로 본다.
+pub const UNCONFIGURED_SERVER_BASE_URL: &str = "http://127.0.0.1:11434/v1";
+
+/// `AgentServerConfig::default().timeout_sec` — 메인 에이전트는 이 값을 실제 LLM 호출의
+/// 요청 타임아웃(ms 환산, `agent.rs`)으로 그대로 쓰므로 0으로 낮출 수 없다. 서브에이전트
+/// 쪽에서 "이 값 그대로면 명시적으로 설정한 적 없다"는 판정에 쓴다(아래
+/// `invoke_sub_agent_with_cancel`) — `UNCONFIGURED_SERVER_BASE_URL` 과 같은 종류의 sentinel.
+pub const DEFAULT_SERVER_TIMEOUT_SEC: u64 = 60;
+
 impl Default for AgentServerConfig {
     fn default() -> Self {
         AgentServerConfig {
             provider_type: "openai_compatible".to_string(),
-            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            base_url: UNCONFIGURED_SERVER_BASE_URL.to_string(),
             api_key_ref: String::new(),
             model_id: String::new(),
             temperature: 0.2,
             top_p: 1.0,
             max_tokens: 4096,
             context_window: 32768,
-            timeout_sec: 60,
+            timeout_sec: DEFAULT_SERVER_TIMEOUT_SEC,
         }
+    }
+}
+
+impl AgentServerConfig {
+    /// 전체점검 QA(2026-12-04): `base_url`이 비어 있거나 서브에이전트용 최후 수단 기본값
+    /// (`UNCONFIGURED_SERVER_BASE_URL`, ollama `127.0.0.1:11434`)이면 "설정 안 됨"이다.
+    /// `agents_config.json`에서 `main_agent.server` 전체 또는 `server.base_url`만 빠진 경우
+    /// 둘 다 이 기본값으로 떨어지므로(serde 중첩 `#[serde(default)]`는 레벨마다 독립적으로
+    /// 적용돼, 바깥쪽 `MainAgentConfig::default()`의 빈 문자열을 안쪽 `AgentServerConfig`의
+    /// 기본값이 가린다) 문자열 자체로도 판정해야 한다 — 그래서 메인 에이전트 서버를 전혀
+    /// 설정하지 않은 `agents_config.json`(서브에이전트만 있는 경우 포함)이 CLI 자체
+    /// `--base-url`/설정을 무시하고 ollama 로 하이재킹하는 걸 막는다.
+    pub fn is_base_url_configured(&self) -> bool {
+        let trimmed = self.base_url.trim();
+        !trimmed.is_empty() && trimmed != UNCONFIGURED_SERVER_BASE_URL
     }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SkillBinding {
+    #[serde(alias = "skillId")]
     pub skill_id: String,
+    #[serde(alias = "sourcePath")]
     pub source_path: String,
     pub enabled: bool,
     pub priority: u32,
@@ -122,9 +149,10 @@ impl Default for SkillBinding {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct McpBinding {
+    #[serde(alias = "serverName")]
     pub server_name: String,
     pub purpose: String,
-    #[serde(default)]
+    #[serde(default, alias = "allowedTools")]
     pub allowed_tools: Vec<String>,
     pub enabled: bool,
 }
@@ -144,11 +172,16 @@ impl Default for McpBinding {
 #[serde(default)]
 pub struct AgentA2aConfig {
     pub enabled: bool,
-    pub transport: String,        // "a2a_local" | "a2a_remote"
-    pub endpoint_url: String,     // remote A2A server base URL or a2a-stub://...
+    pub transport: String, // "a2a_local" | "a2a_remote"
+    #[serde(alias = "endpointUrl")]
+    pub endpoint_url: String, // remote A2A server base URL or a2a-stub://...
+    #[serde(alias = "protocolBinding")]
     pub protocol_binding: String, // "JSONRPC" | "HTTP+JSON"
-    pub agent_card_url: String,   // optional override; empty -> {endpoint_url}/.well-known/agent-card.json
-    pub auth_ref: String,         // "" | "env:VAR" | "keychain:id"
+    #[serde(alias = "agentCardUrl")]
+    pub agent_card_url: String, // optional override; empty -> {endpoint_url}/.well-known/agent-card.json
+    #[serde(alias = "authRef")]
+    pub auth_ref: String, // "" | "env:VAR" | "keychain:id"
+    #[serde(alias = "verifyCardOnCall")]
     pub verify_card_on_call: bool,
 }
 
@@ -170,13 +203,18 @@ impl Default for AgentA2aConfig {
 #[serde(default)]
 pub struct A2aGlobalConfig {
     pub enabled: bool,
+    #[serde(alias = "verifyCardsBeforeDispatch")]
     pub verify_cards_before_dispatch: bool,
+    #[serde(alias = "localServerEnabled")]
     pub local_server_enabled: bool,
+    #[serde(alias = "localServerPort")]
     pub local_server_port: u16,
+    #[serde(alias = "recordTaskLog")]
     pub record_task_log: bool,
     /// BUG-112: 기본은 꺼짐(기존 연동과 100% 호환) — 켜면 로컬 서버가 discovery(`/.well-known/...`)
     /// 외의 모든 요청에 `Authorization: Bearer <토큰>` 일치를 요구한다. 토큰 값 자체는 평문
     /// 설정 파일에 두지 않고 `SecretStore`(`a2a-local-token` 키)에 둔다.
+    #[serde(alias = "requireToken")]
     pub require_token: bool,
 }
 
@@ -196,9 +234,13 @@ impl Default for A2aGlobalConfig {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct RoutingPolicy {
+    #[serde(alias = "maxParallelSubAgents")]
     pub max_parallel_sub_agents: usize,
+    #[serde(alias = "fallbackToMainOnSubError")]
     pub fallback_to_main_on_sub_error: bool,
+    #[serde(alias = "subAgentTimeoutSec")]
     pub sub_agent_timeout_sec: u64,
+    #[serde(alias = "serializeSameHostDifferentModels")]
     pub serialize_same_host_different_models: bool,
 }
 
@@ -220,8 +262,10 @@ pub struct MainAgentConfig {
     pub name: String,
     pub role: String,
     pub description: String,
+    #[serde(alias = "systemPrompt")]
     pub system_prompt: String,
     pub skills: Vec<SkillBinding>,
+    #[serde(alias = "mcpBindings")]
     pub mcp_bindings: Vec<McpBinding>,
     pub a2a: AgentA2aConfig,
     pub server: AgentServerConfig,
@@ -241,7 +285,13 @@ impl Default for MainAgentConfig {
             skills: Vec::new(),
             mcp_bindings: Vec::new(),
             a2a: AgentA2aConfig::default(),
-            server: AgentServerConfig::default(),
+            // 전체점검 QA(2026-12-04): `AgentServerConfig::default()`의 `base_url`은 서브에이전트
+            // 용 최후 수단 기본값(ollama `127.0.0.1:11434`)인데, 메인 에이전트에선 "설정
+            // 안 됨"의 기준이 빈 문자열이다(`agent.rs`가 비어 있으면 CLI 자체 `--base-url`/
+            // 설정을 그대로 쓴다) — 그 기본값을 그대로 쓰면 `agents_config.json`에 서브
+            // 에이전트만 있고 메인 에이전트 서버는 전혀 설정하지 않아도 "설정됨"으로 보여,
+            // 실제 연결을 무시하고 ollama 로 하이재킹했다(메인 대화 전체가 깨짐).
+            server: AgentServerConfig { base_url: String::new(), ..AgentServerConfig::default() },
         }
     }
 }
@@ -252,12 +302,17 @@ pub struct SubAgentConfig {
     pub id: String,
     pub name: String,
     pub role: String,
+    #[serde(alias = "executionMode")]
     pub execution_mode: ExecutionMode,
+    #[serde(alias = "executionStage")]
     pub execution_stage: ExecutionStage,
     pub description: String,
+    #[serde(alias = "systemPrompt")]
     pub system_prompt: String,
+    #[serde(alias = "maxRetries")]
     pub max_retries: u32,
     pub skills: Vec<SkillBinding>,
+    #[serde(alias = "mcpBindings")]
     pub mcp_bindings: Vec<McpBinding>,
     pub a2a: AgentA2aConfig,
     pub server: AgentServerConfig,
@@ -285,11 +340,15 @@ impl Default for SubAgentConfig {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AgentsConfig {
+    #[serde(alias = "schemaVersion")]
     pub schema_version: String,
     pub enabled: bool,
+    #[serde(alias = "routingPolicy")]
     pub routing_policy: RoutingPolicy,
     pub a2a: A2aGlobalConfig,
+    #[serde(alias = "mainAgent")]
     pub main_agent: MainAgentConfig,
+    #[serde(alias = "subAgents")]
     pub sub_agents: Vec<SubAgentConfig>,
 }
 
@@ -517,7 +576,10 @@ pub fn validate_agents_config(cfg: &AgentsConfig) -> Result<(), Vec<String>> {
             &format!("Unsupported schema_version: '{}' (expected '{SCHEMA_VERSION}')", cfg.schema_version),
         ));
     }
-    validate_server("main_agent", &cfg.main_agent.server, &mut errors);
+    // 전체점검 QA(2026-12-04): 메인 에이전트는 서버를 안 지정해도(빈 base_url) 유효하다 — CLI 자체
+    // 연결을 그대로 쓴다는 뜻이다(`agent.rs::is_base_url_configured`). 서브에이전트는 그런
+    // 자동 상속 경로가 없어 빈 값이면 그대로 무효다(기존 규칙 유지).
+    validate_server("main_agent", &cfg.main_agent.server, true, &mut errors);
     validate_mcp_bindings("main_agent", &cfg.main_agent.mcp_bindings, &mut errors);
     validate_a2a_config("main_agent", &cfg.main_agent.a2a, false, &mut errors);
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -549,7 +611,7 @@ pub fn validate_agents_config(cfg: &AgentsConfig) -> Result<(), Vec<String>> {
         let is_remote_a2a = sub.a2a.transport.eq_ignore_ascii_case("a2a_remote");
         if sub.execution_mode != ExecutionMode::Disabled {
             if !is_remote_a2a {
-                validate_server(&sub.id, &sub.server, &mut errors);
+                validate_server(&sub.id, &sub.server, false, &mut errors);
             }
             validate_mcp_bindings(&sub.id, &sub.mcp_bindings, &mut errors);
             validate_a2a_config(&sub.id, &sub.a2a, true, &mut errors);
@@ -608,7 +670,7 @@ fn validate_a2a_config(
     }
 }
 
-fn validate_server(agent_id: &str, srv: &AgentServerConfig, errors: &mut Vec<String>) {
+fn validate_server(agent_id: &str, srv: &AgentServerConfig, allow_empty: bool, errors: &mut Vec<String>) {
     let allowed = ["openai_compatible", "ollama_native", "anthropic", "gemini"];
     if !allowed.contains(&srv.provider_type.as_str()) {
         errors.push(crate::i18n::tr(
@@ -617,7 +679,9 @@ fn validate_server(agent_id: &str, srv: &AgentServerConfig, errors: &mut Vec<Str
         ));
     }
     let url = srv.base_url.trim();
-    if url.is_empty()
+    if url.is_empty() && allow_empty {
+        // 메인 에이전트의 "설정 안 됨" — CLI 자체 연결을 그대로 쓴다. 유효하다.
+    } else if url.is_empty()
         || !(url.starts_with("http://")
             || url.starts_with("https://")
             || url.starts_with("stub://"))
@@ -1997,13 +2061,24 @@ pub async fn verify_agent_a2a(
     let result = if a2a_cfg.transport.eq_ignore_ascii_case("a2a_remote") {
         let bearer = resolve_api_key(&a2a_cfg.auth_ref, cwd)
             .or_else(|| resolve_api_key(&srv_cfg.api_key_ref, cwd));
+        // 17차 QA(2026-12-04, CH-02A): `agents test <id>`/`a2a-verify` 가 `srv_cfg.timeout_sec`
+        // 만 보고 `routing_policy.sub_agent_timeout_sec` 는 전혀 보지 않아, 서브에이전트가 자기
+        // 타임아웃을 설정한 적 없어도(기본값 60 그대로) 항상 60초(나아가 discover_agent_card 의
+        // `clamp(3,120)` 까지)를 기다렸다 — `invoke_sub_agent_with_cancel` 과 같은 sentinel 판정을
+        // 여기에도 적용해, 서브에이전트에서는 기본값일 때 전역 정책값을 쓴다.
+        let timeout_sec = if !is_main && srv_cfg.timeout_sec == DEFAULT_SERVER_TIMEOUT_SEC {
+            cfg.routing_policy.sub_agent_timeout_sec
+        } else {
+            srv_cfg.timeout_sec
+        }
+        .clamp(5, 60);
         crate::a2a::A2aClient::verify_endpoint(
             agent_id,
             &a2a_cfg.endpoint_url,
             &a2a_cfg.agent_card_url,
             &a2a_cfg.protocol_binding,
             bearer.as_deref(),
-            srv_cfg.timeout_sec.clamp(5, 60),
+            timeout_sec,
         )
         .await
     } else {
@@ -2228,7 +2303,12 @@ pub async fn invoke_sub_agent_with_cancel(
         };
     }
 
-    let timeout_sec = if sub.server.timeout_sec > 0 {
+    // 전체점검 QA(2026-12-04, crash-hunt): `AgentServerConfig::default().timeout_sec` 가
+    // 0이 아니라 60이라 `sub.server.timeout_sec > 0` 가 늘 참이었다 — 서브에이전트가 자기
+    // 타임아웃을 전혀 설정하지 않았어도(= 기본값 그대로) 항상 그 60초를 썼고,
+    // `routing_policy.sub_agent_timeout_sec`(전역 설정, 예: 8초로 낮춤)는 조용히 무시됐다.
+    // 기본값과 같을 때만 "설정 안 됨"으로 보고 전역 정책값을 쓴다.
+    let timeout_sec = if sub.server.timeout_sec > 0 && sub.server.timeout_sec != DEFAULT_SERVER_TIMEOUT_SEC {
         sub.server.timeout_sec
     } else {
         cfg.routing_policy.sub_agent_timeout_sec
@@ -2391,12 +2471,46 @@ pub async fn invoke_sub_agent_with_cancel(
             match send_res
             {
                 Ok(resp) => {
-                    let remote_state = resp.task_state();
+                    let mut remote_state = resp.task_state();
                     let remote_tid = resp
                         .task_id()
                         .map(ToString::to_string)
                         .unwrap_or_else(|| a2a_task_id.clone());
-                    let output = resp.extract_output_text();
+                    let mut output = resp.extract_output_text();
+                    // 전체점검 QA(2026-12-04): 원격 A2A 가 SUBMITTED/WORKING(아직 처리 중)으로 답하면
+                    // 바로 "완료"로 보고하지 않는다 — 전엔 `get_task` 를 전혀 호출하지 않아, 아직
+                    // 안 끝난 작업을 그 자리에서 즉시 성공/완료로 오보고했다. 종단 상태(완료·실패·
+                    // 취소·거부)가 될 때까지 `tasks/get` 으로 짧게 폴링한다(이 호출의 전체 제한
+                    // 시간 안에서만 — 영원히 기다리지 않는다).
+                    if matches!(remote_state, crate::a2a::TaskState::Submitted | crate::a2a::TaskState::Working) {
+                        let poll_deadline = Instant::now() + Duration::from_secs(timeout_sec.clamp(5, 120));
+                        while matches!(remote_state, crate::a2a::TaskState::Submitted | crate::a2a::TaskState::Working)
+                            && Instant::now() < poll_deadline
+                            && !is_cancelled_opt(cancel)
+                        {
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                _ = wait_cancelled_opt(cancel) => break,
+                            }
+                            match crate::a2a::A2aClient::get_task(
+                                endpoint,
+                                &sub.a2a.protocol_binding,
+                                bearer.as_deref(),
+                                &remote_tid,
+                                timeout_sec,
+                            )
+                            .await
+                            {
+                                Ok(task) => {
+                                    let polled = crate::a2a::SendMessageResponse::from_task(task);
+                                    remote_state = polled.task_state();
+                                    output = polled.extract_output_text();
+                                }
+                                // 조회 자체가 실패하면(엔드포인트 일시 장애 등) 가진 마지막 정보로 끝낸다.
+                                Err(_) => break,
+                            }
+                        }
+                    }
                     let ok = !matches!(
                         remote_state,
                         crate::a2a::TaskState::Failed
@@ -2822,14 +2936,27 @@ async fn invoke_sub_agent_with_mcp_tools(
         };
         if !resp.status().is_success() {
             let code = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
+            // 전체점검 QA item9: 헤더 이후 본문(비스트리밍) 대기는 전엔 취소를 전혀 안 봐,
+            // background_cancel 이 "stopped" 를 기록한 뒤에도 느린 응답 본문을 다 받을
+            // 때까지(최악 `timeout_sec`, 최대 600s) 실제 호출이 계속 돌았다 — `req.send()`
+            // 와 같은 패턴으로 본문 읽기도 취소와 경쟁시킨다.
+            let txt = tokio::select! {
+                r = resp.text() => r.unwrap_or_default(),
+                _ = wait_cancelled_opt(cancel) => {
+                    cleanup_mcp_manager(&mgr_arc).await;
+                    return Err("cancelled".to_string());
+                }
+            };
             cleanup_mcp_manager(&mgr_arc).await;
             return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
         }
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?;
+        let val: Value = tokio::select! {
+            r = resp.json() => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
+            _ = wait_cancelled_opt(cancel) => {
+                cleanup_mcp_manager(&mgr_arc).await;
+                return Err("cancelled".to_string());
+            }
+        };
         let msg = val["choices"][0]["message"].clone();
         final_text = msg["content"].as_str().unwrap_or("").to_string();
         let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
@@ -2949,10 +3076,20 @@ async fn call_agent_server_once(
             };
             if !resp.status().is_success() {
                 let code = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
+                // 전체점검 QA item9: 헤더 이후 본문(비스트리밍) 대기는 전엔 취소를 전혀 안 봐,
+                // background_cancel 이 "stopped" 를 기록한 뒤에도 느린 응답 본문을 다 받을
+                // 때까지(최악 `timeout_sec`, 최대 600s) 실제 호출이 계속 돌았다 — `req.send()`
+                // 와 같은 패턴으로 본문 읽기도 취소와 경쟁시킨다.
+                let txt = tokio::select! {
+                    r = resp.text() => r.unwrap_or_default(),
+                    _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+                };
                 return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
             }
-            let val: Value = resp.json().await.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?;
+            let val: Value = tokio::select! {
+                r = resp.json() => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
+                _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+            };
             Ok(val["message"]["content"].as_str().unwrap_or("").to_string())
         }
         "anthropic" => {
@@ -2979,10 +3116,20 @@ async fn call_agent_server_once(
             };
             if !resp.status().is_success() {
                 let code = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
+                // 전체점검 QA item9: 헤더 이후 본문(비스트리밍) 대기는 전엔 취소를 전혀 안 봐,
+                // background_cancel 이 "stopped" 를 기록한 뒤에도 느린 응답 본문을 다 받을
+                // 때까지(최악 `timeout_sec`, 최대 600s) 실제 호출이 계속 돌았다 — `req.send()`
+                // 와 같은 패턴으로 본문 읽기도 취소와 경쟁시킨다.
+                let txt = tokio::select! {
+                    r = resp.text() => r.unwrap_or_default(),
+                    _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+                };
                 return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
             }
-            let val: Value = resp.json().await.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?;
+            let val: Value = tokio::select! {
+                r = resp.json() => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
+                _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+            };
             let text = val["content"]
                 .as_array()
                 .map(|arr| {
@@ -3015,10 +3162,20 @@ async fn call_agent_server_once(
             };
             if !resp.status().is_success() {
                 let code = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
+                // 전체점검 QA item9: 헤더 이후 본문(비스트리밍) 대기는 전엔 취소를 전혀 안 봐,
+                // background_cancel 이 "stopped" 를 기록한 뒤에도 느린 응답 본문을 다 받을
+                // 때까지(최악 `timeout_sec`, 최대 600s) 실제 호출이 계속 돌았다 — `req.send()`
+                // 와 같은 패턴으로 본문 읽기도 취소와 경쟁시킨다.
+                let txt = tokio::select! {
+                    r = resp.text() => r.unwrap_or_default(),
+                    _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+                };
                 return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
             }
-            let val: Value = resp.json().await.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?;
+            let val: Value = tokio::select! {
+                r = resp.json() => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
+                _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+            };
             let text = val["candidates"][0]["content"]["parts"]
                 .as_array()
                 .map(|arr| {
@@ -3054,10 +3211,20 @@ async fn call_agent_server_once(
             };
             if !resp.status().is_success() {
                 let code = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
+                // 전체점검 QA item9: 헤더 이후 본문(비스트리밍) 대기는 전엔 취소를 전혀 안 봐,
+                // background_cancel 이 "stopped" 를 기록한 뒤에도 느린 응답 본문을 다 받을
+                // 때까지(최악 `timeout_sec`, 최대 600s) 실제 호출이 계속 돌았다 — `req.send()`
+                // 와 같은 패턴으로 본문 읽기도 취소와 경쟁시킨다.
+                let txt = tokio::select! {
+                    r = resp.text() => r.unwrap_or_default(),
+                    _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+                };
                 return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
             }
-            let val: Value = resp.json().await.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?;
+            let val: Value = tokio::select! {
+                r = resp.json() => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
+                _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+            };
             let text = val["choices"][0]["message"]["content"]
                 .as_str()
                 .unwrap_or("")
@@ -3321,6 +3488,32 @@ mod tests {
         let d = std::env::temp_dir().join(format!("connect-am-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// 전체점검 QA(2026-12-04): `agents_config.json`에 서브에이전트만 있고 메인 에이전트 서버는
+    /// 전혀 설정하지 않아도, 역직렬화된 `main_agent.server.base_url`이 "설정됨"으로 보이면
+    /// 안 된다 — 그러면 CLI 자체 `--base-url`/설정을 무시하고 ollama 로 하이재킹돼 메인
+    /// 대화 전체가 깨진다. `main_agent` 통째로 없는 경우·`server`만 없는 경우·`server`가
+    /// 있지만 `base_url`만 없는 경우 셋 다 확인한다(serde 중첩 `#[serde(default)]`는 레벨마다
+    /// 독립적으로 적용되므로 셋이 서로 다른 경로를 탄다).
+    #[test]
+    fn main_agent_server_without_an_explicit_base_url_is_never_treated_as_configured() {
+        let no_main_agent = r#"{"enabled":true,"sub_agents":[{"id":"s1","name":"Sub"}]}"#;
+        let cfg: AgentsConfig = serde_json::from_str(no_main_agent).unwrap();
+        assert!(!cfg.main_agent.server.is_base_url_configured(), "main_agent 전체 없음: {:?}", cfg.main_agent.server.base_url);
+
+        let no_server = r#"{"enabled":true,"main_agent":{"id":"main_orchestrator"},"sub_agents":[{"id":"s1","name":"Sub"}]}"#;
+        let cfg2: AgentsConfig = serde_json::from_str(no_server).unwrap();
+        assert!(!cfg2.main_agent.server.is_base_url_configured(), "server 전체 없음: {:?}", cfg2.main_agent.server.base_url);
+
+        let no_base_url = r#"{"enabled":true,"main_agent":{"server":{"modelId":"gpt-x"}},"sub_agents":[{"id":"s1","name":"Sub"}]}"#;
+        let cfg3: AgentsConfig = serde_json::from_str(no_base_url).unwrap();
+        assert!(!cfg3.main_agent.server.is_base_url_configured(), "base_url 만 없음: {:?}", cfg3.main_agent.server.base_url);
+
+        // 실제로 지정했으면 당연히 설정됨으로 봐야 한다.
+        let explicit = r#"{"enabled":true,"main_agent":{"server":{"baseUrl":"http://my-real-server:9999/v1"}},"sub_agents":[]}"#;
+        let cfg4: AgentsConfig = serde_json::from_str(explicit).unwrap();
+        assert!(cfg4.main_agent.server.is_base_url_configured());
     }
 
     #[test]
@@ -3825,6 +4018,61 @@ required_tools:
         assert!(validate_agents_config(&cfg).is_ok());
     }
 
+    /// 18차 QA(2026-12-04, E-01): `AgentServerConfig` 만 camelCase 별칭(`baseUrl` 등)을 지원하고
+    /// `AgentsConfig`/`MainAgentConfig`/`SubAgentConfig`/`RoutingPolicy`/`AgentA2aConfig` 는
+    /// snake_case 전용이라, camelCase 로 작성한 `agents_config.json`(`mainAgent`/`subAgents`/
+    /// `routingPolicy`/`executionMode` 등)이 경고 없이 전부 무시되고 서브에이전트 0개로
+    /// 떨어졌다(= 멀티에이전트 기능이 조용히 꺼진 채로 돎). 이제 각 필드에 `#[serde(alias)]` 를
+    /// 둬서 두 표기 모두 받는다.
+    #[test]
+    fn camel_case_agents_config_is_no_longer_silently_dropped() {
+        let camel = r#"{
+            "schemaVersion": "1.0",
+            "enabled": true,
+            "routingPolicy": {
+                "maxParallelSubAgents": 2,
+                "fallbackToMainOnSubError": false,
+                "subAgentTimeoutSec": 12,
+                "serializeSameHostDifferentModels": false
+            },
+            "mainAgent": {
+                "id": "main_orchestrator",
+                "name": "Main",
+                "systemPrompt": "hi",
+                "server": { "baseUrl": "http://127.0.0.1:8000/v1", "modelId": "qwen" }
+            },
+            "subAgents": [
+                {
+                    "id": "sub_a",
+                    "name": "Reviewer",
+                    "executionMode": "AUTO",
+                    "executionStage": "ON_DEMAND",
+                    "systemPrompt": "review",
+                    "maxRetries": 2,
+                    "mcpBindings": [{ "serverName": "fs", "allowedTools": ["read_file"] }],
+                    "a2a": { "endpointUrl": "a2a-stub://reviewer", "protocolBinding": "JSONRPC" },
+                    "server": { "baseUrl": "http://127.0.0.1:8000/v1", "modelId": "qwen" }
+                }
+            ]
+        }"#;
+        let cfg: AgentsConfig = serde_json::from_str(camel).unwrap();
+        assert_eq!(cfg.schema_version, "1.0");
+        assert_eq!(cfg.routing_policy.max_parallel_sub_agents, 2);
+        assert!(!cfg.routing_policy.fallback_to_main_on_sub_error);
+        assert_eq!(cfg.routing_policy.sub_agent_timeout_sec, 12);
+        assert_eq!(cfg.main_agent.system_prompt, "hi");
+        assert_eq!(cfg.sub_agents.len(), 1, "subAgents must not be dropped");
+        let sub = &cfg.sub_agents[0];
+        assert_eq!(sub.execution_mode, ExecutionMode::Auto);
+        assert_eq!(sub.execution_stage, ExecutionStage::OnDemand);
+        assert_eq!(sub.system_prompt, "review");
+        assert_eq!(sub.max_retries, 2);
+        assert_eq!(sub.mcp_bindings[0].server_name, "fs");
+        assert_eq!(sub.mcp_bindings[0].allowed_tools, vec!["read_file".to_string()]);
+        assert_eq!(sub.a2a.endpoint_url, "a2a-stub://reviewer");
+        assert!(validate_agents_config(&cfg).is_ok());
+    }
+
     #[test]
     fn mcp_binding_and_role_appear_in_agent_card_and_prompt() {
         let ws = temp_ws("mcpcard");
@@ -3905,6 +4153,55 @@ required_tools:
         assert!(text.contains("a2a=a2a-stub://reviewer"), "{text}");
         assert!(!text.contains("server=http://127.0.0.1:11434"), "{text}");
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 17차 QA(2026-12-04, CH-02A): `agents test <id>`(→ `verify_agent_a2a`)가 `srv_cfg.timeout_sec`
+    /// 만 보고 전역 `routing_policy.sub_agent_timeout_sec` 는 무시했다 — 서브에이전트가 자기
+    /// 타임아웃을 전혀 설정한 적 없으면(`AgentServerConfig::default()` 그대로, 60) 응답 없는 A2A
+    /// 서버를 최대 60초(나아가 `discover_agent_card` 의 `clamp(3,120)` 까지)까지 기다렸다 —
+    /// `invoke_sub_agent_with_cancel` 과 같은 sentinel 판정을 적용한 뒤에는 전역 정책값을 쓴다.
+    #[tokio::test]
+    async fn verify_agent_a2a_honors_the_routing_policy_timeout_for_a_remote_sub_agent_left_at_default() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // 연결만 받아 쥐고 응답은 전혀 보내지 않는다 — 실제 "무응답 A2A 서버"를 흉내.
+        let holder = std::thread::spawn(move || {
+            let _ = listener.accept();
+            std::thread::sleep(Duration::from_secs(30));
+        });
+
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        // `.clamp(5, 60)` 을 거치므로 하한과 같게 둬서 클램프로 인한 왜곡 없이 구분한다.
+        cfg.routing_policy.sub_agent_timeout_sec = 5;
+        cfg.sub_agents.push(SubAgentConfig {
+            id: "unresponsive".into(),
+            name: "Unresponsive".into(),
+            a2a: AgentA2aConfig {
+                enabled: true,
+                transport: "a2a_remote".into(),
+                endpoint_url: format!("http://127.0.0.1:{port}/agent-card"),
+                ..Default::default()
+            },
+            // server.timeout_sec 는 일부러 안 건드린다 — 기본값(60) 그대로가 "명시적으로 설정
+            // 안 함"을 뜻해야 한다.
+            ..Default::default()
+        });
+
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(20),
+            verify_agent_a2a("unresponsive", &cfg, Path::new(".")),
+        )
+        .await
+        .expect("must not block past a 20s outer bound (old code could wait up to ~60s)");
+        let elapsed = started.elapsed();
+        drop(holder);
+        assert!(!res.ok, "unresponsive server must be reported as unreachable: {res:?}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "5초 정책이 적용됐어야 한다(60초 기본값을 썼다면 훨씬 더 걸렸을 것) — 실제: {elapsed:?}"
+        );
     }
 
     #[tokio::test]
@@ -4012,6 +4309,82 @@ required_tools:
         assert!(!res_fail.ok);
         assert!(res_fail.fallback_used);
         assert_eq!(res_fail.a2a_state.as_deref(), Some("TASK_STATE_FAILED"));
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 전체점검 QA(2026-12-04): 원격 A2A 에이전트가 처음엔 SUBMITTED/WORKING으로 응답하고 잠시 뒤에야
+    /// 실제로 끝내면, `invoke_sub_agent`는 그 중간 상태를 "완료"로 오보고하면 안 된다 — 전엔
+    /// `get_task` 폴링이 전혀 없어 처음 받은 응답(아직 안 끝남)을 그대로 최종 결과로 돌려줬다.
+    #[tokio::test]
+    async fn invoke_sub_agent_polls_get_task_until_the_remote_task_actually_finishes() {
+        let ws = temp_ws("a2a-poll");
+        let store = crate::a2a::A2aTaskStore::new();
+        let store_h = store.clone();
+        let def_card = std::sync::Arc::new(std::sync::Mutex::new(crate::a2a::AgentCard::default()));
+        let cards = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let handler: crate::a2a::A2aMessageHandler = std::sync::Arc::new(move |_aid, req| {
+            let st = store_h.clone();
+            Box::pin(async move {
+                let ctx_id = req.message.context_id.clone();
+                let t = st.create_task(None, ctx_id.as_deref(), req.message, None);
+                // 처음엔 WORKING 으로 둔다(아직 안 끝남) — 바로 완료로 답하지 않는다.
+                let working = st.update_status(&t.id, crate::a2a::TaskState::Working, None).unwrap();
+                let st_bg = st.clone();
+                let tid = working.id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    st_bg.add_artifact(&tid, crate::a2a::Artifact::text("result", "REALLY_DONE_NOW"));
+                    let _ = st_bg.update_status(&tid, crate::a2a::TaskState::Completed, Some("done"));
+                });
+                Ok(crate::a2a::SendMessageResponse::from_task(working))
+            })
+        });
+        let (addr, srv_handle) = crate::a2a::A2aHttpServer::bind(
+            "127.0.0.1:0",
+            cards,
+            def_card,
+            store,
+            handler,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+        )
+        .await
+        .unwrap();
+
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.a2a.verify_cards_before_dispatch = false;
+        cfg.a2a.record_task_log = false;
+        cfg.sub_agents = vec![SubAgentConfig {
+            id: "sub_poll".into(),
+            name: "Async Peer".into(),
+            execution_mode: ExecutionMode::Auto,
+            max_retries: 0,
+            a2a: AgentA2aConfig {
+                enabled: true,
+                transport: "a2a_remote".into(),
+                endpoint_url: format!("http://{addr}"),
+                protocol_binding: "JSONRPC".into(),
+                verify_card_on_call: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let sched = HostExecutionScheduler::from_config(&cfg);
+        let payload = TaskPayload {
+            task_id: "t_poll_1".into(),
+            stage: "AUTO".into(),
+            objective: "do the thing".into(),
+            context_summary: String::new(),
+            expected_output_format: "markdown".into(),
+            parent_draft: None,
+        };
+
+        let res = invoke_sub_agent(&cfg.sub_agents[0], &payload, &cfg, &ws, &sched).await;
+        assert!(res.ok, "polled invoke failed: {:?}", res.error);
+        assert_eq!(res.a2a_state.as_deref(), Some("TASK_STATE_COMPLETED"), "WORKING 을 완료로 오보고하면 안 된다");
+        assert!(res.output.contains("REALLY_DONE_NOW"), "폴링 끝에 나온 진짜 결과여야 한다: {}", res.output);
 
         srv_handle.abort();
         let _ = std::fs::remove_dir_all(&ws);
@@ -4160,6 +4533,118 @@ required_tools:
         assert_eq!(res.error.as_deref(), Some("cancelled"));
         assert!(!res.fallback_used);
         drop(held);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 전체점검 QA item9: 서버가 헤더(+Content-Length)는 바로 보내고 본문은 느리게 흘려보내면
+    /// `req.send()` 는 금방 끝나고 `resp.json()` 만 오래 걸린다 — 수정 전에는 그 본문 대기가
+    /// 취소를 전혀 안 봐 background_cancel 이 "stopped" 를 기록한 뒤에도 실제 호출은 서버가
+    /// 본문을 다 보낼 때까지(여기선 2초) 계속 돌았다. 지금은 본문 읽기도 취소와 경쟁한다.
+    #[tokio::test]
+    async fn call_agent_server_once_cancels_promptly_during_a_slow_response_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = r#"{"choices":[{"message":{"content":"pong"}}]}"#;
+            let head = format!(
+                "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.flush().await;
+            // 헤더는 바로 보내고, 본문은 취소가 확실히 그 안에서 걸리게 오래(2초) 묵혔다 보낸다.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = sock.write_all(body.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let server = AgentServerConfig {
+            base_url: format!("http://{addr}/v1"),
+            model_id: "m".into(),
+            provider_type: "openai_compatible".into(),
+            timeout_sec: 30,
+            ..Default::default()
+        };
+        let ws = temp_ws("cancel-body");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let h = tokio::spawn(async move {
+            call_agent_server_once(&server, "sys", "user", 30, &ws, Some(&rx)).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tx.send(true);
+        let res = tokio::time::timeout(Duration::from_millis(500), h)
+            .await
+            .expect("cancel during response body read must abort promptly, not wait out the full 2s body delay")
+            .unwrap();
+        assert_eq!(res, Err("cancelled".to_string()));
+    }
+
+    /// 전체점검 QA(2026-12-04, crash-hunt) — `routing_policy.sub_agent_timeout_sec` 무시 버그.
+    /// `AgentServerConfig::default().timeout_sec` 가 60(0 아님)이라 `sub.server.timeout_sec > 0`
+    /// 가 늘 참이 돼, 서브에이전트가 자기 타임아웃을 전혀 설정하지 않았어도 항상 그 60초를
+    /// 쓰고 전역 `routing_policy.sub_agent_timeout_sec`(예: 2초로 낮춤)는 조용히 무시됐다 —
+    /// 느린(3초) 응답 서버를 상대로, 2초 전역 설정이 실제로 적용돼 몇 초 안에 실패로 끝나는지
+    /// 확인한다(수정 전이었다면 60초 기본값으로 성공해 버렸을 것 — 시간으로 구분된다).
+    #[tokio::test]
+    async fn invoke_sub_agent_honors_the_routing_policy_timeout_when_the_sub_agent_leaves_it_at_default() {
+        let (base_url, _log) = fake_server(200, 7_000).await; // 응답을 7초 지연
+        let ws = temp_ws("timeout-policy");
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        // `timeout_sec` 는 `.clamp(5, 600)` 을 거치므로 최소 5초 — 그보다 긴 응답 지연으로
+        // 시험해야 "전역 정책이 실제로 쓰였는지"가 구분된다.
+        cfg.routing_policy.sub_agent_timeout_sec = 5; // 서버 응답(7초)보다 짧게
+        let sub = SubAgentConfig {
+            id: "sub_timeout".into(),
+            name: "TimeoutTest".into(),
+            execution_mode: ExecutionMode::Auto,
+            max_retries: 0, // 재시도 없이 1회만 — 걸리는 시간을 ~2초 근방으로 예측 가능하게
+            server: AgentServerConfig {
+                base_url,
+                model_id: "m".into(),
+                // timeout_sec 는 일부러 안 건드린다 — `AgentServerConfig::default()` 그대로(60)
+                // 가 "명시적으로 설정 안 함"을 뜻해야 한다.
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.sub_agents.push(sub.clone());
+        let sched = HostExecutionScheduler::from_config(&cfg);
+        let payload = TaskPayload {
+            task_id: "t1".into(),
+            stage: "AUTO".into(),
+            objective: "obj".into(),
+            context_summary: String::new(),
+            expected_output_format: "markdown".into(),
+            parent_draft: None,
+        };
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(20),
+            invoke_sub_agent_with_cancel(&sub, &payload, &cfg, &ws, &sched, None),
+        )
+        .await
+        .expect("must not block for the server's 7s delay plus retries past a 20s outer bound");
+        let elapsed = started.elapsed();
+        assert!(!res.ok, "5초 정책이 적용됐다면 7초 지연 응답은 실패해야 한다: {res:?}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "걸린 시간이 ~5초 근방이어야 한다(60초 기본값을 썼다면 7초 지연 응답은 성공했을 것) — 실제: {elapsed:?}"
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

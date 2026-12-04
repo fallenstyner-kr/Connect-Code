@@ -184,3 +184,75 @@ fn rc12_models_against_a_silent_server_ends_in_about_20s_and_says_timed_out() {
     assert!(stderr.contains("timed out"), "stderr: {stderr}");
     drop(holder);
 }
+
+/// 전체점검 QA(2026-12-04, crash-hunt): 미짝 UTF-16 서로게이트(`0xD800`, 유효한 `OsString` 이지만
+/// 유효한 UTF-8 `String` 은 아니다)가 들어간 인자를 주면, 예전엔 `main.rs` 의
+/// `std::env::args().skip(1).collect::<Vec<String>>()` 가 `.into_string().unwrap()` 에서
+/// panic(exit 101) 했다. `args_os()` + 손실 허용 변환(`cli_args_lossy`)으로 바꾼 뒤에는
+/// panic 하지 않고(exit != 101), 대체 문자(U+FFFD)를 포함한 값으로 평소 파싱 경로를 탄다.
+#[cfg(windows)]
+#[test]
+fn crash_hunt_a_lone_utf16_surrogate_argument_does_not_panic() {
+    use std::os::windows::ffi::OsStringExt;
+
+    let sb = Sandbox::new("surrogate");
+    let (l, url) = listener();
+    // 미짝 상위 서로게이트 하나짜리 인자 — Windows 커맨드라인은 UTF-16 그대로라 이런 값도
+    // 실제로 전달될 수 있다(`OsString` 은 받아들이지만 `String::from`/`into_string` 은 거부).
+    let bad_prompt = std::ffi::OsString::from_wide(&[0xD800]);
+    // RC-11 과 같은 "`--session` 이 폴더면 요청 전에 exit 2" 경로를 같이 써서, 모델 서버에
+    // 전혀 닿지 않고 인자 파싱 단계만으로 빠르게 끝나는지(= panic 없이) 확인한다.
+    let session_dir = sb.root.join("session-is-a-folder");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let mut cmd = sb.engine();
+    cmd.arg("run")
+        .arg(&bad_prompt)
+        .args(["--output-format", "json"])
+        .args(["--cwd", &path_arg(&sb.ws()), "--config", &path_arg(&sb.config(&url))])
+        .args(["--session", &path_arg(&session_dir)]);
+    let (out, elapsed) = run_with_limit(cmd, Duration::from_secs(30));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(101), "must not panic on invalid-Unicode argv: stderr: {stderr}");
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}");
+    assert!(!was_contacted(&l), "the model server must not be contacted");
+}
+
+/// 17차 QA(2026-12-04, BUG-1): 대화창에서 `/rename <제목>` 을 치면 세션 파일은 즉시 바뀌지만,
+/// 전엔 `progress` 결과 카드 안에만 새 제목이 실려 웹뷰 머리글(`#chatTitle`, `sessionTitle` 타입
+/// 메시지만 본다)이 그 턴에서는 갱신되지 않았다. 지금은 `/rename` 성공 시 `sessionTitle` 이벤트도
+/// 따로 낸다 — 모델을 부르지 않고도(이 시험은 모델 서버에 전혀 닿지 않는다) 그 줄이 보여야 한다.
+#[test]
+fn bug1_rename_slash_command_also_emits_a_session_title_event() {
+    let sb = Sandbox::new("bug1-rename");
+    let (l, url) = listener();
+    let session_path = sb.root.join("session.json");
+
+    // `/rename` 은 "활성 대화"가 있어야 한다 — 빈 세션 파일엔 아직 없으므로, 모델을 부르지
+    // 않는 슬래시 명령(`/storage status`)을 먼저 한 번 실행해 활성 대화를 만든다(기존
+    // `slash_storage_writes_paired_user_assistant_and_rename_honors_custom_session` 과 같은 순서).
+    let mut seed = sb.engine();
+    seed.args(["run", "/storage status", "--output-format", "json"])
+        .args(["--cwd", &path_arg(&sb.ws()), "--config", &path_arg(&sb.config(&url))])
+        .args(["--session", &path_arg(&session_path)]);
+    let (seed_out, _) = run_with_limit(seed, Duration::from_secs(30));
+    assert_eq!(seed_out.status.code(), Some(0), "seed stderr: {}", String::from_utf8_lossy(&seed_out.stderr));
+
+    let mut cmd = sb.engine();
+    cmd.args(["run", "/rename QA17-BUG1-Title", "--output-format", "json"])
+        .args(["--cwd", &path_arg(&sb.ws()), "--config", &path_arg(&sb.config(&url))])
+        .args(["--session", &path_arg(&session_path)]);
+    let (out, elapsed) = run_with_limit(cmd, Duration::from_secs(30));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}");
+    assert!(!was_contacted(&l), "a pure /rename must never contact the model server");
+    let has_session_title_event = stdout.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .filter(|v| v["type"] == "sessionTitle" && v["title"] == "QA17-BUG1-Title")
+            .is_some()
+    });
+    assert!(has_session_title_event, "no sessionTitle event with the new title in stdout:\n{stdout}");
+}

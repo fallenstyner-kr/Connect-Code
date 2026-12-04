@@ -345,7 +345,14 @@ pub fn register_path(cwd: &Path, raw_path: &str) -> Result<Value, String> {
 }
 
 /// 등록된 애드온/MCP/스킬을 id 또는 경로로 제거한다.
-pub fn unregister_entry(cwd: &Path, target: &str) -> Result<bool, String> {
+///
+/// `home_dir`: `list`/`enable`/`disable`/`inspect` 는 매니페스트의 표시 이름(`name`,
+/// `name@marketplace`)도 대상으로 받아들인다(`discover_all_claude_addons`/`inspect_addon_dir`
+/// 참조) — manifest 의 `"name"` 과 `"id"` 가 다르면(예: `{"name":"My Cool Plugin","id":"my-cool-plugin"}`)
+/// 등록 저장소에는 `id` 만 남는데, 이전에는 unregister/uninstall 이 `id`·경로만 보고 표시 이름을
+/// 거부해 "list 에서 보이는 이름으로 지울 수 없음" 비대칭이 났다(전체점검 QA item7). 같은 표시 이름을
+/// id 로 환산해 함께 매칭한다.
+pub fn unregister_entry(cwd: &Path, target: &str, home_dir: Option<&Path>) -> Result<bool, String> {
     let target = target.trim().trim_matches('"').trim_matches('\'');
     if target.is_empty() {
         return Err("name or path is required (usage: /addons unregister <name|path>)".to_string());
@@ -353,10 +360,22 @@ pub fn unregister_entry(cwd: &Path, target: &str) -> Result<bool, String> {
     let mut reg = load_registry(cwd);
     let before = reg.entries.len() + reg.mcp_servers.len();
     let target_norm = normalize_path_key(Path::new(target));
+    let display_name_ids: HashSet<String> = discover_all_claude_addons(cwd, home_dir)
+        .into_iter()
+        .filter(|a| {
+            a.name.eq_ignore_ascii_case(target)
+                || a.marketplace
+                    .as_deref()
+                    .map(|m| format!("{}@{}", a.name, m).eq_ignore_ascii_case(target))
+                    .unwrap_or(false)
+        })
+        .map(|a| a.id.to_lowercase())
+        .collect();
     reg.entries.retain(|e| {
         !e.id.eq_ignore_ascii_case(target)
             && e.path != target
             && normalize_path_key(Path::new(&e.path)) != target_norm
+            && !display_name_ids.contains(&e.id.to_lowercase())
     });
     reg.mcp_servers
         .retain(|m| !m.name.eq_ignore_ascii_case(target));
@@ -1929,7 +1948,7 @@ pub fn slash_addons_with_home(cwd: &Path, raw_args: &str, home_dir: Option<&Path
             Ok(v) => v,
             Err(e) => json!({ "ok": false, "kind": "error", "message": e }),
         },
-        "unregister" | "remove" | "uninstall" => match unregister_entry(cwd, rest) {
+        "unregister" | "remove" | "uninstall" => match unregister_entry(cwd, rest, home_dir) {
             Ok(true) => json!({
                 "ok": true,
                 "kind": "text",
@@ -2282,6 +2301,44 @@ mod tests {
 
         let unreg_res = slash_addons(&ws, "unregister ext-kit");
         assert_eq!(unreg_res["ok"], true);
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&ext);
+    }
+
+    #[test]
+    fn unregister_accepts_the_manifest_display_name_that_list_and_inspect_also_accept() {
+        // 전체점검 QA item7: manifest 가 `name`(표시 이름) 과 `id`(저장되는 값)를 다르게 선언하면
+        // list/inspect/enable 은 표시 이름("Ext Kit Display")으로도 찾지만, 예전 unregister_entry
+        // 는 id("ext-kit-id")·경로만 받아 표시 이름을 거부했다 — list 화면에 뜨는 이름으로 지울
+        // 수 없는 비대칭이었다. 표시 이름으로도 제거되는지 확인한다.
+        let ws = temp_ws("reg-display-ws");
+        let ext = temp_ws("reg-display-ext");
+        std::fs::create_dir_all(ext.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            ext.join(".claude-plugin").join("plugin.json"),
+            r#"{ "name": "ExtKitDisplay", "id": "ext-kit-id", "version": "0.1.0" }"#,
+        )
+        .unwrap();
+
+        let reg_res = slash_addons(&ws, &format!("register {}", ext.display()));
+        assert_eq!(reg_res["ok"], true, "register failed: {reg_res}");
+        assert_eq!(reg_res["id"], "ext-kit-id");
+
+        // inspect 는 표시 이름으로 찾는다 (기존에도 동작).
+        let inspect_res = slash_addons(&ws, "inspect ExtKitDisplay");
+        assert_eq!(inspect_res["ok"], true, "inspect by display name failed: {inspect_res}");
+
+        // unregister 도 같은 표시 이름을 받아들여야 한다 (수정 전에는 거부/오매칭 없음 보고).
+        let unreg_res = slash_addons(&ws, "unregister ExtKitDisplay");
+        assert_eq!(unreg_res["ok"], true, "unregister by display name failed: {unreg_res}");
+
+        let list_res = slash_addons(&ws, "list");
+        assert!(!list_res["addons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "ExtKitDisplay"));
 
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&ext);

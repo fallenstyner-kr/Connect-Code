@@ -733,6 +733,15 @@ impl Settings {
                         s.request_timeout_ms = secs.saturating_mul(1_000);
                     }
                 }
+                // 18차 QA(2026-12-04, E-02): `interactiveControlTimeoutMs` 는 `KNOWN_TOP_KEYS`
+                // 에 있어 "알 수 없는 키" 경고는 피했지만, 이 값을 실제로 읽어 쓰는 코드가
+                // 전혀 없었다(CLI 플래그 `--interactive-control-timeout` 쪽만 반영됨) — 설정
+                // 파일로는 원천적으로 바꿀 수 없었다. `raw_get` 으로 실제로 읽어 적용한다.
+                if let Some(ms) = s.raw_get("interactiveControlTimeoutMs").and_then(|v| v.as_u64()) {
+                    if ms >= 1 {
+                        s.interactive_control_timeout_ms = ms;
+                    }
+                }
                 if let Some(v) = s.raw_str("permissions.defaultMode") {
                     if let Ok(pm) = v.parse::<PermissionMode>() {
                         s.permission_mode = pm;
@@ -1675,6 +1684,21 @@ mod tests {
         assert_eq!(s.top_k, Some(40));
         assert_eq!(s.max_tokens, 200);
         assert_eq!(s.max_iterations, 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 18차 QA(2026-12-04, E-02): `interactiveControlTimeoutMs` 는 `KNOWN_TOP_KEYS` 화이트리스트에
+    /// 있어 "알 수 없는 키" 경고는 피했지만, 이 값을 `Settings.interactive_control_timeout_ms` 로
+    /// 옮기는 코드가 전혀 없었다(CLI 플래그 `--interactive-control-timeout` 만 작동) — 설정
+    /// 파일로는 원천적으로 바꿀 수 없었다. 이제 실제로 반영된다.
+    #[test]
+    fn interactive_control_timeout_ms_is_actually_read_from_the_config_file() {
+        let dir = std::env::temp_dir().join(format!("connect-ictm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{ "interactiveControlTimeoutMs": 3000 }"#).expect("write");
+        let s = Settings::load(&Some(path)).expect("load");
+        assert_eq!(s.interactive_control_timeout_ms, 3000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
