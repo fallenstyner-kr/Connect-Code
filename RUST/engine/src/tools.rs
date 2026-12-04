@@ -341,6 +341,14 @@ pub fn run_log_specs() -> Vec<ToolSpec> {
             aliases: vec!["skillMcpStop".into()],
             required: vec!["skillName".into()],
         },
+        // 2026-12-04 신규 — skill_mcp_start 로 띄운 서버에 실제 tools/call.
+        ToolSpec {
+            name: "skill_mcp_call".into(),
+            description: "Call a tool on an already-started skill-embedded MCP server (see skill_mcp_start). Fails if the server isn't running.".into(),
+            permission: "write".into(),
+            aliases: vec!["skillMcpCall".into()],
+            required: vec!["skillName".into(), "toolName".into()],
+        },
         // G-03 — 원본 EXTRA_TOOL_SPECS 의 apply_agent_merge (write-light).
         ToolSpec {
             name: "apply_agent_merge".into(),
@@ -2169,9 +2177,9 @@ pub fn execute(
                 }),
             )
         }
-        "skill_mcp_list" | "skill_mcp_start" | "skill_mcp_stop" => {
+        "skill_mcp_list" | "skill_mcp_start" | "skill_mcp_stop" | "skill_mcp_call" => {
             // G-04 (p5) — 원본 파이프라인: SkillLoader → SkillRecord.mcp → SkillIndex
-            // → SkillMcpManager → 도구 3종. 매니저는 원본처럼 생명주기 동안 살아있다.
+            // → SkillMcpManager → 도구. 매니저는 원본처럼 생명주기 동안 살아있다.
             // 입력 키는 snake_case 로 정규화되므로 두 형태 다 읽는다.
             let skill = input["skill_name"]
                 .as_str()
@@ -2197,11 +2205,15 @@ pub fn execute(
                         format!("skill mcp list ok — {} 서버", entries.len()),
                         json!({
                             // 원본 로그 계약: 명령줄·인자·URL 은 남기지 않는다 (transport 만).
+                            // 8차 QA(M-RT-04B, 2026-12-04): running 서버는 도구 이름+설명(스키마
+                            // 전체는 아님, 같은 절제)을 같이 보낸다 — 전엔 running 이어도 모델이
+                            // skill_mcp_call 에 뭘 넘길 수 있는지 알 길이 없었다.
                             "servers": entries.iter().map(|e| json!({
                                 "skillName": e.skill_name,
                                 "mcpName": e.config.name,
                                 "transport": e.config.transport,
                                 "status": e.status,
+                                "tools": e.tools,
                             })).collect::<Vec<_>>(),
                             "total": entries.len(),
                         }),
@@ -2211,13 +2223,39 @@ pub fn execute(
                     if skill.is_empty() {
                         return ToolOutcome::err("skillName is required", json!({}));
                     }
-                    match mgr.start(skill) {
+                    match mgr.start(skill, cwd) {
                         Ok(id) => ToolOutcome::ok(
                             format!("MCP server for '{skill}' started."),
-                            json!({ "serverId": id }),
+                            // M-RT-04B: 시작 성공 결과에도 도구 목록을 실어 바로 skill_mcp_call 을
+                            // 쓸 수 있게 한다.
+                            json!({ "serverId": id, "tools": mgr.tools_for(skill) }),
                         ),
                         // 원본: 도구 결과는 content.reason 원문 (URL 뺀 요약을 traceStep 에 남긴다 —
                         // Rust 에는 traceStep 배선이 없어 여기선 원문만)."
+                        Err(reason) => ToolOutcome::err(&reason, json!({ "reason": reason })),
+                    }
+                }
+                "skill_mcp_call" => {
+                    // 2026-12-04 신규 — explan/07-tools.md 의 원본엔 "call" 이 없었다(목록/시작/정지
+                    // 3종만). 하지만 start 로 띄운 서버와 실제로 말을 섞을 길이 없으면 skill-mcp
+                    // 생명주기 전체가 생명주기 추적만 하는 죽은 기능이라, 현재 구조(McpLifecycle/
+                    // McpClient)에 맞춰 신규로 배선한다.
+                    if skill.is_empty() {
+                        return ToolOutcome::err("skillName is required", json!({}));
+                    }
+                    let tool_name = input["tool_name"]
+                        .as_str()
+                        .or_else(|| input["toolName"].as_str())
+                        .unwrap_or("");
+                    if tool_name.is_empty() {
+                        return ToolOutcome::err("toolName is required", json!({}));
+                    }
+                    let args = input.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    match mgr.call(skill, tool_name, &args) {
+                        Ok(result) => ToolOutcome::ok(
+                            format!("MCP tool '{tool_name}' on '{skill}' called."),
+                            json!({ "result": result }),
+                        ),
                         Err(reason) => ToolOutcome::err(&reason, json!({ "reason": reason })),
                     }
                 }
@@ -2319,19 +2357,15 @@ pub fn execute(
             let sname = input["name"].as_str().unwrap_or("");
             let index = build_active_skill_index(cwd, settings);
             if action == "list" && !index.list().is_empty() {
-                let mut combined = crate::skill::skill_tool(&crate::skill::GstackLoader::new(cwd), input).1;
-                let names: Vec<Value> = index
-                    .list()
-                    .iter()
-                    .map(|s| json!({ "name": s.name, "description": s.description, "path": s.path }))
-                    .collect();
-                if let Some(arr) = combined.get_mut("skills").and_then(|v| v.as_array_mut()) {
-                    arr.extend(names);
-                } else {
-                    combined = json!({ "skills": names });
-                }
-                let count = combined["skills"].as_array().map(|a| a.len()).unwrap_or(0);
-                ToolOutcome::ok(format!("{count} skill(s) available"), combined)
+                // 8차 QA(S-RT-03, 2026-12-04): `skill_tool(..., {action:"list"})`는 배열을
+                // 그대로 돌려준다(`Value::Array`, 객체가 아니다) — `combined.get_mut("skills")`
+                // 는 배열엔 문자열 키가 없어 항상 `None`이라, 매번 else 분기로 떨어져 Gstack
+                // 스킬 목록 전체를 버리고 워크스페이스 스킬만 남겼다. 배열로 바로 합친다.
+                let (_, gstack_result, _) = crate::skill::skill_tool(&crate::skill::GstackLoader::new(cwd), input);
+                let mut all: Vec<Value> = gstack_result.as_array().cloned().unwrap_or_default();
+                all.extend(index.list().iter().map(|s| json!({ "name": s.name, "description": s.description, "path": s.path })));
+                let count = all.len();
+                ToolOutcome::ok(format!("{count} skill(s) available"), json!({ "skills": all }))
             } else if action == "read" && !sname.is_empty() {
                 let r = index.search_input(sname, "", Some(1));
                 if r["total"].as_u64().unwrap_or(0) > 0 {
@@ -2375,8 +2409,12 @@ pub fn build_active_skill_index(
             .and_then(|sk| sk.get("paths"))
             .and_then(|a| a.as_array())
         {
+            // 8차 QA(S-RT-04, 2026-12-04): 상대경로를 `PathBuf::from(p)`로 그대로 쓰면 엔진
+            // 프로세스의 실제 현재 디렉터리(호출 위치마다 다르다) 기준으로 풀려, `--cwd`로
+            // 지정한 워크스페이스에 둔 상대경로 `skills.paths`가 못 찾아졌다. 바로 아래의
+            // `integrations.plugins.paths` 처리와 같은 `resolve(cwd, p)`를 쓴다.
             for p in paths.iter().filter_map(|v| v.as_str()) {
-                let pb = std::path::PathBuf::from(p);
+                let pb = resolve(cwd, p);
                 if pb.is_file() {
                     if let Ok(raw) = std::fs::read_to_string(&pb) {
                         if let Some(rec) = crate::p11_runtime::parse_skill(&raw, &pb.to_string_lossy()) {
@@ -2436,6 +2474,16 @@ pub fn build_active_skill_index(
     index.add_promoted_generated(cwd);
     // Claude Code 호환 계층 — 기본은 워크스페이스(.claude/skills · 등록 스킬)만 수집하고,
     // 전역(~/.claude/skills · ~/.claude/plugins)은 `integrations.claudeCompat.autoLoadGlobalPlugins: true` 일 때만 포함한다.
+    // 8차 QA(S-RT-06C, 2026-12-04): 원본 설계(`explan/15-features-integrations.md` 의
+    // `resolveSkillPaths`)는 `claudeCompat.enabled`가 켜져 있고 `loadSkills`일 때만 이 계층을
+    // 합류시킨다 — 이 포팅엔 그 두 확인이 전혀 없어 `loadSkills: false`(심지어
+    // `claudeCompat.enabled: false`)를 꺼도 항상 스캔했다.
+    let claude_compat_skills_on = settings
+        .map(|s| {
+            s.raw.pointer("/integrations/claudeCompat/enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+                && s.raw.pointer("/integrations/claudeCompat/loadSkills").and_then(|v| v.as_bool()).unwrap_or(true)
+        })
+        .unwrap_or(true);
     let include_global_claude = settings
         .map(|s| crate::claude_compat::auto_load_global_claude_plugins(&s.raw))
         .unwrap_or(false);
@@ -2445,12 +2493,14 @@ pub fn build_active_skill_index(
         .map(|r| r.name.trim().to_lowercase())
         .filter(|n| !n.is_empty())
         .collect();
-    for rec in crate::claude_compat::discover_claude_skills_scoped(cwd, None, include_global_claude) {
-        let key = rec.name.trim().to_lowercase();
-        if !key.is_empty() && !existing_names.insert(key) {
-            continue;
+    if claude_compat_skills_on {
+        for rec in crate::claude_compat::discover_claude_skills_scoped(cwd, None, include_global_claude) {
+            let key = rec.name.trim().to_lowercase();
+            if !key.is_empty() && !existing_names.insert(key) {
+                continue;
+            }
+            index.add(rec);
         }
-        index.add(rec);
     }
     // 번들 기본 스킬 — 바이너리에 내장돼 어느 PC 에서든 등록된다. 사용자 스킬과 이름이 겹치면 사용자 것이 우선.
     if let Some(root) = crate::bundled_skills::root(settings) {
@@ -4855,6 +4905,36 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 8차 QA(S-RT-03, 2026-12-04): `skill` 도구의 `action:"list"`가 워크스페이스 스킬이
+    /// 있을 때 `Skill/Gstack/` 동봉 스킬을 통째로 잃어버렸다 — `GstackLoader`가 돌려주는
+    /// 배열에 `.get_mut("skills")`(배열엔 문자열 키가 없다)로 접근해 항상 실패, 매번
+    /// 빈손으로 덮어썼다. 둘 다 남아야 한다.
+    #[test]
+    fn skill_action_list_keeps_both_gstack_and_workspace_skills() {
+        let dir = ws();
+        let gstack_dir = dir.join("Skill").join("Gstack").join("my-gstack-skill");
+        std::fs::create_dir_all(&gstack_dir).unwrap();
+        std::fs::write(gstack_dir.join("SKILL.md"), "# My Gstack Skill\nbody").unwrap();
+        let ws_skill_dir = dir.join("my-workspace-skill");
+        std::fs::create_dir_all(&ws_skill_dir).unwrap();
+        std::fs::write(
+            ws_skill_dir.join("SKILL.md"),
+            "---\nname: my-workspace-skill\ndescription: d\n---\nbody",
+        )
+        .unwrap();
+        let out = execute("skill", &json!({ "action": "list" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(out.ok, "실패: {}", out.message);
+        let names: Vec<&str> = out.result["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(names.contains(&"my-gstack-skill"), "Gstack 스킬이 사라지면 안 된다: {names:?}");
+        assert!(names.contains(&"my-workspace-skill"), "워크스페이스 스킬도 남아야 한다: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// G-04 — skill_mcp_* 3종이 디스패치에 배선돼 실제 매니저 파이프라인을 탄다.
     #[test]
     fn skill_mcp_tools_pipeline() {
@@ -4893,6 +4973,20 @@ pub(crate) mod tests {
         assert!(out.message.contains("127.0.0.1"), "address 는 남는다: {}", out.message);
         // 원본: 도구 응답 content.reason 은 원문 (URL 빼기는 traceStep detail 용 —
         // Rust 는 traceStep 배선이 없어 without_urls 는 아직 호출자 0, 백로그 G-13).
+        // skill_mcp_call — toolName 필수. (실네트워크를 타지 않게 ssrf-skill — SSRF 로
+        // start 가 막혀 never-running — 로 "not running" 경로만 확인한다.)
+        let out = execute("skill_mcp_call", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(!out.ok);
+        assert!(out.message.contains("toolName"));
+        let out = execute(
+            "skill_mcp_call",
+            &json!({ "skillName": "ssrf-skill", "toolName": "x" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(!out.ok);
+        assert!(out.message.contains("not running"), "사유: {}", out.message);
         // stop — running 에서 정지, 그 후 정지는 not_running.
         let out = execute("skill_mcp_stop", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
         assert!(out.ok, "실패: {}", out.message);
@@ -4902,6 +4996,33 @@ pub(crate) mod tests {
         // skillName 필수.
         let out = execute("skill_mcp_start", &json!({}), &dir, PermissionMode::WorkspaceWrite, None);
         assert!(!out.ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 8차 QA(S-RT-06C, 2026-12-04): `claudeCompat.loadSkills: false`(또는 `enabled: false`)를
+    /// 꺼도 `.claude/skills/`가 항상 스캔됐다 — 원본 설계(`resolveSkillPaths`)는 이 계층을
+    /// `claudeCompat.enabled && loadSkills` 일 때만 합류시킨다.
+    #[test]
+    fn claude_compat_skills_are_excluded_when_load_skills_is_off() {
+        let dir = ws();
+        let claude_skill_dir = dir.join(".claude").join("skills").join("compat-skill");
+        std::fs::create_dir_all(&claude_skill_dir).unwrap();
+        std::fs::write(
+            claude_skill_dir.join("SKILL.md"),
+            "---\nname: compat-skill\ndescription: from .claude/skills\n---\nbody",
+        )
+        .unwrap();
+
+        // 기본값(설정 없음) — 계속 보여야 한다(기존 동작 유지).
+        let idx_default = build_active_skill_index(&dir, None);
+        assert!(idx_default.list().iter().any(|r| r.name == "compat-skill"), "기본값은 켜져 있어야 한다");
+
+        // loadSkills: false — 더 이상 보이면 안 된다.
+        let mut s = crate::config::Settings::default();
+        s.raw = json!({ "integrations": { "claudeCompat": { "loadSkills": false } } });
+        let idx_off = build_active_skill_index(&dir, Some(&s));
+        assert!(!idx_off.list().iter().any(|r| r.name == "compat-skill"), "loadSkills:false 면 빠져야 한다");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4954,6 +5075,29 @@ pub(crate) mod tests {
         assert_eq!(out.result["matches"][0]["name"], "beta");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&extra);
+    }
+
+    /// 8차 QA(S-RT-04, 2026-12-04): `skills.paths`의 **상대**경로는 `--cwd`(워크스페이스) 기준
+    /// 이어야 한다 — 전엔 `PathBuf::from(p)`를 그대로 써서 엔진 프로세스의 실제 현재 디렉터리
+    /// (테스트 실행 위치 — 워크스페이스와 무관) 기준으로 풀려 못 찾아졌다.
+    #[test]
+    fn skill_lookup_resolves_relative_skills_paths_against_the_workspace_not_the_process_cwd() {
+        let dir = ws();
+        let rel_sk = dir.join("extra-skills").join("gamma");
+        std::fs::create_dir_all(&rel_sk).unwrap();
+        std::fs::write(
+            rel_sk.join("SKILL.md"),
+            "---\nname: gamma\ndescription: relative path helper\n---\ngamma body",
+        )
+        .unwrap();
+        let mut s = crate::config::Settings::default();
+        // 절대경로가 아니라 상대경로 — 워크스페이스(`dir`) 기준으로 풀려야 `extra-skills/gamma`를 찾는다.
+        s.raw = json!({ "skills": { "paths": ["extra-skills"] } });
+        let out = execute("skill_lookup", &json!({ "query": "relative" }), &dir, PermissionMode::ReadOnly, Some(&s));
+        assert!(out.ok, "실패: {}", out.message);
+        assert_eq!(out.result["total"], 1, "상대경로 skills.paths 는 워크스페이스 기준으로 풀려야 한다");
+        assert_eq!(out.result["matches"][0]["name"], "gamma");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5446,8 +5590,8 @@ pub(crate) mod tests {
     fn base_registry_has_all_tools() {
         let r = base_registry();
         // 기본 10 + LSP 7 + ast-grep 3 + web_search 1 + 통합 상태 5 + delegate 1 + office 7 +
-        // cowork 6 + context 3 + worker 5 + brain 3 + run_log 5 (skill_mcp 4·apply_agent_merge 포함) = 56.
-        assert_eq!(r.names().len(), 56);
+        // cowork 6 + context 3 + worker 5 + brain 3 + run_log 6 (skill_mcp 4·apply_agent_merge 포함) = 57.
+        assert_eq!(r.names().len(), 57);
         assert!(r.get("todo_write").is_some());
         assert!(r.get("askUserQuestion").is_some());
         assert!(r.get("lsp_query").is_some());

@@ -1283,6 +1283,17 @@ impl Provider {
             .collect();
 
         let fix = |name: &str, input: Value| -> (String, Value) {
+            // 8차 QA(M-RT-02, 2026-12-04): `mcp_<server>_<tool>` 브리지 이름은 `mcp_name_slug`
+            // (하이픈은 그대로 두고 언더스코어를 끼워 넣지 않는다)로 만든 불투명 식별자다 — 이
+            // 범용 별칭/snake_case 정규화(내장 도구 14종 `ALIASES` 전용)를 그대로 적용하면
+            // 서버명의 하이픈이 언더스코어로 깨져(`to_snake_case`는 하이픈·camelCase 경계를
+            // 전부 언더스코어로 바꾼다) 실제 서버에 보낼 도구 이름을 못 찾고(`resolve_bridge_tool`
+            // 실패) 통짜 문자열("local_mcp_readfile" 같은)을 그대로 보내버렸다. 스키마 조회도
+            // 이름이 깨져 실패해 `restore_schema_key_casing`이 camelCase 인자 키를 되돌리지
+            // 못했다(`filePath`가 `file_path`로 영구 손상). 이름·인자 모두 그대로 통과시킨다.
+            if name.starts_with("mcp_") {
+                return (name.to_string(), input);
+            }
             let name = normalize_tool_name(name);
             let input = normalize_tool_input(&input);
             let schema = schemas.get(&name).cloned();
@@ -2030,6 +2041,39 @@ mod tests {
         s.base_url = "stub://default".into();
         s.model = "stub-model".into();
         s
+    }
+
+    /// 8차 QA(M-RT-02, 2026-12-04): `normalize_turn`은 내장 도구 14종 별칭/snake_case 정규화를
+    /// `mcp_<server>_<tool>` 브리지 호출에도 적용해, 서버명에 하이픈이 있으면
+    /// (`to_snake_case`가 하이픈을 언더스코어로 바꾼다) 이름이 깨져 실제 서버로 보낼 도구를 못
+    /// 찾고, 인자 키도 camelCase(`filePath`)가 스키마 조회 실패로 복원되지 않고 snake_case
+    /// (`file_path`)로 영구 손상됐다. `mcp_` 로 시작하는 이름/인자는 그대로 통과해야 한다.
+    #[test]
+    fn normalize_turn_leaves_mcp_bridge_tool_calls_untouched() {
+        let p = Provider::connect(&stub_settings());
+        let turn = Turn {
+            text: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            tool_calls: vec![ToolCall {
+                id: "tc-1".into(),
+                name: "mcp_local-mcp_readfile".into(),
+                input: json!({ "filePath": "hello.txt" }),
+            }],
+            served_model: None,
+            finish_reason: Some("tool_calls".into()),
+        };
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "mcp_local-mcp_readfile",
+                "description": "[mcp:local-mcp] reads a file",
+                "parameters": { "type": "object", "properties": { "filePath": { "type": "string" } } },
+            }
+        })];
+        let normalized = p.normalize_turn(turn, &tools);
+        assert_eq!(normalized.tool_calls[0].name, "mcp_local-mcp_readfile", "the hyphenated server name must survive untouched");
+        assert_eq!(normalized.tool_calls[0].input, json!({ "filePath": "hello.txt" }), "camelCase arg keys must not be snake_cased for mcp bridge calls");
     }
 
     /// 배선 검증 — 원본 규칙 (F-15): 학습(400) 전에는 게이트가 닫혀 본문이 바이트 동일하고,

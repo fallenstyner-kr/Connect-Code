@@ -101,15 +101,16 @@ pub enum McpZone {
 pub fn mcp_zone(url: &str) -> McpZone {
     // 스킴(`http://` 등) 제거 → 호스트[:포트][/경로].
     let rest = url.trim().split_once("://").map(|(_, r)| r).unwrap_or(url.trim());
-    // 경로·쿼리·포트 제거 → 호스트만.
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
+    // 경로·쿼리 제거 → 호스트[:포트].
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // 8차 QA(M-RT-03, 2026-12-04): IPv6 리터럴은 `[::1]:port` 형태 — 포트를 떼려고 첫 `:` 로
+    // 자르면 주소 자체에 `:` 가 여러 개 들어 있어 `[` 만 남는다. 대괄호가 있으면 그 안을
+    // 그대로 호스트로 쓴다.
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("").to_lowercase()
+    } else {
+        authority.split(':').next().unwrap_or("").to_lowercase()
+    };
     if host.is_empty() || host == "localhost" || host == "127.0.0.1" || host == "::1" {
         return McpZone::Localhost;
     }
@@ -694,7 +695,11 @@ impl McpHttpTransport {
         let parsed = url
             .parse::<reqwest::Url>()
             .map_err(|e| McpError::Transport(format!("bad url: {e}")))?;
-        let host = parsed.host_str().unwrap_or("");
+        // 8차 QA(M-RT-03, 2026-12-04): `host_str()`는 IPv6 호스트를 대괄호 포함으로 돌려준다
+        // (`"[::1]"`) — 문자열로 `"::1"`과 직접 비교하면 항상 실패해 문서화된 정책(루프백 허용)과
+        // 달리 IPv6 루프백이 전부 거부됐다. 대괄호를 벗겨내고 비교한다.
+        let host_raw = parsed.host_str().unwrap_or("");
+        let host = host_raw.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host_raw);
         if !matches!(parsed.scheme(), "http" | "https")
             || !matches!(host, "localhost" | "127.0.0.1" | "::1")
         {
@@ -707,6 +712,14 @@ impl McpHttpTransport {
             url: url.to_string(),
             headers: headers.to_vec(),
         })
+    }
+
+    /// `p15_mcp_skill`(스킬 내장 MCP)용 — 호출부가 이미 자체 SSRF 검사(LAN/루프백만
+    /// 차단, 퍼블릭 URL은 허용 — `skill_index_feeds_mcp_manager` 테스트가 이 정책을
+    /// 고정한다)를 끝낸 뒤 쓴다. 위 `new`/`new_with_headers`의 localhost 전용 정책은
+    /// 호스트가 관리하는 일반 MCP 커넥터에만 맞는 더 좁은 규칙이라 여기엔 안 맞는다.
+    pub(crate) fn new_unchecked(url: &str, timeout: Duration, headers: &[(String, String)]) -> Self {
+        McpHttpTransport { timeout, url: url.to_string(), headers: headers.to_vec() }
     }
 }
 
@@ -736,11 +749,22 @@ impl Transport for McpHttpTransport {
                     .unwrap_or("")
                     .to_string();
                 let text = resp.text().map_err(|e| McpError::Transport(e.to_string()))?;
+                // 8차 QA(M-RT-03, 2026-12-04): 상태 코드를 먼저 본다 — 전엔 본문을 JSON/SSE 로
+                // 해석(`parse_mcp_http_response_body`)한 결과가 있어야만 상태 코드를 봤다. 4xx/5xx
+                // 가 평문 에러 바디(흔히 HTTP 401/403/500 기본 오류 페이지)를 보내면 그 JSON 파싱
+                // 실패("expected value at line 1 column 1")가 실제 상태 코드를 가려 "무슨 오류인지
+                // 전혀 알 수 없는" 메시지만 남았다. 성공이 아니면 본문을 구조 해석하지 않고 상태
+                // 코드로 바로 실패한다(본문 앞부분은 참고용으로만 덧붙인다).
+                if !status.is_success() {
+                    let excerpt: String = text.chars().take(200).collect();
+                    return Err(McpError::Protocol(if excerpt.trim().is_empty() {
+                        format!("http {status}")
+                    } else {
+                        format!("http {status}: {excerpt}")
+                    }));
+                }
                 let body = parse_mcp_http_response_body(&content_type, &text)
                     .map_err(|e| McpError::Transport(e.to_string()))?;
-                if !status.is_success() {
-                    return Err(McpError::Protocol(format!("http {status}")));
-                }
                 if msg.get("id").is_none() {
                     return Ok(json!(null));
                 }
@@ -840,6 +864,17 @@ impl McpLifecycle {
         self.state = McpState::Ready;
         self.connected_at = Some(std::time::Instant::now());
         Ok(())
+    }
+
+    /// 이미 핸드셰이크까지 끝낸 `Arc<McpClient>`를 그대로 붙인다 — `attach`와 달리 호출부가
+    /// `McpClient::new`+`initialize`+`list_tools`를 **이미 전역 락 밖에서** 끝낸 결과를 넣을 때
+    /// 쓴다(`p15_mcp_skill.rs`가 skill_mcp_start 를 취소 가능하게 만들며 신설, 2026-12-04).
+    pub(crate) fn attach_client(&mut self, client: Arc<McpClient>, tools: Vec<Value>) {
+        self.client = Some(client);
+        self.tools = tools;
+        self.error = None;
+        self.state = McpState::Ready;
+        self.connected_at = Some(std::time::Instant::now());
     }
 
     /// 이미 준비된 연결(호스트가 띄운 서버)을 붙인다.
@@ -1359,6 +1394,31 @@ impl McpManager {
         blocked
     }
 
+    /// 다른 매니저(보통 턴 사이 재읽은 설정으로 새로 만든 임시 매니저)에 있는, 이 매니저엔
+    /// 아직 없는 서버만 합류시킨다 — 이미 연결된 서버는 건드리지 않는다(재연결·재시작 없음).
+    /// 승인 항목(`workspace_items`)도 새로 합류한 서버만큼 같이 넘어와야, 다음 연결 시도가
+    /// 승인 절차를 제대로 탄다. 새로 합류한 서버 이름을 돌려준다.
+    ///
+    /// 8차 QA(M-RT-05, 2026-12-04): `--daemon` 모드에서 턴 사이 config.json 에 새로 추가한
+    /// MCP 서버가 데몬 세션 내내 반영되지 않았다 — 데몬의 MCP 매니저는 최초 연결 시점의
+    /// 설정을 영원히 들고 있었고, 설정 핫 리로드는 `model`/`think`/`baseUrl` 류만 반영했다.
+    pub fn merge_from(&mut self, other: &McpManager) -> Vec<String> {
+        let new_configs: Vec<McpServerConfig> = other
+            .configs
+            .iter()
+            .filter(|c| !self.configs.iter().any(|existing| existing.name.eq_ignore_ascii_case(&c.name)))
+            .cloned()
+            .collect();
+        let names: Vec<String> = new_configs.iter().map(|c| c.name.clone()).collect();
+        self.merge_configs(new_configs);
+        for name in &names {
+            if let Some(item) = other.workspace_items.get(name) {
+                self.workspace_items.insert(name.clone(), item.clone());
+            }
+        }
+        names
+    }
+
     /// 추가 MCP 서버 설정을 병합한다(이름이 이미 존재하면 기존 설정 우선). 추가된 수 반환.
     pub fn merge_configs(&mut self, extra: Vec<McpServerConfig>) -> usize {
         let mut added = 0;
@@ -1753,6 +1813,10 @@ mod tests {
         assert_eq!(mcp_zone_gate("http://192.168.1.10:9000", false), ZoneVerdict::Deny);
         assert_eq!(mcp_zone_gate("http://192.168.1.10:9000", true), ZoneVerdict::Allow);
         assert_eq!(mcp_zone_gate("https://api.example.com", true), ZoneVerdict::Deny);
+        // 8차 QA(M-RT-03, 2026-12-04): `[::1]:port` 는 포트를 떼려고 첫 `:` 로 자르면 `[` 만
+        // 남아 `::1` 과 매치되지 않았다 — 문서화된 정책(`::1` → Localhost)과 달리 거부됐다.
+        assert_eq!(mcp_zone("http://[::1]:8080/mcp"), McpZone::Localhost, "bracketed ::1 with a port");
+        assert_eq!(mcp_zone_gate("http://[::1]:8080/mcp", false), ZoneVerdict::Allow);
     }
 
     #[test]
@@ -2058,6 +2122,13 @@ while ($null -ne ($line = $reader.ReadLine())) {
     fn http_accepts_localhost() {
         let res = McpHttpTransport::new("http://127.0.0.1:9999/mcp", DEFAULT_TIMEOUT);
         assert!(res.is_ok());
+        let res = McpHttpTransport::new("http://localhost:9999/mcp", DEFAULT_TIMEOUT);
+        assert!(res.is_ok());
+        // 8차 QA(M-RT-03, 2026-12-04): 문서화된 정책이 "localhost/127.0.0.1/::1 만" 허용인데
+        // IPv6 루프백 리터럴이 거부됐다 — `Url::host_str()`가 IPv6 호스트는 대괄호를 포함해
+        // `"[::1]"`로 돌려주는데 비교 대상은 대괄호 없는 `"::1"`이었다.
+        let res = McpHttpTransport::new("http://[::1]:9999/mcp", DEFAULT_TIMEOUT);
+        assert!(res.is_ok(), "::1 (IPv6 loopback) must be accepted per the documented policy, is_err={}", res.is_err());
     }
 
     /// `tools/call` 에만 `delay_secs` 만큼 늦게 답하는 가짜 stdio 서버의 설정.
@@ -2271,6 +2342,38 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         assert_eq!(mgr.state("bad2"), McpState::Failed);
         let states = mgr.states();
         assert_eq!(states.len(), 4);
+    }
+
+    /// 8차 QA(M-RT-05, 2026-12-04): 데몬 모드에서 턴 사이 config.json 에 추가된 서버가 반영
+    /// 안 됐다 — 새로 읽은 설정으로 만든 임시 매니저를 이미 살아있는 매니저에 합류시키면,
+    /// 이미 있던 서버(지문·상태)는 그대로고 새 서버만 추가돼야 한다.
+    #[test]
+    fn merge_from_adds_only_new_servers_and_keeps_existing_untouched() {
+        let settings1 = json!({
+            "integrations": { "mcp": { "servers": [
+                { "name": "srv1", "transport": "stdio", "command": "node", "args": ["a.js"] }
+            ] } }
+        });
+        let mut mgr = McpManager::from_settings(&settings1);
+        assert_eq!(mgr.configs().len(), 1);
+
+        // 턴 사이 config.json 에 srv2 가 추가됨 — 새 임시 매니저로 다시 읽는다.
+        let settings2 = json!({
+            "integrations": { "mcp": { "servers": [
+                { "name": "srv1", "transport": "stdio", "command": "node", "args": ["a.js"] },
+                { "name": "srv2", "transport": "stdio", "command": "node", "args": ["b.js"] }
+            ] } }
+        });
+        let fresh = McpManager::from_settings(&settings2);
+        let added = mgr.merge_from(&fresh);
+        assert_eq!(added, vec!["srv2".to_string()]);
+        assert_eq!(mgr.configs().len(), 2, "srv1 은 중복 추가되지 않고 srv2 만 새로 생긴다");
+        assert!(mgr.configs().iter().any(|c| c.name == "srv2"));
+
+        // 이미 있던 srv1 을 다시 합류 시도해도 중복으로 늘지 않는다(멱등).
+        let added2 = mgr.merge_from(&fresh);
+        assert!(added2.is_empty());
+        assert_eq!(mgr.configs().len(), 2);
     }
 
     #[test]
@@ -3224,6 +3327,33 @@ mod tests_g26 {
         let res = t.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), Duration::from_secs(5));
         server.join().unwrap();
         assert_eq!(res.unwrap(), json!({ "tools": [] }));
+    }
+
+    /// 8차 QA(M-RT-03, 2026-12-04): HTTP 401(+평문 바디)이 상태 코드를 가리고 JSON 파싱 오류
+    /// ("expected value at line 1 column 1")만 노출했다 — 상태 코드가 그대로 드러나야 한다.
+    #[test]
+    fn streamable_http_transport_surfaces_the_status_code_not_a_json_parse_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = "Unauthorized: missing API key";
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        });
+        let t = McpHttpTransport::new(&format!("http://127.0.0.1:{port}/mcp"), Duration::from_secs(5)).unwrap();
+        let res = t.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), Duration::from_secs(5));
+        server.join().unwrap();
+        let err = res.unwrap_err().msg();
+        assert!(err.contains("401"), "the status code must survive, got: {err}");
+        assert!(!err.contains("expected value"), "must not be masked by a JSON parse error, got: {err}");
     }
 
     #[test]

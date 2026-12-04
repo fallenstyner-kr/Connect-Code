@@ -6423,12 +6423,18 @@ fn skills_view(config_file: &str, workspace: &str) -> Value {
     }
     let claude_home = if cfg!(test) { Some(std::path::Path::new(workspace)) } else { None };
     let include_global = connect_engine::claude_compat::auto_load_global_claude_plugins(&cfg);
-    for rec in connect_engine::claude_compat::discover_claude_skills_scoped(
-        std::path::Path::new(workspace),
-        claude_home,
-        include_global,
-    ) {
-        push_skill_detail(std::path::Path::new(&rec.path), &disabled_lower, &mut seen_paths, &mut loaded);
+    // 8차 QA(S-RT-06C, 2026-12-04): 엔진의 `build_active_skill_index`와 같은 게이트 —
+    // `claudeCompat.enabled`/`loadSkills`가 꺼졌으면 이 계층을 스캔하지 않는다.
+    let claude_compat_skills_on = cfg.pointer("/integrations/claudeCompat/enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+        && cfg.pointer("/integrations/claudeCompat/loadSkills").and_then(|v| v.as_bool()).unwrap_or(true);
+    if claude_compat_skills_on {
+        for rec in connect_engine::claude_compat::discover_claude_skills_scoped(
+            std::path::Path::new(workspace),
+            claude_home,
+            include_global,
+        ) {
+            push_skill_detail(std::path::Path::new(&rec.path), &disabled_lower, &mut seen_paths, &mut loaded);
+        }
     }
     // 번들 기본 스킬 (바이너리에 내장 · 추출) — 같은 이름의 사용자 스킬이 있으면 그쪽이 우선.
     // (cfg!(test): 단위 시험이 실제 사용자 폴더에 추출하지 않도록 끈다 — `claude_home` 과 같은 규칙.)
@@ -6523,6 +6529,15 @@ fn parse_skill_detail(
         let mut i = 0usize;
         while i < hdr_lines.len() {
             let line = hdr_lines[i];
+            // 8차 QA(D-RT-01, 2026-12-04): 들여쓰기를 안 보고 "name:"/"description:" 를
+            // 찾으면 `mcp:` 블록 안의 `  name: mcp-srv`(MCP 서버 이름)도 똑같이 걸려, 나중에
+            // 나온 쪽이 이겨서 스킬 자체의 `name:`을 덮어썼다 — "skills.disabled"에 엉뚱한
+            // 이름("mcp-srv")이 적혀 엔진은 그 스킬을 끈 적이 없다고 본다. 최상위(들여쓰기
+            // 없는) 키만 본다.
+            if line.starts_with(' ') || line.starts_with('\t') {
+                i += 1;
+                continue;
+            }
             let t = line.trim();
             if let Some(v) = t.strip_prefix("name:") {
                 let v = v.trim().trim_matches('"').trim_matches('\'');
@@ -6592,10 +6607,54 @@ fn parse_skill_detail(
     }))
 }
 
-fn format_skill_markdown(name: &str, description: &str, body: &str) -> String {
+/// `extra_frontmatter` — `name:`/`description:` 를 뺀 나머지 frontmatter 줄(끝에 `\n` 포함,
+/// 없으면 빈 문자열) — `extract_extra_frontmatter()`가 기존 파일에서 뽑아 준다. 8차 QA(D-RT-02,
+/// 2026-12-04): 이 간단한 편집 폼은 name/description/body 만 다루는데, 예전엔 저장할 때마다
+/// `mcp:`/`triggers:`/`version:` 같은 다른 frontmatter 필드를 전부 지웠다.
+fn format_skill_markdown(name: &str, description: &str, body: &str, extra_frontmatter: &str) -> String {
     let safe_name = name.replace(['\r', '\n'], " ").trim().to_string();
     let safe_desc = description.replace(['\r', '\n'], " ").trim().to_string();
-    format!("---\nname: {safe_name}\ndescription: {safe_desc}\n---\n\n{}\n", body.trim_end())
+    format!("---\nname: {safe_name}\ndescription: {safe_desc}\n{extra_frontmatter}---\n\n{}\n", body.trim_end())
+}
+
+/// 기존 SKILL.md 의 frontmatter 에서 `name:`/`description:`(및 그 들여쓴 멀티라인 연속줄)을 뺀
+/// 나머지를 그대로 돌려준다 — `mcp:`/`triggers:`/`version:`/`skill_id:`/`required_tools:` 등
+/// 이 편집 폼이 모르는 필드를 저장 시 보존하는 데 쓴다(8차 QA, D-RT-02, 2026-12-04).
+fn extract_extra_frontmatter(raw: &str) -> String {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.first().map(|l| l.trim()) != Some("---") {
+        return String::new();
+    }
+    let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim() == "---") else {
+        return String::new();
+    };
+    let hdr = &lines[1..=end_idx];
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < hdr.len() {
+        let line = hdr[i];
+        let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
+        if is_top_level {
+            let t = line.trim();
+            if t.starts_with("name:") || t.starts_with("description:") {
+                // 이 키의 들여쓴 멀티라인 연속줄까지 함께 건너뛴다.
+                let mut j = i + 1;
+                while j < hdr.len() && (hdr[j].starts_with(' ') || hdr[j].starts_with('\t')) {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        out.push(line);
+        i += 1;
+    }
+    if out.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", out.join("\n"))
+    }
 }
 
 fn skill_slug(name: &str) -> String {
@@ -6704,7 +6763,7 @@ fn create_skill(workspace: &str, m: &Value) -> Result<String, String> {
         return Err(tr!("이미 같은 폴더의 스킬이 존재합니다: {}", "A skill already exists in that folder: {}", file.display()));
     }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(&file, format_skill_markdown(name, desc, body)).map_err(|e| e.to_string())?;
+    std::fs::write(&file, format_skill_markdown(name, desc, body, "")).map_err(|e| e.to_string())?;
     Ok(name.to_string())
 }
 
@@ -6715,12 +6774,26 @@ fn update_skill(config_file: &str, m: &Value) -> Result<String, String> {
     if path_str.is_empty() || !std::path::Path::new(path_str).is_file() {
         return Err(tr!("수정할 스킬 파일을 찾을 수 없습니다: {path_str}", "Skill file to edit not found: {path_str}"));
     }
+    // 8차 QA(D-RT-02, 2026-12-04): 번들 스킬은 앱이 업데이트마다 다시 추출해 덮어쓰는 공유
+    // 사본이다 — 여기서 수정을 허용하면 그 수정이 다음 업데이트에 조용히 사라진다.
+    if let Some(bundled_root) = connect_engine::bundled_skills::root(None) {
+        if std::path::Path::new(path_str).starts_with(&bundled_root) {
+            return Err(tr!(
+                "번들 스킬은 수정할 수 없습니다. 비활성화한 뒤 새 스킬로 만드세요.",
+                "Bundled skills can't be edited. Disable it and create a new skill instead."
+            ));
+        }
+    }
     if new_name.is_empty() {
         return Err(tr!("스킬 이름이 비어 있습니다.", "The skill name is empty."));
     }
     let desc = m["description"].as_str().unwrap_or("").trim();
     let body = m["body"].as_str().unwrap_or("");
-    std::fs::write(path_str, format_skill_markdown(new_name, desc, body))
+    // 8차 QA(D-RT-02, 2026-12-04): 이 편집 폼은 name/description/body 만 다룬다 — 기존 파일에
+    // 있던 다른 frontmatter 필드(mcp:/triggers:/version: 등)를 보존한다.
+    let old_raw = std::fs::read_to_string(path_str).unwrap_or_default();
+    let extra_frontmatter = extract_extra_frontmatter(&old_raw);
+    std::fs::write(path_str, format_skill_markdown(new_name, desc, body, &extra_frontmatter))
         .map_err(|e| tr!("스킬 파일을 저장하지 못했습니다: {e}", "Could not save the skill file: {e}"))?;
 
     // 이름이 바뀌었다면 `skills.disabled` 목록의 이름도 함께 갱신한다.
@@ -8363,7 +8436,7 @@ mod tests {
         assert!(enh.contains("window.__connectDropGuard"), "drops outside the composer must not navigate the webview");
     }
 
-    static TEST_DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::mcp_brain::TEST_DATA_DIR_LOCK;
 
     #[test]
     fn regenerate_extracts_last_user_prompt_and_augments_stream_end() {
@@ -8696,6 +8769,50 @@ mod tests {
         let v5 = skills_view(cfg.to_str().unwrap(), ws.to_str().unwrap());
         assert_eq!(v5["paths"][0], p2.to_str().unwrap());
         assert!(update_skill_path(cfg.to_str().unwrap(), p2.to_str().unwrap(), &dir.join("missing").to_string_lossy()).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 8차 QA(D-RT-02, 2026-12-04): name/description/body 만 다루는 이 편집 폼이 저장할 때마다
+    /// 기존 `mcp:`/`triggers:`/`version:` frontmatter 를 통째로 지웠다 — 보존해야 한다.
+    #[test]
+    fn update_skill_preserves_mcp_triggers_and_version_frontmatter() {
+        let dir = tmp("skills-preserve-frontmatter");
+        let skill_dir = dir.join("my-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_md,
+            "---\nname: my-skill\ndescription: old desc\nversion: \"2.0.0\"\ntriggers:\n  - foo\n  - bar\nmcp:\n  name: srv\n  transport: stdio\n  command: node\n---\nold body",
+        )
+        .unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+
+        update_skill(
+            cfg.to_str().unwrap(),
+            &serde_json::json!({
+                "path": skill_md.to_str().unwrap(),
+                "originalName": "my-skill",
+                "name": "my-skill",
+                "description": "new desc",
+                "body": "new body"
+            }),
+        )
+        .unwrap();
+
+        let saved = std::fs::read_to_string(&skill_md).unwrap();
+        assert!(saved.contains("description: new desc"));
+        assert!(saved.contains("new body"));
+        assert!(saved.contains("version: \"2.0.0\""), "version: 이 보존돼야 한다: {saved}");
+        assert!(saved.contains("triggers:") && saved.contains("- foo") && saved.contains("- bar"), "triggers: 가 보존돼야 한다: {saved}");
+        assert!(saved.contains("mcp:") && saved.contains("name: srv") && saved.contains("command: node"), "mcp: 블록이 보존돼야 한다: {saved}");
+
+        // 엔진 파서가 여전히 올바르게 읽는지(순서가 바뀌어도 mcp: 가 nested 로 유지됨) 왕복 확인.
+        let rec = connect_engine::p11_runtime::parse_skill(&saved, skill_md.to_str().unwrap()).unwrap();
+        assert_eq!(rec.name, "my-skill");
+        assert_eq!(rec.description, "new desc");
+        assert_eq!(rec.mcp.unwrap().name, "srv");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9577,6 +9694,53 @@ mod tests {
         let parsed = parse_skill_detail(&skill_md, &std::collections::HashSet::new()).unwrap();
         assert_eq!(parsed["name"], "academy-guide");
         assert_eq!(parsed["description"], "Interactive academy walkthrough for new developers.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 8차 QA(D-RT-01, 2026-12-04): `mcp:` 블록 안의(들여쓴) `name: mcp-srv`를 스킬 자신의
+    /// `name:`으로 착각하면 안 된다 — 전엔 들여쓰기를 안 보고 "name:"이 나오는 줄을 다 봐서
+    /// 나중에 나온 중첩 `mcp.name`이 최상위 이름을 덮어썼다.
+    #[test]
+    fn parse_skill_file_does_not_confuse_nested_mcp_name_with_the_skills_own_name() {
+        let dir = tmp("skill-mcp-name-collision");
+        let skill_dir = dir.join("my-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_md,
+            "---\nname: my-skill\ndescription: does X\nmcp:\n  name: mcp-srv\n  transport: stdio\n  command: node\n---\nBody text\n",
+        ).unwrap();
+        let parsed = parse_skill_detail(&skill_md, &std::collections::HashSet::new()).unwrap();
+        assert_eq!(parsed["name"], "my-skill", "중첩된 mcp.name 에 덮이면 안 된다");
+        assert_eq!(parsed["description"], "does X");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 8차 QA(S-RT-06C, 2026-12-04): `claudeCompat.loadSkills: false` 를 꺼도 데스크톱 스킬
+    /// 모달의 `.claude/skills/` 스캔이 항상 돌았다 — 엔진 쪽(`build_active_skill_index`)과 같은
+    /// 게이트를 적용한다.
+    #[test]
+    fn skills_view_excludes_claude_compat_skills_when_load_skills_is_off() {
+        let dir = tmp("skills-view-loadskills-off");
+        let claude_skill_dir = dir.join(".claude").join("skills").join("compat-skill");
+        std::fs::create_dir_all(&claude_skill_dir).unwrap();
+        std::fs::write(
+            claude_skill_dir.join("SKILL.md"),
+            "---\nname: compat-skill\ndescription: from .claude/skills\n---\nbody",
+        )
+        .unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+
+        let view_default = skills_view(cfg.to_str().unwrap(), dir.to_str().unwrap());
+        let names_default: Vec<&str> = view_default["loaded"].as_array().unwrap().iter().filter_map(|s| s["name"].as_str()).collect();
+        assert!(names_default.contains(&"compat-skill"), "기본값은 켜져 있어야 한다: {names_default:?}");
+
+        std::fs::write(&cfg, serde_json::json!({ "integrations": { "claudeCompat": { "loadSkills": false } } }).to_string()).unwrap();
+        let view_off = skills_view(cfg.to_str().unwrap(), dir.to_str().unwrap());
+        let names_off: Vec<&str> = view_off["loaded"].as_array().unwrap().iter().filter_map(|s| s["name"].as_str()).collect();
+        assert!(!names_off.contains(&"compat-skill"), "loadSkills:false 면 빠져야 한다: {names_off:?}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

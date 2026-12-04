@@ -12,6 +12,114 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-12-04 (v1.0.21 위 · 사용자 전달 추가 QA 목록(M-RT/S-RT/D-RT) 13건 수정 + 3건 검토 후 보류)**:
+  사용자가 전달한 QA 목록(M-RT-01~06·S-RT-01~06C·D-RT-01~03, 총 16건, D-RT-03 은 별도 항목에 기록)을
+  하나씩 코드로 재확인하며 처리했다 — M-RT-01/04C 는 F-1(위 항목)에 포함.
+  - **M-RT-02 — MCP 브리지 도구 이름·인자 손상(하이픈 서버명)**: `provider.rs::normalize_turn()`이
+    내장 도구 14종 전용 별칭/snake_case 정규화를 `mcp_<server>_<tool>` 브리지 호출에도 걸어, 서버명에
+    하이픈이 있으면(`to_snake_case`가 하이픈·camelCase 경계를 전부 `_`로 바꾼다) 실제 서버로 보낼
+    이름을 못 찾고(`resolve_bridge_tool` 실패) 깨진 통짜 문자열을 그대로 보냈다 — 스키마 조회도 이름이
+    깨져 실패해 camelCase 인자 키(`filePath`)가 `file_path`로 영구 손상됐다. `mcp_` 로 시작하는 이름은
+    통째로 통과시킨다. 테스트 1건(`normalize_turn_leaves_mcp_bridge_tool_calls_untouched`).
+  - **M-RT-03 — HTTP MCP IPv6/상태코드**: (1) `[::1]` 리터럴이 `host_str()`가 대괄호를 포함해 돌려주는
+    것과 문자열 비교해 항상 거부됨(`McpHttpTransport::new_with_headers`) — 대괄호를 벗기고 비교.
+    (2) 같은 문제가 `mcp_zone()`의 포트 분리(첫 `:` 로 자름)에도 있어 고쳤다. (3) HTTP 4xx/5xx 가
+    평문 바디를 보내면 상태 코드 확인보다 먼저 JSON/SSE 파싱을 시도해 그 파싱 실패("expected value at
+    line 1 column 1")가 실제 상태 코드(예: 401)를 가렸다 — 상태를 먼저 본다. 테스트 3건. **보류**:
+    keepalive(연결을 안 끊는) SSE 응답은 `resp.text()`가 EOF 를 기다려 설정한 타임아웃까지는 멈추지만
+    (무한 대기 아님) 오류 메시지가 불친절하다(`"error decoding response body"`) — 구조적으로
+    스트리밍 바디를 부분 판독하는 재작성이 필요해 이번엔 보류, 심각도 낮음(결국 타임아웃으로 끝남).
+  - **M-RT-04B — 스킬 MCP YAML 따옴표·도구 미반환**: `p11_runtime.rs::parse_mcp_block()`이
+    `name`/`transport`/`command`/`url` 단일 값의 둘러싼 따옴표를 안 벗겨(`args` 멀티라인 리스트는
+    이미 벗기고 있었다) `name: "qsrv"` 가 `mcpName="\"qsrv\""`로 저장되고 명령에 따옴표가 낀 채
+    실행돼 Windows 에서 `os error 123`으로 깨졌다 — 벗긴다. `skill_mcp_list`/`start` 성공 결과에
+    도구 이름+설명이 전혀 없어 모델이 `skill_mcp_call`에 뭘 넘길지 알 수 없었다 — `SkillMcpManager::
+    tools_for()`를 신설해 둘 다에 실었다. 테스트 2건.
+  - **M-RT-05 — 데몬 2턴 MCP 등록 소실·설정 미반영**: (1) `agent.rs`의 데몬 턴 경계 세션 재동기화가
+    `executor`(`ToolExecutor`, 권한 분류 레지스트리)를 통째로 새로 만들면서 이미 연결된 MCP 서버의
+    도구를 재등록하지 않아, 그 뒤 턴에서 MCP 브리지 호출이 "mcp" 권한이 아니라 일반 쓰기 경로로
+    떨어져 엉뚱하게 "작업공간 밖 쓰기" 승인을 요구했다 — 재구성 직후 이미 연결된 서버의 도구를
+    다시 등록한다(재연결 없음). (2) 턴 사이 config.json 에 새 MCP 서버를 추가해도 데몬의 MCP
+    매니저(`mcp_opt`)는 최초 연결 시점의 설정을 영원히 들고 있어 반영되지 않았다 — `McpManager::
+    merge_from()`(새 서버만 합류, 기존 연결은 안 건드림)을 신설해 설정 핫 리로드 지점에서 호출하고,
+    새로 합류한 서버만 즉시 승인·연결한다. 테스트 1건(`merge_from`). 데몬 전체 플로우의 동적 재현은
+    이번 범위 밖(단위 테스트로 대체).
+  - **M-RT-06 — 검토 후 보류(의도된 동작 또는 낮은 심각도로 판단)**: (a) readOnly 모드에서 `mcp_*`
+    가 광고는 되고 실행만 거절되는 것은 효율성 문제일 뿐 보안·정확성 결함이 아님. (b) Compact(8K)
+    모드가 `skill_lookup`/`mcp_*`/`skill_mcp_*` 를 숨기는 것은 `visible_definitions_compact()`의
+    `CORE_TOOLS` 고정 목록이 "BUG-001"(작은 컨텍스트 창 과부하 방지)이라는 이미 참조된 이유로 설계된
+    것으로 보여 임의로 바꾸지 않음. (c) `{"mcp":{"enabled":false}}` 에도 `.mcp.json` 로드 시도는
+    데스크톱 **대시보드 뷰**(`mcp_view_with_workspace`, 표시 전용·연결 없음)에서만 일어나고 실제
+    연결 경로(`McpManager::from_settings_and_workspace`)는 이미 올바르게 게이트돼 있다 — 파일을
+    읽기만 하는 표시용 정보라 심각도 낮음으로 보류.
+  - **S-RT-01/D-RT-01 — BOM·중첩 mcp.name 충돌**: (1) `p11_runtime.rs::parse_skill()`이 UTF-8 BOM
+    을 안 벗겨 frontmatter 탐지(`lines[0].trim() == "---"`)가 실패, 이름이 디렉터리명으로 폴백하고
+    frontmatter 원문이 본문에 샜다 — 다른 설정 리더와 같은 방식으로 벗긴다. (2) 데스크톱
+    `parse_skill_detail()`의 경량 YAML 스캐너가 들여쓰기를 안 보고 "name:" 이 나오는 모든 줄을 봐서,
+    `mcp:` 블록 안의(들여쓴) `name: mcp-srv`가 스킬 자신의 이름을 덮어썼다 — 꺼려던 스킬이 엉뚱한
+    이름으로 `skills.disabled` 에 기록돼 실제로는 안 꺼졌다. 최상위(들여쓰기 없는) 키만 보게 고쳤다.
+    테스트 3건.
+  - **S-RT-02 — 데몬 2턴 SkillMcpManager 캐시 잔존**: `SkillMcpManager::sync_from_index()`가 추가만
+    하고 절대 지우지 않아, 스킬을 꺼도(인덱스에서 사라져도) `skill_mcp_list`/`start` 는 예전 등록으로
+    계속 성공했다 — 인덱스에서 사라진 스킬은 제거하고, running 중이면 정지한다. 테스트 1건.
+  - **S-RT-03 — `skill` 도구 action:list 의 Gstack 소실**: `skill_tool()`의 list 결과가 **배열**인데
+    `combined.get_mut("skills")`(배열엔 문자열 키가 없어 항상 `None`)로 접근해, 매번 Gstack 스킬
+    전체를 버리고 워크스페이스 스킬만 남겼다 — 배열로 바로 합친다. 테스트 1건.
+  - **S-RT-04 — 상대경로 skills.paths 가 프로세스 CWD 기준으로 풀림**: `build_active_skill_index()`
+    가 `skills.paths`의 상대경로를 `PathBuf::from(p)` 그대로 써(엔진 프로세스의 실제 현재 디렉터리
+    기준), `--cwd`로 지정한 워크스페이스와 무관하게 못 찾아졌다 — 바로 아래 `plugins.paths` 처리와
+    같은 `resolve(cwd, p)`를 쓴다. 테스트 1건.
+  - **S-RT-06A — ui-agent-manager get 이 skills.disabled 무시**: `discover_available_skills()`가
+    `idx.list()`(disabled 필터 있음) 외에 `cwd/skills`·`.connect-code/skills`·`.claude/skills`를
+    직접 다시 훑는 보조 경로(`extra_files`)를 갖고 있는데, 거긴 그 필터가 없었다 — 경로 중복
+    제거(`seen_paths`)는 "이미 idx 에 있던 걸 두 번 안 넣는" 용도일 뿐이라, disabled 라서 idx 에
+    원래 없던 스킬은 그대로 통과했다. 최종 목록에 `skills.disabled` 를 다시 적용한다. 테스트 1건.
+  - **S-RT-06B — 순수 한글 스킬명 import 실패**: `slugify_id()`가 ASCII 영숫자만 받아 순수
+    한글/한자/일본어 등 이름은 빈 문자열을 돌려줘 `import_skill_markdown`이 항상 "스킬 ID를 생성할
+    수 없습니다"로 거절했다 — `mcp.rs::mcp_name_slug`와 같은 해시 폴백(`skill_xxxxxxxx`)을 추가.
+    테스트 1건.
+  - **S-RT-06C — claudeCompat.loadSkills:false 무시**: 원본 설계(`explan/15-features-integrations.md`
+    의 `resolveSkillPaths`)는 `claudeCompat.enabled && loadSkills` 일 때만 `.claude/skills/` 계층을
+    합류시키는데, 이 포팅(`build_active_skill_index` 와 데스크톱 `skills_view` 둘 다)엔 그 확인이
+    전혀 없어 꺼도 항상 스캔했다 — 두 곳 다 게이트를 추가. 테스트 2건(엔진·데스크톱 각 1건).
+  - **D-RT-02 — 데스크톱 스킬 편집이 다른 frontmatter 를 지우고 번들 스킬도 수정 허용**:
+    `format_skill_markdown()`이 항상 `name`/`description` 두 키만 써서, name/description/body 만
+    다루는 이 간단한 편집 폼으로 저장할 때마다 기존 `mcp:`/`triggers:`/`version:`/`skill_id:` 등
+    다른 frontmatter 필드가 전부 사라졌다 — 저장 전 기존 파일에서 그 필드들을 뽑아(`extract_extra_
+    frontmatter()`) 그대로 다시 싣는다. 또한 번들 스킬(앱이 업데이트마다 다시 추출해 덮어쓰는 공유
+    사본)의 수정을 막는 확인이 없어 수정이 가능했는데(수정해도 다음 업데이트에 조용히 사라진다) —
+    `bundled_skills::root()` 안의 경로면 거절한다. 테스트 1건(frontmatter 보존 — 번들 거절은 이
+    빌드에 임베드된 스킬 파일이 있어야 재현 가능해 단위 테스트는 생략, 코드 리뷰로 확인).
+  - **검증**: `cargo test -p connect-engine --lib` 1006개 중 1005 통과(1건은 이번 변경과 무관한 기존
+    타이밍 플레이크, 단독 실행 시 통과) · `cargo test -p connect-desktop` 128개 중 127 통과(1건은
+    실제 OS 창을 쓰는 기존 플레이크, 단독 실행 시 통과) · `cargo build --workspace --release` +
+    `build.ps1 -Target desktop -Configuration Release` EXIT 0.
+- **2026-12-04 (v1.0.21 위 · D-RT-03 보안 결함 수정 — 데스크톱 "MCP 연결 테스트"가 미승인 서버 명령을 승인 없이 실행)**:
+  - **문제**: 사용자가 전달한 추가 QA 목록(D-RT-03)이 지목 — 데스크톱 MCP 대시보드의 "🧪 연결 테스트" 버튼(`desktop/src/mcp_brain.rs::mcp_test_server()`)이 `McpManager::connect()`를 승인 절차 없이 바로 호출해, 저장소에 들어온(사용자가 승인한 적 없는) `.mcp.json`의 `command`를 클릭 한 번으로 실행했다. CLI/엔진의 정상 대화 루프(`agent.rs:956-968`)는 `manager.workspace_items()`(작업 폴더가 정의한 서버) 각각에 `exec_gate.approve()`를 거쳐 승인하지 않으면 `manager.block()`으로 끄는데, 이 테스트-연결 경로만 그 확인이 전혀 없었다. 코드로 확정(재현 PoC: 마커 파일을 쓰는 `.mcp.json` 서버가 미승인 상태로 실제로 실행됨을 테스트로 고정).
+  - **수정 (`desktop/src/mcp_brain.rs::mcp_test_server()`)**: `mgr.connect()` 호출 전에 `mgr.workspace_items()`에서 같은 서버를 찾아, `ExecTrust::load().is_trusted(workspace, &item)`이 아니면 `exec_gate::refusal()`과 같은 문구로 거절하고 연결을 시도하지 않는다. CLI가 이미 쓰는 것과 **같은 승인 집합**(`workspace_items()` — 저장소 안 `.mcp.json`/plugin-공급 설정만 해당)에 **같은 신뢰 저장소**(`ExecTrust`)를 적용했을 뿐이라, 데스크톱 설정 화면으로 직접 추가한 서버(원본 파일이 워크스페이스 밖의 앱 자체 `config.json`)는 `workspace_items()`에 안 잡혀 그대로(승인 없이) 테스트된다 — 기존에 QA 7/8차가 확인한 "미리 등록된 서버는 즉시 테스트 성공" 동작을 그대로 보존.
+  - **테스트 2건**: (1) 미승인 `.mcp.json` 서버 — 거절되고 마커 파일이 생성되지 않음(명령이 실제로 안 돎)을 직접 확인. (2) 같은 서버를 `ExecTrust`로 승인한 뒤에는 거절 문구 없이 연결을 시도함(과도한 차단이 아님을 확인). 두 테스트 다 `CONNECT_CODE_DATA_DIR`(프로세스 전역 env var로 `ExecTrust`가 찾는 데이터 루트를 바꾼다)를 건드려, 이미 `main.rs::tests`에 있던 `TEST_DATA_DIR_LOCK`을 `mcp_brain.rs`로 옮겨 `pub(crate)`로 공유(테스트 전용) — 안 그러면 다른 env-var-mutating 테스트와 경합해 플레이크가 난다(실제로 처음엔 전체 스위트에서 1회 재현됨, 공유 락 적용 후 3연속 전부 통과 확인).
+  - **검증**: `cargo test -p connect-desktop`(IME 창 테스트 제외) 3연속 124개 전부 통과 · `cargo build --workspace --release` + `build.ps1 -Target desktop -Configuration Release` EXIT 0.
+- **2026-12-04 (v1.0.21 위 · 8차 QA F-1/F-2(CLI)·F-1/F-2(데스크톱) 수정 — MCP·skill 무언정지/미표시)**:
+  - **F-1 CLI (P1) — `skill_mcp_start`/`skill_mcp_call` 중단 신호 무시**: 응답 없는 MCP 서버에 걸리면 사용자 중지가 최대 ~30초(기본 핸드셰이크 타임아웃) 동안 반영되지 않았다. 원인 둘: (1) `agent.rs`의 `mcp_*` 브리지 도구 분기도 같은 결함이 있었다 — `execute_bridge_tool_cancellable`은 `cancel_rx`를 보지만, 그 호출이 도는 동안 조종 파일(.inbox abort-redirect)을 읽어 `cancel_tx`를 켜는 "옆 스레드" 폴러가 없었다(`plan::decompose`/`delegate_task`는 이미 각자 폴러를 뒀는데 이 분기만 없었다) — 짧은 주기 폴러를 붙였다. (2) `skill_mcp_start`/`call`은 아예 `executor.execute()`(동기, 전역 `SkillMcpManager` Mutex 를 쥔 채 블로킹 핸드셰이크/호출)로만 갔다 — 그 락을 쥔 동안 **다른** `skill_mcp_*` 호출도 같이 막혔다(동시성 우려). `p15_mcp_skill.rs`에 `start_cancellable`/`call_cancellable`(전역 락은 설정 읽기/결과 등록에만 짧게 쓰고, 실제 블로킹 I/O는 락 밖에서 `spawn_blocking`+`tokio::select!`로 `cancel_rx`와 경합 — stdio는 취소 시 `McpClient::abort()`로 블로킹 중인 `recv_timeout`을 즉시 깨우고 `shutdown()`으로 좀비 프로세스를 막는다)를 신설, `mcp.rs`엔 이미 핸드셰이크 끝낸 `Arc<McpClient>`를 그대로 등록하는 `McpLifecycle::attach_client()`를 추가. `agent.rs`의 메인 턴 루프에 `skill_mcp_start|call` 전용 async 분기를 신설해 이걸 쓴다(list/stop은 블로킹이 없어 기존 동기 경로 그대로). 테스트 3건(취소 시 즉시 종료 확인 — start/call 각각, 핸드셰이크 도중 다른 skill 조회가 락을 안 기다리는지).
+  - **F-2 CLI (P2) — `--yes`가 workspace-exec 승인(MCP·skill_mcp·훅)을 못 건너뜀**: `exec_gate.rs`는 모듈 문서 자체에 "`--yes` 도 승인하지 않는다"고 **의도적으로** 적어 둔 설계였다 — 민감한 외부 프로세스 실행은 한 번은 사람이 보게 한다는 뜻. 그래서 로직은 바꾸지 않고, `--yes`의 CLI 도움말(`args.rs`)에 이 예외를 명시해 발견성만 고쳤다("workspace execution items... always need a one-time `run \"/hooks trust\"`...").
+  - **F-1 데스크톱 (P2) — `skill_lookup` 등 결과가 채팅에 전혀 안 보임**: 근본 원인은 엔진 쪽 `webview_protocol.rs::tool_result_view()`가 `content`/`data` 키가 없는 일반 객체 결과(`skill_lookup`의 `{matches,total}` 등)를 `{content:"", data:<원본>}`으로 감싸는데, 공유 화면 자산 `RUST/webview/main.js::formatToolResult()`의 비-셸 분기가 `typeof result.content === "string"`만 보고 **빈 문자열도 "진짜 결과"로 받아들여** 그 뒤의 `data` 폴백을 절대 못 타는 데 있었다. 셸 도구 분기(`formatCommandToolResult`)는 이미 `result.content || ""`로 빈 문자열을 falsy 취급해 문제가 없었다 — 같은 규칙으로 통일(`result.content !== ""` 조건 추가). `skill_lookup`만 고친 게 아니라 **이 모양(content 없는 객체 결과)에 해당하는 모든 도구**가 같이 고�쳐진다(예: `skill` action=list/read도 같은 결함이 있었을 것으로 보임, 별도 확인 안 함). `RUST/webview/main.js`는 데스크톱·VS Code·harness가 공유하는 단일 자산(`engine/src/webview.rs::page_html()`가 `include_str!`) 이라 전부에 적용된다.
+  - **F-2 데스크톱 (P3) — MCP "연결 테스트" 기본 타임아웃 150초·취소 버튼 없음**: 백엔드(`mcp_test_server()`)는 이미 별도 스레드라 앱 전체는 안 멈추지만(실측 확인됨), 취소 수단이 없어 응답 없는 서버 테스트는 최대 2분 반 동안 "테스트 중…"만 보였다. 백엔드에 취소 토큰을 넣는 대신(스레드를 실제로 끊지는 못한다), `overlay_enhancements.js`에 취소 버튼을 추가해 `state.mcpTestCb`를 비우는 것으로 그 자리에서 바로 빠져나오게 했다 — 늦게 돌아온 백엔드 결과는 `onMcpTestResult`의 `typeof === "function"` 체크에 걸려 조용히 버려진다(기존에 이미 있던 안전장치, 새로 안 만듦).
+  - **검증**: `cargo test -p connect-engine --lib` 997개 중 996 통과(1건은 이번 변경과 무관한 기존 타이밍 플레이크, 단독 실행 시 통과) · `cargo test -p connect-desktop` 123개 중 122 통과(1건은 실제 OS 창을 쓰는 기존 플레이크, 단독 실행 시 통과) · `cargo build --workspace --release` + `build.ps1 -Target desktop -Configuration Release` EXIT 0.
+  - **범위 밖(사용자 보고, 미확인/미수정)**: 같은 날 사용자가 전달한 별도 QA 목록(M-RT-01~06·D-RT-01~03·S-RT-01~06C)중 M-RT-01(일반 mcp_* 취소 폴러 누락)·M-RT-04C(skill_mcp 전역 락+취소 무시)는 위 F-1 수정에 포함됐다. 나머지(서버명 하이픈/camelCase 손상, HTTP MCP 오류 불투명·IPv6 거부, 스킬 MCP YAML 따옴표·도구 미반환, 데몬 2턴 권한 오분류, Desktop MCP "연결 테스트"가 미승인 서버에도 명령을 실행한다는 보안 주장, BOM·mcp.name 충돌로 skills.disabled 무력화, 데몬 2턴 SkillMcpManager 캐시 잔존 등)은 아직 코드로 검증하지 않았다 — 특히 Desktop 미승인 서버 실행 주장은 사실이면 보안 심각도가 높아 최우선 재확인이 필요하다.
+- **2026-12-04 (v1.0.21 위 · RC7-1: `skill_mcp_call` 신규 구현 — 원본엔 없던 기능, 현재 구조에 맞춰 신규 배선)**:
+  - **경위**: 7차 QA(RC7-1)가 `tools.rs` 의 `"skill_mcp_call"` 스키마 분기(도구 스펙·실행 분기 모두 없이 스키마만 있는 죽은 코드)를 발견. `explan/07-tools.md` 의 원본 `skillMcpTools.ts` 에는 `skill_mcp_list`/`start`/`stop` 3종뿐이라 "죽은 코드 제거"로 1차 결정했으나(AskUserQuestion), 사용자가 직후 명시적으로 뒤집어 **"skill_mcp_call은 신규 기능으로 plan에 넣고 현재 구조에 맞게 신규 구현"** 으로 재지시.
+  - **문제**: `SkillMcpManager`(`p15_mcp_skill.rs`)는 SH-08(2026-12-01 코드감사)에 따라 자식 프로세스의 stdin/stdout 을 `Stdio::null()` 로 막아 생명주기(시작/정지)만 추적했다 — 실제로 `tools/call` JSON-RPC 를 보낼 통신 채널이 없어, `skill_mcp_call` 을 아무리 배선해도 걸 곳이 없었다.
+  - **구현**: 엔진이 이미 갖고 있는 일반 MCP 커넥터 아키텍처(`mcp.rs` 의 `McpLifecycle`/`McpClient`/`McpStdioTransport`/`McpHttpTransport`)를 그대로 재사용 — 새 프로토콜 코드를 짜지 않음.
+    - stdio: `SkillMcpManager::start()` 가 `McpLifecycle::connect()`(일반 MCP 서버와 동일 경로 — `Stdio::piped()`, UTF-8 복원력 있는 읽기 스레드, 죽으면 다음 호출에 재시작)를 호출해 실제 `initialize` 핸드셰이크까지 마친 뒤에만 `running` 으로 본다. **의도된 동작 변화**: 핸드셰이크 없이 그냥 떠 있기만 해도 되던 이전 "시작"의 의미가, 실제 MCP 서버여야 통과하는 것으로 바뀜(진짜 MCP 가 아닌 커맨드는 이제 start 가 실패— `start_stdio_without_real_mcp_server_fails` 테스트로 고정).
+    - http: `McpLifecycle::attach()`(핸드셰이크 생략 — 원래부터 "실제 연결은 외부에서 처리"가 설계 의도였고, `skill_index_feeds_mcp_manager`/`skill_mcp_tools_pipeline` 테스트가 퍼블릭 URL 허용을 이미 고정하고 있어 유지)로 붙여 호출 시점에만 실제 HTTP 트래픽이 나간다. 일반 MCP 커넥터의 `McpHttpTransport::new`(localhost 전용 SSRF 정책)는 스킬 MCP 의 "퍼블릭 URL 허용, LAN/루프백만 차단" 정책과 달라 그대로 못 썼다 — `McpHttpTransport::new_unchecked()`(`pub(crate)`, 호출부가 이미 자체 SSRF 검사를 끝냈다는 전제)를 `mcp.rs` 에 추가해, 기존 `extract_host`+`is_blocked_network_address` 체크 뒤에 씀.
+    - `SkillMcpManager::call(skill_name, tool_name, args)` 신규 — running 상태의 `McpLifecycle::call()` 로 실제 `tools/call` 왕복. `tools.rs` 에 `ToolSpec("skill_mcp_call", permission="write")` + 스키마(`skillName`/`toolName`/`arguments`) + `execute()` 디스패치 추가(기존 `skill_mcp_list|start|stop` 분기에 합류).
+    - `SkillMcpEntry.pid` 필드 제거 — `McpLifecycle` 은 pid 를 밖으로 노출하지 않고, 이 필드는 `#[serde(skip)]` 라 애초에 소비자가 없었다(죽은 데이터를 유지하지 않음).
+  - **검증**: `cargo build -p connect-engine` EXIT 0 · `cargo test -p connect-engine --lib`(p15_mcp_skill 9개 — 가짜 PowerShell MCP 서버로 start/call/stop 실제 왕복 포함, tools::skill_mcp_tools_pipeline, p11_runtime::skill_index_feeds_mcp_manager, mcp:: 44개 전부 통과). `base_registry` 도구 총수 56→57(스킬 MCP 4종으로) 갱신.
+- **2026-12-04 (v1.0.21 위 · 6차 QA RD6-1: `window.confirm`/`alert` 무언정지 — 수정 시도 되돌림)**:
+  - **문제**: 데스크톱 앱에서 `window.confirm()`/`window.alert()` 을 띄우는 플로우(설정 변경 후 ✕ 닫기, 세션 삭제 등)에서 CDP(원격 디버깅)가 붙어 있을 때 전체가 멈추는 증상(6차 QA RD6-1, P1)이 발견됨.
+  - **시도한 수정**: `webview2-com`/`windows` 를 Windows 전용 의존성으로 추가하고, `wry::WebViewExtWindows::webview()` 로 얻은 raw `ICoreWebView2` 에 `add_ScriptDialogOpening` 핸들러를 등록해 WebView2 자체 대화상자(와 그걸 가로채는 CDP 경로)를 우회시키고 Win32 `MessageBoxW` 로 대신 띄우려 했음.
+  - **되돌림 이유**: 진단용 `eprintln!` 을 모든 단계에 넣어 재검증한 결과, `add_ScriptDialogOpening` 등록 자체는 성공(토큰 발급, 에러 없음)하지만 실제 `window.confirm()` 발생 시 핸들러가 **전혀 호출되지 않음**(CDP 연결 여부와 무관) — WebView2/wry/webview2-com 내부(버전 호환성·COM Send/Sync·재진입 데드락 방지 구조까지 다 확인했지만 이 단계에서는) 근본 원인을 찾지 못함. 더 중요한 사실: **CDP(원격 디버깅 포트) 없이 순수 실사용 환경에서는 애초에 멈추지 않는다** — WebView2 기본 대화상자가 정상 동작하고 선택도 정확하며 창도 정상 종료됨. CDP 가 붙은 상태에서 아무도 대화상자에 응답하지 않을 때만 멈추는 것은 Puppeteer/Playwright 류에서도 잘 알려진 "디버거가 붙어서 생기는 현상"이고, 실사용자에게 영향이 없는 것으로 확인됨. 사용자 결정(2026-12-04): 효과 없는 수정을 유지할 이유가 없어 전체 되돌림 — `desktop/src/main.rs`의 `install_script_dialog_interceptor`/`drain_pending_script_dialogs`/`PendingScriptDialog` 와 호출부, `desktop/Cargo.toml`의 `webview2-com`/`windows` 의존성 전부 제거.
+  - **검증**: `cargo build -p connect-engine`/`cargo test -p connect-engine --lib` (994개 중 993 통과·1건은 기존에도 있던 타이밍 민감 테스트의 전체-병렬-실행 시 플레이크 — 단독 실행 시 통과, 이번 변경과 무관) — 데스크톱 쪽은 코드를 되돌린 것뿐이라 별도 빌드 불필요.
 - **2026-12-04 (v1.0.21 위 · 워크스페이스 내용 검색 경쟁 조건 수정)**:
   - **문제**: `desktop:searchWorkspace`(내용 전체 검색)가 요청 식별자 없이 단일 콜백 슬롯(`state.searchWorkspaceCb`)만 쓰고 있어, 빠른 검색 뒤 곧바로 느린 검색을 보내면 늦게 도착한 옛 검색 결과가 최신 검색 결과를 덮어씀(5차 QA 사후 검증에서 4번 중 3번 재현). 형제 기능인 파일명 검색(`desktop:findFiles`)은 이미 `requestId` 왕복으로 이 문제를 막고 있었음.
   - **수정 (`desktop/src/main.rs` · `desktop/src/overlay_enhancements.js`)**: `desktop:searchWorkspace` 핸들러가 요청의 `requestId` 를 `workspace_ops::search_in_workspace` 결과 Value 에 그대로 실어 돌려주도록(`findFiles` 와 동일 패턴) 수정. JS 쪽은 `state.searchWorkspaceReqId`/`searchWorkspaceSeq` 를 추가해 검색 제출마다 고유 id 를 발급·전송하고, 결과 콜백 맨 앞에서 `res.requestId !== state.searchWorkspaceReqId` 면 조용히 버려 늦게 도착한 옛 결과가 화면을 덮어쓰지 못하도록 함.

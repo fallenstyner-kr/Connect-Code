@@ -399,6 +399,11 @@ const TRUNCATION_FOOTER: &str = "\n…(skill body truncated)";
 
 /// SKILL.md 파싱 — 원본 `parseSkill`(frontmatter + 본문 절단).
 pub fn parse_skill(raw: &str, file: &str) -> Option<SkillRecord> {
+    // 8차 QA(S-RT-01, 2026-12-04): UTF-8 BOM(`\u{feff}`)으로 시작하는 파일은 `read_to_string`이
+    // 그대로 디코딩해 첫 줄이 `"\u{feff}---"`가 되고, 그 아래 `.trim() == "---"` 검사가 걸려
+    // frontmatter 전체를 못 찾았다 — 이름을 디렉터리명으로 폴백하고 frontmatter 원문이 본문에
+    // 그대로 노출됐다. 다른 설정 리더(`read_cfg`/`ExecTrust::load_from`)와 같은 방식으로 벗긴다.
+    let raw = raw.trim_start_matches('\u{feff}');
     let lines: Vec<&str> = raw.split('\n').collect();
     let mut name: Option<String> = None;
     let mut description = String::new();
@@ -525,6 +530,22 @@ pub fn parse_skill(raw: &str, file: &str) -> Option<SkillRecord> {
 /// frontmatter `mcp:` 블록 파싱 — 원본 `parseMcpBlock`. `name` 이 없으면 전체를
 /// 버린다 (잘못된 mcp 블록이 있어도 스킬 자체는 로드되고 mcp 만 없어짐).
 /// `args` 는 인라인 JSON 배열(["-y","pkg"]) 또는 멀티라인 YAML 리스트(- "-y") 둘 다 지원.
+/// YAML 스칼라의 둘러싼 따옴표를 벗긴다 — `"qsrv"`/`'qsrv'` → `qsrv`. 멀티라인 리스트 항목은
+/// 이미 이렇게 벗기고 있었는데(아래 `args` 분기) `name`/`transport`/`command`/`url` 단일 값은
+/// 안 그래서, 따옴표를 붙여 쓴 frontmatter 는 `mcpName="\"qsrv\""`로 저장되고 `command`는
+/// 따옴표가 그대로 낀 채 실행돼 Windows 에서 `os error 123`으로 깨졌다(8차 QA M-RT-04B,
+/// 2026-12-04).
+fn unquote_yaml_scalar(v: &str) -> String {
+    let v = v.trim();
+    if v.len() >= 2 {
+        let bytes = v.as_bytes();
+        if (bytes[0] == b'"' && bytes[v.len() - 1] == b'"') || (bytes[0] == b'\'' && bytes[v.len() - 1] == b'\'') {
+            return v[1..v.len() - 1].to_string();
+        }
+    }
+    v.to_string()
+}
+
 fn parse_mcp_block(block: &[&str]) -> Option<crate::p15_mcp_skill::SkillMcpConfig> {
     let mut name = String::new();
     let mut transport = String::new();
@@ -535,7 +556,8 @@ fn parse_mcp_block(block: &[&str]) -> Option<crate::p15_mcp_skill::SkillMcpConfi
     while i < block.len() {
         let line = block[i];
         if let Some((k, v)) = line.split_once(':') {
-            let v = v.trim();
+            let v = unquote_yaml_scalar(v);
+            let v = v.as_str();
             match k.trim() {
                 "name" => name = v.to_string(),
                 "transport" => transport = v.to_string(),
@@ -961,6 +983,14 @@ mod tests {
         assert_eq!(rec2.name, "other");
         // 빈 본문 — None.
         assert!(parse_skill("---\nname: x\n---\n", "/skills/x/SKILL.md").is_none());
+        // 8차 QA(S-RT-01, 2026-12-04): UTF-8 BOM 으로 시작해도 frontmatter 를 정상 찾아야 한다
+        // (전엔 못 찾아 이름이 디렉터리명으로 폴백하고 frontmatter 원문이 본문에 노출됐다).
+        let bom_raw = "\u{feff}---\nname: my-skill\ndescription: does X\n---\n# Body\ncontent here";
+        let rec3 = parse_skill(bom_raw, "/skills/my-skill/SKILL.md").unwrap();
+        assert_eq!(rec3.name, "my-skill", "BOM 때문에 디렉터리명으로 폴백하면 안 된다");
+        assert_eq!(rec3.description, "does X");
+        assert!(rec3.body.contains("content here"));
+        assert!(!rec3.body.contains("---"), "frontmatter 원문이 본문에 새면 안 된다");
     }
 
     #[test]
@@ -1037,6 +1067,15 @@ mod tests {
         // mcp 없는 스킬.
         let r4 = parse_skill("---\nname: plain\n---\nbody", "i.md").unwrap();
         assert!(r4.mcp.is_none());
+        // 8차 QA(M-RT-04B, 2026-12-04): 따옴표를 붙여 쓴 스칼라 값 — name/command 에 글자 그대로
+        // 따옴표가 남으면 `mcpName="\"qsrv\""`로 저장되고, Windows 에서 명령을 그대로 실행하면
+        // `os error 123`으로 깨진다. 벗겨내야 한다.
+        let raw5 = "---\nname: quoted\nmcp:\n  name: \"qsrv\"\n  command: 'node'\n  transport: \"stdio\"\n---\nbody";
+        let r5 = parse_skill(raw5, "j.md").unwrap();
+        let mcp5 = r5.mcp.clone().expect("mcp 블록이 파싱돼야 한다");
+        assert_eq!(mcp5.name, "qsrv", "둘러싼 쌍따옴표를 벗겨야 한다");
+        assert_eq!(mcp5.command.as_deref(), Some("node"), "둘러싼 홑따옴표를 벗겨야 한다");
+        assert_eq!(mcp5.transport, "stdio");
     }
 
     /// 명세 규칙: 이름 ×3 > 설명 ×2 > 본문 ×1 — 점수 순으로 정렬된다.
@@ -1123,7 +1162,7 @@ mod tests {
     fn mgr_clone_start(cfg: &crate::p15_mcp_skill::SkillMcpConfig) -> bool {
         let mut m = crate::p15_mcp_skill::SkillMcpManager::new();
         m.register("x", cfg.clone());
-        m.start("x").is_ok()
+        m.start("x", &std::env::temp_dir()).is_ok()
     }
 
     #[test]

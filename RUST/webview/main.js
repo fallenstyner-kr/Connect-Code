@@ -3434,8 +3434,14 @@
       // Plan 169 V-21: 게이트가 줄인 문자열 결과(`{ output, gate }`)는 `output` 을 문자열 결과처럼 그린다.
       const holder = gateHolderOf(result);
       if (holder && typeof holder.output === "string") return withStoredLine(holder.output, result);
-      if (typeof result.content === "string") return withStoredLine(result.content, result);
-      const value = result.content !== undefined ? result.content : result.data;
+      // 8차 QA(F-1, 2026-12-04): `tool_result_view()`(엔진)는 결과가 이미 `content`/`data` 키를
+      // 쓰지 않는 일반 객체(`skill_lookup`의 `{matches,total}` 등)면 `content:""`(빈 문자열)에
+      // 실제 값을 `data`에 담아 보낸다. 여기가 `typeof === "string"`만 보면 그 빈 문자열을
+      // "진짜 결과"로 받아들여 그려버려 `data`를 영원히 못 본다 — 셸 도구 분기(아래
+      // `formatCommandToolResult`)는 이미 `result.content || ""`로 빈 문자열을 falsy 로
+      // 다루는데 이 분기만 안 그랬다. 빈 문자열이면 `data`로 넘어간다.
+      if (typeof result.content === "string" && result.content !== "") return withStoredLine(result.content, result);
+      const value = result.content ? result.content : result.data;
       return value === undefined ? "" : stringify(value);
     }
     return withStoredLine(formatCommandToolResult(toolUse, result), result);

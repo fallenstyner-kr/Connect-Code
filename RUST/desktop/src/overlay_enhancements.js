@@ -2946,12 +2946,27 @@
         post({ type: "desktop:toggleMcpServer", name: srv.name, enabled: !srv.enabled });
       });
       var testBtn = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "🧪 연결 테스트" : "🧪 Test");
+      // 8차 QA(F-2, 2026-12-04): 기본 타임아웃이 150초(`integrations.mcp.defaultRequestTimeoutMs`)라,
+      // 응답 없는 서버를 테스트하면 최대 2분 반 동안 "테스트 중…"만 보이고 멈춘 것처럼 보였다 —
+      // 취소할 방법이 없었다. 백엔드 스레드를 실제로 끊지는 못하지만(`mcp_test_server`는 cancel
+      // token 이 없다), 사용자 쪽은 `state.mcpTestCb` 를 비워 늦게 온 결과를 조용히 버리고 즉시
+      // 버튼을 되돌려 "멈춤"에서 바로 빠져나오게 한다.
+      var cancelTestBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "display:none" }, ko ? "✕ 취소" : "✕ Cancel");
+      cancelTestBtn.addEventListener("click", function () {
+        state.mcpTestCb = null;
+        testBtn.disabled = false;
+        cancelTestBtn.style.display = "none";
+        testResultBox.className = "connect-desktop-status";
+        testResultBox.textContent = ko ? ("'" + srv.name + "' 연결 테스트를 취소했습니다.") : ("Cancelled testing '" + srv.name + "'.");
+      });
       testBtn.addEventListener("click", function () {
         testBtn.disabled = true;
+        cancelTestBtn.style.display = "";
         testResultBox.className = "connect-desktop-status";
         testResultBox.textContent = ko ? ("'" + srv.name + "' 서버에 연결하고 도구 목록을 조회하는 중…") : "Testing MCP server…";
         state.mcpTestCb = function (res) {
           testBtn.disabled = false;
+          cancelTestBtn.style.display = "none";
           if (res && res.ok) {
             var tnames = (res.tools || []).map(function (t) { return t.name; }).join(", ");
             testResultBox.style.color = "var(--success-fg,#64d27f)";
@@ -2981,7 +2996,7 @@
         if (!window.confirm(ko ? "MCP 서버 '" + srv.name + "' 을(를) 삭제할까요?" : "Delete MCP server?")) return;
         post({ type: "desktop:deleteMcpServer", name: srv.name });
       });
-      [togBtn, testBtn, edBtn, delBtn].forEach(function (b) { btns.appendChild(b); });
+      [togBtn, testBtn, cancelTestBtn, edBtn, delBtn].forEach(function (b) { btns.appendChild(b); });
       top.appendChild(btns);
       card.appendChild(top);
       wrap.appendChild(card);

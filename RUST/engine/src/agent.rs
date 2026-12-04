@@ -2531,7 +2531,26 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             // BUG-111: 바쉬와 같은 모양 — 호출이 사용자 중지로 깨어났으면(아래
                             // "aborted" 결과 필드) 강제 종료 뒤 세션 복구를 기다리지 않고 그 자리에서
                             // 바로 "사용자가 실행을 중지했습니다" 로 턴을 닫는다.
+                            //
+                            // 8차 QA(M-RT-01, 2026-12-04): `execute_bridge_tool_cancellable`가
+                            // `cancel_rx`를 보긴 하지만, 이 호출이 도는 동안 조종 파일(.inbox
+                            // abort-redirect)을 실제로 읽어 `cancel_tx`를 켜는 쪽이 아무도 없었다
+                            // — `plan::decompose`/`delegate_task`처럼 호출 전에 "옆 스레드" 가
+                            // 폴링하지 않으면 `cancel_rx`는 그 호출 도중엔 영원히 안 바뀐다. 같은
+                            // 패턴으로 짧은 주기 폴러를 붙인다.
+                            let poll_ctl = control_file.clone();
+                            let poll_tx = cancel_tx.clone();
+                            let abort_poller = tokio::spawn(async move {
+                                loop {
+                                    if control::has_pending_abort(&poll_ctl) {
+                                        let _ = poll_tx.send(true);
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                            });
                             let out = crate::mcp::execute_bridge_tool_cancellable(&tc.name, &input, lc, &mut trace, iterations, &cancel_rx).await;
+                            abort_poller.abort();
                             if out.result["aborted"].as_bool().unwrap_or(false) {
                                 history.push(json!({
                                     "role": "tool",
@@ -2564,6 +2583,95 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 format!("mcp server not ready: {server}"),
                                 json!({}),
                             )
+                        }
+                    }
+                } else if matches!(tools::normalize_tool_name(&tc.name).as_str(), "skill_mcp_start" | "skill_mcp_call") {
+                    // 8차 QA(F-1/M-RT-04C, 2026-12-04): `skill_mcp_start`/`skill_mcp_call`는
+                    // 전에 `executor.execute()`(동기, 전역 Mutex 를 쥔 채 블로킹 I/O)로만 갔다 —
+                    // 응답 없는 MCP 서버에 걸리면 사용자 중지가 최대 ~30초 동안 반영되지 않았고,
+                    // 그 락을 쥔 동안 다른 skill_mcp_* 호출도 같이 막혔다. `mcp_*` 브리지 도구와
+                    // 같은 모양(취소 가능 래퍼 + 폴러)으로 바꾼다 — 실제 커넥트/호출은
+                    // `p15_mcp_skill::{start_cancellable, call_cancellable}` 가 전역 락 밖에서
+                    // 수행한다.
+                    let skill = input["skill_name"].as_str().or_else(|| input["skillName"].as_str()).unwrap_or("").to_string();
+                    if skill.is_empty() {
+                        tools::ToolOutcome::err("skillName is required", json!({}))
+                    } else {
+                        let normalized = tools::normalize_tool_name(&tc.name);
+                        // 원본: 매니저는 스킬 인덱스를 "본다" — start 시점엔 지금 스킬 파일의
+                        // 설정을 다시 등록한다(승인한 내용과 실행하는 내용이 같아야 한다).
+                        {
+                            let index = tools::build_active_skill_index(&cwd, Some(&settings));
+                            let mut mgr = crate::p15_mcp_skill::shared_manager().lock().unwrap_or_else(|e| e.into_inner());
+                            mgr.sync_from_index(&index);
+                            if normalized == "skill_mcp_start" {
+                                if let Some(config) = index.list().iter().find(|r| r.name == skill).and_then(|r| r.mcp.clone()) {
+                                    mgr.register(&skill, config);
+                                }
+                            }
+                        }
+                        let poll_ctl = control_file.clone();
+                        let poll_tx = cancel_tx.clone();
+                        let abort_poller = tokio::spawn(async move {
+                            loop {
+                                if control::has_pending_abort(&poll_ctl) {
+                                    let _ = poll_tx.send(true);
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        });
+                        let outcome_result = if normalized == "skill_mcp_start" {
+                            crate::p15_mcp_skill::start_cancellable(&skill, &cwd, &cancel_rx)
+                                .await
+                                .map(|id| {
+                                    // M-RT-04B(8차 QA, 2026-12-04): 시작 성공 결과에도 도구 목록을
+                                    // 실어 바로 skill_mcp_call 을 쓸 수 있게 한다.
+                                    let tools = crate::p15_mcp_skill::shared_manager()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .tools_for(&skill);
+                                    (format!("MCP server for '{skill}' started."), json!({ "serverId": id, "tools": tools }))
+                                })
+                        } else {
+                            let tool_name = input["tool_name"].as_str().or_else(|| input["toolName"].as_str()).unwrap_or("").to_string();
+                            if tool_name.is_empty() {
+                                Err("toolName is required".to_string())
+                            } else {
+                                let call_args = input.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                                crate::p15_mcp_skill::call_cancellable(&skill, &tool_name, &call_args, &cancel_rx)
+                                    .await
+                                    .map(|result| (format!("MCP tool '{tool_name}' on '{skill}' called."), json!({ "result": result })))
+                            }
+                        };
+                        abort_poller.abort();
+                        match outcome_result {
+                            Ok((msg, data)) => tools::ToolOutcome::ok(msg, data),
+                            Err(reason) if reason == crate::mcp::McpError::Aborted.msg() || reason.contains("Run was stopped by the user") => {
+                                history.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "content": json!({ "ok": false, "aborted": true, "error": reason }).to_string(),
+                                }));
+                                renderer.event(&json!({
+                                    "type": "tool-error",
+                                    "toolCallId": tc.id,
+                                    "name": tc.name,
+                                    "input": input,
+                                    "message": reason,
+                                    "result": json!({ "aborted": true }),
+                                }));
+                                stop_reason = "aborted".to_string();
+                                final_text = turn_text.clone();
+                                let partial = if turn_text.trim().is_empty() {
+                                    "[중단됨]".to_string()
+                                } else {
+                                    format!("{turn_text}\n\n[중단됨]")
+                                };
+                                history.push(json!({ "role": "assistant", "content": partial }));
+                                break 'outer;
+                            }
+                            Err(reason) => tools::ToolOutcome::err(&reason, json!({ "reason": reason })),
                         }
                     }
                 } else if tools::normalize_tool_name(&tc.name) == "bash" {
@@ -3655,6 +3763,41 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 compactor = build_compactor(&settings, gate_threshold);
                 hooks = HookExecutor::load_with_settings(&cwd, &settings);
+                // M-RT-05(8차 QA, 2026-12-04): 턴 사이 config.json 에 새로 추가된 MCP 서버가
+                // 데몬 세션 내내 반영되지 않았다 — `mcp_opt`는 최초 연결 시점의 설정을 영원히
+                // 들고 있었고(지연 초기화는 `mcp_host` 리비전이 바뀔 때만 다시 돈다), 이 설정
+                // 핫 리로드는 model/think/baseUrl 류만 반영했다. 이미 연결된 서버는 그대로
+                // 두고(재연결·재시작 없음), 새로 생긴 서버만 합류시켜 바로 승인·연결한다.
+                if let Some(mgr) = mcp_opt.as_mut() {
+                    let fresh = McpManager::from_settings_and_workspace(&settings.raw, &cwd);
+                    let added = mgr.merge_from(&fresh);
+                    if !added.is_empty() {
+                        let hosted = crate::mcp_host::hosted();
+                        let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
+                        for name in &added {
+                            if !hosted {
+                                let item = mgr.workspace_items().into_iter().find(|(n, _)| n == name).map(|(_, i)| i);
+                                if let Some(item) = item {
+                                    if exec_gate.approve(&mut renderer, &gate_ctx, &item, &mut queue, &cancel_tx).await
+                                        != crate::exec_gate::Approval::Run
+                                    {
+                                        mgr.block(name);
+                                        continue;
+                                    }
+                                }
+                            }
+                            let enabled = mgr.configs().iter().any(|c| &c.name == name && c.enabled);
+                            if enabled && mgr.connect(name, &cwd).is_ok() {
+                                if let Some(lc) = mgr.lifecycles.get(name) {
+                                    for (nm, t) in crate::mcp::bridge_tool_names(name, &lc.tools).into_iter().zip(&lc.tools) {
+                                        mcp_defs.push(crate::mcp::bridge_definition_named(&nm, name, t));
+                                    }
+                                    let _ = executor.register_mcp(name, &lc.tools);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             // BUG-006: 유휴 중에 데스크톱 UI 가 디스크의 undo.json / trust.json 을 수정했을 수 있으므로 재로드한다.
             undo = UndoManager::load(&cwd);
@@ -3690,6 +3833,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             run_id = uuid::Uuid::new_v4().simple().to_string();
             executor = ToolExecutor::new(format!("session:{run_id}")).with_settings(settings.clone());
             executor.register_plugin_tools(&cwd);
+            // M-RT-05(8차 QA, 2026-12-04): 이 재구성은 `executor.registry`를 통째로 새로 만드는데,
+            // 이미 연결돼 있는 MCP 서버(`mcp_opt`)의 도구는 여기서 다시 등록해 주지 않으면 이번
+            // 재구성 뒤의 턴에서 레지스트리가 그 도구를 전혀 모른다 — 브리지 도구 호출의 권한
+            // 분류가 "mcp"가 아니라 일반 쓰기 경로로 떨어져 "작업공간 밖 쓰기" 승인을 엉뚱하게
+            // 요구했다(이미 연결된 서버 자체는 안 건드린다 — 재연결 없음, 등록만 다시).
+            if let Some(mgr) = mcp_opt.as_ref() {
+                for (name, lc) in &mgr.lifecycles {
+                    if lc.is_ready() {
+                        let _ = executor.register_mcp(name, &lc.tools);
+                    }
+                }
+            }
             break;
         }
     }

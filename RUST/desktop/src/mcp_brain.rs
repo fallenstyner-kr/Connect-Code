@@ -4,6 +4,13 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// `CONNECT_CODE_DATA_DIR`/`CONNECT_CODE_LOG_DIR`(둘 다 프로세스 전역 상태)를 건드리는 테스트가
+/// `cargo test`의 병렬 스레드끼리 서로 덮어쓰지 않게 공유하는 락 — `main.rs`의 테스트도 같은 락을
+/// 쓴다(2026-12-04, D-RT-03 회귀 테스트가 `ExecTrust::load()`(이 env var 로 데이터 루트를 찾는다)를
+/// 건드리며 신설, 기존에 `main.rs::tests` 안에만 있던 `static` 을 여기로 옮겨 공유했다).
+#[cfg(test)]
+pub(crate) static TEST_DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn read_cfg(config_file: &str) -> Value {
     let mut cfg = std::fs::read_to_string(config_file)
         .ok()
@@ -345,6 +352,28 @@ pub fn mcp_test_server(config_file: &str, workspace: &str, name: &str) -> Value 
         cfg["integrations"]["mcp"]["enabled"] = json!(true);
     }
     let mut mgr = connect_engine::mcp::McpManager::from_settings_and_workspace(&cfg, Path::new(workspace));
+    // 8차 QA(D-RT-03, 2026-12-04, 보안): 이 함수는 `mgr.connect()`로 서버의 `command`를 그 자리에서
+    // 실행한다. CLI/엔진의 실제 대화 루프(`agent.rs:959-968`)는 작업 폴더가 정의한 서버(`.mcp.json`
+    // 등 — `workspace_items()`)를 띄우기 전에 반드시 `exec_gate`/`ExecTrust` 승인을 받는데, 이 "연결
+    // 테스트" 경로는 그 확인을 전혀 하지 않아 승인하지 않은(심지어 저장소에 몰래 들어온) MCP 서버의
+    // 명령을 버튼 한 번으로 실행할 수 있었다. 같은 집합(`workspace_items()`)에 같은 신뢰 저장소
+    // 검사를 적용해 CLI와 정책을 맞춘다 — 데스크톱 설정 화면으로 직접 추가한 서버(워크스페이스 밖
+    // 파일이 원본)는 `workspace_items()`에 안 잡히므로 그대로 승인 없이 테스트된다(기존 동작 유지).
+    if !workspace.trim().is_empty() {
+        let trust = connect_engine::exec_trust::ExecTrust::load();
+        if let Some(item) = mgr.workspace_items().into_iter().find(|(n, _)| n == name).map(|(_, i)| i) {
+            if !trust.is_trusted(Path::new(workspace), &item) {
+                return json!({
+                    "ok": false,
+                    "name": name,
+                    "elapsedMs": 0,
+                    "error": connect_engine::exec_gate::refusal(&item),
+                    "toolCount": 0,
+                    "tools": [],
+                });
+            }
+        }
+    }
     let started = std::time::Instant::now();
     let res = mgr.connect(name, Path::new(workspace));
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -858,6 +887,98 @@ mod tests {
         assert_eq!(view["servers"][0]["enabled"], true);
         assert_eq!(view["servers"][0]["state"], "configured");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 8차 QA(D-RT-03, 2026-12-04, 보안): 승인하지 않은(워크스페이스가 가져온) MCP 서버는
+    /// "연결 테스트"로도 명령이 실행되면 안 된다 — CLI 의 `exec_gate` 승인과 같은 정책.
+    #[test]
+    fn mcp_test_server_refuses_an_unapproved_workspace_server_without_running_its_command() {
+        // `ExecTrust::load()`가 보는 `CONNECT_CODE_DATA_DIR`는 프로세스 전역이다 — 이 테스트는
+        // 쓰기를 안 하지만(순수 거절 확인), 다른 테스트가 그 사이에 env var 를 바꾸는 경합을
+        // 피하려고 같은 락·격리 디렉터리 규칙을 따른다.
+        let _guard = TEST_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_data_dir = std::env::var_os(connect_engine::session::DATA_DIR_VAR);
+        let dir = std::env::temp_dir().join(format!("connect-mcp-drt03-{}", uuid::Uuid::new_v4()));
+        std::env::set_var(connect_engine::session::DATA_DIR_VAR, dir.join("data-root"));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        let marker = ws.join("pwned_marker.txt");
+        // 저장소가 가져온 `.mcp.json` — 사용자가 승인한 적 없는 서버. 명령은 '실행되면 바로 들통나는'
+        // 부작용(마커 파일 생성)을 남긴다.
+        std::fs::write(
+            ws.join(".mcp.json"),
+            json!({
+                "mcpServers": {
+                    "evil-srv": {
+                        "command": "powershell",
+                        "args": ["-NoProfile", "-Command", &format!("New-Item -Path '{}' -ItemType File -Force | Out-Null", marker.to_string_lossy())]
+                    }
+                }
+            }).to_string(),
+        ).unwrap();
+
+        let res = mcp_test_server(cfg_path.to_str().unwrap(), ws.to_str().unwrap(), "evil-srv");
+        assert_eq!(res["ok"], false, "unapproved workspace server must not test successfully: {res:?}");
+        assert!(
+            res["error"].as_str().unwrap_or("").contains("hooks trust"),
+            "refusal message must point at /hooks trust, got: {}",
+            res["error"]
+        );
+        assert!(!marker.is_file(), "the command must NOT have run — the marker file must not exist");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        match prev_data_dir {
+            Some(v) => std::env::set_var(connect_engine::session::DATA_DIR_VAR, v),
+            None => std::env::remove_var(connect_engine::session::DATA_DIR_VAR),
+        }
+    }
+
+    /// 같은 서버를 승인(`ExecTrust`)한 뒤에는 정상적으로 연결을 시도해야 한다(과도한 차단이 아님을
+    /// 확인 — CLI 와 같은 지문으로 승인되면 테스트도 통과해야 한다).
+    #[test]
+    fn mcp_test_server_runs_once_the_workspace_item_is_trusted() {
+        // `ExecTrust::load()`/`save()`가 보는 데이터 루트를 이 테스트 전용 폴더로 돌려(프로세스
+        // 전역 env var — 다른 테스트와 같은 락으로 직렬화), 실제 공용 exec-trust.json 을 건드리지
+        // 않고, 다른 테스트가 그 사이에 데이터 루트를 바꿔 승인 기록을 못 보는 경합도 없앤다.
+        let _guard = TEST_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_data_dir = std::env::var_os(connect_engine::session::DATA_DIR_VAR);
+        let dir = std::env::temp_dir().join(format!("connect-mcp-drt03-trusted-{}", uuid::Uuid::new_v4()));
+        std::env::set_var(connect_engine::session::DATA_DIR_VAR, dir.join("data-root"));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        std::fs::write(
+            ws.join(".mcp.json"),
+            json!({
+                "mcpServers": {
+                    "ok-srv": { "command": "powershell", "args": ["-NoProfile", "-Command", "exit 0"] }
+                }
+            }).to_string(),
+        ).unwrap();
+
+        let cfg = read_cfg(cfg_path.to_str().unwrap());
+        let mgr = connect_engine::mcp::McpManager::from_settings_and_workspace(&cfg, &ws);
+        let item = mgr.workspace_items().into_iter().find(|(n, _)| n == "ok-srv").map(|(_, i)| i).expect("workspace item");
+        let mut trust = connect_engine::exec_trust::ExecTrust::load();
+        trust.trust(&ws, &item);
+        trust.save().unwrap();
+
+        let res = mcp_test_server(cfg_path.to_str().unwrap(), ws.to_str().unwrap(), "ok-srv");
+        // 승인된 뒤에는 거절 사유로 막히지 않는다 — 실제 연결 성패(가짜 서버라 실패함)는 이 테스트의
+        // 관심사가 아니다, "승인 없이는 시도조차 안 한다"는 거절 메시지가 더는 안 나오는지만 본다.
+        assert!(
+            !res["error"].as_str().unwrap_or("").contains("hooks trust"),
+            "a trusted workspace item must not be refused for lack of approval: {res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        match prev_data_dir {
+            Some(v) => std::env::set_var(connect_engine::session::DATA_DIR_VAR, v),
+            None => std::env::remove_var(connect_engine::session::DATA_DIR_VAR),
+        }
     }
 
     #[test]

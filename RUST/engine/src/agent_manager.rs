@@ -967,7 +967,19 @@ fn slugify_id(s: &str) -> String {
             prev_sep = true;
         }
     }
-    out.trim_matches('_').to_string()
+    let trimmed = out.trim_matches('_');
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    // 8차 QA(S-RT-06B, 2026-12-04): ASCII 영숫자가 하나도 없는 이름(순수 한글/한자/일본어 등)은
+    // 위 루프가 `out`에 아무것도 못 넣어(구분자도 `!out.is_empty()` 조건 때문에 안 붙는다)
+    // 빈 문자열을 돌려줬다 — `import_skill_markdown`이 "스킬 ID를 생성할 수 없습니다"로
+    // 항상 거절했다. `mcp.rs::mcp_name_slug`와 같은 해시 폴백.
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    format!("skill_{:08x}", h.finish() as u32)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -1039,6 +1051,26 @@ pub fn discover_available_skills(cwd: &Path, settings: Option<&Settings>) -> Vec
         if let Ok(raw) = std::fs::read_to_string(&p) {
             if let Some(meta) = parse_agent_skill_md(&raw, &ps) {
                 out.push(meta);
+            }
+        }
+    }
+
+    // 8차 QA(S-RT-06A, 2026-12-04): 위 `idx.list()`(워크스페이스/경로 전체) 는 `skills.disabled`
+    // 를 이미 뺀 목록이지만, `cwd/skills`·`cwd/.connect-code/skills`·`cwd/.claude/skills`를
+    // 직접 다시 훑는 `extra_files` 는 그 필터를 전혀 안 거친다 — `seen_paths` 중복 제거는 "이미
+    // idx 에 있던 걸 두 번 안 넣는" 용도일 뿐, idx 가 disabled 라서 **원래 없던** 스킬은 걸러낸
+    // 적이 없어 그대로 통과했다. 꺼진 스킬이 에이전트 관리 화면의 "사용 가능한 스킬" 목록에
+    // 다시 나타나던 원인.
+    if let Some(s) = settings {
+        if let Some(disabled) = s.raw.get("skills").and_then(|sk| sk.get("disabled")).and_then(|a| a.as_array()) {
+            let lowered: HashSet<String> = disabled
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !lowered.is_empty() {
+                out.retain(|m| !lowered.contains(&m.name.trim().to_lowercase()));
             }
         }
     }
@@ -3315,6 +3347,54 @@ required_tools:
         assert_eq!(meta.triggers, vec!["에러 로그 분석", "코드 수정", "리팩토링"]);
         assert_eq!(meta.required_tools, vec!["file_read", "code_lint"]);
         assert!(meta.body.contains("스택 트레이스"));
+    }
+
+    /// 8차 QA(S-RT-06A, 2026-12-04): `cwd/skills` 를 직접 다시 훑는 보조 경로(`extra_files`)가
+    /// `build_active_skill_index`의 `skills.disabled` 필터를 타지 않아, 꺼진 스킬이 에이전트
+    /// 관리 화면("ui-agent-manager get")의 "사용 가능한 스킬" 목록에 다시 나타났다.
+    #[test]
+    fn discover_available_skills_respects_skills_disabled_even_via_the_raw_skills_dir_scan() {
+        let ws = temp_ws("disc-disabled");
+        let skill_dir = ws.join("skills").join("off-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: off-skill\ndescription: should be hidden\n---\nbody",
+        )
+        .unwrap();
+        let other_dir = ws.join("skills").join("on-skill");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(
+            other_dir.join("SKILL.md"),
+            "---\nname: on-skill\ndescription: should stay visible\n---\nbody",
+        )
+        .unwrap();
+
+        let mut settings = Settings::default();
+        settings.raw = serde_json::json!({ "skills": { "disabled": ["off-skill"] } });
+        let names: Vec<String> = discover_available_skills(&ws, Some(&settings))
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert!(!names.iter().any(|n| n == "off-skill"), "꺼진 스킬이 목록에 남으면 안 된다: {names:?}");
+        assert!(names.iter().any(|n| n == "on-skill"), "켜진 스킬은 그대로 보여야 한다: {names:?}");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 8차 QA(S-RT-06B, 2026-12-04): ASCII 글자가 하나도 없는(순수 한글) 스킬 이름은
+    /// `slugify_id`가 빈 문자열을 돌려줘 `import_skill_markdown`이 항상 "스킬 ID를 생성할 수
+    /// 없습니다"로 거절했다.
+    #[test]
+    fn import_skill_markdown_derives_an_id_for_a_pure_korean_name() {
+        let ws = temp_ws("import-korean");
+        let raw = "---\nname: 한글 스킬\ndescription: 설명\n---\n본문";
+        let meta = import_skill_markdown(&ws, "SKILL.md", raw).expect("순수 한글 이름도 import 돼야 한다");
+        assert_eq!(meta.name, "한글 스킬");
+        let dest = ws.join(".connect-code").join("skills");
+        let saved: Vec<_> = std::fs::read_dir(&dest).unwrap().collect();
+        assert_eq!(saved.len(), 1, "해시 폴백 슬러그로 폴더가 하나 생겨야 한다");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]
