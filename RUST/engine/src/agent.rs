@@ -521,6 +521,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut iterations = 0u32;
     let mut usage_input = 0u64;
     let mut usage_output = 0u64;
+    // qwen-code 비교조사(2026-12-05, plan/03 §3.3) — 프롬프트 캐시 적중 토큰 계측.
+    let mut usage_cached_input_tokens = 0u64;
     let mut usage_estimate = 0u64;
     let mut run_ttft_ms: Option<u64> = None;
     let mut run_elapsed_ms: u64 = 0;
@@ -1874,6 +1876,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             // 출력은 이 실행의 합. 서버가 수를 주지 않으면 0 으로 남는다.
             if turn.input_tokens > 0 {
                 usage_input = turn.input_tokens;
+                usage_cached_input_tokens = turn.cached_input_tokens;
                 token_calibration.observe(
                     raw_req_est,
                     turn.input_tokens,
@@ -2550,9 +2553,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     let _ = undo.save(&cwd);
                 }
                 let mut bash_inflight: Option<std::path::PathBuf> = None;
-                let bash_pre_snap = if tools::normalize_tool_name(&tc.name) == "bash" {
+                // qwen-code 비교조사(2026-12-05, plan/02 §3 A.1): `git status`/`ls`/`cat` 처럼
+                // 읽기 전용인 게 확실한 bash 호출은 워크스페이스 전체 스냅샷(최대 100,000개
+                // 파일 순회 + 3,000개/32MiB RAM 적재 + 디스크 inflight 기록)을 완전히 건너뛴다
+                // — 바꿀 게 없다고 이미 알고 있으니 찍어둘 "실행 전 상태"도 필요 없다.
+                let bash_cmd_str = input["command"].as_str().unwrap_or("");
+                let bash_is_readonly =
+                    tools::normalize_tool_name(&tc.name) == "bash" && crate::shell_readonly::is_shell_command_readonly(bash_cmd_str);
+                let bash_pre_snap = if tools::normalize_tool_name(&tc.name) == "bash" && !bash_is_readonly {
                     let _ = undo.save(&cwd);
-                    let pre = undo.capture_workspace_snapshot(input["command"].as_str().unwrap_or(""));
+                    let pre = undo.capture_workspace_snapshot(bash_cmd_str);
                     let limit = std::time::Duration::from_secs(tools::clamp_timeout(input["timeout"].as_u64()));
                     match undo.persist_bash_inflight(&pre, limit) {
                         Ok(path) => bash_inflight = path,
@@ -3116,8 +3126,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         let target_p = cwd.join(rel_p);
                         if target_p.starts_with(&cwd) && target_p.is_file() {
                             if let Ok(content) = std::fs::read_to_string(&target_p) {
+                                // qwen-code 비교조사(2026-12-05, plan/02 §3 B.2) — 버그 수정:
+                                // 여기서 항상 `""`를 지문으로 넘겨, 바로 위에서 read_file/
+                                // write_file/edit_file/patch_file 이 정확히 저장해 둔 SHA-256을
+                                // 빈 문자열로 덮어썼다. `context_store.rs`의 staleness 판정은
+                                // `file_sha256`이 비어 있으면 항상 "최신"으로 보기 때문에,
+                                // 이후 이 파일에 대한 Second Brain 검색 결과의 변경 감지가
+                                // 조용히 무력화됐다. 실제 내용으로 지문을 다시 계산해 넘긴다.
+                                let fp = tools::file_fingerprint_from_bytes(content.as_bytes())
+                                    .unwrap_or_default();
                                 if let Ok(cs) = crate::context_store::ContextStore::open(&cwd) {
-                                    let _ = cs.store_file_fact(rel_p, "", &content);
+                                    let _ = cs.store_file_fact(rel_p, &fp, &content);
                                 }
                             }
                         }
@@ -3730,6 +3749,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             "elapsedMs": run_elapsed_ms,
             "tokensPerSec": tokens_per_sec,
             "model": provider.model(),
+            // qwen-code 비교조사(2026-12-05, plan/03 §3.3) — 프롬프트 캐시 적중 토큰·비율
+            // (서버가 안 보고하면 0 — 기능이 꺼져 있거나 미지원 서버인 것과 구분하지 않음,
+            // 이번 패스에서는 "효과가 있을 때 수치로 보인다"만 보장한다).
+            "cachedInputTokens": usage_cached_input_tokens,
+            "cacheHitRatio": if input_tokens > 0 { (usage_cached_input_tokens as f64 / input_tokens as f64 * 1000.0).round() / 1000.0 } else { 0.0 },
         },
     }));
     // G-24 (p11) — 원본 summary 경계 span + 실제 전송 (켄져 있을 때만, fire-and-forget:
@@ -6947,6 +6971,41 @@ pub(crate) mod tests {
         let sys_content = captured[0]["messages"][0]["content"].as_str().unwrap_or("");
         assert!(sys_content.contains("QA21_COLDSTART_MARKER"), "got: {sys_content}");
         assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// qwen-code 비교조사(2026-12-05, plan/02 §3 B.2) — SecondBrain 자동 색인(매 read_file/
+    /// write_file/edit_file/patch_file 뒤, `autoIndexUsedFiles` 기본 켜짐)이 더는 `file_sha256`을
+    /// `""`로 덮어쓰지 않아, 그 뒤로도 ContextStore의 노후(stale) 감지가 계속 정확해야 한다.
+    #[tokio::test]
+    async fn second_brain_auto_index_after_read_file_does_not_break_staleness_detection() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-ctxfix-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("target.txt"), "needle in the file").unwrap();
+
+        let (base_url, _reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("tc1", "read_file", json!({ "path": "target.txt" })),
+            sse_text_turn("read it", "stop"),
+        ])
+        .await;
+        let args = make_test_args(&dir, "read target.txt", &base_url, json!({}));
+        run_command(&args).await.unwrap();
+        assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst));
+
+        let store = crate::context_store::ContextStore::open(&dir).unwrap();
+        let hits = store.search(&["needle".to_string()], 5, true).unwrap();
+        assert_eq!(hits.len(), 1, "run_command 전체 경로(SecondBrain 자동 색인 포함)를 거친 뒤에도 색인돼 있어야 한다");
+        assert!(!hits[0].stale, "아직 안 바뀜 — 버그라면 run_command 뒤 fingerprint가 \"\"로 덮여 있어도 우연히 stale=false 로 보일 수 있다");
+
+        // 디스크에서 실제로 바뀌면 — fingerprint가 ""로 깨져 있었다면 이 단계에서 stale 감지가
+        // 실패한다(빈 지문은 항상 "최신"으로 간주되므로).
+        std::fs::write(dir.join("target.txt"), "needle in the file, edited").unwrap();
+        let hits = store.search(&["needle".to_string()], 5, true).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].stale, "SecondBrain 자동 색인이 fingerprint를 \"\"로 덮어썼다면 여기서 stale 감지가 실패한다");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

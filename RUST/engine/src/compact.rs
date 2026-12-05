@@ -34,10 +34,30 @@ pub fn estimate_tokens(text: &str) -> u64 {
 
 /// 도구 정의 스키마 토큰 추정.
 pub fn estimate_tools_tokens(tools: &[Value]) -> u64 {
-    tools
-        .iter()
-        .map(|t| estimate_tokens(&t.to_string()) + 4)
-        .sum()
+    tools.iter().map(|t| count_value_tokens(t) + 4).sum()
+}
+
+/// qwen-code 비교조사(2026-12-05, plan/03 §3.4) — `estimate_tokens(&v.to_string())`는 메시지
+/// 하나를 추정할 때마다 전체를 JSON 문자열로 완전히 재직렬화(힙 할당)했다. 한 턴에 6회 이상
+/// (`total_tokens`/`estimate_tools_tokens` 호출 다수) 불리고, 압축 Stage 3(`shrink_oversized_entries`)
+/// 처럼 루프 안에서 불리면 대화가 길어질수록 `O(M²)`로 급증한다. `Value` 트리를 직접 훑어
+/// 문자열 리프에만 `estimate_tokens`를 적용하고, 구조(따옴표·콜론·쉼표·중괄호)는 상수로
+/// 근사한다 — 전체를 문자열로 만드는 힙 할당이 전혀 없다. 정확한 토큰 수가 아니라 추정값
+/// 이므로(원래도 4자/토큰 근사였다) 자잘한 차이는 budget 임계값 판단에 영향을 주지 않는다.
+pub fn count_value_tokens(v: &Value) -> u64 {
+    match v {
+        Value::Null => 1,
+        Value::Bool(_) => 1,
+        Value::Number(n) => estimate_tokens(&n.to_string()),
+        Value::String(s) => estimate_tokens(s) + 1,
+        Value::Array(arr) => 1 + arr.iter().map(count_value_tokens).sum::<u64>(),
+        Value::Object(map) => {
+            1 + map
+                .iter()
+                .map(|(k, val)| estimate_tokens(k) + 1 + count_value_tokens(val))
+                .sum::<u64>()
+        }
+    }
 }
 
 /// 보정된 토큰 추정 — UTF-8 문자 수 기반 + 모델별 보정.
@@ -339,10 +359,7 @@ impl ContextCompactor {
 
     /// 대화 전체 토큰 추정(메시지 + 인자 JSON).
     pub fn total_tokens(&self, messages: &[Value]) -> u64 {
-        messages
-            .iter()
-            .map(|m| estimate_tokens(&m.to_string()) + 4)
-            .sum()
+        messages.iter().map(|m| count_value_tokens(m) + 4).sum()
     }
 
     /// 예산 초과 여부.
@@ -620,6 +637,14 @@ fn shrink_oversized_entries(
     if scaled_tokens(messages) > target_msg_tokens {
         let len = messages.len();
         let per_msg_cap = (char_budget / 2).max(1_024);
+        // qwen-code 비교조사(2026-12-05, plan/03 §3.4) — 예전엔 이 루프 반복마다
+        // `scaled_tokens(messages)`로 **대화 전체**를 다시 합산해 O(M²)였다(긴 대화에서
+        // 급증). 루프 진입 전 1회만 전체를 합산하고, 메시지 하나를 줄일 때마다 그 메시지의
+        // 전/후 토큰 차이만 누적 합계에서 빼는 식으로 O(M)으로 줄인다.
+        let mut raw_total = compactor.total_tokens(messages);
+        let is_under_budget = |raw: u64| -> bool {
+            ((raw as f64) * cal_ratio.clamp(0.5, 6.0)).ceil() as u64 <= target_msg_tokens
+        };
         for pass in 0..2 {
             let cap = if pass == 0 {
                 per_msg_cap
@@ -636,19 +661,22 @@ fn shrink_oversized_entries(
                     if matches!(role, "user" | "assistant" | "tool") {
                         if let Some(s) = m["content"].as_str() {
                             if s.chars().count() > cap {
+                                let before = count_value_tokens(m) + 4;
                                 if let Some(shrunk) = middle_shrink(s, cap, "컨텍스트 압축") {
                                     m["content"] = Value::String(shrunk);
                                     changed = true;
+                                    let after = count_value_tokens(m) + 4;
+                                    raw_total = raw_total.saturating_sub(before).saturating_add(after);
                                 }
                             }
                         }
                     }
                 }
-                if scaled_tokens(messages) <= target_msg_tokens {
+                if is_under_budget(raw_total) {
                     break;
                 }
             }
-            if scaled_tokens(messages) <= target_msg_tokens {
+            if is_under_budget(raw_total) {
                 break;
             }
         }
@@ -1340,6 +1368,45 @@ mod tests {
         assert_eq!(estimate_tokens(""), 0);
         let big = "a".repeat(4000);
         assert!(estimate_tokens(&big) >= 1000);
+    }
+
+    /// qwen-code 비교조사(2026-12-05, plan/03 §3.4) — `count_value_tokens`(Value 트리를
+    /// 직접 훑는 제로-할당 추정)가 예전 `estimate_tokens(&v.to_string())` 방식과 같은
+    /// 자릿수(order of magnitude)로 나오는지, 그리고 긴 대화에서 `total_tokens`가 매번
+    /// 전체를 문자열로 만들지 않고도 합리적인 값을 내는지 확인한다.
+    #[test]
+    fn count_value_tokens_matches_the_order_of_magnitude_of_full_serialization() {
+        let m = json!({ "role": "user", "content": "Hello, world! This is a test message with some content." });
+        let direct = count_value_tokens(&m);
+        let via_serialize = estimate_tokens(&m.to_string());
+        let ratio = direct as f64 / via_serialize.max(1) as f64;
+        assert!(
+            ratio > 0.5 && ratio < 2.0,
+            "제로-할당 추정({direct})이 전체 직렬화 추정({via_serialize})과 자릿수가 다르다"
+        );
+    }
+
+    #[test]
+    fn total_tokens_does_not_serialize_large_histories_and_stays_consistent_after_shrinking() {
+        let compactor = ContextCompactor::new(CompactConfig {
+            budget_tokens: 50_000,
+            max_tool_result_chars: 2_000,
+        });
+        let mut messages = vec![json!({ "role": "system", "content": "sys" })];
+        for i in 0..50 {
+            messages.push(json!({ "role": "user", "content": format!("question {i}") }));
+            messages.push(json!({
+                "role": "tool",
+                "content": "x".repeat(5_000),
+                "tool_call_id": format!("tc{i}"),
+            }));
+        }
+        let before = compactor.total_tokens(&messages);
+        let mut msgs_mut = messages.clone();
+        let changed = shrink_oversized_entries(&mut msgs_mut, 1, &compactor, 10_000, 1.0);
+        assert!(changed, "큰 도구 결과가 있으니 축소가 일어나야 한다");
+        let after = compactor.total_tokens(&msgs_mut);
+        assert!(after < before, "축소 후 토큰 추정치가 줄어야 한다: {before} -> {after}");
     }
 
     #[test]

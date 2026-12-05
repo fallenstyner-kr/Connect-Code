@@ -3362,6 +3362,15 @@
   }
 
   function storedArtifactOf(result) {
+    // 22차 QA(BUG-001): 엔진의 실제 `ToolOutputGate` envelope(`gate.rs`)은 `{truncated:true,
+    // totalChars, head, tail, artifactId:"art-<tool>-<32hex>", note}`를 `data`에 직접 둔다 —
+    // 아래 `gate.original.stored` + `art_XXXXXXXXX_XXXXXXXX` 포맷은 쓰인 적 없는 예전 계약이다.
+    // 둘 다 인식한다(새 계약을 우선 확인).
+    const data = result && typeof result.data === "object" && result.data ? result.data : undefined;
+    if (data && data.truncated === true && typeof data.artifactId === "string" && data.artifactId) {
+      const bytes = typeof data.totalChars === "number" ? data.totalChars : 0;
+      return { artifactId: data.artifactId, bytes };
+    }
     const holder = gateHolderOf(result);
     const original = holder && holder.gate ? holder.gate.original : undefined;
     if (!original || original.stored !== true || typeof original.artifactId !== "string" || !/^art_[0-9a-z]{9}_[0-9a-f]{8}$/.test(original.artifactId)) return undefined;
@@ -3454,6 +3463,18 @@
     const refused = typeof content === "string" && content.startsWith("bash refused:");
     if (refused) {
       return `Command: ${command || "(unknown)"}\nRefused: ${content}`;
+    }
+    // 22차 QA(BUG-001): 출력이 커서 `ToolOutputGate`가 `{truncated:true,...}` envelope으로
+    // 바꿔치기하면 `exitCode`/`stdout`/`stderr` 필드 자체가 없다 — 아래의 "모르면 실패로 추정"
+    // 로직을 타면 성공한 명령도 "실행 실패(may have failed to launch)"로 잘못 보인다. 이
+    // envelope 자체가 "성공/실패와 무관하게 출력이 컸다"는 신호이므로 전용 문구로 그린다.
+    if (data.truncated === true && typeof data.artifactId === "string" && data.artifactId) {
+      const lines = [`Command: ${command || "(unknown)"}`, "", `Output too large to show in full (${typeof data.totalChars === "number" ? data.totalChars.toLocaleString() : "?"} chars) — showing the start and end.`];
+      if (typeof data.head === "string" && data.head) lines.push("", "Head:", trimEnd(data.head));
+      if (typeof data.tail === "string" && data.tail) lines.push("", "Tail:", trimEnd(data.tail));
+      // 호출부 formatToolResult 가 이 반환값을 withStoredLine()으로 한 번 더 감싸 "Full output
+      // stored: ..." 줄을 덧붙인다 — 여기서 같은 줄을 또 쓰면 두 번 찍힌다(실측으로 발견, 2026-12-05).
+      return lines.join("\n");
     }
     const shell = stringValue(data.shell) || sectionValue(content, "shell");
     const stdout = stringValue(data.stdout) || sectionValue(content, "stdout");

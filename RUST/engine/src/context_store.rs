@@ -61,7 +61,18 @@ impl ContextStore {
     }
 
     /// 스키마 — contexts 테이블 + FTS5 색인 + 동기 트리거.
+    /// qwen-code 비교조사(2026-12-05, plan/02 §3 B.2): `PRAGMA user_version`이 이미 최신이면
+    /// (이 DB 파일에서 전에 한 번이라도 성공적으로 초기화됐다는 뜻) 매 `open()`마다 DDL 8개
+    /// 문을 다시 실행하지 않는다 — 전부 `IF NOT EXISTS`라 다시 돌려도 틀리진 않지만, 매 도구
+    /// 호출마다 여는 이 연결에서 반복 실행할 이유가 없다.
     fn init_schema(conn: &Connection) -> Result<(), String> {
+        const CURRENT_SCHEMA_VERSION: i64 = 1;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if version >= CURRENT_SCHEMA_VERSION {
+            return Ok(());
+        }
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS contexts (
@@ -94,6 +105,8 @@ impl ContextStore {
         .map_err(|e| e.to_string())?;
         // 기존 저장소 — 칼럼 추가 (이미 있으면 실패, 무시).
         let _ = conn.execute_batch("ALTER TABLE contexts ADD COLUMN file_sha256 TEXT NOT NULL DEFAULT ''");
+        conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION}"))
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -511,6 +524,29 @@ mod tests {
         assert!(id.starts_with("art-"));
         let got = store.retrieve(&id).unwrap();
         assert_eq!(got, "hello world\nline2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// qwen-code 비교조사(2026-12-05, plan/02 §3 B.2) — 두 번째 `open()`부터는 `user_version`이
+    /// 이미 최신이라 DDL을 다시 돌리지 않아야 하고, 그래도 기존처럼 정상 동작해야 한다.
+    #[test]
+    fn reopen_after_schema_already_initialized_skips_ddl_and_still_works() {
+        let dir = ws();
+        {
+            let store = ContextStore::open(&dir).unwrap();
+            let version: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 1, "첫 open 후에는 user_version이 최신으로 올라가야 한다");
+            store.store("s1", "tool", "bash", "log", "first", "").unwrap();
+        }
+        // 완전히 새 커넥션으로 다시 연다 — init_schema가 PRAGMA user_version만 보고 DDL을 건너뛴다.
+        let store2 = ContextStore::open(&dir).unwrap();
+        let id2 = store2.store("s1", "tool", "bash2", "log", "second", "").unwrap();
+        assert_eq!(store2.retrieve(&id2).unwrap(), "second");
+        let hits = store2.search(&["first".to_string()], 5, true).unwrap();
+        assert_eq!(hits.len(), 1, "이전 open 때 저장한 데이터도 그대로 조회돼야 한다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

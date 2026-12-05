@@ -18,6 +18,10 @@ pub struct Turn {
     pub text: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// qwen-code 비교조사(2026-12-05, plan/03 §3.3) — 프롬프트 캐시 적중 토큰 수
+    /// (OpenAI `prompt_tokens_details.cached_tokens` / Anthropic `cache_read_input_tokens` /
+    /// llama.cpp `cache_n`). 캐시가 꺼져 있거나 서버가 안 보고하면 0.
+    pub cached_input_tokens: u64,
     /// 도구 호출 — `None` 이면 텍스트 답.
     pub tool_calls: Vec<ToolCall>,
     /// 서버 응답에 실린 실제 모델 id (`--allow-unlisted-model` 검증용).
@@ -522,6 +526,15 @@ impl Provider {
         } else if think_enabled {
             if let Some(level) = self.think_level() {
                 body["reasoning_effort"] = json!(level);
+            } else if self.settings.think == "off" {
+                // 22차 QA(2026-12-05, BUG-002): "off"가 아무 필드도 안 보내 Qwen3/vLLM/
+                // llama.cpp 등 사고 기본 ON인 OpenAI 호환 서버의 기본값이 그대로 유지돼
+                // UI에서 "사고: 끔"을 선택해도 수십~백 초짜리 사고가 그대로 돌았다. 두 가지
+                // 흔한 끄기 규약을 모두 보낸다(서버가 모르는 필드는 보통 무시한다) —
+                // `reasoning_effort: "none"`(일부 OpenAI 호환 서버) +
+                // `chat_template_kwargs: {"enable_thinking": false}`(Qwen3/vLLM/SGLang).
+                body["reasoning_effort"] = json!("none");
+                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
             }
         }
         if let Some(v) = &self.settings.reasoning_effort {
@@ -675,6 +688,7 @@ impl Provider {
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
+        let mut cached_input_tokens = 0u64;
         // 원본 `attemptReasoning` — 이 시도의 사고. 실패한 시도의 사고는 다음 시도로 넘어가지 않는다.
         let mut reasoning = String::new();
         let mut saw_done = false;
@@ -830,13 +844,21 @@ impl Provider {
                 let u = &v["usage"];
                 input_tokens = u["prompt_tokens"].as_u64().unwrap_or(input_tokens);
                 output_tokens = u["completion_tokens"].as_u64().unwrap_or(output_tokens);
+                // qwen-code 비교조사(2026-12-05, plan/03 §3.3): OpenAI 호환 서버의 프롬프트 캐시
+                // 적중 토큰 수(`prompt_tokens_details.cached_tokens`) — 계측 누락이었다.
+                cached_input_tokens = u["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(cached_input_tokens);
             } else if v["timings"].is_object() {
                 let t = &v["timings"];
-                let prompt = t["prompt_n"].as_u64().unwrap_or(0) + t["cache_n"].as_u64().unwrap_or(0);
+                let cache_n = t["cache_n"].as_u64().unwrap_or(0);
+                let prompt = t["prompt_n"].as_u64().unwrap_or(0) + cache_n;
                 if prompt > 0 {
                     input_tokens = prompt;
                 }
                 output_tokens = t["predicted_n"].as_u64().unwrap_or(output_tokens);
+                // llama.cpp 의 `cache_n` — 이번 요청에서 KV-캐시로 재사용된 프롬프트 토큰 수.
+                cached_input_tokens = cache_n;
             }
         }
         if !*cancel.borrow() && !saw_done && !saw_finish_reason {
@@ -880,6 +902,7 @@ impl Provider {
                 text,
                 input_tokens,
                 output_tokens,
+                cached_input_tokens,
                 tool_calls,
                 served_model,
                 finish_reason,
@@ -902,8 +925,20 @@ impl Provider {
             self.settings.base_url.trim_end_matches('/')
         );
         let vision_messages = expand_vision_messages(messages, &self.settings.base_url, &self.settings.raw["visionInput"], true);
-        let (system_text, anthropic_messages, anthropic_tools) =
+        let (system_text, mut anthropic_messages, mut anthropic_tools) =
             build_anthropic_payload(&vision_messages, tools);
+        let prompt_cache_on = self.settings.raw_bool("anthropic.promptCache.enabled", false);
+        let cc = if prompt_cache_on {
+            let ttl = self.settings.raw_str("anthropic.promptCache.ttl").unwrap_or("5m");
+            let mut cc = json!({ "type": "ephemeral" });
+            if ttl == "1h" {
+                cc["ttl"] = json!("1h");
+            }
+            Some(cc)
+        } else {
+            None
+        };
+        apply_prompt_cache_anchors(&mut anthropic_tools, &mut anthropic_messages, cc.as_ref());
         let mut body = json!({
             "model": self.settings.model,
             "messages": anthropic_messages,
@@ -914,14 +949,8 @@ impl Provider {
         if !anthropic_tools.is_empty() {
             body["tools"] = json!(anthropic_tools);
         }
-        let prompt_cache_on = self.settings.raw_bool("anthropic.promptCache.enabled", false);
         if let Some(sys) = system_text {
-            if prompt_cache_on {
-                let ttl = self.settings.raw_str("anthropic.promptCache.ttl").unwrap_or("5m");
-                let mut cc = json!({ "type": "ephemeral" });
-                if ttl == "1h" {
-                    cc["ttl"] = json!("1h");
-                }
+            if let Some(ref cc) = cc {
                 body["system"] = json!([{ "type": "text", "text": sys, "cache_control": cc }]);
             } else {
                 body["system"] = json!(sys);
@@ -997,6 +1026,7 @@ impl Provider {
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
+        let mut cached_input_tokens = 0u64;
         let mut saw_message_stop = false;
         let mut saw_stop_reason = false;
         let mut finish_reason: Option<String> = None;
@@ -1128,6 +1158,11 @@ impl Provider {
                         }
                     }
                     input_tokens = v["message"]["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                    // qwen-code 비교조사(2026-12-05, plan/03 §3.3): 프롬프트 캐시 적중 토큰
+                    // 계측 누락 — 캐시가 켜져 있어도 효과를 수치로 확인할 길이 없었다.
+                    cached_input_tokens = v["message"]["usage"]["cache_read_input_tokens"]
+                        .as_u64()
+                        .unwrap_or(0);
                 }
                 Some("message_stop") => {
                     saw_message_stop = true;
@@ -1180,6 +1215,7 @@ impl Provider {
                 text,
                 input_tokens,
                 output_tokens,
+                cached_input_tokens,
                 tool_calls,
                 served_model,
                 finish_reason,
@@ -1249,6 +1285,7 @@ impl Provider {
                 text: v["text"].as_str().unwrap_or("").to_string(),
                 input_tokens: 1,
                 output_tokens: 1,
+                cached_input_tokens: 0,
                 tool_calls: v["tool_calls"]
                     .as_array()
                     .map(|a| {
@@ -1297,6 +1334,7 @@ impl Provider {
                 text,
                 input_tokens: 1,
                 output_tokens: 1,
+                cached_input_tokens: 0,
                 tool_calls: vec![],
                 served_model: None,
                 finish_reason: Some("stop".to_string()),
@@ -1307,6 +1345,7 @@ impl Provider {
                 text: String::new(),
                 input_tokens: 1,
                 output_tokens: 1,
+                cached_input_tokens: 0,
                 tool_calls: vec![ToolCall {
                     id: "stub-tc-1".into(),
                     name: "ask_user_question".into(),
@@ -1325,6 +1364,7 @@ impl Provider {
                 text: String::new(),
                 input_tokens: 1,
                 output_tokens: 1,
+                cached_input_tokens: 0,
                 tool_calls: vec![ToolCall {
                     id: "stub-tc-1".into(),
                     name: "bash".into(),
@@ -1689,6 +1729,37 @@ fn is_failed_tool_result(content: &str) -> bool {
 
 /// Anthropic Messages API 요청용 페이로드 빌더 (`system` 분리, `tool` → `tool_result`,
 /// `assistant.tool_calls` → `tool_use`, 연속 role 병합, OpenAI 도구 스키마 → Anthropic `input_schema`).
+/// qwen-code 비교조사(2026-12-05, plan/03 §3.3) — 예전엔 `system` 블록 하나에만
+/// `cache_control`을 달아서, 캐시 적중이 되려면 `tools`+대화 전체가 바이트 단위로 그대로
+/// 유지돼야 하는데 그 경계를 아예 안 찍어 둬서 다중 턴 캐시 적중이 거의 안 일어났다.
+/// Anthropic 4-앵커(최대 4개 breakpoint 중 3개 사용 — `system`은 호출부가 따로 붙인다):
+/// 마지막 tool 정의 · 마지막 메시지의 마지막 콘텐츠 블록. `cc`가 `None`이면(캐시 꺼짐) 아무것도
+/// 하지 않는다 — 순수 함수라 HTTP 없이 단위시험 가능.
+pub fn apply_prompt_cache_anchors(tools: &mut [Value], messages: &mut [Value], cc: Option<&Value>) {
+    let Some(cc) = cc else { return };
+    if let Some(last_tool) = tools.last_mut() {
+        if let Some(obj) = last_tool.as_object_mut() {
+            obj.insert("cache_control".to_string(), cc.clone());
+        }
+    }
+    if let Some(last_msg) = messages.last_mut() {
+        match last_msg["content"].take() {
+            Value::String(s) => {
+                last_msg["content"] = json!([{ "type": "text", "text": s, "cache_control": cc }]);
+            }
+            Value::Array(mut blocks) => {
+                if let Some(last_block) = blocks.last_mut() {
+                    if let Some(obj) = last_block.as_object_mut() {
+                        obj.insert("cache_control".to_string(), cc.clone());
+                    }
+                }
+                last_msg["content"] = Value::Array(blocks);
+            }
+            other => last_msg["content"] = other,
+        }
+    }
+}
+
 pub fn build_anthropic_payload(messages: &[Value], tools: &[Value]) -> (Option<String>, Vec<Value>, Vec<Value>) {
     let mut sys_parts: Vec<String> = Vec::new();
     let mut raw_out: Vec<Value> = Vec::new();
@@ -2129,6 +2200,33 @@ mod tests {
         s
     }
 
+    /// 22차 QA(2026-12-05, BUG-002) — `think: "off"`가 OpenAI 호환(비-Anthropic) 서버에
+    /// 명시적 비활성화 신호를 보내는지 확인한다. 이전엔 아무 필드도 안 보내 Qwen3/vLLM 같은
+    /// 사고 기본 ON 서버의 사고가 그대로 돌았다.
+    #[test]
+    fn apply_generation_params_explicitly_disables_thinking_when_off() {
+        let mut s = stub_settings();
+        s.think = "off".into();
+        let p = Provider::connect(&s);
+        let mut body = json!({});
+        p.apply_generation_params(&mut body, false);
+        assert_eq!(body["reasoning_effort"], json!("none"));
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(false));
+    }
+
+    /// 빈 문자열(`think: ""`, 미설정)은 여전히 아무것도 안 보낸다 — 서버 기본값을
+    /// 건드리지 않는 기존 동작은 "off"와 구분해 그대로 유지해야 한다.
+    #[test]
+    fn apply_generation_params_sends_nothing_when_think_is_unset() {
+        let s = stub_settings();
+        assert_eq!(s.think, "", "stub_settings 기본값이 빈 문자열이어야 이 시험이 의미 있다");
+        let p = Provider::connect(&s);
+        let mut body = json!({});
+        p.apply_generation_params(&mut body, false);
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("chat_template_kwargs").is_none());
+    }
+
     /// 8차 QA(M-RT-02, 2026-12-04): `normalize_turn`은 내장 도구 14종 별칭/snake_case 정규화를
     /// `mcp_<server>_<tool>` 브리지 호출에도 적용해, 서버명에 하이픈이 있으면
     /// (`to_snake_case`가 하이픈을 언더스코어로 바꾼다) 이름이 깨져 실제 서버로 보낼 도구를 못
@@ -2141,6 +2239,7 @@ mod tests {
             text: String::new(),
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: 0,
             tool_calls: vec![ToolCall {
                 id: "tc-1".into(),
                 name: "mcp_local-mcp_readfile".into(),
@@ -2648,6 +2747,44 @@ mod tests {
         assert_eq!(out_tools[0]["name"], "read_file");
         assert!(out_tools[0].get("input_schema").is_some());
         assert!(out_tools[0].get("function").is_none());
+    }
+
+    #[test]
+    fn apply_prompt_cache_anchors_does_nothing_when_cache_is_off() {
+        let mut tools = vec![json!({ "name": "read_file" })];
+        let mut msgs = vec![json!({ "role": "user", "content": "hi" })];
+        apply_prompt_cache_anchors(&mut tools, &mut msgs, None);
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(msgs[0]["content"], json!("hi"));
+    }
+
+    #[test]
+    fn apply_prompt_cache_anchors_marks_last_tool_and_last_message_content_block() {
+        let cc = json!({ "type": "ephemeral" });
+        let mut tools = vec![json!({ "name": "read_file" }), json!({ "name": "write_file" })];
+        let mut msgs = vec![
+            json!({ "role": "user", "content": "first" }),
+            json!({ "role": "assistant", "content": [{ "type": "text", "text": "second" }] }),
+        ];
+        apply_prompt_cache_anchors(&mut tools, &mut msgs, Some(&cc));
+        // 첫 도구는 손대지 않고 마지막 도구에만 cache_control.
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(tools[1]["cache_control"], cc);
+        // 문자열 content 였던 메시지는 그대로 두고(앞쪽), 마지막 메시지만 블록화+마킹.
+        assert_eq!(msgs[0]["content"], json!("first"));
+        assert_eq!(msgs[1]["content"][0]["cache_control"], cc);
+        assert_eq!(msgs[1]["content"][0]["text"], "second");
+    }
+
+    #[test]
+    fn apply_prompt_cache_anchors_converts_a_trailing_string_content_message_into_a_block() {
+        let cc = json!({ "type": "ephemeral", "ttl": "1h" });
+        let mut tools: Vec<Value> = vec![];
+        let mut msgs = vec![json!({ "role": "user", "content": "plain string content" })];
+        apply_prompt_cache_anchors(&mut tools, &mut msgs, Some(&cc));
+        assert_eq!(msgs[0]["content"][0]["type"], "text");
+        assert_eq!(msgs[0]["content"][0]["text"], "plain string content");
+        assert_eq!(msgs[0]["content"][0]["cache_control"], cc);
     }
 
     #[tokio::test]

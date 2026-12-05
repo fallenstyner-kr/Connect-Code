@@ -141,7 +141,11 @@ fn run_harness(ctx: &Ctx) {
         .expect("html load failed");
 
     event_loop.run(move |event, _el, cf| {
-        *cf = ControlFlow::Poll;
+        // qwen-code 비교조사(2026-12-05, plan/07 §3.4) — `Poll`은 이벤트가 없어도 매 반복
+        // 즉시 다시 깨워 CPU 1코어를 100% 점유하는 busy-spin이다. `WaitUntil`은 실제
+        // 이벤트(IPC/Eval 응답 등)가 오면 그 즉시 깨어나고, 없으면 25ms마다만 깨어나
+        // 시나리오 타이밍에 영향 없이 CPU 점유율만 낮춘다.
+        *cf = ControlFlow::WaitUntil(std::time::Instant::now() + std::time::Duration::from_millis(25));
         match event {
             Event::UserEvent(Cmd::Eval(js, reply)) => {
                 // 결과를 콜백에서 바로 보낸다. 여기서 블록하면 WebView2 메시지 루프가

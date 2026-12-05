@@ -1,0 +1,159 @@
+//! qwen-code 비교조사(2026-12-05, plan/01 §3.1) — bash/shell 명령이 읽기 전용인지 보수적으로
+//! (fail-closed) 판별한다. "병렬 실행해도 안전한가"(plan/01, 도구 동시성 분류용)와
+//! "undo 스냅샷이 필요 없는가"(plan/02 §3 A.1, bash 전후 워크스페이스 스캔 스킵용) 양쪽에서
+//! 같은 판별기를 재사용한다 — 중복 로직을 두면 한쪽만 고치고 다른 쪽을 잊는 사고가 난다.
+//!
+//! 판정 기준이 애매하면 항상 `false`(= 쓰기 가능하다고 간주)로 떨어진다 — 이 함수가 잘못
+//! "읽기 전용"이라고 답하면 데이터가 날아갈 수 있고, 잘못 "쓰기 가능"이라고 답하면 그냥
+//! 최적화 기회(병렬 실행/스냅샷 스킵) 하나를 놓치는 것뿐이다.
+
+/// 리다이렉션/명령치환/서브셸처럼 명령 문자열만 봐서는 안전을 보장할 수 없는 구문이 있는가.
+fn has_unsafe_syntax(cmd: &str) -> bool {
+    // 작은따옴표로 감싼 리터럴 안의 특수문자는(예: `grep '>' file.txt`) 오탐을 부르지만,
+    // fail-closed 원칙상 "혹시 모르니 쓰기 가능으로 본다"가 더 안전한 쪽이라 괜찮다.
+    cmd.contains('>')
+        || cmd.contains('`')
+        || cmd.contains("$(")
+        || cmd.contains('(')
+        || cmd.contains("<(")
+}
+
+/// `|`, `&&`, `||`, `;`, 개행으로 명령을 세그먼트로 나눈다(각 세그먼트를 독립적으로 검사).
+fn split_segments(cmd: &str) -> Vec<&str> {
+    let mut segs = Vec::new();
+    let mut start = 0usize;
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let two = if i + 1 < bytes.len() { &cmd[i..i + 2] } else { "" };
+        if two == "&&" || two == "||" {
+            segs.push(&cmd[start..i]);
+            i += 2;
+            start = i;
+            continue;
+        }
+        match bytes[i] {
+            b'|' | b';' | b'\n' => {
+                segs.push(&cmd[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    segs.push(&cmd[start..]);
+    segs
+}
+
+/// 세그먼트 1개(명령어 + 인자) 안에서 쓰기/변이 의도가 있는 플래그를 차단한다.
+fn has_mutating_flag(tokens: &[&str]) -> bool {
+    const MUTATING_FLAGS: &[&str] = &[
+        "-i", "--in-place", "-exec", "-delete", "--delete", "--fix", "-w", "--write",
+        "--force", "-f", "--hard", "--prune",
+    ];
+    tokens
+        .iter()
+        .skip(1)
+        .any(|t| MUTATING_FLAGS.contains(t))
+}
+
+/// 세그먼트 하나가 허용 목록의 읽기 전용 명령인지 판별한다.
+fn is_segment_readonly(seg: &str) -> bool {
+    let tokens: Vec<&str> = seg.split_whitespace().collect();
+    let Some(cmd) = tokens.first().copied() else {
+        return false;
+    };
+    // 경로가 섞인 호출(`./rg`, `/usr/bin/cat`)은 마지막 구성요소만 본다.
+    let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+    let base_lower = base.to_ascii_lowercase();
+    match base_lower.as_str() {
+        "ls" | "dir" | "pwd" | "cat" | "head" | "tail" | "wc" | "which" | "where" | "type"
+        | "echo" | "printenv" | "env" | "basename" | "dirname" | "stat" | "file" | "whoami" | "hostname" => true,
+        "rg" | "grep" | "findstr" => !has_mutating_flag(&tokens),
+        "find" => !tokens.iter().any(|t| matches!(*t, "-delete" | "-exec" | "-ok" | "-fprintf")),
+        "git" => {
+            let sub = tokens.get(1).copied().unwrap_or("");
+            matches!(sub, "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "describe" | "remote" | "config")
+                && !has_mutating_flag(&tokens)
+                // `git branch` 자체는 새 브랜치를 만들 수 있다 — `--list`가 있을 때만 읽기 전용으로 본다.
+                && (sub != "branch" || tokens.iter().any(|t| *t == "--list"))
+                // `git config`은 값 설정도 하므로 `--get`/`--list`가 있을 때만 읽기 전용.
+                && (sub != "config" || tokens.iter().any(|t| matches!(*t, "--get" | "--list" | "--get-all")))
+        }
+        "cargo" => matches!(tokens.get(1).copied(), Some("check") | Some("--version") | Some("version"))
+            && !has_mutating_flag(&tokens),
+        "node" | "python" | "python3" | "go" | "rustc" | "npm" | "pnpm" | "yarn" => {
+            matches!(
+                tokens.get(1).copied(),
+                Some("--version") | Some("-v") | Some("version")
+            ) || (base_lower == "npm" && tokens.get(1).copied() == Some("ls"))
+                || (base_lower == "go" && tokens.get(1).copied() == Some("version"))
+        }
+        _ => false,
+    }
+}
+
+/// `cmd`가 전부 읽기 전용 명령(들)로만 구성돼 있는지 보수적으로 판정한다.
+pub fn is_shell_command_readonly(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if has_unsafe_syntax(trimmed) {
+        return false;
+    }
+    split_segments(trimmed)
+        .iter()
+        .all(|seg| is_segment_readonly(seg.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_whitespace_are_not_readonly() {
+        assert!(!is_shell_command_readonly(""));
+        assert!(!is_shell_command_readonly("   "));
+    }
+
+    #[test]
+    fn plain_read_commands_are_readonly() {
+        assert!(is_shell_command_readonly("ls -la"));
+        assert!(is_shell_command_readonly("cat foo.txt"));
+        assert!(is_shell_command_readonly("pwd"));
+        assert!(is_shell_command_readonly("git status"));
+        assert!(is_shell_command_readonly("git diff"));
+        assert!(is_shell_command_readonly("git status && git diff"));
+        assert!(is_shell_command_readonly("git log | head -20"));
+        assert!(is_shell_command_readonly("cargo check"));
+        assert!(is_shell_command_readonly("git branch --list"));
+    }
+
+    #[test]
+    fn redirection_and_subshells_are_never_readonly() {
+        assert!(!is_shell_command_readonly("git status > out.txt"));
+        assert!(!is_shell_command_readonly("cat a | rm b"));
+        assert!(!is_shell_command_readonly("echo $(rm -rf /)"));
+        assert!(!is_shell_command_readonly("echo `whoami`"));
+        assert!(!is_shell_command_readonly("(cd /tmp && rm -rf *)"));
+    }
+
+    #[test]
+    fn mutating_flags_and_commands_are_rejected() {
+        assert!(!is_shell_command_readonly("sed -i 's/a/b/' f.txt"));
+        assert!(!is_shell_command_readonly("find . -delete"));
+        assert!(!is_shell_command_readonly("find . -name '*.tmp' -exec rm {} \\;"));
+        assert!(!is_shell_command_readonly("rm -rf node_modules"));
+        assert!(!is_shell_command_readonly("git branch")); // --list 없으면 새 브랜치 생성 가능
+        assert!(!is_shell_command_readonly("git config user.name bob"));
+        assert!(is_shell_command_readonly("git config --get user.name"));
+    }
+
+    #[test]
+    fn mixed_chain_is_readonly_only_if_every_segment_is() {
+        assert!(is_shell_command_readonly("ls && pwd && cat a.txt"));
+        assert!(!is_shell_command_readonly("ls && echo hi >> out.txt"));
+        assert!(!is_shell_command_readonly("git status; rm a.txt"));
+    }
+}

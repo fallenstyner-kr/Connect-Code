@@ -74,6 +74,7 @@ pub mod recovery;
 pub mod reasoning_echo;
 pub mod run_history;
 pub mod safe_git;
+pub mod shell_readonly;
 pub mod workspace_exec;
 pub mod session;
 pub mod skill;

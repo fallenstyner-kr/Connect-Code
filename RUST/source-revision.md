@@ -12,6 +12,139 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-12-05 (v1.1.5 → v1.1.6 · `QA-종합-2026-12-05-자율사용성-22차.md` P1 결함 2건 수정)**:
+  사용자가 "QA-종합-2026-12-05-자율사용성-22차.md 내용과 안전 구현한 항목들에대해 미구현
+  항목 및 부분 구현 항목은 계획을 충분하게 세워서 구현 진행"이라고 지시했다. 보고서는 바로
+  이전 라운드(아래 v1.1.4→v1.1.5)에서 막 빌드한 바이너리를 실제 GUI·실제 모델로 블랙박스
+  QA한 결과(79/100, P1 결함 2건)다. 이번 라운드는 그 P1 두 건만 수정했다(P2/P3는 §15 최신
+  항목 참조, 범위 밖으로 남김) — 각 수정은 실제 컴파일된 바이너리로 실측 확인했다.
+  - **BUG-001(`webview/main.js`) — 셸 도구 출력이 커서 게이트에 잘렸을 때 "실행 실패"로
+    오표시**: `gate.rs::ToolOutputGate::process()`의 실제 envelope(`{truncated:true,
+    totalChars, head, tail, artifactId:"art-<tool>-<32hex>", note}`)을 `storedArtifactOf()`가
+    인식하지 못해(쓰인 적 없는 레거시 계약만 확인), `formatCommandToolResult()`가 `exitCode`
+    부재를 "실행 자체가 안 된 것"으로 추정해 "Exit: unknown … may have failed to launch"를
+    출력 — 성공한 명령이라도 출력이 크면 항상 이 오표시가 떴다. 새 envelope을 직접 인식하는
+    분기를 양쪽에 추가(코드 위치·diff는 `codemap.md` `main.js` 행 참조). 수정 중 `withStoredLine()`
+    이중 래핑으로 "Full output stored" 줄이 두 번 찍히는 걸 추가로 발견·제거(동일 라운드).
+    **실측 방법**: CDP(`--remote-debugging-port`)로 샌드박스 데스크톱 인스턴스에 접속,
+    `window.postMessage({type:"toolEnd", toolUse:{...bash...}, result:{...truncated envelope...}})`
+    를 직접 주입해 `ConnectMessaging`의 실제 수신 경로를 거쳐 렌더된 DOM 텍스트를 확인(LLM
+    모의 서버 왕복 없이 결정적으로 재현) — 수정 전엔 "Exit: unknown…", 수정 후엔 "Output too
+    large to show in full … Full output stored: …"로 정확히 바뀜을 확인.
+  - **BUG-002(`provider.rs`) — `think:"off"`가 추론 모델에서 사실상 무시됨**:
+    `apply_generation_params()`의 `think_enabled` 분기가 `think_level()`이 `None`(think가
+    `""`도 `"off"`도 둘 다 `None`)이면 아무 파라미터도 안 보내 서버 기본값에 맡겼는데,
+    추론 튜닝 로컬 모델(Qwen3 계열 등, vLLM/llama.cpp/SGLang)은 기본값이 보통 ON이라 명시적
+    `off` 요청이 반영되지 않았다. `settings.think == "off"`일 때만 `reasoning_effort:"none"`
+    (범용 비활성 규약) + `chat_template_kwargs.enable_thinking:false`(Qwen3/vLLM/SGLang 전용
+    비활성 규약) 둘 다 보내도록 분기 추가 — think 미설정(`""`, 사용자가 아예 안 건드린 경우)은
+    여전히 아무것도 안 보내 서버 기본값 위임을 그대로 유지(명시적 off와 미설정을 구분).
+    단위 시험 2건(`apply_generation_params_explicitly_disables_thinking_when_off`,
+    `apply_generation_params_sends_nothing_when_think_is_unset`) 추가.
+  - **검증**: `cargo test -p connect-engine --lib` → 1056 passed / 1 failed(기존부터 있던
+    무관한 flaky, `mcp::tests::a_configured_per_server_timeout_is_honored_...` — 네트워크
+    타임아웃 경합, 이번 변경과 무관함을 격리 재현으로 재확인). `build.ps1` 전체 재빌드 후
+    `dist/connect-desktop.exe`를 샌드박스(`CONNECT_CODE_DATA_DIR`/`CONNECT_CODE_LOG_DIR`/
+    `CONNECT_WORKSPACE` 격리) 환경에서 실행해 위 BUG-001 실측 완료.
+  - **알아둘 것**: 첫 `build.ps1` 전체 실행에서 `webview/main.js` 수정이 `connect-desktop.exe`
+    에 반영되지 않은 채(바이너리 mtime이 소스 수정보다 더 오래됨) "정상"으로 보고되는 현상을
+    발견 — `cargo build --release -p connect-desktop`를 단독 재실행하니 1분여 걸려 정상
+    재컴파일됐다(캐시/의존성 추적이 간헐적으로 `include_str!` 변경을 놓친 것으로 추정, 재현
+    조건 미확정). **교훈**: `main.js`/`index.html` 등 `include_str!` 자산을 고친 뒤에는
+    `dist/connect-desktop.exe`에 변경이 실제로 반영됐는지(바이너리 안의 리터럴 문자열을
+    `grep -a`로 직접 대조하는 등) 반드시 재확인한다 — 빌드 로그의 "Finished" 표시만으로는
+    충분하지 않다.
+
+- **2026-12-05 (v1.1.4 → v1.1.5 · qwen-code 비교조사 — `plan/00~07` 전체 검증 후 미구현 항목 추가 구현)**:
+  사용자가 "`plan/00~07` 문서들도 검증해서 미구현 항목 추가 구현해줘"라고 지시했다. 다른
+  세션이 작성한 8개 계획서(00~07, 각각 P0/P1 우선순위)는 이미 사실검증 패스를 거쳐 정확도가
+  높다고 확인돼 있었다(이전 항목 참조) — 이번엔 그 문서들의 "구현 설계" 절 중 **안전하게
+  구현 가능한 항목을 골라 실제 코드로 반영**했다. 8개 문서 전체(특히 doc01의 실제 병렬 실행
+  배선, doc04/06의 `ignore`/`globset` 기반 재작성, doc06의 MCP 풀링·Named Pipe IPC, doc07의
+  데스크톱 IPC 재설계)를 전부 구현하는 건 핵심 실행 루프를 흔드는 큰 리팩터라 한 번에 하기엔
+  리스크가 크다고 판단해, **각 문서에서 안전하고 값어치 있는 조각만 뽑아 구현하고 나머지는
+  명확히 "미구현"으로 남겼다**(아래 각 항목에 표시).
+  - **plan/01(P0, 병렬 도구 스케줄링) — 분류/배치 로직만 구현, 실제 동시 실행 배선은 미구현**:
+    `shell_readonly.rs`(신규) `is_shell_command_readonly()` + `tools.rs`
+    `classify_tool_concurrency()`/`ToolConcurrency`/`partition_tool_calls()` 추가 — 순수 함수,
+    테스트 포함. **왜 실제 병렬 실행은 안 했나**: `ToolExecutor::execute(&mut self, ...)`가
+    `&mut self`라 여러 도구 호출을 진짜로 동시에 돌리려면 `freshness` 등 내부 가변 상태를
+    `Arc`로 공유 가능하게 바꾸는 선행 리팩터가 필요하다(plan/01 §3.3) — 이번 패스 범위 밖으로
+    분명히 남긴다. 분류 로직은 바로 쓸 데가 있었다 — doc02 §3 A.1에서 재사용.
+  - **plan/02(P0, Bash 스냅샷·read_file I/O) — A.1 + B.1 + B.2 구현, A.2/A.3/B.3 미구현**:
+    - A.1: `agent.rs`의 bash 호출 전후 — `is_shell_command_readonly()`로 읽기 전용이 확실하면
+      `undo.capture_workspace_snapshot`/`persist_bash_inflight`(최대 100,000파일 순회 + 32MiB
+      RAM 적재 + 디스크 inflight 기록)를 완전히 스킵.
+    - B.1: `file_fingerprint_from_bytes()` 신설 — `read_file`이 이미 읽은 바이트로 지문을
+      계산해 `fs::read` 중복 호출 제거, 결과 JSON에 `"fingerprint"` 필드로 실어 보내
+      `ToolExecutor::execute`의 사후 지문 기록(`record_seen`)도 재사용. `file_fingerprint(cwd,
+      path)`도 `fs::metadata`로 10MiB 초과를 먼저 걸러 대용량 파일을 통째로 읽지 않음.
+    - B.2(**버그 수정**): `agent.rs`의 SecondBrain 자동 색인(`secondBrain.autoIndexUsedFiles`,
+      기본 켜짐)이 매 `read_file`/`write_file`/`edit_file`/`patch_file` 뒤에 항상
+      `store_file_fact(rel_p, "", &content)`로 **빈 지문**을 넘겨, 바로 위에서 정확히 저장해
+      둔 SHA-256을 조용히 지우고 있었다 — `context_store.rs`의 staleness 판정은 `file_sha256`
+      이 비어 있으면 항상 "최신"으로 보기 때문에 Second Brain 검색 결과의 변경 감지가
+      **무력화돼 있었다**(기본 설정 켜짐이라 거의 모든 세션에 영향). 실제 내용으로 지문을
+      다시 계산해 넘기도록 수정. `context_store.rs::init_schema()`에 `PRAGMA user_version`
+      체크 추가 — 이미 초기화된 DB는 매 `open()`마다 DDL 8개 문을 다시 실행하지 않음.
+    - **미구현(A.2/A.3/B.3)**: git 고속 변경 추적 경로(`git status --porcelain` 기반),
+      `ignore::WalkBuilder` 병렬·`.gitignore` 인지 워크스페이스 순회, 블롭 분리 저장,
+      `FileReadCache`(동일 파일 재읽기 `file_unchanged` 단축 응답), `ToolOutputGate` 상한/
+      방향성 절단 — 전부 plan/02에 남은 과제로 유지.
+  - **plan/03(P0, KV-캐시·프롬프트캐싱·컨텍스트압축) — §3.2 점1 + §3.3 + §3.4 구현, §3.1/§3.2
+    나머지/§3.5 미구현**:
+    - §3.2 점1: `tools::visible_definitions_with_settings()` — 도구 이름순 안정 정렬 추가(MCP
+      재연결 순서가 바뀌어도 `tools` 배열 순서 고정, 새 회귀 테스트).
+    - §3.3: `Turn::cached_input_tokens` 신설 + OpenAI/Anthropic/llama.cpp 세 파서 모두에서
+      프롬프트 캐시 적중 토큰 파싱(이전엔 계측 자체가 없었다) — `agent.rs`의 `usage` 이벤트에
+      `cachedInputTokens`/`cacheHitRatio` 노출. `provider.rs::apply_prompt_cache_anchors()`
+      신설(순수 함수, 단위시험 가능) — Anthropic 캐시가 켜져 있으면 `system` 외에 **마지막
+      tool 정의**와 **마지막 메시지의 마지막 콘텐츠 블록**에도 `cache_control`을 달아 4-앵커
+      중 3개를 채운다(이전엔 system 단독 앵커라 다중 턴 캐시 적중이 거의 안 일어났다). 기본값
+      `anthropic.promptCache.enabled=false`는 안 바꿈(기존 사용자 영향 없음, 켰을 때만 효과
+      커짐).
+    - §3.4: `compact.rs::count_value_tokens()` 신설 — `Value` 트리를 직접 훑어 문자열
+      리프에만 `estimate_tokens`를 적용하는 제로-할당 토큰 추정기, `total_tokens()`/
+      `estimate_tools_tokens()`가 `m.to_string()` 전체 직렬화를 더는 안 함.
+      `shrink_oversized_entries()`의 Stage3 루프 — 반복마다 전체를 다시 합산하던
+      `scaled_tokens(messages)`(O(M²))를 루프 진입 전 1회 합산 + 메시지별 전/후 토큰 차이만
+      누적 갱신(O(M))으로 교체.
+    - **미구현(§3.1, §3.2 나머지, §3.5)**: `history[0]` 불변 시스템 프리픽스 분리(SecondBrain
+      리마인더를 `<system-reminder>`로 옮기는 더 큰 재구성), 도구 스키마 캐싱/`tool_search`
+      고정 스키마 브리지, 히스테리시스 마이크로 압축 + 압축 후 파일 자동 복원 — 전부 agent.rs
+      의 더 넓은 범위를 흔드는 변경이라 남겨 둔다.
+  - **plan/04(P1, grep/glob/edit_file/스킬인덱스) — §3.2 구현(부분), §3.1/§3.3 미구현**:
+    - §3.2: `tools.rs::locate_edit_ranges()`/`apply_fuzzy_edit()`/`normalize_with_offset_map()`
+      신설 — `edit_file`이 정확 일치에 실패하면 유니코드 구두점/공백 정규화(곡선 따옴표→직선,
+      유니코드 하이픈→`-`, NBSP/전각 공백→` `)로 한 번 더 찾는다. 혼합 줄바꿈 파일은
+      `apply_mixed_edit`가 자체적으로 정확 일치만 보므로 그대로 둔다(건드리면 줄바꿈 보존
+      로직까지 같이 바꿔야 해서 범위를 좁혔다). Pass 3(행 단위 trimEnd 매칭)·Pass 4(삭제 시
+      여분 개행 정리)는 미구현.
+    - **미구현(§3.1, §3.3)**: `ignore`/`globset` 크레이트 기반 `grep`/`glob` 재작성(새 의존성
+      추가가 필요한 더 큰 작업), `SkillIndexCache`/YAML 파스 캐시/`GstackLoader` 직접 조회 —
+      둘 다 plan/04에 남은 과제로 유지.
+  - **plan/06(P1, MCP·서브에이전트·A2A·훅) — 전부 미구현**: `HostTransport::abort()` 완성,
+    `McpHost` 락 분리·Named Pipe IPC, `McpTransportPool`, A2A 타임아웃 정밀화, 훅
+    `async`/직접실행/`JoinSet` 병렬 — 전부 아직 손대지 않았다(이번 패스 범위 밖, 다음 라운드
+    후보).
+  - **plan/07(P1, 데스크톱 UI·하네스) — §3.4만 구현, §3.1/§3.2/§3.3 미구현**:
+    - §3.4: `harness/main.rs`의 이벤트 루프 — `*cf = ControlFlow::Poll`(이벤트 없어도 매
+      반복 즉시 재개, CPU 1코어 busy-spin)을 `ControlFlow::WaitUntil(now+25ms)`로 교체 —
+      실제 이벤트는 그대로 즉시 처리, 유휴 시 CPU 점유만 낮춘다.
+    - **미구현(§3.1~§3.3)**: 데스크톱 스트리밍 16ms 프레임 배칭 + 비동기 Eval, IPC 워커 O(1)
+      단일 패스 라우팅(78회 스캔 제거), `skills_view` 백그라운드 오프로딩, `desktop:draft`
+      디바운스 쓰기, `notify` 기반 워크스페이스 감시(1.5초 폴링 대체) — 전부 GUI 수동 검증이
+      필요한 범위라 남겨 둔다.
+  - **검증**: `cargo test -p connect-engine --lib` 1053/1055 통과. 나머지 2건은 이번 변경과
+    무관함을 직접 확인했다 — `mcp::tests::...timeout_is_honored...`(세션 내 여러 차례 확인된
+    플레이키), `tools::tests::item8_apply_agent_merge_waits_for_a_still_running_background_
+    delegate_to_land`(`git stash`로 오늘 변경분 전부를 걷어낸 **커밋된 베이스라인에서도 동일하게
+    실패** — 사전부터 있던, 이 환경에서 타이밍이 빠듯한 테스트로 확인, 코드 diff로도 해당
+    경로를 전혀 안 건드렸음을 재확인). `dist/` 재빌드(v1.1.5) 완료, `connect-harness.exe` 로
+    직접 실행해 하네스 ControlFlow 변경이 재현 가능한 18개 검사(permission/question 카드
+    관련 2건은 이전부터 별도 stub fixture 부재로 미검증 — 이번 변경과 무관)를 그대로 통과함을
+    확인. 버전 1.1.4 → 1.1.5.
+
 - **2026-12-05 (v1.1.3 → v1.1.4 · qwen-code 비교조사 — plan/05 §3.4 미구현/부분구현분 추가 구현)**:
   바로 아래 v1.1.3 항목에서 "부분 구현"으로 남겨둔 세션 히스토리 쓰기(§3.4) 1~3번을 다시
   파고들어, 실제로 적용 가능한 부분을 끝까지 구현했다.

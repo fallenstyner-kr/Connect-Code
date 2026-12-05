@@ -804,7 +804,7 @@ pub fn visible_definitions_with_settings(mode: VisibilityMode, raw: &Value) -> V
     let otel_on = raw.pointer("/otel/enabled").and_then(|v| v.as_bool()) == Some(true)
         || std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").map(|s| !s.is_empty()).unwrap_or(false);
     let oauth_on = raw.pointer("/oauth/enabled").and_then(|v| v.as_bool()) == Some(true);
-    visible_definitions(mode)
+    let mut defs: Vec<Value> = visible_definitions(mode)
         .into_iter()
         .filter(|d| {
             let name = d["function"]["name"].as_str().unwrap_or("");
@@ -816,7 +816,16 @@ pub fn visible_definitions_with_settings(mode: VisibilityMode, raw: &Value) -> V
                 _ => true,
             }
         })
-        .collect()
+        .collect();
+    // qwen-code 비교조사(2026-12-05, plan/03 §3.2 점1) — 도구 이름순으로 안정 정렬한다.
+    // MCP 서버 연결/재연결 순서가 턴마다 달라져도 요청 JSON의 `tools` 배열 순서(=KV-캐시/
+    // Prompt-Cache 프리픽스)가 바뀌지 않게 한다.
+    defs.sort_by(|a, b| {
+        let na = a["function"]["name"].as_str().unwrap_or("");
+        let nb = b["function"]["name"].as_str().unwrap_or("");
+        na.cmp(nb)
+    });
+    defs
 }
 
 /// 8K 등 소형 컨텍스트 창용 경량 코어 도구 스키마 (BUG-001).
@@ -925,6 +934,77 @@ pub fn normalize_tool_name(name: &str) -> String {
         return canonical.to_string();
     }
     snake
+}
+
+/// qwen-code 비교조사(2026-12-05, plan/01 §3.1) — 도구 호출 하나가 다른 호출과 동시에 실행돼도
+/// 안전한지 보수적으로(fail-closed) 분류한다. **현재는 아무도 이 분류를 실제 동시 실행에
+/// 쓰지 않는다** — `ToolExecutor::execute(&mut self, ...)`가 `&mut self`라 여러 호출을
+/// 진짜로 동시에 돌리려면 `ToolExecutor`의 가변 상태(`freshness` 등)를 `Arc`로 공유 가능하게
+/// 바꾸는 별도의 더 큰 리팩터가 먼저 필요하다(plan/01 §3.3, 추가 조사 결과 — 이번 패스의 범위
+/// 밖으로 분명하게 남겨 둔다). 이 함수와 [`partition_tool_calls`]는 그 리팩터가 끝난 뒤 바로
+/// 꽂아 쓸 수 있도록 순수 로직만 미리 준비해 둔 것이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolConcurrency {
+    /// 다른 Safe 호출과 병렬 실행해도 안전(읽기 전용).
+    SafeReadOnly,
+    /// 단독 순차 실행이 필요(쓰기/상태 변이).
+    UnsafeMutating,
+}
+
+pub fn classify_tool_concurrency(name: &str, input: &Value) -> ToolConcurrency {
+    match normalize_tool_name(name).as_str() {
+        "read_file" | "list_dir" | "glob" | "grep" | "web_fetch" | "web_search" | "brain_query"
+        | "brain_read" | "lsp_definition" | "lsp_references" | "lsp_hover" | "lsp_symbols"
+        | "skill_lookup" | "context_restore" | "call_sub_agent" => ToolConcurrency::SafeReadOnly,
+        "bash" | "shell" | "powershell" => {
+            let cmd = input["command"].as_str().unwrap_or("");
+            if crate::shell_readonly::is_shell_command_readonly(cmd) {
+                ToolConcurrency::SafeReadOnly
+            } else {
+                ToolConcurrency::UnsafeMutating
+            }
+        }
+        // write_file/edit_file/patch_file/delete_file, skill(훅·권한 변이), mcp_*, delegate_task 등
+        // — 분류가 애매하면 전부 여기로 떨어진다(fail-closed).
+        _ => ToolConcurrency::UnsafeMutating,
+    }
+}
+
+/// 순서를 보존하면서 연속된 `SafeReadOnly` 호출만 병렬 배치로 묶고, `UnsafeMutating`은
+/// 단독 순차 배치로 분리한다. 예: `[Read, Read, Edit, Read]` → `[Parallel([Read,Read]),
+/// Sequential(Edit), Sequential(Read)]`(마지막 `Read`는 앞의 `Edit` 때문에 별도 배치가 된다 —
+/// "연속된" 것만 합친다).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionBatch {
+    Parallel(Vec<usize>),
+    Sequential(usize),
+}
+
+pub fn partition_tool_calls(calls: &[(String, Value)]) -> Vec<ExecutionBatch> {
+    let mut batches = Vec::new();
+    let mut i = 0usize;
+    while i < calls.len() {
+        let (name, input) = &calls[i];
+        if classify_tool_concurrency(name, input) == ToolConcurrency::SafeReadOnly {
+            let mut group = vec![i];
+            let mut j = i + 1;
+            while j < calls.len() {
+                let (n2, in2) = &calls[j];
+                if classify_tool_concurrency(n2, in2) == ToolConcurrency::SafeReadOnly {
+                    group.push(j);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            batches.push(ExecutionBatch::Parallel(group));
+            i = j;
+        } else {
+            batches.push(ExecutionBatch::Sequential(i));
+            i += 1;
+        }
+    }
+    batches
 }
 
 /// 입력의 최상위 키를 snake_case 로.
@@ -1079,15 +1159,30 @@ impl WriteFreshnessMemory {
 }
 
 /// 파일 내용 지문 — `sha256:<hex>` (10MiB 초과면 `stat:<size>`).
-pub fn file_fingerprint(cwd: &Path, path: &str) -> Option<String> {
-    let p = resolve(cwd, path);
-    let data = std::fs::read(&p).ok()?;
+/// qwen-code 비교조사(2026-12-05, plan/02 §3 B.1) — 이미 메모리에 있는 바이트로 지문을
+/// 계산한다(디스크 재읽기 없음). 10MiB 초과면 해시 대신 크기만 쓴다(원본 `file_fingerprint`
+/// 규칙과 동일, 단 호출부가 가진 바이트를 그대로 써서 중복 `fs::read`를 피한다).
+pub fn file_fingerprint_from_bytes(data: &[u8]) -> Option<String> {
     if data.len() > 10 * 1024 * 1024 {
         return Some(format!("stat:{}", data.len()));
     }
     let mut h = Sha256::new();
-    h.update(&data);
+    h.update(data);
     Some(format!("sha256:{:x}", h.finalize()))
+}
+
+pub fn file_fingerprint(cwd: &Path, path: &str) -> Option<String> {
+    let p = resolve(cwd, path);
+    // qwen-code 비교조사(2026-12-05, plan/02 §3 B.1): 10MiB 초과 여부를 먼저 메타데이터로
+    // 확인한다 — 예전엔 그 판정을 하기 위해서조차 10MiB+ 파일 전체를 `fs::read`로 메모리에
+    // 올렸다.
+    if let Ok(meta) = std::fs::metadata(&p) {
+        if meta.len() > 10 * 1024 * 1024 {
+            return Some(format!("stat:{}", meta.len()));
+        }
+    }
+    let data = std::fs::read(&p).ok()?;
+    file_fingerprint_from_bytes(&data)
 }
 
 // ---------------------------------------------------------------- 실행기
@@ -1322,7 +1417,16 @@ impl ToolExecutor {
                 "read_file" | "write_file" | "edit_file" | "patch_file" => {
                     let path = input["path"].as_str().unwrap_or("");
                     if !path.is_empty() {
-                        if let Some(fp) = file_fingerprint(cwd, path) {
+                        // qwen-code 비교조사(2026-12-05, plan/02 §3 B.1): `read_file`은 이미
+                        // 계산한 지문을 결과에 실어 보낸다 — 있으면 재사용하고(디스크 재읽기
+                        // 0회), 없으면(write_file/edit_file/patch_file) 기존처럼 다시 잰다.
+                        let fp = outcome
+                            .result
+                            .get("fingerprint")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .or_else(|| file_fingerprint(cwd, path));
+                        if let Some(fp) = fp {
                             self.freshness.record_seen(&self.scope, path, &fp);
                         }
                     }
@@ -1497,7 +1601,8 @@ pub fn execute(
                     json!({ "path": path, "isDir": true }),
                 );
             }
-            match std::fs::read(&p).and_then(|d| decode_file_with_meta(&d)) {
+            match std::fs::read(&p) {
+                Ok(raw) => match decode_file_with_meta(&raw) {
                 Ok(decoded) => {
                     let lines: Vec<&str> = decoded.text.lines().collect();
                     let total = lines.len();
@@ -1510,7 +1615,10 @@ pub fn execute(
                     let next_offset: Value = if truncated { json!(end + 1) } else { Value::Null };
                     // 원본 `FileFactTracking` — 읽은 파일의 지문을 저장소에 남긴다 (검색이
                     // 나중에 그 파일을 다시 잰다). 게이트는 원본 `contextStore.enabled` (기본 켜짐).
-                    let fact = settings
+                    // qwen-code 비교조사(2026-12-05, plan/02 §3 B.1): 방금 읽은 `raw` 바이트로
+                    // 지문을 계산한다 — `file_fingerprint(cwd, path)`를 또 불러 파일을 2번째
+                    // 읽는 중복을 없앤다.
+                    let fp = settings
                         .filter(|s| {
                             s.raw
                                 .get("contextStore")
@@ -1518,8 +1626,8 @@ pub fn execute(
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(true)
                         })
-                        .and_then(|_| file_fingerprint(cwd, path))
-                        .map(|fp| (fp, content.clone()));
+                        .and_then(|_| file_fingerprint_from_bytes(&raw));
+                    let fact = fp.clone().map(|fp| (fp, content.clone()));
                     let mut res = json!({
                         "path": path,
                         "content": content,
@@ -1532,6 +1640,12 @@ pub fn execute(
                     });
                     if decoded.lossy {
                         res["warning"] = json!("일부 바이트를 손실 없이 디코딩할 수 없었습니다(비UTF-8/손상 바이트).");
+                    }
+                    // qwen-code 비교조사(2026-12-05, plan/02 §3 B.1): 이미 계산한 지문을 결과에
+                    // 실어 보내, `ToolExecutor::execute`의 사후 `record_seen`이 또 디스크를 읽어
+                    // 재계산하지 않고 이 값을 그대로 쓸 수 있게 한다.
+                    if let Some(ref fp) = fp {
+                        res["fingerprint"] = json!(fp);
                     }
                     let msg = if decoded.lossy {
                         format!("read {} of {} lines (warning: lossy decode)", end - start, total)
@@ -1546,6 +1660,8 @@ pub fn execute(
                     }
                     outcome
                 }
+                Err(e) => ToolOutcome::err(format!("read failed: {e}"), json!({ "path": path })),
+                },
                 Err(e) => ToolOutcome::err(format!("read failed: {e}"), json!({ "path": path })),
             }
         }
@@ -1668,9 +1784,19 @@ pub fn execute(
                             .unwrap_or(false),
                     )]
                 };
+                // qwen-code 비교조사(2026-12-05, plan/04 §3.2): 혼합 줄바꿈 파일은
+                // `apply_mixed_edit`가 자체적으로 정확 일치만 보므로(각 줄의 원래 개행을
+                // 보존해야 해서 더 섬세한 처리가 필요) 그대로 둔다. 일반 파일은
+                // `locate_edit_ranges`로 정확 일치가 안 되면 유니코드 구두점/공백 정규화로
+                // 한 번 더 찾는다 — 둘 다 "모두 성공해야 적용" 사전 검증 규칙은 그대로.
+                let is_mixed = decoded.line_ending == LineEnding::Mixed;
                 // 1) 전부 검증 — 하나라도 실패하면 아무것도 안 바꾼다.
                 for (i, (search, _, replace_all)) in edits.iter().enumerate() {
-                    let count = original.matches(search.as_str()).count();
+                    let count = if is_mixed {
+                        original.matches(search.as_str()).count()
+                    } else {
+                        locate_edit_ranges(&original, search).len()
+                    };
                     if count == 0 {
                         return ToolOutcome::err(
                             format!("edit {}: search text not found", i + 1),
@@ -1688,7 +1814,7 @@ pub fn execute(
                     }
                 }
                 // 2) 순서대로 적용 후 원래 인코딩 · BOM · 줄바꿈으로 기록(혼합 줄바꿈은 손대지 않은 줄 보존).
-                let content = if decoded.line_ending == LineEnding::Mixed {
+                let content = if is_mixed {
                     let mut mixed = decoded.text.clone();
                     for (search, replace, replace_all) in &edits {
                         mixed = apply_mixed_edit(&mixed, search, replace, *replace_all);
@@ -1697,11 +1823,7 @@ pub fn execute(
                 } else {
                     let mut content = original;
                     for (search, replace, replace_all) in &edits {
-                        content = if *replace_all {
-                            content.replace(search.as_str(), replace.as_str())
-                        } else {
-                            content.replacen(search.as_str(), replace.as_str(), 1)
-                        };
+                        content = apply_fuzzy_edit(&content, search, replace, *replace_all);
                     }
                     content
                 };
@@ -4388,6 +4510,82 @@ fn patch_target(patch: &str) -> Option<String> {
 }
 
 /// unified diff 적용 — hunk 검증 후 교체(상단부터 하단 순, 끝 줄바꿈 보존).
+/// qwen-code 비교조사(2026-12-05, plan/04 §3.2) — 모델이 흔히 내는 유니코드 구두점/공백
+/// 변형을 정규화한다(곡선 따옴표 → 직선, 유니코드 하이픈 → `-`, 전각/논브레이킹 공백 → ` `).
+/// `None`이면 원본 그대로.
+fn normalize_fuzzy_char(c: char) -> Option<char> {
+    match c {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => Some('-'),
+        '\u{2018}'..='\u{201B}' => Some('\''),
+        '\u{201C}'..='\u{201F}' => Some('"'),
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => Some(' '),
+        _ => None,
+    }
+}
+
+/// 문자열 하나를 정규화하면서, 정규화된 문자열의 각 바이트가 원본의 어느 바이트에서
+/// 왔는지 기록한다(`offsets[i]` = 정규화 문자열의 바이트 `i`가 시작되는 원본 바이트 위치,
+/// 길이는 정규화 문자열 길이+1 — 마지막 원소는 원본 전체 길이인 sentinel).
+fn normalize_with_offset_map(s: &str) -> (String, Vec<usize>) {
+    let mut normalized = String::with_capacity(s.len());
+    let mut offsets = Vec::with_capacity(s.len() + 1);
+    for (byte_idx, ch) in s.char_indices() {
+        let mapped = normalize_fuzzy_char(ch).unwrap_or(ch);
+        let start = normalized.len();
+        normalized.push(mapped);
+        for _ in start..normalized.len() {
+            offsets.push(byte_idx);
+        }
+    }
+    offsets.push(s.len());
+    (normalized, offsets)
+}
+
+/// `search`가 `original`에 나타나는 위치(원본 바이트 범위, 왼쪽부터 겹치지 않게)를 찾는다.
+/// 1단계: 정확 일치. 실패(0건)하면 2단계: 유니코드 구두점/공백 정규화 후 재시도 — 모델이
+/// 후행 공백 1칸이나 곡선 따옴표만 다르게 내서 턴 하나를 날리는 흔한 실패를 복구한다.
+/// 두 단계 모두 들여쓰기·줄바꿈은 건드리지 않는다(원본 바이트 범위를 그대로 돌려준다).
+fn locate_edit_ranges(original: &str, search: &str) -> Vec<(usize, usize)> {
+    if search.is_empty() {
+        return Vec::new();
+    }
+    let exact: Vec<(usize, usize)> = original
+        .match_indices(search)
+        .map(|(i, m)| (i, i + m.len()))
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let (norm_original, orig_offsets) = normalize_with_offset_map(original);
+    let (norm_search, _) = normalize_with_offset_map(search);
+    if norm_search.is_empty() {
+        return Vec::new();
+    }
+    norm_original
+        .match_indices(norm_search.as_str())
+        .map(|(i, m)| (orig_offsets[i], orig_offsets[i + m.len()]))
+        .collect()
+}
+
+/// `locate_edit_ranges`로 찾은 위치에 치환을 적용한다. `replace_all`이 아니면 첫 매치만
+/// (`.replacen(_, _, 1)`과 같은 "첫 occurrence" 규칙).
+fn apply_fuzzy_edit(content: &str, search: &str, replace: &str, replace_all: bool) -> String {
+    let ranges = locate_edit_ranges(content, search);
+    if ranges.is_empty() {
+        return content.to_string();
+    }
+    let targets: &[(usize, usize)] = if replace_all { &ranges } else { &ranges[..1] };
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for &(start, end) in targets {
+        out.push_str(&content[cursor..start]);
+        out.push_str(replace);
+        cursor = end;
+    }
+    out.push_str(&content[cursor..]);
+    out
+}
+
 fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
     struct Hunk {
         old_start: usize,
@@ -4950,9 +5148,15 @@ pub(crate) mod tests {
             None,
         );
         assert!(out.ok);
-        let out = execute("read_file", &json!({ "path": "a.txt" }), &dir, PermissionMode::WorkspaceWrite, None);
+        // qwen-code 비교조사(2026-12-05, plan/02 §3 B.1) — read_file이 이미 읽은 바이트로 지문을
+        // 계산해 결과에 실어 보내는지 보려면 `contextStore.enabled` 게이트를 타야 하므로
+        // `settings`를 `None`이 아니라 기본값으로 넘긴다(기본은 켜짐).
+        let settings = crate::config::Settings::default();
+        let out = execute("read_file", &json!({ "path": "a.txt" }), &dir, PermissionMode::WorkspaceWrite, Some(&settings));
         assert!(out.ok);
         assert_eq!(out.result["content"], "hello");
+        let fp = out.result["fingerprint"].as_str().expect("read_file must expose its fingerprint");
+        assert_eq!(fp, file_fingerprint_from_bytes(b"hello").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5419,6 +5623,96 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// qwen-code 비교조사(2026-12-05, plan/04 §3.2) — 정확 일치가 실패하면 유니코드 구두점/
+    /// 공백 정규화로 한 번 더 찾는다. 파일엔 곡선 따옴표가 있는데 모델이 직선 따옴표로
+    /// 검색하는 흔한 경우를 복구한다.
+    #[test]
+    fn edit_file_recovers_from_curly_quote_mismatch() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "say \u{201C}hello\u{201D} now").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "search": "\"hello\"", "replace": "\"goodbye\"" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "say \"goodbye\" now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_recovers_from_unicode_hyphen_and_nbsp_mismatch() {
+        let dir = ws();
+        // 파일엔 유니코드 하이픈(–)과 줄바꿈없는 공백(nbsp)이 있다.
+        std::fs::write(dir.join("e.txt"), "range\u{00A0}2026\u{2013}2027 ok").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "search": "range 2026-2027", "replace": "range DONE" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "range DONE ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_fuzzy_match_still_reports_ambiguity_for_2_plus_matches() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "say \u{201C}x\u{201D} and \u{201C}x\u{201D}").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "search": "\"x\"", "replace": "\"y\"" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(!out.ok);
+        assert!(out.message.contains("2 locations"), "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "say \u{201C}x\u{201D} and \u{201C}x\u{201D}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_fuzzy_match_replace_all_handles_multiple_normalized_occurrences() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "\u{201C}a\u{201D} \u{201C}a\u{201D} \u{201C}a\u{201D}").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "search": "\"a\"", "replace": "\"b\"", "replace_all": true }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "\"b\" \"b\" \"b\"");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_exact_match_still_takes_priority_over_fuzzy() {
+        // 정확 일치가 있으면 정규화 단계는 전혀 타지 않는다 — 다른 위치의 "유사" 텍스트에
+        // 엉뚱하게 걸리면 안 된다.
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "exact \"a\" here, and curly \u{201C}a\u{201D} there").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "search": "\"a\"", "replace": "\"Z\"" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("e.txt")).unwrap(),
+            "exact \"Z\" here, and curly \u{201C}a\u{201D} there"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn edit_file_multiple_matches_requires_replace_all() {
         let dir = ws();
@@ -5666,6 +5960,18 @@ pub(crate) mod tests {
         assert_eq!(to_snake_case("bash"), "bash");
     }
 
+    /// qwen-code 비교조사(2026-12-05, plan/03 §3.2 점1) — 도구 스키마 배열이 이름순으로
+    /// 안정 정렬돼야 KV-캐시/Prompt-Cache 프리픽스가 MCP 연결 순서 변동에 안 깨진다.
+    #[test]
+    fn visible_definitions_with_settings_is_sorted_by_name() {
+        let defs = visible_definitions_with_settings(VisibilityMode::Full, &json!({}));
+        let names: Vec<&str> = defs.iter().map(|d| d["function"]["name"].as_str().unwrap_or("")).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "도구 스키마가 이름순으로 정렬돼 있지 않다");
+        assert!(names.len() > 5, "실제 도구 목록이 비어 있으면 이 시험이 의미가 없다");
+    }
+
     #[test]
     fn normalize_tool_name_aliases() {
         assert_eq!(normalize_tool_name("readFile"), "read_file");
@@ -5673,6 +5979,60 @@ pub(crate) mod tests {
         assert_eq!(normalize_tool_name("edit"), "edit_file");
         assert_eq!(normalize_tool_name("WriteFile"), "write_file");
         assert_eq!(normalize_tool_name("grep"), "grep");
+    }
+
+    #[test]
+    fn classify_tool_concurrency_matches_the_fail_closed_rules() {
+        assert_eq!(classify_tool_concurrency("read_file", &json!({})), ToolConcurrency::SafeReadOnly);
+        assert_eq!(classify_tool_concurrency("grep", &json!({})), ToolConcurrency::SafeReadOnly);
+        assert_eq!(classify_tool_concurrency("write_file", &json!({})), ToolConcurrency::UnsafeMutating);
+        assert_eq!(
+            classify_tool_concurrency("bash", &json!({ "command": "git status" })),
+            ToolConcurrency::SafeReadOnly
+        );
+        assert_eq!(
+            classify_tool_concurrency("bash", &json!({ "command": "rm -rf x" })),
+            ToolConcurrency::UnsafeMutating
+        );
+        // 분류가 애매한(알려지지 않은) 도구는 fail-closed로 UnsafeMutating.
+        assert_eq!(classify_tool_concurrency("mcp_whatever_tool", &json!({})), ToolConcurrency::UnsafeMutating);
+    }
+
+    #[test]
+    fn partition_tool_calls_groups_consecutive_safe_calls_and_isolates_unsafe_ones() {
+        let calls = vec![
+            ("read_file".to_string(), json!({})),
+            ("grep".to_string(), json!({})),
+            ("edit_file".to_string(), json!({})),
+            ("read_file".to_string(), json!({})),
+        ];
+        let batches = partition_tool_calls(&calls);
+        assert_eq!(
+            batches,
+            vec![
+                ExecutionBatch::Parallel(vec![0, 1]),
+                ExecutionBatch::Sequential(2),
+                ExecutionBatch::Parallel(vec![3]),
+            ]
+        );
+    }
+
+    #[test]
+    fn partition_tool_calls_keeps_original_order_recoverable() {
+        let calls = vec![
+            ("write_file".to_string(), json!({})),
+            ("write_file".to_string(), json!({})),
+            ("read_file".to_string(), json!({})),
+        ];
+        let batches = partition_tool_calls(&calls);
+        assert_eq!(
+            batches,
+            vec![
+                ExecutionBatch::Sequential(0),
+                ExecutionBatch::Sequential(1),
+                ExecutionBatch::Parallel(vec![2]),
+            ]
+        );
     }
 
     #[test]
