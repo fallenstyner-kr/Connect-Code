@@ -279,6 +279,11 @@ impl McpClient {
     pub fn abort(&self) {
         self.transport.abort();
     }
+
+    /// 상대(서버 프로세스)가 아직 있는가 — `mcp_pool` 이 죽은 연결을 재사용하지 않게 본다.
+    pub fn alive(&self) -> bool {
+        self.transport.alive()
+    }
 }
 
 /// MCP 기능 준비도 — 원본 `McpCapabilityReadiness` 핵심.
@@ -679,6 +684,41 @@ pub struct McpHttpTransport {
     timeout: Duration,
     url: String,
     headers: Vec<(String, String)>,
+    /// plan/06 §3.1(2026-12-05): 진행 중인 `send()` 별 중단 신호. `abort()`가 전부 발화하면 작업
+    /// 스레드의 `tokio::select!`가 진행 중인 HTTP 요청/SSE 본문 읽기 future 를 즉시 드롭한다 —
+    /// 전엔 기본 no-op `abort()`라, 호출부가 포기한 뒤에도 떼어낸 스레드가 제한 시간 끝까지 돌았다.
+    inflight: HttpInflight,
+}
+
+#[derive(Default)]
+struct HttpInflight {
+    next: std::sync::atomic::AtomicU64,
+    senders: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl HttpInflight {
+    fn register(&self) -> (u64, tokio::sync::oneshot::Receiver<()>) {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.senders.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        (id, rx)
+    }
+
+    fn finish(&self, id: u64) {
+        self.senders.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    }
+
+    fn abort_all(&self) {
+        let senders: Vec<_> = self.senders.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+        for (_, tx) in senders {
+            let _ = tx.send(());
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.senders.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 impl McpHttpTransport {
@@ -711,6 +751,7 @@ impl McpHttpTransport {
             timeout,
             url: url.to_string(),
             headers: headers.to_vec(),
+            inflight: HttpInflight::default(),
         })
     }
 
@@ -719,82 +760,119 @@ impl McpHttpTransport {
     /// 고정한다)를 끝낸 뒤 쓴다. 위 `new`/`new_with_headers`의 localhost 전용 정책은
     /// 호스트가 관리하는 일반 MCP 커넥터에만 맞는 더 좁은 규칙이라 여기엔 안 맞는다.
     pub(crate) fn new_unchecked(url: &str, timeout: Duration, headers: &[(String, String)]) -> Self {
-        McpHttpTransport { timeout, url: url.to_string(), headers: headers.to_vec() }
+        McpHttpTransport { timeout, url: url.to_string(), headers: headers.to_vec(), inflight: HttpInflight::default() }
     }
+}
+
+/// `McpHttpTransport::send` 의 실제 HTTP 왕복(비동기) — 작업 스레드의 전용 런타임에서 돈다.
+async fn mcp_http_roundtrip(
+    url: &str,
+    headers: &[(String, String)],
+    msg: &Value,
+    effective_timeout: Duration,
+) -> Result<Value, McpError> {
+    let client = reqwest::Client::builder()
+        .timeout(effective_timeout)
+        .build()
+        .map_err(|e| McpError::Transport(e.to_string()))?;
+    let mut req = client.post(url).json(msg);
+    for (k, v) in headers {
+        if !k.trim().is_empty() {
+            req = req.header(k.as_str(), v.as_str());
+        }
+    }
+    // 17차 QA(2026-12-04, CH-03D-SSE): keep-alive `text/event-stream` 응답은 바이트가
+    // 꾸준히 들어오므로 "멈춘 것"처럼 보이지 않지만, 실제 JSON-RPC 데이터 이벤트가
+    // 오지 않으면 결국 `effective_timeout` 에서 끊긴다 — 문제는 그때 reqwest 가 내는
+    // 에러가 "error decoding response body" 처럼 시간 초과라고 알아보기 어려운
+    // 문구라, 로그/사용자에게 원인(시간 초과 vs 실제 네트워크 오류)이 가려졌다.
+    // `provider.rs::call_chat_completions_raw` 와 같은 패턴으로 `is_timeout()` 을 먼저
+    // 보고 분명한 문구로 바꾼다 (동작 자체는 이미 유한 시간 안에 끊기고 있었다).
+    let timeout_err = |e: reqwest::Error| -> McpError {
+        if e.is_timeout() {
+            McpError::Transport(format!(
+                "timed out after {}s waiting for {} (keep-alive bytes may have kept arriving without a final JSON-RPC response)",
+                effective_timeout.as_secs(),
+                url
+            ))
+        } else {
+            McpError::Transport(e.to_string())
+        }
+    };
+    let resp = req.send().await.map_err(timeout_err)?;
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let text = resp.text().await.map_err(timeout_err)?;
+    // 8차 QA(M-RT-03, 2026-12-04): 상태 코드를 먼저 본다 — 전엔 본문을 JSON/SSE 로
+    // 해석(`parse_mcp_http_response_body`)한 결과가 있어야만 상태 코드를 봤다. 4xx/5xx
+    // 가 평문 에러 바디(흔히 HTTP 401/403/500 기본 오류 페이지)를 보내면 그 JSON 파싱
+    // 실패("expected value at line 1 column 1")가 실제 상태 코드를 가려 "무슨 오류인지
+    // 전혀 알 수 없는" 메시지만 남았다. 성공이 아니면 본문을 구조 해석하지 않고 상태
+    // 코드로 바로 실패한다(본문 앞부분은 참고용으로만 덧붙인다).
+    if !status.is_success() {
+        let excerpt: String = text.chars().take(200).collect();
+        return Err(McpError::Protocol(if excerpt.trim().is_empty() {
+            format!("http {status}")
+        } else {
+            format!("http {status}: {excerpt}")
+        }));
+    }
+    let body = parse_mcp_http_response_body(&content_type, &text).map_err(McpError::Transport)?;
+    if msg.get("id").is_none() {
+        return Ok(json!(null));
+    }
+    if let Some(err) = body.get("error") {
+        return Err(McpError::Protocol(err.to_string()));
+    }
+    Ok(body["result"].clone())
 }
 
 impl Transport for McpHttpTransport {
     fn send(&self, msg: &Value, timeout: Duration) -> Result<Value, McpError> {
         let effective_timeout = if timeout.is_zero() { self.timeout } else { timeout };
-        std::thread::scope(|s| {
+        let (call_id, abort_rx) = self.inflight.register();
+        // 호출부가 tokio 런타임 안일 수 있으므로(블로킹 reqwest·`block_on` 모두 그 안에선 패닉) 전용
+        // 스레드에서 작은 current-thread 런타임을 돌린다. plan/06 §3.1: 요청 future 를 중단 신호와
+        // 경합시켜, `abort()` 시 진행 중인 HTTP 요청/SSE 본문 읽기를 드롭하고 스레드가 바로 끝난다.
+        let result = std::thread::scope(|s| {
             s.spawn(|| {
-                let client = reqwest::blocking::Client::builder()
-                    .timeout(effective_timeout)
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
                     .build()
-                    .map_err(|e| McpError::Transport(e.to_string()))?;
-                let mut req = client.post(&self.url).json(msg);
-                for (k, v) in &self.headers {
-                    if !k.trim().is_empty() {
-                        req = req.header(k.as_str(), v.as_str());
+                    .map_err(|e| McpError::Transport(format!("mcp http runtime: {e}")))?;
+                rt.block_on(async {
+                    tokio::select! {
+                        r = mcp_http_roundtrip(&self.url, &self.headers, msg, effective_timeout) => r,
+                        _ = async {
+                            // 송신자가 신호 없이 사라진 경우(정상 종료 경로)는 중단이 아니다.
+                            if abort_rx.await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        } => Err(McpError::Aborted),
                     }
-                }
-                // 17차 QA(2026-12-04, CH-03D-SSE): keep-alive `text/event-stream` 응답은 바이트가
-                // 꾸준히 들어오므로 "멈춘 것"처럼 보이지 않지만, 실제 JSON-RPC 데이터 이벤트가
-                // 오지 않으면 결국 `effective_timeout` 에서 끊긴다 — 문제는 그때 reqwest 가 내는
-                // 에러가 "error decoding response body" 처럼 시간 초과라고 알아보기 어려운
-                // 문구라, 로그/사용자에게 원인(시간 초과 vs 실제 네트워크 오류)이 가려졌다.
-                // `provider.rs::call_chat_completions_raw` 와 같은 패턴으로 `is_timeout()` 을 먼저
-                // 보고 분명한 문구로 바꾼다 (동작 자체는 이미 유한 시간 안에 끊기고 있었다).
-                let timeout_err = |e: reqwest::Error| -> McpError {
-                    if e.is_timeout() {
-                        McpError::Transport(format!(
-                            "timed out after {}s waiting for {} (keep-alive bytes may have kept arriving without a final JSON-RPC response)",
-                            effective_timeout.as_secs(),
-                            self.url
-                        ))
-                    } else {
-                        McpError::Transport(e.to_string())
-                    }
-                };
-                let resp = req.send().map_err(timeout_err)?;
-                let status = resp.status();
-                let content_type = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let text = resp.text().map_err(timeout_err)?;
-                // 8차 QA(M-RT-03, 2026-12-04): 상태 코드를 먼저 본다 — 전엔 본문을 JSON/SSE 로
-                // 해석(`parse_mcp_http_response_body`)한 결과가 있어야만 상태 코드를 봤다. 4xx/5xx
-                // 가 평문 에러 바디(흔히 HTTP 401/403/500 기본 오류 페이지)를 보내면 그 JSON 파싱
-                // 실패("expected value at line 1 column 1")가 실제 상태 코드를 가려 "무슨 오류인지
-                // 전혀 알 수 없는" 메시지만 남았다. 성공이 아니면 본문을 구조 해석하지 않고 상태
-                // 코드로 바로 실패한다(본문 앞부분은 참고용으로만 덧붙인다).
-                if !status.is_success() {
-                    let excerpt: String = text.chars().take(200).collect();
-                    return Err(McpError::Protocol(if excerpt.trim().is_empty() {
-                        format!("http {status}")
-                    } else {
-                        format!("http {status}: {excerpt}")
-                    }));
-                }
-                let body = parse_mcp_http_response_body(&content_type, &text)
-                    .map_err(|e| McpError::Transport(e.to_string()))?;
-                if msg.get("id").is_none() {
-                    return Ok(json!(null));
-                }
-                if let Some(err) = body.get("error") {
-                    return Err(McpError::Protocol(err.to_string()));
-                }
-                Ok(body["result"].clone())
+                })
             })
             .join()
             .unwrap_or_else(|_| Err(McpError::Transport("mcp http worker thread panicked".into())))
-        })
+        });
+        self.inflight.finish(call_id);
+        result
     }
 
-    fn shutdown(&self) {}
+    fn shutdown(&self) {
+        self.inflight.abort_all();
+    }
+
+    /// plan/06 §3.1: 진행 중인 모든 HTTP 호출을 즉시 끊는다(stdio 의 `abort`와 같은 범위 — 이
+    /// 전송의 대기 호출 전부). 연결 상태라는 게 없는 전송이라 다음 호출은 그대로 된다.
+    fn abort(&self) {
+        self.inflight.abort_all();
+    }
 }
 
 // ---------------------------------------------------------------- 생명주기
@@ -927,6 +1005,15 @@ impl McpLifecycle {
     /// 필요하다 — 저렴한 `Arc` 복제.
     pub fn client_handle(&self) -> Option<Arc<McpClient>> {
         self.client.clone()
+    }
+
+    /// plan/06 §3.3: 연결된 클라이언트를 이 생명주기에서 **종료하지 않고** 떼어 낸다 — 소유권을
+    /// `mcp_pool::McpTransportPool`로 넘길 때 쓴다(이후 `close()`가 그 프로세스를 죽이지 않게).
+    pub(crate) fn detach_client(&mut self) -> Option<Arc<McpClient>> {
+        let client = self.client.take();
+        self.state = McpState::Configured;
+        self.connected_at = None;
+        client
     }
 
     pub fn close(&mut self) {
@@ -2257,6 +2344,75 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         lc.close();
         let _ = std::fs::remove_file(&script);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 요청을 받고 응답하지 않는 루프백 HTTP 서버 — 받은 연결 수와 "연결이 끊겼다"를 센다.
+    fn silent_http_server() -> (String, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (acc, clo) = (accepted.clone(), closed.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                acc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let clo = clo.clone();
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut stream = stream;
+                    let mut buf = [0u8; 4096];
+                    // 요청을 다 읽어도 답하지 않는다 — 상대가 연결을 끊으면 read 가 0 을 돌려준다.
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => continue,
+                        }
+                    }
+                    clo.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+        });
+        (url, accepted, closed)
+    }
+
+    #[test]
+    fn aborting_an_http_mcp_call_drops_the_in_flight_request_instead_of_running_to_the_timeout() {
+        // plan/06 §3.1: 전엔 `McpHttpTransport` 가 기본 no-op `abort()`라, 호출부가 포기해도 작업
+        // 스레드가 제한 시간(여기선 30초) 끝까지 요청을 붙들고 있었다. 이제 `abort()` 즉시 요청
+        // future 가 드롭되어 `send()`가 `Aborted` 로 끝나고, 서버 쪽에서도 연결이 끊긴 게 보인다.
+        let (url, accepted, closed) = silent_http_server();
+        let transport = Arc::new(McpHttpTransport::new(&url, Duration::from_secs(30)).unwrap());
+        let t = transport.clone();
+        let started = std::time::Instant::now();
+        let worker = std::thread::spawn(move || {
+            t.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {} }), Duration::from_secs(30))
+        });
+        let wait_start = std::time::Instant::now();
+        while accepted.load(std::sync::atomic::Ordering::SeqCst) == 0 && wait_start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(transport.inflight.len(), 1, "the call must be registered while in flight");
+        transport.abort();
+        let res = worker.join().unwrap();
+        assert!(matches!(res, Err(McpError::Aborted)), "{res:?}");
+        assert!(started.elapsed() < Duration::from_secs(5), "abort took {:?}", started.elapsed());
+        assert_eq!(transport.inflight.len(), 0, "finished calls must not stay registered");
+        let close_start = std::time::Instant::now();
+        while closed.load(std::sync::atomic::Ordering::SeqCst) == 0 && close_start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1, "the dropped request must close its connection");
+    }
+
+    #[test]
+    fn an_abort_with_nothing_in_flight_does_not_poison_the_next_http_call() {
+        // 중단 신호는 그 순간 진행 중인 호출에만 간다 — 미리 눌린 `abort()`가 다음 호출을 즉시 끊으면 안 된다.
+        let (url, accepted, _closed) = silent_http_server();
+        let transport = McpHttpTransport::new(&url, Duration::from_millis(400)).unwrap();
+        transport.abort();
+        let res = transport.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }), Duration::from_millis(400));
+        assert!(matches!(res, Err(McpError::Transport(ref m)) if m.contains("timed out")), "{res:?}");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

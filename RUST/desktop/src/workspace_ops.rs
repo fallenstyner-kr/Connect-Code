@@ -988,6 +988,111 @@ pub fn workspace_file_snapshot(workspace: &str) -> HashMap<String, (u64, u64)> {
     snap
 }
 
+/// OS 파일 이벤트 하나가 탐색기 갱신이 필요한 변경인가 — `.git/` · `.connect-code/` · `node_modules/` ·
+/// `target/` 처럼 스냅샷이 보지 않는 폴더 아래의 이벤트는 버린다 (plan/07 §3.3). `git status` 가
+/// `.git/index` 를 고치는 것 같은 우리 자신의 부수 효과가 다시 갱신을 부르지 않게 한다.
+/// 작업 폴더 밖 경로(드물게 이름 대소문자가 다른 경우 등)는 놓치지 않도록 관련 있다고 본다.
+pub fn is_watch_relevant(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else { return true };
+    !rel.components().any(|c| match c {
+        std::path::Component::Normal(name) => is_ignored_dir(&name.to_string_lossy()),
+        _ => false,
+    })
+}
+
+/// 이벤트가 오면 이만큼 조용해질 때까지 기다렸다가 한 번만 다시 본다.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
+/// 이벤트가 끊이지 않아도(빌드 · 설치 중) 이 간격으로는 다시 본다.
+const WATCH_MAX_DELAY: Duration = Duration::from_secs(2);
+/// OS 감시를 쓸 수 없는 폴더(일부 네트워크 드라이브 등)의 예전 방식 주기.
+const WATCH_POLL_FALLBACK: Duration = Duration::from_millis(1500);
+/// 유휴 중 폴더 전환 · 종료 신호를 확인하는 간격 — 메모리 값만 본다(디스크 · `git` 은 0회).
+const WATCH_IDLE_CHECK: Duration = Duration::from_secs(1);
+
+/// 작업 폴더 변경 감시 (plan/07 §3.3). 예전에는 1.5초마다 영원히 스냅샷(깊이 4 재귀 `metadata()`)을
+/// 떠서 비교했다. 이제 OS 이벤트(`notify::RecommendedWatcher` — Windows 는 `ReadDirectoryChangesW`)가
+/// 올 때만 300ms 디바운스 뒤 스냅샷을 한 번 떠 비교하고, 달라졌으면 `on_change(작업 폴더, 바뀐 파일)` 를
+/// 부른다 — 유휴 중 디스크 I/O · `git` 실행은 0회. 감시를 걸 수 없으면 예전 1.5초 비교로 돌아간다.
+/// `stop` 은 시험용 — 앱은 끝날 때까지 돈다.
+pub fn run_workspace_watcher(
+    workspace: Arc<Mutex<String>>,
+    stop: Arc<AtomicBool>,
+    mut on_change: impl FnMut(&str, Vec<Value>),
+) {
+    use notify::Watcher;
+    let root: Arc<Mutex<PathBuf>> = Arc::default();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let callback_root = root.clone();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let relevant = match res {
+            // 감시 자체의 오류(버퍼 넘침 등)는 무엇이 바뀌었는지 모른다 — 다시 본다.
+            Err(_) => true,
+            Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => false,
+            Ok(event) => {
+                let root = callback_root.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                event.paths.is_empty() || event.paths.iter().any(|p| is_watch_relevant(&root, p))
+            }
+        };
+        if relevant {
+            let _ = tx.send(());
+        }
+    })
+    .ok();
+    let mut watched = String::new();
+    let mut prev: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut polling = false;
+    while !stop.load(Ordering::SeqCst) {
+        let current = workspace.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if current != watched {
+            if let Some(w) = watcher.as_mut() {
+                if !watched.is_empty() {
+                    let _ = w.unwatch(Path::new(&watched));
+                }
+            }
+            *root.lock().unwrap_or_else(|e| e.into_inner()) = PathBuf::from(&current);
+            polling = match watcher.as_mut() {
+                Some(w) => w.watch(Path::new(&current), notify::RecursiveMode::Recursive).is_err(),
+                None => true,
+            };
+            watched = current;
+            prev = workspace_file_snapshot(&watched);
+            // 앞 폴더의 남은 이벤트는 버린다.
+            while rx.try_recv().is_ok() {}
+            continue;
+        }
+        if polling {
+            std::thread::sleep(WATCH_POLL_FALLBACK);
+        } else {
+            match rx.recv_timeout(WATCH_IDLE_CHECK) {
+                Ok(()) => {
+                    let first = Instant::now();
+                    while first.elapsed() < WATCH_MAX_DELAY {
+                        match rx.recv_timeout(WATCH_DEBOUNCE) {
+                            Ok(()) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    polling = true;
+                    continue;
+                }
+            }
+        }
+        // 기다리는 사이 폴더가 바뀌었으면 새 폴더 기준으로 처음부터.
+        if *workspace.lock().unwrap_or_else(|e| e.into_inner()) != watched {
+            continue;
+        }
+        let next = workspace_file_snapshot(&watched);
+        if next != prev {
+            let modified = modified_files(&prev, &next);
+            prev = next;
+            on_change(&watched, modified);
+        }
+    }
+}
+
 /// 두 스냅샷 사이에 내용이 바뀐 파일 목록(`{path, size, mtimeMs}`).
 ///
 /// 이름만 알리면 편집기가 자기가 방금 저장한 파일까지 "외부 변경"으로 보게 된다 —
@@ -1024,6 +1129,50 @@ mod climb_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// plan/07 §3.3: 스냅샷이 보지 않는 폴더 아래 이벤트는 버린다 — 작업 폴더 경로 자체에 `target`
+    /// 같은 이름이 있어도 그 아래 모든 이벤트를 버리지 않는다(작업 폴더 기준 상대 경로로 본다).
+    #[test]
+    fn watch_events_under_ignored_folders_are_dropped_relative_to_the_workspace() {
+        let root = Path::new("C:/work/target/proj");
+        assert!(is_watch_relevant(root, &root.join("src/main.rs")));
+        assert!(is_watch_relevant(root, &root.join("README.md")));
+        for ignored in [".git/index", ".connect-code/pending_draft.json", "node_modules/a/b.js", "target/debug/x.exe", "sub/node_modules/x"] {
+            assert!(!is_watch_relevant(root, &root.join(ignored)), "{ignored}");
+        }
+        assert!(is_watch_relevant(root, Path::new("D:/elsewhere/file.txt")), "작업 폴더 밖 경로는 놓치지 않는다");
+    }
+
+    /// plan/07 §3.3: OS 이벤트로 바뀐 파일을 알리고, `.git` 아래 변경 · 유휴 상태에서는 아무것도 부르지 않는다.
+    #[test]
+    fn workspace_watcher_reports_changes_from_os_events_and_stays_quiet_otherwise() {
+        let base = std::env::temp_dir().join(format!("connect-watch-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::write(base.join("a.txt"), "1").unwrap();
+        let ws = Arc::new(Mutex::new(base.to_string_lossy().to_string()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Value>>();
+        let watcher = {
+            let ws = ws.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || run_workspace_watcher(ws, stop, move |_, modified| {
+                let _ = tx.send(modified);
+            }))
+        };
+        std::thread::sleep(Duration::from_millis(400));
+        // 무시하는 폴더 아래의 변경 · 유휴: 부르지 않는다.
+        std::fs::write(base.join(".git/index"), "x").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err(), ".git 아래 변경은 갱신을 부르지 않는다");
+        // 보통 파일의 내용 변경: 디바운스 뒤 한 번 알린다.
+        std::fs::write(base.join("a.txt"), "22").unwrap();
+        let modified = rx.recv_timeout(Duration::from_secs(5)).expect("a.txt 변경을 알려야 한다");
+        assert_eq!(modified.len(), 1, "{modified:?}");
+        assert_eq!(modified[0]["path"], "a.txt");
+        assert_eq!(modified[0]["size"], 2);
+        stop.store(true, Ordering::SeqCst);
+        watcher.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn find_files_searches_the_whole_folder_and_puts_name_matches_first() {

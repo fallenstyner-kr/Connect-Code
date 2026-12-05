@@ -129,7 +129,11 @@
       /* 프롬프트 라이브러리 칩 바 — 좁은 창(680px)에서 OS 기본 스크롤바가 입력창 테두리를 덮지 않게 숨김 */
       ".connect-enh-pbar{display:flex;align-items:center;gap:5px;padding:0 2px 6px;overflow-x:auto;scrollbar-width:none;-ms-overflow-style:none}" +
       ".connect-enh-pbar::-webkit-scrollbar{display:none;height:0}" +
-      "@media (max-width:640px){.connect-enh-pbar{flex-wrap:wrap;overflow-x:visible}.connect-enh-pchip{white-space:normal;word-break:break-word}}" +
+      /* 22차 QA BUG-004: 숨긴 스크롤바 탓에 마지막 칩("⚙ 템플릿")이 화면 밖으로 잘려도 더 끌 수
+         있다는 표시가 전혀 없었다. 주석이 가리키던 680px 가 실제로는 640px 문턱 밖(640<680)이라
+         줄바꿈이 걸리지 않던 게 원인 — 데스크톱 창의 최소 너비(720px, main.rs with_min_inner_size)
+         아래에서는 항상 줄바꿈되도록 문턱을 680px 로 올린다. */
+      "@media (max-width:680px){.connect-enh-pbar{flex-wrap:wrap;overflow-x:visible}.connect-enh-pchip{white-space:normal;word-break:break-word}}" +
       /* 상단 ⋯ 도구 오버플로 팝오버 & 손상 설정 복구 배너 & Usage check 기본 숨김 */
       ".connect-enh-more-wrap{position:relative;display:inline-flex;align-items:center}" +
       ".connect-enh-more-menu{position:fixed;z-index:13000;min-width:210px;padding:5px;border-radius:8px;border:1px solid var(--line);background:var(--panel,#161b22);box-shadow:0 12px 32px rgba(0,0,0,.45);display:none;flex-direction:column;gap:2px}" +
@@ -1262,6 +1266,16 @@
       var sGo = el("button", { type: "submit", class: "connect-desktop-btn primary", style: "min-height:28px;padding:3px 9px;font-size:11.5px" }, "🔍");
       sForm.appendChild(sIn);
       sForm.appendChild(sGo);
+      // 22차 QA BUG-006(의심됨): 네이티브 <form> 제출만으로는 한글 IME 로 마지막 음절을
+      // 확정하는 Enter 가 조합 종료 처리에 먹혀 제출까지 안 이어지는 경우가 있다(main.js의
+      // 입력창 Enter 처리와 같은 패턴, main.js:2173/4315 참조) — 조합 중이 아닐 때만 보조로
+      // 직접 제출시켜 둔다.
+      sIn.addEventListener("keydown", function (ev) {
+        if (ev.key !== "Enter" || ev.isComposing || ev.keyCode === 229) return;
+        ev.preventDefault();
+        if (sForm.requestSubmit) sForm.requestSubmit();
+        else sGo.click();
+      });
       var sOpts = el("div", { style: "display:flex;align-items:center;gap:10px;font-size:11px;color:var(--muted)" });
       var rxChk = el("input", { type: "checkbox" });
       var rxLab = el("label", { style: "display:inline-flex;align-items:center;gap:4px;cursor:pointer" });

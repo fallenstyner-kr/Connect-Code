@@ -159,7 +159,22 @@ impl GstackLoader {
     }
 
     /// 이름으로 하나 조회 — 원본 `GstackLoader.get`.
+    ///
+    /// plan/04 §3.3(2026-12-05): 호출부가 이미 정확한 디렉터리 이름을 아는 흔한 경우(대부분)
+    /// 에는 `list()`로 `Skill/Gstack` 전체를 훑어 모든 `SKILL.md`를 읽지 않고, 그 이름의
+    /// 파일 하나만 직접 읽는다. 디렉터리 이름이 `slash_name` 정규화 후에만 일치하는 경우
+    /// (대소문자·슬러그 표기 차이)에만 기존 전체 스캔으로 폴백한다.
     pub fn get(&self, name: &str) -> Option<GstackSkill> {
+        let base = self.root.join("Skill").join("Gstack");
+        let direct = base.join(name).join("SKILL.md");
+        if let Ok(body) = std::fs::read_to_string(&direct) {
+            return Some(GstackSkill {
+                name: slash_name(name),
+                title: title_from(&body, name),
+                path: direct.to_string_lossy().into_owned(),
+                body,
+            });
+        }
         let normalized = slash_name(name);
         self.list().into_iter().find(|s| s.name == normalized)
     }

@@ -12,6 +12,325 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-12-05 (v1.1.7 → v1.1.8 · plan/02·03·04 잔여 항목 — 엔진 코어, 안전 구현분)**:
+  "22차 보고서 P2(BUG-003)·P3(BUG-004~006) 개선 진행 / plan/00~07의 나머지 미구현·부분구현
+  항목(doc01 실제 병렬 실행 배선, doc02 A.2/A.3/B.3, doc03·04·06·07 잔여분) 개선 진행" 지시의
+  일부 — `RUST/engine/src/{undo.rs, gate.rs, file_read_cache.rs(신규), compact.rs, provider.rs,
+  agent.rs, tools.rs, skill.rs}`를 직접 손으로 작업했다. 같은 라운드의 plan/06(MCP·A2A·hooks)·
+  plan/07(데스크톱 IPC·UI)은 백그라운드 서브에이전트 2개가 각자의 파일 범위(엔진의
+  mcp*/a2a.rs/hooks.rs/exec_gate.rs, desktop/ 전체)에서 동시에 작업했다 — 그 두 건의 상세는
+  아래 "plan/06"·"plan/07" 항목 참조(이 항목보다 먼저 끝나 먼저 등재돼 있다). **doc01(§3.2 실제
+  병렬 도구 실행 Arc 리팩터 + §3.3 중첩 Tokio 런타임 제거)은 핵심 실행 루프 자체를 바꾸는 가장
+  위험한 항목이라 사용자 확인 후 이번 라운드에도 보류했다.**
+
+  - **plan/02 §A.2(git 저장소 고속 변경 추적 경로) — 조사 후 범위 밖으로 남김**: 설계대로
+    "git status 전/후가 같으면 0 I/O"로 빠른 확인만 하는 안전한 버전을 먼저 검토했으나, 그
+    버전은 실질 이득이 작았다(이미 A.1이 읽기 전용 명령을 걸러내고, 이번 라운드의 A.3이
+    "메타데이터 불변 파일 재읽기 생략"까지 처리해 둔 뒤라 남는 비용은 주로 전체 트리 walk
+    자체이지 git status로 줄일 수 있는 content-read 비용이 아니었다). 설계가 원래 의도한
+    "pre-snapshot 캡처 자체를 git 상태 파일만으로 줄이는" 버전은, `record_bash_diff`의
+    created/modified/deleted 판정이 `pre.files`에 **전체** 파일의 메타데이터가 있다고 가정하는
+    구조라(캡처를 dirty 파일만으로 줄이면 "이전에 깨끗했다가 바뀐 추적된 파일"이 "새로 생긴
+    파일"로 오판돼 Undo가 삭제 대신 덮어써야 할 때 삭제를 시도하는 위험이 있다) `record_bash_diff`
+    자체를 git-status 기반 분기로 다시 짜야 했다 — 짧은 시간에 Undo 정확성(사용자 데이터 보존)
+    회귀 위험을 충분히 검증할 수 없어 보류했다.
+  - **plan/02 §A.3(비-Git/폴백 경로 수정) — 구현**: `undo.rs::walk_workspace_for_bash()`를
+    수동 재귀 `std::fs::read_dir`에서 `ignore::WalkBuilder`(`.gitignore`/`.git/info/exclude`
+    인지, `require_git(false)`로 `.git` 없어도 `.gitignore`만으로 적용)로 교체 — 하드코딩 8개
+    스킵 디렉터리는 `filter_entry`로 그대로 유지하면서, 사용자의 실제 `.gitignore`가 가리키는
+    디렉터리(커스텀 빌드/캐시 폴더 등)까지 함께 걸러낸다. `record_bash_diff()`의 "메타데이터
+    (길이·mtime) 불변 파일도 내용 비교를 위해 다시 읽는" 부분을 — mtime이 명령 시작보다 2초
+    넘게 과거면 재읽기 없이 "불변"으로 신뢰하고, 명령 시작과 2초 이내로 가까운(mtime 해상도
+    경계) 극소수 파일만 실제로 다시 읽어 비교하도록 수정. **블롭 분리 저장**(`encode_side_bytes_in`/
+    `write_blob_side`, `.connect-code/undo-blobs/<sha256>`)은 조사 결과 **이미 구현돼 있었다**
+    (plan 문서의 "미구현" 표기는 오류) — 변경 없음, 코드맵만 정정. 단위시험 2건 추가
+    (gitignore 디렉터리 제외, 같은 초 안의 메타데이터 동일·내용 변경 레이스 포착).
+  - **plan/02 §B.3(`FileReadCache`/`ToolOutputGate` 개선)**: 신규 `engine/src/file_read_cache.rs`에
+    `FileReadCache`(LRU 4,096건, `(len, mtime_nanos, offset, limit, resident_in_history)` 키)
+    구조체·API·단위시험 5건 완성 — **단, `ToolExecutor::execute`의 `read_file` 경로에는 걸지
+    않았다(미배선)**: 안전하게 걸려면 `agent.rs`의 읽기 직후 `mark_read` 호출과 `compact.rs`
+    압축의 `mark_evicted` 호출이 **같은 라운드에 함께** 맞아야 한다(한쪽만 걸면 압축으로 비워진
+    내용을 모델에게 거짓으로 "안 바뀜"이라 답할 위험). `gate.rs::MemoryArtifactSink`에 상한
+    (32건/8MiB, 가장 오래된 것부터 퇴거, 가장 최근 1건은 바이트 상한을 넘어도 보존)을 추가—
+    2026-12-05 조사 결과 이 sink는 `context_restore`의 실제 복원 경로(`ContextStore::retrieve` →
+    `ArtifactRepository`)에서 전혀 조회되지 않는 것으로 확인됐다(현재 production 경로에서
+    실질적으로 쓰이지 않는 구조체) — 그래도 공개 API를 더 크게 정리하는 건 범위 밖으로 남기고
+    우선 상한만 뒀다. `ToolOutputGate::process()`의 head/tail 비율을 고정 1000/500자에서
+    `threshold_chars`의 1/5 + 4/5로 바꾸고, envelope에 `fullSha256`을 추가(`note`에도 포함) —
+    루프 감지가 파일 경로 같은 간접 식별자 대신 실제 출력 동일성을 직접 판별할 수 있게.
+    단위시험 4건 추가.
+
+  - **plan/03 §3.1(불변 시스템 프리픽스 분리) — 조사 후 범위 밖으로 남김**: `build_system_prompt`를
+    실제로 읽어 보니, `history[0]`을 턴마다 바꾸는 유일한 입력은 `prompt_for_brain`(SecondBrain
+    질의)이고, 이건 `secondBrain.enabled && secondBrain.contextInjectEnabled`(**둘 다 기본
+    꺼짐**)일 때만 실행된다 — 즉 기본 설정 사용자에게는 이미 `history[0]`이 턴 간 안정적이다.
+    또한 plan 문서가 지목한 두 "후행 변이" 지점을 직접 확인한 결과: `:1134-1140`(멀티에이전트
+    오케스트레이터 부록 추가)은 `marker` 존재 여부로 가드돼 첫 턴 뒤로는 이미 멱등이고,
+    `:1481-1489`(35% 초과 시 절단)은 토큰 임계치로만 재진입하므로 흔히 발생하지 않는다 —
+    plan이 진단한 만큼 심각하지 않았다. 남은 진짜 개선(SecondBrain 결과를 `history[0]` 대신
+    해당 턴의 `user` 메시지 앞쪽에 와이어상에서만 붙이기)은 `run_command`의 턴 루프 전체에서
+    "지금 보내는 요청이 어느 사용자 프롬프트에 대응하는가"를 정확히 추적해야 안전하게 구현할
+    수 있는데, 이 함수는 8,000줄에 가깝고 `stream_turn` 호출부가 여러 군데라 짧은 시간에
+    책임지고 검증하기엔 범위가 너무 넓다고 판단해 보류했다.
+  - **plan/03 §3.2(도구 스키마 안정 정렬·캐싱 및 `tool_search` 브리지) — 2번 중 부분 구현**:
+    `am_cfg`는 턴 루프 진입 전 1회만 만들어지고 끝까지 안 바뀌는 것을 확인했으므로,
+    `build_auto_routing_tool_def(cfg, &cwd)`(스킬 디스크 재스캔 포함)를 루프 밖에서
+    `auto_routing_tool_def`로 1회만 계산해 두고, 매 반복의 스키마 조립과 `tool_search` 핸들러
+    둘 다 그 값을 재사용하도록 수정(이전엔 두 곳 모두 매번 다시 디스크를 읽었다). 일반적인
+    `ToolExecutor` 레벨 스키마 캐시(`cached_schemas`)와 `tool_search`의 `call_deferred_tool`
+    고정 스키마 브리지는 미구현(값어치 대비 범위가 더 큼, 다음 라운드 후보).
+  - **plan/03 §3.3(Provider Prompt Caching) — OpenAI/llama.cpp 쪽 + 누적 통계 구현**:
+    `provider.rs::apply_generation_params()`에 비-Anthropic 분기를 추가해 세션 안정 식별자
+    (`echo_scope()`, API 키를 그대로 노출하지 않는 해시)를 `prompt_cache_key`로, 로컬 서버용
+    `cache_prompt: true`(`runtime.promptCache` 기본 `true`)를 함께 보낸다. `agent.rs`에
+    데몬 세션 전체(턴 경계에 리셋 안 됨) 누적용 `session_cache_stats: PromptCacheStats`를
+    추가해 매 턴 `.record()`하고, "usage" 이벤트에 `sessionCacheHitRatio`/`sessionCacheRequests`
+    로 노출(이전 라운드의 턴별 `cachedInputTokens`/`cacheHitRatio`는 그대로 유지). 단위시험 3건.
+  - **plan/03 §3.5(히스테리시스 마이크로 압축) — Stage1 부분 구현**: `compact.rs`에
+    `ContextCompactor::shrink_oldest_tool_results_to_watermark()`를 신설 — 기존
+    `ContextCompactor::compact()`는 "깎을지 말지"만 `budget_tokens`로 판정하고 **얼마나 깎을지는
+    항상 고정 1000+500자**였다(이 사실은 처음에 `budget_tokens`만 트리거 임계치→목표치로 바꾸는
+    "수정"을 시도했다가 단위시험이 전혀 달라지지 않는 것을 보고 발견했다 — 되돌려서 확인:
+    `budget_tokens` 값은 "과대 도구 결과가 있을 때 전부 고정 크기로 깎는다"는 동작 자체에
+    영향을 주지 않았다). 새 함수는 오래된 `tool` 결과부터 순서대로 하나씩만 깎으면서 총
+    토큰이 `target_msg_tokens`(`target_ratio` 55%, 기존 `trigger_ratio` 78%보다 낮다) 아래로
+    떨어지는 즉시 멈춘다 — ① 다음 턴 작은 증가로 곧바로 재압축되지 않을 여유가 생기고(히스테리시스),
+    ② 목표치 도달에 필요한 것보다 더 많은(더 최근) 도구 결과까지 불필요하게 깎지 않는다(기존
+    `compact()`보다 덜 파괴적). `preflight_gate_with_options`의 Stage1 호출부를 이 함수로
+    교체. 단위시험 2건(히스테리시스 확인·불필요한 추가 절단 안 함 확인) — 두 번째 시험으로
+    실제 동작 차이를 직접 검증했다(첫 번째 시험은 시나리오상 과거 로직과 결과가 같아
+    구분력이 없었음을 발견하고 재작성). 서킷 브레이커·압축 후 파일 자동 복원은 미구현.
+
+  - **plan/04 §3.1(`ignore`+`globset` 기반 grep/glob) — 부분 구현(사용자 승인으로 신규 의존성
+    `ignore`/`globset`/`notify` 3종 추가)**: `tools.rs::walk_files_bounded()`를 `undo.rs`와
+    같은 방식으로 `ignore::WalkBuilder`로 교체(`grep`/`glob` 둘 다 수혜) + `grep_workspace_in()`에
+    UTF-8 빠른 경로(BOM 없는 순수 UTF-8 파일은 `decode_file_with_meta`의 인코딩 판별을
+    건너뛴다) 추가. **미구현**: 정규식 컴파일 캐시, 조기 종료용 `AtomicUsize`+`WalkState::Quit`,
+    `globset::GlobSet` 기반 glob 재작성(`wildcard_match`/`match_segs`의 `O(2^n)` 백트래킹은
+    아직 남아 있음), 최근 24시간 수정순 정렬 — `glob` 디스패처는 이미 결과를 `offset`/`limit`
+    페이징 전에 알파벳순 정렬해 walk 순서 자체에 의존하지 않으므로 위험은 낮지만, 남은 성능
+    항목은 다음 라운드 후보.
+  - **plan/04 §3.2(`edit_file` 다중 패스) — Pass 3·4 완성(전체 구현 완료)**: `locate_edit_range_by_trimmed_lines()`
+    (각 줄 앞쪽 들여쓰기는 그대로 두고 줄 끝 공백만 무시한 줄 단위 비교, `!replace_all`이고
+    후보가 정확히 1곳일 때만 적용 — 2곳 이상이면 모호해 포기) + `apply_fuzzy_edit()`에 Pass 4
+    (삭제 시 `search`가 개행으로 안 끝났는데 매치 직후가 개행이고 매치 시작이 줄 맨앞이면 그
+    개행까지 같이 제거, 빈 줄 잔존 방지). **사전 검증 단계(`edit N: search text not found`/
+    모호성 판정)도 Pass 3을 똑같이 보도록 함께 고쳤다** — 안 그러면 검증 단계가 Pass1/2만 보고
+    "못 찾음"으로 거절해 실제 적용 단계의 Pass 3이 죽은 코드가 됐을 것(실측으로 발견).
+    단위시험 3건.
+  - **plan/04 §3.3(`SkillIndexCache` 등) — `GstackLoader::get()`만 구현**: 이름으로 하나
+    조회할 때 `Skill/Gstack/<name>/SKILL.md`를 먼저 직접 읽어 보고(흔한 경우), 없을 때만
+    (대소문자/슬러그 표기 차이) 기존 `list()` 전체 스캔으로 폴백. `SkillIndexCache`(디렉터리
+    mtime/entry-count 기반 전체 인덱스 캐시)·YAML frontmatter 파스 캐시·`paths:` 조건부 스킬
+    지연 활성화는 `build_active_skill_index()`가 7개 서로 다른 동적 디렉터리 루트(워크스페이스·
+    `.connect-code/skills`·`skills.paths`·플러그인 경로·Claude 호환 경로)를 설정값에 따라
+    조합하는 큰 함수라, 올바른 캐시 무효화 키를 설계하는 데 더 긴 시간이 필요해 미구현으로
+    남겼다(다음 라운드 후보).
+
+  - **검증**: `cargo test -p connect-engine --lib` → 1097 passed / 1 failed(기존부터 있던
+    `mcp::tests::a_configured_per_server_timeout_is_honored_...`, 격리 재실행 시 통과 —
+    무관함 재확인). `cargo test -p connect-desktop --bin connect-desktop -- --test-threads=1`
+    → 140 passed(백그라운드 서브에이전트들의 plan/07 변경 포함). `build.ps1` 전체 재빌드 후
+    `dist/connect-harness.exe` 46/46 ALL PASS. 버전 1.1.7 → 1.1.8(Cargo.lock 동기화 포함).
+
+- **2026-12-05 (plan/07 데스크톱 호스트 UI 통신·IPC 성능 — 안전 구현분, 버전 갱신 없음)**:
+  `plan/07-데스크톱-호스트-UI-통신-및-하네스-최적화.md` §3.1·§3.2·§3.3 을 `desktop/` 안에서만
+  구현했다(§3.4 하네스는 이미 끝나 손대지 않음, 엔진 파일 변경 0). 문서의 줄 번호·이름 중 실제와
+  다른 것은 코드 기준으로 고쳐 적용했다 — 스트림 조각의 실제 이름은 `streamDelta`/`reasoningDelta` 가
+  아니라 `streamChunk`/`reasoningChunk`, 질문 응답은 `userQuestionAnswer` 가 아니라
+  `userQuestionDecision` 이다.
+  - **§3.2-3 입력 초안 디바운스(`main.rs`)**: `desktop:draft` 가 WebView2 UI 스레드의
+    `with_ipc_handler` 안에서 `create_dir_all` + `fs::write` 를 타이핑마다 했다. 이제 UI 스레드는
+    `queue_input_draft` 로 통로에 넣기만 하고, 기록 스레드(`run_draft_writer`, 처음 쓸 때 뜸)가
+    300ms 디바운스(쉬지 않고 쳐도 최대 2초)로 폴더별 마지막 글만 `save_input_draft` 한다.
+    `flush_input_drafts` 를 창 닫기(`CloseRequested`·`Cmd::Exit`) · `send_input_draft`(읽기 전) ·
+    `after_workspace_switch`(읽고 덧붙여 쓰기 전 — 늦게 도착한 옛 초안이 덮지 않게)에서 부른다.
+  - **§3.2-1 IPC 2통로 단일 패스(`main.rs`)**: `IpcQueue` 가 `Arc<Mutex<Vec<Value>>>` 에서 우선/일반
+    두 `mpsc` 통로의 보내는 쪽으로 바뀌었다(`push` 가 `type` 을 한 번 보고 나눔). 워커는
+    `IpcInbox` 를 쥐고 우선 통로(`stopGeneration`·`permissionDecision`·`userQuestionDecision`)를 먼저
+    비운 뒤 일반 메시지를 한 통씩 꺼내 `handle_normal_ipc` 의 `match` 하나로 나누고, 매 통 뒤 우선
+    통로를 다시 본다 — 한 바퀴마다 약 78번 큐 전체를 잠그고 훑던 `take_messages` 는 삭제. 기존 87개
+    처리 본문은 스크립트로 그대로 옮겼다(`for m in take_messages(..)` → 매치 팔, 팔 안의 `continue` →
+    `return`). 바꾼 의미 3가지: ① `desktop:cancelQueuedPrompt` 는 문서와 달리 **일반 통로** — 우선
+    통로면 자기가 가리키는 아직 처리 안 된 `prompt` 를 앞질러 취소가 사라진다. `desktop:unsaved` 는
+    원래 UI 스레드가 바로 처리해 통로에 오지 않는다. ② 같은 종류를 한 번에 묶어 처리하던 것이
+    메시지마다 한 번이 됐다(중지는 같은 묶음에서 한 번만 실행되게 유지). ③ `ready` 직후 `getModels` 를
+    건너뛰는 규칙은 `IpcBatch.ready` 로 유지. 대기열 자동 실행은 우선 통로 처리 직후, 일반 메시지
+    전에 한다(원래 자리와 같은 순서).
+  - **§3.2-2 스킬 스캔 오프로딩(`main.rs`)**: `skills_view`(전체 스킬 재귀 탐색)를 워커에서 직접 부르던
+    7곳 + 이미 스레드였던 `manageSkills` 를 `spawn_skills_view` 하나로 모았다 — 설정 변경은 워커에서 바로
+    하고 스캔만 별도 스레드, `SKILLS_VIEW_REQUEST: LatestRequest`(`TREE_REQUEST` 와 같은 세대 방식)로
+    가장 늦은 요청의 결과만 화면에 보낸다. 저장 실패·완료 안내는 결과를 버려도 보낸다. 문서가 말한
+    plan/04 `SkillIndexCache` 통합은 엔진 파일이라 범위 밖.
+  - **§3.1 스트림 16ms 묶음 + 기다리지 않는 eval(`main.rs`·`overlay.js`)**: 엔진 stdout 리더가 줄마다
+    `Cmd::Eval` 을 보내고 UI 스레드 실행 완료를 최대 5초 기다렸다. 이제 읽기 스레드 → 전달 스레드
+    구조로, `streamChunk`·`reasoningChunk`(`is_batchable_stream_line`)는 `StreamBatch` 에 16ms ·
+    64줄 · 16KB 까지 모아 `window.__onMessageBatch([...])` 한 번(`on_message_batch_js`, 도우미가 없는
+    화면용 대체 함수 포함)으로, 다른 줄은 모아 둔 묶음을 먼저 보낸 뒤 바로 보낸다. 둘 다 새
+    `Cmd::EvalFireAndForget` — 같은 이벤트 루프 큐라 뒤따르는 `Cmd::Eval`(`eval_call` 등 기존 대기형
+    호출은 그대로)보다 먼저 실행된다. `live_turn` 기록은 보내는 순간 같은 잠금 안에서(`QA14-04` 규칙
+    유지 — 새로 연 화면의 재생과 묶음이 겹치지 않게). 중지 세대가 바뀌면 묶음은 버린다(BUG-025).
+    이스케이프는 `js_string_literal`(`serde_json` 한 번)로 — `eval_call` 도 손으로 `\`·`'` 를 바꾸던
+    것을 `JSON.parse("…")` 한 번 감싸기(`eval_call_js`)로 바꿨다. 객체 리터럴로 바로 넣지 않은 것은
+    `"__proto__"` 키가 프로토타입을 바꾸기 때문. `overlay.js` 맨 앞에 `window.__onMessageBatch` 등록.
+  - **§3.3 OS 파일 감시(`workspace_ops.rs`·`main.rs`)**: 1.5초마다 영원히 스냅샷(깊이 4 재귀
+    `metadata()`)을 뜨던 스레드를 `run_workspace_watcher` 로 교체 — `notify::recommended_watcher`
+    (Windows `ReadDirectoryChangesW`) 이벤트 중 `is_watch_relevant`(작업 폴더 기준 상대 경로로
+    `is_ignored_dir` — `.git`·`.connect-code`·`node_modules`·`target` 등)를 통과한 것만 받아 300ms
+    디바운스(최대 2초) 뒤 스냅샷을 한 번 떠 비교한다. 유휴 중엔 1초마다 메모리의 작업 폴더 값만
+    본다(디스크·`git` 0회). 감시를 걸 수 없으면 예전 1.5초 비교로 후퇴. `notify` 의존성은 이미
+    `desktop/Cargo.toml` 에 있었다.
+  - **검증**: `cargo test -p connect-desktop --bin connect-desktop -- --test-threads=1` **140 passed /
+    0 failed**(시작 전 129 → 옛 `take_messages` 시험 1개 삭제, 신규 12개: IPC 통로 분류 · 받는 쪽 없는
+    push · 실제 `handle_normal_ipc`/`handle_priority_ipc` 경로로 대표 메시지 6종 디스패치(tao 이벤트
+    루프 `with_any_thread`) · 초안 디바운스/flush/종료 · 초안 최대 지연 · 묶음 대상 판정 · 묶음 64줄/16KB/16ms ·
+    JS 리터럴 왕복 · `LatestRequest` · 워커가 `skills_view` 를 직접 부르지 않음(소스 검사) · 감시 이벤트
+    필터 · 실제 OS 이벤트로 감시 동작). `build.ps1 -Target desktop`(VSIX 만들지 않음) 성공 →
+    `dist/connect-harness.exe` **46/46 ALL PASS**(하네스는 자체 호스트라 데스크톱 경로는 안 탄다).
+    그래서 `dist/connect-desktop.exe` 를 격리 환경(가짜 데이터 폴더 · 모의 모델 · CDP)으로 직접 띄워
+    **10/10**: 400조각 스트림 순서대로 렌더 · 승인 카드 Allow Once → 파일 생성 · 중지 · 스킬 창 표시 ·
+    스킬 요청 연타 중 중지 · 외부 새 파일이 탐색기에 약 2초 안에 나타남 · 초안 디바운스 기록 · 디바운스
+    전 창 닫기에도 마지막 초안 보존 · 재시작 후 입력칸 복원 · 화면 예외 0. 실제 `%USERPROFILE%\Connect
+    Code` 파일 수·최신 시각 변화 없음.
+  - **남은 것**: 문서 §4 의 성능 수치(150 tok/s 렌더 지연, 스킬 스캔 중 중지 20ms, 유휴 30초 I/O 0건)는
+    계측하지 않았다 — 구조상 근거만 있다. `eval_message`/`eval_call` 의 다른 호출(초기화·설정 창 등)은
+    여전히 결과를 기다리는 `Cmd::Eval` 이다(문서가 유지하라고 한 경로). `build.ps1` 의 기존 동작대로
+    `dist/` 의 1.1.6 설치 파일이 1.1.7 로 바뀌었다.
+
+- **2026-12-05 (plan/06 MCP·A2A·hooks 성능/취소 신뢰성 — 안전 구현분, 버전 갱신 없음)**:
+  `plan/06-MCP-호스트-서브에이전트-A2A-성능-및-취소-신뢰성.md` §3.1~§3.5 중 범위가 닫힌 것만
+  구현했다. 착수 전 문서의 진단을 현재 코드로 다시 확인했다 — 문서의 "검증 메모" 세 건은 모두
+  사실이었다: (1) §1.1-1 은 "취소가 느리다"가 아니라 호출부 `tokio::select!` 가 이미 <1ms 로
+  포기하고 **떼어낸 스레드가 최대 35초 남는 누수**였다, (2) 메인 턴 루프의 `skill_mcp_*` 는 이미
+  `start_cancellable`/`call_cancellable` 경로다, (3) A2A `get_task` 폴링의 틱 간 대기는 이미
+  `tokio::select!` 로 취소와 경합한다. 이미 있는 것은 다시 만들지 않았다.
+  - **§3.4 A2A 연결 제한(`a2a.rs`)**: `A2aClient` 의 4개 HTTP 호출(`discover_agent_card` ·
+    `send_message` · `get_task` · `cancel_task`)이 전부 `connect_timeout` 없이 클라이언트를
+    만들어, 블랙홀 호스트 대상 `agents test` 가 전체 제한(60초, 전송은 600초)까지 TCP 연결만
+    기다렸다. 공용 `a2a_http_client`(전체 제한 clamp + `connect_timeout = clamp(timeout_sec,1,5)`)
+    로 통일. 실측: TEST-NET-1(`192.0.2.1:9`)에 제한 60초로 조회 → 약 5초에 실패로 반환.
+  - **§3.4 폴링 클라이언트 재사용(`agent_manager.rs`)**: 원격 A2A `Submitted/Working` 폴링이
+    500ms 틱마다 `get_task` 안에서 `reqwest::Client` 를 새로 만들던 것을, 루프 밖에서 한 번 만든
+    클라이언트를 `get_task_with_client` 로 재사용하게 바꿨다. 확인 중 찾은 **좁은 빈틈 하나**도
+    메웠다 — 틱 사이 대기만 취소와 경합했고 `get_task` 요청 자체의 await 는 경합하지 않아, 그 한
+    요청이 걸리면 취소 · 폴링 마감 이후에도 최대 `timeout_sec` 을 더 기다렸다. 요청도 취소 ·
+    `poll_deadline` 과 `select!` 한다(기존 select 로직은 건드리지 않음).
+  - **§3.1 `McpHttpTransport::abort()`(`mcp.rs`)**: 기본 no-op 이라, 호출부가 포기한 뒤에도
+    블로킹 reqwest 를 돌리던 스레드가 제한 시간 끝까지 요청을 붙들었다. `send()` 는 이제 전용
+    스레드의 current-thread 런타임에서 비동기 왕복(`mcp_http_roundtrip` — 상태 코드 우선 판정 ·
+    SSE 해석 · 시간 초과 문구는 기존 그대로 옮김)을 호출별 `oneshot` 중단 신호(`HttpInflight`)와
+    `select!` 로 경합 — `abort()`/`shutdown()` 시 진행 중 요청/SSE 본문 읽기 future 를 드롭해
+    연결이 끊기고 스레드가 바로 끝난다. 미리 눌린 `abort()` 는 다음 호출에 영향 없음.
+  - **§3.1 `HostTransport::abort()`(`mcp_host.rs`)**: 엔진 쪽 폴링(20ms)을 `mpsc` 중단 신호의
+    `recv_timeout(20ms)` 로 바꿔 `abort()` 즉시 `Aborted` 반환. 호스트가 아직 요청을 안 가져갔으면
+    요청 파일을 회수하고, 가져갔으면 `requests/<id>.cancel` 표시를 남긴다. 호스트(`McpHost`)는
+    `HostCalls{in_flight, cancelled}`(한 잠금 — "시작 직전 취소 도착" 경합에서 둘 중 하나가 반드시
+    상대를 본다)로 표시를 처리: 시작 전이면 건너뛰고, 처리 중이면 **그 서버의 유일한 처리 중
+    호출일 때만** `client.abort()` — stdio `abort()` 는 그 프로세스의 대기 호출 전부를 깨우므로
+    다른 세션의 호출까지 끊지 않기 위해서다(공유 중이면 끝까지 돌고 결과만 버림). 취소된 호출은
+    아무도 읽지 않을 응답 파일을 쓰지 않는다. 문서 §3.1 의 "`in_flight` 감지 시 무조건
+    `client.abort()`" 설계는 이 공유 문제 때문에 위처럼 좁혔다.
+  - **§3.2-1 잠금 밖 I/O(`mcp_host.rs`)**: `publish()` 는 목록만 `state` 잠금 안에서 복제하고
+    `write_atomic`(Windows 20ms 재시도 sleep 포함)은 잠금 밖에서 — 원래 주석이 지키던 "늦은 쓰기가
+    새 목록을 덮지 않는다"는 별도 `written` 번호(쓰기끼리만 줄 세움)로 유지했다. `check_alive()` 는
+    (이름, 매니저) 목록만 복제해 잠금 밖에서 `try_lock`+생존 검사, 상태 변경은 다시 잠근 뒤 같은
+    매니저(`Arc::ptr_eq`)일 때만. `revision()`/`link_in()` 파싱 캐시는 이번에 하지 않았다.
+  - **§3.3 `McpTransportPool`(신규 `mcp_pool.rs` + `agent_manager.rs` 배선)**: 키 = 서버 이름 +
+    (전송·명령·인자·작업 폴더·정렬 env·주소·정렬 헤더·제한 시간·`extra`) SHA-256(길이 접두로 경계
+    혼동 방지), `PoolEntry{client, tools_snapshot, refs, last_used}`, `spawn_in_flight` 로 동시 첫
+    획득을 1회 스폰으로 합침(블로킹 문맥이라 `Notify` 대신 `Condvar`), 참조 0 후 30초 드레인(재획득
+    시 취소) · 빌린 채 5분 미사용이면 풀에서 빼내 마지막 반납 때 종료(사용 중 연결은 강제로 끊지
+    않는다), 죽은 연결은 교체, 풀마다 정리 스레드 1개(풀이 사라지면 종료). 배선:
+    `invoke_sub_agent_with_mcp_tools` 가 `acquire_pooled_mcp`(설정 확인 — 꺼진/승인 안 된 서버는
+    빌리지 않음 → 기존 `mgr.connect` 경로(preflight · 앱 호스트 연결 그대로) → `detach_client` 로
+    종료 없이 풀에 이관)로 빌리고, 도구 루프는 **매니저 잠금 없이** `Arc<McpClient>` 로 호출하며
+    취소와 경합(취소 시 `abort_if_exclusive` — 풀 잠금 아래에서 유일 사용자일 때만). 반납은
+    `McpLease` drop 이라 `?` 오류 경로에서도 반납된다 — 전엔 `?` 로 빠지는 경로가
+    `cleanup_mcp_manager` 를 건너뛰어 띄운 프로세스를 남길 수 있었다. 앱 호스트 실행이면 호스트
+    목록 번호를 키에 넣어 호스트 쪽 서버가 바뀌면 옛 연결/도구 목록을 쓰지 않는다. 도구 호출은 여전히
+    순차(문서의 `JoinSet` 병렬 도구 호출은 메시지 순서 · 공유 연결 중단 규칙과 얽혀 이번엔 안 함).
+  - **§3.5 훅(`hooks.rs`, `exec_gate.rs`)**: ① `"async": true`(`HookDef.run_async`) — 결과를 기다리지
+    않고 떼어 냄(실패는 로그로만). ② 직접 실행 — `HookDef.args` 가 있으면 늘 셸 없이, 없으면
+    `direct_invocation` 이 "메타문자 · 자리 표시자 없음 + 실제 실행 파일(Windows `.exe`/`.com`)로
+    해석 + PowerShell 별칭/sh 내장 이름 아님"을 모두 만족할 때만 `run_direct`(결과 모양 · 제한 시간 ·
+    중지 · 트리 종료 동일, `direct:true` 표시)로 PowerShell/sh 기동을 생략 — 셸이 다르게 해석할
+    여지가 하나라도 있으면 예전처럼 셸로 돌린다(`curl`·`sc`·`echo` 같은 PowerShell 별칭 충돌 포함).
+    `args` 는 승인 지문에 들어가고, `args` 없는 훅의 지문은 예전과 같아 기존 승인이 유지된다.
+    ③ `run_hooks` — 승인은 예전처럼 하나씩, 실행은 `JoinSet` 으로 함께. 순서 의존성을 확인했다:
+    이 함수는 `(ran, aborted)` 만 돌려주며 훅 출력은 다음 훅의 입력도, 도구 입력 변경/차단도 아니다
+    — 데이터 흐름상 순서가 없다. **주의**: 같은 파일을 차례로 고치는 훅 둘(예: 포매터 → 린터)처럼
+    부수효과 순서에 기대던 설정은 이제 동시에 돈다. 경고 카드는 정의 순서로 낸다.
+  - **범위 밖(미착수)**: §3.2 Phase 2(Named Pipe/UDS IPC · 워커 풀) — 크기 · 위험상 제외.
+    §3.4-3 서브 에이전트 스트리밍 — 제외. `tools.rs:2191-2274` `skill_mcp_*` 동기 디스패처(`list`/
+    `stop`)와 `p15_mcp_skill.rs` 의 풀 통합 — 다른 작업이 `tools.rs` 를 동시에 고치는 중이라 건드리지
+    않았다(이번 라운드 `tools.rs` 변경 0줄). `build_active_skill_index` 매 호출 재실행도 그대로.
+  - **검증**: 신규 단위 시험 22건 — a2a 2(연결 제한 clamp · 블랙홀 조회 <9초) + 기존 HTTP+JSON 시험에
+    클라이언트 재사용 3회 단언 추가, mcp 2(HTTP 중단이 요청을 드롭하고 서버 쪽 연결이 끊김 · 미리
+    눌린 중단이 다음 호출을 오염시키지 않음), mcp_host 3(미수령 요청 즉시 중단·회수 · 실제 stdio
+    서버(20초 호출)에 취소 표시 → 호스트 호출이 풀리고 응답 파일 없음 · 동시 80회 `publish` 후 디스크
+    번호 = 최신), mcp_pool 8(키 규칙 · 5회 연속 획득 1회 스폰 · 동시 6명 1회 스폰 · 실패 후 재시도 ·
+    드레인/재획득 취소 · 죽은 연결 교체 · `max_idle` 은퇴 · 유일 사용자 중단), agent_manager 1(실제
+    PowerShell MCP 서버로 서브 에이전트 셋업 5회 → 스폰 1회, 같은 프로세스 응답, 꺼진 서버 거부),
+    hooks 5(직접 실행 판정 11종 · 결과 모양 · `args`+env+종료 코드 · 직접 실행 시간 초과 · `async`/
+    `args` 파싱과 지문), exec_gate 1(1.5초 훅 3개가 4초 안에 함께 끝남 + 4초 `async` 훅은 기다리지
+    않고 끝까지 실행). `cargo test -p connect-engine --lib`: **1082 passed / 2 failed**. 실패 2건은
+    이번 변경과 무관함을 확인 — `mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_
+    the_hardcoded_default`(알려진 PowerShell 기동 시간 의존 플레이크 — 500ms 제한으로 핸드셰이크하는
+    stdio 경로라 이번에 바꾼 HTTP/호스트 전송을 타지 않으며, 단독 재실행에서 통과),
+    `tools::tests::item8_apply_agent_merge_waits_for_a_still_running_background_delegate_to_land`
+    (`tools.rs` 의 백그라운드 위임/병합 대기 경로 — 이번 변경 파일을 쓰지 않으며 단독 재실행에서도
+    실패해, 동시에 진행 중인 다른 작업 영역의 문제로 보고만 한다). 통합 시험 · 하네스는 이번에 돌리지
+    않았다. **한계**: `async` 훅은 런타임 종료 시 tokio 가 블로킹 작업을 기다리므로 CLI 일회 실행이
+    끝날 때 그 훅의 제한 시간(기본 30초)만큼 종료가 늦어질 수 있다. 직접 실행 훅의 출력은
+    UTF-8 손실 허용 디코딩이라, OEM 코드페이지로 출력하는 콘솔 프로그램의 비 ASCII 출력은 셸 경로와
+    다르게 보일 수 있다.
+
+- **2026-12-05 (v1.1.6 → v1.1.7 · `QA-종합-2026-12-05-자율사용성-22차.md` P2/P3 4건)**:
+  바로 아래 v1.1.5→v1.1.6 항목(P1 2건)에 이어 사용자가 "22차 보고서 P2(BUG-003)·P3(BUG-004~006)
+  … 개선 진행"을 지시했다.
+  - **BUG-003(P2, `desktop/src/close_forward.rs`) — 바깥 `.NET` 도구가 `Process.MainWindowHandle
+    == 0`을 보고 `CloseMainWindow()`가 실패**: 이 코드베이스 안에서 본 창 자신이 소유자가
+    생기거나 숨겨지는 경로는 찾지 못했다(`GWLP_HWNDPARENT`를 본 창 자신에 지정하는 곳은 없고,
+    `ShowWindow(SW_HIDE)` 호출도 없다) — WebView2 내부 재부착 등 코드 밖 원인일 가능성을
+    배제할 수 없어 근본 원인은 미확정이다. 대신 `tick()`(50ms 폴링)이 매 틱마다 "본 창의
+    `GW_OWNER==0`"과 "본 창이 `IsWindowVisible`" 두 전제를 스스로 복구하도록 방어선을
+    넓혔다(이미 정상이면 거의 비용이 없는 멱등 호출) — `.NET`의 `MainWindowHandle` 판정이
+    바로 이 두 조건만 보기 때문이다. 단위 시험 1건(`tick_self_heals_the_main_window_losing_
+    owner_or_visibility`, 본 창에 가짜 소유자를 지정해 두고 `tick()`이 되돌리는지 확인) 추가.
+    **실측 한계**: `.NET Process` 클래스를 쓰는 재현·검증 도구가 이 저장소에 없어(Rust 전용
+    워크스페이스) 실제 `CloseMainWindow()` 왕복으로는 확인하지 못했다 — 코드 검토와 단위
+    시험으로만 검증했다는 점을 명시한다.
+  - **BUG-004(P3, `desktop/src/overlay_enhancements.js`) — 680px 폭에서 프롬프트 템플릿 바
+    `⚙ 템플릿` 버튼이 화면 밖으로 잘림**: 숨긴 스크롤바(`scrollbar-width:none`) 뒤로 칩이
+    넘치면 더 끌 수 있다는 표시가 전혀 없었는데, 줄바꿈 전환 문턱이 주석이 가리키던 680px가
+    아니라 실제로는 640px로 걸려 있어 680px에서는 줄바꿈이 적용되지 않았다(640<680). 데스크톱
+    창의 최소 너비가 720px(`main.rs::with_min_inner_size`)이므로 문턱을 680px로 올려, 이
+    앱이 허용하는 어떤 창 너비에서도(최소치 포함) 항상 줄바꿈이 걸리도록 했다.
+  - **BUG-005(P3) — "에이전트 · MCP · A2A 관리" 모달에 `role="dialog"` 누락 주장**: 코드
+    검토 결과 **이미 해소돼 있었다** — 이 모달(`overlay_agent_manager.js::ensureModalDom`,
+    `cc-am-backdrop`)과 공용 모달 셸(`overlay.js::createModalShell`, 트러스트 규칙·MCP
+    대시보드·프로필·Second Brain 등이 공유)이 전부 `role="dialog"`/`aria-modal="true"`를
+    이미 2026-11-25(`df1a1b3f`, 22차 QA 10일 전)부터 갖고 있었다. 테스트된 바이너리
+    (`2026-12-05 18:19` 빌드)도 그 이후라 포함됐을 것이다 — 보고서의 스캔 방식(모달을 열지
+    않은 채 조회했거나 백드롭이 아닌 다른 요소를 봤을 가능성)에서 온 오탐으로 보고, 코드
+    변경 없이 "이미 구현됨"으로 종결한다.
+  - **BUG-006(P3, 의심됨 — `overlay_enhancements.js` 내용 검색 탭) — Enter 키로 검색이
+    트리거되지 않을 수 있음**: 검색창은 이미 `<form>` + `<button type="submit">`로 Enter
+    제출이 되는 구조라 재현에 실패했을 수 있지만, 한글 IME로 마지막 음절을 확정하는 Enter가
+    조합 종료 처리에 먹혀 제출까지 안 이어지는 경우를 코드에서 명시적으로 막고 있지 않았다
+    — `main.js`의 입력창이 이미 쓰는 패턴(`main.js:2173/4315`, `event.isComposing` /
+    `keyCode===229` 제외)을 그대로 검색창에도 추가해, 조합 중이 아닐 때 Enter가 안 먹히면
+    직접 `requestSubmit()`으로 보조 제출한다.
+  - **검증**: `cargo test -p connect-desktop --bin connect-desktop -- --test-threads=1` 129
+    passed(기본 멀티스레드 실행에서는 `a_stray_window_with_an_unrelated_class_name_is_also_
+    disowned` 1건이 간헐적으로 실패 — 실제 OS 창을 동시에 여러 개 만드는 기존 시험들의
+    병렬 실행 경합으로, 단독/직렬 실행에서는 항상 통과해 이번 변경과 무관함을 확인). `build.ps1`
+    전체 재빌드 후 `dist/connect-desktop.exe`에 CSS/JS 변경이 실제로 반영됐는지 `grep -a`로
+    직접 확인(지난 라운드에서 겪은 `include_str!` 캐시 누락 재발 방지). 샌드박스 환경에서
+    CDP로 BUG-004(680px 뷰포트 → 템플릿 바 `flex-wrap:wrap` + 마지막 칩이 뷰포트 안)와
+    BUG-006(합성 `Enter` keydown → 검색창이 "검색 중…"으로 즉시 전환)을 실측 확인.
+    `connect-harness.exe` 46/46 ALL PASS. 버전 1.1.6 → 1.1.7.
+
 - **2026-12-05 (v1.1.5 → v1.1.6 · `QA-종합-2026-12-05-자율사용성-22차.md` P1 결함 2건 수정)**:
   사용자가 "QA-종합-2026-12-05-자율사용성-22차.md 내용과 안전 구현한 항목들에대해 미구현
   항목 및 부분 구현 항목은 계획을 충분하게 세워서 구현 진행"이라고 지시했다. 보고서는 바로

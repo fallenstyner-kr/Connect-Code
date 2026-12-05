@@ -404,6 +404,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut corrupt_session_notice = crate::session::take_corrupt_notice(&session_file);
     // AGG-001: 동시 실행 프로세스 간 덮어쓰기 방지를 위해 이번 런에서 새로 추가된 메시지 시작점 추적.
     let mut saved_cursor = history.len();
+    // qwen-code 비교조사(2026-12-05, plan/03 §3.3 2번) — 이 데몬 세션 전체의 프롬프트 캐시
+    // 적중 누적 통계(턴 경계마다 리셋되지 않는다, `--daemon` 재시작 루프 전체에 걸쳐 유지).
+    let mut session_cache_stats = crate::provider::PromptCacheStats::new();
 
     // 시스템 프롬프트 (L-12 · QA14-01) — 위에서 모델 프로브와 동시에 조립해 둔 결과를 쓴다.
     history.insert(0, json!({ "role": "system", "content": system_prompt }));
@@ -1168,6 +1171,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
         }
         let am_cfg = existing_am_cfg.filter(|c| c.has_active_sub_agents());
+        // plan/03 §3.2(2026-12-05): `am_cfg`는 이 턴 루프가 끝날 때까지 바뀌지 않으므로(위에서
+        // 1회만 만들어짐), `build_auto_routing_tool_def`(스킬 디스크 재스캔 포함)도 루프 밖에서
+        // 딱 1번만 계산해 둔다 — 전엔 매 반복(`:1480` 자리) + `tool_search` 호출마다(`:2916` 자리)
+        // 똑같은 디스크 I/O를 다시 했다.
+        let auto_routing_tool_def: Option<Value> =
+            am_cfg.as_ref().and_then(|cfg| crate::agent_manager::build_auto_routing_tool_def(cfg, &cwd));
         let am_scheduler = am_cfg
             .as_ref()
             .map(crate::agent_manager::HostExecutionScheduler::from_config);
@@ -1476,10 +1485,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             };
             let mut tools_schema = tools::visible_definitions_with_settings(visibility, &settings.raw);
             tools_schema.extend(mcp_defs.iter().cloned());
-            if let Some(ref cfg) = am_cfg {
-                if let Some(sub_tool) = crate::agent_manager::build_auto_routing_tool_def(cfg, &cwd) {
-                    tools_schema.push(sub_tool);
-                }
+            if let Some(ref sub_tool) = auto_routing_tool_def {
+                tools_schema.push(sub_tool.clone());
             }
             let mut tools_tokens = crate::compact::estimate_tools_tokens(&tools_schema);
             if effective_window <= 16_384 || tools_tokens > ((effective_window as u64) * 45) / 100 {
@@ -1877,6 +1884,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if turn.input_tokens > 0 {
                 usage_input = turn.input_tokens;
                 usage_cached_input_tokens = turn.cached_input_tokens;
+                session_cache_stats.record(turn.input_tokens, turn.cached_input_tokens);
                 token_calibration.observe(
                     raw_req_est,
                     turn.input_tokens,
@@ -2912,10 +2920,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     let query = input["query"].as_str().unwrap_or("").trim().to_lowercase();
                     let mut full_catalog = tools::visible_definitions_with_settings(visibility, &settings.raw);
                     full_catalog.extend(mcp_defs.iter().cloned());
-                    if let Some(ref cfg) = am_cfg {
-                        if let Some(sub_tool) = crate::agent_manager::build_auto_routing_tool_def(cfg, &cwd) {
-                            full_catalog.push(sub_tool);
-                        }
+                    if let Some(ref sub_tool) = auto_routing_tool_def {
+                        full_catalog.push(sub_tool.clone());
                     }
                     let already_visible: std::collections::HashSet<&str> = tools_schema
                         .iter()
@@ -3754,6 +3760,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             // 이번 패스에서는 "효과가 있을 때 수치로 보인다"만 보장한다).
             "cachedInputTokens": usage_cached_input_tokens,
             "cacheHitRatio": if input_tokens > 0 { (usage_cached_input_tokens as f64 / input_tokens as f64 * 1000.0).round() / 1000.0 } else { 0.0 },
+            // 이 턴 하나가 아니라, 이 데몬 세션 전체(재시작 루프 포함)에 걸친 누적 캐시 적중률.
+            "sessionCacheHitRatio": (session_cache_stats.cache_ratio() * 1000.0).round() / 1000.0,
+            "sessionCacheRequests": session_cache_stats.requests,
         },
     }));
     // G-24 (p11) — 원본 summary 경계 span + 실제 전송 (켄져 있을 때만, fire-and-forget:

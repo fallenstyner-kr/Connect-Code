@@ -25,6 +25,7 @@ base64 = { workspace = true }
 connect-engine = { path = "../engine" }
 wry = "0.57"
 tao = "0.35"
+notify = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 webview = { workspace = true }

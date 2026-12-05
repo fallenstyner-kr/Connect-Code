@@ -6,21 +6,51 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-/// 원본 보관 — 메모리 sink.
+/// plan/02 §B.3(2026-12-05): 항목 수·총 바이트 상한 — 데몬이 오래 떠 있어도 이 메모리
+/// sink 가 무한히 커지지 않는다. 밀려난 원본은 `agent.rs` 가 게이트 처리와 함께 항상
+/// `ArtifactRepository`(디스크)에도 적어 두므로 사라지지 않는다 — `context_restore` 는
+/// 애초에 이 sink 를 보지 않고 `ContextStore`/`ArtifactRepository` 만 조회한다(아래 참조).
+const MEMORY_SINK_MAX_ENTRIES: usize = 32;
+const MEMORY_SINK_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// 원본 보관 — 메모리 sink. 참고: 2026-12-05 조사 결과 `context_restore` 의 실제 복원 경로
+/// (`context_store.rs::dispatch`)는 `ContextStore::retrieve` → `ArtifactRepository` 순으로만
+/// 조회하고 이 sink 는 전혀 보지 않는다 — 현재 production 경로에서는 이 구조체가 실질적으로
+/// 쓰이지 않는다(자체 단위 시험에서만 조회됨). 그래도 공개 API 를 바꾸는 더 큰 정리는 이번
+/// 범위 밖으로 남기고, 우선 상한만 둔다.
 pub struct MemoryArtifactSink {
     artifacts: HashMap<String, String>,
+    /// 삽입 순서 — 상한을 넘으면 가장 오래된 것부터 퇴거.
+    order: std::collections::VecDeque<String>,
+    total_bytes: usize,
 }
 
 impl MemoryArtifactSink {
     pub fn new() -> Self {
         MemoryArtifactSink {
             artifacts: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            total_bytes: 0,
         }
     }
 
-    /// 원본을 `id` 로 보관.
+    /// 원본을 `id` 로 보관. 상한(개수/바이트)을 넘으면 가장 오래된 항목부터 퇴거한다.
     pub fn put(&mut self, id: &str, content: &str) {
-        self.artifacts.insert(id.to_string(), content.to_string());
+        if let Some(old) = self.artifacts.insert(id.to_string(), content.to_string()) {
+            // 같은 id 재사용(실제로는 거의 없음) — 이전 길이만큼 먼저 뺀다.
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+        } else {
+            self.order.push_back(id.to_string());
+        }
+        self.total_bytes += content.len();
+        while (self.order.len() > MEMORY_SINK_MAX_ENTRIES || self.total_bytes > MEMORY_SINK_MAX_BYTES)
+            && self.order.len() > 1
+        {
+            let Some(oldest) = self.order.pop_front() else { break };
+            if let Some(removed) = self.artifacts.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<&str> {
@@ -128,7 +158,7 @@ impl ToolOutputGate {
 
     /// 출력에 게이트를 적용한다.
     /// - 작으면 그대로(`gate_processed=false`).
-    /// - 크면 envelope(앞 1000자 + … + 뒤 500자 + 원본 id)로 줄이고 원본을 sink 에.
+    /// - 크면 envelope(앞/뒤 일부 + 원본 id + sha256)로 줄이고 원본을 sink 에.
     pub fn process(&mut self, tool_name: &str, output: &str) -> GatedOutput {
         if output.len() <= self.threshold_chars {
             return GatedOutput {
@@ -139,22 +169,29 @@ impl ToolOutputGate {
         }
         let id = format!("art-{}-{}", tool_name, uuid::Uuid::new_v4().simple());
         self.sink.put(&id, output);
-        let head: String = output.chars().take(1000).collect();
+        // plan/02 §B.3(2026-12-05): 1/5 head + 4/5 tail — 에러·요약이 끝에 많이 몰리므로
+        // (qwen-code truncation.ts 'both' 배분과 동일 비율) tail 쪽을 더 크게 준다.
+        let head_chars = (self.threshold_chars / 5).max(1);
+        let tail_chars = self.threshold_chars.saturating_sub(head_chars).max(1);
+        let head: String = output.chars().take(head_chars).collect();
         let tail: String = output
             .chars()
             .rev()
-            .take(500)
+            .take(tail_chars)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
             .collect();
+        // 루프 감지가 파일 경로 같은 간접 식별자 대신 실제 출력 동일성을 바로 판별할 수 있게.
+        let full_sha256 = crate::p8_context::sha256_hex(output);
         let envelope = json!({
             "truncated": true,
             "totalChars": output.len(),
             "head": head,
             "tail": tail,
             "artifactId": id,
-            "note": "전체 원본은 artifactId 로 복원 가능",
+            "fullSha256": full_sha256,
+            "note": format!("전체 원본은 artifactId 로 복원 가능. Full output sha256: {full_sha256}"),
         });
         GatedOutput {
             envelope,
@@ -195,6 +232,47 @@ mod tests {
         g.process("a", &"y".repeat(50));
         g.process("b", &"z".repeat(50));
         assert_eq!(g.sink.len(), 2);
+    }
+
+    /// plan/02 §B.3(2026-12-05): head 1/5 + tail 4/5 분배 및 sha256 포함 확인.
+    #[test]
+    fn large_output_envelope_uses_one_fifth_head_and_includes_sha256() {
+        let mut g = ToolOutputGate::new(100);
+        let big = "a".repeat(50) + &"b".repeat(950); // 1000자, threshold=100
+        let out = g.process("bash", &big);
+        let head = out.envelope["head"].as_str().unwrap();
+        let tail = out.envelope["tail"].as_str().unwrap();
+        assert_eq!(head.len(), 20, "head 는 threshold(100)/5 = 20자여야 한다");
+        assert_eq!(tail.len(), 80, "tail 은 나머지 80자여야 한다");
+        assert_eq!(head, "a".repeat(20));
+        assert_eq!(tail, "b".repeat(80));
+        let expected_sha = crate::p8_context::sha256_hex(&big);
+        assert_eq!(out.envelope["fullSha256"], expected_sha);
+        assert!(out.envelope["note"].as_str().unwrap().contains(&expected_sha));
+    }
+
+    /// plan/02 §B.3(2026-12-05): 메모리 sink 가 상한(개수)을 넘으면 가장 오래된 항목부터 퇴거한다
+    /// — 데몬 장기 실행 시 RAM 누수를 막는다.
+    #[test]
+    fn memory_sink_evicts_oldest_entries_past_the_count_cap() {
+        let mut sink = MemoryArtifactSink::new();
+        for i in 0..(MEMORY_SINK_MAX_ENTRIES + 10) {
+            sink.put(&format!("art-{i}"), "x");
+        }
+        assert!(sink.len() <= MEMORY_SINK_MAX_ENTRIES, "len={} 가 상한을 넘었다", sink.len());
+        assert!(sink.get("art-0").is_none(), "가장 오래된 항목은 퇴거됐어야 한다");
+        let last = MEMORY_SINK_MAX_ENTRIES + 9;
+        assert!(sink.get(&format!("art-{last}")).is_some(), "가장 최근 항목은 남아 있어야 한다");
+    }
+
+    /// plan/02 §B.3(2026-12-05): 단일 항목이라도 바이트 상한을 넘으면 그 항목 자체는 보존한다
+    /// (방금 넣은 것까지 지우면 `put` 호출이 데이터를 통째로 잃는다).
+    #[test]
+    fn memory_sink_byte_cap_never_evicts_the_only_entry() {
+        let mut sink = MemoryArtifactSink::new();
+        let huge = "z".repeat(MEMORY_SINK_MAX_BYTES + 1024);
+        sink.put("only", &huge);
+        assert_eq!(sink.get("only"), Some(huge.as_str()));
     }
 
     #[test]

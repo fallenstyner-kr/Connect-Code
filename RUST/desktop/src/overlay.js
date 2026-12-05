@@ -9,6 +9,13 @@
   "use strict";
   if (window.__connectDesktop) return;
 
+  // 호스트가 16ms 동안 모은 스트림 조각(streamChunk · reasoningChunk)을 한 번의 스크립트 실행으로
+  // 넘긴다 (plan/07 §3.1). 조각마다 지금의 `__onMessage`(오버레이가 감싼 것 포함)를 순서대로 부른다.
+  window.__onMessageBatch = function (items) {
+    if (!Array.isArray(items) || !window.__onMessage) return;
+    for (var i = 0; i < items.length; i++) window.__onMessage(items[i]);
+  };
+
   // 원본 문구 중 데스크톱에 맞지 않는 것만 바꾼다 (engine 의 심이 읽는다).
   window.__connectI18nOverride = {
     en: {

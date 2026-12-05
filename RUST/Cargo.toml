@@ -22,7 +22,7 @@ resolver = "2"
 members = ["engine", "harness", "desktop", "installer", "tools/difftool", "wrapper/vs2022", "tools/vsixpack"]
 
 [workspace.package]
-version = "1.1.6"
+version = "1.1.8"
 edition = "2021"
 license = "MIT"
 authors = ["fallenstyner-kr"]
@@ -45,6 +45,9 @@ zip = "0.6"
 flate2 = "1"
 rusqlite = { version = "0.34", features = ["bundled"] }
 base64 = "0.22"
+ignore = "0.4"
+globset = "0.4"
+notify = "6"
 
 [profile.release]
 opt-level = 2

@@ -540,6 +540,20 @@ impl Provider {
         if let Some(v) = &self.settings.reasoning_effort {
             body["reasoning_effort"] = json!(v);
         }
+        if !anthropic {
+            // qwen-code 비교조사(2026-12-05, plan/03 §3.3 2번) — 세션 전체에서 안정적인
+            // 식별자(API 키를 그대로 노출하지 않는 해시, `echo_scope`)를 OpenAI 호환
+            // `prompt_cache_key`로 보낸다(vLLM 등이 같은 키를 같은 워커로 라우팅해 KV-캐시
+            // 적중률을 높이는 데 쓴다). 로컬 서버(llama.cpp)용 `cache_prompt: true`도 함께
+            // 보낸다 — 둘 다 모르는 서버는 보통 무시한다.
+            let prompt_cache_key = self.echo_scope();
+            if !prompt_cache_key.is_empty() {
+                body["prompt_cache_key"] = json!(prompt_cache_key);
+            }
+            if self.settings.raw_bool("runtime.promptCache", true) {
+                body["cache_prompt"] = json!(true);
+            }
+        }
     }
 
     /// Think 설정 → reasoning 레벨. 빈 칸 · `off` = 꺼짐 (원본 `thinkingLevel`).
@@ -2225,6 +2239,44 @@ mod tests {
         p.apply_generation_params(&mut body, false);
         assert!(body.get("reasoning_effort").is_none());
         assert!(body.get("chat_template_kwargs").is_none());
+    }
+
+    /// qwen-code 비교조사(2026-12-05, plan/03 §3.3 2번) — OpenAI 호환(비-Anthropic) 요청에는
+    /// 세션 안정 식별자(`echo_scope`)를 `prompt_cache_key`로, 로컬 서버용 `cache_prompt: true`
+    /// 를 함께 보내야 vLLM/llama.cpp 류가 같은 요청을 같은 워커/캐시로 라우팅할 수 있다.
+    #[test]
+    fn apply_generation_params_sends_prompt_cache_key_and_cache_prompt_for_openai_compat() {
+        let s = stub_settings();
+        let p = Provider::connect(&s);
+        let mut body = json!({});
+        p.apply_generation_params(&mut body, false);
+        assert_eq!(body["prompt_cache_key"], json!(p.echo_scope()));
+        assert_eq!(body["cache_prompt"], json!(true));
+    }
+
+    /// `runtime.promptCache: false`로 끄면 `cache_prompt`를 보내지 않아야 한다(사용자가 명시적으로
+    /// 거부한 것 — `prompt_cache_key`는 라우팅용이라 별개로 계속 보낸다).
+    #[test]
+    fn apply_generation_params_omits_cache_prompt_when_disabled() {
+        let mut s = stub_settings();
+        s.raw["runtime"] = json!({ "promptCache": false });
+        let p = Provider::connect(&s);
+        let mut body = json!({});
+        p.apply_generation_params(&mut body, false);
+        assert!(body.get("cache_prompt").is_none());
+        assert_eq!(body["prompt_cache_key"], json!(p.echo_scope()));
+    }
+
+    /// Anthropic 쪽은 `cache_control` 앵커([`apply_prompt_cache_anchors`])를 따로 쓰므로
+    /// `prompt_cache_key`/`cache_prompt`를 섞어 보내면 안 된다(그 서버가 모를 필드).
+    #[test]
+    fn apply_generation_params_does_not_send_openai_cache_fields_for_anthropic() {
+        let s = stub_settings();
+        let p = Provider::connect(&s);
+        let mut body = json!({});
+        p.apply_generation_params(&mut body, true);
+        assert!(body.get("prompt_cache_key").is_none());
+        assert!(body.get("cache_prompt").is_none());
     }
 
     /// 8차 QA(M-RT-02, 2026-12-04): `normalize_turn`은 내장 도구 14종 별칭/snake_case 정규화를

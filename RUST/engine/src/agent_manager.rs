@@ -2484,22 +2484,31 @@ pub async fn invoke_sub_agent_with_cancel(
                     // 시간 안에서만 — 영원히 기다리지 않는다).
                     if matches!(remote_state, crate::a2a::TaskState::Submitted | crate::a2a::TaskState::Working) {
                         let poll_deadline = Instant::now() + Duration::from_secs(timeout_sec.clamp(5, 120));
+                        // plan/06 §3.4(2026-12-05): 폴링용 HTTP 클라이언트는 루프 밖에서 한 번만 만든다 —
+                        // 전엔 500ms 틱마다 `get_task` 안에서 `reqwest::Client` 를 새로 만들었다.
+                        let poll_client = crate::a2a::a2a_http_client(timeout_sec, 5, 120);
                         while matches!(remote_state, crate::a2a::TaskState::Submitted | crate::a2a::TaskState::Working)
                             && Instant::now() < poll_deadline
                             && !is_cancelled_opt(cancel)
                         {
+                            let Ok(poll_client) = poll_client.as_ref() else { break };
                             tokio::select! {
                                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                                 _ = wait_cancelled_opt(cancel) => break,
                             }
-                            match crate::a2a::A2aClient::get_task(
-                                endpoint,
-                                &sub.a2a.protocol_binding,
-                                bearer.as_deref(),
-                                &remote_tid,
-                                timeout_sec,
-                            )
-                            .await
+                            // 조회 요청 자체도 취소 · 폴링 마감과 경합시킨다(틱 사이 대기만 경합하던 것을 보강).
+                            let polled_res = tokio::select! {
+                                r = crate::a2a::A2aClient::get_task_with_client(
+                                    poll_client,
+                                    endpoint,
+                                    &sub.a2a.protocol_binding,
+                                    bearer.as_deref(),
+                                    &remote_tid,
+                                ) => r,
+                                _ = wait_cancelled_opt(cancel) => break,
+                                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(poll_deadline)) => break,
+                            };
+                            match polled_res
                             {
                                 Ok(task) => {
                                     let polled = crate::a2a::SendMessageResponse::from_task(task);
@@ -2821,6 +2830,9 @@ async fn invoke_sub_agent_with_mcp_tools(
         }
         let mut tool_defs: Vec<Value> = Vec::new();
         let mut tool_map: HashMap<String, (String, String)> = HashMap::new();
+        // plan/06 §3.3(2026-12-05): 서버별 연결은 공유 풀에서 빌린다 — 같은 정의면 이전 호출이 띄운
+        // 프로세스를 재사용하고, 대여(`McpLease`)가 이 함수를 벗어날 때 반납된다(유휴 30초 뒤 종료).
+        let mut leases: HashMap<String, crate::mcp_pool::McpLease> = HashMap::new();
 
         for mb in bindings.iter().filter(|b| b.enabled && !b.server_name.trim().is_empty()) {
             let matched_name = mgr
@@ -2831,8 +2843,13 @@ async fn invoke_sub_agent_with_mcp_tools(
             let Some(srv_name) = matched_name else {
                 continue;
             };
-            if mgr.connect(&srv_name, &cwd_buf).is_err() {
-                continue;
+            if !leases.contains_key(&srv_name) {
+                match acquire_pooled_mcp(crate::mcp_pool::shared_pool(), &mut mgr, &srv_name, &cwd_buf) {
+                    Ok(lease) => {
+                        leases.insert(srv_name.clone(), lease);
+                    }
+                    Err(_) => continue,
+                }
             }
             let allowed_set: HashSet<String> = mb
                 .allowed_tools
@@ -2840,8 +2857,8 @@ async fn invoke_sub_agent_with_mcp_tools(
                 .map(|t| t.trim().to_lowercase())
                 .filter(|t| !t.is_empty())
                 .collect();
-            if let Some(lc) = mgr.lifecycles.get(&srv_name) {
-                for t in &lc.tools {
+            if let Some(lease) = leases.get(&srv_name) {
+                for t in lease.tools().iter() {
                     let real_name = t["name"].as_str().unwrap_or("").trim().to_string();
                     if real_name.is_empty() {
                         continue;
@@ -2879,25 +2896,26 @@ async fn invoke_sub_agent_with_mcp_tools(
                 }
             }
         }
-        (mgr, tool_defs, tool_map)
+        // 연결은 전부 풀로 넘어갔다(떼어 냄) — 남은 생명주기에 혹시 붙은 것이 있으면 여기서 닫는다.
+        mgr.close_all();
+        (leases, tool_defs, tool_map)
     })
     .await
     .map_err(|e| format!("MCP setup task error: {e}"))?;
 
-    let (mgr, tool_defs, tool_map) = setup;
+    // `leases` 는 이 함수의 어느 반환 경로에서든(오류의 `?` 포함) drop 되며 풀에 반납된다 — 전엔
+    // `?` 로 빠지는 경로에서 `cleanup_mcp_manager` 를 건너뛰어 띄운 프로세스가 남을 수 있었다.
+    let (leases, tool_defs, tool_map) = setup;
     if is_cancelled_opt(cancel) {
-        let mgr_arc = Arc::new(std::sync::Mutex::new(mgr));
-        cleanup_mcp_manager(&mgr_arc).await;
         return Err("cancelled".to_string());
     }
     if tool_defs.is_empty() {
-        drop(mgr);
+        drop(leases);
         let text = call_agent_server_once(&sub.server, system_prompt, user_content, timeout_sec, cwd, cancel)
             .await?;
         return Ok((text, Vec::new()));
     }
 
-    let mgr_arc = Arc::new(std::sync::Mutex::new(mgr));
     let base = sub.server.base_url.trim().trim_end_matches('/');
     let url = format!("{base}/chat/completions");
     let client = reqwest::Client::builder()
@@ -2930,7 +2948,6 @@ async fn invoke_sub_agent_with_mcp_tools(
         let resp = tokio::select! {
             r = req.send() => r.map_err(|e| crate::i18n::tr(&format!("OpenAI-compatible 요청 실패: {e}"), &format!("OpenAI-compatible request failed: {e}")))?,
             _ = wait_cancelled_opt(cancel) => {
-                cleanup_mcp_manager(&mgr_arc).await;
                 return Err("cancelled".to_string());
             }
         };
@@ -2943,17 +2960,14 @@ async fn invoke_sub_agent_with_mcp_tools(
             let txt = tokio::select! {
                 r = resp.text() => r.unwrap_or_default(),
                 _ = wait_cancelled_opt(cancel) => {
-                    cleanup_mcp_manager(&mgr_arc).await;
                     return Err("cancelled".to_string());
                 }
             };
-            cleanup_mcp_manager(&mgr_arc).await;
             return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
         }
         let val: Value = tokio::select! {
             r = resp.json() => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
             _ = wait_cancelled_opt(cancel) => {
-                cleanup_mcp_manager(&mgr_arc).await;
                 return Err("cancelled".to_string());
             }
         };
@@ -2973,19 +2987,29 @@ async fn invoke_sub_agent_with_mcp_tools(
 
             let tool_out = if let Some((srv_name, real_name)) = tool_map.get(&fn_name).cloned() {
                 used_tools.push(format!("{srv_name}.{real_name}"));
-                let mgr_c = mgr_arc.clone();
-                let res_str = tokio::task::spawn_blocking(move || {
-                    let guard = mgr_c.lock().map_err(|_| "MCP mutex poisoned".to_string())?;
-                    let lc = guard
-                        .lifecycles
-                        .get(&srv_name)
-                        .ok_or_else(|| format!("MCP lifecycle missing for {srv_name}"))?;
-                    lc.call(&real_name, &args_val)
+                // plan/06 §3.3: 매니저 전역 잠금 없이 빌린 `Arc<McpClient>` 로 바로 부르고, 취소와
+                // 경합시킨다 — 전엔 `mgr_c.lock()` 을 쥔 채 블로킹 호출해 취소가 도구 호출 끝까지
+                // 전달되지 않았다. 취소 시 이 대여가 그 연결의 유일한 사용자일 때만 `abort()` 한다
+                // (공유 중인 다른 서브 에이전트의 호출까지 깨우지 않게).
+                let Some(lease) = leases.get(&srv_name) else {
+                    return Err(format!("MCP lease missing for {srv_name}"));
+                };
+                lease.touch();
+                let client = lease.client().clone();
+                let handle = tokio::task::spawn_blocking(move || {
+                    client
+                        .call_tool(&real_name, &args_val)
                         .map(|v| serde_json::to_string(&v).unwrap_or_default())
                         .map_err(|e| e.msg())
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("MCP task join error: {e}")));
+                });
+                let res_str = tokio::select! {
+                    joined = handle => joined.unwrap_or_else(|e| Err(format!("MCP task join error: {e}"))),
+                    _ = wait_cancelled_opt(cancel) => {
+                        lease.abort_if_exclusive();
+                        return Err("cancelled".to_string());
+                    }
+                };
+                lease.touch();
                 match res_str {
                     Ok(s) => s,
                     Err(err) => json!({ "error": err }).to_string(),
@@ -3002,20 +3026,39 @@ async fn invoke_sub_agent_with_mcp_tools(
         }
     }
 
-    cleanup_mcp_manager(&mgr_arc).await;
+    // 반납은 참조 수만 줄인다(프로세스 종료는 풀의 정리 스레드가 유휴 30초 뒤에). 드물게 풀에서
+    // 빠진(`max_idle`) 연결의 마지막 대여면 여기서 종료가 일어나므로 블로킹 스레드에서 반납한다.
+    let _ = tokio::task::spawn_blocking(move || drop(leases)).await;
     Ok((final_text, used_tools))
 }
 
-async fn cleanup_mcp_manager(mgr_arc: &Arc<std::sync::Mutex<crate::mcp::McpManager>>) {
-    let mgr_c = mgr_arc.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(mut guard) = mgr_c.lock() {
-            for lc in guard.lifecycles.values_mut() {
-                lc.close();
-            }
-        }
+/// plan/06 §3.3(2026-12-05): `srv_name` 서버의 연결을 공유 풀에서 빌린다. 풀에 없으면 `mgr.connect`
+/// (관리형 서버의 preflight · 앱 호스트 연결 포함 — 기존 경로 그대로)로 핸드셰이크까지 한 뒤
+/// 클라이언트를 생명주기에서 **종료 없이 떼어** 풀에 넘긴다. 꺼진(승인 안 된 작업 폴더 서버 포함 —
+/// `block_unapproved` 가 끈다) 서버는 빌리지 않는다. 앱이 서버를 맡는 실행에서는 호스트 목록 번호를
+/// 키에 넣어, 호스트 쪽 서버가 바뀌면 옛 연결/도구 목록을 쓰지 않게 한다.
+fn acquire_pooled_mcp(
+    pool: &crate::mcp_pool::McpTransportPool,
+    mgr: &mut crate::mcp::McpManager,
+    srv_name: &str,
+    cwd: &Path,
+) -> Result<crate::mcp_pool::McpLease, crate::mcp::McpError> {
+    let cfg = mgr
+        .config(srv_name)
+        .cloned()
+        .ok_or_else(|| crate::mcp::McpError::Protocol(format!("no mcp server: {srv_name}")))?;
+    if !cfg.enabled {
+        return Err(crate::mcp::McpError::Protocol(format!("mcp server disabled: {srv_name}")));
+    }
+    let extra = if crate::mcp_host::hosted() { format!("host:{}", crate::mcp_host::revision()) } else { String::new() };
+    let key = crate::mcp_pool::McpPoolKey::for_config(&cfg, cwd, &extra);
+    pool.acquire(&key, || {
+        mgr.connect(srv_name, cwd)?;
+        let lc = mgr.lifecycles.get_mut(srv_name).ok_or(crate::mcp::McpError::NotReady)?;
+        let tools = lc.tools.clone();
+        let client = lc.detach_client().ok_or(crate::mcp::McpError::NotReady)?;
+        Ok((client, tools))
     })
-    .await;
 }
 
 async fn call_agent_server_once(
@@ -4387,6 +4430,67 @@ required_tools:
         assert!(res.output.contains("REALLY_DONE_NOW"), "폴링 끝에 나온 진짜 결과여야 한다: {}", res.output);
 
         srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// plan/06 §3.3/§4-3: 서브 에이전트 호출마다 새 매니저를 만들어도(실제 호출 경로와 같다) 같은 MCP
+    /// 서버는 한 번만 띄우고 나머지 4회는 풀의 연결을 재사용한다 — 실제 stdio 프로세스로 확인한다.
+    #[test]
+    fn repeated_sub_agent_mcp_setups_spawn_the_server_once_and_reuse_it() {
+        let ws = temp_ws("mcp-pool");
+        let script = ws.join("echo.ps1");
+        std::fs::write(
+            &script,
+            r#"
+$stdin = [System.Console]::OpenStandardInput()
+$stdout = [System.Console]::OpenStandardOutput()
+$reader = New-Object System.IO.StreamReader($stdin, [System.Text.Encoding]::UTF8)
+while ($null -ne ($line = $reader.ReadLine())) {
+  if ([string]::IsNullOrEmpty($line)) { continue }
+  try { $req = $line | ConvertFrom-Json } catch { continue }
+  if ($null -eq $req.id) { continue }
+  $result = $null
+  switch ($req.method) {
+    'initialize' { $result = @{ protocolVersion = '2025-03-26'; capabilities = @{ tools = @{} }; serverInfo = @{ name = 'echo'; version = '1' } } }
+    'tools/list' { $result = @{ tools = @(@{ name = 'echo'; description = 'echoes'; inputSchema = @{ type = 'object' } }) } }
+    'tools/call' { $result = @{ content = @(@{ type = 'text'; text = "pid:$PID" }) } }
+    default { $result = @{} }
+  }
+  $out = @{ jsonrpc = '2.0'; id = $req.id; result = $result } | ConvertTo-Json -Compress -Depth 8
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($out + "`n")
+  $stdout.Write($bytes, 0, $bytes.Length)
+  $stdout.Flush()
+}
+"#,
+        )
+        .unwrap();
+        let settings = json!({ "integrations": { "mcp": { "enabled": true, "servers": [
+            { "name": "echo", "transport": "stdio", "command": "powershell",
+              "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.to_string_lossy()] },
+        ] } } });
+        let pool = crate::mcp_pool::McpTransportPool::new(Duration::from_secs(30), Duration::from_secs(300));
+        let mut answers = HashSet::new();
+        for _ in 0..5 {
+            let mut mgr = crate::mcp::McpManager::from_settings_and_workspace(&settings, &ws);
+            let lease = acquire_pooled_mcp(&pool, &mut mgr, "echo", &ws).unwrap();
+            assert_eq!(lease.tools().len(), 1);
+            let out = lease.client().call_tool("echo", &json!({})).unwrap();
+            answers.insert(out["content"][0]["text"].as_str().unwrap_or("").to_string());
+            // 매니저를 닫아도 풀로 넘어간 연결은 살아 있어야 한다.
+            mgr.close_all();
+            drop(mgr);
+            assert!(lease.client().alive());
+        }
+        assert_eq!(pool.spawned_count(), 1, "spawn once, reuse four times");
+        assert_eq!(answers.len(), 1, "every call must reach the same server process: {answers:?}");
+
+        // 꺼진 서버는 풀에서 빌리지 않는다(승인 안 된 작업 폴더 서버를 `block_unapproved` 가 끄는 경로).
+        let mut mgr = crate::mcp::McpManager::from_settings_and_workspace(&settings, &ws);
+        mgr.block("echo");
+        assert!(acquire_pooled_mcp(&pool, &mut mgr, "echo", &ws).is_err());
+
+        pool.shutdown_idle();
+        assert!(pool.is_empty());
         let _ = std::fs::remove_dir_all(&ws);
     }
 

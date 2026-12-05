@@ -1795,7 +1795,19 @@ pub fn execute(
                     let count = if is_mixed {
                         original.matches(search.as_str()).count()
                     } else {
-                        locate_edit_ranges(&original, search).len()
+                        let exact_count = locate_edit_ranges(&original, search).len();
+                        // Pass 3(plan/04 §3.2) — 정확/유니코드 정규화 일치가 0건이고
+                        // replaceAll이 아닐 때만, 줄 끝 공백 무시 매칭도 확인한다. 검증 단계가
+                        // `apply_fuzzy_edit`가 실제로 쓸 매칭 규칙과 똑같아야 "찾음/모호" 판정이
+                        // 어긋나지 않는다.
+                        if exact_count == 0
+                            && !replace_all
+                            && locate_edit_range_by_trimmed_lines(&original, search).is_some()
+                        {
+                            1
+                        } else {
+                            exact_count
+                        }
                     };
                     if count == 0 {
                         return ToolOutcome::err(
@@ -4332,35 +4344,47 @@ fn walk_files(root: &Path, out: &mut Vec<PathBuf>) {
     walk_files_bounded(root, out, 0);
 }
 
-fn walk_files_bounded(root: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    // SH-04: 디렉터리 심볼릭 링크·Windows Junction 을 따라가면 순환 구조(상위 폴더를
-    // 가리키는 링크 등)에서 무한 재귀/스택 오버플로에 빠진다 — `symlink_metadata` 로
-    // (링크를 따라가지 않고) 판정해 건너뛰고, 추가로 깊이·파일 수 상한을 둔다.
-    if depth > WALK_MAX_DEPTH || out.len() >= WALK_MAX_FILES {
-        return;
-    }
-    let rd = match std::fs::read_dir(root) {
-        Ok(rd) => rd,
-        Err(_) => return,
-    };
-    for e in rd.flatten() {
+/// plan/04 §3.1(2026-12-05): 수동 재귀 `std::fs::read_dir`를 `ignore::WalkBuilder`로 바꿔
+/// `.gitignore`/`.git/info/exclude`가 가리키는 디렉터리(사용자가 직접 추가한 `.venv`/
+/// `__pycache__`/커스텀 캐시 폴더 등)도 하드코딩 6개 이름처럼 걸러낸다 — `grep`/`glob`이
+/// `node_modules`/`.venv` 같은 대형 트리를 훑지 않는다(doc02 §A.3의 `undo.rs` 쪽과 같은 전환).
+/// `depth` 파라미터는 과거 재귀 구현의 흔적이라 더는 쓰지 않는다(시그니처만 유지해 호출부를
+/// 그대로 둔다).
+fn walk_files_bounded(root: &Path, out: &mut Vec<PathBuf>, _depth: usize) {
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .require_git(false)
+        .follow_links(false)
+        .max_depth(Some(WALK_MAX_DEPTH))
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !matches!(
+                    e.file_name().to_string_lossy().as_ref(),
+                    ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code"
+                )
+        })
+        .build();
+    for result in walker {
         if out.len() >= WALK_MAX_FILES {
             return;
         }
-        let p = e.path();
-        if is_symlink_or_junction(&p) {
+        let Ok(entry) = result else { continue };
+        if entry.depth() == 0 {
             continue;
         }
-        if p.is_dir() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if matches!(name.as_str(), ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code")
-            {
-                continue;
-            }
-            walk_files_bounded(&p, out, depth + 1);
-        } else {
-            out.push(p);
+        let path = entry.path();
+        // SH-04: Windows Junction 은 `path_is_symlink()`로 안 잡힌다 — 둘 다 걸러낸다.
+        if entry.path_is_symlink() || is_symlink_or_junction(path) {
+            continue;
         }
+        let Some(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        out.push(path.to_path_buf());
     }
 }
 
@@ -4471,9 +4495,19 @@ fn grep_workspace_in(
         if !is_u16 && data.iter().take(8192).any(|&b| b == 0) {
             continue;
         }
-        let text = match decode_file_with_meta(&data) {
-            Ok(d) => d.text,
-            Err(_) => String::from_utf8_lossy(&data).into_owned(),
+        // plan/04 §3.1(2026-12-05) UTF-8 빠른 경로 — BOM 없는 순수 UTF-8 파일(대다수)은
+        // `decode_file_with_meta`의 인코딩 판별·CRLF/LF 스캔을 건너뛰고 그대로 쓴다.
+        let is_plain_utf8 = !is_u16
+            && !data.starts_with(&[0xEF, 0xBB, 0xBF])
+            && std::str::from_utf8(&data).is_ok();
+        let text = if is_plain_utf8 {
+            // 바로 위에서 `from_utf8`로 유효성을 확인했으니 반드시 성공한다.
+            String::from_utf8(data).unwrap_or_default()
+        } else {
+            match decode_file_with_meta(&data) {
+                Ok(d) => d.text,
+                Err(_) => String::from_utf8_lossy(&data).into_owned(),
+            }
         };
         let rel = f
             .strip_prefix(cwd)
@@ -4567,10 +4601,54 @@ fn locate_edit_ranges(original: &str, search: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// Pass 3(plan/04 §3.2, 2026-12-05): 각 줄의 **앞쪽 들여쓰기는 절대 건드리지 않고** 줄 끝
+/// 공백만 제거한 라인 비교로 연속 블록 일치를 찾는다. `replace_all`이 아닐 때만, 그리고
+/// 후보가 정확히 1곳일 때만 적용한다(2곳 이상이면 모호해 포기 — 호출자는 Pass1/2처럼
+/// "못 찾음"으로 본다).
+fn locate_edit_range_by_trimmed_lines(original: &str, search: &str) -> Option<(usize, usize)> {
+    let search_trimmed: Vec<&str> = search.split('\n').map(str::trim_end).collect();
+    let m = search_trimmed.len();
+    if m == 0 {
+        return None;
+    }
+    let mut line_spans: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for (i, ch) in original.char_indices() {
+        if ch == '\n' {
+            line_spans.push((start, i));
+            start = i + 1;
+        }
+    }
+    line_spans.push((start, original.len()));
+    let n = line_spans.len();
+    if m > n {
+        return None;
+    }
+    let mut candidate: Option<(usize, usize)> = None;
+    for i in 0..=(n - m) {
+        let all_match = (0..m).all(|j| {
+            let (s, e) = line_spans[i + j];
+            original[s..e].trim_end() == search_trimmed[j]
+        });
+        if all_match {
+            if candidate.is_some() {
+                return None; // 두 번째 후보가 나온 즉시 모호 — 포기.
+            }
+            candidate = Some((line_spans[i].0, line_spans[i + m - 1].1));
+        }
+    }
+    candidate
+}
+
 /// `locate_edit_ranges`로 찾은 위치에 치환을 적용한다. `replace_all`이 아니면 첫 매치만
 /// (`.replacen(_, _, 1)`과 같은 "첫 occurrence" 규칙).
 fn apply_fuzzy_edit(content: &str, search: &str, replace: &str, replace_all: bool) -> String {
-    let ranges = locate_edit_ranges(content, search);
+    let mut ranges = locate_edit_ranges(content, search);
+    if ranges.is_empty() && !replace_all {
+        if let Some(r) = locate_edit_range_by_trimmed_lines(content, search) {
+            ranges = vec![r];
+        }
+    }
     if ranges.is_empty() {
         return content.to_string();
     }
@@ -4578,6 +4656,17 @@ fn apply_fuzzy_edit(content: &str, search: &str, replace: &str, replace_all: boo
     let mut out = String::with_capacity(content.len());
     let mut cursor = 0usize;
     for &(start, end) in targets {
+        // Pass 4(plan/04 §3.2): 삭제(`replace`가 빈 문자열)이고 `search`가 개행으로 안
+        // 끝났는데 매치 바로 뒤가 개행이고 매치 시작이 줄 맨앞이면, 그 개행 하나까지 같이
+        // 지워 빈 줄이 남지 않게 한다.
+        let mut end = end;
+        if replace.is_empty()
+            && !search.ends_with('\n')
+            && content.as_bytes().get(end) == Some(&b'\n')
+            && (start == 0 || content.as_bytes().get(start - 1) == Some(&b'\n'))
+        {
+            end += 1;
+        }
         out.push_str(&content[cursor..start]);
         out.push_str(replace);
         cursor = end;
@@ -5659,6 +5748,68 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Pass 3(plan/04 §3.2, 2026-12-05) — 줄 끝 공백만 다른 경우를 복구한다. 들여쓰기(앞쪽
+    /// 공백)는 그대로 보존돼야 한다.
+    #[test]
+    fn edit_file_recovers_from_trailing_whitespace_only_line_mismatch() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "fn main() {   \n    let x = 1;  \n}\n").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "search": "fn main() {\n    let x = 1;\n}", "replace": "fn main() {\n    let x = 2;\n}" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("e.txt")).unwrap(),
+            "fn main() {\n    let x = 2;\n}\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pass 3은 `replaceAll`에는 적용하지 않는다(모호성 위험이 더 크다고 보는 더 보수적인 모드).
+    #[test]
+    fn edit_file_trailing_whitespace_pass_does_not_apply_to_replace_all() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "line one   \nline two  \n").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({
+                "path": "e.txt",
+                "search": "line one\nline two",
+                "replace": "x",
+                "replace_all": true
+            }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        // 두 줄 모두 줄 끝 공백이 달라 Pass1(정확 일치)·Pass2(유니코드 정규화) 둘 다 못 찾고,
+        // Pass3(줄 끝 공백 무시)은 replaceAll이라 시도되지 않아 실패해야 한다.
+        assert!(!out.ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pass 4(plan/04 §3.2, 2026-12-05) — 줄 전체를 삭제(replace="")할 때 그 줄의 개행까지
+    /// 같이 지워 빈 줄이 남지 않게 한다.
+    #[test]
+    fn edit_file_deleting_a_whole_line_does_not_leave_a_blank_line_behind() {
+        let dir = ws();
+        std::fs::write(dir.join("e.txt"), "a\nb\nc\n").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({ "path": "e.txt", "search": "b", "replace": "" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "a\nc\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn edit_file_fuzzy_match_still_reports_ambiguity_for_2_plus_matches() {
         let dir = ws();
@@ -5919,6 +6070,29 @@ pub(crate) mod tests {
         );
         assert_eq!(out.result["truncated"], true);
         assert_eq!(out.result["nextOffset"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/04 §3.1(2026-12-05): `.gitignore`가 가리키는 디렉터리(하드코딩 6개 이름 밖)는
+    /// `glob`/`grep` 둘 다에서 제외돼야 한다 — `undo.rs`(plan/02 §A.3)와 같은 전제.
+    #[test]
+    fn glob_and_grep_skip_a_custom_gitignored_directory() {
+        let dir = ws();
+        std::fs::write(dir.join(".gitignore"), "my_cache/\n").unwrap();
+        std::fs::create_dir_all(dir.join("my_cache")).unwrap();
+        std::fs::write(dir.join("my_cache").join("ignored.txt"), "needle").unwrap();
+        std::fs::write(dir.join("tracked.txt"), "needle").unwrap();
+
+        let out = execute("glob", &json!({ "pattern": "*.txt" }), &dir, PermissionMode::ReadOnly, None);
+        let paths = out.result["paths"].as_array().unwrap();
+        assert!(paths.iter().any(|p| p == "tracked.txt"));
+        assert!(!paths.iter().any(|p| p.as_str().unwrap_or("").contains("my_cache")));
+
+        let out = execute("grep", &json!({ "pattern": "needle" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(out.ok, "{}", out.message);
+        let matches = out.result["matches"].as_array().unwrap();
+        assert!(matches.iter().any(|m| m["path"] == "tracked.txt"));
+        assert!(!matches.iter().any(|m| m["path"].as_str().unwrap_or("").contains("my_cache")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

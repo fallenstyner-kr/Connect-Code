@@ -414,6 +414,51 @@ impl ContextCompactor {
             .collect()
     }
 
+    /// plan/03 §3.5(2026-12-05) 히스테리시스: `compact()`는 과대 도구 결과를 **전부** 고정
+    /// head/tail(1000+500자)로 깎는다 — `budget_tokens`는 "깎을지 말지"만 정하고 깎는 양에는
+    /// 영향을 주지 않는다. 그래서 트리거 임계치(78%)만 넘겼다가 바로 그 임계치 아래로 떨어지면,
+    /// 다음 턴에 메시지가 조금만 늘어도 또 넘겨 다음 도구 결과를 깎는 식으로 매 턴
+    /// `history[..sys_count]` 뒤쪽이 계속 변이해 KV-캐시 프리픽스가 깨진다.
+    ///
+    /// 이 함수는 오래된 `tool` 결과부터 순서대로 하나씩 깎으면서 총 토큰이 `low_watermark_tokens`
+    /// (`target_ratio`, trigger_ratio 보다 낮다) 밑으로 떨어지는 즉시 멈춘다 — 그래야 압축 직후
+    /// 여러 턴 동안 다시 압축이 걸리지 않을 여유가 생긴다. 마지막 도구 결과는 `compact()`와
+    /// 동일하게 항상 보존한다.
+    fn shrink_oldest_tool_results_to_watermark(
+        &self,
+        messages: &[Value],
+        low_watermark_tokens: u64,
+    ) -> (Vec<Value>, bool) {
+        let last_tool_idx = messages.iter().rposition(|m| m["role"] == "tool").unwrap_or(usize::MAX);
+        let mut out = messages.to_vec();
+        let mut total: u64 = out.iter().map(|m| count_value_tokens(m) + 4).sum();
+        let mut changed = false;
+        for (i, m) in out.iter_mut().enumerate() {
+            if total <= low_watermark_tokens {
+                break;
+            }
+            if i == last_tool_idx || m["role"] != "tool" {
+                continue;
+            }
+            let content = m["content"].as_str().unwrap_or("").to_string();
+            if content.len() <= self.config.max_tool_result_chars {
+                continue;
+            }
+            let before_tok = count_value_tokens(m) + 4;
+            let head: String = content.chars().take(1000).collect();
+            let tail: String = content.chars().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect();
+            m["content"] = Value::String(format!(
+                "{head}…[압축: {}자→{}자]…{tail}",
+                content.len(),
+                head.len() + tail.len()
+            ));
+            let after_tok = count_value_tokens(m) + 4;
+            total = total.saturating_sub(before_tok).saturating_add(after_tok);
+            changed = true;
+        }
+        (out, changed)
+    }
+
     /// 전략에 따라 압축 — 원본 `ContextCompactor.compact`.
     /// - Semantic: 의미 기반 요약(summarize_fn 필요)
     /// - Extractive: 핵심 메시지 추출
@@ -812,18 +857,20 @@ pub fn preflight_gate_with_options(
         && (matches!(verdict, PreSendVerdict::Compact { .. }) || total >= trigger_tokens);
     let verdict = if should_compact && history.len() > sys_count {
         // 1단계: 최신 도구 결과를 제외한 오래된 과대 도구 결과 문자열을 먼저 절단한다(짝 유지).
+        // plan/03 §3.5(2026-12-05) 히스테리시스: 트리거 임계치(78%)가 아니라 더 낮은 목표치
+        // (`target_msg_tokens`, `target_ratio` 55%)까지 떨어질 때까지 오래된 것부터 순서대로만
+        // 깎는다(`shrink_oldest_tool_results_to_watermark`) — 그래야 압축 직후 여러 턴 동안
+        // 다시 압축이 걸리지 않을 여유가 생긴다.
         let stage1_compactor = ContextCompactor::new(CompactConfig {
-            budget_tokens: compactor
-                .total_tokens(history)
-                .saturating_sub(1)
-                .min(trigger_tokens.saturating_sub(opts.tools_tokens)),
+            budget_tokens: compactor.total_tokens(history).saturating_sub(1).min(target_msg_tokens),
             max_tool_result_chars: compactor.config.max_tool_result_chars,
         });
-        let truncated_body = stage1_compactor.compact(&history[sys_count..]);
+        let (truncated_body, stage1_changed) =
+            stage1_compactor.shrink_oldest_tool_results_to_watermark(&history[sys_count..], target_msg_tokens);
         let mut stage1_cand = history[..sys_count].to_vec();
         stage1_cand.extend(truncated_body);
         let after_stage1_tokens = calc_total(&stage1_cand);
-        if after_stage1_tokens < total {
+        if stage1_changed && after_stage1_tokens < total {
             *history = stage1_cand;
             compacted = true;
             notes.push(format!("도구 출력 절단 ({total}→{after_stage1_tokens} tok)"));
@@ -1728,6 +1775,88 @@ mod tests {
         assert!(g.compacted, "편중된 대형 도구 출력도 요약 품질 게이트 거부 없이 압축돼야 한다");
         assert!(g.total_tokens < before_tokens);
         assert_eq!(h[0]["role"], "system");
+    }
+
+    /// plan/03 §3.5(2026-12-05): 예전 `ContextCompactor::compact()`는 트리거를 넘기면 "마지막
+    /// 하나만 빼고 과대한 것은 전부" 고정 크기로 깎았다 — 가장 오래된 것 하나만 깎아도 목표치
+    /// 아래로 떨어지는 상황에서도 나머지까지 불필요하게 깎아, 다음 턴들이 다시 읽어야 할 내용을
+    /// 과도하게 지웠다. `shrink_oldest_tool_results_to_watermark`는 목표치 아래로 떨어지는
+    /// 즉시 멈춰 더 최근(아직 안 건드린) 도구 결과는 그대로 남긴다.
+    #[test]
+    fn stage1_stops_as_soon_as_the_watermark_is_reached_and_leaves_newer_tool_results_untouched() {
+        let c = ContextCompactor::new(CompactConfig { budget_tokens: 0, max_tool_result_chars: 1_500 });
+        // 혼자서도 목표치(55% of 20_000 = 11_000 tok)를 넘기는 대형 도구 결과 하나만 깎아도
+        // 충분한데, 그 뒤에 "아직 안 건드려도 되는" 과대 도구 결과를 하나 더 둔다.
+        let body = vec![
+            json!({ "role": "assistant", "content": "a", "tool_calls": [{ "id": "t0", "name": "x", "input": {} }] }),
+            json!({ "role": "tool", "tool_call_id": "t0", "content": "A".repeat(80_000) }),
+            json!({ "role": "assistant", "content": "b", "tool_calls": [{ "id": "t1", "name": "x", "input": {} }] }),
+            json!({ "role": "tool", "tool_call_id": "t1", "content": "B".repeat(20_000) }),
+        ];
+        let (out, changed) = c.shrink_oldest_tool_results_to_watermark(&body, 11_000);
+        assert!(changed);
+        assert!(
+            out[1]["content"].as_str().unwrap().len() < 2_000,
+            "가장 오래된 과대 도구 결과는 깎여야 한다"
+        );
+        assert_eq!(
+            out[3]["content"].as_str().unwrap().len(),
+            20_000,
+            "목표치에 이미 도달했다면 그 다음(더 최근) 도구 결과까지 불필요하게 깎으면 안 된다"
+        );
+    }
+
+    /// plan/03 §3.5(2026-12-05) 히스테리시스: Stage1이 트리거 임계치(78%)가 아니라 더 낮은
+    /// 목표치(`target_ratio`, 55%)까지 한 번에 깎아 두므로, 압축 직후 대화가 조금 더 자라나도
+    /// 곧바로 다시 압축이 걸리지 않아야 한다(=KV-캐시 프리픽스가 여러 턴 동안 안정적으로 유지됨).
+    ///
+    /// Stage2(요약 압축)는 `body.len() > 2`일 때만 시도하므로, 이 시험은 `body`(system 뒤)를
+    /// 딱 2개(`assistant` 툴콜 + `tool` 결과)로 둬서 Stage2가 끼어들지 않고 Stage1 만 작동하는
+    /// 상황을 만든다 — 그래야 이 변경이 실제로 어떤 값을 만드는지 섞이지 않고 확인된다.
+    #[test]
+    fn stage1_compaction_leaves_headroom_so_a_small_follow_up_turn_does_not_recompact() {
+        // 실제 운영 경로(agent.rs::make_compactor)처럼 `budget_tokens`를 명시 설정하지 않고
+        // 창 비율(`trigger_ratio`=78%)에서 유도되게 둔다 — 그래야 `target_ratio`(55%) 기반
+        // 목표치와 같은 창을 기준으로 비례해, 둘 사이에 실제 운영과 같은 비율의 여유가 생긴다.
+        let c = ContextCompactor::new(CompactConfig {
+            budget_tokens: 0,
+            max_tool_result_chars: 1_500,
+        });
+        let small_window = 20_000u32;
+        let mut reg = crate::p11_runtime::ContextWindowRegistry::new();
+        let mut h = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({
+                "role": "assistant", "content": "읽을게요",
+                "tool_calls": [{ "id": "t0", "name": "read_file", "input": {} }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "t0", "content": "Z".repeat(90_000) }),
+        ];
+
+        let g1 = preflight_gate(&c, &mut h, &mut reg, &key(), 1, small_window, 8192);
+        assert!(g1.compacted, "첫 호출은 압축이 걸려야 한다");
+        let after_stage1 = h.clone();
+        let after_stage1_tokens = c.total_tokens(&after_stage1);
+        // target_ratio(55%)*window(20_000) = 11_000 쪽으로 떨어져야 한다 — trigger_ratio(78%)
+        // 쪽인 ~15_600 에 바로 붙어 있으면 안 된다.
+        assert!(
+            after_stage1_tokens < 13_000,
+            "Stage1 이 trigger_ratio 가 아니라 더 낮은 target_ratio 까지 깎아야 한다 (실제: {after_stage1_tokens})"
+        );
+
+        // target_ratio(55%) 와 trigger_ratio(78%) 사이의 여유 안에 들어가는 만큼만 더 보낸다
+        // — 예전처럼 트리거 임계치에 바로 붙어 있었다면 이 정도 증가로도 다시 압축이 걸렸을
+        // 것이다(이 테스트를 고치기 전 로직으로 되돌려 보면 실제로 다시 압축된다).
+        for i in 0..4 {
+            h.push(json!({ "role": "user", "content": format!("후속 질문 {i}: {}", "x".repeat(400)) }));
+            h.push(json!({ "role": "assistant", "content": format!("후속 답변 {i}: {}", "y".repeat(400)) }));
+        }
+        let g2 = preflight_gate(&c, &mut h, &mut reg, &key(), 2, small_window, 8192);
+        assert!(!g2.compacted, "압축 직후 생긴 여유(target_ratio) 덕에 작은 증가로는 다시 압축되지 않아야 한다");
+        // Stage1 이 이미 깎아 둔 도구 결과 내용은 그대로여야 한다(KV-캐시 프리픽스 안정).
+        for (a, b) in after_stage1.iter().zip(h.iter()) {
+            assert_eq!(a, b, "이미 압축된 앞부분이 다시 변이되면 안 된다");
+        }
     }
 
     #[test]

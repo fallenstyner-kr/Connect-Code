@@ -48,6 +48,13 @@ pub struct HookDef {
     pub matcher: String,
     /// 제한 시간(초). 0 이면 기본값.
     pub timeout: u64,
+    /// plan/06 §3.5(2026-12-05): 인자 목록 — 있으면 `command` 를 프로그램으로 보고 셸 없이 바로
+    /// 실행한다(`Command::new(command).args(args)`). 승인 지문에 포함된다.
+    pub args: Vec<String>,
+    /// plan/06 §3.5: `"async": true` — 결과를 기다리지 않는 로깅/알림 훅. 도구 실행을 막지 않고
+    /// 백그라운드에서 돈다(실패해도 경고 카드 대신 로그에만 남는다).
+    #[serde(rename = "async")]
+    pub run_async: bool,
     #[serde(skip)]
     pub origin: HookOrigin,
     /// 정의한 파일 (승인 카드 표시용).
@@ -216,7 +223,7 @@ impl HookExecutor {
             hook.origin = origin;
             hook.source = path.to_string_lossy().replace('\\', "/");
             let known = self.hooks.iter().any(|h| {
-                h.event == hook.event && h.matcher == hook.matcher && h.command == hook.command
+                h.event == hook.event && h.matcher == hook.matcher && h.command == hook.command && h.args == hook.args
             });
             if !known {
                 self.hooks.push(hook);
@@ -243,6 +250,11 @@ impl HookExecutor {
                             command: command.to_string(),
                             matcher: matcher.clone(),
                             timeout: h["timeout"].as_u64().unwrap_or(0),
+                            args: h["args"]
+                                .as_array()
+                                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                                .unwrap_or_default(),
+                            run_async: h["async"].as_bool().unwrap_or(false),
                             ..Default::default()
                         });
                     }
@@ -275,13 +287,14 @@ impl HookExecutor {
         if hook.origin != HookOrigin::Workspace {
             return None;
         }
-        Some(ExecItem::new(
-            ExecKind::Hook,
-            &hook.event,
-            &hook.command,
-            &hook.source,
-            &[&hook.command],
-        ))
+        // 인자 목록이 없는 훅의 지문은 예전 그대로(기존 승인 유지). 있으면 인자까지 지문에 넣는다 —
+        // 저장소가 승인 뒤 인자만 바꿔 다른 것을 실행하지 못하게.
+        if hook.args.is_empty() {
+            return Some(ExecItem::new(ExecKind::Hook, &hook.event, &hook.command, &hook.source, &[&hook.command]));
+        }
+        let joined_args = hook.args.join("\u{1f}");
+        let detail = format!("{} {}", hook.command, hook.args.join(" "));
+        Some(ExecItem::new(ExecKind::Hook, &hook.event, &detail, &hook.source, &[&hook.command, &joined_args]))
     }
 
     /// 훅 하나를 실행한다 — 제한 시간·중지 요청을 지키고 자식 프로세스까지 끝낸다.
@@ -295,12 +308,18 @@ impl HookExecutor {
     ) -> (Value, bool) {
         // RC5-1: 컨텍스트 값(모델이 정한 도구 입력 · 사용자 프롬프트)은 명령 문자열에 넣지 않는다 —
         // 환경 변수로만 넘기고, 템플릿의 `{{key}}` 는 그 변수를 가리키는 셸 참조로 바뀐다.
-        let rendered = render_command(&hook.command, ctx);
         let env = hook_env(&hook.event, ctx);
         let secs = match hook.timeout {
             0 => DEFAULT_TIMEOUT_SECS,
             n => n.min(MAX_TIMEOUT_SECS),
         };
+        // plan/06 §3.5: 셸이 필요 없는 훅은 `powershell -NoProfile -Command`(Windows 콜드 스타트
+        // 150~400ms) / `sh -c` 를 거치지 않고 바로 실행한다.
+        if let Some((program, args)) = direct_invocation(hook, workspace) {
+            let display = std::iter::once(hook.command.clone()).chain(hook.args.iter().cloned()).collect::<Vec<_>>().join(" ");
+            return run_direct(&program, &args, &display, workspace, Duration::from_secs(secs), control_file, cancel, &env);
+        }
+        let rendered = render_command(&hook.command, ctx);
         let (outcome, aborted) = crate::tools::run_bash_with_cancel_env(
             &rendered,
             workspace,
@@ -323,6 +342,203 @@ impl HookExecutor {
             .map(|h| Self::run_one(h, ctx, workspace, None, None).0)
             .collect()
     }
+}
+
+// ------------------------------------------------------------ 직접 실행 (plan/06 §3.5)
+//
+// 셸이 할 일이 없는 훅(`prog arg1 arg2` — 따옴표 · 변수 · 파이프 · 리디렉션 · 글롭 · 자리 표시자 없음)은
+// 셸을 띄우지 않고 프로그램을 바로 실행한다. 셸이 다르게 해석할 여지가 있으면(아래 조건 중 하나라도)
+// 예전처럼 셸로 돌린다 — 결과가 셸 실행과 달라질 가능성이 있는 경우는 직접 실행하지 않는 것이 원칙이다.
+// - 명령에 허용 문자(영숫자 · 공백 · `-_./:=+`, Windows 만 `\`) 밖의 문자가 있다.
+// - 프로그램이 실제 실행 파일(Windows: `.exe`/`.com`)로 해석되지 않는다(셸 내장 · cmdlet · `.cmd`/`.ps1` 등).
+// - 프로그램 이름이 셸 별칭/내장 명령과 같다(예: PowerShell 의 `curl`·`sc`·`echo`, sh 의 `echo`·`cd`).
+// `args` 를 명시한 훅은 사용자가 셸 없이 실행하라고 정한 것이므로 늘 직접 실행한다.
+
+/// 셸 해석 없이 그대로 넘길 수 있는 문자.
+fn is_direct_safe_char(c: char) -> bool {
+    c.is_alphanumeric() || " \t-_./:=+".contains(c) || (cfg!(windows) && c == '\\')
+}
+
+/// 같은 이름의 실행 파일이 있어도 셸이 별칭/내장 명령으로 먼저 해석하는 이름 — 직접 실행하면 뜻이 달라진다.
+fn shell_claims_name(name: &str) -> bool {
+    const POWERSHELL: &[&str] = &[
+        "ac", "cat", "cd", "chdir", "clc", "clear", "clhy", "cli", "clp", "cls", "clv", "cnsn", "compare", "copy", "cp",
+        "cpi", "cpp", "curl", "cvpa", "dbp", "del", "diff", "dir", "dnsn", "ebp", "echo", "epal", "epcsv", "epsn",
+        "erase", "etsn", "exsn", "fc", "fhx", "fl", "foreach", "ft", "fw", "gal", "gbp", "gc", "gcb", "gci", "gcm",
+        "gcs", "gdr", "ghy", "gi", "gin", "gjb", "gl", "gm", "gmo", "gp", "gps", "gpv", "group", "gsn", "gsnp", "gsv",
+        "gtz", "gu", "gv", "gwmi", "h", "history", "icm", "iex", "ihy", "ii", "ipal", "ipcsv", "ipmo", "ipsn", "irm",
+        "ise", "iwmi", "iwr", "kill", "lp", "ls", "man", "md", "measure", "mi", "mkdir", "more", "mount", "move", "mp",
+        "mv", "nal", "ndr", "ni", "nmo", "npssc", "nsn", "nv", "ogv", "oh", "popd", "ps", "pushd", "pwd", "r", "rbp",
+        "rcjb", "rcsn", "rd", "rdr", "ren", "ri", "rjb", "rm", "rmdir", "rmo", "rni", "rnp", "rp", "rsn", "rsnp",
+        "rujb", "rv", "rvpa", "rwmi", "sajb", "sal", "saps", "sasv", "sbp", "sc", "scb", "select", "set", "shcm",
+        "si", "sl", "sleep", "sls", "sort", "sp", "spjb", "spps", "spsv", "start", "stz", "sujb", "sv", "swmi", "tee",
+        "trcm", "type", "wget", "where", "wjb", "write",
+    ];
+    const POSIX: &[&str] = &[
+        ".", ":", "[", "alias", "bg", "break", "cd", "command", "continue", "echo", "eval", "exec", "exit", "export",
+        "false", "fg", "getopts", "hash", "jobs", "kill", "printf", "pwd", "read", "readonly", "return", "set",
+        "shift", "source", "test", "times", "trap", "true", "type", "ulimit", "umask", "unalias", "unset", "wait",
+    ];
+    let lower = name.to_ascii_lowercase();
+    if cfg!(windows) {
+        POWERSHELL.contains(&lower.as_str())
+    } else {
+        POSIX.contains(&name)
+    }
+}
+
+/// `name` 을 실제 실행 파일 경로로. 경로 구분자가 있으면 작업 폴더 기준, 없으면 `PATH` 에서 찾는다.
+/// Windows 는 `.exe`/`.com` 만(확장자가 없으면 붙여 본다) — `.cmd`/`.bat`/`.ps1` 은 셸이 필요하다.
+fn resolve_program(name: &str, workspace: &Path) -> Option<PathBuf> {
+    let exe_ok = |p: &Path| -> bool {
+        if !p.is_file() {
+            return false;
+        }
+        if cfg!(windows) {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"))
+        } else {
+            true
+        }
+    };
+    let candidates = |base: PathBuf| -> Vec<PathBuf> {
+        if cfg!(windows) && base.extension().is_none() {
+            vec![base.with_extension("exe"), base.with_extension("com")]
+        } else {
+            vec![base]
+        }
+    };
+    if name.contains('/') || name.contains('\\') {
+        return candidates(crate::tools::resolve(workspace, name)).into_iter().find(|p| exe_ok(p));
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .flat_map(|dir| candidates(dir.join(name)))
+        .find(|p| exe_ok(p))
+}
+
+/// 이 훅을 셸 없이 실행할 수 있으면 `(프로그램, 인자)`.
+fn direct_invocation(hook: &HookDef, workspace: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let command = hook.command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    if !hook.args.is_empty() {
+        // 명시한 인자 목록 — 셸 없이 그대로. 실행 파일을 못 찾으면 OS 의 검색에 맡긴다(실패는 실행 실패로 보고).
+        let program = resolve_program(command, workspace).unwrap_or_else(|| PathBuf::from(command));
+        return Some((program, hook.args.clone()));
+    }
+    if !command.chars().all(is_direct_safe_char) {
+        return None;
+    }
+    let mut tokens = command.split_whitespace();
+    let program = tokens.next()?;
+    // sh 의 `NAME=value cmd` 는 환경 변수 지정이다 — 직접 실행하면 뜻이 달라진다.
+    // 셸 별칭/내장 이름은(확장자를 붙여 `curl.exe` 처럼 명시하지 않는 한) 셸에 맡긴다.
+    if program.contains('=') || shell_claims_name(program) {
+        return None;
+    }
+    let resolved = resolve_program(program, workspace)?;
+    Some((resolved, tokens.map(str::to_string).collect()))
+}
+
+/// 셸 없이 프로그램을 실행한다 — `tools::run_bash_with_cancel_env` 와 같은 결과 모양 · 같은 제한 시간 ·
+/// 중지(취소 신호 · 제어 파일) 규칙 · 자식 트리 종료.
+#[allow(clippy::too_many_arguments)]
+fn run_direct(
+    program: &Path,
+    args: &[String],
+    display: &str,
+    workspace: &Path,
+    timeout: Duration,
+    control_file: Option<&Path>,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    env: &[(String, String)],
+) -> (Value, bool) {
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).current_dir(workspace).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("launch failed: {e}");
+            return (
+                json!({ "command": display, "exitCode": -1, "stdout": "", "stderr": msg, "timedOut": false,
+                        "aborted": false, "ok": false, "message": "exit -1", "direct": true }),
+                false,
+            );
+        }
+    };
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        pipe.map(|mut p| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = p.read_to_end(&mut buf);
+                buf
+            })
+        })
+    };
+    let out_reader = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
+    let err_reader = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last_probe = std::time::Instant::now();
+    let (mut timed_out, mut aborted, mut status) = (false, false, None);
+    loop {
+        if let Ok(Some(s)) = child.try_wait() {
+            status = Some(s);
+            break;
+        }
+        let abort_now = cancel.map(|r| *r.borrow()).unwrap_or(false)
+            || (last_probe.elapsed() >= Duration::from_millis(40) && {
+                last_probe = std::time::Instant::now();
+                control_file.map(crate::control::has_pending_abort).unwrap_or(false)
+            });
+        if abort_now {
+            aborted = true;
+        } else if std::time::Instant::now() > deadline {
+            timed_out = true;
+        }
+        if aborted || timed_out {
+            crate::tools::kill_process_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let text = |reader: Option<std::thread::JoinHandle<Vec<u8>>>| {
+        reader
+            .and_then(|h| h.join().ok())
+            .map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n").trim_end_matches('\n').to_string())
+            .unwrap_or_default()
+    };
+    let (stdout, stderr) = (text(out_reader), text(err_reader));
+    let code = if timed_out || aborted { -1 } else { status.and_then(|s| s.code()).unwrap_or(-1) };
+    let ok = code == 0 && !timed_out && !aborted;
+    let message = if aborted {
+        "command aborted by user".to_string()
+    } else if timed_out {
+        format!("timeout after {}s", timeout.as_secs())
+    } else if code == 0 {
+        "command succeeded".to_string()
+    } else {
+        format!("exit {code}")
+    };
+    (
+        json!({ "command": display, "exitCode": code, "stdout": stdout, "stderr": stderr, "timedOut": timed_out,
+                "aborted": aborted, "ok": ok, "message": message, "direct": true }),
+        aborted,
+    )
 }
 
 // ------------------------------------------------------------ 훅 명령 렌더링 (RC5-1)
@@ -1326,5 +1542,119 @@ mod tests {
         assert_eq!(hooks[0].timeout, 5, "hooks.timeoutMs must populate timeout==0 hooks");
         assert_eq!(hooks[1].timeout, 9, "explicit per-hook timeout must stay intact");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn hook(command: &str) -> HookDef {
+        HookDef { event: USER_PROMPT_SUBMIT.into(), command: command.into(), ..Default::default() }
+    }
+
+    /// 어디에나 있는 실행 파일 — Windows `whoami.exe`, 그 밖 `uname`.
+    const PLAIN_EXE: &str = if cfg!(windows) { "whoami" } else { "uname" };
+
+    #[test]
+    fn only_commands_the_shell_would_not_reinterpret_are_run_directly() {
+        // plan/06 §3.5: 셸이 다르게 해석할 여지가 하나라도 있으면 예전처럼 셸로 돌린다.
+        let ws = std::env::temp_dir();
+        assert!(direct_invocation(&hook(PLAIN_EXE), &ws).is_some(), "a plain executable runs directly");
+        for shelly in [
+            "echo hi",                          // 셸 별칭/내장
+            "Write-Host hi",                    // cmdlet — 실행 파일 아님
+            "cd ..",                            // 내장
+            &format!("{PLAIN_EXE} | more"),     // 파이프
+            &format!("{PLAIN_EXE} > out.txt"),  // 리디렉션
+            &format!("{PLAIN_EXE} \"quoted\""), // 따옴표
+            &format!("{PLAIN_EXE} $HOME"),      // 변수
+            &format!("{PLAIN_EXE} {{{{prompt}}}}"), // 자리 표시자(환경 변수 참조로 바뀌어야 한다)
+            &format!("{PLAIN_EXE}; {PLAIN_EXE}"), // 명령 구분
+            "FOO=1 env",                        // sh 환경 변수 지정
+            "connect-code-no-such-program-xyz --flag", // 실행 파일을 못 찾음
+        ] {
+            assert!(direct_invocation(&hook(shelly), &ws).is_none(), "{shelly} must go through the shell");
+        }
+    }
+
+    #[test]
+    fn a_plain_executable_hook_runs_without_a_shell_and_keeps_the_result_shape() {
+        let dir = std::env::temp_dir().join(format!("connect-hook-direct-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (result, aborted) = HookExecutor::run_one(&hook(PLAIN_EXE), &json!({ "prompt": "p" }), &dir, None, None);
+        assert!(!aborted);
+        assert_eq!(result["direct"], true, "{result}");
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["exitCode"], 0);
+        assert!(!result["stdout"].as_str().unwrap_or("").trim().is_empty(), "{result}");
+        for key in ["command", "stderr", "timedOut", "aborted", "message"] {
+            assert!(result.get(key).is_some(), "missing {key}: {result}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_args_hook_runs_directly_reports_its_exit_code_and_sees_the_hook_env() {
+        let dir = std::env::temp_dir().join(format!("connect-hook-args-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 인자 안의 셸 메타문자는 셸이 없으니 그냥 문자다 — 그래도 프로그램(cmd/sh)이 스스로 해석하는 건 그쪽 몫.
+        let mut h = if cfg!(windows) {
+            HookDef { args: vec!["/c".into(), "echo %CONNECT_HOOK_PROMPT%& exit 3".into()], ..hook("cmd") }
+        } else {
+            HookDef { args: vec!["-c".into(), "echo \"$CONNECT_HOOK_PROMPT\"; exit 3".into()], ..hook("sh") }
+        };
+        h.timeout = 10;
+        let (result, aborted) = HookExecutor::run_one(&h, &json!({ "prompt": "from-env" }), &dir, None, None);
+        assert!(!aborted);
+        assert_eq!(result["direct"], true, "{result}");
+        assert_eq!(result["exitCode"], 3, "{result}");
+        assert_eq!(result["ok"], false);
+        assert!(result["stdout"].as_str().unwrap_or("").contains("from-env"), "{result}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_direct_hook_still_honors_the_timeout() {
+        let dir = std::env::temp_dir().join(format!("connect-hook-direct-timeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = if cfg!(windows) {
+            HookDef { args: vec!["-n".into(), "30".into(), "127.0.0.1".into()], ..hook("ping") }
+        } else {
+            HookDef { args: vec!["30".into()], ..hook("sleep") }
+        };
+        h.timeout = 1;
+        let started = std::time::Instant::now();
+        let (result, aborted) = HookExecutor::run_one(&h, &json!({}), &dir, None, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(8), "{:?}", started.elapsed());
+        assert!(!aborted);
+        assert_eq!(result["timedOut"], true, "{result}");
+        assert_eq!(result["ok"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_and_args_are_parsed_and_args_join_the_approval_fingerprint() {
+        let mut found = Vec::new();
+        HookExecutor::parse_claude_hook_map(
+            &json!({ "PostToolUse": [{ "matcher": "*", "hooks": [
+                { "command": "notify", "async": true },
+                { "command": "lint", "args": ["--fix", "src"] },
+            ] }] }),
+            &mut found,
+        );
+        assert_eq!(found.len(), 2);
+        assert!(found[0].run_async && found[0].args.is_empty());
+        assert!(!found[1].run_async);
+        assert_eq!(found[1].args, vec!["--fix".to_string(), "src".to_string()]);
+        let list: Vec<HookDef> =
+            serde_json::from_str(r#"[{"event":"stop","command":"notify","async":true,"args":["a"]}]"#).unwrap();
+        assert!(list[0].run_async);
+        assert_eq!(list[0].args, vec!["a".to_string()]);
+
+        // 인자 없는 훅의 지문은 예전과 같다(기존 승인 유지), 인자가 바뀌면 지문도 바뀐다.
+        let plain = HookDef { origin: HookOrigin::Workspace, ..hook("lint") };
+        let legacy = ExecItem::new(ExecKind::Hook, USER_PROMPT_SUBMIT, "lint", "", &["lint"]);
+        assert_eq!(HookExecutor::exec_item(&plain).unwrap().fingerprint, legacy.fingerprint);
+        let a = HookDef { args: vec!["--fix".into()], ..plain.clone() };
+        let b = HookDef { args: vec!["--delete-everything".into()], ..plain.clone() };
+        let (fa, fb) = (HookExecutor::exec_item(&a).unwrap().fingerprint, HookExecutor::exec_item(&b).unwrap().fingerprint);
+        assert_ne!(fa, fb);
+        assert_ne!(fa, legacy.fingerprint);
     }
 }

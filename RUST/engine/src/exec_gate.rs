@@ -328,6 +328,8 @@ pub async fn run_hooks(
         }
         return run;
     }
+    // plan/06 §3.5(2026-12-05): 1단계 — 승인은 예전처럼 하나씩 차례로 묻는다(카드는 한 번에 하나).
+    let mut approved = Vec::new();
     for hook in matching {
         if let Some(item) = crate::hooks::HookExecutor::exec_item(&hook) {
             match gate.approve(renderer, ctx, &item, queue, cancel_tx).await {
@@ -348,38 +350,61 @@ pub async fn run_hooks(
                 },
             }));
         }
-        let hook_command = hook.command.clone();
+        approved.push(hook);
+    }
+    // 2단계 — 실행. 훅의 결과(출력 · 종료 코드)는 다음 훅의 입력이 되지도, 도구 실행을 막거나 바꾸지도
+    // 않는다(이 함수는 실행 수와 중지 여부만 돌려준다) — 그래서 순서에 기대는 데이터 흐름이 없고,
+    // 전엔 하나씩 끝나길 기다리던 것을 `JoinSet` 으로 함께 돌린다(총 소요 = 가장 느린 훅 하나).
+    // `"async": true` 훅은 기다리지 않고 떼어 낸다(로깅/알림용 — 실패는 로그로만).
+    // 경고 카드는 정의 순서대로 낸다.
+    let mut set = tokio::task::JoinSet::new();
+    for (index, hook) in approved.into_iter().enumerate() {
         let (vars, workspace) = (vars.clone(), ctx.workspace.to_path_buf());
         let (control, cancel) = (ctx.control_file.to_path_buf(), cancel.clone());
-        let outcome = tokio::task::spawn_blocking(move || {
-            crate::hooks::HookExecutor::run_one(&hook, &vars, &workspace, Some(&control), Some(&cancel))
-        })
-        .await;
+        if hook.run_async {
+            run.ran += 1;
+            tokio::task::spawn_blocking(move || {
+                let (result, aborted) =
+                    crate::hooks::HookExecutor::run_one(&hook, &vars, &workspace, Some(&control), Some(&cancel));
+                if !aborted && result["ok"] == false {
+                    eprintln!("[hooks] 비동기 훅이 실패했습니다: {} ({})", hook.command, result["message"].as_str().unwrap_or(""));
+                }
+            });
+            continue;
+        }
+        set.spawn_blocking(move || {
+            let outcome = crate::hooks::HookExecutor::run_one(&hook, &vars, &workspace, Some(&control), Some(&cancel));
+            (index, hook.command, outcome)
+        });
+    }
+    let mut finished = Vec::new();
+    while let Some(joined) = set.join_next().await {
         run.ran += 1;
-        match outcome {
-            Ok((result, aborted)) => {
-                if result["timedOut"] == true {
-                    renderer.event(&json!({
-                        "type": "userMessage",
-                        "event": {
-                            "message": format!("훅이 제한 시간을 넘겨 중단했습니다: {}", result["command"].as_str().unwrap_or("")),
-                            "level": "warning",
-                        },
-                    }));
-                } else if !aborted && result["ok"] == false {
-                    // RC5-9(실행 QA 5차): 실패한 훅(0 이 아닌 종료 코드 · 구문 오류)이 성공과 구별되지
-                    // 않았다 — 시간 초과만 경고였다. 훅은 best-effort 라 실행은 계속하되 경고로 알린다.
-                    renderer.event(&json!({
-                        "type": "userMessage",
-                        "event": { "message": hook_failure_message(event, &hook_command, &result), "level": "warning" },
-                    }));
-                }
-                if aborted {
-                    run.aborted = true;
-                    return run;
-                }
-            }
+        match joined {
+            Ok(done) => finished.push(done),
             Err(error) => eprintln!("[hooks] 훅 작업이 비정상 종료했습니다: {error}"),
+        }
+    }
+    finished.sort_by_key(|(index, _, _)| *index);
+    for (_, hook_command, (result, aborted)) in finished {
+        if result["timedOut"] == true {
+            renderer.event(&json!({
+                "type": "userMessage",
+                "event": {
+                    "message": format!("훅이 제한 시간을 넘겨 중단했습니다: {}", result["command"].as_str().unwrap_or("")),
+                    "level": "warning",
+                },
+            }));
+        } else if !aborted && result["ok"] == false {
+            // RC5-9(실행 QA 5차): 실패한 훅(0 이 아닌 종료 코드 · 구문 오류)이 성공과 구별되지
+            // 않았다 — 시간 초과만 경고였다. 훅은 best-effort 라 실행은 계속하되 경고로 알린다.
+            renderer.event(&json!({
+                "type": "userMessage",
+                "event": { "message": hook_failure_message(event, &hook_command, &result), "level": "warning" },
+            }));
+        }
+        if aborted {
+            run.aborted = true;
         }
     }
     run
@@ -630,6 +655,67 @@ mod tests {
             warnings[0]
         );
         assert!(warnings[0].contains("exit 7"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/06 §3.5: 같은 이벤트에 걸린 훅들은 함께 돌고(총 소요 ≈ 가장 느린 하나), `"async": true`
+    /// 훅은 기다리지 않는다 — 그래도 백그라운드에서 끝까지 실행된다.
+    #[tokio::test]
+    async fn matching_hooks_run_concurrently_and_async_hooks_do_not_block() {
+        let (dir, mut gate, _item) = setup("hookpar");
+        let control = dir.join("control.json");
+        let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let sleeper = |tag: &str| crate::hooks::HookDef {
+            event: crate::hooks::USER_PROMPT_SUBMIT.into(),
+            command: if cfg!(windows) {
+                format!("Start-Sleep -Milliseconds 1500; Set-Content -Path {tag}.txt -Value done")
+            } else {
+                format!("sleep 1.5; echo done > {tag}.txt")
+            },
+            origin: crate::hooks::HookOrigin::User,
+            ..Default::default()
+        };
+        let mut background = crate::hooks::HookDef {
+            command: if cfg!(windows) {
+                "Start-Sleep -Seconds 4; Set-Content -Path async.txt -Value done".into()
+            } else {
+                "sleep 4; echo done > async.txt".into()
+            },
+            ..sleeper("unused")
+        };
+        background.run_async = true;
+        let hooks = crate::hooks::HookExecutor::new(vec![sleeper("a"), sleeper("b"), sleeper("c"), background]);
+        let started = std::time::Instant::now();
+        let run = run_hooks(
+            &mut gate,
+            &mut renderer,
+            &ctx(&dir, &control, false, None),
+            &hooks,
+            crate::hooks::USER_PROMPT_SUBMIT,
+            None,
+            &json!({ "prompt": "p" }),
+            &cancel_rx,
+            &mut queue,
+            &cancel_tx,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(run.ran, 4);
+        assert!(!run.aborted);
+        for tag in ["a", "b", "c"] {
+            assert!(dir.join(format!("{tag}.txt")).exists(), "{tag} must have finished before run_hooks returned");
+        }
+        // 차례로 돌았다면 1.5초 × 3 = 4.5초 이상(셸 기동 별도) — 함께 돌면 그 아래로 끝난다.
+        assert!(elapsed < Duration::from_millis(4_000), "hooks were not run concurrently: {elapsed:?}");
+        // 비동기 훅(4초)은 기다리지 않았다.
+        assert!(!dir.join("async.txt").exists(), "an async hook must not block run_hooks");
+        let wait_start = std::time::Instant::now();
+        while !dir.join("async.txt").exists() && wait_start.elapsed() < Duration::from_secs(15) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(dir.join("async.txt").exists(), "the async hook must still run to completion in the background");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

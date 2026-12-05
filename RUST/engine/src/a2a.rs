@@ -842,6 +842,23 @@ pub struct A2aVerifyResult {
 
 pub struct A2aClient;
 
+/// plan/06 §3.4(2026-12-05): 연결 단계 제한 시간 — 전체 `timeout_sec`와 별개로 항상 1~5초로 강제한다.
+/// 전엔 `connect_timeout` 이 없어, 응답 없는 블랙홀 호스트를 상대로 `agents test`(Agent Card 조회)가
+/// 전체 제한(최대 120초, 메시지 전송은 600초)까지 TCP 연결만 기다리며 멈춰 있었다.
+pub(crate) fn a2a_connect_timeout(timeout_sec: u64) -> Duration {
+    Duration::from_secs(timeout_sec.min(5).max(1))
+}
+
+/// 모든 `A2aClient` HTTP 호출이 쓰는 클라이언트 — 전체 제한은 `[lo, hi]` 로 자르고, 연결 제한은
+/// [`a2a_connect_timeout`] 으로 따로 건다.
+pub(crate) fn a2a_http_client(timeout_sec: u64, lo: u64, hi: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_sec.clamp(lo, hi)))
+        .connect_timeout(a2a_connect_timeout(timeout_sec))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))
+}
+
 impl A2aClient {
     pub fn resolve_card_url(endpoint_or_card_url: &str, card_url_override: &str) -> String {
         let ov = card_url_override.trim();
@@ -921,10 +938,7 @@ impl A2aClient {
         }
 
         let card_url = Self::resolve_card_url(trimmed, "");
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_sec.clamp(3, 120)))
-            .build()
-        {
+        let client = match a2a_http_client(timeout_sec, 3, 120) {
             Ok(c) => c,
             Err(e) => {
                 return A2aDiscoveryResult {
@@ -932,7 +946,7 @@ impl A2aClient {
                     card_url,
                     latency_ms: started.elapsed().as_millis() as u64,
                     card: None,
-                    message: format!("HTTP client error: {e}"),
+                    message: e,
                 };
             }
         };
@@ -1048,10 +1062,7 @@ impl A2aClient {
             return Ok(SendMessageResponse::from_task(task));
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_sec.clamp(5, 600)))
-            .build()
-            .map_err(|e| format!("HTTP client error: {e}"))?;
+        let client = a2a_http_client(timeout_sec, 5, 600)?;
 
         let binding = protocol_binding.trim().to_ascii_uppercase();
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
@@ -1124,11 +1135,21 @@ impl A2aClient {
         task_id: &str,
         timeout_sec: u64,
     ) -> Result<Task, String> {
+        let client = a2a_http_client(timeout_sec, 5, 120)?;
+        Self::get_task_with_client(&client, endpoint_url, protocol_binding, auth_bearer, task_id).await
+    }
+
+    /// plan/06 §3.4(2026-12-05): `get_task` 와 같되 호출부가 만든 클라이언트를 재사용한다 — 원격
+    /// A2A 작업을 500ms마다 폴링하는 루프(`agent_manager.rs`)가 틱마다 `reqwest::Client`(커넥션 풀·
+    /// TLS 설정 포함)를 새로 만들던 낭비를 없앤다. 제한 시간은 넘긴 클라이언트의 것을 따른다.
+    pub async fn get_task_with_client(
+        client: &reqwest::Client,
+        endpoint_url: &str,
+        protocol_binding: &str,
+        auth_bearer: Option<&str>,
+        task_id: &str,
+    ) -> Result<Task, String> {
         let base = endpoint_url.trim().trim_end_matches('/');
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_sec.clamp(5, 120)))
-            .build()
-            .map_err(|e| format!("HTTP client error: {e}"))?;
         let binding = protocol_binding.trim().to_ascii_uppercase();
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" {
             let url = format!("{base}/tasks/{task_id}");
@@ -1179,10 +1200,7 @@ impl A2aClient {
         timeout_sec: u64,
     ) -> Result<Task, String> {
         let base = endpoint_url.trim().trim_end_matches('/');
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_sec.clamp(5, 120)))
-            .build()
-            .map_err(|e| format!("HTTP client error: {e}"))?;
+        let client = a2a_http_client(timeout_sec, 5, 120)?;
         let binding = protocol_binding.trim().to_ascii_uppercase();
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" {
             let url = format!("{base}/tasks/{task_id}:cancel");
@@ -2160,8 +2178,34 @@ mod tests {
         let tid = sent.task_id().unwrap().to_string();
         let got = A2aClient::get_task(&base, "HTTP+JSON", None, &tid, 5).await.unwrap();
         assert_eq!(got.status.state, TaskState::Completed);
+        // plan/06 §3.4: 폴링 루프가 쓰는 "클라이언트 하나를 여러 번 재사용" 경로도 같은 결과를 낸다.
+        let shared = a2a_http_client(5, 5, 120).unwrap();
+        for _ in 0..3 {
+            let again = A2aClient::get_task_with_client(&shared, &base, "HTTP+JSON", None, &tid).await.unwrap();
+            assert_eq!(again.status.state, TaskState::Completed);
+        }
 
         server_handle.abort();
+    }
+
+    #[test]
+    fn connect_timeout_is_always_clamped_between_one_and_five_seconds() {
+        // plan/06 §3.4: 전체 제한이 몇 초든 연결 단계는 최대 5초, 최소 1초.
+        assert_eq!(a2a_connect_timeout(0), Duration::from_secs(1));
+        assert_eq!(a2a_connect_timeout(3), Duration::from_secs(3));
+        assert_eq!(a2a_connect_timeout(60), Duration::from_secs(5));
+        assert_eq!(a2a_connect_timeout(600), Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn discovering_a_blackhole_host_fails_within_the_connect_timeout_not_the_full_timeout() {
+        // plan/06 §3.4/§4-2: 라우팅되지 않는 TEST-NET-1 주소(192.0.2.1). 전엔 `connect_timeout` 이
+        // 없어 전체 제한(여기선 60초) 동안 연결만 기다렸다. 네트워크에 따라 즉시 "unreachable" 로
+        // 끝날 수도 있다 — 어느 쪽이든 5초 연결 제한 + 여유 안에 실패로 돌아와야 한다.
+        let started = Instant::now();
+        let res = A2aClient::discover_agent_card("http://192.0.2.1:9", None, 60).await;
+        assert!(!res.ok, "{}", res.message);
+        assert!(started.elapsed() < Duration::from_secs(9), "took {:?}: {}", started.elapsed(), res.message);
     }
 
     #[tokio::test]

@@ -544,29 +544,35 @@ struct WalkEntry {
 }
 
 /// 작업공간 파일 목록. `limit` 을 넘으면 `false` — 호출자는 그 목록으로 아무것도 추정하지 않는다.
-fn walk_workspace_for_bash(root: &Path, dir: &Path, limit: usize, out: &mut Vec<WalkEntry>) -> bool {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return true;
-    };
-    for entry in rd.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+///
+/// plan/02 §A.3(2026-12-05): 수동 재귀 `std::fs::read_dir` 를 `ignore::WalkBuilder` 기반으로
+/// 바꿨다 — `BASH_SKIP_DIRS` 8개 이름은 그대로 바닥으로 유지하면서(`.gitignore` 가 없는
+/// 워크스페이스에서도 동일 보장), 그 위에 실제 `.gitignore`/`.git/info/exclude` 가 가리키는
+/// 디렉터리(예: 사용자가 직접 추가한 커스텀 빌드/캐시 폴더)까지 함께 건너뛴다. 걸러낸 디렉터리는
+/// `filter_entry` 로 하위 디스크 진입 자체를 막아 순회량을 줄인다 — Undo 스냅샷·Diff 대상에서
+/// gitignore 된 내용을 빼는 것은 의도된 동작이다(이미 8개 하드코딩 이름도 같은 전제였다).
+fn walk_workspace_for_bash(root: &Path, limit: usize, out: &mut Vec<WalkEntry>) -> bool {
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .require_git(false) // .git 없이 .gitignore 만 있어도(예: 아직 초기화 전인 작업공간) 적용한다.
+        .follow_links(false)
+        .filter_entry(|e| e.depth() == 0 || !BASH_SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()))
+        .build();
+    for result in walker {
+        let Ok(entry) = result else { continue };
+        if entry.depth() == 0 {
+            continue; // 워크스페이스 루트 자신.
+        }
         let path = entry.path();
-        // SH-04(코드감사 2026-12-01): `ft.is_symlink()`는 Windows NTFS Junction을 못
-        // 잡는다 — `crate::tools::is_symlink_or_junction`로 둘 다 건너뛴다.
-        if ft.is_symlink() || crate::tools::is_symlink_or_junction(&path) {
+        // SH-04(코드감사 2026-12-01): Windows NTFS Junction은 `file_type().is_symlink()`로
+        // 안 잡힌다 — `crate::tools::is_symlink_or_junction`로 둘 다 걸러낸다.
+        if entry.path_is_symlink() || crate::tools::is_symlink_or_junction(path) {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if ft.is_dir() {
-            if !BASH_SKIP_DIRS.contains(&name.as_str())
-                && !walk_workspace_for_bash(root, &path, limit, out)
-            {
-                return false;
-            }
-            continue;
-        }
+        let Some(ft) = entry.file_type() else { continue };
         if !ft.is_file() {
             continue;
         }
@@ -585,7 +591,7 @@ fn walk_workspace_for_bash(root: &Path, dir: &Path, limit: usize, out: &mut Vec<
         if let Ok(rel) = path.strip_prefix(root) {
             out.push(WalkEntry {
                 rel: rel.to_string_lossy().replace('\\', "/"),
-                path,
+                path: path.to_path_buf(),
                 len: meta.len(),
                 mtime_nanos,
             });
@@ -933,12 +939,7 @@ impl UndoManager {
             })
             .unwrap_or_default();
         let mut entries = Vec::new();
-        let complete = walk_workspace_for_bash(
-            &self.workspace,
-            &self.workspace,
-            limits.list_files,
-            &mut entries,
-        );
+        let complete = walk_workspace_for_bash(&self.workspace, limits.list_files, &mut entries);
         let mut files = std::collections::BTreeMap::new();
         if complete {
             // 보관 순서: ① 명령이 언급한 파일·폴더 ② 최근에 바뀐 파일.
@@ -1077,13 +1078,8 @@ impl UndoManager {
     /// 보관하고 있음)인 파일뿐**이다. 목록이 잘렸거나 변경이 너무 많으면 아무것도 기록하지 않는다.
     pub fn record_bash_diff(&mut self, pre: &WorkspacePreSnapshot) -> usize {
         let mut post = Vec::new();
-        let complete = pre.complete
-            && walk_workspace_for_bash(
-                &self.workspace,
-                &self.workspace,
-                pre.limits.list_files,
-                &mut post,
-            );
+        let complete =
+            pre.complete && walk_workspace_for_bash(&self.workspace, pre.limits.list_files, &mut post);
         if !complete {
             self.notices.push(format!(
                 "Undo 안내: 작업공간 파일이 {}개를 넘어, 이 셸 명령이 바꾼 내용은 Undo 대상에서 제외했습니다.",
@@ -1097,6 +1093,16 @@ impl UndoManager {
         });
         // 복구할 때만: 명령이 끝났을 시각 뒤에 바뀐 파일은 사용자의 것이다.
         let after_command = |e: &WalkEntry| cutoff_nanos.map(|c| e.mtime_nanos > c).unwrap_or(false);
+        // plan/02 §A.3(2026-12-05): 메타데이터(길이·mtime)가 그대로인 파일을 매번 다시 읽어
+        // 바이트 비교하던 것을 없앤다. mtime 이 명령 시작보다 2초 넘게 과거면 OS mtime 해상도로도
+        // 혼동될 수 없으므로 "메타데이터 불변 == 내용 불변"으로 신뢰한다 — 명령 시작 2초 이내로
+        // mtime 이 걸린 극소수 파일만(해상도 경계) 실제로 다시 읽어 비교한다.
+        const MTIME_AMBIGUITY_NANOS: u128 = 2_000_000_000;
+        let started_nanos = pre
+            .started
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(u128::MAX);
         let mut seen = HashSet::with_capacity(post.len());
         let mut created: Vec<WalkEntry> = Vec::new();
         let mut modified: Vec<(WalkEntry, Option<Vec<u8>>)> = Vec::new();
@@ -1116,9 +1122,11 @@ impl UndoManager {
                 modified.push((e, None));
                 continue;
             }
-            // 크기·시각이 같아도 작은 파일은 내용을 비교한다.
-            let Some(old) = prev.bytes.as_ref().filter(|_| e.len <= BLOB_THRESHOLD_BYTES as u64)
-            else {
+            // 크기·시각이 같아도 mtime 이 명령 시작과 가까운(해상도 경계) 작은 파일만 내용을 비교한다.
+            let Some(old) = prev.bytes.as_ref().filter(|_| {
+                e.len <= BLOB_THRESHOLD_BYTES as u64
+                    && started_nanos.saturating_sub(prev.mtime_nanos) < MTIME_AMBIGUITY_NANOS
+            }) else {
                 continue;
             };
             if let Ok(cur) = std::fs::read(&e.path) {
@@ -2415,6 +2423,74 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("del_me.txt")).unwrap(), "GONER");
         assert!(!dir.join("created.txt").exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/02 §A.3(2026-12-05): 메타데이터(길이·mtime)가 같아도 "같은 초" 안에서 다시 쓰여진
+    /// 파일(해상도 경계)은 여전히 실제 내용 비교로 잡아야 한다 — mtime 을 똑같이 맞춰도 놓치면
+    /// 안 된다.
+    #[test]
+    fn same_second_content_change_with_identical_len_and_mtime_is_still_caught() {
+        let dir = std::env::temp_dir().join(format!("connect-undo-mtimeedge-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("race.txt");
+        std::fs::write(&file, "AAAAA").unwrap();
+
+        let mut um = UndoManager::new(&dir);
+        um.start_prompt();
+        let pre = um.capture_workspace_snapshot("");
+        let original_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        // 길이·mtime 을 똑같이 유지한 채 내용만 바꾼다(해상도 경계를 흉내낸다).
+        std::fs::write(&file, "BBBBB").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), original_mtime);
+
+        let diff_count = um.record_bash_diff(&pre);
+        assert_eq!(diff_count, 1, "메타데이터가 같아도 내용이 바뀐 파일은 기록돼야 한다");
+        um.commit_open();
+
+        let rewound = um.rewind_last(None).unwrap();
+        assert_eq!(rewound, vec!["race.txt".to_string()]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "AAAAA");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/02 §A.3(2026-12-05): `walk_workspace_for_bash` 가 `ignore::WalkBuilder` 로 바뀌며
+    /// `.gitignore` 가 가리키는 디렉터리도 하드코딩된 8개 이름처럼 걸러낸다 — 그 안에서 일어난
+    /// 변경은 Undo 추적 대상이 아니다(기존 하드코딩 스킵 디렉터리와 같은 전제).
+    #[test]
+    fn a_custom_gitignored_directory_outside_the_hardcoded_skip_list_is_not_tracked() {
+        let dir = std::env::temp_dir().join(format!("connect-undo-gitignore-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join(".gitignore"), "my_custom_cache/\n").unwrap();
+        std::fs::create_dir_all(dir.join("my_custom_cache")).unwrap();
+        std::fs::write(dir.join("my_custom_cache/ignored.txt"), "before").unwrap();
+        std::fs::write(dir.join("tracked.txt"), "before").unwrap();
+
+        let mut um = UndoManager::new(&dir);
+        um.start_prompt();
+        let pre = um.capture_workspace_snapshot("");
+
+        std::fs::write(dir.join("my_custom_cache/ignored.txt"), "after").unwrap();
+        std::fs::write(dir.join("tracked.txt"), "after").unwrap();
+
+        let diff_count = um.record_bash_diff(&pre);
+        assert_eq!(diff_count, 1, "gitignore 된 디렉터리 안의 변경은 세지 않아야 한다");
+        um.commit_open();
+
+        let rewound = um.rewind_last(None).unwrap();
+        assert_eq!(rewound, vec!["tracked.txt".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("my_custom_cache/ignored.txt")).unwrap(),
+            "after",
+            "gitignore 된 파일은 Undo 가 손대지 않아야 한다"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

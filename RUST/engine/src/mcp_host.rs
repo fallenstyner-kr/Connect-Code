@@ -78,11 +78,11 @@ fn link_in(dir: &Path, name: &str) -> Link {
     match server["state"].as_str() {
         Some("ready") => Link::Ready {
             tools: server["tools"].as_array().cloned().unwrap_or_default(),
-            transport: Box::new(HostTransport {
-                dir: dir.to_path_buf(),
-                server: name.to_string(),
-                timeout: Duration::from_millis(server["timeoutMs"].as_u64().unwrap_or(DEFAULT_CALL_MS)),
-            }),
+            transport: Box::new(HostTransport::new(
+                dir,
+                name,
+                Duration::from_millis(server["timeoutMs"].as_u64().unwrap_or(DEFAULT_CALL_MS)),
+            )),
         },
         Some("connecting") => Link::Unavailable(crate::i18n::tr("아직 연결하는 중입니다", "still connecting")),
         Some("approval") => Link::Unavailable(crate::i18n::tr(
@@ -94,10 +94,38 @@ fn link_in(dir: &Path, name: &str) -> Link {
     }
 }
 
+/// 호스트가 이미 가져간 요청을 엔진이 포기했다는 표시 — `requests/<id>.cancel`.
+const CANCEL_EXT: &str = "cancel";
+
 struct HostTransport {
     dir: PathBuf,
     server: String,
     timeout: Duration,
+    /// plan/06 §3.1(2026-12-05): 진행 중인 `send()` 별 중단 신호(요청 id → 송신자). 전엔 기본
+    /// no-op `abort()`라, 호출부(`execute_bridge_tool_cancellable`의 `tokio::select!`)가 이미
+    /// 포기한 뒤에도 떼어낸 `spawn_blocking` 스레드가 응답 파일을 20ms마다 폴링하며 최대
+    /// `wait + 5s`(기본 35초)까지 남아 있었다.
+    cancels: Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<()>>>,
+}
+
+impl HostTransport {
+    fn new(dir: &Path, server: &str, timeout: Duration) -> Self {
+        HostTransport { dir: dir.to_path_buf(), server: server.to_string(), timeout, cancels: Mutex::default() }
+    }
+
+    fn cancels(&self) -> MutexGuard<'_, std::collections::HashMap<String, std::sync::mpsc::Sender<()>>> {
+        self.cancels.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 포기한 요청을 정리한다 — 호스트가 아직 안 가져갔으면 요청 파일만 지우면 끝이고, 이미
+    /// 가져갔으면 취소 표시를 남겨 호스트가 그 호출을 끊고(가능하면) 응답을 쓰지 않게 한다.
+    fn give_up(&self, id: &str, request: &Path, response: &Path) {
+        if std::fs::remove_file(request).is_err() {
+            let marker = self.dir.join(REQUESTS).join(format!("{id}.{CANCEL_EXT}"));
+            let _ = std::fs::write(marker, b"");
+        }
+        let _ = std::fs::remove_file(response);
+    }
 }
 
 impl Transport for HostTransport {
@@ -109,29 +137,53 @@ impl Transport for HostTransport {
         let wait = self.timeout.max(timeout);
         let request = self.dir.join(REQUESTS).join(format!("{id}.json"));
         let response = self.dir.join(RESPONSES).join(format!("{id}.json"));
-        write_atomic(
-            &request,
-            &json!({ "id": id, "server": self.server, "tool": msg["params"]["name"], "arguments": msg["params"]["arguments"] }),
-        )
-        .map_err(|e| McpError::Transport(e.to_string()))?;
-        let started = Instant::now();
-        loop {
-            if let Some(reply) = read_json(&response) {
-                let _ = std::fs::remove_file(&response);
-                return match reply["ok"].as_bool() {
-                    Some(true) => Ok(reply["result"].clone()),
-                    _ => Err(McpError::Protocol(reply["error"].as_str().unwrap_or("mcp call failed").to_string())),
-                };
+        let (abort_tx, abort_rx) = std::sync::mpsc::channel::<()>();
+        self.cancels().insert(id.clone(), abort_tx);
+        let outcome = (|| {
+            write_atomic(
+                &request,
+                &json!({ "id": id, "server": self.server, "tool": msg["params"]["name"], "arguments": msg["params"]["arguments"] }),
+            )
+            .map_err(|e| McpError::Transport(e.to_string()))?;
+            let started = Instant::now();
+            loop {
+                if let Some(reply) = read_json(&response) {
+                    let _ = std::fs::remove_file(&response);
+                    return match reply["ok"].as_bool() {
+                        Some(true) => Ok(reply["result"].clone()),
+                        _ => Err(McpError::Protocol(reply["error"].as_str().unwrap_or("mcp call failed").to_string())),
+                    };
+                }
+                if started.elapsed() > wait + REPLY_MARGIN {
+                    let _ = std::fs::remove_file(&request);
+                    return Err(McpError::Timeout);
+                }
+                // 20ms 폴링 간격 그대로 — 다만 그 사이 `abort()`가 오면 바로 깨어나 끝낸다.
+                match abort_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(()) => {
+                        self.give_up(&id, &request, &response);
+                        return Err(McpError::Aborted);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    // 송신자는 `cancels`에 있으므로 끊길 일이 없지만, 끊기면 폴링만 계속한다.
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(20)),
+                }
             }
-            if started.elapsed() > wait + REPLY_MARGIN {
-                let _ = std::fs::remove_file(&request);
-                return Err(McpError::Timeout);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        })();
+        self.cancels().remove(&id);
+        outcome
     }
 
-    fn shutdown(&self) {}
+    fn shutdown(&self) {
+        self.abort();
+    }
+
+    fn abort(&self) {
+        let senders: Vec<_> = self.cancels().drain().collect();
+        for (_, tx) in senders {
+            let _ = tx.send(());
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 호스트 쪽
@@ -186,12 +238,24 @@ struct State {
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
+/// plan/06 §3.1(2026-12-05): 호스트가 처리 중인 호출과, 엔진이 포기한 호출. 한 잠금 아래 두어
+/// "시작 직전에 취소 표시가 도착" 경합에서도 둘 중 하나가 반드시 상대를 본다.
+#[derive(Default)]
+struct HostCalls {
+    in_flight: std::collections::HashMap<String, Arc<crate::mcp::McpClient>>,
+    cancelled: HashSet<String>,
+}
+
 #[derive(Clone)]
 pub struct McpHost {
     dir: PathBuf,
     state: Arc<Mutex<State>>,
     changed: Notify,
     stop: Arc<AtomicBool>,
+    calls: Arc<Mutex<HostCalls>>,
+    /// plan/06 §3.2: 마지막으로 디스크에 쓴 목록 번호 — 잠금 밖에서 쓰므로 늦게 도착한 옛
+    /// 목록이 새 목록을 덮지 않게 이 번호로 막는다(쓰기끼리만 이 잠금으로 줄 세운다).
+    written: Arc<Mutex<u64>>,
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -204,7 +268,14 @@ impl McpHost {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(REQUESTS))?;
         std::fs::create_dir_all(dir.join(RESPONSES))?;
-        let host = McpHost { dir, state: Arc::default(), changed: Arc::new(changed), stop: Arc::default() };
+        let host = McpHost {
+            dir,
+            state: Arc::default(),
+            changed: Arc::new(changed),
+            stop: Arc::default(),
+            calls: Arc::default(),
+            written: Arc::default(),
+        };
         let pump = host.clone();
         std::thread::spawn(move || pump.serve());
         Ok(host)
@@ -358,7 +429,10 @@ impl McpHost {
 
     /// 엔진이 읽는 목록을 쓰고 화면에 알린다.
     fn publish(&self) {
-        {
+        // plan/06 §3.2(2026-12-05): 목록 내용만 `state` 잠금 안에서 복제하고, 디스크 쓰기
+        // (`write_atomic` — Windows 에선 20ms 재시도 sleep 포함)는 잠금을 놓은 뒤에 한다. 전엔
+        // 쓰는 동안 `answer()`·`snapshot()`·`sync()`·`check_alive()`가 전부 이 잠금에서 기다렸다.
+        let (revision, catalog) = {
             let mut state = lock(&self.state);
             state.revision += 1;
             let servers: serde_json::Map<String, Value> = state
@@ -369,9 +443,16 @@ impl McpHost {
                     (name.clone(), body)
                 })
                 .collect();
-            // 잠금 안에서 써야 늦은 쓰기가 새 목록을 덮지 않는다.
-            if let Err(e) = write_atomic(&self.dir.join(CATALOG), &json!({ "revision": state.revision, "servers": servers })) {
-                eprintln!("[mcp] 서버 목록을 쓰지 못했습니다: {e}");
+            (state.revision, json!({ "revision": state.revision, "servers": servers }))
+        };
+        {
+            // 늦은 쓰기가 새 목록을 덮지 않게 — 이미 더 새 번호를 썼으면 이 (옛) 목록은 버린다.
+            let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+            if *written < revision {
+                match write_atomic(&self.dir.join(CATALOG), &catalog) {
+                    Ok(()) => *written = revision,
+                    Err(e) => eprintln!("[mcp] 서버 목록을 쓰지 못했습니다: {e}"),
+                }
             }
         }
         (self.changed)();
@@ -413,6 +494,10 @@ impl McpHost {
             if let Ok(entries) = std::fs::read_dir(self.dir.join(REQUESTS)) {
                 for entry in entries.flatten() {
                     let path = entry.path();
+                    if path.extension().is_some_and(|x| x == CANCEL_EXT) {
+                        self.cancel_request(&path);
+                        continue;
+                    }
                     if path.extension().is_none_or(|x| x != "json") {
                         continue;
                     }
@@ -448,6 +533,9 @@ impl McpHost {
                             );
                         }
                         let _ = std::fs::remove_file(taken);
+                        // `.running` 이 사라진 뒤에 도착한 취소는 기록되지 않는다 — 그 전에 들어온
+                        // 기록만 여기서 치운다(끝난 호출의 취소 기록이 쌓이지 않게).
+                        host.calls().cancelled.remove(&stem_id);
                     });
                 }
             }
@@ -482,9 +570,30 @@ impl McpHost {
                     }
                 };
                 match client_res {
-                    Ok(client) => client
-                        .call_tool(request["tool"].as_str().unwrap_or(""), &request["arguments"])
-                        .map_err(|e| e.msg()),
+                    Ok(client) => {
+                        // plan/06 §3.1: 엔진이 이미 포기한 호출은 시작하지 않는다. 시작하면 처리 중으로
+                        // 등록해 두어, 도중에 취소 표시가 오면 `cancel_request`가 찾아 끊을 수 있게 한다.
+                        {
+                            let mut calls = self.calls();
+                            if calls.cancelled.remove(id) {
+                                return;
+                            }
+                            calls.in_flight.insert(id.to_string(), client.clone());
+                        }
+                        let result = client
+                            .call_tool(request["tool"].as_str().unwrap_or(""), &request["arguments"])
+                            .map_err(|e| e.msg());
+                        let cancelled = {
+                            let mut calls = self.calls();
+                            calls.in_flight.remove(id);
+                            calls.cancelled.remove(id)
+                        };
+                        // 엔진은 이미 떠났다 — 아무도 읽지 않을 응답 파일을 남기지 않는다.
+                        if cancelled {
+                            return;
+                        }
+                        result
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -499,17 +608,35 @@ impl McpHost {
 
     /// 연결됐던 서버 프로세스가 끝났으면 상태에 남긴다.
     fn check_alive(&self) {
+        // plan/06 §3.2(2026-12-05): `state` 잠금 안에서는 살펴볼 (이름, 매니저) 목록만 복제하고,
+        // 서버별 `try_lock` + 프로세스 생존 검사는 잠금 밖에서 한다. 상태를 바꾸는 것은 다시 잠근
+        // 뒤 — 그 사이 같은 서버가 다시 연결됐으면(다른 매니저) 건드리지 않는다.
+        let ready: Vec<(String, Arc<Mutex<McpManager>>)> = lock(&self.state)
+            .servers
+            .iter()
+            .filter(|(_, e)| e.status == Status::Ready)
+            .filter_map(|(name, e)| e.manager.clone().map(|m| (name.clone(), m)))
+            .collect();
+        let dead: Vec<(String, Arc<Mutex<McpManager>>)> = ready
+            .into_iter()
+            .filter(|(name, manager)| {
+                // 호출 중이면 다음 번에 본다.
+                let Ok(guard) = manager.try_lock() else { return false };
+                !guard.lifecycles.get(name).is_some_and(|server| server.alive())
+            })
+            .collect();
+        if dead.is_empty() {
+            return;
+        }
         let mut ended = Vec::new();
         {
             let mut state = lock(&self.state);
-            for (name, entry) in state.servers.iter_mut().filter(|(_, e)| e.status == Status::Ready) {
-                let Some(manager) = &entry.manager else { continue };
-                // 호출 중이면 다음 번에 본다.
-                let Ok(guard) = manager.try_lock() else { continue };
-                if guard.lifecycles.get(name).is_some_and(|server| server.alive()) {
+            for (name, manager) in &dead {
+                let Some(entry) = state.servers.get_mut(name) else { continue };
+                let same = entry.status == Status::Ready && entry.manager.as_ref().is_some_and(|m| Arc::ptr_eq(m, manager));
+                if !same {
                     continue;
                 }
-                drop(guard);
                 entry.status = Status::Failed;
                 entry.error = Some(crate::i18n::tr("서버 프로세스가 종료되었습니다.", "The server process has exited."));
                 entry.tools.clear();
@@ -517,9 +644,45 @@ impl McpHost {
                 ended.extend(entry.manager.take());
             }
         }
+        drop(dead);
         if !ended.is_empty() {
             drop(ended);
             self.publish();
+        }
+    }
+
+    fn calls(&self) -> MutexGuard<'_, HostCalls> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// plan/06 §3.1(2026-12-05): 엔진이 남긴 `requests/<id>.cancel` 을 처리한다.
+    /// - 처리 중인 호출이면 응답을 쓰지 않도록 표시하고, 그 서버에 다른 처리 중 호출이 없을 때만
+    ///   `client.abort()`로 대기를 즉시 푼다 — stdio 전송의 `abort()`는 그 서버의 대기 호출 **전부**를
+    ///   깨우므로, 다른 세션의 호출까지 끊지 않으려면 혼자일 때만 부를 수 있다(아니면 그 호출은
+    ///   끝까지 돌고 결과만 버린다).
+    /// - 아직 시작 전(`.running` 은 있는데 처리 중 등록 전)이면 표시만 — `answer()`가 보고 건너뛴다.
+    /// - 이미 끝났거나 모르는 id 면 표시 파일만 지운다.
+    fn cancel_request(&self, marker: &Path) {
+        let _ = std::fs::remove_file(marker);
+        let Some(id) = marker.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { return };
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return;
+        }
+        let to_abort = {
+            let mut calls = self.calls();
+            if let Some(client) = calls.in_flight.get(&id).cloned() {
+                let shared = calls.in_flight.iter().any(|(other, c)| *other != id && Arc::ptr_eq(c, &client));
+                calls.cancelled.insert(id.clone());
+                (!shared).then_some(client)
+            } else {
+                if self.dir.join(REQUESTS).join(format!("{id}.running")).exists() {
+                    calls.cancelled.insert(id.clone());
+                }
+                None
+            }
+        };
+        if let Some(client) = to_abort {
+            client.abort();
         }
     }
 }
@@ -577,7 +740,7 @@ mod tests {
     fn a_call_goes_through_the_host_and_a_missing_server_answers_with_an_error() {
         let dir = tmp("calls");
         let host = McpHost::start(dir.join("host"), || {}).unwrap();
-        let transport = HostTransport { dir: host.dir().to_path_buf(), server: "ghost".into(), timeout: Duration::from_secs(5) };
+        let transport = HostTransport::new(host.dir(), "ghost", Duration::from_secs(5));
         let call = json!({ "method": "tools/call", "params": { "name": "t", "arguments": {} } });
         let error = transport.send(&call, Duration::from_secs(5)).unwrap_err();
         assert!(error.msg().contains("ghost"), "{}", error.msg());
@@ -600,6 +763,130 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&resp_path).unwrap()).unwrap();
         assert_eq!(v["ok"], json!(false));
         assert!(v["error"].as_str().unwrap_or("").contains("unreadable"));
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aborting_a_hosted_call_that_the_host_never_picked_up_returns_at_once_and_withdraws_the_request() {
+        // plan/06 §3.1: 호스트가 없는(응답이 영영 안 오는) 폴더 — 전엔 `abort()`가 no-op 이라 이 스레드가
+        // `wait + 5s`(여기선 35초) 동안 폴링했다. 이제 즉시 `Aborted` 로 끝나고 요청 파일도 거둔다.
+        let dir = tmp("abort-unpicked");
+        std::fs::create_dir_all(dir.join(REQUESTS)).unwrap();
+        std::fs::create_dir_all(dir.join(RESPONSES)).unwrap();
+        let transport = Arc::new(HostTransport::new(&dir, "nobody", Duration::from_secs(30)));
+        let t = transport.clone();
+        let call = json!({ "method": "tools/call", "params": { "name": "t", "arguments": {} } });
+        let worker = std::thread::spawn(move || t.send(&call, Duration::from_secs(30)));
+        let wait_start = Instant::now();
+        while transport.cancels().is_empty() && wait_start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        transport.abort();
+        let res = worker.join().unwrap();
+        assert!(matches!(res, Err(McpError::Aborted)), "{res:?}");
+        assert!(started.elapsed() < Duration::from_secs(1), "abort took {:?}", started.elapsed());
+        assert!(transport.cancels().is_empty());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.join(REQUESTS)).unwrap().flatten().map(|e| e.path()).collect();
+        assert!(leftovers.is_empty(), "an unpicked request must be withdrawn, not marked: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `tools/call` 을 `delay_secs` 초 뒤에야 답하는 stdio MCP 서버(PowerShell) 설정.
+    fn slow_server_settings(name: &str, delay_secs: u64, script_dir: &Path) -> Value {
+        let script = format!(
+            r#"
+$stdin = [System.Console]::OpenStandardInput()
+$stdout = [System.Console]::OpenStandardOutput()
+$reader = New-Object System.IO.StreamReader($stdin, [System.Text.Encoding]::UTF8)
+while ($null -ne ($line = $reader.ReadLine())) {{
+  if ([string]::IsNullOrEmpty($line)) {{ continue }}
+  try {{ $req = $line | ConvertFrom-Json }} catch {{ continue }}
+  $id = $req.id
+  $result = $null
+  switch ($req.method) {{
+    'initialize' {{ $result = @{{ protocolVersion = '2025-03-26'; capabilities = @{{}}; serverInfo = @{{ name = 'slow'; version = '1' }} }} }}
+    'tools/list' {{ $result = @{{ tools = @(@{{ name = 'echo'; description = 'echoes'; inputSchema = @{{ type = 'object' }} }}) }} }}
+    'tools/call' {{ Start-Sleep -Seconds {delay_secs}; $result = @{{ content = @(@{{ type = 'text'; text = 'done' }}) }} }}
+    default {{ $result = @{{}} }}
+  }}
+  if ($null -eq $id) {{ continue }}
+  $out = @{{ jsonrpc = '2.0'; id = $id; result = $result }} | ConvertTo-Json -Compress -Depth 8
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($out + "`n")
+  $stdout.Write($bytes, 0, $bytes.Length)
+  $stdout.Flush()
+}}
+"#
+        );
+        let path = script_dir.join(format!("{name}.ps1"));
+        std::fs::write(&path, script).unwrap();
+        json!({ "integrations": { "mcp": { "enabled": true, "servers": [
+            { "name": name, "transport": "stdio", "command": "powershell",
+              "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.to_string_lossy()] },
+        ] } } })
+    }
+
+    #[test]
+    fn a_cancel_marker_stops_the_hosts_in_flight_call_and_no_orphan_response_is_written() {
+        // plan/06 §3.1: 엔진이 포기한 호출을 호스트도 바로 놓는다 — 전엔 호스트의 `answer` 스레드가
+        // 서버 응답(여기선 20초)까지 묶여 있다가 아무도 읽지 않을 응답 파일을 썼다.
+        let dir = tmp("cancel-host");
+        let ws = tmp("cancel-host-ws");
+        let host = McpHost::start(dir.join("host"), || {}).unwrap();
+        host.sync(&slow_server_settings("slowsrv", 20, &ws), &ws);
+        wait_for(&host, "slowsrv", "ready");
+        let transport = Arc::new(HostTransport::new(host.dir(), "slowsrv", Duration::from_secs(60)));
+        let t = transport.clone();
+        let call = json!({ "method": "tools/call", "params": { "name": "echo", "arguments": {} } });
+        let worker = std::thread::spawn(move || t.send(&call, Duration::from_secs(60)));
+        let wait_start = Instant::now();
+        while host.calls().in_flight.is_empty() && wait_start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.calls().in_flight.len(), 1, "the host must have started the call");
+        transport.abort();
+        let res = worker.join().unwrap();
+        assert!(matches!(res, Err(McpError::Aborted)), "{res:?}");
+        // 호스트 쪽 호출도 20초를 기다리지 않고 풀린다.
+        let release_start = Instant::now();
+        while !host.calls().in_flight.is_empty() && release_start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.calls().in_flight.is_empty(), "the host call must be aborted, not left running for 20s");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(std::fs::read_dir(host.dir().join(RESPONSES)).unwrap().next().is_none(), "no orphan response file");
+        assert!(host.calls().cancelled.is_empty(), "the cancel record must be cleared once the call is gone");
+        // 연결은 그대로 — 서버를 죽이지 않았다.
+        assert_eq!(host.snapshot().iter().find(|s| s["name"] == "slowsrv").unwrap()["state"], "ready");
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn concurrent_publishes_never_leave_an_older_catalog_on_disk() {
+        // plan/06 §3.2: 디스크 쓰기를 `state` 잠금 밖으로 뺐다 — 동시에 여러 번 알려도 마지막에 디스크에
+        // 남는 목록은 언제나 가장 새 번호여야 한다(늦게 도착한 옛 쓰기가 덮지 않는다).
+        let dir = tmp("publish-order");
+        let host = McpHost::start(dir.join("host"), || {}).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let h = host.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10 {
+                        h.publish();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let in_memory = lock(&host.state).revision;
+        assert_eq!(in_memory, 80);
+        assert_eq!(catalog_revision(host.dir()), in_memory);
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

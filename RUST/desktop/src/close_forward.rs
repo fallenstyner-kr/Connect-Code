@@ -56,6 +56,8 @@ extern "system" {
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn GetWindow(hwnd: isize, cmd: u32) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -120,9 +122,25 @@ extern "system" fn disown_if_stray_top_level(hwnd: isize, main: isize) -> i32 {
     1
 }
 
+const SW_SHOWNOACTIVATE: i32 = 4;
+
 /// 한 번의 열거 — 테스트에서 폴링 주기를 기다리지 않고 바로 부를 수 있도록 분리.
+///
+/// 22차 QA `BUG-003`: 바깥 `.NET` 도구가 `Process.MainWindowHandle == 0`을 보고(`CloseMainWindow()`
+/// 가 그래서 실패)했다. 그 판정은 "본 창이 소유자 없이 보이는가" 두 조건뿐이다 — 이 코드베이스
+/// 안에서 본 창에 소유자가 생기거나 숨겨지는 경로는 찾지 못했지만(`GWLP_HWNDPARENT`를 본 창
+/// 자신에 지정하는 곳은 없다), 원인이 WebView2 내부 재부착 등 코드 밖에 있을 가능성을 배제할
+/// 수 없다. 두 Win32 호출 모두 이미 정상이면 비용이 거의 없는 멱등 호출이라, 매 틱마다
+/// 전제를 스스로 복구해 둔다 — 근본 원인을 확정하지 못했으므로 "고쳤다"가 아니라 방어선이다.
 fn tick(main: isize) {
     if main != 0 {
+        // SAFETY: 같은 프로세스가 만든 본 창 핸들에 대한 조회/복구 호출뿐이다.
+        if unsafe { GetWindow(main, GW_OWNER) } != 0 {
+            unsafe { SetWindowLongPtrW(main, GWLP_HWNDPARENT, 0) };
+        }
+        if unsafe { IsWindowVisible(main) } == 0 {
+            unsafe { ShowWindow(main, SW_SHOWNOACTIVATE) };
+        }
         // SAFETY: 콜백은 같은 프로세스의 창만 건드리고 패닉하지 않는다.
         unsafe { EnumWindows(disown_if_stray_top_level, main) };
     }
@@ -183,7 +201,6 @@ mod tests {
         ) -> isize;
         fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn DestroyWindow(hwnd: isize) -> i32;
-        fn IsWindowVisible(hwnd: isize) -> i32;
     }
 
     #[repr(C)]
@@ -344,6 +361,34 @@ mod tests {
         );
 
         unsafe { DestroyWindow(other_hwnd) };
+        unsafe { DestroyWindow(main_hwnd) };
+    }
+
+    /// 22차 QA `BUG-003`: 본 창 자신이 (원인이 무엇이든) 소유자가 생기거나 숨겨지면
+    /// `.NET` 의 `MainWindowHandle` 판정에서 후보 자체가 사라진다 — `tick()` 이 그 두
+    /// 전제를 매번 스스로 복구하는지 확인한다.
+    #[test]
+    fn tick_self_heals_the_main_window_losing_owner_or_visibility() {
+        let Some(main_hwnd) = make_test_window("CcTestMainBug003SelfHeal") else {
+            eprintln!("skip: 테스트 창을 만들지 못했다(헤드리스/권한 제약일 수 있다)");
+            return;
+        };
+        let Some(bogus_owner) = make_test_window("CcTestBogusOwnerForBug003") else {
+            unsafe { DestroyWindow(main_hwnd) };
+            eprintln!("skip: 가짜 소유자 창을 만들지 못했다");
+            return;
+        };
+
+        // 무언가가 본 창에 소유자를 지정한 상태를 흉내낸다.
+        unsafe { SetWindowLongPtrW(main_hwnd, GWLP_HWNDPARENT, bogus_owner) };
+        assert_eq!(unsafe { GetWindow(main_hwnd, GW_OWNER) }, bogus_owner, "전제 확인");
+
+        tick(main_hwnd);
+
+        assert_eq!(unsafe { GetWindow(main_hwnd, GW_OWNER) }, 0, "tick() 이 본 창의 소유자를 되돌리지 않았다");
+        assert!(is_dotnet_main_window_candidate(main_hwnd), "복구 후에도 .NET 후보가 아니다");
+
+        unsafe { DestroyWindow(bogus_owner) };
         unsafe { DestroyWindow(main_hwnd) };
     }
 }
