@@ -94,12 +94,19 @@ fn metadata_timeout_ms(request_timeout_ms: u64) -> u64 {
 /// 헤더가 안 오는 모델 서버를 기다리는 동안 아무 진행 이벤트도 없어 "멈춘 것"과
 /// 구분할 수 없었다. stdout JSON 스트림은 건드리지 않고 stderr 로만 — 데스크톱은
 /// 이미 엔진 stderr 를 warning 카드로 보여준다.
+///
+/// BUG-DESK-21-001(QA 21차): [`RESPONSE_NOTICE_GRACE`] 만큼 기다려도 응답이 없을 때만
+/// 부른다 — 전송 직전에 매번 불렀더니 즉답(TTFT 수백ms)에도 "기다리는 중" 카드가 떠서
+/// 데스크톱에서 모든 턴마다 경고가 뜨는 꼴이 됐었다.
 fn note_waiting_for_first_response(limit: std::time::Duration) {
     eprintln!(
         "connect-engine: 모델 응답을 기다리는 중입니다 — 최대 {}초 후 실패로 처리합니다.",
         limit.as_secs().max(1)
     );
 }
+
+/// [`note_waiting_for_first_response`]를 부르기 전에 응답 없이 기다리는 그레이스 기간.
+const RESPONSE_NOTICE_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// 응답 헤더가 한 바이트도 오지 않아 실패한 뒤의 **재시도**에서 헤더를 기다리는 상한(ms) — RC-13.
 ///
@@ -151,6 +158,10 @@ pub struct Provider {
     persisted_echo: std::cell::RefCell<std::collections::HashMap<String, String>>,
     /// RC-13: 이번 요청이 "응답 헤더 없음" 실패 뒤의 재시도인가 — 재시도 루프(`agent.rs`)가 정한다.
     retry_after_silence: std::cell::Cell<bool>,
+    /// QA21-CLI-001: `--timeout` 처럼 이 호출 바깥에서 거는 전체 한도 — [`note_waiting_for_first_response`]
+    /// 가 표시할 숫자를 실제로 적용될 한도에 맞추는 용도일 뿐, 대기 동작 자체는 바꾸지 않는다
+    /// (바깥 한도는 `agent.rs`의 `tokio::time::timeout_at`이 이미 따로 집행한다).
+    external_deadline: std::cell::Cell<Option<tokio::time::Instant>>,
 }
 
 impl Provider {
@@ -158,6 +169,11 @@ impl Provider {
     /// 참이면 헤더 대기를 [`SILENT_RETRY_HEADER_TIMEOUT_MS`] 로 줄인다(첫 시도 · 다른 실패 뒤는 그대로).
     pub fn set_retry_after_silence(&self, on: bool) {
         self.retry_after_silence.set(on);
+    }
+
+    /// QA21-CLI-001: 이번 요청에 걸린 바깥쪽(`--timeout`) 전체 한도. `None` 이면 없음.
+    pub fn set_external_deadline(&self, deadline: Option<tokio::time::Instant>) {
+        self.external_deadline.set(deadline);
     }
 
     /// 상주 실행 중에 바뀐 사고 수준을 다음 요청부터 쓴다.
@@ -209,6 +225,7 @@ impl Provider {
             reasoning_memory: std::cell::RefCell::new(Vec::new()),
             persisted_echo: std::cell::RefCell::new(std::collections::HashMap::new()),
             retry_after_silence: std::cell::Cell::new(false),
+            external_deadline: std::cell::Cell::new(None),
         }
     }
 
@@ -603,13 +620,32 @@ impl Provider {
         });
         let resp = match header_limit {
             Some(limit) => {
-                note_waiting_for_first_response(limit);
-                tokio::select! {
-                    r = tokio::time::timeout(limit, req.send()) => {
-                        r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis()))??
+                let send_fut = req.send();
+                tokio::pin!(send_fut);
+                let overall = tokio::time::sleep(limit);
+                tokio::pin!(overall);
+                let grace = RESPONSE_NOTICE_GRACE.min(limit);
+                let notice_timer = tokio::time::sleep(grace);
+                tokio::pin!(notice_timer);
+                // grace == limit(아주 짧은 --timeout)면 알리는 순간이 곧 타임아웃이라 알림 없이 넘어간다.
+                let mut noticed = grace >= limit;
+                let display_limit = self
+                    .external_deadline
+                    .get()
+                    .map(|d| limit.min(d.saturating_duration_since(tokio::time::Instant::now())))
+                    .unwrap_or(limit);
+                let got: anyhow::Result<reqwest::Response> = loop {
+                    tokio::select! {
+                        r = &mut send_fut => break r.map_err(anyhow::Error::from),
+                        _ = &mut overall => break Err(anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis())),
+                        _ = &mut notice_timer, if !noticed => {
+                            noticed = true;
+                            note_waiting_for_first_response(display_limit);
+                        }
+                        _ = wait_cancelled(cancel) => break Err(anyhow::anyhow!("cancelled while waiting for the response")),
                     }
-                    _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
-                }
+                };
+                got?
             }
             None => tokio::select! {
                 r = req.send() => r?,
@@ -618,6 +654,7 @@ impl Provider {
         };
         if !resp.status().is_success() {
             let status = resp.status();
+            let retry_after = retry_after_secs(&resp);
             let text = read_error_body(resp, cancel, self.settings.request_timeout_ms).await;
             // 원본 규칙 (F-15): 서버가 400 으로 도구 호출 턴의 사고 재전송을 요구하면
             // 그 모델을 기억한다 — 이 run 에서 같은 400 을 한 번 더 받지 않는다.
@@ -628,7 +665,7 @@ impl Provider {
             {
                 self.echo_required.set(true);
             }
-            anyhow::bail!("{}", format_provider_http_error(status, &text));
+            anyhow::bail!("{}", format_provider_http_error(status, &text, retry_after));
         }
         let mut reader = SseLineReader::new(
             resp.bytes_stream()
@@ -914,13 +951,32 @@ impl Provider {
         });
         let resp = match header_limit {
             Some(limit) => {
-                note_waiting_for_first_response(limit);
-                tokio::select! {
-                    r = tokio::time::timeout(limit, req.send()) => {
-                        r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis()))??
+                let send_fut = req.send();
+                tokio::pin!(send_fut);
+                let overall = tokio::time::sleep(limit);
+                tokio::pin!(overall);
+                let grace = RESPONSE_NOTICE_GRACE.min(limit);
+                let notice_timer = tokio::time::sleep(grace);
+                tokio::pin!(notice_timer);
+                // grace == limit(아주 짧은 --timeout)면 알리는 순간이 곧 타임아웃이라 알림 없이 넘어간다.
+                let mut noticed = grace >= limit;
+                let display_limit = self
+                    .external_deadline
+                    .get()
+                    .map(|d| limit.min(d.saturating_duration_since(tokio::time::Instant::now())))
+                    .unwrap_or(limit);
+                let got: anyhow::Result<reqwest::Response> = loop {
+                    tokio::select! {
+                        r = &mut send_fut => break r.map_err(anyhow::Error::from),
+                        _ = &mut overall => break Err(anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis())),
+                        _ = &mut notice_timer, if !noticed => {
+                            noticed = true;
+                            note_waiting_for_first_response(display_limit);
+                        }
+                        _ = wait_cancelled(cancel) => break Err(anyhow::anyhow!("cancelled while waiting for the response")),
                     }
-                    _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
-                }
+                };
+                got?
             }
             None => tokio::select! {
                 r = req.send() => r?,
@@ -929,8 +985,9 @@ impl Provider {
         };
         if !resp.status().is_success() {
             let status = resp.status();
+            let retry_after = retry_after_secs(&resp);
             let text = read_error_body(resp, cancel, self.settings.request_timeout_ms).await;
-            anyhow::bail!("{}", format_provider_http_error(status, &text));
+            anyhow::bail!("{}", format_provider_http_error(status, &text, retry_after));
         }
         let mut reader = SseLineReader::new(
             resp.bytes_stream()
@@ -1579,8 +1636,20 @@ pub fn truncate(s: &str, max: usize) -> String {
 /// OpenAI 형식과 Anthropic 형식 간 메시지 변환.
 
 /// 공급자 HTTP 오류 응답 본문에서 사람이 읽을 수 있는 요약을 추출한다.
-pub fn format_provider_http_error(status: reqwest::StatusCode, text: &str) -> String {
+/// 429/503 응답의 `Retry-After` 헤더(초 단위)를 읽는다 — 응답 바디를 소비(`read_error_body`)하기
+/// **전에** 호출해야 한다. qwen-code 비교조사(2026-12-05, `plan/05` §1.5)의 "서버가 알려준 대기를
+/// 존중한다" 패턴 — `recovery.rs::jittered_delay_ms`가 이 값을 지수 백오프와 `max()`로 반영한다.
+fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
+    if !matches!(resp.status().as_u16(), 429 | 503) {
+        return None;
+    }
+    resp.headers().get("retry-after")?.to_str().ok()?.trim().parse().ok()
+}
+
+pub fn format_provider_http_error(status: reqwest::StatusCode, text: &str, retry_after_secs: Option<u64>) -> String {
     let trimmed = text.trim();
+    // `recovery::parse_retry_after_secs`가 읽는 꼬리표 — 문자열화된 뒤에도 헤더 값이 전달되게 한다.
+    let suffix = retry_after_secs.map(|s| format!(" [retry-after={s}]")).unwrap_or_default();
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
         let msg = v["error"]["message"]
             .as_str()
@@ -1595,12 +1664,12 @@ pub fn format_provider_http_error(status: reqwest::StatusCode, text: &str) -> St
             .filter(|s| !s.is_empty());
         if let Some(m) = msg {
             return match code {
-                Some(c) => format!("provider {status} ({c}): {}", truncate(m, 400)),
-                None => format!("provider {status}: {}", truncate(m, 400)),
+                Some(c) => format!("provider {status} ({c}): {}{suffix}", truncate(m, 400)),
+                None => format!("provider {status}: {}{suffix}", truncate(m, 400)),
             };
         }
     }
-    format!("provider {status}: {}", truncate(trimmed, 400))
+    format!("provider {status}: {}{suffix}", truncate(trimmed, 400))
 }
 
 /// Anthropic 이 거절하는 빈(공백뿐인) 글 블록인가 (`BUG-006`).
@@ -2417,6 +2486,27 @@ mod tests {
             .err()
             .expect("truncated sse must fail");
         assert!(err.to_string().contains("truncated"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn openai_chat_surfaces_retry_after_header_in_the_error_message() {
+        let body = "{\"error\":{\"message\":\"slow down\"}}";
+        let resp = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 20\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let base_url = spawn_http_once(Box::leak(resp.into_boxed_str())).await;
+        let mut s = stub_settings();
+        s.base_url = base_url;
+        let p = Provider::connect(&s);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let err = p
+            .chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None)
+            .await
+            .err()
+            .expect("429 must fail");
+        assert_eq!(crate::recovery::parse_retry_after_secs(&err.to_string()), Some(20), "got: {err}");
+        assert_eq!(crate::recovery::FailureKind::from_error(&err.to_string()), crate::recovery::FailureKind::RateLimited);
     }
 
     #[tokio::test]

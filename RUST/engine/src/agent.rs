@@ -299,6 +299,48 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 실행 시작 직전에 낡은 조종을 지운다 — 원본 `ClearStale`.
     control::clear_stale(&control_file);
 
+    // 초기 프롬프트 (BUG-008/AGG-004: UTF-8/UTF-16LE/BE BOM 디코딩, BUG-010: `run -` 표준입력 파이프).
+    // 모델 프로브와 무관해 먼저 계산해 둔다 — 시스템 프롬프트 조립(Second Brain 질의 등)에 쓴다.
+    let initial_prompt = match &args.prompt_file {
+        Some(p) => validate_and_read_prompt_file(p).map_err(|e| anyhow::anyhow!("{e}"))?,
+        None => match args.prompt.as_deref() {
+            Some("-") => {
+                let read = if crate::tty::is_terminal() {
+                    Err("`run -` reads a pipe or a redirected file, not a terminal".to_string())
+                } else {
+                    read_stdin_prompt(std::io::stdin().lock())
+                };
+                match read {
+                    Ok(text) => text,
+                    // 보낼 내용이 없는 것은 인자 오류다 (exit 2).
+                    Err(message) => {
+                        eprintln!("{message}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            Some(s) => s.to_string(),
+            None => String::new(),
+        },
+    };
+    if initial_prompt.trim().is_empty() {
+        anyhow::bail!("empty prompt");
+    }
+
+    // QA21-추가조사(2026-12-05, plan/05 §1.6/§3.6): 모델 프로브(네트워크, 최대 20초)와 시스템
+    // 프롬프트 조립(디스크 I/O — AGENTS.md·스킬 카탈로그 재스캔)은 서로 독립적인데도 직렬 실행돼
+    // 왔다. `build_system_prompt`는 `settings.model`을 쓰지 않으므로, 프로브가 `settings.model`을
+    // 확정하기 전의 스냅샷으로 동시에 조립해도 결과가 같다 — 블로킹 스레드로 띄워 동시에 기다린다.
+    let system_prompt_task = {
+        let cwd_snapshot = cwd.clone();
+        let settings_snapshot = settings.clone();
+        let args_snapshot = args.clone();
+        let initial_prompt_snapshot = initial_prompt.clone();
+        tokio::task::spawn_blocking(move || {
+            build_system_prompt(&cwd_snapshot, &settings_snapshot, &args_snapshot, &initial_prompt_snapshot)
+        })
+    };
+
     // 모델이 비어 있는 상태로 실행되면 서버의 `/models` 목록을 조회해 프로필과 일치하거나 첫 번째 모델을 자동 선택한다.
     if settings.model.trim().is_empty() && !settings.base_url.starts_with("stub://") {
         let probe_provider = Provider::connect(&settings);
@@ -331,6 +373,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         }
     }
 
+    let system_prompt = match system_prompt_task.await {
+        Ok(s) => s,
+        Err(e) => {
+            if e.is_panic() {
+                std::panic::resume_unwind(e.into_panic());
+            }
+            anyhow::bail!("system prompt assembly task was cancelled unexpectedly");
+        }
+    };
+
     crate::i18n::set_ui_language(settings.language, args.host_language.as_deref().unwrap_or(""));
     let mut renderer = WebviewRenderer::new(&settings, &args.host_language);
     // 원본 ttyRenderer — tty 모드에서 답은 stdout, 진행은 stderr.
@@ -343,33 +395,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 원본 `persistedReasoning` — 세션 캐시의 이 (origin, 모델) 항목을 요청 조립 전에 로드한다.
     provider.load_persisted_echo(&session::reasoning_echo_records(&session_file));
 
-    // 초기 프롬프트 (BUG-008/AGG-004: UTF-8/UTF-16LE/BE BOM 디코딩, BUG-010: `run -` 표준입력 파이프).
-    let initial_prompt = match &args.prompt_file {
-        Some(p) => validate_and_read_prompt_file(p).map_err(|e| anyhow::anyhow!("{e}"))?,
-        None => match args.prompt.as_deref() {
-            Some("-") => {
-                let read = if crate::tty::is_terminal() {
-                    Err("`run -` reads a pipe or a redirected file, not a terminal".to_string())
-                } else {
-                    read_stdin_prompt(std::io::stdin().lock())
-                };
-                match read {
-                    Ok(text) => text,
-                    // 보낼 내용이 없는 것은 인자 오류다 (exit 2).
-                    Err(message) => {
-                        eprintln!("{message}");
-                        std::process::exit(2);
-                    }
-                }
-            }
-            Some(s) => s.to_string(),
-            None => String::new(),
-        },
-    };
-    if initial_prompt.trim().is_empty() {
-        anyhow::bail!("empty prompt");
-    }
-
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
     // 강제 종료로 저장되지 못한 턴이 있으면 먼저 이력에 넣는다.
@@ -380,8 +405,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // AGG-001: 동시 실행 프로세스 간 덮어쓰기 방지를 위해 이번 런에서 새로 추가된 메시지 시작점 추적.
     let mut saved_cursor = history.len();
 
-    // 시스템 프롬프트 (L-12 · QA14-01) — 단일 헬퍼로 조립해 데몬 2턴차+ 와 공유한다.
-    let system_prompt = build_system_prompt(&cwd, &settings, args, &initial_prompt);
+    // 시스템 프롬프트 (L-12 · QA14-01) — 위에서 모델 프로브와 동시에 조립해 둔 결과를 쓴다.
     history.insert(0, json!({ "role": "system", "content": system_prompt }));
     let mut run_id = uuid::Uuid::new_v4().simple().to_string();
 
@@ -1642,6 +1666,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             note_progress(&session_file, &history, saved_cursor);
             // `--timeout` 은 한 번의 모델 요청 전체(재시도 · 대기 포함)의 한도다.
             let request_deadline = request_budget(args.timeout.as_deref()).map(|budget| tokio::time::Instant::now() + budget);
+            // QA21-CLI-001: provider 쪽 "응답 대기 중" 알림이 `--timeout`을 모른 채 내부 기본값
+            // (firstTokenTimeoutMs, 보통 300초)만 보여줬다 — 표시 숫자만 바로잡는다(대기 동작은 그대로).
+            provider.set_external_deadline(request_deadline);
             // RC-13(실행 QA 4차 2026-12-03): 직전 시도가 응답 헤더를 한 바이트도 받지 못했으면 다음
             // 시도의 헤더 대기를 줄인다 (`provider::header_wait_limit_ms`). 매 턴 첫 시도는 전체 대기.
             let mut retry_after_silence = false;
@@ -1771,7 +1798,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 kind.as_str(),
                             );
                         }
-                        let delay = retry_policy.delay_for(attempt);
+                        // QA21-추가조사(2026-12-05, plan/05 §1.5/§3.5): 서버의 `Retry-After`를
+                        // 존중하고(`provider.rs`가 꼬리표로 실어 보낸다) ±30% 지터를 더한다 —
+                        // 동시 실패한 여러 호출이 같은 타이밍에 몰려 재시도하지 않게 한다.
+                        let retry_after = crate::recovery::parse_retry_after_secs(&msg);
+                        let delay = retry_policy.jittered_delay_ms(attempt, retry_after);
                         let in_time = request_deadline
                             .map_or(true, |deadline| tokio::time::Instant::now() + Duration::from_millis(delay) < deadline);
                         if in_time && recovery.can_retry(&run_id, &retry_policy) {
@@ -5196,6 +5227,13 @@ fn save_history_delta(
     saved_cursor: &mut usize,
     workspace: Option<&Path>,
 ) -> anyhow::Result<()> {
+    // QA21-추가조사(2026-12-05, plan/05 §1.4/§3.4): `history` 에 `*saved_cursor` 이후로
+    // 새로 추가된 메시지가 전혀 없으면 더할 것이 없다 — 세션 파일 전체를 읽고 재직렬화해서
+    // 다시 쓰는 비용(O(세션 전체 크기))을 디스크 I/O 없이 건너뛴다. 이 검사는 `history`/
+    // `saved_cursor`(메모리 상의 값)만 보므로 디스크를 열어보기 전에 판단할 수 있다.
+    if history.len().saturating_sub(leading_system_count(history)) <= *saved_cursor {
+        return Ok(());
+    }
     if let Some(parent) = session_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -6007,6 +6045,31 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// QA21-추가조사(2026-12-05, plan/05 §1.4/§3.4) — `saved_cursor` 이후로 새 메시지가
+    /// 없으면 세션 파일을 전혀 건드리지 않아야 한다(디스크 읽기/쓰기 둘 다 생략).
+    #[test]
+    fn save_history_delta_skips_disk_io_when_nothing_new_to_persist() {
+        let dir = std::env::temp_dir().join(format!("connect-nochange-session-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("session.json");
+
+        let history = vec![json!({ "role": "user", "content": "hi" })];
+        let mut cursor = 0usize;
+        save_history_delta(&file, "run-1", &history, &mut cursor, None).unwrap();
+        assert!(file.is_file(), "첫 저장은 파일을 만들어야 한다");
+        let mtime_after_first_save = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // 같은 history/cursor 로 다시 호출 — 새로 추가된 메시지가 없다.
+        save_history_delta(&file, "run-1", &history, &mut cursor, None).unwrap();
+        let mtime_after_noop_save = std::fs::metadata(&file).unwrap().modified().unwrap();
+        assert_eq!(
+            mtime_after_first_save, mtime_after_noop_save,
+            "추가된 메시지가 없는데 파일이 다시 쓰였다(불필요한 전체 재작성)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parse_workflow_matches() {
         assert_eq!(parse_workflow("/plan-execute do X"), Some("plan-execute"));
@@ -6717,6 +6780,105 @@ pub(crate) mod tests {
             }
         });
         (format!("http://127.0.0.1:{}/v1", addr.port()), recorded)
+    }
+
+    /// QA21-추가조사(2026-12-05, plan/05 §1.6/§3.6): `GET .../models`(모델 프로브)와
+    /// `POST .../chat/completions`(생성 요청)를 요청 줄의 메서드로 구분해 응답하는 서버 —
+    /// `run_command`의 모델 자동선택 + 시스템 프롬프트 동시 조립 경로를 실제로 검증한다.
+    async fn spawn_model_probe_and_chat_server(
+        models_json: Value,
+        chat_sse: String,
+    ) -> (String, std::sync::Arc<tokio::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let recorded = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rec_clone = recorded.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let rec = rec_clone.clone();
+                let models_body = models_json.to_string();
+                let chat_body = chat_sse.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut buf).await else { return };
+                        if n == 0 { return; }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&raw[..header_end]);
+                    let is_models = headers.lines().next().unwrap_or("").contains("/models");
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut buf).await else { return };
+                        if n == 0 { break; }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    if !is_models {
+                        let body_bytes = &raw[header_end..(header_end + content_len).min(raw.len())];
+                        if let Ok(req_json) = serde_json::from_slice::<Value>(body_bytes) {
+                            rec.lock().await.push(req_json);
+                        }
+                    }
+                    let resp = if is_models {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{models_body}",
+                            models_body.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{chat_body}",
+                            chat_body.len()
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}/v1", addr.port()), recorded)
+    }
+
+    #[tokio::test]
+    async fn run_command_auto_selects_model_from_probe_while_assembling_system_prompt_concurrently() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-coldstart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "RULE: QA21_COLDSTART_MARKER").unwrap();
+        let (base_url, reqs) = spawn_model_probe_and_chat_server(
+            json!({ "data": [{ "id": "mock-auto-model" }] }),
+            sse_text_turn("done", "stop"),
+        )
+        .await;
+        // `model: ""` 로 프로브 경로를 강제한다 — `make_test_args` 기본값 "mock-gpt" 를 덮어쓴다.
+        let args = make_test_args(&dir, "hello", &base_url, json!({ "model": "" }));
+        run_command(&args).await.unwrap();
+
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 1, "probe must not count as a chat request");
+        // 프로브가 고른 모델이 실제 채팅 요청에 반영됐는가(동시 실행이 settings.model 확정을 깨지 않았는가).
+        assert_eq!(captured[0]["model"].as_str(), Some("mock-auto-model"));
+        // 동시에 조립된 시스템 프롬프트(AGENTS.md 주입)가 그대로 history[0] 에 들어갔는가.
+        let sys_content = captured[0]["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(sys_content.contains("QA21_COLDSTART_MARKER"), "got: {sys_content}");
+        assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn sse_text_turn(text: &str, finish_reason: &str) -> String {

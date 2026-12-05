@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 pub enum FailureKind {
     /// 일시적(네트워크, 타임아웃) — 재시도 가능.
     Transient,
+    /// 레이트리밋/용량 초과(429·503) — 재시도는 가능하나 쿨다운이 수십 초
+    /// 단위라 일반 전송 오류와는 다른(더 길고 더 끈질긴) 재시도 정책이 필요하다
+    /// (qwen-code 비교조사, 2026-12-05 — `plan/05` §1.5/§3.5).
+    RateLimited,
     /// 영구(권한, 잘못된 입력) — 재시도 무의미.
     Permanent,
     /// 예산 소진.
@@ -19,13 +23,15 @@ impl FailureKind {
     pub fn as_str(self) -> &'static str {
         match self {
             FailureKind::Transient => "transient",
+            FailureKind::RateLimited => "rate_limited",
             FailureKind::Permanent => "permanent",
             FailureKind::Budget => "budget",
         }
     }
 
     /// 에러 문구에서 실패 종류를 추론한다 — 네트워크/타임아웃은 transient,
-    /// 연결 거부(`connection refused` / `os error 10061`)는 서버가 꺼져 있으므로 즉시 permanent.
+    /// 연결 거부(`connection refused` / `os error 10061`)는 서버가 꺼져 있으므로 즉시 permanent,
+    /// 레이트리밋/용량초과(429·503)는 `RateLimited`로 따로 분류한다.
     pub fn from_error(msg: &str) -> Self {
         let m = msg.to_lowercase();
         if m.contains("connection refused")
@@ -34,6 +40,9 @@ impl FailureKind {
             || m.contains("econnrefused")
         {
             return FailureKind::Permanent;
+        }
+        if m.contains("429") || m.contains("rate limit") || m.contains("too many requests") || m.contains("503") {
+            return FailureKind::RateLimited;
         }
         if m.contains("timeout")
             || m.contains("timed out")
@@ -46,12 +55,8 @@ impl FailureKind {
             || m.contains("unexpected eof")
             || m.contains("early eof")
             || m.contains("connection closed")
-            || m.contains("rate limit")
-            || m.contains("too many requests")
             || m.contains("gateway")
-            || m.contains("429")
             || m.contains("504")
-            || m.contains("503")
             || m.contains("502")
             || m.contains("500")
         {
@@ -62,6 +67,34 @@ impl FailureKind {
     }
 }
 
+/// 에러 문구에 실려 온 `retry-after` 힌트(초)를 읽는다 — `provider.rs` 가
+/// 429/503 응답의 `Retry-After` 헤더를 `" [retry-after=N]"` 꼬리표로 붙여 보낸다
+/// (헤더는 응답을 소비하기 전에만 읽을 수 있어, 문자열화 이후에도 전달되게 이 방식을 쓴다).
+pub fn parse_retry_after_secs(msg: &str) -> Option<u64> {
+    let marker = "[retry-after=";
+    let start = msg.find(marker)? + marker.len();
+    let end = msg[start..].find(']')? + start;
+    msg[start..end].trim().parse().ok()
+}
+
+/// 재시도 지연에 `±jitter_ratio` 무작위 흔들림을 준다 — 동시에 실패한 여러
+/// 프로세스/서브에이전트가 같은 타이밍에 재시도를 몰아서(thundering herd) 서버를
+/// 더 압박하지 않게 한다. 암호학적 품질이 필요한 용도가 아니라 새 의존성 없이
+/// 시간 기반으로 흔든다.
+fn jitter_ratio() -> f64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mixed = nanos.wrapping_mul(2_654_435_761).wrapping_add(c);
+    let frac = (mixed % 1000) as f64 / 1000.0; // [0, 1)
+    (frac - 0.5) * 0.6 // [-0.3, 0.3)
+}
+
 /// 재시도 정책.
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
@@ -70,6 +103,10 @@ pub struct RetryPolicy {
     pub base_delay_ms: u64,
     /// 최대 지연(ms).
     pub max_delay_ms: u64,
+    /// `RateLimited`(429·503) 전용 최대 시도 수 — 일반 전송 오류(`max_attempts`)보다
+    /// 넉넉하게 둔다. 레이트리밋 쿨다운은 보통 수십 초 단위라, 기존 `max_attempts=3`
+    /// (지연 합 ~1.5초)로는 사실상 재시도가 끝나기 전에 쿨다운이 끝나지 않는다.
+    pub rate_limit_max_attempts: u32,
 }
 
 impl Default for RetryPolicy {
@@ -78,21 +115,37 @@ impl Default for RetryPolicy {
             max_attempts: 3,
             base_delay_ms: 500,
             max_delay_ms: 30_000,
+            rate_limit_max_attempts: 10,
         }
     }
 }
 
 impl RetryPolicy {
-    /// `attempt`(1-based) 의 지연(ms) — 지수 백오프, `max_delay_ms` 상한.
+    /// `attempt`(1-based) 의 지연(ms) — 지수 백오프, `max_delay_ms` 상한. 순수 함수로 유지한다
+    /// (지터는 [`jittered_delay_ms`](Self::jittered_delay_ms)에서만 적용 — 기존 결정적 단위시험 보존).
     pub fn delay_for(&self, attempt: u32) -> u64 {
         let exp = attempt.saturating_sub(1).min(30) as u64; // 2^30 overflow 방지
         let d = self.base_delay_ms.saturating_mul(1u64 << exp);
         d.min(self.max_delay_ms)
     }
 
-    /// `attempt`(1-based) 를 재시도할지.
+    /// 실제로 기다릴 지연(ms) — 지수 백오프를 서버가 알려준 `retry_after_secs`(있다면)와
+    /// `max()`로 존중하고, `±30%` 지터를 더한다. 호출부는 이 값을 실제 sleep에 쓴다.
+    pub fn jittered_delay_ms(&self, attempt: u32, retry_after_secs: Option<u64>) -> u64 {
+        let base = self
+            .delay_for(attempt)
+            .max(retry_after_secs.unwrap_or(0).saturating_mul(1000));
+        let adjusted = (base as f64) * (1.0 + jitter_ratio());
+        adjusted.round().max(0.0) as u64
+    }
+
+    /// `attempt`(1-based) 를 재시도할지 — `RateLimited`는 전용 상한(`rate_limit_max_attempts`)을 쓴다.
     pub fn should_retry(&self, attempt: u32, kind: FailureKind) -> bool {
-        kind == FailureKind::Transient && attempt < self.max_attempts
+        match kind {
+            FailureKind::Transient => attempt < self.max_attempts,
+            FailureKind::RateLimited => attempt < self.rate_limit_max_attempts,
+            FailureKind::Permanent | FailureKind::Budget => false,
+        }
     }
 }
 
@@ -137,6 +190,7 @@ impl RecoveryLedger {
             Some(e) => {
                 let kind = match e.kind.as_str() {
                     "transient" => FailureKind::Transient,
+                    "rate_limited" => FailureKind::RateLimited,
                     "permanent" => FailureKind::Permanent,
                     _ => FailureKind::Budget,
                 };
@@ -182,7 +236,7 @@ mod tests {
     fn from_error_classifies() {
         assert_eq!(FailureKind::from_error("connection reset"), FailureKind::Transient);
         assert_eq!(FailureKind::from_error("request timed out"), FailureKind::Transient);
-        assert_eq!(FailureKind::from_error("HTTP 503"), FailureKind::Transient);
+        assert_eq!(FailureKind::from_error("HTTP 503"), FailureKind::RateLimited);
         assert_eq!(FailureKind::from_error("permission denied"), FailureKind::Permanent);
         assert_eq!(FailureKind::from_error("bad input"), FailureKind::Permanent);
         assert_eq!(
@@ -194,9 +248,48 @@ mod tests {
             FailureKind::from_error("provider stream truncated: invalid tool call arguments JSON for 'write_file': EOF"),
             FailureKind::Transient
         );
-        assert_eq!(FailureKind::from_error("provider 429 Too Many Requests"), FailureKind::Transient);
+        assert_eq!(FailureKind::from_error("provider 429 Too Many Requests"), FailureKind::RateLimited);
+        assert_eq!(FailureKind::from_error("HTTP 503 Service Unavailable"), FailureKind::RateLimited);
         assert_eq!(FailureKind::from_error("HTTP 504 Gateway Timeout"), FailureKind::Transient);
         assert_eq!(FailureKind::from_error("provider 401 Unauthorized"), FailureKind::Permanent);
+    }
+
+    #[test]
+    fn rate_limited_gets_a_longer_retry_budget_than_generic_transient() {
+        let p = RetryPolicy::default();
+        // 일반 전송 오류는 max_attempts(3)에서 끊긴다.
+        assert!(p.should_retry(2, FailureKind::Transient));
+        assert!(!p.should_retry(3, FailureKind::Transient));
+        // 레이트리밋은 rate_limit_max_attempts(10)까지 재시도한다.
+        assert!(p.should_retry(3, FailureKind::RateLimited));
+        assert!(p.should_retry(9, FailureKind::RateLimited));
+        assert!(!p.should_retry(10, FailureKind::RateLimited));
+    }
+
+    #[test]
+    fn retry_after_hint_is_parsed_and_wins_over_a_smaller_exponential_delay() {
+        assert_eq!(parse_retry_after_secs("provider 429: slow down [retry-after=30]"), Some(30));
+        assert_eq!(parse_retry_after_secs("provider 500: oops"), None);
+        let p = RetryPolicy::default();
+        // attempt=1 의 지수 지연은 500ms 인데, 서버가 30초를 요구하면 그게 이긴다(지터 반영 전 기준이라
+        // ±30% 범위 안에서 30_000ms 근방이어야 한다 — 500ms 쪽으로는 절대 내려가지 않는다).
+        let d = p.jittered_delay_ms(1, Some(30));
+        assert!(d >= 21_000 && d <= 39_000, "retry-after 30s 힌트를 반영하지 못함: {d}ms");
+    }
+
+    #[test]
+    fn jittered_delay_stays_within_30_percent_of_the_exponential_base() {
+        let p = RetryPolicy::default();
+        for attempt in 1..=3 {
+            let base = p.delay_for(attempt) as f64;
+            for _ in 0..20 {
+                let d = p.jittered_delay_ms(attempt, None) as f64;
+                assert!(
+                    d >= base * 0.69 && d <= base * 1.31,
+                    "attempt {attempt}: base={base} jittered={d} 가 ±30% 범위를 벗어남"
+                );
+            }
+        }
     }
 
     #[test]

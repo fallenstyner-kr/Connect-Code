@@ -12,6 +12,78 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-12-05 (v1.1.2 → v1.1.3 · qwen-code 비교조사 추가분 3건 실제 코드 반영)**:
+  별도 세션이 `incomming/qwen-code`(Qwen-Code CLI 대폭 확장 포크) 대비 Connect Code 성능
+  개선안 8개 문서(`plan/00`~`plan/07`)를 먼저 작성했고, 이 세션은 그 문서들을 실제 소스와
+  대조 검증(대부분 정확, plan/06의 3건은 2026-12-04 패치로 이미 해소된 결함을 현재형으로
+  서술한 시대착오로 확인 — 문서에 검증 메모 추가)한 뒤, 검증 과정에서 **기존 8개 문서가
+  다루지 않은 새 비교 지점 3건**을 직접 조사해 `plan/05`(§1.4~1.6, §2의 5~7번, §3.4~3.6,
+  §4)에 추가하고 실제 코드로 구현했다.
+  - **재시도 백오프: 지터 + `Retry-After` + 레이트리밋 전용 티어 (`recovery.rs`, `provider.rs`,
+    `agent.rs`)**: 기존 `RetryPolicy`는 순수 지수 백오프(지터 없음)에 `max_attempts=3`(총
+    대기 ~1.5초) 고정이라, 실제 429 쿨다운(수십 초)엔 사실상 무력했고 `Retry-After` 헤더도
+    에러가 문자열화된 뒤라 반영할 길이 없었다. `FailureKind::RateLimited`(429·503 전용) 신설
+    + `rate_limit_max_attempts`(기본 10) 분리, `provider.rs::retry_after_secs()`가 바디 소비
+    전에 헤더를 읽어 에러 문자열 꼬리표(`[retry-after=N]`)로 실어 보내고
+    `recovery::parse_retry_after_secs()`가 다시 읽어 `jittered_delay_ms()`(지수값과
+    `Retry-After`의 `max()` + `±30%` 지터)에 반영. `delay_for()` 자체는 손대지 않아 기존
+    `retry_delay_exponential_capped` 단위시험 그대로 통과. 새 시험 4건(지터 범위·`Retry-After`
+    우선·레이트리밋 전용 재시도 예산·HTTP 429 엔드투엔드 재현) 추가, 기존
+    `from_error_classifies`의 429/503 기대값을 `RateLimited`로 갱신(의도된 동작 변경).
+  - **콜드스타트: 모델 프로브·시스템프롬프트 동시 기동 (`agent.rs::run_command`)**: 모델
+    미지정 시 `/models` 조회(최대 `METADATA_TIMEOUT_MS=20s` 블로킹)가 끝난 뒤에야 시스템
+    프롬프트 조립(AGENTS.md·스킬 카탈로그 디스크 재스캔)을 순차 실행해 왔다 — 두 작업은
+    서로 데이터 의존이 없다(`build_system_prompt`는 `settings.model`을 쓰지 않음). 초기
+    프롬프트 파싱을 모델 프로브보다 앞으로 옮기고, 시스템 프롬프트 조립을
+    `tokio::task::spawn_blocking`으로 띄워 모델 프로브(async 네트워크)와 동시에 실행하도록
+    재구성. 새 시험(`run_command_auto_selects_model_from_probe_while_assembling_system_prompt_concurrently`)
+    — GET `/models`과 POST 채팅을 구분하는 전용 mock 서버로, 프로브가 고른 모델이 실제
+    채팅 요청에 반영되고 동시 조립된 시스템 프롬프트(AGENTS.md 마커)도 함께 history[0]에
+    들어갔는지 end-to-end 확인.
+  - **세션 히스토리(`session.json`) 불필요한 전체 재작성 방지 (`agent.rs::save_history_delta`) —
+    범위를 좁힌 구현**: 원래 추가조사에서는 qwen의 100ms 디바운스 배치 append-only 쓰기
+    전체를 참고안으로 제시했으나, Connect Code의 "대화 배열을 담은 단일 JSON 파일" 포맷을
+    유지한 채 비동기 디바운스 타이머·전용 writer 코디네이터를 새로 들이는 건 크래시 복구
+    안전성에 영향을 주는 아키텍처 변경이라 이번 1회 패스의 범위를 벗어난다고 판단해 축소
+    구현했다: `history.len() - saved_cursor`로 **새로 추가된 메시지가 전혀 없으면 디스크
+    읽기/파싱/재직렬화/쓰기를 전부 생략**하고 즉시 반환(포맷·락·foreign_write 감지 등 기존
+    동작은 전혀 안 바뀜 — 실제로 쓸 내용이 있을 때의 경로는 그대로 "전체 재작성"이다). 새
+    시험(`save_history_delta_skips_disk_io_when_nothing_new_to_persist`)으로 mtime 불변 확인.
+    **남겨둔 더 큰 과제**: `conversations` 배열 전체를 매번 재직렬화하는 비용 자체(세션이
+    길어질수록 커짐)는 이번에 해소되지 않았다 — qwen의 append-only 전환 같은 포맷 레벨
+    재설계가 필요하며 `plan/05` §3.4에 후속 과제로 남김.
+  - **검증**: `cargo test -p connect-engine --lib` 1032/1033 통과(나머지 1건은 무관한
+    `mcp::tests::...timeout_is_honored...` 플레이키 테스트, 격리 재실행 시 통과 — 이 세션
+    여러 차례 확인된 패턴). `dist/` 재빌드 완료(v1.1.3). 버전: `[workspace.package] version`
+    "1.1.2" → "1.1.3"(패치 — AGENTS.md §8.1 규칙에 따라 재확인 후 Z+1).
+
+- **2026-12-05 (v1.1.2 위 · 21차 종합 QA — v1.1.2 자체 회귀 BUG-DESK-21-001 + QA21-CLI-001 수정, 재검증 완료)**:
+  20차 수정 4건의 회귀 여부를 다시 검증(전부 회귀 없음)하던 중, 20차에서 추가한
+  "응답 대기" 알림(QA20-CLI-001) 자체가 새 결함을 가져온 걸 발견했다. 보고서:
+  `Report/QA-종합-2026-12-05-전체점검-21차.md`.
+  - **BUG-DESK-21-001(S2, v1.1.2 자체 회귀)**: `provider.rs::note_waiting_for_first_response()`
+    가 `req.send()` 직전에 **무조건** 불려서, 즉답(TTFT 수백ms)에도 데스크톱에 "모델 응답을
+    기다리는 중입니다 — 최대 300초 후 실패로 처리합니다" warning 카드가 **매 턴** 떴다
+    (엔진 stderr → 데스크톱 warning 카드 파이프라인을 그대로 타서). 수정: `RESPONSE_NOTICE_GRACE`
+    (3초) 그레이스 기간을 두고, `send_fut`/`overall`/`notice_timer` 3분기 `tokio::select!`
+    루프로 재구성 — 그레이스가 지나도 응답이 없을 때만 알린다(대기 동작·상한 자체는 안 바뀜).
+    실측(mock 서버): CLI 즉답 TTFT 18ms → 알림 없음, 데스크톱 즉답 3회 반복 → 경고 카드
+    0/3. CLI 느린 응답(5s) → 그레이스(3s) 뒤에만 알림, 데스크톱도 동일.
+  - **QA21-CLI-001(S3)**: 같은 알림이 바깥쪽 `--timeout` CLI 플래그를 모른 채 항상 내부
+    기본값(`firstTokenTimeoutMs`, 300초)만 표시했다. 수정: `Provider`에
+    `external_deadline: Cell<Option<Instant>>` 필드 + `set_external_deadline()` 세터 추가,
+    `agent.rs`가 `--timeout`으로 계산한 `request_deadline`을 턴 시작 시 넘긴다. 알림 숫자는
+    `limit.min(external_deadline 남은 시간)`으로 계산. 그레이스(3s)보다 짧은 `--timeout`이면
+    알림 자체를 건너뛴다(알리자마자 타임아웃되는 무의미한 메시지 방지). 실측: `--timeout 20`
+    → "최대 19초" 정확히 표시, `--timeout 2`(그레이스보다 짧음) → 알림 없이 2초에 정확히 실패.
+  - **방법론 교정**: 18~20차의 "하네스 permission/question 카드 미검증" 기록은 테스트
+    설정이 `"mode":"auto"`를 쓴 탓(비-critical 자동승인, Phase 15 설계대로)이었다 —
+    `"mode":"edit"`로 바꾸자 46/46 ALL PASS. 엔진 결함 아니었음, 과거 기록 정정.
+  - **검증**: `cargo test -p connect-engine --lib provider::` 33/33,
+    전체 lib 1026/1027(나머지 1건은 `mcp::tests::...timeout_is_honored...`, 격리 재실행 시
+    통과하는 무관한 플레이키 테스트). `dist/` 재빌드 완료. 하네스 46/46 ALL PASS
+    (`"mode":"edit"`). BUG-DESK-RST 회귀 없음 재확인.
+
 - **2026-12-05 (v1.1.1 위 → v1.1.2 · 20차 종합 QA — 신규 발견 4건(F-01/BUG-DESK-RST/QA20-CLI-001/QA20-CLI-002) 수정, 재배포까지 완료)**:
   사용자 제공 22-섹션 QA 방법론(요구사항 비교·기능 인벤토리·시나리오·경계조건·상태전환·
   데이터 무결성·성능·오류처리·버그 재현·등급분류·최종종합평가) 전체를 CLI 엔진/데스크톱
