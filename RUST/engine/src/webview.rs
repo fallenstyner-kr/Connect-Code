@@ -624,6 +624,10 @@ fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language
         || err.contains("connection")
         || err.contains("error sending request")
         || err.contains("builder error")
+        // reqwest 가 스트림 중간에 끊긴 소켓(RST 등)을 이 문구로 낸다 — "연결 거부"와
+        // 달리 헤더는 받은 뒤라 메시지가 달라지지만 사용자에게는 같은 "서버 불통"이다
+        // (QA 20차 BUG-DESK-RST, 데스크톱에서 원문 그대로 노출되던 것을 재사용).
+        || err.contains("error decoding response body")
     {
         // 원인 글도 함께 보인다 — 주소 오타인지 서버가 꺼졌는지 구분할 수 있어야 한다.
         return Some(if is_en {
@@ -1046,6 +1050,16 @@ mod tests {
     fn describe_stop_connection() {
         let d = describe_run_stop("error", Some("fetch failed"), Language::Ko).unwrap();
         assert!(d.contains("통신하지 못해"));
+    }
+
+    /// QA 20차 BUG-DESK-RST: 네트워크가 스트림 중간에 끊기면(RST 등) reqwest가
+    /// "error sending request"가 아니라 "error decoding response body"를 낸다 — 이
+    /// 패턴이 빠져 있어 데스크톱에 원문 그대로 노출됐다. 같은 "서버 불통" 친절 메시지로
+    /// 통일됐는지 확인한다.
+    #[test]
+    fn describe_stop_mid_stream_reset_gets_the_same_friendly_message_as_connection_refused() {
+        let d = describe_run_stop("error", Some("error decoding response body"), Language::Ko).unwrap();
+        assert!(d.contains("통신하지 못해"), "원문 그대로 노출되면 안 된다: {d}");
     }
 
     #[test]

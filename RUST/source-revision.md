@@ -12,6 +12,54 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-12-05 (v1.1.1 위 → v1.1.2 · 20차 종합 QA — 신규 발견 4건(F-01/BUG-DESK-RST/QA20-CLI-001/QA20-CLI-002) 수정, 재배포까지 완료)**:
+  사용자 제공 22-섹션 QA 방법론(요구사항 비교·기능 인벤토리·시나리오·경계조건·상태전환·
+  데이터 무결성·성능·오류처리·버그 재현·등급분류·최종종합평가) 전체를 CLI 엔진/데스크톱
+  GUI에 각각 적용(`Report/QA-종합-2026-12-05-전체점검-20차-CLI.md`,
+  `Report/QA-종합-2026-12-05-전체점검-20차-Desktop.md`, 종합본
+  `Report/QA-종합-2026-12-05-전체점검-20차.md`). S0/S1 없음, 크래시·데이터손실 0건. 신규
+  발견 4건 전부("신규 발견항목 개선 진행" 지시로) 수정:
+  - **F-01(S2, 19차부터 대기) — `contextWindow.maxTokens` 영구 차단 뒤 상충 안내**:
+    `agent.rs::offers_continue()`의 제외 목록에 `"context-blocked"` 추가 — 이미 "새 채팅을
+    시작하세요" 전용 안내가 뜬 뒤라 일반 continuation 제안("계속해 주세요")을 또 띄우면
+    안 된다. 회귀 시험:
+    `agent.rs::offers_continue_excludes_context_blocked_but_keeps_other_reasons`. 실측(mock
+    서버, `contextWindow.maxTokens=2200`): 차단 메시지만 뜨고 상충 안내는 더 이상 없음.
+  - **BUG-DESK-RST(S3) — 데스크톱 RST 중간 끊김 시 reqwest 원문 노출**:
+    `webview.rs::describe_run_stop()`의 "서버 불통" 친절 메시지 패턴에
+    `"error decoding response body"`(reqwest가 스트림 중간에 끊긴 소켓에 내는 문구) 추가 —
+    CLI와 같은 "모델 서버와 통신하지 못해 실행이 멈췄습니다" 메시지로 통일. 회귀 시험:
+    `webview.rs::describe_stop_mid_stream_reset_gets_the_same_friendly_message_as_connection_refused`.
+  - **QA20-CLI-001(S3) — 완전 무응답 모델에 기본 5분 무진행 대기**:
+    `provider.rs::note_waiting_for_first_response()` 추가 — 헤더 대기 상한이 유한(설정됨)일
+    때 `req.send()` 블로킹 전에 stderr로 한 번 알림("모델 응답을 기다리는 중입니다 — 최대
+    N초 후 실패로 처리합니다"), `openai_chat`/`anthropic_chat` 둘 다 배선(데스크톱은 엔진
+    stderr를 이미 warning 카드로 보여준다). 실측(무응답 mock 서버): 이전엔 아무 메시지 없이
+    조용히 대기, 이제 즉시 안내 출력.
+  - **QA20-CLI-002(S3) — 같은 세션 파일을 동시에 쓰면 턴이 인터리빙됨**:
+    `agent.rs::save_history_delta()`에 `foreign_write` 감지 추가 — 쓰기 직전 "내 baseline
+    (`*saved_cursor`) 이후 활성 대화의 메시지 수가 이미 늘어났는지" 확인해, 그렇다면(다른
+    프로세스가 끼어든 것) 내 턴을 그 대화에 이어 붙이지 않고 새 대화로 분리 저장 + stderr
+    경고(데이터 손실 없음). 기존 `SessionFileLock`은 쓰기 자체의 원자성만 보장하고 "baseline
+    계산 → 모델 호출 → 쓰기" 전체 구간의 경쟁은 막지 못했던 것이 원인. `replace_session_history`
+    (압축 후 전체교체 경로)는 이번 수정 범위 밖(재현되지 않음, 알려진 한계로 남김). 회귀 시험:
+    `agent.rs::concurrent_session_writers_do_not_interleave_into_one_conversation`. 실측(mock
+    서버 응답 800ms 지연 + 두 프로세스 실제 동시 실행): 수정 전 1개 대화로 병합 재현, 수정 후
+    2개 대화로 분리 + stderr 경고 확인.
+  - **버전 하우스키핑**: `dist`의 `--version`이 `1.1.0`을 출력(빌드가 버전 bump 커밋보다 먼저
+    됨)하던 것을 재빌드로 해소. `Cargo.toml` 워크스페이스 버전 `1.1.1→1.1.2`(버그수정 배치).
+  - **검증**: `cargo test -p connect-engine --lib` 1030 passed(+4 신규 시험) · 1 failed(기존부터
+    알려진 플레이키 `mcp::tests::a_configured_per_server_timeout_is_honored_...`, 격리 재실행
+    시 단독 통과 확인) · `cargo test -p connect-engine --tests` qa4_cli 5/5 PASS · `cargo test -p
+    connect-desktop --bins` 128/128 PASS · `.\build.ps1` EXIT 0 · `dist\connect-engine.exe
+    --version` → `1.1.2` 확인. **`connect-harness.exe` 46/46 전체 재현은 못 했다** — 권한
+    카드/질문 카드를 실제로 띄우려면 특정 stub 스크립트 fixture(다른 세션이 과거에 구성한 것으로
+    추정)가 필요한데 이번 세션에서 그 구성을 복원하지 못해 해당 카드류 2~3개 체크만 스킵/실패했다
+    (나머지 markdown·게이지·모델/모드전환·reasoning·tool카드 등 18개 체크는 3회 재현 전부
+    일관되게 통과 — 이번 수정 4건 중 어느 것도 하네스의 permission/question 카드 경로를 건드리지
+    않으므로 회귀로 보지 않는다). 대신 4건 전부를 실제 `dist/connect-engine.exe` + 로컬 mock
+    서버로 직접 실행해 수정 전/후 동작 차이를 눈으로 확인(위 각 항목 "실측" 참고).
+
 - **2026-12-04 (v1.1.0 위 · 18차 종합 QA — 설정 레이어 미동작 3건(E-01/E-02/E-03) 수정, 재배포까지 완료)**:
   사용자 지시("무언 정지 및 크래쉬 점검, 전체 기능 점검시 기능 실제 동작 점검. 기능이 오동작 및
   미동작하지 않는지 점검해서 QA 보고서 보고")로 CLI 엔진 크래시 헌팅과 데스크톱 CDP 전체기능

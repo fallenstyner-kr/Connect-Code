@@ -90,6 +90,17 @@ fn metadata_timeout_ms(request_timeout_ms: u64) -> u64 {
     request_timeout_ms.clamp(1_000, METADATA_TIMEOUT_MS)
 }
 
+/// 헤더 대기가 유한(설정됨)일 때 한 번 알려준다 — QA20-CLI-001: 연결은 됐지만 응답
+/// 헤더가 안 오는 모델 서버를 기다리는 동안 아무 진행 이벤트도 없어 "멈춘 것"과
+/// 구분할 수 없었다. stdout JSON 스트림은 건드리지 않고 stderr 로만 — 데스크톱은
+/// 이미 엔진 stderr 를 warning 카드로 보여준다.
+fn note_waiting_for_first_response(limit: std::time::Duration) {
+    eprintln!(
+        "connect-engine: 모델 응답을 기다리는 중입니다 — 최대 {}초 후 실패로 처리합니다.",
+        limit.as_secs().max(1)
+    );
+}
+
 /// 응답 헤더가 한 바이트도 오지 않아 실패한 뒤의 **재시도**에서 헤더를 기다리는 상한(ms) — RC-13.
 ///
 /// 첫 시도는 설정값(기본 300초) 그대로 기다린다 — 모델을 올리는 중인 서버에 충분한 시간을 준다.
@@ -591,12 +602,15 @@ impl Provider {
             std::time::Duration::from_millis(header_wait_limit_ms(d.as_millis() as u64, self.retry_after_silence.get()))
         });
         let resp = match header_limit {
-            Some(limit) => tokio::select! {
-                r = tokio::time::timeout(limit, req.send()) => {
-                    r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis()))??
+            Some(limit) => {
+                note_waiting_for_first_response(limit);
+                tokio::select! {
+                    r = tokio::time::timeout(limit, req.send()) => {
+                        r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis()))??
+                    }
+                    _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
                 }
-                _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
-            },
+            }
             None => tokio::select! {
                 r = req.send() => r?,
                 _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
@@ -899,12 +913,15 @@ impl Provider {
             std::time::Duration::from_millis(header_wait_limit_ms(d.as_millis() as u64, self.retry_after_silence.get()))
         });
         let resp = match header_limit {
-            Some(limit) => tokio::select! {
-                r = tokio::time::timeout(limit, req.send()) => {
-                    r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis()))??
+            Some(limit) => {
+                note_waiting_for_first_response(limit);
+                tokio::select! {
+                    r = tokio::time::timeout(limit, req.send()) => {
+                        r.map_err(|_| anyhow::anyhow!("first token timeout after {}ms ({NO_RESPONSE_HEADERS})", limit.as_millis()))??
+                    }
+                    _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
                 }
-                _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
-            },
+            }
             None => tokio::select! {
                 r = req.send() => r?,
                 _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),

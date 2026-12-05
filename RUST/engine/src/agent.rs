@@ -54,7 +54,10 @@ fn phase_max_iterations(args: &crate::args::CliArgs, settings: &Settings) -> u32
 /// "이어서 실행" 을 권할 수 있는 중단인가 — 사용자가 멈췄거나 명령 자체가 거절된 것은
 /// 이어 갈 대화가 없다 (BUG-610).
 fn offers_continue(stop_reason: &str) -> bool {
-    !matches!(stop_reason, "aborted" | "unknown-command" | COMMAND_FAILED)
+    // "context-blocked" 는 압축해도 줄일 대화 이력이 없는 영구 차단 — 이미 "새 채팅을
+    // 시작하세요" 전용 안내(verdict:"block" 분기)를 띄운 뒤라, 상충하는 일반
+    // continuation 제안("계속해 주세요")을 뒤이어 띄우면 안 된다(QA 20차 F-01).
+    !matches!(stop_reason, "aborted" | "unknown-command" | "context-blocked" | COMMAND_FAILED)
 }
 
 /// `--prompt-file` 인자를 검증(절대 경로 · 비심볼릭링크 · 일반 파일 · <=64MB · BOM/UTF-16 디코딩 · 비어 있지 않음)하고 읽는다.
@@ -5222,8 +5225,18 @@ fn save_history_delta(
     }
     let ws_str = workspace.map(|p| p.to_string_lossy().into_owned());
     let active = crate::session::active_index(&v);
+    // QA20-CLI-002: 다른 프로세스가 우리 baseline(*saved_cursor) 이후 같은 활성
+    // 대화에 이미 메시지를 썼다면(동시에 같은 --session 파일을 쓰는 비정상 사용),
+    // 그 대화에 우리 턴을 이어 붙이면 "서로 못 본 질문에 답한 것처럼" 섞여 버린다
+    // — 이번 턴은 새 대화로 분리해 저장하고 경고를 남긴다(데이터 손실 없음).
+    let foreign_write = active
+        .and_then(|i| v["conversations"].get(i))
+        .and_then(|c| c.get("messages"))
+        .and_then(|m| m.as_array())
+        .map(|msgs| msgs.len().saturating_sub(leading_system_count(msgs)) > *saved_cursor)
+        .unwrap_or(false);
     let convs = v["conversations"].as_array_mut().unwrap();
-    if let Some(last) = active.and_then(|i| convs.get_mut(i)) {
+    if let Some(last) = (!foreign_write).then_some(active).flatten().and_then(|i| convs.get_mut(i)) {
         if last.is_object() {
             last["updatedAt"] = json!(chrono_now());
             // BUG-014: 커스텀 세션 파일에도 workspaceRoot 를 기록해 `sessions list --cwd` 필터가 동작하게 한다.
@@ -5243,6 +5256,12 @@ fn save_history_delta(
             msgs.extend(delta.iter().cloned());
         }
     } else {
+        if foreign_write {
+            eprintln!(
+                "connect-engine: 세션 파일 {} 이 다른 프로세스에 의해 동시에 수정되어, 이번 실행의 응답을 별도 대화로 저장했습니다.",
+                session_file.display()
+            );
+        }
         let mut rec = json!({
             "id": run_id,
             "createdAt": chrono_now(),
@@ -5889,6 +5908,18 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    /// QA 20차 F-01: `context-blocked`(contextWindow.maxTokens 영구 차단)는 이미
+    /// "새 채팅을 시작하세요" 전용 안내가 뜬 뒤라, 상충하는 일반 continuation 제안을
+    /// 또 띄우면 안 된다. 다른 중단 사유는 그대로 제안이 뜬다(회귀 방지).
+    #[test]
+    fn offers_continue_excludes_context_blocked_but_keeps_other_reasons() {
+        assert!(!offers_continue("context-blocked"));
+        assert!(!offers_continue("aborted"));
+        assert!(!offers_continue("unknown-command"));
+        assert!(offers_continue("max-iterations"));
+        assert!(offers_continue("stop"));
+    }
+
     #[test]
     fn agents_rules_found_in_cwd() {
         let dir = std::env::temp_dir().join("connect-agents-test");
@@ -5937,6 +5968,42 @@ pub(crate) mod tests {
         save_history(&file, "run-1", &history);
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(v["conversations"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// QA 20차 QA20-CLI-002 — 서로 다른 run_id(독립된 history/saved_cursor, 둘 다 "파일이
+    /// 비어 있다"고 믿는 baseline)가 같은 세션 파일에 겹쳐 쓰면, 나중에 쓰는 쪽은 상대가
+    /// 쓴 걸 자기 턴 뒤에 이어 붙이지 않고 별도 대화로 분리해야 한다(서로 못 본 질문에
+    /// 답한 것처럼 한 대화로 섞이면 안 됨 — 데이터 손실은 없어야 함).
+    #[test]
+    fn concurrent_session_writers_do_not_interleave_into_one_conversation() {
+        let dir = std::env::temp_dir().join(format!("connect-concurrent-session-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("session.json");
+
+        let history_a = vec![
+            json!({ "role": "user", "content": "A question" }),
+            json!({ "role": "assistant", "content": "A answer" }),
+        ];
+        let history_b = vec![
+            json!({ "role": "user", "content": "B question" }),
+            json!({ "role": "assistant", "content": "B answer" }),
+        ];
+        let mut cursor_a = 0usize;
+        let mut cursor_b = 0usize;
+
+        save_history_delta(&file, "run-a", &history_a, &mut cursor_a, None).unwrap();
+        // B 는 A 의 쓰기를 모른 채(자신의 stale baseline 그대로) 나중에 쓴다 — 실제
+        // 동시성 재현(파일 락은 쓰기 자체만 보호하고, 두 run 의 baseline 계산은 각자 독립).
+        save_history_delta(&file, "run-b", &history_b, &mut cursor_b, None).unwrap();
+
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let convs = v["conversations"].as_array().unwrap();
+        assert_eq!(convs.len(), 2, "서로 다른 run 의 턴이 하나의 대화로 섞이면 안 된다: {v}");
+        assert_eq!(convs[0]["messages"][0]["content"], json!("A question"));
+        assert_eq!(convs[0]["messages"][1]["content"], json!("A answer"));
+        assert_eq!(convs[1]["messages"][0]["content"], json!("B question"));
+        assert_eq!(convs[1]["messages"][1]["content"], json!("B answer"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
