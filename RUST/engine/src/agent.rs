@@ -5220,6 +5220,15 @@ impl Drop for SessionFileLock {
 }
 
 /// 대화 이력을 세션 파일에 쓴다 (락 + 델타 병합 + 쓰기 실패 시 명시적 오류 보고).
+/// 프로세스 내(이 호출 프로세스 한정) 세션 파일 캐시 — 경로별로 "마지막으로 우리가 쓴 내용
+/// + 그때의 mtime"만 보관한다. 다른 프로세스가 같은 파일을 썼으면 mtime이 달라져 자동으로
+/// 무효화된다(이 캐시는 디스크를 신뢰 가능한 진실로 계속 두고, 그걸 다시 읽는 비용만 줄인다).
+fn session_read_cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Value, std::time::SystemTime)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Value, std::time::SystemTime)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 fn save_history_delta(
     session_file: &Path,
     run_id: &str,
@@ -5238,15 +5247,35 @@ fn save_history_delta(
         let _ = std::fs::create_dir_all(parent);
     }
     let _lock = SessionFileLock::acquire(session_file);
-    let raw = std::fs::read_to_string(session_file).ok();
-    let parsed: Option<Value> = raw.as_ref().and_then(|r| serde_json::from_str(r).ok());
-    let mut v: Value = parsed.unwrap_or(Value::Null);
-    if !v.is_object() {
-        if let Some(r) = raw.as_ref() {
-            backup_unreadable_session(session_file, r);
+    // qwen-code 비교조사 후속(2026-12-05, plan/05 §3.4 점 3 "경로당 단일 writer"): 우리가 마지막으로
+    // 쓴 뒤로 이 파일을 아무도(다른 프로세스 포함) 건드리지 않았다면(mtime 비교), 방금 우리가
+    // 메모리에 들고 있던 그 내용을 그대로 재사용해 디스크 재읽기+재파싱을 건너뛴다. 외부에서
+    // 바뀌었으면(mtime 불일치) 기존처럼 그대로 다시 읽는다 — `foreign_write` 감지(QA20-CLI-002)는
+    // 이 캐시를 쓰든 안 쓰든 아래에서 항상 똑같이 `v`(디스크의 실제 최신 상태와 같은 값)를 보고 돈다.
+    let disk_mtime = std::fs::metadata(session_file).ok().and_then(|m| m.modified().ok());
+    let cache_hit = disk_mtime.and_then(|mt| {
+        session_read_cache()
+            .lock()
+            .unwrap()
+            .get(session_file)
+            .filter(|(_, cached_mt)| *cached_mt == mt)
+            .map(|(cached_v, _)| cached_v.clone())
+    });
+    let mut v: Value = match cache_hit {
+        Some(cached) => cached,
+        None => {
+            let raw = std::fs::read_to_string(session_file).ok();
+            let parsed: Option<Value> = raw.as_ref().and_then(|r| serde_json::from_str(r).ok());
+            let mut v: Value = parsed.unwrap_or(Value::Null);
+            if !v.is_object() {
+                if let Some(r) = raw.as_ref() {
+                    backup_unreadable_session(session_file, r);
+                }
+                v = json!({ "conversations": [] });
+            }
+            v
         }
-        v = json!({ "conversations": [] });
-    }
+    };
     let body = &history[leading_system_count(history)..];
     let delta: &[Value] = if body.len() > *saved_cursor {
         &body[*saved_cursor..]
@@ -5314,7 +5343,14 @@ fn save_history_delta(
     let s = serde_json::to_string_pretty(&v)?;
     if let Err(e) = std::fs::write(session_file, s) {
         eprintln!("connect-engine: 세션 저장 실패 ({}): {e}", session_file.display());
+        session_read_cache().lock().unwrap().remove(session_file);
         anyhow::bail!("세션 저장 실패 ({}): {e}", session_file.display());
+    }
+    // 방금 쓴 내용 + 그 시점의 mtime 을 다음 호출(이 프로세스 안)이 재사용할 수 있게 적어 둔다.
+    if let Some(mt) = std::fs::metadata(session_file).ok().and_then(|m| m.modified().ok()) {
+        session_read_cache().lock().unwrap().insert(session_file.to_path_buf(), (v, mt));
+    } else {
+        session_read_cache().lock().unwrap().remove(session_file);
     }
     *saved_cursor = body.len();
     crate::session::clear_turns_in_flight(session_file);
@@ -6067,6 +6103,39 @@ pub(crate) mod tests {
             mtime_after_first_save, mtime_after_noop_save,
             "추가된 메시지가 없는데 파일이 다시 쓰였다(불필요한 전체 재작성)"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// qwen-code 비교조사 후속(2026-12-05, plan/05 §3.4 점 3) — 프로세스 내 세션 캐시이 mtime이
+    /// 바뀐(= 우리 모르게 파일이 바뀐) 경우를 맹신하지 않고 반드시 디스크를 다시 읽어야 한다.
+    #[test]
+    fn save_history_delta_falls_back_to_disk_when_the_file_changed_behind_the_cache() {
+        let dir = std::env::temp_dir().join(format!("connect-cache-fallback-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("session.json");
+
+        let history_a = vec![json!({ "role": "user", "content": "first" })];
+        let mut cursor_a = 0usize;
+        save_history_delta(&file, "run-1", &history_a, &mut cursor_a, None).unwrap();
+
+        // 캐시가 우리 쓰기를 기억한 "직후", 다른 무언가가(여기선 테스트가 직접) 파일을 건드린다 —
+        // mtime이 바뀌므로 다음 호출은 캐시를 못 믿고 디스크를 다시 읽어야 한다.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, "{\"conversations\":[{\"id\":\"external\",\"messages\":[{\"role\":\"user\",\"content\":\"EXTERNAL_WRITE\"}]}]}").unwrap();
+
+        let history_b = vec![
+            json!({ "role": "user", "content": "first" }),
+            json!({ "role": "assistant", "content": "second" }),
+        ];
+        save_history_delta(&file, "run-1", &history_b, &mut cursor_a, None).unwrap();
+
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let convs = v["conversations"].as_array().unwrap();
+        // 외부에서 바뀐 내용("EXTERNAL_WRITE")이 캐시에 가려 사라지면 안 된다.
+        let has_external_content = convs
+            .iter()
+            .any(|c| c["messages"].as_array().into_iter().flatten().any(|m| m["content"] == json!("EXTERNAL_WRITE")));
+        assert!(has_external_content, "캐시가 외부 변경을 덮어써서 날렸다: {v}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
