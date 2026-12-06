@@ -357,6 +357,17 @@ pub async fn run_hooks(
     // 전엔 하나씩 끝나길 기다리던 것을 `JoinSet` 으로 함께 돌린다(총 소요 = 가장 느린 훅 하나).
     // `"async": true` 훅은 기다리지 않고 떼어 낸다(로깅/알림용 — 실패는 로그로만).
     // 경고 카드는 정의 순서대로 낸다.
+    // 25차 QA(2026-12-06, TEST-M1): `spawn_blocking` 자체는 `run_hooks` 를 막지 않지만, 이걸
+    // 맨 OS 스레드(`std::thread::spawn`)로 바꿔 보니 — 턴이 끝나고 `main.rs` 가 `std::process::
+    // exit` 로 곧장 종료할 때 그 새 스레드가 **스케줄링될 틈도 없이**(자식 프로세스를 띄우기도
+    // 전에) 함께 죽어, 비동기 훅이 "느리게 끝난다"가 아니라 "아예 실행 안 된다"로 더 나빠졌다
+    // (실측: 15초 훅의 표시 파일이 영원히 생기지 않음). 그대로 `spawn_blocking` 을 쓴다 — 대신
+    // `main.rs` 가 `Runtime` 을 무기한 기다리며 드롭하지 않고 `shutdown_timeout` 으로 짧게만
+    // 기다리게 고친다(아래 참조). 실측으로 확인한 한계: 이 콘솔에 붙은 자식 프로세스는 부모가
+    // `std::process::exit` 로 종료하면 (코드 주석이 가정했던 "Windows 는 부모가 죽어도 자식을
+    // 거두지 않는다" 와 달리) **함께 끊긴다** — 그래서 `shutdown_timeout` 유예(기본 2초) 안에
+    // 끝나는 짧은 알림/로깅 훅만 완료가 보장되고, 그보다 느린 훅은 유예가 끝나면 끊길 수 있다.
+    // "무기한 기다린다"는 원래 버그보다는 훨씬 낫지만 "언젠가는 끝난다"는 보장은 아니다.
     let mut set = tokio::task::JoinSet::new();
     for (index, hook) in approved.into_iter().enumerate() {
         let (vars, workspace) = (vars.clone(), ctx.workspace.to_path_buf());
@@ -716,6 +727,132 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(dir.join("async.txt").exists(), "the async hook must still run to completion in the background");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 25차 QA(2026-12-06, TEST-M1): `run_hooks` 자체는 비동기 훅을 안 기다리지만, 이 테스트처럼
+    /// 별도 `Runtime` 을 만들어 쓰는(= 실제 `main.rs` 와 같은) 상황에서 그냥 `Runtime` 을 드롭하면
+    /// tokio 기본 동작상 블로킹 풀의 미완료 작업이 끝나길 **무기한** 기다린다 — `connect-engine.exe`
+    /// 가 느린 비동기 훅(알림 등)만큼 프로세스 종료 자체가 늦어졌다(실측: CLI 왕복 2초 + 비동기 훅
+    /// 15초 = 17초).
+    ///
+    /// 첫 수정(맨 OS 스레드로 띄우기)은 더 나빴다 — 턴이 짧게 끝나면 그 스레드가 **스케줄링될
+    /// 틈도 없이**(자식 프로세스를 띄우기도 전에) 프로세스 종료와 함께 죽어, 비동기 훅이 "느리게
+    /// 끝난다"가 아니라 "아예 실행 안 된다"로 퇴보했다(실측: 15초 훅의 표시 파일이 영원히 생기지
+    /// 않음). 올바른 수정은 `spawn_blocking` 은 그대로 두고, `Runtime` 을 무기한 드롭하는 대신
+    /// `shutdown_timeout` 으로 **짧게 상한을 두고** 기다리는 것.
+    ///
+    /// 주의 — "유예가 끝나면 그 훅은 끊긴다"가 실제 동작이다(실측: 콘솔에 붙은 자식 프로세스는
+    /// 부모가 `std::process::exit` 로 끝나면 함께 끊긴다 — "부모가 죽어도 독립적으로 끝까지
+    /// 돈다"가 아니다). 그래서 유예보다 **짧은** 훅은 확실히 끝나고, 유예보다 **긴** 훅은 그
+    /// 유예 안에서는 끊겼다는 것만 확인한다(그 이상 "결국엔 끝난다"는 보장하지 않는다 — 원래
+    /// 버그의 "무기한 대기"보다는 훨씬 낫다는 것만 보장한다).
+    #[test]
+    fn shutdown_timeout_bounds_the_wait_and_lets_a_hook_shorter_than_the_grace_period_finish() {
+        let dir = std::env::temp_dir().join(format!("connect-execgate-rtdrop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control = dir.join("control.json");
+        // 유예(아래 300ms)보다 짧은 훅 — 끊기지 않고 그 안에 끝나야 한다.
+        let mut quick = crate::hooks::HookDef {
+            event: crate::hooks::USER_PROMPT_SUBMIT.into(),
+            command: if cfg!(windows) {
+                "Set-Content -Path quick.txt -Value done".into()
+            } else {
+                "echo done > quick.txt".into()
+            },
+            origin: crate::hooks::HookOrigin::User,
+            ..Default::default()
+        };
+        quick.run_async = true;
+        let hooks = crate::hooks::HookExecutor::new(vec![quick]);
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let elapsed_inside = rt.block_on(async {
+            let mut gate = ExecGate::with_store(ExecTrust::load_from(dir.join("exec-trust.json")));
+            let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
+            let mut queue = crate::p16_admission::PromptQueue::new();
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let started = std::time::Instant::now();
+            let run = run_hooks(
+                &mut gate,
+                &mut renderer,
+                &ctx(&dir, &control, false, None),
+                &hooks,
+                crate::hooks::USER_PROMPT_SUBMIT,
+                None,
+                &json!({ "prompt": "p" }),
+                &cancel_rx,
+                &mut queue,
+                &cancel_tx,
+            )
+            .await;
+            assert_eq!(run.ran, 1);
+            started.elapsed()
+        });
+        assert!(elapsed_inside < Duration::from_millis(500), "run_hooks itself must return immediately: {elapsed_inside:?}");
+
+        // 실제 `main.rs` 와 같은 모양·같은 유예(2초) — PowerShell 자체 기동 지연(실측 ~0.5~0.7초)
+        // 때문에 명령이 비어 있어도 유예가 너무 짧으면 끝나기 전에 끊길 수 있다. 빠른 훅은 이
+        // 유예 안에 실제로 끝난다(완료를 보장하는 사례).
+        let shutdown_started = std::time::Instant::now();
+        rt.shutdown_timeout(Duration::from_secs(2));
+        let shutdown_elapsed = shutdown_started.elapsed();
+        assert!(shutdown_elapsed < Duration::from_secs(2), "shutdown_timeout took too long: {shutdown_elapsed:?}");
+        assert!(dir.join("quick.txt").exists(), "a hook shorter than the grace period must finish inside it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 위 시험의 짝 — 유예보다 **느린** 훅은 그 유예 안에서 끊긴다는 것(= 더는 무기한 기다리지
+    /// 않는다는 것)을 확인한다. "결국엔 끝난다"는 보장하지 않으므로 그 이상은 확인하지 않는다.
+    #[test]
+    fn shutdown_timeout_cuts_off_a_hook_slower_than_the_grace_period_instead_of_hanging() {
+        let dir = std::env::temp_dir().join(format!("connect-execgate-rtdrop-slow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control = dir.join("control.json");
+        let mut slow = crate::hooks::HookDef {
+            event: crate::hooks::USER_PROMPT_SUBMIT.into(),
+            command: if cfg!(windows) {
+                "Start-Sleep -Seconds 5; Set-Content -Path slow.txt -Value done".into()
+            } else {
+                "sleep 5; echo done > slow.txt".into()
+            },
+            origin: crate::hooks::HookOrigin::User,
+            ..Default::default()
+        };
+        slow.run_async = true;
+        let hooks = crate::hooks::HookExecutor::new(vec![slow]);
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut gate = ExecGate::with_store(ExecTrust::load_from(dir.join("exec-trust.json")));
+            let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
+            let mut queue = crate::p16_admission::PromptQueue::new();
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let run = run_hooks(
+                &mut gate,
+                &mut renderer,
+                &ctx(&dir, &control, false, None),
+                &hooks,
+                crate::hooks::USER_PROMPT_SUBMIT,
+                None,
+                &json!({ "prompt": "p" }),
+                &cancel_rx,
+                &mut queue,
+                &cancel_tx,
+            )
+            .await;
+            assert_eq!(run.ran, 1);
+        });
+        assert!(!dir.join("slow.txt").exists(), "the 5s hook must not have finished yet right after block_on returns");
+
+        let shutdown_started = std::time::Instant::now();
+        rt.shutdown_timeout(Duration::from_secs(2));
+        let shutdown_elapsed = shutdown_started.elapsed();
+        assert!(
+            shutdown_elapsed < Duration::from_secs(3),
+            "shutdown_timeout must not wait for the full 5s hook: {shutdown_elapsed:?}"
+        );
+        assert!(!dir.join("slow.txt").exists(), "shutdown_timeout's bound must actually have cut the wait short");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

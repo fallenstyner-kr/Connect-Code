@@ -12,6 +12,100 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-12-06 (v1.1.9 → v1.1.10 · `QA-종합-2026-12-06-전체점검-25차.md` TEST-M1 수정)**:
+  사용자가 "실제 로컬서버 점검 진행후 전체 개선 진행"이라고 지시했다. 먼저 실제 로컬 모델
+  서버(llama.cpp, `127.0.0.1:8000`, `qwen_3.8`, 인증 없음, 사용자 config.json 기준)가 지금
+  실행 중임을 확인하고, 샌드박스 작업공간에서 CLI(`dist/connect-engine.exe`)로 실제 왕복 2건
+  (write_file 생성·확인, edit_file 버그 수정)을 직접 실행해 전부 정상 동작을 확인했다(코드
+  변경 없이). 이어서 24차 보고서 §6 "미검증" 중 CLI만으로 실측 가능한 3건을 점검했다.
+  - **mid-stream 연결 끊김**: Node 모의 서버로 SSE 중간에 소켓을 강제로 끊어 실측 — 패닉·행
+    없이 2초 안에 `error decoding response body`로 깨끗이 종료. **결함 없음.**
+  - **MCP 전송 풀 재사용**: `agent_manager::tests::repeated_sub_agent_mcp_setups_spawn_the_
+    server_once_and_reuse_it`가 이미 **실제** PowerShell stdio 프로세스로 "서버 1회 스폰 + 5회
+    재사용(같은 PID)"을 검증하고 있음을 확인(24차가 "미검증"이라 적은 건 과하게 보수적인
+    평가였다) — 재실행만으로 재확인. **결함 없음, 코드 변경 없음.**
+  - **hooks.json `"async":true` 블랙박스**: 기존 단위시험(`exec_gate::tests::matching_hooks_
+    run_concurrently_and_async_hooks_do_not_block`)은 재확인 통과했지만, **실제 `dist/
+    connect-engine.exe`를 PowerShell로 직접 실행**(Git Bash 는 `/hooks` 같은 `/`로 시작하는
+    인자를 `C:/Program Files/Git/hooks...`로 자동 변환해 버려 이 재현에 쓸 수 없었다 — 이건
+    테스트 도구 문제였고 실제 사용자는 PowerShell/cmd 로 실행하므로 제품 결함 아님)해 15초
+    걸리는 비동기 훅 하나를 등록하고 실측한 결과, **CLI 프로세스 전체 종료가 17초 걸렸다**
+    (모델 왕복 ~2초 + 비동기 훅 15초를 그대로 더한 시간 — "비동기라 안 기다린다"는 설계
+    의도와 반대).
+    - **원인(`exec_gate.rs::run_hooks`)**: `"async":true` 훅을 `tokio::task::spawn_blocking`로
+      띄웠다. `run_hooks` 자체는 이 작업을 `join`하지 않아 함수 호출만 보면 안 기다리는 게
+      맞지만, `main.rs`가 끝에서 `rt.block_on(...)` 이 반환한 뒤 `Runtime`을 드롭할 때 — tokio
+      기본 동작상 **블로킹 풀의 미완료 작업이 끝나길 기다린다** — 그래서 CLI 를 감싼
+      스크립트/CI 입장에서는 프로세스 종료 자체가 느린 비동기 훅만큼 늦어진다. 기존 단위시험이
+      이걸 못 잡은 건 `#[tokio::test]` 안에서 `run_hooks` 반환만 보고 끝났고, 실제 프로세스처럼
+      `Runtime`을 드롭하는 과정을 거치지 않기 때문이다.
+    - **첫 수정 시도(폐기)**: 비동기 훅을 tokio 블로킹 풀이 아니라 맨 OS 스레드(`std::thread::
+      spawn`)로 띄우면 `Runtime` 드롭이 그 작업을 안 기다리게 된다 — 그런데 실측해 보니, 턴이
+      짧게 끝나면(모델 응답이 빨라서) 그 새 스레드가 **스케줄링될 틈도 없이**(자식 프로세스를
+      띄우기도 전에) 프로세스 종료와 함께 죽어, 비동기 훅이 "느리게 끝난다"가 아니라 "아예
+      실행 안 된다"로 **더 나빠졌다**(실측: `dist/connect-engine.exe` 로 15초 훅을 등록하고
+      실제 CLI 를 돌려 보니, 24초가 지나도 표시 파일이 생기지 않음 — 반면 `run_hooks` 만 보는
+      단위시험은 테스트 프로세스 자체가 끝나지 않아 이 증상을 가리고 있었다). 이 과정에서
+      `Set-Content` 로 자식 프로세스를 만들어도 **부모(엔진)가 `std::process::exit` 로 끝나면
+      그 자식도 함께 끊긴다**는 것도 실측으로 확인했다(이 프로젝트의 MCP 자식 정리 주석이
+      가정한 "Windows 는 부모가 죽어도 자식을 거두지 않는다"가 이 콘솔 환경에선 맞지 않았다).
+    - **최종 수정**: `spawn_blocking` 은 그대로 두고, `main.rs` 가 `Runtime` 을 무기한 드롭하는
+      대신 **`rt.shutdown_timeout(Duration::from_secs(2))`** 로 짧게 상한을 두고 기다리게 고쳤다.
+      보통의 빠른 알림/로깅 훅(설계 의도상 맞는 쓰임, PowerShell 자체 기동 지연만으로도
+      실측 ~0.5~0.7초 걸림)은 이 유예 안에 실제로 끝난다. 유예보다 느린 훅은 유예가 끝나면
+      끊긴다(그 이상 "결국엔 끝난다"는 보장하지 않는다) — 그래도 원래 버그의 "무기한 대기"보다는
+      훨씬 낫다.
+    - **회귀 시험**: `exec_gate.rs` 에 2개 신설 —
+      `shutdown_timeout_bounds_the_wait_and_lets_a_hook_shorter_than_the_grace_period_finish`
+      (유예보다 짧은 훅은 실제로 끝남을 확인) ·
+      `shutdown_timeout_cuts_off_a_hook_slower_than_the_grace_period_instead_of_hanging`
+      (유예보다 긴 훅은 유예 안에서 끊김을 확인, 무기한 대기로 되돌아가지 않음). 둘 다 수정
+      전(그냥 `drop(rt)`)으로 되돌려 실패를 직접 확인한 뒤 다시 고쳐 통과시켰다 — "고치나 안
+      고치나 같이 통과하는" 가짜 테스트가 아님을 확인.
+    - **검증**: `cargo build --workspace` EXIT 0. `cargo test -p connect-engine --lib` 1100/1100
+      전부 통과(기존 `mcp::tests::a_configured_per_server_timeout_is_honored_...` flaky 포함,
+      이번 실행에서는 우연히 같이 통과). `exec_gate::` 전체 9건 재실행 통과. 실제 `dist/
+      connect-engine.exe`(v1.1.10, release)로 15초 비동기 훅 + 동기 훅을 등록하고 실측 —
+      CLI 프로세스 전체 종료가 7.8초(모델 왕복 ~5~6초 + 유예 최대 2초)로, 수정 전 17초보다
+      뚜렷이 짧아졌고 동기 훅은 그대로 완료됨을 확인.
+    - **파일**: `RUST/engine/src/exec_gate.rs`(수정 + 신규 시험 2건), `RUST/engine/src/main.rs`
+      (`rt` 드롭을 `shutdown_timeout` 으로), `RUST/Cargo.toml`/`Cargo.lock`
+      (버전 1.1.9 → 1.1.10), `RUST/codemap.md`.
+  - 커밋은 사용자가 "커밋"이라고 지시하기 전까지 하지 않는다. 이 라운드 코드 변경은
+    `exec_gate.rs`·`main.rs` 두 건뿐이며 나머지 두 항목(mid-stream 연결 끊김, MCP 전송 풀)은
+    실측 재확인(코드 변경 없음)이다.
+
+- **2026-12-06 (v1.1.8 → v1.1.9 · `QA-종합-2026-12-06-전체점검-23차.md` TEST-01 수정)**:
+  사용자가 "Report/QA-종합-2026-12-06-전체점검-23차.md 읽고 개선 진행"이라고 지시했다. 이
+  보고서는 v1.1.8을 코드 수정 없이 순수 실측(단위/통합 전체 + CLI 직접 실행 + Desktop CDP
+  실조작 + 실제 로컬 모델)만으로 검증한 결과다 — **크래시 0건, 행(hang) 0건, 이전 라운드
+  수정(BUG-001/002/003/005, QA21-CLI-001, Phase 15) 전부 재확인 통과**, P0/P1 신규 결함 없음.
+  유일한 실행 가능 항목은 TEST-01(테스트 타이밍/예산 충돌, 실제 버그 아님) 하나였고, 나머지
+  (680px 리사이즈 직접 확인, 내용 검색 Enter 자동화 확인)는 "코드는 이미 맞게 돼 있는데 이번
+  세션의 자동화 도구로는 직접 확인하지 못했다"는 **검증 한계**이지 결함이 아니라서 코드 변경
+  없음.
+  - **`TEST-01`(`tools::tests::item8_apply_agent_merge_waits_for_a_still_running_background_delegate_to_land`)
+    — 실측으로 원인 확정, 예산 상향**: 보고서가 격리 실행 3/3 재현(우연한 flaky 아님)과 함께
+    원인을 정확히 짚었다 — 이 테스트는 실제 `git` 하위 프로세스를 여러 번 스폰하는
+    `WorktreeManager`(worktree add → status → add → commit)를 그대로 거치는데, 이 머신에서
+    `git` 프로세스 1회 스폰이 ~1초 걸려(`git --version` 단독 실측 965~1049ms) 전체 배경 위임이
+    끝나는 데 약 14.5초가 걸렸다. 반면 `apply_agent_merge`(`tools.rs`)가 "아직 끝나지 않은
+    백그라운드 위임을 짧게 기다려 보는" 폴링 예산은 **10초**였어서, 위임이 끝나기 직전에
+    테스트가 먼저 `pending`을 받아 실패했다. 보고서가 제시한 세 선택지(① 예산 상향 ② 테스트
+    fake runner sleep 단축 ③ 방치) 중 **①을 택했다**: ②는 테스트의 현실성(실제 git 왕복
+    시간을 흉내내는 것이 이 테스트의 목적)을 깎아 증상만 가리는 것이고, ③은 10초 예산이
+    실제로도 느린 `git`/디스크 환경의 사용자에게 똑같이 짧을 수 있다는 가능성을 남긴다 —
+    예산을 올리는 쪽이 테스트의 현실성도 지키고 실제 사용자 경험(거의 다 끝난 위임을 한
+    호출에서 병합해 주는 편의)도 개선한다. `tools.rs`의 `apply_agent_merge` 폴링 데드라인을
+    `Duration::from_secs(10)` → `Duration::from_secs(20)`로 상향(관찰된 14.5초에 ~5.5초 여유).
+    실패해도 치명적이지 않았던 경로였다는 점은 그대로다(`pending`을 받으면 호출부가 다시
+    부르면 됨) — 이번 수정은 그 "다시 불러야 하는" 빈도를 줄이는 것.
+  - **검증**: 수정한 테스트를 `--test-threads=1`로 **격리 3회 연속 실행 → 3/3 통과**
+    (16.49~16.89초, 20초 예산 안에 여유 있게 들어옴). `cargo test -p connect-engine --lib`
+    전체 → 1097 passed / 1 failed(`mcp::tests::a_configured_per_server_timeout_is_honored_...`
+    — 23차 보고서의 `TEST-02`, 기존부터 있던 무관한 flaky, 이번 수정과 무관). `TEST-01`이
+    실패 목록에서 사라졌음을 확인. 버전 1.1.8 → 1.1.9.
+
 - **2026-12-05 (v1.1.7 → v1.1.8 · plan/02·03·04 잔여 항목 — 엔진 코어, 안전 구현분)**:
   "22차 보고서 P2(BUG-003)·P3(BUG-004~006) 개선 진행 / plan/00~07의 나머지 미구현·부분구현
   항목(doc01 실제 병렬 실행 배선, doc02 A.2/A.3/B.3, doc03·04·06·07 잔여분) 개선 진행" 지시의

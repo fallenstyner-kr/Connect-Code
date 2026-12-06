@@ -2441,9 +2441,16 @@ pub fn execute(
             // ParallelAgentTaskStore 에 기록된다 — apply_agent_merge(task_ids=[...]) 가 아직
             // 돌고 있는 그 id를 그 순간에 지정하면 "없음"으로 보여, 나중에 완료돼도 자동으로
             // 다시 병합되지 않는 경쟁이 생겼다. 지정한 task_ids 중 아직 안 보이는 게 있고 백그라운드
-            // 위임이 실제로 돌고 있으면, 짧게(최대 10초, 300ms 간격) 다시 읽어 그 사이 끝나면 같은
+            // 위임이 실제로 돌고 있으면, 짧게(최대 20초, 300ms 간격) 다시 읽어 그 사이 끝나면 같은
             // 호출에서 병합한다 — 그래도 안 끝나면 "No matching" 침묵 대신 `pending` 으로 알려
             // 다시 호출하게 한다.
+            // 23차 QA(2026-12-06, TEST-01) — 10초였을 때 느린 머신(`git` 프로세스 스폰이 ~1초/회)에서
+            // `WorktreeManager`의 worktree add → status → add → commit 네 번의 `git` 호출만으로
+            // 예산을 다 써, 실제로는 끝나가는 위임도 `pending`으로 떨어졌다(단위시험
+            // `item8_apply_agent_merge_waits_for_a_still_running_background_delegate_to_land`에서
+            // 격리 실행 3/3 재현). `pending` 자체가 치명적 실패는 아니지만(호출부가 다시 부르면
+            // 되므로), 이 대기가 "거의 다 됐으면 한 번에 끝내준다"는 원래 의도를 지키려면 실제
+            // git 비용에 맞는 여유가 필요하다.
             let mut pending: Vec<String> = Vec::new();
             if !all {
                 pending = ids
@@ -2452,7 +2459,7 @@ pub fn execute(
                     .cloned()
                     .collect();
                 if !pending.is_empty() && running_background_jobs() > 0 {
-                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let deadline = Instant::now() + Duration::from_secs(20);
                     while !pending.is_empty() && running_background_jobs() > 0 && Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(300));
                         branches = load_branches(&ids);

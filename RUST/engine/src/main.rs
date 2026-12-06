@@ -15,31 +15,37 @@
 use connect_engine::{agent, args, config, doctor, i18n, provider, session, webview};
 
 fn main() {
-    let code = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => match rt.block_on(run(cli_args_lossy())) {
-            // 실행이 오류로 끝났으면 1, 모델 치환 미허용이면 2, 정상 종료는 0.
-            Ok(()) => {
-                if agent::RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
-                    1
-                } else if agent::RUN_MODEL_MISMATCH.load(std::sync::atomic::Ordering::SeqCst) {
-                    2
-                } else {
-                    0
-                }
-            }
-            Err(e) => {
-                eprint!("{}\n", i18n::localize(&e.to_string()));
-                1
-            }
-        },
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
         Err(e) => {
             eprint!("runtime: {e}\n");
+            std::process::exit(1);
+        }
+    };
+    let code = match rt.block_on(run(cli_args_lossy())) {
+        // 실행이 오류로 끝났으면 1, 모델 치환 미허용이면 2, 정상 종료는 0.
+        Ok(()) => {
+            if agent::RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
+                1
+            } else if agent::RUN_MODEL_MISMATCH.load(std::sync::atomic::Ordering::SeqCst) {
+                2
+            } else {
+                0
+            }
+        }
+        Err(e) => {
+            eprint!("{}\n", i18n::localize(&e.to_string()));
             1
         }
     };
+    // 25차 QA(2026-12-06, TEST-M1): 그냥 `rt` 를 드롭하면(스코프를 벗어나며) tokio 기본 동작상
+    // 블로킹 풀의 미완료 작업(`"async":true` 훅 — `exec_gate.rs` 참조)이 끝나길 **무기한** 기다려,
+    // 느린 비동기 훅만큼 CLI 프로세스 종료 자체가 늦어졌다(실측: 15초 훅 → 종료까지 17초).
+    // `shutdown_timeout` 으로 짧게만 기다린다 — 보통의 빠른 알림/로깅 훅(설계 의도상 이게
+    // 맞는 쓰임)은 이 안에 끝난다. 실측 확인: 이 유예를 넘기면 그 훅의 자식 프로세스는(콘솔에
+    // 붙어 있어 부모 종료와 함께 끊긴다 — 독립 생존을 보장하지 않는다) 끝까지 못 갈 수 있다 —
+    // "완료를 보장"하진 않지만 원래 버그(무기한 대기)보다는 훨씬 낫다.
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
     // SH-08(코드감사 2026-12-01): `--daemon`이 아니든 턴마다 재기동하는 데몬이든, 스킬이
     // 띄운 MCP 자식이 엔진 종료 뒤에도 떠 있을 수 있었다(Windows 는 부모가 죽어도 자식을
     // 자동으로 거두지 않는다) — 종료 전에 정리한다.
