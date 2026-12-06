@@ -428,6 +428,14 @@ struct PreFileState {
     bytes: Option<Vec<u8>>,
 }
 
+/// plan/02 §3 A.2: Git 저장소 고속 변경 추적용 실행 전 상태.
+/// clean 상태였던 tracked 파일은 디스크에서 읽지 않고, 실행 후 바뀐 파일만 `git show HEAD:<rel>`로 복원한다.
+#[derive(Debug, Clone)]
+struct GitPreSnapshot {
+    head_oid: String,
+    dirty_paths: HashSet<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspacePreSnapshot {
     files: std::collections::BTreeMap<String, PreFileState>,
@@ -439,6 +447,8 @@ pub struct WorkspacePreSnapshot {
     open_files: Vec<(String, Option<String>)>,
     /// 이 시각 뒤의 변경은 이 명령이 한 것이 아니다(중단 복구에서만 쓴다 — 명령은 그 전에 끝났다).
     cutoff: Option<SystemTime>,
+    /// Git 저장소 고속 추적 경로로 캡처되었으면 `Some`.
+    git_fast: Option<GitPreSnapshot>,
 }
 
 /// 실행 중인 셸 명령의 실행 전 상태를 담는 파일 이름 머리말.
@@ -522,6 +532,7 @@ fn decode_inflight(raw: &[u8]) -> Option<(InflightHeader, WorkspacePreSnapshot)>
         },
         open_files: header.open_files.clone(),
         cutoff: Some(from_epoch_ms(header.cutoff_ms)),
+        git_fast: None,
     };
     Some((header, pre))
 }
@@ -543,16 +554,129 @@ struct WalkEntry {
     mtime_nanos: u128,
 }
 
+/// plan/02 §3 A.2: 명령이 `.git` 내부나 HEAD/인덱스를 직접 변이할 가능성이 있으면
+/// Git 고속 경로 대신 기존 전체 스냅샷 폴백을 사용한다.
+fn command_mutates_git_state(command: &str) -> bool {
+    let lower = command.to_lowercase();
+    if lower.contains(".git") {
+        return true;
+    }
+    let mutating_subcmds = [
+        "checkout", "switch", "reset", "rebase", "merge", "cherry-pick", "revert",
+        "clean", "stash", "commit", "am", "apply", "restore", "rm", "mv", "pull",
+        "fetch", "branch", "tag", "filter-", "gc", "worktree", "submodule", "add",
+        "init", "clone",
+    ];
+    let tokens: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '\'' | '"'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let is_git = *tok == "git" || tok.ends_with("/git") || tok.ends_with("\\git") || *tok == "git.exe";
+        if !is_git {
+            continue;
+        }
+        // `git -C dir <subcmd>` 같은 옵션을 건너뛰고 실제 부명령 검사
+        for next in tokens.iter().skip(idx + 1).take(6) {
+            if next.starts_with('-') {
+                continue;
+            }
+            if mutating_subcmds.iter().any(|m| *next == *m || next.starts_with(m)) {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+/// `git status --porcelain=v1 -z -uall` NUL 구분 출력을 `(rel_path, [x, y])` 목록으로 파싱한다.
+fn parse_git_porcelain_z(raw: &[u8]) -> Vec<(String, [u8; 2])> {
+    let mut out = Vec::new();
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(rec) = parts.next() {
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        let xy = [rec[0], rec[1]];
+        let path = String::from_utf8_lossy(&rec[3..]).replace('\\', "/");
+        if !path.is_empty() {
+            out.push((path, xy));
+        }
+        // Rename('R') / Copy('C') 레코드는 직후에 원본 경로가 NUL 구분자로 1개 더 온다.
+        if matches!(xy[0], b'R' | b'C') || matches!(xy[1], b'R' | b'C') {
+            let _ = parts.next();
+        }
+    }
+    out
+}
+
+/// 작업공간이 독립 Git 저장소(최상위 루트 일치 + 유효 HEAD)이면 `(head_oid, dirty_entries)`를 반환한다.
+fn git_fast_status(workspace: &Path) -> Option<(String, Vec<(String, [u8; 2])>)> {
+    if !workspace.join(".git").exists() {
+        return None;
+    }
+    let git = crate::safe_git::SafeGit::new(workspace);
+    let top_out = git.command().args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    if !top_out.status.success() {
+        return None;
+    }
+    let top_str = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    let canon_ws = std::fs::canonicalize(workspace).ok()?;
+    let canon_top = std::fs::canonicalize(Path::new(&top_str)).ok()?;
+    if canon_ws != canon_top {
+        return None;
+    }
+    let head_out = git.command().args(["rev-parse", "--verify", "HEAD"]).output().ok()?;
+    if !head_out.status.success() {
+        return None;
+    }
+    let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    if head_oid.is_empty() {
+        return None;
+    }
+    let st_out = git
+        .command()
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .ok()?;
+    if !st_out.status.success() {
+        return None;
+    }
+    Some((head_oid, parse_git_porcelain_z(&st_out.stdout)))
+}
+
+fn git_show_head_bytes(workspace: &Path, rel: &str) -> Option<Vec<u8>> {
+    let git = crate::safe_git::SafeGit::new(workspace);
+    let out = git
+        .command()
+        .args(["show", &format!("HEAD:{rel}")])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() > MAX_SNAPSHOT_BYTES {
+        return None;
+    }
+    Some(out.stdout)
+}
+
 /// 작업공간 파일 목록. `limit` 을 넘으면 `false` — 호출자는 그 목록으로 아무것도 추정하지 않는다.
 ///
-/// plan/02 §A.3(2026-12-05): 수동 재귀 `std::fs::read_dir` 를 `ignore::WalkBuilder` 기반으로
-/// 바꿨다 — `BASH_SKIP_DIRS` 8개 이름은 그대로 바닥으로 유지하면서(`.gitignore` 가 없는
-/// 워크스페이스에서도 동일 보장), 그 위에 실제 `.gitignore`/`.git/info/exclude` 가 가리키는
-/// 디렉터리(예: 사용자가 직접 추가한 커스텀 빌드/캐시 폴더)까지 함께 건너뛴다. 걸러낸 디렉터리는
-/// `filter_entry` 로 하위 디스크 진입 자체를 막아 순회량을 줄인다 — Undo 스냅샷·Diff 대상에서
-/// gitignore 된 내용을 빼는 것은 의도된 동작이다(이미 8개 하드코딩 이름도 같은 전제였다).
+/// plan/02 §A.3(2026-12-06): `ignore::WalkBuilder::build_parallel()` 병렬 순회로 대형 비-Git
+/// 워크스페이스에서도 `BASH_SKIP_DIRS` + `.gitignore` 가지치기를 유지하면서 순회 속도를 높인다.
 fn walk_workspace_for_bash(root: &Path, limit: usize, out: &mut Vec<WalkEntry>) -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2);
+    let root_owned = root.to_path_buf();
+    let count = AtomicUsize::new(0);
+    let overflow = AtomicBool::new(false);
+    let collected: Mutex<Vec<WalkEntry>> = Mutex::new(Vec::new());
+
     let walker = ignore::WalkBuilder::new(root)
+        .threads(threads)
         .hidden(false)
         .git_ignore(true)
         .git_global(false)
@@ -560,42 +684,65 @@ fn walk_workspace_for_bash(root: &Path, limit: usize, out: &mut Vec<WalkEntry>) 
         .require_git(false) // .git 없이 .gitignore 만 있어도(예: 아직 초기화 전인 작업공간) 적용한다.
         .follow_links(false)
         .filter_entry(|e| e.depth() == 0 || !BASH_SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()))
-        .build();
-    for result in walker {
-        let Ok(entry) = result else { continue };
-        if entry.depth() == 0 {
-            continue; // 워크스페이스 루트 자신.
-        }
-        let path = entry.path();
-        // SH-04(코드감사 2026-12-01): Windows NTFS Junction은 `file_type().is_symlink()`로
-        // 안 잡힌다 — `crate::tools::is_symlink_or_junction`로 둘 다 걸러낸다.
-        if entry.path_is_symlink() || crate::tools::is_symlink_or_junction(path) {
-            continue;
-        }
-        let Some(ft) = entry.file_type() else { continue };
-        if !ft.is_file() {
-            continue;
-        }
-        if out.len() >= limit {
-            return false;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let mtime_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        if let Ok(rel) = path.strip_prefix(root) {
-            out.push(WalkEntry {
-                rel: rel.to_string_lossy().replace('\\', "/"),
-                path: path.to_path_buf(),
-                len: meta.len(),
-                mtime_nanos,
-            });
-        }
+        .build_parallel();
+
+    walker.run(|| {
+        let root_ref = &root_owned;
+        let count_ref = &count;
+        let overflow_ref = &overflow;
+        let collected_ref = &collected;
+        Box::new(move |result| {
+            if overflow_ref.load(Ordering::Relaxed) {
+                return ignore::WalkState::Quit;
+            }
+            let Ok(entry) = result else {
+                return ignore::WalkState::Continue;
+            };
+            if entry.depth() == 0 {
+                return ignore::WalkState::Continue;
+            }
+            let path = entry.path();
+            if entry.path_is_symlink() || crate::tools::is_symlink_or_junction(path) {
+                return ignore::WalkState::Continue;
+            }
+            let Some(ft) = entry.file_type() else {
+                return ignore::WalkState::Continue;
+            };
+            if !ft.is_file() {
+                return ignore::WalkState::Continue;
+            }
+            if count_ref.fetch_add(1, Ordering::Relaxed) >= limit {
+                overflow_ref.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
+            let Ok(meta) = entry.metadata() else {
+                return ignore::WalkState::Continue;
+            };
+            let mtime_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            if let Ok(rel) = path.strip_prefix(root_ref) {
+                if let Ok(mut guard) = collected_ref.lock() {
+                    guard.push(WalkEntry {
+                        rel: rel.to_string_lossy().replace('\\', "/"),
+                        path: path.to_path_buf(),
+                        len: meta.len(),
+                        mtime_nanos,
+                    });
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
+
+    if overflow.load(Ordering::Relaxed) {
+        return false;
+    }
+    if let Ok(mut guard) = collected.lock() {
+        out.append(&mut *guard);
     }
     true
 }
@@ -653,6 +800,8 @@ pub struct UndoManager {
     last_aborted_note: Option<String>,
     /// 이번 `load` 에서 중단된 실행의 변경을 되살렸는가.
     recovered_interrupted: bool,
+    /// plan/02 §3 A.3: 마지막 `save()` 이후 메모리 상 체크포인트/스택이 변했는지 여부.
+    dirty: bool,
 }
 
 impl UndoManager {
@@ -666,7 +815,22 @@ impl UndoManager {
             undo_notice: None,
             last_aborted_note: None,
             recovered_interrupted: false,
+            dirty: false,
         }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// plan/02 §3 A.3: 마지막 저장 이후 변경이 있을 때만 `undo.json` 을 디스크에 기록한다.
+    pub fn save_if_dirty(&mut self, workspace: &Path) -> std::io::Result<bool> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.save(workspace)?;
+        self.dirty = false;
+        Ok(true)
     }
 
     pub fn mark_aborted_without_changes(&mut self, note: &str) {
@@ -938,6 +1102,65 @@ impl UndoManager {
                     .collect()
             })
             .unwrap_or_default();
+        // plan/02 §3 A.2: Git 저장소이고 `.git` 변이 명령이 아니면 전체 파일 순회 대신
+        // `git status --porcelain=v1 -z -uall` 로 실행 전 이미 dirty/untracked 인 파일만 백업한다.
+        if !command_mutates_git_state(command) {
+            if let Some((head_oid, dirty_entries)) = git_fast_status(&self.workspace) {
+                let mut files = std::collections::BTreeMap::new();
+                let mut dirty_paths = HashSet::with_capacity(dirty_entries.len());
+                let mut cached_bytes = 0usize;
+                let mut cached_files = 0usize;
+                for (rel, _xy) in dirty_entries {
+                    if rel.starts_with(".connect-code/") {
+                        continue;
+                    }
+                    dirty_paths.insert(rel.clone());
+                    let abs = crate::tools::resolve(&self.workspace, &rel);
+                    if let Ok(meta) = std::fs::metadata(&abs) {
+                        if meta.is_file() {
+                            let len = meta.len() as usize;
+                            let mtime_nanos = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0);
+                            let bytes = if len <= MAX_SNAPSHOT_BYTES
+                                && cached_files < limits.cache_files
+                                && cached_bytes + len <= limits.cache_bytes
+                            {
+                                std::fs::read(&abs).ok().inspect(|b| {
+                                    cached_bytes += b.len();
+                                    cached_files += 1;
+                                })
+                            } else {
+                                None
+                            };
+                            files.insert(
+                                rel,
+                                PreFileState {
+                                    len: meta.len(),
+                                    mtime_nanos,
+                                    bytes,
+                                },
+                            );
+                        }
+                    }
+                }
+                return WorkspacePreSnapshot {
+                    files,
+                    complete: true,
+                    started,
+                    limits,
+                    open_files,
+                    cutoff: None,
+                    git_fast: Some(GitPreSnapshot {
+                        head_oid,
+                        dirty_paths,
+                    }),
+                };
+            }
+        }
         let mut entries = Vec::new();
         let complete = walk_workspace_for_bash(&self.workspace, limits.list_files, &mut entries);
         let mut files = std::collections::BTreeMap::new();
@@ -979,6 +1202,7 @@ impl UndoManager {
             limits,
             open_files,
             cutoff: None,
+            git_fast: None,
         }
     }
 
@@ -999,6 +1223,10 @@ impl UndoManager {
             return Ok(None);
         };
         if !pre.complete {
+            return Ok(None);
+        }
+        // Git 고속 경로에서 사전 dirty 파일이 없으면 거대한 bash-inflight.bin 쓰기를 생략한다.
+        if pre.git_fast.is_some() && pre.files.is_empty() {
             return Ok(None);
         }
         let header = InflightHeader {
@@ -1077,6 +1305,9 @@ impl UndoManager {
     /// Undo 가 지울 수 있는 것은 **이 명령 중에 새로 만들어졌거나, 이름 바꾸기의 짝(원본 내용을
     /// 보관하고 있음)인 파일뿐**이다. 목록이 잘렸거나 변경이 너무 많으면 아무것도 기록하지 않는다.
     pub fn record_bash_diff(&mut self, pre: &WorkspacePreSnapshot) -> usize {
+        if let Some(ref git_pre) = pre.git_fast {
+            return self.record_bash_diff_git(pre, git_pre);
+        }
         let mut post = Vec::new();
         let complete =
             pre.complete && walk_workspace_for_bash(&self.workspace, pre.limits.list_files, &mut post);
@@ -1235,6 +1466,193 @@ impl UndoManager {
             self.put_shell_change(rel, before, SnapshotSideData::absent());
             recorded += 1;
         }
+        if recorded > 0 {
+            self.dirty = true;
+        }
+        recorded
+    }
+
+    /// plan/02 §3 A.2: Git 저장소 고속 변경 추적 diff 기록.
+    /// clean 상태였던 tracked 파일은 `git show HEAD:<rel>` 로 실행 전 바이트를 복원한다.
+    fn record_bash_diff_git(&mut self, pre: &WorkspacePreSnapshot, git_pre: &GitPreSnapshot) -> usize {
+        let Some((post_head, post_entries)) = git_fast_status(&self.workspace) else {
+            return 0;
+        };
+        if post_head != git_pre.head_oid {
+            self.notices.push(
+                "Undo 안내: 셸 명령 중 Git HEAD가 변경되어 이 명령의 변경은 Undo 대상에서 제외했습니다."
+                    .to_string(),
+            );
+            return 0;
+        }
+        if self.open_checkpoint().is_none() {
+            return 0;
+        }
+        const MTIME_AMBIGUITY_NANOS: u128 = 2_000_000_000;
+        let started_nanos = pre
+            .started
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(u128::MAX);
+
+        let mut post_map: std::collections::BTreeMap<String, [u8; 2]> = std::collections::BTreeMap::new();
+        for (rel, xy) in post_entries {
+            if !rel.starts_with(".connect-code/") {
+                post_map.insert(rel, xy);
+            }
+        }
+        if post_map.len().saturating_add(git_pre.dirty_paths.len()) > pre.limits.record_files * 2 {
+            self.notices.push(format!(
+                "Undo 안내: 이 셸 명령의 변경 후보가 {}개를 넘어 Undo 대상에서 제외했습니다.",
+                pre.limits.record_files
+            ));
+            return 0;
+        }
+
+        let mut recorded = 0usize;
+        let mut damaged: Vec<String> = Vec::new();
+        let mut moved_in: Vec<String> = Vec::new();
+
+        for (rel, xy) in &post_map {
+            if recorded >= pre.limits.record_files {
+                break;
+            }
+            let abs = crate::tools::resolve(&self.workspace, rel);
+            if git_pre.dirty_paths.contains(rel) {
+                let Some(prev) = pre.files.get(rel) else {
+                    continue;
+                };
+                match std::fs::metadata(&abs) {
+                    Ok(meta) if meta.is_file() => {
+                        let mtime_nanos = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let meta_changed = prev.len != meta.len() || prev.mtime_nanos != mtime_nanos;
+                        let cur_bytes = if meta_changed {
+                            std::fs::read(&abs).ok()
+                        } else if prev.bytes.is_some()
+                            && meta.len() <= BLOB_THRESHOLD_BYTES as u64
+                            && started_nanos.saturating_sub(prev.mtime_nanos) < MTIME_AMBIGUITY_NANOS
+                        {
+                            std::fs::read(&abs).ok().filter(|c| Some(c) != prev.bytes.as_ref())
+                        } else {
+                            None
+                        };
+                        if !meta_changed && cur_bytes.is_none() {
+                            continue;
+                        }
+                        if let (Some(old), Some(now)) = (prev.bytes.as_deref(), cur_bytes.as_deref()) {
+                            if !has_replacement_char(old) && has_replacement_char(now) {
+                                damaged.push(rel.clone());
+                            }
+                        }
+                        let before = match &prev.bytes {
+                            Some(b) => encode_side_bytes_in(&self.workspace, b.clone()),
+                            None => SnapshotSideData::not_kept(prev.len),
+                        };
+                        let after = match cur_bytes {
+                            Some(b) => encode_side_bytes_in(&self.workspace, b),
+                            None => read_snapshot_side_in(&abs, &self.workspace),
+                        };
+                        self.put_shell_change(rel, before, after);
+                        recorded += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let before = match &prev.bytes {
+                            Some(b) => encode_side_bytes_in(&self.workspace, b.clone()),
+                            None => SnapshotSideData::not_kept(prev.len),
+                        };
+                        self.put_shell_change(rel, before, SnapshotSideData::absent());
+                        recorded += 1;
+                    }
+                    _ => {}
+                }
+            } else if *xy == *b"??" {
+                // 실행 전엔 없던 untracked 신규 파일.
+                if !abs.is_file() {
+                    continue;
+                }
+                if !born_after(&abs, pre.started) {
+                    moved_in.push(rel.clone());
+                    continue;
+                }
+                let after = read_snapshot_side_in(&abs, &self.workspace);
+                self.put_shell_change(rel, SnapshotSideData::absent(), after);
+                recorded += 1;
+            } else {
+                // 실행 전엔 clean tracked 상태였던 파일 — `git show HEAD:<rel>` 로 실행 전 바이트를 복원한다.
+                let head_bytes = git_show_head_bytes(&self.workspace, rel);
+                let before = match &head_bytes {
+                    Some(b) => encode_side_bytes_in(&self.workspace, b.clone()),
+                    None => SnapshotSideData::not_kept(0),
+                };
+                match std::fs::symlink_metadata(&abs) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        self.put_shell_change(rel, before, SnapshotSideData::absent());
+                        recorded += 1;
+                    }
+                    Ok(meta) if meta.is_file() => {
+                        if let (Some(old), Ok(now)) = (head_bytes.as_deref(), std::fs::read(&abs)) {
+                            if !has_replacement_char(old) && has_replacement_char(&now) {
+                                damaged.push(rel.clone());
+                            }
+                            let after = encode_side_bytes_in(&self.workspace, now);
+                            self.put_shell_change(rel, before, after);
+                        } else {
+                            let after = read_snapshot_side_in(&abs, &self.workspace);
+                            self.put_shell_change(rel, before, after);
+                        }
+                        recorded += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 실행 전 dirty/untracked 였으나 실행 후 status 에서 사라진 파일(삭제 또는 HEAD 로 원복).
+        for rel in &git_pre.dirty_paths {
+            if post_map.contains_key(rel) || recorded >= pre.limits.record_files {
+                continue;
+            }
+            let Some(prev) = pre.files.get(rel) else { continue };
+            let abs = crate::tools::resolve(&self.workspace, rel);
+            let before = match &prev.bytes {
+                Some(b) => encode_side_bytes_in(&self.workspace, b.clone()),
+                None => SnapshotSideData::not_kept(prev.len),
+            };
+            match std::fs::symlink_metadata(&abs) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.put_shell_change(rel, before, SnapshotSideData::absent());
+                    recorded += 1;
+                }
+                Ok(meta) if meta.is_file() => {
+                    let after = read_snapshot_side_in(&abs, &self.workspace);
+                    self.put_shell_change(rel, before, after);
+                    recorded += 1;
+                }
+                _ => {}
+            }
+        }
+
+        if !moved_in.is_empty() {
+            self.notices.push(format!(
+                "Undo 안내: 다른 위치에서 옮겨 온 것으로 보이는 파일 {}개({})는 Undo 가 삭제하지 않습니다.",
+                moved_in.len(),
+                sample_paths(&moved_in)
+            ));
+        }
+        if !damaged.is_empty() {
+            self.notices.push(format!(
+                "인코딩 손상 의심: 이 셸 명령이 {}에 깨진 글자(U+FFFD)를 남겼습니다. 원래 내용은 Undo 로 되돌릴 수 있습니다.",
+                sample_paths(&damaged)
+            ));
+        }
+        if recorded > 0 {
+            self.dirty = true;
+        }
         recorded
     }
 
@@ -1302,6 +1720,9 @@ impl UndoManager {
             })
             .map(|(path, _)| path.clone())
             .collect();
+        if !changed.is_empty() {
+            self.dirty = true;
+        }
         let open = crate::p19_undo::UndoStatus::Open.as_str();
         let Some(cp) = self.checkpoints.last_mut().filter(|c| c.status == open) else {
             return;
@@ -2921,6 +3342,73 @@ mod tests {
         // 알린 뒤에는 막지 않는다 — 다시 실행하면 이전 작업을 되돌린다.
         loaded.rewind_last(None).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_fast_bash_undo_restores_modified_created_deleted_and_predirty_files() {
+        let dir = temp_ws("git-fast-undo");
+        let run_git = |args: &[&str]| {
+            let out = crate::safe_git::SafeGit::new(&dir)
+                .command()
+                .args(args)
+                .output()
+                .expect("git exec");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "qa@test.local"]);
+        run_git(&["config", "user.name", "QA"]);
+        std::fs::write(dir.join("clean.txt"), "head-v1\n").unwrap();
+        std::fs::write(dir.join("to_delete.txt"), "keep-me\n").unwrap();
+        std::fs::write(dir.join("dirty.txt"), "head-dirty\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        // 실행 전 이미 dirty 한 파일(HEAD 와 다른 내용)
+        std::fs::write(dir.join("dirty.txt"), "pre-bash-dirty\n").unwrap();
+
+        let mut um = UndoManager::new(&dir);
+        um.start_prompt();
+        let pre = um.capture_workspace_snapshot("echo modify");
+        assert!(pre.git_fast.is_some(), "normal bash in git repo must use git fast undo path");
+        // clean tracked 파일은 사전 캐시에 읽지 않는다!
+        assert!(!pre.files.contains_key("clean.txt"), "clean tracked files must not be pre-read from disk");
+        assert!(pre.files.contains_key("dirty.txt"), "pre-dirty file must be backed up before bash");
+
+        // bash 가 수행한 변경 시뮬레이션: clean 수정, clean 삭제, pre-dirty 재수정, 신규 파일 생성
+        std::fs::write(dir.join("clean.txt"), "after-bash\n").unwrap();
+        std::fs::remove_file(dir.join("to_delete.txt")).unwrap();
+        std::fs::write(dir.join("dirty.txt"), "post-bash-dirty\n").unwrap();
+        std::fs::write(dir.join("created.txt"), "brand-new\n").unwrap();
+
+        let recorded = um.record_bash_diff(&pre);
+        assert_eq!(recorded, 4, "must record all 4 changed files");
+        assert!(um.is_dirty());
+        um.commit_open();
+
+        // /undo 수행 — clean 은 HEAD 내용으로, to_delete 복구, dirty 는 pre-bash dirty 로, created 는 삭제!
+        um.rewind_last(None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("clean.txt")).unwrap(), "head-v1\n");
+        assert_eq!(std::fs::read_to_string(dir.join("to_delete.txt")).unwrap(), "keep-me\n");
+        assert_eq!(std::fs::read_to_string(dir.join("dirty.txt")).unwrap(), "pre-bash-dirty\n");
+        assert!(!dir.join("created.txt").exists(), "newly created file must be removed on undo");
+
+        // /redo 왕복 검증
+        um.redo_last(None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("clean.txt")).unwrap(), "after-bash\n");
+        assert!(!dir.join("to_delete.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("dirty.txt")).unwrap(), "post-bash-dirty\n");
+        assert_eq!(std::fs::read_to_string(dir.join("created.txt")).unwrap(), "brand-new\n");
+
+        // .git 변이 명령은 자동으로 기존 워커 폴백을 타야 한다
+        let pre_fallback = um.capture_workspace_snapshot("git checkout -- clean.txt");
+        assert!(pre_fallback.git_fast.is_none(), "git mutating command must fall back to full walker");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

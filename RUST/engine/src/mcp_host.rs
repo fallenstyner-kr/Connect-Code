@@ -58,8 +58,37 @@ pub fn revision() -> u64 {
     CLIENT.get().map_or(0, |dir| catalog_revision(dir))
 }
 
+/// plan/06 §3.2: `catalog.json` 을 `(경로, 크기, mtime)` 기준으로 캐시해 `revision()`/`link_in()`의
+/// 반복 디스크 읽기·JSON 파싱을 생략한다.
+fn read_catalog_cached(dir: &Path) -> Option<Value> {
+    type CatalogEntry = (PathBuf, u64, u128, Value);
+    static CACHE: OnceLock<Mutex<Option<CatalogEntry>>> = OnceLock::new();
+    let path = dir.join(CATALOG);
+    let meta = std::fs::metadata(&path).ok()?;
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some((p, l, m, v)) = guard.as_ref() {
+            if p == &path && *l == len && *m == mtime {
+                return Some(v.clone());
+            }
+        }
+    }
+    let parsed = read_json(&path)?;
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((path, len, mtime, parsed.clone()));
+    }
+    Some(parsed)
+}
+
 fn catalog_revision(dir: &Path) -> u64 {
-    read_json(&dir.join(CATALOG)).and_then(|c| c["revision"].as_u64()).unwrap_or(0)
+    read_catalog_cached(dir).and_then(|c| c["revision"].as_u64()).unwrap_or(0)
 }
 
 pub(crate) enum Link {
@@ -73,7 +102,7 @@ pub(crate) fn link(name: &str) -> Option<Link> {
 }
 
 fn link_in(dir: &Path, name: &str) -> Link {
-    let catalog = read_json(&dir.join(CATALOG)).unwrap_or(Value::Null);
+    let catalog = read_catalog_cached(dir).unwrap_or(Value::Null);
     let server = &catalog["servers"][name];
     match server["state"].as_str() {
         Some("ready") => Link::Ready {
@@ -135,16 +164,41 @@ impl Transport for HostTransport {
         }
         let id = uuid::Uuid::new_v4().simple().to_string();
         let wait = self.timeout.max(timeout);
+        let req_payload = json!({
+            "id": id,
+            "server": self.server,
+            "tool": msg["params"]["name"],
+            "arguments": msg["params"]["arguments"],
+        });
+
+        // plan/06 §3.2 Phase 2: `catalog.json`에 `ipcEndpoint`(Named Pipe / UDS)가 있으면
+        // 파일 폴링(45ms+) 없이 직접 IPC 로 왕복한다. 연결이 실패하면 아래 파일 IPC 로 자동 폴백.
+        let ipc_ep = read_catalog_cached(&self.dir)
+            .and_then(|c| c["ipcEndpoint"].as_str().map(str::to_string))
+            .filter(|s| !s.is_empty());
+        if let Some(ep) = ipc_ep {
+            let (abort_tx, abort_rx) = std::sync::mpsc::channel::<()>();
+            self.cancels().insert(id.clone(), abort_tx);
+            let ipc_res = send_via_ipc_endpoint(&ep, &req_payload, wait + REPLY_MARGIN, abort_rx);
+            self.cancels().remove(&id);
+            match ipc_res {
+                IpcAttempt::Answered(res) => return res,
+                IpcAttempt::Aborted => {
+                    let marker = self.dir.join(REQUESTS).join(format!("{id}.{CANCEL_EXT}"));
+                    let _ = std::fs::write(marker, b"");
+                    return Err(McpError::Aborted);
+                }
+                IpcAttempt::Fallback => {}
+            }
+        }
+
         let request = self.dir.join(REQUESTS).join(format!("{id}.json"));
         let response = self.dir.join(RESPONSES).join(format!("{id}.json"));
         let (abort_tx, abort_rx) = std::sync::mpsc::channel::<()>();
         self.cancels().insert(id.clone(), abort_tx);
         let outcome = (|| {
-            write_atomic(
-                &request,
-                &json!({ "id": id, "server": self.server, "tool": msg["params"]["name"], "arguments": msg["params"]["arguments"] }),
-            )
-            .map_err(|e| McpError::Transport(e.to_string()))?;
+            write_atomic(&request, &req_payload)
+                .map_err(|e| McpError::Transport(e.to_string()))?;
             let started = Instant::now();
             loop {
                 if let Some(reply) = read_json(&response) {
@@ -184,6 +238,126 @@ impl Transport for HostTransport {
             let _ = tx.send(());
         }
     }
+}
+
+enum IpcAttempt {
+    Answered(Result<Value, McpError>),
+    Aborted,
+    Fallback,
+}
+
+fn send_via_ipc_endpoint(
+    endpoint: &str,
+    request: &Value,
+    deadline_dur: Duration,
+    abort_rx: std::sync::mpsc::Receiver<()>,
+) -> IpcAttempt {
+    let ep = endpoint.to_string();
+    let mut line = request.to_string();
+    line.push('\n');
+    let line_bytes = line.into_bytes();
+
+    // `std::sync::mpsc` 취소를 `tokio::sync::oneshot`으로 브리지하여 `select!`에서 즉시 깨운다.
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let bridge_stop = Arc::new(AtomicBool::new(false));
+    let bridge_stop_c = Arc::clone(&bridge_stop);
+    std::thread::spawn(move || {
+        while !bridge_stop_c.load(Ordering::Relaxed) {
+            match abort_rx.recv_timeout(Duration::from_millis(15)) {
+                Ok(()) => {
+                    let _ = cancel_tx.send(());
+                    return;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    });
+
+    let res = crate::http_pool::shared_http_runtime().block_on(async move {
+        #[cfg(windows)]
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::windows::named_pipe::ClientOptions;
+
+            let mut client = None;
+            for _ in 0..8 {
+                match ClientOptions::new().open(&ep) {
+                    Ok(c) => {
+                        client = Some(c);
+                        break;
+                    }
+                    Err(e) if e.raw_os_error() == Some(231) => {
+                        // ERROR_PIPE_BUSY — 잠깐 대기 후 재시도
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(_) => return IpcAttempt::Fallback,
+                }
+            }
+            let Some(mut pipe) = client else {
+                return IpcAttempt::Fallback;
+            };
+            if pipe.write_all(&line_bytes).await.is_err() {
+                return IpcAttempt::Fallback;
+            }
+            let _ = pipe.flush().await;
+            let mut reader = BufReader::new(pipe);
+            let mut resp_line = String::new();
+            tokio::select! {
+                _ = cancel_rx => IpcAttempt::Aborted,
+                r = tokio::time::timeout(deadline_dur, reader.read_line(&mut resp_line)) => {
+                    match r {
+                        Ok(Ok(0)) | Ok(Err(_)) => IpcAttempt::Fallback,
+                        Err(_) => IpcAttempt::Answered(Err(McpError::Timeout)),
+                        Ok(Ok(_)) => match serde_json::from_str::<Value>(resp_line.trim()) {
+                            Ok(reply) => match reply["ok"].as_bool() {
+                                Some(true) => IpcAttempt::Answered(Ok(reply["result"].clone())),
+                                _ => IpcAttempt::Answered(Err(McpError::Protocol(
+                                    reply["error"].as_str().unwrap_or("mcp call failed").to_string(),
+                                ))),
+                            },
+                            Err(_) => IpcAttempt::Fallback,
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::UnixStream;
+
+            let Ok(mut stream) = UnixStream::connect(&ep).await else {
+                return IpcAttempt::Fallback;
+            };
+            if stream.write_all(&line_bytes).await.is_err() {
+                return IpcAttempt::Fallback;
+            }
+            let _ = stream.flush().await;
+            let mut reader = BufReader::new(stream);
+            let mut resp_line = String::new();
+            tokio::select! {
+                _ = cancel_rx => IpcAttempt::Aborted,
+                r = tokio::time::timeout(deadline_dur, reader.read_line(&mut resp_line)) => {
+                    match r {
+                        Ok(Ok(0)) | Ok(Err(_)) => IpcAttempt::Fallback,
+                        Err(_) => IpcAttempt::Answered(Err(McpError::Timeout)),
+                        Ok(Ok(_)) => match serde_json::from_str::<Value>(resp_line.trim()) {
+                            Ok(reply) => match reply["ok"].as_bool() {
+                                Some(true) => IpcAttempt::Answered(Ok(reply["result"].clone())),
+                                _ => IpcAttempt::Answered(Err(McpError::Protocol(
+                                    reply["error"].as_str().unwrap_or("mcp call failed").to_string(),
+                                ))),
+                            },
+                            Err(_) => IpcAttempt::Fallback,
+                        }
+                    }
+                }
+            }
+        }
+    });
+    bridge_stop.store(true, Ordering::Relaxed);
+    res
 }
 
 // ---------------------------------------------------------------- 호스트 쪽
@@ -246,6 +420,13 @@ struct HostCalls {
     cancelled: HashSet<String>,
 }
 
+const MCP_HOST_WORKERS: usize = 4;
+
+enum HostJob {
+    FileRequest { taken: PathBuf, stem_id: String },
+    IpcRequest { request: Value, reply_tx: tokio::sync::oneshot::Sender<Option<Value>> },
+}
+
 #[derive(Clone)]
 pub struct McpHost {
     dir: PathBuf,
@@ -256,6 +437,11 @@ pub struct McpHost {
     /// plan/06 §3.2: 마지막으로 디스크에 쓴 목록 번호 — 잠금 밖에서 쓰므로 늦게 도착한 옛
     /// 목록이 새 목록을 덮지 않게 이 번호로 막는다(쓰기끼리만 이 잠금으로 줄 세운다).
     written: Arc<Mutex<u64>>,
+    /// plan/06 §3.2 Phase 2: 고정 워커 풀(4스레드) 작업 큐 송신자.
+    worker_tx: std::sync::mpsc::Sender<HostJob>,
+    /// plan/06 §3.2 Phase 2: Named Pipe(Windows) / UDS(Unix) 고속 IPC 엔드포인트.
+    ipc_endpoint: Option<String>,
+    ipc_stop_tx: tokio::sync::watch::Sender<bool>,
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -263,11 +449,23 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 impl McpHost {
-    /// `dir` 을 비우고 요청 처리 스레드를 시작한다. `changed` 는 상태가 바뀔 때마다 부른다.
+    /// `dir` 을 비우고 요청 처리 스레드(고정 워커 풀 + Named Pipe/UDS IPC)를 시작한다.
     pub fn start(dir: PathBuf, changed: impl Fn() + Send + Sync + 'static) -> std::io::Result<Self> {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(REQUESTS))?;
         std::fs::create_dir_all(dir.join(RESPONSES))?;
+        let (worker_tx, worker_rx) = std::sync::mpsc::channel::<HostJob>();
+        let worker_rx = Arc::new(Mutex::new(worker_rx));
+        let (ipc_stop_tx, ipc_stop_rx) = tokio::sync::watch::channel(false);
+        #[cfg(windows)]
+        let ipc_endpoint = Some(format!(
+            r"\\.\pipe\connect-code-mcp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        #[cfg(unix)]
+        let ipc_endpoint = Some(dir.join("host.sock").to_string_lossy().to_string());
+
         let host = McpHost {
             dir,
             state: Arc::default(),
@@ -275,10 +473,207 @@ impl McpHost {
             stop: Arc::default(),
             calls: Arc::default(),
             written: Arc::default(),
+            worker_tx,
+            ipc_endpoint,
+            ipc_stop_tx,
         };
+
+        // 고정 워커 풀(MCP_HOST_WORKERS 스레드) 기동 — 요청당 OS 스레드 스폰 제거.
+        for idx in 0..MCP_HOST_WORKERS {
+            let h = host.clone();
+            let rx = Arc::clone(&worker_rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("cc-mcp-worker-{idx}"))
+                .spawn(move || loop {
+                    if h.stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv_timeout(Duration::from_millis(100))
+                    };
+                    match job {
+                        Ok(HostJob::FileRequest { taken, stem_id }) => {
+                            let mut parsed = read_json(&taken);
+                            for _ in 0..5 {
+                                if parsed.is_some() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                                parsed = read_json(&taken);
+                            }
+                            if let Some(request) = parsed {
+                                h.answer(&request);
+                            } else if !stem_id.is_empty() && stem_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                                let reply = json!({
+                                    "ok": false,
+                                    "error": "invalid or unreadable MCP host request"
+                                });
+                                let _ = write_atomic(
+                                    &h.dir.join(RESPONSES).join(format!("{stem_id}.json")),
+                                    &reply,
+                                );
+                            }
+                            let _ = std::fs::remove_file(taken);
+                            h.calls().cancelled.remove(&stem_id);
+                        }
+                        Ok(HostJob::IpcRequest { request, reply_tx }) => {
+                            let id = request["id"].as_str().unwrap_or("").to_string();
+                            let reply = h.answer_value(&request);
+                            let _ = reply_tx.send(reply);
+                            if !id.is_empty() {
+                                h.calls().cancelled.remove(&id);
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                });
+        }
+
+        // Named Pipe / UDS IPC 리스너를 공용 Tokio 런타임에 기동.
+        if let Some(ref ep) = host.ipc_endpoint {
+            host.spawn_ipc_listener(ep.clone(), ipc_stop_rx);
+        }
+
         let pump = host.clone();
         std::thread::spawn(move || pump.serve());
         Ok(host)
+    }
+
+    pub fn ipc_endpoint(&self) -> Option<&str> {
+        self.ipc_endpoint.as_deref()
+    }
+
+    fn cancel_call_by_id(&self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        let client = {
+            let mut calls = self.calls();
+            calls.cancelled.insert(id.to_string());
+            calls.in_flight.get(id).cloned()
+        };
+        if let Some(client) = client {
+            client.abort();
+        }
+    }
+
+    fn spawn_ipc_listener(&self, ep: String, mut stop_rx: tokio::sync::watch::Receiver<bool>) {
+        let host = self.clone();
+        let rt = crate::http_pool::shared_http_runtime();
+        rt.spawn(async move {
+            #[cfg(windows)]
+            {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                use tokio::net::windows::named_pipe::ServerOptions;
+
+                let mut server = match ServerOptions::new().first_pipe_instance(true).create(&ep) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() { break; }
+                        }
+                        res = server.connect() => {
+                            if res.is_err() { break; }
+                            let connected = server;
+                            // 다음 클라이언트를 위해 즉시 새 파이프 인스턴스 준비.
+                            server = match ServerOptions::new().create(&ep) {
+                                Ok(s) => s,
+                                Err(_) => break,
+                            };
+                            let h = host.clone();
+                            tokio::spawn(async move {
+                                let (r, mut w) = tokio::io::split(connected);
+                                let mut reader = BufReader::new(r);
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                    return;
+                                }
+                                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                                    let _ = w.write_all(b"{\"ok\":false,\"error\":\"invalid JSON\"}\n").await;
+                                    return;
+                                };
+                                let id = req["id"].as_str().unwrap_or("").to_string();
+                                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                                if h.worker_tx.send(HostJob::IpcRequest { request: req, reply_tx }).is_err() {
+                                    return;
+                                }
+                                // 클라이언트가 연결을 먼저 끊으면(abort) 진행 중인 MCP 호출도 즉시 취소한다.
+                                let mut eof_buf = [0u8; 1];
+                                tokio::select! {
+                                    reply = reply_rx => {
+                                        if let Ok(Some(val)) = reply {
+                                            let mut out = val.to_string();
+                                            out.push('\n');
+                                            let _ = w.write_all(out.as_bytes()).await;
+                                            let _ = w.flush().await;
+                                        }
+                                    }
+                                    _ = tokio::io::AsyncReadExt::read(&mut reader, &mut eof_buf) => {
+                                        h.cancel_call_by_id(&id);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            #[cfg(unix)]
+            {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                use tokio::net::UnixListener;
+
+                let _ = std::fs::remove_file(&ep);
+                let Ok(listener) = UnixListener::bind(&ep) else { return };
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() { break; }
+                        }
+                        res = listener.accept() => {
+                            let Ok((stream, _)) = res else { break };
+                            let h = host.clone();
+                            tokio::spawn(async move {
+                                let (r, mut w) = stream.into_split();
+                                let mut reader = BufReader::new(r);
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                    return;
+                                }
+                                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                                    let _ = w.write_all(b"{\"ok\":false,\"error\":\"invalid JSON\"}\n").await;
+                                    return;
+                                };
+                                let id = req["id"].as_str().unwrap_or("").to_string();
+                                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                                if h.worker_tx.send(HostJob::IpcRequest { request: req, reply_tx }).is_err() {
+                                    return;
+                                }
+                                let mut eof_buf = [0u8; 1];
+                                tokio::select! {
+                                    reply = reply_rx => {
+                                        if let Ok(Some(val)) = reply {
+                                            let mut out = val.to_string();
+                                            out.push('\n');
+                                            let _ = w.write_all(out.as_bytes()).await;
+                                            let _ = w.flush().await;
+                                        }
+                                    }
+                                    _ = tokio::io::AsyncReadExt::read(&mut reader, &mut eof_buf) => {
+                                        h.cancel_call_by_id(&id);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&ep);
+            }
+        });
     }
 
     pub fn dir(&self) -> &Path {
@@ -443,7 +838,11 @@ impl McpHost {
                     (name.clone(), body)
                 })
                 .collect();
-            (state.revision, json!({ "revision": state.revision, "servers": servers }))
+            let mut cat = json!({ "revision": state.revision, "servers": servers });
+            if let Some(ref ep) = self.ipc_endpoint {
+                cat["ipcEndpoint"] = json!(ep);
+            }
+            (state.revision, cat)
         };
         {
             // 늦은 쓰기가 새 목록을 덮지 않게 — 이미 더 새 번호를 썼으면 이 (옛) 목록은 버린다.
@@ -483,6 +882,7 @@ impl McpHost {
     /// 모든 서버를 끊고 폴더를 지운다.
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        let _ = self.ipc_stop_tx.send(true);
         let servers = std::mem::take(&mut lock(&self.state).servers);
         drop(servers);
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -510,33 +910,7 @@ impl McpHost {
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_string();
-                    let host = self.clone();
-                    std::thread::spawn(move || {
-                        let mut parsed = read_json(&taken);
-                        for _ in 0..5 {
-                            if parsed.is_some() {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(20));
-                            parsed = read_json(&taken);
-                        }
-                        if let Some(request) = parsed {
-                            host.answer(&request);
-                        } else if !stem_id.is_empty() && stem_id.chars().all(|c| c.is_ascii_alphanumeric()) {
-                            let reply = json!({
-                                "ok": false,
-                                "error": "invalid or unreadable MCP host request"
-                            });
-                            let _ = write_atomic(
-                                &host.dir.join(RESPONSES).join(format!("{stem_id}.json")),
-                                &reply,
-                            );
-                        }
-                        let _ = std::fs::remove_file(taken);
-                        // `.running` 이 사라진 뒤에 도착한 취소는 기록되지 않는다 — 그 전에 들어온
-                        // 기록만 여기서 치운다(끝난 호출의 취소 기록이 쌓이지 않게).
-                        host.calls().cancelled.remove(&stem_id);
-                    });
+                    let _ = self.worker_tx.send(HostJob::FileRequest { taken, stem_id });
                 }
             }
             if checked.elapsed() >= Duration::from_secs(1) {
@@ -549,17 +923,23 @@ impl McpHost {
 
     fn answer(&self, request: &Value) {
         let id = request["id"].as_str().unwrap_or("");
-        // 요청 번호는 파일 이름이 된다.
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
             return;
+        }
+        if let Some(reply) = self.answer_value(request) {
+            let _ = write_atomic(&self.dir.join(RESPONSES).join(format!("{id}.json")), &reply);
+        }
+    }
+
+    fn answer_value(&self, request: &Value) -> Option<Value> {
+        let id = request["id"].as_str().unwrap_or("");
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
         }
         let name = request["server"].as_str().unwrap_or("");
         let manager = lock(&self.state).servers.get(name).and_then(|e| e.manager.clone());
         let outcome = match &manager {
             Some(manager) => {
-                // BUG-004(13차 QA): `manager.lock()`을 잡은 채 `server.call()`(블로킹 I/O)을 호출하면
-                // 같은 서버의 병렬 호출·`check_alive()`·`shutdown()`이 모두 멈춘다. `Arc<McpClient>`만
-                // 복사한 뒤 락을 먼저 해제하고 `client.call_tool()`을 호출한다.
                 let client_res = {
                     let guard = manager.lock().unwrap_or_else(|e| e.into_inner());
                     match guard.lifecycles.get(name) {
@@ -571,12 +951,10 @@ impl McpHost {
                 };
                 match client_res {
                     Ok(client) => {
-                        // plan/06 §3.1: 엔진이 이미 포기한 호출은 시작하지 않는다. 시작하면 처리 중으로
-                        // 등록해 두어, 도중에 취소 표시가 오면 `cancel_request`가 찾아 끊을 수 있게 한다.
                         {
                             let mut calls = self.calls();
                             if calls.cancelled.remove(id) {
-                                return;
+                                return None;
                             }
                             calls.in_flight.insert(id.to_string(), client.clone());
                         }
@@ -588,9 +966,8 @@ impl McpHost {
                             calls.in_flight.remove(id);
                             calls.cancelled.remove(id)
                         };
-                        // 엔진은 이미 떠났다 — 아무도 읽지 않을 응답 파일을 남기지 않는다.
                         if cancelled {
-                            return;
+                            return None;
                         }
                         result
                     }
@@ -603,7 +980,7 @@ impl McpHost {
             Ok(result) => json!({ "ok": true, "result": result }),
             Err(error) => json!({ "ok": false, "error": error }),
         };
-        let _ = write_atomic(&self.dir.join(RESPONSES).join(format!("{id}.json")), &reply);
+        Some(reply)
     }
 
     /// 연결됐던 서버 프로세스가 끝났으면 상태에 남긴다.
@@ -887,6 +1264,32 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         let in_memory = lock(&host.state).revision;
         assert_eq!(in_memory, 80);
         assert_eq!(catalog_revision(host.dir()), in_memory);
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_host_exposes_ipc_endpoint_and_answers_over_pipe_without_request_files() {
+        let dir = tmp("ipc-pipe");
+        let host = McpHost::start(dir.join("host"), || {}).unwrap();
+        host.publish();
+        let cat = read_catalog_cached(host.dir()).expect("catalog written");
+        let ep = cat["ipcEndpoint"].as_str().expect("ipcEndpoint present");
+        assert!(!ep.is_empty());
+
+        let t = HostTransport::new(host.dir(), "missing-srv", Duration::from_secs(5));
+        let started = Instant::now();
+        let res = t.send(
+            &json!({ "method": "tools/call", "params": { "name": "ping", "arguments": {} } }),
+            Duration::from_secs(5),
+        );
+        let elapsed = started.elapsed();
+        assert!(matches!(res, Err(McpError::Protocol(_))), "expected fast error over pipe: {res:?}");
+        assert!(elapsed < Duration::from_secs(2), "pipe round-trip must be fast, took {elapsed:?}");
+        assert!(
+            std::fs::read_dir(host.dir().join(REQUESTS)).unwrap().next().is_none(),
+            "pipe IPC must not create files in requests/"
+        );
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

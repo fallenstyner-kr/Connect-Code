@@ -19,6 +19,7 @@ pub struct VerifyOutcome {
 }
 
 /// 완료 검증기 — 검증 명령을 갖고 실행한다.
+#[derive(Debug, Clone)]
 pub struct CompletionVerifier {
     /// 검증 명령 목록 — 비어 있으면 검증을 안 한다.
     pub commands: Vec<String>,

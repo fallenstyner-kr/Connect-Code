@@ -98,6 +98,13 @@ impl FileReadCache {
         }
     }
 
+    /// 수동·오버플로 압축 등 전체 이력 재구축 시 모든 캐시 항목을 비활성화한다.
+    pub fn mark_all_evicted(&mut self) {
+        for e in self.entries.values_mut() {
+            e.resident_in_history = false;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

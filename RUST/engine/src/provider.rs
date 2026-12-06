@@ -22,6 +22,8 @@ pub struct Turn {
     /// (OpenAI `prompt_tokens_details.cached_tokens` / Anthropic `cache_read_input_tokens` /
     /// llama.cpp `cache_n`). 캐시가 꺼져 있거나 서버가 안 보고하면 0.
     pub cached_input_tokens: u64,
+    /// plan/03 §3.3: Anthropic 프롬프트 캐시 생성 토큰 수 (`cache_creation_input_tokens`).
+    pub cache_creation_input_tokens: u64,
     /// 도구 호출 — `None` 이면 텍스트 답.
     pub tool_calls: Vec<ToolCall>,
     /// 서버 응답에 실린 실제 모델 id (`--allow-unlisted-model` 검증용).
@@ -89,6 +91,8 @@ fn first_token_timeout_ms(settings: &Settings) -> u64 {
 /// 생성 요청 상한(`request_timeout_ms`, 기본 120초)보다 길지 않게, 최대 20초(데스크톱 헤더의
 /// 모델 조회 상한과 같다). 사용자가 `--timeout` 으로 더 짧게 주면 그 값(최소 1초)을 쓴다.
 pub const METADATA_TIMEOUT_MS: u64 = 20_000;
+/// 콜드스타트 자동 모델 탐색(`/models`) 전용 짧은 상한(plan/05 §3.6).
+pub const PROBE_TIMEOUT_MS: u64 = 5_000;
 
 fn metadata_timeout_ms(request_timeout_ms: u64) -> u64 {
     request_timeout_ms.clamp(1_000, METADATA_TIMEOUT_MS)
@@ -213,10 +217,7 @@ impl Provider {
         // 따로 재는 대신, 연결 자체가 죽은 호스트에 영원히 매달리지 않게 `connect_timeout`
         // 만 둔다. 짧은 메타데이터 호출(`get`)은 이 기본값을 여전히 쓰던 그대로 자기
         // 타임아웃을 명시해 기존 동작을 유지한다.
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .build()
-            .expect("http client");
+        let client = crate::http_pool::shared_async_client().clone();
         Provider {
             settings: settings.clone(),
             client,
@@ -335,11 +336,17 @@ impl Provider {
 
     /// 모델 목록 — 원본 `models` 명령.
     pub async fn list_models(&self) -> anyhow::Result<Vec<String>> {
+        let timeout_ms = metadata_timeout_ms(self.settings.request_timeout_ms);
+        self.list_models_with_timeout(timeout_ms).await
+    }
+
+    /// plan/05 §3.6: 콜드스타트 자동 탐색 등 짧은 상한(`PROBE_TIMEOUT_MS`)이 필요한 `/models` 호출.
+    pub async fn list_models_with_timeout(&self, timeout_ms: u64) -> anyhow::Result<Vec<String>> {
         if self.is_stub() {
             return Ok(vec!["stub-model".into()]);
         }
         let url = format!("{}/models", self.settings.base_url.trim_end_matches('/'));
-        let r = self.get(&url).await?;
+        let r = self.get_with_timeout(&url, timeout_ms.max(1_000)).await?;
         if !r.status().is_success() {
             let status = r.status();
             let text = r.text().await.unwrap_or_default();
@@ -429,13 +436,11 @@ impl Provider {
     }
 
     async fn get(&self, url: &str) -> anyhow::Result<reqwest::Response> {
-        // SH-02: 클라이언트에서 전체 기본 타임아웃을 뗐으므로(스트리밍 보호), 이 짧은
-        // 메타데이터 호출은 기존처럼 유한 시간에 끝나도록 자기 타임아웃을 직접 둔다.
-        // RC-12(실행 QA 4차 2026-12-03): 그 값이 생성 요청용 `request_timeout_ms`(기본 120초)라
-        // 연결만 받고 답하지 않는 서버에 `models` · `doctor` · `ui-init` 이 120초 조용히 멈췄다
-        // (호스트가 시작할 때 부르는 `ui-init` 이면 2분 동안 빈 화면). 목록 조회는 생성이 아니므로
-        // `metadata_timeout_ms` 로 묶는다.
         let timeout_ms = metadata_timeout_ms(self.settings.request_timeout_ms);
+        self.get_with_timeout(url, timeout_ms).await
+    }
+
+    async fn get_with_timeout(&self, url: &str, timeout_ms: u64) -> anyhow::Result<reqwest::Response> {
         let timeout = std::time::Duration::from_millis(timeout_ms);
         let mut req = self.client.get(url).timeout(timeout);
         if let Some(k) = self
@@ -696,28 +701,48 @@ impl Provider {
         }
         let mut reader = SseLineReader::new(
             resp.bytes_stream()
-                .map(|r| r.map(|b| b.to_vec()).map_err(anyhow::Error::from)),
+                .map(|r| r.map_err(anyhow::Error::from)),
         );
         let mut text = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
+        // plan/05 §3.1: 조각 인자를 별도 `Vec<String>` 에 O(N) 직접 누적하고 끝에서 1회 파싱한다.
+        let mut raw_tool_args: Vec<String> = Vec::new();
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         let mut cached_input_tokens = 0u64;
         // 원본 `attemptReasoning` — 이 시도의 사고. 실패한 시도의 사고는 다음 시도로 넘어가지 않는다.
         let mut reasoning = String::new();
+        let mut reasoning_chars: usize = 0;
         let mut saw_done = false;
         let mut saw_finish_reason = false;
         let mut finish_reason: Option<String> = None;
         let mut malformed_data_lines = 0usize;
         let mut served_model: Option<String> = None;
+        // plan/05 §3.1: 청크 간 유휴 타임아웃(`runtime.streamIdleTimeoutMs`) 및 업스트림 누적
+        // 대기 수명 상한(`runtime.streamMaxLifetimeMs`). 미설정 시 기존 `request_timeout_ms` 유지.
+        let idle_timeout_ms = self
+            .settings
+            .raw
+            .pointer("/runtime/streamIdleTimeoutMs")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v >= 1_000)
+            .unwrap_or_else(|| self.settings.request_timeout_ms.max(1_000));
+        let max_lifetime_ms = self
+            .settings
+            .raw
+            .pointer("/runtime/streamMaxLifetimeMs")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v >= 1_000);
+        let mut upstream_wait_elapsed = std::time::Duration::ZERO;
         // SSE 를 **바이트 스트림**으로 읽는다 (L-03) — 줄이 오면 즉시 처리하고
         // 텍스트 조각은 렌더러로 바로 넘긴다.
         loop {
             if *cancel.borrow() {
                 break;
             }
-            let stream_timeout = std::time::Duration::from_millis(self.settings.request_timeout_ms.max(1_000));
-            let (wait_limit, is_first_token_cap) = if !received_first_token {
+            let stream_timeout = std::time::Duration::from_millis(idle_timeout_ms);
+            let mut is_lifetime_cap = false;
+            let (mut wait_limit, mut is_first_token_cap) = if !received_first_token {
                 if let Some(deadline) = first_token_deadline {
                     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if rem <= stream_timeout {
@@ -731,10 +756,26 @@ impl Provider {
             } else {
                 (stream_timeout, false)
             };
+            if let Some(max_ms) = max_lifetime_ms {
+                let max_dur = std::time::Duration::from_millis(max_ms);
+                if upstream_wait_elapsed >= max_dur {
+                    anyhow::bail!("provider stream lifetime exceeded after {}ms", max_ms);
+                }
+                let rem_life = max_dur.saturating_sub(upstream_wait_elapsed);
+                if rem_life < wait_limit {
+                    wait_limit = rem_life;
+                    is_first_token_cap = false;
+                    is_lifetime_cap = true;
+                }
+            }
+            let wait_started = std::time::Instant::now();
             let next = tokio::select! {
                 r = tokio::time::timeout(wait_limit, reader.next_line()) => {
+                    upstream_wait_elapsed += wait_started.elapsed();
                     r.map_err(|_| {
-                        if is_first_token_cap {
+                        if is_lifetime_cap {
+                            anyhow::anyhow!("provider stream lifetime exceeded after {}ms", max_lifetime_ms.unwrap_or(0))
+                        } else if is_first_token_cap {
                             let ms = first_token_limit.map(|d| d.as_millis()).unwrap_or(wait_limit.as_millis());
                             anyhow::anyhow!("first token timeout after {}ms", ms)
                         } else {
@@ -797,8 +838,9 @@ impl Provider {
                     if let Some(r) = c["delta"]["reasoning_content"].as_str() {
                         if !r.is_empty() {
                             received_first_token = true;
-                            if reasoning.chars().count() < crate::reasoning_echo::ECHO_MAX_TEXT_CHARS {
+                            if reasoning_chars < crate::reasoning_echo::ECHO_MAX_TEXT_CHARS {
                                 reasoning.push_str(r);
+                                reasoning_chars += r.chars().count();
                             }
                             if let Some(tx) = tx {
                                 let _ = tx.send(StreamEvent::ReasoningDelta(r.to_string()));
@@ -818,7 +860,7 @@ impl Provider {
                             let args = t["function"]["arguments"]
                                 .as_str()
                                 .unwrap_or("");
-                            // index 기준 조각 누적 (L-02).
+                            // index 기준 조각 누적 (L-02 + plan/05 §3.1 O(N) 버퍼).
                             let index = t["index"].as_u64().unwrap_or(0) as usize;
                             while tool_calls.len() <= index {
                                 tool_calls.push(ToolCall {
@@ -826,6 +868,7 @@ impl Provider {
                                     name: String::new(),
                                     input: json!({}),
                                 });
+                                raw_tool_args.push(String::new());
                             }
                             if !id.is_empty() {
                                 tool_calls[index].id = id;
@@ -834,18 +877,7 @@ impl Provider {
                                 tool_calls[index].name = name;
                             }
                             if !args.is_empty() {
-                                // 조각을 문자열로 합치고 끝에서 한 번 파싱.
-                                if let Some(obj) = tool_calls[index].input.as_object() {
-                                    if let Some(existing_args) = obj.get("args_str") {
-                                        let mut new_args = existing_args.as_str().unwrap_or("").to_string();
-                                        new_args.push_str(args);
-                                        tool_calls[index].input = json!({ "args_str": new_args });
-                                    } else {
-                                        tool_calls[index].input = json!({ "args_str": args });
-                                    }
-                                } else {
-                                    tool_calls[index].input = json!({ "args_str": args });
-                                }
+                                raw_tool_args[index].push_str(args);
                             }
                         }
                     }
@@ -881,21 +913,24 @@ impl Provider {
             }
             anyhow::bail!("provider stream truncated: connection closed before [DONE] or finish_reason");
         }
-        // 조각 누적된 args_str 을 최종 JSON 으로 파싱 (L-02).
-        for tc in tool_calls.iter_mut() {
-            if let Some(obj) = tc.input.as_object() {
-                if let Some(args_str) = obj.get("args_str") {
-                    let s = args_str.as_str().unwrap_or("{}");
-                    if s.trim().is_empty() {
-                        tc.input = json!({});
-                    } else {
-                        tc.input = serde_json::from_str(s).map_err(|e| {
-                            anyhow::anyhow!(
-                                "provider stream truncated: invalid tool call arguments JSON for '{}': {e}",
-                                tc.name
-                            )
-                        })?;
-                    }
+        if *cancel.borrow() {
+            // 사용자 중지로 스트림 도중 빠져나왔으면 반쪽짜리 JSON 인자를 파싱하지 않고 비운다.
+            tool_calls.clear();
+        } else {
+            // 조각 누적된 raw_tool_args 를 최종 JSON 으로 1회 파싱 (L-02 + plan/05 §3.1).
+            for (tc, raw_args) in tool_calls.iter_mut().zip(raw_tool_args.iter()) {
+                if raw_args.is_empty() {
+                    continue;
+                }
+                if raw_args.trim().is_empty() {
+                    tc.input = json!({});
+                } else {
+                    tc.input = serde_json::from_str(raw_args).map_err(|e| {
+                        anyhow::anyhow!(
+                            "provider stream truncated: invalid tool call arguments JSON for '{}': {e}",
+                            tc.name
+                        )
+                    })?;
                 }
             }
         }
@@ -917,6 +952,7 @@ impl Provider {
                 input_tokens,
                 output_tokens,
                 cached_input_tokens,
+                cache_creation_input_tokens: 0,
                 tool_calls,
                 served_model,
                 finish_reason,
@@ -1034,24 +1070,41 @@ impl Provider {
         }
         let mut reader = SseLineReader::new(
             resp.bytes_stream()
-                .map(|r| r.map(|b| b.to_vec()).map_err(anyhow::Error::from)),
+                .map(|r| r.map_err(anyhow::Error::from)),
         );
         let mut text = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut raw_tool_args: Vec<String> = Vec::new();
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         let mut cached_input_tokens = 0u64;
+        let mut cache_creation_input_tokens = 0u64;
         let mut saw_message_stop = false;
         let mut saw_stop_reason = false;
         let mut finish_reason: Option<String> = None;
         let mut malformed_data_lines = 0usize;
         let mut served_model: Option<String> = None;
+        let idle_timeout_ms = self
+            .settings
+            .raw
+            .pointer("/runtime/streamIdleTimeoutMs")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v >= 1_000)
+            .unwrap_or_else(|| self.settings.request_timeout_ms.max(1_000));
+        let max_lifetime_ms = self
+            .settings
+            .raw
+            .pointer("/runtime/streamMaxLifetimeMs")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v >= 1_000);
+        let mut upstream_wait_elapsed = std::time::Duration::ZERO;
         loop {
             if *cancel.borrow() {
                 break;
             }
-            let stream_timeout = std::time::Duration::from_millis(self.settings.request_timeout_ms.max(1_000));
-            let (wait_limit, is_first_token_cap) = if !received_first_token {
+            let stream_timeout = std::time::Duration::from_millis(idle_timeout_ms);
+            let mut is_lifetime_cap = false;
+            let (mut wait_limit, mut is_first_token_cap) = if !received_first_token {
                 if let Some(deadline) = first_token_deadline {
                     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if rem <= stream_timeout {
@@ -1065,10 +1118,26 @@ impl Provider {
             } else {
                 (stream_timeout, false)
             };
+            if let Some(max_ms) = max_lifetime_ms {
+                let max_dur = std::time::Duration::from_millis(max_ms);
+                if upstream_wait_elapsed >= max_dur {
+                    anyhow::bail!("provider stream lifetime exceeded after {}ms", max_ms);
+                }
+                let rem_life = max_dur.saturating_sub(upstream_wait_elapsed);
+                if rem_life < wait_limit {
+                    wait_limit = rem_life;
+                    is_first_token_cap = false;
+                    is_lifetime_cap = true;
+                }
+            }
+            let wait_started = std::time::Instant::now();
             let next = tokio::select! {
                 r = tokio::time::timeout(wait_limit, reader.next_line()) => {
+                    upstream_wait_elapsed += wait_started.elapsed();
                     r.map_err(|_| {
-                        if is_first_token_cap {
+                        if is_lifetime_cap {
+                            anyhow::anyhow!("provider stream lifetime exceeded after {}ms", max_lifetime_ms.unwrap_or(0))
+                        } else if is_first_token_cap {
                             let ms = first_token_limit.map(|d| d.as_millis()).unwrap_or(wait_limit.as_millis());
                             anyhow::anyhow!("first token timeout after {}ms", ms)
                         } else {
@@ -1118,19 +1187,8 @@ impl Provider {
                     if let Some(p) = v["delta"]["partial_json"].as_str() {
                         if !p.is_empty() {
                             received_first_token = true;
-                        }
-                        if let Some(tc) = tool_calls.last_mut() {
-                            // partial_json 조각 누적 (L-10).
-                            if let Some(obj) = tc.input.as_object() {
-                                if let Some(existing) = obj.get("args_str") {
-                                    let mut new_args = existing.as_str().unwrap_or("").to_string();
-                                    new_args.push_str(p);
-                                    tc.input = json!({ "args_str": new_args });
-                                } else {
-                                    tc.input = json!({ "args_str": p });
-                                }
-                            } else {
-                                tc.input = json!({ "args_str": p });
+                            if let Some(buf) = raw_tool_args.last_mut() {
+                                buf.push_str(p);
                             }
                         }
                     }
@@ -1148,6 +1206,7 @@ impl Provider {
                                 .to_string(),
                             input: json!({}),
                         });
+                        raw_tool_args.push(String::new());
                     }
                 }
                 Some("message_delta") => {
@@ -1175,6 +1234,9 @@ impl Provider {
                     // qwen-code 비교조사(2026-12-05, plan/03 §3.3): 프롬프트 캐시 적중 토큰
                     // 계측 누락 — 캐시가 켜져 있어도 효과를 수치로 확인할 길이 없었다.
                     cached_input_tokens = v["message"]["usage"]["cache_read_input_tokens"]
+                        .as_u64()
+                        .unwrap_or(0);
+                    cache_creation_input_tokens = v["message"]["usage"]["cache_creation_input_tokens"]
                         .as_u64()
                         .unwrap_or(0);
                 }
@@ -1206,21 +1268,23 @@ impl Provider {
             }
             anyhow::bail!("provider stream truncated: connection closed before message_stop");
         }
-        // 조각 누적된 args_str 을 최종 JSON 으로 파싱 (L-10).
-        for tc in tool_calls.iter_mut() {
-            if let Some(obj) = tc.input.as_object() {
-                if let Some(args_str) = obj.get("args_str") {
-                    let s = args_str.as_str().unwrap_or("{}");
-                    if s.trim().is_empty() {
-                        tc.input = json!({});
-                    } else {
-                        tc.input = serde_json::from_str(s).map_err(|e| {
-                            anyhow::anyhow!(
-                                "provider stream truncated: invalid tool call arguments JSON for '{}': {e}",
-                                tc.name
-                            )
-                        })?;
-                    }
+        if *cancel.borrow() {
+            tool_calls.clear();
+        } else {
+            // 조각 누적된 raw_tool_args 를 최종 JSON 으로 1회 파싱 (L-10 + plan/05 §3.1).
+            for (tc, raw_args) in tool_calls.iter_mut().zip(raw_tool_args.iter()) {
+                if raw_args.is_empty() {
+                    continue;
+                }
+                if raw_args.trim().is_empty() {
+                    tc.input = json!({});
+                } else {
+                    tc.input = serde_json::from_str(raw_args).map_err(|e| {
+                        anyhow::anyhow!(
+                            "provider stream truncated: invalid tool call arguments JSON for '{}': {e}",
+                            tc.name
+                        )
+                    })?;
                 }
             }
         }
@@ -1230,6 +1294,7 @@ impl Provider {
                 input_tokens,
                 output_tokens,
                 cached_input_tokens,
+                cache_creation_input_tokens,
                 tool_calls,
                 served_model,
                 finish_reason,
@@ -1300,6 +1365,7 @@ impl Provider {
                 input_tokens: 1,
                 output_tokens: 1,
                 cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
                 tool_calls: v["tool_calls"]
                     .as_array()
                     .map(|a| {
@@ -1349,6 +1415,7 @@ impl Provider {
                 input_tokens: 1,
                 output_tokens: 1,
                 cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
                 tool_calls: vec![],
                 served_model: None,
                 finish_reason: Some("stop".to_string()),
@@ -1360,6 +1427,7 @@ impl Provider {
                 input_tokens: 1,
                 output_tokens: 1,
                 cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
                 tool_calls: vec![ToolCall {
                     id: "stub-tc-1".into(),
                     name: "ask_user_question".into(),
@@ -1379,6 +1447,7 @@ impl Provider {
                 input_tokens: 1,
                 output_tokens: 1,
                 cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
                 tool_calls: vec![ToolCall {
                     id: "stub-tc-1".into(),
                     name: "bash".into(),
@@ -1465,44 +1534,69 @@ fn chunk_text(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// SSE 를 **바이트 스트림**에서 줄 단위로 읽는다 (L-03).
+/// SSE 를 **바이트 스트림**에서 줄 단위로 읽는다 (L-03 + plan/05 §3.1).
 ///
-/// 원본 규칙: 응답을 한 덩어리로 받지 않고 조각이 오는 대로 처리한다.
-/// TCP 경계에서 잘려 들어온 줄은 다음 조각과 이어 붙이고, 바이트 스트림이
-/// 끝나면 마지막 미완 줄도 처리한다.
-pub struct SseLineReader<S: futures_util::Stream<Item = anyhow::Result<Vec<u8>>>> {
+/// 커서(`cursor`)를 전진시켜 매 줄마다 `Vec::drain` memmove 하는 비용을 제거하고,
+/// 소비 영역이 64KB 이상이면서 전체 버퍼의 절반 이상일 때만 1회 압축한다.
+pub struct SseLineReader<B: AsRef<[u8]>, S: futures_util::Stream<Item = anyhow::Result<B>>> {
     stream: std::pin::Pin<Box<S>>,
     buf: Vec<u8>,
+    cursor: usize,
 }
 
-impl<S: futures_util::Stream<Item = anyhow::Result<Vec<u8>>>> SseLineReader<S> {
+impl<B: AsRef<[u8]>, S: futures_util::Stream<Item = anyhow::Result<B>>> SseLineReader<B, S> {
     fn new(stream: S) -> Self {
         SseLineReader {
             stream: Box::pin(stream),
             buf: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.cursor == self.buf.len() {
+            self.buf.clear();
+            self.cursor = 0;
+        } else if self.cursor >= 65_536 && self.cursor * 2 >= self.buf.len() {
+            self.buf.drain(..self.cursor);
+            self.cursor = 0;
         }
     }
 
     /// 다음 완전한 줄. 스트림이 끝나면 `None`.
     async fn next_line(&mut self) -> anyhow::Result<Option<String>> {
         loop {
-            if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = self.buf.drain(..=pos).collect();
-                let mut line = line;
-                while line.last() == Some(&b'\r') || line.last() == Some(&b'\n') {
-                    line.pop();
+            let unread = &self.buf[self.cursor..];
+            if let Some(rel_pos) = unread.iter().position(|b| *b == b'\n') {
+                let mut end = self.cursor + rel_pos;
+                while end > self.cursor && self.buf[end - 1] == b'\r' {
+                    end -= 1;
                 }
-                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+                let out = String::from_utf8_lossy(&self.buf[self.cursor..end]).into_owned();
+                self.cursor += rel_pos + 1;
+                self.maybe_compact();
+                return Ok(Some(out));
             }
             match self.stream.as_mut().next().await {
-                Some(Ok(bytes)) => self.buf.extend_from_slice(&bytes),
+                Some(Ok(bytes)) => {
+                    self.maybe_compact();
+                    self.buf.extend_from_slice(bytes.as_ref());
+                }
                 Some(Err(e)) => return Err(e),
                 None => {
-                    if self.buf.is_empty() {
+                    if self.cursor >= self.buf.len() {
+                        self.buf.clear();
+                        self.cursor = 0;
                         return Ok(None);
                     }
-                    let tail = std::mem::take(&mut self.buf);
-                    return Ok(Some(String::from_utf8_lossy(&tail).into_owned()));
+                    let mut end = self.buf.len();
+                    while end > self.cursor && (self.buf[end - 1] == b'\r' || self.buf[end - 1] == b'\n') {
+                        end -= 1;
+                    }
+                    let out = String::from_utf8_lossy(&self.buf[self.cursor..end]).into_owned();
+                    self.buf.clear();
+                    self.cursor = 0;
+                    return Ok(Some(out));
                 }
             }
         }
@@ -2177,8 +2271,56 @@ fn image_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-fn extract_attached_images(text: &str) -> Vec<(&'static str, String)> {
+/// plan/05 §3.1: Vision 첨부 이미지 Base64 인코딩 LRU 캐시 (최대 16건 / 64 MiB).
+/// 다중 턴 대화에서 과거 메시지의 `[Attachment: ...]` 이미지를 매 턴 디스크에서 다시 읽고
+/// Base64 인코딩하는 중복 비용을 제거한다.
+const VISION_CACHE_MAX_ENTRIES: usize = 16;
+const VISION_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+struct VisionCacheEntry {
+    key: (std::path::PathBuf, u128, u64),
+    b64: std::sync::Arc<String>,
+}
+
+fn vision_b64_cache() -> &'static std::sync::Mutex<Vec<VisionCacheEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<VisionCacheEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn read_image_base64_cached(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<String> {
     use base64::Engine as _;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (path.to_path_buf(), mtime, meta.len());
+    if let Ok(mut guard) = vision_b64_cache().lock() {
+        if let Some(pos) = guard.iter().position(|e| e.key == key) {
+            let hit = guard.remove(pos);
+            let out = (*hit.b64).clone();
+            guard.push(hit);
+            return Some(out);
+        }
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let encoded = std::sync::Arc::new(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    let out = (*encoded).clone();
+    if let Ok(mut guard) = vision_b64_cache().lock() {
+        guard.retain(|e| e.key.0 != key.0);
+        guard.push(VisionCacheEntry { key, b64: encoded });
+        let mut total: usize = guard.iter().map(|e| e.b64.len()).sum();
+        while guard.len() > VISION_CACHE_MAX_ENTRIES || (guard.len() > 1 && total > VISION_CACHE_MAX_BYTES) {
+            let removed = guard.remove(0);
+            total = total.saturating_sub(removed.b64.len());
+        }
+    }
+    Some(out)
+}
+
+fn extract_attached_images(text: &str) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("[Attachment:") {
@@ -2189,8 +2331,7 @@ fn extract_attached_images(text: &str) -> Vec<(&'static str, String)> {
         if let Some(mime) = image_mime_for_path(path) {
             if let Ok(meta) = std::fs::metadata(path) {
                 if meta.len() > 0 && meta.len() <= 10 * 1024 * 1024 {
-                    if let Ok(bytes) = std::fs::read(path) {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    if let Some(b64) = read_image_base64_cached(path, &meta) {
                         out.push((mime, b64));
                     }
                 }
@@ -2292,6 +2433,7 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
             cached_input_tokens: 0,
+            cache_creation_input_tokens: 0,
             tool_calls: vec![ToolCall {
                 id: "tc-1".into(),
                 name: "mcp_local-mcp_readfile".into(),
@@ -3028,5 +3170,42 @@ mod tests {
         assert!(err.to_string().contains("500"), "unexpected error: {err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cursor_sse_line_reader_handles_chunk_boundaries_and_compaction() {
+        let mut raw = Vec::new();
+        for i in 0..1200 {
+            raw.extend_from_slice(format!("data: line-{i:04}-payload-0123456789abcdef0123456789abcdef\r\n").as_bytes());
+        }
+        raw.extend_from_slice(b"data: final-no-newline");
+        // 37바이트씩 잘라 청크 경계를 여러 번 쪼갠다.
+        let chunks: Vec<anyhow::Result<Vec<u8>>> = raw.chunks(37).map(|c| Ok(c.to_vec())).collect();
+        let mut reader = SseLineReader::new(futures_util::stream::iter(chunks));
+        let mut lines = Vec::new();
+        while let Some(line) = reader.next_line().await.unwrap() {
+            lines.push(line);
+        }
+        assert_eq!(lines.len(), 1201);
+        assert!(lines[0].starts_with("data: line-0000-"));
+        assert!(lines[1199].starts_with("data: line-1199-"));
+        assert_eq!(lines[1200], "data: final-no-newline");
+    }
+
+    #[test]
+    fn vision_base64_cache_hits_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!("connect-vis-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tiny.png");
+        std::fs::write(&p, b"\x89PNG\r\n\x1a\nhello").unwrap();
+        let m1 = std::fs::metadata(&p).unwrap();
+        let a = read_image_base64_cached(&p, &m1).unwrap();
+        let b = read_image_base64_cached(&p, &m1).unwrap();
+        assert_eq!(a, b);
+        std::fs::write(&p, b"\x89PNG\r\n\x1a\nhello-world-updated").unwrap();
+        let m2 = std::fs::metadata(&p).unwrap();
+        let c = read_image_base64_cached(&p, &m2).unwrap();
+        assert_ne!(a, c);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

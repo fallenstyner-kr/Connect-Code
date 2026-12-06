@@ -57,7 +57,7 @@ extern "system" {
     fn GetWindow(hwnd: isize, cmd: u32) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
     fn IsWindowVisible(hwnd: isize) -> i32;
-    fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -139,7 +139,9 @@ fn tick(main: isize) {
             unsafe { SetWindowLongPtrW(main, GWLP_HWNDPARENT, 0) };
         }
         if unsafe { IsWindowVisible(main) } == 0 {
-            unsafe { ShowWindow(main, SW_SHOWNOACTIVATE) };
+            // 백그라운드 가드 스레드에서 동기 `ShowWindow` 를 부르면 UI 스레드가 바쁘거나 종료 중일 때
+            // 교착될 수 있으므로 비동기 `ShowWindowAsync` 로 호출한다.
+            unsafe { ShowWindowAsync(main, SW_SHOWNOACTIVATE) };
         }
         // SAFETY: 콜백은 같은 프로세스의 창만 건드리고 패닉하지 않는다.
         unsafe { EnumWindows(disown_if_stray_top_level, main) };
@@ -201,6 +203,52 @@ mod tests {
         ) -> isize;
         fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn DestroyWindow(hwnd: isize) -> i32;
+        fn PeekMessageW(
+            msg: *mut RawMsg,
+            hwnd: isize,
+            filter_min: u32,
+            filter_max: u32,
+            remove_msg: u32,
+        ) -> i32;
+        fn TranslateMessage(msg: *const RawMsg) -> i32;
+        fn DispatchMessageW(msg: *const RawMsg) -> isize;
+    }
+
+    #[repr(C)]
+    struct RawMsg {
+        hwnd: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+        lprivate: u32,
+    }
+
+    const PM_REMOVE: u32 = 0x0001;
+
+    /// `tick()` 이 같은 프로세스의 모든 최상위 창 소유자를 갱신하므로, 실제 Win32 창을 띄우는
+    /// 테스트끼리 병렬 실행 시 서로의 테스트 창을 가로채지 않도록 직렬화한다.
+    static WIN32_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn pump_thread_messages() {
+        let mut msg = RawMsg {
+            hwnd: 0,
+            message: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+            lprivate: 0,
+        };
+        while unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) } != 0 {
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
     }
 
     #[repr(C)]
@@ -280,6 +328,7 @@ mod tests {
 
     #[test]
     fn a_real_cross_thread_same_process_ime_overlay_window_is_disowned_and_stops_looking_like_the_main_window() {
+        let _serial = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 실제 버그의 전제(본 창과 "다른 스레드", "같은 프로세스")를 그대로 만든다 — 진짜
         // Win32 창 둘을 두 스레드에 띄우고, .NET 의 후보 판정을 그대로 재현해 본다.
         let Some(main_hwnd) = make_test_window("CcTestMainBug001") else {
@@ -288,15 +337,24 @@ mod tests {
         };
 
         let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let overlay_thread = std::thread::spawn(move || {
             let Some(overlay_hwnd) = make_test_window(IME_OVERLAY_CLASS) else {
                 let _ = tx.send(None);
                 return;
             };
             let _ = tx.send(Some(overlay_hwnd));
-            // 메인 스레드의 확인이 끝날 때까지 창을 살려 둔다 — 스레드가 끝나면 그 창도 같이 사라진다.
-            std::thread::sleep(Duration::from_millis(800));
+            // 실제 Windows IME 스레드처럼 메시지 큐를 펌프하며 종료 신호를 기다린다.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                pump_thread_messages();
+                if done_rx.try_recv().is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
             unsafe { DestroyWindow(overlay_hwnd) };
+            pump_thread_messages();
         });
 
         let Some(overlay_hwnd) = rx.recv().unwrap() else {
@@ -327,8 +385,17 @@ mod tests {
         // 본 창 자신은 당연히 그대로 후보다 — 넘어갈 곳이 있어야 고치는 의미가 있다.
         assert!(is_dotnet_main_window_candidate(main_hwnd));
 
+        // 소유자가 지정된 다른 스레드 창을 파괴할 때 Windows 가 본 창 스레드에 동기 메시지를
+        // 보낼 수 있으므로, 실제 UI 스레드처럼 메시지를 펌프하며 워커 스레드 종료를 기다린다.
+        let _ = done_tx.send(());
+        let join_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !overlay_thread.is_finished() && std::time::Instant::now() < join_deadline {
+            pump_thread_messages();
+            std::thread::sleep(Duration::from_millis(10));
+        }
         overlay_thread.join().unwrap();
         unsafe { DestroyWindow(main_hwnd) };
+        pump_thread_messages();
     }
 
     /// 12차 QA `BUG-003`: 클래스 이름이 `IME_OVERLAY_CLASS` 와 다른 보조 창도 똑같이
@@ -336,6 +403,7 @@ mod tests {
     /// 전혀 다른 종류의 보조 창이 떠도 안전하다.
     #[test]
     fn a_stray_window_with_an_unrelated_class_name_is_also_disowned() {
+        let _serial = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(main_hwnd) = make_test_window("CcTestMainBug003") else {
             eprintln!("skip: 테스트 창을 만들지 못했다(헤드리스/권한 제약일 수 있다)");
             return;
@@ -362,6 +430,7 @@ mod tests {
 
         unsafe { DestroyWindow(other_hwnd) };
         unsafe { DestroyWindow(main_hwnd) };
+        pump_thread_messages();
     }
 
     /// 22차 QA `BUG-003`: 본 창 자신이 (원인이 무엇이든) 소유자가 생기거나 숨겨지면
@@ -369,6 +438,7 @@ mod tests {
     /// 전제를 매번 스스로 복구하는지 확인한다.
     #[test]
     fn tick_self_heals_the_main_window_losing_owner_or_visibility() {
+        let _serial = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(main_hwnd) = make_test_window("CcTestMainBug003SelfHeal") else {
             eprintln!("skip: 테스트 창을 만들지 못했다(헤드리스/권한 제약일 수 있다)");
             return;
@@ -390,5 +460,6 @@ mod tests {
 
         unsafe { DestroyWindow(bogus_owner) };
         unsafe { DestroyWindow(main_hwnd) };
+        pump_thread_messages();
     }
 }

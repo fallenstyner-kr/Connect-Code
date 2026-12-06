@@ -37,17 +37,25 @@ impl DuckDuckGoClient {
 
     /// 검색 — `format=json&no_html=1&skip_disambig=1&no_redirect=1` GET.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<DuckDuckGoResult>, String> {
+        self.search_with_client(crate::http_pool::shared_async_client(), query, limit)
+            .await
+    }
+
+    /// 지정된 `reqwest::Client`(예: `shared_http_runtime_client`)로 검색한다 — 크로스-런타임 풀 오염 방지.
+    pub(crate) async fn search_with_client(
+        &self,
+        client: &reqwest::Client,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<DuckDuckGoResult>, String> {
         let url = format!(
             "{}?q={}&format=json&no_html=1&skip_disambig=1&no_redirect=1",
             self.api_url,
             url_encode(query)
         );
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|e| format!("web search client init failed: {e}"))?;
         let resp = client
             .get(&url)
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
             .map_err(|e| format!("web search request failed: {e}"))?;
@@ -132,38 +140,40 @@ pub fn flatten_topics(topics: &[Value]) -> Vec<DuckDuckGoResult> {
 
 /// `web_search` 도구(동기 래퍼) — `execute`(sync) 에서 호출.
 ///
-/// Tokio 멀티스레드 런타임 내부(`agent.rs` -> `tools::execute`)에서 불려도
-/// 중첩 런타임 패닉이 나지 않도록 격리된 OS 스레드 위에서 `current_thread` 런타임을 실행한다.
+/// 공용 상주 HTTP 런타임(`http_pool::shared_http_runtime`)과 전용 클라이언트
+/// (`shared_http_runtime_client`)를 사용해 단명 런타임 생성·종료로 인한 커넥션 풀 오염을 막는다.
 pub fn web_search_sync(input: &Value, settings: &Value, secrets: Option<&SecretsLookup>) -> (bool, Value) {
     let query = input["query"].as_str().unwrap_or("");
-    std::thread::scope(|s| {
-        match s
-            .spawn(|| {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        return (
-                            false,
-                            json!({ "error": format!("web_search runtime failed: {e}") }),
-                        )
-                    }
-                };
-                rt.block_on(run_web_search(settings, secrets, query))
-            })
-            .join()
-        {
-            Ok(res) => res,
-            Err(_) => (false, json!({ "error": "web_search worker thread panicked" })),
-        }
-    })
+    let rt = crate::http_pool::shared_http_runtime();
+    let fut = run_web_search_with_client(
+        crate::http_pool::shared_http_runtime_client(),
+        settings,
+        secrets,
+        query,
+    );
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| {
+            s.spawn(|| rt.block_on(fut))
+                .join()
+                .unwrap_or_else(|_| (false, json!({ "error": "web_search worker thread panicked" })))
+        })
+    } else {
+        rt.block_on(fut)
+    }
 }
 
 /// 원본 `runWebSearch` — provider 분기 (duckduckgo 기본 / firecrawl). 상한은 설정 범위
 /// (1..99, 기본 5) — 로더와 CLI 는 묶지 않으므로 이 줄이 실제 상한.
 pub async fn run_web_search(
+    settings: &Value,
+    secrets: Option<&SecretsLookup>,
+    query: &str,
+) -> (bool, Value) {
+    run_web_search_with_client(crate::http_pool::shared_async_client(), settings, secrets, query).await
+}
+
+async fn run_web_search_with_client(
+    client: &reqwest::Client,
     settings: &Value,
     secrets: Option<&SecretsLookup>,
     query: &str,
@@ -213,8 +223,8 @@ pub async fn run_web_search(
         return (ok, v);
     }
     // 원본 duckduckgoSearch — 결과 없음을 degraded 로 구분 (정보 없음으로 취급).
-    let client = DuckDuckGoClient::new(None);
-    match client.search(query, max_results).await {
+    let ddg = DuckDuckGoClient::new(None);
+    match ddg.search_with_client(client, query, max_results).await {
         Ok(results) if results.is_empty() => shape(
             false,
             "duckduckgo_degraded",

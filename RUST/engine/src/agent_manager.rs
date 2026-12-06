@@ -1657,22 +1657,7 @@ pub async fn test_server_connection(server: &AgentServerConfig, cwd: &Path) -> C
     }
 
     let timeout_sec = server.timeout_sec.clamp(3, 30);
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_sec))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return ConnectionTestResult {
-                ok: false,
-                status: "unreachable".to_string(),
-                latency_ms: started.elapsed().as_millis() as u64,
-                models: Vec::new(),
-                model_found: None,
-                message: crate::i18n::tr(&format!("HTTP 클라이언트 생성 실패: {e}"), &format!("Failed to build HTTP client: {e}")),
-            }
-        }
-    };
+    let client = crate::http_pool::shared_async_client();
 
     let api_key = resolve_api_key(&server.api_key_ref, cwd);
     let (probe_url, is_ollama) = match server.provider_type.as_str() {
@@ -1691,7 +1676,7 @@ pub async fn test_server_connection(server: &AgentServerConfig, cwd: &Path) -> C
         _ => (format!("{base}/models"), false),
     };
 
-    let mut req = client.get(&probe_url);
+    let mut req = client.get(&probe_url).timeout(Duration::from_secs(timeout_sec));
     if let Some(ref key) = api_key {
         if server.provider_type == "anthropic" {
             req = req
@@ -2483,10 +2468,12 @@ pub async fn invoke_sub_agent_with_cancel(
                     // 취소·거부)가 될 때까지 `tasks/get` 으로 짧게 폴링한다(이 호출의 전체 제한
                     // 시간 안에서만 — 영원히 기다리지 않는다).
                     if matches!(remote_state, crate::a2a::TaskState::Submitted | crate::a2a::TaskState::Working) {
-                        let poll_deadline = Instant::now() + Duration::from_secs(timeout_sec.clamp(5, 120));
+                        let poll_req_timeout = Duration::from_secs(timeout_sec.clamp(5, 120));
+                        let poll_deadline = Instant::now() + poll_req_timeout;
                         // plan/06 §3.4(2026-12-05): 폴링용 HTTP 클라이언트는 루프 밖에서 한 번만 만든다 —
                         // 전엔 500ms 틱마다 `get_task` 안에서 `reqwest::Client` 를 새로 만들었다.
                         let poll_client = crate::a2a::a2a_http_client(timeout_sec, 5, 120);
+                        let mut poll_cancelled = false;
                         while matches!(remote_state, crate::a2a::TaskState::Submitted | crate::a2a::TaskState::Working)
                             && Instant::now() < poll_deadline
                             && !is_cancelled_opt(cancel)
@@ -2494,7 +2481,7 @@ pub async fn invoke_sub_agent_with_cancel(
                             let Ok(poll_client) = poll_client.as_ref() else { break };
                             tokio::select! {
                                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                                _ = wait_cancelled_opt(cancel) => break,
+                                _ = wait_cancelled_opt(cancel) => { poll_cancelled = true; break; }
                             }
                             // 조회 요청 자체도 취소 · 폴링 마감과 경합시킨다(틱 사이 대기만 경합하던 것을 보강).
                             let polled_res = tokio::select! {
@@ -2504,8 +2491,9 @@ pub async fn invoke_sub_agent_with_cancel(
                                     &sub.a2a.protocol_binding,
                                     bearer.as_deref(),
                                     &remote_tid,
+                                    poll_req_timeout,
                                 ) => r,
-                                _ = wait_cancelled_opt(cancel) => break,
+                                _ = wait_cancelled_opt(cancel) => { poll_cancelled = true; break; }
                                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(poll_deadline)) => break,
                             };
                             match polled_res
@@ -2518,6 +2506,27 @@ pub async fn invoke_sub_agent_with_cancel(
                                 // 조회 자체가 실패하면(엔드포인트 일시 장애 등) 가진 마지막 정보로 끝낸다.
                                 Err(_) => break,
                             }
+                        }
+                        // plan/06 §3.4: 사용자 취소로 폴링을 끊을 때 원격 좀비 태스크를 방치하지 않도록
+                        // 짧은 제한 시간으로 `tasks/cancel`을 fire-and-forget 전송한다.
+                        if (poll_cancelled || is_cancelled_opt(cancel))
+                            && matches!(remote_state, crate::a2a::TaskState::Submitted | crate::a2a::TaskState::Working)
+                        {
+                            let ep_c = endpoint.to_string();
+                            let bind_c = sub.a2a.protocol_binding.clone();
+                            let bearer_c = bearer.clone();
+                            let tid_c = remote_tid.clone();
+                            tokio::spawn(async move {
+                                let _ = crate::a2a::A2aClient::cancel_task(
+                                    &ep_c,
+                                    &bind_c,
+                                    bearer_c.as_deref(),
+                                    &tid_c,
+                                    5,
+                                )
+                                .await;
+                            });
+                            remote_state = crate::a2a::TaskState::Canceled;
                         }
                     }
                     let ok = !matches!(
@@ -2918,10 +2927,7 @@ async fn invoke_sub_agent_with_mcp_tools(
 
     let base = sub.server.base_url.trim().trim_end_matches('/');
     let url = format!("{base}/chat/completions");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_sec))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = crate::http_pool::shared_async_client();
     let api_key = resolve_api_key(&sub.server.api_key_ref, cwd);
 
     let mut messages = vec![
@@ -2932,92 +2938,106 @@ async fn invoke_sub_agent_with_mcp_tools(
     let mut final_text = String::new();
 
     for _round in 0..4 {
+        // plan/06 §3.4: 서브에이전트 LLM 호출도 `"stream": true` 로 전환해 토큰 단위 스트리밍과
+        // 즉각 취소를 지원한다(mock JSON 서버는 응답 헤더/본문 자동 판별로 하위 호환 유지).
         let body = json!({
             "model": sub.server.model_id,
-            "stream": false,
+            "stream": true,
             "temperature": sub.server.temperature,
             "top_p": sub.server.top_p,
             "max_tokens": sub.server.max_tokens,
             "messages": messages,
             "tools": tool_defs,
         });
-        let mut req = client.post(&url).json(&body);
-        if let Some(ref key) = api_key {
-            req = req.header("Authorization", format!("Bearer {key}"));
+        let (msg_text, tool_calls) = send_openai_compat_streamed(
+            client,
+            &url,
+            api_key.as_deref(),
+            &body,
+            Duration::from_secs(timeout_sec),
+            cancel,
+        )
+        .await?;
+        let mut msg = json!({ "role": "assistant", "content": msg_text });
+        if !tool_calls.is_empty() {
+            msg["tool_calls"] = Value::Array(tool_calls.clone());
         }
-        let resp = tokio::select! {
-            r = req.send() => r.map_err(|e| crate::i18n::tr(&format!("OpenAI-compatible 요청 실패: {e}"), &format!("OpenAI-compatible request failed: {e}")))?,
-            _ = wait_cancelled_opt(cancel) => {
-                return Err("cancelled".to_string());
-            }
-        };
-        if !resp.status().is_success() {
-            let code = resp.status();
-            // 전체점검 QA item9: 헤더 이후 본문(비스트리밍) 대기는 전엔 취소를 전혀 안 봐,
-            // background_cancel 이 "stopped" 를 기록한 뒤에도 느린 응답 본문을 다 받을
-            // 때까지(최악 `timeout_sec`, 최대 600s) 실제 호출이 계속 돌았다 — `req.send()`
-            // 와 같은 패턴으로 본문 읽기도 취소와 경쟁시킨다.
-            let txt = tokio::select! {
-                r = resp.text() => r.unwrap_or_default(),
-                _ = wait_cancelled_opt(cancel) => {
-                    return Err("cancelled".to_string());
-                }
-            };
-            return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
-        }
-        let val: Value = tokio::select! {
-            r = resp.json() => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
-            _ = wait_cancelled_opt(cancel) => {
-                return Err("cancelled".to_string());
-            }
-        };
-        let msg = val["choices"][0]["message"].clone();
-        final_text = msg["content"].as_str().unwrap_or("").to_string();
-        let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        final_text = msg_text;
         if tool_calls.is_empty() {
             break;
         }
         messages.push(msg);
 
-        for tc in tool_calls {
+        // plan/01 §3.3 + plan/06 §3.3: 서브에이전트의 다중 MCP 도구 호출을 `JoinSet` 으로
+        // 병렬 실행하고 원본 `idx` 순으로 정렬해 `messages` 에 결정적으로 기록한다.
+        let mut join_set: tokio::task::JoinSet<(usize, String, Result<String, String>)> =
+            tokio::task::JoinSet::new();
+        let mut immediate_results: Vec<(usize, String, String)> = Vec::new();
+        let mut active_servers: Vec<String> = Vec::new();
+
+        for (idx, tc) in tool_calls.into_iter().enumerate() {
             let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
             let fn_name = tc["function"]["name"].as_str().unwrap_or("").to_string();
             let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
             let args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
 
-            let tool_out = if let Some((srv_name, real_name)) = tool_map.get(&fn_name).cloned() {
+            if let Some((srv_name, real_name)) = tool_map.get(&fn_name).cloned() {
                 used_tools.push(format!("{srv_name}.{real_name}"));
-                // plan/06 §3.3: 매니저 전역 잠금 없이 빌린 `Arc<McpClient>` 로 바로 부르고, 취소와
-                // 경합시킨다 — 전엔 `mgr_c.lock()` 을 쥔 채 블로킹 호출해 취소가 도구 호출 끝까지
-                // 전달되지 않았다. 취소 시 이 대여가 그 연결의 유일한 사용자일 때만 `abort()` 한다
-                // (공유 중인 다른 서브 에이전트의 호출까지 깨우지 않게).
                 let Some(lease) = leases.get(&srv_name) else {
                     return Err(format!("MCP lease missing for {srv_name}"));
                 };
                 lease.touch();
+                active_servers.push(srv_name.clone());
                 let client = lease.client().clone();
-                let handle = tokio::task::spawn_blocking(move || {
-                    client
+                join_set.spawn_blocking(move || {
+                    let r = client
                         .call_tool(&real_name, &args_val)
                         .map(|v| serde_json::to_string(&v).unwrap_or_default())
-                        .map_err(|e| e.msg())
+                        .map_err(|e| e.msg());
+                    (idx, tc_id, r)
                 });
-                let res_str = tokio::select! {
-                    joined = handle => joined.unwrap_or_else(|e| Err(format!("MCP task join error: {e}"))),
-                    _ = wait_cancelled_opt(cancel) => {
-                        lease.abort_if_exclusive();
-                        return Err("cancelled".to_string());
-                    }
-                };
-                lease.touch();
-                match res_str {
-                    Ok(s) => s,
-                    Err(err) => json!({ "error": err }).to_string(),
-                }
             } else {
-                json!({ "error": format!("Tool '{fn_name}' is not allowed for this agent") }).to_string()
-            };
+                immediate_results.push((
+                    idx,
+                    tc_id,
+                    json!({ "error": format!("Tool '{fn_name}' is not allowed for this agent") })
+                        .to_string(),
+                ));
+            }
+        }
 
+        while !join_set.is_empty() {
+            let next = tokio::select! {
+                res = join_set.join_next() => res,
+                _ = wait_cancelled_opt(cancel) => {
+                    for srv in &active_servers {
+                        if let Some(lease) = leases.get(srv) {
+                            lease.abort_if_exclusive();
+                        }
+                    }
+                    join_set.abort_all();
+                    return Err("cancelled".to_string());
+                }
+            };
+            if let Some(joined) = next {
+                match joined {
+                    Ok((idx, tc_id, Ok(s))) => immediate_results.push((idx, tc_id, s)),
+                    Ok((idx, tc_id, Err(err))) => {
+                        immediate_results.push((idx, tc_id, json!({ "error": err }).to_string()))
+                    }
+                    Err(e) => {
+                        return Err(format!("MCP task join error: {e}"));
+                    }
+                }
+            }
+        }
+        for srv in &active_servers {
+            if let Some(lease) = leases.get(srv) {
+                lease.touch();
+            }
+        }
+        immediate_results.sort_by_key(|(idx, _, _)| *idx);
+        for (_, tc_id, tool_out) in immediate_results {
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": tc_id,
@@ -3085,10 +3105,8 @@ async fn call_agent_server_once(
         ));
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_sec))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = crate::http_pool::shared_async_client();
+    let req_timeout = Duration::from_secs(timeout_sec);
     let api_key = resolve_api_key(&server.api_key_ref, cwd);
 
     match server.provider_type.as_str() {
@@ -3109,7 +3127,7 @@ async fn call_agent_server_once(
                     "num_ctx": server.context_window,
                 }
             });
-            let mut req = client.post(&url).json(&body);
+            let mut req = client.post(&url).timeout(req_timeout).json(&body);
             if let Some(key) = api_key {
                 req = req.header("Authorization", format!("Bearer {key}"));
             }
@@ -3148,6 +3166,7 @@ async fn call_agent_server_once(
             });
             let mut req = client
                 .post(&url)
+                .timeout(req_timeout)
                 .header("anthropic-version", "2023-06-01")
                 .json(&body);
             if let Some(key) = api_key {
@@ -3200,7 +3219,7 @@ async fn call_agent_server_once(
                 }
             });
             let resp = tokio::select! {
-                r = client.post(&url).json(&body).send() => r.map_err(|e| crate::i18n::tr(&format!("Gemini 요청 실패: {e}"), &format!("Gemini request failed: {e}")))?,
+                r = client.post(&url).timeout(req_timeout).json(&body).send() => r.map_err(|e| crate::i18n::tr(&format!("Gemini 요청 실패: {e}"), &format!("Gemini request failed: {e}")))?,
                 _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
             };
             if !resp.status().is_success() {
@@ -3231,11 +3250,11 @@ async fn call_agent_server_once(
             Ok(text)
         }
         _ => {
-            // openai_compatible (`/v1/chat/completions`)
+            // openai_compatible (`/v1/chat/completions`, plan/06 §3.4: `"stream": true` + SSE 파싱)
             let url = format!("{base}/chat/completions");
             let body = json!({
                 "model": server.model_id,
-                "stream": false,
+                "stream": true,
                 "temperature": server.temperature,
                 "top_p": server.top_p,
                 "max_tokens": server.max_tokens,
@@ -3244,37 +3263,171 @@ async fn call_agent_server_once(
                     { "role": "user", "content": user_content }
                 ]
             });
-            let mut req = client.post(&url).json(&body);
-            if let Some(key) = api_key {
-                req = req.header("Authorization", format!("Bearer {key}"));
-            }
-            let resp = tokio::select! {
-                r = req.send() => r.map_err(|e| crate::i18n::tr(&format!("OpenAI-compatible 요청 실패: {e}"), &format!("OpenAI-compatible request failed: {e}")))?,
-                _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
-            };
-            if !resp.status().is_success() {
-                let code = resp.status();
-                // 전체점검 QA item9: 헤더 이후 본문(비스트리밍) 대기는 전엔 취소를 전혀 안 봐,
-                // background_cancel 이 "stopped" 를 기록한 뒤에도 느린 응답 본문을 다 받을
-                // 때까지(최악 `timeout_sec`, 최대 600s) 실제 호출이 계속 돌았다 — `req.send()`
-                // 와 같은 패턴으로 본문 읽기도 취소와 경쟁시킨다.
-                let txt = tokio::select! {
-                    r = resp.text() => r.unwrap_or_default(),
-                    _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
-                };
-                return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
-            }
-            let val: Value = tokio::select! {
-                r = resp.json() => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
-                _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
-            };
-            let text = val["choices"][0]["message"]["content"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
+            let (text, _tool_calls) = send_openai_compat_streamed(
+                client,
+                &url,
+                api_key.as_deref(),
+                &body,
+                req_timeout,
+                cancel,
+            )
+            .await?;
             Ok(text)
         }
     }
+}
+
+/// plan/06 §3.4: 서브에이전트 OpenAI-compatible 스트리밍 호출기.
+/// SSE(`text/event-stream` 또는 `data:` 라인) 응답을 청크마다 `cancel`과 경합하며 누적하고,
+/// 일반 JSON 응답을 돌려주는 구형/모의 서버도 투명하게 파싱한다.
+async fn send_openai_compat_streamed(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+    body: &Value,
+    req_timeout: Duration,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Result<(String, Vec<Value>), String> {
+    use futures_util::StreamExt;
+
+    let mut req = client.post(url).timeout(req_timeout).json(body);
+    if let Some(key) = api_key {
+        req = req.header("Authorization", format!("Bearer {key}"));
+    }
+    let resp = tokio::select! {
+        r = req.send() => r.map_err(|e| crate::i18n::tr(&format!("OpenAI-compatible 요청 실패: {e}"), &format!("OpenAI-compatible request failed: {e}")))?,
+        _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+    };
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let txt = tokio::select! {
+            r = resp.text() => r.unwrap_or_default(),
+            _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+        };
+        return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
+    }
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+
+    if !is_sse {
+        let raw = tokio::select! {
+            r = resp.text() => r.map_err(|e| crate::i18n::tr(&format!("응답 읽기 실패: {e}"), &format!("Failed to read response: {e}")))?,
+            _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            let msg = &val["choices"][0]["message"];
+            let text = msg["content"].as_str().unwrap_or("").to_string();
+            let tcs = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+            return Ok((text, tcs));
+        }
+        // Content-Type 이 text/event-stream 이 아니어도 `data:` SSE 포맷이면 파싱 시도
+        return parse_openai_sse_lines(&raw);
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut text_out = String::new();
+    let mut tool_slots: std::collections::BTreeMap<usize, (String, String, String)> = std::collections::BTreeMap::new();
+    let mut buf = String::new();
+    let deadline = tokio::time::Instant::now() + req_timeout;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("stream timeout".to_string());
+        }
+        let next_chunk = tokio::select! {
+            c = tokio::time::timeout(remaining, stream.next()) => match c {
+                Ok(Some(Ok(bytes))) => bytes,
+                Ok(Some(Err(e))) => return Err(format!("stream read error: {e}")),
+                Ok(None) => break,
+                Err(_) => return Err("stream timeout".to_string()),
+            },
+            _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+        };
+        buf.push_str(&String::from_utf8_lossy(&next_chunk));
+        while let Some(pos) = buf.find('\n') {
+            let line = buf[..pos].trim_end_matches('\r').to_string();
+            buf.drain(..=pos);
+            apply_openai_sse_line(&line, &mut text_out, &mut tool_slots);
+        }
+    }
+    if !buf.trim().is_empty() {
+        apply_openai_sse_line(buf.trim_end_matches('\r'), &mut text_out, &mut tool_slots);
+    }
+    Ok((text_out, finalize_streamed_tool_calls(tool_slots)))
+}
+
+fn apply_openai_sse_line(
+    line: &str,
+    text_out: &mut String,
+    tool_slots: &mut std::collections::BTreeMap<usize, (String, String, String)>,
+) {
+    let Some(data) = line.strip_prefix("data:") else { return };
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(data) else { return };
+    let delta = &val["choices"][0]["delta"];
+    if let Some(c) = delta["content"].as_str() {
+        text_out.push_str(c);
+    }
+    if let Some(tcs) = delta["tool_calls"].as_array() {
+        for (fallback_idx, tc) in tcs.iter().enumerate() {
+            let idx = tc["index"].as_u64().map(|n| n as usize).unwrap_or(fallback_idx);
+            let entry = tool_slots.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
+            if let Some(id) = tc["id"].as_str() {
+                if !id.is_empty() {
+                    entry.0 = id.to_string();
+                }
+            }
+            if let Some(name) = tc["function"]["name"].as_str() {
+                entry.1.push_str(name);
+            }
+            if let Some(args) = tc["function"]["arguments"].as_str() {
+                entry.2.push_str(args);
+            }
+        }
+    }
+}
+
+fn finalize_streamed_tool_calls(
+    tool_slots: std::collections::BTreeMap<usize, (String, String, String)>,
+) -> Vec<Value> {
+    tool_slots
+        .into_iter()
+        .map(|(idx, (id, name, args))| {
+            let call_id = if id.is_empty() { format!("sub_tc_{idx}") } else { id };
+            json!({
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": args,
+                }
+            })
+        })
+        .collect()
+}
+
+fn parse_openai_sse_lines(raw: &str) -> Result<(String, Vec<Value>), String> {
+    let mut text_out = String::new();
+    let mut tool_slots = std::collections::BTreeMap::new();
+    let mut saw_data = false;
+    for line in raw.lines() {
+        if line.starts_with("data:") {
+            saw_data = true;
+            apply_openai_sse_line(line.trim_end_matches('\r'), &mut text_out, &mut tool_slots);
+        }
+    }
+    if !saw_data {
+        return Err(crate::i18n::tr("JSON 파싱 실패", "Failed to parse JSON"));
+    }
+    Ok((text_out, finalize_streamed_tool_calls(tool_slots)))
 }
 
 /// 폴백이 꺼진(`fallback_to_main_on_sub_error=false`) 필수 서브 에이전트가 실패했는지 확인한다.
@@ -4750,5 +4903,22 @@ while ($null -ne ($line = $reader.ReadLine())) {
             "걸린 시간이 ~5초 근방이어야 한다(60초 기본값을 썼다면 7초 지연 응답은 성공했을 것) — 실제: {elapsed:?}"
         );
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn sub_agent_sse_parser_reassembles_text_and_tool_calls() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"function\":{\"name\":\"get_\",\"arguments\":\"{\\\"k\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"info\",\"arguments\":\"1}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (text, tcs) = parse_openai_sse_lines(sse).expect("parse sse");
+        assert_eq!(text, "Hello world");
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0]["id"], "tc1");
+        assert_eq!(tcs[0]["function"]["name"], "get_info");
+        assert_eq!(tcs[0]["function"]["arguments"], "{\"k\":1}");
     }
 }

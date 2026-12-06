@@ -391,14 +391,61 @@ pub struct SkillRecord {
     pub triggers: Vec<String>,
     #[serde(default)]
     pub required_tools: Vec<String>,
+    /// plan/04 §3.3-4: 조건부 스킬 경로 글롭 패턴(`paths:`). 비어 있으면 전역 스킬로 정적
+    /// 시스템 프롬프트에 노출되고, 패턴이 있으면 파일 도구가 일치 경로에 접근할 때 지연 활성화된다.
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 /// 본문 상한 — 원본 `MAX_BODY_BYTES`(16KB).
 pub const MAX_SKILL_BODY_BYTES: usize = 16 * 1024;
 const TRUNCATION_FOOTER: &str = "\n…(skill body truncated)";
+const SKILL_PARSE_CACHE_CAP: usize = 256;
+const SKILL_PARSE_CACHE_MAX_BYTES: usize = 16 * 1024;
+
+struct SkillParseCache {
+    entries: HashMap<(String, String), Option<SkillRecord>>,
+    order: std::collections::VecDeque<(String, String)>,
+}
+
+fn skill_parse_cache() -> &'static std::sync::Mutex<SkillParseCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SkillParseCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(SkillParseCache {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        })
+    })
+}
 
 /// SKILL.md 파싱 — 원본 `parseSkill`(frontmatter + 본문 절단).
+/// plan/04 §3.3: 16KB 이하 입력에 대해 256건 FIFO 프로세스 캐시를 적용해 동일 스킬 재파싱을 생략한다.
 pub fn parse_skill(raw: &str, file: &str) -> Option<SkillRecord> {
+    if raw.len() <= SKILL_PARSE_CACHE_MAX_BYTES {
+        let key = (raw.to_string(), file.to_string());
+        if let Ok(guard) = skill_parse_cache().lock() {
+            if let Some(hit) = guard.entries.get(&key) {
+                return hit.clone();
+            }
+        }
+        let parsed = parse_skill_uncached(raw, file);
+        if let Ok(mut guard) = skill_parse_cache().lock() {
+            if !guard.entries.contains_key(&key) {
+                while guard.order.len() >= SKILL_PARSE_CACHE_CAP {
+                    if let Some(oldest) = guard.order.pop_front() {
+                        guard.entries.remove(&oldest);
+                    }
+                }
+                guard.order.push_back(key.clone());
+                guard.entries.insert(key, parsed.clone());
+            }
+        }
+        return parsed;
+    }
+    parse_skill_uncached(raw, file)
+}
+
+fn parse_skill_uncached(raw: &str, file: &str) -> Option<SkillRecord> {
     // 8차 QA(S-RT-01, 2026-12-04): UTF-8 BOM(`\u{feff}`)으로 시작하는 파일은 `read_to_string`이
     // 그대로 디코딩해 첫 줄이 `"\u{feff}---"`가 되고, 그 아래 `.trim() == "---"` 검사가 걸려
     // frontmatter 전체를 못 찾았다 — 이름을 디렉터리명으로 폴백하고 frontmatter 원문이 본문에
@@ -408,6 +455,7 @@ pub fn parse_skill(raw: &str, file: &str) -> Option<SkillRecord> {
     let mut name: Option<String> = None;
     let mut description = String::new();
     let mut mcp: Option<crate::p15_mcp_skill::SkillMcpConfig> = None;
+    let mut paths: Vec<String> = Vec::new();
     let mut body_start = 0;
     if lines.first().map(|l| l.trim() == "---").unwrap_or(false) {
         if let Some(end) = lines[1..].iter().position(|l| l.trim() == "---") {
@@ -457,6 +505,39 @@ pub fn parse_skill(raw: &str, file: &str) -> Option<SkillRecord> {
                             description = val;
                             i = j;
                             continue;
+                        }
+                        // plan/04 §3.3-4: 조건부 스킬 `paths:` (인라인 JSON/YAML 배열 · 쉼표 구분 · 멀티라인 리스트).
+                        "paths" => {
+                            if v.starts_with('[') {
+                                let inner = v.trim_start_matches('[').trim_end_matches(']');
+                                for item in inner.split(',') {
+                                    let p = unquote_yaml_scalar(item);
+                                    if !p.is_empty() {
+                                        paths.push(p);
+                                    }
+                                }
+                            } else if !v.is_empty() {
+                                for item in v.split(',') {
+                                    let p = unquote_yaml_scalar(item);
+                                    if !p.is_empty() {
+                                        paths.push(p);
+                                    }
+                                }
+                            } else {
+                                let mut j = i + 1;
+                                while j < end && (lines[j].starts_with(' ') || lines[j].starts_with('\t')) {
+                                    let t = lines[j].trim();
+                                    if let Some(rest) = t.strip_prefix('-') {
+                                        let p = unquote_yaml_scalar(rest);
+                                        if !p.is_empty() {
+                                            paths.push(p);
+                                        }
+                                    }
+                                    j += 1;
+                                }
+                                i = j;
+                                continue;
+                            }
                         }
                         // 원본: `mcp:` 는 값이 없을 때만 인접 들여쓰기 블록을 모아 넘긴다.
                         "mcp" if v.is_empty() => {
@@ -524,6 +605,7 @@ pub fn parse_skill(raw: &str, file: &str) -> Option<SkillRecord> {
         version,
         triggers,
         required_tools,
+        paths,
     })
 }
 
@@ -740,6 +822,7 @@ impl SkillIndex {
                 version: String::new(),
                 triggers: Vec::new(),
                 required_tools: Vec::new(),
+                paths: Vec::new(),
             });
             added += 1;
         }
@@ -748,6 +831,112 @@ impl SkillIndex {
 
     pub fn list(&self) -> &[SkillRecord] {
         &self.skills
+    }
+}
+
+/// plan/04 §3.3-4: `paths:` 글롭이 지정된 조건부 스킬의 세션 내 1회 지연 활성화 레지스트리.
+#[derive(Debug, Default)]
+pub struct SkillActivationRegistry {
+    scoped: Vec<(SkillRecord, globset::GlobSet)>,
+    activated: std::collections::HashSet<String>,
+}
+
+impl SkillActivationRegistry {
+    pub fn from_skills(skills: &[SkillRecord]) -> Self {
+        let mut scoped = Vec::new();
+        for sk in skills {
+            if sk.paths.is_empty() {
+                continue;
+            }
+            let mut builder = globset::GlobSetBuilder::new();
+            let mut added = 0usize;
+            for raw_pat in &sk.paths {
+                let pat = raw_pat.trim().replace('\\', "/");
+                if pat.is_empty() {
+                    continue;
+                }
+                if let Ok(g) = globset::Glob::new(&pat) {
+                    builder.add(g);
+                    added += 1;
+                }
+                // `*.rs` 같은 단일 세그먼트 패턴이 하위 경로(`src/lib.rs`)에도 매칭되도록 `**/` 변형 추가.
+                if !pat.contains('/') && !pat.starts_with("**") {
+                    if let Ok(g2) = globset::Glob::new(&format!("**/{pat}")) {
+                        builder.add(g2);
+                    }
+                }
+            }
+            if added > 0 {
+                if let Ok(set) = builder.build() {
+                    scoped.push((sk.clone(), set));
+                }
+            }
+        }
+        SkillActivationRegistry {
+            scoped,
+            activated: std::collections::HashSet::new(),
+        }
+    }
+
+    /// 파일 도구가 접근한 경로 목록과 매칭되는 미활성 조건부 스킬을 찾아 세션당 1회 반환한다.
+    pub fn activate_for_paths(&mut self, cwd: &Path, touched_paths: &[String]) -> Vec<SkillRecord> {
+        if self.scoped.is_empty() || touched_paths.is_empty() {
+            return Vec::new();
+        }
+        let normalized: Vec<String> = touched_paths
+            .iter()
+            .filter_map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let p = Path::new(trimmed);
+                let rel = if p.is_absolute() {
+                    p.strip_prefix(cwd).unwrap_or(p)
+                } else {
+                    p
+                };
+                Some(
+                    rel.to_string_lossy()
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .to_string(),
+                )
+            })
+            .collect();
+        let mut newly = Vec::new();
+        for (sk, set) in &self.scoped {
+            let key = sk.name.trim().to_lowercase();
+            if self.activated.contains(&key) {
+                continue;
+            }
+            if normalized.iter().any(|p| set.is_match(p)) {
+                self.activated.insert(key);
+                newly.push(sk.clone());
+            }
+        }
+        newly
+    }
+
+    pub fn format_activation_reminder(activated: &[SkillRecord]) -> Option<String> {
+        if activated.is_empty() {
+            return None;
+        }
+        let blocks: Vec<String> = activated
+            .iter()
+            .map(|sk| {
+                format!(
+                    "[Conditional Skill Activated: {} (paths: {})]\n{}",
+                    sk.name,
+                    sk.paths.join(", "),
+                    sk.body
+                )
+            })
+            .collect();
+        Some(format!(
+            "<system-reminder>\n{}\n</system-reminder>",
+            blocks.join("\n\n---\n\n")
+        ))
     }
 }
 
@@ -1206,5 +1395,35 @@ mod tests {
         // 중복 이름 — 첫 번째만 로드.
         assert_eq!(loader.loaded_count(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_skill_cache_returns_consistent_records_and_updates_path() {
+        let raw = "---\nname: cached-skill\ndescription: memoized yaml\n---\n# Body\nHello";
+        let first = parse_skill(raw, "/path/one/SKILL.md").expect("first parse");
+        let second = parse_skill(raw, "/path/two/SKILL.md").expect("cached parse");
+        assert_eq!(first.name, "cached-skill");
+        assert_eq!(second.name, "cached-skill");
+        assert_eq!(second.description, "memoized yaml");
+        assert_eq!(second.path, "/path/two/SKILL.md");
+    }
+
+    #[test]
+    fn parse_skill_paths_and_lazy_activation_registry_fires_once() {
+        let raw = "---\nname: rust-only\ndescription: Rust rules\npaths:\n  - \"src/**/*.rs\"\n  - \"Cargo.toml\"\n---\nUse Result everywhere.";
+        let sk = parse_skill(raw, "/ws/.connect-code/skills/rust-only/SKILL.md").expect("parse");
+        assert_eq!(sk.paths, vec!["src/**/*.rs".to_string(), "Cargo.toml".to_string()]);
+
+        let mut reg = SkillActivationRegistry::from_skills(&[sk]);
+        let cwd = Path::new("/ws");
+        assert!(reg.activate_for_paths(cwd, &["README.md".to_string()]).is_empty());
+        let hit1 = reg.activate_for_paths(cwd, &["src/engine/main.rs".to_string()]);
+        assert_eq!(hit1.len(), 1);
+        assert_eq!(hit1[0].name, "rust-only");
+        // 동일 세션에서 재접근해도 중복 주입하지 않는다.
+        let hit2 = reg.activate_for_paths(cwd, &["Cargo.toml".to_string()]);
+        assert!(hit2.is_empty(), "conditional skill must activate at most once per session");
+        let reminder = SkillActivationRegistry::format_activation_reminder(&hit1).unwrap();
+        assert!(reminder.contains("Use Result everywhere."));
     }
 }

@@ -849,14 +849,12 @@ pub(crate) fn a2a_connect_timeout(timeout_sec: u64) -> Duration {
     Duration::from_secs(timeout_sec.min(5).max(1))
 }
 
-/// 모든 `A2aClient` HTTP 호출이 쓰는 클라이언트 — 전체 제한은 `[lo, hi]` 로 자르고, 연결 제한은
-/// [`a2a_connect_timeout`] 으로 따로 건다.
-pub(crate) fn a2a_http_client(timeout_sec: u64, lo: u64, hi: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_sec.clamp(lo, hi)))
-        .connect_timeout(a2a_connect_timeout(timeout_sec))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))
+/// 모든 `A2aClient` HTTP 호출이 쓰는 공용 풀 클라이언트 — 연결 제한은
+/// [`a2a_connect_timeout`] 풀(1~5초)에서 재사용하고, 전체 요청 제한은 각 호출의
+/// `RequestBuilder::timeout` 으로 건다 (plan/05 §3.2 + plan/06 §3.4).
+pub(crate) fn a2a_http_client(timeout_sec: u64, _lo: u64, _hi: u64) -> Result<reqwest::Client, String> {
+    let connect_secs = a2a_connect_timeout(timeout_sec).as_secs();
+    Ok(crate::http_pool::shared_async_client_connect_secs(connect_secs).clone())
 }
 
 impl A2aClient {
@@ -951,7 +949,11 @@ impl A2aClient {
             }
         };
 
-        let mut req = client.get(&card_url).header("Accept", "application/json");
+        let req_timeout = Duration::from_secs(timeout_sec.clamp(3, 120));
+        let mut req = client
+            .get(&card_url)
+            .timeout(req_timeout)
+            .header("Accept", "application/json");
         if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
@@ -1064,10 +1066,11 @@ impl A2aClient {
 
         let client = a2a_http_client(timeout_sec, 5, 600)?;
 
+        let req_timeout = Duration::from_secs(timeout_sec.clamp(5, 600));
         let binding = protocol_binding.trim().to_ascii_uppercase();
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
             let url = format!("{base}/message:send");
-            let mut http_req = client.post(&url).json(req);
+            let mut http_req = client.post(&url).timeout(req_timeout).json(req);
             if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
                 http_req = http_req.header("Authorization", format!("Bearer {tok}"));
             }
@@ -1097,7 +1100,7 @@ impl A2aClient {
             method: "message/send".to_string(),
             params: serde_json::to_value(req).unwrap_or_else(|_| json!({})),
         };
-        let mut http_req = client.post(base).json(&rpc_req);
+        let mut http_req = client.post(base).timeout(req_timeout).json(&rpc_req);
         if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             http_req = http_req.header("Authorization", format!("Bearer {tok}"));
         }
@@ -1136,24 +1139,26 @@ impl A2aClient {
         timeout_sec: u64,
     ) -> Result<Task, String> {
         let client = a2a_http_client(timeout_sec, 5, 120)?;
-        Self::get_task_with_client(&client, endpoint_url, protocol_binding, auth_bearer, task_id).await
+        let req_timeout = Duration::from_secs(timeout_sec.clamp(5, 120));
+        Self::get_task_with_client(&client, endpoint_url, protocol_binding, auth_bearer, task_id, req_timeout).await
     }
 
     /// plan/06 §3.4(2026-12-05): `get_task` 와 같되 호출부가 만든 클라이언트를 재사용한다 — 원격
     /// A2A 작업을 500ms마다 폴링하는 루프(`agent_manager.rs`)가 틱마다 `reqwest::Client`(커넥션 풀·
-    /// TLS 설정 포함)를 새로 만들던 낭비를 없앤다. 제한 시간은 넘긴 클라이언트의 것을 따른다.
+    /// TLS 설정 포함)를 새로 만들던 낭비를 없앤다.
     pub async fn get_task_with_client(
         client: &reqwest::Client,
         endpoint_url: &str,
         protocol_binding: &str,
         auth_bearer: Option<&str>,
         task_id: &str,
+        req_timeout: Duration,
     ) -> Result<Task, String> {
         let base = endpoint_url.trim().trim_end_matches('/');
         let binding = protocol_binding.trim().to_ascii_uppercase();
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" {
             let url = format!("{base}/tasks/{task_id}");
-            let mut req = client.get(&url);
+            let mut req = client.get(&url).timeout(req_timeout);
             if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             }
@@ -1173,7 +1178,7 @@ impl A2aClient {
             method: "tasks/get".to_string(),
             params: json!({ "id": task_id }),
         };
-        let mut req = client.post(base).json(&rpc_req);
+        let mut req = client.post(base).timeout(req_timeout).json(&rpc_req);
         if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
@@ -1201,10 +1206,11 @@ impl A2aClient {
     ) -> Result<Task, String> {
         let base = endpoint_url.trim().trim_end_matches('/');
         let client = a2a_http_client(timeout_sec, 5, 120)?;
+        let req_timeout = Duration::from_secs(timeout_sec.clamp(5, 120));
         let binding = protocol_binding.trim().to_ascii_uppercase();
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" {
             let url = format!("{base}/tasks/{task_id}:cancel");
-            let mut req = client.post(&url).json(&json!({ "id": task_id }));
+            let mut req = client.post(&url).timeout(req_timeout).json(&json!({ "id": task_id }));
             if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             }
@@ -1224,7 +1230,7 @@ impl A2aClient {
             method: "tasks/cancel".to_string(),
             params: json!({ "id": task_id }),
         };
-        let mut req = client.post(base).json(&rpc_req);
+        let mut req = client.post(base).timeout(req_timeout).json(&rpc_req);
         if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
@@ -2181,7 +2187,7 @@ mod tests {
         // plan/06 §3.4: 폴링 루프가 쓰는 "클라이언트 하나를 여러 번 재사용" 경로도 같은 결과를 낸다.
         let shared = a2a_http_client(5, 5, 120).unwrap();
         for _ in 0..3 {
-            let again = A2aClient::get_task_with_client(&shared, &base, "HTTP+JSON", None, &tid).await.unwrap();
+            let again = A2aClient::get_task_with_client(&shared, &base, "HTTP+JSON", None, &tid, Duration::from_secs(10)).await.unwrap();
             assert_eq!(again.status.state, TaskState::Completed);
         }
 

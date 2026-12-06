@@ -647,7 +647,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
     /// 배선 검증 — 시맨틱 검색(brain_vec) 과 그래프가 실행 경로에서 동작한다.
     #[test]
     fn semantic_search_and_graph_are_wired() {

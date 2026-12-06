@@ -50,6 +50,10 @@ pub struct RunRecord {
     pub input_tokens: u64,
     #[serde(default, rename = "outputTokens")]
     pub output_tokens: u64,
+    #[serde(default, rename = "cachedInputTokens")]
+    pub cached_input_tokens: u64,
+    #[serde(default, rename = "cacheCreationInputTokens")]
+    pub cache_creation_input_tokens: u64,
     #[serde(default, rename = "ttftMs")]
     pub ttft_ms: Option<u64>,
     #[serde(default, rename = "elapsedMs")]
@@ -112,6 +116,8 @@ impl RunHistory {
                 model: String::new(),
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
                 ttft_ms: None,
                 elapsed_ms: None,
                 tokens_per_sec: None,
@@ -130,6 +136,30 @@ impl RunHistory {
                 turn,
             });
             r.iterations = turn;
+            self.upsert(r);
+        }
+    }
+
+    /// plan/03 §3.3: 실행 종료 기록에 프롬프트 캐시 적중/생성 토큰 통계를 반영한다.
+    pub fn record_cache_metrics(
+        &mut self,
+        run_id: &str,
+        cached_input_tokens: u64,
+        cache_creation_input_tokens: u64,
+    ) {
+        if cached_input_tokens == 0 && cache_creation_input_tokens == 0 {
+            return;
+        }
+        if let Some(r) = self.records.iter().find(|r| r.run_id == run_id) {
+            let mut r = r.clone();
+            r.cached_input_tokens = cached_input_tokens;
+            r.cache_creation_input_tokens = cache_creation_input_tokens;
+            let dir = log_dir(&self.workspace);
+            if std::fs::create_dir_all(&dir).is_ok() {
+                if let Ok(raw) = serde_json::to_string_pretty(&r) {
+                    let _ = std::fs::write(dir.join(LAST_RUN_FILE), raw);
+                }
+            }
             self.upsert(r);
         }
     }

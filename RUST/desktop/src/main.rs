@@ -6521,6 +6521,8 @@ fn delete_profile(config_file: &str, name: &str) -> Result<(), String> {
 }
 
 /// 스킬 관리 (`manageSkills`) — 등록된 `skills.paths` · `skills.disabled` · 로드된 `SKILL.md` 전체 정보 조회.
+/// plan/07 §3.2: 엔진과 동일한 `SkillIndexCache`(`build_desktop_skills_index_cached`)를 공유해
+/// 미변경 워크스페이스의 중복 디스크 스캔과 YAML 재파싱을 제거한다.
 fn skills_view(config_file: &str, workspace: &str) -> Value {
     let cfg = read_config_json(config_file);
     let paths: Vec<String> = cfg
@@ -6541,82 +6543,27 @@ fn skills_view(config_file: &str, workspace: &str) -> Value {
         .filter(|s| !s.is_empty())
         .collect();
 
-    let mut roots: Vec<std::path::PathBuf> = vec![std::path::Path::new(workspace).join(".connect-code").join("skills")];
-    for p in &paths {
-        roots.push(std::path::PathBuf::from(p));
-    }
-    // integrations.plugins.paths 에 등록된 플러그인/마켓플레이스(.claude-plugin/marketplace.json 등)의 스킬 경로도 합류.
-    let plugins_enabled = cfg
-        .pointer("/integrations/plugins/enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    if plugins_enabled {
-        if let Some(ppaths) = cfg
-            .pointer("/integrations/plugins/paths")
-            .and_then(|a| a.as_array())
-        {
-            let ws_path = std::path::Path::new(workspace);
-            let resolved_paths: Vec<std::path::PathBuf> = ppaths
-                .iter()
-                .filter_map(|v| v.as_str())
-                .map(|p| {
-                    let pb = std::path::PathBuf::from(p);
-                    if pb.is_absolute() { pb } else { ws_path.join(pb) }
-                })
-                .collect();
-            let mut loader = connect_engine::plugin::PluginLoader::new();
-            for plugin in loader.load(&resolved_paths).loaded {
-                if !plugin.skill_paths.is_empty() {
-                    for sp in plugin.skill_paths {
-                        roots.push(std::path::PathBuf::from(sp));
-                    }
-                } else if let Some(root) = plugin.root_directory {
-                    roots.push(std::path::Path::new(&root).join("skills"));
-                }
-            }
-        }
-    }
-    let mut loaded = Vec::new();
-    let mut seen_paths = std::collections::HashSet::new();
-    for root in roots {
-        if root.is_file() {
-            push_skill_detail(&root, &disabled_lower, &mut seen_paths, &mut loaded);
-        } else if root.is_dir() {
-            collect_skills_in_dir(&root, &disabled_lower, &mut seen_paths, &mut loaded, 0);
-        }
-    }
     let claude_home = if cfg!(test) { Some(std::path::Path::new(workspace)) } else { None };
-    let include_global = connect_engine::claude_compat::auto_load_global_claude_plugins(&cfg);
-    // 8차 QA(S-RT-06C, 2026-12-04): 엔진의 `build_active_skill_index`와 같은 게이트 —
-    // `claudeCompat.enabled`/`loadSkills`가 꺼졌으면 이 계층을 스캔하지 않는다.
-    let claude_compat_skills_on = cfg.pointer("/integrations/claudeCompat/enabled").and_then(|v| v.as_bool()).unwrap_or(true)
-        && cfg.pointer("/integrations/claudeCompat/loadSkills").and_then(|v| v.as_bool()).unwrap_or(true);
-    if claude_compat_skills_on {
-        for rec in connect_engine::claude_compat::discover_claude_skills_scoped(
-            std::path::Path::new(workspace),
-            claude_home,
-            include_global,
-        ) {
-            push_skill_detail(std::path::Path::new(&rec.path), &disabled_lower, &mut seen_paths, &mut loaded);
-        }
-    }
-    // 번들 기본 스킬 (바이너리에 내장 · 추출) — 같은 이름의 사용자 스킬이 있으면 그쪽이 우선.
-    // (cfg!(test): 단위 시험이 실제 사용자 폴더에 추출하지 않도록 끈다 — `claude_home` 과 같은 규칙.)
-    if !cfg!(test) && cfg.pointer("/skills/bundled").and_then(|v| v.as_bool()) != Some(false) {
-        if let Some(root) = connect_engine::bundled_skills::root(None) {
-            let known: std::collections::HashSet<String> = loaded
-                .iter()
-                .filter_map(|s| s["name"].as_str().map(|n| n.to_lowercase()))
-                .collect();
-            let mut bundled = Vec::new();
-            collect_skills_in_dir(&root, &disabled_lower, &mut seen_paths, &mut bundled, 0);
-            loaded.extend(
-                bundled
-                    .into_iter()
-                    .filter(|s| !s["name"].as_str().map(|n| known.contains(&n.to_lowercase())).unwrap_or(false)),
-            );
-        }
-    }
+    let index = connect_engine::tools::build_desktop_skills_index_cached(
+        std::path::Path::new(workspace),
+        &cfg,
+        !cfg!(test),
+        claude_home,
+    );
+    let loaded: Vec<Value> = index
+        .list()
+        .iter()
+        .map(|rec| {
+            let enabled = !disabled_lower.contains(&rec.name.trim().to_lowercase());
+            serde_json::json!({
+                "name": rec.name,
+                "description": rec.description,
+                "body": rec.body,
+                "path": rec.path,
+                "enabled": enabled,
+            })
+        })
+        .collect();
     let enabled_count = loaded.iter().filter(|s| s["enabled"] == true).count();
     let total_count = loaded.len();
     serde_json::json!({
@@ -6628,6 +6575,7 @@ fn skills_view(config_file: &str, workspace: &str) -> Value {
     })
 }
 
+#[allow(dead_code)]
 fn push_skill_detail(
     path: &std::path::Path,
     disabled_lower: &std::collections::HashSet<String>,
@@ -6646,6 +6594,7 @@ fn push_skill_detail(
     }
 }
 
+#[allow(dead_code)]
 fn collect_skills_in_dir(
     dir: &std::path::Path,
     disabled_lower: &std::collections::HashSet<String>,
@@ -6672,6 +6621,7 @@ fn collect_skills_in_dir(
     }
 }
 
+#[allow(dead_code)]
 fn parse_skill_detail(
     path: &std::path::Path,
     disabled_lower: &std::collections::HashSet<String>,
@@ -6971,6 +6921,7 @@ fn create_skill(workspace: &str, m: &Value) -> Result<String, String> {
     }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(&file, format_skill_markdown(name, desc, body, "")).map_err(|e| e.to_string())?;
+    connect_engine::tools::invalidate_skill_index_cache();
     Ok(name.to_string())
 }
 
@@ -7002,6 +6953,7 @@ fn update_skill(config_file: &str, m: &Value) -> Result<String, String> {
     let extra_frontmatter = extract_extra_frontmatter(&old_raw);
     std::fs::write(path_str, format_skill_markdown(new_name, desc, body, &extra_frontmatter))
         .map_err(|e| tr!("스킬 파일을 저장하지 못했습니다: {e}", "Could not save the skill file: {e}"))?;
+    connect_engine::tools::invalidate_skill_index_cache();
 
     // 이름이 바뀌었다면 `skills.disabled` 목록의 이름도 함께 갱신한다.
     let orig_name = m["originalName"].as_str().unwrap_or("").trim();

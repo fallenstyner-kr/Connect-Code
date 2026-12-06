@@ -12,6 +12,65 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-12-06 (v1.1.16 → v1.1.17 · `plan/08` Phase 1~4 일괄 구현 — 잔여 미구현 5건 + 부분구현 잔여 7건 완성)**:
+  `plan/08-잔여-미구현-단계별-구현계획.md` 에 따라 `plan/01`~`07` 기준 실용 범위 Phase 1~4 전체를 순차 구현·검증했다(고난도 아키텍처 Phase 5인 `delegate_task` async 전면 전환 · `StreamEvent::ToolCallReady` 스트리밍 중첩 실행은 별도 마일스톤으로 분리).
+  - **Phase 1 (Quick Wins & 잔여 블로킹 격리)**:
+    - `desktop/src/main.rs` + `engine/src/tools.rs`: `build_desktop_skills_index_cached` / `invalidate_skill_index_cache` 신설로 데스크톱 `skills_view()`가 엔진의 `SkillIndexCache` + `parse_skill` 256건 FIFO 캐시를 공유.
+    - `engine/src/tools.rs`: `read_file`에서 `> 2 MiB` 파일 + `offset`/`limit` 요청 시 `try_read_file_streaming_slice` (`BufReader` 단일 패스 + 10MiB 이하 스트리밍 SHA-256, UTF-16 BOM 폴백) 적용.
+    - `engine/src/{agent.rs, tools.rs}`: `lsp_rename` 및 `apply_agent_merge`(`dispatch_apply_agent_merge_with_cancel`, abort 즉각 탈출)를 `spawn_blocking`으로 오프로드하고, 순차 `executor.execute`는 멀티스레드 런타임 안전 `run_blocking_safe`(`block_in_place`)로 감쌈.
+    - `engine/src/agent.rs`: 연속 `call_sub_agent` 호출을 `futures_util::future::join_all` + `HostExecutionScheduler`로 병렬 실행(원래 `tc_idx` 순서 보존).
+  - **Phase 2 (컨텍스트·스킬 토큰 효율 완성)**:
+    - `engine/src/{compact.rs, agent.rs}`: `CompactCircuitBreaker`(요약 3연속 실패 시 Stage 2 생략 → Stage 3 절단 폴백, 수동 `/compact`·요약 성공 시 리셋) 및 Post-Compact 최근 작업 파일 자동 복원(`collect_recent_touched_files` + `build_post_compact_file_restore_text` + `inject_post_compact_files_into_history`, 최근 5파일 · 파일당 5,000tok · 총 50,000tok · 바이너리/실패 제외 · strict template role 교대 보존).
+    - `engine/src/{p11_runtime.rs, agent.rs}`: `SkillRecord.paths: Vec<String>` + frontmatter `paths:` 파서 + `SkillActivationRegistry`(`globset::GlobSet`, 세션당 1회 `<system-reminder>` 지연 주입). 정적 `history[0]` 카탈로그(`format_active_skills_catalog`)는 전역(`paths` 비어 있음) 스킬만 노출.
+    - `engine/src/{tools.rs, agent.rs}`: 소형 창 `tool_search`에 고정 브리지(`call`/`arguments`)와 `call_deferred_tool` 디스패치를 추가해 루트 `tools_schema` 변이 없이 숨겨진 도구를 권한 게이트 경유 호출 + `token_anchor` 기반 O(1) 프로바이더 실측 증분 토큰 예산 체크.
+  - **Phase 3 (대형 워크스페이스 `bash` Undo 고속화)**:
+    - `engine/src/{undo.rs, agent.rs}`: Git 저장소 고속 변경 추적(`git_fast_status` `status --porcelain=v1 -z -uall` + `record_bash_diff_git` `git show HEAD:<rel>` 복원, `.git` 변이 명령은 기존 워커 자동 폴백, 사전 dirty 없을 시 `bash-inflight.bin` 생략), 비-Git 폴백 `walk_workspace_for_bash` `ignore::WalkBuilder::build_parallel()` 최대 4스레드 병렬화, `UndoManager::save_if_dirty()` dirty 플래그 flush.
+  - **Phase 4 (상주 데몬 저지연화 & IPC 고도화)**:
+    - `engine/Cargo.toml` · `engine/src/{control.rs, agent.rs, exec_gate.rs, compact.rs}`: `notify = "6"` 기반 `ControlWatcher`(`register_watcher`/`ControlWatcherGuard`/`watcher_notify`/`wait_inbox_event`)로 데몬 유휴·스트리밍·권한·질문·`exec_gate` 대기를 OS 이벤트 드리븐으로 전환(기존 `.inbox` 파일 프로토콜 100% 호환), `DaemonReloadStamp` 증분 리로드, `TokenCalibration::save_if_shifted`(임계치 `>= 0.05` 병합).
+    - `engine/src/mcp_host.rs`: `McpHost` 고정 워커 풀(`MCP_HOST_WORKERS=4`) + Windows Named Pipe / Unix UDS 고속 IPC(`ipcEndpoint` in `catalog.json`, 연결 끊김 시 `cancel_call_by_id` 즉시 취소, 실패 시 파일 IPC 자동 폴백).
+    - `engine/src/agent_manager.rs`: 서브에이전트 OpenAI-compatible 요청을 `send_openai_compat_streamed` (`"stream": true` + SSE 파싱 + 청크별 `cancel` 경합 + 비-SSE JSON 자동 폴백)로 전환.
+  - **검증 (`v1.1.17`)**: `connect-engine` lib **1,140/1,140 PASS**(병렬 부하 타이밍 민감 3건 단독 재검증 통과 포함, 신규 단위/통합 시험 11건 추가) · `qa4_cli` **6/6 PASS** · `connect-desktop` **141/141 PASS**(Win32 IME 5/5 포함) · `cargo build --release` 7개 크레이트 **EXIT=0** · `connect-harness.exe` **46/46 ALL PASS**(중지 후 종료 `705ms`).
+
+- **2026-12-06 (v1.1.15 → v1.1.16 · 실실행 블랙박스 QA + `connect-desktop` Win32 IME HWND 검증 및 `--daemon` 중단 결함 수정)**:
+  실제 릴리스 바이너리 기반 블랙박스 QA(`Report/QA-종합-2026-12-06-v1.1.16-실실행-Win32IME검증.md`)와 미검증 Win32 IME 테스트 2건을 검증·수정했다.
+  - **`desktop/src/close_forward.rs`**:
+    - 프로덕션 `tick()`의 백그라운드 스레드 가시성 복구를 동기 `ShowWindow`에서 비동기 **`ShowWindowAsync`** 로 변경해 UI 스레드 혼잡·종료 시 교착 위험을 제거.
+    - Win32 창 테스트 3종에 `WIN32_TEST_LOCK` 직렬화 락을 추가해 병렬 실행 시 서로의 테스트 창 소유자를 덮어쓰던 레이스 해소.
+    - 크로스-스레드 IME 오버레이 테스트의 양 스레드에 Win32 메시지 펌프(`PeekMessageW`/`TranslateMessage`/`DispatchMessageW`)를 적용해 `DestroyWindow` + `join()` AB-BA 데드락 해소 → `connect-desktop` **141/141(skip 0) ALL PASS**.
+  - **`engine/src/agent.rs`**:
+    - 실실행 `--daemon` 블랙박스 QA 중 포착된 결함 수정 — 도구 루프 내 **7개 중단 분기 전체**(`PermissionDecision::Aborted`, `ask_user`, `exec_gate`, `mcp_*`, `skill_mcp_*`, `bash`, `post_hooks`)에 `consume_abort(...)` + `fill_missing_aborted_tool_responses(...)`를 일괄 적용. 이전에는 `bash`/`mcp_*`/`skill_mcp_*` 중단 시 미소비된 `.inbox` Stop 메시지가 데몬 유휴 루프에서 `should_exit = true`를 유발해 데몬을 조기 종료시키고, 같은 턴의 후속 `tool_call_id`가 미응답 상태로 남아 다음 턴 엄격 서버에서 HTTP 400을 냈다.
+  - **검증**: `connect-desktop` **141/141 PASS** (Win32 IME 5/5, skip 0), `connect-desktop.exe` 실제 GUI 기동(196ms)·`.NET CloseMainWindow()` 정상 종료(836ms, `exitCode=0`, 고아 엔진 0), `connect-harness.exe` **46/46 ALL PASS**(중지 856ms), `connect-engine.exe` 20개 블랙박스 QA **20/20 ALL PASS**(중단 152ms → 데몬 생존·엄격 서버 5턴 HTTP 400 0건·정상 종료 536ms), `cargo build --release` EXIT=0.
+- **2026-12-06 (v1.1.14 → v1.1.15 · `plan/00~07` 전수 재측정 + 무언정지·교차오류 16건 전면 수정 + 잔여 부분구현 보강)**:
+  코드 전수 감사 보고서(`Report/감사보고서-2026-12-06-plan재측정-무언정지-교차오류-v1.1.15.md`)에서 식별된 무언정지·데드락·레이스·교차오류 결함 **16건(치명 1 · 높음 4 · 중간 8 · 낮음 3)** 과 잔여 부분구현 핵심 항목을 모두 수정·구현했다.
+  - **치명·고위험 결함 수정**:
+    - `agent.rs` `fill_missing_aborted_tool_responses()` 신설 + `batch_aborted`/`prefetched_aborted` 시 `consume_abort` 호출 및 미응답 `tool_call_id` 중단 응답 자동 보충(다음 턴 OpenAI/Anthropic HTTP 400 원천 차단).
+    - `http_pool.rs::shared_http_runtime_client()` 신설로 `web_search_sync`(단명 `current_thread` 런타임 제거)와 `mcp_http_roundtrip`을 `shared_http_runtime()` 전용 풀로 격리(크로스-런타임 hyper 드라이버 오염 차단).
+    - `agent.rs` `--daemon` 핫리로드 시 `last_main_server_fp = None` 초기화, `agents_config.json` 메인 서버 비활성화 시 기본 `settings` 복구, `ms_fp`에 `think`/`reasoning_effort`/`top_k`/`max_tokens_explicit`/`raw` 추가.
+    - `agent.rs` `prefetch_readonly_batch`/`run_subagent` `rx_watch.wait_for(|v| *v)` 송신자 드롭 시 `std::future::pending::<()>().await` 처리로 100% CPU 스핀 차단.
+    - `tools.rs` `SkillIndexCache` 생성 스킬 경로(`skills-generated/index.json`), `cwd/<subdir>/SKILL.md`, 깊이 3, `bundled_root` 하위, `.claude/plugins`/`.connect-code/addons`/전역 `~/.claude` 스탬프 정합화.
+  - **중·저위험 결함 수정 및 잔여 부분구현 보강**:
+    - `agent.rs`: `cached_tools_entry` 키에 `effective_window: u32` 직접 포함, `session_read_cache` `(Value, mtime, len)` 검증 + `replace_session_history` 캐시 동기화 + poison 안전 잠금, `/compact`·오버플로 압축 시 `mark_all_files_evicted`, `prefetch_readonly_batch` 비허용 호출 시 `break`(접두사 선실행), `read_already_indexed` `read_offset <= 1` 가드, `'outer` 큐 프롬프트 정적 프리픽스 동기화, `McpManager::connect`·`verifier.verify`·`OtlpExporter::export` `spawn_blocking` 오프로딩, `MAX_TOKENS` 1회 상향(`2x`, 최대 32,768), `PROBE_TIMEOUT_MS`(5s) 콜드스타트 프로브.
+    - `context_store.rs`: >4KB 파일 `chunk_text` 합산 길이 기준 O(1) 단축 및 `ORDER BY rowid ASC LIMIT 1` 일관 ID 반환.
+    - `tools.rs`: 수동 지수 `expand_glob_braces` 제거(`globset` 네이티브 중첩 중괄호 DFA), `glob` 전수 수집 후 24h 정렬 + `walk_truncated` 정확 보고, 병렬 `grep` 정확히 200건 매치 시 `truncated: false`.
+    - `compact.rs`: `estimate_tokens` 순수 ASCII 바이트 고속 경로 + 숫자 제로할당 + Stage1 최근 4도구·아티팩트 스텁 2패스 우선 보호.
+    - `provider.rs` · `run_history.rs` · `recovery.rs`: 취소 시 `raw_tool_args` 파싱 생략, Anthropic `cache_creation_input_tokens` 파싱·`usage`·`RunHistory` 영속, `RateLimited` 전용 `rate_limit_base_delay_ms`(5s) 및 영구 쿼터 고갈(`insufficient_quota`/`billing_hard_limit`/`credit balance is too low`) fail-fast.
+    - `mcp.rs` · `mcp_host.rs` · `a2a.rs` · `agent_manager.rs`: `McpStdioTransport::restart_lock` 병렬 재시작 핸드셰이크 직렬화, `mcp_host::read_catalog_cached`, `A2aClient::get_task_with_client` 타임아웃 전파 및 취소 시 `cancel_task` fire-and-forget.
+  - **검증**: 신규 감사 회귀 테스트 7종 **7/7 PASS**, `connect-engine` lib **1,129/1,129 PASS**(병렬 부하 영향 stdio 1건 단독 재실행 통과), `qa4_cli` **6/6 PASS**, `connect-desktop`(비-HWND) **139/139 PASS**, `cargo build --release` EXIT=0.
+- **2026-12-06 (v1.1.13 → v1.1.14 · `plan/00~07` 잔여 고효과 6대 개선 항목 전면 구현)**:
+  `Report/비교보고서-2026-12-06-plan요청-vs-실제적용-v1.1.13.md`에서 식별된 잔여 핵심 성능·아키텍처 개선 6건을 모두 구현·배선했다.
+  - **항목 1 (Plan 03 §3.1 + §3.2 — 불변 시스템 프리픽스·스키마·프로바이더 캐시)**:
+    `agent.rs`의 `build_system_prompt`를 프롬프트 무관 `build_static_system_prompt`(캐시된 스킬 인덱스 사용)와 동적 `build_dynamic_turn_reminders`(`SecondBrainHooks::query_and_inject_with`)로 분리하고, 동적 리마인더를 `attach_turn_reminders_to_user_prompt`로 `user` 메시지 앞 `<system-reminder>` 블록에 부착해 `history[0]` 시스템 프롬프트의 바이트 불변성을 유지한다(데몬 2턴차+ KV 캐시 보존). `cached_static_system_prompt` · `last_main_server_fp`(메인 서버 설정 불변 시 `Provider::connect` 재사용) · `cached_tools_entry`(턴 루프 내 50+ 도구 스키마·토큰 추정 캐시) 추가.
+  - **항목 2 (Plan 01 §3.2 + Plan 06 §3.3 — 병렬 읽기 전용 도구 배치 & 병렬 MCP 호출)**:
+    `tools.rs`에 `ToolExecutor::try_read_file_cached`, `record_read_file_outcome`, `execute_stateless_readonly`를 추가하고, `agent.rs`의 `run_command`(`prefetch_readonly_batch`)와 `run_subagent`에 `tools::partition_tool_calls` + `tokio::task::JoinSet` + `Arc<Semaphore>(runtime.maxToolConcurrency)` 배선을 완료했다. 정책 즉시 `Allow`·`PRE_TOOL_USE` 훅 미존재·작업공간 실행 승인 불필요·호출 상한 이내인 연속 순수 읽기 전용 도구를 병렬 선실행하고, 권한·훅·이벤트·히스토리는 원래 `tc_idx` 순서로 결정론적 반영한다. `agent_manager.rs::invoke_sub_agent_with_mcp_tools`의 복수 MCP 도구 호출도 `JoinSet` + `spawn_blocking` 병렬 실행 및 원본 인덱스 정렬로 전환.
+  - **항목 3 (Plan 04 §3.1 — `globset` DFA · 24h 최근수정순 `glob` · 정규식 캐시 · 병렬 `grep`)**:
+    `tools.rs`의 지수 백트래킹 `wildcard_match`를 `globset::GlobSet` 선형 DFA(`compile_glob_set`)로 전면 교체하고, `glob`에 24시간 내 수정 파일 우선 정렬 및 상한 조기 수집을 적용했다. `grep_workspace_in`은 64항목 `REGEX_CACHE`(`cached_regex`)와 `ignore::WalkBuilder::build_parallel()` + `AtomicUsize` + `WalkState::Quit` 조기 종료 + 결정론적 `(path, line)` 정렬을 사용하며 `.connectignore`/`.qwenignore`를 지원한다.
+  - **항목 4 (Plan 05 §3.1 & §3.2 — 전역 HTTP 풀·공유 Tokio 런타임 & SSE/스트리밍/비전 최적화)**:
+    `http_pool.rs`를 신설(`shared_async_client`, `shared_async_client_connect_secs(1..=5)`, `shared_blocking_client`, `shared_blocking_no_redirect_client`, `shared_http_runtime`)하여 `provider.rs`·`a2a.rs`·`mcp.rs`·`agent_manager.rs`·`web_search.rs`·`integrations.rs`·`p12_auth.rs`의 요청별 클라이언트·런타임 재생성을 제거했다. `provider.rs`에 `O(N)` `raw_tool_args: Vec<String>` 누적, 증분 `reasoning_chars`, 제로-memmove 커서 기반 `SseLineReader`, `VISION_B64_CACHE`(16항목/64MiB LRU), `runtime.streamIdleTimeoutMs`/`streamMaxLifetimeMs` 워치독을 적용.
+  - **항목 5 (Plan 02 §B.2 — `ContextStore` SHA-256 중복 색인 단축 및 단일 WAL 커넥션 통합)**:
+    `context_store.rs::store_file_fact`에 동일 `file_sha256` 및 기존 `SUM(length(content)) >= content.chars().count()`이면 즉시 기존 ID를 반환하는 no-op 단축(부분 슬라이스→전체 업그레이드 허용)을 추가했다. `tools.rs::ToolExecutor::execute`가 `read_file` 색인을 자체 캐시된 `ContextStore` 커넥션으로 통합하고, `agent.rs`는 이미 완전 색인(또는 `unchanged: true`)된 `read_file`의 중복 디스크 재읽기·2차 FTS5 색인을 생략한다.
+  - **항목 6 (Plan 04 §3.3 — `parse_skill` YAML 캐시 & `SkillIndexCache`)**:
+    `p11_runtime.rs::parse_skill`에 256항목 FIFO(`<= 16 KiB`) 캐시(`SKILL_PARSE_CACHE`)를 도입하고, `tools.rs`에 `build_active_skill_index_cached() -> Arc<SkillIndex>`(스킬 루트 디렉터리 + 얕은 `SKILL.md` `stat` 스탬프 기반 자동 무효화)를 구현해 `agent.rs`와 `skill_lookup`이 재사용하도록 연결했다.
+  - **검증**: 신규 단위 테스트 11종 전부 통과, `connect-engine` lib 1,122건 + `qa4_cli` 6건 전부 통과(`mcp` stdio 500ms 타임아웃 1건은 병렬 부하 단독 재실행 통과), `connect-desktop` 비-Win32 HWND 테스트 139/139 통과(Win32 크로스-스레드 IME HWND 2건은 비대화형 환경 제약으로 제외), 워크스페이스 `cargo build --release` EXIT=0.
 - **2026-12-06 (v1.1.12 → v1.1.13 · plan/00~07 재점검 우선순위 1~5번("1~5순위") 구현 — 3완료/1완료(새 기능 보류)/1전면보류)**:
   `plan/00~07`이 "완료" 표기와 달리 실제 미배선이던 항목 중 사용자가 선택한 우선순위
   1~5번을 각각 조사 후 구현 또는 명확한 사유와 함께 보류했다.

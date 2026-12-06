@@ -280,7 +280,7 @@ impl ExecGate {
                 self.skip(renderer, item, &tr("승인 대기 시간이 지났습니다", "the approval request timed out"));
                 return Approval::Skip;
             }
-            tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
+            let _ = crate::control::wait_inbox_event(ctx.control_file, Duration::from_millis(250)).await;
         }
     }
 }

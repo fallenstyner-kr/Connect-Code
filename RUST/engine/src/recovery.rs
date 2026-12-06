@@ -38,6 +38,11 @@ impl FailureKind {
             || m.contains("actively refused")
             || m.contains("os error 10061")
             || m.contains("econnrefused")
+            // plan/05 §3.5: 영구 쿼터·결제 한도 소진은 재시도해도 풀리지 않으므로 즉시 fail-fast.
+            || m.contains("insufficient_quota")
+            || m.contains("billing_hard_limit")
+            || m.contains("credit balance is too low")
+            || m.contains("exceeded your current quota")
         {
             return FailureKind::Permanent;
         }
@@ -107,6 +112,8 @@ pub struct RetryPolicy {
     /// 넉넉하게 둔다. 레이트리밋 쿨다운은 보통 수십 초 단위라, 기존 `max_attempts=3`
     /// (지연 합 ~1.5초)로는 사실상 재시도가 끝나기 전에 쿨다운이 끝나지 않는다.
     pub rate_limit_max_attempts: u32,
+    /// plan/05 §3.5: `Retry-After` 헤더가 없는 429/503 응답 전용 기본 지연(ms).
+    pub rate_limit_base_delay_ms: u64,
 }
 
 impl Default for RetryPolicy {
@@ -116,6 +123,7 @@ impl Default for RetryPolicy {
             base_delay_ms: 500,
             max_delay_ms: 30_000,
             rate_limit_max_attempts: 10,
+            rate_limit_base_delay_ms: 5_000,
         }
     }
 }
@@ -132,9 +140,27 @@ impl RetryPolicy {
     /// 실제로 기다릴 지연(ms) — 지수 백오프를 서버가 알려준 `retry_after_secs`(있다면)와
     /// `max()`로 존중하고, `±30%` 지터를 더한다. 호출부는 이 값을 실제 sleep에 쓴다.
     pub fn jittered_delay_ms(&self, attempt: u32, retry_after_secs: Option<u64>) -> u64 {
-        let base = self
-            .delay_for(attempt)
-            .max(retry_after_secs.unwrap_or(0).saturating_mul(1000));
+        self.jittered_delay_ms_for(attempt, FailureKind::Transient, retry_after_secs)
+    }
+
+    /// `FailureKind` 별 지터 지연(ms) — `RateLimited` 는 `Retry-After` 부재 시 전용 기본 지연(`rate_limit_base_delay_ms`)과
+    /// 최대 60초 상한을 적용한다.
+    pub fn jittered_delay_ms_for(
+        &self,
+        attempt: u32,
+        kind: FailureKind,
+        retry_after_secs: Option<u64>,
+    ) -> u64 {
+        let backoff = if kind == FailureKind::RateLimited {
+            let exp = attempt.saturating_sub(1).min(30) as u64;
+            let cap = self.max_delay_ms.max(60_000);
+            self.rate_limit_base_delay_ms
+                .saturating_mul(1u64 << exp)
+                .min(cap)
+        } else {
+            self.delay_for(attempt)
+        };
+        let base = backoff.max(retry_after_secs.unwrap_or(0).saturating_mul(1000));
         let adjusted = (base as f64) * (1.0 + jitter_ratio());
         adjusted.round().max(0.0) as u64
     }
@@ -275,6 +301,21 @@ mod tests {
         // ±30% 범위 안에서 30_000ms 근방이어야 한다 — 500ms 쪽으로는 절대 내려가지 않는다).
         let d = p.jittered_delay_ms(1, Some(30));
         assert!(d >= 21_000 && d <= 39_000, "retry-after 30s 힌트를 반영하지 못함: {d}ms");
+    }
+
+    #[test]
+    fn permanent_quota_exhaustion_fails_fast_and_rate_limit_uses_dedicated_base_delay() {
+        assert_eq!(
+            FailureKind::from_error("HTTP 429: insufficient_quota — You exceeded your current quota"),
+            FailureKind::Permanent
+        );
+        assert_eq!(
+            FailureKind::from_error("HTTP 400: credit balance is too low"),
+            FailureKind::Permanent
+        );
+        let p = RetryPolicy::default();
+        let rl_delay = p.jittered_delay_ms_for(1, FailureKind::RateLimited, None);
+        assert!(rl_delay >= 3_500 && rl_delay <= 6_500, "rate limit base delay ~5s expected, got {rl_delay}ms");
     }
 
     #[test]

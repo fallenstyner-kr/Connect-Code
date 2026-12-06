@@ -123,12 +123,13 @@ pub fn models_equivalent(requested: &str, served: &str) -> bool {
     r == sn || s == rn
 }
 
-/// 시스템 프롬프트 조립 — 초기 실행과 `--daemon` 2턴차+ 경계가 공유한다 (`QA14-01`).
-fn build_system_prompt(
+/// plan/03 §3.1: 불변 시스템 프리픽스(`static_system`)와 턴별 동적 리마인더(`SecondBrain` 검색 결과 등)를 분리한다.
+/// `history[0]` (`role: "system"`)에는 프롬프트에 의존하지 않는 `static_system`만 넣어
+/// 다중 턴 및 `--daemon` 후속 턴에서 로컬 LLM KV-캐시와 Anthropic Prompt Cache가 깨지지 않게 유지한다.
+fn build_static_system_prompt(
     cwd: &Path,
     settings: &Settings,
     args: &crate::args::CliArgs,
-    prompt_for_brain: &str,
 ) -> String {
     let mut system_prompt = format!(
         "You are Connect Code, a private AI coding agent. You have access to tools for file operations, bash commands, web search, and more. Use them as needed to help the user.\n\
@@ -187,7 +188,24 @@ fn build_system_prompt(
             }
         }
     }
-    if settings.raw_bool("secondBrain.enabled", false)
+    let active_skills = crate::tools::build_active_skill_index_cached(cwd, Some(settings));
+    let skills_catalog = format_active_skills_catalog(active_skills.list());
+    if !skills_catalog.is_empty() {
+        system_prompt.push_str(&skills_catalog);
+    }
+    system_prompt
+}
+
+/// plan/03 §3.1: 사용자 프롬프트에 따라 매 턴 달라지는 동적 컨텍스트(`SecondBrain` 검색 결과 등)는
+/// `history[0]`(system)가 아니라 해당 `user` 메시지 직전 `<system-reminder>` 로 주입한다.
+fn build_dynamic_turn_reminders(
+    cwd: &Path,
+    settings: &Settings,
+    prompt_for_brain: &str,
+) -> Vec<String> {
+    let mut reminders = Vec::new();
+    if !prompt_for_brain.trim().is_empty()
+        && settings.raw_bool("secondBrain.enabled", false)
         && settings.raw_bool("secondBrain.contextInjectEnabled", false)
     {
         if let Some(brain_msg) = crate::hooks::SecondBrainHooks::query_and_inject_with(
@@ -195,18 +213,30 @@ fn build_system_prompt(
             prompt_for_brain,
             settings.raw_str("secondBrain.path"),
         ) {
-            if let Some(btxt) = brain_msg["content"].as_str() {
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(btxt);
+            if let Some(btxt) = brain_msg["content"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                reminders.push(btxt.to_string());
             }
         }
     }
-    let active_skills = crate::tools::build_active_skill_index(cwd, Some(settings));
-    let skills_catalog = format_active_skills_catalog(active_skills.list());
-    if !skills_catalog.is_empty() {
-        system_prompt.push_str(&skills_catalog);
+    reminders
+}
+
+fn attach_turn_reminders_to_user_prompt(effective_prompt: &str, reminders: &[String]) -> String {
+    if reminders.is_empty() {
+        return effective_prompt.to_string();
     }
-    system_prompt
+    let body = reminders.join("\n\n");
+    format!("<system-reminder>\n{body}\n</system-reminder>\n\n{effective_prompt}")
+}
+
+/// 시스템 프롬프트 조립 — 초기 실행과 `--daemon` 2턴차+ 경계가 공유한다 (`QA14-01`, plan/03 §3.1).
+fn build_system_prompt(
+    cwd: &Path,
+    settings: &Settings,
+    args: &crate::args::CliArgs,
+    _prompt_for_brain: &str,
+) -> String {
+    build_static_system_prompt(cwd, settings, args)
 }
 
 fn build_window_key(settings: &Settings) -> crate::p11_runtime::WindowKey {
@@ -298,6 +328,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
     // 실행 시작 직전에 낡은 조종을 지운다 — 원본 `ClearStale`.
     control::clear_stale(&control_file);
+    // plan/05 §3.3: `notify` OS 파일시스템 이벤트 워처 등록 (드롭 시 자동 해제).
+    let _control_watcher_guard = control::register_watcher(&control_file);
 
     // 초기 프롬프트 (BUG-008/AGG-004: UTF-8/UTF-16LE/BE BOM 디코딩, BUG-010: `run -` 표준입력 파이프).
     // 모델 프로브와 무관해 먼저 계산해 둔다 — 시스템 프롬프트 조립(Second Brain 질의 등)에 쓴다.
@@ -342,9 +374,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     };
 
     // 모델이 비어 있는 상태로 실행되면 서버의 `/models` 목록을 조회해 프로필과 일치하거나 첫 번째 모델을 자동 선택한다.
+    // plan/05 §3.6: 콜드스타트 자동 탐색은 짧은 상한(`PROBE_TIMEOUT_MS` = 5s)으로 제한한다.
     if settings.model.trim().is_empty() && !settings.base_url.starts_with("stub://") {
         let probe_provider = Provider::connect(&settings);
-        if let Ok(models) = probe_provider.list_models().await {
+        if let Ok(models) = probe_provider
+            .list_models_with_timeout(crate::provider::PROBE_TIMEOUT_MS)
+            .await
+        {
             if !models.is_empty() {
                 let active_prof = settings
                     .raw
@@ -408,7 +444,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 적중 누적 통계(턴 경계마다 리셋되지 않는다, `--daemon` 재시작 루프 전체에 걸쳐 유지).
     let mut session_cache_stats = crate::provider::PromptCacheStats::new();
 
-    // 시스템 프롬프트 (L-12 · QA14-01) — 위에서 모델 프로브와 동시에 조립해 둔 결과를 쓴다.
+    // 시스템 프롬프트 (L-12 · QA14-01 · plan/03 §3.1) — 정적 프리픽스를 한 번만 조립해
+    // 세션 도중 `history[0]` 변이 없이 KV-캐시 안정성을 유지한다.
+    let mut cached_static_system_prompt = system_prompt.clone();
+    let mut last_main_server_fp: Option<String> = None;
     history.insert(0, json!({ "role": "system", "content": system_prompt }));
     let mut run_id = uuid::Uuid::new_v4().simple().to_string();
 
@@ -536,8 +575,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut iterations = 0u32;
     let mut usage_input = 0u64;
     let mut usage_output = 0u64;
-    // qwen-code 비교조사(2026-12-05, plan/03 §3.3) — 프롬프트 캐시 적중 토큰 계측.
+    // qwen-code 비교조사(2026-12-05, plan/03 §3.3) — 프롬프트 캐시 적중·생성 토큰 계측.
     let mut usage_cached_input_tokens = 0u64;
+    let mut usage_cache_creation_tokens = 0u64;
     let mut usage_estimate = 0u64;
     let mut run_ttft_ms: Option<u64> = None;
     let mut run_elapsed_ms: u64 = 0;
@@ -575,6 +615,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // (사용자 지시, 2026-12-03: 창이 작아 도구를 줄였다는 안내를 매번 띄우는 대신,
     // 모델이 필요할 때 `tool_search` 로 찾아 쓰게 한다).
     let mut unlocked_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // plan/03 §3.5-2: 요약 압축 3연속 실패 서킷 브레이커.
+    let mut compact_breaker = crate::compact::CompactCircuitBreaker::default();
+    // plan/03 §3.4: 직전 프로바이더 실측(`input_tokens + output_tokens`) 앵커 — O(1) 증분 토큰 체크.
+    let mut token_anchor: Option<(usize, u64)> = None;
+    // plan/04 §3.3-4: `paths:` 조건부 스킬 세션당 1회 지연 활성화 레지스트리.
+    let mut skill_activation = {
+        let active_skills = tools::build_active_skill_index_cached(&cwd, Some(&settings));
+        crate::p11_runtime::SkillActivationRegistry::from_skills(active_skills.list())
+    };
+    // plan/05 §3.3: `--daemon` 턴 경계 증분 리로드용 파일 `(mtime_nanos, len)` + `mcp_revision` 스탬프.
+    let mut daemon_stamp: Option<DaemonReloadStamp> = None;
 
     // RC5-10(실행 QA 5차): `SessionStart` 훅 — 예전엔 등록·승인만 되고 어디서도 실행되지 않았다.
     // 실행(세션) 시작에 한 번 돈다. 승인 · 읽기 전용 규칙은 다른 훅과 같다(`exec_gate::run_hooks`).
@@ -659,6 +710,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         token_calibration.ratio,
                     );
                 if did_compact {
+                    compact_breaker.record_success();
+                    token_anchor = None;
+                    executor.mark_all_files_evicted();
                     journal.record_compacted_out(iterations);
                     let _ = replace_session_history(
                         &session_file,
@@ -1048,7 +1102,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }));
                 }
                 let started = std::time::Instant::now();
-                match manager.connect(&name, &cwd) {
+                let (manager_back, conn_res) = tokio::task::spawn_blocking({
+                    let name_c = name.clone();
+                    let cwd_c = cwd.clone();
+                    move || {
+                        let r = manager.connect(&name_c, &cwd_c);
+                        (manager, r)
+                    }
+                })
+                .await
+                .expect("mcp connect task");
+                manager = manager_back;
+                match conn_res {
                     Ok(()) => {
                         if let Some(lc) = manager.lifecycles.get(&name) {
                             // 같은 서버 안에서 이름이 뭉개지는 도구가 있으면 번호로 구분한다(BUG-105).
@@ -1169,17 +1234,27 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
             }
         }
-        if let Some(ref cfg) = existing_am_cfg {
-            if cfg.enabled && (cfg.has_active_sub_agents() || cfg.has_main_agent_customizations()) {
-                let appendix = crate::agent_manager::build_main_agent_system_appendix(cfg, &cwd);
-                if !appendix.is_empty() {
-                    if let Some(sys) = history.first_mut().filter(|m| m["role"] == "system") {
-                        let existing = sys["content"].as_str().unwrap_or("");
-                        let marker = "[Main Agent Orchestrator Prompt]";
-                        if !existing.contains(marker) {
-                            sys["content"] = json!(format!("{existing}\n\n{marker}\n{appendix}"));
-                        }
+        // 큐에 적재된 후속 프롬프트 진입 시(`continue 'outer`), 앞 프롬프트에서
+        // AGENTS.md·SKILL.md·agents_config.json 이 바뀌었으면 정적 시스템 프리픽스를 갱신한다.
+        // 변경이 없으면 캐시 히트(O(1) stat)로 `history[0]` 바이트 동일성을 그대로 유지한다.
+        {
+            let latest_static = build_static_system_prompt(&cwd, &settings, args);
+            let mut desired_sys = latest_static.clone();
+            if let Some(ref cfg) = existing_am_cfg {
+                if cfg.enabled && (cfg.has_active_sub_agents() || cfg.has_main_agent_customizations()) {
+                    let appendix = crate::agent_manager::build_main_agent_system_appendix(cfg, &cwd);
+                    if !appendix.is_empty() {
+                        desired_sys = format!("{desired_sys}\n\n[Main Agent Orchestrator Prompt]\n{appendix}");
                     }
+                }
+            }
+            cached_static_system_prompt = latest_static;
+            if let Some(sys) = history.first_mut().filter(|m| m["role"] == "system") {
+                let existing = sys["content"].as_str().unwrap_or("");
+                if existing != desired_sys
+                    && !existing.ends_with("...[system rules truncated to fit context window]")
+                {
+                    sys["content"] = json!(desired_sys);
                 }
             }
         }
@@ -1205,6 +1280,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             AbortOnDrop(None);
         let mut effective_prompt = prompt.clone();
         let mut base_max_tokens = settings.max_tokens;
+        let mut main_server_applied = false;
         if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
             // 메인 에이전트 개별 서버 설정이 지정돼 있고 스텁 테스트가 아니면 프로바이더에 반영.
             // 전체점검 QA(2026-12-04): 빈 문자열뿐 아니라 서브에이전트용 최후 수단 기본값(ollama)도
@@ -1212,6 +1288,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if !settings.base_url.starts_with("stub://")
                 && cfg.main_agent.server.is_base_url_configured()
             {
+                main_server_applied = true;
                 let mut ms = settings.clone();
                 ms.base_url = cfg.main_agent.server.base_url.trim().to_string();
                 if !cfg.main_agent.server.model_id.trim().is_empty() {
@@ -1230,8 +1307,30 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 } else {
                     ms.engine = crate::config::EngineId::OpenaiCompat;
                 }
-                provider = Provider::connect(&ms);
-                provider.load_persisted_echo(&session::reasoning_echo_records(&session_file));
+                let ms_fp = format!(
+                    "{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}",
+                    ms.engine.as_str(),
+                    ms.base_url,
+                    ms.model,
+                    ms.api_key.as_deref().unwrap_or(""),
+                    ms.temperature,
+                    ms.top_p.unwrap_or(1.0),
+                    ms.max_tokens,
+                    ms.request_timeout_ms,
+                    ms.think,
+                    ms.reasoning_effort,
+                    ms.top_k,
+                    ms.max_tokens_explicit,
+                    ms.raw.get("runtime").map(|v| v.to_string()).unwrap_or_default(),
+                    ms.raw.get("anthropic").map(|v| v.to_string()).unwrap_or_default(),
+                    ms.raw.get("visionInput").map(|v| v.to_string()).unwrap_or_default(),
+                    ms.raw.pointer("/hooks/thinkMode").map(|v| v.to_string()).unwrap_or_default(),
+                );
+                if last_main_server_fp.as_deref() != Some(ms_fp.as_str()) {
+                    provider = Provider::connect(&ms);
+                    provider.load_persisted_echo(&session::reasoning_echo_records(&session_file));
+                    last_main_server_fp = Some(ms_fp);
+                }
             }
             renderer.event(&json!({
                 "type": "agentStatus",
@@ -1355,12 +1454,22 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 })));
             }
         }
+        if !main_server_applied && last_main_server_fp.is_some() {
+            // 직전 턴에서 agents_config.json 메인 서버를 썼다가 이번 턴에 비활성화·제거된 경우 기본 설정으로 복구.
+            provider = Provider::connect(&settings);
+            provider.load_persisted_echo(&session::reasoning_echo_records(&session_file));
+            last_main_server_fp = None;
+        }
 
         // 열린 체크포인트를 먼저 디스크에 남긴다 — 승인 대기 중에 창을 닫아도 "이 요청이 있었고
         // 아무것도 바꾸지 않았다"를 알 수 있어, 다음 Undo 가 이전 작업을 지우지 않는다 (`BUG-003`).
         let _ = undo.save(&cwd);
         crate::session::mark_turn_in_flight(&session_file, &effective_prompt);
-        history.push(json!({ "role": "user", "content": effective_prompt }));
+        // plan/03 §3.1: 턴마다 바뀌는 SecondBrain 검색 결과 등은 `history[0]`(system)가 아니라
+        // 해당 `user` 메시지 직전 `<system-reminder>` 로 배치해 KV-캐시 프리픽스를 보존한다.
+        let dynamic_reminders = build_dynamic_turn_reminders(&cwd, &settings, &prompt);
+        let user_msg_content = attach_turn_reminders_to_user_prompt(&effective_prompt, &dynamic_reminders);
+        history.push(json!({ "role": "user", "content": user_msg_content }));
 
         // userPromptSubmit 훅 — 원본 `hooks` 의 라이프사이클.
         let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
@@ -1438,6 +1547,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let mut latest_todos: Vec<Value> = Vec::new();
         verified_in_loop = false;
         let mut pre_drained: Option<ControlDrain> = None;
+        // plan/03 §3.2: 동일 프롬프트 내 다중 `'turn_loop` 반복에서 매 턴 50+개 도구 스키마를
+        // 재조립하고 토큰 수를 재계산하지 않도록 키 기반 캐시를 유지한다.
+        let mut cached_tools_entry: Option<((u8, u32, usize, bool, usize), Vec<Value>, u64)> = None;
         'turn_loop: loop {
             iterations += 1;
             if iterations > settings.max_iterations {
@@ -1496,35 +1608,87 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 crate::config::PermissionMode::ReadOnly => tools::VisibilityMode::ReadOnly,
                 _ => tools::VisibilityMode::Full,
             };
-            let mut tools_schema = tools::visible_definitions_with_settings(visibility, &settings.raw);
-            tools_schema.extend(mcp_defs.iter().cloned());
-            if let Some(ref sub_tool) = auto_routing_tool_def {
-                tools_schema.push(sub_tool.clone());
-            }
-            let mut tools_tokens = crate::compact::estimate_tools_tokens(&tools_schema);
-            if effective_window <= 16_384 || tools_tokens > ((effective_window as u64) * 45) / 100 {
-                // 전체 목록은 `tool_search` 검색 대상으로 남겨 둔다 — 아래에서 줄인 뒤
-                // 이번 실행에서 이미 찾아 쓴 도구(`unlocked_tools`)를 다시 섞어 넣는다.
-                let full_catalog = tools_schema.clone();
-                tools_schema = tools::visible_definitions_compact(visibility);
-                tools_schema.push(tools::tool_search_definition());
-                if !unlocked_tools.is_empty() {
-                    let have: std::collections::HashSet<String> = tools_schema
-                        .iter()
-                        .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
-                        .collect();
-                    for def in &full_catalog {
-                        let name = def["function"]["name"].as_str().unwrap_or("");
-                        if unlocked_tools.contains(name) && !have.contains(name) {
-                            tools_schema.push(def.clone());
+            let vis_tag: u8 = match visibility {
+                tools::VisibilityMode::ReadOnly => 1,
+                tools::VisibilityMode::Full => 2,
+            };
+            let schema_cache_key = (
+                vis_tag,
+                effective_window,
+                mcp_defs.len(),
+                auto_routing_tool_def.is_some(),
+                unlocked_tools.len(),
+            );
+            let (tools_schema, tools_tokens) = if let Some((ref k, ref defs, toks)) = cached_tools_entry {
+                if *k == schema_cache_key {
+                    (defs.clone(), toks)
+                } else {
+                    let mut defs = tools::visible_definitions_with_settings(visibility, &settings.raw);
+                    defs.extend(mcp_defs.iter().cloned());
+                    if let Some(ref sub_tool) = auto_routing_tool_def {
+                        defs.push(sub_tool.clone());
+                    }
+                    let mut toks = crate::compact::estimate_tools_tokens(&defs);
+                    if effective_window <= 16_384 || toks > ((effective_window as u64) * 45) / 100 {
+                        let full_catalog = defs.clone();
+                        defs = tools::visible_definitions_compact(visibility);
+                        defs.push(tools::tool_search_definition());
+                        if !unlocked_tools.is_empty() {
+                            let have: std::collections::HashSet<String> = defs
+                                .iter()
+                                .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+                                .collect();
+                            for def in &full_catalog {
+                                let name = def["function"]["name"].as_str().unwrap_or("");
+                                if unlocked_tools.contains(name) && !have.contains(name) {
+                                    defs.push(def.clone());
+                                }
+                            }
+                        }
+                        toks = crate::compact::estimate_tools_tokens(&defs);
+                    }
+                    cached_tools_entry = Some((schema_cache_key, defs.clone(), toks));
+                    (defs, toks)
+                }
+            } else {
+                let mut defs = tools::visible_definitions_with_settings(visibility, &settings.raw);
+                defs.extend(mcp_defs.iter().cloned());
+                if let Some(ref sub_tool) = auto_routing_tool_def {
+                    defs.push(sub_tool.clone());
+                }
+                let mut toks = crate::compact::estimate_tools_tokens(&defs);
+                if effective_window <= 16_384 || toks > ((effective_window as u64) * 45) / 100 {
+                    let full_catalog = defs.clone();
+                    defs = tools::visible_definitions_compact(visibility);
+                    defs.push(tools::tool_search_definition());
+                    if !unlocked_tools.is_empty() {
+                        let have: std::collections::HashSet<String> = defs
+                            .iter()
+                            .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+                            .collect();
+                        for def in &full_catalog {
+                            let name = def["function"]["name"].as_str().unwrap_or("");
+                            if unlocked_tools.contains(name) && !have.contains(name) {
+                                defs.push(def.clone());
+                            }
                         }
                     }
+                    toks = crate::compact::estimate_tools_tokens(&defs);
                 }
-                tools_tokens = crate::compact::estimate_tools_tokens(&tools_schema);
-            }
+                cached_tools_entry = Some((schema_cache_key, defs.clone(), toks));
+                (defs, toks)
+            };
             let sys_cnt = leading_system_count(&history);
             let max_sys_tokens = ((effective_window as u64) * 35) / 100;
-            if sys_cnt > 0 && compactor.total_tokens(&history[..sys_cnt]) > max_sys_tokens {
+            // plan/03 §3.1: 시스템 프롬프트 상한 절단은 대화 첫 턴 진입 시(또는 시스템 자체가
+            // 이미 잘리지 않았을 때) 한 번만 적용해 세션 도중 `history[0]` 변이를 최소화한다.
+            if sys_cnt > 0
+                && !history[0]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .ends_with("...[system rules truncated to fit context window]")
+                && compactor.total_tokens(&history[..sys_cnt]) > max_sys_tokens
+            {
                 let target_chars = (((effective_window as u64) * 25) / 100).saturating_mul(3).max(400) as usize;
                 if let Some(sys_s) = history[0]["content"].as_str().map(str::to_string) {
                     if sys_s.chars().count() > target_chars {
@@ -1556,15 +1720,31 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     .and_then(|v| v.as_f64())
                     .or_else(|| settings.raw.pointer("/contextWindow/targetRatio").and_then(|v| v.as_f64()))
                     .unwrap_or(0.55),
+                summary_circuit_open: compact_breaker.is_open(),
+            };
+            // plan/03 §3.4: 직전 프로바이더 실측 앵커가 유효하면 새로 추가된 tail 만 O(1) 합산한다.
+            let est_now = if let Some((anchor_len, anchor_tok)) = token_anchor {
+                if history.len() >= anchor_len {
+                    let tail_tok = ((compactor.total_tokens(&history[anchor_len..]) as f64)
+                        * token_calibration.ratio)
+                        .ceil() as u64;
+                    anchor_tok.saturating_add(tail_tok)
+                } else {
+                    ((compactor.total_tokens(&history) as f64) * token_calibration.ratio).ceil() as u64
+                        + tools_tokens
+                }
+            } else {
+                ((compactor.total_tokens(&history) as f64) * token_calibration.ratio).ceil() as u64
+                    + tools_tokens
             };
             // 압축으로 in-memory `history` 길이가 줄기 전에 새 메시지를 세션에 먼저 커밋해 `saved_cursor` 불일치 유실을 막는다.
-            let est_now = ((compactor.total_tokens(&history) as f64) * token_calibration.ratio).ceil() as u64
-                + tools_tokens;
             if (compactor.over_budget(&history) || est_now >= compactor.config.budget_tokens)
                 && history.len().saturating_sub(leading_system_count(&history)) > saved_cursor
             {
                 let _ = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
             }
+            // plan/03 §3.5-2: 전체 대화 압축이 일어날 경우 복원할 최근 작업 파일 5개를 압축 전 스냅샷에서 추출.
+            let recent_files_before_compact = crate::compact::collect_recent_touched_files(&history, 5);
             let pre = crate::compact::preflight_gate_with_options(
                 &compactor,
                 &mut history,
@@ -1575,6 +1755,26 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 base_max_tokens,
                 &preflight_opts,
             );
+            if pre.summary_attempted {
+                if pre.summary_succeeded {
+                    compact_breaker.record_success();
+                } else {
+                    compact_breaker.record_failure();
+                }
+            }
+            if pre.full_compacted && !recent_files_before_compact.is_empty() {
+                if let Some(restore_txt) = crate::compact::build_post_compact_file_restore_text(
+                    &cwd,
+                    &recent_files_before_compact,
+                    5_000,
+                    50_000,
+                ) {
+                    let _ = crate::compact::inject_post_compact_files_into_history(&mut history, &restore_txt);
+                }
+            }
+            if pre.compacted {
+                token_anchor = None;
+            }
             // plan/02 §B.3(2026-12-06): 압축이 지운 `read_file` 결과는 캐시에서도 퇴거해야
             // 한다 — 안 하면 모델이 다시 읽으려 할 때 디스크 대신 캐시가 거짓으로 "안 바뀜"을
             // 돌려줘 내용을 잘못 숨기게 된다.
@@ -1793,6 +1993,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     token_calibration.ratio,
                                 );
                             if did_shrink || overflow_limit.is_some() {
+                                if did_shrink {
+                                    compact_breaker.record_success();
+                                    token_anchor = None;
+                                    executor.mark_all_files_evicted();
+                                }
                                 let _ = replace_session_history(
                                     &session_file,
                                     &run_id,
@@ -1832,7 +2037,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         // 존중하고(`provider.rs`가 꼬리표로 실어 보낸다) ±30% 지터를 더한다 —
                         // 동시 실패한 여러 호출이 같은 타이밍에 몰려 재시도하지 않게 한다.
                         let retry_after = crate::recovery::parse_retry_after_secs(&msg);
-                        let delay = retry_policy.jittered_delay_ms(attempt, retry_after);
+                        let delay = retry_policy.jittered_delay_ms_for(attempt, kind, retry_after);
                         let in_time = request_deadline
                             .map_or(true, |deadline| tokio::time::Instant::now() + Duration::from_millis(delay) < deadline);
                         if in_time && recovery.can_retry(&run_id, &retry_policy) {
@@ -1905,13 +2110,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if turn.input_tokens > 0 {
                 usage_input = turn.input_tokens;
                 usage_cached_input_tokens = turn.cached_input_tokens;
+                usage_cache_creation_tokens = turn.cache_creation_input_tokens;
                 session_cache_stats.record(turn.input_tokens, turn.cached_input_tokens);
+                token_anchor = Some((history.len(), turn.input_tokens.saturating_add(turn.output_tokens)));
                 token_calibration.observe(
                     raw_req_est,
                     turn.input_tokens,
                     &window_key.provider_config_digest,
                 );
-                token_calibration.save(&cwd);
+                // plan/05 §3.3: 보정 비율 변화 >= 0.05 일 때만 턴 도중 디스크에 기록(세션 끝엔 즉시 flush).
+                let _ = token_calibration.save_if_shifted(&cwd, 0.05);
             }
             usage_output += turn.output_tokens;
             if run_ttft_ms.is_none() {
@@ -1955,6 +2163,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             other => {
                                 pre_drained = Some(other);
                                 break;
+                            }
+                        }
+                        // plan/05 §3.1: 사용자가 명시 상한을 고정하지 않았으면 첫 잘림 시 max_tokens 를 1회 2배(최대 32,768) 상향한다.
+                        if incomplete_attempts == 0 && !settings.max_tokens_explicit {
+                            let escalated = base_max_tokens.saturating_mul(2).clamp(base_max_tokens, 32_768);
+                            if escalated > base_max_tokens {
+                                provider.set_max_tokens(escalated);
                             }
                         }
                         incomplete_attempts += 1;
@@ -2106,7 +2321,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
 
                 if !verifier.is_empty() {
-                    let v = verifier.verify(&cwd);
+                    let v = tokio::task::spawn_blocking({
+                        let verifier_c = verifier.clone();
+                        let cwd_c = cwd.clone();
+                        move || verifier_c.verify(&cwd_c)
+                    })
+                    .await
+                    .unwrap_or_else(|e| crate::verify::VerifyOutcome {
+                        ran: true,
+                        ok: false,
+                        message: format!("verification worker panicked: {e}"),
+                        result: json!({}),
+                    });
                     verified_in_loop = true;
                     if !v.ok {
                         if can_continue && verify_retries < max_verify_retries {
@@ -2234,22 +2460,256 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 break 'outer;
             }
 
-            // 도구 호출 — 각각 권한 → 실행.
-            for tc in &turn.tool_calls {
+            // 도구 호출 — plan/01 §3.2: 연속된 순수 읽기 전용 호출은 `partition_tool_calls`로
+            // 묶어 `JoinSet` + `Semaphore(maxToolConcurrency)`로 병렬 선실행하고, 권한·훅·
+            // 이벤트·히스토리 반영은 원래 호출 순서(`tc_idx`)대로 결정론적으로 수행한다.
+            let tc_pairs: Vec<(String, Value)> = turn
+                .tool_calls
+                .iter()
+                .map(|tc| (tc.name.clone(), tc.input.clone()))
+                .collect();
+            let tool_batches = tools::partition_tool_calls(&tc_pairs);
+            let max_tool_concurrency = settings
+                .raw_u64("runtime.maxToolConcurrency", 8)
+                .clamp(1, 32) as usize;
+            for batch in tool_batches {
+                let batch_indices: Vec<usize> = match batch {
+                    tools::ExecutionBatch::Parallel(idxs) => idxs,
+                    tools::ExecutionBatch::Sequential(idx) => vec![idx],
+                };
+                let mut prefetched_outcomes = if batch_indices.len() >= 2 && !*cancel_rx.borrow() {
+                    let (map, batch_aborted) = prefetch_readonly_batch(
+                        &turn.tool_calls,
+                        &batch_indices,
+                        &executor,
+                        &hooks,
+                        &settings,
+                        args,
+                        &cwd,
+                        &control_file,
+                        &cancel_tx,
+                        &cancel_rx,
+                        &tool_call_counts,
+                        max_tool_concurrency,
+                    )
+                    .await;
+                    if batch_aborted && map.values().all(|(_, ab)| !*ab) {
+                        let _ = consume_abort(
+                            &control_file,
+                            &mut queue,
+                            &mut aborted_text,
+                            &mut aborted_ids,
+                            &cancel_tx,
+                        )
+                        .await;
+                        fill_missing_aborted_tool_responses(
+                            &mut history,
+                            &turn.tool_calls,
+                            "사용자가 실행을 중지했습니다.",
+                        );
+                        stop_reason = "aborted".to_string();
+                        final_text = turn_text.clone();
+                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        break 'outer;
+                    }
+                    map
+                } else {
+                    std::collections::HashMap::new()
+                };
+                let mut prefetched_sub_agents = if batch_indices.len() >= 2 && !*cancel_rx.borrow() {
+                    if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
+                        let sub_targets: Vec<(usize, &crate::agent_manager::SubAgentConfig, crate::agent_manager::TaskPayload)> =
+                            batch_indices
+                                .iter()
+                                .filter_map(|&idx| {
+                                    let tc = &turn.tool_calls[idx];
+                                    if tc.name != "call_sub_agent" {
+                                        return None;
+                                    }
+                                    let target_id = tc.input["agent_id"].as_str().unwrap_or("");
+                                    let sub = cfg.sub_agents.iter().find(|s| {
+                                        s.id == target_id
+                                            && s.execution_mode != crate::agent_manager::ExecutionMode::Disabled
+                                    })?;
+                                    let payload = crate::agent_manager::TaskPayload {
+                                        task_id: tc.id.clone(),
+                                        stage: "AUTO".to_string(),
+                                        objective: tc.input["objective"].as_str().unwrap_or("").to_string(),
+                                        context_summary: tc.input["context_summary"].as_str().unwrap_or("").to_string(),
+                                        expected_output_format: tc.input["expected_output_format"]
+                                            .as_str()
+                                            .unwrap_or("markdown")
+                                            .to_string(),
+                                        parent_draft: None,
+                                    };
+                                    Some((idx, sub, payload))
+                                })
+                                .collect();
+                        if sub_targets.len() >= 2 {
+                            for &(idx, sub, _) in &sub_targets {
+                                let tc = &turn.tool_calls[idx];
+                                renderer.event(&json!({
+                                    "type": "tool-call",
+                                    "toolCallId": tc.id,
+                                    "name": tc.name,
+                                    "input": tc.input,
+                                }));
+                                renderer.event(&json!({
+                                    "type": "agentStatus",
+                                    "agentId": sub.id,
+                                    "name": sub.name,
+                                    "stage": "AUTO",
+                                    "status": "running",
+                                    "message": crate::i18n::tr(&format!("AUTO 위임 병렬 실행 중 ({})", sub.server.model_id), &format!("Delegated (AUTO) parallel run in progress ({})", sub.server.model_id)),
+                                }));
+                            }
+                            let poll_ctl = control_file.clone();
+                            let poll_tx = cancel_tx.clone();
+                            let sub_abort_poller = tokio::spawn(async move {
+                                loop {
+                                    if control::has_pending_abort(&poll_ctl) {
+                                        let _ = poll_tx.send(true);
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                            });
+                            let futs = sub_targets.iter().map(|(idx, sub, payload)| {
+                                let idx = *idx;
+                                let sub = *sub;
+                                let cwd_ref = &cwd;
+                                let cancel_ref = &cancel_rx;
+                                async move {
+                                    let res = crate::agent_manager::invoke_sub_agent_with_cancel(
+                                        sub,
+                                        payload,
+                                        cfg,
+                                        cwd_ref,
+                                        sched,
+                                        Some(cancel_ref),
+                                    )
+                                    .await;
+                                    (idx, res)
+                                }
+                            });
+                            let joined = futures_util::future::join_all(futs).await;
+                            sub_abort_poller.abort();
+                            let mut map = std::collections::HashMap::with_capacity(joined.len());
+                            for (idx, res) in joined {
+                                map.insert(idx, res);
+                            }
+                            map
+                        } else {
+                            std::collections::HashMap::new()
+                        }
+                    } else {
+                        std::collections::HashMap::new()
+                    }
+                } else {
+                    std::collections::HashMap::new()
+                };
+                for tc_idx in batch_indices {
+                    // plan/03 §3.2: 고정 스키마 브리지(`call_deferred_tool` 또는 `tool_search`의 `call` 인자)로
+                    // 지연 도구를 호출한 경우, 실제 대상 도구와 인자로 풀어 기존 권한 게이트·실행·훅 경로를
+                    // 그대로 통과시킨다(루트 `tools_schema` 변이 없이 KV-캐시 보존).
+                    let bridged_tc = {
+                        let orig = &turn.tool_calls[tc_idx];
+                        if orig.name == "call_deferred_tool" {
+                            let target = orig.input["name"].as_str().unwrap_or("").trim();
+                            if !target.is_empty() {
+                                let args_val = orig.input.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                                Some(crate::provider::ToolCall {
+                                    id: orig.id.clone(),
+                                    name: tools::normalize_tool_name(target),
+                                    input: args_val,
+                                })
+                            } else {
+                                None
+                            }
+                        } else if orig.name == "tool_search" {
+                            let target = orig.input["call"].as_str().unwrap_or("").trim();
+                            if !target.is_empty() {
+                                let args_val = orig.input.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                                Some(crate::provider::ToolCall {
+                                    id: orig.id.clone(),
+                                    name: tools::normalize_tool_name(target),
+                                    input: args_val,
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    let tc = bridged_tc.as_ref().unwrap_or(&turn.tool_calls[tc_idx]);
                 let input = tc.input.clone();
                 // 멀티에이전트 AUTO 2단계 로딩: 선택된 하위 에이전트를 독립 컨텍스트·전용 Skill 본문으로 실행.
                 if tc.name == "call_sub_agent" {
-                    renderer.event(&json!({
-                        "type": "tool-call",
-                        "toolCallId": tc.id,
-                        "name": tc.name,
-                        "input": input,
-                    }));
+                    let prefetched_sub = prefetched_sub_agents.remove(&tc_idx);
+                    if prefetched_sub.is_none() {
+                        renderer.event(&json!({
+                            "type": "tool-call",
+                            "toolCallId": tc.id,
+                            "name": tc.name,
+                            "input": input,
+                        }));
+                    }
                     let target_id = input["agent_id"].as_str().unwrap_or("");
                     let objective = input["objective"].as_str().unwrap_or("");
                     let ctx_summary = input["context_summary"].as_str().unwrap_or("");
                     let fmt = input["expected_output_format"].as_str().unwrap_or("markdown");
-                    let tool_output = if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
+                    let tool_output = if let Some(res) = prefetched_sub {
+                        let st_str = if res.ok {
+                            "done"
+                        } else if res.fallback_used {
+                            "fallback"
+                        } else {
+                            "error"
+                        };
+                        renderer.event(&json!({
+                            "type": "agentStatus",
+                            "agentId": res.agent_id,
+                            "name": res.name,
+                            "stage": "AUTO",
+                            "status": st_str,
+                            "latencyMs": res.latency_ms,
+                            "a2aTaskId": res.a2a_task_id,
+                            "a2aState": res.a2a_state,
+                            "protocol": res.protocol,
+                            "message": if res.ok {
+                                crate::i18n::tr(&format!("완료 ({}ms)", res.latency_ms), &format!("Done ({}ms)", res.latency_ms))
+                            } else {
+                                res.error.clone().unwrap_or_else(|| crate::i18n::tr("오류", "Error"))
+                            },
+                        }));
+                        if res.ok {
+                            Ok(json!({
+                                "ok": true,
+                                "agent_id": res.agent_id,
+                                "name": res.name,
+                                "latency_ms": res.latency_ms,
+                                "protocol": res.protocol,
+                                "a2a_task_id": res.a2a_task_id,
+                                "a2a_state": res.a2a_state,
+                                "mcp_tools_used": res.mcp_tools_used,
+                                "output": res.output,
+                            }))
+                        } else if res.fallback_used {
+                            Ok(json!({
+                                "ok": false,
+                                "fallback_to_main": true,
+                                "agent_id": res.agent_id,
+                                "protocol": res.protocol,
+                                "a2a_task_id": res.a2a_task_id,
+                                "a2a_state": res.a2a_state,
+                                "error": res.error,
+                                "instruction": "[Sub-Agent Fallback Notice] The sub-agent call failed. The main agent must complete the task directly.",
+                            }))
+                        } else {
+                            Err(res.error.unwrap_or_else(|| crate::i18n::tr("하위 에이전트 실행 실패", "Sub-agent run failed")))
+                        }
+                    } else if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
                         if let Some(sub) = cfg.sub_agents.iter().find(|s| {
                             s.id == target_id
                                 && s.execution_mode != crate::agent_manager::ExecutionMode::Disabled
@@ -2396,7 +2856,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 )
                 .await? {
                     PermissionDecision::Aborted => {
-                        // 승인 대기 중 중단 — user 프롬프트 · `[중단됨]` 표식을 저장하고 신속히 끝낸다 (`R-02`).
+                        // 승인 대기 중 중단 — 미소비 abort 정리 + 미응답 tool_calls 채움 + `[중단됨]` 표식 (`R-02`).
+                        let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
+                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
                         stop_reason = "aborted".to_string();
                         final_text = turn_text.clone();
                         let partial = if turn_text.trim().is_empty() {
@@ -2471,6 +2933,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     .await? {
                         None => {
                             // 질문 대기 중 중단 (`R-02`).
+                            let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
+                            fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
                             stop_reason = "aborted".to_string();
                             final_text = turn_text.clone();
                             let partial = if turn_text.trim().is_empty() {
@@ -2543,6 +3007,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "tool_call_id": tc.id,
                         "content": json!({ "ok": false, "aborted": true, "error": "사용자가 실행을 중지했습니다." }).to_string(),
                     }));
+                    fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
                     renderer.event(&json!({
                         "type": "tool-error",
                         "toolCallId": tc.id,
@@ -2639,6 +3104,43 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     )
                 } else if let Some(err) = missing_required {
                     tools::ToolOutcome::err(err, json!({}))
+                } else if let Some((prefetched, prefetched_aborted)) = prefetched_outcomes.remove(&tc_idx) {
+                    if prefetched_aborted {
+                        let _ = consume_abort(
+                            &control_file,
+                            &mut queue,
+                            &mut aborted_text,
+                            &mut aborted_ids,
+                            &cancel_tx,
+                        )
+                        .await;
+                        history.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json!({ "ok": false, "aborted": true, "error": prefetched.message }).to_string(),
+                        }));
+                        fill_missing_aborted_tool_responses(
+                            &mut history,
+                            &turn.tool_calls,
+                            &prefetched.message,
+                        );
+                        renderer.event(&json!({
+                            "type": "tool-error",
+                            "toolCallId": tc.id,
+                            "name": tc.name,
+                            "input": input,
+                            "message": prefetched.message,
+                            "result": prefetched.result,
+                        }));
+                        stop_reason = "aborted".to_string();
+                        final_text = turn_text.clone();
+                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        break 'outer;
+                    }
+                    if tools::normalize_tool_name(&tc.name) == "read_file" {
+                        executor.record_read_file_outcome(&cwd, &input, &prefetched);
+                    }
+                    prefetched
                 } else if tc.name.starts_with("mcp_") {
                     // 서버 이름에 하이픈(`claude-live`)·언더바(`my_srv`)·대문자가 포함되거나 같은
                     // 서버 안에 이름이 뭉개지는 도구(번호 붙음, BUG-105)가 있을 수 있어 첫 `_` 분할
@@ -2679,11 +3181,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             let out = crate::mcp::execute_bridge_tool_cancellable(&tc.name, &input, lc, &mut trace, iterations, &cancel_rx).await;
                             abort_poller.abort();
                             if out.result["aborted"].as_bool().unwrap_or(false) {
+                                let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
                                 history.push(json!({
                                     "role": "tool",
                                     "tool_call_id": tc.id,
                                     "content": json!({ "ok": false, "aborted": true, "error": out.message }).to_string(),
                                 }));
+                                fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &out.message);
                                 renderer.event(&json!({
                                     "type": "tool-error",
                                     "toolCallId": tc.id,
@@ -2775,11 +3279,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         match outcome_result {
                             Ok((msg, data)) => tools::ToolOutcome::ok(msg, data),
                             Err(reason) if reason == crate::mcp::McpError::Aborted.msg() || reason.contains("Run was stopped by the user") => {
+                                let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
                                 history.push(json!({
                                     "role": "tool",
                                     "tool_call_id": tc.id,
                                     "content": json!({ "ok": false, "aborted": true, "error": reason }).to_string(),
                                 }));
+                                fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &reason);
                                 renderer.event(&json!({
                                     "type": "tool-error",
                                     "toolCallId": tc.id,
@@ -2836,11 +3342,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     let _ = std::fs::remove_file(path);
                                 }
                             }
+                            let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
                             history.push(json!({
                                 "role": "tool",
                                 "tool_call_id": tc.id,
                                 "content": json!({ "ok": false, "aborted": true, "error": out.message }).to_string(),
                             }));
+                            fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, &out.message);
                             renderer.event(&json!({
                                 "type": "tool-error",
                                 "toolCallId": tc.id,
@@ -2867,17 +3375,80 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     // 류처럼 호출 전에 `write_targets_of(&input)`로 미리 알 수 없다 —
                     // `lsp_rename`/`apply_workspace_edit` 안에서 직접 before/after를 남기게
                     // `undo`를 그대로 넘긴다.
+                    // plan/01 §3.3: Tokio 워커 블로킹 방지를 위해 `spawn_blocking` 으로 격리한다.
                     if settings.permission_mode == crate::config::PermissionMode::ReadOnly {
                         tools::ToolOutcome::denied("readOnly mode: writes are disabled")
                     } else {
                         let _ = undo.save(&cwd);
-                        let result = crate::lsp::lsp_rename(&input, &cwd, Some(&mut undo));
+                        let input_c = input.clone();
+                        let cwd_c = cwd.clone();
+                        let mut undo_owned = std::mem::replace(&mut undo, crate::undo::UndoManager::new(&cwd));
+                        let (undo_back, result) = tokio::task::spawn_blocking(move || {
+                            let res = crate::lsp::lsp_rename(&input_c, &cwd_c, Some(&mut undo_owned));
+                            (undo_owned, res)
+                        })
+                        .await
+                        .unwrap_or_else(|e| (crate::undo::UndoManager::new(&cwd), Err(format!("lsp_rename worker panicked: {e}"))));
+                        undo = undo_back;
                         let _ = undo.save(&cwd);
                         match result {
                             Ok(v) => tools::ToolOutcome::ok("rename applied", v),
                             Err(e) => tools::ToolOutcome::err(e, json!({})),
                         }
                     }
+                } else if tc.name == "apply_agent_merge" {
+                    // plan/01 §3.3: `apply_agent_merge`의 최대 20초 백그라운드 위임 대기(300ms 폴링)와
+                    // git 병합 실행을 `spawn_blocking` 으로 오프로드하고 abort 신호에 즉시 반응한다.
+                    let input_c = input.clone();
+                    let cwd_c = cwd.clone();
+                    let rx_c = cancel_rx.clone();
+                    let poll_ctl = control_file.clone();
+                    let poll_tx = cancel_tx.clone();
+                    let merge_abort_poller = tokio::spawn(async move {
+                        loop {
+                            if control::has_pending_abort(&poll_ctl) {
+                                let _ = poll_tx.send(true);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    });
+                    let out = tokio::task::spawn_blocking(move || {
+                        tools::dispatch_apply_agent_merge_with_cancel(&input_c, &cwd_c, Some(&rx_c))
+                    })
+                    .await
+                    .unwrap_or_else(|e| tools::ToolOutcome::err(format!("apply_agent_merge worker panicked: {e}"), json!({})));
+                    merge_abort_poller.abort();
+                    if *cancel_rx.borrow() && out.result["aborted"].as_bool() == Some(true) {
+                        let _ = consume_abort(
+                            &control_file,
+                            &mut queue,
+                            &mut aborted_text,
+                            &mut aborted_ids,
+                            &cancel_tx,
+                        )
+                        .await;
+                        let message = "사용자가 실행을 중지했습니다.";
+                        history.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json!({ "ok": false, "aborted": true, "error": message }).to_string(),
+                        }));
+                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, message);
+                        renderer.event(&json!({
+                            "type": "tool-error",
+                            "toolCallId": tc.id,
+                            "name": tc.name,
+                            "input": input,
+                            "message": message,
+                            "result": out.result,
+                        }));
+                        stop_reason = "aborted".to_string();
+                        final_text = turn_text.clone();
+                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        break 'outer;
+                    }
+                    out
                 } else if tc.name == "delegate_task" {
                     // SH-10(코드감사 2026-12-01): `execute()`를 거치면 이 호출은 취소를
                     // 전혀 모른다 — 포그라운드 위임(배경이 아닌)이 Stop 을 눌러도 하위
@@ -2981,7 +3552,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         )
                     }
                 } else {
-                    executor.execute(&tc.name, &input, &cwd, settings.permission_mode)
+                    run_blocking_safe(|| executor.execute(&tc.name, &input, &cwd, settings.permission_mode))
                 };
                 if tc.name == "todo_write" && outcome.ok {
                     latest_todos = input["items"].as_array().cloned().unwrap_or_default();
@@ -2998,9 +3569,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     // 실행 전에 적어 둔 기록이 디스크에 남아 있으므로 실패했을 때도 저장한다.
                     let _ = undo.save(&cwd);
                 } else if let Some(ref pre) = bash_pre_snap {
-                    undo.record_bash_diff(pre);
+                    let recorded = undo.record_bash_diff(pre);
                     undo.refresh_after_for_open_files(pre);
-                    if undo.save(&cwd).is_ok() {
+                    let save_res = if recorded > 0 || undo.is_dirty() {
+                        undo.save_if_dirty(&cwd).map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    if save_res.is_ok() {
                         if let Some(path) = bash_inflight.take() {
                             let _ = std::fs::remove_file(path);
                         }
@@ -3103,10 +3679,24 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                     err_val
                 };
+                // plan/04 §3.3-4: 파일 도구 접근 경로와 일치하는 `paths:` 조건부 스킬을 세션당 1회 지연 주입.
+                let mut tool_content_str = tool_content.to_string();
+                let norm_tc_name = tools::normalize_tool_name(&tc.name);
+                if matches!(norm_tc_name.as_str(), "read_file" | "edit_file" | "write_file" | "patch_file") {
+                    let mut touched = Vec::new();
+                    if let Some(p) = input["path"].as_str() {
+                        touched.push(p.to_string());
+                    }
+                    let newly_activated = skill_activation.activate_for_paths(&cwd, &touched);
+                    if let Some(reminder) = crate::p11_runtime::SkillActivationRegistry::format_activation_reminder(&newly_activated) {
+                        tool_content_str.push_str("\n\n");
+                        tool_content_str.push_str(&reminder);
+                    }
+                }
                 history.push(json!({
                     "role": "tool",
                     "tool_call_id": tc.id,
-                    "content": tool_content.to_string()
+                    "content": tool_content_str
                 }));
                 note_progress(&session_file, &history, saved_cursor);
                 if outcome.ok {
@@ -3130,6 +3720,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 // 도구 결과를 남긴 뒤에 멈춘다 — 호출에 대한 응답이 빠지면 다음 요청이 깨진다.
                 if post_hooks.aborted {
                     let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
+                    fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
                     stop_reason = "aborted".to_string();
                     final_text = turn_text.clone();
                     history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
@@ -3140,7 +3731,19 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 // 둔다 (BUG-K). 원본은 여기에 SyntheticTurn 표식을 붙이지만 Rust 에는 그 모듈이
                 // 없다 — 복원 화면에서 사용자 말풍선으로 보이는 한계는 원본과 같다.
                 let normalized_tool = tools::normalize_tool_name(&tc.name);
+                // plan/02 §B.2: `read_file`은 `ToolExecutor::execute`가 이미 캐시된
+                // `ContextStore` 커넥션으로 정확한 SHA-256과 함께 1회 색인을 끝냈다(또는
+                // `unchanged: true`로 건너뛰었다). 여기서 다시 디스크를 읽어 FTS5를
+                // 재작성하는 중복을 제거하고, 쓰기/편집 도구 또는 `read_file`이
+                // `contextStore.enabled=false`로 색인을 생략한 경우에만 반영한다.
+                let read_offset = input["offset"].as_u64().unwrap_or(1);
+                let read_already_indexed = normalized_tool == "read_file"
+                    && (outcome.result.get("unchanged").and_then(|v| v.as_bool()) == Some(true)
+                        || (read_offset <= 1
+                            && outcome.result.get("fingerprint").is_some()
+                            && outcome.result.get("truncated").and_then(|v| v.as_bool()) == Some(false)));
                 if outcome.ok
+                    && !read_already_indexed
                     && !args.context_store_disabled
                     && matches!(normalized_tool.as_str(), "read_file" | "write_file" | "edit_file" | "patch_file")
                     && settings.raw_bool("secondBrain.autoIndexUsedFiles", true)
@@ -3225,6 +3828,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     ) {
                         history.push(json!({ "role": "user", "content": hint }));
                     }
+                }
                 }
             }
             // 도구 결과를 실어 다음 턴.
@@ -3720,7 +4324,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let success = stop_reason == "completed";
     // 완료 검증 — 원본 `CompletionVerifier`. 설정된 검증 명령이 있으면 실행 (루프 내부에서 이미 검증하지 않은 경우).
     if success && !verifier.is_empty() && !verified_in_loop {
-        let v = verifier.verify(&cwd);
+        let v = tokio::task::spawn_blocking({
+            let verifier_c = verifier.clone();
+            let cwd_c = cwd.clone();
+            move || verifier_c.verify(&cwd_c)
+        })
+        .await
+        .unwrap_or_else(|e| crate::verify::VerifyOutcome {
+            ran: true,
+            ok: false,
+            message: format!("verification worker panicked: {e}"),
+            result: json!({}),
+        });
         if !v.ok {
             renderer.event(&json!({
                 "type": "userMessage",
@@ -3780,6 +4395,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             // (서버가 안 보고하면 0 — 기능이 꺼져 있거나 미지원 서버인 것과 구분하지 않음,
             // 이번 패스에서는 "효과가 있을 때 수치로 보인다"만 보장한다).
             "cachedInputTokens": usage_cached_input_tokens,
+            "cacheCreationInputTokens": usage_cache_creation_tokens,
             "cacheHitRatio": if input_tokens > 0 { (usage_cached_input_tokens as f64 / input_tokens as f64 * 1000.0).round() / 1000.0 } else { 0.0 },
             // 이 턴 하나가 아니라, 이 데몬 세션 전체(재시작 루프 포함)에 걸친 누적 캐시 적중률.
             "sessionCacheHitRatio": (session_cache_stats.cache_ratio() * 1000.0).round() / 1000.0,
@@ -3787,20 +4403,28 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         },
     }));
     // G-24 (p11) — 원본 summary 경계 span + 실제 전송 (켄져 있을 때만, fire-and-forget:
-    // 전송 실패로 run 을 멈추지 않는다).
+    // 전송 실패로 run 을 멈추지 않는다). Tokio 워커 스레드를 막지 않도록 `spawn_blocking`으로 보낸다.
     telemetry.record_span(
         "connect.runtime.summary",
         &json!({ "run_id": run_id, "stop_reason": stop_reason, "success": success }),
     );
     if telemetry.is_enabled() {
-        let exporter = crate::p12_auth::OtlpExporter::new(&otlp_endpoint(&settings.raw));
-        let _ = exporter.export(&telemetry.recorded_spans());
+        let endpoint = otlp_endpoint(&settings.raw);
+        let spans = telemetry.recorded_spans();
+        let _ = tokio::task::spawn_blocking(move || {
+            let exporter = crate::p12_auth::OtlpExporter::new(&endpoint);
+            let _ = exporter.export(&spans);
+        })
+        .await;
     }
     window_registry.save(&cwd);
+    let _ = token_calibration.save_if_shifted(&cwd, 0.001);
     // 되돌리기·세션 영속 (Phase 4-4 + BUG-002) — `streamEnd` (`renderer.summary`) 보다 먼저
     // 디스크에 반영해야 호스트가 `streamEnd` 직후 `undo_status_view` 로 툴바 Undo 버튼을 즉시 켤 수 있다.
     save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await?;
     let _ = undo.save(&cwd);
+    // 자신의 방금 쓰기가 다음 데몬 턴에서 불필요한 재로드를 유발하지 않도록 스탬프 갱신.
+    daemon_stamp = Some(DaemonReloadStamp::capture(&args.config, &cwd, &session_file));
     renderer.summary(&final_text, success, &stop_reason);
     if !success && offers_continue(&stop_reason) {
         renderer.offer_continue(&run_id, &stop_reason, "계속해 주세요");
@@ -3819,6 +4443,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         Some(run_elapsed_ms),
         tokens_per_sec,
     );
+    run_history.record_cache_metrics(
+        &run_id,
+        usage_cached_input_tokens,
+        usage_cache_creation_tokens,
+    );
 
     if !args.daemon {
         if !success && stop_reason != "aborted" {
@@ -3832,11 +4461,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         break 'daemon_session;
     }
 
-    // D-2: 상주 데몬 모드 — 턴 완료 후 종료하지 않고 control.inbox 의 다음 프롬프트(또는 shutdown)를 대기한다.
+    // D-2 + plan/05 §3.3: 상주 데몬 모드 — OS `notify` 이벤트 대기로 유휴 CPU/디스크 폴링 제거.
     loop {
-        tokio::time::sleep(Duration::from_millis(20)).await;
         let msgs = read_inbox(&control_file);
         if msgs.is_empty() {
+            let _ = control::wait_inbox_event(&control_file, Duration::from_millis(250)).await;
             continue;
         }
         let mut should_exit = false;
@@ -3869,101 +4498,143 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         }
         if !queue.is_empty() {
             tools::prune_finished_background_jobs();
-            // 설정 파일에서 model/mode/permissionMode 변경 사항을 핫 리로드한다.
-            if let Ok(mut reloaded) = Settings::load(&args.config) {
-                // 실행 중에 그 프로필이 지워졌으면 이번 설정을 그대로 쓴다.
-                if reloaded.select_profile(args).is_err() {
-                    reloaded = settings.clone();
-                }
-                reloaded.apply_cli(args);
-                let prev_model = settings.model.clone();
-                if reloaded.model.trim().is_empty() {
-                    reloaded.model = prev_model.clone();
-                }
-                // DL-05(코드감사 2026-12-01): `baseUrl`/`apiKey`/`engine` 변경은 예전엔
-                // 무시됐다(model/think/max_tokens 만 개별 setter 로 반영) — 연결 자체를
-                // 다시 만들어 전부(헤더·엔드포인트·엔진 분기 포함) 새 설정을 따르게 한다.
-                let reconnect_needed = reloaded.base_url != settings.base_url
-                    || reloaded.api_key != settings.api_key
-                    || reloaded.engine != settings.engine;
-                let model_changed = reloaded.model != prev_model;
-                settings = reloaded;
-                if reconnect_needed {
-                    provider = Provider::connect(&settings);
-                    provider.load_persisted_echo(&session::reasoning_echo_records(&session_file));
-                } else {
-                    if !settings.model.trim().is_empty() {
-                        provider.set_model(&settings.model);
+            // plan/05 §3.3: `DaemonReloadStamp` 비교로 실제 디스크 변경이 있는 리소스만 증분 리로드한다.
+            let next_stamp = DaemonReloadStamp::capture(&args.config, &cwd, &session_file);
+            let prev_stamp = daemon_stamp.as_ref();
+            let config_changed = prev_stamp.map(|s| next_stamp.config != s.config).unwrap_or(true);
+            let hooks_changed = prev_stamp.map(|s| next_stamp.hooks != s.hooks).unwrap_or(true);
+            let undo_changed = prev_stamp.map(|s| next_stamp.undo != s.undo).unwrap_or(true);
+            let trust_changed = prev_stamp.map(|s| next_stamp.trust != s.trust).unwrap_or(true);
+            let exec_trust_changed = prev_stamp.map(|s| next_stamp.exec_trust != s.exec_trust).unwrap_or(true);
+            let session_changed = prev_stamp.map(|s| next_stamp.session != s.session).unwrap_or(true);
+            let journal_changed = prev_stamp.map(|s| next_stamp.journal != s.journal).unwrap_or(true);
+            let run_history_changed = prev_stamp.map(|s| next_stamp.run_history != s.run_history).unwrap_or(true);
+            let mcp_rev_changed = prev_stamp.map(|s| next_stamp.mcp_revision != s.mcp_revision).unwrap_or(true);
+            if config_changed {
+                if let Ok(mut reloaded) = Settings::load(&args.config) {
+                    if reloaded.select_profile(args).is_err() {
+                        reloaded = settings.clone();
                     }
-                    provider.set_think(&settings.think);
-                    provider.set_max_tokens(settings.max_tokens);
-                }
-                if reconnect_needed || model_changed {
-                    server_window = None;
-                    server_window_probed = false;
-                    window_key = build_window_key(&settings);
-                }
-                compactor = build_compactor(&settings, gate_threshold);
-                hooks = HookExecutor::load_with_settings(&cwd, &settings);
-                // M-RT-05(8차 QA, 2026-12-04): 턴 사이 config.json 에 새로 추가된 MCP 서버가
-                // 데몬 세션 내내 반영되지 않았다 — `mcp_opt`는 최초 연결 시점의 설정을 영원히
-                // 들고 있었고(지연 초기화는 `mcp_host` 리비전이 바뀔 때만 다시 돈다), 이 설정
-                // 핫 리로드는 model/think/baseUrl 류만 반영했다. 이미 연결된 서버는 그대로
-                // 두고(재연결·재시작 없음), 새로 생긴 서버만 합류시켜 바로 승인·연결한다.
-                if let Some(mgr) = mcp_opt.as_mut() {
-                    let fresh = McpManager::from_settings_and_workspace(&settings.raw, &cwd);
-                    let added = mgr.merge_from(&fresh);
-                    if !added.is_empty() {
-                        let hosted = crate::mcp_host::hosted();
-                        let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
-                        for name in &added {
-                            if !hosted {
-                                let item = mgr.workspace_items().into_iter().find(|(n, _)| n == name).map(|(_, i)| i);
-                                if let Some(item) = item {
-                                    if exec_gate.approve(&mut renderer, &gate_ctx, &item, &mut queue, &cancel_tx).await
-                                        != crate::exec_gate::Approval::Run
-                                    {
-                                        mgr.block(name);
-                                        continue;
+                    reloaded.apply_cli(args);
+                    let prev_model = settings.model.clone();
+                    if reloaded.model.trim().is_empty() {
+                        reloaded.model = prev_model.clone();
+                    }
+                    let reconnect_needed = reloaded.base_url != settings.base_url
+                        || reloaded.api_key != settings.api_key
+                        || reloaded.engine != settings.engine;
+                    let model_changed = reloaded.model != prev_model;
+                    settings = reloaded;
+                    last_main_server_fp = None;
+                    if reconnect_needed {
+                        provider = Provider::connect(&settings);
+                        provider.load_persisted_echo(&session::reasoning_echo_records(&session_file));
+                    } else {
+                        if !settings.model.trim().is_empty() {
+                            provider.set_model(&settings.model);
+                        }
+                        provider.set_think(&settings.think);
+                        provider.set_max_tokens(settings.max_tokens);
+                    }
+                    if reconnect_needed || model_changed {
+                        server_window = None;
+                        server_window_probed = false;
+                        window_key = build_window_key(&settings);
+                    }
+                    compactor = build_compactor(&settings, gate_threshold);
+                    hooks = HookExecutor::load_with_settings(&cwd, &settings);
+                    if let Some(mut mgr) = mcp_opt.take() {
+                        let fresh = McpManager::from_settings_and_workspace(&settings.raw, &cwd);
+                        let added = mgr.merge_from(&fresh);
+                        if !added.is_empty() {
+                            let hosted = crate::mcp_host::hosted();
+                            let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
+                            for name in &added {
+                                if !hosted {
+                                    let item = mgr.workspace_items().into_iter().find(|(n, _)| n == name).map(|(_, i)| i);
+                                    if let Some(item) = item {
+                                        if exec_gate.approve(&mut renderer, &gate_ctx, &item, &mut queue, &cancel_tx).await
+                                            != crate::exec_gate::Approval::Run
+                                        {
+                                            mgr.block(name);
+                                            continue;
+                                        }
                                     }
                                 }
-                            }
-                            let enabled = mgr.configs().iter().any(|c| &c.name == name && c.enabled);
-                            if enabled && mgr.connect(name, &cwd).is_ok() {
-                                if let Some(lc) = mgr.lifecycles.get(name) {
-                                    for (nm, t) in crate::mcp::bridge_tool_names(name, &lc.tools).into_iter().zip(&lc.tools) {
-                                        mcp_defs.push(crate::mcp::bridge_definition_named(&nm, name, t));
+                                let enabled = mgr.configs().iter().any(|c| &c.name == name && c.enabled);
+                                if enabled {
+                                    let (mgr_back, conn_res) = tokio::task::spawn_blocking({
+                                        let name_c = name.clone();
+                                        let cwd_c = cwd.clone();
+                                        move || {
+                                            let r = mgr.connect(&name_c, &cwd_c);
+                                            (mgr, r)
+                                        }
+                                    })
+                                    .await
+                                    .expect("daemon mcp connect task");
+                                    mgr = mgr_back;
+                                    if conn_res.is_ok() {
+                                        if let Some(lc) = mgr.lifecycles.get(name) {
+                                            for (nm, t) in crate::mcp::bridge_tool_names(name, &lc.tools).into_iter().zip(&lc.tools) {
+                                                mcp_defs.push(crate::mcp::bridge_definition_named(&nm, name, t));
+                                            }
+                                            let _ = executor.register_mcp(name, &lc.tools);
+                                        }
                                     }
-                                    let _ = executor.register_mcp(name, &lc.tools);
                                 }
                             }
                         }
+                        mcp_opt = Some(mgr);
                     }
                 }
+            } else if hooks_changed {
+                hooks = HookExecutor::load_with_settings(&cwd, &settings);
             }
-            // BUG-006: 유휴 중에 데스크톱 UI 가 디스크의 undo.json / trust.json 을 수정했을 수 있으므로 재로드한다.
-            undo = UndoManager::load(&cwd);
-            trust = crate::trust::TrustStore::load(&cwd);
-            exec_gate.reload();
-            // DL-05 · QA14-01: `history`/`journal`/`run_history` 재로드 + `saved_cursor` 동기화 +
-            // `history[0]` 시스템 프롬프트(`AGENTS.md`·스킬·언어 규칙·오케스트레이터 슬롯) 재조립.
-            history = load_history(&session_file);
-            saved_cursor = history.len();
-            let next_prompt_text = queue.peek_text().unwrap_or("");
-            let sys_prompt = build_system_prompt(&cwd, &settings, args, next_prompt_text);
-            history.insert(0, json!({ "role": "system", "content": sys_prompt }));
-            journal = EventJournal::load(&cwd);
-            run_history = crate::run_history::RunHistory::load(&cwd);
-            // DL-05: `allow_for_run`("이번 실행 동안 허용")과 도구별 호출 상한은 턴 경계마다
-            // 초기화해야 한다 — 예전엔 `permission_mode`가 바뀐 경우에만 껐다. 데몬 수명
-            // 내내 유지되면 이전 턴에서 다른 사용자 확인으로 연 허용 범위가 새 턴에도
-            // 그대로 적용돼 승인 없이 넘어간다.
+            // BUG-006 + plan/05 §3.3: 외부에서 디스크 파일이 바뀐 경우에만 재로드.
+            if undo_changed {
+                undo = UndoManager::load(&cwd);
+            }
+            if trust_changed {
+                trust = crate::trust::TrustStore::load(&cwd);
+            }
+            if exec_trust_changed {
+                exec_gate.reload();
+            }
+            if session_changed {
+                history = load_history(&session_file);
+                saved_cursor = history.len();
+                let refreshed_static = build_static_system_prompt(&cwd, &settings, args);
+                if refreshed_static != cached_static_system_prompt {
+                    cached_static_system_prompt = refreshed_static;
+                }
+                history.insert(0, json!({ "role": "system", "content": cached_static_system_prompt.clone() }));
+                token_anchor = None;
+            } else if config_changed {
+                let refreshed_static = build_static_system_prompt(&cwd, &settings, args);
+                if refreshed_static != cached_static_system_prompt {
+                    cached_static_system_prompt = refreshed_static;
+                    if !history.is_empty() && history[0]["role"] == "system" {
+                        history[0]["content"] = json!(cached_static_system_prompt.clone());
+                    }
+                    token_anchor = None;
+                }
+            }
+            if journal_changed {
+                journal = EventJournal::load(&cwd);
+            }
+            if run_history_changed {
+                run_history = crate::run_history::RunHistory::load(&cwd);
+            }
+            let _ = &next_stamp;
             allow_for_run = false;
             exec_gate.revoke_run_approval();
             tool_call_counts.clear();
             let _ = cancel_tx.send(false);
             iterations = 0;
             usage_output = 0;
+            usage_cached_input_tokens = 0;
+            usage_cache_creation_tokens = 0;
             run_ttft_ms = None;
             run_elapsed_ms = 0;
             stop_reason = "completed".to_string();
@@ -3973,19 +4644,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             aborted_text = None;
             aborted_ids = None;
             run_id = uuid::Uuid::new_v4().simple().to_string();
-            executor = ToolExecutor::new(format!("session:{run_id}")).with_settings(settings.clone());
-            executor.register_plugin_tools(&cwd);
-            // M-RT-05(8차 QA, 2026-12-04): 이 재구성은 `executor.registry`를 통째로 새로 만드는데,
-            // 이미 연결돼 있는 MCP 서버(`mcp_opt`)의 도구는 여기서 다시 등록해 주지 않으면 이번
-            // 재구성 뒤의 턴에서 레지스트리가 그 도구를 전혀 모른다 — 브리지 도구 호출의 권한
-            // 분류가 "mcp"가 아니라 일반 쓰기 경로로 떨어져 "작업공간 밖 쓰기" 승인을 엉뚱하게
-            // 요구했다(이미 연결된 서버 자체는 안 건드린다 — 재연결 없음, 등록만 다시).
-            if let Some(mgr) = mcp_opt.as_ref() {
-                for (name, lc) in &mgr.lifecycles {
-                    if lc.is_ready() {
-                        let _ = executor.register_mcp(name, &lc.tools);
+            if config_changed || mcp_rev_changed {
+                executor = ToolExecutor::new(format!("session:{run_id}")).with_settings(settings.clone());
+                executor.register_plugin_tools(&cwd);
+                if let Some(mgr) = mcp_opt.as_ref() {
+                    for (name, lc) in &mgr.lifecycles {
+                        if lc.is_ready() {
+                            let _ = executor.register_mcp(name, &lc.tools);
+                        }
                     }
                 }
+                let active_skills = tools::build_active_skill_index_cached(&cwd, Some(&settings));
+                skill_activation = crate::p11_runtime::SkillActivationRegistry::from_skills(active_skills.list());
             }
             break;
         }
@@ -4134,8 +4804,9 @@ async fn stream_turn(
     // future 를 pinned 로 두고 &mut 으로 걸어야 한다 — select! 는 분기가 끝나면
     // 걸린 future 를 드롭하므로, 매 반복 새 future 를 만들면 요청이 끊긴다.
     tokio::pin!(fut);
-    let mut abort_tick = tokio::time::interval(Duration::from_millis(35));
+    let mut abort_tick = tokio::time::interval(Duration::from_millis(250));
     abort_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let inbox_notify = control_file.and_then(crate::control::watcher_notify);
     let mut done: Option<crate::provider::Turn> = None;
     loop {
         tokio::select! {
@@ -4154,6 +4825,19 @@ async fn stream_turn(
                     }
                     crate::provider::StreamEvent::ReasoningDelta(d) => {
                         renderer.event(&json!({ "type": "reasoning-delta", "text": d }));
+                    }
+                }
+            }
+            _ = async {
+                if let Some(ref n) = inbox_notify {
+                    n.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if control_file.is_some() && cancel_tx.is_some() && inbox_notify.is_some() => {
+                if let (Some(cf), Some(ctx)) = (control_file, cancel_tx) {
+                    if !*cancel_rx.borrow() && crate::control::has_pending_abort(cf) {
+                        let _ = ctx.send(true);
                     }
                 }
             }
@@ -4845,7 +5529,7 @@ async fn check_permission(
             }));
             return Ok(PermissionDecision::Denied);
         }
-        tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
+        let _ = control::wait_inbox_event(control_file, Duration::from_millis(POLL_MS)).await;
     }
 }
 
@@ -4965,7 +5649,7 @@ async fn ask_user(
             }));
             return Ok(Some(default));
         }
-        tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
+        let _ = control::wait_inbox_event(control_file, Duration::from_millis(POLL_MS)).await;
     }
 }
 
@@ -5004,6 +5688,367 @@ fn append_dedup_overlap(acc: &mut String, piece: &str) {
     }
     for ch in &piece_chars[overlap..] {
         acc.push(*ch);
+    }
+}
+
+/// plan/05 §3.3: `--daemon` 턴 경계 증분 리로드용 파일 `(mtime_nanos, len)` + `mcp_revision` 스탬프.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DaemonReloadStamp {
+    config: (Option<u128>, u64),
+    hooks: (Option<u128>, u64),
+    undo: (Option<u128>, u64),
+    trust: (Option<u128>, u64),
+    exec_trust: (Option<u128>, u64),
+    session: (Option<u128>, u64),
+    journal: (Option<u128>, u64),
+    run_history: (Option<u128>, u64),
+    mcp_revision: u64,
+}
+
+impl DaemonReloadStamp {
+    fn file_stamp(path: &Path) -> (Option<u128>, u64) {
+        match std::fs::metadata(path) {
+            Ok(m) => {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos());
+                (mt, m.len())
+            }
+            Err(_) => (None, 0),
+        }
+    }
+
+    fn capture(config_arg: &Option<std::path::PathBuf>, cwd: &Path, session_file: &Path) -> Self {
+        let cfg_path = config_arg
+            .clone()
+            .unwrap_or_else(crate::session::shared_config_path);
+        let ws_root = crate::storage::root(cwd);
+        let data_root = crate::session::data_root();
+        DaemonReloadStamp {
+            config: Self::file_stamp(&cfg_path),
+            hooks: Self::file_stamp(&cwd.join(".connect-code").join("hooks.json")),
+            undo: Self::file_stamp(&ws_root.join("undo.json")),
+            trust: Self::file_stamp(&cwd.join(".connect-code").join("trust.json")),
+            exec_trust: Self::file_stamp(&data_root.join("exec-trust.json")),
+            session: Self::file_stamp(session_file),
+            journal: Self::file_stamp(&ws_root.join("journal.json")),
+            run_history: Self::file_stamp(&data_root.join("logs").join("run-history.jsonl")),
+            mcp_revision: crate::mcp_host::revision(),
+        }
+    }
+}
+
+/// 멀티스레드 Tokio 런타임에서는 `block_in_place`로 워커 기아를 막고,
+/// 단일스레드 테스트 런타임(`current_thread`)에서는 패닉 없이 직접 실행한다.
+fn run_blocking_safe<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let is_multi_thread = tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if is_multi_thread {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
+/// plan/01 §3.2: `ToolExecutor`의 가변 상태를 건드리지 않고 워커 스레드에서 안전하게
+/// 병렬 선실행할 수 있는 순수 읽기 전용 도구인지 판별한다.
+fn is_parallel_stateless_readonly_tool(
+    raw_name: &str,
+    input: &Value,
+    perm_mode: crate::config::PermissionMode,
+) -> bool {
+    let norm = tools::normalize_tool_name(raw_name);
+    match norm.as_str() {
+        "read_file"
+        | "list_dir"
+        | "glob"
+        | "grep"
+        | "web_fetch"
+        | "web_search"
+        | "brain_query"
+        | "brain_read"
+        | "skill_lookup"
+        | "lsp_diagnostics"
+        | "lsp_symbols"
+        | "lsp_goto_definition"
+        | "lsp_find_references"
+        | "lsp_definition"
+        | "lsp_references"
+        | "lsp_hover"
+        | "context_restore" => true,
+        "bash" => {
+            perm_mode != crate::config::PermissionMode::ReadOnly
+                && crate::shell_readonly::is_shell_command_readonly(
+                    input["command"].as_str().unwrap_or(""),
+                )
+                && tools::validate_tool_input(raw_name, input).is_none()
+        }
+        _ => false,
+    }
+}
+
+fn tool_cap_for_name(settings: &crate::config::Settings, tool_name: &str) -> u32 {
+    let cap_key = match tool_name {
+        "read_file" => "runtime.maxFileReadsPerRun",
+        "bash" => "runtime.maxBashCallsPerRun",
+        "shell" => "runtime.maxShellCallsPerRun",
+        "write_file" => "runtime.maxWriteFileCallsPerRun",
+        "edit_file" => "runtime.maxEditFileCallsPerRun",
+        "patch_file" => "runtime.maxPatchFileCallsPerRun",
+        "glob" => "runtime.maxGlobCallsPerRun",
+        "grep" => "runtime.maxGrepCallsPerRun",
+        "brain_query" => "runtime.maxBrainQueryCallsPerRun",
+        "brain_read" => "runtime.maxBrainReadCallsPerRun",
+        "brain_write" => "runtime.maxBrainWriteCallsPerRun",
+        _ => "runtime.maxToolCallsPerRunDefault",
+    };
+    settings
+        .raw_u64(cap_key, settings.raw_u64("runtime.maxToolCallsPerRunDefault", 999))
+        .max(1) as u32
+}
+
+/// plan/01 §3.2: 연속된 `ExecutionBatch::Parallel` 구간 중 정책이 즉시 `Allow`이고
+/// `PRE_TOOL_USE` 훅·작업공간 실행 승인·호출 상한에 걸리지 않는 순수 읽기 전용 도구들을
+/// `tokio::task::JoinSet` + `Semaphore(max_concurrency)`로 병렬 선실행한다.
+/// 반환: `(tc_idx -> (ToolOutcome, aborted), aborted_during_batch)`.
+#[allow(clippy::too_many_arguments)]
+async fn prefetch_readonly_batch(
+    tool_calls: &[crate::provider::ToolCall],
+    batch_indices: &[usize],
+    executor: &tools::ToolExecutor,
+    hooks: &crate::hooks::HookExecutor,
+    settings: &crate::config::Settings,
+    args: &crate::args::CliArgs,
+    cwd: &Path,
+    control_file: &Path,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    existing_counts: &std::collections::HashMap<String, u32>,
+    max_concurrency: usize,
+) -> (std::collections::HashMap<usize, (tools::ToolOutcome, bool)>, bool) {
+    let mut results = std::collections::HashMap::new();
+    let host_control = args.interactive_control
+        && matches!(args.output_format.as_str(), "json" | "webview");
+    let json_output = args.output_format == "json";
+    let mut projected_counts = existing_counts.clone();
+    let mut cached_hits: Vec<(usize, tools::ToolOutcome)> = Vec::new();
+    let mut to_spawn: Vec<usize> = Vec::new();
+
+    for &idx in batch_indices {
+        let tc = &tool_calls[idx];
+        let count = projected_counts.entry(tc.name.clone()).or_insert(0);
+        *count += 1;
+        let cap = tool_cap_for_name(settings, &tc.name);
+        // 선행 호출이 승인/훅/상한에 걸리면 그 뒤의 외부 네트워크·셸 호출을 미리 실행하면 안 되므로
+        // 중단 없이 즉시 허용되는 앞쪽 접두사만 병렬 선실행한다.
+        if *count > cap {
+            break;
+        }
+        if !is_parallel_stateless_readonly_tool(&tc.name, &tc.input, settings.permission_mode) {
+            break;
+        }
+        if executor.exec_item(&tc.name, &tc.input, cwd).is_some() {
+            break;
+        }
+        if !hooks.matching(crate::hooks::PRE_TOOL_USE, Some(&tc.name)).is_empty() {
+            break;
+        }
+        let spec_permission = executor
+            .registry()
+            .get(&tc.name)
+            .map(|s| s.permission.as_str())
+            .unwrap_or("write");
+        let base_policy = crate::permissions::PermissionPolicy::new_with(
+            settings.permission_mode,
+            settings.mode,
+            args.terminal,
+            json_output,
+            &settings.default_action,
+            host_control,
+        )
+        .with_yes(args.yes);
+        let outside_read = (spec_permission == "read"
+            && crate::permissions::reads_outside(&tc.input, cwd, &[]))
+            || (spec_permission == "execute"
+                && crate::permissions::shell_reads_outside(
+                    tc.input["command"].as_str().unwrap_or(""),
+                    cwd,
+                    &[],
+                ));
+        let policy = if outside_read {
+            base_policy.with_read_roots(tools::outside_read_roots(cwd, settings))
+        } else {
+            base_policy
+        };
+        if policy.evaluate(&tc.name, spec_permission, &tc.input, cwd)
+            != crate::permissions::PolicyDecision::Allow
+        {
+            break;
+        }
+        if tools::normalize_tool_name(&tc.name) == "read_file" {
+            if let Some(hit) = executor.try_read_file_cached(cwd, &tc.input) {
+                cached_hits.push((idx, hit));
+                continue;
+            }
+        }
+        to_spawn.push(idx);
+    }
+
+    // 실제 병렬 스폰 대상이 2건 미만이면 오버헤드 없이 기존 순차 경로를 그대로 탄다(단, 캐시 히트는 활용 가능).
+    if to_spawn.len() + cached_hits.len() < 2 || to_spawn.is_empty() {
+        return (results, false);
+    }
+    for (idx, hit) in cached_hits {
+        results.insert(idx, (hit, false));
+    }
+
+    let poll_ctl = control_file.to_path_buf();
+    let poll_tx = cancel_tx.clone();
+    let abort_poller = tokio::spawn(async move {
+        loop {
+            if control::has_pending_abort(&poll_ctl) {
+                let _ = poll_tx.send(true);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+    let shared_settings = std::sync::Arc::new(settings.clone());
+    let mut join_set: tokio::task::JoinSet<(usize, tools::ToolOutcome, bool)> =
+        tokio::task::JoinSet::new();
+
+    for idx in to_spawn {
+        let tc = &tool_calls[idx];
+        let name = tc.name.clone();
+        let input = tc.input.clone();
+        let cwd_c = cwd.to_path_buf();
+        let perm = settings.permission_mode;
+        let settings_c = std::sync::Arc::clone(&shared_settings);
+        let ctrl_c = control_file.to_path_buf();
+        let rx_c = cancel_rx.clone();
+        let sem_c = std::sync::Arc::clone(&sem);
+        join_set.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return (
+                    idx,
+                    tools::ToolOutcome::err("parallel tool semaphore closed", json!({})),
+                    false,
+                );
+            };
+            if *rx_c.borrow() {
+                return (
+                    idx,
+                    tools::ToolOutcome::err("사용자가 실행을 중지했습니다.", json!({ "aborted": true })),
+                    true,
+                );
+            }
+            if tools::normalize_tool_name(&name) == "bash" {
+                let norm_in = tools::normalize_tool_input(&input);
+                let bash_cmd = norm_in["command"].as_str().unwrap_or("").to_string();
+                let bash_timeout =
+                    Duration::from_secs(tools::clamp_timeout(norm_in["timeout"].as_u64()));
+                let (out, aborted) = tokio::task::spawn_blocking(move || {
+                    tools::run_bash_with_cancel(
+                        &bash_cmd,
+                        &cwd_c,
+                        bash_timeout,
+                        Some(&ctrl_c),
+                        Some(&rx_c),
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    (
+                        tools::ToolOutcome::err(format!("bash worker panicked: {e}"), json!({})),
+                        false,
+                    )
+                });
+                (idx, out, aborted)
+            } else {
+                let out = tokio::task::spawn_blocking(move || {
+                    tools::execute_stateless_readonly(&name, &input, &cwd_c, perm, Some(&settings_c))
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    tools::ToolOutcome::err(format!("tool worker panicked: {e}"), json!({}))
+                });
+                (idx, out, false)
+            }
+        });
+    }
+
+    let mut aborted = false;
+    let mut rx_watch = cancel_rx.clone();
+    loop {
+        if *rx_watch.borrow_and_update() {
+            aborted = true;
+            join_set.abort_all();
+            break;
+        }
+        tokio::select! {
+            maybe_res = join_set.join_next() => {
+                match maybe_res {
+                    Some(Ok((idx, out, item_aborted))) => {
+                        if item_aborted {
+                            aborted = true;
+                        }
+                        results.insert(idx, (out, item_aborted));
+                    }
+                    Some(Err(_)) => {}
+                    None => break,
+                }
+            }
+            _ = async {
+                if rx_watch.wait_for(|v| *v).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                aborted = true;
+                join_set.abort_all();
+                break;
+            }
+        }
+    }
+    abort_poller.abort();
+    (results, aborted)
+}
+
+/// `assistant(tool_calls)` 가 이미 `history` 에 기록된 뒤 중단될 때, 미응답 `tool_call_id` 에
+/// 중단 `role: "tool"` 응답을 채워 다음 턴(OpenAI/Anthropic/엄격 서버)의 HTTP 400 을 막는다.
+fn fill_missing_aborted_tool_responses(
+    history: &mut Vec<Value>,
+    tool_calls: &[ToolCall],
+    reason: &str,
+) {
+    let last_asst_idx = history
+        .iter()
+        .rposition(|m| m["role"] == "assistant" && m.get("tool_calls").is_some());
+    let start = last_asst_idx.map(|i| i + 1).unwrap_or(history.len());
+    let answered: std::collections::HashSet<&str> = history[start..]
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["tool_call_id"].as_str())
+        .collect();
+    let missing: Vec<String> = tool_calls
+        .iter()
+        .filter(|tc| !answered.contains(tc.id.as_str()))
+        .map(|tc| tc.id.clone())
+        .collect();
+    let body = json!({ "ok": false, "aborted": true, "error": reason }).to_string();
+    for id in missing {
+        history.push(json!({
+            "role": "tool",
+            "tool_call_id": id,
+            "content": body,
+        }));
     }
 }
 
@@ -5083,61 +6128,191 @@ pub async fn run_subagent(
             "content": if turn.text.is_empty() { Value::Null } else { json!(turn.text) },
             "tool_calls": tc_json,
         }));
-        for tc in &turn.tool_calls {
-            if matches!(tc.name.as_str(), "delegate_task" | "ask_user_question") {
-                history.push(json!({
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "content": json!({ "ok": false, "error": "tool is disabled inside sub-agent" }).to_string(),
-                }));
-                continue;
-            }
-            let spec_perm = executor
-                .registry()
-                .get(&tc.name)
-                .map(|s| s.permission.as_str())
-                .unwrap_or("write");
+        // plan/01 §3.2: sub-agent 도 연속된 읽기 전용 도구를 `partition_tool_calls`로
+        // 묶어 `JoinSet` + `Semaphore(maxToolConcurrency)`로 병렬 실행하고 원래 순서로 기록한다.
+        let tc_pairs: Vec<(String, Value)> = turn
+            .tool_calls
+            .iter()
+            .map(|tc| (tc.name.clone(), tc.input.clone()))
+            .collect();
+        let batches = tools::partition_tool_calls(&tc_pairs);
+        let max_conc = settings
+            .raw_u64("runtime.maxToolConcurrency", 8)
+            .clamp(1, 32) as usize;
+        for batch in batches {
             if *cancel_rx.borrow() {
                 break;
             }
-            match policy.evaluate(&tc.name, spec_perm, &tc.input, cwd) {
-                crate::permissions::PolicyDecision::Allow => {
-                    // RC-2(실행 QA 4차 2026-12-03): `executor.execute` 의 bash 는 취소를 모른다 — 하위
-                    // 에이전트가 `Start-Sleep 40` 을 돌리면 Stop 뒤에도 40초를 다 채웠다. 메인 턴의
-                    // bash 와 같은 취소 가능 실행기로 돌린다(입력 검사가 통과한 정상 호출만).
-                    let cancellable_bash = tools::normalize_tool_name(&tc.name) == "bash"
-                        && settings.permission_mode != crate::config::PermissionMode::ReadOnly
-                        && tools::validate_tool_input(&tc.name, &tc.input).is_none();
-                    let outcome = if cancellable_bash {
-                        let normalized = tools::normalize_tool_input(&tc.input);
-                        let command = normalized["command"].as_str().unwrap_or("").to_string();
-                        let timeout = Duration::from_secs(tools::clamp_timeout(normalized["timeout"].as_u64()));
-                        let (cwd_c, rx_c) = (cwd.to_path_buf(), cancel_rx.clone());
-                        tokio::task::spawn_blocking(move || {
-                            tools::run_bash_with_cancel(&command, &cwd_c, timeout, None, Some(&rx_c)).0
-                        })
-                        .await
-                        .unwrap_or_else(|e| tools::ToolOutcome::err(format!("bash worker panicked: {e}"), json!({})))
-                    } else {
-                        executor.execute(&tc.name, &tc.input, cwd, settings.permission_mode)
-                    };
-                    let content = if outcome.ok {
-                        outcome.result.to_string()
-                    } else {
-                        json!({ "ok": false, "error": outcome.message, "result": outcome.result }).to_string()
-                    };
-                    history.push(json!({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": content,
-                    }));
+            let batch_indices: Vec<usize> = match batch {
+                tools::ExecutionBatch::Parallel(idxs) => idxs,
+                tools::ExecutionBatch::Sequential(idx) => vec![idx],
+            };
+            let mut prefetched: std::collections::HashMap<usize, tools::ToolOutcome> =
+                std::collections::HashMap::new();
+            if batch_indices.len() >= 2 {
+                let mut to_spawn: Vec<usize> = Vec::new();
+                for &idx in &batch_indices {
+                    let tc = &turn.tool_calls[idx];
+                    if matches!(tc.name.as_str(), "delegate_task" | "ask_user_question") {
+                        continue;
+                    }
+                    if !is_parallel_stateless_readonly_tool(&tc.name, &tc.input, settings.permission_mode) {
+                        continue;
+                    }
+                    let spec_perm = executor
+                        .registry()
+                        .get(&tc.name)
+                        .map(|s| s.permission.as_str())
+                        .unwrap_or("write");
+                    if policy.evaluate(&tc.name, spec_perm, &tc.input, cwd)
+                        != crate::permissions::PolicyDecision::Allow
+                    {
+                        continue;
+                    }
+                    if tools::normalize_tool_name(&tc.name) == "read_file" {
+                        if let Some(hit) = executor.try_read_file_cached(cwd, &tc.input) {
+                            prefetched.insert(idx, hit);
+                            continue;
+                        }
+                    }
+                    to_spawn.push(idx);
                 }
-                crate::permissions::PolicyDecision::Deny | crate::permissions::PolicyDecision::Ask => {
+                if to_spawn.len() + prefetched.len() >= 2 && !to_spawn.is_empty() {
+                    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(max_conc.max(1)));
+                    let shared_settings = std::sync::Arc::new(settings.clone());
+                    let mut join_set: tokio::task::JoinSet<(usize, tools::ToolOutcome)> =
+                        tokio::task::JoinSet::new();
+                    for idx in to_spawn {
+                        let tc = &turn.tool_calls[idx];
+                        let name = tc.name.clone();
+                        let input = tc.input.clone();
+                        let cwd_c = cwd.to_path_buf();
+                        let perm = settings.permission_mode;
+                        let settings_c = std::sync::Arc::clone(&shared_settings);
+                        let rx_c = cancel_rx.clone();
+                        let sem_c = std::sync::Arc::clone(&sem);
+                        join_set.spawn(async move {
+                            let Ok(_permit) = sem_c.acquire_owned().await else {
+                                return (
+                                    idx,
+                                    tools::ToolOutcome::err("parallel tool semaphore closed", json!({})),
+                                );
+                            };
+                            if tools::normalize_tool_name(&name) == "bash" {
+                                let normalized = tools::normalize_tool_input(&input);
+                                let command = normalized["command"].as_str().unwrap_or("").to_string();
+                                let timeout =
+                                    Duration::from_secs(tools::clamp_timeout(normalized["timeout"].as_u64()));
+                                let out = tokio::task::spawn_blocking(move || {
+                                    tools::run_bash_with_cancel(&command, &cwd_c, timeout, None, Some(&rx_c)).0
+                                })
+                                .await
+                                .unwrap_or_else(|e| {
+                                    tools::ToolOutcome::err(format!("bash worker panicked: {e}"), json!({}))
+                                });
+                                (idx, out)
+                            } else {
+                                let out = tokio::task::spawn_blocking(move || {
+                                    tools::execute_stateless_readonly(&name, &input, &cwd_c, perm, Some(&settings_c))
+                                })
+                                .await
+                                .unwrap_or_else(|e| {
+                                    tools::ToolOutcome::err(format!("tool worker panicked: {e}"), json!({}))
+                                });
+                                (idx, out)
+                            }
+                        });
+                    }
+                    let mut rx_watch = cancel_rx.clone();
+                    loop {
+                        if *rx_watch.borrow_and_update() {
+                            join_set.abort_all();
+                            break;
+                        }
+                        tokio::select! {
+                            maybe_res = join_set.join_next() => {
+                                match maybe_res {
+                                    Some(Ok((idx, out))) => { prefetched.insert(idx, out); }
+                                    Some(Err(_)) => {}
+                                    None => break,
+                                }
+                            }
+                            _ = async {
+                                if rx_watch.wait_for(|v| *v).await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {
+                                join_set.abort_all();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            for tc_idx in batch_indices {
+                let tc = &turn.tool_calls[tc_idx];
+                if matches!(tc.name.as_str(), "delegate_task" | "ask_user_question") {
                     history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": json!({ "ok": false, "error": "permission denied for sub-agent tool call" }).to_string(),
+                        "content": json!({ "ok": false, "error": "tool is disabled inside sub-agent" }).to_string(),
                     }));
+                    continue;
+                }
+                let spec_perm = executor
+                    .registry()
+                    .get(&tc.name)
+                    .map(|s| s.permission.as_str())
+                    .unwrap_or("write");
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                match policy.evaluate(&tc.name, spec_perm, &tc.input, cwd) {
+                    crate::permissions::PolicyDecision::Allow => {
+                        let outcome = if let Some(out) = prefetched.remove(&tc_idx) {
+                            if tools::normalize_tool_name(&tc.name) == "read_file" {
+                                executor.record_read_file_outcome(cwd, &tc.input, &out);
+                            }
+                            out
+                        } else {
+                            // RC-2(실행 QA 4차 2026-12-03): `executor.execute` 의 bash 는 취소를 모른다 — 하위
+                            // 에이전트가 `Start-Sleep 40` 을 돌리면 Stop 뒤에도 40초를 다 채웠다. 메인 턴의
+                            // bash 와 같은 취소 가능 실행기로 돌린다(입력 검사가 통과한 정상 호출만).
+                            let cancellable_bash = tools::normalize_tool_name(&tc.name) == "bash"
+                                && settings.permission_mode != crate::config::PermissionMode::ReadOnly
+                                && tools::validate_tool_input(&tc.name, &tc.input).is_none();
+                            if cancellable_bash {
+                                let normalized = tools::normalize_tool_input(&tc.input);
+                                let command = normalized["command"].as_str().unwrap_or("").to_string();
+                                let timeout = Duration::from_secs(tools::clamp_timeout(normalized["timeout"].as_u64()));
+                                let (cwd_c, rx_c) = (cwd.to_path_buf(), cancel_rx.clone());
+                                tokio::task::spawn_blocking(move || {
+                                    tools::run_bash_with_cancel(&command, &cwd_c, timeout, None, Some(&rx_c)).0
+                                })
+                                .await
+                                .unwrap_or_else(|e| tools::ToolOutcome::err(format!("bash worker panicked: {e}"), json!({})))
+                            } else {
+                                executor.execute(&tc.name, &tc.input, cwd, settings.permission_mode)
+                            }
+                        };
+                        let content = if outcome.ok {
+                            outcome.result.to_string()
+                        } else {
+                            json!({ "ok": false, "error": outcome.message, "result": outcome.result }).to_string()
+                        };
+                        history.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": content,
+                        }));
+                    }
+                    crate::permissions::PolicyDecision::Deny | crate::permissions::PolicyDecision::Ask => {
+                        history.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json!({ "ok": false, "error": "permission denied for sub-agent tool call" }).to_string(),
+                        }));
+                    }
                 }
             }
         }
@@ -5287,8 +6462,8 @@ impl Drop for SessionFileLock {
 /// 프로세스 내(이 호출 프로세스 한정) 세션 파일 캐시 — 경로별로 "마지막으로 우리가 쓴 내용
 /// + 그때의 mtime"만 보관한다. 다른 프로세스가 같은 파일을 썼으면 mtime이 달라져 자동으로
 /// 무효화된다(이 캐시는 디스크를 신뢰 가능한 진실로 계속 두고, 그걸 다시 읽는 비용만 줄인다).
-fn session_read_cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Value, std::time::SystemTime)>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Value, std::time::SystemTime)>>> =
+fn session_read_cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Value, std::time::SystemTime, u64)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Value, std::time::SystemTime, u64)>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -5316,14 +6491,16 @@ async fn save_history_delta(
     // 메모리에 들고 있던 그 내용을 그대로 재사용해 디스크 재읽기+재파싱을 건너뛴다. 외부에서
     // 바뀌었으면(mtime 불일치) 기존처럼 그대로 다시 읽는다 — `foreign_write` 감지(QA20-CLI-002)는
     // 이 캐시를 쓰든 안 쓰든 아래에서 항상 똑같이 `v`(디스크의 실제 최신 상태와 같은 값)를 보고 돈다.
-    let disk_mtime = std::fs::metadata(session_file).ok().and_then(|m| m.modified().ok());
-    let cache_hit = disk_mtime.and_then(|mt| {
+    let disk_sig = std::fs::metadata(session_file)
+        .ok()
+        .and_then(|m| Some((m.modified().ok()?, m.len())));
+    let cache_hit = disk_sig.and_then(|(mt, len)| {
         session_read_cache()
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(session_file)
-            .filter(|(_, cached_mt)| *cached_mt == mt)
-            .map(|(cached_v, _)| cached_v.clone())
+            .filter(|(_, cached_mt, cached_len)| *cached_mt == mt && *cached_len == len)
+            .map(|(cached_v, _, _)| cached_v.clone())
     });
     let mut v: Value = match cache_hit {
         Some(cached) => cached,
@@ -5407,14 +6584,17 @@ async fn save_history_delta(
     let s = serde_json::to_string_pretty(&v)?;
     if let Err(e) = std::fs::write(session_file, s) {
         eprintln!("connect-engine: 세션 저장 실패 ({}): {e}", session_file.display());
-        session_read_cache().lock().unwrap().remove(session_file);
+        session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
         anyhow::bail!("세션 저장 실패 ({}): {e}", session_file.display());
     }
-    // 방금 쓴 내용 + 그 시점의 mtime 을 다음 호출(이 프로세스 안)이 재사용할 수 있게 적어 둔다.
-    if let Some(mt) = std::fs::metadata(session_file).ok().and_then(|m| m.modified().ok()) {
-        session_read_cache().lock().unwrap().insert(session_file.to_path_buf(), (v, mt));
+    // 방금 쓴 내용 + 그 시점의 (mtime, len)을 다음 호출(이 프로세스 안)이 재사용할 수 있게 적어 둔다.
+    if let Some((mt, len)) = std::fs::metadata(session_file).ok().and_then(|m| Some((m.modified().ok()?, m.len()))) {
+        session_read_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_file.to_path_buf(), (v, mt, len));
     } else {
-        session_read_cache().lock().unwrap().remove(session_file);
+        session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
     }
     *saved_cursor = body.len();
     crate::session::clear_turns_in_flight(session_file);
@@ -5497,7 +6677,18 @@ async fn replace_session_history(
         convs.push(rec);
     }
     let s = serde_json::to_string_pretty(&v)?;
-    std::fs::write(session_file, s)?;
+    if let Err(e) = std::fs::write(session_file, s) {
+        session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
+        return Err(e.into());
+    }
+    if let Some((mt, len)) = std::fs::metadata(session_file).ok().and_then(|m| Some((m.modified().ok()?, m.len()))) {
+        session_read_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_file.to_path_buf(), (v, mt, len));
+    } else {
+        session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
+    }
     *saved_cursor = body.len();
     crate::session::clear_turns_in_flight(session_file);
     let _ = crate::session::mirror_to_original_for(session_file, workspace);
@@ -5625,15 +6816,18 @@ pub(crate) fn format_active_skills_catalog(skills: &[crate::p11_runtime::SkillRe
     const MAX_BYTES: usize = 3_200;
     const MAX_DESC_BYTES: usize = 80;
 
-    if skills.is_empty() {
+    // plan/04 §3.3-4: `paths:` 조건부 스킬은 정적 시스템 프롬프트에서 제외하고 해당 파일 접근 시 지연 주입한다.
+    let unscoped: Vec<&crate::p11_runtime::SkillRecord> =
+        skills.iter().filter(|sk| sk.paths.is_empty()).collect();
+    if unscoped.is_empty() {
         return String::new();
     }
 
-    let total = skills.len();
+    let total = unscoped.len();
     let mut out = String::from("\n\nActive Skills (use skill_lookup to read full instructions):");
     let mut included = 0usize;
 
-    for sk in skills.iter().take(MAX_SKILLS) {
+    for sk in unscoped.iter().take(MAX_SKILLS) {
         let desc = sk.description.trim();
         let line = if desc.is_empty() {
             format!("\n- {}", sk.name)
@@ -8096,6 +9290,223 @@ pub(crate) mod tests {
         assert!(!dir.join("u.txt").exists(), "the file written by the turn must be undone: {r}");
         let m = r["message"].as_str().unwrap_or("");
         assert!(!m.contains("건너뛰었습니다"), "nothing was skipped: {m}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn static_system_prompt_is_prompt_independent_and_reminders_attach_to_user_turn() {
+        let dir = std::env::temp_dir().join(format!("connect-static-sys-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Settings::default();
+        let args = make_test_args(&dir, "p1", "http://127.0.0.1:1/v1", json!({}));
+        let s1 = build_static_system_prompt(&dir, &settings, &args);
+        let s2 = build_static_system_prompt(&dir, &settings, &args);
+        assert_eq!(s1, s2, "static system prompt must stay byte-identical across turns");
+
+        let rems = vec!["[SecondBrain] note about main.rs".to_string()];
+        let with_rem = attach_turn_reminders_to_user_prompt("fix bug in main.rs", &rems);
+        assert!(with_rem.starts_with("<system-reminder>\n[SecondBrain]"));
+        assert!(with_rem.ends_with("fix bug in main.rs"));
+
+        let without_rem = attach_turn_reminders_to_user_prompt("plain prompt", &[]);
+        assert_eq!(without_rem, "plain prompt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_readonly_tool_batch_runs_and_preserves_call_order() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-par-batch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "ALPHA_CONTENT\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "BETA_CONTENT\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "GAMMA_CONTENT\n").unwrap();
+
+        // 1턴에 읽기 전용 도구 3개를 동시에 호출 → 병렬 실행 후 a, b, c 순서로 tool 결과 전달 확인.
+        let multi_read_turn = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [
+                            { "index": 0, "id": "tc_a", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"a.txt\"}" } },
+                            { "index": 1, "id": "tc_b", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"b.txt\"}" } },
+                            { "index": 2, "id": "tc_c", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"c.txt\"}" } }
+                        ]
+                    },
+                    "finish_reason": Value::Null
+                }]
+            }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] })
+        );
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            multi_read_turn,
+            sse_text_turn("all three read in order", "stop"),
+        ])
+        .await;
+        let args = make_test_args(&dir, "read a, b, c", &base_url, json!({}));
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 2);
+        let second_msgs = captured[1]["messages"].as_array().unwrap();
+        let tool_ids: Vec<&str> = second_msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["tool_call_id"].as_str())
+            .collect();
+        assert_eq!(tool_ids, vec!["tc_a", "tc_b", "tc_c"], "parallel batch must preserve deterministic order");
+        let tool_bodies: Vec<&str> = second_msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert!(tool_bodies[0].contains("ALPHA_CONTENT"));
+        assert!(tool_bodies[1].contains("BETA_CONTENT"));
+        assert!(tool_bodies[2].contains("GAMMA_CONTENT"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fill_missing_aborted_tool_responses_closes_all_dangling_tool_calls() {
+        let tool_calls = vec![
+            ToolCall { id: "tc_1".into(), name: "read_file".into(), input: json!({}) },
+            ToolCall { id: "tc_2".into(), name: "grep".into(), input: json!({}) },
+            ToolCall { id: "tc_3".into(), name: "glob".into(), input: json!({}) },
+        ];
+        let mut history = vec![
+            json!({ "role": "user", "content": "check" }),
+            json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [
+                    { "id": "tc_1", "type": "function", "function": { "name": "read_file", "arguments": "{}" } },
+                    { "id": "tc_2", "type": "function", "function": { "name": "grep", "arguments": "{}" } },
+                    { "id": "tc_3", "type": "function", "function": { "name": "glob", "arguments": "{}" } },
+                ]
+            }),
+            json!({ "role": "tool", "tool_call_id": "tc_1", "content": "{\"ok\":true}" }),
+        ];
+        fill_missing_aborted_tool_responses(&mut history, &tool_calls, "aborted by user");
+        let ids: Vec<&str> = history
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["tool_call_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["tc_1", "tc_2", "tc_3"]);
+        assert!(history.last().unwrap()["content"].as_str().unwrap().contains("aborted"));
+    }
+
+    #[tokio::test]
+    async fn replace_session_history_keeps_session_read_cache_coherent() {
+        let dir = std::env::temp_dir().join(format!("connect-sess-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sess = dir.join("session.json");
+        let mut cursor = 0usize;
+        let h1 = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "msg1" }),
+            json!({ "role": "assistant", "content": "ans1" }),
+        ];
+        save_history_delta(&sess, "r1", &h1, &mut cursor, Some(&dir)).await.unwrap();
+        let compacted = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "[summary]" }),
+        ];
+        replace_session_history(&sess, "r1", &compacted, &mut cursor, Some(&dir)).await.unwrap();
+        let mut h2 = compacted.clone();
+        h2.push(json!({ "role": "assistant", "content": "after compact" }));
+        save_history_delta(&sess, "r1", &h2, &mut cursor, Some(&dir)).await.unwrap();
+        let loaded = load_history(&sess);
+        assert_eq!(loaded.len(), 2, "must not resurrect pre-compaction messages: {loaded:?}");
+        assert_eq!(loaded[0]["content"], "[summary]");
+        assert_eq!(loaded[1]["content"], "after compact");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tool_search_fixed_bridge_invokes_hidden_tool_without_mutating_schema() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-ac-bridge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn(
+                "b1",
+                "tool_search",
+                json!({ "call": "skill_lookup", "arguments": { "query": "nonexistent" } }),
+            ),
+            sse_text_turn("bridge ok", "stop"),
+        ])
+        .await;
+        let args = make_test_args(
+            &dir,
+            "use hidden skill lookup",
+            &base_url,
+            json!({
+                "engine": "openai-compat",
+                "model": "mock-8k",
+                "contextTokens": 8192
+            }),
+        );
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 2);
+        // 루트 tools 스키마가 변이되지 않아야 KV-캐시가 보존된다.
+        assert_eq!(captured[0]["tools"], captured[1]["tools"], "fixed bridge call must not mutate tools_schema");
+        let tool_msg = captured[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "b1")
+            .expect("tool result for b1");
+        assert!(
+            tool_msg["content"].as_str().unwrap_or("").contains("total"),
+            "bridged skill_lookup result must be returned: {:?}",
+            tool_msg["content"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn conditional_paths_skill_excluded_from_system_prompt_and_injected_once_on_read() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-ac-pathskill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".connect-code").join("skills").join("rs-guard")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join(".connect-code").join("skills").join("rs-guard").join("SKILL.md"),
+            "---\nname: rs-guard\ndescription: Rust specific rules\npaths:\n  - \"src/**/*.rs\"\n---\nALWAYS_USE_THISERROR_RULE",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), "pub fn hi() {}\n").unwrap();
+
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("r1", "read_file", json!({ "path": "src/lib.rs" })),
+            sse_text_turn("checked", "stop"),
+        ])
+        .await;
+        let args = make_test_args(
+            &dir,
+            "inspect lib.rs",
+            &base_url,
+            json!({ "engine": "openai-compat", "model": "mock-m" }),
+        );
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 2);
+        let sys_content = captured[0]["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(!sys_content.contains("rs-guard"), "paths-scoped skill must not pollute static system prompt");
+        let tool_msg = captured[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "r1")
+            .expect("tool result for r1");
+        assert!(
+            tool_msg["content"].as_str().unwrap_or("").contains("ALWAYS_USE_THISERROR_RULE"),
+            "matching file tool must lazily inject conditional skill body: {:?}",
+            tool_msg["content"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

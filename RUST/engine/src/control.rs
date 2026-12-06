@@ -196,6 +196,117 @@ pub fn serialize_prompt(text: &str, mode: &str) -> String {
     json!({ "prompts": [ { "text": text, "mode": mode } ] }).to_string()
 }
 
+// ================================================================ notify 기반 ControlWatcher (plan/05 §3.3)
+
+struct WatcherSlot {
+    notify: std::sync::Arc<tokio::sync::Notify>,
+    _watcher: Option<notify::RecommendedWatcher>,
+    refs: usize,
+}
+
+fn watcher_registry() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, WatcherSlot>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, WatcherSlot>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn normalize_watch_key(control_file: &Path) -> PathBuf {
+    std::fs::canonicalize(control_file).unwrap_or_else(|_| control_file.to_path_buf())
+}
+
+/// `run_command` 수명 동안 조종 파일·`.inbox` 디렉터리의 OS 파일시스템 이벤트를 구독하는 가드.
+/// 드롭 시 참조 카운트가 0이 되면 OS 워처 핸들을 즉시 해제한다.
+pub struct ControlWatcherGuard {
+    key: Option<PathBuf>,
+}
+
+impl Drop for ControlWatcherGuard {
+    fn drop(&mut self) {
+        let Some(ref key) = self.key else { return };
+        if let Ok(mut reg) = watcher_registry().lock() {
+            let remove = if let Some(slot) = reg.get_mut(key) {
+                slot.refs = slot.refs.saturating_sub(1);
+                slot.refs == 0
+            } else {
+                false
+            };
+            if remove {
+                reg.remove(key);
+            }
+        }
+    }
+}
+
+/// plan/05 §3.3: `control_file` 과 `.inbox` 디렉터리에 `notify` OS 이벤트 워처를 등록한다.
+/// OS 워처 생성이 실패해도 `None` 폴백으로 기존 파일 프로토콜이 100% 동작한다.
+pub fn register_watcher(control_file: &Path) -> ControlWatcherGuard {
+    if control_file.as_os_str().is_empty() {
+        return ControlWatcherGuard { key: None };
+    }
+    let inbox = inbox_for(control_file);
+    let _ = std::fs::create_dir_all(&inbox);
+    let key = normalize_watch_key(control_file);
+    let mut reg = watcher_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = reg.get_mut(&key) {
+        slot.refs = slot.refs.saturating_add(1);
+        return ControlWatcherGuard { key: Some(key) };
+    }
+    let notifier = std::sync::Arc::new(tokio::sync::Notify::new());
+    let notifier_cb = std::sync::Arc::clone(&notifier);
+    let watcher_opt = {
+        use notify::Watcher;
+        let mut w = notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
+            if res.is_ok() {
+                notifier_cb.notify_waiters();
+            }
+        })
+        .ok();
+        if let Some(ref mut watcher) = w {
+            let _ = watcher.watch(&inbox, notify::RecursiveMode::NonRecursive);
+            if let Some(parent) = control_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = watcher.watch(parent, notify::RecursiveMode::NonRecursive);
+            }
+        }
+        w
+    };
+    reg.insert(
+        key.clone(),
+        WatcherSlot {
+            notify: notifier,
+            _watcher: watcher_opt,
+            refs: 1,
+        },
+    );
+    ControlWatcherGuard { key: Some(key) }
+}
+
+/// 등록된 `ControlWatcher` 의 `Notify` 핸들을 돌려준다(없으면 `None`).
+pub fn watcher_notify(control_file: &Path) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+    if control_file.as_os_str().is_empty() {
+        return None;
+    }
+    let key = normalize_watch_key(control_file);
+    let reg = watcher_registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.get(&key).map(|s| std::sync::Arc::clone(&s.notify))
+}
+
+/// plan/05 §3.3: OS 파일 이벤트(`notify`)가 도착하면 즉시 깨어나고, 이벤트가 없거나 워처가
+/// 비활성인 환경에서는 `fallback` 시간 뒤 깨어난다.
+/// 반환: OS 이벤트로 깨어났으면 `true`, 타임아웃 폴백이면 `false`.
+pub async fn wait_inbox_event(control_file: &Path, fallback: std::time::Duration) -> bool {
+    let Some(notifier) = watcher_notify(control_file) else {
+        tokio::time::sleep(fallback).await;
+        return false;
+    };
+    let notified = notifier.notified();
+    tokio::pin!(notified);
+    // 등록 전에 이미 파일이 생겼을 수 있는 경합을 막기 위해 `notified` 핀 고정 뒤 한 번 확인.
+    if !pending_message_files(control_file).is_empty() {
+        return true;
+    }
+    tokio::time::timeout(fallback, notified).await.is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +456,28 @@ mod tests {
         assert_eq!(v["prompts"][0]["text"], "run now");
         assert_eq!(v["prompts"][0]["mode"], "abort-redirect");
         assert_eq!(v["prompts"][0]["clientId"], "p-abc-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn control_watcher_wakes_immediately_on_inbox_write() {
+        let dir = std::env::temp_dir().join(format!("connect-rust-ctrl-watch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctrl = dir.join("control.json");
+        let _guard = register_watcher(&ctrl);
+
+        let ctrl_writer = ctrl.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = write_abort(&ctrl_writer);
+        });
+
+        let started = std::time::Instant::now();
+        let woke = wait_inbox_event(&ctrl, std::time::Duration::from_secs(3)).await;
+        let elapsed = started.elapsed();
+        assert!(woke, "ControlWatcher must wake via notify event before fallback");
+        assert!(elapsed < std::time::Duration::from_millis(800), "expected fast wakeup, took {elapsed:?}");
+        assert!(has_pending_abort(&ctrl));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

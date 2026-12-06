@@ -32,6 +32,7 @@ pub mod gate;
 pub mod host;
 pub mod goal;
 pub mod hooks;
+pub mod http_pool;
 pub mod i18n;
 pub mod ledger;
 pub mod lsp;

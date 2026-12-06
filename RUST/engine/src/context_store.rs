@@ -128,6 +128,44 @@ impl ContextStore {
     /// 지문 형식은 `sha256:<hex>` / `stat:<size>` — 해시가 아닌 것은 칼럼에 남기지 않는다.
     /// 긴 파일(>4000자)은 `context_index::chunk_text` 로 줄 단위 청크 분할 인덱싱해 FTS5 검색 정밀도를 높인다.
     pub fn store_file_fact(&self, path: &str, fingerprint: &str, content: &str) -> Result<String, String> {
+        let sha = fingerprint.strip_prefix("sha256:").unwrap_or("");
+        // plan/02 §B.2: 같은 경로·같은 SHA-256이 이미 저장돼 있고 기존 저장 길이가
+        // 이번 저장될 본문 이상이면(부분 슬라이스→전체 업그레이드는 허용) DELETE+INSERT FTS5
+        // 재작성을 O(1)로 건너뛴다. 긴 파일(>4000B)은 `chunk_text` 가 빈 줄/들여쓰기를 정리하므로
+        // 실제 청크 합산 길이와 비교해야 재읽기 시 정상 단축된다.
+        if !sha.is_empty() {
+            let expected_chars: i64 = if content.len() > 4_000 {
+                crate::context_index::chunk_text(content, 3_200)
+                    .iter()
+                    .map(|c| c.text.chars().count() as i64)
+                    .sum()
+            } else {
+                content.chars().count() as i64
+            };
+            let chunk_pattern = Self::file_chunk_pattern(path);
+            let existing: Option<(String, String, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT (SELECT id FROM contexts WHERE source = 'files' AND (tool_name = ?1 OR tool_name LIKE ?2 ESCAPE '\\') ORDER BY rowid ASC LIMIT 1), \
+                            MIN(file_sha256), COALESCE(SUM(length(content)), 0) \
+                     FROM contexts WHERE source = 'files' AND (tool_name = ?1 OR tool_name LIKE ?2 ESCAPE '\\')",
+                    params![path, chunk_pattern],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .ok()
+                .and_then(|(id, s, len)| Some((id?, s?, len)));
+            if let Some((existing_id, existing_sha, existing_len)) = existing {
+                if existing_sha == sha && existing_len >= expected_chars {
+                    return Ok(existing_id);
+                }
+            }
+        }
         // 전체점검 QA(2026-12-04): 같은 파일을 다시 읽을 때마다(세션이 길어질수록 아주 흔하다) 예전엔
         // 그냥 새 행을 추가만 해서 `contexts` 테이블이 무제한으로 쌓였다 — 검색도 `id`로만 중복
         // 제거해(위 `search()`) 같은 파일의 예전 복사본들이 `top_k` 결과를 잡아먹었다. 같은 경로의
@@ -135,7 +173,6 @@ impl ContextStore {
         // 남긴다 — "현재 상태 추적"이라는 원래 용도(`FileFactTracking`)에 맞게, 오래된 버전을
         // 검색 가능한 기록으로 남기는 설계가 아니다(조각 처리를 봐도 매번 전체를 다시 쓴다).
         self.remove_file_fact(path);
-        let sha = fingerprint.strip_prefix("sha256:").unwrap_or("");
         if content.len() > 4_000 {
             let ids = self.store_chunked("", "files", path, "code", content, sha, 3_200)?;
             return ids
@@ -146,11 +183,20 @@ impl ContextStore {
         self.store("", "files", path, "code", content, sha)
     }
 
+    fn file_chunk_pattern(path: &str) -> String {
+        format!(
+            "{}#L%",
+            path.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        )
+    }
+
     /// `store_file_fact`가 새로 쓰기 전에 같은 경로의 기존 행을 지운다 — 평범한 저장(`tool_name
     /// == path`)과 길어서 쪼갠 조각(`tool_name == "<path>#L<시작>-L<끝>"`) 둘 다. `contexts_fts`
     /// 는 `contexts_ad` 트리거가 같이 지워 준다(수동으로 손댈 필요 없음).
     fn remove_file_fact(&self, path: &str) {
-        let chunk_pattern = format!("{}#L%", path.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let chunk_pattern = Self::file_chunk_pattern(path);
         let _ = self.conn.execute(
             "DELETE FROM contexts WHERE source = 'files' AND (tool_name = ?1 OR tool_name LIKE ?2 ESCAPE '\\')",
             params![path, chunk_pattern],
@@ -814,6 +860,50 @@ mod tests {
             .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(timeout, 5_000);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_file_fact_skips_when_sha256_and_length_match_and_upgrades_on_longer() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        let body = "fn alpha() -> i32 { 42 }\nfn beta() -> i32 { 99 }\n";
+        let fp = "sha256:aaa111";
+
+        let id1 = store.store_file_fact("src/lib.rs", fp, &body[..24]).unwrap();
+        // 동일 지문·동일(이하) 길이는 no-op 으로 기존 ID 반환
+        let id2 = store.store_file_fact("src/lib.rs", fp, &body[..24]).unwrap();
+        assert_eq!(id1, id2, "identical sha256 + length must short-circuit");
+
+        // 동일 지문이어도 더 긴 전체 본문이 들어오면 부분 슬라이스를 업그레이드
+        let id3 = store.store_file_fact("src/lib.rs", fp, body).unwrap();
+        assert_ne!(id1, id3, "longer full content must upgrade partial slice");
+        let id4 = store.store_file_fact("src/lib.rs", fp, body).unwrap();
+        assert_eq!(id3, id4, "identical full content must short-circuit");
+
+        // 지문이 바뀌면 다시 색인
+        let id5 = store.store_file_fact("src/lib.rs", "sha256:bbb222", body).unwrap();
+        assert_ne!(id3, id5, "changed sha256 must re-index");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_file_fact_short_circuits_large_chunked_indented_file() {
+        let dir = ws();
+        let store = ContextStore::open(&dir).unwrap();
+        // >4KB 들여쓰기 + 빈 줄이 많은 소스 파일 (chunk_text가 공백/빈 줄을 정리함)
+        let mut big = String::new();
+        for i in 0..160 {
+            big.push_str(&format!("    fn helper_{i:03}() -> usize {{ {i} + 1 }}\n\n"));
+        }
+        assert!(big.len() > 4_000);
+        let fp = "sha256:bigchunk123";
+        let id1 = store.store_file_fact("src/big.rs", fp, &big).unwrap();
+        let id2 = store.store_file_fact("src/big.rs", fp, &big).unwrap();
+        assert_eq!(id1, id2, "identical >4KB chunked file must short-circuit without FTS5 rewrite");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

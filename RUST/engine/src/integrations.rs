@@ -520,17 +520,13 @@ impl DefaultIntegrationFetcher {
         // Tokio 런타임 스레드에서 호출되어도 reqwest::blocking::Client 생성/해제 패닉이 나지 않게 격리 OS 스레드 사용.
         std::thread::scope(|s| {
             s.spawn(|| {
-                let client = reqwest::blocking::Client::builder()
-                    // 원본 safeFetch 기본 30,000ms, redirect: "manual" (리다이렉트 추격 안 함).
-                    .timeout(std::time::Duration::from_secs(30))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|e| e.to_string())?;
+                let client = crate::http_pool::shared_blocking_no_redirect_client();
                 let mut req = client
                     .request(
                         reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?,
                         url,
                     )
+                    .timeout(std::time::Duration::from_secs(30))
                     .header("accept", "application/json");
                 if let Some(b) = bearer {
                     req = req.header("authorization", b);

@@ -875,11 +875,34 @@ pub fn tool_search_definition() -> Value {
         "type": "function",
         "function": {
             "name": "tool_search",
-            "description": "Find tools beyond the small core set currently visible (e.g. document/office tools, delegate_task, MCP-provided tools) by keyword. Matched tools become callable starting next turn — no need to guess a hidden tool's name.",
+            "description": "Find hidden tools by `query`, or invoke a known hidden tool directly via `call` + `arguments` without mutating the tool schema.",
             "parameters": {
                 "type": "object",
-                "properties": { "query": { "type": "string" } },
-                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "Keyword to search hidden tools." },
+                    "call": { "type": "string", "description": "Optional hidden tool name to invoke directly through this fixed bridge." },
+                    "arguments": { "type": "object", "description": "Arguments JSON object when `call` is set." }
+                },
+                "required": [],
+            },
+        },
+    })
+}
+
+/// plan/03 §3.2: 고정 스키마 지연 도구 호출 브리지 정의 (`call_deferred_tool`).
+pub fn call_deferred_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "call_deferred_tool",
+            "description": "Invoke a deferred/hidden tool by exact name and JSON arguments without mutating the active tool schema.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "arguments": { "type": "object" }
+                },
+                "required": ["name"],
             },
         },
     })
@@ -936,13 +959,9 @@ pub fn normalize_tool_name(name: &str) -> String {
     snake
 }
 
-/// qwen-code 비교조사(2026-12-05, plan/01 §3.1) — 도구 호출 하나가 다른 호출과 동시에 실행돼도
-/// 안전한지 보수적으로(fail-closed) 분류한다. **현재는 아무도 이 분류를 실제 동시 실행에
-/// 쓰지 않는다** — `ToolExecutor::execute(&mut self, ...)`가 `&mut self`라 여러 호출을
-/// 진짜로 동시에 돌리려면 `ToolExecutor`의 가변 상태(`freshness` 등)를 `Arc`로 공유 가능하게
-/// 바꾸는 별도의 더 큰 리팩터가 먼저 필요하다(plan/01 §3.3, 추가 조사 결과 — 이번 패스의 범위
-/// 밖으로 분명하게 남겨 둔다). 이 함수와 [`partition_tool_calls`]는 그 리팩터가 끝난 뒤 바로
-/// 꽂아 쓸 수 있도록 순수 로직만 미리 준비해 둔 것이다.
+/// qwen-code 비교조사(2026-12-05, plan/01 §3.1~3.2) — 도구 호출 하나가 다른 호출과 동시에 실행돼도
+/// 안전한지 보수적으로(fail-closed) 분류한다. `agent.rs`(`run_command` · `run_subagent`)는
+/// [`partition_tool_calls`]로 연속된 `SafeReadOnly` 호출을 묶어 `JoinSet` + `Semaphore` 로 병렬 실행한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolConcurrency {
     /// 다른 Safe 호출과 병렬 실행해도 안전(읽기 전용).
@@ -953,9 +972,24 @@ pub enum ToolConcurrency {
 
 pub fn classify_tool_concurrency(name: &str, input: &Value) -> ToolConcurrency {
     match normalize_tool_name(name).as_str() {
-        "read_file" | "list_dir" | "glob" | "grep" | "web_fetch" | "web_search" | "brain_query"
-        | "brain_read" | "lsp_definition" | "lsp_references" | "lsp_hover" | "lsp_symbols"
-        | "skill_lookup" | "context_restore" | "call_sub_agent" => ToolConcurrency::SafeReadOnly,
+        "read_file"
+        | "list_dir"
+        | "glob"
+        | "grep"
+        | "web_fetch"
+        | "web_search"
+        | "brain_query"
+        | "brain_read"
+        | "lsp_diagnostics"
+        | "lsp_goto_definition"
+        | "lsp_find_references"
+        | "lsp_definition"
+        | "lsp_references"
+        | "lsp_hover"
+        | "lsp_symbols"
+        | "skill_lookup"
+        | "context_restore"
+        | "call_sub_agent" => ToolConcurrency::SafeReadOnly,
         "bash" | "shell" | "powershell" => {
             let cmd = input["command"].as_str().unwrap_or("");
             if crate::shell_readonly::is_shell_command_readonly(cmd) {
@@ -1264,6 +1298,11 @@ impl ToolExecutor {
         self.file_read_cache.mark_evicted(path);
     }
 
+    /// 수동·오버플로 압축 등 전체 이력 재구축 시 캐시된 모든 `read_file` 항목을 퇴거한다.
+    pub fn mark_all_files_evicted(&mut self) {
+        self.file_read_cache.mark_all_evicted();
+    }
+
     /// 이 실행기가 소유한 레지스트리 — 원본은 권한 판정에 **실행기의 레지스트리 조회 결과**를 쓴다
     /// (`ToolExecutor.ts:604` → `permissions.evaluate(tool.spec, …)`). 동적으로 등록된
     /// 플러그인·MCP 도구의 권한을 보려면 이 쪽이어야 한다 (`base_registry()` 는 기본 스펙만 안다).
@@ -1479,12 +1518,13 @@ impl ToolExecutor {
                 }
             }
         }
-        let outcome = execute(
+        let outcome = execute_with_options(
             &name,
             &input,
             cwd,
             permission,
             self.settings.as_ref(),
+            false,
         );
         // 성공 후 지문 기록 — 쓰기/읽기 도구.
         if outcome.ok {
@@ -1501,8 +1541,24 @@ impl ToolExecutor {
                             .and_then(|v| v.as_str())
                             .map(str::to_string)
                             .or_else(|| file_fingerprint(cwd, path));
-                        if let Some(fp) = fp {
-                            self.freshness.record_seen(&self.scope, path, &fp);
+                        if let Some(ref fp) = fp {
+                            self.freshness.record_seen(&self.scope, path, fp);
+                            // plan/02 §B.2: `read_file`이 매번 새 SQLite WAL 커넥션을 열지 않고
+                            // 세션에 캐시된 `ToolExecutor::context_store`로 1회만 색인한다.
+                            if name == "read_file" {
+                                let cs_enabled = self
+                                    .settings
+                                    .as_ref()
+                                    .and_then(|s| s.raw.get("contextStore"))
+                                    .and_then(|c| c.get("enabled"))
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(true);
+                                if cs_enabled {
+                                    if let Some(body) = outcome.result.get("content").and_then(|v| v.as_str()) {
+                                        self.store_file_fact(cwd, path, fp, body);
+                                    }
+                                }
+                            }
                         }
                     }
                     if name == "read_file" {
@@ -1520,6 +1576,86 @@ impl ToolExecutor {
         }
         outcome
     }
+    /// plan/01 §3.2: 병렬 읽기 전용 배치에서 `read_file` 실행 전 캐시 히트를 검사한다.
+    pub(crate) fn try_read_file_cached(&self, cwd: &Path, raw_input: &Value) -> Option<ToolOutcome> {
+        let input = normalize_tool_input(raw_input);
+        let path = input["path"].as_str().unwrap_or("");
+        let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
+        let limit = input["limit"].as_u64().map(|l| l as usize);
+        if path.is_empty() {
+            return None;
+        }
+        let (len, mtime_nanos) = stat_signature(cwd, path)?;
+        if self.file_read_cache.is_unchanged(path, len, mtime_nanos, offset, limit) {
+            return Some(ToolOutcome::ok(
+                "file_unchanged: previously read content is still in context",
+                json!({
+                    "path": path,
+                    "unchanged": true,
+                    "note": "file_unchanged: previously read content is still in context",
+                }),
+            ));
+        }
+        None
+    }
+
+    /// plan/01 §3.2: 병렬 실행이 끝난 `read_file` 결과를 `freshness`·`FileReadCache`·캐시된 `ContextStore` 에 반영한다.
+    pub(crate) fn record_read_file_outcome(&mut self, cwd: &Path, raw_input: &Value, outcome: &ToolOutcome) {
+        if !outcome.ok {
+            return;
+        }
+        if outcome.result.get("unchanged").and_then(|v| v.as_bool()) == Some(true) {
+            return;
+        }
+        let input = normalize_tool_input(raw_input);
+        let path = input["path"].as_str().unwrap_or("");
+        if path.is_empty() {
+            return;
+        }
+        let fp = outcome
+            .result
+            .get("fingerprint")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| file_fingerprint(cwd, path));
+        if let Some(ref fp) = fp {
+            self.freshness.record_seen(&self.scope, path, fp);
+            let cs_enabled = self
+                .settings
+                .as_ref()
+                .and_then(|s| s.raw.get("contextStore"))
+                .and_then(|c| c.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if cs_enabled {
+                if let Some(body) = outcome.result.get("content").and_then(|v| v.as_str()) {
+                    self.store_file_fact(cwd, path, fp, body);
+                }
+            }
+        }
+        let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
+        let limit = input["limit"].as_u64().map(|l| l as usize);
+        if let Some((len, mtime_nanos)) = stat_signature(cwd, path) {
+            self.file_read_cache.mark_read(path, len, mtime_nanos, offset, limit);
+        }
+    }
+}
+
+/// plan/01 §3.2: `ToolExecutor` 의 가변 상태를 건드리지 않는 순수 읽기 전용 도구 실행기.
+/// `tokio::task::spawn_blocking` 워커에서 여러 도구를 안전하게 병렬 실행할 때 사용한다.
+pub(crate) fn execute_stateless_readonly(
+    raw_name: &str,
+    raw_input: &Value,
+    cwd: &Path,
+    permission: PermissionMode,
+    settings: Option<&crate::config::Settings>,
+) -> ToolOutcome {
+    let name = normalize_tool_name(raw_name);
+    let input = normalize_tool_input(raw_input);
+    if let Some(err) = validate_input(&name, &input) {
+        return ToolOutcome::err(err, json!({ "tool": name }));
+    }
+    execute_with_options(&name, &input, cwd, permission, settings, false)
 }
 
 /// `ToolExecutor::execute` 밖에서 실행되는 도구(`agent.rs` 의 `bash` · `delegate_task`)용 —
@@ -1668,6 +1804,17 @@ pub fn execute(
     permission: PermissionMode,
     settings: Option<&crate::config::Settings>,
 ) -> ToolOutcome {
+    execute_with_options(name, input, cwd, permission, settings, true)
+}
+
+fn execute_with_options(
+    name: &str,
+    input: &Value,
+    cwd: &Path,
+    permission: PermissionMode,
+    settings: Option<&crate::config::Settings>,
+    index_read_file_inline: bool,
+) -> ToolOutcome {
     if let Some(item) = crate::workspace_exec::item_for_tool(name, input, cwd, settings) {
         if !crate::exec_gate::is_approved(cwd, &item) {
             return ToolOutcome::denied(crate::exec_gate::refusal(&item));
@@ -1684,6 +1831,24 @@ pub fn execute(
                     format!("path is a directory (use list_dir): {path}"),
                     json!({ "path": path, "isDir": true }),
                 );
+            }
+            // plan/02 §3 B.1: 2 MiB 초과 파일에 offset/limit 이 지정된 경우 전체 파일을 메모리에
+            // 올리지 않고 BufReader 스트리밍으로 요청 구간만 읽는다(UTF-16 BOM 은 기존 안전 경로 폴백).
+            const LARGE_STREAM_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+            let file_len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if file_len > LARGE_STREAM_THRESHOLD_BYTES && (offset > 1 || limit.is_some()) {
+                if let Some(streamed) = try_read_file_streaming_slice(
+                    &p,
+                    path,
+                    offset,
+                    limit,
+                    file_len,
+                    cwd,
+                    settings,
+                    index_read_file_inline,
+                ) {
+                    return streamed;
+                }
             }
             match std::fs::read(&p) {
                 Ok(raw) => match decode_file_with_meta(&raw) {
@@ -1737,9 +1902,11 @@ pub fn execute(
                         format!("read {} of {} lines", end - start, total)
                     };
                     let outcome = ToolOutcome::ok(msg, res);
-                    if let Some((fp, body)) = fact {
-                        if let Ok(store) = crate::context_store::ContextStore::open(cwd) {
-                            let _ = store.store_file_fact(path, &fp, &body);
+                    if index_read_file_inline {
+                        if let Some((fp, body)) = fact {
+                            if let Ok(store) = crate::context_store::ContextStore::open(cwd) {
+                                let _ = store.store_file_fact(path, &fp, &body);
+                            }
                         }
                     }
                     outcome
@@ -2016,48 +2183,98 @@ pub fn execute(
                 }
                 None => cwd.to_path_buf(),
             };
-            let mut files: Vec<PathBuf> = Vec::new();
-            if search_root.is_file() {
-                files.push(search_root.clone());
-            } else {
-                walk_files(&search_root, &mut files);
-            }
-            let mut matched: Vec<String> = files
-                .iter()
-                .filter_map(|f| {
-                    let rel_from_cwd = f
-                        .strip_prefix(cwd)
-                        .unwrap_or(f.as_path())
-                        .to_string_lossy()
-                        .replace('\\', "/");
+            // plan/04 §3.1: 루프 진입 전 `globset::GlobSet`을 1회만 선형 DFA로 컴파일해
+            // 매 파일 중괄호 전개 + O(2^n) 백트래킹을 완전히 제거한다.
+            let glob_set = match compile_glob_set(pattern) {
+                Ok(gs) => gs,
+                Err(e) => {
+                    return ToolOutcome::err(
+                        format!("invalid glob pattern: {e}"),
+                        json!({ "pattern": pattern }),
+                    );
+                }
+            };
+            let now_nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let recent_cutoff = now_nanos.saturating_sub(24 * 3600 * 1_000_000_000);
+            let mut matched: Vec<(String, u128)> = Vec::new();
+            let mut walk_truncated = false;
+            let push_if_match = |f: &Path, matched: &mut Vec<(String, u128)>| {
+                let rel_from_cwd = f
+                    .strip_prefix(cwd)
+                    .unwrap_or(f)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let rel_from_cwd_norm = rel_from_cwd.trim_start_matches("./");
+                let rel_match = if sub_path.is_some() {
                     let rel_from_root = f
                         .strip_prefix(&search_root)
-                        .unwrap_or(f.as_path())
+                        .unwrap_or(f)
                         .to_string_lossy()
                         .replace('\\', "/");
-                    let rel_match = if sub_path.is_some() {
-                        glob_match(pattern, &rel_from_root) || glob_match(pattern, &rel_from_cwd)
-                    } else {
-                        glob_match(pattern, &rel_from_cwd)
-                    };
-                    if rel_match {
-                        Some(rel_from_cwd)
-                    } else {
-                        None
+                    let rel_from_root_norm = rel_from_root.trim_start_matches("./");
+                    glob_set.is_match(rel_from_root_norm) || glob_set.is_match(rel_from_cwd_norm)
+                } else {
+                    glob_set.is_match(rel_from_cwd_norm)
+                };
+                if rel_match {
+                    let mtime = std::fs::metadata(f)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    matched.push((rel_from_cwd, mtime));
+                }
+            };
+            if search_root.is_file() {
+                push_if_match(&search_root, &mut matched);
+            } else {
+                let walker = workspace_walk_builder(&search_root).build();
+                for result in walker {
+                    if matched.len() >= WALK_MAX_FILES {
+                        walk_truncated = true;
+                        break;
                     }
-                })
-                .collect();
-            matched.sort();
+                    let Ok(entry) = result else { continue };
+                    if entry.depth() == 0 {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if entry.path_is_symlink() || is_symlink_or_junction(path) {
+                        continue;
+                    }
+                    let Some(ft) = entry.file_type() else { continue };
+                    if !ft.is_file() {
+                        continue;
+                    }
+                    push_if_match(path, &mut matched);
+                }
+            }
+            // plan/04 §3.1: 최근 24시간 내 수정 파일을 최신순으로 우선 정렬, 나머지는 사전순.
+            matched.sort_by(|(pa, ma), (pb, mb)| {
+                let ra = *ma >= recent_cutoff;
+                let rb = *mb >= recent_cutoff;
+                match (ra, rb) {
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (true, true) => mb.cmp(ma).then_with(|| pa.cmp(pb)),
+                    (false, false) => pa.cmp(pb),
+                }
+            });
             let total = matched.len();
             let end = (offset + limit).min(total);
-            let page: Vec<String> = matched[offset..end].to_vec();
+            let page: Vec<String> = matched[offset..end].iter().map(|(p, _)| p.clone()).collect();
+            let is_truncated = walk_truncated || end < total;
             let next_offset: Value = if end < total { json!(end) } else { Value::Null };
             ToolOutcome::ok(
                 format!("{} matches", total),
                 json!({
                     "paths": page,
                     "total": total,
-                    "truncated": end < total,
+                    "truncated": is_truncated,
                     "nextOffset": next_offset,
                 }),
             )
@@ -2491,125 +2708,7 @@ pub fn execute(
                 }
             }
         }
-        "apply_agent_merge" => {
-            // G-03 — 완료된 agent task 의 브랜치를 의존성 순서(mergeOrder)대로 병합.
-            // 원본 규칙: 게이트(클린 트리 + 충돌 0)가 막으면 병합하지 않고
-            // skipped · blocked:true 로 돌려 같은 거절의 반복을 반복 방지가 멈춘다.
-            let ids: Vec<String> = input["task_ids"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            let all = input["all"].as_bool().unwrap_or(false);
-            if ids.is_empty() && !all {
-                return ToolOutcome::err(
-                    "Provide task_ids (array) of completed agent tasks to merge, or all=true.",
-                    json!({}),
-                );
-            }
-            let load_branches = |ids: &[String]| -> Vec<crate::p13_merge::BranchChanges> {
-                crate::p18_compact::ParallelAgentTaskStore::load(cwd)
-                    .list()
-                    .iter()
-                    .filter(|t| t.status == "completed")
-                    .filter(|t| all || ids.iter().any(|i| i == &t.id))
-                    .map(|t| crate::p13_merge::BranchChanges {
-                        branch: format!("connect-medit/{}", t.id),
-                        task_id: t.id.clone(),
-                        files: t.effective_changed_paths().to_vec(),
-                        depends_on: t.depends_on.clone(),
-                    })
-                    .collect()
-            };
-            let mut branches = load_branches(&ids);
-            // 전체점검 QA item8: delegate_task(background:true) 는 실제 완료 시점에만
-            // ParallelAgentTaskStore 에 기록된다 — apply_agent_merge(task_ids=[...]) 가 아직
-            // 돌고 있는 그 id를 그 순간에 지정하면 "없음"으로 보여, 나중에 완료돼도 자동으로
-            // 다시 병합되지 않는 경쟁이 생겼다. 지정한 task_ids 중 아직 안 보이는 게 있고 백그라운드
-            // 위임이 실제로 돌고 있으면, 짧게(최대 20초, 300ms 간격) 다시 읽어 그 사이 끝나면 같은
-            // 호출에서 병합한다 — 그래도 안 끝나면 "No matching" 침묵 대신 `pending` 으로 알려
-            // 다시 호출하게 한다.
-            // 23차 QA(2026-12-06, TEST-01) — 10초였을 때 느린 머신(`git` 프로세스 스폰이 ~1초/회)에서
-            // `WorktreeManager`의 worktree add → status → add → commit 네 번의 `git` 호출만으로
-            // 예산을 다 써, 실제로는 끝나가는 위임도 `pending`으로 떨어졌다(단위시험
-            // `item8_apply_agent_merge_waits_for_a_still_running_background_delegate_to_land`에서
-            // 격리 실행 3/3 재현). `pending` 자체가 치명적 실패는 아니지만(호출부가 다시 부르면
-            // 되므로), 이 대기가 "거의 다 됐으면 한 번에 끝내준다"는 원래 의도를 지키려면 실제
-            // git 비용에 맞는 여유가 필요하다.
-            let mut pending: Vec<String> = Vec::new();
-            if !all {
-                pending = ids
-                    .iter()
-                    .filter(|i| !branches.iter().any(|b| &b.task_id == *i))
-                    .cloned()
-                    .collect();
-                if !pending.is_empty() && running_background_jobs() > 0 {
-                    let deadline = Instant::now() + Duration::from_secs(20);
-                    while !pending.is_empty() && running_background_jobs() > 0 && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(300));
-                        branches = load_branches(&ids);
-                        pending = ids
-                            .iter()
-                            .filter(|i| !branches.iter().any(|b| &b.task_id == *i))
-                            .cloned()
-                            .collect();
-                    }
-                }
-            }
-            if branches.is_empty() {
-                let mut result = json!({ "merged": [], "failed": [] });
-                if !pending.is_empty() {
-                    result["pending"] = json!(pending);
-                }
-                let message = if pending.is_empty() {
-                    "No matching completed agent tasks to merge.".to_string()
-                } else {
-                    format!(
-                        "No matching completed agent tasks to merge yet — still running: {}. Call apply_agent_merge again once it finishes.",
-                        pending.join(", ")
-                    )
-                };
-                return ToolOutcome::ok(message, result);
-            }
-            // 원본 applyAgentBranchMerges 순서: 계획(mergeOrder) → 저장소 확인 →
-            // git status → 병합. 저장소가 아니면 병합하지 않고 skipped 로 돌려준다.
-            let tree = if crate::p13_merge::is_git_repo_in(cwd) {
-                match crate::p13_merge::execute_git_status_in(Some(cwd)) {
-                    Ok(files) => crate::p13_merge::TreeStatus { modified_files: files },
-                    Err(e) => return ToolOutcome::err(e, json!({})),
-                }
-            } else {
-                crate::p13_merge::TreeStatus { modified_files: vec![] }
-            };
-            let mut r = crate::p13_merge::apply_agent_merge_in(Some(cwd), &tree, &branches, &ids, all);
-            let ok = r["ok"].as_bool().unwrap_or(false);
-            if !pending.is_empty() {
-                r["pending"] = json!(pending);
-            }
-            // RC5-4(실행 QA 5차): 원본 규칙대로 비-git 은 병합하지 않고 skipped(ok) 지만, 아무것도 적용되지
-            // 않았다는 사실을 성공 문구 뒤에 숨기지 않는다 — 경고를 싣고 그 문구를 메시지로 쓴다.
-            let skipped_non_git = r["skipped"].as_str() == Some("workspace is not a git repo");
-            if skipped_non_git {
-                let dir = cwd.join(".connect-code").join("worktrees");
-                r["warning"] = json!(non_git_delegate_warning(&dir.to_string_lossy()));
-            }
-            let pending_suffix = if pending.is_empty() {
-                String::new()
-            } else {
-                format!(" (still running, call again later: {})", pending.join(", "))
-            };
-            let message = if skipped_non_git {
-                format!("apply_agent_merge: nothing merged — {}", r["warning"].as_str().unwrap_or(""))
-            } else if ok {
-                format!(
-                    "apply_agent_merge: merged {} / failed {}{pending_suffix}",
-                    r["merged"].as_array().map(|a| a.len()).unwrap_or(0),
-                    r["failed"].as_array().map(|a| a.len()).unwrap_or(0),
-                )
-            } else {
-                format!("apply_agent_merge 거절: {}", r["reason"].as_str().unwrap_or(""))
-            };
-            ToolOutcome { ok, result: r, message, policy_denied: None }
-        }
+        "apply_agent_merge" => dispatch_apply_agent_merge_with_cancel(input, cwd, None),
         "skill_lookup" => {
             // 원본 `RuntimeSkillCatalog` 조립점: 스킬 경로(워크스페이스 + .connect-code/skills + settings.skills.paths)
             // → generated(promoted) → skills.disabled 필터 → 검색.
@@ -2662,8 +2761,651 @@ pub fn execute(
     }
 }
 
+/// plan/04 §3.3: 스킬 인덱스 프로세스 캐시 — 설정·루트 디렉터리 및 SKILL.md 의 `stat` 지문이
+/// 변하지 않았으면 7개 루트 재귀 탐색과 YAML 재파싱 없이 캐시된 `Arc<SkillIndex>` 를 반환한다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SkillIndexCacheKey {
+    cwd: PathBuf,
+    settings_sig: String,
+    stamps: Vec<(PathBuf, Option<u128>, u64)>,
+}
+
+const SKILL_INDEX_CACHE_CAP: usize = 8;
+
+fn skill_index_cache() -> &'static std::sync::Mutex<Vec<(SkillIndexCacheKey, std::sync::Arc<crate::p11_runtime::SkillIndex>)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Vec<(SkillIndexCacheKey, std::sync::Arc<crate::p11_runtime::SkillIndex>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn stat_stamp(path: &Path) -> (Option<u128>, u64) {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos());
+            (mtime, meta.len())
+        }
+        Err(_) => (None, 0),
+    }
+}
+
+/// 디렉터리 자체의 `mtime` + 최대 depth 2 하위 디렉터리 및 `SKILL.md` 파일의 `stat` 지문을 모은다.
+/// Windows NTFS 는 하위 파일 수정 시 상위 디렉터리 mtime 을 올리지 않으므로 `SKILL.md` stat 을 함께 본다.
+fn collect_skill_root_stamps(root: &Path, depth: usize, out: &mut Vec<(PathBuf, Option<u128>, u64)>) {
+    if !root.exists() {
+        out.push((root.to_path_buf(), None, 0));
+        return;
+    }
+    if root.is_file() {
+        let (m, l) = stat_stamp(root);
+        out.push((root.to_path_buf(), m, l));
+        return;
+    }
+    let (m, _) = stat_stamp(root);
+    let Ok(rd) = std::fs::read_dir(root) else {
+        out.push((root.to_path_buf(), m, 0));
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    out.push((root.to_path_buf(), m, entries.len() as u64));
+    for p in entries {
+        if is_symlink_or_junction(&p) {
+            continue;
+        }
+        if p.is_file() {
+            let is_skill_md = p
+                .file_name()
+                .map(|n| {
+                    let s = n.to_string_lossy();
+                    s.eq_ignore_ascii_case("SKILL.md") || s.ends_with(".md")
+                })
+                .unwrap_or(false);
+            if is_skill_md {
+                let (fm, fl) = stat_stamp(&p);
+                out.push((p, fm, fl));
+            }
+        } else if p.is_dir() && depth < 3 {
+            let skip = p
+                .file_name()
+                .map(|n| matches!(n.to_string_lossy().as_ref(), ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code"))
+                .unwrap_or(false);
+            if !skip {
+                collect_skill_root_stamps(&p, depth + 1, out);
+            }
+        }
+    }
+}
+
+fn compute_skill_index_cache_key(
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+) -> SkillIndexCacheKey {
+    let mut stamps = Vec::new();
+    // cwd 직속 SKILL.md 및 `load_skills_directory(cwd)`가 스캔하는 1단계 하위 폴더의 SKILL.md 스탬프.
+    if let Ok(rd) = std::fs::read_dir(cwd) {
+        let mut top: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        top.sort();
+        let (cm, _) = stat_stamp(cwd);
+        stamps.push((cwd.to_path_buf(), cm, top.len() as u64));
+        for p in top {
+            if is_symlink_or_junction(&p) {
+                continue;
+            }
+            if p.is_file()
+                && p.file_name()
+                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case("SKILL.md"))
+                    .unwrap_or(false)
+            {
+                let (fm, fl) = stat_stamp(&p);
+                stamps.push((p, fm, fl));
+            } else if p.is_dir() {
+                let skip = p
+                    .file_name()
+                    .map(|n| matches!(n.to_string_lossy().as_ref(), ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code"))
+                    .unwrap_or(false);
+                if !skip {
+                    let sub_skill = p.join("SKILL.md");
+                    if sub_skill.is_file() {
+                        let (fm, fl) = stat_stamp(&sub_skill);
+                        stamps.push((sub_skill, fm, fl));
+                    }
+                }
+            }
+        }
+    }
+    collect_skill_root_stamps(&cwd.join(".connect-code").join("skills"), 0, &mut stamps);
+    // GeneratedSkillStore::load 실제 경로: `.connect-code/skills-generated/index.json`
+    let gen_index = cwd.join(".connect-code").join("skills-generated").join("index.json");
+    let (gm, gl) = stat_stamp(&gen_index);
+    stamps.push((gen_index, gm, gl));
+    collect_skill_root_stamps(&cwd.join(".claude").join("skills"), 0, &mut stamps);
+    collect_skill_root_stamps(&cwd.join(".claude").join("plugins"), 0, &mut stamps);
+    collect_skill_root_stamps(&cwd.join(".connect-code").join("addons"), 0, &mut stamps);
+    let addons_json = cwd.join(".connect-code").join("claude-addons.json");
+    let (am, al) = stat_stamp(&addons_json);
+    stamps.push((addons_json.clone(), am, al));
+    // 등록된 외부 addon 경로도 스탬프에 포함.
+    if let Ok(raw) = std::fs::read_to_string(&addons_json) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(arr) = v.get("entries").and_then(|e| e.as_array()).or_else(|| v.as_array()) {
+                for entry in arr {
+                    if let Some(p) = entry.get("path").and_then(|x| x.as_str()) {
+                        collect_skill_root_stamps(&resolve(cwd, p), 0, &mut stamps);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(s) = settings {
+        if let Some(paths) = s.raw.get("skills").and_then(|sk| sk.get("paths")).and_then(|a| a.as_array()) {
+            for p in paths.iter().filter_map(|v| v.as_str()) {
+                collect_skill_root_stamps(&resolve(cwd, p), 0, &mut stamps);
+            }
+        }
+        if let Some(ppaths) = s.raw.pointer("/integrations/plugins/paths").and_then(|a| a.as_array()) {
+            for p in ppaths.iter().filter_map(|v| v.as_str()) {
+                collect_skill_root_stamps(&resolve(cwd, p), 0, &mut stamps);
+            }
+        }
+        if crate::claude_compat::auto_load_global_claude_plugins(&s.raw) {
+            if let Some(home) = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from)
+            {
+                collect_skill_root_stamps(&home.join(".claude").join("skills"), 0, &mut stamps);
+                collect_skill_root_stamps(&home.join(".claude").join("plugins"), 0, &mut stamps);
+            }
+        }
+    }
+    let bundled_root = crate::bundled_skills::root(settings);
+    if let Some(ref br) = bundled_root {
+        collect_skill_root_stamps(br, 0, &mut stamps);
+    }
+    let settings_sig = format!(
+        "skills={}|plugins={}|claude={}|bundled={:?}|env_b={:?}|env_d={:?}",
+        settings.and_then(|s| s.raw.get("skills")).map(|v| v.to_string()).unwrap_or_default(),
+        settings.and_then(|s| s.raw.pointer("/integrations/plugins")).map(|v| v.to_string()).unwrap_or_default(),
+        settings.and_then(|s| s.raw.pointer("/integrations/claudeCompat")).map(|v| v.to_string()).unwrap_or_default(),
+        bundled_root,
+        std::env::var("CONNECT_CODE_BUNDLED_SKILLS").ok(),
+        std::env::var("CONNECT_CODE_DATA_DIR").ok(),
+    );
+    SkillIndexCacheKey {
+        cwd: cwd.to_path_buf(),
+        settings_sig,
+        stamps,
+    }
+}
+
+/// 캐시된 활성 스킬 인덱스(`Arc<SkillIndex>`)를 반환한다.
+pub fn build_active_skill_index_cached(
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+) -> std::sync::Arc<crate::p11_runtime::SkillIndex> {
+    let key = compute_skill_index_cache_key(cwd, settings);
+    if let Ok(cache) = skill_index_cache().lock() {
+        if let Some((_, idx)) = cache.iter().find(|(k, _)| k == &key) {
+            return std::sync::Arc::clone(idx);
+        }
+    }
+    let built = std::sync::Arc::new(build_active_skill_index_uncached(cwd, settings));
+    if let Ok(mut cache) = skill_index_cache().lock() {
+        if let Some(pos) = cache.iter().position(|(k, _)| k.cwd == key.cwd && k.settings_sig == key.settings_sig) {
+            cache.remove(pos);
+        }
+        while cache.len() >= SKILL_INDEX_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((key, std::sync::Arc::clone(&built)));
+    }
+    built
+}
+
+/// 프로세스 내 스킬 인덱스 캐시를 즉시 무효화한다(데스크톱 스킬 편집·생성·삭제 직후 호출).
+pub fn invalidate_skill_index_cache() {
+    if let Ok(mut cache) = skill_index_cache().lock() {
+        cache.clear();
+    }
+}
+
+/// plan/07 §3.2: 데스크톱 `skills_view()`가 엔진과 동일한 `SkillIndexCache` + `parse_skill`
+/// 캐시를 공유하도록 모든(비활성 포함) 스킬 목록을 캐시 조회한다.
+pub fn build_desktop_skills_index_cached(
+    cwd: &Path,
+    cfg: &Value,
+    include_bundled: bool,
+    claude_home: Option<&Path>,
+) -> std::sync::Arc<crate::p11_runtime::SkillIndex> {
+    let mut stamps = Vec::new();
+    collect_skill_root_stamps(&cwd.join(".connect-code").join("skills"), 0, &mut stamps);
+    if let Some(paths) = cfg.get("skills").and_then(|sk| sk.get("paths")).and_then(|a| a.as_array()) {
+        for p in paths.iter().filter_map(|v| v.as_str()) {
+            collect_skill_root_stamps(&resolve(cwd, p), 0, &mut stamps);
+        }
+    }
+    let plugins_enabled = cfg
+        .pointer("/integrations/plugins/enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if plugins_enabled {
+        if let Some(ppaths) = cfg.pointer("/integrations/plugins/paths").and_then(|a| a.as_array()) {
+            for p in ppaths.iter().filter_map(|v| v.as_str()) {
+                collect_skill_root_stamps(&resolve(cwd, p), 0, &mut stamps);
+            }
+        }
+    }
+    let claude_compat_skills_on = cfg.pointer("/integrations/claudeCompat/enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+        && cfg.pointer("/integrations/claudeCompat/loadSkills").and_then(|v| v.as_bool()).unwrap_or(true);
+    let include_global = crate::claude_compat::auto_load_global_claude_plugins(cfg);
+    if claude_compat_skills_on {
+        collect_skill_root_stamps(&cwd.join(".claude").join("skills"), 0, &mut stamps);
+        collect_skill_root_stamps(&cwd.join(".claude").join("plugins"), 0, &mut stamps);
+        if include_global {
+            let home_opt = claude_home.map(PathBuf::from).or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .map(PathBuf::from)
+            });
+            if let Some(home) = home_opt {
+                collect_skill_root_stamps(&home.join(".claude").join("skills"), 0, &mut stamps);
+                collect_skill_root_stamps(&home.join(".claude").join("plugins"), 0, &mut stamps);
+            }
+        }
+    }
+    let bundled_root = if include_bundled && cfg.pointer("/skills/bundled").and_then(|v| v.as_bool()) != Some(false) {
+        crate::bundled_skills::root(None)
+    } else {
+        None
+    };
+    if let Some(ref br) = bundled_root {
+        collect_skill_root_stamps(br, 0, &mut stamps);
+    }
+    let settings_sig = format!(
+        "desktop_view|skills={}|plugins={}|claude={}|bundled={:?}|chome={:?}",
+        cfg.get("skills").and_then(|s| s.get("paths")).map(|v| v.to_string()).unwrap_or_default(),
+        cfg.pointer("/integrations/plugins").map(|v| v.to_string()).unwrap_or_default(),
+        cfg.pointer("/integrations/claudeCompat").map(|v| v.to_string()).unwrap_or_default(),
+        bundled_root,
+        claude_home,
+    );
+    let key = SkillIndexCacheKey {
+        cwd: cwd.to_path_buf(),
+        settings_sig,
+        stamps,
+    };
+    if let Ok(cache) = skill_index_cache().lock() {
+        if let Some((_, idx)) = cache.iter().find(|(k, _)| k == &key) {
+            return std::sync::Arc::clone(idx);
+        }
+    }
+
+    let mut index = crate::p11_runtime::SkillIndex::new();
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    fn add_file_for_view(
+        pb: &Path,
+        seen_paths: &mut std::collections::HashSet<String>,
+        idx: &mut crate::p11_runtime::SkillIndex,
+    ) {
+        let canon = std::fs::canonicalize(pb)
+            .unwrap_or_else(|_| pb.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase();
+        if !seen_paths.insert(canon) {
+            return;
+        }
+        if let Ok(raw) = std::fs::read_to_string(pb) {
+            if let Some(rec) = crate::p11_runtime::parse_skill(&raw, &pb.to_string_lossy()) {
+                idx.add(rec);
+            }
+        }
+    }
+    fn collect_dir_for_view(
+        dir: &Path,
+        depth: usize,
+        seen_paths: &mut std::collections::HashSet<String>,
+        idx: &mut crate::p11_runtime::SkillIndex,
+    ) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case("SKILL.md"))
+                    .unwrap_or(false)
+            {
+                add_file_for_view(&p, seen_paths, idx);
+            } else if p.is_dir() {
+                collect_dir_for_view(&p, depth + 1, seen_paths, idx);
+            }
+        }
+    }
+
+    let mut roots: Vec<PathBuf> = vec![cwd.join(".connect-code").join("skills")];
+    if let Some(paths) = cfg.get("skills").and_then(|sk| sk.get("paths")).and_then(|a| a.as_array()) {
+        for p in paths.iter().filter_map(|v| v.as_str()) {
+            roots.push(resolve(cwd, p));
+        }
+    }
+    if plugins_enabled {
+        if let Some(ppaths) = cfg.pointer("/integrations/plugins/paths").and_then(|a| a.as_array()) {
+            let resolved_paths: Vec<PathBuf> = ppaths
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|p| resolve(cwd, p))
+                .collect();
+            let mut loader = crate::plugin::PluginLoader::new();
+            for plugin in loader.load(&resolved_paths).loaded {
+                if !plugin.skill_paths.is_empty() {
+                    for sp in plugin.skill_paths {
+                        roots.push(PathBuf::from(sp));
+                    }
+                } else if let Some(root) = plugin.root_directory {
+                    roots.push(Path::new(&root).join("skills"));
+                }
+            }
+        }
+    }
+    for root in roots {
+        if root.is_file() {
+            add_file_for_view(&root, &mut seen_paths, &mut index);
+        } else if root.is_dir() {
+            collect_dir_for_view(&root, 0, &mut seen_paths, &mut index);
+        }
+    }
+    if claude_compat_skills_on {
+        for rec in crate::claude_compat::discover_claude_skills_scoped(cwd, claude_home, include_global) {
+            let p = PathBuf::from(&rec.path);
+            let canon = std::fs::canonicalize(&p)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .to_lowercase();
+            if seen_paths.insert(canon) {
+                index.add(rec);
+            }
+        }
+    }
+    if let Some(ref br) = bundled_root {
+        let known: std::collections::HashSet<String> = index
+            .list()
+            .iter()
+            .map(|r| r.name.trim().to_lowercase())
+            .collect();
+        let mut bundled_idx = crate::p11_runtime::SkillIndex::new();
+        collect_dir_for_view(br, 0, &mut seen_paths, &mut bundled_idx);
+        for rec in bundled_idx.list() {
+            if !known.contains(&rec.name.trim().to_lowercase()) {
+                index.add(rec.clone());
+            }
+        }
+    }
+
+    let built = std::sync::Arc::new(index);
+    if let Ok(mut cache) = skill_index_cache().lock() {
+        if let Some(pos) = cache.iter().position(|(k, _)| k.cwd == key.cwd && k.settings_sig == key.settings_sig) {
+            cache.remove(pos);
+        }
+        while cache.len() >= SKILL_INDEX_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((key, std::sync::Arc::clone(&built)));
+    }
+    built
+}
+
+/// plan/02 §3 B.1: 2 MiB 초과 대용량 파일의 `offset`/`limit` 구간을 전체 메모리 적재 없이
+/// `BufReader` 단일 패스로 읽어 반환한다. UTF-16 BOM 이 감지되면 `None` 을 돌려 기존 디코더로 폴백한다.
+#[allow(clippy::too_many_arguments)]
+fn try_read_file_streaming_slice(
+    p: &Path,
+    path: &str,
+    offset: usize,
+    limit: Option<usize>,
+    file_len: u64,
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+    index_read_file_inline: bool,
+) -> Option<ToolOutcome> {
+    use sha2::Digest;
+    use std::io::{BufRead, Read};
+
+    let mut file = std::fs::File::open(p).ok()?;
+    let mut head = [0u8; 4];
+    let n = file.read(&mut head).ok()?;
+    // UTF-16 LE/BE BOM 감지 시 기존 decode_file_with_meta 경로로 폴백
+    if n >= 2 && ((head[0] == 0xFF && head[1] == 0xFE) || (head[0] == 0xFE && head[1] == 0xFF)) {
+        return None;
+    }
+    let has_utf8_bom = n >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF;
+    let encoding = if has_utf8_bom { "utf-8-bom" } else { "utf-8" };
+
+    // 처음으로 되감고 단일 패스로 라인 스킵/수집 + (10MiB 이하일 때만) SHA-256 계산
+    let file = std::fs::File::open(p).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let context_store_on = settings
+        .map(|s| {
+            s.raw
+                .get("contextStore")
+                .and_then(|c| c.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        })
+        .unwrap_or(false);
+    let mut hasher = if context_store_on && file_len <= 10 * 1024 * 1024 {
+        Some(sha2::Sha256::new())
+    } else {
+        None
+    };
+
+    let start_idx = offset.saturating_sub(1);
+    let end_idx = limit.map(|l| start_idx.saturating_add(l));
+    let mut total_lines: usize = 0;
+    let mut collected: Vec<String> = Vec::new();
+    let mut saw_crlf = false;
+    let mut saw_lf = false;
+    let mut lossy = false;
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+
+    loop {
+        raw_buf.clear();
+        let read_n = match reader.read_until(b'\n', &mut raw_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => return Some(ToolOutcome::err(format!("read failed: {e}"), json!({ "path": path }))),
+        };
+        if let Some(ref mut h) = hasher {
+            h.update(&raw_buf[..read_n]);
+        }
+        let mut slice = &raw_buf[..read_n];
+        if total_lines == 0 && has_utf8_bom && slice.len() >= 3 {
+            slice = &slice[3..];
+        }
+        if slice.ends_with(b"\r\n") {
+            saw_crlf = true;
+            slice = &slice[..slice.len() - 2];
+        } else if slice.ends_with(b"\n") {
+            saw_lf = true;
+            slice = &slice[..slice.len() - 1];
+        }
+        let in_window = total_lines >= start_idx && end_idx.map(|e| total_lines < e).unwrap_or(true);
+        if in_window {
+            match std::str::from_utf8(slice) {
+                Ok(s) => collected.push(s.to_string()),
+                Err(_) => {
+                    lossy = true;
+                    collected.push(String::from_utf8_lossy(slice).into_owned());
+                }
+            }
+        }
+        total_lines += 1;
+    }
+
+    let line_ending = if saw_crlf && !saw_lf { "crlf" } else { "lf" };
+    let actual_end = start_idx + collected.len();
+    let truncated = actual_end < total_lines;
+    let next_offset: Value = if truncated { json!(actual_end + 1) } else { Value::Null };
+    let content = collected.join("\n");
+    let fp = hasher.map(|h| format!("{:x}", h.finalize()));
+
+    let mut res = json!({
+        "path": path,
+        "content": content,
+        "totalLines": total_lines,
+        "truncated": truncated,
+        "nextOffset": next_offset,
+        "encoding": encoding,
+        "lineEnding": line_ending,
+        "lossy": lossy,
+    });
+    if lossy {
+        res["warning"] = json!("일부 바이트를 손실 없이 디코딩할 수 없었습니다(비UTF-8/손상 바이트).");
+    }
+    if let Some(ref fp_hex) = fp {
+        res["fingerprint"] = json!(fp_hex);
+    }
+    let msg = if lossy {
+        format!("read {} of {} lines (warning: lossy decode)", collected.len(), total_lines)
+    } else {
+        format!("read {} of {} lines", collected.len(), total_lines)
+    };
+    let outcome = ToolOutcome::ok(msg, res);
+    if index_read_file_inline {
+        if let Some(fp_hex) = fp {
+            if let Ok(store) = crate::context_store::ContextStore::open(cwd) {
+                let _ = store.store_file_fact(path, &fp_hex, &content);
+            }
+        }
+    }
+    Some(outcome)
+}
+
+/// plan/01 §3.3: `apply_agent_merge` 실행기 — `spawn_blocking` 워커에서 호출되며 `cancel_rx` 가
+/// 켜지면 최대 20초 백그라운드 위임 대기 루프를 즉시 탈출한다.
+pub fn dispatch_apply_agent_merge_with_cancel(
+    input: &Value,
+    cwd: &Path,
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> ToolOutcome {
+    let ids: Vec<String> = input["task_ids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let all = input["all"].as_bool().unwrap_or(false);
+    if ids.is_empty() && !all {
+        return ToolOutcome::err(
+            "Provide task_ids (array) of completed agent tasks to merge, or all=true.",
+            json!({}),
+        );
+    }
+    let load_branches = |ids: &[String]| -> Vec<crate::p13_merge::BranchChanges> {
+        crate::p18_compact::ParallelAgentTaskStore::load(cwd)
+            .list()
+            .iter()
+            .filter(|t| t.status == "completed")
+            .filter(|t| all || ids.iter().any(|i| i == &t.id))
+            .map(|t| crate::p13_merge::BranchChanges {
+                branch: format!("connect-medit/{}", t.id),
+                task_id: t.id.clone(),
+                files: t.effective_changed_paths().to_vec(),
+                depends_on: t.depends_on.clone(),
+            })
+            .collect()
+    };
+    let mut branches = load_branches(&ids);
+    let mut pending: Vec<String> = Vec::new();
+    if !all {
+        pending = ids
+            .iter()
+            .filter(|i| !branches.iter().any(|b| &b.task_id == *i))
+            .cloned()
+            .collect();
+        if !pending.is_empty() && running_background_jobs() > 0 {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !pending.is_empty() && running_background_jobs() > 0 && Instant::now() < deadline {
+                if cancel_rx.map(|rx| *rx.borrow()).unwrap_or(false) {
+                    return ToolOutcome::err("사용자가 실행을 중지했습니다.", json!({ "aborted": true, "pending": pending }));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                branches = load_branches(&ids);
+                pending = ids
+                    .iter()
+                    .filter(|i| !branches.iter().any(|b| &b.task_id == *i))
+                    .cloned()
+                    .collect();
+            }
+        }
+    }
+    if branches.is_empty() {
+        let mut result = json!({ "merged": [], "failed": [] });
+        if !pending.is_empty() {
+            result["pending"] = json!(pending);
+        }
+        let message = if pending.is_empty() {
+            "No matching completed agent tasks to merge.".to_string()
+        } else {
+            format!(
+                "No matching completed agent tasks to merge yet — still running: {}. Call apply_agent_merge again once it finishes.",
+                pending.join(", ")
+            )
+        };
+        return ToolOutcome::ok(message, result);
+    }
+    let tree = if crate::p13_merge::is_git_repo_in(cwd) {
+        match crate::p13_merge::execute_git_status_in(Some(cwd)) {
+            Ok(files) => crate::p13_merge::TreeStatus { modified_files: files },
+            Err(e) => return ToolOutcome::err(e, json!({})),
+        }
+    } else {
+        crate::p13_merge::TreeStatus { modified_files: vec![] }
+    };
+    let mut r = crate::p13_merge::apply_agent_merge_in(Some(cwd), &tree, &branches, &ids, all);
+    let ok = r["ok"].as_bool().unwrap_or(false);
+    if !pending.is_empty() {
+        r["pending"] = json!(pending);
+    }
+    let skipped_non_git = r["skipped"].as_str() == Some("workspace is not a git repo");
+    if skipped_non_git {
+        let dir = cwd.join(".connect-code").join("worktrees");
+        r["warning"] = json!(non_git_delegate_warning(&dir.to_string_lossy()));
+    }
+    let pending_suffix = if pending.is_empty() {
+        String::new()
+    } else {
+        format!(" (still running, call again later: {})", pending.join(", "))
+    };
+    let message = if skipped_non_git {
+        format!("apply_agent_merge: nothing merged — {}", r["warning"].as_str().unwrap_or(""))
+    } else if ok {
+        format!(
+            "apply_agent_merge: merged {} / failed {}{pending_suffix}",
+            r["merged"].as_array().map(|a| a.len()).unwrap_or(0),
+            r["failed"].as_array().map(|a| a.len()).unwrap_or(0),
+        )
+    } else {
+        format!("apply_agent_merge 거절: {}", r["reason"].as_str().unwrap_or(""))
+    };
+    ToolOutcome { ok, result: r, message, policy_denied: None }
+}
+
 /// 워크스페이스 · `.connect-code/skills` · 설정 `skills.paths` 를 스캔하고 `skills.disabled` 를 제외한 활성 스킬 인덱스 생성.
 pub fn build_active_skill_index(
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+) -> crate::p11_runtime::SkillIndex {
+    (*build_active_skill_index_cached(cwd, settings)).clone()
+}
+
+fn build_active_skill_index_uncached(
     cwd: &Path,
     settings: Option<&crate::config::Settings>,
 ) -> crate::p11_runtime::SkillIndex {
@@ -4430,25 +5172,16 @@ pub fn is_symlink_or_junction(path: &Path) -> bool {
 const WALK_MAX_DEPTH: usize = 64;
 const WALK_MAX_FILES: usize = 200_000;
 
-/// 디렉터리 순회 — 빌드/버전 폴더 스킵.
-fn walk_files(root: &Path, out: &mut Vec<PathBuf>) {
-    walk_files_bounded(root, out, 0);
-}
-
-/// plan/04 §3.1(2026-12-05): 수동 재귀 `std::fs::read_dir`를 `ignore::WalkBuilder`로 바꿔
-/// `.gitignore`/`.git/info/exclude`가 가리키는 디렉터리(사용자가 직접 추가한 `.venv`/
-/// `__pycache__`/커스텀 캐시 폴더 등)도 하드코딩 6개 이름처럼 걸러낸다 — `grep`/`glob`이
-/// `node_modules`/`.venv` 같은 대형 트리를 훑지 않는다(doc02 §A.3의 `undo.rs` 쪽과 같은 전환).
-/// `depth` 파라미터는 과거 재귀 구현의 흔적이라 더는 쓰지 않는다(시그니처만 유지해 호출부를
-/// 그대로 둔다).
-fn walk_files_bounded(root: &Path, out: &mut Vec<PathBuf>, _depth: usize) {
-    let walker = ignore::WalkBuilder::new(root)
-        .hidden(false)
+fn workspace_walk_builder(root: &Path) -> ignore::WalkBuilder {
+    let mut b = ignore::WalkBuilder::new(root);
+    b.hidden(false)
         .git_ignore(true)
         .git_global(false)
         .git_exclude(true)
         .require_git(false)
         .follow_links(false)
+        .add_custom_ignore_filename(".connectignore")
+        .add_custom_ignore_filename(".qwenignore")
         .max_depth(Some(WALK_MAX_DEPTH))
         .filter_entry(|e| {
             e.depth() == 0
@@ -4456,171 +5189,212 @@ fn walk_files_bounded(root: &Path, out: &mut Vec<PathBuf>, _depth: usize) {
                     e.file_name().to_string_lossy().as_ref(),
                     ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code"
                 )
-        })
-        .build();
-    for result in walker {
-        if out.len() >= WALK_MAX_FILES {
-            return;
-        }
-        let Ok(entry) = result else { continue };
-        if entry.depth() == 0 {
-            continue;
-        }
-        let path = entry.path();
-        // SH-04: Windows Junction 은 `path_is_symlink()`로 안 잡힌다 — 둘 다 걸러낸다.
-        if entry.path_is_symlink() || is_symlink_or_junction(path) {
-            continue;
-        }
-        let Some(ft) = entry.file_type() else { continue };
-        if !ft.is_file() {
-            continue;
-        }
-        out.push(path.to_path_buf());
-    }
+        });
+    b
 }
 
-/// glob 매칭 — `**/`(0개 이상 디렉터리), `*`, `?`, `{a,b}` 중괄호 전개 지원 (`BUG-011`).
+/// plan/04 §3.1: `globset` 선형 DFA 기반 글롭 세트 컴파일러 (`O(2^n)` 재귀 백트래킹 및
+/// 지수 중괄호 전개 제거 — 중첩 `{a,{b,c}}` 포함 `globset` 네이티브 DFA가 직접 처리).
 /// 패턴에 `/` 나 `**` 가 없으면 파일명 또는 전체 경로(`*.txt` → `sub/b.txt`)를 매칭해 기존 규약과 호환한다.
-fn glob_match(pattern: &str, path: &str) -> bool {
+fn compile_glob_set(pattern: &str) -> Result<globset::GlobSet, String> {
     let pat = pattern.trim().replace('\\', "/");
     let pat = pat.trim_start_matches("./");
-    let target = path.replace('\\', "/");
-    let target = target.trim_start_matches("./");
-    for expanded in expand_glob_braces(pat) {
-        if glob_match_single(&expanded, target) {
-            return true;
+    let mut builder = globset::GlobSetBuilder::new();
+    let mut add = |p: &str| -> Result<(), String> {
+        let g = globset::GlobBuilder::new(p)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        builder.add(g);
+        Ok(())
+    };
+    if !pat.contains('/') && !pat.contains("**") {
+        add(pat)?;
+        add(&format!("**/{pat}"))?;
+    } else {
+        add(pat)?;
+        if let Some(stripped) = pat.strip_prefix("**/") {
+            add(stripped)?;
         }
     }
-    false
+    builder.build().map_err(|e| e.to_string())
 }
 
-fn expand_glob_braces(pattern: &str) -> Vec<String> {
-    if let (Some(open), Some(close_rel)) = (pattern.find('{'), pattern[pattern.find('{').unwrap_or(0)..].find('}')) {
-        let close = open + close_rel;
-        let prefix = &pattern[..open];
-        let inner = &pattern[open + 1..close];
-        let suffix = &pattern[close + 1..];
-        let mut out = Vec::new();
-        for part in inner.split(',') {
-            let combined = format!("{prefix}{part}{suffix}");
-            out.extend(expand_glob_braces(&combined));
+const REGEX_CACHE_CAP: usize = 64;
+
+fn cached_regex(pattern: &str, case_sensitive: bool) -> Result<regex::Regex, String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(String, bool, regex::Regex)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((_, _, re)) = guard
+            .iter()
+            .find(|(p, cs, _)| p == pattern && *cs == case_sensitive)
+        {
+            return Ok(re.clone());
         }
-        return out;
     }
-    vec![pattern.to_string()]
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= REGEX_CACHE_CAP {
+            guard.remove(0);
+        }
+        guard.push((pattern.to_string(), case_sensitive, re.clone()));
+    }
+    Ok(re)
 }
 
-fn glob_match_single(pattern: &str, path: &str) -> bool {
-    if !pattern.contains('/') && !pattern.contains("**") {
-        // 단일 segment 패턴 (`*.txt`, `Cargo.*`)은 전체 경로 또는 basename에 매칭.
-        let basename = path.rsplit('/').next().unwrap_or(path);
-        return wildcard_match(pattern, basename) || wildcard_match(pattern, path);
+/// 단일 파일 grep 헬퍼 — `grep_workspace_in` 의 단일 파일 및 병렬 워커 공용.
+fn grep_single_file(
+    cwd: &Path,
+    f: &Path,
+    re: &regex::Regex,
+    remaining: usize,
+) -> Option<Vec<(String, usize, String)>> {
+    let meta = std::fs::metadata(f).ok()?;
+    if meta.len() > 1_000_000 {
+        return None;
     }
-    let p_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let s_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    fn match_segs(p: &[&str], s: &[&str]) -> bool {
-        match (p.first(), s.first()) {
-            (None, None) => true,
-            (Some(&"**"), _) => {
-                match_segs(&p[1..], s) || (!s.is_empty() && match_segs(p, &s[1..]))
+    let data = std::fs::read(f).ok()?;
+    // UTF-16 BOM이 없는 파일에서만 null-byte 바이너리 스킵.
+    let is_u16 = data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]);
+    if !is_u16 && data.iter().take(8192).any(|&b| b == 0) {
+        return None;
+    }
+    // plan/04 §3.1 UTF-8 빠른 경로 — BOM 없는 순수 UTF-8 파일(대다수)은
+    // `decode_file_with_meta`의 인코딩 판별·CRLF/LF 스캔을 건너뛰고 그대로 쓴다.
+    let is_plain_utf8 = !is_u16
+        && !data.starts_with(&[0xEF, 0xBB, 0xBF])
+        && std::str::from_utf8(&data).is_ok();
+    let text = if is_plain_utf8 {
+        String::from_utf8(data).unwrap_or_default()
+    } else {
+        match decode_file_with_meta(&data) {
+            Ok(d) => d.text,
+            Err(_) => String::from_utf8_lossy(&data).into_owned(),
+        }
+    };
+    let rel = f
+        .strip_prefix(cwd)
+        .unwrap_or(f)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut hits = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if re.is_match(line) {
+            hits.push((rel.clone(), i + 1, line.to_string()));
+            if hits.len() >= remaining {
+                break;
             }
-            (Some(ps), Some(ss)) => wildcard_match(ps, ss) && match_segs(&p[1..], &s[1..]),
-            _ => false,
         }
     }
-    match_segs(&p_segs, &s_segs)
+    Some(hits)
 }
 
-fn wildcard_match(pat: &str, text: &str) -> bool {
-    let p = pat.as_bytes();
-    let s = text.as_bytes();
-    fn wm(p: &[u8], s: &[u8]) -> bool {
-        match (p.first(), s.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => p[1..].is_empty() || wm(&p[1..], s) || (!s.is_empty() && wm(p, &s[1..])),
-            (Some(c), Some(sc)) if *c == b'?' || *c == *sc => wm(&p[1..], &s[1..]),
-            _ => false,
-        }
-    }
-    wm(p, s)
-}
-
-/// 워크스페이스 정규식 텍스트 검색 (`BUG-011`) — 200개 상한, 바이너리·대형 파일 스킵, 인코딩 보존 디코딩.
+/// 워크스페이스 정규식 텍스트 검색 (`BUG-011` + plan/04 §3.1) — 병렬 워커 + 200개 상한 조기 종료 + 정규식 캐시.
 fn grep_workspace_in(
     cwd: &Path,
     root: &Path,
     pattern: &str,
     case_sensitive: bool,
 ) -> Result<(Vec<Value>, usize, bool), String> {
-    let re = regex::RegexBuilder::new(pattern)
-        .case_insensitive(!case_sensitive)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut files: Vec<PathBuf> = Vec::new();
+    const MAX_MATCHES: usize = 200;
+    let re = cached_regex(pattern, case_sensitive)?;
     if root.is_file() {
-        files.push(root.to_path_buf());
-    } else {
-        walk_files(root, &mut files);
-    }
-    let mut matches: Vec<Value> = Vec::new();
-    let mut scanned = 0usize;
-    let mut truncated = false;
-    for f in &files {
-        if matches.len() >= 200 {
-            truncated = true;
-            break;
-        }
-        let meta = match std::fs::metadata(f) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.len() > 1_000_000 {
-            continue;
-        }
-        let data = match std::fs::read(f) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        // UTF-16 BOM이 없는 파일에서만 null-byte 바이너리 스킵.
-        let is_u16 = data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]);
-        if !is_u16 && data.iter().take(8192).any(|&b| b == 0) {
-            continue;
-        }
-        // plan/04 §3.1(2026-12-05) UTF-8 빠른 경로 — BOM 없는 순수 UTF-8 파일(대다수)은
-        // `decode_file_with_meta`의 인코딩 판별·CRLF/LF 스캔을 건너뛰고 그대로 쓴다.
-        let is_plain_utf8 = !is_u16
-            && !data.starts_with(&[0xEF, 0xBB, 0xBF])
-            && std::str::from_utf8(&data).is_ok();
-        let text = if is_plain_utf8 {
-            // 바로 위에서 `from_utf8`로 유효성을 확인했으니 반드시 성공한다.
-            String::from_utf8(data).unwrap_or_default()
-        } else {
-            match decode_file_with_meta(&data) {
-                Ok(d) => d.text,
-                Err(_) => String::from_utf8_lossy(&data).into_owned(),
+        let mut matches = Vec::new();
+        let mut scanned = 0usize;
+        let mut truncated = false;
+        if let Some(hits) = grep_single_file(cwd, root, &re, MAX_MATCHES + 1) {
+            scanned = 1;
+            if hits.len() > MAX_MATCHES {
+                truncated = true;
             }
-        };
-        let rel = f
-            .strip_prefix(cwd)
-            .unwrap_or(f.as_path())
-            .to_string_lossy()
-            .replace('\\', "/");
-        scanned += 1;
-        for (i, line) in text.lines().enumerate() {
-            if re.is_match(line) {
-                matches.push(json!({
-                    "path": rel,
-                    "line": i + 1,
-                    "text": line,
-                }));
-                if matches.len() >= 200 {
-                    truncated = true;
-                    break;
+            for (rel, line_no, text) in hits.into_iter().take(MAX_MATCHES) {
+                matches.push(json!({ "path": rel, "line": line_no, "text": text }));
+            }
+        }
+        return Ok((matches, scanned, truncated));
+    }
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2);
+    let mut builder = workspace_walk_builder(root);
+    builder.threads(threads);
+
+    let match_count = AtomicUsize::new(0);
+    let scanned = AtomicUsize::new(0);
+    let truncated = AtomicBool::new(false);
+    let collected: std::sync::Mutex<Vec<(String, usize, String)>> = std::sync::Mutex::new(Vec::new());
+
+    builder.build_parallel().run(|| {
+        let re = re.clone();
+        let cwd = cwd.to_path_buf();
+        let match_count = &match_count;
+        let scanned = &scanned;
+        let truncated = &truncated;
+        let collected = &collected;
+        Box::new(move |entry_res| {
+            if match_count.load(Ordering::Relaxed) > MAX_MATCHES {
+                truncated.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
+            let Ok(entry) = entry_res else {
+                return ignore::WalkState::Continue;
+            };
+            if entry.depth() == 0 {
+                return ignore::WalkState::Continue;
+            }
+            let path = entry.path();
+            if entry.path_is_symlink() || is_symlink_or_junction(path) {
+                return ignore::WalkState::Continue;
+            }
+            let Some(ft) = entry.file_type() else {
+                return ignore::WalkState::Continue;
+            };
+            if !ft.is_file() {
+                return ignore::WalkState::Continue;
+            }
+            let cur = match_count.load(Ordering::Relaxed);
+            if cur > MAX_MATCHES {
+                truncated.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
+            // 정확히 MAX_MATCHES 건일 때 `truncated: false`를 보장하기 위해 +1 까지 한 건 더 탐색한다.
+            let remain = (MAX_MATCHES + 1).saturating_sub(cur);
+            if let Some(hits) = grep_single_file(&cwd, path, &re, remain) {
+                scanned.fetch_add(1, Ordering::Relaxed);
+                let hits_len = hits.len();
+                if hits_len > 0 {
+                    let prev = match_count.fetch_add(hits_len, Ordering::Relaxed);
+                    if prev + hits_len > MAX_MATCHES {
+                        truncated.store(true, Ordering::Relaxed);
+                    }
+                    if let Ok(mut guard) = collected.lock() {
+                        guard.extend(hits);
+                    }
+                    if prev + hits_len > MAX_MATCHES {
+                        return ignore::WalkState::Quit;
+                    }
                 }
             }
-        }
-    }
-    Ok((matches, scanned, truncated))
+            ignore::WalkState::Continue
+        })
+    });
+
+    let mut rows = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let is_trunc = truncated.load(Ordering::Relaxed) || rows.len() > MAX_MATCHES;
+    let matches: Vec<Value> = rows
+        .into_iter()
+        .take(MAX_MATCHES)
+        .map(|(rel, line_no, text)| json!({ "path": rel, "line": line_no, "text": text }))
+        .collect();
+    Ok((matches, scanned.load(Ordering::Relaxed), is_trunc))
 }
 
 /// 패치의 대상 파일 — `+++ ` 줄에서.
@@ -6960,6 +7734,166 @@ pub(crate) mod tests {
         );
         assert!(!out.ok);
         assert!(out.message.contains("allowNonGit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_dfa_avoids_exponential_backtracking_on_pathological_pattern() {
+        let gs = compile_glob_set("*a*a*a*a*a*a*a*a*b").expect("compile globset");
+        let target = format!("{}.txt", "a".repeat(80));
+        let started = std::time::Instant::now();
+        assert!(!gs.is_match(&target));
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn parallel_grep_early_exits_at_match_cap_with_deterministic_order() {
+        let dir = ws();
+        for i in 0..15 {
+            let body: String = (0..30).map(|l| format!("NEEDLE_TOK file_{i:02} line_{l:02}\n")).collect();
+            std::fs::write(dir.join(format!("f_{i:02}.txt")), body).unwrap();
+        }
+        let out = execute(
+            "grep",
+            &json!({ "pattern": "NEEDLE_TOK" }),
+            &dir,
+            PermissionMode::ReadOnly,
+            None,
+        );
+        assert!(out.ok);
+        let matches = out.result["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 200);
+        // 정렬 결정성 확인: (path, line) 오름차순
+        for win in matches.windows(2) {
+            let a = (win[0]["path"].as_str().unwrap(), win[0]["line"].as_u64().unwrap());
+            let b = (win[1]["path"].as_str().unwrap(), win[1]["line"].as_u64().unwrap());
+            assert!(a <= b, "matches must be deterministically sorted: {a:?} > {b:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skill_index_cache_hits_and_invalidates_on_skill_file_change() {
+        let dir = ws();
+        let skill_dir = dir.join(".connect-code").join("skills").join("demo-cache");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        std::fs::write(&skill_md, "---\nname: demo-cache\ndescription: v1\n---\nbody v1").unwrap();
+
+        let idx1 = build_active_skill_index_cached(&dir, None);
+        let idx2 = build_active_skill_index_cached(&dir, None);
+        assert!(std::sync::Arc::ptr_eq(&idx1, &idx2), "unchanged skill tree must hit Arc cache");
+        assert_eq!(idx1.list().iter().find(|r| r.name == "demo-cache").unwrap().description, "v1");
+
+        // 파일 크기/내용 변경 시 즉시 무효화되어 v2를 읽어야 한다.
+        std::fs::write(&skill_md, "---\nname: demo-cache\ndescription: v2-updated-longer\n---\nbody v2").unwrap();
+        let idx3 = build_active_skill_index_cached(&dir, None);
+        assert!(!std::sync::Arc::ptr_eq(&idx1, &idx3), "modified SKILL.md must invalidate cache");
+        assert_eq!(
+            idx3.list().iter().find(|r| r.name == "demo-cache").unwrap().description,
+            "v2-updated-longer"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_supports_nested_braces_and_exact_200_grep_is_not_truncated() {
+        let gs = compile_glob_set("src/{a,{b,c}}.rs").expect("native globset nested braces");
+        assert!(gs.is_match("src/a.rs"));
+        assert!(gs.is_match("src/b.rs"));
+        assert!(gs.is_match("src/c.rs"));
+        assert!(!gs.is_match("src/d.rs"));
+
+        let dir = ws();
+        let body: String = (0..200).map(|i| format!("EXACT200_TOKEN line {i}\n")).collect();
+        std::fs::write(dir.join("exact.txt"), body).unwrap();
+        let out = execute(
+            "grep",
+            &json!({ "pattern": "EXACT200_TOKEN" }),
+            &dir,
+            PermissionMode::ReadOnly,
+            None,
+        );
+        assert!(out.ok);
+        assert_eq!(out.result["matches"].as_array().unwrap().len(), 200);
+        assert_eq!(out.result["truncated"], false, "exactly 200 matches must not report truncated=true");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skill_index_cache_invalidates_on_cwd_subdir_and_generated_skills() {
+        let dir = ws();
+        let sub_skill = dir.join("top-skill");
+        std::fs::create_dir_all(&sub_skill).unwrap();
+        let sub_md = sub_skill.join("SKILL.md");
+        std::fs::write(&sub_md, "---\nname: top-skill\ndescription: init\n---\nbody").unwrap();
+
+        let idx1 = build_active_skill_index_cached(&dir, None);
+        assert_eq!(idx1.list().iter().find(|r| r.name == "top-skill").unwrap().description, "init");
+
+        std::fs::write(&sub_md, "---\nname: top-skill\ndescription: updated-sub\n---\nbody").unwrap();
+        let idx2 = build_active_skill_index_cached(&dir, None);
+        assert!(!std::sync::Arc::ptr_eq(&idx1, &idx2), "editing cwd/<subdir>/SKILL.md must invalidate cache");
+        assert_eq!(idx2.list().iter().find(|r| r.name == "top-skill").unwrap().description, "updated-sub");
+
+        // skills-generated/index.json 변경도 캐시 무효화
+        let gen_dir = dir.join(".connect-code").join("skills-generated");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        let gen_idx = gen_dir.join("index.json");
+        std::fs::write(
+            &gen_idx,
+            r#"[{"id":"g1","name":"gen-skill","description":"promoted","body":"hello","status":"promoted"}]"#,
+        )
+        .unwrap();
+        let idx3 = build_active_skill_index_cached(&dir, None);
+        assert!(!std::sync::Arc::ptr_eq(&idx2, &idx3), "creating skills-generated/index.json must invalidate cache");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_file_streams_large_file_slice_accurately() {
+        let dir = ws();
+        let big = dir.join("large.log");
+        // > 2 MiB (each line ~100 bytes * 24,000 lines ≈ 2.4 MiB)
+        let mut buf = String::with_capacity(2_500_000);
+        for i in 1..=24_000 {
+            buf.push_str(&format!("line-{i:05}: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"));
+        }
+        std::fs::write(&big, &buf).unwrap();
+        assert!(std::fs::metadata(&big).unwrap().len() > 2 * 1024 * 1024);
+
+        let out = execute(
+            "read_file",
+            &json!({ "path": "large.log", "offset": 12000, "limit": 3 }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "streamed read_file failed: {}", out.message);
+        assert_eq!(out.result["totalLines"], 24_000);
+        assert_eq!(out.result["truncated"], true);
+        assert_eq!(out.result["nextOffset"], 12003);
+        let content = out.result["content"].as_str().unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("line-12000:"));
+        assert!(lines[2].starts_with("line-12002:"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_skills_index_cache_hits_and_invalidates() {
+        let dir = ws();
+        let sdir = dir.join(".connect-code").join("skills").join("alpha");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(sdir.join("SKILL.md"), "---\nname: alpha\ndescription: d1\n---\nbody1").unwrap();
+        let cfg = json!({});
+        let i1 = build_desktop_skills_index_cached(&dir, &cfg, false, Some(&dir));
+        let i2 = build_desktop_skills_index_cached(&dir, &cfg, false, Some(&dir));
+        assert!(std::sync::Arc::ptr_eq(&i1, &i2), "unchanged desktop skills view must reuse Arc cache");
+        invalidate_skill_index_cache();
+        let i3 = build_desktop_skills_index_cached(&dir, &cfg, false, Some(&dir));
+        assert!(!std::sync::Arc::ptr_eq(&i2, &i3), "invalidate_skill_index_cache must drop cached Arc");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

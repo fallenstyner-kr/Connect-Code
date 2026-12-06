@@ -19,6 +19,26 @@ pub fn estimate_tokens(text: &str) -> u64 {
     let mut ascii_plain = 0u64;
     let mut dense_ascii = 0u64;
     let mut non_ascii = 0u64;
+    // plan/03 §3.4: 순수 ASCII(영문 코드/JSON 대다수)는 UTF-8 char 디코딩 없이 바이트 루프로 고속 추정.
+    if text.is_ascii() {
+        let mut any_non_ws = false;
+        for &b in text.as_bytes() {
+            if b.is_ascii_alphabetic() || matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                if !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                    any_non_ws = true;
+                }
+                ascii_plain += 1;
+            } else if b.is_ascii_digit() || b.is_ascii_punctuation() {
+                any_non_ws = true;
+                dense_ascii += 1;
+            } else {
+                any_non_ws = true;
+                non_ascii += 1;
+            }
+        }
+        let est = (ascii_plain / 4) + ((dense_ascii + 1) / 2) + non_ascii;
+        return est.max(if any_non_ws { 1 } else { 0 });
+    }
     for ch in text.chars() {
         if ch.is_ascii_alphabetic() || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
             ascii_plain += 1;
@@ -48,7 +68,7 @@ pub fn count_value_tokens(v: &Value) -> u64 {
     match v {
         Value::Null => 1,
         Value::Bool(_) => 1,
-        Value::Number(n) => estimate_tokens(&n.to_string()),
+        Value::Number(_) => 2,
         Value::String(s) => estimate_tokens(s) + 1,
         Value::Array(arr) => 1 + arr.iter().map(count_value_tokens).sum::<u64>(),
         Value::Object(map) => {
@@ -113,6 +133,9 @@ pub struct TokenCalibration {
     pub samples: u32,
     #[serde(default)]
     pub key_digest: String,
+    /// plan/05 §3.3: 마지막으로 디스크에 기록한 비율(불필요한 매 턴 디스크 쓰기 억제용).
+    #[serde(skip)]
+    last_saved_ratio: Option<f64>,
 }
 
 fn default_ratio() -> f64 {
@@ -125,6 +148,7 @@ impl Default for TokenCalibration {
             ratio: 1.0,
             samples: 0,
             key_digest: String::new(),
+            last_saved_ratio: None,
         }
     }
 }
@@ -133,10 +157,12 @@ impl TokenCalibration {
     /// `.connect-code/token-calibration.json` 에서 로드(없으면 기본 1.0).
     pub fn load(workspace: &std::path::Path) -> Self {
         let path = workspace.join(".connect-code").join("token-calibration.json");
-        std::fs::read_to_string(&path)
+        let mut cal: Self = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        cal.last_saved_ratio = Some(cal.ratio);
+        cal
     }
 
     /// 보정된 토큰 추정(기존 4자/토큰 근사).
@@ -181,6 +207,23 @@ impl TokenCalibration {
                 let _ = std::fs::write(dir.join("token-calibration.json"), raw);
             }
         }
+    }
+
+    /// plan/05 §3.3: 직전 저장 대비 비율 변화가 `min_delta` 이상일 때만 디스크에 기록한다.
+    pub fn save_if_shifted(&mut self, workspace: &std::path::Path, min_delta: f64) -> bool {
+        if self.samples == 0 {
+            return false;
+        }
+        let shifted = match self.last_saved_ratio {
+            Some(prev) => (self.ratio - prev).abs() >= min_delta,
+            None => true,
+        };
+        if !shifted {
+            return false;
+        }
+        self.save(workspace);
+        self.last_saved_ratio = Some(self.ratio);
+        true
     }
 }
 
@@ -429,32 +472,64 @@ impl ContextCompactor {
         messages: &[Value],
         low_watermark_tokens: u64,
     ) -> (Vec<Value>, bool) {
-        let last_tool_idx = messages.iter().rposition(|m| m["role"] == "tool").unwrap_or(usize::MAX);
+        let tool_indices: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m["role"] == "tool").then_some(i))
+            .collect();
+        let last_tool_idx = tool_indices.last().copied().unwrap_or(usize::MAX);
+        // plan/03 §3.5: 최근 4개 도구 결과는 1차 패스에서 우선 보호하고, 그래도 워터마크를
+        // 넘기면 2차 패스에서 마지막 1개만 남기고 추가 축소한다. 이미 게이트로 축소된 아티팩트
+        // 스텁(`<persisted-output>` / `artifactId`)은 중복 훼손하지 않는다.
+        let keep_recent_start = if tool_indices.len() > 4 {
+            tool_indices[tool_indices.len() - 4]
+        } else {
+            0
+        };
+        let is_artifact_stub = |content: &str| {
+            content.contains("<persisted-output>") || content.contains("\"artifactId\"")
+        };
         let mut out = messages.to_vec();
         let mut total: u64 = out.iter().map(|m| count_value_tokens(m) + 4).sum();
         let mut changed = false;
-        for (i, m) in out.iter_mut().enumerate() {
+
+        for pass in 0..2 {
             if total <= low_watermark_tokens {
                 break;
             }
-            if i == last_tool_idx || m["role"] != "tool" {
-                continue;
+            for (i, m) in out.iter_mut().enumerate() {
+                if total <= low_watermark_tokens {
+                    break;
+                }
+                if i == last_tool_idx || m["role"] != "tool" {
+                    continue;
+                }
+                if pass == 0 && i >= keep_recent_start && tool_indices.len() > 4 {
+                    continue;
+                }
+                let content = m["content"].as_str().unwrap_or("").to_string();
+                if content.len() <= self.config.max_tool_result_chars || is_artifact_stub(&content) {
+                    continue;
+                }
+                let before_tok = count_value_tokens(m) + 4;
+                let head: String = content.chars().take(1000).collect();
+                let tail: String = content
+                    .chars()
+                    .rev()
+                    .take(500)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                m["content"] = Value::String(format!(
+                    "{head}…[압축: {}자→{}자]…{tail}",
+                    content.len(),
+                    head.len() + tail.len()
+                ));
+                let after_tok = count_value_tokens(m) + 4;
+                total = total.saturating_sub(before_tok).saturating_add(after_tok);
+                changed = true;
             }
-            let content = m["content"].as_str().unwrap_or("").to_string();
-            if content.len() <= self.config.max_tool_result_chars {
-                continue;
-            }
-            let before_tok = count_value_tokens(m) + 4;
-            let head: String = content.chars().take(1000).collect();
-            let tail: String = content.chars().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect();
-            m["content"] = Value::String(format!(
-                "{head}…[압축: {}자→{}자]…{tail}",
-                content.len(),
-                head.len() + tail.len()
-            ));
-            let after_tok = count_value_tokens(m) + 4;
-            total = total.saturating_sub(before_tok).saturating_add(after_tok);
-            changed = true;
         }
         (out, changed)
     }
@@ -571,6 +646,45 @@ pub struct PreflightResult {
     pub verdict: PreflightVerdict,
 }
 
+/// plan/03 §3.5-2: 요약 압축 서킷 브레이커 — 요약 시도가 `max_consecutive_failures`(기본 3)회
+/// 연속 실패(품질 게이트 거절 또는 토큰 미감소)하면 추가 요약 시도를 중단하고 결정적 절단/추출
+/// 폴백으로 즉시 전환한다. 수동 `/compact` 성공 또는 요약 성공 시 카운터를 초기화한다.
+#[derive(Debug, Clone)]
+pub struct CompactCircuitBreaker {
+    pub consecutive_failures: u32,
+    pub max_consecutive_failures: u32,
+}
+
+impl Default for CompactCircuitBreaker {
+    fn default() -> Self {
+        CompactCircuitBreaker {
+            consecutive_failures: 0,
+            max_consecutive_failures: 3,
+        }
+    }
+}
+
+impl CompactCircuitBreaker {
+    pub fn new(max_consecutive_failures: u32) -> Self {
+        CompactCircuitBreaker {
+            consecutive_failures: 0,
+            max_consecutive_failures: max_consecutive_failures.max(1),
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.consecutive_failures >= self.max_consecutive_failures
+    }
+
+    pub fn record_failure(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+    }
+
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+    }
+}
+
 /// 송신 전 컨텍스트 게이트 결과 — 원본 `ContextPreflight` 의 한 바퀴 결과.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PreflightGate {
@@ -585,6 +699,11 @@ pub struct PreflightGate {
     /// 빠진(요약 압축) `read_file` 결과의 경로 — 호출부가 `FileReadCache::mark_evicted`를
     /// 불러야 할 목록(`ToolExecutor::mark_file_evicted` 경유).
     pub evicted_read_paths: Vec<String>,
+    /// plan/03 §3.5-2: Stage 2 요약 압축 시도 및 성공 여부(서킷 브레이커 갱신용).
+    pub summary_attempted: bool,
+    pub summary_succeeded: bool,
+    /// plan/03 §3.5-2: Stage 2 전체 대화 압축(오래된 턴 drop)이 실제로 수행되었는지 여부(최근 파일 복원 트리거).
+    pub full_compacted: bool,
 }
 
 /// `read_file` 도구 호출의 `tool_call_id → path` — assistant `tool_calls`에서 역추적한다.
@@ -791,6 +910,8 @@ pub struct PreflightOptions {
     pub trigger_ratio: f64,
     /// 설정 `compaction.targetRatio` (예: 0.55).
     pub target_ratio: f64,
+    /// plan/03 §3.5-2: 서킷 브레이커가 열린 상태면 Stage 2 요약을 건너뛰고 Stage 3 절단 폴백으로 직행한다.
+    pub summary_circuit_open: bool,
 }
 
 impl Default for PreflightOptions {
@@ -803,6 +924,7 @@ impl Default for PreflightOptions {
             compaction_enabled: true,
             trigger_ratio: 0.78,
             target_ratio: 0.55,
+            summary_circuit_open: false,
         }
     }
 }
@@ -868,6 +990,9 @@ pub fn preflight_gate_with_options(
     // 원본 `ContextBudgetPlanner`: safetyReserve = max(256, 0.10W).
     let safety_reserve = 256u32.max((resolved.tokens as f64 * 0.10) as u32);
     let mut compacted = false;
+    let mut summary_attempted = false;
+    let mut summary_succeeded = false;
+    let mut full_compacted = false;
     let mut notes: Vec<String> = Vec::new();
 
     // 선행 `system` 메시지는 압축으로 잘려나가면 안 된다(항상 index 0 보존).
@@ -948,50 +1073,57 @@ pub fn preflight_gate_with_options(
             compaction_attempted: false,
         });
         if matches!(verdict_after_s1, PreSendVerdict::Compact { .. }) || total_after_s1 >= trigger_tokens {
-            let body = &history[sys_count..];
-            if body.len() > 2 {
-                let min_retain = if body.len() > 8 {
-                    8
-                } else if body.len() > 4 {
-                    4
-                } else {
-                    2
-                };
-                let msgs: Vec<CompactMessage> = body.iter().map(to_compact_message).collect();
-                let retain = find_safe_retain_boundary(&msgs, min_retain);
-                if retain < body.len() && can_compact_safely(&msgs, retain) {
-                    let split_at = body.len().saturating_sub(retain);
-                    let dropped: Vec<Value> = body[..split_at].to_vec();
-                    let kept: Vec<Value> = body[split_at..].to_vec();
-                    let summary = extractive_summary_capped(&dropped, compactor.summary_max_tokens);
-                    let gate = crate::compact_quality::SummaryQualityGate::default();
-                    let original_text: String = dropped
-                        .iter()
-                        .map(|m| m["content"].as_str().unwrap_or(""))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    match gate.check(&original_text, &summary) {
-                        crate::compact_quality::QualityVerdict::Pass => {
-                            let candidate = assemble_compacted_history(&history[..sys_count], &kept, &summary);
-                            let after_s2_tokens = calc_total(&candidate);
-                            if after_s2_tokens < total_after_s1 {
-                                *history = candidate;
-                                compacted = true;
-                                notes.push(format!(
-                                    "{}건 요약 압축 (보류 {}건 · {total_after_s1}→{after_s2_tokens} tok)",
-                                    dropped.len(),
-                                    retain
-                                ));
-                            } else {
-                                notes.push("압축 보류 — 요약 후 토큰 감소 없음".to_string());
+            if opts.summary_circuit_open {
+                notes.push("요약 압축 서킷 브레이커 열림 — 추출/절단 폴백".to_string());
+            } else {
+                let body = &history[sys_count..];
+                if body.len() > 2 {
+                    let min_retain = if body.len() > 8 {
+                        8
+                    } else if body.len() > 4 {
+                        4
+                    } else {
+                        2
+                    };
+                    let msgs: Vec<CompactMessage> = body.iter().map(to_compact_message).collect();
+                    let retain = find_safe_retain_boundary(&msgs, min_retain);
+                    if retain < body.len() && can_compact_safely(&msgs, retain) {
+                        summary_attempted = true;
+                        let split_at = body.len().saturating_sub(retain);
+                        let dropped: Vec<Value> = body[..split_at].to_vec();
+                        let kept: Vec<Value> = body[split_at..].to_vec();
+                        let summary = extractive_summary_capped(&dropped, compactor.summary_max_tokens);
+                        let gate = crate::compact_quality::SummaryQualityGate::default();
+                        let original_text: String = dropped
+                            .iter()
+                            .map(|m| m["content"].as_str().unwrap_or(""))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        match gate.check(&original_text, &summary) {
+                            crate::compact_quality::QualityVerdict::Pass => {
+                                let candidate = assemble_compacted_history(&history[..sys_count], &kept, &summary);
+                                let after_s2_tokens = calc_total(&candidate);
+                                if after_s2_tokens < total_after_s1 {
+                                    *history = candidate;
+                                    compacted = true;
+                                    summary_succeeded = true;
+                                    full_compacted = true;
+                                    notes.push(format!(
+                                        "{}건 요약 압축 (보류 {}건 · {total_after_s1}→{after_s2_tokens} tok)",
+                                        dropped.len(),
+                                        retain
+                                    ));
+                                } else {
+                                    notes.push("압축 보류 — 요약 후 토큰 감소 없음".to_string());
+                                }
+                            }
+                            crate::compact_quality::QualityVerdict::Reject(why) => {
+                                notes.push(format!("압축 보류 — {why}"));
                             }
                         }
-                        crate::compact_quality::QualityVerdict::Reject(why) => {
-                            notes.push(format!("압축 보류 — {why}"));
-                        }
+                    } else {
+                        notes.push("압축 보류 — tool pair 경계가 안전하지 않음".to_string());
                     }
-                } else {
-                    notes.push("압축 보류 — tool pair 경계가 안전하지 않음".to_string());
                 }
             }
         }
@@ -1058,7 +1190,137 @@ pub fn preflight_gate_with_options(
         compacted,
         note,
         evicted_read_paths,
+        summary_attempted,
+        summary_succeeded,
+        full_compacted,
     }
+}
+
+/// plan/03 §3.5-2: 압축 전 히스토리에서 가장 최근에 성공적으로 읽거나 편집한 파일 경로 최대
+/// `max_files` 개를 최신순 중복 제거하여 수집한다(실패 호출 제외).
+pub fn collect_recent_touched_files(history: &[Value], max_files: usize) -> Vec<String> {
+    if max_files == 0 {
+        return Vec::new();
+    }
+    let tool_results = tool_result_contents(history);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for msg in history.iter().rev() {
+        if msg["role"] != "assistant" {
+            continue;
+        }
+        let Some(calls) = msg["tool_calls"].as_array() else { continue };
+        for tc in calls.iter().rev() {
+            let name = tc["function"]["name"].as_str().unwrap_or("");
+            let norm = crate::tools::normalize_tool_name(name);
+            if !matches!(norm.as_str(), "read_file" | "edit_file" | "write_file" | "patch_file") {
+                continue;
+            }
+            let call_id = tc["id"].as_str().unwrap_or("");
+            if let Some(res_txt) = tool_results.get(call_id) {
+                if res_txt.contains("\"ok\":false")
+                    || res_txt.contains("\"ok\": false")
+                    || res_txt.contains("Permission denied")
+                {
+                    continue;
+                }
+            }
+            let raw_args = tc["function"]["arguments"].as_str().unwrap_or("");
+            let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else { continue };
+            let Some(path) = parsed["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let key = path.replace('\\', "/").to_lowercase();
+            if seen.insert(key) {
+                out.push(path.to_string());
+                if out.len() >= max_files {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// plan/03 §3.5-2: 최근 작업 파일들을 디스크에서 최신 상태로 읽어 `<system-reminder>` 텍스트로
+/// 조립한다(파일당 최대 `per_file_max_tokens`, 합계 최대 `total_max_tokens`, 바이너리/부재 제외).
+pub fn build_post_compact_file_restore_text(
+    cwd: &std::path::Path,
+    paths: &[String],
+    per_file_max_tokens: u64,
+    total_max_tokens: u64,
+) -> Option<String> {
+    if paths.is_empty() || per_file_max_tokens == 0 || total_max_tokens == 0 {
+        return None;
+    }
+    let mut sections = Vec::new();
+    let mut used_tokens = 0u64;
+    for rel in paths {
+        if used_tokens >= total_max_tokens {
+            break;
+        }
+        let abs = crate::tools::resolve(cwd, rel);
+        let Ok(meta) = std::fs::metadata(&abs) else { continue };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(&abs) else { continue };
+        // 바이너리 파일 제외 (앞 8KB 내 NUL 바이트 존재 시 건너뜀)
+        let probe_len = raw.len().min(8192);
+        if raw[..probe_len].contains(&0) {
+            continue;
+        }
+        let Ok(decoded) = crate::tools::decode_file_with_meta(&raw) else { continue };
+        if decoded.lossy {
+            continue;
+        }
+        let remaining_budget = total_max_tokens.saturating_sub(used_tokens);
+        let file_cap_tokens = per_file_max_tokens.min(remaining_budget);
+        if file_cap_tokens < 32 {
+            break;
+        }
+        let max_chars = (file_cap_tokens.saturating_mul(4)) as usize;
+        let snippet = if decoded.text.chars().count() > max_chars {
+            let cut: String = decoded.text.chars().take(max_chars).collect();
+            format!("{cut}\n…(post-compact file restore truncated)")
+        } else {
+            decoded.text
+        };
+        let tok = estimate_tokens(&snippet);
+        used_tokens = used_tokens.saturating_add(tok);
+        sections.push(format!("### File: {rel}\n```\n{snippet}\n```"));
+    }
+    if sections.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "<system-reminder>\n[Post-Compact Recent Working Files — restored from disk so you do not need to re-read them]\n\n{}\n</system-reminder>",
+        sections.join("\n\n")
+    ))
+}
+
+/// 압축 직후 `history`의 첫 비-시스템 `user` 메시지에 최근 파일 복원 `<system-reminder>`를
+/// 병합한다(strict chat template 의 role 교대 규칙을 깨지 않도록 별도 user 메시지를 추가하지 않음).
+pub fn inject_post_compact_files_into_history(history: &mut Vec<Value>, reminder: &str) -> bool {
+    if reminder.trim().is_empty() {
+        return false;
+    }
+    let sys_count = history.iter().take_while(|m| m["role"] == "system").count();
+    if let Some(first_user) = history[sys_count..].iter_mut().find(|m| m["role"] == "user") {
+        if let Some(arr) = first_user["content"].as_array_mut() {
+            arr.push(json!({ "type": "text", "text": format!("\n\n{reminder}") }));
+            return true;
+        }
+        let existing = first_user["content"].as_str().unwrap_or("");
+        let combined = if existing.is_empty() {
+            reminder.to_string()
+        } else {
+            format!("{existing}\n\n{reminder}")
+        };
+        first_user["content"] = json!(combined);
+        return true;
+    }
+    false
 }
 
 /// 수동 `/compact` 실행용 즉시 컨텍스트 압축 — 예산 초과 여부와 무관하게
@@ -1706,7 +1968,7 @@ mod tests {
     fn token_calibration_load_save_roundtrip() {
         let dir = std::env::temp_dir().join(format!("connect-calib-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
-        let cal = TokenCalibration { ratio: 0.87, samples: 5, key_digest: "abc".into() };
+        let cal = TokenCalibration { ratio: 0.87, samples: 5, key_digest: "abc".into(), ..Default::default() };
         cal.save(&dir);
         let loaded = TokenCalibration::load(&dir);
         assert!((loaded.ratio - 0.87).abs() < 1e-9);
@@ -2086,6 +2348,7 @@ mod tests {
             compaction_enabled: true,
             trigger_ratio: 0.78,
             target_ratio: 0.55,
+            summary_circuit_open: false,
         };
         let g = preflight_gate_with_options(&c, &mut h, &mut reg, &key(), 1, 8_192, 2_048, &opts);
         assert!(g.compacted, "single oversized numeric turn must compact");
@@ -2105,5 +2368,96 @@ mod tests {
         let g = preflight_gate_with_options(&c, &mut h, &mut reg, &key(), 1, 8_192, 2_048, &opts);
         assert_eq!(g.window_source, "server");
         assert_eq!(g.verdict, "send");
+    }
+
+    #[test]
+    fn stage1_protects_recent_four_tools_and_artifact_stubs_before_fallback() {
+        let c = ContextCompactor::new(CompactConfig {
+            budget_tokens: 0,
+            max_tool_result_chars: 1_500,
+        });
+        let stub = format!("{{\"artifactId\":\"art-1\",\"preview\":\"{}\"}}", "S".repeat(2_000));
+        let mut body = vec![
+            json!({ "role": "tool", "tool_call_id": "t_stub", "content": stub }),
+            json!({ "role": "tool", "tool_call_id": "t_old", "content": "O".repeat(40_000) }),
+        ];
+        for i in 0..4 {
+            body.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("t_recent_{i}"),
+                "content": "R".repeat(3_000),
+            }));
+        }
+        // 오래된 1개(t_old)만 깎으면 4,000 tok 이하(최근 4개 ~3,000 tok + stub ~500 tok)로 도달한다.
+        let (out, changed) = c.shrink_oldest_tool_results_to_watermark(&body, 5_000);
+        assert!(changed);
+        assert!(out[0]["content"].as_str().unwrap().contains("\"artifactId\":\"art-1\""), "artifact stub must not be truncated");
+        assert!(out[1]["content"].as_str().unwrap().len() < 2_000, "oldest non-stub tool must shrink");
+        for i in 0..4 {
+            assert_eq!(
+                out[2 + i]["content"].as_str().unwrap().len(),
+                3_000,
+                "recent 4 tool results must remain protected when watermark is reached"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_circuit_breaker_opens_at_threshold_and_resets_on_success() {
+        let mut cb = CompactCircuitBreaker::default();
+        assert!(!cb.is_open());
+        cb.record_failure();
+        cb.record_failure();
+        assert!(!cb.is_open());
+        cb.record_failure();
+        assert!(cb.is_open(), "3 consecutive failures must open circuit breaker");
+        cb.record_success();
+        assert!(!cb.is_open(), "manual/summary success must reset circuit breaker");
+    }
+
+    #[test]
+    fn post_compact_file_restore_collects_recent_text_files_and_skips_binary_or_failed() {
+        let dir = std::env::temp_dir().join(format!("connect-compact-restore-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "fn alpha() {}\n").unwrap();
+        std::fs::write(dir.join("b.rs"), "fn beta() {}\n").unwrap();
+        std::fs::write(dir.join("bin.dat"), b"\x00\x01\x02binary").unwrap();
+
+        let history = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "work" }),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    { "id": "c1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" } },
+                    { "id": "c2", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"bin.dat\"}" } },
+                    { "id": "c3", "type": "function", "function": { "name": "edit_file", "arguments": "{\"path\":\"b.rs\"}" } },
+                    { "id": "c4", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"fail.rs\"}" } }
+                ]
+            }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": "{\"ok\":true}" }),
+            json!({ "role": "tool", "tool_call_id": "c2", "content": "{\"ok\":true}" }),
+            json!({ "role": "tool", "tool_call_id": "c3", "content": "{\"ok\":true}" }),
+            json!({ "role": "tool", "tool_call_id": "c4", "content": "{\"ok\":false,\"error\":\"not found\"}" }),
+        ];
+
+        let recent = collect_recent_touched_files(&history, 5);
+        assert_eq!(recent, vec!["b.rs".to_string(), "bin.dat".to_string(), "a.rs".to_string()]);
+        let reminder = build_post_compact_file_restore_text(&dir, &recent, 5_000, 50_000)
+            .expect("must build restore reminder");
+        assert!(reminder.contains("fn alpha()"));
+        assert!(reminder.contains("fn beta()"));
+        assert!(!reminder.contains("bin.dat"), "binary files must be skipped");
+        assert!(!reminder.contains("fail.rs"), "failed reads must be excluded");
+
+        let mut compacted = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "[summary]" }),
+        ];
+        assert!(inject_post_compact_files_into_history(&mut compacted, &reminder));
+        assert_eq!(compacted.len(), 2, "must not break role alternation by appending a second user turn");
+        assert!(compacted[1]["content"].as_str().unwrap().contains("Post-Compact Recent Working Files"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

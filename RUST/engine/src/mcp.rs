@@ -393,6 +393,9 @@ static RESPAWN_HANDSHAKE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// 다시 보낸 뒤 요청을 보낸다. 다시 띄우지 못하면 분명한 문구로 실패한다.
 pub struct McpStdioTransport {
     process: Mutex<Option<StdioProcess>>,
+    /// 병렬 MCP 호출 중 자식 프로세스 재시작 + `initialize` 핸드셰이크를 직렬화해
+    /// 초기화 완료 전에 다른 스레드가 `tools/call`을 보내는 TOCTOU 경쟁을 차단한다.
+    restart_lock: Mutex<()>,
     launch: StdioLaunch,
     /// 처음 받은 `initialize` 요청 — 재시작한 서버에 같은 핸드셰이크를 보낸다.
     init_request: Mutex<Option<Value>>,
@@ -417,6 +420,7 @@ impl McpStdioTransport {
         let process = Self::launch(&launch)?;
         Ok(McpStdioTransport {
             process: Mutex::new(Some(process)),
+            restart_lock: Mutex::new(()),
             launch,
             init_request: Mutex::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -506,32 +510,39 @@ impl McpStdioTransport {
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(McpError::Transport("mcp server was shut down".into()));
         }
+        // 빠른 경로: 이미 살아 있고 재시작 진행 중이 아니면 즉시 통과.
         {
-            let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.as_mut().is_some_and(Self::process_alive) {
-                return Ok(());
-            }
-            if let Some(mut dead) = guard.take() {
-                let _ = dead.shutdown_tx.send(());
-                // stdout 을 닫고도 아직 살아 있는(정리 중인) 프로세스는 끝낸다.
-                if matches!(dead.child.try_wait(), Ok(None)) {
-                    crate::tools::kill_process_tree(dead.child.id());
-                    let _ = dead.child.kill();
+            let _restart = self.restart_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let alive = {
+                let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_mut().is_some_and(Self::process_alive) {
+                    true
+                } else {
+                    if let Some(mut dead) = guard.take() {
+                        let _ = dead.shutdown_tx.send(());
+                        if matches!(dead.child.try_wait(), Ok(None)) {
+                            crate::tools::kill_process_tree(dead.child.id());
+                            let _ = dead.child.kill();
+                        }
+                        let _ = dead.child.wait();
+                    }
+                    let fresh = Self::launch(&self.launch).map_err(|e| {
+                        McpError::Transport(format!("mcp server process exited and could not be restarted: {}", e.msg()))
+                    })?;
+                    *guard = Some(fresh);
+                    false
                 }
-                let _ = dead.child.wait();
+            };
+            if !alive {
+                let init = self.init_request.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(mut init) = init {
+                    init["id"] = json!(RESPAWN_HANDSHAKE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+                    self.request(&init, timeout).map_err(|e| {
+                        McpError::Transport(format!("mcp server process exited; restarting it failed: {}", e.msg()))
+                    })?;
+                    self.write_line(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
+                }
             }
-            let fresh = Self::launch(&self.launch).map_err(|e| {
-                McpError::Transport(format!("mcp server process exited and could not be restarted: {}", e.msg()))
-            })?;
-            *guard = Some(fresh);
-        }
-        let init = self.init_request.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(mut init) = init {
-            init["id"] = json!(RESPAWN_HANDSHAKE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
-            self.request(&init, timeout).map_err(|e| {
-                McpError::Transport(format!("mcp server process exited; restarting it failed: {}", e.msg()))
-            })?;
-            self.write_line(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
         }
         Ok(())
     }
@@ -771,11 +782,8 @@ async fn mcp_http_roundtrip(
     msg: &Value,
     effective_timeout: Duration,
 ) -> Result<Value, McpError> {
-    let client = reqwest::Client::builder()
-        .timeout(effective_timeout)
-        .build()
-        .map_err(|e| McpError::Transport(e.to_string()))?;
-    let mut req = client.post(url).json(msg);
+    let client = crate::http_pool::shared_http_runtime_client();
+    let mut req = client.post(url).timeout(effective_timeout).json(msg);
     for (k, v) in headers {
         if !k.trim().is_empty() {
             req = req.header(k.as_str(), v.as_str());
@@ -836,30 +844,30 @@ impl Transport for McpHttpTransport {
     fn send(&self, msg: &Value, timeout: Duration) -> Result<Value, McpError> {
         let effective_timeout = if timeout.is_zero() { self.timeout } else { timeout };
         let (call_id, abort_rx) = self.inflight.register();
-        // 호출부가 tokio 런타임 안일 수 있으므로(블로킹 reqwest·`block_on` 모두 그 안에선 패닉) 전용
-        // 스레드에서 작은 current-thread 런타임을 돌린다. plan/06 §3.1: 요청 future 를 중단 신호와
-        // 경합시켜, `abort()` 시 진행 중인 HTTP 요청/SSE 본문 읽기를 드롭하고 스레드가 바로 끝난다.
-        let result = std::thread::scope(|s| {
-            s.spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| McpError::Transport(format!("mcp http runtime: {e}")))?;
-                rt.block_on(async {
-                    tokio::select! {
-                        r = mcp_http_roundtrip(&self.url, &self.headers, msg, effective_timeout) => r,
-                        _ = async {
-                            // 송신자가 신호 없이 사라진 경우(정상 종료 경로)는 중단이 아니다.
-                            if abort_rx.await.is_err() {
-                                std::future::pending::<()>().await;
-                            }
-                        } => Err(McpError::Aborted),
+        // plan/05 §3.2 + plan/06 §3.1: 공용 HTTP 런타임(`http_pool::shared_http_runtime`)과
+        // 공용 클라이언트 풀을 재사용해 매 호출 OS 스레드·Tokio 런타임·TLS 풀 생성을 제거한다.
+        // 호출부가 이미 Tokio 런타임 스레드 안일 때만 격리 스레드에서 `block_on` 한다.
+        let run_future = async {
+            tokio::select! {
+                r = mcp_http_roundtrip(&self.url, &self.headers, msg, effective_timeout) => r,
+                _ = async {
+                    // 송신자가 신호 없이 사라진 경우(정상 종료 경로)는 중단이 아니다.
+                    if abort_rx.await.is_err() {
+                        std::future::pending::<()>().await;
                     }
-                })
+                } => Err(McpError::Aborted),
+            }
+        };
+        let rt = crate::http_pool::shared_http_runtime();
+        let result = if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|s| {
+                s.spawn(|| rt.block_on(run_future))
+                    .join()
+                    .unwrap_or_else(|_| Err(McpError::Transport("mcp http worker thread panicked".into())))
             })
-            .join()
-            .unwrap_or_else(|_| Err(McpError::Transport("mcp http worker thread panicked".into())))
-        });
+        } else {
+            rt.block_on(run_future)
+        };
         self.inflight.finish(call_id);
         result
     }

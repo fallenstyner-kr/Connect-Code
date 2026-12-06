@@ -569,12 +569,10 @@ pub fn default_oauth_fetcher(
 ) -> Result<(u16, String), String> {
     std::thread::scope(|s| {
         s.spawn(|| {
-            let client = reqwest::blocking::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| e.to_string())?;
+            let client = crate::http_pool::shared_blocking_client();
             let resp = client
                 .post(url)
+                .timeout(timeout)
                 .form(params)
                 .send()
                 .map_err(|e| {
@@ -1289,12 +1287,10 @@ pub fn default_otlp_post(
 ) -> Result<u16, String> {
     std::thread::scope(|s| {
         s.spawn(|| {
-            let client = reqwest::blocking::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| e.to_string())?;
+            let client = crate::http_pool::shared_blocking_client();
             let resp = client
                 .post(url)
+                .timeout(timeout)
                 .header("content-type", "application/json")
                 .body(body.to_string())
                 .send()
