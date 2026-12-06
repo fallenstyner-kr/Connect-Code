@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Id="ConnectCode.Vs2022.6f2c1d84-5b3a-4e7d-9c8f-1a2b3c4d5e6f" Version="1.0.21" Language="ko-KR" Publisher="fallenstyner-kr" />
+    <Identity Id="ConnectCode.Vs2022.6f2c1d84-5b3a-4e7d-9c8f-1a2b3c4d5e6f" Version="1.1.13" Language="ko-KR" Publisher="fallenstyner-kr" />
     <DisplayName>Connect Code</DisplayName>
     <Description xml:space="preserve">로컬 LLM 기반 AI 코딩 에이전트를 Visual Studio 2022 사이드 창에서 사용합니다.</Description>
     <License>LICENSE.txt</License>
