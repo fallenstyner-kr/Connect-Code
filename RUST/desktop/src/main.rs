@@ -8860,6 +8860,26 @@ mod tests {
         assert!(enh.contains("window.__connectDropGuard"), "drops outside the composer must not navigate the webview");
     }
 
+    /// 27차 QA(2026-12-06, UX-06) — "실행 이력·성능" 대시보드가 `aria-modal="true"`뿐 실제
+    /// 포커스트랩이 없어, 열려 있는 동안에도 채팅 입력이 뒤에서 그대로 전송됐다(실측). 이
+    /// JS 들은 단위 시험 틀이 없어(RD5-2 등과 같은 방식) 고친 코드가 소스에 그대로 있는지만
+    /// 확인한다 — 실제 동작은 CDP로 직접 확인했다(source-revision.md 참조).
+    #[test]
+    fn ux06_run_history_modal_guards_chat_input_while_open() {
+        let enh = include_str!("overlay_enhancements.js");
+        assert!(
+            enh.contains("guardChatInputWhileModalOpen(shell.backdrop);"),
+            "openRunHistoryModal must arm the guard on the modal it just mounted"
+        );
+        let guard = enh.find("function guardChatInputWhileModalOpen").unwrap();
+        let body_end = enh[guard..].find("\n  }").unwrap() + guard;
+        let body = &enh[guard..body_end];
+        assert!(body.contains("inputEl.disabled = true"), "chat input must be disabled while the modal is open");
+        assert!(body.contains("sendBtn.disabled = true"), "send button must be disabled while the modal is open");
+        assert!(body.contains("new MutationObserver"), "must detect the modal's removal to restore state");
+        assert!(body.contains("inputEl.disabled = prevInputDisabled"), "must restore, not force-enable, the prior state");
+    }
+
     use crate::mcp_brain::TEST_DATA_DIR_LOCK;
 
     #[test]

@@ -42,6 +42,19 @@ impl ContextStore {
             .join("context-store.db")
     }
 
+    /// 이 커넥션이 연 작업공간 — plan/02 §B.2(2026-12-06) 커넥션 캐시가 "이전에 연 작업공간과
+    /// 지금 요청한 작업공간이 같은지"를 확인하는 데 쓴다(다른 작업공간으로 새지 않게).
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    /// 내부 커넥션 — 캐시 재사용 여부를 SQLite 커넥션 생애에 묶인 상태(TEMP 테이블 등)로
+    /// 검증하는 테스트용. 운영 코드에서 직접 쓰지 않는다.
+    #[cfg(test)]
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     /// 저장소 열기 — 없으면 생성 + 스키마 초기화.
     pub fn open(workspace: &Path) -> Result<Self, String> {
         let path = Self::db_path(workspace);

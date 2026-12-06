@@ -581,6 +581,51 @@ pub struct PreflightGate {
     pub max_output: Option<u32>,
     pub compacted: bool,
     pub note: String,
+    /// plan/02 §B.3(2026-12-06): 이번 압축으로 히스토리에서 잘리거나(절단) 통째로
+    /// 빠진(요약 압축) `read_file` 결과의 경로 — 호출부가 `FileReadCache::mark_evicted`를
+    /// 불러야 할 목록(`ToolExecutor::mark_file_evicted` 경유).
+    pub evicted_read_paths: Vec<String>,
+}
+
+/// `read_file` 도구 호출의 `tool_call_id → path` — assistant `tool_calls`에서 역추적한다.
+/// `tool` 역할 메시지 자체에는 도구 이름/인자가 없어(원본 `ToolExecutor`가 그렇게 설계됨),
+/// 압축이 어떤 경로의 결과를 지웠는지 알려면 이 역추적이 필요하다.
+fn read_file_call_paths(history: &[Value]) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for m in history {
+        if m["role"] != "assistant" {
+            continue;
+        }
+        let Some(calls) = m["tool_calls"].as_array() else { continue };
+        for tc in calls {
+            let name = tc["function"]["name"].as_str().unwrap_or("");
+            if crate::tools::normalize_tool_name(name) != "read_file" {
+                continue;
+            }
+            let Some(id) = tc["id"].as_str() else { continue };
+            let args: Value = tc["function"]["arguments"]
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            if let Some(path) = args["path"].as_str() {
+                map.insert(id.to_string(), path.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// `tool_call_id → content` — 압축 전/후 스냅샷을 비교해 "그 결과가 그대로 살아남았는지"를 본다.
+fn tool_result_contents(history: &[Value]) -> std::collections::HashMap<String, String> {
+    history
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| {
+            let id = m["tool_call_id"].as_str()?.to_string();
+            let content = m["content"].as_str().unwrap_or("").to_string();
+            Some((id, content))
+        })
+        .collect()
 }
 
 /// 문자열을 `max_chars` 이하로 가운데를 줄여 앞·뒤 핵심을 보존한다.
@@ -855,6 +900,19 @@ pub fn preflight_gate_with_options(
     // 창이 default 여도 설정 예산(`compactAtTokens`/triggerRatio)을 넘으면 선제 압축을 실행한다.
     let should_compact = opts.compaction_enabled
         && (matches!(verdict, PreSendVerdict::Compact { .. }) || total >= trigger_tokens);
+    // plan/02 §B.3(2026-12-06): 압축이 실제로 어떤 `read_file` 결과를 지우는지는 단계별로
+    // 추적하기보다, 압축 전/후 스냅샷을 통째로 비교하는 쪽이 3단계(절단/요약/재압축) 전부를
+    // 놓치지 않고 안전하다 — 압축을 시도할 때만 계산한다.
+    let read_file_paths = if should_compact {
+        read_file_call_paths(history)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let before_tool_contents = if should_compact {
+        tool_result_contents(history)
+    } else {
+        std::collections::HashMap::new()
+    };
     let verdict = if should_compact && history.len() > sys_count {
         // 1단계: 최신 도구 결과를 제외한 오래된 과대 도구 결과 문자열을 먼저 절단한다(짝 유지).
         // plan/03 §3.5(2026-12-05) 히스테리시스: 트리거 임계치(78%)가 아니라 더 낮은 목표치
@@ -972,6 +1030,25 @@ pub fn preflight_gate_with_options(
         PreSendVerdict::Compact { .. } => ("compact", None),
         PreSendVerdict::Block { .. } => ("block", None),
     };
+    // plan/02 §B.3: 실제로 압축이 일어났을 때만 비교한다 — 내용이 그대로 살아있는(동일
+    // `tool_call_id`에 동일 `content`) `read_file` 결과는 캐시를 계속 믿어도 안전하고,
+    // 사라졌거나(요약 압축으로 통째로 drop) 내용이 바뀐(절단) 것만 퇴거 대상이다.
+    let evicted_read_paths: Vec<String> = if compacted {
+        let after_tool_contents = tool_result_contents(history);
+        read_file_paths
+            .iter()
+            .filter(|(call_id, _)| {
+                let intact = match (before_tool_contents.get(*call_id), after_tool_contents.get(*call_id)) {
+                    (Some(b), Some(a)) => b == a,
+                    _ => false,
+                };
+                !intact
+            })
+            .map(|(_, path)| path.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     PreflightGate {
         verdict: name,
         window: resolved.tokens,
@@ -980,6 +1057,7 @@ pub fn preflight_gate_with_options(
         max_output,
         compacted,
         note,
+        evicted_read_paths,
     }
 }
 
@@ -1371,6 +1449,67 @@ mod tests {
         assert_eq!(g.window, 1500);
         assert!(g.compacted, "창 초과에서 압축이 실행돼야 한다 (노트: {})", g.note);
         assert!(h.len() < before, "압축으로 메시지 수가 줄어야 한다");
+    }
+
+    /// `big_history`와 같지만 각 턴의 도구 호출이 실제 운영 형태(`function.name`/
+    /// `function.arguments` JSON 문자열)의 `read_file`이라 `read_file_call_paths`로
+    /// 경로를 역추적할 수 있다 — 라운드마다 다른 경로(`file{i}.txt`)를 써서 "오래된 것은
+    /// 퇴거되고 최신 것은 보존된다"를 구분해 확인한다.
+    fn big_history_with_read_file(turns: usize) -> Vec<Value> {
+        let mut v = vec![json!({ "role": "user", "content": "시작 요청" })];
+        for i in 0..turns {
+            v.push(json!({
+                "role": "assistant",
+                "content": format!("{i}: {}", "y".repeat(4000)),
+                "tool_calls": [{
+                    "id": format!("t{i}"),
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": json!({ "path": format!("file{i}.txt") }).to_string(),
+                    }
+                }]
+            }));
+            v.push(json!({ "role": "tool", "tool_call_id": format!("t{i}"), "content": format!("{i}: {}", "x".repeat(8000)) }));
+        }
+        v
+    }
+
+    /// plan/02 §B.3(2026-12-06): 압축이 오래된 `read_file` 결과를 지우면(절단이든 요약
+    /// 압축으로 통째로 drop 이든) 그 경로가 `evicted_read_paths`에 나와야 한다 — 그래야
+    /// 호출부가 `FileReadCache`를 퇴거시켜, 모델이 다시 읽으려 할 때 캐시가 거짓으로
+    /// "안 바뀜"을 돌려주지 않는다. 가장 최근 턴은 `compact()`/`shrink_*`가 항상 보존하는
+    /// 대상이라 퇴거 목록에 들어가면 안 된다.
+    #[test]
+    fn preflight_gate_reports_evicted_read_file_paths_but_keeps_the_newest_intact() {
+        let c = ContextCompactor::new(CompactConfig::default());
+        let mut reg = crate::p11_runtime::ContextWindowRegistry::new();
+        // 학습 창을 아주 작게 만들면(예: 1500) 3단계(`shrink_oversized_entries`)까지 밀려
+        // "최신 도구 결과"도 깎인다(그 단계는 의도적으로 최신 것도 깎는다) — 그래서 기본
+        // 창(128,000)을 그대로 써서 1단계만으로 예산을 맞추는 덜 극단적인 상황을 만든다.
+        let mut h = big_history_with_read_file(40);
+        let g = preflight_gate(&c, &mut h, &mut reg, &key(), 20, DEFAULT_WINDOW_TOKENS, 8192);
+        assert!(g.compacted, "압축이 실행돼야 한다: {}", g.note);
+        assert!(
+            g.evicted_read_paths.contains(&"file0.txt".to_string()),
+            "오래된 read_file 결과는 퇴거 목록에 있어야 한다: {:?}",
+            g.evicted_read_paths
+        );
+        assert!(
+            !g.evicted_read_paths.contains(&"file39.txt".to_string()),
+            "가장 최근 read_file 결과는 보존돼야 한다: {:?}",
+            g.evicted_read_paths
+        );
+    }
+
+    #[test]
+    fn preflight_gate_reports_no_evicted_paths_when_nothing_is_compacted() {
+        let c = ContextCompactor::new(CompactConfig::default());
+        let mut reg = crate::p11_runtime::ContextWindowRegistry::new();
+        let mut h = big_history_with_read_file(2);
+        let g = preflight_gate(&c, &mut h, &mut reg, &key(), 1, DEFAULT_WINDOW_TOKENS, 8192);
+        assert!(!g.compacted);
+        assert!(g.evicted_read_paths.is_empty(), "{:?}", g.evicted_read_paths);
     }
 
     #[test]

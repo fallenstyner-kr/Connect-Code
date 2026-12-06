@@ -112,13 +112,24 @@ fn canonical_event(event: &str) -> &str {
 /// 훅 실행기 — 훅 정의를 갖고 이벤트에 맞는 것을 고른다.
 pub struct HookExecutor {
     hooks: Vec<HookDef>,
+    /// 27차 QA(2026-12-06, UX-05): 깨진 `hooks.json`(JSON 파싱 실패)은 지금까지 아무
+    /// 경고 없이 조용히 무시됐다 — 훅이 하나도 안 돌아도 사용자가 알 길이 없었다(실측:
+    /// 손상된 `hooks.json`을 두고 실행해도 stdout/로그 어디에도 흔적이 없음). 파싱에
+    /// 실패한 파일 경로를 모아 두고, 호출부(`agent.rs`)가 `corrupt_session_notice`와
+    /// 같은 방식으로 경고 카드를 띄운다.
+    parse_errors: Vec<String>,
 }
 
 impl HookExecutor {
+    /// 파싱에 실패한 훅 파일 경로 목록(경고 표시용).
+    pub fn parse_errors(&self) -> &[String] {
+        &self.parse_errors
+    }
+
     /// 작업 폴더가 가져온 훅을 읽는다 — 훅 파일, `.connect-code/plugins/*`, 그리고 작업
     /// 폴더의 등록 목록(`/plugin install`)에 있는 플러그인 (`BUG-014`). 전부 승인 대상이다.
     pub fn load(workspace: &Path) -> Self {
-        let mut ex = HookExecutor { hooks: Vec::new() };
+        let mut ex = HookExecutor { hooks: Vec::new(), parse_errors: Vec::new() };
         let ws = HookOrigin::Workspace;
         ex.collect_hooks_file(&workspace.join(".connect-code").join("hooks.json"), ws, None);
         ex.collect_hooks_file(&workspace.join(".claude").join("hooks.json"), ws, None);
@@ -143,7 +154,7 @@ impl HookExecutor {
     /// `hooks.enabled=false` 이면 아무것도 읽지 않는다.
     pub fn load_with_settings(workspace: &Path, settings: &crate::config::Settings) -> Self {
         if !settings.raw_bool("hooks.enabled", true) {
-            return HookExecutor { hooks: Vec::new() };
+            return HookExecutor { hooks: Vec::new(), parse_errors: Vec::new() };
         }
         let mut ex = Self::load(workspace);
         if let Some(paths) = settings
@@ -186,11 +197,20 @@ impl HookExecutor {
             return;
         };
         let raw = raw.trim_start_matches('\u{feff}');
+        if raw.trim().is_empty() {
+            return;
+        }
         let mut found = Vec::new();
         if let Ok(list) = serde_json::from_str::<Vec<HookDef>>(raw) {
             found = list;
-        } else if let Ok(v) = serde_json::from_str::<Value>(raw) {
-            Self::parse_claude_hook_map(&v, &mut found);
+        } else {
+            match serde_json::from_str::<Value>(raw) {
+                Ok(v) => Self::parse_claude_hook_map(&v, &mut found),
+                // 27차 QA UX-05: JSON 문법 자체가 깨졌다 — 조용히 넘기지 않고 경고 대상에 담는다.
+                Err(e) => self
+                    .parse_errors
+                    .push(format!("{}: {e}", path.to_string_lossy().replace('\\', "/"))),
+            }
         }
         self.adopt(found, path, origin, plugin_root);
     }
@@ -264,7 +284,7 @@ impl HookExecutor {
     }
 
     pub fn new(hooks: Vec<HookDef>) -> Self {
-        HookExecutor { hooks }
+        HookExecutor { hooks, parse_errors: Vec::new() }
     }
 
     /// 이번 이벤트에 해당하는 훅. `tool` 은 도구 이벤트에서만 준다.
@@ -1361,6 +1381,34 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let ex = HookExecutor::load(&dir);
         assert!(ex.hooks.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 27차 QA(2026-12-06, UX-05): 깨진 `hooks.json`(JSON 문법 오류)은 전에는 아무 흔적 없이
+    /// 조용히 무시됐다 — 재현: 실제 release 바이너리로 `{ this is not valid json !!!`를 둔
+    /// 작업공간에서 `run`을 실행해도 stdout/로그 전체에 "hooks"가 한 글자도 안 나왔다.
+    /// 이제는 `parse_errors()`에 경로+사유가 남아 호출부(`agent.rs`)가 경고할 수 있다.
+    #[test]
+    fn load_reports_parse_error_for_malformed_hooks_json() {
+        let dir = std::env::temp_dir().join(format!("connect-hooks-malformed-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(dir.join(".connect-code"));
+        std::fs::write(dir.join(".connect-code").join("hooks.json"), "{ this is not valid json !!!").unwrap();
+        let ex = HookExecutor::load(&dir);
+        assert!(ex.hooks.is_empty(), "malformed file must not register any hook");
+        assert_eq!(ex.parse_errors().len(), 1, "{:?}", ex.parse_errors());
+        assert!(ex.parse_errors()[0].contains("hooks.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 짝 — 비어 있거나(hooks 없음) 유효한 JSON이지만 훅 모양이 아닌 파일은 경고 대상이
+    /// 아니다(진짜 문법 오류만 알린다, 소음 방지).
+    #[test]
+    fn load_does_not_report_empty_or_valid_non_hook_json_as_error() {
+        let dir = std::env::temp_dir().join(format!("connect-hooks-valid-empty-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(dir.join(".connect-code"));
+        std::fs::write(dir.join(".connect-code").join("hooks.json"), "").unwrap();
+        let ex = HookExecutor::load(&dir);
+        assert!(ex.parse_errors().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

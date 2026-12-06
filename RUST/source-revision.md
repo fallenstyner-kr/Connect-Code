@@ -12,6 +12,153 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-12-06 (v1.1.12 → v1.1.13 · plan/00~07 재점검 우선순위 1~5번("1~5순위") 구현 — 3완료/1완료(새 기능 보류)/1전면보류)**:
+  `plan/00~07`이 "완료" 표기와 달리 실제 미배선이던 항목 중 사용자가 선택한 우선순위
+  1~5번을 각각 조사 후 구현 또는 명확한 사유와 함께 보류했다.
+  - **1. `FileReadCache` 배선 — 완료(plan/02 §B.3)**: `file_read_cache.rs`의 `FileReadCache`는
+    이미 구현·단위시험까지 있었지만 실제 호출부에 걸려 있지 않았다. `tools.rs::ToolExecutor`에
+    `file_read_cache` 필드를 추가하고 `execute()`의 `read_file` 경로가 `stat_signature()`
+    (`fs::metadata`만 사용, `fs::read` 안 함)로 `is_unchanged()` 단축 응답 후 성공 시
+    `mark_read()`를 호출하게 했다. 반대쪽 퇴거 배선은 `compact.rs::preflight_gate_with_options`에
+    새 필드 `PreflightGate::evicted_read_paths`를 추가 — 압축 전/후 `role:"tool"` 결과를
+    `tool_call_id`로 대조해 실제로 바뀐 `read_file` 호출 경로만 추려 담고, `agent.rs`가 그
+    목록으로 `executor.mark_file_evicted(path)`를 호출한다. 두 지점을 같은 라운드에 함께
+    걸지 않으면 압축으로 지워진 내용을 모델에게 "안 바뀜"이라 거짓으로 답하는 위험이 있어
+    반드시 함께 구현했다. 회귀 시험 4건(아래 참조).
+  - **2. A2A `reqwest::Client` 재사용 — 조사 결과 이미 완료, 추가 작업 없음(plan/06 §3.4)**:
+    `agent_manager.rs:2485-2513`을 직접 읽어 "폴링용 HTTP 클라이언트는 루프 밖에서 한 번만
+    만든다"는 수정이 2026-12-05에 이미 반영돼 있었음을 확인했다(이전 조사가 지목한 항목이
+    스테일 — 코드상 이미 해소). `a2a_http_client(timeout_sec, lo, hi)` 호출 6곳이 서로 다른
+    `(timeout_sec, lo, hi)` 조합을 쓰고 있어, 그 위에 단순 전역 싱글턴 캐시를 추가 구현하지는
+    않았다 — 그렇게 하면 서로 다른 의도된 타임아웃을 조용히 하나로 뭉개는 새로운 정확성
+    결함이 될 것으로 판단.
+  - **3. `ContextStore` 단일 WAL 커넥션 재사용 — 완료(plan/02 §B.2)**: `tools.rs::ToolExecutor`에
+    `context_store: Option<ContextStore>` 필드 + `context_store_for(cwd)`(작업공간이 바뀔 때만
+    재오픈, 그 외엔 재사용) + `store_file_fact()` 공개 메서드 추가. `agent.rs`의 Second Brain
+    자동 색인(`read_file`/`write_file`/`edit_file`/`patch_file` 성공 후)이 매 호출 새
+    `ContextStore::open`을 여는 대신 이 캐시를 거친다. 원안의 `OnceLock<Mutex<Option<ContextStore>>>`는
+    의도적으로 쓰지 않았다 — `ToolExecutor::execute`가 이미 `&mut self` 배타 접근이라 보호할
+    동시 접근이 없다(`context_store.rs::workspace_root()` 공개 + `#[cfg(test)] conn()` 접근자
+    추가로 재사용 판정 테스트). `tools.rs:1713`(순수 `read_file` 실행 경로의 자체 색인,
+    non-UTF8 파일의 유일한 색인 경로)은 의도적으로 보존 — 합치면 그 경로가 깨질 위험.
+    회귀 시험 1건(같은 작업공간 재사용 vs 다른 작업공간 재오픈을 `TEMP TABLE` 생존으로 판별).
+  - **4. `SessionFileLock::acquire` 비동기화 — 완료(plan/01 §3.3)**: 호출 스택 추적 결과 모든
+    운영 호출부가 이미 async `run_command` 안에 있어("동기 호출부가 있으면 범위 축소"
+    조건은 발생하지 않음) `acquire`/`save_history_delta`/`replace_session_history` 세 함수를
+    전부 `async fn`으로 바꾸고 `std::thread::sleep(20ms)`를 `tokio::time::sleep(20ms).await`로
+    교체했다(최대 5초 대기 동안 더는 Tokio 워커 스레드 자체를 막지 않는다). 유일한 동기
+    호출부는 `#[allow(dead_code)] save_history`(테스트 호환 진입점) 하나뿐이라 자체 1회용
+    `current_thread` 런타임으로 감쌌다(`tools.rs::delegate_run_with_meta`와 동일 관례).
+    `agent.rs`의 3개 직접 동기 테스트 호출부는 `#[tokio::test] async fn`으로 전환.
+  - **5. `delegate_task` 중첩 Tokio 런타임 제거 — 전면 보류(plan/01 §3.3)**: 호출 스택을
+    끝까지 추적해 `agent.rs`의 `delegate_task` 분기(이미 async 컨텍스트)가
+    `tools::dispatch_delegate_task`(동기)를 거쳐 `delegate_run_with_meta`의
+    `std::thread::scope`+신규 `current_thread` 런타임 `block_on`에 이른다는 것, 그리고 이
+    설계가 원래 호출자(Tokio 워커 스레드)를 서브에이전트 실행 전체 기간 동안 동기
+    블로킹한다는 것을 확인했다. 다만 올바른 해법(`dispatch_delegate_task` 전체를
+    `async fn`화해 `thread::scope`+런타임 생성을 없애고 `run_subagent(...).await`를 직접
+    호출, 취소 폴링도 `tokio::select!`로 교체)은 `tools.rs:6726`의
+    `delegate_run_does_not_panic_inside_tokio_runtime` 회귀 시험(과거 실제 중첩 런타임
+    패닉을 막기 위해 작성된 것으로 보이는 이름)이 지키는 바로 그 경로를 다시 건드리는
+    멀티-함수 리팩터이고, `DELEGATE_RUNNER` 테스트 목(mock) 주입 지점까지 전파해야 한다.
+    서브에이전트 실행은 이 프로젝트의 핵심 실행 경로이자 이미 한 번 패닉 버그가 났던 자리라
+    "작게 쪼개서 안전한 부분만" 나눌 지점을 찾지 못해 이번 라운드는 구현하지 않고 보류했다
+    (상세 사유는 `plan/01-...md` §3.3 각주).
+  - **회귀 시험 신규 4건**: `tools.rs::read_file_cache_shortcuts_an_unchanged_reread_but_not_after_a_real_change`,
+    `tools.rs::marking_a_path_evicted_forces_a_real_reread_even_if_disk_is_unchanged`,
+    `tools.rs::context_store_connection_is_reused_for_the_same_workspace_but_reopened_for_a_different_one`,
+    `compact.rs::preflight_gate_reports_evicted_read_file_paths_but_keeps_the_newest_intact`,
+    `compact.rs::preflight_gate_reports_no_evicted_paths_when_nothing_is_compacted`.
+  - **실측**: `cargo build --workspace` EXIT=0. `cargo test -p connect-engine --lib` 1110
+    passed(전체 재실행 시 `mcp::tests::a_configured_per_server_timeout_is_honored_...` 1건이
+    병렬 부하로 간헐 타임아웃 — 단독 재실행 시 통과, 이번 변경과 무관). `agent::tests::` 51건
+    전부 통과. `cargo test -p connect-engine --test qa4_cli` 6건 통과. `cargo test -p
+    connect-desktop --lib` 0건(바이너리 크레이트, `--lib` 대상 테스트 없음 — 기존 상태).
+
+- **2026-12-06 (v1.1.11 → v1.1.12 · 26차/27차 QA S3 백로그 5건("전체 수정 진행") 구현)**:
+  26차(`QA-종합-2026-12-06-전체점검-26차.md` §F/§J)·27차(UX-06) 보고서에서 "구현하지 않고
+  제안만 남겨뒀던" S3 항목 5개를 실제로 구현했다.
+  - **UX-04 — CLI `--help` 첫인상**: `args.rs::print_help()` 맨 위에 Quick Start 3~5줄
+    추가(`run "<prompt>" --base-url ... --model ...`, `doctor --output-format tty`) — 명령
+    전체 목록·순서는 원본 그대로, 추가 블록만 새로 썼다(원본에도 없던 블록).
+  - **UX-01 — `doctor` 가 `--output-format tty` 를 줘도 늘 raw JSON만 냈음**: `--help` 가
+    이미 "첫 줄 doctor: ok/attention" 을 약속하고 있었는데(원본 `CliHarness.ts`
+    `describeReachableProvider`/`probeProvider` 그대로 베낀 문구) 실제로는 그 플래그를
+    완전히 무시했다. `doctor.rs::doctor_text_summary()` 신설(원본 헤드라인·`provider:`/
+    `model:` 줄 모양 재현, `doctor_report()`의 JSON 을 다시 쓰지 않고 읽기만 함) +
+    `main.rs::doctor()`에서 `--output-format tty`일 때만 사용 — 기본값(JSON)은 그대로라
+    기존 스크립트/CI는 영향 없음. 테스트 3건.
+  - **UX-02 — `language: "ko"` 설정에도 빈 프롬프트 조기 종료 메시지가 영어로 나옴**: 원인은
+    번역 사전 누락이 아니라 **타이밍**이었다 — `i18n::set_ui_language`는 `agent::run_command`
+    진입 시점(agent.rs:386)에야 걸리는데, `main.rs::run()`의 "run" 분기는 그보다 먼저
+    `config::Settings::load`→빈 프롬프트 체크→`i18n::localize(...)`를 거쳤다. 그래서 같은
+    실행의 다른 메시지는 설정대로 한국어가 나와도 이 조기 종료 메시지만 항상 영어였다.
+    설정 로드 + `set_ui_language` 호출을 조기 종료 검사보다 앞으로 옮겨 통일(기존의 이중
+    `Settings::load` 호출은 하나로 합침). 실제 바이너리 기준 통합 테스트
+    `qa4_cli.rs::ux02_empty_prompt_message_honors_configured_korean_language` 추가.
+  - **UX-03 — `--yes`로 작업공간 밖 쓰기가 자동 승인될 때 경고가 전혀 안 나감**: 코드에
+    "작업공간 밖 경로 — …" 경고(`userMessage`, level:warning)가 이미 있었지만
+    `agent.rs::check_permission`에서 `policy.evaluate()`가 guarded(작업공간 밖)+`--yes`
+    조합을 그 자리에서 바로 `Allow`로 돌려버려(`permissions.rs::evaluate` ⑥/⑧ 분기),
+    그 경고가 있던 더 아래쪽 코드는 **전혀 실행되지 않았다**(실측: `--permission-mode
+    workspaceWrite --yes`로 작업공간 밖에 `write_file` → `ok:true`뿐, 경고 이벤트 0개).
+    경고 계산·발행을 `policy.evaluate()` 호출 **전**으로 옮겨 Allow/Deny/Ask 어느 쪽으로
+    가든 항상 뜨게 고침(아래쪽의 중복 계산은 제거). 회귀 테스트
+    `check_permission_yes_auto_approves_outside_workspace_write_but_still_warns` 추가 —
+    기존 `check_permission_allow_for_run_skips_non_critical_but_keeps_critical_and_readonly`
+    실행 로그에서도 이 경고가 이제 뜨는 것을 재확인.
+  - **UX-06 — Desktop "실행 이력·성능" 대시보드가 비모달이라 뒤에서 채팅이 그대로 전송됨**:
+    27차에서 "전체 포커스트랩 재설계는 범위 밖"이라 미수정 보류했던 것을, 이 대시보드
+    하나에만 한정해 최소 수정. `overlay_enhancements.js::guardChatInputWhileModalOpen()`
+    신설 — 모달이 열려 있는 동안 `#input`/`#sendButton`을 비활성화하고(이전에 이미
+    비활성화 상태였으면 그 상태를 그대로 복원), `MutationObserver`로 모달 백드롭 노드가
+    문서에서 사라지는 순간(Esc·X·배경 클릭·명시적 close 전부 공통 경로) 되돌린다. 공용
+    `webview/` 자산은 건드리지 않았다. 소스 패턴 테스트
+    `main.rs::tests::ux06_run_history_modal_guards_chat_input_while_open` +
+    실제 CDP 실조작으로 직접 확인(아래 검증 참고).
+  - **검증**: engine lib `cargo test -p connect-engine --lib` 1105/1106(기존 flaky
+    `mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default`
+    격리 재실행 통과, 무관) · desktop bin `--test-threads=1` 141/141 · `dist/` 재빌드 후
+    실제 release 바이너리로 전부 재확인: (a) CLI — 실제 로컬 모델 서버(`127.0.0.1:8000`,
+    `qwen_3.8`)로 샌드박스 작업공간에서 파일 생성·버그 수정 왕복 정상, 모의 서버로
+    UX-02/UX-03 각각 재현; (b) Desktop — 샌드박스(`CONNECT_WORKSPACE`/`CONNECT_CODE_DATA_DIR`
+    등 전부 스크래치패드, 실제 사용자 데이터 미사용) + CDP(`WEBVIEW2_ADDITIONAL_BROWSER_
+    ARGUMENTS=--remote-debugging-port`)로 `#connectEnhHistBtn` 클릭 → `#input`/`#sendButton`
+    `disabled:true` 확인 → X 버튼으로 닫기 → `disabled:false`로 정확히 복원 확인, 종료는
+    추적한 PID에 `WM_CLOSE` 전송(이미지명 기반 강제종료 없음). 테스트용 모의 서버·프록시도
+    전부 정확한 PID(포트 소유자로 재확인, msys `$!`는 Windows 네이티브 PID와 다른 체계임을
+    재확인 후 netstat로 교차검증)로만 종료, 포트 8000(사용자의 실제 로컬 모델 서버)은
+    비간섭 확인. 커밋은 "커밋" 지시 전까지 보류.
+
+- **2026-12-06 (v1.1.10 → v1.1.11 · `QA-종합-2026-12-06-전체점검-27차.md` UX-05 수정)**:
+  사용자가 붙여넣은 "추가 지시 — 공격적 자율 QA 모드"(Broken Path · Monkey Test · 상태조합 ·
+  Silent Failure 우선 탐색)를 그대로 따라 CLI(`dist/connect-engine.exe`)와 Desktop(CDP 실조작)
+  양쪽에 공격적 회귀 테스트를 돌렸다. 결함은 아니지만 확인한 강점: 같은 워크스페이스에
+  동시에 5개 프로세스로 CLI를 띄워도 `session.json` 손실·손상 없음(파일 락 정상), 모의 서버가
+  같은 도구 호출을 반복시켜도 "동일 도구 호출 반복 감지"가 2회까지 끼어들어 정상 중단, 엔진을
+  도구 호출 중간에 강제 종료해도 다음 실행 때 `.connect-code/journal.json` 재생으로
+  `[중단됨]` 요약과 함께 복구되고 안 읽은 파일의 덮어쓰기는 막힘, Desktop에서 Enter 8연타해도
+  중복 전송 없음, Stop 버튼을 응답 중간에 눌러도 깨끗이 취소되고 바로 다음 턴에 정상 응답,
+  같은 WebView2 프로필·디버그 포트로 즉시 재실행해도 패닉 없음(11차 BUG-006 재현 안 됨,
+  기존 수정 유지 확인), 창을 5번 연속 빠르게 리사이즈해도 응답성·채팅 전송 정상.
+  - **UX-05(실결함, 수정함) — 손상된 `hooks.json`이 아무 경고 없이 조용히 무시됨**: 실제
+    release 바이너리로 `.connect-code/hooks.json`에 `{ this is not valid json !!!`를 두고
+    `run`을 실행해도 exit 0·정상 완료, stdout·로그 어디에도 "hooks" 언급이 한 글자도 없었다
+    (`hooks.rs::collect_hooks_file`이 `Vec<HookDef>`/`Value` 파싱을 둘 다 실패해도 그냥
+    넘어감). 훅이 하나도 안 돌아도 사용자가 알 길이 없는 Silent Failure(§5 최우선 탐색
+    대상). 수정: `HookExecutor`에 `parse_errors: Vec<String>` 필드 추가, JSON 문법이 실제로
+    깨졌을 때만(빈 파일·유효하지만 훅 모양이 아닌 JSON은 소음 방지로 제외) 경로+사유를
+    쌓고, `agent.rs`의 최초 로드 지점(매 턴 재로드되는 2차 호출부는 반복 경고 방지로 제외)에서
+    `corrupt_session_notice`와 같은 방식으로 `userMessage`(level:warning) 카드 1회 발행.
+    회귀 테스트 2건(`load_reports_parse_error_for_malformed_hooks_json`,
+    `load_does_not_report_empty_or_valid_non_hook_json_as_error`).
+  - **검증**: `cargo test -p connect-engine --lib` 1101/1102(기존 flaky `mcp::tests::
+    a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default` 격리 재실행
+    통과, 무관), `dist/` 재빌드 후 release 바이너리로 수정 전/후 재현(수정 전: 무경고·무흔적 /
+    수정 후: `[hooks] ...` stderr + 경고 카드 1회).
+  - **미검증으로 남은 것**: Desktop 더블클릭/연속클릭 레이스, 설정 모달 세부, 장시간(수십 분
+    단위) 반복 사용 메모리 추이 — 보고서 §미검증 영역 참조.
+
 - **2026-12-06 (v1.1.9 → v1.1.10 · `QA-종합-2026-12-06-전체점검-25차.md` TEST-M1 수정)**:
   사용자가 "실제 로컬서버 점검 진행후 전체 개선 진행"이라고 지시했다. 먼저 실제 로컬 모델
   서버(llama.cpp, `127.0.0.1:8000`, `qwen_3.8`, 인증 없음, 사용자 config.json 기준)가 지금

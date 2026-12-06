@@ -90,6 +90,65 @@ pub fn doctor_report(settings: &Settings, probe: &ProbeResult) -> Value {
     })
 }
 
+/// 26차 QA(2026-12-06, UX-01): `--output-format tty` 로 받을 사람이 읽을 요약 — 원본
+/// `CliHarness.ts::describeReachableProvider`/`probeProvider` 의 "doctor: ok"/"doctor: attention
+/// - …" 헤드라인 + `provider:`/`model:` 줄 모양을 그대로 따른다(`--help` 가 이미 이 모양을
+/// 약속하고 있었다 — 지금까지는 `--output-format tty` 를 줘도 doctor 는 그 값을 무시하고
+/// 항상 raw JSON을 냈다). `doctor_report()` 가 만든 JSON을 다시 쓰지 않고 그 결과에서 읽기만
+/// 한다 — 판단 로직이 두 곳에서 갈리지 않게.
+pub fn doctor_text_summary(out: &Value) -> String {
+    let ok = out["ok"].as_bool().unwrap_or(false);
+    let model_not_in_list = out["modelNotInList"].as_bool().unwrap_or(false);
+    let model = out["model"].as_str().unwrap_or("");
+    let models: Vec<&str> = out["models"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let mut lines = Vec::new();
+    let headline = if !ok {
+        lines.push(format!(
+            "provider: unreachable - {}",
+            out["error"].as_str().unwrap_or("no answer")
+        ));
+        "attention - the active provider did not answer".to_string()
+    } else if model_not_in_list {
+        let shown: Vec<&str> = models.iter().take(5).copied().collect();
+        let more = if models.len() > 5 { ", …" } else { "" };
+        lines.push(format!(
+            "provider: reachable ({} model{})",
+            models.len(),
+            if models.len() == 1 { "" } else { "s" }
+        ));
+        lines.push(format!(
+            "model: \"{model}\" is not in this endpoint's list (served: {}{more})",
+            shown.join(", ")
+        ));
+        format!("attention - the configured model \"{model}\" is not served by this endpoint")
+    } else {
+        lines.push(format!(
+            "provider: reachable ({} model{})",
+            models.len(),
+            if models.len() == 1 { "" } else { "s" }
+        ));
+        "ok".to_string()
+    };
+    let mut text = format!("doctor: {headline}\n");
+    for l in lines {
+        text.push_str(&l);
+        text.push('\n');
+    }
+    text.push_str(&format!("baseUrl: {}\n", out["baseUrl"].as_str().unwrap_or("")));
+    text.push_str(&format!(
+        "serverProbe: {}\n",
+        out["serverProbe"].as_str().unwrap_or("")
+    ));
+    text.push_str(&format!(
+        "preSendGate: {}\n",
+        out["preSendGate"].as_str().unwrap_or("")
+    ));
+    text
+}
+
 /// 관리 `.gitignore` 줄 — 원본 doctor 의 보고.
 pub fn managed_gitignore_lines() -> Vec<&'static str> {
     vec![
@@ -192,6 +251,46 @@ mod tests {
         assert!(!lines.iter().any(|l| l.as_str().unwrap().starts_with("calendar:")));
         assert_eq!(r["gitignore"]["managed"], true);
         assert!(r["gitignore"]["lines"].as_array().unwrap().len() > 0);
+    }
+
+    #[test]
+    fn text_summary_ok_headline_when_reachable_and_model_served() {
+        let mut s = Settings::default();
+        s.engine = EngineId::OpenaiCompat;
+        s.base_url = "http://localhost:11434/v1".into();
+        s.model = "gpt-4".into();
+        let out = doctor_report(&s, &reachable_probe());
+        let text = doctor_text_summary(&out);
+        assert!(text.starts_with("doctor: ok\n"), "{text}");
+        assert!(text.contains("provider: reachable (2 models)"), "{text}");
+        assert!(!text.contains("model:"), "ok 상태에서는 model 줄이 없어야 한다: {text}");
+    }
+
+    #[test]
+    fn text_summary_attention_headline_when_unreachable() {
+        let mut s = Settings::default();
+        s.engine = EngineId::OpenaiCompat;
+        s.base_url = "http://localhost:11434/v1".into();
+        s.model = "gpt-4".into();
+        let out = doctor_report(&s, &net_unreachable());
+        let text = doctor_text_summary(&out);
+        assert!(text.starts_with("doctor: attention - the active provider did not answer\n"), "{text}");
+        assert!(text.contains("provider: unreachable - connection refused"), "{text}");
+    }
+
+    #[test]
+    fn text_summary_attention_headline_when_model_not_served() {
+        let mut s = Settings::default();
+        s.engine = EngineId::OpenaiCompat;
+        s.base_url = "http://localhost:11434/v1".into();
+        s.model = "claude-3".into();
+        let out = doctor_report(&s, &reachable_probe());
+        let text = doctor_text_summary(&out);
+        assert!(
+            text.starts_with("doctor: attention - the configured model \"claude-3\" is not served by this endpoint\n"),
+            "{text}"
+        );
+        assert!(text.contains("model: \"claude-3\" is not in this endpoint's list (served: gpt-4, gpt-3.5)"), "{text}");
     }
 
     #[test]

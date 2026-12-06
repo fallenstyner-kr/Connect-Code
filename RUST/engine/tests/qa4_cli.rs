@@ -256,3 +256,34 @@ fn bug1_rename_slash_command_also_emits_a_session_title_event() {
     });
     assert!(has_session_title_event, "no sessionTitle event with the new title in stdout:\n{stdout}");
 }
+
+/// 26차 QA(2026-12-06, UX-02): `language: "ko"` 설정을 두고도 빈 프롬프트 조기 종료 메시지가
+/// 영어로 나왔다 — `i18n::set_ui_language`가 아직 안 걸린 시점(`agent::run_command` 진입 전)에
+/// 그 메시지가 나갔기 때문. 실제 바이너리로 재현: 설정을 먼저 읽어 언어를 고정한 뒤에 조기
+/// 종료 메시지를 내도록 고쳤다.
+#[test]
+fn ux02_empty_prompt_message_honors_configured_korean_language() {
+    let sb = Sandbox::new("ux02");
+    let (l, url) = listener();
+    let config_path = sb.root.join("config.json");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"{{"engine":"openai-compat","baseUrl":"{url}","model":"mock-model","mode":"auto","permissionMode":"workspaceWrite","language":"ko"}}"#
+        ),
+    )
+    .unwrap();
+    let mut cmd = sb.engine();
+    cmd.args(["run", "", "--output-format", "json"])
+        .args(["--cwd", &path_arg(&sb.ws()), "--config", &path_arg(&config_path)]);
+    let (out, elapsed) = run_with_limit(cmd, Duration::from_secs(30));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("보낼 내용이 없습니다"), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("no prompt to send"),
+        "language:ko 설정인데 영어 원문이 그대로 나왔다: {stderr}"
+    );
+    assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}");
+    assert!(!was_contacted(&l), "empty prompt must never reach the model server");
+}

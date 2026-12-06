@@ -8,13 +8,14 @@
 //! 1) `read_file` 성공 직후 [`FileReadCache::mark_read`]로 켜고,
 //! 2) 압축([`crate::compact`])이 그 tool 결과를 히스토리에서 지우면 [`FileReadCache::mark_evicted`]로 끈다.
 //!
-//! **2026-12-05 구현 범위**: 이 캐시 구조체·조회/갱신 API는 완성했지만, `ToolExecutor::execute`의
-//! `read_file` 경로에 실제로 연결하지는 않았다(미배선) — 연결하려면 `agent.rs`가 `read_file` 성공
-//! 뒤 `mark_read`를 부르고, `compact.rs`의 Stage 1 압축이 해당 `read_file` 결과를 지울 때
-//! `mark_evicted`를 부르는 두 지점이 **같은 라운드에 함께** 맞아야 한다 — 한쪽만 배선하면
-//! "압축으로 비워진 파일을 모델이 다시 읽으려 하는데 디스크 대신 캐시가 거짓으로 '안 바뀜'을
-//! 돌려줄" 위험이 생긴다(모델에게 내용을 잘못 숨기는 것). 이번 라운드는 plan/03 §3.5(히스테리시스
-//! 마이크로 압축)의 퇴거 신호와 짝지어야 안전하므로, 그 작업을 마친 뒤 이어서 배선한다.
+//! **배선(2026-12-06, plan/02 §B.3 마무리)**: `ToolExecutor::execute`(`tools.rs`)가 `read_file`
+//! 직전에 `stat`만으로 조회해 캐시 적중 시 디스크 재읽기 없이 `unchanged: true`를 돌려주고,
+//! 성공한 실제 읽기 뒤에는 [`FileReadCache::mark_read`]를 호출한다. 퇴거는 `compact.rs`의
+//! `preflight_gate_with_options`가 압축 전후로 `read_file` 결과(assistant `tool_calls`로
+//! 역추적한 경로)의 내용이 살아남았는지 비교해 `PreflightGate::evicted_read_paths`에 담고,
+//! `agent.rs`가 그 경로들로 [`FileReadCache::mark_evicted`](`ToolExecutor::mark_file_evicted`
+//! 경유)를 호출한다 — 두 지점이 같은 커밋에 들어 있다(아래 모듈의 LRU/서명 비교 로직 자체는
+//! 바뀌지 않았다).
 
 use std::collections::{HashMap, VecDeque};
 

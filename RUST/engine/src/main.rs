@@ -108,6 +108,17 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
     }
     match args.command.as_str() {
         "run" => {
+            // 26차 QA(2026-12-06, UX-02): 아래 "빈 프롬프트" 등 조기 종료 메시지들은 지금까지
+            // `agent::run_command`(설정을 읽고 `i18n::set_ui_language`를 거는 곳, agent.rs:386)
+            // 보다 먼저 실행돼, 설정에 `language: "ko"`를 둬도 늘 영어로 나왔다(실측: 같은 실행
+            // 안의 다른 메시지는 한국어인데 이 조기 종료 메시지만 영어 — 번역 사전이 없어서가
+            // 아니라 사전에 키가 이미 있는데도 이 시점엔 아직 안 걸려 있었다). 설정을 조기
+            // 종료 검사보다 먼저 읽어 언어를 먼저 고정한다 — 실패하면 그냥 기본값(영어)으로
+            // 둔다(기존 동작과 동일, 조기 종료 자체를 막지 않는다).
+            let early_settings = config::Settings::load(&args.config).ok();
+            if let Some(s) = &early_settings {
+                i18n::set_ui_language(s.language, args.host_language.as_deref().unwrap_or(""));
+            }
             // 원본 `main.ts:163` — 빈 프롬프트로는 실행하지 않는다 (exit 2) 그리고 **AUTO 경고보다
             // 먼저** 둔다 (원본 주석 실측: 하지 않을 실행에 먼저 겁을 주는 것이 이상하다).
             // help 가 이미 광고한 규칙("Empty input is refused (exit 2)") 이 여기다 — 종전 것은
@@ -135,7 +146,7 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
             }
             // 원본 `cli/main.ts` 는 AUTO 실행을 **막지 않고 적기만 한다** (스크립트·CI 용이라
             // 확인을 기다리면 쓰임 자체가 깨진다). stdout 은 순수 JSON — stderr 로 낸다.
-            if let Ok(s) = config::Settings::load(&args.config) {
+            if let Some(s) = &early_settings {
                 // `--terminal` 은 stdin 으로 카드에 답한다 — "승인 카드 없이 실행" 안내는 틀린 말이다.
                 let is_interactive = connect_engine::tty::is_terminal()
                     || args.terminal
@@ -221,7 +232,16 @@ async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
             connect_engine::ledger::doctor_json(&settings.raw, &session::effective_cwd(&args.cwd)),
         );
     }
-    println!("{}", out);
+    // 26차 QA(2026-12-06, UX-01): `--output-format tty` 를 줘도 doctor 는 그동안 그 값을
+    // 무시하고 늘 raw JSON만 냈다 — `--help`가 이미 약속하는 "첫 줄 doctor: ok/attention" 은
+    // 지금까지 이 경로로는 나온 적이 없었다(실측: 빈 CONNECT_CODE_DATA_DIR로 돌려도 한 줄짜리
+    // JSON뿐). 스크립트/CI가 기대하는 기존 JSON 출력(기본값 `json`)은 그대로 둔다 — `tty`를
+    // 명시한 사람에게만 사람이 읽을 요약을 낸다.
+    if args.output_format == "tty" {
+        print!("{}", doctor::doctor_text_summary(&out));
+    } else {
+        println!("{}", out);
+    }
     // 원본: --strict 은 진단이 ok 가 아니면 exit 1 (스크립트·CI 용).
     if args.strict && out["ok"] != serde_json::json!(true) {
         std::process::exit(1);

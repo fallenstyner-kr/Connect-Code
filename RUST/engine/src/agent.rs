@@ -444,6 +444,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 체크포인트를 `.connect-code/undo.json` 에서 복원해 `/undo`·`/redo` 가 동작하게 한다.
     let mut undo = UndoManager::load(&cwd);
     let mut hooks = HookExecutor::load_with_settings(&cwd, &settings);
+    // 27차 QA(2026-12-06, UX-05): 손상된 hooks.json 을 그대로 두고 실행해도 지금까지
+    // 아무 경고가 없었다 — 훅이 하나도 안 돌아도 사용자가 알 길이 없는 Silent Failure였다.
+    // `corrupt_session_notice`와 같은 방식으로 한 번만 경고한다(매 턴 재로드되는
+    // 2차 호출부에서는 반복 경고하지 않는다 — 깨진 파일을 고치지 않는 한 매 턴 반복돼 소음이 된다).
+    for err in hooks.parse_errors() {
+        renderer.ensure_started();
+        eprintln!("[hooks] {err}");
+        renderer.event(&json!({
+            "type": "userMessage",
+            "event": { "message": format!("훅 설정을 읽지 못했습니다 — 문법 오류로 무시됩니다: {err}"), "level": "warning" },
+        }));
+    }
     // 작업 폴더가 가져온 실행 항목(훅 · MCP 서버)은 승인한 것만 돌린다 (`BUG-002`).
     let mut exec_gate = crate::exec_gate::ExecGate::new();
     let journal_enabled = settings.raw_bool("contextStore.journal.enabled", true);
@@ -654,7 +666,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         &history,
                         &mut saved_cursor,
                         Some(&cwd),
-                    );
+                    )
+                    .await;
                 }
                 let configured_window = settings
                     .raw_u64("contextWindow.maxTokens", crate::compact::DEFAULT_WINDOW_TOKENS as u64)
@@ -1550,7 +1563,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if (compactor.over_budget(&history) || est_now >= compactor.config.budget_tokens)
                 && history.len().saturating_sub(leading_system_count(&history)) > saved_cursor
             {
-                let _ = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd));
+                let _ = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
             }
             let pre = crate::compact::preflight_gate_with_options(
                 &compactor,
@@ -1562,6 +1575,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 base_max_tokens,
                 &preflight_opts,
             );
+            // plan/02 §B.3(2026-12-06): 압축이 지운 `read_file` 결과는 캐시에서도 퇴거해야
+            // 한다 — 안 하면 모델이 다시 읽으려 할 때 디스크 대신 캐시가 거짓으로 "안 바뀜"을
+            // 돌려줘 내용을 잘못 숨기게 된다.
+            for path in &pre.evicted_read_paths {
+                executor.mark_file_evicted(path);
+            }
             last_window = pre.window;
             journal.record(
                 crate::journal::RULE,
@@ -1580,7 +1599,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     &history,
                     &mut saved_cursor,
                     Some(&cwd),
-                );
+                )
+                .await;
                 journal.record_compacted_out(iterations);
                 renderer.event(&json!({
                     "type": "userMessage",
@@ -1648,7 +1668,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 // user 메시지를 더 넣는 코드가 없다).
                 if history.last().map(|m| m["role"] == "user").unwrap_or(false) {
                     history.pop();
-                    let _ = replace_session_history(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd));
+                    let _ = replace_session_history(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
                 }
                 stop_reason = "context-blocked".to_string();
                 break 'outer;
@@ -1779,7 +1799,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     &history,
                                     &mut saved_cursor,
                                     Some(&cwd),
-                                );
+                                )
+                                .await;
                                 renderer.event(&json!({
                                     "type": "status",
                                     "message": format!("컨텍스트 한계 초과 감지 → 자동 압축 후 재시도 ({before_t}→{after_t} tok)"),
@@ -1870,7 +1891,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             &mut renderer,
                         );
                         renderer.summary(&turn_text, false, "error");
-                        save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd))?;
+                        save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await?;
                         exec_log.run_end("error", iterations);
                         journal.save();
                         crate::storage::ignore_generated_state(&cwd);
@@ -3141,9 +3162,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 // 조용히 무력화됐다. 실제 내용으로 지문을 다시 계산해 넘긴다.
                                 let fp = tools::file_fingerprint_from_bytes(content.as_bytes())
                                     .unwrap_or_default();
-                                if let Ok(cs) = crate::context_store::ContextStore::open(&cwd) {
-                                    let _ = cs.store_file_fact(rel_p, &fp, &content);
-                                }
+                                // plan/02 §B.2(2026-12-06 잔여): 매 호출마다 새 SQLite WAL
+                                // 커넥션을 열지 않고 이 세션의 `executor`가 들고 있는 걸 재사용한다.
+                                executor.store_file_fact(&cwd, rel_p, &fp, &content);
                             }
                         }
                     }
@@ -3778,7 +3799,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     window_registry.save(&cwd);
     // 되돌리기·세션 영속 (Phase 4-4 + BUG-002) — `streamEnd` (`renderer.summary`) 보다 먼저
     // 디스크에 반영해야 호스트가 `streamEnd` 직후 `undo_status_view` 로 툴바 Undo 버튼을 즉시 켤 수 있다.
-    save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd))?;
+    save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await?;
     let _ = undo.save(&cwd);
     renderer.summary(&final_text, success, &stop_reason);
     if !success && offers_continue(&stop_reason) {
@@ -4606,6 +4627,24 @@ async fn check_permission(
     } else {
         policy
     };
+    // 26차 QA(2026-12-06, UX-03): 작업공간 밖 경로를 쓰는데 `--yes`가 걸려 있으면
+    // `policy.evaluate()`가 바로 몇 줄 아래에서 `Allow`를 돌려줘(위 confirmation_reason_within
+    // 의 `guarded` 분기), 이 함수 더 아래쪽에 있던 "작업공간 밖 경로 — …" 경고가 **그 경로에선
+    // 아예 실행되지 않았다**(실측: `--permission-mode workspaceWrite --yes`로 `write_file`을
+    // 작업공간 밖에 쓰면 `ok:true`만 나오고 경고 이벤트가 하나도 없음). 그래서 판정 전에
+    // 먼저 계산해 Allow/Deny/Ask 어느 쪽으로 가든 사용자가 항상 이 경고를 보게 한다.
+    let outside = input["path"]
+        .as_str()
+        .map(|p| !crate::workspace_guard::is_within_workspace(cwd, std::path::Path::new(p)))
+        .unwrap_or(false);
+    if outside {
+        let p = input["path"].as_str().unwrap_or("");
+        let message = crate::i18n::tr(&format!("작업공간 밖 경로 — {p}"), &format!("Path outside the workspace — {p}"));
+        renderer.event(&json!({
+            "type": "userMessage",
+            "event": { "message": message, "level": "warning" },
+        }));
+    }
     match policy.evaluate(&tc.name, &spec_permission, input, cwd) {
         crate::permissions::PolicyDecision::Allow => return Ok(PermissionDecision::Allowed),
         crate::permissions::PolicyDecision::Deny => {
@@ -4653,22 +4692,10 @@ async fn check_permission(
         && crate::trust::bash_command_prefix(input["command"].as_str().unwrap_or("")).is_none();
     // 작업공간 밖 경로는 신뢰 지름길을 타지 않는다 (원본 `outside_workspace` lane).
     // `trust.rs` 규칙이 "경로 없는 규칙 = 이 작업공간에서 이 도구"로 넓어졌으므로,
-    // 이 겹이 없으면 작업공간 밖 쓰기까지 그 규칙으로 통과한다.
-    let outside = input["path"]
-        .as_str()
-        .map(|p| !crate::workspace_guard::is_within_workspace(cwd, std::path::Path::new(p)))
-        .unwrap_or(false);
+    // 이 겹이 없으면 작업공간 밖 쓰기까지 그 규칙으로 통과한다. (`outside`는 위에서 이미 계산·경고했다.)
     let sensitive = matches!(spec_permission.as_str(), "write" | "execute")
         && crate::permissions::is_sensitive_write_target(input, cwd);
     let critical = critical_cmd || sensitive;
-    if outside {
-        let p = input["path"].as_str().unwrap_or("");
-        let message = crate::i18n::tr(&format!("작업공간 밖 경로 — {p}"), &format!("Path outside the workspace — {p}"));
-        renderer.event(&json!({
-            "type": "userMessage",
-            "event": { "message": message, "level": "warning" },
-        }));
-    }
     // 삭제 · 작업공간 밖 쓰기는 "항상 허용" 규칙으로 건너뛰지 않는다 — 매번 묻는다 (QA BUG-007).
     let guarded = crate::permissions::confirmation_reason_within(
         &spec_permission,
@@ -5213,7 +5240,11 @@ fn backup_unreadable_session(session_file: &Path, raw: &str) {
 struct SessionFileLock(std::path::PathBuf);
 
 impl SessionFileLock {
-    fn acquire(session_file: &Path) -> Self {
+    /// plan/01 §3.3(2026-12-06 잔여): 모든 운영 호출부가 `run_command`(async fn) 안에서
+    /// 직접(스폰 없이) 불린다 — 경합 중엔 최대 5초를 `std::thread::sleep`으로 돌아, 그 시간
+    /// 동안 이 턴을 처리하던 tokio 워커 스레드 자체가 막혀 같은 런타임의 다른 작업(다른 세션의
+    /// 턴 등)도 밀렸다. `tokio::time::sleep`으로 바꿔 대기 중엔 워커 스레드를 양보한다.
+    async fn acquire(session_file: &Path) -> Self {
         let lock_path = session_file.with_extension("json.lock");
         if let Some(parent) = lock_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -5239,7 +5270,7 @@ impl SessionFileLock {
                     if std::time::Instant::now() >= deadline {
                         return SessionFileLock(lock_path);
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
         }
@@ -5262,7 +5293,7 @@ fn session_read_cache() -> &'static std::sync::Mutex<std::collections::HashMap<s
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn save_history_delta(
+async fn save_history_delta(
     session_file: &Path,
     run_id: &str,
     history: &[Value],
@@ -5279,7 +5310,7 @@ fn save_history_delta(
     if let Some(parent) = session_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _lock = SessionFileLock::acquire(session_file);
+    let _lock = SessionFileLock::acquire(session_file).await;
     // qwen-code 비교조사 후속(2026-12-05, plan/05 §3.4 점 3 "경로당 단일 writer"): 우리가 마지막으로
     // 쓴 뒤로 이 파일을 아무도(다른 프로세스 포함) 건드리지 않았다면(mtime 비교), 방금 우리가
     // 메모리에 들고 있던 그 내용을 그대로 재사용해 디스크 재읽기+재파싱을 건너뛴다. 외부에서
@@ -5422,7 +5453,7 @@ fn build_compactor(settings: &Settings, gate_threshold: usize) -> ContextCompact
 }
 
 /// 압축 후 `history` 를 세션 파일의 활성 대화 `messages` 로 통째로 교체해 영속화한다.
-fn replace_session_history(
+async fn replace_session_history(
     session_file: &Path,
     run_id: &str,
     history: &[Value],
@@ -5432,7 +5463,7 @@ fn replace_session_history(
     if let Some(parent) = session_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _lock = SessionFileLock::acquire(session_file);
+    let _lock = SessionFileLock::acquire(session_file).await;
     let raw = std::fs::read_to_string(session_file).ok();
     let parsed: Option<Value> = raw.as_ref().and_then(|r| serde_json::from_str(r).ok());
     let mut v: Value = parsed.filter(|x| x.is_object()).unwrap_or_else(|| json!({ "conversations": [] }));
@@ -5474,12 +5505,17 @@ fn replace_session_history(
 }
 
 /// 대화 이력을 세션 파일에 쓴다 (중간 저장 · 단위 테스트 호환 진입점).
+/// plan/01 §3.3(2026-12-06): 이 진입점만 동기 호출부(테스트)를 가지므로, 자체
+/// 1회용 current-thread 런타임으로 비동기 `save_history_delta`를 감싼다
+/// (`tools.rs::delegate_run_with_meta`/`mcp.rs`/`web_search.rs`의 기존 관례와 동일).
 #[allow(dead_code)]
 fn save_history(session_file: &Path, run_id: &str, history: &[Value]) {
     let body = &history[leading_system_count(history)..];
     let existing = load_history(session_file).len();
     let mut cursor = existing.min(body.len());
-    let _ = save_history_delta(session_file, run_id, history, &mut cursor, None);
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        let _ = rt.block_on(save_history_delta(session_file, run_id, history, &mut cursor, None));
+    }
 }
 
 /// G-08 (p9) — 회상 블록 (원본 `TurnRecall`): 압축이 있었던 세션의 새 실제 사용자
@@ -6082,8 +6118,8 @@ pub(crate) mod tests {
     /// 비어 있다"고 믿는 baseline)가 같은 세션 파일에 겹쳐 쓰면, 나중에 쓰는 쪽은 상대가
     /// 쓴 걸 자기 턴 뒤에 이어 붙이지 않고 별도 대화로 분리해야 한다(서로 못 본 질문에
     /// 답한 것처럼 한 대화로 섞이면 안 됨 — 데이터 손실은 없어야 함).
-    #[test]
-    fn concurrent_session_writers_do_not_interleave_into_one_conversation() {
+    #[tokio::test]
+    async fn concurrent_session_writers_do_not_interleave_into_one_conversation() {
         let dir = std::env::temp_dir().join(format!("connect-concurrent-session-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("session.json");
@@ -6099,10 +6135,10 @@ pub(crate) mod tests {
         let mut cursor_a = 0usize;
         let mut cursor_b = 0usize;
 
-        save_history_delta(&file, "run-a", &history_a, &mut cursor_a, None).unwrap();
+        save_history_delta(&file, "run-a", &history_a, &mut cursor_a, None).await.unwrap();
         // B 는 A 의 쓰기를 모른 채(자신의 stale baseline 그대로) 나중에 쓴다 — 실제
         // 동시성 재현(파일 락은 쓰기 자체만 보호하고, 두 run 의 baseline 계산은 각자 독립).
-        save_history_delta(&file, "run-b", &history_b, &mut cursor_b, None).unwrap();
+        save_history_delta(&file, "run-b", &history_b, &mut cursor_b, None).await.unwrap();
 
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         let convs = v["conversations"].as_array().unwrap();
@@ -6116,21 +6152,21 @@ pub(crate) mod tests {
 
     /// QA21-추가조사(2026-12-05, plan/05 §1.4/§3.4) — `saved_cursor` 이후로 새 메시지가
     /// 없으면 세션 파일을 전혀 건드리지 않아야 한다(디스크 읽기/쓰기 둘 다 생략).
-    #[test]
-    fn save_history_delta_skips_disk_io_when_nothing_new_to_persist() {
+    #[tokio::test]
+    async fn save_history_delta_skips_disk_io_when_nothing_new_to_persist() {
         let dir = std::env::temp_dir().join(format!("connect-nochange-session-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("session.json");
 
         let history = vec![json!({ "role": "user", "content": "hi" })];
         let mut cursor = 0usize;
-        save_history_delta(&file, "run-1", &history, &mut cursor, None).unwrap();
+        save_history_delta(&file, "run-1", &history, &mut cursor, None).await.unwrap();
         assert!(file.is_file(), "첫 저장은 파일을 만들어야 한다");
         let mtime_after_first_save = std::fs::metadata(&file).unwrap().modified().unwrap();
 
         std::thread::sleep(std::time::Duration::from_millis(20));
         // 같은 history/cursor 로 다시 호출 — 새로 추가된 메시지가 없다.
-        save_history_delta(&file, "run-1", &history, &mut cursor, None).unwrap();
+        save_history_delta(&file, "run-1", &history, &mut cursor, None).await.unwrap();
         let mtime_after_noop_save = std::fs::metadata(&file).unwrap().modified().unwrap();
         assert_eq!(
             mtime_after_first_save, mtime_after_noop_save,
@@ -6141,15 +6177,15 @@ pub(crate) mod tests {
 
     /// qwen-code 비교조사 후속(2026-12-05, plan/05 §3.4 점 3) — 프로세스 내 세션 캐시이 mtime이
     /// 바뀐(= 우리 모르게 파일이 바뀐) 경우를 맹신하지 않고 반드시 디스크를 다시 읽어야 한다.
-    #[test]
-    fn save_history_delta_falls_back_to_disk_when_the_file_changed_behind_the_cache() {
+    #[tokio::test]
+    async fn save_history_delta_falls_back_to_disk_when_the_file_changed_behind_the_cache() {
         let dir = std::env::temp_dir().join(format!("connect-cache-fallback-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("session.json");
 
         let history_a = vec![json!({ "role": "user", "content": "first" })];
         let mut cursor_a = 0usize;
-        save_history_delta(&file, "run-1", &history_a, &mut cursor_a, None).unwrap();
+        save_history_delta(&file, "run-1", &history_a, &mut cursor_a, None).await.unwrap();
 
         // 캐시가 우리 쓰기를 기억한 "직후", 다른 무언가가(여기선 테스트가 직접) 파일을 건드린다 —
         // mtime이 바뀌므로 다음 호출은 캐시를 못 믿고 디스크를 다시 읽어야 한다.
@@ -6160,7 +6196,7 @@ pub(crate) mod tests {
             json!({ "role": "user", "content": "first" }),
             json!({ "role": "assistant", "content": "second" }),
         ];
-        save_history_delta(&file, "run-1", &history_b, &mut cursor_a, None).unwrap();
+        save_history_delta(&file, "run-1", &history_b, &mut cursor_a, None).await.unwrap();
 
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         let convs = v["conversations"].as_array().unwrap();
@@ -6422,6 +6458,67 @@ pub(crate) mod tests {
         assert_eq!(dec, PermissionDecision::Denied);
         assert!(!allow_for_run_deny);
         assert!(fresh_trust.scopes().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 26차 QA(2026-12-06, UX-03): `--yes`로 작업공간 밖 쓰기가 자동 승인되면(`policy.evaluate()`가
+    /// Allow를 바로 돌려줌) "작업공간 밖 경로 — …" 경고가 그동안 전혀 나가지 않았다 — 판정 전에
+    /// 먼저 계산·경고하도록 고쳤으니 Allowed로 끝나도 캡처된 이벤트에 그 경고가 있어야 한다.
+    #[tokio::test]
+    async fn check_permission_yes_auto_approves_outside_workspace_write_but_still_warns() {
+        use crate::config::{PermissionMode, RunMode};
+
+        let dir = std::env::temp_dir().join(format!("connect-agent-ux03-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control_file = dir.join("control.json");
+
+        let mut settings = Settings::default();
+        settings.mode = RunMode::Edit;
+        settings.permission_mode = PermissionMode::WorkspaceWrite;
+        settings.interactive_control_timeout_ms = 60;
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        let mut trust = crate::trust::TrustStore::load(&dir);
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        let mut allow_for_run = false;
+
+        let tc = ToolCall {
+            id: "tc-ux03".into(),
+            name: "write_file".into(),
+            input: json!({ "path": "../outside.txt", "content": "leaked" }),
+        };
+        let input = json!({ "path": "../outside.txt", "content": "leaked" });
+        let res = check_permission(
+            &mut renderer,
+            &control_file,
+            &settings,
+            &tc,
+            &input,
+            &mut trust,
+            &mut allow_for_run,
+            &dir,
+            false,
+            true, // --yes
+            false,
+            &Some("write".into()),
+            true,
+            &mut queue,
+            &cancel_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, PermissionDecision::Allowed, "--yes must still auto-approve a non-critical outside-workspace write");
+
+        let out = renderer.captured.expect("capture enabled");
+        let warned = out.iter().any(|m| {
+            m["type"] == "userMessage"
+                && m["event"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("outside.txt")
+        });
+        assert!(warned, "no outside-workspace warning emitted, captured events: {out:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

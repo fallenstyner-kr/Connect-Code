@@ -3441,6 +3441,37 @@
     wrap.appendChild(acts);
     shell.box.appendChild(wrap);
     I.mountModal(shell);
+    // 27차 QA(2026-12-06, UX-06): 이 대시보드는 `aria-modal="true"` 뿐 실제 포커스트랩이
+    // 없어, 열려 있는 동안에도 채팅 입력이 뒤에서 그대로 전송됐다(실측: 모달이 뜬 채
+    // #input에 타이핑+Enter → 정상 전송). 전체 모달 프레임워크를 손대는 대신 이 대시보드
+    // 하나에만 한정해 — 공용 `webview/` 자산은 그대로 두고 — 열려 있는 동안만 채팅
+    // 입력·전송 버튼을 비활성화한다.
+    guardChatInputWhileModalOpen(shell.backdrop);
+  }
+
+  // 전달된 모달 노드가 문서에서 사라질 때까지 채팅 입력(#input)·전송 버튼(#sendButton)을
+  // 막는다 — 이미 다른 이유로 비활성화돼 있었으면(예: 응답 스트리밍 중) 그 상태를 그대로
+  // 되돌린다. overlay.js 의 공용 모달 종료 경로(Esc·X·배경 클릭·명시적 close)를 전부
+  // 동일하게 잡기 위해, 그 경로들을 각각 가로채는 대신 DOM 제거를 직접 감시한다.
+  function guardChatInputWhileModalOpen(modalNode) {
+    var inputEl = document.getElementById("input");
+    var sendBtn = document.getElementById("sendButton");
+    var prevInputDisabled = inputEl ? inputEl.disabled : false;
+    var prevSendDisabled = sendBtn ? sendBtn.disabled : false;
+    if (inputEl) inputEl.disabled = true;
+    if (sendBtn) sendBtn.disabled = true;
+    var restored = false;
+    function restore() {
+      if (restored) return;
+      restored = true;
+      if (inputEl) inputEl.disabled = prevInputDisabled;
+      if (sendBtn) sendBtn.disabled = prevSendDisabled;
+      obs.disconnect();
+    }
+    var obs = new MutationObserver(function () {
+      if (!document.body.contains(modalNode)) restore();
+    });
+    obs.observe(document.body, { childList: true, subtree: true });
   }
 
   // ── C-5: 응답 말풍선 하단에 실시간 tok/s · TTFT 배지 부착 ───────────────────

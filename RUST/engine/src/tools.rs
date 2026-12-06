@@ -1171,6 +1171,20 @@ pub fn file_fingerprint_from_bytes(data: &[u8]) -> Option<String> {
     Some(format!("sha256:{:x}", h.finalize()))
 }
 
+/// plan/02 §B.3(2026-12-06): `read_file` 캐시 조회용 — 내용을 읽지 않고 `stat`만으로
+/// `(len, mtime_nanos)` 서명을 얻는다. `fs::metadata`가 실패하면(파일 없음 등) `None`.
+fn stat_signature(cwd: &Path, path: &str) -> Option<(u64, u128)> {
+    let p = resolve(cwd, path);
+    let meta = std::fs::metadata(&p).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_nanos))
+}
+
 pub fn file_fingerprint(cwd: &Path, path: &str) -> Option<String> {
     let p = resolve(cwd, path);
     // qwen-code 비교조사(2026-12-05, plan/02 §3 B.1): 10MiB 초과 여부를 먼저 메타데이터로
@@ -1198,6 +1212,13 @@ pub struct ToolExecutor {
     plugin_tools: HashMap<String, crate::plugin::PluginManifest>,
     /// 그 가운데 작업 폴더에서 온 도구 — 어댑터 실행 전에 승인이 필요하다.
     workspace_plugins: std::collections::HashSet<String>,
+    /// plan/02 §B.3(2026-12-06 배선): `read_file` 재읽기 단축 캐시 — 세션 동안 이 실행기가
+    /// 소유한다. 퇴거(`mark_file_evicted`)는 `agent.rs`가 압축 결과를 보고 호출한다.
+    file_read_cache: crate::file_read_cache::FileReadCache,
+    /// plan/02 §B.2(2026-12-06 잔여): 세션 동안 재사용하는 단일 `ContextStore` WAL 커넥션 —
+    /// 매 `read_file`/`write_file`/`edit_file`/`patch_file` 성공마다 새 커넥션을 열지 않는다.
+    /// 작업공간이 바뀌면(드문 경우) 새로 연다(`context_store_for`).
+    context_store: Option<crate::context_store::ContextStore>,
 }
 
 impl ToolExecutor {
@@ -1209,7 +1230,38 @@ impl ToolExecutor {
             settings: None,
             plugin_tools: HashMap::new(),
             workspace_plugins: Default::default(),
+            file_read_cache: crate::file_read_cache::FileReadCache::new(),
+            context_store: None,
         }
+    }
+
+    /// 세션 동안 재사용하는 `ContextStore` 커넥션 — 없거나 다른 작업공간이면 새로 연다.
+    /// 여는 데 실패하면(디스크 오류 등) `None` — 호출부는 색인을 조용히 생략한다(기존 동작).
+    fn context_store_for(&mut self, cwd: &Path) -> Option<&crate::context_store::ContextStore> {
+        let stale = match &self.context_store {
+            Some(s) => s.workspace_root() != cwd,
+            None => true,
+        };
+        if stale {
+            self.context_store = crate::context_store::ContextStore::open(cwd).ok();
+        }
+        self.context_store.as_ref()
+    }
+
+    /// `agent.rs`의 Second Brain 자동 색인(`read_file`/`write_file`/`edit_file`/`patch_file`
+    /// 성공 후)이 이 실행기의 캐시된 `ContextStore` 커넥션을 쓰게 한다(plan/02 §B.2 잔여) —
+    /// 매 호출마다 새 SQLite WAL 커넥션을 여는 대신 세션 동안 하나를 재사용한다. 여는 데
+    /// 실패하면(디스크 오류 등) 조용히 생략한다(기존 `ContextStore::open` 호출부와 동일한 동작).
+    pub fn store_file_fact(&mut self, cwd: &Path, path: &str, fingerprint: &str, content: &str) {
+        if let Some(store) = self.context_store_for(cwd) {
+            let _ = store.store_file_fact(path, fingerprint, content);
+        }
+    }
+
+    /// 압축이 이 경로의 `read_file` 결과를 히스토리에서 지웠다 — 다음 번 호출부터는
+    /// 다시 디스크를 읽어야 한다(plan/02 §B.3).
+    pub fn mark_file_evicted(&mut self, path: &str) {
+        self.file_read_cache.mark_evicted(path);
     }
 
     /// 이 실행기가 소유한 레지스트리 — 원본은 권한 판정에 **실행기의 레지스트리 조회 결과**를 쓴다
@@ -1404,6 +1456,29 @@ impl ToolExecutor {
                 }
             }
         }
+        // plan/02 §B.3(2026-12-06 배선): 같은 파일·같은 범위를 다시 읽으려 하는데 그
+        // 결과가 아직 대화 히스토리에 남아 있다면(퇴거되지 않았다면), `stat`만으로
+        // 변경 여부를 확인하고 디스크 재읽기·FTS5 재색인을 건너뛴다. (freshness 기록은
+        // 건드리지 않는다 — 지난 실제 읽기 때 이미 기록된 지문이 그대로 유효하다.)
+        if name == "read_file" {
+            let path = input["path"].as_str().unwrap_or("");
+            let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
+            let limit = input["limit"].as_u64().map(|l| l as usize);
+            if !path.is_empty() {
+                if let Some((len, mtime_nanos)) = stat_signature(cwd, path) {
+                    if self.file_read_cache.is_unchanged(path, len, mtime_nanos, offset, limit) {
+                        return ToolOutcome::ok(
+                            "file_unchanged: previously read content is still in context",
+                            json!({
+                                "path": path,
+                                "unchanged": true,
+                                "note": "file_unchanged: previously read content is still in context",
+                            }),
+                        );
+                    }
+                }
+            }
+        }
         let outcome = execute(
             &name,
             &input,
@@ -1428,6 +1503,15 @@ impl ToolExecutor {
                             .or_else(|| file_fingerprint(cwd, path));
                         if let Some(fp) = fp {
                             self.freshness.record_seen(&self.scope, path, &fp);
+                        }
+                    }
+                    if name == "read_file" {
+                        // plan/02 §B.3: 이번 라운드가 실제로 디스크를 읽었으니, 다음 번
+                        // 같은 범위 재읽기를 단축할 수 있게 서명을 남긴다.
+                        let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
+                        let limit = input["limit"].as_u64().map(|l| l as usize);
+                        if let Some((len, mtime_nanos)) = stat_signature(cwd, path) {
+                            self.file_read_cache.mark_read(path, len, mtime_nanos, offset, limit);
                         }
                     }
                 }
@@ -5127,6 +5211,86 @@ pub(crate) mod tests {
         // 미등록 키 조회는 None (위 base_registry 단언이 그 동작을 함께 고정).
         assert!(exec.registry().get("nope_nope").is_none());
         // alias 조회 (원본 normalize 규칙) 는 registry_register_and_lookup 가 이미 고정한다.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/02 §B.3(2026-12-06 배선): 같은 파일을 같은 범위로 다시 읽으면 두 번째 호출은
+    /// `unchanged: true`로 짧게 끝난다(디스크를 다시 안 읽어도 내용이 같다는 뜻). 파일이
+    /// 실제로 바뀌면(길이 변경 → mtime 도 바뀜) 다시 전체 내용을 돌려준다.
+    #[test]
+    fn read_file_cache_shortcuts_an_unchanged_reread_but_not_after_a_real_change() {
+        let dir = ws();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let mut exec = ToolExecutor::new("s");
+
+        let first = exec.execute("read_file", &json!({ "path": "a.txt" }), &dir, PermissionMode::WorkspaceWrite);
+        assert!(first.ok);
+        assert_eq!(first.result["content"], "hello");
+        assert_ne!(first.result["unchanged"], json!(true));
+
+        let second = exec.execute("read_file", &json!({ "path": "a.txt" }), &dir, PermissionMode::WorkspaceWrite);
+        assert!(second.ok);
+        assert_eq!(second.result["unchanged"], json!(true), "{:?}", second.result);
+
+        // 파일이 바뀌면(mtime 도 함께 바뀜) 캐시를 믿지 않고 실제로 다시 읽어야 한다.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(dir.join("a.txt"), "hello world").unwrap();
+        let third = exec.execute("read_file", &json!({ "path": "a.txt" }), &dir, PermissionMode::WorkspaceWrite);
+        assert!(third.ok);
+        assert_eq!(third.result["content"], "hello world");
+        assert_ne!(third.result["unchanged"], json!(true), "{:?}", third.result);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/02 §B.2(2026-12-06 잔여): 같은 작업공간이면 `ContextStore` 커넥션을 세션 동안
+    /// 재사용해야 한다 — 매번 새로 열지 않는지는 디스크에 남지 않는 TEMP 테이블로 검증한다
+    /// (새 커넥션이 열렸다면 그 TEMP 테이블은 사라져 있다). 작업공간이 바뀌면 새로 연다.
+    #[test]
+    fn context_store_connection_is_reused_for_the_same_workspace_but_reopened_for_a_different_one() {
+        let dir = ws();
+        let mut exec = ToolExecutor::new("s");
+        {
+            let store = exec.context_store_for(&dir).expect("첫 호출은 새로 연다");
+            store
+                .conn()
+                .execute_batch("CREATE TEMP TABLE reuse_marker(id INTEGER); INSERT INTO reuse_marker VALUES (1);")
+                .unwrap();
+        }
+        let still_there: i64 = exec
+            .context_store_for(&dir)
+            .expect("같은 작업공간이면 재사용")
+            .conn()
+            .query_row("SELECT COUNT(*) FROM reuse_marker", [], |r| r.get(0))
+            .expect("새 커넥션이 열렸다면 이 TEMP 테이블 자체가 없어 쿼리가 실패한다");
+        assert_eq!(still_there, 1, "커넥션이 재사용되지 않고 새로 열렸다");
+
+        let dir2 = ws();
+        let reopened = exec.context_store_for(&dir2).expect("다른 작업공간은 새로 연다");
+        assert_eq!(reopened.workspace_root(), dir2.as_path());
+        let missing = reopened.conn().query_row::<i64, _, _>("SELECT COUNT(*) FROM reuse_marker", [], |r| r.get(0));
+        assert!(missing.is_err(), "다른 작업공간으로 넘어갔으면 이전 TEMP 테이블이 없어야 한다");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// 압축이 캐시에 퇴거를 알리면(`mark_file_evicted`), 디스크가 그대로여도 다시 실제로
+    /// 읽어야 한다 — 모델에게 "안 바뀜"을 거짓으로 돌려주면 안 되기 때문이다.
+    #[test]
+    fn marking_a_path_evicted_forces_a_real_reread_even_if_disk_is_unchanged() {
+        let dir = ws();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let mut exec = ToolExecutor::new("s");
+        let first = exec.execute("read_file", &json!({ "path": "a.txt" }), &dir, PermissionMode::WorkspaceWrite);
+        assert!(first.ok);
+
+        exec.mark_file_evicted("a.txt");
+
+        let second = exec.execute("read_file", &json!({ "path": "a.txt" }), &dir, PermissionMode::WorkspaceWrite);
+        assert!(second.ok);
+        assert_eq!(second.result["content"], "hello");
+        assert_ne!(second.result["unchanged"], json!(true), "{:?}", second.result);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
