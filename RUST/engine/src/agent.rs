@@ -2260,7 +2260,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 "type": "retry",
                                 "event": {
                                     "attempt": attempt,
-                                    "total": retry_policy.max_attempts,
+                                    "total": retry_policy.max_attempts_for(kind),
                                     "errorSummary": format!("{} ({:.1}s 후 재시도)", e, delay as f64 / 1000.0),
                                 },
                             }));
@@ -4854,8 +4854,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             for p in crate::p16_admission::parse_control_prompts(&msg) {
                 match p.mode {
                     crate::p16_admission::QueuedPromptMode::AbortRedirect => {
+                        // 쉬는 중의 빈 중지는 멈출 것이 없다 — 버리고 계속 기다린다. 프로세스를 끝내는 것은
+                        // `{"shutdown":true}` 뿐이다(도움말 그대로). 예전엔 여기서 상주 세션을 끝내, 답이 끝나는
+                        // 순간 누른 중지 한 번에 엔진이 사라지고 이후 지시가 실행되지 않았다 (36차 QA BUG-129-001).
                         if p.text.trim().is_empty() {
-                            should_exit = true;
+                            continue;
                         } else {
                             queue.enqueue_ids(&p.text, crate::p16_admission::QueuedPromptMode::Queue, p.model, p.skip_keyword_gate, p.client_ids.clone());
                         }
@@ -7226,17 +7229,10 @@ fn leading_system_count(msgs: &[Value]) -> usize {
     msgs.iter().take_while(|m| m["role"] == "system").count()
 }
 
-/// 읽을 수 없는 세션 파일을 덮어쓰기 전에 옆에 보관한다 (QA BUG-013).
+/// 읽을 수 없는 세션 파일을 덮어쓰기 전에 옆에 보관한다 (QA BUG-013). 읽기 경로와 같은 함수를 써서
+/// 같은 내용을 두 벌 남기지 않는다 (36차 QA BUG-129-006).
 fn backup_unreadable_session(session_file: &Path, raw: &str) {
-    if raw.trim().is_empty() {
-        return;
-    }
-    let name = format!(
-        "{}.corrupted.{}",
-        session_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        now_ms()
-    );
-    let _ = std::fs::write(session_file.with_file_name(name), raw);
+    crate::session::back_up_corrupt_session(session_file, raw);
 }
 
 /// AGG-001: 크로스 프로세스 세션 파일 락 (RAII — Drop 시 자동 해제).
@@ -8248,6 +8244,27 @@ pub(crate) mod tests {
         save_history(&file, "run-1", &history);
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert!(v.is_object());
+        assert_eq!(v["conversations"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 36차 QA BUG-129-006 — 깨진 세션을 읽고(읽기 경로) 저장해도(저장 경로) 백업은 한 벌만 남는다.
+    #[test]
+    fn a_corrupt_session_is_backed_up_once_across_read_and_save() {
+        let dir = std::env::temp_dir().join(format!("connect-save-corrupt-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("session.json");
+        std::fs::write(&file, r#"{"messages": [ {"role":"user", "content": "잘"#).unwrap();
+        let _ = load_history(&file);
+        save_history(&file, "run-1", &[json!({ "role": "user", "content": "hi" })]);
+        let backups: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("corrupt"))
+            .collect();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(v["conversations"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10380,6 +10397,59 @@ pub(crate) mod tests {
             .to_string();
         assert!(last_user.contains("follow one"), "second turn must carry the queued text: {last_user}");
         assert!(!ctl_path.exists(), "the plain control file is read once and then removed");
+        drop(captured);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 36차 QA BUG-129-001: 쉬는 중에 받은 빈 중지는 상주 엔진을 끝내지 않는다 — 다음 지시가 실행되고,
+    /// 프로세스는 `shutdown` 으로만 끝난다.
+    #[tokio::test]
+    async fn an_idle_stop_keeps_the_daemon_and_the_next_prompt_still_runs() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-idle-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_text_turn("ACK1", "stop"),
+            sse_text_turn("ACK2", "stop"),
+        ])
+        .await;
+        let sess_path = dir.join("idle-session.json");
+        let ctl_path = dir.join("ctl.json");
+        let mut args = make_test_args(&dir, "Turn1Prompt", &base_url, json!({}));
+        args.daemon = true;
+        args.session = Some(sess_path.clone());
+        args.control_file = Some(ctl_path.clone());
+
+        let (sess_d, ctl_d, reqs_d) = (sess_path.clone(), ctl_path.clone(), reqs.clone());
+        let driver = tokio::spawn(async move {
+            let mut step = 0;
+            for _ in 0..400 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let n = reqs_d.lock().await.len();
+                if step == 0 && n >= 1 && sess_d.exists() {
+                    // 첫 턴이 끝나 쉬는 중 — 중지만 보낸다.
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    std::fs::write(&ctl_d, r#"{"prompts":[{"text":" ","mode":"abort-redirect"}]}"#).unwrap();
+                    step = 1;
+                } else if step == 1 && !ctl_d.exists() {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    std::fs::write(&ctl_d, r#"{"prompts":["after the idle stop"]}"#).unwrap();
+                    step = 2;
+                } else if step == 2 && n >= 2 && !ctl_d.exists() {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    std::fs::write(&ctl_d, r#"{"shutdown":true}"#).unwrap();
+                    return;
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(30), run_command(&args))
+            .await
+            .expect("daemon must keep running after an idle stop and end on shutdown")
+            .unwrap();
+        let _ = driver.await;
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 2, "the prompt sent after an idle stop must run");
         drop(captured);
         let _ = std::fs::remove_dir_all(&dir);
     }

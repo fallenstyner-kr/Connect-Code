@@ -165,5 +165,12 @@
  "sessions.renameWriteFailed": "The chat could not be renamed — its file could not be written (it may be locked, read-only or the disk may be full). Nothing else was changed; try again.",
  "sessions.renameGone": "This chat is no longer in the list (it may have been removed in another window) — saving the name will fail.",
  "autoScroll.title": "Follow new output to the bottom of the chat",
- "autoScroll.paused": "Paused while you read earlier output — scroll to the bottom or send a message to follow again"
+ "autoScroll.paused": "Paused while you read earlier output — scroll to the bottom or send a message to follow again",
+ "label.outputPrefix": "Output: ",
+ "card.usage": "Usage check",
+ "card.toolRun": "Tool run - {0}",
+ "card.toolResult": "Tool result - {0}",
+ "card.retry": "Retry",
+ "card.stopped": "Stopped",
+ "card.errorHandling": "Error handling"
 }

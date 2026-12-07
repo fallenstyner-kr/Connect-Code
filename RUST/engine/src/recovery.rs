@@ -171,10 +171,16 @@ impl RetryPolicy {
 
     /// `attempt`(1-based) 를 재시도할지 — `RateLimited`는 전용 상한(`rate_limit_max_attempts`)을 쓴다.
     pub fn should_retry(&self, attempt: u32, kind: FailureKind) -> bool {
+        attempt < self.max_attempts_for(kind)
+    }
+
+    /// 이 실패 종류에 허용하는 최대 시도 수 — 화면의 "재시도 n/m" 분모도 이 값을 쓴다.
+    /// (36차 QA BUG-129-002: 레이트리밋은 10회까지 가는데 분모로 일반 상한 3을 보내 "9/3" 이 됐다.)
+    pub fn max_attempts_for(&self, kind: FailureKind) -> u32 {
         match kind {
-            FailureKind::Transient => attempt < self.max_attempts,
-            FailureKind::RateLimited => attempt < self.rate_limit_max_attempts,
-            FailureKind::Permanent | FailureKind::Budget => false,
+            FailureKind::Transient => self.max_attempts,
+            FailureKind::RateLimited => self.rate_limit_max_attempts,
+            FailureKind::Permanent | FailureKind::Budget => 0,
         }
     }
 }
@@ -296,6 +302,19 @@ mod tests {
         assert!(p.should_retry(3, FailureKind::RateLimited));
         assert!(p.should_retry(9, FailureKind::RateLimited));
         assert!(!p.should_retry(10, FailureKind::RateLimited));
+    }
+
+    #[test]
+    fn the_retry_denominator_matches_the_budget_of_the_failure_kind() {
+        let p = RetryPolicy::default();
+        // 화면의 "재시도 n/m" — 마지막 재시도 번호가 분모를 넘지 않아야 한다 (36차 QA BUG-129-002).
+        for kind in [FailureKind::Transient, FailureKind::RateLimited] {
+            let total = p.max_attempts_for(kind);
+            let last_retry = (1..100).take_while(|&a| p.should_retry(a, kind)).last().unwrap();
+            assert!(last_retry < total, "{kind:?}: 재시도 {last_retry}/{total}");
+        }
+        assert_eq!(p.max_attempts_for(FailureKind::RateLimited), 10);
+        assert_eq!(p.max_attempts_for(FailureKind::Permanent), 0);
     }
 
     #[test]

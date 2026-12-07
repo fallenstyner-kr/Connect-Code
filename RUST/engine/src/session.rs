@@ -782,6 +782,34 @@ fn existing_backup(session_file: &Path, raw: &str) -> Option<PathBuf> {
     })
 }
 
+/// 읽을 수 없는 세션 파일의 내용을 `<이름>.corrupt-<초>.bak` 로 옆에 보관한다. 같은 내용의 백업이 이미
+/// 있으면 새로 만들지 않는다 — 읽기 경로와 저장 경로가 같은 파일을 각각 백업해 같은 내용이 두 벌 생겼다
+/// (36차 QA BUG-129-006). 빈 내용은 보관하지 않는다.
+pub(crate) fn back_up_corrupt_session(session_file: &Path, raw: &str) {
+    if raw.trim_start_matches('\u{feff}').trim().is_empty() {
+        return;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (bak, created_new) = match existing_backup(session_file, raw) {
+        Some(existing) => (existing, false),
+        None => {
+            let bak = session_file.with_extension(format!("corrupt-{ts}.bak"));
+            let _ = std::fs::write(&bak, raw);
+            (bak, true)
+        }
+    };
+    record_corrupt_notice(session_file, &bak);
+    if created_new {
+        eprintln!(
+            "[session] backed up non-object or unparsable session file to {}",
+            bak.display()
+        );
+    }
+}
+
 pub(crate) fn read_store(session_file: &Path) -> Value {
     // 어댑터 경유 (storage::StorageAdapter::read) — 파일이 손상되었을 때만 백업 후 초기화 (`BUG-034`).
     if let Ok(raw) = read_to_string_retrying(session_file) {
@@ -790,28 +818,7 @@ pub(crate) fn read_store(session_file: &Path) -> Value {
                 return v;
             }
         }
-        let trimmed = raw.trim_start_matches('\u{feff}').trim();
-        if !trimmed.is_empty() {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let (bak, created_new) = match existing_backup(session_file, &raw) {
-                Some(existing) => (existing, false),
-                None => {
-                    let bak = session_file.with_extension(format!("corrupt-{ts}.bak"));
-                    let _ = std::fs::write(&bak, &raw);
-                    (bak, true)
-                }
-            };
-            record_corrupt_notice(session_file, &bak);
-            if created_new {
-                eprintln!(
-                    "[session] backed up non-object or unparsable session file to {}",
-                    bak.display()
-                );
-            }
-        }
+        back_up_corrupt_session(session_file, &raw);
         return json!({ "conversations": [] });
     }
     // DL-04: 재시도 끝에도 못 읽었다 — 파일이 존재한다면 "파일이 없어서 새로 만든다"가

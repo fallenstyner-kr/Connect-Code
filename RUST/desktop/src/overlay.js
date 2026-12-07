@@ -2455,7 +2455,16 @@
         var errMsg = res.error || (ko ? "서버에 연결할 수 없습니다." : "Connection failed.");
         connStatusEl.className = "connect-desktop-status is-error";
         connStatusEl.style.color = "";
-        connStatusEl.textContent = (ko ? "✗ 연결 실패" : "✗ Connection failed") + statusPart + ": " + errMsg;
+        // 원시 오류("error sending request for url ...")만으로는 무엇을 고쳐야 할지 모른다 —
+        // 서버에 닿지 못한 경우는 평이한 안내를 앞에 붙이고 원문은 뒤에 남긴다.
+        var unreachable = /error sending request|connection refused|fetch failed|os error 10061|timed out/i.test(String(errMsg));
+        var hint = "";
+        if (unreachable) {
+          hint = ko
+            ? "서버에 닿지 못했습니다. 주소와 포트, 서버가 켜져 있는지 확인하세요. — "
+            : "Could not reach the server. Check the address, port and that the server is running. — ";
+        }
+        connStatusEl.textContent = (ko ? "✗ 연결 실패" : "✗ Connection failed") + statusPart + ": " + hint + errMsg;
       }
     };
 

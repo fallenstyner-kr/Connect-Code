@@ -37,7 +37,6 @@
     pendingJumpLine: null,
     pendingQueue: [],
     isRunning: false,
-    showUsageCheck: false,
     corruptConfig: null
   };
   var toolbarRefs = null;
@@ -725,6 +724,7 @@
     }
     chip.title = (c.activeProfile ? "[" + c.activeProfile + "] " : "") +
       (c.baseUrl || "") +
+      (c.overridden ? (ko ? " (환경 변수/.env 가 프로필 주소를 덮어씀)" : " (environment / .env overrides the profile)") : "") +
       (c.modelsCount ? (" · " + c.modelsCount + (ko ? "개 모델" : " models")) : "") +
       (c.error ? (" — " + c.error) : "") +
       (ko ? " (클릭: 프로필 관리)" : " (Click: Profiles)");
@@ -2712,9 +2712,10 @@
       var cmd = termIn.value.trim();
       if (!cmd) return;
       if (state.terminalRunning) {
+        // 36차 QA BUG-129-005: 무엇을 실행하지 않았는지 보인다. 명령은 입력칸에 그대로 남아 다시 보낼 수 있다.
         termOut.textContent += ko
-          ? "\n[앞의 명령이 실행 중입니다. 끝나기를 기다리거나 '중지' 를 누르세요]\n"
-          : "\n[A command is still running. Wait for it or press Stop]\n";
+          ? "\n[실행하지 않음: " + cmd + " — 앞의 명령이 실행 중입니다. 끝나기를 기다리거나 '중지' 를 누른 뒤 다시 실행하세요. 명령은 입력칸에 남겨 두었습니다]\n"
+          : "\n[Not run: " + cmd + " — a command is still running. Wait for it or press Stop, then run it again. The command is still in the input box]\n";
         termOut.scrollTop = termOut.scrollHeight;
         return;
       }
@@ -3629,7 +3630,8 @@
     var parts = [];
     if (metrics.tokensPerSec) parts.push("⚡ " + metrics.tokensPerSec + " tok/s");
     if (typeof metrics.ttftMs === "number") parts.push("TTFT " + (metrics.ttftMs / 1000).toFixed(2) + "s");
-    if (metrics.outputTokens) parts.push(metrics.outputTokens + " tok");
+    if (typeof metrics.inputTokens === "number" && metrics.inputTokens > 0) parts.push((ko ? "입력 " : "in ") + metrics.inputTokens);
+    if (metrics.outputTokens) parts.push((ko ? "출력 " : "out ") + metrics.outputTokens + " tok");
     if (metrics.model) parts.push(metrics.model);
     if (!parts.length) return;
     var existing = last.querySelector(".connect-perf-badge");
@@ -3682,15 +3684,16 @@
     }
   }, true);
 
+  // 36차 QA: 답마다 붙던 토큰 사용량 카드(제목 + 출력 줄)는 늘 접는다 — 같은 숫자는 답 아래 속도 줄
+  // ("입력 N · 출력 M tok")에 싣는다. 예전엔 제목 글자("Usage check")로 찾고 `showToolOutput`(기본 켜짐)에
+  // 묶여 있어 실제로는 접히지 않았다. 제목이 번역되므로 카드 종류(`_cardKind`)로 찾는다.
   function hideUsageCheckCards() {
-    if (state.showUsageCheck) return;
-    var titles = document.querySelectorAll(".task-entry .task-entry-title");
-    for (var i = 0; i < titles.length; i++) {
-      if ((titles[i].textContent || "").trim() === "Usage check") {
-        var entry = titles[i].closest(".task-entry");
-        if (entry) entry.classList.add("connect-enh-hide-usage");
-      }
+    var entries = document.querySelectorAll(".task-entry:not(.connect-enh-hide-usage)");
+    for (var i = 0; i < entries.length; i++) {
+      if (entries[i]._cardKind === "usage") entries[i].classList.add("connect-enh-hide-usage");
     }
+    var outputs = document.querySelectorAll(".usage-output:not(.connect-enh-hide-usage)");
+    for (var j = 0; j < outputs.length; j++) outputs[j].classList.add("connect-enh-hide-usage");
   }
 
   function renderCorruptConfigBanner() {
@@ -3828,7 +3831,6 @@
           var loc = peek.locale || (peek.bundle && peek.bundle.locale) || window.__connectLocale;
           if (loc) applyEnhancementLanguage(loc);
         } else if (peek.type === "outputVisibility" && peek.value) {
-          state.showUsageCheck = Boolean(peek.value.showToolOutput);
           hideUsageCheckCards();
         } else if (peek.type === "streamStart") {
           state.dropStreamAfterStop = false;
@@ -3966,7 +3968,7 @@
         Array.prototype.forEach.call(card.querySelectorAll("button"), function (b) { b.disabled = true; });
         var stEl = card.querySelector(".permission-status");
         if (stEl) {
-          stEl.textContent = "Output: " + (ko ? "선택 내용을 보냈습니다. 멈춘 작업이 이어지길 기다리는 중입니다." : "Selection sent. Waiting for the paused task to resume.");
+          stEl.textContent = (ko ? "" : "Output: ") + (ko ? "선택 내용을 보냈습니다. 멈춘 작업이 이어지길 기다리는 중입니다." : "Selection sent. Waiting for the paused task to resume.");
         }
         var noteEl = card.querySelector(".permission-note");
         post({

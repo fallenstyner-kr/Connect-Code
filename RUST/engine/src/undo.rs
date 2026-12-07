@@ -2517,8 +2517,10 @@ impl UndoManager {
             expected_hash.as_deref(),
             current.as_deref(),
         ) {
+            // 원인을 단정하지 않는다 — 뒤의 AI 작업이 바꿨을 수도, 사람이 고쳤을 수도 있다. 예전 문구는 늘
+            // "외부에서 변경" 이라 앱이 바꾼 경우에도 남 탓을 했다 (36차 QA BUG-129-004).
             return Some(format!(
-                "이 실행 이후 파일이 외부에서 변경되어 되돌릴 수 없습니다 (cannot {action} — the file was changed after this run): {}",
+                "이 실행 뒤에 파일이 다시 바뀌어(이후 작업 또는 직접 수정) 되돌릴 수 없습니다 — 현재 내용을 그대로 둡니다 (cannot {action} — the file changed after this run; the current content is kept): {}",
                 f.path
             ));
         }

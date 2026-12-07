@@ -522,6 +522,10 @@ impl WebviewRenderer {
                     if let Some(cause) = self.last_error.as_deref() {
                         msg["cause"] = json!(cause);
                     }
+                    // 사용자가 멈춘 것은 오류가 아니다 — 화면이 "오류" 대신 "중지됨" 카드로 그리게 알린다 (36차 QA).
+                    if stop_reason == "aborted" {
+                        msg["stopReason"] = json!("aborted");
+                    }
                     self.write(msg);
                 }
             }

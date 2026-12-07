@@ -165,5 +165,12 @@
  "sessions.renameWriteFailed": "채팅 이름을 바꾸지 못했습니다 — 대화 파일에 쓰지 못했습니다(잠김 · 읽기 전용 · 디스크 공간). 다른 것은 바뀌지 않았습니다. 다시 시도하세요.",
  "sessions.renameGone": "이 채팅이 목록에서 사라졌습니다(다른 창에서 지웠을 수 있음) — 이름을 저장하면 실패합니다.",
  "autoScroll.title": "새 출력을 따라 대화 맨 아래로 내려갑니다",
- "autoScroll.paused": "이전 출력을 읽는 동안 멈춤 — 맨 아래로 내리거나 메시지를 보내면 다시 따라갑니다"
+ "autoScroll.paused": "이전 출력을 읽는 동안 멈춤 — 맨 아래로 내리거나 메시지를 보내면 다시 따라갑니다",
+ "label.outputPrefix": "",
+ "card.usage": "토큰 사용량",
+ "card.toolRun": "도구 실행 - {0}",
+ "card.toolResult": "도구 결과 - {0}",
+ "card.retry": "재시도",
+ "card.stopped": "중지됨",
+ "card.errorHandling": "오류"
 }

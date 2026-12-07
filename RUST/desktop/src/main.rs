@@ -4764,16 +4764,33 @@ fn connection_status(
     fetch_err: Option<String>,
 ) -> Value {
     let profile = active_profile_object(config_file);
+    let (base_url, overridden) = chip_server_url(
+        profile["baseUrl"].as_str().unwrap_or(""),
+        effective_server(config_file)["baseUrl"].as_str().unwrap_or(""),
+    );
     serde_json::json!({
         "ok": !models.is_empty(),
         "modelsCount": models.len(),
         "model": selected,
-        "baseUrl": profile["baseUrl"].as_str().unwrap_or(""),
+        "baseUrl": base_url,
+        "overridden": overridden,
         "activeProfile": profile["name"].as_str().unwrap_or(""),
         "error": fetch_err,
         "configError": config_load_error(config_file),
         "configPath": config_file,
     })
+}
+
+/// 연결 표시에 쓸 주소 — 엔진이 실제로 쓰는 주소(환경 변수·공유 `.env` 반영)를 앞세우고, 프로필과 다르면
+/// `true` 로 알린다. 예전엔 프로필 주소만 보여, 환경 변수로 다른 서버를 쓰는 동안에도 툴팁이 프로필 주소를
+/// 말했다 (36차 QA BUG-129-003). 실제 주소를 모르면 프로필 주소를 쓴다.
+fn chip_server_url(profile_url: &str, effective_url: &str) -> (String, bool) {
+    let effective = effective_url.trim();
+    if effective.is_empty() {
+        return (profile_url.to_string(), false);
+    }
+    let overridden = !profile_url.trim().is_empty() && profile_url.trim() != effective;
+    (effective.to_string(), overridden)
 }
 
 /// A-5: 상단 연결 상태 표시등 및 구체적 오류 사유(401 인증 · 설정 오류 등) 갱신.
@@ -9348,6 +9365,19 @@ mod tests {
         let untouched = augment_stream_message(r#"{"type":"streamChunk","value":"hi"}"#, "regen-abc");
         assert_eq!(untouched, r#"{"type":"streamChunk","value":"hi"}"#);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_connection_chip_names_the_server_the_engine_really_uses() {
+        // 환경 변수가 프로필을 덮으면 실제 주소와 "덮어씀" 표시 (36차 QA BUG-129-003).
+        assert_eq!(
+            chip_server_url("http://127.0.0.1:8000/v1", "http://127.0.0.1:18736/v1"),
+            ("http://127.0.0.1:18736/v1".to_string(), true)
+        );
+        assert_eq!(chip_server_url("http://h/v1", "http://h/v1"), ("http://h/v1".to_string(), false));
+        // 실제 주소를 모르면(설정을 못 읽음) 프로필 주소, 프로필이 비어 있으면 덮어씀 아님.
+        assert_eq!(chip_server_url("http://h/v1", ""), ("http://h/v1".to_string(), false));
+        assert_eq!(chip_server_url("", "http://e/v1"), ("http://e/v1".to_string(), false));
     }
 
     #[test]
