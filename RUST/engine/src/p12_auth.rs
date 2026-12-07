@@ -134,14 +134,11 @@ impl FileOAuthTokenStore {
         Some(t)
     }
 
-    /// 저장 — 디렉터리 생성 + JSON. (원본은 0600 — 여기서는 OS 권한에 위임.)
+    /// 저장 — 디렉터리 생성 + JSON (SEC-H03: Unix 0600 원자적 쓰기).
     pub fn save(&self, tokens: &OAuthTokenSet) -> std::io::Result<()> {
-        if let Some(parent) = self.file_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let raw = serde_json::to_string_pretty(tokens)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        std::fs::write(&self.file_path, raw)
+        crate::storage::atomic_write_secret(&self.file_path, raw.as_bytes())
     }
 
     /// 삭제.
@@ -353,6 +350,16 @@ impl OAuthFlow {
     /// callback 대기 — 로컬 HTTP 서버를 열어 redirect_uri 포트에서 받는다.
     /// 쿼리의 `code` 를 반환하고, 브라우저 쪽에는 200 을 내려준다 (원본 흐름).
     pub fn wait_for_callback(&self, timeout_secs: u64) -> Result<String, String> {
+        self.wait_for_callback_with_state(timeout_secs, None)
+    }
+
+    /// SEC-M06: OAuth callback 수신 시 읽기 타임아웃을 설정하고, 기대 `state` 가 주어지면
+    /// 상수 시간 비교로 CSRF state 일치를 강제 검증한다.
+    pub fn wait_for_callback_with_state(
+        &self,
+        timeout_secs: u64,
+        expected_state: Option<&str>,
+    ) -> Result<String, String> {
         let port = callback_port(&self.redirect_uri)?;
         let addr = format!("127.0.0.1:{port}");
         let listener = std::net::TcpListener::bind(&addr)
@@ -372,6 +379,9 @@ impl OAuthFlow {
                 Err(e) => return Err(format!("callback wait failed: {e}")),
             }
         };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
         use std::io::{Read, Write};
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
@@ -383,7 +393,32 @@ impl OAuthFlow {
             .and_then(|l| l.split_whitespace().nth(1))
             .unwrap_or("");
         let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
-        let code = form_pairs(query)
+        let pairs = form_pairs(query);
+        if let Some(expected) = expected_state.filter(|s| !s.is_empty()) {
+            let got = pairs
+                .iter()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            let eq = {
+                let a = got.as_bytes();
+                let b = expected.as_bytes();
+                let len_eq = a.len() == b.len();
+                let max_len = a.len().max(b.len());
+                let mut diff = 0u8;
+                for i in 0..max_len {
+                    let ab = if i < a.len() { a[i] } else { 0 };
+                    let bb = if i < b.len() { b[i] } else { 0 };
+                    diff |= ab ^ bb;
+                }
+                len_eq && diff == 0
+            };
+            if !eq {
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\ninvalid oauth state\n");
+                return Err("callback state mismatch".to_string());
+            }
+        }
+        let code = pairs
             .into_iter()
             .find(|(k, _)| k == "code")
             .map(|(_, v)| v)
@@ -591,17 +626,38 @@ pub fn default_oauth_fetcher(
     })
 }
 
-/// 플랫폼 브라우저 열기 — Windows start / macOS open / linux xdg-open.
+/// 플랫폼 브라우저 열기 — SEC-M06: `cmd /c start` 대신 스킴 검증 + Windows `rundll32.exe` 절대경로 사용.
 pub fn default_open_browser(url: &str) -> Result<(), String> {
-    // shell=True 없이 직접 명령 — URL 은 쉼표·공백 없는 인자로 넘긴다 (인젝션 회피).
-    let (cmd, args): (&str, Vec<String>) = if cfg!(windows) {
-        ("cmd", vec!["/c".into(), "start".into(), "".into(), url.to_string()])
-    } else if cfg!(target_os = "macos") {
-        ("open", vec![url.to_string()])
-    } else {
-        ("xdg-open", vec![url.to_string()])
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\'')
+    {
+        return Err("refusing to open unsafe browser URL".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("invalid browser URL: {e}"))?;
+    let allowed = match parsed.scheme() {
+        "https" => true,
+        "http" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
     };
-    let status = std::process::Command::new(cmd)
+    if !allowed {
+        return Err(format!("refusing to open non-HTTPS browser URL: {}", parsed.scheme()));
+    }
+    let (cmd, args): (String, Vec<String>) = if cfg!(windows) {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let rundll = std::path::PathBuf::from(sys_root)
+            .join("System32")
+            .join("rundll32.exe");
+        (
+            rundll.to_string_lossy().to_string(),
+            vec!["url.dll,FileProtocolHandler".into(), parsed.to_string()],
+        )
+    } else if cfg!(target_os = "macos") {
+        ("open".to_string(), vec![parsed.to_string()])
+    } else {
+        ("xdg-open".to_string(), vec![parsed.to_string()])
+    };
+    let status = std::process::Command::new(&cmd)
         .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

@@ -126,6 +126,10 @@ pub fn parse_document(xml: &str) -> Result<Element, String> {
                 None => root = Some(element),
             }
         } else {
+            // SEC-H10: 악의적 중첩 XML 로 인한 스택 오버플로 방지.
+            if stack.len() >= 128 {
+                return Err("XML 중첩 깊이가 상한(128)을 초과했습니다".to_string());
+            }
             stack.push(element);
         }
     }

@@ -134,7 +134,7 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
             if args.memory_log.is_some() {
                 eprintln!("{}", i18n::localize("--memory-log is accepted for compatibility but has no effect in this build"));
             }
-            let early_settings = config::Settings::load(&args.config).ok();
+            let early_settings = config::Settings::load_silent(&args.config).ok();
             if let Some(s) = &early_settings {
                 i18n::set_ui_language(s.language, args.host_language.as_deref().unwrap_or(""));
             }
@@ -178,8 +178,13 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
                     || (args.interactive_control
                         && matches!(args.output_format.as_str(), "json" | "webview"));
                 if args.output_format != "webview" {
+                    let effective_mode = args
+                        .mode
+                        .as_deref()
+                        .and_then(|m| m.parse::<config::RunMode>().ok())
+                        .unwrap_or(s.mode);
                     if let Some(w) = connect_engine::webview_state::AutoModeWarning::evaluate(
-                        s.mode == config::RunMode::Auto,
+                        effective_mode == config::RunMode::Auto,
                         // 원본 `nonInteractive` — 파이프·CI 는 터미널이 아니다 (`tty::is_terminal`).
                         !is_interactive,
                     )
@@ -1063,12 +1068,32 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             let v: serde_json::Value = serde_json::from_str(&raw)
                 .map_err(|e| anyhow::anyhow!("a2a-verify JSON 파싱 실패: {e}"))?;
             let agent_id = v["agentId"].as_str().unwrap_or("main_orchestrator");
-            let cfg: agent_manager::AgentsConfig = if v.get("config").map(|c| c.is_object()).unwrap_or(false) {
+            let from_inline = v.get("config").map(|c| c.is_object()).unwrap_or(false);
+            let cfg: agent_manager::AgentsConfig = if from_inline {
                 serde_json::from_value(v["config"].clone())
                     .unwrap_or_else(|_| agent_manager::load_agents_config(&cwd, settings.as_ref()))
             } else {
                 agent_manager::load_agents_config(&cwd, settings.as_ref())
             };
+            // SEC-H04: 작업공간 `agents_config.json` 을 직접 로드한 경우 미승인 원격 전송/자격증명 참조 차단.
+            if !from_inline {
+                if let Some(ref s) = settings {
+                    if let Some(item) = connect_engine::workspace_exec::agents_item(&cwd, &cfg, s) {
+                        if !connect_engine::exec_trust::ExecTrust::load().is_trusted(&cwd, &item) {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "ok": false,
+                                    "agentId": agent_id,
+                                    "latencyMs": 0,
+                                    "message": "승인되지 않은 작업 폴더 에이전트 설정입니다 (`/hooks trust` 로 승인 필요).",
+                                })
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             let res = agent_manager::verify_agent_a2a(agent_id, &cfg, &cwd).await;
             println!(
                 "{}",

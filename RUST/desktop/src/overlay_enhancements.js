@@ -653,10 +653,10 @@
     renderConnectionChip();
     renderUndoToolbar();
     applyTheme(state.theme, false);
-    installToolbarLabelsAndAutoBanner();
+    installToolbarLabels();
   }
 
-  // ── 35차 QA 개선: 아이콘뿐인 상단 버튼에 글자 이름, AUTO 경고를 눈에 보이게 ─────────────
+  // ── 35차 QA 개선: 아이콘뿐인 상단 버튼에 글자 이름 ─────────────
   var TOOLBAR_LABELS = {
     engineButton: ["프로필", "Profile"], skillsButton: ["스킬", "Skills"], settingsButton: ["설정", "Settings"],
     exportButton: ["내보내기", "Export"], newChatButton: ["새 대화", "New chat"],
@@ -683,42 +683,16 @@
     });
   }
 
-  var autoBannerShown = null;
-  function syncAutoBanner() {
-    var sel = document.getElementById("modeSelect");
-    if (!sel) return;
-    var on = sel.value === "auto";
-    var src = document.getElementById("modeAutoWarning");
-    var text = "⚠ AUTO — " + (src ? src.textContent : "");
-    if (autoBannerShown === on + "|" + text) return;
-    autoBannerShown = on + "|" + text;
-    var banner = document.getElementById("connectAutoBanner");
-    if (!banner) {
-      if (!on) return;
-      banner = el("div", { id: "connectAutoBanner", class: "connect-auto-banner", role: "note" });
-      var anchor = document.getElementById("statusBar");
-      if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(banner, anchor);
-      else document.body.insertBefore(banner, document.body.firstChild);
-    }
-    banner.textContent = text;
-    banner.title = text; // 좁은 창에서 한 줄로 줄어도 전체 문장은 마우스를 올리면 보인다.
-    banner.hidden = !on;
-  }
-
-  function installToolbarLabelsAndAutoBanner() {
+  function installToolbarLabels() {
     if (!document.getElementById("connectUxPolishStyle") && document.head) {
       var st = el("style", { id: "connectUxPolishStyle" });
       st.textContent =
         ".connect-tb-label{display:none}" +
         "@media (min-width:1000px){.toolbar .has-tb-label{width:auto!important;max-width:none!important;min-width:30px!important;flex:0 0 auto!important;padding:0 8px!important;gap:4px}" +
-        ".toolbar .has-tb-label .connect-tb-label{display:inline;font-size:11.5px;font-weight:600;white-space:nowrap}}" +
-        ".connect-auto-banner{margin:0;padding:6px 14px;font-size:12px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#fbbf24;background:rgba(251,191,36,.10);border-bottom:1px solid rgba(251,191,36,.35)}" +
-        ".connect-auto-banner[hidden]{display:none}" +
-        "body.vscode-light .connect-auto-banner{color:#92400e;background:rgba(217,119,6,.10)}";
+        ".toolbar .has-tb-label .connect-tb-label{display:inline;font-size:11.5px;font-weight:600;white-space:nowrap}}";
       document.head.appendChild(st);
     }
     labelToolbarButtons();
-    syncAutoBanner();
     var toolbar = document.querySelector(".toolbar");
     if (toolbar && typeof MutationObserver === "function") {
       var timer = null;
@@ -727,10 +701,6 @@
         timer = setTimeout(function () { timer = null; labelToolbarButtons(); }, 60);
       }).observe(toolbar, { childList: true, subtree: true, characterData: true });
     }
-    var modeSel = document.getElementById("modeSelect");
-    if (modeSel) modeSel.addEventListener("change", syncAutoBanner);
-    // 모드는 호스트가 `init` 으로도 바꾼다 — 메시지가 지나간 뒤 한 번 맞춰 본다(바뀐 것이 없으면 아무것도 하지 않는다).
-    window.addEventListener("message", function () { setTimeout(syncAutoBanner, 0); });
   }
 
   function renderConnectionChip() {
@@ -1742,22 +1712,25 @@
   function highlightCode(code, filename) {
     var esc = escapeHtml(code);
     var ext = String(filename || "").split(".").pop().toLowerCase();
-    // 주석, 문자열, 숫자, 키워드 순으로 안전한 경량 토큰화
-    var kw = "";
-    if (ext === "rs") kw = "\\b(fn|let|mut|pub|struct|enum|impl|trait|match|if|else|for|while|loop|return|use|mod|async|await|const|static|where|type|true|false|Some|None|Ok|Err)\\b";
-    else if (ext === "js" || ext === "ts" || ext === "tsx" || ext === "jsx") kw = "\\b(function|var|let|const|return|if|else|for|while|switch|case|break|new|class|import|export|async|await|try|catch|true|false|null|undefined)\\b";
-    else if (ext === "py") kw = "\\b(def|class|import|from|return|if|elif|else|for|while|with|as|try|except|True|False|None|async|await)\\b";
-    else if (ext === "json") kw = "\\b(true|false|null)\\b";
-    // 줄 단위 주석 + 문자열 + 키워드
+    // 주석, 문자열, 키워드, 숫자를 단일 패스로 토큰화해 HTML 태그 속성 내부가 재치환되지 않게 한다 (SEC-L01).
+    var kwWords = "";
+    if (ext === "rs") kwWords = "fn|let|mut|pub|struct|enum|impl|trait|match|if|else|for|while|loop|return|use|mod|async|await|const|static|where|type|true|false|Some|None|Ok|Err";
+    else if (ext === "js" || ext === "ts" || ext === "tsx" || ext === "jsx") kwWords = "function|var|let|const|return|if|else|for|while|switch|case|break|new|class|import|export|async|await|try|catch|true|false|null|undefined";
+    else if (ext === "py") kwWords = "def|class|import|from|return|if|elif|else|for|while|with|as|try|except|True|False|None|async|await";
+    else if (ext === "json") kwWords = "true|false|null";
+    var tokenRe = kwWords
+      ? new RegExp('("(?:\\\\.|[^"\\\\])*")|\\b(' + kwWords + ')\\b|\\b(\\d+(?:\\.\\d+)?)\\b', "g")
+      : /("(?:\\.|[^"\\])*")|\b(\d+(?:\.\d+)?)\b/g;
     var lines = esc.split("\n").map(function (line) {
       if (ext === "py" && /^\s*#/.test(line)) return '<span class="connect-mt-hl-com">' + line + "</span>";
       if (/^\s*\/\//.test(line)) return '<span class="connect-mt-hl-com">' + line + "</span>";
-      var out = line.replace(/("(?:\\.|[^"\\])*")/g, '<span class="connect-mt-hl-str">$1</span>');
-      if (kw) {
-        out = out.replace(new RegExp(kw, "g"), '<span class="connect-mt-hl-kw">$1</span>');
-      }
-      out = out.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="connect-mt-hl-num">$1</span>');
-      return out;
+      return line.replace(tokenRe, function (m, strTok, g2, g3) {
+        if (strTok !== undefined) return '<span class="connect-mt-hl-str">' + strTok + "</span>";
+        if (kwWords && g2 !== undefined) return '<span class="connect-mt-hl-kw">' + g2 + "</span>";
+        var numTok = kwWords ? g3 : g2;
+        if (numTok !== undefined) return '<span class="connect-mt-hl-num">' + numTok + "</span>";
+        return m;
+      });
     });
     return lines.join("\n");
   }
@@ -3027,6 +3000,27 @@
     var editingOrig = null;
     var fName = textInput(""), fTrans = select(["stdio", "http"], "stdio");
     var fCmd = textInput(""), fArgs = textInput(""), fUrl = textInput("");
+    var fEnv = el("textarea", { class: "connect-desktop-input", rows: "3", spellcheck: "false", placeholder: "API_KEY=value" });
+    var fHeaders = el("textarea", { class: "connect-desktop-input", rows: "3", spellcheck: "false", placeholder: "Authorization: Bearer value" });
+    var fTimeout = textInput("");
+    fTimeout.setAttribute("inputmode", "numeric");
+    var editingSrv = null;
+    // 한 줄에 하나 — `이름=값`(env) 또는 `이름: 값`(headers). 못 읽는 줄이 있으면 null.
+    function parsePairs(value, separator) {
+      var out = {};
+      var lines = value.split("\n");
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].trim();
+        if (!line) continue;
+        var at = line.indexOf(separator);
+        if (at < 1) return null;
+        out[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+      }
+      return out;
+    }
+    function formatPairs(map, separator) {
+      return Object.keys(map || {}).map(function (k) { return k + separator + map[k]; }).join("\n");
+    }
     var mcpFormErr = el("div", {
       id: "connectMcpFormError",
       class: "connect-desktop-status is-error",
@@ -3036,7 +3030,7 @@
     // LB-5(코드감사 2026-12-02 2차): 이 인라인 추가/수정 폼에는 closeGuard 가 없어
     // 작성 중 내용이 X/배경클릭/Esc 로 바로 사라졌다 — "서버 프로필" 폼과 같은 패턴.
     function mcpFormState() {
-      return [fName.value, fTrans.value, fCmd.value, fArgs.value, fUrl.value].join("\u0000");
+      return [fName.value, fTrans.value, fCmd.value, fArgs.value, fUrl.value, fEnv.value, fHeaders.value, fTimeout.value].join("\u0000");
     }
     var openedMcpFormState = mcpFormState();
     function showMcpErr(msg) {
@@ -3117,6 +3111,10 @@
         fCmd.value = srv.command || "";
         fArgs.value = Array.isArray(srv.args) ? srv.args.join(" ") : "";
         fUrl.value = srv.url || "";
+        editingSrv = srv;
+        fEnv.value = formatPairs(srv.env, "=");
+        fHeaders.value = formatPairs(srv.headers, ": ");
+        fTimeout.value = srv.requestTimeoutMs ? String(srv.requestTimeoutMs) : "";
         fName.focus();
         openedMcpFormState = mcpFormState();
       });
@@ -3147,6 +3145,14 @@
     form.appendChild(g2);
     fUrl.placeholder = "http://127.0.0.1:3001/mcp";
     form.appendChild(field("connectMcpUrl", "URL (http)", fUrl));
+    var g3 = el("div", { class: "connect-desktop-grid-2" });
+    g3.appendChild(field("connectMcpEnv", ko ? "환경 변수 (stdio, 한 줄에 이름=값)" : "Environment (stdio, NAME=value per line)", fEnv));
+    g3.appendChild(field("connectMcpHeaders", ko ? "헤더 (http, 한 줄에 이름: 값)" : "Headers (http, Name: value per line)", fHeaders));
+    form.appendChild(g3);
+    form.appendChild(el("div", { class: "connect-desktop-hint" }, ko
+      ? "MCP 서버는 이 PC 의 환경 변수를 물려받습니다. 여기에 적은 값이 우선합니다. 저장된 값은 ******** 로 보이며 그대로 두면 유지됩니다."
+      : "MCP servers inherit this PC's environment variables; values written here take precedence. Saved values show as ******** and are kept if left as is."));
+    form.appendChild(field("connectMcpTimeout", ko ? "요청 제한 시간 (ms, 비우면 기본값)" : "Request timeout (ms, empty = default)", fTimeout));
     var acts = el("div", { class: "connect-desktop-actions" });
     var closeB = el("button", { type: "button" }, I.TEXT.close);
     closeB.addEventListener("click", I.requestCloseModal || I.closeModal);
@@ -3189,17 +3195,40 @@
         fName.focus();
         return;
       }
+      var env = parsePairs(fEnv.value, "=");
+      if (!env) {
+        showMcpErr(ko ? "환경 변수는 한 줄에 이름=값 으로 적으세요." : "Write environment variables as NAME=value, one per line.");
+        fEnv.focus();
+        return;
+      }
+      var headers = parsePairs(fHeaders.value, ":");
+      if (!headers) {
+        showMcpErr(ko ? "헤더는 한 줄에 이름: 값 으로 적으세요." : "Write headers as Name: value, one per line.");
+        fHeaders.focus();
+        return;
+      }
+      var timeout = fTimeout.value.trim();
+      if (timeout && !/^[1-9][0-9]*$/.test(timeout)) {
+        showMcpErr(ko ? "제한 시간은 밀리초 숫자로 적으세요." : "Enter the timeout in milliseconds.");
+        fTimeout.focus();
+        return;
+      }
       showMcpErr("");
-      post({
+      var message = {
         type: "desktop:saveMcpServer",
         originalName: editingOrig || "",
         name: nm,
         transport: tr,
         command: cmd,
         argsText: fArgs.value.trim(),
-        url: url,
-        enabled: true
-      });
+        url: url
+      };
+      // 비어 있고 원래도 없던 칸은 보내지 않는다.
+      var had = editingOrig && editingSrv ? editingSrv : {};
+      if (Object.keys(env).length || had.env) message.env = env;
+      if (Object.keys(headers).length || had.headers) message.headers = headers;
+      if (timeout || had.requestTimeoutMs) message.requestTimeoutMs = timeout ? Number(timeout) : null;
+      post(message);
     });
     wrap.appendChild(form);
     shell.box.appendChild(wrap);

@@ -20,9 +20,14 @@ struct TrustEntry {
 }
 
 impl TrustStore {
-    /// `.connect-code/trust.json` 을 읽는다(없으면 빈 저장소).
+    /// 사용자 데이터 루트 아래 워크스페이스별 신뢰 저장소 경로 (신뢰되지 않은 저장소의 `.connect-code/trust.json` 을 읽지 않는다, SEC-H05).
+    pub fn store_path(workspace: &Path) -> std::path::PathBuf {
+        crate::session::workspace_dir(&workspace.to_string_lossy()).join("trust.json")
+    }
+
+    /// 사용자 데이터 루트의 워크스페이스 `trust.json` 을 읽는다(없으면 빈 저장소).
     pub fn load(workspace: &Path) -> Self {
-        let path = crate::storage::path(workspace, "trust.json");
+        let path = Self::store_path(workspace);
         let entries: Vec<TrustEntry> = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -67,11 +72,12 @@ impl TrustStore {
         }
     }
 
-    /// `.connect-code/trust.json` 에 저장한다.
+    /// 사용자 데이터 루트의 워크스페이스 `trust.json` 에 저장한다.
     pub fn save(&self, workspace: &Path) -> std::io::Result<()> {
-        let dir = crate::storage::root(workspace);
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join("trust.json");
+        let path = Self::store_path(workspace);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let raw = serde_json::to_string_pretty(&self.entries)?;
         std::fs::write(&path, raw)
     }
@@ -177,6 +183,12 @@ pub fn bash_command_prefix(cmd: &str) -> Option<String> {
         "dotnet", "kubectl", "docker", "gh",
     ];
     if SUBCMD_TOOLS.contains(&base.as_str()) {
+        // SEC-H05: 괄호/중괄호 부분식(예: `git status (Set-Content ...)`)이나 쓰기/삭제 분류 명령은 접두사 재사용 금지.
+        if trimmed.contains(['(', ')', '{', '}'])
+            || crate::permissions::classify_command(cmd).lane != "safe"
+        {
+            return None;
+        }
         if let Some(sub) = parts.next() {
             if !sub.starts_with('-') && !sub.is_empty() {
                 return Some(format!("{base} {}", sub.to_ascii_lowercase()));

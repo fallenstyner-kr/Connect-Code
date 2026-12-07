@@ -8,9 +8,36 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+/// 같은 서버 안의 리다이렉트(`/mcp` → `/mcp/`, http → https)는 따라가고, 다른 서버로 가는 것은 멈춘다.
+/// 다른 서버로 따라가면 `x-api-key` 같은 헤더가 함께 넘어간다 (SEC-H02).
+fn same_server_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if attempt.previous().first().is_some_and(|from| stays_on_server(from, attempt.url())) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+fn stays_on_server(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    if from.host_str().is_none() || from.host_str() != to.host_str() {
+        return false;
+    }
+    let same_port = from.scheme() == to.scheme() && from.port_or_known_default() == to.port_or_known_default();
+    let to_https = from.scheme() == "http"
+        && to.scheme() == "https"
+        && (to.port_or_known_default() == Some(443) || from.port_or_known_default() == to.port_or_known_default());
+    same_port || to_https
+}
+
 fn build_async_client(connect_timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(connect_timeout)
+        .redirect(same_server_redirects())
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(8)
         .tcp_keepalive(Duration::from_secs(30))
@@ -48,6 +75,7 @@ pub fn shared_blocking_client() -> &'static reqwest::blocking::Client {
         std::thread::spawn(|| {
             reqwest::blocking::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
+                .redirect(same_server_redirects())
                 .pool_idle_timeout(Duration::from_secs(90))
                 .pool_max_idle_per_host(8)
                 .tcp_keepalive(Duration::from_secs(30))
@@ -66,10 +94,10 @@ pub fn shared_blocking_no_redirect_client() -> &'static reqwest::blocking::Clien
         std::thread::spawn(|| {
             reqwest::blocking::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
                 .pool_idle_timeout(Duration::from_secs(90))
                 .pool_max_idle_per_host(8)
                 .tcp_keepalive(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("shared blocking no-redirect http client")
         })
@@ -103,9 +131,49 @@ pub fn shared_http_runtime_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| build_async_client(Duration::from_secs(15)))
 }
 
+/// SEC-M05: 원격 HTTP 응답 본문 읽기 시 메모리 고갈(OOM)을 막기 위한 상한 적용 텍스트 리더.
+pub async fn read_bounded_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "HTTP response too large ({len} bytes > {max_bytes} byte limit)"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "HTTP response exceeded {max_bytes} byte limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirects_are_followed_only_within_the_same_server() {
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+        for (from, to, follows) in [
+            ("http://127.0.0.1:8000/mcp", "http://127.0.0.1:8000/mcp/", true),
+            ("http://llm.example.com/v1", "https://llm.example.com/v1", true),
+            ("http://127.0.0.1:8000/v1", "http://127.0.0.1:9000/v1", false),
+            ("http://127.0.0.1:8000/v1", "https://127.0.0.1:9000/v1", false),
+            ("http://llm.example.com:80/v1", "https://llm.example.com:443/v1", true),
+            ("https://llm.example.com/v1", "http://llm.example.com/v1", false),
+            ("https://llm.example.com/v1", "https://other.example.com/v1", false),
+        ] {
+            assert_eq!(stays_on_server(&url(from), &url(to)), follows, "{from} -> {to}");
+        }
+    }
 
     #[test]
     fn shared_clients_return_same_static_instance() {

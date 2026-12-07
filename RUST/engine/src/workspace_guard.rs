@@ -18,37 +18,37 @@ pub fn is_within_workspace(workspace: &Path, path: &Path) -> bool {
     real_path(&target).starts_with(real_path(workspace))
 }
 
-/// 실제 위치 — 있으면 canonicalize, 없으면 `..` 를 접고 존재하는 가장 가까운 조상을
-/// canonicalize 한 뒤 나머지를 붙인다. 조상까지만 풀면 새 폴더 아래의 절대 경로가
-/// 접두사 표기 차이(`\\?\`) 때문에 "밖" 으로 판정된다.
+/// 외부 모듈(민감 경로 정규화 등)용 공개 래퍼.
+pub fn canonical_or_real(p: &Path) -> PathBuf {
+    real_path(p)
+}
+
+/// 실제 위치 — SEC-H09: 심볼릭 링크를 정규화하기 전에 `..` 를 어휘적으로 접으면
+/// `ws/symlink/../escape` 가 `ws/escape` 로 오판될 수 있으므로, 루트부터 컴포넌트 단위로
+/// 존재하는 접두사를 매번 canonicalize 하면서 `..` 를 처리한다.
 fn real_path(p: &Path) -> PathBuf {
     if let Ok(found) = p.canonicalize() {
         return found;
     }
-    let mut flat = PathBuf::new();
+    let mut cur = PathBuf::new();
     for part in p.components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                flat.pop();
+                if let Ok(c) = cur.canonicalize() {
+                    cur = c;
+                }
+                cur.pop();
             }
-            other => flat.push(other.as_os_str()),
+            other => {
+                cur.push(other.as_os_str());
+                if let Ok(c) = cur.canonicalize() {
+                    cur = c;
+                }
+            }
         }
     }
-    let mut missing = Vec::new();
-    let mut current = flat.as_path();
-    loop {
-        if let Ok(found) = current.canonicalize() {
-            return missing.iter().rev().fold(found, |base, name| base.join(name));
-        }
-        match (current.parent(), current.file_name()) {
-            (Some(parent), Some(name)) => {
-                missing.push(name.to_os_string());
-                current = parent;
-            }
-            _ => return flat,
-        }
-    }
+    cur
 }
 
 /// R-13 (`BUG-033`): Windows 예약 장치 이름(`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`),

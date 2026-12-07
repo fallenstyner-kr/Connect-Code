@@ -97,8 +97,9 @@ impl RunHistory {
         }
     }
 
-    /// 실행 시작 — 타임라인에 `run-start`.
+    /// 실행 시작 — 타임라인에 `run-start` (SEC-H01: 기록 시점 마스킹).
     pub fn start(&mut self, run_id: &str, request: &str) {
+        let safe_req = crate::exec_log::redact_secrets(request);
         let rec = self
             .records
             .iter_mut()
@@ -107,7 +108,7 @@ impl RunHistory {
             .unwrap_or(RunRecord {
                 run_id: run_id.to_string(),
                 workspace: self.workspace.to_string_lossy().into_owned(),
-                request: request.to_string(),
+                request: safe_req.clone(),
                 stop_reason: String::new(),
                 final_text: String::new(),
                 iterations: 0,
@@ -122,17 +123,17 @@ impl RunHistory {
                 elapsed_ms: None,
                 tokens_per_sec: None,
             });
-        let rec = with_entry(rec, "run-start", request, 0);
+        let rec = with_entry(rec, "run-start", &safe_req, 0);
         self.upsert(rec);
     }
 
-    /// 타임라인 항목 — 도구 호출 · 이벤트.
+    /// 타임라인 항목 — 도구 호출 · 이벤트 (SEC-H01: 기록 시점 마스킹).
     pub fn timeline(&mut self, run_id: &str, kind: &str, text: &str, turn: u32) {
         if let Some(r) = self.records.iter().find(|r| r.run_id == run_id) {
             let mut r = r.clone();
             r.timeline.push(RunTimelineEntry {
                 kind: kind.to_string(),
-                text: text.to_string(),
+                text: crate::exec_log::redact_secrets(text),
                 turn,
             });
             r.iterations = turn;
@@ -187,7 +188,7 @@ impl RunHistory {
         if let Some(r) = self.records.iter().find(|r| r.run_id == run_id) {
             let mut r = r.clone();
             r.stop_reason = stop_reason.to_string();
-            r.final_text = final_text.to_string();
+            r.final_text = crate::exec_log::redact_secrets(final_text);
             r.iterations = iterations;
             if !model.is_empty() {
                 r.model = model.to_string();

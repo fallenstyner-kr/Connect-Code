@@ -12,6 +12,52 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-12-07 (v1.2.7 → v1.2.8 · MCP 환경 변수 격리 원복 — 사용자 결정)**:
+  - MCP stdio 서버는 1.2.5 처럼 부모 환경 변수를 그대로 물려받고, 서버 설정의 `env` 가 덮어쓴다(`mcp.rs`). SEC-H03 중 환경 격리만 되돌렸다 — 시크릿 파일 쓰기(`atomic_write_secret`)는 그대로다. **서드파티 MCP 서버도 `CONNECT_CODE_API_KEY` 등 이 PC 의 환경 변수를 볼 수 있다.** MCP 편집 화면의 안내 문구를 맞췄다.
+  - **유지(사용자 결정)**: "항상 허용" 규칙은 공용 데이터 루트에만 저장 · 작업 폴더 훅은 이벤트·매처까지 지문에 넣는다.
+  - 같은 빌드에 들어간 다른 작업의 변경: http→https 리다이렉트는 443 이나 같은 포트로만 따라감(`http_pool.rs`) · 설치 프로그램의 부모 콘솔 연결 정리(`installer/src/main.rs`).
+  - **검증 (1.2.8)**: 엔진 lib 1,211/1,212(부하 의존 1건 단독 통과) · desktop 150 · installer 12 · qa4_cli 6/6 · `dist/` 에서 MCP 서버가 부모 환경 변수를 받고 설정 `env` 가 우선함을 확인 · 하네스 46/46.
+- **2026-12-07 (v1.2.6 → v1.2.7 · 1.2.6 에서 막힌 기능 7건 복구 + v1.2.6 블랙박스 QA 결함 6건)**:
+  - **막힌 기능 복구** (1.2.5 와 1.2.6 을 같은 조건으로 실행해 확인한 것):
+    ① 공용 HTTP 연결이 리다이렉트를 모두 거부 → 같은 서버 안(같은 호스트·포트, 또는 http→https)은 따라간다. 다른 서버로 가는 것은 계속 막는다(`http_pool.rs`).
+    ② 작업 폴더의 에이전트 설정이 쓰지 않는 기본 주소 때문에 통째로 막힘 → 승인 규칙을 1.2.5 로 되돌림(`workspace_exec.rs` `needs_consent`). **SEC-C03·H04 의 추가 승인(다른 루프백 포트, 같은 서버의 자격 증명 참조)은 없어진다.** 키가 다른 서버로 가던 결함의 수정(`agent.rs` `effective_api_key`)은 그대로다.
+    ③ 작업 폴더 밖 사용자 스킬이 서브 에이전트에서 조용히 빠짐 → 사용자 스킬 폴더(데이터 폴더 `skills` · `~/.claude/skills`·`plugins` · 번들 · `skills.paths` · 플러그인 경로)의 `.md` 는 읽는다. 그 밖은 계속 막고 stderr 로 알린다(`workspace_exec.rs` `is_in_user_skill_dir`).
+    ④ 큰 엑셀(6만 행) 읽기 실패 → 압축 해제 상한을 항목 256MiB · 합계 512MiB · 20,000개로.
+    ⑤ 상대 경로 `skills.paths` 의 스킬을 데스크톱에서 저장할 수 없음. ⑥ 없는 파일에 "작업 폴더 밖" 안내. ⑦ `.claude` 아래 작업 폴더에서 절대 경로 쓰기가 전부 확인 대상.
+  - **QA 결함**: BUG-001 MCP 저장이 `********` 로 비밀값을 덮어씀 · BUG-002 꺼 둔 MCP 서버를 수정하면 켜짐 · BUG-003 에이전트 화면의 `require_token` 기본값 · BUG-004 데스크톱이 폴더 인자를 무시(`connect-desktop <폴더>` · `--workspace` · `--cwd`, `--help` 추가) · BUG-005 `run --help` 제어 키, `agents_config.json` 의 소문자 enum 허용, `/hooks trust` 가 읽지 못한 설정을 알림 · BUG-006 MCP 편집 화면에 환경 변수·헤더·제한 시간 입력.
+  - **그대로 둔 1.2.6 의 의도된 변경**: MCP 서버는 부모 환경 변수를 물려받지 않는다 · 예전 "항상 허용" 규칙(`.connect-code/trust.json`)은 읽지 않는다 · 작업 폴더 훅은 한 번 다시 승인한다.
+  - **검증 (1.2.7)**: 회귀 시험 3개 추가 · 엔진 lib 1,211/1,212(부하 의존 1건 단독 통과) · desktop 150(1건이 한 번 흔들렸고 재실행 2회 통과) · installer 12 · qa4_cli 6/6 · `dist/` 산출물로 CLI 14항목 · 브리지 7항목 · 실제 창(CDP) 검사 · 하네스 46/46. 실제 모델과 VS·VS Code 안에서는 확인하지 않았다.
+- **2026-12-07 (v1.2.5 → v1.2.6 · 보안 취약점·무언정지·MCP·A2A 종합 개선 패키지 A~F 적용)**:
+  `Report/보안-무언정지-MCP-A2A-종합점검-2026-12-07-v1.2.5.md` 에 보고된 취약점·신뢰성 결함 전 항목(패키지 A~F)을 수정하고 회귀 검증했다.
+  - **패키지 A (치명적 보안 경계 · SEC-C01~C06, H05~H06)**: `undo.rs` 작업공간 외부/심볼릭링크 복원·삭제 차단(`is_safe_undo_target`), `trust.rs` 사용자 소유 상태 디렉터리(`session::workspace_dir`)로 `trust.json` 격리 및 `SUBCMD_TOOLS` 안전 명령 제한, `agent_manager.rs` `load_bound_skill_meta` 작업공간·심볼릭링크 검증, `agent.rs`/`workspace_exec.rs` 메인 API 키 외부 엔드포인트 유출 차단 및 자격증명·포트 변경 시 동의 강제, `claude_compat.rs`/`mcp.rs` 작업공간 출처 추적(`from_workspace_origin`) 및 `mcpServers` 경로 탈출 차단, `tools.rs` `outside_read_roots` 신뢰 출처 제한, `desktop/src/main.rs` `read_file_preview`·`update_skill_in_workspace`·`exportSettings` 경로 경계 강제.
+  - **패키지 B (시크릿 보호 · SSRF · MCP 환경 격리 · SEC-H01~H04)**: `exec_log.rs` Bearer/JSON 키/멀티라인 PEM 마스킹 결함 수정 및 `trace.rs`·`run_history.rs` 쓰기 시 마스킹 적용, `agent_manager.rs` Gemini API 키 쿼리→`x-goog-api-key` 헤더 전환, `main.rs` `a2a-verify` 작업공간 설정 신뢰 게이트, `p10_tools.rs`·`p15_mcp_skill.rs`·`workspace_exec.rs`·`http_pool.rs` IPv6/IPv4-mapped/CGNAT/userinfo/리다이렉트 SSRF 차단 및 워크스페이스 SKILL.md HTTP MCP 승인 강제, `mcp.rs` stdio 자식 환경변수 화이트리스트(`env_clear`), `storage.rs`·`config.rs`·`p12_auth.rs` `atomic_write_secret`(Unix `0o600`).
+  - **패키지 C (셸/권한/파서/OS 호출 강화 · SEC-H07~H13)**: `permissions.rs` `.git`/`.connect-code`/`.claude`/`.mcp.json`/`.env*` 보호 및 대소문자·유니코드 따옴표·`$home`/`$env:` 정규화, `shell_readonly.rs` `{ } < \r`·단일 `&`·`env`·`find`·`git`·`cargo check` 차단, `workspace_guard.rs` 심볼릭링크 선행 정규화, `skill.rs` Gstack 경로 탐색 차단, `tools.rs` ReadOnly 모드 문서/이미지 생성 차단, `office.rs`·`cowork.rs`·`xlsx.rs` Zip-Bomb 상한·이미지 OOB 패닉·XML 깊이 128 제한, `hooks.rs` 지문에 이벤트·매처 포함, `desktop/src/mcp_brain.rs` MCP env/headers 마스킹 및 노트 확장자 제한, `desktop`/`installer` PowerShell/reg/explorer 절대경로 및 `$env:CC_*` 전달.
+  - **패키지 D (무언정지·MCP·LSP 신뢰성 · REL-C01, H01~H03, H08, M06~M08)**: `agent.rs` 리트라이 백오프 `AbortWatch` 및 `--daemon` `abort-redirect` 큐 유실·무한 대기 수정, `mcp.rs`·`mcp_pool.rs` 락 해제 후 자식 종료/재시작·35초 스폰 타임아웃·실패 서버 설정 변경 시 `merge_from` 갱신, `mcp_host.rs` 공유 서버 취소 격리 및 Named Pipe 쓰기 후 File IPC 이중 실행 차단, `lsp.rs` stderr 롤링 드레인(EPIPE 방지) 및 락 분리 종료, `provider.rs` 기본 스트림 수명 30분 상한.
+  - **패키지 E (A2A·오케스트레이션 · REL-H04~H07, M01~M05, SEC-M01)**: `agent_manager.rs` 원격 A2A `Completed` 엄격 성공 판정·폴링 타임아웃 시 `tasks/cancel` 전송·로컬 A2A `require_token: true` 기본값, `agent.rs` `call_sub_agent`·`PARALLEL`/`POST_PROCESS` 취소 즉시 중단 및 로컬 A2A 런타임 설정 반영·미지 에이전트 에러 반환, `a2a.rs` 413 즉시 거절·`/agents/{id}/tasks...` REST 라우팅·Host DNS 리바인딩/Origin 포트/상수시간 토큰 검증·동시 연결 64 및 태스크 500 상한·응답 쓰기 10초 제한·HTTP 상태 선검증, `desktop/src/main.rs` 로컬 A2A 직렬화·`shutdown_timeout(2s)`·런타임 설정 적용.
+  - **패키지 F (중/저위험 방어 심층화 · SEC-M02~M08, L01~L03)**: `bridge.rs`·`webview.rs` 대소문자 무관 `</script` 이스케이프 및 VS Code postMessage 출처 검증, `wrapper/vs2022/src/main.rs` fail-closed 및 절대경로/바이너리명 검증, `webview/index.html` CSP `base-uri`/`form-action` 강화, `webview/formatter.js`(및 VS Code 확장 사본 동기화) 무작위 센티넬 토큰, `webview/main.js`·`overlay_enhancements.js` HTML 엔티티/하이라이트 안전화, `desktop/src/main.rs` 릴리스 DevTools 비활성화·`desktop:draft` 호스트 소유 작업공간 및 256KB 상한, `p12_auth.rs` OAuth callback `state` 상수시간 검증·타임아웃·Windows `rundll32.exe` URL 실행, `mcp_host.rs` Named Pipe `reject_remote_clients(true)`·Unix `0o600`·8MiB 라인 상한, `p10_tools.rs`·`http_pool.rs` TLS/DNS IP 검증 `safe_fetch` 및 `read_bounded_text`, `installer/src/main.rs` 512MiB 압축 해제 상한.
+  - **검증 (1.2.6)**: 회귀 단위 테스트 3건 추가(`sec_h01_*`, `sec_c01_*`, `sec_m01_*`), `connect-engine --lib` 1,211건 통과(부하 의존 타이밍 2건 `exec_gate::…grace_period_finish`·`tools::…item8_apply_agent_merge…` 단독 통과), `qa4_cli` 6/6, `connect-desktop` 148/148, `connect-installer` 12/12, 5종 릴리스 빌드 EXIT=0, `connect-engine.exe --version` (`1.2.6`), `connect-rust-wrapper.exe` 변조 경로 차단(`EXIT=1`), `connect-harness.exe` 46/46 ALL PASS.
+- **2026-12-07 (v1.2.4 → v1.2.5 · v1.2.4 종합 QA 결함 2건 수정)**:
+  `Report/QA-종합-2026-12-07-v1.2.4-무언정지-기능-서브에이전트-MCP.md` 의 BUG-124-001·002.
+  - **BUG-124-001 (daemon 이 중지 직후 종료)**: 중지를 확인만 하고 빠져나온 경로(단일·병렬 서브 에이전트, 전처리)에 중지 신호 파일이 남아, 유휴 루프가 빈 중지를 "종료"로 읽었다. 턴이 끝나는 한 곳에서 **중지 신호 파일만** 꺼낸다(`agent.rs` `take_leftover_abort`). 후속 지시·종료 메시지는 그대로 둔다. 1.2.4 에서 단일·전처리 중지가 즉시 반응하게 되면서 이 경로가 드러났다. 이 경로의 `abort-redirect` 새 지시는 이제 `run` 에서도 이어서 실행한다.
+  - **BUG-124-002 (실패한 MCP 서버를 다시 연결하지 않음)**: `mcp.rs` `McpRetry` — 다음 지시에서 한 번 바로, 이후 30초부터 두 배씩(최대 10분) 다시 시도. 설정에서 끄거나 지운 서버, 데스크톱이 띄우는 서버는 대상이 아니다.
+  - **남은 것(이전부터 같은 동작)**: `run` 에서 셸 · MCP · 승인 대기 중 `abort-redirect` 를 받으면 새 지시는 실행하지 않는다.
+  - **검증 (1.2.5)**: 회귀 시험 2개 추가 · 블랙박스 daemon 중지 10개 상황 모두 생존 후 다음 요청 처리(1.2.4 는 단일·병렬·전처리에서 종료) · 유휴 daemon 의 빈 중지는 여전히 종료 · MCP 1회 실패 후 2번째 지시에서 사용 가능, 계속 실패하는 서버는 5개 지시에 2회만 실행.
+- **2026-12-07 (v1.2.3 → v1.2.4 · 무언정지·서브 에이전트·MCP QA 결함 5건 수정)**:
+  `Report/QA-종합-2026-12-07-v1.2.3-무언정지-서브에이전트-MCP.md` 의 BUG-01~05.
+  - **BUG-01 (MCP 재시작 불가)**: 다시 띄운 서버에 보내는 `initialize` 번호가 `2^62` 라 JavaScript 서버가 다른 번호로 돌려줬다. 시작 번호를 `2^40` 으로 바꾸고, 핸드셰이크에 실패한 프로세스는 버려 다음 호출에서 다시 띄운다(`mcp.rs` `RESPAWN_HANDSHAKE_ID_BASE` · `discard`).
+  - **BUG-02 (CLI·daemon 에서 서브 에이전트 중지 무시)**: 중지 감시가 병렬 묶음 경로에만 있었다. `agent.rs` `AbortWatch` 를 전처리 · 병렬 단계 수집 · 후처리 · 단일 호출에도 적용. 중지와 함께 온 새 지시(`abort-redirect`)의 처리 방식은 경로별로 이전과 같다.
+  - **BUG-03 (최대 병렬 무시)**: `call_sub_agent` 병렬 묶음에 `max_parallel_sub_agents` 세마포어 적용.
+  - **BUG-04 (MCP 바인딩 조용히 무시)**: 서브 에이전트가 이번 실행 설정(`--config` 포함, `AgentServerConfig::mcp_settings`)에서 서버를 찾는다. 쓰지 못한 바인딩(서버 없음 · 연결 실패 · 미승인 · 도구 없음 · 지원 안 하는 provider)은 결과 앞에 `[알림]` 으로 붙인다.
+  - **BUG-05 (중지 후 채팅 카드가 running)**: `webview/main.js` — 끝 상태가 오면 새 카드를 덧붙이지 않고 실행 중 카드를 바꾼다. 중지(`TASK_STATE_CANCELED`)·턴 종료는 "stopped".
+  - **AUTO 경고 배너 제거 (사용자 요청)**: 데스크톱·IDE 화면의 `⚠ AUTO — …` 주황색 배너를 없앴다(`desktop/src/overlay_enhancements.js`). 삭제·작업 폴더 밖 쓰기 확인 동작과 AUTO 항목의 툴팁 · 스크린 리더 설명은 그대로다.
+  - **남은 것(이전부터 같은 동작)**: `run` 에서 도구 · 서브 에이전트 · 전처리 단계 실행 중 `abort-redirect` 를 받으면 중지만 하고 새 지시는 실행하지 않는다(daemon · 병렬/후처리 단계는 실행한다).
+  - **검증 (1.2.4)**: 회귀 시험 4개 추가 · 엔진 lib 1,206 중 부하에 흔들리는 시험은 단독 통과(`exec_gate::…grace_period_finish` · `mcp::…per_server_timeout…`) · qa4_cli 6/6 · desktop 148 · installer 12 · 하네스 46/46 · 블랙박스: MCP 재시작, 중지 6개 상황 약 4.5초(수정 전 31초~), daemon 중지 후 다음 요청, 최대 병렬 1/2/4, 바인딩 알림, 데스크톱(CDP) 카드·MCP 재시작·JS 오류 0.
+- **2026-12-07 (v1.2.2 → v1.2.3 · 재 QA 블랙박스 검증 및 확인 결함 3건 수정)**:
+  v1.2.2 신규 개선 4건(/status·excel_read·doctor·--bridge 경고)·VS2022/VS Code VSIX 정합성·delegate_task async·스트리밍 ToolCallReady·권한 경계·--daemon·Win32 GUI·WebView2 하네스 재 QA(Report/QA-종합-2026-12-07-v1.2.3-재QA-블랙박스.md)를 수행하고 확인된 결함 3건을 수정·재검증했다.
+  - **BUG-122-001 (S2 · engine/src/tools.rs)**: v1.2.2에서 excel_read의 required에서 sheet를 제거하면서 spec_to_definition의 JSON 스키마 properties에서도 sheet가 빠졌던 회귀를 수정(선택 속성 sheet 복원 + 단위 테스트 excel_read_schema_exposes_optional_sheet_property 추가).
+  - **BUG-122-002 (S2 · engine/src/main.rs)**: AutoModeWarning::evaluate가 CLI --mode 오버라이드를 반영하지 않아 --mode plan 등에서도 [auto] 경고를 오탐 출력하던 결함을 effective_mode 계산으로 수정.
+  - **BUG-122-003 (S3 · engine/src/{config.rs, main.rs})**: 조기 언어 프리로드와 본 실행이 Settings::load를 2회 호출해 알 수 없는 최상위 설정 키 경고가 2회 중복 출력되던 문제를 Settings::load_silent 분리로 수정.
+  - **검증 (v1.2.3)**: excel_read_schema_exposes_optional_sheet_property·office::·qa4_cli 6/6 PASS · cargo build --release -p connect-engine -p connect-desktop -p connect-harness EXIT=0 · 실측 블랙박스 8/8 PASS(BUG-122-001~003, --daemon abort 102ms·핫리로드·종료 423ms, connect-harness.exe **46/46 ALL PASS** 중지 553ms).
 - **2026-12-07 (v1.2.1 → v1.2.2 · 1.2.1 블랙박스 QA 보고서의 개선 항목 + VS2022 확장 GUID 충돌)**:
   - **UX 4건**: `excel_read` 는 `sheet` 생략 시 첫 시트(결과에 시트 목록) · `/status` 추가(모델·서버·모드·권한·작업 폴더·메시지 수, 키는 있고 없음만) · `doctor` 가 실패인데 exit 0 이면 `--strict` 를 stderr 로 안내(종료 코드는 그대로) · 처리하지 않는 화면 메시지는 보낸 쪽에도 알림(`console.warn`).
   - **VS2022 GUID 충돌**: 실험 인스턴스의 "SDI Connect" 확장이 패키지·도구 창·옵션 페이지 GUID 를 우리와 **같게** 써서 Connect Code 가 로드되지 않았다. 패키지·명령 집합·도구 창·옵션 페이지 2개의 GUID 를 새로 발급(VSIX Identity Id 는 유지 — 업그레이드 경로 보존).

@@ -18,11 +18,11 @@ const MAX_SKILL_BODY_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExecutionMode {
-    #[serde(rename = "ALWAYS_ON")]
+    #[serde(rename = "ALWAYS_ON", alias = "always_on")]
     AlwaysOn,
-    #[serde(rename = "AUTO")]
+    #[serde(rename = "AUTO", alias = "auto")]
     Auto,
-    #[serde(rename = "DISABLED")]
+    #[serde(rename = "DISABLED", alias = "disabled")]
     Disabled,
 }
 
@@ -34,13 +34,13 @@ impl Default for ExecutionMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExecutionStage {
-    #[serde(rename = "PRE_PROCESS")]
+    #[serde(rename = "PRE_PROCESS", alias = "pre_process")]
     PreProcess,
-    #[serde(rename = "PARALLEL")]
+    #[serde(rename = "PARALLEL", alias = "parallel")]
     Parallel,
-    #[serde(rename = "POST_PROCESS")]
+    #[serde(rename = "POST_PROCESS", alias = "post_process")]
     PostProcess,
-    #[serde(rename = "ON_DEMAND")]
+    #[serde(rename = "ON_DEMAND", alias = "on_demand")]
     OnDemand,
 }
 
@@ -87,6 +87,10 @@ pub struct AgentServerConfig {
     /// 설정 `visionInput` 값. 비어 있으면 auto(로컬 서버에만 이미지를 보낸다).
     #[serde(skip)]
     pub vision_input: Value,
+    /// 이번 실행에 적용된 설정(`--config` 포함) — 바인딩한 MCP 서버 정의를 여기서 찾는다.
+    /// 비어 있으면(로컬 A2A 서버 경로) 공용 설정을 읽는다.
+    #[serde(skip)]
+    pub mcp_settings: Value,
 }
 
 /// 메인에서 이어받은 API 키. `{:?}` 로 찍혀도 값이 나오지 않는다.
@@ -139,10 +143,12 @@ impl AgentsConfig {
         let own_url = settings.base_url.clone();
         let own_key = settings.api_key.clone();
         self.main_agent.server.inherit_key_from(&own_url, own_key.as_deref());
+        self.main_agent.server.mcp_settings = settings.raw.clone();
         for sub in &mut self.sub_agents {
             sub.server.inherit_key_from(&main_url, main_key.as_deref());
             sub.server.inherit_key_from(&own_url, own_key.as_deref());
             sub.server.vision_input = settings.raw["visionInput"].clone();
+            sub.server.mcp_settings = settings.raw.clone();
         }
     }
 }
@@ -171,6 +177,7 @@ impl Default for AgentServerConfig {
             timeout_sec: DEFAULT_SERVER_TIMEOUT_SEC,
             inherited_api_key: InheritedKey::default(),
             vision_input: Value::Null,
+            mcp_settings: Value::Null,
         }
     }
 }
@@ -292,7 +299,8 @@ impl Default for A2aGlobalConfig {
             local_server_enabled: false,
             local_server_port: 18790,
             record_task_log: true,
-            require_token: false,
+            // SEC-M01: 로컬 A2A 서버는 기본으로 공유 Bearer 토큰을 요구해 동일 PC의 다른 프로세스 무단 호출을 막는다.
+            require_token: true,
         }
     }
 }
@@ -1305,7 +1313,7 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
             .skills
             .iter()
             .filter(|sk| sk.enabled)
-            .filter_map(|sk| load_bound_skill_meta(sk, cwd))
+            .filter_map(|sk| load_bound_skill_meta(sk, cwd, &sub.server.mcp_settings))
             .map(|m| {
                 if m.triggers.is_empty() {
                     format!("{} ({})", m.name, m.description)
@@ -1467,7 +1475,7 @@ pub fn build_sub_agent_system_prompt(sub: &SubAgentConfig, cwd: &Path) -> (Strin
     let mut seen_tools: HashSet<String> = HashSet::new();
 
     for binding in bindings {
-        if let Some(meta) = load_bound_skill_meta(binding, cwd) {
+        if let Some(meta) = load_bound_skill_meta(binding, cwd, &sub.server.mcp_settings) {
             parts.push(format!(
                 "## Skill: {} (v{}, priority {})\n{}",
                 meta.name, meta.version, binding.priority, meta.body
@@ -1531,7 +1539,7 @@ pub fn build_main_agent_system_appendix(cfg: &AgentsConfig, cwd: &Path) -> Strin
     let mut bindings: Vec<&SkillBinding> = main.skills.iter().filter(|s| s.enabled).collect();
     bindings.sort_by_key(|s| s.priority);
     for binding in bindings {
-        if let Some(meta) = load_bound_skill_meta(binding, cwd) {
+        if let Some(meta) = load_bound_skill_meta(binding, cwd, &main.server.mcp_settings) {
             parts.push(format!(
                 "## Main Agent Skill: {} (v{}, priority {})\n{}",
                 meta.name, meta.version, binding.priority, meta.body
@@ -1542,7 +1550,8 @@ pub fn build_main_agent_system_appendix(cfg: &AgentsConfig, cwd: &Path) -> Strin
     parts.join("\n\n").trim().to_string()
 }
 
-fn load_bound_skill_meta(binding: &SkillBinding, cwd: &Path) -> Option<AgentSkillMeta> {
+/// `user_settings` 는 이번 실행의 사용자 설정(`apply_runtime_settings` 가 채운다).
+fn load_bound_skill_meta(binding: &SkillBinding, cwd: &Path, user_settings: &Value) -> Option<AgentSkillMeta> {
     let raw_p = binding.source_path.trim();
     if raw_p.is_empty() {
         return None;
@@ -1557,8 +1566,30 @@ fn load_bound_skill_meta(binding: &SkillBinding, cwd: &Path) -> Option<AgentSkil
     } else {
         cwd.join(&candidate)
     };
+    // SEC-C02: 작업공간 agents_config.json 의 skills[].source_path 로 임의 파일을 시스템 프롬프트에
+    // 넣지 못하게, 작업 폴더 안의 파일이거나 사용자 스킬 폴더의 `.md` 만 읽는다.
+    let in_workspace = crate::workspace_guard::is_within_workspace(cwd, &resolved)
+        && !crate::tools::is_symlink_or_junction(&resolved);
+    let is_markdown = resolved.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"));
+    if !in_workspace && !(is_markdown && crate::workspace_exec::is_in_user_skill_dir(cwd, user_settings, &resolved)) {
+        warn_skipped_skill(&resolved);
+        return None;
+    }
     let raw = std::fs::read_to_string(&resolved).ok()?;
     parse_agent_skill_md(&raw, &resolved.to_string_lossy())
+}
+
+/// 연결한 스킬을 읽지 않을 때 한 번만 알린다.
+fn warn_skipped_skill(path: &Path) {
+    static SEEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.iter().any(|p| p == path) {
+        seen.push(path.to_path_buf());
+        eprintln!(
+            "[agents] skill skipped (not in the work folder or a skill folder; add its folder to skills.paths): {}",
+            path.display()
+        );
+    }
 }
 
 /// Returns `true` if cancellation was signaled.
@@ -1628,18 +1659,16 @@ pub async fn test_server_connection(server: &AgentServerConfig, cwd: &Path) -> C
             (format!("{root}/api/tags"), true)
         }
         "anthropic" => (format!("{base}/models"), false),
-        "gemini" => {
-            if let Some(ref key) = api_key {
-                (format!("{base}/models?key={key}"), false)
-            } else {
-                (format!("{base}/models"), false)
-            }
-        }
+        "gemini" => (format!("{base}/models"), false),
         _ => (format!("{base}/models"), false),
     };
 
     let mut req = client.get(&probe_url).timeout(Duration::from_secs(timeout_sec));
     if let Some(ref key) = api_key {
+        if server.provider_type == "gemini" {
+            // SEC-H01: URL 쿼리(`?key=`) 대신 헤더로 전달해 에러 문자열/로그 키 노출 방지.
+            req = req.header("x-goog-api-key", key);
+        }
         if server.provider_type == "anthropic" {
             req = req
                 .header("x-api-key", key)
@@ -2581,11 +2610,15 @@ async fn invoke_sub_agent_inner(
                         // 전엔 500ms 틱마다 `get_task` 안에서 `reqwest::Client` 를 새로 만들었다.
                         let poll_client = crate::a2a::a2a_http_client(timeout_sec, 5, 120);
                         let mut poll_cancelled = false;
+                        let mut poll_error: Option<String> = None;
                         while matches!(remote_state, crate::a2a::TaskState::Submitted | crate::a2a::TaskState::Working)
                             && Instant::now() < poll_deadline
                             && !is_cancelled_opt(cancel)
                         {
-                            let Ok(poll_client) = poll_client.as_ref() else { break };
+                            let Ok(poll_client) = poll_client.as_ref() else {
+                                poll_error = Some("Failed to initialize A2A polling HTTP client".to_string());
+                                break;
+                            };
                             tokio::select! {
                                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                                 _ = wait_cancelled_opt(cancel) => { poll_cancelled = true; break; }
@@ -2610,15 +2643,21 @@ async fn invoke_sub_agent_inner(
                                     remote_state = polled.task_state();
                                     output = polled.extract_output_text();
                                 }
-                                // 조회 자체가 실패하면(엔드포인트 일시 장애 등) 가진 마지막 정보로 끝낸다.
-                                Err(_) => break,
+                                // 조회 자체가 실패하면 실패 사유를 보존하고 폴링을 종료한다(REL-H04).
+                                Err(err) => {
+                                    poll_error = Some(format!("A2A task polling failed: {err}"));
+                                    break;
+                                }
                             }
                         }
-                        // plan/06 §3.4: 사용자 취소로 폴링을 끊을 때 원격 좀비 태스크를 방치하지 않도록
-                        // 짧은 제한 시간으로 `tasks/cancel`을 fire-and-forget 전송한다.
-                        if (poll_cancelled || is_cancelled_opt(cancel))
-                            && matches!(remote_state, crate::a2a::TaskState::Submitted | crate::a2a::TaskState::Working)
-                        {
+                        let still_pending = matches!(
+                            remote_state,
+                            crate::a2a::TaskState::Submitted | crate::a2a::TaskState::Working
+                        );
+                        let timed_out = still_pending && Instant::now() >= poll_deadline;
+                        // plan/06 §3.4 + REL-H04: 사용자 취소 또는 폴링 타임아웃으로 끊을 때 원격 좀비
+                        // 태스크를 방치하지 않도록 짧은 제한 시간으로 `tasks/cancel`을 전송한다.
+                        if (poll_cancelled || is_cancelled_opt(cancel) || timed_out) && still_pending {
                             let ep_c = endpoint.to_string();
                             let bind_c = sub.a2a.protocol_binding.clone();
                             let bearer_c = bearer.clone();
@@ -2633,15 +2672,28 @@ async fn invoke_sub_agent_inner(
                                 )
                                 .await;
                             });
-                            remote_state = crate::a2a::TaskState::Canceled;
+                            if poll_cancelled || is_cancelled_opt(cancel) {
+                                remote_state = crate::a2a::TaskState::Canceled;
+                            } else if timed_out && poll_error.is_none() {
+                                poll_error = Some(format!(
+                                    "Remote A2A task timed out after {}s while still {}",
+                                    poll_req_timeout.as_secs(),
+                                    remote_state.as_str()
+                                ));
+                            }
+                        }
+                        if let Some(err) = poll_error {
+                            if output.trim().is_empty() {
+                                output = err;
+                            } else {
+                                output = format!("{err} (last output: {})", output.trim());
+                            }
                         }
                     }
-                    let ok = !matches!(
-                        remote_state,
-                        crate::a2a::TaskState::Failed
-                            | crate::a2a::TaskState::Canceled
-                            | crate::a2a::TaskState::Rejected
-                    );
+                    // REL-H04: 오직 `Completed` 종단 상태일 때만 성공으로 판정한다.
+                    // `Submitted`/`Working`(타임아웃·폴링실패)/`InputRequired`/`AuthRequired` 등이
+                    // 조용히 성공으로 오보고되지 않도록 한다.
+                    let ok = remote_state == crate::a2a::TaskState::Completed;
                     let latency = started.elapsed().as_millis() as u64;
                     if cfg.a2a.record_task_log {
                         crate::a2a::append_a2a_task_log(&crate::a2a::A2aTaskLogEntry {
@@ -2797,9 +2849,18 @@ async fn invoke_sub_agent_inner(
                 {
                     invoke_sub_agent_with_mcp_tools(sub, system_prompt, user_payload, &images, timeout_sec, cwd, cancel).await
                 } else {
+                    // MCP 도구 루프는 OpenAI 호환 서버에만 있다.
+                    let unsupported: Vec<String> = if has_enabled_mcp && !sub.server.base_url.trim().starts_with("stub://") {
+                        vec![crate::i18n::tr(
+                            &format!("프로바이더 '{}' 에서는 MCP 도구를 쓸 수 없습니다", sub.server.provider_type),
+                            &format!("provider '{}' cannot use MCP tools", sub.server.provider_type),
+                        )]
+                    } else {
+                        Vec::new()
+                    };
                     call_agent_server_once(&sub.server, system_prompt, user_payload, &images, timeout_sec, cwd, cancel)
                         .await
-                        .map(|t| (t, Vec::new()))
+                        .map(|t| (t, Vec::new(), unsupported))
                 }
             }
         };
@@ -2814,17 +2875,25 @@ async fn invoke_sub_agent_inner(
             ));
         }
         // 답 글자가 없으면 성공이 아니다 (생각에 max_tokens 를 다 쓴 모델 등).
-        let call_res = call_res.and_then(|(text, tools)| {
+        let call_res = call_res.and_then(|(text, tools, mcp_problems)| {
             if text.trim().is_empty() {
                 Err(crate::i18n::tr(
                     &format!("모델 '{}' 이 답 글자 없이 응답을 끝냈습니다. 추론에 토큰을 다 썼다면 이 에이전트의 Max Tokens({})를 늘리세요.", sub.server.model_id, sub.server.max_tokens),
                     &format!("Model '{}' returned no answer text. If it spent its budget on reasoning, raise this agent's Max Tokens ({}).", sub.server.model_id, sub.server.max_tokens),
                 ))
             } else {
-                Ok((match &note {
-                    Some(note) => format!("{note}\n\n{text}"),
-                    None => text,
-                }, tools))
+                let mut notes: Vec<String> = note.clone().into_iter().collect();
+                if !mcp_problems.is_empty() {
+                    let list = mcp_problems.join(" / ");
+                    live_note("tool", &format!("⚠ MCP: {list}"));
+                    eprintln!("[sub-agent {}] MCP: {list}", sub.id);
+                    notes.push(crate::i18n::tr(
+                        &format!("[알림] 바인딩한 MCP 도구를 쓰지 못한 채 답한 내용입니다 — {list}"),
+                        &format!("[Notice] Answered without some bound MCP tools — {list}"),
+                    ));
+                }
+                notes.push(text);
+                Ok((notes.join("\n\n"), tools))
             }
         });
 
@@ -2970,13 +3039,16 @@ async fn invoke_sub_agent_with_mcp_tools(
     timeout_sec: u64,
     cwd: &Path,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(String, Vec<String>, Vec<String>), String> {
     let cwd_buf = cwd.to_path_buf();
     let bindings = sub.mcp_bindings.clone();
+    let run_settings = sub.server.mcp_settings.clone();
 
     // Sync MCP setup inside spawn_blocking so Tokio worker threads never block.
     let setup = tokio::task::spawn_blocking(move || {
-        let settings_val = load_settings_json_for_mcp();
+        let settings_val = if run_settings.is_object() { run_settings } else { load_settings_json_for_mcp() };
+        // 바인딩했는데 쓰지 못하는 서버와 그 사유 — 답과 함께 알린다.
+        let mut problems: Vec<String> = Vec::new();
         let mut mgr = crate::mcp::McpManager::from_settings_and_workspace(&settings_val, &cwd_buf);
         // 하위 에이전트는 승인을 물을 수 없으므로, 작업 폴더가 정의한 서버는 이미 승인한 것만 띄운다.
         let blocked = mgr.block_unapproved(&cwd_buf, &crate::exec_trust::ExecTrust::load());
@@ -2993,20 +3065,34 @@ async fn invoke_sub_agent_with_mcp_tools(
         let mut leases: HashMap<String, crate::mcp_pool::McpLease> = HashMap::new();
 
         for mb in bindings.iter().filter(|b| b.enabled && !b.server_name.trim().is_empty()) {
+            let wanted = mb.server_name.trim();
+            if blocked.iter().any(|b| b.eq_ignore_ascii_case(wanted)) {
+                problems.push(crate::i18n::tr(
+                    &format!("'{wanted}': 승인하지 않은 작업 폴더 서버입니다 (`/hooks trust`)"),
+                    &format!("'{wanted}': workspace server not approved (`/hooks trust`)"),
+                ));
+                continue;
+            }
             let matched_name = mgr
                 .lifecycles
                 .keys()
                 .find(|k| k.eq_ignore_ascii_case(mb.server_name.trim()))
                 .cloned();
             let Some(srv_name) = matched_name else {
+                problems.push(crate::i18n::tr(&format!("'{wanted}': 설정에 없는 서버입니다"), &format!("'{wanted}': no such server in the settings")));
                 continue;
             };
+            let tools_before = tool_defs.len();
             if !leases.contains_key(&srv_name) {
                 match acquire_pooled_mcp(crate::mcp_pool::shared_pool(), &mut mgr, &srv_name, &cwd_buf) {
                     Ok(lease) => {
                         leases.insert(srv_name.clone(), lease);
                     }
-                    Err(_) => continue,
+                    Err(e) => {
+                        let reason = e.msg();
+                        problems.push(crate::i18n::tr(&format!("'{wanted}': 연결 실패 — {reason}"), &format!("'{wanted}': connection failed — {reason}")));
+                        continue;
+                    }
                 }
             }
             let allowed_set: HashSet<String> = mb
@@ -3053,17 +3139,23 @@ async fn invoke_sub_agent_with_mcp_tools(
                     tool_map.insert(fn_name, (srv_name.clone(), real_name));
                 }
             }
+            if tool_defs.len() == tools_before {
+                problems.push(crate::i18n::tr(
+                    &format!("'{wanted}': 쓸 수 있는 도구가 없습니다 (허용 도구 목록을 확인하세요)"),
+                    &format!("'{wanted}': no usable tool (check the allowed tool list)"),
+                ));
+            }
         }
         // 연결은 전부 풀로 넘어갔다(떼어 냄) — 남은 생명주기에 혹시 붙은 것이 있으면 여기서 닫는다.
         mgr.close_all();
-        (leases, tool_defs, tool_map)
+        (leases, tool_defs, tool_map, problems)
     })
     .await
     .map_err(|e| format!("MCP setup task error: {e}"))?;
 
     // `leases` 는 이 함수의 어느 반환 경로에서든(오류의 `?` 포함) drop 되며 풀에 반납된다 — 전엔
     // `?` 로 빠지는 경로에서 `cleanup_mcp_manager` 를 건너뛰어 띄운 프로세스가 남을 수 있었다.
-    let (leases, tool_defs, tool_map) = setup;
+    let (leases, tool_defs, tool_map, problems) = setup;
     if is_cancelled_opt(cancel) {
         return Err("cancelled".to_string());
     }
@@ -3071,7 +3163,7 @@ async fn invoke_sub_agent_with_mcp_tools(
         drop(leases);
         let text = call_agent_server_once(&sub.server, system_prompt, user_content, images, timeout_sec, cwd, cancel)
             .await?;
-        return Ok((text, Vec::new()));
+        return Ok((text, Vec::new(), problems));
     }
 
     let base = sub.server.base_url.trim().trim_end_matches('/');
@@ -3199,7 +3291,7 @@ async fn invoke_sub_agent_with_mcp_tools(
     // 반납은 참조 수만 줄인다(프로세스 종료는 풀의 정리 스레드가 유휴 30초 뒤에). 드물게 풀에서
     // 빠진(`max_idle`) 연결의 마지막 대여면 여기서 종료가 일어나므로 블로킹 스레드에서 반납한다.
     let _ = tokio::task::spawn_blocking(move || drop(leases)).await;
-    Ok((final_text, used_tools))
+    Ok((final_text, used_tools, problems))
 }
 
 /// plan/06 §3.3(2026-12-05): `srv_name` 서버의 연결을 공유 풀에서 빌린다. 풀에 없으면 `mgr.connect`
@@ -3355,11 +3447,7 @@ async fn call_agent_server_once(
             Ok(text)
         }
         "gemini" => {
-            let url = if let Some(ref key) = api_key {
-                format!("{base}/models/{}:generateContent?key={key}", server.model_id)
-            } else {
-                format!("{base}/models/{}:generateContent", server.model_id)
-            };
+            let url = format!("{base}/models/{}:generateContent", server.model_id);
             let body = json!({
                 "systemInstruction": { "parts": [{ "text": system_prompt }] },
                 "contents": [{ "role": "user", "parts": std::iter::once(json!({ "text": user_content }))
@@ -3371,8 +3459,13 @@ async fn call_agent_server_once(
                     "maxOutputTokens": server.max_tokens,
                 }
             });
+            let mut req = client.post(&url).timeout(req_timeout);
+            if let Some(ref key) = api_key {
+                // SEC-H01: URL 쿼리(`?key=`) 대신 `x-goog-api-key` 헤더로 전달.
+                req = req.header("x-goog-api-key", key);
+            }
             let resp = tokio::select! {
-                r = client.post(&url).timeout(req_timeout).json(&body).send() => r.map_err(|e| crate::i18n::tr(&format!("Gemini 요청 실패: {e}"), &format!("Gemini request failed: {e}")))?,
+                r = req.json(&body).send() => r.map_err(|e| crate::i18n::tr(&format!("Gemini 요청 실패: {e}"), &format!("Gemini request failed: {e}")))?,
                 _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
             };
             if !resp.status().is_success() {
@@ -4186,6 +4279,33 @@ required_tools:
         assert_eq!(keys, [Some("main-key".to_string()), None, None]);
         let dumped = format!("{cfg:?}{}", serde_json::to_string(&cfg).unwrap());
         assert!(!dumped.contains("main-key"), "이어받은 키는 로그 · 저장에 남지 않는다");
+    }
+
+    #[tokio::test]
+    async fn a_bound_mcp_server_that_cannot_be_used_is_reported_with_the_answer() {
+        let (base, _) = scripted_server(vec![json_reply("guessed")]).await;
+        let ws = temp_ws("mcp-missing");
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let mut sub = always_on("s1", ExecutionStage::PreProcess, &base, "m");
+        sub.mcp_bindings = vec![McpBinding { server_name: "no-such-server".into(), enabled: true, ..Default::default() }];
+        let mut settings = Settings::default();
+        settings.raw = json!({});
+        cfg.sub_agents.push(sub);
+        cfg.apply_runtime_settings(&settings, &ws);
+        let payload = TaskPayload {
+            task_id: "t".into(),
+            stage: "AUTO".into(),
+            objective: "look".into(),
+            context_summary: String::new(),
+            expected_output_format: "text".into(),
+            parent_draft: None,
+            image_paths: Vec::new(),
+        };
+        let res = invoke_sub_agent(&cfg.sub_agents[0].clone(), &payload, &cfg, &ws).await;
+        assert!(res.ok, "{:?}", res.error);
+        assert!(res.output.starts_with('[') && res.output.contains("no-such-server"), "{}", res.output);
+        assert!(res.output.ends_with("guessed"));
     }
 
     #[tokio::test]

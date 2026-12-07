@@ -440,10 +440,13 @@ fn approved_a2a_config(
     config_file: &str,
 ) -> connect_engine::agent_manager::AgentsConfig {
     let ws = std::path::Path::new(workspace);
-    let item = connect_engine::workspace_exec::agents_item(ws, &cfg, &desktop_settings(config_file));
+    let settings = desktop_settings(config_file);
+    let item = connect_engine::workspace_exec::agents_item(ws, &cfg, &settings);
     if item.is_some_and(|item| !connect_engine::exec_gate::is_approved(ws, &item)) {
         cfg.a2a.local_server_enabled = false;
     }
+    // REL-H06: 데스크톱 로컬 A2A 서버에도 메인 설정(공유 API 키·기본 모델 등)을 반영한다.
+    cfg.apply_runtime_settings(&settings, ws);
     cfg
 }
 
@@ -471,6 +474,13 @@ fn sync_local_a2a_server(
     cfg: &connect_engine::agent_manager::AgentsConfig,
     workspace: &str,
 ) -> LocalA2aStatus {
+    // REL-M02: 동시 `sync_local_a2a_server` 호출(초기화·저장·워크스페이스 전환)이
+    // 락을 풀고 스레드를 띄우는 사이에 경합해 포트 충돌/고아 서버가 생기지 않도록 직렬화한다.
+    static SYNC_SERIAL: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    let _serial_guard = SYNC_SERIAL
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let (cards_map, main_card) = build_cards_hashmap(cfg);
 
     if !cfg.a2a.local_server_enabled {
@@ -551,57 +561,67 @@ fn sync_local_a2a_server(
                         .map(|g| g.clone())
                         .unwrap_or_default();
 
-                    let target_sub = agent_id.as_deref().and_then(|aid| {
-                        cfg_now
+                    if let Some(aid) = agent_id.as_deref() {
+                        let target_sub = cfg_now
                             .sub_agents
                             .iter()
                             .find(|s| {
                                 s.id.eq_ignore_ascii_case(aid)
                                     && s.execution_mode != connect_engine::agent_manager::ExecutionMode::Disabled
                             })
-                            .cloned()
-                    });
+                            .cloned();
 
-                    if let Some(sub) = target_sub {
-                        let payload = connect_engine::agent_manager::TaskPayload {
-                            task_id: task.id.clone(),
-                            stage: "A2A_HTTP".to_string(),
-                            objective: prompt_text,
-                            context_summary: String::new(),
-                            expected_output_format: "markdown".to_string(),
-                            parent_draft: None,
-                            image_paths: Vec::new(),
-                        };
-                        let res = connect_engine::agent_manager::invoke_sub_agent(
-                            &sub,
-                            &payload,
-                            &cfg_now,
-                            std::path::Path::new(&ws_now),
-                        )
-                        .await;
-                        if res.ok {
-                            st.add_artifact(
+                        if let Some(sub) = target_sub {
+                            let payload = connect_engine::agent_manager::TaskPayload {
+                                task_id: task.id.clone(),
+                                stage: "A2A_HTTP".to_string(),
+                                objective: prompt_text,
+                                context_summary: String::new(),
+                                expected_output_format: "markdown".to_string(),
+                                parent_draft: None,
+                                image_paths: Vec::new(),
+                            };
+                            let res = connect_engine::agent_manager::invoke_sub_agent(
+                                &sub,
+                                &payload,
+                                &cfg_now,
+                                std::path::Path::new(&ws_now),
+                            )
+                            .await;
+                            if res.ok {
+                                st.add_artifact(
+                                    &task.id,
+                                    connect_engine::a2a::Artifact::text("result", &res.output),
+                                );
+                                let done = st
+                                    .update_status(
+                                        &task.id,
+                                        connect_engine::a2a::TaskState::Completed,
+                                        Some(&res.output),
+                                    )
+                                    .unwrap_or(task);
+                                return Ok(connect_engine::a2a::SendMessageResponse::from_task(done));
+                            } else {
+                                let err_msg = res.error.unwrap_or_else(|| "Sub-agent execution failed".to_string());
+                                let failed = st
+                                    .update_status(
+                                        &task.id,
+                                        connect_engine::a2a::TaskState::Failed,
+                                        Some(&err_msg),
+                                    )
+                                    .unwrap_or(task);
+                                return Ok(connect_engine::a2a::SendMessageResponse::from_task(failed));
+                            }
+                        }
+                        // REL-M01: 알 수 없거나 비활성화된 agent_id 요청은 가짜 에코로 Completed 처리하지 않는다.
+                        if !aid.eq_ignore_ascii_case(&cfg_now.main_agent.id) {
+                            let err_msg = format!("Agent '{aid}' not found or disabled");
+                            let _ = st.update_status(
                                 &task.id,
-                                connect_engine::a2a::Artifact::text("result", &res.output),
+                                connect_engine::a2a::TaskState::Failed,
+                                Some(&err_msg),
                             );
-                            let done = st
-                                .update_status(
-                                    &task.id,
-                                    connect_engine::a2a::TaskState::Completed,
-                                    Some(&res.output),
-                                )
-                                .unwrap_or(task);
-                            return Ok(connect_engine::a2a::SendMessageResponse::from_task(done));
-                        } else {
-                            let err_msg = res.error.unwrap_or_else(|| "Sub-agent execution failed".to_string());
-                            let failed = st
-                                .update_status(
-                                    &task.id,
-                                    connect_engine::a2a::TaskState::Failed,
-                                    Some(&err_msg),
-                                )
-                                .unwrap_or(task);
-                            return Ok(connect_engine::a2a::SendMessageResponse::from_task(failed));
+                            return Err(err_msg);
                         }
                     }
 
@@ -645,6 +665,8 @@ fn sync_local_a2a_server(
                 }
             }
         });
+        // REL-M02: 진행 중인 핸들러가 있더라도 런타임 스레드가 영원히 묶이지 않도록 제한 시간 내 종료한다.
+        rt.shutdown_timeout(Duration::from_secs(2));
     });
 
     let mut inner = cell.lock().unwrap_or_else(|e| e.into_inner());
@@ -932,7 +954,57 @@ fn write_text_to_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
+const USAGE: &str = "Connect Code Desktop
+
+Usage:
+  connect-desktop [<folder>]
+  connect-desktop --workspace <folder>        (or --cwd <folder>)
+  connect-desktop --bridge <vscode|vs2022> [--workspace <folder>]
+";
+
+/// 터미널 · 바로 가기에서 연 폴더: `--workspace` · `--cwd` 의 값, 없으면 폴더인 첫 인자.
+/// 옵션으로 준 없는 폴더도 돌려준다 — 열지 못했다고 화면이 알리게.
+fn workspace_from_args(args: &[String], base: &std::path::Path) -> Option<String> {
+    let absolute = |raw: &str| {
+        let joined = base.join(raw);
+        std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned()
+    };
+    let mut positional = None;
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--workspace" | "--cwd" => return rest.next().filter(|v| !v.trim().is_empty()).map(|v| absolute(v)),
+            "--bridge" => {
+                rest.next();
+            }
+            other if !other.starts_with('-') && positional.is_none() && base.join(other).is_dir() => {
+                positional = Some(absolute(other));
+            }
+            _ => {}
+        }
+    }
+    positional
+}
+
+fn print_usage() {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+        }
+        // SAFETY: 부모 콘솔에 붙는 호출 — 콘솔이 없으면 실패하고 아무 일도 없다.
+        unsafe {
+            let _ = AttachConsole(0xFFFF_FFFF);
+        }
+    }
+    println!("{USAGE}");
+}
+
 fn main() {
+    if std::env::args().skip(1).any(|a| matches!(a.as_str(), "--help" | "-h" | "/?")) {
+        print_usage();
+        return;
+    }
     // BUG-014: Windows Job Object (KILL_ON_JOB_CLOSE) — 데스크톱 앱이 어떤 방식으로 종료·크래시되더라도
     // 상주 데몬(connect-engine --daemon)을 포함한 모든 자식 프로세스를 OS 커널이 자동 정리해 고아 프로세스를 방지한다.
     let _job_guard = attach_kill_on_close_job();
@@ -971,7 +1043,11 @@ fn main() {
         })
     });
     let ide_workspace = ide_host.and(arg_after("--workspace")).filter(|w| std::path::Path::new(w).is_dir());
-    let configured = ide_workspace.or(saved_workspace).or_else(|| {
+    let given_workspace = match ide_host {
+        Some(_) => ide_workspace,
+        None => std::env::current_dir().ok().and_then(|base| workspace_from_args(&args, &base)),
+    };
+    let configured = given_workspace.or(saved_workspace).or_else(|| {
         std::env::var("CONNECT_WORKSPACE")
             .ok()
             .map(|s| s.trim().to_string())
@@ -1449,15 +1525,12 @@ fn handle_normal_ipc(
             );
         }
 
-        // 원본: exportSettings — 설정 내보내기.
+        // 원본: exportSettings — 설정 내보내기 (SEC-C06: IPC 임의 경로 덮어쓰기 방지를 위해 항상 export_dir() 만 사용).
         "exportSettings" => {
-            let e = m;
-            // 원본 메뉴는 경로 없이 보낸다(VS Code 는 저장 대화상자를 띄운다). 데스크톱은
-            // 내려받기 폴더에 쓰고 **어디에 썼는지** 알린다.
-            let dest = match e["path"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
-                Some(p) => std::path::PathBuf::from(p),
-                None => export_dir().join(format!("connect-code-settings-{}.json", connect_engine::session::epoch_secs())),
-            };
+            let dest = export_dir().join(format!(
+                "connect-code-settings-{}.json",
+                connect_engine::session::epoch_secs()
+            ));
             let note = match export_settings(&ctx_w.config_file, &dest.to_string_lossy()) {
                 Ok(()) => notice(&tr!("설정을 내보냈습니다: {}", "Settings exported: {}", dest.display()), &tr!("설정", "Settings"), "info"),
                 Err(err) => notice(&tr!("설정을 내보내지 못했습니다: {err}", "Could not export the settings: {err}"), &tr!("설정", "Settings"), "warning"),
@@ -2029,7 +2102,7 @@ fn handle_normal_ipc(
             }
         }
         "desktop:updateSkill" => {
-            match update_skill(&ctx_w.config_file, &m) {
+            match update_skill_in_workspace(&ctx_w.config_file, &ctx_w.workspace, &m) {
                 Ok(name) => {
                     let note = notice(&tr!("스킬 '{name}'을(를) 수정했습니다.", "Skill '{name}' updated."), &tr!("스킬", "Skill"), "info");
                     spawn_skills_view(ctx_w, proxy_w, move |proxy| {
@@ -2662,7 +2735,9 @@ fn handle_normal_ipc(
                             );
                             connect_engine::agent_manager::normalize_agents_config(&mut cfg);
                             let agent_cards = connect_engine::agent_manager::build_all_agent_cards(&cfg);
-                            let a2a_status = sync_local_a2a_server(&ctx_w.local_a2a, &cfg, &ctx_w.workspace);
+                            let mut runtime_cfg = cfg.clone();
+                            runtime_cfg.apply_runtime_settings(&desktop_settings(&ctx_w.config_file), ws_path);
+                            let a2a_status = sync_local_a2a_server(&ctx_w.local_a2a, &runtime_cfg, &ctx_w.workspace);
                             serde_json::json!({
                                 "ok": true,
                                 "config": cfg,
@@ -2971,6 +3046,7 @@ struct PageInbox {
     ipc_wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
     unsaved: Arc<Mutex<Vec<String>>>,
     unsaved_windows: Arc<Mutex<Vec<String>>>,
+    workspace_shared: Arc<Mutex<String>>,
     proxy: tao::event_loop::EventLoopProxy<Cmd>,
 }
 
@@ -2981,6 +3057,7 @@ impl PageInbox {
             ipc_wake: ctx.ipc_wake.clone(),
             unsaved: ctx.unsaved.clone(),
             unsaved_windows: ctx.unsaved_windows.clone(),
+            workspace_shared: ctx.workspace_shared.clone(),
             proxy,
         }
     }
@@ -3009,9 +3086,25 @@ impl PageInbox {
             return;
         }
         // 입력 초안 — UI 스레드에서는 기록 스레드로 넘기기만 한다(300ms 디바운스, plan/07 §3.2-3).
-        // 곧이어 창이 닫혀도 닫기 처리가 `flush_input_drafts` 로 마지막 초안을 적는다.
+        // SEC-L02: WebView 가 보낸 workspace 문자열은 무시하고 호스트가 소유한 현재 작업공간을 쓰며 크기를 제한한다.
         if v["type"] == "desktop:draft" {
-            queue_input_draft(v["workspace"].as_str().unwrap_or(""), v["text"].as_str().unwrap_or(""));
+            const MAX_DRAFT_BYTES: usize = 256 * 1024;
+            let ws_auth = self
+                .workspace_shared
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let raw_text = v["text"].as_str().unwrap_or("");
+            let capped = if raw_text.len() > MAX_DRAFT_BYTES {
+                let mut end = MAX_DRAFT_BYTES;
+                while end > 0 && !raw_text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &raw_text[..end]
+            } else {
+                raw_text
+            };
+            queue_input_draft(&ws_auth, capped);
             return;
         }
         // 새로 연 화면에는 편집기가 없다.
@@ -3082,6 +3175,8 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
     WebViewBuilder::new()
         // Desktop 전용 덧씌움 — 공용 화면 자산은 고치지 않고 overlay.js + overlay_enhancements.js + overlay_agent_manager.js 를 순차 주입한다.
         // BUG-015: about:blank(load_html) 대신 커스텀 origin 으로 서빙해 F5 새로고침 시 ready 를 안정적으로 재실행한다.
+        // SEC-L02: 릴리스 빌드에서는 WebView DevTools 를 명시적으로 비활성화한다.
+        .with_devtools(cfg!(debug_assertions))
         .with_clipboard(true)
         .with_initialization_script(&init_script)
         .with_custom_protocol("connectcode".into(), move |_id, _req| {
@@ -7122,20 +7217,55 @@ fn create_skill(workspace: &str, m: &Value) -> Result<String, String> {
 
 /// 기존 스킬 파일(`SKILL.md`) 내용 수정 및 이름 변경.
 fn update_skill(config_file: &str, m: &Value) -> Result<String, String> {
+    let ws = read_config_json(config_file)["workspace"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    update_skill_in_workspace(config_file, &ws, m)
+}
+
+fn update_skill_in_workspace(config_file: &str, workspace: &str, m: &Value) -> Result<String, String> {
     let path_str = m["path"].as_str().unwrap_or("").trim();
     let new_name = m["name"].as_str().unwrap_or("").trim();
     if path_str.is_empty() || !std::path::Path::new(path_str).is_file() {
         return Err(tr!("수정할 스킬 파일을 찾을 수 없습니다: {path_str}", "Skill file to edit not found: {path_str}"));
     }
-    // 8차 QA(D-RT-02, 2026-12-04): 번들 스킬은 앱이 업데이트마다 다시 추출해 덮어쓰는 공유
-    // 사본이다 — 여기서 수정을 허용하면 그 수정이 다음 업데이트에 조용히 사라진다.
+    // SEC-C06: 정규화 후 `SKILL.md` 파일명과 허용된 스킬 루트(작업공간/데이터 루트/사용자 설정 skills.paths)
+    // 내부인지 확인하고, 번들 스킬 루트는 정규화 경로로 차단한다.
+    let canon_target = std::fs::canonicalize(path_str)
+        .map_err(|e| tr!("스킬 파일 경로를 확인할 수 없습니다: {e}", "Could not resolve skill file path: {e}"))?;
+    let is_skill_md = canon_target
+        .file_name()
+        .map(|n| n.eq_ignore_ascii_case("SKILL.md"))
+        .unwrap_or(false);
+    if !is_skill_md {
+        return Err(tr!(
+            "SKILL.md 파일만 수정할 수 있습니다.",
+            "Only SKILL.md files can be edited."
+        ));
+    }
     if let Some(bundled_root) = connect_engine::bundled_skills::root(None) {
-        if std::path::Path::new(path_str).starts_with(&bundled_root) {
+        let canon_bundled = std::fs::canonicalize(&bundled_root).unwrap_or(bundled_root);
+        if canon_target.starts_with(&canon_bundled) {
             return Err(tr!(
                 "번들 스킬은 수정할 수 없습니다. 비활성화한 뒤 새 스킬로 만드세요.",
                 "Bundled skills can't be edited. Disable it and create a new skill instead."
             ));
         }
+    }
+    let ws_p = std::path::Path::new(workspace);
+    let in_workspace_skills = !workspace.trim().is_empty()
+        && [ws_p.join(".connect-code").join("skills"), ws_p.join(".claude").join("skills"), ws_p.join("skills")]
+            .iter()
+            .any(|root| std::fs::canonicalize(root).is_ok_and(|root| canon_target.starts_with(&root)));
+    let cfg_json = read_config_json(config_file);
+    if !in_workspace_skills
+        && !connect_engine::workspace_exec::is_in_user_skill_dir(ws_p, &cfg_json, std::path::Path::new(path_str))
+    {
+        return Err(tr!(
+            "허용된 스킬 폴더 밖의 파일은 수정할 수 없습니다.",
+            "Files outside allowed skill directories cannot be edited."
+        ));
     }
     if new_name.is_empty() {
         return Err(tr!("스킬 이름이 비어 있습니다.", "The skill name is empty."));
@@ -7144,9 +7274,9 @@ fn update_skill(config_file: &str, m: &Value) -> Result<String, String> {
     let body = m["body"].as_str().unwrap_or("");
     // 8차 QA(D-RT-02, 2026-12-04): 이 편집 폼은 name/description/body 만 다룬다 — 기존 파일에
     // 있던 다른 frontmatter 필드(mcp:/triggers:/version: 등)를 보존한다.
-    let old_raw = std::fs::read_to_string(path_str).unwrap_or_default();
+    let old_raw = std::fs::read_to_string(&canon_target).unwrap_or_default();
     let extra_frontmatter = extract_extra_frontmatter(&old_raw);
-    std::fs::write(path_str, format_skill_markdown(new_name, desc, body, &extra_frontmatter))
+    std::fs::write(&canon_target, format_skill_markdown(new_name, desc, body, &extra_frontmatter))
         .map_err(|e| tr!("스킬 파일을 저장하지 못했습니다: {e}", "Could not save the skill file: {e}"))?;
     connect_engine::tools::invalidate_skill_index_cache();
 
@@ -7378,26 +7508,26 @@ fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         let title = tr!("Connect Code 작업 폴더 선택", "Select the Connect Code work folder");
-        // 현재 Windows 의 폴더 선택 창(주소 표시줄 · 검색 · 즐겨찾기). 못 띄우면 예전 창으로 물러난다 (35차 QA 개선).
-        match run_powershell_sta(&modern_folder_dialog_script(initial_dir, &title)) {
+        let init_bs = initial_dir.replace('/', "\\");
+        // SEC-H11: 경로·제목을 PowerShell 문자열 보간 대신 환경변수로 전달(ASCII/유니코드 스마트 따옴표 인젝션 원천 차단).
+        match run_powershell_sta_env(
+            &modern_folder_dialog_script(),
+            &[("CC_INIT_DIR", &init_bs), ("CC_TITLE", &title)],
+        ) {
             Some(out) => {
                 let picked = out.trim().to_string();
                 return if picked.is_empty() || picked == "CANCEL" { None } else { Some(picked) };
             }
             None => {}
         }
-        let escaped_dir = initial_dir.replace('\'', "''");
-        let title = title.replace('\'', "''");
-        let ps = format!(
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        let ps = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              Add-Type -AssemblyName System.Windows.Forms; \
              $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.Description = '{title}'; \
+             $d.Description = $env:CC_TITLE; \
              $d.ShowNewFolderButton = $true; \
-             if (Test-Path -LiteralPath '{escaped_dir}') {{ $d.SelectedPath = '{escaped_dir}' }}; \
-             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"
-        );
-        let out = run_powershell_sta(&ps)?;
+             if ($env:CC_INIT_DIR -and (Test-Path -LiteralPath $env:CC_INIT_DIR)) { $d.SelectedPath = $env:CC_INIT_DIR }; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+        let out = run_powershell_sta_env(ps, &[("CC_INIT_DIR", initial_dir), ("CC_TITLE", &title)])?;
         let s = out.trim().to_string();
         if s.is_empty() {
             None
@@ -7412,14 +7542,35 @@ fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
     }
 }
 
-/// STA PowerShell 에서 스크립트를 돌리고 표준 출력을 돌려준다. 실행하지 못했거나 종료 코드가 0 이 아니면 `None`.
-/// 스크립트는 `-EncodedCommand` 로 넘긴다 — 줄바꿈 · 따옴표를 명령줄 인용에 맡기지 않는다.
+/// SEC-H11 (CWE-427): Windows 시스템 PowerShell 을 System32 절대 경로로 해석한다.
 #[cfg(target_os = "windows")]
-fn run_powershell_sta(script: &str) -> Option<String> {
+fn system_powershell_exe() -> std::path::PathBuf {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let candidate = std::path::PathBuf::from(sys_root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if candidate.is_file() {
+        candidate
+    } else {
+        std::path::PathBuf::from("powershell.exe")
+    }
+}
+
+/// STA PowerShell 에서 스크립트를 돌리고 표준 출력을 돌려준다. 실행하지 못했거나 종료 코드가 0 이 아니면 `None`.
+/// 스크립트는 `-EncodedCommand` 로 넘기고 동적 값은 환경변수로만 전달한다.
+#[cfg(target_os = "windows")]
+fn run_powershell_sta_env(script: &str, envs: &[(&str, &str)]) -> Option<String> {
     use base64::Engine as _;
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-    let out = workspace_ops::hide_console_window(&mut Command::new("powershell"))
+    let mut cmd = Command::new(system_powershell_exe());
+    workspace_ops::hide_console_window(&mut cmd);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
         .args(["-NoProfile", "-STA", "-NonInteractive", "-EncodedCommand", &encoded])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -7431,25 +7582,23 @@ fn run_powershell_sta(script: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// `IFileOpenDialog`(폴더 고르기 모드)를 부르는 스크립트. 사용자가 취소하면 `CANCEL` 을 출력한다.
+/// `IFileOpenDialog`(폴더 고르기 모드)를 부르는 정적 스크립트. 사용자가 취소하면 `CANCEL` 을 출력한다.
 #[cfg(target_os = "windows")]
-fn modern_folder_dialog_script(initial_dir: &str, title: &str) -> String {
-    let q = |v: &str| v.replace('\'', "''");
-    format!(
-        r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+fn modern_folder_dialog_script() -> String {
+    r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class CcFolderPicker {{
-  [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class FileOpenDialogCom {{ }}
+public static class CcFolderPicker {
+  [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class FileOpenDialogCom { }
   [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-  interface IShellItem {{
+  interface IShellItem {
     void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
     void GetParent(out IShellItem ppsi);
     void GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string name);
-  }}
+  }
   [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-  interface IFileDialog {{
+  interface IFileDialog {
     [PreserveSig] int Show(IntPtr parent);
     void SetFileTypes(uint count, IntPtr types);
     void SetFileTypeIndex(uint index);
@@ -7468,52 +7617,48 @@ public static class CcFolderPicker {{
     void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string text);
     void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string text);
     void GetResult(out IShellItem item);
-  }}
+  }
   [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
   static extern void SHCreateItemFromParsingName(string path, IntPtr pbc, ref Guid riid, out IShellItem item);
-  public static string Pick(string initial, string title) {{
+  public static string Pick(string initial, string title) {
     var dialog = (IFileDialog)new FileOpenDialogCom();
     uint options; dialog.GetOptions(out options);
     dialog.SetOptions(options | 0x20 | 0x40 | 0x800);
     dialog.SetTitle(title);
-    if (!string.IsNullOrEmpty(initial) && System.IO.Directory.Exists(initial)) {{
+    if (!string.IsNullOrEmpty(initial) && System.IO.Directory.Exists(initial)) {
       var iid = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
       IShellItem folder; SHCreateItemFromParsingName(initial, IntPtr.Zero, ref iid, out folder);
       dialog.SetFolder(folder);
-    }}
+    }
     int hr = dialog.Show(IntPtr.Zero);
     if (hr == unchecked((int)0x800704C7)) return "CANCEL";
     if (hr != 0) Marshal.ThrowExceptionForHR(hr);
     IShellItem result; dialog.GetResult(out result);
     string path; result.GetDisplayName(0x80058000, out path);
     return path;
-  }}
-}}
+  }
+}
 '@
-[Console]::WriteLine([CcFolderPicker]::Pick('{initial}', '{title}'))
-"#,
-        // 셸 항목 API 는 슬래시 경로를 받지 않는다.
-        initial = q(&initial_dir.replace('/', "\\")),
-        title = q(title)
-    )
+[Console]::WriteLine([CcFolderPicker]::Pick($env:CC_INIT_DIR, $env:CC_TITLE))
+"#
+    .to_string()
 }
 
 /// 저장 위치를 사용자가 고르게 한다 — 취소하면 `Ok(None)`, 대화상자를 띄우지 못하면 `Err` (호출자가 기본 위치로 물러난다).
 fn save_file_dialog(initial_dir: &std::path::Path, file_name: &str, filter: &str) -> Result<Option<std::path::PathBuf>, ()> {
     #[cfg(target_os = "windows")]
     {
-        let q = |v: &str| v.replace('\'', "''");
-        let ps = format!(
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        let dir_str = initial_dir.to_string_lossy().into_owned();
+        let ps = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              Add-Type -AssemblyName System.Windows.Forms; \
              $d = New-Object System.Windows.Forms.SaveFileDialog; \
-             $d.InitialDirectory = '{dir}'; $d.FileName = '{name}'; $d.Filter = '{filter}'; $d.OverwritePrompt = $true; \
-             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }} else {{ Write-Output 'CANCEL' }}",
-            dir = q(&initial_dir.to_string_lossy()),
-            name = q(file_name),
-            filter = q(filter)
-        );
-        let out = run_powershell_sta(&ps).ok_or(())?;
+             $d.InitialDirectory = $env:CC_DIR; $d.FileName = $env:CC_NAME; $d.Filter = $env:CC_FILTER; $d.OverwritePrompt = $true; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName } else { Write-Output 'CANCEL' }";
+        let out = run_powershell_sta_env(
+            ps,
+            &[("CC_DIR", &dir_str), ("CC_NAME", file_name), ("CC_FILTER", filter)],
+        )
+        .ok_or(())?;
         let picked = out.trim();
         if picked.is_empty() || picked == "CANCEL" {
             return Ok(None);
@@ -7718,6 +7863,20 @@ fn read_file_preview(workspace: &str, file_path: &str) -> Value {
         .unwrap_or(&clean_resolved)
         .to_string_lossy()
         .replace('\\', "/");
+    // SEC-C05: 작업공간(또는 이 작업공간의 첨부 폴더) 밖의 임의 파일을 읽기 전에 경계를 강제한다.
+    let att_dir = connect_engine::session::attachments_dir(workspace);
+    let inside_ws = connect_engine::workspace_guard::is_within_workspace(std::path::Path::new(workspace), &clean_resolved);
+    let inside_att = connect_engine::workspace_guard::is_within_workspace(&att_dir, &clean_resolved);
+    if !inside_ws && !inside_att {
+        return serde_json::json!({
+            "ok": false,
+            "name": name,
+            "path": clean_resolved.to_string_lossy(),
+            "relPath": rel,
+            "editable": false,
+            "error": tr!("작업 폴더 밖의 파일은 미리볼 수 없습니다.", "Cannot preview files outside the workspace."),
+        });
+    }
     if !clean_resolved.is_file() {
         return serde_json::json!({
             "ok": false,
@@ -8014,6 +8173,26 @@ mod tests {
         let shown = super::with_running_prompt(history, "do it");
         assert_eq!(shown.len(), 2);
         assert_eq!(super::with_running_prompt(shown, "do it").len(), 2);
+    }
+
+
+
+    #[test]
+    fn a_folder_given_on_the_command_line_is_the_work_folder() {
+        let base = std::env::temp_dir().join(format!("connect-args-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("proj")).unwrap();
+        let open = |args: &[&str]| {
+            let args: Vec<String> = std::iter::once("connect-desktop").chain(args.iter().copied()).map(String::from).collect();
+            workspace_from_args(&args, &base).map(std::path::PathBuf::from)
+        };
+        let proj = std::path::absolute(base.join("proj")).unwrap();
+        assert_eq!(open(&["--workspace", "proj"]), Some(proj.clone()));
+        assert_eq!(open(&["--cwd", proj.to_str().unwrap()]), Some(proj.clone()));
+        assert_eq!(open(&["proj"]), Some(proj.clone()));
+        assert_eq!(open(&["no-such-folder"]), None);
+        assert_eq!(open(&["--workspace", "gone"]), Some(std::path::absolute(base.join("gone")).unwrap()));
+        assert_eq!(open(&[]), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     use super::*;
@@ -9477,8 +9656,9 @@ mod tests {
         assert_eq!(v2["loaded"][0]["enabled"], false);
 
         // 3) 스킬 이름 변경 + 내용 수정 → disabled 이름도 함께 마이그레이션
-        update_skill(
+        update_skill_in_workspace(
             cfg.to_str().unwrap(),
+            ws.to_str().unwrap(),
             &serde_json::json!({
                 "path": sk_path,
                 "originalName": "Code Reviewer",
@@ -9524,6 +9704,22 @@ mod tests {
         .unwrap();
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
+        // SEC-C06: 등록되지 않은 임의 경로의 SKILL.md 편집은 차단되어야 한다.
+        assert!(
+            update_skill(
+                cfg.to_str().unwrap(),
+                &serde_json::json!({
+                    "path": skill_md.to_str().unwrap(),
+                    "originalName": "my-skill",
+                    "name": "my-skill",
+                    "description": "blocked",
+                    "body": "blocked"
+                }),
+            )
+            .is_err()
+        );
+        // 허용된 skills.paths 에 등록된 경로는 정상 편집된다.
+        add_skill_path(cfg.to_str().unwrap(), dir.to_str().unwrap()).unwrap();
 
         update_skill(
             cfg.to_str().unwrap(),
@@ -10646,7 +10842,7 @@ mod tests {
         let mut ts = connect_engine::trust::TrustStore::load(&dir);
         ts.trust("tool:bash");
         ts.save(&dir).unwrap();
-        let trust_file = dir.join(".connect-code").join("trust.json");
+        let trust_file = connect_engine::trust::TrustStore::store_path(&dir);
         let set_readonly = |ro: bool| {
             let mut perm = std::fs::metadata(&trust_file).unwrap().permissions();
             perm.set_readonly(ro);

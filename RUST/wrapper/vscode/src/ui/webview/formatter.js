@@ -25,13 +25,19 @@ window.ConnectFormatter = (() => {
 
     const blocks = [];
     const inlines = [];
+    // SEC-M04: 호출마다 무작위 센티넬 토큰을 사용해 사용자/모델 입력 속 리터럴 문자열이
+    // 치환 플레이스홀더와 충돌하거나 `<a href="...">` 속성을 탈출하지 못하게 한다.
+    const sentinel = `CC${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+    const blockRe = new RegExp(`^@@${sentinel}_BLOCK_(\\d+)@@$`);
+    const blockGlobalRe = new RegExp(`@@${sentinel}_BLOCK_(\\d+)@@`, "g");
+    const inlineGlobalRe = new RegExp(`@@${sentinel}_INLINE_(\\d+)@@`, "g");
     const stashBlock = (html) => {
       blocks.push(html);
-      return `\n@@BLOCK_${blocks.length - 1}@@\n`;
+      return `\n@@${sentinel}_BLOCK_${blocks.length - 1}@@\n`;
     };
     const stashInline = (html) => {
       inlines.push(html);
-      return `@@INLINE_${inlines.length - 1}@@`;
+      return `@@${sentinel}_INLINE_${inlines.length - 1}@@`;
     };
 
     value = value.replace(/<tool_use\s+[^>]*name="([^"]+)"[^>]*>([\s\S]*?)<\/tool_use>/g, (_, name, body) => {
@@ -100,7 +106,7 @@ window.ConnectFormatter = (() => {
     const isBlockLine = (i) => {
       if (i < 0 || i >= lines.length) return false;
       const s = lines[i];
-      return /^@@BLOCK_\d+@@$/.test(s.trim())
+      return blockRe.test(s.trim())
         || /^\s*(#{1,6})\s+(.+)$/.test(s)
         || /^\s*([-*_]){3,}\s*$/.test(s)
         || /^\s*[-*+]\s+/.test(s)
@@ -113,7 +119,7 @@ window.ConnectFormatter = (() => {
     while (idx < lines.length) {
       const ln = lines[idx];
       const trimmed = ln.trim();
-      if (/^@@BLOCK_\d+@@$/.test(trimmed)) {
+      if (blockRe.test(trimmed)) {
         out.push(trimmed);
         idx++;
         continue;
@@ -180,8 +186,8 @@ window.ConnectFormatter = (() => {
       idx++;
     }
     let result = out.join("");
-    result = result.replace(/@@BLOCK_(\d+)@@/g, (_, index) => blocks[Number(index)] ?? "");
-    result = result.replace(/@@INLINE_(\d+)@@/g, (_, index) => inlines[Number(index)] ?? "");
+    result = result.replace(blockGlobalRe, (_, index) => blocks[Number(index)] ?? "");
+    result = result.replace(inlineGlobalRe, (_, index) => inlines[Number(index)] ?? "");
     return result;
   }
 

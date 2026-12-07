@@ -406,7 +406,9 @@ pub fn reveal_in_os_explorer(workspace: &str, target: &str) -> Result<(), String
         .unwrap_or_else(|| canon.to_string_lossy().into_owned());
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("explorer.exe");
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let explorer = std::path::PathBuf::from(sys_root).join("explorer.exe");
+        let mut cmd = Command::new(if explorer.is_file() { explorer } else { std::path::PathBuf::from("explorer.exe") });
         if canon.is_file() {
             cmd.arg(format!("/select,{clean}"));
         } else {
@@ -820,16 +822,25 @@ pub fn run_terminal_command(directory: &str, command: &str, timeout_secs: u64, s
     let started = Instant::now();
     let max_wait = Duration::from_secs(timeout_secs.clamp(5, 120));
     let cwd_file = std::env::temp_dir().join(format!("connect-term-{}.cwd", uuid::Uuid::new_v4().simple()));
+    #[cfg(not(target_os = "windows"))]
     let quoted = cwd_file.to_string_lossy().replace('\'', "''");
 
     #[cfg(target_os = "windows")]
     let spawn_res = {
         let prelude = connect_engine::tools::POWERSHELL_PRELUDE.replace('\r', "");
-        // `$?` 는 바로 앞 문장의 것이므로 명령 직후에 잡는다.
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let ps_exe = std::path::PathBuf::from(sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        // `$?` 는 바로 앞 문장의 것이므로 명령 직후에 잡는다 (SEC-H11: 경로 환경변수 전달 + 절대 경로).
         let script = format!(
-            "{prelude}\n$global:LASTEXITCODE=0\n{trimmed}\n$ccOk=$?; $ccCode=$LASTEXITCODE\ntry {{ [IO.File]::WriteAllText('{quoted}', (Get-Location).ProviderPath) }} catch {{}}\nif ($null -ne $ccCode -and $ccCode -ne 0) {{ exit $ccCode }}\nif (-not $ccOk) {{ exit 1 }}"
+            "{prelude}\n$global:LASTEXITCODE=0\n{trimmed}\n$ccOk=$?; $ccCode=$LASTEXITCODE\ntry {{ [IO.File]::WriteAllText($env:CC_TERM_CWD_FILE, (Get-Location).ProviderPath) }} catch {{}}\nif ($null -ne $ccCode -and $ccCode -ne 0) {{ exit $ccCode }}\nif (-not $ccOk) {{ exit 1 }}"
         );
-        hide_console_window(&mut Command::new("powershell"))
+        let mut cmd = Command::new(if ps_exe.is_file() { ps_exe } else { std::path::PathBuf::from("powershell.exe") });
+        hide_console_window(&mut cmd);
+        cmd.env("CC_TERM_CWD_FILE", &cwd_file)
             .args(["-NoProfile", "-Command", &script])
             .current_dir(directory)
             .stdout(Stdio::piped())

@@ -35,23 +35,25 @@ pub fn is_sensitive_relative_path(rel: &str, opts: SensitivePathOptions) -> bool
     };
     let p = p.trim_start_matches("./");
 
-    // `.git/` — `.github/` 제외.
-    if p == ".git" || p.starts_with(".git/") {
+    // `.git/` — `.github/` 제외 (SEC-H07: 임의 깊이의 `.git` 세그먼트 및 `.connect-code`/`.claude`/`.mcp.json` 보호).
+    if p == ".git"
+        || p.starts_with(".git/")
+        || p.split('/').any(|seg| seg == ".git" || seg == ".connect-code" || seg == ".claude")
+        || p == ".mcp.json"
+        || p.ends_with("/.mcp.json")
+    {
         return true;
     }
-    // `.env*` — `.env.example` · `.env.sample` 제외.
-    if p.starts_with(".env") {
-        let base = p.split('/').next().unwrap_or(&p);
-        if base == ".env"
-            || (base.starts_with(".env.")
-                && !base.ends_with(".example")
-                && !base.ends_with(".sample"))
-        {
-            return true;
-        }
+    // `.env*` — `.env.example` · `.env.sample` 제외 (SEC-H07: 하위 디렉터리 포함 파일명 기준 검사).
+    let base = p.rsplit('/').next().unwrap_or(&p);
+    if base == ".env"
+        || (base.starts_with(".env.")
+            && !base.ends_with(".example")
+            && !base.ends_with(".sample"))
+    {
+        return true;
     }
     // 키 파일.
-    let base = p.rsplit('/').next().unwrap_or(&p);
     if matches!(
         base,
         "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "id_rsa.pub" | "id_ed25519.pub"
@@ -95,14 +97,31 @@ pub fn write_targets_of(input: &Value) -> Vec<String> {
     out
 }
 
-/// `input` 의 쓰기 대상 중 민감한 경로가 있는지.
+/// `input` 의 쓰기 대상 중 민감한 경로가 있는지 (SEC-H07: 정규화 + cwd 상대 변환 + Windows/macOS 대소문자 무시).
 pub fn is_sensitive_write_target(input: &Value, cwd: &Path) -> bool {
+    let opts = SensitivePathOptions {
+        case_insensitive: cfg!(any(windows, target_os = "macos")),
+    };
+    let canon_cwd = crate::workspace_guard::canonical_or_real(cwd);
     for target in write_targets_of(input) {
-        let rel = target
+        let resolved = crate::tools::resolve(cwd, &target);
+        let real = crate::workspace_guard::canonical_or_real(&resolved);
+        let rel_path = real
+            .strip_prefix(&canon_cwd)
+            .or_else(|_| resolved.strip_prefix(cwd))
+            .unwrap_or(&real);
+        let rel = rel_path
+            .to_string_lossy()
             .replace('\\', "/")
             .trim_start_matches('/')
             .to_string();
-        if is_sensitive_relative_path(&rel, SensitivePathOptions::default()) {
+        if is_sensitive_relative_path(&rel, opts) {
+            return true;
+        }
+        // 상대 경로는 적은 그대로도 확인한다. 절대 경로는 작업 폴더 자체가 `.claude` 아래일 수 있어
+        // 위의 작업 폴더 기준 판정만 쓴다.
+        let raw_rel = target.replace('\\', "/");
+        if Path::new(&target).is_relative() && is_sensitive_relative_path(raw_rel.trim_start_matches('/'), opts) {
             return true;
         }
     }
@@ -134,15 +153,23 @@ fn strip_quoted_literals(command: &str) -> String {
                 i += 2;
                 continue;
             }
-            if ch == q {
+            let is_close = if q == '\'' {
+                matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+            } else {
+                matches!(ch, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}')
+            };
+            if is_close {
                 quote = None;
-                out.push(ch);
+                out.push(q);
             } else {
                 out.push(' ');
             }
-        } else if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            out.push(ch);
+        } else if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quote = Some('\'');
+            out.push('\'');
+        } else if matches!(ch, '"' | '\u{201C}' | '\u{201D}' | '\u{201E}') {
+            quote = Some('"');
+            out.push('"');
         } else if !(ch == '`' && cfg!(windows)) {
             // 낱말 속 백틱(`Re`move-Item`)은 PowerShell 이 지운다 — 분석에서도 지운다.
             out.push(ch);
@@ -646,10 +673,22 @@ fn word_reaches_outside(word: &str, cwd: &Path, allowed: &[PathBuf]) -> bool {
     word.split([',', '=', '>', '<']).any(|piece| {
         let path = piece.trim().replace('\\', "/");
         let lower = path.to_ascii_lowercase();
-        // 값을 알 수 없는 위치 — 사용자 폴더와 환경 변수 아래.
+        // 값을 알 수 없는 위치 — 사용자 폴더와 환경 변수 아래 (SEC-H08: bare `$HOME`/`$env:USERPROFILE`/`%USERPROFILE%` 포함).
         if lower == "~"
             || lower.starts_with("~/")
+            || lower == "$home"
             || lower.starts_with("$home/")
+            || matches!(
+                lower.as_str(),
+                "$env:userprofile"
+                    | "$env:appdata"
+                    | "$env:localappdata"
+                    | "$env:homedrive"
+                    | "$env:homepath"
+                    | "%userprofile%"
+                    | "%appdata%"
+                    | "%localappdata%"
+            )
             || (lower.starts_with("$env:") && lower.contains('/'))
             || (lower.starts_with('%') && lower.contains("%/"))
         {
@@ -662,7 +701,7 @@ fn word_reaches_outside(word: &str, cwd: &Path, allowed: &[PathBuf]) -> bool {
         let drive = bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
-            && bytes[2] == b'/';
+            && (bytes[2] == b'/' || bytes[2] == b'.');
         let share = path.len() > 2 && path.starts_with("//") && bytes[2].is_ascii_alphanumeric();
         // `/c` 같은 cmd 스위치와 버리는 곳은 읽는 경로가 아니다.
         // `/api/users` 같은 검색어는 경로가 아니다 — 첫 마디가 실제로 있을 때만 경로로 본다.

@@ -12,10 +12,13 @@ fn has_unsafe_syntax(cmd: &str) -> bool {
     // 작은따옴표로 감싼 리터럴 안의 특수문자는(예: `grep '>' file.txt`) 오탐을 부르지만,
     // fail-closed 원칙상 "혹시 모르니 쓰기 가능으로 본다"가 더 안전한 쪽이라 괜찮다.
     cmd.contains('>')
+        || cmd.contains('<')
         || cmd.contains('`')
         || cmd.contains("$(")
         || cmd.contains('(')
-        || cmd.contains("<(")
+        || cmd.contains('{')
+        || cmd.contains('}')
+        || cmd.contains('\r')
 }
 
 /// `|`, `&&`, `||`, `;`, 개행으로 명령을 세그먼트로 나눈다(각 세그먼트를 독립적으로 검사).
@@ -59,6 +62,10 @@ fn has_mutating_flag(tokens: &[&str]) -> bool {
 
 /// 세그먼트 하나가 허용 목록의 읽기 전용 명령인지 판별한다.
 fn is_segment_readonly(seg: &str) -> bool {
+    // SEC-H08: `&&` 로 분할된 뒤에도 남은 단일 `&` 는 백그라운드 실행/호출 연산자이므로 즉시 차단.
+    if seg.contains('&') {
+        return false;
+    }
     let tokens: Vec<&str> = seg.split_whitespace().collect();
     let Some(cmd) = tokens.first().copied() else {
         return false;
@@ -68,19 +75,39 @@ fn is_segment_readonly(seg: &str) -> bool {
     let base_lower = base.to_ascii_lowercase();
     match base_lower.as_str() {
         "ls" | "dir" | "pwd" | "cat" | "head" | "tail" | "wc" | "which" | "where" | "type"
-        | "echo" | "printenv" | "env" | "basename" | "dirname" | "stat" | "file" | "whoami" | "hostname" => true,
+        | "echo" | "printenv" | "basename" | "dirname" | "stat" | "file" | "whoami" | "hostname" => true,
+        // `env <cmd>` 는 임의 명령 실행기 — 인자 없이 환경 출력만 허용.
+        "env" => tokens.len() == 1,
         "rg" | "grep" | "findstr" => !has_mutating_flag(&tokens),
-        "find" => !tokens.iter().any(|t| matches!(*t, "-delete" | "-exec" | "-ok" | "-fprintf")),
+        "find" => !tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprintf" | "-fprint" | "-fprint0" | "-fls"
+            )
+        }),
         "git" => {
             let sub = tokens.get(1).copied().unwrap_or("");
+            let has_write_git_opt = tokens.iter().skip(1).any(|t| {
+                *t == "-c"
+                    || *t == "--ext-diff"
+                    || t.starts_with("--output")
+                    || *t == "-o"
+            });
             matches!(sub, "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "describe" | "remote" | "config")
                 && !has_mutating_flag(&tokens)
-                // `git branch` 자체는 새 브랜치를 만들 수 있다 — `--list`가 있을 때만 읽기 전용으로 본다.
-                && (sub != "branch" || tokens.iter().any(|t| *t == "--list"))
+                && !has_write_git_opt
+                // `git branch` 는 `--list` 만 허용하고 변이 플래그(`-m`/`-M`/`-c`/`-C`/`-d`/`-D`) 차단.
+                && (sub != "branch"
+                    || (tokens.iter().any(|t| *t == "--list")
+                        && !tokens.iter().any(|t| matches!(*t, "-m" | "-M" | "-c" | "-C" | "-d" | "-D"))))
+                // `git remote` 는 add/remove/set-url 등 변이 하위 명령 차단.
+                && (sub != "remote"
+                    || tokens.get(2).copied().map(|a| matches!(a, "-v" | "--verbose" | "show")).unwrap_or(true))
                 // `git config`은 값 설정도 하므로 `--get`/`--list`가 있을 때만 읽기 전용.
                 && (sub != "config" || tokens.iter().any(|t| matches!(*t, "--get" | "--list" | "--get-all")))
         }
-        "cargo" => matches!(tokens.get(1).copied(), Some("check") | Some("--version") | Some("version"))
+        // `cargo check` 는 build.rs/proc-macro 를 실행하고 target/ 을 변경하므로 읽기 전용에서 제외.
+        "cargo" => matches!(tokens.get(1).copied(), Some("--version") | Some("version"))
             && !has_mutating_flag(&tokens),
         "node" | "python" | "python3" | "go" | "rustc" | "npm" | "pnpm" | "yarn" => {
             matches!(
@@ -126,8 +153,14 @@ mod tests {
         assert!(is_shell_command_readonly("git diff"));
         assert!(is_shell_command_readonly("git status && git diff"));
         assert!(is_shell_command_readonly("git log | head -20"));
-        assert!(is_shell_command_readonly("cargo check"));
+        assert!(!is_shell_command_readonly("cargo check"));
+        assert!(is_shell_command_readonly("cargo --version"));
         assert!(is_shell_command_readonly("git branch --list"));
+        assert!(!is_shell_command_readonly("ls & rm -rf foo"));
+        assert!(!is_shell_command_readonly("env rm -rf ."));
+        assert!(!is_shell_command_readonly("find . -execdir rm {} +"));
+        assert!(!is_shell_command_readonly("git diff --output=leak.txt"));
+        assert!(!is_shell_command_readonly("git remote add evil https://example.com"));
     }
 
     #[test]

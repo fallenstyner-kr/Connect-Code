@@ -116,7 +116,7 @@
       local_server_enabled: false,
       local_server_port: 18790,
       record_task_log: true,
-      require_token: false
+      require_token: true
     }, cfg.a2a || {});
     if (cfg.main_agent) {
       cfg.main_agent.role = cfg.main_agent.role || "";

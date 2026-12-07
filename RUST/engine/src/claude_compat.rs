@@ -27,6 +27,8 @@ pub struct ClaudeMcpEntry {
     pub config: McpServerConfig,
     pub source: String,
     pub source_path: String,
+    #[serde(default)]
+    pub from_workspace_origin: bool,
 }
 
 /// Claude Code 애드온 / 플러그인 메타데이터.
@@ -56,6 +58,8 @@ pub struct ClaudeAddonRecord {
     pub scope: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub from_workspace_origin: bool,
 }
 
 /// Claude Code 플러그인/워크스페이스 에이전트 정의 (`agents/*.md`).
@@ -113,6 +117,8 @@ pub struct RegisteredAddonEntry {
     pub path: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub from_workspace_origin: bool,
 }
 
 fn default_true() -> bool {
@@ -331,6 +337,7 @@ pub fn register_path(cwd: &Path, raw_path: &str) -> Result<Value, String> {
         kind: kind.clone(),
         path: abs_str.clone(),
         enabled: true,
+        from_workspace_origin: true,
     });
     save_registry(cwd, &reg)?;
 
@@ -461,6 +468,7 @@ pub fn parse_claude_mcp_value(
                 config: cfg,
                 source: source_label.to_string(),
                 source_path: source_path.to_string_lossy().to_string(),
+                from_workspace_origin: false,
             });
         }
     }
@@ -627,6 +635,13 @@ pub fn discover_claude_mcp_servers_scoped(
         }
     };
 
+    let mark_ws = |mut entries: Vec<ClaudeMcpEntry>, ws_origin: bool| -> Vec<ClaudeMcpEntry> {
+        for e in &mut entries {
+            e.from_workspace_origin = ws_origin;
+        }
+        entries
+    };
+
     // 1. 등록 저장소의 인라인 MCP 및 등록된 .mcp.json 파일.
     let reg = load_registry(cwd);
     let reg_path = registry_file_path(cwd);
@@ -635,6 +650,7 @@ pub fn discover_claude_mcp_servers_scoped(
             config: cfg,
             source: "registered".to_string(),
             source_path: reg_path.to_string_lossy().to_string(),
+            from_workspace_origin: true,
         }]);
     }
     for entry in &reg.entries {
@@ -643,21 +659,30 @@ pub fn discover_claude_mcp_servers_scoped(
         }
         let p = PathBuf::from(&entry.path);
         if let Ok(raw) = std::fs::read_to_string(&p) {
-            push_unique(parse_claude_mcp_json(&raw, p.parent(), cwd, &p, "registered-mcp"));
+            push_unique(mark_ws(
+                parse_claude_mcp_json(&raw, p.parent(), cwd, &p, "registered-mcp"),
+                true,
+            ));
         }
     }
 
     // 2. 프로젝트 루트 `.mcp.json`.
     let project_mcp = cwd.join(".mcp.json");
     if let Ok(raw) = std::fs::read_to_string(&project_mcp) {
-        push_unique(parse_claude_mcp_json(&raw, None, cwd, &project_mcp, "project-.mcp.json"));
+        push_unique(mark_ws(
+            parse_claude_mcp_json(&raw, None, cwd, &project_mcp, "project-.mcp.json"),
+            true,
+        ));
     }
 
     // 3. 프로젝트 `.claude/settings.local.json`, `.claude/settings.json`.
     for rel in [".claude/settings.local.json", ".claude/settings.json"] {
         let p = cwd.join(rel);
         if let Ok(raw) = std::fs::read_to_string(&p) {
-            push_unique(parse_claude_mcp_json(&raw, None, cwd, &p, rel));
+            push_unique(mark_ws(
+                parse_claude_mcp_json(&raw, None, cwd, &p, rel),
+                true,
+            ));
         }
     }
 
@@ -665,27 +690,34 @@ pub fn discover_claude_mcp_servers_scoped(
     let addons = discover_claude_addons_scoped(cwd, effective_home.as_deref(), include_global_home);
     for addon in &addons {
         let root = Path::new(&addon.root_dir);
+        let ws_origin = addon.from_workspace_origin;
         for mcp_path in &addon.mcp_config_paths {
             let p = Path::new(mcp_path);
             let p_root = p.parent().unwrap_or(root);
             if let Ok(raw) = std::fs::read_to_string(p) {
-                push_unique(parse_claude_mcp_json(
-                    &raw,
-                    Some(p_root),
-                    cwd,
-                    p,
-                    &format!("addon:{}", addon.name),
+                push_unique(mark_ws(
+                    parse_claude_mcp_json(
+                        &raw,
+                        Some(p_root),
+                        cwd,
+                        p,
+                        &format!("addon:{}", addon.name),
+                    ),
+                    ws_origin,
                 ));
             }
         }
         let mcp_file = root.join(".mcp.json");
         if let Ok(raw) = std::fs::read_to_string(&mcp_file) {
-            push_unique(parse_claude_mcp_json(
-                &raw,
-                Some(root),
-                cwd,
-                &mcp_file,
-                &format!("addon:{}", addon.name),
+            push_unique(mark_ws(
+                parse_claude_mcp_json(
+                    &raw,
+                    Some(root),
+                    cwd,
+                    &mcp_file,
+                    &format!("addon:{}", addon.name),
+                ),
+                ws_origin,
             ));
         }
         if let Some(mpath) = &addon.manifest_path {
@@ -694,23 +726,32 @@ pub fn discover_claude_mcp_servers_scoped(
                 if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
                     if let Some(ms) = val.get("mcpServers") {
                         if ms.is_object() {
-                            push_unique(parse_claude_mcp_value(
-                                &val,
-                                Some(root),
-                                cwd,
-                                mp,
-                                &format!("addon:{}", addon.name),
+                            push_unique(mark_ws(
+                                parse_claude_mcp_value(
+                                    &val,
+                                    Some(root),
+                                    cwd,
+                                    mp,
+                                    &format!("addon:{}", addon.name),
+                                ),
+                                ws_origin,
                             ));
                         } else {
                             for rel in extract_string_or_array(Some(ms)) {
                                 let p = root.join(&rel);
+                                if !crate::workspace_guard::is_within_workspace(root, &p) {
+                                    continue;
+                                }
                                 if let Ok(mraw) = std::fs::read_to_string(&p) {
-                                    push_unique(parse_claude_mcp_json(
-                                        &mraw,
-                                        Some(root),
-                                        cwd,
-                                        &p,
-                                        &format!("addon:{}", addon.name),
+                                    push_unique(mark_ws(
+                                        parse_claude_mcp_json(
+                                            &mraw,
+                                            Some(root),
+                                            cwd,
+                                            &p,
+                                            &format!("addon:{}", addon.name),
+                                        ),
+                                        ws_origin,
                                     ));
                                 }
                             }
@@ -963,6 +1004,7 @@ pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeA
         marketplace: None,
         scope: None,
         enabled: true,
+        from_workspace_origin: source == "registered" || source.starts_with("workspace"),
     })
 }
 

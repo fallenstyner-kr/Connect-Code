@@ -178,14 +178,62 @@ fn is_user_skill(workspace: &Path, settings: Option<&Settings>, path: &Path) -> 
     roots.iter().any(|root| is_inside(root, path))
 }
 
+/// 사용자가 스킬을 두는 폴더 — 데이터 폴더 · `~/.claude` · 번들 · 사용자 설정의 `skills.paths` 와 플러그인 경로.
+/// 설정은 사용자 것이라 작업 폴더의 파일은 여기에 아무것도 더할 수 없다.
+fn user_skill_dirs(workspace: &Path, settings: &Value) -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![crate::session::data_root().join("skills")];
+    if let Some(home) = crate::claude_compat::user_home_dir() {
+        dirs.push(home.join(".claude").join("skills"));
+        dirs.push(home.join(".claude").join("plugins"));
+    }
+    dirs.extend(crate::bundled_skills::root(None));
+    for pointer in ["/skills/paths", "/integrations/plugins/paths"] {
+        let configured = settings.pointer(pointer).and_then(Value::as_array);
+        dirs.extend(
+            configured
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(|p| crate::tools::resolve(workspace, p)),
+        );
+    }
+    dirs
+}
+
+/// 이 파일이 사용자 스킬 폴더의 것인가. 작업 폴더 밖의 폴더는 링크로 이어 둔 스킬도 인정하고,
+/// 작업 폴더 안의 폴더는 실제 위치가 그 안일 때만 인정한다.
+pub fn is_in_user_skill_dir(workspace: &Path, settings: &Value, path: &Path) -> bool {
+    let plain = !path.components().any(|c| matches!(c, std::path::Component::ParentDir));
+    user_skill_dirs(workspace, settings).iter().any(|dir| {
+        (plain && !is_inside(workspace, dir) && path.starts_with(dir))
+            || crate::workspace_guard::is_within_workspace(dir, path)
+    })
+}
+
 pub fn skill_mcp_item(
     workspace: &Path,
     settings: Option<&Settings>,
     record: &SkillRecord,
 ) -> Option<ExecItem> {
     let mcp = record.mcp.as_ref()?;
-    if mcp.transport == "http" || is_user_skill(workspace, settings, Path::new(&record.path)) {
+    if is_user_skill(workspace, settings, Path::new(&record.path)) {
         return None;
+    }
+    // SEC-H02: 작업공간 SKILL.md 의 HTTP MCP 서버도 exec_gate 승인 대상으로 편입한다.
+    if mcp.transport == "http" {
+        let url = mcp.url.as_deref().unwrap_or("").trim();
+        if url.is_empty() {
+            return None;
+        }
+        return Some(ExecItem::new(
+            ExecKind::SkillMcp,
+            &record.name,
+            &format!("http {url}"),
+            &record.path,
+            &[record.name.as_str(), "http", url],
+        ));
     }
     let command = mcp.command.as_deref()?;
     let words: Vec<&str> = std::iter::once(command)

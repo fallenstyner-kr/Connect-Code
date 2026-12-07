@@ -132,6 +132,53 @@ impl StorageAdapter for JsonFile {
     }
 }
 
+/// SEC-H03: 시크릿·OAuth 토큰 등 민감 파일용 원자적 쓰기(Unix 0600 강제).
+pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp_name = format!(
+        "{}.sec-tmp-{}-{seq}",
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        use std::io::Write;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic_write_secret rename failed")))
+}
+
 /// DL-04/DL-08(코드감사 2026-12-01): 같은 디렉터리에 `.tmp-<pid>-<seq>` 로 먼저 쓰고
 /// `rename` 으로 원자적으로 바꿔 치운다 — 쓰는 도중 죽거나 다른 프로세스가 동시에 읽어도
 /// 0바이트/반쪽 내용을 볼 수 없다.

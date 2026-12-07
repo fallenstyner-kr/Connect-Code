@@ -165,15 +165,25 @@ impl GstackLoader {
     /// 파일 하나만 직접 읽는다. 디렉터리 이름이 `slash_name` 정규화 후에만 일치하는 경우
     /// (대소문자·슬러그 표기 차이)에만 기존 전체 스캔으로 폴백한다.
     pub fn get(&self, name: &str) -> Option<GstackSkill> {
-        let base = self.root.join("Skill").join("Gstack");
-        let direct = base.join(name).join("SKILL.md");
-        if let Ok(body) = std::fs::read_to_string(&direct) {
-            return Some(GstackSkill {
-                name: slash_name(name),
-                title: title_from(&body, name),
-                path: direct.to_string_lossy().into_owned(),
-                body,
-            });
+        // SEC-H09: 경로 구분자·`..`·드라이브 문자를 거부해 `Skill/Gstack` 밖 경로 탐색을 차단한다.
+        let safe_name = !name.is_empty()
+            && !name.contains(['/', '\\', ':'])
+            && name != "."
+            && name != ".."
+            && !name.contains("..");
+        if safe_name {
+            let base = self.root.join("Skill").join("Gstack");
+            let direct = base.join(name).join("SKILL.md");
+            if crate::workspace_guard::is_within_workspace(&base, &direct) {
+                if let Ok(body) = std::fs::read_to_string(&direct) {
+                    return Some(GstackSkill {
+                        name: slash_name(name),
+                        title: title_from(&body, name),
+                        path: direct.to_string_lossy().into_owned(),
+                        body,
+                    });
+                }
+            }
         }
         let normalized = slash_name(name);
         self.list().into_iter().find(|s| s.name == normalized)

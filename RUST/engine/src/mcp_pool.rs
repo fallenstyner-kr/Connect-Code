@@ -132,11 +132,14 @@ impl McpLease {
     /// 같은 연결을 쓰고 있으면 부르지 않는다 — 풀 잠금을 쥔 채 확인 · 호출해, 그 사이 다른 대여가
     /// 끼어들 수 없다. 깨웠으면 `true`.
     pub fn abort_if_exclusive(&self) -> bool {
-        let state = self.pool.lock();
-        let exclusive = match state.entries.get(&self.key).filter(|e| Arc::ptr_eq(&e.client, &self.client)) {
-            Some(entry) => entry.refs == 1,
-            None => state.retired.iter().any(|(c, refs)| Arc::ptr_eq(c, &self.client) && *refs == 1),
+        let exclusive = {
+            let state = self.pool.lock();
+            match state.entries.get(&self.key).filter(|e| Arc::ptr_eq(&e.client, &self.client)) {
+                Some(entry) => entry.refs == 1,
+                None => state.retired.iter().any(|(c, refs)| Arc::ptr_eq(c, &self.client) && *refs == 1),
+            }
         };
+        // REL-H01: 전역 풀 락을 해제한 뒤 `client.abort()` 를 호출해 연쇄 데드락을 방지한다.
         if exclusive {
             self.client.abort();
         }
@@ -205,35 +208,62 @@ impl McpTransportPool {
         let mut dead: Vec<Arc<McpClient>> = Vec::new();
         {
             let mut state = self.lock();
+            let wait_started = Instant::now();
             loop {
-                if let Some(entry) = state.entries.get_mut(key) {
-                    if entry.client.alive() {
-                        entry.refs += 1;
-                        entry.idle_since = None;
-                        entry.last_used = Instant::now();
-                        let lease = McpLease {
-                            pool: self.clone(),
-                            key: key.clone(),
-                            client: entry.client.clone(),
-                            tools: entry.tools_snapshot.clone(),
-                        };
-                        drop(state);
-                        close_all(dead);
-                        return Ok(lease);
-                    }
-                    // 죽은 연결은 버리고 새로 만든다 — 아직 빌린 쪽이 있으면 그쪽 대여가 끝날 때 닫는다.
-                    let entry = state.entries.remove(key).expect("entry exists");
-                    if entry.refs == 0 {
-                        dead.push(entry.client);
-                    } else {
-                        state.retired.push((entry.client, entry.refs));
+                // REL-H01: `client.alive()` 호출을 풀 락 밖에서 수행해 다른 키의 풀 대여가 막히지 않게 한다.
+                if let Some(candidate_client) = state.entries.get(key).map(|e| e.client.clone()) {
+                    drop(state);
+                    let is_alive = candidate_client.alive();
+                    state = self.lock();
+                    if let Some(entry) = state.entries.get_mut(key) {
+                        if Arc::ptr_eq(&entry.client, &candidate_client) {
+                            if is_alive {
+                                entry.refs += 1;
+                                entry.idle_since = None;
+                                entry.last_used = Instant::now();
+                                let lease = McpLease {
+                                    pool: self.clone(),
+                                    key: key.clone(),
+                                    client: entry.client.clone(),
+                                    tools: entry.tools_snapshot.clone(),
+                                };
+                                drop(state);
+                                close_all(dead);
+                                return Ok(lease);
+                            }
+                            let entry = state.entries.remove(key).expect("entry exists");
+                            if entry.refs == 0 {
+                                dead.push(entry.client);
+                            } else {
+                                state.retired.push((entry.client, entry.refs));
+                            }
+                        } else {
+                            continue;
+                        }
                     }
                 }
                 if !state.spawn_in_flight.contains(key) {
                     state.spawn_in_flight.insert(key.clone());
                     break;
                 }
-                state = self.inner.spawn_done.wait(state).unwrap_or_else(|e| e.into_inner());
+                // REL-H02: 무한 `Condvar::wait` 대신 제한 시간(최대 35s) 대기로 무언정지 방지.
+                let max_wait = Duration::from_secs(35);
+                let Some(rem) = max_wait.checked_sub(wait_started.elapsed()) else {
+                    drop(state);
+                    close_all(dead);
+                    return Err(McpError::Timeout);
+                };
+                let (s, wait_res) = self
+                    .inner
+                    .spawn_done
+                    .wait_timeout(state, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = s;
+                if wait_res.timed_out() && state.spawn_in_flight.contains(key) {
+                    drop(state);
+                    close_all(dead);
+                    return Err(McpError::Timeout);
+                }
             }
         }
         close_all(dead);

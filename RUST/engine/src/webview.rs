@@ -754,9 +754,27 @@ pub fn page_html(asset_base: &Option<String>) -> anyhow::Result<String> {
     Ok(html)
 }
 
-/// 인라인 `<script>` 안에서 HTML 파서가 스크립트를 일찍 닫지 않게 한다.
+/// 인라인 `<script>` 안에서 HTML 파서가 스크립트를 일찍 닫지 않게 한다 (SEC-M02: 대소문자 무관).
 fn escape_inline_script(src: &str) -> String {
-    src.replace("</script", "<\\/script").replace("<!--", "<\\!--")
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 8 <= bytes.len() && bytes[i..i + 8].eq_ignore_ascii_case(b"</script") {
+            out.push_str("<\\/");
+            out.push_str(&src[i + 2..i + 8]);
+            i += 8;
+        } else if i + 4 <= bytes.len() && &bytes[i..i + 4] == b"<!--" {
+            out.push_str("<\\!--");
+            i += 4;
+        } else if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 /// `acquireVsCodeApi` 심 — VS Code 가 아닌 호스트(wry · WebView2)에서 원본 `messaging.js` 가 돈다.

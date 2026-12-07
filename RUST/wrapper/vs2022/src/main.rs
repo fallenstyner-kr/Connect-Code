@@ -17,19 +17,36 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-/// 엔진 경로 — env 덮어쓰기, 기본은 exe 자리 기준 `../bin/connect-engine.exe` (JS 래퍼와 같은 규칙).
-fn engine_path() -> PathBuf {
+/// 엔진 경로 — env 덮어쓰기(절대 경로 + `connect-engine` 바이너리명 검증), 기본은 exe 자리 기준 `../bin/connect-engine.exe`.
+/// SEC-M03: `current_exe()` 실패 시 `.` 상대 경로로 폴백하지 않고 fail-closed 오류를 반환한다.
+fn engine_path() -> Result<PathBuf, String> {
     if let Ok(v) = std::env::var("CONNECT_CODE_RUST_ENGINE") {
         let v = v.trim();
         if !v.is_empty() {
-            return PathBuf::from(v);
+            let p = PathBuf::from(v);
+            if !p.is_absolute() {
+                return Err("CONNECT_CODE_RUST_ENGINE must be an absolute path".to_string());
+            }
+            let valid_name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| {
+                    n.eq_ignore_ascii_case("connect-engine.exe")
+                        || n.eq_ignore_ascii_case("connect-engine")
+                })
+                .unwrap_or(false);
+            if !valid_name {
+                return Err("CONNECT_CODE_RUST_ENGINE must point to connect-engine binary".to_string());
+            }
+            return Ok(p);
         }
     }
-    let here = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    here.join("..").join("bin").join("connect-engine.exe")
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("failed to locate wrapper executable: {e}"))?;
+    let here = exe
+        .parent()
+        .ok_or_else(|| "wrapper executable has no parent directory".to_string())?;
+    Ok(here.join("..").join("bin").join("connect-engine.exe"))
 }
 
 fn main() {
@@ -39,7 +56,14 @@ fn main() {
     // 계약은 JS 와 같게 (패스스루), 의사코드의 숫자가 아니라 그 의도가 정본.
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    let mut cmd = Command::new(engine_path());
+    let engine = match engine_path() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Failed to resolve engine path: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut cmd = Command::new(engine);
     cmd.args(&args)
         // 05 §2.3 실측 제약 — 엔진은 stdin 을 터미널 모드에서만 읽는다 (조종 파일 방식).
         // 그래서 stdin 은 **상속** (JS 래퍼와 같게).

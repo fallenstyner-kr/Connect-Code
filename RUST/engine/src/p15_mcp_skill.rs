@@ -174,11 +174,24 @@ impl SkillMcpManager {
                 .url
                 .clone()
                 .ok_or_else(|| format!("http transport requires url for skill '{skill_name}'"))?;
-            if let Some(host) = extract_host(&url) {
-                if crate::p10_tools::is_blocked_network_address(&host) {
-                    return Err(format!(
-                        "SSRF blocked: {url} resolves to private/blocked address {host}"
-                    ));
+            // SEC-H02: fail-closed URL 파싱(userinfo 거부, http/https 제한, IPv4-mapped/IPv6/DNS 차단).
+            let parsed = crate::p10_tools::parse_safe_fetch_url(&url)
+                .map_err(|reason| format!("SSRF blocked: invalid url ({reason})"))?;
+            if crate::p10_tools::is_blocked_network_address(&parsed.host) {
+                return Err(format!(
+                    "SSRF blocked: {url} resolves to private/blocked address {}",
+                    parsed.host
+                ));
+            }
+            let port = parsed.port.unwrap_or(if parsed.scheme == "https" { 443 } else { 80 });
+            if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(parsed.host.as_str(), port)) {
+                for sa in addrs {
+                    if crate::p10_tools::is_blocked_ip(sa.ip()) {
+                        return Err(format!(
+                            "SSRF blocked: {url} resolves to private/blocked address {}",
+                            sa.ip()
+                        ));
+                    }
                 }
             }
             let transport =

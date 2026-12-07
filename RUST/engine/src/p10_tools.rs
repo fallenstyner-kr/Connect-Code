@@ -305,70 +305,119 @@ pub struct ParsedUrl {
 }
 
 pub fn parse_safe_fetch_url(raw_url: &str) -> Result<ParsedUrl, String> {
-    let (scheme, rest) = raw_url
-        .split_once("://")
-        .ok_or_else(|| "missing scheme".to_string())?;
-    let (hostport, path) = match rest.find(['/', '?', '#']) {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
-    };
-    let (host, port) = match hostport.split_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()),
-        None => (hostport.to_string(), None),
-    };
+    let url = reqwest::Url::parse(raw_url.trim()).map_err(|e| format!("invalid url: {e}"))?;
+    let scheme = url.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("unsupported scheme: {scheme}"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("userinfo in URL is not allowed".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "missing host".to_string())?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let mut path = url.path().to_string();
+    if let Some(q) = url.query() {
+        path.push('?');
+        path.push_str(q);
+    }
     Ok(ParsedUrl {
-        scheme: scheme.to_string(),
+        scheme,
         host,
-        port,
-        path: path.to_string(),
+        port: url.port(),
+        path,
     })
 }
 
-/// loopback 주소 판정 — 원본 `isLoopbackAddress`.
-pub fn is_loopback_address(address: &str) -> bool {
-    address == "127.0.0.1"
-        || address == "localhost"
-        || address == "::1"
-        || address == "[::1]"
-        || address.starts_with("127.")
+/// IP 주소 자체가 루프백/사설/링크로컬/CGNAT/미지정/IPv4-mapped 사설인지 판정 (SEC-H02).
+pub fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
 }
 
-/// 블록 네트워크 주소 — 원본 `isBlockedNetworkAddress`.
-/// loopback·프라이빗(10·172.16-31·192.168)·링크로컬(169.254)·0.0.0.0.
-pub fn is_blocked_network_address(address: &str) -> bool {
-    if is_loopback_address(address) {
+/// loopback 주소 판정 — 원본 `isLoopbackAddress` (SEC-H02: 대소문자·IPv6·IPv4-mapped 포함).
+pub fn is_loopback_address(address: &str) -> bool {
+    let norm = address
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if norm == "localhost" || norm.ends_with(".localhost") || norm.starts_with("127.") {
         return true;
     }
-    if address == "0.0.0.0" {
-        return true;
-    }
-    let octets: Vec<u16> = match address.split('.').map(|o| o.parse::<u16>()).collect::<Result<Vec<_>, _>>() {
-        Ok(v) if v.len() == 4 => v,
-        _ => return false,
-    };
-    // 10.0.0.0/8
-    if octets[0] == 10 {
-        return true;
-    }
-    // 172.16.0.0/12
-    if octets[0] == 172 && (16..=31).contains(&octets[1]) {
-        return true;
-    }
-    // 192.168.0.0/16
-    if octets[0] == 192 && octets[1] == 168 {
-        return true;
-    }
-    // 169.254.0.0/16 (링크로컬)
-    if octets[0] == 169 && octets[1] == 254 {
-        return true;
+    if let Ok(ip) = norm.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
+            }
+        };
     }
     false
 }
 
-/// SafeFetch 실제 fetch — 원본 `SafeFetch.fetch`.
-/// `url` 로 HTTP GET 요청 전송, 응답 본문 반환.
-/// 기존 `parse_safe_fetch_url` + `is_blocked_network_address` 재사용.
+/// 블록 네트워크 주소 — 원본 `isBlockedNetworkAddress` (SEC-H02: IpAddr·IPv6·IPv4-mapped·CGNAT·userinfo 차단).
+pub fn is_blocked_network_address(address: &str) -> bool {
+    let raw = address.trim();
+    if raw.is_empty() || raw.contains('@') {
+        return true;
+    }
+    let norm = raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if is_loopback_address(&norm) || norm == "0.0.0.0" {
+        return true;
+    }
+    if let Ok(ip) = norm.parse::<std::net::IpAddr>() {
+        return is_blocked_ip(ip);
+    }
+    // WHATWG URL 정규화를 통한 10진/16진/축약 IPv4 (`2130706433`, `0x7f000001`, `127.1`) 탐지.
+    if let Ok(u) = reqwest::Url::parse(&format!("http://{norm}/")) {
+        if let Some(h) = u.host_str() {
+            let h_clean = h.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = h_clean.parse::<std::net::IpAddr>() {
+                return is_blocked_ip(ip);
+            }
+        }
+    }
+    false
+}
+
+/// SafeFetch 실제 fetch — 원본 `SafeFetch.fetch` (SEC-M08: TLS·리다이렉트 차단·DNS IP 검증·4MiB 응답 상한).
 pub fn safe_fetch(url: &str) -> Result<String, String> {
+    use std::io::Read;
+    use std::net::ToSocketAddrs;
+
     let parsed = parse_safe_fetch_url(url)
         .map_err(|e| format!("Failed to parse URL '{}': {}", url, e))?;
 
@@ -381,47 +430,48 @@ pub fn safe_fetch(url: &str) -> Result<String, String> {
     }
 
     let port = parsed.port.unwrap_or(if parsed.scheme == "https" { 443 } else { 80 });
-    let addr = format!("{}:{}", parsed.host, port);
-
-    // 실제 HTTP GET 요청 — std::net::TcpStream 사용.
-    match addr.parse::<std::net::SocketAddr>() {
-        Ok(socket_addr) => {
-            match std::net::TcpStream::connect_timeout(
-                &socket_addr,
-                std::time::Duration::from_secs(10),
-            ) {
-                Ok(mut stream) => {
-                    use std::io::{Read, Write};
-                    let http_request = format!(
-                        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: connect-code/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-                        parsed.path, parsed.host
-                    );
-                    stream.write_all(http_request.as_bytes())
-                        .map_err(|e| format!("HTTP write failed: {}", e))?;
-                    stream.flush()
-                        .map_err(|e| format!("HTTP flush failed: {}", e))?;
-
-                    let mut response = Vec::new();
-                    stream.read_to_end(&mut response)
-                        .map_err(|e| format!("HTTP read failed: {}", e))?;
-
-                    let response_str = String::from_utf8_lossy(&response);
-                    // HTTP 헤더/본문 분리.
-                    let body = response_str
-                        .split("\r\n\r\n")
-                        .nth(1)
-                        .unwrap_or(&response_str);
-                    Ok(body.to_string())
-                }
-                Err(e) => {
-                    Err(format!("Failed to connect to '{}': {}", addr, e))
-                }
-            }
-        }
-        Err(e) => {
-            Err(format!("Failed to parse address '{}': {}", addr, e))
+    let resolved = (parsed.host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for '{}': {}", parsed.host, e))?;
+    let mut saw_any = false;
+    for sock in resolved {
+        saw_any = true;
+        if is_blocked_ip(sock.ip()) {
+            return Err(format!(
+                "SSRF blocked: {} resolved to private/blocked IP {}",
+                url,
+                sock.ip()
+            ));
         }
     }
+    if !saw_any {
+        return Err(format!("DNS resolution returned no addresses for '{}'", parsed.host));
+    }
+
+    const MAX_SAFE_FETCH_BYTES: u64 = 4 * 1024 * 1024;
+    let resp = crate::http_pool::shared_blocking_no_redirect_client()
+        .get(url)
+        .timeout(std::time::Duration::from_secs(10))
+        .header("User-Agent", "connect-code/1.0")
+        .send()
+        .map_err(|e| format!("HTTP fetch failed for '{}': {}", url, e))?;
+    if resp.status().is_redirection() {
+        return Err(format!(
+            "SSRF blocked: redirects are not followed ({})",
+            resp.status().as_u16()
+        ));
+    }
+    let mut buf = Vec::new();
+    resp.take(MAX_SAFE_FETCH_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("HTTP read failed: {}", e))?;
+    if buf.len() as u64 > MAX_SAFE_FETCH_BYTES {
+        return Err(format!(
+            "Response exceeded {} byte limit",
+            MAX_SAFE_FETCH_BYTES
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(test)]

@@ -37,26 +37,48 @@ impl OfficeResult {
 
 // ---------------------------------------------------------------- zip 헬퍼
 
-/// ZIP 아카이브를 읽는다 — 경로 → 내용(문자열) 맵.
+/// ZIP 아카이브를 읽는다 — 경로 → 내용(문자열) 맵 (SEC-H10: Zip-Bomb OOM 방어 상한).
 fn read_zip(path: &Path) -> Result<HashMap<String, String>, String> {
+    // 압축 폭탄만 막는 상한 — 6만 행 시트 하나가 풀면 30MB 쯤이다.
+    const MAX_ZIP_ENTRIES: usize = 20_000;
+    const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!("archive exceeds max entry count ({MAX_ZIP_ENTRIES})"));
+    }
     let mut out = HashMap::new();
+    let mut total_bytes = 0u64;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().to_string();
         if name.ends_with('/') {
             continue;
         }
-        let mut buf = String::new();
-        use std::io::Read;
-        if let Err(e) = entry.read_to_string(&mut buf) {
-            // 그림·인쇄 설정 같은 이진 부품은 글로 읽지 않는다. XML 이 깨졌으면 알린다.
-            if name.ends_with(".xml") || name.ends_with(".rels") {
-                return Err(format!("unreadable entry {name}: {e}"));
-            }
+        // XML/rels 외 바이너리 부품은 압축 해제 전에 건너뛴다.
+        let lower = name.to_ascii_lowercase();
+        let is_xml_part = lower.ends_with(".xml") || lower.ends_with(".rels");
+        if !is_xml_part {
             continue;
         }
+        if entry.size() > MAX_ENTRY_BYTES {
+            return Err(format!("archive entry {name} exceeds size limit"));
+        }
+        use std::io::Read;
+        let mut raw = Vec::new();
+        entry
+            .take(MAX_ENTRY_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("unreadable entry {name}: {e}"))?;
+        if raw.len() as u64 > MAX_ENTRY_BYTES {
+            return Err(format!("archive entry {name} exceeds decompressed size limit"));
+        }
+        total_bytes = total_bytes.saturating_add(raw.len() as u64);
+        if total_bytes > MAX_TOTAL_BYTES {
+            return Err("archive exceeds total decompressed size limit".to_string());
+        }
+        let buf = String::from_utf8(raw).map_err(|e| format!("unreadable entry {name}: {e}"))?;
         out.insert(name, buf);
     }
     Ok(out)

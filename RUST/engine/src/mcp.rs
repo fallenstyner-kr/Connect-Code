@@ -200,6 +200,10 @@ impl McpClient {
         McpClient { transport, timeout, next_id: std::sync::atomic::AtomicU64::new(1) }
     }
 
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
     /// SH-09: 매 요청마다 고유한 id — 늦게 온 응답이 다른 호출과 섞이지 않게.
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -381,8 +385,11 @@ struct StdioLaunch {
     env: Vec<(String, String)>,
 }
 
-/// 재시작 후 핸드셰이크에 쓰는 요청 id — 클라이언트 id(1 부터)와 겹치지 않는 범위.
-static RESPAWN_HANDSHAKE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+/// 재시작 후 핸드셰이크에 쓰는 요청 id 의 시작 — 클라이언트 id(1 부터)와 겹치지 않는 범위.
+/// JavaScript 서버는 2^53 을 넘는 정수를 그대로 돌려주지 못한다(2^62 를 쓰던 때 Node MCP 서버의
+/// 재시작이 항상 시간 초과로 실패했다). 그 안쪽이어야 한다.
+const RESPAWN_HANDSHAKE_ID_BASE: u64 = 1 << 40;
+static RESPAWN_HANDSHAKE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(RESPAWN_HANDSHAKE_ID_BASE);
 
 /// stdio 전송 — 자식 프로세스의 stdin/stdout 으로 JSON Lines.
 ///
@@ -446,6 +453,8 @@ impl McpStdioTransport {
             .stdout(Stdio::piped())
             // stderr 를 소비하는 리더가 없으므로 OS 파이프 버퍼 포화 데드락·핸들 누수를 막기 위해 null 로 연결한다.
             .stderr(Stdio::null());
+        // 이 프로세스의 환경 변수를 그대로 물려준다 — 격리(SEC-H03)는 사용자 결정으로 되돌렸다(2026-12-07).
+        // 서버 설정의 `env` 가 같은 이름을 덮어쓴다.
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -501,6 +510,16 @@ impl McpStdioTransport {
         Ok(StdioProcess { child, stdin: Box::new(stdin), shutdown_tx, pending, eof })
     }
 
+    /// 쓰지 않을 프로세스를 자식 트리까지 끝낸다.
+    fn discard(mut process: StdioProcess) {
+        let _ = process.shutdown_tx.send(());
+        if matches!(process.child.try_wait(), Ok(None)) {
+            crate::tools::kill_process_tree(process.child.id());
+            let _ = process.child.kill();
+        }
+        let _ = process.child.wait();
+    }
+
     fn process_alive(process: &mut StdioProcess) -> bool {
         !process.eof.load(std::sync::atomic::Ordering::SeqCst) && matches!(process.child.try_wait(), Ok(None))
     }
@@ -514,22 +533,27 @@ impl McpStdioTransport {
         {
             let _restart = self.restart_lock.lock().unwrap_or_else(|e| e.into_inner());
             let alive = {
-                let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.as_mut().is_some_and(Self::process_alive) {
+                let mut dead_to_discard: Option<StdioProcess> = None;
+                let was_alive = {
+                    let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_mut().is_some_and(Self::process_alive) {
+                        true
+                    } else {
+                        dead_to_discard = guard.take();
+                        false
+                    }
+                };
+                // REL-H01: 잠금 밖에서 프로세스 종료/대기 및 재기동 수행(데드락 방지).
+                if let Some(dead) = dead_to_discard {
+                    Self::discard(dead);
+                }
+                if was_alive {
                     true
                 } else {
-                    if let Some(mut dead) = guard.take() {
-                        let _ = dead.shutdown_tx.send(());
-                        if matches!(dead.child.try_wait(), Ok(None)) {
-                            crate::tools::kill_process_tree(dead.child.id());
-                            let _ = dead.child.kill();
-                        }
-                        let _ = dead.child.wait();
-                    }
                     let fresh = Self::launch(&self.launch).map_err(|e| {
                         McpError::Transport(format!("mcp server process exited and could not be restarted: {}", e.msg()))
                     })?;
-                    *guard = Some(fresh);
+                    *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
                     false
                 }
             };
@@ -537,10 +561,18 @@ impl McpStdioTransport {
                 let init = self.init_request.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(mut init) = init {
                     init["id"] = json!(RESPAWN_HANDSHAKE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
-                    self.request(&init, timeout).map_err(|e| {
-                        McpError::Transport(format!("mcp server process exited; restarting it failed: {}", e.msg()))
-                    })?;
-                    self.write_line(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
+                    let handshake = self
+                        .request(&init, timeout)
+                        .and_then(|_| self.write_line(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })));
+                    if let Err(e) = handshake {
+                        // 초기화되지 않은 프로세스를 남기면 다음 호출이 그대로 거기에 간다. 버려서 처음부터 다시 하게 한다.
+                        // REL-H01: Rust 2021 `if let` 가드 연장을 피해 락을 먼저 해제한 뒤 discard 한다.
+                        let half = self.process.lock().unwrap_or_else(|p| p.into_inner()).take();
+                        if let Some(half) = half {
+                            Self::discard(half);
+                        }
+                        return Err(McpError::Transport(format!("mcp server process exited; restarting it failed: {}", e.msg())));
+                    }
                 }
             }
         }
@@ -611,7 +643,9 @@ impl Transport for McpStdioTransport {
 
     fn shutdown(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(mut process) = self.process.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        // REL-H01: Rust 2021 `if let` 임시 가드 연장을 피해 `self.process` 락을 먼저 해제한 뒤 kill/wait 한다.
+        let proc_opt = self.process.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut process) = proc_opt {
             let _ = process.shutdown_tx.send(());
             // `npx` 처럼 자식을 더 띄우는 실행기는 트리째 끝낸다.
             if matches!(process.child.try_wait(), Ok(None)) {
@@ -958,9 +992,11 @@ impl McpLifecycle {
             .filter(|&ms| ms > 0)
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_TIMEOUT);
-        let client = McpClient::new(transport, request_timeout);
+        // 초기 프로세스 기동·핸드셰이크에는 최소 5초 여유를 주고, 연결 후 도구 호출부터 설정된 request_timeout 을 적용한다.
+        let mut client = McpClient::new(transport, request_timeout.max(Duration::from_secs(5)));
         client.initialize()?;
         let tools = client.list_tools()?;
+        client.set_timeout(request_timeout);
         self.tools = tools;
         self.client = Some(Arc::new(client));
         self.state = McpState::Ready;
@@ -1241,6 +1277,51 @@ impl McpServerConfig {
 
 // ---------------------------------------------------------------- 매니저
 
+/// 연결에 실패한 서버를 언제 다시 시도할지(`BUG-124-002`). 다음 지시에서 한 번 바로 시도하고, 계속 실패하면
+/// 30초부터 두 배씩(최대 10분) 늘린다 — 응답 없는 서버가 지시마다 제한 시간을 잡아먹지 않게.
+#[derive(Debug, Default)]
+pub struct McpRetry {
+    failed: HashMap<String, (u32, u64, std::time::Instant)>,
+}
+
+impl McpRetry {
+    /// `turn` 번째 지시에서 `name` 연결에 실패했다.
+    pub fn failed(&mut self, name: &str, turn: u64) {
+        let failures = self.failed.get(name).map_or(0, |f| f.0) + 1;
+        let wait = match failures {
+            1 => 0,
+            n => (30u64 << (n - 2).min(5)).min(600),
+        };
+        let not_before = std::time::Instant::now() + Duration::from_secs(wait);
+        self.failed.insert(name.to_string(), (failures, turn, not_before));
+    }
+
+    /// `turn` 번째 지시를 시작할 때 다시 연결해 볼 서버(실패한 바로 그 지시에서는 다시 시도하지 않는다).
+    pub fn due(&self, turn: u64) -> Vec<String> {
+        let now = std::time::Instant::now();
+        let mut names: Vec<String> = self
+            .failed
+            .iter()
+            .filter(|(_, (_, failed_turn, not_before))| turn > *failed_turn && now >= *not_before)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn forget(&mut self, name: &str) {
+        self.failed.remove(name);
+    }
+
+    pub fn clear(&mut self) {
+        self.failed.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
 /// 설정 기반 정적 상태 — 서버 목록 · 상태.
 pub struct McpManager {
     configs: Vec<McpServerConfig>,
@@ -1417,8 +1498,9 @@ impl McpManager {
                 if e.config.request_timeout_ms.is_none() {
                     e.config.request_timeout_ms = default_timeout;
                 }
-                // 등록 목록(`registered*`)은 작업 폴더 안의 파일이 정한다.
-                let from_workspace = e.source.starts_with("registered")
+                // SEC-C04: 작업공간 파일에서 발견된 애드온/플러그인/등록 목록은 source_path 위치와 무관하게 승인 대상.
+                let from_workspace = e.from_workspace_origin
+                    || e.source.starts_with("registered")
                     || crate::exec_trust::is_inside(cwd, Path::new(&e.source_path));
                 (e.config, e.source_path, from_workspace)
             })
@@ -1514,13 +1596,38 @@ impl McpManager {
     /// MCP 서버가 데몬 세션 내내 반영되지 않았다 — 데몬의 MCP 매니저는 최초 연결 시점의
     /// 설정을 영원히 들고 있었고, 설정 핫 리로드는 `model`/`think`/`baseUrl` 류만 반영했다.
     pub fn merge_from(&mut self, other: &McpManager) -> Vec<String> {
-        let new_configs: Vec<McpServerConfig> = other
-            .configs
-            .iter()
-            .filter(|c| !self.configs.iter().any(|existing| existing.name.eq_ignore_ascii_case(&c.name)))
-            .cloned()
-            .collect();
-        let names: Vec<String> = new_configs.iter().map(|c| c.name.clone()).collect();
+        let mut names: Vec<String> = Vec::new();
+        let mut new_configs: Vec<McpServerConfig> = Vec::new();
+        for c in &other.configs {
+            if let Some(existing) = self
+                .configs
+                .iter_mut()
+                .find(|ex| ex.name.eq_ignore_ascii_case(&c.name))
+            {
+                // REL-M07: 아직 연결되지 않은(실패) 서버의 command/args/url 등이 수정되었으면 설정을 갱신한다.
+                let is_ready = self
+                    .lifecycles
+                    .get(&existing.name)
+                    .map(|lc| lc.is_ready())
+                    .unwrap_or(false);
+                if !is_ready
+                    && (existing.command != c.command
+                        || existing.args != c.args
+                        || existing.url != c.url
+                        || existing.enabled != c.enabled
+                        || existing.request_timeout_ms != c.request_timeout_ms)
+                {
+                    *existing = c.clone();
+                    if let Some(item) = other.workspace_items.get(&c.name) {
+                        self.workspace_items.insert(c.name.clone(), item.clone());
+                    }
+                    names.push(c.name.clone());
+                }
+            } else {
+                names.push(c.name.clone());
+                new_configs.push(c.clone());
+            }
+        }
         self.merge_configs(new_configs);
         for name in &names {
             if let Some(item) = other.workspace_items.get(name) {
@@ -2136,6 +2243,94 @@ while ($null -ne ($line = $reader.ReadLine())) {
 
     /// RC5-16(실행 QA 5차): 세션 중간에 끝난 stdio 서버는 다음 호출에서 다시 띄워지고(원본 M-08),
     /// 핸드셰이크를 다시 받는다. 다시 띄우지 못하면 날 OS 오류(os error 232) 대신 분명한 문구로 실패한다.
+    /// Node 서버처럼 2^53 을 넘는 id 를 정확히 돌려주지 못하고, `hang_launch` 번째 실행은
+    /// `initialize` 에 답하지 않는 stdio 서버. 실행 횟수는 파일로 센다.
+    fn spawn_js_like_server(hang_launch: u32) -> McpStdioTransport {
+        let dir = std::env::temp_dir().join(format!("connect-mcp-js-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let count = dir.join("launches.txt");
+        let script = r#"
+Add-Content -Path '__COUNT__' -Value 'x'
+$launch = (Get-Content '__COUNT__').Count
+$reader = New-Object System.IO.StreamReader([System.Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+$stdout = [System.Console]::OpenStandardOutput()
+$inited = $false
+while ($null -ne ($line = $reader.ReadLine())) {
+  if ([string]::IsNullOrEmpty($line)) { continue }
+  try { $req = $line | ConvertFrom-Json } catch { continue }
+  if ($null -eq $req.id) { continue }
+  $id = [long]$req.id
+  if ($id -gt 9007199254740992) { $id = $id + 96 }
+  if ($req.method -eq 'initialize' -and $launch -eq __HANG__) { continue }
+  $result = @{}
+  if ($req.method -eq 'initialize') { $inited = $true; $result = @{ protocolVersion = '2025-03-26'; capabilities = @{}; serverInfo = @{ name = 'js'; version = '1' } } }
+  if ($req.method -eq 'tools/call') {
+    if ($req.params.name -eq 'die') { exit 3 }
+    $text = if ($inited) { 'ready' } else { 'not-initialized' }
+    $result = @{ content = @(@{ type = 'text'; text = $text }) }
+  }
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes((@{ jsonrpc = '2.0'; id = $id; result = $result } | ConvertTo-Json -Compress -Depth 8) + "`n")
+  $stdout.Write($bytes, 0, $bytes.Length)
+  $stdout.Flush()
+}
+"#
+        .replace("__COUNT__", &count.to_string_lossy())
+        .replace("__HANG__", &hang_launch.to_string());
+        let path = dir.join("server.ps1");
+        std::fs::write(&path, script).unwrap();
+        let args: Vec<String> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+            .iter()
+            .map(|a| a.to_string())
+            .chain([path.to_string_lossy().into_owned()])
+            .collect();
+        McpStdioTransport::spawn("powershell", &args, &dir, &[]).unwrap()
+    }
+
+    fn call_tool(transport: &McpStdioTransport, id: u64, name: &str, secs: u64) -> Result<String, McpError> {
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name } });
+        transport
+            .send(&msg, Duration::from_secs(secs))
+            .map(|v| v["result"]["content"][0]["text"].as_str().or(v["content"][0]["text"].as_str()).unwrap_or("").to_string())
+    }
+
+    fn handshake(transport: &McpStdioTransport) {
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        transport.send(&init, Duration::from_secs(30)).unwrap();
+    }
+
+    #[test]
+    fn restart_handshake_survives_a_server_with_javascript_number_precision() {
+        assert!(RESPAWN_HANDSHAKE_ID_BASE < (1u64 << 53));
+        let transport = spawn_js_like_server(0);
+        handshake(&transport);
+        assert!(call_tool(&transport, 2, "die", 15).is_err());
+        assert_eq!(call_tool(&transport, 3, "echo", 20).unwrap(), "ready");
+        transport.shutdown();
+    }
+
+    #[test]
+    fn a_failed_restart_handshake_does_not_leave_an_uninitialized_server_behind() {
+        let transport = spawn_js_like_server(2);
+        handshake(&transport);
+        assert!(call_tool(&transport, 2, "die", 15).is_err());
+        let failed = call_tool(&transport, 3, "echo", 6).unwrap_err().msg();
+        assert!(failed.contains("restarting it failed"), "{failed}");
+        assert_eq!(call_tool(&transport, 4, "echo", 20).unwrap(), "ready", "다음 호출은 새로 띄워 초기화한다");
+        transport.shutdown();
+    }
+
+    #[test]
+    fn a_failed_server_is_retried_on_the_next_prompt_then_less_often() {
+        let mut retry = McpRetry::default();
+        retry.failed("a", 1);
+        assert!(retry.due(1).is_empty(), "같은 지시에서는 다시 시도하지 않는다");
+        assert_eq!(retry.due(2), vec!["a".to_string()]);
+        retry.failed("a", 2);
+        assert!(retry.due(3).is_empty(), "두 번 실패하면 30초를 기다린다");
+        retry.forget("a");
+        assert!(retry.is_empty());
+    }
+
     #[test]
     fn rc5_16_dead_stdio_server_is_restarted_on_the_next_call() {
         let cwd = std::env::temp_dir();

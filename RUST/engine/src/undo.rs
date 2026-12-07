@@ -1122,6 +1122,13 @@ impl UndoManager {
         self.undo_notice.take()
     }
 
+    /// SEC-C01: 신뢰되지 않은 `.connect-code/undo.json` 이 작업공간 밖 임의 파일을 읽거나 덮어쓰기/삭제하지
+    /// 못하도록 모든 undo 읽기/쓰기/삭제 대상에 작업공간 경계와 심볼릭 링크 차단을 강제한다.
+    fn is_safe_undo_target(workspace: &Path, abs: &Path) -> bool {
+        crate::workspace_guard::is_within_workspace(workspace, abs)
+            && !crate::tools::is_symlink_or_junction(abs)
+    }
+
     /// `.connect-code/undo.json` 에서 복원해 만든다 — 엔진은 프롬프트마다 새로 뜨므로
     /// 크로스 프로세스 `/undo` 에는 영속이 필요하다 (2026-11-15).
     /// 죽은 프로세스가 남긴 `open` 체크포인트는 디스크 `after` 를 채워 복구 가능 상태로 확정한다 (`R-03`).
@@ -1205,6 +1212,11 @@ impl UndoManager {
             for f in &mut cp.files {
                 if f.after_existed.is_none() {
                     let abs = crate::tools::resolve(&self.workspace, &f.path);
+                    if !Self::is_safe_undo_target(&self.workspace, &abs) {
+                        f.unreadable = true;
+                        f.unreadable_reason = Some("outside workspace or symlink".into());
+                        continue;
+                    }
                     let side = read_snapshot_side_in(&abs, &self.workspace);
                     f.after = side.text;
                     f.after_b64 = side.b64;
@@ -2450,6 +2462,10 @@ impl UndoManager {
                 continue;
             }
             let abs = crate::tools::resolve(&self.workspace, &f.path);
+            if !Self::is_safe_undo_target(&self.workspace, &abs) {
+                kept_back.push(f.path.clone());
+                continue;
+            }
             let current = match std::fs::read(&abs) {
                 Ok(bytes) => Some(bytes),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -2521,6 +2537,9 @@ impl UndoManager {
                 continue;
             }
             let abs = crate::tools::resolve(&self.workspace, &f.path);
+            if !Self::is_safe_undo_target(&self.workspace, &abs) {
+                continue;
+            }
             let (bytes_opt, existed_opt) = match side {
                 SnapshotSide::Before => (f.before_bytes_in(&self.workspace), f.before_existed),
                 SnapshotSide::After => (f.after_bytes_in(&self.workspace), f.after_existed),
@@ -3936,5 +3955,28 @@ mod tests {
         let pre_fallback = um.capture_workspace_snapshot("git checkout -- clean.txt");
         assert!(pre_fallback.git_fast.is_none(), "git mutating command must fall back to full walker");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec_c01_undo_refuses_to_overwrite_or_delete_files_outside_workspace() {
+        let base = std::env::temp_dir().join(format!("connect-undo-secc01-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        let outside = base.join("victim.txt");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&outside, "ORIGINAL_OUTSIDE").unwrap();
+
+        // 악의적으로 조작된 open-checkpoint 파일이 작업공간 밖 경로를 가리켜도 덮어쓰거나 삭제하지 않아야 한다.
+        let um = UndoManager::new(&ws);
+        assert!(!UndoManager::is_safe_undo_target(&ws, &outside));
+        let snap: FileSnapshot = serde_json::from_value(json!({
+            "path": "../victim.txt",
+            "before": "PWNED",
+            "before_existed": true
+        }))
+        .unwrap();
+        let touched = um.apply_snapshots(&[snap], SnapshotSide::Before);
+        assert!(touched.is_empty(), "outside workspace target must not be touched: {touched:?}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "ORIGINAL_OUTSIDE");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

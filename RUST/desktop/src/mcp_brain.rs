@@ -70,6 +70,16 @@ pub fn mcp_view_with_workspace(config_file: &str, workspace: Option<&str>) -> Va
                 .and_then(|l| l.error.clone());
             let mut item = s.clone();
             if let Some(obj) = item.as_object_mut() {
+                // SEC-H12: WebView 로 나가는 MCP 설정에서 env / headers 평문 시크릿을 마스킹한다.
+                for kv_key in ["env", "headers"] {
+                    if let Some(map) = obj.get_mut(kv_key).and_then(|v| v.as_object_mut()) {
+                        for (_, val) in map.iter_mut() {
+                            if !val.as_str().unwrap_or("").is_empty() {
+                                *val = json!(MASKED);
+                            }
+                        }
+                    }
+                }
                 obj.insert("name".into(), json!(name));
                 obj.insert("transport".into(), json!(transport));
                 obj.insert("enabled".into(), json!(srv_enabled));
@@ -180,6 +190,25 @@ pub fn parse_args_text(raw: &str) -> Vec<String> {
     out
 }
 
+/// 화면에는 `env` · `headers` 의 값 대신 이 글자만 나간다 (SEC-H12).
+const MASKED: &str = "********";
+
+/// 화면이 가린 글자를 그대로 돌려보낸 칸은 저장돼 있던 값을 지킨다. 지킬 값이 없으면 칸을 버린다.
+fn restore_masked(sent: &Value, stored: &Value) -> Value {
+    let Some(sent_map) = sent.as_object() else {
+        return sent.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (key, value) in sent_map {
+        if value.as_str() != Some(MASKED) {
+            out.insert(key.clone(), value.clone());
+        } else if let Some(kept) = stored.get(key) {
+            out.insert(key.clone(), kept.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
     let name = m["name"].as_str().unwrap_or("").trim();
     if name.is_empty() {
@@ -204,7 +233,7 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
     } else {
         Vec::new()
     };
-    let enabled = m["enabled"].as_bool().unwrap_or(true);
+    let requested_enabled = m["enabled"].as_bool();
     let timeout_ms = m["requestTimeoutMs"].as_u64();
 
     // DL-09(코드감사 2026-12-01): 읽기~쓰기 전체를 잠근다.
@@ -254,6 +283,9 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
         let remove_dup = overwrite && n.eq_ignore_ascii_case(name);
         !(remove_orig || remove_dup)
     });
+    let before = existing.clone().unwrap_or_else(|| json!({}));
+    // 보내지 않은 켜짐 상태는 저장돼 있던 대로 둔다 — 꺼 둔 서버를 고쳤다고 켜지 않는다.
+    let enabled = requested_enabled.or_else(|| before["enabled"].as_bool()).unwrap_or(true);
     let mut entry = existing.unwrap_or_else(|| json!({}));
     if !entry.is_object() {
         entry = json!({});
@@ -267,11 +299,16 @@ pub fn mcp_save_server(config_file: &str, m: &Value) -> Result<Value, String> {
     entry["enabled"] = json!(enabled);
     if let Some(t) = timeout_ms {
         entry["requestTimeoutMs"] = json!(t);
+    } else if m.get("requestTimeoutMs").is_some_and(Value::is_null) {
+        // 화면에서 칸을 비웠다 — 기본값으로 돌아간다.
+        if let Some(obj) = entry.as_object_mut() {
+            obj.remove("requestTimeoutMs");
+        }
     }
     for extra in ["env", "headers", "cwd", "label"] {
         if let Some(v) = m.get(extra) {
             if !v.is_null() {
-                entry[extra] = v.clone();
+                entry[extra] = restore_masked(v, &before[extra]);
             }
         }
     }
@@ -619,6 +656,15 @@ pub fn brain_read_note(config_file: &str, workspace: &str, rel_path: &str) -> Re
     if !canon.starts_with(&canon_root) {
         return Err(tr!("볼트 폴더 밖의 파일은 읽을 수 없습니다.", "Files outside the vault folder cannot be read."));
     }
+    // SEC-H12: Second Brain 노트는 마크다운/텍스트 파일만 읽기 허용.
+    let ext_ok = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err(tr!("마크다운/텍스트 노트 파일(.md/.txt)만 읽을 수 있습니다.", "Only markdown/text note files (.md/.txt) can be read."));
+    }
     let content = std::fs::read_to_string(&canon).map_err(|e| e.to_string())?;
     Ok(json!({
         "ok": true,
@@ -850,6 +896,34 @@ pub fn flash_window_if_unfocused(_hwnd_isize: isize) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_a_masked_server_keeps_its_secrets_and_its_off_switch() {
+        let dir = std::env::temp_dir().join(format!("connect-mcp-mask-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let cfg = cfg.to_str().unwrap();
+        let base = json!({ "name": "s", "transport": "stdio", "command": "node" });
+        let save = |extra: Value| {
+            let mut m = base.clone();
+            for (k, v) in extra.as_object().unwrap() {
+                m[k] = v.clone();
+            }
+            mcp_save_server(cfg, &m).unwrap();
+            read_cfg(cfg)["integrations"]["mcp"]["servers"][0].clone()
+        };
+        save(json!({ "env": { "A": "secret-a" }, "headers": { "H": "secret-h" }, "requestTimeoutMs": 5000, "enabled": false }));
+        let kept = save(json!({ "originalName": "s", "env": { "A": MASKED, "B": "new", "C": MASKED }, "headers": { "H": MASKED } }));
+        assert_eq!(kept["env"], json!({ "A": "secret-a", "B": "new" }));
+        assert_eq!(kept["headers"], json!({ "H": "secret-h" }));
+        assert_eq!(kept["enabled"], json!(false));
+        assert_eq!(kept["requestTimeoutMs"], json!(5000));
+        let cleared = save(json!({ "originalName": "s", "env": {}, "requestTimeoutMs": null }));
+        assert_eq!(cleared["env"], json!({}));
+        assert!(cleared.get("requestTimeoutMs").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parse_args_text_preserves_quotes_and_spaces_in_paths() {

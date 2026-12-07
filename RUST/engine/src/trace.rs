@@ -43,7 +43,7 @@ impl ExecutionTrace {
     pub fn step(&mut self, kind: &str, detail: &str, turn: u32) {
         let step = TraceStep {
             kind: kind.to_string(),
-            detail: detail.to_string(),
+            detail: crate::exec_log::redact_secrets(detail),
             turn,
             at: now(),
         };

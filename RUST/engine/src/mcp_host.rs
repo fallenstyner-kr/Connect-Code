@@ -307,7 +307,10 @@ fn send_via_ipc_endpoint(
                 _ = cancel_rx => IpcAttempt::Aborted,
                 r = tokio::time::timeout(deadline_dur, reader.read_line(&mut resp_line)) => {
                     match r {
-                        Ok(Ok(0)) | Ok(Err(_)) => IpcAttempt::Fallback,
+                        // REL-M06: 요청이 이미 파이프에 써진 뒤 응답 읽기 실패 시 파일 IPC 로 재전송하면
+                        // 비멱등 MCP 도구가 이중 실행될 수 있으므로 전송 오류로 반환한다.
+                        Ok(Ok(0)) => IpcAttempt::Answered(Err(McpError::Transport("mcp host pipe closed".into()))),
+                        Ok(Err(e)) => IpcAttempt::Answered(Err(McpError::Transport(format!("mcp host pipe read: {e}")))),
                         Err(_) => IpcAttempt::Answered(Err(McpError::Timeout)),
                         Ok(Ok(_)) => match serde_json::from_str::<Value>(resp_line.trim()) {
                             Ok(reply) => match reply["ok"].as_bool() {
@@ -316,7 +319,7 @@ fn send_via_ipc_endpoint(
                                     reply["error"].as_str().unwrap_or("mcp call failed").to_string(),
                                 ))),
                             },
-                            Err(_) => IpcAttempt::Fallback,
+                            Err(e) => IpcAttempt::Answered(Err(McpError::Protocol(format!("mcp host bad reply: {e}")))),
                         }
                     }
                 }
@@ -340,7 +343,10 @@ fn send_via_ipc_endpoint(
                 _ = cancel_rx => IpcAttempt::Aborted,
                 r = tokio::time::timeout(deadline_dur, reader.read_line(&mut resp_line)) => {
                     match r {
-                        Ok(Ok(0)) | Ok(Err(_)) => IpcAttempt::Fallback,
+                        // REL-M06: 요청이 이미 파이프에 써진 뒤 응답 읽기 실패 시 파일 IPC 로 재전송하면
+                        // 비멱등 MCP 도구가 이중 실행될 수 있으므로 전송 오류로 반환한다.
+                        Ok(Ok(0)) => IpcAttempt::Answered(Err(McpError::Transport("mcp host pipe closed".into()))),
+                        Ok(Err(e)) => IpcAttempt::Answered(Err(McpError::Transport(format!("mcp host pipe read: {e}")))),
                         Err(_) => IpcAttempt::Answered(Err(McpError::Timeout)),
                         Ok(Ok(_)) => match serde_json::from_str::<Value>(resp_line.trim()) {
                             Ok(reply) => match reply["ok"].as_bool() {
@@ -349,7 +355,7 @@ fn send_via_ipc_endpoint(
                                     reply["error"].as_str().unwrap_or("mcp call failed").to_string(),
                                 ))),
                             },
-                            Err(_) => IpcAttempt::Fallback,
+                            Err(e) => IpcAttempt::Answered(Err(McpError::Protocol(format!("mcp host bad reply: {e}")))),
                         }
                     }
                 }
@@ -549,12 +555,19 @@ impl McpHost {
         if id.is_empty() {
             return;
         }
-        let client = {
+        // REL-H03: 다른 동시 호출이 같은 MCP 서버 클라이언트를 공유 중이면 `abort()` 로
+        // 타 호출까지 깨지 않도록 파일 IPC `cancel_request` 와 동일한 `!shared` 검사를 적용한다.
+        let client_to_abort = {
             let mut calls = self.calls();
             calls.cancelled.insert(id.to_string());
-            calls.in_flight.get(id).cloned()
+            calls.in_flight.get(id).cloned().filter(|c| {
+                !calls
+                    .in_flight
+                    .iter()
+                    .any(|(other, oc)| other != id && Arc::ptr_eq(oc, c))
+            })
         };
-        if let Some(client) = client {
+        if let Some(client) = client_to_abort {
             client.abort();
         }
     }
@@ -565,10 +578,16 @@ impl McpHost {
         rt.spawn(async move {
             #[cfg(windows)]
             {
-                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
                 use tokio::net::windows::named_pipe::ServerOptions;
+                const MAX_IPC_LINE_BYTES: u64 = 8 * 1024 * 1024;
 
-                let mut server = match ServerOptions::new().first_pipe_instance(true).create(&ep) {
+                // SEC-M07: 원격 SMB 클라이언트 Named Pipe 접속 차단.
+                let mut server = match ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .reject_remote_clients(true)
+                    .create(&ep)
+                {
                     Ok(s) => s,
                     Err(_) => return,
                 };
@@ -581,7 +600,10 @@ impl McpHost {
                             if res.is_err() { break; }
                             let connected = server;
                             // 다음 클라이언트를 위해 즉시 새 파이프 인스턴스 준비.
-                            server = match ServerOptions::new().create(&ep) {
+                            server = match ServerOptions::new()
+                                .reject_remote_clients(true)
+                                .create(&ep)
+                            {
                                 Ok(s) => s,
                                 Err(_) => break,
                             };
@@ -590,7 +612,9 @@ impl McpHost {
                                 let (r, mut w) = tokio::io::split(connected);
                                 let mut reader = BufReader::new(r);
                                 let mut line = String::new();
-                                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                let n = (&mut reader).take(MAX_IPC_LINE_BYTES).read_line(&mut line).await.unwrap_or(0);
+                                if n == 0 || (n as u64 >= MAX_IPC_LINE_BYTES && !line.ends_with('\n')) {
+                                    let _ = w.write_all(b"{\"ok\":false,\"error\":\"IPC payload too large or empty\"}\n").await;
                                     return;
                                 }
                                 let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
@@ -624,11 +648,16 @@ impl McpHost {
             }
             #[cfg(unix)]
             {
-                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
                 use tokio::net::UnixListener;
+                const MAX_IPC_LINE_BYTES: u64 = 8 * 1024 * 1024;
 
                 let _ = std::fs::remove_file(&ep);
                 let Ok(listener) = UnixListener::bind(&ep) else { return };
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o600));
+                }
                 loop {
                     tokio::select! {
                         _ = stop_rx.changed() => {
@@ -641,7 +670,9 @@ impl McpHost {
                                 let (r, mut w) = stream.into_split();
                                 let mut reader = BufReader::new(r);
                                 let mut line = String::new();
-                                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                let n = (&mut reader).take(MAX_IPC_LINE_BYTES).read_line(&mut line).await.unwrap_or(0);
+                                if n == 0 || (n as u64 >= MAX_IPC_LINE_BYTES && !line.ends_with('\n')) {
+                                    let _ = w.write_all(b"{\"ok\":false,\"error\":\"IPC payload too large or empty\"}\n").await;
                                     return;
                                 }
                                 let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {

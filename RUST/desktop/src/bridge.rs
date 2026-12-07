@@ -46,6 +46,9 @@ const VSCODE_SHIM: &str = r#"
   reset.textContent = "body{padding:0!important;margin:0!important}";
   (document.head || document.documentElement).appendChild(reset);
   window.addEventListener("message", function (event) {
+    // SEC-M02: VS Code 웹뷰 호스트 출처 외의 postMessage 는 무시한다.
+    var orig = String(event.origin || "");
+    if (orig !== "" && orig !== window.location.origin && orig.indexOf("vscode-webview://") !== 0) return;
     var m = event.data;
     if (!m || typeof m.__eval !== "string") return;
     var tag = document.createElement("script");
@@ -92,11 +95,34 @@ pub fn bridge_page(html: &str, init_script: &str, host: IdeHost) -> Result<Strin
         IdeHost::Vs2022 => VS2022_SHIM.to_string(),
     };
     let inline = |src: &str| {
-        let safe = src.replace("</script", "<\\/script").replace("<!--", "<\\!--");
+        let safe = escape_inline_script_ci(src);
         format!("<script nonce=\"{nonce}\">{safe}</script>\n")
     };
     let at = html.find("</head>").ok_or("page has no </head>")?;
     Ok(format!("{}{}{}{}", &html[..at], inline(&shim), inline(init_script), &html[at..]))
+}
+
+/// SEC-M02: 대소문자 구분 없이 `</script` 와 `<!--` 를 이스케이프해 인라인 `<script>` 조기 탈출을 막는다.
+fn escape_inline_script_ci(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 8 <= bytes.len() && bytes[i..i + 8].eq_ignore_ascii_case(b"</script") {
+            out.push_str("<\\/");
+            out.push_str(&src[i + 2..i + 8]);
+            i += 8;
+        } else if i + 4 <= bytes.len() && &bytes[i..i + 4] == b"<!--" {
+            out.push_str("<\\!--");
+            i += 4;
+        } else if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn emit(message: Value) {

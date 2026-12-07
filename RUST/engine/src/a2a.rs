@@ -596,10 +596,16 @@ impl A2aTaskStore {
         };
 
         if let Ok(mut guard) = self.inner.lock() {
+            const MAX_STORED_TASKS: usize = 500;
             if !guard.tasks.contains_key(&id) {
                 guard.order.push(id.clone());
             }
             guard.tasks.insert(id, task.clone());
+            // REL-M03: 장기 실행 중 A2aTaskStore 메모리 무한 증가를 막는다.
+            while guard.order.len() > MAX_STORED_TASKS {
+                let oldest = guard.order.remove(0);
+                guard.tasks.remove(&oldest);
+            }
         }
         task
     }
@@ -612,6 +618,10 @@ impl A2aTaskStore {
     ) -> Option<Task> {
         let mut guard = self.inner.lock().ok()?;
         let task = guard.tasks.get_mut(task_id)?;
+        // REL-M03: 이미 사용자가 취소한 태스크를 늦은 완료 응답으로 덮어쓰지 않는다.
+        if task.status.state == TaskState::Canceled && state != TaskState::Canceled {
+            return Some(task.clone());
+        }
         let status_msg = agent_text.map(|t| {
             let msg = Message::agent_text(t, Some(task.id.clone()), Some(task.context_id.clone()));
             task.history.push(msg.clone());
@@ -1079,17 +1089,18 @@ impl A2aClient {
                 .await
                 .map_err(|e| format!("A2A HTTP+JSON send failed: {e}"))?;
             let status = resp.status();
-            let val: Value = resp
-                .json()
+            let raw_body = crate::http_pool::read_bounded_text(resp, 8 * 1024 * 1024)
                 .await
-                .map_err(|e| format!("A2A response parse error: {e}"))?;
+                .map_err(|e| format!("A2A response read error: {e}"))?;
             if !status.is_success() {
                 return Err(format!(
                     "HTTP {}: {}",
                     status.as_u16(),
-                    truncate_str_utf8(&val.to_string(), 300)
+                    truncate_str_utf8(raw_body.trim(), 300)
                 ));
             }
+            let val: Value = serde_json::from_str(&raw_body)
+                .map_err(|e| format!("A2A response parse error: {e}"))?;
             return parse_send_message_response(&val);
         }
 
@@ -1109,17 +1120,18 @@ impl A2aClient {
             .await
             .map_err(|e| format!("A2A JSON-RPC send failed: {e}"))?;
         let status = resp.status();
-        let rpc_resp: Value = resp
-            .json()
+        let raw_body = crate::http_pool::read_bounded_text(resp, 8 * 1024 * 1024)
             .await
-            .map_err(|e| format!("A2A JSON-RPC parse error: {e}"))?;
+            .map_err(|e| format!("A2A JSON-RPC read error: {e}"))?;
         if !status.is_success() {
             return Err(format!(
                 "HTTP {}: {}",
                 status.as_u16(),
-                truncate_str_utf8(&rpc_resp.to_string(), 300)
+                truncate_str_utf8(raw_body.trim(), 300)
             ));
         }
+        let rpc_resp: Value = serde_json::from_str(&raw_body)
+            .map_err(|e| format!("A2A JSON-RPC parse error: {e}"))?;
         if let Some(err) = rpc_resp.get("error").filter(|e| !e.is_null()) {
             let msg = err
                 .get("message")
@@ -1156,19 +1168,21 @@ impl A2aClient {
     ) -> Result<Task, String> {
         let base = endpoint_url.trim().trim_end_matches('/');
         let binding = protocol_binding.trim().to_ascii_uppercase();
-        if binding == "HTTP+JSON" || binding == "HTTP_JSON" {
+        if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
             let url = format!("{base}/tasks/{task_id}");
             let mut req = client.get(&url).timeout(req_timeout);
             if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             }
             let resp = req.send().await.map_err(|e| format!("HTTP error: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}", resp.status().as_u16()));
-            }
-            return resp
-                .json::<Task>()
+            let status = resp.status();
+            let raw_body = crate::http_pool::read_bounded_text(resp, 8 * 1024 * 1024)
                 .await
+                .map_err(|e| format!("HTTP read error: {e}"))?;
+            if !status.is_success() {
+                return Err(format!("HTTP {}: {}", status.as_u16(), truncate_str_utf8(raw_body.trim(), 240)));
+            }
+            return serde_json::from_str::<Task>(&raw_body)
                 .map_err(|e| format!("Task parse error: {e}"));
         }
 
@@ -1183,9 +1197,14 @@ impl A2aClient {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
         let resp = req.send().await.map_err(|e| format!("HTTP error: {e}"))?;
-        let val: Value = resp
-            .json()
+        let status = resp.status();
+        let raw_body = crate::http_pool::read_bounded_text(resp, 8 * 1024 * 1024)
             .await
+            .map_err(|e| format!("HTTP read error: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("HTTP {}: {}", status.as_u16(), truncate_str_utf8(raw_body.trim(), 240)));
+        }
+        let val: Value = serde_json::from_str(&raw_body)
             .map_err(|e| format!("JSON-RPC parse error: {e}"))?;
         if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
             return Err(err["message"]
@@ -1208,19 +1227,21 @@ impl A2aClient {
         let client = a2a_http_client(timeout_sec, 5, 120)?;
         let req_timeout = Duration::from_secs(timeout_sec.clamp(5, 120));
         let binding = protocol_binding.trim().to_ascii_uppercase();
-        if binding == "HTTP+JSON" || binding == "HTTP_JSON" {
+        if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
             let url = format!("{base}/tasks/{task_id}:cancel");
             let mut req = client.post(&url).timeout(req_timeout).json(&json!({ "id": task_id }));
             if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             }
             let resp = req.send().await.map_err(|e| format!("HTTP error: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}", resp.status().as_u16()));
-            }
-            return resp
-                .json::<Task>()
+            let status = resp.status();
+            let raw_body = crate::http_pool::read_bounded_text(resp, 8 * 1024 * 1024)
                 .await
+                .map_err(|e| format!("HTTP read error: {e}"))?;
+            if !status.is_success() {
+                return Err(format!("HTTP {}: {}", status.as_u16(), truncate_str_utf8(raw_body.trim(), 240)));
+            }
+            return serde_json::from_str::<Task>(&raw_body)
                 .map_err(|e| format!("Task parse error: {e}"));
         }
 
@@ -1235,9 +1256,14 @@ impl A2aClient {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
         let resp = req.send().await.map_err(|e| format!("HTTP error: {e}"))?;
-        let val: Value = resp
-            .json()
+        let status = resp.status();
+        let raw_body = crate::http_pool::read_bounded_text(resp, 8 * 1024 * 1024)
             .await
+            .map_err(|e| format!("HTTP read error: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("HTTP {}: {}", status.as_u16(), truncate_str_utf8(raw_body.trim(), 240)));
+        }
+        let val: Value = serde_json::from_str(&raw_body)
             .map_err(|e| format!("JSON-RPC parse error: {e}"))?;
         if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
             return Err(err["message"]
@@ -1404,9 +1430,15 @@ impl A2aHttpServer {
     ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
+        let bound_port = addr.port();
+        // REL-M03: 동시 연결 수 상한으로 리소스 고갈(connection flood)을 막는다.
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(64));
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(permit) = conn_sem.clone().acquire_owned().await else {
                     break;
                 };
                 let cards_c = cards.clone();
@@ -1415,7 +1447,8 @@ impl A2aHttpServer {
                 let handler_c = handler.clone();
                 let token_c = required_token.clone();
                 tokio::spawn(async move {
-                    let _ = handle_http_conn(stream, cards_c, def_c, store_c, handler_c, token_c).await;
+                    let _permit = permit;
+                    let _ = handle_http_conn(stream, bound_port, cards_c, def_c, store_c, handler_c, token_c).await;
                 });
             }
         });
@@ -1465,6 +1498,7 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
 
 async fn handle_http_conn(
     mut stream: TcpStream,
+    bound_port: u16,
     cards: Arc<Mutex<HashMap<String, AgentCard>>>,
     default_card: Arc<Mutex<AgentCard>>,
     store: A2aTaskStore,
@@ -1489,7 +1523,7 @@ async fn handle_http_conn(
                 if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                     header_end = Some(pos + 4);
                     let head_str = String::from_utf8_lossy(&buf[..pos]);
-                    content_length = head_str
+                    let raw_content_length = head_str
                         .lines()
                         .find_map(|line| {
                             let (k, v) = line.split_once(':')?;
@@ -1499,8 +1533,19 @@ async fn handle_http_conn(
                                 None
                             }
                         })
-                        .unwrap_or(0)
-                        .min(MAX_HTTP_BODY_BYTES);
+                        .unwrap_or(0);
+                    // REL-M03: Content-Length 가 상한을 넘으면 자르지 말고 즉시 413 으로 거절한다.
+                    if raw_content_length > MAX_HTTP_BODY_BYTES {
+                        return write_json_response(
+                            &mut stream,
+                            413,
+                            "Payload Too Large",
+                            &json!({ "error": "payload too large" }),
+                        )
+                        .await
+                        .map(|()| false);
+                    }
+                    content_length = raw_content_length;
                     is_chunked = head_str.lines().any(|line| {
                         let Some((k, v)) = line.split_once(':') else {
                             return false;
@@ -1578,11 +1623,13 @@ async fn handle_http_conn(
         None => &buf[he..buf.len().min(he + content_length)],
     };
 
-    // BUG-112: 이 서버는 127.0.0.1 에 열려 있다는 것만으로는 보호되지 않는다 — 같은 PC의 다른 브라우저
-    // 탭이 보통 HTML 요청으로 호출할 수 있다(드라이브-바이 CSRF/DNS 리바인딩). 외부 A2A 클라이언트는
-    // 브라우저가 아니므로 Origin 헤더를 보내지 않는다 — 그런 요청은 그대로 통과시키고, 브라우저가 보낸
-    // Origin 이 이 루프백 서버 자신이 아닐 때만 막는다.
-    if !origin_is_same_loopback_server_or_absent(&head_str) {
+    // SEC-M01: DNS 리바인딩 방어 — Host 헤더가 존재하면 루프백(127.0.0.1/localhost/[::1])이어야 한다.
+    if !host_header_is_loopback_or_absent(&head_str) {
+        return write_json_response(&mut stream, 403, "Forbidden", &json!({ "error": "invalid Host header" })).await;
+    }
+
+    // BUG-112 + SEC-M01: Origin 이 존재하면 이 루프백 서버 자신의 출처(호스트+포트)일 때만 허용한다.
+    if !origin_is_same_loopback_server_or_absent_for_port(&head_str, Some(bound_port)) {
         return write_json_response(&mut stream, 403, "Forbidden", &json!({ "error": "cross-origin request blocked" })).await;
     }
 
@@ -1641,6 +1688,31 @@ async fn handle_http_conn(
             Ok(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
             Err(e) => write_json_response(&mut stream, 409, "Conflict", &json!({ "error": e })).await,
         };
+    }
+
+    // REL-H07: 에이전트별 하위 경로(`/agents/{id}/tasks...`) HTTP+JSON(REST) 라우팅 지원.
+    // 전엔 `/agents/{id}/tasks/{tid}` GET 은 404, `:cancel` POST 는 JSON-RPC 폴백으로 떨어져 파싱 에러가 났다.
+    if let Some(rest) = path.strip_prefix("/agents/") {
+        if let Some((_aid, tail)) = rest.split_once('/') {
+            if method == "GET" && tail == "tasks" {
+                let list = store.list_tasks(&ListTasksRequest::default());
+                return write_json_response(&mut stream, 200, "OK", &json!(list)).await;
+            }
+            if method == "GET" && tail.starts_with("tasks/") {
+                let tid = tail.trim_start_matches("tasks/");
+                return match store.get_task(tid, None) {
+                    Some(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
+                    None => write_json_response(&mut stream, 404, "Not Found", &json!({ "error": "task not found" })).await,
+                };
+            }
+            if method == "POST" && tail.starts_with("tasks/") && tail.ends_with(":cancel") {
+                let tid = tail.trim_start_matches("tasks/").trim_end_matches(":cancel");
+                return match store.cancel_task(tid) {
+                    Ok(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
+                    Err(e) => write_json_response(&mut stream, 409, "Conflict", &json!({ "error": e })).await,
+                };
+            }
+        }
     }
 
     if method == "POST" && path == "/message:send" {
@@ -1842,26 +1914,66 @@ async fn handle_http_conn(
     .await
 }
 
+/// SEC-M01: DNS 리바인딩 방어 — `Host` 헤더가 있으면 루프백 호스트만 허용한다.
+fn host_header_is_loopback_or_absent(head_str: &str) -> bool {
+    let Some(host_val) = head_str.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("host").then(|| v.trim().to_string())
+    }) else {
+        return true;
+    };
+    let candidate = format!("http://{host_val}");
+    let Ok(parsed) = reqwest::Url::parse(&candidate) else {
+        return false;
+    };
+    matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
 /// 요청의 `Origin` 헤더가 없으면(브라우저가 아닌 보통의 A2A 클라이언트) 통과시키고, 있으면 그 출처의
-/// 호스트가 루프백(`127.0.0.1` · `localhost` · `[::1]`)일 때만 통과시킨다(BUG-112).
+/// 호스트가 루프백(`127.0.0.1` · `localhost` · `[::1]`)이고 포트도 일치할 때만 통과시킨다(BUG-112 + SEC-M01).
+#[cfg(test)]
 fn origin_is_same_loopback_server_or_absent(head_str: &str) -> bool {
+    origin_is_same_loopback_server_or_absent_for_port(head_str, None)
+}
+
+fn origin_is_same_loopback_server_or_absent_for_port(head_str: &str, expected_port: Option<u16>) -> bool {
     let Some(origin) = head_str.lines().find_map(|line| {
         let (k, v) = line.split_once(':')?;
         k.trim().eq_ignore_ascii_case("origin").then(|| v.trim().to_string())
     }) else {
         return true;
     };
-    let host = origin
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split(['/', ':'])
-        .next()
-        .unwrap_or("");
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+    let Ok(parsed) = reqwest::Url::parse(&origin) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+        return false;
+    }
+    if let Some(port) = expected_port {
+        if parsed.port_or_known_default() != Some(port) {
+            return false;
+        }
+    }
+    true
 }
 
-/// `Authorization: Bearer <token>` 헤더가 정확히 일치하는가(BUG-112). 대소문자 구분 없이 헤더
-/// 이름을 찾고, 값은 그대로(토큰은 대소문자 구분) 비교한다.
+/// 상수 시간 바이트 비교(타이밍 사이드채널 방지).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let len_eq = a.len() == b.len();
+    let max_len = a.len().max(b.len());
+    let mut diff = 0u8;
+    for i in 0..max_len {
+        let ab = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= ab ^ bb;
+    }
+    len_eq && diff == 0
+}
+
+/// `Authorization: Bearer <token>` 헤더가 정확히 일치하는가(BUG-112 + SEC-M01).
 fn bearer_token_matches(head_str: &str, token: &str) -> bool {
     head_str
         .lines()
@@ -1870,7 +1982,7 @@ fn bearer_token_matches(head_str: &str, token: &str) -> bool {
             k.trim().eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
         })
         .and_then(|v| v.strip_prefix("Bearer ").map(str::to_string))
-        .is_some_and(|got| got == token)
+        .is_some_and(|got| constant_time_eq(got.as_bytes(), token.as_bytes()))
 }
 
 async fn write_json_response(
@@ -1884,8 +1996,14 @@ async fn write_json_response(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.shutdown().await
+    // REL-M03: 느린 피어에 대한 응답 쓰기가 무기한 멈추지 않도록 10초 제한을 건다.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        stream.write_all(resp.as_bytes()).await?;
+        stream.shutdown().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "response write timed out"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2296,5 +2414,57 @@ mod tests {
         assert_eq!(decode_chunked_body(raw).unwrap().unwrap(), b"hello world");
         assert!(decode_chunked_body(b"5\r\nhel").unwrap().is_none());
         assert!(decode_chunked_body(b"ZZZ\r\nbad\r\n0\r\n\r\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn sec_m01_and_rel_h07_host_rebinding_413_and_agent_scoped_rest_routes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let store = A2aTaskStore::new();
+        let created = store.create_task(Some("t-rest-1"), None, Message::user_text("hi", None), None);
+        let def_card = Arc::new(Mutex::new(AgentCard::default()));
+        let cards = Arc::new(Mutex::new(HashMap::new()));
+        let handler: A2aMessageHandler = Arc::new(move |_aid, req| {
+            Box::pin(async move { Ok(SendMessageResponse::from_task(A2aTaskStore::new().create_task(None, None, req.message, None))) })
+        });
+        let (addr, server_handle) = A2aHttpServer::bind(
+            "127.0.0.1:0",
+            cards,
+            def_card,
+            store.clone(),
+            handler,
+            Arc::new(Mutex::new(None)),
+        )
+        .await
+        .unwrap();
+
+        let send = |req: String| async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        };
+
+        // SEC-M01: DNS rebinding Host 차단 (403)
+        let rebind = send("GET /tasks HTTP/1.1\r\nHost: evil.rebind.example:18790\r\nConnection: close\r\n\r\n".to_string()).await;
+        assert!(rebind.starts_with("HTTP/1.1 403"), "DNS rebinding Host must be blocked: {rebind}");
+
+        // REL-M03: 초과 Content-Length 즉시 413 거절
+        let huge = send(format!("POST /message:send HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n")).await;
+        assert!(huge.starts_with("HTTP/1.1 413"), "oversized Content-Length must return 413: {huge}");
+
+        // REL-H07: /agents/{aid}/tasks/{tid} GET 및 :cancel POST 지원
+        let got = send(format!("GET /agents/reviewer/tasks/{} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n", created.id)).await;
+        assert!(got.starts_with("HTTP/1.1 200") && got.contains("t-rest-1"), "agent-scoped GET failed: {got}");
+        let canceled = send(format!("POST /agents/reviewer/tasks/{}:cancel HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", created.id)).await;
+        assert!(canceled.starts_with("HTTP/1.1 200") && canceled.contains("TASK_STATE_CANCELED"), "agent-scoped cancel failed: {canceled}");
+
+        // REL-M03: 이미 취소된 태스크는 update_status(Completed) 로 덮어쓰지 않는다.
+        let after = store.update_status(&created.id, TaskState::Completed, Some("late")).unwrap();
+        assert_eq!(after.status.state, TaskState::Canceled);
+
+        server_handle.abort();
     }
 }

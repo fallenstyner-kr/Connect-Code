@@ -496,6 +496,19 @@ fn workspace_items(workspace: &Path, settings: &crate::config::Settings) -> Vec<
 
 /// `/hooks trust | pending | untrust` — 대화형 화면이 없는 곳에서 확인하고 승인하는 길.
 pub fn slash_trust(workspace: &Path, settings: &crate::config::Settings, sub: &str) -> Value {
+    let mut reply = slash_trust_reply(workspace, settings, sub);
+    // 읽지 못한 agents_config.json 은 승인 항목에 나타나지 않으므로 이유를 함께 알린다.
+    if let Some(warning) = crate::agent_manager::load_existing_agents_config_with_warning(workspace).1 {
+        for key in ["text", "message"] {
+            if let Some(text) = reply[key].as_str() {
+                reply[key] = json!(format!("{text}\n\n{warning}"));
+            }
+        }
+    }
+    reply
+}
+
+fn slash_trust_reply(workspace: &Path, settings: &crate::config::Settings, sub: &str) -> Value {
     let mut store = ExecTrust::load();
     if sub == "untrust" {
         let removed = store.untrust_workspace(workspace);

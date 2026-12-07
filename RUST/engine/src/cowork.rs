@@ -40,27 +40,44 @@ impl CoworkResult {
 // ---------------------------------------------------------------- zip 헬퍼
 
 fn read_zip(path: &Path) -> Result<HashMap<String, String>, String> {
+    // 압축 폭탄만 막는 상한 — 6만 행 시트 하나가 풀면 30MB 쯤이다.
+    const MAX_ZIP_ENTRIES: usize = 20_000;
+    const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!("archive exceeds max entry count ({MAX_ZIP_ENTRIES})"));
+    }
     let mut out = HashMap::new();
+    let mut total_bytes = 0u64;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().to_string();
         if name.ends_with('/') {
             continue;
         }
-        let mut buf = String::new();
-        use std::io::Read;
-        // 전체점검 QA(2026-12-04): `office.rs::read_zip`(같은 zip+xml 방식, "중복" 구현)는 이미 이진
-        // 부품(썸네일·미디어 등)을 조용히 건너뛰는데, 이 복사본은 안 그래서 첫 이진 엔트리에서
-        // 전체 아카이브 읽기가 바로 실패했다 — 썸네일이 포함된 흔한 python-docx 기본 출력도
-        // 읽지 못했다. XML/rels 가 아니면 디코딩 실패를 그냥 건너뛴다(XML 이 깨졌으면 알린다).
-        if let Err(e) = entry.read_to_string(&mut buf) {
-            if name.ends_with(".xml") || name.ends_with(".rels") {
-                return Err(format!("unreadable entry {name}: {e}"));
-            }
+        let lower = name.to_ascii_lowercase();
+        if !(lower.ends_with(".xml") || lower.ends_with(".rels")) {
             continue;
         }
+        if entry.size() > MAX_ENTRY_BYTES {
+            return Err(format!("archive entry {name} exceeds size limit"));
+        }
+        use std::io::Read;
+        let mut raw = Vec::new();
+        entry
+            .take(MAX_ENTRY_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("unreadable entry {name}: {e}"))?;
+        if raw.len() as u64 > MAX_ENTRY_BYTES {
+            return Err(format!("archive entry {name} exceeds decompressed size limit"));
+        }
+        total_bytes = total_bytes.saturating_add(raw.len() as u64);
+        if total_bytes > MAX_TOTAL_BYTES {
+            return Err("archive exceeds total decompressed size limit".to_string());
+        }
+        let buf = String::from_utf8(raw).map_err(|e| format!("unreadable entry {name}: {e}"))?;
         out.insert(name, buf);
     }
     Ok(out)
@@ -978,13 +995,18 @@ pub fn image_create(
     }
 }
 
-/// PNG 메타데이터 읽기 — IHDR 에서 width/height/bitdepth/colortype.
+/// PNG 메타데이터 읽기 — IHDR 에서 width/height/bitdepth/colortype (SEC-H10: 26바이트 헤더만 읽고 OOB 패닉 방지).
 pub fn image_read(path: &Path) -> CoworkResult {
-    let raw = match std::fs::read(path) {
-        Ok(r) => r,
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) => return CoworkResult::err(e.to_string()),
     };
-    if raw.len() < 24 || &raw[0..8] != &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+    let mut raw = Vec::with_capacity(26);
+    if let Err(e) = file.take(26).read_to_end(&mut raw) {
+        return CoworkResult::err(e.to_string());
+    }
+    if raw.len() < 26 || &raw[0..8] != &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
         return CoworkResult::err("not a PNG: bad signature");
     }
     // IHDR: offset 8=IHDR, 16..20=width, 20..24=height, 24=bitdepth, 25=colortype.

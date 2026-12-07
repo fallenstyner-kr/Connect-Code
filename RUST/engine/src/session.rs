@@ -280,18 +280,22 @@ fn base_name(path: &str) -> String {
     }
 }
 
+/// 이 작업공간의 사용자 공용 상태 디렉터리(`%USERPROFILE%/Connect Code/workspaces/<slug>-<key>`).
+pub fn workspace_dir(workspace_path: &str) -> PathBuf {
+    let key = workspace_key(workspace_path);
+    let slug = workspace_slug(workspace_path);
+    data_root()
+        .join("workspaces")
+        .join(format!("{slug}-{key}"))
+}
+
 /// 이 작업공간의 세션 파일 경로.
 pub fn session_file_for(workspace: &Option<PathBuf>) -> PathBuf {
     let ws = workspace
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| data_root().join("no-solution").to_string_lossy().into_owned());
-    let key = workspace_key(&ws);
-    let slug = workspace_slug(&ws);
-    data_root()
-        .join("workspaces")
-        .join(format!("{slug}-{key}"))
-        .join("session.json")
+    workspace_dir(&ws).join("session.json")
 }
 
 /// `--session` 이 없으면 쓰는 기본 세션 파일.

@@ -734,12 +734,14 @@ impl Provider {
             .and_then(|v| v.as_u64())
             .filter(|&v| v >= 1_000)
             .unwrap_or_else(|| self.settings.request_timeout_ms.max(1_000));
+        // REL-M08: SSE keep-alive 주석이 stream_timeout 을 무한 연장하지 않도록 기본 상한(30분) 적용.
         let max_lifetime_ms = self
             .settings
             .raw
             .pointer("/runtime/streamMaxLifetimeMs")
             .and_then(|v| v.as_u64())
-            .filter(|&v| v >= 1_000);
+            .filter(|&v| v >= 1_000)
+            .or(Some(1_800_000));
         let mut upstream_wait_elapsed = std::time::Duration::ZERO;
         // SSE 를 **바이트 스트림**으로 읽는다 (L-03) — 줄이 오면 즉시 처리하고
         // 텍스트 조각은 렌더러로 바로 넘긴다.
@@ -1116,12 +1118,14 @@ impl Provider {
             .and_then(|v| v.as_u64())
             .filter(|&v| v >= 1_000)
             .unwrap_or_else(|| self.settings.request_timeout_ms.max(1_000));
+        // REL-M08: SSE keep-alive 주석이 stream_timeout 을 무한 연장하지 않도록 기본 상한(30분) 적용.
         let max_lifetime_ms = self
             .settings
             .raw
             .pointer("/runtime/streamMaxLifetimeMs")
             .and_then(|v| v.as_u64())
-            .filter(|&v| v >= 1_000);
+            .filter(|&v| v >= 1_000)
+            .or(Some(1_800_000));
         let mut upstream_wait_elapsed = std::time::Duration::ZERO;
         loop {
             if *cancel.borrow() {

@@ -514,9 +514,13 @@ where
     // 바꾸는 파일은 백업 폴더로 옮겨 두고 쓴다 — 중간에 실패하면 옛 설치 그대로 되돌린다.
     let mut swap = FileSwap::new(&opts.install_dir);
     let written = (|| -> Result<(), String> {
+        // SEC-L03: 설치 ZIP 압축 해제 시 단일 파일/전체 압축 해제 크기 상한 적용(Zip-Bomb 방어).
+        const MAX_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+        const MAX_TOTAL_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+        let mut total_extracted: u64 = 0;
         let mut installed_files: Vec<String> = Vec::new();
         for idx in 0..archive.len() {
-            let mut file = archive.by_index(idx).map_err(|e| e.to_string())?;
+            let file = archive.by_index(idx).map_err(|e| e.to_string())?;
             let rel = sanitize_zip_rel_path(file.name())?;
             if rel.as_os_str().is_empty() {
                 continue;
@@ -526,7 +530,22 @@ where
             } else {
                 let dest = swap.prepare(&rel)?;
                 let mut out = File::create(&dest).map_err(|e| file_error("write", &dest, &e))?;
-                std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
+                let mut limited = std::io::Read::take(file, MAX_SINGLE_FILE_BYTES + 1);
+                let copied = std::io::copy(&mut limited, &mut out).map_err(|e| e.to_string())?;
+                if copied > MAX_SINGLE_FILE_BYTES {
+                    return Err(format!(
+                        "설치 아카이브 항목 '{}' 이 단일 파일 상한({} MiB)을 초과했습니다.",
+                        rel.display(),
+                        MAX_SINGLE_FILE_BYTES / (1024 * 1024)
+                    ));
+                }
+                total_extracted = total_extracted.saturating_add(copied);
+                if total_extracted > MAX_TOTAL_EXTRACT_BYTES {
+                    return Err(format!(
+                        "설치 아카이브 전체 해제 크기가 상한({} MiB)을 초과했습니다.",
+                        MAX_TOTAL_EXTRACT_BYTES / (1024 * 1024)
+                    ));
+                }
                 installed_files.push(rel.to_string_lossy().replace('\\', "/"));
             }
             let pct = 10 + (((idx + 1) * 65) / total) as u32;
@@ -816,16 +835,33 @@ fn hide_console(cmd: &mut std::process::Command) {
 fn hide_console(_cmd: &mut std::process::Command) {}
 
 #[cfg(windows)]
+fn system_powershell_exe() -> PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let p = PathBuf::from(root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if p.is_file() { p } else { PathBuf::from("powershell.exe") }
+}
+
+#[cfg(windows)]
+fn system_reg_exe() -> PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let p = PathBuf::from(root).join("System32").join("reg.exe");
+    if p.is_file() { p } else { PathBuf::from("reg.exe") }
+}
+
+#[cfg(windows)]
 fn schedule_self_cleanup(dir: &Path) {
-    let uninst = dir.join("Uninstall.exe").to_string_lossy().replace('\'', "''");
-    let escaped_dir = dir.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "for ($i = 0; $i -lt 10; $i++) {{ Start-Sleep -Milliseconds 350; if (Test-Path -LiteralPath '{uninst}') {{ Remove-Item -LiteralPath '{uninst}' -Force -ErrorAction SilentlyContinue }}; if (-not (Test-Path -LiteralPath '{uninst}')) {{ break }} }}; \
-         if ((Test-Path -LiteralPath '{escaped_dir}') -and ((Get-ChildItem -LiteralPath '{escaped_dir}' -Force | Measure-Object).Count -eq 0)) {{ Remove-Item -LiteralPath '{escaped_dir}' -Force -ErrorAction SilentlyContinue }}"
-    );
-    let mut cmd = std::process::Command::new("powershell.exe");
+    // SEC-H11: CWE-427 절대경로 + 환경변수 전달로 PowerShell 따옴표/스마트 따옴표 인젝션 원천 차단.
+    let script = "for ($i = 0; $i -lt 10; $i++) { Start-Sleep -Milliseconds 350; if (Test-Path -LiteralPath $env:CC_UNINST) { Remove-Item -LiteralPath $env:CC_UNINST -Force -ErrorAction SilentlyContinue }; if (-not (Test-Path -LiteralPath $env:CC_UNINST)) { break } }; \
+         if ((Test-Path -LiteralPath $env:CC_DIR) -and ((Get-ChildItem -LiteralPath $env:CC_DIR -Force | Measure-Object).Count -eq 0)) { Remove-Item -LiteralPath $env:CC_DIR -Force -ErrorAction SilentlyContinue }";
+    let mut cmd = std::process::Command::new(system_powershell_exe());
     hide_console(&mut cmd);
     cmd.current_dir(std::env::temp_dir());
+    cmd.env("CC_UNINST", dir.join("Uninstall.exe"));
+    cmd.env("CC_DIR", dir);
     cmd.args([
         "-NoProfile",
         "-ExecutionPolicy",
@@ -833,7 +869,7 @@ fn schedule_self_cleanup(dir: &Path) {
         "-WindowStyle",
         "Hidden",
         "-Command",
-        &script,
+        script,
     ]);
     let _ = cmd.spawn();
 }
@@ -865,25 +901,21 @@ fn ps_create_lnk(lnk: &Path, target: &Path, args: &str, workdir: &Path) -> Resul
     if let Some(p) = lnk.parent() {
         fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    let q = |s: &str| s.replace('\'', "''");
-    let script = format!(
-        "$ws = New-Object -ComObject WScript.Shell; \
-         $s = $ws.CreateShortcut('{}'); \
-         $s.TargetPath = '{}'; \
-         $s.Arguments = '{}'; \
-         $s.WorkingDirectory = '{}'; \
-         $s.IconLocation = '{},0'; \
-         $s.Save()",
-        q(&lnk.to_string_lossy()),
-        q(&target.to_string_lossy()),
-        q(args),
-        q(&workdir.to_string_lossy()),
-        q(&target.to_string_lossy())
-    );
-    let mut cmd = std::process::Command::new("powershell.exe");
+    let script = "$ws = New-Object -ComObject WScript.Shell; \
+         $s = $ws.CreateShortcut($env:CC_LNK); \
+         $s.TargetPath = $env:CC_TARGET; \
+         $s.Arguments = $env:CC_ARGS; \
+         $s.WorkingDirectory = $env:CC_WORKDIR; \
+         $s.IconLocation = ($env:CC_TARGET + ',0'); \
+         $s.Save()";
+    let mut cmd = std::process::Command::new(system_powershell_exe());
     hide_console(&mut cmd);
+    cmd.env("CC_LNK", lnk)
+        .env("CC_TARGET", target)
+        .env("CC_ARGS", args)
+        .env("CC_WORKDIR", workdir);
     let out = cmd
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -939,13 +971,11 @@ fn shortcut_belongs_to(lnk: &Path, dir: &Path) -> bool {
     if !lnk.is_file() {
         return false;
     }
-    let script = format!(
-        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (New-Object -ComObject WScript.Shell).CreateShortcut('{}').TargetPath",
-        lnk.to_string_lossy().replace('\'', "''")
-    );
-    let mut cmd = std::process::Command::new("powershell.exe");
+    let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (New-Object -ComObject WScript.Shell).CreateShortcut($env:CC_LNK).TargetPath";
+    let mut cmd = std::process::Command::new(system_powershell_exe());
     hide_console(&mut cmd);
-    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+    cmd.env("CC_LNK", lnk);
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
         .output()
         .map(|out| out.status.success() && points_into(&String::from_utf8_lossy(&out.stdout), dir))
         .unwrap_or(false)
@@ -976,7 +1006,7 @@ fn remove_start_menu_shortcuts(install_dir: &Path) {
 
 #[cfg(windows)]
 fn run_reg(args: &[&str]) -> Result<(), String> {
-    let mut cmd = std::process::Command::new("reg.exe");
+    let mut cmd = std::process::Command::new(system_reg_exe());
     hide_console(&mut cmd);
     let out = cmd.args(args).output().map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -1017,7 +1047,7 @@ fn register_uninstall_entry(install_dir: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn remove_uninstall_entry(install_dir: &Path) {
-    let mut cmd = std::process::Command::new("reg.exe");
+    let mut cmd = std::process::Command::new(system_reg_exe());
     hide_console(&mut cmd);
     let registered_here = cmd
         .args(["query", UNINSTALL_REG_KEY, "/v", "InstallLocation"])
@@ -1053,7 +1083,7 @@ pub fn detect_webview2_version() -> Option<String> {
         r"HKCU\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
     ];
     for key in keys {
-        let mut cmd = std::process::Command::new("reg.exe");
+        let mut cmd = std::process::Command::new(system_reg_exe());
         hide_console(&mut cmd);
         if let Ok(out) = cmd.args(["query", key, "/v", "pv"]).output() {
             if out.status.success() {
@@ -1339,18 +1369,16 @@ mod win_gui {
     }
 
     fn browse_folder_dialog(initial: &str) -> Option<String> {
-        let q = initial.replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
              $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.SelectedPath = '{q}'; \
+             $d.SelectedPath = $env:CC_INIT_DIR; \
              $d.Description = '폴더를 선택하세요'; \
-             if ($d.ShowDialog() -eq 'OK') {{ [Console]::WriteLine($d.SelectedPath) }}"
-        );
-        let mut cmd = std::process::Command::new("powershell.exe");
+             if ($d.ShowDialog() -eq 'OK') { [Console]::WriteLine($d.SelectedPath) }";
+        let mut cmd = std::process::Command::new(super::system_powershell_exe());
         hide_console(&mut cmd);
+        cmd.env("CC_INIT_DIR", initial);
         let out = cmd
-            .args(["-STA", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .args(["-STA", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
             .output()
             .ok()?;
         if !out.status.success() {
@@ -1774,6 +1802,20 @@ mod win_gui {
     }
 }
 
+#[cfg(windows)]
+fn attach_parent_console() {
+    extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    // SAFETY: 부모 콘솔에 붙는 호출 — 콘솔이 없으면 실패하고 아무 일도 없다.
+    unsafe {
+        let _ = AttachConsole(0xFFFF_FFFF);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let exe_path = std::env::current_exe().ok();
@@ -1785,6 +1827,7 @@ fn main() {
     let opts = match parse_args(&args, exe_name) {
         Ok(o) => o,
         Err(e) => {
+            attach_parent_console();
             eprintln!("connect-installer error: {e}");
             std::process::exit(2);
         }
@@ -1792,15 +1835,7 @@ fn main() {
 
     match &opts.action {
         Action::Help => {
-            #[cfg(windows)]
-            {
-                extern "system" {
-                    fn AttachConsole(dwProcessId: u32) -> i32;
-                }
-                unsafe {
-                    let _ = AttachConsole(0xFFFF_FFFF);
-                }
-            }
+            attach_parent_console();
             println!(
                 "Connect Code Installer v{APP_VERSION}\n\n\
                  Usage:\n  \
@@ -1811,12 +1846,14 @@ fn main() {
             std::process::exit(0);
         }
         Action::Pack { stub, source, out } => {
+            attach_parent_console();
             if let Err(e) = build_self_extracting_installer(stub, source, out) {
                 eprintln!("pack error: {e}");
                 std::process::exit(1);
             }
         }
         Action::SilentInstall => {
+            attach_parent_console();
             let Some(cur) = exe_path.as_deref() else {
                 eprintln!("cannot locate current executable");
                 std::process::exit(1);
@@ -1843,6 +1880,7 @@ fn main() {
         }
         Action::Uninstall { silent } => {
             if *silent {
+                attach_parent_console();
                 if let Err(e) = uninstall_dir(&opts, |_p, _m| {}) {
                     eprintln!("uninstall error: {e}");
                     std::process::exit(1);

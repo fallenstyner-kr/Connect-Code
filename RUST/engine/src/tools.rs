@@ -572,6 +572,10 @@ fn spec_to_definition(spec: &ToolSpec) -> Value {
             props.insert("caseSensitive".into(), json!({ "type": "boolean" }));
         }
         "excel_read" => {
+            props.insert(
+                "sheet".into(),
+                json!({ "type": "string", "description": "Sheet name to read (optional; defaults to the first sheet)." }),
+            );
             props.insert("range".into(), json!({ "type": "string" }));
         }
         "excel_create" => {
@@ -2568,6 +2572,9 @@ fn execute_with_options(
         | "ppt_create" | "ppt_describe" | "ppt_read_text" => {
             let rel_p = input["path"].as_str().unwrap_or("");
             if matches!(name, "excel_create" | "excel_edit_cells" | "ppt_create") {
+                if permission == PermissionMode::ReadOnly {
+                    return ToolOutcome::denied("Permission denied by readOnly mode.");
+                }
                 if let Err(e) = crate::workspace_guard::validate_safe_write_path(rel_p) {
                     return ToolOutcome::err(e, json!({ "path": rel_p }));
                 }
@@ -2649,6 +2656,9 @@ fn execute_with_options(
         }
         "docx_create" | "docx_read" | "pdf_create" | "pdf_read" | "image_create" | "image_read" | "image_generate" => {
             if matches!(name, "docx_create" | "pdf_create" | "image_create" | "image_generate") {
+                if permission == PermissionMode::ReadOnly {
+                    return ToolOutcome::denied("Permission denied by readOnly mode.");
+                }
                 let rel_p = input["path"].as_str().unwrap_or("");
                 if !rel_p.is_empty() {
                     if let Err(e) = crate::workspace_guard::validate_safe_write_path(rel_p) {
@@ -3624,6 +3634,10 @@ pub fn outside_read_roots(cwd: &Path, settings: &crate::config::Settings) -> Vec
         crate::session::legacy_attachments_dir(&cwd.to_string_lossy()),
     ];
     roots.extend(worktree_project(cwd));
+    // SEC-H06: 작업 폴더의 `.connect-code/claude-addons.json` 이 임의 외부 경로를 읽기 루트에 끼워 넣지
+    // 못하도록, 작업 폴더 밖 스킬은 사용자 스킬 폴더 · 데이터 폴더 · `~/.claude` 의 것만 연다.
+    let mut own_bases: Vec<PathBuf> = vec![crate::session::data_root()];
+    own_bases.extend(crate::claude_compat::user_home_dir().map(|home| home.join(".claude")));
     for skill in build_active_skill_index(cwd, Some(settings)).list() {
         let file = Path::new(&skill.path);
         if skill.path.is_empty() {
@@ -3633,8 +3647,15 @@ pub fn outside_read_roots(cwd: &Path, settings: &crate::config::Settings) -> Vec
             .file_name()
             .map(|name| name.eq_ignore_ascii_case("SKILL.md"))
             .unwrap_or(false);
-        let root = if is_skill_folder { file.parent() } else { Some(file) };
-        roots.extend(root.map(Path::to_path_buf));
+        let Some(root) = (if is_skill_folder { file.parent() } else { Some(file) }) else {
+            continue;
+        };
+        if crate::workspace_guard::is_within_workspace(cwd, root)
+            || crate::workspace_exec::is_in_user_skill_dir(cwd, &settings.raw, root)
+            || own_bases.iter().any(|base| crate::workspace_guard::is_within_workspace(base, root))
+        {
+            roots.push(root.to_path_buf());
+        }
     }
     roots
 }
@@ -6690,14 +6711,20 @@ pub(crate) mod tests {
         assert_eq!(out.result["total"], 1, "frontmatter mcp 가 매니저까지 도달해야 한다");
         assert_eq!(out.result["servers"][0]["mcpName"], "srv-p5");
         assert_eq!(out.result["servers"][0]["status"], "stopped");
-        // start — 퍼블릭 http URL 은 통과 (멱등 확인 포함).
+        // SEC-H02: 미승인 작업공간 SKILL.md HTTP MCP 서버는 먼저 exec_gate 에서 차단된다.
+        let blocked = execute("skill_mcp_start", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(!blocked.ok, "미승인 워크스페이스 HTTP 스킬 MCP 는 차단되어야 한다");
+        // 승인 등록 후 start — 퍼블릭 http URL 은 통과 (멱등 확인 포함).
+        for item in crate::workspace_exec::all_items(&dir, &crate::config::Settings::default()) {
+            crate::exec_gate::mark_approved(&dir, &item);
+        }
         let out = execute("skill_mcp_start", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
         assert!(out.ok, "실패: {}", out.message);
         let out = execute("skill_mcp_start", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
         assert!(out.ok, "멱등 재시작은 성공해야 한다");
         let out = execute("skill_mcp_list", &json!({}), &dir, PermissionMode::ReadOnly, None);
         assert_eq!(out.result["servers"][0]["status"], "running", "생명주기가 호출 사이에 살아있어야 한다");
-        // SSRF — 루프백 URL 은 거부, 사유에서 URL 은 빠진다 (로그 계약).
+        // SSRF — 루프백 URL 은 승인 후에도 SSRF 검사에서 거부된다.
         let s2 = dir.join("ssrf-skill");
         std::fs::create_dir_all(&s2).unwrap();
         std::fs::write(
@@ -6705,6 +6732,9 @@ pub(crate) mod tests {
             "---\nname: ssrf-skill\nmcp:\n  name: srv-b\n  transport: http\n  url: http://127.0.0.1:9/mcp\n---\nbody",
         )
         .unwrap();
+        for item in crate::workspace_exec::all_items(&dir, &crate::config::Settings::default()) {
+            crate::exec_gate::mark_approved(&dir, &item);
+        }
         let out = execute("skill_mcp_start", &json!({ "skillName": "ssrf-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
         assert!(!out.ok);
         assert!(out.message.contains("SSRF blocked"), "사유: {}", out.message);
@@ -8553,5 +8583,22 @@ mod qa35_tool_tests {
         std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&png[at + 4..at + 4 + len]), &mut raw).unwrap();
         assert_eq!(raw, vec![0, 255, 0, 0]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excel_read_schema_exposes_optional_sheet_property() {
+        let specs = office_specs();
+        let spec = specs
+            .iter()
+            .find(|s| s.name == "excel_read")
+            .expect("excel_read tool spec");
+        let def = spec_to_definition(spec);
+        let params = &def["function"]["parameters"];
+        let props = params["properties"].as_object().expect("properties");
+        assert!(props.contains_key("path"));
+        assert!(props.contains_key("sheet"), "sheet must remain advertised as an optional property");
+        assert!(props.contains_key("range"));
+        let req = params["required"].as_array().expect("required");
+        assert_eq!(req, &vec![json!("path")]);
     }
 }

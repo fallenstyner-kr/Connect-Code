@@ -599,6 +599,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         crate::mcp_host::use_host(dir.clone());
     }
     let mut mcp_revision = 0u64;
+    // 연결에 실패한 서버는 이후 지시에서 다시 시도한다(`mcp::McpRetry`).
+    let mut mcp_retry = crate::mcp::McpRetry::default();
+    let mut mcp_turn = 0u64;
     let mut mcp_told: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // 전체점검 QA(2026-12-04): `agents_config.json`의 `a2a.localServerEnabled`/포트/`requireToken`
     // 은 승인 카드까지는 뜨지만(`workspace_exec::agents_item`), 실제로 서버를 띄우는 코드가
@@ -1136,9 +1139,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // 응답 없는 서버는 시간 초과까지 기다리게 되므로, 무엇을 기다리는지와 실패를 알린다.
         let hosted = crate::mcp_host::hosted();
         let revision = crate::mcp_host::revision();
+        mcp_turn += 1;
         if mcp_opt.is_none() || revision != mcp_revision {
             mcp_revision = revision;
             mcp_defs.clear();
+            mcp_retry.clear();
             let mut manager = McpManager::from_settings_and_workspace(&settings.raw, &cwd);
             // 작업 폴더가 정의한 서버는 띄우기 전에 승인을 받는다. 앱이 띄우는 실행에서는 앱이 받는다.
             let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
@@ -1185,14 +1190,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 .await
                 .expect("mcp connect task");
                 manager = manager_back;
+                if enabled && !hosted && conn_res.is_err() {
+                    mcp_retry.failed(&name, mcp_turn);
+                }
                 match conn_res {
                     Ok(()) => {
                         if let Some(lc) = manager.lifecycles.get(&name) {
-                            // 같은 서버 안에서 이름이 뭉개지는 도구가 있으면 번호로 구분한다(BUG-105).
-                            for (nm, t) in crate::mcp::bridge_tool_names(&name, &lc.tools).into_iter().zip(&lc.tools) {
-                                mcp_defs.push(crate::mcp::bridge_definition_named(&nm, &name, t));
-                            }
-                            let _ = executor.register_mcp(&name, &lc.tools);
+                            add_mcp_server_tools(&mut executor, &mut mcp_defs, &name, &lc.tools);
                         }
                     }
                     Err(e) if enabled && hosted => {
@@ -1226,6 +1230,52 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
             }
             mcp_opt = Some(manager);
+        } else if !hosted && !mcp_retry.is_empty() {
+            let due = mcp_retry.due(mcp_turn);
+            if !due.is_empty() {
+                let mut manager = mcp_opt.take().expect("재시도 대상이 있으면 관리자도 있다");
+                // 그 사이 설정에서 끄거나 지운 서버는 다시 띄우지 않는다.
+                let current = McpManager::from_settings_and_workspace(&settings.raw, &cwd);
+                for name in due {
+                    let wanted = current.configs().iter().any(|c| c.name == name && c.enabled)
+                        && manager.configs().iter().any(|c| c.name == name && c.enabled);
+                    if !wanted {
+                        mcp_retry.forget(&name);
+                        continue;
+                    }
+                    renderer.event(&json!({
+                        "type": "userMessage",
+                        "event": { "message": crate::i18n::tr(&format!("MCP 서버 '{name}' 에 다시 연결하는 중입니다…"), &format!("Reconnecting to MCP server '{name}'…")), "level": "info" },
+                    }));
+                    let (manager_back, conn_res) = tokio::task::spawn_blocking({
+                        let name_c = name.clone();
+                        let cwd_c = cwd.clone();
+                        move || {
+                            let r = manager.connect(&name_c, &cwd_c);
+                            (manager, r)
+                        }
+                    })
+                    .await
+                    .expect("mcp reconnect task");
+                    manager = manager_back;
+                    match conn_res {
+                        Ok(()) => {
+                            mcp_retry.forget(&name);
+                            if let Some(lc) = manager.lifecycles.get(&name) {
+                                add_mcp_server_tools(&mut executor, &mut mcp_defs, &name, &lc.tools);
+                            }
+                        }
+                        Err(e) => {
+                            mcp_retry.failed(&name, mcp_turn);
+                            renderer.event(&json!({
+                                "type": "userMessage",
+                                "event": { "message": crate::i18n::tr(&format!("MCP 서버 '{name}' 에 아직 연결하지 못했습니다: {}", e.msg()), &format!("Still cannot connect to MCP server '{name}': {}", e.msg())), "level": "warning" },
+                            }));
+                        }
+                    }
+                }
+                mcp_opt = Some(manager);
+            }
         }
         let mcp = mcp_opt.as_mut().expect("MCP 관리자는 바로 위에서 만든다");
 
@@ -1290,7 +1340,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // 수명 동안만 유지(세션 중 설정 변경 반영은 다음 라운드 과제로 남긴다).
         if local_a2a_handle.is_none() && !crate::mcp_host::hosted() {
             if let Some(cfg) = existing_am_cfg.as_ref().filter(|c| c.a2a.local_server_enabled) {
-                match start_local_a2a_server(cfg, &cwd).await {
+                match start_local_a2a_server(cfg, &settings, &cwd).await {
                     Ok((addr, handle)) => {
                         local_a2a_handle = Some(handle);
                         renderer.event(&json!({
@@ -1379,9 +1429,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 if !cfg.main_agent.server.model_id.trim().is_empty() {
                     ms.model = cfg.main_agent.server.model_id.trim().to_string();
                 }
-                if let Some(k) = crate::agent_manager::resolve_api_key(&cfg.main_agent.server.api_key_ref, &cwd) {
-                    ms.api_key = Some(k);
-                }
+                ms.api_key = cfg.main_agent.server.effective_api_key(&cwd);
                 ms.temperature = cfg.main_agent.server.temperature;
                 ms.top_p = Some(cfg.main_agent.server.top_p);
                 ms.max_tokens = cfg.main_agent.server.max_tokens.max(128);
@@ -1426,6 +1474,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 "message": crate::i18n::tr("오케스트레이터 실행 시작", "Orchestration started"),
             }));
             // 1) ALWAYS_ON (PRE_PROCESS) — 메인 LLM 호출 전 선행 실행.
+            let pre_watch = AbortWatch::spawn(&control_file, &cancel_tx);
             let pre_results = crate::agent_manager::run_stage_sub_agents_with_cancel(
                 crate::agent_manager::ExecutionStage::PreProcess,
                 cfg,
@@ -1450,6 +1499,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 },
             )
             .await;
+            drop(pre_watch);
             if *cancel_rx.borrow() {
                 stop_reason = "aborted".to_string();
                 break 'outer;
@@ -2205,6 +2255,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     "errorSummary": format!("{} ({:.1}s 후 재시도)", e, delay as f64 / 1000.0),
                                 },
                             }));
+                            let _retry_watch = AbortWatch::spawn(&control_file, &cancel_tx);
                             let mut rx = cancel_rx.clone();
                             let cancelled = if *rx.borrow_and_update() {
                                 true
@@ -2777,23 +2828,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     "message": crate::i18n::tr(&format!("AUTO 위임 병렬 실행 중 ({})", sub.server.model_id), &format!("Delegated (AUTO) parallel run in progress ({})", sub.server.model_id)),
                                 }));
                             }
-                            let poll_ctl = control_file.clone();
-                            let poll_tx = cancel_tx.clone();
-                            let sub_abort_poller = tokio::spawn(async move {
-                                loop {
-                                    if control::has_pending_abort(&poll_ctl) {
-                                        let _ = poll_tx.send(true);
-                                        break;
-                                    }
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
-                                }
-                            });
+                            let sub_watch = AbortWatch::spawn(&control_file, &cancel_tx);
+                            // 에이전트 설정의 "최대 병렬" — 모델이 한 번에 더 불러도 이만큼씩만 실행한다.
+                            let slots = tokio::sync::Semaphore::new(cfg.routing_policy.max_parallel_sub_agents.clamp(1, 16));
                             let futs = sub_targets.iter().map(|(idx, sub, payload)| {
                                 let idx = *idx;
                                 let sub = *sub;
                                 let cwd_ref = &cwd;
                                 let cancel_ref = &cancel_rx;
+                                let slots = &slots;
                                 async move {
+                                    // 중지되면 앞 실행이 바로 자리를 내고, 기다리던 호출은 시작하자마자 취소로 끝난다.
+                                    let _slot = slots.acquire().await.ok();
                                     let res = crate::agent_manager::invoke_sub_agent_with_cancel(
                                         sub,
                                         payload,
@@ -2806,7 +2852,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 }
                             });
                             let joined = futures_util::future::join_all(futs).await;
-                            sub_abort_poller.abort();
+                            drop(sub_watch);
                             let mut map = std::collections::HashMap::with_capacity(joined.len());
                             for (idx, res) in joined {
                                 map.insert(idx, res);
@@ -2952,6 +2998,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 parent_draft: None,
                                 image_paths: sub_agent_images(&history, &input, &cwd, &settings),
                             };
+                            let single_watch = AbortWatch::spawn(&control_file, &cancel_tx);
                             let res =
                                 crate::agent_manager::invoke_sub_agent_with_cancel(
                                     sub,
@@ -2961,6 +3008,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     Some(&cancel_rx),
                                 )
                                 .await;
+                            drop(single_watch);
                             let st_str = if res.ok {
                                 "done"
                             } else if res.fallback_used {
@@ -3044,6 +3092,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 "message": err_msg,
                             }));
                         }
+                    }
+                    // REL-H05: call_sub_agent 실행 도중 사용자가 중지했으면 같은 턴의 후속
+                    // 도구 호출을 계속 실행하지 않고 즉시 중단한다.
+                    if *cancel_rx.borrow() {
+                        let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
+                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
+                        stop_reason = "aborted".to_string();
+                        final_text = turn_text.clone();
+                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        break 'outer;
                     }
                     continue;
                 }
@@ -4103,6 +4161,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         if let Some(cfg) = &am_cfg {
             let mut extra_sections: Vec<String> = Vec::new();
             let mut required_fail: Option<String> = None;
+            // PARALLEL 결과 회수와 POST_PROCESS 실행 동안에도 중지를 듣는다.
+            let _stage_watch = AbortWatch::spawn(&control_file, &cancel_tx);
             if let Some(handle) = am_parallel_handle.0.take() {
                 let abort_handle = handle.abort_handle();
                 let mut rx = cancel_rx.clone();
@@ -4183,7 +4243,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 },
             )
             .await;
-            if required_fail.is_none() {
+            // 사용자가 중지한 실행은 "필수 에이전트 실패" 가 아니다.
+            if required_fail.is_none() && !*cancel_rx.borrow() {
                 required_fail = crate::agent_manager::required_failure(&post_results);
             }
             for r in &post_results {
@@ -4203,6 +4264,22 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 if let Some(last_msg) = history.last_mut().filter(|m| m["role"] == "assistant") {
                     last_msg["content"] = json!(turn_text);
                 }
+            }
+            // REL-M05: PARALLEL / POST_PROCESS 도중 사용자가 중지했으면 "오케스트레이션 완료"나
+            // PlanStore "done" 으로 기록하지 않고 즉시 aborted 로 마무리한다.
+            if *cancel_rx.borrow() {
+                let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
+                renderer.event(&json!({
+                    "type": "agentStatus",
+                    "agentId": cfg.main_agent.id,
+                    "name": cfg.main_agent.name,
+                    "stage": "ORCHESTRATE",
+                    "status": "aborted",
+                    "message": crate::i18n::tr("오케스트레이션이 중단되었습니다", "Orchestration aborted"),
+                }));
+                stop_reason = "aborted".to_string();
+                final_text = turn_text.clone();
+                break 'outer;
             }
             renderer.event(&json!({
                 "type": "agentStatus",
@@ -4499,6 +4576,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         }
     }
 
+    // REL-C01: 승인/질문/exec_gate/도구 중단 시 이미 consume_abort 가 inbox 에서 꺼내 `queue` 에 넣은
+    // 프롬프트도 누락·무한 대기하지 않도록 `!queue.is_empty()` 를 함께 확인한다.
+    let redirected = (take_leftover_abort(&control_file, &mut queue) || !queue.is_empty())
+        && !RUN_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst);
+    if redirected {
+        let _ = cancel_tx.send(false);
+    }
+
     // 끝.
     // RC5-10(실행 QA 5차): `Stop` 훅 — 완료 · 중지 · 오류 어느 쪽으로 끝나도 한 번 돈다. 이미 받은
     // 중지 신호로 곧바로 죽지 않도록 이 훅 전용의 취소 채널을 쓴다(조종 파일의 새 중지는 여전히 지킨다).
@@ -4518,7 +4603,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             &stop_cancel_tx,
         )
         .await;
-        if !args.daemon {
+        if !args.daemon && !redirected {
             let _ = crate::exec_gate::run_hooks(
                 &mut exec_gate,
                 &mut renderer,
@@ -4557,7 +4642,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         &mut renderer,
     );
     // 상주하지 않는 실행은 끝나면 백그라운드 스레드가 함께 죽는다 — 맡긴 일을 마치고 끝낸다 (`BUG-010`).
-    if !args.daemon {
+    if !args.daemon && !redirected {
         let running = tools::running_background_jobs();
         if running > 0 && stop_reason != "aborted" {
             renderer.event(&json!({
@@ -4713,6 +4798,28 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         usage_cache_creation_tokens,
     );
 
+    if redirected {
+        // REL-C01: redirected 다음 턴으로 이전 턴의 반복 횟수·승인·통계 상태가 누수되지 않도록 초기화한다.
+        allow_for_run = false;
+        exec_gate.revoke_run_approval();
+        tool_call_counts.clear();
+        let _ = cancel_tx.send(false);
+        iterations = 0;
+        usage_output = 0;
+        usage_cached_input_tokens = 0;
+        usage_cache_creation_tokens = 0;
+        run_ttft_ms = None;
+        run_elapsed_ms = 0;
+        stop_reason = "completed".to_string();
+        verified_in_loop = false;
+        final_text.clear();
+        model_substituted = None;
+        aborted_text = None;
+        aborted_ids = None;
+        run_id = uuid::Uuid::new_v4().simple().to_string();
+        continue 'daemon_session;
+    }
+
     if !args.daemon {
         if !success && stop_reason != "aborted" {
             RUN_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4728,7 +4835,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // D-2 + plan/05 §3.3: 상주 데몬 모드 — OS `notify` 이벤트 대기로 유휴 CPU/디스크 폴링 제거.
     loop {
         let msgs = read_inbox(&control_file);
-        if msgs.is_empty() {
+        if msgs.is_empty() && queue.is_empty() {
             let _ = control::wait_inbox_event(&control_file, Duration::from_millis(250)).await;
             continue;
         }
@@ -4838,12 +4945,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     .await
                                     .expect("daemon mcp connect task");
                                     mgr = mgr_back;
-                                    if conn_res.is_ok() {
+                                    if conn_res.is_err() && !hosted {
+                                        // 곧 시작할 지시에서 연이어 두 번 기다리지 않는다.
+                                        mcp_retry.failed(name, mcp_turn + 1);
+                                    } else if conn_res.is_ok() {
                                         if let Some(lc) = mgr.lifecycles.get(name) {
-                                            for (nm, t) in crate::mcp::bridge_tool_names(name, &lc.tools).into_iter().zip(&lc.tools) {
-                                                mcp_defs.push(crate::mcp::bridge_definition_named(&nm, name, t));
-                                            }
-                                            let _ = executor.register_mcp(name, &lc.tools);
+                                            add_mcp_server_tools(&mut executor, &mut mcp_defs, name, &lc.tools);
                                         }
                                     }
                                 }
@@ -5362,6 +5469,40 @@ async fn consume_abort(
     }
 }
 
+/// 턴이 끝난 뒤 남은 **중지 신호 파일만** 조종 inbox 에서 꺼낸다 — 후속 지시 · 종료 메시지는 그대로 두어
+/// 유휴 루프가 읽는다. 중지에 새 지시가 딸려 왔으면 대기열 맨 앞에 넣고 `true`.
+fn take_leftover_abort(control_file: &Path, queue: &mut crate::p16_admission::PromptQueue) -> bool {
+    use crate::p16_admission::{parse_control_prompts, QueuedPromptMode};
+    let mut follow_up = false;
+    for file in control::pending_message_files(control_file) {
+        let is_abort = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+            .is_some_and(|v| parse_control_prompts(&v).iter().any(|p| p.mode == QueuedPromptMode::AbortRedirect));
+        if !is_abort {
+            continue;
+        }
+        let Some(msg) = take_message(&file) else { continue };
+        for p in parse_control_prompts(&msg).into_iter().filter(|p| !p.text.trim().is_empty()) {
+            if p.mode == QueuedPromptMode::AbortRedirect {
+                queue.enqueue_front_ids(&p.text, QueuedPromptMode::Queue, p.model, p.skip_keyword_gate, p.client_ids);
+            } else {
+                queue.enqueue_ids(&p.text, p.mode, p.model, p.skip_keyword_gate, p.client_ids);
+            }
+            follow_up = true;
+        }
+    }
+    follow_up
+}
+
+fn add_mcp_server_tools(executor: &mut tools::ToolExecutor, defs: &mut Vec<Value>, name: &str, tools: &[Value]) {
+    // 같은 서버 안에서 이름이 뭉개지는 도구가 있으면 번호로 구분한다(BUG-105).
+    for (nm, t) in crate::mcp::bridge_tool_names(name, tools).into_iter().zip(tools) {
+        defs.push(crate::mcp::bridge_definition_named(&nm, name, t));
+    }
+    let _ = executor.register_mcp(name, tools);
+}
+
 /// 중단된 응답으로 기록에 남길 글.
 fn aborted_partial(turn_text: &str) -> String {
     if turn_text.trim().is_empty() {
@@ -5377,14 +5518,18 @@ fn aborted_partial(turn_text: &str) -> String {
 /// `SecretStore` 키(`a2a-local-token`)를 공유 — 어느 호스트로 켜든 같은 토큰이 유지된다.
 async fn start_local_a2a_server(
     cfg: &crate::agent_manager::AgentsConfig,
+    settings: &Settings,
     cwd: &Path,
 ) -> anyhow::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
-    let cards_val = crate::agent_manager::build_all_agent_cards(cfg);
+    // REL-H06: 로컬 A2A 핸들러도 런타임 설정(공유 API 키·기본 모델 등)을 반영한 설정을 사용한다.
+    let mut cfg_owned = cfg.clone();
+    cfg_owned.apply_runtime_settings(settings, cwd);
+    let cards_val = crate::agent_manager::build_all_agent_cards(&cfg_owned);
     let cards_map: std::collections::HashMap<String, crate::a2a::AgentCard> =
         serde_json::from_value(cards_val).unwrap_or_default();
-    let main_card = cards_map.get(&cfg.main_agent.id).cloned().unwrap_or_default();
+    let main_card = cards_map.get(&cfg_owned.main_agent.id).cloned().unwrap_or_default();
 
-    let token = if cfg.a2a.require_token {
+    let token = if cfg_owned.a2a.require_token {
         let mut store = crate::config::SecretStore::load(cwd);
         const A2A_LOCAL_TOKEN_KEY: &str = "a2a-local-token";
         match store.get(A2A_LOCAL_TOKEN_KEY).filter(|s| !s.trim().is_empty()) {
@@ -5402,7 +5547,6 @@ async fn start_local_a2a_server(
 
     let store = crate::a2a::A2aTaskStore::new();
     let store_h = store.clone();
-    let cfg_owned = cfg.clone();
     let cwd_owned = cwd.to_path_buf();
     let handler: crate::a2a::A2aMessageHandler = std::sync::Arc::new(move |agent_id, req| {
         let st = store_h.clone();
@@ -5413,41 +5557,46 @@ async fn start_local_a2a_server(
             let ctx_id = req.message.context_id.clone();
             let task = st.create_task(None, ctx_id.as_deref(), req.message.clone(), None);
 
-            let target_sub = agent_id.as_deref().and_then(|aid| {
-                cfg_now
+            if let Some(aid) = agent_id.as_deref() {
+                let target_sub = cfg_now
                     .sub_agents
                     .iter()
                     .find(|s| {
                         s.id.eq_ignore_ascii_case(aid)
                             && s.execution_mode != crate::agent_manager::ExecutionMode::Disabled
                     })
-                    .cloned()
-            });
-
-            if let Some(sub) = target_sub {
-                let payload = crate::agent_manager::TaskPayload {
-                    task_id: task.id.clone(),
-                    stage: "A2A_HTTP".to_string(),
-                    objective: prompt_text,
-                    context_summary: String::new(),
-                    expected_output_format: "markdown".to_string(),
-                    parent_draft: None,
-                    image_paths: Vec::new(),
-                };
-                let res = crate::agent_manager::invoke_sub_agent(&sub, &payload, &cfg_now, &ws_now).await;
-                return if res.ok {
-                    st.add_artifact(&task.id, crate::a2a::Artifact::text("result", &res.output));
-                    let done = st
-                        .update_status(&task.id, crate::a2a::TaskState::Completed, Some(&res.output))
-                        .unwrap_or(task);
-                    Ok(crate::a2a::SendMessageResponse::from_task(done))
-                } else {
-                    let err_msg = res.error.unwrap_or_else(|| "Sub-agent execution failed".to_string());
-                    let failed = st
-                        .update_status(&task.id, crate::a2a::TaskState::Failed, Some(&err_msg))
-                        .unwrap_or(task);
-                    Ok(crate::a2a::SendMessageResponse::from_task(failed))
-                };
+                    .cloned();
+                if let Some(sub) = target_sub {
+                    let payload = crate::agent_manager::TaskPayload {
+                        task_id: task.id.clone(),
+                        stage: "A2A_HTTP".to_string(),
+                        objective: prompt_text,
+                        context_summary: String::new(),
+                        expected_output_format: "markdown".to_string(),
+                        parent_draft: None,
+                        image_paths: Vec::new(),
+                    };
+                    let res = crate::agent_manager::invoke_sub_agent(&sub, &payload, &cfg_now, &ws_now).await;
+                    return if res.ok {
+                        st.add_artifact(&task.id, crate::a2a::Artifact::text("result", &res.output));
+                        let done = st
+                            .update_status(&task.id, crate::a2a::TaskState::Completed, Some(&res.output))
+                            .unwrap_or(task);
+                        Ok(crate::a2a::SendMessageResponse::from_task(done))
+                    } else {
+                        let err_msg = res.error.unwrap_or_else(|| "Sub-agent execution failed".to_string());
+                        let failed = st
+                            .update_status(&task.id, crate::a2a::TaskState::Failed, Some(&err_msg))
+                            .unwrap_or(task);
+                        Ok(crate::a2a::SendMessageResponse::from_task(failed))
+                    };
+                }
+                // REL-M01: 지정된 하위 에이전트 ID가 없거나 비활성이면 가짜 에코로 Completed 처리하지 않는다.
+                if !aid.eq_ignore_ascii_case(&cfg_now.main_agent.id) {
+                    let err_msg = format!("Agent '{aid}' not found or disabled");
+                    let _ = st.update_status(&task.id, crate::a2a::TaskState::Failed, Some(&err_msg));
+                    return Err(err_msg);
+                }
             }
 
             let reply = format!("[{}] received: {}", cfg_now.main_agent.name, prompt_text.trim());
@@ -5525,22 +5674,21 @@ pub(crate) fn read_inbox(control_file: &Path) -> Vec<Value> {
     let files = control::pending_message_files(control_file);
     let mut out = Vec::new();
     for f in files {
-        // 읽기 전에 rename — 원본과 같은 경합 회피.
-        let reading = f.with_extension("json.reading");
-        if std::fs::rename(&f, &reading).is_err() {
-            continue;
-        }
-        match std::fs::read_to_string(&reading) {
-            Ok(raw) => {
-                if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-                    out.push(v);
-                }
-            }
-            Err(_) => {}
-        }
-        let _ = std::fs::remove_file(&reading);
+        out.extend(take_message(&f));
     }
     out
+}
+
+/// 조종 메시지 파일 하나를 꺼낸다(rename → read → delete).
+fn take_message(file: &Path) -> Option<Value> {
+    // 읽기 전에 rename — 원본과 같은 경합 회피.
+    let reading = file.with_extension("json.reading");
+    std::fs::rename(file, &reading).ok()?;
+    let value = std::fs::read_to_string(&reading)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok());
+    let _ = std::fs::remove_file(&reading);
+    value
 }
 
 /// 권한 결정 — `Aborted` 는 조종 파일에서 `abort-redirect` 가 온 것.
@@ -6046,7 +6194,7 @@ impl DaemonReloadStamp {
             config: Self::file_stamp(&cfg_path),
             hooks: Self::file_stamp(&cwd.join(".connect-code").join("hooks.json")),
             undo: Self::file_stamp(&ws_root.join("undo.json")),
-            trust: Self::file_stamp(&cwd.join(".connect-code").join("trust.json")),
+            trust: Self::file_stamp(&crate::trust::TrustStore::store_path(cwd)),
             exec_trust: Self::file_stamp(&data_root.join("exec-trust.json")),
             session: Self::file_stamp(session_file),
             journal: Self::file_stamp(&ws_root.join("journal.json")),
@@ -7248,6 +7396,33 @@ fn build_compactor(settings: &Settings, gate_threshold: usize) -> ContextCompact
 }
 
 /// 압축 후 `history` 를 세션 파일의 활성 대화 `messages` 로 통째로 교체해 영속화한다.
+/// 하위 에이전트를 기다리는 동안 중지(`abort-redirect`)가 오면 취소를 건다. 버리면 감시도 끝난다.
+///
+/// 이 감시가 병렬 묶음에만 있어, 하나만 부르거나 단계 실행일 때는 중지가 에이전트가 끝날 때까지
+/// 무시됐다(답을 계속 쓰는 에이전트는 수십 분).
+struct AbortWatch(tokio::task::JoinHandle<()>);
+
+impl AbortWatch {
+    fn spawn(control_file: &Path, cancel_tx: &tokio::sync::watch::Sender<bool>) -> Self {
+        let (file, tx) = (control_file.to_path_buf(), cancel_tx.clone());
+        AbortWatch(tokio::spawn(async move {
+            loop {
+                if control::has_pending_abort(&file) {
+                    let _ = tx.send(true);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }))
+    }
+}
+
+impl Drop for AbortWatch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// `call_sub_agent` 에 함께 보낼 이미지: 사용자가 이번 요청에 붙인 것 + 모델이 지정한 `image_paths`.
 /// 모델이 고른 경로는 작업 폴더(와 첨부 · 스킬 폴더) 안만 허용한다 — 임의의 파일이 다른 서버로 나가면 안 된다.
 fn sub_agent_images(history: &[Value], input: &Value, cwd: &std::path::Path, settings: &Settings) -> Vec<String> {
@@ -7943,7 +8118,9 @@ pub(crate) mod tests {
         cfg.a2a.local_server_enabled = true;
         cfg.a2a.local_server_port = free_port;
 
-        let (addr, handle) = start_local_a2a_server(&cfg, &ws).await.expect("로컬 A2A 서버가 떠야 한다");
+        let (addr, handle) = start_local_a2a_server(&cfg, &Settings::default(), &ws)
+            .await
+            .expect("로컬 A2A 서버가 떠야 한다");
 
         let req = format!("GET /.well-known/agent-card.json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -8243,7 +8420,7 @@ pub(crate) mod tests {
 
         let dir = std::env::temp_dir().join(format!("connect-agent-perm-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let trust_file = crate::storage::path(&dir, "trust.json");
+        let trust_file = crate::trust::TrustStore::store_path(&dir);
         let scope = "tool:write_file:src/a.rs";
 
         let make_answer = |approved: bool, remember_for_run: Option<bool>, remember: Option<bool>| InteractionAnswer {
@@ -8652,7 +8829,7 @@ pub(crate) mod tests {
             PermissionDecision::PolicyDenied("readOnly")
         );
 
-        assert!(!crate::storage::path(&dir, "trust.json").exists());
+        assert!(!crate::trust::TrustStore::store_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10849,5 +11026,54 @@ mod status_command_tests {
         for secret in ["pw-secret", "url-secret", "sk-top-secret"] {
             assert!(!text.contains(secret), "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod abort_watch_tests {
+    use super::*;
+
+    #[test]
+    fn leftover_stop_signals_are_removed_and_other_messages_stay() {
+        let dir = std::env::temp_dir().join(format!("cc-leftover-{}", uuid::Uuid::new_v4()));
+        let control_file = dir.join("control.json");
+        let inbox = dir.join("control.inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("1.json"), r#"{"prompts":[{"text":" ","mode":"abort-redirect"}]}"#).unwrap();
+        std::fs::write(inbox.join("2.json"), r#"{"prompts":[{"text":"next","mode":"queue"}]}"#).unwrap();
+        std::fs::write(inbox.join("3.json"), r#"{"shutdown":true}"#).unwrap();
+
+        let mut queue = crate::p16_admission::PromptQueue::default();
+        assert!(!take_leftover_abort(&control_file, &mut queue), "빈 중지에는 이어 할 일이 없다");
+        assert!(!inbox.join("1.json").exists(), "중지 신호는 꺼낸다");
+        assert!(inbox.join("2.json").exists() && inbox.join("3.json").exists(), "나머지는 유휴 루프 몫");
+
+        std::fs::write(inbox.join("4.json"), r#"{"prompts":[{"text":"instead","mode":"abort-redirect"}]}"#).unwrap();
+        assert!(take_leftover_abort(&control_file, &mut queue));
+        assert_eq!(queue.dequeue().unwrap().text, "instead");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_watch_cancels_on_a_stop_signal_and_stops_watching_when_dropped() {
+        let dir = std::env::temp_dir().join(format!("cc-abortwatch-{}", uuid::Uuid::new_v4()));
+        let control_file = dir.join("control.json");
+        let inbox = dir.join("control.inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let signal = r#"{"prompts":[{"text":"stop","mode":"abort-redirect"}]}"#;
+
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let watch = AbortWatch::spawn(&control_file, &tx);
+        std::fs::write(inbox.join("1.json"), signal).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|v| *v)).await.expect("cancel").unwrap();
+        drop(watch);
+
+        std::fs::remove_file(inbox.join("1.json")).unwrap();
+        tx.send(false).unwrap();
+        drop(AbortWatch::spawn(&control_file, &tx));
+        std::fs::write(inbox.join("2.json"), signal).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!*tx.borrow(), "버린 감시는 더 이상 취소를 걸지 않는다");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

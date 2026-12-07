@@ -672,6 +672,7 @@
     workflowCancelShown.clear();
     workflowDetailShown.clear();
     workflowEls.clear();
+    openAgentCards.clear();
     planRecoveryEls.clear();
     hiddenOutput = { tasks: 0, messages: 0 };
     hiddenSummaryEl = null;
@@ -2574,22 +2575,57 @@
     });
   }
 
+  // 실행 중인 에이전트 카드 — 끝 상태가 오면 새 카드를 덧붙이지 않고 이 카드를 바꾼다.
+  // 덧붙이기만 하던 때에는 "running" 카드가 남아 중지한 뒤에도 도는 것처럼 보였다.
+  const openAgentCards = new Map(); // `agentId|stage` → [{ entry, output, agentId }]
+  const AGENT_CARD_END = { done: "completed", completed: "completed", error: "failed", fallback: "failed", canceled: "canceled", cancelled: "canceled", stopped: "canceled" };
+
+  function settleAgentCard(card, status, className, detail) {
+    if (!card.entry.isConnected) return;
+    card.entry.className = `task-entry ${className}`;
+    card.entry.querySelector(".task-entry-title").textContent = `Agent ${card.agentId} - ${status}`;
+    if (card.output && card.output.isConnected) {
+      card.output.className = `agent-status-output ${status}`;
+      card.output.textContent = `Output: ${detail || status}`;
+    }
+  }
+
+  // 중지 · 턴 종료: 끝 이벤트를 받지 못한 카드를 남기지 않는다.
+  function closeOpenAgentCards() {
+    for (const cards of openAgentCards.values()) {
+      for (const card of cards) settleAgentCard(card, "stopped", "canceled");
+    }
+    openAgentCards.clear();
+  }
+
   function renderAgentStatus(event) {
     if (!event || !event.agentId) {
       return;
     }
-    const status = event.status || "idle";
-    appendTaskEntry(`Agent ${event.agentId} - ${status}`, {
+    // 사용자가 멈춘 실행도 `status: "error"` 로 온다 — 취소는 a2aState 로 가린다.
+    const status = event.a2aState === "TASK_STATE_CANCELED" ? "stopped" : event.status || "idle";
+    const cardKey = `${event.agentId}|${event.stage || ""}`;
+    const endClass = AGENT_CARD_END[status];
+    const waiting = openAgentCards.get(cardKey);
+    if (endClass && waiting && waiting.length) {
+      settleAgentCard(waiting.shift(), status, endClass, event.detail);
+      return;
+    }
+    const entry = appendTaskEntry(`Agent ${event.agentId} - ${status}`, {
       key: `agent-status-${event.agentId}-${event.createdAt || Date.now()}`,
-      status: status === "error" ? "failed" : status === "completed" ? "completed" : "running",
+      status: endClass || "running",
       kind: "agent-status",
       meta: event.createdAt ? new Date(event.createdAt).toLocaleTimeString(uiLocale, { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : ""
     });
-    appendTaskOutput(`Output: ${event.detail || status}`, {
+    const output = appendTaskOutput(`Output: ${event.detail || status}`, {
       className: "agent-status-output",
       kind: "agent-status",
       status
     });
+    if (entry && !endClass) {
+      if (!openAgentCards.has(cardKey)) openAgentCards.set(cardKey, []);
+      openAgentCards.get(cardKey).push({ entry, output, agentId: event.agentId });
+    }
   }
 
   // Plan 53 §6 / Plan 59: workflow card — stage pipeline, error inline, cancel/resume actions.
@@ -2622,8 +2658,9 @@
     return stages
       .map((s) => {
         const icon = STAGE_ICONS[s.status] ?? "○";
-        const name = ConnectFormatter.escapeHtml(s.name || "");
-        const label = name.slice(0, 12);
+        const rawName = String(s.name || "");
+        const name = ConnectFormatter.escapeHtml(rawName);
+        const label = ConnectFormatter.escapeHtml(rawName.slice(0, 12));
         const cls = s.status === "running" ? " stage-running" : s.status === "paused" ? " stage-paused" : s.status === "failed" ? " stage-failed" : s.status === "completed" ? " stage-done" : "";
         return `<span class="stage-chip${cls}" title="${name}">${icon} ${label}</span>`;
       })
@@ -4683,6 +4720,8 @@
         appendContinueAction({ taskId: msg.runId, stopReason: msg.stopReason || "incomplete", hint: msg.hint, continuationPrompt: "Continue from the previous incomplete run." });
         break;
       case "queue":
+        // 중지 버튼은 `streamEnd` 없이 대기열 상태만 보낼 수 있다.
+        if (msg.running === false) closeOpenAgentCards();
         setQueueState(msg);
         break;
       case "streamStart":
@@ -4720,6 +4759,7 @@
         setFinalAnswer(msg.value || "");
         break;
       case "streamEnd":
+        closeOpenAgentCards();
         runInFlight = false;
         dropTransientNotices();
         tagTurnCheckpoint(msg.checkpointId);

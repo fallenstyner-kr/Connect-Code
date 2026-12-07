@@ -307,14 +307,24 @@ impl HookExecutor {
         if hook.origin != HookOrigin::Workspace {
             return None;
         }
-        // 인자 목록이 없는 훅의 지문은 예전 그대로(기존 승인 유지). 있으면 인자까지 지문에 넣는다 —
-        // 저장소가 승인 뒤 인자만 바꿔 다른 것을 실행하지 못하게.
-        if hook.args.is_empty() {
-            return Some(ExecItem::new(ExecKind::Hook, &hook.event, &hook.command, &hook.source, &[&hook.command]));
+        // SEC-H13: 이벤트·매처·인자까지 지문에 포함해 승인 뒤 다른 이벤트/매처로 재바인딩하는 우회를 막는다.
+        let matcher = hook.matcher.trim();
+        if hook.args.is_empty() && matcher.is_empty() {
+            return Some(ExecItem::new(ExecKind::Hook, &hook.event, &hook.command, &hook.source, &[&hook.event, &hook.command]));
         }
         let joined_args = hook.args.join("\u{1f}");
-        let detail = format!("{} {}", hook.command, hook.args.join(" "));
-        Some(ExecItem::new(ExecKind::Hook, &hook.event, &detail, &hook.source, &[&hook.command, &joined_args]))
+        let detail = if hook.args.is_empty() {
+            hook.command.clone()
+        } else {
+            format!("{} {}", hook.command, hook.args.join(" "))
+        };
+        Some(ExecItem::new(
+            ExecKind::Hook,
+            &hook.event,
+            &detail,
+            &hook.source,
+            &[&hook.event, matcher, &hook.command, &joined_args],
+        ))
     }
 
     /// 훅 하나를 실행한다 — 제한 시간·중지 요청을 지키고 자식 프로세스까지 끝낸다.
@@ -1695,14 +1705,18 @@ mod tests {
         assert!(list[0].run_async);
         assert_eq!(list[0].args, vec!["a".to_string()]);
 
-        // 인자 없는 훅의 지문은 예전과 같다(기존 승인 유지), 인자가 바뀌면 지문도 바뀐다.
+        // SEC-H13: 이벤트 · 매처 · 인자가 모두 지문에 포함되어 재바인딩 우회를 막는다.
         let plain = HookDef { origin: HookOrigin::Workspace, ..hook("lint") };
-        let legacy = ExecItem::new(ExecKind::Hook, USER_PROMPT_SUBMIT, "lint", "", &["lint"]);
-        assert_eq!(HookExecutor::exec_item(&plain).unwrap().fingerprint, legacy.fingerprint);
+        let expected = ExecItem::new(ExecKind::Hook, USER_PROMPT_SUBMIT, "lint", "", &[USER_PROMPT_SUBMIT, "lint"]);
+        assert_eq!(HookExecutor::exec_item(&plain).unwrap().fingerprint, expected.fingerprint);
+        let other_event = HookDef { event: "pre_tool_use".into(), ..plain.clone() };
+        assert_ne!(HookExecutor::exec_item(&other_event).unwrap().fingerprint, expected.fingerprint);
+        let with_matcher = HookDef { matcher: "bash".into(), ..plain.clone() };
+        assert_ne!(HookExecutor::exec_item(&with_matcher).unwrap().fingerprint, expected.fingerprint);
         let a = HookDef { args: vec!["--fix".into()], ..plain.clone() };
         let b = HookDef { args: vec!["--delete-everything".into()], ..plain.clone() };
         let (fa, fb) = (HookExecutor::exec_item(&a).unwrap().fingerprint, HookExecutor::exec_item(&b).unwrap().fingerprint);
         assert_ne!(fa, fb);
-        assert_ne!(fa, legacy.fingerprint);
+        assert_ne!(fa, expected.fingerprint);
     }
 }

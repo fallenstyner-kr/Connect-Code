@@ -104,7 +104,7 @@
 - CLI 구현의 출처는 `RUST/engine/src/main.rs`다. 원본 `src/cli/`는 이 워크스페이스에 없다.
 - 모든 설치는 global이 아니라 venv 또는 프로젝트 로컬 환경에서 진행한다.
 - 이 워크스페이스는 git 저장소가 **아니다** — 독립 복사본이다. 커밋/푸시는 원본 저장소(`D:\0.Mac_backup\Connect-Code_GUI`, 기본 브랜치 `master`)에서 사용자가 요청할 때만 수행한다.
-- `.connect-code/`는 작업공간 내 보조 상태(`pending_draft.json` · 작업공간 스킬 · trust 등)를 담는 폴더다. 기본 공용 데이터 루트는 사용자 홈의 `Connect Code/`(`%USERPROFILE%\Connect Code` / `~/Connect Code`, env `CONNECT_CODE_DATA_DIR`로 재정의)이며 실행 로그(`logs/`, env `CONNECT_CODE_LOG_DIR`로 재정의)·실행 이력(`logs/run-history.jsonl`, `last-run.json`)·공유 환경변수(`.env`)·설정(`config.json`)·시크릿(`secrets.json`)·세션(`workspaces/<slug>-<key>/session.json`)을 CLI·Desktop·IDE가 함께 공유한다.
+- `.connect-code/`는 작업공간 내 보조 상태(`pending_draft.json` · 작업공간 스킬 등. 도구 신뢰 규칙 `trust.json` 은 1.2.6 부터 공용 데이터 루트의 `workspaces/<slug>-<key>/` 에 있다)를 담는 폴더다. 기본 공용 데이터 루트는 사용자 홈의 `Connect Code/`(`%USERPROFILE%\Connect Code` / `~/Connect Code`, env `CONNECT_CODE_DATA_DIR`로 재정의)이며 실행 로그(`logs/`, env `CONNECT_CODE_LOG_DIR`로 재정의)·실행 이력(`logs/run-history.jsonl`, `last-run.json`)·공유 환경변수(`.env`)·설정(`config.json`)·시크릿(`secrets.json`)·세션(`workspaces/<slug>-<key>/session.json`)을 CLI·Desktop·IDE가 함께 공유한다.
 
 ## 9. Git / PR Instructions
 
@@ -173,6 +173,11 @@
 
 ## 15. Recent Major Changes (2026-11-15)
 
+- **v1.2.8 (2026-12-07)**: MCP 서버는 PC 의 환경 변수를 물려받는다(1.2.6 의 격리를 사용자 결정으로 원복 — 다시 넣지 않는다). "항상 허용" 저장 위치와 훅 지문 강화는 유지. `RUST/source-revision.md` 참조.
+- **v1.2.7 (2026-12-07)**: 1.2.6 에서 막힌 기능 7건 복구(리다이렉트·에이전트 승인·사용자 스킬·큰 엑셀 등)와 QA 결함 6건(MCP 편집 화면, `connect-desktop <폴더>` 등). `RUST/source-revision.md` 참조.
+- **v1.2.6 (2026-12-07)**: 보안 취약점·무언정지·MCP·A2A 종합 개선 패키지 A~F 적용(작업공간·시크릿·SSRF·셸·MCP·A2A·WebView·래퍼·설치기 강화, `require_token` 기본 활성화). `RUST/source-revision.md` 참조.
+- **v1.2.5 (2026-12-07)**: daemon 이 중지 직후 종료되던 결함, 실패한 MCP 서버 재연결. `RUST/source-revision.md` 참조.
+- **v1.2.4 (2026-12-07)**: MCP 서버 재시작, CLI·daemon 의 서브 에이전트 중지, 최대 병렬, MCP 바인딩 알림, 에이전트 카드 수정. AUTO 모드의 주황색 경고 배너 제거(사용자 지시 — 다시 넣지 않는다). `RUST/source-revision.md` 참조.
 - **v1.2.2 (2026-12-07)**: 1.2.1 QA 개선(`/status`·`excel_read` 첫 시트·`doctor` 안내)과 VS2022 확장 GUID 충돌 수정. `RUST/source-revision.md` 참조.
 - **v1.2.0 (2026-12-07)**: VS Code·VS2022 가 데스크톱 호스트를 브리지(`connect-desktop --bridge`)로 써 같은 화면·기능을 갖는다. **데스크톱에 기능을 넣으면 두 IDE 에도 나온다 — IDE 확장에 따로 구현하지 않는다.**
 - **v1.1.25 (2026-12-07)**: 실모델 검증에서 `delegate_task` 로 새던 하위 에이전트 호출과 60초 전체 타임아웃 수정. `RUST/source-revision.md` 참조.

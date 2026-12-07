@@ -104,13 +104,28 @@ impl LspAdapter {
         if let Some(err_stream) = stderr_pipe {
             let err_buf = Arc::clone(&last_stderr);
             std::thread::spawn(move || {
+                // REL-H08: 8KB 에서 파이프를 닫으면 rust-analyzer 가 EPIPE 로 종료될 수 있으므로
+                // EOF 까지 계속 소비하되 최근 8KB 만 롤링 보관한다.
                 use std::io::Read;
-                let mut buf = String::new();
                 let mut reader = BufReader::new(err_stream);
-                let _ = reader.take(8192).read_to_string(&mut buf);
-                if !buf.trim().is_empty() {
-                    if let Ok(mut g) = err_buf.lock() {
-                        *g = buf.trim().to_string();
+                let mut rolling = Vec::<u8>::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            rolling.extend_from_slice(&chunk[..n]);
+                            if rolling.len() > 8192 {
+                                let drop_n = rolling.len() - 8192;
+                                rolling.drain(..drop_n);
+                            }
+                            let text = String::from_utf8_lossy(&rolling).trim().to_string();
+                            if !text.is_empty() {
+                                if let Ok(mut g) = err_buf.lock() {
+                                    *g = text;
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -353,10 +368,13 @@ impl LspAdapter {
 
     pub fn shutdown(&self) {
         let _ = self.notify("exit", &json!({}));
-        if let Some(tx) = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let tx_opt = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = tx_opt {
             let _ = tx.send(());
         }
-        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let child_opt = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = child_opt {
+            crate::tools::kill_process_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }

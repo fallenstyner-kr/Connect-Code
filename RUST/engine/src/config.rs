@@ -611,6 +611,15 @@ impl Settings {
 
     /// 설정 파일을 읽고(없으면 공유 사용자 폴더 `Connect Code/config.json` 폴백), 환경변수·플래그로 보완한다.
     pub fn load(config_file: &Option<std::path::PathBuf>) -> anyhow::Result<Self> {
+        Self::load_inner(config_file, true)
+    }
+
+    /// 조기 언어·모드 확인용 — 알 수 없는 최상위 키 경고를 중복 출력하지 않는다.
+    pub fn load_silent(config_file: &Option<std::path::PathBuf>) -> anyhow::Result<Self> {
+        Self::load_inner(config_file, false)
+    }
+
+    fn load_inner(config_file: &Option<std::path::PathBuf>, warn_unknown: bool) -> anyhow::Result<Self> {
         let mut s: Settings = Default::default();
 
         // 1) 설정 파일 (명시 파일 우선, 미지정 시 실제 운영/격리 데이터 루트의 공유 config.json 폴백)
@@ -688,10 +697,12 @@ impl Settings {
                     "sessions", "optional", "connectCode", "desktopUi", "promptLibrary",
                     "compatibility", "agents", "brainPath", "logging", "run", "undo", "theme",
                 ];
-                if let Some(obj) = json.as_object() {
-                    for k in obj.keys() {
-                        if !KNOWN_TOP_KEYS.contains(&k.as_str()) {
-                            eprintln!("connect-engine: 알 수 없는 설정 키(무시됨): {k}");
+                if warn_unknown {
+                    if let Some(obj) = json.as_object() {
+                        for k in obj.keys() {
+                            if !KNOWN_TOP_KEYS.contains(&k.as_str()) {
+                                eprintln!("connect-engine: 알 수 없는 설정 키(무시됨): {k}");
+                            }
                         }
                     }
                 }
@@ -1203,7 +1214,7 @@ impl SecretStore {
     /// 임의 파일 경로에 시크릿 저장소를 저장한다.
     pub fn save_at_file(&self, path: &std::path::Path) -> std::io::Result<()> {
         let raw = serde_json::to_string_pretty(&self.secrets)?;
-        crate::storage::atomic_write(path, raw.as_bytes())
+        crate::storage::atomic_write_secret(path, raw.as_bytes())
     }
 
     /// 사용자 공유 폴더(`<Connect Code>/secrets.json`)의 시크릿 저장소를 읽는다.

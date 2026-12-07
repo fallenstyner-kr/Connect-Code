@@ -83,8 +83,11 @@ fn mask_named(text: &str) -> String {
                 i += 1;
             }
             let key: String = chars[start..i].iter().collect();
-            // 다음이 `:` 또는 `=` (선택 공백) 이면 값 영역.
+            // SEC-H01: JSON 따옴표 키(`"apiKey": "..."`)의 닫는 따옴표도 건너뛴다.
             let mut j = i;
+            if j < chars.len() && (chars[j] == '"' || chars[j] == '\'') {
+                j += 1;
+            }
             while j < chars.len() && chars[j] == ' ' {
                 j += 1;
             }
@@ -164,28 +167,34 @@ fn mask_value(val: &str, level: &str) -> String {
     format!("{head}…[redacted:{n}]")
 }
 
-/// `Bearer <token>` 형태 — `bearer ` 다음 토큰을 마스킹.
+/// `Bearer <token>` 형태 — `bearer ` 다음 토큰을 모두 마스킹 (SEC-H01: 원문 토큰 잔존 수정).
 fn mask_bearer(text: &str) -> String {
     let needle = "bearer ";
-    // ASCII 소문자화는 바이트 길이를 바꾸지 않는다 — `to_lowercase` 의 위치로 원문을 자르면 패닉할 수 있다.
-    let lower = text.to_ascii_lowercase();
-    match lower.find(needle) {
-        Some(idx) => {
-            let before = &text[..idx];
-            let after = &text[idx + needle.len()..];
-            let token_len = after
-                .chars()
-                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
-                .count();
-            let masked = if token_len > 0 {
-                format!("**[redacted:{token_len}]")
-            } else {
-                String::new()
-            };
-            format!("{before}Bearer {masked}{after}")
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.to_ascii_lowercase().find(needle) {
+        let before = &rest[..idx];
+        let after = &rest[idx + needle.len()..];
+        let mut token_bytes = 0usize;
+        let mut token_chars = 0usize;
+        for ch in after.chars() {
+            if ch.is_whitespace() || ch == '"' || ch == '\'' || ch == ',' || ch == ';' {
+                break;
+            }
+            token_bytes += ch.len_utf8();
+            token_chars += 1;
         }
-        None => text.to_string(),
+        out.push_str(before);
+        out.push_str("Bearer ");
+        if token_chars > 0 {
+            out.push_str(&format!("**[redacted:{token_chars}]"));
+            rest = &after[token_bytes..];
+        } else {
+            rest = after;
+        }
     }
+    out.push_str(rest);
+    out
 }
 
 /// `sk-…` (OpenAI/Anthropic 스타일) · `sk-ant-…`.
@@ -228,9 +237,29 @@ fn mask_google(text: &str) -> String {
     re_mask(text, |t: &str| t.starts_with("AIza"))
 }
 
-/// PEM 프라이빗 키 `-----BEGIN … PRIVATE KEY-----`.
+/// PEM 프라이빗 키 `-----BEGIN … PRIVATE KEY----- … -----END … PRIVATE KEY-----` 블록 전체 마스킹 (SEC-H01).
 fn mask_pem(text: &str) -> String {
-    re_mask(text, |t: &str| t.starts_with("-----BEGIN"))
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("-----BEGIN") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        if let Some(end_tag) = tail.find("-----END") {
+            let after_end = &tail[end_tag..];
+            let block_end = after_end
+                .find("-----")
+                .and_then(|_| after_end[8..].find("-----").map(|k| end_tag + 8 + k + 5))
+                .unwrap_or(tail.len());
+            out.push_str(&format!("**[redacted:{block_end}]"));
+            rest = &tail[block_end..];
+        } else {
+            let line_end = tail.find('\n').unwrap_or(tail.len());
+            out.push_str(&format!("**[redacted:{line_end}]"));
+            rest = &tail[line_end..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 토큰(공백/인용부호/구두점으로 끊기는 연속) 중 `pred` 를 만족하는 것만 마스킹 —
@@ -380,7 +409,7 @@ impl RunExecutionLog {
             "workspace": self.workspace,
             "at": now_iso(),
             "configLevel": config_level,
-            "settings": settings,
+            "settings": redact_value(settings),
             "redactionVersion": SECRET_VALUE_RULES_VERSION,
         }));
     }
@@ -658,5 +687,20 @@ mod tests {
 
         drop(_reset);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sec_h01_redact_secrets_masks_bearer_json_named_and_multiline_pem() {
+        let bearer = redact_secrets("Authorization: Bearer secret_token_123456 and Bearer another_secret_987654");
+        assert!(!bearer.contains("secret_token_123456"), "Bearer plaintext leaked: {bearer}");
+        assert!(!bearer.contains("another_secret_987654"), "Second Bearer leaked: {bearer}");
+
+        let json_key = redact_secrets(r#"{"api_key":"sk_live_verysecret999","password":"my_super_secret_pw"}"#);
+        assert!(!json_key.contains("sk_live_verysecret999"), "JSON api_key leaked: {json_key}");
+        assert!(!json_key.contains("my_super_secret_pw"), "JSON password leaked: {json_key}");
+
+        let pem = redact_secrets("before\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----\nafter");
+        assert!(!pem.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw"), "PEM body leaked: {pem}");
+        assert!(pem.contains("before") && pem.contains("after"), "surrounding text lost: {pem}");
     }
 }
