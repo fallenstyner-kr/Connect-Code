@@ -221,13 +221,18 @@ pub fn excel_read(path: &Path, sheet: &str, range: &str) -> OfficeResult {
         if cell.column < sc || cell.column > ec || cell.row < sr || cell.row > er {
             continue;
         }
-        if cell.value.is_empty() {
+        if cell.value.is_empty() && cell.formula.is_none() {
             continue;
         }
-        out.push(json!({
+        let mut entry = json!({
             "ref": make_ref(cell.column, cell.row),
             "value": cell.value,
-        }));
+        });
+        if let Some(formula) = &cell.formula {
+            // 본문이 없는 수식 칸은 공유 수식을 따라가는 칸이다.
+            entry["formula"] = json!(if formula.is_empty() { "(shared formula)".to_string() } else { format!("={formula}") });
+        }
+        out.push(entry);
     }
     OfficeResult::ok(json!({
         "path": path.to_string_lossy().to_string(),
@@ -311,6 +316,8 @@ fn infer_cell_type_and_value(cell: &Value) -> Result<(String, Option<Value>), St
             "cell text is longer than Excel allows ({} characters)",
             crate::xlsx::MAX_CELL_TEXT
         )),
+        // `=` 로 시작하는 값은 수식이다 — 글자로 저장하려면 {"type":"string"} 으로 지정한다(BUG-021).
+        Value::String(s) if is_formula_text(s) => Ok(("formula".to_string(), Some(Value::String(s.clone())))),
         Value::String(s) => Ok(("string".to_string(), Some(Value::String(s.clone())))),
         Value::Bool(b) => Ok(("boolean".to_string(), Some(Value::Bool(*b)))),
         Value::Number(n) => Ok(("number".to_string(), Some(Value::Number(n.clone())))),
@@ -321,6 +328,7 @@ fn infer_cell_type_and_value(cell: &Value) -> Result<(String, Option<Value>), St
                 Some(t) if !t.is_empty() => t.to_string(),
                 _ => match val_opt.as_ref() {
                     Some(Value::Null) => "blank".to_string(),
+                    Some(Value::String(s)) if is_formula_text(s) => "formula".to_string(),
                     Some(Value::String(_)) => "string".to_string(),
                     Some(Value::Bool(_)) => "boolean".to_string(),
                     Some(Value::Number(_)) => "number".to_string(),
@@ -332,13 +340,18 @@ fn infer_cell_type_and_value(cell: &Value) -> Result<(String, Option<Value>), St
                     }
                 },
             };
-            if !matches!(t.as_str(), "string" | "number" | "boolean" | "blank") {
+            if !matches!(t.as_str(), "string" | "number" | "boolean" | "blank" | "formula") {
                 return Err(format!("unsupported excel cell type: {t}"));
             }
             Ok((t, val_opt))
         }
         other => Err(format!("invalid excel cell entry: {other}")),
     }
+}
+
+/// `=A1+B1` 처럼 수식으로 읽을 글자인가 — `=` 하나만 있거나 `==` 로 시작하는 구분선은 글자다.
+fn is_formula_text(s: &str) -> bool {
+    s.len() > 1 && s.starts_with('=') && !s.starts_with("==")
 }
 
 /// 새 xlsx 생성.
@@ -446,6 +459,7 @@ pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
     // 시트 XML.
     let mut sheet_xmls: Vec<String> = Vec::new();
     let mut wb_sheets = String::new();
+    let mut has_formula = false;
     for (i, (name, rows)) in parsed_sheets.iter().enumerate() {
         let mut xml = String::from(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>",
@@ -466,6 +480,11 @@ pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
                         if let Ok(num_str) = format_excel_number(val_opt.as_ref()) {
                             xml.push_str(&format!("<c r=\"{ref_}\"><v>{num_str}</v></c>"));
                         }
+                    }
+                    "formula" => {
+                        let v = val_opt.as_ref().and_then(|x| x.as_str()).unwrap_or("");
+                        xml.push_str(&format!("<c r=\"{ref_}\"><f>{}</f></c>", escape_xml(v.trim_start_matches('='))));
+                        has_formula = true;
                     }
                     "boolean" => {
                         let v = val_opt.as_ref().and_then(|x| x.as_bool()).unwrap_or(false);
@@ -490,8 +509,10 @@ pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
     }
     // workbook.xml.
     let wb = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{}</sheets></workbook>",
-        wb_sheets
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{}</sheets>{}</workbook>",
+        wb_sheets,
+        // 계산값 없이 저장하므로 열 때 다시 계산하게 한다.
+        if has_formula { "<calcPr fullCalcOnLoad=\"1\"/>" } else { "" }
     );
     // rels.
     let mut rels = String::from(
@@ -572,6 +593,13 @@ fn parse_edit(edit: &Value) -> Result<crate::xlsx::CellEdit, String> {
                 .to_string(),
         ),
         "number" => NewValue::Number(format_excel_number(value)?),
+        "formula" => NewValue::Formula(
+            value
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("{reference}: expected formula text"))?
+                .trim_start_matches('=')
+                .to_string(),
+        ),
         "boolean" => NewValue::Bool(
             value
                 .and_then(|v| v.as_bool())

@@ -80,8 +80,41 @@ namespace ConnectCode.Vs2022.Harness
             return exit;
         }
 
+        /// <summary>
+        /// 자산 폴더를 엔진 위치의 세 모양에서 모두 찾는가 — 35차 QA BUG-006. 설치본(`bin\` 의 Rust 래퍼)만 틀려서 저장소 빌드로는 드러나지 않았다.
+        /// </summary>
+        private static void TestAssetLayouts()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "cc-asset-layout-" + Guid.NewGuid().ToString("N"));
+            var assets = Path.Combine(root, "out", "src", "ui", "webview");
+            Directory.CreateDirectory(assets);
+            try
+            {
+                foreach (var relative in new[] { @"bin\connect-rust-wrapper.exe", "connect-rust-wrapper.exe", @"out\cli.js" })
+                {
+                    var found = WebviewAssets.FolderFor(Path.Combine(root, relative));
+                    Check("assets found for " + relative, found != null && string.Equals(Path.GetFullPath(found), Path.GetFullPath(assets), StringComparison.OrdinalIgnoreCase), found ?? "(null)");
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        /// <summary>대체 화면의 파서가 Rust 엔진의 줄을 읽는가 — 35차 QA BUG-006. 줄 모양은 엔진 `webview_protocol.rs` 의 것이다.</summary>
+        private static void TestFallbackEvents()
+        {
+            var delta = RuntimeEvent.Parse("{\"type\":\"streamChunk\",\"value\":\"안녕\"}");
+            Check("fallback reads answer text", delta.Type == "text-delta" && delta.Text == "안녕", delta.Type);
+            var ask = RuntimeEvent.Parse("{\"type\":\"permissionRequest\",\"request\":{\"requestId\":\"r1\",\"reason\":\"why\",\"critical\":true,\"toolUse\":{\"name\":\"bash\"}}}");
+            Check("fallback reads approval request", ask.Type == "permission-request" && ask.RequestId == "r1" && ask.ToolName == "bash" && ask.Critical, ask.Type);
+            var question = RuntimeEvent.Parse("{\"type\":\"userQuestion\",\"event\":{\"requestId\":\"q1\",\"question\":\"which\",\"options\":[\"a\",\"b\"]}}");
+            Check("fallback reads question", question.Type == "user-question" && question.QuestionId == "q1" && question.Message == "which (a / b)", question.Message);
+            Check("fallback hides state signals", RuntimeEvent.Parse("{\"type\":\"contextWindow\",\"event\":{}}").Type == "ignored");
+        }
+
         private static async Task<int> RunAllAsync()
         {
+            TestAssetLayouts();
+            TestFallbackEvents();
             var located = EngineLocator.Locate(Directory.GetCurrentDirectory()); // 저장소 루트에서 돌리거나 환경변수로 지정한다 (BUG-011)
             if (!located.Found) { Console.WriteLine("FAIL " + EngineLocator.DescribeFailure(located)); return 1; }
             var assets = WebviewAssets.FolderFor(located.CliPath);
@@ -110,8 +143,62 @@ namespace ConnectCode.Vs2022.Harness
             await TestStopButtonAsync(located.CliPath);
             if (_questionConfigFile != null) await TestQuestionButtonAsync(located.CliPath);
             else Console.WriteLine("       (질문 시나리오 건너뜀 — question-config.json 을 주지 않았다)");
+            await TestFallbackPageAsync(located.CliPath);
 
             return Done();
+        }
+
+        /// <summary>
+        /// 대체 화면(`Assets\chat.html`)에서 승인 버튼을 눌러 실행이 끝까지 가는가 — 35차 QA BUG-006. 호스트와 같은 모양으로 이벤트를 넘긴다
+        /// (`ChatToolWindowControl.PostEvent` → `window.connectEvent`).
+        /// </summary>
+        private static async Task TestFallbackPageAsync(string cliPath)
+        {
+            var html = Path.Combine(Directory.GetCurrentDirectory(), "Assets", "chat.html");
+            if (!File.Exists(html)) { Console.WriteLine("       (대체 화면 시나리오 건너뜀 — Assets\\chat.html 이 없다)"); return; }
+            Received.Clear();
+            _web.CoreWebView2.NavigateToString(File.ReadAllText(html, Encoding.UTF8));
+            Check("fallback page ready", await WaitForMessage("ready", 20000));
+
+            _runExited = new TaskCompletionSource<bool>();
+            _run = new CliProcess();
+            _run.EventReceived += evt => ConnectEvent(JObject.FromObject(new
+            {
+                type = evt.Type, text = evt.Text, toolName = evt.ToolName, message = evt.Message,
+                requestId = evt.RequestId, questionId = evt.QuestionId, critical = evt.Critical, raw = evt.Raw,
+            }).ToString(Newtonsoft.Json.Formatting.None));
+            _run.Exited += code => _runExited.TrySetResult(true);
+            _run.Start(cliPath, "임시 폴더를 정리해 주세요", SessionPaths.SessionFile(_workspace), SessionPaths.ControlFile(_workspace),
+                _workspace, new Options.EngineSettings(), null, _configFile, "json", "ko-KR");
+
+            var asked = await WaitForDomAsync(
+                "(function(){return document.getElementById('ask').classList.contains('show') ? document.getElementById('askText').textContent : '';})()", 40000);
+            Check("fallback shows an approval prompt", asked.Contains("bash"), asked);
+            await EvalAsync("(function(){var b=document.querySelector('#askButtons button'); if(b) b.click();})()");
+            var decision = await WaitForObject("permission", 10000);
+            Check("fallback button posts the decision", decision != null && (bool)decision["approved"], DescribeReceived());
+            if (decision != null)
+            {
+                ControlFile.WritePermissionResponse(SessionPaths.ControlFile(_workspace), (string)decision["requestId"], true, "fallback");
+            }
+            var finished = await Task.WhenAny(_runExited.Task, Task.Delay(40000));
+            Check("fallback run finished after approval", finished == _runExited.Task);
+            var text = await WaitForDomAsync("(function(){var t=document.getElementById('log').textContent; return /정리를 마쳤습니다/.test(t) ? t : '';})()", 10000);
+            Check("fallback shows the answer", text.Length > 0);
+            Check("fallback shows no raw JSON", await EvalAsync("(function(){return String(document.querySelectorAll('.row.unknown').length);})()") == "0",
+                await EvalAsync("(function(){var u=document.querySelector('.row.unknown'); return u ? u.textContent.slice(0,200) : '';})()"));
+        }
+
+        private static void ConnectEvent(string json)
+        {
+            var web = _web;
+            if (web == null || web.IsDisposed) return;
+            if (web.InvokeRequired)
+            {
+                try { web.BeginInvoke((Action)(() => ConnectEvent(json))); } catch (Exception) { }
+                return;
+            }
+            var ignored = web.CoreWebView2.ExecuteScriptAsync("window.connectEvent && window.connectEvent(" + Newtonsoft.Json.JsonConvert.SerializeObject(json) + ")");
         }
 
         // ------------------------------------------------------------------ 보내기 버튼

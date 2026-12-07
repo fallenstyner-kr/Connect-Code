@@ -25,8 +25,8 @@ fn split_segments(cmd: &str) -> Vec<&str> {
     let bytes = cmd.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        let two = if i + 1 < bytes.len() { &cmd[i..i + 2] } else { "" };
-        if two == "&&" || two == "||" {
+        // 바이트로만 비교한다 — `&cmd[i..i + 2]` 는 한글 같은 여러 바이트 글자 중간에서 패닉한다(BUG-001).
+        if matches!(bytes.get(i..i + 2), Some(b"&&") | Some(b"||")) {
             segs.push(&cmd[start..i]);
             i += 2;
             start = i;
@@ -155,5 +155,19 @@ mod tests {
         assert!(is_shell_command_readonly("ls && pwd && cat a.txt"));
         assert!(!is_shell_command_readonly("ls && echo hi >> out.txt"));
         assert!(!is_shell_command_readonly("git status; rm a.txt"));
+    }
+}
+
+#[cfg(test)]
+mod non_ascii_tests {
+    use super::*;
+
+    #[test]
+    fn non_ascii_commands_are_classified_without_panicking() {
+        for cmd in ["echo 안녕", "git commit -m \"수정\"", "python 분석.py", "echo café", "echo 🚀", "echo hi # 주석", "한", "ls 폴더 && cat 파일 || echo 끝"] {
+            let _ = split_segments(cmd);
+            let _ = is_shell_command_readonly(cmd);
+        }
+        assert_eq!(split_segments("ls 가&&cat 나||pwd"), vec!["ls 가", "cat 나", "pwd"]);
     }
 }

@@ -1574,7 +1574,12 @@ fn handle_normal_ipc(
                     &ctx_w.workspace,
                 );
                 if let Some(target_p) = target_p {
-                    ctx_w.ipc.push(serde_json::json!({ "type": "prompt", "value": target_p }));
+                    // 화면의 보내기 경로로 보낸다 — 질문 말풍선이 먼저 그려져, 새 답이 다른 질문의 답처럼 보이지 않는다.
+                    // 같은 질문을 다시 받은 모델이 이미 한 파일 변경 · 명령을 되풀이하지 않게 한 줄을 덧붙인다 (35차 QA BUG-032).
+                    let _ = eval_message(
+                        &proxy_w,
+                        &serde_json::json!({ "type": "injectPrompt", "value": regenerate_prompt(&target_p) }),
+                    );
                 } else {
                     let _ = eval_message(&proxy_w, &notice(&tr!("다시 생성할 이전 질문이 없습니다.", "There is no earlier prompt to regenerate."), &tr!("다시 생성", "Regenerate"), "info"));
                 }
@@ -1627,12 +1632,13 @@ fn handle_normal_ipc(
 
         // 원본: exportChat — 지금 대화를 파일로.
         "exportChat" => {
-            let note = match export_chat(&ctx_w.workspace) {
-                Ok(Some(path)) => notice(&tr!("대화를 내보냈습니다: {}", "Conversation exported: {}", path.display()), &tr!("내보내기", "Export"), "info"),
-                Ok(None) => notice(&tr!("내보낼 대화가 없습니다.", "There is no conversation to export."), &tr!("내보내기", "Export"), "info"),
-                Err(err) => notice(&tr!("대화를 내보내지 못했습니다: {err}", "Could not export the conversation: {err}"), &tr!("내보내기", "Export"), "warning"),
-            };
-            let _ = eval_message(&proxy_w, &note);
+            // 저장 위치를 고르는 창은 오래 열려 있을 수 있어 IPC 워커를 붙잡지 않는다.
+            let workspace = ctx_w.workspace.clone();
+            let proxy_export = proxy_w.clone();
+            thread::spawn(move || {
+                let note = export_chat_with_dialog(&workspace);
+                let _ = eval_message(&proxy_export, &note);
+            });
         }
 
         // 원본: continuationResume — 끝을 못 본 실행을 이어 간다 (보통의 질문과 같은 길).
@@ -2223,6 +2229,7 @@ fn handle_normal_ipc(
             let p = m["path"].as_str().unwrap_or("");
             match workspace_ops::create_workspace_file(&ctx_w.workspace, p, "") {
                 Ok(v) => {
+                    explorer_op_result(&proxy_w, "createFile", Ok(String::new()));
                     spawn_workspace_tree(&ctx_w, &proxy_w);
                     if m["openAfter"].as_bool().unwrap_or(true) {
                         if let Some(fp) = v["path"].as_str() {
@@ -2236,14 +2243,17 @@ fn handle_normal_ipc(
                         }
                     }
                 }
-                Err(e) => { let _ = eval_message(&proxy_w, &notice(&e, &tr!("새 파일", "New file"), "warning")); }
+                Err(e) => explorer_op_result(&proxy_w, "createFile", Err(e)),
             }
         }
         "desktop:createDir" => {
             let p = m["path"].as_str().unwrap_or("");
             match workspace_ops::create_workspace_dir(&ctx_w.workspace, p) {
-                Ok(_) => spawn_workspace_tree(&ctx_w, &proxy_w),
-                Err(e) => { let _ = eval_message(&proxy_w, &notice(&e, &tr!("새 폴더", "New folder"), "warning")); }
+                Ok(_) => {
+                    explorer_op_result(&proxy_w, "createDir", Ok(String::new()));
+                    spawn_workspace_tree(&ctx_w, &proxy_w)
+                }
+                Err(e) => explorer_op_result(&proxy_w, "createDir", Err(e)),
             }
         }
         "desktop:renameEntry" => {
@@ -2256,9 +2266,10 @@ fn handle_normal_ipc(
                         "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onEntryRenamed",
                         &renamed,
                     );
+                    explorer_op_result(&proxy_w, "renameEntry", Ok(String::new()));
                     spawn_workspace_tree(&ctx_w, &proxy_w)
                 }
-                Err(e) => { let _ = eval_message(&proxy_w, &notice(&e, &tr!("이름 변경", "Rename"), "warning")); }
+                Err(e) => explorer_op_result(&proxy_w, "renameEntry", Err(e)),
             }
         }
         "desktop:deleteEntry" => {
@@ -2276,10 +2287,10 @@ fn handle_normal_ipc(
                     } else {
                         tr!("휴지통으로 옮겼습니다: {path}", "Moved to the recycle bin: {path}")
                     };
-                    let _ = eval_message(&proxy_w, &notice(&message, &tr!("삭제", "Delete"), "info"));
+                    explorer_op_result(&proxy_w, "deleteEntry", Ok(message));
                     spawn_workspace_tree(&ctx_w, &proxy_w)
                 }
-                Err(e) => { let _ = eval_message(&proxy_w, &notice(&e, &tr!("삭제", "Delete"), "warning")); }
+                Err(e) => explorer_op_result(&proxy_w, "deleteEntry", Err(e)),
             }
         }
         "desktop:revealInExplorer" => {
@@ -2840,6 +2851,7 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
     let ipc_wake = ctx.ipc_wake.clone();
     let proxy = event_loop.create_proxy();
     start_mcp_host(ctx, &proxy);
+    spawn_connection_retry(ctx, &proxy);
 
     // 워커 스레드 — 설정 파일을 확인하고, 엔진을 시작하는 대기.
     let mut ctx_w = ctx.clone();
@@ -3154,6 +3166,21 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
                         return;
                     }
                 }
+                // 작업이 도는 중이면 한 번 묻는다 — 대화는 남지만 진행 중이던 실행은 끊긴다 (35차 QA 개선).
+                if close_needs_run_confirmation(busy_on_exit.load(Ordering::SeqCst), engine_is_running(&engine_on_exit)) {
+                    let owner = *hwnd_on_close.lock().unwrap_or_else(|e| e.into_inner());
+                    let text = tr!(
+                        "작업이 실행 중입니다. 지금 종료하면 진행 중인 작업이 중단됩니다 (대화 내용은 보존됩니다).
+
+종료할까요?",
+                        "A task is still running. Quitting now stops it (the conversation is kept).
+
+Quit?"
+                    );
+                    if !confirm_dialog(owner, &text) {
+                        return;
+                    }
+                }
                 // 디바운스 중인 마지막 입력 초안을 잃지 않는다 (plan/07 §3.2-3).
                 flush_input_drafts();
                 if let Some(host) = mcp_on_exit.get() {
@@ -3174,6 +3201,24 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
             _ => {}
         }
     });
+}
+
+/// 파일 탐색기 작업(새 파일 · 새 폴더 · 이름 변경 · 삭제)의 결과 — 채팅 기록에 경고 카드를 쌓지 않고, 입력 창이 열려 있으면 그 안에, 아니면 잠깐 뜨는 안내로 보인다 (35차 QA 개선).
+fn explorer_op_result(proxy: &tao::event_loop::EventLoopProxy<Cmd>, op: &str, result: Result<String, String>) {
+    let payload = match result {
+        Ok(message) => serde_json::json!({ "op": op, "ok": true, "message": message }),
+        Err(message) => serde_json::json!({ "op": op, "ok": false, "message": message }),
+    };
+    let _ = eval_call(
+        proxy,
+        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onExplorerOpResult",
+        &payload,
+    );
+}
+
+/// 창을 닫을 때 "실행 중이다" 를 확인받아야 하는가.
+fn close_needs_run_confirmation(busy: bool, engine_running: bool) -> bool {
+    busy && engine_running
 }
 
 fn remove_pending_items(
@@ -3471,7 +3516,8 @@ fn enqueue_or_steer_running(
 /// 평문 안내만 더한다.
 fn recover_from_unexpected_engine_exit(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
     let sf = desktop_session_file(&ctx.workspace);
-    if connect_engine::session::recover_interrupted_turns_after_user_stop(&sf) == 0 {
+    // 사용자가 멈춘 것이 아니다 — 이력에 "사용자가 실행을 중지했습니다" 를 남기면 사실과 다르다 (35차 QA BUG-043).
+    if connect_engine::session::recover_interrupted_turns(&sf) == 0 {
         let last_p = ctx.latest_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if !last_p.trim().is_empty() {
             let _ = connect_engine::session::append_aborted_turn(&sf, &last_p, "");
@@ -4329,18 +4375,55 @@ fn export_chat(workspace: &str) -> std::io::Result<Option<std::path::PathBuf>> {
     export_chat_to(&messages, &export_dir())
 }
 
+/// 내보내기 — 저장 위치를 사용자가 고른다(35차 QA 개선). 취소하면 아무것도 쓰지 않고, 창을 못 띄우면 내려받기 폴더에 저장한다.
+fn export_chat_with_dialog(workspace: &str) -> Value {
+    let title = tr!("내보내기", "Export");
+    let messages = restored_messages(workspace);
+    if messages.is_empty() {
+        return notice(&tr!("내보낼 대화가 없습니다.", "There is no conversation to export."), &title, "info");
+    }
+    let name = format!("connect-chat-{}.md", connect_engine::session::epoch_secs());
+    let result = match save_file_dialog(&export_dir(), &name, "Markdown (*.md)|*.md|All files (*.*)|*.*") {
+        Ok(None) => return notice(&tr!("내보내기를 취소했습니다.", "Export canceled."), &title, "info"),
+        Ok(Some(path)) => write_export_markdown(&messages, &path).map(Some),
+        Err(()) => export_chat_to(&messages, &export_dir()),
+    };
+    match result {
+        Ok(Some(path)) => notice(&tr!("대화를 내보냈습니다: {}", "Conversation exported: {}", path.display()), &title, "info"),
+        Ok(None) => notice(&tr!("내보낼 대화가 없습니다.", "There is no conversation to export."), &title, "info"),
+        Err(err) => notice(&tr!("대화를 내보내지 못했습니다: {err}", "Could not export the conversation: {err}"), &title, "warning"),
+    }
+}
+
 fn export_chat_to(messages: &[Value], dir: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
     if messages.is_empty() {
         return Ok(None);
     }
-    let mut out = String::from(&tr!("# Connect Code 대화\n", "# Connect Code conversation\n"));
+    let path = dir.join(format!("connect-chat-{}.md", connect_engine::session::epoch_secs()));
+    std::fs::write(&path, export_markdown(messages))?;
+    Ok(Some(path))
+}
+
+/// 대화를 Markdown 글로 만든다.
+fn export_markdown(messages: &[Value]) -> String {
+    let mut out = String::from(&tr!("# Connect Code 대화
+", "# Connect Code conversation
+"));
     for m in messages {
         let who = if m["role"] == "user" { &tr!("사용자", "User") } else { &tr!("어시스턴트", "Assistant") };
-        out.push_str(&format!("\n## {who}\n\n{}\n", m["content"].as_str().unwrap_or("")));
+        out.push_str(&format!("
+## {who}
+
+{}
+", m["content"].as_str().unwrap_or("")));
     }
-    let path = dir.join(format!("connect-chat-{}.md", connect_engine::session::epoch_secs()));
-    std::fs::write(&path, out)?;
-    Ok(Some(path))
+    out
+}
+
+/// 사용자가 고른 경로에 대화를 쓴다.
+fn write_export_markdown(messages: &[Value], path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    std::fs::write(path, export_markdown(messages))?;
+    Ok(path.to_path_buf())
 }
 
 /// K-5: 응답 완료 전 비정상/강제 종료 시 복원할 미완료 입력 임시 파일 경로.
@@ -4507,6 +4590,22 @@ fn send_header(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) -> Vec<S
     models
 }
 
+/// 마지막 모델 조회가 모델을 돌려줬는가. 앱을 켠 뒤에 서버를 시작해도 화면이 "연결 끊김" 에 머물지 않게 하는 기준이다 (35차 QA BUG-031).
+static MODELS_REACHABLE: AtomicBool = AtomicBool::new(true);
+
+/// 서버에 닿지 않는 동안만 15초마다 모델을 다시 묻는다. 닿으면 멈춘다 — 정상일 때 서버에 요청을 보내지 않는다.
+fn spawn_connection_retry(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    let ctx = ctx.clone();
+    let proxy = proxy.clone();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(15));
+        if MODELS_REACHABLE.load(Ordering::SeqCst) || engine_is_generating(&ctx) {
+            continue;
+        }
+        send_header(&ctx, &proxy);
+    });
+}
+
 /// 설정을 읽지 못하는 이유. 이때는 서버에 묻기 전에 실패하므로 서버 탓으로 보이면 안 된다.
 fn config_load_error(config_file: &str) -> Option<String> {
     connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(config_file)))
@@ -4541,6 +4640,7 @@ fn send_connection_status(
     selected: &str,
     fetch_err: Option<String>,
 ) {
+    MODELS_REACHABLE.store(!models.is_empty(), Ordering::SeqCst);
     let _ = eval_call(
         proxy,
         "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.updateConnectionStatus",
@@ -5568,6 +5668,25 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
             applied.push((*sec).to_string());
         }
     }
+    // 화면이 비운 선택 항목은 파일에서 지운다(`unset`) — 남겨 두면 "저장했습니다" 뒤에도 옛 값이 적용된다.
+    for dotted in m["unset"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let Some((section, rest)) = dotted.split_once('.') else { continue };
+        if !ALLOWED_SECTIONS.contains(&section) {
+            rejected.push(format!("unset={dotted}"));
+            continue;
+        }
+        let (parents, leaf) = match rest.rsplit_once('.') {
+            Some((parents, leaf)) => (Some(parents), leaf),
+            None => (None, rest),
+        };
+        let mut node = cfg.get_mut(section);
+        for part in parents.iter().flat_map(|p| p.split('.')) {
+            node = node.and_then(|n| n.get_mut(part));
+        }
+        if node.and_then(Value::as_object_mut).and_then(|map| map.remove(leaf)).is_some() {
+            applied.push(section.to_string());
+        }
+    }
     normalize_profiles_in_config(&mut cfg);
 
     // D-08: 작업 폴더 — 이번 선택을 현재 값으로, 최근 목록(최대 5) 에 앞세운다.
@@ -5795,6 +5914,19 @@ fn augment_stream_message(raw_line: &str, regen_id: &str) -> String {
         return v.to_string();
     }
     raw_line.to_string()
+}
+
+/// 다시 생성에 보낼 글 — 같은 질문 뒤에 "이미 한 일은 되풀이하지 말라" 는 한 줄을 붙인다.
+fn regenerate_prompt(original: &str) -> String {
+    format!(
+        "{original}
+
+{}",
+        tr!(
+            "(다시 생성 — 앞서 이미 수행한 파일 변경 · 명령은 다시 실행하지 말고, 답변만 새로 작성해 주세요.)",
+            "(Regenerate — do not repeat file changes or commands already done; write the answer again only.)"
+        )
+    )
 }
 
 /// 다시 생성(`regenerate`) 대상 프롬프트를 고른다.
@@ -6295,8 +6427,22 @@ fn profiles_view(config_file: &str, workspace: &str) -> Value {
     serde_json::json!({
         "profiles": profiles,
         "activeProfile": active,
+        "effective": effective_server(config_file),
         "_enums": { "engine": connect_engine::schema::ENGINES },
     })
+}
+
+/// 엔진이 실제로 쓰는 서버 — 환경변수(`CONNECT_*`, `CONNECT_CODE_*`)와 공유 `.env` 가 설정 파일의 프로필을 덮는다.
+/// 프로필 창이 파일의 값만 "적용 중" 으로 보이면 사용자가 다른 서버를 쓰는 줄 모른다 (35차 QA BUG-044).
+fn effective_server(config_file: &str) -> Value {
+    match connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(config_file))) {
+        Ok(st) => serde_json::json!({
+            "engine": st.engine.as_str(),
+            "baseUrl": st.base_url,
+            "model": st.model,
+        }),
+        Err(_) => Value::Null,
+    }
 }
 
 fn select_profile(config_file: &str, name: &str) -> Result<(), String> {
@@ -7182,8 +7328,17 @@ fn switch_workspace(config_file: &str, target: &str) -> Result<String, String> {
 fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
+        let title = tr!("Connect Code 작업 폴더 선택", "Select the Connect Code work folder");
+        // 현재 Windows 의 폴더 선택 창(주소 표시줄 · 검색 · 즐겨찾기). 못 띄우면 예전 창으로 물러난다 (35차 QA 개선).
+        match run_powershell_sta(&modern_folder_dialog_script(initial_dir, &title)) {
+            Some(out) => {
+                let picked = out.trim().to_string();
+                return if picked.is_empty() || picked == "CANCEL" { None } else { Some(picked) };
+            }
+            None => {}
+        }
         let escaped_dir = initial_dir.replace('\'', "''");
-        let title = tr!("Connect Code 작업 폴더 선택", "Select the Connect Code work folder").replace('\'', "''");
+        let title = title.replace('\'', "''");
         let ps = format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              Add-Type -AssemblyName System.Windows.Forms; \
@@ -7193,16 +7348,8 @@ fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
              if (Test-Path -LiteralPath '{escaped_dir}') {{ $d.SelectedPath = '{escaped_dir}' }}; \
              if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"
         );
-        let out = workspace_ops::hide_console_window(&mut Command::new("powershell"))
-            .args(["-NoProfile", "-STA", "-Command", &ps])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let out = run_powershell_sta(&ps)?;
+        let s = out.trim().to_string();
         if s.is_empty() {
             None
         } else {
@@ -7213,6 +7360,121 @@ fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
     {
         let _ = initial_dir;
         None
+    }
+}
+
+/// STA PowerShell 에서 스크립트를 돌리고 표준 출력을 돌려준다. 실행하지 못했거나 종료 코드가 0 이 아니면 `None`.
+/// 스크립트는 `-EncodedCommand` 로 넘긴다 — 줄바꿈 · 따옴표를 명령줄 인용에 맡기지 않는다.
+#[cfg(target_os = "windows")]
+fn run_powershell_sta(script: &str) -> Option<String> {
+    use base64::Engine as _;
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    let out = workspace_ops::hide_console_window(&mut Command::new("powershell"))
+        .args(["-NoProfile", "-STA", "-NonInteractive", "-EncodedCommand", &encoded])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `IFileOpenDialog`(폴더 고르기 모드)를 부르는 스크립트. 사용자가 취소하면 `CANCEL` 을 출력한다.
+#[cfg(target_os = "windows")]
+fn modern_folder_dialog_script(initial_dir: &str, title: &str) -> String {
+    let q = |v: &str| v.replace('\'', "''");
+    format!(
+        r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CcFolderPicker {{
+  [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class FileOpenDialogCom {{ }}
+  [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IShellItem {{
+    void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+    void GetParent(out IShellItem ppsi);
+    void GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string name);
+  }}
+  [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IFileDialog {{
+    [PreserveSig] int Show(IntPtr parent);
+    void SetFileTypes(uint count, IntPtr types);
+    void SetFileTypeIndex(uint index);
+    void GetFileTypeIndex(out uint index);
+    void Advise(IntPtr events, out uint cookie);
+    void Unadvise(uint cookie);
+    void SetOptions(uint options);
+    void GetOptions(out uint options);
+    void SetDefaultFolder(IShellItem item);
+    void SetFolder(IShellItem item);
+    void GetFolder(out IShellItem item);
+    void GetCurrentSelection(out IShellItem item);
+    void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name);
+    void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string name);
+    void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+    void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string text);
+    void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string text);
+    void GetResult(out IShellItem item);
+  }}
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+  static extern void SHCreateItemFromParsingName(string path, IntPtr pbc, ref Guid riid, out IShellItem item);
+  public static string Pick(string initial, string title) {{
+    var dialog = (IFileDialog)new FileOpenDialogCom();
+    uint options; dialog.GetOptions(out options);
+    dialog.SetOptions(options | 0x20 | 0x40 | 0x800);
+    dialog.SetTitle(title);
+    if (!string.IsNullOrEmpty(initial) && System.IO.Directory.Exists(initial)) {{
+      var iid = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+      IShellItem folder; SHCreateItemFromParsingName(initial, IntPtr.Zero, ref iid, out folder);
+      dialog.SetFolder(folder);
+    }}
+    int hr = dialog.Show(IntPtr.Zero);
+    if (hr == unchecked((int)0x800704C7)) return "CANCEL";
+    if (hr != 0) Marshal.ThrowExceptionForHR(hr);
+    IShellItem result; dialog.GetResult(out result);
+    string path; result.GetDisplayName(0x80058000, out path);
+    return path;
+  }}
+}}
+'@
+[Console]::WriteLine([CcFolderPicker]::Pick('{initial}', '{title}'))
+"#,
+        // 셸 항목 API 는 슬래시 경로를 받지 않는다.
+        initial = q(&initial_dir.replace('/', "\\")),
+        title = q(title)
+    )
+}
+
+/// 저장 위치를 사용자가 고르게 한다 — 취소하면 `Ok(None)`, 대화상자를 띄우지 못하면 `Err` (호출자가 기본 위치로 물러난다).
+fn save_file_dialog(initial_dir: &std::path::Path, file_name: &str, filter: &str) -> Result<Option<std::path::PathBuf>, ()> {
+    #[cfg(target_os = "windows")]
+    {
+        let q = |v: &str| v.replace('\'', "''");
+        let ps = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.SaveFileDialog; \
+             $d.InitialDirectory = '{dir}'; $d.FileName = '{name}'; $d.Filter = '{filter}'; $d.OverwritePrompt = $true; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }} else {{ Write-Output 'CANCEL' }}",
+            dir = q(&initial_dir.to_string_lossy()),
+            name = q(file_name),
+            filter = q(filter)
+        );
+        let out = run_powershell_sta(&ps).ok_or(())?;
+        let picked = out.trim();
+        if picked.is_empty() || picked == "CANCEL" {
+            return Ok(None);
+        }
+        Ok(Some(std::path::PathBuf::from(picked)))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (initial_dir, file_name, filter);
+        Err(())
     }
 }
 
@@ -7956,6 +8218,38 @@ mod tests {
     /// `expand_dotted_keys` 가 중첩까지는 해 줘도 `save_settings` 가 조용히 버린다 — 화면에선
     /// 체크박스가 꺼졌는데 디스크엔 전혀 안 남는 현상으로, CDP 로 실제 설정 화면을 열어
     /// 토글·저장·재확인까지 해 보고서야 찾았다.
+    /// 35차 QA BUG-008: 바꾼 항목만 온 저장은 그 항목만 쓰고, 기존 키는 두고, 비운 선택 항목은 지운다.
+    #[test]
+    fn save_settings_writes_only_what_the_screen_sent_and_removes_unset_keys() {
+        let dir = tmp("save-changed-only");
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, r#"{"goal":{"maxIterations":7},"generation":{"topP":0.5,"temperature":0.2}}"#).unwrap();
+        let path = cfg.to_str().unwrap();
+        let ws = dir.to_string_lossy().to_string();
+
+        // 아무것도 안 바꾸고 저장 — 파일 내용이 늘지 않는다.
+        let (_, rejected) = save_settings(path, &ws, &serde_json::json!({ "type": "desktop:saveSettings", "advanced": {} }));
+        assert!(rejected.is_empty(), "{rejected:?}");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        for key in ["mode", "baseUrl", "workspace", "runtime", "plan", "secondBrain", "contextWindow", "hooks"] {
+            assert!(v.get(key).is_none(), "{key} 가 생겼다: {v}");
+        }
+        assert_eq!(v["goal"], serde_json::json!({ "maxIterations": 7 }));
+
+        let m = serde_json::json!({
+            "type": "desktop:saveSettings",
+            "advanced": { "generation.temperature": 0.9 },
+            "unset": ["generation.topP"],
+        });
+        let (applied, rejected) = save_settings(path, &ws, &m);
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert!(applied.contains(&"generation".to_string()), "{applied:?}");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(v["generation"], serde_json::json!({ "temperature": 0.9 }));
+        assert_eq!(v["goal"], serde_json::json!({ "maxIterations": 7 }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn save_settings_persists_the_undo_section_from_the_advanced_payload() {
         let dir = tmp("save-undo");
@@ -8871,6 +9165,48 @@ mod tests {
         let untouched = augment_stream_message(r#"{"type":"streamChunk","value":"hi"}"#, "regen-abc");
         assert_eq!(untouched, r#"{"type":"streamChunk","value":"hi"}"#);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_view_reports_the_server_the_engine_really_uses() {
+        let dir = tmp("effective-server");
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, r#"{"baseUrl":"http://127.0.0.1:1111/v1","model":"from-file"}"#).unwrap();
+        let view = profiles_view(cfg.to_str().unwrap(), dir.to_str().unwrap());
+        assert_eq!(view["effective"]["baseUrl"], "http://127.0.0.1:1111/v1");
+        assert_eq!(view["effective"]["model"], "from-file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_writes_to_the_path_the_user_chose() {
+        let dir = tmp("export-chosen");
+        let target = dir.join("내 대화.md");
+        let messages = vec![
+            serde_json::json!({ "role": "user", "content": "질문" }),
+            serde_json::json!({ "role": "assistant", "content": "답" }),
+        ];
+        let written = write_export_markdown(&messages, &target).unwrap();
+        assert_eq!(written, target);
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("질문") && text.contains("답"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_asks_only_while_a_run_is_active() {
+        assert!(close_needs_run_confirmation(true, true));
+        assert!(!close_needs_run_confirmation(false, true));
+        assert!(!close_needs_run_confirmation(true, false), "엔진이 이미 죽었으면 끊을 실행이 없다");
+    }
+
+    #[test]
+    fn regenerate_prompt_keeps_the_question_and_forbids_repeating_work() {
+        let text = regenerate_prompt("파일에 한 줄 추가해 줘");
+        assert!(text.starts_with("파일에 한 줄 추가해 줘
+
+("), "{text}");
+        assert!(text.contains("다시 실행하지 말고") || text.contains("do not repeat"), "{text}");
     }
 
     #[test]

@@ -71,7 +71,9 @@ pub fn doctor_report(settings: &Settings, probe: &ProbeResult) -> Value {
     // 관리 .gitignore 줄 — 원본 보고.
     let gitignore_lines = managed_gitignore_lines();
     json!({
-        "ok": probe.reachable,
+        // 서버가 응답해도 설정한 모델이 목록에 없으면 정상이 아니다 — `--strict` 가 놓치던 경우(35차 BUG-040).
+        "reachable": probe.reachable,
+        "ok": probe.reachable && !(probe.model_not_in_list(&model) && !probe.models.is_empty()),
         "engine": settings.engine.as_str(),
         "baseUrl": settings.base_url,
         "model": model,
@@ -97,7 +99,7 @@ pub fn doctor_report(settings: &Settings, probe: &ProbeResult) -> Value {
 /// 항상 raw JSON을 냈다). `doctor_report()` 가 만든 JSON을 다시 쓰지 않고 그 결과에서 읽기만
 /// 한다 — 판단 로직이 두 곳에서 갈리지 않게.
 pub fn doctor_text_summary(out: &Value) -> String {
-    let ok = out["ok"].as_bool().unwrap_or(false);
+    let ok = out["reachable"].as_bool().or_else(|| out["ok"].as_bool()).unwrap_or(false);
     let model_not_in_list = out["modelNotInList"].as_bool().unwrap_or(false);
     let model = out["model"].as_str().unwrap_or("");
     let models: Vec<&str> = out["models"]

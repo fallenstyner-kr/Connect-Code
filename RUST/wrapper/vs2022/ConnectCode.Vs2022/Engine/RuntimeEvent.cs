@@ -83,8 +83,79 @@ namespace ConnectCode.Vs2022.Engine
                     evt.QuestionId = (string)o["questionId"];
                     evt.Message = (string)o["localized"] ?? (string)o["question"] ?? string.Empty;
                     break;
+                default:
+                    ReadScreenMessage(evt, o);
+                    break;
             }
             return evt;
+        }
+
+        /// <summary>
+        /// Rust 엔진의 `--output-format json` 은 웹뷰 어휘로 낸다 — 35차 QA BUG-006. 이름을 모르면 대체 화면에는 답 대신 원문 JSON 이 쌓이고,
+        /// 승인 버튼이 없어 실행이 응답을 기다리며 멈춘다. 대체 화면의 어휘로 옮기고, 그릴 것이 없는 상태 신호는 `ignored` 로 둔다.
+        /// 여기 없는 이름은 종전대로 원문을 보인다.
+        /// </summary>
+        private static void ReadScreenMessage(RuntimeEvent evt, JObject o)
+        {
+            switch (evt.Type)
+            {
+                case "streamChunk":
+                    evt.Type = "text-delta";
+                    evt.Text = Str(o["value"]);
+                    break;
+                case "finalAnswer":
+                    evt.Type = "final-answer";
+                    evt.Text = Str(o["value"]);
+                    break;
+                case "toolStart":
+                    evt.Type = "tool-call";
+                    evt.ToolName = Str(o.SelectToken("toolUse.name"));
+                    break;
+                case "permissionRequest":
+                    evt.Type = "permission-request";
+                    evt.RequestId = (string)o.SelectToken("request.requestId");
+                    evt.ToolName = Str(o.SelectToken("request.toolUse.name"));
+                    evt.Message = Str(o.SelectToken("request.reason"));
+                    evt.Critical = (bool?)o.SelectToken("request.critical") ?? false;
+                    break;
+                case "userQuestion":
+                    evt.Type = "user-question";
+                    evt.QuestionId = (string)o.SelectToken("event.requestId");
+                    evt.Message = Str(o.SelectToken("event.question"));
+                    var options = o.SelectToken("event.options") as JArray;
+                    if (options != null && options.Count > 0) evt.Message += " (" + string.Join(" / ", options) + ")";
+                    break;
+                case "userMessage":
+                    evt.Type = "status";
+                    evt.Message = Str(o.SelectToken("event.message"));
+                    break;
+                case "retry":
+                    evt.Type = "status";
+                    evt.Message = "재시도 " + Str(o.SelectToken("event.attempt")) + "/" + Str(o.SelectToken("event.total")) + " — " + Str(o.SelectToken("event.errorSummary"));
+                    break;
+                case "streamStart":
+                case "streamEnd":
+                case "reasoningChunk":
+                case "toolEnd":
+                case "contextWindow":
+                case "usage":
+                case "progress":
+                case "taskState":
+                case "agentStatus":
+                case "laneEvent":
+                case "promptDelivery":
+                case "permissionPreparing":
+                case "permissionResolved":
+                case "userQuestionCanceled":
+                case "queue":
+                    evt.Type = "ignored";
+                    break;
+            }
+        }
+
+        private static string Str(JToken token)
+        {
+            return token == null || token.Type == JTokenType.Null ? string.Empty : token.ToString();
         }
 
         /// <summary>여러 줄을 한 번에. 빈 줄은 건너뛴다.</summary>

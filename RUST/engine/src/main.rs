@@ -22,22 +22,11 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let code = match rt.block_on(run(cli_args_lossy())) {
-        // 실행이 오류로 끝났으면 1, 모델 치환 미허용이면 2, 정상 종료는 0.
-        Ok(()) => {
-            if agent::RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
-                1
-            } else if agent::RUN_MODEL_MISMATCH.load(std::sync::atomic::Ordering::SeqCst) {
-                2
-            } else {
-                0
-            }
-        }
-        Err(e) => {
-            eprint!("{}\n", i18n::localize(&e.to_string()));
-            1
-        }
-    };
+    let result = rt.block_on(run(cli_args_lossy()));
+    if let Err(e) = &result {
+        eprint!("{}@@BS@@n", i18n::localize(&e.to_string()));
+    }
+    let code = exit_code_of(result.is_ok());
     // 25차 QA(2026-12-06, TEST-M1): 그냥 `rt` 를 드롭하면(스코프를 벗어나며) tokio 기본 동작상
     // 블로킹 풀의 미완료 작업(`"async":true` 훅 — `exec_gate.rs` 참조)이 끝나길 **무기한** 기다려,
     // 느린 비동기 훅만큼 CLI 프로세스 종료 자체가 늦어졌다(실측: 15초 훅 → 종료까지 17초).
@@ -67,8 +56,22 @@ fn cli_args_lossy() -> Vec<String> {
         .collect()
 }
 
+/// 종료 코드 — Ctrl+C 가 우선(130)이고, 그 다음 오류 1 · 모델 치환 2 · 정상 0. 오류로 끝난 실행도 Ctrl+C 였으면 130 이다.
+fn exit_code_of(finished_ok: bool) -> i32 {
+    use std::sync::atomic::Ordering::SeqCst;
+    if agent::RUN_INTERRUPTED.load(SeqCst) {
+        130
+    } else if !finished_ok || agent::RUN_FAILED.load(SeqCst) {
+        1
+    } else if agent::RUN_MODEL_MISMATCH.load(SeqCst) {
+        2
+    } else {
+        0
+    }
+}
+
 async fn run(argv: Vec<String>) -> anyhow::Result<()> {
-    let args = match args::CliArgs::parse(&argv) {
+    let mut args = match args::CliArgs::parse(&argv) {
         Ok(a) => a,
         Err(e) => {
             // 원본: 파싱 실패는 stderr 에 내고 exit 2.
@@ -76,6 +79,19 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
             std::process::exit(2);
         }
     };
+    // 사람이 터미널에서 직접 실행하면 JSON 이벤트 대신 읽을 수 있는 출력을 낸다(35차 BUG-035).
+    // 파이프·리다이렉트(호스트·스크립트)나 `--output-format` 지정은 그대로 JSON 이다.
+    {
+        use std::io::IsTerminal;
+        let explicit = argv.iter().any(|a| a == "--output-format" || a.starts_with("--output-format="));
+        if !explicit
+            && matches!(args.command.as_str(), "run" | "doctor")
+            && std::io::stdout().is_terminal()
+            && std::io::stdin().is_terminal()
+        {
+            args.output_format = "tty".into();
+        }
+    }
     // 원본 main.ts: 버전 한 줄 · 서브커맨드 도움말 · 전체 도움말 (명령 실행 전에).
     let c = args.command.as_str();
     if args.version || matches!(c, "--version" | "-v" | "-V" | "version") {
@@ -115,6 +131,9 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
             // 아니라 사전에 키가 이미 있는데도 이 시점엔 아직 안 걸려 있었다). 설정을 조기
             // 종료 검사보다 먼저 읽어 언어를 먼저 고정한다 — 실패하면 그냥 기본값(영어)으로
             // 둔다(기존 동작과 동일, 조기 종료 자체를 막지 않는다).
+            if args.memory_log.is_some() {
+                eprintln!("{}", i18n::localize("--memory-log is accepted for compatibility but has no effect in this build"));
+            }
             let early_settings = config::Settings::load(&args.config).ok();
             if let Some(s) = &early_settings {
                 i18n::set_ui_language(s.language, args.host_language.as_deref().unwrap_or(""));
@@ -167,6 +186,7 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
             agent::run_command(&args).await
         }
         "doctor" => doctor(&args).await,
+        "set-api-key" => set_api_key(&args),
         "models" => models(&args).await,
         "ui-html" => ui_html(&args),
         // 원본 `main.ts:491` — help 가 이미 광고하는 커맨드이고 원본 C# 호스트(UiHtmlLoader.LoadI18n)가
@@ -246,6 +266,28 @@ async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
     if args.strict && out["ok"] != serde_json::json!(true) {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+/// `set-api-key [--profile <id>]` — 표준입력 한 줄을 공용 시크릿 저장소에 저장한다. 키는 인자·화면에 나오지 않는다.
+fn set_api_key(args: &args::CliArgs) -> anyhow::Result<()> {
+    use std::io::{BufRead, IsTerminal};
+    if std::io::stdin().is_terminal() {
+        eprintln!("{}", i18n::localize("Pipe the key in so it is not shown on screen, e.g. `type key.txt | connect-code-cli set-api-key` (PowerShell: `Get-Content key.txt | connect-code-cli set-api-key`). The key is never printed or put on the command line."));
+        std::process::exit(2);
+    }
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let key = line.trim().trim_start_matches('\u{feff}');
+    if key.is_empty() {
+        eprintln!("{}", i18n::localize("no key was received on standard input"));
+        std::process::exit(2);
+    }
+    let mut store = config::SecretStore::load_shared();
+    let name = config::profile_api_key_name(args.profile.as_deref().unwrap_or(""));
+    store.set(&name, key);
+    store.save_shared()?;
+    println!("API key saved{} (not displayed).", args.profile.as_deref().map(|p| format!(" for profile {p}")).unwrap_or_default());
     Ok(())
 }
 
@@ -404,6 +446,11 @@ fn sessions(args: &args::CliArgs) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Some("new") => {
+            let id = session::start_new_conversation(&file)?;
+            println!("새 대화를 시작했습니다: {id}");
+            Ok(())
+        }
         Some("export") => {
             let Some(rec) = session::export_record(&file) else {
                 // 원본은 읽지 못한 이유를 **사람의 말로** 말하고 그 이유(진단)를 뒤에 붙인다
@@ -430,7 +477,7 @@ fn sessions(args: &args::CliArgs) -> anyhow::Result<()> {
                 std::process::exit(1);
  };
             match args.format.as_deref().unwrap_or("markdown") {
-                "json" => println!("{}", serde_json::to_string_pretty(&rec)?),
+                "json" => println!("{}", serde_json::to_string_pretty(&session::export_clean_record(&rec))?),
                 _ => print!("{}", session::export_markdown(&rec)),
             }
             Ok(())
@@ -613,7 +660,7 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
                     None => data_raw,
                 };
                 let bytes = decode_base64_bytes_strict(b64.trim()).unwrap_or_default();
-                let target = dir.join(&fname);
+                let target = session::attachment_target(&dir, &fname, &bytes);
                 if target.parent() != Some(dir.as_path()) {
                     anyhow::bail!("invalid attachment path: {raw_name}");
                 }
@@ -667,7 +714,7 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| fp.to_string());
-            let target = dir.join(&fname);
+            let target = session::attachment_target(&dir, &fname, &std::fs::read(src)?);
             std::fs::copy(src, &target)?;
             attached.push(serde_json::json!({
                 "name": fname,
@@ -694,7 +741,7 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| input.to_string());
-    let target = dir.join(&name);
+    let target = session::attachment_target(&dir, &name, &std::fs::read(input)?);
     std::fs::copy(input, &target)?;
     let out = serde_json::json!({
         "type": "attachment",
@@ -1123,6 +1170,17 @@ fn sanitize_attachment_filename(raw: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::sanitize_attachment_filename;
+
+    #[test]
+    fn an_interrupted_run_exits_130_even_when_it_returned_an_error() {
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(super::exit_code_of(true), 0);
+        assert_eq!(super::exit_code_of(false), 1);
+        connect_engine::agent::RUN_INTERRUPTED.store(true, SeqCst);
+        assert_eq!(super::exit_code_of(true), 130);
+        assert_eq!(super::exit_code_of(false), 130);
+        connect_engine::agent::RUN_INTERRUPTED.store(false, SeqCst);
+    }
 
     #[test]
     fn sanitize_attachment_filename_blocks_traversal_and_allows_plain_names() {

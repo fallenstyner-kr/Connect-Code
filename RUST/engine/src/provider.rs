@@ -57,6 +57,10 @@ pub struct ToolCall {
 pub enum StreamEvent {
     TextDelta(String),
     ReasoningDelta(String),
+    /// plan/01 §3.4 (M-6): 응답이 끝나기 전에 `index` 번째 도구 호출의 인자가 확정됐다.
+    /// `call` 은 `normalize_turn` 과 같은 규칙으로 다듬은 값이다. 최종 `Turn` 의 같은
+    /// 자리에 **똑같은** 호출이 있을 때만 이 조기 신호로 시작한 실행 결과를 쓸 수 있다.
+    ToolCallReady { index: usize, call: ToolCall },
 }
 
 /// Wait until `cancel` observes `true`. Marks the current value as seen first
@@ -707,6 +711,9 @@ impl Provider {
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         // plan/05 §3.1: 조각 인자를 별도 `Vec<String>` 에 O(N) 직접 누적하고 끝에서 1회 파싱한다.
         let mut raw_tool_args: Vec<String> = Vec::new();
+        // M-6: `ToolCallReady` 를 이미 보낸 index · 스키마(처음 필요할 때 1회 생성).
+        let mut ready_sent: Vec<bool> = Vec::new();
+        let mut ready_schemas: Option<std::collections::HashMap<String, Value>> = None;
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         let mut cached_input_tokens = 0u64;
@@ -862,6 +869,20 @@ impl Provider {
                                 .unwrap_or("");
                             // index 기준 조각 누적 (L-02 + plan/05 §3.1 O(N) 버퍼).
                             let index = t["index"].as_u64().unwrap_or(0) as usize;
+                            // M-6: 새 index 가 처음 오면 그 앞 호출들의 인자는 다 모였다.
+                            if index >= tool_calls.len() {
+                                for j in 0..tool_calls.len() {
+                                    send_ready_tool_call(
+                                        tx,
+                                        j,
+                                        &tool_calls,
+                                        &raw_tool_args,
+                                        &mut ready_sent,
+                                        &mut ready_schemas,
+                                        tools,
+                                    );
+                                }
+                            }
                             while tool_calls.len() <= index {
                                 tool_calls.push(ToolCall {
                                     id: String::new(),
@@ -1075,6 +1096,10 @@ impl Provider {
         let mut text = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut raw_tool_args: Vec<String> = Vec::new();
+        // M-6: 지금 열려 있는 `tool_use` 블록의 tool_calls 위치 — `content_block_stop` 에서 확정.
+        let mut open_tool_block: Option<usize> = None;
+        let mut ready_sent: Vec<bool> = Vec::new();
+        let mut ready_schemas: Option<std::collections::HashMap<String, Value>> = None;
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         let mut cached_input_tokens = 0u64;
@@ -1207,6 +1232,22 @@ impl Provider {
                             input: json!({}),
                         });
                         raw_tool_args.push(String::new());
+                        open_tool_block = Some(tool_calls.len() - 1);
+                    } else {
+                        open_tool_block = None;
+                    }
+                }
+                Some("content_block_stop") => {
+                    if let Some(index) = open_tool_block.take() {
+                        send_ready_tool_call(
+                            tx,
+                            index,
+                            &tool_calls,
+                            &raw_tool_args,
+                            &mut ready_sent,
+                            &mut ready_schemas,
+                            tools,
+                        );
                     }
                 }
                 Some("message_delta") => {
@@ -1469,33 +1510,8 @@ impl Provider {
     /// - 텍스트로 온 도구 호출(```tool_call 블록 · name({...})`)은 **요청 스키마에 등록된 이름**만
     ///   합류시킨다 (원본 allow-list — 모델이 지어낸 이름은 실행하지 않는다).
     fn normalize_turn(&self, mut turn: Turn, tools: &[Value]) -> Turn {
-        use crate::tool_name::{normalize_tool_input, normalize_tool_name, restore_schema_key_casing};
-
-        let schemas: std::collections::HashMap<String, Value> = tools
-            .iter()
-            .filter_map(|t| {
-                let name = t["function"]["name"].as_str()?;
-                Some((name.to_string(), t["function"]["parameters"].clone()))
-            })
-            .collect();
-
-        let fix = |name: &str, input: Value| -> (String, Value) {
-            // 8차 QA(M-RT-02, 2026-12-04): `mcp_<server>_<tool>` 브리지 이름은 `mcp_name_slug`
-            // (하이픈은 그대로 두고 언더스코어를 끼워 넣지 않는다)로 만든 불투명 식별자다 — 이
-            // 범용 별칭/snake_case 정규화(내장 도구 14종 `ALIASES` 전용)를 그대로 적용하면
-            // 서버명의 하이픈이 언더스코어로 깨져(`to_snake_case`는 하이픈·camelCase 경계를
-            // 전부 언더스코어로 바꾼다) 실제 서버에 보낼 도구 이름을 못 찾고(`resolve_bridge_tool`
-            // 실패) 통짜 문자열("local_mcp_readfile" 같은)을 그대로 보내버렸다. 스키마 조회도
-            // 이름이 깨져 실패해 `restore_schema_key_casing`이 camelCase 인자 키를 되돌리지
-            // 못했다(`filePath`가 `file_path`로 영구 손상). 이름·인자 모두 그대로 통과시킨다.
-            if name.starts_with("mcp_") {
-                return (name.to_string(), input);
-            }
-            let name = normalize_tool_name(name);
-            let input = normalize_tool_input(&input);
-            let schema = schemas.get(&name).cloned();
-            (name, restore_schema_key_casing(&schema, &input))
-        };
+        let schemas = tool_schemas(tools);
+        let fix = |name: &str, input: Value| normalize_call_with(&schemas, name, input);
 
         for tc in turn.tool_calls.iter_mut() {
             let (name, input) = fix(&tc.name, tc.input.clone());
@@ -1518,6 +1534,89 @@ impl Provider {
             }
         }
         turn
+    }
+}
+
+/// 요청 스키마의 도구 이름 → `parameters`.
+fn tool_schemas(tools: &[Value]) -> std::collections::HashMap<String, Value> {
+    tools
+        .iter()
+        .filter_map(|t| {
+            let name = t["function"]["name"].as_str()?;
+            Some((name.to_string(), t["function"]["parameters"].clone()))
+        })
+        .collect()
+}
+
+/// 도구 호출 하나의 이름·입력 정규화 — `normalize_turn` 과 스트림 조기 신호(M-6)가 같은
+/// 함수를 써야 "조기 호출 == 최종 호출" 비교가 성립한다.
+fn normalize_call_with(
+    schemas: &std::collections::HashMap<String, Value>,
+    name: &str,
+    input: Value,
+) -> (String, Value) {
+    use crate::tool_name::{normalize_tool_input, normalize_tool_name, restore_schema_key_casing};
+    // 8차 QA(M-RT-02, 2026-12-04): `mcp_<server>_<tool>` 브리지 이름은 `mcp_name_slug`
+    // (하이픈은 그대로 두고 언더스코어를 끼워 넣지 않는다)로 만든 불투명 식별자다 — 이
+    // 범용 별칭/snake_case 정규화(내장 도구 14종 `ALIASES` 전용)를 그대로 적용하면
+    // 서버명의 하이픈이 언더스코어로 깨져(`to_snake_case`는 하이픈·camelCase 경계를
+    // 전부 언더스코어로 바꾼다) 실제 서버에 보낼 도구 이름을 못 찾고(`resolve_bridge_tool`
+    // 실패) 통짜 문자열("local_mcp_readfile" 같은)을 그대로 보내버렸다. 스키마 조회도
+    // 이름이 깨져 실패해 `restore_schema_key_casing`이 camelCase 인자 키를 되돌리지
+    // 못했다(`filePath`가 `file_path`로 영구 손상). 이름·인자 모두 그대로 통과시킨다.
+    if name.starts_with("mcp_") {
+        return (name.to_string(), input);
+    }
+    let name = normalize_tool_name(name);
+    let input = normalize_tool_input(&input);
+    let schema = schemas.get(&name).cloned();
+    (name, restore_schema_key_casing(&schema, &input))
+}
+
+/// M-6: 인자 조각이 다 모인 도구 호출을 조기 신호용으로 완성한다. id·이름이 비었거나
+/// 인자가 온전한 JSON 이 아니면 `None` — 그런 호출은 스트림이 끝난 뒤 기존 경로가 다룬다.
+fn ready_tool_call(
+    tc: &ToolCall,
+    raw_args: &str,
+    schemas: &std::collections::HashMap<String, Value>,
+) -> Option<ToolCall> {
+    if tc.id.is_empty() || tc.name.is_empty() {
+        return None;
+    }
+    let input = if raw_args.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str::<Value>(raw_args).ok()?
+    };
+    let (name, input) = normalize_call_with(schemas, &tc.name, input);
+    Some(ToolCall { id: tc.id.clone(), name, input })
+}
+
+/// M-6: `tool_calls[i]` 가 확정되면 한 번만 `ToolCallReady` 를 보낸다.
+fn send_ready_tool_call(
+    tx: Option<&tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
+    index: usize,
+    tool_calls: &[ToolCall],
+    raw_tool_args: &[String],
+    sent: &mut Vec<bool>,
+    schemas: &mut Option<std::collections::HashMap<String, Value>>,
+    tools: &[Value],
+) {
+    let Some(tx) = tx else { return };
+    if index >= tool_calls.len() {
+        return;
+    }
+    if sent.len() <= index {
+        sent.resize(index + 1, false);
+    }
+    if sent[index] {
+        return;
+    }
+    sent[index] = true;
+    let schemas = schemas.get_or_insert_with(|| tool_schemas(tools));
+    let raw = raw_tool_args.get(index).map(String::as_str).unwrap_or("");
+    if let Some(call) = ready_tool_call(&tool_calls[index], raw, schemas) {
+        let _ = tx.send(StreamEvent::ToolCallReady { index, call });
     }
 }
 
@@ -3190,6 +3289,180 @@ mod tests {
         assert!(lines[0].starts_with("data: line-0000-"));
         assert!(lines[1199].starts_with("data: line-1199-"));
         assert_eq!(lines[1200], "data: final-no-newline");
+    }
+
+    /// M-6 시험용 — `(앞서 기다릴 ms, 보낼 조각)` 을 차례로 흘리는 SSE 서버(요청 1건).
+    async fn spawn_paced_sse(parts: Vec<(u64, String)>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 8192];
+            let mut raw = Vec::new();
+            loop {
+                let Ok(n) = sock.read(&mut buf).await else { return };
+                if n == 0 {
+                    return;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .await;
+            for (wait, chunk) in parts {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                let _ = sock.write_all(chunk.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+            let _ = sock.shutdown().await;
+        });
+        addr
+    }
+
+    fn m6_openai_tool_chunk(index: usize, id: &str, name: &str, args: &str) -> String {
+        let chunk = json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [{
+            "index": index, "id": id, "type": "function",
+            "function": { "name": name, "arguments": args }
+        }] } }] });
+        format!("data: {chunk}\n\n")
+    }
+
+    const M6_OPENAI_END: &str =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+
+    fn m6_read_schema() -> Vec<Value> {
+        vec![json!({ "type": "function", "function": {
+            "name": "read_file",
+            "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+        }})]
+    }
+
+    /// 응답을 받으며 이벤트가 도착한 시각을 함께 모은다.
+    async fn m6_run(
+        provider: &Provider,
+        tools: &[Value],
+    ) -> (anyhow::Result<Turn>, Vec<(std::time::Instant, StreamEvent)>, std::time::Instant) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
+        let (_ctx, crx) = tokio::sync::watch::channel(false);
+        let collector = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                got.push((std::time::Instant::now(), ev));
+            }
+            got
+        });
+        let res = provider
+            .chat_stream(&[json!({ "role": "user", "content": "go" })], tools, &crx, Some(&tx))
+            .await;
+        let done_at = std::time::Instant::now();
+        drop(tx);
+        (res, collector.await.unwrap(), done_at)
+    }
+
+    fn m6_ready(events: &[(std::time::Instant, StreamEvent)]) -> Vec<(std::time::Instant, usize, ToolCall)> {
+        events
+            .iter()
+            .filter_map(|(at, ev)| match ev {
+                StreamEvent::ToolCallReady { index, call } => Some((*at, *index, call.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// M-6: OpenAI — 다음 호출이 시작되면 앞 호출의 `ToolCallReady` 가 응답 종료 **전에** 나가고,
+    /// 그 호출은 최종 `Turn` 의 같은 자리와 똑같다(정규화 포함). 마지막 호출은 조기 신호가 없다.
+    #[tokio::test]
+    async fn m6_openai_tool_call_ready_arrives_before_the_stream_ends_and_matches_the_final_call() {
+        let addr = spawn_paced_sse(vec![
+            (0, m6_openai_tool_chunk(0, "c1", "readFile", "{\"path\":\"a.txt\"}")),
+            (0, m6_openai_tool_chunk(1, "c2", "read_file", "{\"pa")),
+            (600, m6_openai_tool_chunk(1, "", "", "th\":\"b.txt\"}")),
+            (0, M6_OPENAI_END.to_string()),
+        ])
+        .await;
+        let mut settings = crate::config::Settings::default();
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "mock".into();
+        let provider = Provider::connect(&settings);
+        let (res, events, done_at) = m6_run(&provider, &m6_read_schema()).await;
+        let turn = res.unwrap();
+        let ready = m6_ready(&events);
+        assert_eq!(ready.len(), 1, "only the completed first call gets an early signal: {ready:?}");
+        let (at, index, call) = &ready[0];
+        assert_eq!(*index, 0);
+        assert!(
+            done_at.duration_since(*at) >= std::time::Duration::from_millis(400),
+            "the signal must precede the end of the response by the server's pause"
+        );
+        let fin = &turn.tool_calls[0];
+        assert_eq!((call.id.as_str(), call.name.as_str()), (fin.id.as_str(), fin.name.as_str()));
+        assert_eq!(call.name, "read_file", "early call is normalized like the final turn");
+        assert_eq!(call.input, fin.input);
+        assert_eq!(turn.tool_calls[1].input, json!({ "path": "b.txt" }));
+    }
+
+    /// M-6 (f): 앞 호출의 인자가 잘린/깨진 JSON 이면 조기 신호를 보내지 않는다.
+    #[tokio::test]
+    async fn m6_malformed_arguments_never_produce_an_early_signal() {
+        let addr = spawn_paced_sse(vec![
+            (0, m6_openai_tool_chunk(0, "c1", "read_file", "{\"path\":")),
+            (0, m6_openai_tool_chunk(1, "c2", "read_file", "{\"path\":\"b.txt\"}")),
+            (0, M6_OPENAI_END.to_string()),
+        ])
+        .await;
+        let mut settings = crate::config::Settings::default();
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "mock".into();
+        let provider = Provider::connect(&settings);
+        let (res, events, _) = m6_run(&provider, &m6_read_schema()).await;
+        assert!(m6_ready(&events).is_empty(), "no early signal for a call with broken arguments");
+        assert!(
+            res.err().map(|e| e.to_string()).unwrap_or_default().contains("invalid tool call arguments JSON"),
+            "the existing recovery path still reports the broken call"
+        );
+    }
+
+    /// M-6: Anthropic — `tool_use` 블록의 `content_block_stop` 에서 조기 신호를 보낸다
+    /// (텍스트 블록의 stop 에서는 보내지 않는다).
+    #[tokio::test]
+    async fn m6_anthropic_tool_use_block_stop_signals_before_message_stop() {
+        let ev = |v: Value| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or(""));
+        let addr = spawn_paced_sse(vec![
+            (0, ev(json!({ "type": "message_start", "message": { "model": "m", "usage": { "input_tokens": 3 } } }))),
+            (0, ev(json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }))),
+            (0, ev(json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "ok" } }))),
+            (0, ev(json!({ "type": "content_block_stop", "index": 0 }))),
+            (0, ev(json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "t1", "name": "read_file", "input": {} } }))),
+            (0, ev(json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"a.txt\"}" } }))),
+            (0, ev(json!({ "type": "content_block_stop", "index": 1 }))),
+            (600, ev(json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" }, "usage": { "output_tokens": 5 } }))),
+            (0, ev(json!({ "type": "message_stop" }))),
+        ])
+        .await;
+        let mut settings = crate::config::Settings::default();
+        settings.engine = EngineId::Anthropic;
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "mock".into();
+        let provider = Provider::connect(&settings);
+        let (res, events, done_at) = m6_run(&provider, &m6_read_schema()).await;
+        let turn = res.unwrap();
+        let ready = m6_ready(&events);
+        assert_eq!(ready.len(), 1, "{ready:?}");
+        assert_eq!(ready[0].1, 0, "index is the position in tool_calls, not the content block index");
+        assert!(done_at.duration_since(ready[0].0) >= std::time::Duration::from_millis(400));
+        assert_eq!(ready[0].2.input, turn.tool_calls[0].input);
+        assert_eq!(ready[0].2.id, "t1");
     }
 
     #[test]

@@ -153,6 +153,11 @@
     <ConnectRepoRoot>$(MSBuildProjectDirectory)\..\..\</ConnectRepoRoot>
     <ConnectRepoRoot Condition="!Exists('$(ConnectRepoRoot)out\cli.js') And Exists('$(MSBuildProjectDirectory)\..\..\vscode\out\cli.js')">$(MSBuildProjectDirectory)\..\..\vscode\</ConnectRepoRoot>
     <ConnectEngineOut>$(ConnectRepoRoot)out\</ConnectEngineOut>
+    <!--
+      화면 스크립트의 출처는 Rust 엔진의 `webview\` 다 (35차 QA BUG-006). 채팅 엔진이 Rust 이고 페이지 HTML 과 번역도 그 엔진이 내므로,
+      스크립트만 TypeScript 확장의 사본을 쓰면 화면이 엔진보다 낡는다. `agentManagerModal.js` 는 그 폴더에 없어 확장 것을 그대로 담는다.
+    -->
+    <ConnectRustWebview>$(MSBuildProjectDirectory)\..\..\..\webview\</ConnectRustWebview>
   </PropertyGroup>
 
   <Target Name="ConnectCollectEngine" BeforeTargets="PrepareForBuild">
@@ -166,8 +171,14 @@
            Text="웹뷰 자산을 찾지 못했습니다: $(ConnectEngineOut)src\ui\webview\main.js — `npm run compile` 이 자산을 복사합니다(scripts/copy-webview.mjs)." />
 
     <ItemGroup>
+      <ConnectRustWebviewFile Include="$(ConnectRustWebview)main.js;$(ConnectRustWebview)main.css;$(ConnectRustWebview)messaging.js;$(ConnectRustWebview)formatter.js;$(ConnectRustWebview)index.html" />
       <ConnectEngineFile Include="$(ConnectEngineOut)**\*.js;$(ConnectEngineOut)**\*.html;$(ConnectEngineOut)**\*.css;$(ConnectEngineOut)**\*.json"
-                     Exclude="$(ConnectEngineOut)**\*.map;$(ConnectEngineOut)test\**\*;$(ConnectEngineOut)sbom.cdx.json" />
+                     Exclude="$(ConnectEngineOut)**\*.map;$(ConnectEngineOut)test\**\*;$(ConnectEngineOut)sbom.cdx.json;$(ConnectEngineOut)src\ui\webview\main.js;$(ConnectEngineOut)src\ui\webview\main.css;$(ConnectEngineOut)src\ui\webview\messaging.js;$(ConnectEngineOut)src\ui\webview\formatter.js;$(ConnectEngineOut)src\ui\webview\index.html" />
+      <Content Include="@(ConnectRustWebviewFile)">
+        <Link>out\src\ui\webview\%(Filename)%(Extension)</Link>
+        <IncludeInVSIX>true</IncludeInVSIX>
+        <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      </Content>
       <Content Include="@(ConnectEngineFile)">
         <!-- VSIX 안의 경로. `out\` 아래에 원래 구조 그대로 둔다. -->
         <Link>out\%(RecursiveDir)%(Filename)%(Extension)</Link>

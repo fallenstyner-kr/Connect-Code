@@ -174,7 +174,9 @@ impl TtyOutput {
                 }
             }
             "incompleteRun" => {
-                self.once("incomplete", text_of(&message["stopReason"]), err)?;
+                let reason = text_of(&message["stopReason"]);
+                let plain = plain_stop_reason(&reason);
+                self.once("incomplete", &plain, err)?;
             }
             _ => {}
         }
@@ -350,4 +352,28 @@ mod tests {
         ]);
         assert_eq!(out, "help text\n");
     }
+}
+
+/// 끝까지 가지 못한 이유를 사람이 읽는 문장으로 — 내부 코드(`empty-response`)만 보이면 무엇을 해야 할지 모른다.
+fn plain_stop_reason(reason: &str) -> String {
+    let said = match reason {
+        "empty-response" => crate::i18n::tr(
+            "모델이 빈 응답을 반복해 작업을 마치지 못했습니다. 다시 실행하거나 모델·서버 상태를 확인하세요.",
+            "The model kept returning empty replies, so the work did not finish. Run it again or check the model and server.",
+        ),
+        "incomplete" | "length" => crate::i18n::tr(
+            "응답이 길이 제한에 걸려 끝까지 오지 못했습니다. 이어서 실행하거나 더 작게 나눠 요청하세요.",
+            "The reply hit the length limit before finishing. Continue the run or ask for smaller steps.",
+        ),
+        "max-iterations" => crate::i18n::tr(
+            "반복 횟수 한도에 도달해 멈췄습니다. 이어서 실행하거나 --max-iterations 로 늘리세요.",
+            "Stopped at the iteration limit. Continue the run or raise --max-iterations.",
+        ),
+        "context-blocked" => crate::i18n::tr(
+            "입력이 모델의 컨텍스트 창보다 커서 보내지 못했습니다. 입력을 줄이거나 파일로 나눠 읽게 하세요.",
+            "The input is larger than the model's context window and was not sent. Shorten it or let the agent read it from files.",
+        ),
+        _ => return reason.to_string(),
+    };
+    format!("{said} ({reason})")
 }

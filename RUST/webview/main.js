@@ -1911,6 +1911,9 @@
         scrollToBottom();
       }
       el.querySelector(".task-entry-title").textContent = event.title || event.stage;
+      // 끝난 단계는 "실행 중" 표시를 내린다 — 엔진이 같은 updateKey 로 done · failed 를 다시 보낸다 (35차 QA 개선: 컨텍스트 요약 · 되돌리기 스냅샷).
+      const state = event.status === "done" || event.status === "completed" ? "completed" : event.status === "failed" || event.status === "error" ? "failed" : "running";
+      el.className = `task-entry ${state}`;
       return;
     }
     /*

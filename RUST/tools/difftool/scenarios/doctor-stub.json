@@ -2,6 +2,7 @@
   "name": "doctor-stub",
   "args": ["doctor"],
   "env": {
+    "CONNECT_BASE_URL": "stub://echo",
     "CONNECT_STUB_ECHO": "[\"stub says ok\"]"
   },
   "stdin": null,
@@ -11,8 +12,7 @@
     "stdoutContains": [
       "\"ok\":true",
       "\"serverProbe\":\"reachable\"",
-      "\"preSendGate\":\"open\"",
-      "\"status\":200"
+      "\"preSendGate\":\"open\""
     ]
   }
 }

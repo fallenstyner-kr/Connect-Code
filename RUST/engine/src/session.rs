@@ -47,7 +47,25 @@ pub(crate) fn test_default_data_root() -> PathBuf {
     .clone()
 }
 
-/// 데이터 루트. 디스크를 건드리지 않는다(원본과 같은 동기 probe 금지).
+/// 설치기가 설치 폴더에 남기는 기록 파일 (`installer` 의 `MANIFEST_NAME`).
+const INSTALL_MANIFEST: &str = ".connect-desktop-install.json";
+
+/// 설치 기록의 `dataDir` — 설치 때 고른 데이터 폴더.
+fn data_dir_from_manifest(install_dir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(install_dir.join(INSTALL_MANIFEST)).ok()?;
+    let manifest: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let dir = PathBuf::from(manifest["dataDir"].as_str()?.trim());
+    dir.is_absolute().then_some(dir)
+}
+
+/// 실행 파일이 설치 폴더에 있으면 그 설치가 고른 데이터 폴더. 프로세스에서 한 번만 읽는다.
+fn installed_data_dir() -> Option<PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| data_dir_from_manifest(std::env::current_exe().ok()?.parent()?))
+        .clone()
+}
+
+/// 데이터 루트. 환경변수 → 설치 때 고른 폴더 → 사용자 홈. 디스크 탐색은 설치 기록 한 번뿐이다.
 pub fn data_root() -> PathBuf {
     let in_test = is_cargo_test_process();
     if let Ok(v) = std::env::var(DATA_DIR_VAR) {
@@ -61,6 +79,12 @@ pub fn data_root() -> PathBuf {
                 return test_default_data_root();
             }
             return p;
+        }
+    }
+    // 설치 때 고른 폴더 — 읽지 않으면 바로 가기로 다시 켰을 때 설정·대화가 사라진 것처럼 보인다(35차 BUG-007).
+    if !in_test {
+        if let Some(dir) = installed_data_dir() {
+            return dir;
         }
     }
     if let Some(home) = home_dir() {
@@ -285,10 +309,31 @@ pub fn effective_cwd(cwd: &Option<PathBuf>) -> PathBuf {
 
 /// 이 작업 폴더의 첨부 복사본이 놓이는 곳 — `ui-attach` 가 쓰고, 읽기 권한 판정이 허용한다.
 pub fn attachments_dir(workspace_path: &str) -> PathBuf {
+    // 폴더 이름만 쓰면 이름이 같은 다른 프로젝트의 첨부를 덮어쓴다(35차 BUG-028) — 세션 폴더와 같은 키.
     data_root()
         .join("workspaces")
-        .join(workspace_slug(workspace_path))
+        .join(format!("{}-{}", workspace_slug(workspace_path), workspace_key(workspace_path)))
         .join("attachments")
+}
+
+/// 예전 버전이 첨부를 놓던 곳(작업 폴더 이름만으로 정한 폴더) — 읽기 권한에서 계속 허용한다.
+pub fn legacy_attachments_dir(workspace_path: &str) -> PathBuf {
+    data_root().join("workspaces").join(workspace_slug(workspace_path)).join("attachments")
+}
+
+/// 첨부를 놓을 경로 — 같은 이름의 **다른** 내용이 있으면 번호를 붙인다.
+pub fn attachment_target(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let mut target = dir.join(name);
+    let mut n = 2;
+    while target.exists() && std::fs::read(&target).ok().as_deref() != Some(bytes) {
+        target = dir.join(format!("{stem}-{n}{ext}"));
+        n += 1;
+    }
+    target
 }
 
 /// sha256 앞 16 hex — 원본 `Digest`.
@@ -327,7 +372,7 @@ fn corrupt_notice_map() -> &'static std::sync::Mutex<std::collections::HashMap<P
 
 fn record_corrupt_notice(session_file: &Path, bak: &Path) {
     let msg = format!(
-        "손상된 세션 파일을 백업({})하고 새 대화 저장소로 초기화했습니다.",
+        "대화 기록 파일이 손상되어 읽지 못했습니다. 원본은 {} 에 보관했고 새 대화로 시작합니다. 복구하려면 앱을 끈 뒤 그 파일을 고쳐 session.json 으로 되돌리세요.",
         bak.display()
     );
     if let Ok(mut map) = corrupt_notice_map().lock() {
@@ -453,6 +498,12 @@ fn append_interrupted_messages(
     let idx = conversation_index(&mut store, conversation, &now);
     let conv = &mut store["conversations"][idx];
     let mut msgs = conv["messages"].as_array().cloned().unwrap_or_default();
+    // 압축 전에 이미 보관분에 들어간 지시를 이 기록이 한 번 더 싣지 않는다 — 화면에 두 번 보인다.
+    let already_archived = turn.first().filter(|m| m["role"] == "user").is_some_and(|prompt| {
+        conv["archived"].as_array().and_then(|a| a.iter().rev().find(|m| m["role"] == "user")).is_some_and(|m| m["content"] == prompt["content"])
+    });
+    let turn: Vec<Value> = if already_archived { turn[1..].to_vec() } else { turn.to_vec() };
+    let turn = &turn[..];
     // 호스트가 먼저 "지시 + [중단됨]" 을 넣었으면 더 자세한 이 기록으로 바꾼다.
     if let Some(prompt) = turn.first().filter(|m| m["role"] == "user") {
         let same = |m: &Value| m["role"] == "user" && m["content"] == prompt["content"];
@@ -463,6 +514,7 @@ fn append_interrupted_messages(
             msgs.pop();
         }
     }
+    clamp_archive_coverage(conv, msgs.len());
     msgs.extend(turn.iter().filter(|m| m["role"] != "system").cloned());
     let mut msgs = close_tool_calls(msgs, unknown_reason);
     let mut closing = partial.trim_end().to_string();
@@ -610,7 +662,7 @@ pub fn save_turn_partial(session_file: &Path, text: &str) {
         return;
     };
     if path.is_file() {
-        let _ = std::fs::write(partial_path(&path), text);
+        let _ = crate::storage::atomic_write(&partial_path(&path), text.as_bytes());
     }
 }
 
@@ -715,7 +767,18 @@ fn read_to_string_retrying(path: &Path) -> std::io::Result<String> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("read_to_string_retrying: no attempt made")))
 }
 
-fn read_store(session_file: &Path) -> Value {
+/// 같은 내용의 백업이 이미 있으면 그 경로 — 읽을 때마다 백업이 쌓이지 않게 한다.
+fn existing_backup(session_file: &Path, raw: &str) -> Option<PathBuf> {
+    let stem = session_file.file_stem()?.to_string_lossy().into_owned();
+    std::fs::read_dir(session_file.parent()?).ok()?.flatten().map(|e| e.path()).find(|p| {
+        p.file_name().is_some_and(|n| {
+            let n = n.to_string_lossy();
+            n.starts_with(&format!("{stem}.corrupt-")) && n.ends_with(".bak")
+        }) && std::fs::read_to_string(p).is_ok_and(|old| old == raw)
+    })
+}
+
+pub(crate) fn read_store(session_file: &Path) -> Value {
     // 어댑터 경유 (storage::StorageAdapter::read) — 파일이 손상되었을 때만 백업 후 초기화 (`BUG-034`).
     if let Ok(raw) = read_to_string_retrying(session_file) {
         if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
@@ -729,8 +792,11 @@ fn read_store(session_file: &Path) -> Value {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let bak = session_file.with_extension(format!("corrupt-{ts}.bak"));
-            let _ = std::fs::write(&bak, raw);
+            let bak = existing_backup(session_file, &raw).unwrap_or_else(|| {
+                let bak = session_file.with_extension(format!("corrupt-{ts}.bak"));
+                let _ = std::fs::write(&bak, &raw);
+                bak
+            });
             record_corrupt_notice(session_file, &bak);
             eprintln!(
                 "[session] backed up non-object or unparsable session file to {}",
@@ -812,14 +878,170 @@ fn readable_command_result(text: &str) -> Option<String> {
     Some(command_result_text(command, &result, ok))
 }
 
+/// 압축 전 대화까지 합친 전체 기록 — 화면 · 제목 · 검색 · 내보내기용. 모델에 보내는 것은 `messages` 다.
+pub fn transcript_of(conv: &Value) -> Vec<Value> {
+    let mut all = raw_transcript(conv);
+    let omitted = conv["archivedOmitted"].as_u64().unwrap_or(0);
+    if omitted > 0 {
+        all.insert(
+            0,
+            json!({ "role": "assistant", "content": format!("[보관 한도를 넘어 더 오래된 대화 {omitted}건은 생략되었습니다]") }),
+        );
+    }
+    all
+}
+
+/// 보관분 + 압축본 뒤쪽 — 생략 표시는 넣지 않는다(다시 보관할 때 표시가 쌓이지 않게).
+fn raw_transcript(conv: &Value) -> Vec<Value> {
+    let messages = conv["messages"].as_array().cloned().unwrap_or_default();
+    match conv["archived"].as_array() {
+        Some(archived) => {
+            let covered = conv["archivedCovers"].as_u64().unwrap_or(0) as usize;
+            archived.iter().cloned().chain(messages.into_iter().skip(covered)).collect()
+        }
+        None => messages,
+    }
+}
+
+/// 보관분에서 긴 글 하나의 상한 — 도구 출력은 화면에 보이지 않으니 더 짧게.
+const ARCHIVE_TOOL_CHARS: usize = 2_000;
+const ARCHIVE_TEXT_CHARS: usize = 20_000;
+/// 보관분 전체의 상한(직렬화 바이트). 넘으면 가장 오래된 것부터 버리고 개수를 `archivedOmitted` 에 센다.
+const ARCHIVE_TOTAL_BYTES: usize = 4_000_000;
+
+fn shorten_for_archive(text: &str, limit: usize) -> Option<String> {
+    let total = text.chars().count();
+    (total > limit).then(|| {
+        let head: String = text.chars().take(limit).collect();
+        format!("{head}…[원본 {total}자 중 앞 {limit}자만 보관]")
+    })
+}
+
+/// 보관분이 끝없이 커지지 않게 긴 글을 줄이고 전체 크기를 묶는다. 줄이고 버린 사실은 표시로 남긴다.
+fn bound_archive(mut full: Vec<Value>) -> (Vec<Value>, u64) {
+    for m in full.iter_mut() {
+        let limit = if m["role"] == "tool" { ARCHIVE_TOOL_CHARS } else { ARCHIVE_TEXT_CHARS };
+        if let Some(short) = m["content"].as_str().and_then(|t| shorten_for_archive(t, limit)) {
+            m["content"] = json!(short);
+        }
+        if let Some(calls) = m["tool_calls"].as_array_mut() {
+            for call in calls {
+                if let Some(short) = call["function"]["arguments"].as_str().and_then(|t| shorten_for_archive(t, ARCHIVE_TOOL_CHARS)) {
+                    call["function"]["arguments"] = json!(short);
+                }
+            }
+        }
+    }
+    let size = |m: &Value| m.to_string().len();
+    let mut total: usize = full.iter().map(size).sum();
+    let mut drop_count = 0usize;
+    while total > ARCHIVE_TOTAL_BYTES && drop_count + 1 < full.len() {
+        total -= size(&full[drop_count]);
+        drop_count += 1;
+    }
+    full.drain(..drop_count);
+    (full, drop_count as u64)
+}
+
+/// `messages` 를 압축본으로 바꾸기 **직전에** 부른다. `compacted_len` 은 압축본의 길이로,
+/// 그만큼은 `archived` 가 이미 담고 있다는 뜻이다.
+pub fn archive_before_compaction(conv: &mut Value, compacted_len: usize) {
+    let mut full = raw_transcript(conv);
+    full.retain(|m| m["role"] != "system");
+    let (full, dropped) = bound_archive(full);
+    conv["archived"] = Value::Array(full);
+    conv["archivedCovers"] = json!(compacted_len);
+    if dropped > 0 {
+        let before = conv["archivedOmitted"].as_u64().unwrap_or(0);
+        conv["archivedOmitted"] = json!(before + dropped);
+    }
+}
+
+/// 창을 넘겨 보내지 못한 입력을 활성 대화의 보관분에서 뺀다 — **방금** 보관된 것(보관분의 마지막 사용자 글)일 때만.
+/// 호출자는 세션 파일 잠금을 잡고 부른다(`agent::drop_archived_prompt_locked`).
+pub fn drop_archived_prompt(session_file: &Path, prompt: &str) -> std::io::Result<()> {
+    let mut store = read_store(session_file);
+    let Some(i) = active_index(&store) else { return Ok(()) };
+    let Some(archived) = store["conversations"][i]["archived"].as_array_mut() else { return Ok(()) };
+    let Some(last) = archived.last() else { return Ok(()) };
+    // 보관분에는 긴 글이 줄어 들어가 있다 — 같은 규칙으로 줄인 것과 비교한다.
+    let stored = shorten_for_archive(prompt, ARCHIVE_TEXT_CHARS).unwrap_or_else(|| prompt.to_string());
+    if last["role"] != "user" || last["content"] != stored.as_str() {
+        return Ok(());
+    }
+    archived.pop();
+    write_store(session_file, &store)
+}
+
+/// 내보내기용 — 보관분을 순서대로 합친 깨끗한 대화 하나. `archived` · `archivedCovers` · `archivedOmitted` 는 뺀다.
+pub fn export_clean_record(record: &Value) -> Value {
+    let mut clean = record.clone();
+    let transcript = transcript_of(record);
+    if let Some(obj) = clean.as_object_mut() {
+        obj.remove("archived");
+        obj.remove("archivedCovers");
+        obj.remove("archivedOmitted");
+        obj.insert("messages".into(), Value::Array(transcript));
+    }
+    clean
+}
+
+/// `messages` 가 줄었을 때 — 보관분이 덮는 구간도 줄여야 새 메시지가 화면에서 빠지지 않는다.
+pub fn clamp_archive_coverage(conv: &mut Value, len: usize) {
+    if conv["archivedCovers"].as_u64().is_some_and(|c| c as usize > len) {
+        conv["archivedCovers"] = json!(len);
+    }
+}
+
+/// 소문자로 바꿔 찾되 **원문의 글자 위치**를 돌려준다. `to_lowercase()` 결과의 바이트 위치로 원문을 자르면
+/// `İ` · 켈빈 기호처럼 소문자가 다른 길이가 되는 글자에서 글자 중간을 잘라 패닉한다.
+fn lowercase_match_char_index(text: &str, query_lower: &str) -> Option<usize> {
+    let needle: Vec<char> = query_lower.chars().collect();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    (0..chars.len()).find(|&start| {
+        let mut want = needle.iter();
+        for c in &chars[start..] {
+            for low in c.to_lowercase() {
+                match want.next() {
+                    Some(w) if *w == low => {}
+                    Some(_) => return false,
+                    None => return true,
+                }
+            }
+            if want.len() == 0 {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// 압축이 만든 요약 머리말을 걷어낸 사용자 글 — `archived` 없이 압축된 예전 세션용. 보일 글이 없으면 `None`.
+fn without_compaction_preamble(text: &str) -> Option<&str> {
+    let rest = if let Some(original) = text.strip_prefix(crate::p9_runtime::LATEST_ANCHOR_PREFIX) {
+        original
+    } else if text.starts_with(crate::p9_runtime::ANCHOR_PREFIX.trim_end()) {
+        text.split_once("\n\n---\n")?.1
+    } else {
+        return Some(text);
+    };
+    let rest = rest.split("\n\n<system-reminder>").next().unwrap_or(rest).trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
 fn display_messages_of(conv: &Value) -> Vec<Value> {
-    conv["messages"]
-        .as_array()
+    Some(transcript_of(conv))
         .map(|msgs| {
             msgs.iter()
                 .filter_map(|m| {
                     let role = m["role"].as_str()?;
-                    let text = m["content"].as_str()?.trim();
+                    let mut text = m["content"].as_str()?.trim();
+                    if role == "user" {
+                        text = without_compaction_preamble(text)?;
+                    }
                     if text.is_empty() || !(role == "user" || role == "assistant") {
                         return None;
                     }
@@ -1117,9 +1339,7 @@ pub fn search_conversations(session_file: &Path, query: &str) -> Vec<Value> {
         let title_hit = title.to_lowercase().contains(&q);
         let body_hit = shown.iter().find_map(|m| {
             let txt = m["content"].as_str()?;
-            let lower = txt.to_lowercase();
-            let pos = lower.find(&q)?;
-            let char_idx = txt[..pos].chars().count();
+            let char_idx = lowercase_match_char_index(txt, &q)?;
             let start = char_idx.saturating_sub(24);
             let excerpt: String = txt.chars().skip(start).take(120).collect();
             Some(excerpt.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -1223,8 +1443,7 @@ pub fn export_record(session_file: &Path) -> Option<Value> {
 /// 내보내기가 **데이터를 바꾸는** 명령이 된다). 바꾸는 것은 보여 주는 방식뿐이다.
 pub fn export_markdown(record: &Value) -> String {
     // 원본은 system 을 뺀 모든 메시지를 그대로 옮긴다 (도구 결과 포함).
-    let body: Vec<String> = record["messages"]
-        .as_array()
+    let body: Vec<String> = Some(transcript_of(record))
         .map(|ms| {
             ms.iter()
                 .filter(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
@@ -1743,5 +1962,181 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod qa35_transcript_tests {
+    use super::*;
+
+    #[test]
+    fn compaction_keeps_the_earlier_conversation_for_display() {
+        let mut conv = json!({ "messages": [
+            { "role": "user", "content": "first request" },
+            { "role": "assistant", "content": "first answer" },
+            { "role": "user", "content": "second request" },
+        ] });
+        let summary = format!("{}summary…", crate::p9_runtime::ANCHOR_PREFIX);
+        let compacted = vec![json!({ "role": "user", "content": format!("{summary}\n\n---\nsecond request") })];
+        archive_before_compaction(&mut conv, compacted.len());
+        conv["messages"] = Value::Array(compacted);
+        conv["messages"].as_array_mut().unwrap().push(json!({ "role": "assistant", "content": "second answer" }));
+        let shown: Vec<String> = display_messages_of(&conv).iter().map(|m| m["content"].as_str().unwrap().to_string()).collect();
+        assert_eq!(shown, ["first request", "first answer", "second request", "second answer"]);
+        assert_eq!(conversation_title(&conv), "first request");
+        // 두 번째 압축에도 앞이 남는다.
+        archive_before_compaction(&mut conv, 1);
+        conv["messages"] = json!([{ "role": "user", "content": summary }]);
+        assert_eq!(display_messages_of(&conv).len(), 4);
+    }
+
+    #[test]
+    fn old_compacted_sessions_hide_the_summary_preamble() {
+        let conv = json!({ "messages": [
+            { "role": "user", "content": format!("{}x\n\n---\n실제 질문", crate::p9_runtime::ANCHOR_PREFIX) },
+            { "role": "user", "content": format!("{}only summary", crate::p9_runtime::ANCHOR_PREFIX) },
+            { "role": "assistant", "content": "답" },
+        ] });
+        let shown = display_messages_of(&conv);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0]["content"], "실제 질문");
+    }
+}
+
+#[cfg(test)]
+mod qa35_data_tests {
+    use super::*;
+
+    fn ws(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cc-qa35s-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn installer_manifest_supplies_the_data_folder() {
+        let install = ws("install");
+        assert!(data_dir_from_manifest(&install).is_none());
+        let chosen = install.join("my data");
+        std::fs::write(install.join(INSTALL_MANIFEST), json!({ "dataDir": chosen.to_string_lossy() }).to_string()).unwrap();
+        assert_eq!(data_dir_from_manifest(&install), Some(chosen));
+        std::fs::write(install.join(INSTALL_MANIFEST), r#"{"dataDir":"relative"}"#).unwrap();
+        assert!(data_dir_from_manifest(&install).is_none());
+        let _ = std::fs::remove_dir_all(&install);
+    }
+
+    #[test]
+    fn attachments_do_not_collide_across_projects_or_names() {
+        let root = ws("attach");
+        let a = attachments_dir(&root.join("A").join("ws").to_string_lossy());
+        let b = attachments_dir(&root.join("B").join("ws").to_string_lossy());
+        assert_ne!(a, b);
+        std::fs::write(root.join("doc.docx"), "one").unwrap();
+        assert_eq!(attachment_target(&root, "doc.docx", b"one"), root.join("doc.docx"));
+        assert_eq!(attachment_target(&root, "doc.docx", b"two"), root.join("doc-2.docx"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attachments_saved_by_older_versions_stay_in_the_read_roots() {
+        let ws = std::env::temp_dir().join(format!("cc-qa35-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let settings = crate::config::Settings::default();
+        let roots = crate::tools::outside_read_roots(&ws, &settings);
+        let name = ws.to_string_lossy().into_owned();
+        assert!(roots.contains(&attachments_dir(&name)));
+        assert!(roots.contains(&legacy_attachments_dir(&name)), "old attachments must remain readable");
+        assert_ne!(attachments_dir(&name), legacy_attachments_dir(&name));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn corrupt_session_is_backed_up_once_and_reported() {
+        let dir = ws("corrupt");
+        let file = dir.join("session.json");
+        std::fs::write(&file, "{ not json").unwrap();
+        for _ in 0..3 {
+            read_store(&file);
+        }
+        let backups = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".bak")).count();
+        assert_eq!(backups, 1);
+        assert!(take_corrupt_notice(&file).is_some_and(|m| m.contains("session.corrupt-")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod qa35_archive_tests {
+    use super::*;
+
+    #[test]
+    fn archive_is_bounded_and_marks_what_it_dropped() {
+        let big = "x".repeat(30_000);
+        let mut conv = json!({ "messages": [
+            { "role": "user", "content": "q" },
+            { "role": "tool", "tool_call_id": "t", "content": big.clone() },
+            { "role": "assistant", "content": big.clone() },
+        ] });
+        archive_before_compaction(&mut conv, 1);
+        let archived = conv["archived"].as_array().unwrap();
+        assert!(archived[1]["content"].as_str().unwrap().contains("원본 30000자 중 앞 2000자만 보관"));
+        assert!(archived[2]["content"].as_str().unwrap().chars().count() < 20_100);
+        // 총량 상한 — 오래된 것부터 버리고 개수를 센다.
+        let mut many: Vec<Value> = (0..400).map(|i| json!({ "role": "assistant", "content": format!("{i}{}", "y".repeat(19_000)) })).collect();
+        many.push(json!({ "role": "user", "content": "last" }));
+        let mut conv = json!({ "messages": many });
+        archive_before_compaction(&mut conv, 1);
+        let kept = conv["archived"].as_array().unwrap().len();
+        assert!(kept < 401 && conv["archivedOmitted"].as_u64().unwrap() == 401 - kept as u64);
+        let shown = transcript_of(&conv);
+        assert!(shown[0]["content"].as_str().unwrap().contains("생략되었습니다"));
+        assert_eq!(shown.last().unwrap()["content"], "last");
+    }
+
+    #[test]
+    fn only_the_just_archived_prompt_is_dropped_and_export_is_clean() {
+        let dir = std::env::temp_dir().join(format!("cc-qa35-arch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let store = json!({ "conversations": [{ "id": "c", "messages": [{ "role": "user", "content": "compacted" }], "archivedCovers": 1, "archived": [
+            { "role": "user", "content": "same" }, { "role": "assistant", "content": "a" }, { "role": "user", "content": "same" },
+        ] }] });
+        std::fs::write(&file, store.to_string()).unwrap();
+        drop_archived_prompt(&file, "same").unwrap();
+        let after = read_store(&file);
+        assert_eq!(after["conversations"][0]["archived"].as_array().unwrap().len(), 2, "only the trailing copy goes");
+        drop_archived_prompt(&file, "same").unwrap();
+        assert_eq!(read_store(&file)["conversations"][0]["archived"].as_array().unwrap().len(), 2, "no longer trailing: untouched");
+        let clean = export_clean_record(&read_store(&file)["conversations"][0]);
+        assert!(clean.get("archived").is_none() && clean.get("archivedCovers").is_none());
+        let roles: Vec<&str> = clean["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["same", "a"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_turn_does_not_repeat_a_prompt_already_in_the_archive() {
+        let dir = std::env::temp_dir().join(format!("cc-qa35-intr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let store = json!({ "conversations": [{ "id": "c", "messages": [{ "role": "user", "content": "summary --- the prompt" }], "archivedCovers": 1,
+            "archived": [{ "role": "user", "content": "the prompt" }] }] });
+        std::fs::write(&file, store.to_string()).unwrap();
+        append_interrupted_messages(&file, None, &[json!({ "role": "user", "content": "the prompt" })], "partial", None).unwrap();
+        let conv = &read_store(&file)["conversations"][0];
+        let shown: Vec<String> = display_messages_of(conv).iter().map(|m| m["content"].as_str().unwrap().to_string()).collect();
+        assert_eq!(shown.iter().filter(|t| t.as_str() == "the prompt").count(), 1, "{shown:?}");
+        assert!(shown.last().unwrap().contains("[중단됨]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_handles_letters_whose_lowercase_changes_length() {
+        for text in ["İstanbul 도시 hello", "the K sign Kelvin", "ǅ mixed"] {
+            let _ = lowercase_match_char_index(text, "hello");
+        }
+        assert_eq!(lowercase_match_char_index("İstanbul hello", "hello"), Some(9));
+        assert_eq!(lowercase_match_char_index("abc", "zzz"), None);
+        assert_eq!(lowercase_match_char_index("Hello World", "world"), Some(6));
     }
 }

@@ -104,12 +104,7 @@ impl SessionView {
         v["conversations"]
             .as_array()
             .and_then(|a| a.iter().find(|c| c["id"] == id))
-            .map(|c| {
-                c["messages"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-            })
+            .map(crate::session::transcript_of)
             .unwrap_or_default()
     }
 }

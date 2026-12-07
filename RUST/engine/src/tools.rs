@@ -1152,12 +1152,16 @@ pub enum FreshnessVerdict {
     NotRead,
     /// 읽은 뒤 디스크가 바뀌었음 — 차단.
     Changed,
+    /// 일부 줄만 읽었음 — 통째 덮어쓰기는 차단.
+    Partial,
 }
 
 /// 쓰기 신선도 기억 — scope → (경로 → 지문)(원본 `WriteFreshnessMemory`).
 #[derive(Default)]
 pub struct WriteFreshnessMemory {
     scopes: HashMap<String, HashMap<String, String>>,
+    /// scope → (경로 → 지금까지 본 줄 구간). 항목이 있으면 아직 파일 전체를 보지 못한 것이다.
+    partial: HashMap<String, HashMap<String, Vec<(usize, usize)>>>,
 }
 
 impl WriteFreshnessMemory {
@@ -1173,6 +1177,53 @@ impl WriteFreshnessMemory {
             .insert(path.to_lowercase(), fingerprint.to_string());
     }
 
+    /// 읽은 구간(1부터, `end` 포함 안 함)을 남긴다. `total` 은 전체 줄 수(모르면 `None`).
+    pub fn record_read(&mut self, scope: &str, path: &str, fingerprint: &str, start: usize, end: usize, total: Option<usize>) {
+        let key = path.to_lowercase();
+        let same = self.scopes.get(scope).and_then(|m| m.get(&key)).is_some_and(|f| f == fingerprint);
+        let ranges = self.partial.get(scope).and_then(|m| m.get(&key)).cloned();
+        // 같은 내용을 이미 전부 본 파일이면 일부를 다시 읽어도 그대로다.
+        let fully_seen = same && ranges.is_none();
+        self.record_seen(scope, path, fingerprint);
+        if fully_seen {
+            return;
+        }
+        let mut ranges = if same { ranges.unwrap_or_default() } else { Vec::new() };
+        ranges.push((start, end));
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in ranges {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        let complete = total.is_some_and(|t| merged.first().is_some_and(|r| r.0 <= 1 && r.1 > t));
+        let entry = self.partial.entry(scope.to_string()).or_default();
+        if complete {
+            entry.remove(&key);
+        } else {
+            entry.insert(key, merged);
+        }
+    }
+
+    /// 편집 도구가 바꾼 뒤의 지문 — 본 범위는 넓어지지 않는다(읽지 않고 고친 파일은 여전히 일부만 본 것).
+    pub fn record_edit(&mut self, scope: &str, path: &str, fingerprint: &str) {
+        let key = path.to_lowercase();
+        if !self.scopes.get(scope).is_some_and(|m| m.contains_key(&key)) {
+            self.partial.entry(scope.to_string()).or_default().insert(key, Vec::new());
+        }
+        self.record_seen(scope, path, fingerprint);
+    }
+
+    /// 내용 전체를 모델이 썼다 — 전부 본 것으로 친다.
+    pub fn record_written(&mut self, scope: &str, path: &str, fingerprint: &str) {
+        if let Some(m) = self.partial.get_mut(scope) {
+            m.remove(&path.to_lowercase());
+        }
+        self.record_seen(scope, path, fingerprint);
+    }
+
     /// `path` 쓰기를 판정한다. `current` 이 `None` 이면 파일 없음(새 파일 → 통과).
     pub fn check_write(&self, scope: &str, path: &str, current: Option<&str>) -> FreshnessVerdict {
         let key = path.to_lowercase();
@@ -1180,7 +1231,13 @@ impl WriteFreshnessMemory {
             None => FreshnessVerdict::Ok,
             Some(fp) => match self.scopes.get(scope).and_then(|m| m.get(&key)) {
                 None => FreshnessVerdict::NotRead,
-                Some(seen) if seen == fp => FreshnessVerdict::Ok,
+                Some(seen) if seen == fp => {
+                    if self.partial.get(scope).is_some_and(|m| m.contains_key(&key)) {
+                        FreshnessVerdict::Partial
+                    } else {
+                        FreshnessVerdict::Ok
+                    }
+                }
                 Some(_) => FreshnessVerdict::Changed,
             },
         }
@@ -1189,6 +1246,7 @@ impl WriteFreshnessMemory {
     /// `scope` 의 기억 전부 잊는다.
     pub fn forget(&mut self, scope: &str) {
         self.scopes.remove(scope);
+        self.partial.remove(scope);
     }
 }
 
@@ -1442,6 +1500,27 @@ impl ToolExecutor {
             .collect()
     }
 
+    /// 성공한 파일 도구가 본(쓴) 범위를 신선도 기억에 남긴다.
+    fn record_freshness(&mut self, tool: &str, input: &Value, result: &Value, path: &str, fingerprint: &str) {
+        match tool {
+            "read_file" => {
+                let start = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
+                let total = result["totalLines"].as_u64().map(|t| t as usize);
+                let truncated = result["truncated"].as_bool().unwrap_or(false);
+                let end = if truncated {
+                    result["nextOffset"].as_u64().map(|n| n as usize).unwrap_or(start)
+                } else {
+                    total.map(|t| t + 1).unwrap_or(usize::MAX)
+                };
+                // 전체 줄 수를 모르는 큰 파일 구간 읽기는 처음부터 끝까지 읽은 경우에만 전체로 본다.
+                let total = total.or_else(|| (start <= 1 && !truncated).then_some(0));
+                self.freshness.record_read(&self.scope, path, fingerprint, start, end, total);
+            }
+            "write_file" => self.freshness.record_written(&self.scope, path, fingerprint),
+            _ => self.freshness.record_edit(&self.scope, path, fingerprint),
+        }
+    }
+
     /// 도구를 실행한다.
     pub fn execute(
         &mut self,
@@ -1493,6 +1572,11 @@ impl ToolExecutor {
                         "write_file would overwrite {path}, which changed on disk since you last read it — read it again"
                     ));
                 }
+                FreshnessVerdict::Partial => {
+                    return ToolOutcome::denied(format!(
+                        "write_file would overwrite {path}, but only part of it has been read — read the remaining lines first, or change it with edit_file"
+                    ));
+                }
             }
         }
         // plan/02 §B.3(2026-12-06 배선): 같은 파일·같은 범위를 다시 읽으려 하는데 그
@@ -1542,7 +1626,7 @@ impl ToolExecutor {
                             .map(str::to_string)
                             .or_else(|| file_fingerprint(cwd, path));
                         if let Some(ref fp) = fp {
-                            self.freshness.record_seen(&self.scope, path, fp);
+                            self.record_freshness(&name, &input, &outcome.result, path, fp);
                             // plan/02 §B.2: `read_file`이 매번 새 SQLite WAL 커넥션을 열지 않고
                             // 세션에 캐시된 `ToolExecutor::context_store`로 1회만 색인한다.
                             if name == "read_file" {
@@ -1619,7 +1703,7 @@ impl ToolExecutor {
             .map(str::to_string)
             .or_else(|| file_fingerprint(cwd, path));
         if let Some(ref fp) = fp {
-            self.freshness.record_seen(&self.scope, path, fp);
+            self.record_freshness("read_file", &input, &outcome.result, path, fp);
             let cs_enabled = self
                 .settings
                 .as_ref()
@@ -1721,7 +1805,27 @@ fn validate_input(name: &str, input: &Value) -> Option<String> {
             return Some(format!("missing required parameter: {k}"));
         }
     }
+    // 문자열이어야 하는 값에 객체·배열 등이 오면 빈 문자열로 읽혀 파일이 비워졌다(BUG-002).
+    let strings: &[&str] = match name {
+        "write_file" => &["path", "content"],
+        "edit_file" => &["path"],
+        "patch_file" => &["patch"],
+        _ => &[],
+    };
+    for k in strings {
+        if input.get(*k).is_some_and(|v| !v.is_string()) {
+            return Some(format!("parameter {k} must be a string (encode objects or arrays as text yourself); nothing was written"));
+        }
+    }
     if name == "edit_file" {
+        for (i, edit) in input.get("edits").and_then(|v| v.as_array()).into_iter().flatten().enumerate() {
+            // `replace` 가 빠지면 삭제로 처리됐다(BUG-004) — 지우려면 `"replace": ""` 로 명시해야 한다.
+            for k in ["search", "replace"] {
+                if !edit.get(k).is_some_and(Value::is_string) {
+                    return Some(format!("edits[{i}] requires a string \"{k}\" (use \"replace\": \"\" to delete); nothing was changed"));
+                }
+            }
+        }
         let has_single = input.get("search").and_then(|v| v.as_str()).is_some()
             && input.get("replace").and_then(|v| v.as_str()).is_some();
         let has_batch = input
@@ -1834,6 +1938,13 @@ fn execute_with_options(
             }
             // plan/02 §3 B.1: 2 MiB 초과 파일에 offset/limit 이 지정된 경우 전체 파일을 메모리에
             // 올리지 않고 BufReader 스트리밍으로 요청 구간만 읽는다(UTF-16 BOM 은 기존 안전 경로 폴백).
+            // 바이너리를 글자로 풀면 깨진 텍스트가 대화에 들어간다.
+            if looks_binary_file(&p) {
+                return ToolOutcome::err(
+                    format!("binary file, not shown as text: {path} (use image_read / docx_read / pdf_read / excel_read for those formats)"),
+                    json!({ "path": path, "binary": true }),
+                );
+            }
             const LARGE_STREAM_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
             let file_len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
             if file_len > LARGE_STREAM_THRESHOLD_BYTES && (offset > 1 || limit.is_some()) {
@@ -1924,7 +2035,9 @@ fn execute_with_options(
             if let Err(e) = crate::workspace_guard::validate_safe_write_path(path) {
                 return ToolOutcome::err(e, json!({ "path": path }));
             }
-            let content = input["content"].as_str().unwrap_or("");
+            let Some(content) = input["content"].as_str() else {
+                return ToolOutcome::err("parameter content must be a string; nothing was written", json!({ "path": path }));
+            };
             let p = resolve(cwd, path);
             if let Some(parent) = p.parent() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
@@ -1992,6 +2105,9 @@ fn execute_with_options(
             let original = decoded.text.replace("\r\n", "\n");
             // unified patch 지원 — patch 필드가 있으면 patch_file 로 처리.
             if let Some(patch) = input["patch"].as_str() {
+                if patch_sections(patch).len() > 1 {
+                    return ToolOutcome::err("edit_file patches one file — use patch_file for a multi-file patch", json!({ "path": path }));
+                }
                 let applied = if decoded.line_ending == LineEnding::Mixed {
                     apply_patch_preserving_mixed(&decoded.text, patch)
                 } else {
@@ -2043,6 +2159,13 @@ fn execute_with_options(
                 let is_mixed = decoded.line_ending == LineEnding::Mixed;
                 // 1) 전부 검증 — 하나라도 실패하면 아무것도 안 바꾼다.
                 for (i, (search, _, replace_all)) in edits.iter().enumerate() {
+                    // 빈 검색문은 파일 끝에 덧붙이는 것으로 처리됐다(BUG-003).
+                    if search.is_empty() {
+                        return ToolOutcome::err(
+                            format!("edit {}: search text is empty — quote the text to replace; nothing was changed", i + 1),
+                            json!({ "path": path }),
+                        );
+                    }
                     let count = if is_mixed {
                         original.matches(search.as_str()).count()
                     } else {
@@ -2107,63 +2230,7 @@ fn execute_with_options(
             if permission == PermissionMode::ReadOnly {
                 return ToolOutcome::denied("readOnly mode: writes are disabled");
             }
-            let patch = input["patch"].as_str().unwrap_or("");
-            match patch_target(patch) {
-                Some(target) => {
-                    if let Err(e) = crate::workspace_guard::validate_safe_write_path(&target) {
-                        return ToolOutcome::err(e, json!({ "path": target }));
-                    }
-                    let p = resolve(cwd, &target);
-                    let decoded = if p.is_file() {
-                        let bytes = match std::fs::read(&p) {
-                            Ok(b) => b,
-                            Err(e) => return ToolOutcome::err(format!("read failed: {e}"), json!({ "path": target })),
-                        };
-                        match decode_file_with_meta(&bytes) {
-                            Ok(d) => {
-                                if d.lossy {
-                                    return ToolOutcome::err(
-                                        "file bytes could not be decoded losslessly — refusing patch",
-                                        json!({ "path": target }),
-                                    );
-                                }
-                                d
-                            }
-                            Err(e) => return ToolOutcome::err(format!("decode failed: {e}"), json!({ "path": target })),
-                        }
-                    } else {
-                        DecodedTextFile {
-                            text: String::new(),
-                            encoding: FileEncoding::Utf8,
-                            line_ending: LineEnding::Lf,
-                            lossy: false,
-                        }
-                    };
-                    let applied = if decoded.line_ending == LineEnding::Mixed {
-                        apply_patch_preserving_mixed(&decoded.text, patch)
-                    } else {
-                        let norm = decoded.text.replace("\r\n", "\n");
-                        apply_patch(&norm, patch)
-                    };
-                    match applied {
-                        Ok(new_content) => {
-                            let out_bytes = match encode_or_refuse(&new_content, decoded.encoding, decoded.line_ending, &target) {
-                                Ok(b) => b,
-                                Err(refused) => return refused,
-                            };
-                            match std::fs::write(&p, out_bytes) {
-                                Ok(()) => ToolOutcome::ok("patch applied", json!({ "path": target })),
-                                Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": target })),
-                            }
-                        }
-                        Err(e) => ToolOutcome::err(e, json!({ "path": target })),
-                    }
-                }
-                None => ToolOutcome::err(
-                    "patch has no target (missing +++ line)",
-                    json!({}),
-                ),
-            }
+            run_patch_file(input["patch"].as_str().unwrap_or(""), cwd)
         }
         "glob" => {
             let pattern = input["pattern"].as_str().unwrap_or("");
@@ -2300,10 +2367,22 @@ fn execute_with_options(
                 .or_else(|| input["caseSensitive"].as_bool())
                 .unwrap_or(true);
             match grep_workspace_in(cwd, &search_root, pattern, case_sensitive) {
-                Ok((matches, scanned, truncated)) => ToolOutcome::ok(
-                    format!("{} matches in {} files", matches.len(), scanned),
-                    json!({ "matches": matches, "scannedFiles": scanned, "truncated": truncated }),
-                ),
+                Ok(found) => {
+                    let mut message = format!("{} matches in {} files", found.matches.len(), found.scanned);
+                    let mut result = json!({ "matches": found.matches, "scannedFiles": found.scanned, "truncated": found.truncated });
+                    if !found.skipped_large.is_empty() {
+                        let shown: Vec<&String> = found.skipped_large.iter().take(20).collect();
+                        let note = format!(
+                            "{} file(s) were too large and NOT searched: {} — pass one as `path` to search it",
+                            found.skipped_large.len(),
+                            shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                        );
+                        message = format!("{message}; {note}");
+                        result["warning"] = json!(note);
+                        result["skippedLargeFiles"] = json!(shown);
+                    }
+                    ToolOutcome::ok(message, result)
+                }
                 Err(e) => ToolOutcome::err(format!("invalid regex pattern: {e}"), json!({ "pattern": pattern })),
             }
         }
@@ -3540,7 +3619,10 @@ fn build_active_skill_index_uncached(
 /// 그리고 `.connect-code/worktrees/<id>` 에서 도는 하위 에이전트에게는 원래 프로젝트.
 /// `SKILL.md` 는 그 폴더(참고 파일 포함), 낱개 스킬 파일은 그 파일만 연다.
 pub fn outside_read_roots(cwd: &Path, settings: &crate::config::Settings) -> Vec<PathBuf> {
-    let mut roots = vec![crate::session::attachments_dir(&cwd.to_string_lossy())];
+    let mut roots = vec![
+        crate::session::attachments_dir(&cwd.to_string_lossy()),
+        crate::session::legacy_attachments_dir(&cwd.to_string_lossy()),
+    ];
     roots.extend(worktree_project(cwd));
     for skill in build_active_skill_index(cwd, Some(settings)).list() {
         let file = Path::new(&skill.path);
@@ -4099,11 +4181,32 @@ fn encode_acp_bytes(text: &str) -> Result<Vec<u8>, std::io::Error> {
 
 /// `delegate_task` 의 sub-agent 실행 seam — 테스트는 `set_delegate_runner` 로 fake 주입.
 type DelegateFn = Box<dyn Fn(&str, &str, &str) -> (bool, String) + Send + Sync>;
-static DELEGATE_RUNNER: std::sync::OnceLock<std::sync::Mutex<Option<DelegateFn>>> =
+// 잠금을 쥔 채 fake 를 부르지 않도록 Arc 로 꺼내 쓴다 — 동시 위임이 잠금에서 줄 서지 않는다.
+type SharedDelegateFn = std::sync::Arc<dyn Fn(&str, &str, &str) -> (bool, String) + Send + Sync>;
+static DELEGATE_RUNNER: std::sync::OnceLock<std::sync::Mutex<Option<SharedDelegateFn>>> =
     std::sync::OnceLock::new();
 
-fn delegate_runner() -> &'static std::sync::Mutex<Option<DelegateFn>> {
+fn delegate_runner() -> &'static std::sync::Mutex<Option<SharedDelegateFn>> {
     DELEGATE_RUNNER.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 동기 호출 경계 전용(plan/08 P-8). 호출 스레드가 이미 Tokio 런타임 안일 수 있어(`block_on`
+/// 중첩 패닉) 새 OS 스레드에서 1회용 `current_thread` 런타임으로 돌린다. 에이전트 루프는 이
+/// 함수를 거치지 않고 `dispatch_delegate_task_async` 를 직접 `.await` 한다.
+fn block_on_sync_boundary<T, Fut, F>(make: F, fail: fn(String) -> T) -> T
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = T>,
+    T: Send,
+{
+    std::thread::scope(|s| {
+        s.spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt.block_on(make()),
+            Err(e) => fail(format!("delegate runtime failed: {e}")),
+        })
+        .join()
+        .unwrap_or_else(|_| fail("delegate worker thread panicked".to_string()))
+    })
 }
 
 /// `delegate_task` 도구 전체 — `execute()`의 "delegate_task" 분기에서 뽑아냈다(SH-10,
@@ -4111,7 +4214,23 @@ fn delegate_runner() -> &'static std::sync::Mutex<Option<DelegateFn>> {
 /// 취소 채널을 쥐고 있을 때 이 함수를 직접 부르면(디스패처를 거치지 않고) 하위 에이전트의
 /// LLM 호출·재시도가 Stop 에 즉시 반응한다. `execute()`를 거치는 호출(배경 위임 포함)은
 /// `None`을 넘기던 것과 동작이 같다.
+///
+/// 동기 진입점(`execute()`)용 경계 래퍼 — 본체는 `dispatch_delegate_task_async`.
 pub fn dispatch_delegate_task(
+    input: &Value,
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> ToolOutcome {
+    block_on_sync_boundary(
+        || dispatch_delegate_task_async(input, cwd, settings, cancel_rx),
+        |msg| ToolOutcome::err(msg, json!({})),
+    )
+}
+
+/// plan/08 P-8: 에이전트 루프가 직접 `.await` 하는 본체 — 중첩 런타임·`thread::scope` 없이
+/// 호출한 런타임 위에서 하위 에이전트를 돌린다.
+pub async fn dispatch_delegate_task_async(
     input: &Value,
     cwd: &Path,
     settings: Option<&crate::config::Settings>,
@@ -4193,7 +4312,7 @@ pub fn dispatch_delegate_task(
             }),
         );
     }
-    match delegate_run_with_meta(
+    match delegate_run_with_meta_async(
         cwd,
         settings,
         &agent,
@@ -4202,7 +4321,9 @@ pub fn dispatch_delegate_task(
         &write_scope,
         &depends_on,
         cancel_rx,
-    ) {
+    )
+    .await
+    {
         Some(r) => {
             let mut value = serde_json::to_value(&r).unwrap_or(json!({}));
             // RC5-4(실행 QA 5차): git 저장소가 아닌 작업 폴더에서는 위임 결과가 작업 폴더로 옮겨지지
@@ -4250,14 +4371,21 @@ fn delegate_run(
     task_id: &str,
     objective: &str,
 ) -> Option<crate::multiedit::SubagentResult> {
-    delegate_run_with_meta(cwd, settings, agent, task_id, objective, &[], &[], None)
+    block_on_sync_boundary(
+        || delegate_run_with_meta_async(cwd, settings, agent, task_id, objective, &[], &[], None),
+        |_| None,
+    )
 }
 
-/// SH-10(코드감사 2026-12-01): `cancel_rx`는 포그라운드(동기, 턴을 막는) 위임에만 쓴다 —
+/// SH-10(코드감사 2026-12-01): `cancel_rx`는 포그라운드(턴을 막는) 위임에만 쓴다 —
 /// `spawn_background_delegate`(진짜 백그라운드)는 설계상 메인 턴의 중지에 영향받지
-/// 않아야 하므로 항상 `None`을 넘긴다.
+/// 않아야 하므로 자기 전용 채널을 넘긴다.
+///
+/// plan/08 P-8: 예전에는 `thread::scope` 로 새 OS 스레드를 열고 그 안에서 `current_thread`
+/// 런타임을 만들어 `block_on` 했다 — 호출한 Tokio 워커가 하위 에이전트 전체 기간 동안 묶였다.
+/// 이제 호출한 런타임 위에서 `.await` 한다. 패닉 격리는 `catch_unwind` 로 유지한다.
 #[allow(clippy::too_many_arguments)]
-fn delegate_run_with_meta(
+async fn delegate_run_with_meta_async(
     cwd: &Path,
     settings: Option<&crate::config::Settings>,
     agent: &str,
@@ -4267,44 +4395,76 @@ fn delegate_run_with_meta(
     depends_on: &[String],
     cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Option<crate::multiedit::SubagentResult> {
-    let has_fake = delegate_runner().lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    if !has_fake && settings.is_none() {
+    use futures_util::FutureExt;
+    let fake = delegate_runner().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if fake.is_none() && settings.is_none() {
         return None;
     }
-    let wm = crate::multiedit::WorktreeManager::new(cwd);
-    let (wt_dir, branch_opt) = wm.create_git_checked(task_id);
-    let (ok, out) = std::thread::scope(|s| {
-        match s
-            .spawn(|| {
-                let g = delegate_runner().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(f) = g.as_ref() {
-                    return f(agent, task_id, objective);
-                }
-                drop(g);
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => return (false, format!("delegate runtime failed: {e}")),
-                };
-                rt.block_on(async {
-                    match settings {
-                        Some(st) => match crate::agent::run_subagent(st, &wt_dir, objective, cancel_rx).await {
-                            Ok(text) => (true, text),
-                            Err(e) => (false, e.to_string()),
-                        },
-                        None => (false, "delegate_task requires engine settings".into()),
-                    }
-                })
-            })
-            .join()
-        {
-            Ok(res) => res,
-            Err(_) => (false, "delegate worker thread panicked".to_string()),
+    // git 워크트리 준비 · 정리는 프로세스 스폰이라 블로킹 풀에서 — 같은 태스크의 다른 future 도 막지 않는다.
+    let (cwd_o, task_o) = (cwd.to_path_buf(), task_id.to_string());
+    let (wt_dir, branch_opt) = await_blocking(move || {
+        crate::multiedit::WorktreeManager::new(&cwd_o).create_git_checked(&task_o)
+    })
+    .await;
+    let (ok, out) = match fake {
+        Some(f) => {
+            let (a, t, o) = (agent.to_string(), task_id.to_string(), objective.to_string());
+            tokio::task::spawn_blocking(move || f(&a, &t, &o))
+                .await
+                .unwrap_or_else(|_| (false, "delegate worker thread panicked".to_string()))
         }
-    });
+        None => match settings {
+            Some(st) => {
+                let run = crate::agent::run_subagent(st, &wt_dir, objective, cancel_rx);
+                match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+                    Ok(Ok(text)) => (true, text),
+                    Ok(Err(e)) => (false, e.to_string()),
+                    Err(_) => (false, "delegate worker thread panicked".to_string()),
+                }
+            }
+            None => (false, "delegate_task requires engine settings".into()),
+        },
+    };
+    let (cwd_o, agent_o, task_o, objective_o) =
+        (cwd.to_path_buf(), agent.to_string(), task_id.to_string(), objective.to_string());
+    let (scope_o, deps_o) = (write_scope.to_vec(), depends_on.to_vec());
+    await_blocking(move || {
+        let wm = crate::multiedit::WorktreeManager::new(&cwd_o);
+        finish_delegate_run(&wm, &cwd_o, &agent_o, &task_o, &objective_o, &scope_o, &deps_o, wt_dir, branch_opt, ok, out)
+    })
+    .await
+}
 
+/// 블로킹 작업을 Tokio 블로킹 풀에서 기다린다. 작업 안의 패닉은 예전(동기 호출)처럼 호출자에게 다시 던진다.
+async fn await_blocking<T, F>(f: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(v) => v,
+        Err(e) => match e.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(e) => panic!("blocking delegate step did not finish: {e}"),
+        },
+    }
+}
+
+/// 하위 에이전트가 끝난 뒤의 동기 정리 — 워크트리 커밋 · 정리, 작업 기록.
+#[allow(clippy::too_many_arguments)]
+fn finish_delegate_run(
+    wm: &crate::multiedit::WorktreeManager,
+    cwd: &Path,
+    agent: &str,
+    task_id: &str,
+    objective: &str,
+    write_scope: &[String],
+    depends_on: &[String],
+    wt_dir: PathBuf,
+    branch_opt: Option<String>,
+    ok: bool,
+    out: String,
+) -> Option<crate::multiedit::SubagentResult> {
     let (mut ok, mut out) = (ok, out);
     let changed_paths = if branch_opt.is_some() {
         match crate::multiedit::WorktreeManager::commit_worktree(
@@ -4481,8 +4641,10 @@ fn spawn_background_delegate(
         // 가 영원히 호출되지 않아 `workers.json` 레코드가 "status":"running" 에 영구 고정된다
         // (SX-1 과 같은 패턴, 엔진 백그라운드 위임 쪽에는 격리가 없었다). catch_unwind 로 감싸
         // 패닉도 실패 완료로 기록한다.
+        // plan/08 P-8: 이 스레드는 Tokio 컨텍스트가 없는 새 OS 스레드라 여기가 런타임 경계다(1회 생성).
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            delegate_run_with_meta(
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+            rt.block_on(delegate_run_with_meta_async(
                 &cwd_bg,
                 settings_bg.as_ref(),
                 &agent_bg,
@@ -4491,7 +4653,7 @@ fn spawn_background_delegate(
                 &scope_bg,
                 &deps_bg,
                 Some(cancel_rx),
-            )
+            ))
         }));
         let (ok, message) = match result {
             Ok(Some(r)) => (r.status == "completed", r.message),
@@ -4551,7 +4713,7 @@ pub fn finish_background_jobs(limit: Duration, stop: &dyn Fn() -> bool) -> usize
 
 /// 테스트용 — `delegate_task` 의 sub-agent 실행을 fake 로 교체한다.
 pub fn set_delegate_runner(f: Option<DelegateFn>) {
-    *delegate_runner().lock().unwrap_or_else(|e| e.into_inner()) = f;
+    *delegate_runner().lock().unwrap_or_else(|e| e.into_inner()) = f.map(std::sync::Arc::from);
 }
 
 // ---------------------------------------------------------------- 헬퍼
@@ -5247,6 +5409,28 @@ fn cached_regex(pattern: &str, case_sensitive: bool) -> Result<regex::Regex, Str
     Ok(re)
 }
 
+/// 파일 앞부분에 NUL 이 있으면(UTF-16 BOM 제외) 바이너리로 본다.
+fn looks_binary_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut head = [0u8; 8192];
+    let n = file.read(&mut head).unwrap_or(0);
+    let head = &head[..n];
+    !(head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF])) && head.contains(&0)
+}
+
+/// 폴더 검색에서 파일 하나의 상한 / 파일을 직접 지정했을 때의 상한.
+const GREP_WALK_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const GREP_DIRECT_MAX_BYTES: u64 = 200 * 1024 * 1024;
+
+struct GrepOutcome {
+    matches: Vec<Value>,
+    scanned: usize,
+    truncated: bool,
+    /// 크기 상한을 넘어 검색하지 않은 파일 — 말없이 빼면 "일치 없음" 으로 읽힌다(BUG-010).
+    skipped_large: Vec<String>,
+}
+
 /// 단일 파일 grep 헬퍼 — `grep_workspace_in` 의 단일 파일 및 병렬 워커 공용.
 fn grep_single_file(
     cwd: &Path,
@@ -5254,10 +5438,6 @@ fn grep_single_file(
     re: &regex::Regex,
     remaining: usize,
 ) -> Option<Vec<(String, usize, String)>> {
-    let meta = std::fs::metadata(f).ok()?;
-    if meta.len() > 1_000_000 {
-        return None;
-    }
     let data = std::fs::read(f).ok()?;
     // UTF-16 BOM이 없는 파일에서만 null-byte 바이너리 스킵.
     let is_u16 = data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]);
@@ -5300,14 +5480,18 @@ fn grep_workspace_in(
     root: &Path,
     pattern: &str,
     case_sensitive: bool,
-) -> Result<(Vec<Value>, usize, bool), String> {
+) -> Result<GrepOutcome, String> {
     const MAX_MATCHES: usize = 200;
     let re = cached_regex(pattern, case_sensitive)?;
     if root.is_file() {
         let mut matches = Vec::new();
         let mut scanned = 0usize;
         let mut truncated = false;
-        if let Some(hits) = grep_single_file(cwd, root, &re, MAX_MATCHES + 1) {
+        let len = std::fs::metadata(root).map(|m| m.len()).unwrap_or(0);
+        let mut skipped_large = Vec::new();
+        if len > GREP_DIRECT_MAX_BYTES {
+            skipped_large.push(root.strip_prefix(cwd).unwrap_or(root).to_string_lossy().replace('\\', "/"));
+        } else if let Some(hits) = grep_single_file(cwd, root, &re, MAX_MATCHES + 1) {
             scanned = 1;
             if hits.len() > MAX_MATCHES {
                 truncated = true;
@@ -5316,7 +5500,7 @@ fn grep_workspace_in(
                 matches.push(json!({ "path": rel, "line": line_no, "text": text }));
             }
         }
-        return Ok((matches, scanned, truncated));
+        return Ok(GrepOutcome { matches, scanned, truncated, skipped_large });
     }
 
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5329,6 +5513,7 @@ fn grep_workspace_in(
     let match_count = AtomicUsize::new(0);
     let scanned = AtomicUsize::new(0);
     let truncated = AtomicBool::new(false);
+    let skipped: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let collected: std::sync::Mutex<Vec<(String, usize, String)>> = std::sync::Mutex::new(Vec::new());
 
     builder.build_parallel().run(|| {
@@ -5338,6 +5523,7 @@ fn grep_workspace_in(
         let scanned = &scanned;
         let truncated = &truncated;
         let collected = &collected;
+        let skipped = &skipped;
         Box::new(move |entry_res| {
             if match_count.load(Ordering::Relaxed) > MAX_MATCHES {
                 truncated.store(true, Ordering::Relaxed);
@@ -5366,6 +5552,12 @@ fn grep_workspace_in(
             }
             // 정확히 MAX_MATCHES 건일 때 `truncated: false`를 보장하기 위해 +1 까지 한 건 더 탐색한다.
             let remain = (MAX_MATCHES + 1).saturating_sub(cur);
+            if entry.metadata().map(|m| m.len()).unwrap_or(0) > GREP_WALK_MAX_BYTES {
+                if let Ok(mut guard) = skipped.lock() {
+                    guard.push(path.strip_prefix(&cwd).unwrap_or(path).to_string_lossy().replace('\\', "/"));
+                }
+                return ignore::WalkState::Continue;
+            }
             if let Some(hits) = grep_single_file(&cwd, path, &re, remain) {
                 scanned.fetch_add(1, Ordering::Relaxed);
                 let hits_len = hits.len();
@@ -5394,18 +5586,214 @@ fn grep_workspace_in(
         .take(MAX_MATCHES)
         .map(|(rel, line_no, text)| json!({ "path": rel, "line": line_no, "text": text }))
         .collect();
-    Ok((matches, scanned.load(Ordering::Relaxed), is_trunc))
+    let mut skipped_large = skipped.into_inner().unwrap_or_else(|e| e.into_inner());
+    skipped_large.sort();
+    Ok(GrepOutcome { matches, scanned: scanned.load(Ordering::Relaxed), truncated: is_trunc, skipped_large })
 }
 
-/// 패치의 대상 파일 — `+++ ` 줄에서.
-fn patch_target(patch: &str) -> Option<String> {
-    for line in patch.lines() {
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            let t = rest.trim();
-            return Some(t.trim_start_matches("b/").to_string());
+/// 패치 안의 파일 하나.
+pub(crate) struct PatchSection<'a> {
+    /// 대상 경로. 삭제면 `---` 쪽 경로.
+    pub(crate) target: String,
+    pub(crate) delete: bool,
+    body: &'a str,
+}
+
+/// `@@ -a[,b] +c[,d] @@` 의 (옛 줄 수, 새 줄 수). 줄 수를 생략하면 1 이다.
+fn hunk_counts(header: &str) -> Option<(usize, usize)> {
+    let mut parts = header.strip_prefix("@@")?.split_whitespace();
+    let count = |tok: Option<&str>, sign: char| -> Option<usize> {
+        let tok = tok?.strip_prefix(sign)?;
+        match tok.split_once(',') {
+            Some((_, n)) => n.parse().ok(),
+            None => tok.parse::<usize>().ok().map(|_| 1),
+        }
+    };
+    Some((count(parts.next(), '-')?, count(parts.next(), '+')?))
+}
+
+/// 머리말 경로 — 탭 뒤 시간표시와 앞뒤 공백을 걷어낸다.
+fn header_path(raw: &str) -> &str {
+    raw.split('\t').next().unwrap_or(raw).trim()
+}
+
+/// unified diff 를 파일별로 나눈다. 머리말은 hunk **밖**의 `--- ` 바로 다음 줄 `+++ ` 다(`+++ ` 하나만 있는 것도 받는다).
+/// hunk 안은 `@@` 가 알려 준 줄 수만큼 건너뛴다 — 내용이 `--- x` / `+++ y` 로 보이는 줄이 머리말로 읽히지 않게.
+///
+/// 권한 판정(`permissions`)과 적용(`run_patch_file`)이 이 함수 하나를 쓴다 — 둘이 다르게 읽으면 확인 없이 지워진다.
+pub(crate) fn patch_sections(patch: &str) -> Vec<PatchSection<'_>> {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    for line in patch.split_inclusive('\n') {
+        lines.push((offset, line.trim_end_matches(['\n', '\r'])));
+        offset += line.len();
+    }
+    // (구간 시작 위치, 대상, 삭제 여부)
+    let mut heads: Vec<(usize, String, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (at, line) = lines[i];
+        if let (Some(old_raw), Some(new_raw)) = (
+            line.strip_prefix("--- "),
+            lines.get(i + 1).and_then(|(_, l)| l.strip_prefix("+++ ")),
+        ) {
+            heads.push(section_head(at, Some(old_raw), new_raw));
+            i += 2;
+            continue;
+        }
+        if let Some(new_raw) = line.strip_prefix("+++ ") {
+            heads.push(section_head(at, None, new_raw));
+            i += 1;
+            continue;
+        }
+        if let Some((mut old_n, mut new_n)) = hunk_counts(line) {
+            i += 1;
+            while (old_n > 0 || new_n > 0) && i < lines.len() {
+                match lines[i].1.chars().next() {
+                    Some('-') if old_n > 0 => old_n -= 1,
+                    Some('+') if new_n > 0 => new_n -= 1,
+                    Some(' ') | None if old_n > 0 && new_n > 0 => {
+                        old_n -= 1;
+                        new_n -= 1;
+                    }
+                    Some('\\') => {}
+                    _ => break,
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    heads
+        .iter()
+        .enumerate()
+        .map(|(i, (start, target, delete))| {
+            let end = heads.get(i + 1).map(|h| h.0).unwrap_or(patch.len());
+            PatchSection { target: target.clone(), delete: *delete, body: &patch[*start..end] }
+        })
+        .collect()
+}
+
+/// 머리말 한 쌍 → (시작 위치, 대상, 삭제 여부). `a/` · `b/` 는 git 형식(양쪽이 `a/` · `b/` 이거나 `/dev/null`)일 때만 뗀다.
+fn section_head(at: usize, old_raw: Option<&str>, new_raw: &str) -> (usize, String, bool) {
+    let new_path = header_path(new_raw);
+    let old_path = old_raw.map(header_path);
+    let git_style = match old_path {
+        Some(old) => {
+            (old == "/dev/null" || old.starts_with("a/")) && (new_path == "/dev/null" || new_path.starts_with("b/"))
+        }
+        None => new_path.starts_with("b/"),
+    };
+    let strip = |p: &str, prefix: &str| if git_style { p.strip_prefix(prefix).unwrap_or(p).to_string() } else { p.to_string() };
+    let delete = new_path == "/dev/null";
+    let target = if delete {
+        old_path.map(|o| strip(o, "a/")).unwrap_or_default()
+    } else {
+        strip(new_path, "b/")
+    };
+    (at, target, delete)
+}
+
+/// 같은 파일인지 비교하는 키 — `./a.txt` 와 `a.txt`, 구분자 · (Windows) 대소문자 차이를 없앤다.
+fn patch_path_key(target: &str) -> String {
+    let mut key = target.replace('\\', "/");
+    while let Some(rest) = key.strip_prefix("./") {
+        key = rest.to_string();
+    }
+    if cfg!(windows) { key.to_lowercase() } else { key }
+}
+
+/// `patch_file` — 모든 파일을 먼저 검증하고, 하나라도 실패하면 아무것도 쓰지 않는다.
+fn run_patch_file(patch: &str, cwd: &Path) -> ToolOutcome {
+    let sections = patch_sections(patch);
+    if sections.is_empty() || sections.iter().any(|s| s.target.is_empty() || s.target == "/dev/null") {
+        return ToolOutcome::err("patch has no target (missing +++ line)", json!({}));
+    }
+    // (경로, 표시 이름, 새 내용 · `None` 이면 삭제)
+    let mut planned: Vec<(PathBuf, String, Option<Vec<u8>>)> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    for section in &sections {
+        let target = section.target.as_str();
+        if let Err(e) = crate::workspace_guard::validate_safe_write_path(target) {
+            return ToolOutcome::err(e, json!({ "path": target }));
+        }
+        let p = resolve(cwd, target);
+        if !seen_keys.insert(patch_path_key(target)) {
+            return ToolOutcome::err(format!("patch lists {target} twice — merge its hunks"), json!({ "path": target }));
+        }
+        let existed = p.is_file();
+        let decoded = if existed {
+            let bytes = match std::fs::read(&p) {
+                Ok(b) => b,
+                Err(e) => return ToolOutcome::err(format!("read failed: {e}"), json!({ "path": target })),
+            };
+            match decode_file_with_meta(&bytes) {
+                Ok(d) if d.lossy => {
+                    return ToolOutcome::err(
+                        "file bytes could not be decoded losslessly — refusing patch",
+                        json!({ "path": target }),
+                    )
+                }
+                Ok(d) => d,
+                Err(e) => return ToolOutcome::err(format!("decode failed: {e}"), json!({ "path": target })),
+            }
+        } else if section.delete {
+            return ToolOutcome::err(format!("cannot delete {target}: file does not exist"), json!({ "path": target }));
+        } else {
+            DecodedTextFile {
+                text: String::new(),
+                encoding: FileEncoding::Utf8,
+                line_ending: LineEnding::Lf,
+                lossy: false,
+            }
+        };
+        let applied = if decoded.line_ending == LineEnding::Mixed {
+            apply_patch_preserving_mixed(&decoded.text, section.body)
+        } else {
+            apply_patch(&decoded.text.replace("\r\n", "\n"), section.body)
+        };
+        let mut new_content = match applied {
+            Ok(c) => c,
+            Err(e) => return ToolOutcome::err(format!("{target}: {e} — no file was changed"), json!({ "path": target })),
+        };
+        if section.delete {
+            if !new_content.trim().is_empty() {
+                return ToolOutcome::err(
+                    format!("{target}: deletion patch does not remove all content — no file was changed"),
+                    json!({ "path": target }),
+                );
+            }
+            planned.push((p, target.to_string(), None));
+            continue;
+        }
+        // 새 파일은 끝 개행을 붙인다 — 패치가 없다고 명시한 경우는 제외.
+        if !existed && !new_content.is_empty() && !new_content.ends_with('\n') && !section.body.contains("\\ No newline") {
+            new_content.push('\n');
+        }
+        match encode_or_refuse(&new_content, decoded.encoding, decoded.line_ending, target) {
+            Ok(bytes) => planned.push((p, target.to_string(), Some(bytes))),
+            Err(refused) => return refused,
         }
     }
-    None
+    let mut done = Vec::new();
+    for (p, target, bytes) in &planned {
+        let written = match bytes {
+            Some(bytes) => p
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|_| std::fs::write(p, bytes)),
+            None => std::fs::remove_file(p),
+        };
+        if let Err(e) = written {
+            return ToolOutcome::err(
+                format!("write failed for {target}: {e} (already changed: {})", done.join(", ")),
+                json!({ "path": target, "changed": done }),
+            );
+        }
+        done.push(target.clone());
+    }
+    ToolOutcome::ok("patch applied", json!({ "path": done.first(), "files": done }))
 }
 
 /// unified diff 적용 — hunk 검증 후 교체(상단부터 하단 순, 끝 줄바꿈 보존).
@@ -5471,6 +5859,10 @@ fn locate_edit_ranges(original: &str, search: &str) -> Vec<(usize, usize)> {
 /// 후보가 정확히 1곳일 때만 적용한다(2곳 이상이면 모호해 포기 — 호출자는 Pass1/2처럼
 /// "못 찾음"으로 본다).
 fn locate_edit_range_by_trimmed_lines(original: &str, search: &str) -> Option<(usize, usize)> {
+    // 공백뿐인 검색문은 줄 끝 공백을 지우면 아무 빈 줄과도 맞는다(BUG-003) — 정확 일치만 허용한다.
+    if search.trim().is_empty() {
+        return None;
+    }
     let search_trimmed: Vec<&str> = search.split('\n').map(str::trim_end).collect();
     let m = search_trimmed.len();
     if m == 0 {
@@ -6989,7 +7381,8 @@ pub(crate) mod tests {
             None,
         );
         assert!(out.ok, "{}", out.message);
-        assert_eq!(std::fs::read_to_string(dir.join("n.txt")).unwrap(), "hello\nworld");
+        // 새 파일은 끝 개행을 붙인다(unified diff 의 뜻) — 없다고 명시한 패치만 예외.
+        assert_eq!(std::fs::read_to_string(dir.join("n.txt")).unwrap(), "hello\nworld\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7497,6 +7890,52 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// plan/08 P-8: 비동기 위임 여러 개를 워커 1개 런타임에서 동시에 돌려도 서로 줄 서지 않고
+    /// (fake 를 잠금 밖에서 부른다) 워커도 묶이지 않는다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn p8_concurrent_async_delegates_neither_serialize_nor_starve_the_worker() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 각 fake 실행의 (시작, 끝) — 세 구간이 실제로 겹쳤는지로 "잠금에서 줄 서지 않음"을 본다
+        // (워크트리 git 준비 시간은 머신마다 달라 총 소요 시간으로는 판정하지 않는다).
+        let spans: std::sync::Arc<std::sync::Mutex<Vec<(Instant, Instant)>>> = Default::default();
+        let spans_c = spans.clone();
+        set_delegate_runner(Some(Box::new(move |agent, _task_id, _objective| {
+            let start = Instant::now();
+            std::thread::sleep(Duration::from_millis(1_500));
+            spans_c.lock().unwrap().push((start, Instant::now()));
+            (true, format!("{agent} ok"))
+        })));
+        let dir = std::env::temp_dir().join(format!("connect-p8-par-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_c = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ticks_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let inputs: Vec<Value> = (0..3)
+            .map(|i| json!({ "title": format!("T{i}"), "prompt": "P", "agent_id": "executor" }))
+            .collect();
+        let outs = tokio::time::timeout(
+            Duration::from_secs(30),
+            futures_util::future::join_all(inputs.iter().map(|inp| dispatch_delegate_task_async(inp, &dir, None, None))),
+        )
+        .await
+        .expect("concurrent delegates must not deadlock");
+        ticker.abort();
+        set_delegate_runner(None);
+        assert!(outs.iter().all(|o| o.ok), "{:?}", outs.iter().map(|o| o.message.clone()).collect::<Vec<_>>());
+        let spans = spans.lock().unwrap().clone();
+        assert_eq!(spans.len(), 3);
+        let last_start = spans.iter().map(|s| s.0).max().unwrap();
+        let first_end = spans.iter().map(|s| s.1).min().unwrap();
+        assert!(last_start < first_end, "the three fake runs did not overlap — delegates were serialized");
+        assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 10, "worker starved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn delegate_run_does_not_panic_inside_tokio_runtime() {
         let dir = ws();
@@ -7894,6 +8333,225 @@ pub(crate) mod tests {
         invalidate_skill_index_cache();
         let i3 = build_desktop_skills_index_cached(&dir, &cfg, false, Some(&dir));
         assert!(!std::sync::Arc::ptr_eq(&i2, &i3), "invalidate_skill_index_cache must drop cached Arc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod qa35_tool_tests {
+    use super::*;
+
+    fn ws(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("cc-qa35-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run(ex: &mut ToolExecutor, dir: &Path, name: &str, input: Value) -> ToolOutcome {
+        ex.execute(name, &input, dir, PermissionMode::WorkspaceWrite)
+    }
+
+    #[test]
+    fn non_string_content_never_empties_a_file() {
+        let dir = ws("content");
+        std::fs::write(dir.join("k.json"), "{\"a\":1}\n").unwrap();
+        let mut ex = ToolExecutor::new("session:qa35a");
+        assert!(run(&mut ex, &dir, "read_file", json!({ "path": "k.json" })).ok);
+        for bad in [json!({ "a": 2 }), json!([1]), json!(true), json!(3)] {
+            let out = run(&mut ex, &dir, "write_file", json!({ "path": "k.json", "content": bad }));
+            assert!(!out.ok, "{}", out.message);
+            assert_eq!(std::fs::read_to_string(dir.join("k.json")).unwrap(), "{\"a\":1}\n");
+        }
+        assert!(!run(&mut ex, &dir, "write_file", json!({ "path": "new.txt", "content": {} })).ok);
+        assert!(!dir.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_search_and_missing_replace_change_nothing() {
+        let dir = ws("edit");
+        let original = "line1\nline2\n";
+        std::fs::write(dir.join("f.txt"), original).unwrap();
+        let mut ex = ToolExecutor::new("session:qa35b");
+        for input in [
+            json!({ "path": "f.txt", "search": "", "replace": "X" }),
+            json!({ "path": "f.txt", "search": "   ", "replace": "X" }),
+            json!({ "path": "f.txt", "search": "", "replace": "X", "replaceAll": true }),
+            json!({ "path": "f.txt", "edits": [{ "search": "line1" }] }),
+            json!({ "path": "f.txt", "edits": [{ "replace": "X" }] }),
+        ] {
+            let out = run(&mut ex, &dir, "edit_file", input.clone());
+            assert!(!out.ok, "{input} -> {}", out.message);
+            assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), original, "{input}");
+        }
+        // 지우겠다고 명시한 삭제와 정확한 공백 치환은 된다.
+        assert!(run(&mut ex, &dir, "edit_file", json!({ "path": "f.txt", "edits": [{ "search": "line1\n", "replace": "" }] })).ok);
+        std::fs::write(dir.join("t.txt"), "a\tb\n").unwrap();
+        assert!(run(&mut ex, &dir, "edit_file", json!({ "path": "t.txt", "search": "\t", "replace": " " })).ok);
+        assert_eq!(std::fs::read_to_string(dir.join("t.txt")).unwrap(), "a b\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_read_does_not_allow_whole_file_overwrite() {
+        let dir = ws("partial");
+        let body: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(dir.join("big.txt"), &body).unwrap();
+        let mut ex = ToolExecutor::new("session:qa35c");
+        assert!(run(&mut ex, &dir, "read_file", json!({ "path": "big.txt", "limit": 2 })).ok);
+        let write = json!({ "path": "big.txt", "content": "short\n" });
+        let out = run(&mut ex, &dir, "write_file", write.clone());
+        assert!(!out.ok && out.message.contains("only part"), "{}", out.message);
+        // 편집은 되지만 그것으로 전체를 본 것이 되지는 않는다.
+        assert!(run(&mut ex, &dir, "edit_file", json!({ "path": "big.txt", "search": "line 1\n", "replace": "first\n" })).ok);
+        assert!(!run(&mut ex, &dir, "write_file", write.clone()).ok);
+        // 나머지를 이어 읽으면 허용된다.
+        assert!(run(&mut ex, &dir, "read_file", json!({ "path": "big.txt", "limit": 20 })).ok);
+        assert!(run(&mut ex, &dir, "read_file", json!({ "path": "big.txt", "offset": 21 })).ok);
+        let out = run(&mut ex, &dir, "write_file", write);
+        assert!(out.ok, "{}", out.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_searches_large_files_and_reports_skipped_ones() {
+        let dir = ws("grep");
+        let mut big = "x".repeat(1_200_000);
+        big.push_str("\nNEEDLE_HERE\n");
+        std::fs::write(dir.join("big.log"), &big).unwrap();
+        let mut ex = ToolExecutor::new("session:qa35d");
+        for input in [json!({ "pattern": "NEEDLE_HERE", "path": "big.log" }), json!({ "pattern": "NEEDLE_HERE" })] {
+            let out = run(&mut ex, &dir, "grep", input);
+            assert_eq!(out.result["matches"].as_array().map(Vec::len), Some(1), "{}", out.result);
+        }
+        std::fs::write(dir.join("huge.log"), vec![b'x'; 11 * 1024 * 1024]).unwrap();
+        let out = run(&mut ex, &dir, "grep", json!({ "pattern": "NEEDLE_HERE" }));
+        assert_eq!(out.result["skippedLargeFiles"][0], "huge.log", "{}", out.result);
+        assert!(out.message.contains("NOT searched"), "{}", out.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_file_handles_several_files_deletion_and_final_newline() {
+        let dir = ws("patch");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("gone.txt"), "bye\n").unwrap();
+        let patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+uno\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+fresh\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n";
+        let mut ex = ToolExecutor::new("session:qa35e");
+        let out = run(&mut ex, &dir, "patch_file", json!({ "patch": patch }));
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "uno\n");
+        assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "fresh\n");
+        assert!(!dir.join("gone.txt").exists());
+        let targets = crate::permissions::write_targets_of(&json!({ "patch": patch }));
+        assert_eq!(targets, vec!["a.txt", "new.txt", "gone.txt"]);
+        assert!(crate::permissions::confirmation_reason("write", &json!({ "patch": patch }), &dir).is_some());
+        // 한 파일이라도 맞지 않으면 아무것도 쓰지 않는다.
+        let broken = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-uno\n+dos\n--- a/new.txt\n+++ b/new.txt\n@@ -1 +1 @@\n-nope\n+x\n";
+        assert!(!run(&mut ex, &dir, "patch_file", json!({ "patch": broken })).ok);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "uno\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deletion_patches_are_recognised_with_every_header_spelling_the_applier_accepts() {
+        let dir = ws("delvariants");
+        for header in [
+            "--- a/x.txt\n+++ /dev/null\n",
+            "--- a/x.txt\n+++ /dev/null\t2024-01-01 00:00:00\n",
+            "--- a/x.txt\n+++  /dev/null\n",
+            "--- x.txt\t2024-01-01\n+++ /dev/null\t2024-01-02\n",
+        ] {
+            let patch = format!("{header}@@ -1 +0,0 @@\n-bye\n");
+            let input = json!({ "patch": patch });
+            assert!(crate::permissions::confirmation_reason("write", &input, &dir).is_some(), "{header:?}");
+            assert_eq!(crate::permissions::write_targets_of(&input), vec!["x.txt"], "{header:?}");
+            std::fs::write(dir.join("x.txt"), "bye\n").unwrap();
+            let mut ex = ToolExecutor::new("session:qa35del");
+            assert!(run(&mut ex, &dir, "patch_file", input).ok, "{header:?}");
+            assert!(!dir.join("x.txt").exists(), "the applier deletes it, so the permission check must ask: {header:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_headers_only_lose_a_and_b_when_both_sides_use_them_and_hunk_lines_are_not_headers() {
+        let sections = patch_sections("--- a.txt\n+++ b.txt\n@@ -1 +1 @@\n-x\n+y\n");
+        assert_eq!(sections[0].target, "b.txt");
+        let sections = patch_sections("--- a/dir/a.txt\n+++ b/dir/a.txt\n@@ -1 +1 @@\n-x\n+y\n");
+        assert_eq!(sections[0].target, "dir/a.txt");
+        // 줄 `-- x` 를 지우고 `++ y` 를 더하는 hunk — 파일 머리말이 아니다.
+        let patch = "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n--- x\n+++ y\n keep\n";
+        let sections = patch_sections(patch);
+        assert_eq!(sections.len(), 1, "{:?}", sections.iter().map(|s| s.target.clone()).collect::<Vec<_>>());
+        assert_eq!(sections[0].target, "f.txt");
+        let dir = ws("hdrs");
+        std::fs::write(dir.join("f.txt"), "-- x\nkeep\n").unwrap();
+        let mut ex = ToolExecutor::new("session:qa35hdr");
+        assert!(run(&mut ex, &dir, "patch_file", json!({ "patch": patch })).ok);
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "++ y\nkeep\n");
+        // `./a.txt` 와 `a.txt` 는 같은 파일이다.
+        let twice = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-1\n+2\n--- a/./a.txt\n+++ b/./a.txt\n@@ -1 +1 @@\n-2\n+3\n";
+        std::fs::write(dir.join("a.txt"), "1\n").unwrap();
+        let out = run(&mut ex, &dir, "patch_file", json!({ "patch": twice }));
+        assert!(!out.ok && out.message.contains("twice"), "{}", out.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_file_is_not_returned_as_text() {
+        let dir = ws("bin");
+        std::fs::write(dir.join("b.bin"), [0u8, 159, 146, 150, 0, 1]).unwrap();
+        let mut ex = ToolExecutor::new("session:qa35f");
+        let out = run(&mut ex, &dir, "read_file", json!({ "path": "b.bin" }));
+        assert!(!out.ok && out.result["binary"] == true, "{}", out.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_creators_keep_existing_files_and_honor_inputs() {
+        let dir = ws("docs");
+        std::fs::write(dir.join("src.py"), "print(1)\n").unwrap();
+        std::fs::write(dir.join("pic.png"), "keep").unwrap();
+        let mut ex = ToolExecutor::new("session:qa35g");
+        for (tool, input) in [
+            ("docx_create", json!({ "path": "src.py", "paragraphs": ["x"] })),
+            ("pdf_create", json!({ "path": "src.py", "lines": ["x"] })),
+            ("image_create", json!({ "path": "pic.png", "width": 2, "height": 2 })),
+        ] {
+            assert!(!run(&mut ex, &dir, tool, input).ok, "{tool}");
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("src.py")).unwrap(), "print(1)\n");
+        assert_eq!(std::fs::read_to_string(dir.join("pic.png")).unwrap(), "keep");
+        assert!(!run(&mut ex, &dir, "image_create", json!({ "path": "huge.png", "width": 100000, "height": 100000 })).ok);
+        assert!(!run(&mut ex, &dir, "image_create", json!({ "path": "photo.jpg", "width": 2, "height": 2 })).ok);
+        // 제어 문자가 섞여도 문서는 읽힌다.
+        assert!(run(&mut ex, &dir, "docx_create", json!({ "path": "c.docx", "paragraphs": ["a\u{1}b & <c>"] })).ok);
+        let read = run(&mut ex, &dir, "docx_read", json!({ "path": "c.docx" }));
+        assert!(read.result.to_string().contains("ab & <c>"), "{}", read.result);
+        // 수식은 수식으로 저장되고, 계산값이 없어도 읽을 때 남는다.
+        let sheets = json!([{ "name": "S", "rows": [[1, 2, "=A1+B1", "== 구분 ==", { "type": "string", "value": "=글자" }]] }]);
+        assert!(run(&mut ex, &dir, "excel_create", json!({ "path": "f.xlsx", "sheets": sheets })).ok);
+        let read = run(&mut ex, &dir, "excel_read", json!({ "path": "f.xlsx", "sheet": "S" }));
+        let cells = read.result["cells"].as_array().cloned().unwrap_or_default();
+        assert_eq!(cells.len(), 5, "{}", read.result);
+        assert_eq!(cells[2]["formula"], "=A1+B1");
+        assert_eq!(cells[3]["value"], "== 구분 ==");
+        assert_eq!(cells[4]["value"], "=글자");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_create_uses_the_requested_color() {
+        let dir = ws("color");
+        let mut ex = ToolExecutor::new("session:qa35h");
+        assert!(run(&mut ex, &dir, "image_create", json!({ "path": "red.png", "width": 1, "height": 1, "r": 255, "g": 0, "b": 0 })).ok);
+        let png = std::fs::read(dir.join("red.png")).unwrap();
+        let at = png.windows(4).position(|w| w == b"IDAT").unwrap();
+        let len = u32::from_be_bytes(png[at - 4..at].try_into().unwrap()) as usize;
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&png[at + 4..at + 4 + len]), &mut raw).unwrap();
+        assert_eq!(raw, vec![0, 255, 0, 0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

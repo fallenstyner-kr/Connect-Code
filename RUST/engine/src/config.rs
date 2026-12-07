@@ -635,7 +635,12 @@ impl Settings {
                 anyhow::bail!("설정 파일을 찾을 수 없습니다: {}", path.display());
             }
             {
-                let raw = std::fs::read_to_string(path)?;
+                // UTF-16(메모장 · PowerShell 5 의 기본 저장)도 읽는다. 읽지 못하면 파일 이름을 말한다(35차 BUG-051).
+                let bytes = std::fs::read(path)
+                    .map_err(|e| anyhow::anyhow!("설정 파일을 읽을 수 없습니다: {} ({e})", path.display()))?;
+                let raw = crate::tools::decode_file_with_meta(&bytes)
+                    .map(|d| d.text)
+                    .map_err(|e| anyhow::anyhow!("설정 파일을 읽을 수 없습니다: {} ({e})", path.display()))?;
                 let raw = raw.trim_start_matches('\u{feff}');
                 let mut json: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
                     anyhow::anyhow!("설정 파일을 읽을 수 없습니다(형식이 깨졌을 수 있습니다): {}\n  ({})", path.display(), e)
@@ -2256,5 +2261,32 @@ mod tests {
         s.apply_cli(&args);
         assert!(s.raw_bool("runtime.autoContinueUntilComplete", false));
         assert_eq!(s.raw_u64("runtime.maxAutoContinues", 99), 45);
+    }
+}
+
+#[cfg(test)]
+mod qa35_config_tests {
+    use super::*;
+
+    #[test]
+    fn utf16_settings_file_is_read_and_errors_name_the_file() {
+        let dir = std::env::temp_dir().join(format!("cc-qa35-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let utf16 = |s: &str| -> Vec<u8> {
+            let mut out = vec![0xFF, 0xFE];
+            for u in s.encode_utf16() {
+                out.extend(u.to_le_bytes());
+            }
+            out
+        };
+        let good = dir.join("good.json");
+        std::fs::write(&good, utf16(r#"{"model":"utf16-model"}"#)).unwrap();
+        let s = Settings::load(&Some(good)).unwrap();
+        assert_eq!(s.model, "utf16-model");
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, utf16("{ not json")).unwrap();
+        let err = Settings::load(&Some(bad)).unwrap_err().to_string();
+        assert!(err.contains("bad.json"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

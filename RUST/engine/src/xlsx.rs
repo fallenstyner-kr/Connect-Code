@@ -370,6 +370,8 @@ pub struct CellValue {
     pub column: usize,
     pub row: usize,
     pub value: String,
+    /// 수식 본문(`=` 없음). 계산값이 저장되지 않은 파일에서도 칸이 사라지지 않게 한다(BUG-020).
+    pub formula: Option<String>,
 }
 
 /// 행 요소와 그 안 칸들의 위치 — `r` 이 없으면 앞 칸 다음으로 본다.
@@ -417,7 +419,8 @@ pub fn read_cells(sheet_xml: &str, shared: &[String]) -> Result<Vec<CellValue>, 
                 },
                 _ => raw.unwrap_or_default(),
             };
-            out.push(CellValue { column, row, value });
+            let formula = cell.child("f").map(|f| f.text(sheet_xml));
+            out.push(CellValue { column, row, value, formula });
         }
     }
     Ok(out)
@@ -429,6 +432,8 @@ pub fn read_cells(sheet_xml: &str, shared: &[String]) -> Result<Vec<CellValue>, 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NewValue {
     Text(String),
+    /// 수식 본문(`=` 없음).
+    Formula(String),
     /// 검증을 마친 숫자 표기.
     Number(String),
     Bool(bool),
@@ -560,6 +565,7 @@ fn cell_xml(prefix: &str, reference: &str, kept: &[(String, String)], value: &Ne
     let head = format!("<{prefix}c r=\"{reference}\"{}", attrs_text(kept));
     match value {
         NewValue::Blank => format!("{head}/>"),
+        NewValue::Formula(f) => format!("{head}><{prefix}f>{}</{prefix}f></{prefix}c>", escape_text(f)),
         NewValue::Number(n) => format!("{head}><{prefix}v>{n}</{prefix}v></{prefix}c>"),
         NewValue::Bool(b) => format!(
             "{head} t=\"b\"><{prefix}v>{}</{prefix}v></{prefix}c>",

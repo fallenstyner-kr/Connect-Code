@@ -227,7 +227,7 @@ export function forwardRuntimeEvent(event: RuntimeEvent, ctx: ForwardContext): v
       post({ type: "agentStatus", event: { ...event, createdAt: event.timestamp } });
       return;
     case "laneEvent":
-      post({ type: "laneEvent", event: { ...event, createdAt: event.timestamp } });
+      post({ type: "laneEvent", event: { ...event, detail: event.detail ? localizeRuntimeMessage(event.detail, ctx.language) : event.detail, createdAt: event.timestamp } });
       return;
     case "userMessage":
       post({ type: "userMessage", event: { ...event, createdAt: event.timestamp } });

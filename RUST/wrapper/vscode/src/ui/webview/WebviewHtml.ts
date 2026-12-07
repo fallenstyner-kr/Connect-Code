@@ -65,13 +65,13 @@ export function renderWebviewHtml(options: WebviewHtmlOptions): string {
         <option value="edit">EDIT</option>
         <option value="multi-edit">MULTI-EDIT</option>
         <option value="run">RUN</option>
-        <option value="auto" data-i18n-title="mode.auto.warning" title="Runs everything — file edits and commands — without asking for approval. Use RUN for work that is hard to undo.">AUTO ⚠</option>
+        <option value="auto" data-i18n-title="mode.auto.warning" title="Runs normal file edits and commands without asking. Deleting files still asks, and writes outside the work folder are refused. Use RUN to also confirm network tools.">AUTO ⚠</option>
       </select>
       <!-- 스크린 리더가 경고를 듣는다 (v55). option 의 title 은 안정적으로
            읽히지 않고, 그 자리가 하필 되돌릴 수 없는 실행을 켜는 모드의 경고다.
            AUTO 가 골라졌을 때만 aria-describedby 로 연결한다 — 항상 연결하면
            PLAN 을 골라도 이 경고가 읽혀 거짓말이 된다. -->
-      <span id="modeAutoWarning" class="visually-hidden" data-i18n="mode.auto.warning">Runs everything — file edits and commands — without asking for approval. Use RUN for work that is hard to undo.</span>
+      <span id="modeAutoWarning" class="visually-hidden" data-i18n="mode.auto.warning">Runs normal file edits and commands without asking. Deleting files still asks, and writes outside the work folder are refused. Use RUN to also confirm network tools.</span>
       <!-- QA1029 VSCODE-BUG-003: 효력 있는 모드가 작업공간 설정에서 왔거나 그 값이 무시됐을 때만 보인다(main.js modeSourceView). -->
       <span id="modeSource" class="mode-source" hidden></span>
       <!-- 실행 중 전송 방식 (49회차 QA). 종전에는 Shift/Ctrl 키 조합뿐이라

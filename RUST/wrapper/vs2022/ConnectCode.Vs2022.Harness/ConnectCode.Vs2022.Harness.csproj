@@ -48,6 +48,7 @@
     <Compile Include="..\ConnectCode.Vs2022\Options\CredentialStore.cs" LinkBase="Options" />
     <Compile Include="..\ConnectCode.Vs2022\Options\ConfigFile.cs" LinkBase="Options" />
     <Compile Include="..\ConnectCode.Vs2022\Options\ChoiceConverter.cs" LinkBase="Options" />
+    <Compile Include="..\ConnectCode.Vs2022\Options\ModelCatalog.cs" LinkBase="Options" />
     <Compile Include="..\ConnectCode.Vs2022\Options\ToolSettings.generated.cs" LinkBase="Options" />
   </ItemGroup>
   <ItemGroup>

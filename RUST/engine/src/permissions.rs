@@ -84,14 +84,11 @@ pub fn write_targets_of(input: &Value) -> Vec<String> {
             }
         }
     }
-    // patch_file — `+++ b/…` 줄.
+    // patch_file — 적용기(`tools::patch_sections`)와 같은 해석으로 파일 이름을 뽑는다.
     if let Some(patch) = input.get("patch").and_then(|v| v.as_str()) {
-        for line in patch.lines() {
-            if let Some(rest) = line.strip_prefix("+++ ") {
-                let t = rest.trim().trim_start_matches("b/").to_string();
-                if !t.is_empty() && t != "/dev/null" {
-                    out.push(t);
-                }
+        for section in crate::tools::patch_sections(patch) {
+            if !section.target.is_empty() && section.target != "/dev/null" {
+                out.push(section.target);
             }
         }
     }
@@ -599,6 +596,10 @@ pub fn confirmation_reason_within(
                 None
             }
         }
+        // 파일을 지우는 패치도 삭제다 — AUTO 에서도 묻는다.
+        "write" | "write-light" if input["patch"].as_str().is_some_and(|p| crate::tools::patch_sections(p).iter().any(|s| s.delete)) => {
+            Some(pick("파일 삭제 패치", "patch that deletes a file"))
+        }
         "write" | "write-light" => write_targets_of(input)
             .iter()
             .any(|t| !crate::workspace_guard::is_within_workspace(cwd, Path::new(t)))
@@ -915,6 +916,10 @@ pub struct PermissionPolicy {
     pub yes: bool,
     /// 작업 폴더 밖이지만 묻지 않고 읽는 곳 (첨부 복사본 · 켜진 스킬 폴더).
     pub read_roots: Vec<PathBuf>,
+    /// `run.autoApprove` — 끄면 RUN 모드도 카드를 낸다.
+    pub run_auto_approve: bool,
+    /// `run.confirmCritical` — RUN 모드는 네트워크 도구도 묻는다. AUTO 는 묻지 않는다.
+    pub run_confirm_critical: bool,
 }
 
 impl PermissionPolicy {
@@ -931,6 +936,8 @@ impl PermissionPolicy {
             interactive_control: false,
             yes: false,
             read_roots: Vec::new(),
+            run_auto_approve: true,
+            run_confirm_critical: true,
         }
     }
 
@@ -952,6 +959,8 @@ impl PermissionPolicy {
             interactive_control,
             yes: false,
             read_roots: Vec::new(),
+            run_auto_approve: true,
+            run_confirm_critical: true,
         }
     }
 
@@ -962,6 +971,13 @@ impl PermissionPolicy {
     }
 
     /// 묻지 않고 읽는 작업 폴더 밖 위치를 정한다.
+    /// RUN 모드 설정(`run.autoApprove` · `run.confirmCritical`)을 읽는다.
+    pub fn with_run_settings(mut self, settings: &crate::config::Settings) -> Self {
+        self.run_auto_approve = settings.raw_bool("run.autoApprove", true);
+        self.run_confirm_critical = settings.raw_bool("run.confirmCritical", true);
+        self
+    }
+
     pub fn with_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.read_roots = roots;
         self
@@ -1025,7 +1041,10 @@ impl PermissionPolicy {
         //    (`--yes` 지정 시 critical/sensitive 가 아닌 guarded 동작은 자동 승인 — `R-09`).
         let guarded =
             confirmation_reason_within(spec_permission, input, cwd, &self.read_roots).is_some();
-        if (self.run_mode.skips_non_critical_cards() || self.yes)
+        // RUN 과 AUTO 의 차이(원본): RUN 은 네트워크 도구를 확인받고, `run.autoApprove` 를 끄면 카드를 낸다.
+        let is_run = self.run_mode == crate::config::RunMode::Run;
+        let run_asks = is_run && (!self.run_auto_approve || (self.run_confirm_critical && spec_permission == "network"));
+        if ((self.run_mode.skips_non_critical_cards() && !run_asks) || self.yes)
             && !critical
             && !sensitive
             && (!guarded || self.yes)
@@ -1675,5 +1694,42 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod qa35_run_mode_tests {
+    use super::*;
+    use crate::config::{PermissionMode, RunMode};
+    use serde_json::json;
+
+    #[test]
+    fn run_mode_network_tools_never_wait_when_nobody_can_answer() {
+        let cwd = std::env::temp_dir();
+        let input = json!({ "url": "https://example.com" });
+        let decide = |terminal: bool, default_action: &str, host: bool, yes: bool| {
+            PermissionPolicy::new_with(PermissionMode::WorkspaceWrite, RunMode::Run, terminal, !terminal, default_action, host)
+                .with_yes(yes)
+                .evaluate("web_fetch", "network", &input, &cwd)
+        };
+        // 비대화형(터미널 없음 · 호스트 없음): 기본 동작이 정한다 — 기다리지 않는다.
+        assert!(matches!(decide(false, "auto", false, false), PolicyDecision::Allow));
+        assert!(matches!(decide(false, "deny", false, false), PolicyDecision::Deny));
+        assert!(matches!(decide(false, "deny", false, true), PolicyDecision::Allow), "--yes approves it");
+        // 사람이 답할 수 있는 자리(터미널 · 호스트 조종 채널)에서만 카드를 낸다.
+        assert!(matches!(decide(true, "auto", false, false), PolicyDecision::Ask));
+        assert!(matches!(decide(false, "auto", true, false), PolicyDecision::Ask));
+    }
+
+    #[test]
+    fn run_asks_before_network_tools_and_auto_does_not() {
+        let cwd = std::env::temp_dir();
+        let input = json!({ "url": "https://example.com" });
+        let decide = |mode| PermissionPolicy::new(PermissionMode::WorkspaceWrite, mode).evaluate("web_fetch", "network", &input, &cwd);
+        assert!(matches!(decide(RunMode::Auto), PolicyDecision::Allow));
+        assert!(matches!(decide(RunMode::Run), PolicyDecision::Ask));
+        let write = json!({ "path": "a.txt" });
+        let run = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Run);
+        assert!(matches!(run.evaluate("write_file", "write", &write, &cwd), PolicyDecision::Allow));
     }
 }

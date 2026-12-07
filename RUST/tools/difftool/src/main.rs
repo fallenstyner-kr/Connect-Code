@@ -201,8 +201,15 @@ fn report(rows: &[Row], path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+const USAGE: &str = "usage: connect-difftool <scenario.json>… [--orig <원본 cli.js>] [--engine <connect-engine.exe>] [--report <md>]
+  --help, -h   이 도움말";
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let mut scenarios: Vec<PathBuf> = Vec::new();
     let mut orig_cli: Option<PathBuf> = None;
     let mut engine: Option<PathBuf> = None;
@@ -210,24 +217,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
-            "--orig" => {
+            flag @ ("--orig" | "--engine" | "--report") => {
+                // 값이 없으면 패닉하지 않고 사용법을 보인다 (35차 QA BUG-047).
                 i += 1;
-                orig_cli = Some(PathBuf::from(&argv[i]));
+                let Some(value) = argv.get(i) else {
+                    eprintln!("connect-difftool: {flag} 에 값이 필요합니다.
+{USAGE}");
+                    std::process::exit(2);
+                };
+                let value = PathBuf::from(value);
+                match flag {
+                    "--orig" => orig_cli = Some(value),
+                    "--engine" => engine = Some(value),
+                    _ => report_path = Some(value),
+                }
             }
-            "--engine" => {
-                i += 1;
-                engine = Some(PathBuf::from(&argv[i]));
-            }
-            "--report" => {
-                i += 1;
-                report_path = Some(PathBuf::from(&argv[i]));
+            flag if flag.starts_with("--") => {
+                eprintln!("connect-difftool: 알 수 없는 옵션 {flag}
+{USAGE}");
+                std::process::exit(2);
             }
             s => scenarios.push(PathBuf::from(s)),
         }
         i += 1;
     }
     if scenarios.is_empty() {
-        eprintln!("usage: connect-difftool <scenario.json>… [--orig <원본 cli.js>] [--engine <connect-engine.exe>] [--report <md>]");
+        eprintln!("{USAGE}");
         std::process::exit(2);
     }
     // 기본 엔진 경로: 워크스페이스 실측 경로 (RUST/target/debug/connect-engine.exe).

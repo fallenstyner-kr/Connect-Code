@@ -612,12 +612,12 @@ fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language
         if is_en {
             (
                 "API key was rejected.",
-                "Check API key in Settings › General · Connection · Profiles (or 🔌 Profiles).",
+                "Check the API key: Settings › Profiles in the app, or `set-api-key` / CONNECT_CODE_API_KEY for the command line.",
             )
         } else {
             (
                 "API 키가 거부되었습니다.",
-                "설정 › 일반 · 연결 · 프로필 (또는 상단 🔌 프로필)에서 API 키를 확인하세요.",
+                "API 키를 확인하세요 (앱: 설정 › 프로필 / 명령줄: `set-api-key` 또는 환경변수 CONNECT_CODE_API_KEY).",
             )
         }
     } else if err.contains("fetch failed")
@@ -642,12 +642,12 @@ fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language
     } else if stop_reason == "max-iterations" {
         if is_en {
             (
-                "Stopped after reaching the tool call limit.",
+                "Stopped after reaching the iteration limit (each model reply or /goal round counts once).",
                 "Raise maxIterations in Settings or continue the run.",
             )
         } else {
             (
-                "도구 호출 한도에 도달해 실행이 멈췄습니다.",
+                "반복 횟수 한도에 도달해 실행이 멈췄습니다(모델 응답 한 번, /goal 한 번이 각각 1회입니다).",
                 "설정에서 maxIterations 을 높이거나 실행을 이어 가세요.",
             )
         }
@@ -924,12 +924,7 @@ fn read_session_history(session_file: &std::path::Path, id: &str) -> Vec<Value> 
     v["conversations"]
         .as_array()
         .and_then(|a| a.iter().find(|c| c["id"] == id))
-        .map(|c| {
-            c["messages"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-        })
+        .map(crate::session::transcript_of)
         .unwrap_or_default()
 }
 

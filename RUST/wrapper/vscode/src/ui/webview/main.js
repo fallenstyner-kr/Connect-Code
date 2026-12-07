@@ -519,6 +519,11 @@
     return i18n[key] || fallback;
   }
 
+  /** 카드 머리의 "Output" 라벨 — 화면 언어를 따른다. */
+  function outputLabel() {
+    return tt("card.output", "Output");
+  }
+
   function applyI18n(bundle, locale) {
     i18n = bundle || {};
     if (locale) uiLocale = locale;
@@ -1195,12 +1200,12 @@
   }
 
   function appendInputWarning(message) {
-    appendTaskEntry("Input option unavailable", {
+    appendTaskEntry(tt("card.inputUnavailable", "Input option unavailable"), {
       key: `input-warning-${Date.now()}`,
       status: "warning",
       kind: "user-message"
     });
-    appendTaskOutput(`Output: ${message}`, {
+    appendTaskOutput(`${outputLabel()}: ${message}`, {
       className: "user-message-output warning",
       kind: "user-message",
       status: "warning",
@@ -1851,6 +1856,9 @@
         scrollToBottom();
       }
       el.querySelector(".task-entry-title").textContent = event.title || event.stage;
+      // 끝난 단계는 "실행 중" 표시를 내린다 — 같은 updateKey 로 done · failed 가 다시 온다 (컨텍스트 요약 · 되돌리기 스냅샷).
+      const state = event.status === "done" || event.status === "completed" ? "completed" : event.status === "failed" || event.status === "error" ? "failed" : "running";
+      el.className = `task-entry ${state}`;
       return;
     }
     /*
@@ -1871,7 +1879,7 @@
       meta
     });
     if (entry && event.detail) {
-      appendTaskOutput(`Output: ${event.detail}`, { status: event.status || "running", kind: "progress" });
+      appendTaskOutput(`${outputLabel()}: ${event.detail}`, { status: event.status || "running", kind: "progress" });
     }
     if (entry && event.continuationPrompt && event.status !== "completed" && event.status !== "running") {
       appendContinueAction(event);
@@ -1892,7 +1900,7 @@
       <div class="continue-text"></div>
       <button type="button" class="continue-button">Continue</button>
     `;
-    action.querySelector(".continue-text").textContent = `Output: ${reason}`;
+    action.querySelector(".continue-text").textContent = `${outputLabel()}: ${reason}`;
     action.querySelector(".continue-button").addEventListener("click", () => {
       ConnectMessaging.post("continuationResume", {
         value: event.continuationPrompt,
@@ -2201,7 +2209,7 @@
     const seconds = Math.round((then - Date.now()) / 1000); // negative = past
     const abs = Math.abs(seconds);
     try {
-      const rtf = new Intl.RelativeTimeFormat(navigator.language || undefined, { numeric: "auto" });
+      const rtf = new Intl.RelativeTimeFormat(uiLocale || navigator.language || undefined, { numeric: "auto" });
       if (abs < 60) return rtf.format(Math.round(seconds), "second");
       if (abs < 3600) return rtf.format(Math.round(seconds / 60), "minute");
       if (abs < 86400) return rtf.format(Math.round(seconds / 3600), "hour");
@@ -2288,8 +2296,8 @@
       parts.push(`cache_read=${event.cacheReadInputTokens}`);
     }
     if (parts.length) {
-      appendTaskEntry("Usage check", { key: `usage-${parts.join("-")}`, status: "completed", kind: "usage" });
-      appendTaskOutput(`Output: ${parts.join(" / ")}`, { className: "usage-output", status: "completed", kind: "usage" });
+      appendTaskEntry(tt("card.usage", "Usage check"), { key: `usage-${parts.join("-")}`, status: "completed", kind: "usage" });
+      appendTaskOutput(`${outputLabel()}: ${parts.join(" / ")}`, { className: "usage-output", status: "completed", kind: "usage" });
     }
   }
 
@@ -2312,7 +2320,7 @@
     // 분모는 최대 시도 횟수다. 모르면 쓰지 않는다 — 현재 번호를 분모로 쓰면 "Retry 2/2" 가 된다 (QA 2026-10-22, V-BUG-006).
     const total = typeof event.total === "number" && event.total > 0 ? `/${event.total}` : "";
     const title = `Retry ${event.attempt}${total}${event.tool ? ` - ${event.tool}` : ""}`;
-    const summary = `Output: ${event.errorSummary || "Transient error detected. Retrying."}`;
+    const summary = `${outputLabel()}: ${event.errorSummary || "Transient error detected. Retrying."}`;
     const series = `${total}|${event.tool || ""}`;
     // 재시도 카드가 묶음의 **마지막** 항목일 때만 갱신한다(T4 독립 검토) — 그 뒤에 도구 · 답 카드가 섰으면 옛 카드를 위에서 몰래 바꾸지
     // 않고 시간 순서대로 새 카드를 세운다.
@@ -2350,7 +2358,7 @@
       status: "running",
       kind: "recovery"
     });
-    appendTaskOutput(`Output: ${event.errorSummary || "Error details were passed back to the AI for diagnosis."}`, {
+    appendTaskOutput(`${outputLabel()}: ${event.errorSummary || "Error details were passed back to the AI for diagnosis."}`, {
       className: "recovery-output",
       kind: "recovery",
       status: "running"
@@ -2377,14 +2385,14 @@
     if (event.status !== "blocked") {
       return;
     }
-    appendTaskEntry("Context window blocked", {
+    appendTaskEntry(tt("card.contextBlocked", "Context window blocked"), {
       key: `context-window-${event.taskId}-${event.status}`,
       status: "failed",
       kind: "context-window",
       meta: event.detail || `${event.estimatedTokens}/${event.maxTokens}`
     });
     if (event.detail) {
-      appendTaskOutput(`Output: ${event.detail}`, {
+      appendTaskOutput(`${outputLabel()}: ${event.detail}`, {
         className: "task-state-output",
         status: "failed",
         kind: "context-window"
@@ -2402,7 +2410,7 @@
       kind: "prompt-delivery",
       meta: event.status
     });
-    appendTaskOutput(`Output: ${event.detail}`, {
+    appendTaskOutput(`${outputLabel()}: ${event.detail}`, {
       className: "task-state-output",
       status: event.status === "failed" ? "failed" : "running",
       kind: "prompt-delivery"
@@ -2437,13 +2445,13 @@
       const titleEl = failureEntryEl.querySelector(".task-entry-title");
       if (titleEl) titleEl.textContent = `Failure - ${failure.kind} (×${failureAttempts})`;
       // 제자리에서 고친다 — 뒤에는 재시도 줄뿐이라 옮길 이유가 없고, 옮기면 재시도 카드가 마지막이 아니게 되어 시도마다 새로 섰다.
-      if (failureOutputEl && failureOutputEl.parentNode === outputSequenceEl) failureOutputEl.textContent = `Output: ${failure.message}`;
+      if (failureOutputEl && failureOutputEl.parentNode === outputSequenceEl) failureOutputEl.textContent = `${outputLabel()}: ${failure.message}`;
       if (lastProviderFailure && failure.source === "provider") lastProviderFailure.attempts = failureAttempts;
       lastFailureMessage = failure.message;
       if (failureOutputEl) lastErrorCard = { entry: failureEntryEl, output: failureOutputEl, message: failure.message, absorbs: failure.source === "provider" };
       return;
     }
-    failureEntryEl = appendTaskEntry(`Failure - ${failure.kind}`, {
+    failureEntryEl = appendTaskEntry(tt("card.failure", "Failure - {0}").replace("{0}", () => failure.kind), {
       key: `failure-${event.taskId || "runtime"}-${failure.createdAt || Date.now()}`,
       status: "failed",
       kind: "failure",
@@ -2452,7 +2460,7 @@
     failureKind = failureKey;
     failureAttempts = 1;
     if (lastProviderFailure && failure.source === "provider") lastProviderFailure.attempts = 1;
-    failureOutputEl = appendTaskOutput(`Output: ${failure.message}`, {
+    failureOutputEl = appendTaskOutput(`${outputLabel()}: ${failure.message}`, {
       className: "error-output",
       status: "failed",
       kind: "failure"
@@ -2504,7 +2512,7 @@
       kind: "task-state",
       meta
     });
-    appendTaskOutput(`Output: ${event.detail || status}`, {
+    appendTaskOutput(`${outputLabel()}: ${event.detail || status}`, {
       className: "task-state-output",
       kind: "task-state",
       status
@@ -2522,7 +2530,7 @@
       kind: "agent-status",
       meta: event.createdAt ? new Date(event.createdAt).toLocaleTimeString(uiLocale, { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : ""
     });
-    appendTaskOutput(`Output: ${event.detail || status}`, {
+    appendTaskOutput(`${outputLabel()}: ${event.detail || status}`, {
       className: "agent-status-output",
       kind: "agent-status",
       status
@@ -2677,7 +2685,7 @@
           <div class="continue-text"></div>
           <button type="button" class="continue-button">Cancel workflow</button>
         `;
-        action.querySelector(".continue-text").textContent = `Output: ${wf.kind} workflow is active.`;
+        action.querySelector(".continue-text").textContent = `${outputLabel()}: ${tt("workflow.active", "{0} workflow is active.").replace("{0}", wf.kind)}`;
         action.querySelector(".continue-button").addEventListener("click", () => {
           ConnectMessaging.post("prompt", { value: "/cancel", model: modelSelect.value });
           action.querySelector(".continue-button").disabled = true;
@@ -2703,7 +2711,7 @@
           <div class="continue-text"></div>
           <button type="button" class="continue-button resume-button">Resume workflow</button>
         `;
-        resumeEl.querySelector(".continue-text").textContent = `Output: ${wf.kind} workflow ${wf.status}.`;
+        resumeEl.querySelector(".continue-text").textContent = `${outputLabel()}: ${tt("workflow.state", "{0} workflow {1}.").replace("{0}", wf.kind).replace("{1}", wf.status)}`;
         resumeEl.querySelector(".resume-button").addEventListener("click", () => {
           ConnectMessaging.post("prompt", { value: `/workflow resume ${wf.id}`, model: modelSelect.value });
           resumeEl.querySelector(".resume-button").disabled = true;
@@ -2743,7 +2751,7 @@
       kind: "goal",
       meta: `${iterMeta}${autoContinueMeta}${tokenMeta}`
     });
-    appendTaskOutput(`Output: ${event.detail || event.objective || status}`, {
+    appendTaskOutput(`${outputLabel()}: ${event.detail || event.objective || status}`, {
       className: `goal-output goal-output-${entryStatus}`,
       kind: "goal",
       status
@@ -2793,7 +2801,7 @@
     // The `Output:` summary is appended LAST (as a child element) instead of being the card's own
     // textContent, so the phase list / decision gate / graph trace read top-down and the summary
     // closes the card. Only this renderer changes; appendTaskOutput() stays shared and untouched.
-    const summaryText = `Output: ${event.detail || event.objective || status}`;
+    const summaryText = `${outputLabel()}: ${event.detail || event.objective || status}`;
     const output = appendTaskOutput("", {
       className: `plan-output plan-output-${entryStatus}`,
       kind: "plan",
@@ -2945,7 +2953,7 @@
     if (existing) {
       existing.entry.className = `task-entry ${entryStatus}`;
       existing.output.className = `multi-edit-output multi-edit-output-${entryStatus}`;
-      existing.output.textContent = `Output: ${event.detail || event.objective || status}`;
+      existing.output.textContent = `${outputLabel()}: ${event.detail || event.objective || status}`;
       buildMultiEditTable(existing.output, tasks);
       scrollToBottom();
       return;
@@ -2956,7 +2964,7 @@
       kind: "multi-edit",
       meta: taskMeta
     });
-    const output = appendTaskOutput(`Output: ${event.detail || event.objective || status}`, {
+    const output = appendTaskOutput(`${outputLabel()}: ${event.detail || event.objective || status}`, {
       className: `multi-edit-output multi-edit-output-${entryStatus}`,
       kind: "multi-edit",
       status: entryStatus
@@ -2991,7 +2999,7 @@
       return;
     }
     const existing = laneEventEls.get(event.dedupKey);
-    const content = `Output: ${event.detail || event.status || ""}`;
+    const content = `${outputLabel()}: ${event.detail || event.status || ""}`;
     if (existing) {
       existing.entry.className = `task-entry ${event.status || "running"}`;
       existing.output.className = `lane-event-output ${event.status || ""}`.trim();
@@ -2999,7 +3007,8 @@
       scrollToBottom();
       return;
     }
-    const entry = appendTaskEntry(event.title || `${event.kind || "lane"} ${event.status || ""}`, {
+    const laneTitle = event.title === "Bash validation" ? tt("card.bashValidation", "Bash validation") : event.title;
+    const entry = appendTaskEntry(laneTitle || `${event.kind || "lane"} ${event.status || ""}`, {
       key: `lane-${event.dedupKey}`,
       status: event.status || "running",
       kind: "lane",
@@ -3026,7 +3035,7 @@
       kind: "user-message",
       meta: event.level || "info"
     });
-    appendTaskOutput(`Output: ${event.message}`, {
+    appendTaskOutput(`${outputLabel()}: ${event.message}`, {
       className: "user-message-output",
       kind: "user-message",
       level: event.level || "info",
@@ -3045,9 +3054,9 @@
         if (event.status === "canceled" && isQuestionSettled(existing)) return;
         if (event.status === "answered") {
           const answer = event.answer || existing.answer;
-          setQuestionState(existing, "completed", `Output: ${answer ? `${tt("question.answered", "Answered")}: ${answer}` : tt("question.answeredNoText", "Answered.")}`);
+          setQuestionState(existing, "completed", `${outputLabel()}: ${answer ? `${tt("question.answered", "Answered")}: ${answer}` : tt("question.answeredNoText", "Answered.")}`);
         } else {
-          setQuestionState(existing, "canceled", `Output: ${tt("question.canceled", "Question canceled — no answer was given.")}`);
+          setQuestionState(existing, "canceled", `${outputLabel()}: ${tt("question.canceled", "Question canceled — no answer was given.")}`);
         }
       }
       return;
@@ -3055,11 +3064,11 @@
     if (existing) {
       return;
     }
-    const entry = appendTaskEntry("Question for user", {
+    const entry = appendTaskEntry(tt("question.title", "Question for user"), {
       key: `question-${event.requestId}`,
       status: "paused",
       kind: "question",
-      meta: "paused"
+      meta: tt("card.waiting", "paused")
     });
     const card = document.createElement("div");
     card.className = "question-output task-output paused";
@@ -3067,7 +3076,7 @@
     // input instead of the old fabricated ["OK"] button that could not carry an actual answer.
     const options = Array.isArray(event.options) && event.options.length ? event.options : null;
     card.innerHTML = `
-      <div class="question-status">Output: ${ConnectFormatter.escapeHtml(tt("question.paused", "Task paused. Answer to continue."))}</div>
+      <div class="question-status">${outputLabel()}: ${ConnectFormatter.escapeHtml(tt("question.paused", "Task paused. Answer to continue."))}</div>
       <div class="question-text"></div>
       <div class="question-actions"></div>
       <div class="question-input-row" hidden>
@@ -3160,7 +3169,7 @@
 
   function chooseQuestion(record, answer) {
     record.answer = answer;
-    setQuestionState(record, "pending", `Output: ${tt("question.sending", "Answer sent. Waiting for the paused task to resume.")}`);
+    setQuestionState(record, "pending", `${outputLabel()}: ${tt("question.sending", "Answer sent. Waiting for the paused task to resume.")}`);
     ConnectMessaging.post("userQuestionDecision", { requestId: record.requestId, answer });
   }
 
@@ -3203,7 +3212,7 @@
   function renderToolStart(toolUse) {
     const kind = toolUse.name === "bash" ? "bash" : "tool-call";
     toolUsesById.set(toolUse.id, toolUse);
-    const startEntry = appendTaskEntry(`Tool run - ${toolUse.name}`, { key: `tool-start-${toolUse.id}`, status: "running", kind });
+    const startEntry = appendTaskEntry(tt("card.toolRun", "Tool run - {0}").replace("{0}", () => toolUse.name), { key: `tool-start-${toolUse.id}`, status: "running", kind });
     if (startEntry) toolTaskEls.set(toolUse.id, startEntry);
     if (startEntry) startEntry._toolId = toolUse.id; // 끝나기 전에는 상한이 지우지 않는다 (cardProtection)
     const inputText = formatToolInput(toolUse);
@@ -3231,7 +3240,7 @@
       scrollToBottom();
       return;
     }
-    appendTaskEntry(`Tool result - ${toolUse.name}`, { key: `tool-end-${toolUse.id}`, status: result.ok ? "completed" : "failed", kind });
+    appendTaskEntry(tt("card.toolResult", "Tool result - {0}").replace("{0}", () => toolUse.name), { key: `tool-end-${toolUse.id}`, status: result.ok ? "completed" : "failed", kind });
     const output = appendTaskOutput(text, { className: `tool-output ${isShellTool(toolUse.name) ? "command-output" : ""}`, status: result.ok ? "completed" : "failed", kind, pre: true, allowEmpty: true });
     if (output) syncArtifactCopyButton(output, stored);
     if (output) toolOutputEls.set(toolUse.id, renderContextStoreOutput(output, toolUse, result));
@@ -3350,10 +3359,15 @@
     return name === "bash" || name === "powershell";
   }
 
+  /** 셸 카드의 첫 줄 — 화면 언어를 따른다. */
+  function commandLine(command) {
+    return tt("shell.command", "Command: {0}").replace("{0}", () => command || tt("shell.unknown", "(unknown)"));
+  }
+
   function formatToolInput(toolUse) {
     if (isShellTool(toolUse.name)) {
       const command = typeof toolUse.input?.command === "string" ? toolUse.input.command : "";
-      return command ? `Command: ${command}` : "Command: (empty)";
+      return commandLine(command || tt("shell.empty", "(empty)"));
     }
     return JSON.stringify(toolUse.input, null, 2);
   }
@@ -3368,7 +3382,7 @@
       const reason = `🚫 ${typeof result.content === "string" ? result.content : stringify(result.content)}`;
       if (!isShellTool(toolUse.name)) return reason;
       const command = typeof toolUse.input?.command === "string" ? toolUse.input.command : "";
-      return `Command: ${command || "(unknown)"}\n${reason}`;
+      return `${commandLine(command)}\n${reason}`;
     }
     if (!isShellTool(toolUse.name)) {
       // Plan 169 V-21: 게이트가 줄인 문자열 결과(`{ output, gate }`)는 `output` 을 문자열 결과처럼 그린다.
@@ -3387,7 +3401,7 @@
     const command = stringValue(data.command) || (typeof toolUse.input?.command === "string" ? toolUse.input.command : sectionValue(content, "command").replace(/^\$\s*/, ""));
     const refused = typeof content === "string" && content.startsWith("bash refused:");
     if (refused) {
-      return `Command: ${command || "(unknown)"}\nRefused: ${content}`;
+      return `${commandLine(command)}\nRefused: ${content}`;
     }
     const shell = stringValue(data.shell) || sectionValue(content, "shell");
     const stdout = stringValue(data.stdout) || sectionValue(content, "stdout");
@@ -3395,7 +3409,7 @@
     const exitCode = data.exitCode ?? data.code ?? exitValue(content);
     const timedOut = Boolean(data.timedOut) || /\(timed out\)/i.test(content);
     const lines = [];
-    lines.push(`Command: ${command || "(unknown)"}`);
+    lines.push(commandLine(command));
     if (shell) {
       lines.push(`Shell: ${shell}`);
     }
@@ -3412,16 +3426,16 @@
       lines.push("", "Stderr:", trimEnd(stderr));
     }
     if (!stdout && !stderr) {
-      lines.push("", "(no stdout or stderr)");
+      lines.push("", tt("shell.noOutput", "(no stdout or stderr)"));
       // F-2 (Plan 77): an unknown exit code with no output usually means the executable/module is not
       // present in this environment (e.g. pytest not installed, or a venv was never created), or the
       // process was killed before producing output. Make that explicit so it is not mistaken for success.
       if (exitCode === null || exitCode === undefined || exitCode === "") {
-        lines.push("Note: no exit code and no output — the command may have failed to launch (missing executable/module, e.g. a tool not installed in this environment) or was terminated early.");
+        lines.push(tt("shell.noteNoExit", "Note: no exit code and no output — the command may have failed to launch (missing executable/module, e.g. a tool not installed in this environment) or was terminated early."));
       }
     }
     if (!timedOut && exitCode !== null && exitCode !== undefined && Number(exitCode) !== 0) {
-      lines.push("", "Note: the command exited non-zero; inspect the output before retrying.");
+      lines.push("", tt("shell.noteNonZero", "Note: the command exited non-zero; inspect the output before retrying."));
     }
     return lines.join("\n");
   }
@@ -3453,11 +3467,11 @@
       return;
     }
     const toolUse = request.toolUse;
-    const entry = appendTaskEntry(`Permission required - ${toolUse.name}`, {
+    const entry = appendTaskEntry(tt("permission.title", "Permission required - {0}").replace("{0}", () => toolUse.name), {
       key: `permission-${request.requestId}`,
       status: "paused",
       kind: "permission",
-      meta: "paused"
+      meta: tt("card.waiting", "paused")
     });
     const card = document.createElement("div");
     card.className = "permission-output task-output paused";
@@ -3472,7 +3486,7 @@
         <button type="button" class="permission-button deny"></button>
       </div>
     `;
-    card.querySelector(".permission-status").textContent = `Output: ${tt("permission.paused", "Task paused. Review this permission request to continue.")}`;
+    card.querySelector(".permission-status").textContent = `${outputLabel()}: ${tt("permission.paused", "Task paused. Review this permission request to continue.")}`;
     card.querySelector(".permission-note").setAttribute("placeholder", tt("permission.notePlaceholder", "Optional: add direction for the AI before this task continues"));
     card.querySelector(".allow-once").textContent = tt("permission.allowOnce", "Allow Once");
     card.querySelector(".deny").textContent = tt("permission.deny", "Deny");
@@ -3517,7 +3531,7 @@
   }
 
   function choosePermission(record, decision) {
-    setPermissionState(record, "pending", `Output: ${tt("permission.sending", "Selection sent. Waiting for the paused task to resume.")}`);
+    setPermissionState(record, "pending", `${outputLabel()}: ${tt("permission.sending", "Selection sent. Waiting for the paused task to resume.")}`);
     ConnectMessaging.post("permissionDecision", {
       requestId: record.requestId,
       decision,
@@ -3547,26 +3561,26 @@
       return;
     }
     if (message.decision === "deny") {
-      setPermissionState(record, "failed", `Output: ${tt("permission.deniedContinue", "Permission denied. The task will continue with a denied tool result.")}`);
+      setPermissionState(record, "failed", `${outputLabel()}: ${tt("permission.deniedContinue", "Permission denied. The task will continue with a denied tool result.")}`);
       return;
     }
-    setPermissionState(record, "completed", `Output: ${tt("permission.approved", "Permission approved. The paused task is resuming.")}`);
+    setPermissionState(record, "completed", `${outputLabel()}: ${tt("permission.approved", "Permission approved. The paused task is resuming.")}`);
   }
 
   function renderPermissionDenied(message) {
     const record = findPermissionByToolUseId(message.toolUse && message.toolUse.id);
     if (record) {
-      setPermissionState(record, "failed", `Output: ${message.reason || "Permission denied."}`);
+      setPermissionState(record, "failed", `${outputLabel()}: ${message.reason || "Permission denied."}`);
       return;
     }
-    appendTaskEntry(`Permission denied - ${message.toolUse ? message.toolUse.name : "tool"}`, { key: `permission-denied-${Date.now()}`, status: "failed", kind: "permission" });
-    appendTaskOutput(`Output: ${message.reason || "Permission denied."}`, { className: "error-output", status: "failed", kind: "permission" });
+    appendTaskEntry(tt("card.permissionDenied", "Permission denied - {0}").replace("{0}", () => (message.toolUse ? message.toolUse.name : "tool")), { key: `permission-denied-${Date.now()}`, status: "failed", kind: "permission" });
+    appendTaskOutput(`${outputLabel()}: ${message.reason || "Permission denied."}`, { className: "error-output", status: "failed", kind: "permission" });
   }
 
   function renderPermissionCanceled(message) {
     const record = permissionEls.get(message.requestId);
     if (record) {
-      setPermissionState(record, "canceled", `Output: ${tt("permission.canceled", "Permission request canceled.")}`);
+      setPermissionState(record, "canceled", `${outputLabel()}: ${tt("permission.canceled", "Permission request canceled.")}`);
     }
   }
 
@@ -3583,8 +3597,8 @@
   }
 
   function appendErrorOutput(message) {
-    const entry = appendTaskEntry("Error handling", { key: `error-${Date.now()}`, status: "failed", kind: "error" });
-    const output = appendTaskOutput(`Output: ${message}`, { className: "error-output", status: "failed", kind: "error" });
+    const entry = appendTaskEntry(tt("card.errorHandling", "Error handling"), { key: `error-${Date.now()}`, status: "failed", kind: "error" });
+    const output = appendTaskOutput(`${outputLabel()}: ${message}`, { className: "error-output", status: "failed", kind: "error" });
     lastErrorCard = output ? { entry, output, message, absorbs: true } : null;
   }
 
@@ -3594,7 +3608,7 @@
     // 같은 문장은 한 번만 — 카드 본문과 같거나 상세에 이미 있으면 덧붙이지 않는다.
     const existing = output.querySelector("details.error-details pre");
     if (existing && existing.textContent.split("\n").includes(text)) return;
-    if (output.firstChild && output.firstChild.nodeType === 3 && output.firstChild.textContent === `Output: ${text}`) return;
+    if (output.firstChild && output.firstChild.nodeType === 3 && output.firstChild.textContent === `${outputLabel()}: ${text}`) return;
     let details = output.querySelector("details.error-details");
     if (!details) {
       details = document.createElement("details");
@@ -3617,7 +3631,7 @@
     const card = lastErrorCard;
     // 합치는 대상은 같은 실행의 마지막 오류 카드(제공자 오류 · error)다. 카드 글이 현지화돼 원문(`cause`)과 달라도 같은 사건이다 (독립 검토 B-M1).
     if (card && card.absorbs && card.output.isConnected) {
-      card.output.textContent = `Output: ${message}`;
+      card.output.textContent = `${outputLabel()}: ${message}`;
       card.message = message;
       addErrorDetails(card.output, cause);
       return;
@@ -3634,7 +3648,7 @@
   function appendHostNotice(notice, transient) {
     const preparing = notice === ATTACH_PREPARING_NOTICE;
     const shown = preparing ? (i18n["notice.attachPreparing"] || notice) : notice;
-    const el = appendTaskOutput(`Output: ${shown}`, { className: "user-message-output", kind: "user-message" });
+    const el = appendTaskOutput(`${outputLabel()}: ${shown}`, { className: "user-message-output", kind: "user-message" });
     if (el && (preparing || transient === true)) transientNotices.push(el);
   }
 
@@ -4294,9 +4308,9 @@
           scrollToBottom();
         } else {
         setSending(false);
-        appendTaskEntry("Slash command", { key: `slash-${Date.now()}`, status: msg.result && msg.result.kind === "error" ? "failed" : "completed", kind: "user-message" });
+        appendTaskEntry(tt("card.slash", "Slash command"), { key: `slash-${Date.now()}`, status: msg.result && msg.result.kind === "error" ? "failed" : "completed", kind: "user-message" });
         {
-          const slashOutput = appendTaskOutput(`Output: ${legacySlashText(msg.result)}`, { className: msg.result && msg.result.kind === "error" ? "error-output" : "user-message-output", status: msg.result && msg.result.kind === "error" ? "failed" : "completed", kind: "user-message" });
+          const slashOutput = appendTaskOutput(`${outputLabel()}: ${legacySlashText(msg.result)}`, { className: msg.result && msg.result.kind === "error" ? "error-output" : "user-message-output", status: msg.result && msg.result.kind === "error" ? "failed" : "completed", kind: "user-message" });
           // 오류 결과 뒤에 따라오는 호스트의 종료 코드 안내는 이 카드의 상세로 접힌다 (Q4-32).
           if (slashOutput && msg.result && msg.result.kind === "error") lastErrorCard = { entry: null, output: slashOutput, message: legacySlashText(msg.result), absorbs: true };
           /*
@@ -4413,7 +4427,7 @@
       case "userQuestionCanceled": {
         const record = questionEls.get(msg.requestId);
         if (record && !isQuestionSettled(record)) {
-          setQuestionState(record, "canceled", `Output: ${tt("question.canceled", "Question canceled — no answer was given.")}`);
+          setQuestionState(record, "canceled", `${outputLabel()}: ${tt("question.canceled", "Question canceled — no answer was given.")}`);
         }
         break;
       }
@@ -4507,9 +4521,9 @@
         break;
       case "user-answer":
         if (event.answered) {
-          setQuestionState(questionEls.get(event.questionId), "completed", `Output: ${tt("question.answeredNoText", "Answered.")}`);
+          setQuestionState(questionEls.get(event.questionId), "completed", `${outputLabel()}: ${tt("question.answeredNoText", "Answered.")}`);
         } else {
-          setQuestionState(questionEls.get(event.questionId), "canceled", `Output: ${event.reason || "No answer provided."}`);
+          setQuestionState(questionEls.get(event.questionId), "canceled", `${outputLabel()}: ${event.reason || "No answer provided."}`);
         }
         break;
       case "retry":
@@ -4559,7 +4573,8 @@
   function setQueueState(message = {}) {
     const running = Boolean(message.running);
     const queued = Number.isFinite(Number(message.queued)) ? Math.max(0, Number(message.queued)) : 0;
-    const text = running ? `running${queued ? ` · queue: ${queued}` : ""}` : queued ? `queue: ${queued}` : "";
+    const queuedText = queued ? tt("queue.queued", "queue: {0}").replace("{0}", String(queued)) : "";
+    const text = [running ? tt("queue.running", "running") : "", queuedText].filter(Boolean).join(" · ");
     let chip = $("queueChip");
     if (!chip) {
       chip = document.createElement("span");

@@ -5,6 +5,9 @@ import { SCRIPT_FILE_REASON } from "../tools/impls/Bash/BashValidation.js";
 import { isSensitiveRelativePath } from "./SensitivePath.js";
 import * as path from "node:path";
 
+/** [계획만] 에서 막는 위임 도구 — 하위 작업이 파일을 바꾸거나 그 결과를 작업 폴더에 합친다. */
+const PLAN_LOCKED_DELEGATION_TOOLS: ReadonlySet<string> = new Set(["agent", "multi_agent", "delegate_task", "worker_task", "apply_agent_merge"]);
+
 export interface PermissionScope {
   tool: string;
   commandPrefix?: string;
@@ -70,6 +73,9 @@ export class PermissionPolicy {
     if (access?.disabledTools?.includes(spec.name)) {
       return { state: "deny", reason: `Tool "${spec.name}" is disabled by permissions.toolAccess.disabledTools.`, policyTags: ["tool-access:disabled"] };
     }
+    // [계획만] 잠금은 "묻는" 갈래(protected · careful · dangerFullAccess)보다 먼저다 — 승인으로도 파일이 바뀌지 않아야 한다.
+    const planLock = this.evaluatePlanLock(spec, input);
+    if (planLock) return planLock;
     if (access?.protectedTools?.includes(spec.name)) {
       return { state: "ask", reason: `Tool "${spec.name}" is protected by permissions.toolAccess.protectedTools and always requires confirmation.`, policyTags: ["tool-access:protected"] };
     }
@@ -341,49 +347,6 @@ export class PermissionPolicy {
        * 옆의 `readOnly` 권한 모드는 같은 요청을 아예 **거부한다**(실측: 디스크 무변경).
        * 두 안전 장치의 세기가 다르다는 것도 이 자리에서만 드러난다.
        */
-      /*
-       * 이제 계획만(PLAN) 모드의 산출물은 **계획 파일 하나**다 (86회차, 사용자 지시).
-       *
-       * 위 문단이 적어 둔 61회차의 결정 — "쓰기를 막지 않고 문구로만 알린다" — 을 바꾼다.
-       * 문구를 고쳐도 라벨과 동작의 어긋남은 남았고, 85회차 실측이 그 대가를 보여 줬다:
-       * `계획만` 으로 수정을 시키자 337초(5분 37초) 뒤 `⚠ 끝나지 못했습니다` 로 끝났고
-       * **계획은 나오지 않았다.** 모드의 이름값인 산출물이 어디서도 만들어지지 않는다.
-       *
-       * 갈래는 대상으로 가른다.
-       *
-       *   계획 파일  → `ask`.  승인이 곧 "계획을 남겨라" 다. 이 모드가 만드는 것이다.
-       *   그 밖      → `deny`. 어디에 적으면 되는지 함께 말한다.
-       *
-       * **`mode:` policyTag 를 달지 않는다.** 그 태그는 "도구를 갈아타도 소용없다" 는 뜻인데
-       * 여기서는 경로를 고치면 된다 — 바로 위 작업공간 경계 거부가 같은 이유로 태그를 달지
-       * 않는다. 모델이 계획 파일로 다시 시도하는 것이 옳은 다음 수순이고, 루프 가드가 그
-       * 재시도를 실패로 세면 안 된다.
-       *
-       * 계획 경로를 모르는 호출자(`planFilePath` 미전달)는 종전 동작으로 물러선다 —
-       * **갈 곳을 대지 못하면서 막지는 않는다.**
-       *
-       * ## 왜 기본으로 켜지 않는가
-       *
-       * `mode` 의 기본값이 `plan` 이다(`createDefaultSettings`). 이 갈래를 무조건 켜면 모드를
-       * 지정하지 않은 CLI·VSIX 실행이 전부 파일을 못 고치게 된다 — 실측으로 루트 게이트
-       * 아홉 건이 그렇게 깨졌다. 그래서 `planFirst.planModeOnly` 로 옵트인하고, 켜는 것은
-       * 사용자가 드롭다운에서 [계획만] 을 **직접 고른** 데스크톱뿐이다. 기본값에서는 이
-       * 파일의 판정이 한 줄도 달라지지 않는다.
-       */
-      if (this.operationMode === "plan" && this.planModeWritesPlanFileOnly && this.planFilePath) {
-        if (this.isPlanFileTarget(input)) {
-          return {
-            state: "ask",
-            reason: `PLAN mode: approving writes the plan to ${this.planFilePath}. Source files are not changed in this mode.`,
-            suggestedScope: { tool: spec.name, workspaceOnly: true, pathPrefix: pathFromInput(input) },
-          };
-        }
-        return {
-          state: "deny",
-          reason: `PLAN mode does not change files. Write what you would change to ${this.planFilePath} instead, then switch modes to apply it.`,
-          suggestedScope: { tool: spec.name, workspaceOnly: true, pathPrefix: this.planFilePath },
-        };
-      }
       const reason = this.operationMode === "plan"
         ? "Workspace write requires approval. Plan-only mode does not block writes: approving changes the file."
         : "Workspace write requires approval.";
@@ -402,6 +365,48 @@ export class PermissionPolicy {
     }
     if (spec.permission === "network") return { state: "ask", reason: "Network access requires approval." };
     return { state: "ask", reason: "Interactive action requires user input." };
+  }
+
+  /**
+   * [계획만] 잠금 — 이 모드의 산출물은 **계획 파일 하나**다 (86회차 사용자 지시, 35차 BUG-023).
+   *
+   * `planModeWritesPlanFileOnly` 를 켠 호스트(VS Code 사이드바)에서만 동작한다. `mode` 의 설치 전 기본값이 `plan` 이라
+   * 무조건 켜면 모드를 지정하지 않은 실행이 전부 파일을 못 고친다. `readOnly` 는 아래의 더 강한 판정이 먼저다.
+   *
+   *   계획 파일 쓰기        → `ask`
+   *   그 밖의 쓰기          → `deny` (어디에 적을지 함께 말한다)
+   *   읽기 전용이 아닌 실행 → `deny` (셸 · MCP · 이미지 생성처럼 파일을 바꿀 수 있는 것)
+   *   쓰기 가능한 위임      → `deny` (하위 에이전트와 병합은 이 판정을 거치지 않고 파일을 바꾼다)
+   *
+   * `mode:` policyTag 를 달지 않는다 — 계획 파일이나 읽기 도구로 다시 시도하는 것이 옳은 다음 수순이라
+   * 루프 가드가 그 재시도를 실패로 세면 안 된다. 돌려주는 값이 없으면 평소 판정을 따른다.
+   */
+  private evaluatePlanLock(spec: ToolSpec, input: unknown): PermissionDecision | undefined {
+    if (this.operationMode !== "plan" || !this.planModeWritesPlanFileOnly || !this.planFilePath) return undefined;
+    if (this.options.defaultMode === "readOnly") return undefined;
+    if (spec.name === "ast_grep_replace" && input && typeof input === "object" && (input as { dryRun?: unknown }).dryRun === true) return undefined;
+    if (spec.permission === "write") {
+      if (this.isPlanFileTarget(input)) {
+        return {
+          state: "ask",
+          reason: `PLAN mode: approving writes the plan to ${this.planFilePath}. Source files are not changed in this mode.`,
+          suggestedScope: { tool: spec.name, workspaceOnly: true, pathPrefix: pathFromInput(input) },
+        };
+      }
+      return {
+        state: "deny",
+        reason: `PLAN mode does not change files. Write what you would change to ${this.planFilePath} instead, then switch modes to apply it.`,
+        suggestedScope: { tool: spec.name, workspaceOnly: true, pathPrefix: this.planFilePath },
+      };
+    }
+    const delegation = PLAN_LOCKED_DELEGATION_TOOLS.has(spec.name);
+    const mcp = spec.name.startsWith("mcp_") && spec.name.endsWith("_call");
+    const mutatingExecute = spec.permission === "execute"
+      && classifyCommand(commandFromInput(input), this.workspaceRoot).lane !== "read_only";
+    if (delegation || mcp || mutatingExecute) {
+      return { state: "deny", reason: `PLAN mode does not change files, so ${spec.name} is blocked. Switch to another mode to run it.` };
+    }
+    return undefined;
   }
 
   scopeFor(spec: ToolSpec, input: unknown): PermissionScope {

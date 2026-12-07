@@ -646,9 +646,11 @@ pub struct PreflightResult {
     pub verdict: PreflightVerdict,
 }
 
-/// plan/03 §3.5-2: 요약 압축 서킷 브레이커 — 요약 시도가 `max_consecutive_failures`(기본 3)회
-/// 연속 실패(품질 게이트 거절 또는 토큰 미감소)하면 추가 요약 시도를 중단하고 결정적 절단/추출
-/// 폴백으로 즉시 전환한다. 수동 `/compact` 성공 또는 요약 성공 시 카운터를 초기화한다.
+/// plan/03 §3.5-2: 요약 압축 서킷 브레이커 — **LLM 요약 호출**이 `max_consecutive_failures`(기본 3)회
+/// 연속 실패(요청 오류·시간 초과·빈 응답·토큰 미감소)하면 LLM 요약 시도를 생략하고 결정적 추출
+/// 폴백으로 즉시 전환한다. 수동 `/compact` 성공 또는 LLM 요약 성공 시 카운터를 초기화한다.
+/// 결정적 추출은 실패할 수 없는 경로라 이 카운터에 들어가지 않는다(33차 QA: 예전엔 추출 결과를
+/// 세서 브레이커가 사실상 열리지 않았다).
 #[derive(Debug, Clone)]
 pub struct CompactCircuitBreaker {
     pub consecutive_failures: u32,
@@ -685,6 +687,121 @@ impl CompactCircuitBreaker {
     }
 }
 
+/// Stage 2 LLM 요약 실패 사유. `Cancelled`(사용자 중단)는 브레이커 실패로 세지 않는다.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SummaryError {
+    Cancelled,
+    Failed(String),
+}
+
+/// Stage 2 LLM 요약기 — 호출부(에이전트)가 프로바이더로 구현한다. 없으면 결정적 추출만 쓴다.
+pub trait CompactSummarizer {
+    fn summarize<'a>(
+        &'a mut self,
+        dropped: &'a [Value],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, SummaryError>> + 'a>>;
+}
+
+/// LLM 요약 요청의 system 지시 첫 줄 — 서버 로그에서 압축 요청을 구분하는 표식이기도 하다.
+pub const LLM_SUMMARY_SYSTEM_HEAD: &str = "CONTEXT COMPACTION TASK.";
+
+/// LLM 요약 본문의 최소 길이(자) — 이보다 짧으면 실패로 본다.
+const LLM_SUMMARY_MIN_CHARS: usize = 20;
+
+/// 압축될 구간을 요약 모델에 보낼 대본으로 만든다. 메시지마다 길이를 자르고, 전체가
+/// `max_chars` 를 넘으면 앞(원 요청 쪽) 20% · 뒤 80% 만 남긴다.
+pub fn render_transcript_for_summary(dropped: &[Value], max_chars: usize) -> String {
+    fn clip(s: &str, n: usize) -> String {
+        if s.chars().count() <= n {
+            s.to_string()
+        } else {
+            let head: String = s.chars().take(n).collect();
+            format!("{head}…[truncated]")
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for m in dropped {
+        let role = m["role"].as_str().unwrap_or("?");
+        let text = m["content"].as_str().unwrap_or("");
+        let limit = if role == "tool" { 1_500 } else { 4_000 };
+        if !text.trim().is_empty() {
+            lines.push(format!("[{role}] {}", clip(text, limit)));
+        }
+        if let Some(calls) = m["tool_calls"].as_array() {
+            for c in calls {
+                let name = c["function"]["name"].as_str().unwrap_or("?");
+                let args = c["function"]["arguments"].as_str().unwrap_or("");
+                lines.push(format!("[{role} → tool call] {name}({})", clip(args, 300)));
+            }
+        }
+    }
+    let full = lines.join("\n");
+    let max_chars = max_chars.max(2_000);
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+    let head_n = max_chars / 5;
+    let tail_n = max_chars - head_n;
+    let total = full.chars().count();
+    let head: String = full.chars().take(head_n).collect();
+    let tail: String = full.chars().skip(total - tail_n).collect();
+    format!("{head}\n…[middle of the conversation omitted]…\n{tail}")
+}
+
+/// Stage 2 LLM 요약 요청 메시지 — 도구 없이 system + user 두 개.
+pub fn llm_summary_request(dropped: &[Value], max_input_chars: usize, target_words: usize) -> Vec<Value> {
+    let system = format!(
+        "{LLM_SUMMARY_SYSTEM_HEAD} You summarize the earlier part of a conversation between a user and a \
+coding agent so the agent can continue the task without it. Keep: the user's goals and constraints, \
+decisions made, files read or changed and what was learned about them, errors and how they were \
+resolved, and unfinished next steps. Do not invent anything. Write in the user's language, at most \
+about {target_words} words. Output only the summary."
+    );
+    let transcript = render_transcript_for_summary(dropped, max_input_chars);
+    vec![
+        json!({ "role": "system", "content": system }),
+        json!({ "role": "user", "content": format!("Conversation to summarize:\n\n{transcript}") }),
+    ]
+}
+
+/// 압축 구간의 원 요청 원문 — 이전 압축이 옮겨 온 블록이 있으면 그것, 없으면 첫 실제 user 메시지.
+fn original_request_text(messages: &[Value], max_chars: usize) -> Option<String> {
+    carried_original_request(messages).or_else(|| {
+        messages
+            .iter()
+            .find(|m| {
+                m["role"].as_str() == Some("user")
+                    && !is_synthetic_user_prefix(m["content"].as_str().unwrap_or(""))
+            })
+            .map(|m| m["content"].as_str().unwrap_or("").chars().take(max_chars).collect())
+    })
+}
+
+/// LLM 요약 본문을 앵커 메시지로 감싼다 — 원 요청 블록은 추출 요약과 같은 규칙으로 옮긴다.
+fn llm_summary_with_anchor(dropped: &[Value], body: &str) -> String {
+    let original_block = original_request_text(dropped, 4_000)
+        .filter(|o| !o.trim().is_empty())
+        .map(|o| format!("{ORIGINAL_REQUEST_OPEN}{o}{ORIGINAL_REQUEST_CLOSE}"))
+        .unwrap_or_default();
+    format!(
+        "{}{}이전 대화 {}건 압축 — 모델 요약.\n{}\n",
+        crate::p9_runtime::ANCHOR_PREFIX,
+        original_block,
+        dropped.len(),
+        body.trim()
+    )
+}
+
+/// 대기하지 않는 future 를 즉시 끝낸다 — 요약기 없는 preflight 는 await 지점에서 멈추지 않는다.
+fn complete_without_waiting<F: std::future::Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(v) => v,
+        std::task::Poll::Pending => unreachable!("preflight without a summarizer never waits"),
+    }
+}
+
 /// 송신 전 컨텍스트 게이트 결과 — 원본 `ContextPreflight` 의 한 바퀴 결과.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PreflightGate {
@@ -699,7 +816,8 @@ pub struct PreflightGate {
     /// 빠진(요약 압축) `read_file` 결과의 경로 — 호출부가 `FileReadCache::mark_evicted`를
     /// 불러야 할 목록(`ToolExecutor::mark_file_evicted` 경유).
     pub evicted_read_paths: Vec<String>,
-    /// plan/03 §3.5-2: Stage 2 요약 압축 시도 및 성공 여부(서킷 브레이커 갱신용).
+    /// plan/03 §3.5-2: Stage 2 **LLM 요약** 시도 및 성공 여부(서킷 브레이커 갱신용).
+    /// 사용자 중단으로 끝난 시도는 `summary_attempted=false` 다.
     pub summary_attempted: bool,
     pub summary_succeeded: bool,
     /// plan/03 §3.5-2: Stage 2 전체 대화 압축(오래된 턴 drop)이 실제로 수행되었는지 여부(최근 파일 복원 트리거).
@@ -910,7 +1028,7 @@ pub struct PreflightOptions {
     pub trigger_ratio: f64,
     /// 설정 `compaction.targetRatio` (예: 0.55).
     pub target_ratio: f64,
-    /// plan/03 §3.5-2: 서킷 브레이커가 열린 상태면 Stage 2 요약을 건너뛰고 Stage 3 절단 폴백으로 직행한다.
+    /// plan/03 §3.5-2: 서킷 브레이커가 열린 상태면 Stage 2 LLM 요약을 건너뛰고 결정적 추출로 바로 간다.
     pub summary_circuit_open: bool,
 }
 
@@ -965,6 +1083,33 @@ pub fn preflight_gate_with_options(
     default_window: u32,
     configured_max_tokens: u32,
     opts: &PreflightOptions,
+) -> PreflightGate {
+    complete_without_waiting(preflight_gate_async(
+        compactor,
+        history,
+        registry,
+        key,
+        now_ms,
+        default_window,
+        configured_max_tokens,
+        opts,
+        None,
+    ))
+}
+
+/// `preflight_gate_with_options` + Stage 2 LLM 요약(plan/03 §3.5-2). `summarizer` 가 있고 브레이커가
+/// 닫혀 있으면 오래된 구간을 먼저 모델로 요약하고, 실패하면 같은 바퀴에서 결정적 추출로 폴백한다.
+#[allow(clippy::too_many_arguments)]
+pub async fn preflight_gate_async(
+    compactor: &ContextCompactor,
+    history: &mut Vec<Value>,
+    registry: &mut crate::p11_runtime::ContextWindowRegistry,
+    key: &crate::p11_runtime::WindowKey,
+    now_ms: u64,
+    default_window: u32,
+    configured_max_tokens: u32,
+    opts: &PreflightOptions,
+    mut summarizer: Option<&mut dyn CompactSummarizer>,
 ) -> PreflightGate {
     use crate::p18_compact::{can_compact_safely, find_safe_retain_boundary, CompactMessage};
     use crate::p9_runtime::{pre_send_verdict, PreSendInput, PreSendVerdict};
@@ -1073,40 +1218,79 @@ pub fn preflight_gate_with_options(
             compaction_attempted: false,
         });
         if matches!(verdict_after_s1, PreSendVerdict::Compact { .. }) || total_after_s1 >= trigger_tokens {
-            if opts.summary_circuit_open {
-                notes.push("요약 압축 서킷 브레이커 열림 — 추출/절단 폴백".to_string());
-            } else {
-                let body = &history[sys_count..];
-                if body.len() > 2 {
-                    let min_retain = if body.len() > 8 {
-                        8
-                    } else if body.len() > 4 {
-                        4
-                    } else {
-                        2
-                    };
-                    let msgs: Vec<CompactMessage> = body.iter().map(to_compact_message).collect();
-                    let retain = find_safe_retain_boundary(&msgs, min_retain);
-                    if retain < body.len() && can_compact_safely(&msgs, retain) {
-                        summary_attempted = true;
-                        let split_at = body.len().saturating_sub(retain);
-                        let dropped: Vec<Value> = body[..split_at].to_vec();
-                        let kept: Vec<Value> = body[split_at..].to_vec();
-                        let summary = extractive_summary_capped(&dropped, compactor.summary_max_tokens);
+            let body = &history[sys_count..];
+            if body.len() > 2 {
+                let min_retain = if body.len() > 8 {
+                    8
+                } else if body.len() > 4 {
+                    4
+                } else {
+                    2
+                };
+                let msgs: Vec<CompactMessage> = body.iter().map(to_compact_message).collect();
+                let retain = find_safe_retain_boundary(&msgs, min_retain);
+                if retain < body.len() && can_compact_safely(&msgs, retain) {
+                    let split_at = body.len().saturating_sub(retain);
+                    let dropped: Vec<Value> = body[..split_at].to_vec();
+                    let kept: Vec<Value> = body[split_at..].to_vec();
+                    let sys_prefix: Vec<Value> = history[..sys_count].to_vec();
+                    let mut stage2_done = false;
+
+                    // 2-a: LLM 요약 — 브레이커가 닫혀 있고 요약기가 있을 때만.
+                    if opts.summary_circuit_open && summarizer.is_some() {
+                        notes.push("요약 압축 서킷 브레이커 열림 — LLM 요약 생략, 추출 폴백".to_string());
+                    } else if let Some(s) = summarizer.as_deref_mut() {
+                        match s.summarize(&dropped).await {
+                            Err(SummaryError::Cancelled) => {
+                                notes.push("LLM 요약 중단됨 — 추출 폴백".to_string());
+                            }
+                            Err(SummaryError::Failed(why)) => {
+                                summary_attempted = true;
+                                notes.push(format!("LLM 요약 실패({why}) — 추출 폴백"));
+                            }
+                            Ok(text) if text.trim().chars().count() < LLM_SUMMARY_MIN_CHARS => {
+                                summary_attempted = true;
+                                notes.push("LLM 요약이 비어 있거나 너무 짧음 — 추출 폴백".to_string());
+                            }
+                            Ok(text) => {
+                                summary_attempted = true;
+                                let summary = llm_summary_with_anchor(&dropped, &text);
+                                let candidate = assemble_compacted_history(&sys_prefix, &kept, &summary);
+                                let after_s2_tokens = calc_total(&candidate);
+                                if after_s2_tokens < total_after_s1 {
+                                    *history = candidate;
+                                    compacted = true;
+                                    summary_succeeded = true;
+                                    full_compacted = true;
+                                    stage2_done = true;
+                                    notes.push(format!(
+                                        "{}건 LLM 요약 압축 (보류 {}건 · {total_after_s1}→{after_s2_tokens} tok)",
+                                        dropped.len(),
+                                        retain
+                                    ));
+                                } else {
+                                    notes.push("LLM 요약 후 토큰 감소 없음 — 추출 폴백".to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    // 2-b: 결정적 추출 폴백.
+                    if !stage2_done {
+                        let (summary, checked) = extractive_summary_parts(&dropped, compactor.summary_max_tokens);
                         let gate = crate::compact_quality::SummaryQualityGate::default();
                         let original_text: String = dropped
                             .iter()
                             .map(|m| m["content"].as_str().unwrap_or(""))
                             .collect::<Vec<_>>()
                             .join("\n");
-                        match gate.check(&original_text, &summary) {
+                        match gate.check(&original_text, &checked) {
                             crate::compact_quality::QualityVerdict::Pass => {
-                                let candidate = assemble_compacted_history(&history[..sys_count], &kept, &summary);
+                                let candidate = assemble_compacted_history(&sys_prefix, &kept, &summary);
                                 let after_s2_tokens = calc_total(&candidate);
                                 if after_s2_tokens < total_after_s1 {
                                     *history = candidate;
                                     compacted = true;
-                                    summary_succeeded = true;
                                     full_compacted = true;
                                     notes.push(format!(
                                         "{}건 요약 압축 (보류 {}건 · {total_after_s1}→{after_s2_tokens} tok)",
@@ -1121,9 +1305,9 @@ pub fn preflight_gate_with_options(
                                 notes.push(format!("압축 보류 — {why}"));
                             }
                         }
-                    } else {
-                        notes.push("압축 보류 — tool pair 경계가 안전하지 않음".to_string());
                     }
+                } else {
+                    notes.push("압축 보류 — tool pair 경계가 안전하지 않음".to_string());
                 }
             }
         }
@@ -1377,14 +1561,14 @@ pub fn manual_compact_with_budget(
             let split_at = body.len().saturating_sub(retain);
             let dropped: Vec<Value> = body[..split_at].to_vec();
             let kept: Vec<Value> = body[split_at..].to_vec();
-            let summary = extractive_summary_capped(&dropped, compactor.summary_max_tokens);
+            let (summary, checked) = extractive_summary_parts(&dropped, compactor.summary_max_tokens);
             let gate = crate::compact_quality::SummaryQualityGate::default();
             let original_text: String = dropped
                 .iter()
                 .map(|m| m["content"].as_str().unwrap_or(""))
                 .collect::<Vec<_>>()
                 .join("\n");
-            if let crate::compact_quality::QualityVerdict::Pass = gate.check(&original_text, &summary) {
+            if let crate::compact_quality::QualityVerdict::Pass = gate.check(&original_text, &checked) {
                 let candidate = assemble_compacted_history(&history[..sys_count], &kept, &summary);
                 let after_s2 = calc_total(&candidate);
                 if after_s2 < current_tokens {
@@ -1531,6 +1715,13 @@ fn without_original_block(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn extractive_summary_capped(messages: &[Value], summary_max_tokens: u64) -> String {
+    extractive_summary_parts(messages, summary_max_tokens).0
+}
+
+/// 추출 요약 `(전체 앵커 텍스트, 품질 게이트 검사용 본문)`. 검사용 본문에는 고정 머리말
+/// (`ANCHOR_PREFIX` · "이전 대화 N건 압축" 줄)이 빠진다 — 머리말만으로 `min_chars` 를 넘겨
+/// 내용이 비어도 통과하던 문제(33차 QA)를 막는다.
+fn extractive_summary_parts(messages: &[Value], summary_max_tokens: u64) -> (String, String) {
     let total_chars: usize = messages
         .iter()
         .map(|m| m["content"].as_str().unwrap_or("").chars().count())
@@ -1584,14 +1775,16 @@ fn extractive_summary_capped(messages: &[Value], summary_max_tokens: u64) -> Str
     let original_block = original_request
         .map(|o| format!("{ORIGINAL_REQUEST_OPEN}{o}{ORIGINAL_REQUEST_CLOSE}"))
         .unwrap_or_default();
-    format!(
+    let full = format!(
         "{}{}이전 대화 {}건 압축 — 각 메시지의 비례 요약 추출(원본 {}B의 ~14%).\n{}",
         crate::p9_runtime::ANCHOR_PREFIX,
         original_block,
         messages.len(),
         total_bytes,
         out
-    )
+    );
+    let checked = if original_block.is_empty() { out } else { format!("{original_block}{out}") };
+    (full, checked)
 }
 
 fn summary_message(summary: &str) -> Value {
@@ -2413,6 +2606,196 @@ mod tests {
         assert!(cb.is_open(), "3 consecutive failures must open circuit breaker");
         cb.record_success();
         assert!(!cb.is_open(), "manual/summary success must reset circuit breaker");
+    }
+
+    struct ScriptedSummarizer {
+        replies: Vec<Result<String, SummaryError>>,
+        calls: usize,
+    }
+
+    impl CompactSummarizer for ScriptedSummarizer {
+        fn summarize<'a>(
+            &'a mut self,
+            _dropped: &'a [Value],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, SummaryError>> + 'a>> {
+            let reply = self
+                .replies
+                .get(self.calls)
+                .cloned()
+                .unwrap_or_else(|| Err(SummaryError::Failed("scripted failure".into())));
+            self.calls += 1;
+            Box::pin(async move { reply })
+        }
+    }
+
+    fn scripted(replies: Vec<Result<String, SummaryError>>) -> ScriptedSummarizer {
+        ScriptedSummarizer { replies, calls: 0 }
+    }
+
+    /// Stage 1 이 손댈 도구 결과가 없어 Stage 2 가 반드시 도는 긴 텍스트 대화.
+    fn long_text_history() -> Vec<Value> {
+        let mut h = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "ORIGINAL_GOAL_MARKER: refactor the parser module" }),
+        ];
+        for i in 0..20 {
+            h.push(json!({ "role": "assistant", "content": format!("step {i}: {}", "a".repeat(800)) }));
+            h.push(json!({ "role": "user", "content": format!("continue {i} {}", "b".repeat(800)) }));
+        }
+        h
+    }
+
+    /// 에이전트 루프와 같은 순서 — 브레이커 상태로 옵션을 만들고, 결과로 브레이커를 갱신한다.
+    fn preflight_round(
+        h: &mut Vec<Value>,
+        cb: &mut CompactCircuitBreaker,
+        s: &mut ScriptedSummarizer,
+    ) -> PreflightGate {
+        let c = ContextCompactor::new(CompactConfig {
+            budget_tokens: 2_000,
+            max_tool_result_chars: 1_500,
+        });
+        let mut reg = crate::p11_runtime::ContextWindowRegistry::new();
+        let opts = PreflightOptions {
+            window_configured: true,
+            summary_circuit_open: cb.is_open(),
+            ..Default::default()
+        };
+        let g = complete_without_waiting(preflight_gate_async(
+            &c,
+            h,
+            &mut reg,
+            &key(),
+            1,
+            8_192,
+            2_048,
+            &opts,
+            Some(s as &mut dyn CompactSummarizer),
+        ));
+        if g.summary_attempted {
+            if g.summary_succeeded {
+                cb.record_success();
+            } else {
+                cb.record_failure();
+            }
+        }
+        g
+    }
+
+    #[test]
+    fn three_consecutive_llm_summary_failures_open_the_breaker_and_stop_llm_calls() {
+        let mut cb = CompactCircuitBreaker::default();
+        let mut s = scripted(vec![]);
+        for round in 1..=3 {
+            let mut h = long_text_history();
+            let g = preflight_round(&mut h, &mut cb, &mut s);
+            assert!(g.summary_attempted && !g.summary_succeeded, "round {round}: {}", g.note);
+            assert!(g.full_compacted, "round {round}: extractive fallback must still compact: {}", g.note);
+            assert_eq!(s.calls, round);
+        }
+        assert!(cb.is_open(), "3 consecutive LLM failures must open the breaker");
+        let mut h = long_text_history();
+        let g = preflight_round(&mut h, &mut cb, &mut s);
+        assert_eq!(s.calls, 3, "an open breaker must not call the summary model again");
+        assert!(!g.summary_attempted);
+        assert!(g.note.contains("서킷 브레이커 열림"), "{}", g.note);
+        assert!(g.full_compacted, "open breaker still compacts via extraction: {}", g.note);
+    }
+
+    #[test]
+    fn llm_summary_success_after_two_failures_resets_the_breaker_and_keeps_the_original_request() {
+        let mut cb = CompactCircuitBreaker::default();
+        let body = "The user wants the parser refactored; steps 0-11 renamed tokens and fixed tests.";
+        let mut s = scripted(vec![
+            Err(SummaryError::Failed("HTTP 500".into())),
+            Err(SummaryError::Failed("timeout".into())),
+            Ok(body.to_string()),
+        ]);
+        for _ in 0..2 {
+            let mut h = long_text_history();
+            preflight_round(&mut h, &mut cb, &mut s);
+        }
+        assert_eq!(cb.consecutive_failures, 2);
+        let mut h = long_text_history();
+        let g = preflight_round(&mut h, &mut cb, &mut s);
+        assert!(g.summary_succeeded && g.full_compacted, "{}", g.note);
+        assert_eq!(cb.consecutive_failures, 0, "LLM summary success must reset the counter");
+        let joined: String = h.iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains(body), "LLM summary must be in history");
+        assert!(joined.contains("ORIGINAL_GOAL_MARKER"), "original request must be carried verbatim");
+        assert!(g.note.contains("LLM 요약 압축"), "{}", g.note);
+    }
+
+    #[test]
+    fn manual_compact_success_closes_an_open_breaker_so_llm_summary_is_tried_again() {
+        let mut cb = CompactCircuitBreaker::default();
+        let mut s = scripted(vec![]);
+        for _ in 0..3 {
+            let mut h = long_text_history();
+            preflight_round(&mut h, &mut cb, &mut s);
+        }
+        assert!(cb.is_open());
+        let c = ContextCompactor::new(CompactConfig {
+            budget_tokens: 2_000,
+            max_tool_result_chars: 1_500,
+        });
+        let mut h = long_text_history();
+        let (did, ..) = manual_compact(&c, &mut h);
+        assert!(did, "manual /compact must succeed on a long history");
+        cb.record_success();
+        assert!(!cb.is_open());
+        let mut h = long_text_history();
+        preflight_round(&mut h, &mut cb, &mut s);
+        assert_eq!(s.calls, 4, "after manual compact the summary model is tried again");
+    }
+
+    #[test]
+    fn cancelled_llm_summary_is_not_counted_and_short_reply_is_a_failure() {
+        let mut cb = CompactCircuitBreaker::default();
+        let mut s = scripted(vec![Err(SummaryError::Cancelled), Ok("ok".to_string())]);
+        let mut h = long_text_history();
+        let g = preflight_round(&mut h, &mut cb, &mut s);
+        assert!(!g.summary_attempted, "user abort must not count against the breaker");
+        assert!(g.full_compacted, "cancelled summary still falls back to extraction");
+        assert_eq!(cb.consecutive_failures, 0);
+        let mut h = long_text_history();
+        let g = preflight_round(&mut h, &mut cb, &mut s);
+        assert!(g.summary_attempted && !g.summary_succeeded, "{}", g.note);
+        assert_eq!(cb.consecutive_failures, 1);
+    }
+
+    #[test]
+    fn extractive_quality_check_ignores_the_fixed_header_so_empty_content_is_rejected() {
+        let empty = vec![
+            json!({ "role": "assistant", "content": "" }),
+            json!({ "role": "assistant", "content": "" }),
+        ];
+        let (full, checked) = extractive_summary_parts(&empty, 4_000);
+        assert!(full.len() > 20, "the anchor header alone is longer than min_chars");
+        let gate = crate::compact_quality::SummaryQualityGate::default();
+        assert!(
+            matches!(gate.check("", &checked), crate::compact_quality::QualityVerdict::Reject(_)),
+            "empty dropped content must not pass the quality gate on the header alone"
+        );
+        let real = vec![json!({ "role": "assistant", "content": "renamed the tokenizer and fixed three failing tests" })];
+        let (_, checked) = extractive_summary_parts(&real, 4_000);
+        let original = real[0]["content"].as_str().unwrap();
+        assert!(matches!(gate.check(original, &checked), crate::compact_quality::QualityVerdict::Pass));
+    }
+
+    #[test]
+    fn llm_summary_request_has_no_tools_and_caps_the_transcript() {
+        let mut dropped = vec![json!({ "role": "user", "content": "GOAL_HEAD" })];
+        for _ in 0..50 {
+            dropped.push(json!({ "role": "tool", "tool_call_id": "t", "content": "x".repeat(5_000) }));
+        }
+        dropped.push(json!({ "role": "assistant", "content": "LAST_STEP" }));
+        let msgs = llm_summary_request(&dropped, 10_000, 300);
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[0]["content"].as_str().unwrap().starts_with(LLM_SUMMARY_SYSTEM_HEAD));
+        let user = msgs[1]["content"].as_str().unwrap();
+        assert!(user.chars().count() < 10_200, "transcript must be capped: {}", user.chars().count());
+        assert!(user.contains("GOAL_HEAD") && user.contains("LAST_STEP"), "head and tail are kept");
     }
 
     #[test]

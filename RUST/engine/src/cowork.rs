@@ -85,26 +85,33 @@ fn write_zip(path: &Path, entries: &HashMap<String, String>) -> Result<(), Strin
     zip.finish().map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// XML 텍스트 이스케이프.
+/// XML 텍스트 이스케이프 — XML 1.0 이 담을 수 없는 제어 문자는 뺀다(남기면 문서가 열리지 않는다, BUG-038).
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    crate::xlsx::escape_text(s)
+}
+
+/// 새 파일 도구는 기존 파일을 덮어쓰지 않는다 (excel·ppt 와 같은 규칙, BUG-013).
+fn refuse_existing(path: &Path) -> Option<CoworkResult> {
+    path.exists()
+        .then(|| CoworkResult::err(format!("file already exists: {} — choose a new name (existing files are never overwritten)", path.display())))
 }
 
 /// XML 엔티티 언이스케이프 — `xml_escape` 의 역.
 fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
+    crate::xlsx::decode_text(s)
 }
 
 // ---------------------------------------------------------------- docx
 
 /// .docx 생성 — 원본 `cowork/document` 의 docx 생성.
 pub fn docx_create(path: &Path, paragraphs: &[Value]) -> CoworkResult {
+    if let Some(refused) = refuse_existing(path) {
+        return refused;
+    }
+    // 문자열이 아닌 항목을 말없이 빼면 문서 내용이 사라진다.
+    if let Some(i) = paragraphs.iter().position(|p| !p.is_string()) {
+        return CoworkResult::err(format!("paragraphs[{i}] is not a string"));
+    }
     let paras: Vec<String> = paragraphs
         .iter()
         .filter_map(|p| p.as_str().map(|s| s.to_string()))
@@ -539,6 +546,12 @@ pub fn pdf_create(path: &Path, lines: &[Value]) -> CoworkResult {
 }
 
 fn pdf_create_with_fonts(path: &Path, lines: &[Value], candidates: Vec<std::path::PathBuf>) -> CoworkResult {
+    if let Some(refused) = refuse_existing(path) {
+        return refused;
+    }
+    if let Some(i) = lines.iter().position(|l| !l.is_string()) {
+        return CoworkResult::err(format!("lines[{i}] is not a string"));
+    }
     let raw_lines: Vec<&str> = lines.iter().filter_map(|l| l.as_str()).collect();
     if raw_lines.is_empty() {
         return CoworkResult::err("pdf_create requires at least one line");
@@ -833,7 +846,7 @@ fn pdf_escape(s: &str) -> String {
 
 fn decode_pdf_hex(hex_str: &str) -> Option<String> {
     let clean: String = hex_str.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if clean.is_empty() || clean.len() % 2 != 0 {
+    if clean.is_empty() || clean.len() % 2 != 0 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let bytes: Option<Vec<u8>> = (0..clean.len())
@@ -903,6 +916,9 @@ fn extract_pdf_text(text: &str) -> Vec<String> {
 
 // ---------------------------------------------------------------- image (PNG)
 
+const MAX_IMAGE_SIDE: u32 = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+
 /// PNG 생성 — 단색 RGB 이미지. 원본 `cowork/image` 의 이미지 생성.
 pub fn image_create(
     path: &Path,
@@ -912,6 +928,18 @@ pub fn image_create(
 ) -> CoworkResult {
     if width == 0 || height == 0 {
         return CoworkResult::err("image_create requires width/height > 0");
+    }
+    // 크기 제한이 없으면 수십 GB 를 만들려다 몇 분씩 멈춘다(BUG-052).
+    if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        return CoworkResult::err(format!(
+            "image_create supports up to {MAX_IMAGE_SIDE} px per side and {MAX_IMAGE_PIXELS} pixels in total"
+        ));
+    }
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        return CoworkResult::err("image_create writes PNG only — use a .png path");
+    }
+    if let Some(refused) = refuse_existing(path) {
+        return refused;
     }
     // 스캔라인 — 각 줄에 filter byte(0) + width*3 바이트.
     let mut raw = Vec::with_capacity((width * 3 + 1) as usize * height as usize);
@@ -1182,18 +1210,20 @@ pub fn run_tool(
         }
         "pdf_read" => pdf_read(&p),
         "image_create" => {
-            let w = input["width"].as_u64().unwrap_or(1) as u32;
-            let h = input["height"].as_u64().unwrap_or(1) as u32;
-            let rgb: [u8; 3] = input["rgb"]
-                .as_array()
-                .map(|a| {
-                    [
-                        a.get(0).and_then(|v| v.as_u64()).unwrap_or(0) as u8,
-                        a.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as u8,
-                        a.get(2).and_then(|v| v.as_u64()).unwrap_or(0) as u8,
-                    ]
-                })
-                .unwrap_or([0; 3]);
+            let side = |k: &str| u32::try_from(input[k].as_u64().unwrap_or(1)).unwrap_or(u32::MAX);
+            let w = side("width");
+            let h = side("height");
+            // 도구 스키마는 `r`·`g`·`b` 인데 `rgb` 배열만 읽어 항상 검정이었다(BUG-022). 둘 다 받는다.
+            let mut rgb = [0u8; 3];
+            for (i, key) in ["r", "g", "b"].iter().enumerate() {
+                let given = input.get(*key).filter(|v| !v.is_null()).or_else(|| input["rgb"].get(i));
+                if let Some(v) = given {
+                    match v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())) {
+                        Some(n) if (0.0..=255.0).contains(&n) => rgb[i] = n.round() as u8,
+                        _ => return CoworkResult::err(format!("color value {key} must be a number from 0 to 255")),
+                    }
+                }
+            }
             image_create(&p, w, h, rgb)
         }
         "image_read" => image_read(&p),

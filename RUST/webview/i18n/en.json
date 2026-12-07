@@ -101,7 +101,7 @@
  "label.contextWindowSource.configured-ceiling": "Window: configured ceiling",
  "action.vim": "VIM input mode",
  "action.voice": "Voice input",
- "mode.auto.warning": "Runs everything — file edits and commands — without asking for approval. Use RUN for work that is hard to undo.",
+ "mode.auto.warning": "Runs normal file edits and commands without asking. Deleting files and writing outside the work folder still ask. Use RUN to also confirm network tools.",
  "mode.source.workspace": "workspace",
  "mode.source.workspace.title": "This mode comes from the workspace settings (.vscode/settings.json), which override your user settings. Changing it here saves to that file.",
  "mode.source.workspaceIgnored": "workspace value ignored",

@@ -219,7 +219,7 @@ fn parse_search(stdout: &str) -> AstGrepResult {
                 matches: vec![],
                 total_matches: 0,
                 truncated: false,
-                error: Some(format!("ast-grep output not JSON: {}", &stdout[..stdout.len().min(200)])),
+                error: Some(format!("ast-grep output not JSON: {}", stdout.chars().take(200).collect::<String>())),
             }
         }
     };

@@ -31,6 +31,37 @@ use std::time::Duration;
 /// 사유는 이미 stdout 이벤트로 나갔으므로 stderr 에 다시 쓰지 않는다.
 pub static RUN_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 서버가 `--model` 과 다른 모델로 응답했고 `--allow-unlisted-model` 이 꺼져 있으면 exit 2 (QA).
+/// 사용자가 Ctrl+C 로 실행을 끊었는가 — `main` 이 종료 코드 130 을 낸다(35차 BUG-036).
+pub static RUN_INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// LLM 요약 진행 카드를 닫는 이벤트 — 성공 · 실패 · 취소 어느 쪽이든 낸다.
+fn compact_summary_closing(ok: bool, cancelled: bool, elapsed: Duration) -> Value {
+    let what = if ok { "완료" } else if cancelled { "취소됨" } else { "실패 — 추출 방식으로 대체" };
+    crate::webview_protocol::make_progress(
+        "compact-summary",
+        "compact-summary",
+        &format!("컨텍스트 요약 {what} ({}초)", elapsed.as_secs()),
+        if ok { "done" } else { "failed" },
+        Some("compact-summary"),
+    )
+}
+
+/// 스냅샷 진행 카드를 닫는 이벤트. 시작을 알렸으면 빨리 끝나도 **반드시** 낸다(안 닫으면 카드가 계속 "진행 중"),
+/// 알리지 않았으면 느렸을 때만 낸다.
+fn undo_snapshot_closing(announced: bool, elapsed: Duration) -> Option<Value> {
+    let slow = elapsed > Duration::from_millis(1_500);
+    if !announced && !slow {
+        return None;
+    }
+    let title = if slow {
+        format!("되돌리기용 상태 저장에 {}초 걸렸습니다(파일이 많은 폴더입니다)", elapsed.as_secs())
+    } else {
+        "되돌리기용 상태 저장 완료".to_string()
+    };
+    Some(crate::webview_protocol::make_progress("undo-snapshot", "undo-snapshot", &title, "done", Some("undo-snapshot")))
+}
+
+/// 셸 실행 전 되돌리기용 스냅샷이 느렸던 적이 있는가 — 다음부터 시작 전에 진행 표시를 낸다.
+static SLOW_UNDO_SNAPSHOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static RUN_MODEL_MISMATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const POLL_MS: u64 = 250;
@@ -432,12 +463,29 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     provider.load_persisted_echo(&session::reasoning_echo_records(&session_file));
 
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    // Ctrl+C — 처리기가 없으면 프로세스가 0xC000013A 로 즉사해 요약·세션 저장이 없었다. 첫 번째는 중지로
+    // 바꿔 정리하게 하고, 두 번째는 즉시 끝낸다.
+    {
+        let ctrl_tx = cancel_tx.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                RUN_INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = ctrl_tx.send(true);
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    // 두 번째 Ctrl+C — 세션 파일 쓰기는 임시 파일 + 이름 바꾸기(원자적)라 어느 시점에 끊어도
+                    // 이전 내용 아니면 새 내용이다. 자식 프로세스(MCP)는 남기지 않고 끝낸다.
+                    force_exit_after_interrupt();
+                }
+            }
+        });
+    }
 
     // 강제 종료로 저장되지 못한 턴이 있으면 먼저 이력에 넣는다.
     crate::session::recover_interrupted_turns(&session_file);
     // 대화 이력 — 세션 파일에서 이 작업공간의 대화를 계속한다.
     let mut history: Vec<Value> = load_history(&session_file);
     let mut corrupt_session_notice = crate::session::take_corrupt_notice(&session_file);
+    let mut unsupported_integration_notice_shown = false;
     // AGG-001: 동시 실행 프로세스 간 덮어쓰기 방지를 위해 이번 런에서 새로 추가된 메시지 시작점 추적.
     let mut saved_cursor = history.len();
     // qwen-code 비교조사(2026-12-05, plan/03 §3.3 2번) — 이 데몬 세션 전체의 프롬프트 캐시
@@ -513,6 +561,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut token_calibration = crate::compact::TokenCalibration::load(&cwd);
     let mut server_window: Option<u32> = None;
     let mut server_window_probed = false;
+    let mut learned_window_notice_shown = false;
     let mut last_window: u32 = crate::compact::DEFAULT_WINDOW_TOKENS;
     let mut window_key = build_window_key(&settings);
     // 플러그인 — 원본 createRuntimeEnvironment: 설정 경로에서 manifest 를 읽고
@@ -687,6 +736,28 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }));
         }
 
+        // 켜 두면 동작할 것처럼 보이지만 이 빌드에는 없는 연동 — 말없이 무시하지 않는다(35차 BUG-045). 실행마다 한 번.
+        if !unsupported_integration_notice_shown {
+            unsupported_integration_notice_shown = true;
+            let enabled = |state: &Value| state["state"].as_str().is_some_and(|s| s != "disabled");
+            let mut names = Vec::new();
+            if enabled(&crate::integrations::telegram_config_status(&settings.raw)) {
+                names.push("텔레그램");
+            }
+            if enabled(&crate::p12_auth::oauth_config_status(&settings.raw)) {
+                names.push("OAuth");
+            }
+            if !names.is_empty() {
+                renderer.ensure_started();
+                let msg = format!(
+                    "{} 연동이 설정에서 켜져 있지만 이 버전은 지원하지 않아 동작하지 않습니다. 설정에서 끄거나 무시하세요.",
+                    names.join("·")
+                );
+                eprintln!("[integrations] {msg}");
+                renderer.event(&json!({ "type": "userMessage", "event": { "message": msg, "level": "warning" } }));
+            }
+        }
+
         // slash command 워크플로 — /plan-execute · /goal · /ultrawork · /help · /version.
         // 자율 루프 7종은 가짜 완료 클로저 대신 실제 LLM + 도구 루프로 진입한다 (BUG-003).
         if let Some((workflow, objective)) =
@@ -714,7 +785,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     token_anchor = None;
                     executor.mark_all_files_evicted();
                     journal.record_compacted_out(iterations);
-                    let _ = replace_session_history(
+                    let _ = compact_session_history(
                         &session_file,
                         &run_id,
                         &history,
@@ -1602,6 +1673,20 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 .lookup(&window_key, now_ms())
                 .map(|w| w.min(configured_window))
                 .unwrap_or(configured_window);
+            // 이전 실행에서 학습한 창이 선언한 창보다 작으면 조용히 따르지 않고 알린다 — 도구가 줄고 압축이
+            // 잦아지는 까닭이 보여야 한다(35차 BUG-037).
+            if !learned_window_notice_shown && effective_window < configured_window && explicit_ctx_opt.is_some() {
+                learned_window_notice_shown = true;
+                renderer.event(&json!({
+                    "type": "userMessage",
+                    "event": {
+                        "message": format!(
+                            "이전 실행에서 학습한 컨텍스트 창({effective_window} 토큰)이 설정한 값({configured_window})보다 작아 학습한 값을 씁니다. 되돌리려면 작업 폴더의 .connect-code/context-windows.json 을 지우세요."
+                        ),
+                        "level": "warning",
+                    },
+                }));
+            }
 
             // 모드별 도구 노출 (L-13) — 8K 이하 소형 창에서는 경량 코어 도구 + 시스템 프롬프트 상한을 적용(BUG-001).
             let visibility = match settings.permission_mode {
@@ -1738,14 +1823,31 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     + tools_tokens
             };
             // 압축으로 in-memory `history` 길이가 줄기 전에 새 메시지를 세션에 먼저 커밋해 `saved_cursor` 불일치 유실을 막는다.
-            if (compactor.over_budget(&history) || est_now >= compactor.config.budget_tokens)
+            // 압축이 옛 메시지를 보관하려면 압축 전에 전부 디스크에 있어야 한다 — 기준을 넉넉히 잡는다.
+            if (compactor.over_budget(&history)
+                || est_now.saturating_mul(2) >= compactor.config.budget_tokens
+                || est_now.saturating_mul(2) >= effective_window as u64)
                 && history.len().saturating_sub(leading_system_count(&history)) > saved_cursor
             {
                 let _ = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
             }
             // plan/03 §3.5-2: 전체 대화 압축이 일어날 경우 복원할 최근 작업 파일 5개를 압축 전 스냅샷에서 추출.
             let recent_files_before_compact = crate::compact::collect_recent_touched_files(&history, 5);
-            let pre = crate::compact::preflight_gate_with_options(
+            // plan/03 §3.5-2: Stage 2 는 LLM 요약을 먼저 시도한다(`compaction.llmSummary`, 기본 켜짐).
+            let mut llm_summarizer = settings.raw_bool("compaction.llmSummary", true).then(|| {
+                let cal = token_calibration.ratio.clamp(0.5, 6.0);
+                ProviderCompactSummarizer {
+                    provider: &provider,
+                    renderer: &mut renderer,
+                    cancel: cancel_rx.clone(),
+                    timeout: Duration::from_millis(
+                        settings.raw_u64("contextWindow.compaction.timeoutMs", 120_000).clamp(5_000, 600_000),
+                    ),
+                    max_input_chars: ((effective_window as f64) * 0.45 * 4.0 / cal) as usize,
+                    target_words: ((compactor.summary_max_tokens as usize) / 2).clamp(150, 1_500),
+                }
+            });
+            let pre = crate::compact::preflight_gate_async(
                 &compactor,
                 &mut history,
                 &mut window_registry,
@@ -1754,12 +1856,28 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 configured_window,
                 base_max_tokens,
                 &preflight_opts,
-            );
+                llm_summarizer.as_mut().map(|s| s as &mut dyn crate::compact::CompactSummarizer),
+            )
+            .await;
+            drop(llm_summarizer);
             if pre.summary_attempted {
                 if pre.summary_succeeded {
                     compact_breaker.record_success();
                 } else {
+                    let was_open = compact_breaker.is_open();
                     compact_breaker.record_failure();
+                    if !was_open && compact_breaker.is_open() {
+                        renderer.event(&json!({
+                            "type": "userMessage",
+                            "event": {
+                                "message": format!(
+                                    "컨텍스트 요약 모델 호출이 {}회 연속 실패해 자동 압축을 추출 방식으로 전환합니다. `/compact` 가 성공하면 다시 모델 요약을 시도합니다.",
+                                    compact_breaker.consecutive_failures
+                                ),
+                                "level": "warning",
+                            },
+                        }));
+                    }
                 }
             }
             if pre.full_compacted && !recent_files_before_compact.is_empty() {
@@ -1793,7 +1911,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 iterations,
             );
             if pre.compacted {
-                let _ = replace_session_history(
+                let _ = compact_session_history(
                     &session_file,
                     &run_id,
                     &history,
@@ -1869,6 +1987,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 if history.last().map(|m| m["role"] == "user").unwrap_or(false) {
                     history.pop();
                     let _ = replace_session_history(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
+                    // 차단 직전 압축이 보관분에 옮겼을 수 있다 — 거기서도 뺀다.
+                    drop_archived_prompt_locked(&session_file, &effective_prompt).await;
                 }
                 stop_reason = "context-blocked".to_string();
                 break 'outer;
@@ -1901,19 +2021,41 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             // RC-13(실행 QA 4차 2026-12-03): 직전 시도가 응답 헤더를 한 바이트도 받지 못했으면 다음
             // 시도의 헤더 대기를 줄인다 (`provider::header_wait_limit_ms`). 매 턴 첫 시도는 전체 대기.
             let mut retry_after_silence = false;
-            let (turn, turn_ttft, turn_elapsed) = loop {
+            // plan/01 §3.4 (M-6): 응답 스트림 도중 인자가 확정된 로컬 읽기 전용 도구를 미리 실행한다.
+            // 시도가 실패·시간 초과·중단되면 그 시도에서 시작한 작업은 `StreamPrefetch` 와 함께 버려진다.
+            let stream_prefetch_on = settings.raw_bool("runtime.streamingToolPrefetch", true);
+            let stream_prefetch_concurrency =
+                settings.raw_u64("runtime.maxToolConcurrency", 8).clamp(1, 32) as usize;
+            let ((turn, turn_ttft, turn_elapsed), mut stream_prefetched) = loop {
                 attempt += 1;
                 provider.set_retry_after_silence(retry_after_silence);
-                let call = stream_turn(
-                    &provider,
-                    &history,
-                    &tools_schema,
-                    &cancel_rx,
-                    Some(&cancel_tx),
-                    Some(&control_file),
-                    &mut renderer,
-                    PartialAnswer::new(&session_file),
-                );
+                let call = async {
+                    let mut pf = stream_prefetch_on.then(|| {
+                        StreamPrefetch::new(
+                            &executor,
+                            &hooks,
+                            &settings,
+                            args,
+                            &cwd,
+                            &cancel_rx,
+                            &tool_call_counts,
+                            stream_prefetch_concurrency,
+                        )
+                    });
+                    let res = stream_turn(
+                        &provider,
+                        &history,
+                        &tools_schema,
+                        &cancel_rx,
+                        Some(&cancel_tx),
+                        Some(&control_file),
+                        &mut renderer,
+                        PartialAnswer::new(&session_file),
+                        pf.as_mut(),
+                    )
+                    .await;
+                    res.map(|t| (t, pf.map(StreamPrefetch::finish).unwrap_or_default()))
+                };
                 let outcome = match request_deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline, call).await.unwrap_or_else(|_| {
                         Err(anyhow::anyhow!("model request exceeded --timeout {}s", args.timeout.as_deref().unwrap_or("")))
@@ -1921,9 +2063,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     None => call.await,
                 };
                 match outcome {
-                    Ok(t) => {
+                    Ok((t, prefetched)) => {
                         provider.set_retry_after_silence(false);
-                        break t;
+                        break (t, prefetched);
                     }
                     Err(e) => {
                         provider.set_retry_after_silence(false);
@@ -1985,6 +2127,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 budget_tokens: ((target_w as u64) * 55 / 100).max(1_024),
                                 max_tool_result_chars: compactor.config.max_tool_result_chars.min(2_000),
                             });
+                            if history.len().saturating_sub(leading_system_count(&history)) > saved_cursor {
+                                let _ = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
+                            }
                             let (did_shrink, before_t, after_t, _) =
                                 crate::compact::manual_compact_with_budget(
                                     &tight_compactor,
@@ -1998,7 +2143,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     token_anchor = None;
                                     executor.mark_all_files_evicted();
                                 }
-                                let _ = replace_session_history(
+                                let _ = compact_session_history(
                                     &session_file,
                                     &run_id,
                                     &history,
@@ -2074,13 +2219,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         // 오류 종료 경로 통일 (L-09).
                         renderer.event(&json!({
                             "type": "error",
-                            "event": { "message": e.to_string(), "level": "error" },
+                            "event": { "message": friendly_run_error(&e.to_string()), "level": "error" },
                         }));
-                        // 답을 못 받은 질문은 이력에 남기지 않는다 — 남기면 다음 실행에
-                        // `user,user` 로 쌓여 같은 실패를 되풀이한다 (QA BUG-001 연쇄).
-                        if history.last().map(|m| m["role"] == "user").unwrap_or(false) {
-                            history.pop();
-                        }
+                        note_unanswered_request(&mut history, &turn_text, &e.to_string());
                         if args.daemon {
                             stop_reason = "error".to_string();
                             break 'outer;
@@ -2472,15 +2613,62 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             let max_tool_concurrency = settings
                 .raw_u64("runtime.maxToolConcurrency", 8)
                 .clamp(1, 32) as usize;
+            // plan/01 §3.4 (M-6): 스트림 도중 시작한 조기 실행을 최종 호출과 대조해 거둔다.
+            let mut stream_outcomes: std::collections::HashMap<usize, tools::ToolOutcome> =
+                std::collections::HashMap::new();
+            if !stream_prefetched.is_empty() {
+                let (map, stream_aborted) = std::mem::take(&mut stream_prefetched)
+                    .collect(&turn.tool_calls, &control_file, &cancel_tx, &cancel_rx)
+                    .await;
+                if stream_aborted {
+                    let _ = consume_abort(
+                        &control_file,
+                        &mut queue,
+                        &mut aborted_text,
+                        &mut aborted_ids,
+                        &cancel_tx,
+                    )
+                    .await;
+                    fill_missing_aborted_tool_responses(
+                        &mut history,
+                        &turn.tool_calls,
+                        "사용자가 실행을 중지했습니다.",
+                    );
+                    stop_reason = "aborted".to_string();
+                    final_text = turn_text.clone();
+                    history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                    break 'outer;
+                }
+                stream_outcomes = map;
+            }
             for batch in tool_batches {
                 let batch_indices: Vec<usize> = match batch {
                     tools::ExecutionBatch::Parallel(idxs) => idxs,
                     tools::ExecutionBatch::Sequential(idx) => vec![idx],
                 };
-                let mut prefetched_outcomes = if batch_indices.len() >= 2 && !*cancel_rx.borrow() {
+                // 스트림 조기 실행분은 배치의 앞쪽 접두사다 — 나머지만 병렬 선실행에 넘기고,
+                // 호출 상한 계산에는 앞쪽 조기 실행분도 센다.
+                let stream_hits: Vec<usize> = batch_indices
+                    .iter()
+                    .copied()
+                    .filter(|i| stream_outcomes.contains_key(i))
+                    .collect();
+                let rest_indices: Vec<usize> = batch_indices
+                    .iter()
+                    .copied()
+                    .filter(|i| !stream_outcomes.contains_key(i))
+                    .collect();
+                let rest_counts = (!stream_hits.is_empty()).then(|| {
+                    let mut counts = tool_call_counts.clone();
+                    for &i in &stream_hits {
+                        *counts.entry(turn.tool_calls[i].name.clone()).or_insert(0) += 1;
+                    }
+                    counts
+                });
+                let mut prefetched_outcomes = if rest_indices.len() >= 2 && !*cancel_rx.borrow() {
                     let (map, batch_aborted) = prefetch_readonly_batch(
                         &turn.tool_calls,
-                        &batch_indices,
+                        &rest_indices,
                         &executor,
                         &hooks,
                         &settings,
@@ -2489,7 +2677,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         &control_file,
                         &cancel_tx,
                         &cancel_rx,
-                        &tool_call_counts,
+                        rest_counts.as_ref().unwrap_or(&tool_call_counts),
                         max_tool_concurrency,
                     )
                     .await;
@@ -2516,6 +2704,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 } else {
                     std::collections::HashMap::new()
                 };
+                for i in stream_hits {
+                    if let Some(out) = stream_outcomes.remove(&i) {
+                        prefetched_outcomes.insert(i, (out, false));
+                    }
+                }
                 let mut prefetched_sub_agents = if batch_indices.len() >= 2 && !*cancel_rx.borrow() {
                     if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
                         let sub_targets: Vec<(usize, &crate::agent_manager::SubAgentConfig, crate::agent_manager::TaskPayload)> =
@@ -2885,6 +3078,35 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }));
                         continue;
                     }
+                    PermissionDecision::Unanswered(why) => {
+                        let (for_model, for_user) = if why == "timeout" {
+                            (
+                                "Permission was not granted: nobody answered the approval request in time. Do not retry the same action; ask the user instead.",
+                                crate::i18n::tr(
+                                    "승인 요청에 시간 안에 답이 없어 실행하지 않았습니다.",
+                                    "Not run: nobody answered the approval request in time.",
+                                ),
+                            )
+                        } else {
+                            (
+                                "Permission was not granted: this run cannot ask anyone (non-interactive). It runs only with --yes or in an interactive session.",
+                                crate::i18n::tr(
+                                    "승인을 물어볼 수 없는 실행(비대화형)이라 실행하지 않았습니다. 허용하려면 --yes 를 쓰거나 대화형으로 실행하세요.",
+                                    "Not run: this run cannot ask for approval (non-interactive). Use --yes or run interactively.",
+                                ),
+                            )
+                        };
+                        history.push(json!({ "role": "tool", "tool_call_id": tc.id, "content": for_model }));
+                        renderer.event(&json!({
+                            "type": "tool-error",
+                            "toolCallId": tc.id,
+                            "name": tc.name,
+                            "input": input,
+                            "message": for_user,
+                            "policyDenied": "unanswered"
+                        }));
+                        continue;
+                    }
                     PermissionDecision::PolicyDenied(why) => {
                         let msg = match why {
                             "readOnly" => "Permission denied by readOnly mode.",
@@ -3056,7 +3278,21 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     tools::normalize_tool_name(&tc.name) == "bash" && crate::shell_readonly::is_shell_command_readonly(bash_cmd_str);
                 let bash_pre_snap = if tools::normalize_tool_name(&tc.name) == "bash" && !bash_is_readonly {
                     let _ = undo.save(&cwd);
+                    // 큰 작업 폴더에서는 이 단계가 수십 초 걸린다 — 한 번 느렸으면 다음부터 시작 전에 알린다(35차 BUG-015).
+                    let announced_snapshot = SLOW_UNDO_SNAPSHOT.load(std::sync::atomic::Ordering::Relaxed);
+                    if announced_snapshot {
+                        renderer.event(&crate::webview_protocol::make_progress(
+                            "undo-snapshot", "undo-snapshot", "되돌리기용 작업 폴더 상태를 저장하는 중…", "running", Some("undo-snapshot"),
+                        ));
+                    }
+                    let snapshot_started = std::time::Instant::now();
                     let pre = undo.capture_workspace_snapshot(bash_cmd_str);
+                    if snapshot_started.elapsed() > Duration::from_millis(1_500) {
+                        SLOW_UNDO_SNAPSHOT.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if let Some(closing) = undo_snapshot_closing(announced_snapshot, snapshot_started.elapsed()) {
+                        renderer.event(&closing);
+                    }
                     let limit = std::time::Duration::from_secs(tools::clamp_timeout(input["timeout"].as_u64()));
                     match undo.persist_bash_inflight(&pre, limit) {
                         Ok(path) => bash_inflight = path,
@@ -3456,29 +3692,30 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     // `cancel_rx`를 직접 넘긴다(배경 위임 분기는 이 값을 쓰지 않는다 —
                     // 설계대로 메인 턴의 중지에 영향받지 않는다).
                     //
-                    // RC-2(실행 QA 4차 2026-12-03): 그런데 그 `cancel_rx` 를 켜 줄 쪽이 없었다 — 이
-                    // 호출은 동기라 위임이 끝날 때까지 이 턴은 조종 파일을 보지 않는다(스트리밍 ·
-                    // bash 는 각자 `has_pending_abort` 를 폴링한다). 위임이 도는 동안 옆 스레드가 같은
-                    // 폴링을 하고 Stop 이 오면 `cancel_tx` 를 켠다 — 하위 에이전트의 모델 호출 · bash 가
-                    // 그 신호로 즉시 끝난다.
-                    let delegate_done = std::sync::atomic::AtomicBool::new(false);
-                    let delegated = std::thread::scope(|s| {
-                        s.spawn(|| {
-                            while !delegate_done.load(std::sync::atomic::Ordering::SeqCst) {
-                                if *cancel_rx.borrow() {
-                                    break;
-                                }
-                                if control::has_pending_abort(&control_file) {
-                                    let _ = cancel_tx.send(true);
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(50));
+                    // RC-2(실행 QA 4차 2026-12-03): 위임이 도는 동안 조종 파일을 폴링하다 Stop 이 오면
+                    // `cancel_tx` 를 켠다 — 하위 에이전트의 모델 호출 · bash 가 그 신호로 즉시 끝난다.
+                    //
+                    // plan/08 P-8: 예전에는 `thread::scope` 로 폴링 OS 스레드를 열고 동기 위임이 이 Tokio
+                    // 워커를 하위 에이전트 전체 기간 동안 묶었다. 이제 위임은 이 런타임 위에서 `.await` 하고,
+                    // 폴링은 plan-execute 분해와 같은 비동기 태스크로 돈다.
+                    let poll_ctl = control_file.clone();
+                    let poll_tx = cancel_tx.clone();
+                    let poll_rx = cancel_rx.clone();
+                    let abort_poller = tokio::spawn(async move {
+                        loop {
+                            if *poll_rx.borrow() {
+                                break;
                             }
-                        });
-                        let out = tools::dispatch_delegate_task(&input, &cwd, Some(&settings), Some(cancel_rx.clone()));
-                        delegate_done.store(true, std::sync::atomic::Ordering::SeqCst);
-                        out
+                            if control::has_pending_abort(&poll_ctl) {
+                                let _ = poll_tx.send(true);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     });
+                    let delegated =
+                        tools::dispatch_delegate_task_async(&input, &cwd, Some(&settings), Some(cancel_rx.clone())).await;
+                    abort_poller.abort();
                     if *cancel_rx.borrow() {
                         // bash 중지와 같은 마감 — 하위 에이전트가 중단됐다.
                         let message = "사용자가 실행을 중지했습니다.";
@@ -4748,6 +4985,47 @@ fn is_workflow_refusal(text: &str) -> bool {
         || EN_REFUSALS.iter().any(|p| lower.contains(p))
 }
 
+/// 사람이 읽을 오류 문장 — 내부 문구(`stream truncated`)만 보이면 서버 탓인지 모델 탓인지 알 수 없다(35차 BUG-039).
+fn friendly_run_error(msg: &str) -> String {
+    if msg.contains("invalid tool call arguments JSON") {
+        return format!(
+            "모델이 도구 호출의 인자를 올바른 JSON 으로 보내지 못했습니다(응답이 중간에 잘렸거나 모델이 형식을 어겼습니다). 두 번 다시 요청했지만 같았습니다. 다시 시도하거나 더 작은 단위로 나눠 요청하세요.
+({msg})"
+        );
+    }
+    msg.to_string()
+}
+
+/// 보관분에서 막힌 입력을 뺀다 — 다른 프로세스와 겹치지 않게 세션 파일 잠금을 잡고.
+async fn drop_archived_prompt_locked(session_file: &Path, prompt: &str) {
+    let _lock = SessionFileLock::acquire(session_file).await;
+    let _ = crate::session::drop_archived_prompt(session_file, prompt);
+    session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
+}
+
+/// 두 번째 Ctrl+C — MCP 자식을 멈추고(잠금이 잡혀 있으면 기다리지 않는다) 종료 코드 130 으로 끝낸다.
+fn force_exit_after_interrupt() -> ! {
+    if let Ok(mut manager) = crate::p15_mcp_skill::shared_manager().try_lock() {
+        manager.stop_all();
+    }
+    std::process::exit(130)
+}
+
+/// 답을 못 받은 질문도 이력에 남긴다 — 지우면 사용자의 요청이 사라지고 "계속" 이 엉뚱한 작업을
+/// 잇는다(35차 BUG-011). `user,user` 로 쌓이면 서버가 거절하므로(QA BUG-001) 실패를 적은 답을 붙인다.
+fn note_unanswered_request(history: &mut Vec<Value>, partial: &str, error: &str) {
+    if !history.last().is_some_and(|m| m["role"] == "user") {
+        return;
+    }
+    let reason: String = error.chars().take(200).collect();
+    let note = format!("[응답을 받지 못했습니다: {reason}]\n위 요청은 처리되지 않았습니다.");
+    let content = match partial.trim_end() {
+        "" => note,
+        partial => format!("{partial}\n\n{note}"),
+    };
+    history.push(json!({ "role": "assistant", "content": content }));
+}
+
 /// `--timeout <seconds>` 의 길이. 1초보다 짧은 값은 1초로 본다(HTTP 요청 한도와 같다).
 fn request_budget(flag: Option<&str>) -> Option<Duration> {
     let seconds: f64 = flag?.trim().parse().ok()?;
@@ -4796,6 +5074,7 @@ async fn stream_turn(
     control_file: Option<&Path>,
     renderer: &mut WebviewRenderer,
     mut partial: PartialAnswer<'_>,
+    mut prefetch: Option<&mut StreamPrefetch<'_>>,
 ) -> anyhow::Result<(crate::provider::Turn, Option<u64>, u64)> {
     let started = std::time::Instant::now();
     let mut first_token_ms: Option<u64> = None;
@@ -4825,6 +5104,11 @@ async fn stream_turn(
                     }
                     crate::provider::StreamEvent::ReasoningDelta(d) => {
                         renderer.event(&json!({ "type": "reasoning-delta", "text": d }));
+                    }
+                    crate::provider::StreamEvent::ToolCallReady { index, call } => {
+                        if let Some(pf) = prefetch.as_deref_mut() {
+                            pf.offer(index, call);
+                        }
                     }
                 }
             }
@@ -4863,6 +5147,8 @@ async fn stream_turn(
             crate::provider::StreamEvent::ReasoningDelta(d) => {
                 renderer.event(&json!({ "type": "reasoning-delta", "text": d }));
             }
+            // 응답이 이미 끝났다 — 남은 호출은 기존 배치 경로가 실행한다.
+            crate::provider::StreamEvent::ToolCallReady { .. } => {}
         }
     }
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -5235,6 +5521,8 @@ pub(crate) fn read_inbox(control_file: &Path) -> Vec<Value> {
 enum PermissionDecision {
     Allowed,
     Denied,
+    /// 사람이 거부한 것이 아니라 답할 사람이 없거나 시간이 지났다 (`"nobody"` · `"timeout"`) — 35차 BUG-048.
+    Unanswered(&'static str),
     PolicyDenied(&'static str),
     Aborted,
 }
@@ -5297,7 +5585,8 @@ async fn check_permission(
         // 원본 `CliHarness` L674 — 조종 채널은 플래그 + 호스트 주동 포맷(json|webview) 일 때 켜진다.
         host_control,
     )
-    .with_yes(yes);
+    .with_yes(yes)
+    .with_run_settings(settings);
     let spec_permission = registry_permission
         .clone()
         .unwrap_or_else(|| "write".to_string());
@@ -5446,7 +5735,7 @@ async fn check_permission(
             "requestId": request_id,
             "approved": false,
         }));
-        return Ok(PermissionDecision::Denied);
+        return Ok(PermissionDecision::Unanswered("nobody"));
     }
     // 조종 파일에서 응답을 기다린다. `abort-redirect` 가 오면 대기를 풀고 중단.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(settings.interactive_control_timeout_ms);
@@ -5527,7 +5816,7 @@ async fn check_permission(
                 "requestId": request_id,
                 "approved": false,
             }));
-            return Ok(PermissionDecision::Denied);
+            return Ok(PermissionDecision::Unanswered("timeout"));
         }
         let _ = control::wait_inbox_event(control_file, Duration::from_millis(POLL_MS)).await;
     }
@@ -5740,6 +6029,58 @@ impl DaemonReloadStamp {
     }
 }
 
+/// plan/03 §3.5-2: Stage 2 LLM 요약기 — 현재 프로바이더로 압축 구간을 요약한다. 요약 중임을
+/// 화면에 먼저 알린다(모델이 느리면 이 시간이 무언 정지처럼 보이므로).
+struct ProviderCompactSummarizer<'a> {
+    provider: &'a Provider,
+    renderer: &'a mut WebviewRenderer,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    timeout: Duration,
+    max_input_chars: usize,
+    target_words: usize,
+}
+
+impl crate::compact::CompactSummarizer for ProviderCompactSummarizer<'_> {
+    fn summarize<'b>(
+        &'b mut self,
+        dropped: &'b [Value],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, crate::compact::SummaryError>> + 'b>>
+    {
+        use crate::compact::SummaryError;
+        Box::pin(async move {
+            if *self.cancel.borrow() {
+                return Err(SummaryError::Cancelled);
+            }
+            self.renderer.event(&json!({
+                "type": "userMessage",
+                "event": {
+                    "message": format!("컨텍스트 압축: 이전 대화 {}건을 모델로 요약하는 중…", dropped.len()),
+                    "level": "info",
+                },
+            }));
+            let msgs = crate::compact::llm_summary_request(dropped, self.max_input_chars, self.target_words);
+            // 요약은 실서버에서 1~2분 걸린다 — 그동안 화면이 멈춘 것처럼 보이지 않게 진행 상태를 낸다.
+            self.renderer.event(&crate::webview_protocol::make_progress(
+                "compact-summary", "compact-summary", "컨텍스트 요약 중… (모델 응답을 기다리는 중입니다)", "running", Some("compact-summary"),
+            ));
+            let started = std::time::Instant::now();
+            let outcome = tokio::time::timeout(self.timeout, self.provider.chat(&msgs, &[], &self.cancel)).await;
+            let ok = matches!(&outcome, Ok(Ok(turn)) if !turn.text.trim().is_empty());
+            let cancelled = *self.cancel.borrow();
+            self.renderer.event(&compact_summary_closing(ok, cancelled, started.elapsed()));
+            match outcome {
+                Err(_) => Err(SummaryError::Failed(format!("{}ms 시간 초과", self.timeout.as_millis()))),
+                Ok(Err(_)) if *self.cancel.borrow() => Err(SummaryError::Cancelled),
+                Ok(Err(e)) => Err(SummaryError::Failed(crate::provider::truncate(&e.to_string(), 200))),
+                Ok(Ok(turn)) if turn.text.trim().is_empty() && !turn.tool_calls.is_empty() => {
+                    Err(SummaryError::Failed("요약 대신 도구 호출".to_string()))
+                }
+                Ok(Ok(turn)) => Ok(turn.text),
+            }
+        })
+    }
+}
+
 /// 멀티스레드 Tokio 런타임에서는 `block_in_place`로 워커 기아를 막고,
 /// 단일스레드 테스트 런타임(`current_thread`)에서는 패닉 없이 직접 실행한다.
 fn run_blocking_safe<F, R>(f: F) -> R
@@ -5813,6 +6154,285 @@ fn tool_cap_for_name(settings: &crate::config::Settings, tool_name: &str) -> u32
         .max(1) as u32
 }
 
+/// 읽기 전용 선실행 판정 — 병렬 배치(§3.2)와 스트림 조기 실행(§3.4)이 같은 규칙을 쓴다.
+enum ReadonlyPrefetchGate {
+    Spawn,
+    Cached(tools::ToolOutcome),
+    Stop,
+}
+
+/// 호출 상한·상태 없는 읽기 전용 도구·작업공간 실행 승인·`PRE_TOOL_USE` 훅·정책 즉시 `Allow`
+/// 를 모두 통과해야 `Spawn`. `projected_counts` 는 이 호출만큼 늘어난다.
+fn readonly_prefetch_gate(
+    tc: &crate::provider::ToolCall,
+    executor: &tools::ToolExecutor,
+    hooks: &crate::hooks::HookExecutor,
+    settings: &crate::config::Settings,
+    args: &crate::args::CliArgs,
+    cwd: &Path,
+    projected_counts: &mut std::collections::HashMap<String, u32>,
+) -> ReadonlyPrefetchGate {
+    let count = projected_counts.entry(tc.name.clone()).or_insert(0);
+    *count += 1;
+    if *count > tool_cap_for_name(settings, &tc.name) {
+        return ReadonlyPrefetchGate::Stop;
+    }
+    if !is_parallel_stateless_readonly_tool(&tc.name, &tc.input, settings.permission_mode) {
+        return ReadonlyPrefetchGate::Stop;
+    }
+    if executor.exec_item(&tc.name, &tc.input, cwd).is_some() {
+        return ReadonlyPrefetchGate::Stop;
+    }
+    if !hooks.matching(crate::hooks::PRE_TOOL_USE, Some(&tc.name)).is_empty() {
+        return ReadonlyPrefetchGate::Stop;
+    }
+    let host_control = args.interactive_control
+        && matches!(args.output_format.as_str(), "json" | "webview");
+    let spec_permission = executor
+        .registry()
+        .get(&tc.name)
+        .map(|s| s.permission.as_str())
+        .unwrap_or("write");
+    let base_policy = crate::permissions::PermissionPolicy::new_with(
+        settings.permission_mode,
+        settings.mode,
+        args.terminal,
+        args.output_format == "json",
+        &settings.default_action,
+        host_control,
+    )
+    .with_yes(args.yes)
+    .with_run_settings(settings);
+    let outside_read = (spec_permission == "read"
+        && crate::permissions::reads_outside(&tc.input, cwd, &[]))
+        || (spec_permission == "execute"
+            && crate::permissions::shell_reads_outside(
+                tc.input["command"].as_str().unwrap_or(""),
+                cwd,
+                &[],
+            ));
+    let policy = if outside_read {
+        base_policy.with_read_roots(tools::outside_read_roots(cwd, settings))
+    } else {
+        base_policy
+    };
+    if policy.evaluate(&tc.name, spec_permission, &tc.input, cwd)
+        != crate::permissions::PolicyDecision::Allow
+    {
+        return ReadonlyPrefetchGate::Stop;
+    }
+    if tools::normalize_tool_name(&tc.name) == "read_file" {
+        if let Some(hit) = executor.try_read_file_cached(cwd, &tc.input) {
+            return ReadonlyPrefetchGate::Cached(hit);
+        }
+    }
+    ReadonlyPrefetchGate::Spawn
+}
+
+/// plan/01 §3.4 (M-6): 스트림 조기 실행 대상 — 상태 없는 읽기 전용 도구 중 **프로세스 안에서
+/// 끝나는 로컬 읽기**만. `bash`(셸 실행)와 `web_fetch`·`web_search`(외부 네트워크)는 응답이 다
+/// 끝난 뒤 기존 경로로만 실행한다 — 스트림이 실패해 재시도되면 조기 실행분은 버려지는데,
+/// 그 사이 외부로 나간 요청·프로세스는 되돌릴 수 없기 때문이다.
+fn is_stream_prefetch_tool(name: &str) -> bool {
+    !matches!(
+        tools::normalize_tool_name(name).as_str(),
+        "bash" | "shell" | "powershell" | "web_fetch" | "web_search"
+    )
+}
+
+/// plan/01 §3.4 (M-6): 응답 스트림 도중 인자가 확정된 읽기 전용 도구를 미리 실행한다.
+///
+/// 앞에서부터 **끊김 없이** 조기 실행 가능한 호출만 시작한다(대기 중인 변이 도구 뒤의 읽기를
+/// 앞당기지 않는다). 시작한 작업은 스트림 시도가 실패·중단되면 이 값과 함께 버려지고(`JoinSet`
+/// drop = abort), 성공하면 [`StreamPrefetched`] 로 넘어가 최종 호출과 대조된다.
+struct StreamPrefetch<'a> {
+    executor: &'a tools::ToolExecutor,
+    hooks: &'a crate::hooks::HookExecutor,
+    settings: &'a crate::config::Settings,
+    args: &'a crate::args::CliArgs,
+    cwd: &'a Path,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    projected_counts: std::collections::HashMap<String, u32>,
+    next_index: usize,
+    blocked: bool,
+    shared_settings: Option<std::sync::Arc<crate::config::Settings>>,
+    sem: std::sync::Arc<tokio::sync::Semaphore>,
+    pending: StreamPrefetched,
+}
+
+/// 스트림 도중 시작된 조기 실행 — `index → 그때의 호출` 과 실행 중인 작업.
+#[derive(Default)]
+struct StreamPrefetched {
+    started: std::collections::HashMap<usize, (crate::provider::ToolCall, tokio::task::AbortHandle)>,
+    join_set: tokio::task::JoinSet<(usize, tools::ToolOutcome)>,
+}
+
+impl<'a> StreamPrefetch<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        executor: &'a tools::ToolExecutor,
+        hooks: &'a crate::hooks::HookExecutor,
+        settings: &'a crate::config::Settings,
+        args: &'a crate::args::CliArgs,
+        cwd: &'a Path,
+        cancel_rx: &tokio::sync::watch::Receiver<bool>,
+        existing_counts: &std::collections::HashMap<String, u32>,
+        max_concurrency: usize,
+    ) -> Self {
+        StreamPrefetch {
+            executor,
+            hooks,
+            settings,
+            args,
+            cwd,
+            cancel_rx: cancel_rx.clone(),
+            projected_counts: existing_counts.clone(),
+            next_index: 0,
+            blocked: false,
+            shared_settings: None,
+            sem: std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1))),
+            pending: StreamPrefetched::default(),
+        }
+    }
+
+    /// `ToolCallReady` 하나 — 조건이 맞으면 실행을 시작하고, 아니면 이후 호출은 모두 기존 경로로.
+    fn offer(&mut self, index: usize, call: crate::provider::ToolCall) {
+        if self.blocked || index != self.next_index || *self.cancel_rx.borrow() {
+            self.blocked = true;
+            return;
+        }
+        self.next_index += 1;
+        if !is_stream_prefetch_tool(&call.name)
+            || tools::classify_tool_concurrency(&call.name, &call.input)
+                != tools::ToolConcurrency::SafeReadOnly
+        {
+            self.blocked = true;
+            return;
+        }
+        match readonly_prefetch_gate(
+            &call,
+            self.executor,
+            self.hooks,
+            self.settings,
+            self.args,
+            self.cwd,
+            &mut self.projected_counts,
+        ) {
+            ReadonlyPrefetchGate::Stop => self.blocked = true,
+            // 캐시로 바로 답할 수 있는 읽기는 기존 경로가 같은 캐시로 처리한다.
+            ReadonlyPrefetchGate::Cached(_) => {}
+            ReadonlyPrefetchGate::Spawn => self.spawn(index, call),
+        }
+    }
+
+    fn spawn(&mut self, index: usize, call: crate::provider::ToolCall) {
+        let settings = std::sync::Arc::clone(
+            self.shared_settings
+                .get_or_insert_with(|| std::sync::Arc::new(self.settings.clone())),
+        );
+        let name = call.name.clone();
+        let input = call.input.clone();
+        let cwd = self.cwd.to_path_buf();
+        let perm = self.settings.permission_mode;
+        let sem = std::sync::Arc::clone(&self.sem);
+        let handle = self.pending.join_set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (index, tools::ToolOutcome::err("stream prefetch semaphore closed", json!({})));
+            };
+            let out = tokio::task::spawn_blocking(move || {
+                tools::execute_stateless_readonly(&name, &input, &cwd, perm, Some(&settings))
+            })
+            .await
+            .unwrap_or_else(|e| tools::ToolOutcome::err(format!("tool worker panicked: {e}"), json!({})));
+            (index, out)
+        });
+        self.pending.started.insert(index, (call, handle));
+    }
+
+    fn finish(self) -> StreamPrefetched {
+        self.pending
+    }
+}
+
+impl StreamPrefetched {
+    fn is_empty(&self) -> bool {
+        self.started.is_empty()
+    }
+
+    /// 최종 호출과 대조해 결과를 모은다. 같은 자리의 호출이 id·이름·입력까지 **똑같을 때만**
+    /// 쓰고, 다르면 그 작업을 취소하고 버린다(기존 경로가 최종 호출로 다시 실행한다).
+    /// 반환: `(index → 결과, 대기 중 사용자 중단 여부)`.
+    async fn collect(
+        self,
+        final_calls: &[crate::provider::ToolCall],
+        control_file: &Path,
+        cancel_tx: &tokio::sync::watch::Sender<bool>,
+        cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    ) -> (std::collections::HashMap<usize, tools::ToolOutcome>, bool) {
+        // 대기 중에도 조종 파일의 중단 요청을 본다 (병렬 배치 선실행과 같은 방식).
+        let poll_ctl = control_file.to_path_buf();
+        let poll_tx = cancel_tx.clone();
+        let abort_poller = tokio::spawn(async move {
+            loop {
+                if control::has_pending_abort(&poll_ctl) {
+                    let _ = poll_tx.send(true);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let res = self.collect_inner(final_calls, cancel_rx).await;
+        abort_poller.abort();
+        res
+    }
+
+    async fn collect_inner(
+        mut self,
+        final_calls: &[crate::provider::ToolCall],
+        cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    ) -> (std::collections::HashMap<usize, tools::ToolOutcome>, bool) {
+        let mut keep = std::collections::HashSet::new();
+        for (index, (call, handle)) in &self.started {
+            let same = final_calls.get(*index).is_some_and(|f| {
+                f.id == call.id && f.name == call.name && f.input == call.input
+            });
+            if same {
+                keep.insert(*index);
+            } else {
+                handle.abort();
+            }
+        }
+        let mut results = std::collections::HashMap::new();
+        let mut rx = cancel_rx.clone();
+        loop {
+            if *rx.borrow_and_update() {
+                self.join_set.abort_all();
+                return (results, true);
+            }
+            tokio::select! {
+                next = self.join_set.join_next() => match next {
+                    Some(Ok((index, out))) => {
+                        if keep.contains(&index) {
+                            results.insert(index, out);
+                        }
+                    }
+                    Some(Err(_)) => {}
+                    None => break,
+                },
+                _ = async {
+                    if rx.wait_for(|v| *v).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    self.join_set.abort_all();
+                    return (results, true);
+                }
+            }
+        }
+        (results, false)
+    }
+}
+
 /// plan/01 §3.2: 연속된 `ExecutionBatch::Parallel` 구간 중 정책이 즉시 `Allow`이고
 /// `PRE_TOOL_USE` 훅·작업공간 실행 승인·호출 상한에 걸리지 않는 순수 읽기 전용 도구들을
 /// `tokio::task::JoinSet` + `Semaphore(max_concurrency)`로 병렬 선실행한다.
@@ -5833,71 +6453,18 @@ async fn prefetch_readonly_batch(
     max_concurrency: usize,
 ) -> (std::collections::HashMap<usize, (tools::ToolOutcome, bool)>, bool) {
     let mut results = std::collections::HashMap::new();
-    let host_control = args.interactive_control
-        && matches!(args.output_format.as_str(), "json" | "webview");
-    let json_output = args.output_format == "json";
     let mut projected_counts = existing_counts.clone();
     let mut cached_hits: Vec<(usize, tools::ToolOutcome)> = Vec::new();
     let mut to_spawn: Vec<usize> = Vec::new();
 
+    // 선행 호출이 승인/훅/상한에 걸리면 그 뒤의 외부 네트워크·셸 호출을 미리 실행하면 안 되므로
+    // 중단 없이 즉시 허용되는 앞쪽 접두사만 병렬 선실행한다.
     for &idx in batch_indices {
-        let tc = &tool_calls[idx];
-        let count = projected_counts.entry(tc.name.clone()).or_insert(0);
-        *count += 1;
-        let cap = tool_cap_for_name(settings, &tc.name);
-        // 선행 호출이 승인/훅/상한에 걸리면 그 뒤의 외부 네트워크·셸 호출을 미리 실행하면 안 되므로
-        // 중단 없이 즉시 허용되는 앞쪽 접두사만 병렬 선실행한다.
-        if *count > cap {
-            break;
+        match readonly_prefetch_gate(&tool_calls[idx], executor, hooks, settings, args, cwd, &mut projected_counts) {
+            ReadonlyPrefetchGate::Stop => break,
+            ReadonlyPrefetchGate::Cached(hit) => cached_hits.push((idx, hit)),
+            ReadonlyPrefetchGate::Spawn => to_spawn.push(idx),
         }
-        if !is_parallel_stateless_readonly_tool(&tc.name, &tc.input, settings.permission_mode) {
-            break;
-        }
-        if executor.exec_item(&tc.name, &tc.input, cwd).is_some() {
-            break;
-        }
-        if !hooks.matching(crate::hooks::PRE_TOOL_USE, Some(&tc.name)).is_empty() {
-            break;
-        }
-        let spec_permission = executor
-            .registry()
-            .get(&tc.name)
-            .map(|s| s.permission.as_str())
-            .unwrap_or("write");
-        let base_policy = crate::permissions::PermissionPolicy::new_with(
-            settings.permission_mode,
-            settings.mode,
-            args.terminal,
-            json_output,
-            &settings.default_action,
-            host_control,
-        )
-        .with_yes(args.yes);
-        let outside_read = (spec_permission == "read"
-            && crate::permissions::reads_outside(&tc.input, cwd, &[]))
-            || (spec_permission == "execute"
-                && crate::permissions::shell_reads_outside(
-                    tc.input["command"].as_str().unwrap_or(""),
-                    cwd,
-                    &[],
-                ));
-        let policy = if outside_read {
-            base_policy.with_read_roots(tools::outside_read_roots(cwd, settings))
-        } else {
-            base_policy
-        };
-        if policy.evaluate(&tc.name, spec_permission, &tc.input, cwd)
-            != crate::permissions::PolicyDecision::Allow
-        {
-            break;
-        }
-        if tools::normalize_tool_name(&tc.name) == "read_file" {
-            if let Some(hit) = executor.try_read_file_cached(cwd, &tc.input) {
-                cached_hits.push((idx, hit));
-                continue;
-            }
-        }
-        to_spawn.push(idx);
     }
 
     // 실제 병렬 스폰 대상이 2건 미만이면 오버헤드 없이 기존 순차 경로를 그대로 탄다(단, 캐시 히트는 활용 가능).
@@ -6055,6 +6622,9 @@ fn fill_missing_aborted_tool_responses(
 /// 단일 sub-agent 실행 — 원본 `SubagentRunner`(delegate_task, `BUG-026`).
 ///
 /// 작업공간 도구를 최대 12턴 실행하고 `PermissionPolicy`를 준수한 뒤 최종 텍스트를 반환한다.
+/// 하위 에이전트가 빈 응답 복구(3회) 뒤에도 최종 텍스트를 내지 않았을 때 상위에 올리는 문구.
+const SUBAGENT_EMPTY_REPORT: &str = "[sub-agent returned no final text after 3 empty-response recovery attempts]";
+
 pub async fn run_subagent(
     settings: &Settings,
     cwd: &Path,
@@ -6083,6 +6653,7 @@ pub async fn run_subagent(
         &settings.default_action,
         false,
     )
+    .with_run_settings(settings)
     .with_read_roots(tools::outside_read_roots(cwd, settings));
     let mut history: Vec<Value> = vec![
         json!({
@@ -6102,6 +6673,7 @@ pub async fn run_subagent(
         }
     };
     let mut final_text = String::new();
+    let mut empty_recoveries = 0u32;
     for _ in 0..12 {
         if *cancel_rx.borrow() {
             final_text = "[중단됨]".to_string();
@@ -6109,6 +6681,25 @@ pub async fn run_subagent(
         }
         let turn = provider.chat(&history, &sub_tools, &cancel_rx).await?;
         if turn.tool_calls.is_empty() {
+            // 사고(reasoning)만 내고 본문을 비운 응답 — 메인 루프의 "Empty Response Recovery" 와 같은 규칙으로
+            // 다시 요청한다. 그대로 두면 빈 문자열이 `completed` 로 상위에 올라가 위임 결과가 사라진다.
+            if turn.text.trim().is_empty() {
+                if empty_recoveries < 3 {
+                    empty_recoveries += 1;
+                    if history.last().and_then(|m| m["role"].as_str()) != Some("assistant") {
+                        history.push(json!({ "role": "assistant", "content": "" }));
+                    }
+                    history.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "[Empty Response Recovery] attempt {empty_recoveries}/3: Your last response was empty. Continue and complete the task with tool calls or a complete final answer."
+                        ),
+                    }));
+                    continue;
+                }
+                final_text = SUBAGENT_EMPTY_REPORT.to_string();
+                break;
+            }
             final_text = turn.text;
             break;
         }
@@ -6373,14 +6964,11 @@ fn is_critical(name: &str, input: &Value) -> bool {
 
 /// 세션 파일에서 이 작업공간의 대화 이력을 읽는다.
 fn load_history(session_file: &Path) -> Vec<Value> {
-    let raw = match std::fs::read_to_string(session_file) {
-        Ok(r) => r,
-        Err(_) => return vec![],
-    };
-    let v: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => return vec![],
-    };
+    if !session_file.is_file() {
+        return vec![];
+    }
+    // BOM 을 허용하고, 손상됐으면 백업과 안내를 남긴다 — 말없이 새 대화가 되면 안 된다.
+    let v = crate::session::read_store(session_file);
     // **활성 대화**를 잇는다 — `ui-session new|load` 가 고른 것, 없으면 마지막.
     let mut msgs = crate::session::active_index(&v)
         .and_then(|i| v["conversations"][i]["messages"].as_array().cloned())
@@ -6506,7 +7094,7 @@ async fn save_history_delta(
         Some(cached) => cached,
         None => {
             let raw = std::fs::read_to_string(session_file).ok();
-            let parsed: Option<Value> = raw.as_ref().and_then(|r| serde_json::from_str(r).ok());
+            let parsed: Option<Value> = raw.as_ref().and_then(|r| serde_json::from_str(r.trim_start_matches('\u{feff}')).ok());
             let mut v: Value = parsed.unwrap_or(Value::Null);
             if !v.is_object() {
                 if let Some(r) = raw.as_ref() {
@@ -6582,7 +7170,7 @@ async fn save_history_delta(
         convs.push(rec);
     }
     let s = serde_json::to_string_pretty(&v)?;
-    if let Err(e) = std::fs::write(session_file, s) {
+    if let Err(e) = crate::storage::atomic_write(session_file, s.as_bytes()) {
         eprintln!("connect-engine: 세션 저장 실패 ({}): {e}", session_file.display());
         session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
         anyhow::bail!("세션 저장 실패 ({}): {e}", session_file.display());
@@ -6640,12 +7228,35 @@ async fn replace_session_history(
     saved_cursor: &mut usize,
     workspace: Option<&Path>,
 ) -> anyhow::Result<()> {
+    write_session_history(session_file, run_id, history, saved_cursor, workspace, false).await
+}
+
+/// 압축 결과를 저장한다 — 모델에 보낼 `messages` 만 줄이고, 지금까지의 대화는 `archived` 에 남긴다
+/// (35차 BUG-005: 예전에는 덮어써서 재시작하면 옛 대화가 영구히 사라졌다).
+async fn compact_session_history(
+    session_file: &Path,
+    run_id: &str,
+    history: &[Value],
+    saved_cursor: &mut usize,
+    workspace: Option<&Path>,
+) -> anyhow::Result<()> {
+    write_session_history(session_file, run_id, history, saved_cursor, workspace, true).await
+}
+
+async fn write_session_history(
+    session_file: &Path,
+    run_id: &str,
+    history: &[Value],
+    saved_cursor: &mut usize,
+    workspace: Option<&Path>,
+    compacted: bool,
+) -> anyhow::Result<()> {
     if let Some(parent) = session_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let _lock = SessionFileLock::acquire(session_file).await;
     let raw = std::fs::read_to_string(session_file).ok();
-    let parsed: Option<Value> = raw.as_ref().and_then(|r| serde_json::from_str(r).ok());
+    let parsed: Option<Value> = raw.as_ref().and_then(|r| serde_json::from_str(r.trim_start_matches('\u{feff}')).ok());
     let mut v: Value = parsed.filter(|x| x.is_object()).unwrap_or_else(|| json!({ "conversations": [] }));
     let body = &history[leading_system_count(history)..];
     let ws_str = workspace.map(|p| p.to_string_lossy().into_owned());
@@ -6657,6 +7268,11 @@ async fn replace_session_history(
     if let Some(last) = active.and_then(|i| convs.get_mut(i)) {
         if last.is_object() {
             last["updatedAt"] = json!(chrono_now());
+            if compacted {
+                crate::session::archive_before_compaction(last, body.len());
+            } else {
+                crate::session::clamp_archive_coverage(last, body.len());
+            }
             last["messages"] = Value::Array(body.to_vec());
             if let Some(ref ws) = ws_str {
                 if last.get("workspaceRoot").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
@@ -6677,7 +7293,7 @@ async fn replace_session_history(
         convs.push(rec);
     }
     let s = serde_json::to_string_pretty(&v)?;
-    if let Err(e) = std::fs::write(session_file, s) {
+    if let Err(e) = crate::storage::atomic_write(session_file, s.as_bytes()) {
         session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
         return Err(e.into());
     }
@@ -7085,6 +7701,15 @@ async fn run_workflow_with_settings(
         "ccg" => crate::omc::slash_ccg(cwd, settings.permission_mode.as_str(), &settings.raw, raw_args),
         "skill" => crate::omc::slash_skill(cwd, settings.permission_mode.as_str(), raw_args),
         // 원본 v1.8.2~v1.8.5 추가 슬래시 명령 3종 (/rename · /storage · /addons).
+        "new" => {
+            let sf = session_file
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| crate::session::default_session_file(&Some(cwd.to_path_buf())));
+            match crate::session::start_new_conversation(&sf) {
+                Ok(id) => json!({ "ok": true, "kind": "text", "conversationId": id, "text": "새 대화를 시작했습니다. 이전 대화는 목록(`sessions list`)에 남아 있습니다." }),
+                Err(e) => json!({ "ok": false, "kind": "error", "message": format!("새 대화를 시작하지 못했습니다: {e}") }),
+            }
+        }
         "rename" => {
             if raw_args.is_empty() {
                 json!({
@@ -7762,7 +8387,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(res, PermissionDecision::Denied);
+        assert_eq!(res, PermissionDecision::Unanswered("timeout"));
 
         // allow_for_run = true -> non-critical write_file / edit_file / guarded delete allowed immediately
         allow_for_run = true;
@@ -7993,7 +8618,7 @@ pub(crate) mod tests {
         .expect("must not block for the full 20s timeout")
         .unwrap();
         let elapsed = started.elapsed();
-        assert_eq!(decision, PermissionDecision::Denied);
+        assert_eq!(decision, PermissionDecision::Unanswered("nobody"));
         assert!(
             elapsed < Duration::from_secs(5),
             "20초 상한을 기다리지 않고 바로 결정했어야 한다 — 실제: {elapsed:?}"
@@ -8368,6 +8993,59 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn qa34_run_subagent_recovers_from_an_empty_final_response() {
+        // 실서버(34차): 사고만 내고 본문을 비운 응답이 그대로 `completed` + 빈 message 로 올라갔다.
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-subagent-empty-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_text_turn("", "stop"),
+            sse_text_turn("note first line: delegate-target-line-1", "stop"),
+        ])
+        .await;
+        let mut settings = Settings::default();
+        settings.engine = crate::config::EngineId::OpenaiCompat;
+        settings.base_url = base_url;
+        settings.model = "mock-gpt".into();
+        let result = run_subagent(&settings, &dir, "read note.txt", None).await.unwrap();
+        assert_eq!(result, "note first line: delegate-target-line-1");
+        let reqs = reqs.lock().await;
+        assert_eq!(reqs.len(), 2, "one empty answer must trigger exactly one recovery request");
+        let last_user = reqs[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .map(|m| m["content"].as_str().unwrap_or("").to_string())
+            .unwrap_or_default();
+        assert!(last_user.contains("[Empty Response Recovery] attempt 1/3"), "{last_user}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qa34_run_subagent_reports_an_explicit_marker_when_every_recovery_stays_empty() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-subagent-empty-all-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_text_turn("", "stop"),
+            sse_text_turn("", "stop"),
+            sse_text_turn("", "stop"),
+            sse_text_turn("", "stop"),
+        ])
+        .await;
+        let mut settings = Settings::default();
+        settings.engine = crate::config::EngineId::OpenaiCompat;
+        settings.base_url = base_url;
+        settings.model = "mock-gpt".into();
+        let result = run_subagent(&settings, &dir, "read note.txt", None).await.unwrap();
+        assert_eq!(result, SUBAGENT_EMPTY_REPORT);
+        assert_eq!(reqs.lock().await.len(), 4, "1 original request + 3 recoveries, never more");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn make_test_args(dir: &std::path::Path, prompt: &str, base_url: &str, extra_cfg: Value) -> crate::args::CliArgs {
         let cfg_path = dir.join("config.json");
         let mut cfg = json!({
@@ -8394,6 +9072,400 @@ pub(crate) mod tests {
         args.memory_log_disabled = true;
         args.allow_unlisted_model = true;
         args
+    }
+
+    /// M-6 시험용 — 응답 조각을 시간 간격을 두고 보내는 SSE 서버. 요청마다 다음 대본을 쓴다.
+    #[derive(Clone)]
+    enum PacedStep {
+        Send(String),
+        Sleep(u64),
+        /// 응답 도중 작업 폴더 파일을 바꾼다 — 읽기가 "언제" 실행됐는지를 결과로 드러낸다.
+        Write(std::path::PathBuf, String),
+        /// `[DONE]` 없이 연결을 끊는다(스트림 중간 실패).
+        Close,
+    }
+
+    async fn spawn_paced_sse_server(
+        scripts: Vec<Vec<PacedStep>>,
+    ) -> (String, std::sync::Arc<tokio::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let recorded = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rec_clone = recorded.clone();
+        let queue = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::from(scripts)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let rec = rec_clone.clone();
+                let q = queue.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut buf).await else { return };
+                        if n == 0 { return; }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut buf).await else { return };
+                        if n == 0 { break; }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let body = &raw[header_end..(header_end + content_len).min(raw.len())];
+                    let Ok(req_json) = serde_json::from_slice::<Value>(body) else {
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+                        return;
+                    };
+                    rec.lock().await.push(req_json);
+                    let steps = q.lock().await.pop_front().unwrap_or_else(|| {
+                        vec![PacedStep::Send(sse_text_turn("fallback", "stop"))]
+                    });
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                        .await;
+                    for step in steps {
+                        match step {
+                            PacedStep::Send(s) => {
+                                let _ = sock.write_all(s.as_bytes()).await;
+                                let _ = sock.flush().await;
+                            }
+                            PacedStep::Sleep(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                            PacedStep::Write(p, c) => std::fs::write(p, c).unwrap(),
+                            PacedStep::Close => break,
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}/v1", addr.port()), recorded)
+    }
+
+    /// OpenAI 스트림 조각 — `index` 번째 도구 호출(인자 통째로).
+    fn sse_tool_call_chunk(index: usize, id: &str, name: &str, input: Value) -> String {
+        let chunk = json!({
+            "id": "1",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": index,
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": input.to_string() }
+                    }]
+                }
+            }]
+        });
+        format!("data: {chunk}\n\n")
+    }
+
+    fn sse_tool_calls_end() -> String {
+        let chunk = json!({ "id": "1", "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] });
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    }
+
+    /// 두 번째 요청에 실린 `tool_call_id → 내용` (호출 순서 그대로).
+    fn tool_results_in(req: &Value) -> Vec<(String, String)> {
+        req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| {
+                (
+                    m["tool_call_id"].as_str().unwrap_or("").to_string(),
+                    m["content"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// 첫 호출 a.txt 의 인자가 확정된 뒤(둘째 호출 시작) 응답이 끝나기 **전에** 서버가 a.txt 를
+    /// 바꾼다 — 조기 실행이면 바뀌기 전 내용, 기존 경로면 바뀐 뒤 내용이 모델로 돌아간다.
+    fn m6_two_reads_with_midstream_rewrite(dir: &std::path::Path) -> Vec<PacedStep> {
+        vec![
+            PacedStep::Send(sse_tool_call_chunk(0, "c1", "read_file", json!({ "path": "a.txt" }))),
+            PacedStep::Send(sse_tool_call_chunk(1, "c2", "read_file", json!({ "path": "b.txt" }))),
+            PacedStep::Sleep(400),
+            PacedStep::Write(dir.join("a.txt"), "AFTER-A".into()),
+            PacedStep::Sleep(200),
+            PacedStep::Send(sse_tool_calls_end()),
+        ]
+    }
+
+    /// M-6 (a)(c): 응답 스트림 도중 확정된 읽기 전용 호출은 응답이 끝나기 전에 실행되고,
+    /// 모델로 돌아가는 tool 결과는 원래 호출 순서를 지킨다.
+    #[tokio::test]
+    async fn m6_a_streamed_read_starts_before_the_response_ends_and_keeps_call_order() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-m6-a-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "BEFORE-A").unwrap();
+        std::fs::write(dir.join("b.txt"), "CONTENT-B").unwrap();
+        let (base_url, reqs) = spawn_paced_sse_server(vec![
+            m6_two_reads_with_midstream_rewrite(&dir),
+            vec![PacedStep::Send(sse_text_turn("done", "stop"))],
+        ])
+        .await;
+        let args = make_test_args(
+            &dir,
+            "read both",
+            &base_url,
+            json!({ "contextTokens": 32768, "compaction": { "llmSummary": false } }),
+        );
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 2, "one tool turn + one answer turn");
+        let results = tool_results_in(&captured[1]);
+        assert_eq!(
+            results.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec!["c1", "c2"],
+            "tool results must follow the model's call order"
+        );
+        assert!(
+            results[0].1.contains("BEFORE-A") && !results[0].1.contains("AFTER-A"),
+            "a.txt must have been read while the response was still streaming: {}",
+            results[0].1
+        );
+        assert!(results[1].1.contains("CONTENT-B"), "second read intact: {}", results[1].1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M-6 (g): `runtime.streamingToolPrefetch: false` 면 예전처럼 응답이 끝난 뒤에 실행한다.
+    #[tokio::test]
+    async fn m6_g_disabling_streaming_prefetch_keeps_the_old_after_stream_timing() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-m6-g-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "BEFORE-A").unwrap();
+        std::fs::write(dir.join("b.txt"), "CONTENT-B").unwrap();
+        let (base_url, reqs) = spawn_paced_sse_server(vec![
+            m6_two_reads_with_midstream_rewrite(&dir),
+            vec![PacedStep::Send(sse_text_turn("done", "stop"))],
+        ])
+        .await;
+        let args = make_test_args(
+            &dir,
+            "read both",
+            &base_url,
+            json!({
+                "contextTokens": 32768,
+                "compaction": { "llmSummary": false },
+                "runtime": { "streamingToolPrefetch": false },
+            }),
+        );
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        let results = tool_results_in(&captured[1]);
+        assert_eq!(results.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["c1", "c2"]);
+        assert!(results[0].1.contains("AFTER-A"), "disabled: read runs after the stream ends: {}", results[0].1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M-6 (b): 변이 도구가 앞에 있으면 그 뒤의 읽기는 앞당기지 않는다(쓰기 결과를 봐야 한다).
+    #[tokio::test]
+    async fn m6_b_a_write_before_a_read_keeps_the_read_after_the_stream() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-m6-b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "BEFORE-A").unwrap();
+        std::fs::write(dir.join("b.txt"), "CONTENT-B").unwrap();
+        let (base_url, reqs) = spawn_paced_sse_server(vec![
+            vec![
+                PacedStep::Send(sse_tool_call_chunk(
+                    0,
+                    "w1",
+                    "write_file",
+                    json!({ "path": "c.txt", "content": "WRITTEN" }),
+                )),
+                PacedStep::Send(sse_tool_call_chunk(1, "c1", "read_file", json!({ "path": "a.txt" }))),
+                PacedStep::Send(sse_tool_call_chunk(2, "c2", "read_file", json!({ "path": "b.txt" }))),
+                PacedStep::Sleep(400),
+                PacedStep::Write(dir.join("a.txt"), "AFTER-A".into()),
+                PacedStep::Sleep(200),
+                PacedStep::Send(sse_tool_calls_end()),
+            ],
+            vec![PacedStep::Send(sse_text_turn("done", "stop"))],
+        ])
+        .await;
+        let args = make_test_args(
+            &dir,
+            "write then read",
+            &base_url,
+            json!({ "contextTokens": 32768, "compaction": { "llmSummary": false } }),
+        );
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        let results = tool_results_in(&captured[1]);
+        assert_eq!(results.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["w1", "c1", "c2"]);
+        assert!(results[1].1.contains("AFTER-A"), "a read behind a write must not be prefetched: {}", results[1].1);
+        assert_eq!(std::fs::read_to_string(dir.join("c.txt")).unwrap(), "WRITTEN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M-6 (d): 스트림이 중간에 끊겨 재시도되면 그 시도에서 앞당긴 결과는 버리고, 히스토리에는
+    /// 재시도 응답의 호출에 대한 결과만 한 번씩 남는다.
+    #[tokio::test]
+    async fn m6_d_a_broken_stream_discards_its_prefetch_and_the_retry_answers_once() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-m6-d-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "BEFORE-A").unwrap();
+        std::fs::write(dir.join("b.txt"), "CONTENT-B").unwrap();
+        let (base_url, reqs) = spawn_paced_sse_server(vec![
+            // 시도 1: a.txt 를 앞당겨 읽은 뒤(BEFORE) 파일을 바꾸고 [DONE] 없이 끊는다.
+            vec![
+                PacedStep::Send(sse_tool_call_chunk(0, "c1", "read_file", json!({ "path": "a.txt" }))),
+                PacedStep::Send(sse_tool_call_chunk(1, "c2", "read_file", json!({ "path": "b.txt" }))),
+                PacedStep::Sleep(300),
+                PacedStep::Write(dir.join("a.txt"), "AFTER-A".into()),
+                PacedStep::Close,
+            ],
+            // 시도 2: 같은 호출을 온전히 보낸다.
+            vec![
+                PacedStep::Send(sse_tool_call_chunk(0, "c1", "read_file", json!({ "path": "a.txt" }))),
+                PacedStep::Send(sse_tool_call_chunk(1, "c2", "read_file", json!({ "path": "b.txt" }))),
+                PacedStep::Send(sse_tool_calls_end()),
+            ],
+            vec![PacedStep::Send(sse_text_turn("done", "stop"))],
+        ])
+        .await;
+        let args = make_test_args(
+            &dir,
+            "read both",
+            &base_url,
+            json!({ "contextTokens": 32768, "compaction": { "llmSummary": false } }),
+        );
+        run_command(&args).await.unwrap();
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 3, "broken attempt + retry + answer");
+        let results = tool_results_in(&captured[2]);
+        assert_eq!(
+            results.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec!["c1", "c2"],
+            "each call answered exactly once, in order"
+        );
+        assert!(
+            results[0].1.contains("AFTER-A"),
+            "the broken attempt's early read must be discarded: {}",
+            results[0].1
+        );
+        let asst_with_calls = captured[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant" && m.get("tool_calls").is_some())
+            .count();
+        assert_eq!(asst_with_calls, 1, "no leftover assistant tool_calls from the broken attempt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn m6_prefetch_fixture(
+        dir: &std::path::Path,
+    ) -> (tools::ToolExecutor, crate::hooks::HookExecutor, crate::config::Settings, crate::args::CliArgs) {
+        let settings = crate::config::Settings::default();
+        let executor = tools::ToolExecutor::new("m6-test").with_settings(settings.clone());
+        let hooks = crate::hooks::HookExecutor::load_with_settings(dir, &settings);
+        let mut args = crate::args::CliArgs::parse(&["run".into(), "x".into()]).unwrap();
+        args.yes = true;
+        args.output_format = "json".into();
+        (executor, hooks, settings, args)
+    }
+
+    fn m6_call(id: &str, name: &str, input: Value) -> crate::provider::ToolCall {
+        crate::provider::ToolCall { id: id.into(), name: name.into(), input }
+    }
+
+    /// M-6 (b)(d): 조기 실행 판정 — 앞에서부터 끊김 없이만 시작하고, 최종 호출과 다르면 버린다.
+    #[tokio::test]
+    async fn m6_stream_prefetch_starts_only_an_unbroken_prefix_and_discards_mismatches() {
+        let dir = std::env::temp_dir().join(format!("connect-m6-unit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "AAA").unwrap();
+        std::fs::write(dir.join("b.txt"), "BBB").unwrap();
+        let (executor, hooks, settings, args) = m6_prefetch_fixture(&dir);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let counts = std::collections::HashMap::new();
+        let mut pf = StreamPrefetch::new(&executor, &hooks, &settings, &args, &dir, &cancel_rx, &counts, 4);
+        let a = m6_call("c1", "read_file", json!({ "path": "a.txt" }));
+        let w = m6_call("w1", "write_file", json!({ "path": "x.txt", "content": "x" }));
+        let b = m6_call("c2", "read_file", json!({ "path": "b.txt" }));
+        pf.offer(0, a.clone());
+        pf.offer(1, w.clone());
+        pf.offer(2, b.clone());
+        let pending = pf.finish();
+        let mut started: Vec<usize> = pending.started.keys().copied().collect();
+        started.sort();
+        assert_eq!(started, vec![0], "only the read before the write may start early");
+        let control = dir.join("control.json");
+        let (results, aborted) = pending.collect(&[a.clone(), w, b], &control, &cancel_tx, &cancel_rx).await;
+        assert!(!aborted);
+        assert!(results[&0].ok && results[&0].result.to_string().contains("AAA"), "{:?}", results[&0].result);
+
+        // 최종 호출의 입력이 달라졌으면 조기 실행 결과는 쓰지 않는다.
+        let mut pf = StreamPrefetch::new(&executor, &hooks, &settings, &args, &dir, &cancel_rx, &counts, 4);
+        pf.offer(0, a);
+        let changed = m6_call("c1", "read_file", json!({ "path": "b.txt" }));
+        let (results, _) = pf.finish().collect(&[changed], &control, &cancel_tx, &cancel_rx).await;
+        assert!(results.is_empty(), "a mismatched final call must not reuse the early result");
+
+        // 순서가 건너뛰면(앞 호출의 신호가 없으면) 아무것도 앞당기지 않는다.
+        let mut pf = StreamPrefetch::new(&executor, &hooks, &settings, &args, &dir, &cancel_rx, &counts, 4);
+        pf.offer(1, m6_call("c2", "read_file", json!({ "path": "b.txt" })));
+        assert!(pf.finish().is_empty());
+
+        // bash · 외부 네트워크 도구는 스트림 도중 실행하지 않는다.
+        let mut pf = StreamPrefetch::new(&executor, &hooks, &settings, &args, &dir, &cancel_rx, &counts, 4);
+        pf.offer(0, m6_call("s1", "bash", json!({ "command": "git status" })));
+        assert!(pf.finish().is_empty(), "bash stays on the after-stream path");
+        let mut pf = StreamPrefetch::new(&executor, &hooks, &settings, &args, &dir, &cancel_rx, &counts, 4);
+        pf.offer(0, m6_call("f1", "web_fetch", json!({ "url": "https://example.invalid/" })));
+        assert!(pf.finish().is_empty(), "network tools stay on the after-stream path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M-6 (e): 사용자 중단 — 중단 뒤에는 새로 시작하지 않고, 거두는 중이면 즉시 중단으로 끝난다.
+    #[tokio::test]
+    async fn m6_e_abort_stops_new_prefetch_and_collect_returns_promptly() {
+        let dir = std::env::temp_dir().join(format!("connect-m6-e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "AAA").unwrap();
+        let (executor, hooks, settings, args) = m6_prefetch_fixture(&dir);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let counts = std::collections::HashMap::new();
+        let a = m6_call("c1", "read_file", json!({ "path": "a.txt" }));
+        let mut pf = StreamPrefetch::new(&executor, &hooks, &settings, &args, &dir, &cancel_rx, &counts, 4);
+        pf.offer(0, a.clone());
+        let _ = cancel_tx.send(true);
+        pf.offer(1, m6_call("c2", "read_file", json!({ "path": "a.txt" })));
+        let pending = pf.finish();
+        assert!(!pending.started.contains_key(&1), "nothing new starts after an abort");
+        let control = dir.join("control.json");
+        let started = std::time::Instant::now();
+        let (results, aborted) =
+            pending.collect(&[a, m6_call("c2", "read_file", json!({ "path": "a.txt" }))], &control, &cancel_tx, &cancel_rx).await;
+        assert!(aborted, "collect must report the abort");
+        assert!(results.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1), "abort must not wait for the tools");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -8478,8 +9550,10 @@ pub(crate) mod tests {
             &dir,
             &big_prompt,
             &base_url,
+            // 이 시험은 도구 루프 복구가 대상 — 압축용 LLM 요약 요청이 스크립트 턴을 먹지 않게 끈다.
             json!({
                 "contextWindow": { "maxTokens": 8000, "compactAtTokens": 1500 },
+                "compaction": { "llmSummary": false },
                 "maxTokens": 4096
             }),
         );
@@ -8566,7 +9640,7 @@ pub(crate) mod tests {
 
         let session_file = dir.join("session.json");
         let raw = std::fs::read_to_string(&session_file).unwrap_or_default();
-        assert!(!raw.contains("XXXXXXXXXX"), "the oversized blocked prompt must not remain stuck in the session");
+        assert!(!raw.contains("XXXXXXXXXX"), "the oversized blocked prompt must not remain stuck in the session: {}", raw.chars().take(400).collect::<String>().replace("XXXXXXXX", "X…"));
 
         RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
         let ok_sse = "data: {\"id\":\"1\",\"model\":\"mock-gpt\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi there\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
@@ -9105,6 +10179,64 @@ pub(crate) mod tests {
         }
     }
 
+    /// plan/08 P-8: 포그라운드 위임은 호출한 Tokio 워커를 점유하지 않고(워커 1개에서도 다른 태스크가
+    /// 계속 돈다), 하위 에이전트가 모델을 기다리는 중 취소하면 즉시 실패 결과로 끝난다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn p8_delegate_awaits_on_the_runtime_without_pinning_the_worker_and_cancels_promptly() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let _delegate_guard = crate::tools::tests::DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::tools::set_delegate_runner(None);
+        let dir = std::env::temp_dir().join(format!("connect-p8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) =
+            spawn_scripted_sse_server(vec![format!("DELAY_MS:30000\n{}", sse_text_turn("late", "stop"))]).await;
+        let mut settings = Settings::default();
+        settings.base_url = base_url;
+        settings.model = "mock-model".into();
+
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_c = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ticks_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let reqs_c = reqs.clone();
+        let canceller = tokio::spawn(async move {
+            for _ in 0..400 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if !reqs_c.lock().await.is_empty() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let _ = cancel_tx.send(true);
+            std::time::Instant::now()
+        });
+        let input = json!({ "title": "slow", "prompt": "take your time" });
+        let out = tokio::time::timeout(
+            Duration::from_secs(30),
+            tools::dispatch_delegate_task_async(&input, &dir, Some(&settings), Some(cancel_rx)),
+        )
+        .await
+        .expect("delegate must end after cancel");
+        let ended = std::time::Instant::now();
+        let cancelled_at = canceller.await.unwrap();
+        ticker.abort();
+
+        assert!(!reqs.lock().await.is_empty(), "the sub-agent must have called the model");
+        assert!(ended.saturating_duration_since(cancelled_at) < Duration::from_secs(5), "cancel must end the delegate promptly");
+        assert!(!out.ok, "a cancelled delegate is not a success: {}", out.message);
+        assert!(
+            ticks.load(std::sync::atomic::Ordering::SeqCst) >= 20,
+            "the single runtime worker must stay free while the sub-agent waits (ticks={})",
+            ticks.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// RC5-5(실행 QA 5차): `/skill` · `/hooks` 는 이번 실행의 권한 모드(`--permission-mode` ·
     /// `--config`)를 따른다 — 기본 설정 파일을 다시 읽어 readOnly 를 놓치지 않는다.
     #[tokio::test]
@@ -9508,5 +10640,82 @@ pub(crate) mod tests {
             tool_msg["content"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod qa35_history_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_request_stays_in_history_without_stacking_user_turns() {
+        let mut history = vec![
+            json!({ "role": "system", "content": "s" }),
+            json!({ "role": "user", "content": "원래 요청" }),
+        ];
+        note_unanswered_request(&mut history, "", "HTTP 500");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1]["content"], "원래 요청");
+        assert_eq!(history[2]["role"], "assistant");
+        assert!(history[2]["content"].as_str().unwrap().contains("HTTP 500"));
+        // 이미 답이 달린 이력에는 아무것도 더하지 않는다.
+        note_unanswered_request(&mut history, "", "again");
+        assert_eq!(history.len(), 3);
+    }
+
+    #[test]
+    fn the_summary_card_is_closed_for_success_failure_and_cancel() {
+        let secs = Duration::from_secs(3);
+        assert_eq!(compact_summary_closing(true, false, secs)["event"]["status"], "done");
+        let cancelled = compact_summary_closing(false, true, secs);
+        assert_eq!(cancelled["event"]["status"], "failed");
+        assert!(cancelled["event"]["title"].as_str().unwrap().contains("취소"));
+        assert!(compact_summary_closing(false, false, secs)["event"]["title"].as_str().unwrap().contains("실패"));
+    }
+
+    #[tokio::test]
+    async fn a_run_mode_network_request_with_nobody_to_answer_is_refused_at_once() {
+        let dir = std::env::temp_dir().join(format!("cc-qa35-net-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::default();
+        settings.mode = crate::config::RunMode::Run;
+        settings.default_action = "deny".into();
+        let mut renderer = WebviewRenderer::new(&settings, &None);
+        let tc = ToolCall { id: "n1".into(), name: "web_fetch".into(), input: json!({ "url": "https://example.com" }) };
+        let mut trust = crate::trust::TrustStore::load(&dir);
+        let mut allow = false;
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _rx) = tokio::sync::watch::channel(false);
+        let started = std::time::Instant::now();
+        let decision = tokio::time::timeout(
+            Duration::from_secs(5),
+            check_permission(
+                &mut renderer, &dir.join("control.json"), &settings, &tc, &tc.input, &mut trust, &mut allow, &dir,
+                false, false, true, &Some("network".into()), false, &mut queue, &cancel_tx,
+            ),
+        )
+        .await
+        .expect("must not wait for an answer nobody can give")
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(decision, PermissionDecision::PolicyDenied(_) | PermissionDecision::Unanswered(_) | PermissionDecision::Denied), "{decision:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_announced_snapshot_card_is_always_closed() {
+        let fast = Duration::from_millis(20);
+        assert!(undo_snapshot_closing(false, fast).is_none());
+        let closing = undo_snapshot_closing(true, fast).expect("announced card must be closed even when fast");
+        assert_eq!(closing["event"]["status"], "done");
+        assert_eq!(closing["event"]["updateKey"], "undo-snapshot");
+        assert!(undo_snapshot_closing(false, Duration::from_secs(3)).is_some());
+    }
+
+    #[test]
+    fn broken_tool_arguments_get_a_plain_explanation() {
+        let shown = friendly_run_error("provider stream truncated: invalid tool call arguments JSON for 'write_file': EOF");
+        assert!(shown.contains("올바른 JSON"), "{shown}");
+        assert_eq!(friendly_run_error("HTTP 500"), "HTTP 500");
     }
 }

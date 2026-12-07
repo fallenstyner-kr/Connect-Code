@@ -40,15 +40,31 @@ namespace ConnectCode.Vs2022.Engine
         /// <summary>
         /// 자산 폴더(`out/src/ui/webview`)를 찾는다.
         ///
-        /// 엔진 루트는 <see cref="EngineLocator"/> 가 이미 아는 값이다 — `out/cli.js` 옆이
-        /// 곧 이 폴더의 조상이므로 따로 탐색하지 않는다. 탐색을 두 벌 두면 하나가 낡는다.
+        /// 엔진 루트는 <see cref="EngineLocator"/> 가 이미 아는 값이다. 그 값의 모양이 셋이라
+        /// 번들 루트를 각각 되짚는다 — 따로 탐색하지 않는다.
+        ///
+        /// - `루트\out\cli.js` (Node 래퍼) — 자산은 `cli.js` 옆의 `src\ui\webview`
+        /// - `루트\bin\connect-rust-wrapper.exe` (VSIX 번들) — 자산은 `루트\out\src\ui\webview`
+        /// - `루트\connect-rust-wrapper.exe` — 자산은 `루트\out\src\ui\webview`
+        ///
+        /// 첫 번째 모양만 알고 있어서, Rust 래퍼를 담은 설치본은 **항상** 대체 화면으로
+        /// 떨어졌다 (35차 QA BUG-006).
         /// </summary>
         public static string FolderFor(string cliPath)
         {
             if (string.IsNullOrWhiteSpace(cliPath)) return null;
-            var outDir = Path.GetDirectoryName(cliPath);            // …/out
-            if (string.IsNullOrEmpty(outDir)) return null;
-            var folder = Path.Combine(outDir, "src", "ui", "webview");
+            var directory = Path.GetDirectoryName(cliPath);
+            if (string.IsNullOrEmpty(directory)) return null;
+            if (!CliProcess.IsExecutableWrapper(cliPath)) return Existing(Path.Combine(directory, "src", "ui", "webview"));
+
+            var root = string.Equals(Path.GetFileName(directory), "bin", StringComparison.OrdinalIgnoreCase)
+                ? Path.GetDirectoryName(directory)
+                : directory;
+            return string.IsNullOrEmpty(root) ? null : Existing(Path.Combine(root, "out", "src", "ui", "webview"));
+        }
+
+        private static string Existing(string folder)
+        {
             return Directory.Exists(folder) ? folder : null;
         }
 

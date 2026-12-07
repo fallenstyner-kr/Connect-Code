@@ -66,6 +66,7 @@
   var askText = document.getElementById("askText");
   var askButtons = document.getElementById("askButtons");
   var streaming = null;
+  var streamed = false;
 
   function post(msg) {
     if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify(msg));
@@ -98,6 +99,7 @@
     var stick = atBottom();
     if (!streaming) streaming = add("assistant", "", "assistant");
     streaming.textContent += text;
+    streamed = true;
     if (stick) log.scrollTop = log.scrollHeight;
   }
 
@@ -142,6 +144,7 @@
   function setRunning(on) {
     send.disabled = on;
     stop.disabled = !on;
+    if (on) streamed = false;
     if (!on) streaming = null;
   }
 
@@ -151,6 +154,9 @@
     try { e = JSON.parse(json); } catch (err) { return; }
     switch (e.type) {
       case "text-delta": appendDelta(e.text || ""); break;
+      // 답이 조각으로 오지 않은 경우(슬래시 명령)만 그린다.
+      case "final-answer": if (!streamed) appendDelta(e.text || ""); break;
+      case "ignored": break;
       case "tool-call": streaming = null; add("tool", "도구: " + (e.toolName || "?"), null); break;
       case "status": streaming = null; add("status", e.message || "", null); break;
       case "error": streaming = null; add("error", e.message || "", "error"); break;

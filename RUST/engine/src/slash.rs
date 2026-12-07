@@ -96,6 +96,11 @@ impl SlashCommandRegistry {
                     workflow: "redo",
                 },
                 SlashCommand {
+                    name: "/new",
+                    description: "Start a new conversation in this workspace (the current one stays in the list).",
+                    workflow: "new",
+                },
+                SlashCommand {
                     name: "/rename",
                     description: "Rename the active conversation: /rename <title>.",
                     workflow: "rename",
@@ -251,8 +256,8 @@ mod tests {
         let r = SlashCommandRegistry::new();
         let q = r.quickpicks();
         let cmds = q["commands"].as_array().unwrap();
-        // 9 + G-07 (OMC 4종) + v1.8.5 (/rename · /storage · /addons 3종) + /plugin + /agent-manager + /agents-config + /compact + /help + /version = 22.
-        assert_eq!(cmds.len(), 22);
+        // 9 + G-07 (OMC 4종) + v1.8.5 (/rename · /storage · /addons 3종) + /plugin + /agent-manager + /agents-config + /compact + /help + /version + /new = 23.
+        assert_eq!(cmds.len(), 23);
         assert!(cmds.iter().any(|c| c["name"] == "/help"));
         assert!(cmds.iter().any(|c| c["name"] == "/version"));
         assert!(cmds.iter().any(|c| c["name"] == "/autopilot"));

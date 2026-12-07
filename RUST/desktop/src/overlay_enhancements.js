@@ -653,6 +653,84 @@
     renderConnectionChip();
     renderUndoToolbar();
     applyTheme(state.theme, false);
+    installToolbarLabelsAndAutoBanner();
+  }
+
+  // ── 35차 QA 개선: 아이콘뿐인 상단 버튼에 글자 이름, AUTO 경고를 눈에 보이게 ─────────────
+  var TOOLBAR_LABELS = {
+    engineButton: ["프로필", "Profile"], skillsButton: ["스킬", "Skills"], settingsButton: ["설정", "Settings"],
+    exportButton: ["내보내기", "Export"], newChatButton: ["새 대화", "New chat"],
+    connectEnhUndoBtn: ["되돌리기", "Undo"], connectEnhRedoBtn: ["다시 적용", "Redo"], connectEnhDiffBtn: ["변경 보기", "Diff"],
+    connectEnhTermBtn: ["터미널", "Terminal"], connectEnhMcpBtn: ["MCP", "MCP"], connectEnhAgentsBtn: ["에이전트", "Agents"],
+    connectEnhMoreBtn: ["더보기", "More"], connectEnhThemeBtn: ["테마", "Theme"]
+  };
+
+  function labelToolbarButtons() {
+    Object.keys(TOOLBAR_LABELS).forEach(function (id) {
+      var b = document.getElementById(id);
+      if (!b) return;
+      var text = TOOLBAR_LABELS[id][ko ? 0 : 1];
+      var span = b.querySelector(".connect-tb-label");
+      if (!span) {
+        span = el("span", { class: "connect-tb-label", "aria-hidden": "true" });
+        b.appendChild(span);
+        b.classList.add("has-tb-label");
+      }
+      if (span.textContent !== text) span.textContent = text;
+      // 마우스를 올리면 이름이 보이게 — 이미 긴 설명이 있으면 그대로 둔다.
+      if (!b.getAttribute("title")) b.setAttribute("title", text);
+      if (!b.getAttribute("aria-label")) b.setAttribute("aria-label", text);
+    });
+  }
+
+  var autoBannerShown = null;
+  function syncAutoBanner() {
+    var sel = document.getElementById("modeSelect");
+    if (!sel) return;
+    var on = sel.value === "auto";
+    var src = document.getElementById("modeAutoWarning");
+    var text = "⚠ AUTO — " + (src ? src.textContent : "");
+    if (autoBannerShown === on + "|" + text) return;
+    autoBannerShown = on + "|" + text;
+    var banner = document.getElementById("connectAutoBanner");
+    if (!banner) {
+      if (!on) return;
+      banner = el("div", { id: "connectAutoBanner", class: "connect-auto-banner", role: "note" });
+      var anchor = document.getElementById("statusBar");
+      if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(banner, anchor);
+      else document.body.insertBefore(banner, document.body.firstChild);
+    }
+    banner.textContent = text;
+    banner.title = text; // 좁은 창에서 한 줄로 줄어도 전체 문장은 마우스를 올리면 보인다.
+    banner.hidden = !on;
+  }
+
+  function installToolbarLabelsAndAutoBanner() {
+    if (!document.getElementById("connectUxPolishStyle") && document.head) {
+      var st = el("style", { id: "connectUxPolishStyle" });
+      st.textContent =
+        ".connect-tb-label{display:none}" +
+        "@media (min-width:1000px){.toolbar .has-tb-label{width:auto!important;max-width:none!important;min-width:30px!important;flex:0 0 auto!important;padding:0 8px!important;gap:4px}" +
+        ".toolbar .has-tb-label .connect-tb-label{display:inline;font-size:11.5px;font-weight:600;white-space:nowrap}}" +
+        ".connect-auto-banner{margin:0;padding:6px 14px;font-size:12px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#fbbf24;background:rgba(251,191,36,.10);border-bottom:1px solid rgba(251,191,36,.35)}" +
+        ".connect-auto-banner[hidden]{display:none}" +
+        "body.vscode-light .connect-auto-banner{color:#92400e;background:rgba(217,119,6,.10)}";
+      document.head.appendChild(st);
+    }
+    labelToolbarButtons();
+    syncAutoBanner();
+    var toolbar = document.querySelector(".toolbar");
+    if (toolbar && typeof MutationObserver === "function") {
+      var timer = null;
+      new MutationObserver(function () {
+        if (timer) return;
+        timer = setTimeout(function () { timer = null; labelToolbarButtons(); }, 60);
+      }).observe(toolbar, { childList: true, subtree: true, characterData: true });
+    }
+    var modeSel = document.getElementById("modeSelect");
+    if (modeSel) modeSel.addEventListener("change", syncAutoBanner);
+    // 모드는 호스트가 `init` 으로도 바꾼다 — 메시지가 지나간 뒤 한 번 맞춰 본다(바뀐 것이 없으면 아무것도 하지 않는다).
+    window.addEventListener("message", function () { setTimeout(syncAutoBanner, 0); });
   }
 
   function renderConnectionChip() {
@@ -1381,6 +1459,29 @@
     }
   }
 
+  /** 결과를 기다리는 이름 입력 창. */
+  var pendingNameOp = null;
+
+  /** 호스트가 탐색기 작업 결과를 돌려준다. */
+  function onExplorerOpResult(res) {
+    res = res || {};
+    var pending = pendingNameOp;
+    if (pending && !pending.input.isConnected) { pendingNameOp = null; pending = null; }
+    if (pending && pending.op === res.op) {
+      if (res.ok) {
+        pendingNameOp = null;
+        I.closeModal();
+        return;
+      }
+      pending.okBtn.disabled = false;
+      pending.errorEl.textContent = res.message || (ko ? "실패했습니다." : "Failed.");
+      pending.errorEl.style.display = "block";
+      try { pending.input.focus(); pending.input.select(); } catch (_f) {}
+      return;
+    }
+    if (res.message) I.showCopyToast(res.message);
+  }
+
   function openTextPromptModal(opts) {
     opts = opts || {};
     var shell = I.createModalShell(opts.title || (ko ? "입력" : "Input"));
@@ -1396,9 +1497,12 @@
     input.autocomplete = "off";
     form.appendChild(input);
 
+    // 서버가 거절하면 이 창에 사유를 보이고 열어 둔다 — 입력한 이름을 다시 치지 않게 (35차 QA 개선).
+    var errorEl = el("div", { class: "connect-desktop-status is-error", role: "alert", style: "display:none;margin-top:6px" });
+    form.appendChild(errorEl);
     var acts = el("div", { class: "connect-desktop-actions" });
     var cancelBtn = el("button", { type: "button", class: "connect-desktop-btn" }, (I.TEXT && I.TEXT.cancel) || (ko ? "취소" : "Cancel"));
-    cancelBtn.addEventListener("click", function () { I.closeModal(); });
+    cancelBtn.addEventListener("click", function () { pendingNameOp = null; I.closeModal(); });
     var okBtn = el("button", { type: "submit", class: "connect-desktop-btn primary" }, opts.submitLabel || (ko ? "확인" : "OK"));
     acts.appendChild(cancelBtn);
     acts.appendChild(okBtn);
@@ -1407,6 +1511,14 @@
     form.addEventListener("submit", function (ev) {
       ev.preventDefault();
       var val = String(input.value || "");
+      if (opts.op) {
+        errorEl.style.display = "none";
+        okBtn.disabled = true;
+        pendingNameOp = { op: opts.op, input: input, okBtn: okBtn, errorEl: errorEl };
+        var sent = typeof opts.onSubmit === "function" ? opts.onSubmit(val) : true;
+        if (sent === false) { pendingNameOp = null; okBtn.disabled = false; I.closeModal(); }
+        return;
+      }
       I.closeModal();
       if (typeof opts.onSubmit === "function") opts.onSubmit(val);
     });
@@ -1437,10 +1549,11 @@
       initialValue: prefix,
       placeholder: kind === "dir" ? "src/new_folder" : "src/new_file.txt",
       submitLabel: ko ? "만들기" : "Create",
+      op: kind === "dir" ? "createDir" : "createFile",
       onSubmit: function (name) {
         var trimmed = String(name || "").trim();
-        if (!trimmed) return;
-        post({
+        if (!trimmed) return false;
+        return post({
           type: kind === "dir" ? "desktop:createDir" : "desktop:createFile",
           path: trimmed,
           openAfter: kind === "file"
@@ -1483,10 +1596,11 @@
           initialValue: node.name || "",
           placeholder: ko ? "새 이름 입력" : "Enter new name",
           submitLabel: ko ? "변경" : "Rename",
+          op: "renameEntry",
           onSubmit: function (next) {
             var trimmed = String(next || "").trim();
-            if (!trimmed || trimmed === node.name) return;
-            post({ type: "desktop:renameEntry", path: node.path || node.relPath, newName: trimmed });
+            if (!trimmed || trimmed === node.name) return false;
+            return post({ type: "desktop:renameEntry", path: node.path || node.relPath, newName: trimmed });
           }
         });
       }
@@ -4198,6 +4312,7 @@
     openEntryContextMenu: openEntryContextMenu,
     showMultiTabFileEditor: showMultiTabFileEditor,
     onFileSaved: onFileSaved,
+    onExplorerOpResult: onExplorerOpResult,
     onEntryRenamed: onEntryRenamed,
     onEntryDeleted: onEntryDeleted,
     closeEditor: closeEditor,

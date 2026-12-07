@@ -55,7 +55,7 @@ function Run-Cargo {
             Copy-Item -Path $wvSrc -Destination $wvDst -Recurse -Force
             Write-Host "dist\webview <- (copied)"
         }
-        foreach ($doc in @('README.md', 'source-revision.md')) {
+        foreach ($doc in @('README.md', 'USER_GUIDE.md', 'source-revision.md')) {
             $docPath = Join-Path $rust $doc
             if (Test-Path $docPath) {
                 Copy-Item -Path $docPath -Destination $dist -Force
@@ -105,7 +105,8 @@ function Run-VsCode {
                         Copy-Item -Path $resSrc -Destination $resDst -Recurse -Force
                     }
                 }
-                $readmeSrc = Join-Path $rust 'README.md'
+                # 확장 소개 페이지는 사용자용 안내(wrapper/vscode/README.md)를 쓴다 — 개발자용 RUST/README.md 가 아니다 (35차 BUG-027).
+                $readmeSrc = Join-Path $vscRoot 'README.md'
                 if (Test-Path $readmeSrc) {
                     Copy-Item -Path $readmeSrc -Destination (Join-Path $stageDir 'readme.md') -Force
                 }

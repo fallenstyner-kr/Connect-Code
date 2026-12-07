@@ -1432,7 +1432,7 @@ export interface MemorySettings {
 }
 
 export const DEFAULT_PROFILES: ServerProfile[] = [
-  { id: "default-openai-compatible", label: "OpenAI-compatible", engine: "openai-compat", baseUrl: "http://127.0.0.1:8000/v1", model: "llama3" },
+  { id: "default-openai-compatible", label: "OpenAI-compatible", engine: "openai-compat", baseUrl: "http://127.0.0.1:8000/v1", model: "qwen_3.8" },
   { id: "default-anthropic", label: "Anthropic", engine: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-6" },
   { id: "default-connect-api", label: "Connect-API", engine: "openai-compat", baseUrl: "https://api-genai.samsungsdi.net/api/llm/openai", model: "", apiKeyRef: "connectCode.sdiApiKey" },
 ];

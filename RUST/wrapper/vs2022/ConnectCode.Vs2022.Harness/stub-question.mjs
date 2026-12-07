@@ -80,7 +80,13 @@ const server = createServer((req, res) => {
        */
       const flat = text.split("\\").join("");
       const picked = /"answer"\s*:\s*"([^"]*)"/.exec(flat);
-      const chosen = picked ? picked[1] : "(받지 못함)";
+      // Rust 엔진은 답을 도구 결과의 본문 그대로 싣는다(`{"answer": …}` 가 아니다).
+      let plain = "";
+      try {
+        const last = JSON.parse(text).messages.at(-1);
+        if (last.role === "tool" && typeof last.content === "string" && !last.content.startsWith("{")) plain = last.content.trim();
+      } catch {}
+      const chosen = picked ? picked[1] : plain || "(받지 못함)";
       process.stdout.write(`[stub] answered=${answered} chosen=${chosen}\n`);
       for (const piece of ["고르신 것은 ", chosen, " 입니다."]) {
         res.write(chunk({ choices: [{ index: 0, delta: { content: piece } }] }));

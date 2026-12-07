@@ -56,6 +56,10 @@ impl FailureKind {
             || m.contains("unreachable")
             || m.contains("reset")
             || m.contains("stream truncated")
+            // 스트림 도중 연결이 끊기면(RST · 청크 중간 종료) reqwest 는 "error sending request"
+            // 가 아니라 이 문구를 낸다(webview.rs QA 20차 BUG-DESK-RST 와 같은 원인). 예전엔
+            // Permanent 로 떨어져 재시도 없이 실행이 끝났다 — 잘린 스트림과 같은 일시 오류다.
+            || m.contains("error decoding response body")
             || m.contains("broken pipe")
             || m.contains("unexpected eof")
             || m.contains("early eof")
@@ -275,6 +279,8 @@ mod tests {
             FailureKind::Transient
         );
         assert_eq!(FailureKind::from_error("provider 429 Too Many Requests"), FailureKind::RateLimited);
+        // 스트림 중간 끊김(reqwest 본문 디코드 오류)은 재시도 대상이다 — M-6 블랙박스에서 발견.
+        assert_eq!(FailureKind::from_error("error decoding response body"), FailureKind::Transient);
         assert_eq!(FailureKind::from_error("HTTP 503 Service Unavailable"), FailureKind::RateLimited);
         assert_eq!(FailureKind::from_error("HTTP 504 Gateway Timeout"), FailureKind::Transient);
         assert_eq!(FailureKind::from_error("provider 401 Unauthorized"), FailureKind::Permanent);

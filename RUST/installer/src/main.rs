@@ -349,8 +349,8 @@ pub fn init_shared_user_folder(data_dir: &Path, migrate_legacy_appdata: bool) ->
     if !env_path.exists() {
         let template = "# Connect Code shared environment variables (CLI / Desktop / IDE)\n\
                         # Uncomment lines below to configure shared defaults.\n\
-                        # CONNECT_BASE_URL=http://127.0.0.1:11434/v1\n\
-                        # CONNECT_MODEL=qwen2.5-coder:7b\n\
+                        # CONNECT_BASE_URL=http://127.0.0.1:8000/v1\n\
+                        # CONNECT_MODEL=\n\
                         # CONNECT_API_KEY=\n\
                         # CONNECT_CODE_DATA_DIR=\n\
                         # CONNECT_CODE_LOG_DIR=\n";
@@ -377,6 +377,91 @@ pub fn init_shared_user_folder(data_dir: &Path, migrate_legacy_appdata: bool) ->
     Ok(())
 }
 
+/// 매니페스트가 적어 둔 설치 파일 목록. 매니페스트가 없거나 읽을 수 없으면 `None`.
+fn manifest_files(install_dir: &Path) -> Option<Vec<String>> {
+    let raw = fs::read_to_string(install_dir.join(MANIFEST_NAME)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let mut files: Vec<String> = value["files"].as_array()?.iter().filter_map(|f| f.as_str().map(String::from)).collect();
+    files.push(MANIFEST_NAME.to_string());
+    Some(files)
+}
+
+/// 비교용 상대 경로 — Windows 는 대소문자를 가리지 않는다.
+fn rel_key(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+/// 실행 중이거나 쓸 수 없는 파일이 하나라도 있으면, 아무것도 바꾸기 전에 알린다.
+fn ensure_not_locked(action: &str, paths: impl Iterator<Item = PathBuf>) -> Result<(), String> {
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        if let Err(e) = fs::OpenOptions::new().write(true).open(&path) {
+            return Err(file_error(action, &path, &e));
+        }
+    }
+    Ok(())
+}
+
+/// 설치 파일 교체의 되돌리기 장부.
+struct FileSwap {
+    root: PathBuf,
+    backup: PathBuf,
+    replaced: Vec<PathBuf>,
+    created: Vec<PathBuf>,
+}
+
+impl FileSwap {
+    fn new(root: &Path) -> Self {
+        let mut n = 0;
+        let backup = loop {
+            let candidate = root.join(format!(".connect-upgrade-backup-{}-{n}", std::process::id()));
+            if !candidate.exists() {
+                break candidate;
+            }
+            n += 1;
+        };
+        Self { root: root.to_path_buf(), backup, replaced: Vec::new(), created: Vec::new() }
+    }
+
+    /// `rel` 자리를 비우고 쓸 경로를 준다.
+    fn prepare(&mut self, rel: &Path) -> Result<PathBuf, String> {
+        let dest = self.root.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if dest.is_file() {
+            let saved = self.backup.join(rel);
+            if let Some(parent) = saved.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::rename(&dest, &saved).map_err(|e| file_error("replace", &dest, &e))?;
+            self.replaced.push(rel.to_path_buf());
+        } else {
+            self.created.push(rel.to_path_buf());
+        }
+        Ok(dest)
+    }
+
+    fn rollback(self) {
+        for rel in &self.created {
+            let _ = fs::remove_file(self.root.join(rel));
+        }
+        for rel in &self.replaced {
+            let dest = self.root.join(rel);
+            let _ = fs::remove_file(&dest);
+            let _ = fs::rename(self.backup.join(rel), &dest);
+        }
+        let _ = fs::remove_dir_all(&self.backup);
+    }
+
+    fn commit(self) {
+        // 이 폴더는 이 설치가 방금 만든 것이다.
+        let _ = fs::remove_dir_all(&self.backup);
+    }
+}
+
 pub fn install_from_zip_bytes<F>(
     zip_bytes: &[u8],
     stub_or_self_exe: Option<&Path>,
@@ -394,67 +479,103 @@ where
     let mut archive =
         ZipArchive::new(cursor).map_err(|e| format!("invalid installer payload: {e}"))?;
     let total = archive.len().max(1);
-    let mut installed_files: Vec<String> = Vec::new();
+    let uninstaller = stub_or_self_exe.filter(|exe| exe.is_file());
 
+    // 무엇이든 쓰기 전에 검사한다: 이 설치기가 만든 적 없는 같은 이름의 파일(BUG-014), 실행 중이라 바꿀 수 없는 파일(BUG-026).
+    let mut targets: Vec<PathBuf> = Vec::new();
     for idx in 0..archive.len() {
-        let mut file = archive.by_index(idx).map_err(|e| e.to_string())?;
+        let file = archive.by_index(idx).map_err(|e| e.to_string())?;
         let rel = sanitize_zip_rel_path(file.name())?;
-        if rel.as_os_str().is_empty() {
-            continue;
+        if !rel.as_os_str().is_empty() && !file.is_dir() {
+            targets.push(rel);
         }
-        let dest = opts.install_dir.join(&rel);
-        if file.is_dir() {
-            fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-        } else {
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut out = File::create(&dest).map_err(|e| file_error("write", &dest, &e))?;
-            std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
-            installed_files.push(rel.to_string_lossy().replace('\\', "/"));
-        }
-        let pct = 10 + (((idx + 1) * 65) / total) as u32;
-        progress(pct, &format!("압축 해제 중: {}", rel.display()));
     }
+    if uninstaller.is_some() {
+        targets.push(PathBuf::from("Uninstall.exe"));
+    }
+    let ours: std::collections::HashSet<String> =
+        manifest_files(&opts.install_dir).unwrap_or_default().iter().map(|rel| rel_key(Path::new(rel))).collect();
+    let foreign: Vec<String> = targets
+        .iter()
+        .filter(|rel| opts.install_dir.join(rel).exists() && !ours.contains(&rel_key(rel)))
+        .map(|rel| rel.display().to_string())
+        .collect();
+    if !foreign.is_empty() {
+        return Err(format!(
+            "설치 폴더에 Connect Code 가 만들지 않은 같은 이름의 파일이 있어 설치하지 않았습니다. 빈 폴더를 고르세요. \
+             (The folder already has files with the same names that Connect Code did not create. Choose an empty folder.)\n{} 외 총 {}개: {}",
+            opts.install_dir.display(),
+            foreign.len(),
+            foreign.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    ensure_not_locked("write", targets.iter().map(|rel| opts.install_dir.join(rel)))?;
+
+    // 바꾸는 파일은 백업 폴더로 옮겨 두고 쓴다 — 중간에 실패하면 옛 설치 그대로 되돌린다.
+    let mut swap = FileSwap::new(&opts.install_dir);
+    let written = (|| -> Result<(), String> {
+        let mut installed_files: Vec<String> = Vec::new();
+        for idx in 0..archive.len() {
+            let mut file = archive.by_index(idx).map_err(|e| e.to_string())?;
+            let rel = sanitize_zip_rel_path(file.name())?;
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            if file.is_dir() {
+                fs::create_dir_all(opts.install_dir.join(&rel)).map_err(|e| e.to_string())?;
+            } else {
+                let dest = swap.prepare(&rel)?;
+                let mut out = File::create(&dest).map_err(|e| file_error("write", &dest, &e))?;
+                std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
+                installed_files.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+            let pct = 10 + (((idx + 1) * 65) / total) as u32;
+            progress(pct, &format!("압축 해제 중: {}", rel.display()));
+        }
+        if let Some(self_exe) = uninstaller {
+            let uninstall_exe = swap.prepare(Path::new("Uninstall.exe"))?;
+            copy_stub_only_as_uninstaller(self_exe, &uninstall_exe)?;
+            installed_files.push("Uninstall.exe".into());
+        }
+        let manifest = serde_json::json!({
+            "version": APP_VERSION,
+            "installDir": opts.install_dir.to_string_lossy(),
+            "dataDir": opts.data_dir.to_string_lossy(),
+            "files": installed_files,
+            "desktopShortcut": opts.create_desktop_shortcut,
+            "startMenuShortcut": opts.create_start_menu_shortcut,
+            "registered": opts.register_uninstall,
+        });
+        let manifest_path = swap.prepare(Path::new(MANIFEST_NAME))?;
+        fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".into()))
+            .map_err(|e| format!("failed to write install manifest: {e}"))
+    })();
+    if let Err(error) = written {
+        swap.rollback();
+        return Err(error);
+    }
+    swap.commit();
 
     progress(80, "공용 사용자 폴더(Connect Code)를 초기화하는 중...");
     init_shared_user_folder(&opts.data_dir, !opts.custom_data_dir)?;
 
-    if let Some(self_exe) = stub_or_self_exe {
-        if self_exe.is_file() {
-            let uninstall_exe = opts.install_dir.join("Uninstall.exe");
-            copy_stub_only_as_uninstaller(self_exe, &uninstall_exe)?;
-            installed_files.push("Uninstall.exe".into());
-        }
-    }
-
-    let manifest = serde_json::json!({
-        "version": APP_VERSION,
-        "installDir": opts.install_dir.to_string_lossy(),
-        "dataDir": opts.data_dir.to_string_lossy(),
-        "files": installed_files,
-        "desktopShortcut": opts.create_desktop_shortcut,
-        "startMenuShortcut": opts.create_start_menu_shortcut,
-        "registered": opts.register_uninstall,
-    });
-    fs::write(
-        opts.install_dir.join(MANIFEST_NAME),
-        serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".into()),
-    )
-    .map_err(|e| format!("failed to write install manifest: {e}"))?;
-
     progress(90, "바로 가기 및 제거 정보를 등록하는 중...");
-    if opts.create_desktop_shortcut {
-        let _ = create_desktop_shortcut(&opts.install_dir);
+    let mut failed: Vec<&str> = Vec::new();
+    if opts.create_desktop_shortcut && create_desktop_shortcut(&opts.install_dir).is_err() {
+        failed.push("바탕 화면 바로 가기");
     }
-    if opts.create_start_menu_shortcut {
-        let _ = create_start_menu_shortcuts(&opts.install_dir);
+    if opts.create_start_menu_shortcut && create_start_menu_shortcuts(&opts.install_dir).is_err() {
+        failed.push("시작 메뉴 바로 가기");
     }
-    if opts.register_uninstall {
-        let _ = register_uninstall_entry(&opts.install_dir);
+    if opts.register_uninstall && register_uninstall_entry(&opts.install_dir).is_err() {
+        failed.push("제거 정보 등록");
     }
 
-    progress(100, "설치가 완료되었습니다.");
+    if failed.is_empty() {
+        progress(100, "설치가 완료되었습니다.");
+    } else {
+        progress(100, &format!("설치는 끝났지만 다음은 만들지 못했습니다: {}", failed.join(", ")));
+    }
     Ok(())
 }
 
@@ -507,9 +628,15 @@ where
         progress(100, "제거할 설치 폴더가 없습니다.");
         return Ok(());
     }
+    let self_inside_target = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .zip(fs::canonicalize(&dir).ok())
+        .map(|(exe, tgt)| exe.starts_with(&tgt))
+        .unwrap_or(false);
+    // 매니페스트가 없으면 무엇을 설치했는지 모른다. 그 폴더의 Uninstall.exe 를 직접 실행한 경우만 알려진 파일을 지운다.
     let has_install = dir.join(MANIFEST_NAME).is_file()
-        || dir.join("connect-desktop.exe").is_file()
-        || dir.join("Uninstall.exe").is_file();
+        || (self_inside_target && dir.join("connect-desktop.exe").is_file());
     if !has_install {
         return Err(format!(
             "해당 폴더에서 Connect Code 설치 정보를 찾을 수 없습니다: {}",
@@ -528,25 +655,18 @@ where
     let remove_reg = opts.register_uninstall
         && manifest.get("registered").and_then(|v| v.as_bool()).unwrap_or(true);
 
-    progress(30, "바로 가기 및 레지스트리를 정리하는 중...");
-    if remove_desktop {
-        remove_desktop_shortcut();
-    }
-    if remove_start_menu {
-        remove_start_menu_shortcuts();
-    }
-    if remove_reg {
-        remove_uninstall_entry();
-    }
+    // 실행 중인 파일이 있으면 아무것도 지우지 않는다 — 반쪽 제거를 만들지 않는다 (BUG-025).
+    let listed = manifest_files(&dir).unwrap_or_else(|| vec!["connect-desktop.exe".into(), "connect-engine.exe".into()]);
+    ensure_not_locked(
+        "remove",
+        listed
+            .iter()
+            .filter(|rel| !(self_inside_target && rel.eq_ignore_ascii_case("Uninstall.exe")))
+            .filter_map(|rel| sanitize_zip_rel_path(rel).ok())
+            .map(|rel| dir.join(rel)),
+    )?;
 
     progress(60, "설치된 프로그램 파일을 삭제하는 중...");
-    let current_exe = std::env::current_exe().ok();
-    let self_inside_target = current_exe
-        .as_ref()
-        .and_then(|p| fs::canonicalize(p).ok())
-        .zip(fs::canonicalize(&dir).ok())
-        .map(|(exe, tgt)| exe.starts_with(&tgt))
-        .unwrap_or(false);
 
     let mut parent_dirs: Vec<PathBuf> = Vec::new();
     let manifest_path = dir.join(MANIFEST_NAME);
@@ -585,6 +705,18 @@ where
     }
     remove_file_with_retry(&manifest_path, 8, 150)?;
     let _ = fs::remove_dir_all(dir.join("connect-desktop.exe.WebView2"));
+
+    // 파일을 모두 지운 뒤에 바로 가기 · 제거 정보를 정리한다. 이 폴더를 가리키는 것만 지운다 — 다른 설치본의 것은 남긴다.
+    progress(80, "바로 가기 및 레지스트리를 정리하는 중...");
+    if remove_desktop {
+        remove_desktop_shortcut(&dir);
+    }
+    if remove_start_menu {
+        remove_start_menu_shortcuts(&dir);
+    }
+    if remove_reg {
+        remove_uninstall_entry(&dir);
+    }
 
     // 설치 파일이 들어 있던 하위 폴더는 **비어 있을 때만** 제거한다(사용자 파일 보존).
     parent_dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
@@ -794,17 +926,51 @@ fn create_start_menu_shortcuts(install_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `path` 가 `dir` 안을 가리키는가(문자열 비교 — 파일을 지운 뒤에도 판정할 수 있어야 한다).
+fn points_into(path: &str, dir: &Path) -> bool {
+    let norm = |p: &str| p.trim().trim_matches('"').replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let dir = norm(&dir.to_string_lossy());
+    let path = norm(path);
+    !dir.is_empty() && (path == dir || path.starts_with(&format!("{dir}\\")))
+}
+
 #[cfg(windows)]
-fn remove_desktop_shortcut() {
+fn shortcut_belongs_to(lnk: &Path, dir: &Path) -> bool {
+    if !lnk.is_file() {
+        return false;
+    }
+    let script = format!(
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (New-Object -ComObject WScript.Shell).CreateShortcut('{}').TargetPath",
+        lnk.to_string_lossy().replace('\'', "''")
+    );
+    let mut cmd = std::process::Command::new("powershell.exe");
+    hide_console(&mut cmd);
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .output()
+        .map(|out| out.status.success() && points_into(&String::from_utf8_lossy(&out.stdout), dir))
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn remove_desktop_shortcut(install_dir: &Path) {
     if let Some(lnk) = desktop_shortcut_path() {
-        let _ = fs::remove_file(lnk);
+        if shortcut_belongs_to(&lnk, install_dir) {
+            let _ = fs::remove_file(lnk);
+        }
     }
 }
 
 #[cfg(windows)]
-fn remove_start_menu_shortcuts() {
+fn remove_start_menu_shortcuts(install_dir: &Path) {
     if let Some(dir) = start_menu_dir() {
-        let _ = fs::remove_dir_all(dir);
+        for name in [format!("{APP_DISPLAY_NAME}.lnk"), format!("Uninstall {APP_DISPLAY_NAME}.lnk")] {
+            let lnk = dir.join(name);
+            if shortcut_belongs_to(&lnk, install_dir) {
+                let _ = fs::remove_file(lnk);
+            }
+        }
+        // 비어 있을 때만.
+        let _ = fs::remove_dir(dir);
     }
 }
 
@@ -850,8 +1016,20 @@ fn register_uninstall_entry(install_dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn remove_uninstall_entry() {
-    let _ = run_reg(&["delete", UNINSTALL_REG_KEY, "/f"]);
+fn remove_uninstall_entry(install_dir: &Path) {
+    let mut cmd = std::process::Command::new("reg.exe");
+    hide_console(&mut cmd);
+    let registered_here = cmd
+        .args(["query", UNINSTALL_REG_KEY, "/v", "InstallLocation"])
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8_lossy(&out.stdout).split("REG_SZ").nth(1).map(str::to_string))
+        // 비ASCII 경로는 reg.exe 출력 코드 페이지 때문에 비교할 수 없다 — 그때는 남기지 않는 쪽(지움)이 종전 동작이다.
+        .map(|value| !value.trim().is_ascii() || points_into(value.trim(), install_dir))
+        .unwrap_or(false);
+    if registered_here {
+        let _ = run_reg(&["delete", UNINSTALL_REG_KEY, "/f"]);
+    }
 }
 
 #[cfg(not(windows))]
@@ -859,13 +1037,13 @@ fn create_desktop_shortcut(_: &Path) -> Result<(), String> { Ok(()) }
 #[cfg(not(windows))]
 fn create_start_menu_shortcuts(_: &Path) -> Result<(), String> { Ok(()) }
 #[cfg(not(windows))]
-fn remove_desktop_shortcut() {}
+fn remove_desktop_shortcut(_: &Path) {}
 #[cfg(not(windows))]
-fn remove_start_menu_shortcuts() {}
+fn remove_start_menu_shortcuts(_: &Path) {}
 #[cfg(not(windows))]
 fn register_uninstall_entry(_: &Path) -> Result<(), String> { Ok(()) }
 #[cfg(not(windows))]
-fn remove_uninstall_entry() {}
+fn remove_uninstall_entry(_: &Path) {}
 
 #[cfg(windows)]
 pub fn detect_webview2_version() -> Option<String> {
@@ -1918,6 +2096,109 @@ mod tests {
         assert!(mf_raw.is_none());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn packed(root: &Path, files: &[(&str, &str)]) -> (PathBuf, Vec<u8>) {
+        let stub = root.join("stub.exe");
+        let stage = root.join("stage");
+        let setup = root.join("Setup.exe");
+        fs::write(&stub, b"MZ-FAKE").unwrap();
+        let _ = fs::remove_dir_all(&stage);
+        for (rel, body) in files {
+            let path = stage.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        build_self_extracting_installer(&stub, &stage, &setup).unwrap();
+        let payload = read_embedded_payload(&setup).unwrap().unwrap();
+        (setup, payload)
+    }
+
+    fn silent_into(dir: &Path, data: &Path) -> InstallOptions {
+        InstallOptions {
+            action: Action::SilentInstall,
+            install_dir: dir.to_path_buf(),
+            data_dir: data.to_path_buf(),
+            create_desktop_shortcut: false,
+            create_start_menu_shortcut: false,
+            register_uninstall: false,
+            launch_after_install: false,
+            custom_data_dir: true,
+            explicit_dir: true,
+        }
+    }
+
+    #[test]
+    fn install_refuses_to_overwrite_files_it_did_not_create() {
+        let root = tmp_dir("bug014-foreign");
+        let (setup, payload) = packed(&root, &[("connect-desktop.exe", "NEW"), ("webview/main.js", "NEW-JS")]);
+        let target = root.join("target");
+        fs::create_dir_all(target.join("webview")).unwrap();
+        fs::write(target.join("webview").join("main.js"), "mine").unwrap();
+        let opts = silent_into(&target, &root.join("data"));
+
+        let error = install_from_zip_bytes(&payload, Some(&setup), &opts, |_, _| {}).unwrap_err();
+        assert!(error.contains("main.js"), "{error}");
+        assert_eq!(fs::read_to_string(target.join("webview").join("main.js")).unwrap(), "mine");
+        assert!(!target.join("connect-desktop.exe").exists(), "거절한 설치가 파일을 남겼다");
+        assert!(!target.join(MANIFEST_NAME).exists());
+
+        // 매니페스트 없는 폴더는 제거 대상이 아니다.
+        fs::write(target.join("Uninstall.exe"), "mine-too").unwrap();
+        assert!(uninstall_dir(&opts, |_, _| {}).is_err());
+        assert_eq!(fs::read_to_string(target.join("Uninstall.exe")).unwrap(), "mine-too");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn upgrade_and_uninstall_change_nothing_while_a_file_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tmp_dir("bug025-locked");
+        let target = root.join("app");
+        let opts = silent_into(&target, &root.join("data"));
+        let (setup, v1) = packed(&root, &[("connect-desktop.exe", "D1"), ("connect-engine.exe", "E1")]);
+        install_from_zip_bytes(&v1, Some(&setup), &opts, |_, _| {}).unwrap();
+        let (setup, v2) = packed(&root, &[("connect-desktop.exe", "D2"), ("connect-engine.exe", "E2")]);
+
+        // 공유를 허용하지 않고 열어 둔 파일 = 실행 중인 파일.
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(target.join("connect-engine.exe")).unwrap();
+        assert!(install_from_zip_bytes(&v2, Some(&setup), &opts, |_, _| {}).is_err());
+        assert_eq!(fs::read_to_string(target.join("connect-desktop.exe")).unwrap(), "D1", "새 · 옛 파일이 섞였다");
+        assert!(uninstall_dir(&opts, |_, _| {}).is_err());
+        assert!(target.join("connect-desktop.exe").is_file(), "반쪽 제거");
+        assert!(target.join(MANIFEST_NAME).is_file());
+        drop(held);
+
+        install_from_zip_bytes(&v2, Some(&setup), &opts, |_, _| {}).unwrap();
+        assert_eq!(fs::read_to_string(target.join("connect-engine.exe")).unwrap(), "E2");
+        assert_eq!(fs::read_dir(&target).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".connect-upgrade")).count(), 0);
+        uninstall_dir(&opts, |_, _| {}).unwrap();
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failed_swap_puts_the_old_files_back() {
+        let root = tmp_dir("bug026-rollback");
+        fs::write(root.join("a.txt"), "old").unwrap();
+        let mut swap = FileSwap::new(&root);
+        fs::write(swap.prepare(Path::new("a.txt")).unwrap(), "new").unwrap();
+        fs::write(swap.prepare(Path::new("b.txt")).unwrap(), "added").unwrap();
+        swap.rollback();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "old");
+        assert!(!root.join("b.txt").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shortcut_ownership_is_decided_by_the_target_folder() {
+        let dir = Path::new(r"C:\Apps\Connect Code");
+        assert!(points_into(r"c:\apps\connect code\connect-desktop.exe", dir));
+        assert!(points_into("\"C:/Apps/Connect Code\"", dir));
+        assert!(!points_into(r"C:\Apps\Connect Code 2\connect-desktop.exe", dir));
+        assert!(!points_into("", dir));
     }
 
     #[test]

@@ -658,6 +658,27 @@
     return null;
   }
 
+  /// 저장 메시지 — 창을 연 뒤 **바뀐 항목만** 싣는다. 호스트는 병합 저장이라 싣지 않은 키는 파일에 있는 그대로 남고,
+  /// 파일에 없던 키는 계속 없어 엔진의 기본값이 적용된다. 선택 항목을 비운 것은 `unset` 으로 보내 파일에서 지운다.
+  function settingsSaveMessage(schema, opened, current, workspaceChanged) {
+    var top = ["baseUrl", "engine", "model", "mode", "permissionMode"];
+    var message = { type: "desktop:saveSettings" };
+    var advanced = {};
+    var unset = [];
+    schema.forEach(function (spec) {
+      if (spec.key === "workspace" || spec.key === "apiKey") return;
+      var v = current[spec.key];
+      if (deepEqual(v, opened[spec.key])) return;
+      if (v === "" && spec.optional) { unset.push(spec.key); return; }
+      if (top.indexOf(spec.key) >= 0) message[spec.key] = String(v === undefined || v === null ? "" : v).trim();
+      else advanced[spec.key] = v;
+    });
+    if (workspaceChanged) message.workspace = String(current.workspace || "").trim();
+    message.advanced = advanced;
+    if (unset.length) message.unset = unset;
+    return message;
+  }
+
   function openSettings(report) {
     report = report || {};
     var enums = report._enums || {};
@@ -705,6 +726,9 @@
     searchBar.appendChild(searchIn);
     searchBar.appendChild(countBadge);
     searchBar.appendChild(clearSearchBtn);
+    // 기본 / 고급 — 처음에는 자주 쓰는 설정만 보인다. 검색하면 전부에서 찾는다 (35차 QA 개선).
+    var advancedToggle = el("button", { type: "button", class: "connect-desktop-btn", "aria-pressed": "false" }, "");
+    searchBar.appendChild(advancedToggle);
     box.appendChild(searchBar);
 
     // ── 카테고리 정의 (VS Code Settings 좌측 트리 구조) ──
@@ -734,30 +758,30 @@
       { cat: "general", key: "mode", type: "enum", choices: enums.mode || ["plan", "edit", "multi-edit", "run", "auto"], title: ko ? "실행 모드" : "Operation Mode", desc: TEXT.modeAuto, def: "auto" },
       { cat: "general", key: "permissionMode", type: "enum", choices: enums.permissionMode || ["readOnly", "workspaceWrite", "dangerFullAccess"], title: ko ? "권한 모드" : "Permission Mode", desc: ko ? "파일 쓰기 및 명령 실행의 기본 권한 범위입니다." : "Default permission scope.", def: "workspaceWrite" },
       { cat: "general", key: "permissions.nonInteractive.defaultAction", type: "enum", choices: enums.nonInteractiveAction || ["auto", "deny", "fail-fast"], title: ko ? "비대화형 기본 권한 동작" : "Non-interactive Default Action", desc: ko ? "사용자 입력을 받을 수 없는 환경에서 일반 권한 요청을 처리하는 방식입니다." : "Action when non-interactive.", def: "auto" },
-      { cat: "general", key: "language", type: "enum", choices: enums.language || ["auto", "ko", "en"], title: ko ? "UI 언어" : "UI Language", desc: ko ? "인터페이스 표시 언어입니다." : "Interface language.", def: "ko" },
-      { cat: "general", key: "outputLanguage", type: "enum", choices: enums.outputLanguage || ["auto", "ko", "en"], title: ko ? "AI 응답 언어" : "Output Language", desc: ko ? "에이전트 응답의 기본 언어입니다." : "Assistant response language.", def: "ko" },
-      { cat: "general", key: "requestTimeout", type: "number", min: 5, max: 3600, step: 1, title: ko ? "요청 타임아웃 (초)" : "Request Timeout (sec)", desc: ko ? "LLM API 요청 1회의 최대 대기 시간(초)입니다." : "Provider HTTP request timeout in seconds.", def: 900 },
-      { cat: "general", key: "maxContextFiles", type: "number", min: 1, max: 1000, step: 1, title: ko ? "최대 컨텍스트 파일 수" : "Max Context Files", desc: ko ? "컨텍스트 수집 시 포함할 최대 파일 개수입니다." : "Maximum workspace files in context.", def: 256 },
-      { cat: "general", key: "activeProfileId", type: "string", title: ko ? "활성 프로필 ID" : "Active Profile ID", desc: ko ? "profiles 목록에서 기본 활성화할 프로필 ID입니다." : "Active profile ID in profiles array.", def: "default-openai-compatible" },
+      { cat: "general", key: "language", type: "enum", choices: enums.language || ["auto", "ko", "en"], title: ko ? "UI 언어" : "UI Language", desc: ko ? "인터페이스 표시 언어입니다." : "Interface language.", def: "auto" },
+      { cat: "general", key: "outputLanguage", type: "enum", choices: enums.outputLanguage || ["auto", "ko", "en"], title: ko ? "AI 응답 언어" : "Output Language", desc: ko ? "에이전트 응답의 기본 언어입니다." : "Assistant response language.", def: "auto" },
+      { cat: "general", key: "requestTimeout", type: "number", min: 5, max: 3600, step: 1, title: ko ? "요청 타임아웃 (초)" : "Request Timeout (sec)", desc: ko ? "LLM API 요청 1회의 최대 대기 시간(초)입니다." : "Provider HTTP request timeout in seconds.", def: 120 },
+      { cat: "general", key: "maxContextFiles", type: "number", min: 1, max: 1000, step: 1, title: ko ? "최대 컨텍스트 파일 수" : "Max Context Files", desc: ko ? "컨텍스트 수집 시 포함할 최대 파일 개수입니다." : "Maximum workspace files in context.", def: 12 },
+      { cat: "general", key: "activeProfileId", type: "string", title: ko ? "활성 프로필 ID" : "Active Profile ID", desc: ko ? "profiles 목록에서 기본 활성화할 프로필 ID입니다." : "Active profile ID in profiles array.", def: "" },
       { cat: "general", key: "profiles", type: "jsonArray", title: ko ? "서버 프로필 목록 (JSON)" : "Server Profiles (JSON)", desc: ko ? "VS Code와 동일한 형식의 서버 프로필 배열입니다 (id, label, engine, baseUrl, model, apiKeyRef)." : "VS Code profiles array.", def: [] },
 
       // 2) 생성 · AI · 캐시
       { cat: "generation", key: "generation.temperature", type: "number", min: 0, max: 2, step: 0.05, title: ko ? "샘플링 온도 (Temperature)" : "Temperature", desc: ko ? "낮을수록 결정적·정확한 코드를, 높을수록 다양한 응답을 생성합니다." : "Sampling temperature.", def: 0.7 },
       { cat: "generation", key: "generation.topP", type: "number", min: 0, max: 1, step: 0.05, optional: true, title: ko ? "Top-P (Nucleus Sampling)" : "Top-P", desc: ko ? "누적 확률 상한입니다. 비워 두면 요청에 싣지 않습니다." : "Nucleus sampling cutoff.", def: "" },
-      { cat: "generation", key: "generation.topK", type: "number", min: 0, max: 500, step: 1, title: ko ? "Top-K" : "Top-K", desc: ko ? "다음 토큰 후보 상위 K개만 샘플링합니다." : "Top-K sampling limit.", def: 20 },
+      { cat: "generation", key: "generation.topK", type: "number", optional: true, min: 0, max: 500, step: 1, title: ko ? "Top-K" : "Top-K", desc: ko ? "다음 토큰 후보 상위 K개만 샘플링합니다." : "Top-K sampling limit.", def: "" },
       { cat: "generation", key: "generation.maxOutputTokens", type: "number", min: 256, max: 1000000, step: 256, title: ko ? "최대 출력 토큰" : "Max Output Tokens", desc: ko ? "응답 1회당 생성할 최대 토큰 수입니다." : "Maximum output tokens per turn.", def: 8192 },
       { cat: "generation", key: "anthropic.promptCache.enabled", type: "boolean", title: ko ? "Anthropic Prompt Cache 사용" : "Enable Anthropic Prompt Cache", desc: ko ? "Anthropic 시스템 프롬프트에 ephemeral cache_control 헤더를 활성화합니다." : "Enable Anthropic prompt caching.", def: false },
-      { cat: "generation", key: "anthropic.promptCache.ttl", type: "enum", choices: enums.promptCacheTtl || ["5m", "1h"], title: ko ? "Anthropic Prompt Cache TTL" : "Prompt Cache TTL", desc: ko ? "프롬프트 캐시 유지 시간(5m 또는 1h)입니다." : "Prompt cache retention TTL.", def: "1h" },
+      { cat: "generation", key: "anthropic.promptCache.ttl", type: "enum", choices: enums.promptCacheTtl || ["5m", "1h"], title: ko ? "Anthropic Prompt Cache TTL" : "Prompt Cache TTL", desc: ko ? "프롬프트 캐시 유지 시간(5m 또는 1h)입니다." : "Prompt cache retention TTL.", def: "5m" },
       { cat: "generation", key: "smartRouter.enabled", type: "boolean", title: ko ? "Smart Router 활성화" : "Enable Smart Router", desc: ko ? "프롬프트 복잡도에 따라 모델을 자동 라우팅합니다." : "Route requests by complexity.", def: false },
 
       // 3) 런타임 · 도구 제한
-      { cat: "runtime", key: "runtime.maxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "최대 에이전트 반복 횟수" : "Max Iterations", desc: ko ? "프롬프트 1회 실행 시 허용되는 최대 LLM-도구 루프 반복 수입니다." : "Max agent iterations per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "최대 에이전트 반복 횟수" : "Max Iterations", desc: ko ? "프롬프트 1회 실행 시 허용되는 최대 LLM-도구 루프 반복 수입니다." : "Max agent iterations per run.", def: 198 },
       { cat: "runtime", key: "runtime.autoContinueUntilComplete", type: "boolean", title: ko ? "완료될 때까지 자동 이어가기" : "Auto Continue Until Complete", desc: ko ? "중간 중단 시 목표 완료까지 자동으로 이어서 실행합니다." : "Automatically continue incomplete runs.", def: true },
       { cat: "runtime", key: "runtime.maxAutoContinues", type: "number", min: 0, max: 999, step: 1, title: ko ? "최대 자동 이어가기 횟수" : "Max Auto Continues", desc: ko ? "자동 이어가기 최대 횟수입니다." : "Maximum auto-continue rounds.", def: 99 },
-      { cat: "runtime", key: "runtime.firstTokenTimeoutMs", type: "number", min: 0, max: 3600000, step: 1000, title: ko ? "첫 토큰 타임아웃 (ms)" : "First Token Timeout (ms)", desc: ko ? "스트리밍 첫 토큰을 기다리는 최대 시간(ms)입니다." : "Timeout waiting for first streamed token.", def: 600000 },
+      { cat: "runtime", key: "runtime.firstTokenTimeoutMs", type: "number", min: 0, max: 3600000, step: 1000, title: ko ? "첫 토큰 타임아웃 (ms)" : "First Token Timeout (ms)", desc: ko ? "스트리밍 첫 토큰을 기다리는 최대 시간(ms)입니다." : "Timeout waiting for first streamed token.", def: 300000 },
       { cat: "runtime", key: "runtime.iterationDelayMs", type: "number", min: 0, max: 60000, step: 100, title: ko ? "반복 간 지연 (ms)" : "Iteration Delay (ms)", desc: ko ? "연속 루프 요청 사이의 대기 시간(ms)입니다." : "Delay between iterations (ms).", def: 0 },
       { cat: "runtime", key: "retry.maxAttempts", type: "number", min: 1, max: 99, step: 1, title: ko ? "일시 오류 최대 재시도 횟수" : "Retry Max Attempts", desc: ko ? "네트워크·5xx 등 일시 오류 발생 시 자동 재시도 횟수입니다." : "Max retry attempts on transient errors.", def: 3 },
-      { cat: "runtime", key: "completionVerification.maxVerificationRetries", type: "number", min: 0, max: 99, step: 1, title: ko ? "완료 검증 최대 재시도" : "Max Verification Retries", desc: ko ? "완료 검증 실패 시 재수정 시도 횟수입니다." : "Max completion verification retries.", def: 30 },
+      { cat: "runtime", key: "completionVerification.maxVerificationRetries", type: "number", min: 0, max: 99, step: 1, title: ko ? "완료 검증 최대 재시도" : "Max Verification Retries", desc: ko ? "완료 검증 실패 시 재수정 시도 횟수입니다." : "Max completion verification retries.", def: 2 },
       { cat: "runtime", key: "runtime.maxFileReadsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 read_file 호출 수" : "Max File Reads Per Run", desc: ko ? "단일 실행 내 read_file 도구 최대 호출 상한입니다." : "Cap on read_file calls per run.", def: 999 },
       { cat: "runtime", key: "runtime.maxBashCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 bash 호출 수" : "Max Bash Calls Per Run", desc: ko ? "단일 실행 내 bash 도구 최대 호출 상한입니다." : "Cap on bash calls per run.", def: 999 },
       { cat: "runtime", key: "runtime.maxShellCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 shell 호출 수" : "Max Shell Calls Per Run", desc: ko ? "단일 실행 내 shell 도구 최대 호출 상한입니다." : "Cap on shell calls per run.", def: 999 },
@@ -766,19 +790,19 @@
       { cat: "runtime", key: "runtime.maxPatchFileCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 patch_file 호출 수" : "Max Patch File Calls Per Run", desc: ko ? "단일 실행 내 patch_file 도구 최대 호출 상한입니다." : "Cap on patch_file calls per run.", def: 999 },
       { cat: "runtime", key: "runtime.maxGlobCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 glob 호출 수" : "Max Glob Calls Per Run", desc: ko ? "단일 실행 내 glob 도구 최대 호출 상한입니다." : "Cap on glob calls per run.", def: 999 },
       { cat: "runtime", key: "runtime.maxGrepCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 grep 호출 수" : "Max Grep Calls Per Run", desc: ko ? "단일 실행 내 grep 도구 최대 호출 상한입니다." : "Cap on grep calls per run.", def: 999 },
-      { cat: "runtime", key: "runtime.maxBrainQueryCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 brain_query 호출 수" : "Max Brain Query Calls", desc: ko ? "단일 실행 내 brain_query 도구 최대 호출 상한입니다." : "Cap on brain_query calls per run.", def: 100 },
-      { cat: "runtime", key: "runtime.maxBrainReadCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 brain_read 호출 수" : "Max Brain Read Calls", desc: ko ? "단일 실행 내 brain_read 도구 최대 호출 상한입니다." : "Cap on brain_read calls per run.", def: 100 },
-      { cat: "runtime", key: "runtime.maxBrainWriteCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 brain_write 호출 수" : "Max Brain Write Calls", desc: ko ? "단일 실행 내 brain_write 도구 최대 호출 상한입니다." : "Cap on brain_write calls per run.", def: 100 },
+      { cat: "runtime", key: "runtime.maxBrainQueryCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 brain_query 호출 수" : "Max Brain Query Calls", desc: ko ? "단일 실행 내 brain_query 도구 최대 호출 상한입니다." : "Cap on brain_query calls per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxBrainReadCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 brain_read 호출 수" : "Max Brain Read Calls", desc: ko ? "단일 실행 내 brain_read 도구 최대 호출 상한입니다." : "Cap on brain_read calls per run.", def: 999 },
+      { cat: "runtime", key: "runtime.maxBrainWriteCallsPerRun", type: "number", min: 1, max: 999, step: 1, title: ko ? "런당 최대 brain_write 호출 수" : "Max Brain Write Calls", desc: ko ? "단일 실행 내 brain_write 도구 최대 호출 상한입니다." : "Cap on brain_write calls per run.", def: 999 },
       { cat: "runtime", key: "runtime.maxToolCallsPerRunDefault", type: "number", min: 1, max: 999, step: 1, title: ko ? "기타 도구 기본 호출 상한" : "Default Tool Calls Cap", desc: ko ? "개별 상한이 없는 기타 도구의 런당 호출 상한입니다." : "Default cap for other tools per run.", def: 999 },
 
       // 4) 컨텍스트 · 메모리 · 저장소
-      { cat: "context", key: "contextWindow.maxTokens", type: "number", min: 8000, max: 2000000, step: 1000, title: ko ? "컨텍스트 창 최대 토큰" : "Context Window Max Tokens", desc: ko ? "모델의 컨텍스트 창 상한 토큰 수입니다." : "Maximum model context window tokens.", def: 128000 },
-      { cat: "context", key: "contextWindow.warnThresholdRatio", type: "number", min: 0.1, max: 1, step: 0.05, title: ko ? "컨텍스트 경고 비율" : "Warn Threshold Ratio", desc: ko ? "창 사용률이 이 비율을 넘으면 경고를 표시합니다." : "Ratio triggering context window warning.", def: 0.9 },
-      { cat: "context", key: "contextWindow.compactAtTokens", type: "number", min: 0, max: 2000000, step: 1000, title: ko ? "자동 압축 시작 토큰" : "Compact At Tokens", desc: ko ? "누적 토큰이 이 값을 넘으면 자동 컨텍스트 압축을 시작합니다." : "Token count triggering compaction.", def: 108000 },
+      { cat: "context", key: "contextWindow.maxTokens", type: "number", optional: true, min: 8000, max: 2000000, step: 1000, title: ko ? "컨텍스트 창 최대 토큰" : "Context Window Max Tokens", desc: ko ? "모델의 컨텍스트 창 상한 토큰 수입니다. 비워 두면 서버가 알려 주는 값을 씁니다." : "Maximum model context window tokens. Empty = ask the server.", def: "" },
+      { cat: "context", key: "contextWindow.warnThresholdRatio", type: "number", min: 0.1, max: 1, step: 0.05, title: ko ? "컨텍스트 경고 비율" : "Warn Threshold Ratio", desc: ko ? "창 사용률이 이 비율을 넘으면 경고를 표시합니다." : "Ratio triggering context window warning.", def: 0.78 },
+      { cat: "context", key: "contextWindow.compactAtTokens", type: "number", min: 0, max: 2000000, step: 1000, title: ko ? "자동 압축 시작 토큰" : "Compact At Tokens", desc: ko ? "누적 토큰이 이 값을 넘으면 자동 컨텍스트 압축을 시작합니다." : "Token count triggering compaction.", def: 0 },
       { cat: "context", key: "contextWindow.compaction.targetRatio", type: "number", min: 0.1, max: 0.9, step: 0.05, title: ko ? "압축 목표 비율" : "Compaction Target Ratio", desc: ko ? "압축 후 컨텍스트 창 대비 목표 점유 비율입니다." : "Target ratio after compaction.", def: 0.3 },
       { cat: "context", key: "contextWindow.compaction.summaryMaxTokens", type: "number", min: 500, max: 100000, step: 500, title: ko ? "압축 요약 최대 토큰" : "Compaction Summary Max Tokens", desc: ko ? "압축 요약 블록 생성 시 허용할 최대 토큰 수입니다." : "Max tokens for compaction summary.", def: 20000 },
       { cat: "context", key: "contextWindow.compaction.blocks", type: "enum", choices: enums.compactionBlocks || ["off", "auto"], title: ko ? "블록 압축 모드" : "Compaction Blocks Mode", desc: ko ? "대화 이력의 블록 단위 압축 사용 여부입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Block compaction mode. (VS Code compatibility only — not applied in Desktop)", def: "auto" },
-      { cat: "context", key: "contextStore.enabled", type: "boolean", title: ko ? "컨텍스트 저장소 (SQLite FTS5) 사용" : "Enable Context Store", desc: ko ? "압축된 이력을 SQLite FTS5 저장소에 보관하고 검색·복원합니다." : "Enable persistent FTS5 context store.", def: true },
+      { cat: "context", key: "contextStore.enabled", type: "boolean", title: ko ? "컨텍스트 저장소 (SQLite FTS5) 사용" : "Enable Context Store", desc: ko ? "압축된 이력을 SQLite FTS5 저장소에 보관하고 검색·복원합니다." : "Enable persistent FTS5 context store.", def: false },
       { cat: "context", key: "contextStore.journal.enabled", type: "boolean", title: ko ? "세션 저널 기록" : "Enable Session Journal", desc: ko ? "실행 결정·규칙·압축 이벤트를 세션 저널에 기록합니다." : "Record events to session journal.", def: true },
       { cat: "context", key: "toolOutput.gate.enabled", type: "boolean", title: ko ? "도구 출력 게이트 활성화" : "Enable Tool Output Gate", desc: ko ? "매우 큰 도구 출력을 요약 봉투로 감싸고 원문은 보관합니다." : "Gate oversized tool outputs.", def: true },
       { cat: "context", key: "memory.recall.maxInjectBytes", type: "number", min: 256, max: 200000, step: 512, title: ko ? "메모리 회상 최대 주입 바이트" : "Memory Recall Max Bytes", desc: ko ? "Notepad/ProjectMemory 에서 시스템 프롬프트에 주입할 최대 바이트 수입니다." : "Max memory bytes injected per run.", def: 16000 },
@@ -791,18 +815,18 @@
       { cat: "visibility", key: "undo.showWarnings", type: "boolean", title: ko ? "Undo 경고 메시지 표시" : "Show Undo Warnings", desc: ko ? "인코딩 손상 의심 · Undo 대상 제외 등 되돌리기 관련 경고 안내를 채팅에 표시합니다. 꺼도 되돌리기 자체는 그대로 동작합니다." : "Show undo-related warnings (suspected encoding damage, files excluded from undo tracking). Undo itself keeps working when this is off.", def: true },
 
       // 6) Goal (/goal)
-      { cat: "goal", key: "goal.maxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "Goal 최대 반복 횟수" : "Goal Max Iterations", desc: ko ? "/goal 실행 시 최대 반복 횟수입니다." : "Max /goal iterations.", def: 999 },
-      { cat: "goal", key: "goal.maxAutoContinues", type: "number", min: 1, max: 999, step: 1, title: ko ? "Goal 최대 자동 이어가기" : "Goal Max Auto Continues", desc: ko ? "/goal 실행 중 자동 이어가기 최대 횟수입니다." : "Max /goal auto continues.", def: 999 },
-      { cat: "goal", key: "goal.tokenBudget", type: "number", min: 1000, max: 10000000, step: 10000, title: ko ? "Goal 토큰 예산" : "Goal Token Budget", desc: ko ? "/goal 세션 전체에 허용할 총 토큰 예산입니다." : "Total token budget for /goal.", def: 2000000 },
+      { cat: "goal", key: "goal.maxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "Goal 최대 반복 횟수" : "Goal Max Iterations", desc: ko ? "/goal 실행 시 최대 반복 횟수입니다." : "Max /goal iterations.", def: 5 },
+      { cat: "goal", key: "goal.maxAutoContinues", type: "number", min: 0, max: 999, step: 1, title: ko ? "Goal 최대 자동 이어가기" : "Goal Max Auto Continues", desc: ko ? "/goal 실행 중 자동 이어가기 최대 횟수입니다." : "Max /goal auto continues.", def: 5 },
+      { cat: "goal", key: "goal.tokenBudget", type: "number", min: 0, max: 10000000, step: 10000, title: ko ? "Goal 토큰 예산" : "Goal Token Budget", desc: ko ? "/goal 세션 전체에 허용할 총 토큰 예산입니다." : "Total token budget for /goal.", def: 0 },
       { cat: "goal", key: "goal.requireUserReviewOnNoVerifier", type: "boolean", title: ko ? "검증기 없을 때 사용자 검토 요구" : "Require User Review Without Verifier", desc: ko ? "자동 검증 명령이 없을 때 완료 전 사용자 승인을 요청합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Ask user review when no verifier is set. (VS Code compatibility only — not applied in Desktop)", def: false },
-      { cat: "goal", key: "goal.maxConsecutiveFailures", type: "number", min: 1, max: 999, step: 1, title: ko ? "최대 연속 실패 허용" : "Max Consecutive Failures", desc: ko ? "연속 실패가 이 횟수에 도달하면 /goal 을 중단합니다." : "Stop /goal after consecutive failures.", def: 100 },
+      { cat: "goal", key: "goal.maxConsecutiveFailures", type: "number", min: 1, max: 999, step: 1, title: ko ? "최대 연속 실패 허용" : "Max Consecutive Failures", desc: ko ? "연속 실패가 이 횟수에 도달하면 /goal 을 중단합니다." : "Stop /goal after consecutive failures.", def: 3 },
       { cat: "goal", key: "goal.maxVerifierFailures", type: "number", min: 1, max: 99, step: 1, title: ko ? "최대 검증 실패 허용" : "Max Verifier Failures", desc: ko ? "검증 명령이 연속 실패할 수 있는 최대 횟수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max verifier failure count. (VS Code compatibility only — not applied in Desktop)", def: 99 },
       { cat: "goal", key: "goal.maxVerifierOutputBytes", type: "number", min: 1000, max: 1000000, step: 1000, title: ko ? "검증 출력 최대 바이트" : "Max Verifier Output Bytes", desc: ko ? "검증 명령 출력에서 수집할 최대 바이트 수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max bytes captured from verifier output. (VS Code compatibility only — not applied in Desktop)", def: 100000 },
       { cat: "goal", key: "goal.decisionScoreThreshold", type: "number", min: 0, max: 1, step: 0.05, title: ko ? "Goal 판정 점수 임계값" : "Decision Score Threshold", desc: ko ? "완료 수락 판정에 필요한 최소 점수(0~1)입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Minimum score threshold (0-1). (VS Code compatibility only — not applied in Desktop)", def: 0.75 },
 
       // 7) Plan · 모호성 게이트 · 병렬
-      { cat: "plan", key: "plan.maxPhases", type: "number", min: 1, max: 99, step: 1, title: ko ? "Plan 최대 단계 수" : "Plan Max Phases", desc: ko ? "/plan-execute 분해 시 허용할 최대 단계 수입니다." : "Maximum phases in a plan.", def: 50 },
-      { cat: "plan", key: "plan.phaseMaxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "단계별 최대 반복 횟수" : "Phase Max Iterations", desc: ko ? "각 계획 단계가 사용할 수 있는 최대 반복 횟수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max iterations per plan phase. (VS Code compatibility only — not applied in Desktop)", def: 999 },
+      { cat: "plan", key: "plan.maxPhases", type: "number", min: 1, max: 99, step: 1, title: ko ? "Plan 최대 단계 수" : "Plan Max Phases", desc: ko ? "/plan-execute 분해 시 허용할 최대 단계 수입니다." : "Maximum phases in a plan.", def: 8 },
+      { cat: "plan", key: "plan.phaseMaxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "단계별 최대 반복 횟수" : "Phase Max Iterations", desc: ko ? "각 계획 단계가 사용할 수 있는 최대 반복 횟수입니다." : "Max iterations per plan phase.", def: 40 },
       { cat: "plan", key: "plan.planTokenBudget", type: "number", min: 1000, max: 10000000, step: 10000, title: ko ? "Plan 총 토큰 예산" : "Plan Token Budget", desc: ko ? "계획 실행 전체에 할당할 토큰 예산입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Total token budget for /plan-execute. (VS Code compatibility only — not applied in Desktop)", def: 200000 },
       { cat: "plan", key: "plan.maxConsecutivePhasePauses", type: "number", min: 1, max: 99, step: 1, title: ko ? "최대 연속 단계 일시중지" : "Max Consecutive Phase Pauses", desc: ko ? "단계 일시중지가 연속 허용되는 최대 횟수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max consecutive paused phases. (VS Code compatibility only — not applied in Desktop)", def: 99 },
       { cat: "plan", key: "plan.confirmDecomposition", type: "boolean", title: ko ? "분해 결과 확인 받기" : "Confirm Decomposition", desc: ko ? "계획 분해 후 실행 전 사용자 확인을 요청합니다." : "Ask confirmation after decomposing plan.", def: true },
@@ -823,21 +847,21 @@
       { cat: "plan", key: "multiEdit.maxConsecutiveAgentFailures", type: "number", min: 1, max: 99, step: 1, title: ko ? "Multi-Edit 최대 연속 실패" : "Max Consecutive Agent Failures", desc: ko ? "하위 에이전트 연속 실패 허용 한도입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max consecutive agent failures. (VS Code compatibility only — not applied in Desktop)", def: 3 },
 
       // 8) 훅 · Think 예산
-      { cat: "hooks", key: "hooks.timeoutMs", type: "number", min: 100, max: 600000, step: 1000, title: ko ? "훅 실행 타임아웃 (ms)" : "Hooks Timeout (ms)", desc: ko ? "라이프사이클 훅 명령의 최대 실행 시간(ms)입니다." : "Lifecycle hook timeout in ms.", def: 50000 },
+      { cat: "hooks", key: "hooks.timeoutMs", type: "number", min: 100, max: 600000, step: 1000, title: ko ? "훅 실행 타임아웃 (ms)" : "Hooks Timeout (ms)", desc: ko ? "라이프사이클 훅 명령의 최대 실행 시간(ms)입니다." : "Lifecycle hook timeout in ms.", def: 30000 },
       { cat: "hooks", key: "hooks.contextInjection.maxCharsPerFile", type: "number", min: 500, max: 200000, step: 1000, title: ko ? "컨텍스트 주입 파일당 최대 글자 수" : "Max Chars Per Injected File", desc: ko ? "AGENTS.md 등 주입 파일 1개당 최대 글자 수입니다." : "Max characters per injected file.", def: 20000 },
       { cat: "hooks", key: "hooks.contextInjection.maxTotalChars", type: "number", min: 1000, max: 500000, step: 1000, title: ko ? "컨텍스트 주입 총 최대 글자 수" : "Max Total Injected Chars", desc: ko ? "컨텍스트 주입 전체 합계 최대 글자 수입니다." : "Max total injected characters.", def: 80000 },
       { cat: "hooks", key: "hooks.contextInjection.injectReadme", type: "boolean", title: ko ? "README.md 자동 주입" : "Inject README.md", desc: ko ? "작업공간 루트의 README.md 를 시스템 프롬프트에 자동 포함합니다." : "Auto-inject workspace README.md.", def: false },
-      { cat: "hooks", key: "hooks.toolOutputTruncator.maxOutputChars", type: "number", min: 1000, max: 2000000, step: 1024, title: ko ? "도구 출력 절단 임계 글자 수" : "Tool Output Truncator Max Chars", desc: ko ? "이 글자 수를 넘는 도구 출력은 요약 봉투로 절단됩니다." : "Max chars before tool output gating.", def: 131072 },
+      { cat: "hooks", key: "hooks.toolOutputTruncator.maxOutputChars", type: "number", min: 1000, max: 2000000, step: 1024, title: ko ? "도구 출력 절단 임계 글자 수" : "Tool Output Truncator Max Chars", desc: ko ? "이 글자 수를 넘는 도구 출력은 요약 봉투로 절단됩니다." : "Max chars before tool output gating.", def: 20000 },
       { cat: "hooks", key: "hooks.sessionRecovery.todoContinuation.enabled", type: "boolean", title: ko ? "미완료 TODO 이어가기 복구" : "Todo Continuation Recovery", desc: ko ? "남은 TODO 항목이 있을 때 세션 복구를 안내합니다." : "Enable todo continuation recovery.", def: true },
       { cat: "hooks", key: "hooks.sessionRecovery.emptyResponseRecovery.enabled", type: "boolean", title: ko ? "빈 응답 자동 복구" : "Empty Response Recovery", desc: ko ? "모델이 빈 응답을 반환했을 때 자동 복구를 시도합니다." : "Recover from empty LLM responses.", def: true },
       { cat: "hooks", key: "hooks.thinkMode.enabled", type: "boolean", title: ko ? "Think 모드 활성화" : "Enable Think Mode", desc: ko ? "확장 사고(Extended Thinking / reasoning_effort) 기능을 허용합니다." : "Enable Think Mode / reasoning budgets.", def: true },
-      { cat: "hooks", key: "hooks.thinkMode.highBudget", type: "number", min: 1000, max: 1000000, step: 1024, title: ko ? "Think High 토큰 예산" : "Think High Budget", desc: ko ? "xHigh/High 단계에서 사용할 사고 토큰 예산입니다." : "Thinking token budget for high.", def: 32768 },
-      { cat: "hooks", key: "hooks.thinkMode.mediumBudget", type: "number", min: 1000, max: 1000000, step: 1024, title: ko ? "Think Medium 토큰 예산" : "Think Medium Budget", desc: ko ? "Medium/Auto 단계에서 사용할 사고 토큰 예산입니다." : "Thinking token budget for medium.", def: 16384 },
-      { cat: "hooks", key: "hooks.thinkMode.minimalBudget", type: "number", min: 100, max: 1000000, step: 512, title: ko ? "Think Low/Minimal 토큰 예산" : "Think Minimal Budget", desc: ko ? "Low 단계에서 사용할 사고 토큰 예산입니다." : "Thinking token budget for low.", def: 8096 },
+      { cat: "hooks", key: "hooks.thinkMode.highBudget", type: "number", optional: true, min: 1000, max: 1000000, step: 1024, title: ko ? "Think High 토큰 예산" : "Think High Budget", desc: ko ? "xHigh/High 단계에서 사용할 사고 토큰 예산입니다. 비워 두면 최대 출력 토큰에 맞춰 자동으로 정합니다." : "Thinking token budget (empty = automatic) for high.", def: "" },
+      { cat: "hooks", key: "hooks.thinkMode.mediumBudget", type: "number", optional: true, min: 1000, max: 1000000, step: 1024, title: ko ? "Think Medium 토큰 예산" : "Think Medium Budget", desc: ko ? "Medium/Auto 단계에서 사용할 사고 토큰 예산입니다. 비워 두면 최대 출력 토큰에 맞춰 자동으로 정합니다." : "Thinking token budget (empty = automatic) for medium.", def: "" },
+      { cat: "hooks", key: "hooks.thinkMode.minimalBudget", type: "number", optional: true, min: 100, max: 1000000, step: 512, title: ko ? "Think Low/Minimal 토큰 예산" : "Think Minimal Budget", desc: ko ? "Low 단계에서 사용할 사고 토큰 예산입니다. 비워 두면 최대 출력 토큰에 맞춰 자동으로 정합니다." : "Thinking token budget (empty = automatic) for low.", def: "" },
 
       // 9) 통합 · MCP 서버
       { cat: "mcp", key: "integrations.mcp.enabled", type: "boolean", title: ko ? "MCP 통합 활성화" : "Enable MCP Integration", desc: ko ? "외부 MCP 서버 연결 및 도구 브리지를 활성화합니다." : "Enable Model Context Protocol servers.", def: true },
-      { cat: "mcp", key: "integrations.mcp.defaultRequestTimeoutMs", type: "number", min: 1000, max: 600000, step: 1000, title: ko ? "MCP 기본 요청 타임아웃 (ms)" : "MCP Default Request Timeout (ms)", desc: ko ? "개별 타임아웃이 없는 MCP 서버의 기본 타임아웃입니다." : "Default timeout for MCP requests.", def: 150000 },
+      { cat: "mcp", key: "integrations.mcp.defaultRequestTimeoutMs", type: "number", min: 1000, max: 600000, step: 1000, title: ko ? "MCP 기본 요청 타임아웃 (ms)" : "MCP Default Request Timeout (ms)", desc: ko ? "개별 타임아웃이 없는 MCP 서버의 기본 타임아웃입니다." : "Default timeout for MCP requests.", def: 30000 },
       { cat: "mcp", key: "integrations.mcp.servers", type: "mcpServers", title: ko ? "MCP 서버 목록 (ON/OFF + JSON)" : "MCP Servers", desc: ko ? "Playwright, Filesystem, Excel, PowerPoint, REA 등 MCP 서버를 켜고 끄거나 JSON 을 편집합니다." : "Configure MCP servers list.", def: [] },
       { cat: "mcp", key: "integrations.plugins.enabled", type: "boolean", title: ko ? "플러그인 통합 활성화" : "Enable Plugins", desc: ko ? "사용자 정의 플러그인 매니페스트 및 도구를 로드합니다." : "Enable plugin loader.", def: true },
       { cat: "mcp", key: "integrations.claudeCompat.autoLoadGlobalPlugins", type: "boolean", title: ko ? "전역 Claude 플러그인·MCP 자동 로드 (~/.claude)" : "Auto-load Global Claude Plugins & MCP (~/.claude)", desc: ko ? "사용자 홈(~/.claude/plugins, ~/.claude.json)의 Claude Code 플러그인·스킬·MCP를 모든 작업공간에서 자동 활성화합니다. 끄면 로컬(.claude/, .mcp.json)만 로드해 시작 속도와 토큰 사용량을 줄입니다." : "Automatically load global ~/.claude plugins, skills, and MCP servers in every workspace. Keep off for faster startup and smaller prompts.", def: false },
@@ -845,7 +869,7 @@
       { cat: "mcp", key: "integrations.github.enabled", type: "boolean", title: ko ? "GitHub 통합 활성화" : "Enable GitHub Integration", desc: ko ? "GitHub 연동 기능을 활성화합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Enable GitHub integration. (VS Code compatibility only — not applied in Desktop)", def: true },
 
       // 10) Second Brain · 스킬
-      { cat: "brain", key: "secondBrain.enabled", type: "boolean", title: ko ? "Second Brain 활성화" : "Enable Second Brain", desc: ko ? "Obsidian / OKF 볼트 연동 및 개념 노트 기능을 켭니다." : "Enable Second Brain vault.", def: true },
+      { cat: "brain", key: "secondBrain.enabled", type: "boolean", title: ko ? "Second Brain 활성화" : "Enable Second Brain", desc: ko ? "Obsidian / OKF 볼트 연동 및 개념 노트 기능을 켭니다." : "Enable Second Brain vault.", def: false },
       { cat: "brain", key: "secondBrain.path", type: "string", title: ko ? "Second Brain 볼트 경로" : "Second Brain Vault Path", desc: ko ? "Obsidian 볼트 또는 노트 저장 폴더 경로입니다." : "Local vault directory path.", def: "" },
       { cat: "brain", key: "secondBrain.contextInjectEnabled", type: "boolean", title: ko ? "Second Brain 자동 컨텍스트 주입" : "Second Brain Auto Context Inject", desc: ko ? "질문과 관련된 볼트 노트를 시스템 프롬프트에 자동 주입합니다." : "Inject relevant vault notes into prompts.", def: false },
       { cat: "brain", key: "secondBrain.autoIndexUsedFiles", type: "boolean", title: ko ? "사용한 파일 자동 색인" : "Auto Index Used Files", desc: ko ? "대화 중 참조한 파일을 볼트 색인에 자동 반영합니다." : "Auto-index files used during runs.", def: true },
@@ -876,7 +900,11 @@
     // 폴더 칸은 화면이 현재 폴더로 맞추기도 하므로 직접 고쳤을 때만 변경으로 본다.
     function comparableState() { return JSON.stringify(Object.assign({}, state, { workspace: "" })); }
     var openedState = comparableState();
+    // 저장은 여기서 달라진 항목만 보낸다 — 화면의 기본값을 설정 파일에 굳히지 않는다 (35차 QA BUG-008).
+    var openedValues = JSON.parse(JSON.stringify(state));
     var openedWorkspace = state.workspace;
+    // JSON 칸에 문법이 틀린 글이 남아 있는 항목 — 저장을 막는다 (35차 QA BUG-030). 칸이 다시 그려지면(상태로 되돌려지면) 비운다.
+    var invalidJson = {};
     var workspaceTyped = false;
     var jsonShown = "";
 
@@ -1261,6 +1289,7 @@
         var list = Array.isArray(state[spec.key]) ? state[spec.key] : [];
         var jta = el("textarea", { class: "connect-desktop-input", rows: "6" });
         jta.value = JSON.stringify(list, null, 2);
+        delete invalidJson[spec.key];
         if (spec.type === "mcpServers" && list.length) {
           var quick = el("div", { class: "connect-desktop-grid-2", style: "margin-bottom:8px" });
           list.forEach(function (srv, idx) {
@@ -1287,6 +1316,12 @@
         jta.addEventListener("input", function () {
           try {
             var p = JSON.parse(jta.value);
+            if (!Array.isArray(p)) {
+              invalidJson[spec.key] = ko ? "배열이어야 합니다" : "must be an array";
+              setStatus(spec.key + (ko ? ": JSON 배열이어야 합니다." : ": must be a JSON array."), true);
+              return;
+            }
+            delete invalidJson[spec.key];
             if (Array.isArray(p)) {
               state[spec.key] = p;
               if (spec.type === "mcpServers") {
@@ -1312,6 +1347,7 @@
               syncMod();
             }
           } catch (e) {
+            invalidJson[spec.key] = e.message;
             setStatus(spec.key + " JSON 오류: " + e.message, true);
           }
         });
@@ -1321,8 +1357,26 @@
       return wrap;
     }
 
+    var BASIC_KEYS = ["workspace", "baseUrl", "engine", "model", "apiKey", "mode", "permissionMode", "language", "outputLanguage",
+      "requestTimeout", "generation.temperature", "generation.maxOutputTokens", "runtime.maxIterations",
+      "outputVisibility.showStatus", "outputVisibility.showToolOutput", "integrations.webSearch.enabled"];
+    var showAdvanced = false;
+    function syncAdvancedToggle() {
+      advancedToggle.textContent = showAdvanced
+        ? (ko ? "기본 설정만 보기" : "Show basic only")
+        : (ko ? "고급 설정 모두 보기" : "Show all advanced settings");
+      advancedToggle.setAttribute("aria-pressed", showAdvanced ? "true" : "false");
+    }
+    syncAdvancedToggle();
+    advancedToggle.addEventListener("click", function () {
+      showAdvanced = !showAdvanced;
+      if (!showAdvanced && activeCat !== "all" && activeCat !== "agents") activeCat = "all";
+      syncAdvancedToggle();
+      renderList();
+    });
+
     function matchesQuery(spec, q) {
-      if (!q) return true;
+      if (!q) return showAdvanced || BASIC_KEYS.indexOf(spec.key) >= 0;
       var hay = (spec.key + " " + spec.title + " " + spec.desc + " " + spec.cat).toLowerCase();
       return hay.indexOf(q) >= 0;
     }
@@ -1756,6 +1810,9 @@
           navCounts[c.id].textContent = String(counts[c.id] || 0);
         }
         navButtons[c.id].classList.toggle("is-active", activeCat === c.id);
+        // 기본 보기에서는 보일 설정이 없는 분류를 접는다.
+        var hide = !showAdvanced && !q && c.id !== "all" && c.id !== "agents" && !(counts[c.id] > 0);
+        navButtons[c.id].style.display = hide ? "none" : "";
       });
 
       content.innerHTML = "";
@@ -1895,27 +1952,12 @@
         var why = numberProblem(spec, state[spec.key]);
         if (why) problems.push((spec.title || spec.key) + " — " + why);
       });
+      Object.keys(invalidJson).forEach(function (key) { problems.push(key + " — " + invalidJson[key]); });
       if (problems.length) {
         setStatus((ko ? "저장하지 않았습니다. 값을 확인하세요: " : "Not saved. Check: ") + problems.slice(0, 3).join(" / ") + (problems.length > 3 ? " …" : ""), true);
         return;
       }
-      var advanced = {};
-      SCHEMA.forEach(function (spec) {
-        if (["workspace", "baseUrl", "engine", "model", "mode", "permissionMode", "apiKey"].indexOf(spec.key) >= 0) return;
-        var v = state[spec.key];
-        if (v === "" && spec.optional) return;
-        advanced[spec.key] = v;
-      });
-      var message = {
-        type: "desktop:saveSettings",
-        workspace: String(state.workspace || "").trim(),
-        baseUrl: String(state.baseUrl || "").trim(),
-        engine: String(state.engine || "openai-compat"),
-        model: String(state.model || "").trim(),
-        mode: String(state.mode || "auto"),
-        permissionMode: String(state.permissionMode || "workspaceWrite"),
-        advanced: advanced
-      };
+      var message = settingsSaveMessage(SCHEMA, openedValues, state, workspaceTyped && state.workspace !== openedWorkspace);
       if (String(state.apiKey || "").trim()) message.apiKey = String(state.apiKey).trim();
       save.disabled = true;
       setStatus(TEXT.saving, false);
@@ -1953,9 +1995,10 @@
         (jsonMode && jsonArea.value !== jsonShown);
     };
     settingsSnapshot = function () {
-      var saved = { state: comparableState(), workspace: state.workspace, json: jsonArea.value };
+      var saved = { state: comparableState(), values: JSON.stringify(state), workspace: state.workspace, json: jsonArea.value };
       return function () {
         openedState = saved.state;
+        openedValues = JSON.parse(saved.values);
         openedWorkspace = saved.workspace;
         workspaceTyped = false;
         jsonShown = saved.json;
@@ -2161,6 +2204,14 @@
         (activeObj.engine || "openai-compat") + " · " + (activeObj.baseUrl || "-") +
         (activeObj.model ? " · " + activeObj.model : "")
       ));
+      var eff = report.effective;
+      if (eff && eff.baseUrl && (eff.baseUrl !== activeObj.baseUrl || (eff.model || "") !== (activeObj.model || ""))) {
+        // 환경변수 · 공유 .env 가 프로필을 덮고 있다 — 실제로 쓰는 서버를 말한다 (35차 QA BUG-044).
+        bLeft.appendChild(el("div", { class: "connect-desktop-hint", style: "color:#e5a50a;font-weight:600" },
+          (ko ? "⚠ 환경변수/.env 가 프로필을 덮어써 실제로는 이 서버를 씁니다: " : "⚠ Environment variables / .env override the profile; the engine really uses: ") +
+          (eff.engine || "openai-compat") + " · " + eff.baseUrl + (eff.model ? " · " + eff.model : "")
+        ));
+      }
       banner.appendChild(bLeft);
       wrap.appendChild(banner);
     }

@@ -224,15 +224,24 @@ export class SidebarChatProvider implements vscode.WebviewViewProvider {
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly secrets: ApiKeyStore) {
     // 저장소의 .vscode/settings.json 은 권한을 조이기만 할 수 있다 — 데스크톱과 같은 가드 (종합 QA 2026-10-17, M-9).
-    this.settings = Settings.loadInstallation(guardWorkspaceEscalation(vscode.workspace.getConfiguration("connectCode"), this.workspaceGuardOptions()));
+    this.settings = this.loadSidebarSettings();
     this.controller = new RuntimeController({
       onQueueEvent: (event) => this.onQueueEvent(event),
     });
   }
 
+  /**
+   * 사이드바의 설정. 화면에서 [계획만] 을 고른 사용자는 "파일이 바뀌지 않는다" 를 고른 것이므로, 이 호스트는
+   * `planFirst.planModeOnly` 를 켠다 — 계획 파일 말고는 승인으로도 바뀌지 않는다 (35차 BUG-023).
+   */
+  private loadSidebarSettings(): ConnectSettings {
+    const loaded = Settings.loadInstallation(guardWorkspaceEscalation(vscode.workspace.getConfiguration("connectCode"), this.workspaceGuardOptions()));
+    return { ...loaded, planFirst: { ...loaded.planFirst, planModeOnly: true } };
+  }
+
   refreshSettings(): void {
     if (this._suppressSettingsRefresh) return;
-    const next = Settings.loadInstallation(guardWorkspaceEscalation(vscode.workspace.getConfiguration("connectCode"), this.workspaceGuardOptions()));
+    const next = this.loadSidebarSettings();
     const changes = diffSettings(this.settings, next);
     this.settings = next;
     // Update header/state in place. Do NOT call postInit() — it re-posts restoreMessages and

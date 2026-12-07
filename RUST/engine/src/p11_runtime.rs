@@ -77,7 +77,11 @@ pub fn parse_context_overflow_limit(message: &str) -> Option<u32> {
     ];
     for kw in &keywords {
         if let Some(pos) = lower.find(kw) {
-            let end = (pos + kw.len() + 48).min(lower.len());
+            let mut end = (pos + kw.len() + 48).min(lower.len());
+            // 서버 오류 문구에 한글 등이 있으면 48바이트 경계가 글자 중간일 수 있다.
+            while !lower.is_char_boundary(end) {
+                end -= 1;
+            }
             let rest = &lower[pos + kw.len()..end];
             if let Some((byte_idx, _)) = rest.char_indices().find(|(_, c)| c.is_ascii_digit()) {
                 let digits: String = rest[byte_idx..]

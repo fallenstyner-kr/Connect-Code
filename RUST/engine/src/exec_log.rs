@@ -167,7 +167,8 @@ fn mask_value(val: &str, level: &str) -> String {
 /// `Bearer <token>` 형태 — `bearer ` 다음 토큰을 마스킹.
 fn mask_bearer(text: &str) -> String {
     let needle = "bearer ";
-    let lower = text.to_lowercase();
+    // ASCII 소문자화는 바이트 길이를 바꾸지 않는다 — `to_lowercase` 의 위치로 원문을 자르면 패닉할 수 있다.
+    let lower = text.to_ascii_lowercase();
     match lower.find(needle) {
         Some(idx) => {
             let before = &text[..idx];
