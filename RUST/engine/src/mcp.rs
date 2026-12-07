@@ -968,6 +968,11 @@ impl McpLifecycle {
 
     /// `cfg` 로 연결한다 — initialize → tools/list.
     pub fn connect(&mut self, cfg: &McpServerConfig, cwd: &Path) -> Result<(), McpError> {
+        self.connect_abortable(cfg, cwd, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// `connect` 와 같고, `stop` 이 켜지면 서버의 응답을 기다리는 요청을 깨운다.
+    pub fn connect_abortable(&mut self, cfg: &McpServerConfig, cwd: &Path, stop: &std::sync::atomic::AtomicBool) -> Result<(), McpError> {
         self.state = McpState::Connecting;
         self.error = None;
         let transport: Box<dyn Transport> = match cfg.transport.as_str() {
@@ -994,8 +999,22 @@ impl McpLifecycle {
             .unwrap_or(DEFAULT_TIMEOUT);
         // 초기 프로세스 기동·핸드셰이크에는 최소 5초 여유를 주고, 연결 후 도구 호출부터 설정된 request_timeout 을 적용한다.
         let mut client = McpClient::new(transport, request_timeout.max(Duration::from_secs(5)));
-        client.initialize()?;
-        let tools = client.list_tools()?;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let handshake = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                use std::sync::atomic::Ordering::SeqCst;
+                while !done.load(SeqCst) {
+                    if stop.load(SeqCst) {
+                        client.abort();
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            });
+            let result = client.initialize().and_then(|_| client.list_tools());
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            result
+        });
+        let tools = handshake?;
         client.set_timeout(request_timeout);
         self.tools = tools;
         self.client = Some(Arc::new(client));
@@ -1285,6 +1304,12 @@ pub struct McpRetry {
 }
 
 impl McpRetry {
+    /// 사용자가 접속을 중지했다 — 곧바로 이어지는 지시가 같은 서버를 또 기다리지 않게, 두 번 실패한 것으로 친다.
+    pub fn stopped(&mut self, name: &str, turn: u64) {
+        self.failed(name, turn);
+        self.failed(name, turn);
+    }
+
     /// `turn` 번째 지시에서 `name` 연결에 실패했다.
     pub fn failed(&mut self, name: &str, turn: u64) {
         let failures = self.failed.get(name).map_or(0, |f| f.0) + 1;
@@ -1684,6 +1709,20 @@ impl McpManager {
     /// 바로 그 순서다 (실패 시 spawn 하지 않고 상태를 남긴다). 사용자 정의 서버는
     /// 이 규칙의 대상이 아니다 — 원본도 그렇다 ("가정하지 않는다").
     pub fn connect(&mut self, name: &str, cwd: &Path) -> Result<(), McpError> {
+        let Some(cfg) = self.begin_connect(name)? else {
+            return Ok(());
+        };
+        self.lifecycles.get_mut(name).unwrap().connect(&cfg, cwd)
+    }
+
+    /// 따로 접속한 결과를 넣는다.
+    pub fn finish_connect(&mut self, name: &str, lifecycle: McpLifecycle) {
+        self.lifecycles.insert(name.to_string(), lifecycle);
+    }
+
+    /// 접속의 앞부분 — 띄워도 되는지 판정한다. 앱이 띄운 서버는 여기서 붙이고 `None` 을, 그 밖에는
+    /// 접속에 쓸 설정을 돌려준다.
+    pub fn begin_connect(&mut self, name: &str) -> Result<Option<McpServerConfig>, McpError> {
         let cfg = self
             .configs
             .iter()
@@ -1698,7 +1737,7 @@ impl McpManager {
             return match link {
                 crate::mcp_host::Link::Ready { transport, tools } => {
                     lc.attach(transport, tools);
-                    Ok(())
+                    Ok(None)
                 }
                 crate::mcp_host::Link::Unavailable(reason) => {
                     lc.state = McpState::Failed;
@@ -1725,11 +1764,10 @@ impl McpManager {
             }
             _ => None,
         };
-        let lc = self.lifecycles.get_mut(name).unwrap();
-        match launch {
-            Some(l) => lc.connect(&launch_config(cfg, &l), cwd),
-            None => lc.connect(cfg, cwd),
-        }
+        Ok(Some(match launch {
+            Some(l) => launch_config(cfg, &l),
+            None => cfg.clone(),
+        }))
     }
 
     /// 원본 `status()` 가 각 서버에 싣는 `preflight` 필드 — 남지 않은 이유가 그것이다.

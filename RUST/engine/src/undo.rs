@@ -1129,6 +1129,68 @@ impl UndoManager {
             && !crate::tools::is_symlink_or_junction(abs)
     }
 
+    /// 방금 이 프로세스가 읽은 작업 폴더 밖 파일의 상태를 증명 목록에 적는다. 안의 파일은 적지 않는다.
+    fn prove_outside(&self, path: &str, side: &SnapshotSideData) {
+        let abs = crate::tools::resolve(&self.workspace, path);
+        if side.unreadable || crate::workspace_guard::is_within_workspace(&self.workspace, &abs) {
+            return;
+        }
+        let bytes = match side.existed {
+            Some(false) => None,
+            _ => std::fs::read(&abs).ok(),
+        };
+        let proof = outside_proof(&abs, side.existed, bytes.as_deref());
+        let mut proofs = read_outside_proofs(&self.workspace);
+        if proofs.contains(&proof) {
+            return;
+        }
+        proofs.push(proof);
+        if proofs.len() > MAX_OUTSIDE_PROOFS {
+            proofs.drain(..proofs.len() - MAX_OUTSIDE_PROOFS);
+        }
+        let ledger = outside_ledger_path(&self.workspace);
+        if let Some(dir) = ledger.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = crate::storage::atomic_write(&ledger, serde_json::to_string(&proofs).unwrap_or_default().as_bytes());
+    }
+
+    /// 이 스냅샷의 한쪽을 디스크에 써도 되는가 — 작업 폴더 안이거나, 밖이면 우리가 적어 둔 상태일 때.
+    fn may_restore(&self, f: &FileSnapshot, side: SnapshotSide) -> bool {
+        let abs = crate::tools::resolve(&self.workspace, &f.path);
+        if Self::is_safe_undo_target(&self.workspace, &abs) {
+            return true;
+        }
+        if crate::tools::is_symlink_or_junction(&abs) || crate::workspace_guard::is_within_workspace(&self.workspace, &abs) {
+            return false;
+        }
+        let (bytes, existed) = match side {
+            SnapshotSide::Before => (f.before_bytes_in(&self.workspace), f.before_existed),
+            SnapshotSide::After => (f.after_bytes_in(&self.workspace), f.after_existed),
+        };
+        read_outside_proofs(&self.workspace).contains(&outside_proof(&abs, existed, bytes.as_deref()))
+    }
+
+    /// 쓸 수 없어 남겨 둔 파일을 알린다.
+    fn note_left_outside(&mut self, files: &[FileSnapshot], side: SnapshotSide) {
+        let left: Vec<String> = files
+            .iter()
+            .filter(|f| !f.unreadable && !self.may_restore(f, side))
+            .map(|f| f.path.clone())
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        let note = crate::i18n::tr(
+            &format!("작업 폴더 밖이거나 링크라서 그대로 둔 파일: {}", sample_paths(&left)),
+            &format!("Left unchanged (outside the work folder or a link): {}", sample_paths(&left)),
+        );
+        self.undo_notice = Some(match self.undo_notice.take() {
+            Some(before) => format!("{before} {note}"),
+            None => note,
+        });
+    }
+
     /// `.connect-code/undo.json` 에서 복원해 만든다 — 엔진은 프롬프트마다 새로 뜨므로
     /// 크로스 프로세스 `/undo` 에는 영속이 필요하다 (2026-11-15).
     /// 죽은 프로세스가 남긴 `open` 체크포인트는 디스크 `after` 를 채워 복구 가능 상태로 확정한다 (`R-03`).
@@ -1197,6 +1259,15 @@ impl UndoManager {
         let committed_str = crate::p19_undo::UndoStatus::Committed.as_str();
         let last_id = self.checkpoints.last().map(|c| c.id.clone());
         let mut dead_ids: Vec<String> = Vec::new();
+        let recoverable: std::collections::HashSet<(String, String)> = self
+            .checkpoints
+            .iter()
+            .filter(|cp| cp.status == open_str)
+            .flat_map(|cp| {
+                cp.files.iter().filter(|f| self.may_restore(f, SnapshotSide::Before)).map(|f| (cp.id.clone(), f.path.clone()))
+            })
+            .collect();
+        let mut recovered_outside: Vec<(String, SnapshotSideData)> = Vec::new();
         for cp in &mut self.checkpoints {
             if cp.status != open_str {
                 continue;
@@ -1212,12 +1283,13 @@ impl UndoManager {
             for f in &mut cp.files {
                 if f.after_existed.is_none() {
                     let abs = crate::tools::resolve(&self.workspace, &f.path);
-                    if !Self::is_safe_undo_target(&self.workspace, &abs) {
+                    if !recoverable.contains(&(cp.id.clone(), f.path.clone())) {
                         f.unreadable = true;
                         f.unreadable_reason = Some("outside workspace or symlink".into());
                         continue;
                     }
                     let side = read_snapshot_side_in(&abs, &self.workspace);
+                    recovered_outside.push((f.path.clone(), side.clone()));
                     f.after = side.text;
                     f.after_b64 = side.b64;
                     f.after_blob = side.blob;
@@ -1242,6 +1314,9 @@ impl UndoManager {
                     self.last_aborted_note = None;
                 }
             }
+        }
+        for (path, side) in &recovered_outside {
+            self.prove_outside(path, side);
         }
         for id in &dead_ids {
             let empty = self.checkpoints.iter().any(|c| &c.id == id && c.files.is_empty());
@@ -1278,6 +1353,7 @@ impl UndoManager {
     pub fn record_before(&mut self, path: &str) {
         let abs = crate::tools::resolve(&self.workspace, path);
         let side = read_snapshot_side_in(&abs, &self.workspace);
+        self.prove_outside(path, &side);
         if let Some(cp) = self.checkpoints.last_mut() {
             if !cp.files.iter().any(|f| f.path == path) {
                 cp.files.push(FileSnapshot {
@@ -1302,6 +1378,7 @@ impl UndoManager {
     pub fn record_after(&mut self, path: &str) {
         let abs = crate::tools::resolve(&self.workspace, path);
         let side = read_snapshot_side_in(&abs, &self.workspace);
+        self.prove_outside(path, &side);
         if let Some(cp) = self.checkpoints.last_mut() {
             if let Some(f) = cp.files.iter_mut().find(|f| f.path == path) {
                 f.after = side.text;
@@ -2279,6 +2356,7 @@ impl UndoManager {
                     }
                     let abs = crate::tools::resolve(&self.workspace, &f.path);
                     let disk_side = read_snapshot_side_in(&abs, &self.workspace);
+                    self.prove_outside(&f.path, &disk_side);
                     if let Ok(cur_bytes) = std::fs::read(&abs) {
                         let bak_file = bak_root.join(f.path.trim_start_matches(['/', '\\']));
                         if let Some(parent) = bak_file.parent() {
@@ -2321,7 +2399,7 @@ impl UndoManager {
             return Err(json!({ "blocked": true, "reason": reason, "checkpointId": target_id }));
         }
         let mut cp = self.redo_stack.remove(idx);
-        let restored = self.apply_snapshots(&cp.files, SnapshotSide::After);
+        let restored = { self.note_left_outside(&cp.files, SnapshotSide::After); self.apply_snapshots(&cp.files, SnapshotSide::After) };
         cp.status = crate::p19_undo::UndoStatus::Redone.as_str().to_string();
         self.checkpoints.push(cp);
         Ok(restored)
@@ -2499,6 +2577,7 @@ impl UndoManager {
             apply.push(f.clone());
         }
         let restored = self.apply_snapshots(&apply, SnapshotSide::Before);
+        let left_from = apply;
         let mut notes: Vec<String> = Vec::new();
         if !shell_files.is_empty() {
             let mut note = format!(
@@ -2524,6 +2603,7 @@ impl UndoManager {
         if !notes.is_empty() {
             self.undo_notice = Some(notes.join(" "));
         }
+        self.note_left_outside(&left_from, SnapshotSide::Before);
         restored
     }
 
@@ -2537,7 +2617,7 @@ impl UndoManager {
                 continue;
             }
             let abs = crate::tools::resolve(&self.workspace, &f.path);
-            if !Self::is_safe_undo_target(&self.workspace, &abs) {
+            if !self.may_restore(f, side) {
                 continue;
             }
             let (bytes_opt, existed_opt) = match side {
@@ -2796,6 +2876,31 @@ impl RunMutationTracker {
     pub fn is_empty(&self) -> bool {
         self.mutations.is_empty()
     }
+}
+
+/// 작업 폴더 밖 파일의 되돌리기 증명 — 공용 데이터 폴더에 둔다. 작업 폴더의 `undo.json` 은 저장소가
+/// 심을 수 있어, 이 목록에 있는 내용만 폴더 밖에 쓴다 (SEC-C01).
+fn outside_ledger_path(workspace: &Path) -> PathBuf {
+    crate::session::workspace_dir(&workspace.to_string_lossy()).join("undo-outside.json")
+}
+
+const MAX_OUTSIDE_PROOFS: usize = 4_000;
+
+fn read_outside_proofs(workspace: &Path) -> Vec<String> {
+    std::fs::read_to_string(outside_ledger_path(workspace))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// "이 경로가 이 상태였다" 의 지문. `bytes` 가 없으면 파일이 없던 상태다.
+fn outside_proof(abs: &Path, existed: Option<bool>, bytes: Option<&[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(crate::workspace_guard::canonical_or_real(abs).to_string_lossy().as_bytes());
+    h.update([0, existed.map_or(2, u8::from), u8::from(bytes.is_some()), 0]);
+    h.update(bytes.unwrap_or_default());
+    format!("{:x}", h.finalize())
 }
 
 /// 바이트 배열 → 원본과 같은 sha256 지문. None 은 그대로 (없음).
@@ -3955,6 +4060,32 @@ mod tests {
         let pre_fallback = um.capture_workspace_snapshot("git checkout -- clean.txt");
         assert!(pre_fallback.git_fast.is_none(), "git mutating command must fall back to full walker");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_approved_write_outside_the_workspace_can_be_undone_and_a_planted_one_cannot() {
+        let base = std::env::temp_dir().join(format!("connect-undo-outside-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        let target = base.join("approved.txt");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&target, "BEFORE").unwrap();
+        let path = target.to_string_lossy().into_owned();
+
+        let mut um = UndoManager::new(&ws);
+        um.start_prompt();
+        um.record_before(&path);
+        std::fs::write(&target, "AFTER").unwrap();
+        um.record_after(&path);
+        um.commit_open();
+        assert_eq!(um.apply_snapshots(&um.checkpoints()[0].files.clone(), SnapshotSide::Before), vec![path.clone()]);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "BEFORE");
+        assert_eq!(um.apply_snapshots(&um.checkpoints()[0].files.clone(), SnapshotSide::After), vec![path.clone()]);
+
+        // 같은 파일이라도 우리가 본 적 없는 내용은 쓰지 않는다.
+        let planted: FileSnapshot = serde_json::from_value(json!({ "path": path, "before": "PWNED", "before_existed": true })).unwrap();
+        assert!(um.apply_snapshots(&[planted], SnapshotSide::Before).is_empty());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "AFTER");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

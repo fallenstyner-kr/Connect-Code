@@ -173,6 +173,7 @@
 
 ## 15. Recent Major Changes (2026-11-15)
 
+- **v1.2.9 (2026-12-07)**: 승인한 폴더 밖 쓰기의 되돌리기 복구(공용 데이터 폴더의 지문으로 확인), MCP 접속 중 중지, 없는 MCP 도구·`web_fetch` 안내. `RUST/source-revision.md` 참조.
 - **v1.2.8 (2026-12-07)**: MCP 서버는 PC 의 환경 변수를 물려받는다(1.2.6 의 격리를 사용자 결정으로 원복 — 다시 넣지 않는다). "항상 허용" 저장 위치와 훅 지문 강화는 유지. `RUST/source-revision.md` 참조.
 - **v1.2.7 (2026-12-07)**: 1.2.6 에서 막힌 기능 7건 복구(리다이렉트·에이전트 승인·사용자 스킬·큰 엑셀 등)와 QA 결함 6건(MCP 편집 화면, `connect-desktop <폴더>` 등). `RUST/source-revision.md` 참조.
 - **v1.2.6 (2026-12-07)**: 보안 취약점·무언정지·MCP·A2A 종합 개선 패키지 A~F 적용(작업공간·시크릿·SSRF·셸·MCP·A2A·WebView·래퍼·설치기 강화, `require_token` 기본 활성화). `RUST/source-revision.md` 참조.

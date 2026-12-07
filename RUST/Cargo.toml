@@ -22,7 +22,7 @@ resolver = "2"
 members = ["engine", "harness", "desktop", "installer", "tools/difftool", "wrapper/vs2022", "tools/vsixpack"]
 
 [workspace.package]
-version = "1.2.8"
+version = "1.2.9"
 edition = "2021"
 license = "MIT"
 authors = ["fallenstyner-kr"]

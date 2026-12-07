@@ -1140,6 +1140,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let hosted = crate::mcp_host::hosted();
         let revision = crate::mcp_host::revision();
         mcp_turn += 1;
+        let mut connect_stopped = false;
         if mcp_opt.is_none() || revision != mcp_revision {
             mcp_revision = revision;
             mcp_defs.clear();
@@ -1171,7 +1172,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
             let mcp_names: Vec<(String, bool)> =
                 manager.configs().iter().map(|c| (c.name.clone(), c.enabled)).collect();
-            for (name, enabled) in mcp_names {
+            let mut pending = mcp_names.into_iter();
+            while let Some((name, enabled)) = pending.next() {
                 if enabled && !hosted {
                     renderer.event(&json!({
                         "type": "userMessage",
@@ -1179,17 +1181,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }));
                 }
                 let started = std::time::Instant::now();
-                let (manager_back, conn_res) = tokio::task::spawn_blocking({
-                    let name_c = name.clone();
-                    let cwd_c = cwd.clone();
-                    move || {
-                        let r = manager.connect(&name_c, &cwd_c);
-                        (manager, r)
-                    }
-                })
-                .await
-                .expect("mcp connect task");
+                let (manager_back, conn_res) = connect_mcp(manager, &name, &cwd, &control_file, &cancel_tx).await;
                 manager = manager_back;
+                if matches!(conn_res, Err(crate::mcp::McpError::Aborted)) {
+                    connect_stopped = true;
+                    mcp_retry.stopped(&name, mcp_turn);
+                    // 아직 시도하지 않은 서버는 다음 지시에서 접속한다.
+                    for (rest, _) in pending.by_ref().filter(|(_, on)| *on) {
+                        mcp_retry.failed(&rest, mcp_turn);
+                    }
+                    break;
+                }
                 if enabled && !hosted && conn_res.is_err() {
                     mcp_retry.failed(&name, mcp_turn);
                 }
@@ -1247,17 +1249,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "type": "userMessage",
                         "event": { "message": crate::i18n::tr(&format!("MCP 서버 '{name}' 에 다시 연결하는 중입니다…"), &format!("Reconnecting to MCP server '{name}'…")), "level": "info" },
                     }));
-                    let (manager_back, conn_res) = tokio::task::spawn_blocking({
-                        let name_c = name.clone();
-                        let cwd_c = cwd.clone();
-                        move || {
-                            let r = manager.connect(&name_c, &cwd_c);
-                            (manager, r)
-                        }
-                    })
-                    .await
-                    .expect("mcp reconnect task");
+                    let (manager_back, conn_res) = connect_mcp(manager, &name, &cwd, &control_file, &cancel_tx).await;
                     manager = manager_back;
+                    if matches!(conn_res, Err(crate::mcp::McpError::Aborted)) {
+                        connect_stopped = true;
+                        mcp_retry.stopped(&name, mcp_turn);
+                        break;
+                    }
                     match conn_res {
                         Ok(()) => {
                             mcp_retry.forget(&name);
@@ -1276,6 +1274,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 mcp_opt = Some(manager);
             }
+        }
+        if connect_stopped {
+            if consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await {
+                undo.commit_open();
+                renderer.summary("", false, "aborted");
+                continue 'outer;
+            }
+            stop_reason = "aborted".to_string();
+            history.push(json!({ "role": "user", "content": prompt }));
+            history.push(json!({ "role": "assistant", "content": "[중단됨]" }));
+            break 'outer;
         }
         let mcp = mcp_opt.as_mut().expect("MCP 관리자는 바로 위에서 만든다");
 
@@ -3530,13 +3539,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             }
                             out
                         }
-                        None => {
-                            let server = tc.name[4..].split_once('_').map(|(s, _)| s).unwrap_or("");
-                            tools::ToolOutcome::err(
-                                format!("mcp server not ready: {server}"),
-                                json!({}),
-                            )
-                        }
+                        None => tools::ToolOutcome::err(
+                            missing_mcp_tool(&tc.name, mcp.configs().iter().map(|c| c.name.as_str()), &mcp_defs),
+                            json!({}),
+                        ),
                     }
                 } else if matches!(tools::normalize_tool_name(&tc.name).as_str(), "skill_mcp_start" | "skill_mcp_call") {
                     // 8차 QA(F-1/M-RT-04C, 2026-12-04): `skill_mcp_start`/`skill_mcp_call`는
@@ -4934,18 +4940,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 }
                                 let enabled = mgr.configs().iter().any(|c| &c.name == name && c.enabled);
                                 if enabled {
-                                    let (mgr_back, conn_res) = tokio::task::spawn_blocking({
-                                        let name_c = name.clone();
-                                        let cwd_c = cwd.clone();
-                                        move || {
-                                            let r = mgr.connect(&name_c, &cwd_c);
-                                            (mgr, r)
-                                        }
-                                    })
-                                    .await
-                                    .expect("daemon mcp connect task");
+                                    let (mgr_back, conn_res) = connect_mcp(mgr, name, &cwd, &control_file, &cancel_tx).await;
                                     mgr = mgr_back;
-                                    if conn_res.is_err() && !hosted {
+                                    // 중지 신호는 남아 있어 곧 시작할 지시가 받는다.
+                                    if matches!(conn_res, Err(crate::mcp::McpError::Aborted)) {
+                                        mcp_retry.stopped(name, mcp_turn + 1);
+                                        let _ = cancel_tx.send(false);
+                                    }
+                                    if conn_res.is_err() && !hosted && !matches!(conn_res, Err(crate::mcp::McpError::Aborted)) {
                                         // 곧 시작할 지시에서 연이어 두 번 기다리지 않는다.
                                         mcp_retry.failed(name, mcp_turn + 1);
                                     } else if conn_res.is_ok() {
@@ -5501,6 +5503,66 @@ fn add_mcp_server_tools(executor: &mut tools::ToolExecutor, defs: &mut Vec<Value
         defs.push(crate::mcp::bridge_definition_named(&nm, name, t));
     }
     let _ = executor.register_mcp(name, tools);
+}
+
+/// MCP 서버 하나에 접속한다. 중지를 누르면 서버의 응답을 기다리지 않고 `McpError::Aborted` 를 돌려준다.
+async fn connect_mcp(
+    mut manager: McpManager,
+    name: &str,
+    cwd: &Path,
+    control_file: &Path,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
+) -> (McpManager, Result<(), crate::mcp::McpError>) {
+    let cfg = match manager.begin_connect(name) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return (manager, Ok(())),
+        Err(e) => return (manager, Err(e)),
+    };
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    // 런타임의 블로킹 작업이 아니라 따로 띄운 스레드다 — 중지한 뒤 프로세스가 끝날 때 기다리지 않는다.
+    std::thread::spawn({
+        let (name, cwd, stop) = (name.to_string(), cwd.to_path_buf(), stop.clone());
+        move || {
+            let mut lifecycle = crate::mcp::McpLifecycle::new(&name);
+            let result = lifecycle.connect_abortable(&cfg, &cwd, &stop);
+            let _ = tx.send((lifecycle, result));
+        }
+    });
+    let _watch = AbortWatch::spawn(control_file, cancel_tx);
+    let mut cancelled = cancel_tx.subscribe();
+    tokio::select! {
+        done = &mut rx => {
+            let (lifecycle, result) = done.expect("mcp connect thread");
+            manager.finish_connect(name, lifecycle);
+            (manager, result)
+        }
+        _ = cancelled.wait_for(|stopped| *stopped) => {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // 깨울 수 있는 전송(stdio)은 곧 끝난다 — 서버 프로세스를 정리할 틈만 준다.
+            let _ = tokio::time::timeout(Duration::from_millis(500), &mut rx).await;
+            (manager, Err(crate::mcp::McpError::Aborted))
+        }
+    }
+}
+
+/// 부를 수 없는 MCP 도구 — 설정한 서버의 이름 꼴이면 그 서버가 준비되지 않은 것이고, 아니면 이름이
+/// 틀린 것이라 쓸 수 있는 이름을 알려 준다.
+fn missing_mcp_tool<'a>(called: &str, servers: impl Iterator<Item = &'a str>, definitions: &[Value]) -> String {
+    for server in servers {
+        if called.starts_with(&format!("mcp_{server}_")) {
+            return format!("mcp server not ready: {server}");
+        }
+    }
+    let known: Vec<&str> = definitions
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str().or_else(|| d["name"].as_str()))
+        .collect();
+    if known.is_empty() {
+        format!("unknown MCP tool '{called}': no MCP tools are available")
+    } else {
+        format!("unknown MCP tool '{called}'. Available MCP tools: {}", known.join(", "))
+    }
 }
 
 /// 중단된 응답으로 기록에 남길 글.
@@ -7099,6 +7161,9 @@ fn describe_restore(redo: bool, outcome: &mut Value) {
     let nothing = files.is_empty() && outcome["restored"].is_array();
     let message = if let Some(reason) = outcome["reason"].as_str() {
         reason.to_string()
+    } else if let Some(notice) = outcome["notice"].as_str().filter(|_| nothing) {
+        // 되돌릴 것은 있었지만 쓰지 못했다 — "없다" 고 말하지 않는다.
+        notice.to_string()
     } else if nothing {
         crate::i18n::tr(
             if redo { "다시 적용할 파일 변경이 없습니다." } else { "되돌릴 파일 변경이 없습니다." },
@@ -7904,6 +7969,9 @@ async fn run_workflow_with_settings(
                 }
                 Err(blocked) => blocked,
             };
+            if let (Some(notice), Some(obj)) = (undo.take_undo_notice(), outcome.as_object_mut()) {
+                obj.insert("notice".into(), json!(notice));
+            }
             describe_restore(true, &mut outcome);
             outcome
         }
@@ -11031,6 +11099,14 @@ mod status_command_tests {
 
 #[cfg(test)]
 mod abort_watch_tests {
+    #[test]
+    fn a_wrong_mcp_tool_name_lists_the_real_ones() {
+        let defs = vec![serde_json::json!({ "type": "function", "function": { "name": "mcp_s_probe" } })];
+        let message = |called: &str| super::missing_mcp_tool(called, ["s", "my_srv"].into_iter(), &defs);
+        assert_eq!(message("mcp__s__probe"), "unknown MCP tool 'mcp__s__probe'. Available MCP tools: mcp_s_probe");
+        assert_eq!(message("mcp_my_srv_read"), "mcp server not ready: my_srv");
+    }
+
     use super::*;
 
     #[test]
