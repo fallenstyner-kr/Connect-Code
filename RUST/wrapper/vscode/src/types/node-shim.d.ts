@@ -174,7 +174,7 @@ declare module "node:child_process" {
   }
   export interface ChildProcessWithoutNullStreams extends ChildProcess {
     // Plan 173 V-15: the sidecar test closes the pipe (stdin EOF) to end the server.
-    stdin: { write(chunk: string, callback?: (error?: Error | null) => void): void; end(): void };
+    stdin: { write(chunk: string, callback?: (error?: Error | null) => void): void; end(): void; on(event: "error", listener: (error: Error) => void): void };
     stdout: NodeReadable;
     stderr: NodeReadable;
   }

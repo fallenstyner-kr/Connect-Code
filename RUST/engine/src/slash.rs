@@ -141,6 +141,11 @@ impl SlashCommandRegistry {
                     workflow: "help",
                 },
                 SlashCommand {
+                    name: "/status",
+                    description: "Show the current model, server, mode, permissions and workspace.",
+                    workflow: "status",
+                },
+                SlashCommand {
                     name: "/version",
                     description: "Show engine version information.",
                     workflow: "version",
@@ -256,8 +261,8 @@ mod tests {
         let r = SlashCommandRegistry::new();
         let q = r.quickpicks();
         let cmds = q["commands"].as_array().unwrap();
-        // 9 + G-07 (OMC 4종) + v1.8.5 (/rename · /storage · /addons 3종) + /plugin + /agent-manager + /agents-config + /compact + /help + /version + /new = 23.
-        assert_eq!(cmds.len(), 23);
+        // 9 + G-07 (OMC 4종) + v1.8.5 (/rename · /storage · /addons 3종) + /plugin + /agent-manager + /agents-config + /compact + /help + /version + /new + /status = 24.
+        assert_eq!(cmds.len(), 24);
         assert!(cmds.iter().any(|c| c["name"] == "/help"));
         assert!(cmds.iter().any(|c| c["name"] == "/version"));
         assert!(cmds.iter().any(|c| c["name"] == "/autopilot"));

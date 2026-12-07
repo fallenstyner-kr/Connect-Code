@@ -1,3 +1,5 @@
+import { activateDesktopBridge } from "./desktopBridge.js";
+import { bridgeExecutable } from "./desktopBridgeSupport.js";
 import * as vscode from "vscode";
 import { Settings } from "./config/Settings.js";
 import { VsCodeSecretStore } from "./config/VsCodeSecretStore.js";
@@ -13,6 +15,12 @@ import { newChat } from "./ui/commands/newChat.js";
 let provider: SidebarChatProvider | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
+  // Windows: 데스크톱 앱과 같은 호스트·화면을 쓴다. 아래 TypeScript 구현은 실행 파일이 없는 플랫폼용이다.
+  const bridge = bridgeExecutable(context.extensionUri.fsPath);
+  if (bridge) {
+    activateDesktopBridge(context, bridge);
+    return;
+  }
   // 업그레이드 키 폴백은 지금 프로필의 수신자를 본다(갭 보고서 #13 · 리뷰 L1). 사이드바와 같은 가드를 지난 값으로 읽는다.
   const secrets = new VsCodeSecretStore(context.secrets,
     () => Settings.loadInstallation(guardWorkspaceEscalation(vscode.workspace.getConfiguration("connectCode"))).profiles);

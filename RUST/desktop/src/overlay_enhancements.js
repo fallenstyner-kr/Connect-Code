@@ -1312,7 +1312,8 @@
     if (collapseBtn) {
       collapseBtn.addEventListener("click", function () {
         setTimeout(function () {
-          post({ type: "desktop:saveUiState", sidebarCollapsed: dom.aside.classList.contains("is-collapsed") });
+          // 좁은 화면에서의 접기 · 펼치기는 저장하지 않는다 — 데스크톱 창의 설정을 바꾸지 않게.
+          if (!(window.matchMedia && window.matchMedia("(max-width: 640px)").matches)) post({ type: "desktop:saveUiState", sidebarCollapsed: dom.aside.classList.contains("is-collapsed") });
         }, 0);
       });
     }
@@ -4217,7 +4218,9 @@
       if (ui.theme) applyTheme(ui.theme, false);
       if (ui.floatBounds && I.setFloatBounds) I.setFloatBounds(ui.floatBounds);
       var dom = I.getExplorerDom ? I.getExplorerDom() : null;
-      if (dom && dom.aside && typeof ui.sidebarCollapsed === "boolean") {
+      // 좁은 화면(IDE 사이드바)에서는 저장된 "펼침" 을 복원하지 않는다 — 탐색기가 대화를 가린다.
+      var narrow = Boolean(window.matchMedia && window.matchMedia("(max-width: 640px)").matches);
+      if (dom && dom.aside && typeof ui.sidebarCollapsed === "boolean" && !(narrow && !ui.sidebarCollapsed)) {
         dom.aside.classList.toggle("is-collapsed", ui.sidebarCollapsed);
         var btn = dom.aside.querySelector(".connect-dt-exp-head .connect-dt-exp-iconbtn");
         if (btn) btn.textContent = ui.sidebarCollapsed ? "📁" : "◀";

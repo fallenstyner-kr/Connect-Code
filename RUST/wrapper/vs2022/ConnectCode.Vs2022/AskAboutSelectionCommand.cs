@@ -18,7 +18,7 @@ namespace ConnectCode.Vs2022
     internal sealed class AskAboutSelectionCommand
     {
         public const int CommandId = 0x0101;
-        public static readonly Guid CommandSet = new Guid("9c8d7e6f-5a4b-4c3d-2e1f-0a9b8c7d6e5f");
+        public static readonly Guid CommandSet = new Guid("44df5958-522a-4825-afe1-656609bcca65");
 
         private readonly ConnectCodePackage _package;
 

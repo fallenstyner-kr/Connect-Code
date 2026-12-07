@@ -26,6 +26,7 @@ mod workspace_ops;
 mod diff_undo;
 mod mcp_brain;
 mod live_turn;
+mod bridge;
 mod config_file;
 #[cfg(target_os = "windows")]
 mod close_forward;
@@ -960,7 +961,17 @@ fn main() {
         .and_then(|r| serde_json::from_str::<Value>(r.trim_start_matches('\u{feff}')).ok())
         .and_then(|c| c["workspace"].as_str().map(|s| s.trim().to_string()))
         .filter(|s| !s.is_empty());
-    let configured = saved_workspace.or_else(|| {
+    // IDE 브리지: IDE 가 연 폴더가 작업 폴더다 (저장된 데스크톱 폴더보다 우선).
+    let args: Vec<String> = std::env::args().collect();
+    let arg_after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    let ide_host = args.iter().any(|a| a == "--bridge").then(|| {
+        arg_after("--bridge").as_deref().and_then(bridge::IdeHost::parse).unwrap_or_else(|| {
+            eprintln!("usage: connect-desktop --bridge <vscode|vs2022> [--workspace <path>]");
+            std::process::exit(2);
+        })
+    });
+    let ide_workspace = ide_host.and(arg_after("--workspace")).filter(|w| std::path::Path::new(w).is_dir());
+    let configured = ide_workspace.or(saved_workspace).or_else(|| {
         std::env::var("CONNECT_WORKSPACE")
             .ok()
             .map(|s| s.trim().to_string())
@@ -1014,7 +1025,10 @@ fn main() {
         terminal: Arc::new(Mutex::new(TerminalState::default())),
     };
 
-    run_desktop(&ctx, ipc_inbox);
+    match ide_host {
+        Some(host) => bridge::run_bridge(&ctx, ipc_inbox, host),
+        None => run_desktop(&ctx, ipc_inbox),
+    }
 }
 
 /// WebView 만들기를 다시 시도하는 횟수 (0.3초 간격 · 약 12초).
@@ -2803,59 +2817,17 @@ fn handle_normal_ipc(
         other => {
             if !other.is_empty() {
                 eprintln!("[connect-desktop] 처리하지 않는 화면 메시지: {other}");
+                // 보낸 쪽(화면 · 브리지 호출자)도 알 수 있게 — 대화에는 쌓지 않는다.
+                let _ = eval_call(&proxy_w, "console.warn", &Value::String(format!("unhandled message: {other}")));
             }
         }
     }
 }
 
-fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
-    let mut builder = EventLoopBuilder::<Cmd>::with_user_event();
-    #[cfg(target_os = "windows")]
-    {
-        use tao::platform::windows::EventLoopBuilderExtWindows;
-        builder.with_msg_hook(close_forward::hook(ctx.window_hwnd.clone()));
-    }
-    let event_loop: EventLoop<Cmd> = builder.build();
-    let (init_w, init_h) = *ctx.window_size.lock().unwrap_or_else(|e| e.into_inner());
-    let init_pos = *ctx.window_position.lock().unwrap_or_else(|e| e.into_inner());
-    let window_icon = tao::window::Icon::from_rgba(
-        include_bytes!("../assets/icon_64x64.rgba").to_vec(),
-        64,
-        64,
-    )
-    .ok();
-    let mut window_builder = WindowBuilder::new()
-        // 어느 폴더에서 일하는지 창 제목에 보인다 (화면 안에는 표시할 자리가 없다).
-        .with_title(format!("Connect Code — {}", ctx.workspace))
-        .with_window_icon(window_icon)
-        .with_inner_size(Size::Logical(LogicalSize::new(init_w.max(720) as f64, init_h.max(520) as f64)))
-        .with_min_inner_size(Size::Logical(LogicalSize::new(720.0, 520.0)))
-        .with_resizable(true)
-        .with_visible(true);
-    // 전체점검 QA item11: 저장된 위치가 있으면 그 자리에 연다 — 없으면(최초 실행 등) OS 기본 배치.
-    if let Some((x, y)) = init_pos {
-        window_builder = window_builder.with_position(tao::dpi::Position::Logical(
-            tao::dpi::LogicalPosition::new(x as f64, y as f64),
-        ));
-    }
-    let window = Arc::new(window_builder.build(&event_loop).expect("window creation failed"));
-    #[cfg(target_os = "windows")]
-    {
-        use tao::platform::windows::WindowExtWindows;
-        *ctx.window_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = window.hwnd();
-        close_forward::spawn_ime_overlay_guard(ctx.window_hwnd.clone());
-    }
-
-    // Phase 4-1: 원본 웹뷰 자산 사용 — 인라인 재구현 폐기, `page_html()` 이
-    // 원본 main.js · main.css · formatter.js · messaging.js 를 인라인 치환해 준다.
-    // Desktop 은 `asset_base` 없이(= `/`) 사용한다 — VS Code 호스트만 nonce/URI 를 채운다.
-    let html = connect_engine::webview::page_html(&None).expect("webview page html failed");
-
-    let ipc = ctx.ipc.clone();
-    let ipc_wake = ctx.ipc_wake.clone();
-    let proxy = event_loop.create_proxy();
-    start_mcp_host(ctx, &proxy);
-    spawn_connection_retry(ctx, &proxy);
+/// 창이 있든 없든(IDE 브리지) 필요한 일: MCP 호스트 · 서버 재접속 · 화면 메시지 워커 · 작업 폴더 감시.
+fn start_host_threads(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>, ipc_inbox: IpcInbox) {
+    start_mcp_host(ctx, proxy);
+    spawn_connection_retry(ctx, proxy);
 
     // 워커 스레드 — 설정 파일을 확인하고, 엔진을 시작하는 대기.
     let mut ctx_w = ctx.clone();
@@ -2960,8 +2932,10 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
             });
         });
     }
+}
 
-    let window_for_loop = window.clone();
+/// 화면에 먼저 실행하는 스크립트: 시작 값 + 데스크톱 덧씌움 3개.
+fn page_init_script(ctx: &Ctx) -> String {
     // 설정 `language` 가 ko/en 이면 공용 화면(`i18n:get` 응답)과 오버레이가 같은 로캘을 쓰도록 맨 앞에서 고정한다.
     // auto 는 비워 두어 웹뷰가 OS 로캘을 따른다.
     let locale_prelude = match configured_ui_locale(&ctx.config_file) {
@@ -2983,23 +2957,128 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
         configured_mode(&ctx.config_file),
         current_think_mode(&ctx.config_file)
     );
-    let init_script = format!(
+    format!(
         "{locale_prelude}{ver_prelude}{ws_prelude}{mode_prelude}{}\n{}\n{}",
         include_str!("overlay.js"),
         include_str!("overlay_enhancements.js"),
         include_str!("overlay_agent_manager.js")
-    );
+    )
+}
+
+/// 화면이 보낸 메시지를 받는 쪽 — 창의 IPC 처리기와 IDE 브리지의 stdin 이 함께 쓴다.
+struct PageInbox {
+    ipc: IpcQueue,
+    ipc_wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    unsaved: Arc<Mutex<Vec<String>>>,
+    unsaved_windows: Arc<Mutex<Vec<String>>>,
+    proxy: tao::event_loop::EventLoopProxy<Cmd>,
+}
+
+impl PageInbox {
+    fn new(ctx: &Ctx, proxy: tao::event_loop::EventLoopProxy<Cmd>) -> Self {
+        PageInbox {
+            ipc: ctx.ipc.clone(),
+            ipc_wake: ctx.ipc_wake.clone(),
+            unsaved: ctx.unsaved.clone(),
+            unsaved_windows: ctx.unsaved_windows.clone(),
+            proxy,
+        }
+    }
+
+    /// 창을 다루는 몇 가지는 여기서 바로 처리하고, 나머지는 워커 통로에 넣는다.
+    fn accept(&self, v: Value) {
+        // 클립보드 복사는 200ms 워커 폴링을 기다리지 않고 UI 스레드에서 즉시 OS 클립보드에 기록한다.
+        if v["type"] == "desktop:copyText" {
+            if let Some(text) = v["text"].as_str() {
+                let _ = write_text_to_clipboard(text);
+            }
+            return;
+        }
+        // 창 닫기는 이 값을 바로 읽는다 — 워커 순서를 기다리지 않는다.
+        if v["type"] == "desktop:unsaved" {
+            let names = |key: &str| v[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>();
+            *self.unsaved.lock().unwrap_or_else(|e| e.into_inner()) = names("files");
+            *self.unsaved_windows.lock().unwrap_or_else(|e| e.into_inner()) = names("windows");
+            return;
+        }
+        // 화면이 누른 링크를 가로채 보낸다 — 이동을 시도했다가 취소하면 요청은 이미 나간다.
+        if v["type"] == "desktop:openLink" {
+            if let Some(url) = v["url"].as_str().filter(|url| is_web_link(url) && !is_app_page(url)) {
+                let _ = self.proxy.send_event(Cmd::OpenLink(url.to_string()));
+            }
+            return;
+        }
+        // 입력 초안 — UI 스레드에서는 기록 스레드로 넘기기만 한다(300ms 디바운스, plan/07 §3.2-3).
+        // 곧이어 창이 닫혀도 닫기 처리가 `flush_input_drafts` 로 마지막 초안을 적는다.
+        if v["type"] == "desktop:draft" {
+            queue_input_draft(v["workspace"].as_str().unwrap_or(""), v["text"].as_str().unwrap_or(""));
+            return;
+        }
+        // 새로 연 화면에는 편집기가 없다.
+        if v["type"] == "ready" {
+            self.unsaved.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.unsaved_windows.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        self.ipc.push(v);
+        wake_worker(&self.ipc_wake);
+    }
+}
+
+fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
+    let mut builder = EventLoopBuilder::<Cmd>::with_user_event();
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::EventLoopBuilderExtWindows;
+        builder.with_msg_hook(close_forward::hook(ctx.window_hwnd.clone()));
+    }
+    let event_loop: EventLoop<Cmd> = builder.build();
+    let (init_w, init_h) = *ctx.window_size.lock().unwrap_or_else(|e| e.into_inner());
+    let init_pos = *ctx.window_position.lock().unwrap_or_else(|e| e.into_inner());
+    let window_icon = tao::window::Icon::from_rgba(
+        include_bytes!("../assets/icon_64x64.rgba").to_vec(),
+        64,
+        64,
+    )
+    .ok();
+    let mut window_builder = WindowBuilder::new()
+        // 어느 폴더에서 일하는지 창 제목에 보인다 (화면 안에는 표시할 자리가 없다).
+        .with_title(format!("Connect Code — {}", ctx.workspace))
+        .with_window_icon(window_icon)
+        .with_inner_size(Size::Logical(LogicalSize::new(init_w.max(720) as f64, init_h.max(520) as f64)))
+        .with_min_inner_size(Size::Logical(LogicalSize::new(720.0, 520.0)))
+        .with_resizable(true)
+        .with_visible(true);
+    // 전체점검 QA item11: 저장된 위치가 있으면 그 자리에 연다 — 없으면(최초 실행 등) OS 기본 배치.
+    if let Some((x, y)) = init_pos {
+        window_builder = window_builder.with_position(tao::dpi::Position::Logical(
+            tao::dpi::LogicalPosition::new(x as f64, y as f64),
+        ));
+    }
+    let window = Arc::new(window_builder.build(&event_loop).expect("window creation failed"));
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        *ctx.window_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = window.hwnd();
+        close_forward::spawn_ime_overlay_guard(ctx.window_hwnd.clone());
+    }
+
+    // Phase 4-1: 원본 웹뷰 자산 사용 — 인라인 재구현 폐기, `page_html()` 이
+    // 원본 main.js · main.css · formatter.js · messaging.js 를 인라인 치환해 준다.
+    // Desktop 은 `asset_base` 없이(= `/`) 사용한다 — VS Code 호스트만 nonce/URI 를 채운다.
+    let html = connect_engine::webview::page_html(&None).expect("webview page html failed");
+
+    let proxy = event_loop.create_proxy();
+    start_host_threads(ctx, &proxy, ipc_inbox);
+
+    let window_for_loop = window.clone();
+    let init_script = page_init_script(ctx);
     let html_bytes = Arc::new(html.into_bytes());
     // 만들기에 실패하면 다시 시도하므로 매번 새로 조립한다.
     let build_webview = || {
     let html_bytes = html_bytes.clone();
-    let ipc = ipc.clone();
-    let ipc_wake = ipc_wake.clone();
-    let unsaved = ctx.unsaved.clone();
-    let unsaved_windows = ctx.unsaved_windows.clone();
     let proxy_nav = proxy.clone();
     let proxy_popup = proxy.clone();
-    let proxy_link = proxy.clone();
+    let page = PageInbox::new(ctx, proxy.clone());
     WebViewBuilder::new()
         // Desktop 전용 덧씌움 — 공용 화면 자산은 고치지 않고 overlay.js + overlay_enhancements.js + overlay_agent_manager.js 를 순차 주입한다.
         // BUG-015: about:blank(load_html) 대신 커스텀 origin 으로 서빙해 F5 새로고침 시 ready 를 안정적으로 재실행한다.
@@ -3032,42 +3111,8 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
             if !is_app_page(&req.uri().to_string()) {
                 return;
             }
-            let body = req.body().to_string();
-            if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                // 클립보드 복사는 200ms 워커 폴링을 기다리지 않고 UI 스레드에서 즉시 OS 클립보드에 기록한다.
-                if v["type"] == "desktop:copyText" {
-                    if let Some(text) = v["text"].as_str() {
-                        let _ = write_text_to_clipboard(text);
-                    }
-                    return;
-                }
-                // 창 닫기는 이 값을 바로 읽는다 — 워커 순서를 기다리지 않는다.
-                if v["type"] == "desktop:unsaved" {
-                    let names = |key: &str| v[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>();
-                    *unsaved.lock().unwrap_or_else(|e| e.into_inner()) = names("files");
-                    *unsaved_windows.lock().unwrap_or_else(|e| e.into_inner()) = names("windows");
-                    return;
-                }
-                // 화면이 누른 링크를 가로채 보낸다 — 이동을 시도했다가 취소하면 요청은 이미 나간다.
-                if v["type"] == "desktop:openLink" {
-                    if let Some(url) = v["url"].as_str().filter(|url| is_web_link(url) && !is_app_page(url)) {
-                        let _ = proxy_link.send_event(Cmd::OpenLink(url.to_string()));
-                    }
-                    return;
-                }
-                // 입력 초안 — UI 스레드에서는 기록 스레드로 넘기기만 한다(300ms 디바운스, plan/07 §3.2-3).
-                // 곧이어 창이 닫혀도 닫기 처리가 `flush_input_drafts` 로 마지막 초안을 적는다.
-                if v["type"] == "desktop:draft" {
-                    queue_input_draft(v["workspace"].as_str().unwrap_or(""), v["text"].as_str().unwrap_or(""));
-                    return;
-                }
-                // 새로 연 화면에는 편집기가 없다.
-                if v["type"] == "ready" {
-                    unsaved.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                    unsaved_windows.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                }
-                ipc.push(v);
-                wake_worker(&ipc_wake);
+            if let Ok(v) = serde_json::from_str::<Value>(req.body()) {
+                page.accept(v);
             }
         })
         .with_url("connectcode://localhost/")

@@ -566,24 +566,33 @@ pub fn load_agents_config(cwd: &Path, settings: Option<&Settings>) -> AgentsConf
     load_agents_config_with_warning(cwd, settings).0
 }
 
-/// `agents_config.json` 이 디스크에 실제로 존재하는 경우에만 로드 (미설정 시 기존 채팅 루프 100% 무영향).
-pub fn load_existing_agents_config(cwd: &Path) -> Option<AgentsConfig> {
+/// `agents_config.json` 이 디스크에 실제로 존재하는 경우에만 로드하며, 파일이 존재하지만
+/// JSON 구문이 깨진 경우 경고 사유도 함께 반환한다(QA-36 BUG-002: Silent Fallback 방지).
+pub fn load_existing_agents_config_with_warning(cwd: &Path) -> (Option<AgentsConfig>, Option<String>) {
+    let mut warning: Option<String> = None;
     let ws_path = workspace_agents_config_path(cwd);
-    if let Ok(raw) = std::fs::read_to_string(&ws_path) {
-        if let Ok(mut cfg) = serde_json::from_str::<AgentsConfig>(raw.trim_start_matches('\u{feff}')) {
-            normalize_agents_config(&mut cfg);
-            return Some(cfg);
-        }
+    match try_parse_agents_config_file(&ws_path) {
+        Ok(Some(cfg)) => return (Some(cfg), None),
+        Ok(None) => {}
+        Err(w) => warning = Some(w),
     }
     if let Some(gp) = global_agents_config_path() {
-        if let Ok(raw) = std::fs::read_to_string(&gp) {
-            if let Ok(mut cfg) = serde_json::from_str::<AgentsConfig>(raw.trim_start_matches('\u{feff}')) {
-                normalize_agents_config(&mut cfg);
-                return Some(cfg);
+        match try_parse_agents_config_file(&gp) {
+            Ok(Some(cfg)) => return (Some(cfg), warning),
+            Ok(None) => {}
+            Err(w) => {
+                if warning.is_none() {
+                    warning = Some(w);
+                }
             }
         }
     }
-    None
+    (None, warning)
+}
+
+/// `agents_config.json` 이 디스크에 실제로 존재하는 경우에만 로드 (미설정 시 기존 채팅 루프 100% 무영향).
+pub fn load_existing_agents_config(cwd: &Path) -> Option<AgentsConfig> {
+    load_existing_agents_config_with_warning(cwd).0
 }
 
 pub fn normalize_agents_config(cfg: &mut AgentsConfig) {
@@ -5119,5 +5128,20 @@ while ($null -ne ($line = $reader.ReadLine())) {
         assert_eq!(tcs[0]["id"], "tc1");
         assert_eq!(tcs[0]["function"]["name"], "get_info");
         assert_eq!(tcs[0]["function"]["arguments"], "{\"k\":1}");
+    }
+
+    #[test]
+    fn load_existing_agents_config_with_warning_reports_corrupt_json_and_stays_silent_when_absent() {
+        let ws = std::env::temp_dir().join(format!("connect-am-warn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(ws.join(".connect-code")).unwrap();
+        let (cfg0, warn0) = load_existing_agents_config_with_warning(&ws);
+        assert!(cfg0.is_none());
+        assert!(warn0.is_none(), "absent agents_config.json must not emit a warning");
+
+        std::fs::write(ws.join(".connect-code").join("agents_config.json"), "{broken json").unwrap();
+        let (cfg1, warn1) = load_existing_agents_config_with_warning(&ws);
+        assert!(cfg1.is_none());
+        assert!(warn1.is_some(), "corrupt agents_config.json must return a parse warning");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

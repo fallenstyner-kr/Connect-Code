@@ -32,8 +32,10 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="BridgeScenario.cs" />
     <!-- 확장이 쓰는 것과 **같은 코드**를 링크한다. 사본을 만들면 이 검증이 무의미해진다. -->
     <Compile Include="..\ConnectCode.Vs2022\Engine\CliProcess.cs" LinkBase="Engine" />
+    <Compile Include="..\ConnectCode.Vs2022\Engine\DesktopBridge.cs" LinkBase="Engine" />
     <Compile Include="..\ConnectCode.Vs2022\Engine\ControlFile.cs" LinkBase="Engine" />
     <Compile Include="..\ConnectCode.Vs2022\Engine\EngineStderr.cs" LinkBase="Engine" />
     <Compile Include="..\ConnectCode.Vs2022\Engine\PromptFile.cs" LinkBase="Engine" />

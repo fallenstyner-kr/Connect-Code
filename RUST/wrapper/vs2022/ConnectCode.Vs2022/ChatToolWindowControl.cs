@@ -72,6 +72,10 @@ namespace ConnectCode.Vs2022
         /// </summary>
         private bool _vsCodeWebview;
 
+        /// <summary>데스크톱 호스트 브리지. 있으면 화면 · 기능은 전부 그쪽이고, 아래의 C# 처리는 쓰지 않는다.</summary>
+        private DesktopBridge _bridge;
+        private System.Windows.Threading.DispatcherTimer _solutionWatch;
+
         public ChatToolWindowControl()
         {
             /*
@@ -162,6 +166,7 @@ namespace ConnectCode.Vs2022
         public void InjectPrompt(string prompt)
         {
             if (string.IsNullOrWhiteSpace(prompt)) return;
+            if (_bridge != null) { _bridge.InjectPrompt(prompt); return; }
             if (!_webReady || !_vsCodeWebview) { _pendingInjection = prompt; return; }
             PostRaw2(JsonConvert.SerializeObject(new { type = "injectPrompt", value = prompt }));
         }
@@ -233,6 +238,7 @@ namespace ConnectCode.Vs2022
         /// </summary>
         private async System.Threading.Tasks.Task NavigateToChatAsync()
         {
+            if (StartDesktopBridge()) return;
             var located = EngineLocator.LocateBundled();
             var folder = located.Found ? WebviewAssets.FolderFor(located.CliPath) : null;
             var missing = WebviewAssets.DescribeMissing(folder);
@@ -285,6 +291,42 @@ namespace ConnectCode.Vs2022
             _web.CoreWebView2.NavigateToString(WebviewAssets.WithThemeClass(page.Html, IsLightTheme()));
         }
 
+        /// <summary>번들에 데스크톱 호스트가 있으면 데스크톱 화면을 띄운다. 없으면 false — 기존 화면으로 간다.</summary>
+        private bool StartDesktopBridge()
+        {
+            var executable = DesktopBridge.ExecutableFor(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location));
+            if (executable == null) return false;
+            _bridge = new DesktopBridge(
+                executable,
+                _web.CoreWebView2,
+                action => Dispatcher.BeginInvoke(action), // 같은 우선순위의 큐라 스크립트 순서가 지켜진다.
+                OpenLinkAfterAsking,
+                html => WebviewAssets.WithThemeClass(html, IsLightTheme()));
+            _bridge.Failed += message =>
+            {
+                var again = MessageBox.Show(message + Environment.NewLine + "다시 시작할까요?", "Connect Code", MessageBoxButton.YesNo);
+                if (again == MessageBoxResult.Yes) _bridge.Start(SolutionDirectory);
+            };
+            _vsCodeWebview = true; // 테마 변경이 화면에 반영되게.
+            _bridge.Start(SolutionDirectory);
+            // 솔루션을 바꾸면 그 폴더로 호스트를 다시 띄운다.
+            _solutionWatch = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            _solutionWatch.Tick += (s, e) =>
+            {
+                var now = SolutionDirectory;
+                if (_bridge != null && !string.Equals(now, _bridge.Workspace, StringComparison.OrdinalIgnoreCase)) _bridge.Start(now);
+            };
+            _solutionWatch.Start();
+            return true;
+        }
+
+        private static void OpenLinkAfterAsking(string url)
+        {
+            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return;
+            if (MessageBox.Show("이 링크를 브라우저에서 열까요?" + Environment.NewLine + url, "Connect Code", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+        }
+
         private static string LoadHtml()
         {
             // 어셈블리 옆의 Assets\chat.html. 빌드가 VSIX 에 함께 싣는다.
@@ -304,6 +346,14 @@ namespace ConnectCode.Vs2022
 
         private void OnWebMessage(object sender, Microsoft.Web.WebView2.Core.CoreWebView2WebMessageReceivedEventArgs e)
         {
+            if (_bridge != null)
+            {
+                string message;
+                try { message = e.TryGetWebMessageAsString(); }
+                catch (ArgumentException) { return; }
+                _bridge.HandlePageMessage(message);
+                return;
+            }
             JObject msg;
             try
             {
@@ -921,6 +971,7 @@ namespace ConnectCode.Vs2022
         /// </summary>
         private void OnOptionsApplied()
         {
+            if (_bridge != null) return; // 설정은 데스크톱 화면의 설정 창을 쓴다.
             Dispatch(() => { if (_vsCodeWebview) SendInitState(); });
         }
 
@@ -1580,6 +1631,8 @@ namespace ConnectCode.Vs2022
             // 말을 걸게 된다(QA v47 BUG-004 의 재시도).
             StopRestoreTimer();
             if (_run != null) { _run.Dispose(); _run = null; }
+            if (_solutionWatch != null) { _solutionWatch.Stop(); _solutionWatch = null; }
+            if (_bridge != null) { _bridge.Dispose(); _bridge = null; }
             _web.Dispose();
         }
     }

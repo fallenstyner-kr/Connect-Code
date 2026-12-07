@@ -1253,7 +1253,20 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
         // 멀티에이전트 관리 모드 — 메인 에이전트 커스터마이징(`role`·`skills`·`mcp_bindings`·`system_prompt`)
         // 및 활성 서브 에이전트 오케스트레이션을 주입. 비활성·미설정 시 기존 단일 에이전트 동작과 100% 동일(zero-regression).
-        let mut existing_am_cfg = crate::agent_manager::load_existing_agents_config(&cwd);
+        // QA-36 BUG-002: `agents_config.json` 이 존재하지만 JSON 문법 오류로 파싱 실패 시 경고 카드로 알린다.
+        let (mut existing_am_cfg, am_cfg_warn) =
+            crate::agent_manager::load_existing_agents_config_with_warning(&cwd);
+        if let Some(warn) = am_cfg_warn {
+            renderer.ensure_started();
+            eprintln!("[agents] {warn}");
+            renderer.event(&json!({
+                "type": "userMessage",
+                "event": {
+                    "message": format!("멀티에이전트 설정(agents_config.json)을 읽지 못해 기본 단일 모드로 동작합니다: {warn}"),
+                    "level": "warning",
+                },
+            }));
+        }
         // 작업 폴더의 설정이 대화 · 자격 증명을 다른 곳으로 보내면 승인한 경우에만 쓴다.
         let redirect = existing_am_cfg
             .as_ref()
@@ -7260,6 +7273,36 @@ fn sub_agent_images(history: &[Value], input: &Value, cwd: &std::path::Path, set
     out
 }
 
+/// `/status` — 지금 실행에 실제로 적용되는 값. 키는 있고 없음만, 서버 주소의 계정 정보는 뺀다.
+fn status_text(cwd: &Path, settings: &Settings, session_file: &Path) -> String {
+    let server = match reqwest::Url::parse(&settings.base_url) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.to_string()
+        }
+        Err(_) => settings.base_url.clone(),
+    };
+    let key = if settings.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) { "설정됨" } else { "없음" };
+    let messages = load_history(session_file).len();
+    format!(
+        "Connect Code {}
+- 모델: {}
+- 서버: {server}
+- API 키: {key}
+- 모드: {} (권한: {})
+- 작업 폴더: {}
+- 이 대화의 메시지: {messages}개
+서버 연결 확인은 `connect-engine doctor` 를 쓰세요.",
+        env!("CARGO_PKG_VERSION"),
+        if settings.model.trim().is_empty() { "(미지정)" } else { settings.model.as_str() },
+        settings.mode.as_str(),
+        settings.permission_mode.as_str(),
+        cwd.display(),
+    )
+}
+
 async fn replace_session_history(
     session_file: &Path,
     run_id: &str,
@@ -7740,6 +7783,12 @@ async fn run_workflow_with_settings(
         "ccg" => crate::omc::slash_ccg(cwd, settings.permission_mode.as_str(), &settings.raw, raw_args),
         "skill" => crate::omc::slash_skill(cwd, settings.permission_mode.as_str(), raw_args),
         // 원본 v1.8.2~v1.8.5 추가 슬래시 명령 3종 (/rename · /storage · /addons).
+        "status" => {
+            let sf = session_file
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| crate::session::default_session_file(&Some(cwd.to_path_buf())));
+            json!({ "ok": true, "kind": "text", "text": status_text(cwd, settings, &sf) })
+        }
         "new" => {
             let sf = session_file
                 .map(Path::to_path_buf)
@@ -10781,5 +10830,24 @@ mod sub_agent_image_tests {
         assert_eq!(got[0], "C:/a/shot.png");
         assert!(got[1].ends_with("in.png"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod status_command_tests {
+    use super::*;
+
+    #[test]
+    fn status_shows_the_applied_values_without_secrets() {
+        let mut settings = Settings::default();
+        settings.model = "qwen_3.8".into();
+        settings.base_url = "http://user:pw-secret@127.0.0.1:8000/v1?key=url-secret".into();
+        settings.api_key = Some("sk-top-secret".into());
+        let ws = std::env::temp_dir().join(format!("cc-status-{}", uuid::Uuid::new_v4()));
+        let text = status_text(&ws, &settings, &ws.join("session.json"));
+        assert!(text.contains("qwen_3.8") && text.contains("127.0.0.1:8000/v1") && text.contains("설정됨"), "{text}");
+        for secret in ["pw-secret", "url-secret", "sk-top-secret"] {
+            assert!(!text.contains(secret), "{text}");
+        }
     }
 }

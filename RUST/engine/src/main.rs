@@ -24,7 +24,7 @@ fn main() {
     };
     let result = rt.block_on(run(cli_args_lossy()));
     if let Err(e) = &result {
-        eprint!("{}@@BS@@n", i18n::localize(&e.to_string()));
+        eprintln!("{}", i18n::localize(&e.to_string()));
     }
     let code = exit_code_of(result.is_ok());
     // 25차 QA(2026-12-06, TEST-M1): 그냥 `rt` 를 드롭하면(스코프를 벗어나며) tokio 기본 동작상
@@ -163,6 +163,12 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
                 eprintln!("{}", i18n::localize(&e.0));
                 std::process::exit(2);
             }
+            // QA-36 BUG-001: 명시된 `--cwd` 가 존재하지 않으면 AUTO 경고를 내기 전에 즉시 실패한다.
+            if let Some(explicit_cwd) = &args.cwd {
+                if !explicit_cwd.is_dir() {
+                    anyhow::bail!("작업 폴더를 찾을 수 없습니다: {}", explicit_cwd.display());
+                }
+            }
             // 원본 `cli/main.ts` 는 AUTO 실행을 **막지 않고 적기만 한다** (스크립트·CI 용이라
             // 확인을 기다리면 쓰임 자체가 깨진다). stdout 은 순수 JSON — stderr 로 낸다.
             if let Some(s) = &early_settings {
@@ -263,8 +269,12 @@ async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
         println!("{}", out);
     }
     // 원본: --strict 은 진단이 ok 가 아니면 exit 1 (스크립트·CI 용).
-    if args.strict && out["ok"] != serde_json::json!(true) {
-        std::process::exit(1);
+    if out["ok"] != serde_json::json!(true) {
+        if args.strict {
+            std::process::exit(1);
+        }
+        // 기본 종료 코드는 0 그대로다 — 스크립트가 성공으로 오인하지 않게 방법을 알린다 (36차 QA).
+        eprintln!("{}", i18n::tr("진단에 문제가 있습니다. 스크립트에서 실패(exit 1)로 처리하려면 `doctor --strict` 를 쓰세요.", "The check found problems. Use `doctor --strict` to exit with 1 in scripts."));
     }
     Ok(())
 }

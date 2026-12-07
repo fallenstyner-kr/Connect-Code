@@ -185,10 +185,19 @@ pub fn excel_read(path: &Path, sheet: &str, range: &str) -> OfficeResult {
         Ok(e) => e,
         Err(e) => return OfficeResult::err(e),
     };
-    // 시트 이름 → 경로.
+    // 시트 이름 → 경로. 생략하면 첫 시트 (36차 QA: 시트가 하나뿐인 파일에서도 거절해 턴이 낭비됐다).
+    let names: Vec<String> = entries
+        .get("xl/workbook.xml")
+        .and_then(|xml| crate::xlsx::workbook_sheets(xml).ok())
+        .map(|sheets| sheets.into_iter().map(|(name, _)| name).collect())
+        .unwrap_or_default();
+    let sheet = match (sheet.trim().is_empty(), names.first()) {
+        (true, Some(first)) => first.as_str(),
+        _ => sheet,
+    };
     let sheet_path = match find_sheet_path(&entries, sheet) {
         Some(p) => p,
-        None => return OfficeResult::err(format!("sheet not found: {sheet}")),
+        None => return OfficeResult::err(format!("sheet not found: {sheet} (sheets: {})", names.join(", "))),
     };
     let sheet_xml = match entries.get(&sheet_path) {
         Some(s) => s.clone(),
@@ -237,6 +246,7 @@ pub fn excel_read(path: &Path, sheet: &str, range: &str) -> OfficeResult {
     OfficeResult::ok(json!({
         "path": path.to_string_lossy().to_string(),
         "sheet": sheet,
+        "sheets": names,
         "range": effective_range,
         "cells": out,
     }))
@@ -1349,5 +1359,30 @@ mod tests {
         std::io::Read::read_to_string(&mut zip.by_name("ppt/slides/slide1.xml").unwrap(), &mut s1).unwrap();
         assert!(s1.contains("<p:nvSpPr>") && s1.contains("<p:spPr>") && s1.contains("<p:nvGraphicFramePr>"));
         let _ = std::fs::remove_file(&pptx);
+    }
+}
+
+#[cfg(test)]
+mod default_sheet_tests {
+    use super::*;
+
+    #[test]
+    fn excel_read_without_a_sheet_reads_the_first_one() {
+        let dir = std::env::temp_dir().join(format!("cc-xlsx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.xlsx");
+        let created = excel_create(&path, &serde_json::json!([
+            { "name": "첫시트", "rows": [["가", 1]] },
+            { "name": "둘째", "rows": [["나", 2]] }
+        ]));
+        assert!(created.ok, "{:?}", created.message);
+        let read = excel_read(&path, "", "");
+        assert!(read.ok, "{:?}", read.message);
+        assert_eq!(read.value["sheet"], "첫시트");
+        assert_eq!(read.value["sheets"], serde_json::json!(["첫시트", "둘째"]));
+        assert_eq!(read.value["cells"][0]["value"], "가");
+        let missing = excel_read(&path, "없음", "");
+        assert!(missing.message.contains("첫시트"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

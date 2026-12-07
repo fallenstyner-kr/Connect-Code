@@ -41,6 +41,7 @@
     <Compile Include="ChatToolWindowControl.cs" />
     <Compile Include="Engine\AttachmentBuilder.cs" />
     <Compile Include="Engine\CliProcess.cs" />
+    <Compile Include="Engine\DesktopBridge.cs" />
     <Compile Include="Engine\ControlFile.cs" />
     <Compile Include="Engine\EngineStderr.cs" />
     <Compile Include="Engine\PromptFile.cs" />
@@ -413,7 +414,7 @@
   <Target Name="ConnectCollectRustEngine" BeforeTargets="PrepareForBuild">
     <PropertyGroup>
       <ConnectRustEngineComplete>false</ConnectRustEngineComplete>
-      <ConnectRustEngineComplete Condition="Exists('$(ConnectRustReleaseDir)connect-rust-wrapper.exe') And Exists('$(ConnectRustReleaseDir)connect-engine.exe')">true</ConnectRustEngineComplete>
+      <ConnectRustEngineComplete Condition="Exists('$(ConnectRustReleaseDir)connect-rust-wrapper.exe') And Exists('$(ConnectRustReleaseDir)connect-engine.exe') And Exists('$(ConnectRustReleaseDir)connect-desktop.exe')">true</ConnectRustEngineComplete>
     </PropertyGroup>
     <Error Condition="'$(ConnectRequireRustEngine)' == 'true' And '$(ConnectRustEngineComplete)' != 'true'"
            Text="Rust 엔진을 찾지 못했습니다: $(ConnectRustReleaseDir)connect-rust-wrapper.exe 와 connect-engine.exe 가 모두 있어야 합니다 — RUST 폴더에서 `cargo build --release --workspace` 를 먼저 실행하세요." />
@@ -421,7 +422,7 @@
              Text="Rust 엔진(connect-rust-wrapper.exe, connect-engine.exe) 없이 VSIX 를 만듭니다 — 채팅 엔진이 Node(out\cli.js)로 돌고 에이전트 관리 화면이 동작하지 않습니다." />
 
     <ItemGroup Condition="'$(ConnectRustEngineComplete)' == 'true'">
-      <ConnectRustEngineFile Include="$(ConnectRustReleaseDir)connect-rust-wrapper.exe;$(ConnectRustReleaseDir)connect-engine.exe" />
+      <ConnectRustEngineFile Include="$(ConnectRustReleaseDir)connect-rust-wrapper.exe;$(ConnectRustReleaseDir)connect-engine.exe;$(ConnectRustReleaseDir)connect-desktop.exe" />
       <Content Include="@(ConnectRustEngineFile)">
         <Link>bin\%(Filename)%(Extension)</Link>
         <IncludeInVSIX>true</IncludeInVSIX>

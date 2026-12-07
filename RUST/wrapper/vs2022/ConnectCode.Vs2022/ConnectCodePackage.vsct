@@ -26,8 +26,8 @@
   </Commands>
 
   <Symbols>
-    <GuidSymbol name="guidConnectCodePackage" value="{6f2c1d84-5b3a-4e7d-9c8f-1a2b3c4d5e6f}" />
-    <GuidSymbol name="guidConnectCodeCmdSet" value="{9c8d7e6f-5a4b-4c3d-2e1f-0a9b8c7d6e5f}">
+    <GuidSymbol name="guidConnectCodePackage" value="{ed643316-96fd-4bc6-9373-3cda2cb69617}" />
+    <GuidSymbol name="guidConnectCodeCmdSet" value="{44df5958-522a-4825-afe1-656609bcca65}">
       <IDSymbol name="ShowChatWindowCommandId" value="0x0100" />
       <IDSymbol name="AskAboutSelectionCommandId" value="0x0101" />
     </GuidSymbol>

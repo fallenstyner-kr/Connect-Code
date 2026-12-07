@@ -7,7 +7,7 @@
     "type": "git",
     "url": "https://github.com/fallenstyner-kr/Connect-Code.git"
   },
-  "version": "1.1.25",
+  "version": "1.2.2",
   "coworkVersion": "1.0.14",
   "description": "%connectCode.description%",
   "license": "MIT",
@@ -40,6 +40,7 @@
     "out/cli.js",
     "out/cli.d.ts",
     "out/extension.js",
+    "bin/*.exe",
     "out/extension.d.ts",
     "out/src/**/*.js",
     "out/src/**/*.d.ts",

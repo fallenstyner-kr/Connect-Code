@@ -17,7 +17,7 @@ namespace ConnectCode.Vs2022
     [Guid(WindowGuidString)]
     public sealed class ChatToolWindow : ToolWindowPane
     {
-        public const string WindowGuidString = "1b0f7c2e-9a34-4c1f-8d6a-3e5b7c9d1f20";
+        public const string WindowGuidString = "2ee93f1d-73eb-48e3-b39e-6409f4db9d90";
 
         private readonly ChatToolWindowControl _control;
 

@@ -21,6 +21,15 @@ declare module "vscode" {
     toString(): string;
   }
 
+  export interface Disposable {
+    dispose(): unknown;
+  }
+
+  export interface OutputChannel extends Disposable {
+    append(value: string): void;
+    appendLine(value: string): void;
+  }
+
   export interface Webview {
     html: string;
     cspSource: string;
@@ -96,6 +105,7 @@ declare module "vscode" {
   export const env: {
     /** VS Code의 표시 언어(`"en"`, `"ko"` 등). 언어 팩이 없으면 `"en"`. */
     readonly language: string;
+    openExternal(target: Uri): Thenable<boolean>;
   };
 
   export const window: {
@@ -114,6 +124,7 @@ declare module "vscode" {
     showSaveDialog(options: { title?: string; saveLabel?: string; defaultUri?: Uri; filters?: Record<string, string[]> }): Thenable<Uri | undefined>;
     registerWebviewViewProvider(viewId: string, provider: WebviewViewProvider, options?: { webviewOptions?: { retainContextWhenHidden?: boolean } }): { dispose(): void };
     activeTextEditor: TextEditor | undefined;
+    createOutputChannel(name: string): OutputChannel;
     showTextDocument(doc: TextDocument, options?: { preview?: boolean }): Thenable<TextEditor>;
   };
 
@@ -131,6 +142,7 @@ declare module "vscode" {
     };
     workspaceFolders?: Array<{ uri: { fsPath: string } }>;
     onDidChangeConfiguration(callback: (event: { affectsConfiguration(section: string): boolean }) => unknown): { dispose(): void };
+    onDidChangeWorkspaceFolders(callback: () => unknown): { dispose(): void };
     openTextDocument(options: { language?: string; content?: string }): Thenable<TextDocument>;
     fs: {
       readFile(uri: Uri): Thenable<Uint8Array>;

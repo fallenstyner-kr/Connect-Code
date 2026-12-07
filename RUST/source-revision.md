@@ -12,6 +12,24 @@
 
 ### 이 워크스페이스가 원본을 기준으로 품은 것 (vsix_plan Phase A–D · 2026-11-19)
 
+- **2026-12-07 (v1.2.1 → v1.2.2 · 1.2.1 블랙박스 QA 보고서의 개선 항목 + VS2022 확장 GUID 충돌)**:
+  - **UX 4건**: `excel_read` 는 `sheet` 생략 시 첫 시트(결과에 시트 목록) · `/status` 추가(모델·서버·모드·권한·작업 폴더·메시지 수, 키는 있고 없음만) · `doctor` 가 실패인데 exit 0 이면 `--strict` 를 stderr 로 안내(종료 코드는 그대로) · 처리하지 않는 화면 메시지는 보낸 쪽에도 알림(`console.warn`).
+  - **VS2022 GUID 충돌**: 실험 인스턴스의 "SDI Connect" 확장이 패키지·도구 창·옵션 페이지 GUID 를 우리와 **같게** 써서 Connect Code 가 로드되지 않았다. 패키지·명령 집합·도구 창·옵션 페이지 2개의 GUID 를 새로 발급(VSIX Identity Id 는 유지 — 업그레이드 경로 보존).
+  - **보고서 정정**: I절의 "`delegate_task` async·스트리밍 선실행 미구현" 은 사실이 아니다 — 1.1.19(`dispatch_delegate_task_async`)·1.1.20(`StreamEvent::ToolCallReady`)에서 구현됨.
+  - **미검증**: Visual Studio 안에서의 실행 — 실험 인스턴스가 계정 로그인(라이선스)을 요구하고, 닫으면 "License validation task failed" 로 VS 가 종료됐다.
+- **2026-12-07 (v1.2.0 → v1.2.1 · 자율 실행 블랙박스 종합 QA 및 확인 결함 3건 수정)**:
+  실제 릴리스 바이너리(`connect-engine.exe`, `connect-desktop.exe`, `connect-harness.exe`)를 대상으로 CLI · 엄격 SSE 서버 · `--daemon` · `--bridge vscode/vs2022` · Win32 GUI · WebView2 46/46 자율 블랙박스 검증(`Report/QA-종합-2026-12-07-v1.2.1-자율실행-블랙박스.md`)을 수행하고, 확인된 결함 3건을 수정·재검증했다.
+  - **BUG-001 (S1 · `engine/src/main.rs`)**: 최상위 오류 출력(`main.rs:27`)에 이스케이프 잔재 `@@BS@@n`이 그대로 출력되던 결함을 `eprintln!(...)`으로 수정(전체 `RUST/` 소스 `@@[A-Z]+@@` 스윕 결과 해당 1건만 존재 확인). 또한 명시적 `--cwd` 미존재 검사를 `[auto]` 비대화형 경고 배너 이전으로 올려 실행 불가 인자에 경고가 선출력되지 않도록 개선.
+  - **BUG-002 (S2 · `engine/src/{agent_manager.rs, agent.rs}`)**: 손상된 `agents_config.json`이 존재할 때 `run` 경로가 `load_existing_agents_config`를 통해 경고 없이 조용히 단일 모드로 폴백하던 결함을 `load_existing_agents_config_with_warning` 신설 + `userMessage(warning)` 및 `[agents]` stderr 경고 출력으로 수정(단위 테스트 `load_existing_agents_config_with_warning_reports_corrupt_json_and_stays_silent_when_absent` 추가).
+  - **BUG-003 (S3 · `engine/src/session.rs`)**: 손상 세션 로드 시 이미 동일 내용 백업(`.bak`)이 있어 재사용한 경우에도 `[session] backed up non-object or unparsable session file...` stderr 로그가 2회 중복 출력되던 문제를 신규 백업 생성 시 1회만 출력되도록 수정.
+  - **검증 (`v1.2.1`)**: BUG-001~003 블랙박스 재현 3/3 해소 확인 · `session::` 27/27(환경변수 경합 1건 단독 통과) · `qa4_cli` 6/6 · `cargo build --release -p connect-engine -p connect-desktop -p connect-harness` EXIT=0 · `connect-harness.exe` **46/46 ALL PASS**(중지 `655ms`).
+
+- **2026-12-07 (v1.1.25 → v1.2.0 · VS Code · VS2022 를 데스크톱과 같은 호스트·화면으로 통합)**:
+  - **원인**: 세 환경이 서로 다른 프로그램이었다 — 데스크톱(Rust 호스트 + 덧씌움 3개), VS2022(C# 이 일부만 재구현, 덧씌움 없음), VS Code(원본 TypeScript 엔진·화면).
+  - **변경**: `connect-desktop --bridge <vscode|vs2022> [--workspace]`(`desktop/src/bridge.rs`) — 창 없이 같은 호스트를 돌리고 stdio 로 화면과 주고받는다. VS Code(`src/desktopBridge.ts`)와 VS2022(`Engine/DesktopBridge.cs`)는 그 화면을 싣고 메시지만 옮긴다. 두 VSIX 에 `bin/connect-desktop.exe`·`connect-engine.exe` 포함.
+  - **동작 변화**: Windows 의 두 IDE 는 설정·키·대화를 `%USERPROFILE%\Connect Code` 에서 데스크톱과 공유(BUG-024 해소). VS Code `connectCode.*` 설정과 VS2022 도구 > 옵션은 쓰지 않는다. 이전 VS Code 대화는 남지만 새 화면에 안 보인다. Mac·Linux 의 VS Code 는 기존 TypeScript 확장 그대로.
+  - **IDE 전용 보정**: VS Code 웹뷰는 `confirm()` 이 막혀 "같은 동작 한 번 더" 로 대체 · 기본 body 여백 제거 · 좁은 화면에서는 저장된 탐색기 펼침을 복원/저장하지 않음.
+  - **미검증**: Visual Studio 안에서의 실행(검증 프로그램의 실제 WebView2 에서만), 솔루션 전환 시 재시작, VS Code 에서의 드래그앤드롭·파일 첨부·음성.
 - **2026-12-07 (v1.1.24 → v1.1.25 · 실제 모델 검증에서 나온 서브 에이전트 결함 2건)**:
   - **`delegate_task` 로 새던 호출**: `qwen_3.8` 이 등록한 에이전트를 `call_sub_agent` 대신 `delegate_task`(`agent_id`) 로 불렀고, `agent_id` 가 무시돼 메인 모델로 실행됐다(지정한 모델이 조용히 안 쓰임). `agent_manager::delegate_as_sub_agent_call` 이 등록한 ID·이름이면 `call_sub_agent` 로 바꾼다(지연 도구 브리지 포함). 도구 설명에도 명시.
   - **타임아웃이 전체 제한**: 서브 에이전트 `timeout_sec`(기본 60초)가 답이 흘러오는 중에도 요청을 끊었다(`error decoding response body`). 이제 **응답이 없는 시간**의 한도이고 전체 상한은 30분. 오류 문구에 타임아웃을 늘리라고 안내. (OpenAI 호환 경로. Anthropic·Gemini·Ollama 는 비스트리밍이라 전체 제한 그대로.)

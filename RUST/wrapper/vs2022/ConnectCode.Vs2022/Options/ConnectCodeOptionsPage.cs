@@ -18,7 +18,7 @@ namespace ConnectCode.Vs2022.Options
     /// 노출하는 것은 <b>연결에 필요한 것만</b>이다(D-1). 275키를 다 그리면 "저장만 되고
     /// 아무도 읽지 않는 설정" 을 다섯 번째 표면에서 재생산한다.
     /// </summary>
-    [Guid("2d9f4b7a-6c31-4e85-9b0d-7f1a3c5e8d64")]
+    [Guid("64cdd70d-a282-4636-8678-617b70fb2588")]
     public sealed class ConnectCodeOptionsPage : DialogPage
     {
         /*

@@ -1,0 +1,207 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading;
+using Microsoft.Web.WebView2.Core;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+namespace ConnectCode.Vs2022.Engine
+{
+    /// <summary>
+    /// 데스크톱 앱과 <b>같은 호스트·같은 화면</b>을 WebView2 에 띄운다.
+    ///
+    /// `bin\connect-desktop.exe --bridge vs2022` 가 화면과 스크립트를 stdout 으로 주고, 화면이 보낸
+    /// 메시지는 stdin 으로 간다. C# 은 옮기기만 한다 — 기능을 데스크톱에 넣으면 여기에도 나온다.
+    /// VS API 를 쓰지 않아 검증 프로그램이 같은 클래스를 그대로 돌린다.
+    /// </summary>
+    public sealed class DesktopBridge : IDisposable
+    {
+        private const string VirtualHost = "connect-code.invalid";
+
+        private readonly string _executable;
+        private readonly CoreWebView2 _web;
+        private readonly Action<Action> _onUi;
+        private readonly Action<string> _openLink;
+        private readonly Func<string, string> _decoratePage;
+        private readonly string _pageFolder;
+        private readonly List<string> _waiting = new List<string>();
+        private Process _host;
+        private volatile bool _disposed;
+
+        /// <summary>화면이 `ready` 를 보냈는가.</summary>
+        public bool PageReady { get; private set; }
+
+        /// <summary>지금 호스트가 일하는 폴더.</summary>
+        public string Workspace { get; private set; }
+
+        /// <summary>호스트가 스스로 끝났을 때.</summary>
+        public event Action<string> Failed;
+
+        /// <summary>번들에 호스트와 엔진이 모두 있으면 호스트 경로, 아니면 null.</summary>
+        public static string ExecutableFor(string bundleDirectory)
+        {
+            if (string.IsNullOrEmpty(bundleDirectory)) return null;
+            var bin = Path.Combine(bundleDirectory, "bin");
+            var host = Path.Combine(bin, "connect-desktop.exe");
+            return File.Exists(host) && File.Exists(Path.Combine(bin, "connect-engine.exe")) ? host : null;
+        }
+
+        /// <param name="onUi">WebView2 를 만지는 일을 UI 스레드에서 순서대로 실행한다.</param>
+        /// <param name="openLink">화면에서 누른 외부 링크.</param>
+        /// <param name="decoratePage">화면 문자열을 싣기 전에 손볼 것(테마).</param>
+        public DesktopBridge(string executable, CoreWebView2 web, Action<Action> onUi, Action<string> openLink, Func<string, string> decoratePage = null)
+        {
+            _executable = executable;
+            _web = web;
+            _onUi = onUi;
+            _openLink = openLink;
+            _decoratePage = decoratePage;
+            _pageFolder = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "ConnectCode", "Vs2022", "page-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        }
+
+        /// <summary>호스트를 (다시) 띄운다. UI 스레드에서 부른다.</summary>
+        public void Start(string workspace)
+        {
+            StopHost();
+            Workspace = workspace;
+            PageReady = false;
+            var args = "--bridge vs2022";
+            if (!string.IsNullOrWhiteSpace(workspace) && Directory.Exists(workspace))
+            {
+                args += " --workspace \"" + workspace.TrimEnd('\\', '/') + "\"";
+            }
+            var start = new ProcessStartInfo(_executable, args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            var host = Process.Start(start);
+            _host = host;
+            host.ErrorDataReceived += (s, e) => { if (e.Data != null) Debug.WriteLine("[connect-bridge] " + e.Data); };
+            host.BeginErrorReadLine();
+            new Thread(() => ReadHost(host)) { IsBackground = true, Name = "connect-bridge" }.Start();
+        }
+
+        private void ReadHost(Process host)
+        {
+            try
+            {
+                string line;
+                while ((line = host.StandardOutput.ReadLine()) != null)
+                {
+                    if (_disposed || host != _host) return;
+                    var captured = line;
+                    _onUi(() => { if (!_disposed && host == _host) Receive(captured); });
+                }
+            }
+            catch (IOException) { /* 호스트가 끝나는 중 */ }
+            catch (ObjectDisposedException) { /* 창을 닫는 중 */ }
+            if (!_disposed && host == _host)
+            {
+                _onUi(() => { var failed = Failed; if (failed != null) failed("Connect Code 호스트가 종료되었습니다."); });
+            }
+        }
+
+        private void Receive(string line)
+        {
+            JObject message;
+            try { message = JObject.Parse(line); }
+            catch (JsonReaderException) { return; }
+            var kind = (string)message["bridge"];
+            if (kind == "page")
+            {
+                var html = (string)message["html"];
+                if (_decoratePage != null) html = _decoratePage(html);
+                Directory.CreateDirectory(_pageFolder);
+                File.WriteAllText(Path.Combine(_pageFolder, "index.html"), html, new UTF8Encoding(false));
+                _web.SetVirtualHostNameToFolderMapping(VirtualHost, _pageFolder, CoreWebView2HostResourceAccessKind.DenyCors);
+                _web.Navigate("https://" + VirtualHost + "/index.html?" + Guid.NewGuid().ToString("N"));
+            }
+            else if (kind == "eval")
+            {
+                Execute((string)message["js"]);
+            }
+            else if (kind == "openLink")
+            {
+                var url = (string)message["url"];
+                if (url != null && _openLink != null) _openLink(url);
+            }
+        }
+
+        private void Execute(string script)
+        {
+            // 결과는 쓰지 않는다. 부르는 순서대로 UI 스레드에 쌓여 순서가 지켜진다.
+            var ignored = _web.ExecuteScriptAsync(script);
+        }
+
+        /// <summary>화면이 보낸 메시지(문자열)를 호스트에 넘긴다.</summary>
+        public void HandlePageMessage(string message)
+        {
+            var host = _host;
+            if (host == null || string.IsNullOrEmpty(message)) return;
+            try
+            {
+                var bytes = Encoding.UTF8.GetBytes(message.Replace("\r", " ").Replace("\n", " ") + "\n");
+                host.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                host.StandardInput.BaseStream.Flush();
+            }
+            catch (IOException) { return; }
+            if (!PageReady && message.Contains("\"ready\""))
+            {
+                PageReady = true;
+                foreach (var script in _waiting) Execute(script);
+                _waiting.Clear();
+            }
+        }
+
+        /// <summary>화면이 준비됐으면 바로, 아니면 준비된 뒤에 실행한다.</summary>
+        public void Run(string script)
+        {
+            if (PageReady) Execute(script);
+            else _waiting.Add(script);
+        }
+
+        /// <summary>편집기에서 고른 코드를 데스크톱과 같은 `injectPrompt` 로 넣는다.</summary>
+        public void InjectPrompt(string prompt)
+        {
+            var json = JsonConvert.SerializeObject(new { type = "injectPrompt", value = prompt });
+            Run("window.__onMessage && window.__onMessage(" + JsonConvert.SerializeObject(json) + ")");
+        }
+
+        private void StopHost()
+        {
+            var host = _host;
+            if (host == null) return;
+            _host = null;
+            try
+            {
+                // stdin 을 닫으면 호스트가 데스크톱 창 닫기와 같은 정리를 하고 끝난다.
+                host.StandardInput.Close();
+                if (!host.WaitForExit(4000)) host.Kill();
+            }
+            catch (InvalidOperationException) { /* 이미 끝났다 */ }
+            catch (IOException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+            host.Dispose();
+        }
+
+        public void Dispose()
+        {
+            _disposed = true;
+            StopHost();
+            try { if (Directory.Exists(_pageFolder)) Directory.Delete(_pageFolder, true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+}

@@ -35,11 +35,13 @@ Connect Code는 내 컴퓨터나 내가 지정한 서버의 AI 모델로 코드�
 2. 오른쪽 위 **⚙(설정)** 에서 **서버 주소**, **모델 이름**, 필요하면 **API 키**를 입력하고 저장합니다.
 3. 아래 입력칸에 할 일을 적고 Enter를 누릅니다. 멈추려면 **⏹** 를 누릅니다.
 
-### VS Code 확장
+### VS Code · Visual Studio 2022 확장 (Windows)
 
-1. 명령 팔레트(`Ctrl+Shift+P`)에서 **서버 프로필 관리**(Manage Server Profiles)로 서버 주소와 모델을 정합니다.
-2. API 키가 필요하면 **API 키 설정**(Set API Key)을 실행합니다.
-3. 패널 입력칸에 할 일을 적습니다.
+화면과 기능이 데스크톱 앱과 같습니다. 위 데스크톱 앱 설명을 그대로 따르세요. 작업 폴더는 IDE에서 연 폴더(솔루션 폴더)이고, 설정·API 키·대화도 데스크톱 앱과 함께 씁니다.
+
+- 창이 좁으면 파일 탐색기가 접혀 있습니다. 📁 버튼으로 폅니다.
+- VS Code에서는 확인창 대신 아래에 안내가 뜹니다. **같은 동작을 한 번 더** 하면 진행합니다(삭제, 저장 안 하고 닫기 등).
+- Mac·Linux의 VS Code에서는 이전 방식의 확장이 동작합니다. 그 경우 설정은 VS Code의 `connectCode.*`이고 대화는 데스크톱과 공유되지 않습니다.
 
 ### 명령줄(CLI)
 
@@ -70,8 +72,7 @@ API 키를 매번 입력하지 않으려면 `%USERPROFILE%\Connect Code\.env` �
 | RUN | 대부분 묻지 않고 진행하며, 위험하다고 판단한 동작은 확인합니다 | 맡겨 두는 작업 |
 | AUTO | 대부분 묻지 않습니다. 삭제 같은 파괴적인 명령은 확인합니다 | 되돌릴 수 있는 환경 |
 
-- 작업 폴더 밖: 데스크톱과 CLI는 확인을 받고, VS Code 확장은 폴더 밖 쓰기를 거부합니다.
-- VS Code의 PLAN은 계획 파일(`plan/current-plan.md`) 하나만 승인을 받아 씁니다.
+- 작업 폴더 밖에 쓰는 동작은 확인을 받습니다.
 - 위험 판별은 명령 글자를 보고 하는 것이라 완벽하지 않습니다. **아무것도 바뀌면 안 될 때** CLI에서는 `--permission-mode readOnly`를 쓰세요.
 - 승인 카드의 **한 번 허용**은 이번 한 번만, **항상 허용**은 같은 경로·명령을 다음에도 묻지 않습니다.
 
@@ -82,21 +83,23 @@ AI가 바꾼 파일은 되돌릴 수 있습니다.
 | 쓰는 곳 | 방법 |
 |---|---|
 | 데스크톱 | 되돌리기 버튼, 또는 입력칸에 `/undo` · `/redo` |
-| VS Code | 입력칸에 `/undo` · `/redo` |
+| VS Code · Visual Studio | 데스크톱과 같음 |
 | CLI | 같은 작업 폴더에서 `& $cc run "/undo"` |
 
 셸 명령이 바꾼 파일은 되돌리지 못하는 경우가 있습니다. 중요한 작업 전에는 git 커밋이나 백업을 해 두세요.
 
+지금 어떤 모델·서버·모드·작업 폴더로 동작하는지는 입력칸에 `/status` 를 입력하면 나옵니다.
+
 ## 5. 데이터 저장 위치
 
-| 내용 | 데스크톱 · CLI | VS Code 확장 |
-|---|---|---|
-| 설정 | `%USERPROFILE%\Connect Code\config.json` | VS Code 설정의 `connectCode.*` |
-| API 키 | `%USERPROFILE%\Connect Code\secrets.json` 또는 `.env`, 환경변수 | VS Code의 비밀 저장소 |
-| 대화 | `%USERPROFILE%\Connect Code\workspaces\…` | `%USERPROFILE%\.connect-code\sessions` |
-| 실행 로그 | `%USERPROFILE%\Connect Code\logs` | `%USERPROFILE%\Connect Code` 아래 |
+| 내용 | 위치 (데스크톱 · CLI · VS Code · Visual Studio 공통) |
+|---|---|
+| 설정 | `%USERPROFILE%\Connect Code\config.json` |
+| API 키 | `%USERPROFILE%\Connect Code\secrets.json` 또는 `.env`, 환경변수 |
+| 대화 | `%USERPROFILE%\Connect Code\workspaces\…` |
+| 실행 로그 | `%USERPROFILE%\Connect Code\logs` |
 
-- **VS Code의 대화와 데스크톱·CLI의 대화는 서로 보이지 않습니다.** 저장 형식이 다릅니다.
+- 이전 VS Code 확장에서 나눈 대화(`%USERPROFILE%\.connect-code\sessions`)는 지워지지 않지만 새 화면에는 보이지 않습니다.
 - 데스크톱·CLI의 데이터 폴더는 환경변수 `CONNECT_CODE_DATA_DIR`로 바꿀 수 있습니다.
 - 작업 폴더 안의 `.connect-code` 폴더에는 그 폴더 전용의 보조 정보(허용 규칙 등)가 생깁니다.
 

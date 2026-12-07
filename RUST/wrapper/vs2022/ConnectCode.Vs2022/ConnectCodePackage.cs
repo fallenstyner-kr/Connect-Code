@@ -20,7 +20,7 @@ namespace ConnectCode.Vs2022
     [Guid(PackageGuidString)]
     // 110/112 는 VSPackage.resx 의 항목이다 — 도움말 > Visual Studio 정보 에 뜨는 이름과 설명.
     // 이 특성이 참조하는 리소스가 없으면 그 화면이 빈칸으로 뜬다.
-    [InstalledProductRegistration("#110", "#112", "1.1.25")]
+    [InstalledProductRegistration("#110", "#112", "1.2.2")]
     [ProvideMenuResource("Menus.ctmenu", 1)]
     // 도구 > 옵션 > Connect Code > 연결 (Plan 136 D-1)
     [ProvideOptionPage(typeof(Options.ConnectCodeOptionsPage), "Connect Code", "1. 연결", 0, 0, true)]
@@ -33,7 +33,7 @@ namespace ConnectCode.Vs2022
         Orientation = ToolWindowOrientation.Right)]
     public sealed class ConnectCodePackage : AsyncPackage
     {
-        public const string PackageGuidString = "6f2c1d84-5b3a-4e7d-9c8f-1a2b3c4d5e6f";
+        public const string PackageGuidString = "ed643316-96fd-4bc6-9373-3cda2cb69617";
 
         protected override async Task InitializeAsync(CancellationToken cancellationToken, IProgress<ServiceProgressData> progress)
         {

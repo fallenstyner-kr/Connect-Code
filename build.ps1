@@ -106,6 +106,17 @@ function Run-VsCode {
                     }
                 }
                 # 확장 소개 페이지는 사용자용 안내(wrapper/vscode/README.md)를 쓴다 — 개발자용 RUST/README.md 가 아니다 (35차 BUG-027).
+                # Windows 에서 확장은 데스크톱 호스트(브리지)를 쓴다 — 실행 파일 두 개를 함께 싣는다.
+                Push-Location $rust
+                try {
+                    & cargo build --release -p connect-desktop -p connect-engine
+                    if ($LASTEXITCODE -ne 0) { throw "브리지용 cargo 빌드 실패 ($LASTEXITCODE)" }
+                } finally { Pop-Location }
+                $binDst = Join-Path $stageDir 'bin'
+                New-Item -ItemType Directory -Path $binDst -Force | Out-Null
+                foreach ($exe in @('connect-desktop.exe','connect-engine.exe')) {
+                    Copy-Item -Path (Join-Path $rust "target\release\$exe") -Destination $binDst -Force -ErrorAction Stop
+                }
                 $readmeSrc = Join-Path $vscRoot 'README.md'
                 if (Test-Path $readmeSrc) {
                     Copy-Item -Path $readmeSrc -Destination (Join-Path $stageDir 'readme.md') -Force

@@ -15,7 +15,7 @@ namespace ConnectCode.Vs2022.Options
     /// 시험 프로젝트가 그것을 링크할 수 없다(`ConnectCode.Vs2022.Tests.csproj` 가 SDK 를
     /// 참조하지 않는 이유 그대로). 형변환·검증·병합 규칙은 실험 인스턴스 없이 재야 한다.
     /// </summary>
-    [Guid("6f2c1b58-4d90-4a17-8e3c-2b9d5a7c10e4")]
+    [Guid("3979c550-b42e-457d-853e-df78eeda4483")]
     public sealed class ConnectCodeToolsOptionsPage : DialogPage
     {
         private readonly ToolSettings _settings = new ToolSettings();

@@ -792,16 +792,21 @@ pub(crate) fn read_store(session_file: &Path) -> Value {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let bak = existing_backup(session_file, &raw).unwrap_or_else(|| {
-                let bak = session_file.with_extension(format!("corrupt-{ts}.bak"));
-                let _ = std::fs::write(&bak, &raw);
-                bak
-            });
+            let (bak, created_new) = match existing_backup(session_file, &raw) {
+                Some(existing) => (existing, false),
+                None => {
+                    let bak = session_file.with_extension(format!("corrupt-{ts}.bak"));
+                    let _ = std::fs::write(&bak, &raw);
+                    (bak, true)
+                }
+            };
             record_corrupt_notice(session_file, &bak);
-            eprintln!(
-                "[session] backed up non-object or unparsable session file to {}",
-                bak.display()
-            );
+            if created_new {
+                eprintln!(
+                    "[session] backed up non-object or unparsable session file to {}",
+                    bak.display()
+                );
+            }
         }
         return json!({ "conversations": [] });
     }

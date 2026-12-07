@@ -44,6 +44,7 @@ namespace ConnectCode.Vs2022.Harness
         private static int Main(string[] argv)
         {
             AttachConsole(-1);   // 부모 콘솔에 붙어 출력이 보이게
+            if (argv.Length == 3 && argv[0] == "--bridge") return BridgeScenario.Run(argv[1], argv[2]);
             if (argv.Length < 2)
             {
                 Console.Error.WriteLine("usage: harness <workspace> <config.json> [question-config.json]");

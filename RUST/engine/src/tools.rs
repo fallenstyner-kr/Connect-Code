@@ -399,10 +399,10 @@ pub fn office_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "excel_read".into(),
-            description: "Read cell values from one sheet of a workspace .xlsx file (A1 range).".into(),
+            description: "Read cell values from one sheet of a workspace .xlsx file (A1 range). Omit sheet to read the first one; the result lists all sheet names.".into(),
             permission: "read".into(),
             aliases: vec!["excelRead".into()],
-            required: vec!["path".into(), "sheet".into()],
+            required: vec!["path".into()],
         },
         ToolSpec {
             name: "excel_create".into(),
@@ -1770,7 +1770,7 @@ fn validate_input(name: &str, input: &Value) -> Option<String> {
         "web_search" => &["query"],
         "delegate_task" => &["title", "prompt"],
         "excel_describe" => &["path"],
-        "excel_read" => &["path", "sheet"],
+        "excel_read" => &["path"],
         "excel_create" => &["path", "sheets"],
         "excel_edit_cells" => &["path", "sheet", "edits"],
         "ppt_create" => &["path", "slides"],
