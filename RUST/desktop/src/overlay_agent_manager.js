@@ -88,7 +88,9 @@
     recentA2aTasks: [],
     a2aDiscover: {},
     a2aVerify: {},
-    vramConflicts: [],
+    runs: [],            // 하위 에이전트 실행 (최근 것이 앞)
+    selectedRunId: "",
+    runsOpen: true,
     selectedId: "main_agent",
     activeTab: "server", // server | skills | mcp | a2a | prompt
     mobilePane: "list",  // list | map | inspector
@@ -221,8 +223,8 @@
       ".cc-am-map-wrap{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;padding:10px;gap:8px}" +
       ".cc-am-svg{width:100%;min-height:280px;flex:1 1 auto;border-radius:8px;border:1px solid var(--line,#2a3240);background:radial-gradient(circle at 50% 18%,rgba(40,182,166,.08),transparent 62%),var(--surface-sunken,#0f141c)}" +
       "body.vscode-light .cc-am-svg{background:radial-gradient(circle at 50% 18%,rgba(40,182,166,.08),transparent 62%),#f8fafc}" +
-      ".cc-am-vram-warn{padding:8px 10px;border-radius:8px;border:1px solid rgba(245,158,11,.5);background:rgba(245,158,11,.12);color:#fbbf24;font-size:11.5px;line-height:1.45}" +
-      "body.vscode-light .cc-am-vram-warn{color:#b45309}" +
+      ".cc-am-warn{padding:8px 10px;border-radius:8px;border:1px solid rgba(245,158,11,.5);background:rgba(245,158,11,.12);color:#fbbf24;font-size:11.5px;line-height:1.45}" +
+      "body.vscode-light .cc-am-warn{color:#b45309}" +
       ".cc-am-legend{display:flex;flex-wrap:wrap;gap:10px;font-size:11px;color:var(--muted,#94a3b8);padding:2px 4px}" +
       /* Right Inspector */
       ".cc-am-insp-head{padding:10px 12px;border-bottom:1px solid var(--line,#2a3240);display:flex;flex-direction:column;gap:8px;flex:0 0 auto}" +
@@ -260,7 +262,26 @@
       /* Live multi-agent status chip in chat bar */
       ".cc-am-live-chip{display:none;align-items:center;gap:6px;padding:3px 9px;border-radius:12px;border:1px solid var(--accent,#28b6a6)!important;background:rgba(16,42,40,.92)!important;color:#e6edf3!important;font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap}" +
       "body.vscode-light .cc-am-live-chip{background:rgba(240,253,250,.96)!important;color:#0f172a!important}" +
-      ".cc-am-live-chip.is-show{display:inline-flex}";
+      ".cc-am-live-chip.is-show{display:inline-flex}" +
+      ".cc-am-runs{flex:0 0 auto;display:flex;flex-direction:column;max-height:46%;min-height:0;border-top:1px solid var(--line,#2a3240)}" +
+      ".cc-am-run-bar{flex:0 0 auto;text-align:left;padding:7px 14px;background:rgba(128,128,128,.08);border:0;color:var(--text,#e6edf3);font:inherit;font-weight:700;cursor:pointer}" +
+      ".cc-am-run-list{flex:0 1 auto;max-height:120px;min-height:34px;overflow-y:auto}" +
+      ".cc-am-run-row{display:flex;gap:10px;align-items:center;width:100%;padding:5px 14px;background:transparent;border:0;border-bottom:1px solid rgba(128,128,128,.14);color:var(--text,#e6edf3);font:inherit;font-size:11.5px;text-align:left;cursor:pointer}" +
+      ".cc-am-run-row:hover{background:var(--surface-hover,rgba(128,128,128,.1))}" +
+      ".cc-am-run-row.is-active{background:rgba(40,182,166,.16)}" +
+      ".cc-am-run-st{flex:0 0 72px;font-weight:700}" +
+      ".cc-am-run-row.is-running .cc-am-run-st{color:#38bdf8}.cc-am-run-row.is-done .cc-am-run-st{color:#34d399}.cc-am-run-row.is-error .cc-am-run-st{color:#f87171}" +
+      ".cc-am-run-name{flex:0 0 150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      ".cc-am-run-model{flex:0 0 130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted,#94a3b8)}" +
+      ".cc-am-run-last{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted,#94a3b8)}" +
+      ".cc-am-run-time{flex:0 0 auto;font-variant-numeric:tabular-nums}" +
+      ".cc-am-run-detail{flex:1 1 180px;min-height:90px;overflow-y:auto;padding:8px 14px;background:var(--surface-sunken,#0f141c)}" +
+      "body.vscode-light .cc-am-run-detail{background:#f8fafc}" +
+      ".cc-am-run-meta{font-size:11px;color:var(--muted,#94a3b8)}" +
+      ".cc-am-run-h{margin-top:8px;font-size:11px;font-weight:700;color:var(--muted,#94a3b8)}" +
+      ".cc-am-run-pre{margin:3px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font-family:inherit;font-size:12px;user-select:text}" +
+      ".cc-am-run-pre.is-err{color:#f87171}" +
+      ".cc-am-run-empty{padding:8px 14px;color:var(--muted,#94a3b8);font-size:11.5px}";
     document.head.appendChild(s);
   }
 
@@ -327,6 +348,8 @@
       system_prompt: "",
       max_retries: 2
     };
+    // 하위 에이전트를 처음 만드는 사람은 쓰려는 것이다 — 꺼진 채 두면 저장해도 아무 일도 없다.
+    if (!state.config.sub_agents.length) state.config.enabled = true;
     state.config.sub_agents.push(sub);
     state.selectedId = id;
     state.mobilePane = "inspector";
@@ -580,13 +603,6 @@
 
     leftHtml += '</div><button type="button" class="cc-am-btn is-primary" id="ccAmAddSubLeft" style="justify-content:center;margin-top:4px">+ ' + esc(ko ? "하위 에이전트 추가" : "Add Sub-Agent") + '</button>';
 
-    // Center pane VRAM warnings
-    var vramHtml = "";
-    if (state.vramConflicts && state.vramConflicts.length > 0) {
-      vramHtml = '<div class="cc-am-vram-warn"><strong>⚠ ' + esc(ko ? "로컬 VRAM 충돌 감지" : "Local VRAM Contention Warning") + '</strong><br/>' +
-        state.vramConflicts.map(function (c) { return esc(c.message || c.hostKey); }).join("<br/>") + '</div>';
-    }
-
     // Right inspector tab body
     var rightTabBody = "";
     if (state.activeTab === "server") {
@@ -609,7 +625,7 @@
       }
 
       var remoteBanner = (!isMain && agentA2a.transport === "a2a_remote")
-        ? '<div class="cc-am-vram-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:#93c5fd">' +
+        ? '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:#93c5fd">' +
           esc(ko ? "현재 이 에이전트는 [외부 A2A 서버(a2a_remote)] 모드로 설정되어 있습니다. 실제 호출은 [A2A 통신] 탭의 Endpoint URL로 전송됩니다." : "Remote A2A transport is active. Calls route to the Endpoint URL in the [A2A] tab.") +
           '</div>'
         : "";
@@ -945,7 +961,6 @@
       '    <label>' + esc(ko ? "최대 병렬" : "Max Parallel") + ' <input type="number" id="ccAmPolPar" min="1" max="16" value="' + esc(pol.max_parallel_sub_agents || 3) + '"/></label>' +
       '    <label>' + esc(ko ? "기본 타임아웃(초)" : "Default Timeout(s)") + ' <input type="number" id="ccAmPolTo" min="5" max="600" value="' + esc(pol.sub_agent_timeout_sec || 60) + '"/></label>' +
       '    <label><input type="checkbox" id="ccAmPolFb"' + (pol.fallback_to_main_on_sub_error !== false ? " checked" : "") + '/> ' + esc(ko ? "서브 오류 시 메인 폴백" : "Fallback to Main") + '</label>' +
-      '    <label><input type="checkbox" id="ccAmPolVram"' + (pol.serialize_same_host_different_models !== false ? " checked" : "") + '/> ' + esc(ko ? "동일 호스트 VRAM 순차 큐" : "VRAM Host Queue") + '</label>' +
       '    <label><input type="checkbox" id="ccAmPolA2aVerify"' + (a2aGlobal.verify_cards_before_dispatch ? " checked" : "") + '/> ' + esc(ko ? "A2A 사전 검증" : "A2A Pre-Verify") + '</label>' +
       '    <label><input type="checkbox" id="ccAmPolLocalSrv"' + (a2aGlobal.local_server_enabled ? " checked" : "") + '/> ' + esc(ko ? "로컬 A2A HTTP 서버" : "Local A2A HTTP Server") + '</label>' +
       '    <label>' + esc(ko ? "포트" : "Port") + ' <input type="number" id="ccAmPolLocalPort" min="1024" max="65535" value="' + esc(a2aGlobal.local_server_port || 18790) + '" style="width:72px"/></label>' +
@@ -970,7 +985,6 @@
       '      <div class="cc-am-pane-head"><span>' + esc(ko ? "비주얼 연결 맵 · 실시간 A2A 상태" : "Visual Map · A2A Status") + '</span><span style="font-weight:400">' + esc(ko ? "노드 클릭 시 편집" : "Click node to edit") + '</span></div>' +
       '      <div class="cc-am-map-wrap">' +
       buildGraphSvg() +
-      vramHtml +
       '        <div class="cc-am-legend">' +
       '          <span><strong style="color:#10b981">━━</strong> ' + esc(ko ? "사용(ON)" : "ALWAYS ON") + '</span>' +
       '          <span><strong style="color:#3b82f6">╌╌</strong> ' + esc(ko ? "자동선택(AUTO)" : "AUTO") + '</span>' +
@@ -1001,9 +1015,12 @@
       '      <div class="cc-am-scroll">' + rightTabBody + '</div>' +
       '    </section>' +
       '  </div>' +
+      '  <div class="cc-am-runs" id="ccAmRuns">' + runsPanelHtml() + '</div>' +
       '</div>';
 
     bindEvents(bd, sel);
+    var runsBox = bd.querySelector("#ccAmRuns");
+    if (runsBox) bindRunsPanel(runsBox);
   }
 
   function bindEvents(bd, sel) {
@@ -1073,11 +1090,9 @@
     var pPar = bd.querySelector("#ccAmPolPar");
     var pTo = bd.querySelector("#ccAmPolTo");
     var pFb = bd.querySelector("#ccAmPolFb");
-    var pVram = bd.querySelector("#ccAmPolVram");
     if (pPar) pPar.addEventListener("change", function () { cfg.routing_policy.max_parallel_sub_agents = Math.max(1, Math.min(16, parseInt(pPar.value, 10) || 3)); state.dirty = true; });
     if (pTo) pTo.addEventListener("change", function () { cfg.routing_policy.sub_agent_timeout_sec = Math.max(5, Math.min(600, parseInt(pTo.value, 10) || 60)); state.dirty = true; });
     if (pFb) pFb.addEventListener("change", function () { cfg.routing_policy.fallback_to_main_on_sub_error = !!pFb.checked; state.dirty = true; });
-    if (pVram) pVram.addEventListener("change", function () { cfg.routing_policy.serialize_same_host_different_models = !!pVram.checked; state.dirty = true; });
 
     // 목록 키보드 접근성 — ArrowUp/Down/Home/End 로 이동, Enter/Space 로 선택(role="listbox").
     var kbIds = [cfg.main_agent.id].concat((cfg.sub_agents || []).map(function (s) { return s.id; }));
@@ -1512,6 +1527,119 @@
     }
   }
 
+  // ── 실행 현황: 엔진의 `agentRun` 이벤트를 모아 목록 + 상세로 보여 준다 ──
+  var runTimer = null;
+
+  function runLabel(status) {
+    var map = ko
+      ? { running: "● 실행 중", done: "✓ 완료", error: "✕ 실패", cancelled: "■ 중지됨" }
+      : { running: "● Running", done: "✓ Done", error: "✕ Failed", cancelled: "■ Stopped" };
+    return map[status] || status;
+  }
+
+  function runSeconds(run) {
+    var ms = run.status === "running" ? Date.now() - run.startedAt : run.elapsedMs;
+    return Math.max(0, Math.round((ms || 0) / 1000)) + (ko ? "초" : "s");
+  }
+
+  function handleAgentRun(msg) {
+    if (!msg || !msg.runId) return;
+    var run = state.runs.filter(function (r) { return r.runId === msg.runId; })[0];
+    if (!run) {
+      run = { runId: msg.runId, startedAt: Date.now() - (msg.elapsedMs || 0) };
+      state.runs.unshift(run);
+      if (state.runs.length > 50) state.runs.pop();
+      // 보고 있던 것이 끝난 실행이면 새 실행으로 옮긴다.
+      var shown = state.runs.filter(function (r) { return r.runId === state.selectedRunId; })[0];
+      if (!shown || shown.status !== "running") state.selectedRunId = run.runId;
+      state.runsOpen = true;
+    }
+    for (var key in msg) if (key !== "type") run[key] = msg[key];
+    updateRunsPanel();
+  }
+
+  // 중지 버튼은 엔진을 끝내므로 끝 이벤트가 오지 않는다 — 턴이 끝났으면 "실행 중" 을 남기지 않는다.
+  function closeOpenRuns() {
+    var changed = false;
+    state.runs.forEach(function (r) {
+      if (r.status === "running") { r.status = "cancelled"; r.elapsedMs = Date.now() - r.startedAt; changed = true; }
+    });
+    if (changed) updateRunsPanel();
+  }
+
+  function runSection(title, text, cls) {
+    if (!text) return "";
+    return '<div class="cc-am-run-h">' + esc(title) + '</div><pre class="cc-am-run-pre' + (cls || "") + '">' + esc(text) + '</pre>';
+  }
+
+  function runDetailHtml(run) {
+    if (!run) return '<div class="cc-am-run-empty">' + esc(ko ? "위 목록에서 실행을 누르면 진행 내용이 여기에 나옵니다." : "Click a run above to see what it is doing.") + '</div>';
+    var meta = [runLabel(run.status), run.model || "-", run.server || "-", run.stage || "", runSeconds(run)];
+    if (run.images) meta.push((ko ? "이미지 " : "images ") + run.images);
+    var live = run.status === "running"
+      ? runSection(run.phase === "thinking" ? (ko ? "진행 중 — 생각" : "In progress — thinking") : (ko ? "진행 중 — 답 작성" : "In progress — writing"), run.activity) ||
+        '<div class="cc-am-run-empty">' + esc(ko ? "요청을 보냈고 모델의 첫 응답을 기다리는 중입니다…" : "Request sent; waiting for the model's first reply…") + '</div>'
+      : "";
+    return '<div class="cc-am-run-meta">' + esc(meta.filter(Boolean).join("  ·  ")) + '</div>' +
+      runSection(ko ? "지시" : "Task", run.objective) +
+      runSection(ko ? "전달한 배경" : "Context", run.context) +
+      runSection(ko ? "사용한 도구" : "Tools", (run.tools || []).join("\n")) +
+      live +
+      runSection(ko ? "결과 (메인 에이전트에게 전달됨)" : "Result (returned to the main agent)", run.status === "done" ? run.output : "") +
+      runSection(ko ? "실패 사유" : "Error", run.status === "error" ? run.error + (run.fallback ? (ko ? "\n→ 메인 에이전트가 대신 처리합니다." : "\n→ The main agent takes over.") : "") : "", " is-err");
+  }
+
+  function runsPanelHtml() {
+    var running = state.runs.filter(function (r) { return r.status === "running"; }).length;
+    var head = '<button type="button" class="cc-am-run-bar" id="ccAmRunsToggle" aria-expanded="' + (state.runsOpen ? "true" : "false") + '">' +
+      esc((state.runsOpen ? "▾ " : "▸ ") + (ko ? "하위 에이전트 실행 현황" : "Sub-agent runs") + "  (" + state.runs.length + (ko ? "건 · 실행 중 " : " · running ") + running + ")") + '</button>';
+    if (!state.runsOpen) return head;
+    if (!state.runs.length) {
+      return head + '<div class="cc-am-run-empty">' + esc(ko ? "아직 실행한 하위 에이전트가 없습니다. 채팅에서 하위 에이전트가 호출되면 여기에 표시됩니다." : "No sub-agent has run yet. Runs appear here when the chat calls one.") + '</div>';
+    }
+    var rows = state.runs.map(function (r) {
+      var last = r.status === "error" ? r.error : (r.status === "done" ? r.output : (r.activity || r.objective));
+      return '<button type="button" class="cc-am-run-row is-' + esc(r.status) + (r.runId === state.selectedRunId ? " is-active" : "") + '" data-run-id="' + esc(r.runId) + '">' +
+        '<span class="cc-am-run-st">' + esc(runLabel(r.status)) + '</span>' +
+        '<span class="cc-am-run-name">' + esc(r.name || r.agentId) + '</span>' +
+        '<span class="cc-am-run-model">' + esc(r.model || "") + '</span>' +
+        '<span class="cc-am-run-last">' + esc(String(last || "").replace(/\s+/g, " ").slice(-120)) + '</span>' +
+        '<span class="cc-am-run-time">' + esc(runSeconds(r)) + '</span></button>';
+    }).join("");
+    var selected = state.runs.filter(function (r) { return r.runId === state.selectedRunId; })[0];
+    return head + '<div class="cc-am-run-list">' + rows + '</div><div class="cc-am-run-detail">' + runDetailHtml(selected) + '</div>';
+  }
+
+  function bindRunsPanel(box) {
+    var toggle = box.querySelector("#ccAmRunsToggle");
+    if (toggle) toggle.addEventListener("click", function () { state.runsOpen = !state.runsOpen; updateRunsPanel(); });
+    Array.prototype.forEach.call(box.querySelectorAll("[data-run-id]"), function (row) {
+      row.addEventListener("click", function () { state.selectedRunId = row.getAttribute("data-run-id"); updateRunsPanel(); });
+    });
+  }
+
+  // 편집 중인 입력칸이 초점을 잃지 않게 이 영역만 다시 그린다.
+  function updateRunsPanel() {
+    var running = state.runs.some(function (r) { return r.status === "running"; });
+    if (running && !runTimer) runTimer = setInterval(updateRunsPanel, 1000);
+    if (!running && runTimer) { clearInterval(runTimer); runTimer = null; }
+    var box = document.getElementById("ccAmRuns");
+    if (!box || !state.open) return;
+    var detail = box.querySelector(".cc-am-run-detail");
+    var list = box.querySelector(".cc-am-run-list");
+    var listTop = list ? list.scrollTop : 0;
+    var top = detail ? detail.scrollTop : 0;
+    var atEnd = detail ? detail.scrollHeight - detail.scrollTop - detail.clientHeight < 12 : false;
+    var shownBefore = box.getAttribute("data-shown");
+    box.innerHTML = runsPanelHtml();
+    box.setAttribute("data-shown", state.selectedRunId);
+    var next = box.querySelector(".cc-am-run-detail");
+    if (next && shownBefore === state.selectedRunId) next.scrollTop = atEnd ? next.scrollHeight : top;
+    var nextList = box.querySelector(".cc-am-run-list");
+    if (nextList) nextList.scrollTop = listTop;
+    bindRunsPanel(box);
+  }
+
   function handleAgentStatusEvent(ev) {
     if (!ev) return;
     var id = ev.agentId || (ev.event && ev.event.agentId);
@@ -1551,7 +1679,6 @@
         state.localA2aServer = data.localA2aServer || null;
         state.agentCards = (data.agentCards && typeof data.agentCards === "object") ? data.agentCards : {};
         state.recentA2aTasks = Array.isArray(data.recentA2aTasks) ? data.recentA2aTasks : [];
-        state.vramConflicts = Array.isArray(data.vramConflicts) ? data.vramConflicts : [];
         state.configPath = data.configPath || "";
         if (!getSelectedAgent()) state.selectedId = state.config.main_agent.id;
       }
@@ -1563,9 +1690,12 @@
         if (res.agentCards && typeof res.agentCards === "object") state.agentCards = res.agentCards;
         if (res.localA2aServer !== undefined) state.localA2aServer = res.localA2aServer;
         state.loadWarning = null;
-        state.vramConflicts = Array.isArray(res.vramConflicts) ? res.vramConflicts : [];
         state.dirty = false;
-        showToast(ko ? "에이전트 · MCP · A2A 설정이 저장되었습니다." : "Agents & A2A configuration saved.", false);
+        if (!state.config.enabled && (state.config.sub_agents || []).length) {
+          showToast(ko ? "저장했지만 멀티에이전트가 꺼져 있어 하위 에이전트는 실행되지 않습니다. 왼쪽 위 스위치를 켜고 다시 저장하세요." : "Saved, but Multi-Agent is off, so sub-agents will not run. Turn the switch on and save again.", true);
+        } else {
+          showToast(ko ? "에이전트 · MCP · A2A 설정이 저장되었습니다." : "Agents & A2A configuration saved.", false);
+        }
       } else {
         showToast((ko ? "저장 실패: " : "Save failed: ") + ((res && (res.message || (res.errors && res.errors.join(", ")))) || "error"), true);
       }
@@ -1697,6 +1827,10 @@
       window.__connectAgentManagerUi.onA2aTasksLoaded(msg);
     } else if (msg.type === "agentStatus" && !msg.__amHandled) {
       handleAgentStatusEvent(msg);
+    } else if (msg.type === "agentRun") {
+      handleAgentRun(msg);
+    } else if (msg.type === "streamEnd" || (msg.type === "queue" && msg.running === false)) {
+      closeOpenRuns();
     }
   });
 

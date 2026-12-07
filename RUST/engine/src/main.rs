@@ -763,7 +763,7 @@ async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
     let cwd = session::effective_cwd(&args.cwd);
     let action = args.agent_manager_action.as_deref().unwrap_or("list").trim().to_ascii_lowercase();
     match action.as_str() {
-        "list" | "status" | "vram" => {
+        "list" | "status" => {
             let v = agent_manager::slash_agent_manager(&cwd, &action);
             println!("{}", v["text"].as_str().unwrap_or(""));
             Ok(())
@@ -784,7 +784,7 @@ async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
                 eprintln!("{}", i18n::tr("사용법: agents test <agent_id>", "Usage: agents test <agent_id>"));
                 std::process::exit(2);
             }
-            let (cfg, load_warning) =
+            let (mut cfg, load_warning) =
                 agent_manager::load_agents_config_with_warning(&cwd, settings.as_ref());
             if let Some(warning) = load_warning {
                 eprintln!("[warning] {warning}");
@@ -797,6 +797,7 @@ async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
                     std::process::exit(1);
                 }
             }
+            cfg.apply_runtime_settings(&own, &cwd);
             // RC5-15: 원격 A2A 에이전트는 실제 실행이 쓰는 A2A 끝점을 확인한다.
             let Some((ok, line)) = agent_manager::test_agent_connection(&cfg, id, &cwd).await else {
                 eprintln!("{}", i18n::tr(&format!("에이전트 '{id}' 를 찾을 수 없습니다."), &format!("Agent '{id}' not found.")));
@@ -847,7 +848,6 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
         "get" => {
             let (cfg, load_warning) = agent_manager::load_agents_config_with_warning(&cwd, settings.as_ref());
             let skills = agent_manager::discover_available_skills(&cwd, settings.as_ref());
-            let conflicts = agent_manager::detect_vram_conflicts(&cfg);
             let path = agent_manager::workspace_agents_config_path(&cwd);
             let agent_cards = agent_manager::build_all_agent_cards(&cfg);
             let recent_a2a = connect_engine::a2a::read_recent_a2a_tasks(25);
@@ -858,7 +858,6 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
                     "config": cfg,
                     "loadWarning": load_warning,
                     "availableSkills": skills,
-                    "vramConflicts": conflicts,
                     "configPath": path.to_string_lossy(),
                     "agentCards": agent_cards,
                     "recentA2aTasks": recent_a2a,
@@ -888,14 +887,12 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
                 &settings.clone().unwrap_or_default(),
             );
             agent_manager::normalize_agents_config(&mut cfg);
-            let conflicts = agent_manager::detect_vram_conflicts(&cfg);
             let agent_cards = agent_manager::build_all_agent_cards(&cfg);
             println!(
                 "{}",
                 serde_json::json!({
                     "ok": true,
                     "config": cfg,
-                    "vramConflicts": conflicts,
                     "agentCards": agent_cards,
                     "configPath": saved_path.to_string_lossy(),
                 })
@@ -929,8 +926,12 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             } else {
                 v
             };
-            let srv: agent_manager::AgentServerConfig = serde_json::from_value(srv_val)
+            let mut srv: agent_manager::AgentServerConfig = serde_json::from_value(srv_val)
                 .map_err(|e| anyhow::anyhow!("AgentServerConfig 파싱 실패: {e}"))?;
+            // 연결 테스트도 실행과 같은 키를 쓴다.
+            if let Some(own) = settings.as_ref() {
+                srv.inherit_key_from(&own.base_url, own.api_key.as_deref());
+            }
             let res = agent_manager::test_server_connection(&srv, &cwd).await;
             println!(
                 "{}",
@@ -982,7 +983,6 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
                     cfg
                 }
             };
-            let conflicts = agent_manager::detect_vram_conflicts(&cfg);
             let result = match load_warning {
                 Some(warning) => Err(vec![warning]),
                 None => agent_manager::validate_agents_config(&cfg),
@@ -990,11 +990,11 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             match result {
                 Ok(()) => println!(
                     "{}",
-                    serde_json::json!({ "ok": true, "errors": [], "vramConflicts": conflicts })
+                    serde_json::json!({ "ok": true, "errors": [] })
                 ),
                 Err(errs) => println!(
                     "{}",
-                    serde_json::json!({ "ok": false, "errors": errs, "vramConflicts": conflicts })
+                    serde_json::json!({ "ok": false, "errors": errs })
                 ),
             }
             Ok(())

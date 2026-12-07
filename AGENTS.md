@@ -173,6 +173,8 @@
 
 ## 15. Recent Major Changes (2026-11-15)
 
+- **v1.1.25 (2026-12-07)**: 실모델 검증에서 `delegate_task` 로 새던 하위 에이전트 호출과 60초 전체 타임아웃 수정. `RUST/source-revision.md` 참조.
+- **v1.1.24 (2026-12-07)**: 파일 탐색기 폴더 단위 표시, 서브 에이전트(키 이어받기·빈 답·이미지·한글 깨짐) 수정, 실행 현황 창, VRAM 감지·순차 큐 제거. `RUST/source-revision.md` 참조.
 - **v1.1.23 (2026-12-07) 35차 사용자 관점 QA 수정**: 한글 셸 명령 패닉(BUG-001)·쓰기/편집 도구의 조용한 파일 손상(002~004)·압축 후 대화 소실(005)·VS2022 화면(006) 등 54건 수정, 독립 검토 지적 10건 반영. 미수정·결정 사항(016·024·043 일부·049 등)과 동작 변화는 `RUST/source-revision.md` 1.1.22 항목, 항목별 상태는 `Report/QA-종합-2026-12-07-사용자관점-35차.md` 말미 참조. 엔진 lib 1,192/1,193(부하 의존 시험 1건 단독 통과) · 하네스 46/46.
 - **explan 기준 실행 대상 14건 구현 완료 (2026-11-16, p2~p16)**: 부분구현 8 + 미구현 6 — 각 항목의 원본 규칙 구현 + 실행 경로 배선. 상세 이력은 `RUST/source-revision.md` 2026-11-16 항목, 인벤토리는 `Report/QA-비교-2026-11-16-explan-실제구현.gaps.md`. 최종 실측: build EXIT=0 · engine 653 lib + 통합 14 스위트 0 실패 · 하네스 46/46 ALL PASS. **잔여 1건 = p3(G-02)** — 아래 "미수령" 항목 그대로. 백로그 14건은 계획 phase 수를 넘겨 미실행 (잔여 사유는 인벤토리 §C).
 - **G-04 (2026-11-16, p5) skill_mcp_* 3종 배선**: 도구 스펙+디스패치 등록 (48→51종). `SkillRecord.mcp` 필드 + frontmatter `mcp:` 블록 파서(`parse_mcp_block` — name 없으면 mcp 만 버림, args 인라인 JSON/YAML 리스트 둘 다), `SkillMcpManager::from_skill_index`/`sync_from_index`(매니저 생명주기 보존 — 원본은 생성자에서 SkillIndex 를 받는다), 호출 경로에서 shared_manager. start 는 stdio 는 실제 spawn, http 는 SSRF 검증만 (원본 그대로). 테스트 3건 (mcp 블록 파싱 / index→manager 파이프라인 / 도구 3종 디스패치 실경로). engine 613 lib + 통합 13 스위트 0 실패, 하네스 46/46.

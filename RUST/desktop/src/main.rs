@@ -569,14 +569,13 @@ fn sync_local_a2a_server(
                             context_summary: String::new(),
                             expected_output_format: "markdown".to_string(),
                             parent_draft: None,
+                            image_paths: Vec::new(),
                         };
-                        let sched = connect_engine::agent_manager::HostExecutionScheduler::from_config(&cfg_now);
                         let res = connect_engine::agent_manager::invoke_sub_agent(
                             &sub,
                             &payload,
                             &cfg_now,
                             std::path::Path::new(&ws_now),
-                            &sched,
                         )
                         .await;
                         if res.ok {
@@ -1170,6 +1169,15 @@ fn handle_normal_ipc(
         // 파일 목록은 로컬 작업이다 — 모델·세션 조회 뒤에 줄 세우지 않는다 (BUG-004 · BUG-010).
         "desktop:getWorkspaceTree" => {
             spawn_workspace_tree(&ctx_w, &proxy_w);
+        }
+        "desktop:listDir" => {
+            let rel = m["path"].as_str().unwrap_or("").to_string();
+            let workspace = ctx_w.workspace.clone();
+            let proxy = proxy_w.clone();
+            thread::spawn(move || {
+                let view = workspace_dir_view(&workspace, &rel);
+                let _ = eval_call(&proxy, "window.__connectDesktop && window.__connectDesktop.updateDir", &view);
+            });
         }
         "prompt" => {
             let p = m;
@@ -2600,7 +2608,6 @@ fn handle_normal_ipc(
                 let approved = approved_a2a_config(cfg.clone(), &ws_clone, &cfg_clone);
                 let a2a_status = sync_local_a2a_server(&a2a_clone, &approved, &ws_clone);
                 let skills = connect_engine::agent_manager::discover_available_skills(ws_path, settings.as_ref());
-                let conflicts = connect_engine::agent_manager::detect_vram_conflicts(&cfg);
                 let cfg_path = connect_engine::agent_manager::workspace_agents_config_path(ws_path);
                 let mcp_view = mcp_brain::mcp_view_with_workspace(&cfg_clone, Some(&ws_clone));
                 let agent_cards = connect_engine::agent_manager::build_all_agent_cards(&cfg);
@@ -2612,7 +2619,6 @@ fn handle_normal_ipc(
                     "localA2aServer": a2a_status,
                     "availableSkills": skills,
                     "availableMcpServers": mcp_view.get("servers").cloned().unwrap_or_else(|| serde_json::json!([])),
-                    "vramConflicts": conflicts,
                     "agentCards": agent_cards,
                     "recentA2aTasks": recent_a2a,
                     "configPath": cfg_path.to_string_lossy(),
@@ -2641,14 +2647,12 @@ fn handle_normal_ipc(
                                 &desktop_settings(&ctx_w.config_file),
                             );
                             connect_engine::agent_manager::normalize_agents_config(&mut cfg);
-                            let conflicts = connect_engine::agent_manager::detect_vram_conflicts(&cfg);
                             let agent_cards = connect_engine::agent_manager::build_all_agent_cards(&cfg);
                             let a2a_status = sync_local_a2a_server(&ctx_w.local_a2a, &cfg, &ctx_w.workspace);
                             serde_json::json!({
                                 "ok": true,
                                 "config": cfg,
                                 "localA2aServer": a2a_status,
-                                "vramConflicts": conflicts,
                                 "agentCards": agent_cards,
                                 "configPath": saved_path.to_string_lossy(),
                             })
@@ -7243,8 +7247,8 @@ fn second_brain_path_error_calls(err: &str) -> Vec<(&'static str, Value)> {
 
 // ── 좌측 작업 폴더 & 파일 탐색기 패널 ──────────────────────────────────────────
 
-const MAX_WORKSPACE_ENTRIES: usize = 500;
-const MAX_WORKSPACE_DEPTH: usize = 4;
+/// 한 폴더에서 화면에 보내는 항목 상한 — 화면이 멈추지 않을 만큼만 두고, 넘으면 그 사실을 알린다.
+const MAX_DIR_ENTRIES: usize = 5000;
 
 /// 가장 늦게 요청한 파일 목록 갱신의 번호 — 앞선 갱신의 늦은 결과는 버린다.
 static TREE_REQUEST: AtomicU64 = AtomicU64::new(0);
@@ -7500,140 +7504,95 @@ fn workspace_tree_report(
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| workspace.to_string());
-    let mut count = 0usize;
-    let mut truncated = false;
-    let mut cut_by_depth = false;
-    let tree = if root.is_dir() {
-        scan_workspace_dir(root, root, 0, &mut count, &mut truncated, &mut cut_by_depth, &git_status_map)
+    let (tree, truncated) = if root.is_dir() {
+        list_workspace_dir(root, root, &git_status_map).unwrap_or_default()
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
+    // 하위 폴더는 눌렀을 때 읽는다 — 폴더가 하나라도 있으면 화면 목록은 작업 폴더의 일부다.
+    let has_dirs = tree.iter().any(|n| n["kind"] == "dir");
     serde_json::json!({
         "workspace": workspace,
         "folderName": folder_name,
         "gitBranch": git_branch,
         "recentWorkspaces": recent,
+        "totalEntries": tree.len(),
         "tree": tree,
-        "totalEntries": count,
         "truncated": truncated,
         // 목록에 없는 파일이 있을 수 있다 — 화면은 검색을 이쪽에 맡긴다.
-        "partial": truncated || cut_by_depth,
+        "partial": truncated || has_dirs,
     })
 }
 
-fn is_ignored_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | "target"
-            | "node_modules"
-            | ".connect-code"
-            | "control.inbox"
-            | "LOG"
-            | "dist"
-            | "out"
-            | ".vs"
-            | ".idea"
-            | "__pycache__"
-            | ".next"
-            | "build"
-    )
-}
 
 fn is_ignored_runtime_file(name: &str, depth: usize) -> bool {
     depth == 0 && matches!(name, "session.json" | "control.json")
 }
 
-fn scan_workspace_dir(
+/// 폴더 하나의 항목 — 폴더 먼저, 이름순. 하위 폴더는 들어가지 않는다. `.git` 만 숨긴다.
+/// 둘째 값은 상한을 넘어 잘렸는가.
+fn list_workspace_dir(
     root: &std::path::Path,
     dir: &std::path::Path,
-    depth: usize,
-    count: &mut usize,
-    truncated: &mut bool,
-    cut_by_depth: &mut bool,
     git_map: &HashMap<String, String>,
-) -> Vec<Value> {
-    if depth >= MAX_WORKSPACE_DEPTH || *count >= MAX_WORKSPACE_ENTRIES {
-        if *count >= MAX_WORKSPACE_ENTRIES {
-            *truncated = true;
-        } else {
-            *cut_by_depth = true;
-        }
-        return Vec::new();
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
+) -> Result<(Vec<Value>, bool), String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    let depth = usize::from(dir != root);
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     for entry in rd.flatten() {
-        let p = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.is_empty() {
-            continue;
-        }
         let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() {
-            if is_ignored_dir(&name) {
-                continue;
+        // 폴더를 가리키는 링크 · 정션은 폴더로 보인다 — 작업 폴더 밖이면 열 때 거절한다.
+        let is_dir = ft.is_dir() || (ft.is_symlink() && entry.path().is_dir());
+        if is_dir {
+            if name != ".git" {
+                dirs.push((name, entry.path()));
             }
-            dirs.push((name, p));
-        } else if ft.is_file() {
-            if is_ignored_runtime_file(&name, depth) {
-                continue;
-            }
+        } else if !is_ignored_runtime_file(&name, depth) {
             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            files.push((name, p, size));
+            files.push((name, entry.path(), size));
         }
     }
-    dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-    files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    dirs.sort_by_key(|d| d.0.to_lowercase());
+    files.sort_by_key(|f| f.0.to_lowercase());
+    let truncated = dirs.len() + files.len() > MAX_DIR_ENTRIES;
 
-    let mut out = Vec::new();
-    for (name, p) in dirs {
-        if *count >= MAX_WORKSPACE_ENTRIES {
-            *truncated = true;
-            break;
-        }
-        *count += 1;
-        let rel = p
-            .strip_prefix(root)
-            .unwrap_or(&p)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let children = scan_workspace_dir(root, &p, depth + 1, count, truncated, cut_by_depth, git_map);
-        out.push(serde_json::json!({
-            "name": name,
-            "path": p.to_string_lossy(),
-            "relPath": rel,
-            "kind": "dir",
-            "children": children,
-        }));
-    }
-    for (name, p, size) in files {
-        if *count >= MAX_WORKSPACE_ENTRIES {
-            *truncated = true;
-            break;
-        }
-        *count += 1;
-        let rel = p
-            .strip_prefix(root)
-            .unwrap_or(&p)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let mut entry = serde_json::json!({
-            "name": name,
-            "path": p.to_string_lossy(),
-            "relPath": rel,
-            "kind": "file",
-            "size": size,
-        });
+    let rel_of = |p: &std::path::Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    let mut out: Vec<Value> = dirs
+        .into_iter()
+        .map(|(name, p)| serde_json::json!({ "name": name, "path": p.to_string_lossy(), "relPath": rel_of(&p), "kind": "dir" }))
+        .collect();
+    out.extend(files.into_iter().map(|(name, p, size)| {
+        let rel = rel_of(&p);
+        let mut entry = serde_json::json!({ "name": name, "path": p.to_string_lossy(), "relPath": rel, "kind": "file", "size": size });
         if let Some(gs) = git_map.get(&rel) {
             entry["gitStatus"] = Value::String(gs.clone());
         }
-        out.push(entry);
+        entry
+    }));
+    out.truncate(MAX_DIR_ENTRIES);
+    Ok((out, truncated))
+}
+
+/// 화면에서 폴더를 눌렀을 때의 응답. 작업 폴더 밖(`..` · 절대 경로 · 밖을 가리키는 링크)은 거절한다.
+fn workspace_dir_view(workspace: &str, rel: &str) -> Value {
+    let root = std::path::Path::new(workspace);
+    let dir = root.join(rel);
+    let inside = match (std::fs::canonicalize(root), std::fs::canonicalize(&dir)) {
+        (Ok(r), Ok(d)) => d.starts_with(&r),
+        _ => false,
+    };
+    let listed = if inside {
+        let git_map = cached_git(workspace).map(|g| g.1).unwrap_or_default();
+        list_workspace_dir(root, &dir, &git_map)
+    } else {
+        Err(tr!("작업 폴더 안의 폴더가 아니거나 없는 폴더입니다.", "Not a folder inside the work folder."))
+    };
+    match listed {
+        Ok((entries, truncated)) => serde_json::json!({ "workspace": workspace, "relPath": rel, "entries": entries, "truncated": truncated }),
+        Err(error) => serde_json::json!({ "workspace": workspace, "relPath": rel, "entries": [], "error": error }),
     }
-    out
 }
 
 fn file_mtime_ms(meta: &std::fs::Metadata) -> Option<u64> {
@@ -9700,13 +9659,17 @@ mod tests {
         let view = workspace_tree_view(cfg.to_str().unwrap(), &switched);
         assert_eq!(view["folderName"], "my-project");
         let tree = view["tree"].as_array().unwrap();
-        assert_eq!(tree.len(), 2, "src dir + README.md file (node_modules ignored)");
-        assert_eq!(tree[0]["name"], "src");
-        assert_eq!(tree[0]["kind"], "dir");
-        assert_eq!(tree[0]["children"][0]["name"], "main.rs");
-        assert_eq!(tree[0]["children"][0]["relPath"], "src/main.rs");
-        assert_eq!(tree[1]["name"], "README.md");
-        assert_eq!(tree[1]["kind"], "file");
+        let names: Vec<&str> = tree.iter().map(|n| n["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["node_modules", "src", "README.md"], "현재 폴더의 항목 전부, 폴더 먼저");
+        assert_eq!(tree[1]["kind"], "dir");
+        assert!(tree[1].get("children").is_none(), "하위 폴더는 눌렀을 때 읽는다");
+        assert_eq!(tree[2]["kind"], "file");
+        assert_eq!(view["partial"], true);
+        let sub = workspace_dir_view(&switched, "src");
+        assert_eq!(sub["entries"][0]["name"], "main.rs");
+        assert_eq!(sub["entries"][0]["relPath"], "src/main.rs");
+        assert!(workspace_dir_view(&switched, "..")["error"].is_string(), "작업 폴더 밖은 거절");
+        assert!(workspace_dir_view(&switched, "no-such")["error"].is_string());
 
         // 3) read_file_preview 로 파일 내용 미리보기 확인
         let prev = read_file_preview(&switched, "README.md");
@@ -9715,6 +9678,25 @@ mod tests {
         assert_eq!(prev["editable"], true);
         assert!(prev["content"].as_str().unwrap().contains("Hello Explorer!"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_folder_shows_every_entry_even_after_a_large_subfolder() {
+        let dir = tmp("ws-tree-all");
+        std::fs::create_dir_all(dir.join("big/deeper")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        for i in 0..700 {
+            std::fs::write(dir.join(format!("big/f{i:04}.txt")), "x").unwrap();
+        }
+        for i in 0..620 {
+            std::fs::write(dir.join(format!("root{i:04}.txt")), "x").unwrap();
+        }
+        let ws = dir.to_str().unwrap();
+        let view = workspace_tree_view(dir.join("none.json").to_str().unwrap(), ws);
+        assert_eq!(view["totalEntries"], 621, "big 폴더 하나 + 루트 파일 620개");
+        assert_eq!(view["truncated"], false);
+        assert_eq!(workspace_dir_view(ws, "big")["entries"].as_array().unwrap().len(), 701);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

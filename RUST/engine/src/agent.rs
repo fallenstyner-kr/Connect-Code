@@ -455,6 +455,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 원본 ttyRenderer — tty 모드에서 답은 stdout, 진행은 stderr.
     renderer.set_tty(args.output_format == "tty");
     renderer.set_json_mode(args.output_format == "json");
+    crate::agent_manager::enable_run_events(args.output_format != "tty");
     let ids_aware = args.output_format == "webview";
     // 웹뷰 출력이면 첫 차례도 `streamStart.promptIds` 를 싣는다 (`--prompt-id` 없이 뜬 실행은 빈 배열).
     renderer.set_turn_prompt_ids(if ids_aware { Some(args.prompt_ids.clone()) } else { None });
@@ -1329,16 +1330,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
             }
         }
-        let am_cfg = existing_am_cfg.filter(|c| c.has_active_sub_agents());
+        let am_cfg = existing_am_cfg.filter(|c| c.has_active_sub_agents()).map(|mut c| {
+            c.apply_runtime_settings(&settings, &cwd);
+            c
+        });
         // plan/03 §3.2(2026-12-05): `am_cfg`는 이 턴 루프가 끝날 때까지 바뀌지 않으므로(위에서
         // 1회만 만들어짐), `build_auto_routing_tool_def`(스킬 디스크 재스캔 포함)도 루프 밖에서
         // 딱 1번만 계산해 둔다 — 전엔 매 반복(`:1480` 자리) + `tool_search` 호출마다(`:2916` 자리)
         // 똑같은 디스크 I/O를 다시 했다.
         let auto_routing_tool_def: Option<Value> =
             am_cfg.as_ref().and_then(|cfg| crate::agent_manager::build_auto_routing_tool_def(cfg, &cwd));
-        let am_scheduler = am_cfg
-            .as_ref()
-            .map(crate::agent_manager::HostExecutionScheduler::from_config);
         struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
         impl<T> Drop for AbortOnDrop<T> {
             fn drop(&mut self) {
@@ -1352,7 +1353,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let mut effective_prompt = prompt.clone();
         let mut base_max_tokens = settings.max_tokens;
         let mut main_server_applied = false;
-        if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
+        if let Some(cfg) = &am_cfg {
             // 메인 에이전트 개별 서버 설정이 지정돼 있고 스텁 테스트가 아니면 프로바이더에 반영.
             // 전체점검 QA(2026-12-04): 빈 문자열뿐 아니라 서브에이전트용 최후 수단 기본값(ollama)도
             // "설정 안 됨"으로 본다 — `is_base_url_configured()` 참조.
@@ -1419,7 +1420,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 "",
                 None,
                 &cwd,
-                sched,
                 Some(cancel_rx.clone()),
                 |st| {
                     renderer.event(&json!({
@@ -1507,7 +1507,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 let cfg_bg = cfg.clone();
                 let prompt_bg = prompt.clone();
                 let cwd_bg = cwd.clone();
-                let sched_bg = sched.clone();
                 let cancel_bg = cancel_rx.clone();
                 am_parallel_handle = AbortOnDrop(Some(tokio::spawn(async move {
                     crate::agent_manager::run_stage_sub_agents_with_cancel(
@@ -1517,7 +1516,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "",
                         None,
                         &cwd_bg,
-                        &sched_bg,
                         Some(cancel_bg),
                         |_| {},
                     )
@@ -2026,7 +2024,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             let stream_prefetch_on = settings.raw_bool("runtime.streamingToolPrefetch", true);
             let stream_prefetch_concurrency =
                 settings.raw_u64("runtime.maxToolConcurrency", 8).clamp(1, 32) as usize;
-            let ((turn, turn_ttft, turn_elapsed), mut stream_prefetched) = loop {
+            let ((mut turn, turn_ttft, turn_elapsed), mut stream_prefetched) = loop {
                 attempt += 1;
                 provider.set_retry_after_silence(retry_after_silence);
                 let call = async {
@@ -2524,6 +2522,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
             had_tool_calls_in_prompt = true;
 
+            if let Some(cfg) = &am_cfg {
+                for tc in turn.tool_calls.iter_mut() {
+                    if let Some(input) = crate::agent_manager::delegate_as_sub_agent_call(cfg, &tc.name, &tc.input) {
+                        tc.name = "call_sub_agent".to_string();
+                        tc.input = input;
+                    }
+                }
+            }
+
             // 도구 호출 턴 — assistant 메시지(도구 호출 + 본문)를 이력에 push (L-01, L-11).
             let tool_calls_json: Vec<serde_json::Value> = turn
                 .tool_calls
@@ -2710,7 +2717,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                 }
                 let mut prefetched_sub_agents = if batch_indices.len() >= 2 && !*cancel_rx.borrow() {
-                    if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
+                    if let Some(cfg) = &am_cfg {
                         let sub_targets: Vec<(usize, &crate::agent_manager::SubAgentConfig, crate::agent_manager::TaskPayload)> =
                             batch_indices
                                 .iter()
@@ -2734,6 +2741,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                             .unwrap_or("markdown")
                                             .to_string(),
                                         parent_draft: None,
+                                        image_paths: sub_agent_images(&history, &tc.input, &cwd, &settings),
                                     };
                                     Some((idx, sub, payload))
                                 })
@@ -2778,7 +2786,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                         payload,
                                         cfg,
                                         cwd_ref,
-                                        sched,
                                         Some(cancel_ref),
                                     )
                                     .await;
@@ -2835,6 +2842,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             None
                         }
                     };
+                    // 지연 도구 브리지로 부른 `delegate_task` 도 같은 규칙을 따른다.
+                    let bridged_tc = bridged_tc.map(|mut tc| {
+                        if let Some(input) = am_cfg.as_ref().and_then(|cfg| crate::agent_manager::delegate_as_sub_agent_call(cfg, &tc.name, &tc.input)) {
+                            tc.name = "call_sub_agent".to_string();
+                            tc.input = input;
+                        }
+                        tc
+                    });
                     let tc = bridged_tc.as_ref().unwrap_or(&turn.tool_calls[tc_idx]);
                 let input = tc.input.clone();
                 // 멀티에이전트 AUTO 2단계 로딩: 선택된 하위 에이전트를 독립 컨텍스트·전용 Skill 본문으로 실행.
@@ -2902,7 +2917,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         } else {
                             Err(res.error.unwrap_or_else(|| crate::i18n::tr("하위 에이전트 실행 실패", "Sub-agent run failed")))
                         }
-                    } else if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
+                    } else if let Some(cfg) = &am_cfg {
                         if let Some(sub) = cfg.sub_agents.iter().find(|s| {
                             s.id == target_id
                                 && s.execution_mode != crate::agent_manager::ExecutionMode::Disabled
@@ -2922,6 +2937,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 context_summary: ctx_summary.to_string(),
                                 expected_output_format: fmt.to_string(),
                                 parent_draft: None,
+                                image_paths: sub_agent_images(&history, &input, &cwd, &settings),
                             };
                             let res =
                                 crate::agent_manager::invoke_sub_agent_with_cancel(
@@ -2929,7 +2945,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     &payload,
                                     cfg,
                                     &cwd,
-                                    sched,
                                     Some(&cancel_rx),
                                 )
                                 .await;
@@ -4072,7 +4087,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         }
 
         // 멀티에이전트 PARALLEL 결과 회수 + POST_PROCESS 실행 및 통합.
-        if let (Some(cfg), Some(sched)) = (&am_cfg, &am_scheduler) {
+        if let Some(cfg) = &am_cfg {
             let mut extra_sections: Vec<String> = Vec::new();
             let mut required_fail: Option<String> = None;
             if let Some(handle) = am_parallel_handle.0.take() {
@@ -4138,7 +4153,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 "",
                 Some(turn_text.clone()),
                 &cwd,
-                sched,
                 Some(cancel_rx.clone()),
                 |st| {
                     renderer.event(&json!({
@@ -5405,9 +5419,9 @@ async fn start_local_a2a_server(
                     context_summary: String::new(),
                     expected_output_format: "markdown".to_string(),
                     parent_draft: None,
+                    image_paths: Vec::new(),
                 };
-                let sched = crate::agent_manager::HostExecutionScheduler::from_config(&cfg_now);
-                let res = crate::agent_manager::invoke_sub_agent(&sub, &payload, &cfg_now, &ws_now, &sched).await;
+                let res = crate::agent_manager::invoke_sub_agent(&sub, &payload, &cfg_now, &ws_now).await;
                 return if res.ok {
                     st.add_artifact(&task.id, crate::a2a::Artifact::text("result", &res.output));
                     let done = st
@@ -7221,6 +7235,31 @@ fn build_compactor(settings: &Settings, gate_threshold: usize) -> ContextCompact
 }
 
 /// 압축 후 `history` 를 세션 파일의 활성 대화 `messages` 로 통째로 교체해 영속화한다.
+/// `call_sub_agent` 에 함께 보낼 이미지: 사용자가 이번 요청에 붙인 것 + 모델이 지정한 `image_paths`.
+/// 모델이 고른 경로는 작업 폴더(와 첨부 · 스킬 폴더) 안만 허용한다 — 임의의 파일이 다른 서버로 나가면 안 된다.
+fn sub_agent_images(history: &[Value], input: &Value, cwd: &std::path::Path, settings: &Settings) -> Vec<String> {
+    let mut out = history
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .map(crate::provider::attached_image_paths)
+        .unwrap_or_default();
+    let roots: Vec<std::path::PathBuf> = std::iter::once(cwd.to_path_buf())
+        .chain(tools::outside_read_roots(cwd, settings))
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+    for raw in input["image_paths"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let path = cwd.join(raw);
+        let Ok(real) = std::fs::canonicalize(&path) else { continue };
+        let shown = path.to_string_lossy().into_owned();
+        if roots.iter().any(|r| real.starts_with(r)) && !out.contains(&shown) {
+            out.push(shown);
+        }
+    }
+    out
+}
+
 async fn replace_session_history(
     session_file: &Path,
     run_id: &str,
@@ -10717,5 +10756,30 @@ mod qa35_history_tests {
         let shown = friendly_run_error("provider stream truncated: invalid tool call arguments JSON for 'write_file': EOF");
         assert!(shown.contains("올바른 JSON"), "{shown}");
         assert_eq!(friendly_run_error("HTTP 500"), "HTTP 500");
+    }
+}
+
+#[cfg(test)]
+mod sub_agent_image_tests {
+    use super::*;
+
+    #[test]
+    fn sub_agent_images_come_from_the_request_and_stay_inside_the_workspace() {
+        let base = std::env::temp_dir().join(format!("cc-subimg-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("in.png"), b"x").unwrap();
+        std::fs::write(base.join("outside.png"), b"x").unwrap();
+        let history = vec![
+            json!({ "role": "user", "content": "[Attachment: C:/old/turn.png]" }),
+            json!({ "role": "user", "content": "look [Attachment: C:/a/shot.png] [Attachment: C:/a/note.txt]" }),
+            json!({ "role": "assistant", "content": null }),
+        ];
+        let input = json!({ "image_paths": ["in.png", "../outside.png", "missing.png"] });
+        let got = sub_agent_images(&history, &input, &ws, &Settings::default());
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], "C:/a/shot.png");
+        assert!(got[1].ends_with("in.png"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

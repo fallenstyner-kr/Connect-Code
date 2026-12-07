@@ -2419,26 +2419,34 @@ fn read_image_base64_cached(path: &std::path::Path, meta: &std::fs::Metadata) ->
     Some(out)
 }
 
-fn extract_attached_images(text: &str) -> Vec<(&'static str, String)> {
+/// 이미지 파일 하나를 (MIME, Base64) 로 — 이미지가 아니거나 10 MiB 를 넘으면 `None`.
+pub(crate) fn load_image(path: &std::path::Path) -> Option<(&'static str, String)> {
+    let mime = image_mime_for_path(path)?;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > 10 * 1024 * 1024 {
+        return None;
+    }
+    read_image_base64_cached(path, &meta).map(|b64| (mime, b64))
+}
+
+/// 글에 든 `[Attachment: <path>]` 중 이미지 파일의 경로.
+pub(crate) fn attached_image_paths(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("[Attachment:") {
         let after = &rest[start + 12..];
         let Some(end) = after.find(']') else { break };
-        let path_str = after[..end].trim();
-        let path = std::path::Path::new(path_str);
-        if let Some(mime) = image_mime_for_path(path) {
-            if let Ok(meta) = std::fs::metadata(path) {
-                if meta.len() > 0 && meta.len() <= 10 * 1024 * 1024 {
-                    if let Some(b64) = read_image_base64_cached(path, &meta) {
-                        out.push((mime, b64));
-                    }
-                }
-            }
+        let path = after[..end].trim();
+        if image_mime_for_path(std::path::Path::new(path)).is_some() {
+            out.push(path.to_string());
         }
         rest = &after[end + 1..];
     }
     out
+}
+
+fn extract_attached_images(text: &str) -> Vec<(&'static str, String)> {
+    attached_image_paths(text).iter().filter_map(|p| load_image(std::path::Path::new(p))).collect()
 }
 
 #[cfg(test)]

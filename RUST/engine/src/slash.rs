@@ -122,12 +122,12 @@ impl SlashCommandRegistry {
                 },
                 SlashCommand {
                     name: "/agent-manager",
-                    description: "Multi-agent management mode: /agent-manager [status|list|validate|vram].",
+                    description: "Multi-agent management mode: /agent-manager [status|list|validate].",
                     workflow: "agent-manager",
                 },
                 SlashCommand {
                     name: "/agents-config",
-                    description: "Alias of /agent-manager: /agents-config [status|list|validate|vram].",
+                    description: "Alias of /agent-manager: /agents-config [status|list|validate].",
                     workflow: "agent-manager",
                 },
                 SlashCommand {

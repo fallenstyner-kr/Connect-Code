@@ -2870,7 +2870,9 @@
     totalEntries: 0,
     truncated: false,
     filter: "",
-    selectedNode: null
+    selectedNode: null,
+    openDirs: {},   // relPath -> true : 사용자가 펼친 폴더
+    dirCache: {}    // relPath -> { entries, truncated, error } : 펼친 폴더의 내용
   };
   var explorerDom = null;
 
@@ -3125,11 +3127,11 @@
   var fileSearches = {};
   var fileSearchSeq = 0;
 
-  /* 파일 이름 검색. 화면의 목록이 폴더 전부를 담지 못하면(500개 · 4단계) 작업 폴더 전체를 호스트에 묻는다.
+  /* 파일 이름 검색. 화면의 목록은 현재 폴더만 담으므로, 하위 폴더가 있으면 작업 폴더 전체를 호스트에 묻는다.
      `done(files, total, complete)` 는 목록이 온전하면 바로, 아니면 응답이 온 뒤에 불린다. */
   function searchFiles(query, limit, done) {
     var q = String(query || "").toLowerCase();
-    if (!explorerState.partial || !q) {
+    if (!explorerState.partial) {
       var hits = localFiles(explorerState.tree, []).filter(function (f) {
         return !q || String(f.relPath || f.name || "").toLowerCase().indexOf(q) >= 0;
       });
@@ -3173,12 +3175,18 @@
       if (!nodeMatchesFilter(node, q)) return;
       if (node.kind === "dir") {
         var details = el("details", { class: "connect-dt-tree-dir" });
-        if (depth === 0 || q) details.open = true;
+        var rel = node.relPath || node.name;
+        details.open = Boolean(explorerState.openDirs[rel]);
         var sum = el("summary", { title: node.relPath || node.name, tabindex: "0" });
         sum.appendChild(el("span", {}, "📁"));
         sum.appendChild(el("span", { style: "overflow:hidden;text-overflow:ellipsis" }, node.name));
         sum.addEventListener("mousedown", function () {
           markSelectedTreeRow(sum, node);
+        });
+        // 펼침은 직접 다룬다 — `toggle` 이벤트는 다시 그릴 때도 나서 요청이 되풀이된다.
+        sum.addEventListener("click", function (ev) {
+          ev.preventDefault();
+          toggleDir(node.relPath || node.name);
         });
         sum.addEventListener("contextmenu", function (ev) {
           ev.preventDefault();
@@ -3190,7 +3198,7 @@
         });
         details.appendChild(sum);
         var childrenWrap = el("div", { class: "connect-dt-tree-children" });
-        childrenWrap.appendChild(buildTreeDom(node.children || [], q, depth + 1));
+        if (details.open) childrenWrap.appendChild(dirContents(rel, depth + 1));
         details.appendChild(childrenWrap);
         frag.appendChild(details);
       } else {
@@ -3273,6 +3281,42 @@
     return frag;
   }
 
+  function dirHint(text) {
+    return el("div", { class: "connect-desktop-hint", style: "padding:3px 6px" }, text);
+  }
+
+  function dirContents(rel, depth) {
+    var listed = explorerState.dirCache[rel];
+    if (!listed) return dirHint(ko ? "불러오는 중…" : "Loading…");
+    if (listed.error) return dirHint(listed.error);
+    if (!listed.entries.length) return dirHint(ko ? "빈 폴더" : "Empty folder");
+    var frag = buildTreeDom(listed.entries, "", depth);
+    if (listed.truncated) frag.appendChild(dirHint(ko ? "항목이 많아 앞 " + listed.entries.length + "개만 표시합니다." : "Showing the first " + listed.entries.length + " entries."));
+    return frag;
+  }
+
+  function toggleDir(rel) {
+    if (explorerState.openDirs[rel]) {
+      delete explorerState.openDirs[rel];
+    } else {
+      explorerState.openDirs[rel] = true;
+      post({ type: "desktop:listDir", path: rel });
+    }
+    renderExplorerTree();
+    // 다시 그려도 키보드 초점은 누른 폴더에 남긴다.
+    var rows = explorerDom ? explorerDom.treeWrap.querySelectorAll("summary") : [];
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].title === rel) { rows[i].focus(); break; }
+    }
+  }
+
+  function updateDir(res) {
+    if (!res || res.workspace !== explorerState.workspace) return;
+    var rel = res.relPath;
+    explorerState.dirCache[rel] = { entries: Array.isArray(res.entries) ? res.entries : [], truncated: Boolean(res.truncated), error: res.error || "" };
+    renderExplorerTree();
+  }
+
   function renderExplorerTree() {
     ensureExplorerSidebar();
     if (!explorerDom) return;
@@ -3293,6 +3337,7 @@
       explorerDom.recentSelect.style.display = "none";
     }
 
+    var scrollTop = explorerDom.treeWrap.scrollTop;
     explorerDom.treeWrap.innerHTML = "";
     var tree = Array.isArray(explorerState.tree) ? explorerState.tree : [];
     var wholeSearch = Boolean(explorerState.partial && explorerState.filter);
@@ -3332,8 +3377,10 @@
       }
     }
 
+    explorerDom.treeWrap.scrollTop = scrollTop;
+
     var countText = !explorerState.loaded ? "" : (ko ? "항목 " : "Items: ") + (explorerState.totalEntries || 0) + (ko ? "개" : "");
-    if (explorerState.truncated) countText += ko ? " (상위 500개 표시 · 검색은 전체)" : " (first 500 shown · search covers all)";
+    if (explorerState.truncated) countText += ko ? " (앞 " + explorerState.totalEntries + "개만 표시 · 검색은 전체)" : " (first " + explorerState.totalEntries + " shown · search covers all)";
     if (wholeSearch && matches) {
       countText = (ko ? "검색 결과 " : "Matches: ") + matches.total + (ko ? "개" : "");
       if (matches.total > matches.files.length) countText += ko ? " (상위 " + matches.files.length + "개 표시)" : " (first " + matches.files.length + ")";
@@ -3347,7 +3394,11 @@
     // git 표시가 아직 없는 첫 목록은 빈 화면을 채울 때만 쓴다 — 이미 보이는 표시를 지우지 않는다.
     if (report.gitPending && explorerState.loaded && explorerState.workspace === (report.workspace || "")) return;
     explorerState.loaded = true;
-    if (explorerState.workspace !== (report.workspace || "")) explorerState.matches = null;
+    if (explorerState.workspace !== (report.workspace || "")) {
+      explorerState.matches = null;
+      explorerState.openDirs = {};
+      explorerState.dirCache = {};
+    }
     explorerState.workspace = report.workspace || "";
     explorerState.folderName = report.folderName || "";
     explorerState.gitBranch = report.gitBranch || "";
@@ -3357,6 +3408,10 @@
     explorerState.truncated = Boolean(report.truncated);
     explorerState.partial = Boolean(report.partial);
     renderExplorerTree();
+    // 펼쳐 둔 폴더도 새로 읽는다 (파일이 생기거나 지워졌을 수 있다).
+    Object.keys(explorerState.openDirs).forEach(function (rel) {
+      post({ type: "desktop:listDir", path: rel });
+    });
     searchExplorerFilter();
     if (typeof window.__connectSettingsWsSync === "function" && explorerState.workspace) {
       window.__connectSettingsWsSync(explorerState.workspace);
@@ -3912,6 +3967,7 @@
       return openSecondBrain(report);
     },
     updateWorkspaceTree: updateWorkspaceTree,
+    updateDir: updateDir,
     fileMatches: fileMatches,
     showFilePreview: function (report) {
       if (window.__connectDesktopEnhancements && typeof window.__connectDesktopEnhancements.showMultiTabFileEditor === "function") {

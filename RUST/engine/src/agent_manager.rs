@@ -1,5 +1,5 @@
 //! 단일 창 에이전트 관리 모드(Agent Management Mode) — 코어 모델 · 설정 · 2단계 스킬 ·
-//! 개별 서버 헬스체크 · VRAM 호스트 순차 큐 · 비동기 병렬 서브 에이전트 실행.
+//! 개별 서버 헬스체크 · 비동기 병렬 서브 에이전트 실행.
 //!
 //! 명세: `plan/에이전트-관리-모드-구현계획-2026-11-23.md`
 
@@ -81,6 +81,70 @@ pub struct AgentServerConfig {
     pub context_window: u32,
     #[serde(alias = "timeoutSec")]
     pub timeout_sec: u64,
+    /// 실행할 때만 채운다(저장 · 화면 전송 안 함) — `apply_runtime_settings` 참조.
+    #[serde(skip)]
+    pub inherited_api_key: InheritedKey,
+    /// 설정 `visionInput` 값. 비어 있으면 auto(로컬 서버에만 이미지를 보낸다).
+    #[serde(skip)]
+    pub vision_input: Value,
+}
+
+/// 메인에서 이어받은 API 키. `{:?}` 로 찍혀도 값이 나오지 않는다.
+#[derive(Clone, Default)]
+pub struct InheritedKey(Option<String>);
+
+impl std::fmt::Debug for InheritedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "InheritedKey(***)" } else { "InheritedKey(none)" })
+    }
+}
+
+/// 두 주소가 같은 서버(스킴 · 호스트 · 포트)인가. `localhost` 는 `127.0.0.1` 로 본다.
+fn same_server(a: &str, b: &str) -> bool {
+    fn origin(raw: &str) -> Option<(String, String, Option<u16>)> {
+        let url = reqwest::Url::parse(raw.trim()).ok()?;
+        let host = url.host_str()?.to_ascii_lowercase();
+        let host = if host == "localhost" { "127.0.0.1".to_string() } else { host };
+        Some((url.scheme().to_string(), host, url.port_or_known_default()))
+    }
+    matches!((origin(a), origin(b)), (Some(x), Some(y)) if x == y)
+}
+
+impl AgentServerConfig {
+    /// 이 서버에 보낼 키 — 에이전트에 적은 참조가 먼저, 없으면 이어받은 키.
+    pub fn effective_api_key(&self, cwd: &Path) -> Option<String> {
+        if self.api_key_ref.trim().is_empty() {
+            self.inherited_api_key.0.clone()
+        } else {
+            resolve_api_key(&self.api_key_ref, cwd)
+        }
+    }
+
+    /// 키 칸이 비어 있고 `base_url` 이 같은 서버면 그 서버의 키를 쓴다. 다른 서버에는 보내지 않는다.
+    pub fn inherit_key_from(&mut self, base_url: &str, key: Option<&str>) {
+        let key = key.map(str::trim).filter(|k| !k.is_empty());
+        if let Some(key) = key {
+            if self.api_key_ref.trim().is_empty() && self.inherited_api_key.0.is_none() && same_server(&self.base_url, base_url) {
+                self.inherited_api_key = InheritedKey(Some(key.to_string()));
+            }
+        }
+    }
+}
+
+impl AgentsConfig {
+    /// 실행 직전에 사용자 설정을 반영한다: 같은 서버의 API 키 이어받기, 이미지 전송 설정.
+    pub fn apply_runtime_settings(&mut self, settings: &Settings, cwd: &Path) {
+        let main_url = self.main_agent.server.base_url.clone();
+        let main_key = resolve_api_key(&self.main_agent.server.api_key_ref, cwd);
+        let own_url = settings.base_url.clone();
+        let own_key = settings.api_key.clone();
+        self.main_agent.server.inherit_key_from(&own_url, own_key.as_deref());
+        for sub in &mut self.sub_agents {
+            sub.server.inherit_key_from(&main_url, main_key.as_deref());
+            sub.server.inherit_key_from(&own_url, own_key.as_deref());
+            sub.server.vision_input = settings.raw["visionInput"].clone();
+        }
+    }
 }
 
 /// 서브에이전트가 자기 서버를 전혀 지정하지 않았을 때 쓰는 최후 수단 기본값 — 메인 에이전트의
@@ -105,6 +169,8 @@ impl Default for AgentServerConfig {
             max_tokens: 4096,
             context_window: 32768,
             timeout_sec: DEFAULT_SERVER_TIMEOUT_SEC,
+            inherited_api_key: InheritedKey::default(),
+            vision_input: Value::Null,
         }
     }
 }
@@ -240,8 +306,6 @@ pub struct RoutingPolicy {
     pub fallback_to_main_on_sub_error: bool,
     #[serde(alias = "subAgentTimeoutSec")]
     pub sub_agent_timeout_sec: u64,
-    #[serde(alias = "serializeSameHostDifferentModels")]
-    pub serialize_same_host_different_models: bool,
 }
 
 impl Default for RoutingPolicy {
@@ -250,7 +314,6 @@ impl Default for RoutingPolicy {
             max_parallel_sub_agents: 3,
             fallback_to_main_on_sub_error: true,
             sub_agent_timeout_sec: 60,
-            serialize_same_host_different_models: true,
         }
     }
 }
@@ -1280,7 +1343,7 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
         "function": {
             "name": "call_sub_agent",
             "description": format!(
-                "Delegate a task to a specialised sub-agent (AUTO mode). Call only when needed.\nAvailable sub-agents:\n{}",
+                "Delegate a task to a specialised sub-agent (AUTO mode). Call only when needed. Use this tool, not delegate_task, for the sub-agents listed here.\nAvailable sub-agents:\n{}",
                 catalog_lines.join("\n")
             ),
             "parameters": {
@@ -1303,12 +1366,42 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
                         "type": "string",
                         "enum": ["markdown", "json", "text"],
                         "description": "Expected output format (default: markdown)"
+                    },
+                    "image_paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Image files inside the workspace for the sub-agent to look at. Images the user attached to this request are forwarded automatically."
                     }
                 },
                 "required": ["agent_id", "objective"]
             }
         }
     }))
+}
+
+/// 모델이 내장 `delegate_task` 의 `agent_id` 에 **등록한 하위 에이전트**(ID 또는 이름)를 적으면
+/// `call_sub_agent` 인자로 바꾼다. 그대로 두면 `agent_id` 가 무시되고 메인 모델로 실행돼,
+/// 지정한 모델 · 서버가 조용히 쓰이지 않는다 (실모델 qwen 에서 확인).
+pub fn delegate_as_sub_agent_call(cfg: &AgentsConfig, tool: &str, input: &Value) -> Option<Value> {
+    if tool != "delegate_task" {
+        return None;
+    }
+    let wanted = input["agent_id"].as_str()?.trim().to_lowercase();
+    let sub = cfg.sub_agents.iter().find(|s| {
+        s.execution_mode != ExecutionMode::Disabled
+            && (s.id.to_lowercase() == wanted || s.name.trim().to_lowercase() == wanted)
+    })?;
+    let objective = ["objective", "prompt", "title"]
+        .iter()
+        .find_map(|k| input[*k].as_str().filter(|v| !v.trim().is_empty()))
+        .unwrap_or("");
+    let mut call = json!({ "agent_id": sub.id, "objective": objective });
+    for key in ["context_summary", "expected_output_format", "image_paths"] {
+        if !input[key].is_null() {
+            call[key] = input[key].clone();
+        }
+    }
+    Some(call)
 }
 
 /// 2단계 로딩(실행 단계): 호출된 하위 에이전트에 바인딩된 활성 Skill 본문(`priority` 순)과 `required_tools` 를 주입.
@@ -1459,87 +1552,6 @@ fn load_bound_skill_meta(binding: &SkillBinding, cwd: &Path) -> Option<AgentSkil
     parse_agent_skill_md(&raw, &resolved.to_string_lossy())
 }
 
-// ================================================================ VRAM 호스트 충돌 감지 & 순차 큐
-
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VramConflict {
-    pub host_key: String,
-    pub agents: Vec<Value>,
-    pub message: String,
-}
-
-/// `base_url` 에서 `host:port` 키를 정규화 추출 (`localhost` ↔ `127.0.0.1` 통일).
-pub fn normalize_host_key(base_url: &str) -> String {
-    let trimmed = base_url.trim().to_lowercase();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .or_else(|| trimmed.strip_prefix("stub://"))
-        .unwrap_or(&trimmed);
-    let host_port = without_scheme.split('/').next().unwrap_or("");
-    let host_port = host_port.replacen("localhost", "127.0.0.1", 1);
-    host_port.to_string()
-}
-
-/// 동일한 호스트(`base_url`)에 서로 다른 `model_id` 를 지정한 활성 에이전트 조합을 탐지한다.
-pub fn detect_vram_conflicts(cfg: &AgentsConfig) -> Vec<VramConflict> {
-    let mut by_host: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
-    let main_hk = normalize_host_key(&cfg.main_agent.server.base_url);
-    if !main_hk.is_empty() && !cfg.main_agent.server.model_id.trim().is_empty() {
-        by_host.entry(main_hk).or_default().push((
-            cfg.main_agent.id.clone(),
-            cfg.main_agent.name.clone(),
-            cfg.main_agent.server.model_id.trim().to_string(),
-        ));
-    }
-    for sub in &cfg.sub_agents {
-        if sub.execution_mode == ExecutionMode::Disabled {
-            continue;
-        }
-        // 원격 A2A 에이전트는 로컬 호스트 GPU VRAM 을 공유하지 않으므로 충돌 판정에서 제외한다.
-        if sub.a2a.transport.eq_ignore_ascii_case("a2a_remote") {
-            continue;
-        }
-        let hk = normalize_host_key(&sub.server.base_url);
-        if hk.is_empty() || sub.server.model_id.trim().is_empty() {
-            continue;
-        }
-        by_host.entry(hk).or_default().push((
-            sub.id.clone(),
-            sub.name.clone(),
-            sub.server.model_id.trim().to_string(),
-        ));
-    }
-
-    let mut conflicts = Vec::new();
-    let mut keys: Vec<String> = by_host.keys().cloned().collect();
-    keys.sort();
-    for hk in keys {
-        let entries = &by_host[&hk];
-        let distinct_models: HashSet<String> = entries
-            .iter()
-            .map(|(_, _, m)| m.to_lowercase())
-            .collect();
-        if distinct_models.len() > 1 {
-            let agents_json: Vec<Value> = entries
-                .iter()
-                .map(|(id, name, model)| json!({ "id": id, "name": name, "modelId": model }))
-                .collect();
-            let models_list: Vec<String> = distinct_models.into_iter().collect();
-            conflicts.push(VramConflict {
-                host_key: hk.clone(),
-                agents: agents_json,
-                message: crate::i18n::tr(
-                    &format!("동일 호스트({hk})에 서로 다른 모델({})이 배치되어 GPU VRAM 스와핑이 발생할 수 있습니다. 순차 실행 큐가 적용됩니다.", models_list.join(", ")),
-                    &format!("Different models ({}) share host {hk}; GPU VRAM swapping may occur. A sequential queue is applied.", models_list.join(", ")),
-                ),
-            });
-        }
-    }
-    conflicts
-}
-
 /// Returns `true` if cancellation was signaled.
 pub fn is_cancelled_opt(cancel: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
     cancel.map(|rx| *rx.borrow()).unwrap_or(false)
@@ -1562,65 +1574,6 @@ async fn wait_cancelled_opt(cancel: Option<&tokio::sync::watch::Receiver<bool>>)
         }
     }
     std::future::pending::<()>().await;
-}
-
-/// 동일 호스트 상이 모델 동시 호출 시 순차 실행을 보장하는 호스트별 비동기 락 테이블.
-#[derive(Clone, Default)]
-pub struct HostExecutionScheduler {
-    locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
-    contested_hosts: Arc<HashSet<String>>,
-    serialize_enabled: bool,
-}
-
-impl HostExecutionScheduler {
-    pub fn from_config(cfg: &AgentsConfig) -> Self {
-        let contested: HashSet<String> = detect_vram_conflicts(cfg)
-            .into_iter()
-            .map(|c| c.host_key)
-            .collect();
-        HostExecutionScheduler {
-            locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            contested_hosts: Arc::new(contested),
-            serialize_enabled: cfg.routing_policy.serialize_same_host_different_models,
-        }
-    }
-
-    pub async fn acquire_if_contested(
-        &self,
-        base_url: &str,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        self.acquire_if_contested_with_cancel(base_url, None)
-            .await
-            .unwrap_or(None)
-    }
-
-    /// Acquire host mutex if contested, aborting wait immediately when `cancel` fires.
-    pub async fn acquire_if_contested_with_cancel(
-        &self,
-        base_url: &str,
-        cancel: Option<&tokio::sync::watch::Receiver<bool>>,
-    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
-        if is_cancelled_opt(cancel) {
-            return Err("cancelled".to_string());
-        }
-        if !self.serialize_enabled {
-            return Ok(None);
-        }
-        let hk = normalize_host_key(base_url);
-        if !self.contested_hosts.contains(&hk) {
-            return Ok(None);
-        }
-        let host_lock = {
-            let mut map = self.locks.lock().await;
-            map.entry(hk)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        tokio::select! {
-            guard = host_lock.lock_owned() => Ok(Some(guard)),
-            _ = wait_cancelled_opt(cancel) => Err("cancelled".to_string()),
-        }
-    }
 }
 
 // ================================================================ 헬스체크 & 모델 목록 조회
@@ -1659,7 +1612,7 @@ pub async fn test_server_connection(server: &AgentServerConfig, cwd: &Path) -> C
     let timeout_sec = server.timeout_sec.clamp(3, 30);
     let client = crate::http_pool::shared_async_client();
 
-    let api_key = resolve_api_key(&server.api_key_ref, cwd);
+    let api_key = server.effective_api_key(cwd);
     let (probe_url, is_ollama) = match server.provider_type.as_str() {
         "ollama_native" => {
             let root = base.strip_suffix("/v1").unwrap_or(base);
@@ -2152,6 +2105,9 @@ pub struct TaskPayload {
     pub expected_output_format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_draft: Option<String>,
+    /// 서브 에이전트에게 보여 줄 이미지 파일 (호출자가 접근 범위를 확인한 경로).
+    #[serde(skip)]
+    pub image_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2228,9 +2184,8 @@ pub async fn invoke_sub_agent(
     payload: &TaskPayload,
     cfg: &AgentsConfig,
     cwd: &Path,
-    scheduler: &HostExecutionScheduler,
 ) -> SubAgentResult {
-    invoke_sub_agent_with_cancel(sub, payload, cfg, cwd, scheduler, None).await
+    invoke_sub_agent_with_cancel(sub, payload, cfg, cwd, None).await
 }
 
 /// Cancel-aware `invoke_sub_agent` — immediately aborts retry sleeps, host locks,
@@ -2240,7 +2195,150 @@ pub async fn invoke_sub_agent_with_cancel(
     payload: &TaskPayload,
     cfg: &AgentsConfig,
     cwd: &Path,
-    scheduler: &HostExecutionScheduler,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> SubAgentResult {
+    let run = Arc::new(LiveRun::start(sub, payload));
+    let result = LIVE_RUN.scope(run.clone(), invoke_sub_agent_inner(sub, payload, cfg, cwd, cancel)).await;
+    run.finish(&result);
+    result
+}
+
+// ================================================================ 실행 현황 이벤트 (`agentRun`)
+
+static RUN_EVENTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 화면에 보내는 진행 글 · 결과의 길이 상한(글자).
+const RUN_TAIL_CHARS: usize = 4000;
+const RUN_OUTPUT_CHARS: usize = 20_000;
+
+/// 호스트가 JSON Lines 를 읽는 실행에서만 켠다 — 사람이 보는 터미널에는 내지 않는다.
+pub fn enable_run_events(on: bool) {
+    RUN_EVENTS_ON.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn tail_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    text.chars().skip(count.saturating_sub(max)).collect()
+}
+
+#[derive(Default)]
+struct RunProgress {
+    answer: String,
+    thinking: String,
+    tools: Vec<String>,
+    last_sent: Option<Instant>,
+    finished: bool,
+}
+
+/// 서브 에이전트 실행 하나. 시작 · 진행 · 끝을 `agentRun` 한 줄씩으로 알린다.
+struct LiveRun {
+    base: Value,
+    started: Instant,
+    progress: std::sync::Mutex<RunProgress>,
+}
+
+tokio::task_local! {
+    static LIVE_RUN: Arc<LiveRun>;
+}
+
+impl LiveRun {
+    fn start(sub: &SubAgentConfig, payload: &TaskPayload) -> LiveRun {
+        let server = if sub.a2a.transport.eq_ignore_ascii_case("a2a_remote") {
+            sub.a2a.endpoint_url.trim().to_string()
+        } else {
+            sub.server.base_url.trim().to_string()
+        };
+        let run = LiveRun {
+            base: json!({
+                "type": "agentRun",
+                "runId": uuid::Uuid::new_v4().to_string(),
+                "agentId": sub.id,
+                "name": sub.name,
+                "stage": payload.stage,
+                "model": sub.server.model_id,
+                "server": server,
+                "objective": tail_chars(&payload.objective, RUN_TAIL_CHARS),
+                "context": tail_chars(&payload.context_summary, RUN_TAIL_CHARS),
+                "images": payload.image_paths.len(),
+            }),
+            started: Instant::now(),
+            progress: Default::default(),
+        };
+        run.send("running", json!({}));
+        run
+    }
+
+    fn send(&self, status: &str, extra: Value) {
+        if !RUN_EVENTS_ON.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut event = self.base.clone();
+        event["status"] = json!(status);
+        event["elapsedMs"] = json!(self.started.elapsed().as_millis() as u64);
+        if let (Some(target), Value::Object(extra)) = (event.as_object_mut(), extra) {
+            target.extend(extra);
+        }
+        // 받는 쪽이 닫혔으면 본 이벤트 경로가 알아서 끝낸다.
+        let _ = std::io::Write::write_all(&mut std::io::stdout().lock(), format!("{event}\n").as_bytes());
+    }
+
+    fn note(&self, kind: &str, text: &str) {
+        let Ok(mut p) = self.progress.lock() else { return };
+        match kind {
+            "answer" => p.answer.push_str(text),
+            "thinking" => p.thinking.push_str(text),
+            _ => p.tools.push(text.to_string()),
+        }
+        // 토큰마다 보내지 않는다. 도구 호출은 바로 알린다.
+        if kind != "tool" && p.last_sent.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        p.last_sent = Some(Instant::now());
+        let (phase, activity) = if p.answer.is_empty() { ("thinking", &p.thinking) } else { ("writing", &p.answer) };
+        self.send("running", json!({ "phase": phase, "activity": tail_chars(activity, RUN_TAIL_CHARS), "tools": p.tools }));
+    }
+
+    fn finish(&self, result: &SubAgentResult) {
+        let tools = match self.progress.lock() {
+            Ok(mut p) => {
+                p.finished = true;
+                p.tools.clone()
+            }
+            Err(_) => Vec::new(),
+        };
+        let status = if result.ok {
+            "done"
+        } else if result.error.as_deref() == Some("cancelled") {
+            "cancelled"
+        } else {
+            "error"
+        };
+        self.send(status, json!({
+            "output": result.output.chars().take(RUN_OUTPUT_CHARS).collect::<String>(),
+            "error": result.error,
+            "fallback": result.fallback_used,
+            "tools": tools,
+        }));
+    }
+}
+
+impl Drop for LiveRun {
+    /// 중지로 실행이 통째로 버려진 경우에도 "실행 중" 으로 남기지 않는다.
+    fn drop(&mut self) {
+        if self.progress.lock().is_ok_and(|p| !p.finished) {
+            self.send("cancelled", json!({}));
+        }
+    }
+}
+
+fn live_note(kind: &str, text: &str) {
+    let _ = LIVE_RUN.try_with(|run| run.note(kind, text));
+}
+
+async fn invoke_sub_agent_inner(
+    sub: &SubAgentConfig,
+    payload: &TaskPayload,
+    cfg: &AgentsConfig,
+    cwd: &Path,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> SubAgentResult {
     let started = Instant::now();
@@ -2652,37 +2750,25 @@ pub async fn invoke_sub_agent_with_cancel(
     );
     store.update_status(&a2a_task_id, crate::a2a::TaskState::Working, None);
 
-    // 동일 호스트 VRAM 충돌 방지를 위한 순차 실행 락 획득(해당 호스트가 충돌 대상일 때만).
-    let _host_guard = match scheduler
-        .acquire_if_contested_with_cancel(&sub.server.base_url, cancel)
-        .await
-    {
-        Ok(g) => g,
-        Err(_) => {
-            store.update_status(&a2a_task_id, crate::a2a::TaskState::Canceled, Some("cancelled"));
-            return SubAgentResult {
-                agent_id: sub.id.clone(),
-                name: sub.name.clone(),
-                stage: payload.stage.clone(),
-                ok: false,
-                output: String::new(),
-                latency_ms: started.elapsed().as_millis() as u64,
-                model_id: sub.server.model_id.clone(),
-                error: Some("cancelled".to_string()),
-                fallback_used: false,
-                a2a_task_id: Some(a2a_task_id),
-                a2a_state: Some("TASK_STATE_CANCELED".to_string()),
-                protocol: protocol_label,
-                mcp_tools_used: Vec::new(),
-            };
-        }
-    };
-
     let (system_prompt, _required_tools) = build_sub_agent_system_prompt(sub, cwd);
     let has_enabled_mcp = sub
         .mcp_bindings
         .iter()
         .any(|m| m.enabled && !m.server_name.trim().is_empty());
+
+    let send_images = crate::p12_auth::should_send_images(&sub.server.vision_input, &sub.server.base_url);
+    let images: Vec<(&'static str, String)> = if send_images {
+        payload.image_paths.iter().take(MAX_SUB_AGENT_IMAGES).filter_map(|p| crate::provider::load_image(Path::new(p))).collect()
+    } else {
+        Vec::new()
+    };
+    // 보내지 못한 이미지가 있으면 답에 적는다 — 조용히 글자만 보고 답한 것처럼 보이면 안 된다.
+    let unsent_note = (!send_images && !payload.image_paths.is_empty()).then(|| {
+        crate::i18n::tr(
+            "[알림] 이 서브 에이전트의 서버는 원격이라 이미지를 보내지 않았습니다(설정 visionInput).",
+            "[Notice] Images were not sent: this sub-agent's server is remote (setting visionInput).",
+        )
+    });
 
     let mut last_err = String::new();
     let mut was_cancelled = false;
@@ -2692,16 +2778,46 @@ pub async fn invoke_sub_agent_with_cancel(
             last_err = "cancelled".to_string();
             break;
         }
-        let call_res = if has_enabled_mcp
-            && !sub.server.base_url.trim().starts_with("stub://")
-            && sub.server.provider_type == "openai_compatible"
-        {
-            invoke_sub_agent_with_mcp_tools(sub, &system_prompt, &user_payload, timeout_sec, cwd, cancel).await
-        } else {
-            call_agent_server_once(&sub.server, &system_prompt, &user_payload, timeout_sec, cwd, cancel)
-                .await
-                .map(|t| (t, Vec::new()))
+        let run = |images: Vec<(&'static str, String)>| {
+            let system_prompt = &system_prompt;
+            let user_payload = &user_payload;
+            async move {
+                if has_enabled_mcp
+                    && !sub.server.base_url.trim().starts_with("stub://")
+                    && sub.server.provider_type == "openai_compatible"
+                {
+                    invoke_sub_agent_with_mcp_tools(sub, system_prompt, user_payload, &images, timeout_sec, cwd, cancel).await
+                } else {
+                    call_agent_server_once(&sub.server, system_prompt, user_payload, &images, timeout_sec, cwd, cancel)
+                        .await
+                        .map(|t| (t, Vec::new()))
+                }
+            }
         };
+        let mut note = unsent_note.clone();
+        let mut call_res = run(images.clone()).await;
+        // 이미지를 받지 않는 모델은 요청을 거절한다 — 글자만 다시 보내고 그 사실을 답에 적는다.
+        if !images.is_empty() && call_res.as_ref().err().is_some_and(|e| is_request_rejected(e)) {
+            call_res = run(Vec::new()).await;
+            note = Some(crate::i18n::tr(
+                "[알림] 이 모델은 이미지를 받지 않아 글자만 보냈습니다. 이미지를 볼 수 있는 모델을 지정하세요.",
+                "[Notice] This model rejected the image, so only text was sent. Choose a vision-capable model.",
+            ));
+        }
+        // 답 글자가 없으면 성공이 아니다 (생각에 max_tokens 를 다 쓴 모델 등).
+        let call_res = call_res.and_then(|(text, tools)| {
+            if text.trim().is_empty() {
+                Err(crate::i18n::tr(
+                    &format!("모델 '{}' 이 답 글자 없이 응답을 끝냈습니다. 추론에 토큰을 다 썼다면 이 에이전트의 Max Tokens({})를 늘리세요.", sub.server.model_id, sub.server.max_tokens),
+                    &format!("Model '{}' returned no answer text. If it spent its budget on reasoning, raise this agent's Max Tokens ({}).", sub.server.model_id, sub.server.max_tokens),
+                ))
+            } else {
+                Ok((match &note {
+                    Some(note) => format!("{note}\n\n{text}"),
+                    None => text,
+                }, tools))
+            }
+        });
 
         match call_res {
             Ok((text, mcp_tools_used)) => {
@@ -2814,10 +2930,34 @@ pub async fn invoke_sub_agent_with_cancel(
 }
 
 /// 서브 에이전트에 바인딩된 MCP 서버/도구만 연결해 최대 4라운드 tool-calling 루프를 수행한다.
+const MAX_SUB_AGENT_IMAGES: usize = 8;
+
+/// 서버가 요청 자체를 거절한 오류인가 (연결 실패 · 시간 초과와 구별).
+fn is_request_rejected(error: &str) -> bool {
+    ["HTTP 400", "HTTP 415", "HTTP 422", "HTTP 500"].iter().any(|code| error.starts_with(code))
+}
+
+/// 이미지가 있으면 provider 별 멀티모달 블록으로 만든 사용자 content.
+fn user_content_with_images(text: &str, images: &[(&'static str, String)], anthropic: bool) -> Value {
+    if images.is_empty() {
+        return json!(text);
+    }
+    let mut blocks = vec![json!({ "type": "text", "text": text })];
+    for (mime, b64) in images {
+        blocks.push(if anthropic {
+            json!({ "type": "image", "source": { "type": "base64", "media_type": mime, "data": b64 } })
+        } else {
+            json!({ "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{b64}") } })
+        });
+    }
+    Value::Array(blocks)
+}
+
 async fn invoke_sub_agent_with_mcp_tools(
     sub: &SubAgentConfig,
     system_prompt: &str,
     user_content: &str,
+    images: &[(&'static str, String)],
     timeout_sec: u64,
     cwd: &Path,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
@@ -2920,7 +3060,7 @@ async fn invoke_sub_agent_with_mcp_tools(
     }
     if tool_defs.is_empty() {
         drop(leases);
-        let text = call_agent_server_once(&sub.server, system_prompt, user_content, timeout_sec, cwd, cancel)
+        let text = call_agent_server_once(&sub.server, system_prompt, user_content, images, timeout_sec, cwd, cancel)
             .await?;
         return Ok((text, Vec::new()));
     }
@@ -2928,11 +3068,11 @@ async fn invoke_sub_agent_with_mcp_tools(
     let base = sub.server.base_url.trim().trim_end_matches('/');
     let url = format!("{base}/chat/completions");
     let client = crate::http_pool::shared_async_client();
-    let api_key = resolve_api_key(&sub.server.api_key_ref, cwd);
+    let api_key = sub.server.effective_api_key(cwd);
 
     let mut messages = vec![
         json!({ "role": "system", "content": system_prompt }),
-        json!({ "role": "user", "content": user_content }),
+        json!({ "role": "user", "content": user_content_with_images(user_content, images, false) }),
     ];
     let mut used_tools: Vec<String> = Vec::new();
     let mut final_text = String::new();
@@ -2983,6 +3123,7 @@ async fn invoke_sub_agent_with_mcp_tools(
 
             if let Some((srv_name, real_name)) = tool_map.get(&fn_name).cloned() {
                 used_tools.push(format!("{srv_name}.{real_name}"));
+                live_note("tool", &format!("{srv_name}.{real_name}"));
                 let Some(lease) = leases.get(&srv_name) else {
                     return Err(format!("MCP lease missing for {srv_name}"));
                 };
@@ -3085,6 +3226,7 @@ async fn call_agent_server_once(
     server: &AgentServerConfig,
     system_prompt: &str,
     user_content: &str,
+    images: &[(&'static str, String)],
     timeout_sec: u64,
     cwd: &Path,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
@@ -3107,7 +3249,7 @@ async fn call_agent_server_once(
 
     let client = crate::http_pool::shared_async_client();
     let req_timeout = Duration::from_secs(timeout_sec);
-    let api_key = resolve_api_key(&server.api_key_ref, cwd);
+    let api_key = server.effective_api_key(cwd);
 
     match server.provider_type.as_str() {
         "ollama_native" => {
@@ -3118,7 +3260,7 @@ async fn call_agent_server_once(
                 "stream": false,
                 "messages": [
                     { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": user_content }
+                    { "role": "user", "content": user_content, "images": images.iter().map(|(_, b64)| b64.as_str()).collect::<Vec<_>>() }
                 ],
                 "options": {
                     "temperature": server.temperature,
@@ -3161,7 +3303,7 @@ async fn call_agent_server_once(
                 "temperature": server.temperature,
                 "system": system_prompt,
                 "messages": [
-                    { "role": "user", "content": user_content }
+                    { "role": "user", "content": user_content_with_images(user_content, images, true) }
                 ]
             });
             let mut req = client
@@ -3211,7 +3353,9 @@ async fn call_agent_server_once(
             };
             let body = json!({
                 "systemInstruction": { "parts": [{ "text": system_prompt }] },
-                "contents": [{ "role": "user", "parts": [{ "text": user_content }] }],
+                "contents": [{ "role": "user", "parts": std::iter::once(json!({ "text": user_content }))
+                    .chain(images.iter().map(|(mime, b64)| json!({ "inline_data": { "mime_type": mime, "data": b64 } })))
+                    .collect::<Vec<_>>() }],
                 "generationConfig": {
                     "temperature": server.temperature,
                     "topP": server.top_p,
@@ -3260,7 +3404,7 @@ async fn call_agent_server_once(
                 "max_tokens": server.max_tokens,
                 "messages": [
                     { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": user_content }
+                    { "role": "user", "content": user_content_with_images(user_content, images, false) }
                 ]
             });
             let (text, _tool_calls) = send_openai_compat_streamed(
@@ -3277,6 +3421,17 @@ async fn call_agent_server_once(
     }
 }
 
+/// 응답이 계속 흘러와도 이 시간을 넘기면 끊는다.
+const STREAM_TOTAL_CAP: Duration = Duration::from_secs(1800);
+
+fn silent_timeout_error(idle: Duration) -> String {
+    let secs = idle.as_secs();
+    crate::i18n::tr(
+        &format!("{secs}초 동안 서버에서 아무 응답이 없어 중단했습니다. 느린 모델이면 이 에이전트의 타임아웃을 늘리세요."),
+        &format!("No data from the server for {secs}s. Raise this agent's timeout if the model is slow."),
+    )
+}
+
 /// plan/06 §3.4: 서브에이전트 OpenAI-compatible 스트리밍 호출기.
 /// SSE(`text/event-stream` 또는 `data:` 라인) 응답을 청크마다 `cancel`과 경합하며 누적하고,
 /// 일반 JSON 응답을 돌려주는 구형/모의 서버도 투명하게 파싱한다.
@@ -3290,18 +3445,22 @@ async fn send_openai_compat_streamed(
 ) -> Result<(String, Vec<Value>), String> {
     use futures_util::StreamExt;
 
-    let mut req = client.post(url).timeout(req_timeout).json(body);
+    // `req_timeout` 은 **응답이 없는 시간**의 한도다. 요청 전체의 제한으로 쓰면 답을 쓰고 있는 느린
+    // 로컬 모델도 중간에 끊긴다 (실모델에서 60초에 두 에이전트가 함께 실패).
+    let mut req = client.post(url).timeout(STREAM_TOTAL_CAP.max(req_timeout)).json(body);
     if let Some(key) = api_key {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
     let resp = tokio::select! {
-        r = req.send() => r.map_err(|e| crate::i18n::tr(&format!("OpenAI-compatible 요청 실패: {e}"), &format!("OpenAI-compatible request failed: {e}")))?,
+        r = tokio::time::timeout(req_timeout, req.send()) => r
+            .map_err(|_| silent_timeout_error(req_timeout))?
+            .map_err(|e| crate::i18n::tr(&format!("OpenAI-compatible 요청 실패: {e}"), &format!("OpenAI-compatible request failed: {e}")))?,
         _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
     };
     if !resp.status().is_success() {
         let code = resp.status();
         let txt = tokio::select! {
-            r = resp.text() => r.unwrap_or_default(),
+            r = tokio::time::timeout(req_timeout, resp.text()) => r.ok().and_then(Result::ok).unwrap_or_default(),
             _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
         };
         return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
@@ -3315,7 +3474,9 @@ async fn send_openai_compat_streamed(
 
     if !is_sse {
         let raw = tokio::select! {
-            r = resp.text() => r.map_err(|e| crate::i18n::tr(&format!("응답 읽기 실패: {e}"), &format!("Failed to read response: {e}")))?,
+            r = tokio::time::timeout(req_timeout, resp.text()) => r
+                .map_err(|_| silent_timeout_error(req_timeout))?
+                .map_err(|e| crate::i18n::tr(&format!("응답 읽기 실패: {e}"), &format!("Failed to read response: {e}")))?,
             _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
         };
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -3331,32 +3492,29 @@ async fn send_openai_compat_streamed(
     let mut stream = resp.bytes_stream();
     let mut text_out = String::new();
     let mut tool_slots: std::collections::BTreeMap<usize, (String, String, String)> = std::collections::BTreeMap::new();
-    let mut buf = String::new();
-    let deadline = tokio::time::Instant::now() + req_timeout;
+    // 바이트로 모아 줄 단위로 해석한다 — 조각마다 글자로 바꾸면 한글이 경계에서 깨진다.
+    let mut buf: Vec<u8> = Vec::new();
 
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err("stream timeout".to_string());
-        }
         let next_chunk = tokio::select! {
-            c = tokio::time::timeout(remaining, stream.next()) => match c {
+            c = tokio::time::timeout(req_timeout, stream.next()) => match c {
                 Ok(Some(Ok(bytes))) => bytes,
                 Ok(Some(Err(e))) => return Err(format!("stream read error: {e}")),
                 Ok(None) => break,
-                Err(_) => return Err("stream timeout".to_string()),
+                Err(_) => return Err(silent_timeout_error(req_timeout)),
             },
             _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
         };
-        buf.push_str(&String::from_utf8_lossy(&next_chunk));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim_end_matches('\r').to_string();
+        buf.extend_from_slice(&next_chunk);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&buf[..pos]).trim_end_matches('\r').to_string();
             buf.drain(..=pos);
             apply_openai_sse_line(&line, &mut text_out, &mut tool_slots);
         }
     }
-    if !buf.trim().is_empty() {
-        apply_openai_sse_line(buf.trim_end_matches('\r'), &mut text_out, &mut tool_slots);
+    let rest = String::from_utf8_lossy(&buf);
+    if !rest.trim().is_empty() {
+        apply_openai_sse_line(rest.trim_end_matches('\r'), &mut text_out, &mut tool_slots);
     }
     Ok((text_out, finalize_streamed_tool_calls(tool_slots)))
 }
@@ -3373,6 +3531,12 @@ fn apply_openai_sse_line(
     }
     let Ok(val) = serde_json::from_str::<Value>(data) else { return };
     let delta = &val["choices"][0]["delta"];
+    if let Some(r) = delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str()) {
+        live_note("thinking", r);
+    }
+    if let Some(c) = delta["content"].as_str().filter(|c| !c.is_empty()) {
+        live_note("answer", c);
+    }
     if let Some(c) = delta["content"].as_str() {
         text_out.push_str(c);
     }
@@ -3443,7 +3607,7 @@ pub fn required_failure(results: &[SubAgentResult]) -> Option<String> {
 }
 
 /// 지정 단계(`PRE_PROCESS` | `PARALLEL` | `POST_PROCESS`)에 해당하는 `ALWAYS_ON` 하위 에이전트들을
-/// `max_parallel_sub_agents` 세마포어 + 호스트 VRAM 큐로 비동기 병렬 실행한다.
+/// `max_parallel_sub_agents` 세마포어로 비동기 병렬 실행한다.
 pub async fn run_stage_sub_agents<F>(
     stage: ExecutionStage,
     cfg: &AgentsConfig,
@@ -3451,7 +3615,6 @@ pub async fn run_stage_sub_agents<F>(
     context_summary: &str,
     parent_draft: Option<String>,
     cwd: &Path,
-    scheduler: &HostExecutionScheduler,
     on_status: F,
 ) -> Vec<SubAgentResult>
 where
@@ -3464,7 +3627,6 @@ where
         context_summary,
         parent_draft,
         cwd,
-        scheduler,
         None,
         on_status,
     )
@@ -3479,7 +3641,6 @@ pub async fn run_stage_sub_agents_with_cancel<F>(
     context_summary: &str,
     parent_draft: Option<String>,
     cwd: &Path,
-    scheduler: &HostExecutionScheduler,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
     mut on_status: F,
 ) -> Vec<SubAgentResult>
@@ -3524,7 +3685,6 @@ where
         let sem_c = sem.clone();
         let cfg_c = cfg_arc.clone();
         let cwd_c = cwd_buf.clone();
-        let sched_c = scheduler.clone();
         let cancel_c = cancel.clone();
         let payload = TaskPayload {
             task_id: format!("{}_{}", stage.as_str().to_lowercase(), idx + 1),
@@ -3533,10 +3693,12 @@ where
             context_summary: context_summary.to_string(),
             expected_output_format: "markdown".to_string(),
             parent_draft: parent_draft.clone(),
+            // 단계 실행의 objective 는 사용자의 요청문이다 — 거기 붙은 첨부를 그대로 넘긴다.
+            image_paths: crate::provider::attached_image_paths(objective),
         };
         join_set.spawn(async move {
             let _permit = sem_c.acquire_owned().await.ok();
-            invoke_sub_agent_with_cancel(&sub, &payload, &cfg_c, &cwd_c, &sched_c, cancel_c.as_ref()).await
+            invoke_sub_agent_with_cancel(&sub, &payload, &cfg_c, &cwd_c, cancel_c.as_ref()).await
         });
     }
 
@@ -3572,12 +3734,11 @@ where
     results
 }
 
-/// `/agent-manager [status|list|validate|vram]` 슬래시 명령 핸들러.
+/// `/agent-manager [status|list|validate]` 슬래시 명령 핸들러.
 pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
     let sub = raw_args.split_whitespace().next().unwrap_or("status");
     // 손상된 파일은 기본값으로 대신하지만, 검증은 그 사실로 실패해야 한다 (BUG-001).
     let (cfg, load_warning) = load_agents_config_with_warning(cwd, None);
-    let conflicts = detect_vram_conflicts(&cfg);
     if let Some(warning) = load_warning.as_ref().filter(|_| sub == "validate") {
         return json!({
             "ok": false,
@@ -3611,17 +3772,10 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
             if let Some(warning) = &load_warning {
                 lines.insert(0, format!("[warning] {warning}"));
             }
-            if !conflicts.is_empty() {
-                lines.push("\n[VRAM Conflicts]".to_string());
-                for c in &conflicts {
-                    lines.push(format!("- {}", c.message));
-                }
-            }
             json!({
                 "ok": true,
                 "kind": "text",
                 "config": export_safe_config(&cfg),
-                "vramConflicts": conflicts,
                 "text": lines.join("\n"),
             })
         }
@@ -3629,8 +3783,7 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
             Ok(()) => json!({
                 "ok": true,
                 "kind": "text",
-                "vramConflicts": conflicts,
-                "text": crate::i18n::tr(&format!("agents_config.json 유효성 검증 통과 (VRAM 경고 {}건).", conflicts.len()), &format!("agents_config.json is valid ({} VRAM warning(s)).", conflicts.len())),
+                "text": crate::i18n::tr("agents_config.json 유효성 검증 통과.", "agents_config.json is valid."),
             }),
             Err(errs) => json!({
                 "ok": false,
@@ -3639,20 +3792,10 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
                 "message": crate::i18n::tr(&format!("유효성 오류: {}", errs.join(" | ")), &format!("Validation errors: {}", errs.join(" | "))),
             }),
         },
-        "vram" => json!({
-            "ok": true,
-            "kind": "text",
-            "vramConflicts": conflicts,
-            "text": if conflicts.is_empty() {
-                crate::i18n::tr("동일 로컬 호스트 모델 충돌이 없습니다.", "No same-host model conflicts.")
-            } else {
-                conflicts.iter().map(|c| c.message.clone()).collect::<Vec<_>>().join("\n")
-            },
-        }),
         other => json!({
             "ok": false,
             "kind": "error",
-            "message": format!("Unknown /agent-manager subcommand '{other}'. Use: status | list | validate | vram."),
+            "message": format!("Unknown /agent-manager subcommand '{other}'. Use: status | list | validate."),
         }),
     }
 }
@@ -3841,43 +3984,6 @@ required_tools:
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    #[test]
-    fn vram_conflict_detects_same_host_different_models_and_ignores_disabled() {
-        let mut cfg = AgentsConfig::default();
-        cfg.enabled = true;
-        cfg.main_agent.server.base_url = "http://localhost:11434/v1".into();
-        cfg.main_agent.server.model_id = "qwen-32b".into();
-        cfg.sub_agents = vec![
-            SubAgentConfig {
-                id: "sub_1".into(),
-                name: "Coder".into(),
-                execution_mode: ExecutionMode::AlwaysOn,
-                execution_stage: ExecutionStage::Parallel,
-                server: AgentServerConfig {
-                    base_url: "http://127.0.0.1:11434/v1".into(),
-                    model_id: "coder-14b".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            SubAgentConfig {
-                id: "sub_off".into(),
-                name: "Off".into(),
-                execution_mode: ExecutionMode::Disabled,
-                server: AgentServerConfig {
-                    base_url: "http://127.0.0.1:11434/v1".into(),
-                    model_id: "translator-8b".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        ];
-
-        let conflicts = detect_vram_conflicts(&cfg);
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].host_key, "127.0.0.1:11434");
-        assert_eq!(conflicts[0].agents.len(), 2); // sub_off 제외
-    }
 
     #[test]
     fn save_load_and_secret_keychain_roundtrip() {
@@ -3949,7 +4055,6 @@ required_tools:
             },
         ];
 
-        let scheduler = HostExecutionScheduler::from_config(&cfg);
         let mut statuses = Vec::new();
         let results = run_stage_sub_agents(
             ExecutionStage::PreProcess,
@@ -3958,7 +4063,6 @@ required_tools:
             "ctx",
             None,
             &ws,
-            &scheduler,
             |st| statuses.push(st),
         )
         .await;
@@ -3974,7 +4078,157 @@ required_tools:
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    // ---- 가짜 HTTP 서버 (연결 테스트 · 직렬화 · 무호출 검증용) ----
+    // ---- 서브 에이전트: 키 · 이미지 · 빈 답 · 한글 스트림 ----
+
+    /// 요청을 모으고, 요청 번호에 따라 `replies` 를 차례로 돌려주는 서버. 본문은 조각 단위로 흘린다.
+    async fn scripted_server(replies: Vec<(u16, &'static str, Vec<Vec<u8>>)>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen_c = seen.clone();
+        tokio::spawn(async move {
+            for (status, content_type, chunks) in replies {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                        let want = head.lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                        if buf.len() >= pos + 4 + want { break; }
+                    }
+                }
+                seen_c.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n");
+                let _ = sock.write_all(head.as_bytes()).await;
+                for chunk in chunks {
+                    let _ = sock.write_all(&chunk).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        (base, seen)
+    }
+
+    fn json_reply(text: &str) -> (u16, &'static str, Vec<Vec<u8>>) {
+        (200, "application/json", vec![json!({ "choices": [{ "message": { "content": text } }] }).to_string().into_bytes()])
+    }
+
+    async fn run_one(base: &str, images: Vec<String>) -> SubAgentResult {
+        let ws = temp_ws("sub-one");
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let sub = always_on("s1", ExecutionStage::PreProcess, base, "other-model");
+        let payload = TaskPayload {
+            task_id: "t".into(),
+            stage: "AUTO".into(),
+            objective: "look".into(),
+            context_summary: String::new(),
+            expected_output_format: "text".into(),
+            parent_draft: None,
+            image_paths: images,
+        };
+        invoke_sub_agent(&sub, &payload, &cfg, &ws).await
+    }
+
+    fn png_file() -> String {
+        let dir = temp_ws("sub-img");
+        let path = dir.join("pic.png");
+        std::fs::write(&path, [0x89u8, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn delegate_task_naming_a_configured_sub_agent_becomes_a_sub_agent_call() {
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let mut sub = always_on("vision", ExecutionStage::PreProcess, "stub://v", "Holo4");
+        sub.name = "이미지 확인 Agent".into();
+        cfg.sub_agents.push(sub);
+        let call = delegate_as_sub_agent_call(&cfg, "delegate_task", &json!({ "agent_id": "vision", "title": "t", "prompt": "read it", "image_paths": ["a.png"] })).unwrap();
+        assert_eq!(call, json!({ "agent_id": "vision", "objective": "read it", "image_paths": ["a.png"] }));
+        // 필수 항목이 빠진 형태(실모델이 처음 보낸 것)도, 이름으로 지목해도 같다.
+        let by_name = delegate_as_sub_agent_call(&cfg, "delegate_task", &json!({ "agent_id": "이미지 확인 agent", "objective": "x" })).unwrap();
+        assert_eq!(by_name["agent_id"], "vision");
+        assert!(delegate_as_sub_agent_call(&cfg, "delegate_task", &json!({ "agent_id": "executor", "title": "t", "prompt": "p" })).is_none());
+        assert!(delegate_as_sub_agent_call(&cfg, "delegate_task", &json!({ "title": "t", "prompt": "p" })).is_none());
+        cfg.sub_agents[0].execution_mode = ExecutionMode::Disabled;
+        assert!(delegate_as_sub_agent_call(&cfg, "delegate_task", &json!({ "agent_id": "vision" })).is_none());
+    }
+
+    #[test]
+    fn same_server_inherits_the_main_key_and_other_servers_do_not() {
+        let ws = temp_ws("inherit");
+        let mut settings = Settings::default();
+        settings.base_url = "http://localhost:8000/v1".into();
+        settings.api_key = Some("main-key".into());
+        let mut cfg = AgentsConfig::default();
+        cfg.sub_agents.push(always_on("same", ExecutionStage::PreProcess, "http://127.0.0.1:8000/v1/", "b"));
+        cfg.sub_agents.push(always_on("port", ExecutionStage::PreProcess, "http://127.0.0.1:8081/v1", "b"));
+        cfg.sub_agents.push(always_on("host", ExecutionStage::PreProcess, "http://example.com:8000/v1", "b"));
+        cfg.apply_runtime_settings(&settings, &ws);
+        let keys: Vec<Option<String>> = cfg.sub_agents.iter().map(|s| s.server.effective_api_key(&ws)).collect();
+        assert_eq!(keys, [Some("main-key".to_string()), None, None]);
+        let dumped = format!("{cfg:?}{}", serde_json::to_string(&cfg).unwrap());
+        assert!(!dumped.contains("main-key"), "이어받은 키는 로그 · 저장에 남지 않는다");
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_text_is_a_failure_not_an_empty_success() {
+        let (base, _) = scripted_server(vec![json_reply("")]).await;
+        let res = run_one(&base, Vec::new()).await;
+        assert!(!res.ok);
+        assert!(res.error.unwrap().contains("Max Tokens"));
+    }
+
+    #[tokio::test]
+    async fn attached_images_reach_the_sub_agent_and_a_rejection_is_reported() {
+        let (base, seen) = scripted_server(vec![json_reply("saw it")]).await;
+        let res = run_one(&base, vec![png_file()]).await;
+        assert_eq!(res.output, "saw it");
+        assert!(seen.lock().unwrap()[0].contains("data:image/png;base64,"));
+
+        let (base, seen) = scripted_server(vec![(400, "application/json", vec![b"{}".to_vec()]), json_reply("text only")]).await;
+        let res = run_one(&base, vec![png_file()]).await;
+        assert!(res.ok);
+        assert!(res.output.starts_with('[') && res.output.ends_with("text only"), "{}", res.output);
+        assert!(!seen.lock().unwrap()[1].contains("image_url"));
+    }
+
+    #[tokio::test]
+    async fn the_timeout_limits_silence_not_the_length_of_a_streaming_answer() {
+        // 15ms 간격 조각 40개(총 0.6초 이상)를 0.2초 한도로 받는다 — 계속 오면 끊지 않는다.
+        let piece = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}
+
+".to_vec();
+        let (base, _) = scripted_server(vec![(200, "text/event-stream", vec![piece; 40])]).await;
+        let url = format!("{base}/chat/completions");
+        let idle = Duration::from_millis(200);
+        let (text, _) = send_openai_compat_streamed(crate::http_pool::shared_async_client(), &url, None, &json!({}), idle, None).await.unwrap();
+        assert_eq!(text.len(), 40);
+
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/chat/completions", silent.local_addr().unwrap());
+        let err = send_openai_compat_streamed(crate::http_pool::shared_async_client(), &url, None, &json!({}), idle, None).await.unwrap_err();
+        assert!(err.contains("No data") || err.contains("아무 응답이 없어"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn korean_split_across_stream_chunks_stays_intact() {
+        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"한글 답변\"}}]}\n\ndata: [DONE]\n\n".as_bytes().to_vec();
+        let cut = line.iter().position(|&b| b >= 0x80).unwrap() + 1;
+        let (base, _) = scripted_server(vec![(200, "text/event-stream", vec![line[..cut].to_vec(), line[cut..].to_vec()])]).await;
+        let res = run_one(&base, Vec::new()).await;
+        assert_eq!(res.output, "한글 답변");
+    }
+
+    // ---- 가짜 HTTP 서버 (연결 테스트 · 병렬 · 무호출 검증용) ----
 
     #[derive(Clone, Default)]
     struct FakeLog {
@@ -4075,39 +4329,21 @@ required_tools:
     }
 
     #[tokio::test]
-    async fn same_host_different_models_serialize_but_distinct_hosts_run_in_parallel() {
-        let ws = temp_ws("vram");
-        // 같은 호스트(같은 포트) + 다른 모델 2개 → 직렬.
-        let (url, log) = fake_server(200, 150).await;
+    async fn sub_agents_on_one_server_run_in_parallel_even_with_different_models() {
+        let ws = temp_ws("parallel");
+        let (url, log) = fake_server(200, 200).await;
         let mut cfg = AgentsConfig::default();
         cfg.enabled = true;
-        cfg.routing_policy.serialize_same_host_different_models = true;
         cfg.routing_policy.max_parallel_sub_agents = 4;
         cfg.sub_agents = vec![
             always_on("a", ExecutionStage::PreProcess, &url, "model-1"),
             always_on("b", ExecutionStage::PreProcess, &url, "model-2"),
         ];
-        let sched = HostExecutionScheduler::from_config(&cfg);
-        let rs = run_stage_sub_agents(ExecutionStage::PreProcess, &cfg, "q", "", None, &ws, &sched, |_| {}).await;
+        let rs = run_stage_sub_agents(ExecutionStage::PreProcess, &cfg, "q", "", None, &ws, |_| {}).await;
         assert!(rs.iter().all(|r| r.ok), "{rs:?}");
-        let mut spans: Vec<_> = log.hits.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|h| h.0.ends_with("/chat/completions")).cloned().collect();
+        let spans: Vec<_> = log.hits.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|h| h.0.ends_with("/chat/completions")).cloned().collect();
         assert_eq!(spans.len(), 2);
-        spans.sort_by_key(|h| h.1);
-        assert!(spans[1].1 >= spans[0].2, "같은 호스트의 두 요청 구간이 겹쳤다");
-
-        // 서로 다른 호스트(포트) → 겹쳐서 실행.
-        let (u1, l1) = fake_server(200, 200).await;
-        let (u2, l2) = fake_server(200, 200).await;
-        cfg.sub_agents = vec![
-            always_on("a", ExecutionStage::PreProcess, &u1, "model-1"),
-            always_on("b", ExecutionStage::PreProcess, &u2, "model-2"),
-        ];
-        let sched = HostExecutionScheduler::from_config(&cfg);
-        let rs = run_stage_sub_agents(ExecutionStage::PreProcess, &cfg, "q", "", None, &ws, &sched, |_| {}).await;
-        assert!(rs.iter().all(|r| r.ok));
-        let a = l1.hits.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|h| h.0.ends_with("/chat/completions")).cloned().unwrap();
-        let b = l2.hits.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|h| h.0.ends_with("/chat/completions")).cloned().unwrap();
-        assert!(a.1 < b.2 && b.1 < a.2, "서로 다른 호스트는 병렬이어야 한다");
+        assert!(spans[0].1 < spans[1].2 && spans[1].1 < spans[0].2, "대기열 없이 겹쳐 실행되어야 한다");
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -4120,8 +4356,7 @@ required_tools:
         let mut off = always_on("off", ExecutionStage::PreProcess, &url, "m");
         off.execution_mode = ExecutionMode::Disabled;
         cfg.sub_agents = vec![off];
-        let sched = HostExecutionScheduler::from_config(&cfg);
-        let rs = run_stage_sub_agents(ExecutionStage::PreProcess, &cfg, "q", "", None, &ws, &sched, |_| {}).await;
+        let rs = run_stage_sub_agents(ExecutionStage::PreProcess, &cfg, "q", "", None, &ws, |_| {}).await;
         assert!(rs.is_empty());
         assert!(build_auto_routing_tool_def(&cfg, &ws).is_none());
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4135,14 +4370,13 @@ required_tools:
         let mut cfg = AgentsConfig::default();
         cfg.enabled = true;
         cfg.sub_agents = vec![always_on("gate", ExecutionStage::PostProcess, "stub://fail_gate", "m")];
-        let sched = HostExecutionScheduler::from_config(&cfg);
 
         cfg.routing_policy.fallback_to_main_on_sub_error = true;
-        let rs = run_stage_sub_agents(ExecutionStage::PostProcess, &cfg, "q", "", Some("draft".into()), &ws, &sched, |_| {}).await;
+        let rs = run_stage_sub_agents(ExecutionStage::PostProcess, &cfg, "q", "", Some("draft".into()), &ws, |_| {}).await;
         assert!(required_failure(&rs).is_none(), "폴백이 켜져 있으면 메인이 이어받는다");
 
         cfg.routing_policy.fallback_to_main_on_sub_error = false;
-        let rs = run_stage_sub_agents(ExecutionStage::PostProcess, &cfg, "q", "", Some("draft".into()), &ws, &sched, |_| {}).await;
+        let rs = run_stage_sub_agents(ExecutionStage::PostProcess, &cfg, "q", "", Some("draft".into()), &ws, |_| {}).await;
         let msg = required_failure(&rs).expect("폴백이 꺼지면 중단 사유가 있어야 한다");
         assert!(msg.contains("gate"));
         let _ = std::fs::remove_dir_all(&ws);
@@ -4483,7 +4717,6 @@ required_tools:
             },
         ];
 
-        let sched = HostExecutionScheduler::from_config(&cfg);
         let ver = verify_agent_a2a("sub_loop", &cfg, &ws).await;
         assert!(ver.ok, "verify failed: {}", ver.message);
         assert_eq!(ver.skills_count, 1);
@@ -4495,13 +4728,14 @@ required_tools:
             context_summary: "".into(),
             expected_output_format: "markdown".into(),
             parent_draft: None,
+            image_paths: Vec::new(),
         };
-        let res = invoke_sub_agent(&cfg.sub_agents[0], &payload, &cfg, &ws, &sched).await;
+        let res = invoke_sub_agent(&cfg.sub_agents[0], &payload, &cfg, &ws).await;
         assert!(res.ok, "remote invoke failed: {:?}", res.error);
         assert_eq!(res.a2a_state.as_deref(), Some("TASK_STATE_COMPLETED"));
         assert!(res.output.contains("A2A_OK:verify diff"));
 
-        let res_fail = invoke_sub_agent(&cfg.sub_agents[1], &payload, &cfg, &ws, &sched).await;
+        let res_fail = invoke_sub_agent(&cfg.sub_agents[1], &payload, &cfg, &ws).await;
         assert!(!res_fail.ok);
         assert!(res_fail.fallback_used);
         assert_eq!(res_fail.a2a_state.as_deref(), Some("TASK_STATE_FAILED"));
@@ -4567,7 +4801,6 @@ required_tools:
             },
             ..Default::default()
         }];
-        let sched = HostExecutionScheduler::from_config(&cfg);
         let payload = TaskPayload {
             task_id: "t_poll_1".into(),
             stage: "AUTO".into(),
@@ -4575,9 +4808,10 @@ required_tools:
             context_summary: String::new(),
             expected_output_format: "markdown".into(),
             parent_draft: None,
+            image_paths: Vec::new(),
         };
 
-        let res = invoke_sub_agent(&cfg.sub_agents[0], &payload, &cfg, &ws, &sched).await;
+        let res = invoke_sub_agent(&cfg.sub_agents[0], &payload, &cfg, &ws).await;
         assert!(res.ok, "polled invoke failed: {:?}", res.error);
         assert_eq!(res.a2a_state.as_deref(), Some("TASK_STATE_COMPLETED"), "WORKING 을 완료로 오보고하면 안 된다");
         assert!(res.output.contains("REALLY_DONE_NOW"), "폴링 끝에 나온 진짜 결과여야 한다: {}", res.output);
@@ -4719,54 +4953,18 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    #[test]
-    fn remote_a2a_agent_excluded_from_local_vram_conflicts() {
-        let mut cfg = AgentsConfig::default();
-        cfg.main_agent.server.base_url = "http://127.0.0.1:8000/v1".into();
-        cfg.main_agent.server.model_id = "qwen-main".into();
-        let mut sub = SubAgentConfig {
-            id: "remote-a2a".into(),
-            name: "RemoteA2A".into(),
-            role: "Review".into(),
-            execution_mode: ExecutionMode::Auto,
-            ..Default::default()
-        };
-        sub.a2a.transport = "a2a_remote".into();
-        sub.a2a.endpoint_url = "http://127.0.0.1:18790".into();
-        sub.server.base_url = "http://127.0.0.1:8000/v1".into();
-        sub.server.model_id = "qwen-sub".into();
-        cfg.sub_agents.push(sub);
-        assert!(detect_vram_conflicts(&cfg).is_empty());
-    }
 
     #[tokio::test]
-    async fn acquire_if_contested_and_invoke_abort_immediately_on_cancel() {
+    async fn invoke_aborts_immediately_on_cancel() {
         let ws = temp_ws("cancel-prop");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let mut cfg = AgentsConfig::default();
         cfg.enabled = true;
-        cfg.routing_policy.serialize_same_host_different_models = true;
-        cfg.main_agent.server.base_url = "http://127.0.0.1:18899/v1".into();
-        cfg.main_agent.server.model_id = "model-a".into();
-        let sub = SubAgentConfig {
-            id: "sub_cancel".into(),
-            name: "CancelTest".into(),
-            role: "Tester".into(),
-            execution_mode: ExecutionMode::Auto,
-            server: AgentServerConfig {
-                base_url: "http://127.0.0.1:18899/v1".into(),
-                model_id: "model-b".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let sub = always_on("sub_cancel", ExecutionStage::PreProcess, &base, "model-b");
         cfg.sub_agents.push(sub.clone());
-        let sched = HostExecutionScheduler::from_config(&cfg);
-        // Hold the contested host lock.
-        let held = sched.acquire_if_contested("http://127.0.0.1:18899/v1").await;
-        assert!(held.is_some());
 
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let sched2 = sched.clone();
         let ws2 = ws.clone();
         let cfg2 = cfg.clone();
         let h = tokio::spawn(async move {
@@ -4777,8 +4975,9 @@ while ($null -ne ($line = $reader.ReadLine())) {
                 context_summary: String::new(),
                 expected_output_format: "markdown".into(),
                 parent_draft: None,
+                image_paths: Vec::new(),
             };
-            invoke_sub_agent_with_cancel(&sub, &payload, &cfg2, &ws2, &sched2, Some(&rx)).await
+            invoke_sub_agent_with_cancel(&sub, &payload, &cfg2, &ws2, Some(&rx)).await
         });
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         let _ = tx.send(true);
@@ -4789,7 +4988,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         assert!(!res.ok);
         assert_eq!(res.error.as_deref(), Some("cancelled"));
         assert!(!res.fallback_used);
-        drop(held);
+        drop(listener);
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -4839,7 +5038,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let ws = temp_ws("cancel-body");
         let (tx, rx) = tokio::sync::watch::channel(false);
         let h = tokio::spawn(async move {
-            call_agent_server_once(&server, "sys", "user", 30, &ws, Some(&rx)).await
+            call_agent_server_once(&server, "sys", "user", &[], 30, &ws, Some(&rx)).await
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         let _ = tx.send(true);
@@ -4880,7 +5079,6 @@ while ($null -ne ($line = $reader.ReadLine())) {
             ..Default::default()
         };
         cfg.sub_agents.push(sub.clone());
-        let sched = HostExecutionScheduler::from_config(&cfg);
         let payload = TaskPayload {
             task_id: "t1".into(),
             stage: "AUTO".into(),
@@ -4888,11 +5086,12 @@ while ($null -ne ($line = $reader.ReadLine())) {
             context_summary: String::new(),
             expected_output_format: "markdown".into(),
             parent_draft: None,
+            image_paths: Vec::new(),
         };
         let started = Instant::now();
         let res = tokio::time::timeout(
             Duration::from_secs(20),
-            invoke_sub_agent_with_cancel(&sub, &payload, &cfg, &ws, &sched, None),
+            invoke_sub_agent_with_cancel(&sub, &payload, &cfg, &ws, None),
         )
         .await
         .expect("must not block for the server's 7s delay plus retries past a 20s outer bound");

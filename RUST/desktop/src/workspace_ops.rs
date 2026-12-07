@@ -616,12 +616,10 @@ fn index_files(workspace: &str) -> (Arc<Vec<(String, String, u64)>>, bool) {
 
 /// 작업 폴더 전체에서 경로에 `query` 가 든 파일 — 이름이 맞는 것, 짧은 경로 순.
 ///
-/// 화면의 파일 목록은 500개 · 4단계에서 끊긴다. 그 목록만 거르면 있는 파일이 "없음" 이 된다.
+/// 화면의 파일 목록은 현재 폴더만 담는다. 그 목록만 거르면 있는 파일이 "없음" 이 된다.
+/// 빈 검색어는 얕은 경로부터의 파일 목록이다 (`@` 자동완성 · 빠른 열기의 첫 화면).
 pub fn find_files(workspace: &str, query: &str, limit: usize) -> Value {
     let needle = query.trim().replace('\\', "/").to_lowercase();
-    if needle.is_empty() {
-        return json!({ "query": query, "entries": [], "total": 0, "complete": true });
-    }
     let (files, complete) = index_files(workspace);
     let mut hits: Vec<(bool, &(String, String, u64))> = files
         .iter()
@@ -949,22 +947,27 @@ pub fn workspace_file_snapshot(workspace: &str) -> HashMap<String, (u64, u64)> {
             return;
         }
         let Ok(rd) = std::fs::read_dir(dir) else { return };
+        // 이 폴더의 항목을 먼저 다 적고 하위로 내려간다 — 큰 하위 폴더가 상한을 먼저 써 버리면
+        // 탐색기에 보이는 파일의 변경을 놓친다.
+        let mut below = Vec::new();
         for entry in rd.flatten() {
             if snap.len() >= SNAPSHOT_LIMIT {
-                return;
+                break;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let Ok(ft) = entry.file_type() else { continue };
             let p = entry.path();
             if ft.is_dir() {
-                if !is_ignored_dir(&name) {
+                if name != ".git" {
                     let rel = p
                         .strip_prefix(root)
                         .unwrap_or(&p)
                         .to_string_lossy()
                         .replace('\\', "/");
                     snap.insert(format!("d:{rel}"), (0, 0));
-                    scan(root, &p, depth + 1, snap);
+                    if !is_ignored_dir(&name) {
+                        below.push(p);
+                    }
                 }
             } else if ft.is_file() {
                 let rel = p
@@ -983,6 +986,9 @@ pub fn workspace_file_snapshot(workspace: &str) -> HashMap<String, (u64, u64)> {
                 snap.insert(rel, (size, mtime));
             }
         }
+        for p in below {
+            scan(root, &p, depth + 1, snap);
+        }
     }
     scan(root, root, 0, &mut snap);
     snap
@@ -994,10 +1000,9 @@ pub fn workspace_file_snapshot(workspace: &str) -> HashMap<String, (u64, u64)> {
 /// 작업 폴더 밖 경로(드물게 이름 대소문자가 다른 경우 등)는 놓치지 않도록 관련 있다고 본다.
 pub fn is_watch_relevant(root: &Path, path: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(root) else { return true };
-    !rel.components().any(|c| match c {
-        std::path::Component::Normal(name) => is_ignored_dir(&name.to_string_lossy()),
-        _ => false,
-    })
+    let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    // `.git` 은 탐색기에 없다. 나머지 제외 폴더는 폴더 자체는 보이므로 그 *아래* 변경만 버린다.
+    !parts.iter().any(|p| p == ".git") && !parts.iter().rev().skip(1).any(|p| is_ignored_dir(p))
 }
 
 /// 이벤트가 오면 이만큼 조용해질 때까지 기다렸다가 한 번만 다시 본다.
@@ -1200,7 +1205,8 @@ mod tests {
         let many = find_files(ws, ".txt", 5);
         assert_eq!(many["entries"].as_array().unwrap().len(), 5);
         assert_eq!(many["total"], 601);
-        assert_eq!(find_files(ws, "  ", 5)["total"], 0);
+        let all = find_files(ws, "  ", 5);
+        assert_eq!(all["entries"].as_array().unwrap().len(), 5, "빈 검색어도 파일을 보여 준다");
         std::fs::remove_dir_all(&base).ok();
     }
 
