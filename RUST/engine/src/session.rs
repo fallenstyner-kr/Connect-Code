@@ -1035,16 +1035,33 @@ fn lowercase_match_char_index(text: &str, query_lower: &str) -> Option<usize> {
     })
 }
 
-/// 압축이 만든 요약 머리말을 걷어낸 사용자 글 — `archived` 없이 압축된 예전 세션용. 보일 글이 없으면 `None`.
+/// 압축 요약 머리말 · 동적 `<system-reminder>` · `PRE_PROCESS` 서브 에이전트 주입 블록을 걷어낸
+/// 순수 사용자 입력 글 — 화면 복원(`restoreMessages`) · 자동 제목 · 대화 검색 · Markdown 내보내기용.
+/// 모델 컨텍스트(`conv["messages"]` · `load_history`)는 원본 그대로 유지한다. 보일 글이 없으면 `None`.
 fn without_compaction_preamble(text: &str) -> Option<&str> {
-    let rest = if let Some(original) = text.strip_prefix(crate::p9_runtime::LATEST_ANCHOR_PREFIX) {
+    let mut rest = if let Some(original) = text.strip_prefix(crate::p9_runtime::LATEST_ANCHOR_PREFIX) {
         original
     } else if text.starts_with(crate::p9_runtime::ANCHOR_PREFIX.trim_end()) {
         text.split_once("\n\n---\n")?.1
     } else {
-        return Some(text);
+        text
     };
-    let rest = rest.split("\n\n<system-reminder>").next().unwrap_or(rest).trim();
+    rest = rest.trim_start();
+    // `attach_turn_reminders_to_user_prompt` 가 앞에 붙인 `<system-reminder>...</system-reminder>` 제거
+    while let Some(after_open) = rest.strip_prefix("<system-reminder>") {
+        if let Some((_, tail)) = after_open.split_once("</system-reminder>") {
+            rest = tail.trim_start();
+        } else {
+            break;
+        }
+    }
+    // 뒤에 붙은 `<system-reminder>` 및 `[Sub-Agent Pre-Process Results]` 블록 제거 (UX-002)
+    rest = rest.split("\n\n<system-reminder>").next().unwrap_or(rest);
+    rest = rest.split("\n\n[Sub-Agent Pre-Process Results]\n").next().unwrap_or(rest);
+    if rest.starts_with("[Sub-Agent Pre-Process Results]\n") || rest == "[Sub-Agent Pre-Process Results]" {
+        return None;
+    }
+    let rest = rest.trim();
     (!rest.is_empty()).then_some(rest)
 }
 
@@ -1463,12 +1480,18 @@ pub fn export_markdown(record: &Value) -> String {
         .map(|ms| {
             ms.iter()
                 .filter(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
-                .map(|m| {
-                    format!(
-                        "## {}\n\n{}",
-                        m.get("role").and_then(|v| v.as_str()).unwrap_or(""),
-                        m.get("content").and_then(|v| v.as_str()).unwrap_or("")
-                    )
+                .filter_map(|m| {
+                    let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let shown = if role == "user" {
+                        if is_internal_synthetic_prompt(raw.trim()) {
+                            return None;
+                        }
+                        without_compaction_preamble(raw)?
+                    } else {
+                        raw
+                    };
+                    Some(format!("## {role}\n\n{shown}"))
                 })
                 .collect()
         })
@@ -2154,5 +2177,48 @@ mod qa35_archive_tests {
         assert_eq!(lowercase_match_char_index("İstanbul hello", "hello"), Some(9));
         assert_eq!(lowercase_match_char_index("abc", "zzz"), None);
         assert_eq!(lowercase_match_char_index("Hello World", "world"), Some(6));
+    }
+
+    #[test]
+    fn pre_process_sub_agent_and_system_reminder_blocks_are_hidden_from_display_title_search_and_markdown_export() {
+        let dir = std::env::temp_dir().join(format!("cc-ux002-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let injected_user = "<system-reminder>\n[SecondBrain] secret_internal_fact\n</system-reminder>\n\n로그인 버그를 고쳐줘\n\n[Sub-Agent Pre-Process Results]\n### [Sub-Agent Fallback Notice: 도우미 (helper) failed — empty] The main agent must handle this part directly.";
+        let store = json!({
+            "active": "c1",
+            "conversations": [{
+                "id": "c1",
+                "createdAt": "1700000000",
+                "updatedAt": "1700000001",
+                "messages": [
+                    { "role": "user", "content": injected_user },
+                    { "role": "assistant", "content": "수정했습니다." }
+                ]
+            }]
+        });
+        std::fs::write(&file, store.to_string()).unwrap();
+
+        // 1. UI 복원용 메시지는 순수 사용자 입력만 보여야 한다
+        let shown = active_display_messages(&file);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0]["content"], "로그인 버그를 고쳐줘");
+        // 2. 자동 대화 제목도 내부 태그 없이 깨끗해야 한다
+        assert_eq!(active_conversation_title(&file).as_deref(), Some("로그인 버그를 고쳐줘"));
+        // 3. 검색은 내부 서브에이전트/리마인더 문자열에 거짓 매칭되지 않아야 한다
+        assert!(search_conversations(&file, "Fallback Notice").is_empty());
+        assert!(search_conversations(&file, "secret_internal_fact").is_empty());
+        assert_eq!(search_conversations(&file, "로그인 버그").len(), 1);
+        // 4. Markdown 내보내기에서도 내부 주입 블록은 숨겨야 한다
+        let rec = export_record(&file).unwrap();
+        let md = export_markdown(&rec);
+        assert!(md.contains("## user\n\n로그인 버그를 고쳐줘"), "{md}");
+        assert!(!md.contains("Sub-Agent Pre-Process Results"), "{md}");
+        assert!(!md.contains("system-reminder"), "{md}");
+        // 5. 그러나 LLM 컨텍스트(원본 messages 저장소)에는 원본 주입 블록이 그대로 보존되어야 한다
+        let saved = read_store(&file);
+        let hist = saved["conversations"][0]["messages"].as_array().unwrap();
+        assert!(hist[0]["content"].as_str().unwrap().contains("[Sub-Agent Pre-Process Results]"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

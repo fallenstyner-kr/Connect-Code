@@ -184,9 +184,12 @@
       "body.vscode-light .connect-diff-row-add{background:rgba(34,197,94,.2)}body.vscode-light .connect-diff-row-del{background:rgba(239,68,68,.18)}" +
       "body.vscode-light .connect-diff-row-add .connect-diff-op{color:#15803d}body.vscode-light .connect-diff-row-del .connect-diff-op{color:#b91c1c}" +
       "body.vscode-light .connect-kpi-val{color:#0b4f49}" +
-      /* 하단 내장 터미널 드로어 */
-      ".connect-term-drawer{display:none;flex-direction:column;height:220px;min-height:130px;max-height:50vh;border-top:2px solid var(--accent,#28b6a6);background:var(--surface-sunken,#0d1015);color:var(--text);flex:0 0 auto}" +
+      /* 하단 내장 터미널 드로어 + 높이 드래그 리사이저(UX-005) */
+      ".connect-term-drawer{display:none;flex-direction:column;height:220px;min-height:130px;max-height:68vh;border-top:2px solid var(--accent,#28b6a6);background:var(--surface-sunken,#0d1015);color:var(--text);flex:0 0 auto;position:relative}" +
       ".connect-term-drawer.is-open{display:flex}" +
+      ".connect-term-resizer{height:7px;flex:0 0 7px;cursor:ns-resize;background:var(--panel-2);display:flex;align-items:center;justify-content:center;user-select:none;touch-action:none;outline:none}" +
+      ".connect-term-resizer::after{content:'';width:38px;height:2.5px;border-radius:2px;background:var(--muted,#6e7681);opacity:.55;transition:background .15s,opacity .15s}" +
+      ".connect-term-resizer:hover::after,.connect-term-resizer:focus-visible::after,.connect-term-resizer.is-dragging::after{background:var(--accent,#28b6a6);opacity:1}" +
       ".connect-term-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px;background:var(--panel-2);border-bottom:1px solid var(--line);font-size:12px;font-weight:600}" +
       ".connect-term-out{flex:1 1 auto;min-height:0;overflow-y:auto;padding:8px 10px;font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word}" +
       ".connect-term-form{display:flex;align-items:center;gap:6px;padding:6px 10px;border-top:1px solid var(--line);background:var(--panel)}" +
@@ -447,7 +450,7 @@
     sqSpin.appendChild(el("span", { class: "connect-enh-sq-dot d3" }));
     sqSpin.appendChild(el("span", { class: "connect-enh-sq-dot d4" }));
     runChip.appendChild(sqSpin);
-    runChip.appendChild(el("span", { id: "connectEnhRunText", class: "connect-enh-run-text" }, "Running"));
+    runChip.appendChild(el("span", { id: "connectEnhRunText", class: "connect-enh-run-text" }, ko ? "실행 중" : "Running"));
     toolbar.appendChild(runChip);
 
     // 2) B-1: Undo / Redo / Diff 버튼
@@ -756,6 +759,42 @@
   var acMode = null; // "slash" | "file"
   var acTokenStart = 0;
 
+  var ZERO_ARG_SLASH = {
+    "/status": 1, "/compact": 1, "/undo": 1, "/redo": 1, "/new": 1, "/help": 1, "/version": 1
+  };
+  var SLASH_KO_DESC = {
+    "/autopilot": "자율 실행 (계획 분해 + 목표 실행 + 검증)",
+    "/plan-execute": "계획을 단계별로 분해해 도구로 실행",
+    "/goal": "목표 달성까지 도구 호출 및 완료 검증 반복",
+    "/ralph": "/goal 별칭 — 목표 달성까지 반복 실행",
+    "/multi-edit": "다중 파일 병렬 편집 및 완료 검증",
+    "/ultrawork": "고강도 심층 실행 및 검증 워크플로",
+    "/ponytail": "최소 변경(Minimal-diff) 실행 및 검증",
+    "/omc-agents": "OMC 에이전트 카탈로그 조회 (list | category | tier)",
+    "/hooks": "훅 라이프사이클 및 작업 폴더 훅·MCP 승인 (pending | trust | untrust)",
+    "/ccg": "다중 어드바이저 합의 질의 (/ccg <목록> <질문>)",
+    "/skill": "스킬 카탈로그 조회 및 생성 스킬 관리",
+    "/undo": "직전 AI 파일 변경 되돌리기 (/undo [--skip | --force])",
+    "/redo": "되돌린 파일 변경 다시 적용",
+    "/new": "현재 작업 폴더에서 새 대화 시작",
+    "/rename": "현재 대화 이름 변경 (/rename <새 제목>)",
+    "/storage": "공용 데이터 폴더 및 작업공간 저장소 상태 조회",
+    "/addons": "Claude Code 호환 애드온·MCP·스킬·명령 관리",
+    "/plugin": "Claude Code 플러그인 및 마켓플레이스 관리",
+    "/agent-manager": "멀티에이전트 관리 상태 조회 (status | list | validate)",
+    "/agents-config": "/agent-manager 별칭 (status | list | validate)",
+    "/compact": "대화 컨텍스트 메모리 즉시 요약·압축",
+    "/help": "사용 가능한 슬래시 명령 목록 보기",
+    "/status": "현재 모델·서버·모드·권한·작업 폴더 상태 보기",
+    "/version": "엔진 버전 정보 보기"
+  };
+  function slashDescForUi(cmd) {
+    if (!cmd) return "";
+    var name = String(cmd.name || "");
+    if (ko && SLASH_KO_DESC[name]) return SLASH_KO_DESC[name];
+    return cmd.description || "";
+  }
+
   function ensureAcPopup() {
     if (acPopup) return acPopup;
     ensureEnhancementStyle();
@@ -842,7 +881,7 @@
         acItems = cmds.filter(function (c) {
           return String(c.name || "").toLowerCase().indexOf(q) === 0;
         }).slice(0, 10).map(function (c) {
-          return { label: c.name, desc: c.description || "", insertText: c.name + " " };
+          return { label: c.name, desc: slashDescForUi(c), insertText: c.name + " " };
         });
         acIndex = 0;
         renderAcPopup(inp);
@@ -884,6 +923,15 @@
         acIndex = (acIndex - 1 + acItems.length) % acItems.length;
         renderAcPopup(inp);
       } else if (ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) {
+        // 인자 없이 즉시 실행하는 슬래시 명령(/status, /compact, /undo, /redo 등)을 이미 완성해 친 뒤
+        // Enter 를 누른 경우에는 팝업만 닫고 바로 전송되게 한다(Tab 은 기존처럼 공백 완성 유지).
+        if (ev.key === "Enter" && acMode === "slash") {
+          var exactCmd = String(inp.value || "").trim().toLowerCase();
+          if (ZERO_ARG_SLASH[exactCmd]) {
+            closeAcPopup();
+            return;
+          }
+        }
         ev.preventDefault();
         ev.stopPropagation();
         applyAcItem(inp, acItems[acIndex]);
@@ -1487,6 +1535,16 @@
         okBtn.disabled = true;
         pendingNameOp = { op: opts.op, input: input, okBtn: okBtn, errorEl: errorEl };
         var sent = typeof opts.onSubmit === "function" ? opts.onSubmit(val) : true;
+        // 글을 돌려주면 입력이 잘못된 것 — 창을 열어 둔 채 사유를 보인다. 예전엔 이름을 비우고
+        // [만들기]를 누르면 아무 말 없이 창이 닫혀, 만들어진 줄 알았다 (37차 QA BUG-1210-008).
+        if (typeof sent === "string") {
+          pendingNameOp = null;
+          okBtn.disabled = false;
+          errorEl.textContent = sent;
+          errorEl.style.display = "block";
+          try { input.focus(); } catch (_f) {}
+          return;
+        }
         if (sent === false) { pendingNameOp = null; okBtn.disabled = false; I.closeModal(); }
         return;
       }
@@ -1523,7 +1581,12 @@
       op: kind === "dir" ? "createDir" : "createFile",
       onSubmit: function (name) {
         var trimmed = String(name || "").trim();
-        if (!trimmed) return false;
+        // 비었거나 폴더 경로만 남았다(`src/`) — 만들 이름이 없다.
+        if (!trimmed || /[\/\\]$/.test(trimmed)) {
+          return kind === "dir"
+            ? (ko ? "만들 폴더 이름을 입력하세요." : "Enter a folder name.")
+            : (ko ? "만들 파일 이름을 입력하세요." : "Enter a file name.");
+        }
         return post({
           type: kind === "dir" ? "desktop:createDir" : "desktop:createFile",
           path: trimmed,
@@ -2511,7 +2574,11 @@
       cpSel.appendChild(el("option", { value: "" }, ko ? "(기록된 체크포인트 없음)" : "(No checkpoints)"));
     } else {
       cps.forEach(function (cp, idx) {
-        var label = "#" + (cps.length - idx) + " · " + (cp.fileCount || 0) + (ko ? "개 파일" : " files") + " (" + (cp.status || "") + ")";
+        var rawSt = String(cp.status || "");
+        var stText = ko
+          ? (rawSt === "committed" ? "기록됨" : (rawSt === "open" ? "진행 중" : rawSt))
+          : rawSt;
+        var label = "#" + (cps.length - idx) + " · " + (cp.fileCount || 0) + (ko ? "개 파일" : " files") + (stText ? (" (" + stText + ")") : "");
         var opt = el("option", { value: cp.id }, label);
         if (cp.id === report.checkpointId) opt.selected = true;
         cpSel.appendChild(opt);
@@ -2639,6 +2706,85 @@
     ensureEnhancementStyle();
 
     var drawer = el("section", { class: "connect-term-drawer", id: "connectEnhTermDrawer" });
+    var resizerLabel = function () {
+      return ko
+        ? "터미널 높이 조절 (드래그, 더블클릭 초기화, 위/아래 화살표)"
+        : "Resize terminal height (drag, double-click to reset, Up/Down arrows)";
+    };
+    var resizer = el("div", {
+      class: "connect-term-resizer",
+      id: "connectEnhTermResizer",
+      role: "separator",
+      "aria-orientation": "horizontal",
+      tabindex: "0",
+      "aria-valuemin": "130",
+      title: resizerLabel(),
+      "aria-label": resizerLabel()
+    });
+    function clampTermHeight(px) {
+      var maxH = Math.max(160, Math.floor((window.innerHeight || 720) * 0.68));
+      var n = Math.round(Number(px) || 220);
+      return Math.max(130, Math.min(maxH, n));
+    }
+    function applyTermHeight(px, persist) {
+      var h = clampTermHeight(px);
+      state.terminalHeight = h;
+      drawer.style.height = h + "px";
+      resizer.setAttribute("aria-valuenow", String(h));
+      resizer.setAttribute("aria-valuemax", String(Math.max(160, Math.floor((window.innerHeight || 720) * 0.68))));
+      if (persist) {
+        try { window.localStorage.setItem("connectEnhTermHeight", String(h)); } catch (_) {}
+      }
+    }
+    var savedTermH = 220;
+    try {
+      var rawH = Number(window.localStorage.getItem("connectEnhTermHeight"));
+      if (rawH >= 130) savedTermH = rawH;
+    } catch (_) {}
+    applyTermHeight(savedTermH, false);
+
+    resizer.addEventListener("mousedown", function (ev) {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      var startY = ev.clientY;
+      var startH = drawer.getBoundingClientRect().height || state.terminalHeight || 220;
+      resizer.classList.add("is-dragging");
+      function onMove(me) {
+        var delta = startY - me.clientY;
+        applyTermHeight(startH + delta, false);
+      }
+      function onUp() {
+        resizer.classList.remove("is-dragging");
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+        applyTermHeight(state.terminalHeight || 220, true);
+      }
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+    });
+    resizer.addEventListener("dblclick", function () {
+      applyTermHeight(220, true);
+    });
+    resizer.addEventListener("keydown", function (ev) {
+      var cur = state.terminalHeight || 220;
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        applyTermHeight(cur + 24, true);
+      } else if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        applyTermHeight(cur - 24, true);
+      } else if (ev.key === "Home") {
+        ev.preventDefault();
+        applyTermHeight(130, true);
+      } else if (ev.key === "End") {
+        ev.preventDefault();
+        applyTermHeight(9999, true);
+      }
+    });
+    window.addEventListener("resize", function () {
+      if (state.terminalHeight) applyTermHeight(state.terminalHeight, false);
+    });
+
     var head = el("div", { class: "connect-term-head" });
     var titleSpan = el("span", {}, ko ? ">_ 작업 폴더 내장 터미널 (PowerShell)" : ">_ Integrated Terminal");
     head.appendChild(titleSpan);
@@ -2691,7 +2837,7 @@
     termIn = textInput("");
     termIn.placeholder = ko ? "명령 입력 후 Enter (↑/↓ 이전 명령)" : "Type command and press Enter";
     var runBtn = el("button", { type: "submit", class: "connect-desktop-btn primary", style: "min-height:30px;padding:4px 12px;font-size:12px" }, ko ? "실행" : "Run");
-    termRefs = { titleSpan: titleSpan, askFixBtn: termAskFixBtn, clearBtn: clearBtn, runBtn: runBtn };
+    termRefs = { titleSpan: titleSpan, askFixBtn: termAskFixBtn, clearBtn: clearBtn, runBtn: runBtn, resizer: resizer };
     form.appendChild(termIn);
     form.appendChild(runBtn);
 
@@ -2730,6 +2876,7 @@
       post({ type: "desktop:runTerminalCmd", command: cmd });
     });
 
+    drawer.appendChild(resizer);
     drawer.appendChild(head);
     drawer.appendChild(termOut);
     drawer.appendChild(form);
@@ -2887,7 +3034,7 @@
     ];
     (state.slashCommands || []).forEach(function (c) {
       baseActions.push({
-        title: c.name + " — " + (c.description || ""),
+        title: c.name + " — " + slashDescForUi(c),
         kbd: "slash",
         run: function () {
           var inp = document.getElementById("input");
@@ -2944,22 +3091,36 @@
     input.focus();
   }
 
+  function hasBlockingModalOpen() {
+    var dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]:not(.connect-cmd-box)');
+    for (var i = 0; i < dialogs.length; i++) {
+      if (dialogs[i].offsetParent !== null) return true;
+    }
+    var am = document.querySelector(".cc-am-backdrop.is-open");
+    if (am && am.offsetParent !== null) return true;
+    return false;
+  }
+
   // 전역 단축키 (Ctrl+K, Ctrl+Shift+P, Ctrl+P, Ctrl+`, Ctrl+Shift+F)
   document.addEventListener("keydown", function (ev) {
     var k = String(ev.key || "").toLowerCase();
-    if ((ev.ctrlKey || ev.metaKey) && k === "k") {
+    if (!(ev.ctrlKey || ev.metaKey)) return;
+    if ((k === "k" || k === "p" || k === "f" || ev.key === "`" || ev.code === "Backquote") && hasBlockingModalOpen()) {
+      return;
+    }
+    if (k === "k") {
       ev.preventDefault();
       openCommandPalette("commands");
-    } else if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && k === "p") {
+    } else if (ev.shiftKey && k === "p") {
       ev.preventDefault();
       openCommandPalette("commands");
-    } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && k === "p") {
+    } else if (!ev.shiftKey && k === "p") {
       ev.preventDefault();
       openCommandPalette("files");
-    } else if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && k === "f") {
+    } else if (ev.shiftKey && k === "f") {
       ev.preventDefault();
       if (searchPaneDom) { searchPaneDom.tSearch.click(); searchPaneDom.sIn.focus(); }
-    } else if ((ev.ctrlKey || ev.metaKey) && (ev.key === "`" || ev.code === "Backquote")) {
+    } else if (ev.key === "`" || ev.code === "Backquote") {
       ev.preventDefault();
       toggleTerminalDrawer();
     }
@@ -3653,13 +3814,14 @@
     state.isRunning = Boolean(running);
     var chip = document.getElementById("connectEnhRunningChip");
     var txt = document.getElementById("connectEnhRunText");
+    var runLabel = ko ? "실행 중" : "Running";
+    if (txt) {
+      var qn = state.isRunning ? (state.pendingQueue || []).length : 0;
+      txt.textContent = qn > 0 ? (runLabel + " (" + qn + ")") : runLabel;
+    }
     if (!chip) return;
     if (state.isRunning) {
       chip.classList.add("is-running");
-      if (txt) {
-        var qn = (state.pendingQueue || []).length;
-        txt.textContent = qn > 0 ? ("Running (" + qn + ")") : "Running";
-      }
     } else {
       chip.classList.remove("is-running");
     }
@@ -3673,14 +3835,25 @@
       setRunningIndicator(false);
     } else if (t.closest("#sendButton")) {
       var inp = document.getElementById("input");
-      if (inp && inp.value && inp.value.trim()) setRunningIndicator(true);
+      if (inp && inp.value && inp.value.trim()) {
+        setTimeout(function () {
+          var after = document.getElementById("input");
+          if (after && !after.value.trim()) setRunningIndicator(true);
+        }, 0);
+      }
     }
   }, true);
 
   document.addEventListener("keydown", function (ev) {
     var t = ev.target;
     if (t && t.id === "input" && ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
-      if (t.value && t.value.trim()) setRunningIndicator(true);
+      if (acPopup && acPopup.classList.contains("is-open")) return;
+      if (t.value && t.value.trim()) {
+        setTimeout(function () {
+          var after = document.getElementById("input");
+          if (after && !after.value.trim()) setRunningIndicator(true);
+        }, 0);
+      }
     }
   }, true);
 
@@ -3769,6 +3942,7 @@
       if (rcEl) {
         rcEl.title = ko ? "AI 응답 및 명령 실행 중" : "Running AI task";
       }
+      setRunningIndicator(state.isRunning);
     }
     enhanceRegenButtons(true);
     if (explorerEnhRefs) {
@@ -3784,6 +3958,13 @@
       termRefs.askFixBtn.textContent = ko ? "🤖 AI에게 오류 수정 요청" : "🤖 Ask AI to Fix Error";
       termRefs.clearBtn.textContent = ko ? "지우기" : "Clear";
       termRefs.runBtn.textContent = ko ? "실행" : "Run";
+      if (termRefs.resizer) {
+        var rLbl = ko
+          ? "터미널 높이 조절 (드래그, 더블클릭 초기화, 위/아래 화살표)"
+          : "Resize terminal height (drag, double-click to reset, Up/Down arrows)";
+        termRefs.resizer.title = rLbl;
+        termRefs.resizer.setAttribute("aria-label", rLbl);
+      }
       if (termIn) termIn.placeholder = ko ? "명령 입력 후 Enter (↑/↓ 이전 명령)" : "Type command and press Enter";
     }
     renderConnectionChip();

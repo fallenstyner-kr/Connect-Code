@@ -147,15 +147,21 @@ pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
+    let _ = std::fs::remove_file(&tmp_path);
     let write_result = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         use std::io::Write;
         f.write_all(bytes)?;
         f.sync_all()?;

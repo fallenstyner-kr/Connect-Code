@@ -144,6 +144,9 @@ fn is_reserved_windows_name(name: &str) -> bool {
     )
 }
 
+/// 파일 · 폴더 이름 한 마디의 길이 한도 (NTFS · 대부분의 리눅스 파일 시스템 공통, UTF-16 단위).
+const MAX_NAME_UNITS: usize = 255;
+
 /// 새로 만들거나 바꿀 이름의 모든 마디를 검사한다 — 만들기와 이름 바꾸기가 같은 규칙을 쓴다.
 ///
 /// 어긋난 이름(`NUL` · `a.` 등)의 파일은 탐색기와 대부분의 도구가 열거나 지우지 못한다(BUG-004).
@@ -152,6 +155,14 @@ fn validate_new_name(path: &str) -> Result<(), String> {
         let drive = seg.len() == 2 && seg.as_bytes()[0].is_ascii_alphabetic() && seg.as_bytes()[1] == b':';
         if drive {
             continue;
+        }
+        // 파일 시스템의 마디 길이 한도(UTF-16 255자). 넘으면 OS 가 "os error 123" 원문을 돌려줬다 (37차 QA BUG-1210-008).
+        if seg.encode_utf16().count() > MAX_NAME_UNITS {
+            let head: String = seg.chars().take(30).collect();
+            return Err(tr!(
+                "이름이 너무 깁니다 — 한 이름은 {MAX_NAME_UNITS}자까지 쓸 수 있습니다: {head}…",
+                "The name is too long — a single name can have at most {MAX_NAME_UNITS} characters: {head}…"
+            ));
         }
         if seg.contains(':') {
             return Err(tr!("잘못된 경로 구분자가 포함되어 있습니다: {seg}", "Invalid path separator: {seg}"));
@@ -1263,6 +1274,21 @@ mod tests {
         assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name() == "A.txt"));
         rename_workspace_entry(ws, "A.txt", "console.txt").unwrap();
         assert!(dir.join("console.txt").is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 37차 QA BUG-1210-008: 너무 긴 이름은 OS 원문 오류("os error 123") 대신 길이 한도를 말한다.
+    #[test]
+    fn a_too_long_name_is_explained_instead_of_an_os_error() {
+        let dir = temp_folder("long-name");
+        let ws = dir.to_str().unwrap();
+        let long = format!("{}.txt", "가".repeat(260));
+        let err = create_workspace_file(ws, &long, "").unwrap_err();
+        assert!(!err.contains("os error"), "{err}");
+        assert!(err.contains("255"), "{err}");
+        assert!(create_workspace_dir(ws, &format!("sub/{}", "a".repeat(256))).is_err());
+        // 한도 안의 긴 이름은 된다.
+        create_workspace_file(ws, &format!("{}.txt", "b".repeat(200)), "").unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 

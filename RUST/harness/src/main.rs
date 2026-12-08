@@ -565,7 +565,7 @@ fn test_render_details(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
     check(
         &mut failed,
         "tool card shows command / exit code / stdout / stderr",
-        shell.contains("ls") && shell.contains("boom") && shell.contains("out.txt") && shell.contains("Exit: 1"),
+        shell.contains("ls") && shell.contains("boom") && shell.contains("out.txt") && (shell.contains("Exit: 1") || shell.contains("종료 코드: 1")),
         Some(shell.clone()),
     );
 

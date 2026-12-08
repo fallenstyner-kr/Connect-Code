@@ -648,10 +648,15 @@
         '<div class="cc-am-field">' +
         '  <span class="cc-am-label">' + esc(ko ? "API Key 참조 (JSON에는 키체인/환경변수 참조만 저장)" : "API Key Ref (Keychain / env:VAR only)") + '</span>' +
         '  <input class="cc-am-input" id="ccAmKeyRef" type="text" placeholder="' + esc(ko ? "keychain:agent_id 또는 env:OPENAI_API_KEY (로컬은 비움)" : "keychain:agent_id or env:OPENAI_API_KEY (empty for local)") + '" value="' + esc(srv.api_key_ref || "") + '"/>' +
-        '  <div class="cc-am-row" style="margin-top:4px">' +
-        '    <input class="cc-am-input" id="ccAmKeyRaw" type="password" placeholder="' + esc(ko ? "새 API 키 입력 (키체인 저장)" : "Enter API key & Save Secret") + '"/>' +
+        // 비밀번호 칸은 <form> 안에 둔다 — 밖에 두면 브라우저가 그릴 때마다 "[DOM] Password field is not
+        // contained in a form" 콘솔 메시지를 남기고, 그 메시지가 이 칸을 붙잡아 다시 그린 패널 한 벌
+        // (약 400 노드)이 계속 남았다 (37차 QA BUG-1210-004).
+        // 숨긴 사용자 이름 칸 — 없으면 "Password forms should have ... username fields" 안내가 같은 식으로 붙잡는다.
+        '  <form class="cc-am-row" id="ccAmKeyForm" autocomplete="off" style="margin:4px 0 0 0">' +
+        '    <input type="text" autocomplete="username" value="connect-code-agent" tabindex="-1" aria-hidden="true" style="display:none"/>' +
+        '    <input class="cc-am-input" id="ccAmKeyRaw" type="password" autocomplete="new-password" placeholder="' + esc(ko ? "새 API 키 입력 (키체인 저장)" : "Enter API key & Save Secret") + '"/>' +
         '    <button type="button" class="cc-am-btn" id="ccAmSaveSecretBtn" style="white-space:nowrap">🔐 ' + esc(ko ? "키체인 저장" : "Save Secret") + '</button>' +
-        '  </div>' +
+        '  </form>' +
         '</div>' +
         '<div class="cc-am-field">' +
         '  <span class="cc-am-label">Model ID</span>' +
@@ -1222,6 +1227,12 @@
       var rawVal = kraw.value.trim();
       postHost({ type: "agentManager:saveSecret", agentId: agent.id, apiKey: rawVal });
       kraw.value = "";
+    });
+    // 키 칸에서 Enter 는 [키체인 저장] 과 같다 — 폼 제출(페이지 이동)은 막는다.
+    var keyForm = bd.querySelector("#ccAmKeyForm");
+    if (keyForm) keyForm.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      if (saveSecBtn && kraw && kraw.value.trim()) saveSecBtn.click();
     });
     if (msel && minp) {
       msel.addEventListener("change", function () {

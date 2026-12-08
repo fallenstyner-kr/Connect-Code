@@ -107,6 +107,36 @@ pub fn pending_message_files(control_file: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// `--daemon` 종료 요청(`{"shutdown":true}` 또는 `{"command":"shutdown"}`)인가.
+pub fn is_shutdown_message(msg: &serde_json::Value) -> bool {
+    msg["shutdown"].as_bool() == Some(true) || msg["command"].as_str() == Some("shutdown")
+}
+
+/// 꺼낸 종료 요청을 조종 파일별로 기억한다. inbox 는 꺼내면 지워지므로, 실행 중의 읽기 경로
+/// (승인·질문 대기, 도구 사이 drain)가 종료 요청을 꺼내면 여기에 남겨야 유휴 루프가 안다 —
+/// 예전엔 프롬프트만 해석하고 버려 데몬이 끝나지 않았다 (37차 QA BUG-1210-003).
+/// 시험이 같은 프로세스에서 여러 데몬을 돌리므로 전역 플래그가 아니라 경로별로 둔다.
+fn shutdown_requests() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+pub fn note_shutdown_request(control_file: &Path) {
+    if let Ok(mut set) = shutdown_requests().lock() {
+        set.insert(control_file.to_path_buf());
+    }
+}
+
+/// 종료 요청이 와 있는가(지우지 않는다).
+pub fn shutdown_requested(control_file: &Path) -> bool {
+    shutdown_requests().lock().map(|set| set.contains(control_file)).unwrap_or(false)
+}
+
+/// 종료 요청을 꺼낸다(있었으면 true, 기억에서 지운다).
+pub fn take_shutdown_request(control_file: &Path) -> bool {
+    shutdown_requests().lock().map(|mut set| set.remove(control_file)).unwrap_or(false)
+}
+
 /// 조종 inbox(와 조종 파일 자체)에 `abort-redirect` 신호가 들어왔는지 비파괴로 확인한다(일반 queue/inject 는 건드리지 않는다, `R-02`).
 pub fn has_pending_abort(control_file: &Path) -> bool {
     for p in pending_message_files(control_file) {

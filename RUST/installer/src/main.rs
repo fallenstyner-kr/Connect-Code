@@ -1804,12 +1804,22 @@ mod win_gui {
 
 #[cfg(windows)]
 fn attach_parent_console() {
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const INVALID_HANDLE_VALUE: isize = -1;
     extern "system" {
         fn AttachConsole(dwProcessId: u32) -> i32;
+        fn GetStdHandle(nStdHandle: u32) -> isize;
     }
-    // SAFETY: 부모 콘솔에 붙는 호출 — 콘솔이 없으면 실패하고 아무 일도 없다.
+    // SAFETY: 리다이렉트된 파이프·파일 핸들이 이미 있으면 덮어쓰지 않고, 없을 때만 부모 콘솔에 붙는다.
     unsafe {
-        let _ = AttachConsole(0xFFFF_FFFF);
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let err = GetStdHandle(STD_ERROR_HANDLE);
+        let has_out = out != 0 && out != INVALID_HANDLE_VALUE;
+        let has_err = err != 0 && err != INVALID_HANDLE_VALUE;
+        if !has_out && !has_err {
+            let _ = AttachConsole(0xFFFF_FFFF);
+        }
     }
 }
 
@@ -1828,7 +1838,7 @@ fn main() {
         Ok(o) => o,
         Err(e) => {
             attach_parent_console();
-            eprintln!("connect-installer error: {e}");
+            let _ = writeln!(std::io::stderr(), "connect-installer error: {e}");
             std::process::exit(2);
         }
     };
@@ -1836,7 +1846,8 @@ fn main() {
     match &opts.action {
         Action::Help => {
             attach_parent_console();
-            println!(
+            let _ = writeln!(
+                std::io::stdout(),
                 "Connect Code Installer v{APP_VERSION}\n\n\
                  Usage:\n  \
                  connect-installer --pack --stub <installer.exe> --source <dir> --out <setup.exe>\n  \

@@ -524,6 +524,11 @@
     return i18n[key] || fallback;
   }
 
+  /** `tt` + `{name}` 자리 채우기. */
+  function ttFill(key, fallback, values) {
+    return Object.entries(values || {}).reduce((out, [name, value]) => out.split(`{${name}}`).join(String(value)), tt(key, fallback));
+  }
+
   /**
    * 출력 줄의 앞머리 — 영어 화면은 "Output: ", 한국어 화면은 붙이지 않는다 (36차 QA: 한국어 문장 앞에
    * 영어 "Output:" 이 붙어 어색했다). 사전에 키가 **있으면** 빈 글이어도 그대로 쓴다 — `tt()` 는 빈 글을
@@ -1260,7 +1265,7 @@
   }
 
   function appendInputWarning(message) {
-    appendTaskEntry("Input option unavailable", {
+    appendTaskEntry(tt("card.inputOptionUnavailable", "Input option unavailable"), {
       key: `input-warning-${Date.now()}`,
       status: "warning",
       kind: "user-message"
@@ -1966,13 +1971,14 @@
       <button type="button" class="continue-button">Continue</button>
     `;
     action.querySelector(".continue-text").textContent = `${outPrefix()}${reason}`;
+    action.querySelector(".continue-button").textContent = tt("continue.button", "Continue");
     action.querySelector(".continue-button").addEventListener("click", () => {
       ConnectMessaging.post("continuationResume", {
         value: event.continuationPrompt,
         model: modelSelect.value
       });
       action.querySelector(".continue-button").disabled = true;
-      action.querySelector(".continue-button").textContent = "Queued";
+      action.querySelector(".continue-button").textContent = tt("continue.queued", "Queued");
     });
     continueShownByTask.set(taskId, action);
     outputSequenceEl.appendChild(action);
@@ -1981,26 +1987,28 @@
 
   function continuationReason(stopReason) {
     switch (stopReason) {
+      // 엔진은 `max-iterations` 로 보낸다 — 밑줄 형태만 보면 "Stop reason: max-iterations" 원문이 보였다 (37차 QA BUG-1210-006).
       case "max_iterations":
-        return "Task paused: maximum tool iterations reached. Continue from the saved tool results.";
+      case "max-iterations":
+        return tt("continue.maxIterations", "Task paused: maximum tool iterations reached. Continue from the saved tool results.");
       case "provider_error":
         // 이 실행(마지막 묶음)의 provider 실패만 근거로 쓴다 — 앞 실행의 429 를 다음 실행의 끝 안내에 끌어오지 않는다.
         return providerStopReason(lastProviderFailure && lastProviderFailure.sequence === outputSequenceEl ? lastProviderFailure : null, t);
       case "tool_error":
-        return "Task failed: tool execution error. Continue after reviewing the tool output.";
+        return tt("continue.toolError", "Task failed: tool execution error. Continue after reviewing the tool output.");
       case "permission_denied":
-        return "Task failed: permission denied. Continue only if you want to approve or change the required action.";
+        return tt("continue.permissionDenied", "Task failed: permission denied. Continue only if you want to approve or change the required action.");
       case "context_blocked":
-        return "Task failed: context window blocked. Continue after narrowing or compacting the task context.";
+        return tt("continue.contextBlocked", "Task failed: context window blocked. Continue after narrowing or compacting the task context.");
       // Plan 167 F-03: 송신 전 예산 게이트가 보내지 않았다 — 그대로 이어 가면 같은 판정이다. 다음 행동은 런타임 i18n 문장이 말한다.
       case "context_budget_exceeded":
         return t("continue.contextBudgetExceeded");
       case "incomplete_text_only":
-        return "Task incomplete: the model returned text without required tool calls. Continue from saved context.";
+        return tt("continue.incompleteTextOnly", "Task incomplete: the model returned text without required tool calls. Continue from saved context.");
       case "incomplete":
-        return "Task did not reach a final answer. Continue to resume from the saved state.";
+        return tt("continue.incomplete", "Task did not reach a final answer. Continue to resume from the saved state.");
       default:
-        return stopReason ? `Stop reason: ${stopReason}` : "Task stopped before a final answer.";
+        return stopReason ? ttFill("continue.stopReason", "Stop reason: {reason}", { reason: stopReason }) : tt("continue.stoppedEarly", "Task stopped before a final answer.");
     }
   }
 
@@ -2385,7 +2393,7 @@
     // 분모는 최대 시도 횟수다. 모르면 쓰지 않는다 — 현재 번호를 분모로 쓰면 "Retry 2/2" 가 된다 (QA 2026-10-22, V-BUG-006).
     const total = typeof event.total === "number" && event.total > 0 ? `/${event.total}` : "";
     const title = `${tt("card.retry", "Retry")} ${event.attempt}${total}${event.tool ? ` - ${event.tool}` : ""}`;
-    const summary = `${outPrefix()}${event.errorSummary || "Transient error detected. Retrying."}`;
+    const summary = `${outPrefix()}${event.errorSummary || tt("card.transientRetry", "Transient error detected. Retrying.")}`;
     const series = `${total}|${event.tool || ""}`;
     // 재시도 카드가 묶음의 **마지막** 항목일 때만 갱신한다(T4 독립 검토) — 그 뒤에 도구 · 답 카드가 섰으면 옛 카드를 위에서 몰래 바꾸지
     // 않고 시간 순서대로 새 카드를 세운다.
@@ -2423,7 +2431,7 @@
       status: "running",
       kind: "recovery"
     });
-    appendTaskOutput(`${outPrefix()}${event.errorSummary || "Error details were passed back to the AI for diagnosis."}`, {
+    appendTaskOutput(`${outPrefix()}${event.errorSummary || tt("card.errorPassedBack", "Error details were passed back to the AI for diagnosis.")}`, {
       className: "recovery-output",
       kind: "recovery",
       status: "running"
@@ -2450,7 +2458,7 @@
     if (event.status !== "blocked") {
       return;
     }
-    appendTaskEntry("Context window blocked", {
+    appendTaskEntry(tt("card.contextBlocked", "Context window blocked"), {
       key: `context-window-${event.taskId}-${event.status}`,
       status: "failed",
       kind: "context-window",
@@ -2589,13 +2597,20 @@
   const openAgentCards = new Map(); // `agentId|stage` → [{ entry, output, agentId }]
   const AGENT_CARD_END = { done: "completed", completed: "completed", error: "failed", fallback: "failed", canceled: "canceled", cancelled: "canceled", stopped: "canceled" };
 
+  function formatAgentStatusTitle(agentId, status) {
+    const sKey = status === "completed" ? "done" : (status === "canceled" || status === "cancelled" ? "stopped" : (status === "failed" ? "error" : status));
+    const sLabel = tt(`agent.status.${sKey}`, status);
+    return tt("card.agentStatus", "Agent {0} - {1}").replace("{0}", String(agentId || "")).replace("{1}", sLabel);
+  }
+
   function settleAgentCard(card, status, className, detail) {
     if (!card.entry.isConnected) return;
     card.entry.className = `task-entry ${className}`;
-    card.entry.querySelector(".task-entry-title").textContent = `Agent ${card.agentId} - ${status}`;
+    card.entry.querySelector(".task-entry-title").textContent = formatAgentStatusTitle(card.agentId, status);
     if (card.output && card.output.isConnected) {
       card.output.className = `agent-status-output ${status}`;
-      card.output.textContent = `${outPrefix()}${detail || status}`;
+      const sKey = status === "completed" ? "done" : (status === "canceled" || status === "cancelled" ? "stopped" : (status === "failed" ? "error" : status));
+      card.output.textContent = `${outPrefix()}${detail || tt(`agent.status.${sKey}`, status)}`;
     }
   }
 
@@ -2620,13 +2635,14 @@
       settleAgentCard(waiting.shift(), status, endClass, event.detail);
       return;
     }
-    const entry = appendTaskEntry(`Agent ${event.agentId} - ${status}`, {
+    const entry = appendTaskEntry(formatAgentStatusTitle(event.agentId, status), {
       key: `agent-status-${event.agentId}-${event.createdAt || Date.now()}`,
       status: endClass || "running",
       kind: "agent-status",
       meta: event.createdAt ? new Date(event.createdAt).toLocaleTimeString(uiLocale, { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : ""
     });
-    const output = appendTaskOutput(`${outPrefix()}${event.detail || status}`, {
+    const sKey = status === "completed" ? "done" : (status === "canceled" || status === "cancelled" ? "stopped" : (status === "failed" ? "error" : status));
+    const output = appendTaskOutput(`${outPrefix()}${event.detail || tt(`agent.status.${sKey}`, status)}`, {
       className: "agent-status-output",
       kind: "agent-status",
       status
@@ -3129,11 +3145,12 @@
     if (!event || !event.message) {
       return;
     }
-    appendTaskEntry(event.title || "User message", {
+    const lvl = event.level || "info";
+    appendTaskEntry(event.title || tt("card.userMessage", "User message"), {
       key: `user-message-${event.createdAt || Date.now()}`,
-      status: event.level === "error" ? "failed" : "completed",
+      status: lvl === "error" ? "failed" : "completed",
       kind: "user-message",
-      meta: event.level || "info"
+      meta: tt(`level.${lvl}`, lvl)
     });
     appendTaskOutput(`${outPrefix()}${event.message}`, {
       className: "user-message-output",
@@ -3164,11 +3181,11 @@
     if (existing) {
       return;
     }
-    const entry = appendTaskEntry("Question for user", {
+    const entry = appendTaskEntry(tt("card.questionForUser", "Question for user"), {
       key: `question-${event.requestId}`,
       status: "paused",
       kind: "question",
-      meta: "paused"
+      meta: tt("task.metaPaused", "paused")
     });
     const card = document.createElement("div");
     card.className = "question-output task-output paused";
@@ -3471,7 +3488,7 @@
   function formatToolInput(toolUse) {
     if (isShellTool(toolUse.name)) {
       const command = typeof toolUse.input?.command === "string" ? toolUse.input.command : "";
-      return command ? `Command: ${command}` : "Command: (empty)";
+      return `${tt("shell.command", "Command:")} ${command || tt("shell.empty", "(empty)")}`;
     }
     return JSON.stringify(toolUse.input, null, 2);
   }
@@ -3486,7 +3503,7 @@
       const reason = `🚫 ${typeof result.content === "string" ? result.content : stringify(result.content)}`;
       if (!isShellTool(toolUse.name)) return reason;
       const command = typeof toolUse.input?.command === "string" ? toolUse.input.command : "";
-      return `Command: ${command || "(unknown)"}\n${reason}`;
+      return `${tt("shell.command", "Command:")} ${command || tt("shell.unknown", "(unknown)")}\n${reason}`;
     }
     if (!isShellTool(toolUse.name)) {
       // Plan 169 V-21: 게이트가 줄인 문자열 결과(`{ output, gate }`)는 `output` 을 문자열 결과처럼 그린다.
@@ -3511,16 +3528,16 @@
     const command = stringValue(data.command) || (typeof toolUse.input?.command === "string" ? toolUse.input.command : sectionValue(content, "command").replace(/^\$\s*/, ""));
     const refused = typeof content === "string" && content.startsWith("bash refused:");
     if (refused) {
-      return `Command: ${command || "(unknown)"}\nRefused: ${content}`;
+      return `${tt("shell.command", "Command:")} ${command || tt("shell.unknown", "(unknown)")}\n${tt("shell.refused", "Refused:")} ${content}`;
     }
     // 22차 QA(BUG-001): 출력이 커서 `ToolOutputGate`가 `{truncated:true,...}` envelope으로
     // 바꿔치기하면 `exitCode`/`stdout`/`stderr` 필드 자체가 없다 — 아래의 "모르면 실패로 추정"
     // 로직을 타면 성공한 명령도 "실행 실패(may have failed to launch)"로 잘못 보인다. 이
     // envelope 자체가 "성공/실패와 무관하게 출력이 컸다"는 신호이므로 전용 문구로 그린다.
     if (data.truncated === true && typeof data.artifactId === "string" && data.artifactId) {
-      const lines = [`Command: ${command || "(unknown)"}`, "", `Output too large to show in full (${typeof data.totalChars === "number" ? data.totalChars.toLocaleString() : "?"} chars) — showing the start and end.`];
-      if (typeof data.head === "string" && data.head) lines.push("", "Head:", trimEnd(data.head));
-      if (typeof data.tail === "string" && data.tail) lines.push("", "Tail:", trimEnd(data.tail));
+      const lines = [`${tt("shell.command", "Command:")} ${command || tt("shell.unknown", "(unknown)")}`, "", ttFill("shell.tooLarge", "Output too large to show in full ({chars} chars) — showing the start and end.", { chars: typeof data.totalChars === "number" ? data.totalChars.toLocaleString() : "?" })];
+      if (typeof data.head === "string" && data.head) lines.push("", tt("shell.head", "Head:"), trimEnd(data.head));
+      if (typeof data.tail === "string" && data.tail) lines.push("", tt("shell.tail", "Tail:"), trimEnd(data.tail));
       // 호출부 formatToolResult 가 이 반환값을 withStoredLine()으로 한 번 더 감싸 "Full output
       // stored: ..." 줄을 덧붙인다 — 여기서 같은 줄을 또 쓰면 두 번 찍힌다(실측으로 발견, 2026-12-05).
       return lines.join("\n");
@@ -3531,33 +3548,33 @@
     const exitCode = data.exitCode ?? data.code ?? exitValue(content);
     const timedOut = Boolean(data.timedOut) || /\(timed out\)/i.test(content);
     const lines = [];
-    lines.push(`Command: ${command || "(unknown)"}`);
+    lines.push(`${tt("shell.command", "Command:")} ${command || tt("shell.unknown", "(unknown)")}`);
     if (shell) {
-      lines.push(`Shell: ${shell}`);
+      lines.push(`${tt("shell.shell", "Shell:")} ${shell}`);
     }
-    lines.push(`Exit: ${exitCode === null || exitCode === undefined || exitCode === "" ? "unknown" : exitCode}${timedOut ? " (timed out)" : ""}`);
+    lines.push(`${tt("shell.exit", "Exit:")} ${exitCode === null || exitCode === undefined || exitCode === "" ? tt("shell.exitUnknown", "unknown") : exitCode}${timedOut ? tt("shell.timedOut", " (timed out)") : ""}`);
     // 2026-10-29: 종료 코드를 모르는 이유(`Select-Object -First` 가 앞 명령을 멈춤)를 사용자에게도 보인다.
     const note = stringValue(data.note);
     if (note) {
-      lines.push(`Note: ${note}`);
+      lines.push(`${tt("shell.note", "Note:")} ${note}`);
     }
     if (stdout) {
-      lines.push("", "Stdout:", trimEnd(stdout));
+      lines.push("", tt("shell.stdout", "Stdout:"), trimEnd(stdout));
     }
     if (stderr) {
-      lines.push("", "Stderr:", trimEnd(stderr));
+      lines.push("", tt("shell.stderr", "Stderr:"), trimEnd(stderr));
     }
     if (!stdout && !stderr) {
-      lines.push("", "(no stdout or stderr)");
+      lines.push("", tt("shell.noOutput", "(no stdout or stderr)"));
       // F-2 (Plan 77): an unknown exit code with no output usually means the executable/module is not
       // present in this environment (e.g. pytest not installed, or a venv was never created), or the
       // process was killed before producing output. Make that explicit so it is not mistaken for success.
       if (exitCode === null || exitCode === undefined || exitCode === "") {
-        lines.push("Note: no exit code and no output — the command may have failed to launch (missing executable/module, e.g. a tool not installed in this environment) or was terminated early.");
+        lines.push(tt("shell.noteNoExit", "Note: no exit code and no output — the command may have failed to launch (missing executable/module, e.g. a tool not installed in this environment) or was terminated early."));
       }
     }
     if (!timedOut && exitCode !== null && exitCode !== undefined && Number(exitCode) !== 0) {
-      lines.push("", "Note: the command exited non-zero; inspect the output before retrying.");
+      lines.push("", tt("shell.noteNonZero", "Note: the command exited non-zero; inspect the output before retrying."));
     }
     return lines.join("\n");
   }
@@ -3610,11 +3627,11 @@
       return;
     }
     const toolUse = request.toolUse;
-    const entry = appendTaskEntry(`Permission required - ${toolUse.name}`, {
+    const entry = appendTaskEntry(ttFill("permission.entryTitle", "Permission required - {tool}", { tool: toolUse.name }), {
       key: `permission-${request.requestId}`,
       status: "paused",
       kind: "permission",
-      meta: "paused"
+      meta: tt("task.metaPaused", "paused")
     });
     const card = document.createElement("div");
     card.className = "permission-output task-output paused";
@@ -3641,7 +3658,7 @@
     allowAlwaysButton.setAttribute("title", allowAlwaysScope);
     allowAlwaysButton.setAttribute("aria-label", `${allowAlwaysButton.textContent} — ${allowAlwaysScope}`);
     card.querySelector(".permission-scope").textContent = allowAlwaysScope;
-    card.querySelector(".permission-reason").textContent = request.reason || "This tool needs approval before it can run.";
+    card.querySelector(".permission-reason").textContent = request.reason || tt("permission.defaultReason", "This tool needs approval before it can run.");
     card.querySelector(".permission-detail").textContent = request.detail || "{}";
     // Plan 103 (F-4): critical approvals are intentionally never remembered (the host approves them
     // once at most), so offering "Allow Always" here promised something the backend would not honor —
@@ -3716,11 +3733,11 @@
   function renderPermissionDenied(message) {
     const record = findPermissionByToolUseId(message.toolUse && message.toolUse.id);
     if (record) {
-      setPermissionState(record, "failed", `${outPrefix()}${message.reason || "Permission denied."}`);
+      setPermissionState(record, "failed", `${outPrefix()}${message.reason || tt("permission.denied", "Permission denied.")}`);
       return;
     }
-    appendTaskEntry(`Permission denied - ${message.toolUse ? message.toolUse.name : "tool"}`, { key: `permission-denied-${Date.now()}`, status: "failed", kind: "permission" });
-    appendTaskOutput(`${outPrefix()}${message.reason || "Permission denied."}`, { className: "error-output", status: "failed", kind: "permission" });
+    appendTaskEntry(ttFill("card.permissionDenied", "Permission denied - {tool}", { tool: message.toolUse ? message.toolUse.name : "tool" }), { key: `permission-denied-${Date.now()}`, status: "failed", kind: "permission" });
+    appendTaskOutput(`${outPrefix()}${message.reason || tt("permission.denied", "Permission denied.")}`, { className: "error-output", status: "failed", kind: "permission" });
   }
 
   function renderPermissionCanceled(message) {
@@ -4703,7 +4720,7 @@
           scrollToBottom();
         } else {
         setSending(false);
-        appendTaskEntry("Slash command", { key: `slash-${Date.now()}`, status: msg.result && msg.result.kind === "error" ? "failed" : "completed", kind: "user-message" });
+        appendTaskEntry(tt("card.slashCommand", "Slash command"), { key: `slash-${Date.now()}`, status: msg.result && msg.result.kind === "error" ? "failed" : "completed", kind: "user-message" });
         {
           const slashOutput = appendTaskOutput(`${outPrefix()}${legacySlashText(msg.result)}`, { className: msg.result && msg.result.kind === "error" ? "error-output" : "user-message-output", status: msg.result && msg.result.kind === "error" ? "failed" : "completed", kind: "user-message" });
           // 오류 결과 뒤에 따라오는 호스트의 종료 코드 안내는 이 카드의 상세로 접힌다 (Q4-32).
@@ -4921,7 +4938,7 @@
         if (event.answered) {
           setQuestionState(questionEls.get(event.questionId), "completed", `${outPrefix()}${tt("question.answeredNoText", "Answered.")}`);
         } else {
-          setQuestionState(questionEls.get(event.questionId), "canceled", `${outPrefix()}${event.reason || "No answer provided."}`);
+          setQuestionState(questionEls.get(event.questionId), "canceled", `${outPrefix()}${event.reason || tt("question.noAnswer", "No answer provided.")}`);
         }
         break;
       case "retry":
@@ -4976,7 +4993,9 @@
     // 고 말하면 그 자체가 진실이므로 여기서도 같이 꺼 둔다.
     if (!running) runInFlight = false;
     const queued = Number.isFinite(Number(message.queued)) ? Math.max(0, Number(message.queued)) : 0;
-    const text = running ? `running${queued ? ` · queue: ${queued}` : ""}` : queued ? `queue: ${queued}` : "";
+    const runLbl = tt("status.running", "running");
+    const qLbl = queued ? tt("status.queue", "queue: {0}").replace("{0}", String(queued)) : "";
+    const text = running ? `${runLbl}${qLbl ? ` · ${qLbl}` : ""}` : qLbl;
     let chip = $("queueChip");
     if (!chip) {
       chip = document.createElement("span");

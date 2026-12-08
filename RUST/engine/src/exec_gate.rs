@@ -245,6 +245,10 @@ impl ExecGate {
                     }
                 }
             }
+            // 37차 QA BUG-1210-003: 종료 요청이 오면 카드에 답할 사람이 없다 — 빈 중지처럼 카드를 거둔다.
+            if abort_found.is_none() && crate::control::shutdown_requested(ctx.control_file) {
+                abort_found = Some((String::new(), Vec::new()));
+            }
             if let Some((text, ids)) = abort_found {
                 pending.abort_all();
                 if !text.trim().is_empty() {

@@ -110,11 +110,22 @@ fn metadata_timeout_ms(request_timeout_ms: u64) -> u64 {
 /// BUG-DESK-21-001(QA 21차): [`RESPONSE_NOTICE_GRACE`] 만큼 기다려도 응답이 없을 때만
 /// 부른다 — 전송 직전에 매번 불렀더니 즉답(TTFT 수백ms)에도 "기다리는 중" 카드가 떠서
 /// 데스크톱에서 모든 턴마다 경고가 뜨는 꼴이 됐었다.
+///
+/// 37차 QA BUG-1210-007: 긴 프롬프트를 처리 중인 정상적으로 느린 서버에도 이 줄이 뜬다 — "실패로
+/// 처리합니다" 를 앞세우면 고장으로 읽혔다. 기다리는 중이라는 사실을 먼저 말하고, 데스크톱은
+/// [`WAITING_NOTICE_PREFIX`] 로 이 줄을 알아보고 경고가 아닌 안내로 보인다.
 fn note_waiting_for_first_response(limit: std::time::Duration) {
-    eprintln!(
-        "connect-engine: 모델 응답을 기다리는 중입니다 — 최대 {}초 후 실패로 처리합니다.",
+    eprintln!("{}", waiting_notice_text(limit));
+}
+
+/// 첫 응답 대기 안내 줄의 앞부분 — 호스트가 이 줄을 경고가 아닌 안내로 분류할 때 쓴다.
+pub const WAITING_NOTICE_PREFIX: &str = "connect-engine: 모델이 아직 답을 시작하지 않았습니다";
+
+fn waiting_notice_text(limit: std::time::Duration) -> String {
+    format!(
+        "{WAITING_NOTICE_PREFIX} — 계속 기다립니다(긴 요청은 처리에 시간이 걸릴 수 있습니다). {}초 동안 응답이 없으면 실패로 처리합니다.",
         limit.as_secs().max(1)
-    );
+    )
 }
 
 /// [`note_waiting_for_first_response`]를 부르기 전에 응답 없이 기다리는 그레이스 기간.

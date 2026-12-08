@@ -173,6 +173,9 @@
 
 ## 15. Recent Major Changes (2026-11-15)
 
+- **v1.2.13 (2026-12-08)**: 38차 QA 후속 UX 3건 개선(`UX-002` 대화 복원·제목·검색·Markdown 내보내기에서 `[Sub-Agent Pre-Process Results]`·`<system-reminder>` 숨김 및 LLM 컨텍스트 보존, `UX-001` 설정 편집기 `전체 설정 저장` 성공 시 자동 닫힘, `UX-005` 내장 터미널 `#connectEnhTermResizer` 드래그·키보드 높이 조절 및 영속화) + Unix 시크릿(`create_new`+`fchmod 0o600`)·MCP 호스트 UDS(`0o700` 부모 폴더 선잠금 + fail-closed `0o600`) 권한 하드닝 + 실 로컬 LLM(`127.0.0.1:8000/v1`) 다중 턴 코딩·도구·GUI·`--bridge vscode|vs2022`·OS 드래그앤드롭·Win32 `#32770` 파일 대화상자 실검증 완료. `RUST/source-revision.md` 참조.
+- **v1.2.12 (2026-12-08)**: 38차 자율 블랙박스 QA 결함 4건 — 슬래시/파일 자동완성 `Enter` 가로채기로 인한 상단 `실행 중` 배지 유휴 고착·영문 미갱신·단독 슬래시 명령(`/status`·`/compact`·`/undo`·`/redo`) 2회 `Enter` 강제(S2), `connect-desktop` `--version`·미지원 플래그 무시 후 GUI 실행(S3), 모달 열림 중 `Ctrl+K` 등 전역 단축키 중첩(S3), 한국어 UI 잔존 영어 상태(`#queueChip`·에이전트 카드·알림 부제·`/rename`·Diff·커맨드 팔레트 설명, S3). `RUST/source-revision.md` 참조.
+- **v1.2.11 (2026-12-08)**: 37차 공격적 QA 결함 10건 — 실행 중 바꾼 설정·모델이 다음 실행에 적용되지 않던 결함(S2), 같은 폴더 두 창 경고, `--daemon` 실행 중 종료 요청 소실, 에이전트 패널 누수(Chromium 비밀번호 칸 안내가 원인), 되돌리기 경고 중복, 영어 문구, 느린 응답 경고, 새 파일 이름 안내, 깨진 도구 인자 재시도, JSON 실패 요약의 사유. `RUST/source-revision.md` 참조.
 - **v1.2.10 (2026-12-08)**: 36차 사용자 관점 QA 결함 6건(쉬는 daemon 중지로 종료 · 429 재시도 "n/3" 표시 · 연결 칩 주소 · 되돌리기 거부 문구 · 터미널 거절 문구 · 손상 세션 백업 2개)과 화면 문구 한국어화(카드 제목 · "Output:" · "중지됨" 카드 · 사용량 카드 숨김). `RUST/source-revision.md` 참조.
 - **v1.2.9 (2026-12-07)**: 승인한 폴더 밖 쓰기의 되돌리기 복구(공용 데이터 폴더의 지문으로 확인), MCP 접속 중 중지, 없는 MCP 도구·`web_fetch` 안내. `RUST/source-revision.md` 참조.
 - **v1.2.8 (2026-12-07)**: MCP 서버는 PC 의 환경 변수를 물려받는다(1.2.6 의 격리를 사용자 결정으로 원복 — 다시 넣지 않는다). "항상 허용" 저장 위치와 훅 지문 강화는 유지. `RUST/source-revision.md` 참조.

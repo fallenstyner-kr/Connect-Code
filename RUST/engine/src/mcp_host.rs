@@ -648,15 +648,21 @@ impl McpHost {
             }
             #[cfg(unix)]
             {
+                use std::os::unix::fs::PermissionsExt;
                 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
                 use tokio::net::UnixListener;
                 const MAX_IPC_LINE_BYTES: u64 = 8 * 1024 * 1024;
 
+                // `ep` 는 `String` — `Path` 로 바꿔야 부모 폴더를 얻는다 (Windows 빌드는 이 블록을 컴파일하지 않는다).
+                if let Some(parent) = std::path::Path::new(&ep).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
                 let _ = std::fs::remove_file(&ep);
                 let Ok(listener) = UnixListener::bind(&ep) else { return };
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o600));
+                if std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o600)).is_err() {
+                    let _ = std::fs::remove_file(&ep);
+                    return;
                 }
                 loop {
                     tokio::select! {

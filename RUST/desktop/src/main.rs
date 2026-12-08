@@ -351,8 +351,10 @@ fn after_workspace_switch(ctx: &mut Ctx, proxy: &tao::event_loop::EventLoopProxy
     }
     let _ = eval_message(proxy, &serde_json::json!({ "type": "clearChat" }));
     let restored = restored_messages(&ctx.workspace);
-    maybe_notify_corrupt_session(&ctx.workspace, proxy);
     let _ = eval_message(proxy, &make_restore_messages(&ctx.workspace, restored));
+    // 복원(`restoreMessages`)은 대화창을 비우고 다시 그린다 — 안내는 그 뒤에 띄워야 남는다.
+    maybe_notify_corrupt_session(&ctx.workspace, proxy);
+    maybe_warn_shared_workspace(&ctx.workspace, proxy);
     send_input_draft(&ctx.workspace, proxy);
     let _ = eval_message(
         proxy,
@@ -960,7 +962,59 @@ Usage:
   connect-desktop [<folder>]
   connect-desktop --workspace <folder>        (or --cwd <folder>)
   connect-desktop --bridge <vscode|vs2022> [--workspace <folder>]
+  connect-desktop --version | --help
 ";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopCliImmediate {
+    Help,
+    Version,
+}
+
+fn validate_desktop_cli_args(args: &[String]) -> Result<Option<DesktopCliImmediate>, String> {
+    if args.iter().skip(1).any(|a| matches!(a.as_str(), "--help" | "-h" | "/?")) {
+        return Ok(Some(DesktopCliImmediate::Help));
+    }
+    if args.iter().skip(1).any(|a| matches!(a.as_str(), "--version" | "-V")) {
+        return Ok(Some(DesktopCliImmediate::Version));
+    }
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--workspace" | "--cwd" => {
+                let Some(val) = rest.next().filter(|v| !v.trim().is_empty()) else {
+                    return Err(format!("{arg} requires a folder path"));
+                };
+                let _ = val;
+            }
+            "--bridge" => {
+                let Some(host) = rest.next() else {
+                    return Err("--bridge requires <vscode|vs2022>".to_string());
+                };
+                if bridge::IdeHost::parse(host).is_none() {
+                    return Err(format!("invalid --bridge host: {host} (expected vscode or vs2022)"));
+                }
+            }
+            other if other.starts_with("--workspace=") || other.starts_with("--cwd=") => {
+                let val = other.split_once('=').map(|(_, v)| v).unwrap_or("");
+                if val.trim().is_empty() {
+                    return Err(format!("{} requires a folder path", other.split('=').next().unwrap_or(other)));
+                }
+            }
+            other if other.starts_with("--bridge=") => {
+                let host = other.split_once('=').map(|(_, v)| v).unwrap_or("");
+                if bridge::IdeHost::parse(host).is_none() {
+                    return Err(format!("invalid --bridge host: {host} (expected vscode or vs2022)"));
+                }
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument: {other}"));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
 
 /// 터미널 · 바로 가기에서 연 폴더: `--workspace` · `--cwd` 의 값, 없으면 폴더인 첫 인자.
 /// 옵션으로 준 없는 폴더도 돌려준다 — 열지 못했다고 화면이 알리게.
@@ -977,6 +1031,13 @@ fn workspace_from_args(args: &[String], base: &std::path::Path) -> Option<String
             "--bridge" => {
                 rest.next();
             }
+            other if other.starts_with("--workspace=") || other.starts_with("--cwd=") => {
+                return other
+                    .split_once('=')
+                    .map(|(_, v)| v)
+                    .filter(|v| !v.trim().is_empty())
+                    .map(absolute);
+            }
             other if !other.starts_with('-') && positional.is_none() && base.join(other).is_dir() => {
                 positional = Some(absolute(other));
             }
@@ -986,24 +1047,52 @@ fn workspace_from_args(args: &[String], base: &std::path::Path) -> Option<String
     positional
 }
 
-fn print_usage() {
+fn attach_parent_console() {
     #[cfg(windows)]
     {
+        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+        const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+        const INVALID_HANDLE_VALUE: isize = -1;
         extern "system" {
             fn AttachConsole(process_id: u32) -> i32;
+            fn GetStdHandle(n_std_handle: u32) -> isize;
         }
-        // SAFETY: 부모 콘솔에 붙는 호출 — 콘솔이 없으면 실패하고 아무 일도 없다.
+        // SAFETY: 이미 파이프·파일로 리다이렉트된 표준 핸들이 있으면 덮어쓰지 않고 유지하며,
+        // 핸들이 비어 있을 때만 부모 콘솔에 연결한다.
         unsafe {
-            let _ = AttachConsole(0xFFFF_FFFF);
+            let out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let err = GetStdHandle(STD_ERROR_HANDLE);
+            let has_out = out != 0 && out != INVALID_HANDLE_VALUE;
+            let has_err = err != 0 && err != INVALID_HANDLE_VALUE;
+            if !has_out && !has_err {
+                let _ = AttachConsole(0xFFFF_FFFF);
+            }
         }
     }
-    println!("{USAGE}");
 }
 
 fn main() {
-    if std::env::args().skip(1).any(|a| matches!(a.as_str(), "--help" | "-h" | "/?")) {
-        print_usage();
-        return;
+    let raw_args: Vec<String> = std::env::args().collect();
+    match validate_desktop_cli_args(&raw_args) {
+        Ok(Some(DesktopCliImmediate::Help)) => {
+            attach_parent_console();
+            use std::io::Write;
+            let _ = writeln!(std::io::stdout(), "{USAGE}");
+            return;
+        }
+        Ok(Some(DesktopCliImmediate::Version)) => {
+            attach_parent_console();
+            use std::io::Write;
+            let _ = writeln!(std::io::stdout(), "Connect Code Desktop {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            attach_parent_console();
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "connect-desktop error: {err}\n\n{USAGE}");
+            std::process::exit(2);
+        }
     }
     // BUG-014: Windows Job Object (KILL_ON_JOB_CLOSE) — 데스크톱 앱이 어떤 방식으로 종료·크래시되더라도
     // 상주 데몬(connect-engine --daemon)을 포함한 모든 자식 프로세스를 OS 커널이 자동 정리해 고아 프로세스를 방지한다.
@@ -1033,15 +1122,24 @@ fn main() {
         .and_then(|r| serde_json::from_str::<Value>(r.trim_start_matches('\u{feff}')).ok())
         .and_then(|c| c["workspace"].as_str().map(|s| s.trim().to_string()))
         .filter(|s| !s.is_empty());
-    // IDE 브리지: IDE 가 연 폴더가 작업 폴더다 (저장된 데스크톱 폴더보다 우선).
+        // IDE 브리지: IDE 가 연 폴더가 작업 폴더다 (저장된 데스크톱 폴더보다 우선).
     let args: Vec<String> = std::env::args().collect();
-    let arg_after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
-    let ide_host = args.iter().any(|a| a == "--bridge").then(|| {
-        arg_after("--bridge").as_deref().and_then(bridge::IdeHost::parse).unwrap_or_else(|| {
-            eprintln!("usage: connect-desktop --bridge <vscode|vs2022> [--workspace <path>]");
-            std::process::exit(2);
-        })
-    });
+    let arg_after = |flag: &str| {
+        let eq_prefix = format!("{flag}=");
+        if let Some(found) = args.iter().find_map(|a| a.strip_prefix(&eq_prefix)) {
+            return Some(found.to_string());
+        }
+        args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
+    };
+    let ide_host = args
+        .iter()
+        .any(|a| a == "--bridge" || a.starts_with("--bridge="))
+        .then(|| {
+            arg_after("--bridge").as_deref().and_then(bridge::IdeHost::parse).unwrap_or_else(|| {
+                eprintln!("usage: connect-desktop --bridge <vscode|vs2022> [--workspace <path>]");
+                std::process::exit(2);
+            })
+        });
     let ide_workspace = ide_host.and(arg_after("--workspace")).filter(|w| std::path::Path::new(w).is_dir());
     let given_workspace = match ide_host {
         Some(_) => ide_workspace,
@@ -1405,7 +1503,6 @@ fn handle_normal_ipc(
                     ),
                 );
             }
-            maybe_notify_corrupt_session(&ctx_w.workspace, &proxy_w);
             send_input_draft(&ctx_w.workspace, &proxy_w);
             if let Some(host) = ctx_w.mcp_host.get() {
                 send_mcp_status(host, &proxy_w);
@@ -1439,6 +1536,10 @@ fn handle_normal_ipc(
                     );
                 }
             }
+            // 지난 대화를 다시 그린 뒤에 띄운다 — 복원(`restoreMessages`)이 대화창을 비우고 다시 그려서,
+            // 먼저 띄운 경고는 꼭 필요한 경우(상대 창에 이미 대화가 있음)에만 사라졌다 (37차 QA BUG-1210-002 재확인).
+            maybe_notify_corrupt_session(&ctx_w.workspace, &proxy_w);
+            maybe_warn_shared_workspace(&ctx_w.workspace, &proxy_w);
             // 모델 목록 조회 · 세션 목록 조회가 시작 직후 prompt 처리를 막지 않도록 백그라운드 스레드에서 실행.
             let ctx_init = ctx_w.clone();
             let proxy_init = proxy_w.clone();
@@ -1500,6 +1601,14 @@ fn handle_normal_ipc(
             if let Err(e) = apply_select(&ctx_w.config_file, &s) {
                 let _ = eval_message(&proxy_w, &notice(&tr!("선택을 설정 파일에 저장하지 못했습니다: {e}", "Could not save the selection to the settings file: {e}"), &tr!("설정", "Settings"), "warning"));
                 return;
+            }
+            // 37차 QA BUG-1210-001: 실행 중의 선택은 지금 답에는 쓰이지 않는다 — 언제부터인지 알린다.
+            if engine_is_generating(&ctx_w) {
+                let _ = eval_message(&proxy_w, &notice(
+                    &tr!("지금 답이 끝난 뒤 다음 지시부터 적용됩니다.", "This applies from the next instruction, after the current answer finishes."),
+                    &tr!("설정", "Settings"),
+                    "info",
+                ));
             }
             // BUG-016: 모델 드롭다운 변경 시 상단 연결 상태 칩에도 새 모델명을 즉시 반영한다.
             if s["type"] == "modelSelected" {
@@ -1571,6 +1680,14 @@ fn handle_normal_ipc(
             });
             if needs_engine_reload && !engine_is_generating(&ctx_w) {
                 shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
+            } else if needs_engine_reload {
+                // 37차 QA BUG-1210-001: 생성 중엔 엔진을 끄지 않는다 — 엔진이 답을 마친 뒤 바뀐 설정 파일을
+                // 다시 읽는다. 저장이 지금 답에는 쓰이지 않는다는 것을 알린다.
+                let _ = eval_message(&proxy_w, &notice(
+                    &tr!("지금 답이 끝난 뒤 다음 지시부터 적용됩니다.", "This applies from the next instruction, after the current answer finishes."),
+                    &tr!("설정", "Settings"),
+                    "info",
+                ));
             }
             let _ = eval_call(
                 &proxy_w,
@@ -2268,14 +2385,10 @@ fn handle_normal_ipc(
             // 엔진이 자기 메모리 속 옛 `UndoManager` 로 undo.json 을 다시 덮어써
             // 방금 한 Undo/Redo 결과를 지운다. `desktop:deleteSession`과 같은 가드.
             if engine_is_generating(&ctx_w) {
-                let _ = eval_message(
-                    &proxy_w,
-                    &notice(
-                        &tr!("실행 중에는 되돌리기/다시 적용을 할 수 없습니다.", "Cannot undo/redo while a run is active."),
-                        &tr!("되돌리기", "Undo"),
-                        "warning",
-                    ),
-                );
+                let refusal = tr!("실행 중에는 되돌리기/다시 적용을 할 수 없습니다.", "Cannot undo/redo while a run is active.");
+                if !repeated_undo_warning(&refusal, std::time::Instant::now()) {
+                    let _ = eval_message(&proxy_w, &notice(&refusal, &tr!("되돌리기", "Undo"), "warning"));
+                }
                 return;
             }
             let keep_diff_open = m["keepDiffOpen"].as_bool() == Some(true);
@@ -2314,8 +2427,12 @@ fn handle_normal_ipc(
                 );
             }
             let msg = res["message"].as_str().unwrap_or("");
-            let lvl = if res["ok"] == true { "info" } else { "warning" };
-            let _ = eval_message(&proxy_w, &notice(msg, if redo { "Redo" } else { "Undo" }, lvl));
+            let ok = res["ok"] == true;
+            let lvl = if ok { "info" } else { "warning" };
+            if ok || !repeated_undo_warning(msg, std::time::Instant::now()) {
+                let title = if redo { tr!("다시 적용", "Redo") } else { tr!("되돌리기", "Undo") };
+                let _ = eval_message(&proxy_w, &notice(msg, &title, lvl));
+            }
             spawn_workspace_tree(&ctx_w, &proxy_w);
         }
 
@@ -4054,14 +4171,35 @@ fn start_engine(
                 if l.trim().is_empty() {
                     continue;
                 }
+                let (text, level) = engine_stderr_notice(&l);
                 let msg = connect_engine::webview_protocol::make_user_message(
-                    "", &l, &tr!("엔진", "Engine"), "warning",
+                    "", &text, &tr!("엔진", "Engine"), level,
                 );
                 let _ = eval_message(&proxy, &msg);
             }
         });
     }
     Some(child)
+}
+
+/// 같은 되돌리기 경고가 짧은 간격으로 또 왔는가. 버튼을 빠르게 누르면 상태가 화면에 닿기 전의
+/// 클릭마다 "되돌릴 것이 없습니다" 카드가 쌓였다 (37차 QA BUG-1210-005). 성공 안내는 거르지 않는다.
+fn repeated_undo_warning(message: &str, now: std::time::Instant) -> bool {
+    static LAST: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let repeated = matches!(&*last, Some((m, at)) if m == message && now.duration_since(*at) < std::time::Duration::from_secs(3));
+    *last = Some((message.to_string(), now));
+    repeated
+}
+
+/// 엔진 stderr 한 줄을 화면 카드의 글과 단계로. 첫 응답 대기 안내는 고장이 아니라 진행 상황이다 —
+/// 경고 카드로 보이면 정상적으로 느린 답도 고장으로 읽혔다 (37차 QA BUG-1210-007).
+fn engine_stderr_notice(line: &str) -> (String, &'static str) {
+    if line.starts_with(connect_engine::provider::WAITING_NOTICE_PREFIX) {
+        let text = line.strip_prefix("connect-engine: ").unwrap_or(line).to_string();
+        return (text, "info");
+    }
+    (line.to_string(), "warning")
 }
 
 /// 작업공간의 공용 세션 파일 경로 (`<Connect Code>/workspaces/<slug>-<key>/session.json`).
@@ -4279,6 +4417,51 @@ fn maybe_notify_corrupt_session(workspace: &str, proxy: &tao::event_loop::EventL
     if let Some(msg) = connect_engine::session::take_corrupt_notice(&sf) {
         let _ = eval_message(proxy, &notice(&msg, &tr!("세션 복구", "Session recovery"), "warning"));
     }
+}
+
+/// 이 창이 연 작업 폴더의 잠금. 프로세스가 끝나면 OS 가 풀어 준다(강제 종료 포함).
+static WORKSPACE_LOCK: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// 작업 폴더 잠금을 잡는다. 다른 창이 이미 잡고 있으면 `false`. 잠금을 확인할 수 없으면(파일을
+/// 못 여는 등) 경고하지 않도록 `true` 로 본다. 앞서 잡은 다른 폴더의 잠금은 놓는다.
+fn claim_workspace_lock(session_file: &std::path::Path) -> bool {
+    let mut held = WORKSPACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *held = None;
+    let Some(dir) = session_file.parent() else { return true };
+    if std::fs::create_dir_all(dir).is_err() {
+        return true;
+    }
+    let file = match std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("window.lock")) {
+        Ok(f) => f,
+        Err(_) => return true,
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            *held = Some(file);
+            true
+        }
+        Err(std::fs::TryLockError::WouldBlock) => false,
+        Err(std::fs::TryLockError::Error(_)) => true,
+    }
+}
+
+/// 37차 QA BUG-1210-002: 같은 작업 폴더를 두 창(또는 IDE 와 데스크톱)에서 열면 각 창은 자기 대화만
+/// 보이는데 모델에는 상대 창의 대화까지 가고, 동시에 저장하면 대화가 갈라졌다. 막지는 않고 알린다.
+fn maybe_warn_shared_workspace(workspace: &str, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    if claim_workspace_lock(&desktop_session_file(workspace)) {
+        return;
+    }
+    let _ = eval_message(
+        proxy,
+        &notice(
+            &tr!(
+                "이 작업 폴더는 다른 Connect Code 창에서도 열려 있습니다. 두 창은 대화 기록을 함께 씁니다 — 번갈아 대화하면 이 창에 보이지 않는 대화가 모델에 함께 전달되고, 동시에 답을 받으면 대화가 갈라질 수 있습니다. 한 창에서만 대화하세요.",
+                "This work folder is also open in another Connect Code window. Both windows share one conversation record — taking turns sends the model conversation this window does not show, and answers arriving at the same time can split the conversation. Chat in one window only."
+            ),
+            &tr!("작업 폴더", "Work folder"),
+            "warning",
+        ),
+    );
 }
 
 /// 창이 닫힐 때 엔진을 함께 끝낸다. 승인 대기 중인 엔진은 스스로 끝나지 않아
@@ -8184,6 +8367,52 @@ fn write_saved_file(target: &std::path::Path, bytes: &[u8], file_path: &str, con
 
 #[cfg(test)]
 mod tests {
+    /// 37차 QA BUG-1210-002: 같은 작업 폴더를 다른 창이 잡고 있으면 알아채고, 놓으면 다시 잡는다.
+    #[test]
+    fn a_second_window_on_the_same_folder_is_detected() {
+        let dir = std::env::temp_dir().join(format!("cc-wslock-{}", uuid::Uuid::new_v4()));
+        let session = dir.join("session.json");
+        assert!(super::claim_workspace_lock(&session), "first window holds the folder");
+        // 다른 창(다른 파일 핸들)은 같은 잠금을 잡지 못한다.
+        let other = std::fs::OpenOptions::new().write(true).open(dir.join("window.lock")).unwrap();
+        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(other);
+        // 이 창이 다른 폴더로 옮기면 앞 폴더를 놓는다 — 그 뒤엔 다른 창이 그 폴더를 잡을 수 있다.
+        let elsewhere = dir.join("b").join("session.json");
+        assert!(super::claim_workspace_lock(&elsewhere));
+        let other = std::fs::OpenOptions::new().write(true).open(dir.join("window.lock")).unwrap();
+        other.try_lock().expect("the first folder is released after switching");
+        // 다른 창이 잡고 있는 폴더로 오면 "공유 중"으로 본다.
+        assert!(!super::claim_workspace_lock(&session), "the folder is held by the other window");
+        drop(other);
+        assert!(super::claim_workspace_lock(&session));
+        *super::WORKSPACE_LOCK.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 37차 QA BUG-1210-005: 같은 되돌리기 경고는 3초 안에 한 번만. 다른 글이나 3초 뒤에는 다시 보인다.
+    #[test]
+    fn repeated_undo_warnings_are_shown_once() {
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_millis;
+        assert!(!super::repeated_undo_warning("nothing to undo #1210", t0));
+        assert!(super::repeated_undo_warning("nothing to undo #1210", t0 + s(200)));
+        assert!(super::repeated_undo_warning("nothing to undo #1210", t0 + s(400)));
+        assert!(!super::repeated_undo_warning("a different warning #1210", t0 + s(500)));
+        assert!(!super::repeated_undo_warning("nothing to undo #1210", t0 + s(600)));
+        assert!(!super::repeated_undo_warning("nothing to undo #1210", t0 + s(4000)));
+    }
+
+    /// 37차 QA BUG-1210-007: 첫 응답 대기 안내는 안내 카드로, 나머지 stderr 는 경고 카드로.
+    #[test]
+    fn the_first_response_wait_line_is_shown_as_info() {
+        let line = format!("{} — 계속 기다립니다. 300초 동안 응답이 없으면 실패로 처리합니다.", connect_engine::provider::WAITING_NOTICE_PREFIX);
+        let (text, level) = super::engine_stderr_notice(&line);
+        assert_eq!(level, "info");
+        assert!(!text.starts_with("connect-engine:"), "{text}");
+        assert_eq!(super::engine_stderr_notice("thread 'main' panicked").1, "warning");
+    }
+
     #[test]
     fn running_prompt_is_added_once() {
         let history = vec![serde_json::json!({ "role": "assistant", "content": "hi" })];
@@ -8204,11 +8433,25 @@ mod tests {
         };
         let proj = std::path::absolute(base.join("proj")).unwrap();
         assert_eq!(open(&["--workspace", "proj"]), Some(proj.clone()));
+        assert_eq!(open(&["--workspace=proj"]), Some(proj.clone()));
         assert_eq!(open(&["--cwd", proj.to_str().unwrap()]), Some(proj.clone()));
+        assert_eq!(open(&[&format!("--cwd={}", proj.to_str().unwrap())]), Some(proj.clone()));
         assert_eq!(open(&["proj"]), Some(proj.clone()));
         assert_eq!(open(&["no-such-folder"]), None);
         assert_eq!(open(&["--workspace", "gone"]), Some(std::path::absolute(base.join("gone")).unwrap()));
         assert_eq!(open(&[]), None);
+
+        let check_cli = |raw: &[&str]| {
+            let v: Vec<String> = std::iter::once("connect-desktop").chain(raw.iter().copied()).map(String::from).collect();
+            validate_desktop_cli_args(&v)
+        };
+        assert_eq!(check_cli(&["--version"]), Ok(Some(DesktopCliImmediate::Version)));
+        assert_eq!(check_cli(&["-V"]), Ok(Some(DesktopCliImmediate::Version)));
+        assert_eq!(check_cli(&["--help"]), Ok(Some(DesktopCliImmediate::Help)));
+        assert_eq!(check_cli(&["--bridge", "vscode", "--workspace", "proj"]), Ok(None));
+        assert!(check_cli(&["--workspce", "proj"]).is_err());
+        assert!(check_cli(&["--bogus"]).is_err());
+        assert!(check_cli(&["--cwd"]).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 

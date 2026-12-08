@@ -678,7 +678,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         crate::p11_runtime::SkillActivationRegistry::from_skills(active_skills.list())
     };
     // plan/05 §3.3: `--daemon` 턴 경계 증분 리로드용 파일 `(mtime_nanos, len)` + `mcp_revision` 스탬프.
-    let mut daemon_stamp: Option<DaemonReloadStamp> = None;
+    // 설정을 읽은 직후의 상태를 기준으로 잡는다 — 첫 실행 중에 바뀐 설정도 다음 턴에 보이도록
+    // (37차 QA BUG-1210-001).
+    let mut daemon_stamp: Option<DaemonReloadStamp> =
+        Some(DaemonReloadStamp::capture(&args.config, &cwd, &session_file));
 
     // RC5-10(실행 QA 5차): `SessionStart` 훅 — 예전엔 등록·승인만 되고 어디서도 실행되지 않았다.
     // 실행(세션) 시작에 한 번 돈다. 승인 · 읽기 전용 규칙은 다른 훅과 같다(`exec_gate::run_hooks`).
@@ -700,7 +703,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     }
 
     'daemon_session: loop {
-    'outer: while let Some((prompt, prompt_ids)) = next_prompt(&mut queue) {
+    // 종료 요청이 와 있으면 대기열의 다음 지시를 시작하지 않는다 — 지금 답은 마치고 유휴 루프에서
+    // 끝난다 (37차 QA BUG-1210-003).
+    'outer: while let Some((prompt, prompt_ids)) =
+        if args.daemon && control::shutdown_requested(&control_file) { None } else { next_prompt(&mut queue) }
+    {
         stop_reason = "completed".to_string();
         if ids_aware {
             renderer.set_turn_prompt_ids(Some(prompt_ids));
@@ -1605,7 +1612,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // 열린 체크포인트를 먼저 디스크에 남긴다 — 승인 대기 중에 창을 닫아도 "이 요청이 있었고
         // 아무것도 바꾸지 않았다"를 알 수 있어, 다음 Undo 가 이전 작업을 지우지 않는다 (`BUG-003`).
         let _ = undo.save(&cwd);
-        crate::session::mark_turn_in_flight(&session_file, &effective_prompt);
+        crate::session::mark_turn_in_flight(&session_file, &prompt);
         // plan/03 §3.1: 턴마다 바뀌는 SecondBrain 검색 결과 등은 `history[0]`(system)가 아니라
         // 해당 `user` 메시지 직전 `<system-reminder>` 로 배치해 KV-캐시 프리픽스를 보존한다.
         let dynamic_reminders = build_dynamic_turn_reminders(&cwd, &settings, &prompt);
@@ -2233,7 +2240,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 continue 'turn_loop;
                             }
                         }
-                        let kind = crate::recovery::FailureKind::from_error(&msg);
+                        // 스트림은 끝까지 왔는데 도구 인자가 JSON 이 아니다 — 모델의 출력 문제이고, 위의 인자
+                        // 복구(힌트를 붙여 2번)를 이미 다 썼다. 같은 요청을 전송 재시도로 또 보내면 화면에
+                        // "1/2" 다음 "n/3" 두 카운터가 이어 보였다 (37차 QA BUG-1210-009). 여기서 끝낸다.
+                        let kind = if msg.contains("invalid tool call arguments JSON") {
+                            crate::recovery::FailureKind::Permanent
+                        } else {
+                            crate::recovery::FailureKind::from_error(&msg)
+                        };
                         recovery.record(&run_id, &msg, kind, attempt);
                         // 원본 `recordDriveRun` — 이번 run 에서 라우터가 후보를 넘겼으면
                         // 그 수를 원장에 남긴다 (consume 하면 카운터는 0 으로 돌아간다).
@@ -3163,12 +3177,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "tool_call_id": tc.id,
                             "content": "Permission denied by user."
                         }));
+                        // 모델에게는 위 영어 원문, 화면에는 UI 언어 문구 (37차 QA 재확인 — 거부 카드에 영어가 남았다).
                         renderer.event(&json!({
                             "type": "tool-error",
                             "toolCallId": tc.id,
                             "name": tc.name,
                             "input": input,
-                            "message": "Permission denied by user.",
+                            "message": crate::i18n::tr("사용자가 거부했습니다.", "Permission denied by user."),
                             "policyDenied": "user"
                         }));
                         continue;
@@ -4584,8 +4599,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
     // REL-C01: 승인/질문/exec_gate/도구 중단 시 이미 consume_abort 가 inbox 에서 꺼내 `queue` 에 넣은
     // 프롬프트도 누락·무한 대기하지 않도록 `!queue.is_empty()` 를 함께 확인한다.
+    // 종료 요청이 와 있으면 남은 지시로 이어 가지 않는다 — 이어 가면 위 `'outer` 가 지시를 꺼내지 않아
+    // 빈 실행이 끝없이 돌았다(37차 QA BUG-1210-003 수정 중 발견). 유휴 루프가 종료를 처리한다.
     let redirected = (take_leftover_abort(&control_file, &mut queue) || !queue.is_empty())
-        && !RUN_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst);
+        && !RUN_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+        && !(args.daemon && control::shutdown_requested(&control_file));
     if redirected {
         let _ = cancel_tx.send(false);
     }
@@ -4778,8 +4796,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 디스크에 반영해야 호스트가 `streamEnd` 직후 `undo_status_view` 로 툴바 Undo 버튼을 즉시 켤 수 있다.
     save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await?;
     let _ = undo.save(&cwd);
-    // 자신의 방금 쓰기가 다음 데몬 턴에서 불필요한 재로드를 유발하지 않도록 스탬프 갱신.
-    daemon_stamp = Some(DaemonReloadStamp::capture(&args.config, &cwd, &session_file));
+    // 자신의 방금 쓰기(세션·저널·되돌리기·실행 이력)가 다음 데몬 턴에서 불필요한 재로드를 유발하지
+    // 않도록 그 항목만 갱신한다. 설정·훅·신뢰·MCP 는 실행 전 값을 유지한다 — 예전엔 스탬프 전체를
+    // 다시 찍어, 실행 중에 데스크톱이 저장한 설정·모델이 "이미 본 것"이 되어 다음 실행에 적용되지
+    // 않았다 (37차 QA BUG-1210-001).
+    let fresh_stamp = DaemonReloadStamp::capture(&args.config, &cwd, &session_file);
+    daemon_stamp = Some(match daemon_stamp.take() {
+        Some(prev) => prev.with_own_writes_from(fresh_stamp),
+        None => fresh_stamp,
+    });
     renderer.summary(&final_text, success, &stop_reason);
     if !success && offers_continue(&stop_reason) {
         renderer.offer_continue(&run_id, &stop_reason, "계속해 주세요");
@@ -4841,16 +4866,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // D-2 + plan/05 §3.3: 상주 데몬 모드 — OS `notify` 이벤트 대기로 유휴 CPU/디스크 폴링 제거.
     loop {
         let msgs = read_inbox(&control_file);
+        // 실행 중에 다른 읽기 경로가 꺼낸 종료 요청도 여기서 본다 — 비어 있는지 보기 전에 확인해야
+        // 대기로 빠지지 않는다 (37차 QA BUG-1210-003).
+        if control::take_shutdown_request(&control_file) {
+            tools::cancel_all_background_jobs();
+            break 'daemon_session;
+        }
         if msgs.is_empty() && queue.is_empty() {
             let _ = control::wait_inbox_event(&control_file, Duration::from_millis(250)).await;
             continue;
         }
-        let mut should_exit = false;
         for msg in msgs {
-            if msg["shutdown"].as_bool() == Some(true) || msg["command"].as_str() == Some("shutdown") {
-                should_exit = true;
-                break;
-            }
             for p in crate::p16_admission::parse_control_prompts(&msg) {
                 match p.mode {
                     crate::p16_admission::QueuedPromptMode::AbortRedirect => {
@@ -4871,10 +4897,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                 }
             }
-        }
-        if should_exit {
-            tools::cancel_all_background_jobs();
-            break 'daemon_session;
         }
         if !queue.is_empty() {
             tools::prune_finished_background_jobs();
@@ -5002,7 +5024,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if run_history_changed {
                 run_history = crate::run_history::RunHistory::load(&cwd);
             }
-            let _ = &next_stamp;
+            // 방금 반영한 디스크 상태를 기준으로 삼는다 — 실행 끝에서 설정 항목을 더는 갱신하지 않으므로
+            // 여기서 갱신하지 않으면 매 턴 같은 변경을 다시 읽는다.
+            daemon_stamp = Some(next_stamp);
             allow_for_run = false;
             exec_gate.revoke_run_approval();
             tool_call_counts.clear();
@@ -5739,7 +5763,13 @@ pub(crate) fn read_inbox(control_file: &Path) -> Vec<Value> {
     let files = control::pending_message_files(control_file);
     let mut out = Vec::new();
     for f in files {
-        out.extend(take_message(&f));
+        if let Some(msg) = take_message(&f) {
+            // 어느 읽기 경로가 꺼내든 종료 요청은 남긴다 (37차 QA BUG-1210-003).
+            if control::is_shutdown_message(&msg) {
+                control::note_shutdown_request(control_file);
+            }
+            out.push(msg);
+        }
     }
     out
 }
@@ -6004,6 +6034,10 @@ async fn check_permission(
                 }
             }
         }
+        // 37차 QA BUG-1210-003: 종료 요청이 오면 카드에 답할 사람이 없다 — 빈 중지처럼 카드를 거둔다.
+        if abort_found.is_none() && control::shutdown_requested(control_file) {
+            abort_found = Some((String::new(), Vec::new()));
+        }
         if let Some((text, ids)) = abort_found {
             // 중단 — 승인 대기를 풀어야 실행이 신속히 끝난다(원본 ②-C).
             pending.abort_all();
@@ -6140,6 +6174,10 @@ async fn ask_user(
                 }
             }
         }
+        // 37차 QA BUG-1210-003: 종료 요청이 오면 카드에 답할 사람이 없다 — 빈 중지처럼 카드를 거둔다.
+        if abort_found.is_none() && control::shutdown_requested(control_file) {
+            abort_found = Some((String::new(), Vec::new()));
+        }
         if let Some((text, ids)) = abort_found {
             // 웹뷰 질문 카드가 남지 않게 취소 결과를 내보낸다.
             pending.abort_all();
@@ -6265,6 +6303,20 @@ impl DaemonReloadStamp {
             journal: Self::file_stamp(&ws_root.join("journal.json")),
             run_history: Self::file_stamp(&data_root.join("logs").join("run-history.jsonl")),
             mcp_revision: crate::mcp_host::revision(),
+        }
+    }
+
+    /// 엔진이 실행 중에 스스로 쓰는 항목(되돌리기·세션·저널·실행 이력)만 `fresh` 값으로 바꾼다.
+    /// 다른 프로세스(데스크톱·사용자)가 쓰는 설정·훅·신뢰·MCP 항목은 그대로 둬, 실행 중의 외부
+    /// 변경이 다음 턴 비교에서 드러나게 한다. 신뢰 파일은 엔진도 쓰지만("항상 허용") 다시 읽어도
+    /// 같은 내용이라 무해하고, 놓치는 쪽이 결함이다.
+    fn with_own_writes_from(self, fresh: DaemonReloadStamp) -> DaemonReloadStamp {
+        DaemonReloadStamp {
+            undo: fresh.undo,
+            session: fresh.session,
+            journal: fresh.journal,
+            run_history: fresh.run_history,
+            ..self
         }
     }
 }
@@ -8042,7 +8094,7 @@ async fn run_workflow_with_settings(
                 json!({
                     "ok": false,
                     "kind": "error",
-                    "message": "Usage: /rename <title>",
+                    "message": crate::i18n::tr("사용법: /rename <새 제목>", "Usage: /rename <title>"),
                 })
             } else {
                 let sf = session_file
@@ -8054,9 +8106,13 @@ async fn run_workflow_with_settings(
                     "kind": "text",
                     "title": raw_args,
                     "text": if ok {
-                        format!("Renamed active session to \"{raw_args}\".")
+                        if crate::i18n::ui_language() == crate::config::Language::Ko {
+                            format!("현재 대화 이름을 \"{raw_args}\"(으)로 변경했습니다.")
+                        } else {
+                            format!("Renamed active session to \"{raw_args}\".")
+                        }
                     } else {
-                        "No active session to rename.".to_string()
+                        crate::i18n::tr("이름을 바꿀 활성 대화가 없습니다.", "No active session to rename.").to_string()
                     },
                 })
             }
@@ -10401,6 +10457,85 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 37차 QA BUG-1210-003: 실행 중(질문 카드 대기)에 온 `shutdown` 을 그 읽기 경로가 꺼내도 데몬이
+    /// 끝난다. 같이 온 대기 지시는 시작하지 않는다. 예전엔 꺼낸 뒤 버려 프로세스가 끝나지 않았다.
+    #[tokio::test]
+    async fn a_shutdown_read_during_a_run_still_ends_the_daemon() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-run-shutdown-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = json!({ "question": "Color?", "choices": ["red", "green"], "defaultAnswer": "red" });
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("q1", "ask_user_question", ask),
+            sse_text_turn("must not run", "stop"),
+        ])
+        .await;
+        let mut args = make_test_args(&dir, "pick a color", &base_url, json!({}));
+        args.daemon = true;
+        args.interactive_control = true;
+        args.interactive_control_timeout = Some("60000".into());
+        let inbox = crate::control::inbox_for(args.control_file.as_ref().unwrap());
+        std::fs::create_dir_all(&inbox).unwrap();
+
+        let (reqs_d, inbox_d) = (reqs.clone(), inbox.clone());
+        let driver = tokio::spawn(async move {
+            for _ in 0..400 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if reqs_d.lock().await.len() >= 1 {
+                    // 질문 카드가 뜬 뒤 — 대기 지시와 종료 요청을 함께 넣는다.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    std::fs::write(inbox_d.join("01-q.json"), r#"{"prompts":["queued after shutdown"]}"#).unwrap();
+                    std::fs::write(inbox_d.join("02-sd.json"), r#"{"shutdown":true}"#).unwrap();
+                    return;
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(20), run_command(&args))
+            .await
+            .expect("a shutdown read while a card waits must still end the daemon")
+            .unwrap();
+        let _ = driver.await;
+        assert!(started.elapsed() < Duration::from_secs(15), "must not wait out the 60s card");
+        assert_eq!(reqs.lock().await.len(), 1, "neither the answered turn nor the queued prompt may start");
+        assert!(
+            !crate::control::shutdown_requested(args.control_file.as_ref().unwrap()),
+            "the request is consumed on exit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 37차 QA BUG-1210-009: 도구 인자 JSON 이 깨진 답은 인자 복구 2번(힌트 첨부)으로 끝난다 — 같은
+    /// 요청을 전송 재시도("n/3")로 다시 보내지 않는다. 파서 오류의 "column 500" 이 예전엔 일시
+    /// 오류(`500`)로 읽혀 재시도가 붙었다.
+    #[tokio::test]
+    async fn broken_tool_arguments_are_not_retried_as_a_transport_error() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-bad-args-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `{"a":"` + 494자 = 500자에서 끝나는 문자열 — serde 는 "... column 500" 으로 보고한다.
+        let broken_args = format!("{{\"a\":\"{}", "x".repeat(494));
+        let broken_turn = || {
+            let chunk1 = json!({ "id": "1", "choices": [{ "index": 0, "delta": { "role": "assistant", "tool_calls": [{
+                "index": 0, "id": "w1", "type": "function", "function": { "name": "write_file", "arguments": broken_args.clone() }
+            }] } }] });
+            let chunk2 = json!({ "id": "1", "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] });
+            format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+        };
+        let (base_url, reqs) = spawn_scripted_sse_server((0..8).map(|_| broken_turn()).collect()).await;
+        let args = make_test_args(&dir, "write it", &base_url, json!({}));
+        tokio::time::timeout(Duration::from_secs(60), run_command(&args))
+            .await
+            .expect("run must end")
+            .unwrap();
+        assert_eq!(reqs.lock().await.len(), 3, "first try + two argument recoveries, no transport retries");
+        assert!(RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst), "the run ends as failed");
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 36차 QA BUG-129-001: 쉬는 중에 받은 빈 중지는 상주 엔진을 끝내지 않는다 — 다음 지시가 실행되고,
     /// 프로세스는 `shutdown` 으로만 끝난다.
     #[tokio::test]
@@ -11145,6 +11280,52 @@ mod sub_agent_image_tests {
         assert_eq!(got[0], "C:/a/shot.png");
         assert!(got[1].ends_with("in.png"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod daemon_stamp_tests {
+    use super::*;
+
+    fn stamp(n: u128) -> DaemonReloadStamp {
+        let f = (Some(n), n as u64);
+        DaemonReloadStamp {
+            config: f,
+            hooks: f,
+            undo: f,
+            trust: f,
+            exec_trust: f,
+            session: f,
+            journal: f,
+            run_history: f,
+            mcp_revision: n as u64,
+        }
+    }
+
+    /// 37차 QA BUG-1210-001: 실행이 끝날 때 엔진 자신의 쓰기만 흡수하고, 실행 중 외부에서 바뀐
+    /// 설정·훅·신뢰·MCP 는 다음 턴 비교에서 "바뀜"으로 남아야 한다.
+    #[test]
+    fn run_end_keeps_external_items_from_before_the_run() {
+        let before = stamp(1);
+        let after_run = stamp(2);
+        let merged = before.with_own_writes_from(after_run.clone());
+        for (own, name) in [
+            (merged.undo, "undo"),
+            (merged.session, "session"),
+            (merged.journal, "journal"),
+            (merged.run_history, "run_history"),
+        ] {
+            assert_eq!(own, after_run.session, "{name} 은 실행 끝 값이어야 한다");
+        }
+        for (ext, name) in [
+            (merged.config, "config"),
+            (merged.hooks, "hooks"),
+            (merged.trust, "trust"),
+            (merged.exec_trust, "exec_trust"),
+        ] {
+            assert_ne!(ext, after_run.config, "{name} 변경이 흡수되면 다음 실행에 적용되지 않는다");
+        }
+        assert_ne!(merged.mcp_revision, after_run.mcp_revision);
     }
 }
 

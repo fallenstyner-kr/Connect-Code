@@ -534,12 +534,24 @@ impl WebviewRenderer {
         let msg = crate::webview_protocol::make_stream_end();
         self.write(msg);
         if self.json_mode {
-            self.write(json!({
+            let mut line = json!({
                 "type": "summary",
                 "success": success,
                 "stopReason": stop_reason,
                 "text": text,
-            }));
+            });
+            // 실패한 실행의 요약만 읽는 프로그램도 사유를 알게 한다 — 예전엔 `text` 가 비어 있고 사유는
+            // 앞의 `error` 줄에만 있었다 (37차 QA BUG-1210-010). `text` 는 답 그대로 둔다.
+            if !success {
+                let reason = self
+                    .last_error
+                    .clone()
+                    .or_else(|| describe_run_stop(stop_reason, None, self.language));
+                if let Some(reason) = reason.filter(|r| !r.trim().is_empty()) {
+                    line["error"] = json!(reason);
+                }
+            }
+            self.write(line);
         }
         self.started = false;
         self.last_error = None;
@@ -554,7 +566,7 @@ impl WebviewRenderer {
             "event": {
                 "taskId": run_id,
                 "stage": "incomplete",
-                "title": "Run incomplete",
+                "title": crate::i18n::tr("실행이 끝나지 않았습니다", "Run incomplete"),
                 "status": "paused",
                 "stopReason": stop_reason,
                 "continuationPrompt": continuation_prompt,
@@ -1137,6 +1149,22 @@ mod tests {
         let errors: Vec<&Value> = out.iter().filter(|m| m["type"] == "error").collect();
         assert_eq!(errors.len(), 2);
         assert_eq!(errors[1]["cause"], "fetch failed: connection refused");
+    }
+
+    /// 37차 QA BUG-1210-010: JSON 출력의 실패 요약 줄은 사유를 `error` 에 싣는다. 성공 요약엔 없다.
+    #[test]
+    fn a_failed_json_summary_carries_the_reason() {
+        let settings = Settings::default();
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        renderer.set_json_mode(true);
+        renderer.event(&json!({ "type": "error", "message": "model request exceeded --timeout 5s" }));
+        renderer.summary("", false, "error");
+        renderer.summary("done", true, "completed");
+        let out = renderer.captured.expect("capture enabled");
+        let summaries: Vec<&Value> = out.iter().filter(|m| m["type"] == "summary").collect();
+        assert_eq!(summaries.len(), 2);
+        assert!(summaries[0]["error"].as_str().unwrap_or("").contains("timeout"), "{}", summaries[0]);
+        assert!(summaries[1].get("error").is_none(), "{}", summaries[1]);
     }
 
     #[test]

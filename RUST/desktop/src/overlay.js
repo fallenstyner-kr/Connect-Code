@@ -524,6 +524,7 @@
   /* 설정 창: 저장을 보낸 시점의 값을 "저장된 값"으로 삼는 함수를 돌려준다. */
   var settingsSnapshot = null;
   var settingsRebase = null;
+  var closingAfterSettingsSave = false;
   var modalUnsavedLabel = null;
   /* 가져오기 미리보기 창이 아직 그 창인지 — 늦게 온 답은 창을 닫았으면 버린다. */
   var importShown = null;
@@ -543,6 +544,7 @@
     settingsChanged = null;
     settingsSnapshot = null;
     settingsRebase = null;
+    closingAfterSettingsSave = false;
     importShown = null;
     if (!modal) return;
     modal.remove();
@@ -1270,8 +1272,16 @@
         wrap.appendChild(dl);
       } else if (spec.type === "password") {
         var pw = textInput(state.apiKey || "", "password");
+        pw.setAttribute("autocomplete", "new-password");
         pw.addEventListener("input", function () { state.apiKey = pw.value.trim(); syncMod(); });
-        wrap.appendChild(pw);
+        // 비밀번호 칸은 <form> 안에 둔다 — 밖에 두면 창을 열 때마다 브라우저 콘솔 안내가 이 칸을 붙잡아
+        // 닫은 설정 창 한 벌이 메모리에 남았다 (37차 QA BUG-1210-004). Enter 로 페이지가 바뀌지 않게 막는다.
+        var pwForm = el("form", { autocomplete: "off", style: "margin:0" });
+        pwForm.addEventListener("submit", function (ev) { ev.preventDefault(); });
+        // 숨긴 사용자 이름 칸 — 없으면 "Password forms should have ... username fields" 안내가 같은 식으로 붙잡는다.
+        pwForm.appendChild(el("input", { type: "text", autocomplete: "username", value: "connect-code", tabindex: "-1", "aria-hidden": "true", style: "display:none" }));
+        pwForm.appendChild(pw);
+        wrap.appendChild(pwForm);
       } else if (spec.type === "string") {
         var st = textInput(state[spec.key] !== undefined ? String(state[spec.key]) : "");
         st.addEventListener("input", function () { state[spec.key] = st.value.trim(); syncMod(); });
@@ -1960,18 +1970,21 @@
       var message = settingsSaveMessage(SCHEMA, openedValues, state, workspaceTyped && state.workspace !== openedWorkspace);
       if (String(state.apiKey || "").trim()) message.apiKey = String(state.apiKey).trim();
       save.disabled = true;
+      closingAfterSettingsSave = true;
       setStatus(TEXT.saving, false);
       settingsRebase = settingsSnapshot && settingsSnapshot();
       if (agentsState.dirty && agentsState.config) {
         pendingSettingsMessage = message;
         if (!post({ type: "agentManager:save", config: agentsState.config })) {
           pendingSettingsMessage = null;
+          closingAfterSettingsSave = false;
           save.disabled = false;
           setStatus(TEXT.noHost, true);
         }
         return;
       }
       if (!post(message)) {
+        closingAfterSettingsSave = false;
         save.disabled = false;
         setStatus(TEXT.noHost, true);
       }
@@ -2017,14 +2030,20 @@
     var save = modal.querySelector(".connect-desktop-actions .primary");
     if (save) save.disabled = false;
     if (rejected.length) {
+      closingAfterSettingsSave = false;
       setStatus(TEXT.rejected + rejected.join(", "), true);
       return;
     }
-    // 설정 편집 창은 열어 둔다 — 닫는 것은 사용자가 정한다.
     if (settingsChanged) {
       if (settingsRebase) settingsRebase();
       settingsRebase = null;
-      setStatus(ko ? "저장했습니다. 창은 ✕ 로 닫습니다." : "Saved. Close the window with ✕.", false);
+      if (closingAfterSettingsSave) {
+        closingAfterSettingsSave = false;
+        setStatus(TEXT.saved, false);
+        close();
+        return;
+      }
+      setStatus(TEXT.saved, false);
       return;
     }
     setStatus(TEXT.saved, false);
