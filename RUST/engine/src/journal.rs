@@ -52,10 +52,7 @@ impl EventJournal {
 impl EventJournal {
     pub fn load(workspace: &Path) -> Self {
         let path = workspace.join(".connect-code").join("journal.json");
-        let mut events: Vec<JournalEvent> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let mut events: Vec<JournalEvent> = crate::storage::read_json_or_backup(&path);
         // 과거 판이 저널에 되먹인 재개 스냅샷을 걷어낸다 — 그 항목들 때문에 파일이
         // 실행마다 2배가 됐다 (QA BUG-002). 읽는 순간 고쳐지므로 이미 커진 파일도 줄어든다.
         events.retain(|e| !is_snapshot_echo(&e.text));
@@ -84,7 +81,7 @@ impl EventJournal {
             text: text.to_string(),
             turn,
         });
-        self.save();
+        self.save_or_warn();
     }
 
     /// `kind` 필터로 이벤트 조회.
@@ -251,12 +248,13 @@ impl EventJournal {
         self.events.len()
     }
 
-    pub fn save(&self) {
-        let dir = self.workspace.join(".connect-code");
-        if let Ok(_) = std::fs::create_dir_all(&dir) {
-            if let Ok(raw) = serde_json::to_string_pretty(&self.events) {
-                let _ = std::fs::write(dir.join("journal.json"), raw);
-            }
+    pub fn save(&self) -> Result<(), String> {
+        crate::storage::save_json_atomic(&self.workspace.join(".connect-code").join("journal.json"), &self.events)
+    }
+
+    pub fn save_or_warn(&self) {
+        if let Err(e) = self.save() {
+            crate::storage::warn_save_failed_once("journal.json", &e);
         }
     }
 

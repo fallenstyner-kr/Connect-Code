@@ -1664,7 +1664,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
         // 열린 체크포인트를 먼저 디스크에 남긴다 — 승인 대기 중에 창을 닫아도 "이 요청이 있었고
         // 아무것도 바꾸지 않았다"를 알 수 있어, 다음 Undo 가 이전 작업을 지우지 않는다 (`BUG-003`).
-        let _ = undo.save(&cwd);
+        save_undo_or_warn(&undo, &cwd);
         crate::session::mark_turn_in_flight(&session_file, &prompt);
         // plan/03 §3.1: 턴마다 바뀌는 SecondBrain 검색 결과 등은 `history[0]`(system)가 아니라
         // 해당 `user` 메시지 직전 `<system-reminder>` 로 배치해 KV-캐시 프리픽스를 보존한다.
@@ -2401,7 +2401,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         renderer.summary(&turn_text, false, "error");
                         save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await?;
                         exec_log.run_end("error", iterations);
-                        journal.save();
+                        journal.save_or_warn();
                         crate::storage::ignore_generated_state(&cwd);
                         RUN_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
                         return Ok(());
@@ -3486,7 +3486,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 if !undo_targets.is_empty() {
                     // R-03: 도구 실행 중 강제 종료되더라도 open 체크포인트에 before 스냅샷을 남겨 Undo 가능하게 한다.
-                    let _ = undo.save(&cwd);
+                    save_undo_or_warn(&undo, &cwd);
                 }
                 let mut bash_inflight: Option<std::path::PathBuf> = None;
                 // qwen-code 비교조사(2026-12-05, plan/02 §3 A.1): `git status`/`ls`/`cat` 처럼
@@ -3497,7 +3497,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 let bash_is_readonly =
                     tools::normalize_tool_name(&tc.name) == "bash" && crate::shell_readonly::is_shell_command_readonly(bash_cmd_str);
                 let bash_pre_snap = if tools::normalize_tool_name(&tc.name) == "bash" && !bash_is_readonly {
-                    let _ = undo.save(&cwd);
+                    save_undo_or_warn(&undo, &cwd);
                     // 큰 작업 폴더에서는 이 단계가 수십 초 걸린다 — 한 번 느렸으면 다음부터 시작 전에 알린다(35차 BUG-015).
                     let announced_snapshot = SLOW_UNDO_SNAPSHOT.load(std::sync::atomic::Ordering::Relaxed);
                     if announced_snapshot {
@@ -3852,7 +3852,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     if settings.permission_mode == crate::config::PermissionMode::ReadOnly {
                         tools::ToolOutcome::denied("readOnly mode: writes are disabled")
                     } else {
-                        let _ = undo.save(&cwd);
+                        save_undo_or_warn(&undo, &cwd);
                         let input_c = input.clone();
                         let cwd_c = cwd.clone();
                         let mut undo_owned = std::mem::replace(&mut undo, crate::undo::UndoManager::new(&cwd));
@@ -3863,7 +3863,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         .await
                         .unwrap_or_else(|e| (crate::undo::UndoManager::new(&cwd), Err(format!("lsp_rename worker panicked: {e}"))));
                         undo = undo_back;
-                        let _ = undo.save(&cwd);
+                        save_undo_or_warn(&undo, &cwd);
                         match result {
                             Ok(v) => tools::ToolOutcome::ok("rename applied", v),
                             Err(e) => tools::ToolOutcome::err(e, json!({})),
@@ -4119,7 +4119,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }
                     }
                     // 실행 전에 적어 둔 기록이 디스크에 남아 있으므로 실패했을 때도 저장한다.
-                    let _ = undo.save(&cwd);
+                    save_undo_or_warn(&undo, &cwd);
                 } else if let Some(ref pre) = bash_pre_snap {
                     let recorded = undo.record_bash_diff(pre);
                     undo.refresh_after_for_open_files(pre);
@@ -4783,7 +4783,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             ControlDrain::More => {
                 if !queue.is_empty() {
                     undo.commit_completed();
-                    let _ = undo.save(&cwd);
+                    save_undo_or_warn(&undo, &cwd);
                     if !next_is_goal_continuation {
                         // 이전 턴 스트림을 마감(streamEnd + started=false)해 다음 프롬프트가
                         // 자기 promptIds 로 새 streamStart 를 열어 말풍선 아래에 답을 그리게 한다.
@@ -4801,7 +4801,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     break 'outer;
                 }
                 undo.commit_completed();
-                let _ = undo.save(&cwd);
+                save_undo_or_warn(&undo, &cwd);
                 if !next_is_goal_continuation {
                     renderer.summary(&turn_text, true, "completed");
                 }
@@ -4947,7 +4947,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     }
     // 세션 저널 — `contextStore.journal.enabled` 가 켜져 있을 때만 저장.
     if journal_enabled {
-        journal.save();
+        journal.save_or_warn();
         crate::storage::ignore_generated_state(&cwd);
     }
     // 원본 `mergeReasoningEcho` (finally) — 이 (origin, 모델) 이 `strict-reasoning-echo` 로
@@ -5014,7 +5014,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 되돌리기·세션 영속 (Phase 4-4 + BUG-002) — `streamEnd` (`renderer.summary`) 보다 먼저
     // 디스크에 반영해야 호스트가 `streamEnd` 직후 `undo_status_view` 로 툴바 Undo 버튼을 즉시 켤 수 있다.
     save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await?;
-    let _ = undo.save(&cwd);
+    save_undo_or_warn(&undo, &cwd);
     // 자신의 방금 쓰기(세션·저널·되돌리기·실행 이력)가 다음 데몬 턴에서 불필요한 재로드를 유발하지
     // 않도록 그 항목만 갱신한다. 설정·훅·신뢰·MCP 는 실행 전 값을 유지한다 — 예전엔 스탬프 전체를
     // 다시 찍어, 실행 중에 데스크톱이 저장한 설정·모델이 "이미 본 것"이 되어 다음 실행에 적용되지
@@ -6238,6 +6238,21 @@ pub(crate) fn read_inbox(control_file: &Path) -> Vec<Value> {
     out
 }
 
+/// plan/11 N-3: 되돌리기 기록 저장 실패를 삼키지 않는다 — 저장이 안 되면 `/undo` 가 나중에 "되돌릴 것 없음" 으로만 보여
+/// 원인이 가려졌다. 프로세스당 한 번 stderr 로 알린다(데스크톱은 엔진 stderr 를 경고 카드로 보인다).
+fn save_undo_or_warn(undo: &UndoManager, cwd: &Path) {
+    if let Err(e) = undo.save(cwd) {
+        crate::storage::warn_save_failed_once("undo history", &e.to_string());
+    }
+}
+
+/// plan/11 N-3: "항상 허용" 규칙이 저장되지 않았음을 알린다 — 다음 실행에서 다시 묻는 이유가 보이게.
+fn save_trust_or_warn(trust: &crate::trust::TrustStore, cwd: &Path) {
+    if let Err(e) = trust.save(cwd) {
+        crate::storage::warn_save_failed_once("trust rules", &e.to_string());
+    }
+}
+
 /// 조종 메시지 파일 하나를 꺼낸다(rename → read → delete).
 fn take_message(file: &Path) -> Option<Value> {
     // 읽기 전에 rename — 원본과 같은 경합 회피.
@@ -6282,7 +6297,7 @@ fn apply_permission_response(
     // `allowAlways` (`remember: true`) — non-critical · non-guarded 일 때만 `trust.json` 에 영구 기억한다 (BUG-023).
     if !critical && !guarded && answer.remember.unwrap_or(false) {
         trust.trust(scope);
-        let _ = trust.save(cwd);
+        save_trust_or_warn(&trust, cwd);
     }
     PermissionDecision::Allowed
 }
@@ -6504,7 +6519,7 @@ async fn check_permission_with_note(
             Some(true) => {
                 if !critical && guarded.is_none() {
                     trust.trust(&scope);
-                    let _ = trust.save(cwd);
+                    save_trust_or_warn(&trust, cwd);
                 }
                 return Ok(PermissionDecision::Allowed);
             }
@@ -8459,20 +8474,6 @@ fn parse_workflow(prompt: &str) -> Option<&'static str> {
     crate::slash::SlashCommandRegistry::new().parse(prompt)
 }
 
-/// 워크플로 실행 — plan/goal/multi-edit 모듈을 쓴다 (기본 설정 위임).
-#[allow(dead_code)]
-async fn run_workflow(
-    name: &str,
-    objective: &str,
-    cwd: &Path,
-    verifier: &CompletionVerifier,
-    provider: &Provider,
-    undo: &mut UndoManager,
-) -> Value {
-    let default_settings = Settings::default();
-    run_workflow_with_settings(name, objective, cwd, None, verifier, provider, undo, &default_settings).await
-}
-
 /// `goal.*` 반복 설정의 상한 — 원본 `Settings.ts`(`clampNumber(..., 1, 999, ...)`)·VS Code 설정
 /// 레지스트리·데스크톱 설정 화면이 모두 999 다. E-4(QA 3차 2026-12-03): `/goal` 실행 경로만
 /// 50 으로 조용히 줄여, 화면에서 고른 값이 경고 없이 무시됐다. 상한을 이 하나로 모은다.
@@ -8500,38 +8501,13 @@ async fn run_workflow_with_settings(
     cwd: &Path,
     session_file: Option<&Path>,
     verifier: &CompletionVerifier,
-    provider: &Provider,
+    _provider: &Provider,
     undo: &mut UndoManager,
     settings: &Settings,
 ) -> Value {
     // BUG-003: OMC 슬래시 4종은 인자(서브커맨드)가 비어 있을 때 명령 이름을 덮어쓰면 안 된다.
     let raw_args = objective.trim();
-    // 목적 텍스트가 없으면 워크플로 이름을 쓴다 (직접 호출 단위 테스트 호환; run_command 는 위에서 거부).
-    let objective = if raw_args.is_empty() { name } else { raw_args };
-    let max_phases = settings.raw_u64("plan.maxPhases", 8).clamp(1, 99) as usize;
-    let llm_decomp = settings.raw_bool("plan.llmDecomposition", true);
-    let goal_max_iter = goal_max_iterations(settings);
-    let multi_agents = settings.raw_u64("multiEdit.maxAgents", 2).clamp(1, 16) as usize;
     match name {
-        "plan-execute" => {
-            let mut orch = crate::plan::PlanOrchestrator::new(cwd);
-            let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
-            let mut phases = if llm_decomp {
-                crate::plan::decompose(objective, provider, &cancel_rx)
-                    .await
-                    .unwrap_or_else(|| vec!["분석".into(), "구현".into(), "검증".into()])
-            } else {
-                vec!["분석".into(), "구현".into(), "검증".into()]
-            };
-            phases.truncate(max_phases);
-            let result = orch.execute(
-                objective,
-                phases,
-                |phase| (true, format!("{phase} 완료")),
-                Some(verifier),
-            );
-            result
-        }
         // 되돌리기 (Phase 4-4 · R-04) — 지난 실행의 체크포인트를 되감고 파일을 복원한다 (`--skip` / `--force` 지원).
         "undo" => {
             let tokens: Vec<&str> = raw_args.split_whitespace().collect();
@@ -8542,7 +8518,7 @@ async fn run_workflow_with_settings(
             let mut outcome = if force || skip {
                 match undo.rewind_with_override_detail(None, force, skip) {
                     Ok((restored, backup_dir)) => {
-                        let _ = undo.save(cwd);
+                        save_undo_or_warn(&undo, cwd);
                         let nothing_restored = restored.is_empty();
                         let mut o = json!({
                             "ok": !restored.is_empty() || skip,
@@ -8568,7 +8544,7 @@ async fn run_workflow_with_settings(
             } else {
                 match undo.rewind_last(None) {
                     Ok(restored) => {
-                        let _ = undo.save(cwd);
+                        save_undo_or_warn(&undo, cwd);
                         json!({ "ok": !restored.is_empty(), "restored": restored, "rewind": true })
                     }
                     // 원본 buildRestorePlan/restorable — 충돌이면 되감지 않고 사유 + CLI 안내를 돌려준다.
@@ -8605,7 +8581,7 @@ async fn run_workflow_with_settings(
         "redo" => {
             let mut outcome = match undo.redo_last(None) {
                 Ok(restored) => {
-                    let _ = undo.save(cwd);
+                    save_undo_or_warn(&undo, cwd);
                     json!({ "ok": !restored.is_empty(), "restored": restored, "rewind": false })
                 }
                 Err(blocked) => blocked,
@@ -8615,47 +8591,6 @@ async fn run_workflow_with_settings(
             }
             describe_restore(true, &mut outcome);
             outcome
-        }
-        "goal" => {
-            let mut rt = crate::goal::GoalRuntime::new(cwd, goal_max_iter);
-            let result = rt.run("goal", |_g, i| (format!("iter {i}"), i >= 1));
-            result
-        }
-        "ultrawork" => {
-            let orch = crate::multiedit::MultiEditOrchestrator::new(cwd);
-            let tasks: Vec<String> = (1..=multi_agents).map(|i| format!("task-{i}")).collect();
-            let results = orch.execute(tasks, |_id, _wt| (true, "done".into()));
-            orch.worktrees.cleanup();
-            crate::multiedit::MultiEditOrchestrator::summarize(&results)
-        }
-        "autopilot" => {
-            // 전체 자율 — plan + goal + verify.
-            let mut orch = crate::plan::PlanOrchestrator::new(cwd);
-            let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
-            let mut phases = if llm_decomp {
-                crate::plan::decompose(objective, provider, &cancel_rx)
-                    .await
-                    .unwrap_or_else(|| vec!["분석".into(), "구현".into(), "검증".into()])
-            } else {
-                vec!["분석".into(), "구현".into(), "검증".into()]
-            };
-            phases.truncate(max_phases);
-            let plan = orch.execute(
-                objective,
-                phases,
-                |phase| (true, format!("{phase} 완료")),
-                Some(verifier),
-            );
-            let mut rt = crate::goal::GoalRuntime::new(cwd, goal_max_iter);
-            let goal = rt.run("autopilot", |_g, i| (format!("iter {i}"), i >= 1));
-            json!({ "ok": true, "plan": plan, "goal": goal })
-        }
-        "multi-edit" => {
-            let orch = crate::multiedit::MultiEditOrchestrator::new(cwd);
-            let tasks: Vec<String> = (1..=multi_agents).map(|i| format!("task-{i}")).collect();
-            let results = orch.execute(tasks, |_id, _wt| (true, "done".into()));
-            orch.worktrees.cleanup();
-            crate::multiedit::MultiEditOrchestrator::summarize(&results)
         }
         // G-07 (p8) — OMC 카탈로그 4종 배선: 원본 SlashCommandRegistry 의 슬래시 커맨드 4종.
         // permission/설정 게이트는 원본처럼 live 설정에서 읽는다.
@@ -9044,42 +8979,6 @@ pub(crate) mod tests {
         s.base_url = "stub://default".into();
         s.model = "stub-model".into();
         Provider::connect(&s)
-    }
-
-    #[tokio::test]
-    async fn run_workflow_plan() {
-        let dir = std::env::temp_dir().join(format!("connect-wf-plan-{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(&dir);
-        let v = CompletionVerifier::new(vec![]);
-        let p = stub_provider();
-        let mut undo = crate::undo::UndoManager::new(&dir);
-        let r = run_workflow("plan-execute", "", &dir, &v, &p, &mut undo).await;
-        assert_eq!(r["ok"], true);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn run_workflow_goal() {
-        let dir = std::env::temp_dir().join(format!("connect-wf-goal-{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(&dir);
-        let v = CompletionVerifier::new(vec![]);
-        let p = stub_provider();
-        let mut undo = crate::undo::UndoManager::new(&dir);
-        let r = run_workflow("goal", "", &dir, &v, &p, &mut undo).await;
-        assert_eq!(r["status"], "done");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn run_workflow_ultrawork() {
-        let dir = std::env::temp_dir().join(format!("connect-wf-ultra-{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(&dir);
-        let v = CompletionVerifier::new(vec![]);
-        let p = stub_provider();
-        let mut undo = crate::undo::UndoManager::new(&dir);
-        let r = run_workflow("ultrawork", "", &dir, &v, &p, &mut undo).await;
-        assert_eq!(r["ok"], 2);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// U-4: 사용자 프롬프트 뒤에 도구 결과가 없을 때만 "첫 호출" — 그때만 라우터가 가벼운 모델을 고를 수 있다.

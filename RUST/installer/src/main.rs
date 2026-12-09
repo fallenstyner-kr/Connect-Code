@@ -1166,6 +1166,8 @@ mod win_gui {
     const WM_CLOSE: u32 = 0x0010;
     const WM_APP_PROGRESS: u32 = 0x8001;
     const WM_APP_DONE: u32 = 0x8002;
+    /// plan/11 R-2: 폴더 찾기 창(PowerShell) 결과 — 창 스레드를 막지 않으려 별도 스레드가 받아 이 메시지로 돌려준다.
+    const WM_APP_BROWSED: u32 = 0x8003;
     const MB_OK: u32 = 0x0000_0000;
     const MB_ICONERROR: u32 = 0x0000_0010;
     const MB_ICONINFORMATION: u32 = 0x0000_0040;
@@ -1395,6 +1397,30 @@ mod win_gui {
         if chosen.is_empty() { None } else { Some(chosen) }
     }
 
+    /// 폴더 찾기 창이 이미 열려 있으면 또 열지 않는다.
+    static BROWSE_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// plan/11 R-2: 폴더 찾기 창을 별도 스레드에서 띄운다 — 예전에는 창 메시지 처리 안에서 PowerShell 을 기다려 설치기
+    /// 창이 "응답 없음" 으로 굳었다. 결과는 `WM_APP_BROWSED`(`w_param`=어느 버튼, `l_param`=`Box<String>`, 취소면 빈 문자열)로 온다.
+    unsafe fn start_browse(hwnd: HWND, button_id: usize, initial: String) {
+        if BROWSE_OPEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        EnableWindow(GetDlgItem(hwnd, ID_BTN_BROWSE_INSTALL as i32), 0);
+        EnableWindow(GetDlgItem(hwnd, ID_BTN_BROWSE_DATA as i32), 0);
+        let hwnd_addr = hwnd as usize;
+        std::thread::spawn(move || {
+            let chosen = browse_folder_dialog(&initial).unwrap_or_default();
+            let boxed = Box::into_raw(Box::new(chosen));
+            // SAFETY: 창이 이미 닫혔으면 게시가 실패한다 — 그때는 상자를 되찾아 버린다.
+            unsafe {
+                if PostMessageW(hwnd_addr as HWND, WM_APP_BROWSED, button_id as WPARAM, boxed as LPARAM) == 0 {
+                    drop(Box::from_raw(boxed));
+                }
+            }
+        });
+    }
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -1531,19 +1557,12 @@ mod win_gui {
                     ID_BTN_BROWSE_INSTALL => {
                         let edit = GetDlgItem(hwnd, ID_EDIT_INSTALL_DIR as i32);
                         let cur = get_hwnd_text(edit);
-                        if let Some(chosen) = browse_folder_dialog(&cur) {
-                            let adjusted = normalize_browse_install_dir(Path::new(&chosen));
-                            let w = wide(&adjusted.to_string_lossy());
-                            SetWindowTextW(edit, w.as_ptr());
-                        }
+                        start_browse(hwnd, ID_BTN_BROWSE_INSTALL as usize, cur);
                     }
                     ID_BTN_BROWSE_DATA => {
                         let edit = GetDlgItem(hwnd, ID_EDIT_DATA_DIR as i32);
                         let cur = get_hwnd_text(edit);
-                        if let Some(chosen) = browse_folder_dialog(&cur) {
-                            let w = wide(&chosen);
-                            SetWindowTextW(edit, w.as_ptr());
-                        }
+                        start_browse(hwnd, ID_BTN_BROWSE_DATA as usize, cur);
                     }
                     ID_BTN_CANCEL => {
                         let busy = STATE.with(|c| c.borrow().as_ref().map(|s| s.busy).unwrap_or(false));
@@ -1570,6 +1589,29 @@ mod win_gui {
                         start_worker(hwnd);
                     }
                     _ => {}
+                }
+                0
+            }
+            WM_APP_BROWSED => {
+                let msg_ptr = l_param as *mut String;
+                let chosen = if msg_ptr.is_null() { String::new() } else { *Box::from_raw(msg_ptr) };
+                BROWSE_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+                let busy = STATE.with(|c| c.borrow().as_ref().map(|s| s.busy).unwrap_or(false));
+                if !busy {
+                    EnableWindow(GetDlgItem(hwnd, ID_BTN_BROWSE_INSTALL as i32), 1);
+                    EnableWindow(GetDlgItem(hwnd, ID_BTN_BROWSE_DATA as i32), 1);
+                }
+                if !chosen.is_empty() {
+                    if w_param == ID_BTN_BROWSE_INSTALL as usize {
+                        let edit = GetDlgItem(hwnd, ID_EDIT_INSTALL_DIR as i32);
+                        let adjusted = normalize_browse_install_dir(Path::new(&chosen));
+                        let w = wide(&adjusted.to_string_lossy());
+                        SetWindowTextW(edit, w.as_ptr());
+                    } else {
+                        let edit = GetDlgItem(hwnd, ID_EDIT_DATA_DIR as i32);
+                        let w = wide(&chosen);
+                        SetWindowTextW(edit, w.as_ptr());
+                    }
                 }
                 0
             }

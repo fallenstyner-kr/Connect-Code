@@ -221,10 +221,8 @@ fn read_markdown_notes(root: &Path) -> Vec<BrainNote> {
 impl BrainVault {
     pub fn load(workspace: &Path) -> Self {
         let path = brain_dir(workspace).join("vault.json");
-        let notes: Vec<BrainNote> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        // plan/11 N-2: 읽을 수 없는 파일은 백업한 뒤 비운다 — 다음 저장이 원본을 덮어쓰지 못하게.
+        let notes: Vec<BrainNote> = crate::storage::read_json_or_backup(&path);
         BrainVault {
             notes,
             external: Vec::new(),
@@ -261,8 +259,20 @@ impl BrainVault {
         }
     }
 
-    /// 개념 저장 — `brain_write`.
+    /// 개념 저장 — `brain_write`. 저장 실패는 stderr 경고로만 알린다(`write_checked` 는 실패를 돌려준다).
     pub fn write(&mut self, title: &str, tags: &[String], body: &str) -> String {
+        let id = self.push_note(title, tags, body);
+        self.save_or_warn();
+        id
+    }
+
+    /// plan/11 N-2: 저장이 실패하면 `Err(사유)` — 도구가 모델에 "저장됨" 이라고 거짓 보고하지 않게 한다.
+    pub fn write_checked(&mut self, title: &str, tags: &[String], body: &str) -> Result<String, String> {
+        let id = self.push_note(title, tags, body);
+        self.save().map(|_| id)
+    }
+
+    fn push_note(&mut self, title: &str, tags: &[String], body: &str) -> String {
         let id = format!("br-{}", uuid::Uuid::new_v4().simple());
         let created = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -275,7 +285,6 @@ impl BrainVault {
             body: body.to_string(),
             created,
         });
-        self.save();
         id
     }
 
@@ -294,7 +303,7 @@ impl BrainVault {
         note.title = title.to_string();
         note.tags = tags.to_vec();
         note.body = body.to_string();
-        self.save();
+        self.save_or_warn();
         true
     }
 
@@ -382,12 +391,13 @@ impl BrainVault {
         self.notes.len() + self.external.len()
     }
 
-    pub fn save(&self) {
-        let dir = brain_dir(&self.workspace);
-        if let Ok(_) = std::fs::create_dir_all(&dir) {
-            if let Ok(raw) = serde_json::to_string_pretty(&self.notes) {
-                let _ = std::fs::write(dir.join("vault.json"), raw);
-            }
+    pub fn save(&self) -> Result<(), String> {
+        crate::storage::save_json_atomic(&brain_dir(&self.workspace).join("vault.json"), &self.notes)
+    }
+
+    fn save_or_warn(&self) {
+        if let Err(e) = self.save() {
+            crate::storage::warn_save_failed_once("brain vault", &e);
         }
     }
 }
@@ -431,7 +441,10 @@ pub fn run_tool(
                 .or_else(|| input["content"].as_str())
                 .or_else(|| input["text"].as_str())
                 .unwrap_or("");
-            let id = vault.write(title, &tags, body);
+            let id = match vault.write_checked(title, &tags, body) {
+                Ok(id) => id,
+                Err(e) => return (false, json!({}), format!("brain_write failed: concept was not saved ({e})")),
+            };
             ensure_obsidian_config(workspace, settings);
             // 저장 → 컴파일 파이프라인 (원본 규약: 저장된 노트는 배치로 컴파일된다 —
             // 여기선 저장 시점에 그 배치 진입점을 탄다. 게이트 꺼져 있으면 아무것도 안 한다).
@@ -590,6 +603,39 @@ pub fn run_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// plan/11 N-2: 저장이 실패하면 도구가 "저장됨" 이라고 하지 않는다.
+    #[test]
+    fn brain_write_reports_failure_instead_of_claiming_saved() {
+        let dir = std::env::temp_dir().join(format!("connect-brain-fail-{}", uuid::Uuid::new_v4()));
+        // vault.json 자리에 폴더를 둬 쓰기를 실패시킨다.
+        std::fs::create_dir_all(dir.join(".connect-code").join("brain").join("vault.json")).unwrap();
+        let (ok, _, text) = run_tool("brain_write", &json!({ "title": "T", "body": "B" }), &dir, None);
+        assert!(!ok, "{text}");
+        assert!(text.contains("not saved"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/11 N-2: 손상된 vault.json 은 백업되고, 다음 저장이 원본을 지우지 않는다.
+    #[test]
+    fn corrupt_vault_is_kept_as_backup_before_the_next_save() {
+        let dir = std::env::temp_dir().join(format!("connect-brain-bak-{}", uuid::Uuid::new_v4()));
+        let bdir = dir.join(".connect-code").join("brain");
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join("vault.json"), "[{\"id\": \"half").unwrap();
+        let mut v = BrainVault::load(&dir);
+        assert_eq!(v.len(), 0);
+        v.write("New", &[], "body");
+        let baks: Vec<_> = std::fs::read_dir(&bdir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("vault.json.corrupt-"))
+            .collect();
+        assert_eq!(baks.len(), 1);
+        assert_eq!(std::fs::read_to_string(baks[0].path()).unwrap(), "[{\"id\": \"half");
+        assert_eq!(BrainVault::load(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn write_and_read() {

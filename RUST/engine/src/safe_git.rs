@@ -132,6 +132,12 @@ impl SafeGit {
     }
 }
 
+/// plan/11 N-4: 요청 경로에서 부르는 짧은 git(상태·설정 조회·`cat-file`)의 제한 시간. 정상은 1초 안쪽이며,
+/// 잠금 대기·응답 없는 네트워크 드라이브에서만 닿는다. 초과하면 호출자가 느리지만 정확한 폴백을 쓴다.
+pub const GIT_QUICK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// 큰 저장소의 `add -A` · `commit` · `worktree add/remove` 처럼 오래 걸릴 수 있는 git 의 제한 시간.
+pub const GIT_HEAVY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// H-6: `Command::output()` 에 제한 시간을 둔 판 — 초과하면 프로세스 트리를 정리하고 `TimedOut` 을 돌려준다.
 /// 출력 파이프는 별도 스레드가 비워 가득 찬 파이프로 인한 교착이 없다.
 pub fn output_within(cmd: &mut Command, timeout: std::time::Duration) -> std::io::Result<std::process::Output> {
@@ -181,9 +187,9 @@ fn repository_overrides(dir: &Path) -> Vec<(String, String)> {
         return Vec::new();
     }
     // 설정을 읽는 것은 아무것도 실행하지 않는다.
-    let listed = base_command(dir)
-        .args(["config", "--list", "--show-scope", "--includes", "-z"])
-        .output();
+    let mut list_cmd = base_command(dir);
+    list_cmd.args(["config", "--list", "--show-scope", "--includes", "-z"]);
+    let listed = output_within(&mut list_cmd, GIT_QUICK_TIMEOUT);
     match listed {
         Ok(out) if out.status.success() => overrides_for(&String::from_utf8_lossy(&out.stdout)),
         _ => Vec::new(),

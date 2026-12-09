@@ -42,11 +42,13 @@ impl WorktreeManager {
         let dir = self.root.join(id);
         let branch = format!("connect-medit/{id}");
         let path = dir.to_string_lossy().to_string();
-        if let Ok(out) = crate::safe_git::SafeGit::new(&self.workspace)
-            .command()
-            .args(["worktree", "add", "-b", branch.as_str(), path.as_str()])
-            .output()
-        {
+        // plan/11 N-4: 제한 시간 안에 못 끝나면 아래의 "평범한 폴더" 폴백으로 간다.
+        if let Ok(out) = crate::safe_git::output_within(
+            crate::safe_git::SafeGit::new(&self.workspace)
+                .command()
+                .args(["worktree", "add", "-b", branch.as_str(), path.as_str()]),
+            crate::safe_git::GIT_HEAVY_TIMEOUT,
+        ) {
             if out.status.success() {
                 return (dir, Some(branch));
             }
@@ -62,7 +64,10 @@ impl WorktreeManager {
     /// 사라진 채 "completed" 로 보고됐다. 이제 기록하지 못하면 `Err`(사유)를 돌려준다.
     pub fn commit_worktree(wt: &Path, message: &str) -> Result<Vec<String>, String> {
         let git = crate::safe_git::SafeGit::new(wt);
-        let status = git.command().args(["status", "--porcelain"]).output();
+        let status = crate::safe_git::output_within(
+            git.command().args(["status", "--porcelain"]),
+            crate::safe_git::GIT_HEAVY_TIMEOUT,
+        );
         let st = status.map_err(|e| format!("git status failed: {e}"))?;
         if !st.status.success() {
             return Err(format!(
@@ -88,10 +93,11 @@ impl WorktreeManager {
         // 원본 `commitWorktreeChanges` 는 인라인 identity · gpgsign 덮어쓰기로 커밋해 전역 git 설정에
         // 기대지 않는다. 사용자의 이름 · 이메일이 설정돼 있으면 그대로 쓰고(작성자 보존), 없는 것만 채운다.
         let configured = |key: &str| {
-            git.command()
-                .args(["config", "--get", key])
-                .output()
-                .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+            crate::safe_git::output_within(
+                git.command().args(["config", "--get", key]),
+                crate::safe_git::GIT_QUICK_TIMEOUT,
+            )
+            .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
                 .unwrap_or(false)
         };
         let mut commit_cfg: Vec<String> = vec!["-c".into(), "commit.gpgsign=false".into()];
@@ -106,9 +112,7 @@ impl WorktreeManager {
             if args[0] == "commit" {
                 cmd.args(&commit_cfg);
             }
-            let out = cmd
-                .args(args)
-                .output()
+            let out = crate::safe_git::output_within(cmd.args(args), crate::safe_git::GIT_HEAVY_TIMEOUT)
                 .map_err(|e| format!("git {} failed: {e}", args[0]))?;
             if out.status.success() {
                 return Ok(());
@@ -137,14 +141,17 @@ impl WorktreeManager {
         let dir = self.root.join(id);
         let path_str = dir.to_string_lossy().to_string();
         let git = crate::safe_git::SafeGit::new(&self.workspace);
-        let _ = git
-            .command()
-            .args(["worktree", "remove", "--force", path_str.as_str()])
-            .output();
+        let _ = crate::safe_git::output_within(
+            git.command().args(["worktree", "remove", "--force", path_str.as_str()]),
+            crate::safe_git::GIT_HEAVY_TIMEOUT,
+        );
         if dir.exists() {
             let _ = std::fs::remove_dir_all(&dir);
         }
-        let _ = git.command().args(["worktree", "prune"]).output();
+        let _ = crate::safe_git::output_within(
+            git.command().args(["worktree", "prune"]),
+            crate::safe_git::GIT_QUICK_TIMEOUT,
+        );
     }
 
     /// 모든 워크트리 삭제.

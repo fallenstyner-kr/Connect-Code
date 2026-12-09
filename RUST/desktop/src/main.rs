@@ -286,17 +286,17 @@ fn unsaved_list(files: &[String]) -> String {
     list.join("\n")
 }
 
-/// 폴더를 바꿔도 되는가 — 저장하지 않은 편집 내용이 있으면 묻는다.
-fn may_leave_workspace(ctx: &Ctx) -> bool {
+/// 폴더를 바꾸기 전에 물어야 하는 말 — 저장하지 않은 편집 내용이 없으면 `None`(바로 바꿔도 된다).
+fn leave_workspace_question(ctx: &Ctx) -> Option<(isize, String)> {
     let files = ctx.unsaved.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if files.is_empty() {
-        return true;
+        return None;
     }
     let owner = *ctx.window_hwnd.lock().unwrap_or_else(|e| e.into_inner());
-    confirm_dialog(
+    Some((
         owner,
-        &tr!("저장하지 않은 파일이 있습니다:\n{}\n\n폴더를 바꾸면 이 변경은 사라집니다. 계속할까요?", "Some files are not saved:\n{}\n\nChanging the folder discards these changes. Continue?", unsaved_list(&files)),
-    )
+        tr!("저장하지 않은 파일이 있습니다:\n{}\n\n폴더를 바꾸면 이 변경은 사라집니다. 계속할까요?", "Some files are not saved:\n{}\n\nChanging the folder discards these changes. Continue?", unsaved_list(&files)),
+    ))
 }
 
 /// MCP 대시보드가 그릴 내용 — 설정 파일 서버에 작업 폴더의 `.mcp.json` · Claude 호환 서버와 실시간 연결 상태(`live`)를
@@ -1385,6 +1385,8 @@ fn start_mcp_host(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
 }
 
 /// 승인할 실행 내용을 보이고, 동의하면 연결한다.
+///
+/// plan/11 R-1: 확인 창은 별도 스레드에서 띄운다 — IPC 워커가 창 안에서 멈추지 않게.
 fn approve_mcp_server(ctx: &Ctx, name: &str) {
     let Some(host) = ctx.mcp_host.get() else { return };
     let Some(item) = host.approval_item(name) else { return };
@@ -1392,11 +1394,16 @@ fn approve_mcp_server(ctx: &Ctx, name: &str) {
     let detail: String = item.detail.chars().take(600).collect();
     let source = &item.source;
     let text = tr!("작업 폴더의 MCP 서버 '{name}' 를 이 PC 에서 실행하도록 승인할까요?\n\n{detail}\n\n정의한 파일: {source}\n\n믿을 수 있는 프로젝트일 때만 승인하세요.", "Approve running the MCP server '{name}' from this folder on this computer?\n\n{detail}\n\nDefined in: {source}\n\nApprove only for a project you trust.");
-    if confirm_dialog(owner, &text) {
-        if let Err(e) = host.approve(&item) {
-            eprintln!("[mcp] 승인을 저장하지 못했습니다: {e}");
+    let host_cell = ctx.mcp_host.clone();
+    thread::spawn(move || {
+        if confirm_dialog(owner, &text) {
+            if let Some(host) = host_cell.get() {
+                if let Err(e) = host.approve(&item) {
+                    eprintln!("[mcp] 승인을 저장하지 못했습니다: {e}");
+                }
+            }
         }
-    }
+    });
 }
 
 /// 한 번의 워커 처리에서 메시지 사이에 이어지는 상태.
@@ -1405,6 +1412,21 @@ struct IpcBatch {
     /// 이번 처리에서 `ready` 를 이미 처리했다 — 바로 뒤따른 `getModels` 는 모델을 다시 묻지 않는다 (P3-3).
     ready: bool,
 }
+
+/// plan/11 N-8: 화면(JS)이 보내지 않는데 핸들러만 남아 있는 IPC 메시지 — **사유와 함께 등재**한다. 사유가 참이 아니게 되면
+/// (화면이 보내기 시작하면) 시험 `every_ipc_handler_is_called_by_the_renderer_or_listed_with_a_reason` 이 이 항목을 지우라고 알린다.
+/// 등재 없이 호출처 없는 핸들러가 생기면 같은 시험이 실패한다 — "동작하는 기능" 으로 오인되지 않게 한다.
+#[cfg(test)]
+const NOT_CALLED_BY_RENDERER: &[(&str, &str)] = &[
+    (
+        "desktop:getUndoStatus",
+        "되돌리기 상태는 시작 때와 되돌리기·다시 실행·실행 종료 뒤에 `updateUndoStatus` 로 밀어 넣는다 — 화면이 따로 묻지 않는다",
+    ),
+    (
+        "desktop:getPromptLibrary",
+        "프롬프트 라이브러리는 시작 때 `setPromptLibrary` 로 밀어 넣고 저장 실패 때는 다시 보낸다 — 화면이 따로 묻지 않는다",
+    ),
+];
 
 /// 우선 통로 메시지 — 중지와 승인 · 질문 응답. 일반 메시지보다 먼저, 일반 메시지 하나를
 /// 처리할 때마다 다시 확인한다 (plan/07 §3.2-1). 같은 처리 안의 중지는 한 번만 실행한다.
@@ -1741,8 +1763,43 @@ fn handle_normal_ipc(
 
         // Desktop 설정 편집 화면의 저장.
         "desktop:saveSettings" => {
-            let (applied, rejected) = save_settings(&ctx_w.config_file, &ctx_w.workspace, &m);
-            after_settings_applied(ctx_w, &proxy_w, &applied, &rejected);
+            // plan/11 R-2: 설정 화면에서 작업 폴더를 바꿀 때도 `desktop:setWorkspaceFolder` 와 같이 저장하지 않은 편집 내용을
+            // 먼저 묻는다(창은 별도 스레드, "예" 면 같은 메시지를 `confirmed` 로 다시 넣는다). 아무것도 쓰기 전에 묻는다.
+            let new_folder = m["workspace"].as_str().map(str::trim).unwrap_or("");
+            let changes_folder = !new_folder.is_empty()
+                && new_folder != ctx_w.workspace.as_str()
+                && std::path::Path::new(new_folder).is_dir();
+            let question = if m["confirmed"].as_bool() == Some(true) || !changes_folder {
+                None
+            } else {
+                leave_workspace_question(&ctx_w)
+            };
+            if let Some((owner, text)) = question {
+                let ipc = ctx_w.ipc.clone();
+                let wake = ctx_w.ipc_wake.clone();
+                let proxy = proxy_w.clone();
+                let mut again = m.clone();
+                again["confirmed"] = Value::Bool(true);
+                thread::spawn(move || {
+                    if confirm_dialog(owner, &text) {
+                        ipc.push(again);
+                        wake_worker(&wake);
+                    } else {
+                        // 설정 화면이 "저장 중" 에서 기다리지 않게 — 아무것도 저장하지 않았다고 알린다.
+                        let _ = eval_call(
+                            &proxy,
+                            "window.__connectDesktop && window.__connectDesktop.settingsSaved",
+                            &serde_json::json!({
+                                "applied": [],
+                                "rejected": [tr!("저장하지 않은 파일이 있어 설정을 저장하지 않았습니다.", "Settings were not saved because some files have unsaved changes.")],
+                            }),
+                        );
+                    }
+                });
+            } else {
+                let (applied, rejected) = save_settings(&ctx_w.config_file, &ctx_w.workspace, &m);
+                after_settings_applied(ctx_w, &proxy_w, &applied, &rejected);
+            }
         }
 
         // 웹뷰의 i18n:get 요청 응답 (언어 변경 직후 즉시 새 번들 · 로캘 전달).
@@ -2271,9 +2328,24 @@ fn handle_normal_ipc(
                 let initial_ws = ctx_w.workspace.clone();
                 let ipc_q = ctx_w.ipc.clone();
                 let wake = ctx_w.ipc_wake.clone();
+                let proxy = proxy_w.clone();
                 thread::spawn(move || {
                     let picked = pick_folder_dialog(&initial_ws);
                     FOLDER_PICKER_OPEN.store(false, Ordering::SeqCst);
+                    // plan/11 R-2: Windows 밖에서는 폴더 선택 창이 없어 눌러도 아무 일도 없었다 — 이유를 알린다.
+                    if picked.is_none() && cfg!(not(target_os = "windows")) {
+                        let _ = eval_message(
+                            &proxy,
+                            &notice(
+                                &tr!(
+                                    "이 플랫폼에는 폴더 선택 창이 없습니다. 작업 폴더는 `connect-desktop <폴더>` 로 열거나 설정에서 경로를 직접 입력하세요.",
+                                    "This platform has no folder picker. Open a folder with `connect-desktop <folder>` or type the path in Settings."
+                                ),
+                                &tr!("작업 폴더", "Work folder"),
+                                "info",
+                            ),
+                        );
+                    }
                     if let Some(path) = picked {
                         ipc_q.push(serde_json::json!({
                             "type": "desktop:setWorkspaceFolder",
@@ -2286,7 +2358,21 @@ fn handle_normal_ipc(
         }
         "desktop:setWorkspaceFolder" => {
             let target = m["path"].as_str().unwrap_or("").trim();
-            if !target.is_empty() && may_leave_workspace(&ctx_w) {
+            // plan/11 R-1: 확인 창은 별도 스레드에서 띄운다 — 예전에는 IPC 워커가 `MessageBoxW` 안에서 멈춰 창이 열려 있는
+            // 동안 중지·승인 응답이 처리되지 않았다. 사용자가 "예" 하면 같은 메시지를 `confirmed` 로 다시 넣는다.
+            let confirmed = m["confirmed"].as_bool().unwrap_or(false);
+            let question = if confirmed || target.is_empty() { None } else { leave_workspace_question(&ctx_w) };
+            if let Some((owner, text)) = question {
+                let ipc = ctx_w.ipc.clone();
+                let wake = ctx_w.ipc_wake.clone();
+                let path = target.to_string();
+                thread::spawn(move || {
+                    if confirm_dialog(owner, &text) {
+                        ipc.push(serde_json::json!({ "type": "desktop:setWorkspaceFolder", "path": path, "confirmed": true }));
+                        wake_worker(&wake);
+                    }
+                });
+            } else if !target.is_empty() {
                 match switch_workspace(&ctx_w.config_file, target) {
                     Ok(new_ws) => after_workspace_switch(ctx_w, &proxy_w, new_ws),
                     Err(err) => {
@@ -5056,13 +5142,17 @@ fn send_connection_status(
 /// API 키를 작업공간(`<workspace>/.connect-code/secrets.json`)과 설정 폴더(`%APPDATA%/connect-code/.connect-code/secrets.json`)
 /// 양쪽 모두에 저장한다 — A-2: 프로필별 독립 키(`apiKey:<profile>`)와 공용 키(`apiKey`)를 함께 관리하며
 /// D-1: Windows DPAPI 로 암호화한다.
-fn save_api_key_secret_for(config_file: &str, workspace: &str, profile: Option<&str>, api_key: &str) {
+///
+/// plan/11 N-1: 쓰기 실패를 돌려준다 — 예전에는 `let _ = store.save()` 로 버려 화면이 "저장됨" 으로 진행했다.
+/// 두 저장소를 모두 시도하고, 하나라도 실패하면 실패한 곳을 사유에 담는다(키 값은 넣지 않는다).
+fn save_api_key_secret_for(config_file: &str, workspace: &str, profile: Option<&str>, api_key: &str) -> Result<(), String> {
     let key = api_key.trim();
     if key.is_empty() {
-        return;
+        return Ok(());
     }
     let _ = workspace;
-    let write_to = |dir: &std::path::Path| {
+    let mut failures: Vec<String> = Vec::new();
+    let mut write_to = |dir: &std::path::Path| {
         let mut store = connect_engine::config::SecretStore::load(dir);
         if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
             store.set_profile_api_key(p, key);
@@ -5071,7 +5161,9 @@ fn save_api_key_secret_for(config_file: &str, workspace: &str, profile: Option<&
         if profile.is_none() {
             store.set(connect_engine::config::SECRET_API_KEY, key);
         }
-        let _ = store.save(dir);
+        if let Err(e) = store.save(dir) {
+            failures.push(format!("{}: {e}", dir.display()));
+        }
     };
     // BUG-025: 작업공간(`<workspace>/.connect-code/secrets.json`)에는 API 키를 저장하지 않는다.
     // 설정 폴더(`<data_root>` / `%APPDATA%/connect-code`)와 공유 시크릿 저장소만 사용한다.
@@ -5100,7 +5192,18 @@ fn save_api_key_secret_for(config_file: &str, workspace: &str, profile: Option<&
         if profile.is_none() {
             shared.set(connect_engine::config::SECRET_API_KEY, key);
         }
-        let _ = shared.save_shared();
+        if let Err(e) = shared.save_shared() {
+            failures.push(format!("shared: {e}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(tr!(
+            "API 키를 저장하지 못했습니다 ({})",
+            "Could not save the API key ({})",
+            failures.join("; ")
+        ))
     }
 }
 
@@ -5147,7 +5250,7 @@ fn run_engine_agent_manager_cmd(engine_bin: &std::path::Path, workspace: &str, a
     }
 }
 
-fn save_api_key_secret(config_file: &str, workspace: &str, api_key: &str) {
+fn save_api_key_secret(config_file: &str, workspace: &str, api_key: &str) -> Result<(), String> {
     let cfg = read_config_json(config_file);
     let active = cfg["activeProfile"]
         .as_str()
@@ -5155,9 +5258,10 @@ fn save_api_key_secret(config_file: &str, workspace: &str, api_key: &str) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    save_api_key_secret_for(config_file, workspace, None, api_key);
-    if let Some(prof) = active.as_deref() {
-        save_api_key_secret_for(config_file, workspace, Some(prof), api_key);
+    let first = save_api_key_secret_for(config_file, workspace, None, api_key);
+    match active.as_deref() {
+        Some(prof) => first.and(save_api_key_secret_for(config_file, workspace, Some(prof), api_key)),
+        None => first,
     }
 }
 
@@ -5185,7 +5289,9 @@ fn sync_api_key_secret(config_file: &str, workspace: &str) {
             .filter(|k| !k.is_empty())
     });
     if let (Some(k), None) = (ws_key, cfg_key) {
-        save_api_key_secret(config_file, workspace, &k);
+        if let Err(e) = save_api_key_secret(config_file, workspace, &k) {
+            eprintln!("[desktop] {e}");
+        }
     }
 }
 
@@ -6103,12 +6209,17 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(workspace);
-            save_api_key_secret(config_file, eff_ws, k);
-            if eff_ws != workspace {
-                save_api_key_secret(config_file, workspace, k);
+            let mut saved = save_api_key_secret(config_file, eff_ws, k);
+            if saved.is_ok() && eff_ws != workspace {
+                saved = save_api_key_secret(config_file, workspace, k);
             }
-            cfg["apiKey"] = Value::String(String::new());
-            applied.push("apiKey".to_string());
+            match saved {
+                Ok(()) => {
+                    cfg["apiKey"] = Value::String(String::new());
+                    applied.push("apiKey".to_string());
+                }
+                Err(e) => rejected.push(e),
+            }
         }
     }
     // D-3(QA 3차): 쓰기 결과를 버리면 화면은 "저장했습니다" 후 창을 닫고, 엔진은 옛 설정으로
@@ -6907,7 +7018,7 @@ fn add_profile(config_file: &str, workspace: &str, m: &Value) -> Result<String, 
         return Err(tr!("이미 같은 이름의 프로필이 있습니다: {name}. 바꾸려면 그 프로필의 '수정 / 이름변경' 을 쓰세요.", "A profile named {name} already exists. To change it, use its 'Edit / Rename' button."));
     }
     // 지운 프로필의 키가 같은 이름의 새 서버로 가지 않게 한다.
-    forget_profile_key(config_file, name);
+    forget_profile_key(config_file, name)?;
     list.push(serde_json::json!({
         "id": name,
         "label": name,
@@ -6925,9 +7036,9 @@ fn add_profile(config_file: &str, workspace: &str, m: &Value) -> Result<String, 
         cfg["model"] = Value::String(model.to_string());
     }
     if let Some(k) = m["apiKey"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        save_api_key_secret_for(config_file, workspace, Some(name), k);
+        save_api_key_secret_for(config_file, workspace, Some(name), k)?;
         if add_profile_applies_now(m) {
-            save_api_key_secret_for(config_file, workspace, None, k);
+            save_api_key_secret_for(config_file, workspace, None, k)?;
         }
     }
     config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
@@ -6995,14 +7106,14 @@ fn update_profile(config_file: &str, workspace: &str, m: &Value) -> Result<Strin
                 .map(|d| connect_engine::config::SecretStore::load(d).has_dedicated_profile_key(orig))
                 .unwrap_or(false);
             if ws_store.has_dedicated_profile_key(orig) || cfg_has {
-                save_api_key_secret_for(config_file, workspace, Some(new_name), &existing_key);
+                save_api_key_secret_for(config_file, workspace, Some(new_name), &existing_key)?;
             }
         }
     }
     if let Some(k) = m["apiKey"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        save_api_key_secret_for(config_file, workspace, Some(new_name), k);
+        save_api_key_secret_for(config_file, workspace, Some(new_name), k)?;
         if prev_active == orig || apply_now {
-            save_api_key_secret_for(config_file, workspace, None, k);
+            save_api_key_secret_for(config_file, workspace, None, k)?;
         }
     }
     config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
@@ -7010,12 +7121,17 @@ fn update_profile(config_file: &str, workspace: &str, m: &Value) -> Result<Strin
 }
 
 /// 이름에 묶인 전용 API 키를 지운다.
-fn forget_profile_key(config_file: &str, name: &str) {
+///
+/// plan/11 N-1: 지우지 못하면 `Err` — 남은 키가 같은 이름의 새 서버로 가는 것을 막으려면 호출자가 중단해야 한다.
+fn forget_profile_key(config_file: &str, name: &str) -> Result<(), String> {
     let key = connect_engine::config::profile_api_key_name(name);
+    let mut failures: Vec<String> = Vec::new();
     if let Some(dir) = std::path::Path::new(config_file).parent().filter(|d| !d.as_os_str().is_empty()) {
         let mut store = connect_engine::config::SecretStore::load(dir);
         if store.remove(&key) {
-            let _ = store.save(dir);
+            if let Err(e) = store.save(dir) {
+                failures.push(format!("{}: {e}", dir.display()));
+            }
         }
     }
     let data_dir_is_test = std::env::var_os(connect_engine::session::DATA_DIR_VAR)
@@ -7023,8 +7139,19 @@ fn forget_profile_key(config_file: &str, name: &str) {
     if !cfg!(test) || data_dir_is_test {
         let mut shared = connect_engine::config::SecretStore::load_shared();
         if shared.remove(&key) {
-            let _ = shared.save_shared();
+            if let Err(e) = shared.save_shared() {
+                failures.push(format!("shared: {e}"));
+            }
         }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(tr!(
+            "프로필 '{name}' 에 저장된 API 키를 지우지 못했습니다 ({})",
+            "Could not remove the API key stored for profile '{name}' ({})",
+            failures.join("; ")
+        ))
     }
 }
 
@@ -7039,7 +7166,7 @@ fn delete_profile(config_file: &str, name: &str) -> Result<(), String> {
         return Err(tr!("마지막 프로필은 삭제할 수 없습니다.", "The last profile cannot be deleted."));
     }
     list.retain(|p| p["name"].as_str() != Some(name));
-    forget_profile_key(config_file, name);
+    forget_profile_key(config_file, name)?;
     if cfg["activeProfile"].as_str() == Some(name) || cfg["activeProfileId"].as_str() == Some(name) {
         if let Some(first) = list.first() {
             if let Some(n) = first["name"].as_str().or_else(|| first["id"].as_str()) {
@@ -10242,13 +10369,70 @@ mod tests {
         assert_eq!(saved["profiles"][0]["model"], "qwen_3.8");
 
         // 2) save_api_key_secret 이 설정 폴더에만 저장하고 작업공간에는 남기지 않는지 검증 (BUG-025)
-        save_api_key_secret(cfg.to_str().unwrap(), ws.to_str().unwrap(), "sk-dual-secret");
+        save_api_key_secret(cfg.to_str().unwrap(), ws.to_str().unwrap(), "sk-dual-secret").expect("save");
         assert!(!ws.join(".connect-code").join("secrets.json").exists());
         assert_eq!(
             connect_engine::config::SecretStore::load(&dir).api_key().as_deref(),
             Some("sk-dual-secret")
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/11 N-1: 시크릿 파일을 쓸 수 없으면 "저장됨" 으로 넘어가지 않고 사유를 돌려준다 (키 값은 사유에 없다).
+    #[test]
+    fn every_ipc_handler_is_called_by_the_renderer_or_listed_with_a_reason() {
+        let src = include_str!("main.rs");
+        let js = [
+            include_str!("overlay.js"),
+            include_str!("overlay_enhancements.js"),
+            include_str!("overlay_agent_manager.js"),
+            include_str!("../../webview/main.js"),
+            include_str!("../../webview/messaging.js"),
+        ]
+        .join("
+");
+        let handler = regex::Regex::new(r#"(?m)^\s+"(desktop:[A-Za-z0-9_]+)"(?:\s*\|\s*"[^"]+")*\s*=>"#).unwrap();
+        let mut uncalled = Vec::new();
+        assert!(handler.captures_iter(src).count() > 20, "핸들러 표를 찾지 못했다 — 정규식을 점검한다");
+        for c in handler.captures_iter(src) {
+            let name = &c[1];
+            let sent = js.contains(&format!("\"{name}\"")) || js.contains(&format!("'{name}'"));
+            let listed = NOT_CALLED_BY_RENDERER.iter().any(|(n, _)| *n == name);
+            if !sent && !listed {
+                uncalled.push(name.to_string());
+            }
+            assert!(!(sent && listed), "{name}: 화면이 이제 이 메시지를 보낸다 — NOT_CALLED_BY_RENDERER 에서 지운다");
+        }
+        assert!(uncalled.is_empty(), "호출처 없는 핸들러(삭제하거나 사유와 함께 등재): {uncalled:?}");
+        for (name, reason) in NOT_CALLED_BY_RENDERER {
+            assert!(!reason.trim().is_empty(), "{name}: 사유가 비었다");
+            assert!(src.contains(&format!("\"{name}\" =>")), "{name}: 핸들러가 이미 없다 — 등재를 지운다");
+        }
+    }
+
+    /// plan/11 R-1: 폴더를 바꿀 때 묻는 말은 저장하지 않은 파일이 있을 때만 만들어진다 (창은 호출자가 별도 스레드에서 띄운다).
+    #[test]
+    fn leaving_the_workspace_asks_only_when_files_are_unsaved() {
+        let dir = tmp("leave-ws");
+        let ctx = qa3_ctx(&dir);
+        assert!(leave_workspace_question(&ctx).is_none());
+        ctx.unsaved.lock().unwrap().push("a.txt".to_string());
+        let (_, text) = leave_workspace_question(&ctx).expect("question");
+        assert!(text.contains("a.txt"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_key_save_failure_is_reported_not_swallowed() {
+        let dir = tmp("apikey-fail");
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        // secrets.json 자리에 폴더를 둬 쓰기를 실패시킨다.
+        std::fs::create_dir_all(dir.join(".connect-code").join("secrets.json")).unwrap();
+        let err = save_api_key_secret(cfg.to_str().unwrap(), dir.to_str().unwrap(), "sk-never-shown")
+            .expect_err("must fail");
+        assert!(!err.contains("sk-never-shown"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

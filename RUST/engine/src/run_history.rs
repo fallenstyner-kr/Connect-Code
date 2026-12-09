@@ -14,6 +14,9 @@ use std::path::Path;
 /// 이력 파일 이름 — `LOG/` 기준.
 pub const HISTORY_FILE: &str = "run-history.jsonl";
 pub const LAST_RUN_FILE: &str = "last-run.json";
+/// plan/11 N-6: 이력 파일이 보관하는 최대 실행 수. 매 호출이 파일 전체를 다시 쓰므로 상한이 없으면 쓰기 시간이
+/// 이력 길이에 비례해 늘어난다. 넘치면 가장 오래된 것부터 버린다(이 프로세스의 진행 중 실행은 항상 뒤쪽에 있다).
+pub const MAX_HISTORY_RECORDS: usize = 2000;
 
 /// 한 실행의 타임라인 항목.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -245,6 +248,10 @@ impl RunHistory {
             .filter(|r| !self.records.iter().any(|m| m.run_id == r.run_id))
             .collect();
         merged.extend(self.records.iter().cloned());
+        if merged.len() > MAX_HISTORY_RECORDS {
+            let excess = merged.len() - MAX_HISTORY_RECORDS;
+            merged.drain(..excess);
+        }
         let raw: String = merged
             .iter()
             .filter_map(|r| serde_json::to_string(r).ok())
@@ -326,6 +333,31 @@ pub fn run_tool(input: &Value, workspace: &Path) -> (bool, Value, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// plan/11 N-6: 이력 파일은 상한을 넘으면 오래된 것부터 버리고, 진행 중인 실행은 남긴다.
+    #[test]
+    fn history_file_is_capped_keeping_the_newest_records() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-runhist-cap-{}", uuid::Uuid::new_v4()));
+        let logs = dir.join(crate::exec_log::LOGS_DIR_NAME);
+        std::fs::create_dir_all(&logs).unwrap();
+        let mut seeded = String::new();
+        for i in 0..(MAX_HISTORY_RECORDS + 50) {
+            seeded.push_str(&format!(
+                "{{\"run_id\":\"old-{i}\",\"workspace\":\"w\",\"request\":\"r\",\"status\":\"completed\",\"started\":\"\",\"timeline\":[]}}
+"
+            ));
+        }
+        std::fs::write(logs.join(HISTORY_FILE), seeded).unwrap();
+        let mut h = RunHistory::new(&dir);
+        h.start("run-new", "do X");
+        let raw = std::fs::read_to_string(logs.join(HISTORY_FILE)).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), MAX_HISTORY_RECORDS, "상한 유지");
+        assert!(lines.last().unwrap().contains("run-new"), "진행 중 실행은 남는다");
+        assert!(!raw.contains("\"old-0\""), "가장 오래된 것부터 버린다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn record_and_lookup() {

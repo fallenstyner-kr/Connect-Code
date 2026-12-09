@@ -232,6 +232,69 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic_write: rename failed")))
 }
 
+/// plan/11 N-2·N-7: 상태 파일(JSON)을 읽는다. 파일이 없으면 기본값, **있는데 읽을 수 없으면 옆에
+/// `<이름>.corrupt-<초>.bak` 로 보관한 뒤** 기본값을 돌려준다 — 예전에는 조용히 빈 값으로 시작해 다음
+/// 저장이 손상된 원본을 덮어썼다. 같은 내용의 백업이 이미 있으면 새로 만들지 않는다.
+pub fn read_json_or_backup<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    let raw = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => return T::default(),
+    };
+    let text = raw.trim_start_matches('\u{feff}');
+    if text.trim().is_empty() {
+        return T::default();
+    }
+    match serde_json::from_str::<T>(text) {
+        Ok(v) => v,
+        Err(_) => {
+            back_up_unreadable(path, &raw);
+            T::default()
+        }
+    }
+}
+
+fn back_up_unreadable(path: &Path, raw: &str) {
+    let Some(dir) = path.parent() else { return };
+    let stem = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let prefix = format!("{stem}.corrupt-");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let dup = entries.flatten().map(|e| e.path()).any(|p| {
+            p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with(&prefix) && n.ends_with(".bak")
+            }) && std::fs::read_to_string(&p).is_ok_and(|old| old == raw)
+        });
+        if dup {
+            return;
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bak = dir.join(format!("{prefix}{ts}.bak"));
+    if std::fs::write(&bak, raw).is_ok() {
+        eprintln!("[storage] unreadable state file {} was kept as {}", path.display(), bak.display());
+    }
+}
+
+/// plan/11 N-2: 직렬화 후 원자적으로 쓴다. 실패 사유를 문자열로 돌려준다(경로 포함, 내용은 넣지 않는다).
+pub fn save_json_atomic<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(value).map_err(|e| format!("serialize {}: {e}", path.display()))?;
+    atomic_write(path, raw.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// 저장 실패를 프로세스당 파일 하나에 한 번만 stderr 로 알린다 (이벤트마다 쓰는 저장소가 로그를 도배하지 않게).
+pub fn warn_save_failed_once(what: &str, err: &str) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let set = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let first = set.lock().map(|mut s| s.insert(what.to_string())).unwrap_or(true);
+    if first {
+        eprintln!("[warn] could not save {what}: {err}");
+    }
+}
+
 // ================================================================ JSONL
 
 /// JSONL 어댑터 — 한 줄 = 한 항목 (memory.md AUTO LOG · journal 형식).
@@ -429,6 +492,27 @@ mod tests {
         assert_eq!(a.read(), Some(json!([{ "kind": "c" }])));
         a.delete().expect("delete");
         assert_eq!(a.read(), None);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// plan/11 N-2·N-7: 읽을 수 없는 상태 파일은 백업되고(같은 내용은 한 번만), 없는 파일은 기본값이다.
+    #[test]
+    fn read_json_or_backup_keeps_unreadable_files_once() {
+        let ws = tmp("json-backup");
+        let path = ws.join("state.json");
+        assert!(read_json_or_backup::<Vec<u32>>(&path).is_empty(), "없으면 기본값 — 백업 없음");
+        std::fs::write(&path, "[1, 2").unwrap();
+        assert!(read_json_or_backup::<Vec<u32>>(&path).is_empty());
+        assert!(read_json_or_backup::<Vec<u32>>(&path).is_empty());
+        let baks = std::fs::read_dir(&ws)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("state.json.corrupt-"))
+            .count();
+        assert_eq!(baks, 1, "같은 내용의 백업은 한 번만");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1, 2", "원본은 건드리지 않는다");
+        save_json_atomic(&path, &vec![7u32]).unwrap();
+        assert_eq!(read_json_or_backup::<Vec<u32>>(&path), vec![7]);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

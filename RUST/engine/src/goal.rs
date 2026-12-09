@@ -32,10 +32,7 @@ pub struct GoalStore {
 impl GoalStore {
     pub fn load(workspace: &Path) -> Self {
         let path = crate::storage::path(workspace, "goals.json");
-        let goals: Vec<Goal> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let goals: Vec<Goal> = crate::storage::read_json_or_backup(&path);
         GoalStore {
             goals,
             workspace: workspace.to_path_buf(),
@@ -58,7 +55,7 @@ impl GoalStore {
             iterations: 0,
             note: String::new(),
         });
-        self.save();
+        self.save_or_warn();
         id
     }
 
@@ -72,19 +69,20 @@ impl GoalStore {
             g.iterations = iterations;
             g.note = note.to_string();
         }
-        self.save();
+        self.save_or_warn();
     }
 
     pub fn last(&self) -> Option<&Goal> {
         self.goals.last()
     }
 
-    pub fn save(&self) {
-        let dir = crate::storage::root(&self.workspace);
-        if let Ok(_) = std::fs::create_dir_all(&dir) {
-            if let Ok(raw) = serde_json::to_string_pretty(&self.goals) {
-                let _ = std::fs::write(dir.join("goals.json"), raw);
-            }
+    pub fn save(&self) -> Result<(), String> {
+        crate::storage::save_json_atomic(&crate::storage::path(&self.workspace, "goals.json"), &self.goals)
+    }
+
+    pub fn save_or_warn(&self) {
+        if let Err(e) = self.save() {
+            crate::storage::warn_save_failed_once("goals.json", &e);
         }
     }
 

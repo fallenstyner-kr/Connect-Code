@@ -675,11 +675,18 @@ fn git_fast_status(workspace: &Path) -> Option<(String, Vec<(String, [u8; 2])>)>
     // 최상위 폴더와 HEAD 는 git 한 번으로 묻고, status 는 그와 동시에 돌린다 — 프로세스 시작이 느린
     // PC 에서는 이어 부르는 횟수가 그대로 대기 시간이었다 (43차 QA).
     let (info, status) = std::thread::scope(|scope| {
-        let info = scope.spawn(|| git.command().args(["rev-parse", "--show-toplevel", "--verify", "HEAD"]).output());
-        let status = git
-            .command()
-            .args(["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"])
-            .output();
+        // plan/11 N-4: 둘 다 시간 제한을 둔다 — 멈춘 git 이 모든 bash 호출 앞에서 끝없이 기다리게 하지 않는다.
+        // 초과하면 `None` 이 되어 호출자는 기존 전체 순회 폴백을 쓴다.
+        let info = scope.spawn(|| {
+            crate::safe_git::output_within(
+                git.command().args(["rev-parse", "--show-toplevel", "--verify", "HEAD"]),
+                crate::safe_git::GIT_QUICK_TIMEOUT,
+            )
+        });
+        let status = crate::safe_git::output_within(
+            git.command().args(["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"]),
+            crate::safe_git::GIT_HEAVY_TIMEOUT,
+        );
         (info.join(), status)
     });
     let info = info.ok()?.ok()?;
@@ -716,7 +723,11 @@ fn git_head_worktree_bytes(
     blob: Option<Vec<u8>>,
 ) -> Option<(Vec<u8>, bool)> {
     let cat = |mode: &[&str]| {
-        let out = git.command().arg("cat-file").args(mode).arg(format!("HEAD:{rel}")).output().ok()?;
+        let out = crate::safe_git::output_within(
+            git.command().arg("cat-file").args(mode).arg(format!("HEAD:{rel}")),
+            crate::safe_git::GIT_QUICK_TIMEOUT,
+        )
+        .ok()?;
         out.status.success().then_some(out.stdout)
     };
     let fits = |b: &[u8]| pre_size == Some(b.len() as u64);
@@ -768,6 +779,25 @@ fn git_head_blobs(git: &crate::safe_git::SafeGit, rels: &[&String]) -> std::coll
         let _ = child.kill();
         return found;
     };
+    // plan/11 N-4: 멈춘 `cat-file` 이 읽기 루프를 영원히 붙잡지 않게 감시 스레드가 제한 시간 뒤에 끝낸다.
+    // 끝나면 읽기가 EOF 를 만나 `complete=false` 로 빠져나오고, 모자란 blob 은 호출자의 기존 폴백이 채운다.
+    let child_id = child.id();
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let finished = finished.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + crate::safe_git::GIT_HEAVY_TIMEOUT;
+            while std::time::Instant::now() < deadline {
+                if finished.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            if !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                crate::tools::kill_process_tree(child_id);
+            }
+        });
+    }
     // 요청은 다른 스레드에서 쓴다 — 응답이 파이프를 채워도 서로 기다리지 않게.
     let names: Vec<String> = rels.iter().map(|r| format!("HEAD:{r}
 ")).collect();
@@ -818,6 +848,7 @@ fn git_head_blobs(git: &crate::safe_git::SafeGit, rels: &[&String]) -> std::coll
     }
     let _ = writer.join();
     let _ = child.wait();
+    finished.store(true, std::sync::atomic::Ordering::SeqCst);
     found
 }
 

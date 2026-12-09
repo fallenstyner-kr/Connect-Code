@@ -348,12 +348,19 @@ impl RunExecutionLog {
 
     /// retention — 오래된 로그 파일 삭제(quota).
     /// `max_files` 초과 시 수정 시각이 가장 오래된 파일부터 삭제.
+    ///
+    /// plan/11 N-6(사용자 승인 2026-12-09): `run_start` 가 부른다. 지우는 것은 **실행 로그 `run-*.jsonl`** 뿐이다 —
+    /// 같은 폴더의 `run-history.jsonl`(실행 이력)·`last-run.json`·이 실행 자신의 로그는 후보에서 뺀다.
     pub fn retain(&self) -> Result<usize, String> {
         let dir = self.path.parent().ok_or("no parent")?;
         let mut files = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if name == crate::run_history::HISTORY_FILE || path == self.path || !name.starts_with("run-") {
+                    continue;
+                }
                 if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
                     if let Ok(meta) = path.metadata() {
                         if let Ok(modified) = meta.modified() {
@@ -366,7 +373,9 @@ impl RunExecutionLog {
         // 수정 시각 오름차순(오래된 것 먼저).
         files.sort_by(|a, b| a.1.cmp(&b.1));
         let mut removed = 0;
-        while files.len() > self.config.max_files {
+        // 이 실행의 로그(후보에서 뺐다)도 한도에 들어간다.
+        let own = usize::from(self.path.exists());
+        while files.len() + own > self.config.max_files && !files.is_empty() {
             let (path, _) = files.remove(0);
             if let Ok(_) = std::fs::remove_file(&path) {
                 removed += 1;
@@ -412,6 +421,8 @@ impl RunExecutionLog {
             "settings": redact_value(settings),
             "redactionVersion": SECRET_VALUE_RULES_VERSION,
         }));
+        // plan/11 N-6: 실행 로그가 무한히 쌓이지 않게 오래된 것부터 한도까지만 남긴다.
+        let _ = self.retain();
     }
 
     /// 도구 호출 기록 — 입력·결과는 마스킹.
@@ -630,6 +641,40 @@ mod tests {
         let removed = log.retain().unwrap();
         assert_eq!(removed, 2);
         assert_eq!(log.file_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/11 N-6: 보존 정리는 실행 로그만 지운다 — 이력 파일과 이 실행의 로그는 남는다.
+    #[test]
+    fn run_start_prunes_old_run_logs_but_keeps_history_and_own_log() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-execlog-prune-{}", uuid::Uuid::new_v4()));
+        let log_dir = dir.join(LOGS_DIR_NAME);
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join(crate::run_history::HISTORY_FILE), "{}
+").unwrap();
+        std::fs::write(log_dir.join("last-run.json"), "{}").unwrap();
+        for i in 0..6 {
+            std::fs::write(log_dir.join(format!("run-old{i}.jsonl")), "x").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let config = ExecutionLogConfig { max_files: 3, ..Default::default() };
+        let mut log = RunExecutionLog::open_with_config(&dir, "mine", config);
+        log.run_start("test", &json!({}));
+        assert!(log.path().exists(), "자기 로그는 남는다");
+        assert!(log_dir.join(crate::run_history::HISTORY_FILE).exists(), "이력 파일은 남는다");
+        assert!(log_dir.join("last-run.json").exists());
+        let runs = std::fs::read_dir(&log_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("run-") && n != crate::run_history::HISTORY_FILE
+            })
+            .count();
+        assert_eq!(runs, 3, "한도(3)까지만 남는다");
+        assert!(!log_dir.join("run-old0.jsonl").exists(), "가장 오래된 것부터 지운다");
+        assert!(log_dir.join("run-old5.jsonl").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
