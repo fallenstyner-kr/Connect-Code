@@ -275,9 +275,8 @@ impl SnapshotSideData {
             blob: None,
             existed: Some(true),
             unreadable: true,
-            reason: Some(format!(
-                "셸 실행 전 내용을 보관하지 않은 파일입니다(10MB 초과 또는 보관 한도 3,000개·32MB 밖, {len} bytes)."
-            )),
+            reason: Some(crate::i18n::tr(&format!(
+                "셸 실행 전 내용을 보관하지 않은 파일입니다(10MB 초과 또는 보관 한도 3,000개·32MB 밖, {len} bytes)."), &format!("The content before the shell command was not kept (over 10MB, or beyond the 3,000-file / 32MB limit; {len} bytes)."))),
         }
     }
 }
@@ -349,10 +348,7 @@ fn encode_side_bytes_in(workspace: &Path, bytes: Vec<u8>) -> SnapshotSideData {
             blob: None,
             existed: Some(true),
             unreadable: true,
-            reason: Some(format!(
-                "파일 크기({:.1}MB)가 Undo 상한(10MB)을 초과했습니다.",
-                bytes.len() as f64 / (1024.0 * 1024.0)
-            )),
+            reason: Some(crate::i18n::tr(&format!("파일 크기({:.1}MB)가 Undo 상한(10MB)을 초과했습니다.", bytes.len() as f64 / (1024.0 * 1024.0)), &format!("File size ({:.1}MB) exceeds the 10MB undo limit.", bytes.len() as f64 / (1024.0 * 1024.0)))),
         };
     }
     if bytes.len() > BLOB_THRESHOLD_BYTES {
@@ -372,7 +368,7 @@ fn encode_side_bytes_in(workspace: &Path, bytes: Vec<u8>) -> SnapshotSideData {
             blob: None,
             existed: Some(true),
             unreadable: true,
-            reason: Some("대용량 Undo blob 저장에 실패했습니다.".to_string()),
+            reason: Some(crate::i18n::tr("대용량 Undo blob 저장에 실패했습니다.", "Could not store the large undo blob.")),
         };
     }
     match String::from_utf8(bytes) {
@@ -416,7 +412,7 @@ fn read_snapshot_side_in(abs: &Path, workspace: &Path) -> SnapshotSideData {
             blob: None,
             existed: Some(true),
             unreadable: true,
-            reason: Some(format!("파일 읽기 실패: {e}")),
+            reason: Some(crate::i18n::tr(&format!("파일 읽기 실패: {e}"), &format!("Could not read the file: {e}"))),
         },
     }
 }
@@ -597,6 +593,22 @@ struct WalkEntry {
     mtime_nanos: u128,
 }
 
+/// 파일 여러 개를 읽는다 — 결과는 입력 순서 그대로. 읽지 못한 파일은 `None`.
+fn read_many(paths: &[PathBuf]) -> Vec<Option<Vec<u8>>> {
+    const THREADS: usize = 16;
+    let chunk = paths.len().div_ceil(THREADS).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = paths
+            .chunks(chunk)
+            .map(|part| (part.len(), scope.spawn(move || part.iter().map(|p| std::fs::read(p).ok()).collect::<Vec<_>>())))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|(len, worker)| worker.join().unwrap_or_else(|_| vec![None; len]))
+            .collect()
+    })
+}
+
 /// plan/02 §3 A.2: 명령이 `.git` 내부나 HEAD/인덱스를 직접 변이할 가능성이 있으면
 /// Git 고속 경로 대신 기존 전체 스냅샷 폴백을 사용한다.
 fn command_mutates_git_state(command: &str) -> bool {
@@ -660,29 +672,33 @@ fn git_fast_status(workspace: &Path) -> Option<(String, Vec<(String, [u8; 2])>)>
         return None;
     }
     let git = crate::safe_git::SafeGit::new(workspace);
-    let top_out = git.command().args(["rev-parse", "--show-toplevel"]).output().ok()?;
-    if !top_out.status.success() {
+    // 최상위 폴더와 HEAD 는 git 한 번으로 묻고, status 는 그와 동시에 돌린다 — 프로세스 시작이 느린
+    // PC 에서는 이어 부르는 횟수가 그대로 대기 시간이었다 (43차 QA).
+    let (info, status) = std::thread::scope(|scope| {
+        let info = scope.spawn(|| git.command().args(["rev-parse", "--show-toplevel", "--verify", "HEAD"]).output());
+        let status = git
+            .command()
+            .args(["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"])
+            .output();
+        (info.join(), status)
+    });
+    let info = info.ok()?.ok()?;
+    if !info.status.success() {
         return None;
     }
-    let top_str = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    let info = String::from_utf8_lossy(&info.stdout).into_owned();
+    let mut lines = info.lines().map(str::trim);
+    let top_str = lines.next()?.to_string();
+    let head_oid = lines.next()?.to_string();
     let canon_ws = std::fs::canonicalize(workspace).ok()?;
     let canon_top = std::fs::canonicalize(Path::new(&top_str)).ok()?;
     if canon_ws != canon_top {
         return None;
     }
-    let head_out = git.command().args(["rev-parse", "--verify", "HEAD"]).output().ok()?;
-    if !head_out.status.success() {
-        return None;
-    }
-    let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
     if head_oid.is_empty() {
         return None;
     }
-    let st_out = git
-        .command()
-        .args(["status", "--porcelain=v1", "-z", "-uall", "--ignored=matching"])
-        .output()
-        .ok()?;
+    let st_out = status.ok()?;
     if !st_out.status.success() {
         return None;
     }
@@ -1017,10 +1033,35 @@ fn prune_shell_backups(root: &Path) {
     }
 }
 
+/// 강제 되돌리기 백업 파일의 상대 경로 (`M-1`). 드라이브(`C:`)·루트·`..` 는 버려 백업이 백업 폴더
+/// 밖으로 나가지 않게 하고(`Path::join` 은 절대 경로를 받으면 앞 경로를 통째로 대체한다), 작업공간
+/// 밖의 절대 경로는 같은 이름의 상대 경로와 겹치지 않게 경로 해시 폴더 아래로 보낸다.
+fn conflict_backup_rel(path: &str) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let p = Path::new(path);
+    let safe: PathBuf = p
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .collect();
+    let plain = p
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if plain && !safe.as_os_str().is_empty() {
+        return safe;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    let name = if safe.as_os_str().is_empty() { PathBuf::from("file") } else { safe };
+    PathBuf::from("_outside")
+        .join(format!("{:08x}", h.finish() as u32))
+        .join(name)
+}
+
 fn sample_paths(paths: &[String]) -> String {
     let mut s = paths.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
     if paths.len() > 5 {
-        s.push_str(&format!(" 외 {}개", paths.len() - 5));
+        let more = paths.len() - 5;
+        s.push_str(&crate::i18n::tr(&format!(" 외 {more}개"), &format!(" and {more} more")));
     }
     s
 }
@@ -1322,7 +1363,7 @@ impl UndoManager {
             let empty = self.checkpoints.iter().any(|c| &c.id == id && c.files.is_empty());
             if empty {
                 if last_id.as_ref() == Some(id) {
-                    self.last_aborted_note = Some("끝나기 전에 종료됨".to_string());
+                    self.last_aborted_note = Some(crate::i18n::tr("끝나기 전에 종료됨", "ended before finishing"));
                 }
                 self.removed_ids.insert(id.clone());
             }
@@ -1525,21 +1566,27 @@ impl UndoManager {
             entries.sort_by_cached_key(|e| {
                 (!command_mentions(&hint, &e.rel), std::cmp::Reverse(e.mtime_nanos))
             });
+            // 보관할 파일을 크기로 먼저 정하고 병렬로 읽는다. 보안 검사로 파일을 처음 여는 데 개당 수 ms 가
+            // 드는 PC 에서는 하나씩 읽는 3,000개가 첫 셸 명령을 30초 붙잡았다 (44차 QA).
             let mut cached_bytes = 0usize;
-            let mut cached_files = 0usize;
-            for e in entries {
-                let len = e.len as usize;
-                let bytes = if len <= MAX_SNAPSHOT_BYTES
-                    && cached_files < limits.cache_files
-                    && cached_bytes + len <= limits.cache_bytes
-                {
-                    std::fs::read(&e.path).ok().inspect(|b| {
-                        cached_bytes += b.len();
-                        cached_files += 1;
-                    })
-                } else {
-                    None
-                };
+            let mut wanted: Vec<PathBuf> = Vec::new();
+            let selected: Vec<bool> = entries
+                .iter()
+                .map(|e| {
+                    let len = e.len as usize;
+                    let keep = len <= MAX_SNAPSHOT_BYTES
+                        && wanted.len() < limits.cache_files
+                        && cached_bytes + len <= limits.cache_bytes;
+                    if keep {
+                        cached_bytes += len;
+                        wanted.push(e.path.clone());
+                    }
+                    keep
+                })
+                .collect();
+            let mut contents = read_many(&wanted).into_iter();
+            for (e, keep) in entries.into_iter().zip(selected) {
+                let bytes = if keep { contents.next().flatten() } else { None };
                 files.insert(
                     e.rel,
                     PreFileState {
@@ -1648,9 +1695,7 @@ impl UndoManager {
             let recorded = self.record_bash_diff(&pre);
             self.refresh_after_for_open_files(&pre);
             if recorded > 0 {
-                self.notices.push(format!(
-                    "Undo 안내: 중단된 셸 명령이 바꾼 파일 {recorded}개를 되돌릴 수 있도록 복구했습니다."
-                ));
+                self.notices.push(crate::i18n::tr(&format!("Undo 안내: 중단된 셸 명령이 바꾼 파일 {recorded}개를 되돌릴 수 있도록 복구했습니다."), &format!("Undo note: recovered {recorded} file(s) changed by the interrupted shell command so they can be undone.")));
             }
         }
         handled
@@ -1698,10 +1743,7 @@ impl UndoManager {
             }
         }
         if !stripped.is_empty() {
-            self.notices.push(format!(
-                "알림: PowerShell 5.1 이 인코딩 없이 쓰면서 붙인 UTF-8 BOM 을 {} 에서 제거했습니다(JSON·셸 도구가 읽지 못하는 문제를 막기 위해). BOM 이 필요하면 명령에 -Encoding UTF8 을 지정하세요.",
-                sample_paths(&stripped)
-            ));
+            self.notices.push(crate::i18n::tr(&format!("알림: PowerShell 5.1 이 인코딩 없이 쓰면서 붙인 UTF-8 BOM 을 {} 에서 제거했습니다(JSON·셸 도구가 읽지 못하는 문제를 막기 위해). BOM 이 필요하면 명령에 -Encoding UTF8 을 지정하세요.", sample_paths(&stripped)), &format!("Note: removed the UTF-8 BOM that PowerShell 5.1 added to {} while writing without an encoding (JSON and shell tools cannot read it). Add -Encoding UTF8 to the command if you need the BOM.", sample_paths(&stripped))));
         }
     }
 
@@ -1716,10 +1758,7 @@ impl UndoManager {
             append_ignored_files(&self.workspace, &mut post, pre.limits.list_files);
         }
         if !complete {
-            self.notices.push(format!(
-                "Undo 안내: 작업공간 파일이 {}개를 넘어, 이 셸 명령이 바꾼 내용은 Undo 대상에서 제외했습니다.",
-                pre.limits.list_files
-            ));
+            self.notices.push(crate::i18n::tr(&format!("Undo 안내: 작업공간 파일이 {}개를 넘어, 이 셸 명령이 바꾼 내용은 Undo 대상에서 제외했습니다.", pre.limits.list_files), &format!("Undo note: the workspace has more than {} files, so changes made by this shell command are not undoable.", pre.limits.list_files)));
             return 0;
         }
 
@@ -1785,10 +1824,7 @@ impl UndoManager {
 
         let total = created.len() + modified.len() + deleted.len();
         if total > pre.limits.record_files {
-            self.notices.push(format!(
-                "Undo 안내: 이 셸 명령이 {total}개 파일을 바꿔({}개 초과) Undo 대상에서 제외했습니다.",
-                pre.limits.record_files
-            ));
+            self.notices.push(crate::i18n::tr(&format!("Undo 안내: 이 셸 명령이 {total}개 파일을 바꿔({}개 초과) Undo 대상에서 제외했습니다.", pre.limits.record_files), &format!("Undo note: this shell command changed {total} files (more than {}), so it is not undoable.", pre.limits.record_files)));
             return 0;
         }
         if self.open_checkpoint().is_none() {
@@ -1823,11 +1859,7 @@ impl UndoManager {
             recorded += 1;
         }
         if !moved_in.is_empty() {
-            self.notices.push(format!(
-                "Undo 안내: 다른 위치에서 옮겨 온 것으로 보이는 파일 {}개({})는 Undo 가 삭제하지 않습니다.",
-                moved_in.len(),
-                sample_paths(&moved_in)
-            ));
+            self.notices.push(crate::i18n::tr(&format!("Undo 안내: 다른 위치에서 옮겨 온 것으로 보이는 파일 {}개({})는 Undo 가 삭제하지 않습니다.", moved_in.len(), sample_paths(&moved_in)), &format!("Undo note: {} file(s) ({}) appear to have been moved in from elsewhere; Undo will not delete them.", moved_in.len(), sample_paths(&moved_in))));
         }
 
         let damaged: Vec<String> = modified
@@ -1884,8 +1916,7 @@ impl UndoManager {
         };
         if post_head != git_pre.head_oid {
             self.notices.push(
-                "Undo 안내: 셸 명령 중 Git HEAD가 변경되어 이 명령의 변경은 Undo 대상에서 제외했습니다."
-                    .to_string(),
+                crate::i18n::tr("Undo 안내: 셸 명령 중 Git HEAD가 변경되어 이 명령의 변경은 Undo 대상에서 제외했습니다.", "Undo note: Git HEAD changed during the shell command, so its changes are not undoable."),
             );
             return 0;
         }
@@ -1909,10 +1940,7 @@ impl UndoManager {
         let candidates = post_map.values().filter(|xy| **xy != *b"!!").count()
             + git_pre.dirty_paths.len().saturating_sub(git_pre.ignored.len());
         if candidates > pre.limits.record_files * 2 {
-            self.notices.push(format!(
-                "Undo 안내: 이 셸 명령의 변경 후보가 {}개를 넘어 Undo 대상에서 제외했습니다.",
-                pre.limits.record_files
-            ));
+            self.notices.push(crate::i18n::tr(&format!("Undo 안내: 이 셸 명령의 변경 후보가 {}개를 넘어 Undo 대상에서 제외했습니다.", pre.limits.record_files), &format!("Undo note: this shell command touched more than {} candidate files, so it is not undoable.", pre.limits.record_files)));
             return 0;
         }
 
@@ -2071,11 +2099,7 @@ impl UndoManager {
         }
 
         if !moved_in.is_empty() {
-            self.notices.push(format!(
-                "Undo 안내: 다른 위치에서 옮겨 온 것으로 보이는 파일 {}개({})는 Undo 가 삭제하지 않습니다.",
-                moved_in.len(),
-                sample_paths(&moved_in)
-            ));
+            self.notices.push(crate::i18n::tr(&format!("Undo 안내: 다른 위치에서 옮겨 온 것으로 보이는 파일 {}개({})는 Undo 가 삭제하지 않습니다.", moved_in.len(), sample_paths(&moved_in)), &format!("Undo note: {} file(s) ({}) appear to have been moved in from elsewhere; Undo will not delete them.", moved_in.len(), sample_paths(&moved_in))));
         }
         if !damaged.is_empty() {
             self.notices.push(format!(
@@ -2084,23 +2108,13 @@ impl UndoManager {
             ));
         }
         if !unrestorable.is_empty() {
-            self.notices.push(format!(
-                "Undo 안내: 이전 내용을 보관하지 못한 파일 {}개({})는 Undo 로 되돌릴 수 없습니다.",
-                unrestorable.len(),
-                sample_paths(&unrestorable)
-            ));
+            self.notices.push(crate::i18n::tr(&format!("Undo 안내: 이전 내용을 보관하지 못한 파일 {}개({})는 Undo 로 되돌릴 수 없습니다.", unrestorable.len(), sample_paths(&unrestorable)), &format!("Undo note: the previous content of {} file(s) ({}) was not kept, so Undo cannot restore them.", unrestorable.len(), sample_paths(&unrestorable))));
         }
         if !inexact.is_empty() {
-            self.notices.push(format!(
-                "Undo 안내: {}의 원래 줄바꿈을 확정할 수 없어, 되돌린 뒤 줄바꿈이 다를 수 있습니다.",
-                sample_paths(&inexact)
-            ));
+            self.notices.push(crate::i18n::tr(&format!("Undo 안내: {}의 원래 줄바꿈을 확정할 수 없어, 되돌린 뒤 줄바꿈이 다를 수 있습니다.", sample_paths(&inexact)), &format!("Undo note: the original line endings of {} could not be determined; they may differ after Undo.", sample_paths(&inexact))));
         }
         if !git_pre.mentioned_ignored_dirs.is_empty() {
-            self.notices.push(format!(
-                "Undo 안내: .gitignore 로 제외된 폴더({}) 안의 변경은 Undo 로 되돌릴 수 없습니다.",
-                sample_paths(&git_pre.mentioned_ignored_dirs)
-            ));
+            self.notices.push(crate::i18n::tr(&format!("Undo 안내: .gitignore 로 제외된 폴더({}) 안의 변경은 Undo 로 되돌릴 수 없습니다.", sample_paths(&git_pre.mentioned_ignored_dirs)), &format!("Undo note: changes inside .gitignore-excluded folders ({}) cannot be undone.", sample_paths(&git_pre.mentioned_ignored_dirs))));
         }
         if recorded > 0 {
             self.dirty = true;
@@ -2218,12 +2232,20 @@ impl UndoManager {
             let reason = match previous {
                 Some(previous) => {
                     let files: Vec<String> = previous.files.iter().map(|f| f.path.clone()).collect();
-                    format!(
-                        "직전 요청은 중단되어({aborted_note}) 되돌릴 파일 변경이 없습니다. 아무것도 바꾸지 않았습니다. 그 이전 작업({})까지 되돌리려면 Undo 를 한 번 더 실행하세요.",
-                        sample_paths(&files)
+                    let sample = sample_paths(&files);
+                    crate::i18n::tr(
+                        &format!(
+                            "직전 요청은 중단되어({aborted_note}) 되돌릴 파일 변경이 없습니다. 아무것도 바꾸지 않았습니다. 그 이전 작업({sample})까지 되돌리려면 Undo 를 한 번 더 실행하세요."
+                        ),
+                        &format!(
+                            "The last request was stopped ({aborted_note}) and changed no files, so nothing was undone. Run Undo once more to undo the work before it ({sample})."
+                        ),
                     )
                 }
-                None => format!("직전 요청은 중단되어({aborted_note}) 되돌릴 파일 변경이 없습니다."),
+                None => crate::i18n::tr(
+                    &format!("직전 요청은 중단되어({aborted_note}) 되돌릴 파일 변경이 없습니다."),
+                    &format!("The last request was stopped ({aborted_note}) and changed no files."),
+                ),
             };
             return Err(json!({
                 "blocked": true,
@@ -2358,7 +2380,7 @@ impl UndoManager {
                     let disk_side = read_snapshot_side_in(&abs, &self.workspace);
                     self.prove_outside(&f.path, &disk_side);
                     if let Ok(cur_bytes) = std::fs::read(&abs) {
-                        let bak_file = bak_root.join(f.path.trim_start_matches(['/', '\\']));
+                        let bak_file = bak_root.join(conflict_backup_rel(&f.path));
                         if let Some(parent) = bak_file.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
@@ -2687,6 +2709,13 @@ impl UndoManager {
             .retain(|cp| !(cp.status == open && cp.files.is_empty()));
     }
 
+    /// 중지되지 않고 끝난 실행의 경계 커밋. 파일을 바꾸지 않았어도 이제 "직전 요청"은
+    /// 이 실행이므로, 앞서 중지된 실행의 Undo 보호 안내를 지운다 (39차 QA BUG-003).
+    pub fn commit_completed(&mut self) {
+        self.last_aborted_note = None;
+        self.commit_open();
+    }
+
     /// 체크포인트 수.
     pub fn len(&self) -> usize {
         self.checkpoints.len()
@@ -2927,6 +2956,31 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M-1: 절대·드라이브·`..` 경로가 백업 폴더 밖(=원본 파일)을 가리키지 않는다.
+    #[test]
+    fn conflict_backup_rel_never_escapes_the_backup_root() {
+        let root = Path::new("bak_root");
+        for p in [
+            "src/a.txt",
+            "/etc/hosts",
+            "C:\\Users\\x\\a.txt",
+            "../../outside.txt",
+            "\\\\server\\share\\f.txt",
+            "",
+        ] {
+            let rel = conflict_backup_rel(p);
+            assert!(rel.is_relative(), "{p} -> {rel:?}");
+            assert!(
+                rel.components().all(|c| matches!(c, std::path::Component::Normal(_))),
+                "{p} -> {rel:?}"
+            );
+            assert!(root.join(&rel).starts_with(root), "{p}");
+        }
+        assert_eq!(conflict_backup_rel("src/a.txt"), PathBuf::from("src/a.txt"));
+        // 같은 끝 이름이라도 상대 경로와 외부 절대 경로는 서로 다른 백업 파일이 된다.
+        assert_ne!(conflict_backup_rel("/x/a.txt"), conflict_backup_rel("x/a.txt"));
+    }
 
     #[test]
     fn record_and_rewind_restores() {
@@ -3579,6 +3633,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 39차 QA BUG-003 — 중지 뒤 파일을 바꾸지 않은 요청이 정상으로 끝나면 다음 Undo 는
+    /// 한 번에 앞선 변경을 되돌린다 ("직전 요청은 중단되어" 안내가 남지 않는다).
+    #[test]
+    fn completed_request_without_changes_clears_the_abort_guard() {
+        let dir = temp_ws("abort-then-complete");
+        let mut um = UndoManager::new(&dir);
+        um.start_prompt();
+        um.record_before("a.txt");
+        std::fs::write(dir.join("a.txt"), "made by request 1").unwrap();
+        um.record_after("a.txt");
+        um.commit_completed();
+        // 요청 2: 아무것도 바꾸지 않고 중지.
+        um.start_prompt();
+        um.mark_aborted_if_unchanged("실행 중 중지됨");
+        um.commit_open();
+        assert!(um.last_aborted_note.is_some());
+        // 요청 3: 파일을 바꾸지 않고 정상 종료.
+        um.start_prompt();
+        um.commit_completed();
+        assert!(um.last_aborted_note.is_none());
+        um.rewind_last(None).expect("한 번의 Undo 로 요청 1 을 되돌린다");
+        assert!(!dir.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn encoding_damage_by_a_command_is_reported() {
         let dir = temp_ws("damaged");
@@ -3630,7 +3709,7 @@ mod tests {
         let pre = um.capture_workspace_snapshot_with("Remove-Item f000.txt", limits(5, 100));
         std::fs::remove_file(dir.join("f000.txt")).unwrap();
         assert_eq!(um.record_bash_diff(&pre), 0);
-        assert!(um.take_notices().iter().any(|n| n.contains("5개를 넘어")));
+        assert!(um.take_notices().iter().any(|n| n.contains("5개를 넘어") || n.contains("more than 5 files")));
         um.commit_open();
         assert!(um.rewind_last(None).unwrap().is_empty());
         assert!(all.iter().skip(1).all(|f| dir.join(f).is_file()));
@@ -3708,7 +3787,7 @@ mod tests {
             std::fs::remove_file(dir.join(format!("f{i:03}.txt"))).unwrap();
         }
         assert_eq!(um.record_bash_diff(&pre), 0);
-        assert!(um.take_notices().iter().any(|n| n.contains("4개 파일")));
+        assert!(um.take_notices().iter().any(|n| n.contains("4개 파일") || n.contains("changed 4 files")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3768,7 +3847,10 @@ mod tests {
         um.commit_open();
         let blocked = um.rewind_last(None).unwrap_err();
         let reason = blocked["reason"].as_str().unwrap();
-        assert!(reason.contains("보관하지 않은") && !reason.contains("외부에서 변경"), "{reason}");
+        assert!(
+            (reason.contains("보관하지 않은") || reason.contains("was not kept")) && !reason.contains("외부에서 변경"),
+            "{reason}"
+        );
         assert!(dir.join("small.txt").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }

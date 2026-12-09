@@ -72,7 +72,7 @@ impl SlashCommandRegistry {
                 },
                 SlashCommand {
                     name: "/hooks",
-                    description: "OMC hook lifecycle: list | active | fire <event>. 작업 폴더 훅·MCP 승인: pending | trust | untrust.",
+                    description: "OMC hook lifecycle: list | active | fire <event>. Workspace hook · MCP approvals: pending | trust | untrust.",
                     workflow: "hooks",
                 },
                 SlashCommand {
@@ -168,6 +168,8 @@ impl SlashCommandRegistry {
             // 원본 호환 변형 `/plan_execute` 도 목적을 뽑는다.
             .or_else(|| {
                 t.strip_prefix("/plan_execute")
+                    // U-5: `/plan_executeFoo` 는 다른 이름이다 — 뒤가 공백이거나 끝일 때만 이 변형이다.
+                    .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
                     .map(|s| s.trim().to_string())
             })
             .unwrap_or_default();
@@ -192,8 +194,10 @@ impl SlashCommandRegistry {
             }
         }
         // 원본 호환 — `/plan_execute` 변형.
-        if t.starts_with("/plan_execute") {
-            return Some("plan-execute");
+        if let Some(rest) = t.strip_prefix("/plan_execute") {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return Some("plan-execute");
+            }
         }
         None
     }
@@ -245,6 +249,8 @@ mod tests {
     fn parse_plan_underscore_variant() {
         let r = SlashCommandRegistry::new();
         assert_eq!(r.parse("/plan_execute do X"), Some("plan-execute"));
+        assert_eq!(r.parse("/plan_executeFoo"), None, "U-5: 이름 경계");
+        assert_eq!(r.parse("/plan_execute"), Some("plan-execute"));
     }
 
     #[test]

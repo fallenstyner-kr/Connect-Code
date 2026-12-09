@@ -1932,3 +1932,9 @@ body.vscode-light span[style="color:#f2b84b"] { color: #8a4b00 !important; }
 .tool-context-result summary { cursor: pointer; }
 .tool-context-result pre { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-context-result summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 마크다운 표 — 칸 경계와 여백이 없어 글이 붙어 보였다 (39차 QA BUG-008). 넓은 표는 가로로 스크롤한다. */
+.md-table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: 8px 0; font-size: 0.95em; }
+.md-table th, .md-table td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; vertical-align: top; }
+.md-table th { background: var(--panel-2); font-weight: 600; }
+.md-table tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--panel-2) 45%, transparent); }

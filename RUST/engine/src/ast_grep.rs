@@ -281,16 +281,23 @@ fn run(binary: &str, args: &[String], cwd: &Path, timeout: Duration) -> Result<S
 }
 
 /// PATH 에서 바이너리 탐색.
-fn which(name: &str) -> Option<String> {
+pub(crate) fn which(name: &str) -> Option<String> {
     let ext = if cfg!(windows) { ".exe" } else { "" };
-    let var = if cfg!(windows) { "PATH" } else { "PATH" };
-    for dir in std::env::var(var).unwrap_or_default().split(';').filter(|s| !s.is_empty()) {
-        let p = Path::new(dir).join(format!("{name}{ext}"));
+    // `split_paths` 가 운영체제의 구분자(`;` / `:`)를 쓴다 — 예전엔 `;` 만 봐서 macOS · Linux 에서는 못 찾았다.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path).filter(|d| !d.as_os_str().is_empty()) {
+        let p = dir.join(format!("{name}{ext}"));
         if p.exists() {
             return Some(p.to_string_lossy().into_owned());
         }
     }
     None
+}
+
+/// 이 작업 폴더에서 ast-grep 을 쓸 수 있는가 — 도구 노출 판정용 (plan/09 D-2).
+/// 탐색 규칙은 [`AstGrepRunner::find_binary`] 와 같다(작업 폴더 `node_modules` → PATH).
+pub fn binary_available(workspace: &Path) -> bool {
+    AstGrepRunner::new(None).find_binary(workspace).is_some()
 }
 
 // ---------------------------------------------------------------- 도구

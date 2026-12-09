@@ -445,6 +445,12 @@ where
     f(g.as_ref().unwrap())
 }
 
+/// LSP 서버(`rust-analyzer`)가 PATH 에 있는가 — 도구 노출 판정용 (plan/09 D-2).
+/// rustup 프록시처럼 파일은 있지만 구성요소가 없는 경우는 첫 호출에서 오류로 알려진다.
+pub fn server_available() -> bool {
+    crate::ast_grep::which("rust-analyzer").is_some()
+}
+
 /// 이 호출이 언어 서버를 시작하는가 — 아니면 승인을 묻지 않는다.
 pub(crate) fn starts_server(input: &Value) -> bool {
     ensure_rust_lsp_target(input).is_ok()

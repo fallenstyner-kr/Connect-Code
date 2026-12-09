@@ -195,7 +195,8 @@ impl ExecGate {
         ctx: &GateContext<'_>,
         item: &ExecItem,
     ) -> Approval {
-        let mut read = crate::tty::stdin_lines();
+        // H-4: 대기 상한(`timeout_ms`)이 지나면 읽기를 끝내 건너뜀으로 마무리한다(예전엔 영구 대기).
+        let mut read = crate::tty::stdin_lines_until(|| false, std::time::Duration::from_millis(ctx.timeout_ms));
         let reason = format!("{} ({}) — {}", item.detail, item.label, item.source);
         let kind = kind_name(item.kind);
         let title = tr(&format!("작업 폴더의 {kind}"), &format!("Workspace {kind}"));

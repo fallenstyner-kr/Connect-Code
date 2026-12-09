@@ -436,31 +436,31 @@ fn mirror_object_pair(v: &mut serde_json::Value, a: &str, b: &str) {
 #[serde(default)]
 struct FileSettings {
     engine: Option<String>,
-    #[serde(rename = "baseUrl")]
+    #[serde(rename = "baseUrl", alias = "base_url")]
     base_url: Option<String>,
     model: Option<String>,
-    #[serde(rename = "apiKey")]
+    #[serde(rename = "apiKey", alias = "api_key")]
     api_key: Option<String>,
-    #[serde(rename = "permissionMode")]
+    #[serde(rename = "permissionMode", alias = "permission_mode")]
     permission_mode: Option<String>,
     mode: Option<String>,
-    #[serde(rename = "outputLanguage")]
+    #[serde(rename = "outputLanguage", alias = "output_language")]
     output_language: Option<String>,
     language: Option<String>,
-    #[serde(rename = "maxIterations")]
+    #[serde(rename = "maxIterations", alias = "max_iterations")]
     max_iterations: Option<u32>,
     temperature: Option<f64>,
-    #[serde(rename = "maxTokens")]
+    #[serde(rename = "maxTokens", alias = "max_tokens")]
     max_tokens: Option<u32>,
-    #[serde(rename = "maxContextFiles")]
+    #[serde(rename = "maxContextFiles", alias = "max_context_files")]
     max_context_files: Option<u32>,
-    #[serde(rename = "stubMode")]
+    #[serde(rename = "stubMode", alias = "stub_mode")]
     stub_mode: Option<String>,
-    #[serde(rename = "topP")]
+    #[serde(rename = "topP", alias = "top_p")]
     top_p: Option<f64>,
-    #[serde(rename = "topK")]
+    #[serde(rename = "topK", alias = "top_k")]
     top_k: Option<u64>,
-    #[serde(rename = "reasoningEffort")]
+    #[serde(rename = "reasoningEffort", alias = "reasoning_effort")]
     reasoning_effort: Option<String>,
     think: Option<String>,
 }
@@ -554,6 +554,56 @@ impl Default for Settings {
             stub_mode: String::new(),
             raw: serde_json::Value::Null,
         }
+    }
+}
+
+/// 정수 CLI 값 — 파서(`number_value`)는 `1500.0` 같은 실수 표기를 통과시키므로, 소비 쪽도 같은 규칙으로
+/// 읽는다(U-5). 종전에는 `parse::<u64>()` 가 그 값을 조용히 버렸다. 음수·비유한 값은 `None`.
+fn parse_whole_number(raw: &str) -> Option<u64> {
+    let v: f64 = raw.trim().parse().ok()?;
+    (v.is_finite() && v >= 0.0).then(|| v.floor().min(u64::MAX as f64) as u64)
+}
+
+/// 설정 파일(config.json)이 명시한 값의 스냅샷 — `.env`·환경변수가 덮어쓰지 못하게 되돌린다.
+/// 키가 파일에 없으면 `None` 이라 환경변수 폴백이 그대로 적용된다.
+struct FilePinned {
+    mode: Option<RunMode>,
+    permission_mode: Option<PermissionMode>,
+    engine: Option<EngineId>,
+    temperature: Option<f64>,
+    max_iterations: Option<u32>,
+    max_tokens: Option<(u32, bool)>,
+    max_context_files: Option<u32>,
+}
+
+impl FilePinned {
+    fn capture(s: &Settings) -> Self {
+        let has = |k: &str| s.raw.get(k).is_some_and(|v| !v.is_null());
+        let has2 = |a: &str, b: &str| has(a) || has(b);
+        let hasp = |k: &str| s.raw_get(k).is_some_and(|v| !v.is_null());
+        Self {
+            mode: has("mode").then(|| s.mode),
+            permission_mode: (has2("permissionMode", "permission_mode") || hasp("permissions.defaultMode")).then(|| s.permission_mode),
+            engine: has("engine").then(|| s.engine),
+            temperature: (has("temperature") || hasp("generation.temperature")).then(|| s.temperature),
+            max_iterations: (has2("maxIterations", "max_iterations") || hasp("runtime.maxIterations")).then(|| s.max_iterations),
+            max_tokens: (has2("maxTokens", "max_tokens") || hasp("generation.maxOutputTokens"))
+                .then(|| (s.max_tokens, s.max_tokens_explicit)),
+            max_context_files: has2("maxContextFiles", "max_context_files").then(|| s.max_context_files),
+        }
+    }
+
+    fn restore(self, s: &mut Settings) {
+        if let Some(v) = self.mode { s.mode = v; }
+        if let Some(v) = self.permission_mode { s.permission_mode = v; }
+        if let Some(v) = self.engine { s.engine = v; }
+        if let Some(v) = self.temperature { s.temperature = v; }
+        if let Some(v) = self.max_iterations { s.max_iterations = v; }
+        if let Some((v, explicit)) = self.max_tokens {
+            s.max_tokens = v;
+            s.max_tokens_explicit = explicit;
+        }
+        if let Some(v) = self.max_context_files { s.max_context_files = v; }
     }
 }
 
@@ -695,7 +745,7 @@ impl Settings {
                     "contextTokens", "grpc", "oauth", "calendar", "telegram", "firecrawl",
                     "memory", "cowork", "secondBrain", "vision", "interactiveControlTimeoutMs",
                     "sessions", "optional", "connectCode", "desktopUi", "promptLibrary",
-                    "compatibility", "agents", "brainPath", "logging", "run", "undo", "theme",
+                    "compatibility", "agents", "brainPath", "logging", "run", "undo", "theme", "ui",
                 ];
                 if warn_unknown {
                     if let Some(obj) = json.as_object() {
@@ -840,7 +890,10 @@ impl Settings {
         // 3) 환경변수 — 원본과 같은 우선순위: **설정 파일·시크릿 저장소가 앞, 환경변수(.env 포함)는 폴백**.
         let default_url = Settings::default().base_url;
         let from_file = (s.api_key.clone(), s.base_url.clone(), s.model.clone());
+        // M-4: 설정 파일이 **명시한** 값은 `.env`·환경변수보다 앞선다(Flags > config > env > defaults).
+        let pinned = FilePinned::capture(&s);
         crate::env_vars::apply_env_vars(&mut s);
+        pinned.restore(&mut s);
         if let Some(k) = from_file.0 {
             s.api_key = Some(k);
         }
@@ -976,7 +1029,10 @@ impl Settings {
 
     pub fn apply_cli(&mut self, a: &crate::args::CliArgs) {
         self.apply_flag("engine", &a.engine);
-        self.apply_flag("base-url", &a.base_url);
+        // U-1: `--server` 는 `--base-url` 의 별칭이라고 도움말이 알리지만 읽는 곳이 없어 값이 통째로 무시됐다.
+        // 둘 다 주면 `--base-url` 이 이긴다.
+        let base_url = a.base_url.clone().or_else(|| a.server.clone());
+        self.apply_flag("base-url", &base_url);
         self.apply_flag("model", &a.model);
         self.apply_flag("permission-mode", &a.permission_mode);
         self.apply_flag("mode", &a.mode);
@@ -989,14 +1045,14 @@ impl Settings {
             }
         }
         if let Some(v) = &a.top_k {
-            if let Ok(v) = v.parse::<u64>() {
+            if let Some(v) = parse_whole_number(v) {
                 self.top_k = Some(v);
             }
         }
         // help 가 광고하는 플래그 — 값이 오면 기존 소비처로 보낸다 (원본과 같은 자리).
         if let Some(v) = &a.max_iterations {
-            if let Ok(v) = v.parse::<u32>() {
-                self.max_iterations = v;
+            if let Some(v) = parse_whole_number(v) {
+                self.max_iterations = v.min(u32::MAX as u64) as u32;
             }
         }
         if let Some(v) = &a.temperature {
@@ -1006,7 +1062,7 @@ impl Settings {
         }
         // help 가 광고하는 플래그 — 값이 오면 기존 소비처로 보낸다 (원본과 같은 자리).
         if let Some(v) = &a.interactive_control_timeout {
-            if let Ok(v) = v.parse::<u64>() {
+            if let Some(v) = parse_whole_number(v) {
                 self.interactive_control_timeout_ms = v;
             }
         }
@@ -1029,7 +1085,7 @@ impl Settings {
             self.raw["runtime"]["autoContinueUntilComplete"] = serde_json::json!(enabled);
         }
         if let Some(v) = &a.max_auto_continues {
-            if let Ok(n) = v.trim().parse::<u64>() {
+            if let Some(n) = parse_whole_number(&v) {
                 if !self.raw.is_object() {
                     self.raw = serde_json::json!({});
                 }
@@ -1045,7 +1101,7 @@ impl Settings {
                 .filter(|v| !v.trim().is_empty())
         });
         if let Some(v) = ctx_raw {
-            if let Ok(n) = v.trim().parse::<u64>() {
+            if let Some(n) = parse_whole_number(&v) {
                 let clamped = n.clamp(2_048, 2_000_000);
                 if !self.raw.is_object() {
                     self.raw = serde_json::json!({});
@@ -1327,7 +1383,8 @@ impl SecretStore {
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("secrets.json");
         let raw = serde_json::to_string_pretty(&self.secrets)?;
-        std::fs::write(path, raw)
+        // M-6: 비밀 파일은 임시 파일 + 이름 바꾸기로 쓰고 Unix 에서는 0600 으로 만든다(다른 시크릿 저장과 같은 규칙).
+        crate::storage::atomic_write_secret(&path, raw.as_bytes())
     }
 }
 
@@ -1668,6 +1725,73 @@ impl PortableSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U-1: `--server` 는 `--base-url` 의 별칭 — 값이 적용되고, 둘 다 주면 `--base-url` 이 이긴다.
+    #[test]
+    fn server_flag_is_an_alias_of_base_url() {
+        let parse = |extra: &[&str]| {
+            let mut argv: Vec<String> = ["connect-code-cli", "run", "hi"].iter().map(|s| s.to_string()).collect();
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            crate::args::CliArgs::parse(&argv).unwrap()
+        };
+        let mut s = Settings::default();
+        s.apply_cli(&parse(&["--server", "http://127.0.0.1:9/v1"]));
+        assert_eq!(s.base_url, "http://127.0.0.1:9/v1");
+        let mut s = Settings::default();
+        s.apply_cli(&parse(&["--server", "http://127.0.0.1:9/v1", "--base-url", "http://127.0.0.1:7/v1"]));
+        assert_eq!(s.base_url, "http://127.0.0.1:7/v1");
+    }
+
+    /// M-4: config.json 이 명시한 값은 환경변수(.env 포함)보다 앞서고, 파일에 없는 키는 환경변수가 채운다.
+    #[test]
+    fn config_file_values_win_over_env_but_env_fills_gaps() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-m4-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{ "mode": "plan", "maxIterations": 4 }"#).expect("write");
+        std::env::set_var("CONNECT_MODE", "auto");
+        std::env::set_var("CONNECT_MAX_ITERATIONS", "99");
+        std::env::set_var("CONNECT_TEMPERATURE", "0.77");
+        let s = Settings::load_silent(&Some(path.clone()));
+        std::env::remove_var("CONNECT_MODE");
+        std::env::remove_var("CONNECT_MAX_ITERATIONS");
+        std::env::remove_var("CONNECT_TEMPERATURE");
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = s.expect("load");
+        assert_eq!(s.mode.as_str(), "plan", "파일의 mode 가 환경변수보다 앞서야 한다");
+        assert_eq!(s.max_iterations, 4);
+        assert!((s.temperature - 0.77).abs() < 1e-9, "파일에 없는 키는 환경변수가 채운다");
+    }
+
+    /// U-3: 스네이크 케이스 최상위 키(`base_url` 등)도 카멜 케이스와 같이 읽힌다.
+    #[test]
+    fn snake_case_top_level_keys_are_read() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-u3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{ "base_url": "http://127.0.0.1:9/v1", "max_iterations": 5 }"#).expect("write");
+        let s = Settings::load_silent(&Some(path.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = s.expect("load");
+        assert_eq!(s.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(s.max_iterations, 5);
+    }
+
+    /// U-5: `--max-iterations 12.0` 같은 실수 표기도 소비된다(파서가 허용하는 값이 조용히 버려지지 않는다).
+    #[test]
+    fn float_integer_cli_values_are_consumed() {
+        assert_eq!(parse_whole_number("1500.0"), Some(1500));
+        assert_eq!(parse_whole_number(" 7 "), Some(7));
+        assert_eq!(parse_whole_number("-1"), None);
+        assert_eq!(parse_whole_number("abc"), None);
+        let argv: Vec<String> = ["connect-code-cli", "run", "hi", "--max-iterations", "12.0"].iter().map(|s| s.to_string()).collect();
+        let a = crate::args::CliArgs::parse(&argv).unwrap();
+        let mut s = Settings::default();
+        s.apply_cli(&a);
+        assert_eq!(s.max_iterations, 12);
+    }
 
     #[test]
     fn base64_roundtrip() {

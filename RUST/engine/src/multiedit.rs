@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// 작업 결과 — `id` + 성공 + 출력.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -172,12 +172,12 @@ impl MultiEditOrchestrator {
     /// `tasks` 를 병렬(스레드)로 실행한다.
     /// `run_task(task_id, worktree_dir) -> (ok, output)`.
     /// 결과를 `id` 순으로 합쳐 반환한다.
-    pub fn execute<F>(&self, tasks: Vec<String>, mut run_task: F) -> Vec<TaskResult>
+    pub fn execute<F>(&self, tasks: Vec<String>, run_task: F) -> Vec<TaskResult>
     where
-        F: FnMut(&str, &Path) -> (bool, String) + Send + Sync + 'static,
+        F: Fn(&str, &Path) -> (bool, String) + Send + Sync + 'static,
     {
-        // Send+Sync 클로저를 스레드로 나눠 실행하려면 Arc<Mutex> 로 공유.
-        let closure = Arc::new(Mutex::new(run_task));
+        // B-5: `Fn + Sync` 이면 Arc 만으로 공유된다. 종전의 `Mutex` 는 작업을 한 번에 하나씩만 돌게 했다.
+        let closure = Arc::new(run_task);
         let handles: Vec<_> = tasks
             .iter()
             .enumerate()
@@ -186,7 +186,7 @@ impl MultiEditOrchestrator {
                 let wt = self.worktrees.create(&id);
                 let c = Arc::clone(&closure);
                 std::thread::spawn(move || {
-                    let (ok, output) = c.lock().unwrap_or_else(|e| e.into_inner())(&id, &wt);
+                    let (ok, output) = c(&id, &wt);
                     TaskResult { id, ok, output }
                 })
             })

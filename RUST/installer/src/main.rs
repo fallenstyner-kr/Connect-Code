@@ -855,12 +855,15 @@ fn system_reg_exe() -> PathBuf {
 #[cfg(windows)]
 fn schedule_self_cleanup(dir: &Path) {
     // SEC-H11: CWE-427 절대경로 + 환경변수 전달로 PowerShell 따옴표/스마트 따옴표 인젝션 원천 차단.
-    let script = "for ($i = 0; $i -lt 10; $i++) { Start-Sleep -Milliseconds 350; if (Test-Path -LiteralPath $env:CC_UNINST) { Remove-Item -LiteralPath $env:CC_UNINST -Force -ErrorAction SilentlyContinue }; if (-not (Test-Path -LiteralPath $env:CC_UNINST)) { break } }; \
+    // M-6: 예전에는 제거가 끝난 뒤 3.5초만 기다려 지웠다 — GUI 는 완료 창이 열려 있는 동안 `Uninstall.exe` 가 잠겨 있어
+    // 사용자가 창을 늦게 닫으면 그대로 남았다. 이 설치기 프로세스가 끝날 때까지(최대 15분) 기다린 뒤 지운다.
+    let script = "Wait-Process -Id ([int]$env:CC_PID) -Timeout 900 -ErrorAction SilentlyContinue; for ($i = 0; $i -lt 10; $i++) { Start-Sleep -Milliseconds 350; if (Test-Path -LiteralPath $env:CC_UNINST) { Remove-Item -LiteralPath $env:CC_UNINST -Force -ErrorAction SilentlyContinue }; if (-not (Test-Path -LiteralPath $env:CC_UNINST)) { break } }; \
          if ((Test-Path -LiteralPath $env:CC_DIR) -and ((Get-ChildItem -LiteralPath $env:CC_DIR -Force | Measure-Object).Count -eq 0)) { Remove-Item -LiteralPath $env:CC_DIR -Force -ErrorAction SilentlyContinue }";
     let mut cmd = std::process::Command::new(system_powershell_exe());
     hide_console(&mut cmd);
     cmd.current_dir(std::env::temp_dir());
     cmd.env("CC_UNINST", dir.join("Uninstall.exe"));
+    cmd.env("CC_PID", std::process::id().to_string());
     cmd.env("CC_DIR", dir);
     cmd.args([
         "-NoProfile",
@@ -1369,7 +1372,10 @@ mod win_gui {
     }
 
     fn browse_folder_dialog(initial: &str) -> Option<String> {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+        // M-6: 선택한 경로를 UTF-8 로 내보낸다 — 한국어 Windows 의 기본 콘솔 코드 페이지(CP949)로 나오면 아래에서
+        // UTF-8 로 읽을 때 한글 폴더 이름이 깨져 설치 경로가 잘못 채워졌다(974행의 다른 호출과 같은 처리).
+        let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+             Add-Type -AssemblyName System.Windows.Forms; \
              $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
              $d.SelectedPath = $env:CC_INIT_DIR; \
              $d.Description = '폴더를 선택하세요'; \
@@ -1384,7 +1390,8 @@ mod win_gui {
         if !out.status.success() {
             return None;
         }
-        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        // 일부 PowerShell 은 UTF-8 출력 앞에 BOM 을 붙인다 — 경로 앞에 남지 않게 걷어 낸다.
+        let chosen = String::from_utf8_lossy(&out.stdout).trim_start_matches('\u{feff}').trim().to_string();
         if chosen.is_empty() { None } else { Some(chosen) }
     }
 
@@ -1415,7 +1422,12 @@ mod win_gui {
                         let sub = "설치된 Connect Code Desktop 실행 파일을 제거합니다.\r\n공용 사용자 폴더(로그 · 대화 이력 · .env · 설정)는 보존됩니다.";
                         make_ctrl(hwnd, hinst, "STATIC", sub, SS_LEFT, 24, 52, 490, 38, 201, f_body);
                         make_ctrl(hwnd, hinst, "STATIC", "제거할 설치 경로:", SS_LEFT, 24, 108, 160, 20, 202, f_body);
-                        let target = resolve_uninstall_target(&st.opts.install_dir);
+                        // M-6: 화면에 보이는 제거 경로가 실제 제거 대상(`--dir` 지정 포함)과 같아야 한다.
+                        let target = super::resolve_uninstall_target_with_exe(
+                            &st.opts.install_dir,
+                            st.opts.explicit_dir,
+                            std::env::current_exe().ok().as_deref(),
+                        );
                         make_ctrl(
                             hwnd,
                             hinst,

@@ -134,7 +134,11 @@ impl SmartRouter {
         match &self.selected {
             None => self.selected = Some(d.model.clone()),
             Some(prev) if prev == &d.model => {}
-            Some(_) => self.failovers += 1,
+            // B-5: 선택이 바뀌면 커밋도 새 모델로 옮긴다 — 안 그러면 같은 모델을 계속 고를 때마다 failover 로 센다.
+            Some(_) => {
+                self.failovers += 1;
+                self.selected = Some(d.model.clone());
+            }
         }
         Some(d)
     }
@@ -204,5 +208,10 @@ mod tests {
         assert_eq!(r.select(&big).unwrap().model, "large");
         assert_eq!(r.consume_router_failovers(), 1);
         assert_eq!(r.consume_router_failovers(), 0, "소비했으니 0");
+        // B-5: 커밋이 옮겨졌으니 같은 모델을 계속 고르는 것은 failover 가 아니다.
+        assert_eq!(r.select(&big).unwrap().model, "large");
+        assert_eq!(r.consume_router_failovers(), 0, "이미 large 로 커밋됨");
+        assert_eq!(r.select(&small).unwrap().model, "small");
+        assert_eq!(r.consume_router_failovers(), 1);
     }
 }

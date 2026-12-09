@@ -85,11 +85,16 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
         use std::io::IsTerminal;
         let explicit = argv.iter().any(|a| a == "--output-format" || a.starts_with("--output-format="));
         if !explicit
-            && matches!(args.command.as_str(), "run" | "doctor")
+            && matches!(args.command.as_str(), "run" | "doctor" | "models")
             && std::io::stdout().is_terminal()
             && std::io::stdin().is_terminal()
         {
             args.output_format = "tty".into();
+            // M-3: 사람이 앉아 있는 `run` 은 승인·질문 카드를 터미널에서 직접 받는다(`--terminal` 자동).
+            // 자동 승인(`--yes`)·호스트 제어·daemon 은 사람 입력을 기다리지 않으므로 제외한다.
+            if args.command == "run" && !args.yes && !args.interactive_control && !args.daemon {
+                args.terminal = true;
+            }
         }
     }
     // 원본 main.ts: 버전 한 줄 · 서브커맨드 도움말 · 전체 도움말 (명령 실행 전에).
@@ -166,7 +171,11 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
             // QA-36 BUG-001: 명시된 `--cwd` 가 존재하지 않으면 AUTO 경고를 내기 전에 즉시 실패한다.
             if let Some(explicit_cwd) = &args.cwd {
                 if !explicit_cwd.is_dir() {
-                    anyhow::bail!("작업 폴더를 찾을 수 없습니다: {}", explicit_cwd.display());
+                    anyhow::bail!(
+                        "{}: {}",
+                        i18n::tr("작업 폴더를 찾을 수 없습니다", "Work folder not found"),
+                        explicit_cwd.display()
+                    );
                 }
             }
             // 원본 `cli/main.ts` 는 AUTO 실행을 **막지 않고 적기만 한다** (스크립트·CI 용이라
@@ -191,6 +200,12 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
                     .to_event()
                     {
                         eprintln!("[auto] {}", w["text"].as_str().unwrap_or(""));
+                    }
+                    if let Some(text) = connect_engine::webview_state::edit_mode_headless_notice(
+                        matches!(effective_mode, config::RunMode::Edit | config::RunMode::MultiEdit),
+                        !is_interactive,
+                    ) {
+                        eprintln!("[mode] {text}");
                     }
                 }
             }
@@ -226,6 +241,8 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
 
 async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
     let mut settings = config::Settings::load(&args.config)?;
+    // U-5: 이 명령의 안내 문구(`i18n::tr`)가 설정 언어를 따르게 한다.
+    i18n::set_ui_language(settings.language, args.host_language.as_deref().unwrap_or(""));
     settings.select_profile(args)?;
     settings.apply_cli(args);
     let provider = provider::Provider::connect(&settings);
@@ -262,6 +279,11 @@ async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
             "contextStore".into(),
             connect_engine::ledger::doctor_json(&settings.raw, &session::effective_cwd(&args.cwd)),
         );
+        // plan/09 4-4: 모델에게 보이지 않는 도구와 그 이유(LSP · ast-grep · 웹 검색)를 보인다.
+        obj.insert(
+            "toolAvailability".into(),
+            connect_engine::tools::tool_availability(&settings.raw, &session::effective_cwd(&args.cwd)),
+        );
     }
     // 26차 QA(2026-12-06, UX-01): `--output-format tty` 를 줘도 doctor 는 그동안 그 값을
     // 무시하고 늘 raw JSON만 냈다 — `--help`가 이미 약속하는 "첫 줄 doctor: ok/attention" 은
@@ -287,6 +309,9 @@ async fn doctor(args: &args::CliArgs) -> anyhow::Result<()> {
 /// `set-api-key [--profile <id>]` — 표준입력 한 줄을 공용 시크릿 저장소에 저장한다. 키는 인자·화면에 나오지 않는다.
 fn set_api_key(args: &args::CliArgs) -> anyhow::Result<()> {
     use std::io::{BufRead, IsTerminal};
+    if let Ok(s) = config::Settings::load_silent(&args.config) {
+        i18n::set_ui_language(s.language, args.host_language.as_deref().unwrap_or(""));
+    }
     if std::io::stdin().is_terminal() {
         eprintln!("{}", i18n::localize("Pipe the key in so it is not shown on screen, e.g. `type key.txt | connect-code-cli set-api-key` (PowerShell: `Get-Content key.txt | connect-code-cli set-api-key`). The key is never printed or put on the command line."));
         std::process::exit(2);
@@ -315,6 +340,13 @@ async fn models(args: &args::CliArgs) -> anyhow::Result<()> {
         .list_models()
         .await
         .map_err(|e| anyhow::anyhow!("모델 목록을 가져오지 못했습니다: {e}"))?;
+    // U-4: `--output-format tty` 는 한 줄에 모델 하나(사람이 읽기용). 기본 JSON 은 스크립트 호환을 위해 그대로.
+    if args.output_format == "tty" {
+        for m in &models {
+            println!("{m}");
+        }
+        return Ok(());
+    }
     let out = serde_json::json!({ "models": models });
     println!("{}", out);
     Ok(())

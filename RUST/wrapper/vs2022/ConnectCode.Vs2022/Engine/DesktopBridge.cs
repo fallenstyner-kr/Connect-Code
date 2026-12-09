@@ -187,12 +187,22 @@ namespace ConnectCode.Vs2022.Engine
             {
                 // stdin 을 닫으면 호스트가 데스크톱 창 닫기와 같은 정리를 하고 끝난다.
                 host.StandardInput.Close();
-                if (!host.WaitForExit(4000)) host.Kill();
             }
             catch (InvalidOperationException) { /* 이미 끝났다 */ }
             catch (IOException) { }
             catch (System.ComponentModel.Win32Exception) { }
-            host.Dispose();
+            // H-7: 종료 대기(최대 4초)를 UI 스레드에서 하면 Visual Studio 창이 그동안 멈춘다 — 뒤에서 기다리고,
+            // 끝나지 않으면 강제 종료한 뒤 정리한다.
+            new Thread(() =>
+            {
+                try
+                {
+                    if (!host.WaitForExit(4000)) host.Kill();
+                }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+                try { host.Dispose(); } catch (InvalidOperationException) { }
+            }) { IsBackground = true, Name = "connect-bridge-stop" }.Start();
         }
 
         public void Dispose()

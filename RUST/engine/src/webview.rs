@@ -34,6 +34,8 @@ pub struct WebviewRenderer {
     json_mode: bool,
     /// 카드로 이미 보인 명령의 답.
     shown_reply: Option<String>,
+    /// 지금 요청 중인 모델 호출이 화면에 흘린 답 — 다시 요청하면 이만큼을 거둔다 (43차 QA).
+    attempt_text: String,
     /// 이번 차례가 처리하는 호스트 화면 지시 id (원본 `turnPromptIds`). `Some` 이면 `streamStart` 에 `promptIds` 로 싣는다 —
     /// 웹뷰 출력 전용(빈 배열도 싣는다: 화면이 "id 를 아는 엔진" 임을 구분하는 표지).
     turn_prompt_ids: Option<Vec<String>>,
@@ -68,6 +70,7 @@ impl WebviewRenderer {
             tty: None,
             json_mode: false,
             shown_reply: None,
+            attempt_text: String::new(),
             turn_prompt_ids: None,
             #[cfg(test)]
             captured: None,
@@ -166,6 +169,7 @@ impl WebviewRenderer {
         match typ {
             "text-delta" => {
                 let text = event["text"].as_str().or(event["delta"].as_str()).unwrap_or("");
+                self.attempt_text.push_str(text);
                 let msg = crate::webview_protocol::make_stream_chunk(text);
                 self.write(msg);
             }
@@ -260,6 +264,10 @@ impl WebviewRenderer {
                 // 엔진이 정한 기억 범위(작업 폴더 훅·MCP 승인 등)가 있으면 카드에 그것을 보인다.
                 if let Some(scope) = event["allowAlwaysScope"].as_str() {
                     msg["request"]["allowAlwaysScope"] = json!(scope);
+                }
+                // 응답 대기 상한 — 카드가 남은 시간을 센다 (N-6).
+                if let Some(ms) = event["timeoutMs"].as_u64().filter(|m| *m > 0) {
+                    msg["request"]["timeoutMs"] = json!(ms);
                 }
                 // W-07: 버튼 글자는 원본이 엔진이 준 라벨을 그대로 쓰기 때문에,
                 // 언어를 아는 여기서 번역한다(프로토콜 모듈은 언어를 모른다).
@@ -474,6 +482,20 @@ impl WebviewRenderer {
             let json_result = json!({ "kind": "json", "value": result });
             let msg = crate::webview_protocol::make_slash_result(&json_result);
             self.write(msg);
+        }
+    }
+
+    /// 모델 호출 하나를 시작한다 — `discard_attempt` 가 거둘 범위의 시작점.
+    pub fn begin_attempt(&mut self) {
+        self.attempt_text.clear();
+    }
+
+    /// 같은 답을 다시 요청하기 전에, 실패한 시도가 흘린 부분 답을 화면에서 거둔다. 거두지 않으면 끊긴 글과
+    /// 다시 받은 글이 나란히 남았다 (43차 QA). 중단·최종 실패 때는 부르지 않는다 — 부분 답이 남아야 한다.
+    pub fn discard_attempt(&mut self) {
+        let partial = std::mem::take(&mut self.attempt_text);
+        if !partial.is_empty() {
+            self.write(json!({ "type": "streamReplace", "rawText": partial, "replacement": "" }));
         }
     }
 

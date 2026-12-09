@@ -1396,6 +1396,22 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
     }))
 }
 
+/// `call_sub_agent` 의 지시(`objective`)가 비어 있으면 모델이 자주 쓰는 다른 이름에서 가져온다. 예전엔
+/// 이름만 틀려도 지시 없이 하위 에이전트가 돌고 `ok: true` 가 됐다 (44차 QA).
+pub fn fill_sub_agent_objective(input: &mut Value) {
+    let blank = |v: &Value| v.as_str().map_or(true, |s| s.trim().is_empty());
+    if !input.is_object() || !blank(&input["objective"]) {
+        return;
+    }
+    let found = ["task", "prompt", "instruction", "instructions", "query"]
+        .iter()
+        .map(|key| input[*key].clone())
+        .find(|v| !blank(v));
+    if let Some(text) = found {
+        input["objective"] = text;
+    }
+}
+
 /// 모델이 내장 `delegate_task` 의 `agent_id` 에 **등록한 하위 에이전트**(ID 또는 이름)를 적으면
 /// `call_sub_agent` 인자로 바꾼다. 그대로 두면 `agent_id` 가 무시되고 메인 모델로 실행돼,
 /// 지정한 모델 · 서버가 조용히 쓰이지 않는다 (실모델 qwen 에서 확인).
@@ -3899,6 +3915,24 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
             "kind": "error",
             "message": format!("Unknown /agent-manager subcommand '{other}'. Use: status | list | validate."),
         }),
+    }
+}
+
+#[cfg(test)]
+mod objective_tests {
+    use super::*;
+
+    #[test]
+    fn a_misnamed_objective_is_recovered_and_a_blank_one_stays_blank() {
+        let mut input = serde_json::json!({ "agent_id": "a", "task": "review this" });
+        fill_sub_agent_objective(&mut input);
+        assert_eq!(input["objective"], "review this");
+        let mut kept = serde_json::json!({ "objective": "mine", "task": "other" });
+        fill_sub_agent_objective(&mut kept);
+        assert_eq!(kept["objective"], "mine");
+        let mut blank = serde_json::json!({ "agent_id": "a", "objective": "  ", "context_summary": "x" });
+        fill_sub_agent_objective(&mut blank);
+        assert_eq!(blank["objective"], "  ");
     }
 }
 

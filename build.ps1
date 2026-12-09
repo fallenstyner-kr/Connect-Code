@@ -52,6 +52,8 @@ function Run-Cargo {
         $wvSrc = Join-Path $rust 'webview'
         $wvDst = Join-Path $dist 'webview'
         if (Test-Path $wvSrc) {
+            # 이미 있는 폴더에 Copy-Item 하면 `webview\webview` 로 겹쳐 들어가고 위 단계의 옛 파일이 남는다 (44차).
+            Remove-Item -LiteralPath $wvDst -Recurse -Force -ErrorAction SilentlyContinue
             Copy-Item -Path $wvSrc -Destination $wvDst -Recurse -Force
             Write-Host "dist\webview <- (copied)"
         }

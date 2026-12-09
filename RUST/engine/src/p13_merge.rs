@@ -191,8 +191,9 @@ pub fn apply_agent_merge_in(
                 None => is_git_repo(),
             };
             if !in_repo {
+                // B-5: 병합이 하나도 일어나지 않았는데 성공(true)으로 보고하면 모델이 "합쳤다"고 믿는다.
                 return serde_json::json!({
-                    "ok": true,
+                    "ok": false,
                     "merged": [],
                     "failed": plan.branches,
                     "skipped": "workspace is not a git repo",
@@ -219,8 +220,10 @@ pub fn apply_agent_merge_in(
                     Err(_) => failed.push(branch.branch.clone()),
                 }
             }
+            // B-5: 병합된 것이 없고 실패·누락만 있으면 실패다. 일부라도 합쳐졌으면 true 로 두고 failed/missing 으로 알린다.
+            let nothing_landed = merged.is_empty() && (!failed.is_empty() || !missing.is_empty());
             let mut out = serde_json::json!({
-                "ok": true,
+                "ok": !nothing_landed,
                 "merged": merged,
                 "failed": failed,
                 "plan": plan.to_json(),
@@ -233,6 +236,9 @@ pub fn apply_agent_merge_in(
     }
 }
 
+/// H-6: git 호출의 제한 시간 — 응답 없는 git(잠금 · 느린 디스크)이 병합 도구를 영원히 붙잡지 않게 한다.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// 작업 폴더의 git 설정이 명령을 실행하지 못하게 한 `git`.
 fn git(cwd: Option<&Path>) -> Command {
     crate::safe_git::SafeGit::new(cwd.unwrap_or_else(|| Path::new("."))).command()
@@ -240,18 +246,14 @@ fn git(cwd: Option<&Path>) -> Command {
 
 /// git 저장소 여부 — 원본 `rev-parse --is-inside-work-tree`.
 pub fn is_git_repo() -> bool {
-    git(None)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
+    crate::safe_git::output_within(git(None).args(["rev-parse", "--is-inside-work-tree"]), GIT_TIMEOUT)
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
         .unwrap_or(false)
 }
 
 /// 지정 폴더 기준 git 저장소 여부.
 pub fn is_git_repo_in(cwd: &Path) -> bool {
-    git(Some(cwd))
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
+    crate::safe_git::output_within(git(Some(cwd)).args(["rev-parse", "--is-inside-work-tree"]), GIT_TIMEOUT)
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
         .unwrap_or(false)
 }
@@ -262,9 +264,10 @@ fn ref_exists(branch: &str) -> bool {
 }
 
 fn ref_exists_in(cwd: Option<&Path>, branch: &str) -> bool {
-    git(cwd)
-        .args(["rev-parse", "--verify", "--quiet", format!("refs/heads/{branch}").as_str()])
-        .output()
+    crate::safe_git::output_within(
+        git(cwd).args(["rev-parse", "--verify", "--quiet", format!("refs/heads/{branch}").as_str()]),
+        GIT_TIMEOUT,
+    )
         .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
         .unwrap_or(false)
 }
@@ -295,10 +298,10 @@ pub fn execute_git_merge(branch: &str) -> Result<bool, String> {
 }
 
 pub fn execute_git_merge_in(cwd: Option<&Path>, branch: &str) -> Result<bool, String> {
-    let output = git(cwd)
-        .args(["merge", branch, "--no-ff", "-m"])
-        .arg(format!("merge: {}", branch))
-        .output()
+    let output = crate::safe_git::output_within(
+        git(cwd).args(["merge", branch, "--no-ff", "-m"]).arg(format!("merge: {}", branch)),
+        GIT_TIMEOUT,
+    )
         .map_err(|e| format!("Failed to execute git merge: {}", e))?;
 
     if output.status.success() {
@@ -316,9 +319,7 @@ pub fn execute_git_merge_abort() -> Result<(), String> {
 }
 
 pub fn execute_git_merge_abort_in(cwd: Option<&Path>) -> Result<(), String> {
-    let output = git(cwd)
-        .args(["merge", "--abort"])
-        .output()
+    let output = crate::safe_git::output_within(git(cwd).args(["merge", "--abort"]), GIT_TIMEOUT)
         .map_err(|e| format!("Failed to execute git merge --abort: {}", e))?;
 
     if output.status.success() {
@@ -355,9 +356,7 @@ fn is_connect_runtime_status_line(line: &str) -> bool {
 }
 
 pub fn execute_git_status_in(cwd: Option<&Path>) -> Result<Vec<String>, String> {
-    let output = git(cwd)
-        .args(["status", "--porcelain"])
-        .output()
+    let output = crate::safe_git::output_within(git(cwd).args(["status", "--porcelain"]), GIT_TIMEOUT)
         .map_err(|e| format!("Failed to execute git status: {}", e))?;
 
     if output.status.success() {
@@ -376,9 +375,7 @@ pub fn execute_git_status_in(cwd: Option<&Path>) -> Result<Vec<String>, String> 
 
 /// git branch 이름 목록.
 pub fn execute_git_branches() -> Result<Vec<String>, String> {
-    let output = git(None)
-        .args(["branch", "--list"])
-        .output()
+    let output = crate::safe_git::output_within(git(None).args(["branch", "--list"]), GIT_TIMEOUT)
         .map_err(|e| format!("Failed to execute git branch --list: {}", e))?;
 
     if output.status.success() {
@@ -481,6 +478,37 @@ mod tests {
         b.depends_on = vec!["ta".to_string()];
         let plan = build_merge_plan(&tree, &vec![a, b]);
         assert_eq!(plan.merge_order.len(), 2);
+    }
+
+    /// B-5: git 저장소가 아니면 병합은 일어나지 않았다 — ok:false.
+    #[test]
+    fn non_git_workspace_reports_not_ok() {
+        let dir = std::env::temp_dir().join(format!("connect-p13-nogit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tree = TreeStatus { modified_files: vec![] };
+        let branches = vec![branch("b1", "t1", &["a.rs"])];
+        let r = apply_agent_merge_in(Some(&dir), &tree, &branches, &["t1".to_string()], false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["skipped"], "workspace is not a git repo");
+    }
+
+    /// B-5: 브랜치가 없어 하나도 합치지 못하면 ok:false, missing 으로 알린다.
+    #[test]
+    fn nothing_merged_because_branch_missing_is_not_ok() {
+        let dir = std::env::temp_dir().join(format!("connect-p13-missing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = crate::safe_git::SafeGit::new(&dir).command().args(["init", "-q"]).status();
+        if !matches!(init, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // git 이 없는 환경에서는 건너뛴다.
+        }
+        let tree = TreeStatus { modified_files: vec![] };
+        let branches = vec![branch("no-such-branch", "t1", &["a.rs"])];
+        let r = apply_agent_merge_in(Some(&dir), &tree, &branches, &["t1".to_string()], false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["missing"][0], "no-such-branch");
     }
 
     /// 게이트가 막으면 병합하지 않고 skipped · blocked:true (원본 규칙).

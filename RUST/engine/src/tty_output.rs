@@ -120,7 +120,19 @@ impl TtyOutput {
             "focusInput" => self.once("info", text_of(&message["notice"]), err)?,
             "progress" => {
                 // 미완료 안내는 `incompleteRun` 한 줄로 충분하다.
-                if event["stage"].as_str() != Some("incomplete") {
+                let stage = event["stage"].as_str().unwrap_or("");
+                if matches!(stage, "model-wait" | "tool-wait") {
+                    // 대기 안내(10초마다 갱신)는 터미널에서는 첫 줄만 쓴다 — 갱신 때마다 줄이 쌓이지 않게.
+                    // 끝나면(done) 다시 낼 수 있게 표식을 지운다.
+                    let marker = format!("\u{0}wait:{stage}");
+                    if event["status"].as_str() == Some("running") {
+                        if self.noted.insert(marker) {
+                            self.note(&format!("[status] {}", text_of(&event["title"])), err)?;
+                        }
+                    } else {
+                        self.noted.remove(&marker);
+                    }
+                } else if stage != "incomplete" {
                     self.once("status", text_of(&event["title"]), err)?;
                     if event["status"].as_str() == Some("failed") {
                         self.once("error", text_of(&event["detail"]), err)?;

@@ -368,11 +368,12 @@ pub fn slash_hooks(workspace: &Path, permission_mode: &str, settings: &crate::co
             if !HOOK_NOTIFY_EVENTS.contains(&known.event) {
                 return json!({
                     "kind": "text",
-                    "text": format!("Hook {} dispatched (this event is not one /hooks fire records to the notification log; see /hooks list for its wiring status).", known.event),
+                    // U-2: "dispatched" 는 거짓이었다 — 이 경로는 훅 명령을 실행하지 않는다. 실행되지 않았음을 분명히 쓴다.
+                    "text": format!("Nothing was run for {}: this event is not one /hooks fire records to the notification log, and /hooks fire never runs hook commands (they run on the real lifecycle event; see /hooks list for its wiring status).", known.event),
                 });
             }
             let note = if rest[1..].join(" ").trim().is_empty() {
-                format!("{} dispatched via /hooks fire", known.event)
+                format!("{} recorded via /hooks fire", known.event)
             } else {
                 rest[1..].join(" ").trim().to_string()
             };
@@ -382,7 +383,7 @@ pub fn slash_hooks(workspace: &Path, permission_mode: &str, settings: &crate::co
                 known.event
             };
             crate::p6_stores::NotificationStore::open(workspace).record(event, &note, &[]);
-            json!({ "kind": "text", "text": format!("Hook {} dispatched → recorded to notification log.", known.event) })
+            json!({ "kind": "text", "text": format!("Hook {} recorded to the notification log (hook commands are not run by /hooks fire).", known.event) })
         }
         _ => json!({ "kind": "error", "message": format!("Unknown /hooks subcommand \"{sub}\". Use: list | active | fire <event> | pending | trust | untrust.") }),
     }
@@ -429,8 +430,9 @@ pub fn slash_ccg(
     };
     let result = run_ccg(workspace, &advisors, &question, &caller);
     let ok_count = result.responses.iter().filter(|r| r.ok).count();
+    // U-2: 이 빌드에는 외부 어드바이저를 부르는 연결이 없다 — 아무에게도 묻지 않았음을 분명히 한다.
     let note = if ok_count == 0 {
-        " — advisor CLIs not found on PATH"
+        " — no external advisor is wired in this build, so nothing was asked; the artifact only records the question"
     } else {
         ""
     };
@@ -628,12 +630,12 @@ mod tests {
         // readOnly 는 fire 거부.
         let r = slash_hooks(&dir, "readOnly", &crate::config::Settings::default(), "fire SessionEnd");
         assert_eq!(r["kind"], "error");
-        // 알림 로그 대상 아닌 이벤트 — 기록 없이 dispatched 만.
+        // 알림 로그 대상 아닌 이벤트 — 기록도 실행도 없다(U-2: 실행되지 않았다고 안내).
         let r = slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "fire PreToolUse");
         assert!(r["text"].as_str().unwrap().contains("not one /hooks fire records"));
         // 알림 로그 대상 — 기록된다 (SessionEnd → session-end).
         let r = slash_hooks(&dir, "workspaceWrite", &crate::config::Settings::default(), "fire SessionEnd my note");
-        assert!(r["text"].as_str().unwrap().contains("recorded to notification log"));
+        assert!(r["text"].as_str().unwrap().contains("recorded to the notification log"));
         let logged = crate::p6_stores::NotificationStore::open(&dir).read(None);
         assert_eq!(logged.len(), 1);
         assert_eq!(logged[0].event, "session-end");
@@ -649,7 +651,7 @@ mod tests {
         assert!(slash_ccg(&dir, "workspaceWrite", &on, "gemini q")["text"]
             .as_str()
             .unwrap()
-            .contains("0/1 advisors responded — advisor CLIs not found on PATH"));
+            .contains("0/1 advisors responded — no external advisor is wired in this build"));
         assert!(slash_ccg(&dir, "workspaceWrite", &on, "q")["kind"] == "error");
 
         // /skill — generated 기본 + --source omc 분기.

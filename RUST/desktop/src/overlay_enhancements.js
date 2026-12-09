@@ -26,7 +26,8 @@
     terminalCwd: "",
     lastUsageMetrics: null,
     sessionPinnedMap: {},
-    mcpTestCb: null,
+    // H-7: 서버 이름별 연결 테스트 콜백 — 단일 슬롯이면 서버 A·B 를 연달아 눌렀을 때 A 의 단추가 영구 비활성으로 남았다.
+    mcpTestCbs: {},
     searchWorkspaceCb: null,
     searchWorkspaceReqId: 0,
     searchWorkspaceSeq: 0,
@@ -310,8 +311,12 @@
     var existing = document.getElementById("connectOnboardingBanner");
     var c = state.connection || {};
     var noModels = Boolean(c.ok === true && Number(c.modelsCount || 0) === 0);
-    var configError = c.configError ? String(c.configError) : "";
-    var shouldShow = Boolean((c.ok === false || noModels || configError) && !state.onboardingDismissed);
+    // 파일 전체가 깨진 경우는 아래 손상 배너(복구 버튼 포함)가 맡는다 — 같은 내용의 배너가 둘 뜨지 않게 한다
+    // (39차 QA BUG-006). 그때의 연결 실패도 손상 때문이라 "서버를 먼저 설정하세요" 안내를 따로 띄우지 않는다.
+    // 손상 배너를 닫으면 이 안내가 다시 그려진다.
+    var corruptShown = Boolean(state.corruptConfig && state.corruptConfig.error);
+    var configError = (c.configError && !corruptShown) ? String(c.configError) : "";
+    var shouldShow = Boolean((c.ok === false || noModels || configError) && !state.onboardingDismissed && !corruptShown);
     if (!existing && !shouldShow) return;
     if (!existing) {
       existing = el("div", {
@@ -350,8 +355,10 @@
       : (isAuthErr
         ? (ko ? "설정 편집 또는 프로필 관리에서 API 키를 입력·저장하세요." : "Enter and save a valid API key in Settings or Server Profiles.")
         : (ko ? "설정 편집 또는 프로필 관리에서 로컬 LLM(Ollama · LM Studio · vLLM)이나 API 키를 먼저 설정하세요." : "Configure a local LLM or API server in Settings or Server Profiles to start."));
+    // 오류 문장에 이미 경로가 들어 있으면 다시 붙이지 않는다 (39차 QA BUG-006 — 경로가 두 번 나왔다).
+    var configPathPart = (c.configPath && configError.indexOf(String(c.configPath)) < 0) ? (" · " + c.configPath) : "";
     var detail = configError
-      ? configError + " · " + (c.configPath || "") + " — " +
+      ? configError + configPathPart + " — " +
         (ko ? "설정 편집에서 값을 고치거나 파일을 직접 수정하세요." : "Fix the value in Edit Settings or edit the file.")
       : basePrefix + errDetail + guide;
     msgBox.appendChild(el("span", {}, detail));
@@ -1082,6 +1089,15 @@
       return { id: x.id, title: x.title, prompt: x.prompt };
     });
     var listEl = el("div", { style: "display:flex;flex-direction:column;gap:8px" });
+
+    // 저장이 실패하면 호스트가 디스크의 목록을 다시 보낸다 — 낙관적으로 바꾼 화면을 그 목록으로 되돌린다.
+    state.promptLibraryResync = function () {
+      if (!listEl.isConnected) return;
+      items = (state.promptLibrary || []).map(function (x) {
+        return { id: x.id, title: x.title, prompt: x.prompt };
+      });
+      redraw();
+    };
 
     function redraw() {
       listEl.innerHTML = "";
@@ -3091,13 +3107,21 @@
     input.focus();
   }
 
+  function isVisibleElement(el) {
+    if (!el) return false;
+    var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (st && (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0)) return false;
+    var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    return !!(r && r.width > 0 && r.height > 0);
+  }
+
   function hasBlockingModalOpen() {
     var dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]:not(.connect-cmd-box)');
     for (var i = 0; i < dialogs.length; i++) {
-      if (dialogs[i].offsetParent !== null) return true;
+      if (isVisibleElement(dialogs[i])) return true;
     }
     var am = document.querySelector(".cc-am-backdrop.is-open");
-    if (am && am.offsetParent !== null) return true;
+    if (isVisibleElement(am)) return true;
     return false;
   }
 
@@ -3234,11 +3258,11 @@
       // 8차 QA(F-2, 2026-12-04): 기본 타임아웃이 150초(`integrations.mcp.defaultRequestTimeoutMs`)라,
       // 응답 없는 서버를 테스트하면 최대 2분 반 동안 "테스트 중…"만 보이고 멈춘 것처럼 보였다 —
       // 취소할 방법이 없었다. 백엔드 스레드를 실제로 끊지는 못하지만(`mcp_test_server`는 cancel
-      // token 이 없다), 사용자 쪽은 `state.mcpTestCb` 를 비워 늦게 온 결과를 조용히 버리고 즉시
+      // token 이 없다), 사용자 쪽은 `state.mcpTestCbs[이름]` 을 비워 늦게 온 결과를 조용히 버리고 즉시
       // 버튼을 되돌려 "멈춤"에서 바로 빠져나오게 한다.
       var cancelTestBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "display:none" }, ko ? "✕ 취소" : "✕ Cancel");
       cancelTestBtn.addEventListener("click", function () {
-        state.mcpTestCb = null;
+        delete state.mcpTestCbs[srv.name];
         testBtn.disabled = false;
         cancelTestBtn.style.display = "none";
         testResultBox.className = "connect-desktop-status";
@@ -3249,7 +3273,8 @@
         cancelTestBtn.style.display = "";
         testResultBox.className = "connect-desktop-status";
         testResultBox.textContent = ko ? ("'" + srv.name + "' 서버에 연결하고 도구 목록을 조회하는 중…") : "Testing MCP server…";
-        state.mcpTestCb = function (res) {
+        state.mcpTestCbs[srv.name] = function (res) {
+          delete state.mcpTestCbs[srv.name];
           testBtn.disabled = false;
           cancelTestBtn.style.display = "none";
           if (res && res.ok) {
@@ -3285,7 +3310,17 @@
         if (!window.confirm(ko ? "MCP 서버 '" + srv.name + "' 을(를) 삭제할까요?" : "Delete MCP server?")) return;
         post({ type: "desktop:deleteMcpServer", name: srv.name });
       });
-      [togBtn, testBtn, cancelTestBtn, edBtn, delBtn].forEach(function (b) { btns.appendChild(b); });
+      // B-4: `.mcp.json` · Claude 호환 서버(`readOnly`)는 이 화면에서 고치거나 지울 수 없다 — 눌러도 아무 일도 없는
+      // 단추 대신 읽기 전용 배지를 보인다. 켜기/끄기는 설정 파일 항목에만 적용되므로 함께 뺀다.
+      if (srv.readOnly === true) {
+        btns.appendChild(el("span", {
+          class: "connect-desktop-hint",
+          title: srv.sourcePath || ""
+        }, ko ? "읽기 전용 (" + (srv.sourcePath ? "파일에서 관리" : "외부 설정") + ")" : "Read-only (" + (srv.sourcePath ? "managed in a file" : "external config") + ")"));
+        [testBtn, cancelTestBtn].forEach(function (b) { btns.appendChild(b); });
+      } else {
+        [togBtn, testBtn, cancelTestBtn, edBtn, delBtn].forEach(function (b) { btns.appendChild(b); });
+      }
       top.appendChild(btns);
       card.appendChild(top);
       wrap.appendChild(card);
@@ -3666,9 +3701,12 @@
       };
       // RD5-2: vault 노트는 제목 칸이 제목이다 — 경로는 고르던 노트의 `vault:<id>` 그대로 보낸다.
       var editingVault = currentRelPath.indexOf("vault:") === 0;
+      // M-6: "+ 새 노트"(`currentRelPath === ""`)는 제목만 보낸다 — 경로(`relPath`)를 함께 보내면 엔진이
+      // "이 파일을 고친다"로 보고 같은 이름의 기존 노트를 번호 보호 없이 덮어쓴다.
+      var creatingNew = !editingVault && currentRelPath === "";
       post({
         type: "desktop:saveBrainNote",
-        relPath: editingVault ? currentRelPath : (rel || currentRelPath),
+        relPath: editingVault ? currentRelPath : (creatingNew ? "" : (rel || currentRelPath)),
         title: editingVault ? rel : rel.replace(/\.md$/i, ""),
         content: noteBody.value
       });
@@ -3890,8 +3928,10 @@
     });
     var disBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:3px 8px;font-size:11.5px" }, "✕");
     disBtn.addEventListener("click", function () {
+      // 닫으면 손상 사실은 위쪽 안내가 계속 알린다 — 여기서 지운 내용이 사라지지 않게 그쪽을 다시 그린다.
       state.corruptConfig = null;
       renderCorruptConfigBanner();
+      renderOnboardingBanner();
     });
     btns.appendChild(recBtn);
     btns.appendChild(disBtn);
@@ -4506,7 +4546,10 @@
     openDiffModal: openDiffModal,
     openTrustRules: openTrustRulesModal,
     openMcpDashboard: openMcpDashboard,
-    onMcpTestResult: function (res) { if (typeof state.mcpTestCb === "function") state.mcpTestCb(res); },
+    onMcpTestResult: function (res) {
+      var cb = res && state.mcpTestCbs[res.name];
+      if (typeof cb === "function") cb(res);
+    },
     onMcpStatus: onMcpStatus,
     openSecondBrainBrowser: openSecondBrainBrowser,
     onBrainNoteRead: function (res) { if (typeof state.brainReadCb === "function") state.brainReadCb(res); },
@@ -4520,6 +4563,7 @@
     setPromptLibrary: function (report) {
       state.promptLibrary = (report && Array.isArray(report.items)) ? report.items : [];
       renderPromptLibraryBar();
+      if (typeof state.promptLibraryResync === "function") state.promptLibraryResync();
     },
     onSearchWorkspaceResults: function (res) { if (typeof state.searchWorkspaceCb === "function") state.searchWorkspaceCb(res); },
     onSessionSearchResults: function (res) { if (typeof state.sessionSearchCb === "function") state.sessionSearchCb(res); },
@@ -4571,6 +4615,7 @@
     onConfigCorrupt: function (info) {
       state.corruptConfig = info || null;
       renderCorruptConfigBanner();
+      renderOnboardingBanner();
     },
     applyLanguage: applyEnhancementLanguage
   };

@@ -412,10 +412,14 @@ pub fn drain_queued_prompt_batch(queue: &mut PromptQueue) -> Option<QueuedPrompt
     // 추려 썼다 — `Inject`/다른 model 지정/`/compact` 같은 슬래시 명령은 조건에 안 맞아
     // 큐에 되돌려지지 않고 함수 종료와 함께 완전히 사라졌다. `take_matching`은 조건에
     // 맞는 항목만 빼내고 나머지는 원래 순서 그대로 큐에 남긴다.
+    // 슬래시 명령은 묶지 않고, 그 **뒤**의 일반 지시도 묶지 않는다 — 건너뛰어 묶으면 `/new` 뒤에 쌓인 지시가
+    // `/new` 보다 먼저 실행돼(순서 역전) 새 대화가 아니라 이전 대화에서 답한다.
+    let seen_slash = std::cell::Cell::new(false);
     let items = queue.take_matching(|item| {
-        item.mode == QueuedPromptMode::Queue
-            && item.model == first_model
-            && !looks_like_slash_command(&item.text)
+        if looks_like_slash_command(&item.text) {
+            seen_slash.set(true);
+        }
+        !seen_slash.get() && item.mode == QueuedPromptMode::Queue && item.model == first_model
     });
 
     if items.is_empty() {
@@ -876,6 +880,27 @@ mod tests {
         // DL-02(코드감사 2026-12-01): 묶이지 않은 항목은 사라지지 않고 큐에 남아야 한다.
         assert_eq!(q.pending().len(), 1, "{:?}", q.pending());
         assert_eq!(q.pending()[0].text, "/command");
+    }
+
+    /// 선두가 슬래시 명령이면 묶음은 없다(None) — 뒤의 일반 지시를 앞질러 실행하지 않는다.
+    #[test]
+    fn queued_prompt_batch_never_runs_a_prompt_ahead_of_an_earlier_slash_command() {
+        let mut q = PromptQueue::new();
+        q.enqueue("/new", QueuedPromptMode::Queue, None, false);
+        q.enqueue("after new", QueuedPromptMode::Queue, None, false);
+        assert!(drain_queued_prompt_batch(&mut q).is_none());
+        assert_eq!(q.pending().len(), 2);
+        assert_eq!(q.pending()[0].text, "/new");
+
+        let mut q = PromptQueue::new();
+        q.enqueue("a", QueuedPromptMode::Queue, None, false);
+        q.enqueue("/compact", QueuedPromptMode::Queue, None, false);
+        q.enqueue("b", QueuedPromptMode::Queue, None, false);
+        let batch = drain_queued_prompt_batch(&mut q).unwrap();
+        assert_eq!(batch.items.len(), 1);
+        assert_eq!(q.pending().len(), 2);
+        assert_eq!(q.pending()[0].text, "/compact");
+        assert_eq!(q.pending()[1].text, "b");
     }
 
     #[test]

@@ -1201,7 +1201,7 @@ pub async fn preflight_gate_async(
         if stage1_changed && after_stage1_tokens < total {
             *history = stage1_cand;
             compacted = true;
-            notes.push(format!("도구 출력 절단 ({total}→{after_stage1_tokens} tok)"));
+            notes.push(crate::i18n::tr(&format!("도구 출력 절단 ({total}→{after_stage1_tokens} tok)"), &format!("Trimmed tool output ({total}→{after_stage1_tokens} tok)")));
         }
 
         // 2단계: 여전히 예산을 넘거나 `Compact` 판정이면 오래된 대화 구간을 추출 요약으로 압축한다.
@@ -1238,19 +1238,19 @@ pub async fn preflight_gate_async(
 
                     // 2-a: LLM 요약 — 브레이커가 닫혀 있고 요약기가 있을 때만.
                     if opts.summary_circuit_open && summarizer.is_some() {
-                        notes.push("요약 압축 서킷 브레이커 열림 — LLM 요약 생략, 추출 폴백".to_string());
+                        notes.push(crate::i18n::tr("요약 압축 서킷 브레이커 열림 — LLM 요약 생략, 추출 폴백", "Summary circuit breaker open — skipped the model summary, used extraction"));
                     } else if let Some(s) = summarizer.as_deref_mut() {
                         match s.summarize(&dropped).await {
                             Err(SummaryError::Cancelled) => {
-                                notes.push("LLM 요약 중단됨 — 추출 폴백".to_string());
+                                notes.push(crate::i18n::tr("LLM 요약 중단됨 — 추출 폴백", "Model summary interrupted — used extraction"));
                             }
                             Err(SummaryError::Failed(why)) => {
                                 summary_attempted = true;
-                                notes.push(format!("LLM 요약 실패({why}) — 추출 폴백"));
+                                notes.push(crate::i18n::tr(&format!("LLM 요약 실패({why}) — 추출 폴백"), &format!("Model summary failed ({why}) — used extraction")));
                             }
                             Ok(text) if text.trim().chars().count() < LLM_SUMMARY_MIN_CHARS => {
                                 summary_attempted = true;
-                                notes.push("LLM 요약이 비어 있거나 너무 짧음 — 추출 폴백".to_string());
+                                notes.push(crate::i18n::tr("LLM 요약이 비어 있거나 너무 짧음 — 추출 폴백", "Model summary empty or too short — used extraction"));
                             }
                             Ok(text) => {
                                 summary_attempted = true;
@@ -1263,13 +1263,9 @@ pub async fn preflight_gate_async(
                                     summary_succeeded = true;
                                     full_compacted = true;
                                     stage2_done = true;
-                                    notes.push(format!(
-                                        "{}건 LLM 요약 압축 (보류 {}건 · {total_after_s1}→{after_s2_tokens} tok)",
-                                        dropped.len(),
-                                        retain
-                                    ));
+                                    notes.push(crate::i18n::tr(&format!("{}건 LLM 요약 압축 (보류 {}건 · {total_after_s1}→{after_s2_tokens} tok)", dropped.len(), retain), &format!("Summarised {} message(s) with the model (kept {} · {total_after_s1}→{after_s2_tokens} tok)", dropped.len(), retain)));
                                 } else {
-                                    notes.push("LLM 요약 후 토큰 감소 없음 — 추출 폴백".to_string());
+                                    notes.push(crate::i18n::tr("LLM 요약 후 토큰 감소 없음 — 추출 폴백", "Model summary saved no tokens — used extraction"));
                                 }
                             }
                         }
@@ -1292,22 +1288,18 @@ pub async fn preflight_gate_async(
                                     *history = candidate;
                                     compacted = true;
                                     full_compacted = true;
-                                    notes.push(format!(
-                                        "{}건 요약 압축 (보류 {}건 · {total_after_s1}→{after_s2_tokens} tok)",
-                                        dropped.len(),
-                                        retain
-                                    ));
+                                    notes.push(crate::i18n::tr(&format!("{}건 요약 압축 (보류 {}건 · {total_after_s1}→{after_s2_tokens} tok)", dropped.len(), retain), &format!("Summarised {} message(s) (kept {} · {total_after_s1}→{after_s2_tokens} tok)", dropped.len(), retain)));
                                 } else {
-                                    notes.push("압축 보류 — 요약 후 토큰 감소 없음".to_string());
+                                    notes.push(crate::i18n::tr("압축 보류 — 요약 후 토큰 감소 없음", "Compaction skipped — the summary saved no tokens"));
                                 }
                             }
                             crate::compact_quality::QualityVerdict::Reject(why) => {
-                                notes.push(format!("압축 보류 — {why}"));
+                                notes.push(crate::i18n::tr(&format!("압축 보류 — {why}"), &format!("Compaction skipped — {why}")));
                             }
                         }
                     }
                 } else {
-                    notes.push("압축 보류 — tool pair 경계가 안전하지 않음".to_string());
+                    notes.push(crate::i18n::tr("압축 보류 — tool pair 경계가 안전하지 않음", "Compaction skipped — unsafe tool call boundary"));
                 }
             }
         }
@@ -1319,7 +1311,7 @@ pub async fn preflight_gate_async(
         {
             let after_s3 = calc_total(history);
             compacted = true;
-            notes.push(format!("과대 항목 압축 ({total_after_s2}→{after_s3} tok)"));
+            notes.push(crate::i18n::tr(&format!("과대 항목 압축 ({total_after_s2}→{after_s3} tok)"), &format!("Shrank oversized entries ({total_after_s2}→{after_s3} tok)")));
         }
 
         // 압축 후 재판정 (2차 압축 시도는 하지 않는다).
@@ -1529,7 +1521,7 @@ pub fn manual_compact_with_budget(
     let before_tokens = calc_total(history);
     let sys_count = history.iter().take_while(|m| m["role"] == "system").count();
     if history.len() <= sys_count {
-        return (false, before_tokens, before_tokens, "압축할 대화 이력이 없습니다.".to_string());
+        return (false, before_tokens, before_tokens, crate::i18n::tr("압축할 대화 이력이 없습니다.", "There is no conversation history to compact."));
     }
 
     let mut compacted = false;
@@ -1547,7 +1539,7 @@ pub fn manual_compact_with_budget(
     if after_s1 < before_tokens {
         *history = stage1_cand;
         compacted = true;
-        notes.push(format!("도구 출력 절단 ({before_tokens}→{after_s1} tok)"));
+        notes.push(crate::i18n::tr(&format!("도구 출력 절단 ({before_tokens}→{after_s1} tok)"), &format!("Trimmed tool output ({before_tokens}→{after_s1} tok)")));
     }
 
     // 2단계: 선행 system 과 최근 안전 경계만 남기고 오래된 대화 턴을 추출 요약으로 압축한다.
@@ -1574,11 +1566,7 @@ pub fn manual_compact_with_budget(
                 if after_s2 < current_tokens {
                     *history = candidate;
                     compacted = true;
-                    notes.push(format!(
-                        "{}건 요약 압축 (보류 {}건 · {current_tokens}→{after_s2} tok)",
-                        dropped.len(),
-                        retain
-                    ));
+                    notes.push(crate::i18n::tr(&format!("{}건 요약 압축 (보류 {}건 · {current_tokens}→{after_s2} tok)", dropped.len(), retain), &format!("Summarised {} message(s) (kept {} · {current_tokens}→{after_s2} tok)", dropped.len(), retain)));
                 }
             }
         }
@@ -1592,18 +1580,18 @@ pub fn manual_compact_with_budget(
     {
         let after_s3 = calc_total(history);
         compacted = true;
-        notes.push(format!("과대 항목 압축 ({after_s2}→{after_s3} tok)"));
+        notes.push(crate::i18n::tr(&format!("과대 항목 압축 ({after_s2}→{after_s3} tok)"), &format!("Shrank oversized entries ({after_s2}→{after_s3} tok)")));
     }
 
     let after_tokens = calc_total(history);
     let note = if notes.is_empty() {
         if history.len() <= sys_count + 1 && after_tokens <= compactor.config.budget_tokens {
-            return (false, before_tokens, after_tokens, "압축할 이전 대화가 충분하지 않습니다.".to_string());
+            return (false, before_tokens, after_tokens, crate::i18n::tr("압축할 이전 대화가 충분하지 않습니다.", "Not enough earlier conversation to compact."));
         }
         if after_tokens > compactor.config.budget_tokens {
-            format!("예산 초과 상태 ({after_tokens} tok / 예산 {})", compactor.config.budget_tokens)
+            crate::i18n::tr(&format!("예산 초과 상태 ({after_tokens} tok / 예산 {})", compactor.config.budget_tokens), &format!("Over budget ({after_tokens} tok / budget {})", compactor.config.budget_tokens))
         } else {
-            format!("이미 간결한 상태 ({after_tokens} tok)")
+            crate::i18n::tr(&format!("이미 간결한 상태 ({after_tokens} tok)"), &format!("Already compact ({after_tokens} tok)"))
         }
     } else {
         notes.join(" / ")
@@ -2698,7 +2686,8 @@ mod tests {
         let g = preflight_round(&mut h, &mut cb, &mut s);
         assert_eq!(s.calls, 3, "an open breaker must not call the summary model again");
         assert!(!g.summary_attempted);
-        assert!(g.note.contains("서킷 브레이커 열림"), "{}", g.note);
+        // 노트는 UI 언어를 따른다 (43차 QA) — 어느 언어든 같은 사실을 말해야 한다.
+        assert!(g.note.contains("서킷 브레이커 열림") || g.note.contains("circuit breaker open"), "{}", g.note);
         assert!(g.full_compacted, "open breaker still compacts via extraction: {}", g.note);
     }
 
@@ -2723,7 +2712,7 @@ mod tests {
         let joined: String = h.iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
         assert!(joined.contains(body), "LLM summary must be in history");
         assert!(joined.contains("ORIGINAL_GOAL_MARKER"), "original request must be carried verbatim");
-        assert!(g.note.contains("LLM 요약 압축"), "{}", g.note);
+        assert!(g.note.contains("LLM 요약 압축") || g.note.contains("with the model"), "{}", g.note);
     }
 
     #[test]

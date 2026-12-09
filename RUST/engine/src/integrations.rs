@@ -244,7 +244,9 @@ pub fn telegram_send_message(
     match fetcher.post(
         &format!("https://api.telegram.org/bot{token}/sendMessage"),
         &json!({ "chat_id": chat_id, "text": text }).to_string(),
-        "application/json",
+        // B-3: 이 인자는 Authorization 값이다. 텔레그램은 토큰이 URL 에 있으므로 헤더를 보내지 않는다
+        // (종전에는 "application/json" 이 Authorization 헤더로 나갔다).
+        "",
     ) {
         Ok((status, body)) if (200..300).contains(&status) => json!({ "ok": true, "status": status, "response": body }),
         Ok((status, body)) => json!({
@@ -528,7 +530,7 @@ impl DefaultIntegrationFetcher {
                     )
                     .timeout(std::time::Duration::from_secs(30))
                     .header("accept", "application/json");
-                if let Some(b) = bearer {
+                if let Some(b) = bearer.filter(|b| !b.is_empty()) {
                     req = req.header("authorization", b);
                 }
                 if let Some(b) = body {
@@ -577,6 +579,18 @@ mod tests {
             self.seen.lock().unwrap_or_else(|e| e.into_inner()).push((url.to_string(), Some(bearer.to_string())));
             Ok((200, r#"{"data":[{"url":"https://x.example/a","title":"T","description":"d"}]}"#.to_string()))
         }
+    }
+
+    /// B-3: 텔레그램은 토큰이 URL 에 있다 — Authorization 헤더 값은 비어 있어야 한다(종전: "application/json").
+    #[test]
+    fn telegram_send_sends_no_authorization_value() {
+        let secrets: Box<SecretsLookup> = Box::new(|_k: &str| Some("123:abc".to_string()));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fetcher = Box::new(TestFetcher { base: String::new(), seen: seen.clone() }) as IntegrationFetcher;
+        let r = telegram_send_message(1, "hi", Some(&*secrets), &fetcher);
+        assert_eq!(r["ok"], true);
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(seen[0].1.as_deref(), Some(""));
     }
 
     #[test]

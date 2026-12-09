@@ -130,6 +130,8 @@
   let duplicateResponseCount = 0;
   // 이 실행 안에서 이미 닫힌 응답 상자 — 오류로 먼저 닫힌 답을 finalAnswer 가 다시 그리지 않게 (QA 2026-10-22, V-BUG-001).
   let runFinalizedResponseEl = null;
+  // 이 실행에서 연 응답 상자들 — 도구 호출 앞뒤·길이 이어쓰기로 답이 여러 상자에 나뉜다.
+  let runResponseEls = [];
   // 이 묶음에 그려진 마지막 실패 문구 — 같은 실패의 error 카드를 또 붙이지 않게 (QA 2026-10-22, V-BUG-003).
   let lastFailureMessage = null;
   /** 이번 실행에서 마지막으로 그린 오류 카드 — 친절한 안내(`cause`)와 종료 코드 안내를 이 카드 하나로 합친다 (4차 QA Q4-32). */
@@ -694,6 +696,7 @@
     lastFinalizedResponsePrefix = "";
     duplicateResponseCount = 0;
     runFinalizedResponseEl = null;
+    runResponseEls = [];
     lastFailureMessage = null;
     lastErrorCard = null;
   }
@@ -732,8 +735,10 @@
     el._raw = "";
     el._final = undefined;
     el._persisted = false;
+    el._header = responseEntryEl;
     outputSequenceEl.appendChild(el);
     assistantOutputEl = el;
+    runResponseEls.push(el);
     scrollToBottom();
   }
 
@@ -753,7 +758,7 @@
     if (!example) return;
     const nextText = example.textContent.trim();
     if (input.value.trim() && input.value.trim() !== nextText) {
-      const ok = window.confirm("작성 중인 입력 내용을 예시 문장으로 덮어쓸까요?");
+      const ok = window.confirm(t("confirm.overwriteInput"));
       if (!ok) return;
     }
     input.value = nextText;
@@ -1604,7 +1609,25 @@
     }
   }
 
+  /** 다시 요청하는 시도가 흘렸던 부분 답을 거둔다 — 남는 글이 없으면 상자와 머리말을 없앤다 (43차 QA). */
+  function discardAssistantOutput(raw) {
+    const el = [...runResponseEls].reverse().find((item) => item.isConnected && (item._raw || "").endsWith(raw));
+    if (!el) return;
+    el._raw = el._raw.slice(0, el._raw.length - raw.length);
+    el._final = undefined;
+    renderAssistantFull(el, el._raw);
+    if (el._raw.trim()) return;
+    if (el._header) el._header.remove();
+    el.remove();
+    runResponseEls = runResponseEls.filter((item) => item !== el);
+    if (assistantOutputEl === el) resetAssistantPanel();
+  }
+
   function replaceAssistantOutput(rawText, replacement) {
+    if (rawText && !replacement) {
+      discardAssistantOutput(rawText);
+      return;
+    }
     // Don't create an inline element just to show nothing — only proceed when there is content.
     if (!assistantOutputEl && !(rawText || "").trim() && !(replacement || "").trim()) return;
     ensureAssistantInline();
@@ -1645,6 +1668,21 @@
       return;
     }
     if (!assistantOutputEl && runFinalizedResponseEl && runFinalizedResponseEl.isConnected && sameAnswer(runFinalizedResponseEl._raw, incoming)) {
+      finalAnswerText = null;
+      return;
+    }
+    /*
+     * 엔진의 finalAnswer 는 도구 호출 앞의 말과 길이 이어쓰기 조각을 **이어 붙인 글**이다. 조각이 이미 상자 여러 개로
+     * 보였으면 다시 그리지 않는다 — 예전엔 답 전체가 한 번 더, 띄어쓰기 없이 붙어 나왔다 (42차 QA).
+     */
+    const shown = runResponseEls.filter((el) => el.isConnected && (el._raw || "").trim());
+    const squash = (value) => formatAssistantResponse(value || "").replace(/\s+/g, "");
+    const target = squash(incoming);
+    const parts = shown.map((el) => squash(el._raw));
+    // 이어쓰기가 앞 글을 겹쳐 쓰면 엔진이 겹친 부분을 지운다 — 그래서 같음이 아니라 "새 글이 없는가" 로 본다 (43차 QA).
+    const nothingNew = parts.includes(target) ||
+      (parts.every((part) => target.includes(part)) && parts.join("").length >= target.length);
+    if (shown.length > 1 && nothingNew) {
       finalAnswerText = null;
       return;
     }
@@ -2282,7 +2320,8 @@
     const seconds = Math.round((then - Date.now()) / 1000); // negative = past
     const abs = Math.abs(seconds);
     try {
-      const rtf = new Intl.RelativeTimeFormat(navigator.language || undefined, { numeric: "auto" });
+      // UI 언어를 먼저 따른다 — OS 로캘만 보면 영문 UI 에 "4초 전" 이 섞였다 (39차 QA BUG-005).
+      const rtf = new Intl.RelativeTimeFormat(uiLocale || navigator.language || undefined, { numeric: "auto" });
       if (abs < 60) return rtf.format(Math.round(seconds), "second");
       if (abs < 3600) return rtf.format(Math.round(seconds / 60), "minute");
       if (abs < 86400) return rtf.format(Math.round(seconds / 3600), "hour");
@@ -3688,6 +3727,24 @@
     card.querySelector(".allow-always")?.addEventListener("click", () => choosePermission(record, "allowAlways"));
     card.querySelector(".allow-run")?.addEventListener("click", () => choosePermission(record, "allowForRun"));
     card.querySelector(".deny").addEventListener("click", () => choosePermission(record, "deny"));
+    // 응답이 없으면 상한 뒤 거부로 처리된다 — 남은 시간을 보여 "멈춘 것"이 아니라 한정된 대기로 읽히게 한다 (plan/09 N-6).
+    if (typeof request.timeoutMs === "number" && request.timeoutMs > 0) {
+      const countdownEl = document.createElement("div");
+      countdownEl.className = "permission-countdown";
+      countdownEl.setAttribute("role", "timer");
+      card.appendChild(countdownEl);
+      const deadline = Date.now() + request.timeoutMs;
+      const tick = () => {
+        const remain = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        countdownEl.textContent = tt("permission.countdown", "No answer in {0}s → the request is denied.").replace("{0}", String(remain));
+        if (remain <= 0 && record.countdownTimer) {
+          clearInterval(record.countdownTimer);
+          record.countdownTimer = undefined;
+        }
+      };
+      tick();
+      record.countdownTimer = setInterval(tick, 1000);
+    }
     outputSequenceEl.appendChild(card);
     permissionEls.set(request.requestId, record);
     scrollToBottom();
@@ -3709,6 +3766,15 @@
     record.buttons.forEach((button) => {
       button.disabled = true;
     });
+    // 결정이 났으면 남은 시간 표시는 지운다 (끝난 카드에 "n초 안에 거부" 가 남지 않게).
+    if (record.countdownTimer) {
+      clearInterval(record.countdownTimer);
+      record.countdownTimer = undefined;
+    }
+    const permissionCountdown = record.card.querySelector(".permission-countdown");
+    if (permissionCountdown) {
+      permissionCountdown.remove();
+    }
     record.card.classList.remove("paused", "pending", "completed", "failed", "canceled");
     record.card.classList.add(status);
     if (record.entry) {
@@ -4768,6 +4834,7 @@
         lastRunStreamEl = streamEl;
         // 실행 단위의 기억은 실행마다 새로 — 자동 이어쓰기는 같은 묶음을 쓰지만 다른 실행이다 (V-BUG-001 · V-BUG-003).
         runFinalizedResponseEl = null;
+        runResponseEls = [];
         lastFailureMessage = null;
         lastErrorCard = null;
         dropTransientNotices();

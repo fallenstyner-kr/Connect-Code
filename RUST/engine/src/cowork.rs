@@ -1156,7 +1156,7 @@ pub fn image_generate_with(
         "model": model,
         "prompt": prompt,
         // dall-e-3 은 n=1 만 지원 (원본 clamp).
-        "n": n.min(1),
+        "n": n.clamp(1, 1),
         "size": format_image_size(w, h, model),
         "response_format": "b64_json",
     });
@@ -1164,7 +1164,9 @@ pub fn image_generate_with(
     let fetcher: &dyn crate::integrations::IntegrationFetcherTrait =
         fetcher.map(|f| f.as_ref()).unwrap_or(&default_fetcher);
     let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-    let (status, text) = match fetcher.post(&url, &body.to_string(), &api_key) {
+    // B-3: `post` 의 마지막 인자는 Authorization 헤더 **값 전체**다 — 접두 없는 키는 거부된다.
+    let authorization = if api_key.trim().is_empty() { String::new() } else { format!("Bearer {}", api_key.trim()) };
+    let (status, text) = match fetcher.post(&url, &body.to_string(), &authorization) {
         Ok(v) => v,
         Err(e) => return CoworkResult::err(format!("IMAGE_PROVIDER_ERROR: {e}")),
     };
@@ -1573,6 +1575,19 @@ mod tests {
         assert_eq!(r.value["candidates"].as_array().unwrap().len(), 2);
         assert_eq!(r.value["candidates"][0]["mediaType"], "image/png");
         assert_eq!(r.value["candidates"][0]["width"], 1792);
+    }
+
+    /// B-3: n=0 도 요청에는 최소 1장으로 나간다.
+    #[test]
+    fn image_generate_zero_count_is_sent_as_one() {
+        let calls = Calls::default();
+        let fetcher: crate::integrations::IntegrationFetcher =
+            RecordingFetcher::new(&calls, 200, r#"{"data":[{"b64_json":"AAA="}]}"#);
+        let r = image_generate_with("a cat", "dall-e-3", None, 0, Some(&fetcher), Some("http://127.0.0.1:9999/v1"));
+        assert!(r.ok, "{}", r.message);
+        let calls = calls.lock().unwrap_or_else(|e| e.into_inner());
+        let sent: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(sent["n"], 1);
     }
 
     /// URL 만 준 응답은 후보로 받지 않는다 — 원본은 여기서 throw 한다 (SSF/무제한

@@ -832,6 +832,109 @@ pub fn visible_definitions_with_settings(mode: VisibilityMode, raw: &Value) -> V
     defs
 }
 
+/// 이 환경에서는 호출해도 실패만 하는 도구 이름 — plan/09 D-2.
+///
+/// - `lsp_*`(7종): 언어 서버(`rust-analyzer`)가 PATH 에 없을 때
+/// - `ast_grep_*`(3종): `ast-grep` 실행 파일이 작업 폴더 `node_modules` · PATH 어디에도 없을 때
+/// - `web_search`: `integrations.webSearch.enabled` 가 켜져 있지 않을 때
+///
+/// 설정 `tools.exposeUnavailable=true` 면 비어 있다(예전처럼 전부 노출). 판정은 요청 본문을
+/// 만들 때마다 같은 환경에서 같은 결과이므로 한 실행 안에서 도구 목록이 흔들리지 않는다.
+pub fn unavailable_tool_names(raw: &Value, cwd: &Path) -> Vec<&'static str> {
+    if raw.pointer("/tools/exposeUnavailable").and_then(Value::as_bool) == Some(true) {
+        return Vec::new();
+    }
+    let mut out: Vec<&'static str> = Vec::new();
+    if !crate::lsp::server_available() {
+        out.extend(LSP_TOOL_NAMES);
+    }
+    if !crate::ast_grep::binary_available(cwd) {
+        out.extend(["ast_grep_preview", "ast_grep_replace", "ast_grep_search"]);
+    }
+    if raw.pointer("/integrations/webSearch/enabled").and_then(Value::as_bool) != Some(true) {
+        out.push("web_search");
+    }
+    out
+}
+
+/// 별도 스레드로 돌릴 수 있게 소유한 입력으로 묶은 도구 작업 (`ToolExecutor::detach_slow_readonly`).
+pub type DetachedJob = Box<dyn FnOnce() -> ToolOutcome + Send + 'static>;
+
+/// H-1: 네트워크 · 언어 서버 · 외부 프로세스를 기다려 수십 초 걸릴 수 있는 읽기 전용 도구.
+pub fn is_slow_readonly_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "web_fetch"
+            | "web_search"
+            | "ast_grep_search"
+            | "lsp_diagnostics"
+            | "lsp_find_references"
+            | "lsp_goto_definition"
+            | "lsp_prepare_rename"
+            | "lsp_query"
+            | "lsp_symbols"
+            | "grep"
+            | "glob"
+    )
+}
+
+const LSP_TOOL_NAMES: [&str; 7] = [
+    "lsp_diagnostics",
+    "lsp_find_references",
+    "lsp_goto_definition",
+    "lsp_prepare_rename",
+    "lsp_query",
+    "lsp_rename",
+    "lsp_symbols",
+];
+
+/// 도구 가용성 — `doctor` JSON 용 (plan/09 4-4). 도구가 안 보이는 이유를 사용자가 확인할 수 있게 한다.
+pub fn tool_availability(raw: &Value, cwd: &Path) -> Value {
+    let lsp = crate::lsp::server_available();
+    let ast = crate::ast_grep::binary_available(cwd);
+    let web = raw.pointer("/integrations/webSearch/enabled").and_then(Value::as_bool) == Some(true);
+    json!({
+        "lsp": lsp,
+        "astGrep": ast,
+        "webSearch": web,
+        "exposeUnavailable": raw.pointer("/tools/exposeUnavailable").and_then(Value::as_bool) == Some(true),
+        "hidden": unavailable_tool_names(raw, cwd),
+    })
+}
+
+/// 한 줄 요약 — `/status` · `doctor` 텍스트용. 언어는 UI 언어를 따른다.
+pub fn tool_availability_line(lang: crate::config::Language, raw: &Value, cwd: &Path) -> String {
+    let a = tool_availability(raw, cwd);
+    let on = |k: &str| a[k].as_bool().unwrap_or(false);
+    let t = |ko: &str, en: &str| crate::i18n::pick(lang, ko, en);
+    let word = |ok: bool, yes: &str, no: &str| if ok { yes.to_string() } else { no.to_string() };
+    let hidden = a["hidden"].as_array().map_or(0, Vec::len);
+    format!(
+        "{}: LSP {} · ast-grep {} · {} {}{}",
+        t("도구", "Tools"),
+        word(on("lsp"), &t("사용 가능", "available"), &t("없음", "not found")),
+        word(on("astGrep"), &t("사용 가능", "available"), &t("없음", "not found")),
+        t("웹 검색", "web search"),
+        word(on("webSearch"), &t("켜짐", "on"), &t("꺼짐", "off")),
+        if hidden > 0 {
+            t(&format!(" (모델에게는 숨김 {hidden}종)"), &format!(" ({hidden} hidden from the model)"))
+        } else {
+            String::new()
+        },
+    )
+}
+
+/// [`visible_definitions_with_settings`] + 이 환경에서 쓸 수 없는 도구 제외 ([`unavailable_tool_names`]).
+/// 모델에게 도구 목록을 줄 때는 이 함수를 쓴다 — 쓸 수 없는 도구는 매 요청 토큰만 쓰고 실패 턴을 만든다.
+pub fn visible_definitions_for_workspace(mode: VisibilityMode, raw: &Value, cwd: &Path) -> Vec<Value> {
+    let hidden = unavailable_tool_names(raw, cwd);
+    let mut defs = visible_definitions_with_settings(mode, raw);
+    if !hidden.is_empty() {
+        defs.retain(|d| !hidden.contains(&d["function"]["name"].as_str().unwrap_or("")));
+    }
+    defs
+}
+
 /// 8K 등 소형 컨텍스트 창용 경량 코어 도구 스키마 (BUG-001).
 pub fn visible_definitions_compact(mode: VisibilityMode) -> Vec<Value> {
     const CORE_TOOLS: &[&str] = &[
@@ -1525,6 +1628,33 @@ impl ToolExecutor {
         }
     }
 
+    /// H-1: 실행기 상태(쓰기 신선도 · 읽기 캐시 · 컨텍스트 저장소)를 쓰지 않는 **읽기 전용** 느린 도구
+    /// (`web_fetch` · `web_search` · `ast_grep_search` · `lsp_*` 조회 · `grep` · `glob`)는 소유한 입력으로 묶은
+    /// 작업(`DetachedJob`)을 돌려준다 — 호출자가 별도 스레드에서 돌리며 중지 신호와 경주시키고 대기 안내를
+    /// 낼 수 있다. 검증을 통과하지 못하거나 해당 도구가 아니거나 플러그인 도구면 `None`(기존 `execute` 경로).
+    /// 별도 스레드의 작업은 중지돼도 스스로 끝날 때까지 돈다(도구별 자체 제한 시간 안) — 결과는 버려진다.
+    pub fn detach_slow_readonly(
+        &self,
+        name: &str,
+        input: &Value,
+        cwd: &Path,
+        permission: PermissionMode,
+    ) -> Option<DetachedJob> {
+        let name = normalize_tool_name(name);
+        if !is_slow_readonly_tool(&name) || self.plugin_tools.contains_key(&name) {
+            return None;
+        }
+        let input = normalize_tool_input(input);
+        if validate_input(&name, &input).is_some() {
+            return None;
+        }
+        let cwd = cwd.to_path_buf();
+        let settings = self.settings.clone();
+        Some(Box::new(move || {
+            execute_with_options(&name, &input, &cwd, permission, settings.as_ref(), false)
+        }))
+    }
+
     /// 도구를 실행한다.
     pub fn execute(
         &mut self,
@@ -1752,6 +1882,21 @@ pub(crate) fn validate_tool_input(name: &str, input: &Value) -> Option<String> {
     validate_input(&normalize_tool_name(name), &normalize_tool_input(input))
 }
 
+/// `todo_write` 의 `items` — 배열, 또는 JSON 배열을 담은 문자열(모델이 자주 이렇게 보낸다).
+/// `[]` 는 명시적 비우기로 그대로 받는다. 그 밖의 값은 목록을 지우지 않도록 거부한다 (W-1).
+pub(crate) fn todo_items(input: &Value) -> Result<Vec<Value>, String> {
+    let raw = input.get("items").unwrap_or(&Value::Null);
+    if let Some(a) = raw.as_array() {
+        return Ok(a.clone());
+    }
+    if let Some(s) = raw.as_str() {
+        if let Ok(Value::Array(a)) = serde_json::from_str::<Value>(s.trim()) {
+            return Ok(a);
+        }
+    }
+    Err("items must be an array of todo objects (a JSON-encoded array string is also accepted); the todo list was left unchanged".to_string())
+}
+
 /// 스키마 검증 — 필수 파라미터 존재.
 fn validate_input(name: &str, input: &Value) -> Option<String> {
     let required: &[&str] = match name {
@@ -1807,6 +1952,19 @@ fn validate_input(name: &str, input: &Value) -> Option<String> {
             .unwrap_or(false)
         {
             return Some(format!("missing required parameter: {k}"));
+        }
+    }
+    // W-3(plan/09): 빈 셸 명령은 `exitCode: 0` 성공으로 끝났다 — 모델이 명령을 만들지 못한 사실이 가려졌다.
+    if name == "bash" {
+        let cmd = input.get("command").or_else(|| input.get("cmd"));
+        if cmd.and_then(Value::as_str).is_some_and(|c| c.trim().is_empty()) {
+            return Some("command is empty — give the shell command to run".to_string());
+        }
+    }
+    // W-1(plan/09): 배열이 아닌 `items` 는 빈 목록으로 읽혀 진행 중이던 할 일 목록을 지웠다.
+    if name == "todo_write" {
+        if let Err(e) = todo_items(input) {
+            return Some(e);
         }
     }
     // 문자열이어야 하는 값에 객체·배열 등이 오면 빈 문자열로 읽혀 파일이 비워졌다(BUG-002).
@@ -2161,8 +2319,13 @@ fn execute_with_options(
                 // `locate_edit_ranges`로 정확 일치가 안 되면 유니코드 구두점/공백 정규화로
                 // 한 번 더 찾는다 — 둘 다 "모두 성공해야 적용" 사전 검증 규칙은 그대로.
                 let is_mixed = decoded.line_ending == LineEnding::Mixed;
-                // 1) 전부 검증 — 하나라도 실패하면 아무것도 안 바꾼다.
-                for (i, (search, _, replace_all)) in edits.iter().enumerate() {
+                // 1) M-2: 편집을 순서대로 **직전 편집이 반영된 내용**(`working`) 위에서 검증하고 바로 적용한다.
+                //    예전에는 모든 `search` 를 수정 전 원문으로만 검증한 뒤 순차 적용해, 앞선 편집이 지운 자리를
+                //    가리키는 겹치는 편집이 조용히 건너뛰어졌는데도 "applied N edit(s)" 로 성공했고, 앞선 편집이
+                //    만든 문장을 다음 편집이 찾는 연쇄 편집은 거짓으로 실패했다. 하나라도 실패하면 파일에는
+                //    아무것도 쓰지 않는다(`working` 은 메모리에만 있다).
+                let mut working: String = if is_mixed { decoded.text.clone() } else { original };
+                for (i, (search, replace, replace_all)) in edits.iter().enumerate() {
                     // 빈 검색문은 파일 끝에 덧붙이는 것으로 처리됐다(BUG-003).
                     if search.is_empty() {
                         return ToolOutcome::err(
@@ -2170,53 +2333,53 @@ fn execute_with_options(
                             json!({ "path": path }),
                         );
                     }
-                    let count = if is_mixed {
-                        original.matches(search.as_str()).count()
+                    let view: std::borrow::Cow<str> = if is_mixed {
+                        std::borrow::Cow::Owned(working.replace("\r\n", "\n"))
                     } else {
-                        let exact_count = locate_edit_ranges(&original, search).len();
+                        std::borrow::Cow::Borrowed(working.as_str())
+                    };
+                    let count = if is_mixed {
+                        view.matches(search.as_str()).count()
+                    } else {
+                        let exact_count = locate_edit_ranges(&view, search).len();
                         // Pass 3(plan/04 §3.2) — 정확/유니코드 정규화 일치가 0건이고
                         // replaceAll이 아닐 때만, 줄 끝 공백 무시 매칭도 확인한다. 검증 단계가
                         // `apply_fuzzy_edit`가 실제로 쓸 매칭 규칙과 똑같아야 "찾음/모호" 판정이
                         // 어긋나지 않는다.
                         if exact_count == 0
                             && !replace_all
-                            && locate_edit_range_by_trimmed_lines(&original, search).is_some()
+                            && locate_edit_range_by_trimmed_lines(&view, search).is_some()
                         {
                             1
                         } else {
                             exact_count
                         }
                     };
+                    drop(view);
+                    let after_note = if i > 0 { " (after the previous edits in this call were applied)" } else { "" };
                     if count == 0 {
                         return ToolOutcome::err(
-                            format!("edit {}: search text not found", i + 1),
+                            format!("edit {}: search text not found{after_note}; nothing was changed", i + 1),
                             json!({ "path": path }),
                         );
                     }
                     if count > 1 && !replace_all {
                         return ToolOutcome::err(
                             format!(
-                                "edit {}: search text matches {count} locations — provide longer context or replaceAll=true",
+                                "edit {}: search text matches {count} locations{after_note} — provide longer context or replaceAll=true; nothing was changed",
                                 i + 1
                             ),
                             json!({ "path": path }),
                         );
                     }
+                    working = if is_mixed {
+                        apply_mixed_edit(&working, search, replace, *replace_all)
+                    } else {
+                        apply_fuzzy_edit(&working, search, replace, *replace_all)
+                    };
                 }
-                // 2) 순서대로 적용 후 원래 인코딩 · BOM · 줄바꿈으로 기록(혼합 줄바꿈은 손대지 않은 줄 보존).
-                let content = if is_mixed {
-                    let mut mixed = decoded.text.clone();
-                    for (search, replace, replace_all) in &edits {
-                        mixed = apply_mixed_edit(&mixed, search, replace, *replace_all);
-                    }
-                    mixed
-                } else {
-                    let mut content = original;
-                    for (search, replace, replace_all) in &edits {
-                        content = apply_fuzzy_edit(&content, search, replace, *replace_all);
-                    }
-                    content
-                };
+                // 2) 원래 인코딩 · BOM · 줄바꿈으로 기록(혼합 줄바꿈은 손대지 않은 줄 보존).
+                let content = working;
                 let out_bytes = match encode_or_refuse(&content, decoded.encoding, decoded.line_ending, path) {
                     Ok(b) => b,
                     Err(refused) => return refused,
@@ -2419,7 +2582,10 @@ fn execute_with_options(
             if permission == PermissionMode::ReadOnly {
                 return ToolOutcome::denied("readOnly mode: writes are disabled");
             }
-            let items = input["items"].as_array().cloned().unwrap_or_default();
+            let items = match todo_items(input) {
+                Ok(items) => items,
+                Err(e) => return ToolOutcome::err(e, json!({})),
+            };
             let dir = cwd.join(".connect-code");
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return ToolOutcome::err(format!("mkdir failed: {e}"), json!({}));
@@ -4959,6 +5125,85 @@ pub fn powershell_script(command: &str) -> String {
     )
 }
 
+/// 셸 자식의 파이썬이 표준 입출력을 UTF-8 로 쓰게 한다 (사용자가 정해 둔 값은 건드리지 않는다).
+/// 한국어 Windows 의 파이썬은 파이프에 CP949 로 써서, UTF-8 로 읽는 PowerShell 의 `>`·파이프에서
+/// 한글이 U+FFFD 로 바뀌어 저장됐고 `✓` 같은 글자는 `UnicodeEncodeError` 로 죽었다 (42차 QA).
+pub fn set_python_utf8(cmd: &mut std::process::Command) {
+    if cfg!(windows) && std::env::var_os("PYTHONIOENCODING").is_none() {
+        cmd.env("PYTHONIOENCODING", "utf-8");
+    }
+}
+
+/// PowerShell 의 `Write-Error` 는 `-Command` 문자열 **전체**를 오류 앞머리로 찍는다 — 머리말 함수
+/// 소스 수백 줄이 stderr 에 섞이고 진짜 오류가 그 밑에 묻혔다 (42차 QA). stderr 를 줄 단위로 받아
+/// 머리말 첫 줄부터 래퍼 끝 줄까지를 사용자 명령 한 줄로 바꾼다. 끝 줄이 안 나오면 그대로 내보낸다.
+pub struct ScriptEchoFilter {
+    command: String,
+    held: Vec<String>,
+}
+
+impl ScriptEchoFilter {
+    /// 래퍼 스크립트의 마지막 줄 — 에이전트 셸 · 내장 터미널.
+    const TAILS: [&'static str; 2] = ["if (-not $?) { exit 1 }", "if (-not $ccOk) { exit 1 }"];
+
+    pub fn new(command: &str) -> Self {
+        let first = command.trim().lines().next().unwrap_or("");
+        ScriptEchoFilter { command: first.chars().take(200).collect(), held: Vec::new() }
+    }
+
+    /// 한 줄을 받아 내보낼 줄을 돌려준다. 에코 구간 안이면 `None`.
+    pub fn push(&mut self, line: String) -> Option<String> {
+        if self.held.is_empty() {
+            if Some(line.trim_end()) != POWERSHELL_PRELUDE.lines().next().map(str::trim_end) {
+                return Some(line);
+            }
+            self.held.push(line);
+            return None;
+        }
+        if let Some(rest) = Self::TAILS.iter().find_map(|tail| line.strip_prefix(tail)) {
+            self.held.clear();
+            return Some(format!("{}{rest}", self.command));
+        }
+        self.held.push(line);
+        None
+    }
+
+    /// 끝 줄을 못 만난 경우 붙들고 있던 줄을 돌려준다 — 출력을 잃지 않는다.
+    pub fn finish(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.held)
+    }
+
+    /// 이미 모인 stderr 전체에 적용한다 (내장 터미널).
+    pub fn apply(command: &str, text: &str) -> String {
+        let mut filter = Self::new(command);
+        let mut out: Vec<String> = text.split('\n').filter_map(|l| filter.push(l.to_string())).collect();
+        out.extend(filter.finish());
+        out.join("\n")
+    }
+}
+
+/// `... | Select-Object -First N` 이 N 개를 받고 앞 프로그램을 끊으면 PowerShell 5.1 은 종료 코드 -1 을
+/// 남긴다 — 출력이 정상인데 실패로 보고돼 모델이 다시 시도했다 (43차 QA). 끊김은 **N 줄이 나온 뒤에만**
+/// 생기므로, -1 · stderr 없음 · 출력 N 줄 이상일 때만 정상 종료로 본다. 파이프 동작은 바꾸지 않는다.
+pub fn stopped_by_select_first(command: &str, exit_code: i32, stdout_lines: usize, stderr_empty: bool) -> bool {
+    if !cfg!(windows) || exit_code != -1 || !stderr_empty {
+        return false;
+    }
+    command.split('|').skip(1).any(|stage| {
+        let mut words = stage.split_whitespace().map(str::to_ascii_lowercase);
+        if !matches!(words.next().as_deref(), Some("select-object" | "select")) {
+            return false;
+        }
+        // `-First` 는 `-f` 까지 줄여 쓸 수 있다.
+        if words.find(|w| w.len() >= 2 && "-first".starts_with(w.as_str())).is_none() {
+            return false;
+        }
+        let count = words.next().unwrap_or_default();
+        let count = count.trim_end_matches([';', ')', '}']).parse::<usize>();
+        count.is_ok_and(|n| n >= 1 && stdout_lines >= n)
+    })
+}
+
 /// 자식 프로세스 출력 바이트를 문자열로 — UTF-8 이면 그대로, 아니면 (Windows) OEM 코드페이지로
 /// 해석한다. 머리말이 적용되지 않는 경우(구문 오류로 스크립트 전체가 실행되지 않음, 네이티브
 /// exe 가 직접 CP949 로 출력 등)에도 한글이 깨지거나 잘리지 않게 하는 대체 경로다.
@@ -5106,6 +5351,7 @@ pub fn run_bash_streamed_cancellable_env(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    set_python_utf8(&mut cmd);
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -5144,8 +5390,15 @@ pub fn run_bash_streamed_cancellable_env(
     }
     {
         let tx = tx.clone();
+        let mut echo = ScriptEchoFilter::new(command);
         std::thread::spawn(move || {
-            read_console_lines(stderr, |l| tx.send(("stderr".into(), l)).is_ok());
+            read_console_lines(stderr, |l| match echo.push(l) {
+                Some(l) => tx.send(("stderr".into(), l)).is_ok(),
+                None => true,
+            });
+            for l in echo.finish() {
+                let _ = tx.send(("stderr".into(), l));
+            }
         });
     }
     drop(tx);
@@ -5256,9 +5509,13 @@ pub fn run_bash_streamed_cancellable_env(
     } else {
         status.and_then(|s| s.code()).unwrap_or(-1)
     };
+    let stdout = stdout_col.into_vec();
+    let stderr = stderr_col.into_vec();
+    let early_stop = !timed_out && !aborted && stopped_by_select_first(command, code, stdout.len(), stderr.is_empty());
+    let code = if early_stop { 0 } else { code };
     BashStream {
-        stdout: stdout_col.into_vec(),
-        stderr: stderr_col.into_vec(),
+        stdout,
+        stderr,
         exit_code: code,
         timed_out,
         aborted,
@@ -6342,6 +6599,56 @@ pub(crate) mod tests {
         drop(tx);
     }
 
+    /// 42차 QA: `Write-Error` 의 stderr 에 래퍼 스크립트가 섞이지 않고, 파이썬 출력이 파이프·`>` 에서
+    /// 깨지지 않는다.
+    #[cfg(windows)]
+    #[test]
+    fn shell_stderr_hides_the_wrapper_and_python_output_stays_utf8() {
+        let dir = std::env::temp_dir().join(format!("cc-shell-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |command: &str| run_bash_streamed(command, &dir, Duration::from_secs(60), &mut |_, _| {});
+
+        let err = run("Write-Error \"빌드 실패\"");
+        let stderr = err.stderr.join("\n");
+        assert!(!stderr.contains("__ccEnc") && !stderr.contains("$global:LASTEXITCODE"), "{stderr}");
+        assert!(stderr.contains("Write-Error \"빌드 실패\" : 빌드 실패"), "{stderr}");
+        assert_eq!(err.exit_code, 1);
+
+        if std::env::var_os("PYTHONIOENCODING").is_none() && run("python --version").exit_code == 0 {
+            let out = run("python -c \"print('한글 ✓')\" | Out-String");
+            assert!(out.stdout.join("\n").contains("한글 ✓"), "{:?} {:?}", out.stdout, out.stderr);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 끝 줄을 만나지 못하면 붙들었던 줄을 그대로 내보낸다.
+        let head = POWERSHELL_PRELUDE.lines().next().unwrap().trim_end();
+        let cut = format!("{head}\nreal error");
+        assert_eq!(ScriptEchoFilter::apply("cmd", &cut), cut);
+    }
+
+    /// 43차 QA: `| Select-Object -First` 가 앞 프로그램을 끊어 생기는 -1 만 정상으로 본다.
+    #[cfg(windows)]
+    #[test]
+    fn early_stopped_pipeline_is_not_a_failure() {
+        let head = "git log --oneline | Select-Object -First 3";
+        assert!(stopped_by_select_first(head, -1, 3, true));
+        assert!(stopped_by_select_first("x | select -f 1; 'done'", -1, 2, true));
+        // N 줄이 안 나왔으면 끊긴 것이 아니다 — 진짜 실패다.
+        assert!(!stopped_by_select_first(head, -1, 2, true));
+        assert!(!stopped_by_select_first(head, -1, 3, false));
+        assert!(!stopped_by_select_first(head, 1, 3, true));
+        assert!(!stopped_by_select_first("x | Select-Object -Last 3", -1, 3, true));
+        assert!(!stopped_by_select_first("x -First 3", -1, 3, true));
+
+        let dir = std::env::temp_dir().join(format!("cc-head-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |command: &str| run_bash_streamed(command, &dir, Duration::from_secs(60), &mut |_, _| {});
+        let stopped = run("cmd /c \"for /L %i in (1,1,3000) do @echo %i\" | Select-Object -First 3");
+        assert_eq!((stopped.exit_code, stopped.stdout.len()), (0, 3), "{:?}", stopped.stderr);
+        assert_eq!(run("cmd /c \"echo 1& exit /b -1\" | Select-Object -First 5").exit_code, -1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// BUG-020: Windows OEM 코드페이지 대체 — 한국어 Windows(CP949)에서 "디렉" 이 깨지지 않는다.
     #[cfg(windows)]
     #[test]
@@ -6504,7 +6811,8 @@ pub(crate) mod tests {
             PermissionMode::WorkspaceWrite,
             None,
         );
-        assert!(out.ok, "실패: {}", out.message);
+        // B-5: 병합이 하나도 일어나지 않았으면 성공으로 보고하지 않는다(경고·사유 문구는 그대로 실린다).
+        assert!(!out.ok, "병합이 없으면 ok:false 여야 한다: {}", out.message);
         println!(
             "저장소 {} 건 / out={}",
             crate::p18_compact::ParallelAgentTaskStore::load(&dir).list().len(),
@@ -7311,6 +7619,78 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// H-1: 느린 읽기 전용 도구만 분리 실행 대상이고, 결과는 `execute` 와 같으며, 상태가 필요한 도구는 제외된다.
+    #[test]
+    fn detach_slow_readonly_only_selects_stateless_readonly_tools() {
+        let dir = ws();
+        std::fs::write(dir.join("g.txt"), "needle here").unwrap();
+        let ex = ToolExecutor::new("detach-test");
+        let input = json!({ "pattern": "needle" });
+        let job = ex
+            .detach_slow_readonly("grep", &input, &dir, PermissionMode::WorkspaceWrite)
+            .expect("grep is a stateless read-only tool");
+        let detached = job();
+        let direct = execute("grep", &input, &dir, PermissionMode::WorkspaceWrite, None);
+        assert_eq!(detached.ok, direct.ok);
+        assert_eq!(detached.result, direct.result);
+        for name in ["read_file", "write_file", "edit_file", "bash", "delegate_task", "ast_grep_replace", "lsp_rename"] {
+            assert!(
+                ex.detach_slow_readonly(name, &json!({ "path": "g.txt" }), &dir, PermissionMode::WorkspaceWrite).is_none(),
+                "{name} must stay on the stateful path"
+            );
+        }
+        // 입력 검증에 실패하면 분리하지 않는다(기존 경로가 오류를 낸다).
+        assert!(ex.detach_slow_readonly("grep", &json!({}), &dir, PermissionMode::WorkspaceWrite).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M-2: 앞선 편집이 지운 자리를 다시 가리키는 겹치는 편집은 조용히 건너뛰지 않고 실패하며 파일은 그대로다.
+    #[test]
+    fn edit_file_overlapping_edits_fail_instead_of_being_skipped() {
+        let dir = ws();
+        std::fs::write(dir.join("o.txt"), "alpha beta gamma").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({
+                "path": "o.txt",
+                "edits": [
+                    { "search": "alpha beta", "replace": "X" },
+                    { "search": "beta", "replace": "Y" }
+                ]
+            }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(!out.ok, "overlapping edit must not report success: {}", out.message);
+        assert!(out.message.contains("edit 2"), "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("o.txt")).unwrap(), "alpha beta gamma");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M-2: 앞선 편집이 만든 문장을 다음 편집이 찾는 연쇄 편집은 성공한다.
+    #[test]
+    fn edit_file_chained_edits_see_the_previous_result() {
+        let dir = ws();
+        std::fs::write(dir.join("c.txt"), "one two three").unwrap();
+        let out = execute(
+            "edit_file",
+            &json!({
+                "path": "c.txt",
+                "edits": [
+                    { "search": "one", "replace": "uno dos" },
+                    { "search": "dos", "replace": "DOS" }
+                ]
+            }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("c.txt")).unwrap(), "uno DOS two three");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn patch_file_applies() {
         let dir = ws();
@@ -7492,6 +7872,86 @@ pub(crate) mod tests {
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["items"].as_array().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-2(plan/09): 쓸 수 없는 도구는 모델 목록에서 빠지고, 되돌리는 스위치가 옛 동작을 복원하며, 목록은 이름순을 유지한다.
+    #[test]
+    fn unavailable_tools_are_hidden_from_the_model_and_the_switch_restores_them() {
+        let dir = ws();
+        let off = json!({});
+        let names = |defs: &[Value]| -> Vec<String> {
+            defs.iter().filter_map(|d| d["function"]["name"].as_str().map(String::from)).collect()
+        };
+        // 웹 검색은 설정을 켜지 않으면 항상 숨는다(환경과 무관).
+        let hidden = unavailable_tool_names(&off, &dir);
+        assert!(hidden.contains(&"web_search"));
+        let shown = names(&visible_definitions_for_workspace(VisibilityMode::Full, &off, &dir));
+        assert!(!shown.contains(&"web_search".to_string()));
+        let mut sorted = shown.clone();
+        sorted.sort();
+        assert_eq!(shown, sorted, "the filtered list must stay sorted by name (prompt-cache prefix)");
+        // 켜면 보인다.
+        let on = json!({ "integrations": { "webSearch": { "enabled": true } } });
+        assert!(!unavailable_tool_names(&on, &dir).contains(&"web_search"));
+        // 숨김 목록은 환경 판정과 정확히 일치한다.
+        assert_eq!(hidden.contains(&"lsp_query"), !crate::lsp::server_available());
+        assert_eq!(hidden.contains(&"ast_grep_search"), !crate::ast_grep::binary_available(&dir));
+        // 되돌리는 스위치: 예전처럼 전부 노출.
+        let expose = json!({ "tools": { "exposeUnavailable": true } });
+        assert!(unavailable_tool_names(&expose, &dir).is_empty());
+        let all = names(&visible_definitions_for_workspace(VisibilityMode::Full, &expose, &dir));
+        assert!(all.contains(&"web_search".to_string()) && all.contains(&"lsp_query".to_string()) && all.contains(&"ast_grep_search".to_string()));
+        assert_eq!(all, names(&visible_definitions_with_settings(VisibilityMode::Full, &expose)));
+        // 숨겨도 호출 자체는 여전히 처리된다(모델이 이름을 기억하고 부르는 경우) — 오류로 답한다.
+        let out = execute("ast_grep_search", &json!({ "pattern": "x" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(!out.message.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 한 줄 요약에 숨김 개수와 이유가 나온다 (`/status` · `doctor`).
+    #[test]
+    fn tool_availability_line_names_what_is_missing() {
+        let dir = ws();
+        let ko = tool_availability_line(crate::config::Language::Ko, &json!({}), &dir);
+        let en = tool_availability_line(crate::config::Language::En, &json!({}), &dir);
+        assert!(ko.contains("웹 검색 꺼짐"), "{ko}");
+        assert!(en.contains("web search off"), "{en}");
+        assert!(en.contains("hidden from the model"), "{en}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// W-1(plan/09): 서식이 틀린 `items` 가 진행 중이던 목록을 빈 목록으로 덮어쓰지 않는다.
+    #[test]
+    fn todo_write_rejects_non_arrays_but_keeps_the_existing_list() {
+        let dir = ws();
+        let run = |input: Value| execute("todo_write", &input, &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(run(json!({ "items": ["keep"] })).ok);
+        for bad in [json!("do it"), json!({ "a": 1 }), json!(7), json!(true)] {
+            let out = run(json!({ "items": bad.clone() }));
+            assert!(!out.ok, "{bad} must be rejected");
+            assert!(out.message.contains("must be an array"), "{}", out.message);
+        }
+        let raw = std::fs::read_to_string(dir.join(".connect-code").join("todos.json")).unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["items"], json!(["keep"]), "a rejected call must not touch the saved list");
+        // JSON 문자열로 인코딩된 배열은 수용, `[]`(명시적 비우기)는 그대로 통과.
+        let encoded = run(json!({ "items": "[\"x\",\"y\"]" }));
+        assert!(encoded.ok, "{}", encoded.message);
+        assert_eq!(encoded.result["count"], 2);
+        let cleared = run(json!({ "items": [] }));
+        assert!(cleared.ok);
+        assert_eq!(cleared.result["count"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// W-3(plan/09): 빈 `bash` 명령은 성공이 아니라 오류다.
+    #[test]
+    fn bash_with_an_empty_command_is_an_error() {
+        for cmd in ["", "   ", "\n\t"] {
+            let msg = validate_tool_input("bash", &json!({ "command": cmd }));
+            assert!(msg.is_some_and(|m| m.contains("command is empty")), "{cmd:?}");
+        }
+        assert!(validate_tool_input("bash", &json!({ "command": "echo hi" })).is_none());
     }
 
     #[test]

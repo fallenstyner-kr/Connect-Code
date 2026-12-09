@@ -241,7 +241,14 @@ fn watcher_registry() -> &'static std::sync::Mutex<std::collections::HashMap<Pat
 }
 
 fn normalize_watch_key(control_file: &Path) -> PathBuf {
-    std::fs::canonicalize(control_file).unwrap_or_else(|_| control_file.to_path_buf())
+    // B-6: 조종 파일은 보통 아직 없다. 파일 자체가 아니라 **부모 폴더**를 정규화하고 파일 이름을 붙여,
+    // 파일이 생기기 전·후에 같은 키(Windows 의 verbatim 접두 포함 여부)가 나오게 한다.
+    match (control_file.parent(), control_file.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => std::fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| control_file.to_path_buf()),
+        _ => std::fs::canonicalize(control_file).unwrap_or_else(|_| control_file.to_path_buf()),
+    }
 }
 
 /// `run_command` 수명 동안 조종 파일·`.inbox` 디렉터리의 OS 파일시스템 이벤트를 구독하는 가드.

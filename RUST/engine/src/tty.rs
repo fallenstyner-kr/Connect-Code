@@ -234,6 +234,28 @@ pub fn stdin_lines() -> impl FnMut() -> Option<String> {
     }
 }
 
+/// H-4: `stdin_lines` 와 같되 **끝이 있는** 읽기 — `is_cancelled()` 가 참이 되거나 `timeout` 이 지나면
+/// `None`(입력 없음)을 돌려 호출자가 거부 · 기본 답으로 마무리하게 한다. 예전 `stdin_lines` 는 입력이
+/// 올 때까지 영원히 블로킹해, 파이프가 끊기지 않은 채 아무도 답하지 않거나 Ctrl+C·제어 파일로 중지해도
+/// 이 대기가 풀리지 않았다. 공유 채널의 잠금은 100ms 단위로만 쥐어 `read_steer` 를 굶기지 않는다.
+pub fn stdin_lines_until(
+    is_cancelled: impl Fn() -> bool,
+    timeout: std::time::Duration,
+) -> impl FnMut() -> Option<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    move || loop {
+        if is_cancelled() || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let rx = steer_channel().lock().unwrap_or_else(|e| e.into_inner());
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(line) => return Some(line),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 /// stdin 에서 한 줄을 `timeout` 안에 읽는다 — 원본 `StdinArbiter` 의 루프 배선.
 /// 시간 내 입력이 없으면 `None`(루프를 계속). 터미널이 아닌(파이프·테스트) 환경은
 /// 즉시 `None` — stdin 을 가로막지 않는다.
@@ -259,6 +281,22 @@ pub fn is_terminal() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// H-4: 중지됐거나 대기 상한이 지난 읽기는 입력이 없어도 끝난다(영구 대기 금지).
+    #[test]
+    fn stdin_lines_until_ends_on_cancel_and_on_timeout() {
+        let started = std::time::Instant::now();
+        let mut read = stdin_lines_until(|| true, std::time::Duration::from_secs(30));
+        assert_eq!(read(), None, "an already-cancelled read must return at once");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let started = std::time::Instant::now();
+        let mut read = stdin_lines_until(|| false, std::time::Duration::from_millis(250));
+        // 이 테스트 프로세스의 stdin 에는 줄이 없다 — 입력이 닫혔으면 즉시, 열려 있으면 상한이 지나 `None`.
+        assert_eq!(read(), None);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    }
 
     #[test]
     fn arbitrate_permission() {

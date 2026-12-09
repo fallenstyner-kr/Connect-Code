@@ -690,23 +690,56 @@ fn test_permission_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
     // G-09: 이 카드는 critical 이 아니다(stub 의 `echo hello`) → Allow Always 가 떠야 한다.
     check(&mut failed, "allow-always present for non-critical", buttons.contains("allow-always"), Some(buttons.clone()));
     // 원본 규칙: critical · cannotRemember 카드는 Allow Always 를 내지 않는다.
-    let crit = eval(
+    // 카드를 못 찾으면 통과로 치던 약한 검사였다 — 보낸 뒤 DOM 에 카드가 나타날 때까지 기다리고, 승인 버튼이 있는 카드를 실제로 확인한다.
+    let _ = eval(
         ctx,
         proxy,
-        "(function(){window.__onMessage(JSON.stringify({type:'permissionRequest',\
-         request:{requestId:'r-crit',reason:'bash',detail:'{}',critical:true,\
-         toolUse:{id:'t9',name:'bash',input:{}}}}));\
-         var c=document.querySelector('.permission-output[data-request-id=\"r-crit\"]');\
-         if(!c) return '(카드 없음)';\
-         return Array.prototype.map.call(c.querySelectorAll('.permission-actions button'),\
-           function(b){return b.className;}).join(',');})()",
+        "(function(){window.__onMessage(JSON.stringify({type:'permissionRequest',request:{requestId:'r-crit',reason:'crit-probe',detail:'{}',critical:true,toolUse:{id:'t9',name:'bash',input:{}}}}));return 'sent';})()",
     );
+    let crit = wait_for_dom(
+        ctx,
+        proxy,
+        "(function(){var c=Array.prototype.filter.call(document.querySelectorAll('.permission-output'),function(x){var r=x.querySelector('.permission-reason');return r&&r.textContent==='crit-probe';})[0];if(!c) return '';return Array.prototype.map.call(c.querySelectorAll('.permission-actions button'),function(b){return b.className;}).join(',');})()",
+        10_000,
+    );
+    check(&mut failed, "critical card rendered with its buttons", crit.contains("allow-once") && crit.contains("deny"), Some(crit.clone()));
     check(&mut failed, "allow-always hidden for critical", !crit.contains("allow-always"), Some(crit.clone()));
     let _ = eval(
         ctx,
         proxy,
-        "(function(){var c=document.querySelector('.permission-output[data-request-id=\"r-crit\"]');\
-         if(c)c.remove();return 'done';})()",
+        "(function(){var c=Array.prototype.filter.call(document.querySelectorAll('.permission-output'),function(x){var r=x.querySelector('.permission-reason');return r&&r.textContent==='crit-probe';})[0];if(c)c.remove();return 'done';})()",
+    );
+
+    // plan/09 N-6: 응답 대기 상한(`timeoutMs`)이 오면 카드가 남은 시간을 세고, 결정이 나면 표시를 지운다.
+    // 메시지는 화면이 비동기로 처리하므로 보낸 뒤 DOM 이 바뀔 때까지 기다린다. 카드는 사유 글(`count-probe`)로 찾는다.
+    let _ = eval(
+        ctx,
+        proxy,
+        "(function(){window.__onMessage(JSON.stringify({type:'permissionRequest',request:{requestId:'r-count',reason:'count-probe',detail:'{}',critical:false,timeoutMs:120000,toolUse:{id:'t10',name:'bash',input:{}}}}));return 'sent';})()",
+    );
+    let counting = wait_for_dom(
+        ctx,
+        proxy,
+        "(function(){var c=Array.prototype.filter.call(document.querySelectorAll('.permission-output'),function(x){var r=x.querySelector('.permission-reason');return r&&r.textContent==='count-probe';})[0];var el=c&&c.querySelector('.permission-countdown');return el ? el.textContent : '';})()",
+        10_000,
+    );
+    check(&mut failed, "permission card counts down the wait limit", counting.chars().any(|c| c.is_ascii_digit()), Some(counting.clone()));
+    let _ = eval(
+        ctx,
+        proxy,
+        "(function(){window.__onMessage(JSON.stringify({type:'permissionResolved',requestId:'r-count',decision:'allowOnce'}));return 'sent';})()",
+    );
+    let after_resolved = wait_for_dom(
+        ctx,
+        proxy,
+        "(function(){var c=Array.prototype.filter.call(document.querySelectorAll('.permission-output'),function(x){var r=x.querySelector('.permission-reason');return r&&r.textContent==='count-probe';})[0];if(!c||!c.classList.contains('completed')) return '';return c.querySelector('.permission-countdown') ? 'still-there' : 'gone';})()",
+        10_000,
+    );
+    check(&mut failed, "countdown is removed once the request is decided", after_resolved == "gone", Some(after_resolved.clone()));
+    let _ = eval(
+        ctx,
+        proxy,
+        "(function(){var c=Array.prototype.filter.call(document.querySelectorAll('.permission-output'),function(x){var r=x.querySelector('.permission-reason');return r&&r.textContent==='count-probe';})[0];if(c)c.remove();return 'done';})()",
     );
 
     clear_ipc(&ctx.ipc);

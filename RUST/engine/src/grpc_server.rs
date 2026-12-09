@@ -66,6 +66,8 @@ pub struct GrpcHeadlessServer {
     workspace: std::path::PathBuf,
     options: GrpcHeadlessServerOptions,
     running: bool,
+    /// 실제로 연 리스너를 멈추는 장치 — `stop()` 이 플래그를 올리고 accept 를 깨운다(U-5).
+    listener_stop: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::net::SocketAddr)>,
 }
 
 impl GrpcHeadlessServer {
@@ -75,6 +77,7 @@ impl GrpcHeadlessServer {
             workspace: workspace.to_path_buf(),
             options: GrpcHeadlessServerOptions { dependency_available: None },
             running: false,
+            listener_stop: None,
         }
     }
 
@@ -151,6 +154,12 @@ impl GrpcHeadlessServer {
     /// 원본 `stop()` — 무조건 running=false.
     pub fn stop(&mut self) -> GrpcServerStatus {
         self.running = false;
+        // U-5: 플래그만 내리면 accept 스레드와 포트가 그대로 남아 같은 포트로 다시 시작할 수 없었다.
+        if let Some((flag, addr)) = self.listener_stop.take() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            // 막힌 accept 를 깨운다 — 이 연결은 스레드가 플래그를 보고 바로 버린다.
+            let _ = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500));
+        }
         self.status()
     }
 
@@ -165,14 +174,26 @@ impl GrpcHeadlessServer {
     /// 이 빌드의 추가 (사용자 결정): host:port 실제 바인딩 + 한 줄 JSON 요청 →
     /// control inbox 파일로 엔진에 전달 (엔진이 폴링한다). 스레드당 1 커넥션,
     /// accept 루프는 백그라운드 스레드.
-    fn serve(&self, host: &str, port: u16) -> Result<u16, String> {
+    fn serve(&mut self, host: &str, port: u16) -> Result<u16, String> {
         let addr = format!("{host}:{port}");
         let listener = std::net::TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let local = listener.local_addr().map_err(|e| e.to_string())?;
+        let port = local.port();
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // 와일드카드 주소(0.0.0.0)로 열렸으면 깨우는 연결은 loopback 으로 보낸다.
+        let wake_addr = if local.ip().is_unspecified() {
+            std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port)
+        } else {
+            local
+        };
+        self.listener_stop = Some((stop_flag.clone(), wake_addr));
         // 엔진이 폴링하는 inbox — 워크스페이스 루트의 control.json 기준 (house 규칙).
         let inbox = crate::control::inbox_for(&self.workspace.join("control.json"));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
+                if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    break; // listener 가 여기서 닫혀 포트가 풀린다.
+                }
                 let Ok(mut stream) = stream else { continue };
                 use std::io::{BufRead, BufReader, Write};
                 let line = match BufReader::new(&stream).lines().next() {
@@ -242,6 +263,17 @@ mod tests {
         assert_eq!(st2.port, 0);
         // stop 은 무조건 false.
         assert_eq!(s.stop().state, "stopped");
+        // U-5: stop 뒤에는 리스너가 닫혀 같은 포트로 다시 열 수 있다(스레드·포트 누수 없음).
+        let bound = st.port;
+        let mut reopened = false;
+        for _ in 0..50 {
+            if std::net::TcpListener::bind(("127.0.0.1", bound)).is_ok() {
+                reopened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(reopened, "stop 뒤에도 포트가 점유되어 있다");
     }
 
     #[test]

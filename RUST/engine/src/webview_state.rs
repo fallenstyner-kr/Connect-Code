@@ -56,13 +56,19 @@ impl AutoModeWarning {
         if auto_mode && non_interactive {
             AutoModeWarning {
                 show: true,
-                text: "AUTO 모드 + 비대화형 환경 — 승인 카드 없이 실행됩니다. 민감 작업은 주의하세요."
-                    .to_string(),
+                // 39차 QA BUG-005 — 영어 환경의 CLI 에서도 한국어였다.
+                text: crate::i18n::tr(
+                    "AUTO 모드 + 비대화형 환경 — 승인 카드 없이 실행됩니다. 민감 작업은 주의하세요.",
+                    "AUTO mode in a non-interactive environment — actions run without approval cards. Take care with sensitive work.",
+                ),
             }
         } else if auto_mode {
             AutoModeWarning {
                 show: true,
-                text: "AUTO 모드 — 비비평적·비민감 작업은 승인 없이 실행됩니다.".to_string(),
+                text: crate::i18n::tr(
+                    "AUTO 모드 — 비비평적·비민감 작업은 승인 없이 실행됩니다.",
+                    "AUTO mode — non-critical, non-sensitive actions run without approval.",
+                ),
             }
         } else {
             AutoModeWarning {
@@ -83,6 +89,20 @@ impl AutoModeWarning {
             None
         }
     }
+}
+
+/// EDIT · MULTI-EDIT 모드를 승인할 사람이 없는 환경(CLI 파이프·CI)에서 쓸 때의 안내 — plan/09 W-4.
+///
+/// 승인 카드에 답할 수 없으므로 `permissions.defaultAction`(기본 auto)이 일반 쓰기를 자동 허용하고,
+/// 삭제 · 작업공간 밖 쓰기 · 민감 경로는 막는다. 동작은 그대로 두고 사실만 알린다.
+pub fn edit_mode_headless_notice(edit_like_mode: bool, non_interactive: bool) -> Option<String> {
+    if !(edit_like_mode && non_interactive) {
+        return None;
+    }
+    Some(crate::i18n::tr(
+        "EDIT 모드 + 비대화형 환경 — 승인할 사람이 없어 일반 파일 쓰기는 자동 허용되고, 삭제·작업공간 밖 쓰기·민감 경로는 거부됩니다.",
+        "EDIT mode in a non-interactive environment — with nobody to approve, ordinary file writes are allowed automatically while deletes, writes outside the workspace and sensitive paths are denied.",
+    ))
 }
 
 /// 설정 쓰기 범위 — 원본 `ConfigWriteScope`.
@@ -145,13 +165,22 @@ mod tests {
     fn auto_mode_warning() {
         let both = AutoModeWarning::evaluate(true, true);
         assert!(both.show);
-        assert!(both.text.contains("비대화형"));
+        assert!(both.text.contains("비대화형") || both.text.contains("non-interactive"), "{}", both.text);
+        // 39차 BUG-005 — 문구는 UI 언어를 따른다.
+        assert!(both.text.contains(&crate::i18n::tr("비대화형", "non-interactive")), "{}", both.text);
         assert!(both.to_event().is_some());
         let auto_only = AutoModeWarning::evaluate(true, false);
         assert!(auto_only.show);
         let none = AutoModeWarning::evaluate(false, false);
         assert!(!none.show);
         assert!(none.to_event().is_none());
+    }
+
+    #[test]
+    fn edit_mode_headless_notice_only_when_nobody_can_approve() {
+        assert!(edit_mode_headless_notice(true, true).is_some());
+        assert!(edit_mode_headless_notice(true, false).is_none());
+        assert!(edit_mode_headless_notice(false, true).is_none());
     }
 
     #[test]

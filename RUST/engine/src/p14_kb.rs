@@ -157,6 +157,11 @@ impl OpenKbCompiler {
     /// 원시 텍스트에서 엔티티(개념·별칭·태그)를 추출.
     /// 실제 구현은 LLM 호출, 여기서는 규칙 기반 추출.
     pub fn extract_entities(&self, raw_text: &str) -> Vec<CompileResult> {
+        self.extract_entities_from(raw_text, None)
+    }
+
+    /// `extract_entities` 와 같되, 출처(raw) 노트 id 를 알면 그것을 provenance 에 적는다(B-5).
+    pub fn extract_entities_from(&self, raw_text: &str, raw_id: Option<&str>) -> Vec<CompileResult> {
         // 규칙 기반 엔티티 추출(실제 LLM 호출 대신).
         // 헤딩(# ...)을 엔티티 제목으로, 아래 bullet 을 내용으로.
         let lines: Vec<&str> = raw_text.lines().collect();
@@ -171,7 +176,7 @@ impl OpenKbCompiler {
                 if let Some(title) = current_title.take() {
                     let body = current_lines.join("\n");
                     if !body.is_empty() {
-                        entities.push(self.compile_entity(&title, &body));
+                        entities.push(self.compile_entity(&title, &body, raw_id));
                     }
                 }
                 current_title = Some(trimmed[2..].to_string());
@@ -184,25 +189,33 @@ impl OpenKbCompiler {
         if let Some(title) = current_title.take() {
             let body = current_lines.join("\n");
             if !body.is_empty() {
-                entities.push(self.compile_entity(&title, &body));
+                entities.push(self.compile_entity(&title, &body, raw_id));
             }
         }
         entities
     }
 
     /// 단일 엔티티 컴파일 — 원본 `compileEntity`.
-    fn compile_entity(&self, title: &str, body: &str) -> CompileResult {
+    fn compile_entity(&self, title: &str, body: &str, raw_id: Option<&str>) -> CompileResult {
         // 별칭 추출.
         let aliases = extract_bullet_section(body, "별칭");
         // 태그 추출.
         let tags = extract_bullet_section(body, "태그");
         // 엔티티 ID — 제목의 slug.
-        let entity_id = title
+        let mut entity_id = title
             .to_lowercase()
             .replace(' ', "-")
             .replace(|c: char| !c.is_alphanumeric() && c != '-', "");
+        // B-5: 기호뿐인 제목은 slug 가 비어 `.md` 한 파일에 서로 덮어썼다 — 제목의 해시로 대체한다.
+        if entity_id.trim_matches('-').is_empty() {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            title.hash(&mut h);
+            entity_id = format!("entity-{:08x}", h.finish() as u32);
+        }
         // 본문 구성 — 원본 내용 포함.
-        let (compiled_body, compiled_aliases) = build_entity_body(None, title, &entity_id, &aliases);
+        let (compiled_body, compiled_aliases) =
+            build_entity_body(None, title, raw_id.unwrap_or(&entity_id), &aliases);
         let full_body = format!("{}\n\n{}", compiled_body, body.trim());
         // 큰 본문을 청크로 나누어 FTS5 인덱싱을 준비 — 원본 `Chunker`.
         let chunks = context_index::chunk_text(&full_body, 2000);
@@ -274,17 +287,9 @@ pub fn compile_pending(
     let results: Vec<CompileResult> = notes
         .iter()
         .flat_map(|(raw_id, text)| {
-            compiler
-                .extract_entities(text)
-                .into_iter()
-                // 원본 buildEntityBody — 별칭은 추출 결과(LLM/규칙 기반) 를 쓰고 본문은
-                // 별칭+출처 페이지로 대체한다.
-                .map(|mut r| {
-                    let (page, aliases) = build_entity_body(None, &r.title, raw_id, &r.aliases);
-                    r.aliases = aliases;
-                    r.body = page;
-                    r
-                })
+            // B-5: 본문을 별칭+출처 페이지로 **대체**하면 사용자가 적은 내용이 컴파일 결과에서 사라졌다.
+            // `compile_entity` 가 이미 (별칭+출처 페이지 + 원문)을 만든다 — 출처 id 만 넘겨 그대로 쓴다.
+            compiler.extract_entities_from(text, Some(raw_id))
         })
         .collect();
     let built = compiler.save_compiled(&results, output_dir).unwrap_or(0);
@@ -428,6 +433,35 @@ mod tests {
         let md = "## 항목\n- [linked](x) `code`\n";
         let items = extract_bullet_section(md, "항목");
         assert_eq!(items, vec!["linked(x) code"]);
+    }
+
+    /// B-5: 컴파일된 페이지는 사용자가 적은 본문을 보존하고, 출처에는 raw id 가 들어간다.
+    #[test]
+    fn compile_pending_keeps_the_note_body_and_raw_provenance() {
+        let dir = std::env::temp_dir().join(format!("connect-kb-{}", uuid::Uuid::new_v4()));
+        let brain = serde_json::json!({ "enabled": true, "path": dir.join("brain").to_string_lossy() });
+        let out_dir = dir.join("concepts");
+        let notes = vec![("raw-77".to_string(), "# Idea One
+
+- 중요한 본문 문장
+".to_string())];
+        let r = compile_pending(&brain, &notes, &out_dir);
+        let page = std::fs::read_to_string(out_dir.join("idea-one.md")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(page.contains("중요한 본문 문장"), "본문이 사라지면 안 된다: {page} / {r}");
+        assert!(page.contains("(raw raw-77)"), "{page}");
+    }
+
+    /// B-5: 기호뿐인 제목도 빈 파일 이름(`.md`)이 되지 않는다.
+    #[test]
+    fn symbol_only_title_gets_a_hash_slug() {
+        let c = OpenKbCompiler::new(None, None);
+        let r = c.extract_entities("# ???
+
+- body
+");
+        assert_eq!(r.len(), 1);
+        assert!(r[0].entity_id.starts_with("entity-"), "{}", r[0].entity_id);
     }
 
     #[test]

@@ -751,6 +751,62 @@ fn recover_interrupted_turns_with_reason(session_file: &Path, alive: impl Fn(u32
     recovered
 }
 
+/// 다른 프로세스가 아직 이 세션으로 실행 중인가 — 그 프로세스의 흔적 파일이 남아 있다.
+fn any_turn_in_flight(session_file: &Path) -> bool {
+    let (Some(prefix), Some(dir)) = (inflight_prefix(session_file), session_file.parent()) else {
+        return false;
+    };
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with(&prefix) && (name.ends_with(".json") || name.ends_with(".recovering"))
+        })
+    })
+}
+
+/// 활성 대화가 답 없이 끝나 있으면(마지막이 사용자 지시 · 도구 호출 · 도구 결과) `[중단됨]` 답으로 닫는다.
+/// 닫았으면 `true`.
+///
+/// 실행 중 앱이 강제로 끝나면, 흔적 파일이 이미 지워진 뒤(도구 차례마다 이력을 저장한다)라 위의
+/// 흔적 복구가 아무것도 넣지 못한다. 그러면 다시 열었을 때 마지막 지시만 덩그러니 남아 무슨 일이
+/// 있었는지 알 수 없고, 다음 요청은 `user,user` 로 이어져 엄격한 서버가 거절한다 (39차 QA BUG-007).
+/// 다른 프로세스가 이 세션으로 실행 중이면(흔적 파일이 있으면) 건드리지 않는다 — 호스트는 자기 엔진이
+/// 실행 중이 아닐 때만 부른다.
+pub fn close_unfinished_turn(session_file: &Path) -> bool {
+    if any_turn_in_flight(session_file) {
+        return false;
+    }
+    let mut store = read_store(session_file);
+    let Some(idx) = active_index(&store) else {
+        return false;
+    };
+    let conv = &mut store["conversations"][idx];
+    let Some(msgs) = conv["messages"].as_array().cloned() else {
+        return false;
+    };
+    let unfinished = msgs.last().is_some_and(|m| {
+        m["role"] == "user"
+            || m["role"] == "tool"
+            || (m["role"] == "assistant" && m["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty()))
+    });
+    if !unfinished {
+        return false;
+    }
+    let mut msgs = close_tool_calls(msgs, None);
+    let note = crate::i18n::tr(
+        "이전 실행이 끝나기 전에 앱이 종료되어 이 요청의 답을 받지 못했습니다. 이어서 하려면 다시 요청하세요.",
+        "The app closed before the previous run finished, so this request got no answer. Ask again to continue.",
+    );
+    msgs.push(json!({ "role": "assistant", "content": format!("[중단됨]\n\n{note}") }));
+    conv["messages"] = Value::Array(msgs);
+    conv["updatedAt"] = json!(epoch_secs().to_string());
+    if write_store(session_file, &store).is_err() {
+        return false;
+    }
+    let _ = mirror_to_original(session_file);
+    true
+}
+
 /// DL-04(코드감사 2026-12-01): 파일이 분명히 있는데 읽기가 실패하면(백신·인덱서·동시
 /// 실행 중인 다른 CLI 의 일시 공유 잠금 — `ERROR_SHARING_VIOLATION`) 몇 번 재시도한다.
 /// 재시도 전에는 "파일이 없다"와 "있는데 못 읽는다"를 구분하지 않아, 있는데 못 읽을
@@ -859,6 +915,11 @@ pub fn active_index(store: &Value) -> Option<usize> {
     Some(by_id.unwrap_or(convs.len() - 1))
 }
 
+/// 승인 카드에 사용자가 적은 메모를 모델에게 전달하는 user 메시지의 머리말 (BUG-001).
+/// 사용자의 말이므로 화면 복원에서 숨기지 않는다.
+pub const PERMISSION_NOTE_PREFIX: &str = "[User note attached to tool approval]";
+
+/// 엔진이 `role: user` 로 대화에 넣는 내부 메시지 — 복원·제목·검색·내보내기에서 숨긴다.
 fn is_internal_synthetic_prompt(text: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "[Incomplete Response Recovery]",
@@ -869,18 +930,39 @@ fn is_internal_synthetic_prompt(text: &str) -> bool {
         "[No Progress Recovery]",
         "[Context Injection]",
         "[Memory Context]",
+        // 39차 QA BUG-002 — 아래는 엔진이 넣지만 빠져 있던 것.
+        "[Auto Continue]",
+        "[Completion Verification Failed]",
+        "[Context: ",
+        "편집 실패",
     ];
+    let text = text.trim_start();
     PREFIXES.iter().any(|p| text.starts_with(p))
+        || crate::p17_recovery::NO_PROGRESS_RECOVERY_HINTS.contains(&text.trim_end())
 }
 
 /// 화면에 그릴 글만 — 사용자 글과 비서의 답. system · 도구 원문 · 내부 복구 프롬프트 · 빈 글은 뺀다 (`BUG-031`).
 /// 슬래시 명령 결과를 대화에 남기는 글 — 결과 JSON 이 아니라 사람이 읽는 문장이다 (BUG-003).
+/// 머리말은 UI 언어를 따른다 (39차 QA BUG-005).
 pub fn command_result_text(command: &str, result: &Value, ok: bool) -> String {
+    command_result_text_in(crate::i18n::ui_language(), command, result, ok)
+}
+
+pub fn command_result_text_in(lang: crate::config::Language, command: &str, result: &Value, ok: bool) -> String {
     let said = ["text", "message", "error", "reason"]
         .iter()
         .find_map(|key| result[*key].as_str().filter(|s| !s.trim().is_empty()));
-    let summary = said.unwrap_or(if ok { "완료" } else { "실패" });
-    format!("/{command} 실행 결과: {summary}")
+    let fallback = match (ok, lang) {
+        (true, crate::config::Language::Ko) => "완료",
+        (false, crate::config::Language::Ko) => "실패",
+        (true, _) => "done",
+        (false, _) => "failed",
+    };
+    let summary = said.unwrap_or(fallback);
+    match lang {
+        crate::config::Language::Ko => format!("/{command} 실행 결과: {summary}"),
+        _ => format!("/{command} result: {summary}"),
+    }
 }
 
 /// 이전 버전이 남긴 `/undo/ 실행 결과: {…}` 를 화면에서는 문장으로 보인다.
@@ -1066,30 +1148,49 @@ fn without_compaction_preamble(text: &str) -> Option<&str> {
 }
 
 fn display_messages_of(conv: &Value) -> Vec<Value> {
-    Some(transcript_of(conv))
-        .map(|msgs| {
-            msgs.iter()
-                .filter_map(|m| {
-                    let role = m["role"].as_str()?;
-                    let mut text = m["content"].as_str()?.trim();
-                    if role == "user" {
-                        text = without_compaction_preamble(text)?;
-                    }
-                    if text.is_empty() || !(role == "user" || role == "assistant") {
-                        return None;
-                    }
-                    if role == "user" && is_internal_synthetic_prompt(text) {
-                        return None;
-                    }
-                    let readable = (role == "assistant")
-                        .then(|| readable_command_result(text))
-                        .flatten();
-                    let content = readable.as_deref().unwrap_or(text);
-                    Some(json!({ "role": role, "content": content }))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut shown: Vec<Value> = Vec::new();
+    // 길이 제한으로 끊겨 이어 쓴 답은 말풍선 하나다 — 조각 사이의 복구 프롬프트는 숨기고 글을 붙인다.
+    // 예전엔 문장 중간에서 말풍선이 나뉘었다 (42차 QA). `last_raw` 는 앞 조각의 공백까지 지닌 원문.
+    let mut continuing = false;
+    let mut last_raw = String::new();
+    for m in transcript_of(conv).iter() {
+        let (Some(role), Some(raw)) = (m["role"].as_str(), m["content"].as_str()) else {
+            continue;
+        };
+        if role == "user" && raw.trim_start().starts_with("[Incomplete Response Recovery]") {
+            continuing = true;
+            continue;
+        }
+        let mut text = raw.trim();
+        if role == "user" {
+            let Some(rest) = without_compaction_preamble(text) else {
+                continue;
+            };
+            text = rest;
+        }
+        if text.is_empty() || !(role == "user" || role == "assistant") {
+            continue;
+        }
+        if role == "user" && is_internal_synthetic_prompt(text) {
+            continue;
+        }
+        let readable = (role == "assistant")
+            .then(|| readable_command_result(text))
+            .flatten();
+        if continuing && role == "assistant" {
+            if let Some(prev) = shown.last_mut().filter(|p| p["role"] == "assistant") {
+                crate::agent::append_dedup_overlap(&mut last_raw, raw);
+                prev["content"] = json!(last_raw.trim());
+                continuing = false;
+                continue;
+            }
+        }
+        continuing = false;
+        last_raw = raw.to_string();
+        let content = readable.as_deref().unwrap_or(text);
+        shown.push(json!({ "role": role, "content": content }));
+    }
+    shown
 }
 
 
@@ -1467,7 +1568,8 @@ pub fn export_record(session_file: &Path) -> Option<Value> {
         return None;
     }
     let raw = std::fs::read_to_string(session_file).ok()?;
-    let store: Value = serde_json::from_str(&raw).ok()?;
+    // B-6: 메모장 등이 붙인 UTF-8 BOM 때문에 내보내기가 조용히 실패하지 않게 한다.
+    let store: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let i = active_index(&store)?;
     store["conversations"][i].as_object().map(|c| Value::Object(c.clone()))
 }
@@ -1476,26 +1578,35 @@ pub fn export_record(session_file: &Path) -> Option<Value> {
 /// 내보내기가 **데이터를 바꾸는** 명령이 된다). 바꾸는 것은 보여 주는 방식뿐이다.
 pub fn export_markdown(record: &Value) -> String {
     // 원본은 system 을 뺀 모든 메시지를 그대로 옮긴다 (도구 결과 포함).
-    let body: Vec<String> = Some(transcript_of(record))
-        .map(|ms| {
-            ms.iter()
-                .filter(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
-                .filter_map(|m| {
-                    let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                    let raw = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    let shown = if role == "user" {
-                        if is_internal_synthetic_prompt(raw.trim()) {
-                            return None;
-                        }
-                        without_compaction_preamble(raw)?
-                    } else {
-                        raw
-                    };
-                    Some(format!("## {role}\n\n{shown}"))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // 길이 제한으로 이어 쓴 답은 화면 복원과 같이 한 절로 합친다 (43차 QA).
+    let mut body: Vec<String> = Vec::new();
+    let mut continuing = false;
+    for m in transcript_of(record).iter() {
+        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        let raw = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "system" {
+            continue;
+        }
+        let shown = if role == "user" {
+            if is_internal_synthetic_prompt(raw.trim()) {
+                continuing |= raw.trim_start().starts_with("[Incomplete Response Recovery]");
+                continue;
+            }
+            let Some(rest) = without_compaction_preamble(raw) else {
+                continue;
+            };
+            rest
+        } else {
+            raw
+        };
+        if std::mem::take(&mut continuing) && role == "assistant" {
+            if let Some(prev) = body.last_mut().filter(|p| p.starts_with("## assistant\n")) {
+                crate::agent::append_dedup_overlap(prev, shown);
+                continue;
+            }
+        }
+        body.push(format!("## {role}\n\n{shown}"));
+    }
     let field = |k: &str| record.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     // BUG-015: updatedAt 이 숫자 문자열(epoch 초)로 저장된 경우도 ISO-8601 로 변환한다.
     let updated = record
@@ -1566,16 +1677,17 @@ mod tests {
 
     #[test]
     fn command_results_are_stored_and_shown_as_sentences() {
+        use crate::config::Language::{En, Ko};
         let undo = json!({ "ok": true, "message": "되돌리기 완료: 1개 파일 (a.txt)", "restored": ["a.txt"] });
-        assert_eq!(command_result_text("undo", &undo, true), "/undo 실행 결과: 되돌리기 완료: 1개 파일 (a.txt)");
-        assert_eq!(command_result_text("goal", &json!({ "status": "done" }), true), "/goal 실행 결과: 완료");
-        assert_eq!(command_result_text("goal", &json!({}), false), "/goal 실행 결과: 실패");
-        // 이전 버전의 기록.
+        assert_eq!(command_result_text_in(Ko, "undo", &undo, true), "/undo 실행 결과: 되돌리기 완료: 1개 파일 (a.txt)");
+        assert_eq!(command_result_text_in(Ko, "goal", &json!({ "status": "done" }), true), "/goal 실행 결과: 완료");
+        assert_eq!(command_result_text_in(Ko, "goal", &json!({}), false), "/goal 실행 결과: 실패");
+        // 39차 BUG-005 — 영문 UI.
+        assert_eq!(command_result_text_in(En, "goal", &json!({}), false), "/goal result: failed");
+        assert_eq!(command_result_text_in(En, "status", &json!({ "text": "x" }), true), "/status result: x");
+        // 이전 버전의 기록 — 화면 언어의 머리말로 다시 쓴다.
         let old = format!("/undo/ 실행 결과: {undo}");
-        assert_eq!(
-            readable_command_result(&old).as_deref(),
-            Some("/undo 실행 결과: 되돌리기 완료: 1개 파일 (a.txt)")
-        );
+        assert_eq!(readable_command_result(&old), Some(command_result_text("undo", &undo, true)));
         for other in ["/usr/bin/ 실행 결과: 없음", "그냥 답", "/a b/ 실행 결과: {}"] {
             assert_eq!(readable_command_result(other), None, "{other}");
         }
@@ -1584,7 +1696,7 @@ mod tests {
             { "role": "user", "content": "/undo/ 실행 결과: {}" },
         ] });
         let shown = display_messages_of(&conv);
-        assert_eq!(shown[0]["content"], "/undo 실행 결과: 되돌리기 완료: 1개 파일 (a.txt)");
+        assert_eq!(shown[0]["content"], command_result_text("undo", &undo, true));
         assert_eq!(shown[1]["content"], "/undo/ 실행 결과: {}", "사용자가 친 글은 그대로");
     }
 
@@ -1594,6 +1706,46 @@ mod tests {
         let file = dir.join("session.json");
         std::fs::write(&file, body.to_string()).unwrap();
         file
+    }
+
+    /// 39차 QA BUG-007 — 강제 종료로 답 없이 남은 차례(지시 · 도구 호출 · 결과로 끝남)를 `[중단됨]` 답으로
+    /// 닫는다. 끝난 대화와 다른 프로세스가 실행 중인 대화(흔적 파일)는 건드리지 않는다.
+    #[test]
+    fn unfinished_turns_left_by_a_crash_are_closed_once() {
+        let call = json!({ "id": "c1", "type": "function", "function": { "name": "write_file", "arguments": "{}" } });
+        let file = tmp_session("unfinished", &json!({ "conversations": [{ "id": "a", "messages": [
+            { "role": "user", "content": "first" },
+            { "role": "assistant", "content": "done" },
+            { "role": "user", "content": "make big file" },
+            { "role": "assistant", "content": "", "tool_calls": [call] },
+        ] }] }));
+        assert!(close_unfinished_turn(&file));
+        let msgs = read_store(&file)["conversations"][0]["messages"].as_array().unwrap().clone();
+        let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant", "tool", "assistant"], "{msgs:?}");
+        assert!(msgs[5]["content"].as_str().unwrap().starts_with("[중단됨]"));
+        let shown = active_display_messages(&file);
+        assert!(shown.last().unwrap()["content"].as_str().unwrap().contains("[중단됨]"));
+        // 두 번째 호출은 아무것도 하지 않는다.
+        assert!(!close_unfinished_turn(&file));
+
+        // 사용자 지시만 남은 경우도 닫는다 — 다음 요청이 user,user 가 되지 않게.
+        let only_user = tmp_session("unfinished-user", &json!({ "conversations": [{ "id": "a", "messages": [
+            { "role": "user", "content": "lonely" },
+        ] }] }));
+        assert!(close_unfinished_turn(&only_user));
+        assert_eq!(read_store(&only_user)["conversations"][0]["messages"][1]["role"], "assistant");
+
+        // 다른 프로세스가 실행 중이면(흔적 파일) 건드리지 않는다.
+        let busy = tmp_session("unfinished-busy", &json!({ "conversations": [{ "id": "a", "messages": [
+            { "role": "user", "content": "running elsewhere" },
+        ] }] }));
+        std::fs::write(inflight_path(&busy, 4_000_000_001).unwrap(), "{\"prompts\":[]}").unwrap();
+        assert!(!close_unfinished_turn(&busy));
+        assert_eq!(read_store(&busy)["conversations"][0]["messages"].as_array().unwrap().len(), 1);
+        for f in [&file, &only_user, &busy] {
+            let _ = std::fs::remove_dir_all(f.parent().unwrap());
+        }
     }
 
     #[test]
@@ -1606,6 +1758,21 @@ mod tests {
     /// 전체점검 QA item10: `sessions export --format json` 은 레코드를 그대로 찍어 `/rename` 이
     /// 바꾼 title 을 반영하지만, markdown 쪽은 헤더를 직접 조립하며 title 을 전혀 참조하지
     /// 않아 이름을 바꿔도 예전 이름(또는 공백)이 나왔다.
+    /// B-6: UTF-8 BOM 이 붙은 세션 파일도 내보낼 수 있다.
+    #[test]
+    fn export_record_tolerates_a_utf8_bom() {
+        let file = tmp_session(
+            "bom-export",
+            &json!({ "active": "s1", "conversations": [
+                { "id": "s1", "title": "T", "updatedAt": "0", "messages": [ { "role": "user", "content": "hi" } ] },
+            ] }),
+        );
+        let raw = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("\u{feff}{raw}")).unwrap();
+        let rec = export_record(&file).expect("BOM 이 있어도 내보내기가 돼야 한다");
+        assert_eq!(rec["title"], "T");
+    }
+
     #[test]
     fn export_markdown_reflects_a_renamed_session_title_like_the_json_export_does() {
         let file = tmp_session(
@@ -2039,6 +2206,59 @@ mod qa35_transcript_tests {
         let shown = display_messages_of(&conv);
         assert_eq!(shown.len(), 2);
         assert_eq!(shown[0]["content"], "실제 질문");
+    }
+
+    /// 42차 QA — 길이 제한으로 끊겨 이어 쓴 답은 다시 열어도 말풍선 하나다.
+    #[test]
+    fn a_continued_answer_is_restored_as_one_message() {
+        let conv = json!({ "messages": [
+            { "role": "user", "content": "설치법" },
+            { "role": "assistant", "content": "의존성을 설치" },
+            { "role": "user", "content": "[Incomplete Response Recovery] attempt 1" },
+            { "role": "assistant", "content": "합니다. 앱을 " },
+            { "role": "user", "content": "[Incomplete Response Recovery] attempt 2" },
+            { "role": "assistant", "content": "실행합니다. 겹쳐서 다시 적은 긴 꼬리 부분입니다" },
+            { "role": "user", "content": "[Incomplete Response Recovery] attempt 3" },
+            { "role": "assistant", "content": "겹쳐서 다시 적은 긴 꼬리 부분입니다 끝." },
+            { "role": "user", "content": "다음" },
+            { "role": "assistant", "content": "답" },
+        ]});
+        let shown = display_messages_of(&conv);
+        let texts: Vec<&str> = shown.iter().filter_map(|m| m["content"].as_str()).collect();
+        let whole = "의존성을 설치합니다. 앱을 실행합니다. 겹쳐서 다시 적은 긴 꼬리 부분입니다 끝.";
+        assert_eq!(texts, ["설치법", whole, "다음", "답"]);
+        let exported = export_markdown(&conv);
+        assert!(exported.contains(whole), "{exported}");
+        assert_eq!(exported.matches("## assistant").count(), 2, "{exported}");
+    }
+
+    /// 39차 QA BUG-002 — 엔진이 user 역할로 넣는 내부 메시지가 복원·제목·내보내기에 보이지 않는다.
+    /// 승인 메모(사용자의 말)는 보인다.
+    #[test]
+    fn engine_injected_user_messages_are_hidden_but_permission_notes_are_not() {
+        let note = format!("{PERMISSION_NOTE_PREFIX}\n- bash: 로그 폴더는 건드리지 마");
+        let conv = json!({ "messages": [
+            { "role": "user", "content": "[Auto Continue] attempt 1/2: You described the next step" },
+            { "role": "user", "content": "실제 요청" },
+            { "role": "assistant", "content": "작업 중" },
+            { "role": "user", "content": "[Completion Verification Failed] attempt 1/2: Verification failed" },
+            { "role": "user", "content": "[Context: src/AGENTS.md]\nrules" },
+            { "role": "user", "content": "편집 실패: EIO disk full" },
+            { "role": "user", "content": crate::p17_recovery::NO_PROGRESS_RECOVERY_HINTS[0] },
+            { "role": "user", "content": note },
+            { "role": "assistant", "content": "끝" },
+        ] });
+        let shown: Vec<String> = display_messages_of(&conv)
+            .iter()
+            .map(|m| m["content"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(shown, vec!["실제 요청".to_string(), "작업 중".to_string(), note.clone(), "끝".to_string()]);
+        assert_eq!(conversation_title(&conv), "실제 요청");
+        let md = export_markdown(&conv);
+        for hidden in ["[Auto Continue]", "[Completion Verification Failed]", "[Context: ", "편집 실패", "repeated your previous answer"] {
+            assert!(!md.contains(hidden), "export leaked {hidden}: {md}");
+        }
+        assert!(md.contains("로그 폴더는 건드리지 마"));
     }
 }
 

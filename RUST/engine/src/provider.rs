@@ -185,6 +185,8 @@ pub struct Provider {
     /// 가 표시할 숫자를 실제로 적용될 한도에 맞추는 용도일 뿐, 대기 동작 자체는 바꾸지 않는다
     /// (바깥 한도는 `agent.rs`의 `tokio::time::timeout_at`이 이미 따로 집행한다).
     external_deadline: std::cell::Cell<Option<tokio::time::Instant>>,
+    /// 서버가 거부한 (모델, `reasoning_effort` 값) — 같은 값은 다시 보내지 않고 대신할 값을 쓴다 (44차 QA).
+    effort_rejected: std::cell::RefCell<Vec<(String, String)>>,
 }
 
 impl Provider {
@@ -246,6 +248,7 @@ impl Provider {
             persisted_echo: std::cell::RefCell::new(std::collections::HashMap::new()),
             retry_after_silence: std::cell::Cell::new(false),
             external_deadline: std::cell::Cell::new(None),
+            effort_rejected: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -544,21 +547,37 @@ impl Provider {
                 }
             }
         } else if think_enabled {
-            if let Some(level) = self.think_level() {
-                body["reasoning_effort"] = json!(level);
-            } else if self.settings.think == "off" {
-                // 22차 QA(2026-12-05, BUG-002): "off"가 아무 필드도 안 보내 Qwen3/vLLM/
-                // llama.cpp 등 사고 기본 ON인 OpenAI 호환 서버의 기본값이 그대로 유지돼
-                // UI에서 "사고: 끔"을 선택해도 수십~백 초짜리 사고가 그대로 돌았다. 두 가지
-                // 흔한 끄기 규약을 모두 보낸다(서버가 모르는 필드는 보통 무시한다) —
-                // `reasoning_effort: "none"`(일부 OpenAI 호환 서버) +
-                // `chat_template_kwargs: {"enable_thinking": false}`(Qwen3/vLLM/SGLang).
-                body["reasoning_effort"] = json!("none");
-                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            // 사용자 지정(44차): 자동 → high, 최고 → xhigh, 미설정 → 끔. 템플릿이 `xhigh|high|low|off`
+            // 만 받는 모델이 있다.
+            let level = match self.settings.think.as_str() {
+                "" => None,
+                "auto" => Some("high"),
+                "max" | "xhigh" => Some("xhigh"),
+                _ => self.think_level(),
+            };
+            match level {
+                Some(level) => body["reasoning_effort"] = json!(level),
+                None => disable_thinking(body),
             }
         }
         if let Some(v) = &self.settings.reasoning_effort {
             body["reasoning_effort"] = json!(v);
+        }
+        // 이 모델이 거부한 값은 `low` 로, `low` 도 거부했으면 끔으로 바꿔 보낸다.
+        while let Some(sent) = body["reasoning_effort"].as_str().map(str::to_string) {
+            if !self.effort_rejected.borrow().iter().any(|(m, v)| m == &self.settings.model && v == &sent) {
+                break;
+            }
+            match fallback_effort(&sent) {
+                Some("none") => disable_thinking(body),
+                Some(next) => body["reasoning_effort"] = json!(next),
+                // 끄기 값까지 거부하면 필드만 뺀다.
+                None => {
+                    if let Some(fields) = body.as_object_mut() {
+                        fields.remove("reasoning_effort");
+                    }
+                }
+            }
         }
         if !anthropic {
             // qwen-code 비교조사(2026-12-05, plan/03 §3.3 2번) — 세션 전체에서 안정적인
@@ -601,6 +620,7 @@ impl Provider {
             "{}/chat/completions",
             self.settings.base_url.trim_end_matches('/')
         );
+        let original = messages;
         let messages = expand_vision_messages(&single_leading_system(messages), &self.settings.base_url, &self.settings.raw["visionInput"], false);
         // 원본 `toOpenAiMessages(request.messages, echoReasoning ? { reasoningFor } : undefined)` —
         // 이 (origin, 모델) 이 `strict-reasoning-echo` 로 기록됐을 때만 assistant 메시지에
@@ -711,6 +731,26 @@ impl Provider {
                 && text.to_lowercase().contains("reasoning")
             {
                 self.echo_required.set(true);
+            }
+            // 대화 템플릿마다 받는 추론 강도가 다르다(`medium` 을 거부하는 서버에서 "사고: 자동"의 모든
+            // 요청이 500 이었다, 44차 QA). 거부하면 그 값 없이 한 번 다시 보낸다.
+            if let Some(sent) = body["reasoning_effort"].as_str() {
+                if rejects_reasoning_effort(status.as_u16(), &text) {
+                    self.effort_rejected.borrow_mut().push((self.settings.model.clone(), sent.to_string()));
+                    let (ko, en) = match fallback_effort(sent) {
+                        Some("none") => ("사고를 끄고", "with thinking off"),
+                        Some(_) => ("'low' 로", "with 'low'"),
+                        None => ("추론 강도 없이", "without it"),
+                    };
+                    eprintln!(
+                        "{}",
+                        crate::i18n::tr(
+                            &format!("connect-engine: 이 서버는 추론 강도 '{sent}' 을(를) 받지 않습니다 — {ko} 다시 보냅니다."),
+                            &format!("connect-engine: this server rejects reasoning effort '{sent}' — retrying {en}."),
+                        )
+                    );
+                    return Box::pin(self.openai_chat(original, tools, cancel, tx)).await;
+                }
             }
             anyhow::bail!("{}", format_provider_http_error(status, &text, retry_after));
         }
@@ -1901,6 +1941,32 @@ pub fn truncate(s: &str, max: usize) -> String {
 /// 429/503 응답의 `Retry-After` 헤더(초 단위)를 읽는다 — 응답 바디를 소비(`read_error_body`)하기
 /// **전에** 호출해야 한다. qwen-code 비교조사(2026-12-05, `plan/05` §1.5)의 "서버가 알려준 대기를
 /// 존중한다" 패턴 — `recovery.rs::jittered_delay_ms`가 이 값을 지수 백오프와 `max()`로 반영한다.
+/// 사고를 끄는 신호. 22차 QA(2026-12-05, BUG-002): 아무 필드도 안 보내면 Qwen3/vLLM/llama.cpp 처럼
+/// 사고가 기본 ON 인 서버에서 그대로 돌았다. 두 가지 흔한 끄기 규약을 모두 보낸다(모르는 필드는 보통
+/// 무시된다) — `reasoning_effort: "none"` + `chat_template_kwargs: {"enable_thinking": false}`.
+fn disable_thinking(body: &mut Value) {
+    body["reasoning_effort"] = json!("none");
+    body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+}
+
+/// 서버가 거부한 추론 강도를 대신할 값: `low`, 그것도 거부했으면 `none`(끔). `None` 이면 필드를 뺀다.
+fn fallback_effort(rejected: &str) -> Option<&'static str> {
+    match rejected {
+        "none" => None,
+        "low" => Some("none"),
+        _ => Some("low"),
+    }
+}
+
+/// 오류가 "추론 강도 값을 못 받겠다" 는 뜻인가. llama.cpp 는 템플릿 예외를 500 으로, OpenAI 는 400 으로 낸다.
+fn rejects_reasoning_effort(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 422 | 500) {
+        return false;
+    }
+    let body = body.to_lowercase();
+    body.contains("reasoning effort") || body.contains("reasoning_effort")
+}
+
 fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
     if !matches!(resp.status().as_u16(), 429 | 503) {
         return None;
@@ -2491,17 +2557,41 @@ mod tests {
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(false));
     }
 
-    /// 빈 문자열(`think: ""`, 미설정)은 여전히 아무것도 안 보낸다 — 서버 기본값을
-    /// 건드리지 않는 기존 동작은 "off"와 구분해 그대로 유지해야 한다.
+    /// 44차, 사용자 지정: 미설정 → 끔, 자동 → high, 최고 → xhigh, 나머지는 그대로.
+    /// Anthropic 의 미설정은 사고를 켜지 않는다.
     #[test]
-    fn apply_generation_params_sends_nothing_when_think_is_unset() {
-        let s = stub_settings();
-        assert_eq!(s.think, "", "stub_settings 기본값이 빈 문자열이어야 이 시험이 의미 있다");
-        let p = Provider::connect(&s);
+    fn think_setting_maps_to_reasoning_effort() {
+        for (think, expected) in [("", "none"), ("off", "none"), ("auto", "high"), ("xhigh", "xhigh"), ("high", "high"), ("medium", "medium"), ("low", "low")] {
+            let mut s = stub_settings();
+            s.think = think.into();
+            let mut body = json!({});
+            Provider::connect(&s).apply_generation_params(&mut body, false);
+            assert_eq!(body["reasoning_effort"], json!(expected), "{think:?}");
+            assert_eq!(body.get("chat_template_kwargs").is_some(), expected == "none", "{think:?}");
+        }
         let mut body = json!({});
-        p.apply_generation_params(&mut body, false);
-        assert!(body.get("reasoning_effort").is_none());
-        assert!(body.get("chat_template_kwargs").is_none());
+        Provider::connect(&stub_settings()).apply_generation_params(&mut body, true);
+        assert!(body.get("thinking").is_none() && body.get("reasoning_effort").is_none());
+    }
+
+    /// 거부된 값은 low 로, low 도 거부되면 끔으로.
+    #[test]
+    fn rejected_effort_falls_back_to_low_then_off() {
+        let mut s = stub_settings();
+        s.think = "xhigh".into();
+        let p = Provider::connect(&s);
+        let sent = |p: &Provider| {
+            let mut body = json!({});
+            p.apply_generation_params(&mut body, false);
+            (body["reasoning_effort"].clone(), body["chat_template_kwargs"]["enable_thinking"].clone())
+        };
+        let reject = |value: &str| p.effort_rejected.borrow_mut().push((s.model.clone(), value.to_string()));
+        reject("xhigh");
+        assert_eq!(sent(&p), (json!("low"), Value::Null));
+        reject("low");
+        assert_eq!(sent(&p), (json!("none"), json!(false)));
+        reject("none");
+        assert_eq!(sent(&p), (Value::Null, json!(false)));
     }
 
     /// qwen-code 비교조사(2026-12-05, plan/03 §3.3 2번) — OpenAI 호환(비-Anthropic) 요청에는
@@ -2901,6 +2991,62 @@ mod tests {
             .err()
             .expect("truncated sse must fail");
         assert!(err.to_string().contains("truncated"), "got: {err}");
+    }
+
+    /// 44차 QA: `reasoning_effort` 를 거부하는 서버에는 `low` 로 다시 보내고, 다음 요청부터 `low` 를 쓴다.
+    #[tokio::test]
+    async fn a_rejected_reasoning_effort_is_dropped_and_remembered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Option<&str>>();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    request.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if body.len() >= length || n == 0 {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).into_owned();
+                let sent = ["medium", "low"].into_iter().find(|v| text.contains(&format!("\"reasoning_effort\":\"{v}\"")));
+                let _ = seen_tx.send(sent);
+                // 이 서버는 `medium` 만 거부한다.
+                let (status, kind, body) = if sent == Some("medium") {
+                    ("500 Internal Server Error", "application/json", "{\"error\":{\"message\":\"Jinja Exception: Unexpected reasoning effort medium.\"}}")
+                } else {
+                    ("200 OK", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                };
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let mut s = stub_settings();
+        s.base_url = base_url;
+        s.think = "medium".into();
+        let p = Provider::connect(&s);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let message = [json!({ "role": "user", "content": "hi" })];
+        for _ in 0..2 {
+            let turn = p.chat_stream(&message, &[], &rx, None).await.expect("answered with the fallback effort");
+            assert_eq!(turn.text, "ok");
+        }
+        let mut sent = Vec::new();
+        while let Ok(v) = seen.try_recv() {
+            sent.push(v);
+        }
+        assert_eq!(sent, [Some("medium"), Some("low"), Some("low")], "rejected once, then low");
+        assert!(!rejects_reasoning_effort(401, "reasoning_effort"));
+        assert!(!rejects_reasoning_effort(500, "reasoning_content is required"));
     }
 
     #[tokio::test]

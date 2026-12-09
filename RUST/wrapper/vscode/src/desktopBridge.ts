@@ -25,7 +25,14 @@ class DesktopBridge implements vscode.WebviewViewProvider, vscode.Disposable {
 
   resolveWebviewView(view: vscode.WebviewView): void {
     this.attach(view.webview);
-    view.onDidDispose?.(() => this.stop());
+    // 뷰가 다시 만들어진 뒤에 옛 뷰의 dispose 가 늦게 오면 새 호스트를 죽이던 경합(U-5):
+    // 지금 붙어 있는 웹뷰가 이 뷰일 때만 멈춘다.
+    view.onDidDispose?.(() => {
+      if (this.webview === view.webview) {
+        this.webview = undefined;
+        this.stop();
+      }
+    });
   }
 
   private attach(webview: vscode.Webview): void {

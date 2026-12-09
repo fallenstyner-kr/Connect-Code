@@ -47,9 +47,32 @@ pub fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
-    use std::io::Read;
+    run_command_with_input_timeout(cmd, None, timeout)
+}
+
+/// `run_command_with_timeout` + 표준 입력으로 `input` 을 보낸다 (`H-6`). 입력은 별도 스레드에서 써 자식이 읽지
+/// 않아도(파이프가 가득 차도) 제한 시간 검사가 막히지 않고, 쓰기가 끝나면 입력을 닫아 자식이 EOF 를 본다.
+pub fn run_command_with_input_timeout(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{Read, Write};
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = cmd.spawn()?;
+    let stdin_handle = match (input, child.stdin.take()) {
+        (Some(bytes), Some(mut stdin)) => {
+            let bytes = bytes.to_vec();
+            Some(std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+                // `stdin` 은 여기서 닫힌다.
+            }))
+        }
+        _ => None,
+    };
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let out_handle = std::thread::spawn(move || -> Vec<u8> {
@@ -76,6 +99,9 @@ pub fn run_command_with_timeout(
                 let _ = child.wait();
                 let _ = out_handle.join();
                 let _ = err_handle.join();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!("command timed out after {}ms", timeout.as_millis()),
@@ -86,6 +112,9 @@ pub fn run_command_with_timeout(
     };
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
     Ok(std::process::Output {
         status,
         stdout,
@@ -164,11 +193,13 @@ fn validate_new_name(path: &str) -> Result<(), String> {
                 "The name is too long — a single name can have at most {MAX_NAME_UNITS} characters: {head}…"
             ));
         }
-        if seg.contains(':') {
-            return Err(tr!("잘못된 경로 구분자가 포함되어 있습니다: {seg}", "Invalid path separator: {seg}"));
-        }
-        if seg.chars().any(|c| c < ' ' || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
-            return Err(tr!("파일 이름에 사용할 수 없는 문자가 있습니다: {seg}", "The file name contains characters that are not allowed: {seg}"));
+        // `:` 도 금지 문자로 알린다 — 예전엔 "잘못된 경로 구분자" 라고 해 무엇이 틀렸는지 알 수 없었다 (39차 QA BUG-009).
+        let shown = forbidden_chars_of(seg);
+        if !shown.is_empty() {
+            return Err(tr!(
+                "파일 이름에 쓸 수 없는 문자가 있습니다({shown}) — : * ? \" < > | 는 쓸 수 없습니다: {seg}",
+                "The name contains characters that are not allowed ({shown}) — : * ? \" < > | cannot be used: {seg}"
+            ));
         }
         if seg != "." && (seg.ends_with('.') || seg.ends_with(' ')) {
             return Err(tr!("파일/폴더 이름은 '.' 또는 공백으로 끝날 수 없습니다: {seg}", "A file or folder name cannot end with '.' or a space: {seg}"));
@@ -178,6 +209,20 @@ fn validate_new_name(path: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// 이름 한 마디 안의 금지 문자들 — 겹치지 않게, 제어 문자는 `U+XXXX` 로 보인다. 없으면 빈 글.
+fn forbidden_chars_of(seg: &str) -> String {
+    let mut seen: Vec<char> = Vec::new();
+    for c in seg.chars() {
+        if (c < ' ' || matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | ':')) && !seen.contains(&c) {
+            seen.push(c);
+        }
+    }
+    seen.iter()
+        .map(|c| if *c < ' ' { format!("U+{:04X}", *c as u32) } else { c.to_string() })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `..` 이 폴더 마디로 쓰였는가 — `v1..v2.diff` 같은 이름은 괜찮다. Windows 는 마디 끝의 점과 공백을
@@ -851,6 +896,7 @@ pub fn run_terminal_command(directory: &str, command: &str, timeout_secs: u64, s
         );
         let mut cmd = Command::new(if ps_exe.is_file() { ps_exe } else { std::path::PathBuf::from("powershell.exe") });
         hide_console_window(&mut cmd);
+        connect_engine::tools::set_python_utf8(&mut cmd);
         cmd.env("CC_TERM_CWD_FILE", &cwd_file)
             .args(["-NoProfile", "-Command", &script])
             .current_dir(directory)
@@ -924,22 +970,28 @@ pub fn run_terminal_command(directory: &str, command: &str, timeout_secs: u64, s
         // PowerShell 출력은 머리말로 UTF-8 이지만, 머리말이 적용되지 않은 경우를 위해
         // OEM 코드페이지(CP949) 대체 디코딩을 쓴다 — `from_utf8_lossy` 는 한글을 전부 깨뜨렸다.
         let bytes = buffer.lock().unwrap_or_else(|e| e.into_inner());
-        clip_output(&connect_engine::tools::decode_console_bytes(&bytes))
+        connect_engine::tools::decode_console_bytes(&bytes)
     };
+    // `Write-Error` 가 래퍼 스크립트 전체를 stderr 앞머리로 찍는다 — 잘라내기 전에 걷어낸다.
+    let take_stderr = |buffer| clip_output(&connect_engine::tools::ScriptEchoFilter::apply(trimmed, &take(buffer)));
 
     match status {
         Ok(status) => {
             let code = status.code().unwrap_or(-1);
-            let code = if timed_out { 124 } else if stopped { 130 } else { code };
+            let (out_text, err_text) = (take(&stdout), take_stderr(&stderr));
+            let early_stop = !timed_out
+                && !stopped
+                && connect_engine::tools::stopped_by_select_first(trimmed, code, out_text.lines().count(), err_text.trim().is_empty());
+            let code = if timed_out { 124 } else if stopped { 130 } else if early_stop { 0 } else { code };
             json!({
-                "ok": status.success() && !timed_out && !stopped,
+                "ok": (status.success() || early_stop) && !timed_out && !stopped,
                 "command": trimmed,
                 "exitCode": code,
                 "timedOut": timed_out,
                 "stopped": stopped,
                 "cwd": cwd,
-                "stdout": take(&stdout),
-                "stderr": take(&stderr),
+                "stdout": clip_output(&out_text),
+                "stderr": err_text,
                 "elapsedMs": started.elapsed().as_millis() as u64,
             })
         }
@@ -1156,6 +1208,19 @@ mod climb_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 39차 QA BUG-009 — 금지 문자는 "경로 구분자" 가 아니라 어떤 문자가 문제인지 알린다.
+    /// 폴더 구분자(`/` · `\`)와 드라이브(`C:`)는 금지 문자가 아니다.
+    #[test]
+    fn forbidden_characters_are_named_in_the_error() {
+        assert_eq!(forbidden_chars_of("a<b>:c?.txt"), "< > : ?");
+        assert_eq!(forbidden_chars_of("a::b"), ":");
+        assert_eq!(forbidden_chars_of("ok name.txt"), "");
+        assert_eq!(forbidden_chars_of("tab\there"), "U+0009");
+        let err = validate_new_name("sub/a<b>:c?.txt").unwrap_err();
+        assert!(err.contains("< > : ?") && !err.contains("구분자") && !err.contains("separator"), "{err}");
+        assert!(validate_new_name("C:/work/sub/new.txt").is_ok());
+    }
 
     /// plan/07 §3.3: 스냅샷이 보지 않는 폴더 아래 이벤트는 버린다 — 작업 폴더 경로 자체에 `target`
     /// 같은 이름이 있어도 그 아래 모든 이벤트를 버리지 않는다(작업 폴더 기준 상대 경로로 본다).

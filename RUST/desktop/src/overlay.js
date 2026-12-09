@@ -750,7 +750,7 @@
     ];
 
     // ── VS Code 전체 설정 스키마 (connect-code-settings-2026-10-26T12-51-05.json 100% 대응) ──
-    var SCHEMA = [
+    var SCHEMA_ALL = [
       // 1) 일반 · 연결 · 프로필
       { cat: "general", key: "workspace", type: "workspace", title: ko ? "작업 폴더" : "Workspace Folder", desc: TEXT.restart, def: "" },
       { cat: "general", key: "baseUrl", type: "string", title: ko ? "서버 주소 (baseUrl)" : "Server URL", desc: ko ? "OpenAI 호환 또는 Anthropic API 엔드포인트 주소입니다." : "API endpoint URL.", def: "http://127.0.0.1:8000/v1" },
@@ -803,7 +803,7 @@
       { cat: "context", key: "contextWindow.compactAtTokens", type: "number", min: 0, max: 2000000, step: 1000, title: ko ? "자동 압축 시작 토큰" : "Compact At Tokens", desc: ko ? "누적 토큰이 이 값을 넘으면 자동 컨텍스트 압축을 시작합니다." : "Token count triggering compaction.", def: 0 },
       { cat: "context", key: "contextWindow.compaction.targetRatio", type: "number", min: 0.1, max: 0.9, step: 0.05, title: ko ? "압축 목표 비율" : "Compaction Target Ratio", desc: ko ? "압축 후 컨텍스트 창 대비 목표 점유 비율입니다." : "Target ratio after compaction.", def: 0.3 },
       { cat: "context", key: "contextWindow.compaction.summaryMaxTokens", type: "number", min: 500, max: 100000, step: 500, title: ko ? "압축 요약 최대 토큰" : "Compaction Summary Max Tokens", desc: ko ? "압축 요약 블록 생성 시 허용할 최대 토큰 수입니다." : "Max tokens for compaction summary.", def: 20000 },
-      { cat: "context", key: "contextWindow.compaction.blocks", type: "enum", choices: enums.compactionBlocks || ["off", "auto"], title: ko ? "블록 압축 모드" : "Compaction Blocks Mode", desc: ko ? "대화 이력의 블록 단위 압축 사용 여부입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Block compaction mode. (VS Code compatibility only — not applied in Desktop)", def: "auto" },
+      { cat: "context", key: "contextWindow.compaction.blocks", type: "enum", inert: true, choices: enums.compactionBlocks || ["off", "auto"], title: ko ? "블록 압축 모드" : "Compaction Blocks Mode", desc: ko ? "대화 이력의 블록 단위 압축 사용 여부입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Block compaction mode. (VS Code compatibility only — not applied in Desktop)", def: "auto" },
       { cat: "context", key: "contextStore.enabled", type: "boolean", title: ko ? "컨텍스트 저장소 (SQLite FTS5) 사용" : "Enable Context Store", desc: ko ? "압축된 이력을 SQLite FTS5 저장소에 보관하고 검색·복원합니다." : "Enable persistent FTS5 context store.", def: false },
       { cat: "context", key: "contextStore.journal.enabled", type: "boolean", title: ko ? "세션 저널 기록" : "Enable Session Journal", desc: ko ? "실행 결정·규칙·압축 이벤트를 세션 저널에 기록합니다." : "Record events to session journal.", def: true },
       { cat: "context", key: "toolOutput.gate.enabled", type: "boolean", title: ko ? "도구 출력 게이트 활성화" : "Enable Tool Output Gate", desc: ko ? "매우 큰 도구 출력을 요약 봉투로 감싸고 원문은 보관합니다." : "Gate oversized tool outputs.", def: true },
@@ -815,38 +815,40 @@
       { cat: "visibility", key: "outputVisibility.hideNonEssentialTasks", type: "boolean", title: ko ? "비핵심 작업 카드 숨김" : "Hide Non-Essential Tasks", desc: ko ? "완료된 보조 작업 카드를 접거나 숨겨 채팅을 간결하게 유지합니다." : "Hide non-essential task cards.", def: false },
       { cat: "visibility", key: "outputVisibility.hideNonEssentialMessages", type: "boolean", title: ko ? "비핵심 안내 메시지 숨김" : "Hide Non-Essential Messages", desc: ko ? "핵심 오류·승인·질문 외의 보조 안내 메시지를 숨깁니다." : "Hide non-essential notices.", def: false },
       { cat: "visibility", key: "undo.showWarnings", type: "boolean", title: ko ? "Undo 경고 메시지 표시" : "Show Undo Warnings", desc: ko ? "인코딩 손상 의심 · Undo 대상 제외 등 되돌리기 관련 경고 안내를 채팅에 표시합니다. 꺼도 되돌리기 자체는 그대로 동작합니다." : "Show undo-related warnings (suspected encoding damage, files excluded from undo tracking). Undo itself keeps working when this is off.", def: true },
+      { cat: "visibility", key: "ui.waitHeartbeat", type: "boolean", title: ko ? "대기 중 진행 안내" : "Show Waiting Progress", desc: ko ? "모델 응답·도구 실행을 오래 기다릴 때 경과 시간을 카드로 보여 줍니다(표시만 하며 대기 한도는 바뀌지 않습니다)." : "Show an elapsed-time card while waiting for the model or a tool (display only; wait limits are unchanged).", def: true },
+      { cat: "runtime", key: "tools.exposeUnavailable", type: "boolean", title: ko ? "쓸 수 없는 도구도 모델에 노출" : "Expose Unavailable Tools", desc: ko ? "켜면 LSP·ast-grep·웹 검색처럼 이 환경에서 쓸 수 없는 도구도 모델에게 보여 줍니다(옛 동작). 기본은 숨김입니다." : "When on, tools that cannot work here (LSP, ast-grep, web search) are shown to the model again (old behavior). Hidden by default.", def: false },
 
       // 6) Goal (/goal)
       { cat: "goal", key: "goal.maxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "Goal 최대 반복 횟수" : "Goal Max Iterations", desc: ko ? "/goal 실행 시 최대 반복 횟수입니다." : "Max /goal iterations.", def: 5 },
       { cat: "goal", key: "goal.maxAutoContinues", type: "number", min: 0, max: 999, step: 1, title: ko ? "Goal 최대 자동 이어가기" : "Goal Max Auto Continues", desc: ko ? "/goal 실행 중 자동 이어가기 최대 횟수입니다." : "Max /goal auto continues.", def: 5 },
       { cat: "goal", key: "goal.tokenBudget", type: "number", min: 0, max: 10000000, step: 10000, title: ko ? "Goal 토큰 예산" : "Goal Token Budget", desc: ko ? "/goal 세션 전체에 허용할 총 토큰 예산입니다." : "Total token budget for /goal.", def: 0 },
-      { cat: "goal", key: "goal.requireUserReviewOnNoVerifier", type: "boolean", title: ko ? "검증기 없을 때 사용자 검토 요구" : "Require User Review Without Verifier", desc: ko ? "자동 검증 명령이 없을 때 완료 전 사용자 승인을 요청합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Ask user review when no verifier is set. (VS Code compatibility only — not applied in Desktop)", def: false },
+      { cat: "goal", key: "goal.requireUserReviewOnNoVerifier", type: "boolean", inert: true, title: ko ? "검증기 없을 때 사용자 검토 요구" : "Require User Review Without Verifier", desc: ko ? "자동 검증 명령이 없을 때 완료 전 사용자 승인을 요청합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Ask user review when no verifier is set. (VS Code compatibility only — not applied in Desktop)", def: false },
       { cat: "goal", key: "goal.maxConsecutiveFailures", type: "number", min: 1, max: 999, step: 1, title: ko ? "최대 연속 실패 허용" : "Max Consecutive Failures", desc: ko ? "연속 실패가 이 횟수에 도달하면 /goal 을 중단합니다." : "Stop /goal after consecutive failures.", def: 3 },
-      { cat: "goal", key: "goal.maxVerifierFailures", type: "number", min: 1, max: 99, step: 1, title: ko ? "최대 검증 실패 허용" : "Max Verifier Failures", desc: ko ? "검증 명령이 연속 실패할 수 있는 최대 횟수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max verifier failure count. (VS Code compatibility only — not applied in Desktop)", def: 99 },
-      { cat: "goal", key: "goal.maxVerifierOutputBytes", type: "number", min: 1000, max: 1000000, step: 1000, title: ko ? "검증 출력 최대 바이트" : "Max Verifier Output Bytes", desc: ko ? "검증 명령 출력에서 수집할 최대 바이트 수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max bytes captured from verifier output. (VS Code compatibility only — not applied in Desktop)", def: 100000 },
-      { cat: "goal", key: "goal.decisionScoreThreshold", type: "number", min: 0, max: 1, step: 0.05, title: ko ? "Goal 판정 점수 임계값" : "Decision Score Threshold", desc: ko ? "완료 수락 판정에 필요한 최소 점수(0~1)입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Minimum score threshold (0-1). (VS Code compatibility only — not applied in Desktop)", def: 0.75 },
+      { cat: "goal", key: "goal.maxVerifierFailures", type: "number", inert: true, min: 1, max: 99, step: 1, title: ko ? "최대 검증 실패 허용" : "Max Verifier Failures", desc: ko ? "검증 명령이 연속 실패할 수 있는 최대 횟수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max verifier failure count. (VS Code compatibility only — not applied in Desktop)", def: 99 },
+      { cat: "goal", key: "goal.maxVerifierOutputBytes", type: "number", inert: true, min: 1000, max: 1000000, step: 1000, title: ko ? "검증 출력 최대 바이트" : "Max Verifier Output Bytes", desc: ko ? "검증 명령 출력에서 수집할 최대 바이트 수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max bytes captured from verifier output. (VS Code compatibility only — not applied in Desktop)", def: 100000 },
+      { cat: "goal", key: "goal.decisionScoreThreshold", type: "number", inert: true, min: 0, max: 1, step: 0.05, title: ko ? "Goal 판정 점수 임계값" : "Decision Score Threshold", desc: ko ? "완료 수락 판정에 필요한 최소 점수(0~1)입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Minimum score threshold (0-1). (VS Code compatibility only — not applied in Desktop)", def: 0.75 },
 
       // 7) Plan · 모호성 게이트 · 병렬
       { cat: "plan", key: "plan.maxPhases", type: "number", min: 1, max: 99, step: 1, title: ko ? "Plan 최대 단계 수" : "Plan Max Phases", desc: ko ? "/plan-execute 분해 시 허용할 최대 단계 수입니다." : "Maximum phases in a plan.", def: 8 },
       { cat: "plan", key: "plan.phaseMaxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "단계별 최대 반복 횟수" : "Phase Max Iterations", desc: ko ? "각 계획 단계가 사용할 수 있는 최대 반복 횟수입니다." : "Max iterations per plan phase.", def: 40 },
-      { cat: "plan", key: "plan.planTokenBudget", type: "number", min: 1000, max: 10000000, step: 10000, title: ko ? "Plan 총 토큰 예산" : "Plan Token Budget", desc: ko ? "계획 실행 전체에 할당할 토큰 예산입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Total token budget for /plan-execute. (VS Code compatibility only — not applied in Desktop)", def: 200000 },
-      { cat: "plan", key: "plan.maxConsecutivePhasePauses", type: "number", min: 1, max: 99, step: 1, title: ko ? "최대 연속 단계 일시중지" : "Max Consecutive Phase Pauses", desc: ko ? "단계 일시중지가 연속 허용되는 최대 횟수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max consecutive paused phases. (VS Code compatibility only — not applied in Desktop)", def: 99 },
+      { cat: "plan", key: "plan.planTokenBudget", type: "number", inert: true, min: 1000, max: 10000000, step: 10000, title: ko ? "Plan 총 토큰 예산" : "Plan Token Budget", desc: ko ? "계획 실행 전체에 할당할 토큰 예산입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Total token budget for /plan-execute. (VS Code compatibility only — not applied in Desktop)", def: 200000 },
+      { cat: "plan", key: "plan.maxConsecutivePhasePauses", type: "number", inert: true, min: 1, max: 99, step: 1, title: ko ? "최대 연속 단계 일시중지" : "Max Consecutive Phase Pauses", desc: ko ? "단계 일시중지가 연속 허용되는 최대 횟수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max consecutive paused phases. (VS Code compatibility only — not applied in Desktop)", def: 99 },
       { cat: "plan", key: "plan.confirmDecomposition", type: "boolean", title: ko ? "분해 결과 확인 받기" : "Confirm Decomposition", desc: ko ? "계획 분해 후 실행 전 사용자 확인을 요청합니다." : "Ask confirmation after decomposing plan.", def: true },
-      { cat: "plan", key: "plan.decisionPolicy", type: "enum", choices: enums.planDecisionPolicy || ["auto", "ask", "always"], title: ko ? "Plan 의사결정 정책" : "Plan Decision Policy", desc: ko ? "단계 전환·결정 게이트 처리 정책입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Decision gate policy. (VS Code compatibility only — not applied in Desktop)", def: "auto" },
+      { cat: "plan", key: "plan.decisionPolicy", type: "enum", inert: true, choices: enums.planDecisionPolicy || ["auto", "ask", "always"], title: ko ? "Plan 의사결정 정책" : "Plan Decision Policy", desc: ko ? "단계 전환·결정 게이트 처리 정책입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Decision gate policy. (VS Code compatibility only — not applied in Desktop)", def: "auto" },
       { cat: "plan", key: "plan.llmDecomposition", type: "boolean", title: ko ? "LLM 기반 계획 분해" : "LLM Decomposition", desc: ko ? "목표를 LLM 으로 단계별 작업으로 자동 분해합니다." : "Use LLM to decompose objectives.", def: true },
-      { cat: "plan", key: "plan.noToolRetryAttempts", type: "number", min: 0, max: 99, step: 1, title: ko ? "도구 미호출 재시도 횟수" : "No-Tool Retry Attempts", desc: ko ? "실행 단계에서 도구 호출이 없을 때 재시도할 횟수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Retries when phase makes no tool calls. (VS Code compatibility only — not applied in Desktop)", def: 10 },
-      { cat: "plan", key: "plan.decomposeMaxIterations", type: "number", min: 1, max: 99, step: 1, title: ko ? "분해 최대 반복 횟수" : "Decompose Max Iterations", desc: ko ? "계획 분해 과정에서 허용할 최대 반복 수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max iterations for decomposition. (VS Code compatibility only — not applied in Desktop)", def: 50 },
-      { cat: "plan", key: "plan.graphTraceEvents", type: "boolean", title: ko ? "계획 그래프 트레이스 이벤트" : "Graph Trace Events", desc: ko ? "계획 그래프 노드 전이 이벤트를 기록·표시합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Emit plan graph trace events. (VS Code compatibility only — not applied in Desktop)", def: true },
-      { cat: "plan", key: "planFirst.planPath", type: "string", title: ko ? "기본 계획 파일 경로" : "Plan-First File Path", desc: ko ? "Plan-First 워크플로에서 읽고 쓸 계획 문서 경로입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Default plan markdown file path. (VS Code compatibility only — not applied in Desktop)", def: "plan/current-plan.md" },
-      { cat: "plan", key: "ambiguityGate.enabled", type: "boolean", title: ko ? "모호성 게이트 활성화" : "Enable Ambiguity Gate", desc: ko ? "요구가 모호할 때 실행 전 명확화 질문을 수행합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Detect ambiguous goals before running. (VS Code compatibility only — not applied in Desktop)", def: true },
-      { cat: "plan", key: "ambiguityGate.threshold", type: "number", min: 0, max: 1, step: 0.05, title: ko ? "모호성 게이트 임계값" : "Ambiguity Threshold", desc: ko ? "이 점수 이상으로 모호하면 명확화를 요청합니다(0~1). (VS Code 호환 전용 · 데스크톱 미적용)" : "Ambiguity trigger threshold. (VS Code compatibility only — not applied in Desktop)", def: 0.4 },
-      { cat: "plan", key: "ambiguityGate.maxRounds", type: "number", min: 1, max: 99, step: 1, title: ko ? "모호성 인터뷰 최대 라운드" : "Ambiguity Max Rounds", desc: ko ? "대화형 명확화 질문 최대 횟수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max clarification rounds. (VS Code compatibility only — not applied in Desktop)", def: 6 },
-      { cat: "plan", key: "ambiguityGate.autonomousMaxRounds", type: "number", min: 1, max: 99, step: 1, title: ko ? "자율 인터뷰 최대 라운드" : "Autonomous Max Rounds", desc: ko ? "자율 모드에서 수행하는 최대 명확화 라운드입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max autonomous interview rounds. (VS Code compatibility only — not applied in Desktop)", def: 6 },
+      { cat: "plan", key: "plan.noToolRetryAttempts", type: "number", inert: true, min: 0, max: 99, step: 1, title: ko ? "도구 미호출 재시도 횟수" : "No-Tool Retry Attempts", desc: ko ? "실행 단계에서 도구 호출이 없을 때 재시도할 횟수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Retries when phase makes no tool calls. (VS Code compatibility only — not applied in Desktop)", def: 10 },
+      { cat: "plan", key: "plan.decomposeMaxIterations", type: "number", inert: true, min: 1, max: 99, step: 1, title: ko ? "분해 최대 반복 횟수" : "Decompose Max Iterations", desc: ko ? "계획 분해 과정에서 허용할 최대 반복 수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max iterations for decomposition. (VS Code compatibility only — not applied in Desktop)", def: 50 },
+      { cat: "plan", key: "plan.graphTraceEvents", type: "boolean", inert: true, title: ko ? "계획 그래프 트레이스 이벤트" : "Graph Trace Events", desc: ko ? "계획 그래프 노드 전이 이벤트를 기록·표시합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Emit plan graph trace events. (VS Code compatibility only — not applied in Desktop)", def: true },
+      { cat: "plan", key: "planFirst.planPath", type: "string", inert: true, title: ko ? "기본 계획 파일 경로" : "Plan-First File Path", desc: ko ? "Plan-First 워크플로에서 읽고 쓸 계획 문서 경로입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Default plan markdown file path. (VS Code compatibility only — not applied in Desktop)", def: "plan/current-plan.md" },
+      { cat: "plan", key: "ambiguityGate.enabled", type: "boolean", inert: true, title: ko ? "모호성 게이트 활성화" : "Enable Ambiguity Gate", desc: ko ? "요구가 모호할 때 실행 전 명확화 질문을 수행합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Detect ambiguous goals before running. (VS Code compatibility only — not applied in Desktop)", def: true },
+      { cat: "plan", key: "ambiguityGate.threshold", type: "number", inert: true, min: 0, max: 1, step: 0.05, title: ko ? "모호성 게이트 임계값" : "Ambiguity Threshold", desc: ko ? "이 점수 이상으로 모호하면 명확화를 요청합니다(0~1). (VS Code 호환 전용 · 데스크톱 미적용)" : "Ambiguity trigger threshold. (VS Code compatibility only — not applied in Desktop)", def: 0.4 },
+      { cat: "plan", key: "ambiguityGate.maxRounds", type: "number", inert: true, min: 1, max: 99, step: 1, title: ko ? "모호성 인터뷰 최대 라운드" : "Ambiguity Max Rounds", desc: ko ? "대화형 명확화 질문 최대 횟수입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max clarification rounds. (VS Code compatibility only — not applied in Desktop)", def: 6 },
+      { cat: "plan", key: "ambiguityGate.autonomousMaxRounds", type: "number", inert: true, min: 1, max: 99, step: 1, title: ko ? "자율 인터뷰 최대 라운드" : "Autonomous Max Rounds", desc: ko ? "자율 모드에서 수행하는 최대 명확화 라운드입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max autonomous interview rounds. (VS Code compatibility only — not applied in Desktop)", def: 6 },
       { cat: "plan", key: "backgroundTasks.defaultConcurrency", type: "number", min: 1, max: 16, step: 1, title: ko ? "백그라운드 작업 기본 동시성" : "Background Concurrency", desc: ko ? "동시에 실행할 수 있는 백그라운드 워커 수입니다." : "Default background task concurrency.", def: 2 },
       { cat: "plan", key: "parallelAgents.allowNonGit", type: "boolean", title: ko ? "비-Git 폴더에서도 병렬 에이전트 허용" : "Allow Non-Git Parallel Agents", desc: ko ? "Git 저장소가 아닌 작업공간에서도 병렬 에이전트를 허용합니다." : "Allow parallel agents outside git repos.", def: true },
-      { cat: "plan", key: "multiEdit.enabled", type: "boolean", title: ko ? "Multi-Edit 모드 활성화" : "Enable Multi-Edit", desc: ko ? "병렬 다중 에이전트 편집(multi-edit)을 활성화합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Enable parallel multi-edit. (VS Code compatibility only — not applied in Desktop)", def: false },
+      { cat: "plan", key: "multiEdit.enabled", type: "boolean", inert: true, title: ko ? "Multi-Edit 모드 활성화" : "Enable Multi-Edit", desc: ko ? "병렬 다중 에이전트 편집(multi-edit)을 활성화합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Enable parallel multi-edit. (VS Code compatibility only — not applied in Desktop)", def: false },
       { cat: "plan", key: "multiEdit.maxAgents", type: "number", min: 1, max: 16, step: 1, title: ko ? "Multi-Edit 최대 에이전트 수" : "Multi-Edit Max Agents", desc: ko ? "병렬 편집 시 동시에 띄울 최대 하위 에이전트 수입니다." : "Max concurrent multi-edit agents.", def: 2 },
-      { cat: "plan", key: "multiEdit.maxConsecutiveAgentFailures", type: "number", min: 1, max: 99, step: 1, title: ko ? "Multi-Edit 최대 연속 실패" : "Max Consecutive Agent Failures", desc: ko ? "하위 에이전트 연속 실패 허용 한도입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max consecutive agent failures. (VS Code compatibility only — not applied in Desktop)", def: 3 },
+      { cat: "plan", key: "multiEdit.maxConsecutiveAgentFailures", type: "number", inert: true, min: 1, max: 99, step: 1, title: ko ? "Multi-Edit 최대 연속 실패" : "Max Consecutive Agent Failures", desc: ko ? "하위 에이전트 연속 실패 허용 한도입니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Max consecutive agent failures. (VS Code compatibility only — not applied in Desktop)", def: 3 },
 
       // 8) 훅 · Think 예산
       { cat: "hooks", key: "hooks.timeoutMs", type: "number", min: 100, max: 600000, step: 1000, title: ko ? "훅 실행 타임아웃 (ms)" : "Hooks Timeout (ms)", desc: ko ? "라이프사이클 훅 명령의 최대 실행 시간(ms)입니다." : "Lifecycle hook timeout in ms.", def: 30000 },
@@ -868,7 +870,7 @@
       { cat: "mcp", key: "integrations.plugins.enabled", type: "boolean", title: ko ? "플러그인 통합 활성화" : "Enable Plugins", desc: ko ? "사용자 정의 플러그인 매니페스트 및 도구를 로드합니다." : "Enable plugin loader.", def: true },
       { cat: "mcp", key: "integrations.claudeCompat.autoLoadGlobalPlugins", type: "boolean", title: ko ? "전역 Claude 플러그인·MCP 자동 로드 (~/.claude)" : "Auto-load Global Claude Plugins & MCP (~/.claude)", desc: ko ? "사용자 홈(~/.claude/plugins, ~/.claude.json)의 Claude Code 플러그인·스킬·MCP를 모든 작업공간에서 자동 활성화합니다. 끄면 로컬(.claude/, .mcp.json)만 로드해 시작 속도와 토큰 사용량을 줄입니다." : "Automatically load global ~/.claude plugins, skills, and MCP servers in every workspace. Keep off for faster startup and smaller prompts.", def: false },
       { cat: "mcp", key: "integrations.webSearch.enabled", type: "boolean", title: ko ? "웹 검색(web_search) 활성화" : "Enable Web Search", desc: ko ? "에이전트의 web_search 도구 사용을 허용합니다." : "Allow web_search tool.", def: true },
-      { cat: "mcp", key: "integrations.github.enabled", type: "boolean", title: ko ? "GitHub 통합 활성화" : "Enable GitHub Integration", desc: ko ? "GitHub 연동 기능을 활성화합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Enable GitHub integration. (VS Code compatibility only — not applied in Desktop)", def: true },
+      { cat: "mcp", key: "integrations.github.enabled", type: "boolean", inert: true, title: ko ? "GitHub 통합 활성화" : "Enable GitHub Integration", desc: ko ? "GitHub 연동 기능을 활성화합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Enable GitHub integration. (VS Code compatibility only — not applied in Desktop)", def: true },
 
       // 10) Second Brain · 스킬
       { cat: "brain", key: "secondBrain.enabled", type: "boolean", title: ko ? "Second Brain 활성화" : "Enable Second Brain", desc: ko ? "Obsidian / OKF 볼트 연동 및 개념 노트 기능을 켭니다." : "Enable Second Brain vault.", def: false },
@@ -879,8 +881,11 @@
       { cat: "brain", key: "secondBrain.compile.extractEntities", type: "boolean", title: ko ? "컴파일 시 엔티티 자동 추출" : "Compile Extract Entities", desc: ko ? "OpenKbCompiler 컴파일 시 엔티티 추출을 활성화합니다." : "Extract entities during KB compilation.", def: false },
       { cat: "brain", key: "secondBrain.obsidian.writeObsidianConfig", type: "boolean", title: ko ? "Obsidian 설정 파일 기록" : "Write Obsidian Config", desc: ko ? "볼트 초기화 시 .obsidian 설정을 함께 기록합니다." : "Write Obsidian config metadata.", def: true },
       { cat: "brain", key: "skills.paths", type: "stringArray", title: ko ? "추가 스킬 경로 목록 (skills.paths)" : "Skill Paths (skills.paths)", desc: ko ? "한 줄에 하나씩 SKILL.md 파일 또는 스킬 폴더 경로를 입력합니다." : "One skill file/directory path per line.", def: [] },
-      { cat: "brain", key: "skills.gstack.upgradeEnabled", type: "boolean", title: ko ? "gstack 스킬 업그레이드 허용" : "gstack Upgrade Enabled", desc: ko ? "번들 gstack 워크플로 스킬 업그레이드 확인을 허용합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Allow gstack skill upgrades. (VS Code compatibility only — not applied in Desktop)", def: true }
+      { cat: "brain", key: "skills.gstack.upgradeEnabled", type: "boolean", inert: true, title: ko ? "gstack 스킬 업그레이드 허용" : "gstack Upgrade Enabled", desc: ko ? "번들 gstack 워크플로 스킬 업그레이드 확인을 허용합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Allow gstack skill upgrades. (VS Code compatibility only — not applied in Desktop)", def: true }
     ];
+    // plan/09 D-1: 엔진이 한 곳도 읽지 않는 설정(`inert: true`)은 편집기에서 숨긴다 — 켜 두면 동작할 것처럼 보이는데
+    // 아무 일도 하지 않기 때문이다. 이미 저장된 값은 건드리지 않는다(저장은 바뀐 항목만 보낸다).
+    var SCHEMA = SCHEMA_ALL.filter(function (spec) { return !spec.inert; });
 
     // 현재 값 상태 맵 (UI와 JSON 편집기 간 단일 진실 원천)
     var state = {};
@@ -1123,6 +1128,8 @@
       // 스키마 외 알 수 없는 키 및 타입 불일치 거부 (BUG-032)
       var knownExact = { activeProfile: true, activeProfileId: true, mcpServers: true, recentWorkspaces: true, theme: true };
       SCHEMA.forEach(function (spec) { knownExact[spec.key] = true; });
+      // 숨긴(inert) 설정도 이미 저장돼 있을 수 있다 — 가져오기에서 "알 수 없는 키"로 거부하지 않는다.
+      SCHEMA_ALL.forEach(function (spec) { if (spec.inert) knownExact[spec.key] = true; });
       function collectLeafKeys(obj, prefix, out) {
         if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
         Object.keys(obj).forEach(function (k) {
@@ -1200,6 +1207,13 @@
         if (spec.min !== undefined) num.min = String(spec.min);
         if (spec.max !== undefined) num.max = String(spec.max);
         num.value = (state[spec.key] !== undefined && state[spec.key] !== "") ? String(state[spec.key]) : "";
+        // 다시 그려도(분류 이동 · 저장 실패 후 이동) 잘못된 값 표시가 남게 한다 (39차 QA BUG-004).
+        var initialProblem = numberProblem(spec, state[spec.key]);
+        if (initialProblem) {
+          num.style.borderColor = "#e5534b";
+          num.title = initialProblem;
+          num.setAttribute("aria-invalid", "true");
+        }
         num.addEventListener("input", function () {
           var t = num.value.trim();
           // 빈 칸을 Number("") = 0 으로 저장하면 사용자가 지운 값이 조용히 0 이 된다
@@ -1213,6 +1227,8 @@
           var problem = numberProblem(spec, state[spec.key]);
           num.style.borderColor = problem ? "#e5534b" : "";
           num.title = problem || "";
+          if (problem) num.setAttribute("aria-invalid", "true");
+          else num.removeAttribute("aria-invalid");
           syncMod();
         });
         wrap.appendChild(num);
@@ -1849,7 +1865,7 @@
           var catObj = CATEGORIES.filter(function (c) { return c.id === spec.cat; })[0];
           content.appendChild(el("div", { class: "connect-vsc-group-title" }, catObj ? catObj.label : spec.cat));
         }
-        var card = el("div", { class: "connect-vsc-item" });
+        var card = el("div", { class: "connect-vsc-item", "data-setting-key": spec.key });
         var top = el("div", { class: "connect-vsc-item-head" });
         var titleWrap = el("div", { class: "connect-vsc-item-title" });
         titleWrap.appendChild(el("span", {}, spec.title));
@@ -1942,9 +1958,34 @@
     // ── 하단 고정 저장 바 ──
     var footer = el("div", { class: "connect-vsc-footer" });
     statusEl = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
+    var footerStatusEl = statusEl;
     var actions = el("div", { class: "connect-desktop-actions", style: "margin-top:0" });
     var cancel = el("button", { type: "button" }, TEXT.cancel);
     cancel.addEventListener("click", requestClose);
+
+    /* 저장이 막혔을 때 그 칸을 보이게 하고 포커스한다 — 아래쪽 칸의 빨간 테두리만으로는 왜 저장이 안 되는지
+       알 수 없었다 (39차 QA BUG-004). 지금 분류 · 검색 · 기본 보기에서 가려져 있으면 전체 고급 보기로 연다. */
+    function revealSetting(key) {
+      if (!key) return;
+      var sel = '[data-setting-key="' + String(key).replace(/["\\]/g, "\\$&") + '"]';
+      var card = content.querySelector(sel);
+      if (!card) {
+        activeCat = "all";
+        searchIn.value = "";
+        if (!showAdvanced) {
+          showAdvanced = true;
+          syncAdvancedToggle();
+        }
+        renderList();
+        card = content.querySelector(sel);
+      }
+      if (!card) return;
+      if (card.scrollIntoView) card.scrollIntoView({ block: "center" });
+      var input = card.querySelector("input, textarea, select");
+      if (input) {
+        try { input.focus({ preventScroll: true }); } catch (_) { input.focus(); }
+      }
+    }
     var save = el("button", { type: "button", class: "primary" }, ko ? "전체 설정 저장" : "Save All Settings");
     save.addEventListener("click", function () {
       if (jsonMode) {
@@ -1957,14 +1998,23 @@
       }
       // 숫자 칸 검사 — 입력칸의 min/max 속성은 브라우저가 저장을 막지 않는다.
       var problems = [];
+      var firstBadKey = null;
       SCHEMA.forEach(function (spec) {
         if (spec.type !== "number") return;
         var why = numberProblem(spec, state[spec.key]);
-        if (why) problems.push((spec.title || spec.key) + " — " + why);
+        if (why) {
+          problems.push((spec.title || spec.key) + " — " + why);
+          if (!firstBadKey) firstBadKey = spec.key;
+        }
       });
-      Object.keys(invalidJson).forEach(function (key) { problems.push(key + " — " + invalidJson[key]); });
+      Object.keys(invalidJson).forEach(function (key) {
+        problems.push(key + " — " + invalidJson[key]);
+        if (!firstBadKey) firstBadKey = key;
+      });
       if (problems.length) {
+        statusEl = footerStatusEl;
         setStatus((ko ? "저장하지 않았습니다. 값을 확인하세요: " : "Not saved. Check: ") + problems.slice(0, 3).join(" / ") + (problems.length > 3 ? " …" : ""), true);
+        revealSetting(firstBadKey);
         return;
       }
       var message = settingsSaveMessage(SCHEMA, openedValues, state, workspaceTyped && state.workspace !== openedWorkspace);
@@ -2029,6 +2079,9 @@
     if (!modal) return;
     var save = modal.querySelector(".connect-desktop-actions .primary");
     if (save) save.disabled = false;
+    // H-5: 가져오기 확인 창(`confirmImport`)은 위험 가져오기에서 확인 단추가 `.primary` 가 아니라(`danger`)
+    // 거부된 뒤에도 영구 비활성으로 남았다 — 결과가 돌아오면 이 창의 모든 단추를 다시 켠다.
+    Array.prototype.forEach.call(modal.querySelectorAll(".connect-desktop-actions button"), function (b) { b.disabled = false; });
     if (rejected.length) {
       closingAfterSettingsSave = false;
       setStatus(TEXT.rejected + rejected.join(", "), true);

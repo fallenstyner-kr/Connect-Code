@@ -53,7 +53,8 @@ impl ProbeResult {
 
     /// 설정 모델이 목록에 없는지 — 원본 `modelNotInList` 경고.
     pub fn model_not_in_list(&self, model: &str) -> bool {
-        self.reachable && !model.is_empty() && !self.models.iter().any(|m| m == model)
+        // 목록이 비어 있으면(모델 목록을 알려 주지 않는 서버) 판단할 근거가 없다 — 경고하지 않는다.
+        self.reachable && !model.is_empty() && !self.models.is_empty() && !self.models.iter().any(|m| m == model)
     }
 }
 
@@ -148,6 +149,15 @@ pub fn doctor_text_summary(out: &Value) -> String {
         "preSendGate: {}\n",
         out["preSendGate"].as_str().unwrap_or("")
     ));
+    if let Some(a) = out.get("toolAvailability").filter(|a| a.is_object()) {
+        let yn = |k: &str| if a[k].as_bool().unwrap_or(false) { "available" } else { "not available" };
+        text.push_str(&format!(
+            "tools: lsp {} · ast-grep {} · web search {}\n",
+            yn("lsp"),
+            yn("astGrep"),
+            if a["webSearch"].as_bool().unwrap_or(false) { "on" } else { "off" },
+        ));
+    }
     text
 }
 
@@ -225,6 +235,14 @@ mod tests {
     fn pre_send_gate_blocked_when_not() {
         assert_eq!(http_unreachable().pre_send_gate(), "blocked");
         assert_eq!(net_unreachable().pre_send_gate(), "blocked");
+    }
+
+    /// U-4: 서버가 모델 목록을 비워 주면 판단 근거가 없다 — 경고도, 실패도 아니다.
+    #[test]
+    fn empty_model_list_is_not_a_model_not_in_list_warning() {
+        let mut p = reachable_probe();
+        p.models.clear();
+        assert!(!p.model_not_in_list("gpt-4"));
     }
 
     #[test]

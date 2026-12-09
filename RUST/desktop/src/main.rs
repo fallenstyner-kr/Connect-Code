@@ -208,8 +208,13 @@ fn confirm_dialog(owner: isize, text: &str) -> bool {
     const YES_NO: u32 = 0x4;
     const WARNING: u32 = 0x30;
     const DEFAULT_SECOND: u32 = 0x100;
+    const SET_FOREGROUND: u32 = 0x10000;
+    const TOPMOST: u32 = 0x40000;
     const YES: i32 = 6;
-    message_box(owner, text, YES_NO | WARNING | DEFAULT_SECOND) == YES
+    // H-3: IDE 브리지(`--bridge vscode|vs2022`)는 소유 창이 없다(`owner == 0`) — 그대로 띄우면 확인 창이 IDE 창
+    // 뒤에 숨어 아무도 못 보고 대화가 멈춘 것처럼 보였다. 소유 창이 없을 때는 맨 앞으로 올린다.
+    let front = if owner == 0 { SET_FOREGROUND | TOPMOST } else { 0 };
+    message_box(owner, text, YES_NO | WARNING | DEFAULT_SECOND | front) == YES
 }
 
 #[cfg(target_os = "windows")]
@@ -224,10 +229,12 @@ fn message_box(owner: isize, text: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(owner, text.as_ptr(), caption.as_ptr(), flags) }
 }
 
+/// 이 플랫폼에는 기본 확인 창이 없다. 예전에는 무조건 "예"(6)를 돌려줘 비신뢰 MCP 서버 승인 같은 확인이 자동으로
+/// 통과됐다(H-3) — 이제 "아니요"(7)로 닫는다(안전한 쪽). 정보 창(오류 알림)은 반환값을 쓰지 않으므로 영향이 없다.
 #[cfg(not(target_os = "windows"))]
 fn message_box(_owner: isize, text: &str, _flags: u32) -> i32 {
-    eprintln!("{text}");
-    6
+    eprintln!("{text}\n  (이 플랫폼에는 확인 창이 없어 '아니요'로 처리했습니다 / no native dialog here — treated as No)");
+    7
 }
 
 /// 앱 화면의 주소. 이 밖의 페이지는 화면에 열지 않고, 호스트에 아무것도 시킬 수 없다 —
@@ -292,6 +299,74 @@ fn may_leave_workspace(ctx: &Ctx) -> bool {
     )
 }
 
+/// MCP 대시보드가 그릴 내용 — 설정 파일 서버에 작업 폴더의 `.mcp.json` · Claude 호환 서버와 실시간 연결 상태(`live`)를
+/// 함께 싣는다. 저장 · 토글 · 삭제 뒤에도 같은 모양으로 다시 그려야 한다 — 예전에는 그 셋이 설정 파일 서버만 담은 보기를
+/// 돌려줘, 변경 직후 `.mcp.json` 서버와 연결 상태 표시가 화면에서 사라졌다(B-4).
+fn mcp_dashboard_view(ctx: &Ctx) -> Value {
+    let mut view = mcp_brain::mcp_view_with_workspace(&ctx.config_file, Some(&ctx.workspace));
+    view["live"] = Value::Array(ctx.mcp_host.get().map(|h| h.snapshot()).unwrap_or_default());
+    view
+}
+
+/// 설정을 적용한 뒤의 공통 후처리 — `desktop:saveSettings` 와 `desktop:importSettings`(M-5)가 함께 쓴다.
+/// 예전에는 가져오기가 이 후처리(작업 폴더 전환 · 엔진 UI 언어 · 웜 엔진 재시작 · 언어 번들 갱신)를 건너뛰어,
+/// 가져온 `workspace` · `language` 가 화면에 반영되지 않았다.
+fn after_settings_applied(ctx_w: &mut Ctx, proxy_w: &tao::event_loop::EventLoopProxy<Cmd>, applied: &[String], rejected: &[String]) {
+    sync_engine_ui_language(&ctx_w.config_file);
+    if applied.iter().any(|k| k == "workspace") {
+        if let Some(new_ws) = read_config_json(&ctx_w.config_file)["workspace"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        {
+            if new_ws != ctx_w.workspace {
+                // DL-06(코드감사 2026-12-01): 사이드바 폴더 전환(`after_workspace_switch`)과
+                // 달리 이 분기는 `pending_queue`/`stop_epoch`를 그대로 두고, 열려 있던
+                // 미저장 편집기도 닫지 않고, 새 작업공간의 입력 초안도 복원하지 않았다 —
+                // 단일 함수로 통합해 둘 다 같은 안전장치를 쓰게 한다.
+                after_workspace_switch(ctx_w, proxy_w, new_ws);
+            }
+        }
+    }
+    // UI 표시 전용 키(language, outputVisibility.*) 이외의 런타임/연결/키 설정 변경 시 웜 데몬 재기동 (BUG-024).
+    let needs_engine_reload = applied.iter().any(|k| {
+        k != "language" && !k.starts_with("outputVisibility.") && k != "workspace"
+    });
+    if needs_engine_reload && !engine_is_generating(&ctx_w) {
+        shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
+    } else if needs_engine_reload {
+        // 37차 QA BUG-1210-001: 생성 중엔 엔진을 끄지 않는다 — 엔진이 답을 마친 뒤 바뀐 설정 파일을
+        // 다시 읽는다. 저장이 지금 답에는 쓰이지 않는다는 것을 알린다.
+        let _ = eval_message(proxy_w, &notice(
+            &tr!("지금 답이 끝난 뒤 다음 지시부터 적용됩니다.", "This applies from the next instruction, after the current answer finishes."),
+            &tr!("설정", "Settings"),
+            "info",
+        ));
+    }
+    let _ = eval_call(
+        proxy_w,
+        "window.__connectDesktop && window.__connectDesktop.settingsSaved",
+        &serde_json::json!({ "applied": applied, "rejected": rejected }),
+    );
+    // UI 언어가 바뀌면 재시작 없이 화면 문구를 새 언어로 다시 받는다 (`i18n:get` → `i18n:update`).
+    if applied.iter().any(|k| k == "language") {
+        let _ = eval_call(
+            proxy_w,
+            "(function (l) { if (l) { window.__connectLocale = l; } else { delete window.__connectLocale; } if (window.ConnectMessaging) { window.ConnectMessaging.post('i18n:get'); } })",
+            &configured_ui_locale(&ctx_w.config_file).map(Value::from).unwrap_or(Value::Null),
+        );
+    }
+    // 출력 표시 옵션을 즉시 반영하고, 헤더(모드 · 모델)와 좌측 파일 탐색기 갱신은 백그라운드로 오프로드해 IPC 워커 블로킹을 막는다.
+    let _ = eval_message(proxy_w, &output_visibility_message(&ctx_w.config_file));
+    let ctx_save = ctx_w.clone();
+    let proxy_save = proxy_w.clone();
+    thread::spawn(move || {
+        send_header(&ctx_save, &proxy_save);
+        spawn_workspace_tree(&ctx_save, &proxy_save);
+    });
+}
+
 /// 작업 폴더를 바꾼 뒤의 화면 · 엔진 상태 갱신.
 fn after_workspace_switch(ctx: &mut Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>, new_ws: String) {
     // DL-06(코드감사 2026-12-01): 이전엔 전환 시 `pending_queue`를 비우지 않아, 작업공간 A에서
@@ -340,7 +415,10 @@ fn after_workspace_switch(ctx: &mut Ctx, proxy: &tao::event_loop::EventLoopProxy
     sync_api_key_secret(&ctx.config_file, &ctx.workspace);
     let _ = proxy.send_event(Cmd::SetTitle(format!("Connect Code — {}", ctx.workspace)));
     spawn_workspace_tree(ctx, proxy);
-    send_header(ctx, proxy);
+    // H-2: `send_header` 는 엔진 `models` 를 불러 최대 20초 걸린다 — 직접 부르면 서버가 꺼져 있을 때 이 IPC 워커가
+    // 그동안 멈춰 중지 · 승인 · 대화 복원까지 밀렸다. 백그라운드로 돌리고 대화 전환은 바로 끝낸다
+    // (헤더 `init` 은 대화를 지우지 않으므로 복원 뒤에 와도 된다).
+    spawn_send_header(ctx, proxy);
     let _ = eval_call(
         proxy,
         "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.updateUndoStatus",
@@ -360,6 +438,12 @@ fn after_workspace_switch(ctx: &mut Ctx, proxy: &tao::event_loop::EventLoopProxy
         proxy,
         &notice(&tr!("작업 폴더를 변경했습니다: {}", "Work folder changed: {}", ctx.workspace), &tr!("작업 폴더", "Work folder"), "info"),
     );
+    // M-5: 로컬 A2A 서버는 작업 폴더의 `agents_config.json` 을 따른다 — 어느 경로로 폴더를 바꿨든(사이드바 ·
+    // 설정 저장 · 가져오기) 새 폴더 기준으로 다시 맞춘다. 예전에는 설정 저장 경로만 이 동기화를 했다.
+    let st = connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(&ctx.config_file))).ok();
+    let am_cfg = connect_engine::agent_manager::load_agents_config(std::path::Path::new(&ctx.workspace), st.as_ref());
+    let am_cfg = approved_a2a_config(am_cfg, &ctx.workspace, &ctx.config_file);
+    let _ = sync_local_a2a_server(&ctx.local_a2a, &am_cfg, &ctx.workspace);
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -1512,6 +1596,14 @@ fn handle_normal_ipc(
                 // 중단된 실행이 아니므로 흔적 복구와 입력 복원은 하지 않는다.
                 replay_live_turn(&ctx_w, &proxy_w);
             } else {
+                // 39차 QA BUG-007: 실행 중 앱이 강제로 끝나 답 없이 남은 차례를 `[중단됨]` 답으로 닫는다 —
+                // 다시 열면 마지막 지시만 남아 무슨 일이 있었는지 알 수 없었고, 다음 요청이 `user,user` 가 됐다.
+                // 이 창의 엔진이 쉬고 있고(위 분기) 이 창이 작업 폴더를 잡았을 때만 — 다른 창이 실행 중일 수 있다.
+                let sf = desktop_session_file(&ctx_w.workspace);
+                connect_engine::session::recover_interrupted_turns(&sf);
+                if claim_workspace_lock(&sf) {
+                    connect_engine::session::close_unfinished_turn(&sf);
+                }
                 // 지난 대화를 다시 그린다 (원본 `restoreMessages`).
                 let restored = restored_messages(&ctx_w.workspace);
                 if !restored.is_empty() {
@@ -1650,66 +1742,7 @@ fn handle_normal_ipc(
         // Desktop 설정 편집 화면의 저장.
         "desktop:saveSettings" => {
             let (applied, rejected) = save_settings(&ctx_w.config_file, &ctx_w.workspace, &m);
-            sync_engine_ui_language(&ctx_w.config_file);
-            if applied.iter().any(|k| k == "workspace") {
-                if let Some(new_ws) = read_config_json(&ctx_w.config_file)["workspace"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                {
-                    if new_ws != ctx_w.workspace {
-                        // DL-06(코드감사 2026-12-01): 사이드바 폴더 전환(`after_workspace_switch`)과
-                        // 달리 이 분기는 `pending_queue`/`stop_epoch`를 그대로 두고, 열려 있던
-                        // 미저장 편집기도 닫지 않고, 새 작업공간의 입력 초안도 복원하지 않았다 —
-                        // 단일 함수로 통합해 둘 다 같은 안전장치를 쓰게 한다.
-                        after_workspace_switch(ctx_w, &proxy_w, new_ws);
-                        let st = connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(&ctx_w.config_file))).ok();
-                        let am_cfg = connect_engine::agent_manager::load_agents_config(
-                            std::path::Path::new(&ctx_w.workspace),
-                            st.as_ref(),
-                        );
-                        let am_cfg = approved_a2a_config(am_cfg, &ctx_w.workspace, &ctx_w.config_file);
-                        let _ = sync_local_a2a_server(&ctx_w.local_a2a, &am_cfg, &ctx_w.workspace);
-                    }
-                }
-            }
-            // UI 표시 전용 키(language, outputVisibility.*) 이외의 런타임/연결/키 설정 변경 시 웜 데몬 재기동 (BUG-024).
-            let needs_engine_reload = applied.iter().any(|k| {
-                k != "language" && !k.starts_with("outputVisibility.") && k != "workspace"
-            });
-            if needs_engine_reload && !engine_is_generating(&ctx_w) {
-                shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
-            } else if needs_engine_reload {
-                // 37차 QA BUG-1210-001: 생성 중엔 엔진을 끄지 않는다 — 엔진이 답을 마친 뒤 바뀐 설정 파일을
-                // 다시 읽는다. 저장이 지금 답에는 쓰이지 않는다는 것을 알린다.
-                let _ = eval_message(&proxy_w, &notice(
-                    &tr!("지금 답이 끝난 뒤 다음 지시부터 적용됩니다.", "This applies from the next instruction, after the current answer finishes."),
-                    &tr!("설정", "Settings"),
-                    "info",
-                ));
-            }
-            let _ = eval_call(
-                &proxy_w,
-                "window.__connectDesktop && window.__connectDesktop.settingsSaved",
-                &serde_json::json!({ "applied": applied, "rejected": rejected }),
-            );
-            // UI 언어가 바뀌면 재시작 없이 화면 문구를 새 언어로 다시 받는다 (`i18n:get` → `i18n:update`).
-            if applied.iter().any(|k| k == "language") {
-                let _ = eval_call(
-                    &proxy_w,
-                    "(function (l) { if (l) { window.__connectLocale = l; } else { delete window.__connectLocale; } if (window.ConnectMessaging) { window.ConnectMessaging.post('i18n:get'); } })",
-                    &configured_ui_locale(&ctx_w.config_file).map(Value::from).unwrap_or(Value::Null),
-                );
-            }
-            // 출력 표시 옵션을 즉시 반영하고, 헤더(모드 · 모델)와 좌측 파일 탐색기 갱신은 백그라운드로 오프로드해 IPC 워커 블로킹을 막는다.
-            let _ = eval_message(&proxy_w, &output_visibility_message(&ctx_w.config_file));
-            let ctx_save = ctx_w.clone();
-            let proxy_save = proxy_w.clone();
-            thread::spawn(move || {
-                send_header(&ctx_save, &proxy_save);
-                spawn_workspace_tree(&ctx_save, &proxy_save);
-            });
+            after_settings_applied(ctx_w, &proxy_w, &applied, &rejected);
         }
 
         // 웹뷰의 i18n:get 요청 응답 (언어 변경 직후 즉시 새 번들 · 로캘 전달).
@@ -1751,14 +1784,8 @@ fn handle_normal_ipc(
             }
             match import_settings_json(&ctx_w.config_file, &ctx_w.workspace, raw) {
                 Ok((applied, rejected)) => {
-                    let _ = eval_call(
-                        &proxy_w,
-                        "window.__connectDesktop && window.__connectDesktop.settingsSaved",
-                        &serde_json::json!({ "applied": applied, "rejected": rejected }),
-                    );
-                    // D-7(QA 3차): 모델 조회는 IPC 워커 밖에서.
-                    spawn_send_header(&ctx_w, &proxy_w);
-                    let _ = eval_message(&proxy_w, &output_visibility_message(&ctx_w.config_file));
+                    // M-5: 저장과 같은 후처리(작업 폴더 전환 · 엔진 UI 언어 · 웜 엔진 재시작 · 언어 번들 · 헤더).
+                    after_settings_applied(ctx_w, &proxy_w, &applied, &rejected);
                     let _ = eval_message(
                         &proxy_w,
                         &notice(&tr!("설정을 가져왔습니다 ({}개 항목 적용).", "Settings imported ({} item(s) applied).", applied.len()), &tr!("설정", "Settings"), "info"),
@@ -2592,18 +2619,22 @@ fn handle_normal_ipc(
                 }
                 Err(e) => {
                     let _ = eval_message(&proxy_w, &notice(&e, &tr!("프롬프트 라이브러리", "Prompt Library"), "warning"));
+                    // 화면은 이미 낙관적으로 바뀌어 있다 — 디스크에 남은 목록으로 되돌린다.
+                    let _ = eval_call(
+                        &proxy_w,
+                        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.setPromptLibrary",
+                        &diff_undo::prompt_library_view(&ctx_w.config_file),
+                    );
                 }
             }
         }
 
         // C-1: MCP 서버 대시보드
         "desktop:getMcpView" => {
-            let mut view = mcp_brain::mcp_view_with_workspace(&ctx_w.config_file, Some(&ctx_w.workspace));
-            view["live"] = Value::Array(ctx_w.mcp_host.get().map(|h| h.snapshot()).unwrap_or_default());
             let _ = eval_call(
                 &proxy_w,
                 "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openMcpDashboard",
-                &view,
+                &mcp_dashboard_view(&ctx_w),
             );
         }
         "desktop:getMcpStatus" => {
@@ -2633,12 +2664,12 @@ fn handle_normal_ipc(
                 return;
             }
             match mcp_brain::mcp_save_server(&ctx_w.config_file, &m) {
-                Ok(view) => {
+                Ok(_) => {
                     shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
                     let _ = eval_call(
                         &proxy_w,
                         "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openMcpDashboard",
-                        &view,
+                        &mcp_dashboard_view(&ctx_w),
                     );
                 }
                 Err(e) => {
@@ -2655,17 +2686,23 @@ fn handle_normal_ipc(
             let nm = m["name"].as_str().unwrap_or("");
             let en = m["enabled"].as_bool().unwrap_or(true);
             if let Some(reason) = busy_change_refusal(&ctx_w) {
+                // B-4: 알림만 띄우면 열려 있는 MCP 창 안에서는 왜 안 됐는지 보이지 않는다 — 창의 상태 줄에도 보인다.
+                let _ = eval_call(
+                    &proxy_w,
+                    "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onMcpSaveError",
+                    &serde_json::json!({ "error": reason }),
+                );
                 let _ = eval_message(&proxy_w, &notice(&reason, "MCP", "warning"));
                 return;
             }
             // SX-3(코드감사 2026-12-02): 실패를 삼키면 버튼 클릭이 조용히 아무 일도 안 한 것처럼 보인다.
             match mcp_brain::mcp_toggle_server(&ctx_w.config_file, nm, en) {
-                Ok(view) => {
+                Ok(_) => {
                     shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
                     let _ = eval_call(
                         &proxy_w,
                         "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openMcpDashboard",
-                        &view,
+                        &mcp_dashboard_view(&ctx_w),
                     );
                 }
                 Err(e) => {
@@ -2676,24 +2713,28 @@ fn handle_normal_ipc(
         "desktop:setMcpEnabled" => {
             let en = m["enabled"].as_bool().unwrap_or(true);
             if let Some(reason) = busy_change_refusal(&ctx_w) {
+                // B-4: 알림만 띄우면 열려 있는 MCP 창 안에서는 왜 안 됐는지 보이지 않는다 — 창의 상태 줄에도 보인다.
+                let _ = eval_call(
+                    &proxy_w,
+                    "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onMcpSaveError",
+                    &serde_json::json!({ "error": reason }),
+                );
                 let _ = eval_message(&proxy_w, &notice(&reason, "MCP", "warning"));
                 // 화면의 전체 켜기/끄기 체크는 이미 바뀌어 있다 — 디스크 기준으로 되돌려 그린다.
-                let mut view = mcp_brain::mcp_view_with_workspace(&ctx_w.config_file, Some(&ctx_w.workspace));
-                view["live"] = Value::Array(ctx_w.mcp_host.get().map(|h| h.snapshot()).unwrap_or_default());
                 let _ = eval_call(
                     &proxy_w,
                     "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openMcpDashboard",
-                    &view,
+                    &mcp_dashboard_view(&ctx_w),
                 );
                 return;
             }
             match mcp_brain::mcp_set_global_enabled(&ctx_w.config_file, en) {
-                Ok(view) => {
+                Ok(_) => {
                     shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
                     let _ = eval_call(
                         &proxy_w,
                         "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openMcpDashboard",
-                        &view,
+                        &mcp_dashboard_view(&ctx_w),
                     );
                 }
                 Err(e) => {
@@ -2704,16 +2745,22 @@ fn handle_normal_ipc(
         "desktop:deleteMcpServer" => {
             let nm = m["name"].as_str().unwrap_or("");
             if let Some(reason) = busy_change_refusal(&ctx_w) {
+                // B-4: 알림만 띄우면 열려 있는 MCP 창 안에서는 왜 안 됐는지 보이지 않는다 — 창의 상태 줄에도 보인다.
+                let _ = eval_call(
+                    &proxy_w,
+                    "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onMcpSaveError",
+                    &serde_json::json!({ "error": reason }),
+                );
                 let _ = eval_message(&proxy_w, &notice(&reason, "MCP", "warning"));
                 return;
             }
             match mcp_brain::mcp_delete_server(&ctx_w.config_file, nm) {
-                Ok(view) => {
+                Ok(_) => {
                     shutdown_warm_engine(&ctx_w.workspace, &ctx_w.engine, &ctx_w.engine_busy);
                     let _ = eval_call(
                         &proxy_w,
                         "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openMcpDashboard",
-                        &view,
+                        &mcp_dashboard_view(&ctx_w),
                     );
                 }
                 Err(e) => {
@@ -2727,7 +2774,11 @@ fn handle_normal_ipc(
             let ws_clone = ctx_w.workspace.clone();
             let px_clone = proxy_w.clone();
             thread::spawn(move || {
-                let res = mcp_brain::mcp_test_server(&cfg_clone, &ws_clone, &nm);
+                let mut res = mcp_brain::mcp_test_server(&cfg_clone, &ws_clone, &nm);
+                // H-7: 화면이 결과를 서버별로 맞추도록 이름을 항상 싣는다(오류 결과에는 없을 수 있다).
+                if res.get("name").map_or(true, |n| n.as_str().unwrap_or("").is_empty()) {
+                    res["name"] = serde_json::json!(nm);
+                }
                 let _ = eval_call(
                     &px_clone,
                     "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onMcpTestResult",
@@ -3583,6 +3634,16 @@ fn run_terminal(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>, command
     let (stop, directory) = {
         let mut state = ctx.terminal.lock().unwrap_or_else(|e| e.into_inner());
         if state.running.is_some() {
+            // 조용히 무시하면 입력이 사라진 것처럼 보인다 — 이미 실행 중임을 알린다.
+            drop(state);
+            let _ = eval_message(
+                proxy,
+                &notice(
+                    &tr!("터미널에서 아직 이전 명령이 실행 중입니다. 끝난 뒤 다시 실행하거나 중지하세요.", "The terminal is still running the previous command. Run again after it finishes, or stop it."),
+                    &tr!("터미널", "Terminal"),
+                    "warning",
+                ),
+            );
             return;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -5045,32 +5106,12 @@ fn save_api_key_secret_for(config_file: &str, workspace: &str, profile: Option<&
 
 /// 멀티에이전트 관리 모드 비동기 명령(연결 테스트 · 모델 조회)을 엔진 CLI `ui-agent-manager` 로 위임 실행.
 fn run_engine_agent_manager_cmd(engine_bin: &std::path::Path, workspace: &str, action: &str, payload: &Value) -> Value {
-    use std::io::Write;
     let mut cmd = engine_command(engine_bin);
-    let mut child = match cmd
-        .arg("ui-agent-manager")
-        .arg(action)
-        .arg("-")
-        .arg("--cwd")
-        .arg(workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return serde_json::json!({
-                "ok": false,
-                "status": "unreachable",
-                "message": tr!("엔진 실행 실패: {e}", "Engine run failed: {e}"),
-            });
-        }
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.to_string().as_bytes());
-    }
-    match child.wait_with_output() {
+    cmd.arg("ui-agent-manager").arg(action).arg("-").arg("--cwd").arg(workspace);
+    // H-6: 응답 없는 에이전트 서버를 검사하면 `wait_with_output()` 이 끝없이 기다려 이 IPC 워커(와 화면의
+    // "검사 중…")가 멈췄다. 제한 시간(연결 검증은 서버 응답을 기다리므로 넉넉히 60초)을 두고 초과하면 프로세스 트리를 정리한다.
+    const AGENT_MANAGER_TIMEOUT: Duration = Duration::from_secs(60);
+    match workspace_ops::run_command_with_input_timeout(&mut cmd, Some(payload.to_string().as_bytes()), AGENT_MANAGER_TIMEOUT) {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             for line in stdout.lines().rev() {
@@ -5088,10 +5129,20 @@ fn run_engine_agent_manager_cmd(engine_bin: &std::path::Path, workspace: &str, a
                 "message": if err.is_empty() { tr!("응답 없음", "No response") } else { err },
             })
         }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => serde_json::json!({
+            "ok": false,
+            // 에이전트 검증 결과의 상태 어휘(`ok` · `auth_error` · `model_not_found` · `unreachable`)를 그대로 쓴다.
+            "status": "unreachable",
+            "message": tr!(
+                "엔진이 {}초 안에 응답하지 않아 검사를 중단했습니다.",
+                "The engine did not answer within {} seconds — the check was stopped.",
+                AGENT_MANAGER_TIMEOUT.as_secs()
+            ),
+        }),
         Err(e) => serde_json::json!({
             "ok": false,
             "status": "error",
-            "message": tr!("엔진 대기 실패: {e}", "Waiting for the engine failed: {e}"),
+            "message": tr!("엔진 실행 또는 대기에 실패했습니다: {e}", "Running or waiting for the engine failed: {e}"),
         }),
     }
 }
@@ -9151,6 +9202,59 @@ mod tests {
         );
         assert!(matches!(rules["generation.topP"], SettingRule::Number { optional: true, .. }));
         assert!(matches!(rules["runtime.maxIterations"], SettingRule::Number { min: Some(min), .. } if min == 1.0));
+    }
+
+    /// plan/09 Phase 0·5: 설정 편집기에 보이는 모든 키는 엔진이 실제로 읽어야 한다. 읽는 곳이 없으면
+    /// `inert: true` 로 숨겨야 하고(저장된 값은 건드리지 않는다), 그 목록은 아래 고정 개수와 같아야 한다 —
+    /// 새로 "켜도 아무 일도 안 하는" 설정이 생기면 이 시험이 실패한다.
+    #[test]
+    fn every_catalog_setting_is_read_or_marked_inert() {
+        let overlay = include_str!("overlay.js");
+        let entry = regex::Regex::new(r#"\{ cat: "[^"]+", key: "([^"]+)"([^\n]*)"#).unwrap();
+        // 엔진 · 데스크톱 소스(편집기 파일 자신은 제외)를 한 덩어리로 읽는다.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut haystack = String::new();
+        for dir in ["engine/src", "desktop/src", "harness/src"] {
+            let mut stack = vec![root.join(dir)];
+            while let Some(d) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&d) else { continue };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if matches!(p.extension().and_then(|x| x.to_str()), Some("rs" | "js")) {
+                        if p.file_name().and_then(|n| n.to_str()) == Some("overlay.js") {
+                            continue;
+                        }
+                        haystack.push_str(&std::fs::read_to_string(&p).unwrap_or_default());
+                    }
+                }
+            }
+        }
+        // 엔진이 다른 이름(별칭 · 중첩 구조 · 환경변수 합성)으로 읽는 키 — 이름 검색에 안 걸리지만 동작한다.
+        const READ_UNDER_OTHER_NAMES: &[&str] = &["workspace", "apiKey", "profiles", "activeProfileId", "requestTimeout"];
+        let mut dead: Vec<String> = Vec::new();
+        let mut inert: Vec<String> = Vec::new();
+        for c in entry.captures_iter(overlay) {
+            let (key, rest) = (&c[1], &c[2]);
+            if rest.contains("inert: true") {
+                inert.push(key.to_string());
+                continue;
+            }
+            if READ_UNDER_OTHER_NAMES.contains(&key) {
+                continue;
+            }
+            let last = key.rsplit('.').next().unwrap_or(key);
+            let read = haystack.contains(&format!("\"{key}\"")) || haystack.contains(&format!("\"{last}\""));
+            if !read {
+                dead.push(key.to_string());
+            }
+        }
+        assert!(dead.is_empty(), "settings shown in the editor but never read by the engine (mark `inert: true` or implement): {dead:?}");
+        // 19개(plan/09 D-1) + 시험이 새로 찾은 `contextWindow.compaction.blocks`(스키마 검증만 있고 동작 없음).
+        assert_eq!(inert.len(), 20, "the hidden dead-setting list changed: {inert:?}");
+        // 숨긴 키는 편집기 목록(`SCHEMA`)에서 실제로 빠진다.
+        assert!(overlay.contains("SCHEMA_ALL.filter(function (spec) { return !spec.inert; })"));
     }
 
     #[test]
