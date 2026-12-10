@@ -846,7 +846,7 @@ async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
             }
             cfg.apply_runtime_settings(&own, &cwd);
             // RC5-15: 원격 A2A 에이전트는 실제 실행이 쓰는 A2A 끝점을 확인한다.
-            let Some((ok, line)) = agent_manager::test_agent_connection(&cfg, id, &cwd).await else {
+            let Some((ok, line)) = agent_manager::test_agent_connection(&cfg, id, &cwd, &own).await else {
                 eprintln!("{}", i18n::tr(&format!("에이전트 '{id}' 를 찾을 수 없습니다."), &format!("Agent '{id}' not found.")));
                 std::process::exit(1);
             };
@@ -979,8 +979,9 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             };
             let mut srv: agent_manager::AgentServerConfig = serde_json::from_value(srv_val)
                 .map_err(|e| anyhow::anyhow!("AgentServerConfig 파싱 실패: {e}"))?;
-            // 연결 테스트도 실행과 같은 키를 쓴다.
+            // 연결 테스트도 실행과 같은 서버·키를 쓴다 — 주소를 비워 둔 칸(메인 · 서버 상속)은 앱 서버를 따른다.
             if let Some(own) = settings.as_ref() {
+                srv = srv.with_app_server_if_unset(own, false);
                 srv.inherit_key_from(&own.base_url, own.api_key.as_deref());
             }
             let res = agent_manager::test_server_connection(&srv, &cwd).await;
@@ -1130,7 +1131,8 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
                     }
                 }
             }
-            let res = agent_manager::verify_agent_a2a(agent_id, &cfg, &cwd).await;
+            let own = settings.clone().unwrap_or_default();
+            let res = agent_manager::verify_agent_a2a(agent_id, &cfg, &cwd, &own).await;
             println!(
                 "{}",
                 serde_json::json!({

@@ -222,13 +222,36 @@ impl AgentServerConfig {
             self.model_id = main.model_id.clone();
             return;
         }
+        self.adopt_app_server(settings, &main.model_id);
+    }
+
+    /// 연결 · 서버 점검용 사본 — 주소가 비어 있으면 앱 설정의 서버(주소 · 프로바이더 · 모델 · 같은 서버의 키)로 채운다.
+    ///
+    /// 메인 에이전트(와 서버를 상속하는 하위 에이전트)는 주소를 비워 두면 **앱 서버를 따른다**(N-10, 실행 경로의
+    /// `apply_runtime_settings` · `agent.rs`). 점검 경로가 그 빈 값을 그대로 쓰면 `"/models"` 라는 상대 주소가 되어
+    /// 네트워크에 나가기도 전에 `builder error` 로 실패했다. `include_default` 가 참이면 메인 에이전트의 "설정 안 됨"
+    /// 기준(`is_base_url_configured` — 서브 에이전트용 최후 수단 기본값 포함)을 쓰고, 거짓이면 **빈 주소일 때만** 채운다
+    /// (서브 에이전트가 직접 지정한 기본 ollama 주소는 그대로 점검한다). 앱 서버도 비어 있으면 그대로 둔다.
+    pub fn with_app_server_if_unset(&self, settings: &Settings, include_default: bool) -> AgentServerConfig {
+        let unset = if include_default { !self.is_base_url_configured() } else { self.base_url.trim().is_empty() };
+        if !unset || settings.base_url.trim().is_empty() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.adopt_app_server(settings, &self.model_id);
+        out.inherit_key_from(&settings.base_url, settings.api_key.as_deref());
+        out
+    }
+
+    /// 연결 정보를 앱 설정의 서버로 맞춘다. `model_hint` 가 비어 있으면 앱 설정의 모델을 쓴다.
+    fn adopt_app_server(&mut self, settings: &Settings, model_hint: &str) {
         self.provider_type = match settings.engine {
             crate::config::EngineId::Anthropic => "anthropic".to_string(),
             crate::config::EngineId::OpenaiCompat => "openai_compatible".to_string(),
         };
         self.base_url = settings.base_url.clone();
         self.api_key_ref = String::new();
-        self.model_id = if main.model_id.trim().is_empty() { settings.model.clone() } else { main.model_id.clone() };
+        self.model_id = if model_hint.trim().is_empty() { settings.model.clone() } else { model_hint.to_string() };
     }
 }
 
@@ -1756,6 +1779,21 @@ pub async fn test_server_connection(server: &AgentServerConfig, cwd: &Path) -> C
         };
     }
 
+    // 호스트 없는 주소(빈 칸 · 상대 경로)는 요청을 만들 수 없어 `builder error` 한 줄로만 실패한다 — 사유를 알려 준다.
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return ConnectionTestResult {
+            ok: false,
+            status: "unreachable".to_string(),
+            latency_ms: started.elapsed().as_millis() as u64,
+            models: Vec::new(),
+            model_found: None,
+            message: crate::i18n::tr(
+                &format!("서버 주소가 없거나 http:// · https:// 로 시작하지 않습니다 ('{base}') — 에이전트 서버 주소 또는 앱 설정의 서버를 확인하세요."),
+                &format!("The server address is empty or does not start with http:// or https:// ('{base}') — check the agent server address or the app's server setting."),
+            ),
+        };
+    }
+
     let timeout_sec = server.timeout_sec.clamp(3, 30);
     let client = crate::http_pool::shared_async_client();
 
@@ -2082,8 +2120,8 @@ fn is_remote_a2a(a2a: &AgentA2aConfig) -> bool {
 /// `agents test <id>` 의 연결 확인 — RC5-15(실행 QA 5차): 원격 A2A 에이전트는 실제 실행과 같은
 /// 끝점(`a2a.endpoint_url` 의 Agent Card)을 확인한다. 예전엔 언제나 `server.base_url`(쓰이지 않는
 /// 기본 LLM 서버)을 확인해 엉뚱한 `[unreachable]` 을 냈다. 에이전트가 없으면 `None`.
-/// 돌려주는 값: (성공, 출력 한 줄).
-pub async fn test_agent_connection(cfg: &AgentsConfig, id: &str, cwd: &Path) -> Option<(bool, String)> {
+/// 돌려주는 값: (성공, 출력 한 줄). `settings` 는 서버 주소를 비워 둔 메인 에이전트가 따르는 앱 서버다.
+pub async fn test_agent_connection(cfg: &AgentsConfig, id: &str, cwd: &Path, settings: &Settings) -> Option<(bool, String)> {
     let is_main = id == cfg.main_agent.id || id == "main";
     let (a2a, server) = if is_main {
         (cfg.main_agent.a2a.clone(), cfg.main_agent.server.clone())
@@ -2093,11 +2131,12 @@ pub async fn test_agent_connection(cfg: &AgentsConfig, id: &str, cwd: &Path) -> 
     };
     if is_remote_a2a(&a2a) {
         let agent_id = if is_main { cfg.main_agent.id.clone() } else { id.to_string() };
-        let r = verify_agent_a2a(&agent_id, cfg, cwd).await;
+        let r = verify_agent_a2a(&agent_id, cfg, cwd, settings).await;
         let status = if r.ok { "ok" } else { "unreachable" };
         let line = format!("[{status}] A2A {} — {} ({}ms)", a2a.endpoint_url.trim(), r.message, r.latency_ms);
         return Some((r.ok, line));
     }
+    let server = server.with_app_server_if_unset(settings, is_main);
     let r = test_server_connection(&server, cwd).await;
     Some((r.ok, format!("[{}] {} ({}ms)", r.status, r.message, r.latency_ms)))
 }
@@ -2106,6 +2145,7 @@ pub async fn verify_agent_a2a(
     agent_id: &str,
     cfg: &AgentsConfig,
     cwd: &Path,
+    settings: &Settings,
 ) -> crate::a2a::A2aVerifyResult {
     let started = Instant::now();
     let is_main = agent_id == cfg.main_agent.id || agent_id == "main_agent";
@@ -2166,7 +2206,8 @@ pub async fn verify_agent_a2a(
         .await
     } else {
         // Local A2A agent: verify AgentCard synthesis + LLM server + configured MCP server names.
-        let conn = test_server_connection(&srv_cfg, cwd).await;
+        // 주소를 비워 둔 메인 에이전트는 앱 서버를 따른다 — 실행과 같은 서버를 점검한다.
+        let conn = test_server_connection(&srv_cfg.with_app_server_if_unset(settings, is_main), cwd).await;
         let settings_val = load_settings_json_for_mcp();
         let mgr = crate::mcp::McpManager::from_settings_and_workspace(&settings_val, cwd);
         let missing_mcp: Vec<String> = mcp_bindings
@@ -2192,7 +2233,8 @@ pub async fn verify_agent_a2a(
                 &format!(" | 미등록 MCP 서버: {}", missing_mcp.join(", ")),
                 &format!(" | Unregistered MCP servers: {}", missing_mcp.join(", ")),
             ));
-        } else {
+        } else if conn.ok {
+            // 서버가 안 열리는데 "준비 완료" 를 덧붙이면 성공처럼 읽힌다 — 점검이 통과했을 때만 알린다.
             msg.push_str(&crate::i18n::tr(
                 &format!(" | A2A Card 준비 완료 (능력 {skills_count}개)"),
                 &format!(" | A2A Card ready ({skills_count} skill(s))"),
@@ -4757,6 +4799,82 @@ required_tools:
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    fn probe_app_settings(base_url: &str) -> Settings {
+        let mut s = Settings::default();
+        s.base_url = base_url.to_string();
+        s.model = "m-present".to_string();
+        s.api_key = Some("app-key".to_string());
+        s
+    }
+
+    /// 주소가 비어 있으면 `/models` 라는 상대 주소가 되어 `builder error` 한 줄로 실패하던 점검 — 이제 사유를 알린다.
+    #[tokio::test]
+    async fn connection_test_of_an_empty_address_says_why_instead_of_builder_error() {
+        let ws = temp_ws("conn-empty");
+        for base in ["", "   ", "127.0.0.1:8000/v1", "/v1"] {
+            let srv = AgentServerConfig { base_url: base.into(), ..Default::default() };
+            let r = test_server_connection(&srv, &ws).await;
+            assert!(!r.ok && r.status == "unreachable", "{base:?}: {r:?}");
+            assert!(!r.message.contains("builder error"), "{base:?}: {}", r.message);
+            assert!(r.message.contains("http://"), "{base:?}: {}", r.message);
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn probe_copy_follows_the_app_server_only_where_the_runtime_does() {
+        let app = probe_app_settings("http://127.0.0.1:8000/v1");
+        // 메인: 비었거나 서브용 최후 수단 기본값이면 앱 서버, 명시한 주소는 그대로.
+        for base in ["", UNCONFIGURED_SERVER_BASE_URL] {
+            let main = AgentServerConfig { base_url: base.into(), model_id: String::new(), ..Default::default() };
+            let p = main.with_app_server_if_unset(&app, true);
+            assert_eq!(p.base_url, "http://127.0.0.1:8000/v1", "{base:?}");
+            assert_eq!(p.model_id, "m-present");
+            assert_eq!(p.provider_type, "openai_compatible");
+            assert_eq!(p.effective_api_key(Path::new(".")).as_deref(), Some("app-key"), "same server → app key");
+        }
+        let own = AgentServerConfig { base_url: "http://10.1.1.1:9/v1".into(), model_id: "mine".into(), ..Default::default() };
+        let p = own.with_app_server_if_unset(&app, true);
+        assert_eq!((p.base_url.as_str(), p.model_id.as_str()), ("http://10.1.1.1:9/v1", "mine"));
+        assert!(p.effective_api_key(Path::new(".")).is_none(), "다른 서버에는 앱 키를 보내지 않는다");
+        // 메인이 모델만 지정했으면 그 모델을 지킨다.
+        let main = AgentServerConfig { base_url: String::new(), model_id: "pinned".into(), ..Default::default() };
+        assert_eq!(main.with_app_server_if_unset(&app, true).model_id, "pinned");
+        // 서브(include_default=false): 직접 지정한 기본 ollama 주소는 그대로, 빈 주소만 채운다.
+        let ollama = AgentServerConfig::default();
+        assert_eq!(ollama.with_app_server_if_unset(&app, false).base_url, UNCONFIGURED_SERVER_BASE_URL);
+        let empty = AgentServerConfig { base_url: String::new(), ..Default::default() };
+        assert_eq!(empty.with_app_server_if_unset(&app, false).base_url, "http://127.0.0.1:8000/v1");
+        // 앱 서버도 비어 있으면 채울 것이 없다.
+        assert!(empty.with_app_server_if_unset(&probe_app_settings(""), true).base_url.is_empty());
+    }
+
+    /// 재현(2026-12-10): 서버 칸을 비워 둔 메인 에이전트의 `agents test` · A2A 확인이 `builder error` 로 실패하던 결함.
+    #[tokio::test]
+    async fn main_agent_with_a_blank_server_is_checked_against_the_app_server() {
+        let ws = temp_ws("main-blank");
+        let (url, _) = fake_server(200, 0).await;
+        let app = probe_app_settings(&url);
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        assert!(cfg.main_agent.server.base_url.is_empty(), "메인 기본값은 빈 주소다");
+
+        let (ok, line) = test_agent_connection(&cfg, &cfg.main_agent.id.clone(), &ws, &app).await.expect("main exists");
+        assert!(ok, "{line}");
+        assert!(!line.contains("builder error"), "{line}");
+
+        let id = cfg.main_agent.id.clone();
+        let v = verify_agent_a2a(&id, &cfg, &ws, &app).await;
+        assert!(v.ok, "{}", v.message);
+        assert!(v.message.contains("A2A Card"), "{}", v.message);
+
+        // 앱 서버도 없으면 실패하되 사유가 보이고, "Card ready" 를 덧붙여 성공처럼 읽히게 하지 않는다.
+        let v = verify_agent_a2a(&id, &cfg, &ws, &probe_app_settings("")).await;
+        assert!(!v.ok);
+        assert!(!v.message.contains("builder error") && !v.message.contains("Card ready") && !v.message.contains("Card 준비"), "{}", v.message);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     #[tokio::test]
     async fn sub_agents_on_one_server_run_in_parallel_even_with_different_models() {
         let ws = temp_ws("parallel");
@@ -4996,14 +5114,14 @@ required_tools:
             },
             ..Default::default()
         });
-        let (ok, line) = test_agent_connection(&cfg, "rev", &ws).await.expect("agent exists");
+        let (ok, line) = test_agent_connection(&cfg, "rev", &ws, &Settings::default()).await.expect("agent exists");
         assert!(ok, "{line}");
         assert!(line.contains("a2a-stub://reviewer"), "{line}");
         assert!(!line.contains("11434"), "{line}");
         cfg.sub_agents[0].a2a.endpoint_url = "a2a-stub://fail_down".into();
-        let (ok, line) = test_agent_connection(&cfg, "rev", &ws).await.unwrap();
+        let (ok, line) = test_agent_connection(&cfg, "rev", &ws, &Settings::default()).await.unwrap();
         assert!(!ok && line.starts_with("[unreachable] A2A a2a-stub://fail_down"), "{line}");
-        assert!(test_agent_connection(&cfg, "nobody", &ws).await.is_none());
+        assert!(test_agent_connection(&cfg, "nobody", &ws, &Settings::default()).await.is_none());
 
         cfg.sub_agents[0].a2a.endpoint_url = "a2a-stub://reviewer".into();
         save_agents_config(&ws, &cfg).unwrap();
@@ -5050,7 +5168,7 @@ required_tools:
         let started = Instant::now();
         let res = tokio::time::timeout(
             Duration::from_secs(20),
-            verify_agent_a2a("unresponsive", &cfg, Path::new(".")),
+            verify_agent_a2a("unresponsive", &cfg, Path::new("."), &Settings::default()),
         )
         .await
         .expect("must not block past a 20s outer bound (old code could wait up to ~60s)");
@@ -5146,7 +5264,7 @@ required_tools:
             },
         ];
 
-        let ver = verify_agent_a2a("sub_loop", &cfg, &ws).await;
+        let ver = verify_agent_a2a("sub_loop", &cfg, &ws, &Settings::default()).await;
         assert!(ver.ok, "verify failed: {}", ver.message);
         assert_eq!(ver.skills_count, 1);
 
