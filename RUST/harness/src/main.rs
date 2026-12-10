@@ -3,26 +3,33 @@
 //! 원본 `vs2022/ConnectCode.Vs2022.Harness/Program.cs` 의 재구현.
 //!
 //! 화면 밖 WebView2 창(wry+tao)을 만들고, JS 스크립트로 버튼을 실제로 눌러
-//! 4개 시나리오를 검증한다:
+//! 시나리오를 검증한다:
 //!   1. 보내기 버튼 — 입력 → 클릭 → prompt IPC → 엔진 실행
-//!   2. 승인 버튼 — 카드 렌더 → Allow Once 클릭 → permissionDecision → 조종 파일
+//!   2. 승인 버튼 — 카드 렌더 → Allow Once 클릭 → permissionDecision → 조종 파일 → 도구 실행
 //!   3. 중지 버튼 — 새 카드 → 중지 클릭 → stopGeneration → 조종 파일 → 신속 종료
-//!   4. 질문 버튼 — 질문 카드 → 선택지 클릭 → userQuestionDecision → 조종 파일
+//!   4. 거부 버튼 — 카드 → Deny 클릭 → permissionDecision(deny) → 도구가 실행되지 않음
+//!   5. 질문 버튼 — 질문 카드 → 선택지 클릭 → userQuestionDecision → 조종 파일
 //!
 //! ## 스레드 모델 — C# `Application.Run` + `DoEvents()` 에 대응
 //!
 //! WebView2(tao EventLoop) 는 메인 스레드에 머물러야 한다. 그래서:
 //!   - **메인 스레드**: tao 이벤트 루프. `UserEvent(Cmd)` 로 웹뷰 작업을 실행한다
 //!     (C# `Application.Run(form)` 의 역할).
-//!   - **워커 스레드**: C# 하네스의 `Main` 로직처럼 4개 시나리오를 지휘하고,
+//!   - **워커 스레드**: C# 하네스의 `Main` 로직처럼 시나리오를 지휘하고,
 //!     `proxy.send_event` 로 메인 스레드에 커맨드를 보낸다(C# `DoEvents()` 의 역할).
+//!   - **감시 스레드**: 전체 제한 시간(기본 600초, `CONNECT_HARNESS_TIMEOUT_SEC`)을 넘기면
+//!     `TIMEOUT` 을 출력하고 종료한다 — 워커가 죽거나 멈춰도 하네스는 끝난다.
 //!
 //! 사용법: `connect-harness.exe <작업폴더> <설정파일> [질문설정파일]`
-//! 종료 코드 0 = 전부 통과.
+//! 종료 코드: 0 = 전부 통과 · 1~100 = 실패한 검사 수(100 상한) · 2 = 인자/입력 오류 ·
+//! 101 = 하네스 자체 패닉 · 124 = 전체 제한 시간 초과.
 
-use std::io::BufRead;
+use std::collections::VecDeque;
+use std::io::{BufRead, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,13 +50,42 @@ enum Cmd {
 /// 웹뷰→호스트 IPC 메시지 대기열.
 type IpcQueue = Arc<Mutex<Vec<Value>>>;
 
+/// 지금까지 판정한 검사 수 — 끝에 요약으로 찍는다(문서의 검사 수가 이 값을 인용한다).
+static CHECKS: AtomicU32 = AtomicU32::new(0);
+/// 워커가 정한 종료 코드 — 메인 스레드가 웹뷰를 닫은 뒤 이 코드로 끝낸다.
+static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+/// 지금 도는 시나리오 이름 — 시간 초과·패닉 보고에 쓴다.
+static CURRENT_SCENARIO: Mutex<String> = Mutex::new(String::new());
+/// 살아 있는 자식 엔진 pid — 감시·패닉 종료가 `Drop` 없이 끝나도 고아 프로세스를 남기지 않게 한다.
+static LIVE_CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// 전체 제한 시간 기본값(초). 기준선 실행은 6초 안팎이다.
+const DEFAULT_TIMEOUT_SEC: u64 = 600;
+/// 시나리오 사이에 이전 엔진이 끝나길 기다리는 시간.
+const RUN_EXIT_WAIT_MS: u64 = 15_000;
+/// 오래된(이전 실행이 남긴) 웹뷰 데이터 폴더를 치우는 기준.
+const STALE_WEBVIEW_DIR_AGE: Duration = Duration::from_secs(6 * 3600);
+
 #[derive(Clone)]
 struct Ctx {
     ipc: IpcQueue,
-    engine_bin: std::path::PathBuf,
+    engine_bin: PathBuf,
     workspace: String,
     config_file: String,
     question_config: Option<String>,
+    /// 엔진을 띄울 때마다 1 씩 올라 실행별 조종·세션 파일 이름을 정한다(엔진끼리 inbox 를 나눠 갖지 않게).
+    run_seq: Arc<AtomicUsize>,
+}
+
+impl Ctx {
+    /// 현재(가장 최근 시작한) 실행의 조종 파일 — 응답·중지는 이 파일의 inbox 로 쓴다.
+    fn control_file(&self) -> PathBuf {
+        Path::new(&self.workspace).join(format!("control-{}.json", self.run_seq.load(Ordering::SeqCst)))
+    }
+
+    fn session_file(&self) -> PathBuf {
+        Path::new(&self.workspace).join(format!("session-{}.json", self.run_seq.load(Ordering::SeqCst)))
+    }
 }
 
 fn main() {
@@ -58,17 +94,27 @@ fn main() {
         eprintln!("usage: connect-harness <workspace> <config.json> [question-config.json]");
         std::process::exit(2);
     }
+    if !cfg!(windows) {
+        // 화면 밖 WebView2 창과 `connect-engine.exe` 를 전제로 하는 Windows 전용 도구다.
+        eprintln!("FAIL connect-harness runs on Windows only (WebView2)");
+        std::process::exit(2);
+    }
     let workspace = args[0].clone();
     let config_file = args[1].clone();
     let question_config = args.get(2).cloned();
 
-    let _ = std::fs::create_dir_all(&workspace);
+    if let Err(why) = validate_inputs(&workspace, &config_file, question_config.as_deref()) {
+        eprintln!("FAIL {why}");
+        std::process::exit(2);
+    }
 
-    let engine_bin = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("connect-engine.exe");
+    let engine_bin = match std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        Some(dir) => dir.join(format!("connect-engine{}", std::env::consts::EXE_SUFFIX)),
+        None => {
+            eprintln!("FAIL cannot locate the harness executable's folder");
+            std::process::exit(1);
+        }
+    };
     if !engine_bin.exists() {
         eprintln!("FAIL engine binary not found: {}", engine_bin.display());
         std::process::exit(1);
@@ -80,13 +126,130 @@ fn main() {
         workspace,
         config_file,
         question_config,
+        run_seq: Arc::new(AtomicUsize::new(0)),
     };
 
     run_harness(&ctx);
 }
 
-/// 전체 — 메인 스레드(이벤트 루프) + 워커 스레드(시나리오 지휘).
+// ---------------------------------------------------------------- 입력 검사 · 종료 도우미
+
+/// 실행 전에 입력을 확인한다 — 잘못된 설정을 엔진에 넘기면 60초를 기다린 뒤 사유 없이 실패했다(plan/15 H-5).
+fn validate_inputs(workspace: &str, config_file: &str, question_config: Option<&str>) -> Result<(), String> {
+    std::fs::create_dir_all(workspace).map_err(|e| format!("cannot create the workspace folder {workspace}: {e}"))?;
+    check_json_file("config", config_file)?;
+    if let Some(q) = question_config {
+        check_json_file("question config", q)?;
+    }
+    Ok(())
+}
+
+fn check_json_file(label: &str, path: &str) -> Result<(), String> {
+    let raw = std::fs::read(path).map_err(|e| format!("cannot read the {label} file {path}: {e}"))?;
+    if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err(format!("the {label} file {path} starts with a UTF-8 BOM — the engine cannot parse it; save it without BOM"));
+    }
+    serde_json::from_slice::<Value>(&raw).map_err(|e| format!("the {label} file {path} is not valid JSON: {e}"))?;
+    Ok(())
+}
+
+/// 실패한 검사 수 → 종료 코드. 0 은 통과뿐이며, 256 이상이 0 으로 감기지 않게 100 에서 멈춘다.
+fn exit_code_for(failed: u32) -> i32 {
+    failed.min(100) as i32
+}
+
+/// 환경 변수의 전체 제한 시간(초). 비었거나 0·숫자가 아니면 기본값.
+fn watchdog_limit(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(DEFAULT_TIMEOUT_SEC);
+    Duration::from_secs(secs)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // 다른 스레드가 패닉하며 잠금을 쥐고 있었어도(오염) 데이터는 그대로 쓴다 — 하네스가 거기서 죽지 않게.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_scenario(name: &str) {
+    *lock(&CURRENT_SCENARIO) = name.to_string();
+    println!("[{name}]");
+}
+
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".to_string())
+}
+
+/// 살아 있는 자식 엔진을 모두 정리한다(프로세스 트리 포함).
+fn kill_live_children() {
+    let pids: Vec<u32> = lock(&LIVE_CHILDREN).drain(..).collect();
+    for pid in pids {
+        connect_engine::tools::kill_process_tree(pid);
+    }
+}
+
+/// 하네스를 끝낸다 — 자식 정리 + 웹뷰 데이터 폴더 정리를 한 뒤 종료 코드로 나간다.
+fn finish(code: i32) -> ! {
+    kill_live_children();
+    remove_webview_data_dir();
+    std::process::exit(code)
+}
+
+fn webview_data_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("connect-harness-wv-{}", std::process::id()))
+}
+
+/// WebView2 사용자 데이터 폴더를 exe 옆이 아닌 임시 폴더에 둔다(설치 폴더가 쓰기 불가여도, 동시 실행끼리도 안전).
+/// 이미 `WEBVIEW2_USER_DATA_FOLDER` 가 있으면 그것을 존중한다.
+fn prepare_webview_data_dir() {
+    sweep_stale_webview_dirs(&std::env::temp_dir(), STALE_WEBVIEW_DIR_AGE);
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", webview_data_dir());
+    }
+}
+
+fn remove_webview_data_dir() {
+    let dir = webview_data_dir();
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").map(PathBuf::from).as_deref() != Some(dir.as_path()) {
+        return; // 우리가 만든 폴더가 아니다.
+    }
+    // 웹뷰를 닫은 직후에는 WebView2 프로세스가 아직 파일을 쥐고 있을 수 있다 — 잠깐 기다리며 다시 시도한다.
+    for _ in 0..30 {
+        if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 이전 실행이 남긴 `connect-harness-wv-*` 폴더 중 `max_age` 이상 된 것을 지운다(지금 실행 중인 다른 하네스의 것은 건드리지 않는다).
+fn sweep_stale_webview_dirs(temp: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(temp) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("connect-harness-wv-") {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// 전체 — 메인 스레드(이벤트 루프) + 워커 스레드(시나리오 지휘) + 감시 스레드.
 fn run_harness(ctx: &Ctx) {
+    prepare_webview_data_dir();
+
     // 메인 스레드 — WebView2 가 요구하는 UI 스레드.
     let mut builder = EventLoopBuilder::<Cmd>::with_user_event();
     let event_loop: EventLoop<Cmd> = builder.build();
@@ -103,40 +266,62 @@ fn run_harness(ctx: &Ctx) {
     let ipc = ctx.ipc.clone();
     let proxy = event_loop.create_proxy();
 
+    // 감시 스레드 — 워커가 죽거나 멈춰도 하네스가 영원히 매달리지 않게 한다(plan/15 H-1).
+    let limit = watchdog_limit(std::env::var("CONNECT_HARNESS_TIMEOUT_SEC").ok().as_deref());
+    thread::spawn(move || {
+        thread::sleep(limit);
+        let scenario = lock(&CURRENT_SCENARIO).clone();
+        println!("\nTIMEOUT after {}s during: {}", limit.as_secs(), if scenario.is_empty() { "(start)" } else { &scenario });
+        finish(124);
+    });
+
     // 워커 스레드 — 시나리오 지휘(C# Main 의 역할).
     let ctx_w = ctx.clone();
     let proxy_w = proxy.clone();
     thread::spawn(move || {
-        let failed = run_tests(&ctx_w, &proxy_w);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_tests(&ctx_w, &proxy_w)));
         println!();
-        if failed == 0 {
-            println!("ALL PASS");
-        } else {
-            println!("{failed} FAILED");
-            // 메인 스레드의 ControlFlow::Exit 가 먼저 0 으로 끝내는 레이스를 막는다.
-            std::process::exit(failed as i32);
+        match outcome {
+            Err(p) => {
+                let scenario = lock(&CURRENT_SCENARIO).clone();
+                println!("FAIL harness crashed during '{scenario}': {}", panic_text(p.as_ref()));
+                finish(101);
+            }
+            Ok(failed) => {
+                println!("       검사 {}개", CHECKS.load(Ordering::SeqCst));
+                if failed == 0 {
+                    println!("ALL PASS");
+                } else {
+                    println!("{failed} FAILED");
+                }
+                // 종료 코드는 메인 스레드가 웹뷰를 닫은 뒤 `finish` 로 정한다(tao 의 `Exit` 는 항상 0 으로 끝낸다).
+                let code = exit_code_for(failed);
+                EXIT_CODE.store(code, Ordering::SeqCst);
+                let _ = proxy_w.send_event(Cmd::Exit);
+                // 메인 스레드가 응답하지 않으면 여기서 끝낸다.
+                thread::sleep(Duration::from_secs(10));
+                finish(code);
+            }
         }
-        let _ = proxy_w.send_event(Cmd::Exit);
-        // 이벤트 루프가 Exit 를 처리할 시간을 주고, 종료 코드로 끝낸다.
-        thread::sleep(Duration::from_millis(500));
-        std::process::exit(failed as i32);
     });
 
     // 메인 스레드 — 웹뷰 + 이벤트 루프(C# Application.Run 의 역할).
-    let webview = WebViewBuilder::new()
+    let mut webview = Some(WebViewBuilder::new()
         .with_ipc_handler(move |req: Request<String>| {
             let body = req.body().to_string();
             if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                ipc.lock().unwrap().push(v);
+                lock(&ipc).push(v);
             }
         })
         .build(&window)
-        .expect("webview creation failed");
+        .expect("webview creation failed"));
 
     // 데스크톱과 같은 페이지를 싣는다 — 원본 자산을 인라인한 page_html().
     // 화면 파일을 직접 싣으면 스크립트 없는 뼈대만 떠서 검사가 전부 실패한다.
     let html = connect_engine::webview::page_html(&None).expect("webview page html failed");
     webview
+        .as_ref()
+        .expect("webview alive")
         .load_html(&html)
         .expect("html load failed");
 
@@ -150,52 +335,89 @@ fn run_harness(ctx: &Ctx) {
             Event::UserEvent(Cmd::Eval(js, reply)) => {
                 // 결과를 콜백에서 바로 보낸다. 여기서 블록하면 WebView2 메시지 루프가
                 // 펌핑되지 않아 콜백 자체가 fire되지 않는다(C# DoEvents() 와 같은 함정).
-                let _ = webview.evaluate_script_with_callback(&js, move |r| {
-                    let _ = reply.send(r);
-                });
+                if let Some(wv) = webview.as_ref() {
+                    let _ = wv.evaluate_script_with_callback(&js, move |r| {
+                        let _ = reply.send(r);
+                    });
+                }
             }
             Event::UserEvent(Cmd::Exit) => {
-                *cf = ControlFlow::Exit;
+                // 웹뷰를 먼저 닫아 WebView2 프로세스가 데이터 폴더를 놓게 한 뒤 폴더를 지우고 종료 코드로 끝낸다.
+                drop(webview.take());
+                finish(EXIT_CODE.load(Ordering::SeqCst));
             }
             _ => {}
         }
     });
     // `run` 은 `-> !` — Exit 후 메인 스레드가 끝난다.
-    // (실제 종료 코드는 워커 스레드가 `std::process::exit` 으로 정한다.)
+    // (실제 종료 코드는 워커 스레드가 `finish` 로 정한다.)
 }
 
-/// 4개 시나리오 — 워커 스레드에서 실행.
+/// 시나리오들 — 워커 스레드에서 실행. 돌려주는 값은 실패한 검사 수.
 fn run_tests(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
-    // ready 대기.
     let mut failed = 0u32;
+    set_scenario("0 준비");
     if !wait_for_ipc(&ctx.ipc, "ready", 20_000) {
         check(&mut failed, "webview says ready", false, None);
-    } else {
-        check(&mut failed, "webview says ready", true, None);
+        // 화면이 없으면 뒤 시나리오는 모두 각자의 대기 한도를 채우며 실패한다 — 바로 끝낸다.
+        println!("       (화면이 준비되지 않아 나머지 시나리오를 건너뜁니다)");
+        return failed;
     }
+    check(&mut failed, "webview says ready", true, None);
 
-    let mut _children: Vec<ChildGuard> = Vec::new();
-    if let Some(c) = test_send_button(ctx, proxy) {
-        _children.push(c);
+    set_scenario("1 보내기 버튼");
+    let (f, first) = test_send_button(ctx, proxy);
+    failed += f;
+    match first {
+        Some(mut child) => {
+            set_scenario("2 승인 버튼");
+            failed += test_permission_button(ctx, proxy, &mut child);
+            failed += finish_run("send run exited cleanly", &mut child, Some(0));
+        }
+        None => println!("       (엔진이 시작되지 않아 승인 시나리오를 건너뜁니다)"),
     }
-    failed += if _children.is_empty() { 1 } else { 0 };
-    failed += test_permission_button(ctx, proxy);
+    set_scenario("3 중지 버튼");
     failed += test_stop_button(ctx, proxy);
+    set_scenario("4 거부 버튼");
+    failed += test_deny_button(ctx, proxy);
     if let Some(qc) = &ctx.question_config {
+        set_scenario("5 질문 버튼");
         failed += test_question_button(ctx, proxy, qc);
     } else {
         println!("       (질문 시나리오 건너뜀 — question-config.json 을 주지 않았다)");
     }
-    drop(_children);
     // 헤더 select 는 엔진이 필요 없다 — 마지막에 돌린다(앞 시나리오의 타이밍을 건드리지 않게).
+    set_scenario("6 헤더 select");
     failed += test_header_selects(ctx, proxy);
+    set_scenario("7 렌더 디테일");
     failed += test_render_details(ctx, proxy);
+    cleanup_run_files(&ctx.workspace);
     failed
+}
+
+/// 실행별 조종·세션 파일을 지운다(시험 작업 폴더에 남기지 않는다).
+fn cleanup_run_files(workspace: &str) {
+    let Ok(entries) = std::fs::read_dir(workspace) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let is_run_file = (name.starts_with("control-") && (name.ends_with(".json") || name.ends_with(".inbox")))
+            || (name.starts_with("session-") && name.ends_with(".json"));
+        if !is_run_file {
+            continue;
+        }
+        let p = e.path();
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 지휘 도우미
 
 fn check(failed: &mut u32, name: &str, ok: bool, detail: Option<String>) {
+    CHECKS.fetch_add(1, Ordering::SeqCst);
     if ok {
         println!("  ok   {name}");
     } else {
@@ -207,14 +429,39 @@ fn check(failed: &mut u32, name: &str, ok: bool, detail: Option<String>) {
     }
 }
 
-/// 메인 스레드에 eval 커맨드 보내고 결과 대기.
+/// JSON 으로 직렬화돼 돌아온 `eval` 결과를 푼다 — 문자열이면 따옴표·이스케이프(`\n` · `\"` · `\uXXXX`)를 풀고,
+/// 그 밖의 값(`null` · 숫자 · 불리언)은 원문 그대로 돌려준다.
+fn decode_eval(raw: &str) -> String {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::String(s)) => s,
+        _ => raw.to_string(),
+    }
+}
+
+/// JS 소스에 넣을 문자열 리터럴 — JSON 문자열은 그대로 유효한 JS 리터럴이다(따옴표·역슬래시·제어 문자 모두 이스케이프).
+fn js_literal(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// 메인 스레드에 eval 커맨드 보내고 결과 대기. 시간 초과·이벤트 루프 종료는 사유를 찍고 빈 문자열을 돌려준다.
 fn eval(_ctx: &Ctx, proxy: &EventLoopProxy<Cmd>, js: &str) -> String {
     let (tx, rx) = mpsc::channel();
-    let _ = proxy.send_event(Cmd::Eval(js.to_string(), tx));
-    rx.recv_timeout(Duration::from_secs(15))
-        .unwrap_or_default()
-        .trim_matches('"')
-        .to_string()
+    if proxy.send_event(Cmd::Eval(js.to_string(), tx)).is_err() {
+        println!("       (eval 실패: 이벤트 루프가 끝났다)");
+        return String::new();
+    }
+    match rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(raw) => decode_eval(&raw),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let head: String = js.chars().take(60).collect();
+            println!("       (eval 시간 초과 15초: {head}…)");
+            String::new()
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            println!("       (eval 응답 채널이 끊겼다)");
+            String::new()
+        }
+    }
 }
 
 /// IPC 큐에서 특정 type 의 메시지를 기다린다.
@@ -222,7 +469,7 @@ fn wait_for_ipc(ipc: &IpcQueue, type_name: &str, timeout_ms: u64) -> bool {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
         {
-            let q = ipc.lock().unwrap();
+            let q = lock(ipc);
             for m in q.iter() {
                 if m["type"] == type_name {
                     return true;
@@ -236,14 +483,14 @@ fn wait_for_ipc(ipc: &IpcQueue, type_name: &str, timeout_ms: u64) -> bool {
 
 /// IPC 큐에서 특정 type 의 메시지를 꺼낸다.
 fn take_ipc(ipc: &IpcQueue, type_name: &str) -> Option<Value> {
-    let mut q = ipc.lock().unwrap();
+    let mut q = lock(ipc);
     let idx = q.iter().position(|m| m["type"] == type_name)?;
     Some(q.remove(idx))
 }
 
 /// IPC 큐 비우기.
 fn clear_ipc(ipc: &IpcQueue) {
-    ipc.lock().unwrap().clear();
+    lock(ipc).clear();
 }
 
 /// IPC 에서 특정 type 의 메시지를 기다린다 — 값 반환.
@@ -280,17 +527,45 @@ fn wait_for_dom(
     String::new()
 }
 
-/// 엔진 프로세스 시작 — stdout 을 웹뷰로 전파.
+/// `wait_for_dom` + 엔진 감시 — 엔진이 이미 끝났는데 화면이 안 바뀌면 한도를 다 채우지 않고 3초 뒤 포기한다
+/// (그 사이 엔진 마지막 출력이 화면에 닿을 시간은 준다). 호출자는 빈 값이면 `child.diag()` 를 사유로 쓴다.
+fn wait_for_dom_alive(
+    ctx: &Ctx,
+    proxy: &EventLoopProxy<Cmd>,
+    script: &str,
+    timeout_ms: u64,
+    child: &mut ChildGuard,
+) -> String {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut exited_at: Option<Instant> = None;
+    while Instant::now() < deadline {
+        let v = eval(ctx, proxy, script);
+        if !v.trim().is_empty() && v != "null" {
+            return v;
+        }
+        if exited_at.is_none() && child.exit_code().is_some() {
+            exited_at = Some(Instant::now());
+        }
+        if exited_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    String::new()
+}
+
+/// 엔진 프로세스 시작 — stdout 을 웹뷰로 전파하고 stderr 의 끝부분을 모아 둔다.
+/// 실행마다 고유한 조종·세션 파일을 쓴다(`Ctx::control_file`).
 fn start_engine(
     ctx: &Ctx,
     proxy: &EventLoopProxy<Cmd>,
     prompt: &str,
     config_file: &str,
-) -> Option<std::process::Child> {
-    let session_file = format!("{}/session.json", ctx.workspace);
-    let control_file = format!("{}/control.json", ctx.workspace);
-    let _ = std::fs::remove_file(&control_file);
-    let _ = std::fs::remove_dir_all(format!("{}/control.inbox", ctx.workspace));
+) -> Result<ChildGuard, String> {
+    ctx.run_seq.fetch_add(1, Ordering::SeqCst);
+    let session_file = ctx.session_file();
+    let control_file = ctx.control_file();
+    connect_engine::control::clear_stale(&control_file);
     // 이전 실행의 히스토리가 있으면 스텁이 has_tool_result 로 도구를 안 호출한다.
     let _ = std::fs::remove_file(&session_file);
 
@@ -313,45 +588,122 @@ fn start_engine(
         // (Plan 137 D-3 옵트인). 없으면 카드를 안 내고 기본값으로 진행한다.
         .arg("--interactive-control")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .ok()?;
+        .map_err(|e| format!("cannot start {}: {e}", ctx.engine_bin.display()))?;
+    lock(&LIVE_CHILDREN).push(child.id());
 
-    if let Some(stdout) = child.stdout.take() {
-        let proxy = proxy.clone();
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let tail = stderr_tail.clone();
         thread::spawn(move || {
-            let reader = std::io::BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(l) => {
-                        let escaped = l.replace('\\', "\\\\").replace('\'', "\\'");
-                        let js = format!(
-                            "window.__onMessage && window.__onMessage('{escaped}')"
-                        );
-                        let (tx, rx) = mpsc::channel();
-                        let _ = proxy.send_event(Cmd::Eval(js, tx));
-                        let _ = rx.recv_timeout(Duration::from_secs(5));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                            let line = String::from_utf8_lossy(&buf[..pos]).trim_end().to_string();
+                            buf.drain(..=pos);
+                            push_tail(&mut lock(&tail), line);
+                        }
                     }
-                    Err(_) => break,
                 }
+            }
+            if !buf.is_empty() {
+                push_tail(&mut lock(&tail), String::from_utf8_lossy(&buf).trim_end().to_string());
             }
         });
     }
-    Some(child)
+
+    if let Some(stdout) = child.stdout.take() {
+        let proxy = proxy.clone();
+        let tail = stderr_tail.clone();
+        thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+                // 잘못된 UTF-8 한 줄이 전달을 멈추지 않게 깨진 글자만 바꾸고 계속 읽는다(안 읽으면 엔진이 파이프에서 멈춘다).
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim_end_matches(['\n', '\r']);
+                if line.is_empty() {
+                    continue;
+                }
+                // 엔진은 시작 실패 사유를 stderr 가 아니라 `error` 이벤트(stdout)로 낸다 — 진단에 쓰도록 꼬리에도 남긴다.
+                if line.contains("\"error\"") && serde_json::from_str::<Value>(line).map(|v| v["type"] == "error").unwrap_or(false) {
+                    push_tail(&mut lock(&tail), format!("stdout: {line}"));
+                }
+                let js = format!("window.__onMessage && window.__onMessage({})", js_literal(line));
+                let (tx, rx) = mpsc::channel();
+                if proxy.send_event(Cmd::Eval(js, tx)).is_err() {
+                    // 이벤트 루프가 끝났다 — 계속 비우기만 한다.
+                    continue;
+                }
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+    }
+    Ok(ChildGuard { child: Some(child), stderr_tail })
+}
+
+/// stderr 꼬리 — 최근 20줄, 줄마다 300자까지.
+fn push_tail(tail: &mut VecDeque<String>, line: String) {
+    if line.trim().is_empty() {
+        return;
+    }
+    tail.push_back(line.chars().take(300).collect());
+    while tail.len() > 20 {
+        tail.pop_front();
+    }
 }
 
 /// 자식 엔진 프로세스 안전 래퍼 — Drop 시 남은 하위 프로세스 트리까지 정리(BUG-012).
-struct ChildGuard(Option<std::process::Child>);
+struct ChildGuard {
+    child: Option<std::process::Child>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
 
 impl ChildGuard {
     fn as_mut(&mut self) -> Option<&mut std::process::Child> {
-        self.0.as_mut()
+        self.child.as_mut()
+    }
+
+    /// 이미 끝났으면 종료 코드(신호로 끝났으면 -1), 아직 돌면 `None`.
+    fn exit_code(&mut self) -> Option<i32> {
+        match self.child.as_mut()?.try_wait() {
+            Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
+            _ => None,
+        }
+    }
+
+    /// 실패 사유로 붙일 엔진 상태 — 종료 코드(또는 실행 중)와 stderr 끝부분.
+    fn diag(&mut self) -> String {
+        let state = match self.exit_code() {
+            Some(code) => format!("engine exited with code {code}"),
+            None => "engine still running".to_string(),
+        };
+        let tail: Vec<String> = lock(&self.stderr_tail).iter().rev().take(5).rev().cloned().collect();
+        if tail.is_empty() {
+            format!("{state}; no stderr output")
+        } else {
+            format!("{state}; stderr: {}", tail.join(" | "))
+        }
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if let Some(mut c) = self.0.take() {
+        if let Some(mut c) = self.child.take() {
+            lock(&LIVE_CHILDREN).retain(|p| *p != c.id());
             if matches!(c.try_wait(), Ok(None)) {
                 connect_engine::tools::kill_process_tree(c.id());
                 let _ = c.kill();
@@ -377,6 +729,27 @@ fn wait_child(child: &mut std::process::Child, timeout_ms: u64) -> Option<i32> {
             }
             Err(_) => return None,
         }
+    }
+}
+
+/// 엔진이 스스로 끝나길 기다려 종료 코드를 검사한다. 끝나지 않으면(시간 초과로 강제 종료) 실패 —
+/// 다음 시나리오가 같은 작업 폴더에서 죽지 않은 엔진과 겹치지 않게 하는 역할도 한다. 실패한 검사 수를 돌려준다.
+fn finish_run(name: &str, child: &mut ChildGuard, expect: Option<i32>) -> u32 {
+    let mut failed = 0u32;
+    let code = child.as_mut().and_then(|c| wait_child(c, RUN_EXIT_WAIT_MS));
+    let ok = code.is_some() && (expect.is_none() || code == expect);
+    let detail = format!("exit code {:?}, expected {:?}; {}", code, expect, child.diag());
+    check(&mut failed, name, ok, Some(detail));
+    failed
+}
+
+/// 승인 결정 이름 → (허용 여부, 항상 기억, 이번 실행 동안 기억). 모르는 값은 이번만 허용으로 본다.
+fn decision_flags(decision: &str) -> (bool, bool, bool) {
+    match decision {
+        "deny" => (false, false, false),
+        "allowAlways" => (true, true, false),
+        "allowForRun" => (true, false, true),
+        _ => (true, false, false),
     }
 }
 
@@ -618,7 +991,8 @@ fn test_render_details(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
 
 // ---------------------------------------------------------------- 1. 보내기 버튼
 
-fn test_send_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> Option<ChildGuard> {
+/// 입력 → 보내기 클릭 → `prompt` IPC → 엔진 시작. 실패한 검사 수와 (시작됐다면) 엔진을 돌려준다.
+fn test_send_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> (u32, Option<ChildGuard>) {
     let mut failed = 0u32;
     clear_ipc(&ctx.ipc);
 
@@ -633,42 +1007,45 @@ fn test_send_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> Option<ChildGuard
 
     let prompt = wait_for_ipc_type(&ctx.ipc, "prompt", 10_000);
     check(&mut failed, "send button posts prompt", prompt.is_some(), None);
-    if let Some(p) = &prompt {
-        check(&mut failed,
-            "prompt carries the typed text",
-            p["value"] == "임시 폴더를 정리해 주세요",
-            Some(p["value"].as_str().unwrap_or("").to_string()),
-        );
-    }
-    if prompt.is_none() {
-        return None;
-    }
+    let Some(prompt) = prompt else {
+        return (failed, None);
+    };
+    check(
+        &mut failed,
+        "prompt carries the typed text",
+        prompt["value"] == "임시 폴더를 정리해 주세요",
+        Some(prompt["value"].as_str().unwrap_or("").to_string()),
+    );
 
-    let prompt_text = prompt.unwrap()["value"].as_str().unwrap_or("").to_string();
-    let child = start_engine(ctx, proxy, &prompt_text, &ctx.config_file);
-    check(&mut failed, "run started", child.is_some(), None);
-    if failed > 0 {
-        child.map(|c| ChildGuard(Some(c)))
-    } else {
-        child.map(|c| ChildGuard(Some(c)))
+    let prompt_text = prompt["value"].as_str().unwrap_or("").to_string();
+    match start_engine(ctx, proxy, &prompt_text, &ctx.config_file) {
+        Ok(child) => {
+            check(&mut failed, "run started", true, None);
+            (failed, Some(child))
+        }
+        Err(why) => {
+            check(&mut failed, "run started", false, Some(why));
+            (failed, None)
+        }
     }
 }
 
 // ---------------------------------------------------------------- 2. 승인 버튼
 
-fn test_permission_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
+fn test_permission_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>, child: &mut ChildGuard) -> u32 {
     let mut failed = 0u32;
-    let reason = wait_for_dom(
+    let reason = wait_for_dom_alive(
         ctx,
         proxy,
         "(function(){var c=document.querySelector('.permission-output .permission-reason');\
          return c ? c.textContent : '';})()",
         60_000,
+        child,
     );
     check(&mut failed,
         "permission card rendered",
         !reason.trim().is_empty(),
-        Some(reason.clone()),
+        Some(if reason.trim().is_empty() { child.diag() } else { reason.clone() }),
     );
     if reason.trim().is_empty() {
         return failed;
@@ -772,15 +1149,15 @@ fn test_permission_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
             Some(d["note"].as_str().unwrap_or("(null)").to_string()),
         );
     }
-    if decision.is_none() {
+    let Some(decision) = decision else {
         return failed;
-    }
+    };
 
-    if let Some(d) = &decision {
-        let request_id = d["requestId"].as_str().unwrap_or("");
-        let note = d["note"].as_str().unwrap_or("");
-        let _ = write_permission_response(&ctx.workspace, request_id, true, note);
-    }
+    answer_permission(ctx, &decision, &mut failed);
+
+    // 승인한 도구가 실제로 실행돼 그 결과가 화면에 닿았는가 — 엔진이 응답을 무시해도 화면은 유휴가 되므로 따로 본다.
+    let ran = wait_for_dom_alive(ctx, proxy, TOOL_RAN_SCRIPT, 15_000, child);
+    check(&mut failed, "approved tool ran and its result reached the screen", ran == "ran", Some(child.diag()));
 
     let idle = wait_for_dom(
         ctx,
@@ -792,6 +1169,16 @@ fn test_permission_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
     check(&mut failed, "webview left the running state", idle == "idle", Some(idle));
     failed
 }
+
+/// 도구 카드 중 종료 코드 0 을 보인 것이 있으면 `ran`, 종료 코드를 보인 카드가 하나도 없으면 빈 문자열.
+const TOOL_RAN_SCRIPT: &str = "(function(){var all=document.querySelectorAll('.tool-output');\
+     for(var i=0;i<all.length;i++){if(/(Exit: 0|종료 코드: 0)/.test(all[i].textContent)) return 'ran';}\
+     return '';})()";
+
+/// 도구 카드에 종료 코드가 하나라도 있으면 `ran`(도구가 실행된 흔적).
+const ANY_TOOL_EXIT_SCRIPT: &str = "(function(){var all=document.querySelectorAll('.tool-output');\
+     for(var i=0;i<all.length;i++){if(/(Exit: |종료 코드: )/.test(all[i].textContent)) return 'ran';}\
+     return 'none';})()";
 
 // ---------------------------------------------------------------- 3. 중지 버튼
 
@@ -809,15 +1196,17 @@ fn test_stop_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
     );
     let prompt = wait_for_ipc_type(&ctx.ipc, "prompt", 10_000);
     check(&mut failed, "second run requested", prompt.is_some(), None);
-    if prompt.is_none() {
+    let Some(prompt) = prompt else {
         return failed;
-    }
-    let prompt_text = prompt.unwrap()["value"].as_str().unwrap_or("").to_string();
-    let mut child_opt = start_engine(ctx, proxy, &prompt_text, &ctx.config_file);
-    if child_opt.is_none() {
-        return failed;
-    }
-    let mut child = ChildGuard(child_opt.take());
+    };
+    let prompt_text = prompt["value"].as_str().unwrap_or("").to_string();
+    let mut child = match start_engine(ctx, proxy, &prompt_text, &ctx.config_file) {
+        Ok(c) => c,
+        Err(why) => {
+            check(&mut failed, "second run started", false, Some(why));
+            return failed;
+        }
+    };
 
     let before: u32 = eval(
         ctx,
@@ -826,18 +1215,19 @@ fn test_stop_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
     )
     .parse()
     .unwrap_or(0);
-    let grew = wait_for_dom(
+    let grew = wait_for_dom_alive(
         ctx,
         proxy,
         &format!(
             "(function(){{return document.querySelectorAll('.permission-output').length > {before} ? 'new' : '';}})()"
         ),
         60_000,
+        &mut child,
     );
     check(&mut failed,
         "a NEW card appeared before stopping",
         grew == "new",
-        Some(format!("카드 수가 {before} 에서 늘지 않았다")),
+        Some(format!("카드 수가 {before} 에서 늘지 않았다; {}", child.diag())),
     );
     if grew != "new" {
         return failed;
@@ -860,11 +1250,13 @@ fn test_stop_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
     }
 
     let started = Instant::now();
-    let _ = write_abort(&ctx.workspace);
+    if let Err(e) = connect_engine::control::write_abort(&ctx.control_file()) {
+        check(&mut failed, "abort request written", false, Some(e.to_string()));
+    }
 
-    let code = wait_child(child.as_mut().unwrap(), 30_000);
+    let code = child.as_mut().and_then(|c| wait_child(c, 30_000));
     let elapsed = started.elapsed().as_millis() as u64;
-    check(&mut failed, "stop ended the run", code.is_some(), Some(format!("{elapsed}ms")));
+    check(&mut failed, "stop ended the run", code.is_some(), Some(format!("{elapsed}ms; {}", child.diag())));
     check(&mut failed,
         "stop was prompt, not a timeout",
         elapsed < 10_000,
@@ -887,7 +1279,80 @@ fn test_stop_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
     failed
 }
 
-// ---------------------------------------------------------------- 4. 질문 버튼
+// ---------------------------------------------------------------- 4. 거부 버튼
+
+/// 거부를 누르면 `permissionDecision{deny}` 가 가고, 엔진은 그 도구를 실행하지 않은 채 끝난다.
+fn test_deny_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
+    let mut failed = 0u32;
+    clear_ipc(&ctx.ipc);
+    // 앞 시나리오의 카드(실행된 도구 카드 포함)가 판정에 섞이지 않게 비운다.
+    let _ = eval(ctx, proxy, "(function(){document.getElementById('chat').innerHTML='';return 'done';})()");
+
+    let _ = eval(
+        ctx,
+        proxy,
+        "(function(){var i=document.getElementById('input');\
+         i.value='임시 폴더를 정리해 주세요';\
+         i.dispatchEvent(new Event('input',{bubbles:true}));\
+         document.getElementById('sendButton').click();return 'done';})()",
+    );
+    let prompt = wait_for_ipc_type(&ctx.ipc, "prompt", 10_000);
+    check(&mut failed, "deny run requested", prompt.is_some(), None);
+    let Some(prompt) = prompt else {
+        return failed;
+    };
+    let prompt_text = prompt["value"].as_str().unwrap_or("").to_string();
+    let mut child = match start_engine(ctx, proxy, &prompt_text, &ctx.config_file) {
+        Ok(c) => c,
+        Err(why) => {
+            check(&mut failed, "deny run started", false, Some(why));
+            return failed;
+        }
+    };
+
+    let reason = wait_for_dom_alive(
+        ctx,
+        proxy,
+        "(function(){var c=document.querySelector('.permission-output .permission-reason');\
+         return c ? c.textContent : '';})()",
+        60_000,
+        &mut child,
+    );
+    check(&mut failed, "permission card rendered for the deny run", !reason.trim().is_empty(), Some(child.diag()));
+    if reason.trim().is_empty() {
+        return failed;
+    }
+
+    clear_ipc(&ctx.ipc);
+    let clicked = eval(
+        ctx,
+        proxy,
+        "(function(){var b=document.querySelector('.permission-output .permission-button.deny');\
+         if(b){b.click();return 'clicked';} return 'not-found';})()",
+    );
+    check(&mut failed, "deny clicked", clicked == "clicked", Some(clicked.clone()));
+
+    let decision = wait_for_ipc_type(&ctx.ipc, "permissionDecision", 10_000);
+    check(&mut failed, "deny posts permissionDecision", decision.is_some(), None);
+    let Some(decision) = decision else {
+        return failed;
+    };
+    check(&mut failed,
+        "decision is deny",
+        decision["decision"] == "deny",
+        Some(decision["decision"].as_str().unwrap_or("").to_string()),
+    );
+    answer_permission(ctx, &decision, &mut failed);
+
+    failed += finish_run("deny run exited cleanly", &mut child, Some(0));
+    // 엔진 마지막 출력이 화면에 닿을 시간을 준 뒤 본다.
+    thread::sleep(Duration::from_millis(1000));
+    let ran = eval(ctx, proxy, ANY_TOOL_EXIT_SCRIPT);
+    check(&mut failed, "denied tool did not run", ran == "none", Some(ran));
+    failed
+}
+
+// ---------------------------------------------------------------- 5. 질문 버튼
 
 fn test_question_button(
     ctx: &Ctx,
@@ -896,6 +1361,8 @@ fn test_question_button(
 ) -> u32 {
     let mut failed = 0u32;
     clear_ipc(&ctx.ipc);
+    // 앞 시나리오(거부 실행)의 답 "고르신 것은: …" 이 화면에 남아 있으면 그것을 이번 답으로 오인한다.
+    let _ = eval(ctx, proxy, "(function(){document.getElementById('chat').innerHTML='';return 'done';})()");
 
     let _ = eval(
         ctx,
@@ -907,27 +1374,30 @@ fn test_question_button(
     );
     let prompt = wait_for_ipc_type(&ctx.ipc, "prompt", 10_000);
     check(&mut failed, "question run requested", prompt.is_some(), None);
-    if prompt.is_none() {
+    let Some(prompt) = prompt else {
         return failed;
-    }
-    let prompt_text = prompt.unwrap()["value"].as_str().unwrap_or("").to_string();
-    let mut child_opt = start_engine(ctx, proxy, &prompt_text, question_config);
-    if child_opt.is_none() {
-        return failed;
-    }
-    let mut child = ChildGuard(child_opt.take());
+    };
+    let prompt_text = prompt["value"].as_str().unwrap_or("").to_string();
+    let mut child = match start_engine(ctx, proxy, &prompt_text, question_config) {
+        Ok(c) => c,
+        Err(why) => {
+            check(&mut failed, "question run started", false, Some(why));
+            return failed;
+        }
+    };
 
-    let text = wait_for_dom(
+    let text = wait_for_dom_alive(
         ctx,
         proxy,
         "(function(){var c=document.querySelector('.question-output');\
          return c ? c.textContent : '';})()",
         40_000,
+        &mut child,
     );
     check(&mut failed,
         "question card rendered",
         text.contains("어느 폴더를 정리할까요"),
-        Some(text.clone()),
+        Some(if text.is_empty() { child.diag() } else { text.clone() }),
     );
     if !text.contains("어느 폴더를 정리할까요") {
         return failed;
@@ -975,25 +1445,26 @@ fn test_question_button(
             None,
         );
     }
-    if decision.is_none() {
+    let Some(decision) = decision else {
         return failed;
+    };
+
+    let qid = decision["requestId"].as_str().unwrap_or("");
+    let answer = decision["answer"].as_str().unwrap_or("");
+    if let Err(e) = connect_engine::control::write_question_response(&ctx.control_file(), qid, answer) {
+        check(&mut failed, "question response written", false, Some(e.to_string()));
     }
 
-    if let Some(d) = &decision {
-        let qid = d["requestId"].as_str().unwrap_or("");
-        let answer = d["answer"].as_str().unwrap_or("");
-        let _ = write_question_response(&ctx.workspace, qid, answer);
-    }
-
-    let echoed = wait_for_dom(
+    let echoed = wait_for_dom_alive(
         ctx,
         proxy,
         "(function(){var m=document.querySelectorAll('#chat .assistant-inline-output');\
          for(var i=m.length-1;i>=0;i--){if(/고르신 것은/.test(m[i].textContent)) return m[i].textContent;}\
          return '';})()",
         30_000,
+        &mut child,
     );
-    check(&mut failed, "model answered", !echoed.trim().is_empty(), Some(echoed.clone()));
+    check(&mut failed, "model answered", !echoed.trim().is_empty(), Some(child.diag()));
     check(&mut failed,
         "model received the choice",
         echoed.contains("임시 폴더"),
@@ -1001,90 +1472,139 @@ fn test_question_button(
     );
     check(&mut failed, "answer was not lost", !echoed.contains("받지 못함"), None);
 
-    let _ = wait_child(child.as_mut().unwrap(), 20_000);
-    check(&mut failed, "question run finished", true, None);
+    failed += finish_run("question run exited cleanly", &mut child, Some(0));
     failed
 }
 
 // ---------------------------------------------------------------- 조종 파일
 
-fn write_permission_response(
-    workspace: &str,
-    request_id: &str,
-    approved: bool,
-    reason: &str,
-) -> std::io::Result<()> {
-    let control_file = format!("{workspace}/control.json");
-    // 엔진 `inbox_for` 규칙: `.json` 을 뗀 뒤 `.inbox` (원본 C# InboxFor 와 같음).
-    let stem = control_file.strip_suffix(".json").unwrap_or(&control_file);
-    let inbox = format!("{stem}.inbox");
-    let _ = std::fs::create_dir_all(&inbox);
-    let name = format!(
-        "{}-{}.json",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let path = format!("{inbox}/{name}");
-    let payload = serde_json::json!({
-        "responses": [{
-            "kind": "permission",
-            "requestId": request_id,
-            "approved": approved,
-            "reason": reason,
-            // 하네스는 Allow Once 를 누른다 — 원본과 같이 이번 호출만 허용한다.
-            "remember": false,
-        }]
-    });
-    std::fs::write(&path, payload.to_string())
+/// 승인 카드 클릭(`permissionDecision`)에 대한 응답을 엔진 조종 inbox 에 쓴다.
+/// 기록은 엔진의 원자 기록기(`control::write_permission_decision`)를 그대로 쓴다 — 하네스가 따로 갖던 사본은 없앴다.
+fn answer_permission(ctx: &Ctx, decision: &Value, failed: &mut u32) {
+    let request_id = decision["requestId"].as_str().unwrap_or("");
+    let note = decision["note"].as_str().unwrap_or("");
+    let (approved, remember, remember_for_run) = decision_flags(decision["decision"].as_str().unwrap_or(""));
+    if let Err(e) = connect_engine::control::write_permission_decision(
+        &ctx.control_file(),
+        request_id,
+        approved,
+        note,
+        remember,
+        remember_for_run,
+    ) {
+        check(failed, "permission response written", false, Some(e.to_string()));
+    }
 }
 
-fn write_question_response(
-    workspace: &str,
-    question_id: &str,
-    answer: &str,
-) -> std::io::Result<()> {
-    let control_file = format!("{workspace}/control.json");
-    let stem = control_file.strip_suffix(".json").unwrap_or(&control_file);
-    let inbox = format!("{stem}.inbox");
-    let _ = std::fs::create_dir_all(&inbox);
-    let name = format!(
-        "{}-{}.json",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let path = format!("{inbox}/{name}");
-    let payload = serde_json::json!({
-        "responses": [{
-            "kind": "question",
-            "questionId": question_id,
-            "answer": answer,
-        }]
-    });
-    std::fs::write(&path, payload.to_string())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn write_abort(workspace: &str) -> std::io::Result<()> {
-    let control_file = format!("{workspace}/control.json");
-    let stem = control_file.strip_suffix(".json").unwrap_or(&control_file);
-    let inbox = format!("{stem}.inbox");
-    let _ = std::fs::create_dir_all(&inbox);
-    let name = format!(
-        "{}-{}.json",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let path = format!("{inbox}/{name}");
-    let payload = serde_json::json!({
-        "prompts": [{ "text": " ", "mode": "abort-redirect" }]
-    });
-    std::fs::write(&path, payload.to_string())
+    #[test]
+    fn decode_eval_unescapes_json_strings_and_keeps_other_values() {
+        assert_eq!(decode_eval("\"clicked\""), "clicked");
+        assert_eq!(decode_eval("\"\""), "");
+        assert_eq!(decode_eval("\"a\\nb\\\"c\\\"\""), "a\nb\"c\"");
+        assert_eq!(decode_eval("\"\\uD55C\\uAE00\""), "한글");
+        assert_eq!(decode_eval("null"), "null");
+        assert_eq!(decode_eval("42"), "42");
+        assert_eq!(decode_eval("true"), "true");
+        assert_eq!(decode_eval(""), "");
+    }
+
+    #[test]
+    fn js_literal_is_a_safe_javascript_string_for_any_engine_line() {
+        let nasty = "a'b\"c\\d\r\n\u{2028}</script>한글";
+        let lit = js_literal(nasty);
+        assert!(lit.starts_with('"') && lit.ends_with('"'));
+        assert!(!lit.contains('\n') && !lit.contains('\r'), "raw line breaks would break the JS source: {lit}");
+        // JSON → JS 리터럴 왕복: 풀면 원문이 그대로다.
+        assert_eq!(decode_eval(&lit), nasty);
+    }
+
+    #[test]
+    fn exit_code_is_zero_only_for_no_failures_and_never_wraps() {
+        assert_eq!(exit_code_for(0), 0);
+        assert_eq!(exit_code_for(1), 1);
+        assert_eq!(exit_code_for(99), 99);
+        assert_eq!(exit_code_for(256), 100, "256 failures must not wrap to a passing 0");
+        assert_eq!(exit_code_for(u32::MAX), 100);
+    }
+
+    #[test]
+    fn watchdog_limit_falls_back_to_the_default_for_missing_zero_or_garbage() {
+        assert_eq!(watchdog_limit(None), Duration::from_secs(DEFAULT_TIMEOUT_SEC));
+        assert_eq!(watchdog_limit(Some("0")), Duration::from_secs(DEFAULT_TIMEOUT_SEC));
+        assert_eq!(watchdog_limit(Some("abc")), Duration::from_secs(DEFAULT_TIMEOUT_SEC));
+        assert_eq!(watchdog_limit(Some(" 45 ")), Duration::from_secs(45));
+    }
+
+    #[test]
+    fn decision_flags_map_every_button_the_page_can_send() {
+        assert_eq!(decision_flags("allowOnce"), (true, false, false));
+        assert_eq!(decision_flags("allowForRun"), (true, false, true));
+        assert_eq!(decision_flags("allowAlways"), (true, true, false));
+        assert_eq!(decision_flags("deny"), (false, false, false));
+        assert_eq!(decision_flags("unknown"), (true, false, false));
+    }
+
+    #[test]
+    fn input_validation_names_the_problem_instead_of_failing_a_minute_later() {
+        let dir = std::env::temp_dir().join(format!("connect-harness-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("ws");
+        let good = dir.join("good.json");
+        let bad = dir.join("bad.json");
+        let bom = dir.join("bom.json");
+        std::fs::write(&good, "{\"engine\":\"openai-compat\"}").unwrap();
+        std::fs::write(&bad, "{bad json").unwrap();
+        std::fs::write(&bom, b"\xEF\xBB\xBF{}").unwrap();
+        let (ws_s, good_s, bad_s, bom_s) = (
+            ws.to_string_lossy().into_owned(),
+            good.to_string_lossy().into_owned(),
+            bad.to_string_lossy().into_owned(),
+            bom.to_string_lossy().into_owned(),
+        );
+        assert!(validate_inputs(&ws_s, &good_s, None).is_ok());
+        assert!(validate_inputs(&ws_s, &good_s, Some(&good_s)).is_ok());
+        assert!(validate_inputs(&ws_s, &bad_s, None).unwrap_err().contains("not valid JSON"));
+        assert!(validate_inputs(&ws_s, &bom_s, None).unwrap_err().contains("BOM"));
+        assert!(validate_inputs(&ws_s, &good_s, Some(&bad_s)).unwrap_err().contains("question config"));
+        let missing = dir.join("nope.json").to_string_lossy().into_owned();
+        assert!(validate_inputs(&ws_s, &missing, None).unwrap_err().contains("cannot read"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_webview_dirs_are_swept_but_fresh_and_foreign_ones_are_kept() {
+        let dir = std::env::temp_dir().join(format!("connect-harness-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mine = dir.join("connect-harness-wv-111");
+        let other = dir.join("unrelated-folder");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        // 한도가 0 이면 방금 만든 것도 "오래된" 것 — 이름이 맞는 것만 지운다.
+        sweep_stale_webview_dirs(&dir, Duration::from_secs(0));
+        assert!(!mine.exists(), "a matching old folder is removed");
+        assert!(other.exists(), "an unrelated folder is never touched");
+        // 한도가 길면 아무것도 지우지 않는다.
+        std::fs::create_dir_all(&mine).unwrap();
+        sweep_stale_webview_dirs(&dir, Duration::from_secs(3600));
+        assert!(mine.exists(), "a fresh folder is kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stderr_tail_keeps_only_the_latest_twenty_trimmed_lines() {
+        let mut tail = VecDeque::new();
+        push_tail(&mut tail, "   ".to_string());
+        assert!(tail.is_empty(), "blank lines are not kept");
+        for i in 0..30 {
+            push_tail(&mut tail, format!("line {i}"));
+        }
+        assert_eq!(tail.len(), 20);
+        assert_eq!(tail.front().unwrap(), "line 10");
+        push_tail(&mut tail, "x".repeat(1000));
+        assert_eq!(tail.back().unwrap().chars().count(), 300);
+    }
 }

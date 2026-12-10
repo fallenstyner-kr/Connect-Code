@@ -4520,7 +4520,8 @@ pub async fn dispatch_delegate_task_async(
                 value["warning"] = json!(non_git_delegate_warning(&r.worktree_path));
             }
             if r.status == "completed" {
-                ToolOutcome::ok(format!("delegated to {agent}"), value)
+                // D-12(plan/14): 한 줄 "delegated to" 만 보이면 하위 에이전트가 무엇을 보고했는지 카드에 없다.
+                ToolOutcome::ok(delegate_success_summary(&agent, &r.message), value)
             } else {
                 // RC5-3: 실패한 위임(커밋 실패 포함)을 성공으로 돌려주지 않는다.
                 let why = r.error.clone().unwrap_or_else(|| r.message.clone());
@@ -4532,6 +4533,17 @@ pub async fn dispatch_delegate_task_async(
             json!({}),
         ),
     }
+}
+
+/// 위임 성공 한 줄 요약 — 하위 에이전트 보고문의 앞부분(한 줄로 접어 400자까지)을 덧붙인다.
+fn delegate_success_summary(agent: &str, report: &str) -> String {
+    let flat = report.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return format!("delegated to {agent}");
+    }
+    let excerpt: String = flat.chars().take(400).collect();
+    let more = if flat.chars().count() > 400 { "…" } else { "" };
+    format!("delegated to {agent}: {excerpt}{more}")
 }
 
 /// 비-git 폴백 워크트리에 파일이 남았는가 (`.connect-code` 같은 결과 폴더만 있으면 아니다).
@@ -6474,6 +6486,15 @@ fn apply_patch_preserving_mixed(raw_text: &str, patch: &str) -> Result<String, S
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn d12_delegate_success_summary_carries_a_one_line_report_excerpt() {
+        assert_eq!(delegate_success_summary("executor", ""), "delegated to executor");
+        assert_eq!(delegate_success_summary("executor", "  fixed\n the bug  "), "delegated to executor: fixed the bug");
+        let long = "x".repeat(900);
+        let s = delegate_success_summary("executor", &long);
+        assert!(s.ends_with('…') && s.chars().count() < 440, "{}", s.chars().count());
+    }
     use crate::config::PermissionMode;
 
     #[test]

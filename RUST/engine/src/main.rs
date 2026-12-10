@@ -1085,7 +1085,12 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             // 끝점이 비어 있는 로컬 A2A 에이전트는 설정에서 합성한 Card 를 보인다(원격 탐색 대상이 아니다).
             let local = if endpoint.trim().is_empty() {
                 v["agentId"].as_str().and_then(|id| {
-                    let cfg = agent_manager::load_agents_config(&cwd, settings.as_ref());
+                    // D-11(plan/14): 관리 창이 지금 편집 중인 설정(`config`)을 함께 보내면 저장 전의 에이전트도 탐색된다.
+                    let inline = v["config"]
+                        .is_object()
+                        .then(|| serde_json::from_value::<agent_manager::AgentsConfig>(v["config"].clone()).ok())
+                        .flatten();
+                    let cfg = inline.unwrap_or_else(|| agent_manager::load_agents_config(&cwd, settings.as_ref()));
                     agent_manager::discover_local_agent_card(&cfg, id)
                 })
             } else {

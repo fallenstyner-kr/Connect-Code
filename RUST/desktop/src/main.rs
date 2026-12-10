@@ -747,23 +747,14 @@ fn sync_local_a2a_server(
                         }
                     }
 
-                    let reply = format!(
-                        "[{}] received: {}",
-                        cfg_now.main_agent.name,
-                        prompt_text.trim()
-                    );
-                    st.add_artifact(
+                    // D-8(plan/14): 메인 에이전트는 외부 A2A 요청을 받지 않는다(받은 글을 되돌려 주고 완료로 응답하지 않는다).
+                    let err_msg = connect_engine::agent_manager::main_agent_over_a2a_unsupported(&cfg_now);
+                    let _ = st.update_status(
                         &task.id,
-                        connect_engine::a2a::Artifact::text("response", &reply),
+                        connect_engine::a2a::TaskState::Failed,
+                        Some(&err_msg),
                     );
-                    let done = st
-                        .update_status(
-                            &task.id,
-                            connect_engine::a2a::TaskState::Completed,
-                            Some(&reply),
-                        )
-                        .unwrap_or(task);
-                    Ok(connect_engine::a2a::SendMessageResponse::from_task(done))
+                    Err(err_msg)
                 })
             });
 
@@ -6393,23 +6384,10 @@ fn apply_select(config_file: &str, m: &Value) -> std::io::Result<()> {
     config_file::replace(config_file, &cfg.to_string())
 }
 
+/// 중지 요청을 엔진 조종 inbox 에 쓴다 — 엔진의 원자 기록기(임시 파일 → 이름 변경)를 그대로 쓴다.
+/// 예전엔 여기에 사본이 있었고 `std::fs::write` 로 곧바로 써서, 엔진이 쓰는 도중의 파일을 읽으면 중지가 버려질 수 있었다(plan/15 H-3).
 fn write_abort(workspace: &str) -> std::io::Result<()> {
-    let control_file = desktop_control_file(workspace);
-    let inbox = control_file.with_extension("inbox");
-    let _ = std::fs::create_dir_all(&inbox);
-    let name = format!(
-        "{}-{}.json",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let path = inbox.join(name);
-    let payload = serde_json::json!({
-        "prompts": [{ "text": " ", "mode": "abort-redirect" }]
-    });
-    std::fs::write(&path, payload.to_string())
+    connect_engine::control::write_abort(&desktop_control_file(workspace))
 }
 
 // ── 데스크톱 버튼 실제 기능 구현 (원본 SidebarChatProvider.ts 동등화) ─────────

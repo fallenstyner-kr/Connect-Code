@@ -423,6 +423,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         })
     };
 
+    // plan/15 H-14: `stub://` 는 시험용 가짜 모델이다 — 제품에서 실수로 쓰면 진짜 답처럼 보이므로 stderr 한 줄로 알린다(이벤트 목록은 건드리지 않는다).
+    if settings.base_url.starts_with("stub://") {
+        eprintln!(
+            "{}",
+            crate::i18n::tr(
+                "[warn] 서버 주소가 stub:// 입니다 — 시험용 가짜 모델이 응답합니다(실제 모델이 아닙니다).",
+                "[warn] The server address is stub:// — a fake test model is answering (not a real model)."
+            )
+        );
+    }
+
     // 모델이 비어 있는 상태로 실행되면 서버의 `/models` 목록을 조회해 프로필과 일치하거나 첫 번째 모델을 자동 선택한다.
     // plan/05 §3.6: 콜드스타트 자동 탐색은 짧은 상한(`PROBE_TIMEOUT_MS` = 5s)으로 제한한다.
     if settings.model.trim().is_empty() && !settings.base_url.starts_with("stub://") {
@@ -6253,12 +6264,11 @@ async fn start_local_a2a_server(
                 }
             }
 
-            let reply = format!("[{}] received: {}", cfg_now.main_agent.name, prompt_text.trim());
-            st.add_artifact(&task.id, crate::a2a::Artifact::text("response", &reply));
-            let done = st
-                .update_status(&task.id, crate::a2a::TaskState::Completed, Some(&reply))
-                .unwrap_or(task);
-            Ok(crate::a2a::SendMessageResponse::from_task(done))
+            // D-8(plan/14): 메인 에이전트는 외부 A2A 요청을 받지 않는다 — 예전에는 받은 글을 되돌려 주고 `Completed`
+            // 로 응답해, 호출한 쪽이 실제로 처리된 것으로 믿었다.
+            let err_msg = crate::agent_manager::main_agent_over_a2a_unsupported(&cfg_now);
+            let _ = st.update_status(&task.id, crate::a2a::TaskState::Failed, Some(&err_msg));
+            Err(err_msg)
         })
     });
 
@@ -7883,7 +7893,48 @@ pub async fn run_subagent(
             }
         }
     }
+    if final_text.is_empty() {
+        // D-1(plan/14): 12턴을 도구 호출로만 다 쓰면 `final_text` 는 비어 있다. 예전에는 이 빈 문자열이
+        // `Ok` 로 올라가 잘린 일이 "완료 + 빈 보고"가 됐다. 메인 루프(`iteration_limit_wrap_up`)처럼 도구
+        // 없는 마무리 턴으로 진행 상황을 받고, 어떤 경우에도 성공으로 돌려주지 않는다.
+        return Err(anyhow::anyhow!(subagent_turn_limit_message(
+            subagent_wrap_up(&provider, &mut history, &cancel_rx).await.as_deref()
+        )));
+    }
     Ok(final_text)
+}
+
+/// 하위 에이전트가 턴 한도에 닿았을 때의 실패 문구. `progress` 가 있으면 그 정리를 함께 싣는다.
+fn subagent_turn_limit_message(progress: Option<&str>) -> String {
+    let head = crate::i18n::tr(
+        "하위 에이전트가 최종 보고 없이 턴 한도(12)에 닿아 작업이 끝나지 않았습니다.",
+        "The sub-agent hit its turn limit (12) before giving a final report, so the task is unfinished.",
+    );
+    match progress.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => format!(
+            "{head} {}\n{p}",
+            crate::i18n::tr("지금까지의 진행 상황:", "Progress so far:")
+        ),
+        None => head,
+    }
+}
+
+/// 턴 한도에 닿은 하위 에이전트에게 도구 없이 한 번 더 물어 진행 상황을 받는다. 실패·중지·빈 답이면 `None`.
+async fn subagent_wrap_up(
+    provider: &Provider,
+    history: &mut Vec<Value>,
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+) -> Option<String> {
+    if *cancel_rx.borrow() {
+        return None;
+    }
+    history.push(json!({
+        "role": "user",
+        "content": "[Turn limit reached] You cannot call any more tools. In plain text, state what you completed, what is still unfinished, and what the next step would be."
+    }));
+    let turn = provider.chat(history, &[], cancel_rx).await.ok()?;
+    let text = turn.text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// `/undo` · `/redo` 결과에 사람이 읽는 `message` 를 붙인다 — 없으면 화면에 원시 JSON 이
@@ -10033,6 +10084,51 @@ pub(crate) mod tests {
             .map(|m| m["content"].as_str().unwrap_or("").to_string())
             .unwrap_or_default();
         assert!(last_user.contains("[Empty Response Recovery] attempt 1/3"), "{last_user}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-1(plan/14): 12턴을 도구 호출로만 쓰면 빈 `Ok("")` 가 아니라 실패 + 마무리 정리가 올라간다.
+    #[tokio::test]
+    async fn d1_run_subagent_that_spends_every_turn_on_tools_fails_with_a_wrap_up() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-subagent-limit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut turns: Vec<String> = (0..12)
+            .map(|i| sse_tool_turn(&format!("c{i}"), "glob", json!({ "pattern": "*.nothing" })))
+            .collect();
+        turns.push(sse_text_turn("done: scanned files; left: the report", "stop"));
+        let (base_url, reqs) = spawn_scripted_sse_server(turns).await;
+        let mut settings = Settings::default();
+        settings.engine = crate::config::EngineId::OpenaiCompat;
+        settings.base_url = base_url;
+        settings.model = "mock-gpt".into();
+        let err = run_subagent(&settings, &dir, "scan", None).await.expect_err("a truncated run must not be Ok");
+        let msg = err.to_string();
+        assert!(msg.contains("done: scanned files; left: the report"), "{msg}");
+        let reqs = reqs.lock().await;
+        assert_eq!(reqs.len(), 13, "12 tool turns + exactly one wrap-up");
+        let wrap = &reqs[12];
+        assert!(wrap["tools"].as_array().map_or(true, |t| t.is_empty()), "the wrap-up turn must carry no tools");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-1: 마무리 턴까지 비어도 성공이 아니라 한도 문구만 있는 실패다.
+    #[tokio::test]
+    async fn d1_run_subagent_turn_limit_without_a_wrap_up_still_fails() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-subagent-limit2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut turns: Vec<String> = (0..12)
+            .map(|i| sse_tool_turn(&format!("c{i}"), "glob", json!({ "pattern": "*.nothing" })))
+            .collect();
+        turns.push(sse_text_turn("", "stop"));
+        let (base_url, _reqs) = spawn_scripted_sse_server(turns).await;
+        let mut settings = Settings::default();
+        settings.engine = crate::config::EngineId::OpenaiCompat;
+        settings.base_url = base_url;
+        settings.model = "mock-gpt".into();
+        let err = run_subagent(&settings, &dir, "scan", None).await.expect_err("must fail");
+        assert!(err.to_string().contains("12"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

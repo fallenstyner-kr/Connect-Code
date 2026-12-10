@@ -24,6 +24,10 @@ pub const A2A_PROTOCOL_VERSION: &str = "1.0";
 pub const WELL_KNOWN_AGENT_CARD_PATH: &str = "/.well-known/agent-card.json";
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_LOG_READ_LIMIT: usize = 40;
+/// D-10(plan/14): 작업 로그가 이 크기를 넘으면 한 번 `.1` 로 돌린다(최근 1개만 유지).
+const A2A_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// 최근 항목을 읽을 때 항목 하나에 잡는 바이트 상한(끝에서부터 이만큼×개수만 읽는다).
+const A2A_LOG_BYTES_PER_ENTRY: u64 = 4096;
 
 // ================================================================ Time & Utilities
 
@@ -779,12 +783,50 @@ pub fn append_a2a_task_log_to(path: &Path, entry: &A2aTaskLogEntry) -> Result<()
         std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
     let line = serde_json::to_string(entry).map_err(|e| format!("serialize error: {e}"))?;
+    rotate_a2a_log_if_large(path, A2A_LOG_MAX_BYTES);
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| format!("open a2a log failed: {e}"))?;
     writeln!(f, "{line}").map_err(|e| format!("write a2a log failed: {e}"))
+}
+
+/// 로그가 `max_bytes` 를 넘었으면 `<이름>.jsonl.1` 로 옮긴다(이전 `.1` 은 대체). 실패해도 기록은 계속한다.
+fn rotate_a2a_log_if_large(path: &Path, max_bytes: u64) {
+    let too_big = std::fs::metadata(path).map(|m| m.len() > max_bytes).unwrap_or(false);
+    if !too_big {
+        return;
+    }
+    let mut rotated = path.as_os_str().to_owned();
+    rotated.push(".1");
+    let rotated = PathBuf::from(rotated);
+    let _ = std::fs::remove_file(&rotated);
+    if let Err(e) = std::fs::rename(path, &rotated) {
+        eprintln!("[a2a] could not rotate the task log {}: {e}", path.display());
+    }
+}
+
+/// 파일 끝에서 `want` 줄을 파싱할 만큼만 읽는다 — 로그가 커도 읽는 양은 일정하다. 모자라면 전체를 읽는다.
+fn read_log_tail(path: &Path, want: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let window = (want as u64).saturating_mul(A2A_LOG_BYTES_PER_ENTRY);
+    if len <= window {
+        let mut raw = String::new();
+        f.read_to_string(&mut raw).ok()?;
+        return Some(raw);
+    }
+    f.seek(SeekFrom::Start(len - window)).ok()?;
+    let mut bytes = Vec::with_capacity(window as usize);
+    f.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // 첫 줄은 중간에서 잘렸을 수 있다.
+    Some(match text.find('\n') {
+        Some(i) => text[i + 1..].to_string(),
+        None => String::new(),
+    })
 }
 
 pub fn append_a2a_task_log(entry: &A2aTaskLogEntry) {
@@ -799,16 +841,24 @@ pub fn read_recent_a2a_tasks_from(path: &Path, limit: usize) -> Vec<A2aTaskLogEn
     } else {
         limit.min(200)
     };
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let parse = |raw: &str| -> Vec<A2aTaskLogEntry> {
+        raw.lines()
+            .rev()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<A2aTaskLogEntry>(l).ok())
+            .take(cap)
+            .collect()
+    };
+    let Some(tail) = read_log_tail(path, cap) else {
         return Vec::new();
     };
-    let mut items: Vec<A2aTaskLogEntry> = raw
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<A2aTaskLogEntry>(l).ok())
-        .take(cap)
-        .collect();
+    let mut items = parse(&tail);
+    if items.len() < cap {
+        // 꼬리만으로 모자라면(긴 항목이 많을 때) 전체를 읽는다 — 결과는 예전과 같다.
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            items = parse(&raw);
+        }
+    }
     // Return newest-first.
     if items.is_empty() {
         items.clear();
@@ -2096,6 +2146,49 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(listed.total_size, 2);
+    }
+
+    /// D-10(plan/14): 큰 로그도 끝에서부터 필요한 만큼만 읽고, 결과는 전체를 읽던 때와 같다(최신순).
+    #[test]
+    fn d10_reading_recent_tasks_from_a_large_log_matches_a_full_read() {
+        let dir = std::env::temp_dir().join(format!("connect-a2a-log-tail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a2a-tasks.jsonl");
+        for i in 1..=300 {
+            append_a2a_task_log_to(
+                &file,
+                &A2aTaskLogEntry { task_id: format!("t-{i}"), summary: "x".repeat(200), ..Default::default() },
+            )
+            .unwrap();
+        }
+        assert!(std::fs::metadata(&file).unwrap().len() > 5 * A2A_LOG_BYTES_PER_ENTRY, "the log must be larger than the tail window");
+        let recent = read_recent_a2a_tasks_from(&file, 5);
+        let ids: Vec<&str> = recent.iter().map(|e| e.task_id.as_str()).collect();
+        assert_eq!(ids, ["t-300", "t-299", "t-298", "t-297", "t-296"]);
+        // 한도보다 항목이 적은 작은 로그도 그대로 읽힌다.
+        let small = dir.join("small.jsonl");
+        append_a2a_task_log_to(&small, &A2aTaskLogEntry { task_id: "only".into(), ..Default::default() }).unwrap();
+        assert_eq!(read_recent_a2a_tasks_from(&small, 10).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-10: 임계를 넘으면 `.1` 로 한 번 돌리고 새 파일에서 이어 쓴다(이전 `.1` 은 대체).
+    #[test]
+    fn d10_a2a_log_rotates_once_it_passes_the_size_limit() {
+        let dir = std::env::temp_dir().join(format!("connect-a2a-log-rot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a2a-tasks.jsonl");
+        std::fs::write(&file, "x".repeat(300)).unwrap();
+        rotate_a2a_log_if_large(&file, 1000);
+        assert!(file.is_file(), "below the limit nothing moves");
+        rotate_a2a_log_if_large(&file, 100);
+        assert!(!file.exists());
+        let rotated = dir.join("a2a-tasks.jsonl.1");
+        assert_eq!(std::fs::metadata(&rotated).unwrap().len(), 300);
+        std::fs::write(&file, "y".repeat(400)).unwrap();
+        rotate_a2a_log_if_large(&file, 100);
+        assert_eq!(std::fs::metadata(&rotated).unwrap().len(), 400, "the previous .1 is replaced");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

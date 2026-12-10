@@ -952,7 +952,7 @@
           ? '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "최대 재시도 (Max Retries)" : "Max Retries") + '</span><input class="cc-am-input" id="ccAmRetries" type="number" min="0" max="5" value="' + esc(agent.max_retries != null ? agent.max_retries : 2) + '"/></div>'
           : '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "기본 역할" : "Role") + '</span><input class="cc-am-input" type="text" value="Orchestrator (Main)" disabled/></div>') +
         '</div>' +
-        '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "바인딩 스킬 요구 도구 (required_tools)" : "Required Tools from Bound Skills") + '</span>' +
+        '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "바인딩 스킬이 선언한 도구 (참고용 — 강제되지 않음, 하위 에이전트는 MCP 바인딩 도구만 씁니다)" : "Tools declared by bound skills (informational, not enforced — a sub-agent only gets tools through MCP bindings)") + '</span>' +
         '<div class="cc-am-test-box">' + esc(reqTools.length ? reqTools.join(", ") : (ko ? "없음 (순수 텍스트/MCP 위임 실행)" : "None (text / bound MCP execution)")) + '</div></div>';
     }
 
@@ -1005,7 +1005,7 @@
       '    <label>' + esc(ko ? "기본 타임아웃(초)" : "Default Timeout(s)") + ' <input type="number" id="ccAmPolTo" min="5" max="600" value="' + esc(pol.sub_agent_timeout_sec || 60) + '"/></label>' +
       '    <label><input type="checkbox" id="ccAmPolFb"' + (pol.fallback_to_main_on_sub_error !== false ? " checked" : "") + '/> ' + esc(ko ? "서브 오류 시 메인 폴백" : "Fallback to Main") + '</label>' +
       '    <label><input type="checkbox" id="ccAmPolA2aVerify"' + (a2aGlobal.verify_cards_before_dispatch ? " checked" : "") + '/> ' + esc(ko ? "A2A 사전 검증" : "A2A Pre-Verify") + '</label>' +
-      '    <label><input type="checkbox" id="ccAmPolLocalSrv"' + (a2aGlobal.local_server_enabled ? " checked" : "") + '/> ' + esc(ko ? "로컬 A2A HTTP 서버" : "Local A2A HTTP Server") + '</label>' +
+      '    <label><input type="checkbox" id="ccAmPolLocalSrv"' + (a2aGlobal.local_server_enabled ? " checked" : "") + '/> ' + esc(ko ? "로컬 A2A HTTP 서버 (하위 에이전트 id 로만 호출 가능)" : "Local A2A HTTP Server (sub-agents only, addressed by id)") + '</label>' +
       '    <label>' + esc(ko ? "포트" : "Port") + ' <input type="number" id="ccAmPolLocalPort" min="1024" max="65535" value="' + esc(a2aGlobal.local_server_port || 18790) + '" style="width:72px"/></label>' +
       '    <label><input type="checkbox" id="ccAmPolRecordLog"' + (a2aGlobal.record_task_log !== false ? " checked" : "") + '/> ' + esc(ko ? "A2A 통신 이력 기록" : "Record A2A Task Log") + '</label>' +
       '    <label><input type="checkbox" id="ccAmPolToken"' + (a2aGlobal.require_token ? " checked" : "") + '/> ' + esc(ko ? "다른 프로그램의 접근을 토큰으로 제한" : "Restrict access with a token") + '</label>' +
@@ -1614,7 +1614,8 @@
         requestSeq: seq,
         endpointUrl: (agent.a2a && agent.a2a.endpoint_url) || "",
         agentCardUrl: (agent.a2a && agent.a2a.agent_card_url) || "",
-        authRef: (agent.a2a && agent.a2a.auth_ref) || ""
+        authRef: (agent.a2a && agent.a2a.auth_ref) || "",
+        config: cfg
       });
     });
     if (a2aVerBtn) a2aVerBtn.addEventListener("click", function () {

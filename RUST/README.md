@@ -23,7 +23,7 @@ cargo build
 ## 테스트
 
 ```powershell
-cargo test --workspace   # engine 596 lib + desktop + 통합 13개 스위트 (streaming_sse 13 포함) 0 실패 · 하네스 46/46
+cargo test --workspace   # engine 596 lib + desktop + 통합 13개 스위트 (streaming_sse 13 포함) 0 실패 · 하네스 58/58
 ```
 
 ### A-1 차분 시험 (원본 CLI ↔ 이 엔진, 같은 입력)
@@ -48,10 +48,10 @@ New-Item -ItemType Directory -Path $ws | Out-Null
 [System.IO.File]::WriteAllText("$ws\config.json", '{"engine":"openai-compat","baseUrl":"stub://default","model":"stub-model","mode":"edit","permissionMode":"workspaceWrite"}')
 [System.IO.File]::WriteAllText("$ws\question-config.json", '{"engine":"openai-compat","baseUrl":"stub://default","model":"stub-model","mode":"edit","permissionMode":"workspaceWrite","stubMode":"ask"}')
 .\target\debug\connect-harness.exe $ws "$ws\config.json" "$ws\question-config.json"
-# 종료 코드 0 = 전부 통과. 질문 시나리오를 빼면 40개 검사.
+# 종료 코드 0 = 전부 통과(실패 시 1~100, 시간 초과 124, 입력 오류 2). 질문 시나리오를 빼면 47개 검사.
 ```
 
-6개 시나리오 · **46개 검사**(실측: **46/46 ALL PASS**, 17초):
+7개 시나리오 · **58개 검사**(실측: **58/58 ALL PASS**, 약 9초, 디버그 빌드):
 1. **보내기 버튼** — 입력 → 클릭 → prompt IPC → 엔진 실행
 2. **승인 버튼** — 카드 렌더 → Allow Once 클릭 → permissionDecision → 조종 파일
 3. **중지 버튼** — 새 카드 → 중지 클릭 → stopGeneration → 조종 파일 → 신속 종료
@@ -62,7 +62,14 @@ New-Item -ItemType Directory -Path $ws | Out-Null
    **질문 자유입력 + 카운트다운** · **카드 수 상한(460개 이벤트 → DOM ≤400)** ·
    **Allow Always: 비critical 은 뜨고 critical 은 안 뜬다**(원본 규칙)
 
-질문 시나리오를 빼면 40개 검사. `question-config.json` 을 주면 6개가 추가된다.
+질문 시나리오를 빼면 47개 검사. `question-config.json` 을 주면 11개가 추가된다.
+
+2026-12-10 plan/15 로 하네스 자체의 결함을 고쳤다 — 검사 수는 46 → 58(승인한 도구가 실제로 실행됐는지, 거부한 도구가 실행되지 않았는지, 엔진 종료 코드, critical 카드의 Allow Always 숨김을 실제 카드로 확인).
+- **종료 코드는 실패 검사 수를 따른다**(이전엔 보내기 시나리오의 실패가 코드에 반영되지 않았다). 256건이 0 으로 돌아가지 않는다.
+- **멈추지 않는다** — 감시 스레드가 전체 제한(기본 600초, `CONNECT_HARNESS_TIMEOUT_SEC`)을 넘기면 시나리오 이름과 함께 종료 코드 124 로 끝내고, 워커 패닉은 101. 엔진이 일찍 죽으면 60초를 채우지 않고 그 자리에서 stderr·오류 이벤트와 함께 실패한다.
+- **입력을 먼저 검사한다** — 설정 파일이 없거나 JSON 이 깨졌거나 BOM 이 있으면 시작 전에 사유와 함께 종료 코드 2.
+- **실행마다 조종·세션 파일이 따로**(`control-N.json` · `session-N.json`) — 앞 엔진과 파일을 나눠 갖지 않고, 끝나면 지운다. 조종 파일 기록은 엔진의 `control::*` 원자 기록기를 그대로 쓴다.
+- WebView2 데이터 폴더는 exe 옆이 아니라 임시 폴더(`connect-harness-wv-<pid>`)이며 끝나면 지운다(남은 것은 6시간 뒤 다음 실행이 정리).
 
 과거에 "시나리오 3·4 가 엔진 자식을 거두지 않아 멈는다", "시나리오 3의 잔여 1건은 하네스
 순서 문제이고 엔진·웹뷰 결함이 아니다" 라고 적혀 있었으나 **둘 다 엔진 결함**이었다

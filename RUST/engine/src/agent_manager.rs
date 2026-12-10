@@ -13,7 +13,11 @@ use std::time::{Duration, Instant};
 pub const SCHEMA_VERSION: &str = "1.0";
 /// 작업공간 에이전트 설정 파일 이름 — 사용자 폴더의 작업공간 저장소(`storage::root`) 안에 둔다.
 pub const AGENTS_CONFIG_FILE: &str = "agents_config.json";
+/// MCP 도구를 쓰는 하위 에이전트가 한 번 호출에서 도구를 부를 수 있는 라운드 수.
+const MCP_TOOL_ROUNDS: usize = 4;
 const MAX_SKILL_BODY_BYTES: usize = 16 * 1024;
+/// 스킬 본문이 `MAX_SKILL_BODY_BYTES` 로 잘렸을 때 본문 끝에 붙는 꼬리표.
+const SKILL_TRUNCATED_FOOTER: &str = "\n…(skill body truncated)";
 
 // ================================================================ 데이터 모델
 
@@ -917,7 +921,8 @@ pub fn save_agents_config(cwd: &Path, cfg: &AgentsConfig) -> Result<PathBuf, Str
     }
     let body = serde_json::to_string_pretty(&normalized)
         .map_err(|e| crate::i18n::tr(&format!("JSON 직렬화 실패: {e}"), &format!("JSON serialization failed: {e}")))?;
-    std::fs::write(&path, body).map_err(|e| crate::i18n::tr(&format!("agents_config.json 저장 실패: {e}"), &format!("Failed to save agents_config.json: {e}")))?;
+    // D-7(plan/14): 쓰는 도중 종료돼도 반쪽 파일이 남지 않도록 임시 파일에 쓴 뒤 바꿔 친다(다른 상태 파일과 같다).
+    crate::storage::atomic_write(&path, body.as_bytes()).map_err(|e| crate::i18n::tr(&format!("agents_config.json 저장 실패: {e}"), &format!("Failed to save agents_config.json: {e}")))?;
     Ok(path)
 }
 
@@ -1245,7 +1250,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let footer = "\n…(skill body truncated)";
+    let footer = SKILL_TRUNCATED_FOOTER;
     let mut end = max_bytes.saturating_sub(footer.len()).min(s.len());
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
@@ -1606,6 +1611,9 @@ pub fn build_sub_agent_system_prompt(sub: &SubAgentConfig, cwd: &Path) -> (Strin
 
     for binding in bindings {
         if let Some(meta) = load_bound_skill_meta(binding, cwd, &sub.server.mcp_settings) {
+            for note in bound_skill_notices(&meta, sub.mcp_bindings.iter().any(|m| m.enabled)) {
+                skill_notice(&format!("{}:{}", sub.id, meta.skill_id), &note);
+            }
             parts.push(format!(
                 "## Skill: {} (v{}, priority {})\n{}",
                 meta.name, meta.version, binding.priority, meta.body
@@ -1707,6 +1715,38 @@ fn load_bound_skill_meta(binding: &SkillBinding, cwd: &Path, user_settings: &Val
     }
     let raw = std::fs::read_to_string(&resolved).ok()?;
     parse_agent_skill_md(&raw, &resolved.to_string_lossy())
+}
+
+/// D-4·D-5(plan/14): 바인딩한 스킬이 그대로 쓰이지 못하는 이유 — 본문이 잘렸거나, 요구하는 도구를 줄 수 없다.
+/// 프롬프트 내용은 바꾸지 않고 알리기만 한다.
+fn bound_skill_notices(meta: &AgentSkillMeta, has_mcp_tools: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    if meta.body.ends_with(SKILL_TRUNCATED_FOOTER) {
+        notes.push(crate::i18n::tr(
+            &format!("스킬 '{}' 본문이 {}KiB 한도로 잘려 일부만 적용됩니다", meta.name, MAX_SKILL_BODY_BYTES / 1024),
+            &format!("Skill '{}' was cut at the {} KiB limit, so only part of it applies", meta.name, MAX_SKILL_BODY_BYTES / 1024),
+        ));
+    }
+    if !meta.required_tools.is_empty() && !has_mcp_tools {
+        let list = meta.required_tools.join(", ");
+        notes.push(crate::i18n::tr(
+            &format!("스킬 '{}' 이 요구하는 도구({list})를 이 하위 에이전트는 쓸 수 없습니다 (MCP 바인딩으로만 도구를 갖습니다)", meta.name),
+            &format!("Skill '{}' asks for tools ({list}) this sub-agent cannot use (it only gets tools through MCP bindings)", meta.name),
+        ));
+    }
+    notes
+}
+
+/// 실행 카드에는 호출마다, 로그(stderr)에는 같은 항목을 한 번만 남긴다.
+fn skill_notice(key: &str, text: &str) {
+    live_note("tool", &format!("⚠ {text}"));
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let id = format!("{key}|{text}");
+    if !seen.contains(&id) {
+        seen.push(id);
+        eprintln!("[agents] {text}");
+    }
 }
 
 /// 연결한 스킬을 읽지 않을 때 한 번만 알린다.
@@ -2552,6 +2592,18 @@ fn live_note(kind: &str, text: &str) {
     let _ = LIVE_RUN.try_with(|run| run.note(kind, text));
 }
 
+/// D-9(plan/14): 호출자가 준 id(`pre_process_1`, 모델의 `call_1` …)는 턴마다 되풀이되어 작업 로그에서 호출을 가를 수 없다.
+/// 짧은 무작위 접미사를 붙여 호출마다 고유하게 만든다. 비었으면 새 UUID.
+fn unique_a2a_task_id(requested: &str) -> String {
+    let base = requested.trim();
+    let uid = uuid::Uuid::new_v4().to_string();
+    if base.is_empty() {
+        uid
+    } else {
+        format!("{base}-{}", &uid[..8])
+    }
+}
+
 async fn invoke_sub_agent_inner(
     sub: &SubAgentConfig,
     payload: &TaskPayload,
@@ -2560,11 +2612,7 @@ async fn invoke_sub_agent_inner(
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> SubAgentResult {
     let started = Instant::now();
-    let a2a_task_id = if payload.task_id.trim().is_empty() {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        payload.task_id.clone()
-    };
+    let a2a_task_id = unique_a2a_task_id(&payload.task_id);
     let a2a_context_id = format!("ctx_{}", sub.id);
     let protocol_label = format!("A2A/{}", crate::a2a::A2A_PROTOCOL_VERSION);
 
@@ -3335,7 +3383,7 @@ async fn invoke_sub_agent_with_mcp_tools(
 
     // `leases` 는 이 함수의 어느 반환 경로에서든(오류의 `?` 포함) drop 되며 풀에 반납된다 — 전엔
     // `?` 로 빠지는 경로에서 `cleanup_mcp_manager` 를 건너뛰어 띄운 프로세스가 남을 수 있었다.
-    let (leases, tool_defs, tool_map, problems) = setup;
+    let (leases, tool_defs, tool_map, mut problems) = setup;
     if is_cancelled_opt(cancel) {
         return Err("cancelled".to_string());
     }
@@ -3357,8 +3405,9 @@ async fn invoke_sub_agent_with_mcp_tools(
     ];
     let mut used_tools: Vec<String> = Vec::new();
     let mut final_text = String::new();
+    let mut finished = false;
 
-    for _round in 0..4 {
+    for _round in 0..MCP_TOOL_ROUNDS {
         // plan/06 §3.4: 서브에이전트 LLM 호출도 `"stream": true` 로 전환해 토큰 단위 스트리밍과
         // 즉각 취소를 지원한다(mock JSON 서버는 응답 헤더/본문 자동 판별로 하위 호환 유지).
         let body = json!({
@@ -3387,6 +3436,7 @@ async fn invoke_sub_agent_with_mcp_tools(
         }
         final_text = msg_text;
         if tool_calls.is_empty() {
+            finished = true;
             break;
         }
         messages.push(msg);
@@ -3467,6 +3517,49 @@ async fn invoke_sub_agent_with_mcp_tools(
                 "tool_call_id": tc_id,
                 "content": tool_out,
             }));
+        }
+    }
+
+    // D-6(plan/14): 마지막 라운드까지 도구만 불렀다면 `final_text` 는 그 라운드의 (빈) 곁말이다. 도구 없이
+    // 한 번 더 물어 답을 받고, 그래도 비면 "한도에 닿았다"는 표지를 답으로 올린다 — 호출자의 빈 답 오류는
+    // "Max Tokens 를 늘리세요"라는 틀린 조치를 안내했고, 오류로 돌려주면 재시도가 도구를 또 실행한다.
+    if !finished && !is_cancelled_opt(cancel) {
+        problems.push(crate::i18n::tr(
+            &format!("도구 호출 한도({MCP_TOOL_ROUNDS}라운드)에 닿았습니다"),
+            &format!("hit the tool-call limit ({MCP_TOOL_ROUNDS} rounds)"),
+        ));
+        messages.push(json!({
+            "role": "user",
+            "content": "[Tool-call limit reached] You cannot call any more tools. Answer now in plain text with what you have, and say what is still missing.",
+        }));
+        let mut body = json!({
+            "model": sub.server.model_id,
+            "stream": true,
+            "temperature": sub.server.temperature,
+            "top_p": sub.server.top_p,
+            "max_tokens": sub.server.max_tokens,
+            "messages": messages,
+        });
+        add_top_k(&mut body, &sub.server);
+        if let Ok((wrap_text, _)) = send_openai_compat_streamed(
+            client,
+            &url,
+            api_key.as_deref(),
+            &body,
+            Duration::from_secs(timeout_sec),
+            cancel,
+        )
+        .await
+        {
+            if !wrap_text.trim().is_empty() {
+                final_text = wrap_text;
+            }
+        }
+        if final_text.trim().is_empty() {
+            final_text = crate::i18n::tr(
+                &format!("[하위 에이전트가 도구 호출 한도({MCP_TOOL_ROUNDS}라운드)에 닿아 최종 답을 내지 못했습니다]"),
+                &format!("[The sub-agent hit its tool-call limit ({MCP_TOOL_ROUNDS} rounds) without a final answer]"),
+            );
         }
     }
 
@@ -3776,6 +3869,12 @@ async fn send_openai_compat_streamed(
             _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
         };
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            // D-2(plan/14): HTTP 200 에 `{"error": …}` 만 오는 서버 — 빈 답으로 오진하지 않는다.
+            if val["choices"].as_array().map_or(true, |c| c.is_empty()) {
+                if let Some(why) = stream_error_text(&val) {
+                    return Err(server_error_message(&why));
+                }
+            }
             let msg = &val["choices"][0]["message"];
             let text = msg["content"].as_str().unwrap_or("").to_string();
             let tcs = msg["tool_calls"].as_array().cloned().unwrap_or_default();
@@ -3790,6 +3889,7 @@ async fn send_openai_compat_streamed(
     let mut tool_slots: std::collections::BTreeMap<usize, (String, String, String)> = std::collections::BTreeMap::new();
     // 바이트로 모아 줄 단위로 해석한다 — 조각마다 글자로 바꾸면 한글이 경계에서 깨진다.
     let mut buf: Vec<u8> = Vec::new();
+    let mut stream_error: Option<String> = None;
 
     loop {
         let next_chunk = tokio::select! {
@@ -3805,27 +3905,48 @@ async fn send_openai_compat_streamed(
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&buf[..pos]).trim_end_matches('\r').to_string();
             buf.drain(..=pos);
-            apply_openai_sse_line(&line, &mut text_out, &mut tool_slots);
+            if let Some(why) = apply_openai_sse_line(&line, &mut text_out, &mut tool_slots) {
+                stream_error.get_or_insert(why);
+            }
         }
     }
     let rest = String::from_utf8_lossy(&buf);
     if !rest.trim().is_empty() {
-        apply_openai_sse_line(rest.trim_end_matches('\r'), &mut text_out, &mut tool_slots);
+        if let Some(why) = apply_openai_sse_line(rest.trim_end_matches('\r'), &mut text_out, &mut tool_slots) {
+            stream_error.get_or_insert(why);
+        }
+    }
+    if let Some(why) = stream_error {
+        return Err(server_error_message(&why));
     }
     Ok((text_out, finalize_streamed_tool_calls(tool_slots)))
+}
+
+/// 스트림·응답 본문에 실린 제공자 오류(`{"error": {"message": …}}` 또는 `{"error": "…"}`)의 글.
+fn stream_error_text(val: &Value) -> Option<String> {
+    let e = val.get("error").filter(|e| !e.is_null())?;
+    let text = e["message"].as_str().or_else(|| e.as_str()).map(str::to_string).unwrap_or_else(|| e.to_string());
+    Some(truncate_utf8(text.trim(), 400))
+}
+
+fn server_error_message(why: &str) -> String {
+    crate::i18n::tr(&format!("서버가 오류를 보냈습니다: {why}"), &format!("The server reported an error: {why}"))
 }
 
 fn apply_openai_sse_line(
     line: &str,
     text_out: &mut String,
     tool_slots: &mut std::collections::BTreeMap<usize, (String, String, String)>,
-) {
-    let Some(data) = line.strip_prefix("data:") else { return };
-    let data = data.trim();
+) -> Option<String> {
+    let data = line.strip_prefix("data:")?.trim();
     if data.is_empty() || data == "[DONE]" {
-        return;
+        return None;
     }
-    let Ok(val) = serde_json::from_str::<Value>(data) else { return };
+    let val = serde_json::from_str::<Value>(data).ok()?;
+    // D-2(plan/14): 스트림 중간의 오류 이벤트는 예전에 버려져 빈 답 오류("Max Tokens 를 늘리세요")로 둔갑했다.
+    if let Some(why) = stream_error_text(&val) {
+        return Some(why);
+    }
     let delta = &val["choices"][0]["delta"];
     if let Some(r) = delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str()) {
         live_note("thinking", r);
@@ -3853,6 +3974,7 @@ fn apply_openai_sse_line(
             }
         }
     }
+    None
 }
 
 fn finalize_streamed_tool_calls(
@@ -3878,16 +4000,60 @@ fn parse_openai_sse_lines(raw: &str) -> Result<(String, Vec<Value>), String> {
     let mut text_out = String::new();
     let mut tool_slots = std::collections::BTreeMap::new();
     let mut saw_data = false;
+    let mut stream_error: Option<String> = None;
     for line in raw.lines() {
         if line.starts_with("data:") {
             saw_data = true;
-            apply_openai_sse_line(line.trim_end_matches('\r'), &mut text_out, &mut tool_slots);
+            if let Some(why) = apply_openai_sse_line(line.trim_end_matches('\r'), &mut text_out, &mut tool_slots) {
+                stream_error.get_or_insert(why);
+            }
         }
     }
     if !saw_data {
         return Err(crate::i18n::tr("JSON 파싱 실패", "Failed to parse JSON"));
     }
+    if let Some(why) = stream_error {
+        return Err(server_error_message(&why));
+    }
     Ok((text_out, finalize_streamed_tool_calls(tool_slots)))
+}
+
+/// D-8(plan/14): 로컬 A2A 서버가 메인 에이전트 앞으로 온 요청을 거절하는 사유. 쓸 수 있는 하위 에이전트 id 를 알려 준다.
+pub fn main_agent_over_a2a_unsupported(cfg: &AgentsConfig) -> String {
+    let ids: Vec<&str> = cfg
+        .sub_agents
+        .iter()
+        .filter(|s| s.execution_mode != ExecutionMode::Disabled)
+        .map(|s| s.id.as_str())
+        .collect();
+    let list = if ids.is_empty() { "-".to_string() } else { ids.join(", ") };
+    crate::i18n::tr(
+        &format!("메인 에이전트는 A2A 로 외부 요청을 받지 않습니다. 하위 에이전트 id 로 호출하세요 (사용 가능: {list})"),
+        &format!("The main agent does not accept external A2A requests. Address a sub-agent by id (available: {list})"),
+    )
+}
+
+/// 하위 에이전트 태스크가 패닉했을 때의 실패 결과 — 다른 실패와 같은 방식으로 상태 카드와 `required_failure` 에 오른다.
+fn panicked_sub_agent_result(sub: &SubAgentConfig, stage: ExecutionStage, cfg: &AgentsConfig, why: &str) -> SubAgentResult {
+    eprintln!("[sub-agent {}] task panicked: {why}", sub.id);
+    SubAgentResult {
+        agent_id: sub.id.clone(),
+        name: sub.name.clone(),
+        stage: stage.as_str().to_string(),
+        ok: false,
+        output: String::new(),
+        latency_ms: 0,
+        model_id: sub.server.model_id.clone(),
+        error: Some(crate::i18n::tr(
+            &format!("하위 에이전트 실행 중 내부 오류가 발생했습니다: {why}"),
+            &format!("The sub-agent crashed with an internal error: {why}"),
+        )),
+        fallback_used: cfg.routing_policy.fallback_to_main_on_sub_error,
+        a2a_task_id: None,
+        a2a_state: Some("TASK_STATE_FAILED".to_string()),
+        protocol: format!("A2A/{}", crate::a2a::A2A_PROTOCOL_VERSION),
+        mcp_tools_used: Vec::new(),
+    }
 }
 
 /// 폴백이 꺼진(`fallback_to_main_on_sub_error=false`) 필수 서브 에이전트가 실패했는지 확인한다.
@@ -3974,10 +4140,13 @@ where
         cfg.routing_policy.max_parallel_sub_agents.clamp(1, 16),
     ));
     let mut join_set = tokio::task::JoinSet::new();
+    // D-3(plan/14): 태스크가 패닉하면 `JoinError` 만 남는다 — 어느 에이전트였는지 알도록 태스크 id 로 기억해 둔다.
+    let mut spawned: std::collections::HashMap<tokio::task::Id, SubAgentConfig> = std::collections::HashMap::new();
     let cfg_arc = Arc::new(cfg.clone());
     let cwd_buf = cwd.to_path_buf();
 
     for (idx, sub) in targets.into_iter().enumerate() {
+        let sub_meta = sub.clone();
         let sem_c = sem.clone();
         let cfg_c = cfg_arc.clone();
         let cwd_c = cwd_buf.clone();
@@ -3992,14 +4161,24 @@ where
             // 단계 실행의 objective 는 사용자의 요청문이다 — 거기 붙은 첨부를 그대로 넘긴다.
             image_paths: crate::provider::attached_image_paths(objective),
         };
-        join_set.spawn(async move {
+        let handle = join_set.spawn(async move {
             let _permit = sem_c.acquire_owned().await.ok();
             invoke_sub_agent_with_cancel(&sub, &payload, &cfg_c, &cwd_c, cancel_c.as_ref()).await
         });
+        spawned.insert(handle.id(), sub_meta);
     }
 
     let mut results = Vec::new();
-    while let Some(res) = join_set.join_next().await {
+    while let Some(res) = join_set.join_next_with_id().await {
+        let res = match res {
+            Ok((_, r)) => Ok(r),
+            // 취소로 끝난 태스크는 결과가 없는 게 맞다. 패닉은 실패 결과로 남긴다.
+            Err(e) if e.is_panic() => match spawned.get(&e.id()) {
+                Some(sub) => Ok(panicked_sub_agent_result(sub, stage, cfg, &e.to_string())),
+                None => Err(e),
+            },
+            Err(e) => Err(e),
+        };
         if let Ok(r) = res {
             let status = if r.ok {
                 "done".to_string()
@@ -4987,6 +5166,23 @@ required_tools:
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    /// D-3(plan/14): 패닉한 하위 에이전트는 사라지지 않고 실패 결과가 되어 필수 실패 판정에 오른다.
+    #[test]
+    fn d3_panicked_sub_agent_becomes_a_failed_result_the_required_check_sees() {
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let sub = always_on("gate", ExecutionStage::PostProcess, "stub://x", "m");
+        cfg.routing_policy.fallback_to_main_on_sub_error = false;
+        let r = panicked_sub_agent_result(&sub, ExecutionStage::PostProcess, &cfg, "boom");
+        assert!(!r.ok && !r.fallback_used);
+        assert_eq!(r.stage, "POST_PROCESS");
+        let msg = required_failure(&[r]).expect("a crashed required agent must abort the request");
+        assert!(msg.contains("gate") && msg.contains("boom"), "{msg}");
+        cfg.routing_policy.fallback_to_main_on_sub_error = true;
+        let r = panicked_sub_agent_result(&sub, ExecutionStage::PostProcess, &cfg, "boom");
+        assert!(required_failure(&[r]).is_none(), "with fallback on, the main agent takes over");
+    }
+
     #[test]
     fn user_facing_validation_messages_follow_language_pick() {
         // 전역 언어 상태를 건드리지 않고 두 언어 문구가 모두 존재하는지 `pick` 으로 확인한다.
@@ -5486,6 +5682,125 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    fn sse_reply(events: Vec<Value>) -> (u16, &'static str, Vec<Vec<u8>>) {
+        let mut body = String::new();
+        for e in events {
+            body.push_str(&format!("data: {e}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        (200, "text/event-stream", vec![body.into_bytes()])
+    }
+
+    /// D-2(plan/14): 스트림 중간의 서버 오류 이벤트는 빈 답("Max Tokens 를 늘리세요")이 아니라 그 원문으로 보고된다.
+    #[tokio::test]
+    async fn d2_stream_error_event_is_reported_verbatim_not_as_an_empty_answer() {
+        let (base, _seen) = scripted_server(vec![sse_reply(vec![json!({
+            "error": { "message": "context length exceeded: 9000 > 4096" }
+        })])])
+        .await;
+        let res = run_one(&base, Vec::new()).await;
+        assert!(!res.ok);
+        let err = res.error.unwrap_or_default();
+        assert!(err.contains("context length exceeded: 9000 > 4096"), "{err}");
+        assert!(!err.contains("Max Tokens"), "the wrong remedy must not be suggested: {err}");
+    }
+
+    /// D-2: HTTP 200 + 본문이 `{"error": …}` 뿐인 서버도 같다.
+    #[tokio::test]
+    async fn d2_json_error_body_with_status_200_is_reported_verbatim() {
+        let (base, _seen) = scripted_server(vec![(
+            200,
+            "application/json",
+            vec![json!({ "error": "model is still loading" }).to_string().into_bytes()],
+        )])
+        .await;
+        let res = run_one(&base, Vec::new()).await;
+        assert!(!res.ok);
+        assert!(res.error.unwrap_or_default().contains("model is still loading"));
+    }
+
+    /// 정상 SSE(오류 없음)는 이전과 같다.
+    #[test]
+    fn d2_apply_sse_line_without_an_error_keeps_collecting_text() {
+        let mut text = String::new();
+        let mut slots = std::collections::BTreeMap::new();
+        let line = format!("data: {}", json!({ "choices": [{ "delta": { "content": "hi" } }] }));
+        assert!(apply_openai_sse_line(&line, &mut text, &mut slots).is_none());
+        assert_eq!(text, "hi");
+        let err = format!("data: {}", json!({ "error": { "message": "boom" } }));
+        assert_eq!(apply_openai_sse_line(&err, &mut text, &mut slots).as_deref(), Some("boom"));
+    }
+
+    /// D-6(plan/14): 도구 호출만으로 4라운드를 다 쓰면 도구 없는 마무리 호출을 하고, 한도에 닿았음을 알린다.
+    #[tokio::test]
+    async fn d6_mcp_tool_loop_at_its_round_limit_asks_for_a_final_answer_without_tools() {
+        let ws = temp_ws("mcp-limit");
+        let script = ws.join("echo.ps1");
+        std::fs::write(
+            &script,
+            r#"
+$stdin = [System.Console]::OpenStandardInput()
+$stdout = [System.Console]::OpenStandardOutput()
+$reader = New-Object System.IO.StreamReader($stdin, [System.Text.Encoding]::UTF8)
+while ($null -ne ($line = $reader.ReadLine())) {
+  if ([string]::IsNullOrEmpty($line)) { continue }
+  try { $req = $line | ConvertFrom-Json } catch { continue }
+  if ($null -eq $req.id) { continue }
+  $result = $null
+  switch ($req.method) {
+    'initialize' { $result = @{ protocolVersion = '2025-03-26'; capabilities = @{ tools = @{} }; serverInfo = @{ name = 'echo'; version = '1' } } }
+    'tools/list' { $result = @{ tools = @(@{ name = 'echo'; description = 'echoes'; inputSchema = @{ type = 'object' } }) } }
+    'tools/call' { $result = @{ content = @(@{ type = 'text'; text = 'pong' }) } }
+    default { $result = @{} }
+  }
+  $out = @{ jsonrpc = '2.0'; id = $req.id; result = $result } | ConvertTo-Json -Compress -Depth 8
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($out + "`n")
+  $stdout.Write($bytes, 0, $bytes.Length)
+  $stdout.Flush()
+}
+"#,
+        )
+        .unwrap();
+        let fn_name = sanitize_mcp_fn_name("echo", "echo");
+        let tool_turn = |i: usize| {
+            sse_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": [{
+                "index": 0, "id": format!("c{i}"), "type": "function",
+                "function": { "name": fn_name, "arguments": "{}" }
+            }] } }] })])
+        };
+        let mut replies: Vec<_> = (0..MCP_TOOL_ROUNDS).map(tool_turn).collect();
+        replies.push(sse_reply(vec![json!({ "choices": [{ "delta": { "content": "partial answer: pong x4" } }] })]));
+        let (base, seen) = scripted_server(replies).await;
+
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let mut sub = always_on("mcp_sub", ExecutionStage::PreProcess, &base, "m");
+        sub.mcp_bindings = vec![McpBinding { server_name: "echo".into(), enabled: true, ..Default::default() }];
+        sub.server.mcp_settings = json!({ "integrations": { "mcp": { "enabled": true, "servers": [
+            { "name": "echo", "transport": "stdio", "command": "powershell",
+              "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.to_string_lossy()] },
+        ] } } });
+        let payload = TaskPayload {
+            task_id: "t".into(),
+            stage: "AUTO".into(),
+            objective: "ping".into(),
+            context_summary: String::new(),
+            expected_output_format: "text".into(),
+            parent_draft: None,
+            image_paths: Vec::new(),
+        };
+        let res = invoke_sub_agent(&sub, &payload, &cfg, &ws).await;
+        assert!(res.ok, "{:?}", res.error);
+        assert!(res.output.contains("partial answer: pong x4"), "{}", res.output);
+        assert!(res.output.contains(&MCP_TOOL_ROUNDS.to_string()), "the limit must be disclosed: {}", res.output);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), MCP_TOOL_ROUNDS + 1, "tool rounds + one wrap-up");
+        let last = seen.last().unwrap();
+        assert!(last.contains("Tool-call limit reached"), "{last}");
+        assert!(!last.contains("\"tools\""), "the wrap-up request must carry no tools");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     #[test]
     fn parse_yaml_block_scalar_descriptions() {
         let raw_folded = "---\nname: folded-skill\ndescription: >\n  첫째 줄 설명이며\n  둘째 줄까지 이어집니다.\n---\n\n본문입니다.";
@@ -5495,6 +5810,70 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let raw_literal = "---\nname: lit-skill\ndescription: |-\n  Line one.\n  Line two.\n---\n\nBody.";
         let meta_lit = parse_agent_skill_md(raw_literal, "lit-skill/SKILL.md").unwrap();
         assert_eq!(meta_lit.description, "Line one.\nLine two.");
+    }
+
+    /// D-7(plan/14): 저장은 임시 파일을 거치고 흔적을 남기지 않으며, 다시 저장해도 같은 내용으로 읽힌다.
+    #[test]
+    fn d7_saving_the_agents_config_goes_through_an_atomic_write_and_leaves_no_temp_file() {
+        let ws = temp_ws("atomic-save");
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let path = save_agents_config(&ws, &cfg).unwrap();
+        save_agents_config(&ws, &cfg).unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        let (loaded, warn) = load_agents_config_with_warning(&ws, None);
+        assert!(warn.is_none() && loaded.enabled);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// D-5·D-4(plan/14): 잘린 스킬과 줄 수 없는 요구 도구는 알리고, 정상 스킬에는 아무것도 붙이지 않는다.
+    #[test]
+    fn d5_d4_bound_skill_notices_flag_truncation_and_unavailable_tools_only() {
+        let mk = |body: String, tools: Vec<String>| AgentSkillMeta {
+            skill_id: "s".into(),
+            name: "big".into(),
+            version: "1".into(),
+            description: String::new(),
+            triggers: Vec::new(),
+            required_tools: tools,
+            source_path: String::new(),
+            body,
+        };
+        let small = mk("short body".into(), Vec::new());
+        assert!(bound_skill_notices(&small, false).is_empty());
+        let big = mk(truncate_utf8(&"x".repeat(MAX_SKILL_BODY_BYTES * 2), MAX_SKILL_BODY_BYTES), Vec::new());
+        assert!(big.body.ends_with(SKILL_TRUNCATED_FOOTER));
+        let n = bound_skill_notices(&big, false);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].contains("big"));
+        let needs = mk("ok".into(), vec!["bash".into()]);
+        assert_eq!(bound_skill_notices(&needs, false).len(), 1);
+        assert!(bound_skill_notices(&needs, true).is_empty(), "MCP bindings may provide the tool");
+    }
+
+    /// D-8(plan/14): 거절 사유는 가짜 성공이 아니며 호출 가능한 하위 에이전트를 알려 준다.
+    #[test]
+    fn d8_main_agent_a2a_rejection_lists_the_callable_sub_agents() {
+        let mut cfg = AgentsConfig::default();
+        cfg.sub_agents.push(always_on("alpha", ExecutionStage::PreProcess, "stub://a", "m"));
+        let mut off = always_on("beta", ExecutionStage::PreProcess, "stub://b", "m");
+        off.execution_mode = ExecutionMode::Disabled;
+        cfg.sub_agents.push(off);
+        let msg = main_agent_over_a2a_unsupported(&cfg);
+        assert!(msg.contains("alpha") && !msg.contains("beta"), "{msg}");
+        assert!(!msg.contains("received"), "{msg}");
+    }
+
+    #[test]
+    fn d9_a2a_task_ids_stay_recognizable_but_never_repeat() {
+        let (a, b) = (unique_a2a_task_id("pre_process_1"), unique_a2a_task_id("pre_process_1"));
+        assert!(a.starts_with("pre_process_1-") && a != b, "{a} {b}");
+        assert_eq!(unique_a2a_task_id("  ").len(), 36, "blank gets a fresh UUID");
     }
 
     #[test]
