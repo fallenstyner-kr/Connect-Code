@@ -1082,12 +1082,21 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             let auth_ref = v["authRef"].as_str().unwrap_or("");
             let bearer = agent_manager::resolve_api_key(auth_ref, &cwd);
             let timeout = v["timeoutSec"].as_u64().unwrap_or(15);
-            let res = connect_engine::a2a::A2aClient::discover_agent_card(
-                endpoint,
-                bearer.as_deref(),
-                timeout,
-            )
-            .await;
+            // 끝점이 비어 있는 로컬 A2A 에이전트는 설정에서 합성한 Card 를 보인다(원격 탐색 대상이 아니다).
+            let local = if endpoint.trim().is_empty() {
+                v["agentId"].as_str().and_then(|id| {
+                    let cfg = agent_manager::load_agents_config(&cwd, settings.as_ref());
+                    agent_manager::discover_local_agent_card(&cfg, id)
+                })
+            } else {
+                None
+            };
+            let res = match local {
+                Some(res) => res,
+                None => {
+                    connect_engine::a2a::A2aClient::discover_agent_card(endpoint, bearer.as_deref(), timeout).await
+                }
+            };
             println!(
                 "{}",
                 serde_json::json!({

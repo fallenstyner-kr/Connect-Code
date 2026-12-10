@@ -2117,6 +2117,37 @@ fn is_remote_a2a(a2a: &AgentA2aConfig) -> bool {
     a2a.transport.eq_ignore_ascii_case("a2a_remote") && !a2a.endpoint_url.trim().is_empty()
 }
 
+/// "Card 탐색" — 로컬 A2A 에이전트(`a2a_local`)는 끝점 주소가 비어 있는 것이 정상이라 원격 탐색 대상이 아니다.
+/// 예전엔 화면이 빈 끝점을 그대로 보내 `A2A endpoint URL is empty.`(0ms)로 실패했다 — 이 경우 설정에서 합성한
+/// AgentCard 를 돌려준다. 원격(`a2a_remote`)이거나 에이전트가 없으면 `None`(호출자가 기존 탐색 · 오류 경로를 쓴다).
+pub fn discover_local_agent_card(cfg: &AgentsConfig, agent_id: &str) -> Option<crate::a2a::A2aDiscoveryResult> {
+    let is_main = agent_id == cfg.main_agent.id || agent_id == "main_agent";
+    let card = if is_main {
+        if cfg.main_agent.a2a.transport.eq_ignore_ascii_case("a2a_remote") {
+            return None;
+        }
+        build_agent_card_for_main(cfg)
+    } else {
+        let sub = cfg.sub_agents.iter().find(|s| s.id == agent_id)?;
+        if sub.a2a.transport.eq_ignore_ascii_case("a2a_remote") {
+            return None;
+        }
+        build_agent_card_for_sub(sub, cfg)
+    };
+    let id = if is_main { cfg.main_agent.id.as_str() } else { agent_id };
+    let served = cfg.a2a.local_server_enabled;
+    Some(crate::a2a::A2aDiscoveryResult {
+        ok: true,
+        card_url: if served { local_agent_interface_url(cfg, id) } else { String::new() },
+        latency_ms: 0,
+        card: Some(card),
+        message: crate::i18n::tr(
+            "로컬 A2A 에이전트입니다 — 원격 끝점이 아니라 설정에서 만든 AgentCard 를 보입니다.",
+            "This is a local A2A agent — showing the AgentCard built from its settings, not a remote endpoint.",
+        ),
+    })
+}
+
 /// `agents test <id>` 의 연결 확인 — RC5-15(실행 QA 5차): 원격 A2A 에이전트는 실제 실행과 같은
 /// 끝점(`a2a.endpoint_url` 의 Agent Card)을 확인한다. 예전엔 언제나 `server.base_url`(쓰이지 않는
 /// 기본 LLM 서버)을 확인해 엉뚱한 `[unreachable]` 을 냈다. 에이전트가 없으면 `None`.
@@ -4873,6 +4904,33 @@ required_tools:
         assert!(!v.ok);
         assert!(!v.message.contains("builder error") && !v.message.contains("Card ready") && !v.message.contains("Card 준비"), "{}", v.message);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 재현(2026-12-10): 로컬 A2A 에이전트의 "Card 탐색" 이 빈 끝점 주소로 `A2A endpoint URL is empty.` 를 내던 결함.
+    #[test]
+    fn discovering_a_local_agent_returns_its_settings_card_and_a_remote_one_is_left_alone() {
+        let mut cfg = AgentsConfig::default();
+        let mut remote = SubAgentConfig::default();
+        remote.id = "far".into();
+        remote.a2a.transport = "a2a_remote".into();
+        let mut local = SubAgentConfig::default();
+        local.id = "near".into();
+        local.name = "near".into();
+        cfg.sub_agents = vec![remote, local];
+
+        let main_id = cfg.main_agent.id.clone();
+        let m = discover_local_agent_card(&cfg, &main_id).expect("main is local");
+        assert!(m.ok && m.card.is_some() && !m.message.contains("empty"), "{}", m.message);
+        let n = discover_local_agent_card(&cfg, "near").expect("sub is local");
+        assert!(n.ok && n.card.as_ref().is_some_and(|c| c.name == "near"), "{n:?}");
+        cfg.a2a.local_server_enabled = true;
+        cfg.a2a.local_server_port = 18999;
+        assert_eq!(discover_local_agent_card(&cfg, "near").unwrap().card_url, "http://127.0.0.1:18999/agents/near");
+        cfg.a2a.local_server_enabled = false;
+        assert!(discover_local_agent_card(&cfg, "near").unwrap().card_url.is_empty());
+        // 원격 · 없는 에이전트는 기존 탐색(빈 끝점이면 오류) 경로로 넘긴다.
+        assert!(discover_local_agent_card(&cfg, "far").is_none());
+        assert!(discover_local_agent_card(&cfg, "nobody").is_none());
     }
 
     #[tokio::test]
