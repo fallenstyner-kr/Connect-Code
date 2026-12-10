@@ -2400,8 +2400,8 @@ impl UndoManager {
             let (_, conflicted) = self.partition_conflicts(&cp, "undo");
             if !conflicted.is_empty() {
                 let ts = now();
-                let rel_dir = format!(".connect-code/undo-conflict-backup/{ts}");
-                let bak_root = crate::tools::resolve(&self.workspace, &rel_dir);
+                let bak_root = crate::storage::root(&self.workspace).join("undo-conflict-backup").join(ts.to_string());
+                let rel_dir = bak_root.to_string_lossy().to_string();
                 let mut backed_any = false;
                 for f in &mut cp.files {
                     if !conflicted.contains(&f.path) {
@@ -2584,8 +2584,8 @@ impl UndoManager {
     /// 보관하지 못한 파일은 건드리지 않는다 (`N-03`).
     fn restore_before(&mut self, files: &[FileSnapshot]) -> Vec<String> {
         let stamp = format!("{}-{}", now(), &uuid::Uuid::new_v4().simple().to_string()[..6]);
-        let rel_dir = format!(".connect-code/undo-backup/{stamp}");
         let backup_root = crate::storage::root(&self.workspace).join("undo-backup").join(&stamp);
+        let rel_dir = backup_root.to_string_lossy().to_string();
         let mut shell_files: Vec<String> = Vec::new();
         let mut kept_back: Vec<String> = Vec::new();
         let mut apply: Vec<FileSnapshot> = Vec::new();
@@ -3508,7 +3508,7 @@ mod tests {
 
         let cp = um.checkpoints().last().unwrap();
         assert!(cp.files[0].before_blob.is_some(), "512KB..10MB should spill to external blob");
-        assert!(dir.join(".connect-code").join("undo-blobs").is_dir());
+        assert!(crate::storage::root(&dir).join("undo-blobs").is_dir());
 
         let rewound = um.rewind_last(None).unwrap();
         assert_eq!(rewound, vec!["big.bin".to_string()]);
@@ -3529,8 +3529,9 @@ mod tests {
     #[test]
     fn legacy_none_before_does_not_delete_and_corrupt_undo_backs_up() {
         let dir = std::env::temp_dir().join(format!("connect-undo-legacy-{}", uuid::Uuid::new_v4()));
-        let cc = dir.join(".connect-code");
+        let cc = crate::storage::root(&dir);
         std::fs::create_dir_all(&cc).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("legacy.txt"), "new-content").unwrap();
 
         let mut um = UndoManager::new(&dir);
@@ -3837,7 +3838,7 @@ mod tests {
         um.rewind_last(None).unwrap();
         let note = um.take_undo_notice().expect("백업 안내");
         assert!(note.contains("undo-backup"), "{note}");
-        let root = dir.join(".connect-code").join("undo-backup");
+        let root = crate::storage::root(&dir).join("undo-backup");
         let stamp = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
         assert_eq!(std::fs::read_to_string(stamp.join("mine.txt")).unwrap(), "typed by the user\n");
         assert_eq!(std::fs::read_to_string(stamp.join("user-new.txt")).unwrap(), "user file\n");
@@ -3890,7 +3891,7 @@ mod tests {
     #[test]
     fn n06_blobs_of_dropped_checkpoints_are_removed() {
         let dir = temp_ws("n06");
-        let blobs = dir.join(".connect-code").join("undo-blobs");
+        let blobs = crate::storage::root(&dir).join("undo-blobs");
         let body = |i: usize| {
             let mut b = format!("MARK{i}\n").into_bytes();
             b.resize(600 * 1024, b'x');

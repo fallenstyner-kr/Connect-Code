@@ -2023,6 +2023,18 @@
     scrollToBottom();
   }
 
+  // 한도에서 멈춘 실행을 이어 갈 때는 "직전 정리에서 이어 가라"고 분명히 시킨다 — 내용 없는 "계속" 은
+  // 모델이 처음부터 다시 훑다가 같은 한도에 또 닿았다.
+  function continuationPromptFor(stopReason) {
+    if (stopReason === "max-iterations" || stopReason === "max_iterations") {
+      return tt(
+        "continue.promptMaxIterations",
+        "The previous run stopped at the iteration limit. Resume from your last progress summary: do not re-explore or redo finished work, start with the remaining steps, and write a short summary again if you must stop."
+      );
+    }
+    return "Continue from the previous incomplete run.";
+  }
+
   function continuationReason(stopReason) {
     switch (stopReason) {
       // 엔진은 `max-iterations` 로 보낸다 — 밑줄 형태만 보면 "Stop reason: max-iterations" 원문이 보였다 (37차 QA BUG-1210-006).
@@ -3826,8 +3838,11 @@
   }
 
   /** 오류 카드. `stopped` 이면 사용자가 멈춘 것이라 "오류"가 아니라 "중지됨"으로 그린다 (36차 QA). */
-  function appendErrorOutput(message, stopped = false) {
-    const title = stopped ? tt("card.stopped", "Stopped") : tt("card.errorHandling", "Error handling");
+  function appendErrorOutput(message, stopped = false, kind = "stopped") {
+    // 반복 한도는 오류도 사용자 중지도 아닌 "일시 중지"다 — 카드 제목만 다르다.
+    const title = stopped
+      ? (kind === "paused" ? tt("card.paused", "Paused") : tt("card.stopped", "Stopped"))
+      : tt("card.errorHandling", "Error handling");
     const status = stopped ? "canceled" : "failed";
     const entry = appendTaskEntry(title, { key: `error-${Date.now()}`, status, kind: "error" });
     const output = appendTaskOutput(`${outPrefix()}${message}`, { className: stopped ? "task-output" : "error-output", status, kind: "error" });
@@ -4812,7 +4827,7 @@
         }
         break;
       case "incompleteRun":
-        appendContinueAction({ taskId: msg.runId, stopReason: msg.stopReason || "incomplete", hint: msg.hint, continuationPrompt: "Continue from the previous incomplete run." });
+        appendContinueAction({ taskId: msg.runId, stopReason: msg.stopReason || "incomplete", hint: msg.hint, continuationPrompt: continuationPromptFor(msg.stopReason) });
         break;
       case "queue":
         // 중지 버튼은 `streamEnd` 없이 대기열 상태만 보낼 수 있다.
@@ -4953,7 +4968,7 @@
           renderFriendlyError(msg.message || t("error.generic"), msg.cause);
           break;
         }
-        appendErrorOutput(msg.message || t("error.generic"), msg.stopReason === "aborted");
+        appendErrorOutput(msg.message || t("error.generic"), msg.stopReason === "aborted" || msg.stopReason === "max-iterations", msg.stopReason === "max-iterations" ? "paused" : "stopped");
         break;
     }
   });

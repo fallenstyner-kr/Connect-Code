@@ -156,7 +156,7 @@ impl Default for TokenCalibration {
 impl TokenCalibration {
     /// `.connect-code/token-calibration.json` 에서 로드(없으면 기본 1.0).
     pub fn load(workspace: &std::path::Path) -> Self {
-        let path = workspace.join(".connect-code").join("token-calibration.json");
+        let path = crate::storage::root(&workspace).join("token-calibration.json");
         let mut cal: Self = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -201,7 +201,7 @@ impl TokenCalibration {
 
     /// 저장.
     pub fn save(&self, workspace: &std::path::Path) {
-        let dir = workspace.join(".connect-code");
+        let dir = crate::storage::root(&workspace);
         if let Ok(_) = std::fs::create_dir_all(&dir) {
             if let Ok(raw) = serde_json::to_string_pretty(self) {
                 let _ = std::fs::write(dir.join("token-calibration.json"), raw);

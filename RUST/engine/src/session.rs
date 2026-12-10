@@ -65,8 +65,37 @@ fn installed_data_dir() -> Option<PathBuf> {
         .clone()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 시험이 이 스레드의 데이터 루트를 바꿀 때 쓴다 — `TestRootGuard` 가 되돌린다.
+    pub(crate) static TEST_ROOT_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 시험 전용 — 현재 스레드의 데이터 루트를 `root` 로 바꾸고, 떨어질 때 되돌린다.
+#[cfg(test)]
+pub(crate) struct TestRootGuard(Option<PathBuf>);
+
+#[cfg(test)]
+impl TestRootGuard {
+    pub(crate) fn set(root: &Path) -> Self {
+        Self(TEST_ROOT_OVERRIDE.with(|c| c.replace(Some(root.to_path_buf()))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRootGuard {
+    fn drop(&mut self) {
+        TEST_ROOT_OVERRIDE.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
 /// 데이터 루트. 환경변수 → 설치 때 고른 폴더 → 사용자 홈. 디스크 탐색은 설치 기록 한 번뿐이다.
 pub fn data_root() -> PathBuf {
+    // 시험 전용: 이 스레드에서만 데이터 루트를 바꾼다(환경변수는 프로세스 전체라 동시에 도는 시험의 위치를 흔든다).
+    #[cfg(test)]
+    if let Some(p) = TEST_ROOT_OVERRIDE.with(|c| c.borrow().clone()) {
+        return p;
+    }
     let in_test = is_cargo_test_process();
     if let Ok(v) = std::env::var(DATA_DIR_VAR) {
         let v = v.trim();
@@ -136,6 +165,10 @@ fn dir_override(var: &str) -> Option<PathBuf> {
 
 /// `CONNECT_CODE_DATA_DIR` 재정의.
 pub(crate) fn data_dir_override() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(p) = TEST_ROOT_OVERRIDE.with(|c| c.borrow().clone()) {
+        return Some(p);
+    }
     dir_override(DATA_DIR_VAR)
 }
 
@@ -920,6 +953,11 @@ pub fn active_index(store: &Value) -> Option<usize> {
 pub const PERMISSION_NOTE_PREFIX: &str = "[User note attached to tool approval]";
 
 /// 엔진이 `role: user` 로 대화에 넣는 내부 메시지 — 복원·제목·검색·내보내기에서 숨긴다.
+#[cfg(test)]
+pub(crate) fn is_internal_synthetic_prompt_for_tests(text: &str) -> bool {
+    is_internal_synthetic_prompt(text)
+}
+
 fn is_internal_synthetic_prompt(text: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "[Incomplete Response Recovery]",
@@ -932,6 +970,8 @@ fn is_internal_synthetic_prompt(text: &str) -> bool {
         "[Memory Context]",
         // 39차 QA BUG-002 — 아래는 엔진이 넣지만 빠져 있던 것.
         "[Auto Continue]",
+        // 1.2.23 이 저장한 반복 한도 마무리 안내(지금은 대화에 남기지 않지만 이미 저장된 세션을 위해 숨긴다).
+        "[Iteration limit reached]",
         "[Completion Verification Failed]",
         "[Context: ",
         "편집 실패",
@@ -1927,34 +1967,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
+    /// 공용 데이터 폴더의 배치. 프로세스 전역 `CONNECT_CODE_DATA_DIR` 을 바꾸지 않는다 — 바꾸면 그 폴더에 기대는
+    /// 동시 시험(되돌리기·저장소)의 위치가 시험 도중 바뀐다. 시험 프로세스의 기본 루트(임시 폴더)로 확인한다.
     #[test]
     fn shared_data_root_layout_and_paths_work() {
-        struct Reset(Option<std::ffi::OsString>);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var(DATA_DIR_VAR, v),
-                    None => std::env::remove_var(DATA_DIR_VAR),
-                }
-            }
-        }
-        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let base = std::env::temp_dir().join(format!("connect-shared-root-{}", uuid::Uuid::new_v4().simple()));
-        let custom_root = base.join("Connect Code");
-        let _reset = Reset(std::env::var_os(DATA_DIR_VAR));
-        std::env::set_var(DATA_DIR_VAR, &custom_root);
-
         let root = ensure_shared_home_layout();
-        assert_eq!(root, custom_root);
+        assert_eq!(root, data_root());
+        assert!(is_under_temp_dir(&root), "시험은 임시 폴더만 쓴다: {}", root.display());
         assert!(root.join("logs").is_dir());
         assert!(root.join("workspaces").is_dir());
         assert!(shared_env_path().is_file());
         assert_eq!(shared_config_path(), root.join("config.json"));
         assert_eq!(shared_secrets_path(), root.join("secrets.json"));
         assert_eq!(shared_logs_dir(), root.join("logs"));
+    }
 
-        drop(_reset);
-        let _ = std::fs::remove_dir_all(&base);
+    /// N-9: 시험이 프로세스 전역 `CONNECT_CODE_DATA_DIR` 을 바꾸면 동시에 도는 시험(되돌리기·저장소)의 저장 위치가
+    /// 시험 도중 바뀌어 가끔 실패한다. 이 폴더를 바꿔야 하면 `TestRootGuard`(스레드 전용)를 쓴다 —
+    /// 위의 `test_data_root_refuses_real_user_home` 만 예외(값이 시험 기본 루트와 같은 곳으로 풀린다).
+    #[test]
+    fn tests_do_not_change_the_process_wide_data_dir() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&src).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "session.rs" {
+                continue;
+            }
+            let body = std::fs::read_to_string(&path).unwrap_or_default();
+            for (i, line) in body.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                if t.contains("set_var(") && (t.contains("DATA_DIR_VAR") || t.contains("\"CONNECT_CODE_DATA_DIR\"")) {
+                    offenders.push(format!("{name}:{}", i + 1));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "전역 데이터 폴더 환경변수를 바꾸는 코드: {offenders:?} — session::TestRootGuard 를 쓰세요");
     }
 
     #[test]

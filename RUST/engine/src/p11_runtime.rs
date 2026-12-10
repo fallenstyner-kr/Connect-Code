@@ -180,7 +180,7 @@ impl ContextWindowRegistry {
 
     /// JSON 저장 — `.connect-code/context-windows.json`.
     pub fn save(&self, workspace: &Path) {
-        let dir = workspace.join(".connect-code");
+        let dir = crate::storage::root(&workspace);
         if std::fs::create_dir_all(&dir).is_err() {
             return;
         }
@@ -192,7 +192,7 @@ impl ContextWindowRegistry {
 
     /// JSON 로드.
     pub fn load(workspace: &Path) -> Self {
-        let path = workspace.join(".connect-code").join("context-windows.json");
+        let path = crate::storage::root(&workspace).join("context-windows.json");
         let records: Vec<ContextWindowRecord> = std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -797,7 +797,7 @@ impl SkillIndex {
             "total": matches.len(),
             "truncated": false,
             "message": if self.skills.is_empty() {
-                "No skills loaded — add a SKILL.md under a skills path or .connect-code/skills/generated (promoted)."
+                "No skills loaded — add a SKILL.md under a skills path or the user folder skills-generated store (promoted)."
             } else {
                 ""
             },
@@ -819,7 +819,7 @@ impl SkillIndex {
                 name: e.name.clone(),
                 description: e.description.clone(),
                 body,
-                path: format!(".connect-code/skills/generated/{}", e.name),
+                path: format!("skills-generated/{}", e.name),
                 // 생성 스킬에는 mcp 가 없다 (원본 GeneratedSkillEntry 도 필드 없음).
                 mcp: None,
                 skill_id: String::new(),

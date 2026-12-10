@@ -81,6 +81,7 @@
     configPath: "",
     config: null,
     availableSkills: [],
+    appServer: null,
     availableMcpServers: [],
     loadWarning: null,
     localA2aServer: null,
@@ -136,6 +137,10 @@
     if (!Array.isArray(cfg.sub_agents)) cfg.sub_agents = [];
     cfg.sub_agents.forEach(function (sub) {
       sub.role = sub.role || "";
+      if (sub.server && typeof sub.server === "object") {
+        if (sub.server.top_k == null) sub.server.top_k = 0;
+        sub.server.inherit_main = sub.server.inherit_main === true;
+      }
       if (!Array.isArray(sub.skills)) sub.skills = [];
       if (!Array.isArray(sub.mcp_bindings)) sub.mcp_bindings = [];
       sub.a2a = Object.assign({
@@ -330,9 +335,12 @@
         model_id: mainSrv.model_id || "",
         temperature: 0.2,
         top_p: 0.9,
+        top_k: 0,
         max_tokens: 2048,
         context_window: 32768,
-        timeout_sec: 60
+        timeout_sec: 60,
+        // 새 하위 에이전트는 메인과 같은 서버를 쓴다 — 다른 서버가 필요하면 서버 탭에서 체크를 끈다.
+        inherit_main: true
       },
       skills: [],
       mcp_bindings: [],
@@ -589,7 +597,7 @@
       var stageTag = mode === "ALWAYS_ON" ? (" · " + (sub.execution_stage || "PRE_PROCESS").replace("_PROCESS", "")) : "";
       var modelOrEp = (sub.a2a && sub.a2a.transport === "a2a_remote")
         ? (sub.a2a.endpoint_url || "remote-a2a")
-        : ((sub.server && sub.server.model_id) || "-");
+        : ((sub.server && sub.server.inherit_main) ? (ko ? "메인 서버" : "main server") : ((sub.server && sub.server.model_id) || "-"));
       leftHtml +=
         '<div class="cc-am-card' + (state.selectedId === sub.id ? " is-sel" : "") + (mode === "DISABLED" ? " is-disabled" : "") + '" data-select-id="' + esc(sub.id) + '" role="option" tabindex="' + (state.selectedId === sub.id ? "0" : "-1") + '" aria-selected="' + (state.selectedId === sub.id ? "true" : "false") + '">' +
         '  <div class="cc-am-card-top">' +
@@ -630,8 +638,35 @@
           '</div>'
         : "";
 
+      // 하위 에이전트는 기본으로 메인 에이전트와 같은 서버를 쓴다. 체크를 끄면 아래 연결 칸으로 따로 지정한다.
+      var inherit = !isMain && srv.inherit_main === true;
+      var mainSrvInfo = (state.config.main_agent && state.config.main_agent.server) || {};
+      var mainSrvText = (mainSrvInfo.base_url ? mainSrvInfo.base_url : (ko ? "앱 설정의 서버" : "the app's server")) +
+        (mainSrvInfo.model_id ? " · " + mainSrvInfo.model_id : "");
+      var inheritBox = isMain ? "" :
+        '<label class="cc-am-field" style="flex-direction:row;align-items:center;gap:8px;cursor:pointer">' +
+        '  <input type="checkbox" id="ccAmInherit"' + (inherit ? " checked" : "") + '/>' +
+        '  <span class="cc-am-label" style="margin:0">' + esc(ko ? "메인 에이전트와 같은 서버 사용" : "Use the main agent's server") + '</span>' +
+        '</label>';
+      var inheritNote = '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:#93c5fd">' +
+        esc((ko ? "메인 에이전트의 서버를 그대로 씁니다: " : "Uses the main agent's server: ") + mainSrvText + (ko ? ". 다른 서버가 필요하면 위 체크를 끄세요. 아래 값(온도·Top P·Top K·최대 토큰·컨텍스트)은 이 에이전트 전용입니다." : ". Uncheck above to pick another server. The values below (temperature, Top P, Top K, max tokens, context) belong to this agent.")) +
+        '</div>';
+
+      // 메인 에이전트의 서버 칸이 비어 있으면 앱 설정의 서버를 따른다(저장 때 앱 기본값 그대로면 비워 둔다).
+      var followsApp = isMain && !String(srv.base_url || "").trim();
+      var appSrv = state.appServer || {};
+      var followNote = !followsApp ? "" :
+        '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:#93c5fd">' +
+        esc((ko ? "앱 설정의 서버를 따릅니다" : "Follows the app's server") +
+          (appSrv.baseUrl ? ": " + appSrv.baseUrl + (appSrv.model ? " · " + appSrv.model : "") : "") +
+          (ko ? ". 아래 칸을 직접 채우면 그 값으로 고정됩니다." : ". Filling in the fields below pins this agent to that server.")) +
+        '</div>';
+
       rightTabBody =
         remoteBanner +
+        followNote +
+        inheritBox +
+        (inherit ? inheritNote : (
         '<div class="cc-am-field">' +
         '  <span class="cc-am-label">' + esc(ko ? "프로바이더 (Provider Type)" : "Provider Type") + '</span>' +
         '  <select class="cc-am-select" id="ccAmProvider">' +
@@ -666,9 +701,11 @@
         '  </div>' +
         '  <input class="cc-am-input" id="ccAmModelInput" type="text" placeholder="qwen2.5-coder:14b / gpt-4o" value="' + esc(srv.model_id || "") + '"/>' +
         '</div>' +
+        '')) +
         '<div class="cc-am-grid2">' +
         '  <div class="cc-am-field"><span class="cc-am-label">Temperature (0~2)</span><input class="cc-am-input" id="ccAmTemp" type="number" step="0.05" min="0" max="2" value="' + esc(srv.temperature != null ? srv.temperature : 0.2) + '"/></div>' +
         '  <div class="cc-am-field"><span class="cc-am-label">Top P (0~1)</span><input class="cc-am-input" id="ccAmTopP" type="number" step="0.05" min="0" max="1" value="' + esc(srv.top_p != null ? srv.top_p : 0.9) + '"/></div>' +
+        '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "Top K (0 = 서버 기본)" : "Top K (0 = server default)") + '</span><input class="cc-am-input" id="ccAmTopK" type="number" step="1" min="0" max="1000" value="' + esc(srv.top_k != null ? srv.top_k : 0) + '"/></div>' +
         '  <div class="cc-am-field"><span class="cc-am-label">Max Tokens</span><input class="cc-am-input" id="ccAmMaxTok" type="number" min="64" max="200000" value="' + esc(srv.max_tokens != null ? srv.max_tokens : 2048) + '"/></div>' +
         '  <div class="cc-am-field"><span class="cc-am-label">Context Window</span><input class="cc-am-input" id="ccAmCtxWin" type="number" min="1024" max="2000000" value="' + esc(srv.context_window != null ? srv.context_window : 32768) + '"/></div>' +
         '</div>' +
@@ -943,6 +980,7 @@
     var skEnabledN = (agent.skills || []).filter(function (x) { return x.enabled !== false; }).length;
     var mcpEnabledN = (agent.mcp_bindings || []).filter(function (x) { return x.enabled !== false; }).length;
 
+    var keptView = captureView(bd);
     bd.innerHTML =
       '<div class="cc-am-win">' +
       '  <div class="cc-am-head">' +
@@ -1026,6 +1064,53 @@
     bindEvents(bd, sel);
     var runsBox = bd.querySelector("#ccAmRuns");
     if (runsBox) bindRunsPanel(runsBox);
+    restoreView(bd, keptView);
+  }
+
+  // 체크박스 · 버튼 하나를 눌러도 창 전체를 다시 그린다 — 보던 위치(스크롤)와 포커스를 이어 받는다.
+  // 에이전트 · 탭 · 모바일 화면이 바뀐 경우는 새 화면이므로 맨 위에서 시작한다.
+  var lastViewKey = "";
+  function viewKey() {
+    return [state.selectedId, state.activeTab, state.mobilePane].join("|");
+  }
+  function focusSelector(node) {
+    if (!node || node === document.body || !node.tagName) return "";
+    if (node.id) return "#" + node.id;
+    var sel = node.tagName.toLowerCase();
+    var cls = (node.getAttribute("class") || "").split(/\s+/).filter(Boolean)[0];
+    if (cls) sel += "." + cls;
+    var attrs = node.attributes || [];
+    for (var i = 0; i < attrs.length; i++) {
+      if (/^data-/.test(attrs[i].name)) sel += "[" + attrs[i].name + '="' + String(attrs[i].value).replace(/"/g, '\\"') + '"]';
+    }
+    return sel;
+  }
+  function captureView(bd) {
+    var key = viewKey();
+    var view = { same: key === lastViewKey, scrolls: [], focus: "", sel: null };
+    lastViewKey = key;
+    if (!view.same) return view;
+    Array.prototype.forEach.call(bd.querySelectorAll(".cc-am-scroll"), function (node) { view.scrolls.push(node.scrollTop); });
+    var active = document.activeElement;
+    if (active && bd.contains(active)) {
+      view.focus = focusSelector(active);
+      if (typeof active.selectionStart === "number") view.sel = [active.selectionStart, active.selectionEnd];
+    }
+    return view;
+  }
+  function restoreView(bd, view) {
+    if (!view || !view.same) return;
+    Array.prototype.forEach.call(bd.querySelectorAll(".cc-am-scroll"), function (node, i) {
+      if (view.scrolls[i]) node.scrollTo({ top: view.scrolls[i], behavior: "instant" });
+    });
+    if (!view.focus) return;
+    var target = null;
+    try { target = bd.querySelector(view.focus); } catch (e) { target = null; }
+    if (!target) return;
+    try { target.focus({ preventScroll: true }); } catch (e) { /* 포커스를 못 옮겨도 화면은 그대로다 */ }
+    if (view.sel && typeof target.setSelectionRange === "function") {
+      try { target.setSelectionRange(view.sel[0], view.sel[1]); } catch (e) { /* 선택 범위가 없는 입력 */ }
+    }
   }
 
   function bindEvents(bd, sel) {
@@ -1217,6 +1302,20 @@
     var topp = bd.querySelector("#ccAmTopP");
     var maxt = bd.querySelector("#ccAmMaxTok");
     var ctxw = bd.querySelector("#ccAmCtxWin");
+    var topk = bd.querySelector("#ccAmTopK");
+    var inh = bd.querySelector("#ccAmInherit");
+    if (inh) inh.addEventListener("change", function () {
+      agent.server.inherit_main = inh.checked;
+      if (!inh.checked) {
+        // 끄는 순간의 메인 서버 값을 시작점으로 채워 둔다 — 빈 주소로 저장되지 않게.
+        var m = (state.config.main_agent && state.config.main_agent.server) || {};
+        ["provider_type", "base_url", "api_key_ref", "model_id"].forEach(function (k) {
+          if (!agent.server[k] && m[k]) agent.server[k] = m[k];
+        });
+      }
+      state.dirty = true;
+      render();
+    });
     var testBtn = bd.querySelector("#ccAmTestConnBtn");
     var fetchBtn = bd.querySelector("#ccAmFetchModelsBtn");
 
@@ -1253,6 +1352,7 @@
     if (temp) temp.addEventListener("change", function () { agent.server.temperature = numberOr(temp.value, 0.2); state.dirty = true; });
     if (topp) topp.addEventListener("change", function () { agent.server.top_p = numberOr(topp.value, 0.9); state.dirty = true; });
     if (maxt) maxt.addEventListener("change", function () { agent.server.max_tokens = parseInt(maxt.value, 10) || 2048; state.dirty = true; });
+    if (topk) topk.addEventListener("change", function () { agent.server.top_k = Math.max(0, parseInt(topk.value, 10) || 0); state.dirty = true; });
     if (ctxw) ctxw.addEventListener("change", function () { agent.server.context_window = parseInt(ctxw.value, 10) || 32768; state.dirty = true; });
 
     function triggerProbe() {
@@ -1260,7 +1360,28 @@
       state.latestConnSeq[agent.id] = seq;
       state.connTest[agent.id] = { testing: true, seq: seq };
       render();
-      postHost({ type: "agentManager:testConnection", agentId: agent.id, server: agent.server, requestSeq: seq });
+      var probeServer = agent.server;
+      if (isMain && agent.server && !String(agent.server.base_url || "").trim() && state.appServer) {
+        // 비워 둔 메인 서버는 앱 설정의 서버를 따른다 — 그 서버로 시험한다.
+        probeServer = Object.assign({}, agent.server, {
+          provider_type: state.appServer.provider || agent.server.provider_type,
+          base_url: state.appServer.baseUrl || "",
+          model_id: agent.server.model_id || state.appServer.model || ""
+        });
+      }
+      if (!isMain && agent.server && agent.server.inherit_main === true) {
+        // 메인 서버를 따르는 에이전트는 메인의 연결 정보로 시험한다.
+        var ms = (state.config.main_agent && state.config.main_agent.server) || {};
+        var app = state.appServer || {};
+        var mainPinned = !!String(ms.base_url || "").trim();
+        probeServer = Object.assign({}, agent.server, {
+          provider_type: (mainPinned ? ms.provider_type : app.provider) || ms.provider_type || agent.server.provider_type,
+          base_url: (mainPinned ? ms.base_url : app.baseUrl) || agent.server.base_url,
+          api_key_ref: mainPinned ? (ms.api_key_ref || "") : "",
+          model_id: (mainPinned ? ms.model_id : "") || app.model || agent.server.model_id
+        });
+      }
+      postHost({ type: "agentManager:testConnection", agentId: agent.id, server: probeServer, requestSeq: seq });
     }
     if (testBtn) testBtn.addEventListener("click", triggerProbe);
     if (fetchBtn) fetchBtn.addEventListener("click", triggerProbe);
@@ -1685,6 +1806,7 @@
           state.dirty = false;
         }
         state.availableSkills = Array.isArray(data.availableSkills) ? data.availableSkills : [];
+        state.appServer = data.appServer && typeof data.appServer === "object" ? data.appServer : null;
         state.availableMcpServers = Array.isArray(data.availableMcpServers) ? data.availableMcpServers : [];
         state.loadWarning = data.loadWarning || null;
         state.localA2aServer = data.localA2aServer || null;

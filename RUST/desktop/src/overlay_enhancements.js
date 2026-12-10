@@ -2561,8 +2561,8 @@
     );
     forceB.addEventListener("click", function () {
       var confirmMsg = ko
-        ? ("충돌한 파일(" + (files.join(", ") || "-") + ")의 현재 수정본을 .connect-code/undo-conflict-backup/ 에 백업한 뒤 AI 변경 전 상태로 되돌립니다. 계속할까요?")
-        : ("Back up user edits to .connect-code/undo-conflict-backup/ and overwrite with pre-AI state?");
+        ? ("충돌한 파일(" + (files.join(", ") || "-") + ")의 현재 수정본을 사용자 폴더의 undo-conflict-backup/ 에 백업한 뒤 AI 변경 전 상태로 되돌립니다. 계속할까요?")
+        : ("Back up user edits to the user folder undo-conflict-backup/ and overwrite with pre-AI state?");
       if (!window.confirm(confirmMsg)) return;
       post({ type: "desktop:runUndo", checkpointId: info.checkpointId || "", force: true, keepDiffOpen: true });
     });
@@ -3550,7 +3550,7 @@
     // 상단 볼트 경로 설정 바
     var pathForm = el("form", { class: "connect-desktop-row-inline" });
     var pathIn = textInput(report.path || "");
-    pathIn.placeholder = report.resolvedRoot || (ko ? "Obsidian/Markdown 볼트 경로 (비우면 작업폴더 .connect-code/brain)" : "Vault path");
+    pathIn.placeholder = report.resolvedRoot || (ko ? "Obsidian/Markdown 볼트 경로 (비우면 사용자 폴더의 이 작업공간 brain)" : "Vault path");
     var savePathBtn = el("button", { type: "submit", class: "connect-desktop-btn" }, ko ? "볼트 경로 저장" : "Save Path");
     var modePill = el("span", { class: "connect-desktop-badge" }, "Mode: " + (report.retrievalMode || "hybrid"));
     pathForm.appendChild(pathIn);

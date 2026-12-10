@@ -485,8 +485,7 @@ pub struct GeneratedSkillStore {
 
 impl GeneratedSkillStore {
     pub fn load(workspace: &Path) -> Self {
-        let path = workspace
-            .join(".connect-code")
+        let path = crate::storage::root(workspace)
             .join("skills-generated")
             .join("index.json");
         std::fs::read_to_string(&path)

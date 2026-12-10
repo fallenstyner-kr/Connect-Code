@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const SCHEMA_VERSION: &str = "1.0";
-pub const AGENTS_CONFIG_REL_PATH: &str = ".connect-code/agents_config.json";
+/// 작업공간 에이전트 설정 파일 이름 — 사용자 폴더의 작업공간 저장소(`storage::root`) 안에 둔다.
+pub const AGENTS_CONFIG_FILE: &str = "agents_config.json";
 const MAX_SKILL_BODY_BYTES: usize = 16 * 1024;
 
 // ================================================================ 데이터 모델
@@ -75,12 +76,20 @@ pub struct AgentServerConfig {
     pub temperature: f64,
     #[serde(alias = "topP")]
     pub top_p: f64,
+    /// 0 이면 서버 기본값을 쓴다(요청에 싣지 않는다).
+    #[serde(alias = "topK")]
+    pub top_k: u32,
     #[serde(alias = "maxTokens")]
     pub max_tokens: u32,
     #[serde(alias = "contextWindow")]
     pub context_window: u32,
     #[serde(alias = "timeoutSec")]
     pub timeout_sec: u64,
+    /// 하위 에이전트만: 켜면 프로바이더 · 주소 · 키 · 모델을 메인 에이전트와 같게 쓴다(생성 값 — 온도 · top-p · top-k ·
+    /// 최대 토큰 · 컨텍스트 창 — 은 에이전트마다 따로). 끄면 이 에이전트의 서버 칸을 쓴다. 예전 설정 파일에는 이 칸이
+    /// 없어 `false` 로 읽혀 지정해 둔 서버가 그대로 유지된다.
+    #[serde(alias = "inheritMain")]
+    pub inherit_main: bool,
     /// 실행할 때만 채운다(저장 · 화면 전송 안 함) — `apply_runtime_settings` 참조.
     #[serde(skip)]
     pub inherited_api_key: InheritedKey,
@@ -144,7 +153,11 @@ impl AgentsConfig {
         let own_key = settings.api_key.clone();
         self.main_agent.server.inherit_key_from(&own_url, own_key.as_deref());
         self.main_agent.server.mcp_settings = settings.raw.clone();
+        let main_server = self.main_agent.server.clone();
         for sub in &mut self.sub_agents {
+            if sub.server.inherit_main {
+                sub.server.adopt_main_server(&main_server, settings);
+            }
             sub.server.inherit_key_from(&main_url, main_key.as_deref());
             sub.server.inherit_key_from(&own_url, own_key.as_deref());
             sub.server.vision_input = settings.raw["visionInput"].clone();
@@ -172,9 +185,11 @@ impl Default for AgentServerConfig {
             model_id: String::new(),
             temperature: 0.2,
             top_p: 1.0,
+            top_k: 0,
             max_tokens: 4096,
             context_window: 32768,
             timeout_sec: DEFAULT_SERVER_TIMEOUT_SEC,
+            inherit_main: false,
             inherited_api_key: InheritedKey::default(),
             vision_input: Value::Null,
             mcp_settings: Value::Null,
@@ -194,6 +209,26 @@ impl AgentServerConfig {
     pub fn is_base_url_configured(&self) -> bool {
         let trimmed = self.base_url.trim();
         !trimmed.is_empty() && trimmed != UNCONFIGURED_SERVER_BASE_URL
+    }
+
+    /// `inherit_main` 인 하위 에이전트가 메인 에이전트와 같은 서버를 쓰도록 연결 정보(프로바이더 · 주소 · 키 참조 ·
+    /// 모델)를 맞춘다. 메인이 서버를 지정하지 않았으면(빈 주소) 메인 대화가 쓰는 앱 설정의 서버를 따른다.
+    /// 온도 · top-p · top-k · 최대 토큰 · 컨텍스트 창 · 시간 제한은 하위 에이전트 자신의 값을 유지한다.
+    pub fn adopt_main_server(&mut self, main: &AgentServerConfig, settings: &Settings) {
+        if main.is_base_url_configured() {
+            self.provider_type = main.provider_type.clone();
+            self.base_url = main.base_url.clone();
+            self.api_key_ref = main.api_key_ref.clone();
+            self.model_id = main.model_id.clone();
+            return;
+        }
+        self.provider_type = match settings.engine {
+            crate::config::EngineId::Anthropic => "anthropic".to_string(),
+            crate::config::EngineId::OpenaiCompat => "openai_compatible".to_string(),
+        };
+        self.base_url = settings.base_url.clone();
+        self.api_key_ref = String::new();
+        self.model_id = if main.model_id.trim().is_empty() { settings.model.clone() } else { main.model_id.clone() };
     }
 }
 
@@ -421,6 +456,10 @@ pub struct AgentsConfig {
     pub main_agent: MainAgentConfig,
     #[serde(alias = "subAgents")]
     pub sub_agents: Vec<SubAgentConfig>,
+    /// 사용자가 지운 기본 하위 에이전트(`skill_agents`) id — 저장할 때 목록에서 빠진 기본 에이전트가 여기 적혀,
+    /// 다음에 불러올 때 다시 나타나지 않는다.
+    #[serde(alias = "dismissedBuiltinAgents")]
+    pub dismissed_builtin_agents: Vec<String>,
 }
 
 impl Default for AgentsConfig {
@@ -432,6 +471,7 @@ impl Default for AgentsConfig {
             a2a: A2aGlobalConfig::default(),
             main_agent: MainAgentConfig::default(),
             sub_agents: Vec::new(),
+            dismissed_builtin_agents: Vec::new(),
         }
     }
 }
@@ -453,6 +493,37 @@ impl AgentsConfig {
         cfg.main_agent.server.temperature = settings.temperature;
         cfg.main_agent.server.max_tokens = settings.max_tokens;
         cfg
+    }
+
+    /// 메인 에이전트의 서버가 **앱 설정에서 만든 기본값 그대로**면 비워 저장하게 한다(N-10).
+    ///
+    /// `default_from_settings` 가 화면에 보이려고 앱의 서버·모델·온도·최대 토큰을 메인 서버 칸에 채워 두는데, 그대로
+    /// 저장하면 그 시점의 앱 서버가 **고정**되어 — 멀티에이전트가 켜져 있을 때 메인 대화가 앱의 현재 서버·`--base-url` 이
+    /// 아니라 저장값을 쓰고, 서버를 상속하는 하위 에이전트도 같이 옛 서버로 나갔다. 주소를 비워 두면 메인 대화는 앱
+    /// 설정(`apply_runtime_settings`·`agent.rs` 의 "설정 안 됨" 판정)을, 상속하는 하위 에이전트는 그 앱 서버를 따른다.
+    ///
+    /// 사용자가 하나라도 바꾼 칸(주소·모델·온도·top-p·top-k·최대 토큰·컨텍스트·시간 제한·키 참조)이 있으면 **명시한 값**
+    /// 이므로 그대로 둔다. 비웠으면 `true`.
+    pub fn unpin_main_server_if_app_default(&mut self, settings: &Settings) -> bool {
+        let defaults = AgentsConfig::default_from_settings(settings).main_agent.server;
+        let cur = &self.main_agent.server;
+        let same = cur.provider_type == defaults.provider_type
+            && cur.base_url.trim() == defaults.base_url.trim()
+            && cur.model_id.trim() == defaults.model_id.trim()
+            && cur.api_key_ref.trim().is_empty()
+            && (cur.temperature - defaults.temperature).abs() < 1e-9
+            && (cur.top_p - defaults.top_p).abs() < 1e-9
+            && cur.top_k == defaults.top_k
+            && cur.max_tokens == defaults.max_tokens
+            && cur.context_window == defaults.context_window
+            && cur.timeout_sec == defaults.timeout_sec;
+        // 앱 서버가 비어 있으면 애초에 고정된 것이 없다.
+        if !same || defaults.base_url.trim().is_empty() || !defaults.is_base_url_configured() {
+            return false;
+        }
+        self.main_agent.server.base_url = String::new();
+        self.main_agent.server.model_id = String::new();
+        true
     }
 
     /// 활성화된 하위 에이전트(`ALWAYS_ON` 또는 `AUTO`)가 있는지 여부.
@@ -482,7 +553,7 @@ impl AgentsConfig {
 // ================================================================ 저장 · 로드 · 검증 · 비밀값
 
 pub fn workspace_agents_config_path(cwd: &Path) -> PathBuf {
-    cwd.join(AGENTS_CONFIG_REL_PATH)
+    crate::storage::path(cwd, AGENTS_CONFIG_FILE)
 }
 
 pub fn global_agents_config_path() -> Option<PathBuf> {
@@ -538,9 +609,20 @@ fn try_parse_agents_config_file(path: &Path) -> Result<Option<AgentsConfig>, Str
     }
 }
 
-/// 워크스페이스 `.connect-code/agents_config.json` 우선, 없으면 전역 설정, 없으면 Settings 기반 기본값.
+/// 사용자 폴더의 작업공간별 `agents_config.json` 우선, 없으면 전역 설정, 없으면 Settings 기반 기본값.
 /// 손상된 JSON 이 있으면 경고 문구(`Option<String>`)를 함께 반환한다.
 pub fn load_agents_config_with_warning(
+    cwd: &Path,
+    settings: Option<&Settings>,
+) -> (AgentsConfig, Option<String>) {
+    let (mut cfg, warning) = load_agents_config_unmerged(cwd, settings);
+    // 번들 스킬 전담 기본 하위 에이전트 — 관리 창 · 설정 화면에 보이는 목록에만 섞는다. 실행 쪽(`load_existing_*`)은
+    // 파일에 있는 그대로라, 사용자가 저장하기 전에는 기존 멀티에이전트 동작이 바뀌지 않는다.
+    crate::skill_agents::merge_builtin_agents(&mut cfg);
+    (cfg, warning)
+}
+
+fn load_agents_config_unmerged(
     cwd: &Path,
     settings: Option<&Settings>,
 ) -> (AgentsConfig, Option<String>) {
@@ -569,7 +651,7 @@ pub fn load_agents_config_with_warning(
     (fallback, warning)
 }
 
-/// 워크스페이스 `.connect-code/agents_config.json` 우선, 없으면 전역 설정, 없으면 Settings 기반 기본값.
+/// 사용자 폴더의 작업공간별 `agents_config.json` 우선, 없으면 전역 설정, 없으면 Settings 기반 기본값.
 pub fn load_agents_config(cwd: &Path, settings: Option<&Settings>) -> AgentsConfig {
     load_agents_config_with_warning(cwd, settings).0
 }
@@ -648,6 +730,14 @@ fn normalize_agent_a2a(a2a: &mut AgentA2aConfig) {
     };
 }
 
+/// `top_k` 가 0 이 아니면 요청 본문(최상위 `top_k`)에 싣는다 — OpenAI 호환 서버(vLLM · llama.cpp · LM Studio)와
+/// Anthropic 이 받는 이름이다. 0 이면 서버 기본값을 그대로 쓴다.
+fn add_top_k(body: &mut Value, server: &AgentServerConfig) {
+    if server.top_k > 0 {
+        body["top_k"] = json!(server.top_k);
+    }
+}
+
 pub fn validate_agents_config(cfg: &AgentsConfig) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     if cfg.schema_version != SCHEMA_VERSION {
@@ -690,7 +780,8 @@ pub fn validate_agents_config(cfg: &AgentsConfig) -> Result<(), Vec<String>> {
         }
         let is_remote_a2a = sub.a2a.transport.eq_ignore_ascii_case("a2a_remote");
         if sub.execution_mode != ExecutionMode::Disabled {
-            if !is_remote_a2a {
+            // `inherit_main` 은 실행할 때 메인 에이전트의 서버로 채워지므로 이 칸의 주소 · 키를 검사하지 않는다.
+            if !is_remote_a2a && !sub.server.inherit_main {
                 validate_server(&sub.id, &sub.server, false, &mut errors);
             }
             validate_mcp_bindings(&sub.id, &sub.mcp_bindings, &mut errors);
@@ -784,6 +875,7 @@ fn validate_server(agent_id: &str, srv: &AgentServerConfig, allow_empty: bool, e
 pub fn save_agents_config(cwd: &Path, cfg: &AgentsConfig) -> Result<PathBuf, String> {
     let mut normalized = cfg.clone();
     normalize_agents_config(&mut normalized);
+    crate::skill_agents::record_dismissed(&mut normalized);
     if let Err(errs) = validate_agents_config(&normalized) {
         return Err(errs.join("; "));
     }
@@ -1148,7 +1240,7 @@ pub fn discover_available_skills(cwd: &Path, settings: Option<&Settings>) -> Vec
     let mut extra_files: Vec<PathBuf> = Vec::new();
     for base in [
         cwd.join("skills"),
-        cwd.join(".connect-code").join("skills"),
+        crate::storage::root(&cwd).join("skills"),
         cwd.join(".claude").join("skills"),
     ] {
         collect_skill_md_files(&base, &mut extra_files, 0);
@@ -1200,7 +1292,7 @@ pub fn discover_available_skills(cwd: &Path, settings: Option<&Settings>) -> Vec
     }
 
     // 8차 QA(S-RT-06A, 2026-12-04): 위 `idx.list()`(워크스페이스/경로 전체) 는 `skills.disabled`
-    // 를 이미 뺀 목록이지만, `cwd/skills`·`cwd/.connect-code/skills`·`cwd/.claude/skills`를
+    // 를 이미 뺀 목록이지만, `cwd/skills`·사용자 폴더의 `skills`·`cwd/.claude/skills`를
     // 직접 다시 훑는 `extra_files` 는 그 필터를 전혀 안 거친다 — `seen_paths` 중복 제거는 "이미
     // idx 에 있던 걸 두 번 안 넣는" 용도일 뿐, idx 가 disabled 라서 **원래 없던** 스킬은 걸러낸
     // 적이 없어 그대로 통과했다. 꺼진 스킬이 에이전트 관리 화면의 "사용 가능한 스킬" 목록에
@@ -1251,7 +1343,7 @@ fn collect_skill_md_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     }
 }
 
-/// UI에서 업로드된 로컬 `.md` 스킬 파일을 `.connect-code/skills/<slug>/SKILL.md` 로 안전하게 저장.
+/// UI에서 업로드된 로컬 `.md` 스킬 파일을 사용자 폴더의 `skills/<slug>/SKILL.md` 로 안전하게 저장.
 pub fn import_skill_markdown(
     cwd: &Path,
     file_name: &str,
@@ -1271,15 +1363,14 @@ pub fn import_skill_markdown(
     if slug.is_empty() {
         return Err(crate::i18n::tr("스킬 ID를 생성할 수 없습니다.", "Could not derive a skill id."));
     }
-    let dest_dir = cwd.join(".connect-code").join("skills").join(&slug);
+    let dest_dir = crate::storage::root(&cwd).join("skills").join(&slug);
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| crate::i18n::tr(&format!("스킬 폴더 생성 실패: {e}"), &format!("Failed to create skill folder: {e}")))?;
     let dest_file = dest_dir.join("SKILL.md");
     std::fs::write(&dest_file, raw_content)
         .map_err(|e| crate::i18n::tr(&format!("스킬 파일 저장 실패: {e}"), &format!("Failed to save skill file: {e}")))?;
-    let rel_path = format!("./.connect-code/skills/{slug}/SKILL.md");
     let mut final_meta = parsed;
-    final_meta.source_path = rel_path;
+    final_meta.source_path = dest_file.to_string_lossy().to_string();
     Ok(final_meta)
 }
 
@@ -3206,6 +3297,8 @@ async fn invoke_sub_agent_with_mcp_tools(
             "messages": messages,
             "tools": tool_defs,
         });
+        let mut body = body;
+        add_top_k(&mut body, &sub.server);
         let (msg_text, tool_calls) = send_openai_compat_streamed(
             client,
             &url,
@@ -3386,6 +3479,10 @@ async fn call_agent_server_once(
                     "num_ctx": server.context_window,
                 }
             });
+            let mut body = body;
+            if server.top_k > 0 {
+                body["options"]["top_k"] = json!(server.top_k);
+            }
             let mut req = client.post(&url).timeout(req_timeout).json(&body);
             if let Some(key) = api_key {
                 req = req.header("Authorization", format!("Bearer {key}"));
@@ -3423,6 +3520,8 @@ async fn call_agent_server_once(
                     { "role": "user", "content": user_content_with_images(user_content, images, true) }
                 ]
             });
+            let mut body = body;
+            add_top_k(&mut body, server);
             let mut req = client
                 .post(&url)
                 .timeout(req_timeout)
@@ -3475,6 +3574,10 @@ async fn call_agent_server_once(
                     "maxOutputTokens": server.max_tokens,
                 }
             });
+            let mut body = body;
+            if server.top_k > 0 {
+                body["generationConfig"]["topK"] = json!(server.top_k);
+            }
             let mut req = client.post(&url).timeout(req_timeout);
             if let Some(ref key) = api_key {
                 // SEC-H01: URL 쿼리(`?key=`) 대신 `x-goog-api-key` 헤더로 전달.
@@ -3525,6 +3628,8 @@ async fn call_agent_server_once(
                     { "role": "user", "content": user_content_with_images(user_content, images, false) }
                 ]
             });
+            let mut body = body;
+            add_top_k(&mut body, server);
             let (text, _tool_calls) = send_openai_compat_streamed(
                 client,
                 &url,
@@ -3872,7 +3977,14 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
             let off_n = cfg.sub_agents.iter().filter(|s| s.execution_mode == ExecutionMode::Disabled).count();
             let mut lines = vec![format!(
                 "Agent Management Mode (enabled={}) — Main: {} ({}) | Sub-Agents: {} (ALWAYS_ON:{always_n}, AUTO:{auto_n}, DISABLED:{off_n})",
-                cfg.enabled, cfg.main_agent.name, cfg.main_agent.server.model_id, cfg.sub_agents.len()
+                cfg.enabled,
+                cfg.main_agent.name,
+                if cfg.main_agent.server.model_id.trim().is_empty() {
+                    crate::i18n::tr("앱 설정의 모델", "the app's model")
+                } else {
+                    cfg.main_agent.server.model_id.clone()
+                },
+                cfg.sub_agents.len()
             )];
             for s in &cfg.sub_agents {
                 // RC5-15(실행 QA 5차): 원격 A2A 하위 에이전트는 LLM 서버를 쓰지 않는다 — 실제로 부르는
@@ -3880,11 +3992,38 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
                 let target = if is_remote_a2a(&s.a2a) {
                     format!("a2a={}", s.a2a.endpoint_url.trim())
                 } else {
-                    format!("server={}", s.server.base_url)
+                    // N-6: 메인 서버를 따르는 에이전트는 저장 값이 비어 있다 — 빈 칸 대신 무엇을 따르는지 보인다.
+                    if s.server.inherit_main {
+                        let main = &cfg.main_agent.server;
+                        let url = if main.base_url.trim().is_empty() {
+                            crate::i18n::tr("메인 에이전트와 같은 서버", "same server as the main agent")
+                        } else {
+                            format!("{} ({})", main.base_url, crate::i18n::tr("메인과 같음", "same as main"))
+                        };
+                        format!("server={url}")
+                    } else {
+                        format!("server={}", s.server.base_url)
+                    }
+                };
+                let model = if s.server.inherit_main && s.server.model_id.trim().is_empty() {
+                    if cfg.main_agent.server.model_id.trim().is_empty() {
+                        crate::i18n::tr("(메인 따름)", "(follows main)")
+                    } else {
+                        cfg.main_agent.server.model_id.clone()
+                    }
+                } else {
+                    s.server.model_id.clone()
                 };
                 lines.push(format!(
-                    "- {} ({}) [{:?}/{:?}] {target} model={} skills={}",
-                    s.id, s.name, s.execution_mode, s.execution_stage, s.server.model_id, s.skills.len()
+                    "- {} ({}) [{:?}/{:?}] {target} model={model} skills={}",
+                    s.id, s.name, s.execution_mode, s.execution_stage, s.skills.len()
+                ));
+            }
+            // 저장한 적 없는 기본값이면 알린다 — 실행은 파일이 있어야 멀티 에이전트를 쓴다.
+            if !workspace_agents_config_path(cwd).is_file() {
+                lines.push(crate::i18n::tr(
+                    "(저장되지 않은 기본 에이전트입니다 — 에이전트 관리 화면에서 저장하고 마스터를 켜야 실행에 쓰입니다)",
+                    "(These are unsaved defaults — save in the Agent Manager and turn the master switch on to use them)",
                 ));
             }
             if let Some(warning) = &load_warning {
@@ -3940,10 +4079,137 @@ mod objective_tests {
 mod tests {
     use super::*;
 
+    fn sub_inheriting(id: &str) -> SubAgentConfig {
+        let mut sub = SubAgentConfig::default();
+        sub.id = id.to_string();
+        sub.name = id.to_string();
+        sub.server.base_url = String::new();
+        sub.server.inherit_main = true;
+        sub.server.top_k = 20;
+        sub.server.temperature = 0.1;
+        sub
+    }
+
+    /// `inherit_main` 하위 에이전트는 메인 서버의 연결 정보를 받고, 자기 샘플링 값은 지킨다.
+    #[test]
+    fn inherit_main_adopts_the_main_server_but_keeps_own_sampling() {
+        let mut cfg = AgentsConfig::default();
+        cfg.main_agent.server.base_url = "http://10.0.0.5:9000/v1".into();
+        cfg.main_agent.server.model_id = "main-model".into();
+        cfg.main_agent.server.provider_type = "openai_compatible".into();
+        cfg.sub_agents.push(sub_inheriting("s1"));
+        let mut own = sub_inheriting("s2");
+        own.server.inherit_main = false;
+        own.server.base_url = "http://192.168.0.9:1234/v1".into();
+        cfg.sub_agents.push(own);
+        cfg.apply_runtime_settings(&Settings::default(), Path::new("."));
+        let s1 = &cfg.sub_agents[0].server;
+        assert_eq!(s1.base_url, "http://10.0.0.5:9000/v1");
+        assert_eq!(s1.model_id, "main-model");
+        assert_eq!(s1.top_k, 20);
+        assert!((s1.temperature - 0.1).abs() < 1e-9);
+        assert_eq!(cfg.sub_agents[1].server.base_url, "http://192.168.0.9:1234/v1", "a separate server stays separate");
+    }
+
+    /// 메인이 서버를 비워 두면 앱 설정(메인 대화)의 서버를 따른다.
+    /// N-6: 서버를 상속하는 에이전트의 목록 줄은 빈 칸이 아니라 "메인과 같음"을 보이고, 저장 전 기본값임을 알린다.
+    #[test]
+    fn agent_list_shows_inherited_server_instead_of_blanks() {
+        let ws = std::env::temp_dir().join(format!("connect-n6-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let out = slash_agent_manager(&ws, "list");
+        let text = out["text"].as_str().unwrap_or("");
+        assert!(text.contains("skill_") || text.contains("docx"), "{text}");
+        assert!(!text.contains("server= model="), "빈 서버·모델 칸이 보이면 안 된다: {text}");
+        assert!(text.contains("same server as the main agent") || text.contains("메인 에이전트와 같은 서버"), "{text}");
+        assert!(text.contains("unsaved defaults") || text.contains("저장되지 않은 기본"), "{text}");
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(crate::storage::root(&ws));
+    }
+
+    fn app_settings(url: &str, model: &str) -> Settings {
+        let mut s = Settings::default();
+        s.base_url = url.into();
+        s.model = model.into();
+        s
+    }
+
+    /// N-10: 앱 설정에서 만든 기본값 그대로면 비워 저장 → 앱의 서버가 바뀌어도 메인과 상속 에이전트가 따라간다.
+    #[test]
+    fn unpin_clears_a_main_server_that_is_just_the_app_default() {
+        let a = app_settings("http://10.1.1.1:8000/v1", "model-a");
+        let mut cfg = AgentsConfig::default_from_settings(&a);
+        cfg.sub_agents.push(sub_inheriting("s1"));
+        assert!(cfg.unpin_main_server_if_app_default(&a));
+        assert!(cfg.main_agent.server.base_url.is_empty() && cfg.main_agent.server.model_id.is_empty());
+        // 앱 서버가 바뀐 뒤 실행: 메인 서버는 미지정이라 앱 서버를, 상속 하위 에이전트도 그 앱 서버를 따른다.
+        let b = app_settings("http://10.2.2.2:9000/v1", "model-b");
+        assert!(!cfg.main_agent.server.is_base_url_configured());
+        cfg.apply_runtime_settings(&b, Path::new("."));
+        assert_eq!(cfg.sub_agents[0].server.base_url, "http://10.2.2.2:9000/v1");
+        assert_eq!(cfg.sub_agents[0].server.model_id, "model-b");
+        assert!(validate_agents_config(&cfg).is_ok());
+    }
+
+    /// N-10: 사용자가 하나라도 바꿨다면 명시한 값이다 — 그대로 둔다.
+    #[test]
+    fn unpin_keeps_a_main_server_the_user_edited() {
+        let a = app_settings("http://10.1.1.1:8000/v1", "model-a");
+        for edit in 0..4 {
+            let mut cfg = AgentsConfig::default_from_settings(&a);
+            match edit {
+                0 => cfg.main_agent.server.base_url = "http://other:1/v1".into(),
+                1 => cfg.main_agent.server.model_id = "custom".into(),
+                2 => cfg.main_agent.server.temperature = 0.9,
+                _ => cfg.main_agent.server.top_k = 40,
+            }
+            let before = cfg.main_agent.server.base_url.clone();
+            assert!(!cfg.unpin_main_server_if_app_default(&a), "edit {edit}");
+            assert_eq!(cfg.main_agent.server.base_url, before);
+        }
+        // 앱 서버가 빈 값이면 고정된 것이 없다.
+        let empty = app_settings("", "");
+        let mut cfg = AgentsConfig::default();
+        assert!(!cfg.unpin_main_server_if_app_default(&empty));
+    }
+
+    #[test]
+    fn inherit_main_falls_back_to_the_app_server_when_main_has_none() {
+        let mut cfg = AgentsConfig::default();
+        cfg.main_agent.server.base_url = String::new();
+        cfg.sub_agents.push(sub_inheriting("s1"));
+        let mut settings = Settings::default();
+        settings.base_url = "http://127.0.0.1:8000/v1".into();
+        settings.model = "app-model".into();
+        cfg.apply_runtime_settings(&settings, Path::new("."));
+        assert_eq!(cfg.sub_agents[0].server.base_url, "http://127.0.0.1:8000/v1");
+        assert_eq!(cfg.sub_agents[0].server.model_id, "app-model");
+    }
+
+    /// 주소가 빈 `inherit_main` 에이전트는 검증을 통과한다 — 주소는 실행 때 메인에서 채워진다.
+    #[test]
+    fn validate_accepts_an_inheriting_agent_without_its_own_url() {
+        let mut cfg = AgentsConfig::default();
+        cfg.sub_agents.push(sub_inheriting("inherit_ok"));
+        let r = validate_agents_config(&cfg);
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn top_k_is_sent_only_when_set() {
+        let mut server = AgentServerConfig::default();
+        let mut body = json!({ "model": "m" });
+        add_top_k(&mut body, &server);
+        assert!(body.get("top_k").is_none(), "0 means the server default");
+        server.top_k = 40;
+        add_top_k(&mut body, &server);
+        assert_eq!(body["top_k"], 40);
+    }
+
     #[test]
     fn validate_fails_on_a_corrupt_config_file() {
         let ws = std::env::temp_dir().join(format!("connect-am-corrupt-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(ws.join(".connect-code")).unwrap();
+        std::fs::create_dir_all(crate::storage::root(&ws)).unwrap();
         std::fs::write(workspace_agents_config_path(&ws), "{BROKEN_JSON!").unwrap();
         let result = slash_agent_manager(&ws, "validate");
         assert_eq!(result["ok"], false, "{result}");
@@ -4059,7 +4325,7 @@ required_tools:
         let raw = "---\nname: 한글 스킬\ndescription: 설명\n---\n본문";
         let meta = import_skill_markdown(&ws, "SKILL.md", raw).expect("순수 한글 이름도 import 돼야 한다");
         assert_eq!(meta.name, "한글 스킬");
-        let dest = ws.join(".connect-code").join("skills");
+        let dest = crate::storage::root(&ws).join("skills");
         let saved: Vec<_> = std::fs::read_dir(&dest).unwrap().collect();
         assert_eq!(saved.len(), 1, "해시 폴백 슬러그로 폴더가 하나 생겨야 한다");
         let _ = std::fs::remove_dir_all(&ws);
@@ -5078,7 +5344,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
     #[test]
     fn main_agent_system_appendix_includes_role_skills_and_mcp_bindings() {
         let ws = temp_ws("main-appendix");
-        let skill_dir = ws.join(".connect-code").join("skills").join("sec-audit");
+        let skill_dir = crate::storage::root(&ws).join("skills").join("sec-audit");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(
             skill_dir.join("SKILL.md"),
@@ -5093,7 +5359,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         cfg.main_agent.system_prompt = "Think step by step before answering.".into();
         cfg.main_agent.skills = vec![SkillBinding {
             skill_id: "sec_audit".into(),
-            source_path: "./.connect-code/skills/sec-audit/SKILL.md".into(),
+            source_path: skill_dir.join("SKILL.md").to_string_lossy().to_string(),
             enabled: true,
             priority: 1,
         }];
@@ -5287,12 +5553,12 @@ while ($null -ne ($line = $reader.ReadLine())) {
     #[test]
     fn load_existing_agents_config_with_warning_reports_corrupt_json_and_stays_silent_when_absent() {
         let ws = std::env::temp_dir().join(format!("connect-am-warn-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(ws.join(".connect-code")).unwrap();
+        std::fs::create_dir_all(crate::storage::root(&ws)).unwrap();
         let (cfg0, warn0) = load_existing_agents_config_with_warning(&ws);
         assert!(cfg0.is_none());
         assert!(warn0.is_none(), "absent agents_config.json must not emit a warning");
 
-        std::fs::write(ws.join(".connect-code").join("agents_config.json"), "{broken json").unwrap();
+        std::fs::write(crate::storage::root(&ws).join("agents_config.json"), "{broken json").unwrap();
         let (cfg1, warn1) = load_existing_agents_config_with_warning(&ws);
         assert!(cfg1.is_none());
         assert!(warn1.is_some(), "corrupt agents_config.json must return a parse warning");

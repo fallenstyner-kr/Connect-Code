@@ -643,7 +643,7 @@ mod tests {
         um.commit(&id1);
         um.save(&dir).unwrap();
         // 체크포인트 시각은 초 단위다 — 같은 초에 겹치지 않게 턴 1 을 과거로 옮긴다.
-        let undo_json = dir.join(".connect-code").join("undo.json");
+        let undo_json = connect_engine::storage::path(&dir, "undo.json");
         let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&undo_json).unwrap()).unwrap();
         doc["checkpoints"][0]["createdAt"] = json!("1000");
         std::fs::write(&undo_json, doc.to_string()).unwrap();

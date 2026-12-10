@@ -177,14 +177,14 @@ mod tests {
         assert_eq!(v["enabled"], false);
         assert_eq!(v["detailCode"], "setting-off");
         assert!(
-            !dir.join(".connect-code").join("context-store.db").exists(),
+            !crate::storage::root(&dir).join("context-store.db").exists(),
             "진단이 저장소를 만들면 안 된다"
         );
         // 켜져 있어도 아직 없으면 생성하지 않고 그 코드만 말한다 (원본 createIfMissing: false).
         let v = doctor_json(&json!({ "contextStore": { "enabled": true } }), &dir);
         assert_eq!(v["detailCode"], "not-created-yet");
         assert!(
-            !dir.join(".connect-code").join("context-store.db").exists(),
+            !crate::storage::root(&dir).join("context-store.db").exists(),
             "진단이 저장소를 만들면 안 된다"
         );
         let _ = std::fs::remove_dir_all(&dir);

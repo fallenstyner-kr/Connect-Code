@@ -75,7 +75,7 @@ pub struct ArtifactRepository {
 impl ArtifactRepository {
     pub fn open(workspace: &std::path::Path) -> Self {
         ArtifactRepository {
-            artifacts_dir: workspace.join(".connect-code").join("artifacts"),
+            artifacts_dir: crate::storage::root(&workspace).join("artifacts"),
         }
     }
 

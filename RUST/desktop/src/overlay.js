@@ -2714,13 +2714,13 @@
         skPathHint.textContent = (ko ? "파일 위치: " : "File: ") + (skill.path || "");
         skSaveBtn.textContent = ko ? "수정 내용 저장" : "Save Changes";
       } else {
-        editorHeading.textContent = ko ? "새 스킬 만들기 (.connect-code/skills)" : "Create New Skill (.connect-code/skills)";
+        editorHeading.textContent = ko ? "새 스킬 만들기 (사용자 폴더)" : "Create New Skill (user folder)";
         skName.value = "";
         skDesc.value = "";
         skBody.value = "";
         skPathHint.textContent = ko
-          ? "저장하면 작업공간 .connect-code/skills/<이름>/SKILL.md 파일이 생성됩니다."
-          : "Creates <workspace>/.connect-code/skills/<slug>/SKILL.md.";
+          ? "저장하면 사용자 폴더의 이 작업공간 스킬 폴더(skills/<이름>/SKILL.md)에 만들어집니다."
+          : "Creates skills/<slug>/SKILL.md in this workspace's user-folder store.";
         skSaveBtn.textContent = ko ? "새 스킬 생성" : "Create Skill";
       }
       skName.focus();
@@ -2825,8 +2825,8 @@
     if (!paths.length) {
       pathSec.appendChild(el("div", { class: "connect-desktop-hint" },
         ko
-          ? "추가 등록된 경로가 없습니다 (작업공간 .connect-code/skills 는 자동 탐색)."
-          : "No extra paths registered (.connect-code/skills is scanned automatically)."
+          ? "추가 등록된 경로가 없습니다 (사용자 폴더의 작업공간 스킬 폴더는 자동 탐색)."
+          : "No extra paths registered (the workspace skills folder in the user folder is scanned automatically)."
       ));
     } else {
       paths.forEach(function (sp) {

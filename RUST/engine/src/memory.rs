@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 fn memory_dir(workspace: &Path) -> std::path::PathBuf {
-    workspace.join(".connect-code").join("memory")
+    crate::storage::root(&workspace).join("memory")
 }
 
 fn now() -> String {

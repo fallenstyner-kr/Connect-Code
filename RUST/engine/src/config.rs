@@ -1227,7 +1227,7 @@ pub fn profile_api_key_name(profile: &str) -> String {
 
 /// 시크릿 저장소 — 원본 `src/config/SecretStore.ts` 의 핵심.
 ///
-/// 워크스페이스 `.connect-code/secrets.json` 에 API 키를 저장한다.
+/// 사용자 폴더의 `secrets.json`(`SecretStore::file_for`)에 API 키를 저장한다.
 /// Windows 환경에서는 DPAPI 암호화(접두사 `dpapi:`)를 우선 지원하고, 기존 Base64 항목도 하위 호환으로 읽는다.
 #[derive(Debug, Clone)]
 pub struct SecretStore {
@@ -1294,9 +1294,32 @@ impl SecretStore {
         self.save_at_file(&target)
     }
 
-    /// `.connect-code/secrets.json` 을 읽는다(없으면 빈 저장소).
+    /// 이 폴더의 시크릿 파일 경로 — plan/12: **항상 사용자 폴더 안**이다. 설정 폴더가 데이터 루트면 공용
+    /// `<데이터 루트>/secrets.json`(`load_shared` 와 같은 파일), 그 밖의 폴더(작업 폴더 등)면
+    /// `storage::root(폴더)/secrets.json`. 작업 폴더 안에는 만들지 않는다 — git 에 올라갈 수 있다.
+    pub fn file_for(dir: &std::path::Path) -> std::path::PathBuf {
+        let data_root = crate::session::data_root();
+        let same = |a: &std::path::Path, b: &std::path::Path| {
+            crate::session::normalized_workspace_path(&a.to_string_lossy())
+                == crate::session::normalized_workspace_path(&b.to_string_lossy())
+        };
+        if same(dir, &data_root) {
+            crate::session::shared_secrets_path()
+        } else {
+            crate::storage::path(dir, "secrets.json")
+        }
+    }
+
+    /// 시크릿 파일을 읽는다(없으면 빈 저장소). 사용자 폴더에 없고 예전 위치(`<폴더>/.connect-code/secrets.json`)에만
+    /// 있으면 그것을 읽는다 — 다음 저장에서 사용자 폴더로 옮겨 쓴다(원본은 지우지 않는다).
     pub fn load(workspace: &std::path::Path) -> Self {
-        let path = workspace.join(".connect-code").join("secrets.json");
+        let path = Self::file_for(workspace);
+        if !path.exists() {
+            let legacy = workspace.join(".connect-code").join("secrets.json");
+            if legacy.is_file() {
+                return Self::load_at_file(&legacy);
+            }
+        }
         Self::load_at_file(&path)
     }
 
@@ -1377,11 +1400,12 @@ impl SecretStore {
         changed
     }
 
-    /// `.connect-code/secrets.json` 에 저장한다.
+    /// 시크릿 파일(`file_for`)에 저장한다.
     pub fn save(&self, workspace: &std::path::Path) -> std::io::Result<()> {
-        let dir = workspace.join(".connect-code");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join("secrets.json");
+        let path = Self::file_for(workspace);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let raw = serde_json::to_string_pretty(&self.secrets)?;
         // M-6: 비밀 파일은 임시 파일 + 이름 바꾸기로 쓰고 Unix 에서는 0600 으로 만든다(다른 시크릿 저장과 같은 규칙).
         crate::storage::atomic_write_secret(&path, raw.as_bytes())
@@ -1878,7 +1902,7 @@ mod tests {
         // 다른 키 하나만 `set`+`save`하면 기존 키가 전부 영구 삭제됐다.
         let dir = std::env::temp_dir().join(format!("connect-secret-bom-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
-        let secrets_path = dir.join(".connect-code").join("secrets.json");
+        let secrets_path = SecretStore::file_for(&dir);
         std::fs::create_dir_all(secrets_path.parent().unwrap()).unwrap();
         let bom_json = format!(
             "\u{feff}{}",
@@ -2222,8 +2246,8 @@ mod tests {
     #[test]
     fn secret_store_dpapi_roundtrip_and_legacy_base64_migration() {
         let dir = std::env::temp_dir().join(format!("connect-dpapi-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join(".connect-code")).unwrap();
-        let path = dir.join(".connect-code").join("secrets.json");
+        let path = SecretStore::file_for(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 
         // 레거시 순수 base64 파일을 먼저 작성.
         let legacy = serde_json::json!({

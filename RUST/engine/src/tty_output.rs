@@ -378,8 +378,8 @@ fn plain_stop_reason(reason: &str) -> String {
             "The reply hit the length limit before finishing. Continue the run or ask for smaller steps.",
         ),
         "max-iterations" => crate::i18n::tr(
-            "반복 횟수 한도에 도달해 멈췄습니다. 이어서 실행하거나 --max-iterations 로 늘리세요.",
-            "Stopped at the iteration limit. Continue the run or raise --max-iterations.",
+            "반복 한도에 도달해 일시 중지했습니다. 위 정리를 보고 이어서 실행하거나 --max-iterations 로 늘리세요.",
+            "Paused at the iteration limit. Continue from the summary above or raise --max-iterations.",
         ),
         "context-blocked" => crate::i18n::tr(
             "입력이 모델의 컨텍스트 창보다 커서 보내지 못했습니다. 입력을 줄이거나 파일로 나눠 읽게 하세요.",

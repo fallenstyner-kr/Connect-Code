@@ -645,6 +645,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut injected_context_chars: usize = 0;
 
     let mut iterations = 0u32;
+    // 한도 사전 경고는 실행(반복 횟수를 0 으로 되돌리기 전까지)당 한 번 — 큐·`/goal` 이어가기마다 되풀이하지 않는다.
+    let mut limit_warned = false;
     let mut usage_input = 0u64;
     let mut usage_output = 0u64;
     // qwen-code 비교조사(2026-12-05, plan/03 §3.3) — 프롬프트 캐시 적중·생성 토큰 계측.
@@ -1756,8 +1758,52 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         'turn_loop: loop {
             iterations += 1;
             if iterations > settings.max_iterations {
-                stop_reason = "max-iterations".to_string();
+                // 한도에 닿아도 그냥 끊지 않는다 — 도구 없이 한 번만 더 불러 "한 일 / 남은 일 / 다음 할 일"을
+                // 정리하게 한다. 다음 "계속" 이 이 요약에서 이어 가므로 처음부터 다시 훑지 않는다.
+                if !*cancel_rx.borrow() && settings.raw_bool("runtime.wrapUpAtIterationLimit", true) {
+                    if let Some((summary_text, out_tokens)) = iteration_limit_wrap_up(
+                        &provider,
+                        &mut history,
+                        &cancel_rx,
+                        &cancel_tx,
+                        &control_file,
+                        &mut renderer,
+                        &session_file,
+                        settings.max_iterations,
+                    )
+                    .await
+                    {
+                        usage_output = usage_output.saturating_add(out_tokens);
+                        final_text = summary_text;
+                    }
+                }
+                stop_reason = if *cancel_rx.borrow() { "aborted" } else { "max-iterations" }.to_string();
                 break 'outer;
+            }
+            // 한도가 가까우면 사용자에게 미리 알린다(한 번만) — 갑자기 멈춘 것처럼 보이지 않게.
+            if !limit_warned
+                && settings.max_iterations >= 30
+                && iterations + ITERATION_WARN_REMAINING >= settings.max_iterations
+            {
+                limit_warned = true;
+                renderer.event(&json!({
+                    "type": "userMessage",
+                    "event": {
+                        "message": crate::i18n::tr(
+                            &format!(
+                                "반복 한도({})에 가까워졌습니다(남은 모델 응답 약 {}회). 한도에 닿으면 지금까지의 진행 상황을 정리하고 멈춥니다.",
+                                settings.max_iterations,
+                                settings.max_iterations.saturating_sub(iterations) + 1
+                            ),
+                            &format!(
+                                "Approaching the iteration limit ({}; about {} model replies left). At the limit the run summarizes its progress and pauses.",
+                                settings.max_iterations,
+                                settings.max_iterations.saturating_sub(iterations) + 1
+                            ),
+                        ),
+                        "level": "warning",
+                    },
+                }));
             }
             if let Some((start, cap)) = plan_iteration_cap {
                 if iterations.saturating_sub(start) > cap {
@@ -1813,7 +1859,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     "type": "userMessage",
                     "event": {
                         "message": format!(
-                            "이전 실행에서 학습한 컨텍스트 창({effective_window} 토큰)이 설정한 값({configured_window})보다 작아 학습한 값을 씁니다. 되돌리려면 작업 폴더의 .connect-code/context-windows.json 을 지우세요."
+                            "이전 실행에서 학습한 컨텍스트 창({effective_window} 토큰)이 설정한 값({configured_window})보다 작아 학습한 값을 씁니다. 되돌리려면 사용자 폴더(작업공간별 저장소)의 context-windows.json 을 지우세요."
                         ),
                         "level": "warning",
                     },
@@ -2402,7 +2448,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await?;
                         exec_log.run_end("error", iterations);
                         journal.save_or_warn();
-                        crate::storage::ignore_generated_state(&cwd);
                         RUN_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
                         return Ok(());
                     }
@@ -4948,7 +4993,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 세션 저널 — `contextStore.journal.enabled` 가 켜져 있을 때만 저장.
     if journal_enabled {
         journal.save_or_warn();
-        crate::storage::ignore_generated_state(&cwd);
     }
     // 원본 `mergeReasoningEcho` (finally) — 이 (origin, 모델) 이 `strict-reasoning-echo` 로
     // 기록됐을 때(배웠거나 영속 캐시에 항목이 있을 때) 만 배운 것을 세션 캐시에 남긴다.
@@ -5055,6 +5099,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         tool_call_counts.clear();
         let _ = cancel_tx.send(false);
         iterations = 0;
+        limit_warned = false;
         usage_output = 0;
         usage_cached_input_tokens = 0;
         usage_cache_creation_tokens = 0;
@@ -5254,6 +5299,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             tool_call_counts.clear();
             let _ = cancel_tx.send(false);
             iterations = 0;
+            limit_warned = false;
             usage_output = 0;
             usage_cached_input_tokens = 0;
             usage_cache_creation_tokens = 0;
@@ -5662,6 +5708,61 @@ fn flush_text_hold(
 ///
 /// 응답을 받는 **동안** 조각을 렌더러로 넘긴다 — provider 를 await 하는 동안
 /// 채널을 함께 드레인하므로 `streamChunk` 가 응답 완료 전에 여러 번 나간다.
+/// 반복 한도에 닿기 ITERATION_WARN_REMAINING 회 전에 사용자에게 알린다.
+const ITERATION_WARN_REMAINING: u32 = 10;
+
+/// 반복 한도에 닿았을 때의 마무리 한 턴 — 도구 없이 지금까지의 진행 상황을 정리하게 한다.
+/// 실패하면(서버 오류·빈 답) `None` — 호출자는 기존처럼 그냥 멈춘다. 도구 호출은 모두 버린다.
+async fn iteration_limit_wrap_up(
+    provider: &crate::provider::Provider,
+    history: &mut Vec<Value>,
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
+    control_file: &Path,
+    renderer: &mut WebviewRenderer,
+    session_file: &Path,
+    limit: u32,
+) -> Option<(String, u64)> {
+    // 안내문은 **이 요청에만** 싣는다 — 대화(`history`)와 세션에는 남기지 않는다. 남기면 "도구를 더 부를 수
+    // 없다"는 지시가 다음 "이어서 진행"에도 따라붙고, 대화를 다시 열 때 사용자가 쓰지 않은 말풍선으로 보인다.
+    let mut request = history.clone();
+    if request.last().map(|m| m["role"] == "user").unwrap_or(false) {
+        // user 가 연달아 가지 않게(엄격한 채팅 템플릿 서버) 빈 assistant 를 사이에 둔다 — 요청에만.
+        request.push(json!({ "role": "assistant", "content": "" }));
+    }
+    request.push(json!({
+        "role": "user",
+        "content": format!(
+            "[Iteration limit reached] This run used all {limit} allowed model replies, so no more tools can be called. \
+Without calling any tool, write a short hand-off in the same language the user used: \
+(1) what is done, (2) what remains, (3) the exact next step to take. \
+The user will press Continue and the next run must resume from your summary instead of re-exploring."
+        ),
+    }));
+    let res = stream_turn(
+        provider,
+        &request,
+        &[],
+        cancel_rx,
+        Some(cancel_tx),
+        Some(control_file),
+        renderer,
+        PartialAnswer::new(session_file),
+        None,
+        None,
+        None,
+    )
+    .await;
+    match res {
+        Ok((turn, _, _)) if !turn.text.trim().is_empty() => {
+            history.push(json!({ "role": "assistant", "content": turn.text }));
+            Some((turn.text.clone(), turn.output_tokens))
+        }
+        // 요청이 실패하거나 빈 답이면 대화는 그대로다.
+        _ => None,
+    }
+}
+
 async fn stream_turn(
     provider: &crate::provider::Provider,
     history: &[Value],
@@ -6877,7 +6978,7 @@ impl DaemonReloadStamp {
         let data_root = crate::session::data_root();
         DaemonReloadStamp {
             config: Self::file_stamp(&cfg_path),
-            hooks: Self::file_stamp(&cwd.join(".connect-code").join("hooks.json")),
+            hooks: Self::file_stamp(&crate::storage::root(&cwd).join("hooks.json")),
             undo: Self::file_stamp(&ws_root.join("undo.json")),
             trust: Self::file_stamp(&crate::trust::TrustStore::store_path(cwd)),
             exec_trust: Self::file_stamp(&data_root.join("exec-trust.json")),
@@ -8715,7 +8816,7 @@ fn slash_storage_report(cwd: &Path, sub: &str) -> Value {
     let mut budget = 5000usize;
     let (ws_bytes, ws_files) = measure_dir(ws_data_dir, &mut budget);
     let (log_bytes, log_files) = measure_dir(&log_dir, &mut budget);
-    let (local_bytes, local_files) = measure_dir(&cwd.join(".connect-code"), &mut budget);
+    let (local_bytes, local_files) = measure_dir(&crate::storage::root(&cwd), &mut budget);
     let text = format!(
         "Storage ({sub}):\n- Shared folder: {}\n- Shared .env: {}\n- Shared logs ({}): {} B, {} file(s)\n- Workspace data: {} ({} B, {} file(s))\n- Workspace .connect-code: {} B, {} file(s)",
         data_root.display(),
@@ -11226,7 +11327,7 @@ pub(crate) mod tests {
         assert!(bash.contains("missing required parameter: command"), "{bash}");
         let delegate = tool_message_content(&captured[2], "d1");
         assert!(delegate.contains("missing required parameter: title"), "{delegate}");
-        assert!(!dir.join(".connect-code").join("agents.json").exists(), "no delegate record may be written");
+        assert!(!crate::storage::root(&dir).join("agents.json").exists(), "no delegate record may be written");
         drop(captured);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -11584,6 +11685,71 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 반복 한도에 닿으면 도구 없이 한 번 더 불러 진행 상황을 정리시키고, 그 뒤 멈춘다(stop_reason 은 그대로).
+    #[tokio::test]
+    async fn iteration_limit_runs_a_tool_less_wrap_up_turn() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-wrapup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("l1", "list_dir", json!({ "path": "." })),
+            sse_tool_turn("l2", "glob", json!({ "pattern": "*" })),
+            sse_text_turn("DONE: listed. REMAINING: report. NEXT: write the report.", "stop"),
+        ])
+        .await;
+        let mut args = make_test_args(&dir, "look around and report", &base_url, json!({}));
+        args.max_iterations = Some("2".into());
+        run_command(&args).await.unwrap();
+        let bodies = reqs.lock().await;
+        assert_eq!(bodies.len(), 3, "two tool turns + one wrap-up turn");
+        let last = &bodies[2];
+        assert!(
+            last.get("tools").map(|t| t.as_array().map(|a| a.is_empty()).unwrap_or(true)).unwrap_or(true),
+            "the wrap-up request must not offer tools: {last}"
+        );
+        let msgs = last["messages"].as_array().unwrap();
+        let tail = msgs.last().unwrap()["content"].as_str().unwrap_or("");
+        assert!(tail.contains("[Iteration limit reached]"), "wrap-up instruction missing: {tail}");
+        assert!(RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst), "a limit stop is still an unfinished run");
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        // N-1: 안내문은 요청에만 실리고 저장되지 않는다 — 요약(assistant)만 대화에 남는다.
+        let store = crate::session::read_store(&dir.join("session.json"));
+        let saved = store.to_string();
+        assert!(!saved.contains("Iteration limit reached"), "the wrap-up instruction must not be persisted: {saved}");
+        assert!(saved.contains("DONE: listed. REMAINING: report."), "the summary itself is kept: {saved}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N-1: 이미 저장된 (1.2.23 이 남긴) 마무리 안내는 복원·제목·검색에서 숨긴다.
+    #[test]
+    fn stored_wrap_up_instruction_is_hidden_as_internal() {
+        assert!(crate::session::is_internal_synthetic_prompt_for_tests(
+            "[Iteration limit reached] This run used all 198 allowed model replies"
+        ));
+    }
+
+    /// `runtime.wrapUpAtIterationLimit=false` 면 예전처럼 곧바로 멈춘다 — 추가 요청이 없다.
+    #[tokio::test]
+    async fn iteration_limit_wrap_up_can_be_turned_off() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-wrapup-off-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("l1", "list_dir", json!({ "path": "." })),
+            sse_tool_turn("l2", "glob", json!({ "pattern": "*" })),
+            sse_text_turn("should never be requested", "stop"),
+        ])
+        .await;
+        let mut args = make_test_args(&dir, "look around", &base_url, json!({ "runtime": { "wrapUpAtIterationLimit": false } }));
+        args.max_iterations = Some("2".into());
+        run_command(&args).await.unwrap();
+        assert_eq!(reqs.lock().await.len(), 2);
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// RC5-11(실행 QA 5차): 충돌이 없는 `/undo --skip` 은 체크포인트를 버리지 않고 일반 Undo 처럼 되돌린다.
     #[tokio::test]
     async fn rc5_11_undo_skip_without_a_conflict_restores_instead_of_discarding() {
@@ -11783,10 +11949,10 @@ pub(crate) mod tests {
     async fn conditional_paths_skill_excluded_from_system_prompt_and_injected_once_on_read() {
         let _guard = AGENT_RUN_MUTEX.lock().await;
         let dir = std::env::temp_dir().join(format!("connect-ac-pathskill-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join(".connect-code").join("skills").join("rs-guard")).unwrap();
+        std::fs::create_dir_all(crate::storage::root(&dir).join("skills").join("rs-guard")).unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(
-            dir.join(".connect-code").join("skills").join("rs-guard").join("SKILL.md"),
+            crate::storage::root(&dir).join("skills").join("rs-guard").join("SKILL.md"),
             "---\nname: rs-guard\ndescription: Rust specific rules\npaths:\n  - \"src/**/*.rs\"\n---\nALWAYS_USE_THISERROR_RULE",
         )
         .unwrap();

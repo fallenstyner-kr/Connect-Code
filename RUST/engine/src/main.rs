@@ -916,6 +916,10 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             let raw = read_payload()?;
             let mut cfg: agent_manager::AgentsConfig = serde_json::from_str(&raw)
                 .map_err(|e| anyhow::anyhow!("agents_config JSON 파싱 실패: {e}"))?;
+            // N-10: 앱 설정 기본값 그대로인 메인 서버는 비워 저장한다(앱 서버가 바뀌어도 따라가게).
+            if let Some(own) = settings.as_ref() {
+                cfg.unpin_main_server_if_app_default(own);
+            }
             if let Err(errs) = agent_manager::validate_agents_config(&cfg) {
                 println!(
                     "{}",

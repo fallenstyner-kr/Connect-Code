@@ -242,7 +242,7 @@ pub struct WorkerTaskStore {
 
 impl WorkerTaskStore {
     pub fn load(workspace: &Path) -> Self {
-        let path = workspace.join(".connect-code").join("workers.json");
+        let path = crate::storage::root(&workspace).join("workers.json");
         let tasks: Vec<WorkerTask> = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -353,7 +353,7 @@ impl WorkerTaskStore {
     pub fn save(&self) {
         // `update` 안이면 잠금을 이미 쥐고 있다.
         let _guard = (!self.lock_held).then(worker_store_lock);
-        let dir = self.workspace.join(".connect-code");
+        let dir = crate::storage::root(&self.workspace);
         if std::fs::create_dir_all(&dir).is_ok() {
             if let Ok(raw) = serde_json::to_string_pretty(&self.tasks) {
                 atomic_write_json(&dir.join("workers.json"), &raw);

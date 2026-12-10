@@ -456,7 +456,7 @@ pub fn mcp_test_server(config_file: &str, workspace: &str, name: &str) -> Value 
 //
 // RD5-6(실행 QA 5차 2026-12-03): "Second Brain" 이라는 같은 이름 아래 저장소가 **둘**이다.
 //   1. Markdown 볼트 — 이 화면이 만들고 읽는 `.md` 파일. 위치는 `resolve_vault_root`
-//      (`secondBrain.path`, 비었으면 `<작업폴더>/.connect-code/brain`).
+//      (`secondBrain.path`, 비었으면 `<사용자 폴더>/workspaces/<작업폴더>/brain`).
 //   2. 개념 노트 저장소 — `<작업폴더>/.connect-code/brain/vault.json`
 //      (`connect_engine::brain::BrainVault`).
 // 예전에는 엔진의 `brain_query` · `brain_read` 와 `SecondBrainHooks::query_and_inject` 가 2 만
@@ -476,7 +476,7 @@ fn resolve_vault_root(config_file: &str, workspace: &str) -> PathBuf {
     if !configured.is_empty() {
         PathBuf::from(configured)
     } else {
-        Path::new(workspace).join(".connect-code").join("brain")
+        connect_engine::storage::root(Path::new(workspace)).join("brain")
     }
 }
 
@@ -971,9 +971,7 @@ mod tests {
         // 쓰기를 안 하지만(순수 거절 확인), 다른 테스트가 그 사이에 env var 를 바꾸는 경합을
         // 피하려고 같은 락·격리 디렉터리 규칙을 따른다.
         let _guard = TEST_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_data_dir = std::env::var_os(connect_engine::session::DATA_DIR_VAR);
         let dir = std::env::temp_dir().join(format!("connect-mcp-drt03-{}", uuid::Uuid::new_v4()));
-        std::env::set_var(connect_engine::session::DATA_DIR_VAR, dir.join("data-root"));
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let cfg_path = dir.join("config.json");
@@ -1003,10 +1001,6 @@ mod tests {
         assert!(!marker.is_file(), "the command must NOT have run — the marker file must not exist");
 
         let _ = std::fs::remove_dir_all(&dir);
-        match prev_data_dir {
-            Some(v) => std::env::set_var(connect_engine::session::DATA_DIR_VAR, v),
-            None => std::env::remove_var(connect_engine::session::DATA_DIR_VAR),
-        }
     }
 
     /// 같은 서버를 승인(`ExecTrust`)한 뒤에는 정상적으로 연결을 시도해야 한다(과도한 차단이 아님을
@@ -1017,9 +1011,7 @@ mod tests {
         // 전역 env var — 다른 테스트와 같은 락으로 직렬화), 실제 공용 exec-trust.json 을 건드리지
         // 않고, 다른 테스트가 그 사이에 데이터 루트를 바꿔 승인 기록을 못 보는 경합도 없앤다.
         let _guard = TEST_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_data_dir = std::env::var_os(connect_engine::session::DATA_DIR_VAR);
         let dir = std::env::temp_dir().join(format!("connect-mcp-drt03-trusted-{}", uuid::Uuid::new_v4()));
-        std::env::set_var(connect_engine::session::DATA_DIR_VAR, dir.join("data-root"));
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let cfg_path = dir.join("config.json");
@@ -1049,10 +1041,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-        match prev_data_dir {
-            Some(v) => std::env::set_var(connect_engine::session::DATA_DIR_VAR, v),
-            None => std::env::remove_var(connect_engine::session::DATA_DIR_VAR),
-        }
     }
 
     #[test]
@@ -1070,7 +1058,7 @@ mod tests {
             "본문",
         ).unwrap();
         assert_eq!(saved["relPath"], "qa-korean-note.md");
-        assert!(ws.join(".connect-code").join("brain").join("qa-korean-note.md").is_file());
+        assert!(connect_engine::storage::root(&ws).join("brain").join("qa-korean-note.md").is_file());
         let saved_kor = brain_save_note(
             cfg.to_str().unwrap(),
             ws.to_str().unwrap(),
@@ -1079,7 +1067,7 @@ mod tests {
             "내용",
         ).unwrap();
         assert_eq!(saved_kor["relPath"], "아키텍처 노트.md");
-        assert!(ws.join(".connect-code").join("brain").join("아키텍처 노트.md").is_file());
+        assert!(connect_engine::storage::root(&ws).join("brain").join("아키텍처 노트.md").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1104,7 +1092,7 @@ mod tests {
         assert_eq!(note.body, "new body");
         assert_eq!(note.tags, vec!["tag1".to_string()], "tags not exposed by the save form must be preserved");
         // 잘못된 "vault-<id>.md" 파일이 따로 생기지 않았는지 확인한다.
-        let stray = ws.join(".connect-code").join("brain").join(format!("vault-{id}.md"));
+        let stray = connect_engine::storage::root(&ws).join("brain").join(format!("vault-{id}.md"));
         assert!(!stray.exists(), "no stray vault-<id>.md file must be created");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1122,7 +1110,7 @@ mod tests {
         let first = brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), "", "Same Title", "first body").unwrap();
         let second = brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), "", "Same Title", "second body").unwrap();
         assert_ne!(first["relPath"], second["relPath"], "a duplicate title must not silently overwrite the first file");
-        let brain_dir = ws.join(".connect-code").join("brain");
+        let brain_dir = connect_engine::storage::root(&ws).join("brain");
         let first_content = std::fs::read_to_string(brain_dir.join(first["relPath"].as_str().unwrap())).unwrap();
         assert!(first_content.contains("first body"), "the first note must survive the second save: {first_content}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1226,7 +1214,7 @@ mod tests {
         let (dir, ws, cfg) = brain_tmp("rd5-1");
         let content = "---\ntags: [x]\n---\nObsidian note body\nadded line\n";
         brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), "obs.md", "obs", content).unwrap();
-        let saved = std::fs::read_to_string(ws.join(".connect-code").join("brain").join("obs.md")).unwrap();
+        let saved = std::fs::read_to_string(connect_engine::storage::root(&ws).join("brain").join("obs.md")).unwrap();
         assert!(saved.starts_with("---\ntags: [x]\n---\n"), "frontmatter must stay the first lines: {saved:?}");
         assert!(!saved.contains("# obs"), "no heading may be inserted: {saved:?}");
         assert_eq!(saved, content);
@@ -1234,12 +1222,12 @@ mod tests {
         // CRLF 머리말도 같다.
         let crlf = "---\r\ntags: [y]\r\n---\r\nbody\r\n";
         brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), "crlf.md", "crlf", crlf).unwrap();
-        let saved = std::fs::read_to_string(ws.join(".connect-code").join("brain").join("crlf.md")).unwrap();
+        let saved = std::fs::read_to_string(connect_engine::storage::root(&ws).join("brain").join("crlf.md")).unwrap();
         assert_eq!(saved, crlf);
 
         // 머리말 없는 노트는 예전처럼 제목 줄을 붙인다.
         brain_save_note(cfg.to_str().unwrap(), ws.to_str().unwrap(), "plain.md", "plain", "just body").unwrap();
-        let saved = std::fs::read_to_string(ws.join(".connect-code").join("brain").join("plain.md")).unwrap();
+        let saved = std::fs::read_to_string(connect_engine::storage::root(&ws).join("brain").join("plain.md")).unwrap();
         assert!(saved.starts_with("# plain\n\n"), "{saved:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1264,7 +1252,7 @@ mod tests {
     #[test]
     fn rd5_5_deeply_nested_notes_are_listed_and_limits_are_reported() {
         let (dir, ws, cfg) = brain_tmp("rd5-5");
-        let root = ws.join(".connect-code").join("brain");
+        let root = connect_engine::storage::root(&ws).join("brain");
         let deep = root.join("a/b/c/d/e/f/g");
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(deep.join("deep.md"), "zebramarker deep\n").unwrap();

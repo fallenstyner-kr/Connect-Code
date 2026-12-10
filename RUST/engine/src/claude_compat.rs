@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const REGISTRY_REL_PATH: &str = ".connect-code/claude-addons.json";
+const REGISTRY_FILE: &str = "claude-addons.json";
 
 /// Claude Code MCP 서버 항목 (출처 메타데이터 포함).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -224,7 +224,7 @@ pub fn expand_placeholders(input: &str, plugin_root: Option<&Path>, workspace_ro
 // ---------------------------------------------------------------- 등록 저장소
 
 pub fn registry_file_path(cwd: &Path) -> PathBuf {
-    cwd.join(REGISTRY_REL_PATH)
+    crate::storage::path(cwd, REGISTRY_FILE)
 }
 
 pub fn load_registry(cwd: &Path) -> AddonRegistryFile {
@@ -1165,12 +1165,12 @@ pub fn discover_all_claude_addons_scoped(
     }
 
     // 3. 워크스페이스 애드온/플러그인 디렉터리들.
-    for (rel, label) in [
-        (".claude/plugins", "workspace-.claude/plugins"),
-        (".connect-code/addons", "workspace-.connect-code/addons"),
-        (".connect-code/plugins", "workspace-.connect-code/plugins"),
+    let store = crate::storage::root(cwd);
+    for (base, label) in [
+        (cwd.join(".claude/plugins"), "workspace-.claude/plugins"),
+        (store.join("addons"), "workspace-addons"),
+        (store.join("plugins"), "workspace-plugins"),
     ] {
-        let base = cwd.join(rel);
         if let Ok(rd) = std::fs::read_dir(&base) {
             let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
@@ -1855,7 +1855,7 @@ pub fn slash_plugin_scoped(cwd: &Path, raw_args: &str, include_global_home: bool
         return slash_addons_with_home(cwd, raw_args, None);
     }
     // 없는 폴더를 홈으로 주면 전역 항목이 없는 목록이 된다.
-    let no_home = cwd.join(".connect-code").join("no-global-claude-home");
+    let no_home = crate::storage::root(&cwd).join("no-global-claude-home");
     let mut report = slash_addons_with_home(cwd, raw_args, Some(&no_home));
     let note = "\n\n전역 ~/.claude 항목은 읽지 않으므로 표시하지 않습니다 (설정 integrations.claudeCompat.autoLoadGlobalPlugins 를 켜면 포함됩니다).";
     for key in ["text", "message"] {
@@ -2510,7 +2510,7 @@ mod tests {
         let r = slash_addons_with_home(&ws, "enable ghost-plugin-rc5-12", Some(&home));
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["message"].as_str().unwrap_or("").contains("ghost-plugin-rc5-12"), "{r}");
-        assert!(!ws.join(".connect-code").join("claude-addons.json").exists(), "a failed enable must not write the registry");
+        assert!(!crate::storage::root(&ws).join("claude-addons.json").exists(), "a failed enable must not write the registry");
         // 꺼 둔 플러그인은 다시 켤 수 있다.
         assert_eq!(slash_addons_with_home(&ws, "disable ghost-plugin-rc5-12", Some(&home))["ok"], true);
         assert_eq!(slash_addons_with_home(&ws, "enable ghost-plugin-rc5-12", Some(&home))["ok"], true);

@@ -66,6 +66,42 @@ enum Cmd {
 /// 바로 처리하므로 통로에 오지 않는다.
 const PRIORITY_IPC_TYPES: &[&str] = &["stopGeneration", "permissionDecision", "userQuestionDecision"];
 
+/// N-10: 앱 설정의 서버(메인 에이전트 서버를 비워 두면 따르는 곳).
+fn app_server_json(settings: Option<&connect_engine::config::Settings>) -> Value {
+    let Some(s) = settings else { return Value::Null };
+    serde_json::json!({
+        "baseUrl": s.base_url,
+        "model": s.model,
+        "provider": match s.engine {
+            connect_engine::config::EngineId::Anthropic => "anthropic",
+            connect_engine::config::EngineId::OpenaiCompat => "openai_compatible",
+        },
+    })
+}
+
+/// N-4: 탐색기 삭제가 진행 중인 항목 — 같은 항목을 연달아 지우라는 요청이 겹치지 않게 한다.
+struct DeleteInFlight(String);
+
+impl DeleteInFlight {
+    fn slot() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+        static SLOT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+        SLOT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    }
+    /// 이미 같은 항목을 지우는 중이면 `None`.
+    fn claim(workspace: &str, rel: &str) -> Option<Self> {
+        let key = format!("{}\u{1}{}", workspace.to_lowercase(), rel.replace('\\', "/").to_lowercase());
+        let mut set = Self::slot().lock().unwrap_or_else(|e| e.into_inner());
+        // `then_some` 는 값을 먼저 만들어 버린다 — 거절될 때 만든 값이 잠금을 쥔 채 드롭되면 스스로 교착한다.
+        if set.insert(key.clone()) { Some(DeleteInFlight(key)) } else { None }
+    }
+}
+
+impl Drop for DeleteInFlight {
+    fn drop(&mut self) {
+        Self::slot().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
 fn is_priority_ipc(msg: &Value) -> bool {
     msg["type"].as_str().is_some_and(|t| PRIORITY_IPC_TYPES.contains(&t))
 }
@@ -2598,25 +2634,40 @@ fn handle_normal_ipc(
             }
         }
         "desktop:deleteEntry" => {
-            let p = m["path"].as_str().unwrap_or("");
-            match workspace_ops::delete_workspace_entry(&ctx_w.workspace, p) {
-                Ok(deleted) => {
-                    let _ = eval_call(
-                        &proxy_w,
-                        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onEntryDeleted",
-                        &deleted,
-                    );
-                    let path = deleted["deleted"].as_str().unwrap_or(p);
-                    let message = if deleted["permanent"].as_bool().unwrap_or(false) {
-                        tr!("휴지통에 담을 수 없는 이름이라 완전히 삭제했습니다: {path}", "Deleted permanently because the recycle bin cannot hold this name: {path}")
-                    } else {
-                        tr!("휴지통으로 옮겼습니다: {path}", "Moved to the recycle bin: {path}")
-                    };
-                    explorer_op_result(&proxy_w, "deleteEntry", Ok(message));
-                    spawn_workspace_tree(&ctx_w, &proxy_w)
+            // N-4: 큰 폴더 삭제(`remove_dir_all` · 휴지통 이동)를 IPC 워커에서 하면 그동안 우선 통로(중지 · 승인 응답)도
+            // 멈춘다 — 별도 스레드에서 하고, 같은 항목의 중복 요청은 진행 중으로 막는다.
+            let p = m["path"].as_str().unwrap_or("").to_string();
+            let ctx_del = ctx_w.clone();
+            let proxy_del = proxy_w.clone();
+            let Some(_busy) = DeleteInFlight::claim(&ctx_w.workspace, &p) else {
+                explorer_op_result(
+                    &proxy_w,
+                    "deleteEntry",
+                    Err(tr!("이미 삭제하고 있는 항목입니다.", "This item is already being deleted.")),
+                );
+                return;
+            };
+            thread::spawn(move || {
+                let _busy = _busy;
+                match workspace_ops::delete_workspace_entry(&ctx_del.workspace, &p) {
+                    Ok(deleted) => {
+                        let _ = eval_call(
+                            &proxy_del,
+                            "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onEntryDeleted",
+                            &deleted,
+                        );
+                        let path = deleted["deleted"].as_str().unwrap_or(&p);
+                        let message = if deleted["permanent"].as_bool().unwrap_or(false) {
+                            tr!("휴지통에 담을 수 없는 이름이라 완전히 삭제했습니다: {path}", "Deleted permanently because the recycle bin cannot hold this name: {path}")
+                        } else {
+                            tr!("휴지통으로 옮겼습니다: {path}", "Moved to the recycle bin: {path}")
+                        };
+                        explorer_op_result(&proxy_del, "deleteEntry", Ok(message));
+                        spawn_workspace_tree(&ctx_del, &proxy_del)
+                    }
+                    Err(e) => explorer_op_result(&proxy_del, "deleteEntry", Err(e)),
                 }
-                Err(e) => explorer_op_result(&proxy_w, "deleteEntry", Err(e)),
-            }
+            });
         }
         "desktop:revealInExplorer" => {
             let p = m["path"].as_str().unwrap_or("");
@@ -2963,6 +3014,8 @@ fn handle_normal_ipc(
                     "agentCards": agent_cards,
                     "recentA2aTasks": recent_a2a,
                     "configPath": cfg_path.to_string_lossy(),
+                    // N-10: 메인 서버를 비워 두면 따르는 앱 설정의 서버 — 화면 안내·연결 시험에 쓴다.
+                    "appServer": app_server_json(settings.as_ref()),
                 });
                 let _ = eval_call(
                     &px_clone,
@@ -2980,7 +3033,10 @@ fn handle_normal_ipc(
             sync_engine_ui_language(&ctx_w.config_file);
             let ws_path = std::path::Path::new(&ctx_w.workspace);
             let res = match serde_json::from_value::<connect_engine::agent_manager::AgentsConfig>(m["config"].clone()) {
-                Ok(mut cfg) => match connect_engine::agent_manager::validate_agents_config(&cfg) {
+                Ok(mut cfg) => {
+                    // N-10: 앱 설정 기본값 그대로인 메인 서버는 비워 저장한다(앱 서버가 바뀌어도 따라가게).
+                    cfg.unpin_main_server_if_app_default(&desktop_settings(&ctx_w.config_file));
+                    match connect_engine::agent_manager::validate_agents_config(&cfg) {
                     Ok(()) => match connect_engine::agent_manager::save_agents_config(ws_path, &cfg) {
                         Ok(saved_path) => {
                             connect_engine::workspace_exec::trust_saved_agents_config(
@@ -3003,7 +3059,8 @@ fn handle_normal_ipc(
                         Err(e) => serde_json::json!({ "ok": false, "message": e }),
                     },
                     Err(errs) => serde_json::json!({ "ok": false, "errors": errs, "message": errs.join(" | ") }),
-                },
+                    }
+                }
                 Err(e) => serde_json::json!({ "ok": false, "message": tr!("설정 형식 오류: {e}", "Invalid settings: {e}") }),
             };
             let _ = eval_call(
@@ -4902,7 +4959,7 @@ fn write_export_markdown(messages: &[Value], path: &std::path::Path) -> std::io:
 
 /// K-5: 응답 완료 전 비정상/강제 종료 시 복원할 미완료 입력 임시 파일 경로.
 fn pending_draft_path(workspace: &str) -> std::path::PathBuf {
-    std::path::Path::new(workspace).join(".connect-code").join("pending_draft.json")
+    connect_engine::storage::path(std::path::Path::new(workspace), "pending_draft.json")
 }
 
 /// K-5: 현재 실행 중인 프롬프트 원문을 `<workspace>/.connect-code/pending_draft.json` 에 기록한다.
@@ -4913,7 +4970,6 @@ fn save_pending_draft(workspace: &str, text: &str) {
     let path = pending_draft_path(workspace);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
-        connect_engine::storage::ignore_generated_state(std::path::Path::new(workspace));
     }
     let payload = serde_json::json!({
         "prompt": text,
@@ -7579,10 +7635,7 @@ fn create_skill(workspace: &str, m: &Value) -> Result<String, String> {
     let desc = m["description"].as_str().unwrap_or("").trim();
     let body = m["body"].as_str().unwrap_or("");
     let slug = skill_slug(name);
-    let dir = std::path::Path::new(workspace)
-        .join(".connect-code")
-        .join("skills")
-        .join(&slug);
+    let dir = connect_engine::storage::root(std::path::Path::new(workspace)).join("skills").join(&slug);
     let file = dir.join("SKILL.md");
     if file.exists() {
         return Err(tr!("이미 같은 폴더의 스킬이 존재합니다: {}", "A skill already exists in that folder: {}", file.display()));
@@ -7633,7 +7686,7 @@ fn update_skill_in_workspace(config_file: &str, workspace: &str, m: &Value) -> R
     }
     let ws_p = std::path::Path::new(workspace);
     let in_workspace_skills = !workspace.trim().is_empty()
-        && [ws_p.join(".connect-code").join("skills"), ws_p.join(".claude").join("skills"), ws_p.join("skills")]
+        && [connect_engine::storage::root(ws_p).join("skills"), ws_p.join(".claude").join("skills"), ws_p.join("skills")]
             .iter()
             .any(|root| std::fs::canonicalize(root).is_ok_and(|root| canon_target.starts_with(&root)));
     let cfg_json = read_config_json(config_file);
@@ -9179,6 +9232,47 @@ mod tests {
     /// 대표 메시지들이 각자의 처리로 간다. 화면 호출(eval)이 없는 메시지만 고른다 — 이벤트 루프를
     /// 돌리지 않으므로 eval 은 응답을 5초 기다린다.
     #[cfg(target_os = "windows")]
+    /// N-4: 같은 항목의 삭제 요청은 한 번에 하나 — 끝나면(드롭) 다시 받는다.
+    #[test]
+    fn delete_in_flight_claims_one_request_per_item() {
+        let ws = format!("C:\\ws-{}", uuid::Uuid::new_v4().simple());
+        let first = DeleteInFlight::claim(&ws, "big/folder").expect("first claim");
+        assert!(DeleteInFlight::claim(&ws, "BIG\\Folder").is_none(), "같은 항목(대소문자·구분자 무관)은 진행 중");
+        assert!(DeleteInFlight::claim(&ws, "other").is_some(), "다른 항목은 막지 않는다");
+        drop(first);
+        assert!(DeleteInFlight::claim(&ws, "big/folder").is_some(), "끝나면 다시 받는다");
+    }
+
+    /// N-4: 큰 폴더 삭제가 IPC 워커를 붙잡지 않는다 — 처리기는 곧바로 돌아오고 삭제는 뒤에서 끝난다.
+    #[test]
+    fn delete_entry_returns_before_the_deletion_finishes() {
+        use tao::platform::windows::EventLoopBuilderExtWindows;
+        let event_loop: &'static EventLoop<Cmd> =
+            Box::leak(Box::new(EventLoopBuilder::<Cmd>::with_user_event().with_any_thread(true).build()));
+        let proxy = event_loop.create_proxy();
+        let dir = tmp("ipc-delete-async");
+        let big = dir.join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        for i in 0..4000 {
+            std::fs::write(big.join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let (ipc, _inbox) = ipc_channel();
+        let mut ctx = qa3_ctx(&dir);
+        ctx.ipc = ipc;
+        let mut batch = IpcBatch::default();
+        let started = std::time::Instant::now();
+        handle_normal_ipc(&mut ctx, &proxy, serde_json::json!({ "type": "desktop:deleteEntry", "path": "big" }), &mut batch);
+        let returned_in = started.elapsed();
+        // 삭제는 스레드에서 끝난다.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while big.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!big.exists(), "삭제가 끝나야 한다");
+        assert!(returned_in < std::time::Duration::from_millis(500), "처리기가 삭제를 기다리면 안 된다: {returned_in:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn handle_ipc_dispatches_representative_messages_through_the_single_match() {
         use tao::platform::windows::EventLoopBuilderExtWindows;
@@ -9679,7 +9773,7 @@ mod tests {
         let dir = tmp("skills");
         let cfg = dir.join("config.json");
         let ws = dir.join("ws");
-        let ws_skill_dir = ws.join(".connect-code").join("skills").join("ws-skill");
+        let ws_skill_dir = connect_engine::storage::root(&ws).join("skills").join("ws-skill");
         let extra_skill_dir = dir.join("extra-skills").join("my-custom");
         std::fs::create_dir_all(&ws_skill_dir).unwrap();
         std::fs::create_dir_all(&extra_skill_dir).unwrap();
@@ -10429,7 +10523,7 @@ mod tests {
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
         // secrets.json 자리에 폴더를 둬 쓰기를 실패시킨다.
-        std::fs::create_dir_all(dir.join(".connect-code").join("secrets.json")).unwrap();
+        std::fs::create_dir_all(connect_engine::config::SecretStore::file_for(&dir)).unwrap();
         let err = save_api_key_secret(cfg.to_str().unwrap(), dir.to_str().unwrap(), "sk-never-shown")
             .expect_err("must fail");
         assert!(!err.contains("sk-never-shown"), "{err}");
@@ -10875,32 +10969,8 @@ mod tests {
 
     #[test]
     fn phase_c_mcp_brain_and_run_history_views_work() {
-        struct EnvReset {
-            data: Option<std::ffi::OsString>,
-            log: Option<std::ffi::OsString>,
-        }
-        impl Drop for EnvReset {
-            fn drop(&mut self) {
-                match self.data.take() {
-                    Some(v) => std::env::set_var(connect_engine::session::DATA_DIR_VAR, v),
-                    None => std::env::remove_var(connect_engine::session::DATA_DIR_VAR),
-                }
-                match self.log.take() {
-                    Some(v) => std::env::set_var(connect_engine::session::LOG_DIR_VAR, v),
-                    None => std::env::remove_var(connect_engine::session::LOG_DIR_VAR),
-                }
-            }
-        }
         let _guard = TEST_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("phase-c");
-        let data_root = dir.join("data-root");
-        std::fs::create_dir_all(&data_root).unwrap();
-        let _env_reset = EnvReset {
-            data: std::env::var_os(connect_engine::session::DATA_DIR_VAR),
-            log: std::env::var_os(connect_engine::session::LOG_DIR_VAR),
-        };
-        std::env::set_var(connect_engine::session::DATA_DIR_VAR, &data_root);
-        std::env::remove_var(connect_engine::session::LOG_DIR_VAR);
         let cfg = dir.join("config.json");
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -11130,10 +11200,8 @@ mod tests {
     fn desktop_session_file_uses_shared_data_root_and_migrates_legacy() {
         let _guard = TEST_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("shared-session");
-        let data_root = dir.join("Connect Code");
         let ws = dir.join("proj");
         std::fs::create_dir_all(&ws).unwrap();
-        std::fs::create_dir_all(&data_root).unwrap();
 
         // 기존 <workspace>/session.json 이 있으면 공용 <data_root>/workspaces/<slug>-<key>/session.json 으로 비파괴 마이그레이션.
         let legacy_ws_session = ws.join("session.json");
@@ -11153,6 +11221,9 @@ mod tests {
         )
         .unwrap();
 
+        // 환경 변수를 켜서 "공용 폴더 사용" 경로를 타게 하되, 값은 시험 프로세스의 기본 데이터 루트와 같게 해서
+        // 동시에 도는 다른 시험(저장 위치가 이 루트에 달려 있다)이 루트가 바뀐 것을 보지 않게 한다.
+        let data_root = connect_engine::session::data_root();
         let prev = std::env::var_os(connect_engine::session::DATA_DIR_VAR);
         std::env::set_var(connect_engine::session::DATA_DIR_VAR, &data_root);
         let resolved = desktop_session_file(ws.to_str().unwrap());

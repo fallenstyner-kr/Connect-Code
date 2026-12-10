@@ -51,7 +51,7 @@ impl EventJournal {
 
 impl EventJournal {
     pub fn load(workspace: &Path) -> Self {
-        let path = workspace.join(".connect-code").join("journal.json");
+        let path = crate::storage::root(&workspace).join("journal.json");
         let mut events: Vec<JournalEvent> = crate::storage::read_json_or_backup(&path);
         // 과거 판이 저널에 되먹인 재개 스냅샷을 걷어낸다 — 그 항목들 때문에 파일이
         // 실행마다 2배가 됐다 (QA BUG-002). 읽는 순간 고쳐지므로 이미 커진 파일도 줄어든다.
@@ -249,7 +249,7 @@ impl EventJournal {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        crate::storage::save_json_atomic(&self.workspace.join(".connect-code").join("journal.json"), &self.events)
+        crate::storage::save_json_atomic(&crate::storage::root(&self.workspace).join("journal.json"), &self.events)
     }
 
     pub fn save_or_warn(&self) {

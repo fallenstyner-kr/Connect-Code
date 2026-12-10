@@ -181,7 +181,12 @@ fn is_user_skill(workspace: &Path, settings: Option<&Settings>, path: &Path) -> 
 /// 사용자가 스킬을 두는 폴더 — 데이터 폴더 · `~/.claude` · 번들 · 사용자 설정의 `skills.paths` 와 플러그인 경로.
 /// 설정은 사용자 것이라 작업 폴더의 파일은 여기에 아무것도 더할 수 없다.
 fn user_skill_dirs(workspace: &Path, settings: &Value) -> Vec<std::path::PathBuf> {
-    let mut dirs = vec![crate::session::data_root().join("skills")];
+    let mut dirs = vec![
+        crate::session::data_root().join("skills"),
+        crate::storage::root(workspace).join("skills"),
+        crate::storage::root(workspace).join("plugins"),
+        crate::storage::root(workspace).join("addons"),
+    ];
     if let Some(home) = crate::claude_compat::user_home_dir() {
         dirs.push(home.join(".claude").join("skills"));
         dirs.push(home.join(".claude").join("plugins"));

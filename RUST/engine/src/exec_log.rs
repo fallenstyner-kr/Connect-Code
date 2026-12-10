@@ -695,23 +695,13 @@ mod tests {
 
     #[tokio::test]
     async fn shared_logs_dir_routes_exec_history_and_trace_with_data_dir() {
-        struct Reset(Option<std::ffi::OsString>);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var(crate::session::DATA_DIR_VAR, v),
-                    None => std::env::remove_var(crate::session::DATA_DIR_VAR),
-                }
-            }
-        }
         let _ag = crate::agent::tests::AGENT_RUN_MUTEX.lock().await;
-        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("connect-shared-logs-{}", uuid::Uuid::new_v4().simple()));
         let ws = base.join("ws-alpha");
         let data_dir = base.join("Connect Code");
         std::fs::create_dir_all(&ws).unwrap();
-        let _reset = Reset(std::env::var_os(crate::session::DATA_DIR_VAR));
-        std::env::set_var(crate::session::DATA_DIR_VAR, &data_dir);
+        // 환경변수 대신 이 스레드만의 재정의 — 동시에 도는 시험의 데이터 루트를 건드리지 않는다.
+        let _root = crate::session::TestRootGuard::set(&data_dir);
 
         let mut log = RunExecutionLog::open(&ws, "r-shared");
         log.run_start("file", &json!({}));
@@ -730,7 +720,7 @@ mod tests {
         let hist_raw = std::fs::read_to_string(shared_logs.join("run-history.jsonl")).unwrap();
         assert!(hist_raw.contains("ws-alpha"));
 
-        drop(_reset);
+        drop(_root);
         let _ = std::fs::remove_dir_all(&base);
     }
 

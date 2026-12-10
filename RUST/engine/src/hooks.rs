@@ -131,11 +131,11 @@ impl HookExecutor {
     pub fn load(workspace: &Path) -> Self {
         let mut ex = HookExecutor { hooks: Vec::new(), parse_errors: Vec::new() };
         let ws = HookOrigin::Workspace;
-        ex.collect_hooks_file(&workspace.join(".connect-code").join("hooks.json"), ws, None);
+        ex.collect_hooks_file(&crate::storage::root(&workspace).join("hooks.json"), ws, None);
         ex.collect_hooks_file(&workspace.join(".claude").join("hooks.json"), ws, None);
         ex.collect_settings_hooks(&workspace.join(".claude").join("settings.json"), ws, None);
         ex.collect_settings_hooks(&workspace.join(".claude").join("settings.local.json"), ws, None);
-        if let Ok(entries) = std::fs::read_dir(workspace.join(".connect-code").join("plugins")) {
+        if let Ok(entries) = std::fs::read_dir(crate::storage::root(&workspace).join("plugins")) {
             let mut dirs: Vec<PathBuf> =
                 entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
@@ -1401,8 +1401,8 @@ mod tests {
     #[test]
     fn load_reports_parse_error_for_malformed_hooks_json() {
         let dir = std::env::temp_dir().join(format!("connect-hooks-malformed-{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(dir.join(".connect-code"));
-        std::fs::write(dir.join(".connect-code").join("hooks.json"), "{ this is not valid json !!!").unwrap();
+        let _ = std::fs::create_dir_all(crate::storage::root(&dir));
+        std::fs::write(crate::storage::root(&dir).join("hooks.json"), "{ this is not valid json !!!").unwrap();
         let ex = HookExecutor::load(&dir);
         assert!(ex.hooks.is_empty(), "malformed file must not register any hook");
         assert_eq!(ex.parse_errors().len(), 1, "{:?}", ex.parse_errors());
@@ -1415,8 +1415,8 @@ mod tests {
     #[test]
     fn load_does_not_report_empty_or_valid_non_hook_json_as_error() {
         let dir = std::env::temp_dir().join(format!("connect-hooks-valid-empty-{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(dir.join(".connect-code"));
-        std::fs::write(dir.join(".connect-code").join("hooks.json"), "").unwrap();
+        let _ = std::fs::create_dir_all(crate::storage::root(&dir));
+        std::fs::write(crate::storage::root(&dir).join("hooks.json"), "").unwrap();
         let ex = HookExecutor::load(&dir);
         assert!(ex.parse_errors().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1505,7 +1505,7 @@ mod tests {
     #[test]
     fn load_collects_workspace_plugin_inline_hooks() {
         let dir = std::env::temp_dir().join(format!("connect-plug-hook-{}", uuid::Uuid::new_v4()));
-        let plug_dir = dir.join(".connect-code").join("plugins").join("demo");
+        let plug_dir = crate::storage::root(&dir).join("plugins").join("demo");
         std::fs::create_dir_all(&plug_dir).unwrap();
         std::fs::write(
             plug_dir.join("plugin.json"),
@@ -1546,7 +1546,7 @@ mod tests {
         let plugin = dir.join("outside-plugin");
         let ws = dir.join("ws");
         std::fs::create_dir_all(plugin.join("hooks")).unwrap();
-        std::fs::create_dir_all(ws.join(".connect-code")).unwrap();
+        std::fs::create_dir_all(crate::storage::root(&ws)).unwrap();
         std::fs::write(
             plugin.join("hooks").join("hooks.json"),
             r#"{"hooks":{"UserPromptSubmit":[{"command":"echo ${CLAUDE_PLUGIN_ROOT}"}]}}"#,
@@ -1555,7 +1555,7 @@ mod tests {
         let registry = serde_json::json!({ "entries": [
             { "id": "p", "kind": "addon", "path": plugin.to_string_lossy(), "enabled": true }
         ]});
-        std::fs::write(ws.join(".connect-code").join("claude-addons.json"), registry.to_string()).unwrap();
+        std::fs::write(crate::storage::root(&ws).join("claude-addons.json"), registry.to_string()).unwrap();
         let ex = HookExecutor::load(&ws);
         let hooks = ex.matching(USER_PROMPT_SUBMIT, None);
         assert_eq!(hooks.len(), 1);
@@ -1586,9 +1586,9 @@ mod tests {
     #[test]
     fn load_with_settings_applies_hooks_timeout_ms_default() {
         let dir = std::env::temp_dir().join(format!("connect-hook-ms-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join(".connect-code")).unwrap();
+        std::fs::create_dir_all(crate::storage::root(&dir)).unwrap();
         std::fs::write(
-            dir.join(".connect-code").join("hooks.json"),
+            crate::storage::root(&dir).join("hooks.json"),
             r#"[{"event":"postToolUse","matcher":"*","command":"echo hi"},{"event":"postToolUse","matcher":"*","command":"echo custom","timeout":9}]"#,
         )
         .unwrap();

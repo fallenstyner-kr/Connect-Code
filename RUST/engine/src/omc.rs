@@ -218,7 +218,7 @@ pub fn run_ccg(
         .filter(|c| c.is_alphanumeric())
         .collect::<String>()
         .to_lowercase();
-    let dir = workspace.join(".connect-code").join("omc").join("artifacts").join("ask");
+    let dir = crate::storage::root(&workspace).join("omc").join("artifacts").join("ask");
     let _ = std::fs::create_dir_all(&dir);
     let artifact = dir.join(format!("ccg-{slug}.md"));
     let body = render_ccg(question, &responses);

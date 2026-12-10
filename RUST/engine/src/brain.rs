@@ -16,7 +16,7 @@ use crate::context_index;
 
 /// vault 디렉터리 — `.connect-code/brain/`.
 fn brain_dir(workspace: &Path) -> std::path::PathBuf {
-    workspace.join(".connect-code").join("brain")
+    crate::storage::root(&workspace).join("brain")
 }
 
 /// 설정의 secondBrain 블록 — 원본처럼 설정에서 읽는다 (원본 훅도 ctx.settings 를 live 로 읽는다).
@@ -34,12 +34,21 @@ fn settings_brain_path(settings: Option<&crate::config::Settings>) -> Option<&st
         .filter(|p| !p.is_empty())
 }
 
-/// 볼트 경로 — 원본 `resolveBrainPath`: `secondBrain.path` 미설정 시 `~/.connect-code/brain`.
-/// (Rust 정본 경로인 `.connect-code/brain/` 과 같은 자리 — path 가 있으면 그 경로 쓴다.)
+/// 볼트 경로 — 원본 `resolveBrainPath`: `secondBrain.path` 미설정 시 `<데이터 루트>/brain`
+/// (예전 `~/.connect-code/brain` 만 있으면 그곳). path 가 있으면 그 경로 쓴다.
 pub fn resolve_brain_path(brain: &serde_json::Value) -> std::path::PathBuf {
     match brain.get("path").and_then(|v| v.as_str()) {
         Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
-        _ => home_dir().join(".connect-code").join("brain"),
+        _ => {
+            // plan/12: 기본은 사용자 데이터 폴더의 `brain/`. 예전 기본(`~/.connect-code/brain`)만 있으면 그것을 계속 읽는다.
+            let current = crate::session::data_root().join("brain");
+            let legacy = home_dir().join(".connect-code").join("brain");
+            if !current.exists() && legacy.is_dir() {
+                legacy
+            } else {
+                current
+            }
+        }
     }
 }
 
@@ -609,7 +618,7 @@ mod tests {
     fn brain_write_reports_failure_instead_of_claiming_saved() {
         let dir = std::env::temp_dir().join(format!("connect-brain-fail-{}", uuid::Uuid::new_v4()));
         // vault.json 자리에 폴더를 둬 쓰기를 실패시킨다.
-        std::fs::create_dir_all(dir.join(".connect-code").join("brain").join("vault.json")).unwrap();
+        std::fs::create_dir_all(crate::storage::root(&dir).join("brain").join("vault.json")).unwrap();
         let (ok, _, text) = run_tool("brain_write", &json!({ "title": "T", "body": "B" }), &dir, None);
         assert!(!ok, "{text}");
         assert!(text.contains("not saved"), "{text}");
@@ -620,7 +629,7 @@ mod tests {
     #[test]
     fn corrupt_vault_is_kept_as_backup_before_the_next_save() {
         let dir = std::env::temp_dir().join(format!("connect-brain-bak-{}", uuid::Uuid::new_v4()));
-        let bdir = dir.join(".connect-code").join("brain");
+        let bdir = crate::storage::root(&dir).join("brain");
         std::fs::create_dir_all(&bdir).unwrap();
         std::fs::write(bdir.join("vault.json"), "[{\"id\": \"half").unwrap();
         let mut v = BrainVault::load(&dir);
@@ -654,7 +663,7 @@ mod tests {
     fn brain_write_runs_compile_pipeline_when_enabled() {
         let dir = std::env::temp_dir().join(format!("connect-brain5-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
-        let brain_dir = dir.join(".connect-code").join("brain");
+        let brain_dir = crate::storage::root(&dir).join("brain");
         std::fs::create_dir_all(&brain_dir).unwrap();
         std::fs::write(
             dir.join("connect-settings.json"),
@@ -764,7 +773,7 @@ mod tests {
     #[test]
     fn rd5_6_markdown_vault_notes_are_found_by_brain_query() {
         let dir = std::env::temp_dir().join(format!("connect-brain-md-{}", uuid::Uuid::new_v4()));
-        let vault_dir = dir.join(".connect-code").join("brain");
+        let vault_dir = crate::storage::root(&dir).join("brain");
         std::fs::create_dir_all(vault_dir.join("deep").join("er")).unwrap();
         std::fs::write(
             vault_dir.join("deep").join("er").join("invoice.md"),
@@ -909,7 +918,7 @@ mod tests {
             Some(&s_off),
         );
         assert!(ok1);
-        assert!(!dir.join(".connect-code/brain/.obsidian/app.json").exists());
+        assert!(!crate::storage::root(&dir).join("brain/.obsidian/app.json").exists());
 
         let mut s_on = crate::config::Settings::default();
         s_on.raw["secondBrain"]["obsidian"]["writeObsidianConfig"] = json!(true);
@@ -920,7 +929,7 @@ mod tests {
             Some(&s_on),
         );
         assert!(ok2);
-        assert!(dir.join(".connect-code/brain/.obsidian/app.json").exists());
+        assert!(crate::storage::root(&dir).join("brain/.obsidian/app.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

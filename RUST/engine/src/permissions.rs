@@ -97,6 +97,26 @@ pub fn write_targets_of(input: &Value) -> Vec<String> {
     out
 }
 
+/// 사용자 폴더(데이터 루트)에 있는 상태 파일 이름 — 신뢰 규칙 · 에이전트 설정 · 훅 · 애드온 · 시크릿 · 설정 · 환경변수.
+/// plan/12 로 `.connect-code/` 밖으로 나온 뒤에는 위의 `.connect-code` 세그먼트 규칙에 걸리지 않으므로 따로 지킨다(N-5).
+/// 이름만으로 넓게 막지 않도록 **데이터 루트 아래** 의 이 이름들로 좁힌다.
+const USER_STATE_FILES: &[&str] =
+    &["trust.json", "agents_config.json", "hooks.json", "claude-addons.json", "secrets.json", "config.json", ".env"];
+
+fn is_user_state_file(real: &Path, opts: SensitivePathOptions) -> bool {
+    let Some(name) = real.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
+    let name = if opts.case_insensitive { name.to_lowercase() } else { name };
+    if !USER_STATE_FILES.contains(&name.as_str()) {
+        return false;
+    }
+    let root = crate::workspace_guard::canonical_or_real(&crate::session::data_root());
+    if opts.case_insensitive {
+        real.to_string_lossy().to_lowercase().starts_with(&root.to_string_lossy().to_lowercase())
+    } else {
+        real.starts_with(&root)
+    }
+}
+
 /// `input` 의 쓰기 대상 중 민감한 경로가 있는지 (SEC-H07: 정규화 + cwd 상대 변환 + Windows/macOS 대소문자 무시).
 pub fn is_sensitive_write_target(input: &Value, cwd: &Path) -> bool {
     let opts = SensitivePathOptions {
@@ -116,6 +136,9 @@ pub fn is_sensitive_write_target(input: &Value, cwd: &Path) -> bool {
             .trim_start_matches('/')
             .to_string();
         if is_sensitive_relative_path(&rel, opts) {
+            return true;
+        }
+        if is_user_state_file(&real, opts) {
             return true;
         }
         // 상대 경로는 적은 그대로도 확인한다. 절대 경로는 작업 폴더 자체가 `.claude` 아래일 수 있어
@@ -1391,6 +1414,30 @@ mod tests {
     fn is_sensitive_write_target_env() {
         let input = serde_json::json!({ "path": ".env" });
         assert!(is_sensitive_write_target(&input, Path::new("/tmp")));
+    }
+
+    /// N-5: 사용자 폴더의 상태 파일은 파일 도구로 쓰려 하면 민감 경로다. 작업 폴더의 같은 이름 파일은 아니다.
+    #[test]
+    fn user_folder_state_files_are_sensitive_but_same_names_in_the_workspace_are_not() {
+        let ws = std::env::temp_dir().join(format!("connect-n5-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let state_dir = crate::storage::root(&ws);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        for name in ["trust.json", "agents_config.json", "hooks.json", "secrets.json", "config.json"] {
+            let target = state_dir.join(name);
+            assert!(
+                is_sensitive_write_target(&serde_json::json!({ "path": target.to_string_lossy() }), &ws),
+                "{name} in the user folder must be protected"
+            );
+        }
+        // 작업 폴더의 일반 파일 · 같은 이름이라도 작업 폴더 안의 것은 그대로 통과.
+        assert!(!is_sensitive_write_target(&serde_json::json!({ "path": "config.json" }), &ws));
+        assert!(!is_sensitive_write_target(&serde_json::json!({ "path": "src/trust.json" }), &ws));
+        // 사용자 폴더의 스킬 · 노트 같은 파일은 막지 않는다.
+        let skill = state_dir.join("skills").join("a").join("SKILL.md");
+        assert!(!is_sensitive_write_target(&serde_json::json!({ "path": skill.to_string_lossy() }), &ws));
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 
     #[test]

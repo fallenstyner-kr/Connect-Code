@@ -6,7 +6,7 @@
 //! 3개 도구: `context_search`(쿼리→히트), `context_restore`(id→원본),
 //! `context_status`(저장소 상태).
 //!
-//! DB 파일: `<workspace>/.connect-code/context-store.db`.
+//! DB 파일: `<storage::root>/context-store.db` (사용자 폴더).
 
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -35,11 +35,9 @@ pub struct SearchHit {
 }
 
 impl ContextStore {
-    /// DB 파일 경로 — `<workspace>/.connect-code/context-store.db`.
+    /// DB 파일 경로 — 사용자 폴더의 `<storage::root>/context-store.db` (plan/12).
     pub fn db_path(workspace: &Path) -> std::path::PathBuf {
-        workspace
-            .join(".connect-code")
-            .join("context-store.db")
+        crate::storage::path(workspace, "context-store.db")
     }
 
     /// 이 커넥션이 연 작업공간 — plan/02 §B.2(2026-12-06) 커넥션 캐시가 "이전에 연 작업공간과

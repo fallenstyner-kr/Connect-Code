@@ -548,6 +548,10 @@ impl WebviewRenderer {
                     if stop_reason == "aborted" {
                         msg["stopReason"] = json!("aborted");
                     }
+                    // 반복 한도는 오류가 아니라 이어 갈 수 있는 일시 중지다 — "오류" 카드로 그리지 않게 알린다.
+                    if stop_reason == "max-iterations" {
+                        msg["stopReason"] = json!("max-iterations");
+                    }
                     self.write(msg);
                 }
             }
@@ -680,13 +684,13 @@ fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language
     } else if stop_reason == "max-iterations" {
         if is_en {
             (
-                "Stopped after reaching the iteration limit (each model reply or /goal round counts once).",
-                "Raise maxIterations in Settings or continue the run.",
+                "Paused at the iteration limit (each model reply or /goal round counts once). A progress summary is shown above when the model could write one.",
+                "Press Continue to resume from it, or raise maxIterations in Settings if long tasks hit this often.",
             )
         } else {
             (
-                "반복 횟수 한도에 도달해 실행이 멈췄습니다(모델 응답 한 번, /goal 한 번이 각각 1회입니다).",
-                "설정에서 maxIterations 을 높이거나 실행을 이어 가세요.",
+                "반복 한도에 도달해 작업을 일시 중지했습니다(모델 응답 한 번, /goal 한 번이 각각 1회입니다). 진행 상황 정리가 있으면 위에 나와 있습니다.",
+                "'이어서 진행'을 누르면 거기서 이어 갑니다. 긴 작업에서 자주 닿으면 설정의 maxIterations 를 높이세요.",
             )
         }
     } else if stop_reason == "aborted" {

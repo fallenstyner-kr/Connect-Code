@@ -23,9 +23,11 @@ pub struct WorktreeManager {
 
 impl WorktreeManager {
     pub fn new(root: &Path) -> Self {
+        // 워크트리는 사용자 폴더 안에 있다 — 거기서 도는 하위 에이전트가 원래 프로젝트를 찾도록 적어 둔다.
+        crate::storage::record_workspace_root(root);
         WorktreeManager {
             workspace: root.to_path_buf(),
-            root: root.join(".connect-code").join("worktrees"),
+            root: crate::storage::root(&root).join("worktrees"),
         }
     }
 
@@ -297,11 +299,12 @@ impl SubagentRunner {
     }
 
     /// 서브에이전트 리포트 읽기 — 원본 `readSubAgentReport`.
-    /// worktree 의 `.connect-code/report.json` 을 읽어 리포트 반환.
+    /// worktree 의 `.connect-code/report.json` 을 읽어 리포트 반환 — 하위 에이전트가 자기 워크트리 안에 쓰는
+    /// 일회성 결과 파일이라 설정 파일이 아니다(워크트리 자체가 사용자 폴더에 있다).
     /// 파일이 없거나 파싱 실패하면 `None`.
     pub fn read_report(&self, task_id: &str) -> Option<SubAgentReport> {
         let wt = self.worktrees.create(task_id);
-        let path = wt.join(".connect-code").join("report.json");
+        let path = crate::storage::legacy_root(&wt).join("report.json");
         if !path.exists() {
             return None;
         }
@@ -475,7 +478,7 @@ mod tests {
         assert!(SubagentRunner::report_acceptable(None));
         // Write a report.
         let wt = runner.worktrees.create("task-3");
-        let report_dir = wt.join(".connect-code");
+        let report_dir = crate::storage::legacy_root(&wt);
         let _ = std::fs::create_dir_all(&report_dir);
         let report = SubAgentReport {
             status: "completed".into(),

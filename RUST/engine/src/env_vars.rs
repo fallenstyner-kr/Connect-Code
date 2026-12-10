@@ -129,6 +129,12 @@ fn lookup_env(key: &str, shared: &BTreeMap<String, String>) -> Option<String> {
 /// 프로세스 환경변수 > 공유 `.env` 순서, 접두사는 CONNECT_ 우선 / CONNECT_CODE_ 폴백.
 pub fn apply_env_vars(settings: &mut Settings) {
     let shared = load_shared_env_file();
+    apply_env_vars_with(settings, &shared);
+}
+
+/// `apply_env_vars` 의 본체 — 공유 `.env` 내용을 받아 쓴다(시험이 프로세스 전역 데이터 폴더를 바꾸지 않고
+/// 공유 `.env` 를 흉내 낼 수 있게 한 분리).
+pub fn apply_env_vars_with(settings: &mut Settings, shared: &BTreeMap<String, String>) {
     // API key — CONNECT_ 우선, CONNECT_CODE_ fallback.
     if let Some(val) = lookup_env("CONNECT_API_KEY", &shared).or_else(|| lookup_env("CONNECT_CODE_API_KEY", &shared)) {
         settings.api_key = Some(val);
@@ -316,39 +322,26 @@ mod tests {
     #[test]
     fn apply_env_vars_loads_shared_env_with_process_override() {
         struct Reset {
-            dir: Option<std::ffi::OsString>,
             model: Option<std::ffi::OsString>,
             url: Option<std::ffi::OsString>,
         }
         impl Drop for Reset {
             fn drop(&mut self) {
-                match self.dir.take() { Some(v) => env::set_var(crate::session::DATA_DIR_VAR, v), None => env::remove_var(crate::session::DATA_DIR_VAR) }
                 match self.model.take() { Some(v) => env::set_var("CONNECT_MODEL", v), None => env::remove_var("CONNECT_MODEL") }
                 match self.url.take() { Some(v) => env::set_var("CONNECT_BASE_URL", v), None => env::remove_var("CONNECT_BASE_URL") }
             }
         }
         let _g = env_guard();
-        let base = std::env::temp_dir().join(format!("connect-envfile-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&base).unwrap();
-        std::fs::write(
-            base.join(".env"),
-            "CONNECT_MODEL=from-env-file\nCONNECT_BASE_URL=http://127.0.0.1:9123/v1\n",
-        ).unwrap();
-        let _reset = Reset {
-            dir: env::var_os(crate::session::DATA_DIR_VAR),
-            model: env::var_os("CONNECT_MODEL"),
-            url: env::var_os("CONNECT_BASE_URL"),
-        };
-        env::set_var(crate::session::DATA_DIR_VAR, &base);
+        // 공유 `.env` 는 내용만 넘긴다 — 프로세스 전역 데이터 폴더(`CONNECT_CODE_DATA_DIR`)를 바꾸면 그 폴더에 기대는
+        // 동시 시험(되돌리기·저장소)이 흔들린다.
+        let shared = parse_env_file("CONNECT_MODEL=from-env-file\nCONNECT_BASE_URL=http://127.0.0.1:9123/v1\n");
+        let _reset = Reset { model: env::var_os("CONNECT_MODEL"), url: env::var_os("CONNECT_BASE_URL") };
         env::remove_var("CONNECT_MODEL");
         env::set_var("CONNECT_BASE_URL", "http://127.0.0.1:9999/v1");
 
         let mut settings = Settings::default();
-        apply_env_vars(&mut settings);
+        apply_env_vars_with(&mut settings, &shared);
         assert_eq!(settings.model, "from-env-file");
         assert_eq!(settings.base_url, "http://127.0.0.1:9999/v1");
-
-        drop(_reset);
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

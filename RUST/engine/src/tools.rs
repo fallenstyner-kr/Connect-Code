@@ -2586,7 +2586,7 @@ fn execute_with_options(
                 Ok(items) => items,
                 Err(e) => return ToolOutcome::err(e, json!({})),
             };
-            let dir = cwd.join(".connect-code");
+            let dir = crate::storage::root(&cwd);
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return ToolOutcome::err(format!("mkdir failed: {e}"), json!({}));
             }
@@ -3133,15 +3133,15 @@ fn compute_skill_index_cache_key(
             }
         }
     }
-    collect_skill_root_stamps(&cwd.join(".connect-code").join("skills"), 0, &mut stamps);
+    collect_skill_root_stamps(&crate::storage::root(&cwd).join("skills"), 0, &mut stamps);
     // GeneratedSkillStore::load 실제 경로: `.connect-code/skills-generated/index.json`
-    let gen_index = cwd.join(".connect-code").join("skills-generated").join("index.json");
+    let gen_index = crate::storage::root(&cwd).join("skills-generated").join("index.json");
     let (gm, gl) = stat_stamp(&gen_index);
     stamps.push((gen_index, gm, gl));
     collect_skill_root_stamps(&cwd.join(".claude").join("skills"), 0, &mut stamps);
     collect_skill_root_stamps(&cwd.join(".claude").join("plugins"), 0, &mut stamps);
-    collect_skill_root_stamps(&cwd.join(".connect-code").join("addons"), 0, &mut stamps);
-    let addons_json = cwd.join(".connect-code").join("claude-addons.json");
+    collect_skill_root_stamps(&crate::storage::root(&cwd).join("addons"), 0, &mut stamps);
+    let addons_json = crate::storage::root(&cwd).join("claude-addons.json");
     let (am, al) = stat_stamp(&addons_json);
     stamps.push((addons_json.clone(), am, al));
     // 등록된 외부 addon 경로도 스탬프에 포함.
@@ -3238,7 +3238,7 @@ pub fn build_desktop_skills_index_cached(
     claude_home: Option<&Path>,
 ) -> std::sync::Arc<crate::p11_runtime::SkillIndex> {
     let mut stamps = Vec::new();
-    collect_skill_root_stamps(&cwd.join(".connect-code").join("skills"), 0, &mut stamps);
+    collect_skill_root_stamps(&crate::storage::root(&cwd).join("skills"), 0, &mut stamps);
     if let Some(paths) = cfg.get("skills").and_then(|sk| sk.get("paths")).and_then(|a| a.as_array()) {
         for p in paths.iter().filter_map(|v| v.as_str()) {
             collect_skill_root_stamps(&resolve(cwd, p), 0, &mut stamps);
@@ -3346,7 +3346,7 @@ pub fn build_desktop_skills_index_cached(
         }
     }
 
-    let mut roots: Vec<PathBuf> = vec![cwd.join(".connect-code").join("skills")];
+    let mut roots: Vec<PathBuf> = vec![crate::storage::root(&cwd).join("skills")];
     if let Some(paths) = cfg.get("skills").and_then(|sk| sk.get("paths")).and_then(|a| a.as_array()) {
         for p in paths.iter().filter_map(|v| v.as_str()) {
             roots.push(resolve(cwd, p));
@@ -3630,7 +3630,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     }
     let skipped_non_git = r["skipped"].as_str() == Some("workspace is not a git repo");
     if skipped_non_git {
-        let dir = cwd.join(".connect-code").join("worktrees");
+        let dir = crate::storage::root(&cwd).join("worktrees");
         r["warning"] = json!(non_git_delegate_warning(&dir.to_string_lossy()));
     }
     let pending_suffix = if pending.is_empty() {
@@ -3666,7 +3666,7 @@ fn build_active_skill_index_uncached(
 ) -> crate::p11_runtime::SkillIndex {
     let mut index = crate::p11_runtime::SkillIndex::new();
     load_skills_directory(&mut index, cwd);
-    let ws_skills = cwd.join(".connect-code").join("skills");
+    let ws_skills = crate::storage::root(&cwd).join("skills");
     if ws_skills.is_dir() {
         load_skills_recursive(&mut index, &ws_skills, 0);
     }
@@ -3826,15 +3826,15 @@ pub fn outside_read_roots(cwd: &Path, settings: &crate::config::Settings) -> Vec
     roots
 }
 
-/// 작업 폴더가 `<프로젝트>/.connect-code/worktrees/<id>` 이면 그 프로젝트.
+/// 작업 폴더가 `<사용자 폴더>/workspaces/<프로젝트>/worktrees/<id>` 이면 그 프로젝트 —
+/// 사용자 폴더의 `workspace.json` 에 적어 둔 원래 작업 폴더를 돌려준다.
 fn worktree_project(cwd: &Path) -> Option<PathBuf> {
     let worktrees = cwd.parent()?;
     let state = worktrees.parent()?;
-    let named = |dir: &Path, name: &str| dir.file_name().is_some_and(|n| n == name);
-    if !named(worktrees, "worktrees") || !named(state, ".connect-code") {
+    if !worktrees.file_name().is_some_and(|n| n == "worktrees") {
         return None;
     }
-    state.parent().map(Path::to_path_buf)
+    crate::storage::recorded_workspace_root(state)
 }
 
 /// 번들 스킬 루트(`<root>/<skill>/SKILL.md`)를 인덱스에 더한다. 이미 같은 이름(대소문자 무시)의 스킬이
@@ -4534,7 +4534,7 @@ pub async fn dispatch_delegate_task_async(
     }
 }
 
-/// 비-git 폴백 워크트리에 파일이 남았는가 (`.connect-code` 같은 상태 폴더만 있으면 아니다).
+/// 비-git 폴백 워크트리에 파일이 남았는가 (`.connect-code` 같은 결과 폴더만 있으면 아니다).
 fn non_git_worktree_has_files(wt: &Path) -> bool {
     std::fs::read_dir(wt)
         .map(|it| it.flatten().any(|e| e.file_name() != ".connect-code"))
@@ -6792,9 +6792,9 @@ pub(crate) mod tests {
     #[test]
     fn apply_agent_merge_tool_gate_paths() {
         let dir = ws();
-        std::fs::create_dir_all(dir.join(".connect-code")).unwrap();
+        std::fs::create_dir_all(crate::storage::root(&dir)).unwrap();
         std::fs::write(
-            dir.join(".connect-code").join("agents.json"),
+            crate::storage::root(&dir).join("agents.json"),
             json!([
                 { "id": "t1", "title": "a", "objective": "o", "status": "completed", "write_scope": ["a.rs"], "depends_on": ["t2"] },
                 { "id": "t2", "title": "b", "objective": "o", "status": "completed", "write_scope": ["b.rs"], "depends_on": [] }
@@ -6854,7 +6854,7 @@ pub(crate) mod tests {
             // 실제 백그라운드 위임처럼 눈에 보이게 오래 걸리게 한다 — apply_agent_merge 가
             // 바로 호출돼도 아직 완료 전이어야 경쟁을 재현한다.
             std::thread::sleep(Duration::from_millis(900));
-            let wt = ws.join(".connect-code").join("worktrees").join(task_id);
+            let wt = crate::storage::root(&ws).join("worktrees").join(task_id);
             std::fs::write(wt.join("w8.txt"), "work").unwrap();
             (true, format!("{agent} did: {objective}"))
         })));
@@ -7123,7 +7123,7 @@ pub(crate) mod tests {
     fn skill_lookup_respects_configured_paths_and_disabled_list() {
         let dir = ws();
         let extra = ws();
-        let ws_sk = dir.join(".connect-code").join("skills").join("alpha");
+        let ws_sk = crate::storage::root(&dir).join("skills").join("alpha");
         let ext_sk = extra.join("beta");
         std::fs::create_dir_all(&ws_sk).unwrap();
         std::fs::create_dir_all(&ext_sk).unwrap();
@@ -7244,11 +7244,14 @@ pub(crate) mod tests {
 
     #[test]
     fn a_worktree_may_read_its_project_but_nothing_above_it() {
-        let project = Path::new("home").join("project");
-        let worktree = project.join(".connect-code").join("worktrees").join("task-1");
+        let project = std::env::temp_dir().join(format!("connect-wtp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&project).unwrap();
+        crate::storage::record_workspace_root(&project);
+        let worktree = crate::storage::root(&project).join("worktrees").join("task-1");
         assert_eq!(worktree_project(&worktree), Some(project.clone()));
         assert_eq!(worktree_project(&project), None);
         assert_eq!(worktree_project(&project.join("worktrees").join("task-1")), None);
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[test]
@@ -7868,7 +7871,7 @@ pub(crate) mod tests {
             None,
         );
         assert!(out.ok, "{}", out.message);
-        let raw = std::fs::read_to_string(dir.join(".connect-code").join("todos.json")).unwrap();
+        let raw = std::fs::read_to_string(crate::storage::root(&dir).join("todos.json")).unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["items"].as_array().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
@@ -7931,7 +7934,7 @@ pub(crate) mod tests {
             assert!(!out.ok, "{bad} must be rejected");
             assert!(out.message.contains("must be an array"), "{}", out.message);
         }
-        let raw = std::fs::read_to_string(dir.join(".connect-code").join("todos.json")).unwrap();
+        let raw = std::fs::read_to_string(crate::storage::root(&dir).join("todos.json")).unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["items"], json!(["keep"]), "a rejected call must not touch the saved list");
         // JSON 문자열로 인코딩된 배열은 수용, `[]`(명시적 비우기)는 그대로 통과.
@@ -8205,7 +8208,7 @@ pub(crate) mod tests {
         // 1) 커밋 자체가 실패하는 경우 — 워크트리의 index 를 잠가 `git add` 가 실패하게 한다.
         let ws = dir.clone();
         set_delegate_runner(Some(Box::new(move |_agent, task_id, _objective| {
-            let wt = ws.join(".connect-code").join("worktrees").join(task_id);
+            let wt = crate::storage::root(&ws).join("worktrees").join(task_id);
             std::fs::write(wt.join("w1.txt"), "work").unwrap();
             let lock = ws.join(".git").join("worktrees").join(task_id).join("index.lock");
             std::fs::write(lock, "").unwrap();
@@ -8234,7 +8237,7 @@ pub(crate) mod tests {
         // 2) 이름 · 이메일이 없는 저장소 — 인라인 identity 로 커밋이 기록된다.
         let ws = dir.clone();
         set_delegate_runner(Some(Box::new(move |_agent, task_id, _objective| {
-            let wt = ws.join(".connect-code").join("worktrees").join(task_id);
+            let wt = crate::storage::root(&ws).join("worktrees").join(task_id);
             std::fs::write(wt.join("w2.txt"), "work").unwrap();
             (true, "wrote w2.txt".into())
         })));
@@ -8261,7 +8264,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ws = dir.clone();
         set_delegate_runner(Some(Box::new(move |_agent, task_id, _objective| {
-            let wt = ws.join(".connect-code").join("worktrees").join(task_id);
+            let wt = crate::storage::root(&ws).join("worktrees").join(task_id);
             let _ = std::fs::create_dir_all(&wt);
             std::fs::write(wt.join("w1.txt"), "work").unwrap();
             (true, "wrote w1.txt".into())
@@ -8704,7 +8707,7 @@ pub(crate) mod tests {
     #[test]
     fn skill_index_cache_hits_and_invalidates_on_skill_file_change() {
         let dir = ws();
-        let skill_dir = dir.join(".connect-code").join("skills").join("demo-cache");
+        let skill_dir = crate::storage::root(&dir).join("skills").join("demo-cache");
         std::fs::create_dir_all(&skill_dir).unwrap();
         let skill_md = skill_dir.join("SKILL.md");
         std::fs::write(&skill_md, "---\nname: demo-cache\ndescription: v1\n---\nbody v1").unwrap();
@@ -8766,7 +8769,7 @@ pub(crate) mod tests {
         assert_eq!(idx2.list().iter().find(|r| r.name == "top-skill").unwrap().description, "updated-sub");
 
         // skills-generated/index.json 변경도 캐시 무효화
-        let gen_dir = dir.join(".connect-code").join("skills-generated");
+        let gen_dir = crate::storage::root(&dir).join("skills-generated");
         std::fs::create_dir_all(&gen_dir).unwrap();
         let gen_idx = gen_dir.join("index.json");
         std::fs::write(
@@ -8813,7 +8816,7 @@ pub(crate) mod tests {
     #[test]
     fn desktop_skills_index_cache_hits_and_invalidates() {
         let dir = ws();
-        let sdir = dir.join(".connect-code").join("skills").join("alpha");
+        let sdir = crate::storage::root(&dir).join("skills").join("alpha");
         std::fs::create_dir_all(&sdir).unwrap();
         std::fs::write(sdir.join("SKILL.md"), "---\nname: alpha\ndescription: d1\n---\nbody1").unwrap();
         let cfg = json!({});

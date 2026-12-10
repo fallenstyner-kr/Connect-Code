@@ -152,7 +152,7 @@ impl ParallelAgentTaskStore {
     /// 원본 규약 — `workspaceStatePaths(workspace).agents` = `.connect-code/agents.json`.
     /// `apply_agent_merge` 가 완료된 task 의 브랜치를 여기에서 resolves.
     pub fn load(workspace: &Path) -> Self {
-        let path = workspace.join(".connect-code").join("agents.json");
+        let path = crate::storage::root(&workspace).join("agents.json");
         let tasks: Vec<ParallelAgentTask> = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -201,7 +201,7 @@ impl ParallelAgentTaskStore {
 
     /// 잠금은 호출자가 쥔다 (`save` · `update`). std `Mutex` 는 재진입이 안 된다.
     fn write_unlocked(&self, workspace: &Path) {
-        let dir = workspace.join(".connect-code");
+        let dir = crate::storage::root(&workspace);
         if std::fs::create_dir_all(&dir).is_ok() {
             if let Ok(raw) = serde_json::to_string_pretty(&self.tasks) {
                 let path = dir.join("agents.json");

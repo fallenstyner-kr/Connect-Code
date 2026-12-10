@@ -1,7 +1,8 @@
 //! 스토리지/IO 어댑터 계층 — 07-PhaseA-체크리스트 §6 "storage 포트 정의 + 기본 구현".
 //!
 //! 문서 06-계약표 §5 가 열거한 저장 경로(호스트가 엔진을 거치지 않고 직접 읽는 파일) 는
-//! 전부 워크스페이스 루트 아래 `.connect-code/<name>.json` 다 (실측: plans·goals·undo·trust·
+//! 전부 `root()` 아래 `<name>.json` 다 — plan/12 부터 `root()` 는 작업 폴더 안의 `.connect-code` 가 아니라
+//! **사용자 폴더**(`<데이터 루트>/workspaces/<이름>-<키>/`)다 (실측: plans·goals·undo·trust·
 //! notepad·rate-limit-wait·workflows·skills-generated/index). 그 경로를 **한 곳**에서 내고
 //! (아래 `root`/`path` — 그 전엔 45개 모듈이 같은 문자열을 인라인하고 있었다), 형식별로
 //! 읽기·쓰기·삭제를 제공한다:
@@ -29,9 +30,14 @@ pub trait StorageAdapter {
     fn delete(&self) -> std::io::Result<()>;
 }
 
-/// 워크스페이스 저장 루트 — 문서 §5 의 파일들이 있는 자리. **단일 지점** (수정 전엔 45개 인라인).
+/// 워크스페이스 저장 루트 — **사용자 폴더** `<데이터 루트>/workspaces/<이름>-<키>/` (plan/12). 작업 폴더 안에는
+/// `.connect-code` 를 만들지 않는다 — 설정·상태·에이전트 설정·스킬·훅이 모두 이 한 곳에서 나온다. **단일 지점**.
+///
+/// 처음 부를 때 한 번, 작업 폴더에 예전 `.connect-code/` 가 있으면 여기에 **비파괴 복사**한다(원본은 지우지 않는다).
 pub fn root(workspace: &Path) -> PathBuf {
-    workspace.join(".connect-code")
+    let dir = crate::session::workspace_dir(&workspace.to_string_lossy());
+    migrate_legacy_once(workspace, &dir);
+    dir
 }
 
 /// 루트 아래 파일 경로 (단일 지점).
@@ -39,54 +45,147 @@ pub fn path(workspace: &Path, file: &str) -> PathBuf {
     root(workspace).join(file)
 }
 
-/// 이 앱이 작업 폴더에 만드는 상태 파일 — 사용자의 git 에 올라가면 안 되는 것들.
-/// 사람이 만들어 함께 쓰는 것(`skills/` · `agents_config.json` · `hooks.json` · `plugins/` 등)은 넣지 않는다.
-const GENERATED_STATE: &[&str] = &[
-    "*.bak",
-    "*.corrupt*",
-    "*.lock",
-    "*.tmp",
-    "artifacts/",
-    "blobs/",
-    "brain/",
-    "context-store.db*",
-    "context-windows.json",
-    "journal.json",
-    "memory/",
-    "pending_draft.json",
-    "secrets.json",
-    "token-calibration.json",
-    "todos.json",
-    "trust.json",
-    "undo*",
-    "worktrees/",
-    "workers.json",
-    "agents.json",
-    "goals.json",
-    "plans.json",
-    "report.json",
-];
+/// 예전 판이 작업 폴더 안에 만들던 `<작업 폴더>/.connect-code` — 이제는 **읽기 전용 이관 원본**이다.
+pub fn legacy_root(workspace: &Path) -> PathBuf {
+    workspace.join(".connect-code")
+}
 
-/// 사람이 만드는 폴더 — 안의 이름이 상태 파일 규칙(`memory/` · `undo*`)과 겹쳐도 git 에서 빼지 않는다.
-const USER_CONTENT: &[&str] = &["!/skills/**", "!/plugins/**", "!/commands/**"];
+/// 이관할 때 건너뛰는 이름 — 워크트리는 git 이 위치를 기억하는 폴더라 복사할 수 없고, 시크릿은 `SecretStore` 가
+/// 따로 다루며, 잠금·임시·손상 보관 파일은 의미가 없다.
+fn skipped_in_migration(name: &str) -> bool {
+    name == "worktrees"
+        || name == "secrets.json"
+        || name == ".gitignore"
+        || name == MIGRATION_MARKER
+        || name.ends_with(".lock")
+        || name.contains(".tmp-")
+        || name.ends_with(".tmp")
+        || name.contains(".corrupt")
+}
 
-/// `.connect-code` 가 있으면 그 안의 `.gitignore` 에 상태 파일을 적는다. Undo 백업은 사용자 파일의
-/// 사본이라 `git add .` 로 커밋될 수 있었다(BUG-019). 사용자가 고친 `.gitignore` 는 건드리지 않는다.
-pub fn ignore_generated_state(workspace: &Path) {
-    let dir = root(workspace);
-    let ignore = dir.join(".gitignore");
-    if !dir.is_dir() {
+/// 이관을 끝냈다는 표시 — 이 파일이 있으면 다시 복사하지 않는다(사용자가 사용자 폴더에서 지운 것이 되살아나지 않게).
+const MIGRATION_MARKER: &str = ".migrated-from-workspace";
+
+/// 이관 상한 — 옛 `.connect-code/` 가 아주 커도 첫 `root()` 호출이 한참 멈추지 않게 한다(N-3).
+const MIGRATION_MAX_FILES: usize = 5_000;
+const MIGRATION_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 이관 중 쓴 만큼 — 상한을 넘으면 더는 복사하지 않는다.
+struct MigrationBudget {
+    files: usize,
+    bytes: u64,
+    max_files: usize,
+    max_bytes: u64,
+    exhausted: bool,
+}
+
+impl MigrationBudget {
+    fn new(max_files: usize, max_bytes: u64) -> Self {
+        Self { files: 0, bytes: 0, max_files, max_bytes, exhausted: false }
+    }
+    /// 이 파일을 더 복사해도 되는가(되면 쓴 양에 더한다).
+    fn take(&mut self, len: u64) -> bool {
+        if self.exhausted || self.files >= self.max_files || self.bytes.saturating_add(len) > self.max_bytes {
+            self.exhausted = true;
+            return false;
+        }
+        self.files += 1;
+        self.bytes += len;
+        true
+    }
+}
+
+/// 폴더를 통째로 복사하되 **이미 있는 파일은 건드리지 않는다**. 복사한 파일 수를 돌려준다.
+/// 최상위의 `LOG/`(실행 로그)와 실행 중이던 흔적(`*.inflight-*`)은 다시 만들어지는 것이라 건너뛴다.
+fn copy_missing(from: &Path, to: &Path, top_level: bool, budget: &mut MigrationBudget) -> usize {
+    let Ok(entries) = std::fs::read_dir(from) else { return 0 };
+    let mut copied = 0;
+    for entry in entries.flatten() {
+        if budget.exhausted {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if skipped_in_migration(&name) || (top_level && name == "LOG") || name.contains(".inflight-") {
+            continue;
+        }
+        let (src, dst) = (entry.path(), to.join(&name));
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            if std::fs::create_dir_all(&dst).is_ok() {
+                copied += copy_missing(&src, &dst, false, budget);
+            }
+        } else if !dst.exists() {
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if budget.take(len) && std::fs::copy(&src, &dst).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    copied
+}
+
+/// 프로세스당 작업 폴더마다 한 번 — 작업 폴더의 예전 `.connect-code` 를 사용자 폴더로 복사한다.
+///
+/// 복사가 **끝날 때까지** 잠금을 쥔다 — 예전에는 복사 전에 "했다"고 표시해서, 그 사이 다른 스레드의 `root()` 가
+/// 반쯤 복사된 폴더를 읽었다(N-3). 두 번째 호출은 첫 호출이 끝나기를 기다렸다가 돌아온다.
+fn migrate_legacy_once(workspace: &Path, dest: &Path) {
+    static DONE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    let done = DONE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut set = done.lock().unwrap_or_else(|e| e.into_inner());
+    if !set.insert(dest.to_path_buf()) {
         return;
     }
-    let state_only = format!(
-        "# Connect Code 가 만드는 상태 파일 (이 파일은 고쳐도 덮어쓰지 않는다)\n.gitignore\n{}\n",
-        GENERATED_STATE.join("\n")
+    migrate_legacy_locked(workspace, dest, MIGRATION_MAX_FILES, MIGRATION_MAX_BYTES);
+}
+
+fn migrate_legacy_locked(workspace: &Path, dest: &Path, max_files: usize, max_bytes: u64) {
+    let legacy = legacy_root(workspace);
+    if !legacy.is_dir() || dest.join(MIGRATION_MARKER).exists() {
+        return;
+    }
+    if std::fs::create_dir_all(dest).is_err() {
+        return;
+    }
+    let mut budget = MigrationBudget::new(max_files, max_bytes);
+    let copied = copy_missing(&legacy, dest, true, &mut budget);
+    let note = format!(
+        "{{\"from\": {:?}, \"files\": {copied}, \"partial\": {}}}\n",
+        legacy.to_string_lossy(),
+        budget.exhausted
     );
-    // 앞서 만든 글 그대로면 새 규칙으로 바꾼다.
-    if std::fs::read_to_string(&ignore).map_or(ignore.exists(), |now| now != state_only) {
+    let _ = std::fs::write(dest.join(MIGRATION_MARKER), note);
+    if copied > 0 || budget.exhausted {
+        eprintln!(
+            "[storage] copied {copied} file(s) from {} to {} (the originals were left in place){}",
+            legacy.display(),
+            dest.display(),
+            if budget.exhausted { " — stopped at the size limit; copy the rest by hand if you need it" } else { "" }
+        );
+    }
+}
+
+/// 이 사용자 폴더가 어느 작업 폴더의 것인지 `workspace.json` 에 적는다 — 폴더 이름만으로는 거꾸로 알 수 없어서
+/// 사용자 폴더 안 워크트리(`worktrees/<id>`)에서 도는 하위 에이전트가 원래 프로젝트를 찾는 데 쓴다.
+pub fn record_workspace_root(workspace: &Path) {
+    let dir = root(workspace);
+    let file = dir.join("workspace.json");
+    if file.exists() {
         return;
     }
-    let _ = std::fs::write(ignore, format!("{state_only}{}\n", USER_CONTENT.join("\n")));
+    let body = serde_json::json!({ "schema": 1, "realRoot": workspace.to_string_lossy() });
+    let _ = atomic_write(&file, body.to_string().as_bytes());
+}
+
+/// `record_workspace_root` 로 적어 둔 원래 작업 폴더. 기록이 없거나 지금 없는 폴더면 `None`.
+pub fn recorded_workspace_root(storage_dir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(storage_dir.join("workspace.json")).ok()?;
+    let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let real = PathBuf::from(v["realRoot"].as_str()?);
+    real.is_dir().then_some(real)
 }
 
 // ================================================================ JSON 문서
@@ -427,42 +526,99 @@ mod tests {
     }
 
     #[test]
-    fn the_ignore_file_keeps_user_content_and_only_upgrades_what_the_app_wrote() {
-        let ws = tmp("ignore-rules");
-        std::fs::create_dir_all(root(&ws)).unwrap();
-        let ignore = root(&ws).join(".gitignore");
-        ignore_generated_state(&ws);
-        let written = std::fs::read_to_string(&ignore).unwrap();
-        // 뒤의 규칙이 이긴다 — 사용자 폴더의 예외는 상태 규칙보다 뒤에 있어야 한다.
-        assert!(written.find("memory/").unwrap() < written.find("!/skills/**").unwrap(), "{written}");
-
-        let earlier = written.split("!/skills/**").next().unwrap();
-        std::fs::write(&ignore, earlier).unwrap();
-        ignore_generated_state(&ws);
-        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), written);
-
-        std::fs::write(&ignore, "mine\n").unwrap();
-        ignore_generated_state(&ws);
-        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "mine\n");
+    fn root_is_the_user_folder_and_never_inside_the_workspace() {
+        let ws = tmp("root-user-folder");
+        let r = root(&ws);
+        assert_eq!(r, crate::session::workspace_dir(&ws.to_string_lossy()));
+        assert!(!r.starts_with(&ws), "작업 폴더 안에 두지 않는다: {}", r.display());
+        // 문서 §5 가 열거한 파일들 — 전부 이 한 곳에서 나온다.
+        for f in ["plans.json", "goals.json", "undo.json", "trust.json", "notepad.json", "workflows.json", "rate-limit-wait.json"] {
+            assert_eq!(path(&ws, f), r.join(f), "{f}");
+        }
+        assert!(!ws.join(".connect-code").exists(), "읽기만 해서는 작업 폴더에 아무것도 만들지 않는다");
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    /// plan/12: 예전 `<작업 폴더>/.connect-code` 는 사용자 폴더로 **복사**되고(원본 유지), 이미 있는 파일은 덮어쓰지 않으며,
+    /// 워크트리·시크릿은 건너뛰고, 한 번 이관한 뒤에는 되살리지 않는다.
     #[test]
-    fn root_is_the_single_place_the_measured_files_live() {
-        let ws = Path::new("C:/ws");
-        assert_eq!(root(&ws), PathBuf::from("C:/ws/.connect-code"));
-        // 문서 §5 가 열거한 파일들 — 전부 이 한 곳에서 나온다.
-        for f in [
-            "plans.json",
-            "goals.json",
-            "undo.json",
-            "trust.json",
-            "notepad.json",
-            "workflows.json",
-            "rate-limit-wait.json",
-        ] {
-            assert_eq!(path(&ws, f), PathBuf::from("C:/ws/.connect-code").join(f), "{f}");
+    fn legacy_workspace_state_is_copied_once_without_touching_the_original() {
+        let ws = tmp("legacy-copy");
+        let legacy = ws.join(".connect-code");
+        std::fs::create_dir_all(legacy.join("skills").join("alpha")).unwrap();
+        std::fs::create_dir_all(legacy.join("worktrees").join("t1")).unwrap();
+        std::fs::write(legacy.join("agents_config.json"), "{\"a\":1}").unwrap();
+        std::fs::write(legacy.join("skills").join("alpha").join("SKILL.md"), "# alpha").unwrap();
+        std::fs::write(legacy.join("worktrees").join("t1").join("x.txt"), "x").unwrap();
+        std::fs::write(legacy.join("secrets.json"), "{}").unwrap();
+        let dest = crate::session::workspace_dir(&ws.to_string_lossy());
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("agents_config.json"), "{\"already\":true}").unwrap();
+
+        let r = root(&ws);
+        assert_eq!(r, dest);
+        assert_eq!(std::fs::read_to_string(dest.join("agents_config.json")).unwrap(), "{\"already\":true}", "있는 파일은 덮어쓰지 않는다");
+        assert_eq!(std::fs::read_to_string(dest.join("skills").join("alpha").join("SKILL.md")).unwrap(), "# alpha");
+        assert!(!dest.join("worktrees").exists() && !dest.join("secrets.json").exists());
+        assert!(legacy.join("agents_config.json").exists() && legacy.join("secrets.json").exists(), "원본은 그대로");
+        assert!(dest.join(MIGRATION_MARKER).exists());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// N-3: 상한을 넘는 옛 폴더는 일부만 옮기고 "부분 이관" 표지를 남기며, 실행 로그(`LOG/`)는 옮기지 않는다.
+    #[test]
+    fn legacy_copy_stops_at_the_limit_and_skips_logs() {
+        let ws = tmp("legacy-limit");
+        let legacy = ws.join(".connect-code");
+        std::fs::create_dir_all(legacy.join("LOG")).unwrap();
+        std::fs::write(legacy.join("LOG").join("run-a.jsonl"), "log").unwrap();
+        std::fs::write(legacy.join("session.json.inflight-1.json"), "x").unwrap();
+        for i in 0..10 {
+            std::fs::write(legacy.join(format!("f{i}.json")), "{}").unwrap();
         }
+        let dest = std::env::temp_dir().join(format!("connect-mig-dest-{}", uuid::Uuid::new_v4().simple()));
+        migrate_legacy_locked(&ws, &dest, 3, 1024);
+        let copied = std::fs::read_dir(&dest).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with('f')).count();
+        assert_eq!(copied, 3, "상한(3개)까지만");
+        assert!(!dest.join("LOG").exists() && !dest.join("session.json.inflight-1.json").exists());
+        let marker = std::fs::read_to_string(dest.join(MIGRATION_MARKER)).unwrap();
+        assert!(marker.contains("\"partial\": true"), "{marker}");
+        // 원본은 그대로.
+        assert!(legacy.join("f9.json").exists() && legacy.join("LOG").join("run-a.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// N-3: 동시에 부른 두 번째 호출은 첫 호출의 복사가 끝난 뒤에 돌아온다 — 반쯤 복사된 폴더를 보지 않는다.
+    #[test]
+    fn concurrent_root_calls_never_see_a_half_copied_folder() {
+        let ws = tmp("legacy-race");
+        let legacy = ws.join(".connect-code");
+        std::fs::create_dir_all(&legacy).unwrap();
+        for i in 0..300 {
+            std::fs::write(legacy.join(format!("f{i}.json")), "{}").unwrap();
+        }
+        let (a, b) = (ws.clone(), ws.clone());
+        let t1 = std::thread::spawn(move || root(&a));
+        let t2 = std::thread::spawn(move || root(&b));
+        let (r1, r2) = (t1.join().unwrap(), t2.join().unwrap());
+        assert_eq!(r1, r2);
+        let n = std::fs::read_dir(&r1).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with('f')).count();
+        assert_eq!(n, 300, "두 호출이 모두 돌아온 뒤에는 전부 복사돼 있다");
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&r1);
+    }
+
+    #[test]
+    fn recorded_workspace_root_lets_a_worktree_find_its_project() {
+        let ws = tmp("record-root");
+        record_workspace_root(&ws);
+        let dir = root(&ws);
+        assert_eq!(recorded_workspace_root(&dir).as_deref(), Some(ws.as_path()));
+        assert!(recorded_workspace_root(&dir.join("nowhere")).is_none());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -536,9 +692,9 @@ mod tests {
         let ws = tmp("adapter-share");
         let a = JsonFile::new(&ws, "trust.json");
         a.write(&json!({ "entries": [] })).expect("write");
-        // 기존 스토어 (trust.rs) 는 `.connect-code/trust.json` 을 인라인한다 (실측) —
-        // 어댑터가 내는 경로가 그 자리와 같아야 한다 (root 가 옮겨지면 이 라인이 걸린다).
-        assert_eq!(a.path(), ws.join(".connect-code").join("trust.json"));
+        // 기존 스토어 (trust.rs) 도 같은 `storage::path` 를 쓴다 — 사용자 폴더 안이고 작업 폴더 안이 아니다.
+        assert_eq!(a.path(), root(&ws).join("trust.json"));
+        assert!(!a.path().starts_with(&ws), "상태 파일은 작업 폴더에 만들어지지 않는다");
         assert!(a.path().is_file(), "어댑터가 쓴 파일을 같은 경로에서 읽을 수 있어야 한다");
         assert_eq!(a.read(), Some(json!({ "entries": [] })));
         let _ = std::fs::remove_dir_all(&ws);
