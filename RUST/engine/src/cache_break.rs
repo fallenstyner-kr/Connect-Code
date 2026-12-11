@@ -39,11 +39,18 @@ pub struct PromptCacheBreakDetector {
     prev: Option<Snapshot>,
     prev_cached: u64,
     prev_at: Option<Instant>,
+    /// 직전에 히스토리를 압축했다 — 메시지 수가 그대로여도(도구 결과 내용만 줄인 경우) 접두사가 바뀐 것이 정상이다.
+    after_compaction: bool,
 }
 
 impl PromptCacheBreakDetector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 히스토리를 압축한 직후 부른다 — 다음 응답 한 번은 캐시 하락을 이탈로 보지 않는다.
+    pub fn notify_compaction(&mut self) {
+        self.after_compaction = true;
     }
 
     /// 요청 직전 호출 — `history[0]`(시스템), 도구 스키마, 모델, 메시지 수를 기록한다.
@@ -66,7 +73,8 @@ impl PromptCacheBreakDetector {
     /// 응답 직후 호출 — 이탈이면 원인 문구를 돌려준다. `cached` 는 이번 응답의 캐시 적중 토큰.
     pub fn check(&mut self, cached: u64, now: Instant) -> Option<String> {
         let cur = self.pending.take()?;
-        let reason = self.prev.as_ref().and_then(|prev| {
+        let expected = std::mem::take(&mut self.after_compaction);
+        let reason = self.prev.as_ref().filter(|_| !expected).and_then(|prev| {
             let dropped = self.prev_cached.saturating_sub(cached);
             if dropped < DROP_MIN_TOKENS || dropped * 100 < self.prev_cached * DROP_PERCENT {
                 return None;
@@ -151,6 +159,22 @@ mod tests {
         assert!(r.contains("TTL"), "{r}");
         let r = second_turn(&hist("sys", 3), &ok_t, "m", 0, s).unwrap();
         assert!(r.contains("eviction"), "{r}");
+    }
+
+    #[test]
+    fn a_drop_right_after_compaction_is_expected_even_when_the_message_count_is_unchanged() {
+        let mut d = PromptCacheBreakDetector::new();
+        let t0 = Instant::now();
+        let t = [tool("a", "x")];
+        d.record(&hist("sys", 3), &t, "m");
+        assert!(d.check(10_000, t0).is_none());
+        d.notify_compaction(); // 도구 결과만 줄였다 — 메시지 수는 같다
+        d.record(&hist("sys", 3), &t, "m");
+        assert!(d.check(0, t0).is_none(), "압축 직후 한 번은 정상");
+        d.record(&hist("sys", 3), &t, "m");
+        assert!(d.check(10_000, t0).is_none(), "다시 올라가면 이탈 아님");
+        d.record(&hist("sys", 3), &t, "m");
+        assert!(d.check(0, t0).is_some(), "한 번 지나면 다시 탐지한다");
     }
 
     #[test]

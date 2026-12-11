@@ -244,7 +244,7 @@ impl SkillMcpManager {
                     .iter()
                     .map(|t| json!({
                         "name": t["name"].as_str().unwrap_or(""),
-                        "description": t["description"].as_str().unwrap_or(""),
+                        "description": crate::mcp::capped_tool_description(t),
                     }))
                     .collect()
             })

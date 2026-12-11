@@ -468,7 +468,7 @@ pub fn cowork_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "pdf_read".into(),
-            description: "Read the text lines of a workspace .pdf file.".into(),
+            description: "Read the text of a workspace .pdf file.".into(),
             permission: "read".into(),
             aliases: vec!["pdfRead".into()],
             required: vec!["path".into()],

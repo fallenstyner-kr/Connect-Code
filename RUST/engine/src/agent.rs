@@ -829,6 +829,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 if did_compact {
                     compact_breaker.record_success();
                     token_anchor = None;
+                    cache_break.notify_compaction();
                     executor.mark_all_files_evicted();
                     journal.record_compacted_out(iterations);
                     let _ = compact_session_history(
@@ -2089,6 +2090,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
             if pre.compacted {
                 token_anchor = None;
+                cache_break.notify_compaction();
             }
             // plan/02 §B.3(2026-12-06): 압축이 지운 `read_file` 결과는 캐시에서도 퇴거해야
             // 한다 — 안 하면 모델이 다시 읽으려 할 때 디스크 대신 캐시가 거짓으로 "안 바뀜"을
@@ -2353,6 +2355,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 if did_shrink {
                                     compact_breaker.record_success();
                                     token_anchor = None;
+                                    cache_break.notify_compaction();
                                     executor.mark_all_files_evicted();
                                 }
                                 let _ = compact_session_history(

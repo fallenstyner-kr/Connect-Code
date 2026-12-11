@@ -48,7 +48,8 @@ impl FailureKind {
         }
         if m.contains("429") || m.contains("rate limit") || m.contains("too many requests") || m.contains("503")
             // plan2 P2-10: Anthropic 과부하(529 · overloaded_error)는 Permanent 로 떨어져 재시도 0회였다.
-            || m.contains("529") || m.contains("overloaded")
+            // "529" 만 찾으면 "requested 40529 tokens" 같은 영구 오류까지 재시도하므로 상태 접두어와 함께 본다.
+            || m.contains("provider 529") || m.contains("http 529") || m.contains("status 529") || m.contains("overloaded_error")
         {
             return FailureKind::RateLimited;
         }
@@ -289,6 +290,11 @@ mod tests {
         );
         assert_eq!(FailureKind::from_error("provider 429 Too Many Requests"), FailureKind::RateLimited);
         assert_eq!(FailureKind::from_error("provider 529 (overloaded_error): Overloaded"), FailureKind::RateLimited);
+        assert_eq!(FailureKind::from_error("HTTP 529"), FailureKind::RateLimited);
+        assert_eq!(
+            FailureKind::from_error("provider 400 Bad Request: maximum context length is 32768 tokens, you requested 40529 tokens"),
+            FailureKind::Permanent
+        );
         // 스트림 중간 끊김(reqwest 본문 디코드 오류)은 재시도 대상이다 — M-6 블랙박스에서 발견.
         assert_eq!(FailureKind::from_error("error decoding response body"), FailureKind::Transient);
         assert_eq!(FailureKind::from_error("HTTP 503 Service Unavailable"), FailureKind::RateLimited);

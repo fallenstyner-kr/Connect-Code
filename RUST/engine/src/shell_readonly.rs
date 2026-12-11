@@ -11,7 +11,8 @@
 /// (plan2 P2-21) — `rg 'fn foo()' src/`·`git log --format='%h %s'` 가 변이 명령으로 오판되지 않게 하되,
 /// 따옴표를 걷어내므로 `find . '-delete'` 같은 따옴표 친 플래그는 플래그 검사에 그대로 걸린다.
 /// 판별이 애매하면 `None`(= 쓰기 가능으로 간주): 닫히지 않은 따옴표, 따옴표 앞 백슬래시, 큰따옴표 안의
-/// 백슬래시·`$(`·`${`·백틱(POSIX 와 PowerShell 의 이스케이프 규칙이 달라 같은 문자열이 다르게 읽힌다).
+/// `$(`·`${`·백틱, 닫는 큰따옴표 직전의 백슬래시(POSIX 와 PowerShell 의 이스케이프 규칙이 달라 같은 문자열이 다르게
+/// 읽힌다). 큰따옴표 안의 그 밖의 백슬래시(`"C:\a b\f.txt"`)는 두 셸이 같게 읽으므로 허용한다.
 fn mask_quoted_literals(cmd: &str) -> Option<String> {
     let mut out = String::with_capacity(cmd.len());
     let mut chars = cmd.chars().peekable();
@@ -21,9 +22,13 @@ fn mask_quoted_literals(cmd: &str) -> Option<String> {
                 loop {
                     let Some(n) = chars.next() else { return None };
                     if n == c {
+                        // 닫는 큰따옴표 바로 앞의 백슬래시: POSIX 는 이스케이프, PowerShell 은 일반 문자라 해석이 갈린다.
+                        if c == '"' && out.ends_with('\\') {
+                            return None;
+                        }
                         break;
                     }
-                    if c == '"' && (n == '\\' || n == '`' || (n == '$' && matches!(chars.peek(), Some('(' | '{')))) {
+                    if c == '"' && (n == '`' || (n == '$' && matches!(chars.peek(), Some('(' | '{')))) {
                         return None;
                     }
                     out.push(if "<>(){}|;&$\n\r".contains(n) { '_' } else { n });
@@ -111,12 +116,18 @@ fn is_segment_readonly(seg: &str) -> bool {
         | "echo" | "printenv" | "basename" | "dirname" | "stat" | "file" | "whoami" | "hostname" => true,
         // `env <cmd>` 는 임의 명령 실행기 — 인자 없이 환경 출력만 허용.
         "env" => tokens.len() == 1,
-        // `rg --pre CMD` 는 파일마다 임의 명령을 실행한다.
-        "rg" => !has_mutating_flag(&tokens) && !tokens.iter().any(|t| *t == "--pre" || t.starts_with("--pre=")),
+        // `rg --pre CMD` 는 파일마다, `--hostname-bin CMD` 는 호스트 이름을 알아내려고 임의 명령을 실행한다.
+        "rg" => {
+            !has_mutating_flag(&tokens)
+                && !tokens.iter().any(|t| matches!(*t, "--pre" | "--hostname-bin") || t.starts_with("--pre=") || t.starts_with("--hostname-bin="))
+        }
         "grep" | "findstr" => !has_mutating_flag(&tokens),
         // plan2 P2-21: 파이프에서 흔한 읽기 전용 필터·조회 명령. 출력 파일을 받는 형태는 거른다.
         "cut" | "tr" | "diff" | "jq" | "du" => true,
-        "sort" => !tokens.iter().skip(1).any(|t| *t == "-o" || t.starts_with("--output") || (t.starts_with("-o") && !t.starts_with("--"))),
+        // `--compress-program=PROG` 는 임시 파일을 압축하려고 임의 프로그램을 실행한다.
+        "sort" => !tokens.iter().skip(1).any(|t| {
+            *t == "-o" || t.starts_with("--output") || t.starts_with("--compress-program") || (t.starts_with("-o") && !t.starts_with("--"))
+        }),
         "tree" => !tokens.iter().skip(1).any(|t| *t == "-o"),
         // `uniq [입력 [출력]]` — 위치 인자가 둘이면 두 번째가 출력 파일이다.
         "uniq" => tokens.iter().skip(1).filter(|t| !t.starts_with('-')).count() <= 1,
@@ -251,12 +262,32 @@ mod tests {
         // 따옴표를 친 위험 플래그도 걸린다.
         assert!(!is_shell_command_readonly("find . '-delete'"));
         assert!(!is_shell_command_readonly("rg --pre 'sh' x"));
+        assert!(!is_shell_command_readonly("rg x --hostname-bin=foo"));
+        assert!(!is_shell_command_readonly("rg x --hostname-bin foo"));
+        assert!(!is_shell_command_readonly("sort --compress-program=sh f.txt"));
+        assert!(is_shell_command_readonly("rg x src"));
+        assert!(is_shell_command_readonly("sort -n f.txt"));
         // 판별이 애매하면 거절한다.
         assert!(!is_shell_command_readonly("echo 'unterminated"));
         assert!(!is_shell_command_readonly("echo \"$(rm -rf x)\""));
         assert!(!is_shell_command_readonly("echo \"`rm x`\""));
         assert!(!is_shell_command_readonly("echo \"a\\\" ; rm x ; echo \" "));
         assert!(!is_shell_command_readonly("echo \\'a ; rm x ; echo b\\'"));
+    }
+
+    #[test]
+    fn backslashes_in_double_quotes_only_matter_before_the_closing_quote() {
+        // 윈도우 경로는 큰따옴표 안에서 흔하다 — 따옴표 직전이 아니면 두 셸이 같게 읽는다.
+        assert!(is_shell_command_readonly("Get-Content \"C:\\a b\\f.txt\""));
+        assert!(is_shell_command_readonly("Get-ChildItem \"src\\sub\" | Select-Object -First 3"));
+        // 닫는 따옴표 앞의 백슬래시(개수와 무관)는 POSIX 는 이스케이프, PowerShell 은 문자라 갈린다.
+        assert!(!is_shell_command_readonly("Get-Content \"C:\\a\\\""));
+        assert!(!is_shell_command_readonly("echo \"a\\\\\" ; rm x ; echo \""));
+        assert!(!is_shell_command_readonly("echo \"a\\\\\\\" ; rm x ; echo \""));
+        // 백슬래시 뒤 `$(` 는 PowerShell 에서 그대로 실행된다.
+        assert!(!is_shell_command_readonly("echo \"\\$(rm x)\""));
+        // UNC 는 따옴표 안에서도 거절한다.
+        assert!(!is_shell_command_readonly("Get-Content \"\\\\host\\share\\f.txt\""));
     }
 
     #[test]

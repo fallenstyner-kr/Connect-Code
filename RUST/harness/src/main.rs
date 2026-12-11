@@ -549,7 +549,9 @@ fn wait_for_dom_alive(
             if exited_at.is_some() {
                 break;
             }
-            if child.wait_drained(Duration::from_secs(3)) {
+            // 호출자가 준 한도(`timeout_ms`)를 넘겨 기다리지 않는다.
+            let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(3));
+            if child.wait_drained(left) {
                 exited_at = Some(Instant::now());
                 continue;
             }

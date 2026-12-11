@@ -2797,11 +2797,13 @@ mod tests {
 
     /// 검증: 실제 `D:\0.Github\Coding\graphify` · `ponytail` 플러그인이 존재할 때
     /// 레지스트리 등록 → 애드온/스킬/훅/MCP 인식이 끝까지 되는지(회귀 방지).
-    /// 실제 폴더가 없는 환경에서는 건너뛴다.
+    /// 실제 폴더가 없는 환경에서는 건너뛴다(`eprintln!` 로 남는다 — 통과가 검증을 뜻하지 않는다).
     #[test]
     fn real_graphify_and_ponytail_register_end_to_end() {
-        let graphify = PathBuf::from(r"D:\0.Github\Coding\graphify");
-        let ponytail = PathBuf::from(r"D:\0.Github\Coding\ponytail");
+        // 다른 머신에서는 `CONNECT_TEST_GRAPHIFY_DIR` · `CONNECT_TEST_PONYTAIL_DIR` 로 위치를 알려 준다(없으면 건너뛴다).
+        let dir_of = |var: &str, default: &str| PathBuf::from(std::env::var(var).unwrap_or_else(|_| default.to_string()));
+        let graphify = dir_of("CONNECT_TEST_GRAPHIFY_DIR", r"D:\0.Github\Coding\graphify");
+        let ponytail = dir_of("CONNECT_TEST_PONYTAIL_DIR", r"D:\0.Github\Coding\ponytail");
         if !graphify.is_dir() || !ponytail.is_dir() {
             eprintln!("실제 플러그인 폴더가 없어 건너뜀");
             return;

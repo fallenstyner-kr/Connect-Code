@@ -67,21 +67,26 @@ const IMAGE_BLOCK_TOKENS: u64 = 2_000;
 /// 문자열 리프에만 `estimate_tokens`를 적용하고, 구조(따옴표·콜론·쉼표·중괄호)는 상수로
 /// 근사한다 — 전체를 문자열로 만드는 힙 할당이 전혀 없다. 정확한 토큰 수가 아니라 추정값
 /// 이므로(원래도 4자/토큰 근사였다) 자잘한 차이는 budget 임계값 판단에 영향을 주지 않는다.
+/// 이미지 블록, 또는 Base64 로 실린 문서 블록 — 텍스트 출처의 `document` 는 글자 수대로 센다.
+fn is_media_block(map: &serde_json::Map<String, Value>) -> bool {
+    match map.get("type").and_then(Value::as_str) {
+        Some("image" | "image_url" | "input_image") => true,
+        Some("document") => map.get("source").and_then(|s| s["type"].as_str()) == Some("base64"),
+        _ => false,
+    }
+}
+
 pub fn count_value_tokens(v: &Value) -> u64 {
     match v {
         Value::Null => 1,
         Value::Bool(_) => 1,
         Value::Number(_) => 2,
-        Value::String(s) if s.starts_with("data:") && s.contains(";base64,") => IMAGE_BLOCK_TOKENS,
+        Value::String(s) if s.starts_with("data:image/") && s.contains(";base64,") => IMAGE_BLOCK_TOKENS,
         Value::String(s) => estimate_tokens(s) + 1,
         Value::Array(arr) => 1 + arr.iter().map(count_value_tokens).sum::<u64>(),
         // plan2 P2-17: Base64 이미지·문서 블록은 문자열 길이로 세면 1MB 가 25만 토큰이 되어 한 턴 만에
         // 압축이 걸린다. 비전 입력은 실제로 수천 토큰이므로 고정값으로 센다.
-        Value::Object(map)
-            if matches!(map.get("type").and_then(Value::as_str), Some("image" | "image_url" | "document" | "input_image")) =>
-        {
-            IMAGE_BLOCK_TOKENS
-        }
+        Value::Object(map) if is_media_block(map) => IMAGE_BLOCK_TOKENS,
         Value::Object(map) => {
             1 + map
                 .iter()
@@ -2035,6 +2040,13 @@ mod tests {
         assert_eq!(count_value_tokens(&openai), IMAGE_BLOCK_TOKENS);
         let stray = json!({ "output": format!("data:image/png;base64,{b64}") });
         assert!(count_value_tokens(&stray) < 3_000);
+        // 이미지가 아닌 data: 문자열과 텍스트 출처 문서는 글자 수대로 센다.
+        let blob = json!({ "output": format!("data:application/octet-stream;base64,{b64}") });
+        assert!(count_value_tokens(&blob) > 100_000);
+        let text_doc = json!({ "type": "document", "source": { "type": "text", "data": "x".repeat(400_000) } });
+        assert!(count_value_tokens(&text_doc) > 50_000);
+        let b64_doc = json!({ "type": "document", "source": { "type": "base64", "data": b64 } });
+        assert_eq!(count_value_tokens(&b64_doc), IMAGE_BLOCK_TOKENS);
     }
 
     #[test]

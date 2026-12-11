@@ -2119,7 +2119,7 @@ pub fn bridge_tool_names(server: &str, tools: &[Value]) -> Vec<String> {
 
 /// MCP 서버가 보낸 도구 설명을 2048자(문자 기준)에서 자른다 — 서버가 수십 KB 설명을 보내면 매 요청의
 /// 프리필 토큰이 그만큼 늘고 KV 캐시 접두사도 커진다(plan2 P2-32, OpenClaude `MAX_MCP_DESCRIPTION_LENGTH`).
-fn capped_tool_description(tool: &Value) -> String {
+pub(crate) fn capped_tool_description(tool: &Value) -> String {
     const MAX_CHARS: usize = 2048;
     let desc = tool["description"].as_str().unwrap_or("");
     match desc.char_indices().nth(MAX_CHARS) {

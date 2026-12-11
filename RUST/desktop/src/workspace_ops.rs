@@ -485,6 +485,8 @@ pub fn reveal_in_os_explorer(workspace: &str, target: &str) -> Result<(), String
 const OPEN_BLOCKED_EXTENSIONS: &[&str] = &[
     "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "scr", "msi", "msp", "lnk", "url",
     "reg", "cpl", "dll", "jar", "pif", "gadget", "sh", "command", "app", "appimage", "desktop", "scf", "inf", "appref-ms",
+    // 연결 프로그램이 코드를 실행하거나 불러오는 형식(스크립트 호스트·콘솔·도움말·원격 접속·매크로 문서).
+    "py", "pyw", "ws", "wsc", "msc", "chm", "rdp", "xll", "docm", "xlsm", "pptm",
 ];
 
 /// 확장자 때문에 "프로그램으로 열기"를 거절해야 하는 파일인가.
@@ -521,7 +523,18 @@ pub fn open_with_default_program(workspace: &str, target: &str) -> Result<(), St
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let spawned = Command::new("xdg-open").arg(&clean).spawn();
     spawned
-        .map(|_| ())
+        .map(|child| {
+            // 거둬 가지 않으면 macOS/Linux 에서 열 때마다 좀비 프로세스가 남는다. 창 하나의 대기 스레드는 가볍다.
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut child = child;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            #[cfg(target_os = "windows")]
+            drop(child);
+        })
         .map_err(|e| tr!("기본 프로그램으로 열지 못했습니다: {e}", "Could not open it with the default program: {e}"))
 }
 
@@ -1257,7 +1270,7 @@ mod tests {
     /// "프로그램으로 열기": 실행 파일·스크립트·폴더·작업 폴더 밖·없는 파일은 프로그램을 띄우기 전에 거절한다.
     #[test]
     fn open_with_default_program_refuses_executables_folders_and_outside_paths() {
-        for name in ["a.exe", "b.BAT", "c.ps1", "d.js", "e.lnk", "f.msi", "g.vbs", "h.cmd"] {
+        for name in ["a.exe", "b.BAT", "c.ps1", "d.js", "e.lnk", "f.msi", "g.vbs", "h.cmd", "i.py", "j.chm"] {
             assert!(is_open_blocked(Path::new(name)), "{name}");
         }
         for name in ["a.txt", "b.pdf", "c.xlsx", "d.png", "noext", "e.md"] {
@@ -1273,6 +1286,10 @@ mod tests {
         assert!(open_with_default_program(w, "missing.txt").is_err());
         assert!(open_with_default_program(w, "sub").is_err(), "폴더는 이 방법으로 열지 않는다");
         assert!(open_with_default_program(w, "run.bat").is_err(), "스크립트는 열지 않는다");
+        for blocked in ["a.py", "a.PYW", "a.chm", "a.docm"] {
+            std::fs::write(ws.join(blocked), "x").unwrap();
+            assert!(open_with_default_program(w, blocked).is_err(), "{blocked} 는 열지 않는다");
+        }
         assert!(open_with_default_program(w, dir.join("outside.txt").to_str().unwrap()).is_err(), "작업 폴더 밖은 열지 않는다");
         let _ = std::fs::remove_dir_all(&dir);
     }
