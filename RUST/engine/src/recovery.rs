@@ -46,7 +46,10 @@ impl FailureKind {
         {
             return FailureKind::Permanent;
         }
-        if m.contains("429") || m.contains("rate limit") || m.contains("too many requests") || m.contains("503") {
+        if m.contains("429") || m.contains("rate limit") || m.contains("too many requests") || m.contains("503")
+            // plan2 P2-10: Anthropic 과부하(529 · overloaded_error)는 Permanent 로 떨어져 재시도 0회였다.
+            || m.contains("529") || m.contains("overloaded")
+        {
             return FailureKind::RateLimited;
         }
         if m.contains("timeout")
@@ -285,6 +288,7 @@ mod tests {
             FailureKind::Transient
         );
         assert_eq!(FailureKind::from_error("provider 429 Too Many Requests"), FailureKind::RateLimited);
+        assert_eq!(FailureKind::from_error("provider 529 (overloaded_error): Overloaded"), FailureKind::RateLimited);
         // 스트림 중간 끊김(reqwest 본문 디코드 오류)은 재시도 대상이다 — M-6 블랙박스에서 발견.
         assert_eq!(FailureKind::from_error("error decoding response body"), FailureKind::Transient);
         assert_eq!(FailureKind::from_error("HTTP 503 Service Unavailable"), FailureKind::RateLimited);

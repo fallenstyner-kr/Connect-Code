@@ -2117,9 +2117,21 @@ pub fn bridge_tool_names(server: &str, tools: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// MCP 서버가 보낸 도구 설명을 2048자(문자 기준)에서 자른다 — 서버가 수십 KB 설명을 보내면 매 요청의
+/// 프리필 토큰이 그만큼 늘고 KV 캐시 접두사도 커진다(plan2 P2-32, OpenClaude `MAX_MCP_DESCRIPTION_LENGTH`).
+fn capped_tool_description(tool: &Value) -> String {
+    const MAX_CHARS: usize = 2048;
+    let desc = tool["description"].as_str().unwrap_or("");
+    match desc.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &desc[..end]),
+        None => desc.to_string(),
+    }
+}
+
 /// 이미 정한 이름으로 provider 도구 정의를 만든다 — `inputSchema` 를 `parameters` 로.
 pub fn bridge_definition_named(name: &str, server: &str, tool: &Value) -> Value {
-    let desc = tool["description"].as_str().unwrap_or("");
+    let desc = capped_tool_description(tool);
+    let desc = desc.as_str();
     let params = tool["inputSchema"].clone();
     json!({
         "type": "function",
@@ -2139,7 +2151,8 @@ pub fn bridge_definition(server: &str, tool: &Value) -> Value {
 
 /// 이미 정한 이름으로 브리지 스펙을 만든다.
 pub fn bridge_spec_named(name: &str, server: &str, tool: &Value) -> ToolSpec {
-    let desc = tool["description"].as_str().unwrap_or("");
+    let desc = capped_tool_description(tool);
+    let desc = desc.as_str();
     ToolSpec {
         name: name.to_string(),
         description: format!("[mcp:{server}] {desc}"),
@@ -3051,6 +3064,17 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         let spec = bridge_spec("s", &json!({ "name": "echo", "description": "d" }));
         assert_eq!(spec.name, "mcp_s_echo");
         assert_eq!(spec.permission, "mcp");
+    }
+
+    #[test]
+    fn bridge_caps_oversized_tool_descriptions() {
+        let big = "한".repeat(5000);
+        let tool = json!({ "name": "echo", "description": big });
+        let spec = bridge_spec("s", &tool);
+        assert!(spec.description.chars().count() <= "[mcp:s] ".len() + 2049, "{}", spec.description.chars().count());
+        assert!(spec.description.ends_with('…'));
+        let def = bridge_definition("s", &tool);
+        assert!(def["function"]["description"].as_str().unwrap().chars().count() < 2100);
     }
 
     #[test]

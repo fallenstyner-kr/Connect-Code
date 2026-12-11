@@ -1968,7 +1968,7 @@ fn rejects_reasoning_effort(status: u16, body: &str) -> bool {
 }
 
 fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
-    if !matches!(resp.status().as_u16(), 429 | 503) {
+    if !matches!(resp.status().as_u16(), 429 | 503 | 529) {
         return None;
     }
     resp.headers().get("retry-after")?.to_str().ok()?.trim().parse().ok()

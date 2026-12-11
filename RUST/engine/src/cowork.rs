@@ -852,8 +852,8 @@ pub fn pdf_read(path: &Path) -> CoworkResult {
     CoworkResult::ok(json!({
         "path": path.to_string_lossy(),
         "pages": pages,
+        // plan2 P2-26: 같은 내용을 "lines" 배열로 또 싣던 것을 뺐다 — 매 호출 토큰이 두 배였다.
         "text": lines.join("\n"),
-        "lines": lines,
     }))
 }
 
@@ -1363,9 +1363,10 @@ mod tests {
         assert!(raw.contains("xref"));
         let r2 = pdf_read(&p);
         assert!(r2.ok, "{}", r2.message);
-        let lines = r2.value["lines"].as_array().unwrap();
-        assert!(lines.iter().any(|l| l.as_str().unwrap() == "hello"));
-        assert!(lines.iter().any(|l| l.as_str().unwrap() == "world"));
+        assert!(r2.value.get("lines").is_none(), "중복 필드는 싣지 않는다");
+        let lines: Vec<&str> = r2.value["text"].as_str().unwrap().lines().collect();
+        assert!(lines.iter().any(|l| *l == "hello"));
+        assert!(lines.iter().any(|l| *l == "world"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1428,9 +1429,9 @@ mod tests {
 
         let r = pdf_read(&p);
         assert!(r.ok, "{}", r.message);
-        let lines = r.value["lines"].as_array().unwrap();
+        let lines: Vec<&str> = r.value["text"].as_str().unwrap().lines().collect();
         assert!(
-            lines.iter().any(|l| l.as_str().unwrap().contains("Hello ASCII85 chain")),
+            lines.iter().any(|l| l.contains("Hello ASCII85 chain")),
             "ASCII85+Flate 체이닝된 본문을 읽어야 한다: {:?}",
             lines
         );
@@ -1460,7 +1461,7 @@ mod tests {
         assert!(!has(b"UniKS"));
         assert!(raw.len() < 600 * 1024, "필요한 글자만 넣는다: {} bytes", raw.len());
         let read = pdf_read(&p);
-        let got: Vec<&str> = read.value["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        let got: Vec<&str> = read.value["text"].as_str().unwrap().lines().collect();
         if cfg!(windows) {
             assert_eq!(got, lines.iter().map(|l| l.as_str().unwrap()).collect::<Vec<_>>());
         }

@@ -87,13 +87,29 @@ fn matcher_accepts(matcher: &str, tool: &str) -> bool {
         return true;
     }
     let names = [tool, claude_tool_alias(tool)];
-    match regex::RegexBuilder::new(&format!("^(?:{matcher})$"))
-        .case_insensitive(true)
-        .build()
-    {
-        Ok(re) => names.iter().any(|n| !n.is_empty() && re.is_match(n)),
-        Err(_) => names.iter().any(|n| n.eq_ignore_ascii_case(matcher)),
+    match compiled_matcher(matcher) {
+        Some(re) => names.iter().any(|n| !n.is_empty() && re.is_match(n)),
+        None => names.iter().any(|n| n.eq_ignore_ascii_case(matcher)),
     }
+}
+
+/// matcher 정규식을 한 번만 컴파일해 둔다(plan2 P2-31) — 도구 호출마다 같은 식을 다시 컴파일하던 것을 없앤다.
+/// 잘못된 식은 `None` 으로 기억해 매번 실패를 다시 겪지 않는다. matcher 는 설정 파일에서 온 소수라 크기는 작지만,
+/// 설정을 계속 바꾸는 장기 데몬을 위해 상한을 두고 넘으면 비운다.
+fn compiled_matcher(matcher: &str) -> Option<regex::Regex> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<regex::Regex>>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache
+        .entry(matcher.to_string())
+        .or_insert_with(|| {
+            regex::RegexBuilder::new(&format!("^(?:{matcher})$")).case_insensitive(true).build().ok()
+        })
+        .clone()
 }
 
 /// Claude Code 표기를 내부 이름으로.
@@ -289,6 +305,11 @@ impl HookExecutor {
 
     pub fn new(hooks: Vec<HookDef>) -> Self {
         HookExecutor { hooks, parse_errors: Vec::new() }
+    }
+
+    /// 이 이벤트에 등록된 훅이 하나라도 있는가 — 훅이 없을 때 페이로드(큰 도구 입력 복제)를 만들지 않으려는 가드.
+    pub fn has_event(&self, event: &str) -> bool {
+        self.hooks.iter().any(|h| h.event == event)
     }
 
     /// 이번 이벤트에 해당하는 훅. `tool` 은 도구 이벤트에서만 준다.
@@ -1205,6 +1226,19 @@ pub fn todo_continuation(todos: &[Value]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn matcher_cache_keeps_matching_behavior_and_has_event_guards() {
+        assert!(matcher_accepts("Bash|Write", "bash"));
+        assert!(matcher_accepts("Bash|Write", "write_file"));
+        assert!(!matcher_accepts("Bash|Write", "read_file"));
+        // 컴파일되지 않는 식은 이름 비교로 폴백하고, 두 번째 호출도 같은 답을 낸다.
+        assert!(matcher_accepts("(", "("));
+        assert!(matcher_accepts("(", "("));
+        let ex = HookExecutor::new(vec![HookDef { event: PRE_TOOL_USE.into(), command: "x".into(), ..Default::default() }]);
+        assert!(ex.has_event(PRE_TOOL_USE));
+        assert!(!ex.has_event(POST_TOOL_USE));
+    }
+
     use super::*;
 
     #[test]

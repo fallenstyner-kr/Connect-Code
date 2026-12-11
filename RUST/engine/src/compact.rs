@@ -57,6 +57,9 @@ pub fn estimate_tools_tokens(tools: &[Value]) -> u64 {
     tools.iter().map(|t| count_value_tokens(t) + 4).sum()
 }
 
+/// 이미지·문서 블록의 고정 토큰 추정(plan2 P2-17).
+const IMAGE_BLOCK_TOKENS: u64 = 2_000;
+
 /// qwen-code 비교조사(2026-12-05, plan/03 §3.4) — `estimate_tokens(&v.to_string())`는 메시지
 /// 하나를 추정할 때마다 전체를 JSON 문자열로 완전히 재직렬화(힙 할당)했다. 한 턴에 6회 이상
 /// (`total_tokens`/`estimate_tools_tokens` 호출 다수) 불리고, 압축 Stage 3(`shrink_oversized_entries`)
@@ -69,8 +72,16 @@ pub fn count_value_tokens(v: &Value) -> u64 {
         Value::Null => 1,
         Value::Bool(_) => 1,
         Value::Number(_) => 2,
+        Value::String(s) if s.starts_with("data:") && s.contains(";base64,") => IMAGE_BLOCK_TOKENS,
         Value::String(s) => estimate_tokens(s) + 1,
         Value::Array(arr) => 1 + arr.iter().map(count_value_tokens).sum::<u64>(),
+        // plan2 P2-17: Base64 이미지·문서 블록은 문자열 길이로 세면 1MB 가 25만 토큰이 되어 한 턴 만에
+        // 압축이 걸린다. 비전 입력은 실제로 수천 토큰이므로 고정값으로 센다.
+        Value::Object(map)
+            if matches!(map.get("type").and_then(Value::as_str), Some("image" | "image_url" | "document" | "input_image")) =>
+        {
+            IMAGE_BLOCK_TOKENS
+        }
         Value::Object(map) => {
             1 + map
                 .iter()
@@ -2013,6 +2024,17 @@ mod tests {
             ratio > 0.5 && ratio < 2.0,
             "제로-할당 추정({direct})이 전체 직렬화 추정({via_serialize})과 자릿수가 다르다"
         );
+    }
+
+    #[test]
+    fn base64_media_blocks_count_as_a_flat_estimate() {
+        let b64 = "A".repeat(1_000_000);
+        let anthropic = json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": b64 } });
+        let openai = json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } });
+        assert_eq!(count_value_tokens(&anthropic), IMAGE_BLOCK_TOKENS);
+        assert_eq!(count_value_tokens(&openai), IMAGE_BLOCK_TOKENS);
+        let stray = json!({ "output": format!("data:image/png;base64,{b64}") });
+        assert!(count_value_tokens(&stray) < 3_000);
     }
 
     #[test]

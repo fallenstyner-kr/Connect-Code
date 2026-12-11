@@ -7,6 +7,35 @@
 //! "읽기 전용"이라고 답하면 데이터가 날아갈 수 있고, 잘못 "쓰기 가능"이라고 답하면 그냥
 //! 최적화 기회(병렬 실행/스냅샷 스킵) 하나를 놓치는 것뿐이다.
 
+/// 따옴표로 감싼 리터럴 안의 구문 문자(`> < ( ) { } | ; & $` 와 개행)를 `_` 로 바꾸고 따옴표 자체는 걷어낸다
+/// (plan2 P2-21) — `rg 'fn foo()' src/`·`git log --format='%h %s'` 가 변이 명령으로 오판되지 않게 하되,
+/// 따옴표를 걷어내므로 `find . '-delete'` 같은 따옴표 친 플래그는 플래그 검사에 그대로 걸린다.
+/// 판별이 애매하면 `None`(= 쓰기 가능으로 간주): 닫히지 않은 따옴표, 따옴표 앞 백슬래시, 큰따옴표 안의
+/// 백슬래시·`$(`·`${`·백틱(POSIX 와 PowerShell 의 이스케이프 규칙이 달라 같은 문자열이 다르게 읽힌다).
+fn mask_quoted_literals(cmd: &str) -> Option<String> {
+    let mut out = String::with_capacity(cmd.len());
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                loop {
+                    let Some(n) = chars.next() else { return None };
+                    if n == c {
+                        break;
+                    }
+                    if c == '"' && (n == '\\' || n == '`' || (n == '$' && matches!(chars.peek(), Some('(' | '{')))) {
+                        return None;
+                    }
+                    out.push(if "<>(){}|;&$\n\r".contains(n) { '_' } else { n });
+                }
+            }
+            '\\' if matches!(chars.peek(), Some('\'' | '"')) => return None,
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
 /// 리다이렉션/명령치환/서브셸처럼 명령 문자열만 봐서는 안전을 보장할 수 없는 구문이 있는가.
 fn has_unsafe_syntax(cmd: &str) -> bool {
     // 작은따옴표로 감싼 리터럴 안의 특수문자는(예: `grep '>' file.txt`) 오탐을 부르지만,
@@ -70,6 +99,10 @@ fn is_segment_readonly(seg: &str) -> bool {
     let Some(cmd) = tokens.first().copied() else {
         return false;
     };
+    // UNC 경로(`\\server\share`)는 읽기만 해도 원격 서버로 인증 정보가 나간다.
+    if tokens.iter().skip(1).any(|t| t.starts_with("\\\\")) {
+        return false;
+    }
     // 경로가 섞인 호출(`./rg`, `/usr/bin/cat`)은 마지막 구성요소만 본다.
     let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
     let base_lower = base.to_ascii_lowercase();
@@ -78,7 +111,19 @@ fn is_segment_readonly(seg: &str) -> bool {
         | "echo" | "printenv" | "basename" | "dirname" | "stat" | "file" | "whoami" | "hostname" => true,
         // `env <cmd>` 는 임의 명령 실행기 — 인자 없이 환경 출력만 허용.
         "env" => tokens.len() == 1,
-        "rg" | "grep" | "findstr" => !has_mutating_flag(&tokens),
+        // `rg --pre CMD` 는 파일마다 임의 명령을 실행한다.
+        "rg" => !has_mutating_flag(&tokens) && !tokens.iter().any(|t| *t == "--pre" || t.starts_with("--pre=")),
+        "grep" | "findstr" => !has_mutating_flag(&tokens),
+        // plan2 P2-21: 파이프에서 흔한 읽기 전용 필터·조회 명령. 출력 파일을 받는 형태는 거른다.
+        "cut" | "tr" | "diff" | "jq" | "du" => true,
+        "sort" => !tokens.iter().skip(1).any(|t| *t == "-o" || t.starts_with("--output") || (t.starts_with("-o") && !t.starts_with("--"))),
+        "tree" => !tokens.iter().skip(1).any(|t| *t == "-o"),
+        // `uniq [입력 [출력]]` — 위치 인자가 둘이면 두 번째가 출력 파일이다.
+        "uniq" => tokens.iter().skip(1).filter(|t| !t.starts_with('-')).count() <= 1,
+        // PowerShell 읽기 전용 cmdlet(별칭 포함). 스크립트 블록·호출 연산자·치환은 위에서 이미 걸러진다.
+        "get-childitem" | "gci" | "get-content" | "gc" | "select-string" | "sls" | "select-object" | "select"
+        | "measure-object" | "measure" | "test-path" | "get-location" | "gl" | "sort-object" | "format-table"
+        | "ft" | "format-list" | "fl" | "get-item" | "get-itemproperty" | "where-object" | "where" => true,
         "find" => !tokens.iter().any(|t| {
             matches!(
                 *t,
@@ -93,7 +138,11 @@ fn is_segment_readonly(seg: &str) -> bool {
                     || t.starts_with("--output")
                     || *t == "-o"
             });
-            matches!(sub, "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "describe" | "remote" | "config")
+            matches!(
+                sub,
+                "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "describe" | "remote" | "config" | "blame"
+                    | "ls-files" | "ls-tree" | "rev-list" | "merge-base" | "tag" | "stash"
+            )
                 && !has_mutating_flag(&tokens)
                 && !has_write_git_opt
                 // `git branch` 는 `--list` 만 허용하고 변이 플래그(`-m`/`-M`/`-c`/`-C`/`-d`/`-D`) 차단.
@@ -104,6 +153,9 @@ fn is_segment_readonly(seg: &str) -> bool {
                 && (sub != "remote"
                     || tokens.get(2).copied().map(|a| matches!(a, "-v" | "--verbose" | "show")).unwrap_or(true))
                 // `git config`은 값 설정도 하므로 `--get`/`--list`가 있을 때만 읽기 전용.
+                // `git tag` 는 `-l/--list` 만, `git stash` 는 `list` 만(그 외는 태그·스태시를 만든다).
+                && (sub != "tag" || (tokens.iter().any(|t| matches!(*t, "-l" | "--list")) && !tokens.iter().any(|t| matches!(*t, "-d" | "-a" | "-s" | "-m" | "-u"))))
+                && (sub != "stash" || tokens.get(2).copied() == Some("list"))
                 && (sub != "config" || tokens.iter().any(|t| matches!(*t, "--get" | "--list" | "--get-all")))
         }
         // `cargo check` 는 build.rs/proc-macro 를 실행하고 target/ 을 변경하므로 읽기 전용에서 제외.
@@ -126,6 +178,10 @@ pub fn is_shell_command_readonly(cmd: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
+    let Some(masked) = mask_quoted_literals(trimmed) else {
+        return false;
+    };
+    let trimmed = masked.as_str();
     if has_unsafe_syntax(trimmed) {
         return false;
     }
@@ -181,6 +237,46 @@ mod tests {
         assert!(!is_shell_command_readonly("git branch")); // --list 없으면 새 브랜치 생성 가능
         assert!(!is_shell_command_readonly("git config user.name bob"));
         assert!(is_shell_command_readonly("git config --get user.name"));
+    }
+
+    #[test]
+    fn quoted_literals_do_not_trip_the_syntax_guard() {
+        assert!(is_shell_command_readonly("rg 'fn foo()' src/"));
+        assert!(is_shell_command_readonly("git log --format='%h (%s)' -n 5"));
+        assert!(is_shell_command_readonly("Select-String \"a > b\" notes.txt"));
+        assert!(is_shell_command_readonly("grep \"a|b;c\" f.txt | wc -l"));
+        // 따옴표 밖의 구문은 여전히 막는다.
+        assert!(!is_shell_command_readonly("rg 'x' > out.txt"));
+        assert!(!is_shell_command_readonly("echo 'a' ; rm b"));
+        // 따옴표를 친 위험 플래그도 걸린다.
+        assert!(!is_shell_command_readonly("find . '-delete'"));
+        assert!(!is_shell_command_readonly("rg --pre 'sh' x"));
+        // 판별이 애매하면 거절한다.
+        assert!(!is_shell_command_readonly("echo 'unterminated"));
+        assert!(!is_shell_command_readonly("echo \"$(rm -rf x)\""));
+        assert!(!is_shell_command_readonly("echo \"`rm x`\""));
+        assert!(!is_shell_command_readonly("echo \"a\\\" ; rm x ; echo \" "));
+        assert!(!is_shell_command_readonly("echo \\'a ; rm x ; echo b\\'"));
+    }
+
+    #[test]
+    fn powershell_and_extra_posix_readers() {
+        assert!(is_shell_command_readonly("Get-ChildItem -Recurse RUST | Select-Object -First 10"));
+        assert!(is_shell_command_readonly("Get-Content a.txt | Measure-Object -Line"));
+        assert!(is_shell_command_readonly("gci . | Where-Object Name -like '*.rs' | Sort-Object Length"));
+        assert!(!is_shell_command_readonly("Get-Content a | Set-Content b"));
+        assert!(!is_shell_command_readonly("Get-Content a | Out-File b"));
+        assert!(!is_shell_command_readonly("Get-ChildItem | Where-Object { rm $_ }"));
+        assert!(!is_shell_command_readonly("Get-Content \\\\host\\share\\f.txt"));
+        assert!(is_shell_command_readonly("git ls-files | sort | uniq -c"));
+        assert!(!is_shell_command_readonly("sort -o out.txt in.txt"));
+        assert!(!is_shell_command_readonly("uniq in.txt out.txt"));
+        assert!(is_shell_command_readonly("git blame src/main.rs"));
+        assert!(is_shell_command_readonly("git stash list"));
+        assert!(!is_shell_command_readonly("git stash"));
+        assert!(is_shell_command_readonly("git tag --list"));
+        assert!(!is_shell_command_readonly("git tag v1"));
+        assert!(!is_shell_command_readonly("git tag -d v1 -l"));
     }
 
     #[test]

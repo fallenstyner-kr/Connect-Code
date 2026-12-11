@@ -29,7 +29,7 @@ use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -330,7 +330,8 @@ fn run_harness(ctx: &Ctx) {
         // 즉시 다시 깨워 CPU 1코어를 100% 점유하는 busy-spin이다. `WaitUntil`은 실제
         // 이벤트(IPC/Eval 응답 등)가 오면 그 즉시 깨어나고, 없으면 25ms마다만 깨어나
         // 시나리오 타이밍에 영향 없이 CPU 점유율만 낮춘다.
-        *cf = ControlFlow::WaitUntil(std::time::Instant::now() + std::time::Duration::from_millis(25));
+        // plan/18 E-5: `UserEvent`(프록시) 와 WebView2 메시지가 오면 깨어나므로 주기 깨움이 필요 없다.
+        *cf = ControlFlow::Wait;
         match event {
             Event::UserEvent(Cmd::Eval(js, reply)) => {
                 // 결과를 콜백에서 바로 보낸다. 여기서 블록하면 WebView2 메시지 루프가
@@ -543,7 +544,15 @@ fn wait_for_dom_alive(
         if !v.trim().is_empty() && v != "null" {
             return v;
         }
-        if exited_at.is_none() && child.exit_code().is_some() {
+        // 엔진이 끝났고 마지막 출력까지 화면에 닿았으면 더 기다려도 달라질 것이 없다 — 한 번 더 보고 포기한다.
+        if child.exit_code().is_some() {
+            if exited_at.is_some() {
+                break;
+            }
+            if child.wait_drained(Duration::from_secs(3)) {
+                exited_at = Some(Instant::now());
+                continue;
+            }
             exited_at = Some(Instant::now());
         }
         if exited_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
@@ -618,10 +627,19 @@ fn start_engine(
         });
     }
 
-    if let Some(stdout) = child.stdout.take() {
+    let drained: Drained = Arc::new((Mutex::new(false), Condvar::new()));
+    let stdout = child.stdout.take();
+    if stdout.is_none() {
+        // 읽을 파이프가 없으면 신호를 올릴 스레드도 없다 — 이미 다 읽은 것으로 둔다.
+        *lock(&drained.0) = true;
+    }
+    if let Some(stdout) = stdout {
         let proxy = proxy.clone();
         let tail = stderr_tail.clone();
+        let drained = drained.clone();
         thread::spawn(move || {
+            // 끝(EOF·오류)에 이르면 — 마지막 줄이 화면에 반영된 뒤 — 신호를 올린다.
+            let _signal = DrainSignal(drained);
             let mut reader = std::io::BufReader::new(stdout);
             let mut buf: Vec<u8> = Vec::new();
             loop {
@@ -652,7 +670,7 @@ fn start_engine(
             }
         });
     }
-    Ok(ChildGuard { child: Some(child), stderr_tail })
+    Ok(ChildGuard { child: Some(child), stderr_tail, drained })
 }
 
 /// stderr 꼬리 — 최근 20줄, 줄마다 300자까지.
@@ -670,6 +688,19 @@ fn push_tail(tail: &mut VecDeque<String>, line: String) {
 struct ChildGuard {
     child: Option<std::process::Child>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    drained: Drained,
+}
+
+/// 엔진 stdout 을 끝까지 읽어 웹뷰에 반영했는가 — 고정 `sleep` 대신 이 신호를 기다린다.
+type Drained = Arc<(Mutex<bool>, Condvar)>;
+
+/// 리더 스레드가 어떤 경로로 끝나든(EOF·오류·패닉) 신호를 올린다.
+struct DrainSignal(Drained);
+impl Drop for DrainSignal {
+    fn drop(&mut self) {
+        *lock(&self.0 .0) = true;
+        self.0 .1.notify_all();
+    }
 }
 
 impl ChildGuard {
@@ -683,6 +714,15 @@ impl ChildGuard {
             Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
             _ => None,
         }
+    }
+
+    /// 엔진 stdout 의 마지막 줄까지 웹뷰에 반영될 때까지 기다린다. 한도 안에 못 끝나면 `false`
+    /// (엔진이 띄운 하위 프로세스가 파이프를 잡고 있을 때) — 호출자는 그래도 진행한다.
+    fn wait_drained(&self, timeout: Duration) -> bool {
+        let (flag, cv) = &*self.drained;
+        let guard = lock(flag);
+        let (guard, _) = cv.wait_timeout_while(guard, timeout, |done| !*done).unwrap_or_else(|e| e.into_inner());
+        *guard
     }
 
     /// 실패 사유로 붙일 엔진 상태 — 종료 코드(또는 실행 중)와 stderr 끝부분.
@@ -1264,7 +1304,8 @@ fn test_stop_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
     );
     println!("       중지 후 종료까지: {elapsed}ms");
 
-    thread::sleep(Duration::from_millis(1500));
+    // 엔진 마지막 출력이 화면에 닿은 뒤(고정 대기 대신)에 본다.
+    child.wait_drained(Duration::from_secs(2));
     let card_state = eval(
         ctx,
         proxy,
@@ -1345,8 +1386,8 @@ fn test_deny_button(ctx: &Ctx, proxy: &EventLoopProxy<Cmd>) -> u32 {
     answer_permission(ctx, &decision, &mut failed);
 
     failed += finish_run("deny run exited cleanly", &mut child, Some(0));
-    // 엔진 마지막 출력이 화면에 닿을 시간을 준 뒤 본다.
-    thread::sleep(Duration::from_millis(1000));
+    // 엔진 마지막 출력이 화면에 닿은 뒤 본다.
+    child.wait_drained(Duration::from_secs(2));
     let ran = eval(ctx, proxy, ANY_TOOL_EXIT_SCRIPT);
     check(&mut failed, "denied tool did not run", ran == "none", Some(ran));
     failed
@@ -1499,6 +1540,22 @@ fn answer_permission(ctx: &Ctx, decision: &Value, failed: &mut u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_drained_returns_when_the_reader_signals_and_times_out_otherwise() {
+        let drained: Drained = Arc::new((Mutex::new(false), Condvar::new()));
+        let guard = ChildGuard { child: None, stderr_tail: Arc::new(Mutex::new(VecDeque::new())), drained: drained.clone() };
+        assert!(!guard.wait_drained(Duration::from_millis(30)), "신호 전에는 한도까지 기다리고 false");
+        let signal = DrainSignal(drained);
+        let t = Instant::now();
+        let h = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(signal);
+        });
+        assert!(guard.wait_drained(Duration::from_secs(5)));
+        assert!(t.elapsed() < Duration::from_secs(2), "신호 즉시 깨어난다");
+        h.join().unwrap();
+    }
 
     #[test]
     fn decode_eval_unescapes_json_strings_and_keeps_other_values() {

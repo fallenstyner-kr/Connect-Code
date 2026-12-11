@@ -13,6 +13,7 @@ pub mod ast_grep;
 pub mod background;
 pub mod brain;
 pub mod brain_vec;
+pub mod cache_break;
 pub mod bundled_skills;
 pub mod claude_compat;
 pub mod compact;

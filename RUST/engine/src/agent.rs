@@ -522,6 +522,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // qwen-code 비교조사(2026-12-05, plan/03 §3.3 2번) — 이 데몬 세션 전체의 프롬프트 캐시
     // 적중 누적 통계(턴 경계마다 리셋되지 않는다, `--daemon` 재시작 루프 전체에 걸쳐 유지).
     let mut session_cache_stats = crate::provider::PromptCacheStats::new();
+    let mut cache_break = crate::cache_break::PromptCacheBreakDetector::new();
 
     // 시스템 프롬프트 (L-12 · QA14-01 · plan/03 §3.1) — 정적 프리픽스를 한 번만 조립해
     // 세션 도중 `history[0]` 변이 없이 KV-캐시 안정성을 유지한다.
@@ -2212,6 +2213,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 trace.step("smart-router", &d.reason, iterations);
             }
+            cache_break.record(&history, &tools_schema, provider.model());
             // provider.chat() — transient 에러는 재시도(RecoveryLedger).
             let mut attempt = 0u32;
             note_progress(&session_file, &history, saved_cursor);
@@ -2478,6 +2480,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 usage_cached_input_tokens = turn.cached_input_tokens;
                 usage_cache_creation_tokens = turn.cache_creation_input_tokens;
                 session_cache_stats.record(turn.input_tokens, turn.cached_input_tokens);
+                if let Some(reason) = cache_break.check(turn.cached_input_tokens, std::time::Instant::now()) {
+                    // plan2 P2-14: 캐시 적중이 갑자기 줄면 원인을 추적 기록에 남긴다(화면 경고는 디버그 때만).
+                    trace.step("cache-break", &reason, iterations);
+                    if std::env::var_os("CONNECT_CODE_DEBUG_CACHE").is_some() {
+                        renderer.event(&json!({ "type": "userMessage", "event": { "message": format!("prompt cache break: {reason}"), "level": "warning" } }));
+                    }
+                }
                 token_anchor = Some((history.len(), turn.input_tokens.saturating_add(turn.output_tokens)));
                 token_calibration.observe(
                     raw_req_est,
@@ -3498,7 +3507,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         &hooks,
                         crate::hooks::PRE_TOOL_USE,
                         Some(&tc.name),
-                        &json!({ "tool": tc.name, "input": input }),
+                        // 훅이 없으면 큰 도구 입력(write_file 본문 등)을 복제하지 않는다.
+                        &if hooks.has_event(crate::hooks::PRE_TOOL_USE) { json!({ "tool": tc.name, "input": input }) } else { Value::Null },
                         &cancel_rx,
                         &mut queue,
                         &cancel_tx,
