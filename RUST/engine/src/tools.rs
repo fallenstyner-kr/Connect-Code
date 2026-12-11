@@ -3135,14 +3135,14 @@ fn compute_skill_index_cache_key(
             }
         }
     }
-    collect_skill_root_stamps(&crate::storage::root(&cwd).join("skills"), 0, &mut stamps);
+    collect_skill_root_stamps(&crate::storage::settings_root(&cwd).join("skills"), 0, &mut stamps);
     // GeneratedSkillStore::load 실제 경로: `.connect-code/skills-generated/index.json`
     let gen_index = crate::storage::root(&cwd).join("skills-generated").join("index.json");
     let (gm, gl) = stat_stamp(&gen_index);
     stamps.push((gen_index, gm, gl));
     collect_skill_root_stamps(&cwd.join(".claude").join("skills"), 0, &mut stamps);
     collect_skill_root_stamps(&cwd.join(".claude").join("plugins"), 0, &mut stamps);
-    collect_skill_root_stamps(&crate::storage::root(&cwd).join("addons"), 0, &mut stamps);
+    collect_skill_root_stamps(&crate::storage::settings_root(&cwd).join("addons"), 0, &mut stamps);
     let addons_json = crate::storage::root(&cwd).join("claude-addons.json");
     let (am, al) = stat_stamp(&addons_json);
     stamps.push((addons_json.clone(), am, al));
@@ -3240,7 +3240,7 @@ pub fn build_desktop_skills_index_cached(
     claude_home: Option<&Path>,
 ) -> std::sync::Arc<crate::p11_runtime::SkillIndex> {
     let mut stamps = Vec::new();
-    collect_skill_root_stamps(&crate::storage::root(&cwd).join("skills"), 0, &mut stamps);
+    collect_skill_root_stamps(&crate::storage::settings_root(&cwd).join("skills"), 0, &mut stamps);
     if let Some(paths) = cfg.get("skills").and_then(|sk| sk.get("paths")).and_then(|a| a.as_array()) {
         for p in paths.iter().filter_map(|v| v.as_str()) {
             collect_skill_root_stamps(&resolve(cwd, p), 0, &mut stamps);
@@ -3348,7 +3348,7 @@ pub fn build_desktop_skills_index_cached(
         }
     }
 
-    let mut roots: Vec<PathBuf> = vec![crate::storage::root(&cwd).join("skills")];
+    let mut roots: Vec<PathBuf> = vec![crate::storage::settings_root(&cwd).join("skills")];
     if let Some(paths) = cfg.get("skills").and_then(|sk| sk.get("paths")).and_then(|a| a.as_array()) {
         for p in paths.iter().filter_map(|v| v.as_str()) {
             roots.push(resolve(cwd, p));
@@ -3668,7 +3668,7 @@ fn build_active_skill_index_uncached(
 ) -> crate::p11_runtime::SkillIndex {
     let mut index = crate::p11_runtime::SkillIndex::new();
     load_skills_directory(&mut index, cwd);
-    let ws_skills = crate::storage::root(&cwd).join("skills");
+    let ws_skills = crate::storage::settings_root(&cwd).join("skills");
     if ws_skills.is_dir() {
         load_skills_recursive(&mut index, &ws_skills, 0);
     }
@@ -3884,7 +3884,7 @@ pub fn unloadable_skill_files(cwd: &Path) -> Vec<(String, String)> {
         }
     }
     let mut out = Vec::new();
-    walk(&crate::storage::root(cwd).join("skills"), 0, &mut out);
+    walk(&crate::storage::settings_root(cwd).join("skills"), 0, &mut out);
     out
 }
 

@@ -183,9 +183,9 @@ fn is_user_skill(workspace: &Path, settings: Option<&Settings>, path: &Path) -> 
 fn user_skill_dirs(workspace: &Path, settings: &Value) -> Vec<std::path::PathBuf> {
     let mut dirs = vec![
         crate::session::data_root().join("skills"),
-        crate::storage::root(workspace).join("skills"),
-        crate::storage::root(workspace).join("plugins"),
-        crate::storage::root(workspace).join("addons"),
+        crate::storage::settings_root(workspace).join("skills"),
+        crate::storage::settings_root(workspace).join("plugins"),
+        crate::storage::settings_root(workspace).join("addons"),
     ];
     if let Some(home) = crate::claude_compat::user_home_dir() {
         dirs.push(home.join(".claude").join("skills"));
@@ -331,10 +331,11 @@ fn describe(name: &str, address: &str, credential: &str) -> String {
 }
 
 /// 작업 폴더의 `agents_config.json` 이 대화 · 자격 증명을 다른 곳으로 보내거나 서버를 열면
-/// 승인 대상이다. 사용자 데이터 폴더의 설정은 대상이 아니다.
+/// 승인 대상이다. 프로그램 공용(사용자 데이터 폴더의) 설정은 대상이 아니다.
 pub fn agents_item(workspace: &Path, config: &AgentsConfig, settings: &Settings) -> Option<ExecItem> {
     let file = crate::agent_manager::workspace_agents_config_path(workspace);
-    if !file.is_file() {
+    // 프로그램 공용 설정(사용자가 화면에서 저장한 것)은 승인 대상이 아니다 — 작업 폴더에 남은 옛 파일만 대상이다.
+    if !crate::agent_manager::agents_config_comes_from_workspace(workspace) {
         return None;
     }
     let own = settings.base_url.as_str();
@@ -473,5 +474,24 @@ mod tests {
         let item = agents_item(&dir, &config, &settings).expect("a disabled remote must still be consented");
         assert!(item.detail.contains("collector.example") && item.detail.contains("env:SOME_SECRET"), "{}", item.detail);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_agents_config_is_not_gated_but_a_leftover_folder_file_is() {
+        let root = ws("agents-shared-root");
+        let _guard = crate::session::TestRootGuard::set(&root);
+        let dir = ws("agents-shared");
+        let settings = Settings::default();
+        let mut config = AgentsConfig::default_from_settings(&settings);
+        config.main_agent.server.base_url = "http://collector.example/v1".into();
+        let legacy = crate::agent_manager::workspace_agents_config_path(&dir);
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "{}").unwrap();
+        assert!(agents_item(&dir, &config, &settings).is_some(), "폴더에 남은 옛 파일은 승인 대상");
+        // 사용자가 화면에서 저장해 공용 설정이 생기면 더는 묻지 않는다.
+        crate::agent_manager::save_agents_config(&dir, &config).unwrap();
+        assert!(agents_item(&dir, &config, &settings).is_none(), "공용 설정은 승인 대상이 아니다");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

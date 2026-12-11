@@ -132,10 +132,14 @@ impl HookExecutor {
         let mut ex = HookExecutor { hooks: Vec::new(), parse_errors: Vec::new() };
         let ws = HookOrigin::Workspace;
         ex.collect_hooks_file(&crate::storage::root(&workspace).join("hooks.json"), ws, None);
+        // 프로그램 공용 훅 — 사용자가 직접 둔 파일이라 사용자 출처(승인 대상 아님). 모델은 이 경로에 쓸 수 없다(`USER_STATE_FILES`).
+        if crate::storage::settings_are_shared(workspace) {
+            ex.collect_hooks_file(&crate::storage::settings_root(workspace).join("hooks.json"), HookOrigin::User, None);
+        }
         ex.collect_hooks_file(&workspace.join(".claude").join("hooks.json"), ws, None);
         ex.collect_settings_hooks(&workspace.join(".claude").join("settings.json"), ws, None);
         ex.collect_settings_hooks(&workspace.join(".claude").join("settings.local.json"), ws, None);
-        if let Ok(entries) = std::fs::read_dir(crate::storage::root(&workspace).join("plugins")) {
+        if let Ok(entries) = std::fs::read_dir(crate::storage::settings_root(&workspace).join("plugins")) {
             let mut dirs: Vec<PathBuf> =
                 entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
@@ -1518,6 +1522,28 @@ mod tests {
             "expected workspace plugin.json PreToolUse hook to load"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 프로그램 공용 `hooks.json`(데이터 루트)은 모든 작업 폴더에서 읽히고 사용자 출처(승인 대상 아님)다.
+    #[test]
+    fn shared_hooks_json_applies_to_every_workspace_as_user_origin() {
+        let shared = std::env::temp_dir().join(format!("connect-shared-hooks-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&shared).unwrap();
+        let _guard = crate::session::TestRootGuard::set(&shared);
+        std::fs::write(
+            shared.join("hooks.json"),
+            r#"[{"event":"PreToolUse","matcher":"bash","command":"echo shared-ok"}]"#,
+        )
+        .unwrap();
+        for tag in ["a", "b"] {
+            let dir = std::env::temp_dir().join(format!("connect-shared-hooks-ws-{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let ex = HookExecutor::load(&dir);
+            let hook = ex.hooks.iter().find(|h| h.command.contains("shared-ok")).expect("공용 훅이 읽혀야 한다");
+            assert_eq!(hook.origin, HookOrigin::User);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let _ = std::fs::remove_dir_all(&shared);
     }
 
     #[test]

@@ -895,7 +895,7 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
         "get" => {
             let (cfg, load_warning) = agent_manager::load_agents_config_with_warning(&cwd, settings.as_ref());
             let skills = agent_manager::discover_available_skills(&cwd, settings.as_ref());
-            let path = agent_manager::workspace_agents_config_path(&cwd);
+            let path = agent_manager::primary_agents_config_path(&cwd);
             let agent_cards = agent_manager::build_all_agent_cards(&cfg);
             let recent_a2a = connect_engine::a2a::read_recent_a2a_tasks(25);
             println!(

@@ -224,7 +224,48 @@ pub fn expand_placeholders(input: &str, plugin_root: Option<&Path>, workspace_ro
 // ---------------------------------------------------------------- 등록 저장소
 
 pub fn registry_file_path(cwd: &Path) -> PathBuf {
-    crate::storage::path(cwd, REGISTRY_FILE)
+    crate::storage::settings_root(cwd).join(REGISTRY_FILE)
+}
+
+/// 작업 폴더별로 저장돼 있던 애드온 등록 목록을 공용 목록에 합친다(공용에 없는 항목만 더한다). 상대 경로는 그 작업 폴더 기준으로
+/// 절대 경로로 바꿔 옮긴다. 원본 파일은 건드리지 않는다.
+pub fn merge_registry_into_shared(workspace: &Path, ws_file: &Path, shared_file: &Path) {
+    let Ok(raw) = std::fs::read_to_string(ws_file) else { return };
+    let Ok(ws_reg) = serde_json::from_str::<AddonRegistryFile>(raw.trim_start_matches('\u{feff}')) else { return };
+    let mut shared: AddonRegistryFile = std::fs::read_to_string(shared_file)
+        .ok()
+        .and_then(|r| serde_json::from_str(r.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default();
+    let mut changed = false;
+    for mut entry in ws_reg.entries {
+        let abs = crate::tools::resolve(workspace, &entry.path);
+        entry.path = abs.to_string_lossy().into_owned();
+        let same = |e: &RegisteredAddonEntry| e.kind == entry.kind && e.path.eq_ignore_ascii_case(&entry.path);
+        if !shared.entries.iter().any(same) {
+            shared.entries.push(entry);
+            changed = true;
+        }
+    }
+    for server in ws_reg.mcp_servers {
+        if !shared.mcp_servers.iter().any(|s| s.name == server.name) {
+            shared.mcp_servers.push(server);
+            changed = true;
+        }
+    }
+    for plugin in ws_reg.disabled_plugins {
+        if !shared.disabled_plugins.contains(&plugin) {
+            shared.disabled_plugins.push(plugin);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Some(parent) = shared_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(body) = serde_json::to_string_pretty(&shared) {
+            let _ = crate::storage::atomic_write(shared_file, body.as_bytes());
+        }
+    }
 }
 
 pub fn load_registry(cwd: &Path) -> AddonRegistryFile {
@@ -1184,7 +1225,7 @@ pub fn discover_all_claude_addons_scoped(
     }
 
     // 3. 워크스페이스 애드온/플러그인 디렉터리들.
-    let store = crate::storage::root(cwd);
+    let store = crate::storage::settings_root(cwd);
     for (base, label) in [
         (cwd.join(".claude/plugins"), "workspace-.claude/plugins"),
         (store.join("addons"), "workspace-addons"),

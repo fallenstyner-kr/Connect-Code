@@ -6915,6 +6915,7 @@ pub(crate) fn append_dedup_overlap(acc: &mut String, piece: &str) {
 struct DaemonReloadStamp {
     config: (Option<u128>, u64),
     hooks: (Option<u128>, u64),
+    shared_hooks: (Option<u128>, u64),
     undo: (Option<u128>, u64),
     trust: (Option<u128>, u64),
     exec_trust: (Option<u128>, u64),
@@ -6948,6 +6949,7 @@ impl DaemonReloadStamp {
         DaemonReloadStamp {
             config: Self::file_stamp(&cfg_path),
             hooks: Self::file_stamp(&crate::storage::root(&cwd).join("hooks.json")),
+            shared_hooks: Self::file_stamp(&crate::storage::settings_root(cwd).join("hooks.json")),
             undo: Self::file_stamp(&ws_root.join("undo.json")),
             trust: Self::file_stamp(&crate::trust::TrustStore::store_path(cwd)),
             exec_trust: Self::file_stamp(&data_root.join("exec-trust.json")),
@@ -12276,6 +12278,7 @@ mod daemon_stamp_tests {
         DaemonReloadStamp {
             config: f,
             hooks: f,
+            shared_hooks: f,
             undo: f,
             trust: f,
             exec_trust: f,

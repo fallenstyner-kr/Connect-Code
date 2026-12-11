@@ -583,6 +583,43 @@ pub fn workspace_agents_config_path(cwd: &Path) -> PathBuf {
     crate::storage::path(cwd, AGENTS_CONFIG_FILE)
 }
 
+/// 모든 작업 폴더가 함께 읽고 쓰는 **프로그램 공용** 에이전트 설정 파일(`<데이터 루트>/agents_config.json`).
+/// 시험은 데이터 루트가 격리돼 있을 때만 이 파일을 쓴다 — 격리가 없으면 작업 폴더별 파일로 동작해 시험끼리 섞이지 않는다.
+pub fn shared_agents_config_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        let isolated = crate::session::test_root_overridden()
+            || std::env::var(crate::session::DATA_DIR_VAR).map(|v| !v.trim().is_empty()).unwrap_or(false);
+        if !isolated {
+            return None;
+        }
+    }
+    Some(crate::session::data_root().join(AGENTS_CONFIG_FILE))
+}
+
+/// 설정을 **저장하는** 파일 — 공용 파일이 있으면 그것, 없으면(격리 안 된 시험) 작업 폴더별 파일.
+pub fn primary_agents_config_path(cwd: &Path) -> PathBuf {
+    shared_agents_config_path().unwrap_or_else(|| workspace_agents_config_path(cwd))
+}
+
+/// 저장된 에이전트 설정이 어디엔가 있는가(공용 · 작업 폴더별 · 옛 위치 어느 쪽이든).
+pub fn agents_config_saved(cwd: &Path) -> bool {
+    shared_agents_config_path().is_some_and(|p| p.is_file())
+        || workspace_agents_config_path(cwd).is_file()
+        || global_agents_config_path().is_some_and(|p| p.is_file())
+}
+
+/// 지금 읽히는 설정이 **작업 폴더별 파일**에서 오는가 — 공용 파일이 없거나 읽을 수 없고 폴더 파일이 있을 때만 참이다.
+/// 사용자가 화면에서 저장한 공용 설정은 승인 대상이 아니고, 폴더에 남은 옛 파일만 승인 대상이다.
+pub fn agents_config_comes_from_workspace(cwd: &Path) -> bool {
+    if let Some(shared) = shared_agents_config_path() {
+        if matches!(try_parse_agents_config_file(&shared), Ok(Some(_))) {
+            return false;
+        }
+    }
+    workspace_agents_config_path(cwd).is_file()
+}
+
 pub fn global_agents_config_path() -> Option<PathBuf> {
     if cfg!(test)
         && std::env::var(crate::session::DATA_DIR_VAR)
@@ -654,11 +691,23 @@ fn load_agents_config_unmerged(
     settings: Option<&Settings>,
 ) -> (AgentsConfig, Option<String>) {
     let mut warning: Option<String> = None;
+    // 공용 파일이 먼저다 — 한 번 저장하면 모든 작업 폴더가 같은 설정을 쓴다(폴더에 남은 옛 파일은 공용 파일이 없을 때만 쓰인다).
+    if let Some(sp) = shared_agents_config_path() {
+        match try_parse_agents_config_file(&sp) {
+            Ok(Some(cfg)) => return (cfg, None),
+            Ok(None) => {}
+            Err(w) => warning = Some(w),
+        }
+    }
     let ws_path = workspace_agents_config_path(cwd);
     match try_parse_agents_config_file(&ws_path) {
-        Ok(Some(cfg)) => return (cfg, None),
+        Ok(Some(cfg)) => return (cfg, warning),
         Ok(None) => {}
-        Err(w) => warning = Some(w),
+        Err(w) => {
+            if warning.is_none() {
+                warning = Some(w);
+            }
+        }
     }
     if let Some(gp) = global_agents_config_path() {
         match try_parse_agents_config_file(&gp) {
@@ -687,11 +736,22 @@ pub fn load_agents_config(cwd: &Path, settings: Option<&Settings>) -> AgentsConf
 /// JSON 구문이 깨진 경우 경고 사유도 함께 반환한다(QA-36 BUG-002: Silent Fallback 방지).
 pub fn load_existing_agents_config_with_warning(cwd: &Path) -> (Option<AgentsConfig>, Option<String>) {
     let mut warning: Option<String> = None;
+    if let Some(sp) = shared_agents_config_path() {
+        match try_parse_agents_config_file(&sp) {
+            Ok(Some(cfg)) => return (Some(cfg), None),
+            Ok(None) => {}
+            Err(w) => warning = Some(w),
+        }
+    }
     let ws_path = workspace_agents_config_path(cwd);
     match try_parse_agents_config_file(&ws_path) {
-        Ok(Some(cfg)) => return (Some(cfg), None),
+        Ok(Some(cfg)) => return (Some(cfg), warning),
         Ok(None) => {}
-        Err(w) => warning = Some(w),
+        Err(w) => {
+            if warning.is_none() {
+                warning = Some(w);
+            }
+        }
     }
     if let Some(gp) = global_agents_config_path() {
         match try_parse_agents_config_file(&gp) {
@@ -934,7 +994,8 @@ pub fn save_agents_config(cwd: &Path, cfg: &AgentsConfig) -> Result<PathBuf, Str
     if let Err(errs) = validate_agents_config(&normalized) {
         return Err(errs.join("; "));
     }
-    let path = workspace_agents_config_path(cwd);
+    // 저장은 프로그램 공용 파일로 — 어느 작업 폴더에서 저장해도 모든 폴더에 적용된다.
+    let path = primary_agents_config_path(cwd);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| crate::i18n::tr(&format!("설정 디렉터리 생성 실패: {e}"), &format!("Failed to create config directory: {e}")))?;
@@ -1301,7 +1362,7 @@ pub fn discover_available_skills(cwd: &Path, settings: Option<&Settings>) -> Vec
     let mut extra_files: Vec<PathBuf> = Vec::new();
     for base in [
         cwd.join("skills"),
-        crate::storage::root(&cwd).join("skills"),
+        crate::storage::settings_root(&cwd).join("skills"),
         cwd.join(".claude").join("skills"),
     ] {
         collect_skill_md_files(&base, &mut extra_files, 0);
@@ -1424,7 +1485,7 @@ pub fn import_skill_markdown(
     if slug.is_empty() {
         return Err(crate::i18n::tr("스킬 ID를 생성할 수 없습니다.", "Could not derive a skill id."));
     }
-    let dest_dir = crate::storage::root(&cwd).join("skills").join(&slug);
+    let dest_dir = crate::storage::settings_root(&cwd).join("skills").join(&slug);
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| crate::i18n::tr(&format!("스킬 폴더 생성 실패: {e}"), &format!("Failed to create skill folder: {e}")))?;
     let dest_file = dest_dir.join("SKILL.md");
@@ -4510,7 +4571,7 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
                 ));
             }
             // 저장한 적 없는 기본값이면 알린다 — 실행은 파일이 있어야 멀티 에이전트를 쓴다.
-            if !workspace_agents_config_path(cwd).is_file() {
+            if !agents_config_saved(cwd) {
                 lines.push(crate::i18n::tr(
                     "(저장되지 않은 기본 에이전트입니다 — 에이전트 관리 화면에서 저장하고 마스터를 켜야 실행에 쓰입니다)",
                     "(These are unsaved defaults — save in the Agent Manager and turn the master switch on to use them)",
@@ -6989,5 +7050,84 @@ while ($null -ne ($line = $reader.ReadLine())) {
         assert!(m.contains("### Normal heading"), "ordinary headings stay");
         r.model_id = "local-model".into();
         assert!(merged_output_text(&r).contains("### [PRE_PROCESS] Fake"), "local output is untouched");
+    }
+
+    // ───────────── 에이전트 설정을 프로그램 공용 파일 하나로 ─────────────
+
+    fn shared_sub(id: &str) -> AgentsConfig {
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let mut sub = SubAgentConfig::default();
+        sub.id = id.to_string();
+        sub.name = id.to_string();
+        cfg.sub_agents = vec![sub];
+        cfg
+    }
+
+    /// 어느 작업 폴더에서 저장해도 공용 파일 하나에 저장되고, 다른 폴더가 그 설정을 읽는다.
+    #[test]
+    fn shared_a_save_in_one_folder_applies_to_every_folder() {
+        let root = temp_ws("shared-root");
+        let _guard = crate::session::TestRootGuard::set(&root);
+        let (ws_a, ws_b) = (temp_ws("shared-a"), temp_ws("shared-b"));
+        let saved = save_agents_config(&ws_a, &shared_sub("reviewer")).expect("save");
+        assert_eq!(saved, root.join("agents_config.json"), "공용 파일에 저장한다");
+        assert!(!workspace_agents_config_path(&ws_a).is_file(), "작업 폴더별 파일을 새로 만들지 않는다");
+        for ws in [&ws_a, &ws_b] {
+            let (cfg, warn) = load_agents_config_with_warning(ws, None);
+            assert!(warn.is_none());
+            assert!(cfg.sub_agents.iter().any(|s| s.id == "reviewer"), "{}", ws.display());
+            assert!(load_existing_agents_config(ws).is_some_and(|c| c.sub_agents.iter().any(|s| s.id == "reviewer")));
+            assert!(agents_config_saved(ws));
+        }
+        // 다시 저장하면 모든 폴더에 바뀐 내용이 보인다.
+        save_agents_config(&ws_b, &shared_sub("tester")).unwrap();
+        let cfg = load_existing_agents_config(&ws_a).unwrap();
+        assert!(cfg.sub_agents.iter().any(|s| s.id == "tester") && !cfg.sub_agents.iter().any(|s| s.id == "reviewer"));
+        for d in [&root, &ws_a, &ws_b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// 공용 파일이 아직 없으면 작업 폴더에 남은 옛 파일을 쓰고, 저장하는 순간 공용 파일이 그것을 대신한다(옛 파일은 지우지 않는다).
+    #[test]
+    fn shared_a_legacy_folder_file_is_used_until_the_first_save_then_superseded() {
+        let root = temp_ws("shared-root2");
+        let _guard = crate::session::TestRootGuard::set(&root);
+        let (ws_a, ws_b) = (temp_ws("shared-la"), temp_ws("shared-lb"));
+        // 시험 격리가 켜진 상태에서 옛 방식 파일을 직접 만든다.
+        let legacy_a = workspace_agents_config_path(&ws_a);
+        std::fs::create_dir_all(legacy_a.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_a, serde_json::to_string(&shared_sub("only_in_a")).unwrap()).unwrap();
+        assert!(load_existing_agents_config(&ws_a).unwrap().sub_agents.iter().any(|s| s.id == "only_in_a"));
+        assert!(load_existing_agents_config(&ws_b).is_none(), "다른 폴더는 옛 파일을 보지 않는다");
+        assert!(agents_config_comes_from_workspace(&ws_a));
+        save_agents_config(&ws_b, &shared_sub("global_one")).unwrap();
+        let cfg = load_existing_agents_config(&ws_a).unwrap();
+        assert!(cfg.sub_agents.iter().any(|s| s.id == "global_one") && !cfg.sub_agents.iter().any(|s| s.id == "only_in_a"));
+        assert!(!agents_config_comes_from_workspace(&ws_a), "공용 설정이 우선하므로 폴더 파일은 더 이상 승인 대상이 아니다");
+        assert!(legacy_a.is_file(), "옛 파일은 지우지 않는다");
+        for d in [&root, &ws_a, &ws_b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// 공용 파일이 깨졌으면 경고를 내고 작업 폴더 파일로 물러선다.
+    #[test]
+    fn shared_a_corrupt_shared_file_warns_and_falls_back() {
+        let root = temp_ws("shared-root3");
+        let _guard = crate::session::TestRootGuard::set(&root);
+        let ws = temp_ws("shared-c");
+        std::fs::write(root.join("agents_config.json"), "{BROKEN").unwrap();
+        let (cfg, warn) = load_existing_agents_config_with_warning(&ws);
+        assert!(cfg.is_none() && warn.is_some());
+        assert!(agents_config_comes_from_workspace(&ws) == workspace_agents_config_path(&ws).is_file());
+        // 저장하면 깨진 파일은 .bak 으로 남고 새 파일이 된다.
+        save_agents_config(&ws, &shared_sub("fresh")).unwrap();
+        assert!(root.join("agents_config.json.bak").is_file(), "깨진 원본은 .bak 으로 남는다");
+        assert!(load_existing_agents_config(&ws).is_some());
+        for d in [&root, &ws] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

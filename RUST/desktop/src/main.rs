@@ -2971,7 +2971,7 @@ fn handle_normal_ipc(
                 let approved = approved_a2a_config(cfg.clone(), &ws_clone, &cfg_clone);
                 let a2a_status = sync_local_a2a_server(&a2a_clone, &approved, &ws_clone);
                 let skills = connect_engine::agent_manager::discover_available_skills(ws_path, settings.as_ref());
-                let cfg_path = connect_engine::agent_manager::workspace_agents_config_path(ws_path);
+                let cfg_path = connect_engine::agent_manager::primary_agents_config_path(ws_path);
                 let mcp_view = mcp_brain::mcp_view_with_workspace(&cfg_clone, Some(&ws_clone));
                 let agent_cards = connect_engine::agent_manager::build_all_agent_cards(&cfg);
                 let recent_a2a = connect_engine::a2a::read_recent_a2a_tasks(25);
@@ -7624,7 +7624,7 @@ fn create_skill(workspace: &str, m: &Value) -> Result<String, String> {
     let desc = m["description"].as_str().unwrap_or("").trim();
     let body = skill_body_or_placeholder(name, m["body"].as_str().unwrap_or(""));
     let slug = skill_slug(name);
-    let dir = connect_engine::storage::root(std::path::Path::new(workspace)).join("skills").join(&slug);
+    let dir = connect_engine::storage::settings_root(std::path::Path::new(workspace)).join("skills").join(&slug);
     let file = dir.join("SKILL.md");
     if file.exists() {
         return Err(tr!("이미 같은 폴더의 스킬이 존재합니다: {}", "A skill already exists in that folder: {}", file.display()));
@@ -7690,7 +7690,12 @@ fn update_skill_in_workspace(config_file: &str, workspace: &str, m: &Value) -> R
     }
     let ws_p = std::path::Path::new(workspace);
     let in_workspace_skills = !workspace.trim().is_empty()
-        && [connect_engine::storage::root(ws_p).join("skills"), ws_p.join(".claude").join("skills"), ws_p.join("skills")]
+        && [
+            connect_engine::storage::settings_root(ws_p).join("skills"),
+            connect_engine::storage::root(ws_p).join("skills"),
+            ws_p.join(".claude").join("skills"),
+            ws_p.join("skills"),
+        ]
             .iter()
             .any(|root| std::fs::canonicalize(root).is_ok_and(|root| canon_target.starts_with(&root)));
     let cfg_json = read_config_json(config_file);
@@ -8705,6 +8710,19 @@ mod tests {
             .next()
             .unwrap();
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
+    }
+
+    /// 스킬은 이제 프로그램 공용 폴더 하나에 쌓이므로, 스킬 개수를 세는 시험은 한 번에 하나만 돌고 시작할 때 시험용 공용
+    /// 폴더의 스킬을 비운다(시험용 데이터 루트가 임시 폴더 안일 때만).
+    fn shared_skills_sandbox(ws: &std::path::Path) -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let skills = connect_engine::storage::settings_root(ws).join("skills");
+        if skills.starts_with(std::env::temp_dir()) {
+            let _ = std::fs::remove_dir_all(&skills);
+        }
+        connect_engine::tools::invalidate_skill_index_cache();
+        guard
     }
 
     fn tmp(tag: &str) -> std::path::PathBuf {
@@ -9777,7 +9795,8 @@ mod tests {
         let dir = tmp("skills");
         let cfg = dir.join("config.json");
         let ws = dir.join("ws");
-        let ws_skill_dir = connect_engine::storage::root(&ws).join("skills").join("ws-skill");
+        let _skills_lock = shared_skills_sandbox(&ws);
+        let ws_skill_dir = connect_engine::storage::settings_root(&ws).join("skills").join("ws-skill");
         let extra_skill_dir = dir.join("extra-skills").join("my-custom");
         std::fs::create_dir_all(&ws_skill_dir).unwrap();
         std::fs::create_dir_all(&extra_skill_dir).unwrap();
@@ -10226,6 +10245,7 @@ mod tests {
         let dir = tmp("sm5-empty-body");
         let cfg = dir.join("config.json");
         let ws = dir.join("ws");
+        let _skills_lock = shared_skills_sandbox(&ws);
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(&cfg, "{}").unwrap();
         create_skill(ws.to_str().unwrap(), &serde_json::json!({ "name": "No Body", "description": "d", "body": "  " })).unwrap();
@@ -10261,6 +10281,7 @@ mod tests {
         let dir = tmp("skills-full");
         let cfg = dir.join("config.json");
         let ws = dir.join("ws");
+        let _skills_lock = shared_skills_sandbox(&ws);
         let p1 = dir.join("ext1");
         let p2 = dir.join("ext2");
         std::fs::create_dir_all(&ws).unwrap();

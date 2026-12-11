@@ -40,6 +40,59 @@ pub fn root(workspace: &Path) -> PathBuf {
     dir
 }
 
+/// 프로그램 **공용 설정** 루트 — 스킬(`skills/`) · 플러그인(`plugins/`) · 애드온(`addons/`) · 애드온 등록(`claude-addons.json`) ·
+/// 공용 훅(`hooks.json`)이 놓이는 곳이다. 모든 작업 폴더가 같은 곳을 읽고 쓴다(= 데이터 루트).
+///
+/// 작업 폴더가 처음 이 함수를 부를 때 한 번, 그 폴더의 상태 폴더(`root()`)에 있던 옛 스킬·플러그인·애드온·등록 목록을 공용 위치로
+/// **비파괴 병합**한다(이미 있는 이름은 건드리지 않고, 원본은 지우지 않는다). 시험은 데이터 루트가 격리되지 않았으면 작업 폴더별
+/// 상태 폴더를 그대로 돌려줘 시험끼리 섞이지 않는다.
+pub fn settings_root(workspace: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        let isolated = crate::session::test_root_overridden()
+            || std::env::var(crate::session::DATA_DIR_VAR).map(|v| !v.trim().is_empty()).unwrap_or(false);
+        if !isolated {
+            return root(workspace);
+        }
+    }
+    let shared = crate::session::data_root();
+    consolidate_settings_once(workspace, &shared);
+    shared
+}
+
+/// 공용 설정 루트가 이 작업 폴더의 상태 폴더와 **다른** 곳인가(= 실제로 공용으로 합쳐져 있는가).
+pub fn settings_are_shared(workspace: &Path) -> bool {
+    settings_root(workspace) != root(workspace)
+}
+
+/// 병합을 끝냈다는 표시 — 이 파일이 있으면 그 작업 폴더는 다시 병합하지 않는다.
+const SETTINGS_MARKER: &str = ".settings-consolidated";
+
+/// 작업 폴더마다 한 번 — 상태 폴더의 `skills/` `plugins/` `addons/` 와 애드온 등록 목록을 공용 위치로 합친다.
+fn consolidate_settings_once(workspace: &Path, shared: &Path) {
+    static DONE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    let store = root(workspace);
+    let done = DONE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut set = done.lock().unwrap_or_else(|e| e.into_inner());
+    if store == shared || !set.insert(store.clone()) {
+        return;
+    }
+    let marker = store.join(SETTINGS_MARKER);
+    if marker.exists() {
+        return;
+    }
+    let mut budget = MigrationBudget::new(MIGRATION_MAX_FILES, MIGRATION_MAX_BYTES);
+    for name in ["skills", "plugins", "addons"] {
+        let from = store.join(name);
+        if from.is_dir() && std::fs::create_dir_all(shared.join(name)).is_ok() {
+            copy_missing(&from, &shared.join(name), false, &mut budget);
+        }
+    }
+    crate::claude_compat::merge_registry_into_shared(workspace, &store.join("claude-addons.json"), &shared.join("claude-addons.json"));
+    let _ = std::fs::write(&marker, "settings merged into the shared data root; originals are left in place\n");
+}
+
 /// 루트 아래 파일 경로 (단일 지점).
 pub fn path(workspace: &Path, file: &str) -> PathBuf {
     root(workspace).join(file)
@@ -536,6 +589,66 @@ mod tests {
             assert_eq!(path(&ws, f), r.join(f), "{f}");
         }
         assert!(!ws.join(".connect-code").exists(), "읽기만 해서는 작업 폴더에 아무것도 만들지 않는다");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 작업 폴더별로 있던 스킬·플러그인·애드온·등록 목록이 공용 위치로 합쳐진다 — 원본은 남고, 이미 있는 것은 덮어쓰지 않으며,
+    /// 두 번째 작업 폴더의 것은 더해진다. 시험의 데이터 루트가 격리되지 않았으면 작업 폴더별 상태 폴더 그대로다.
+    #[test]
+    fn settings_are_merged_into_the_shared_root_once_without_touching_originals() {
+        let shared = tmp("settings-shared");
+        let _guard = crate::session::TestRootGuard::set(&shared);
+        let ws_a = tmp("settings-ws-a");
+        let ws_b = tmp("settings-ws-b");
+        let (sa, sb) = (root(&ws_a), root(&ws_b));
+        for (store, skill, body) in [(&sa, "alpha", "A"), (&sb, "beta", "B"), (&sb, "alpha", "B-alpha")] {
+            let d = store.join("skills").join(skill);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), body).unwrap();
+        }
+        std::fs::create_dir_all(sa.join("plugins").join("p1")).unwrap();
+        std::fs::write(sa.join("plugins").join("p1").join("plugin.json"), "{}").unwrap();
+        std::fs::write(
+            sa.join("claude-addons.json"),
+            r#"{"entries":[{"id":"x","kind":"addon","path":"tools/x","enabled":true,"fromWorkspaceOrigin":true}],"disabledPlugins":["old"]}"#,
+        )
+        .unwrap();
+
+        assert!(settings_are_shared(&ws_a));
+        assert_eq!(settings_root(&ws_a), shared);
+        assert!(shared.join("skills").join("alpha").join("SKILL.md").exists());
+        assert!(shared.join("plugins").join("p1").join("plugin.json").exists());
+        assert!(sa.join("skills").join("alpha").join("SKILL.md").exists(), "원본은 그대로");
+        assert!(sa.join(SETTINGS_MARKER).exists());
+        let reg: crate::claude_compat::AddonRegistryFile =
+            serde_json::from_str(&std::fs::read_to_string(shared.join("claude-addons.json")).unwrap()).unwrap();
+        assert_eq!(reg.entries.len(), 1);
+        assert!(reg.entries[0].from_workspace_origin, "승인 출처 표시는 유지");
+        assert!(std::path::Path::new(&reg.entries[0].path).is_absolute(), "상대 경로는 그 작업 폴더 기준 절대 경로로: {}", reg.entries[0].path);
+        assert_eq!(reg.disabled_plugins, vec!["old".to_string()]);
+
+        // 두 번째 작업 폴더: 새 스킬은 더해지고, 같은 이름은 먼저 있던 것을 지키며, 첫 폴더를 다시 불러도 중복이 없다.
+        assert_eq!(settings_root(&ws_b), shared);
+        assert_eq!(std::fs::read_to_string(shared.join("skills").join("beta").join("SKILL.md")).unwrap(), "B");
+        assert_eq!(std::fs::read_to_string(shared.join("skills").join("alpha").join("SKILL.md")).unwrap(), "A");
+        let _ = settings_root(&ws_a);
+        let reg: crate::claude_compat::AddonRegistryFile =
+            serde_json::from_str(&std::fs::read_to_string(shared.join("claude-addons.json")).unwrap()).unwrap();
+        assert_eq!(reg.entries.len(), 1);
+        for d in [&shared, &ws_a, &ws_b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// 데이터 루트가 격리되지 않은 시험은 작업 폴더별 상태 폴더를 그대로 쓴다(시험끼리 섞이지 않는다).
+    #[test]
+    fn settings_root_is_the_workspace_store_when_data_root_is_not_isolated() {
+        if std::env::var(crate::session::DATA_DIR_VAR).map(|v| !v.trim().is_empty()).unwrap_or(false) {
+            return;
+        }
+        let ws = tmp("settings-unisolated");
+        assert_eq!(settings_root(&ws), root(&ws));
+        assert!(!settings_are_shared(&ws));
         let _ = std::fs::remove_dir_all(&ws);
     }
 

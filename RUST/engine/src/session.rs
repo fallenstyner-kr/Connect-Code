@@ -71,6 +71,12 @@ thread_local! {
     pub(crate) static TEST_ROOT_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+/// 시험 전용 — 이 스레드가 데이터 루트를 격리해 두었는가(`TestRootGuard`).
+#[cfg(test)]
+pub(crate) fn test_root_overridden() -> bool {
+    TEST_ROOT_OVERRIDE.with(|c| c.borrow().is_some())
+}
+
 /// 시험 전용 — 현재 스레드의 데이터 루트를 `root` 로 바꾸고, 떨어질 때 되돌린다.
 #[cfg(test)]
 pub(crate) struct TestRootGuard(Option<PathBuf>);
