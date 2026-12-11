@@ -2646,6 +2646,17 @@ fn handle_normal_ipc(
                 let _ = eval_message(&proxy_w, &notice(&e, &tr!("탐색기", "Explorer"), "warning"));
             }
         }
+        "desktop:openWithDefault" => {
+            let p = m["path"].as_str().unwrap_or("").to_string();
+            let ws = ctx_w.workspace.clone();
+            let px = proxy_w.clone();
+            thread::spawn(move || match workspace_ops::open_with_default_program(&ws, &p) {
+                Ok(()) => {}
+                Err(e) => {
+                    let _ = eval_message(&px, &notice(&e, &tr!("프로그램으로 열기", "Open with app"), "warning"));
+                }
+            });
+        }
         "desktop:findFiles" => {
             let query = m["query"].as_str().unwrap_or("").to_string();
             let request_id = m["requestId"].clone();

@@ -480,6 +480,51 @@ pub fn reveal_in_os_explorer(workspace: &str, target: &str) -> Result<(), String
     }
 }
 
+/// 파일을 직접 실행하거나 스크립트 호스트가 돌려 버리는 확장자 — "프로그램으로 열기"가 곧 코드 실행이 되므로 막는다
+/// (작업 폴더의 파일은 저장소가 가져온 것일 수 있다). 이런 파일은 편집기로 열거나 탐색기에서 직접 연다.
+const OPEN_BLOCKED_EXTENSIONS: &[&str] = &[
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "scr", "msi", "msp", "lnk", "url",
+    "reg", "cpl", "dll", "jar", "pif", "gadget", "sh", "command", "app", "appimage", "desktop", "scf", "inf", "appref-ms",
+];
+
+/// 확장자 때문에 "프로그램으로 열기"를 거절해야 하는 파일인가.
+pub fn is_open_blocked(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| OPEN_BLOCKED_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// 파일을 운영체제에 연결된 기본 프로그램으로 연다(탐색기에서 더블클릭한 것과 같다). 작업 폴더 안의 실제 파일만, 실행 파일·스크립트는 제외.
+pub fn open_with_default_program(workspace: &str, target: &str) -> Result<(), String> {
+    if target.trim().is_empty() {
+        return Err(tr!("열 파일을 지정하지 않았습니다.", "No file was specified."));
+    }
+    let canon = resolve_existing_inside(workspace, target)?;
+    if !canon.is_file() {
+        return Err(tr!("폴더는 이 방법으로 열 수 없습니다. \"OS 탐색기에서 열기\"를 사용하세요.", "A folder can't be opened this way. Use \"Reveal in Explorer\"."));
+    }
+    if is_open_blocked(&canon) {
+        return Err(tr!(
+            "실행 파일·스크립트는 원래 프로그램으로 열지 않습니다(코드가 실행될 수 있습니다). 편집 모드로 열거나 탐색기에서 직접 여세요.",
+            "Executables and scripts are not opened with their default program (code could run). Open it in the editor or from the file explorer yourself."
+        ));
+    }
+    let clean = strip_verbatim_prefix(&canon).to_string_lossy().into_owned();
+    #[cfg(target_os = "windows")]
+    let spawned = {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let explorer = std::path::PathBuf::from(sys_root).join("explorer.exe");
+        Command::new(if explorer.is_file() { explorer } else { std::path::PathBuf::from("explorer.exe") }).arg(&clean).spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let spawned = Command::new("open").arg(&clean).spawn();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let spawned = Command::new("xdg-open").arg(&clean).spawn();
+    spawned
+        .map(|_| ())
+        .map_err(|e| tr!("기본 프로그램으로 열지 못했습니다: {e}", "Could not open it with the default program: {e}"))
+}
+
 /// Git 저장소 루트 정규화 + 비-Git / `.gitignore` 하위 폴더 오탐 방지용 경로 비교.
 fn norm_git_path(p: &str) -> String {
     let clean = p.trim().replace('\\', "/");
@@ -1208,6 +1253,29 @@ mod climb_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "프로그램으로 열기": 실행 파일·스크립트·폴더·작업 폴더 밖·없는 파일은 프로그램을 띄우기 전에 거절한다.
+    #[test]
+    fn open_with_default_program_refuses_executables_folders_and_outside_paths() {
+        for name in ["a.exe", "b.BAT", "c.ps1", "d.js", "e.lnk", "f.msi", "g.vbs", "h.cmd"] {
+            assert!(is_open_blocked(Path::new(name)), "{name}");
+        }
+        for name in ["a.txt", "b.pdf", "c.xlsx", "d.png", "noext", "e.md"] {
+            assert!(!is_open_blocked(Path::new(name)), "{name}");
+        }
+        let dir = std::env::temp_dir().join(format!("connect-open-default-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::write(ws.join("run.bat"), "echo x").unwrap();
+        std::fs::write(dir.join("outside.txt"), "x").unwrap();
+        let w = ws.to_str().unwrap();
+        assert!(open_with_default_program(w, "").is_err());
+        assert!(open_with_default_program(w, "missing.txt").is_err());
+        assert!(open_with_default_program(w, "sub").is_err(), "폴더는 이 방법으로 열지 않는다");
+        assert!(open_with_default_program(w, "run.bat").is_err(), "스크립트는 열지 않는다");
+        assert!(open_with_default_program(w, dir.join("outside.txt").to_str().unwrap()).is_err(), "작업 폴더 밖은 열지 않는다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 39차 QA BUG-009 — 금지 문자는 "경로 구분자" 가 아니라 어떤 문자가 문제인지 알린다.
     /// 폴더 구분자(`/` · `\`)와 드라이브(`C:`)는 금지 문자가 아니다.

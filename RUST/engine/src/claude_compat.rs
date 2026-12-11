@@ -2686,4 +2686,159 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// 검증: graphify/ponytail 같은 외부 Claude 플러그인(`.claude-plugin/plugin.json`)을
+    /// `/addons register` 로 등록하면 스킬·훅·MCP 가 모두 인식되는지.
+    #[test]
+    fn register_external_plugin_with_skills_hooks_and_mcp() {
+        let ws = temp_ws("ext-plugin-ws");
+        let plug = temp_ws("ext-plugin-plug");
+
+        // graphify 스타일: .claude-plugin/plugin.json + skills/ + hooks/hooks.json + mcpServers
+        std::fs::create_dir_all(plug.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(plug.join("skills").join("graphify")).unwrap();
+        std::fs::create_dir_all(plug.join("hooks")).unwrap();
+        std::fs::write(
+            plug.join(".claude-plugin").join("plugin.json"),
+            r#"{
+  "name": "graphify",
+  "version": "0.9.129",
+  "description": "knowledge graph plugin",
+  "skills": "./skills/",
+  "mcpServers": {
+    "graphify": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["--from", "graphifyy[sql,mcp]==0.9.129", "graphify-mcp"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plug.join("skills").join("graphify").join("SKILL.md"),
+            "---\nname: graphify\ndescription: codebase knowledge graph\n---\n/graphify body",
+        )
+        .unwrap();
+        std::fs::write(
+            plug.join("hooks").join("hooks.json"),
+            r#"{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [ { "type": "command", "command": "echo guard", "timeout": 10 } ] }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+
+        // 등록
+        let reg = register_path(&ws, &plug.to_string_lossy()).expect("register should succeed");
+        assert_eq!(reg["ok"], true);
+        assert_eq!(reg["id"], "graphify");
+        assert_eq!(reg["entryKind"], "addon");
+
+        // 애드온 발견: 스킬/훅/MCP 경로가 모두 잡혀야 한다
+        let addons = discover_all_claude_addons(&ws, None);
+        let rec = addons.iter().find(|a| a.id == "graphify").expect("addon found");
+        assert!(!rec.skills_dirs.is_empty(), "skills dir should be collected");
+        assert!(
+            rec.hooks_paths.iter().any(|h| h.ends_with("hooks.json")),
+            "hooks.json should be collected: {:?}",
+            rec.hooks_paths
+        );
+        assert!(
+            rec.mcp_server_names.contains(&"graphify".to_string()),
+            "mcp server name should be collected: {:?}",
+            rec.mcp_server_names
+        );
+
+        // 스킬 수집
+        let skills = discover_claude_skills(&ws, None);
+        assert!(
+            skills.iter().any(|s| s.name == "graphify"),
+            "graphify skill should be discovered: {:?}",
+            skills.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+
+        // 훅 수집 (HookExecutor::load 가 레지스트리 애드온의 훅을 읽는지)
+        let exec = crate::hooks::HookExecutor::load(&ws);
+        let items = exec.workspace_items();
+        assert!(
+            items.iter().any(|i| i.kind == crate::exec_trust::ExecKind::Hook),
+            "plugin hooks should appear as approval items: {:?}",
+            items
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&plug);
+    }
+
+    /// 검증: ponytail instruction-only 매니페스트(`plugin.json` 에 name 만)가
+    /// 플러그인 로더에서 instruction 애드온으로 파싱되는지.
+    #[test]
+    fn ponytail_instruction_only_manifest_parses() {
+        let plug = temp_ws("ponytail-plug");
+        std::fs::create_dir_all(plug.join("skills").join("ponytail")).unwrap();
+        std::fs::write(plug.join("plugin.json"), r#"{ "name": "ponytail" }"#).unwrap();
+        std::fs::write(
+            plug.join("skills").join("ponytail").join("SKILL.md"),
+            "---\nname: ponytail\ndescription: lazy senior dev mode\n---\nbody",
+        )
+        .unwrap();
+
+        let manifest_path = crate::plugin::find_plugin_manifest(&plug).expect("manifest found");
+        let manifest = crate::plugin::parse_plugin_manifest_file(&manifest_path).expect("manifest parses");
+        assert_eq!(manifest.instruction_addon.as_deref(), Some("ponytail"));
+        assert!(manifest.root_directory.is_some());
+
+        let _ = std::fs::remove_dir_all(&plug);
+    }
+
+    /// 검증: 실제 `D:\0.Github\Coding\graphify` · `ponytail` 플러그인이 존재할 때
+    /// 레지스트리 등록 → 애드온/스킬/훅/MCP 인식이 끝까지 되는지(회귀 방지).
+    /// 실제 폴더가 없는 환경에서는 건너뛴다.
+    #[test]
+    fn real_graphify_and_ponytail_register_end_to_end() {
+        let graphify = PathBuf::from(r"D:\0.Github\Coding\graphify");
+        let ponytail = PathBuf::from(r"D:\0.Github\Coding\ponytail");
+        if !graphify.is_dir() || !ponytail.is_dir() {
+            eprintln!("실제 플러그인 폴더가 없어 건너뜀");
+            return;
+        }
+        let ws = temp_ws("real-plugin-ws");
+
+        let g = register_path(&ws, &graphify.to_string_lossy()).expect("graphify 등록");
+        assert_eq!(g["ok"], true);
+        assert_eq!(g["id"], "graphify");
+        let p = register_path(&ws, &ponytail.to_string_lossy()).expect("ponytail 등록");
+        assert_eq!(p["ok"], true);
+        assert_eq!(p["id"], "ponytail");
+
+        let reg = load_registry(&ws);
+        assert_eq!(reg.entries.len(), 2, "레지스트리에 두 항목: {:?}", reg.entries);
+
+        let addons = discover_all_claude_addons(&ws, None);
+        assert!(addons.iter().any(|a| a.id == "graphify" && a.enabled));
+        assert!(addons.iter().any(|a| a.id == "ponytail" && a.enabled));
+
+        // 스킬: 두 플러그인의 스킬이 모두 수집돼야 한다.
+        let skills = discover_claude_skills(&ws, None);
+        let names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
+        assert!(names.iter().any(|n| n == "graphify"), "graphify 스킬: {names:?}");
+        assert!(
+            names.iter().any(|n| n.starts_with("ponytail")),
+            "ponytail 스킬: {names:?}"
+        );
+
+        // 훅: 등록 애드온의 훅이 승인 대상(ExecItem)으로 잡혀야 한다.
+        let exec = crate::hooks::HookExecutor::load(&ws);
+        assert!(
+            exec.workspace_items().iter().any(|i| i.kind == crate::exec_trust::ExecKind::Hook),
+            "훅이 승인 대상으로 잡혀야 함: {:?}",
+            exec.workspace_items()
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

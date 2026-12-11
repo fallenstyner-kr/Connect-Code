@@ -1635,6 +1635,7 @@
     } else {
       items.push({ label: ko ? "✏ 편집 모드로 열기" : "✏ Edit File", action: function () { post({ type: "desktop:previewFile", path: node.path || node.relPath, edit: true }); } });
       items.push({ label: ko ? "👁 미리보기" : "👁 Preview", action: function () { post({ type: "desktop:previewFile", path: node.path || node.relPath, edit: false }); } });
+      items.push({ label: ko ? "🚀 프로그램으로 열기" : "🚀 Open with App", action: function () { post({ type: "desktop:openWithDefault", path: node.path || node.relPath }); } });
       items.push({ sep: true });
     }
     items.push({
