@@ -155,6 +155,30 @@ pub enum McpError {
     Aborted,
 }
 
+/// `isError` 결과의 사유 — 텍스트 content 를 모두 이어 붙인다(첫 항목만 보면 여러 줄 오류나 이미지가
+/// 앞서는 오류의 사유가 사라졌다, plan/16 SM-15). 2KB 에서 자른다. 텍스트가 없으면 결과 앞부분을 보인다.
+fn error_text_of(result: &Value) -> String {
+    const MAX: usize = 2048;
+    let texts: Vec<&str> = result["content"]
+        .as_array()
+        .map(|items| items.iter().filter_map(|c| c["text"].as_str()).filter(|t| !t.trim().is_empty()).collect())
+        .unwrap_or_default();
+    let joined = if texts.is_empty() {
+        let raw = result.to_string();
+        if raw == "null" || raw == "{}" { "unknown mcp error".to_string() } else { format!("unknown mcp error: {raw}") }
+    } else {
+        texts.join("\n")
+    };
+    if joined.len() <= MAX {
+        return joined;
+    }
+    let mut end = MAX;
+    while end > 0 && !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &joined[..end])
+}
+
 impl McpError {
     pub fn msg(&self) -> String {
         match self {
@@ -185,6 +209,10 @@ pub(crate) trait Transport: Send + Sync {
     /// 요청 전송 — 응답 `result` 반환.
     fn send(&self, msg: &Value, timeout: Duration) -> Result<Value, McpError>;
     fn shutdown(&self);
+    /// 연결 실패 때 사용자에게 보여 줄 진단(서버 stderr 꼬리 등). 없으면 빈 문자열.
+    fn diagnostics(&self) -> String {
+        String::new()
+    }
     /// 상대가 아직 있는가 — 프로세스를 띄우지 않는 전송은 알 수 없으므로 있다고 본다.
     fn alive(&self) -> bool {
         true
@@ -267,10 +295,7 @@ impl McpClient {
             self.timeout,
         )?;
         if result["isError"].as_bool().unwrap_or(false) {
-            let text = result["content"][0]["text"]
-                .as_str()
-                .unwrap_or("unknown mcp error");
-            return Err(McpError::Protocol(text.to_string()));
+            return Err(McpError::Protocol(error_text_of(&result)));
         }
         Ok(result)
     }
@@ -287,6 +312,11 @@ impl McpClient {
     /// 상대(서버 프로세스)가 아직 있는가 — `mcp_pool` 이 죽은 연결을 재사용하지 않게 본다.
     pub fn alive(&self) -> bool {
         self.transport.alive()
+    }
+
+    /// 연결 실패 사유에 덧붙일 서버 진단(stderr 꼬리). 없으면 빈 문자열.
+    pub(crate) fn diagnostics(&self) -> String {
+        self.transport.diagnostics()
     }
 }
 
@@ -375,6 +405,58 @@ struct StdioProcess {
     pending: PendingMap,
     /// 읽기 스레드가 stdout 끝(EOF)을 보았다 — 자식이 아직 정리 중이어도 이미 쓸 수 없다.
     eof: Arc<std::sync::atomic::AtomicBool>,
+    /// 서버가 stderr 에 쓴 마지막 부분(상한 `STDERR_TAIL_BYTES`) — 연결 실패의 원인을 보여 주려고 보관한다.
+    stderr_tail: Arc<Mutex<String>>,
+}
+
+/// stderr 꼬리 보관 상한(바이트).
+const STDERR_TAIL_BYTES: usize = 4096;
+/// 오류 문구에 덧붙이는 stderr 줄 수.
+const STDERR_TAIL_LINES: usize = 5;
+
+/// 보관한 stderr 꼬리에서 마지막 몇 줄을 비밀값을 가려 한 줄로 만든다. 비었으면 빈 문자열.
+fn format_stderr_tail(tail: &str) -> String {
+    let lines: Vec<&str> = tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let start = lines.len().saturating_sub(STDERR_TAIL_LINES);
+    let joined = lines[start..].join(" | ");
+    let masked = crate::exec_log::redact_secrets(&joined);
+    let shown: String = masked.chars().take(600).collect();
+    format!(" — stderr: {shown}")
+}
+
+/// Windows 는 `CreateProcess` 가 `PATHEXT` 를 쓰지 않아 `npx`·`npm` 같은 `.cmd` 래퍼를 찾지 못한다.
+/// 확장자도 경로도 없는 명령이면 `PATH` 에서 `.exe` → `.cmd` → `.bat` 순으로 실제 파일을 찾아 돌려준다.
+/// 못 찾으면 원래 문자열 그대로(기존 오류 유지). Windows 가 아니면 항상 원본.
+pub(crate) fn resolve_launch_command(command: &str) -> String {
+    #[cfg(windows)]
+    {
+        resolve_launch_command_in(command, std::env::var_os("PATH").as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        command.to_string()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_launch_command_in(command: &str, path_var: Option<&std::ffi::OsStr>) -> String {
+    let has_sep = command.contains('/') || command.contains('\\');
+    if command.is_empty() || has_sep || std::path::Path::new(command).extension().is_some() {
+        return command.to_string();
+    }
+    let Some(path_var) = path_var else { return command.to_string() };
+    for dir in std::env::split_paths(path_var) {
+        for ext in ["exe", "cmd", "bat"] {
+            let candidate = dir.join(format!("{command}.{ext}"));
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    command.to_string()
 }
 
 /// 다시 띄울 때 쓰는 실행 정보.
@@ -437,7 +519,7 @@ impl McpStdioTransport {
     fn launch(launch: &StdioLaunch) -> Result<StdioProcess, McpError> {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (command, args, cwd, env) = (&launch.command, &launch.args, &launch.cwd, &launch.env);
-        let mut cmd = Command::new(command);
+        let mut cmd = Command::new(resolve_launch_command(command));
         for a in args {
             cmd.arg(a);
         }
@@ -451,8 +533,8 @@ impl McpStdioTransport {
         cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // stderr 를 소비하는 리더가 없으므로 OS 파이프 버퍼 포화 데드락·핸들 누수를 막기 위해 null 로 연결한다.
-            .stderr(Stdio::null());
+            // stderr 는 전용 스레드가 계속 비우며 마지막 4KB 만 보관한다(버퍼 포화 데드락 방지 + 실패 원인 표시).
+            .stderr(Stdio::piped());
         // 이 프로세스의 환경 변수를 그대로 물려준다 — 격리(SEC-H03)는 사용자 결정으로 되돌렸다(2026-12-07).
         // 서버 설정의 `env` 가 같은 이름을 덮어쓴다.
         for (k, v) in env {
@@ -468,7 +550,30 @@ impl McpStdioTransport {
             .take()
             .ok_or_else(|| McpError::Transport("no stdout".into()))?;
 
+        let stderr_tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let stderr_done = Arc::new(std::sync::atomic::AtomicBool::new(child.stderr.is_none()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            let done = Arc::clone(&stderr_done);
+            std::thread::spawn(move || {
+                crate::tools::read_console_lines(stderr, |line| {
+                    let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
+                    t.push_str(&line);
+                    t.push('\n');
+                    if t.len() > STDERR_TAIL_BYTES {
+                        let mut cut = t.len() - STDERR_TAIL_BYTES;
+                        while cut < t.len() && !t.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        t.drain(..cut);
+                    }
+                    true
+                });
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        let tail_for_exit = Arc::clone(&stderr_tail);
         let p2 = Arc::clone(&pending);
         let eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let eof2 = Arc::clone(&eof);
@@ -501,13 +606,21 @@ impl McpStdioTransport {
             // 다시는 응답하지 않을 것을 모른 채 타임아웃 끝까지 무언 대기했다. 즉시
             // `Err`로 깨운다(`abort()`와 같은 방식).
             eof2.store(true, std::sync::atomic::Ordering::SeqCst);
+            // 자식이 죽기 직전에 stderr 에 쓴 원인이 아직 읽히는 중일 수 있다 — 잠깐(최대 0.3초) 기다린다.
+            for _ in 0..30 {
+                if stderr_done.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let detail = format_stderr_tail(&tail_for_exit.lock().unwrap_or_else(|e| e.into_inner()));
             let orphaned: Vec<_> = p2.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
             for (_, tx) in orphaned {
-                let _ = tx.send(Err(McpError::Transport("mcp server process exited".into())));
+                let _ = tx.send(Err(McpError::Transport(format!("mcp server process exited{detail}"))));
             }
         });
 
-        Ok(StdioProcess { child, stdin: Box::new(stdin), shutdown_tx, pending, eof })
+        Ok(StdioProcess { child, stdin: Box::new(stdin), shutdown_tx, pending, eof, stderr_tail })
     }
 
     /// 쓰지 않을 프로세스를 자식 트리까지 끝낸다.
@@ -663,6 +776,14 @@ impl Transport for McpStdioTransport {
         }
     }
 
+    fn diagnostics(&self) -> String {
+        let guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|p| format_stderr_tail(&p.stderr_tail.lock().unwrap_or_else(|e| e.into_inner())))
+            .unwrap_or_default()
+    }
+
     /// BUG-111: `pending`에 남은 모든 대기 호출에 `Err(Aborted)`를 직접 보낸다 — 블로킹 중인
     /// `send()`의 `rx.recv_timeout`이 서버 응답이나 타임아웃을 기다리지 않고 바로 깨어난다.
     /// 서버가 나중에 진짜로 응답해도(이미 id 가 사라졌으니) `write_line`의 쓰기 스레드만 조용히
@@ -729,6 +850,11 @@ pub struct McpHttpTransport {
     timeout: Duration,
     url: String,
     headers: Vec<(String, String)>,
+    /// plan/16 SM-12: 호출부가 검사해 얻은 주소로 연결을 고정한 전용 클라이언트(DNS 재바인딩 방지).
+    /// 없으면 공용 클라이언트를 쓴다.
+    pinned: Option<reqwest::Client>,
+    /// plan/16 SM-6: 서버가 `initialize` 응답에 준 `Mcp-Session-Id` — 이후 요청에 그대로 실어 보낸다.
+    session: Mutex<Option<String>>,
     /// plan/06 §3.1(2026-12-05): 진행 중인 `send()` 별 중단 신호. `abort()`가 전부 발화하면 작업
     /// 스레드의 `tokio::select!`가 진행 중인 HTTP 요청/SSE 본문 읽기 future 를 즉시 드롭한다 —
     /// 전엔 기본 no-op `abort()`라, 호출부가 포기한 뒤에도 떼어낸 스레드가 제한 시간 끝까지 돌았다.
@@ -796,6 +922,8 @@ impl McpHttpTransport {
             timeout,
             url: url.to_string(),
             headers: headers.to_vec(),
+            pinned: None,
+            session: Mutex::new(None),
             inflight: HttpInflight::default(),
         })
     }
@@ -805,19 +933,57 @@ impl McpHttpTransport {
     /// 고정한다)를 끝낸 뒤 쓴다. 위 `new`/`new_with_headers`의 localhost 전용 정책은
     /// 호스트가 관리하는 일반 MCP 커넥터에만 맞는 더 좁은 규칙이라 여기엔 안 맞는다.
     pub(crate) fn new_unchecked(url: &str, timeout: Duration, headers: &[(String, String)]) -> Self {
-        McpHttpTransport { timeout, url: url.to_string(), headers: headers.to_vec(), inflight: HttpInflight::default() }
+        McpHttpTransport {
+            timeout,
+            url: url.to_string(),
+            headers: headers.to_vec(),
+            pinned: None,
+            session: Mutex::new(None),
+            inflight: HttpInflight::default(),
+        }
+    }
+
+    /// `new_unchecked` 와 같고, `host` 의 연결을 `addr`(호출부가 SSRF 검사를 마친 주소)로 고정한다 —
+    /// 검사 뒤 연결할 때 DNS 가 다른 주소(사설망)를 돌려줘도 따라가지 않는다. 리다이렉트는 따르지 않는다.
+    pub(crate) fn new_pinned(
+        url: &str,
+        timeout: Duration,
+        headers: &[(String, String)],
+        host: &str,
+        addr: std::net::SocketAddr,
+    ) -> Result<Self, McpError> {
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(timeout);
+        if host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve(host, addr);
+        }
+        let client = builder.build().map_err(|e| McpError::Transport(format!("http client: {e}")))?;
+        let mut transport = Self::new_unchecked(url, timeout, headers);
+        transport.pinned = Some(client);
+        Ok(transport)
     }
 }
 
 /// `McpHttpTransport::send` 의 실제 HTTP 왕복(비동기) — 작업 스레드의 전용 런타임에서 돈다.
 async fn mcp_http_roundtrip(
+    client: &reqwest::Client,
+    session: &Mutex<Option<String>>,
     url: &str,
     headers: &[(String, String)],
     msg: &Value,
     effective_timeout: Duration,
 ) -> Result<Value, McpError> {
-    let client = crate::http_pool::shared_http_runtime_client();
     let mut req = client.post(url).timeout(effective_timeout).json(msg);
+    // 스트리머블 HTTP 스펙(2025-03-26): 클라이언트는 JSON 과 SSE 를 모두 받는다고 밝혀야 한다 —
+    // 공식 SDK 서버는 그렇지 않은 POST 를 406 으로 거절한다. 사용자가 같은 헤더를 주었으면 그 값을 쓴다.
+    let user_has = |name: &str| headers.iter().any(|(k, _)| k.trim().eq_ignore_ascii_case(name));
+    if !user_has("accept") {
+        req = req.header("Accept", "application/json, text/event-stream");
+    }
+    if !user_has("mcp-session-id") {
+        if let Some(id) = session.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            req = req.header("Mcp-Session-Id", id);
+        }
+    }
     for (k, v) in headers {
         if !k.trim().is_empty() {
             req = req.header(k.as_str(), v.as_str());
@@ -843,6 +1009,11 @@ async fn mcp_http_roundtrip(
     };
     let resp = req.send().await.map_err(timeout_err)?;
     let status = resp.status();
+    if msg["method"].as_str() == Some("initialize") {
+        if let Some(id) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) {
+            *session.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+        }
+    }
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -864,10 +1035,11 @@ async fn mcp_http_roundtrip(
             format!("http {status}: {excerpt}")
         }));
     }
-    let body = parse_mcp_http_response_body(&content_type, &text).map_err(McpError::Transport)?;
+    // 알림(id 없음)의 성공 응답은 보통 본문 없는 202 다 — 본문을 해석하지 않는다.
     if msg.get("id").is_none() {
         return Ok(json!(null));
     }
+    let body = parse_mcp_http_response_body(&content_type, &text).map_err(McpError::Transport)?;
     if let Some(err) = body.get("error") {
         return Err(McpError::Protocol(err.to_string()));
     }
@@ -883,7 +1055,14 @@ impl Transport for McpHttpTransport {
         // 호출부가 이미 Tokio 런타임 스레드 안일 때만 격리 스레드에서 `block_on` 한다.
         let run_future = async {
             tokio::select! {
-                r = mcp_http_roundtrip(&self.url, &self.headers, msg, effective_timeout) => r,
+                r = mcp_http_roundtrip(
+                    self.pinned.as_ref().unwrap_or_else(|| crate::http_pool::shared_http_runtime_client()),
+                    &self.session,
+                    &self.url,
+                    &self.headers,
+                    msg,
+                    effective_timeout,
+                ) => r,
                 _ = async {
                     // 송신자가 신호 없이 사라진 경우(정상 종료 경로)는 중단이 아니다.
                     if abort_rx.await.is_err() {
@@ -918,6 +1097,42 @@ impl Transport for McpHttpTransport {
 }
 
 // ---------------------------------------------------------------- 생명주기
+
+/// 설정의 명령·인자·환경 변수·주소·헤더에 풀리지 않은 `${NAME}` 이 있으면 그 이름들을 알리는 문구
+/// (없으면 빈 문자열). `${NAME:-기본값}` 과 `${CLAUDE_PLUGIN_ROOT}` 같은 내장 변수는 제외한다.
+fn unresolved_placeholder_hint(cfg: &McpServerConfig) -> String {
+    let mut names: Vec<String> = Vec::new();
+    let mut scan = |text: &str| {
+        let mut rest = text;
+        while let Some(start) = rest.find("${") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else { break };
+            let expr = &after[..end];
+            let name = expr.trim();
+            if !expr.contains(":-")
+                && !name.is_empty()
+                && !matches!(name, "CLAUDE_PLUGIN_ROOT" | "WORKSPACE_ROOT" | "workspaceFolder")
+                && !names.iter().any(|n| n == name)
+            {
+                names.push(name.to_string());
+            }
+            rest = &after[end + 1..];
+        }
+    };
+    scan(&cfg.command);
+    scan(&cfg.url);
+    cfg.args.iter().for_each(|a| scan(a));
+    cfg.env.iter().for_each(|(_, v)| scan(v));
+    cfg.headers.iter().for_each(|(_, v)| scan(v));
+    if names.is_empty() {
+        return String::new();
+    }
+    let list = names.join(", ");
+    crate::i18n::tr(
+        &format!(" — 환경 변수 {list} 이(가) 설정되어 있지 않아 값이 비어 있을 수 있습니다."),
+        &format!(" — environment variable(s) {list} may not be set, so the value was left as written."),
+    )
+}
 
 /// 서버 상태.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -973,6 +1188,20 @@ impl McpLifecycle {
 
     /// `connect` 와 같고, `stop` 이 켜지면 서버의 응답을 기다리는 요청을 깨운다.
     pub fn connect_abortable(&mut self, cfg: &McpServerConfig, cwd: &Path, stop: &std::sync::atomic::AtomicBool) -> Result<(), McpError> {
+        let result = self.connect_inner(cfg, cwd, stop);
+        // 풀지 못한 `${NAME}` 이 남아 있으면(환경 변수 없음) 연결 실패의 흔한 원인이다 — 사유에 알려 준다(plan/16 SM-16).
+        match result {
+            Err(McpError::Transport(msg)) => Err(McpError::Transport(format!("{msg}{}", unresolved_placeholder_hint(cfg)))),
+            Err(McpError::Protocol(msg)) => Err(McpError::Protocol(format!("{msg}{}", unresolved_placeholder_hint(cfg)))),
+            Err(McpError::Timeout) => {
+                let hint = unresolved_placeholder_hint(cfg);
+                Err(if hint.is_empty() { McpError::Timeout } else { McpError::Transport(format!("mcp timeout{hint}")) })
+            }
+            other => other,
+        }
+    }
+
+    fn connect_inner(&mut self, cfg: &McpServerConfig, cwd: &Path, stop: &std::sync::atomic::AtomicBool) -> Result<(), McpError> {
         self.state = McpState::Connecting;
         self.error = None;
         let transport: Box<dyn Transport> = match cfg.transport.as_str() {
@@ -1014,7 +1243,19 @@ impl McpLifecycle {
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             result
         });
-        let tools = handshake?;
+        let tools = match handshake {
+            Ok(tools) => tools,
+            // 서버가 stderr 에 남긴 원인(없는 모듈·키 누락 등)을 사유에 붙인다. 오류 종류는 그대로 둔다.
+            Err(McpError::Timeout) => {
+                let detail = client.diagnostics();
+                return Err(if detail.is_empty() { McpError::Timeout } else { McpError::Transport(format!("mcp timeout{detail}")) });
+            }
+            Err(McpError::Transport(msg)) if !msg.contains(" — stderr: ") => {
+                let detail = client.diagnostics();
+                return Err(McpError::Transport(format!("{msg}{detail}")));
+            }
+            Err(e) => return Err(e),
+        };
         client.set_timeout(request_timeout);
         self.tools = tools;
         self.client = Some(Arc::new(client));
@@ -1505,8 +1746,10 @@ impl McpManager {
     /// `~/.claude.json`, 플러그인/등록 애드온)을 합쳐 `McpManager` 를 생성한다.
     /// 동일 이름 서버는 Connect Code 설정이 우선한다.
     pub fn from_settings_and_workspace(settings: &Value, cwd: &Path) -> Self {
+        // `from_settings` 와 같은 규칙 — 레거시 키 `mcp.enabled` 도 본다(plan/16 SM-10).
         let mcp_enabled = settings["integrations"]["mcp"]["enabled"]
             .as_bool()
+            .or_else(|| settings["mcp"]["enabled"].as_bool())
             .unwrap_or(true);
         let mut mgr = Self::from_settings(settings);
         if !mcp_enabled {
@@ -3838,5 +4081,95 @@ mod tests_g26 {
         let mgr = McpManager::from_settings(&settings);
         assert_eq!(mgr.configs().len(), 1);
         assert_eq!(mgr.config("qa-mock-mcp").unwrap().command, "node");
+    }
+    // ---- plan/16 묶음 A (SM-1, SM-4)
+
+    #[test]
+    fn sm1_resolve_launch_command_prefers_exe_then_cmd_and_keeps_explicit_names() {
+        let dir = std::env::temp_dir().join(format!("cc-sm1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("both.exe"), b"x").unwrap();
+        std::fs::write(dir.join("both.cmd"), b"x").unwrap();
+        std::fs::write(dir.join("shim.cmd"), b"x").unwrap();
+        let path = std::env::join_paths([dir.clone()]).unwrap();
+        let exe = resolve_launch_command_in("both", Some(path.as_os_str()));
+        assert!(exe.ends_with("both.exe"), "{exe}");
+        let cmd = resolve_launch_command_in("shim", Some(path.as_os_str()));
+        assert!(cmd.ends_with("shim.cmd"), "{cmd}");
+        // 못 찾거나, 확장자·경로가 이미 있으면 원문 그대로.
+        assert_eq!(resolve_launch_command_in("nothere", Some(path.as_os_str())), "nothere");
+        assert_eq!(resolve_launch_command_in("shim.cmd", Some(path.as_os_str())), "shim.cmd");
+        assert_eq!(resolve_launch_command_in("./shim", Some(path.as_os_str())), "./shim");
+        assert_eq!(resolve_launch_command_in("shim", None), "shim");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sm4_stderr_tail_is_masked_bounded_and_last_lines_only() {
+        let many: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        let shown = format_stderr_tail(&many);
+        assert!(shown.starts_with(" — stderr: "), "{shown}");
+        assert!(shown.contains("line 39") && shown.contains("line 35") && !shown.contains("line 34"), "{shown}");
+        let masked = format_stderr_tail("auth failed Bearer abcdefghijklmnopqrstuvwxyz0123456789\n");
+        assert!(!masked.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{masked}");
+        assert_eq!(format_stderr_tail("  \n\n"), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sm1_sm4_cmd_shim_server_spawns_and_its_stderr_reaches_the_error() {
+        let dir = std::env::temp_dir().join(format!("cc-sm4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dies.cmd"), "@echo off\r\necho cannot find module dies-pkg 1>&2\r\nexit /b 3\r\n").unwrap();
+        let path = std::env::join_paths([dir.clone()]).unwrap();
+        let resolved = resolve_launch_command_in("dies", Some(path.as_os_str()));
+        let transport = McpStdioTransport::spawn(&resolved, &[], &dir, &[]).unwrap();
+        let client = McpClient::new(Box::new(transport), Duration::from_secs(10));
+        let err = client.initialize().unwrap_err().msg();
+        assert!(err.contains("process exited") && err.contains("cannot find module dies-pkg"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- plan/16 묶음 E (SM-10, SM-15, SM-16)
+
+    #[test]
+    fn sm10_legacy_mcp_enabled_false_also_stops_the_claude_compat_merge() {
+        let ws = std::env::temp_dir().join(format!("cc-sm10-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join(".mcp.json"), r#"{ "mcpServers": { "proj": { "command": "node", "args": ["x.js"] } } }"#).unwrap();
+        let on = McpManager::from_settings_and_workspace(&json!({}), &ws);
+        assert!(on.configs().iter().any(|c| c.name == "proj"), "baseline: the workspace server is merged");
+        let legacy_off = McpManager::from_settings_and_workspace(&json!({ "mcp": { "enabled": false } }), &ws);
+        assert!(legacy_off.configs().is_empty(), "{:?}", legacy_off.configs().iter().map(|c| &c.name).collect::<Vec<_>>());
+        let new_off = McpManager::from_settings_and_workspace(&json!({ "integrations": { "mcp": { "enabled": false } } }), &ws);
+        assert!(new_off.configs().is_empty());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn sm15_error_text_joins_every_text_item_and_falls_back_to_the_raw_result() {
+        let multi = json!({ "isError": true, "content": [{ "type": "image", "data": "x" }, { "type": "text", "text": "first" }, { "type": "text", "text": "second" }] });
+        assert_eq!(error_text_of(&multi), "first\nsecond");
+        let none = json!({ "isError": true, "content": [{ "type": "image", "data": "x" }] });
+        assert!(error_text_of(&none).starts_with("unknown mcp error"), "{}", error_text_of(&none));
+        let long = json!({ "isError": true, "content": [{ "type": "text", "text": "가".repeat(3000) }] });
+        let cut = error_text_of(&long);
+        assert!(cut.len() <= 2048 + 4 && cut.ends_with('…'), "{}", cut.len());
+    }
+
+    #[test]
+    fn sm16_unresolved_placeholders_are_named_but_defaults_and_builtins_are_not() {
+        let cfg = McpServerConfig {
+            name: "s".into(),
+            command: "node".into(),
+            args: vec!["--token=${SM16_TOKEN}".into(), "${CLAUDE_PLUGIN_ROOT}/x.js".into(), "${SM16_OPT:-fallback}".into()],
+            headers: vec![("Authorization".into(), "Bearer ${SM16_TOKEN} ${SM16_OTHER}".into())],
+            ..Default::default()
+        };
+        let hint = unresolved_placeholder_hint(&cfg);
+        assert!(hint.contains("SM16_TOKEN") && hint.contains("SM16_OTHER"), "{hint}");
+        assert!(!hint.contains("SM16_OPT") && !hint.contains("CLAUDE_PLUGIN_ROOT"), "{hint}");
+        assert_eq!(hint.matches("SM16_TOKEN").count(), 1, "each name once");
+        assert_eq!(unresolved_placeholder_hint(&McpServerConfig { name: "t".into(), command: "node".into(), ..Default::default() }), "");
     }
 }

@@ -325,8 +325,8 @@ pub fn mcp_toggle_server(config_file: &str, name: &str, enabled: bool) -> Result
     let mut cfg = read_cfg(config_file);
     if let Some(servers) = cfg["integrations"]["mcp"]["servers"].as_array_mut() {
         for s in servers.iter_mut() {
-            let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("");
-            if n == name {
+            let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("").trim();
+            if n.eq_ignore_ascii_case(name.trim()) {
                 s["enabled"] = json!(enabled);
             }
         }
@@ -358,8 +358,8 @@ pub fn mcp_delete_server(config_file: &str, name: &str) -> Result<Value, String>
     let mut cfg = read_cfg(config_file);
     if let Some(servers) = cfg["integrations"]["mcp"]["servers"].as_array_mut() {
         servers.retain(|s| {
-            let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("");
-            n != name
+            let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("").trim();
+            !n.eq_ignore_ascii_case(name.trim())
         });
     }
     crate::config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())?;
@@ -443,7 +443,8 @@ pub fn mcp_test_server(config_file: &str, workspace: &str, name: &str) -> Value 
             "ok": false,
             "name": name,
             "elapsedMs": elapsed_ms,
-            "error": format!("{e:?}"),
+            // `Transport("…")` 같은 디버그 모양이 아니라 사람이 읽는 문구(서버 stderr 꼬리 포함)를 보인다.
+            "error": e.msg(),
             "toolCount": 0,
             "tools": [],
         }),

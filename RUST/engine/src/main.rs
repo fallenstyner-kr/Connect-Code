@@ -1120,9 +1120,24 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("a2a-verify JSON 파싱 실패: {e}"))?;
             let agent_id = v["agentId"].as_str().unwrap_or("main_orchestrator");
             let from_inline = v.get("config").map(|c| c.is_object()).unwrap_or(false);
+            // M-18(plan/17): 화면이 보낸 설정을 해석하지 못하면 저장된 설정으로 바꿔치지 않고 오류로 돌려준다 —
+            // 다른 설정의 검증 결과를 사용자가 방금 편집한 설정의 결과로 오해하지 않게(승인 검사 생략 경로이기도 하다).
             let cfg: agent_manager::AgentsConfig = if from_inline {
-                serde_json::from_value(v["config"].clone())
-                    .unwrap_or_else(|_| agent_manager::load_agents_config(&cwd, settings.as_ref()))
+                match serde_json::from_value(v["config"].clone()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": false,
+                                "agentId": agent_id,
+                                "latencyMs": 0,
+                                "message": format!("a2a-verify: 화면이 보낸 에이전트 설정을 해석하지 못했습니다 — {e}"),
+                            })
+                        );
+                        return Ok(());
+                    }
+                }
             } else {
                 agent_manager::load_agents_config(&cwd, settings.as_ref())
             };

@@ -5,16 +5,16 @@
 //! - **SkillMcpManager** — 설정 조회·목록·start/stop/call(실제 JSON-RPC 통신) + SSRF 체크.
 //!
 //! stdio transport는 `mcp.rs::McpLifecycle::connect`(== 일반 MCP 커넥터와 같은 경로) 로
-//! 실제 프로세스를 띄우고 `initialize` 핸드셰이크까지 마친다. HTTP transport는 이미
-//! 떠 있는 서버에 `attach`(핸드셰이크 생략 — 원래부터 "실제 연결은 외부에서 처리"가
-//! 설계였다) 한 뒤 호출마다 그 URL 로 JSON-RPC POST 를 보낸다.
+//! 실제 프로세스를 띄우고 `initialize` 핸드셰이크까지 마친다. HTTP transport는 SSRF 검사를 통과한
+//! 주소로 연결을 고정하고 `initialize` → `tools/list` 까지 마친 뒤 호출마다 그 URL 로 JSON-RPC POST 를
+//! 보낸다(plan/16 SM-3 — 예전에는 핸드셰이크를 생략해 도구 목록이 비어 있었다).
 //!
 //! `skill_mcp_call`(2026-12-04 신규) 이 실제로 동작하려면 `start` 가 단순 생명주기
 //! 추적을 넘어 진짜 통신 채널을 쥐고 있어야 한다 — 그래서 stdio 의 "시작 성공"은
 //! 이제 "핸드셰이크 성공"을 뜻한다(이전엔 프로세스가 떴는지만 봤다. 아래 테스트의
 //! 가짜 MCP 서버 스크립트가 이 차이를 반영한다).
 
-use crate::mcp::{McpLifecycle, McpServerConfig};
+use crate::mcp::{McpClient, McpLifecycle, McpServerConfig};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -33,6 +33,18 @@ pub struct SkillMcpConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub url: Option<String>,
+    /// stdio 서버가 받을 환경 변수(plan/16 SM-9). 값의 `${VAR}` 는 시작할 때 풀어 쓴다.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// http 서버로 보낼 요청 헤더(plan/16 SM-9). 값의 `${VAR}` 는 시작할 때 풀어 쓴다.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// stdio 서버의 작업 폴더(상대 경로는 작업공간 기준).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// `mcp:` 블록에 있었지만 지원하지 않아 무시한 키 — 조용히 버리지 않고 목록에 보여 준다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_keys: Vec<String>,
 }
 
 fn default_transport() -> String {
@@ -174,30 +186,15 @@ impl SkillMcpManager {
                 .url
                 .clone()
                 .ok_or_else(|| format!("http transport requires url for skill '{skill_name}'"))?;
-            // SEC-H02: fail-closed URL 파싱(userinfo 거부, http/https 제한, IPv4-mapped/IPv6/DNS 차단).
-            let parsed = crate::p10_tools::parse_safe_fetch_url(&url)
-                .map_err(|reason| format!("SSRF blocked: invalid url ({reason})"))?;
-            if crate::p10_tools::is_blocked_network_address(&parsed.host) {
-                return Err(format!(
-                    "SSRF blocked: {url} resolves to private/blocked address {}",
-                    parsed.host
-                ));
-            }
-            let port = parsed.port.unwrap_or(if parsed.scheme == "https" { 443 } else { 80 });
-            if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(parsed.host.as_str(), port)) {
-                for sa in addrs {
-                    if crate::p10_tools::is_blocked_ip(sa.ip()) {
-                        return Err(format!(
-                            "SSRF blocked: {url} resolves to private/blocked address {}",
-                            sa.ip()
-                        ));
-                    }
-                }
-            }
-            let transport =
-                crate::mcp::McpHttpTransport::new_unchecked(&url, std::time::Duration::from_secs(30), &[]);
+            let transport = build_http_transport(&url, &expand_pairs(&config.headers, cwd))?;
+            // 스트리머블 HTTP 서버는 `initialize` 를 먼저 받아야 한다 — 핸드셰이크까지 하고 도구 목록을 얻는다.
+            let client = McpClient::new(transport, std::time::Duration::from_secs(30));
+            let tools = client
+                .initialize()
+                .and_then(|_| client.list_tools())
+                .map_err(|e| format!("Failed to start MCP server for '{skill_name}': {}", e.msg()))?;
             let mut lifecycle = McpLifecycle::new(skill_name);
-            lifecycle.attach(Box::new(transport), Vec::new());
+            lifecycle.attach_client(std::sync::Arc::new(client), tools);
             self.lifecycles.insert(skill_name.to_string(), lifecycle);
             return Ok(skill_name.to_string());
         }
@@ -209,11 +206,12 @@ impl SkillMcpManager {
             transport: "stdio".into(),
             command: cmd.clone(),
             args: config.args.clone(),
+            env: expand_pairs(&config.env, cwd),
             ..Default::default()
         };
         let mut lifecycle = McpLifecycle::new(skill_name);
         lifecycle
-            .connect(&mcp_cfg, cwd)
+            .connect(&mcp_cfg, &stdio_cwd(&config, cwd))
             .map_err(|e| format!("Failed to start MCP server '{}': {}", cmd, e.msg()))?;
         self.lifecycles.insert(skill_name.to_string(), lifecycle);
         Ok(skill_name.to_string())
@@ -288,6 +286,70 @@ impl SkillMcpManager {
     }
 }
 
+/// `${VAR}` 를 풀어 `(이름, 값)` 목록으로 만든다 — 풀지 못한 변수는 글자 그대로 남는다(`expand_placeholders`).
+fn expand_pairs(map: &std::collections::BTreeMap<String, String>, workspace: &Path) -> Vec<(String, String)> {
+    map.iter()
+        .map(|(k, v)| (k.clone(), crate::claude_compat::expand_placeholders(v, None, workspace)))
+        .collect()
+}
+
+/// stdio 서버를 띄울 작업 폴더 — 설정의 `cwd`(상대 경로는 작업공간 기준), 없으면 작업공간.
+fn stdio_cwd(config: &SkillMcpConfig, workspace: &Path) -> std::path::PathBuf {
+    match config.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => {
+            let p = Path::new(c);
+            if p.is_absolute() { p.to_path_buf() } else { workspace.join(p) }
+        }
+        None => workspace.to_path_buf(),
+    }
+}
+
+/// 시험에서만, 지정한 포트의 루프백 주소를 허용한다(가짜 HTTP 서버를 쓰려고) — 실제 실행에서는 항상 차단.
+#[cfg(test)]
+pub(crate) static TEST_ALLOW_LOOPBACK_PORTS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+fn loopback_allowed_for_tests(port: u16) -> bool {
+    #[cfg(test)]
+    {
+        port != 0 && TEST_ALLOW_LOOPBACK_PORTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&port)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = port;
+        false
+    }
+}
+
+/// 스킬 HTTP MCP 의 연결 전송을 만든다 — SSRF 검사(스킴·userinfo·사설/루프백 차단)와 DNS 조회를 하고,
+/// 검사를 통과한 **그 주소로 연결을 고정**한다(검사 뒤 DNS 가 바뀌어도 따라가지 않는다, plan/16 SM-12).
+/// DNS 조회가 블로킹이므로 호출부는 전역 매니저 락 밖에서(`spawn_blocking`) 불러야 한다.
+pub(crate) fn build_http_transport(
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<Box<dyn crate::mcp::Transport>, String> {
+    // SEC-H02: fail-closed URL 파싱(userinfo 거부, http/https 제한, IPv4-mapped/IPv6/DNS 차단).
+    let parsed = crate::p10_tools::parse_safe_fetch_url(url).map_err(|reason| format!("SSRF blocked: invalid url ({reason})"))?;
+    let port = parsed.port.unwrap_or(if parsed.scheme == "https" { 443 } else { 80 });
+    let allow_loopback = loopback_allowed_for_tests(port);
+    if !allow_loopback && crate::p10_tools::is_blocked_network_address(&parsed.host) {
+        return Err(format!("SSRF blocked: {url} resolves to private/blocked address {}", parsed.host));
+    }
+    let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(parsed.host.as_str(), port))
+        .map_err(|e| format!("Could not resolve host '{}': {e}", parsed.host))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("Could not resolve host '{}'", parsed.host));
+    }
+    if !allow_loopback {
+        if let Some(sa) = addrs.iter().find(|sa| crate::p10_tools::is_blocked_ip(sa.ip())) {
+            return Err(format!("SSRF blocked: {url} resolves to private/blocked address {}", sa.ip()));
+        }
+    }
+    let transport = crate::mcp::McpHttpTransport::new_pinned(url, std::time::Duration::from_secs(30), headers, &parsed.host, addrs[0])
+        .map_err(|e| e.msg())?;
+    Ok(Box::new(transport))
+}
+
 /// `skill_mcp_start`를 취소 가능하게 수행한다 — agent.rs 의 메인 턴 루프에서만 쓴다(동기
 /// 테스트/다른 호출부는 `SkillMcpManager::start()`를 그대로 쓴다).
 ///
@@ -312,25 +374,41 @@ pub async fn start_cancellable(
     }
     .ok_or_else(|| format!("No MCP config found for skill '{skill_name}'"))?;
 
-    if config.transport == "http" {
-        // attach() 는 핸드셰이크를 생략한다 — 블로킹이 없으니 기존 동기 경로로도 충분하다.
-        let mut mgr = shared_manager().lock().unwrap_or_else(|e| e.into_inner());
-        return mgr.start(skill_name, cwd);
-    }
-
-    let Some(cmd) = config.command.clone() else {
-        return Err(format!("stdio transport requires command for skill '{skill_name}'"));
+    let transport: Box<dyn crate::mcp::Transport> = if config.transport == "http" {
+        let url = config
+            .url
+            .clone()
+            .ok_or_else(|| format!("http transport requires url for skill '{skill_name}'"))?;
+        let headers = expand_pairs(&config.headers, cwd);
+        // DNS 조회·SSRF 검사는 블로킹이다 — 전역 락 밖에서, 중지 신호와 경합시킨다(plan/16 SM-12).
+        let prepare = tokio::task::spawn_blocking(move || build_http_transport(&url, &headers));
+        let mut cancel_rx = cancel_rx.clone();
+        if *cancel_rx.borrow_and_update() {
+            return Err("Run was stopped by the user.".to_string());
+        }
+        tokio::select! {
+            joined = prepare => {
+                joined.unwrap_or_else(|e| Err(format!("http prepare worker panicked: {e}")))?
+            }
+            _ = async {
+                if cancel_rx.wait_for(|v| *v).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => return Err("Run was stopped by the user.".to_string()),
+        }
+    } else {
+        let Some(cmd) = config.command.clone() else {
+            return Err(format!("stdio transport requires command for skill '{skill_name}'"));
+        };
+        // 프로세스 스폰 자체는 빠르다(네트워크 대기 없음) — 전역 락 밖에서 바로 한다.
+        match crate::mcp::McpStdioTransport::spawn(&cmd, &config.args, &stdio_cwd(&config, cwd), &expand_pairs(&config.env, cwd)) {
+            Ok(t) => Box::new(t),
+            Err(e) => return Err(format!("Failed to start MCP server '{cmd}': {}", e.msg())),
+        }
     };
-    let args = config.args.clone();
-    let cwd_owned = cwd.to_path_buf();
-
-    // 프로세스 스폰 자체는 빠르다(네트워크 대기 없음) — 전역 락 밖에서 바로 한다.
-    let transport = match crate::mcp::McpStdioTransport::spawn(&cmd, &args, &cwd_owned, &[]) {
-        Ok(t) => t,
-        Err(e) => return Err(format!("Failed to start MCP server '{cmd}': {}", e.msg())),
-    };
+    let cmd = config.command.clone().unwrap_or_else(|| config.url.clone().unwrap_or_default());
     let client = std::sync::Arc::new(crate::mcp::McpClient::new(
-        Box::new(transport),
+        transport,
         std::time::Duration::from_secs(30),
     ));
     let client_for_task = client.clone();
@@ -439,6 +517,73 @@ fn extract_host(url: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+/// initialize 에 `Mcp-Session-Id` 를 발급하고, 이후 요청에 그 헤더가 없거나 `Accept` 에 두 형식이 없으면 400 을
+/// 내는 가짜 스트리머블 HTTP MCP 서버. `(주소 포트, 받은 요청 수)`.
+pub(crate) fn fake_http_mcp_server() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits2 = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let hits = hits2.clone();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let head = text[..head_end].to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if buf.len() >= head_end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let head_end = text.find("\r\n\r\n").unwrap();
+                let head = text[..head_end].to_ascii_lowercase();
+                let body: Value = serde_json::from_str(&text[head_end + 4..]).unwrap_or(json!({}));
+                let method = body["method"].as_str().unwrap_or("").to_string();
+                let accept_ok = head.contains("accept: application/json, text/event-stream");
+                let session_ok = method == "initialize" || head.contains("mcp-session-id: sess-42");
+                let (status, extra, payload) = if !accept_ok || !session_ok {
+                    ("400 Bad Request", String::new(), "bad".to_string())
+                } else if body.get("id").is_none() {
+                    ("202 Accepted", String::new(), String::new())
+                } else {
+                    let result = match method.as_str() {
+                        "initialize" => json!({ "protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": { "name": "h", "version": "1" } }),
+                        "tools/list" => json!({ "tools": [{ "name": "ping", "description": "p", "inputSchema": { "type": "object" } }] }),
+                        _ => json!({ "content": [{ "type": "text", "text": "pong" }] }),
+                    };
+                    let extra = if method == "initialize" { "Mcp-Session-Id: sess-42\r\n".to_string() } else { String::new() };
+                    ("200 OK", extra, json!({ "jsonrpc": "2.0", "id": body["id"], "result": result }).to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+    (port, hits)
+}
+
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -450,6 +595,10 @@ mod tests {
             command: Some(command.into()),
             args: args.iter().map(|s| s.to_string()).collect(),
             url: None,
+            env: Default::default(),
+            headers: Default::default(),
+            cwd: None,
+            ignored_keys: Vec::new(),
         }
     }
 
@@ -460,6 +609,10 @@ mod tests {
             command: None,
             args: vec![],
             url: Some(url.into()),
+            env: Default::default(),
+            headers: Default::default(),
+            cwd: None,
+            ignored_keys: Vec::new(),
         }
     }
 
@@ -629,10 +782,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
         // 192.168 도 블록.
         m.register("lan", http_cfg("http://192.168.1.5:8080"));
         assert!(m.start("lan", &cwd).unwrap_err().contains("SSRF blocked"));
-        // 퍼블릭 — ok(핸드셰이크는 생략 — attach 만).
-        m.register("pub", http_cfg("http://8.8.8.8:8080"));
-        assert!(m.start("pub", &cwd).is_ok());
-        assert!(m.is_running("pub"));
+        // 퍼블릭 주소는 SSRF 검사를 통과한다 — 그 뒤 연결/핸드셰이크 단계에서 실패해도 SSRF 오류는 아니다
+        // (여기서는 연결을 기다리지 않도록 도달 불가 주소 대신 검사 함수만 확인한다).
+        assert!(build_http_transport("http://8.8.8.8:8080", &[]).is_ok());
+        assert!(!m.is_running("pub"));
     }
 
     #[test]
@@ -785,5 +938,86 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let mut mgr = shared_manager().lock().unwrap_or_else(|e| e.into_inner());
         mgr.unregister(&skill); // shared_manager() 는 프로세스 전체에서 하나뿐이다 — 정리한다.
         mgr.unregister(&other);
+    }
+
+    // ---- plan/16 묶음 D (SM-3, SM-12, SM-9) + 묶음 E 의 HTTP 헤더(SM-6)
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sm3_sm6_http_skill_server_is_initialized_lists_tools_and_keeps_the_session() {
+        let (port, hits) = fake_http_mcp_server();
+        TEST_ALLOW_LOOPBACK_PORTS.lock().unwrap_or_else(|e| e.into_inner()).push(port);
+        let skill = format!("http-{}", uuid::Uuid::new_v4());
+        shared_manager()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register(&skill, http_cfg(&format!("http://127.0.0.1:{port}/mcp")));
+        let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cwd = std::env::temp_dir();
+        start_cancellable(&skill, &cwd, &cancel_rx).await.expect("start must handshake");
+        {
+            let mgr = shared_manager().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(mgr.is_running(&skill));
+            let tools = mgr.tools_for(&skill);
+            assert_eq!(tools.len(), 1, "the tool list must come from tools/list: {tools:?}");
+            assert_eq!(tools[0]["name"], "ping");
+        }
+        let out = call_cancellable(&skill, "ping", &json!({}), &cancel_rx).await.expect("call with the session header");
+        assert_eq!(out["content"][0]["text"], "pong");
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 4, "initialize + initialized + tools/list + tools/call");
+        shared_manager().lock().unwrap_or_else(|e| e.into_inner()).stop(&skill).unwrap();
+        shared_manager().lock().unwrap_or_else(|e| e.into_inner()).unregister(&skill);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sm3_http_start_fails_when_the_server_does_not_speak_mcp_and_cancel_is_immediate() {
+        // 열려 있지만 아무 말도 하지 않는 포트 — 핸드셰이크가 멈추므로 취소 신호가 곧바로 먹어야 한다.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        TEST_ALLOW_LOOPBACK_PORTS.lock().unwrap_or_else(|e| e.into_inner()).push(port);
+        let skill = format!("mute-{}", uuid::Uuid::new_v4());
+        shared_manager().lock().unwrap_or_else(|e| e.into_inner()).register(&skill, http_cfg(&format!("http://127.0.0.1:{port}/mcp")));
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cwd = std::env::temp_dir();
+        let started = std::time::Instant::now();
+        let skill2 = skill.clone();
+        let handle = tokio::spawn(async move { start_cancellable(&skill2, &cwd, &cancel_rx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let early = handle.is_finished();
+        let _ = cancel_tx.send(true);
+        let result = handle.await.unwrap();
+        assert!(!early, "start ended before the cancel: {result:?}");
+        assert!(result.unwrap_err().contains("stopped by the user"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(!shared_manager().lock().unwrap_or_else(|e| e.into_inner()).is_running(&skill));
+        shared_manager().lock().unwrap_or_else(|e| e.into_inner()).unregister(&skill);
+        drop(listener);
+    }
+
+    #[test]
+    fn sm12_loopback_and_unresolvable_targets_are_refused_before_any_connection() {
+        assert!(build_http_transport("http://127.0.0.1:9/mcp", &[]).err().unwrap().contains("SSRF blocked"));
+        assert!(build_http_transport("http://[::1]:9/mcp", &[]).is_err());
+        assert!(build_http_transport("http://user:pw@example.com/mcp", &[]).is_err());
+        assert!(build_http_transport("ftp://example.com/mcp", &[]).is_err());
+    }
+
+    #[test]
+    fn sm9_env_headers_cwd_and_ignored_keys_round_trip_through_the_frontmatter() {
+        let raw = "---\nname: tok\ndescription: d\nmcp:\n  name: srv\n  command: node\n  args: [\"a.js\", \"--x\"]\n  cwd: tools\n  env:\n    API_KEY: \"${MY_KEY}\"\n    MODE: fast\n  headers:\n    Authorization: Bearer ${TOK}\n  retries: 3\n---\nbody\n";
+        let rec = crate::p11_runtime::parse_skill(raw, "/s/tok/SKILL.md").unwrap();
+        let cfg = rec.mcp.unwrap();
+        assert_eq!(cfg.command.as_deref(), Some("node"));
+        assert_eq!(cfg.args, vec!["a.js".to_string(), "--x".to_string()]);
+        assert_eq!(cfg.cwd.as_deref(), Some("tools"));
+        assert_eq!(cfg.env.get("API_KEY").map(String::as_str), Some("${MY_KEY}"));
+        assert_eq!(cfg.env.get("MODE").map(String::as_str), Some("fast"));
+        assert_eq!(cfg.headers.get("Authorization").map(String::as_str), Some("Bearer ${TOK}"));
+        assert_eq!(cfg.ignored_keys, vec!["retries".to_string()]);
+        // 탭으로 들여써도 읽힌다.
+        let tabbed = "---\nname: t\nmcp:\n\tname: srv\n\tcommand: node\n---\nbody\n";
+        assert_eq!(crate::p11_runtime::parse_skill(tabbed, "/s/t/SKILL.md").unwrap().mcp.unwrap().command.as_deref(), Some("node"));
+        // 멀티라인 args 리스트(기존 형식)도 그대로.
+        let listy = "---\nname: l\nmcp:\n  name: srv\n  command: npx\n  args:\n    - \"-y\"\n    - pkg\n---\nbody\n";
+        assert_eq!(crate::p11_runtime::parse_skill(listy, "/s/l/SKILL.md").unwrap().mcp.unwrap().args, vec!["-y".to_string(), "pkg".to_string()]);
     }
 }

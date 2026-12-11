@@ -15,7 +15,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -23,11 +23,153 @@ use tokio::net::{TcpListener, TcpStream};
 pub const A2A_PROTOCOL_VERSION: &str = "1.0";
 pub const WELL_KNOWN_AGENT_CARD_PATH: &str = "/.well-known/agent-card.json";
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Agent Card 응답 본문 상한.
+const MAX_CARD_BYTES: usize = 1024 * 1024;
 const DEFAULT_LOG_READ_LIMIT: usize = 40;
 /// D-10(plan/14): 작업 로그가 이 크기를 넘으면 한 번 `.1` 로 돌린다(최근 1개만 유지).
 const A2A_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// 최근 항목을 읽을 때 항목 하나에 잡는 바이트 상한(끝에서부터 이만큼×개수만 읽는다).
 const A2A_LOG_BYTES_PER_ENTRY: u64 = 4096;
+/// M-2(plan/17): 동시에 열 수 있는 연결 수와, 그중 느린 핸들러(`message/send`)가 붙잡을 수 있는 수.
+/// 핸들러 몫을 연결 몫보다 작게 둬서 핸들러가 전부 묶여도 Agent Card 조회·상태 조회·취소는 항상 받을 수 있다.
+const MAX_CONNECTIONS: usize = 64;
+const MAX_HANDLERS: usize = 32;
+/// 핸들러 한 번의 상한 — 서브 에이전트 호출의 최대 시간(600초)에 여유 60초.
+const HANDLER_TIMEOUT_SECS: u64 = 660;
+/// M-1(plan/17): A2A 호출이 서로를 다시 부르는 깊이 상한. 이를 넘으면 순환으로 보고 거절한다.
+pub const MAX_A2A_HOPS: u32 = 4;
+/// 호출 깊이를 실어 보내는 요청 헤더.
+pub const A2A_HOPS_HEADER: &str = "X-Connect-A2A-Hops";
+
+tokio::task_local! {
+    /// 지금 처리 중인 A2A 요청의 호출 깊이 — 서버가 핸들러를 이 범위 안에서 실행하고, 클라이언트는 `+1` 을 헤더로 보낸다.
+    pub static A2A_HOPS: u32;
+}
+
+/// 클라이언트가 이번 요청에 실을 호출 깊이(바깥 요청 깊이 + 1, 바깥 요청이 없으면 1).
+pub fn outgoing_hops() -> u32 {
+    A2A_HOPS.try_with(|h| *h).unwrap_or(0).saturating_add(1)
+}
+
+/// 시간 초과로 끝난 요청의 오류 앞에 붙는 표지 — 원격이 아직 처리 중일 수 있어 다시 보내지 않는다(`is_retryable_send_error`).
+pub const TIMEOUT_MARK: &str = "[timeout] ";
+
+/// 경로 한 조각으로 쓸 값을 퍼센트 인코딩한다(영숫자와 `-_.~` 만 그대로). 원격이 돌려준 작업 id 에 `/`·`?` 가 있어도
+/// 요청 경로가 바뀌지 않게 한다.
+pub(crate) fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn send_error(what: &str, e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        format!("{TIMEOUT_MARK}{what}: {e} (the remote agent may still be working on it)")
+    } else {
+        format!("{what}: {e}")
+    }
+}
+
+/// 보내기 오류를 다시 시도해 볼 만한가 — 연결 실패 · 429 · 5xx 만. 시간 초과(원격이 아직 처리 중일 수 있어 중복 작업을 만든다) ·
+/// 4xx(인증 · 요청 오류) · 응답 해석 실패는 다시 보내도 같다.
+pub fn is_retryable_send_error(e: &str) -> bool {
+    if e.starts_with(TIMEOUT_MARK) {
+        return false;
+    }
+    if let Some(rest) = e.strip_prefix("HTTP ") {
+        let code: u16 = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        return code == 429 || (500..600).contains(&code);
+    }
+    !(e.contains("parse error") || e.contains("decode failed") || e.contains("Unrecognized A2A") || e.contains("JSON-RPC error"))
+}
+
+#[cfg(test)]
+static TEST_HANDLER_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn handler_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_HANDLER_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    Duration::from_secs(HANDLER_TIMEOUT_SECS)
+}
+
+/// 핸들러를 부르지 못했거나 끝내지 못한 이유.
+enum HandlerFailure {
+    /// 동시 처리 한도 초과.
+    Busy,
+    /// 시간 제한 초과.
+    Timeout,
+    /// A2A 호출이 서로를 되부르는 순환.
+    Loop,
+    /// 핸들러가 오류를 돌려줌.
+    Failed(String),
+}
+
+impl HandlerFailure {
+    fn http(&self) -> (u16, &'static str) {
+        match self {
+            HandlerFailure::Busy => (503, "Service Unavailable"),
+            HandlerFailure::Timeout => (504, "Gateway Timeout"),
+            HandlerFailure::Loop => (508, "Loop Detected"),
+            HandlerFailure::Failed(_) => (500, "Internal Server Error"),
+        }
+    }
+
+    fn rpc_code(&self) -> i32 {
+        match self {
+            HandlerFailure::Busy => -32009,
+            HandlerFailure::Timeout => -32008,
+            HandlerFailure::Loop => -32010,
+            HandlerFailure::Failed(_) => -32000,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            HandlerFailure::Busy => "A2A server is busy; retry later".to_string(),
+            HandlerFailure::Timeout => "A2A handler timed out".to_string(),
+            HandlerFailure::Loop => format!("A2A loop detected (more than {MAX_A2A_HOPS} nested calls)"),
+            HandlerFailure::Failed(e) => e.clone(),
+        }
+    }
+}
+
+/// 핸들러를 한도·시간 제한·순환 검사와 함께 실행한다.
+async fn call_handler(
+    handler: &A2aMessageHandler,
+    work_sem: &Arc<tokio::sync::Semaphore>,
+    hops: u32,
+    agent_id: Option<String>,
+    req: SendMessageRequest,
+) -> Result<SendMessageResponse, HandlerFailure> {
+    if hops > MAX_A2A_HOPS {
+        return Err(HandlerFailure::Loop);
+    }
+    let Ok(_permit) = work_sem.clone().try_acquire_owned() else {
+        return Err(HandlerFailure::Busy);
+    };
+    let fut = A2A_HOPS.scope(hops, handler(agent_id, req));
+    match tokio::time::timeout(handler_timeout(), fut).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) => Err(HandlerFailure::Failed(e)),
+        Err(_) => Err(HandlerFailure::Timeout),
+    }
+}
+
+fn failure_response(f: &HandlerFailure) -> (u16, &'static str, Value) {
+    let (code, reason) = f.http();
+    (code, reason, json!({ "error": f.message() }))
+}
 
 // ================================================================ Time & Utilities
 
@@ -71,23 +213,23 @@ fn truncate_str_utf8(s: &str, max_bytes: usize) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskState {
-    #[serde(rename = "TASK_STATE_UNSPECIFIED")]
+    #[serde(rename = "TASK_STATE_UNSPECIFIED", alias = "unknown", alias = "unspecified")]
     Unspecified,
-    #[serde(rename = "TASK_STATE_SUBMITTED")]
+    #[serde(rename = "TASK_STATE_SUBMITTED", alias = "submitted")]
     Submitted,
-    #[serde(rename = "TASK_STATE_WORKING")]
+    #[serde(rename = "TASK_STATE_WORKING", alias = "working")]
     Working,
-    #[serde(rename = "TASK_STATE_COMPLETED")]
+    #[serde(rename = "TASK_STATE_COMPLETED", alias = "completed")]
     Completed,
-    #[serde(rename = "TASK_STATE_FAILED")]
+    #[serde(rename = "TASK_STATE_FAILED", alias = "failed")]
     Failed,
-    #[serde(rename = "TASK_STATE_CANCELED")]
+    #[serde(rename = "TASK_STATE_CANCELED", alias = "canceled", alias = "cancelled", alias = "TASK_STATE_CANCELLED")]
     Canceled,
-    #[serde(rename = "TASK_STATE_INPUT_REQUIRED")]
+    #[serde(rename = "TASK_STATE_INPUT_REQUIRED", alias = "input-required", alias = "input_required")]
     InputRequired,
-    #[serde(rename = "TASK_STATE_REJECTED")]
+    #[serde(rename = "TASK_STATE_REJECTED", alias = "rejected")]
     Rejected,
-    #[serde(rename = "TASK_STATE_AUTH_REQUIRED")]
+    #[serde(rename = "TASK_STATE_AUTH_REQUIRED", alias = "auth-required", alias = "auth_required")]
     AuthRequired,
 }
 
@@ -522,6 +664,8 @@ pub struct CancelTaskRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
+    /// 알림(`id` 없음)도 받아들이도록 기본값(null)을 둔다 — 알림인지는 원본 JSON 에서 따로 확인한다.
+    #[serde(default)]
     pub id: Value,
     pub method: String,
     #[serde(default)]
@@ -557,6 +701,8 @@ pub struct A2aTaskStore {
 struct TaskStoreState {
     tasks: HashMap<String, Task>,
     order: Vec<String>,
+    /// M-7: 작업별 취소 알림 — `cancel_task` 가 성공하면 켜져, 그 작업을 실제로 돌리는 쪽(서브 에이전트 호출)이 멈춘다.
+    cancels: HashMap<String, tokio::sync::watch::Sender<bool>>,
 }
 
 impl A2aTaskStore {
@@ -609,9 +755,22 @@ impl A2aTaskStore {
             while guard.order.len() > MAX_STORED_TASKS {
                 let oldest = guard.order.remove(0);
                 guard.tasks.remove(&oldest);
+                guard.cancels.remove(&oldest);
             }
         }
         task
+    }
+
+    /// 이 작업의 취소 알림을 받는 쪽을 만든다. `cancel_task` 가 성공하면 값이 `true` 가 된다(작업이 없으면 항상 `false`).
+    /// 작업이 끝나면(`update_status` 로 종단 상태) 알림은 정리되고, 받는 쪽은 "닫힘"이 된다.
+    pub fn register_cancel(&self, task_id: &str) -> tokio::sync::watch::Receiver<bool> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.tasks.contains_key(task_id) {
+                guard.cancels.insert(task_id.to_string(), tx);
+            }
+        }
+        rx
     }
 
     pub fn update_status(
@@ -636,7 +795,11 @@ impl A2aTaskStore {
             message: status_msg,
             timestamp: now_rfc3339(),
         };
-        Some(task.clone())
+        let out = task.clone();
+        if state.is_terminal() {
+            guard.cancels.remove(task_id);
+        }
+        Some(out)
     }
 
     pub fn add_artifact(&self, task_id: &str, artifact: Artifact) -> Option<Task> {
@@ -694,18 +857,28 @@ impl A2aTaskStore {
             .cloned()
             .collect();
         let total_size = matched.len() as i32;
-        matched.truncate(page_size);
-        for t in &mut matched {
-            if !include_artifacts {
+        // M-18(plan/17): `page_token` 은 건너뛸 개수(오프셋)다 — 첫 100개를 넘어서도 다음 쪽을 받을 수 있다.
+        // 해석할 수 없는 토큰은 첫 쪽으로 본다(오류로 돌려 클라이언트를 막지 않는다).
+        let offset = req
+            .page_token
+            .as_deref()
+            .and_then(|t| t.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(matched.len());
+        let mut page: Vec<Task> = matched.drain(offset..).take(page_size).collect();
+        let next_page_token = if offset + page.len() < total_size as usize {
+            (offset + page.len()).to_string()
+        } else {
+            String::new()
+        };
+        if !include_artifacts {
+            for t in &mut page {
                 t.artifacts.clear();
-            }
-            if let Some(limit) = req.page_size.and(None::<usize>) {
-                let _ = limit;
             }
         }
         ListTasksResponse {
-            tasks: matched,
-            next_page_token: String::new(),
+            tasks: page,
+            next_page_token,
             page_size: page_size as i32,
             total_size,
         }
@@ -737,7 +910,11 @@ impl A2aTaskStore {
             message: Some(msg),
             timestamp: now_rfc3339(),
         };
-        Ok(task.clone())
+        let out = task.clone();
+        if let Some(tx) = guard.cancels.remove(task_id) {
+            let _ = tx.send(true);
+        }
+        Ok(out)
     }
 }
 
@@ -782,14 +959,16 @@ pub fn append_a2a_task_log_to(path: &Path, entry: &A2aTaskLogEntry) -> Result<()
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
-    let line = serde_json::to_string(entry).map_err(|e| format!("serialize error: {e}"))?;
+    let mut line = serde_json::to_string(entry).map_err(|e| format!("serialize error: {e}"))?;
+    // M-14: 한 줄을 쓰기 한 번으로 — `writeln!` 은 본문과 줄바꿈을 따로 써서 동시 기록 때 줄이 섞일 수 있다.
+    line.push('\n');
     rotate_a2a_log_if_large(path, A2A_LOG_MAX_BYTES);
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| format!("open a2a log failed: {e}"))?;
-    writeln!(f, "{line}").map_err(|e| format!("write a2a log failed: {e}"))
+    f.write_all(line.as_bytes()).map_err(|e| format!("write a2a log failed: {e}"))
 }
 
 /// 로그가 `max_bytes` 를 넘었으면 `<이름>.jsonl.1` 로 옮긴다(이전 `.1` 은 대체). 실패해도 기록은 계속한다.
@@ -801,9 +980,18 @@ fn rotate_a2a_log_if_large(path: &Path, max_bytes: u64) {
     let mut rotated = path.as_os_str().to_owned();
     rotated.push(".1");
     let rotated = PathBuf::from(rotated);
+    // M-14: 먼저 현재 파일을 임시 이름으로 옮겨 "내가 돌린다"를 확정한 뒤에만 `.1` 을 바꾼다 — 동시에 돌리려던 다른 쓰기가
+    // 갓 만든 `.1` 을 지우지 않는다(옮기기에 진 쪽은 아무것도 하지 않는다).
+    let mut moving = path.as_os_str().to_owned();
+    moving.push(format!(".rot-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+    let moving = PathBuf::from(moving);
+    if std::fs::rename(path, &moving).is_err() {
+        return;
+    }
     let _ = std::fs::remove_file(&rotated);
-    if let Err(e) = std::fs::rename(path, &rotated) {
+    if let Err(e) = std::fs::rename(&moving, &rotated) {
         eprintln!("[a2a] could not rotate the task log {}: {e}", path.display());
+        let _ = std::fs::remove_file(&moving);
     }
 }
 
@@ -898,6 +1086,156 @@ pub struct A2aVerifyResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub card: Option<AgentCard>,
     pub message: String,
+}
+
+// ================================================================ A2A 방언 협상 (plan/17 M-5 · M-15)
+
+/// 상대 서버가 쓰는 A2A 방식. 보낼 때 메서드 이름·본문 모양이 다르다.
+/// - `Legacy`: 상대를 모를 때(Agent Card 없음) — 예전 동작 그대로(`message/send` + v1 본문). 우리 서버끼리는 이대로 통한다.
+/// - `V03`: 카드가 `0.x` — `message/send`·`tasks/get`·`tasks/cancel` + 소문자 역할·`kind` 파트.
+/// - `V10`: 카드가 `1.x` — `SendMessage`·`GetTask`·`CancelTask` + `ROLE_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    Legacy,
+    V03,
+    V10,
+}
+
+impl Dialect {
+    pub fn send_method(self) -> &'static str {
+        if self == Dialect::V10 { "SendMessage" } else { "message/send" }
+    }
+
+    pub fn get_method(self) -> &'static str {
+        if self == Dialect::V10 { "GetTask" } else { "tasks/get" }
+    }
+
+    pub fn cancel_method(self) -> &'static str {
+        if self == Dialect::V10 { "CancelTask" } else { "tasks/cancel" }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Dialect::Legacy => "A2A (card unknown)",
+            Dialect::V03 => "A2A v0.3",
+            Dialect::V10 => "A2A v1.0",
+        }
+    }
+
+    /// `protocolVersion` 문자열 → 방언. `0.x` 는 v0.3, `1.x` 이상은 v1.0, 해석할 수 없으면 `Legacy`.
+    pub fn from_version(version: &str) -> Dialect {
+        let v = version.trim().trim_start_matches(['v', 'V']);
+        match v.split('.').next().and_then(|m| m.parse::<u32>().ok()) {
+            Some(0) => Dialect::V03,
+            Some(_) => Dialect::V10,
+            None => Dialect::Legacy,
+        }
+    }
+}
+
+/// 협상 결과: 보낼 방언과(선택) 카드가 알려 준 실제 JSON-RPC 주소.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Negotiated {
+    pub dialect: Dialect,
+    pub url: Option<String>,
+}
+
+impl Negotiated {
+    pub fn legacy() -> Self {
+        Negotiated { dialect: Dialect::Legacy, url: None }
+    }
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(x), Ok(y)) => {
+            x.scheme() == y.scheme() && x.host_str() == y.host_str() && x.port_or_known_default() == y.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
+/// Agent Card 로 방언과 주소를 정한다. 설정한 끝점이 카드 주소 자체(`….json` · `/.well-known/…`)일 때만 카드가 알려 준
+/// 인터페이스 주소를 쓰며, **끝점과 같은 출처(스킴·호스트·포트)** 일 때만 따른다 — 카드가 비밀(Bearer)을 다른 곳으로
+/// 보내게 만들 수 없게 한다.
+pub fn negotiate_from_card(card: &AgentCard, binding: &str, endpoint: &str) -> Negotiated {
+    let want = if binding.trim().is_empty() { "JSONRPC" } else { binding.trim() };
+    let iface = card
+        .supported_interfaces
+        .iter()
+        .find(|i| i.protocol_binding.eq_ignore_ascii_case(want))
+        .or_else(|| card.supported_interfaces.first());
+    let Some(iface) = iface else { return Negotiated::legacy() };
+    let dialect = Dialect::from_version(&iface.protocol_version);
+    let ep = endpoint.trim();
+    let looks_like_card = ep.ends_with(".json") || ep.contains("/.well-known/");
+    let url = (looks_like_card && !iface.url.trim().is_empty() && same_origin(ep, iface.url.trim()))
+        .then(|| iface.url.trim().to_string());
+    Negotiated { dialect, url }
+}
+
+const NEGOTIATE_OK_TTL: Duration = Duration::from_secs(600);
+const NEGOTIATE_FAIL_TTL: Duration = Duration::from_secs(300);
+
+fn negotiation_cache() -> &'static Mutex<HashMap<String, (Negotiated, bool, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Negotiated, bool, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 시험용: 협상 결과를 미리 심는다(응답 없는 서버를 상대로 한 시간 초과 시험이 카드 조회를 기다리지 않게).
+#[cfg(test)]
+pub fn seed_negotiation(endpoint: &str, card_url_override: &str, binding: &str, n: Negotiated) {
+    let key = format!("{}|{}|{}", endpoint.trim(), card_url_override.trim(), binding.trim().to_ascii_uppercase());
+    if let Ok(mut g) = negotiation_cache().lock() {
+        g.insert(key, (n, true, Instant::now()));
+    }
+}
+
+/// 시험·설정 변경 뒤에 협상 캐시를 비운다.
+pub fn clear_negotiation_cache() {
+    if let Ok(mut g) = negotiation_cache().lock() {
+        g.clear();
+    }
+}
+
+/// v1.0 본문(`ROLE_USER` · 파트에 `kind` 없음)을 v0.3 모양으로 바꾼다.
+pub fn to_v03_params(req: &SendMessageRequest) -> Value {
+    let mut v = serde_json::to_value(req).unwrap_or_else(|_| json!({}));
+    if let Some(m) = v.get_mut("message").and_then(Value::as_object_mut) {
+        m.insert("kind".to_string(), json!("message"));
+        let role = match m.get("role").and_then(Value::as_str) {
+            Some("ROLE_USER") => Some("user"),
+            Some("ROLE_AGENT") => Some("agent"),
+            _ => None,
+        };
+        if let Some(r) = role {
+            m.insert("role".to_string(), json!(r));
+        }
+        if let Some(parts) = m.get_mut("parts").and_then(Value::as_array_mut) {
+            for p in parts {
+                if let Some(o) = p.as_object_mut() {
+                    let kind = if o.contains_key("text") {
+                        "text"
+                    } else if o.contains_key("data") {
+                        "data"
+                    } else {
+                        "file"
+                    };
+                    o.insert("kind".to_string(), json!(kind));
+                    o.remove("mediaType");
+                }
+            }
+        }
+    }
+    if let Some(cfg) = v.get_mut("configuration").and_then(Value::as_object_mut) {
+        if let Some(ri) = cfg.remove("returnImmediately").and_then(|x| x.as_bool()) {
+            cfg.insert("blocking".to_string(), json!(!ri));
+        }
+    }
+    if let Some(o) = v.as_object_mut() {
+        o.remove("tenant");
+    }
+    v
 }
 
 pub struct A2aClient;
@@ -1012,7 +1350,7 @@ impl A2aClient {
         let req_timeout = Duration::from_secs(timeout_sec.clamp(3, 120));
         let mut req = client
             .get(&card_url)
-            .timeout(req_timeout)
+            .timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string())
             .header("Accept", "application/json");
         if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Authorization", format!("Bearer {tok}"));
@@ -1023,7 +1361,7 @@ impl A2aClient {
                 let status = resp.status();
                 let latency_ms = started.elapsed().as_millis() as u64;
                 if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = crate::http_pool::read_bounded_text(resp, MAX_CARD_BYTES).await.unwrap_or_default();
                     return A2aDiscoveryResult {
                         ok: false,
                         card_url,
@@ -1036,7 +1374,12 @@ impl A2aClient {
                         ),
                     };
                 }
-                match resp.json::<Value>().await {
+                // M-15: 응답 크기에 상한을 둔다 — 거대한 응답이 메모리를 채우지 못하게(다른 호출은 8 MiB 상한이 이미 있다).
+                let parsed = match crate::http_pool::read_bounded_text(resp, MAX_CARD_BYTES).await {
+                    Ok(text) => serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                };
+                match parsed {
                     Ok(raw) => match parse_agent_card_flexible(&raw, trimmed) {
                         Ok(card) => {
                             let skills_n = card.skills.len();
@@ -1089,6 +1432,18 @@ impl A2aClient {
         req: &SendMessageRequest,
         timeout_sec: u64,
     ) -> Result<SendMessageResponse, String> {
+        Self::send_message_as(endpoint_url, protocol_binding, auth_bearer, req, timeout_sec, Dialect::Legacy).await
+    }
+
+    /// `send_message` 와 같되 상대의 방언(`Dialect`)에 맞춰 메서드 이름·본문을 만든다(plan/17 M-5).
+    pub async fn send_message_as(
+        endpoint_url: &str,
+        protocol_binding: &str,
+        auth_bearer: Option<&str>,
+        req: &SendMessageRequest,
+        timeout_sec: u64,
+        dialect: Dialect,
+    ) -> Result<SendMessageResponse, String> {
         let base = endpoint_url.trim().trim_end_matches('/');
         if base.is_empty() {
             return Err("A2A endpoint_url is empty".to_string());
@@ -1130,14 +1485,14 @@ impl A2aClient {
         let binding = protocol_binding.trim().to_ascii_uppercase();
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
             let url = format!("{base}/message:send");
-            let mut http_req = client.post(&url).timeout(req_timeout).json(req);
+            let mut http_req = client.post(&url).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string()).json(req);
             if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
                 http_req = http_req.header("Authorization", format!("Bearer {tok}"));
             }
             let resp = http_req
                 .send()
                 .await
-                .map_err(|e| format!("A2A HTTP+JSON send failed: {e}"))?;
+                .map_err(|e| send_error("A2A HTTP+JSON send failed", &e))?;
             let status = resp.status();
             let raw_body = crate::http_pool::read_bounded_text(resp, 8 * 1024 * 1024)
                 .await
@@ -1158,17 +1513,21 @@ impl A2aClient {
         let rpc_req = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: json!(uuid::Uuid::new_v4().to_string()),
-            method: "message/send".to_string(),
-            params: serde_json::to_value(req).unwrap_or_else(|_| json!({})),
+            method: dialect.send_method().to_string(),
+            params: if dialect == Dialect::V03 {
+                to_v03_params(req)
+            } else {
+                serde_json::to_value(req).unwrap_or_else(|_| json!({}))
+            },
         };
-        let mut http_req = client.post(base).timeout(req_timeout).json(&rpc_req);
+        let mut http_req = client.post(base).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string()).json(&rpc_req);
         if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             http_req = http_req.header("Authorization", format!("Bearer {tok}"));
         }
         let resp = http_req
             .send()
             .await
-            .map_err(|e| format!("A2A JSON-RPC send failed: {e}"))?;
+            .map_err(|e| send_error("A2A JSON-RPC send failed", &e))?;
         let status = resp.status();
         let raw_body = crate::http_pool::read_bounded_text(resp, 8 * 1024 * 1024)
             .await
@@ -1216,11 +1575,23 @@ impl A2aClient {
         task_id: &str,
         req_timeout: Duration,
     ) -> Result<Task, String> {
+        Self::get_task_with_client_as(client, endpoint_url, protocol_binding, auth_bearer, task_id, req_timeout, Dialect::Legacy).await
+    }
+
+    pub async fn get_task_with_client_as(
+        client: &reqwest::Client,
+        endpoint_url: &str,
+        protocol_binding: &str,
+        auth_bearer: Option<&str>,
+        task_id: &str,
+        req_timeout: Duration,
+        dialect: Dialect,
+    ) -> Result<Task, String> {
         let base = endpoint_url.trim().trim_end_matches('/');
         let binding = protocol_binding.trim().to_ascii_uppercase();
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
-            let url = format!("{base}/tasks/{task_id}");
-            let mut req = client.get(&url).timeout(req_timeout);
+            let url = format!("{base}/tasks/{}", encode_path_segment(task_id));
+            let mut req = client.get(&url).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string());
             if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             }
@@ -1239,10 +1610,10 @@ impl A2aClient {
         let rpc_req = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: json!(uuid::Uuid::new_v4().to_string()),
-            method: "tasks/get".to_string(),
+            method: dialect.get_method().to_string(),
             params: json!({ "id": task_id }),
         };
-        let mut req = client.post(base).timeout(req_timeout).json(&rpc_req);
+        let mut req = client.post(base).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string()).json(&rpc_req);
         if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
@@ -1273,13 +1644,24 @@ impl A2aClient {
         task_id: &str,
         timeout_sec: u64,
     ) -> Result<Task, String> {
+        Self::cancel_task_as(endpoint_url, protocol_binding, auth_bearer, task_id, timeout_sec, Dialect::Legacy).await
+    }
+
+    pub async fn cancel_task_as(
+        endpoint_url: &str,
+        protocol_binding: &str,
+        auth_bearer: Option<&str>,
+        task_id: &str,
+        timeout_sec: u64,
+        dialect: Dialect,
+    ) -> Result<Task, String> {
         let base = endpoint_url.trim().trim_end_matches('/');
         let client = a2a_http_client(timeout_sec, 5, 120)?;
         let req_timeout = Duration::from_secs(timeout_sec.clamp(5, 120));
         let binding = protocol_binding.trim().to_ascii_uppercase();
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
-            let url = format!("{base}/tasks/{task_id}:cancel");
-            let mut req = client.post(&url).timeout(req_timeout).json(&json!({ "id": task_id }));
+            let url = format!("{base}/tasks/{}:cancel", encode_path_segment(task_id));
+            let mut req = client.post(&url).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string()).json(&json!({ "id": task_id }));
             if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             }
@@ -1298,10 +1680,10 @@ impl A2aClient {
         let rpc_req = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: json!(uuid::Uuid::new_v4().to_string()),
-            method: "tasks/cancel".to_string(),
+            method: dialect.cancel_method().to_string(),
             params: json!({ "id": task_id }),
         };
-        let mut req = client.post(base).timeout(req_timeout).json(&rpc_req);
+        let mut req = client.post(base).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string()).json(&rpc_req);
         if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
@@ -1323,6 +1705,49 @@ impl A2aClient {
         }
         serde_json::from_value::<Task>(val["result"].clone())
             .map_err(|e| format!("Task deserialize error: {e}"))
+    }
+
+    /// 보내기 전에 상대의 방언을 알아낸다 — Agent Card 한 번(가볍게 5초 안쪽)으로 정하고 결과를 기억한다(성공 10분 · 실패 5분).
+    /// 카드를 못 받거나 해석하지 못하면 `Legacy`(예전 동작 그대로). HTTP+JSON 바인딩 · 스텁 · 빈 주소는 조회하지 않는다.
+    pub async fn negotiate(
+        endpoint_url: &str,
+        card_url_override: &str,
+        protocol_binding: &str,
+        auth_bearer: Option<&str>,
+        timeout_sec: u64,
+    ) -> Negotiated {
+        let ep = endpoint_url.trim();
+        let binding = protocol_binding.trim().to_ascii_uppercase();
+        if ep.is_empty()
+            || ep.starts_with("a2a-stub://")
+            || binding == "HTTP+JSON"
+            || binding == "HTTP_JSON"
+            || binding == "REST"
+        {
+            return Negotiated::legacy();
+        }
+        let key = format!("{ep}|{}|{binding}", card_url_override.trim());
+        if let Ok(g) = negotiation_cache().lock() {
+            if let Some((n, ok, at)) = g.get(&key) {
+                let ttl = if *ok { NEGOTIATE_OK_TTL } else { NEGOTIATE_FAIL_TTL };
+                if at.elapsed() < ttl {
+                    return n.clone();
+                }
+            }
+        }
+        let target = if card_url_override.trim().is_empty() { ep } else { card_url_override.trim() };
+        let disc = Self::discover_agent_card(target, auth_bearer, timeout_sec.min(5)).await;
+        let (n, ok) = match disc.card {
+            Some(card) if disc.ok => (negotiate_from_card(&card, &binding, ep), true),
+            _ => (Negotiated::legacy(), false),
+        };
+        if let Ok(mut g) = negotiation_cache().lock() {
+            if g.len() > 256 {
+                g.clear();
+            }
+            g.insert(key, (n.clone(), ok, Instant::now()));
+        }
+        n
     }
 
     pub async fn verify_endpoint(
@@ -1378,6 +1803,12 @@ impl A2aClient {
                 ),
             };
         }
+        // M-5: 초록 불이 "실제로 통신된다"는 뜻이 되도록, 카드가 알려 주는 방식(v0.3/v1.0)을 안내에 싣는다.
+        let negotiated = negotiate_from_card(&card, &requested_binding, endpoint_url);
+        let message = match negotiated.dialect {
+            Dialect::Legacy => disc.message,
+            d => format!("{} [{}]", disc.message, d.label()),
+        };
         A2aVerifyResult {
             ok: true,
             agent_id: agent_id.to_string(),
@@ -1386,7 +1817,7 @@ impl A2aClient {
             latency_ms: disc.latency_ms,
             skills_count,
             card: Some(card),
-            message: disc.message,
+            message,
         }
     }
 }
@@ -1410,10 +1841,13 @@ fn parse_agent_card_flexible(raw: &Value, fallback_url: &str) -> Result<AgentCar
                 url: legacy_url.to_string(),
                 protocol_binding: preferred.to_string(),
                 tenant: None,
-                protocol_version: card
-                    .version
-                    .clone()
-                    .if_empty_then(A2A_PROTOCOL_VERSION.to_string()),
+                // v0.x 카드의 `protocolVersion` 이 통신 방식을 정한다(`version` 은 에이전트 자신의 버전이다).
+                protocol_version: raw
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.trim().is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "0.3".to_string()),
             });
         }
     }
@@ -1482,23 +1916,47 @@ impl A2aHttpServer {
         let addr = listener.local_addr()?;
         let bound_port = addr.port();
         // REL-M03: 동시 연결 수 상한으로 리소스 고갈(connection flood)을 막는다.
-        let conn_sem = Arc::new(tokio::sync::Semaphore::new(64));
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+        // M-2: 느린 핸들러가 붙잡는 몫은 따로 센다 — 수락 루프는 어떤 허가도 기다리지 않는다.
+        let work_sem = Arc::new(tokio::sync::Semaphore::new(MAX_HANDLERS));
         let handle = tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(50);
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(pair) => {
+                        backoff = Duration::from_millis(50);
+                        pair
+                    }
+                    // M-3: 수락 중 일시적 오류(파일 핸들 부족 · 연결 중단 등)로 서버가 영구히 죽지 않게 한다.
+                    Err(e) => {
+                        eprintln!("[a2a] accept failed (retrying in {} ms): {e}", backoff.as_millis());
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(1));
+                        continue;
+                    }
                 };
-                let Ok(permit) = conn_sem.clone().acquire_owned().await else {
-                    break;
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    // 연결 한도 초과 — 기다리지 않고 바로 거절하고 닫는다(수락 루프는 계속 돈다).
+                    tokio::spawn(async move {
+                        let _ = write_json_response(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            &json!({ "error": "too many connections; retry later" }),
+                        )
+                        .await;
+                    });
+                    continue;
                 };
                 let cards_c = cards.clone();
                 let def_c = default_card.clone();
                 let store_c = store.clone();
                 let handler_c = handler.clone();
                 let token_c = required_token.clone();
+                let work_c = work_sem.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = handle_http_conn(stream, bound_port, cards_c, def_c, store_c, handler_c, token_c).await;
+                    let _ = handle_http_conn(stream, bound_port, cards_c, def_c, store_c, handler_c, token_c, work_c).await;
                 });
             }
         });
@@ -1554,6 +2012,7 @@ async fn handle_http_conn(
     store: A2aTaskStore,
     handler: A2aMessageHandler,
     required_token: Arc<Mutex<Option<String>>>,
+    work_sem: Arc<tokio::sync::Semaphore>,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -1672,6 +2131,8 @@ async fn handle_http_conn(
         Some(v) => v.as_slice(),
         None => &buf[he..buf.len().min(he + content_length)],
     };
+    // M-1: 이 요청이 몇 번째로 겹친 A2A 호출인지(없으면 0 — 바깥 호출이 없는 일반 클라이언트).
+    let hops = request_hops(&head_str);
 
     // SEC-M01: DNS 리바인딩 방어 — Host 헤더가 존재하면 루프백(127.0.0.1/localhost/[::1])이어야 한다.
     if !host_header_is_loopback_or_absent(&head_str) {
@@ -1769,9 +2230,12 @@ async fn handle_http_conn(
         let Ok(req) = serde_json::from_slice::<SendMessageRequest>(body_slice) else {
             return write_json_response(&mut stream, 400, "Bad Request", &json!({ "error": "invalid SendMessageRequest" })).await;
         };
-        return match handler(None, req).await {
+        return match call_handler(&handler, &work_sem, hops, None, req).await {
             Ok(resp) => write_json_response(&mut stream, 200, "OK", &json!(resp)).await,
-            Err(e) => write_json_response(&mut stream, 500, "Internal Server Error", &json!({ "error": e })).await,
+            Err(f) => {
+                let (code, reason, body) = failure_response(&f);
+                write_json_response(&mut stream, code, reason, &body).await
+            }
         };
     }
 
@@ -1783,9 +2247,12 @@ async fn handle_http_conn(
         let Ok(req) = serde_json::from_slice::<SendMessageRequest>(body_slice) else {
             return write_json_response(&mut stream, 400, "Bad Request", &json!({ "error": "invalid SendMessageRequest" })).await;
         };
-        return match handler(Some(aid), req).await {
+        return match call_handler(&handler, &work_sem, hops, Some(aid), req).await {
             Ok(resp) => write_json_response(&mut stream, 200, "OK", &json!(resp)).await,
-            Err(e) => write_json_response(&mut stream, 500, "Internal Server Error", &json!({ "error": e })).await,
+            Err(f) => {
+                let (code, reason, body) = failure_response(&f);
+                write_json_response(&mut stream, code, reason, &body).await
+            }
         };
     }
 
@@ -1795,37 +2262,43 @@ async fn handle_http_conn(
         } else {
             None
         };
-        let Ok(rpc) = serde_json::from_slice::<JsonRpcRequest>(body_slice) else {
-            let err_resp = JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id: Value::Null,
-                result: None,
-                error: Some(JsonRpcError {
-                    code: -32700,
-                    message: "Parse error".to_string(),
-                    data: None,
-                }),
-            };
-            return write_json_response(&mut stream, 400, "Bad Request", &json!(err_resp)).await;
+        // M-12: JSON-RPC 오류는 HTTP 200 + 오류 객체로 돌려주고, `id` 없는 요청(알림)은 본문 없이 204 로 답한다.
+        let raw_json = serde_json::from_slice::<Value>(body_slice).ok();
+        let is_notification = raw_json
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|o| !o.contains_key("id"));
+        let rpc_err = |id: Value, code: i32, message: &str| JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: None,
+            error: Some(JsonRpcError { code, message: message.to_string(), data: None }),
+        };
+        let Some(raw_json) = raw_json else {
+            return write_json_response(&mut stream, 200, "OK", &json!(rpc_err(Value::Null, -32700, "Parse error"))).await;
+        };
+        let Ok(rpc) = serde_json::from_value::<JsonRpcRequest>(raw_json.clone()) else {
+            let id = raw_json.get("id").cloned().unwrap_or(Value::Null);
+            return write_json_response(&mut stream, 200, "OK", &json!(rpc_err(id, -32600, "Invalid Request"))).await;
         };
 
         let resp = match rpc.method.as_str() {
             "message/send" | "SendMessage" => {
                 match serde_json::from_value::<SendMessageRequest>(rpc.params.clone()) {
-                    Ok(req) => match handler(agent_id, req).await {
+                    Ok(req) => match call_handler(&handler, &work_sem, hops, agent_id, req).await {
                         Ok(res) => JsonRpcResponse {
                             jsonrpc: "2.0".to_string(),
                             id: rpc.id,
                             result: Some(json!(res)),
                             error: None,
                         },
-                        Err(e) => JsonRpcResponse {
+                        Err(f) => JsonRpcResponse {
                             jsonrpc: "2.0".to_string(),
                             id: rpc.id,
                             result: None,
                             error: Some(JsonRpcError {
-                                code: -32000,
-                                message: e,
+                                code: f.rpc_code(),
+                                message: f.message(),
                                 data: None,
                             }),
                         },
@@ -1952,6 +2425,9 @@ async fn handle_http_conn(
                 }),
             },
         };
+        if is_notification {
+            return write_empty_response(&mut stream, 204, "No Content").await;
+        }
         return write_json_response(&mut stream, 200, "OK", &json!(resp)).await;
     }
 
@@ -2031,8 +2507,34 @@ fn bearer_token_matches(head_str: &str, token: &str) -> bool {
             let (k, v) = line.split_once(':')?;
             k.trim().eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
         })
-        .and_then(|v| v.strip_prefix("Bearer ").map(str::to_string))
+        .and_then(|v| {
+            // 스킴 이름은 대소문자를 가리지 않는다(RFC 9110) — 토큰 값은 그대로 비교한다.
+            let (scheme, rest) = v.split_once(char::is_whitespace)?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim().to_string())
+        })
         .is_some_and(|got| constant_time_eq(got.as_bytes(), token.as_bytes()))
+}
+
+/// 요청 헤더의 A2A 호출 깊이(없거나 해석할 수 없으면 0).
+fn request_hops(head_str: &str) -> u32 {
+    head_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(A2A_HOPS_HEADER).then(|| v.trim().parse::<u32>().ok())?
+        })
+        .unwrap_or(0)
+}
+
+/// 본문 없는 응답(204 등).
+async fn write_empty_response(stream: &mut TcpStream, code: u16, reason: &str) -> std::io::Result<()> {
+    let resp = format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        stream.write_all(resp.as_bytes()).await?;
+        stream.shutdown().await
+    })
+    .await;
+    Ok(())
 }
 
 async fn write_json_response(
@@ -2559,5 +3061,399 @@ mod tests {
         assert_eq!(after.status.state, TaskState::Canceled);
 
         server_handle.abort();
+    }
+
+    // ───────────── plan/17 묶음 A·B ─────────────
+
+    /// 원시 HTTP 요청 한 번을 보내고 응답 전체를 문자열로 돌려준다(`wait` 안에 안 끝나면 `"TIMEOUT"`).
+    async fn raw_http(addr: SocketAddr, req: String, wait: Duration) -> String {
+        let work = async {
+            let mut stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+            stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+            let mut buf = Vec::new();
+            let _ = stream.read_to_end(&mut buf).await;
+            Ok::<String, String>(String::from_utf8_lossy(&buf).to_string())
+        };
+        match tokio::time::timeout(wait, work).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => format!("ERR {e}"),
+            Err(_) => "TIMEOUT".to_string(),
+        }
+    }
+
+    fn rpc_post(path: &str, extra: &str, body: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const MSG_BODY: &str = r#"{"message":{"messageId":"m","role":"ROLE_USER","parts":[{"text":"x"}]}}"#;
+
+    /// M-2 · M-3(plan/17): 느린 핸들러가 한도까지 묶여도 Agent Card·상태 조회는 계속 받고, 한도를 넘는 `message:send` 는 503,
+    /// 핸들러가 끝나지 않으면 시간 제한(504)으로 풀린다. (제한 시간 재정의 전역값을 쓰는 시험이라 한 시험 안에서 차례로 확인한다.)
+    #[tokio::test]
+    async fn m2_hung_handlers_never_block_discovery_and_the_handler_limit_answers_503_then_504() {
+        TEST_HANDLER_TIMEOUT_MS.store(2500, std::sync::atomic::Ordering::SeqCst);
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered_h = entered.clone();
+        let handler: A2aMessageHandler = Arc::new(move |_a, _r| {
+            let e = entered_h.clone();
+            Box::pin(async move {
+                e.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Err("never".to_string())
+            })
+        });
+        let card = Arc::new(Mutex::new(AgentCard { name: "n".into(), ..Default::default() }));
+        let (addr, server) = A2aHttpServer::bind(
+            "127.0.0.1:0",
+            Arc::new(Mutex::new(HashMap::new())),
+            card,
+            A2aTaskStore::new(),
+            handler,
+            Arc::new(Mutex::new(None)),
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..MAX_HANDLERS {
+            let req = rpc_post("/message:send", "", MSG_BODY);
+            tokio::spawn(async move { raw_http(addr, req, Duration::from_secs(20)).await });
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while entered.load(std::sync::atomic::Ordering::SeqCst) < MAX_HANDLERS && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), MAX_HANDLERS, "all handler slots are held");
+
+        // 핸들러가 전부 묶였어도 발견·조회는 즉시 처리된다.
+        let started = Instant::now();
+        let discovery = raw_http(addr, "GET /.well-known/agent-card.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".into(), Duration::from_secs(2)).await;
+        assert!(discovery.starts_with("HTTP/1.1 200"), "{discovery}");
+        assert!(started.elapsed() < Duration::from_secs(1), "discovery waited {:?}", started.elapsed());
+        let listing = raw_http(addr, "GET /tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".into(), Duration::from_secs(2)).await;
+        assert!(listing.starts_with("HTTP/1.1 200"), "{listing}");
+
+        // 한도를 넘는 보내기는 기다리지 않고 바로 503.
+        let over = raw_http(addr, rpc_post("/message:send", "", MSG_BODY), Duration::from_secs(2)).await;
+        assert!(over.starts_with("HTTP/1.1 503"), "{over}");
+        // JSON-RPC 도 같은 한도 — 오류 코드 -32009.
+        let over_rpc = raw_http(
+            addr,
+            rpc_post("/", "", r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"m","role":"ROLE_USER","parts":[{"text":"x"}]}}}"#),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(over_rpc.contains("-32009"), "{over_rpc}");
+
+        // 시간 제한이 지나면 자리가 풀리고, 그 뒤 요청은 (다시 느려서) 504 로 끝난다.
+        tokio::time::sleep(Duration::from_millis(2800)).await;
+        let late = raw_http(addr, rpc_post("/message:send", "", MSG_BODY), Duration::from_secs(8)).await;
+        assert!(late.starts_with("HTTP/1.1 504"), "{late}");
+
+        TEST_HANDLER_TIMEOUT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+        server.abort();
+    }
+
+    /// M-12: 스킴 이름은 대소문자를 가리지 않고, `id` 없는 JSON-RPC 요청은 204, 깨진 JSON 은 200 + -32700.
+    #[tokio::test]
+    async fn m12_bearer_scheme_is_case_insensitive_notifications_get_204_and_parse_errors_are_json_rpc() {
+        let handler: A2aMessageHandler = Arc::new(|_a, _r| Box::pin(async { Err("unused".to_string()) }));
+        let (addr, server) = A2aHttpServer::bind(
+            "127.0.0.1:0",
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(AgentCard::default())),
+            A2aTaskStore::new(),
+            handler,
+            Arc::new(Mutex::new(Some("s3cr3t".to_string()))),
+        )
+        .await
+        .unwrap();
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tasks/list","params":{}}"#;
+        for scheme in ["Bearer", "bearer", "BEARER"] {
+            let r = raw_http(addr, rpc_post("/", &format!("Authorization: {scheme} s3cr3t\r\n"), list), Duration::from_secs(3)).await;
+            assert!(r.starts_with("HTTP/1.1 200"), "{scheme}: {r}");
+        }
+        let wrong = raw_http(addr, rpc_post("/", "Authorization: bearer nope\r\n", list), Duration::from_secs(3)).await;
+        assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
+        let basic = raw_http(addr, rpc_post("/", "Authorization: Basic s3cr3t\r\n", list), Duration::from_secs(3)).await;
+        assert!(basic.starts_with("HTTP/1.1 401"), "{basic}");
+
+        let auth = "Authorization: Bearer s3cr3t\r\n";
+        let note = raw_http(addr, rpc_post("/", auth, r#"{"jsonrpc":"2.0","method":"tasks/list","params":{}}"#), Duration::from_secs(3)).await;
+        assert!(note.starts_with("HTTP/1.1 204"), "{note}");
+        let broken = raw_http(addr, rpc_post("/", auth, "{not json"), Duration::from_secs(3)).await;
+        assert!(broken.starts_with("HTTP/1.1 200") && broken.contains("-32700"), "{broken}");
+        let invalid = raw_http(addr, rpc_post("/", auth, r#"{"jsonrpc":"2.0","id":7,"params":{}}"#), Duration::from_secs(3)).await;
+        assert!(invalid.contains("-32600") && invalid.contains("\"id\":7"), "{invalid}");
+        server.abort();
+    }
+
+    /// M-1: 호출 깊이 — 핸들러 안에서는 깊이가 이어지고(클라이언트가 +1 을 실어 보낸다), 한도를 넘는 요청은 508 / -32010.
+    #[tokio::test]
+    async fn m1_nested_calls_carry_a_hop_count_and_beyond_the_limit_are_refused() {
+        let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let seen_h = seen.clone();
+        let handler: A2aMessageHandler = Arc::new(move |_a, req| {
+            let seen = seen_h.clone();
+            Box::pin(async move {
+                seen.lock().unwrap().push(outgoing_hops());
+                Ok(SendMessageResponse::from_message(Message::agent_text("ok", None, req.message.context_id.clone())))
+            })
+        });
+        let (addr, server) = A2aHttpServer::bind(
+            "127.0.0.1:0",
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(AgentCard::default())),
+            A2aTaskStore::new(),
+            handler,
+            Arc::new(Mutex::new(None)),
+        )
+        .await
+        .unwrap();
+        // 헤더가 없으면 깊이 0 — 핸들러 안의 다음 호출은 1.
+        let plain = raw_http(addr, rpc_post("/message:send", "", MSG_BODY), Duration::from_secs(3)).await;
+        assert!(plain.starts_with("HTTP/1.1 200"), "{plain}");
+        let at_limit = raw_http(addr, rpc_post("/message:send", &format!("{A2A_HOPS_HEADER}: {MAX_A2A_HOPS}\r\n"), MSG_BODY), Duration::from_secs(3)).await;
+        assert!(at_limit.starts_with("HTTP/1.1 200"), "{at_limit}");
+        let over = raw_http(addr, rpc_post("/message:send", &format!("{A2A_HOPS_HEADER}: {}\r\n", MAX_A2A_HOPS + 1), MSG_BODY), Duration::from_secs(3)).await;
+        assert!(over.starts_with("HTTP/1.1 508"), "{over}");
+        let over_rpc = raw_http(
+            addr,
+            rpc_post("/", &format!("{A2A_HOPS_HEADER}: 9\r\n"), r#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m","role":"ROLE_USER","parts":[{"text":"x"}]}}}"#),
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(over_rpc.contains("-32010"), "{over_rpc}");
+        assert_eq!(*seen.lock().unwrap(), vec![1, MAX_A2A_HOPS + 1], "the handler ran only for the two allowed requests");
+        server.abort();
+    }
+
+    /// M-7: `cancel_task` 가 등록된 취소 알림을 켜고, 작업이 끝나면 알림이 정리된다.
+    #[tokio::test]
+    async fn m7_cancel_task_flips_the_registered_receiver_and_finishing_drops_it() {
+        let store = A2aTaskStore::new();
+        let t = store.create_task(Some("t1"), None, Message::user_text("x", None), None);
+        let rx = store.register_cancel(&t.id);
+        assert!(!*rx.borrow());
+        store.cancel_task(&t.id).unwrap();
+        assert!(*rx.borrow(), "canceling the task must reach whoever runs it");
+
+        let t2 = store.create_task(Some("t2"), None, Message::user_text("x", None), None);
+        let mut rx2 = store.register_cancel(&t2.id);
+        store.update_status(&t2.id, TaskState::Completed, Some("done"));
+        assert!(rx2.changed().await.is_err(), "a finished task's receiver is closed, not canceled");
+        assert!(!*rx2.borrow());
+        // 없는 작업의 알림은 켜지지 않는다.
+        assert!(!*store.register_cancel("nope").borrow());
+    }
+
+    /// M-14: 여러 스레드가 동시에 써도 모든 줄이 온전한 JSON 이다.
+    #[test]
+    fn m14_a2a_log_lines_written_concurrently_stay_whole() {
+        let dir = std::env::temp_dir().join(format!("connect-a2a-log-conc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a2a-tasks.jsonl");
+        let mut joins = Vec::new();
+        for t in 0..8 {
+            let f = file.clone();
+            joins.push(std::thread::spawn(move || {
+                for i in 0..60 {
+                    append_a2a_task_log_to(
+                        &f,
+                        &A2aTaskLogEntry { task_id: format!("t{t}-{i}"), summary: "가나다".repeat(40), ..Default::default() },
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for j in joins {
+            j.join().unwrap();
+        }
+        let raw = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 8 * 60);
+        assert!(lines.iter().all(|l| serde_json::from_str::<A2aTaskLogEntry>(l).is_ok()), "a line was torn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ───────────── plan/17 묶음 D ─────────────
+
+    #[test]
+    fn m15_path_segments_are_percent_encoded_and_send_errors_are_classified() {
+        assert_eq!(encode_path_segment("abc-DEF_1.2~x"), "abc-DEF_1.2~x");
+        assert_eq!(encode_path_segment("a/b?c#d e"), "a%2Fb%3Fc%23d%20e");
+        assert_eq!(encode_path_segment("../x"), "..%2Fx");
+        assert!(is_retryable_send_error("A2A JSON-RPC send failed: error sending request for url (http://x)"));
+        assert!(is_retryable_send_error("HTTP 503: busy"));
+        assert!(is_retryable_send_error("HTTP 429: slow down"));
+        assert!(!is_retryable_send_error("HTTP 401: nope"));
+        assert!(!is_retryable_send_error("HTTP 400: bad"));
+        assert!(!is_retryable_send_error(&format!("{TIMEOUT_MARK}A2A JSON-RPC send failed: timed out")));
+        assert!(!is_retryable_send_error("A2A JSON-RPC parse error: eof"));
+        assert!(!is_retryable_send_error("Task decode failed: x"));
+    }
+
+    /// M-15: 거대한 Agent Card 응답은 메모리를 채우지 않고 실패로 돌아온다.
+    #[tokio::test]
+    async fn m15_an_oversized_agent_card_is_refused_not_buffered() {
+        let huge = AgentCard { name: "big".into(), description: "x".repeat(MAX_CARD_BYTES + 4096), ..Default::default() };
+        let handler: A2aMessageHandler = Arc::new(|_a, _r| Box::pin(async { Err("unused".to_string()) }));
+        let (addr, server) = A2aHttpServer::bind(
+            "127.0.0.1:0",
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(huge)),
+            A2aTaskStore::new(),
+            handler,
+            Arc::new(Mutex::new(None)),
+        )
+        .await
+        .unwrap();
+        let res = A2aClient::discover_agent_card(&format!("http://{addr}"), None, 10).await;
+        assert!(!res.ok, "an oversized card must not be accepted");
+        assert!(res.message.contains("too large") || res.message.contains("exceeded"), "{}", res.message);
+        server.abort();
+    }
+
+    // ───────────── plan/17 묶음 E ─────────────
+
+    #[test]
+    fn e1_task_state_accepts_v03_lowercase_and_hyphenated_names() {
+        for (raw, want) in [
+            ("completed", TaskState::Completed),
+            ("working", TaskState::Working),
+            ("submitted", TaskState::Submitted),
+            ("failed", TaskState::Failed),
+            ("canceled", TaskState::Canceled),
+            ("cancelled", TaskState::Canceled),
+            ("rejected", TaskState::Rejected),
+            ("input-required", TaskState::InputRequired),
+            ("auth-required", TaskState::AuthRequired),
+            ("unknown", TaskState::Unspecified),
+            ("TASK_STATE_COMPLETED", TaskState::Completed),
+        ] {
+            let got: TaskState = serde_json::from_str(&format!("\"{raw}\"")).unwrap();
+            assert_eq!(got, want, "{raw}");
+        }
+        // 응답 전체도 읽힌다(kind 필드는 무시).
+        let v: Value = serde_json::from_str(
+            r#"{"kind":"task","id":"t","contextId":"c","status":{"state":"completed","message":{"kind":"message","messageId":"m","role":"agent","parts":[{"kind":"text","text":"hi"}]}}}"#,
+        )
+        .unwrap();
+        let r = parse_send_message_response(&v).unwrap();
+        assert_eq!(r.task_state(), TaskState::Completed);
+        assert_eq!(r.extract_output_text(), "hi");
+    }
+
+    #[test]
+    fn e2_dialect_follows_the_card_version_and_only_same_origin_urls_are_adopted() {
+        assert_eq!(Dialect::from_version("0.3.0"), Dialect::V03);
+        assert_eq!(Dialect::from_version("0.2"), Dialect::V03);
+        assert_eq!(Dialect::from_version("1.0"), Dialect::V10);
+        assert_eq!(Dialect::from_version("v1.2.3"), Dialect::V10);
+        assert_eq!(Dialect::from_version(""), Dialect::Legacy);
+        assert_eq!(Dialect::from_version("latest"), Dialect::Legacy);
+        assert_eq!(Dialect::V10.send_method(), "SendMessage");
+        assert_eq!(Dialect::V03.send_method(), "message/send");
+        assert_eq!(Dialect::Legacy.get_method(), "tasks/get");
+
+        let card = |url: &str, ver: &str| AgentCard {
+            name: "x".into(),
+            supported_interfaces: vec![AgentInterface {
+                url: url.into(),
+                protocol_binding: "JSONRPC".into(),
+                tenant: None,
+                protocol_version: ver.into(),
+            }],
+            ..Default::default()
+        };
+        // 끝점이 서버 주소이면 주소는 그대로 두고 방언만 정한다.
+        let n = negotiate_from_card(&card("http://h:1/rpc", "0.3.0"), "JSONRPC", "http://h:1");
+        assert_eq!(n, Negotiated { dialect: Dialect::V03, url: None });
+        // 끝점이 카드 주소이면 같은 출처의 인터페이스 주소를 쓴다.
+        let n = negotiate_from_card(&card("http://h:1/rpc", "1.0"), "JSONRPC", "http://h:1/.well-known/agent-card.json");
+        assert_eq!(n, Negotiated { dialect: Dialect::V10, url: Some("http://h:1/rpc".into()) });
+        // 다른 출처(호스트·포트)의 주소는 따르지 않는다 — 카드가 Bearer 를 다른 곳으로 보내게 하지 못한다.
+        let n = negotiate_from_card(&card("http://evil:1/rpc", "1.0"), "JSONRPC", "http://h:1/.well-known/agent-card.json");
+        assert_eq!(n.url, None);
+        let n = negotiate_from_card(&card("http://h:2/rpc", "1.0"), "JSONRPC", "http://h:1/a.json");
+        assert_eq!(n.url, None);
+        // 인터페이스가 없으면 예전 동작.
+        assert_eq!(negotiate_from_card(&AgentCard::default(), "JSONRPC", "http://h:1"), Negotiated::legacy());
+    }
+
+    #[test]
+    fn e2_v03_params_use_lowercase_roles_kinds_and_blocking() {
+        let req = SendMessageRequest {
+            tenant: Some("t".into()),
+            message: Message {
+                message_id: "m1".into(),
+                role: Role::User,
+                parts: vec![Part::text("hello"), Part::data(json!({"k": 1}))],
+                ..Default::default()
+            },
+            configuration: Some(SendMessageConfiguration {
+                accepted_output_modes: vec!["text/plain".into()],
+                history_length: None,
+                return_immediately: Some(false),
+            }),
+            metadata: None,
+        };
+        let v = to_v03_params(&req);
+        assert_eq!(v["message"]["role"], "user");
+        assert_eq!(v["message"]["kind"], "message");
+        assert_eq!(v["message"]["parts"][0]["kind"], "text");
+        assert_eq!(v["message"]["parts"][1]["kind"], "data");
+        assert!(v["message"]["parts"][0].get("mediaType").is_none());
+        assert_eq!(v["configuration"]["blocking"], true);
+        assert!(v["configuration"].get("returnImmediately").is_none());
+        assert!(v.get("tenant").is_none());
+        // 기본(Legacy/V10) 본문은 그대로 v1 모양.
+        let plain = serde_json::to_value(&req).unwrap();
+        assert_eq!(plain["message"]["role"], "ROLE_USER");
+    }
+
+    #[test]
+    fn e2_a_v03_card_takes_its_protocol_version_from_protocolversion_not_the_agent_version() {
+        let raw = json!({"name":"old","url":"http://h:1/rpc","protocolVersion":"0.3.0","version":"2.1.0"});
+        let card = parse_agent_card_flexible(&raw, "http://h:1").unwrap();
+        assert_eq!(card.supported_interfaces[0].protocol_version, "0.3.0");
+        let raw = json!({"name":"older","url":"http://h:1/rpc","version":"1.9.9"});
+        let card = parse_agent_card_flexible(&raw, "http://h:1").unwrap();
+        assert_eq!(Dialect::from_version(&card.supported_interfaces[0].protocol_version), Dialect::V03);
+    }
+
+    #[test]
+    fn g1_tasks_list_pages_through_page_token() {
+        let store = A2aTaskStore::new();
+        for i in 0..7 {
+            let _ = store.create_task(None, Some(&format!("ctx{i}")), Message::user_text(format!("m{i}"), None), None);
+        }
+        let first = store.list_tasks(&ListTasksRequest { page_size: Some(3), ..Default::default() });
+        assert_eq!(first.tasks.len(), 3);
+        assert_eq!(first.total_size, 7);
+        assert_eq!(first.next_page_token, "3");
+        let second = store.list_tasks(&ListTasksRequest {
+            page_size: Some(3),
+            page_token: Some(first.next_page_token.clone()),
+            ..Default::default()
+        });
+        assert_eq!(second.tasks.len(), 3);
+        assert_eq!(second.next_page_token, "6");
+        let third = store.list_tasks(&ListTasksRequest {
+            page_size: Some(3),
+            page_token: Some(second.next_page_token.clone()),
+            ..Default::default()
+        });
+        assert_eq!(third.tasks.len(), 1);
+        assert!(third.next_page_token.is_empty(), "the last page has no next token");
+        let ids: std::collections::HashSet<String> =
+            first.tasks.iter().chain(&second.tasks).chain(&third.tasks).map(|t| t.id.clone()).collect();
+        assert_eq!(ids.len(), 7, "no task repeated or skipped");
+        // 이상한 토큰은 첫 쪽.
+        let bad = store.list_tasks(&ListTasksRequest { page_size: Some(3), page_token: Some("zz".into()), ..Default::default() });
+        assert_eq!(bad.tasks.len(), 3);
+        assert_eq!(bad.next_page_token, "3");
     }
 }

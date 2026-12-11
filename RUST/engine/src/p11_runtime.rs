@@ -422,6 +422,20 @@ fn skill_parse_cache() -> &'static std::sync::Mutex<SkillParseCache> {
     })
 }
 
+/// 스킬 파일 크기 상한 — 이보다 큰 `SKILL.md` 는 읽지 않는다(본문은 16KB 로 잘리므로 의미가 없다).
+pub const MAX_SKILL_FILE_BYTES: u64 = 1024 * 1024;
+
+/// 스킬 파일을 읽는다 — UTF-8 이 아닌 파일(한국어 Windows 메모장의 CP949, UTF-16)도 디코딩하고,
+/// 너무 크거나 읽을 수 없으면 `Err(사유)`. 예전엔 `read_to_string` 실패가 스킬을 말없이 빼 버렸다.
+pub fn read_skill_text(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_SKILL_FILE_BYTES {
+        return Err(format!("file is larger than {} KB", MAX_SKILL_FILE_BYTES / 1024));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    crate::tools::decode_file_bytes(&bytes).map_err(|e| e.to_string())
+}
+
 /// SKILL.md 파싱 — 원본 `parseSkill`(frontmatter + 본문 절단).
 /// plan/04 §3.3: 16KB 이하 입력에 대해 256건 FIFO 프로세스 캐시를 적용해 동일 스킬 재파싱을 생략한다.
 pub fn parse_skill(raw: &str, file: &str) -> Option<SkillRecord> {
@@ -467,7 +481,10 @@ fn parse_skill_uncached(raw: &str, file: &str) -> Option<SkillRecord> {
             let mut i = 1;
             while i < end {
                 let line = lines[i];
-                if let Some((k, v)) = line.split_once(':') {
+                // 들여쓴 줄은 앞 키의 하위 항목이다 — `metadata:\n  name: x` 의 `name` 을 스킬 이름으로 읽지 않는다
+                // (plan/16 SM-7). 이 키들이 쓰는 연속줄은 각 분기가 직접 소비한다.
+                let top_level = !line.starts_with(' ') && !line.starts_with('\t');
+                if let Some((k, v)) = line.split_once(':').filter(|_| top_level) {
                     let k = k.trim();
                     let v = v.trim();
                     match k {
@@ -547,8 +564,9 @@ fn parse_skill_uncached(raw: &str, file: &str) -> Option<SkillRecord> {
                         "mcp" if v.is_empty() => {
                             let mut block: Vec<&str> = Vec::new();
                             let mut j = i + 1;
-                            while j < end && lines[j].starts_with(' ') {
-                                block.push(lines[j].trim_start());
+                            while j < end && (lines[j].starts_with(' ') || lines[j].starts_with('\t')) {
+                                // 들여쓰기를 남겨 둔다 — `env:`/`headers:` 아래 항목을 구분하는 데 쓴다.
+                                block.push(lines[j].trim_end());
                                 j += 1;
                             }
                             mcp = parse_mcp_block(&block);
@@ -633,15 +651,28 @@ fn unquote_yaml_scalar(v: &str) -> String {
 }
 
 fn parse_mcp_block(block: &[&str]) -> Option<crate::p15_mcp_skill::SkillMcpConfig> {
+    use std::collections::BTreeMap;
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    // 첫 번째로 의미 있는 줄의 들여쓰기가 이 블록의 최상위 키 줄이다.
+    let base = block.iter().filter(|l| !l.trim().is_empty()).map(|l| indent(l)).min().unwrap_or(0);
     let mut name = String::new();
     let mut transport = String::new();
     let mut command: Option<String> = None;
     let mut args: Vec<String> = Vec::new();
     let mut url: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut ignored: Vec<String> = Vec::new();
     let mut i = 0;
     while i < block.len() {
         let line = block[i];
-        if let Some((k, v)) = line.split_once(':') {
+        if line.trim().is_empty() || indent(line) > base {
+            // 최상위 키가 소비하지 않은 깊은 줄 — 건너뛴다.
+            i += 1;
+            continue;
+        }
+        if let Some((k, v)) = line.trim().split_once(':') {
             let v = unquote_yaml_scalar(v);
             let v = v.as_str();
             match k.trim() {
@@ -649,10 +680,27 @@ fn parse_mcp_block(block: &[&str]) -> Option<crate::p15_mcp_skill::SkillMcpConfi
                 "transport" => transport = v.to_string(),
                 "command" => command = Some(v.to_string()),
                 "url" => url = Some(v.to_string()),
+                "cwd" => cwd = Some(v.to_string()).filter(|c| !c.is_empty()),
+                key @ ("env" | "headers") if v.is_empty() => {
+                    // 들여쓴 `KEY: value` 줄들이 이 맵의 항목이다.
+                    let map = if key == "env" { &mut env } else { &mut headers };
+                    let mut j = i + 1;
+                    while j < block.len() && (block[j].trim().is_empty() || indent(block[j]) > base) {
+                        if let Some((ek, ev)) = block[j].trim().split_once(':') {
+                            let ek = unquote_yaml_scalar(ek);
+                            if !ek.is_empty() {
+                                map.insert(ek, unquote_yaml_scalar(ev));
+                            }
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
                 "args" => {
                     if let Some(json_part) = v.strip_prefix('[') {
                         // 인라인 JSON 배열 — 닫는 ] 까지 모은다 (블록이 한 줄로 잘려있지 않게).
-                        let joined = block[i..].iter().fold(String::new(), |acc, l| acc + l.trim_end());
+                        let joined = block[i..].iter().fold(String::new(), |acc, l| acc + l.trim());
                         if let Some(end) = joined.find(']') {
                             let src = &joined[joined.find('[').unwrap_or(0)..=end];
                             if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(src) {
@@ -676,7 +724,8 @@ fn parse_mcp_block(block: &[&str]) -> Option<crate::p15_mcp_skill::SkillMcpConfi
                         continue;
                     }
                 }
-                _ => {}
+                // 모르는 키는 조용히 버리지 않고 기록한다 — `skill_mcp_list` 가 "무시된 키" 로 알려 준다.
+                other => ignored.push(other.to_string()),
             }
         }
         i += 1;
@@ -690,6 +739,10 @@ fn parse_mcp_block(block: &[&str]) -> Option<crate::p15_mcp_skill::SkillMcpConfi
         command,
         args,
         url,
+        env,
+        headers,
+        cwd,
+        ignored_keys: ignored,
     })
 }
 
@@ -1017,7 +1070,7 @@ impl SkillLoader {
 
     /// 단일 스킬 파일 로드 — 원본 `SkillLoader.loadSkillFile`.
     pub fn load_skill_file(&mut self, file: &Path) -> Result<SkillRecord, String> {
-        let raw = std::fs::read_to_string(file)
+        let raw = read_skill_text(file)
             .map_err(|e| format!("Failed to read '{}': {}", file.display(), e))?;
         let record = parse_skill(&raw, &file.to_string_lossy())
             .ok_or_else(|| format!("Failed to parse skill from '{}'", file.display()))?;
@@ -1333,7 +1386,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&d);
         std::fs::write(
             d.join("SKILL.md"),
-            "---\nname: with-mcp\ndescription: has embedded mcp\nmcp:\n  name: srv-a\n  transport: http\n  url: https://example.com/mcp\n---\nbody",
+            "---\nname: with-mcp\ndescription: has embedded mcp\nmcp:\n  name: srv-a\n  transport: http\n  url: https://8.8.8.8/mcp\n---\nbody",
         )
         .unwrap();
         let d2 = root.join("no-mcp");
@@ -1347,15 +1400,13 @@ mod tests {
         assert_eq!(entries.len(), 1, "mcp 있는 스킬만 목록에 올라야 한다");
         assert_eq!(entries[0].skill_name, "with-mcp");
         assert_eq!(entries[0].status, "stopped");
-        // http + 퍼블릭 URL — start 통과 (SSRF 아님).
-        assert!(mgr_clone_start(&entries[0].config));
+        // http + 퍼블릭 URL — SSRF 검사를 통과해 전송이 만들어진다(연결은 하지 않는다).
+        assert!(url_passes_ssrf_check(&entries[0].config));
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn mgr_clone_start(cfg: &crate::p15_mcp_skill::SkillMcpConfig) -> bool {
-        let mut m = crate::p15_mcp_skill::SkillMcpManager::new();
-        m.register("x", cfg.clone());
-        m.start("x", &std::env::temp_dir()).is_ok()
+    fn url_passes_ssrf_check(cfg: &crate::p15_mcp_skill::SkillMcpConfig) -> bool {
+        crate::p15_mcp_skill::build_http_transport(cfg.url.as_deref().unwrap_or(""), &[]).is_ok()
     }
 
     #[test]
@@ -1429,5 +1480,39 @@ mod tests {
         assert!(hit2.is_empty(), "conditional skill must activate at most once per session");
         let reminder = SkillActivationRegistry::format_activation_reminder(&hit1).unwrap();
         assert!(reminder.contains("Use Result everywhere."));
+    }
+
+    // ---- plan/16 묶음 C (SM-7, SM-8)
+
+    #[test]
+    fn sm7_indented_frontmatter_lines_do_not_override_top_level_keys() {
+        let raw = "---\nname: real-name\ndescription: real desc\nmetadata:\n  name: impostor\n  description: other\n  paths: [\"x/**\"]\npaths: [\"src/**\"]\n---\nbody text\n";
+        let rec = parse_skill(raw, "/skills/real/SKILL.md").unwrap();
+        assert_eq!(rec.name, "real-name");
+        assert_eq!(rec.description, "real desc");
+        assert_eq!(rec.paths, vec!["src/**".to_string()]);
+        // 멀티라인 description 의 들여쓴 연속줄은 그대로 합쳐진다.
+        let folded = "---\nname: f\ndescription: >\n  first\n  second\n---\nbody\n";
+        assert_eq!(parse_skill(folded, "/skills/f/SKILL.md").unwrap().description, "first second");
+    }
+
+    #[test]
+    fn sm8_read_skill_text_decodes_utf16_rejects_oversize_and_reports_missing() {
+        let dir = std::env::temp_dir().join(format!("cc-sm8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "---\nname: 한글 스킬\ndescription: 설명\n---\n본문입니다\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let utf16 = dir.join("utf16.md");
+        std::fs::write(&utf16, &bytes).unwrap();
+        let read = read_skill_text(&utf16).unwrap();
+        assert_eq!(parse_skill(&read, "/s/utf16/SKILL.md").unwrap().name, "한글 스킬");
+        let big = dir.join("big.md");
+        std::fs::write(&big, vec![b'a'; (MAX_SKILL_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(read_skill_text(&big).unwrap_err().contains("larger"));
+        assert!(read_skill_text(&dir.join("nope.md")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

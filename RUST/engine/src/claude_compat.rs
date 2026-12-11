@@ -611,6 +611,25 @@ pub fn discover_claude_mcp_servers(cwd: &Path, home_dir: Option<&Path>) -> Vec<C
     discover_claude_mcp_servers_scoped(cwd, home_dir, true)
 }
 
+/// MCP 서버 목록에 영향을 주는 파일 중 `.mcp.json`·`.claude/settings*.json` 밖의 것들 — 등록 저장소,
+/// 등록한 애드온(과 그 `.mcp.json`), 사용자 홈의 `~/.claude.json`·`~/.claude/settings.json`.
+/// 데스크톱의 MCP 호스트가 수정 시각만 보고 "다시 맞출 때인가" 를 판단하는 데 쓴다(내용은 읽지 않는다).
+pub fn mcp_extra_watch_paths(cwd: &Path, include_global_home: bool) -> Vec<PathBuf> {
+    let mut paths = vec![registry_file_path(cwd)];
+    for entry in load_registry(cwd).entries.iter().filter(|e| e.enabled) {
+        let p = PathBuf::from(&entry.path);
+        paths.push(p.join(".mcp.json"));
+        paths.push(p);
+    }
+    if include_global_home {
+        if let Some(home) = user_home_dir() {
+            paths.push(home.join(".claude.json"));
+            paths.push(home.join(".claude").join("settings.json"));
+        }
+    }
+    paths
+}
+
 /// `include_global_home` 에 따라 사용자 홈(`~/.claude.json`, `~/.claude/settings.json`, 전역 플러그인) 포함 여부를 제어하는
 /// Claude Code MCP 서버 탐색기.
 pub fn discover_claude_mcp_servers_scoped(
@@ -1572,7 +1591,7 @@ pub fn discover_claude_skills_scoped(
         }
         let p = PathBuf::from(&entry.path);
         if p.is_file() {
-            if let Ok(raw) = std::fs::read_to_string(&p) {
+            if let Ok(raw) = crate::p11_runtime::read_skill_text(&p) {
                 if let Some(rec) = parse_skill(&raw, &p.to_string_lossy()) {
                     push_dedup(vec![rec]);
                 }
@@ -1638,7 +1657,7 @@ fn collect_skills_from_dir(dir: &Path, out: &mut Vec<SkillRecord>, depth: usize)
             let is_skill_md = fname.eq_ignore_ascii_case("SKILL.md")
                 || (depth == 0 && fname.to_lowercase().ends_with(".md"));
             if is_skill_md {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(raw) = crate::p11_runtime::read_skill_text(&path) {
                     if let Some(rec) = parse_skill(&raw, &path.to_string_lossy()) {
                         out.push(rec);
                     }

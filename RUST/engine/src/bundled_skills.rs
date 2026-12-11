@@ -14,7 +14,7 @@
 //!   specific extraction path, so a shared `agents_config.json` works on another PC.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 mod data {
     include!(concat!(env!("OUT_DIR"), "/bundled_skills.rs"));
@@ -26,7 +26,9 @@ const MARKER: &str = ".bundled-complete";
 const DIR_ENV: &str = "CONNECT_CODE_BUNDLED_SKILLS_DIR";
 const SWITCH_ENV: &str = "CONNECT_CODE_BUNDLED_SKILLS";
 
-static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// 추출에 성공한 경로만 기억한다 — 한 번 실패(디스크 일시 오류 등)했다고 프로세스가 끝날 때까지 번들 스킬이
+/// 사라지지 않게 한다(plan/16, 이전엔 `OnceLock` 이 실패도 기억했다).
+static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Number of files embedded in this build (0 when the skills folder was absent at build time).
 pub fn embedded_file_count() -> usize {
@@ -59,14 +61,20 @@ pub fn root(settings: Option<&crate::config::Settings>) -> Option<PathBuf> {
     if !enabled(settings) || embedded_file_count() == 0 {
         return None;
     }
-    ROOT.get_or_init(|| match ensure_extracted() {
-        Ok(p) => Some(p),
+    let mut cached = ROOT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = cached.as_ref().filter(|p| p.join(MARKER).is_file()) {
+        return Some(p.clone());
+    }
+    match ensure_extracted() {
+        Ok(p) => {
+            *cached = Some(p.clone());
+            Some(p)
+        }
         Err(e) => {
             eprintln!("bundled skills: extraction failed — {e}");
             None
         }
-    })
-    .clone()
+    }
 }
 
 fn data_base_dir() -> Option<PathBuf> {
@@ -87,6 +95,8 @@ fn ensure_extracted() -> std::io::Result<PathBuf> {
 pub fn extract_into(base: &Path) -> std::io::Result<PathBuf> {
     let target = base.join(data::BUNDLED_DIGEST);
     if target.join(MARKER).is_file() {
+        // 이미 추출돼 있어도 죽은 프로세스가 남긴 임시 폴더는 치운다.
+        prune_stale(base);
         return Ok(target);
     }
     std::fs::create_dir_all(base)?;
@@ -131,6 +141,17 @@ fn prune_stale(base: &Path) {
             && (name.len() == 16 || name[16..].starts_with(".tmp-"));
         if is_digest_dir && !name.starts_with(data::BUNDLED_DIGEST) && entry.path().is_dir() {
             let _ = std::fs::remove_dir_all(entry.path());
+            continue;
+        }
+        // 이 빌드의 추출 도중 죽은 프로세스가 남긴 임시 폴더(`<digest>.tmp-<pid>`) — 주인이 없으면 지운다.
+        if let Some(pid) = name
+            .strip_prefix(data::BUNDLED_DIGEST)
+            .and_then(|rest| rest.strip_prefix(".tmp-"))
+            .and_then(|pid| pid.parse::<u32>().ok())
+        {
+            if pid != std::process::id() && !crate::p18_compact::is_os_pid_alive(pid) && entry.path().is_dir() {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
         }
     }
 }
@@ -219,6 +240,20 @@ mod tests {
         assert!(resolve_spec_in(&root, "bundled:nope/SKILL.md").is_none());
         assert!(resolve_spec_in(&root, "./skills/pdf/SKILL.md").is_none());
         assert!(to_spec_in(&root, Path::new("d:/elsewhere/pdf/SKILL.md")).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn leftover_temp_folder_of_a_dead_process_for_the_current_build_is_pruned() {
+        let base = temp_dir("dead-tmp");
+        // 존재하지 않을 법한 아주 큰 pid — 살아 있는 프로세스가 아니다.
+        let dead = base.join(format!("{}.tmp-4294967290", data::BUNDLED_DIGEST));
+        std::fs::create_dir_all(&dead).unwrap();
+        let mine = base.join(format!("{}.tmp-{}", data::BUNDLED_DIGEST, std::process::id()));
+        std::fs::create_dir_all(base.join("x")).unwrap();
+        extract_into(&base).unwrap();
+        assert!(!dead.exists(), "a dead process's temp tree must be removed");
+        let _ = mine; // 자기 pid 의 임시 폴더는 extract_into 가 직접 만들고 rename 한다
         let _ = std::fs::remove_dir_all(&base);
     }
 }

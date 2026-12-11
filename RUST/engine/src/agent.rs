@@ -1290,10 +1290,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         renderer.event(&json!({
                             "type": "userMessage",
                             "event": {
-                                "message": format!(
-                                    "MCP 서버 '{name}' 연결 실패({}초): {} — 이 서버의 도구 없이 계속합니다. 쓰지 않는 서버는 MCP 설정에서 끄세요.",
-                                    started.elapsed().as_secs(),
-                                    e.msg()
+                                "message": crate::i18n::tr(
+                                    &format!(
+                                        "MCP 서버 '{name}' 연결 실패({}초): {} — 이 서버의 도구 없이 계속합니다. 쓰지 않는 서버는 MCP 설정에서 끄세요.",
+                                        started.elapsed().as_secs(),
+                                        e.msg()
+                                    ),
+                                    &format!(
+                                        "MCP server '{name}' failed to connect ({}s): {} — continuing without this server's tools. Turn off servers you do not use in the MCP settings.",
+                                        started.elapsed().as_secs(),
+                                        e.msg()
+                                    ),
                                 ),
                                 "level": "warning",
                             },
@@ -1419,7 +1426,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // 에서 이미 띄운다)이 아닐 때만, 아직 안 띄웠을 때만 한 번 띄운다. 이번 데몬 프로세스
         // 수명 동안만 유지(세션 중 설정 변경 반영은 다음 라운드 과제로 남긴다).
         if local_a2a_handle.is_none() && !crate::mcp_host::hosted() {
-            if let Some(cfg) = existing_am_cfg.as_ref().filter(|c| c.a2a.local_server_enabled) {
+            if let Some(cfg) = existing_am_cfg.as_ref().filter(|c| c.a2a.local_server_enabled && c.a2a.enabled) {
                 match start_local_a2a_server(cfg, &settings, &cwd).await {
                     Ok((addr, handle)) => {
                         local_a2a_handle = Some(handle);
@@ -1604,7 +1611,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "### [PRE_PROCESS] {} ({})\n{}",
                             r.name,
                             r.agent_id,
-                            r.output.trim()
+                            crate::agent_manager::merged_output_text(r)
                         ));
                     } else if !r.ok {
                         let err_msg = r.error.clone().unwrap_or_else(|| crate::i18n::tr("오류", "Error"));
@@ -4503,7 +4510,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 "### [{}: {}]\n{}",
                                 crate::i18n::tr("병렬 서브 에이전트", "Parallel sub-agent"),
                                 r.name,
-                                r.output.trim()
+                                crate::agent_manager::merged_output_text(r)
                             ));
                         }
                     }
@@ -4543,7 +4550,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "### [{}: {}]\n{}",
                         crate::i18n::tr("후처리 검증", "Post-process verification"),
                         r.name,
-                        r.output.trim()
+                        crate::agent_manager::merged_output_text(r)
                     ));
                 }
             }
@@ -6190,8 +6197,9 @@ async fn start_local_a2a_server(
     let mut cfg_owned = cfg.clone();
     cfg_owned.apply_runtime_settings(settings, cwd);
     let cards_val = crate::agent_manager::build_all_agent_cards(&cfg_owned);
-    let cards_map: std::collections::HashMap<String, crate::a2a::AgentCard> =
-        serde_json::from_value(cards_val).unwrap_or_default();
+    // M-13(plan/17): 카드 변환이 실패하면 빈 카드 맵으로 서버를 띄우지 않는다 — 모든 `/agents/<id>/…` 가 원인 모를 404 가 된다.
+    let cards_map: std::collections::HashMap<String, crate::a2a::AgentCard> = serde_json::from_value(cards_val)
+        .map_err(|e| anyhow::anyhow!("local A2A server not started: could not build the Agent Cards ({e})"))?;
     let main_card = cards_map.get(&cfg_owned.main_agent.id).cloned().unwrap_or_default();
 
     let token = if cfg_owned.a2a.require_token {
@@ -6202,7 +6210,10 @@ async fn start_local_a2a_server(
             None => {
                 let fresh = uuid::Uuid::new_v4().simple().to_string();
                 store.set(A2A_LOCAL_TOKEN_KEY, &fresh);
-                let _ = store.save(cwd);
+                // M-13: 저장에 실패해도 이번 실행은 이 토큰으로 간다(화면에 알린 값과 같다) — 다만 다시 켜면 토큰이 바뀐다는 것을 알린다.
+                if let Err(e) = store.save(cwd) {
+                    eprintln!("[a2a] could not save the local A2A token ({e}); it will change the next time the server starts");
+                }
                 Some(fresh)
             }
         }
@@ -6217,59 +6228,7 @@ async fn start_local_a2a_server(
         let st = store_h.clone();
         let cfg_now = cfg_owned.clone();
         let ws_now = cwd_owned.clone();
-        Box::pin(async move {
-            let prompt_text = req.message.extract_text();
-            let ctx_id = req.message.context_id.clone();
-            let task = st.create_task(None, ctx_id.as_deref(), req.message.clone(), None);
-
-            if let Some(aid) = agent_id.as_deref() {
-                let target_sub = cfg_now
-                    .sub_agents
-                    .iter()
-                    .find(|s| {
-                        s.id.eq_ignore_ascii_case(aid)
-                            && s.execution_mode != crate::agent_manager::ExecutionMode::Disabled
-                    })
-                    .cloned();
-                if let Some(sub) = target_sub {
-                    let payload = crate::agent_manager::TaskPayload {
-                        task_id: task.id.clone(),
-                        stage: "A2A_HTTP".to_string(),
-                        objective: prompt_text,
-                        context_summary: String::new(),
-                        expected_output_format: "markdown".to_string(),
-                        parent_draft: None,
-                        image_paths: Vec::new(),
-                    };
-                    let res = crate::agent_manager::invoke_sub_agent(&sub, &payload, &cfg_now, &ws_now).await;
-                    return if res.ok {
-                        st.add_artifact(&task.id, crate::a2a::Artifact::text("result", &res.output));
-                        let done = st
-                            .update_status(&task.id, crate::a2a::TaskState::Completed, Some(&res.output))
-                            .unwrap_or(task);
-                        Ok(crate::a2a::SendMessageResponse::from_task(done))
-                    } else {
-                        let err_msg = res.error.unwrap_or_else(|| "Sub-agent execution failed".to_string());
-                        let failed = st
-                            .update_status(&task.id, crate::a2a::TaskState::Failed, Some(&err_msg))
-                            .unwrap_or(task);
-                        Ok(crate::a2a::SendMessageResponse::from_task(failed))
-                    };
-                }
-                // REL-M01: 지정된 하위 에이전트 ID가 없거나 비활성이면 가짜 에코로 Completed 처리하지 않는다.
-                if !aid.eq_ignore_ascii_case(&cfg_now.main_agent.id) {
-                    let err_msg = format!("Agent '{aid}' not found or disabled");
-                    let _ = st.update_status(&task.id, crate::a2a::TaskState::Failed, Some(&err_msg));
-                    return Err(err_msg);
-                }
-            }
-
-            // D-8(plan/14): 메인 에이전트는 외부 A2A 요청을 받지 않는다 — 예전에는 받은 글을 되돌려 주고 `Completed`
-            // 로 응답해, 호출한 쪽이 실제로 처리된 것으로 믿었다.
-            let err_msg = crate::agent_manager::main_agent_over_a2a_unsupported(&cfg_now);
-            let _ = st.update_status(&task.id, crate::a2a::TaskState::Failed, Some(&err_msg));
-            Err(err_msg)
-        })
+        Box::pin(crate::agent_manager::handle_local_a2a_message(st, cfg_now, ws_now, agent_id, req))
     });
 
     let desired_port = cfg.a2a.local_server_port.clamp(1024, 65535);

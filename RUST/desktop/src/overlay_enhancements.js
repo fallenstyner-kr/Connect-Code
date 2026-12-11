@@ -3503,6 +3503,9 @@
       info.appendChild(head);
       if (s.detail) info.appendChild(el("div", { class: "connect-desktop-hint connect-mcp-cmd", title: s.detail }, s.detail));
       if (s.error) info.appendChild(el("div", { class: "connect-desktop-status is-error" }, s.error));
+      if (s.state === "failed" && s.retryInSeconds != null) {
+        info.appendChild(el("div", { class: "connect-desktop-hint" }, ko ? "자동으로 다시 연결을 시도합니다(실패가 이어지면 간격이 늘어납니다, 최대 10분)." : "Retrying automatically (the interval grows while it keeps failing, up to 10 minutes)."));
+      }
       if (s.toolCount) {
         var more = el("details", { "data-name": s.name });
         if (open[s.name]) more.open = true;

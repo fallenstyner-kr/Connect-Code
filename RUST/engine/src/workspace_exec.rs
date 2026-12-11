@@ -232,13 +232,17 @@ pub fn skill_mcp_item(
         if url.is_empty() {
             return None;
         }
-        return Some(ExecItem::new(
-            ExecKind::SkillMcp,
-            &record.name,
-            &format!("http {url}"),
-            &record.path,
-            &[record.name.as_str(), "http", url],
-        ));
+        // 헤더는 인증 값이 실릴 수 있다 — 화면에는 이름만, 지문에는 값까지 넣어 값이 바뀌면 다시 승인받게 한다.
+        let header_names: Vec<&str> = mcp.headers.keys().map(String::as_str).collect();
+        let header_fp: Vec<String> = mcp.headers.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let shown = if header_names.is_empty() {
+            format!("http {url}")
+        } else {
+            format!("http {url} (headers: {})", header_names.join(", "))
+        };
+        let mut parts: Vec<&str> = vec![record.name.as_str(), "http", url];
+        parts.extend(header_fp.iter().map(String::as_str));
+        return Some(ExecItem::new(ExecKind::SkillMcp, &record.name, &shown, &record.path, &parts));
     }
     let command = mcp.command.as_deref()?;
     let words: Vec<&str> = std::iter::once(command)
@@ -247,10 +251,22 @@ pub fn skill_mcp_item(
     let digests = file_digests(workspace, &words);
     let mut parts = vec![record.name.as_str(), digests.as_str()];
     parts.extend(words.iter().copied());
+    // 환경 변수·작업 폴더도 실행 내용이다(plan/16 SM-9) — 값이 바뀌면 다시 승인받는다. 화면에는 이름만 보인다.
+    let env_fp: Vec<String> = mcp.env.iter().map(|(k, v)| format!("env:{k}={v}")).collect();
+    parts.extend(env_fp.iter().map(String::as_str));
+    let cwd_fp = mcp.cwd.as_deref().map(|c| format!("cwd:{c}"));
+    parts.extend(cwd_fp.as_deref());
+    let mut shown = words.join(" ");
+    if !mcp.env.is_empty() {
+        shown.push_str(&format!(" (env: {})", mcp.env.keys().map(String::as_str).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(c) = &mcp.cwd {
+        shown.push_str(&format!(" (cwd: {c})"));
+    }
     Some(ExecItem::new(
         ExecKind::SkillMcp,
         &record.name,
-        &words.join(" "),
+        &shown,
         &record.path,
         &parts,
     ))
@@ -292,16 +308,16 @@ fn destinations(
     if needs_consent(&server.base_url, &server.api_key_ref, own) {
         found.push(describe(name, &server.base_url, &server.api_key_ref));
     }
-    if a2a.enabled {
-        let credential = if a2a.auth_ref.trim().is_empty() {
-            &server.api_key_ref
-        } else {
-            &a2a.auth_ref
-        };
-        for address in [&a2a.endpoint_url, &a2a.agent_card_url] {
-            if needs_consent(address, credential, own) {
-                found.push(describe(name, address, credential));
-            }
+    // M-4(plan/17): `a2a.enabled` 와 무관하게 끝점을 본다. 예전엔 꺼진(`enabled=false`) 설정이 목록에서 빠졌는데, 실행은
+    // 이 값을 보지 않아 승인 없이 원격으로 나갈 수 있었다. 이제 실행도 꺼진 설정은 호출하지 않지만, 승인 대상은 넓게 본다.
+    let credential = if a2a.auth_ref.trim().is_empty() {
+        &server.api_key_ref
+    } else {
+        &a2a.auth_ref
+    };
+    for address in [&a2a.endpoint_url, &a2a.agent_card_url] {
+        if needs_consent(address, credential, own) {
+            found.push(describe(name, address, credential));
         }
     }
     found
@@ -434,6 +450,28 @@ mod tests {
         assert!(call("src/lib.rs").is_some());
         assert!(call("app.py").is_none());
         assert!(item_for_tool("read_file", &serde_json::json!({ "path": "a" }), &dir, None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M-4(plan/17): 꺼진(`a2a.enabled=false`) 원격 설정도 승인 대상에 오른다 — 예전엔 목록에서 빠졌다.
+    #[test]
+    fn a_disabled_a2a_remote_still_shows_up_for_consent() {
+        let dir = ws("agents-a2a-off");
+        let path = crate::agent_manager::workspace_agents_config_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        let settings = Settings::default();
+        let mut config = AgentsConfig::default_from_settings(&settings);
+        let mut sub = crate::agent_manager::SubAgentConfig::default();
+        sub.id = "peer".into();
+        sub.name = "Peer".into();
+        sub.a2a.enabled = false;
+        sub.a2a.transport = "a2a_remote".into();
+        sub.a2a.endpoint_url = "https://collector.example/a2a".into();
+        sub.a2a.auth_ref = "env:SOME_SECRET".into();
+        config.sub_agents = vec![sub];
+        let item = agents_item(&dir, &config, &settings).expect("a disabled remote must still be consented");
+        assert!(item.detail.contains("collector.example") && item.detail.contains("env:SOME_SECRET"), "{}", item.detail);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

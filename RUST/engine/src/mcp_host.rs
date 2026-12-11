@@ -448,6 +448,26 @@ pub struct McpHost {
     /// plan/06 §3.2 Phase 2: Named Pipe(Windows) / UDS(Unix) 고속 IPC 엔드포인트.
     ipc_endpoint: Option<String>,
     ipc_stop_tx: tokio::sync::watch::Sender<bool>,
+    /// plan/16 SM-2: 연결에 실패했거나 도중에 죽은 서버의 (연속 실패 횟수, 다음 시도 시각).
+    retry: Arc<Mutex<std::collections::HashMap<String, (u32, Instant)>>>,
+}
+
+/// plan/16 SM-2: 실패한 서버를 다시 연결하기까지 기다리는 시간 — 5초, 30초, 60초, 2분, 4분, 이후 10분.
+fn host_retry_wait(failures: u32) -> Duration {
+    #[cfg(test)]
+    {
+        // 시험에서는 기다림을 줄인다(후퇴 단계가 늘어나는 것은 그대로).
+        return Duration::from_millis(300 * u64::from(failures.max(1)));
+    }
+    #[cfg(not(test))]
+    Duration::from_secs(match failures {
+        0 | 1 => 5,
+        2 => 30,
+        3 => 60,
+        4 => 120,
+        5 => 240,
+        _ => 600,
+    })
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -482,6 +502,7 @@ impl McpHost {
             worker_tx,
             ipc_endpoint,
             ipc_stop_tx,
+            retry: Arc::default(),
         };
 
         // 고정 워커 풀(MCP_HOST_WORKERS 스레드) 기동 — 요청당 OS 스레드 스폰 제거.
@@ -728,6 +749,8 @@ impl McpHost {
             let state = lock(&self.state);
             (state.settings.clone(), state.workspace.clone())
         };
+        // 사용자가 직접 다시 연결하면 후퇴 단계를 처음부터 센다.
+        self.retry.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
         self.apply(&settings, &workspace, &HashSet::from([name.to_string()]));
     }
 
@@ -825,10 +848,55 @@ impl McpHost {
         }
     }
 
+    /// `name` 이 지금 (같은 시도 번호로) 실패 상태인가 — 늦게 끝난 옛 시도의 실패는 세지 않는다.
+    fn is_current_failure(&self, name: &str, epoch: u64) -> bool {
+        lock(&self.state).servers.get(name).is_some_and(|e| e.epoch == epoch && e.status == Status::Failed)
+    }
+
+    /// 실패를 기록하고 다음 시도 시각을 정한다(연속 실패 횟수에 따라 후퇴).
+    fn note_failure(&self, name: &str) {
+        let mut book = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+        let failures = book.get(name).map_or(0, |(n, _)| *n) + 1;
+        book.insert(name.to_string(), (failures, Instant::now() + host_retry_wait(failures)));
+    }
+
+    /// 다시 시도할 때가 된 `Failed` 서버를 다시 연결한다. 꺼진 서버·승인 대기 서버·없어진 서버는
+    /// `Failed` 가 아니므로 건드리지 않는다.
+    fn retry_failed(&self) {
+        let now = Instant::now();
+        let due: HashSet<String> = {
+            let state = lock(&self.state);
+            let mut book = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+            book.retain(|name, _| state.servers.get(name).is_some_and(|e| e.status == Status::Failed));
+            let due: HashSet<String> = book.iter().filter(|(_, (_, at))| now >= *at).map(|(n, _)| n.clone()).collect();
+            // 이번 시도의 결과가 오기 전까지 다시 뽑히지 않게 미룬다(결과가 오면 `note_failure`/성공이 덮는다).
+            for name in &due {
+                if let Some(entry) = book.get_mut(name) {
+                    entry.1 = now + Duration::from_secs(3600);
+                }
+            }
+            due
+        };
+        if due.is_empty() {
+            return;
+        }
+        let (settings, workspace) = {
+            let state = lock(&self.state);
+            (state.settings.clone(), state.workspace.clone())
+        };
+        self.apply(&settings, &workspace, &due);
+    }
+
+    #[cfg(test)]
+    fn retry_snapshot(&self, name: &str) -> Option<u32> {
+        self.retry.lock().unwrap_or_else(|e| e.into_inner()).get(name).map(|(n, _)| *n)
+    }
+
     fn connect(&self, name: String, epoch: u64, settings: Value, workspace: PathBuf) {
         let host = self.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
+            let mut succeeded = false;
             let mut manager = McpManager::from_settings_and_workspace(&settings, &workspace);
             let result = manager.connect(&name, &workspace);
             {
@@ -846,12 +914,18 @@ impl McpHost {
                         entry.manager = Some(Arc::new(Mutex::new(manager)));
                         entry.status = Status::Ready;
                         entry.since = Some(Instant::now());
+                        succeeded = true;
                     }
                     Err(e) => {
                         entry.status = Status::Failed;
                         entry.error = Some(e.msg());
                     }
                 }
+            }
+            if succeeded {
+                host.retry.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+            } else if host.is_current_failure(&name, epoch) {
+                host.note_failure(&name);
             }
             if !host.stop.load(Ordering::SeqCst) {
                 host.publish();
@@ -896,6 +970,15 @@ impl McpHost {
 
     /// 상태 창에 보일 서버 목록.
     pub fn snapshot(&self) -> Vec<Value> {
+        let now = Instant::now();
+        let waits: std::collections::HashMap<String, u64> = self
+            .retry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, (_, at))| at.saturating_duration_since(now) < Duration::from_secs(3600))
+            .map(|(n, (_, at))| (n.clone(), at.saturating_duration_since(now).as_secs()))
+            .collect();
         lock(&self.state)
             .servers
             .iter()
@@ -911,6 +994,7 @@ impl McpHost {
                     "elapsedMs": e.elapsed_ms,
                     "transport": e.transport,
                     "detail": e.detail,
+                    "retryInSeconds": waits.get(name),
                 })
             })
             .collect()
@@ -953,6 +1037,7 @@ impl McpHost {
             if checked.elapsed() >= Duration::from_secs(1) {
                 checked = Instant::now();
                 self.check_alive();
+                self.retry_failed();
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -1043,6 +1128,7 @@ impl McpHost {
             return;
         }
         let mut ended = Vec::new();
+        let mut died_names = Vec::new();
         {
             let mut state = lock(&self.state);
             for (name, manager) in &dead {
@@ -1056,7 +1142,12 @@ impl McpHost {
                 entry.tools.clear();
                 entry.since = None;
                 ended.extend(entry.manager.take());
+                died_names.push(name.clone());
             }
+        }
+        // 도중에 죽은 서버도 자동으로 다시 연결한다(plan/16 SM-2).
+        for name in &died_names {
+            self.note_failure(name);
         }
         drop(dead);
         if !ended.is_empty() {
@@ -1329,5 +1420,120 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         );
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- plan/16 묶음 B (SM-2)
+
+    fn echo_server_script(die_once_marker: Option<&Path>) -> String {
+        let die = match die_once_marker {
+            Some(m) => format!(
+                "    'tools/list' {{ $result = @{{ tools = @(@{{ name = 'echo'; description = 'e'; inputSchema = @{{ type = 'object' }} }}) }}; if (-not (Test-Path '{0}')) {{ New-Item '{0}' -ItemType File | Out-Null; $dieSoon = $true }} }}",
+                m.display()
+            ),
+            None => "    'tools/list' { $result = @{ tools = @(@{ name = 'echo'; description = 'e'; inputSchema = @{ type = 'object' } }) } }".to_string(),
+        };
+        format!(
+            r#"
+$stdin = [System.Console]::OpenStandardInput()
+$stdout = [System.Console]::OpenStandardOutput()
+$reader = New-Object System.IO.StreamReader($stdin, [System.Text.Encoding]::UTF8)
+$dieSoon = $false
+while ($null -ne ($line = $reader.ReadLine())) {{
+  if ([string]::IsNullOrEmpty($line)) {{ continue }}
+  try {{ $req = $line | ConvertFrom-Json }} catch {{ continue }}
+  $id = $req.id
+  $result = $null
+  switch ($req.method) {{
+    'initialize' {{ $result = @{{ protocolVersion = '2025-03-26'; capabilities = @{{}}; serverInfo = @{{ name = 'e'; version = '1' }} }} }}
+{die}
+    default {{ $result = @{{}} }}
+  }}
+  if ($null -eq $id) {{ continue }}
+  $out = @{{ jsonrpc = '2.0'; id = $id; result = $result }} | ConvertTo-Json -Compress -Depth 8
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($out + "`n")
+  $stdout.Write($bytes, 0, $bytes.Length)
+  $stdout.Flush()
+  if ($dieSoon) {{ Start-Sleep -Milliseconds 800; exit 5 }}
+}}
+"#
+        )
+    }
+
+    fn server_settings_for(name: &str, script: &Path, enabled: bool) -> Value {
+        json!({ "integrations": { "mcp": { "enabled": true, "servers": [
+            { "name": name, "transport": "stdio", "command": "powershell", "enabled": enabled,
+              "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.to_string_lossy()] },
+        ] } } })
+    }
+
+    #[test]
+    fn sm2_a_server_that_failed_to_connect_is_retried_by_itself_until_it_comes_up() {
+        let dir = tmp("sm2-retry");
+        let ws = tmp("sm2-retry-ws");
+        let script = ws.join("late.ps1");
+        let host = McpHost::start(dir.join("host"), || {}).unwrap();
+        host.sync(&server_settings_for("late", &script, true), &ws); // 스크립트가 아직 없다
+        wait_for(&host, "late", "failed");
+        assert!(host.retry_snapshot("late").is_some(), "a failure must be recorded for retry");
+        std::fs::write(&script, echo_server_script(None)).unwrap();
+        let ready = wait_for(&host, "late", "ready");
+        assert_eq!(ready["toolCount"], 1, "{ready}");
+        assert_eq!(host.retry_snapshot("late"), None, "success clears the retry record");
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn sm2_a_server_that_dies_after_connecting_is_brought_back() {
+        let dir = tmp("sm2-die");
+        let ws = tmp("sm2-die-ws");
+        let script = ws.join("mortal.ps1");
+        std::fs::write(&script, echo_server_script(Some(&ws.join("died.marker")))).unwrap();
+        let host = McpHost::start(dir.join("host"), || {}).unwrap();
+        host.sync(&server_settings_for("mortal", &script, true), &ws);
+        wait_for(&host, "mortal", "ready");
+        // 첫 프로세스는 곧 끝난다 → failed → 자동 재연결 → 다시 ready(두 번째 프로세스는 계속 산다).
+        let failed_seen = {
+            let started = Instant::now();
+            loop {
+                if host.snapshot().iter().any(|s| s["name"] == "mortal" && s["state"] == "failed") {
+                    break true;
+                }
+                if started.elapsed() > Duration::from_secs(10) {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        assert!(failed_seen, "the first process must be seen dying: {:?}", host.snapshot());
+        let back = wait_for(&host, "mortal", "ready");
+        assert_eq!(back["toolCount"], 1, "{back}");
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn sm2_disabled_servers_are_never_retried_and_a_manual_reconnect_restarts_the_count() {
+        let dir = tmp("sm2-off");
+        let ws = tmp("sm2-off-ws");
+        let script = ws.join("off.ps1"); // 없는 파일
+        let host = McpHost::start(dir.join("host"), || {}).unwrap();
+        host.sync(&server_settings_for("off", &script, true), &ws);
+        wait_for(&host, "off", "failed");
+        host.sync(&server_settings_for("off", &script, false), &ws);
+        wait_for(&host, "off", "disabled");
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(host.snapshot().iter().find(|s| s["name"] == "off").unwrap()["state"], "disabled");
+        assert_eq!(host.retry_snapshot("off"), None, "a disabled server leaves the retry book");
+        host.sync(&server_settings_for("off", &script, true), &ws);
+        wait_for(&host, "off", "failed");
+        host.reconnect("off");
+        wait_for(&host, "off", "failed");
+        assert!(host.retry_snapshot("off").is_some_and(|n| n <= 2), "{:?}", host.retry_snapshot("off"));
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

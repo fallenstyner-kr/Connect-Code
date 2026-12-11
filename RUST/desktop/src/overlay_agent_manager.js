@@ -898,7 +898,7 @@
         '  </div>' +
         '</div>' +
         '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "원격 A2A Endpoint URL (a2a_remote 또는 스텁 a2a-stub://label)" : "Remote A2A Endpoint URL (http(s)://... or a2a-stub://...)") + '</span>' +
-        '  <input class="cc-am-input" id="ccAmA2aEndpoint" type="text" placeholder="http://127.0.0.1:18790/agents/reviewer" value="' + esc(agentA2a.endpoint_url || "") + '"/>' +
+        '  <input class="cc-am-input" id="ccAmA2aEndpoint" type="text" placeholder="https://agent.example.com/a2a" value="' + esc(agentA2a.endpoint_url || "") + '"/>' +
         '</div>' +
         '<div class="cc-am-grid2">' +
         '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "AgentCard URL (비우면 /.well-known/agent-card.json)" : "AgentCard URL Override") + '</span>' +

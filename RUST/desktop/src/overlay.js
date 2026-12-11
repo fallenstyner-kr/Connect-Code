@@ -1656,7 +1656,7 @@
         if (ag.a2a.transport === "a2a_remote") {
           epWrap.appendChild(el("label", {}, ko ? "원격 A2A Endpoint URL" : "Remote A2A Endpoint URL"));
           var epIn = textInput(ag.a2a.endpoint_url || "");
-          epIn.placeholder = "http://127.0.0.1:18790/agents/reviewer";
+          epIn.placeholder = "https://agent.example.com/a2a";
           epIn.addEventListener("input", function () { ag.a2a.endpoint_url = epIn.value.trim(); agentsState.dirty = true; });
           epWrap.appendChild(epIn);
         } else {
@@ -2630,7 +2630,8 @@
     var totalCount = typeof report.totalCount === "number" ? report.totalCount : loaded.length;
 
     // 목록 · 내용 · 경로가 그대로면 체크 표시만 바꾼다 — 보던 위치와 쓰던 글이 남는다.
-    var shape = JSON.stringify([paths, loaded.map(function (s) { return [s.name, s.description, s.path, s.body]; })]);
+    var skipped = Array.isArray(report.skipped) ? report.skipped : [];
+    var shape = JSON.stringify([paths, loaded.map(function (s) { return [s.name, s.description, s.path, s.body]; }), skipped.map(function (s) { return [s.path, s.reason]; })]);
     if (modal && modal.connectSkillShape === shape) {
       modal.connectSkillUpdate(loaded, enabledCount, totalCount);
       return;
@@ -2768,6 +2769,16 @@
     wrap.appendChild(el("div", { class: "connect-desktop-section-head" },
       (ko ? "발견된 스킬 목록 (" : "Discovered Skills (") + loaded.length + ")"
     ));
+    if (skipped.length) {
+      // 목록에 오르지 못한 스킬 — 만들었는데 안 보이는 이유를 알려 준다(본문이 비었거나 읽을 수 없음).
+      var skipBox = el("div", { class: "connect-desktop-card is-disabled" });
+      skipBox.appendChild(el("strong", {}, ko ? "건너뛴 스킬 (" + skipped.length + ")" : "Skipped skills (" + skipped.length + ")"));
+      skipped.forEach(function (sk) {
+        skipBox.appendChild(el("div", { class: "connect-desktop-hint", title: sk.path }, sk.path));
+        skipBox.appendChild(el("div", { class: "connect-desktop-status is-error" }, sk.reason));
+      });
+      wrap.appendChild(skipBox);
+    }
     if (!loaded.length) {
       wrap.appendChild(el("div", { class: "connect-desktop-hint" },
         ko

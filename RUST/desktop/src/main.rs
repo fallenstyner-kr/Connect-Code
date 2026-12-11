@@ -505,15 +505,33 @@ struct LocalA2aInner {
     live_cfg: Arc<Mutex<(connect_engine::agent_manager::AgentsConfig, String)>>,
     /// BUG-112 — 떠 있는 서버를 재시작하지 않고도 `require_token`을 켜고 끌 수 있게 한다.
     live_token: Arc<Mutex<Option<String>>>,
+    /// M-3(plan/17): 서버 수락 루프가 아직 도는가 — 예기치 않게 끝나면 거짓이 되어 화면이 "실행 중"을 계속 보이지 않는다.
+    alive: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl LocalA2aInner {
+    fn is_alive(&self) -> bool {
+        self.running
+            && self
+                .alive
+                .as_ref()
+                .map_or(true, |a| a.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     fn status(&self) -> LocalA2aStatus {
+        let died = self.running && !self.is_alive();
         LocalA2aStatus {
-            running: self.running,
+            running: self.is_alive(),
             port: self.port,
             url: self.url.clone(),
-            error: self.error.clone(),
+            error: if died {
+                Some(connect_engine::i18n::tr(
+                    "로컬 A2A 서버가 예기치 않게 멈췄습니다. 설정을 다시 저장하면 다시 시작합니다.",
+                    "The local A2A server stopped unexpectedly. Save the settings again to restart it.",
+                ))
+            } else {
+                self.error.clone()
+            },
             token: self.live_token.lock().ok().and_then(|g| g.clone()),
         }
     }
@@ -533,20 +551,24 @@ fn sync_engine_ui_language(config_file: &str) {
     connect_engine::i18n::set_ui_language(lang, host_lang);
 }
 
+/// M-13(plan/17): 카드 변환이 실패하면 빈 맵으로 서버를 띄우지 않고 사유를 돌려준다.
 fn build_cards_hashmap(
     cfg: &connect_engine::agent_manager::AgentsConfig,
-) -> (
-    HashMap<String, connect_engine::a2a::AgentCard>,
-    connect_engine::a2a::AgentCard,
-) {
+) -> Result<
+    (
+        HashMap<String, connect_engine::a2a::AgentCard>,
+        connect_engine::a2a::AgentCard,
+    ),
+    String,
+> {
     let cards_val = connect_engine::agent_manager::build_all_agent_cards(cfg);
     let cards_map: HashMap<String, connect_engine::a2a::AgentCard> =
-        serde_json::from_value(cards_val).unwrap_or_default();
+        serde_json::from_value(cards_val).map_err(|e| e.to_string())?;
     let main_card = cards_map
         .get(&cfg.main_agent.id)
         .cloned()
         .unwrap_or_default();
-    (cards_map, main_card)
+    Ok((cards_map, main_card))
 }
 
 /// 설정 파일의 엔진 설정 — 읽을 수 없으면 기본값.
@@ -565,6 +587,10 @@ fn approved_a2a_config(
     let settings = desktop_settings(config_file);
     let item = connect_engine::workspace_exec::agents_item(ws, &cfg, &settings);
     if item.is_some_and(|item| !connect_engine::exec_gate::is_approved(ws, &item)) {
+        cfg.a2a.local_server_enabled = false;
+    }
+    // M-11(plan/17): 전역 "A2A 사용" 스위치가 꺼져 있으면 로컬 서버도 열지 않는다.
+    if !cfg.a2a.enabled {
         cfg.a2a.local_server_enabled = false;
     }
     // REL-H06: 데스크톱 로컬 A2A 서버에도 메인 설정(공유 API 키·기본 모델 등)을 반영한다.
@@ -587,7 +613,10 @@ fn ensure_a2a_local_token(cfg: &connect_engine::agent_manager::AgentsConfig, wor
     }
     let fresh = uuid::Uuid::new_v4().simple().to_string();
     store.set(A2A_LOCAL_TOKEN_KEY, &fresh);
-    let _ = store.save(ws);
+    // M-13: 저장에 실패해도 이번 실행은 이 토큰으로 간다 — 다시 켜면 바뀐다는 것을 로그로 남긴다.
+    if let Err(e) = store.save(ws) {
+        eprintln!("[a2a] could not save the local A2A token ({e}); it will change the next time the server starts");
+    }
     Some(fresh)
 }
 
@@ -603,8 +632,6 @@ fn sync_local_a2a_server(
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let (cards_map, main_card) = build_cards_hashmap(cfg);
-
     if !cfg.a2a.local_server_enabled {
         if let Ok(mut inner) = cell.lock() {
             if let Some(tx) = inner.shutdown_tx.take() {
@@ -620,9 +647,21 @@ fn sync_local_a2a_server(
     }
 
     let desired_port = cfg.a2a.local_server_port.clamp(1024, 65535);
+    let (cards_map, main_card) = match build_cards_hashmap(cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[a2a] local A2A server not (re)started: could not build the Agent Cards ({e})");
+            let mut inner = cell.lock().unwrap_or_else(|e| e.into_inner());
+            inner.error = Some(connect_engine::i18n::tr(
+                &format!("Agent Card 를 만들지 못해 로컬 A2A 서버를 시작하지 않았습니다: {e}"),
+                &format!("Could not build the Agent Cards, so the local A2A server was not started: {e}"),
+            ));
+            return inner.status();
+        }
+    };
     {
         let mut inner = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.running && inner.port == desired_port {
+        if inner.is_alive() && inner.port == desired_port {
             if let Ok(mut c) = inner.cards.lock() {
                 *c = cards_map;
             }
@@ -650,6 +689,8 @@ fn sync_local_a2a_server(
     let live_token_arc = Arc::new(Mutex::new(ensure_a2a_local_token(cfg, workspace)));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<u16, String>>();
+    let alive_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let alive_t = alive_flag.clone();
 
     let cards_t = cards_arc.clone();
     let def_t = def_card_arc.clone();
@@ -675,86 +716,15 @@ fn sync_local_a2a_server(
                 let st = store_h.clone();
                 let lc = live_h.clone();
                 Box::pin(async move {
-                    let prompt_text = req.message.extract_text();
-                    let ctx_id = req.message.context_id.clone();
-                    let task = st.create_task(None, ctx_id.as_deref(), req.message.clone(), None);
-                    let (cfg_now, ws_now) = lc
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
-
-                    if let Some(aid) = agent_id.as_deref() {
-                        let target_sub = cfg_now
-                            .sub_agents
-                            .iter()
-                            .find(|s| {
-                                s.id.eq_ignore_ascii_case(aid)
-                                    && s.execution_mode != connect_engine::agent_manager::ExecutionMode::Disabled
-                            })
-                            .cloned();
-
-                        if let Some(sub) = target_sub {
-                            let payload = connect_engine::agent_manager::TaskPayload {
-                                task_id: task.id.clone(),
-                                stage: "A2A_HTTP".to_string(),
-                                objective: prompt_text,
-                                context_summary: String::new(),
-                                expected_output_format: "markdown".to_string(),
-                                parent_draft: None,
-                                image_paths: Vec::new(),
-                            };
-                            let res = connect_engine::agent_manager::invoke_sub_agent(
-                                &sub,
-                                &payload,
-                                &cfg_now,
-                                std::path::Path::new(&ws_now),
-                            )
-                            .await;
-                            if res.ok {
-                                st.add_artifact(
-                                    &task.id,
-                                    connect_engine::a2a::Artifact::text("result", &res.output),
-                                );
-                                let done = st
-                                    .update_status(
-                                        &task.id,
-                                        connect_engine::a2a::TaskState::Completed,
-                                        Some(&res.output),
-                                    )
-                                    .unwrap_or(task);
-                                return Ok(connect_engine::a2a::SendMessageResponse::from_task(done));
-                            } else {
-                                let err_msg = res.error.unwrap_or_else(|| "Sub-agent execution failed".to_string());
-                                let failed = st
-                                    .update_status(
-                                        &task.id,
-                                        connect_engine::a2a::TaskState::Failed,
-                                        Some(&err_msg),
-                                    )
-                                    .unwrap_or(task);
-                                return Ok(connect_engine::a2a::SendMessageResponse::from_task(failed));
-                            }
-                        }
-                        // REL-M01: 알 수 없거나 비활성화된 agent_id 요청은 가짜 에코로 Completed 처리하지 않는다.
-                        if !aid.eq_ignore_ascii_case(&cfg_now.main_agent.id) {
-                            let err_msg = format!("Agent '{aid}' not found or disabled");
-                            let _ = st.update_status(
-                                &task.id,
-                                connect_engine::a2a::TaskState::Failed,
-                                Some(&err_msg),
-                            );
-                            return Err(err_msg);
-                        }
-                    }
-
-                    // D-8(plan/14): 메인 에이전트는 외부 A2A 요청을 받지 않는다(받은 글을 되돌려 주고 완료로 응답하지 않는다).
-                    let err_msg = connect_engine::agent_manager::main_agent_over_a2a_unsupported(&cfg_now);
-                    let _ = st.update_status(
-                        &task.id,
-                        connect_engine::a2a::TaskState::Failed,
-                        Some(&err_msg),
-                    );
-                    Err(err_msg)
+                    let (cfg_now, ws_now) = lc.lock().map(|g| g.clone()).unwrap_or_default();
+                    connect_engine::agent_manager::handle_local_a2a_message(
+                        st,
+                        cfg_now,
+                        std::path::PathBuf::from(ws_now),
+                        agent_id,
+                        req,
+                    )
+                    .await
                 })
             });
 
@@ -768,10 +738,13 @@ fn sync_local_a2a_server(
             )
             .await
             {
-                Ok((addr, srv_handle)) => {
+                Ok((addr, mut srv_handle)) => {
                     let _ = ready_tx.send(Ok(addr.port()));
-                    let _ = shutdown_rx.await;
-                    srv_handle.abort();
+                    tokio::select! {
+                        _ = shutdown_rx => srv_handle.abort(),
+                        // 수락 루프가 스스로 끝난 경우 — 상태가 "실행 중"으로 남지 않게 표시한다.
+                        _ = &mut srv_handle => alive_t.store(false, std::sync::atomic::Ordering::SeqCst),
+                    }
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e.to_string()));
@@ -782,8 +755,10 @@ fn sync_local_a2a_server(
         rt.shutdown_timeout(Duration::from_secs(2));
     });
 
+    // M-17(plan/17): 시작을 기다리는 동안(최대 3초) 상태 잠금을 쥐지 않는다 — 다른 쪽의 상태 조회가 막히지 않게 한다.
+    let started = ready_rx.recv_timeout(Duration::from_secs(3));
     let mut inner = cell.lock().unwrap_or_else(|e| e.into_inner());
-    match ready_rx.recv_timeout(Duration::from_secs(3)) {
+    match started {
         Ok(Ok(bound_port)) => {
             inner.running = true;
             inner.port = bound_port;
@@ -794,6 +769,7 @@ fn sync_local_a2a_server(
             inner.default_card = def_card_arc;
             inner.live_cfg = live_cfg_arc;
             inner.live_token = live_token_arc;
+            inner.alive = Some(alive_flag);
         }
         Ok(Err(err)) => {
             inner.running = false;
@@ -1322,13 +1298,17 @@ const WEBVIEW_ATTEMPTS: u32 = 40;
 /// 설정 · 작업 폴더 정의 · 실행 승인 중 하나라도 바뀌면 달라지는 값.
 fn mcp_watch_key(config_file: &str, workspace: &str) -> String {
     let ws = std::path::Path::new(workspace);
-    let watched = [
+    // plan/16 SM-11: 등록한 애드온·플러그인의 `.mcp.json`, `~/.claude.json` 등도 본다.
+    let include_global = connect_engine::claude_compat::auto_load_global_claude_plugins(&read_config_json(config_file));
+    let extra = connect_engine::claude_compat::mcp_extra_watch_paths(ws, include_global);
+    let mut watched = vec![
         std::path::PathBuf::from(config_file),
         ws.join(".mcp.json"),
         ws.join(".claude").join("settings.json"),
         ws.join(".claude").join("settings.local.json"),
         connect_engine::session::data_root().join("exec-trust.json"),
     ];
+    watched.extend(extra);
     let stamps: Vec<String> = watched
         .iter()
         .map(|path| std::fs::metadata(path).ok().map_or_else(String::new, |m| format!("{:?}/{}", m.modified().ok(), m.len())))
@@ -3021,49 +3001,62 @@ fn handle_normal_ipc(
             });
         }
         "agentManager:save" => {
-            sync_engine_ui_language(&ctx_w.config_file);
-            let ws_path = std::path::Path::new(&ctx_w.workspace);
-            let res = match serde_json::from_value::<connect_engine::agent_manager::AgentsConfig>(m["config"].clone()) {
-                Ok(mut cfg) => {
-                    // N-10: 앱 설정 기본값 그대로인 메인 서버는 비워 저장한다(앱 서버가 바뀌어도 따라가게).
-                    cfg.unpin_main_server_if_app_default(&desktop_settings(&ctx_w.config_file));
-                    match connect_engine::agent_manager::validate_agents_config(&cfg) {
-                    Ok(()) => match connect_engine::agent_manager::save_agents_config(ws_path, &cfg) {
-                        Ok(saved_path) => {
-                            connect_engine::workspace_exec::trust_saved_agents_config(
-                                ws_path,
-                                &desktop_settings(&ctx_w.config_file),
-                            );
-                            connect_engine::agent_manager::normalize_agents_config(&mut cfg);
-                            let agent_cards = connect_engine::agent_manager::build_all_agent_cards(&cfg);
-                            let mut runtime_cfg = cfg.clone();
-                            runtime_cfg.apply_runtime_settings(&desktop_settings(&ctx_w.config_file), ws_path);
-                            let a2a_status = sync_local_a2a_server(&ctx_w.local_a2a, &runtime_cfg, &ctx_w.workspace);
-                            serde_json::json!({
-                                "ok": true,
-                                "config": cfg,
-                                "localA2aServer": a2a_status,
-                                "agentCards": agent_cards,
-                                "configPath": saved_path.to_string_lossy(),
-                            })
+            // M-17(plan/17): 로컬 서버를 켜거나 포트를 바꾸면 시작을 최대 3초 기다린다 — IPC 워커 위에서 하면 그동안
+            // 중지 버튼 · 다른 요청이 막히므로 `agentManager:get` 처럼 별도 스레드에서 처리한다.
+            let ws_t = ctx_w.workspace.clone();
+            let cfg_t = ctx_w.config_file.clone();
+            let a2a_t = ctx_w.local_a2a.clone();
+            let px_t = proxy_w.clone();
+            let config_val = m["config"].clone();
+            thread::spawn(move || {
+                sync_engine_ui_language(&cfg_t);
+                let ws_path = std::path::Path::new(&ws_t);
+                let res = match serde_json::from_value::<connect_engine::agent_manager::AgentsConfig>(config_val.clone()) {
+                    Ok(mut cfg) => {
+                        // N-10: 앱 설정 기본값 그대로인 메인 서버는 비워 저장한다(앱 서버가 바뀌어도 따라가게).
+                        cfg.unpin_main_server_if_app_default(&desktop_settings(&cfg_t));
+                        match connect_engine::agent_manager::validate_agents_config(&cfg) {
+                        Ok(()) => match connect_engine::agent_manager::save_agents_config(ws_path, &cfg) {
+                            Ok(saved_path) => {
+                                connect_engine::workspace_exec::trust_saved_agents_config(
+                                    ws_path,
+                                    &desktop_settings(&cfg_t),
+                                );
+                                connect_engine::agent_manager::normalize_agents_config(&mut cfg);
+                                let agent_cards = connect_engine::agent_manager::build_all_agent_cards(&cfg);
+                                let mut runtime_cfg = cfg.clone();
+                                runtime_cfg.apply_runtime_settings(&desktop_settings(&cfg_t), ws_path);
+                                if !runtime_cfg.a2a.enabled {
+                                    runtime_cfg.a2a.local_server_enabled = false;
+                                }
+                                let a2a_status = sync_local_a2a_server(&a2a_t, &runtime_cfg, &ws_t);
+                                serde_json::json!({
+                                    "ok": true,
+                                    "config": cfg,
+                                    "localA2aServer": a2a_status,
+                                    "agentCards": agent_cards,
+                                    "configPath": saved_path.to_string_lossy(),
+                                })
+                            }
+                            Err(e) => serde_json::json!({ "ok": false, "message": e }),
+                        },
+                        Err(errs) => serde_json::json!({ "ok": false, "errors": errs, "message": errs.join(" | ") }),
                         }
-                        Err(e) => serde_json::json!({ "ok": false, "message": e }),
-                    },
-                    Err(errs) => serde_json::json!({ "ok": false, "errors": errs, "message": errs.join(" | ") }),
                     }
-                }
-                Err(e) => serde_json::json!({ "ok": false, "message": tr!("설정 형식 오류: {e}", "Invalid settings: {e}") }),
-            };
-            let _ = eval_call(
-                &proxy_w,
-                "window.__connectAgentManagerUi && window.__connectAgentManagerUi.onConfigSaved",
-                &res,
-            );
-            let _ = eval_call(
-                &proxy_w,
-                "window.__connectDesktopSettingsAgents && window.__connectDesktopSettingsAgents.onConfigSaved",
-                &res,
-            );
+                    Err(e) => serde_json::json!({ "ok": false, "message": tr!("설정 형식 오류: {e}", "Invalid settings: {e}") }),
+                };
+                let _ = eval_call(
+                    &px_t,
+                    "window.__connectAgentManagerUi && window.__connectAgentManagerUi.onConfigSaved",
+                    &res,
+                );
+                let _ = eval_call(
+                    &px_t,
+                    "window.__connectDesktopSettingsAgents && window.__connectDesktopSettingsAgents.onConfigSaved",
+                    &res,
+                );
+        
+            });
         }
         "agentManager:saveSecret" => {
             let ws_path = std::path::Path::new(&ctx_w.workspace);
@@ -7274,6 +7267,10 @@ fn skills_view(config_file: &str, workspace: &str) -> Value {
         "loaded": loaded,
         "enabledCount": enabled_count,
         "totalCount": total_count,
+        "skipped": connect_engine::tools::unloadable_skill_files(std::path::Path::new(workspace))
+            .into_iter()
+            .map(|(path, reason)| serde_json::json!({ "path": path, "reason": reason }))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -7486,10 +7483,24 @@ fn skill_slug(name: &str) -> String {
     }
     let slug = slug.trim_matches('-').to_string();
     if slug.is_empty() {
-        format!("skill-{}", connect_engine::session::epoch_secs())
+        // 한글 이름처럼 slug 가 비면 시각 + 밀리초 아래 자리로 구분한다(같은 초에 둘을 만들어도 겹치지 않게).
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_millis())
+            .unwrap_or(0);
+        format!("skill-{}-{millis:03}", connect_engine::session::epoch_secs())
+    } else if is_windows_reserved_name(&slug) {
+        format!("skill-{slug}")
     } else {
         slug
     }
+}
+
+/// Windows 가 폴더 이름으로 쓸 수 없는 장치 이름(`con`, `nul`, `com1`…).
+fn is_windows_reserved_name(slug: &str) -> bool {
+    let base = slug.split('.').next().unwrap_or(slug).to_ascii_lowercase();
+    matches!(base.as_str(), "con" | "prn" | "aux" | "nul")
+        || ((base.starts_with("com") || base.starts_with("lpt")) && base.len() == 4 && base.as_bytes()[3].is_ascii_digit())
 }
 
 /// D-8(QA 3차): 스킬 저장 실패 시 화면에 보낼 `settingsSaved` 값 — `addSkillPath` · `updateSkillPath`
@@ -7611,7 +7622,7 @@ fn create_skill(workspace: &str, m: &Value) -> Result<String, String> {
         return Err(tr!("스킬 이름이 비어 있습니다.", "The skill name is empty."));
     }
     let desc = m["description"].as_str().unwrap_or("").trim();
-    let body = m["body"].as_str().unwrap_or("");
+    let body = skill_body_or_placeholder(name, m["body"].as_str().unwrap_or(""));
     let slug = skill_slug(name);
     let dir = connect_engine::storage::root(std::path::Path::new(workspace)).join("skills").join(&slug);
     let file = dir.join("SKILL.md");
@@ -7619,9 +7630,24 @@ fn create_skill(workspace: &str, m: &Value) -> Result<String, String> {
         return Err(tr!("이미 같은 폴더의 스킬이 존재합니다: {}", "A skill already exists in that folder: {}", file.display()));
     }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(&file, format_skill_markdown(name, desc, body, "")).map_err(|e| e.to_string())?;
+    connect_engine::storage::atomic_write(&file, format_skill_markdown(name, desc, &body, "").as_bytes())
+        .map_err(|e| e.to_string())?;
     connect_engine::tools::invalidate_skill_index_cache();
     Ok(name.to_string())
+}
+
+/// 본문이 비면 안내 한 줄을 넣는다 — 엔진은 본문이 없는 스킬을 목록에서 버리므로(plan/16 SM-5),
+/// 비어 있는 채로 저장하면 "만들었다는데 목록에 없는" 스킬이 된다.
+fn skill_body_or_placeholder(name: &str, body: &str) -> String {
+    if body.trim().is_empty() {
+        tr!(
+            "# {}\n\n(이 스킬이 따를 지침을 여기에 적으세요.)",
+            "# {}\n\n(Write the instructions this skill should follow here.)",
+            name.trim()
+        )
+    } else {
+        body.to_string()
+    }
 }
 
 /// 기존 스킬 파일(`SKILL.md`) 내용 수정 및 이름 변경.
@@ -7680,12 +7706,12 @@ fn update_skill_in_workspace(config_file: &str, workspace: &str, m: &Value) -> R
         return Err(tr!("스킬 이름이 비어 있습니다.", "The skill name is empty."));
     }
     let desc = m["description"].as_str().unwrap_or("").trim();
-    let body = m["body"].as_str().unwrap_or("");
+    let body = skill_body_or_placeholder(new_name, m["body"].as_str().unwrap_or(""));
     // 8차 QA(D-RT-02, 2026-12-04): 이 편집 폼은 name/description/body 만 다룬다 — 기존 파일에
     // 있던 다른 frontmatter 필드(mcp:/triggers:/version: 등)를 보존한다.
     let old_raw = std::fs::read_to_string(&canon_target).unwrap_or_default();
     let extra_frontmatter = extract_extra_frontmatter(&old_raw);
-    std::fs::write(&canon_target, format_skill_markdown(new_name, desc, body, &extra_frontmatter))
+    connect_engine::storage::atomic_write(&canon_target, format_skill_markdown(new_name, desc, &body, &extra_frontmatter).as_bytes())
         .map_err(|e| tr!("스킬 파일을 저장하지 못했습니다: {e}", "Could not save the skill file: {e}"))?;
     connect_engine::tools::invalidate_skill_index_cache();
 
@@ -10193,6 +10219,41 @@ mod tests {
         assert_eq!(c2["activeProfile"], "prod");
         assert_eq!(c2["baseUrl"], "https://prod.example.com");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sm5_a_skill_created_without_a_body_still_shows_up_and_survives_an_empty_edit() {
+        let dir = tmp("sm5-empty-body");
+        let cfg = dir.join("config.json");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&cfg, "{}").unwrap();
+        create_skill(ws.to_str().unwrap(), &serde_json::json!({ "name": "No Body", "description": "d", "body": "  " })).unwrap();
+        let v = skills_view(cfg.to_str().unwrap(), ws.to_str().unwrap());
+        assert_eq!(v["totalCount"], 1, "{v}");
+        let path = v["loaded"][0]["path"].as_str().unwrap().to_string();
+        assert!(v["loaded"][0]["body"].as_str().unwrap().contains("No Body"));
+        // 본문을 비워 저장해도 사라지지 않는다.
+        update_skill_in_workspace(
+            cfg.to_str().unwrap(),
+            ws.to_str().unwrap(),
+            &serde_json::json!({ "path": path, "originalName": "No Body", "name": "No Body", "description": "d", "body": "" }),
+        )
+        .unwrap();
+        assert_eq!(skills_view(cfg.to_str().unwrap(), ws.to_str().unwrap())["totalCount"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sm13_skill_slugs_avoid_reserved_names_and_same_second_collisions() {
+        assert_eq!(skill_slug("con"), "skill-con");
+        assert_eq!(skill_slug("COM1"), "skill-com1");
+        assert_eq!(skill_slug("My Skill"), "my-skill");
+        let a = skill_slug("한글");
+        std::thread::sleep(Duration::from_millis(5));
+        let b = skill_slug("스킬");
+        assert!(a.starts_with("skill-") && b.starts_with("skill-"));
+        assert_ne!(a, b);
     }
 
     #[test]

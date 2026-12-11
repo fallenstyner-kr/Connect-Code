@@ -234,7 +234,7 @@ pub fn integration_status_specs() -> Vec<ToolSpec> {
 pub fn delegate_task_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         name: "delegate_task".into(),
-        description: "Delegate a task to a specialized agent. Runs a single sub-agent (no tools) and returns its final text.".into(),
+        description: "Delegate a task to a sub-agent that works in an isolated git worktree with file and shell tools, and returns its final report. background=true starts it without blocking and returns ids at once. depends_on (background only): task ids (the `taskId` of earlier delegate_task results) that must COMPLETE first — the new task waits for them and fails if one of them failed. write_scope: files the task will touch (used to detect merge conflicts; it does not restrict the sub-agent). agent_id must be a known agent id or category; otherwise the call is rejected.".into(),
         permission: "write-light".into(),
         aliases: vec!["delegateTask".into()],
         required: vec!["title".into(), "prompt".into()],
@@ -2904,6 +2904,8 @@ fn execute_with_options(
                                 "transport": e.config.transport,
                                 "status": e.status,
                                 "tools": e.tools,
+                                // 지원하지 않아 무시한 `mcp:` 키(plan/16 SM-9) — 있을 때만 보인다.
+                                "ignoredKeys": e.config.ignored_keys,
                             })).collect::<Vec<_>>(),
                             "total": entries.len(),
                         }),
@@ -3314,7 +3316,7 @@ pub fn build_desktop_skills_index_cached(
         if !seen_paths.insert(canon) {
             return;
         }
-        if let Ok(raw) = std::fs::read_to_string(pb) {
+        if let Ok(raw) = crate::p11_runtime::read_skill_text(pb) {
             if let Some(rec) = crate::p11_runtime::parse_skill(&raw, &pb.to_string_lossy()) {
                 idx.add(rec);
             }
@@ -3684,7 +3686,7 @@ fn build_active_skill_index_uncached(
             for p in paths.iter().filter_map(|v| v.as_str()) {
                 let pb = resolve(cwd, p);
                 if pb.is_file() {
-                    if let Ok(raw) = std::fs::read_to_string(&pb) {
+                    if let Ok(raw) = crate::p11_runtime::read_skill_text(&pb) {
                         if let Some(rec) = crate::p11_runtime::parse_skill(&raw, &pb.to_string_lossy()) {
                             index.add(rec);
                         }
@@ -3720,7 +3722,7 @@ fn build_active_skill_index_uncached(
                         for sp in &plugin.skill_paths {
                             let pb = std::path::PathBuf::from(sp);
                             if pb.is_file() {
-                                if let Ok(raw) = std::fs::read_to_string(&pb) {
+                                if let Ok(raw) = crate::p11_runtime::read_skill_text(&pb) {
                                     if let Some(rec) = crate::p11_runtime::parse_skill(&raw, &pb.to_string_lossy()) {
                                         index.add(rec);
                                     }
@@ -3850,6 +3852,42 @@ pub fn add_bundled_skills(index: &mut crate::p11_runtime::SkillIndex, root: &Pat
     }
 }
 
+/// 앱이 관리하는 스킬 폴더(`storage::root/skills`)에서 **목록에 오르지 못한** `SKILL.md` 와 그 사유
+/// (`(경로, 사유)`) — 본문이 없거나 읽을 수 없는 파일. 화면이 "건너뛴 스킬" 로 보여 준다(plan/16 SM-5).
+pub fn unloadable_skill_files(cwd: &Path) -> Vec<(String, String)> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<(String, String)>) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, depth + 1, out);
+            } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md")) {
+                let shown = path.to_string_lossy().into_owned();
+                match crate::p11_runtime::read_skill_text(&path) {
+                    Err(e) => out.push((shown, crate::i18n::tr(&format!("읽을 수 없습니다: {e}"), &format!("Cannot be read: {e}")))),
+                    Ok(raw) => {
+                        if crate::p11_runtime::parse_skill(&raw, &shown).is_none() {
+                            out.push((
+                                shown,
+                                crate::i18n::tr(
+                                    "본문이 비어 있어 목록에서 제외되었습니다 — 본문을 채워 저장하세요.",
+                                    "Left out because the body is empty — add some instructions and save.",
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&crate::storage::root(cwd).join("skills"), 0, &mut out);
+    out
+}
+
 fn load_skills_recursive(index: &mut crate::p11_runtime::SkillIndex, dir: &Path, depth: usize) {
     if depth > 3 {
         return;
@@ -3866,7 +3904,7 @@ fn load_skills_recursive(index: &mut crate::p11_runtime::SkillIndex, dir: &Path,
                 .map(|n| n.eq_ignore_ascii_case("SKILL.md"))
                 .unwrap_or(false)
         {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(raw) = crate::p11_runtime::read_skill_text(&path) {
                 if let Some(rec) = crate::p11_runtime::parse_skill(&raw, &path.to_string_lossy()) {
                     index.add(rec);
                 }
@@ -3891,7 +3929,7 @@ fn load_skills_directory(index: &mut crate::p11_runtime::SkillIndex, dir: &Path)
         if fname != "skill.md" {
             continue;
         }
-        let Ok(raw) = std::fs::read_to_string(&file) else { continue };
+        let Ok(raw) = crate::p11_runtime::read_skill_text(&file) else { continue };
         if let Some(record) = crate::p11_runtime::parse_skill(&raw, &file.to_string_lossy()) {
             index.add(record);
             count += 1;
@@ -4444,7 +4482,18 @@ pub async fn dispatch_delegate_task_async(
     let catalog = crate::agents::AgentCatalog::default_catalog();
     let agent = match input["agent_id"].as_str() {
         Some(id) if catalog.is_valid(id) => id.to_string(),
-        Some(id) => id.to_string(), // 없는 id — 그대로(호출부가 판단).
+        // 카테고리 이름(`executor` 등)도 받는다 — 모델이 흔히 그렇게 부른다.
+        Some(id) if catalog.resolve(id).is_some() => id.to_string(),
+        // M-9(plan/17): 없는 id 는 라벨로 통과시키지 않고 돌려보내 모델이 고치게 한다.
+        Some(id) => {
+            return ToolOutcome::err(
+                &format!(
+                    "unknown agent_id '{id}'. Known agent ids: {}; known categories: executor, readonly-advisor, research, search, media, planner, reviewer, orchestrator.",
+                    catalog.ids().join(", ")
+                ),
+                json!({ "agent_id": id }),
+            );
+        }
         None => input["category"]
             .as_str()
             .unwrap_or("executor")
@@ -4474,6 +4523,10 @@ pub async fn dispatch_delegate_task_async(
                 "delegate_task requires engine settings (provider) to run a sub-agent",
                 json!({}),
             );
+        }
+        // M-9: 기다릴 작업 id 는 이미 알려진 것(기록되었거나 지금 돌고 있는 것)이어야 한다 — 모르는 id 는 영원히 기다리게 두지 않는다.
+        if let Err(msg) = validate_background_dependencies(cwd, &depends_on) {
+            return ToolOutcome::err(&msg, json!({ "depends_on": depends_on }));
         }
         let wid = match spawn_background_delegate(
             cwd,
@@ -4790,11 +4843,125 @@ pub fn cancel_all_background_jobs() {
     prune_finished_background_jobs();
 }
 
-struct BgCancelCleanup(String);
+struct BgCancelCleanup(String, String);
 impl Drop for BgCancelCleanup {
     fn drop(&mut self) {
         if let Ok(mut map) = background_cancels().lock() {
             map.remove(&self.0);
+        }
+        // 기록(agents.json)은 이미 써졌으므로 이 항목을 지워도 의존하는 작업이 결과를 놓치지 않는다.
+        if let Ok(mut map) = background_task_ids().lock() {
+            map.remove(&self.1);
+        }
+    }
+}
+
+/// 지금 돌고 있는 백그라운드 위임의 `taskId → 작업 기록 id(wid)` — 의존하는 작업이 "아직 도는 중"과 "모르는 id"를 구분한다.
+static BACKGROUND_TASK_IDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+fn background_task_ids() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    BACKGROUND_TASK_IDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 의존하는 작업을 기다리는 최대 시간(밀리초) — 기본 30분. 시험이 줄여 쓴다.
+static DEPENDENCY_WAIT_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(30 * 60 * 1000);
+
+#[derive(Debug, PartialEq, Eq)]
+enum DependencyState {
+    /// 끝났고 성공했다.
+    Done,
+    /// 아직 돌고 있다.
+    Running,
+    /// 끝났으나 실패했다.
+    Failed(String),
+    /// 기록도 없고 돌고 있지도 않다.
+    Unknown,
+}
+
+/// 의존 id(= `taskId`, 또는 `background: true` 호출이 돌려준 작업 기록 id) 의 현재 상태.
+fn dependency_state(cwd: &Path, dep: &str) -> DependencyState {
+    let task_id = {
+        let map = background_task_ids().lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(dep) {
+            // 돌고 있다 — 단, 끝나는 순간 기록이 먼저 써지고 이 항목이 나중에 지워지므로 기록을 먼저 본다.
+            Some(dep.to_string())
+        } else {
+            map.iter().find(|(_, wid)| wid.as_str() == dep).map(|(tid, _)| tid.clone())
+        }
+    };
+    let lookup = task_id.as_deref().unwrap_or(dep);
+    let store = crate::p18_compact::ParallelAgentTaskStore::load(cwd);
+    if let Some(rec) = store.get(lookup) {
+        return match rec.status.as_str() {
+            "failed" | "cancelled" | "canceled" => DependencyState::Failed(format!("task {lookup} {}", rec.status)),
+            "pending" | "running" => DependencyState::Running,
+            _ => DependencyState::Done,
+        };
+    }
+    if task_id.is_some() {
+        DependencyState::Running
+    } else {
+        DependencyState::Unknown
+    }
+}
+
+fn validate_background_dependencies(cwd: &Path, depends_on: &[String]) -> Result<(), String> {
+    for dep in depends_on {
+        if dependency_state(cwd, dep) == DependencyState::Unknown {
+            let mut known: Vec<String> = crate::p18_compact::ParallelAgentTaskStore::load(cwd)
+                .list()
+                .iter()
+                .map(|t| t.id.clone())
+                .collect();
+            known.extend(background_task_ids().lock().unwrap_or_else(|e| e.into_inner()).keys().cloned());
+            known.sort();
+            known.dedup();
+            let shown: Vec<String> = known.into_iter().rev().take(12).collect();
+            return Err(format!(
+                "depends_on: unknown task id '{dep}'. Use the `taskId` returned by an earlier delegate_task call. Known task ids: [{}]",
+                shown.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 의존하는 작업이 모두 **성공**으로 끝날 때까지 기다린다 — 하나라도 실패하면 곧바로 실패(연쇄), 취소·시간 초과도 실패.
+async fn wait_for_dependencies(
+    cwd: &Path,
+    deps: &[String],
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let limit = Duration::from_millis(DEPENDENCY_WAIT_LIMIT_MS.load(std::sync::atomic::Ordering::Relaxed));
+    let deadline = Instant::now() + limit;
+    loop {
+        let mut all_done = true;
+        for dep in deps {
+            match dependency_state(cwd, dep) {
+                DependencyState::Done => {}
+                DependencyState::Running => all_done = false,
+                DependencyState::Failed(why) => return Err(format!("dependency '{dep}' failed ({why}); this task was not started")),
+                DependencyState::Unknown => {
+                    return Err(format!("dependency '{dep}' ended without a result; this task was not started"))
+                }
+            }
+        }
+        if all_done {
+            return Ok(());
+        }
+        if *cancel.borrow() {
+            return Err("cancelled while waiting for dependencies; this task was not started".to_string());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {}s waiting for dependencies; this task was not started",
+                limit.as_secs()
+            ));
+        }
+        // 취소 알림이 오면 바로 깨고, 보낸 쪽이 사라졌으면(Err) 단순 대기로 돌아간다.
+        if let Ok(Err(_)) = tokio::time::timeout(Duration::from_millis(500), cancel.changed()).await {
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 }
@@ -4830,12 +4997,20 @@ fn spawn_background_delegate(
     if let Ok(mut map) = background_cancels().lock() {
         map.insert(wid.clone(), cancel_tx);
     }
+    if let Ok(mut map) = background_task_ids().lock() {
+        map.insert(task_id.to_string(), wid.clone());
+    }
+    if !depends_on.is_empty() {
+        crate::background::WorkerTaskStore::update(cwd, |store| {
+            let _ = store.append_output(&wid, &format!("waiting for dependencies: {}", depends_on.join(", ")));
+        });
+    }
     let (cwd_bg, settings_bg) = (cwd.to_path_buf(), settings.cloned());
     let (agent_bg, objective_bg) = (agent.to_string(), objective.to_string());
     let (wid_bg, task_bg) = (wid.clone(), task_id.to_string());
     let (scope_bg, deps_bg) = (write_scope.to_vec(), depends_on.to_vec());
     let handle = std::thread::spawn(move || {
-        let _cleanup = BgCancelCleanup(wid_bg.clone());
+        let _cleanup = BgCancelCleanup(wid_bg.clone(), task_bg.clone());
         // SX-5(코드감사 2026-12-02 2차): `delegate_run_with_meta` 가 패닉하면 아래 `store.complete`
         // 가 영원히 호출되지 않아 `workers.json` 레코드가 "status":"running" 에 영구 고정된다
         // (SX-1 과 같은 패턴, 엔진 백그라운드 위임 쪽에는 격리가 없었다). catch_unwind 로 감싸
@@ -4843,16 +5018,48 @@ fn spawn_background_delegate(
         // plan/08 P-8: 이 스레드는 Tokio 컨텍스트가 없는 새 OS 스레드라 여기가 런타임 경계다(1회 생성).
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-            rt.block_on(delegate_run_with_meta_async(
-                &cwd_bg,
-                settings_bg.as_ref(),
-                &agent_bg,
-                &task_bg,
-                &objective_bg,
-                &scope_bg,
-                &deps_bg,
-                Some(cancel_rx),
-            ))
+            rt.block_on(async {
+                // M-9: 의존하는 작업이 끝나기를 먼저 기다린다. 실패·취소·시간 초과면 시작하지 않고 실패로 기록해
+                // 이 작업에 의존하는 다음 작업도 연쇄로 실패하게 한다.
+                if !deps_bg.is_empty() {
+                    let mut wait_rx = cancel_rx.clone();
+                    if let Err(why) = wait_for_dependencies(&cwd_bg, &deps_bg, &mut wait_rx).await {
+                        crate::p18_compact::ParallelAgentTaskStore::update(&cwd_bg, |store| {
+                            store.add(crate::p18_compact::ParallelAgentTask {
+                                id: task_bg.clone(),
+                                title: objective_bg.lines().next().unwrap_or(&agent_bg).to_string(),
+                                objective: objective_bg.clone(),
+                                status: "failed".to_string(),
+                                write_scope: scope_bg.clone(),
+                                changed_paths: Vec::new(),
+                                depends_on: deps_bg.clone(),
+                                blocked_on_deps: deps_bg.clone(),
+                            });
+                        });
+                        return Some(crate::multiedit::SubagentResult {
+                            agent: agent_bg.clone(),
+                            task_id: task_bg.clone(),
+                            status: "failed".to_string(),
+                            worktree_path: String::new(),
+                            message: why.clone(),
+                            error: Some(why),
+                            rounds: 0,
+                            report: None,
+                        });
+                    }
+                }
+                delegate_run_with_meta_async(
+                    &cwd_bg,
+                    settings_bg.as_ref(),
+                    &agent_bg,
+                    &task_bg,
+                    &objective_bg,
+                    &scope_bg,
+                    &deps_bg,
+                    Some(cancel_rx),
+                )
+                .await
+            })
         }));
         let (ok, message) = match result {
             Ok(Some(r)) => (r.status == "completed", r.message),
@@ -7029,9 +7236,12 @@ pub(crate) mod tests {
         let dir = ws();
         let skill_dir = dir.join("mcp-skill");
         std::fs::create_dir_all(&skill_dir).unwrap();
+        // 스킬 HTTP MCP 는 이제 initialize/tools/list 까지 하므로 말하는 상대(가짜 서버)가 있어야 한다.
+        let (fake_port, _hits) = crate::p15_mcp_skill::fake_http_mcp_server();
+        crate::p15_mcp_skill::TEST_ALLOW_LOOPBACK_PORTS.lock().unwrap_or_else(|e| e.into_inner()).push(fake_port);
         std::fs::write(
             skill_dir.join("SKILL.md"),
-            "---\nname: mcp-skill\ndescription: embedded mcp server\nmcp:\n  name: srv-p5\n  transport: http\n  url: https://example.com/mcp\n---\nbody",
+            format!("---\nname: mcp-skill\ndescription: embedded mcp server\nmcp:\n  name: srv-p5\n  transport: http\n  url: http://127.0.0.1:{fake_port}/mcp\n---\nbody"),
         )
         .unwrap();
         // list — frontmatter → index → manager 경로.
@@ -8190,7 +8400,7 @@ pub(crate) mod tests {
         );
         assert!(out.ok);
         assert!(out.result["message"].as_str().unwrap().contains("oracle"));
-        // 없는 agent_id — 그대로 통과(에러 아님).
+        // 없는 agent_id — M-9(plan/17): 라벨로 통과시키지 않고 알려진 id 를 안내하는 오류.
         let out2 = execute(
             "delegate_task",
             &json!({ "title": "T", "prompt": "P", "agent_id": "custom-agent" }),
@@ -8198,8 +8408,17 @@ pub(crate) mod tests {
             PermissionMode::WorkspaceWrite,
             None,
         );
-        assert!(out2.ok);
-        assert!(out2.result["message"].as_str().unwrap().contains("custom-agent"));
+        assert!(!out2.ok, "an unknown agent_id must be rejected");
+        assert!(out2.message.contains("unknown agent_id") && out2.message.contains("sisyphus"), "{}", out2.message);
+        // 카테고리 이름은 받는다.
+        let out3 = execute(
+            "delegate_task",
+            &json!({ "title": "T", "prompt": "P", "agent_id": "research" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        assert!(out3.ok, "{}", out3.message);
         set_delegate_runner(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8847,6 +9066,169 @@ pub(crate) mod tests {
         invalidate_skill_index_cache();
         let i3 = build_desktop_skills_index_cached(&dir, &cfg, false, Some(&dir));
         assert!(!std::sync::Arc::ptr_eq(&i2, &i3), "invalidate_skill_index_cache must drop cached Arc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ───────────── plan/17 묶음 F: delegate_task 의 depends_on ─────────────
+
+    fn wait_until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        f()
+    }
+
+    fn bg_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("connect-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn bg_call(dir: &Path, title: &str, deps: &[String]) -> ToolOutcome {
+        execute(
+            "delegate_task",
+            &json!({ "title": title, "prompt": "p", "agent_id": "executor", "background": true, "depends_on": deps }),
+            dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        )
+    }
+
+    fn task_status(dir: &Path, id: &str) -> Option<String> {
+        crate::p18_compact::ParallelAgentTaskStore::load(dir).get(id).map(|t| t.status.clone())
+    }
+
+    /// B(depends_on A) 를 A 보다 먼저 시작해도 A 가 끝난 뒤에야 실행된다.
+    #[test]
+    fn f1_a_background_task_waits_for_its_dependency_to_finish() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bg_dir("f1");
+        let log: std::sync::Arc<std::sync::Mutex<Vec<(String, &'static str, Instant)>>> = Default::default();
+        let log_c = log.clone();
+        set_delegate_runner(Some(Box::new(move |_agent, task_id, objective| {
+            log_c.lock().unwrap().push((objective.to_string(), "start", Instant::now()));
+            if objective.contains("[A]") {
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+            log_c.lock().unwrap().push((objective.to_string(), "end", Instant::now()));
+            let _ = task_id;
+            (true, "ok".into())
+        })));
+        let a = bg_call(&dir, "A", &[]);
+        assert!(a.ok, "{}", a.message);
+        let a_task = a.result["taskId"].as_str().unwrap().to_string();
+        let b = bg_call(&dir, "B", &[a_task.clone()]);
+        assert!(b.ok, "{}", b.message);
+        let b_task = b.result["taskId"].as_str().unwrap().to_string();
+        assert!(wait_until(Duration::from_secs(20), || {
+            task_status(&dir, &a_task).as_deref() == Some("completed") && task_status(&dir, &b_task).as_deref() == Some("completed")
+        }));
+        set_delegate_runner(None);
+        let log = log.lock().unwrap().clone();
+        let a_end = log.iter().find(|(o, k, _)| o.contains("[A]") && *k == "end").unwrap().2;
+        let b_start = log.iter().find(|(o, k, _)| o.contains("[B]") && *k == "start").unwrap().2;
+        assert!(b_start >= a_end, "B must not start before A has finished");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 가 실패하면 B 는 시작하지 않고 실패하며, B 에 의존하는 C 도 연쇄로 실패한다.
+    #[test]
+    fn f2_a_failed_dependency_fails_its_dependents_without_running_them() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bg_dir("f2");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        set_delegate_runner(Some(Box::new(move |_agent, _task_id, _objective| {
+            calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(400));
+            (false, "boom".into())
+        })));
+        let a = bg_call(&dir, "A", &[]);
+        let a_task = a.result["taskId"].as_str().unwrap().to_string();
+        let b = bg_call(&dir, "B", &[a_task]);
+        assert!(b.ok, "{}", b.message);
+        let b_task = b.result["taskId"].as_str().unwrap().to_string();
+        let c = bg_call(&dir, "C", &[b_task.clone()]);
+        assert!(c.ok, "{}", c.message);
+        let c_task = c.result["taskId"].as_str().unwrap().to_string();
+        assert!(wait_until(Duration::from_secs(20), || {
+            task_status(&dir, &b_task).as_deref() == Some("failed") && task_status(&dir, &c_task).as_deref() == Some("failed")
+        }));
+        set_delegate_runner(None);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "only A may have run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 모르는 의존 id 는 영원히 기다리게 두지 않고 곧바로 오류로 돌려준다 · 의존이 없으면 예전과 같다.
+    #[test]
+    fn f3_an_unknown_dependency_is_rejected_at_once_and_no_dependency_changes_nothing() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bg_dir("f3");
+        set_delegate_runner(Some(Box::new(|agent, _t, _o| (true, format!("{agent} ok")))));
+        let bad = bg_call(&dir, "B", &["no-such-task".to_string()]);
+        assert!(!bad.ok);
+        assert!(bad.message.contains("unknown task id 'no-such-task'"), "{}", bad.message);
+        let plain = bg_call(&dir, "P", &[]);
+        assert!(plain.ok, "{}", plain.message);
+        assert_eq!(plain.result["status"], "running");
+        let pid = plain.result["taskId"].as_str().unwrap().to_string();
+        assert!(wait_until(Duration::from_secs(20), || task_status(&dir, &pid).as_deref() == Some("completed")));
+        set_delegate_runner(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 대기 중인 작업을 취소하면 곧바로 끝나고(시작하지 않고) 실패로 기록된다.
+    #[test]
+    fn f4_cancelling_a_waiting_task_stops_the_wait() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bg_dir("f4");
+        let ran: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let ran_c = ran.clone();
+        set_delegate_runner(Some(Box::new(move |_agent, _t, o| {
+            ran_c.lock().unwrap().push(o.to_string());
+            std::thread::sleep(Duration::from_millis(2500));
+            (true, "ok".into())
+        })));
+        let a = bg_call(&dir, "A", &[]);
+        let a_task = a.result["taskId"].as_str().unwrap().to_string();
+        let b = bg_call(&dir, "B", &[a_task.clone()]);
+        let (b_wid, b_task) = (b.result["id"].as_str().unwrap().to_string(), b.result["taskId"].as_str().unwrap().to_string());
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        assert!(cancel_background_job(&b_wid));
+        assert!(wait_until(Duration::from_secs(5), || task_status(&dir, &b_task).as_deref() == Some("failed")));
+        assert!(started.elapsed() < Duration::from_millis(1800), "the wait must end at once, took {:?}", started.elapsed());
+        assert!(!ran.lock().unwrap().iter().any(|o| o.contains("[B]")), "B must not have started");
+        assert!(wait_until(Duration::from_secs(20), || task_status(&dir, &a_task).as_deref() == Some("completed")));
+        set_delegate_runner(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 대기 시간 상한을 넘기면 실패로 끝난다(영원히 기다리지 않는다).
+    #[test]
+    fn f5_the_dependency_wait_has_a_limit() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bg_dir("f5");
+        DEPENDENCY_WAIT_LIMIT_MS.store(600, std::sync::atomic::Ordering::Relaxed);
+        set_delegate_runner(Some(Box::new(|_a, _t, o| {
+            if o.contains("[A]") {
+                std::thread::sleep(Duration::from_millis(2500));
+            }
+            (true, "ok".into())
+        })));
+        let a = bg_call(&dir, "A", &[]);
+        let a_task = a.result["taskId"].as_str().unwrap().to_string();
+        let b = bg_call(&dir, "B", &[a_task.clone()]);
+        let b_task = b.result["taskId"].as_str().unwrap().to_string();
+        let ok = wait_until(Duration::from_secs(8), || task_status(&dir, &b_task).as_deref() == Some("failed"));
+        DEPENDENCY_WAIT_LIMIT_MS.store(30 * 60 * 1000, std::sync::atomic::Ordering::Relaxed);
+        assert!(ok, "B must give up after the limit");
+        assert!(wait_until(Duration::from_secs(20), || task_status(&dir, &a_task).as_deref() == Some("completed")));
+        set_delegate_runner(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
