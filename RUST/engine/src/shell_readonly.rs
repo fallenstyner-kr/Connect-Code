@@ -82,6 +82,11 @@ fn split_segments(cmd: &str) -> Vec<&str> {
     segs
 }
 
+/// `-o`, `-no`, `-ofile` 처럼 짧은 플래그 묶음(`--` 아님)에 `o` 가 들어 있는가.
+fn has_short_o(token: &str) -> bool {
+    token.starts_with('-') && !token.starts_with("--") && token.contains('o')
+}
+
 /// 세그먼트 1개(명령어 + 인자) 안에서 쓰기/변이 의도가 있는 플래그를 차단한다.
 fn has_mutating_flag(tokens: &[&str]) -> bool {
     const MUTATING_FLAGS: &[&str] = &[
@@ -125,10 +130,9 @@ fn is_segment_readonly(seg: &str) -> bool {
         // plan2 P2-21: 파이프에서 흔한 읽기 전용 필터·조회 명령. 출력 파일을 받는 형태는 거른다.
         "cut" | "tr" | "diff" | "jq" | "du" => true,
         // `--compress-program=PROG` 는 임시 파일을 압축하려고 임의 프로그램을 실행한다.
-        "sort" => !tokens.iter().skip(1).any(|t| {
-            *t == "-o" || t.starts_with("--output") || t.starts_with("--compress-program") || (t.starts_with("-o") && !t.starts_with("--"))
-        }),
-        "tree" => !tokens.iter().skip(1).any(|t| *t == "-o"),
+        // `-o 파일` 은 `-no 파일`·`-ro 파일` 처럼 다른 짧은 플래그와 붙여 쓸 수 있다 — `o` 가 든 짧은 플래그 묶음은 모두 거절한다.
+        "sort" => !tokens.iter().skip(1).any(|t| has_short_o(t) || t.starts_with("--output") || t.starts_with("--compress-program")),
+        "tree" => !tokens.iter().skip(1).any(|t| has_short_o(t)),
         // `uniq [입력 [출력]]` — 위치 인자가 둘이면 두 번째가 출력 파일이다.
         "uniq" => tokens.iter().skip(1).filter(|t| !t.starts_with('-')).count() <= 1,
         // PowerShell 읽기 전용 cmdlet(별칭 포함). 스크립트 블록·호출 연산자·치환은 위에서 이미 걸러진다.
@@ -265,6 +269,13 @@ mod tests {
         assert!(!is_shell_command_readonly("rg x --hostname-bin=foo"));
         assert!(!is_shell_command_readonly("rg x --hostname-bin foo"));
         assert!(!is_shell_command_readonly("sort --compress-program=sh f.txt"));
+        // 짧은 플래그를 붙여 쓴 출력 파일 지정(`-no`)도 막는다 — 실제 GNU sort 는 이것으로 파일을 만든다.
+        for cmd in ["sort -no out.txt in.txt", "sort -ro out in", "sort -oout.txt in", "sort -uo out in", "tree -ao out.txt"] {
+            assert!(!is_shell_command_readonly(cmd), "{cmd}");
+        }
+        assert!(is_shell_command_readonly("sort -nr in.txt"));
+        assert!(is_shell_command_readonly("sort -t, -k2,2n in.txt"));
+        assert!(is_shell_command_readonly("tree -a src"));
         assert!(is_shell_command_readonly("rg x src"));
         assert!(is_shell_command_readonly("sort -n f.txt"));
         // 판별이 애매하면 거절한다.

@@ -17,7 +17,7 @@
  "hint.input": "Enter to send - Shift+Enter for a new line",
  "action.settings": "Settings",
  "action.export": "Export",
- "action.newChat": "New chat",
+ "action.newChat": "Chats · New chat",
  "action.close": "Close",
  "sessions.title": "Start a chat",
  "sessions.new": "New chat",

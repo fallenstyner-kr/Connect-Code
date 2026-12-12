@@ -93,6 +93,7 @@
 - 버전은 `RUST/Cargo.toml`의 `[workspace.package] version` 하나에서 관리한다(하위 crate는 `version.workspace = true`).
 - 버전 갱신 규칙: `X.Y.Z` 기준. 메이저 업데이트는 `Y`를 1 올리고 `Z`를 0으로 리셋. 마이너(패치) 업데이트는 `Z`만 1 올림.
 - 예: `1.0.10` 다음 마이너는 `1.0.11`, 메이저는 `1.1.0`.
+- 버전 문자열이 따로 박힌 파일(올릴 때 함께 바꾼다): `RUST/wrapper/vscode/package.json`(빌드가 `src/version.ts` 를 동기화) · `RUST/wrapper/vs2022/ConnectCode.Vs2022/source.extension.vsixmanifest` · `Properties/AssemblyInfo.cs`(3줄) · `ConnectCodePackage.cs`(`InstalledProductRegistration`). 빌드 뒤 `git status` 로 남은 변경이 없는지 본다.
 - 갱신 전 반드시 현재 버전을 다시 읽는다(외부에서 수정될 수 있음). 다운그레이드 금지.
 
 ### 8.2 Feature Flags

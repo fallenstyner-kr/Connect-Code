@@ -2197,6 +2197,56 @@ pub fn resolve_bridge_tool<'a>(lifecycle: &'a McpLifecycle, advertised_name: &st
         .and_then(|t| t["name"].as_str())
 }
 
+/// 서버가 알린 `inputSchema` 로 인자를 점검한다 (F-7). 서버에 맡기면 `{}` 가 `ECHO:undefined` 같은 그럴듯한
+/// 결과로 돌아와 모델이 틀린 호출을 성공으로 믿었다. 필수 키 누락과 단순 `type` 불일치만 본다 —
+/// 합집합 타입·중첩 스키마는 서버가 판단한다. 문제가 없으면 `None`.
+pub fn invalid_tool_args(tools: &[Value], tool_name: &str, args: &Value) -> Option<String> {
+    let schema = tools.iter().find(|t| t["name"].as_str() == Some(tool_name))?.get("inputSchema")?;
+    if schema["type"].as_str().is_some_and(|t| t != "object") {
+        return None;
+    }
+    let empty = serde_json::Map::new();
+    let given = match args {
+        Value::Null => &empty,
+        Value::Object(o) => o,
+        other => return Some(format!("MCP tool '{tool_name}': arguments must be a JSON object, got {}", json_type(other))),
+    };
+    let props = schema["properties"].as_object();
+    for key in schema["required"].as_array().into_iter().flatten().filter_map(|k| k.as_str()) {
+        if given.get(key).map_or(true, Value::is_null) {
+            let ty = props.and_then(|p| p.get(key)).and_then(|p| p["type"].as_str()).unwrap_or("value");
+            return Some(format!("MCP tool '{tool_name}': required argument '{key}' ({ty}) is missing"));
+        }
+    }
+    for (key, value) in given {
+        let Some(want) = props.and_then(|p| p.get(key)).and_then(|p| p["type"].as_str()) else { continue };
+        let ok = match want {
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "array" => value.is_array(),
+            "object" => value.is_object(),
+            _ => true,
+        };
+        if !ok && !value.is_null() {
+            return Some(format!("MCP tool '{tool_name}': argument '{key}' must be {want}, got {}", json_type(value)));
+        }
+    }
+    None
+}
+
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 /// `lifecycle.call`의 결과를 계측(`trace`)하고 `ToolOutcome`으로 바꾼다 — 동기·취소 가능 호출이
 /// 공유한다.
 fn outcome_from_call_result(
@@ -2248,6 +2298,9 @@ pub fn execute_bridge_tool(
     let tool_name = resolve_bridge_tool(lifecycle, name).unwrap_or(suffix);
     // 원본 `McpBridgeTools` 의 계측 지점 — 서버 id · 도구 이름 · 결과 · 소요. 인자와
     // 결과 본문은 싣지 않는다 (MCP 인자에는 파일 내용과 자격증명이 실린다).
+    if let Some(msg) = invalid_tool_args(&lifecycle.tools, tool_name, args) {
+        return ToolOutcome::err(msg, json!({ "tool": tool_name }));
+    }
     let called_at = std::time::Instant::now();
     let result = lifecycle.call(tool_name, args);
     outcome_from_call_result(result, tool_name, &lifecycle.name, trace, turn, called_at)
@@ -2269,6 +2322,9 @@ pub async fn execute_bridge_tool_cancellable(
     let suffix = name.strip_prefix("mcp_").unwrap_or(name);
     let tool_name = resolve_bridge_tool(lifecycle, name).unwrap_or(suffix).to_string();
     let server_name = lifecycle.name.clone();
+    if let Some(msg) = invalid_tool_args(&lifecycle.tools, &tool_name, args) {
+        return ToolOutcome::err(msg, json!({ "tool": tool_name }));
+    }
     let called_at = std::time::Instant::now();
     let Some(client) = lifecycle.client_handle() else {
         return outcome_from_call_result(Err(McpError::NotReady), &tool_name, &server_name, trace, turn, called_at);
@@ -2307,6 +2363,23 @@ pub async fn execute_bridge_tool_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-7: 필수 키 누락·타입 불일치는 서버에 보내기 전에 막고, 맞는 인자와 스키마 없는 도구는 통과시킨다.
+    #[test]
+    fn tool_args_are_checked_against_the_advertised_schema() {
+        let tools = vec![json!({
+            "name": "echo",
+            "inputSchema": { "type": "object", "required": ["text"],
+                "properties": { "text": { "type": "string" }, "n": { "type": "integer" } } }
+        }), json!({ "name": "bare" })];
+        assert!(invalid_tool_args(&tools, "echo", &json!({})).unwrap().contains("'text'"));
+        assert!(invalid_tool_args(&tools, "echo", &json!({ "text": {"a": 1} })).unwrap().contains("must be string"));
+        assert!(invalid_tool_args(&tools, "echo", &json!({ "text": "x", "n": 1.5 })).unwrap().contains("'n'"));
+        assert!(invalid_tool_args(&tools, "echo", &json!("oops")).unwrap().contains("JSON object"));
+        assert!(invalid_tool_args(&tools, "echo", &json!({ "text": "x", "n": 2, "extra": 1 })).is_none());
+        assert!(invalid_tool_args(&tools, "bare", &json!({ "anything": 1 })).is_none());
+        assert!(invalid_tool_args(&tools, "unknown", &json!({})).is_none());
+    }
 
     #[test]
     fn mcp_zone_classifies() {

@@ -732,6 +732,9 @@
     var advancedToggle = el("button", { type: "button", class: "connect-desktop-btn", "aria-pressed": "false" }, "");
     searchBar.appendChild(advancedToggle);
     box.appendChild(searchBar);
+    // 환경변수/.env 가 서버·모델을 덮고 있으면 여기 값과 실제 값이 다르다 — 아래 loadStateFromReport 뒤에 채운다 (QA BUG-002).
+    var effNote = el("div", { class: "connect-desktop-hint", style: "display:none;color:#e5a50a;font-weight:600;padding:4px 12px" });
+    box.appendChild(effNote);
 
     // ── 카테고리 정의 (VS Code Settings 좌측 트리 구조) ──
     var CATEGORIES = [
@@ -810,11 +813,11 @@
       { cat: "context", key: "memory.recall.maxInjectBytes", type: "number", min: 256, max: 200000, step: 512, title: ko ? "메모리 회상 최대 주입 바이트" : "Memory Recall Max Bytes", desc: ko ? "Notepad/ProjectMemory 에서 시스템 프롬프트에 주입할 최대 바이트 수입니다." : "Max memory bytes injected per run.", def: 16000 },
 
       // 5) 출력 표시
-      { cat: "visibility", key: "outputVisibility.showStatus", type: "boolean", title: ko ? "상태 메시지 표시" : "Show Status Messages", desc: ko ? "채팅 화면에 내부 상태 진행 배너를 표시합니다." : "Show runtime status updates.", def: true },
+      { cat: "visibility", key: "outputVisibility.showStatus", type: "boolean", title: ko ? "상태 메시지 표시" : "Show Status Messages", desc: ko ? "대화 화면에 내부 상태 진행 배너를 표시합니다." : "Show runtime status updates.", def: true },
       { cat: "visibility", key: "outputVisibility.showToolOutput", type: "boolean", title: ko ? "도구 원문 출력 표시" : "Show Tool Output", desc: ko ? "도구 실행 결과의 원문 출력 블록을 펼친 상태로 표시합니다." : "Show raw tool outputs in chat.", def: true },
-      { cat: "visibility", key: "outputVisibility.hideNonEssentialTasks", type: "boolean", title: ko ? "비핵심 작업 카드 숨김" : "Hide Non-Essential Tasks", desc: ko ? "완료된 보조 작업 카드를 접거나 숨겨 채팅을 간결하게 유지합니다." : "Hide non-essential task cards.", def: false },
+      { cat: "visibility", key: "outputVisibility.hideNonEssentialTasks", type: "boolean", title: ko ? "비핵심 작업 카드 숨김" : "Hide Non-Essential Tasks", desc: ko ? "완료된 보조 작업 카드를 접거나 숨겨 대화을 간결하게 유지합니다." : "Hide non-essential task cards.", def: false },
       { cat: "visibility", key: "outputVisibility.hideNonEssentialMessages", type: "boolean", title: ko ? "비핵심 안내 메시지 숨김" : "Hide Non-Essential Messages", desc: ko ? "핵심 오류·승인·질문 외의 보조 안내 메시지를 숨깁니다." : "Hide non-essential notices.", def: false },
-      { cat: "visibility", key: "undo.showWarnings", type: "boolean", title: ko ? "Undo 경고 메시지 표시" : "Show Undo Warnings", desc: ko ? "인코딩 손상 의심 · Undo 대상 제외 등 되돌리기 관련 경고 안내를 채팅에 표시합니다. 꺼도 되돌리기 자체는 그대로 동작합니다." : "Show undo-related warnings (suspected encoding damage, files excluded from undo tracking). Undo itself keeps working when this is off.", def: true },
+      { cat: "visibility", key: "undo.showWarnings", type: "boolean", title: ko ? "Undo 경고 메시지 표시" : "Show Undo Warnings", desc: ko ? "인코딩 손상 의심 · Undo 대상 제외 등 되돌리기 관련 경고 안내를 대화에 표시합니다. 꺼도 되돌리기 자체는 그대로 동작합니다." : "Show undo-related warnings (suspected encoding damage, files excluded from undo tracking). Undo itself keeps working when this is off.", def: true },
       { cat: "visibility", key: "ui.waitHeartbeat", type: "boolean", title: ko ? "대기 중 진행 안내" : "Show Waiting Progress", desc: ko ? "모델 응답·도구 실행을 오래 기다릴 때 경과 시간을 카드로 보여 줍니다(표시만 하며 대기 한도는 바뀌지 않습니다)." : "Show an elapsed-time card while waiting for the model or a tool (display only; wait limits are unchanged).", def: true },
       { cat: "runtime", key: "tools.exposeUnavailable", type: "boolean", title: ko ? "쓸 수 없는 도구도 모델에 노출" : "Expose Unavailable Tools", desc: ko ? "켜면 LSP·ast-grep·웹 검색처럼 이 환경에서 쓸 수 없는 도구도 모델에게 보여 줍니다(옛 동작). 기본은 숨김입니다." : "When on, tools that cannot work here (LSP, ast-grep, web search) are shown to the model again (old behavior). Hidden by default.", def: false },
 
@@ -904,6 +907,12 @@
       });
     }
     loadStateFromReport(report);
+    var effNow = report._effective;
+    if (effNow && effNow.baseUrl && (effNow.baseUrl !== state.baseUrl || (effNow.model || "") !== (state.model || ""))) {
+      effNote.textContent = (ko ? "⚠ 환경변수/.env 가 아래 값을 덮어써 실제로는 이 서버를 씁니다: " : "⚠ Environment variables / .env override the values below; the engine really uses: ") +
+        effNow.baseUrl + (effNow.model ? " · " + effNow.model : "");
+      effNote.style.display = "";
+    }
     // 폴더 칸은 화면이 현재 폴더로 맞추기도 하므로 직접 고쳤을 때만 변경으로 본다.
     function comparableState() { return JSON.stringify(Object.assign({}, state, { workspace: "" })); }
     var openedState = comparableState();
@@ -3338,7 +3347,7 @@
         var askBtn = el("button", {
           type: "button",
           class: "connect-dt-tree-fask",
-          title: ko ? "채팅 입력창에 파일 경로 넣기" : "Insert file path into chat"
+          title: ko ? "대화 입력창에 파일 경로 넣기" : "Insert file path into chat"
         }, "+");
         askBtn.addEventListener("click", function (ev) {
           ev.stopPropagation();
@@ -3552,7 +3561,7 @@
       },
       { sep: true },
       {
-        label: ko ? "💬 채팅 입력창에 경로 넣기" : "💬 Insert Path in Chat",
+        label: ko ? "💬 대화 입력창에 경로 넣기" : "💬 Insert Path in Chat",
         action: function () {
           insertFileIntoChatInput(node.relPath || node.name);
         }

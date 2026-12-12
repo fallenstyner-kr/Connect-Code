@@ -745,6 +745,18 @@ fn recover_interrupted_turns_with_reason(session_file: &Path, alive: impl Fn(u32
     let mut recovered = 0;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        // 쓰다가 강제 종료된 프로세스의 `atomic_write` 임시 파일(`<이름>.tmp-<pid>-<seq>`) — 주인이 없으면 지운다 (F-9).
+        if let Some(pid) = name
+            .rsplit_once(".tmp-")
+            .and_then(|(_, rest)| rest.split_once('-'))
+            .and_then(|(pid, seq)| seq.chars().all(|c| c.is_ascii_digit()).then_some(pid))
+            .and_then(|pid| pid.parse::<u32>().ok())
+        {
+            if pid != std::process::id() && !alive(pid) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+            continue;
+        }
         let Some(pid) = name
             .strip_prefix(&prefix)
             .and_then(|rest| rest.strip_suffix(".json"))
@@ -1665,16 +1677,18 @@ pub fn export_markdown(record: &Value) -> String {
         .unwrap_or_default();
     // 전체점검 QA item10: json 내보내기는 레코드를 그대로 찍어 `/rename` 이 바꾼 title 을 반영하지만,
     // markdown 쪽은 헤더를 직접 조립하면서 title 필드를 아예 참조하지 않아 이름을 바꿔도 그대로였다.
-    let title = field("title");
-    format!(
-        "# Connect Code Session {}\n\n- Title: {}\n- Profile: {}\n- Mode: {}\n- Updated: {}\n\n{}\n",
-        field("id"),
-        title,
-        field("activeProfileId"),
-        field("mode"),
-        updated,
-        body.join("\n\n")
-    )
+    // 값이 없는 항목은 빈 칸으로 두지 않고 줄째 뺀다 (F-5 QA BUG-005).
+    let header: String = [
+        ("Title", field("title")),
+        ("Profile", field("activeProfileId")),
+        ("Mode", field("mode")),
+        ("Updated", updated),
+    ]
+    .iter()
+    .filter(|(_, v)| !v.is_empty())
+    .map(|(k, v)| format!("- {k}: {v}\n"))
+    .collect();
+    format!("# Connect Code Session {}\n\n{header}\n{}\n", field("id"), body.join("\n\n"))
 }
 
 fn epoch_field(conv: &Value, key: &str) -> Option<u64> {
@@ -1817,6 +1831,13 @@ mod tests {
         std::fs::write(&file, format!("\u{feff}{raw}")).unwrap();
         let rec = export_record(&file).expect("BOM 이 있어도 내보내기가 돼야 한다");
         assert_eq!(rec["title"], "T");
+    }
+
+    #[test]
+    fn export_markdown_leaves_out_header_lines_that_have_no_value() {
+        let md = export_markdown(&json!({ "id": "c1", "title": "Hello", "messages": [] }));
+        assert!(md.contains("- Title: Hello"), "{md}");
+        assert!(!md.contains("- Profile:") && !md.contains("- Mode:") && !md.contains("- Updated:"), "{md}");
     }
 
     #[test]
@@ -2062,6 +2083,23 @@ mod tests {
         assert!(notice1.is_some(), "take_corrupt_notice must return backup message once");
         assert!(take_corrupt_notice(&file).is_none(), "second take_corrupt_notice must be None");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-9: 죽은 프로세스가 쓰다 남긴 `.tmp-<pid>-<seq>` 는 시작 때 지우고, 살아 있는 프로세스의 것은 둔다.
+    #[test]
+    fn orphan_atomic_write_temp_files_of_dead_processes_are_swept() {
+        let dir = std::env::temp_dir().join(format!("connect-tmpsweep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let dead = dir.join("session.json.inflight-7.json.tmp-7-3");
+        let live = dir.join("journal.json.tmp-8-1");
+        let keep = dir.join("notes.tmpl");
+        for f in [&dead, &live, &keep] {
+            std::fs::write(f, "x").unwrap();
+        }
+        recover_interrupted_turns_with(&file, |pid| pid == 8);
+        assert!(!dead.exists() && live.exists() && keep.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

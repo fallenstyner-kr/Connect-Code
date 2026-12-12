@@ -1466,6 +1466,27 @@ fn handle_normal_ipc(
     batch: &mut IpcBatch,
 ) {
     let msg_type = m["type"].as_str().unwrap_or("").to_string();
+    // F-2: 나중에 연 창은 작업 폴더를 바꾸는 요청을 받지 않는다 (대화는 `dispatch_prompt_now` 가 막는다).
+    if matches!(
+        msg_type.as_str(),
+        "desktop:saveFile"
+            | "desktop:createFile"
+            | "desktop:createDir"
+            | "desktop:renameEntry"
+            | "desktop:deleteEntry"
+            | "desktop:runUndo"
+            | "desktop:runRedo"
+            | "desktop:runTerminalCmd"
+            | "renameSession"
+            | "loadSession"
+            | "desktop:deleteSession"
+            | "desktop:togglePinSession"
+            | "newChat"
+    ) && workspace_blocked(&ctx_w.workspace)
+    {
+        workspace_blocked_notice(proxy_w);
+        return;
+    }
     match msg_type.as_str() {
         // 파일 목록은 로컬 작업이다 — 모델·세션 조회 뒤에 줄 세우지 않는다 (BUG-004 · BUG-010).
         "desktop:getWorkspaceTree" => {
@@ -3823,6 +3844,12 @@ fn dispatch_prompt_now(
     prompt_id: Option<&str>,
     mode: &str,
 ) {
+    if workspace_blocked(&ctx.workspace) {
+        workspace_blocked_notice(proxy);
+        let _ = eval_message(proxy, &serde_json::json!({ "type": "focusInput", "restoreText": text }));
+        let _ = eval_message(proxy, &serde_json::json!({ "type": "queue", "running": false, "queued": 0, "driveEnded": true }));
+        return;
+    }
     if !std::path::Path::new(&ctx.workspace).is_dir() {
         // 엔진은 없는 작업 폴더를 새로 만든다 — 보내지 않는다 (BUG-010).
         let reason = tr!("작업 폴더가 없어져 실행하지 않았습니다: {}\n폴더를 되돌리거나 다른 폴더를 지정하세요.", "Not run: the work folder no longer exists: {}\nRestore it or choose another folder.", ctx.workspace);
@@ -4644,23 +4671,44 @@ fn claim_workspace_lock(session_file: &std::path::Path) -> bool {
     }
 }
 
-/// 37차 QA BUG-1210-002: 같은 작업 폴더를 두 창(또는 IDE 와 데스크톱)에서 열면 각 창은 자기 대화만
-/// 보이는데 모델에는 상대 창의 대화까지 가고, 동시에 저장하면 대화가 갈라졌다. 막지는 않고 알린다.
-fn maybe_warn_shared_workspace(workspace: &str, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
-    if claim_workspace_lock(&desktop_session_file(workspace)) {
-        return;
+/// 이 창이 작업 폴더를 못 잡았다(다른 창이 먼저 열었다) — 대화·파일 변경이 막힌다. 먼저 연 창이 닫히면 풀린다.
+static WORKSPACE_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 이 창이 작업 폴더를 쓸 수 없는가. 막힌 상태면 잠금을 다시 잡아 본다 — 먼저 연 창이 닫혔으면 풀린다.
+fn workspace_blocked(workspace: &str) -> bool {
+    if !WORKSPACE_BLOCKED.load(Ordering::SeqCst) {
+        return false;
     }
+    if claim_workspace_lock(&desktop_session_file(workspace)) {
+        WORKSPACE_BLOCKED.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// 막힌 창에 보이는 안내.
+fn workspace_blocked_notice(proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
     let _ = eval_message(
         proxy,
         &notice(
             &tr!(
-                "이 작업 폴더는 다른 Connect Code 창에서도 열려 있습니다. 두 창은 대화 기록을 함께 씁니다 — 번갈아 대화하면 이 창에 보이지 않는 대화가 모델에 함께 전달되고, 동시에 답을 받으면 대화가 갈라질 수 있습니다. 한 창에서만 대화하세요.",
-                "This work folder is also open in another Connect Code window. Both windows share one conversation record — taking turns sends the model conversation this window does not show, and answers arriving at the same time can split the conversation. Chat in one window only."
+                "이 작업 폴더는 다른 Connect Code 창에서 이미 사용 중이라 이 창에서는 대화·파일 변경을 할 수 없습니다. 먼저 연 창을 쓰거나, 사이드바에서 다른 폴더를 선택하세요.",
+                "This work folder is already in use in another Connect Code window, so chat and file changes are disabled here. Use the first window, or pick another folder in the sidebar."
             ),
-            &tr!("작업 폴더", "Work folder"),
+            &tr!("작업 폴더 사용 중", "Work folder in use"),
             "warning",
         ),
     );
+}
+
+/// 37차 QA BUG-1210-002 · F-2: 같은 작업 폴더를 두 창(또는 IDE 와 데스크톱)에서 열면 대화 기록이 섞이고
+/// 동시에 저장하면 갈라졌다. 나중에 연 창은 접근을 제한한다(`workspace_blocked`).
+fn maybe_warn_shared_workspace(workspace: &str, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    let free = claim_workspace_lock(&desktop_session_file(workspace));
+    WORKSPACE_BLOCKED.store(!free, Ordering::SeqCst);
+    if !free {
+        workspace_blocked_notice(proxy);
+    }
 }
 
 /// 창이 닫힐 때 엔진을 함께 끝낸다. 승인 대기 중인 엔진은 스스로 끝나지 않아
@@ -6316,6 +6364,7 @@ fn settings_view(config_file: &str, workspace: &str) -> Value {
     };
     out.insert("workspace".into(), Value::String(workspace.to_string()));
     out.insert("recentWorkspaces".into(), cfg["recentWorkspaces"].clone());
+    out.insert("_effective".into(), effective_server(config_file));
     out.insert(
         "_enums".into(),
         serde_json::json!({

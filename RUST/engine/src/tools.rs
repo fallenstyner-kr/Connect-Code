@@ -2238,7 +2238,7 @@ fn execute_with_options(
                     format!("wrote {} bytes", out_bytes.len()),
                     json!({ "path": path }),
                 ),
-                Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": path })),
+                Err(e) => ToolOutcome::err(format!("write failed: {}", io_error_reason(&e)), json!({ "path": path })),
             }
         }
         "edit_file" => {
@@ -2283,7 +2283,7 @@ fn execute_with_options(
                         };
                         match std::fs::write(&p, out_bytes) {
                             Ok(()) => ToolOutcome::ok("patch applied", json!({ "path": path })),
-                            Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": path })),
+                            Err(e) => ToolOutcome::err(format!("write failed: {}", io_error_reason(&e)), json!({ "path": path })),
                         }
                     }
                     Err(e) => ToolOutcome::err(e, json!({ "path": path })),
@@ -2389,7 +2389,7 @@ fn execute_with_options(
                         format!("applied {} edit(s)", edits.len()),
                         json!({ "path": path }),
                     ),
-                    Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({ "path": path })),
+                    Err(e) => ToolOutcome::err(format!("write failed: {}", io_error_reason(&e)), json!({ "path": path })),
                 }
             }
         }
@@ -2603,7 +2603,7 @@ fn execute_with_options(
                     format!("{} todo(s) saved", items.len()),
                     json!({ "count": items.len(), "items": items }),
                 ),
-                Err(e) => ToolOutcome::err(format!("write failed: {e}"), json!({})),
+                Err(e) => ToolOutcome::err(format!("write failed: {}", io_error_reason(&e)), json!({})),
             }
         }
         "ask_user_question" => ToolOutcome::ok(
@@ -5344,6 +5344,28 @@ pub fn powershell_script(command: &str) -> String {
     )
 }
 
+/// 파일 쓰기 실패 사유 — OS 가 화면 언어로 준 글(`액세스가 거부되었습니다. (os error 5)`)을 모델·로그가 읽는
+/// 영어 한 줄로 바꾼다. 자주 만나는 것만 풀고 나머지는 원문을 그대로 둔다.
+pub fn io_error_reason(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        PermissionDenied => "permission denied (the file may be read-only, or in use by another program)".to_string(),
+        NotFound => "the folder or file does not exist".to_string(),
+        StorageFull => "the disk is full".to_string(),
+        _ => e.to_string(),
+    }
+}
+
+/// 앱 자신의 API 키 환경변수 — 모델이 `env`·`Get-ChildItem env:` 로 읽으면 출력이 세션 파일과 모델 서버로 간다 (F-1).
+pub const APP_SECRET_ENV_VARS: [&str; 3] = ["CONNECT_API_KEY", "CONNECT_CODE_API_KEY", "OPENAI_API_KEY"];
+
+/// 에이전트 셸 자식에서 `APP_SECRET_ENV_VARS` 를 뺀다. 훅 컨텍스트 `env` 는 이 뒤에 다시 얹히므로 영향 없다.
+pub fn strip_app_secrets(cmd: &mut std::process::Command) {
+    for key in APP_SECRET_ENV_VARS {
+        cmd.env_remove(key);
+    }
+}
+
 /// 셸 자식의 파이썬이 표준 입출력을 UTF-8 로 쓰게 한다 (사용자가 정해 둔 값은 건드리지 않는다).
 /// 한국어 Windows 의 파이썬은 파이프에 CP949 로 써서, UTF-8 로 읽는 PowerShell 의 `>`·파이프에서
 /// 한글이 U+FFFD 로 바뀌어 저장됐고 `✓` 같은 글자는 `UnicodeEncodeError` 로 죽었다 (42차 QA).
@@ -5571,6 +5593,7 @@ pub fn run_bash_streamed_cancellable_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     set_python_utf8(&mut cmd);
+    strip_app_secrets(&mut cmd);
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -5583,7 +5606,13 @@ pub fn run_bash_streamed_cancellable_env(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let msg = format!("launch failed: {e}");
+            // Windows 206(ERROR_FILENAME_EXCED_RANGE)·Unix E2BIG: 명령 줄 한도(Windows 약 32K자)를 넘은 긴 명령 — 모델이 원인을 알고 파일로 나누게 한다.
+            let too_long = (cfg!(windows) && e.raw_os_error() == Some(206)) || e.kind() == std::io::ErrorKind::ArgumentListTooLong;
+            let msg = if too_long {
+                format!("launch failed: the command is too long for the operating system ({} chars; limit is about 30000). Save the script to a file with write_file and run that file instead. ({e})", command.chars().count())
+            } else {
+                format!("launch failed: {e}")
+            };
             on_line("stderr", &msg);
             return BashStream {
                 stdout: Vec::new(),
@@ -6825,6 +6854,22 @@ pub(crate) mod tests {
         assert_eq!(got, vec!["x".to_string()]);
         assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
         drop(tx);
+    }
+
+    /// F-1: 에이전트 셸 자식은 앱 자신의 API 키 환경변수를 물려받지 않는다.
+    #[test]
+    fn io_error_reason_is_english_for_common_failures() {
+        let e = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(io_error_reason(&e).starts_with("permission denied"));
+    }
+
+    #[test]
+    fn shell_child_does_not_inherit_app_api_keys() {
+        let mut cmd = std::process::Command::new("x");
+        strip_app_secrets(&mut cmd);
+        for key in APP_SECRET_ENV_VARS {
+            assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()), "{key} not stripped");
+        }
     }
 
     /// 42차 QA: `Write-Error` 의 stderr 에 래퍼 스크립트가 섞이지 않고, 파이썬 출력이 파이프·`>` 에서

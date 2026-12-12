@@ -209,6 +209,49 @@ pub fn normalize_settings_value(v: &mut serde_json::Value) {
     sync_aliased_setting_keys(v);
 }
 
+/// 설정 파일의 수치 값 중 타입이 틀리거나 범위를 벗어난 것을 말로 돌려준다 (F-5). 값은 고치지 않는다 —
+/// 읽는 쪽이 조용히 기본값으로 돌아가거나(`runtime.maxIterations:"abc"`), 그대로 서버에 나가던(`temperature:99`)
+/// 것을 사용자가 알 수 있게 할 뿐이다. 점 표기 경로는 평면 키와 중첩 키를 모두 본다.
+pub fn bad_setting_values(json: &serde_json::Value) -> Vec<String> {
+    // (경로, 정수 여부, 최소, 최대) — 설정 편집기의 범위와 같다.
+    const RULES: &[(&str, bool, f64, f64)] = &[
+        ("maxIterations", true, 1.0, 100_000.0),
+        ("runtime.maxIterations", true, 1.0, 100_000.0),
+        ("temperature", false, 0.0, 2.0),
+        ("generation.temperature", false, 0.0, 2.0),
+        ("topP", false, 0.0, 1.0),
+        ("generation.topP", false, 0.0, 1.0),
+        ("maxTokens", true, 1.0, 10_000_000.0),
+        ("generation.maxOutputTokens", true, 1.0, 10_000_000.0),
+        ("maxContextFiles", true, 0.0, 10_000.0),
+        ("requestTimeout", true, 1.0, 86_400.0),
+        ("requestTimeoutMs", true, 1_000.0, 86_400_000.0),
+    ];
+    let mut out = Vec::new();
+    for &(path, int_only, min, max) in RULES {
+        let mut cur = json;
+        for part in path.split('.') {
+            cur = match cur.get(part) {
+                Some(v) => v,
+                None => {
+                    cur = &serde_json::Value::Null;
+                    break;
+                }
+            };
+        }
+        if cur.is_null() {
+            continue;
+        }
+        match cur.as_f64() {
+            None => out.push(format!("{path} = {cur} (숫자가 아님)")),
+            Some(n) if int_only && n.fract() != 0.0 => out.push(format!("{path} = {n} (정수여야 함)")),
+            Some(n) if n < min || n > max => out.push(format!("{path} = {n} ({min}~{max} 범위 밖)")),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// 동일한 기능/설정을 담당하는 별칭 키들을 양방향 동기화해 어느 쪽으로 작성해도 동일하게 동작하게 한다.
 pub fn sync_aliased_setting_keys(v: &mut serde_json::Value) {
     if !v.is_object() {
@@ -754,6 +797,11 @@ impl Settings {
                                 eprintln!("connect-engine: 알 수 없는 설정 키(무시됨): {k}");
                             }
                         }
+                    }
+                }
+                if warn_unknown {
+                    for w in bad_setting_values(&json) {
+                        eprintln!("connect-engine: 설정 값을 확인하세요(잘못된 값): {w}");
                     }
                 }
                 let mut json = json;
@@ -1989,6 +2037,22 @@ mod tests {
         let err2 = Settings::load(&Some(path)).unwrap_err().to_string();
         assert!(err2.contains("broken.json"), "경로가 없다: {err2}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-5: 타입이 틀리거나 범위 밖인 수치는 말해 주고, 정상 값은 조용하다.
+    #[test]
+    fn bad_setting_values_reports_wrong_type_and_range_only() {
+        let bad = serde_json::json!({
+            "runtime": { "maxIterations": "abc" },
+            "generation": { "temperature": 99 },
+            "requestTimeout": -5,
+            "maxTokens": 1.5
+        });
+        let w = bad_setting_values(&bad).join("\n");
+        assert!(w.contains("runtime.maxIterations") && w.contains("generation.temperature"), "{w}");
+        assert!(w.contains("requestTimeout") && w.contains("maxTokens"), "{w}");
+        let ok = serde_json::json!({ "runtime": { "maxIterations": 30 }, "temperature": 0.31, "maxTokens": 777 });
+        assert!(bad_setting_values(&ok).is_empty());
     }
 
     #[test]

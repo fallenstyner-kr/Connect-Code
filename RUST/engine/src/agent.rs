@@ -604,6 +604,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut recovery = crate::recovery::RecoveryLedger::new();
     let mut retry_policy = crate::recovery::RetryPolicy::default();
     retry_policy.max_attempts = settings.raw_u64("retry.maxAttempts", retry_policy.max_attempts as u64).clamp(1, 99) as u32;
+    retry_policy.rate_limit_max_attempts = settings.raw_u64("retry.rateLimitMaxAttempts", retry_policy.rate_limit_max_attempts as u64).clamp(1, 99) as u32;
     let iteration_delay_ms = settings.raw_u64("runtime.iterationDelayMs", 0).min(60_000);
     let mut tool_call_counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     // 스마트 라우팅 — 원본 `ProviderFactory.create` 의 게이트 (`smartRouter.enabled`) 와 같다:
@@ -2169,7 +2170,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     "type": "userMessage",
                     "event": {
                         "message": format!(
-                            "컨텍스트 창 초과 — 압축으로도 답할 자리가 없습니다 (창 {} / 요청 {} 토큰). 새 채팅을 시작하세요.",
+                            "컨텍스트 창 초과 — 압축으로도 답할 자리가 없습니다 (창 {} / 요청 {} 토큰). 새 대화을 시작하세요.",
                             pre.window, pre.total_tokens
                         ),
                         "level": "error",

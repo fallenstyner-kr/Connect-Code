@@ -646,6 +646,19 @@ fn stringify(value: &Value) -> String {
     }
 }
 
+/// 서버가 돌려준 상태 코드에 맞는 한 줄 안내 — 원문(`provider 413 ...`)만 보이면 무엇을 해야 하는지 알 수 없다(QA BUG-007).
+/// `provider `·`http ` 뒤의 코드만 본다(토큰 수 같은 숫자에 걸리지 않게).
+fn http_status_hint(err: &str, is_en: bool) -> &'static str {
+    let m = err.to_lowercase();
+    let status = |code: &str| ["provider ", "http "].iter().any(|p| m.contains(&format!("{p}{code}")));
+    match (status("404"), status("413"), status("429") || status("503") || status("529")) {
+        (true, _, _) => if is_en { "Check that baseUrl ends with /v1 and that the model name exists on the server." } else { "서버 주소가 /v1 로 끝나는지, 모델 이름이 서버에 있는지 확인하세요." },
+        (_, true, _) => if is_en { "The request is too large for the server. Compact the chat (/compact) or start a new one." } else { "요청이 서버 한도보다 큽니다. /compact 로 대화를 줄이거나 새 대화를 시작하세요." },
+        (_, _, true) => if is_en { "The server stayed busy through every retry. Wait a moment and try again." } else { "서버가 재시도 내내 바빴습니다. 잠시 뒤 다시 시도하세요." },
+        _ => "",
+    }
+}
+
 /// 원본 `describeRunStop` 의 핵심 — 설정 오류와 연결 오류를 가른다.
 fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language) -> Option<String> {
     let err = last_error.unwrap_or("");
@@ -662,14 +675,18 @@ fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language
                 "API 키를 확인하세요 (앱: 설정 › 프로필 / 명령줄: `set-api-key` 또는 환경변수 CONNECT_CODE_API_KEY).",
             )
         }
+    } else if err.contains("error decoding response body") {
+        // reqwest 가 스트림 중간에 끊긴 소켓(RST 등)을 이 문구로 낸다. 서버는 응답을 시작했으므로
+        // 주소·키 문제가 아니다 — "연결할 수 없음"으로 안내하면 엉뚱한 설정을 뒤진다 (F-8).
+        return Some(if is_en {
+            format!("The model server closed the connection while answering, so the reply is incomplete.\nThe server answered, so baseUrl and the API key are fine — it may have crashed, run out of memory, or been restarted. Check the server log and try again.\n({err})")
+        } else {
+            format!("모델 서버가 답하는 도중 연결을 끊어 답이 중간에서 끊겼습니다.\n서버가 응답을 시작했으므로 주소·API 키 문제는 아닙니다. 서버가 종료되었거나 메모리가 부족했을 수 있으니 서버 로그를 확인한 뒤 다시 시도하세요.\n({err})")
+        });
     } else if err.contains("fetch failed")
         || err.contains("connection")
         || err.contains("error sending request")
         || err.contains("builder error")
-        // reqwest 가 스트림 중간에 끊긴 소켓(RST 등)을 이 문구로 낸다 — "연결 거부"와
-        // 달리 헤더는 받은 뒤라 메시지가 달라지지만 사용자에게는 같은 "서버 불통"이다
-        // (QA 20차 BUG-DESK-RST, 데스크톱에서 원문 그대로 노출되던 것을 재사용).
-        || err.contains("error decoding response body")
     {
         // 원인 글도 함께 보인다 — 주소 오타인지 서버가 꺼졌는지 구분할 수 있어야 한다.
         return Some(if is_en {
@@ -706,7 +723,7 @@ fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language
             } else {
                 err
             },
-            "",
+            http_status_hint(err, is_en),
         )
     } else {
         return None;
@@ -1102,6 +1119,16 @@ mod tests {
     }
 
     #[test]
+    fn describe_stop_adds_a_hint_for_known_http_statuses_only() {
+        let d = |e: &str| describe_run_stop("error", Some(e), Language::Ko).unwrap();
+        assert!(d("provider 404 Not Found: x").contains("/v1"));
+        assert!(d("provider 413 Payload Too Large: x").contains("/compact"));
+        assert!(d("provider 503 Service Unavailable: x").contains("바빴"));
+        // 토큰 수 속 숫자(40413)나 다른 상태(400)에는 안내를 붙이지 않는다.
+        assert_eq!(d("provider 400 Bad Request: 40413 tokens"), "provider 400 Bad Request: 40413 tokens");
+    }
+
+    #[test]
     fn describe_stop_connection() {
         let d = describe_run_stop("error", Some("fetch failed"), Language::Ko).unwrap();
         assert!(d.contains("통신하지 못해"));
@@ -1109,12 +1136,12 @@ mod tests {
 
     /// QA 20차 BUG-DESK-RST: 네트워크가 스트림 중간에 끊기면(RST 등) reqwest가
     /// "error sending request"가 아니라 "error decoding response body"를 낸다 — 이
-    /// 패턴이 빠져 있어 데스크톱에 원문 그대로 노출됐다. 같은 "서버 불통" 친절 메시지로
-    /// 통일됐는지 확인한다.
+    /// 패턴이 빠져 있어 데스크톱에 원문 그대로 노출됐다. 친절 메시지로 바뀌되, F-8 이후로는 "연결할 수 없음"
+    /// 이 아니라 "답하는 도중 끊김"으로 안내한다(서버는 응답을 시작했으므로 주소·키 문제가 아니다).
     #[test]
-    fn describe_stop_mid_stream_reset_gets_the_same_friendly_message_as_connection_refused() {
+    fn describe_stop_mid_stream_reset_says_the_reply_was_cut_not_unreachable() {
         let d = describe_run_stop("error", Some("error decoding response body"), Language::Ko).unwrap();
-        assert!(d.contains("통신하지 못해"), "원문 그대로 노출되면 안 된다: {d}");
+        assert!(d.contains("도중 연결을 끊어") && !d.contains("통신하지 못해"), "원문 그대로 노출되면 안 된다: {d}");
     }
 
     #[test]

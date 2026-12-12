@@ -46,10 +46,16 @@ impl FailureKind {
         {
             return FailureKind::Permanent;
         }
-        if m.contains("429") || m.contains("rate limit") || m.contains("too many requests") || m.contains("503")
-            // plan2 P2-10: Anthropic 과부하(529 · overloaded_error)는 Permanent 로 떨어져 재시도 0회였다.
-            // "529" 만 찾으면 "requested 40529 tokens" 같은 영구 오류까지 재시도하므로 상태 접두어와 함께 본다.
-            || m.contains("provider 529") || m.contains("http 529") || m.contains("status 529") || m.contains("overloaded_error")
+        // 상태 코드는 `provider 503`·`HTTP 503`·`status 503` 처럼 접두어와 함께 볼 때만 믿는다 — 숫자만 찾으면
+        // "you requested 40503 tokens" 같은 영구 오류(또는 JSON 본문의 토큰 수)까지 재시도 루프에 들어간다.
+        let status = |code: &str| ["provider ", "http ", "status "].iter().any(|p| m.contains(&format!("{p}{code}")));
+        // plan2 P2-10: Anthropic 과부하(529 · overloaded_error)는 Permanent 로 떨어져 재시도 0회였다.
+        if status("429")
+            || status("503")
+            || status("529")
+            || m.contains("rate limit")
+            || m.contains("too many requests")
+            || m.contains("overloaded_error")
         {
             return FailureKind::RateLimited;
         }
@@ -69,9 +75,9 @@ impl FailureKind {
             || m.contains("early eof")
             || m.contains("connection closed")
             || m.contains("gateway")
-            || m.contains("504")
-            || m.contains("502")
-            || m.contains("500")
+            || status("504")
+            || status("502")
+            || status("500")
         {
             FailureKind::Transient
         } else {
@@ -130,7 +136,7 @@ impl Default for RetryPolicy {
             max_attempts: 3,
             base_delay_ms: 500,
             max_delay_ms: 30_000,
-            rate_limit_max_attempts: 10,
+            rate_limit_max_attempts: 6,
             rate_limit_base_delay_ms: 5_000,
         }
     }
@@ -291,6 +297,17 @@ mod tests {
         assert_eq!(FailureKind::from_error("provider 429 Too Many Requests"), FailureKind::RateLimited);
         assert_eq!(FailureKind::from_error("provider 529 (overloaded_error): Overloaded"), FailureKind::RateLimited);
         assert_eq!(FailureKind::from_error("HTTP 529"), FailureKind::RateLimited);
+        // 상태 코드는 접두어와 함께일 때만 — 토큰 수 속 숫자는 상태가 아니다.
+        assert_eq!(FailureKind::from_error("provider 503 Service Unavailable: busy"), FailureKind::RateLimited);
+        assert_eq!(FailureKind::from_error("provider 500 Internal Server Error"), FailureKind::Transient);
+        assert_eq!(FailureKind::from_error("HTTP 502 Bad Gateway"), FailureKind::Transient);
+        for n in ["40429", "40503", "40500", "40502", "40504"] {
+            assert_eq!(
+                FailureKind::from_error(&format!("provider 400 Bad Request: context is 32768 tokens, you requested {n} tokens")),
+                FailureKind::Permanent,
+                "{n}"
+            );
+        }
         assert_eq!(
             FailureKind::from_error("provider 400 Bad Request: maximum context length is 32768 tokens, you requested 40529 tokens"),
             FailureKind::Permanent
@@ -308,10 +325,10 @@ mod tests {
         // 일반 전송 오류는 max_attempts(3)에서 끊긴다.
         assert!(p.should_retry(2, FailureKind::Transient));
         assert!(!p.should_retry(3, FailureKind::Transient));
-        // 레이트리밋은 rate_limit_max_attempts(10)까지 재시도한다.
+        // 레이트리밋은 rate_limit_max_attempts(6)까지 재시도한다.
         assert!(p.should_retry(3, FailureKind::RateLimited));
-        assert!(p.should_retry(9, FailureKind::RateLimited));
-        assert!(!p.should_retry(10, FailureKind::RateLimited));
+        assert!(p.should_retry(5, FailureKind::RateLimited));
+        assert!(!p.should_retry(6, FailureKind::RateLimited));
     }
 
     #[test]
@@ -323,7 +340,7 @@ mod tests {
             let last_retry = (1..100).take_while(|&a| p.should_retry(a, kind)).last().unwrap();
             assert!(last_retry < total, "{kind:?}: 재시도 {last_retry}/{total}");
         }
-        assert_eq!(p.max_attempts_for(FailureKind::RateLimited), 10);
+        assert_eq!(p.max_attempts_for(FailureKind::RateLimited), 6);
         assert_eq!(p.max_attempts_for(FailureKind::Permanent), 0);
     }
 

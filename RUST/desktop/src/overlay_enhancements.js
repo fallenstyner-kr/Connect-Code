@@ -465,7 +465,7 @@
       type: "button",
       id: "connectEnhUndoBtn",
       class: "connect-enh-tbtn",
-      title: ko ? "최근 AI 파일 변경 되돌리기 (Undo)" : "Undo last AI file changes",
+      title: ko ? "최근 AI 파일 변경 되돌리기 (Undo) — 작업 폴더 기준이라 대화를 바꿔도 유지됩니다" : "Undo last AI file changes (per work folder; kept across chats)",
       "aria-label": ko ? "최근 AI 파일 변경 되돌리기" : "Undo last AI file changes"
     }, "↩");
     undoBtn.appendChild(el("span", { class: "connect-enh-tbadge", id: "connectEnhUndoBadge" }, "0"));
@@ -668,7 +668,7 @@
   // ── 35차 QA 개선: 아이콘뿐인 상단 버튼에 글자 이름 ─────────────
   var TOOLBAR_LABELS = {
     engineButton: ["프로필", "Profile"], skillsButton: ["스킬", "Skills"], settingsButton: ["설정", "Settings"],
-    exportButton: ["내보내기", "Export"], newChatButton: ["새 대화", "New chat"],
+    exportButton: ["내보내기", "Export"], newChatButton: ["대화", "Chats"],
     connectEnhUndoBtn: ["되돌리기", "Undo"], connectEnhRedoBtn: ["다시 적용", "Redo"], connectEnhDiffBtn: ["변경 보기", "Diff"],
     connectEnhTermBtn: ["터미널", "Terminal"], connectEnhMcpBtn: ["MCP", "MCP"], connectEnhAgentsBtn: ["에이전트", "Agents"],
     connectEnhMoreBtn: ["더보기", "More"], connectEnhThemeBtn: ["테마", "Theme"]
@@ -721,7 +721,8 @@
     dot.className = "connect-enh-dot";
     if (c.ok === true && c.modelsCount > 0) {
       dot.classList.add("is-ok");
-      txt.textContent = c.model || c.activeProfile || (ko ? "연결됨" : "Connected");
+      // 모델 이름은 옆의 모델 선택 상자가 이미 보인다 — 칩은 연결 상태만 (BUG-008). 이름은 툴팁에 둔다.
+      txt.textContent = ko ? "연결됨" : "Connected";
     } else if (c.ok === true) {
       dot.classList.add("is-warn");
       txt.textContent = ko ? "모델 없음" : "No models";
@@ -732,7 +733,7 @@
     } else {
       txt.textContent = ko ? "확인 중" : "Checking";
     }
-    chip.title = (c.activeProfile ? "[" + c.activeProfile + "] " : "") +
+    chip.title = (c.activeProfile ? "[" + c.activeProfile + "] " : "") + (c.model ? c.model + " " : "") +
       (c.baseUrl || "") +
       (c.overridden ? (ko ? " (환경 변수/.env 가 프로필 주소를 덮어씀)" : " (environment / .env overrides the profile)") : "") +
       (c.modelsCount ? (" · " + c.modelsCount + (ko ? "개 모델" : " models")) : "") +
@@ -1251,6 +1252,10 @@
       debounceTimer = setTimeout(triggerSearch, 180);
     });
     searchBtn.addEventListener("click", triggerSearch);
+    // 검색 결과에서 고정·삭제하면 결과도 다시 불러온다 — 지운 대화가 결과에 남아 보이던 것(BUG-007).
+    state.rerunSessionSearch = function () {
+      if (resultsBox.style.display !== "none" && qIn.value.trim()) setTimeout(triggerSearch, 250);
+    };
 
     // 기존 세션 행(.session-history-row)에 고정(📌) / 삭제(🗑) 버튼 자동 주입
     function injectRowButtons() {
@@ -1281,6 +1286,7 @@
       ev.preventDefault();
       ev.stopPropagation();
       post({ type: "desktop:togglePinSession", sessionId: sid });
+      if (state.rerunSessionSearch) state.rerunSessionSearch();
     });
     var delBtn = el("button", {
       type: "button",
@@ -1292,6 +1298,7 @@
       ev.stopPropagation();
       if (!window.confirm(ko ? "이 대화 세션을 삭제하시겠습니까?" : "Delete this conversation?")) return;
       post({ type: "desktop:deleteSession", sessionId: sid });
+      if (state.rerunSessionSearch) state.rerunSessionSearch();
     });
     box.appendChild(pinBtn);
     box.appendChild(delBtn);
@@ -1672,7 +1679,7 @@
       action: function () { post({ type: "desktop:revealInExplorer", path: node.path || node.relPath }); }
     });
     items.push({
-      label: ko ? "💬 채팅 입력창에 경로 넣기" : "💬 Insert Path in Chat",
+      label: ko ? "💬 대화 입력창에 경로 넣기" : "💬 Insert Path in Chat",
       action: function () { I.insertFileIntoChatInput(node.relPath || node.name); }
     });
     items.push({
@@ -3953,7 +3960,7 @@
     ko = String(locale).toLowerCase().indexOf("ko") === 0;
     if (I.applyLanguage) I.applyLanguage(locale);
     if (toolbarRefs) {
-      toolbarRefs.undoBtn.title = ko ? "최근 AI 파일 변경 되돌리기 (Undo)" : "Undo last AI file changes";
+      toolbarRefs.undoBtn.title = ko ? "최근 AI 파일 변경 되돌리기 (Undo) — 작업 폴더 기준이라 대화를 바꿔도 유지됩니다" : "Undo last AI file changes (per work folder; kept across chats)";
       toolbarRefs.undoBtn.setAttribute("aria-label", toolbarRefs.undoBtn.title);
       toolbarRefs.redoBtn.title = ko ? "되돌린 변경 다시 적용 (Redo)" : "Redo last undone file changes";
       toolbarRefs.redoBtn.setAttribute("aria-label", toolbarRefs.redoBtn.title);
