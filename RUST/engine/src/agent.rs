@@ -1506,6 +1506,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let mut effective_prompt = prompt.clone();
         let mut base_max_tokens = settings.max_tokens;
         let mut main_server_applied = false;
+        // 위임(`delegate_task`·`worker_task`)도 메인 에이전트 서버로 보낸다 — 지정이 없으면 `None`(앱 설정).
+        let mut delegate_settings: Option<Settings> = None;
         if let Some(cfg) = &am_cfg {
             // 메인 에이전트 개별 서버 설정이 지정돼 있고 스텁 테스트가 아니면 프로바이더에 반영.
             // 전체점검 QA(2026-12-04): 빈 문자열뿐 아니라 서브에이전트용 최후 수단 기본값(ollama)도
@@ -1554,6 +1556,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     provider.load_persisted_echo(&session::reasoning_echo_records(&session_file));
                     last_main_server_fp = Some(ms_fp);
                 }
+                delegate_settings = Some(ms);
             }
             renderer.event(&json!({
                 "type": "agentStatus",
@@ -3258,6 +3261,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     } else {
                         Err(crate::i18n::tr("멀티에이전트 관리 모드가 활성화되어 있지 않습니다.", "Multi-agent management mode is not enabled."))
                     };
+                    let tool_output = tool_output.map(|mut val| {
+                        if !input["ignored_delegate_options"].is_null() {
+                            val["ignored_delegate_options"] = input["ignored_delegate_options"].clone();
+                        }
+                        val
+                    });
                     match tool_output {
                         Ok(val) => {
                             history.push(json!({
@@ -4033,8 +4042,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     });
+                    let delegate_with = settings_for_delegate(delegate_settings.as_ref().unwrap_or(&settings), args.yes);
                     let delegated = with_wait_beat(
-                        tools::dispatch_delegate_task_async(&input, &cwd, Some(&settings), Some(cancel_rx.clone())),
+                        tools::dispatch_delegate_task_async(&input, &cwd, Some(&delegate_with), Some(cancel_rx.clone())),
                         &settings,
                         &mut renderer,
                         "하위 에이전트가 작업하는 중".to_string(),
@@ -4180,6 +4190,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             break 'outer;
                         }
                     }
+                } else if tools::normalize_tool_name(&tc.name) == "worker_task" {
+                    let ds = settings_for_delegate(delegate_settings.as_ref().unwrap_or(&settings), args.yes);
+                    run_blocking_safe(|| tools::execute(&tc.name, &input, &cwd, settings.permission_mode, Some(&ds)))
                 } else {
                     run_blocking_safe(|| executor.execute(&tc.name, &input, &cwd, settings.permission_mode))
                 };
@@ -7579,6 +7592,74 @@ fn fill_missing_aborted_tool_responses(
     }
 }
 
+/// 위임에 넘기는 설정 — `--yes` 는 설정 파일에 없으므로 실어 보낸다.
+fn settings_for_delegate(settings: &Settings, assume_yes: bool) -> Settings {
+    let mut s = settings.clone();
+    s.assume_yes = assume_yes;
+    s
+}
+
+/// 하위 에이전트에게 주지 않는 도구 — 사람에게 묻기, 하위의 하위 만들기, 남의 결과 병합.
+fn disabled_in_sub_agent(name: &str) -> bool {
+    matches!(
+        tools::normalize_tool_name(name).as_str(),
+        "delegate_task" | "ask_user_question" | "worker_task" | "apply_agent_merge"
+    )
+}
+
+/// 메인 에이전트라면 승인 카드 없이 평범한 셸 명령을 돌리는 실행인가. 하위 에이전트는 물을 수 없으므로
+/// 아니면(EDIT 등) 셸·외부 호출을 거부한다. 파일 수정은 격리 워크트리 안이고 병합 때 다시 묻는다.
+fn shell_runs_without_a_card(settings: &Settings, cwd: &Path) -> bool {
+    crate::permissions::PermissionPolicy::new_with(
+        settings.permission_mode,
+        settings.mode,
+        false,
+        true,
+        &settings.default_action,
+        true,
+    )
+    .with_run_settings(settings)
+    .with_yes(settings.assume_yes)
+    .evaluate("bash", "execute", &json!({ "command": "git status" }), cwd)
+        == crate::permissions::PolicyDecision::Allow
+}
+
+/// 하위 에이전트의 도구 훅. 승인할 화면이 없어 이미 승인됐거나 승인이 필요 없는 훅만 돌리고,
+/// 메인과 같이 실패는 알림일 뿐 도구를 막지 않는다. 읽기 전용·계획에서는 돌리지 않는다.
+#[allow(clippy::too_many_arguments)]
+async fn run_sub_agent_hooks(
+    settings: &Settings,
+    hooks: &HookExecutor,
+    project: &Path,
+    cwd: &Path,
+    event: &str,
+    tool: &str,
+    vars: Value,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) {
+    if settings.mode == crate::config::RunMode::Plan || settings.permission_mode == crate::config::PermissionMode::ReadOnly {
+        return;
+    }
+    for hook in hooks.matching(event, Some(tool)) {
+        if let Some(item) = HookExecutor::exec_item(&hook) {
+            if !crate::exec_gate::is_approved(project, &item) {
+                continue;
+            }
+        }
+        let (vars, cwd, cancel) = (vars.clone(), cwd.to_path_buf(), cancel.clone());
+        let background = hook.run_async;
+        let job = tokio::task::spawn_blocking(move || {
+            let (result, aborted) = HookExecutor::run_one(&hook, &vars, &cwd, None, Some(&cancel));
+            if !aborted && result["ok"] == false {
+                eprintln!("[hooks] 하위 에이전트 훅이 실패했습니다: {}", hook.command);
+            }
+        });
+        if !background {
+            let _ = job.await;
+        }
+    }
+}
+
 /// 단일 sub-agent 실행 — 원본 `SubagentRunner`(delegate_task, `BUG-026`).
 ///
 /// 작업공간 도구를 최대 12턴 실행하고 `PermissionPolicy`를 준수한 뒤 최종 텍스트를 반환한다.
@@ -7600,11 +7681,22 @@ pub async fn run_subagent(
     };
     let sub_tools: Vec<Value> = tools::visible_definitions_for_workspace(vis, &settings.raw, &cwd)
         .into_iter()
-        .filter(|d| {
-            let n = d["function"]["name"].as_str().unwrap_or("");
-            !matches!(n, "delegate_task" | "ask_user_question")
-        })
+        .filter(|d| !disabled_in_sub_agent(d["function"]["name"].as_str().unwrap_or("")))
         .collect();
+    // 워크트리(`<사용자 폴더>/worktrees/<id>`)에서 원래 프로젝트를 찾는다 — 규칙·훅·승인 기록은 프로젝트 것이다.
+    let project = cwd
+        .parent()
+        .and_then(Path::parent)
+        .and_then(crate::storage::recorded_workspace_root)
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let hooks = HookExecutor::load_with_settings(&project, settings);
+    let shell_allowed = shell_runs_without_a_card(settings, cwd);
+    let mut system = "당신은 단일 작업을 수행하는 sub-agent 이다. 제공된 도구(read_file, glob, grep 등)를 사용해 정확히 조사·실행하고 최종 결과만 텍스트로 답한다.".to_string();
+    if let Some(rules) = crate::hooks::RulesInjectorHook::inject(&project).as_ref().and_then(|m| m["content"].as_str()) {
+        let cap = settings.raw_u64("hooks.contextInjection.maxCharsPerFile", 20_000) as usize;
+        system.push_str("\n\n");
+        system.extend(rules.chars().take(cap));
+    }
     let policy = crate::permissions::PermissionPolicy::new_with(
         settings.permission_mode,
         settings.mode,
@@ -7618,7 +7710,7 @@ pub async fn run_subagent(
     let mut history: Vec<Value> = vec![
         json!({
             "role": "system",
-            "content": "당신은 단일 작업을 수행하는 sub-agent 이다. 제공된 도구(read_file, glob, grep 등)를 사용해 정확히 조사·실행하고 최종 결과만 텍스트로 답한다."
+            "content": system
         }),
         json!({ "role": "user", "content": objective }),
     ];
@@ -7700,11 +7792,12 @@ pub async fn run_subagent(
             };
             let mut prefetched: std::collections::HashMap<usize, tools::ToolOutcome> =
                 std::collections::HashMap::new();
-            if batch_indices.len() >= 2 {
+            // 도구 전 훅이 있으면 미리 읽지 않는다 — 훅이 먼저 돌아야 한다.
+            if batch_indices.len() >= 2 && !hooks.has_event(crate::hooks::PRE_TOOL_USE) {
                 let mut to_spawn: Vec<usize> = Vec::new();
                 for &idx in &batch_indices {
                     let tc = &turn.tool_calls[idx];
-                    if matches!(tc.name.as_str(), "delegate_task" | "ask_user_question") {
+                    if disabled_in_sub_agent(&tc.name) {
                         continue;
                     }
                     if !is_parallel_stateless_readonly_tool(&tc.name, &tc.input, settings.permission_mode) {
@@ -7802,7 +7895,7 @@ pub async fn run_subagent(
             }
             for tc_idx in batch_indices {
                 let tc = &turn.tool_calls[tc_idx];
-                if matches!(tc.name.as_str(), "delegate_task" | "ask_user_question") {
+                if disabled_in_sub_agent(&tc.name) {
                     history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -7818,8 +7911,18 @@ pub async fn run_subagent(
                 if *cancel_rx.borrow() {
                     break;
                 }
+                let outside = matches!(spec_perm, "execute" | "mcp" | "network") || tc.name.starts_with("skill_mcp_");
+                if outside && !shell_allowed {
+                    history.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json!({ "ok": false, "error": "not available to a sub-agent in this mode: it cannot ask for approval. Use the file tools, and name in your report any command the main agent should run." }).to_string(),
+                    }));
+                    continue;
+                }
                 match policy.evaluate(&tc.name, spec_perm, &tc.input, cwd) {
                     crate::permissions::PolicyDecision::Allow => {
+                        run_sub_agent_hooks(settings, &hooks, &project, cwd, crate::hooks::PRE_TOOL_USE, &tc.name, json!({ "tool": tc.name, "input": tc.input }), &cancel_rx).await;
                         let outcome = if let Some(out) = prefetched.remove(&tc_idx) {
                             if tools::normalize_tool_name(&tc.name) == "read_file" {
                                 executor.record_read_file_outcome(cwd, &tc.input, &out);
@@ -7846,6 +7949,7 @@ pub async fn run_subagent(
                                 executor.execute(&tc.name, &tc.input, cwd, settings.permission_mode)
                             }
                         };
+                        run_sub_agent_hooks(settings, &hooks, &project, cwd, crate::hooks::POST_TOOL_USE, &tc.name, json!({ "tool": tc.name, "ok": outcome.ok }), &cancel_rx).await;
                         let content = if outcome.ok {
                             outcome.result.to_string()
                         } else {
@@ -10063,6 +10167,53 @@ pub(crate) mod tests {
     }
 
     /// D-1(plan/14): 12턴을 도구 호출로만 쓰면 빈 `Ok("")` 가 아니라 실패 + 마무리 정리가 올라간다.
+    /// MA-04·12·13: EDIT 모드의 하위 에이전트는 셸을 못 돌리고(파일 수정은 됨), 병합 도구가 없고, 프로젝트 규칙을 받는다.
+    #[tokio::test]
+    async fn a_sub_agent_in_edit_mode_gets_no_shell_no_merge_and_the_project_rules() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        for (mode, shell_runs) in [(crate::config::RunMode::Edit, false), (crate::config::RunMode::Auto, true)] {
+            let dir = std::env::temp_dir().join(format!("connect-ma-sub-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("AGENTS.md"), "RULE-MARKER-42").unwrap();
+            let (base_url, reqs) = spawn_scripted_sse_server(vec![
+                sse_tool_turn("b", "bash", json!({ "command": "echo hi > shell.txt" })),
+                sse_tool_turn("w", "write_file", json!({ "path": "w.txt", "content": "x" })),
+                sse_tool_turn("m", "apply_agent_merge", json!({ "all": true })),
+                sse_text_turn("done", "stop"),
+            ])
+            .await;
+            let mut settings = Settings::default();
+            settings.engine = crate::config::EngineId::OpenaiCompat;
+            settings.base_url = base_url;
+            settings.model = "mock-gpt".into();
+            settings.mode = mode;
+            assert_eq!(run_subagent(&settings, &dir, "go", None).await.unwrap(), "done");
+            assert!(dir.join("w.txt").is_file(), "{mode:?}");
+            assert_eq!(dir.join("shell.txt").is_file(), shell_runs, "{mode:?}");
+            let reqs = reqs.lock().await;
+            assert!(reqs[0]["messages"][0]["content"].as_str().unwrap().contains("RULE-MARKER-42"));
+            let offered: Vec<&str> = reqs[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+            assert!(!offered.contains(&"apply_agent_merge") && !offered.contains(&"worker_task"), "{offered:?}");
+            let last = reqs[3]["messages"].to_string();
+            assert!(last.contains("tool is disabled inside sub-agent"));
+            assert_eq!(last.contains("it cannot ask for approval"), !shell_runs, "{mode:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_sub_agent_shell_follows_whether_the_main_agent_would_ask() {
+        let mut s = Settings::default();
+        let dir = std::env::temp_dir();
+        for (mode, expected) in [(crate::config::RunMode::Auto, true), (crate::config::RunMode::Run, true), (crate::config::RunMode::Edit, false), (crate::config::RunMode::MultiEdit, false)] {
+            s.mode = mode;
+            assert_eq!(shell_runs_without_a_card(&s, &dir), expected, "{mode:?}");
+        }
+        assert!(shell_runs_without_a_card(&settings_for_delegate(&s, true), &dir), "--yes");
+        s.permission_mode = crate::config::PermissionMode::DangerFullAccess;
+        assert!(shell_runs_without_a_card(&s, &dir));
+    }
+
     #[tokio::test]
     async fn d1_run_subagent_that_spends_every_turn_on_tools_fails_with_a_wrap_up() {
         let _guard = AGENT_RUN_MUTEX.lock().await;
@@ -11545,6 +11696,7 @@ pub(crate) mod tests {
         let mut settings = Settings::default();
         settings.base_url = base_url;
         settings.model = "mock-model".into();
+        settings.raw["parallelAgents"]["allowNonGit"] = json!(true); // 시험 폴더는 git 저장소가 아니다.
 
         let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ticks_c = ticks.clone();

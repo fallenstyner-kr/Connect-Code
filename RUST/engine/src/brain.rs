@@ -391,9 +391,8 @@ impl BrainVault {
 
     /// 최근 노트 — `brain_read`.
     pub fn recent(&self, limit: usize) -> Vec<&BrainNote> {
-        let mut v: Vec<&BrainNote> = self.all_notes().collect();
-        v.truncate(limit.max(1));
-        v
+        // `notes` 는 뒤에 쌓이므로 거꾸로 읽어야 최신이 먼저다.
+        self.notes.iter().rev().chain(self.external.iter()).take(limit.max(1)).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -594,10 +593,11 @@ pub fn run_tool(
                     None => (false, json!({}), format!("unknown note: {id}")),
                 }
             } else {
+                let limit = input["limit"].as_u64().unwrap_or(10) as usize;
                 (
                     true,
                     json!({
-                        "notes": vault.recent(10).iter().map(|n| json!({
+                        "notes": vault.recent(limit).iter().map(|n| json!({
                             "id": n.id, "title": n.title, "tags": n.tags, "created": n.created,
                         })).collect::<Vec<_>>()
                     }),
@@ -732,6 +732,20 @@ mod tests {
         let hits = v.query("rust engine", 5);
         assert!(!hits.is_empty());
         assert_eq!(hits[0].1.title, "Rust engine design");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brain_read_lists_newest_first_up_to_limit() {
+        let dir = std::env::temp_dir().join(format!("connect-brain-recent-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        for title in ["old", "new"] {
+            assert!(run_tool("brain_write", &json!({ "title": title, "body": "b" }), &dir, None).0);
+        }
+        let (ok, r, _) = run_tool("brain_read", &json!({ "limit": 1 }), &dir, None);
+        assert!(ok);
+        assert_eq!(r["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(r["notes"][0]["title"], "new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

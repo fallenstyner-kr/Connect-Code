@@ -1133,6 +1133,11 @@ impl Dialect {
     }
 }
 
+/// v1.0 요청은 `A2A-Version` 머리말이 있어야 한다 — 없으면 표준 서버가 0.3 으로 보고 거절한다.
+fn with_version_header(req: reqwest::RequestBuilder, dialect: Dialect) -> reqwest::RequestBuilder {
+    if dialect == Dialect::V10 { req.header("A2A-Version", "1.0") } else { req }
+}
+
 /// 협상 결과: 보낼 방언과(선택) 카드가 알려 준 실제 JSON-RPC 주소.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Negotiated {
@@ -1486,6 +1491,7 @@ impl A2aClient {
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
             let url = format!("{base}/message:send");
             let mut http_req = client.post(&url).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string()).json(req);
+            http_req = with_version_header(http_req, dialect);
             if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
                 http_req = http_req.header("Authorization", format!("Bearer {tok}"));
             }
@@ -1521,6 +1527,7 @@ impl A2aClient {
             },
         };
         let mut http_req = client.post(base).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string()).json(&rpc_req);
+        http_req = with_version_header(http_req, dialect);
         if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             http_req = http_req.header("Authorization", format!("Bearer {tok}"));
         }
@@ -1592,6 +1599,7 @@ impl A2aClient {
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
             let url = format!("{base}/tasks/{}", encode_path_segment(task_id));
             let mut req = client.get(&url).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string());
+            req = with_version_header(req, dialect);
             if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             }
@@ -1614,6 +1622,7 @@ impl A2aClient {
             params: json!({ "id": task_id }),
         };
         let mut req = client.post(base).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string()).json(&rpc_req);
+        req = with_version_header(req, dialect);
         if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
@@ -1662,6 +1671,7 @@ impl A2aClient {
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
             let url = format!("{base}/tasks/{}:cancel", encode_path_segment(task_id));
             let mut req = client.post(&url).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string()).json(&json!({ "id": task_id }));
+            req = with_version_header(req, dialect);
             if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             }
@@ -1684,6 +1694,7 @@ impl A2aClient {
             params: json!({ "id": task_id }),
         };
         let mut req = client.post(base).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string()).json(&rpc_req);
+        req = with_version_header(req, dialect);
         if let Some(tok) = auth_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
@@ -1708,7 +1719,7 @@ impl A2aClient {
     }
 
     /// 보내기 전에 상대의 방언을 알아낸다 — Agent Card 한 번(가볍게 5초 안쪽)으로 정하고 결과를 기억한다(성공 10분 · 실패 5분).
-    /// 카드를 못 받거나 해석하지 못하면 `Legacy`(예전 동작 그대로). HTTP+JSON 바인딩 · 스텁 · 빈 주소는 조회하지 않는다.
+    /// 카드를 못 받거나 해석하지 못하면 `Legacy`(예전 동작 그대로). 스텁 · 빈 주소는 조회하지 않는다. REST 도 조회한다 — v1.0 서버는 `A2A-Version` 없는 요청을 거절한다.
     pub async fn negotiate(
         endpoint_url: &str,
         card_url_override: &str,
@@ -1718,12 +1729,7 @@ impl A2aClient {
     ) -> Negotiated {
         let ep = endpoint_url.trim();
         let binding = protocol_binding.trim().to_ascii_uppercase();
-        if ep.is_empty()
-            || ep.starts_with("a2a-stub://")
-            || binding == "HTTP+JSON"
-            || binding == "HTTP_JSON"
-            || binding == "REST"
-        {
+        if ep.is_empty() || ep.starts_with("a2a-stub://") {
             return Negotiated::legacy();
         }
         let key = format!("{ep}|{}|{binding}", card_url_override.trim());
@@ -2560,6 +2566,14 @@ async fn write_json_response(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn the_rest_binding_is_negotiated_too() {
+        use super::{seed_negotiation, A2aClient, Dialect, Negotiated};
+        let n = Negotiated { dialect: Dialect::V10, url: None };
+        seed_negotiation("http://127.0.0.1:1/rest-peer", "", "HTTP+JSON", n.clone());
+        assert_eq!(A2aClient::negotiate("http://127.0.0.1:1/rest-peer", "", "HTTP+JSON", None, 5).await, n);
+    }
+
     use super::*;
 
     #[test]

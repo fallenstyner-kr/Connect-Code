@@ -11124,7 +11124,11 @@ mod tests {
         let read_back = mcp_brain::brain_read_note(cfg_s, ws_s, "arch.md").unwrap();
         assert!(read_back["content"].as_str().unwrap().contains("Rust tao + wry"));
 
-        // 3) C-5 실행 이력 집계
+        // 3) C-5 실행 이력 집계 — 기록이 아직 없어도 실제로 쓸 경로를 보인다.
+        assert_eq!(
+            mcp_brain::run_history_view(ws_s, 10)["logPath"],
+            serde_json::json!(connect_engine::exec_log::resolve_logs_dir(&ws).join("run-history.jsonl").to_string_lossy()),
+        );
         let mut rh = connect_engine::run_history::RunHistory::new(&ws);
         rh.start("r-1", "hello");
         rh.finish_with_metrics("r-1", "completed", "world", 2, "qwen_3.8", 120, 40, Some(350), Some(1000), Some(40.0));

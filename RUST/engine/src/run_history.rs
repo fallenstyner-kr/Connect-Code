@@ -268,12 +268,16 @@ impl RunHistory {
     }
 
     /// runId(또는 `last`)로 조회 — `run_log_lookup`.
+    /// `last` 는 이 작업공간의 직전 실행이다. 맨 뒤의 끝나지 않은 기록은 지금 조회하는 실행이라 건너뛴다.
     pub fn lookup(&self, run_id: &str) -> Option<&RunRecord> {
-        if run_id == "last" {
-            self.records.last()
-        } else {
-            self.records.iter().find(|r| r.run_id == run_id)
+        if run_id != "last" {
+            return self.records.iter().find(|r| r.run_id == run_id);
         }
+        // shortcut: 같은 폴더에서 두 실행이 동시에 돌면 다른 쪽이 잡힐 수 있다. 정확히 하려면 도구에 현재 run_id 를 넘긴다.
+        let workspace = self.workspace.to_string_lossy();
+        let mut mine = self.records.iter().rev().filter(|r| r.workspace == workspace).peekable();
+        mine.next_if(|r| r.stop_reason.is_empty());
+        mine.next()
     }
 }
 
@@ -300,8 +304,9 @@ pub fn run_tool(input: &Value, workspace: &Path) -> (bool, Value, String) {
         .as_str()
         .or_else(|| input["runId"].as_str())
         .unwrap_or("last");
-    let max = input["max_entries"]
+    let max = input["limit"]
         .as_u64()
+        .or_else(|| input["max_entries"].as_u64())
         .or_else(|| input["maxEntries"].as_u64())
         .unwrap_or(30) as usize;
     match history.lookup(run_id) {
@@ -371,6 +376,26 @@ mod tests {
         let r = h.lookup("run-1").unwrap();
         assert_eq!(r.stop_reason, "completed");
         assert_eq!(r.timeline.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_is_the_previous_run_of_this_workspace_and_limit_applies() {
+        let _g = crate::session::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-runhist-last-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut h = RunHistory::new(&dir);
+        h.start("run-prev", "first");
+        h.finish("run-prev", "completed", "done", 1);
+        let mut other = h.records[0].clone();
+        other.run_id = "run-other".into();
+        other.workspace = "elsewhere".into();
+        h.upsert(other);
+        h.start("run-now", "second");
+        let (ok, v, _) = run_tool(&json!({ "runId": "last", "limit": 1 }), &dir);
+        assert!(ok);
+        assert_eq!(v["runId"], "run-prev");
+        assert_eq!(v["timeline"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

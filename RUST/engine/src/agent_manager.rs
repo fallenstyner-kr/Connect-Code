@@ -104,6 +104,9 @@ pub struct AgentServerConfig {
     /// 비어 있으면(로컬 A2A 서버 경로) 공용 설정을 읽는다.
     #[serde(skip)]
     pub mcp_settings: Value,
+    /// 계획·읽기 전용 실행 — 하위 에이전트는 승인을 물을 수 없으므로 MCP 도구를 주지 않는다.
+    #[serde(skip)]
+    pub mcp_blocked: bool,
 }
 
 /// 메인에서 이어받은 API 키. `{:?}` 로 찍혀도 값이 나오지 않는다.
@@ -166,6 +169,8 @@ impl AgentsConfig {
             sub.server.inherit_key_from(&own_url, own_key.as_deref());
             sub.server.vision_input = settings.raw["visionInput"].clone();
             sub.server.mcp_settings = settings.raw.clone();
+            sub.server.mcp_blocked = settings.mode == crate::config::RunMode::Plan
+                || settings.permission_mode == crate::config::PermissionMode::ReadOnly;
         }
     }
 }
@@ -197,6 +202,7 @@ impl Default for AgentServerConfig {
             inherited_api_key: InheritedKey::default(),
             vision_input: Value::Null,
             mcp_settings: Value::Null,
+            mcp_blocked: false,
         }
     }
 }
@@ -1465,6 +1471,33 @@ fn collect_skill_md_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     }
 }
 
+/// 경로 구성 요소 하나로 써도 되는 이름인가 — 구분자·드라이브 문자가 없고, Windows 가 잘라 내는 끝의 `.`·공백이 없다(`.`·`..` 포함).
+fn is_safe_folder_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.chars().any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
+}
+
+/// 머리말(`---` … `---`)의 `id`·`skill_id` 줄을 `skill_id: <id>` 로 바꾼다.
+fn replace_frontmatter_id(raw: &str, id: &str) -> String {
+    let mut fences = 0;
+    raw.split_inclusive('\n')
+        .map(|line| {
+            let trimmed = line.trim_start_matches('\u{feff}').trim();
+            if trimmed == "---" {
+                fences += 1;
+            }
+            let is_id = fences == 1
+                && line.split_once(':').is_some_and(|(k, _)| matches!(k.trim().to_lowercase().as_str(), "id" | "skill_id"));
+            if is_id {
+                format!("skill_id: {id}{}", &line[line.trim_end_matches(['\r', '\n']).len()..])
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
+}
+
 /// UI에서 업로드된 로컬 `.md` 스킬 파일을 사용자 폴더의 `skills/<slug>/SKILL.md` 로 안전하게 저장.
 pub fn import_skill_markdown(
     cwd: &Path,
@@ -1477,19 +1510,25 @@ pub fn import_skill_markdown(
     }
     let parsed = parse_agent_skill_md(trimmed, file_name)
         .ok_or_else(|| crate::i18n::tr("유효한 SKILL.md 형식이 아닙니다 (이름과 본문이 필요합니다).", "Not a valid SKILL.md (a name and a body are required)."))?;
-    let slug = if !parsed.skill_id.is_empty() {
-        parsed.skill_id.clone()
-    } else {
-        slugify_id(&parsed.name)
-    };
-    if slug.is_empty() {
-        return Err(crate::i18n::tr("스킬 ID를 생성할 수 없습니다.", "Could not derive a skill id."));
+    let mut parsed = parsed;
+    let mut content = raw_content.to_string();
+    // id 는 폴더 이름이 된다 — 경로가 섞인 id 는 `skills/` 밖에 파일을 만들 수 있어 이름에서 다시 만들고,
+    // 저장하는 머리말도 같은 값으로 맞춘다(다시 읽었을 때 바인딩이 어긋나지 않게).
+    if !is_safe_folder_name(&parsed.skill_id) {
+        parsed.skill_id = slugify_id(&parsed.name);
+        content = replace_frontmatter_id(&content, &parsed.skill_id);
     }
+    let slug = parsed.skill_id.clone();
     let dest_dir = crate::storage::settings_root(&cwd).join("skills").join(&slug);
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| crate::i18n::tr(&format!("스킬 폴더 생성 실패: {e}"), &format!("Failed to create skill folder: {e}")))?;
     let dest_file = dest_dir.join("SKILL.md");
-    std::fs::write(&dest_file, raw_content)
+    // 같은 id 의 스킬을 덮어쓸 때 이전 내용을 잃지 않는다.
+    if std::fs::read_to_string(&dest_file).is_ok_and(|old| old != content) {
+        std::fs::copy(&dest_file, dest_dir.join("SKILL.md.bak"))
+            .map_err(|e| crate::i18n::tr(&format!("기존 스킬 백업 실패: {e}"), &format!("Failed to back up the existing skill: {e}")))?;
+    }
+    std::fs::write(&dest_file, &content)
         .map_err(|e| crate::i18n::tr(&format!("스킬 파일 저장 실패: {e}"), &format!("Failed to save skill file: {e}")))?;
     let mut final_meta = parsed;
     final_meta.source_path = dest_file.to_string_lossy().to_string();
@@ -1573,7 +1612,7 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
         "function": {
             "name": "call_sub_agent",
             "description": format!(
-                "Delegate a task to a specialised sub-agent (AUTO mode). Call only when needed. Use this tool, not delegate_task, for the sub-agents listed here.\nAvailable sub-agents:\n{}",
+                "Delegate a task to a specialised sub-agent (AUTO mode). Call only when needed. Use this tool, not delegate_task, for the sub-agents listed here. They cannot read workspace files or run commands (only their bound MCP tools), so put every excerpt they need into context_summary.\nAvailable sub-agents:\n{}",
                 catalog_lines.join("\n")
             ),
             "parameters": {
@@ -1641,7 +1680,28 @@ pub fn delegate_as_sub_agent_call(cfg: &AgentsConfig, tool: &str, input: &Value)
         .iter()
         .find_map(|k| input[*k].as_str().filter(|v| !v.trim().is_empty()))
         .unwrap_or("");
+    let mut objective = objective.to_string();
+    // 완료 조건·검증 명령은 지시에 붙여 버리지 않는다.
+    let acceptance: Vec<&str> = input["acceptance"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if !acceptance.is_empty() {
+        objective.push_str(&format!("\n\nAcceptance criteria:\n- {}", acceptance.join("\n- ")));
+    }
+    if let Some(cmd) = input["verify_command"].as_str().filter(|c| !c.trim().is_empty()) {
+        objective.push_str(&format!("\n\nVerify command (report it; you cannot run it): {cmd}"));
+    }
     let mut call = json!({ "agent_id": sub.id, "objective": objective });
+    // 등록 하위 에이전트에게 없는 기능 — 조용히 버리지 않고 결과에 알린다.
+    let ignored: Vec<&str> = ["background", "depends_on", "write_scope"]
+        .into_iter()
+        .filter(|k| match &input[*k] {
+            Value::Bool(b) => *b,
+            Value::Array(a) => !a.is_empty(),
+            _ => false,
+        })
+        .collect();
+    if !ignored.is_empty() {
+        call["ignored_delegate_options"] = json!(ignored);
+    }
     for key in ["context_summary", "expected_output_format", "image_paths"] {
         if !input[key].is_null() {
             call[key] = input[key].clone();
@@ -2248,6 +2308,14 @@ pub fn build_all_agent_cards(cfg: &AgentsConfig) -> Value {
 }
 
 /// 원격 A2A 로 실행되는 에이전트인가 (끝점이 있어야 실제로 원격 경로를 탄다).
+/// 원격 에이전트에 보낼 Bearer. `auth_ref` 가 비었을 때 서버 칸의 키를 대신 쓰는 것은 자기 서버를 따로 둔 하위
+/// 에이전트뿐이다 — 메인 서버를 따르는(`inherit_main`) 칸의 키는 메인 LLM 의 것이라 남의 끝점으로 보내지 않는다.
+fn remote_bearer(a2a: &AgentA2aConfig, own_server: Option<&AgentServerConfig>, cwd: &Path) -> Option<String> {
+    resolve_api_key(&a2a.auth_ref, cwd).or_else(|| {
+        own_server.filter(|s| !s.inherit_main).and_then(|s| resolve_api_key(&s.api_key_ref, cwd))
+    })
+}
+
 fn is_remote_a2a(a2a: &AgentA2aConfig) -> bool {
     a2a.transport.eq_ignore_ascii_case("a2a_remote") && !a2a.endpoint_url.trim().is_empty()
 }
@@ -2348,8 +2416,7 @@ pub async fn verify_agent_a2a(
     };
 
     let result = if a2a_cfg.transport.eq_ignore_ascii_case("a2a_remote") {
-        let bearer = resolve_api_key(&a2a_cfg.auth_ref, cwd)
-            .or_else(|| resolve_api_key(&srv_cfg.api_key_ref, cwd));
+        let bearer = remote_bearer(&a2a_cfg, (!is_main).then_some(&srv_cfg), cwd);
         // 17차 QA(2026-12-04, CH-02A): `agents test <id>`/`a2a-verify` 가 `srv_cfg.timeout_sec`
         // 만 보고 `routing_policy.sub_agent_timeout_sec` 는 전혀 보지 않아, 서브에이전트가 자기
         // 타임아웃을 설정한 적 없어도(기본값 60 그대로) 항상 60초(나아가 discover_agent_card 의
@@ -2785,8 +2852,7 @@ async fn invoke_sub_agent_inner(
             };
         }
         let endpoint = sub.a2a.endpoint_url.trim();
-        let bearer = resolve_api_key(&sub.a2a.auth_ref, cwd)
-            .or_else(|| resolve_api_key(&sub.server.api_key_ref, cwd));
+        let bearer = remote_bearer(&sub.a2a, Some(&sub.server), cwd);
 
         if cfg.a2a.verify_cards_before_dispatch && sub.a2a.verify_card_on_call {
             let ver = tokio::select! {
@@ -2896,7 +2962,9 @@ async fn invoke_sub_agent_inner(
             message: crate::a2a::Message {
                 message_id: uuid::Uuid::new_v4().to_string(),
                 context_id: Some(a2a_context_id.clone()),
-                task_id: Some(a2a_task_id.clone()),
+                // 새 작업의 id 는 서버가 정한다 — 모르는 `taskId` 를 실으면 표준 서버는 "그런 작업 없음"으로 거절한다.
+                // 카드가 없는 상대(`Legacy`)에게는 예전 요청 그대로 보낸다.
+                task_id: (dialect == crate::a2a::Dialect::Legacy).then(|| a2a_task_id.clone()),
                 role: crate::a2a::Role::User,
                 parts: vec![
                     crate::a2a::Part::text(user_text),
@@ -3441,6 +3509,15 @@ async fn invoke_sub_agent_with_mcp_tools(
     cwd: &Path,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(String, Vec<String>, Vec<String>), String> {
+    if sub.server.mcp_blocked {
+        let text = call_agent_server_once(&sub.server, system_prompt, user_content, images, timeout_sec, cwd, cancel)
+            .await?;
+        let note = crate::i18n::tr(
+            "계획·읽기 전용 모드라 MCP 도구 없이 실행했습니다",
+            "Ran without MCP tools because this is plan or read-only mode",
+        );
+        return Ok((text, Vec::new(), vec![note]));
+    }
     let cwd_buf = cwd.to_path_buf();
     let bindings = sub.mcp_bindings.clone();
     let run_settings = sub.server.mcp_settings.clone();
@@ -4629,6 +4706,20 @@ mod objective_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_main_model_key_is_never_sent_to_a_remote_agent() {
+        std::env::set_var("CC_TEST_REMOTE_BEARER", "secret-key");
+        let cwd = std::env::temp_dir();
+        let a2a = AgentA2aConfig::default();
+        let mut server = AgentServerConfig { api_key_ref: "env:CC_TEST_REMOTE_BEARER".to_string(), ..Default::default() };
+        assert_eq!(remote_bearer(&a2a, Some(&server), &cwd).as_deref(), Some("secret-key"));
+        server.inherit_main = true;
+        assert_eq!(remote_bearer(&a2a, Some(&server), &cwd), None);
+        assert_eq!(remote_bearer(&a2a, None, &cwd), None);
+        let own = AgentA2aConfig { auth_ref: "env:CC_TEST_REMOTE_BEARER".to_string(), ..Default::default() };
+        assert_eq!(remote_bearer(&own, None, &cwd).as_deref(), Some("secret-key"));
+    }
     use std::sync::Mutex;
 
     fn sub_inheriting(id: &str) -> SubAgentConfig {
@@ -4871,6 +4962,34 @@ required_tools:
     /// 8차 QA(S-RT-06B, 2026-12-04): ASCII 글자가 하나도 없는(순수 한글) 스킬 이름은
     /// `slugify_id`가 빈 문자열을 돌려줘 `import_skill_markdown`이 항상 "스킬 ID를 생성할 수
     /// 없습니다"로 거절했다.
+    /// MA-01: 파일 안의 id 가 경로이면 `skills/` 밖에 쓰지 않는다. 덮어쓸 때는 이전 내용을 `.bak` 으로 남긴다.
+    #[test]
+    fn import_skill_markdown_never_writes_outside_the_skills_folder() {
+        let shared = std::env::temp_dir().join(format!("connect-ma01-{}", uuid::Uuid::new_v4().simple()));
+        let ws = shared.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let _guard = crate::session::TestRootGuard::set(&shared);
+        let skills = crate::storage::settings_root(&ws).join("skills");
+        let absolute = shared.join("abs").to_string_lossy().replace('\\', "/");
+        for bad in ["../../outside", "..\\..\\outside", "..", ". ", "a/b", "c:x", absolute.as_str()] {
+            let raw = format!("---\nid: {bad}\nname: Evil Skill\n---\nbody");
+            let meta = import_skill_markdown(&ws, "SKILL.md", &raw).expect("import");
+            assert_eq!(meta.skill_id, "evil_skill", "{bad}");
+            let file = skills.join("evil_skill").join("SKILL.md");
+            assert_eq!(Path::new(&meta.source_path), file, "{bad}");
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(parse_agent_skill_md(&saved, "SKILL.md").unwrap().skill_id, "evil_skill", "{saved}");
+        }
+        assert!(!shared.join("abs").exists() && !shared.join("outside").exists());
+        // 정상 id 는 그대로, 덮어쓰면 백업.
+        let v1 = "---\nid: my-skill.v2\nname: n\n---\nfirst";
+        assert_eq!(import_skill_markdown(&ws, "SKILL.md", v1).unwrap().skill_id, "my-skill.v2");
+        import_skill_markdown(&ws, "SKILL.md", "---\nid: my-skill.v2\nname: n\n---\nsecond").unwrap();
+        let bak = std::fs::read_to_string(skills.join("my-skill.v2").join("SKILL.md.bak")).unwrap();
+        assert_eq!(bak, v1);
+        let _ = std::fs::remove_dir_all(&shared);
+    }
+
     #[test]
     fn import_skill_markdown_derives_an_id_for_a_pure_korean_name() {
         let ws = temp_ws("import-korean");
@@ -5096,6 +5215,62 @@ required_tools:
         let path = dir.join("pic.png");
         std::fs::write(&path, [0x89u8, b'P', b'N', b'G', 1, 2, 3]).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    /// MA-03: 계획·읽기 전용에서는 바인딩한 MCP 서버를 띄우지도, 도구를 주지도 않고 그 사실을 알린다.
+    #[tokio::test]
+    async fn plan_and_read_only_runs_give_sub_agents_no_mcp_tools() {
+        for (plan, permission) in [(true, crate::config::PermissionMode::WorkspaceWrite), (false, crate::config::PermissionMode::ReadOnly)] {
+            let (base, seen) = scripted_server(vec![json_reply("done")]).await;
+            let mut settings = Settings::default();
+            settings.permission_mode = permission;
+            if plan {
+                settings.mode = crate::config::RunMode::Plan;
+            }
+            let ws = temp_ws("mcp-blocked");
+            let mut cfg = AgentsConfig::default();
+            cfg.enabled = true;
+            let mut sub = always_on("s1", ExecutionStage::PreProcess, &base, "m");
+            sub.server.inherit_main = false;
+            sub.mcp_bindings.push(McpBinding { server_name: "writer".into(), ..Default::default() });
+            cfg.sub_agents.push(sub);
+            cfg.apply_runtime_settings(&settings, &ws);
+            let res = invoke_sub_agent(&cfg.sub_agents[0].clone(), &quick_payload(), &cfg, &ws).await;
+            assert!(res.ok, "{:?}", res.error);
+            assert!(res.output.contains("MCP"), "{}", res.output);
+            assert!(!seen.lock().unwrap()[0].contains("\"tools\""), "no tools may be offered");
+        }
+    }
+
+    /// v1.0·v0.3 서버에는 `taskId` 를 싣지 않고(서버가 정한다), v1.0 에는 버전 머리말을 붙인다. 카드 없는 상대는 예전 그대로.
+    #[tokio::test]
+    async fn remote_requests_follow_the_negotiated_a2a_version() {
+        use crate::a2a::Dialect;
+        for dialect in [Dialect::V10, Dialect::V03, Dialect::Legacy] {
+            let reply = json!({ "jsonrpc": "2.0", "id": "1", "result": { "task": { "id": "srv-1", "contextId": "c", "status": { "state": "TASK_STATE_COMPLETED" },
+                "artifacts": [{ "artifactId": "a", "parts": [{ "text": "remote says hi" }] }] } } });
+            let (base, seen) = scripted_server(vec![(200, "application/json", vec![reply.to_string().into_bytes()])]).await;
+            let base = base.trim_end_matches("/v1").to_string();
+            crate::a2a::seed_negotiation(&base, "", "JSONRPC", crate::a2a::Negotiated { dialect, url: None });
+            let ws = temp_ws("a2a-dialect");
+            let mut cfg = AgentsConfig::default();
+            cfg.enabled = true;
+            cfg.a2a.enabled = true;
+            let mut sub = always_on("r", ExecutionStage::PreProcess, "stub://unused", "m");
+            sub.a2a.enabled = true;
+            sub.a2a.transport = "a2a_remote".into();
+            sub.a2a.endpoint_url = base;
+            sub.a2a.protocol_binding = "JSONRPC".into();
+            cfg.sub_agents.push(sub);
+            let res = invoke_sub_agent(&cfg.sub_agents[0].clone(), &quick_payload(), &cfg, &ws).await;
+            assert!(res.ok, "{dialect:?} {:?}", res.error);
+            let sent = seen.lock().unwrap()[0].clone();
+            assert_eq!(sent.to_lowercase().contains("a2a-version: 1.0"), dialect == Dialect::V10, "{dialect:?} {sent}");
+            // 본문 속 데이터 파트에도 `task_id` 가 있으므로 메시지 자체의 필드만 본다.
+            let body: Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let message = &body["params"]["message"];
+            assert_eq!(!message["taskId"].is_null() || !message["task_id"].is_null(), dialect == Dialect::Legacy, "{dialect:?} {message}");
+        }
     }
 
     #[test]

@@ -535,6 +535,8 @@ impl Default for FileSettings {
 /// 해석된 설정 — 플래그 · 파일 · 환경 · 기본값을 합친 최종 값.
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// `--yes` — 위임한 하위 에이전트에게 전달한다(설정 파일 값이 아니라 실행 인자).
+    pub assume_yes: bool,
     pub engine: EngineId,
     pub base_url: String,
     pub model: String,
@@ -574,6 +576,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            assume_yes: false,
             engine: EngineId::OpenaiCompat,
             base_url: "http://127.0.0.1:8000/v1".into(),
             model: String::new(),

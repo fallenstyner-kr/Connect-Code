@@ -98,7 +98,7 @@ pub struct ParallelAgentTask {
     pub id: String,
     pub title: String,
     pub objective: String,
-    /// "pending" | "running" | "completed" | "worktree_ready" | "failed" | "cancelled".
+    /// "pending" | "running" | "completed" | "merged" | "worktree_ready" | "failed" | "cancelled".
     pub status: String,
     #[serde(default)]
     pub write_scope: Vec<String>,

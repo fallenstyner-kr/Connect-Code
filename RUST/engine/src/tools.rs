@@ -234,7 +234,7 @@ pub fn integration_status_specs() -> Vec<ToolSpec> {
 pub fn delegate_task_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         name: "delegate_task".into(),
-        description: "Delegate a task to a sub-agent that works in an isolated git worktree with file and shell tools, and returns its final report. background=true starts it without blocking and returns ids at once. depends_on (background only): task ids (the `taskId` of earlier delegate_task results) that must COMPLETE first — the new task waits for them and fails if one of them failed. write_scope: files the task will touch (used to detect merge conflicts; it does not restrict the sub-agent). agent_id must be a known agent id or category; otherwise the call is rejected.".into(),
+        description: "Delegate a task to a sub-agent that works in an isolated git worktree with file and shell tools, and returns its final report. background=true starts it without blocking and returns ids at once. The worktree starts from the last commit: uncommitted workspace changes are not visible to the sub-agent, and a git repository with at least one commit is required. depends_on (background only): task ids (the `taskId` of earlier delegate_task results) that must COMPLETE first — the new task waits for them and fails if one of them failed; with exactly one, it starts from that task's unmerged result. write_scope: files the task will touch (used to detect merge conflicts; it does not restrict the sub-agent). agent_id must be a known agent id or category; otherwise the call is rejected.".into(),
         permission: "write-light".into(),
         aliases: vec!["delegateTask".into()],
         required: vec!["title".into(), "prompt".into()],
@@ -353,7 +353,7 @@ pub fn run_log_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "apply_agent_merge".into(),
             description: "Main-agent mode: integrate completed sub-agent work into the working tree. Safety-gated: only merges when the working tree is clean and the merge is conflict-free; otherwise it reports the branches for manual merge and changes nothing. Use { all: true } to merge every completed task.".into(),
-            permission: "write-light".into(),
+            permission: "write".into(),
             aliases: vec!["applyAgentMerge".into()],
             required: vec![],
         },
@@ -2793,6 +2793,9 @@ fn execute_with_options(
                     json!({}),
                 );
             }
+            if let Some(why) = sandbox_refusal(cwd, settings) {
+                return ToolOutcome::err(why, json!({}));
+            }
             let agent = input["agent"].as_str().unwrap_or("executor").to_string();
             let task_id = uuid::Uuid::new_v4().simple().to_string();
             let objective = crate::multiedit::SubagentRunner::build_objective(title, prompt, &[], &[], "");
@@ -3553,37 +3556,34 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     cwd: &Path,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> ToolOutcome {
-    let ids: Vec<String> = input["task_ids"]
+    // 스키마가 알리는 이름은 `taskIds` 다. `task_ids` 도 받는다.
+    let ids: Vec<String> = input["taskIds"]
         .as_array()
+        .or_else(|| input["task_ids"].as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
     let all = input["all"].as_bool().unwrap_or(false);
     if ids.is_empty() && !all {
         return ToolOutcome::err(
-            "Provide task_ids (array) of completed agent tasks to merge, or all=true.",
+            "Provide taskIds (array) of completed agent tasks to merge, or all=true.",
             json!({}),
         );
     }
-    let load_branches = |ids: &[String]| -> Vec<crate::p13_merge::BranchChanges> {
+    let load_records = |ids: &[String]| -> Vec<crate::p18_compact::ParallelAgentTask> {
         crate::p18_compact::ParallelAgentTaskStore::load(cwd)
             .list()
             .iter()
-            .filter(|t| t.status == "completed")
+            .filter(|t| matches!(t.status.as_str(), "completed" | "merged"))
             .filter(|t| all || ids.iter().any(|i| i == &t.id))
-            .map(|t| crate::p13_merge::BranchChanges {
-                branch: format!("connect-medit/{}", t.id),
-                task_id: t.id.clone(),
-                files: t.effective_changed_paths().to_vec(),
-                depends_on: t.depends_on.clone(),
-            })
+            .cloned()
             .collect()
     };
-    let mut branches = load_branches(&ids);
+    let mut records = load_records(&ids);
     let mut pending: Vec<String> = Vec::new();
     if !all {
         pending = ids
             .iter()
-            .filter(|i| !branches.iter().any(|b| &b.task_id == *i))
+            .filter(|i| !records.iter().any(|t| &t.id == *i))
             .cloned()
             .collect();
         if !pending.is_empty() && running_background_jobs() > 0 {
@@ -3593,19 +3593,67 @@ pub fn dispatch_apply_agent_merge_with_cancel(
                     return ToolOutcome::err("사용자가 실행을 중지했습니다.", json!({ "aborted": true, "pending": pending }));
                 }
                 std::thread::sleep(Duration::from_millis(300));
-                branches = load_branches(&ids);
+                records = load_records(&ids);
                 pending = ids
                     .iter()
-                    .filter(|i| !branches.iter().any(|b| &b.task_id == *i))
+                    .filter(|i| !records.iter().any(|t| &t.id == *i))
                     .cloned()
                     .collect();
             }
         }
     }
+    // 병합할 것만 고른다 — 이미 들어간 작업·바꾼 것이 없는 작업·브랜치가 사라진 작업은 충돌 판정에 넣지 않는다.
+    let in_repo = crate::p13_merge::is_git_repo_in(cwd);
+    let mut branches: Vec<crate::p13_merge::BranchChanges> = Vec::new();
+    let (mut already, mut no_changes, mut missing): (Vec<String>, Vec<String>, Vec<String>) = Default::default();
+    let mut landed: Vec<String> = Vec::new();
+    for t in &records {
+        if t.status == "merged" {
+            if !all {
+                already.push(t.id.clone());
+            }
+            continue;
+        }
+        let branch = format!("connect-medit/{}", t.id);
+        let mut files = t.effective_changed_paths().to_vec();
+        if in_repo {
+            match crate::p13_merge::branch_state(cwd, &branch) {
+                crate::p13_merge::BranchState::Missing => {
+                    if t.changed_paths.is_empty() {
+                        no_changes.push(t.id.clone());
+                    } else {
+                        missing.push(branch);
+                    }
+                    continue;
+                }
+                crate::p13_merge::BranchState::Merged => {
+                    landed.push(t.id.clone());
+                    already.push(t.id.clone());
+                    continue;
+                }
+                crate::p13_merge::BranchState::Open(actual) => files = actual.unwrap_or(files),
+            }
+        }
+        branches.push(crate::p13_merge::BranchChanges { branch, task_id: t.id.clone(), files, depends_on: t.depends_on.clone() });
+    }
+    mark_tasks_merged(cwd, &landed);
     if branches.is_empty() {
         let mut result = json!({ "merged": [], "failed": [] });
-        if !pending.is_empty() {
-            result["pending"] = json!(pending);
+        for (key, list) in [("pending", &pending), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
+            if !list.is_empty() {
+                result[key] = json!(list);
+            }
+        }
+        if !missing.is_empty() {
+            let message = format!("apply_agent_merge: nothing merged — branch not found: {}", missing.join(", "));
+            return ToolOutcome { ok: false, result, message, policy_denied: None };
+        }
+        // 대상이 있었는데 남은 게 없으면 "없음"이 아니라 "이미 끝남"이다.
+        if pending.is_empty() && !records.is_empty() {
+            let message = "apply_agent_merge: nothing to merge — every matching task is already merged or changed no files.";
+            // 성공한 도구는 모델에게 `result` 만 간다 — 왜 비었는지 거기에도 적는다.
+            result["note"] = json!(message);
+            return ToolOutcome::ok(message.to_string(), result);
         }
         let message = if pending.is_empty() {
             "No matching completed agent tasks to merge.".to_string()
@@ -3617,7 +3665,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         };
         return ToolOutcome::ok(message, result);
     }
-    let tree = if crate::p13_merge::is_git_repo_in(cwd) {
+    let tree = if in_repo {
         match crate::p13_merge::execute_git_status_in(Some(cwd)) {
             Ok(files) => crate::p13_merge::TreeStatus { modified_files: files },
             Err(e) => return ToolOutcome::err(e, json!({})),
@@ -3627,8 +3675,21 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     };
     let mut r = crate::p13_merge::apply_agent_merge_in(Some(cwd), &tree, &branches, &ids, all);
     let ok = r["ok"].as_bool().unwrap_or(false);
-    if !pending.is_empty() {
-        r["pending"] = json!(pending);
+    let merged_ids: Vec<String> = r["merged"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|b| b.as_str()?.strip_prefix("connect-medit/").map(str::to_string)).collect())
+        .unwrap_or_default();
+    mark_tasks_merged(cwd, &merged_ids);
+    for (key, list) in [("pending", &pending), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
+        if !list.is_empty() {
+            r[key] = json!(list);
+        }
+    }
+    if r["reason"].as_str() == Some("working tree not clean") {
+        let shown: Vec<&str> = tree.modified_files.iter().take(5).map(|l| l.trim()).collect();
+        let more = tree.modified_files.len().saturating_sub(shown.len());
+        let tail = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+        r["reason"] = json!(format!("working tree not clean — commit or stash first: {}{tail}", shown.join(", ")));
     }
     let skipped_non_git = r["skipped"].as_str() == Some("workspace is not a git repo");
     if skipped_non_git {
@@ -3643,15 +3704,42 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     let message = if skipped_non_git {
         format!("apply_agent_merge: nothing merged — {}", r["warning"].as_str().unwrap_or(""))
     } else if ok {
-        format!(
-            "apply_agent_merge: merged {} / failed {}{pending_suffix}",
-            r["merged"].as_array().map(|a| a.len()).unwrap_or(0),
-            r["failed"].as_array().map(|a| a.len()).unwrap_or(0),
-        )
+        let failed = r["failed"].as_array().map(|a| a.len()).unwrap_or(0);
+        let mut message = format!(
+            "apply_agent_merge: merged {} / failed {failed}{pending_suffix}",
+            merged_ids.len(),
+        );
+        if failed > 0 {
+            message = format!("{message} — {}", r["reason"].as_str().unwrap_or(""));
+        }
+        if !merged_ids.is_empty() {
+            // `/undo` 는 파일 체크포인트만 되돌린다 — 병합 커밋은 git 으로 되돌려야 한다.
+            let note = "/undo does not revert merge commits (use `git revert -m 1 <commit>`).";
+            r["note"] = json!(note);
+            message.push_str(&format!(". Note: {note}"));
+        }
+        message
     } else {
         format!("apply_agent_merge 거절: {}", r["reason"].as_str().unwrap_or(""))
     };
     ToolOutcome { ok, result: r, message, policy_denied: None }
+}
+
+/// 병합이 끝난 작업을 `merged` 로 기록하고 브랜치를 지운다 — 다음 `all:true` 가 다시 대상으로 삼지 않는다.
+fn mark_tasks_merged(cwd: &Path, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    crate::p18_compact::ParallelAgentTaskStore::update(cwd, |store| {
+        let mut tasks = store.list().to_vec();
+        for t in tasks.iter_mut().filter(|t| ids.contains(&t.id)) {
+            t.status = "merged".to_string();
+        }
+        store.save_all(tasks);
+    });
+    for id in ids {
+        crate::p13_merge::delete_merged_branch(cwd, &format!("connect-medit/{id}"));
+    }
 }
 
 /// 워크스페이스 · `.connect-code/skills` · 설정 `skills.paths` 를 스캔하고 `skills.disabled` 를 제외한 활성 스킬 인덱스 생성.
@@ -4499,6 +4587,8 @@ pub async fn dispatch_delegate_task_async(
             .unwrap_or("executor")
             .to_string(),
     };
+    // 배경 실행 기록 id 로 적은 의존도 작업 id 로 맞춘다 — 병합 순서·시작점이 작업 id 를 쓴다.
+    let depends_on: Vec<String> = depends_on.iter().map(|d| resolve_task_id(d)).collect();
     let task_id = uuid::Uuid::new_v4().simple().to_string();
     let objective = crate::multiedit::SubagentRunner::build_objective(
         &title,
@@ -4507,15 +4597,20 @@ pub async fn dispatch_delegate_task_async(
         &acceptance,
         &verify_command,
     );
-    let allow_non_git = settings
-        .map(|s| s.raw_bool("parallelAgents.allowNonGit", true))
-        .unwrap_or(true);
-    if !allow_non_git && !crate::p13_merge::is_git_repo_in(cwd) {
-        return ToolOutcome::err(
-            "parallelAgents.allowNonGit is false and workspace is not a git repository",
-            json!({}),
-        );
+    // git 호출은 블로킹 풀에서 — 런타임 워커를 붙잡으면 동시에 시작한 위임이 줄을 선다.
+    let (cwd_o, settings_o) = (cwd.to_path_buf(), settings.cloned());
+    let (refusal, unseen) = await_blocking(move || match sandbox_refusal(&cwd_o, settings_o.as_ref()) {
+        Some(why) => (Some(why), 0),
+        None => (None, crate::p13_merge::execute_git_status_in(Some(&cwd_o)).map(|f| f.len()).unwrap_or(0)),
+    })
+    .await;
+    if let Some(why) = refusal {
+        return ToolOutcome::err(why, json!({}));
     }
+    // 하위 에이전트가 못 보는 변경 — 결과에 알려 메인 에이전트가 "검토했다"고 믿지 않게 한다.
+    let unseen_note = (unseen > 0).then(|| {
+        format!("{unseen} uncommitted change(s) in the workspace were not visible to the sub-agent (it works from the last commit).")
+    });
     if background {
         let has_runner = delegate_runner().lock().unwrap_or_else(|e| e.into_inner()).is_some() || settings.is_some();
         if !has_runner {
@@ -4541,16 +4636,17 @@ pub async fn dispatch_delegate_task_async(
             Ok(id) => id,
             Err(msg) => return ToolOutcome::err(msg, json!({ "agent": agent })),
         };
-        return ToolOutcome::ok(
-            format!("background delegate started: {wid}"),
-            json!({
-                "id": wid,
-                "taskId": task_id,
-                "agent": agent,
-                "status": "running",
-                "background": true,
-            }),
-        );
+        let mut value = json!({
+            "id": wid,
+            "taskId": task_id,
+            "agent": agent,
+            "status": "running",
+            "background": true,
+        });
+        if let Some(note) = &unseen_note {
+            value["note"] = json!(note);
+        }
+        return ToolOutcome::ok(format!("background delegate started: {wid}"), value);
     }
     match delegate_run_with_meta_async(
         cwd,
@@ -4572,6 +4668,9 @@ pub async fn dispatch_delegate_task_async(
             if !crate::p13_merge::is_git_repo_in(cwd) && wt.is_dir() && non_git_worktree_has_files(wt) {
                 value["warning"] = json!(non_git_delegate_warning(&r.worktree_path));
             }
+            if let Some(note) = &unseen_note {
+                value["note"] = json!(note);
+            }
             if r.status == "completed" {
                 // D-12(plan/14): 한 줄 "delegated to" 만 보이면 하위 에이전트가 무엇을 보고했는지 카드에 없다.
                 ToolOutcome::ok(delegate_success_summary(&agent, &r.message), value)
@@ -4586,6 +4685,25 @@ pub async fn dispatch_delegate_task_async(
             json!({}),
         ),
     }
+}
+
+/// 하위 에이전트는 git 워크트리에서 일한다 — 커밋이 없으면 빈 폴더에서 시작해 프로젝트 파일을 하나도 못 본다.
+/// 설정 없는 호출(시험용 fake 실행기)은 실제 하위 에이전트가 없어 막지 않는다.
+fn sandbox_refusal(cwd: &Path, settings: Option<&crate::config::Settings>) -> Option<String> {
+    let allow = settings.map(|s| s.raw_bool("parallelAgents.allowNonGit", false)).unwrap_or(true);
+    if allow || crate::multiedit::rev_parse(cwd, "HEAD").is_some() {
+        return None;
+    }
+    Some(crate::i18n::tr(
+        "위임하려면 커밋이 하나 이상 있는 git 저장소가 필요합니다. 하위 에이전트는 git 워크트리에서 일하므로, 없으면 빈 폴더에서 시작해 프로젝트 파일을 하나도 보지 못합니다. `git init` 후 커밋하거나 설정 parallelAgents.allowNonGit 을 켜세요.",
+        "Delegation needs a git repository with at least one commit. The sub-agent works in a git worktree; without one it starts in an empty folder and sees none of the project files. Run `git init` and commit, or turn on parallelAgents.allowNonGit.",
+    ))
+}
+
+/// 의존 id 가 배경 실행 기록 id(`wid`)이면 작업 id 로 바꾼다.
+fn resolve_task_id(dep: &str) -> String {
+    let map = background_task_ids().lock().unwrap_or_else(|e| e.into_inner());
+    map.iter().find(|(_, wid)| wid.as_str() == dep).map(|(tid, _)| tid.clone()).unwrap_or_else(|| dep.to_string())
 }
 
 /// 위임 성공 한 줄 요약 — 하위 에이전트 보고문의 앞부분(한 줄로 접어 400자까지)을 덧붙인다.
@@ -4654,11 +4772,26 @@ async fn delegate_run_with_meta_async(
     }
     // git 워크트리 준비 · 정리는 프로세스 스폰이라 블로킹 풀에서 — 같은 태스크의 다른 future 도 막지 않는다.
     let (cwd_o, task_o) = (cwd.to_path_buf(), task_id.to_string());
-    let (wt_dir, branch_opt) = await_blocking(move || {
-        crate::multiedit::WorktreeManager::new(&cwd_o).create_git_checked(&task_o)
+    let single_dep = match depends_on {
+        [one] => Some(format!("connect-medit/{one}")),
+        _ => None,
+    };
+    let (wt_dir, branch, start, has_head) = await_blocking(move || {
+        // 선행 작업이 하나이고 아직 병합 전이면 그 결과에서 이어서 시작한다.
+        let base = single_dep.filter(|b| {
+            matches!(crate::p13_merge::branch_state(&cwd_o, b), crate::p13_merge::BranchState::Open(_))
+        });
+        let (dir, branch) = crate::multiedit::WorktreeManager::new(&cwd_o).create_git_checked(&task_o, base.as_deref());
+        let start = branch.as_ref().ok().and_then(|_| crate::multiedit::rev_parse(&dir, "HEAD"));
+        let has_head = branch.is_ok() || crate::multiedit::rev_parse(&cwd_o, "HEAD").is_some();
+        (dir, branch, start, has_head)
     })
     .await;
+    // git 저장소인데 워크트리를 못 만들면 빈 폴더에서 일을 시키지 않는다.
+    let blocked = branch.as_ref().err().filter(|_| has_head && fake.is_none()).cloned();
+    let branch_opt = branch.ok();
     let (ok, out) = match fake {
+        _ if blocked.is_some() => (false, format!("could not create an isolated git worktree: {}", blocked.unwrap_or_default())),
         Some(f) => {
             let (a, t, o) = (agent.to_string(), task_id.to_string(), objective.to_string());
             tokio::task::spawn_blocking(move || f(&a, &t, &o))
@@ -4682,7 +4815,7 @@ async fn delegate_run_with_meta_async(
     let (scope_o, deps_o) = (write_scope.to_vec(), depends_on.to_vec());
     await_blocking(move || {
         let wm = crate::multiedit::WorktreeManager::new(&cwd_o);
-        finish_delegate_run(&wm, &cwd_o, &agent_o, &task_o, &objective_o, &scope_o, &deps_o, wt_dir, branch_opt, ok, out)
+        finish_delegate_run(&wm, &cwd_o, &agent_o, &task_o, &objective_o, &scope_o, &deps_o, wt_dir, branch_opt, start, ok, out)
     })
     .await
 }
@@ -4714,6 +4847,7 @@ fn finish_delegate_run(
     depends_on: &[String],
     wt_dir: PathBuf,
     branch_opt: Option<String>,
+    start: Option<String>,
     ok: bool,
     out: String,
 ) -> Option<crate::multiedit::SubagentResult> {
@@ -4723,16 +4857,25 @@ fn finish_delegate_run(
             &wt_dir,
             &format!("connect-medit: {agent} ({task_id})"),
         ) {
-            Ok(paths) => {
+            Ok(committed) => {
+                // 시작 커밋부터의 전체 변경 — 하위 에이전트가 직접 커밋한 것도 빠뜨리지 않는다.
+                let since_start = start.as_ref().and_then(|s| crate::p13_merge::changed_files(&wt_dir, &format!("{s}..HEAD")));
+                let knows_start = since_start.is_some();
+                let paths = since_start.unwrap_or(committed);
                 // QA14-10: git 워크트리는 커밋이 끝나면 브랜치 ref(`connect-medit/<task_id>`)만 있으면 병합할 수
                 // 있으므로 작업 디렉터리를 정리해 디스크 누수를 막고, 변경이 없으면 빈 브랜치도 삭제한다.
                 wm.remove(task_id);
                 if paths.is_empty() {
                     let branch = format!("connect-medit/{task_id}");
-                    let _ = crate::safe_git::SafeGit::new(cwd)
-                        .command()
-                        .args(["branch", "-D", branch.as_str()])
-                        .output();
+                    if knows_start {
+                        // 시작점과 내용이 같다 — 선행 작업에서 이어 시작한 브랜치도 잃을 것이 없다.
+                        let _ = crate::safe_git::output_within(
+                            crate::safe_git::SafeGit::new(cwd).command().args(["branch", "-D", branch.as_str()]),
+                            crate::safe_git::GIT_QUICK_TIMEOUT,
+                        );
+                    } else {
+                        crate::p13_merge::delete_merged_branch(cwd, &branch);
+                    }
                 }
                 paths
             }
@@ -7061,6 +7204,101 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// MA-05·06·07·11: 새 폴더는 파일 단위로 판정하고, 병합한 작업은 다시 대상이 아니며, 실패 사유와 막은 파일을 알린다.
+    #[test]
+    fn apply_agent_merge_end_to_end_on_a_real_repository() {
+        let base = std::env::temp_dir().join(format!("connect-ma-merge-{}", uuid::Uuid::new_v4().simple()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let _guard = crate::session::TestRootGuard::set(&base.join("data"));
+        let git = |args: &[&str]| {
+            let mut cmd = crate::safe_git::SafeGit::new(&repo).command();
+            cmd.args(crate::multiedit::commit_config_args(&repo)).args(args);
+            let out = cmd.output().expect("git");
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        if !git(&["init", "-q"]).0 {
+            return; // git 이 없는 환경.
+        }
+        let commit_all = |msg: &str| {
+            assert!(git(&["add", "-A"]).0 && git(&["commit", "-qm", msg]).0);
+        };
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        commit_all("init");
+        // 하위 에이전트 한 번 분량 — 워크트리에서 파일을 쓰고 브랜치에 커밋한 뒤 기록한다.
+        let task = |id: &str, files: &[(&str, &str)]| {
+            let wm = crate::multiedit::WorktreeManager::new(&repo);
+            let (dir, branch) = wm.create_git_checked(id, None);
+            assert!(branch.is_ok(), "{branch:?}");
+            for (path, body) in files {
+                std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(path), body).unwrap();
+            }
+            let changed = crate::multiedit::WorktreeManager::commit_worktree(&dir, id).unwrap();
+            wm.remove(id);
+            if changed.is_empty() {
+                crate::p13_merge::delete_merged_branch(&repo, &format!("connect-medit/{id}"));
+            }
+            crate::p18_compact::ParallelAgentTaskStore::update(&repo, |store| {
+                store.add(crate::p18_compact::ParallelAgentTask {
+                    id: id.to_string(),
+                    title: id.to_string(),
+                    objective: id.to_string(),
+                    status: "completed".to_string(),
+                    write_scope: Vec::new(),
+                    changed_paths: changed.clone(),
+                    depends_on: Vec::new(),
+                    blocked_on_deps: Vec::new(),
+                });
+            });
+            changed
+        };
+        let merge = |input: Value| dispatch_apply_agent_merge_with_cancel(&input, &repo, None);
+        let all = || merge(json!({ "all": true }));
+        let branches = || git(&["branch", "--list", "connect-medit/*"]).1;
+
+        assert_eq!(task("a", &[("pkg/a.txt", "a")]), vec!["pkg/a.txt"]);
+        let mut b = task("b", &[("pkg/b.txt", "b"), ("한글.txt", "k")]);
+        b.sort();
+        assert_eq!(b, vec!["pkg/b.txt", "한글.txt"]);
+        let first = all();
+        assert!(first.ok, "{}", first.message);
+        assert_eq!(first.result["merged"].as_array().unwrap().len(), 2, "{}", first.message);
+        assert!(first.message.contains("/undo"), "{}", first.message);
+        assert_eq!(branches().trim(), "");
+
+        task("c", &[("pkg/a.txt", "a2")]);
+        let second = all();
+        assert!(second.ok, "{}", second.message);
+        assert_eq!(second.result["merged"].as_array().unwrap().len(), 1, "{}", second.message);
+        let again = all();
+        assert!(again.ok && again.message.contains("nothing to merge"), "{}", again.message);
+        let named = merge(json!({ "taskIds": ["a"] }));
+        assert_eq!(named.result["already_merged"], json!(["a"]), "{}", named.message);
+
+        task("d", &[]);
+        let empty = merge(json!({ "taskIds": ["d"] }));
+        assert!(empty.ok, "{}", empty.message);
+        assert_eq!(empty.result["no_changes"], json!(["d"]));
+
+        // 추적 안 되는 파일이 있으면 어느 파일인지 알린다.
+        task("e", &[("base.txt", "from-agent\n")]);
+        std::fs::write(repo.join("note.txt"), "x").unwrap();
+        let dirty = all();
+        assert!(!dirty.ok && dirty.message.contains("note.txt"), "{}", dirty.message);
+        std::fs::remove_file(repo.join("note.txt")).unwrap();
+
+        // git 이 충돌을 내면 사유를 알리고 저장소를 원래대로 둔다.
+        std::fs::write(repo.join("base.txt"), "from-main\n").unwrap();
+        commit_all("main edit");
+        let conflict = all();
+        assert!(!conflict.ok && conflict.message.contains("CONFLICT"), "{}", conflict.message);
+        assert_eq!(git(&["status", "--porcelain"]).1.trim(), "");
+        assert!(branches().contains("connect-medit/e"), "실패한 브랜치는 남긴다");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// G-03 — apply_agent_merge 는 도구 디스패치에 등록돼 실제 게이트까지 탄다.
     #[test]
     fn apply_agent_merge_tool_gate_paths() {
@@ -7145,7 +7383,7 @@ pub(crate) mod tests {
 
         let out = execute(
             "apply_agent_merge",
-            &json!({ "task_ids": [task_id.clone()] }),
+            &json!({ "taskIds": [task_id.clone()] }),
             &dir,
             PermissionMode::WorkspaceWrite,
             None,
@@ -8951,6 +9189,26 @@ pub(crate) mod tests {
         );
         assert!(!out.ok);
         assert!(out.message.contains("allowNonGit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MA-08: 커밋이 없으면 하위 에이전트가 빈 폴더에서 일하게 되므로 기본으로 거절한다(설정으로 허용).
+    #[test]
+    fn delegation_is_refused_without_a_commit_unless_allowed() {
+        let dir = ws();
+        let mut settings = crate::config::Settings::default();
+        let call = |settings: &crate::config::Settings| {
+            execute("delegate_task", &json!({ "title": "T", "prompt": "P" }), &dir, PermissionMode::WorkspaceWrite, Some(settings))
+        };
+        let out = call(&settings);
+        assert!(!out.ok && out.message.contains("allowNonGit"), "{}", out.message);
+        // 커밋 없는 저장소도 같다.
+        let _ = crate::safe_git::SafeGit::new(&dir).command().args(["init", "-q"]).status();
+        assert!(!call(&settings).ok);
+        let worker = execute("worker_task", &json!({ "title": "T", "prompt": "P" }), &dir, PermissionMode::WorkspaceWrite, Some(&settings));
+        assert!(!worker.ok && worker.message.contains("allowNonGit"), "{}", worker.message);
+        settings.raw["parallelAgents"]["allowNonGit"] = json!(true);
+        assert!(sandbox_refusal(&dir, Some(&settings)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

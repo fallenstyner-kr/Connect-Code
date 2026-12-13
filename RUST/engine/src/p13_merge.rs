@@ -65,20 +65,82 @@ impl TreeStatus {
 }
 
 /// 브랜치 간 파일 오버랩(충돌) 감지 — 원본 `apply_agent_merge` 의 conflict-free 판정.
-/// 두 브랜치가 같은 파일을 수정하면 충돌.
+/// 두 브랜치가 같은 파일을 수정하면 충돌. 단 한쪽이 다른 쪽에 의존하면(이어서 한 작업) 겹치는 게 정상이라
+/// 순서대로 병합하고 실제 충돌은 git 이 판정한다.
 pub fn detect_conflicts(branches: &[BranchChanges]) -> Vec<String> {
-    let mut file_owners: HashMap<String, Vec<String>> = HashMap::new();
+    let mut file_owners: HashMap<&str, Vec<&BranchChanges>> = HashMap::new();
     for b in branches {
         for f in &b.files {
-            file_owners.entry(f.clone()).or_default().push(b.branch.clone());
+            file_owners.entry(f.as_str()).or_default().push(b);
         }
     }
-    // 2개 이상 브랜치가 같은 파일 → 충돌.
-    file_owners
+    let mut conflicts: Vec<String> = file_owners
         .iter()
-        .filter(|(_, owners)| owners.len() > 1)
-        .map(|(file, _)| file.clone())
-        .collect()
+        .filter(|(_, owners)| {
+            owners.iter().enumerate().any(|(i, a)| {
+                owners[i + 1..]
+                    .iter()
+                    .any(|b| !builds_on(branches, a, &b.task_id) && !builds_on(branches, b, &a.task_id))
+            })
+        })
+        .map(|(file, _)| file.to_string())
+        .collect();
+    conflicts.sort();
+    conflicts
+}
+
+/// `task` 가 (직접·간접으로) `dependency` 에 의존하는가.
+fn builds_on(branches: &[BranchChanges], task: &BranchChanges, dependency: &str) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<&str> = task.depends_on.iter().map(String::as_str).collect();
+    while let Some(id) = stack.pop() {
+        if id == dependency {
+            return true;
+        }
+        if seen.insert(id) {
+            if let Some(b) = branches.iter().find(|b| b.task_id == id) {
+                stack.extend(b.depends_on.iter().map(String::as_str));
+            }
+        }
+    }
+    false
+}
+
+/// 병합 전 브랜치 상태 — git 이 아는 사실로 판정한다(기록이 낡았거나 하위 에이전트가 직접 커밋했어도 맞다).
+pub enum BranchState {
+    /// 브랜치가 없다.
+    Missing,
+    /// 이미 HEAD 에 들어가 있다.
+    Merged,
+    /// 병합할 변경이 있다 — HEAD 와 갈라진 뒤 바꾼 파일(알 수 없으면 `None`).
+    Open(Option<Vec<String>>),
+}
+
+pub fn branch_state(cwd: &Path, branch: &str) -> BranchState {
+    if !ref_exists_in(Some(cwd), branch) {
+        return BranchState::Missing;
+    }
+    let run = |args: &[&str]| crate::safe_git::output_within(git(Some(cwd)).args(args), GIT_TIMEOUT);
+    if run(&["merge-base", "--is-ancestor", branch, "HEAD"]).is_ok_and(|o| o.status.success()) {
+        return BranchState::Merged;
+    }
+    BranchState::Open(changed_files(cwd, &format!("HEAD...{branch}")))
+}
+
+/// `range`(`A...B` · `A..B`) 에서 바뀐 파일. git 이 답하지 못하면 `None`.
+pub fn changed_files(cwd: &Path, range: &str) -> Option<Vec<String>> {
+    let out = crate::safe_git::output_within(
+        git(Some(cwd)).args(["diff", "--name-only", "--no-renames", "-z", range]),
+        GIT_TIMEOUT,
+    )
+    .ok()
+    .filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
+}
+
+/// 병합이 끝난 브랜치를 지운다 — `-d` 는 HEAD 에 들어간 것만 지운다.
+pub fn delete_merged_branch(cwd: &Path, branch: &str) {
+    let _ = crate::safe_git::output_within(git(Some(cwd)).args(["branch", "-d", branch]), GIT_TIMEOUT);
 }
 
 /// 병합 계획 생성 — 원본 `apply_agent_merge`.
@@ -203,6 +265,7 @@ pub fn apply_agent_merge_in(
             let mut merged: Vec<String> = Vec::new();
             let mut failed: Vec<String> = Vec::new();
             let mut missing: Vec<String> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
             for task_id in &plan.merge_order {
                 let branch = owned.iter().find(|b| &b.task_id == task_id).unwrap();
                 // 브랜치가 실재하지 않으면 (worktree 폴백으로 지어졌을 수 있다)
@@ -212,12 +275,11 @@ pub fn apply_agent_merge_in(
                     continue;
                 }
                 match execute_git_merge_in(cwd, &branch.branch) {
-                    Ok(true) => merged.push(branch.branch.clone()),
-                    Ok(false) => {
-                        let _ = execute_git_merge_abort_in(cwd);
+                    Ok(()) => merged.push(branch.branch.clone()),
+                    Err(why) => {
+                        errors.push(format!("{}: {why}", branch.branch));
                         failed.push(branch.branch.clone());
                     }
-                    Err(_) => failed.push(branch.branch.clone()),
                 }
             }
             // B-5: 병합된 것이 없고 실패·누락만 있으면 실패다. 일부라도 합쳐졌으면 true 로 두고 failed/missing 으로 알린다.
@@ -228,6 +290,10 @@ pub fn apply_agent_merge_in(
                 "failed": failed,
                 "plan": plan.to_json(),
             });
+            if !errors.is_empty() {
+                out["reason"] = serde_json::json!(errors.join("; "));
+                out["errors"] = serde_json::json!(errors);
+            }
             if !missing.is_empty() {
                 out["missing"] = serde_json::json!(missing);
             }
@@ -292,25 +358,34 @@ pub fn approve_merge(plan: &MergePlan) -> Result<(), String> {
 }
 
 /// 실제 git merge 명령어 실행 — 원본 `apply_agent_merge` 의 git 프로세스.
-/// `branch` 브랜치를 현재 브랜치에 병합. 충돌 발생 시 `Ok(false)` 반환.
-pub fn execute_git_merge(branch: &str) -> Result<bool, String> {
+/// `branch` 브랜치를 현재 브랜치에 병합. 실패하면 병합을 취소하고 git 이 말한 사유를 `Err` 로 돌려준다.
+pub fn execute_git_merge(branch: &str) -> Result<(), String> {
     execute_git_merge_in(None, branch)
 }
 
-pub fn execute_git_merge_in(cwd: Option<&Path>, branch: &str) -> Result<bool, String> {
-    let output = crate::safe_git::output_within(
-        git(cwd).args(["merge", branch, "--no-ff", "-m"]).arg(format!("merge: {}", branch)),
-        GIT_TIMEOUT,
-    )
-        .map_err(|e| format!("Failed to execute git merge: {}", e))?;
-
-    if output.status.success() {
-        Ok(true) // 병합 성공(충돌 없음).
-    } else {
-        // 충돌 발생 — stderr 에 충돌 파일 목록.
-        let _stderr = String::from_utf8_lossy(&output.stderr);
-        Ok(false) // 충돌 발생.
+pub fn execute_git_merge_in(cwd: Option<&Path>, branch: &str) -> Result<(), String> {
+    // 사용자가 하던 병합이 있으면 손대지 않는다 — 아래의 `merge --abort` 가 그것을 취소해 버린다.
+    let in_progress = crate::safe_git::output_within(git(cwd).args(["rev-parse", "-q", "--verify", "MERGE_HEAD"]), GIT_TIMEOUT)
+        .is_ok_and(|o| o.status.success());
+    if in_progress {
+        return Err("another merge is already in progress (finish or abort it first)".to_string());
     }
+    let identity = crate::multiedit::commit_config_args(cwd.unwrap_or_else(|| Path::new(".")));
+    let why = match crate::safe_git::output_within(
+        git(cwd).args(identity).args(["merge", branch, "--no-ff", "-m"]).arg(format!("merge: {}", branch)),
+        GIT_TIMEOUT,
+    ) {
+        Ok(o) if o.status.success() => return Ok(()),
+        // 충돌 안내는 stdout, 그 밖의 거절 사유는 stderr 에 나온다.
+        Ok(o) => format!("{} {}", String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim())
+            .trim()
+            .chars()
+            .take(500)
+            .collect(),
+        Err(e) => format!("git merge did not finish: {e}"),
+    };
+    let _ = execute_git_merge_abort_in(cwd);
+    Err(why)
 }
 
 /// git merge abort — 충돌 시 현재 merge 상태 취소.
@@ -434,6 +509,20 @@ mod tests {
         ];
         let conflicts = detect_conflicts(&branches);
         assert_eq!(conflicts, vec!["b.rs"]);
+    }
+
+    /// 이어서 한 작업(의존 관계)은 같은 파일을 고쳐도 선충돌이 아니다.
+    #[test]
+    fn a_dependent_branch_may_touch_the_same_file() {
+        let mut b = branch("b2", "t2", &["a.rs"]);
+        b.depends_on = vec!["t1".to_string()];
+        let mut c = branch("b3", "t3", &["a.rs"]);
+        c.depends_on = vec!["t2".to_string()];
+        let chain = vec![branch("b1", "t1", &["a.rs"]), b, c];
+        assert!(detect_conflicts(&chain).is_empty(), "직접·간접 의존");
+        let mut unrelated = chain;
+        unrelated.push(branch("b4", "t4", &["a.rs"]));
+        assert_eq!(detect_conflicts(&unrelated), vec!["a.rs"]);
     }
 
     #[test]

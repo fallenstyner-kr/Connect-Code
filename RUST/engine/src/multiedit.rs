@@ -15,6 +15,37 @@ pub struct TaskResult {
     pub output: String,
 }
 
+/// `rev` 가 가리키는 커밋 — git 저장소가 아니거나 없으면 `None`.
+pub(crate) fn rev_parse(dir: &Path, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let out = crate::safe_git::output_within(
+        crate::safe_git::SafeGit::new(dir).command().args(["rev-parse", "--verify", "--quiet", spec.as_str()]),
+        crate::safe_git::GIT_QUICK_TIMEOUT,
+    )
+    .ok()?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !id.is_empty()).then_some(id)
+}
+
+/// 커밋·병합에 붙이는 `-c` 인자 — 원본 `commitWorktreeChanges` 처럼 인라인 identity · gpgsign 덮어쓰기로
+/// 전역 git 설정에 기대지 않는다. 사용자의 이름 · 이메일이 있으면 그대로 쓰고(작성자 보존), 없는 것만 채운다.
+pub(crate) fn commit_config_args(dir: &Path) -> Vec<String> {
+    let git = crate::safe_git::SafeGit::new(dir);
+    let configured = |key: &str| {
+        crate::safe_git::output_within(git.command().args(["config", "--get", key]), crate::safe_git::GIT_QUICK_TIMEOUT)
+            .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+            .unwrap_or(false)
+    };
+    let mut args: Vec<String> = vec!["-c".into(), "commit.gpgsign=false".into()];
+    if !configured("user.name") {
+        args.extend(["-c".into(), "user.name=Connect Code".into()]);
+    }
+    if !configured("user.email") {
+        args.extend(["-c".into(), "user.email=connect-code@localhost".into()]);
+    }
+    args
+}
+
 /// 워크트리 관리자 — 작업별 임시 디렉터리.
 pub struct WorktreeManager {
     workspace: std::path::PathBuf,
@@ -38,25 +69,26 @@ impl WorktreeManager {
         dir
     }
 
-    /// git 격리 워크트리 생성 + 사용된 브랜치명 반환(`None` 이면 디렉터리 폴백).
-    pub fn create_git_checked(&self, id: &str) -> (std::path::PathBuf, Option<String>) {
+    /// git 격리 워크트리 생성 + 사용된 브랜치명 반환. `base` 는 시작점(없으면 HEAD). 실패하면 평범한 빈 폴더와 사유.
+    pub fn create_git_checked(&self, id: &str, base: Option<&str>) -> (std::path::PathBuf, Result<String, String>) {
         let _ = std::fs::create_dir_all(&self.root);
         let dir = self.root.join(id);
         let branch = format!("connect-medit/{id}");
         let path = dir.to_string_lossy().to_string();
         // plan/11 N-4: 제한 시간 안에 못 끝나면 아래의 "평범한 폴더" 폴백으로 간다.
-        if let Ok(out) = crate::safe_git::output_within(
+        let why = match crate::safe_git::output_within(
             crate::safe_git::SafeGit::new(&self.workspace)
                 .command()
-                .args(["worktree", "add", "-b", branch.as_str(), path.as_str()]),
+                .args(["worktree", "add", "-b", branch.as_str(), path.as_str()])
+                .args(base),
             crate::safe_git::GIT_HEAVY_TIMEOUT,
         ) {
-            if out.status.success() {
-                return (dir, Some(branch));
-            }
-        }
+            Ok(out) if out.status.success() => return (dir, Ok(branch)),
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect(),
+            Err(e) => e.to_string(),
+        };
         let _ = std::fs::create_dir_all(&dir);
-        (dir, None)
+        (dir, Err(why))
     }
 
     /// 워크트리 내부의 변경을 `git add -A` + `git commit` 으로 브랜치에 기록하고 변경 파일 목록을 반환한다.
@@ -67,7 +99,8 @@ impl WorktreeManager {
     pub fn commit_worktree(wt: &Path, message: &str) -> Result<Vec<String>, String> {
         let git = crate::safe_git::SafeGit::new(wt);
         let status = crate::safe_git::output_within(
-            git.command().args(["status", "--porcelain"]),
+            // `-z -uall`: 새 폴더도 파일 단위로, 한글 경로도 따옴표·이스케이프 없이 받는다(병합 충돌 판정에 쓴다).
+            git.command().args(["status", "--porcelain", "-z", "-uall"]),
             crate::safe_git::GIT_HEAVY_TIMEOUT,
         );
         let st = status.map_err(|e| format!("git status failed: {e}"))?;
@@ -78,37 +111,20 @@ impl WorktreeManager {
             ));
         }
         let raw = String::from_utf8_lossy(&st.stdout);
-        let files: Vec<String> = raw
-            .lines()
-            .filter_map(|line| {
-                let trimmed = line.get(3..)?.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            })
-            .collect();
+        let mut files: Vec<String> = Vec::new();
+        let mut entries = raw.split('\0');
+        while let Some(entry) = entries.next() {
+            let Some(path) = entry.get(3..).filter(|p| !p.is_empty()) else { continue };
+            files.push(path.to_string());
+            // 이름 바꾸기·복사는 원래 경로가 다음 항목으로 온다.
+            if entry[..2].contains(['R', 'C']) {
+                files.extend(entries.next().map(str::to_string));
+            }
+        }
         if files.is_empty() {
             return Ok(Vec::new());
         }
-        // 원본 `commitWorktreeChanges` 는 인라인 identity · gpgsign 덮어쓰기로 커밋해 전역 git 설정에
-        // 기대지 않는다. 사용자의 이름 · 이메일이 설정돼 있으면 그대로 쓰고(작성자 보존), 없는 것만 채운다.
-        let configured = |key: &str| {
-            crate::safe_git::output_within(
-                git.command().args(["config", "--get", key]),
-                crate::safe_git::GIT_QUICK_TIMEOUT,
-            )
-            .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-                .unwrap_or(false)
-        };
-        let mut commit_cfg: Vec<String> = vec!["-c".into(), "commit.gpgsign=false".into()];
-        if !configured("user.name") {
-            commit_cfg.extend(["-c".into(), "user.name=Connect Code".into()]);
-        }
-        if !configured("user.email") {
-            commit_cfg.extend(["-c".into(), "user.email=connect-code@localhost".into()]);
-        }
+        let commit_cfg = commit_config_args(wt);
         let run = |args: &[&str]| -> Result<(), String> {
             let mut cmd = git.command();
             if args[0] == "commit" {
@@ -135,7 +151,7 @@ impl WorktreeManager {
     /// git 저장소이면 `git worktree add` 로 격리 브랜치를 만들고,
     /// 실패(비 git 저장소 등) 하면 평범한 디렉터리로 폴백한다.
     pub fn create_git(&self, id: &str) -> std::path::PathBuf {
-        self.create_git_checked(id).0
+        self.create_git_checked(id, None).0
     }
 
     /// 단일 워크트리 정리 (`git worktree remove --force` + 디렉터리 제거, `QA14-10`).
