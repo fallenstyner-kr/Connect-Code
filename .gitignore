@@ -31,9 +31,11 @@
 /RUST/session.json
 /RUST/test_ui_html.html
 /RUST/victim.txt
-/plan/_*.ps1
-/plan/_*.cjs
-/plan/_*.txt
+
+# Planning notes (local only)
+/plan/
+/plan2/
+/vsix_plan/
 
 # Logs, temp & runtime state
 /Gemini_Generated_Image_*.png
