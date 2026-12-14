@@ -2094,6 +2094,7 @@
     if (rejected.length) {
       closingAfterSettingsSave = false;
       setStatus(TEXT.rejected + rejected.join(", "), true);
+      if (statusEl && statusEl.scrollIntoView) statusEl.scrollIntoView({ block: "nearest" });
       return;
     }
     if (settingsChanged) {
@@ -2630,6 +2631,9 @@
     if (requested) {
       skillsWait.count -= 1;
       if (modal !== skillsWait.shown) return;
+    } else if (!(modal && modal.connectSkillShape)) {
+      // 늦게 온 폴더 선택 결과 등 — 스킬 창이 없으면 열지 않는다(다른 창의 저장 안 한 입력을 덮어쓰지 않는다).
+      return;
     }
     var paths = Array.isArray(report.paths) ? report.paths : [];
     var loaded = Array.isArray(report.loaded) ? report.loaded : [];
@@ -2640,7 +2644,7 @@
 
     // 목록 · 내용 · 경로가 그대로면 체크 표시만 바꾼다 — 보던 위치와 쓰던 글이 남는다.
     var skipped = Array.isArray(report.skipped) ? report.skipped : [];
-    var shape = JSON.stringify([paths, loaded.map(function (s) { return [s.name, s.description, s.path, s.body]; }), skipped.map(function (s) { return [s.path, s.reason]; })]);
+    var shape = JSON.stringify([paths, loaded.map(function (s) { return [s.name, s.description, s.path, s.body, s.movable]; }), skipped.map(function (s) { return [s.path, s.reason]; })]);
     if (modal && modal.connectSkillShape === shape) {
       modal.connectSkillUpdate(loaded, enabledCount, totalCount);
       return;
@@ -2667,9 +2671,9 @@
     var sumBtns = el("div", { class: "connect-desktop-card-btns" });
     if (loaded.length) {
       var allOn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "전체 적용" : "Enable All");
-      allOn.addEventListener("click", function () { post({ type: "desktop:setAllSkillsEnabled", enabled: true }); });
+      allOn.addEventListener("click", function () { send({ type: "desktop:setAllSkillsEnabled", enabled: true }); });
       var allOff = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "전체 해제" : "Disable All");
-      allOff.addEventListener("click", function () { post({ type: "desktop:setAllSkillsEnabled", enabled: false }); });
+      allOff.addEventListener("click", function () { send({ type: "desktop:setAllSkillsEnabled", enabled: false }); });
       sumBtns.appendChild(allOn);
       sumBtns.appendChild(allOff);
     }
@@ -2691,10 +2695,26 @@
       placeholder: ko ? "스킬 지침(Markdown) 내용을 입력하세요." : "Enter skill instructions (Markdown)."
     });
     var skPathHint = el("div", { class: "connect-desktop-hint" });
+    var roots = Array.isArray(report.roots) ? report.roots : [];
+    var skFolder = textInput("");
+    var skFolderBox = el("div", {});
+    var originalFolder = "";
     var skSaveBtn = el("button", { type: "submit", class: "primary" }, ko ? "스킬 저장" : "Save Skill");
     var skCancelBtn = el("button", { type: "button" }, TEXT.cancel);
+    // 거절 사유는 누른 단추 곁에 보인다 — 편집 저장은 편집기 안, 나머지는 창 아래.
+    var editorStatus = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
+    var listStatus = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
+    function send(message, status) {
+      statusEl = status || listStatus;
+      setStatus("", false);
+      post(message);
+    }
+    // U-04: 폴더를 바꾸면 창을 다시 그린다 — 쓰던 글이 있으면 먼저 묻는다.
+    function mayRedraw() {
+      return !skillDirty || window.confirm(ko ? "저장하지 않은 스킬 변경사항이 있습니다. 버리고 계속할까요?" : "You have unsaved skill changes. Discard them and continue?");
+    }
 
-    [skName, skDesc, skBody].forEach(function (inp) {
+    [skName, skDesc, skBody, skFolder].forEach(function (inp) {
       inp.addEventListener("input", function () {
         if (editorBox.style.display !== "none") skillDirty = true;
       });
@@ -2706,7 +2726,15 @@
     skGrid.appendChild(field("sdiSkillDesc", ko ? "설명 (트리거/요약)" : "Description", skDesc));
     editorBox.appendChild(skGrid);
     editorBox.appendChild(field("sdiSkillBody", ko ? "스킬 내용 (SKILL.md 본문)" : "Skill Instructions (Markdown)", skBody));
+    skFolderBox.appendChild(field("sdiSkillFolder", ko ? "스킬 폴더" : "Skill Folder", skFolder));
+    skFolderBox.appendChild(el("div", { class: "connect-desktop-hint" },
+      (ko
+        ? "경로를 바꿔 저장하면 폴더 안의 파일까지 함께 옮깁니다. 이름만 적으면 지금 폴더 옆에서 이름이 바뀝니다. 옮길 수 있는 곳: "
+        : "Saving a different path moves the folder with everything in it. A bare name renames it where it is. Allowed places: ")
+      + roots.join(" · ")));
+    editorBox.appendChild(skFolderBox);
     editorBox.appendChild(skPathHint);
+    editorBox.appendChild(editorStatus);
     var edActions = el("div", { class: "connect-desktop-actions" });
     edActions.appendChild(skCancelBtn);
     edActions.appendChild(skSaveBtn);
@@ -2716,6 +2744,10 @@
       editingSkill = skill || null;
       skillDirty = false;
       editorBox.style.display = "flex";
+      var file = (skill && skill.path) || "";
+      originalFolder = /[\\/]SKILL\.md$/i.test(file) && skill.movable !== false ? file.replace(/[\\/]SKILL\.md$/i, "") : "";
+      skFolder.value = originalFolder;
+      skFolderBox.style.display = originalFolder ? "" : "none";
       if (skill) {
         editorHeading.textContent = (ko ? "스킬 수정 / 이름 변경: " : "Edit / Rename Skill: ") + skill.name;
         skName.value = skill.name || "";
@@ -2749,27 +2781,36 @@
     editorBox.addEventListener("submit", function (ev) {
       ev.preventDefault();
       var nm = skName.value.trim();
+      statusEl = editorStatus;
       if (!nm) {
         setStatus(ko ? "스킬 이름을 입력하세요." : "Enter a skill name.", true);
         return;
       }
-      skillDirty = false;
+      var folder = skFolder.value.trim().replace(/^"+|"+$/g, "").trim();
+      var moved = !!originalFolder && !!folder && folder !== originalFolder;
+      if (editingSkill && moved && !window.confirm(
+        (ko ? "스킬 폴더를 안의 파일까지 함께 옮길까요?\n\n" : "Move the skill folder and everything in it?\n\n")
+        + originalFolder + "\n→ " + (/^([a-z]:|[\\/])/i.test(folder) ? folder : originalFolder.replace(/[^\\/]*$/, "") + folder))) {
+        return;
+      }
+      // U-03: 변경 표시는 지우지 않는다 — 저장되면 창을 다시 그리고, 거절되면 쓰던 글이 남아 있어야 한다.
       if (editingSkill) {
-        post({
+        send({
           type: "desktop:updateSkill",
+          folder: moved ? folder : "",
           path: editingSkill.path,
           originalName: editingSkill.name,
           name: nm,
           description: skDesc.value.trim(),
           body: skBody.value
-        });
+        }, editorStatus);
       } else {
-        post({
+        send({
           type: "desktop:createSkill",
           name: nm,
           description: skDesc.value.trim(),
           body: skBody.value
-        });
+        }, editorStatus);
       }
     });
     wrap.appendChild(editorBox);
@@ -2791,8 +2832,8 @@
     if (!loaded.length) {
       wrap.appendChild(el("div", { class: "connect-desktop-hint" },
         ko
-          ? "로드된 스킬이 없습니다. 위의 '+ 새 스킬 만들기' 또는 아래 경로 추가로 스킬을 등록하세요."
-          : "No skills found. Create one above or register a skill folder below."
+          ? "로드된 스킬이 없습니다. 위의 '+ 새 스킬 만들기'로 만들거나 아래 '추가 스킬 폴더'에 폴더를 등록하세요."
+          : "No skills found. Create one above or register a folder under 'Extra skill folders' below."
       ));
     } else {
       loaded.forEach(function (sk) {
@@ -2816,7 +2857,7 @@
         rows.push({ name: sk.name, show: show });
         cb.addEventListener("change", function () {
           show(cb.checked);
-          post({ type: "desktop:toggleSkill", name: sk.name, enabled: cb.checked });
+          send({ type: "desktop:toggleSkill", name: sk.name, enabled: cb.checked });
         });
         toggleLabel.appendChild(cb);
         toggleLabel.appendChild(el("strong", {}, sk.name || "(unnamed)"));
@@ -2840,7 +2881,13 @@
     // 등록된 스킬 경로 관리 (추가 · 경로 수정 · 제거)
     var pathSec = el("div", { class: "connect-desktop-section" });
     pathSec.appendChild(el("div", { class: "connect-desktop-section-head" },
-      (ko ? "등록된 추가 스킬 경로 (" : "Registered Skill Paths (") + paths.length + ")"
+      (ko ? "추가 스킬 폴더 (" : "Extra skill folders (") + paths.length + ")"
+    ));
+    var pathCounts = Array.isArray(report.pathCounts) ? report.pathCounts : [];
+    pathSec.appendChild(el("div", { class: "connect-desktop-hint", style: "white-space:pre-line" },
+      ko
+        ? "이미 가진 스킬 폴더를 등록하면 그 안의 SKILL.md 를 모두 스킬로 읽습니다. 예: D:\\my-skills\\review\\SKILL.md 가 있으면 D:\\my-skills 를 등록합니다.\nSKILL.md 파일 하나를 등록해도 되고, 상대 경로는 작업 폴더 기준입니다. '등록 해제'는 목록에서만 빼며 파일은 지우지 않습니다."
+        : "Register a folder you already have and every SKILL.md inside it becomes a skill. Example: for D:\\my-skills\\review\\SKILL.md, register D:\\my-skills.\nA single SKILL.md file works too; relative paths start at the work folder. 'Unregister' only removes it from this list and deletes no files."
     ));
     if (!paths.length) {
       pathSec.appendChild(el("div", { class: "connect-desktop-hint" },
@@ -2849,14 +2896,26 @@
           : "No extra paths registered (the workspace skills folder in the user folder is scanned automatically)."
       ));
     } else {
-      paths.forEach(function (sp) {
+      paths.forEach(function (sp, index) {
         var pCard = el("div", { class: "connect-desktop-card" });
         var viewRow = el("div", { class: "connect-desktop-card-top" });
-        viewRow.appendChild(el("div", { class: "connect-desktop-card-info connect-desktop-hint", style: "opacity:1" }, sp));
+        var pInfo = el("div", { class: "connect-desktop-card-info" });
+        pInfo.appendChild(el("div", { class: "connect-desktop-hint", style: "opacity:1" }, sp));
+        var count = pathCounts[index] || 0;
+        pInfo.appendChild(el("div", { class: "connect-desktop-status" + (count ? "" : " is-error") },
+          count
+            ? (ko ? "읽은 스킬 " + count + "개" : "Skills read: " + count)
+            : (ko ? "읽은 스킬 없음 — 이 폴더 아래에 <이름>\\SKILL.md 가 있고 본문이 비어 있지 않은지 확인하세요."
+                  : "No skills read — check for <name>\\SKILL.md with a non-empty body under this folder.")));
+        viewRow.appendChild(pInfo);
         var pBtns = el("div", { class: "connect-desktop-card-btns" });
         var modBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "경로 수정" : "Edit Path");
-        var rmBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "제거" : "Remove");
-        rmBtn.addEventListener("click", function () { post({ type: "desktop:removeSkillPath", path: sp }); });
+        var rmBtn = el("button", {
+          type: "button",
+          class: "connect-desktop-btn danger",
+          title: ko ? "목록에서만 뺍니다. 파일은 그대로 남습니다." : "Removes it from the list only. Files stay."
+        }, ko ? "등록 해제" : "Unregister");
+        rmBtn.addEventListener("click", function () { if (mayRedraw()) send({ type: "desktop:removeSkillPath", path: sp }); });
         pBtns.appendChild(modBtn);
         pBtns.appendChild(rmBtn);
         viewRow.appendChild(pBtns);
@@ -2880,8 +2939,8 @@
         editRow.addEventListener("submit", function (ev) {
           ev.preventDefault();
           var np = editIn.value.trim();
-          if (!np) return;
-          post({ type: "desktop:updateSkillPath", oldPath: sp, newPath: np });
+          if (!np || !mayRedraw()) return;
+          send({ type: "desktop:updateSkillPath", oldPath: sp, newPath: np });
         });
         pCard.appendChild(editRow);
         pathSec.appendChild(pCard);
@@ -2890,20 +2949,24 @@
 
     var addPathForm = el("form", { class: "connect-desktop-row-inline" });
     var pathIn = textInput("");
-    pathIn.placeholder = ko ? "SKILL.md 파일 또는 스킬 폴더 경로 입력" : "Enter SKILL.md file or folder path";
+    pathIn.placeholder = ko ? "스킬 폴더 또는 SKILL.md 파일 경로" : "Skill folder or SKILL.md file path";
+    pathIn.setAttribute("aria-label", pathIn.placeholder);
     var addPathBtn = el("button", { type: "submit", class: "connect-desktop-btn primary" }, ko ? "경로 추가" : "Add Path");
+    var pickPathBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "📁 폴더 선택해 추가" : "📁 Pick a folder");
+    pickPathBtn.addEventListener("click", function () { if (mayRedraw()) send({ type: "desktop:pickSkillFolder" }); });
     addPathForm.appendChild(pathIn);
     addPathForm.appendChild(addPathBtn);
+    addPathForm.appendChild(pickPathBtn);
     addPathForm.addEventListener("submit", function (ev) {
       ev.preventDefault();
-      if (!pathIn.value.trim()) return;
-      post({ type: "desktop:addSkillPath", path: pathIn.value.trim() });
+      if (!pathIn.value.trim() || !mayRedraw()) return;
+      send({ type: "desktop:addSkillPath", path: pathIn.value.trim() });
     });
     pathSec.appendChild(addPathForm);
     wrap.appendChild(pathSec);
 
-    statusEl = el("div", { class: "connect-desktop-status", role: "status", "aria-live": "polite" });
-    wrap.appendChild(statusEl);
+    statusEl = listStatus;
+    wrap.appendChild(listStatus);
     var foot = el("div", { class: "connect-desktop-actions" });
     var closeSkillsBtn = el("button", { type: "button" }, TEXT.close);
     closeSkillsBtn.addEventListener("click", requestClose);

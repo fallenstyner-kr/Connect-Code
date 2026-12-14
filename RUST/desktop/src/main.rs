@@ -2269,7 +2269,7 @@ fn handle_normal_ipc(
         }
         "desktop:addSkillPath" => {
             let sp = m["path"].as_str().unwrap_or("").trim();
-            match add_skill_path(&ctx_w.config_file, sp) {
+            match add_skill_path(&ctx_w.config_file, &ctx_w.workspace, sp) {
                 Ok(()) => spawn_skills_view(ctx_w, proxy_w, |_| {}),
                 Err(err) => {
                     let _ = eval_call(
@@ -2278,6 +2278,37 @@ fn handle_normal_ipc(
                         &serde_json::json!({ "applied": [], "rejected": [err] }),
                     );
                 }
+            }
+        }
+        "desktop:pickSkillFolder" => {
+            static SKILL_PICKER_OPEN: AtomicBool = AtomicBool::new(false);
+            if !SKILL_PICKER_OPEN.swap(true, Ordering::SeqCst) {
+                let initial = ctx_w.workspace.clone();
+                let ipc_q = ctx_w.ipc.clone();
+                let wake = ctx_w.ipc_wake.clone();
+                let proxy = proxy_w.clone();
+                thread::spawn(move || {
+                    let title = tr!("추가할 스킬 폴더 선택", "Select a skill folder to add");
+                    let picked = pick_folder_dialog(&initial, &title);
+                    SKILL_PICKER_OPEN.store(false, Ordering::SeqCst);
+                    if picked.is_none() && cfg!(not(target_os = "windows")) {
+                        let _ = eval_message(
+                            &proxy,
+                            &notice(
+                                &tr!(
+                                    "이 플랫폼에는 폴더 선택 창이 없습니다. 경로를 직접 입력하세요.",
+                                    "This platform has no folder picker. Type the path instead."
+                                ),
+                                &tr!("스킬", "Skill"),
+                                "info",
+                            ),
+                        );
+                    }
+                    if let Some(path) = picked {
+                        ipc_q.push(serde_json::json!({ "type": "desktop:addSkillPath", "path": path }));
+                        wake_worker(&wake);
+                    }
+                });
             }
         }
         "desktop:removeSkillPath" => {
@@ -2289,7 +2320,7 @@ fn handle_normal_ipc(
         "desktop:updateSkillPath" => {
             let old_p = m["oldPath"].as_str().unwrap_or("").trim();
             let new_p = m["newPath"].as_str().unwrap_or("").trim();
-            match update_skill_path(&ctx_w.config_file, old_p, new_p) {
+            match update_skill_path(&ctx_w.config_file, &ctx_w.workspace, old_p, new_p) {
                 Ok(()) => spawn_skills_view(ctx_w, proxy_w, |_| {}),
                 Err(err) => {
                     let _ = eval_call(
@@ -2338,13 +2369,8 @@ fn handle_normal_ipc(
                         let _ = eval_message(proxy, &note);
                     });
                 }
-                Err(err) => {
-                    let _ = eval_call(
-                        &proxy_w,
-                        "window.__connectDesktop && window.__connectDesktop.settingsSaved",
-                        &serde_json::json!({ "applied": [], "rejected": [err] }),
-                    );
-                }
+                // 내용은 저장하고 폴더 이동만 실패할 수 있다 — 목록을 다시 보낸 뒤 사유를 알린다.
+                Err(err) => spawn_skills_view(ctx_w, proxy_w, move |proxy| report_skill_save_error(proxy, Err(err))),
             }
         }
 
@@ -2358,7 +2384,8 @@ fn handle_normal_ipc(
                 let wake = ctx_w.ipc_wake.clone();
                 let proxy = proxy_w.clone();
                 thread::spawn(move || {
-                    let picked = pick_folder_dialog(&initial_ws);
+                    let title = tr!("Connect Code 작업 폴더 선택", "Select the Connect Code work folder");
+                    let picked = pick_folder_dialog(&initial_ws, &title);
                     FOLDER_PICKER_OPEN.store(false, Ordering::SeqCst);
                     // plan/11 R-2: Windows 밖에서는 폴더 선택 창이 없어 눌러도 아무 일도 없었다 — 이유를 알린다.
                     if picked.is_none() && cfg!(not(target_os = "windows")) {
@@ -7316,13 +7343,25 @@ fn skills_view(config_file: &str, workspace: &str) -> Value {
                 "body": rec.body,
                 "path": rec.path,
                 "enabled": enabled,
+                "movable": std::path::Path::new(&rec.path)
+                    .parent()
+                    .is_some_and(|dir| skill_folder_movable(&cfg, workspace, dir)),
             })
         })
         .collect();
     let enabled_count = loaded.iter().filter(|s| s["enabled"] == true).count();
     let total_count = loaded.len();
+    let path_counts: Vec<usize> = paths
+        .iter()
+        .map(|p| {
+            let root = connect_engine::tools::resolve(std::path::Path::new(workspace), p);
+            index.list().iter().filter(|r| std::path::Path::new(&r.path).starts_with(&root)).count()
+        })
+        .collect();
     serde_json::json!({
         "paths": paths,
+        "pathCounts": path_counts,
+        "roots": skill_roots(&cfg, workspace).iter().map(|r| r.display().to_string()).collect::<Vec<_>>(),
         "disabled": disabled,
         "loaded": loaded,
         "enabledCount": enabled_count,
@@ -7770,6 +7809,15 @@ fn update_skill_in_workspace(config_file: &str, workspace: &str, m: &Value) -> R
     if new_name.is_empty() {
         return Err(tr!("스킬 이름이 비어 있습니다.", "The skill name is empty."));
     }
+    let folder_move = skill_folder_move(
+        &cfg_json,
+        workspace,
+        std::path::Path::new(path_str),
+        m["folder"].as_str().unwrap_or(""),
+    )?;
+    if folder_move.is_some() {
+        ensure_config_writable(config_file)?;
+    }
     let desc = m["description"].as_str().unwrap_or("").trim();
     let body = skill_body_or_placeholder(new_name, m["body"].as_str().unwrap_or(""));
     // 8차 QA(D-RT-02, 2026-12-04): 이 편집 폼은 name/description/body 만 다룬다 — 기존 파일에
@@ -7802,11 +7850,171 @@ fn update_skill_in_workspace(config_file: &str, workspace: &str, m: &Value) -> R
             }
         }
     }
+    if let Some((from, to)) = folder_move {
+        move_skill_folder(config_file, workspace, &from, &to)?;
+    }
     Ok(new_name.to_string())
 }
 
-fn add_skill_path(config_file: &str, skill_path: &str) -> Result<(), String> {
-    if skill_path.is_empty() || !std::path::Path::new(skill_path).exists() {
+/// 탐색기의 "경로 복사" 는 따옴표를 붙여 준다.
+fn clean_path_input(path: &str) -> &str {
+    path.trim().trim_matches('"').trim()
+}
+
+fn configured_skill_paths(cfg: &Value) -> Vec<String> {
+    cfg.pointer("/skills/paths")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+/// 스킬을 읽어 오는 폴더 — 스킬 폴더를 옮길 수 있는 곳이자 화면의 안내 목록.
+fn skill_roots(cfg: &Value, workspace: &str) -> Vec<std::path::PathBuf> {
+    let ws = std::path::Path::new(workspace);
+    let mut roots = vec![connect_engine::storage::settings_root(ws).join("skills")];
+    roots.extend(
+        configured_skill_paths(cfg)
+            .iter()
+            .map(|p| connect_engine::tools::resolve(ws, p))
+            .filter(|p| p.is_dir()),
+    );
+    let on = |key: &str| cfg.pointer(key).and_then(Value::as_bool).unwrap_or(true);
+    if on("/integrations/claudeCompat/enabled") && on("/integrations/claudeCompat/loadSkills") {
+        roots.push(ws.join(".claude").join("skills"));
+        if connect_engine::claude_compat::auto_load_global_claude_plugins(cfg) {
+            roots.extend(connect_engine::claude_compat::user_home_dir().map(|h| h.join(".claude").join("skills")));
+        }
+    }
+    roots
+}
+
+fn has_other_skill(dir: &std::path::Path, own: &std::path::Path, depth: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|e| {
+        let path = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            depth < 3 && has_other_skill(&path, own, depth + 1)
+        } else {
+            path != own && e.file_name().eq_ignore_ascii_case("SKILL.md")
+        }
+    })
+}
+
+/// 폴더째 옮겨도 되는 스킬 폴더인가 — 스킬을 읽는 폴더 안의 것이거나 폴더로 등록한 것만. 플러그인 · 번들
+/// 스킬을 옮기면 그 묶음이 깨지고, `SKILL.md` 파일 하나만 등록한 폴더에는 무관한 파일이 함께 있을 수 있다.
+fn skill_folder_movable(cfg: &Value, workspace: &str, dir: &std::path::Path) -> bool {
+    let ws = std::path::Path::new(workspace);
+    let bundled = connect_engine::bundled_skills::root(None).is_some_and(|root| dir.starts_with(root));
+    let listed = skill_roots(cfg, workspace).iter().any(|root| dir != root && dir.starts_with(root));
+    let registered = configured_skill_paths(cfg).iter().any(|p| {
+        let path = connect_engine::tools::resolve(ws, p);
+        path.is_dir() && path.starts_with(dir)
+    });
+    !bundled && (listed || registered)
+}
+
+/// 스킬 폴더를 `target` 으로 옮기는 계획(현재 폴더, 새 폴더). 옮길 것이 없으면 `None`.
+/// 옮긴 뒤 목록에서 사라지거나 다른 것이 딸려 가는 이동은 거절한다.
+fn skill_folder_move(
+    cfg: &Value,
+    workspace: &str,
+    skill_file: &std::path::Path,
+    target: &str,
+) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>, String> {
+    let target = clean_path_input(target);
+    let Some(from) = skill_file.parent() else { return Ok(None) };
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let ws = std::path::Path::new(workspace);
+    // 상대 경로는 지금 폴더 옆이 기준이다 — 이름만 적으면 이름 바꾸기가 된다.
+    let to = connect_engine::tools::resolve(from.parent().unwrap_or(ws), target);
+    if to == from {
+        return Ok(None);
+    }
+    if !skill_folder_movable(cfg, workspace, from) {
+        return Err(tr!(
+            "이 스킬은 폴더를 옮길 수 없습니다(플러그인 · 번들 스킬이거나 SKILL.md 파일 하나만 등록한 경우): {}",
+            "This skill's folder can't be moved (plugin or bundled skill, or only its SKILL.md file is registered): {}",
+            from.display()
+        ));
+    }
+    if to.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(tr!("'..' 없이 폴더 경로를 적어 주세요.", "Enter the folder path without '..'."));
+    }
+    if to.exists() && std::fs::canonicalize(&to).ok() != std::fs::canonicalize(from).ok() {
+        return Err(tr!("이미 있는 폴더입니다: {}", "That folder already exists: {}", to.display()));
+    }
+    if to.starts_with(from) {
+        return Err(tr!("폴더를 자기 안으로 옮길 수 없습니다.", "A folder can't be moved inside itself."));
+    }
+    let mut protected = vec![
+        ws.to_path_buf(),
+        connect_engine::storage::settings_root(ws).join("skills"),
+        ws.join(".claude").join("skills"),
+    ];
+    if let Some(home) = connect_engine::claude_compat::user_home_dir() {
+        protected.push(home.join(".claude").join("skills"));
+    }
+    if protected.iter().any(|p| p.starts_with(from)) || has_other_skill(from, skill_file, 0) {
+        return Err(tr!(
+            "이 폴더에는 다른 스킬이나 작업 폴더가 함께 있어 옮길 수 없습니다: {}",
+            "This folder also holds other skills or the work folder, so it can't be moved: {}",
+            from.display()
+        ));
+    }
+    // 등록 경로가 이 폴더를 가리키면 등록이 따라가므로 어디로든 옮길 수 있다.
+    let follows = configured_skill_paths(cfg).iter().any(|p| {
+        let path = connect_engine::tools::resolve(ws, p);
+        path.is_dir() && path.starts_with(from)
+    });
+    let roots = skill_roots(cfg, workspace);
+    let listed = roots.iter().any(|root| {
+        to.strip_prefix(root)
+            .is_ok_and(|rest| (1..=3).contains(&rest.components().count()))
+    });
+    if !follows && !listed {
+        let shown = roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(" · ");
+        return Err(tr!(
+            "스킬을 읽는 폴더 안으로만 옮길 수 있습니다({shown}). 다른 곳은 먼저 '추가 스킬 폴더'에 등록하세요.",
+            "Skills can only be moved inside a folder that is scanned ({shown}). Register other places under 'Extra skill folders' first."
+        ));
+    }
+    Ok(Some((from.to_path_buf(), to)))
+}
+
+fn move_skill_folder(
+    config_file: &str,
+    workspace: &str,
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> Result<(), String> {
+    let failed = |e: std::io::Error| {
+        tr!(
+            "내용은 저장했지만 폴더를 옮기지 못했습니다(다른 드라이브이거나 사용 중일 수 있습니다): {e}",
+            "The content was saved, but the folder could not be moved (another drive, or in use): {e}"
+        )
+    };
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(failed)?;
+    }
+    std::fs::rename(from, to).map_err(failed)?;
+    let ws = std::path::Path::new(workspace);
+    for old in configured_skill_paths(&read_config_json(config_file)) {
+        if let Ok(rest) = connect_engine::tools::resolve(ws, &old).strip_prefix(from) {
+            let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+            update_skill_path(config_file, workspace, &old, &new.to_string_lossy())?;
+        }
+    }
+    connect_engine::tools::invalidate_skill_index_cache();
+    Ok(())
+}
+
+fn add_skill_path(config_file: &str, workspace: &str, skill_path: &str) -> Result<(), String> {
+    let skill_path = clean_path_input(skill_path);
+    if skill_path.is_empty()
+        || !connect_engine::tools::resolve(std::path::Path::new(workspace), skill_path).exists()
+    {
         return Err(tr!("스킬 경로를 찾을 수 없습니다: {skill_path}", "Skill path not found: {skill_path}"));
     }
     let _guard = config_file::lock();
@@ -7828,8 +8036,11 @@ fn add_skill_path(config_file: &str, skill_path: &str) -> Result<(), String> {
     config_file::replace(config_file, &cfg.to_string()).map_err(|e| e.to_string())
 }
 
-fn update_skill_path(config_file: &str, old_path: &str, new_path: &str) -> Result<(), String> {
-    if new_path.is_empty() || !std::path::Path::new(new_path).exists() {
+fn update_skill_path(config_file: &str, workspace: &str, old_path: &str, new_path: &str) -> Result<(), String> {
+    let new_path = clean_path_input(new_path);
+    if new_path.is_empty()
+        || !connect_engine::tools::resolve(std::path::Path::new(workspace), new_path).exists()
+    {
         return Err(tr!("변경할 스킬 경로를 찾을 수 없습니다: {new_path}", "New skill path not found: {new_path}"));
     }
     let _guard = config_file::lock();
@@ -8004,15 +8215,14 @@ fn switch_workspace(config_file: &str, target: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
+fn pick_folder_dialog(initial_dir: &str, title: &str) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        let title = tr!("Connect Code 작업 폴더 선택", "Select the Connect Code work folder");
         let init_bs = initial_dir.replace('/', "\\");
         // SEC-H11: 경로·제목을 PowerShell 문자열 보간 대신 환경변수로 전달(ASCII/유니코드 스마트 따옴표 인젝션 원천 차단).
         match run_powershell_sta_env(
             &modern_folder_dialog_script(),
-            &[("CC_INIT_DIR", &init_bs), ("CC_TITLE", &title)],
+            &[("CC_INIT_DIR", &init_bs), ("CC_TITLE", title)],
         ) {
             Some(out) => {
                 let picked = out.trim().to_string();
@@ -8027,7 +8237,7 @@ fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
              $d.ShowNewFolderButton = $true; \
              if ($env:CC_INIT_DIR -and (Test-Path -LiteralPath $env:CC_INIT_DIR)) { $d.SelectedPath = $env:CC_INIT_DIR }; \
              if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
-        let out = run_powershell_sta_env(ps, &[("CC_INIT_DIR", initial_dir), ("CC_TITLE", &title)])?;
+        let out = run_powershell_sta_env(ps, &[("CC_INIT_DIR", initial_dir), ("CC_TITLE", title)])?;
         let s = out.trim().to_string();
         if s.is_empty() {
             None
@@ -8037,7 +8247,7 @@ fn pick_folder_dialog(initial_dir: &str) -> Option<String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = initial_dir;
+        let _ = (initial_dir, title);
         None
     }
 }
@@ -9873,11 +10083,11 @@ mod tests {
         .unwrap();
 
         // 없는 경로는 거부
-        assert!(add_skill_path(cfg.to_str().unwrap(), &dir.join("nope").to_string_lossy()).is_err());
+        assert!(add_skill_path(cfg.to_str().unwrap(), ws.to_str().unwrap(), &dir.join("nope").to_string_lossy()).is_err());
 
         // 추가 후 스캔 검증 (워크스페이스 스킬 + 등록 경로 스킬 모두 로드)
         let extra_root = dir.join("extra-skills");
-        add_skill_path(cfg.to_str().unwrap(), extra_root.to_str().unwrap()).unwrap();
+        add_skill_path(cfg.to_str().unwrap(), ws.to_str().unwrap(), extra_root.to_str().unwrap()).unwrap();
         let view = skills_view(cfg.to_str().unwrap(), ws.to_str().unwrap());
         assert_eq!(view["paths"].as_array().unwrap().len(), 1);
         let names: Vec<&str> = view["loaded"]
@@ -10325,6 +10535,72 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_skill_can_move_its_folder_only_to_places_that_are_scanned() {
+        let dir = tmp("skill-move");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let (cfg, ws_s) = (cfg.to_str().unwrap(), ws.to_str().unwrap());
+        let skills = connect_engine::storage::settings_root(&ws).join("skills");
+        let edit = |path: &std::path::Path, body: &str, folder: &std::path::Path| {
+            update_skill_in_workspace(cfg, ws_s, &serde_json::json!({
+                "path": path, "name": "mover", "body": body, "folder": folder,
+            }))
+        };
+
+        create_skill(ws_s, &serde_json::json!({ "name": "mover", "body": "before" })).unwrap();
+        let file = skills.join("mover").join("SKILL.md");
+        std::fs::write(skills.join("mover").join("notes.txt"), "keep").unwrap();
+
+        // 읽지 않는 곳으로는 옮기지 않고, 내용도 저장하지 않는다.
+        assert!(edit(&file, "after", &dir.join("elsewhere")).is_err());
+        assert!(std::fs::read_to_string(&file).unwrap().contains("before"));
+
+        edit(&file, "after", &skills.join("renamed")).unwrap();
+        assert!(!file.exists());
+        assert!(skills.join("renamed").join("notes.txt").is_file());
+        assert!(std::fs::read_to_string(skills.join("renamed").join("SKILL.md")).unwrap().contains("after"));
+
+        // 그 폴더 자체가 등록 경로면 등록이 따라간다 — 어디로든 옮길 수 있다.
+        let solo = dir.join("solo");
+        std::fs::create_dir_all(&solo).unwrap();
+        std::fs::write(solo.join("SKILL.md"), "---\nname: solo\n---\nbody\n").unwrap();
+        add_skill_path(cfg, ws_s, &format!("\"{}\"", solo.display())).unwrap();
+        let moved = dir.join("solo-moved");
+        edit(&solo.join("SKILL.md"), "body", &moved).unwrap();
+        let view = skills_view(cfg, ws_s);
+        assert_eq!(view["paths"], serde_json::json!([moved.to_string_lossy()]));
+        assert_eq!(view["pathCounts"], serde_json::json!([1]));
+
+        // 이름만 적으면 지금 폴더 옆에서 이름이 바뀐다(작업 폴더로 옮겨지지 않는다).
+        edit(&moved.join("SKILL.md"), "body", std::path::Path::new("solo-renamed")).unwrap();
+        let moved = dir.join("solo-renamed");
+        assert!(moved.join("SKILL.md").is_file() && !ws.join("solo-renamed").exists());
+
+        // `SKILL.md` 파일만 등록한 폴더에는 무관한 파일이 있을 수 있어 옮기지 않는다.
+        let docs = dir.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("SKILL.md"), "---\nname: filed\n---\nbody\n").unwrap();
+        std::fs::write(docs.join("unrelated.txt"), "keep").unwrap();
+        add_skill_path(cfg, ws_s, &docs.join("SKILL.md").to_string_lossy()).unwrap();
+        assert!(edit(&docs.join("SKILL.md"), "body", std::path::Path::new("docs-moved")).is_err());
+        assert!(docs.join("unrelated.txt").is_file());
+        let view = skills_view(cfg, ws_s);
+        let movable = |name: &str| view["loaded"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["movable"].clone();
+        assert_eq!(movable("filed"), false);
+        assert_eq!(movable("mover"), true);
+
+        // 다른 스킬을 품은 폴더는 통째로 딸려 가므로 옮기지 않는다.
+        std::fs::create_dir_all(moved.join("child")).unwrap();
+        std::fs::write(moved.join("child").join("SKILL.md"), "---\nname: child\n---\nbody\n").unwrap();
+        assert!(edit(&moved.join("SKILL.md"), "body", &dir.join("again")).is_err());
+        assert!(moved.join("child").join("SKILL.md").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn sm13_skill_slugs_avoid_reserved_names_and_same_second_collisions() {
         assert_eq!(skill_slug("con"), "skill-con");
         assert_eq!(skill_slug("COM1"), "skill-com1");
@@ -10398,11 +10674,11 @@ mod tests {
         assert_eq!(v4["enabledCount"], 1);
 
         // 5) 등록 경로 수정
-        add_skill_path(cfg.to_str().unwrap(), p1.to_str().unwrap()).unwrap();
-        update_skill_path(cfg.to_str().unwrap(), p1.to_str().unwrap(), p2.to_str().unwrap()).unwrap();
+        add_skill_path(cfg.to_str().unwrap(), ws.to_str().unwrap(), p1.to_str().unwrap()).unwrap();
+        update_skill_path(cfg.to_str().unwrap(), ws.to_str().unwrap(), p1.to_str().unwrap(), p2.to_str().unwrap()).unwrap();
         let v5 = skills_view(cfg.to_str().unwrap(), ws.to_str().unwrap());
         assert_eq!(v5["paths"][0], p2.to_str().unwrap());
-        assert!(update_skill_path(cfg.to_str().unwrap(), p2.to_str().unwrap(), &dir.join("missing").to_string_lossy()).is_err());
+        assert!(update_skill_path(cfg.to_str().unwrap(), ws.to_str().unwrap(), p2.to_str().unwrap(), &dir.join("missing").to_string_lossy()).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10437,7 +10713,7 @@ mod tests {
             .is_err()
         );
         // 허용된 skills.paths 에 등록된 경로는 정상 편집된다.
-        add_skill_path(cfg.to_str().unwrap(), dir.to_str().unwrap()).unwrap();
+        add_skill_path(cfg.to_str().unwrap(), dir.to_str().unwrap(), dir.to_str().unwrap()).unwrap();
 
         update_skill(
             cfg.to_str().unwrap(),
@@ -11553,8 +11829,8 @@ mod tests {
         assert!(delete_profile(cfg, "b").is_err());
         assert!(set_skill_enabled(cfg, "x", false).is_err());
         assert!(set_all_skills_enabled(cfg, ws, false).is_err());
-        assert!(add_skill_path(cfg, sub_s).is_err());
-        assert!(update_skill_path(cfg, "old", sub_s).is_err());
+        assert!(add_skill_path(cfg, ws, sub_s).is_err());
+        assert!(update_skill_path(cfg, ws, "old", sub_s).is_err());
         assert!(remove_skill_path(cfg, "old").is_err());
         assert!(save_second_brain_path(cfg, sub_s).is_err());
         assert!(switch_workspace(cfg, sub_s).is_err());

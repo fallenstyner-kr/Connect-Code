@@ -297,9 +297,11 @@ impl Default for ExecGate {
 }
 
 /// 한 이벤트의 훅 실행 결과.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct HookRun {
     pub ran: usize,
+    /// `preToolUse` 훅이 도구 실행을 막은 이유 (`hooks::blocking_reason`).
+    pub blocked: Option<String>,
     /// 승인 대기 중이거나 훅이 도는 중에 중지 요청이 왔다.
     pub aborted: bool,
 }
@@ -346,6 +348,18 @@ pub async fn run_hooks(
                 }
             }
         }
+        if crate::hooks::HookExecutor::lacks_bash(&hook) && gate.first_notice("hooks-no-bash") {
+            renderer.event(&json!({
+                "type": "userMessage",
+                "event": {
+                    "message": tr(
+                        "Git Bash 를 찾지 못해 bash 훅을 PowerShell 로 실행합니다. 차단 훅이 동작하지 않을 수 있습니다.",
+                        "Git Bash was not found, so bash hooks run in PowerShell. Blocking hooks may not work.",
+                    ),
+                    "level": "warning",
+                },
+            }));
+        }
         if gate.first_notice(&format!("hook-run:{}", hook.command)) {
             renderer.event(&json!({
                 "type": "userMessage",
@@ -357,8 +371,8 @@ pub async fn run_hooks(
         }
         approved.push(hook);
     }
-    // 2단계 — 실행. 훅의 결과(출력 · 종료 코드)는 다음 훅의 입력이 되지도, 도구 실행을 막거나 바꾸지도
-    // 않는다(이 함수는 실행 수와 중지 여부만 돌려준다) — 그래서 순서에 기대는 데이터 흐름이 없고,
+    // 2단계 — 실행. 훅의 결과는 다음 훅의 입력이 되지 않는다(도구를 막는 것은 `preToolUse` 의 종료 코드 2 뿐이고
+    // 도구를 바꾸지는 않는다) — 그래서 순서에 기대는 데이터 흐름이 없고,
     // 전엔 하나씩 끝나길 기다리던 것을 `JoinSet` 으로 함께 돌린다(총 소요 = 가장 느린 훅 하나).
     // `"async": true` 훅은 기다리지 않고 떼어 낸다(로깅/알림용 — 실패는 로그로만).
     // 경고 카드는 정의 순서대로 낸다.
@@ -411,6 +425,9 @@ pub async fn run_hooks(
                     "level": "warning",
                 },
             }));
+        } else if let Some(reason) = crate::hooks::blocking_reason(event, &result) {
+            // 막은 것은 호출부가 도구 결과로 알리므로 실패 경고를 겹쳐 내지 않는다.
+            run.blocked.get_or_insert(reason);
         } else if !aborted && result["ok"] == false {
             // RC5-9(실행 QA 5차): 실패한 훅(0 이 아닌 종료 코드 · 구문 오류)이 성공과 구별되지
             // 않았다 — 시간 초과만 경고였다. 훅은 best-effort 라 실행은 계속하되 경고로 알린다.
@@ -429,9 +446,10 @@ pub async fn run_hooks(
 /// 실패한 훅의 경고 문구 — 종료 코드와 stderr 첫 줄(있으면).
 fn hook_failure_message(event: &str, command: &str, result: &Value) -> String {
     let code = result["exitCode"].as_i64().unwrap_or(-1);
-    let stderr = result["stderr"]
-        .as_str()
-        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+    // 이유를 표준 출력에 적는 훅(`echo BLOCKED…; exit 2`)도 있어 stderr 가 비면 stdout 첫 줄을 쓴다.
+    let stderr = ["stderr", "stdout"]
+        .iter()
+        .find_map(|key| result[*key].as_str()?.lines().find(|l| !l.trim().is_empty()))
         .map(|l| l.chars().take(300).collect::<String>())
         .unwrap_or_default();
     let detail = if stderr.is_empty() { String::new() } else { format!(" — {stderr}") };
@@ -684,6 +702,43 @@ mod tests {
             warnings[0]
         );
         assert!(warnings[0].contains("exit 7"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `preToolUse` 훅의 종료 코드 2 만 도구를 막는다 — 다른 코드와 다른 이벤트는 경고로 끝난다.
+    #[tokio::test]
+    async fn only_exit_code_2_from_a_pre_tool_hook_blocks() {
+        let (dir, mut gate, _item) = setup("hookblock");
+        let control = dir.join("control.json");
+        let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        for (event, command, expected) in [
+            (crate::hooks::PRE_TOOL_USE, "echo 'no plan'; exit 2", Some("no plan")),
+            (crate::hooks::PRE_TOOL_USE, "echo 'broken'; exit 1", None),
+            (crate::hooks::USER_PROMPT_SUBMIT, "echo 'no plan'; exit 2", None),
+        ] {
+            let hooks = crate::hooks::HookExecutor::new(vec![crate::hooks::HookDef {
+                event: event.into(),
+                command: command.into(),
+                origin: crate::hooks::HookOrigin::User,
+                ..Default::default()
+            }]);
+            let run = run_hooks(
+                &mut gate,
+                &mut renderer,
+                &ctx(&dir, &control, false, None),
+                &hooks,
+                event,
+                None,
+                &json!({}),
+                &cancel_rx,
+                &mut queue,
+                &cancel_tx,
+            )
+            .await;
+            assert_eq!(run.blocked.as_deref(), expected, "{event} {command}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

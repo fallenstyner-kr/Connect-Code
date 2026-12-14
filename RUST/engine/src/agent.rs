@@ -1779,6 +1779,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // plan/03 §3.2: 동일 프롬프트 내 다중 `'turn_loop` 반복에서 매 턴 50+개 도구 스키마를
         // 재조립하고 토큰 수를 재계산하지 않도록 키 기반 캐시를 유지한다.
         let mut cached_tools_entry: Option<((u8, u32, usize, bool, usize), Vec<Value>, u64)> = None;
+        // 떠 있는 스킬 MCP 서버의 도구 — 실행 중에 시작·정지되므로 매 요청 다시 본다.
+        let mut skill_defs: Vec<Value> = Vec::new();
         'turn_loop: loop {
             iterations += 1;
             if iterations > settings.max_iterations {
@@ -1899,6 +1901,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 tools::VisibilityMode::ReadOnly => 1,
                 tools::VisibilityMode::Full => 2,
             };
+            let (now_defs, now_routes) = skill_mcp_bridge(&mut executor, &cwd, &settings, &mcp_defs);
+            if now_defs != skill_defs {
+                skill_defs = now_defs;
+                cached_tools_entry = None;
+            }
+            let skill_routes = now_routes;
             let schema_cache_key = (
                 vis_tag,
                 effective_window,
@@ -1912,6 +1920,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 } else {
                     let mut defs = tools::visible_definitions_for_workspace(visibility, &settings.raw, &cwd);
                     defs.extend(mcp_defs.iter().cloned());
+                    defs.extend(skill_defs.iter().cloned());
                     if let Some(ref sub_tool) = auto_routing_tool_def {
                         defs.push(sub_tool.clone());
                     }
@@ -1940,6 +1949,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             } else {
                 let mut defs = tools::visible_definitions_for_workspace(visibility, &settings.raw, &cwd);
                 defs.extend(mcp_defs.iter().cloned());
+                defs.extend(skill_defs.iter().cloned());
                 if let Some(ref sub_tool) = auto_routing_tool_def {
                     defs.push(sub_tool.clone());
                 }
@@ -2969,14 +2979,28 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         prefetched_outcomes.insert(i, (out, false));
                     }
                 }
-                let mut prefetched_sub_agents = if batch_indices.len() >= 2 && !*cancel_rx.borrow() {
+                // 병렬 미리 실행은 아래 훅 지점보다 앞이므로, 설정한 에이전트 호출의 preToolUse 를 먼저 돌린다.
+                let mut sub_agent_hooks: std::collections::HashMap<usize, crate::exec_gate::HookRun> = std::collections::HashMap::new();
+                let parallel: Vec<usize> = batch_indices.iter().copied().filter(|&i| turn.tool_calls[i].name == "call_sub_agent").collect();
+                if parallel.len() >= 2 && am_cfg.is_some() && !*cancel_rx.borrow() {
+                    let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
+                    for idx in parallel {
+                        let run = sub_agent_pre_hooks(&mut exec_gate, &mut renderer, &gate_ctx, &hooks, &turn.tool_calls[idx].input, &cancel_rx, &mut queue, &cancel_tx).await;
+                        let aborted = run.aborted;
+                        sub_agent_hooks.insert(idx, run);
+                        if aborted {
+                            break;
+                        }
+                    }
+                }
+                let mut prefetched_sub_agents = if batch_indices.len() >= 2 && !*cancel_rx.borrow() && !sub_agent_hooks.values().any(|r| r.aborted) {
                     if let Some(cfg) = &am_cfg {
                         let sub_targets: Vec<(usize, &crate::agent_manager::SubAgentConfig, crate::agent_manager::TaskPayload)> =
                             batch_indices
                                 .iter()
                                 .filter_map(|&idx| {
                                     let tc = &turn.tool_calls[idx];
-                                    if tc.name != "call_sub_agent" || tc.input["objective"].as_str().map_or(true, |s| s.trim().is_empty()) {
+                                    if tc.name != "call_sub_agent" || tc.input["objective"].as_str().map_or(true, |s| s.trim().is_empty()) || sub_agent_hooks.get(&idx).is_some_and(|r| r.blocked.is_some()) {
                                         return None;
                                     }
                                     let target_id = tc.input["agent_id"].as_str().unwrap_or("");
@@ -3113,6 +3137,39 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "name": tc.name,
                             "input": input,
                         }));
+                    }
+                    let pre = match sub_agent_hooks.remove(&tc_idx) {
+                        Some(run) => run,
+                        None if prefetched_sub.is_none() => {
+                            let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
+                            sub_agent_pre_hooks(&mut exec_gate, &mut renderer, &gate_ctx, &hooks, &input, &cancel_rx, &mut queue, &cancel_tx).await
+                        }
+                        None => Default::default(),
+                    };
+                    if pre.aborted {
+                        let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
+                        fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
+                        stop_reason = "aborted".to_string();
+                        final_text = turn_text.clone();
+                        history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
+                        break 'outer;
+                    }
+                    if let Some(reason) = pre.blocked {
+                        let msg = hook_block_message(&reason);
+                        history.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json!({ "ok": false, "error": msg }).to_string(),
+                        }));
+                        renderer.event(&json!({
+                            "type": "tool-error",
+                            "toolCallId": tc.id,
+                            "name": tc.name,
+                            "input": input,
+                            "message": msg,
+                            "policyDenied": "hook",
+                        }));
+                        continue;
                     }
                     let target_id = input["agent_id"].as_str().unwrap_or("");
                     let objective = input["objective"].as_str().unwrap_or("");
@@ -3512,8 +3569,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     continue;
                 }
                 // preToolUse 훅.
-                if approval == crate::exec_gate::Approval::Aborted
-                    || crate::exec_gate::run_hooks(
+                let pre_hooks = if approval == crate::exec_gate::Approval::Aborted {
+                    crate::exec_gate::HookRun { aborted: true, ..Default::default() }
+                } else {
+                    crate::exec_gate::run_hooks(
                         &mut exec_gate,
                         &mut renderer,
                         &gate_ctx,
@@ -3527,8 +3586,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         &cancel_tx,
                     )
                     .await
-                    .aborted
-                {
+                };
+                if pre_hooks.aborted {
                     let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
                     history.push(json!({
                         "role": "tool",
@@ -3547,6 +3606,23 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     final_text = turn_text.clone();
                     history.push(json!({ "role": "assistant", "content": aborted_partial(&turn_text) }));
                     break 'outer;
+                }
+                if let Some(reason) = pre_hooks.blocked {
+                    let msg = hook_block_message(&reason);
+                    history.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json!({ "ok": false, "error": msg }).to_string(),
+                    }));
+                    renderer.event(&json!({
+                        "type": "tool-error",
+                        "toolCallId": tc.id,
+                        "name": tc.name,
+                        "input": input,
+                        "message": msg,
+                        "policyDenied": "hook",
+                    }));
+                    continue;
                 }
                 // undo — 쓰기/패치/오피스/변환 도구의 모든 대상 경로에 before 스냅샷 (BUG-007).
                 let is_undo_tracked_tool = matches!(
@@ -3683,7 +3759,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         executor.record_read_file_outcome(&cwd, &input, &prefetched);
                     }
                     prefetched
-                } else if tc.name.starts_with("mcp_") {
+                } else if tc.name.starts_with("mcp_") && !skill_routes.contains_key(&tc.name) {
                     // 서버 이름에 하이픈(`claude-live`)·언더바(`my_srv`)·대문자가 포함되거나 같은
                     // 서버 안에 이름이 뭉개지는 도구(번호 붙음, BUG-105)가 있을 수 있어 첫 `_` 분할
                     // 대신 `bridge_tool_names`(그 서버의 전체 목록)와 정확히 대조해 서버를 찾는다.
@@ -3758,11 +3834,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             out
                         }
                         None => tools::ToolOutcome::err(
-                            missing_mcp_tool(&tc.name, mcp.configs().iter().map(|c| c.name.as_str()), &mcp_defs),
+                            missing_mcp_tool(&tc.name, mcp.configs().iter().map(|c| c.name.as_str()), &[mcp_defs.as_slice(), &skill_defs].concat()),
                             json!({}),
                         ),
                     }
-                } else if matches!(tools::normalize_tool_name(&tc.name).as_str(), "skill_mcp_start" | "skill_mcp_call") {
+                } else if skill_routes.contains_key(&tc.name) || matches!(tools::normalize_tool_name(&tc.name).as_str(), "skill_mcp_start" | "skill_mcp_call") {
                     // 8차 QA(F-1/M-RT-04C, 2026-12-04): `skill_mcp_start`/`skill_mcp_call`는
                     // 전에 `executor.execute()`(동기, 전역 Mutex 를 쥔 채 블로킹 I/O)로만 갔다 —
                     // 응답 없는 MCP 서버에 걸리면 사용자 중지가 최대 ~30초 동안 반영되지 않았고,
@@ -3770,11 +3846,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     // 같은 모양(취소 가능 래퍼 + 폴러)으로 바꾼다 — 실제 커넥트/호출은
                     // `p15_mcp_skill::{start_cancellable, call_cancellable}` 가 전역 락 밖에서
                     // 수행한다.
-                    let skill = input["skill_name"].as_str().or_else(|| input["skillName"].as_str()).unwrap_or("").to_string();
+                    // 도구 목록에서 바로 부른 `mcp_skill_*` 은 입력 전체가 인자인 skill_mcp_call 이다.
+                    let route = skill_routes.get(&tc.name).cloned();
+                    let skill = match &route {
+                        Some((skill, _)) => skill.clone(),
+                        None => input["skill_name"].as_str().or_else(|| input["skillName"].as_str()).unwrap_or("").to_string(),
+                    };
                     if skill.is_empty() {
                         tools::ToolOutcome::err("skillName is required", json!({}))
                     } else {
-                        let normalized = tools::normalize_tool_name(&tc.name);
+                        let normalized = if route.is_some() { "skill_mcp_call".to_string() } else { tools::normalize_tool_name(&tc.name) };
                         // 원본: 매니저는 스킬 인덱스를 "본다" — start 시점엔 지금 스킬 파일의
                         // 설정을 다시 등록한다(승인한 내용과 실행하는 내용이 같아야 한다).
                         {
@@ -3805,18 +3886,35 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 .map(|id| {
                                     // M-RT-04B(8차 QA, 2026-12-04): 시작 성공 결과에도 도구 목록을
                                     // 실어 바로 skill_mcp_call 을 쓸 수 있게 한다.
-                                    let tools = crate::p15_mcp_skill::shared_manager()
+                                    let mut tools = crate::p15_mcp_skill::shared_manager()
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .tools_for(&skill);
+                                    // 모델이 받는 것은 이 데이터뿐이다 — 도구 목록에 오른 이름(등록과 같은 계산)을 함께 알려 준다.
+                                    let index = tools::build_active_skill_index(&cwd, Some(&settings));
+                                    let (listed, targets) = crate::p15_mcp_skill::shared_manager()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .bridge_tools(&index);
+                                    let names = crate::mcp::bridge_tool_names(crate::p15_mcp_skill::BRIDGE_SERVER, &listed);
+                                    for t in &mut tools {
+                                        if let Some(at) = targets.iter().position(|(s, original)| *s == skill && t["name"] == original.as_str()) {
+                                            t["callAs"] = json!(names[at]);
+                                        }
+                                    }
                                     (format!("MCP server for '{skill}' started."), json!({ "serverId": id, "tools": tools }))
                                 })
                         } else {
-                            let tool_name = input["tool_name"].as_str().or_else(|| input["toolName"].as_str()).unwrap_or("").to_string();
+                            let (tool_name, call_args) = match &route {
+                                Some((_, tool)) => (tool.clone(), input.clone()),
+                                None => (
+                                    input["tool_name"].as_str().or_else(|| input["toolName"].as_str()).unwrap_or("").to_string(),
+                                    input.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                                ),
+                            };
                             if tool_name.is_empty() {
                                 Err("toolName is required".to_string())
                             } else {
-                                let call_args = input.get("arguments").cloned().unwrap_or_else(|| json!({}));
                                 crate::p15_mcp_skill::call_cancellable(&skill, &tool_name, &call_args, &cancel_rx)
                                     .await
                                     .map(|result| (format!("MCP tool '{tool_name}' on '{skill}' called."), json!({ "result": result })))
@@ -4042,6 +4140,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     });
+                    // 하위 에이전트에는 승인 화면이 없어 승인 안 된 작업 폴더 훅을 건너뛴다 — 위임 전에 여기서 묻는다.
+                    if gate_ctx.restricted.is_none() {
+                        for item in hooks.matching(crate::hooks::PRE_TOOL_USE, None).iter().filter_map(HookExecutor::exec_item) {
+                            if exec_gate.approve(&mut renderer, &gate_ctx, &item, &mut queue, &cancel_tx).await == crate::exec_gate::Approval::Aborted {
+                                break;
+                            }
+                        }
+                    }
                     let delegate_with = settings_for_delegate(delegate_settings.as_ref().unwrap_or(&settings), args.yes);
                     let delegated = with_wait_beat(
                         tools::dispatch_delegate_task_async(&input, &cwd, Some(&delegate_with), Some(cancel_rx.clone())),
@@ -4089,6 +4195,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     let query = input["query"].as_str().unwrap_or("").trim().to_lowercase();
                     let mut full_catalog = tools::visible_definitions_for_workspace(visibility, &settings.raw, &cwd);
                     full_catalog.extend(mcp_defs.iter().cloned());
+                    full_catalog.extend(skill_defs.iter().cloned());
                     if let Some(ref sub_tool) = auto_routing_tool_def {
                         full_catalog.push(sub_tool.clone());
                     }
@@ -6134,6 +6241,34 @@ fn take_leftover_abort(control_file: &Path, queue: &mut crate::p16_admission::Pr
     follow_up
 }
 
+/// 떠 있는 스킬 MCP 서버의 도구를 일반 MCP 도구처럼 등록한다 — 모델에 줄 정의와, 광고한 이름 →
+/// (스킬, 원래 도구) 를 돌려준다. 설정한 MCP 서버의 도구와 이름이 겹치면 그쪽이 우선한다.
+fn skill_mcp_bridge(
+    executor: &mut tools::ToolExecutor,
+    cwd: &Path,
+    settings: &Settings,
+    mcp_defs: &[Value],
+) -> (Vec<Value>, std::collections::HashMap<String, (String, String)>) {
+    use crate::p15_mcp_skill::{shared_manager, BRIDGE_SERVER};
+    let (mut defs, mut routes) = (Vec::new(), std::collections::HashMap::new());
+    // 떠 있는 서버가 없으면 스킬 파일을 읽지 않는다.
+    if !shared_manager().lock().unwrap_or_else(|e| e.into_inner()).any_running() {
+        return (defs, routes);
+    }
+    let index = tools::build_active_skill_index(cwd, Some(settings));
+    let (tools, targets) = shared_manager().lock().unwrap_or_else(|e| e.into_inner()).bridge_tools(&index);
+    let _ = executor.register_mcp(BRIDGE_SERVER, &tools);
+    let names = crate::mcp::bridge_tool_names(BRIDGE_SERVER, &tools);
+    for ((name, tool), target) in names.into_iter().zip(&tools).zip(targets) {
+        if mcp_defs.iter().any(|d| d["function"]["name"] == name.as_str()) {
+            continue;
+        }
+        defs.push(crate::mcp::bridge_definition_named(&name, &format!("skill:{}", target.0), tool));
+        routes.insert(name, target);
+    }
+    (defs, routes)
+}
+
 fn add_mcp_server_tools(executor: &mut tools::ToolExecutor, defs: &mut Vec<Value>, name: &str, tools: &[Value]) {
     // 같은 서버 안에서 이름이 뭉개지는 도구가 있으면 번호로 구분한다(BUG-105).
     for (nm, t) in crate::mcp::bridge_tool_names(name, tools).into_iter().zip(tools) {
@@ -7636,10 +7771,13 @@ async fn run_sub_agent_hooks(
     tool: &str,
     vars: Value,
     cancel: &tokio::sync::watch::Receiver<bool>,
-) {
+) -> Option<String> {
     if settings.mode == crate::config::RunMode::Plan || settings.permission_mode == crate::config::PermissionMode::ReadOnly {
-        return;
+        return None;
     }
+    // 막는 훅은 프로젝트에서 돌린다(워크트리에는 커밋 안 한 파일 · 스크립트가 없다). 뒤처리 훅은 워크트리에서.
+    let cwd = if event == crate::hooks::PRE_TOOL_USE { project } else { cwd };
+    let mut blocked = None;
     for hook in hooks.matching(event, Some(tool)) {
         if let Some(item) = HookExecutor::exec_item(&hook) {
             if !crate::exec_gate::is_approved(project, &item) {
@@ -7648,16 +7786,45 @@ async fn run_sub_agent_hooks(
         }
         let (vars, cwd, cancel) = (vars.clone(), cwd.to_path_buf(), cancel.clone());
         let background = hook.run_async;
+        let event = event.to_string();
         let job = tokio::task::spawn_blocking(move || {
             let (result, aborted) = HookExecutor::run_one(&hook, &vars, &cwd, None, Some(&cancel));
-            if !aborted && result["ok"] == false {
+            let reason = crate::hooks::blocking_reason(&event, &result);
+            if reason.is_some() {
+                eprintln!("[hooks] 하위 에이전트의 도구 실행을 훅이 막았습니다: {}", hook.command);
+            } else if !aborted && result["ok"] == false {
                 eprintln!("[hooks] 하위 에이전트 훅이 실패했습니다: {}", hook.command);
             }
+            reason
         });
         if !background {
-            let _ = job.await;
+            blocked = blocked.or(job.await.unwrap_or_default());
         }
     }
+    blocked
+}
+
+/// 설정한 에이전트 호출(`call_sub_agent`)의 preToolUse — matcher 는 `delegate_task` / `Task` 로 맞춘다.
+#[allow(clippy::too_many_arguments)]
+async fn sub_agent_pre_hooks(
+    gate: &mut crate::exec_gate::ExecGate,
+    renderer: &mut WebviewRenderer,
+    ctx: &crate::exec_gate::GateContext<'_>,
+    hooks: &HookExecutor,
+    input: &Value,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+    queue: &mut crate::p16_admission::PromptQueue,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
+) -> crate::exec_gate::HookRun {
+    let vars = json!({ "tool": "delegate_task", "input": input });
+    crate::exec_gate::run_hooks(gate, renderer, ctx, hooks, crate::hooks::PRE_TOOL_USE, Some("delegate_task"), &vars, cancel, queue, cancel_tx).await
+}
+
+fn hook_block_message(reason: &str) -> String {
+    crate::i18n::tr(
+        &format!("preToolUse 훅이 이 도구 실행을 막았습니다: {reason}"),
+        &format!("A preToolUse hook blocked this tool call: {reason}"),
+    )
 }
 
 /// 단일 sub-agent 실행 — 원본 `SubagentRunner`(delegate_task, `BUG-026`).
@@ -7725,6 +7892,7 @@ pub async fn run_subagent(
         }
     };
     let mut final_text = String::new();
+    let mut hook_blocks: Vec<String> = Vec::new();
     let mut empty_recoveries = 0u32;
     for _ in 0..12 {
         if *cancel_rx.borrow() {
@@ -7922,7 +8090,15 @@ pub async fn run_subagent(
                 }
                 match policy.evaluate(&tc.name, spec_perm, &tc.input, cwd) {
                     crate::permissions::PolicyDecision::Allow => {
-                        run_sub_agent_hooks(settings, &hooks, &project, cwd, crate::hooks::PRE_TOOL_USE, &tc.name, json!({ "tool": tc.name, "input": tc.input }), &cancel_rx).await;
+                        if let Some(reason) = run_sub_agent_hooks(settings, &hooks, &project, cwd, crate::hooks::PRE_TOOL_USE, &tc.name, json!({ "tool": tc.name, "input": tc.input }), &cancel_rx).await {
+                            hook_blocks.push(format!("- {}: {}", tc.name, reason.chars().take(200).collect::<String>()));
+                            history.push(json!({
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": json!({ "ok": false, "error": hook_block_message(&reason) }).to_string(),
+                            }));
+                            continue;
+                        }
                         let outcome = if let Some(out) = prefetched.remove(&tc_idx) {
                             if tools::normalize_tool_name(&tc.name) == "read_file" {
                                 executor.record_read_file_outcome(cwd, &tc.input, &out);
@@ -7979,6 +8155,14 @@ pub async fn run_subagent(
         return Err(anyhow::anyhow!(subagent_turn_limit_message(
             subagent_wrap_up(&provider, &mut history, &cancel_rx).await.as_deref()
         )));
+    }
+    // 하위 에이전트에는 화면이 없다 — 훅이 막은 것은 보고에 붙여 사용자와 메인이 알게 한다.
+    if !hook_blocks.is_empty() {
+        let (count, shown) = (hook_blocks.len(), hook_blocks[..hook_blocks.len().min(5)].join("\n"));
+        final_text.push_str(&crate::i18n::tr(
+            &format!("\n\n[preToolUse 훅이 하위 에이전트의 도구 실행 {count}건을 막았습니다]\n{shown}"),
+            &format!("\n\n[A preToolUse hook blocked {count} sub-agent tool call(s)]\n{shown}"),
+        ));
     }
     Ok(final_text)
 }
@@ -11602,6 +11786,52 @@ pub(crate) mod tests {
             assert!(!RUN_FAILED.load(std::sync::atomic::Ordering::SeqCst), "{label}: a stop is not a failure");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// 시작한 스킬 MCP 서버의 도구는 다음 요청부터 모델 도구 목록에 스키마와 함께 오르고, 바로 부를 수 있다.
+    #[tokio::test]
+    async fn started_skill_mcp_tools_join_the_model_tool_list() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let _manager = crate::p15_mcp_skill::TEST_SHARED_MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("connect-skill-bridge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("bridge-skill")).unwrap();
+        let (port, _hits) = crate::p15_mcp_skill::fake_http_mcp_server();
+        crate::p15_mcp_skill::TEST_ALLOW_LOOPBACK_PORTS.lock().unwrap_or_else(|e| e.into_inner()).push(port);
+        std::fs::write(
+            dir.join("bridge-skill").join("SKILL.md"),
+            format!("---\nname: bridge-skill\ndescription: d\nmcp:\n  name: srv\n  transport: http\n  url: http://127.0.0.1:{port}/mcp\n---\nbody"),
+        )
+        .unwrap();
+        // 승인 게이트는 저장된 승인만 본다(cargo 시험의 데이터 루트는 임시 폴더다).
+        let cwd = session::effective_cwd(&Some(dir.clone()));
+        let mut trust = crate::exec_trust::ExecTrust::load();
+        for item in crate::workspace_exec::all_items(&cwd, &Settings::default()) {
+            trust.trust(&cwd, &item);
+        }
+        trust.save().unwrap();
+        let tool = "mcp_skill_bridge-skill_ping";
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("s1", "skill_mcp_start", json!({ "skillName": "bridge-skill" })),
+            sse_tool_turn("s2", tool, json!({})),
+            sse_text_turn("done", "stop"),
+        ])
+        .await;
+        let args = make_test_args(&dir, "use the skill server", &base_url, json!({}));
+        tokio::time::timeout(Duration::from_secs(60), run_command(&args)).await.expect("run did not end").unwrap();
+
+        let captured = reqs.lock().await;
+        let definition = |request: usize| {
+            captured[request]["tools"].as_array().unwrap().iter().find(|d| d["function"]["name"] == tool).cloned()
+        };
+        assert!(definition(0).is_none(), "not listed before the server starts");
+        let listed = definition(1).expect("listed once the server runs");
+        let started = captured[1]["messages"].as_array().unwrap().iter().find(|m| m["tool_call_id"] == "s1").cloned().unwrap();
+        assert!(started["content"].as_str().unwrap().contains(tool), "the start result names the listed tool: {started}");
+        assert_eq!(listed["function"]["parameters"]["type"], "object");
+        let reply = captured[2]["messages"].as_array().unwrap().iter().find(|m| m["tool_call_id"] == "s2").cloned().unwrap();
+        assert!(reply["content"].as_str().unwrap().contains("pong"), "{reply}");
+        let _ = crate::p15_mcp_skill::shared_manager().lock().unwrap_or_else(|e| e.into_inner()).stop("bridge-skill");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// B-1: 한 턴의 여러 도구 호출 중 `delegate_task` 를 중지하면, 아직 실행 못 한 나머지 도구 호출에도

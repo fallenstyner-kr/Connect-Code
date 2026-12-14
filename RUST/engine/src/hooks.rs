@@ -55,6 +55,15 @@ pub struct HookDef {
     /// 백그라운드에서 돈다(실패해도 경고 카드 대신 로그에만 남는다).
     #[serde(rename = "async")]
     pub run_async: bool,
+    /// `"bash"` / `"powershell"` — 사용자가 적은 값만 담는다(승인 지문에 들어간다). 비어 있으면
+    /// Claude Code 형식 파일의 훅은 bash(PowerShell 표기가 보이면 PowerShell), 그 밖은 PowerShell.
+    pub shell: String,
+    /// Claude Code 형식 파일에서 온 훅 — `CLAUDE_PROJECT_DIR` 와 도구 JSON(stdin)을 준다.
+    #[serde(skip)]
+    pub claude_format: bool,
+    /// `${CLAUDE_PLUGIN_ROOT}` 를 바꿔 넣은 경로(bash 로 돌릴 때 `/` 표기로 바꾼다).
+    #[serde(skip)]
+    pub plugin_root: String,
     #[serde(skip)]
     pub origin: HookOrigin,
     /// 정의한 파일 (승인 카드 표시용).
@@ -254,11 +263,15 @@ impl HookExecutor {
             if hook.command.trim().is_empty() {
                 continue;
             }
-            if let Some(root) = plugin_root {
-                hook.command = hook
-                    .command
-                    .replace("${CLAUDE_PLUGIN_ROOT}", &root.to_string_lossy());
+            if let Some(root) = plugin_root.filter(|_| hook.command.contains("${CLAUDE_PLUGIN_ROOT}")) {
+                hook.plugin_root = root.to_string_lossy().into_owned();
+                hook.command = hook.command.replace("${CLAUDE_PLUGIN_ROOT}", &hook.plugin_root);
             }
+            // Claude Code 는 Windows 에서도 훅을 bash 로 돌린다 — 그 형식의 파일은 bash 문법으로 쓰여 있다.
+            hook.claude_format = path.components().any(|c| {
+                let part = c.as_os_str();
+                part == ".claude" || part == ".claude-plugin"
+            }) || plugin_root.is_some_and(|root| root.join(".claude-plugin").is_dir());
             hook.event = canonical_event(&hook.event).to_string();
             hook.origin = origin;
             hook.source = path.to_string_lossy().replace('\\', "/");
@@ -295,6 +308,7 @@ impl HookExecutor {
                                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                                 .unwrap_or_default(),
                             run_async: h["async"].as_bool().unwrap_or(false),
+                            shell: h["shell"].as_str().unwrap_or("").to_string(),
                             ..Default::default()
                         });
                     }
@@ -334,7 +348,9 @@ impl HookExecutor {
         }
         // SEC-H13: 이벤트·매처·인자까지 지문에 포함해 승인 뒤 다른 이벤트/매처로 재바인딩하는 우회를 막는다.
         let matcher = hook.matcher.trim();
-        if hook.args.is_empty() && matcher.is_empty() {
+        // 실행기를 직접 적은 훅은 그것도 지문에 넣는다(안 적은 훅의 지문은 예전과 같다).
+        let shell = hook.shell.trim();
+        if hook.args.is_empty() && matcher.is_empty() && shell.is_empty() {
             return Some(ExecItem::new(ExecKind::Hook, &hook.event, &hook.command, &hook.source, &[&hook.event, &hook.command]));
         }
         let joined_args = hook.args.join("\u{1f}");
@@ -343,13 +359,11 @@ impl HookExecutor {
         } else {
             format!("{} {}", hook.command, hook.args.join(" "))
         };
-        Some(ExecItem::new(
-            ExecKind::Hook,
-            &hook.event,
-            &detail,
-            &hook.source,
-            &[&hook.event, matcher, &hook.command, &joined_args],
-        ))
+        let mut parts = vec![hook.event.as_str(), matcher, hook.command.as_str(), joined_args.as_str()];
+        if !shell.is_empty() {
+            parts.push(shell);
+        }
+        Some(ExecItem::new(ExecKind::Hook, &hook.event, &detail, &hook.source, &parts))
     }
 
     /// 훅 하나를 실행한다 — 제한 시간·중지 요청을 지키고 자식 프로세스까지 끝낸다.
@@ -363,17 +377,36 @@ impl HookExecutor {
     ) -> (Value, bool) {
         // RC5-1: 컨텍스트 값(모델이 정한 도구 입력 · 사용자 프롬프트)은 명령 문자열에 넣지 않는다 —
         // 환경 변수로만 넘기고, 템플릿의 `{{key}}` 는 그 변수를 가리키는 셸 참조로 바뀐다.
-        let env = hook_env(&hook.event, ctx);
+        let mut env = hook_env(&hook.event, ctx);
+        let stdin = hook.claude_format.then(|| claude_stdin(&hook.event, ctx, workspace));
+        if hook.claude_format {
+            env.push(("CLAUDE_PROJECT_DIR".to_string(), workspace.to_string_lossy().replace('\\', "/")));
+        }
         let secs = match hook.timeout {
             0 => DEFAULT_TIMEOUT_SECS,
             n => n.min(MAX_TIMEOUT_SECS),
         };
+        // bash 훅(Windows): Git Bash 가 없으면 아래의 PowerShell 로 물러선다.
+        let bash = (hook.args.is_empty() && wants_bash(hook))
+            .then(|| if cfg!(windows) { git_bash() } else { Some(PathBuf::from("/bin/sh")) })
+            .flatten();
+        if let Some(bash) = bash {
+            let keys: Vec<String> = ctx.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+            // bash 는 따옴표 없는 `\` 를 지우므로 플러그인 경로는 `/` 로 준다.
+            let command = match hook.plugin_root.as_str() {
+                "" => hook.command.clone(),
+                root => hook.command.replace(root, &root.replace('\\', "/")),
+            };
+            let args = vec!["-c".to_string(), render_posix(&command, &keys)];
+            return run_direct(&bash, &args, &hook.command, workspace, Duration::from_secs(secs), control_file, cancel, &env, stdin);
+        }
         // plan/06 §3.5: 셸이 필요 없는 훅은 `powershell -NoProfile -Command`(Windows 콜드 스타트
         // 150~400ms) / `sh -c` 를 거치지 않고 바로 실행한다.
         if let Some((program, args)) = direct_invocation(hook, workspace) {
             let display = std::iter::once(hook.command.clone()).chain(hook.args.iter().cloned()).collect::<Vec<_>>().join(" ");
-            return run_direct(&program, &args, &display, workspace, Duration::from_secs(secs), control_file, cancel, &env);
+            return run_direct(&program, &args, &display, workspace, Duration::from_secs(secs), control_file, cancel, &env, stdin);
         }
+        // shortcut: PowerShell 로 도는 훅에는 stdin 을 주지 않는다 — 필요해지면 `run_direct` 로 돌린다.
         let rendered = render_command(&hook.command, ctx);
         let (outcome, aborted) = crate::tools::run_bash_with_cancel_env(
             &rendered,
@@ -387,6 +420,11 @@ impl HookExecutor {
         result["ok"] = json!(outcome.ok);
         result["message"] = json!(outcome.message);
         (result, aborted)
+    }
+
+    /// bash 로 돌려야 하는 훅인데 Git Bash 가 없어 PowerShell 로 물러서는가(경고용).
+    pub fn lacks_bash(hook: &HookDef) -> bool {
+        cfg!(windows) && hook.args.is_empty() && wants_bash(hook) && git_bash().is_none()
     }
 
     /// 이벤트에 맞는 훅을 전부 실행해 출력을 모은다 (승인·중지 없이 — 시험용).
@@ -408,6 +446,99 @@ impl HookExecutor {
 // - 프로그램이 실제 실행 파일(Windows: `.exe`/`.com`)로 해석되지 않는다(셸 내장 · cmdlet · `.cmd`/`.ps1` 등).
 // - 프로그램 이름이 셸 별칭/내장 명령과 같다(예: PowerShell 의 `curl`·`sc`·`echo`, sh 의 `echo`·`cd`).
 // `args` 를 명시한 훅은 사용자가 셸 없이 실행하라고 정한 것이므로 늘 직접 실행한다.
+
+fn wants_bash(hook: &HookDef) -> bool {
+    hook.shell.eq_ignore_ascii_case("bash")
+        || (hook.shell.is_empty() && hook.claude_format && !looks_like_powershell(&hook.command))
+}
+
+/// 따옴표 밖에 PowerShell 에만 있는 표기가 있는가 — Claude 형식 파일에 PowerShell 로 쓴 훅을 살린다.
+/// shortcut: 글자 모양으로만 판별한다(heredoc 안의 cmdlet 등은 오판) — 그런 훅은 `"shell": "bash"` 를 적는다.
+fn looks_like_powershell(command: &str) -> bool {
+    use std::sync::OnceLock;
+    static PATTERNS: OnceLock<[regex::Regex; 3]> = OnceLock::new();
+    let [quoted, env, syntax] = PATTERNS.get_or_init(|| {
+        [
+            r#"'[^']*'|"(?:\\.|[^"\\])*""#,
+            r"(?i)\$env:[a-z_]",
+            r"\$(?:null|true|false|LASTEXITCODE)\b|\[[A-Za-z.]+\]::|(?:^|[;|&={}()\n])\s*(?:Get|Set|Test|Write|Add|New|Remove|Out|Invoke|Start|Stop|Copy|Move|Join|Split|Select|Where|ForEach|ConvertTo|ConvertFrom|Resolve|Measure|Format|Import|Export|Read|Clear|Rename)-[A-Z][A-Za-z]+",
+        ]
+        .map(|p| regex::Regex::new(p).expect("hook pattern"))
+    });
+    // `$env:` 는 큰따옴표 안에서도 쓰므로 작은따옴표 문자열만 비우고 찾는다.
+    let expandable = quoted.replace_all(command, |c: &regex::Captures| {
+        if c[0].starts_with('\'') { String::new() } else { c[0].to_string() }
+    });
+    env.is_match(&expandable) || syntax.is_match(&quoted.replace_all(command, "\"\""))
+}
+
+/// Claude Code 훅이 stdin 으로 받는 JSON — 도구 이름 · 입력 키를 Claude 표기로도 싣는다.
+fn claude_stdin(event: &str, ctx: &Value, workspace: &Path) -> String {
+    let mut body = ctx.as_object().cloned().unwrap_or_default();
+    let name = match event {
+        USER_PROMPT_SUBMIT => "UserPromptSubmit",
+        PRE_TOOL_USE => "PreToolUse",
+        POST_TOOL_USE => "PostToolUse",
+        SESSION_START => "SessionStart",
+        STOP => "Stop",
+        SESSION_END => "SessionEnd",
+        other => other,
+    };
+    body.insert("hook_event_name".into(), json!(name));
+    body.insert("cwd".into(), json!(workspace.to_string_lossy()));
+    if let Some(Value::String(tool)) = body.remove("tool") {
+        let alias = claude_tool_alias(&tool);
+        body.insert("tool_name".into(), json!(if alias.is_empty() { tool.as_str() } else { alias }));
+    }
+    if let Some(mut input) = body.remove("input") {
+        if let Some(map) = input.as_object_mut() {
+            if let Some(path) = map.get("path").and_then(Value::as_str) {
+                let full = crate::tools::resolve(workspace, path).to_string_lossy().into_owned();
+                map.entry("file_path").or_insert(json!(full));
+            }
+            for (ours, theirs) in [("search", "old_string"), ("replace", "new_string")] {
+                if let Some(value) = map.get(ours).cloned() {
+                    map.entry(theirs).or_insert(value);
+                }
+            }
+        }
+        body.insert("tool_input".into(), input);
+    }
+    Value::Object(body).to_string()
+}
+
+/// Git for Windows 의 bash. `PATH` 의 `bash.exe` 는 쓰지 않는다 — System32 의 것은 WSL 이라 Windows 경로를 모른다.
+fn git_bash() -> Option<PathBuf> {
+    let chosen = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH").map(PathBuf::from);
+    if let Some(path) = chosen.filter(|p| p.is_file()) {
+        return Some(path);
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    // `Git\cmd\git.exe` · `Git\mingw64\bin\git.exe` 어느 쪽이든 두 단계 위 안에 설치 폴더가 있다.
+    let beside_git = std::env::split_paths(&path_var)
+        .filter(|dir| dir.join("git.exe").is_file())
+        .flat_map(|dir| dir.ancestors().skip(1).take(2).map(Path::to_path_buf).collect::<Vec<_>>());
+    let standard = [("ProgramFiles", "Git"), ("ProgramFiles(x86)", "Git"), ("LOCALAPPDATA", r"Programs\Git")]
+        .into_iter()
+        .filter_map(|(var, sub)| std::env::var_os(var).map(|base| PathBuf::from(base).join(sub)));
+    beside_git
+        .chain(standard)
+        .map(|root| root.join("bin").join("bash.exe"))
+        .find(|p| p.is_file())
+}
+
+/// Claude Code 규칙: `preToolUse` 훅이 종료 코드 2 로 끝나면 그 도구를 실행하지 않는다. 막는 이유를 돌려준다.
+pub fn blocking_reason(event: &str, result: &Value) -> Option<String> {
+    if event != PRE_TOOL_USE || result["exitCode"] != 2 {
+        return None;
+    }
+    let text = ["stderr", "stdout", "command"]
+        .iter()
+        .filter_map(|key| result[*key].as_str().map(str::trim))
+        .find(|s| !s.is_empty())
+        .unwrap_or("exit 2");
+    Some(text.chars().take(2000).collect())
+}
 
 /// 셸 해석 없이 그대로 넘길 수 있는 문자.
 fn is_direct_safe_char(c: char) -> bool {
@@ -510,10 +641,14 @@ fn run_direct(
     control_file: Option<&Path>,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
     env: &[(String, String)],
+    stdin: Option<String>,
 ) -> (Value, bool) {
     use std::process::Stdio;
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args).current_dir(workspace).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let input = if stdin.is_some() { Stdio::piped() } else { Stdio::null() };
+    cmd.args(args).current_dir(workspace).stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
+    crate::tools::set_python_utf8(&mut cmd);
+    crate::tools::strip_app_secrets(&mut cmd);
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -534,14 +669,31 @@ fn run_direct(
             );
         }
     };
+    // 훅이 띄운 자식 · 손자까지 한 작업 객체에 묶는다 — 남은 프로세스가 출력 파이프를 쥐고 있으면
+    // 제한 시간이 지나도 끝나지 않는다.
+    #[cfg(target_os = "windows")]
+    let job = crate::tools::ChildJobGuard::attach(&child);
+    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // 훅이 읽지 않으면 쓰기가 막히므로 따로 쓴다(프로세스가 끝나면 스레드도 끝난다).
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(text.as_bytes());
+        });
+    }
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        pipe.map(|mut p| {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (done, closed) = std::sync::mpsc::channel::<()>();
+        if let Some(mut pipe) = pipe {
+            let sink = buf.clone();
             std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = p.read_to_end(&mut buf);
-                buf
-            })
-        })
+                let _done = done;
+                let mut chunk = [0u8; 8192];
+                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                }
+            });
+        }
+        (buf, closed)
     };
     let out_reader = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
     let err_reader = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
@@ -571,11 +723,14 @@ fn run_direct(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let text = |reader: Option<std::thread::JoinHandle<Vec<u8>>>| {
-        reader
-            .and_then(|h| h.join().ok())
-            .map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n").trim_end_matches('\n').to_string())
-            .unwrap_or_default()
+    // 작업 객체를 닫아 남은 프로세스를 끝낸다. 그래도 파이프를 쥔 프로세스가 있으면 잠깐만 기다린다.
+    #[cfg(target_os = "windows")]
+    drop(job);
+    let until = std::time::Instant::now() + Duration::from_millis(500);
+    let text = |(buf, closed): (std::sync::Arc<std::sync::Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>)| {
+        let _ = closed.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+        let bytes = buf.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&bytes).replace("\r\n", "\n").trim_end_matches('\n').to_string()
     };
     let (stdout, stderr) = (text(out_reader), text(err_reader));
     let code = if timed_out || aborted { -1 } else { status.and_then(|s| s.code()).unwrap_or(-1) };
@@ -1578,6 +1733,108 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
         let _ = std::fs::remove_dir_all(&shared);
+    }
+
+    /// `.claude/settings.json` 의 훅은 Claude Code 처럼 bash 로 돈다 — Windows 에서 PowerShell 로 돌려
+    /// `if [ ! -f … ]` 가 "훅 실패 (종료 코드 1)" 이 되던 것.
+    #[test]
+    fn claude_settings_hooks_run_under_bash() {
+        if cfg!(windows) && git_bash().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("cc-hook-bash-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(
+            dir.join(".claude").join("settings.json"),
+            json!({ "hooks": { "PreToolUse": [{ "matcher": "Edit", "hooks": [{ "type": "command",
+                "command": "if [ ! -f .claude/plan.md ]; then echo \"BLOCKED: $CONNECT_HOOK_TOOL '{{tool}}' 계획\"; exit 2; fi" }] }] } })
+            .to_string(),
+        )
+        .unwrap();
+        let hooks = HookExecutor::load(&dir);
+        let ctx = json!({ "tool": "edit_file" });
+        let run = || hooks.run(PRE_TOOL_USE, &ctx, &dir).remove(0);
+
+        let blocked = run();
+        assert_eq!(blocked["exitCode"], 2, "{blocked}");
+        assert_eq!(blocked["stdout"], "BLOCKED: edit_file 'edit_file' 계획", "{blocked}");
+
+        std::fs::write(dir.join(".claude").join("plan.md"), "plan").unwrap();
+        assert_eq!(run()["ok"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hook_that_leaves_children_behind_still_honors_its_time_limit() {
+        if cfg!(windows) && git_bash().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("cc-hook-hang-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (command, timed_out) in [("sleep 30; echo late", true), ("sleep 30 & echo started", false)] {
+            let hook = HookDef { command: command.into(), shell: "bash".into(), timeout: 2, ..Default::default() };
+            let started = std::time::Instant::now();
+            let result = HookExecutor::run_one(&hook, &json!({}), &dir, None, None).0;
+            assert!(started.elapsed() < Duration::from_secs(15), "{command}: {:?}", started.elapsed());
+            assert_eq!(result["timedOut"], timed_out, "{result}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_format_hooks_written_in_powershell_are_not_sent_to_bash() {
+        for command in [
+            "if (Test-Path plan.md) { exit 0 } else { Write-Output no; exit 2 }",
+            "Write-Host hi",
+            "exit $LASTEXITCODE",
+            "python \"$env:CLAUDE_PROJECT_DIR/check.py\"",
+        ] {
+            assert!(looks_like_powershell(command), "{command}");
+        }
+        for command in [
+            "if [ ! -f plan.md ]; then echo 'Write-Host $env:X'; exit 2; fi",
+            "echo \"run Get-Help first\"",
+            "apt-get update && echo $CLAUDE_PROJECT_DIR",
+            "pwsh -c 'Test-Path x'",
+        ] {
+            assert!(!looks_like_powershell(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn claude_format_hooks_get_tool_json_on_stdin_and_a_usable_plugin_path() {
+        if cfg!(windows) && git_bash().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("cc-hook-stdin-{}", uuid::Uuid::new_v4().simple()));
+        let plugin = dir.join("plug");
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+        std::fs::write(plugin.join("check.sh"), "cat\n").unwrap();
+        // 따옴표 없는 `${CLAUDE_PLUGIN_ROOT}` — 역슬래시가 남으면 bash 가 파일을 못 찾는다.
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            json!({ "PreToolUse": [{ "command": "sh ${CLAUDE_PLUGIN_ROOT}/check.sh" }] }).to_string(),
+        )
+        .unwrap();
+        let mut ex = HookExecutor::new(Vec::new());
+        ex.collect_plugin_dir(&plugin, HookOrigin::User);
+        let ctx = json!({ "tool": "write_file", "input": { "path": "a.txt", "content": "x" } });
+        let result = ex.run(PRE_TOOL_USE, &ctx, &dir).remove(0);
+        let seen: Value = serde_json::from_str(result["stdout"].as_str().unwrap()).unwrap_or_else(|_| panic!("{result}"));
+        assert_eq!(seen["tool_name"], "Write", "{seen}");
+        assert_eq!(seen["hook_event_name"], "PreToolUse");
+        assert!(seen["tool_input"]["file_path"].as_str().unwrap().ends_with("a.txt"), "{seen}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_an_explicit_shell_changes_the_approval_fingerprint() {
+        let base = HookDef { event: PRE_TOOL_USE.into(), command: "echo hi".into(), ..Default::default() };
+        let print = |hook: &HookDef| HookExecutor::exec_item(hook).unwrap().fingerprint;
+        let claude = HookDef { claude_format: true, ..base.clone() };
+        assert_eq!(print(&base), print(&claude));
+        assert_ne!(print(&base), print(&HookDef { shell: "bash".into(), ..base.clone() }));
     }
 
     #[test]

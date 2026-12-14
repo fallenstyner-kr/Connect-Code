@@ -251,6 +251,39 @@ impl SkillMcpManager {
             .unwrap_or_default()
     }
 
+    /// 하나라도 떠 있는가.
+    pub fn any_running(&self) -> bool {
+        self.lifecycles.values().any(|l| l.is_ready())
+    }
+
+    /// 모델 도구 목록에 올릴 도구 — 떠 있고 `index` 에 아직 있는 스킬의 것만. 도구의 `name` 을 `<스킬>_<도구>`
+    /// 로 바꿔 일반 MCP 와 같은 이름 규칙([`BRIDGE_SERVER`])을 쓴다. 둘째 값은 같은 순서의 (스킬, 원래 도구
+    /// 이름)이고, 스킬 이름순이라 요청마다 순서가 같다.
+    pub fn bridge_tools(&self, index: &crate::p11_runtime::SkillIndex) -> (Vec<Value>, Vec<(String, String)>) {
+        let mut skills: Vec<&String> = self
+            .lifecycles
+            .keys()
+            .filter(|s| self.is_running(s) && index.list().iter().any(|r| r.name == **s && r.mcp.is_some()))
+            .collect();
+        skills.sort();
+        let (mut tools, mut routes) = (Vec::new(), Vec::new());
+        for skill in skills {
+            for t in &self.lifecycles[skill].tools {
+                let original = t["name"].as_str().unwrap_or("tool").to_string();
+                let mut renamed = t.clone();
+                renamed["name"] = json!(format!("{}_{original}", name_part(skill)));
+                tools.push(renamed);
+                routes.push((skill.clone(), original));
+            }
+        }
+        (tools, routes)
+    }
+
+    /// 서버가 알린 `inputSchema` 로 인자를 점검한다(일반 MCP 와 같은 규칙).
+    fn invalid_args(&self, skill_name: &str, tool_name: &str, args: &Value) -> Option<String> {
+        crate::mcp::invalid_tool_args(&self.lifecycles.get(skill_name)?.tools, tool_name, args)
+    }
+
     /// 2026-12-04 신규(`skill_mcp_call`) — 이미 시작된 스킬 내장 MCP 서버에 `tools/call`.
     /// running 이 아니면 (start 를 먼저 하라는) 분명한 에러.
     pub fn call(&self, skill_name: &str, tool_name: &str, args: &Value) -> Result<Value, String> {
@@ -259,6 +292,9 @@ impl SkillMcpManager {
             .get(skill_name)
             .filter(|l| l.is_ready())
             .ok_or_else(|| format!("MCP server for skill '{skill_name}' is not running — call skill_mcp_start first"))?;
+        if let Some(problem) = self.invalid_args(skill_name, tool_name, args) {
+            return Err(problem);
+        }
         lifecycle.call(tool_name, args).map_err(|e| e.msg())
     }
 
@@ -459,10 +495,13 @@ pub async fn call_cancellable(
     args: &Value,
     cancel_rx: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<Value, String> {
-    let client = {
+    let (client, problem) = {
         let mgr = shared_manager().lock().unwrap_or_else(|e| e.into_inner());
-        mgr.client_handle(skill_name)
+        (mgr.client_handle(skill_name), mgr.invalid_args(skill_name, tool_name, args))
     };
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
     let Some(client) = client else {
         return Err(format!(
             "MCP server for skill '{skill_name}' is not running — call skill_mcp_start first"
@@ -495,6 +534,27 @@ pub async fn call_cancellable(
         }
     }
 }
+
+/// 도구 이름에 넣을 스킬 부분. 함수 이름으로 바꾸며 글자를 잃거나(한글 등) 길거나 `_` 가 있는 이름에는 원래
+/// 이름의 해시를 붙인다 — 다른 스킬과 겹치지 않고, 어떤 서버가 떠 있든 같은 이름이 나온다.
+fn name_part(skill: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let kept = |c: &char| c.is_ascii_alphanumeric() || *c == '-';
+    if skill.len() <= 24 && skill.chars().all(|c| kept(&c)) {
+        return skill.to_string();
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    skill.hash(&mut hash);
+    let head: String = skill.chars().filter(kept).take(16).collect();
+    format!("{head}-{:08x}", hash.finish() as u32)
+}
+
+/// 모델 도구 목록에 올리는 스킬 MCP 도구의 서버 이름 — `mcp_skill_<스킬>_<도구>`.
+pub const BRIDGE_SERVER: &str = "skill";
+
+/// 시험에서만 — [`shared_manager`] 를 인덱스와 맞추는 시험끼리 서로의 서버를 지우지 않게 줄 세운다.
+#[cfg(test)]
+pub(crate) static TEST_SHARED_MANAGER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 원본은 매니저가 프로세스 생명주기 동안 살아있다 (`createSkillMcpTools` 가 매니저를
 /// 클로저로 캡처). Rust 도구 디스패치는 정적 함수라 상태를 여기에만 둘 수 있다.
@@ -724,6 +784,8 @@ while ($null -ne ($line = $reader.ReadLine())) {
         // 실제 tools/call 왕복.
         let result = m.call("a", "echo", &json!({ "text": "hi" })).unwrap();
         assert_eq!(result["content"][0]["text"], "echo:hi");
+        // 스키마와 어긋난 인자는 서버로 보내지 않는다(일반 MCP 와 같은 검사).
+        assert!(m.call("a", "echo", &json!("hi")).unwrap_err().contains("must be a JSON object"));
         // 정지.
         assert!(m.stop("a").is_ok());
         assert!(!m.is_running("a"));
@@ -842,6 +904,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
     /// 걸렸을 때, 취소 신호가 들어오면 기본 30초 타임아웃을 기다리지 않고 즉시 끝나야 한다.
     #[tokio::test(flavor = "multi_thread")]
     async fn f1_cancel_during_start_handshake_is_immediate() {
+        let _manager = super::TEST_SHARED_MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let skill = format!("sleep-{}", uuid::Uuid::new_v4());
         let cfg = stdio_cfg("powershell", &["-NoProfile", "-Command", "Start-Sleep 30"]);
         shared_manager().lock().unwrap_or_else(|e| e.into_inner()).register(&skill, cfg);
@@ -873,6 +936,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
     /// 침묵하는) 서버에 걸렸을 때도 취소 신호가 즉시 반영돼야 한다.
     #[tokio::test(flavor = "multi_thread")]
     async fn f1_cancel_during_call_is_immediate() {
+        let _manager = super::TEST_SHARED_MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let skill = format!("hang-{}", uuid::Uuid::new_v4());
         let (cfg, script_path) = fake_mcp_server_that_hangs_on_call_cfg();
         let cwd = std::env::temp_dir();
@@ -908,6 +972,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
     /// 락을 짧게만 쓰므로 핸드셰이크가 도는 동안에도 다른 조회가 즉시 끝나야 한다.
     #[tokio::test(flavor = "multi_thread")]
     async fn f1_global_lock_is_not_held_during_the_blocking_handshake() {
+        let _manager = super::TEST_SHARED_MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let skill = format!("sleep-{}", uuid::Uuid::new_v4());
         let other = format!("other-{}", uuid::Uuid::new_v4());
         let cfg = stdio_cfg("powershell", &["-NoProfile", "-Command", "Start-Sleep 30"]);
@@ -944,6 +1009,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn sm3_sm6_http_skill_server_is_initialized_lists_tools_and_keeps_the_session() {
+        let _manager = super::TEST_SHARED_MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (port, hits) = fake_http_mcp_server();
         TEST_ALLOW_LOOPBACK_PORTS.lock().unwrap_or_else(|e| e.into_inner()).push(port);
         let skill = format!("http-{}", uuid::Uuid::new_v4());
@@ -970,6 +1036,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn sm3_http_start_fails_when_the_server_does_not_speak_mcp_and_cancel_is_immediate() {
+        let _manager = super::TEST_SHARED_MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 열려 있지만 아무 말도 하지 않는 포트 — 핸드셰이크가 멈추므로 취소 신호가 곧바로 먹어야 한다.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

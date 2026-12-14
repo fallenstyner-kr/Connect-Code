@@ -329,7 +329,7 @@ pub fn run_log_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "skill_mcp_start".into(),
-            description: "Start a skill-embedded MCP server. Requires explicit permission approval.".into(),
+            description: "Start a skill-embedded MCP server. Requires explicit permission approval. Once started, its tools appear in your tool list as mcp_skill_<skillName>_<toolName>.".into(),
             permission: "write".into(),
             aliases: vec!["skillMcpStart".into()],
             required: vec!["skillName".into()],
@@ -344,7 +344,7 @@ pub fn run_log_specs() -> Vec<ToolSpec> {
         // 2026-12-04 신규 — skill_mcp_start 로 띄운 서버에 실제 tools/call.
         ToolSpec {
             name: "skill_mcp_call".into(),
-            description: "Call a tool on an already-started skill-embedded MCP server (see skill_mcp_start). Fails if the server isn't running.".into(),
+            description: "Call a tool on an already-started skill-embedded MCP server (see skill_mcp_start). Prefer the mcp_skill_* tool when it is in your tool list. Fails if the server isn't running.".into(),
             permission: "write".into(),
             aliases: vec!["skillMcpCall".into()],
             required: vec!["skillName".into(), "toolName".into()],
@@ -5290,11 +5290,11 @@ pub fn kill_process_tree(pid: u32) {
 }
 
 #[cfg(target_os = "windows")]
-struct ChildJobGuard(isize);
+pub(crate) struct ChildJobGuard(isize);
 
 #[cfg(target_os = "windows")]
 impl ChildJobGuard {
-    fn attach(child: &std::process::Child) -> Option<Self> {
+    pub(crate) fn attach(child: &std::process::Child) -> Option<Self> {
         use std::os::windows::io::AsRawHandle;
         #[repr(C)]
         struct BasicLimitInfo {
@@ -7516,6 +7516,7 @@ pub(crate) mod tests {
     /// G-04 — skill_mcp_* 3종이 디스패치에 배선돼 실제 매니저 파이프라인을 탄다.
     #[test]
     fn skill_mcp_tools_pipeline() {
+        let _manager = crate::p15_mcp_skill::TEST_SHARED_MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ws();
         let skill_dir = dir.join("mcp-skill");
         std::fs::create_dir_all(&skill_dir).unwrap();
