@@ -374,6 +374,33 @@ pub fn init_shared_user_folder(data_dir: &Path, migrate_legacy_appdata: bool) ->
                 .map_err(|e| format!("failed to write {}: {e}", cfg_path.display()))?;
         }
     }
+
+    let agents_path = data_dir.join(connect_engine::agent_manager::AGENTS_CONFIG_FILE);
+    // 폴더별 옛 설정은 공용 파일이 없을 때만 읽힌다 — 여기서 만들면 가려지므로 그대로 둔다.
+    let has_workspace_config = fs::read_dir(data_dir.join("workspaces"))
+        .map(|dir| dir.flatten().any(|e| e.path().join(connect_engine::agent_manager::AGENTS_CONFIG_FILE).is_file()))
+        .unwrap_or(false);
+    if !agents_path.exists() && !has_workspace_config {
+        let mut migrated_agents = false;
+        if migrate_legacy_appdata {
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                let old_agents = PathBuf::from(appdata)
+                    .join("connect-code")
+                    .join(connect_engine::agent_manager::AGENTS_CONFIG_FILE);
+                if old_agents.is_file() && fs::copy(&old_agents, &agents_path).is_ok() {
+                    migrated_agents = true;
+                }
+            }
+        }
+        if !migrated_agents {
+            let default_agents = connect_engine::skill_agents::default_install_agents_config();
+            let mut body = serde_json::to_string_pretty(&default_agents)
+                .map_err(|e| format!("failed to serialize default agents_config.json: {e}"))?;
+            body.push('\n');
+            fs::write(&agents_path, body.as_bytes())
+                .map_err(|e| format!("failed to write {}: {e}", agents_path.display()))?;
+        }
+    }
     Ok(())
 }
 
@@ -2130,6 +2157,50 @@ mod tests {
         assert!(env_raw.contains("CONNECT_BASE_URL"));
         assert!(env_raw.contains("CONNECT_CODE_LOG_DIR"));
         assert_eq!(fs::read_to_string(data_dir.join("config.json")).unwrap(), "{}\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_shared_user_folder_creates_default_agents_config_with_dev_agents() {
+        let root = tmp_dir("agents-init");
+        let data_dir = root.join("Connect Code");
+        init_shared_user_folder(&data_dir, false).unwrap();
+        let agents_path = data_dir.join(connect_engine::agent_manager::AGENTS_CONFIG_FILE);
+        let raw = fs::read_to_string(&agents_path).unwrap();
+        assert!(!raw.starts_with('\u{feff}'));
+        let parsed: connect_engine::agent_manager::AgentsConfig = serde_json::from_str(&raw).unwrap();
+        assert!(!parsed.enabled);
+        assert!(!parsed.main_agent.system_prompt.trim().is_empty());
+        assert!(connect_engine::agent_manager::validate_agents_config(&parsed).is_ok());
+        for id in ["dev_architect", "dev_coder", "dev_debugger", "dev_reviewer", "dev_verifier"] {
+            assert!(parsed.sub_agents.iter().any(|s| s.id == id), "missing {id}");
+        }
+        assert_eq!(parsed.sub_agents.len(), 24);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_shared_user_folder_preserves_existing_agents_config() {
+        let root = tmp_dir("agents-preserve");
+        let data_dir = root.join("Connect Code");
+        fs::create_dir_all(&data_dir).unwrap();
+        let agents_path = data_dir.join(connect_engine::agent_manager::AGENTS_CONFIG_FILE);
+        fs::write(&agents_path, "{\"schema_version\":\"1.0\",\"enabled\":true}\n").unwrap();
+        init_shared_user_folder(&data_dir, false).unwrap();
+        let raw = fs::read_to_string(&agents_path).unwrap();
+        assert_eq!(raw, "{\"schema_version\":\"1.0\",\"enabled\":true}\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_shared_user_folder_does_not_shadow_workspace_agents_config() {
+        let root = tmp_dir("agents-workspace");
+        let data_dir = root.join("Connect Code");
+        let ws = data_dir.join("workspaces").join("proj-1");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join(connect_engine::agent_manager::AGENTS_CONFIG_FILE), "{}").unwrap();
+        init_shared_user_folder(&data_dir, false).unwrap();
+        assert!(!data_dir.join(connect_engine::agent_manager::AGENTS_CONFIG_FILE).exists());
         let _ = fs::remove_dir_all(&root);
     }
 

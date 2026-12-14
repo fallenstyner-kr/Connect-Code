@@ -693,8 +693,9 @@ pub fn load_agents_config_with_warning(
     settings: Option<&Settings>,
 ) -> (AgentsConfig, Option<String>) {
     let (mut cfg, warning) = load_agents_config_unmerged(cwd, settings);
-    // 번들 스킬 전담 기본 하위 에이전트 — 관리 창 · 설정 화면에 보이는 목록에만 섞는다. 실행 쪽(`load_existing_*`)은
-    // 파일에 있는 그대로라, 사용자가 저장하기 전에는 기존 멀티에이전트 동작이 바뀌지 않는다.
+    // 개발 전담 + 번들 스킬 전담 기본 하위 에이전트 — 관리 창 · 설정 화면에 보이는 목록에만 섞는다.
+    // 실행 쪽(`load_existing_*`)은 파일에 있는 그대로라, 사용자가 저장하기 전에는 기존 멀티에이전트 동작이 바뀌지 않는다.
+    crate::skill_agents::merge_builtin_dev_agents(&mut cfg);
     if bundled_skill_agents_on(settings) {
         crate::skill_agents::merge_builtin_agents(&mut cfg);
     }
@@ -1015,12 +1016,13 @@ pub fn save_agents_config(cwd: &Path, cfg: &AgentsConfig) -> Result<PathBuf, Str
 pub fn save_agents_config_for(cwd: &Path, cfg: &AgentsConfig, settings: Option<&Settings>) -> Result<PathBuf, String> {
     let mut normalized = cfg.clone();
     normalize_agents_config(&mut normalized);
-    if bundled_skill_agents_on(settings) {
-        crate::skill_agents::record_dismissed(&mut normalized);
+    let bundled_on = bundled_skill_agents_on(settings);
+    let previous = if bundled_on {
+        None
     } else {
-        let previous = try_parse_agents_config_file(&primary_agents_config_path(cwd)).ok().flatten();
-        crate::skill_agents::keep_dismissed(&mut normalized, previous.as_ref());
-    }
+        try_parse_agents_config_file(&primary_agents_config_path(cwd)).ok().flatten()
+    };
+    crate::skill_agents::record_dismissed_for(&mut normalized, bundled_on, previous.as_ref());
     if let Err(errs) = validate_agents_config(&normalized) {
         return Err(errs.join("; "));
     }

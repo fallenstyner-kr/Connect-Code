@@ -3595,3 +3595,18 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 
 - 위 전수 점검 수정(`plan/20`)을 담은 패치 버전. Cargo.toml·VS Code `package.json`/`version.ts`·VS2022
   매니페스트·`AssemblyInfo.cs`·`ConnectCodePackage.cs` 를 올렸다.
+
+## 2026-12-14 — v1.3.3: 설치 시 개발 전담 서브 에이전트 5종 기본 탑재
+
+- **배경**: 신규 설치 시에도 프로그램 개발 단계(설계 · 코딩 · 디버깅 · 코드리뷰 · 검증)에 맞는 서브 에이전트 구성을 바로 사용할 수 있도록 기본 프리셋과 인스톨러 초기화 경로를 추가했다.
+- **엔진(`skill_agents.rs` · `agent_manager.rs`)**:
+  - `DEV_PRESETS` 5종 추가: `dev_architect`(설계 Agent), `dev_coder`(코딩 Agent), `dev_debugger`(디버깅 Agent), `dev_reviewer`(코드리뷰 Agent), `dev_verifier`(검증 · QA Agent). 모두 `inherit_main: true` · `AUTO` · `ON_DEMAND` 로 별도 외부 경로/MCP 의존 없이 어떤 PC에서도 바로 동작한다.
+  - `default_main_orchestrator_prompt()` · `default_install_agents_config()` (`enabled: false`, `dev_*` 5종 + 번들 `skill_*` 19종 = 24종) 추가.
+  - `load_agents_config_with_warning` 이 `merge_builtin_dev_agents` 를 함께 병합하고, `save_agents_config_for` 는 `record_dismissed_for` 로 `skills.bundled=false` 인 상태에서도 `dev_*` 삭제 기록을 유지한다.
+- **인스톨러(`installer/src/main.rs`)**:
+  - `init_shared_user_folder` 가 공용 `<데이터 루트>/agents_config.json` 이 없을 때 `%APPDATA%\connect-code\agents_config.json` 을 이관하거나 `default_install_agents_config()` 로 초기 생성한다(기존 파일은 덮어쓰지 않음).
+  - 작업공간별 옛 설정(`workspaces/*/agents_config.json`)이 하나라도 있으면 만들지 않는다 — 공용 파일이 생기면 옛 설정이 가려진다(검토에서 발견).
+- 쓰는 곳이 없어진 `record_dismissed` · `keep_dismissed` 는 삭제했고 시험은 `record_dismissed_for` 를 쓴다.
+- **검증**: `cargo test --workspace` 1,605 통과 · 1 실패 — 실패한 `shared_data_root_layout_and_paths_work` 는 기존 시험 간 경합이다(`test_data_root_refuses_real_user_home` 가 전역 `CONNECT_CODE_DATA_DIR` 을 잠깐 바꾸고, 홈 폴더를 임시 폴더로 돌린 격리 환경에서만 드러난다. 그 시험을 빼면 5회 통과).
+  `dist/` 실행 검증: CLI 5 · 개발 에이전트 6(목록 → 저장 → 위임 → 삭제 유지) · 데스크톱 9(관리 창 목록 포함) · 하네스 58/58, daemon 포함 71/71 · 실제 모델(Qwen4-35B-A3B)의 `dev_coder` 위임 완료.
+- **확인 안 함**: 설치기 `.exe` 실제 설치(설치 함수는 단위 시험만), VS Code·VS2022 화면, Windows 외 플랫폼.
