@@ -3489,3 +3489,8 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 - **검증**: `cargo test --workspace` 1,588 통과 / 2 실패(`exec_gate` 시간 의존 시험, 점검 전부터 · 단독 통과), 그 뒤
   하위 에이전트 보고 수정은 관련 시험만 재실행. 하네스 58/58. CLI + 모의 모델과 디버그 데스크톱(CDP)으로 재현 시나리오
   확인. **확인 안 함**: 중지 단추로 훅 끊기, Windows 외, VS Code·VS2022 화면. dist 미재빌드 · 미커밋.
+
+## 2026-12-14 (버전 1.3.1 → 1.3.2)
+
+- 위의 2026-12-14 변경(스킬 MCP 도구 등록 · 스킬 창 · Claude 형식 훅 · 전수 점검 결함 19건)을 담은 패치 버전.
+- `Cargo.toml`/`Cargo.lock`, VS Code `package.json`·`src/version.ts`, VS2022 매니페스트·`AssemblyInfo.cs`·`ConnectCodePackage.cs`.
