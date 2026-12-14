@@ -3590,3 +3590,8 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 실모델(Qwen4-35B-A3B) 두 턴. 실모델 CLI: 병렬 읽기와 실패한 편집 뒤의 메시지 순서.
 
 **확인 안 함**: VS Code·VS2022 화면, Windows 외, 실제 외부 MCP 서버(모의 서버와 단위 시험만).
+
+## 2026-12-14 — 버전 1.3.3
+
+- 위 전수 점검 수정(`plan/20`)을 담은 패치 버전. Cargo.toml·VS Code `package.json`/`version.ts`·VS2022
+  매니페스트·`AssemblyInfo.cs`·`ConnectCodePackage.cs` 를 올렸다.
