@@ -513,6 +513,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
     // 강제 종료로 저장되지 못한 턴이 있으면 먼저 이력에 넣는다.
     crate::session::recover_interrupted_turns(&session_file);
+    crate::session::repair_unanswered_tool_calls(&session_file);
     // 대화 이력 — 세션 파일에서 이 작업공간의 대화를 계속한다.
     let mut history: Vec<Value> = load_history(&session_file);
     let mut corrupt_session_notice = crate::session::take_corrupt_notice(&session_file);
@@ -575,6 +576,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             "event": { "message": crate::i18n::tr(&format!("훅 설정을 읽지 못했습니다 — 문법 오류로 무시됩니다: {err}"), &format!("Could not read the hook settings — ignored because of a syntax error: {err}")), "level": "warning" },
         }));
     }
+    if !hooks.unsupported_events().is_empty() {
+        let events = hooks.unsupported_events().join(", ");
+        renderer.ensure_started();
+        renderer.event(&json!({
+            "type": "userMessage",
+            "event": { "message": crate::i18n::tr(&format!("지원하지 않는 훅 이벤트라 실행되지 않습니다: {events}"), &format!("These hook events are not supported and will not run: {events}")), "level": "info" },
+        }));
+    }
     // 작업 폴더가 가져온 실행 항목(훅 · MCP 서버)은 승인한 것만 돌린다 (`BUG-002`).
     let mut exec_gate = crate::exec_gate::ExecGate::new();
     let journal_enabled = settings.raw_bool("contextStore.journal.enabled", true);
@@ -626,6 +635,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 첫 실제 LLM 턴 진입 시에만 1회 연결해 도구 브리지를 등록한다.
     let mut mcp_opt: Option<McpManager> = None;
     let mut mcp_defs: Vec<Value> = Vec::new();
+    // 모델에 광고한 MCP 함수 이름 → (서버, 서버가 알린 도구). 호출은 이 표에 있는 이름만 받는다.
+    let mut mcp_routes = McpRoutes::new();
     // 앱이 서버를 띄워 두는 실행: 목록이 바뀌면 다시 읽고, 못 쓰는 이유는 한 번씩만 알린다.
     if let Some(dir) = &args.host_mcp {
         crate::mcp_host::use_host(dir.clone());
@@ -1182,6 +1193,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         if trimmed_p.starts_with('/')
             && crate::claude_compat::expand_claude_command(&prompt, &cwd, None).is_none()
             && crate::slash::SlashCommandRegistry::new().parse_with_objective(&prompt).is_none()
+            && expand_skill_command(&prompt, &cwd, &settings).is_none()
         {
             let first_tok = trimmed_p.split_whitespace().next().unwrap_or("");
             if first_tok.len() > 1 && !first_tok[1..].contains('/') {
@@ -1218,6 +1230,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         if mcp_opt.is_none() || revision != mcp_revision {
             mcp_revision = revision;
             mcp_defs.clear();
+            mcp_routes.clear();
             mcp_retry.clear();
             let mut manager = McpManager::from_settings_and_workspace(&settings.raw, &cwd);
             // 작업 폴더가 정의한 서버는 띄우기 전에 승인을 받는다. 앱이 띄우는 실행에서는 앱이 받는다.
@@ -1272,7 +1285,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 match conn_res {
                     Ok(()) => {
                         if let Some(lc) = manager.lifecycles.get(&name) {
-                            add_mcp_server_tools(&mut executor, &mut mcp_defs, &name, &lc.tools);
+                            add_mcp_server_tools(&mut executor, &mut mcp_defs, &mut mcp_routes, &name, &lc.tools);
                         }
                     }
                     Err(e) if enabled && hosted => {
@@ -1341,7 +1354,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         Ok(()) => {
                             mcp_retry.forget(&name);
                             if let Some(lc) = manager.lifecycles.get(&name) {
-                                add_mcp_server_tools(&mut executor, &mut mcp_defs, &name, &lc.tools);
+                                add_mcp_server_tools(&mut executor, &mut mcp_defs, &mut mcp_routes, &name, &lc.tools);
                             }
                         }
                         Err(e) => {
@@ -1378,6 +1391,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 &format!("claude-command /{} ({})", cmd.name, cmd.source),
                 iterations,
             );
+            expanded
+        } else if let Some((name, expanded)) = expand_skill_command(&prompt, &cwd, &settings) {
+            journal.record(crate::journal::RULE, &format!("skill-command /{name}"), iterations);
             expanded
         } else {
             prompt
@@ -1901,6 +1917,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 tools::VisibilityMode::ReadOnly => 1,
                 tools::VisibilityMode::Full => 2,
             };
+            // 서버가 `tools/list_changed` 를 보냈으면 그 서버의 도구를 새 목록으로 바꾼다.
+            let relisted: Vec<(String, Vec<Value>)> = mcp
+                .lifecycles
+                .iter_mut()
+                .filter_map(|(name, lc)| lc.refresh_tools_if_changed().then(|| (name.clone(), lc.tools.clone())))
+                .collect();
+            for (server, tools) in relisted {
+                remove_mcp_server_tools(&mut mcp_defs, &mut mcp_routes, &server);
+                add_mcp_server_tools(&mut executor, &mut mcp_defs, &mut mcp_routes, &server, &tools);
+                cached_tools_entry = None;
+            }
             let (now_defs, now_routes) = skill_mcp_bridge(&mut executor, &cwd, &settings, &mcp_defs);
             if now_defs != skill_defs {
                 skill_defs = now_defs;
@@ -2861,6 +2888,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     );
                     continue;
                 }
+                // 응답 없는 호출을 남기면 이 대화의 다음 요청을 서버가 거절한다.
+                let stopped = "[Tool Loop] Stopped: this identical call was repeated too many times and was not run.";
+                for tc in &turn.tool_calls {
+                    history.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json!({ "ok": false, "error": stopped }).to_string(),
+                    }));
+                }
                 stop_reason = "tool-loop".to_string();
                 renderer.event(&json!({
                     "type": "userMessage",
@@ -3324,6 +3360,19 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }
                         val
                     });
+                    // postToolUse 훅 — 다른 도구와 같이 위임 호출 뒤에도 돈다(matcher 는 preToolUse 와 같은 이름).
+                    let mut post_aborted = false;
+                    if hooks.has_event(crate::hooks::POST_TOOL_USE) {
+                        let (ok, response) = match &tool_output {
+                            Ok(val) => (true, val.clone()),
+                            Err(msg) => (false, json!(msg)),
+                        };
+                        let vars = json!({ "tool": "delegate_task", "ok": ok, "input": input, "tool_response": response });
+                        let gate_ctx = gate_context(&settings, args, &cwd, &control_file);
+                        post_aborted = crate::exec_gate::run_hooks(&mut exec_gate, &mut renderer, &gate_ctx, &hooks, crate::hooks::POST_TOOL_USE, Some("delegate_task"), &vars, &cancel_rx, &mut queue, &cancel_tx)
+                            .await
+                            .aborted;
+                    }
                     match tool_output {
                         Ok(val) => {
                             history.push(json!({
@@ -3355,7 +3404,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                     // REL-H05: call_sub_agent 실행 도중 사용자가 중지했으면 같은 턴의 후속
                     // 도구 호출을 계속 실행하지 않고 즉시 중단한다.
-                    if *cancel_rx.borrow() {
+                    if post_aborted || *cancel_rx.borrow() {
                         let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
                         fill_missing_aborted_tool_responses(&mut history, &turn.tool_calls, "사용자가 실행을 중지했습니다.");
                         stop_reason = "aborted".to_string();
@@ -3760,21 +3809,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                     prefetched
                 } else if tc.name.starts_with("mcp_") && !skill_routes.contains_key(&tc.name) {
-                    // 서버 이름에 하이픈(`claude-live`)·언더바(`my_srv`)·대문자가 포함되거나 같은
-                    // 서버 안에 이름이 뭉개지는 도구(번호 붙음, BUG-105)가 있을 수 있어 첫 `_` 분할
-                    // 대신 `bridge_tool_names`(그 서버의 전체 목록)와 정확히 대조해 서버를 찾는다.
-                    let matched_lc = mcp
-                        .lifecycles
-                        .values()
-                        .find(|lc| crate::mcp::bridge_tool_names(&lc.name, &lc.tools).iter().any(|n| n == &tc.name))
-                        .or_else(|| {
-                            mcp.lifecycles.values().find(|lc| {
-                                let prefix = format!("mcp_{}_", crate::tools::to_snake_case(&lc.name));
-                                tc.name.starts_with(&prefix)
-                            })
-                        });
-                    match matched_lc {
-                        Some(lc) => {
+                    // 광고한 이름과 정확히 같은 것만 실행한다 — 접두사·접미사로 짐작하면 승인 카드와
+                    // 다른 도구가 실행된다.
+                    let matched = mcp_routes.get(&tc.name).and_then(|(server, tool)| {
+                        Some((mcp.lifecycles.get(server)?, tool["name"].as_str().unwrap_or("tool").to_string()))
+                    });
+                    match matched {
+                        Some((lc, tool_name)) => {
                             // BUG-111: 바쉬와 같은 모양 — 호출이 사용자 중지로 깨어났으면(아래
                             // "aborted" 결과 필드) 강제 종료 뒤 세션 복구를 기다리지 않고 그 자리에서
                             // 바로 "사용자가 실행을 중지했습니다" 로 턴을 닫는다.
@@ -3797,7 +3838,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 }
                             });
                             let out = with_wait_beat(
-                                crate::mcp::execute_bridge_tool_cancellable(&tc.name, &input, lc, &mut trace, iterations, &cancel_rx),
+                                crate::mcp::execute_bridge_tool_cancellable(&tool_name, &input, lc, &mut trace, iterations, &cancel_rx),
                                 &settings,
                                 &mut renderer,
                                 format!("MCP 도구 {} 응답을 기다리는 중", tc.name),
@@ -3834,7 +3875,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             out
                         }
                         None => tools::ToolOutcome::err(
-                            missing_mcp_tool(&tc.name, mcp.configs().iter().map(|c| c.name.as_str()), &[mcp_defs.as_slice(), &skill_defs].concat()),
+                            missing_mcp_tool(
+                                &tc.name,
+                                // 연결된 서버의 틀린 도구 이름은 "not ready" 가 아니라 이름 오류다.
+                                mcp.configs().iter().map(|c| c.name.as_str()).filter(|n| !mcp.lifecycles.get(*n).is_some_and(|lc| lc.is_ready())),
+                                &[mcp_defs.as_slice(), &skill_defs].concat(),
+                            ),
                             json!({}),
                         ),
                     }
@@ -4371,7 +4417,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     &hooks,
                     crate::hooks::POST_TOOL_USE,
                     Some(&tc.name),
-                    &json!({ "tool": tc.name, "ok": outcome.ok }),
+                    // 훅이 없으면 큰 입력·결과를 복제하지 않는다.
+                    &if hooks.has_event(crate::hooks::POST_TOOL_USE) { json!({ "tool": tc.name, "ok": outcome.ok, "input": input, "tool_response": outcome.result }) } else { Value::Null },
                     &cancel_rx,
                     &mut queue,
                     &cancel_tx,
@@ -5366,6 +5413,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     hooks = HookExecutor::load_with_settings(&cwd, &settings);
                     if let Some(mut mgr) = mcp_opt.take() {
                         let fresh = McpManager::from_settings_and_workspace(&settings.raw, &cwd);
+                        for name in mgr.retire_missing(&fresh) {
+                            remove_mcp_server_tools(&mut mcp_defs, &mut mcp_routes, &name);
+                            mcp_retry.forget(&name);
+                        }
                         let added = mgr.merge_from(&fresh);
                         if !added.is_empty() {
                             let hosted = crate::mcp_host::hosted();
@@ -5396,7 +5447,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                         mcp_retry.failed(name, mcp_turn + 1);
                                     } else if conn_res.is_ok() {
                                         if let Some(lc) = mgr.lifecycles.get(name) {
-                                            add_mcp_server_tools(&mut executor, &mut mcp_defs, name, &lc.tools);
+                                            add_mcp_server_tools(&mut executor, &mut mcp_defs, &mut mcp_routes, name, &lc.tools);
                                         }
                                     }
                                 }
@@ -5419,6 +5470,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 exec_gate.reload();
             }
             if session_changed {
+                crate::session::repair_unanswered_tool_calls(&session_file);
                 history = load_history(&session_file);
                 saved_cursor = history.len();
                 let refreshed_static = build_static_system_prompt(&cwd, &settings, args);
@@ -5467,12 +5519,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if config_changed || mcp_rev_changed {
                 executor = ToolExecutor::new(format!("session:{run_id}")).with_settings(settings.clone());
                 executor.register_plugin_tools(&cwd);
-                if let Some(mgr) = mcp_opt.as_ref() {
-                    for (name, lc) in &mgr.lifecycles {
-                        if lc.is_ready() {
-                            let _ = executor.register_mcp(name, &lc.tools);
-                        }
-                    }
+                for (name, (server, tool)) in &mcp_routes {
+                    executor.register_mcp_tool(name, server, tool);
                 }
                 let active_skills = tools::build_active_skill_index_cached(&cwd, Some(&settings));
                 skill_activation = crate::p11_runtime::SkillActivationRegistry::from_skills(active_skills.list());
@@ -6269,12 +6317,39 @@ fn skill_mcp_bridge(
     (defs, routes)
 }
 
-fn add_mcp_server_tools(executor: &mut tools::ToolExecutor, defs: &mut Vec<Value>, name: &str, tools: &[Value]) {
-    // 같은 서버 안에서 이름이 뭉개지는 도구가 있으면 번호로 구분한다(BUG-105).
-    for (nm, t) in crate::mcp::bridge_tool_names(name, tools).into_iter().zip(tools) {
-        defs.push(crate::mcp::bridge_definition_named(&nm, name, t));
+type McpRoutes = std::collections::HashMap<String, (String, Value)>;
+
+fn add_mcp_server_tools(executor: &mut tools::ToolExecutor, defs: &mut Vec<Value>, routes: &mut McpRoutes, server: &str, tools: &[Value]) {
+    // 같은 서버 안이든 서버 사이든 이름이 겹치면 번호로 구분한다(BUG-105).
+    let names = crate::mcp::bridge_tool_names_avoiding(|n| routes.contains_key(n), server, tools);
+    for (name, tool) in names.into_iter().zip(tools) {
+        defs.push(crate::mcp::bridge_definition_named(&name, server, tool));
+        executor.register_mcp_tool(&name, server, tool);
+        routes.insert(name, (server.to_string(), tool.clone()));
     }
-    let _ = executor.register_mcp(name, tools);
+}
+
+fn remove_mcp_server_tools(defs: &mut Vec<Value>, routes: &mut McpRoutes, server: &str) {
+    routes.retain(|_, (owner, _)| owner != server);
+    defs.retain(|d| d["function"]["name"].as_str().is_some_and(|name| routes.contains_key(name)));
+}
+
+/// `/<스킬 이름> 인자` — 내장 명령·사용자 명령이 아니면 같은 이름의 스킬 본문으로 전개한다.
+fn expand_skill_command(prompt: &str, cwd: &Path, settings: &Settings) -> Option<(String, String)> {
+    let rest = prompt.trim().strip_prefix('/')?;
+    let (token, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    if token.is_empty() || crate::slash::SlashCommandRegistry::new().parse_with_objective(prompt).is_some() {
+        return None;
+    }
+    let index = tools::build_active_skill_index_cached(cwd, Some(settings));
+    let skill = index.list().iter().find(|s| s.name.eq_ignore_ascii_case(token))?;
+    let body = crate::claude_compat::fill_command_arguments(&skill.body, args.trim());
+    let folder = Path::new(&skill.path).parent().filter(|_| Path::new(&skill.path).is_file());
+    let expanded = match folder {
+        Some(folder) => format!("Base directory for this skill: {}\n\n{body}", folder.display()),
+        None => body,
+    };
+    Some((skill.name.clone(), expanded))
 }
 
 /// MCP 서버 하나에 접속한다. 중지를 누르면 서버의 응답을 기다리지 않고 `McpError::Aborted` 를 돌려준다.
@@ -6322,7 +6397,7 @@ async fn connect_mcp(
 /// 틀린 것이라 쓸 수 있는 이름을 알려 준다.
 fn missing_mcp_tool<'a>(called: &str, servers: impl Iterator<Item = &'a str>, definitions: &[Value]) -> String {
     for server in servers {
-        if called.starts_with(&format!("mcp_{server}_")) {
+        if called.starts_with(&format!("mcp_{}_", crate::mcp::mcp_name_slug(server))) {
             return format!("mcp server not ready: {server}");
         }
     }
@@ -8125,7 +8200,12 @@ pub async fn run_subagent(
                                 executor.execute(&tc.name, &tc.input, cwd, settings.permission_mode)
                             }
                         };
-                        run_sub_agent_hooks(settings, &hooks, &project, cwd, crate::hooks::POST_TOOL_USE, &tc.name, json!({ "tool": tc.name, "ok": outcome.ok }), &cancel_rx).await;
+                        let post_vars = if hooks.has_event(crate::hooks::POST_TOOL_USE) {
+                            json!({ "tool": tc.name, "ok": outcome.ok, "input": tc.input, "tool_response": outcome.result })
+                        } else {
+                            Value::Null
+                        };
+                        run_sub_agent_hooks(settings, &hooks, &project, cwd, crate::hooks::POST_TOOL_USE, &tc.name, post_vars, &cancel_rx).await;
                         let content = if outcome.ok {
                             outcome.result.to_string()
                         } else {
@@ -8827,7 +8907,7 @@ pub(crate) fn format_active_skills_catalog(skills: &[crate::p11_runtime::SkillRe
 
     // plan/04 §3.3-4: `paths:` 조건부 스킬은 정적 시스템 프롬프트에서 제외하고 해당 파일 접근 시 지연 주입한다.
     let unscoped: Vec<&crate::p11_runtime::SkillRecord> =
-        skills.iter().filter(|sk| sk.paths.is_empty()).collect();
+        skills.iter().filter(|sk| sk.paths.is_empty() && !sk.disable_model_invocation).collect();
     if unscoped.is_empty() {
         return String::new();
     }
@@ -12753,6 +12833,27 @@ mod abort_watch_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_skill_the_model_may_not_call_stays_hidden_from_it_but_runs_as_a_slash_command() {
+        let dir = std::env::temp_dir().join(format!("cc-skill-cmd-{}", uuid::Uuid::new_v4()));
+        let skill = dir.join(".claude").join("skills").join("zz-ship-it");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: zz-ship-it\ndisable-model-invocation: true\n---\nShip $1 now.").unwrap();
+        let settings = Settings::default();
+
+        let mut index = tools::build_active_skill_index(&dir, Some(&settings));
+        assert!(!format_active_skills_catalog(index.list()).contains("zz-ship-it"));
+        index.retain_model_invocable();
+        assert!(!index.list().iter().any(|s| s.name == "zz-ship-it"));
+
+        let (name, text) = expand_skill_command("/ZZ-ship-it prod", &dir, &settings).expect("slash command");
+        assert_eq!(name, "zz-ship-it");
+        assert!(text.starts_with("Base directory for this skill: ") && text.ends_with("Ship prod now."), "{text}");
+        assert!(expand_skill_command("/status", &dir, &settings).is_none(), "내장 명령이 먼저다");
+        assert!(expand_skill_command("/zz-none", &dir, &settings).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn leftover_stop_signals_are_removed_and_other_messages_stay() {

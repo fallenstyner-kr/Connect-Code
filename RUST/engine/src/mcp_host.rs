@@ -1105,7 +1105,7 @@ impl McpHost {
         Some(reply)
     }
 
-    /// 연결됐던 서버 프로세스가 끝났으면 상태에 남긴다.
+    /// 연결됐던 서버 프로세스가 끝났으면 상태에 남긴다. 도구 목록이 바뀐 서버는 다시 받아 알린다.
     fn check_alive(&self) {
         // plan/06 §3.2(2026-12-05): `state` 잠금 안에서는 살펴볼 (이름, 매니저) 목록만 복제하고,
         // 서버별 `try_lock` + 프로세스 생존 검사는 잠금 밖에서 한다. 상태를 바꾸는 것은 다시 잠근
@@ -1116,6 +1116,22 @@ impl McpHost {
             .filter(|(_, e)| e.status == Status::Ready)
             .filter_map(|(name, e)| e.manager.clone().map(|m| (name.clone(), m)))
             .collect();
+        let mut relisted = false;
+        for (name, manager) in &ready {
+            let Ok(mut guard) = manager.try_lock() else { continue };
+            let Some(server) = guard.lifecycles.get_mut(name) else { continue };
+            if server.refresh_tools_if_changed() {
+                let tools = server.tools.clone();
+                drop(guard);
+                if let Some(entry) = lock(&self.state).servers.get_mut(name) {
+                    entry.tools = tools;
+                    relisted = true;
+                }
+            }
+        }
+        if relisted {
+            self.publish();
+        }
         let dead: Vec<(String, Arc<Mutex<McpManager>>)> = ready
             .into_iter()
             .filter(|(name, manager)| {

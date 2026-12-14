@@ -95,11 +95,21 @@ fn matcher_accepts(matcher: &str, tool: &str) -> bool {
     if matcher.is_empty() || matcher == "*" {
         return true;
     }
-    let names = [tool, claude_tool_alias(tool)];
+    let mut names = vec![tool.to_string(), claude_tool_alias(tool).to_string()];
+    names.extend(claude_mcp_names(tool));
     match compiled_matcher(matcher) {
         Some(re) => names.iter().any(|n| !n.is_empty() && re.is_match(n)),
         None => names.iter().any(|n| n.eq_ignore_ascii_case(matcher)),
     }
+}
+
+/// MCP 도구(`mcp_<server>_<tool>`)의 Claude Code 표기(`mcp__<server>__<tool>`) 후보. 서버와 도구 이름에도
+/// `_` 가 있을 수 있어 모든 자리에서 나눠 본다 — 더 넓게 맞는 쪽이라 차단 훅이 빠지지 않는다.
+fn claude_mcp_names(tool: &str) -> Vec<String> {
+    let Some(rest) = tool.strip_prefix("mcp_").filter(|r| !r.starts_with('_')) else {
+        return Vec::new();
+    };
+    rest.match_indices('_').map(|(i, _)| format!("mcp__{}__{}", &rest[..i], &rest[i + 1..])).collect()
 }
 
 /// matcher 정규식을 한 번만 컴파일해 둔다(plan2 P2-31) — 도구 호출마다 같은 식을 다시 컴파일하던 것을 없앤다.
@@ -321,6 +331,15 @@ impl HookExecutor {
         HookExecutor { hooks, parse_errors: Vec::new() }
     }
 
+    /// 설정에는 있지만 이 앱이 실행하지 않는 이벤트(`PreCompact`·`Notification` 등) — 경고 표시용.
+    pub fn unsupported_events(&self) -> Vec<&str> {
+        const KNOWN: [&str; 6] = [USER_PROMPT_SUBMIT, PRE_TOOL_USE, POST_TOOL_USE, SESSION_START, STOP, SESSION_END];
+        let mut events: Vec<&str> = self.hooks.iter().map(|h| h.event.as_str()).filter(|e| !KNOWN.contains(e)).collect();
+        events.sort_unstable();
+        events.dedup();
+        events
+    }
+
     /// 이 이벤트에 등록된 훅이 하나라도 있는가 — 훅이 없을 때 페이로드(큰 도구 입력 복제)를 만들지 않으려는 가드.
     pub fn has_event(&self, event: &str) -> bool {
         self.hooks.iter().any(|h| h.event == event)
@@ -527,17 +546,37 @@ fn git_bash() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Claude Code 규칙: `preToolUse` 훅이 종료 코드 2 로 끝나면 그 도구를 실행하지 않는다. 막는 이유를 돌려준다.
+/// Claude Code 규칙: `preToolUse` 훅이 종료 코드 2 로 끝나거나, 성공하며 거부 JSON 을 출력하면 그 도구를
+/// 실행하지 않는다. 막는 이유를 돌려준다. JSON 의 "allow" 는 받지 않는다 — 훅이 승인 카드를 건너뛰게 하지 않는다.
 pub fn blocking_reason(event: &str, result: &Value) -> Option<String> {
-    if event != PRE_TOOL_USE || result["exitCode"] != 2 {
+    if event != PRE_TOOL_USE {
         return None;
     }
-    let text = ["stderr", "stdout", "command"]
-        .iter()
-        .filter_map(|key| result[*key].as_str().map(str::trim))
-        .find(|s| !s.is_empty())
-        .unwrap_or("exit 2");
+    let text = match result["exitCode"].as_i64() {
+        Some(2) => ["stderr", "stdout", "command"]
+            .iter()
+            .filter_map(|key| result[*key].as_str().map(str::trim))
+            .find(|s| !s.is_empty())
+            .unwrap_or("exit 2")
+            .to_string(),
+        Some(0) => denial_in(result["stdout"].as_str()?)?,
+        _ => return None,
+    };
     Some(text.chars().take(2000).collect())
+}
+
+/// `{"hookSpecificOutput":{"permissionDecision":"deny",…}}` 또는 옛 `{"decision":"block","reason":…}`.
+fn denial_in(stdout: &str) -> Option<String> {
+    let out: Value = serde_json::from_str(stdout.trim()).ok()?;
+    let specific = &out["hookSpecificOutput"];
+    let reason = if specific["permissionDecision"] == "deny" {
+        &specific["permissionDecisionReason"]
+    } else if out["decision"] == "block" {
+        &out["reason"]
+    } else {
+        return None;
+    };
+    Some(reason.as_str().filter(|r| !r.trim().is_empty()).unwrap_or("denied by hook output").to_string())
 }
 
 /// 셸 해석 없이 그대로 넘길 수 있는 문자.
@@ -793,8 +832,14 @@ fn hook_env_value(raw: &str) -> String {
     cut
 }
 
-/// 훅 프로세스에 줄 환경 변수 — 컨텍스트 값은 이 길로만 전달된다.
+/// 훅 프로세스에 줄 환경 변수 — 컨텍스트 값은 이 길로만 전달된다. 도구 결과(`tool_response`)는 크고
+/// 파일 내용이 담겨 stdin 에만 싣는다.
 fn hook_env(event: &str, ctx: &Value) -> Vec<(String, String)> {
+    let mut ctx = ctx.clone();
+    if let Some(map) = ctx.as_object_mut() {
+        map.remove("tool_response");
+    }
+    let ctx = &ctx;
     let mut env = vec![
         ("CONNECT_HOOK_EVENT".to_string(), hook_env_value(event)),
         ("CONNECT_HOOK_CONTEXT".to_string(), hook_env_value(&ctx.to_string())),
@@ -1381,6 +1426,31 @@ pub fn todo_continuation(todos: &[Value]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_mcp_matchers_json_denials_and_unsupported_events() {
+        for matcher in ["mcp__fs__write_file", "mcp__fs__.*", "mcp__.*__write.*"] {
+            assert!(matcher_accepts(matcher, "mcp_fs_write_file"), "{matcher}");
+        }
+        assert!(!matcher_accepts("mcp__db__.*", "mcp_fs_write_file"));
+        assert!(!matcher_accepts("mcp__.*", "write_file"));
+
+        let run = |code: i64, stdout: &str| blocking_reason(PRE_TOOL_USE, &json!({ "exitCode": code, "stdout": stdout }));
+        let deny = r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"no"}}"#;
+        assert_eq!(run(0, deny).as_deref(), Some("no"));
+        assert_eq!(run(0, r#"{"decision":"block","reason":"stop"}"#).as_deref(), Some("stop"));
+        assert_eq!(run(0, r#"{"hookSpecificOutput":{"permissionDecision":"allow"}}"#), None);
+        assert_eq!(run(0, "plain log line"), None);
+        assert_eq!(run(1, deny), None);
+        assert_eq!(blocking_reason(POST_TOOL_USE, &json!({ "exitCode": 0, "stdout": deny })), None);
+
+        let env = hook_env(POST_TOOL_USE, &json!({ "tool": "read_file", "tool_response": "secret body" }));
+        assert!(env.iter().all(|(_, v)| !v.contains("secret body")), "{env:?}");
+
+        let hook = |event: &str| HookDef { event: event.into(), command: "x".into(), ..Default::default() };
+        let ex = HookExecutor::new(vec![hook(PRE_TOOL_USE), hook("PreCompact"), hook("PreCompact")]);
+        assert_eq!(ex.unsupported_events(), vec!["PreCompact"]);
+    }
+
     #[test]
     fn matcher_cache_keeps_matching_behavior_and_has_event_guards() {
         assert!(matcher_accepts("Bash|Write", "bash"));

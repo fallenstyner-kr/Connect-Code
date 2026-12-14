@@ -1878,7 +1878,13 @@ pub fn expand_claude_command(
         })?
         .clone();
 
-    let mut expanded = matched.body.clone();
+    let expanded = fill_command_arguments(&matched.body, args);
+    Some((matched, expanded))
+}
+
+/// 본문의 `$ARGUMENTS`·`$1…` 를 채운다. 자리 표시자가 없으면 인자를 뒤에 덧붙인다.
+pub(crate) fn fill_command_arguments(body: &str, args: &str) -> String {
+    let mut expanded = body.to_string();
     let has_placeholder = expanded.contains("$ARGUMENTS") || expanded.contains("$1");
     expanded = expanded.replace("$ARGUMENTS", args);
     for (idx, part) in args.split_whitespace().enumerate() {
@@ -1887,7 +1893,7 @@ pub fn expand_claude_command(
     if !has_placeholder && !args.is_empty() {
         expanded.push_str(&format!("\n\nArguments: {args}"));
     }
-    Some((matched, expanded))
+    expanded
 }
 
 impl ClaudeCompatSnapshot {

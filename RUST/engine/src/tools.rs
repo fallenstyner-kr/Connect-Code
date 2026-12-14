@@ -1486,6 +1486,11 @@ impl ToolExecutor {
         crate::mcp::register_bridge_tools(&mut self.registry, server, tools)
     }
 
+    /// 이름이 이미 정해진 MCP 도구 하나를 등록한다.
+    pub fn register_mcp_tool(&mut self, name: &str, server: &str, tool: &Value) -> bool {
+        self.registry.register(crate::mcp::bridge_spec_named(name, server, tool)).is_ok()
+    }
+
     /// 플러그인 도구 등록 — 원본 `createRuntimeEnvironment`:
     /// `PluginLoader().load(settings.integrations.plugins.paths)` → `createPluginTools` → registerTool.
     /// 설정 경로 목록을 순회하며 manifest 를 찾고, 도구 스펙을 레지스트리에 올리고,
@@ -2974,7 +2979,8 @@ fn execute_with_options(
             // → generated(promoted) → skills.disabled 필터 → 검색.
             let query = input["query"].as_str().unwrap_or("");
             let name = input["name"].as_str().unwrap_or("");
-            let index = build_active_skill_index(cwd, settings);
+            let mut index = build_active_skill_index(cwd, settings);
+            index.retain_model_invocable();
             let r = index.search_input(name, query, input["limit"].as_u64().map(|l| l as usize));
             ToolOutcome::ok(
                 format!("skill lookup ok — {}", r["total"].as_u64().unwrap_or(0)),
@@ -2985,7 +2991,8 @@ fn execute_with_options(
         "skill" => {
             let action = input["action"].as_str().unwrap_or("list");
             let sname = input["name"].as_str().unwrap_or("");
-            let index = build_active_skill_index(cwd, settings);
+            let mut index = build_active_skill_index(cwd, settings);
+            index.retain_model_invocable();
             if action == "list" && !index.list().is_empty() {
                 // 8차 QA(S-RT-03, 2026-12-04): `skill_tool(..., {action:"list"})`는 배열을
                 // 그대로 돌려준다(`Value::Array`, 객체가 아니다) — `combined.get_mut("skills")`

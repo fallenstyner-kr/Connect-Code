@@ -3494,3 +3494,40 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 
 - 위의 2026-12-14 변경(스킬 MCP 도구 등록 · 스킬 창 · Claude 형식 훅 · 전수 점검 결함 19건)을 담은 패치 버전.
 - `Cargo.toml`/`Cargo.lock`, VS Code `package.json`·`src/version.ts`, VS2022 매니페스트·`AssemblyInfo.cs`·`ConnectCodePackage.cs`.
+
+## 2026-12-14 — 메인 하네스·스킬·훅·MCP 전수 점검 결함 수정 (버전 1.3.2 유지)
+
+사용자 승인: "P1~P3 전부". `UserPromptSubmit` 훅이 종료 코드 2 여도 막지 않는 것은 "지금대로 두기"로 바꾸지 않았다.
+
+**MCP 호출**
+- 틀린 도구 이름이 접미사·접두사 짐작으로 **다른 도구를 실행**하던 것(`mcp_fs_overwrite` → `write`). 광고한 이름과
+  정확히 같은 것만 실행하고, 아니면 쓸 수 있는 이름을 알려 준다. 서버가 달라도 이름이 겹치면 번호를 붙인다.
+- 서버가 보낸 `ping` 을 우리 요청의 응답으로 읽어 결과가 `null` 이 되던 것. 서버 요청에는 답한다.
+- SSE 응답에서 뒤따라온 알림을 결과로 읽던 것. 요청 id 의 응답 이벤트를 고른다.
+- HTTP 세션 만료(404) 뒤 계속 실패하던 것. 다시 초기화하고 한 번 재시도한다.
+- 같은 답이 `content` 와 `raw` 로 두 번 모델에 들어가던 것. `raw` 를 없애고 글(리소스 글 포함)은 `content` 하나,
+  글이 아닌 블록은 종류만(`omitted`), `structuredContent` 는 글과 다를 때만 싣는다.
+- 상주 실행에서 끄거나 지운 서버가 계속 연결돼 있던 것. `tools/list_changed` 를 무시하던 것(stdio · HTTP 응답에
+  실려 온 것 · 앱 호스트).
+
+**대화 루프**
+- 도구 반복으로 멈춘 실행이 응답 없는 `tool_calls` 를 저장해 다음 요청이 서버에 거절될 수 있던 것. 멈출 때
+  응답을 채우고, 이미 저장된 대화는 열 때 고친다(`session::repair_unanswered_tool_calls`).
+
+**훅**
+- `preToolUse` 의 거부 JSON(`permissionDecision: "deny"` · `decision: "block"`)을 무시하던 것. "allow" 는 받지 않는다.
+- `mcp__server__tool` matcher 가 MCP 도구에 맞지 않던 것.
+- `PostToolUse` 에 도구 입력·결과가 없던 것. 결과(`tool_response`)는 stdin 에만 싣는다.
+- `call_sub_agent` 뒤에 `postToolUse` 가 돌지 않던 것.
+- 지원하지 않는 이벤트(`PreCompact` 등)를 말없이 버리던 것 — 안내를 낸다.
+
+**스킬**
+- `disable-model-invocation: true` 를 무시하던 것. `/스킬이름 인자` 가 "알 수 없는 명령"이던 것(내장 명령 →
+  `.claude/commands` → 스킬 순).
+- 시험만 부르던 `skill::SkillStore` · `lookup_tool` 삭제.
+
+- **검증**: `cargo test --workspace` 1,592 통과 / 2 실패(`exec_gate` 시간 의존 시험, 수정 전부터). 하네스 58/58.
+  `dist/` 재빌드 뒤 CLI + 모의 모델 + 모의 MCP(stdio · HTTP) 재현 시나리오 15개 통과.
+  데스크톱 창(CDP)에서 MCP 호출 · `/스킬이름` · 모델에 숨김 · 정상 종료도 통과.
+- **확인 안 함**: 실제 LLM · 실제 MCP 서버, VS Code·VS2022 화면, Windows 외. `call_sub_agent` 의
+  `postToolUse` 와 상주 실행의 서버 끄기는 실행 시나리오가 아니라 코드·단위 시험으로만 확인.

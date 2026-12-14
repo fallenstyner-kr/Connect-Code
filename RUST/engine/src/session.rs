@@ -514,6 +514,36 @@ fn close_tool_calls(messages: Vec<Value>, unknown_reason: Option<&str>) -> Vec<V
     out
 }
 
+/// 결과가 빠진 도구 호출이 남은 활성 대화를 고쳐 저장한다 — 그대로 이어 보내면 서버가 이후 요청을 모두
+/// 거절한다(1.3.2 까지는 도구 반복으로 멈춘 실행이 이런 대화를 남겼다). 온전한 대화는 건드리지 않는다.
+pub fn repair_unanswered_tool_calls(session_file: &Path) -> bool {
+    if any_turn_in_flight(session_file) {
+        return false;
+    }
+    let mut store = read_store(session_file);
+    let Some(idx) = active_index(&store) else {
+        return false;
+    };
+    let conv = &mut store["conversations"][idx];
+    let Some(msgs) = conv["messages"].as_array().cloned() else {
+        return false;
+    };
+    let reason = crate::i18n::tr(
+        "이 호출의 결과가 저장되지 않았습니다. 다시 실행하기 전에 상태를 확인하세요.",
+        "The result of this call was not saved. Check the state before running it again.",
+    );
+    let closed = close_tool_calls(msgs.clone(), Some(&reason));
+    if !closed.iter().any(|m| m["role"] == "tool" && !msgs.contains(m)) {
+        return false;
+    }
+    conv["messages"] = Value::Array(closed);
+    if write_store(session_file, &store).is_err() {
+        return false;
+    }
+    let _ = mirror_to_original(session_file);
+    true
+}
+
 /// 끊기기 전에 시작한 도구들 — 복원 화면에는 도구 카드가 없으므로 글로 남긴다.
 fn started_tools(messages: &[Value]) -> Vec<String> {
     let calls = messages.iter().filter_map(|m| m["tool_calls"].as_array()).flatten();
@@ -1770,6 +1800,27 @@ mod tests {
 
     /// 39차 QA BUG-007 — 강제 종료로 답 없이 남은 차례(지시 · 도구 호출 · 결과로 끝남)를 `[중단됨]` 답으로
     /// 닫는다. 끝난 대화와 다른 프로세스가 실행 중인 대화(흔적 파일)는 건드리지 않는다.
+    #[test]
+    fn unanswered_tool_calls_in_the_middle_of_a_saved_conversation_are_closed_once() {
+        let call = json!({ "id": "c1", "type": "function", "function": { "name": "read_file", "arguments": "{}" } });
+        let dir = std::env::temp_dir().join(format!("cc-unanswered-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let messages = json!([
+            { "role": "user", "content": "a" },
+            { "role": "assistant", "content": "", "tool_calls": [call] },
+            { "role": "user", "content": "b" },
+            { "role": "assistant", "content": "done" },
+        ]);
+        std::fs::write(&file, json!({ "conversations": [{ "messages": messages }] }).to_string()).unwrap();
+        assert!(repair_unanswered_tool_calls(&file));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let msgs = saved["conversations"][0]["messages"].as_array().unwrap();
+        assert_eq!((msgs.len(), msgs[2]["tool_call_id"].as_str(), msgs[3]["content"].as_str()), (5, Some("c1"), Some("b")));
+        assert!(!repair_unanswered_tool_calls(&file), "온전한 대화는 다시 쓰지 않는다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn unfinished_turns_left_by_a_crash_are_closed_once() {
         let call = json!({ "id": "c1", "type": "function", "function": { "name": "write_file", "arguments": "{}" } });

@@ -6,7 +6,7 @@
 //! - **SkillLoader / SkillIndex** (C13) — SKILL.md 파싱(frontmatter + 본문 절단) + 검색 인덱스.
 //!
 //! 원본의 async 대기·파일락·네트워크는 재구현하지 않는다 — 순수·결정적 핵심만.
-//! 기존 `p8_context::sha256_hex`·`skill::SkillStore` 재사용.
+//! 기존 `p8_context::sha256_hex` 재사용.
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -399,6 +399,9 @@ pub struct SkillRecord {
     /// 시스템 프롬프트에 노출되고, 패턴이 있으면 파일 도구가 일치 경로에 접근할 때 지연 활성화된다.
     #[serde(default)]
     pub paths: Vec<String>,
+    /// frontmatter `disable-model-invocation: true` — 사용자가 `/이름` 으로만 부른다. 모델에는 알리지 않는다.
+    #[serde(default)]
+    pub disable_model_invocation: bool,
 }
 
 /// 본문 상한 — 원본 `MAX_BODY_BYTES`(16KB).
@@ -474,6 +477,7 @@ fn parse_skill_uncached(raw: &str, file: &str) -> Option<SkillRecord> {
     let mut description = String::new();
     let mut mcp: Option<crate::p15_mcp_skill::SkillMcpConfig> = None;
     let mut paths: Vec<String> = Vec::new();
+    let mut disable_model_invocation = false;
     let mut body_start = 0;
     if lines.first().map(|l| l.trim() == "---").unwrap_or(false) {
         if let Some(end) = lines[1..].iter().position(|l| l.trim() == "---") {
@@ -560,6 +564,7 @@ fn parse_skill_uncached(raw: &str, file: &str) -> Option<SkillRecord> {
                                 continue;
                             }
                         }
+                        "disable-model-invocation" => disable_model_invocation = unquote_yaml_scalar(v).eq_ignore_ascii_case("true"),
                         // 원본: `mcp:` 는 값이 없을 때만 인접 들여쓰기 블록을 모아 넘긴다.
                         "mcp" if v.is_empty() => {
                             let mut block: Vec<&str> = Vec::new();
@@ -628,6 +633,7 @@ fn parse_skill_uncached(raw: &str, file: &str) -> Option<SkillRecord> {
         triggers,
         required_tools,
         paths,
+        disable_model_invocation,
     })
 }
 
@@ -778,6 +784,11 @@ impl SkillIndex {
             .retain(|s| !lowered.contains(&s.name.trim().to_lowercase()));
     }
 
+    /// 모델에게 보여 줄 것만 남긴다(`disable-model-invocation` 제외).
+    pub fn retain_model_invocable(&mut self) {
+        self.skills.retain(|s| !s.disable_model_invocation);
+    }
+
     /// 검색 — 원본 `SkillIndex.search` 규칙: 이름 일치 ×3, 설명 ×2, 본문 ×1 가중치.
     /// 0점 초과만, 내림차순.
     pub fn search(&self, query: &str, limit: usize) -> Vec<&SkillRecord> {
@@ -880,6 +891,7 @@ impl SkillIndex {
                 triggers: Vec::new(),
                 required_tools: Vec::new(),
                 paths: Vec::new(),
+                disable_model_invocation: false,
             });
             added += 1;
         }
@@ -902,7 +914,7 @@ impl SkillActivationRegistry {
     pub fn from_skills(skills: &[SkillRecord]) -> Self {
         let mut scoped = Vec::new();
         for sk in skills {
-            if sk.paths.is_empty() {
+            if sk.paths.is_empty() || sk.disable_model_invocation {
                 continue;
             }
             let mut builder = globset::GlobSetBuilder::new();
