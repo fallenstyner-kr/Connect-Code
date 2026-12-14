@@ -283,7 +283,9 @@ pub fn save_registry(cwd: &Path, reg: &AddonRegistryFile) -> Result<(), String> 
     }
     let body = serde_json::to_string_pretty(reg)
         .map_err(|e| format!("failed to serialize registry: {e}"))?;
-    std::fs::write(&path, body).map_err(|e| format!("failed to write registry: {e}"))
+    crate::storage::atomic_write(&path, body.as_bytes()).map_err(|e| format!("failed to write registry: {e}"))?;
+    crate::tools::invalidate_skill_index_cache();
+    Ok(())
 }
 
 /// 외부 경로의 Claude Code 애드온 폴더, `.mcp.json` 파일, 또는 `SKILL.md` / 스킬 디렉터리를 등록한다.
@@ -753,12 +755,11 @@ pub fn discover_claude_mcp_servers_scoped(
         let ws_origin = addon.from_workspace_origin;
         for mcp_path in &addon.mcp_config_paths {
             let p = Path::new(mcp_path);
-            let p_root = p.parent().unwrap_or(root);
             if let Ok(raw) = std::fs::read_to_string(p) {
                 push_unique(mark_ws(
                     parse_claude_mcp_json(
                         &raw,
-                        Some(p_root),
+                        Some(root),
                         cwd,
                         p,
                         &format!("addon:{}", addon.name),
@@ -920,7 +921,8 @@ pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeA
             } else {
                 for rel in extract_string_or_array(Some(ms)) {
                     let mcp_p = base.join(&rel);
-                    if mcp_p.is_file() {
+                    // 매니페스트가 `../` 로 애드온 밖의 파일을 가리키면 읽지 않는다.
+                    if crate::workspace_guard::is_within_workspace(base, &mcp_p) && mcp_p.is_file() {
                         extra_mcp_paths.push(mcp_p.clone());
                         if let Ok(raw) = std::fs::read_to_string(&mcp_p) {
                             for e in parse_claude_mcp_json(&raw, Some(base), cwd, &mcp_p, "addon") {
@@ -1710,7 +1712,11 @@ fn collect_skills_from_dir(dir: &Path, out: &mut Vec<SkillRecord>, depth: usize)
 
 /// Claude Code 커스텀 슬래시 커맨드(`.claude/commands/*.md`, 플러그인 `commands/*.md`) 탐색.
 pub fn discover_claude_commands(cwd: &Path, home_dir: Option<&Path>) -> Vec<ClaudeCommandRecord> {
-    let effective_home = home_dir.map(PathBuf::from).or_else(user_home_dir);
+    discover_claude_commands_scoped(cwd, home_dir, true)
+}
+
+fn discover_claude_commands_scoped(cwd: &Path, home_dir: Option<&Path>, include_global_home: bool) -> Vec<ClaudeCommandRecord> {
+    let effective_home = include_global_home.then(|| home_dir.map(PathBuf::from).or_else(user_home_dir)).flatten();
     let mut commands: Vec<ClaudeCommandRecord> = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
@@ -1732,7 +1738,7 @@ pub fn discover_claude_commands(cwd: &Path, home_dir: Option<&Path>) -> Vec<Clau
     collect_from(&cwd.join(".claude").join("commands"), "workspace-.claude/commands", None);
 
     // 2. 애드온/플러그인 `commands/`.
-    let addons = discover_claude_addons(cwd, effective_home.as_deref());
+    let addons = discover_claude_addons_scoped(cwd, effective_home.as_deref(), include_global_home);
     for addon in &addons {
         for cdir in &addon.commands_dirs {
             collect_from(
@@ -1846,7 +1852,11 @@ pub fn expand_claude_command(
     prompt: &str,
     cwd: &Path,
     home_dir: Option<&Path>,
+    settings: &Value,
 ) -> Option<(ClaudeCommandRecord, String)> {
+    if settings.pointer("/integrations/claudeCompat/enabled").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
     let trimmed = prompt.trim();
     let rest = trimmed.strip_prefix('/')?;
     if rest.is_empty() {
@@ -1859,7 +1869,9 @@ pub fn expand_claude_command(
     if cmd_token.is_empty() {
         return None;
     }
-    let commands = discover_claude_commands(cwd, home_dir);
+    // 전역 `~/.claude` 는 스킬·플러그인과 같이 켠 경우에만(홈을 직접 준 호출은 그 홈을 본다).
+    let include_global = home_dir.is_some() || auto_load_global_claude_plugins(settings);
+    let commands = discover_claude_commands_scoped(cwd, home_dir, include_global);
     // 정확 일치 우선; 플러그인 접두 `<plugin>:<cmd>` 의 짧은 이름 `<cmd>` 도 유일하면 허용.
     let matched = commands
         .iter()
@@ -1884,16 +1896,35 @@ pub fn expand_claude_command(
 
 /// 본문의 `$ARGUMENTS`·`$1…` 를 채운다. 자리 표시자가 없으면 인자를 뒤에 덧붙인다.
 pub(crate) fn fill_command_arguments(body: &str, args: &str) -> String {
-    let mut expanded = body.to_string();
-    let has_placeholder = expanded.contains("$ARGUMENTS") || expanded.contains("$1");
-    expanded = expanded.replace("$ARGUMENTS", args);
-    for (idx, part) in args.split_whitespace().enumerate() {
-        expanded = expanded.replace(&format!("${}", idx + 1), part);
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    // 본문을 한 번만 훑는다 — `$10` 을 `$1` 로 자르거나, 채워 넣은 인자 속 `$2` 를 다시 바꾸지 않는다.
+    let (mut out, mut rest, mut has_placeholder) = (String::new(), body, false);
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        if let Some(after) = tail.strip_prefix("ARGUMENTS") {
+            out.push_str(args);
+            has_placeholder = true;
+            rest = after;
+            continue;
+        }
+        let digits = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let number = &tail[..digits];
+        has_placeholder |= number == "1";
+        match number.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|n| parts.get(n)) {
+            Some(part) => out.push_str(part),
+            None => {
+                out.push('$');
+                out.push_str(number);
+            }
+        }
+        rest = &tail[digits..];
     }
+    out.push_str(rest);
     if !has_placeholder && !args.is_empty() {
-        expanded.push_str(&format!("\n\nArguments: {args}"));
+        out.push_str(&format!("\n\nArguments: {args}"));
     }
-    expanded
+    out
 }
 
 impl ClaudeCompatSnapshot {
@@ -2359,11 +2390,14 @@ mod tests {
         assert!(snap.commands.iter().any(|c| c.name == "demo-addon:audit"));
 
         // Expand command by full name and short name
-        let (cmd, expanded) = expand_claude_command("/demo-addon:audit src/main.rs", &ws, Some(&home)).unwrap();
+        let off = serde_json::json!({ "integrations": { "claudeCompat": { "enabled": false } } });
+        assert!(expand_claude_command("/audit src/lib.rs", &ws, Some(&home), &off).is_none(), "claudeCompat off");
+        assert_eq!(fill_command_arguments("$1 $10 $100 $2", "a $1"), "a $10 $100 $1");
+        let (cmd, expanded) = expand_claude_command("/demo-addon:audit src/main.rs", &ws, Some(&home), &Value::Null).unwrap();
         assert_eq!(cmd.name, "demo-addon:audit");
         assert_eq!(expanded, "Audit target: src/main.rs");
 
-        let (_cmd2, expanded2) = expand_claude_command("/audit src/lib.rs", &ws, Some(&home)).unwrap();
+        let (_cmd2, expanded2) = expand_claude_command("/audit src/lib.rs", &ws, Some(&home), &Value::Null).unwrap();
         assert_eq!(expanded2, "Audit target: src/lib.rs");
 
         let _ = std::fs::remove_dir_all(&ws);

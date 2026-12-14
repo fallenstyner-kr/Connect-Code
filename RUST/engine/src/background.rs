@@ -84,19 +84,6 @@ impl Default for CancellationRegistry {
 pub struct BackgroundTaskQueue {
     pub store: WorkerTaskStore,
     pub cancellations: CancellationRegistry,
-    /// 워커 생존 감시 — 원본 `WorkerHeartbeat`. 워커는 실행 내내 하트비트를 갱신하고
-    /// 끝나면 등록을 지운다. 임계 시간을 넘기면 stale(죽은 것)로 본다.
-    /// 스레드가 같이 쓰므로 잠금으로 감싼다.
-    pub heartbeats: std::sync::Arc<std::sync::Mutex<crate::worker_heartbeat::WorkerHeartbeats>>,
-}
-
-/// 원본 `backgroundTasks.staleTimeoutMs` 기본값 (30분).
-const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(1800);
-
-fn heartbeats() -> std::sync::Arc<std::sync::Mutex<crate::worker_heartbeat::WorkerHeartbeats>> {
-    std::sync::Arc::new(std::sync::Mutex::new(
-        crate::worker_heartbeat::WorkerHeartbeats::new(STALE_AFTER),
-    ))
 }
 
 impl BackgroundTaskQueue {
@@ -104,7 +91,6 @@ impl BackgroundTaskQueue {
         BackgroundTaskQueue {
             store: WorkerTaskStore::new(workspace),
             cancellations: CancellationRegistry::new(),
-            heartbeats: heartbeats(),
         }
     }
 
@@ -112,7 +98,6 @@ impl BackgroundTaskQueue {
         BackgroundTaskQueue {
             store: WorkerTaskStore::load(workspace),
             cancellations: CancellationRegistry::new(),
-            heartbeats: heartbeats(),
         }
     }
 
@@ -126,7 +111,6 @@ impl BackgroundTaskQueue {
           + 'static,
     {
         let flag = self.cancellations.register(id);
-        self.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).beat(id);
         // 저장소 상태 running.
         if let Some(t) = self.store.tasks.iter_mut().find(|t| &t.id == id) {
             t.status = RUNNING.into();
@@ -135,7 +119,6 @@ impl BackgroundTaskQueue {
         let workspace = self.store.workspace.clone();
         let id_owned = id.to_string();
         let prompt_owned = prompt.to_string();
-        let heartbeats = self.heartbeats.clone();
         std::thread::spawn(move || {
             let cancelled = flag.clone();
             let outputs = runner(id_owned.clone(), prompt_owned, cancelled.clone());
@@ -151,8 +134,6 @@ impl BackgroundTaskQueue {
                 }
                 store.save();
             });
-            // 워커가 끝났다 — 생존 감시 대상에서 뺀다.
-            heartbeats.lock().unwrap_or_else(|e| e.into_inner()).remove(&id_owned);
         });
         id.to_string()
     }
@@ -165,15 +146,8 @@ impl BackgroundTaskQueue {
                 "title": t.title,
                 "status": t.status,
                 "output": t.output,
-                "stale": self.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).is_stale(id),
             })
         })
-    }
-
-    /// 워커 생존 보고 — 원본 하트비트. 워커가 일을 진행할 때마다 불러야 하며,
-    /// 이를 안 부른 워커는 `STALE_AFTER` 뒤에 stale 로 잡힌다.
-    pub fn beat(&mut self, id: &str) {
-        self.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).beat(id);
     }
 
     /// `id` 취소 — `background_cancel`. 실행 중이면 플래그, 이미 종료면 상태만.
@@ -609,30 +583,6 @@ mod tests {
         let s = WorkerTaskStore::load(&dir);
         let t = s.get(&id).unwrap();
         assert_eq!(t.output, vec!["step1".to_string(), "step2".to_string()]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 배선 검증 — spawn 은 하트비트를 등록하고 완료 시 해제한다 (`background_output` 가 stale 을 실어 보낸다).
-    #[test]
-    fn spawn_registers_and_releases_heartbeat() {
-        let dir = std::env::temp_dir().join(format!("connect-hb-{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(&dir);
-        let mut q = BackgroundTaskQueue::new(&dir);
-        let id = q.store.create("hb task", "p");
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        q.spawn(&id, "p", move |_id, _p, _c| {
-            let _ = rx.recv();
-            vec![]
-        });
-        assert!(q.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).len() == 1, "spawn must register a heartbeat");
-        assert!(!q.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).is_stale(&id));
-        // 하트비트 갱신 — stale 아님.
-        q.beat(&id);
-        assert!(q.status_of(&id).unwrap()["stale"] == json!(false));
-        // 워커가 끝나면 감시에서 빠진다.
-        tx.send(()).unwrap();
-        assert!(wait_status(&dir, &id, COMPLETED), "not completed");
-        assert_eq!(q.heartbeats.lock().unwrap_or_else(|e| e.into_inner()).len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

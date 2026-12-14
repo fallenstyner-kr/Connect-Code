@@ -68,7 +68,6 @@ pub mod tool_name;
 pub mod permissions;
 mod shell_parse;
 pub mod plan;
-pub mod plan_graph;
 pub mod plugin;
 #[cfg(windows)]
 pub mod process_tree;
@@ -101,7 +100,6 @@ pub mod session_view;
 pub mod vscode_secret_store;
 pub mod workspace_guard;
 pub mod env_vars;
-pub mod worker_heartbeat;
 pub mod xlsx;
 
 // 계약 표 정본 — 엔진 public surface 에서 재export (세 호스트가 이 표를 기준으로 시험한다).

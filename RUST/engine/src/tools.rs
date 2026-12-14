@@ -1127,11 +1127,13 @@ pub fn partition_tool_calls(calls: &[(String, Value)]) -> Vec<ExecutionBatch> {
     while i < calls.len() {
         let (name, input) = &calls[i];
         if classify_tool_concurrency(name, input) == ToolConcurrency::SafeReadOnly {
+            // 하위 에이전트 호출은 자기들끼리만 묶는다 — 함께 사전 실행되므로 앞의 읽기 도구를 앞지르지 않게.
+            let sub_agent = name == "call_sub_agent";
             let mut group = vec![i];
             let mut j = i + 1;
             while j < calls.len() {
                 let (n2, in2) = &calls[j];
-                if classify_tool_concurrency(n2, in2) == ToolConcurrency::SafeReadOnly {
+                if (n2 == "call_sub_agent") == sub_agent && classify_tool_concurrency(n2, in2) == ToolConcurrency::SafeReadOnly {
                     group.push(j);
                     j += 1;
                 } else {
@@ -1488,6 +1490,11 @@ impl ToolExecutor {
 
     /// 이름이 이미 정해진 MCP 도구 하나를 등록한다.
     pub fn register_mcp_tool(&mut self, name: &str, server: &str, tool: &Value) -> bool {
+        // 목록이 바뀐 서버가 같은 이름을 다시 등록하면 새 정의로 바꾼다.
+        let key = normalize_tool_name(name);
+        if self.registry.tools.get(&key).is_some_and(|spec| spec.permission == "mcp") {
+            self.registry.tools.remove(&key);
+        }
         self.registry.register(crate::mcp::bridge_spec_named(name, server, tool)).is_ok()
     }
 
@@ -2876,7 +2883,7 @@ fn execute_with_options(
             )
         }
         "skill_mcp_list" | "skill_mcp_start" | "skill_mcp_stop" | "skill_mcp_call" => {
-            // G-04 (p5) — 원본 파이프라인: SkillLoader → SkillRecord.mcp → SkillIndex
+            // G-04 (p5) — 원본 파이프라인: SKILL.md → SkillRecord.mcp → SkillIndex
             // → SkillMcpManager → 도구. 매니저는 원본처럼 생명주기 동안 살아있다.
             // 입력 키는 snake_case 로 정규화되므로 두 형태 다 읽는다.
             let skill = input["skill_name"]
@@ -2892,7 +2899,7 @@ fn execute_with_options(
             mgr.sync_from_index(&index);
             // 시작할 때는 지금 스킬 파일의 설정을 쓴다 — 승인한 내용과 실행하는 내용이 같아야 한다.
             if name == "skill_mcp_start" {
-                if let Some(config) = index.list().iter().find(|r| r.name == skill).and_then(|r| r.mcp.clone()) {
+                if let Some(config) = index.list().iter().find(|r| r.name == skill).and_then(|r| r.model_mcp().cloned()) {
                     mgr.register(skill, config);
                 }
             }
@@ -2993,12 +3000,13 @@ fn execute_with_options(
             let sname = input["name"].as_str().unwrap_or("");
             let mut index = build_active_skill_index(cwd, settings);
             index.retain_model_invocable();
-            if action == "list" && !index.list().is_empty() {
+            let gstack = crate::skill::GstackLoader::new(cwd).without(&disabled_skill_names(settings));
+            if action == "list" {
                 // 8차 QA(S-RT-03, 2026-12-04): `skill_tool(..., {action:"list"})`는 배열을
                 // 그대로 돌려준다(`Value::Array`, 객체가 아니다) — `combined.get_mut("skills")`
                 // 는 배열엔 문자열 키가 없어 항상 `None`이라, 매번 else 분기로 떨어져 Gstack
                 // 스킬 목록 전체를 버리고 워크스페이스 스킬만 남겼다. 배열로 바로 합친다.
-                let (_, gstack_result, _) = crate::skill::skill_tool(&crate::skill::GstackLoader::new(cwd), input);
+                let (_, gstack_result, _) = crate::skill::skill_tool(&gstack, input);
                 let mut all: Vec<Value> = gstack_result.as_array().cloned().unwrap_or_default();
                 all.extend(index.list().iter().map(|s| json!({ "name": s.name, "description": s.description, "path": s.path })));
                 let count = all.len();
@@ -3008,7 +3016,7 @@ fn execute_with_options(
                 if r["total"].as_u64().unwrap_or(0) > 0 {
                     ToolOutcome::ok(format!("loaded skill: {sname}"), r["matches"][0].clone())
                 } else {
-                    let (ok, result, message) = crate::skill::skill_tool(&crate::skill::GstackLoader::new(cwd), input);
+                    let (ok, result, message) = crate::skill::skill_tool(&gstack, input);
                     if ok {
                         ToolOutcome::ok(message, result)
                     } else {
@@ -3016,7 +3024,7 @@ fn execute_with_options(
                     }
                 }
             } else {
-                let (ok, result, message) = crate::skill::skill_tool(&crate::skill::GstackLoader::new(cwd), input);
+                let (ok, result, message) = crate::skill::skill_tool(&gstack, input);
                 if ok {
                     ToolOutcome::ok(message, result)
                 } else {
@@ -3060,6 +3068,11 @@ fn stat_stamp(path: &Path) -> (Option<u128>, u64) {
     }
 }
 
+/// 스킬을 찾을 때 들어가지 않는 폴더 — 로더와 캐시 지문이 같은 목록을 써야 지문이 로더를 따라간다.
+fn skips_skill_dir(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| matches!(n.to_string_lossy().as_ref(), ".git" | "target" | "node_modules"))
+}
+
 /// 디렉터리 자체의 `mtime` + 최대 depth 2 하위 디렉터리 및 `SKILL.md` 파일의 `stat` 지문을 모은다.
 /// Windows NTFS 는 하위 파일 수정 시 상위 디렉터리 mtime 을 올리지 않으므로 `SKILL.md` stat 을 함께 본다.
 fn collect_skill_root_stamps(root: &Path, depth: usize, out: &mut Vec<(PathBuf, Option<u128>, u64)>) {
@@ -3080,39 +3093,29 @@ fn collect_skill_root_stamps(root: &Path, depth: usize, out: &mut Vec<(PathBuf, 
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
     out.push((root.to_path_buf(), m, entries.len() as u64));
+    // 로더가 링크·정션을 따라가므로 지문도 따라간다(순환은 depth 가 막는다). 매니페스트(.json)도 본다.
     for p in entries {
-        if is_symlink_or_junction(&p) {
-            continue;
-        }
         if p.is_file() {
             let is_skill_md = p
                 .file_name()
                 .map(|n| {
-                    let s = n.to_string_lossy();
-                    s.eq_ignore_ascii_case("SKILL.md") || s.ends_with(".md")
+                    let s = n.to_string_lossy().to_lowercase();
+                    s.ends_with(".md") || s.ends_with(".json")
                 })
                 .unwrap_or(false);
             if is_skill_md {
                 let (fm, fl) = stat_stamp(&p);
                 out.push((p, fm, fl));
             }
-        } else if p.is_dir() && depth < 3 {
-            let skip = p
-                .file_name()
-                .map(|n| matches!(n.to_string_lossy().as_ref(), ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code"))
-                .unwrap_or(false);
-            if !skip {
-                collect_skill_root_stamps(&p, depth + 1, out);
-            }
+        } else if p.is_dir() && depth < 3 && !skips_skill_dir(&p) {
+            collect_skill_root_stamps(&p, depth + 1, out);
         }
     }
 }
 
-fn compute_skill_index_cache_key(
-    cwd: &Path,
-    settings: Option<&crate::config::Settings>,
-) -> SkillIndexCacheKey {
-    let mut stamps = Vec::new();
+type SkillStamps = Vec<(PathBuf, Option<u128>, u64)>;
+
+fn stamp_workspace_root_skills(cwd: &Path, stamps: &mut SkillStamps) {
     // cwd 직속 SKILL.md 및 `load_skills_directory(cwd)`가 스캔하는 1단계 하위 폴더의 SKILL.md 스탬프.
     if let Ok(rd) = std::fs::read_dir(cwd) {
         let mut top: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
@@ -3120,9 +3123,6 @@ fn compute_skill_index_cache_key(
         let (cm, _) = stat_stamp(cwd);
         stamps.push((cwd.to_path_buf(), cm, top.len() as u64));
         for p in top {
-            if is_symlink_or_junction(&p) {
-                continue;
-            }
             if p.is_file()
                 && p.file_name()
                     .map(|n| n.to_string_lossy().eq_ignore_ascii_case("SKILL.md"))
@@ -3131,43 +3131,47 @@ fn compute_skill_index_cache_key(
                 let (fm, fl) = stat_stamp(&p);
                 stamps.push((p, fm, fl));
             } else if p.is_dir() {
-                let skip = p
-                    .file_name()
-                    .map(|n| matches!(n.to_string_lossy().as_ref(), ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code"))
-                    .unwrap_or(false);
-                if !skip {
-                    let sub_skill = p.join("SKILL.md");
-                    if sub_skill.is_file() {
-                        let (fm, fl) = stat_stamp(&sub_skill);
-                        stamps.push((sub_skill, fm, fl));
-                    }
+                let sub_skill = p.join("SKILL.md");
+                if sub_skill.is_file() {
+                    let (fm, fl) = stat_stamp(&sub_skill);
+                    stamps.push((sub_skill, fm, fl));
                 }
             }
         }
     }
-    collect_skill_root_stamps(&crate::storage::settings_root(&cwd).join("skills"), 0, &mut stamps);
+}
+
+fn stamp_generated_skills(cwd: &Path, stamps: &mut SkillStamps) {
     // GeneratedSkillStore::load 실제 경로: `.connect-code/skills-generated/index.json`
     let gen_index = crate::storage::root(&cwd).join("skills-generated").join("index.json");
     let (gm, gl) = stat_stamp(&gen_index);
     stamps.push((gen_index, gm, gl));
+}
+
+/// 애드온·플러그인 — 공용 폴더와 등록 목록(`claude-addons.json`), 등록한 바깥 경로.
+fn stamp_addon_sources(cwd: &Path, stamps: &mut Vec<(PathBuf, Option<u128>, u64)>) {
+    let shared = crate::storage::settings_root(cwd);
+    collect_skill_root_stamps(&shared.join("addons"), 0, stamps);
+    collect_skill_root_stamps(&shared.join("plugins"), 0, stamps);
+    let registry = crate::claude_compat::registry_file_path(cwd);
+    let (mtime, len) = stat_stamp(&registry);
+    stamps.push((registry, mtime, len));
+    for entry in crate::claude_compat::load_registry(cwd).entries {
+        collect_skill_root_stamps(&resolve(cwd, &entry.path), 0, stamps);
+    }
+}
+
+fn compute_skill_index_cache_key(
+    cwd: &Path,
+    settings: Option<&crate::config::Settings>,
+) -> SkillIndexCacheKey {
+    let mut stamps = Vec::new();
+    stamp_workspace_root_skills(cwd, &mut stamps);
+    collect_skill_root_stamps(&crate::storage::settings_root(&cwd).join("skills"), 0, &mut stamps);
+    stamp_generated_skills(cwd, &mut stamps);
     collect_skill_root_stamps(&cwd.join(".claude").join("skills"), 0, &mut stamps);
     collect_skill_root_stamps(&cwd.join(".claude").join("plugins"), 0, &mut stamps);
-    collect_skill_root_stamps(&crate::storage::settings_root(&cwd).join("addons"), 0, &mut stamps);
-    let addons_json = crate::storage::root(&cwd).join("claude-addons.json");
-    let (am, al) = stat_stamp(&addons_json);
-    stamps.push((addons_json.clone(), am, al));
-    // 등록된 외부 addon 경로도 스탬프에 포함.
-    if let Ok(raw) = std::fs::read_to_string(&addons_json) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(arr) = v.get("entries").and_then(|e| e.as_array()).or_else(|| v.as_array()) {
-                for entry in arr {
-                    if let Some(p) = entry.get("path").and_then(|x| x.as_str()) {
-                        collect_skill_root_stamps(&resolve(cwd, p), 0, &mut stamps);
-                    }
-                }
-            }
-        }
-    }
+    stamp_addon_sources(cwd, &mut stamps);
 
     if let Some(s) = settings {
         if let Some(paths) = s.raw.get("skills").and_then(|sk| sk.get("paths")).and_then(|a| a.as_array()) {
@@ -3250,6 +3254,8 @@ pub fn build_desktop_skills_index_cached(
     claude_home: Option<&Path>,
 ) -> std::sync::Arc<crate::p11_runtime::SkillIndex> {
     let mut stamps = Vec::new();
+    stamp_workspace_root_skills(cwd, &mut stamps);
+    stamp_generated_skills(cwd, &mut stamps);
     collect_skill_root_stamps(&crate::storage::settings_root(&cwd).join("skills"), 0, &mut stamps);
     if let Some(paths) = cfg.get("skills").and_then(|sk| sk.get("paths")).and_then(|a| a.as_array()) {
         for p in paths.iter().filter_map(|v| v.as_str()) {
@@ -3271,6 +3277,7 @@ pub fn build_desktop_skills_index_cached(
         && cfg.pointer("/integrations/claudeCompat/loadSkills").and_then(|v| v.as_bool()).unwrap_or(true);
     let include_global = crate::claude_compat::auto_load_global_claude_plugins(cfg);
     if claude_compat_skills_on {
+        stamp_addon_sources(cwd, &mut stamps);
         collect_skill_root_stamps(&cwd.join(".claude").join("skills"), 0, &mut stamps);
         collect_skill_root_stamps(&cwd.join(".claude").join("plugins"), 0, &mut stamps);
         if include_global {
@@ -3352,12 +3359,21 @@ pub fn build_desktop_skills_index_cached(
                     .unwrap_or(false)
             {
                 add_file_for_view(&p, seen_paths, idx);
-            } else if p.is_dir() {
+            } else if p.is_dir() && !skips_skill_dir(&p) {
                 collect_dir_for_view(&p, depth + 1, seen_paths, idx);
             }
         }
     }
 
+    // 엔진 목록과 같게 — 작업 폴더의 `SKILL.md`(바로 아래 한 단계까지)도 보인다.
+    if let Ok(entries) = std::fs::read_dir(cwd) {
+        for path in entries.flatten().map(|e| e.path()) {
+            let file = if path.is_dir() { path.join("SKILL.md") } else { path };
+            if file.is_file() && file.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md")) {
+                add_file_for_view(&file, &mut seen_paths, &mut index);
+            }
+        }
+    }
     let mut roots: Vec<PathBuf> = vec![crate::storage::settings_root(&cwd).join("skills")];
     if let Some(paths) = cfg.get("skills").and_then(|sk| sk.get("paths")).and_then(|a| a.as_array()) {
         for p in paths.iter().filter_map(|v| v.as_str()) {
@@ -3390,6 +3406,7 @@ pub fn build_desktop_skills_index_cached(
             collect_dir_for_view(&root, 0, &mut seen_paths, &mut index);
         }
     }
+    index.add_promoted_generated(cwd);
     if claude_compat_skills_on {
         for rec in crate::claude_compat::discover_claude_skills_scoped(cwd, claude_home, include_global) {
             let p = PathBuf::from(&rec.path);
@@ -3871,21 +3888,17 @@ fn build_active_skill_index_uncached(
     if let Some(root) = crate::bundled_skills::root(settings) {
         add_bundled_skills(&mut index, &root);
     }
-    if let Some(s) = settings {
-        if let Some(disabled) = s
-            .raw
-            .get("skills")
-            .and_then(|sk| sk.get("disabled"))
-            .and_then(|a| a.as_array())
-        {
-            let names: Vec<String> = disabled
-                .iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect();
-            index.retain_enabled(&names);
-        }
-    }
+    index.retain_enabled(&disabled_skill_names(settings));
     index
+}
+
+/// 설정 `skills.disabled`.
+fn disabled_skill_names(settings: Option<&crate::config::Settings>) -> Vec<String> {
+    settings
+        .and_then(|s| s.raw.pointer("/skills/disabled"))
+        .and_then(|a| a.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default()
 }
 
 /// 작업 폴더 밖이지만 읽기 도구가 묻지 않고 읽는 곳 — 이 작업 폴더의 첨부 복사본, 켜진 스킬,
@@ -4004,7 +4017,7 @@ fn load_skills_recursive(index: &mut crate::p11_runtime::SkillIndex, dir: &Path,
                     index.add(rec);
                 }
             }
-        } else if path.is_dir() {
+        } else if path.is_dir() && !skips_skill_dir(&path) {
             load_skills_recursive(index, &path, depth + 1);
         }
     }
@@ -5647,18 +5660,27 @@ fn decode_oem_bytes(_data: &[u8]) -> Option<String> {
 /// 내고, 그 지점에서 읽기를 멈추면 **나머지 출력이 조용히 사라진다**(QA 2026-11-21 BUG-020).
 /// MCP stdio 읽기 스레드(`mcp.rs`)도 같은 이유로 이 함수를 쓴다 (E-2, QA 3차 2026-12-03).
 pub(crate) fn read_console_lines(reader: impl std::io::Read, mut emit: impl FnMut(String) -> bool) {
-    use std::io::BufRead;
+    read_console_lines_flagged(reader, |line, _| emit(line));
+}
+
+/// 개행 없는 출력이 메모리를 채우지 않게 막는 한 줄의 길이.
+pub(crate) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// `read_console_lines` + 상한에서 잘린 조각인지(`true`) 알려 준다.
+pub(crate) fn read_console_lines_flagged(reader: impl std::io::Read, mut emit: impl FnMut(String, bool) -> bool) {
+    use std::io::{BufRead, Read};
     let mut reader = std::io::BufReader::new(reader);
     let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
+        match (&mut reader).take(MAX_LINE_BYTES as u64).read_until(b'\n', &mut buf) {
             Ok(0) => break,
             Ok(_) => {
+                let cut = buf.len() == MAX_LINE_BYTES && buf.last() != Some(&b'\n');
                 while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
                     buf.pop();
                 }
-                if !emit(decode_console_bytes(&buf)) {
+                if !emit(decode_console_bytes(&buf), cut) {
                     break;
                 }
             }
@@ -6974,6 +6996,18 @@ pub(crate) mod tests {
         assert_eq!(got[0], "first");
         assert_eq!(got[2], "last");
         assert!(!got[1].is_empty());
+    }
+
+    #[test]
+    fn console_lines_mark_the_piece_cut_at_the_length_cap() {
+        let mut data = vec![b'x'; MAX_LINE_BYTES + 5];
+        data.extend_from_slice(b"\nnext\n");
+        let mut got = Vec::new();
+        read_console_lines_flagged(std::io::Cursor::new(data), |l, cut| {
+            got.push((l.len(), cut));
+            true
+        });
+        assert_eq!(got, vec![(MAX_LINE_BYTES, true), (5, false), (4, false)]);
     }
 
     /// E-6(QA 3차 2026-12-03): 자식이 끝난 순간 아직 읽기 스레드가 보내는 중인 마지막 줄도 받는다.
@@ -8541,6 +8575,15 @@ pub(crate) mod tests {
                 ExecutionBatch::Sequential(2),
                 ExecutionBatch::Parallel(vec![3]),
             ]
+        );
+    }
+
+    #[test]
+    fn partition_tool_calls_keeps_sub_agent_calls_apart_from_other_reads() {
+        let calls: Vec<_> = ["read_file", "call_sub_agent", "call_sub_agent", "grep"].iter().map(|n| (n.to_string(), json!({}))).collect();
+        assert_eq!(
+            partition_tool_calls(&calls),
+            vec![ExecutionBatch::Parallel(vec![0]), ExecutionBatch::Parallel(vec![1, 2]), ExecutionBatch::Parallel(vec![3])]
         );
     }
 

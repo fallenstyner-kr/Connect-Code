@@ -1,78 +1,7 @@
-//! 메시지 원장 · 저장소 관리 — 원본 `src/engine/contextStore/` 의 `MessageLedger`/`ContextStoreDoctor`/`Purge` 핵심.
-//!
-//! - `MessageLedger` — 정규 메시지 원장. 대화 메시지(역할·내용·도구 id)를
-//!   순서대로 기록하고, 턴 단위로 조회한다.
-//! - `ContextStoreDoctor` — 저장소 상태 진단(행 수 · DB 크기 · 마지막 기록).
-//! - `purge` — TTL(일) 초과 행 정리.
-//!
-//! 원본의 `CompressionLedger`/`SummaryQualityGate`/`ProtectionSet`/`RangeSelector`/
-//! `BlockRender`/`LedgerRedaction`/`FileFactTracking`/`ResumePlanCheck`/`RuleExtractor`/
-//! `EventSignals` 는 재구현하지 않는다(원장 + 진단 + 정리 핵심만).
+//! 컨텍스트 저장소 진단 — 원본 `src/engine/contextStore/` 의 `ContextStoreDoctor`.
 
 use serde_json::{json, Value};
 use std::path::Path;
-
-/// 한 메시지 원장 항목.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct LedgerMessage {
-    /// 1-based 순서.
-    pub seq: u64,
-    pub role: String,
-    #[serde(default)]
-    pub content: String,
-    #[serde(default)]
-    pub tool_call_id: String,
-    #[serde(default)]
-    pub turn: u32,
-    #[serde(default)]
-    pub created: String,
-}
-
-/// 메시지 원장 — 원본 `MessageLedger`.
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
-pub struct MessageLedger {
-    #[serde(default)]
-    pub messages: Vec<LedgerMessage>,
-}
-
-impl MessageLedger {
-    pub fn new() -> Self {
-        MessageLedger { messages: Vec::new() }
-    }
-
-    /// 메시지 기록 — `seq` 자동 부여.
-    pub fn push(&mut self, role: &str, content: &str, tool_call_id: &str, turn: u32) -> u64 {
-        let seq = (self.messages.len() as u64) + 1;
-        self.messages.push(LedgerMessage {
-            seq,
-            role: role.to_string(),
-            content: content.to_string(),
-            tool_call_id: tool_call_id.to_string(),
-            turn,
-            created: now(),
-        });
-        seq
-    }
-
-    /// `turn` 의 메시지.
-    pub fn of_turn(&self, turn: u32) -> Vec<&LedgerMessage> {
-        self.messages.iter().filter(|m| m.turn == turn).collect()
-    }
-
-    /// 마지막 N개.
-    pub fn tail(&self, n: usize) -> Vec<&LedgerMessage> {
-        let start = self.messages.len().saturating_sub(n);
-        self.messages[start..].iter().collect()
-    }
-
-    pub fn len(&self) -> usize {
-        self.messages.len()
-    }
-
-    pub fn to_json(&self) -> Value {
-        json!({ "messages": self.messages.len() })
-    }
-}
 
 /// 저장소 진단 결과 — 원본 `ContextStoreDoctor`.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -123,40 +52,9 @@ pub fn doctor_json(settings_raw: &Value, workspace: &Path) -> Value {
     })
 }
 
-/// TTL(일) 초과 행 정리 — 원본 `Purge`. `purge_days` 이하의 행만 남긴다.
-/// 0 이면 전부 남긴다. 정리한 행 수를 반환.
-pub fn purge(workspace: &Path, purge_days: u64) -> u64 {
-    if purge_days == 0 {
-        return 0;
-    }
-    match crate::context_store::ContextStore::open(workspace) {
-        Ok(mut store) => store.purge_older_than(purge_days),
-        Err(_) => 0,
-    }
-}
-
-fn now() -> String {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs().to_string())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ledger_push_and_query() {
-        let mut l = MessageLedger::new();
-        l.push("user", "hello", "", 1);
-        l.push("assistant", "hi", "", 1);
-        l.push("tool", "result", "tc-1", 2);
-        assert_eq!(l.len(), 3);
-        assert_eq!(l.of_turn(1).len(), 2);
-        assert_eq!(l.tail(2)[0].role, "assistant");
-        assert_eq!(l.tail(2)[1].tool_call_id, "tc-1");
-    }
 
     #[test]
     fn doctor_reports_rows() {
@@ -206,11 +104,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn purge_zero_is_noop() {
-        let dir = std::env::temp_dir().join(format!("connect-ledger2-{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(&dir);
-        assert_eq!(purge(&dir, 0), 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

@@ -3,7 +3,7 @@
 //! - **ContextWindowRegistry** (C5) — `context_overflow` 오류에서 토큰 상한 학습 + 저장(TTL·LRU).
 //! - **ProviderRequestCoordinator** (C3) — 프로바이더별 동시 요청(레인) 조정 + 격리 쿨다운.
 //! - **settingsRegistry** (C2) — 설정 항목 레지스트리(타입·기본값·검증).
-//! - **SkillLoader / SkillIndex** (C13) — SKILL.md 파싱(frontmatter + 본문 절단) + 검색 인덱스.
+//! - **SkillIndex** (C13) — SKILL.md 파싱(frontmatter + 본문 절단) + 검색 인덱스.
 //!
 //! 원본의 async 대기·파일락·네트워크는 재구현하지 않는다 — 순수·결정적 핵심만.
 //! 기존 `p8_context::sha256_hex` 재사용.
@@ -373,7 +373,7 @@ impl SettingsRegistry {
     }
 }
 
-// ================================================================ SkillLoader / SkillIndex (C13)
+// ================================================================ SkillIndex (C13)
 
 /// 스킬 기록 — 원본 `SkillRecord`(핵심).
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -402,6 +402,13 @@ pub struct SkillRecord {
     /// frontmatter `disable-model-invocation: true` — 사용자가 `/이름` 으로만 부른다. 모델에는 알리지 않는다.
     #[serde(default)]
     pub disable_model_invocation: bool,
+}
+
+impl SkillRecord {
+    /// 모델이 `skill_mcp_*` 로 쓸 수 있는 내장 MCP 설정 — `disable-model-invocation` 스킬은 없다.
+    pub fn model_mcp(&self) -> Option<&crate::p15_mcp_skill::SkillMcpConfig> {
+        self.mcp.as_ref().filter(|_| !self.disable_model_invocation)
+    }
 }
 
 /// 본문 상한 — 원본 `MAX_BODY_BYTES`(16KB).
@@ -535,14 +542,14 @@ fn parse_skill_uncached(raw: &str, file: &str) -> Option<SkillRecord> {
                         "paths" => {
                             if v.starts_with('[') {
                                 let inner = v.trim_start_matches('[').trim_end_matches(']');
-                                for item in inner.split(',') {
+                                for item in split_outside_braces(inner) {
                                     let p = unquote_yaml_scalar(item);
                                     if !p.is_empty() {
                                         paths.push(p);
                                     }
                                 }
                             } else if !v.is_empty() {
-                                for item in v.split(',') {
+                                for item in split_outside_braces(v) {
                                     let p = unquote_yaml_scalar(item);
                                     if !p.is_empty() {
                                         paths.push(p);
@@ -588,6 +595,7 @@ fn parse_skill_uncached(raw: &str, file: &str) -> Option<SkillRecord> {
     }
     // 이름 없음이면 디렉터리 이름.
     let name = name
+        .filter(|n| !n.trim().is_empty())
         .or_else(|| {
             Path::new(file)
                 .parent()
@@ -841,6 +849,7 @@ impl SkillIndex {
         let limit = limit
             .unwrap_or(if !name.is_empty() && query.is_empty() { 1 } else { 5 })
             .clamp(1, 20);
+        let truncated = pool.len() > limit;
         pool.truncate(limit);
         // 이름 정확 일치 + 정확히 1개일 때만 전체 본문.
         let full_body = !name.is_empty()
@@ -859,7 +868,7 @@ impl SkillIndex {
         json!({
             "matches": matches,
             "total": matches.len(),
-            "truncated": false,
+            "truncated": truncated,
             "message": if self.skills.is_empty() {
                 "No skills loaded — add a SKILL.md under a skills path or the user folder skills-generated store (promoted)."
             } else {
@@ -903,6 +912,24 @@ impl SkillIndex {
     }
 }
 
+/// `{ts,tsx}` 안의 쉼표는 나누지 않는다.
+fn split_outside_braces(list: &str) -> Vec<&str> {
+    let (mut items, mut depth, mut start) = (Vec::new(), 0i32, 0);
+    for (at, c) in list.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ',' if depth <= 0 => {
+                items.push(&list[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&list[start..]);
+    items
+}
+
 /// plan/04 §3.3-4: `paths:` 글롭이 지정된 조건부 스킬의 세션 내 1회 지연 활성화 레지스트리.
 #[derive(Debug, Default)]
 pub struct SkillActivationRegistry {
@@ -924,13 +951,15 @@ impl SkillActivationRegistry {
                 if pat.is_empty() {
                     continue;
                 }
-                if let Ok(g) = globset::Glob::new(&pat) {
+                // Windows 경로는 대소문자를 가리지 않는다.
+                let glob = |p: &str| globset::GlobBuilder::new(p).case_insensitive(cfg!(windows)).build();
+                if let Ok(g) = glob(&pat) {
                     builder.add(g);
                     added += 1;
                 }
                 // `*.rs` 같은 단일 세그먼트 패턴이 하위 경로(`src/lib.rs`)에도 매칭되도록 `**/` 변형 추가.
                 if !pat.contains('/') && !pat.starts_with("**") {
-                    if let Ok(g2) = globset::Glob::new(&format!("**/{pat}")) {
+                    if let Ok(g2) = glob(&format!("**/{pat}")) {
                         builder.add(g2);
                     }
                 }
@@ -947,6 +976,11 @@ impl SkillActivationRegistry {
         }
     }
 
+    /// 스킬 목록이 바뀌었을 때 다시 만든다 — 이미 넣은 스킬은 또 넣지 않는다.
+    pub fn refresh(&mut self, skills: &[SkillRecord]) {
+        self.scoped = Self::from_skills(skills).scoped;
+    }
+
     /// 파일 도구가 접근한 경로 목록과 매칭되는 미활성 조건부 스킬을 찾아 세션당 1회 반환한다.
     pub fn activate_for_paths(&mut self, cwd: &Path, touched_paths: &[String]) -> Vec<SkillRecord> {
         if self.scoped.is_empty() || touched_paths.is_empty() {
@@ -959,18 +993,14 @@ impl SkillActivationRegistry {
                 if trimmed.is_empty() {
                     return None;
                 }
-                let p = Path::new(trimmed);
-                let rel = if p.is_absolute() {
-                    p.strip_prefix(cwd).unwrap_or(p)
-                } else {
-                    p
+                let path = trimmed.replace('\\', "/");
+                let root = format!("{}/", cwd.to_string_lossy().replace('\\', "/").trim_end_matches('/'));
+                // `d:\` 와 `D:\` 처럼 대소문자만 다른 절대 경로도 작업 폴더 안으로 본다(Windows).
+                let rel = match path.get(..root.len()) {
+                    Some(head) if head == root || (cfg!(windows) && head.eq_ignore_ascii_case(&root)) => &path[root.len()..],
+                    _ => path.as_str(),
                 };
-                Some(
-                    rel.to_string_lossy()
-                        .replace('\\', "/")
-                        .trim_start_matches("./")
-                        .to_string(),
-                )
+                Some(rel.trim_start_matches("./").to_string())
             })
             .collect();
         let mut newly = Vec::new();
@@ -1030,86 +1060,6 @@ fn excerpt(body: &str) -> String {
         e -= 1;
     }
     body[..e].to_string()
-}
-
-/// 외부 스킬 로더 — 원본 `SkillLoader`(디렉터리 스캔 + 로드).
-#[derive(Debug, Clone, Default)]
-pub struct SkillLoader {
-    index: SkillIndex,
-    loaded_paths: Vec<String>,
-}
-
-impl SkillLoader {
-    pub fn new() -> Self {
-        SkillLoader {
-            index: SkillIndex::new(),
-            loaded_paths: Vec::new(),
-        }
-    }
-
-    /// 스킬 디렉터리 스캔 — 모든 SKILL.md 파일 로드.
-    /// 원본 `SkillLoader.loadFromDirectory`.
-    pub fn load_from_directory(&mut self, dir: &Path) -> Result<usize, String> {
-        let entries = std::fs::read_dir(dir)
-            .map_err(|e| format!("Failed to read directory '{}': {}", dir.display(), e))?;
-        let mut count = 0;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-            let path = entry.path();
-            if path.is_dir() {
-                // 하위 디렉터리에서 SKILL.md 찾기.
-                let skill_file = path.join("SKILL.md");
-                if skill_file.exists() {
-                    match self.load_skill_file(&skill_file) {
-                        Ok(_) => count += 1,
-                        Err(e) => {
-                            eprintln!("Warning: failed to load skill from {}: {}", skill_file.display(), e);
-                        }
-                    }
-                }
-            } else if path.file_name().map(|n| n.to_string_lossy() == "SKILL.md").unwrap_or(false) {
-                // 디렉터리 루트의 SKILL.md.
-                match self.load_skill_file(&path) {
-                    Ok(_) => count += 1,
-                    Err(e) => {
-                        eprintln!("Warning: failed to load skill from {}: {}", path.display(), e);
-                    }
-                }
-            }
-        }
-        Ok(count)
-    }
-
-    /// 단일 스킬 파일 로드 — 원본 `SkillLoader.loadSkillFile`.
-    pub fn load_skill_file(&mut self, file: &Path) -> Result<SkillRecord, String> {
-        let raw = read_skill_text(file)
-            .map_err(|e| format!("Failed to read '{}': {}", file.display(), e))?;
-        let record = parse_skill(&raw, &file.to_string_lossy())
-            .ok_or_else(|| format!("Failed to parse skill from '{}'", file.display()))?;
-        // 중복 체크 — 이름이 이미 있으면 건너뛰기.
-        let existing = self.index.search(&record.name, 1);
-        if !existing.is_empty() {
-            return Err(format!("Skill '{}' already loaded", record.name));
-        }
-        self.index.add(record.clone());
-        self.loaded_paths.push(record.path.clone());
-        Ok(record)
-    }
-
-    /// 검색 — 원본 `SkillLoader.search`.
-    pub fn search(&self, query: &str, limit: usize) -> Vec<&SkillRecord> {
-        self.index.search(query, limit)
-    }
-
-    /// 전체 목록 — 원본 `SkillLoader.list`.
-    pub fn list(&self) -> &[SkillRecord] {
-        self.index.list()
-    }
-
-    /// 로드된 스킬 수.
-    pub fn loaded_count(&self) -> usize {
-        self.index.list().len()
-    }
 }
 
 #[cfg(test)]
@@ -1404,9 +1354,13 @@ mod tests {
         let d2 = root.join("no-mcp");
         let _ = std::fs::create_dir_all(&d2);
         std::fs::write(d2.join("SKILL.md"), "---\nname: no-mcp\ndescription: plain\n---\nbody").unwrap();
-        let mut loader = SkillLoader::new();
-        assert_eq!(loader.load_from_directory(&root).unwrap(), 2);
-        let mgr = crate::p15_mcp_skill::SkillMcpManager::from_skill_index(&loader.index);
+        let mut index = SkillIndex::new();
+        for dir in [&d, &d2] {
+            let file = dir.join("SKILL.md");
+            let raw = std::fs::read_to_string(&file).unwrap();
+            index.add(parse_skill(&raw, &file.to_string_lossy()).unwrap());
+        }
+        let mgr = crate::p15_mcp_skill::SkillMcpManager::from_skill_index(&index);
         // 원본 listAll: .mcp 있는 스킬만.
         let entries = mgr.list_all();
         assert_eq!(entries.len(), 1, "mcp 있는 스킬만 목록에 올라야 한다");
@@ -1419,49 +1373,6 @@ mod tests {
 
     fn url_passes_ssrf_check(cfg: &crate::p15_mcp_skill::SkillMcpConfig) -> bool {
         crate::p15_mcp_skill::build_http_transport(cfg.url.as_deref().unwrap_or(""), &[]).is_ok()
-    }
-
-    #[test]
-    fn skill_loader_load_from_directory() {
-        let root = std::env::temp_dir().join(format!("connect-skills-{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(&root);
-        // 스킬 디렉터리 생성.
-        let skill_dir = root.join("my-skill");
-        let _ = std::fs::create_dir_all(&skill_dir);
-        let skill_file = skill_dir.join("SKILL.md");
-        std::fs::write(
-            &skill_file,
-            "---\nname: my-skill\ndescription: test skill\n---\n# My Skill\nBody content",
-        )
-        .unwrap();
-        // 로더 테스트.
-        let mut loader = SkillLoader::new();
-        let count = loader.load_from_directory(&root).unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(loader.loaded_count(), 1);
-        let results = loader.search("my-skill", 5);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].name, "my-skill");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn skill_loader_duplicate_name() {
-        let root = std::env::temp_dir().join(format!("connect-skills2-{}", uuid::Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(&root);
-        let skill_dir = root.join("skill1");
-        let _ = std::fs::create_dir_all(&skill_dir);
-        let skill_file = skill_dir.join("SKILL.md");
-        std::fs::write(&skill_file, "---\nname: same\n---\nBody 1").unwrap();
-        let skill_dir2 = root.join("skill2");
-        let _ = std::fs::create_dir_all(&skill_dir2);
-        let skill_file2 = skill_dir2.join("SKILL.md");
-        std::fs::write(&skill_file2, "---\nname: same\n---\nBody 2").unwrap();
-        let mut loader = SkillLoader::new();
-        loader.load_from_directory(&root).unwrap();
-        // 중복 이름 — 첫 번째만 로드.
-        assert_eq!(loader.loaded_count(), 1);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1492,6 +1403,20 @@ mod tests {
         assert!(hit2.is_empty(), "conditional skill must activate at most once per session");
         let reminder = SkillActivationRegistry::format_activation_reminder(&hit1).unwrap();
         assert!(reminder.contains("Use Result everywhere."));
+    }
+
+    #[test]
+    fn inline_paths_keep_brace_globs_and_match_absolute_paths() {
+        let raw = "---\nname: web\ndescription: d\npaths: [\"**/*.{ts,tsx}\", \"docs/**\"]\n---\nbody";
+        let sk = parse_skill(raw, "/ws/skills/web/SKILL.md").unwrap();
+        assert_eq!(sk.paths, ["**/*.{ts,tsx}", "docs/**"]);
+        let mut reg = SkillActivationRegistry::from_skills(&[sk]);
+        let cwd = Path::new("/ws/Proj");
+        // Windows 에서는 드라이브·폴더의 대소문자가 달라도 작업 폴더 안이다.
+        let touched = if cfg!(windows) { "/WS/proj/src/a.TSX" } else { "/ws/Proj/src/a.tsx" };
+        assert_eq!(reg.activate_for_paths(cwd, &[touched.to_string()]).len(), 1);
+        reg.refresh(&[]);
+        assert!(reg.activate_for_paths(cwd, &["docs/x.md".to_string()]).is_empty());
     }
 
     // ---- plan/16 묶음 C (SM-7, SM-8)

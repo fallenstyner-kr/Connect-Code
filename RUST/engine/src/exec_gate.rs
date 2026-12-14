@@ -103,6 +103,8 @@ impl ExecGate {
     /// 권한 모드가 바뀌면 `이번 실행 동안 허용` 을 거둔다 — 도구 승인(`allow_for_run`)과 같은 규칙.
     pub fn revoke_run_approval(&mut self) {
         self.allow_all_for_run = false;
+        self.decided.retain(|_, run| !*run); // 거절 기록은 남긴다.
+        run_approvals().clear();
     }
 
     /// 안내를 이번 실행에서 처음 내는 것이면 `true`.
@@ -149,7 +151,7 @@ impl ExecGate {
             return Approval::Run;
         }
         if ctx.terminal {
-            return self.ask_terminal(renderer, ctx, item);
+            return self.ask_terminal(renderer, ctx, item, cancel_tx);
         }
         if ctx.host_control {
             return self.ask_host(renderer, ctx, item, queue, cancel_tx).await;
@@ -194,13 +196,20 @@ impl ExecGate {
         renderer: &mut WebviewRenderer,
         ctx: &GateContext<'_>,
         item: &ExecItem,
+        cancel_tx: &tokio::sync::watch::Sender<bool>,
     ) -> Approval {
-        // H-4: 대기 상한(`timeout_ms`)이 지나면 읽기를 끝내 건너뜀으로 마무리한다(예전엔 영구 대기).
-        let mut read = crate::tty::stdin_lines_until(|| false, std::time::Duration::from_millis(ctx.timeout_ms));
+        // H-4: 대기 상한(`timeout_ms`)이나 중지(Ctrl+C)에 읽기를 끝낸다(예전엔 영구 대기).
+        let stop = cancel_tx.subscribe();
+        let mut read = crate::tty::stdin_lines_until(move || *stop.borrow(), std::time::Duration::from_millis(ctx.timeout_ms));
         let reason = format!("{} ({}) — {}", item.detail, item.label, item.source);
         let kind = kind_name(item.kind);
         let title = tr(&format!("작업 폴더의 {kind}"), &format!("Workspace {kind}"));
-        match crate::tty::prompt_permission(&mut read, &title, &reason) {
+        // 블로킹 읽기 — 런타임이 Ctrl+C 처리기를 계속 돌릴 수 있게 워커를 비운다.
+        let answer = crate::agent::run_blocking_safe(|| crate::tty::prompt_permission(&mut read, &title, &reason));
+        if *cancel_tx.borrow() {
+            return Approval::Aborted; // 중지는 거절이 아니다 — 다음에 다시 묻는다.
+        }
+        match answer {
             Some(true) => {
                 self.remember(ctx, item);
                 Approval::Run
@@ -247,7 +256,7 @@ impl ExecGate {
                 }
             }
             // 37차 QA BUG-1210-003: 종료 요청이 오면 카드에 답할 사람이 없다 — 빈 중지처럼 카드를 거둔다.
-            if abort_found.is_none() && crate::control::shutdown_requested(ctx.control_file) {
+            if abort_found.is_none() && (*cancel_tx.borrow() || crate::control::shutdown_requested(ctx.control_file)) {
                 abort_found = Some((String::new(), Vec::new()));
             }
             if let Some((text, ids)) = abort_found {
@@ -364,7 +373,7 @@ pub async fn run_hooks(
             renderer.event(&json!({
                 "type": "userMessage",
                 "event": {
-                    "message": format!("훅 실행 ({event}): {}", hook.command),
+                    "message": tr(&format!("훅 실행 ({event}): {}", hook.command), &format!("Running hook ({event}): {}", hook.command)),
                     "level": "info",
                 },
             }));
@@ -418,10 +427,12 @@ pub async fn run_hooks(
     finished.sort_by_key(|(index, _, _)| *index);
     for (_, hook_command, (result, aborted)) in finished {
         if result["timedOut"] == true {
+            let command = result["command"].as_str().unwrap_or("");
+            let message = tr(&format!("훅이 제한 시간을 넘겨 중단했습니다: {command}"), &format!("Hook stopped after its time limit: {command}"));
             renderer.event(&json!({
                 "type": "userMessage",
                 "event": {
-                    "message": format!("훅이 제한 시간을 넘겨 중단했습니다: {}", result["command"].as_str().unwrap_or("")),
+                    "message": message,
                     "level": "warning",
                 },
             }));
@@ -742,6 +753,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `seconds` 초 뒤 `<tag>.txt` 를 쓰는 훅 — `args` 가 있어 셸 훅 경로를 거치지 않는다.
+    fn sleep_then_write(seconds: u32, tag: &str) -> crate::hooks::HookDef {
+        let (program, args) = if cfg!(windows) {
+            let pings = seconds + 1;
+            ("cmd", vec!["/d".to_string(), "/c".to_string(), format!("ping -n {pings} 127.0.0.1 >nul & echo done> {tag}.txt")])
+        } else {
+            ("sh", vec!["-c".to_string(), format!("sleep {seconds}; echo done > {tag}.txt")])
+        };
+        crate::hooks::HookDef {
+            event: crate::hooks::USER_PROMPT_SUBMIT.into(),
+            command: program.into(),
+            args,
+            origin: crate::hooks::HookOrigin::User,
+            ..Default::default()
+        }
+    }
+
     /// plan/06 §3.5: 같은 이벤트에 걸린 훅들은 함께 돌고(총 소요 ≈ 가장 느린 하나), `"async": true`
     /// 훅은 기다리지 않는다 — 그래도 백그라운드에서 끝까지 실행된다.
     #[tokio::test]
@@ -751,24 +779,9 @@ mod tests {
         let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
         let mut queue = crate::p16_admission::PromptQueue::new();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let sleeper = |tag: &str| crate::hooks::HookDef {
-            event: crate::hooks::USER_PROMPT_SUBMIT.into(),
-            command: if cfg!(windows) {
-                format!("Start-Sleep -Milliseconds 1500; Set-Content -Path {tag}.txt -Value done")
-            } else {
-                format!("sleep 1.5; echo done > {tag}.txt")
-            },
-            origin: crate::hooks::HookOrigin::User,
-            ..Default::default()
-        };
-        let mut background = crate::hooks::HookDef {
-            command: if cfg!(windows) {
-                "Start-Sleep -Seconds 4; Set-Content -Path async.txt -Value done".into()
-            } else {
-                "sleep 4; echo done > async.txt".into()
-            },
-            ..sleeper("unused")
-        };
+        // 약 2초 잔 뒤 파일을 쓴다. 셸 콜드 스타트(PowerShell 은 수 초)가 시간 판정에 섞이지 않게 직접 실행.
+        let sleeper = |tag: &str| sleep_then_write(2, tag);
+        let mut background = sleep_then_write(5, "async");
         background.run_async = true;
         let hooks = crate::hooks::HookExecutor::new(vec![sleeper("a"), sleeper("b"), sleeper("c"), background]);
         let started = std::time::Instant::now();
@@ -791,9 +804,9 @@ mod tests {
         for tag in ["a", "b", "c"] {
             assert!(dir.join(format!("{tag}.txt")).exists(), "{tag} must have finished before run_hooks returned");
         }
-        // 차례로 돌았다면 1.5초 × 3 = 4.5초 이상(셸 기동 별도) — 함께 돌면 그 아래로 끝난다.
+        // 차례로 돌았다면 2초 × 3 = 6초 이상 — 함께 돌면 그 아래로 끝난다.
         assert!(elapsed < Duration::from_millis(4_000), "hooks were not run concurrently: {elapsed:?}");
-        // 비동기 훅(4초)은 기다리지 않았다.
+        // 비동기 훅(5초)은 기다리지 않았다.
         assert!(!dir.join("async.txt").exists(), "an async hook must not block run_hooks");
         let wait_start = std::time::Instant::now();
         while !dir.join("async.txt").exists() && wait_start.elapsed() < Duration::from_secs(15) {
@@ -826,16 +839,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let control = dir.join("control.json");
         // 유예(아래 300ms)보다 짧은 훅 — 끊기지 않고 그 안에 끝나야 한다.
-        let mut quick = crate::hooks::HookDef {
-            event: crate::hooks::USER_PROMPT_SUBMIT.into(),
-            command: if cfg!(windows) {
-                "Set-Content -Path quick.txt -Value done".into()
-            } else {
-                "echo done > quick.txt".into()
-            },
-            origin: crate::hooks::HookOrigin::User,
-            ..Default::default()
-        };
+        let mut quick = sleep_then_write(0, "quick");
         quick.run_async = true;
         let hooks = crate::hooks::HookExecutor::new(vec![quick]);
 
@@ -864,9 +868,7 @@ mod tests {
         });
         assert!(elapsed_inside < Duration::from_millis(500), "run_hooks itself must return immediately: {elapsed_inside:?}");
 
-        // 실제 `main.rs` 와 같은 모양·같은 유예(2초) — PowerShell 자체 기동 지연(실측 ~0.5~0.7초)
-        // 때문에 명령이 비어 있어도 유예가 너무 짧으면 끝나기 전에 끊길 수 있다. 빠른 훅은 이
-        // 유예 안에 실제로 끝난다(완료를 보장하는 사례).
+        // 실제 `main.rs` 와 같은 모양·같은 유예(2초) — 빠른 훅은 이 유예 안에 실제로 끝난다.
         let shutdown_started = std::time::Instant::now();
         rt.shutdown_timeout(Duration::from_secs(2));
         let shutdown_elapsed = shutdown_started.elapsed();

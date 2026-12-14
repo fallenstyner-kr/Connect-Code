@@ -311,10 +311,10 @@ fn safe_join_within(base: &std::path::Path, rel: &str) -> Option<std::path::Path
     if rel_path.is_absolute() {
         return None;
     }
-    for comp in rel_path.components() {
-        if matches!(comp, std::path::Component::ParentDir) {
-            return None;
-        }
+    // Windows 의 `\x`·`C:x` 는 절대 경로가 아니지만 `join` 하면 플러그인 밖을 가리킨다.
+    use std::path::Component;
+    if rel_path.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))) {
+        return None;
     }
     Some(base.join(rel_path))
 }

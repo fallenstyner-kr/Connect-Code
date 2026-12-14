@@ -132,14 +132,12 @@ impl McpLease {
     /// 같은 연결을 쓰고 있으면 부르지 않는다 — 풀 잠금을 쥔 채 확인 · 호출해, 그 사이 다른 대여가
     /// 끼어들 수 없다. 깨웠으면 `true`.
     pub fn abort_if_exclusive(&self) -> bool {
-        let exclusive = {
-            let state = self.pool.lock();
-            match state.entries.get(&self.key).filter(|e| Arc::ptr_eq(&e.client, &self.client)) {
-                Some(entry) => entry.refs == 1,
-                None => state.retired.iter().any(|(c, refs)| Arc::ptr_eq(c, &self.client) && *refs == 1),
-            }
+        let state = self.pool.lock();
+        let exclusive = match state.entries.get(&self.key).filter(|e| Arc::ptr_eq(&e.client, &self.client)) {
+            Some(entry) => entry.refs == 1,
+            None => state.retired.iter().any(|(c, refs)| Arc::ptr_eq(c, &self.client) && *refs == 1),
         };
-        // REL-H01: 전역 풀 락을 해제한 뒤 `client.abort()` 를 호출해 연쇄 데드락을 방지한다.
+        // `abort()` 는 대기 중인 호출에 신호만 보낸다(쓰기·응답을 기다리지 않는다).
         if exclusive {
             self.client.abort();
         }
@@ -167,9 +165,12 @@ impl Drop for McpLease {
                 None
             }
         };
-        // 종료(프로세스 kill · wait)는 잠금 밖에서.
+        // 종료(프로세스 kill · wait)는 잠금 밖에서 — 비동기 작업 스레드에서 버려졌으면 블로킹 풀에서.
         if let Some(client) = to_close {
-            client.shutdown();
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn_blocking(move || client.shutdown())),
+                Err(_) => client.shutdown(),
+            }
         }
     }
 }
@@ -214,10 +215,17 @@ impl McpTransportPool {
                 if let Some(candidate_client) = state.entries.get(key).map(|e| e.client.clone()) {
                     drop(state);
                     let is_alive = candidate_client.alive();
+                    // 서버가 도구 목록이 바뀌었다고 알렸으면 다시 받는다 — 역시 잠금 밖에서.
+                    let relisted = (is_alive && candidate_client.take_tools_changed())
+                        .then(|| candidate_client.list_tools().ok())
+                        .flatten();
                     state = self.lock();
                     if let Some(entry) = state.entries.get_mut(key) {
                         if Arc::ptr_eq(&entry.client, &candidate_client) {
                             if is_alive {
+                                if let Some(tools) = relisted {
+                                    entry.tools_snapshot = Arc::new(tools);
+                                }
                                 entry.refs += 1;
                                 entry.idle_since = None;
                                 entry.last_used = Instant::now();
@@ -335,6 +343,17 @@ impl McpTransportPool {
         close_all(to_close);
     }
 
+    /// 프로세스가 끝날 때 — 대여 중인 것까지 모두 닫는다(남기면 서버 프로세스가 고아가 된다).
+    pub fn shutdown_all(&self) {
+        let to_close: Vec<Arc<McpClient>> = {
+            let mut state = self.lock();
+            let mut all: Vec<Arc<McpClient>> = state.entries.drain().map(|(_, e)| e.client).collect();
+            all.extend(state.retired.drain(..).map(|(client, _)| client));
+            all
+        };
+        close_all(to_close);
+    }
+
     /// 지금까지 새로 만든 연결 수(시험 · 진단용).
     pub fn spawned_count(&self) -> usize {
         self.lock().spawned
@@ -423,6 +442,41 @@ mod tests {
         t.alive.store(true, Ordering::SeqCst);
         let probe = Probe { alive: t.alive.clone(), shutdowns: t.shutdowns.clone(), aborts: t.aborts.clone() };
         (Arc::new(McpClient::new(Box::new(t), Duration::from_secs(5))), probe)
+    }
+
+    #[test]
+    fn exit_closes_leased_connections_too() {
+        let pool = McpTransportPool::new(Duration::from_secs(60), Duration::from_secs(60));
+        let (client, probe) = fake_client();
+        let key = McpPoolKey::for_config(&cfg("a"), Path::new("."), "");
+        let lease = pool.acquire(&key, || Ok((client, Vec::new()))).unwrap();
+        pool.shutdown_all();
+        assert_eq!(probe.shutdowns.load(Ordering::SeqCst), 1);
+        assert!(pool.is_empty());
+        drop(lease);
+        assert_eq!(probe.shutdowns.load(Ordering::SeqCst), 1, "a late lease drop closes nothing twice");
+    }
+
+    struct Relisting(AtomicBool);
+    impl Transport for Relisting {
+        fn send(&self, _msg: &Value, _timeout: Duration) -> Result<Value, McpError> {
+            Ok(json!({ "tools": [{ "name": "new" }] }))
+        }
+        fn shutdown(&self) {}
+        fn take_tools_changed(&self) -> bool {
+            self.0.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn a_reused_connection_picks_up_a_changed_tool_list() {
+        let pool = McpTransportPool::new(Duration::from_secs(60), Duration::from_secs(60));
+        let key = McpPoolKey::for_config(&cfg("a"), Path::new("."), "");
+        let client = Arc::new(McpClient::new(Box::new(Relisting(AtomicBool::new(true))), Duration::from_secs(5)));
+        let first = pool.acquire(&key, || Ok((client, vec![json!({ "name": "old" })]))).unwrap();
+        assert_eq!(first.tools()[0]["name"], "old");
+        let again = pool.acquire(&key, || unreachable!("the pooled connection is reused")).unwrap();
+        assert_eq!(again.tools()[0]["name"], "new");
     }
 
     fn cfg(name: &str) -> McpServerConfig {

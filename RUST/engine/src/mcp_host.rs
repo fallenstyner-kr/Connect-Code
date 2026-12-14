@@ -7,11 +7,11 @@
 //! 둘은 앱의 데이터 폴더 안 한 폴더로만 말한다: `catalog.json`(서버 상태 · 도구),
 //! `requests/<id>.json`(호출), `responses/<id>.json`(결과). 네트워크 포트를 열지 않는다.
 
-use crate::mcp::{McpError, McpManager, Transport};
+use crate::mcp::{McpClient, McpError, McpManager, Transport};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -135,11 +135,14 @@ struct HostTransport {
     /// 포기한 뒤에도 떼어낸 `spawn_blocking` 스레드가 응답 파일을 20ms마다 폴링하며 최대
     /// `wait + 5s`(기본 35초)까지 남아 있었다.
     cancels: Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<()>>>,
+    /// 마지막으로 본 호스트 목록 번호.
+    seen_revision: AtomicU64,
 }
 
 impl HostTransport {
     fn new(dir: &Path, server: &str, timeout: Duration) -> Self {
-        HostTransport { dir: dir.to_path_buf(), server: server.to_string(), timeout, cancels: Mutex::default() }
+        let seen_revision = AtomicU64::new(catalog_revision(dir));
+        HostTransport { dir: dir.to_path_buf(), server: server.to_string(), timeout, cancels: Mutex::default(), seen_revision }
     }
 
     fn cancels(&self) -> MutexGuard<'_, std::collections::HashMap<String, std::sync::mpsc::Sender<()>>> {
@@ -159,6 +162,15 @@ impl HostTransport {
 
 impl Transport for HostTransport {
     fn send(&self, msg: &Value, timeout: Duration) -> Result<Value, McpError> {
+        // 목록은 호스트가 써 둔 것을 그대로 돌려준다. 서버가 준비 상태가 아니면 오류 — 있던 목록을 남긴다.
+        if msg["method"] == "tools/list" {
+            let catalog = read_catalog_cached(&self.dir).unwrap_or(Value::Null);
+            let server = &catalog["servers"][self.server.as_str()];
+            return match server["state"].as_str() {
+                Some("ready") => Ok(json!({ "tools": server["tools"] })),
+                _ => Err(McpError::Protocol("the app has not connected this server".into())),
+            };
+        }
         if msg["method"] != "tools/call" {
             return Err(McpError::Protocol("only tool calls go through the host".into()));
         }
@@ -230,6 +242,11 @@ impl Transport for HostTransport {
 
     fn shutdown(&self) {
         self.abort();
+    }
+
+    fn take_tools_changed(&self) -> bool {
+        let now = catalog_revision(&self.dir);
+        self.seen_revision.swap(now, Ordering::SeqCst) != now
     }
 
     fn abort(&self) {
@@ -649,8 +666,9 @@ impl McpHost {
                                 }
                                 // 클라이언트가 연결을 먼저 끊으면(abort) 진행 중인 MCP 호출도 즉시 취소한다.
                                 let mut eof_buf = [0u8; 1];
+                                let mut reply_rx = reply_rx;
                                 tokio::select! {
-                                    reply = reply_rx => {
+                                    reply = &mut reply_rx => {
                                         if let Ok(Some(val)) = reply {
                                             let mut out = val.to_string();
                                             out.push('\n');
@@ -659,7 +677,10 @@ impl McpHost {
                                         }
                                     }
                                     _ = tokio::io::AsyncReadExt::read(&mut reader, &mut eof_buf) => {
-                                        h.cancel_call_by_id(&id);
+                                        // 이미 답이 나온 호출에 취소 표시를 남기면 지울 곳이 없어 쌓인다.
+                                        if reply_rx.try_recv().is_err() {
+                                            h.cancel_call_by_id(&id);
+                                        }
                                     }
                                 }
                             });
@@ -712,8 +733,9 @@ impl McpHost {
                                     return;
                                 }
                                 let mut eof_buf = [0u8; 1];
+                                let mut reply_rx = reply_rx;
                                 tokio::select! {
-                                    reply = reply_rx => {
+                                    reply = &mut reply_rx => {
                                         if let Ok(Some(val)) = reply {
                                             let mut out = val.to_string();
                                             out.push('\n');
@@ -722,7 +744,10 @@ impl McpHost {
                                         }
                                     }
                                     _ = tokio::io::AsyncReadExt::read(&mut reader, &mut eof_buf) => {
-                                        h.cancel_call_by_id(&id);
+                                        // 이미 답이 나온 호출에 취소 표시를 남기면 지울 곳이 없어 쌓인다.
+                                        if reply_rx.try_recv().is_err() {
+                                            h.cancel_call_by_id(&id);
+                                        }
                                     }
                                 }
                             });
@@ -867,8 +892,13 @@ impl McpHost {
         let due: HashSet<String> = {
             let state = lock(&self.state);
             let mut book = self.retry.lock().unwrap_or_else(|e| e.into_inner());
-            book.retain(|name, _| state.servers.get(name).is_some_and(|e| e.status == Status::Failed));
-            let due: HashSet<String> = book.iter().filter(|(_, (_, at))| now >= *at).map(|(n, _)| n.clone()).collect();
+            // 다시 연결하는 중(Connecting)에도 남겨야 후퇴 단계가 이어진다.
+            book.retain(|name, _| state.servers.get(name).is_some_and(|e| matches!(e.status, Status::Failed | Status::Connecting)));
+            let due: HashSet<String> = book
+                .iter()
+                .filter(|(name, (_, at))| now >= *at && state.servers.get(*name).is_some_and(|e| e.status == Status::Failed))
+                .map(|(n, _)| n.clone())
+                .collect();
             // 이번 시도의 결과가 오기 전까지 다시 뽑히지 않게 미룬다(결과가 오면 `note_failure`/성공이 덮는다).
             for name in &due {
                 if let Some(entry) = book.get_mut(name) {
@@ -898,7 +928,8 @@ impl McpHost {
             let started = Instant::now();
             let mut succeeded = false;
             let mut manager = McpManager::from_settings_and_workspace(&settings, &workspace);
-            let result = manager.connect(&name, &workspace);
+            // 앱이 끝나면 응답 없는 서버의 접속을 붙들지 않는다.
+            let result = manager.connect_abortable(&name, &workspace, &host.stop);
             {
                 let mut state = lock(&host.state);
                 let current = state.servers.get_mut(&name).filter(|e| e.epoch == epoch);
@@ -1004,6 +1035,11 @@ impl McpHost {
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.ipc_stop_tx.send(true);
+        // 진행 중인 호출도 깨운다.
+        let in_flight: Vec<_> = self.calls().in_flight.values().cloned().collect();
+        for client in in_flight {
+            client.abort();
+        }
         let servers = std::mem::take(&mut lock(&self.state).servers);
         drop(servers);
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -1116,21 +1152,12 @@ impl McpHost {
             .filter(|(_, e)| e.status == Status::Ready)
             .filter_map(|(name, e)| e.manager.clone().map(|m| (name.clone(), m)))
             .collect();
-        let mut relisted = false;
         for (name, manager) in &ready {
-            let Ok(mut guard) = manager.try_lock() else { continue };
-            let Some(server) = guard.lifecycles.get_mut(name) else { continue };
-            if server.refresh_tools_if_changed() {
-                let tools = server.tools.clone();
-                drop(guard);
-                if let Some(entry) = lock(&self.state).servers.get_mut(name) {
-                    entry.tools = tools;
-                    relisted = true;
-                }
-            }
-        }
-        if relisted {
-            self.publish();
+            let Ok(guard) = manager.try_lock() else { continue };
+            let client = guard.lifecycles.get(name).and_then(|server| server.client_handle());
+            drop(guard);
+            let Some(client) = client.filter(|c| c.take_tools_changed()) else { continue };
+            self.relist(name.clone(), manager.clone(), client);
         }
         let dead: Vec<(String, Arc<Mutex<McpManager>>)> = ready
             .into_iter()
@@ -1170,6 +1197,30 @@ impl McpHost {
             drop(ended);
             self.publish();
         }
+    }
+
+    /// 바뀐 도구 목록을 따로 띄운 스레드에서 다시 받는다 — 응답 없는 서버의 `tools/list` 가 요청을
+    /// 받는 `serve` 스레드를 붙잡지 않는다. 그 사이 서버가 다시 연결됐으면 버린다.
+    fn relist(&self, name: String, manager: Arc<Mutex<McpManager>>, client: Arc<McpClient>) {
+        let host = self.clone();
+        std::thread::spawn(move || {
+            let Ok(tools) = client.list_tools() else { return };
+            {
+                let mut state = lock(&host.state);
+                let Some(entry) = state.servers.get_mut(&name).filter(|e| {
+                    e.tools != tools && e.manager.as_ref().is_some_and(|m| Arc::ptr_eq(m, &manager))
+                }) else {
+                    return;
+                };
+                entry.tools = tools.clone();
+            }
+            if let Some(server) = manager.lock().unwrap_or_else(|e| e.into_inner()).lifecycles.get_mut(&name) {
+                server.tools = tools;
+            }
+            if !host.stop.load(Ordering::SeqCst) {
+                host.publish();
+            }
+        });
     }
 
     fn calls(&self) -> MutexGuard<'_, HostCalls> {
@@ -1525,6 +1576,23 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         assert!(failed_seen, "the first process must be seen dying: {:?}", host.snapshot());
         let back = wait_for(&host, "mortal", "ready");
         assert_eq!(back["toolCount"], 1, "{back}");
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn sm2_a_server_that_keeps_failing_waits_longer_each_time() {
+        let dir = tmp("sm2-grow");
+        let ws = tmp("sm2-grow-ws");
+        let host = McpHost::start(dir.join("host"), || {}).unwrap();
+        host.sync(&server_settings_for("gone", &ws.join("gone.ps1"), true), &ws);
+        let started = Instant::now();
+        // 다시 연결하는 동안 기록을 지우면 횟수가 1 에 머문다.
+        while host.retry_snapshot("gone").unwrap_or(0) < 3 {
+            assert!(started.elapsed() < Duration::from_secs(30), "{:?}", host.retry_snapshot("gone"));
+            std::thread::sleep(Duration::from_millis(100));
+        }
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&ws);

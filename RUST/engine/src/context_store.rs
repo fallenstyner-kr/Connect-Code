@@ -376,27 +376,6 @@ impl ContextStore {
             .unwrap_or_default();
         (rows, last)
     }
-
-    /// `days` 일 초과 행 정리 — 원본 `Purge`. 정리한 행 수 반환.
-    pub fn purge_older_than(&mut self, days: u64) -> u64 {
-        if days == 0 {
-            return 0;
-        }
-        // created_at 은 epoch 초 문자열. `days` 일 전의 epoch.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let cutoff = now.saturating_sub(days * 86_400);
-        let n = self
-            .conn
-            .execute(
-                "DELETE FROM contexts WHERE created_at != '' AND CAST(created_at AS INTEGER) < ?1",
-                params![cutoff],
-            )
-            .unwrap_or(0);
-        n as u64
-    }
 }
 
 /// `context_restore` 한 번이 돌려주는 본문 상한(글자). 복원 결과는 출력 게이트를 거치지 않으므로

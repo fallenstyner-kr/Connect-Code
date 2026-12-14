@@ -344,6 +344,13 @@ fn mcp_dashboard_view(ctx: &Ctx) -> Value {
     view
 }
 
+/// MCP 창의 조작이 실패했을 때 — 창을 디스크 상태로 다시 그린 **뒤에** 사유를 보인다(순서가 바뀌면 다시 그리며 지워진다).
+fn report_mcp_failure(proxy: &tao::event_loop::EventLoopProxy<Cmd>, ctx: &Ctx, reason: &str) {
+    let _ = eval_call(proxy, "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openMcpDashboard", &mcp_dashboard_view(ctx));
+    let _ = eval_call(proxy, "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onMcpSaveError", &serde_json::json!({ "error": reason }));
+    let _ = eval_message(proxy, &notice(reason, "MCP", "warning"));
+}
+
 /// 설정을 적용한 뒤의 공통 후처리 — `desktop:saveSettings` 와 `desktop:importSettings`(M-5)가 함께 쓴다.
 /// 예전에는 가져오기가 이 후처리(작업 폴더 전환 · 엔진 UI 언어 · 웜 엔진 재시작 · 언어 번들 갱신)를 건너뛰어,
 /// 가져온 `workspace` · `language` 가 화면에 반영되지 않았다.
@@ -1296,11 +1303,24 @@ fn main() {
 const WEBVIEW_ATTEMPTS: u32 = 40;
 
 /// 설정 · 작업 폴더 정의 · 실행 승인 중 하나라도 바뀌면 달라지는 값.
-fn mcp_watch_key(config_file: &str, workspace: &str) -> String {
+#[derive(Default)]
+struct WatchPaths {
+    stamp: String,
+    at: Option<std::time::Instant>,
+    paths: Vec<std::path::PathBuf>,
+}
+
+fn mcp_watch_key(config_file: &str, workspace: &str, extra: &mut WatchPaths) -> String {
     let ws = std::path::Path::new(workspace);
     // plan/16 SM-11: 등록한 애드온·플러그인의 `.mcp.json`, `~/.claude.json` 등도 본다.
-    let include_global = connect_engine::claude_compat::auto_load_global_claude_plugins(&read_config_json(config_file));
-    let extra = connect_engine::claude_compat::mcp_extra_watch_paths(ws, include_global);
+    // 목록을 만들려면 설정 파일들을 파싱해야 한다 — 매 회차가 아니라 설정이 바뀌었거나 3초가 지났을 때만 다시 만든다.
+    let config_stamp = format!("{workspace}|{:?}", std::fs::metadata(config_file).ok().and_then(|m| m.modified().ok()));
+    if extra.stamp != config_stamp || extra.at.map_or(true, |at| at.elapsed() >= Duration::from_secs(3)) {
+        let include_global = connect_engine::claude_compat::auto_load_global_claude_plugins(&read_config_json(config_file));
+        extra.paths = connect_engine::claude_compat::mcp_extra_watch_paths(ws, include_global);
+        extra.stamp = config_stamp;
+        extra.at = Some(std::time::Instant::now());
+    }
     let mut watched = vec![
         std::path::PathBuf::from(config_file),
         ws.join(".mcp.json"),
@@ -1308,7 +1328,7 @@ fn mcp_watch_key(config_file: &str, workspace: &str) -> String {
         ws.join(".claude").join("settings.local.json"),
         connect_engine::session::data_root().join("exec-trust.json"),
     ];
-    watched.extend(extra);
+    watched.extend(extra.paths.iter().cloned());
     let stamps: Vec<String> = watched
         .iter()
         .map(|path| std::fs::metadata(path).ok().map_or_else(String::new, |m| format!("{:?}/{}", m.modified().ok(), m.len())))
@@ -1376,9 +1396,10 @@ fn start_mcp_host(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
     let workspace = ctx.workspace_shared.clone();
     thread::spawn(move || {
         let mut seen = String::new();
+        let mut extra = WatchPaths::default();
         loop {
             let ws = workspace.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let key = mcp_watch_key(&config_file, &ws);
+            let key = mcp_watch_key(&config_file, &ws, &mut extra);
             if key != seen {
                 // 쓰는 중이라 읽지 못하면 다음 번에 다시 본다.
                 if let Ok(settings) = connect_engine::config::Settings::load(&Some(std::path::PathBuf::from(&config_file))) {
@@ -2341,7 +2362,17 @@ fn handle_normal_ipc(
         }
         "desktop:setAllSkillsEnabled" => {
             let enabled = m["enabled"].as_bool().unwrap_or(true);
-            let saved = set_all_skills_enabled(&ctx_w.config_file, &ctx_w.workspace, enabled);
+            // 해제는 스킬 전체를 훑어야 이름을 알 수 있어, 저장까지 워커 밖에서 한다.
+            let (config_file, workspace) = (ctx_w.config_file.clone(), ctx_w.workspace.clone());
+            spawn_skills_view_after(
+                ctx_w,
+                proxy_w,
+                move || set_all_skills_enabled(&config_file, &workspace, enabled),
+                |proxy, saved| report_skill_save_error(proxy, saved),
+            );
+        }
+        "desktop:deleteSkill" => {
+            let saved = delete_skill(&ctx_w.config_file, &ctx_w.workspace, m["path"].as_str().unwrap_or(""));
             spawn_skills_view(ctx_w, proxy_w, move |proxy| report_skill_save_error(proxy, saved));
         }
         "desktop:createSkill" => {
@@ -2872,27 +2903,15 @@ fn handle_normal_ipc(
                         &mcp_dashboard_view(&ctx_w),
                     );
                 }
-                Err(e) => {
-                    let _ = eval_message(&proxy_w, &notice(&e, "MCP", "warning"));
-                }
+                Err(e) => report_mcp_failure(&proxy_w, &ctx_w, &e),
             }
         }
         "desktop:setMcpEnabled" => {
             let en = m["enabled"].as_bool().unwrap_or(true);
             if let Some(reason) = busy_change_refusal(&ctx_w) {
                 // B-4: 알림만 띄우면 열려 있는 MCP 창 안에서는 왜 안 됐는지 보이지 않는다 — 창의 상태 줄에도 보인다.
-                let _ = eval_call(
-                    &proxy_w,
-                    "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.onMcpSaveError",
-                    &serde_json::json!({ "error": reason }),
-                );
-                let _ = eval_message(&proxy_w, &notice(&reason, "MCP", "warning"));
-                // 화면의 전체 켜기/끄기 체크는 이미 바뀌어 있다 — 디스크 기준으로 되돌려 그린다.
-                let _ = eval_call(
-                    &proxy_w,
-                    "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.openMcpDashboard",
-                    &mcp_dashboard_view(&ctx_w),
-                );
+                // 화면의 전체 켜기/끄기 체크는 이미 바뀌어 있다 — 디스크 기준으로 먼저 되돌려 그린 뒤 사유를 보인다.
+                report_mcp_failure(&proxy_w, &ctx_w, &reason);
                 return;
             }
             match mcp_brain::mcp_set_global_enabled(&ctx_w.config_file, en) {
@@ -2904,9 +2923,7 @@ fn handle_normal_ipc(
                         &mcp_dashboard_view(&ctx_w),
                     );
                 }
-                Err(e) => {
-                    let _ = eval_message(&proxy_w, &notice(&e, "MCP", "warning"));
-                }
+                Err(e) => report_mcp_failure(&proxy_w, &ctx_w, &e),
             }
         }
         "desktop:deleteMcpServer" => {
@@ -2930,9 +2947,7 @@ fn handle_normal_ipc(
                         &mcp_dashboard_view(&ctx_w),
                     );
                 }
-                Err(e) => {
-                    let _ = eval_message(&proxy_w, &notice(&e, "MCP", "warning"));
-                }
+                Err(e) => report_mcp_failure(&proxy_w, &ctx_w, &e),
             }
         }
         "desktop:testMcpServer" => {
@@ -3073,9 +3088,10 @@ fn handle_normal_ipc(
                 let res = match serde_json::from_value::<connect_engine::agent_manager::AgentsConfig>(config_val.clone()) {
                     Ok(mut cfg) => {
                         // N-10: 앱 설정 기본값 그대로인 메인 서버는 비워 저장한다(앱 서버가 바뀌어도 따라가게).
-                        cfg.unpin_main_server_if_app_default(&desktop_settings(&cfg_t));
+                        let settings = desktop_settings(&cfg_t);
+                        cfg.unpin_main_server_if_app_default(&settings);
                         match connect_engine::agent_manager::validate_agents_config(&cfg) {
-                        Ok(()) => match connect_engine::agent_manager::save_agents_config(ws_path, &cfg) {
+                        Ok(()) => match connect_engine::agent_manager::save_agents_config_for(ws_path, &cfg, Some(&settings)) {
                             Ok(saved_path) => {
                                 connect_engine::workspace_exec::trust_saved_agents_config(
                                     ws_path,
@@ -7355,7 +7371,7 @@ fn skills_view(config_file: &str, workspace: &str) -> Value {
         .iter()
         .map(|p| {
             let root = connect_engine::tools::resolve(std::path::Path::new(workspace), p);
-            index.list().iter().filter(|r| std::path::Path::new(&r.path).starts_with(&root)).count()
+            index.list().iter().filter(|r| path_starts_with_ci(std::path::Path::new(&r.path), &root)).count()
         })
         .collect();
     serde_json::json!({
@@ -7371,152 +7387,6 @@ fn skills_view(config_file: &str, workspace: &str) -> Value {
             .map(|(path, reason)| serde_json::json!({ "path": path, "reason": reason }))
             .collect::<Vec<_>>(),
     })
-}
-
-#[allow(dead_code)]
-fn push_skill_detail(
-    path: &std::path::Path,
-    disabled_lower: &std::collections::HashSet<String>,
-    seen_paths: &mut std::collections::HashSet<String>,
-    out: &mut Vec<Value>,
-) {
-    let key = std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_lowercase();
-    if !seen_paths.insert(key) {
-        return;
-    }
-    if let Some(sk) = parse_skill_detail(path, disabled_lower) {
-        out.push(sk);
-    }
-}
-
-#[allow(dead_code)]
-fn collect_skills_in_dir(
-    dir: &std::path::Path,
-    disabled_lower: &std::collections::HashSet<String>,
-    seen_paths: &mut std::collections::HashSet<String>,
-    out: &mut Vec<Value>,
-    depth: usize,
-) {
-    if depth > 3 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.is_file()
-            && p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.eq_ignore_ascii_case("SKILL.md"))
-                .unwrap_or(false)
-        {
-            push_skill_detail(&p, disabled_lower, seen_paths, out);
-        } else if p.is_dir() {
-            collect_skills_in_dir(&p, disabled_lower, seen_paths, out, depth + 1);
-        }
-    }
-}
-
-#[allow(dead_code)]
-fn parse_skill_detail(
-    path: &std::path::Path,
-    disabled_lower: &std::collections::HashSet<String>,
-) -> Option<Value> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim_start_matches('\u{feff}');
-    let mut name = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "skill".to_string());
-    let mut desc = String::new();
-    let body: String;
-
-    let lines: Vec<&str> = trimmed.lines().collect();
-    let parse_yaml_header = |hdr_lines: &[&str]| -> (Option<String>, Option<String>) {
-        let mut parsed_name = None;
-        let mut parsed_desc = None;
-        let mut i = 0usize;
-        while i < hdr_lines.len() {
-            let line = hdr_lines[i];
-            // 8차 QA(D-RT-01, 2026-12-04): 들여쓰기를 안 보고 "name:"/"description:" 를
-            // 찾으면 `mcp:` 블록 안의 `  name: mcp-srv`(MCP 서버 이름)도 똑같이 걸려, 나중에
-            // 나온 쪽이 이겨서 스킬 자체의 `name:`을 덮어썼다 — "skills.disabled"에 엉뚱한
-            // 이름("mcp-srv")이 적혀 엔진은 그 스킬을 끈 적이 없다고 본다. 최상위(들여쓰기
-            // 없는) 키만 본다.
-            if line.starts_with(' ') || line.starts_with('\t') {
-                i += 1;
-                continue;
-            }
-            let t = line.trim();
-            if let Some(v) = t.strip_prefix("name:") {
-                let v = v.trim().trim_matches('"').trim_matches('\'');
-                if !v.is_empty() {
-                    parsed_name = Some(v.to_string());
-                }
-            } else if let Some(v) = t.strip_prefix("description:") {
-                let val = v.trim();
-                if matches!(val, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
-                    let fold = val.starts_with('>');
-                    let mut collected = Vec::new();
-                    let mut j = i + 1;
-                    while j < hdr_lines.len() {
-                        let next_raw = hdr_lines[j];
-                        if next_raw.trim().is_empty() {
-                            if !fold && !collected.is_empty() {
-                                collected.push(String::new());
-                            }
-                            j += 1;
-                            continue;
-                        }
-                        if next_raw.starts_with(' ') || next_raw.starts_with('\t') {
-                            collected.push(next_raw.trim().to_string());
-                            j += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let joined = if fold {
-                        collected.join(" ")
-                    } else {
-                        collected.join("\n")
-                    };
-                    parsed_desc = Some(joined.trim().to_string());
-                    i = j;
-                    continue;
-                } else {
-                    parsed_desc = Some(val.trim_matches('"').trim_matches('\'').to_string());
-                }
-            }
-            i += 1;
-        }
-        (parsed_name, parsed_desc)
-    };
-    if lines.first().map(|l| l.trim()) == Some("---") {
-        if let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim() == "---") {
-            let (n_opt, d_opt) = parse_yaml_header(&lines[1..=end_idx]);
-            if let Some(n) = n_opt { name = n; }
-            if let Some(d) = d_opt { desc = d; }
-            body = lines[(end_idx + 2)..].join("\n").trim_start_matches('\n').to_string();
-        } else {
-            body = trimmed.to_string();
-        }
-    } else {
-        let (n_opt, d_opt) = parse_yaml_header(&lines[..lines.len().min(20)]);
-        if let Some(n) = n_opt { name = n; }
-        if let Some(d) = d_opt { desc = d; }
-        body = trimmed.to_string();
-    }
-    let enabled = !disabled_lower.contains(&name.trim().to_lowercase());
-    Some(serde_json::json!({
-        "name": name,
-        "description": desc,
-        "body": body,
-        "path": path.to_string_lossy(),
-        "enabled": enabled,
-    }))
 }
 
 /// `extra_frontmatter` — `name:`/`description:` 를 뺀 나머지 frontmatter 줄(끝에 `\n` 포함,
@@ -7552,7 +7422,8 @@ fn extract_extra_frontmatter(raw: &str) -> String {
             if t.starts_with("name:") || t.starts_with("description:") {
                 // 이 키의 들여쓴 멀티라인 연속줄까지 함께 건너뛴다.
                 let mut j = i + 1;
-                while j < hdr.len() && (hdr[j].starts_with(' ') || hdr[j].starts_with('\t')) {
+                // 멀티라인 값 안의 빈 줄도 그 값이다.
+                while j < hdr.len() && (hdr[j].starts_with(' ') || hdr[j].starts_with('\t') || hdr[j].trim().is_empty()) {
                     j += 1;
                 }
                 i = j;
@@ -7588,19 +7459,13 @@ fn skill_slug(name: &str) -> String {
             .map(|d| d.subsec_millis())
             .unwrap_or(0);
         format!("skill-{}-{millis:03}", connect_engine::session::epoch_secs())
-    } else if is_windows_reserved_name(&slug) {
+    } else if connect_engine::agent_manager::is_windows_reserved_name(&slug) {
         format!("skill-{slug}")
     } else {
         slug
     }
 }
 
-/// Windows 가 폴더 이름으로 쓸 수 없는 장치 이름(`con`, `nul`, `com1`…).
-fn is_windows_reserved_name(slug: &str) -> bool {
-    let base = slug.split('.').next().unwrap_or(slug).to_ascii_lowercase();
-    matches!(base.as_str(), "con" | "prn" | "aux" | "nul")
-        || ((base.starts_with("com") || base.starts_with("lpt")) && base.len() == 4 && base.as_bytes()[3].is_ascii_digit())
-}
 
 /// D-8(QA 3차): 스킬 저장 실패 시 화면에 보낼 `settingsSaved` 값 — `addSkillPath` · `updateSkillPath`
 /// 와 같은 모양(`rejected` 에 사유)이다. 성공이면 아무것도 보내지 않는다(빈 `rejected` 는 창을 닫는다).
@@ -7643,16 +7508,27 @@ fn spawn_skills_view(
     proxy: &tao::event_loop::EventLoopProxy<Cmd>,
     after: impl FnOnce(&tao::event_loop::EventLoopProxy<Cmd>) + Send + 'static,
 ) {
+    spawn_skills_view_after(ctx, proxy, || (), move |proxy, ()| after(proxy));
+}
+
+/// `spawn_skills_view` 와 같고, 훑기 전에 같은 스레드에서 `before`(저장)를 먼저 한다.
+fn spawn_skills_view_after<T: 'static>(
+    ctx: &Ctx,
+    proxy: &tao::event_loop::EventLoopProxy<Cmd>,
+    before: impl FnOnce() -> T + Send + 'static,
+    after: impl FnOnce(&tao::event_loop::EventLoopProxy<Cmd>, T) + Send + 'static,
+) {
     let request = SKILLS_VIEW_REQUEST.begin();
     let config_file = ctx.config_file.clone();
     let workspace = ctx.workspace.clone();
     let proxy = proxy.clone();
     thread::spawn(move || {
+        let done = before();
         let view = skills_view(&config_file, &workspace);
         if SKILLS_VIEW_REQUEST.is_latest(request) {
             let _ = eval_call(&proxy, "window.__connectDesktop && window.__connectDesktop.openSkills", &view);
         }
-        after(&proxy);
+        after(&proxy, done);
     });
 }
 
@@ -7691,7 +7567,8 @@ fn set_skill_enabled(config_file: &str, skill_name: &str, enabled: bool) -> Resu
 
 /// 전체 스킬 일괄 적용 / 일괄 해제.
 fn set_all_skills_enabled(config_file: &str, workspace: &str, enabled: bool) -> Result<(), String> {
-    let view = skills_view(config_file, workspace);
+    // 모두 켜기는 이름이 필요 없다 — 훑지 않는다.
+    let view = if enabled { Value::Null } else { skills_view(config_file, workspace) };
     let _guard = config_file::lock();
     ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
@@ -7758,9 +7635,8 @@ fn update_skill(config_file: &str, m: &Value) -> Result<String, String> {
     update_skill_in_workspace(config_file, &ws, m)
 }
 
-fn update_skill_in_workspace(config_file: &str, workspace: &str, m: &Value) -> Result<String, String> {
-    let path_str = m["path"].as_str().unwrap_or("").trim();
-    let new_name = m["name"].as_str().unwrap_or("").trim();
+/// 고치거나 지울 수 있는 `SKILL.md` 인가 — 맞으면 정규화한 경로.
+fn editable_skill_file(config_file: &str, workspace: &str, path_str: &str) -> Result<std::path::PathBuf, String> {
     if path_str.is_empty() || !std::path::Path::new(path_str).is_file() {
         return Err(tr!("수정할 스킬 파일을 찾을 수 없습니다: {path_str}", "Skill file to edit not found: {path_str}"));
     }
@@ -7806,6 +7682,28 @@ fn update_skill_in_workspace(config_file: &str, workspace: &str, m: &Value) -> R
             "Files outside allowed skill directories cannot be edited."
         ));
     }
+    Ok(canon_target)
+}
+
+/// 스킬 삭제 — `SKILL.md` 의 이름을 `SKILL.md.deleted` 로 바꾼다(목록에서 사라지고, 되돌리려면 이름만 되돌린다).
+fn delete_skill(config_file: &str, workspace: &str, path_str: &str) -> Result<(), String> {
+    let target = editable_skill_file(config_file, workspace, path_str.trim())?;
+    let mut removed = target.with_file_name("SKILL.md.deleted");
+    if removed.exists() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+        removed = target.with_file_name(format!("SKILL.md.{stamp}.deleted"));
+    }
+    std::fs::rename(&target, &removed)
+        .map_err(|e| tr!("스킬을 삭제하지 못했습니다: {e}", "Could not delete the skill: {e}"))?;
+    connect_engine::tools::invalidate_skill_index_cache();
+    Ok(())
+}
+
+fn update_skill_in_workspace(config_file: &str, workspace: &str, m: &Value) -> Result<String, String> {
+    let path_str = m["path"].as_str().unwrap_or("").trim();
+    let new_name = m["name"].as_str().unwrap_or("").trim();
+    let canon_target = editable_skill_file(config_file, workspace, path_str)?;
+    let cfg_json = read_config_json(config_file);
     if new_name.is_empty() {
         return Err(tr!("스킬 이름이 비어 있습니다.", "The skill name is empty."));
     }
@@ -7822,7 +7720,9 @@ fn update_skill_in_workspace(config_file: &str, workspace: &str, m: &Value) -> R
     let body = skill_body_or_placeholder(new_name, m["body"].as_str().unwrap_or(""));
     // 8차 QA(D-RT-02, 2026-12-04): 이 편집 폼은 name/description/body 만 다룬다 — 기존 파일에
     // 있던 다른 frontmatter 필드(mcp:/triggers:/version: 등)를 보존한다.
-    let old_raw = std::fs::read_to_string(&canon_target).unwrap_or_default();
+    // CP949·UTF-16 도 목록과 같은 디코더로 읽는다. 읽지 못하면 머리말을 잃으므로 덮어쓰지 않는다.
+    let old_raw = connect_engine::p11_runtime::read_skill_text(&canon_target)
+        .map_err(|e| tr!("기존 스킬 파일을 읽지 못해 저장하지 않았습니다: {e}", "Not saved: the existing skill file could not be read: {e}"))?;
     let extra_frontmatter = extract_extra_frontmatter(&old_raw);
     connect_engine::storage::atomic_write(&canon_target, format_skill_markdown(new_name, desc, &body, &extra_frontmatter).as_bytes())
         .map_err(|e| tr!("스킬 파일을 저장하지 못했습니다: {e}", "Could not save the skill file: {e}"))?;
@@ -7900,15 +7800,36 @@ fn has_other_skill(dir: &std::path::Path, own: &std::path::Path, depth: usize) -
     })
 }
 
+/// `Path::strip_prefix` 와 같고, Windows 에서는 대소문자를 가리지 않는다.
+fn path_strip_prefix_ci(path: &std::path::Path, base: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut rest = path.components();
+    for want in base.components() {
+        let got = rest.next()?;
+        let same = got == want
+            || (cfg!(windows)
+                && got.as_os_str().to_string_lossy().to_lowercase() == want.as_os_str().to_string_lossy().to_lowercase());
+        if !same {
+            return None;
+        }
+    }
+    Some(rest.as_path().to_path_buf())
+}
+
+fn path_starts_with_ci(path: &std::path::Path, base: &std::path::Path) -> bool {
+    path_strip_prefix_ci(path, base).is_some()
+}
+
 /// 폴더째 옮겨도 되는 스킬 폴더인가 — 스킬을 읽는 폴더 안의 것이거나 폴더로 등록한 것만. 플러그인 · 번들
 /// 스킬을 옮기면 그 묶음이 깨지고, `SKILL.md` 파일 하나만 등록한 폴더에는 무관한 파일이 함께 있을 수 있다.
 fn skill_folder_movable(cfg: &Value, workspace: &str, dir: &std::path::Path) -> bool {
     let ws = std::path::Path::new(workspace);
-    let bundled = connect_engine::bundled_skills::root(None).is_some_and(|root| dir.starts_with(root));
-    let listed = skill_roots(cfg, workspace).iter().any(|root| dir != root && dir.starts_with(root));
+    let bundled = connect_engine::bundled_skills::root(None).is_some_and(|root| path_starts_with_ci(dir, &root));
+    let listed = skill_roots(cfg, workspace)
+        .iter()
+        .any(|root| path_strip_prefix_ci(dir, root).is_some_and(|rest| !rest.as_os_str().is_empty()));
     let registered = configured_skill_paths(cfg).iter().any(|p| {
         let path = connect_engine::tools::resolve(ws, p);
-        path.is_dir() && path.starts_with(dir)
+        path.is_dir() && path_starts_with_ci(&path, dir)
     });
     !bundled && (listed || registered)
 }
@@ -7945,7 +7866,8 @@ fn skill_folder_move(
     if to.exists() && std::fs::canonicalize(&to).ok() != std::fs::canonicalize(from).ok() {
         return Err(tr!("이미 있는 폴더입니다: {}", "That folder already exists: {}", to.display()));
     }
-    if to.starts_with(from) {
+    // 대소문자만 바꾸는 이름 변경(`to` == `from`)은 허용한다.
+    if path_strip_prefix_ci(&to, from).is_some_and(|rest| !rest.as_os_str().is_empty()) {
         return Err(tr!("폴더를 자기 안으로 옮길 수 없습니다.", "A folder can't be moved inside itself."));
     }
     let mut protected = vec![
@@ -7956,7 +7878,7 @@ fn skill_folder_move(
     if let Some(home) = connect_engine::claude_compat::user_home_dir() {
         protected.push(home.join(".claude").join("skills"));
     }
-    if protected.iter().any(|p| p.starts_with(from)) || has_other_skill(from, skill_file, 0) {
+    if protected.iter().any(|p| path_starts_with_ci(p, from)) || has_other_skill(from, skill_file, 0) {
         return Err(tr!(
             "이 폴더에는 다른 스킬이나 작업 폴더가 함께 있어 옮길 수 없습니다: {}",
             "This folder also holds other skills or the work folder, so it can't be moved: {}",
@@ -7966,12 +7888,11 @@ fn skill_folder_move(
     // 등록 경로가 이 폴더를 가리키면 등록이 따라가므로 어디로든 옮길 수 있다.
     let follows = configured_skill_paths(cfg).iter().any(|p| {
         let path = connect_engine::tools::resolve(ws, p);
-        path.is_dir() && path.starts_with(from)
+        path.is_dir() && path_starts_with_ci(&path, from)
     });
     let roots = skill_roots(cfg, workspace);
     let listed = roots.iter().any(|root| {
-        to.strip_prefix(root)
-            .is_ok_and(|rest| (1..=3).contains(&rest.components().count()))
+        path_strip_prefix_ci(&to, root).is_some_and(|rest| (1..=3).contains(&rest.components().count()))
     });
     if !follows && !listed {
         let shown = roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(" · ");
@@ -8001,7 +7922,7 @@ fn move_skill_folder(
     std::fs::rename(from, to).map_err(failed)?;
     let ws = std::path::Path::new(workspace);
     for old in configured_skill_paths(&read_config_json(config_file)) {
-        if let Ok(rest) = connect_engine::tools::resolve(ws, &old).strip_prefix(from) {
+        if let Some(rest) = path_strip_prefix_ci(&connect_engine::tools::resolve(ws, &old), from) {
             let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
             update_skill_path(config_file, workspace, &old, &new.to_string_lossy())?;
         }
@@ -10542,6 +10463,8 @@ mod tests {
         let cfg = dir.join("config.json");
         std::fs::write(&cfg, "{}").unwrap();
         let (cfg, ws_s) = (cfg.to_str().unwrap(), ws.to_str().unwrap());
+        // 다른 시험이 공용 스킬 폴더를 비우는 사이에 돌지 않게 한다.
+        let _skills = shared_skills_sandbox(&ws);
         let skills = connect_engine::storage::settings_root(&ws).join("skills");
         let edit = |path: &std::path::Path, body: &str, folder: &std::path::Path| {
             update_skill_in_workspace(cfg, ws_s, &serde_json::json!({
@@ -10685,6 +10608,43 @@ mod tests {
 
     /// 8차 QA(D-RT-02, 2026-12-04): name/description/body 만 다루는 이 편집 폼이 저장할 때마다
     /// 기존 `mcp:`/`triggers:`/`version:` frontmatter 를 통째로 지웠다 — 보존해야 한다.
+    #[test]
+    fn a_utf16_skill_keeps_its_frontmatter_on_save_and_delete_is_reversible() {
+        let dir = tmp("skills-utf16-delete");
+        let skill_dir = dir.join("kr");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        let text = "---\nname: kr\ndescription: |\n  첫 줄\n\n  둘째 줄\npaths: [\"src/**\"]\n---\n본문";
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(&skill_md, utf16).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let (cfg_s, ws_s) = (cfg.to_str().unwrap(), dir.to_str().unwrap());
+        add_skill_path(cfg_s, ws_s, ws_s).unwrap();
+        update_skill_in_workspace(cfg_s, ws_s, &serde_json::json!({
+            "path": skill_md.to_str().unwrap(), "name": "kr", "description": "새 설명", "body": "새 본문"
+        }))
+        .unwrap();
+        let saved = std::fs::read_to_string(&skill_md).unwrap();
+        assert!(saved.contains("paths: [\"src/**\"]") && saved.contains("새 본문"), "{saved}");
+        assert!(!saved.contains("둘째 줄"), "the old multi-line description is replaced, not left behind: {saved}");
+
+        delete_skill(cfg_s, ws_s, skill_md.to_str().unwrap()).unwrap();
+        assert!(!skill_md.exists() && skill_dir.join("SKILL.md.deleted").exists());
+        assert!(delete_skill(cfg_s, ws_s, skill_md.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_checks_ignore_case_on_windows() {
+        let (path, base) = (std::path::Path::new("/Skills/Mine/SKILL.md"), std::path::Path::new("/skills/mine"));
+        assert_eq!(path_starts_with_ci(path, base), cfg!(windows));
+        assert!(!path_starts_with_ci(std::path::Path::new("/skills/minefield"), base), "components, not prefixes");
+        if cfg!(windows) {
+            assert_eq!(path_strip_prefix_ci(path, base).unwrap(), std::path::Path::new("SKILL.md"));
+        }
+    }
+
     #[test]
     fn update_skill_preserves_mcp_triggers_and_version_frontmatter() {
         let dir = tmp("skills-preserve-frontmatter");
@@ -11679,6 +11639,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    fn parse_engine_skill(file: &std::path::Path) -> connect_engine::p11_runtime::SkillRecord {
+        let raw = std::fs::read_to_string(file).unwrap();
+        connect_engine::p11_runtime::parse_skill(&raw, &file.to_string_lossy()).unwrap()
+    }
+
     #[test]
     fn parse_skill_file_reads_multiline_yaml_folded_description() {
         let dir = tmp("skill-yaml");
@@ -11689,9 +11654,9 @@ mod tests {
             &skill_md,
             "---\nname: academy-guide\ndescription: >\n  Interactive academy walkthrough\n  for new developers.\n---\nBody text\n",
         ).unwrap();
-        let parsed = parse_skill_detail(&skill_md, &std::collections::HashSet::new()).unwrap();
-        assert_eq!(parsed["name"], "academy-guide");
-        assert_eq!(parsed["description"], "Interactive academy walkthrough for new developers.");
+        let parsed = parse_engine_skill(&skill_md);
+        assert_eq!(parsed.name, "academy-guide");
+        assert_eq!(parsed.description, "Interactive academy walkthrough for new developers.");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11708,9 +11673,9 @@ mod tests {
             &skill_md,
             "---\nname: my-skill\ndescription: does X\nmcp:\n  name: mcp-srv\n  transport: stdio\n  command: node\n---\nBody text\n",
         ).unwrap();
-        let parsed = parse_skill_detail(&skill_md, &std::collections::HashSet::new()).unwrap();
-        assert_eq!(parsed["name"], "my-skill", "중첩된 mcp.name 에 덮이면 안 된다");
-        assert_eq!(parsed["description"], "does X");
+        let parsed = parse_engine_skill(&skill_md);
+        assert_eq!(parsed.name, "my-skill", "중첩된 mcp.name 에 덮이면 안 된다");
+        assert_eq!(parsed.description, "does X");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

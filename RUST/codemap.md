@@ -82,9 +82,21 @@ RUST/
 
 ### harness/src/ — connect-harness
 
+WebView2 하네스. 화면은 데스크톱과 같은 `connect_engine::webview::page_html()` 을 싣고 엔진은 `connect-engine.exe` 를 자식 프로세스로 띄운다. 종료 코드=실패 검사 수(최대 100) · 시간 초과 124 · 패닉 101 · 입력 오류 2.
+
 | 파일 | 책임 |
 |------|------|
-| `main.rs` | WebView2 하네스, 7개 시나리오(보내기·승인·중지·거부·질문·헤더 select·렌더) · 58개 검사 (question-config 없이 47개). plan/15: 종료 코드=실패 수(최대 100)·감시 스레드(124)·패닉(101)·입력 검증(2), 실행별 조종/세션 파일(`Ctx.run_seq`), 조종 기록은 `connect_engine::control` 사용, WebView2 데이터 폴더는 임시 폴더. 화면은 데스크톱과 같은 `connect_engine::webview::page_html()` 을 싣는다 (엔진 라이브러리 의존). qwen-code 비교조사 3차(2026-12-05, plan/07 §3.4 구현): 이벤트 루프의 `*cf = ControlFlow::Poll`(이벤트 없어도 매 반복 즉시 재개 — CPU 1코어 busy-spin)를 `ControlFlow::WaitUntil(now+25ms)`로 교체 — 실제 이벤트(IPC/Eval 응답)는 그대로 즉시 처리하고, 유휴 시 CPU 점유만 낮춘다(검사 통과 여부는 그대로, 재현 가능한 46개 중 permission-card/question-card 관련 건은 이전부터 별도 stub fixture 부재로 미검증 상태 — 이번 변경과 무관) |
+| `main.rs` | 창·이벤트 루프, 감시 스레드와 종료 절차(`shutdown`), 반복 실행(`--repeat`·`--fail-fast`)·`--watch`, 보고서 출력 |
+| `cli.rs` | 명령줄 옵션 해석(`--only`·`--skip`·`--list`·`--scenario-timeout`·`--with-daemon`·`--json`·`--report`) |
+| `report.rs` | 검사·시나리오·반복 결과와 JSON 보고 |
+| `webview.rs` | 화면과의 통신(`eval`·IPC 수신함·DOM 대기), WebView2 데이터 임시 폴더 |
+| `engine.rs` | 엔진 자식 프로세스(`ChildGuard`)와 출력 전달, stderr 진단 |
+| `scenarios/mod.rs` | 시나리오 등록표와 공용 문맥 `Ctx`(실행별 조종·세션 파일) |
+| `scenarios/basic.rs` | 보내기 · 헤더 select · 렌더 |
+| `scenarios/interactive.rs` | 승인 · 중지 · 거부 · 질문 |
+| `scenarios/daemon.rs` | `--with-daemon`: 상주 엔진 다중 턴 · 실행 중 조향 |
+
+기본 실행은 7개 시나리오 58개 검사(question-config 없이 47개), `--with-daemon` 은 9개 시나리오 71개.
 
 ### desktop/src/ — connect-desktop
 
@@ -154,9 +166,8 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 | `src/config.rs` | `src/config/schema.ts` | 설정 — engine · baseUrl · model · mode · permissionMode · stubMode · **점 표기 키 펼치기**(`expand_dotted_keys`, help 가 광고한 경로 — `"connectCode.maxIterations": 30` 같은 평면 키) · 로딩 실패 메시지는 파일 경로+이유를 함께 낸다 |
 | `src/provider.rs` | `src/providers/` | 프로바이더 — openai-compat · anthropic · stub |
 | `src/agent.rs` | `src/engine/agent/` + `vs2022/.../Engine/` | 에이전트 루프 — 도구 · 권한 · 질문 · 조종 파일 폴링 · AGENTS.md 시스템 주입 · **사전 창 크기 탐지(`effective_window <= 16_384` 시 코어 도구 축약 및 시스템 프롬프트 슬림화)** · `run_subagent` · **툴 루프 가드**(동일 지문 3회 반복 중단) · **실행 로그 배선** · slash 워크플로(/plan-execute · /goal · /ultrawork) |
-| `src/exec_log.rs` | `src/engine/runtime` `RunExecutionLog`/`LogRedaction` | 실행 로그 — `LOG/` JSONL(run-start/end · tool · event) + 비밀 마스킹(이름 1차 · 형태 2차) · `retain()` 이 `run_start` 에서 실행 로그 `run-*.jsonl` 만 `max_files` 까지 정리(이력 파일·자기 로그 제외) |
+| `src/exec_log.rs` | `src/engine/runtime` `RunExecutionLog`/`LogRedaction` | 실행 로그 — `LOG/` JSONL(run-start/end · tool · event) + 비밀 마스킹(이름 1차 · 형태 2차) · `retain()` 이 `run_start` 에서 실행 로그 `run-*.jsonl` 만 `max_files` 까지 정리(이력 파일·자기 로그 제외) · 한 실행의 로그가 10MB 를 넘으면 `run-<id>.1.jsonl` 하나로 회전 |
 | `src/tty.rs` | `src/cli` `StdinArbiter`/`CliPermissionPrompter`/`CliQuestionHandler`/`ttyRenderer` | CLI 터미널 인터랙션 — stdin 줄 중재(권한 y/n · 질문 · 조향, 제한 시간이 있는 대기는 `stdin_lines_until`), tool-error 접기 |
-| `src/plan_graph.rs` | `src/engine/runtime` `PlanGraph*.ts`/`PlanGraphNodes.ts` | 계획 그래프 — 노드·의존성·사이클 감지·topological 순서·ready 노드 |
 | `src/background.rs` | `src/engine/runtime` `WorkerTaskStore`/`InProcessTeammateTask` | 워커 작업 저장소 — `worker_task`·`worker_task_output`·`worker_task_stop` 도구 3종(pending→running→stopped) |
 | `src/brain.rs` | `src/engine/runtime` `OkfVaultStore`/`VaultIndexRetriever` | Second Brain — 개념 vault(사용자 폴더 `brain/`) + `secondBrain.retrievalMode`(`vectorless`/`vector`/`hybrid`) 기반 키워드·`BrainVectorStore` 코사인 유사도·`BrainGraph` 하이브리드 검색, `brain_write`·`brain_query`·`brain_read` 도구 3종 |
 | `src/run_history.rs` | `src/engine/runtime` `RunHistoryService` | 실행 이력 — `LOG/run-history.jsonl` + `LOG/last-run.json` (`model`·토큰·`ttftMs`·`elapsedMs`·`tokensPerSec` 포함), 타임라인 + `run_log_lookup` 도구(비밀 마스킹) · 보관 상한 `MAX_HISTORY_RECORDS`(2000) |
@@ -187,7 +198,7 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 | `src/p8_context.rs` | `src/engine/contextStore` `ContextIndexer`/`IndexBatchWriter`/`FolderIndexer`/`CompressionLedger`/`BlockRender`/`StoredContentPrivacy`/`RuleExtractor`/`EventSignals` | P8 contextStore — 신호 키·규칙 추출·비밀 판정·압축 블록·인덱스 |
 | `src/p9_runtime.rs` | `src/engine/runtime` `SemanticVerifier`/`CoverageLedger`/`CompactionAnchor`/`ContextBudgetPlanner`/`PreSendBudgetGate`/`PhaseBoundaryTelemetry`/`ContinuityCapsule`/`RequestMemorySampler`/`SummaryRequestMetrics`/`RunLease` | C4·C5·C6 런타임 — 검증기·커버리지·앵커·예산·송신 게이트·캡슐·리스 |
 | `src/p10_tools.rs` | `src/engine/tools` `ToolCallNormalizer`/`NativeToolProvider` · `hooks/impls` `ContextInjectionHook`/`MemoryContextHook` · `net` `SafeFetch` | C9·C11·C13 — 호출 정규화·프로바이더 해석·컨텍스트 주입·메모리 주입·URL/주소 판정 |
-| `src/p11_runtime.rs` | `src/providers` `ProviderRequestCoordinator` · `src/engine/runtime` `ContextWindowRegistry` · `src/config` `settingsRegistry` · `src/skills` `SkillLoader`/`SkillIndex` | C2·C3·C5·C13 — 레인 조정·창 학습·설정 레지스트리·스킬 파싱/검색 |
+| `src/p11_runtime.rs` | `src/providers` `ProviderRequestCoordinator` · `src/engine/runtime` `ContextWindowRegistry` · `src/config` `settingsRegistry` · `src/skills` `SkillIndex` | C2·C3·C5·C13 — 레인 조정·창 학습·설정 레지스트리·스킬 파싱/검색 |
 | `src/p12_auth.rs` | `src/providers` `visionInput` · `src/auth` `TokenStore` · `src/engine/plugins` `PluginLoader` · `src/telemetry` `Span` | C3·C13 — 비전 판정·OAuth 토큰·플러그인 로드·스팬 측정. **배선**: agent.rs run/summary 경계 span → OtlpExporter.export (켜져 있을 때만), OAuth 3단계 실동작, doctor 의 oauth_status/otel_status |
 | `src/p13_merge.rs` | `apply_agent_merge` — 병합 계획·안전 게이트 | apply_agent_merge — 브랜치·파일·충돌 감지 + 클린 트리 판정(`execute_git_status_in` `.connect-code/` 런타임 폴더 예외 필터). **배선**: 도구 디스패치 등록 (p4) — 저장소 확인 → ref 검증 → merge → 충돌 시 abort |
 | `src/p14_kb.rs` | `src/engine/runtime` `OpenKbCompiler` | OpenKbCompiler — 엔티티 본문 구성·bullet 파싱·진단 결과. **배선**: brain.rs `brain_write` 저장 시 배치 진입점 (p7) |
@@ -205,11 +216,11 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 | `src/i18n.rs` | `src/i18n/` | 다국어 — ko · en |
 | `src/agents.rs` | `src/engine/runtime` `AgentCatalog` | 에이전트 카탈로그 — 9종 + `delegate_task` 유효성 |
 | `src/brain_vec.rs` | `src/engine/runtime` `BrainEmbedder`/`BrainVectorStore`/`BrainGraph` | Second Brain 벡터 — 토큰 빈도 임베딩 + 코사인 + 태그 그래프 |
-| `src/compact_quality.rs` | `src/engine/runtime` `SummaryQualityGate`/`ProtectionSet`/`RangeSelector` | 압축 품질 게이트 + 보호 세트 + 범위 선택 |
+| `src/compact_quality.rs` | `src/engine/runtime` `SummaryQualityGate` | 압축 품질 게이트 |
 | `src/context_index.rs` | `src/engine/contextStore` `Chunker`/`FtsQueryBuilder` | 컨텍스트 청크 + FTS5 쿼리 빌더 |
 | `src/cowork.rs` | `src/cowork/` | Cowork — 문서·이미지·오피스. PDF: ASCII 문서는 Helvetica, 그 밖은 시스템 글꼴의 필요한 글자를 넣음(Type0/CIDFontType2 + ToUnicode, 폭 기준 줄바꿈, 없는 글자는 `?` 로 바꾸고 알림), `pdf_read` 는 ToUnicode 해석. 이미지 생성은 원본 `OpenAICompatImageProvider` 규칙 (생성 능력 판정 먼저, b64_json 만 후보, URL-only 거부) — 디스패치 arm 배선. 전체점검 QA(2026-12-04): `read_zip` 이 `office.rs::read_zip` 과 같은 규칙(바이너리 항목은 `.xml`/`.rels` 가 아니면 건너뜀)으로 맞춰져 docx 썸네일 같은 이진 항목 하나로 archive 전체를 못 읽던 결함을 고쳤다. `docx_read` 는 `extract_w_t_runs()`(속성 유무 무관 `<w:t`, `<w:tbl>`/`<w:tc>`/`<w:tr>` 는 제외)로 교체. `pdf_objects` 는 `decode_ascii85()` 를 거쳐 `/Filter [/ASCII85Decode /FlateDecode]` 체인 스트림을 올바로 해제 |
 | `src/doctor.rs` | `src/cli/doctor.ts` | 프로바이더 연결 진단 |
-| `src/ledger.rs` | `src/engine/runtime` `MessageLedger`/`Doctor`/`Purge` | 메시지 원장 + 정리 |
+| `src/ledger.rs` | `src/engine/runtime` `ContextStoreDoctor` | 컨텍스트 저장소 진단(CLI doctor) |
 | `src/memory.rs` | `src/engine/runtime` `ProjectMemoryStore`/`SharedMemoryStore`/`WikiStore` | 메모리 저장소 3종(JSON 파일) |
 | `src/plugin.rs` | `src/engine/plugins` `ManifestParser`·`PluginLoader`·`PluginSandbox`·`PluginTools` | 플러그인 매니페스트 파싱·검증 + 로더(경로 목록·충돌 선점) + 샌드박스(stdio 어댑터) + 도구 변환 (p6) |
 | `src/reasoning_echo.rs` | `src/engine/runtime` `ReasoningEcho` | 추론 추출 + `<thinking>` 블록 + `reasoning-echo` 이벤트 |
@@ -218,7 +229,6 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 | `src/smart_routing.rs` | `src/providers` `SmartRoutingProvider` | 프롬프트 복잡도→모델 라우팅 |
 | `src/text_tool_call.rs` | `src/providers` `sseParser` text fallback | 텍스트 function-call 파싱(`tool_call` 블록 + `name({...})`) |
 | `src/trace.rs` | `src/engine/runtime` `ExecutionTrace`/`RecoveryRecipes` | 실행 트레이스 + 복구 레시피 |
-| `src/worker_heartbeat.rs` | `src/engine/runtime` `WorkerHeartbeat` | 워커 하트비트 — liveness + stale 감지 |
 | `src/webview_state.rs` | `src/webview` `ThinkModeViewState`/`AutoModeWarning`/`ConfigWriteScope` | 웹뷰 상태 — think 상태 + AUTO 경고 + 설정 쓰기 범위 |
 
 ## harness/ — WebView2 검증 호스트

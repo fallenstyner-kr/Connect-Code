@@ -38,10 +38,20 @@ fn main() {
     // SH-08(코드감사 2026-12-01): `--daemon`이 아니든 턴마다 재기동하는 데몬이든, 스킬이
     // 띄운 MCP 자식이 엔진 종료 뒤에도 떠 있을 수 있었다(Windows 는 부모가 죽어도 자식을
     // 자동으로 거두지 않는다) — 종료 전에 정리한다.
-    connect_engine::p15_mcp_skill::shared_manager()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .stop_all();
+    // 서브 에이전트가 빌려 쓰던 풀의 MCP 서버도 함께 끝낸다.
+    connect_engine::mcp_pool::shared_pool().shutdown_all();
+    // 스킬 MCP 호출이 락을 쥔 채 멈춰 있으면 종료까지 멈춘다 — 잠깐만 기다린다.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match connect_engine::p15_mcp_skill::shared_manager().try_lock() {
+            Ok(mut mgr) => break mgr.stop_all(),
+            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner().stop_all(),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            Err(std::sync::TryLockError::WouldBlock) => break,
+        }
+    }
     std::process::exit(code);
 }
 
@@ -931,7 +941,7 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
-            let saved_path = agent_manager::save_agents_config(&cwd, &cfg)
+            let saved_path = agent_manager::save_agents_config_for(&cwd, &cfg, settings.as_ref())
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             connect_engine::workspace_exec::trust_saved_agents_config(
                 &cwd,

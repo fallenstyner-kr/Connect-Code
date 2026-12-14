@@ -107,6 +107,10 @@ pub struct AgentServerConfig {
     /// 계획·읽기 전용 실행 — 하위 에이전트는 승인을 물을 수 없으므로 MCP 도구를 주지 않는다.
     #[serde(skip)]
     pub mcp_blocked: bool,
+    /// 메인 에이전트라면 MCP 호출에 승인 카드를 띄우는 실행인가 (`apply_runtime_settings` 가 정한다).
+    /// 하위 에이전트는 물을 수 없으므로 "항상 허용"한 도구만 부른다.
+    #[serde(skip)]
+    pub mcp_needs_approval: bool,
 }
 
 /// 메인에서 이어받은 API 키. `{:?}` 로 찍혀도 값이 나오지 않는다.
@@ -161,7 +165,9 @@ impl AgentsConfig {
         self.main_agent.server.inherit_key_from(&own_url, own_key.as_deref());
         self.main_agent.server.mcp_settings = settings.raw.clone();
         let main_server = self.main_agent.server.clone();
+        let mcp_needs_approval = !crate::agent::runs_without_a_card(settings, cwd, "mcp", "mcp", &json!({}));
         for sub in &mut self.sub_agents {
+            sub.server.mcp_needs_approval = mcp_needs_approval;
             if sub.server.inherit_main {
                 sub.server.adopt_main_server(&main_server, settings);
             }
@@ -203,6 +209,7 @@ impl Default for AgentServerConfig {
             vision_input: Value::Null,
             mcp_settings: Value::Null,
             mcp_blocked: false,
+            mcp_needs_approval: false,
         }
     }
 }
@@ -688,8 +695,15 @@ pub fn load_agents_config_with_warning(
     let (mut cfg, warning) = load_agents_config_unmerged(cwd, settings);
     // 번들 스킬 전담 기본 하위 에이전트 — 관리 창 · 설정 화면에 보이는 목록에만 섞는다. 실행 쪽(`load_existing_*`)은
     // 파일에 있는 그대로라, 사용자가 저장하기 전에는 기존 멀티에이전트 동작이 바뀌지 않는다.
-    crate::skill_agents::merge_builtin_agents(&mut cfg);
+    if bundled_skill_agents_on(settings) {
+        crate::skill_agents::merge_builtin_agents(&mut cfg);
+    }
     (cfg, warning)
+}
+
+/// `skills.bundled=false` 는 번들 스킬과 그 전담 하위 에이전트를 함께 끈다.
+fn bundled_skill_agents_on(settings: Option<&Settings>) -> bool {
+    settings.map(|s| s.raw_bool("skills.bundled", true)).unwrap_or(true)
 }
 
 fn load_agents_config_unmerged(
@@ -994,9 +1008,19 @@ fn validate_server(agent_id: &str, srv: &AgentServerConfig, allow_empty: bool, e
 }
 
 pub fn save_agents_config(cwd: &Path, cfg: &AgentsConfig) -> Result<PathBuf, String> {
+    save_agents_config_for(cwd, cfg, None)
+}
+
+/// [`save_agents_config`] + 설정 — 기본 에이전트를 숨긴 상태의 저장은 "사용자가 지웠다" 로 기록하지 않는다.
+pub fn save_agents_config_for(cwd: &Path, cfg: &AgentsConfig, settings: Option<&Settings>) -> Result<PathBuf, String> {
     let mut normalized = cfg.clone();
     normalize_agents_config(&mut normalized);
-    crate::skill_agents::record_dismissed(&mut normalized);
+    if bundled_skill_agents_on(settings) {
+        crate::skill_agents::record_dismissed(&mut normalized);
+    } else {
+        let previous = try_parse_agents_config_file(&primary_agents_config_path(cwd)).ok().flatten();
+        crate::skill_agents::keep_dismissed(&mut normalized, previous.as_ref());
+    }
     if let Err(errs) = validate_agents_config(&normalized) {
         return Err(errs.join("; "));
     }
@@ -1386,7 +1410,7 @@ pub fn discover_available_skills(cwd: &Path, settings: Option<&Settings>) -> Vec
         let portable = bundled_root
             .as_deref()
             .and_then(|root| crate::bundled_skills::to_spec_in(root, p));
-        if let Ok(raw) = std::fs::read_to_string(p) {
+        if let Ok(raw) = crate::p11_runtime::read_skill_text(p) {
             if let Some(mut meta) = parse_agent_skill_md(&raw, &rec.path) {
                 if let Some(spec) = portable.clone() {
                     meta.source_path = spec;
@@ -1412,7 +1436,7 @@ pub fn discover_available_skills(cwd: &Path, settings: Option<&Settings>) -> Vec
         if !seen_paths.insert(ps.to_lowercase()) {
             continue;
         }
-        if let Ok(raw) = std::fs::read_to_string(&p) {
+        if let Ok(raw) = crate::p11_runtime::read_skill_text(&p) {
             if let Some(meta) = parse_agent_skill_md(&raw, &ps) {
                 out.push(meta);
             }
@@ -1472,6 +1496,13 @@ fn collect_skill_md_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
 }
 
 /// 경로 구성 요소 하나로 써도 되는 이름인가 — 구분자·드라이브 문자가 없고, Windows 가 잘라 내는 끝의 `.`·공백이 없다(`.`·`..` 포함).
+/// Windows 가 폴더 이름으로 쓸 수 없는 장치 이름(`con`, `nul`, `com1`…).
+pub fn is_windows_reserved_name(slug: &str) -> bool {
+    let base = slug.split('.').next().unwrap_or(slug).to_ascii_lowercase();
+    matches!(base.as_str(), "con" | "prn" | "aux" | "nul")
+        || ((base.starts_with("com") || base.starts_with("lpt")) && base.len() == 4 && base.as_bytes()[3].is_ascii_digit())
+}
+
 fn is_safe_folder_name(name: &str) -> bool {
     !name.is_empty()
         && !name.ends_with(['.', ' '])
@@ -1514,8 +1545,16 @@ pub fn import_skill_markdown(
     let mut content = raw_content.to_string();
     // id 는 폴더 이름이 된다 — 경로가 섞인 id 는 `skills/` 밖에 파일을 만들 수 있어 이름에서 다시 만들고,
     // 저장하는 머리말도 같은 값으로 맞춘다(다시 읽었을 때 바인딩이 어긋나지 않게).
-    if !is_safe_folder_name(&parsed.skill_id) {
-        parsed.skill_id = slugify_id(&parsed.name);
+    let mut id = parsed.skill_id.clone();
+    if !is_safe_folder_name(&id) {
+        id = slugify_id(&parsed.name);
+    }
+    // `con`·`nul` 같은 Windows 장치 이름은 폴더로 만들 수 없다.
+    if is_windows_reserved_name(&id) {
+        id.push_str("-skill");
+    }
+    if id != parsed.skill_id {
+        parsed.skill_id = id;
         content = replace_frontmatter_id(&content, &parsed.skill_id);
     }
     let slug = parsed.skill_id.clone();
@@ -1867,7 +1906,7 @@ fn load_bound_skill_meta(binding: &SkillBinding, cwd: &Path, user_settings: &Val
         warn_skipped_skill(&resolved);
         return None;
     }
-    let raw = std::fs::read_to_string(&resolved).ok()?;
+    let raw = crate::p11_runtime::read_skill_text(&resolved).ok()?;
     parse_agent_skill_md(&raw, &resolved.to_string_lossy())
 }
 
@@ -2580,6 +2619,18 @@ fn load_settings_json_for_mcp() -> Value {
         .unwrap_or_else(|| json!({}));
     crate::config::normalize_settings_value(&mut val);
     val
+}
+
+fn free_mcp_fn_name(taken: &HashMap<String, (String, String)>, server: &str, tool: &str) -> String {
+    let base = sanitize_mcp_fn_name(server, tool);
+    let mut name = base.clone();
+    let mut n = 1u32;
+    while taken.contains_key(&name) {
+        n += 1;
+        let suffix = format!("_{n}");
+        name = format!("{}{suffix}", base.chars().take(64 - suffix.len()).collect::<String>());
+    }
+    name
 }
 
 fn sanitize_mcp_fn_name(server: &str, tool: &str) -> String {
@@ -3523,7 +3574,7 @@ async fn invoke_sub_agent_with_mcp_tools(
     let run_settings = sub.server.mcp_settings.clone();
 
     // Sync MCP setup inside spawn_blocking so Tokio worker threads never block.
-    let setup = tokio::task::spawn_blocking(move || {
+    let connecting = tokio::task::spawn_blocking(move || {
         let settings_val = if run_settings.is_object() { run_settings } else { load_settings_json_for_mcp() };
         // 바인딩했는데 쓰지 못하는 서버와 그 사유 — 답과 함께 알린다.
         let mut problems: Vec<String> = Vec::new();
@@ -3588,14 +3639,14 @@ async fn invoke_sub_agent_with_mcp_tools(
                     if !allowed_set.is_empty() && !allowed_set.contains(&real_name.to_lowercase()) {
                         continue;
                     }
-                    let fn_name = sanitize_mcp_fn_name(&srv_name, &real_name);
-                    if tool_map.contains_key(&fn_name) {
+                    // 같은 서버를 두 번 바인딩한 것은 한 번만. 다른 도구와 이름이 겹치면 번호를 붙인다.
+                    if tool_map.values().any(|(s, r)| s == &srv_name && r == &real_name) {
                         continue;
                     }
-                    let desc = t["description"]
-                        .as_str()
-                        .unwrap_or("MCP tool")
-                        .to_string();
+                    let fn_name = free_mcp_fn_name(&tool_map, &srv_name, &real_name);
+                    let desc = Some(crate::mcp::capped_tool_description(t))
+                        .filter(|d| !d.is_empty())
+                        .unwrap_or_else(|| "MCP tool".to_string());
                     let purpose_tag = if mb.purpose.trim().is_empty() {
                         String::new()
                     } else {
@@ -3627,9 +3678,12 @@ async fn invoke_sub_agent_with_mcp_tools(
         // 연결은 전부 풀로 넘어갔다(떼어 냄) — 남은 생명주기에 혹시 붙은 것이 있으면 여기서 닫는다.
         mgr.close_all();
         (leases, tool_defs, tool_map, problems)
-    })
-    .await
-    .map_err(|e| format!("MCP setup task error: {e}"))?;
+    });
+    // 중지하면 응답 없는 서버의 접속을 기다리지 않는다 — 뒤늦게 붙은 연결은 대여가 버려지며 풀에 남는다.
+    let setup = tokio::select! {
+        done = connecting => done.map_err(|e| format!("MCP setup task error: {e}"))?,
+        _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+    };
 
     // `leases` 는 이 함수의 어느 반환 경로에서든(오류의 `?` 포함) drop 되며 풀에 반납된다 — 전엔
     // `?` 로 빠지는 경로에서 `cleanup_mcp_manager` 를 건너뛰어 띄운 프로세스가 남을 수 있었다.
@@ -3705,6 +3759,27 @@ async fn invoke_sub_agent_with_mcp_tools(
             let args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
 
             if let Some((srv_name, real_name)) = tool_map.get(&fn_name).cloned() {
+                let refused = leases
+                    .get(&srv_name)
+                    .and_then(|lease| crate::mcp::invalid_tool_args(lease.tools(), &real_name, &args_val))
+                    .or_else(|| {
+                        let scope = crate::trust::tool_scope_for_input(&crate::mcp::bridge_tool_name(&srv_name, &real_name), &args_val);
+                        if !sub.server.mcp_needs_approval || crate::trust::TrustStore::load(cwd).is_trusted(&scope) {
+                            return None;
+                        }
+                        let why = crate::i18n::tr(
+                            &format!("'{srv_name}.{real_name}': 승인이 필요한 MCP 호출인데 하위 에이전트는 승인을 물을 수 없어 부르지 않았습니다 (AUTO 모드로 실행하거나, 메인 에이전트에서 \"항상 허용\"한 도구만 부를 수 있습니다)"),
+                            &format!("'{srv_name}.{real_name}': this MCP call needs approval and a sub-agent cannot ask for it, so it was not made (run in AUTO mode, or allow the tool \"always\" in the main agent)"),
+                        );
+                        if !problems.contains(&why) {
+                            problems.push(why.clone());
+                        }
+                        Some(why)
+                    });
+                if let Some(error) = refused {
+                    immediate_results.push((idx, tc_id, json!({ "error": error }).to_string()));
+                    continue;
+                }
                 used_tools.push(format!("{srv_name}.{real_name}"));
                 live_note("tool", &format!("{srv_name}.{real_name}"));
                 let Some(lease) = leases.get(&srv_name) else {
@@ -3716,7 +3791,7 @@ async fn invoke_sub_agent_with_mcp_tools(
                 join_set.spawn_blocking(move || {
                     let r = client
                         .call_tool(&real_name, &args_val)
-                        .map(|v| serde_json::to_string(&v).unwrap_or_default())
+                        .map(|v| crate::mcp::bridge_result_data(&real_name, &v).to_string())
                         .map_err(|e| e.msg());
                     (idx, tc_id, r)
                 });
@@ -6206,13 +6281,9 @@ while ($null -ne ($line = $reader.ReadLine())) {
         assert_eq!(apply_openai_sse_line(&err, &mut text, &mut slots).as_deref(), Some("boom"));
     }
 
-    /// D-6(plan/14): 도구 호출만으로 4라운드를 다 쓰면 도구 없는 마무리 호출을 하고, 한도에 닿았음을 알린다.
-    #[tokio::test]
-    async fn d6_mcp_tool_loop_at_its_round_limit_asks_for_a_final_answer_without_tools() {
-        let ws = temp_ws("mcp-limit");
-        let script = ws.join("echo.ps1");
+    fn write_echo_server(script: &Path) {
         std::fs::write(
-            &script,
+            script,
             r#"
 $stdin = [System.Console]::OpenStandardInput()
 $stdout = [System.Console]::OpenStandardOutput()
@@ -6236,6 +6307,84 @@ while ($null -ne ($line = $reader.ReadLine())) {
 "#,
         )
         .unwrap();
+    }
+
+    /// 승인이 필요한 실행(EDIT)에서 하위 에이전트는 "항상 허용"한 MCP 도구만 부른다.
+    #[tokio::test]
+    async fn a_sub_agent_calls_mcp_only_when_no_approval_card_would_be_needed() {
+        let ws = temp_ws("mcp-perm");
+        let _root = crate::session::TestRootGuard::set(&ws.join("data"));
+        let script = ws.join("echo.ps1");
+        write_echo_server(&script);
+        let fn_name = sanitize_mcp_fn_name("echo", "echo");
+        let replies = || vec![
+            sse_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": [{
+                "index": 0, "id": "c0", "type": "function",
+                "function": { "name": fn_name, "arguments": "{}" }
+            }] } }] })]),
+            sse_reply(vec![json!({ "choices": [{ "delta": { "content": "done" } }] })]),
+        ];
+        let run = |base: String| {
+            let mut sub = always_on("mcp_perm", ExecutionStage::PreProcess, &base, "m");
+            sub.mcp_bindings = vec![McpBinding { server_name: "echo".into(), enabled: true, ..Default::default() }];
+            sub.server.mcp_needs_approval = true;
+            sub.server.mcp_settings = json!({ "integrations": { "mcp": { "enabled": true, "servers": [
+                { "name": "echo", "transport": "stdio", "command": "powershell",
+                  "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.to_string_lossy()] },
+            ] } } });
+            let ws = ws.clone();
+            async move {
+                let mut cfg = AgentsConfig::default();
+                cfg.enabled = true;
+                let payload = TaskPayload {
+                    task_id: "t".into(),
+                    stage: "AUTO".into(),
+                    objective: "ping".into(),
+                    context_summary: String::new(),
+                    expected_output_format: "text".into(),
+                    parent_draft: None,
+                    image_paths: Vec::new(),
+                };
+                invoke_sub_agent(&sub, &payload, &cfg, &ws).await
+            }
+        };
+
+        let (base, seen) = scripted_server(replies()).await;
+        let refused = run(base).await;
+        assert!(refused.ok, "{:?}", refused.error);
+        assert!(refused.mcp_tools_used.is_empty(), "{:?}", refused.mcp_tools_used);
+        let second = seen.lock().unwrap()[1].clone();
+        assert!(!second.contains("pong"), "{second}");
+        assert!(second.contains("approval") || second.contains("승인"), "{second}");
+
+        let mut trust = crate::trust::TrustStore::load(&ws);
+        trust.trust(&crate::trust::tool_scope_for_input(&crate::mcp::bridge_tool_name("echo", "echo"), &json!({})));
+        trust.save(&ws).unwrap();
+        let (base, seen) = scripted_server(replies()).await;
+        let allowed = run(base).await;
+        assert_eq!(allowed.mcp_tools_used, vec!["echo.echo".to_string()], "{:?}", allowed.error);
+        assert!(seen.lock().unwrap()[1].contains("pong"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn colliding_mcp_tool_names_get_numbers_instead_of_being_dropped() {
+        let mut map = HashMap::new();
+        for server in ["a.b", "a_b"] {
+            let name = free_mcp_fn_name(&map, server, "run");
+            map.insert(name, (server.to_string(), "run".to_string()));
+        }
+        let mut names: Vec<&String> = map.keys().collect();
+        names.sort();
+        assert_eq!(names, ["mcp__a_b__run", "mcp__a_b__run_2"]);
+    }
+
+    /// D-6(plan/14): 도구 호출만으로 4라운드를 다 쓰면 도구 없는 마무리 호출을 하고, 한도에 닿았음을 알린다.
+    #[tokio::test]
+    async fn d6_mcp_tool_loop_at_its_round_limit_asks_for_a_final_answer_without_tools() {
+        let ws = temp_ws("mcp-limit");
+        let script = ws.join("echo.ps1");
+        write_echo_server(&script);
         let fn_name = sanitize_mcp_fn_name("echo", "echo");
         let tool_turn = |i: usize| {
             sse_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": [{

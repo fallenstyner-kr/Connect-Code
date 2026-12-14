@@ -18,13 +18,33 @@ pub struct GstackSkill {
 /// 워크스페이스의 `Skill/Gstack/<이름>/SKILL.md` 를 읽는다 (원본과 같은 위치·같은 규칙).
 pub struct GstackLoader {
     root: std::path::PathBuf,
+    /// `skills.disabled` — 소문자 이름.
+    disabled: Vec<String>,
 }
 
 impl GstackLoader {
     pub fn new(root: &Path) -> Self {
         GstackLoader {
             root: root.to_path_buf(),
+            disabled: Vec::new(),
         }
+    }
+
+    pub fn without(mut self, disabled: &[String]) -> Self {
+        self.disabled = disabled.iter().map(|n| n.trim().to_lowercase()).collect();
+        self
+    }
+
+    /// 상한 안에서 읽고, 끈 스킬과 `disable-model-invocation` 스킬은 없는 것으로 친다(`skill` 도구는 모델이 부른다).
+    fn read(&self, dir_name: &str, file: &Path) -> Option<GstackSkill> {
+        let body = crate::p11_runtime::read_skill_text(file).ok()?;
+        let meta = crate::p11_runtime::parse_skill(&body, &file.to_string_lossy());
+        let name = slash_name(dir_name);
+        let off = |n: &str| self.disabled.contains(&n.trim().to_lowercase());
+        if off(&name) || off(dir_name) || meta.is_some_and(|m| m.disable_model_invocation || off(&m.name)) {
+            return None;
+        }
+        Some(GstackSkill { name, title: title_from(&body, dir_name), path: file.to_string_lossy().into_owned(), body })
     }
 
     /// `Skill/Gstack` 의 스킬 목록 — 이름 오름차순. 디렉터리가 없으면 빈 목록.
@@ -37,15 +57,7 @@ impl GstackLoader {
             .flatten()
             .filter(|e| e.path().is_dir())
             .filter_map(|e| {
-                let file = e.path().join("SKILL.md");
-                let body = std::fs::read_to_string(&file).ok()?;
-                let dir_name = e.file_name().to_string_lossy().into_owned();
-                Some(GstackSkill {
-                    name: slash_name(&dir_name),
-                    title: title_from(&body, &dir_name),
-                    path: file.to_string_lossy().into_owned(),
-                    body,
-                })
+                self.read(&e.file_name().to_string_lossy(), &e.path().join("SKILL.md"))
             })
             .collect();
         skills.sort_by(|a, b| a.name.cmp(&b.name));
@@ -69,13 +81,8 @@ impl GstackLoader {
             let base = self.root.join("Skill").join("Gstack");
             let direct = base.join(name).join("SKILL.md");
             if crate::workspace_guard::is_within_workspace(&base, &direct) {
-                if let Ok(body) = std::fs::read_to_string(&direct) {
-                    return Some(GstackSkill {
-                        name: slash_name(name),
-                        title: title_from(&body, name),
-                        path: direct.to_string_lossy().into_owned(),
-                        body,
-                    });
+                if let Some(skill) = self.read(name, &direct) {
+                    return Some(skill);
                 }
             }
         }
@@ -186,6 +193,10 @@ mod tests {
         assert!(ok3);
         let (ok4, _, msg4) = skill_tool(&loader, &json!({ "action": "bogus" }));
         assert!(!ok4 && msg4.contains("Use list or read"));
+        // 끈 스킬 · 모델에게 숨긴 스킬은 목록에도 읽기에도 없다.
+        assert!(GstackLoader::new(&dir).without(&["X".into()]).get("review-code").is_none());
+        std::fs::write(base.join("SKILL.md"), "---\ndisable-model-invocation: true\n---\nbody").unwrap();
+        assert!(loader.list().is_empty() && loader.get("gstack-review-code").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -466,6 +466,10 @@ impl RunExecutionLog {
     }
 
     fn write(&self, v: Value) {
+        // 한 실행의 로그도 한도를 넘으면 `.1.jsonl` 하나로 돌린다(보존 정리 대상에 함께 든다).
+        if self.needs_rotation() {
+            let _ = std::fs::rename(&self.path, self.path.with_extension("1.jsonl"));
+        }
         if let Ok(raw) = serde_json::to_string(&v) {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -518,6 +522,24 @@ fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_run_log_rotates_into_one_backup() {
+        let dir = std::env::temp_dir().join(format!("connect-rotate-{}", uuid::Uuid::new_v4()));
+        let mut log = RunExecutionLog::open_with_config(
+            &dir,
+            "r1",
+            ExecutionLogConfig { max_file_size: 200, logs_dir_name: "own-logs".into(), ..Default::default() },
+        );
+        log.run_start("test", &json!({}));
+        for turn in 0..20 {
+            log.event("tick", &"x".repeat(50), turn);
+        }
+        let size = |name: &str| std::fs::metadata(dir.join("own-logs").join(name)).map(|m| m.len()).unwrap_or(0);
+        assert!(size("run-r1.1.jsonl") > 0, "이전 분량은 백업에 남는다");
+        assert!(size("run-r1.jsonl") > 0 && size("run-r1.jsonl") <= 200 + 200, "현재 파일은 한도 근처를 넘지 않는다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn redacts_named_api_key() {

@@ -3549,3 +3549,44 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
   선언하지 않는다(선언하면 공식 filesystem 서버가 설정한 폴더 인자를 이 목록으로 바꾼다). 실제 모델로 작업 폴더
   (한글·공백·`%` 이름) 안은 읽고 밖은 거절하는 것을 확인.
 - **확인 안 함**: VS Code·VS2022 화면, Windows 외. HTTP 전송에서 서버가 보내는 요청(`ping` 등).
+
+## 2026-12-14 — 하네스·스킬·MCP 전수 점검(`plan/20`) 결함 수정 (v1.3.3)
+
+`plan/20` 의 36개 항목(P0 3 · P1 21 · P2 12)을 코드에서 확인하고 고쳤다. 항목별 근거는 그 문서에 있다.
+
+- **P0**: `/skill add` 인자가 하나일 때의 패닉 · 도구 결과 사이에 끼던 폴더 컨텍스트/편집 복구 안내(이제 턴의 모든
+  도구 결과 뒤) · 하위 에이전트 병렬 미리 읽기가 승인 대상까지 실행하던 것.
+- **훅·승인·중지**: 위임 훅의 사전 승인과 `postToolUse`, 터미널·호스트 승인 대기와 질문 카드의 중지, 병렬
+  `call_sub_agent` 의 순서·중단, 훅 출력 상한(256KiB)·PowerShell 훅의 stdin·설정 파싱 오류 기록, 공용 훅 우선순위.
+- **MCP**: stdio 쓰기 교착, HTTP 의 SSE 대기·무제한 본문·세션 갱신, 호스트 재시도 후퇴·`check_alive`·
+  `list_changed`, 풀 종료 시 자식 정리, 상주 실행의 설정 다시 읽기, 애드온 `mcpServers` 경로, 하위 에이전트
+  바인딩 MCP 의 권한 정책·취소·이름 충돌, 데스크톱 대시보드의 비밀값 노출·`args` 손상.
+- **스킬·플러그인**: 캐시 경로, 플러그인 경로 탈출, 조건부 `paths:` 활성화, 비 UTF-8 파일 손상, Windows 대소문자,
+  `disable-model-invocation`·`skills.bundled=false`, 데스크톱 편집기와 삭제 버튼.
+- **정리(사용자 결정: 삭제)**: 호출이 없던 `plan_graph.rs`·`worker_heartbeat.rs`·`execute_graph`·`PlanFirstGuard`·
+  `MessageLedger`/`purge`·`ProtectionSet`/`RangeSelector`·`ToolOutputTruncatorHook`·`SkillLoader`·데스크톱의 옛
+  스킬 파서. 그 파서의 회귀 시험 2건은 실제 쓰이는 `parse_skill` 을 보도록 옮겼다. 실행 로그 회전(`needs_rotation`)은
+  배선했다.
+- **하네스**(`plan/20` P2-1 · `plan/18` 1~4단계): 모듈로 분리, 진단 경합·비정상 종료 정리, `--only`·`--repeat`·
+  `--watch`·`--json` 등, `--with-daemon` 시나리오 2개. **`plan/18` 의 allow-for-run 시나리오는 넣지 않았다**
+  (엔진 stub 대본 변경이 필요).
+
+**검토에서 나온 4건(이번 변경이 만든 것)도 고쳤다**: `--yes` 가 `call_sub_agent`·ALWAYS_ON 하위 에이전트의 MCP
+호출에 전달되지 않던 것 · PowerShell 훅의 오류 사유가 래퍼 스크립트 소스에 묻히던 것 · 같은 훅의 stdin 한글 깨짐 ·
+16MiB 를 넘는 stdio MCP 응답이 사유 없이 시간 초과되던 것.
+
+**동작이 달라진 것**
+
+- EDIT 모드(데스크톱 포함)에서 하위 에이전트 바인딩 MCP 호출은 "항상 허용" 규칙·`--yes`·AUTO 가 없으면 거절된다
+  (사용자 결정: 권한 정책 적용). 하위 에이전트는 승인 카드를 띄울 수 없다. 터미널 없는 CLI 의 메인 에이전트는
+  `permissions.defaultAction` 때문에 그대로 부른다.
+- `~/.claude/commands` 는 `autoLoadGlobalPlugins` 를 켜야 펼쳐진다.
+- 데스크톱의 스킬 삭제는 `SKILL.md` 를 `SKILL.md.deleted` 로 바꾼다.
+- `skill(action=list)` 는 항상 `{"skills":[..]}` 를 돌려준다.
+- Claude 형식 PowerShell 훅이 stdin 으로 입력을 받는다.
+
+**확인**: `cargo test --workspace` 1,599 통과 / 0 실패(그전 1,593 / 2). `dist/` 하네스 58/58, `--with-daemon` 71/71,
+10회 반복 710/710. `dist/` 데스크톱 창(CDP): MCP 대시보드 저장 시 인자·비밀값 유지, 스킬 삭제·변경 없는 저장,
+실모델(Qwen4-35B-A3B) 두 턴. 실모델 CLI: 병렬 읽기와 실패한 편집 뒤의 메시지 순서.
+
+**확인 안 함**: VS Code·VS2022 화면, Windows 외, 실제 외부 MCP 서버(모의 서버와 단위 시험만).

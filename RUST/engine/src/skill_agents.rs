@@ -184,8 +184,37 @@ pub fn record_dismissed(cfg: &mut AgentsConfig) {
     cfg.dismissed_builtin_agents = builtin_ids().into_iter().filter(|id| !present.contains(&id.to_ascii_lowercase())).collect();
 }
 
+/// 기본 에이전트를 숨긴 채(`skills.bundled=false`) 저장할 때 — 보이지 않았던 것은 지운 것이 아니다.
+/// 전에 저장돼 있다가 빠진 것만 더해, 다시 켜면 나머지는 그대로 나타난다.
+pub fn keep_dismissed(cfg: &mut AgentsConfig, previous: Option<&AgentsConfig>) {
+    let has = |list: &[SubAgentConfig], id: &str| list.iter().any(|s| s.id.eq_ignore_ascii_case(id));
+    let Some(previous) = previous else { return };
+    cfg.dismissed_builtin_agents = builtin_ids()
+        .into_iter()
+        .filter(|id| !has(&cfg.sub_agents, id))
+        .filter(|id| {
+            previous.dismissed_builtin_agents.iter().any(|d| d.eq_ignore_ascii_case(id)) || has(&previous.sub_agents, id)
+        })
+        .collect();
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saving_with_bundled_off_does_not_dismiss_hidden_agents() {
+        let mut shown = AgentsConfig::default();
+        merge_builtin_agents(&mut shown);
+        shown.sub_agents.retain(|a| a.id != "skill_xlsx");
+        record_dismissed(&mut shown);
+        // 숨긴 채 저장: 보이지 않던 18개는 지운 것이 아니고, 전에 지운 것은 남는다.
+        let mut saved = AgentsConfig { sub_agents: Vec::new(), ..AgentsConfig::default() };
+        keep_dismissed(&mut saved, None);
+        assert!(saved.dismissed_builtin_agents.is_empty());
+        let mut hidden = AgentsConfig { sub_agents: Vec::new(), ..AgentsConfig::default() };
+        keep_dismissed(&mut hidden, Some(&AgentsConfig { sub_agents: Vec::new(), ..shown }));
+        assert_eq!(hidden.dismissed_builtin_agents, vec!["skill_xlsx".to_string()]);
+    }
+
     use super::*;
 
     #[test]

@@ -482,9 +482,10 @@ pub fn slash_skill(workspace: &Path, permission_mode: &str, args: &str) -> Value
             json!({ "kind": "text", "text": format!("Generated skills:\n{lines}") })
         }
         "add" => {
-            let (Some(name), description) = (rest.first().cloned(), rest[1..].join(" ").trim().to_string()) else {
+            let Some(name) = rest.first().cloned() else {
                 return json!({ "kind": "error", "message": "Usage: /skill add <name> <description>" });
             };
+            let description = rest[1..].join(" ").trim().to_string();
             if description.is_empty() {
                 return json!({ "kind": "error", "message": "Usage: /skill add <name> <description>" });
             }
@@ -505,7 +506,9 @@ pub fn slash_skill(workspace: &Path, permission_mode: &str, args: &str) -> Value
             if !store.set_status(name, crate::p6_stores::GeneratedSkillStatus::Promoted) {
                 return json!({ "kind": "error", "message": format!("Unknown skill \"{name}\".") });
             }
-            let _ = store.save(workspace);
+            if let Err(e) = store.save(workspace) {
+                return json!({ "kind": "error", "message": e.to_string() });
+            }
             json!({ "kind": "text", "text": format!("skill promoted: {name}") })
         }
         "disable" => {
@@ -516,7 +519,9 @@ pub fn slash_skill(workspace: &Path, permission_mode: &str, args: &str) -> Value
             if !store.set_status(name, crate::p6_stores::GeneratedSkillStatus::Disabled) {
                 return json!({ "kind": "error", "message": format!("Unknown skill \"{name}\".") });
             }
-            let _ = store.save(workspace);
+            if let Err(e) = store.save(workspace) {
+                return json!({ "kind": "error", "message": e.to_string() });
+            }
             json!({ "kind": "text", "text": format!("skill disabled: {name}") })
         }
         _ => json!({ "kind": "error", "message": format!("Unknown /skill subcommand \"{sub}\". Use: list | add | promote | disable.") }),
@@ -580,6 +585,15 @@ mod tests {
         assert_eq!(c.len(), 11);
         assert!(find_hook("UserPromptSubmit").is_some());
         assert_eq!(find_hook("PreToolUse").unwrap().status, HookStatus::Partial);
+    }
+
+    #[test]
+    fn skill_add_without_arguments_reports_usage_instead_of_panicking() {
+        let dir = std::env::temp_dir().join(format!("connect-skilladd-{}", uuid::Uuid::new_v4()));
+        for args in ["add", "add only-name"] {
+            assert_eq!(slash_skill(&dir, "workspaceWrite", args)["kind"], "error", "{args}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

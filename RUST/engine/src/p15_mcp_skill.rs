@@ -99,7 +99,7 @@ impl SkillMcpManager {
         let present: std::collections::HashSet<&str> = index
             .list()
             .iter()
-            .filter(|r| r.mcp.is_some())
+            .filter(|r| r.model_mcp().is_some())
             .map(|r| r.name.as_str())
             .collect();
         let stale: Vec<String> = self
@@ -115,11 +115,22 @@ impl SkillMcpManager {
             self.configs.remove(&name);
         }
         for r in index.list() {
-            if let Some(cfg) = &r.mcp {
-                if !self.configs.contains_key(&r.name) {
-                    self.register(&r.name, cfg.clone());
+            let Some(cfg) = r.model_mcp() else { continue };
+            // `mcp:` 를 고쳤으면 옛 설정으로 떠 있는 서버를 내린다 — 다음 start 가 새 설정을 승인받고 띄운다.
+            let same = self.configs.get(&r.name).is_some_and(|old| serde_json::to_value(old).ok() == serde_json::to_value(cfg).ok());
+            if !same {
+                if let Some(mut lifecycle) = self.lifecycles.remove(&r.name) {
+                    lifecycle.close();
                 }
+                self.register(&r.name, cfg.clone());
             }
+        }
+    }
+
+    /// 서버가 `tools/list_changed` 를 보냈으면 도구 목록을 다시 받는다.
+    pub fn refresh_tools_if_changed(&mut self) {
+        for lifecycle in self.lifecycles.values_mut() {
+            lifecycle.refresh_tools_if_changed();
         }
     }
 
@@ -263,7 +274,7 @@ impl SkillMcpManager {
         let mut skills: Vec<&String> = self
             .lifecycles
             .keys()
-            .filter(|s| self.is_running(s) && index.list().iter().any(|r| r.name == **s && r.mcp.is_some()))
+            .filter(|s| self.is_running(s) && index.list().iter().any(|r| r.name == **s && r.model_mcp().is_some()))
             .collect();
         skills.sort();
         let (mut tools, mut routes) = (Vec::new(), Vec::new());
@@ -295,7 +306,7 @@ impl SkillMcpManager {
         if let Some(problem) = self.invalid_args(skill_name, tool_name, args) {
             return Err(problem);
         }
-        lifecycle.call(tool_name, args).map_err(|e| e.msg())
+        lifecycle.call(tool_name, args).map(|r| crate::mcp::bridge_result_data(tool_name, &r)).map_err(|e| e.msg())
     }
 
     /// SH-08(코드감사 2026-12-01): 엔진 종료 시 떠 있는 스킬 MCP 자식을 전부 정리한다 —
@@ -330,7 +341,7 @@ fn expand_pairs(map: &std::collections::BTreeMap<String, String>, workspace: &Pa
 }
 
 /// stdio 서버를 띄울 작업 폴더 — 설정의 `cwd`(상대 경로는 작업공간 기준), 없으면 작업공간.
-fn stdio_cwd(config: &SkillMcpConfig, workspace: &Path) -> std::path::PathBuf {
+pub(crate) fn stdio_cwd(config: &SkillMcpConfig, workspace: &Path) -> std::path::PathBuf {
     match config.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         Some(c) => {
             let p = Path::new(c);
@@ -381,7 +392,7 @@ pub(crate) fn build_http_transport(
             return Err(format!("SSRF blocked: {url} resolves to private/blocked address {}", sa.ip()));
         }
     }
-    let transport = crate::mcp::McpHttpTransport::new_pinned(url, std::time::Duration::from_secs(30), headers, &parsed.host, addrs[0])
+    let transport = crate::mcp::McpHttpTransport::new_pinned(url, std::time::Duration::from_secs(30), headers, &parsed.host, &addrs)
         .map_err(|e| e.msg())?;
     Ok(Box::new(transport))
 }
@@ -468,7 +479,13 @@ pub async fn start_cancellable(
                     mgr.insert_ready(skill_name, client, tools);
                     Ok(skill_name.to_string())
                 }
-                Err(e) => Err(format!("Failed to start MCP server '{cmd}': {}", e.msg())),
+                Err(e) => {
+                    // 실패 이유는 대개 서버 stderr 에 있다.
+                    let detail = client.diagnostics();
+                    client.shutdown();
+                    let detail = if detail.trim().is_empty() { String::new() } else { format!("\n{}", detail.trim()) };
+                    Err(format!("Failed to start MCP server '{cmd}': {}{detail}", e.msg()))
+                }
             }
         }
         _ = async {
@@ -520,7 +537,7 @@ pub async fn call_cancellable(
     tokio::select! {
         joined = handle => {
             match joined.unwrap_or_else(|e| Err(crate::mcp::McpError::Transport(format!("mcp worker panicked: {e}")))) {
-                Ok(v) => Ok(v),
+                Ok(v) => Ok(crate::mcp::bridge_result_data(tool_name, &v)),
                 Err(e) => Err(e.msg()),
             }
         }
@@ -783,7 +800,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         assert_eq!(m.start("a", &cwd).unwrap(), "a");
         // 실제 tools/call 왕복.
         let result = m.call("a", "echo", &json!({ "text": "hi" })).unwrap();
-        assert_eq!(result["content"][0]["text"], "echo:hi");
+        assert_eq!(result["content"], "echo:hi");
         // 스키마와 어긋난 인자는 서버로 보내지 않는다(일반 MCP 와 같은 검사).
         assert!(m.call("a", "echo", &json!("hi")).unwrap_err().contains("must be a JSON object"));
         // 정지.
@@ -1028,7 +1045,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
             assert_eq!(tools[0]["name"], "ping");
         }
         let out = call_cancellable(&skill, "ping", &json!({}), &cancel_rx).await.expect("call with the session header");
-        assert_eq!(out["content"][0]["text"], "pong");
+        assert_eq!(out["content"], "pong");
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 4, "initialize + initialized + tools/list + tools/call");
         shared_manager().lock().unwrap_or_else(|e| e.into_inner()).stop(&skill).unwrap();
         shared_manager().lock().unwrap_or_else(|e| e.into_inner()).unregister(&skill);

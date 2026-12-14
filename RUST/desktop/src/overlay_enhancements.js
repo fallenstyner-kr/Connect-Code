@@ -3192,6 +3192,7 @@
 
     // 서버 목록 카드
     var editingOrig = null;
+    var cancelEditB = el("button", { type: "button", style: "display:none" }, ko ? "편집 취소" : "Cancel edit");
     var fName = textInput(""), fTrans = select(["stdio", "http"], "stdio");
     var fCmd = textInput(""), fArgs = textInput(""), fUrl = textInput("");
     var fEnv = el("textarea", { class: "connect-desktop-input", rows: "3", spellcheck: "false", placeholder: "API_KEY=value" });
@@ -3211,6 +3212,18 @@
         out[line.slice(0, at).trim()] = line.slice(at + 1).trim();
       }
       return out;
+    }
+    // `parse_args_text` 의 역 — 공백·따옴표가 든 인자는 감싼다(그냥 이으면 저장할 때 쪼개진다).
+    function formatArgs(list) {
+      return list.map(function (arg, index) {
+        var a = String(arg);
+        // 첫 인자가 경로 모양이면 감싼다 — 따옴표가 하나도 없으면 전체를 경로 하나로 읽는다.
+        var pathLike = index === 0 && list.length > 1 && /^([\/\\]|[A-Za-z]:)/.test(a);
+        if (a !== "" && !pathLike && !/[\s"']/.test(a)) return a;
+        if (a.indexOf('"') < 0) return '"' + a + '"';
+        if (a.indexOf("'") < 0) return "'" + a + "'";
+        return a.split('"').map(function (part) { return '"' + part + '"'; }).join("'\"'");
+      }).join(" ");
     }
     function formatPairs(map, separator) {
       return Object.keys(map || {}).map(function (k) { return k + separator + map[k]; }).join("\n");
@@ -3304,12 +3317,13 @@
         fName.value = srv.name || "";
         fTrans.value = srv.transport || "stdio";
         fCmd.value = srv.command || "";
-        fArgs.value = Array.isArray(srv.args) ? srv.args.join(" ") : "";
+        fArgs.value = Array.isArray(srv.args) ? formatArgs(srv.args) : "";
         fUrl.value = srv.url || "";
         editingSrv = srv;
         fEnv.value = formatPairs(srv.env, "=");
         fHeaders.value = formatPairs(srv.headers, ": ");
         fTimeout.value = srv.requestTimeoutMs ? String(srv.requestTimeoutMs) : "";
+        cancelEditB.style.display = "";
         fName.focus();
         openedMcpFormState = mcpFormState();
       });
@@ -3362,6 +3376,17 @@
     var closeB = el("button", { type: "button" }, I.TEXT.close);
     closeB.addEventListener("click", I.requestCloseModal || I.closeModal);
     var saveB = el("button", { type: "submit", class: "primary" }, ko ? "서버 저장" : "Save Server");
+    // 편집을 그만두지 않으면 새 서버를 적는 것이 고치던 서버를 덮어쓴다.
+    cancelEditB.addEventListener("click", function () {
+      editingOrig = null;
+      editingSrv = null;
+      form.reset();
+      showMcpErr("");
+      cancelEditB.style.display = "none";
+      openedMcpFormState = mcpFormState();
+      fName.focus();
+    });
+    acts.appendChild(cancelEditB);
     acts.appendChild(closeB);
     acts.appendChild(saveB);
     form.appendChild(acts);

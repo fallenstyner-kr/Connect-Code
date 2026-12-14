@@ -248,7 +248,14 @@ pub fn skill_mcp_item(
     let words: Vec<&str> = std::iter::once(command)
         .chain(mcp.args.iter().map(String::as_str))
         .collect();
-    let digests = file_digests(workspace, &words);
+    let mut digests = file_digests(workspace, &words);
+    // `cwd` 를 정한 서버의 스크립트는 그 폴더에 있다 — 승인 뒤에 바뀌면 알아야 한다.
+    if mcp.cwd.is_some() {
+        let in_cwd = file_digests(&crate::p15_mcp_skill::stdio_cwd(mcp, workspace), &words);
+        if !in_cwd.is_empty() {
+            digests = format!("{digests};{in_cwd}");
+        }
+    }
     let mut parts = vec![record.name.as_str(), digests.as_str()];
     parts.extend(words.iter().copied());
     // 환경 변수·작업 폴더도 실행 내용이다(plan/16 SM-9) — 값이 바뀌면 다시 승인받는다. 화면에는 이름만 보인다.
@@ -407,6 +414,26 @@ mod tests {
         ] {
             assert_eq!(needs_consent(address, credential, own), expected, "{address} {credential}");
         }
+    }
+
+    #[test]
+    fn a_skill_server_script_in_its_own_folder_is_part_of_the_approval() {
+        let dir = ws("skillcwd");
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        let skill = dir.join(".claude").join("skills").join("s");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: s\ndescription: d\nmcp:\n  name: m\n  command: node\n  args: [\"server.js\"]\n  cwd: tools\n---\nbody\n").unwrap();
+        std::fs::write(dir.join("tools").join("server.js"), "one").unwrap();
+        let print = || {
+            let index = crate::tools::build_active_skill_index(&dir, None);
+            let record = index.list().iter().find(|r| r.name == "s").cloned().expect("skill");
+            skill_mcp_item(&dir, None, &record).expect("item").fingerprint
+        };
+        let before = print();
+        std::fs::write(dir.join("tools").join("server.js"), "two").unwrap();
+        crate::tools::invalidate_skill_index_cache();
+        assert_ne!(print(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

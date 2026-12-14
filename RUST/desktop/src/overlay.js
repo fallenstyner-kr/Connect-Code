@@ -2793,6 +2793,14 @@
         + originalFolder + "\n→ " + (/^([a-z]:|[\\/])/i.test(folder) ? folder : originalFolder.replace(/[^\\/]*$/, "") + folder))) {
         return;
       }
+      // 바뀐 것이 없으면 보내지 않는다 — 목록이 그대로라 창이 다시 그려지지 않아 "저장 안 됨" 이 남는다.
+      if (editingSkill && !moved && nm === (editingSkill.name || "")
+        && skDesc.value.trim() === (editingSkill.description || "").trim()
+        && skBody.value === (editingSkill.body || "").replace(/\r\n/g, "\n")) {
+        skillDirty = false;
+        setStatus(ko ? "변경 사항이 없습니다." : "No changes.", false);
+        return;
+      }
       // U-03: 변경 표시는 지우지 않는다 — 저장되면 창을 다시 그리고, 거절되면 쓰던 글이 남아 있어야 한다.
       if (editingSkill) {
         send({
@@ -2872,6 +2880,13 @@
         var editSkBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "수정 / 이름변경" : "Edit / Rename");
         editSkBtn.addEventListener("click", function () { openSkillEditor(sk); });
         btns.appendChild(editSkBtn);
+        var delSkBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
+        delSkBtn.addEventListener("click", function () {
+          if (!mayRedraw()) return;
+          if (!window.confirm((ko ? "이 스킬을 삭제할까요? 파일은 SKILL.md.deleted 로 남습니다.\n\n" : "Delete this skill? The file is kept as SKILL.md.deleted.\n\n") + (sk.path || sk.name))) return;
+          send({ type: "desktop:deleteSkill", path: sk.path });
+        });
+        btns.appendChild(delSkBtn);
         top.appendChild(btns);
         card.appendChild(top);
         wrap.appendChild(card);

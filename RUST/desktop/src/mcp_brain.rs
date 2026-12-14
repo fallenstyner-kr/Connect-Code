@@ -72,12 +72,14 @@ pub fn mcp_view_with_workspace(config_file: &str, workspace: Option<&str>) -> Va
             if let Some(obj) = item.as_object_mut() {
                 // SEC-H12: WebView 로 나가는 MCP 설정에서 env / headers 평문 시크릿을 마스킹한다.
                 for kv_key in ["env", "headers"] {
-                    if let Some(map) = obj.get_mut(kv_key).and_then(|v| v.as_object_mut()) {
+                    // 화면에는 두 저장 모양을 모두 객체로 보낸다.
+                    if let Some(mut map) = obj.get(kv_key).and_then(kv_map) {
                         for (_, val) in map.iter_mut() {
                             if !val.as_str().unwrap_or("").is_empty() {
                                 *val = json!(MASKED);
                             }
                         }
+                        obj.insert(kv_key.into(), Value::Object(map));
                     }
                 }
                 obj.insert("name".into(), json!(name));
@@ -193,11 +195,26 @@ pub fn parse_args_text(raw: &str) -> Vec<String> {
 /// 화면에는 `env` · `headers` 의 값 대신 이 글자만 나간다 (SEC-H12).
 const MASKED: &str = "********";
 
+/// `env` · `headers` 를 객체 하나로 — 설정 파일에는 `{"K":"V"}` 와 `[["K","V"]]` 두 모양이 있다.
+fn kv_map(value: &Value) -> Option<serde_json::Map<String, Value>> {
+    match value {
+        Value::Object(map) => Some(map.clone()),
+        Value::Array(pairs) => Some(
+            pairs
+                .iter()
+                .filter_map(|p| Some((p.get(0)?.as_str()?.to_string(), p.get(1).cloned().unwrap_or(Value::Null))))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 /// 화면이 가린 글자를 그대로 돌려보낸 칸은 저장돼 있던 값을 지킨다. 지킬 값이 없으면 칸을 버린다.
 fn restore_masked(sent: &Value, stored: &Value) -> Value {
     let Some(sent_map) = sent.as_object() else {
         return sent.clone();
     };
+    let stored = kv_map(stored).unwrap_or_default();
     let mut out = serde_json::Map::new();
     for (key, value) in sent_map {
         if value.as_str() != Some(MASKED) {
@@ -372,22 +389,21 @@ pub fn mcp_delete_server(config_file: &str, name: &str) -> Result<Value, String>
 pub fn mcp_test_server(config_file: &str, workspace: &str, name: &str) -> Value {
     let mut cfg = read_cfg(config_file);
     // 비활성(enabled: false) 상태의 서버도 연결 테스트 시에는 임시로 활성 복사본에서 프로브할 수 있게 허용한다.
-    let mut found_in_cfg = false;
     if let Some(servers) = cfg["integrations"]["mcp"]["servers"].as_array_mut() {
         for s in servers.iter_mut() {
-            let n = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("");
-            if n == name {
-                found_in_cfg = true;
+            if s["name"].as_str().or_else(|| s["id"].as_str()) == Some(name) {
                 s["enabled"] = json!(true);
             }
         }
     }
-    if found_in_cfg {
-        if !cfg["integrations"]["mcp"].is_object() {
-            cfg["integrations"]["mcp"] = json!({});
-        }
-        cfg["integrations"]["mcp"]["enabled"] = json!(true);
+    // 시험용 복사본이다 — 전역 MCP 가 꺼져 있어도 누른 서버는 연결해 본다(파일에서 읽는 `.mcp.json` 서버 포함).
+    if !cfg["integrations"].is_object() {
+        cfg["integrations"] = json!({});
     }
+    if !cfg["integrations"]["mcp"].is_object() {
+        cfg["integrations"]["mcp"] = json!({});
+    }
+    cfg["integrations"]["mcp"]["enabled"] = json!(true);
     let mut mgr = connect_engine::mcp::McpManager::from_settings_and_workspace(&cfg, Path::new(workspace));
     // 8차 QA(D-RT-03, 2026-12-04, 보안): 이 함수는 `mgr.connect()`로 서버의 `command`를 그 자리에서
     // 실행한다. CLI/엔진의 실제 대화 루프(`agent.rs:959-968`)는 작업 폴더가 정의한 서버(`.mcp.json`
@@ -897,6 +913,23 @@ pub fn flash_window_if_unfocused(_hwnd_isize: isize) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_list_secrets_are_masked_for_the_screen_and_kept_on_save() {
+        let dir = std::env::temp_dir().join(format!("connect-mcp-pairs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        let stored = json!({ "integrations": { "mcp": { "servers": [
+            { "name": "s", "transport": "stdio", "command": "node", "env": [["API_KEY", "dummy-secret"]] }] } } });
+        std::fs::write(&cfg, stored.to_string()).unwrap();
+        let cfg = cfg.to_str().unwrap();
+        let shown = mcp_view(cfg);
+        assert_eq!(shown["servers"][0]["env"], json!({ "API_KEY": MASKED }), "{shown}");
+        assert!(!shown.to_string().contains("dummy-secret"));
+        mcp_save_server(cfg, &json!({ "originalName": "s", "name": "s", "transport": "stdio", "command": "node", "env": { "API_KEY": MASKED } })).unwrap();
+        assert_eq!(read_cfg(cfg)["integrations"]["mcp"]["servers"][0]["env"], json!({ "API_KEY": "dummy-secret" }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn saving_a_masked_server_keeps_its_secrets_and_its_off_switch() {

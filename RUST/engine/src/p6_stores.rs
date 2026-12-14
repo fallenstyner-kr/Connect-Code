@@ -505,7 +505,7 @@ impl GeneratedSkillStore {
 
     /// 후보 추가 — `looks_like_secret` 이면 거부(비밀 차단).
     pub fn add(&mut self, name: &str, description: &str, body: &str) -> Result<(), String> {
-        if looks_like_secret(body) {
+        if looks_like_secret(body) || looks_like_secret(description) {
             return Err("candidate contains a secret".into());
         }
         self.entries.push(GeneratedSkillEntry {

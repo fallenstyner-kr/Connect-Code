@@ -166,11 +166,12 @@ impl HookExecutor {
     pub fn load(workspace: &Path) -> Self {
         let mut ex = HookExecutor { hooks: Vec::new(), parse_errors: Vec::new() };
         let ws = HookOrigin::Workspace;
-        ex.collect_hooks_file(&crate::storage::root(&workspace).join("hooks.json"), ws, None);
         // 프로그램 공용 훅 — 사용자가 직접 둔 파일이라 사용자 출처(승인 대상 아님). 모델은 이 경로에 쓸 수 없다(`USER_STATE_FILES`).
+        // 먼저 담는다: 작업 폴더 파일에 같은 훅이 있어도 사용자 것이 남는다(`adopt` 는 첫 항목을 둔다).
         if crate::storage::settings_are_shared(workspace) {
             ex.collect_hooks_file(&crate::storage::settings_root(workspace).join("hooks.json"), HookOrigin::User, None);
         }
+        ex.collect_hooks_file(&crate::storage::root(&workspace).join("hooks.json"), ws, None);
         ex.collect_hooks_file(&workspace.join(".claude").join("hooks.json"), ws, None);
         ex.collect_settings_hooks(&workspace.join(".claude").join("settings.json"), ws, None);
         ex.collect_settings_hooks(&workspace.join(".claude").join("settings.local.json"), ws, None);
@@ -259,10 +260,15 @@ impl HookExecutor {
             return;
         };
         let mut found = Vec::new();
-        if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-            if let Some(h) = v.get("hooks") {
-                Self::parse_claude_hook_map(h, &mut found);
+        let raw = raw.trim_start_matches('\u{feff}');
+        match serde_json::from_str::<Value>(raw) {
+            Ok(v) => {
+                if let Some(h) = v.get("hooks") {
+                    Self::parse_claude_hook_map(h, &mut found);
+                }
             }
+            Err(_) if raw.trim().is_empty() => {}
+            Err(e) => self.parse_errors.push(format!("{}: {e}", path.to_string_lossy().replace('\\', "/"))),
         }
         self.adopt(found, path, origin, plugin_root);
     }
@@ -407,7 +413,7 @@ impl HookExecutor {
         };
         // bash 훅(Windows): Git Bash 가 없으면 아래의 PowerShell 로 물러선다.
         let bash = (hook.args.is_empty() && wants_bash(hook))
-            .then(|| if cfg!(windows) { git_bash() } else { Some(PathBuf::from("/bin/sh")) })
+            .then(|| if cfg!(windows) { git_bash() } else { Some(unix_bash()) })
             .flatten();
         if let Some(bash) = bash {
             let keys: Vec<String> = ctx.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
@@ -425,8 +431,25 @@ impl HookExecutor {
             let display = std::iter::once(hook.command.clone()).chain(hook.args.iter().cloned()).collect::<Vec<_>>().join(" ");
             return run_direct(&program, &args, &display, workspace, Duration::from_secs(secs), control_file, cancel, &env, stdin);
         }
-        // shortcut: PowerShell 로 도는 훅에는 stdin 을 주지 않는다 — 필요해지면 `run_direct` 로 돌린다.
         let rendered = render_command(&hook.command, ctx);
+        // Claude 형식 훅은 stdin 으로 JSON 을 읽는다 — PowerShell 로 가는 훅도 마찬가지다.
+        if let Some(input) = stdin {
+            let (program, args) = if cfg!(windows) {
+                // 창 없는 PowerShell 은 stdin 을 OEM(CP949)으로 읽는다 — 입력 JSON 은 UTF-8 이다.
+                let script = format!("try {{ [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false }} catch {{}}\n{rendered}");
+                ("powershell", vec!["-NoProfile".to_string(), "-Command".to_string(), crate::tools::powershell_script(&script)])
+            } else {
+                ("sh", vec!["-c".to_string(), rendered.clone()])
+            };
+            let (mut result, aborted) = run_direct(Path::new(program), &args, &hook.command, workspace, Duration::from_secs(secs), control_file, cancel, &env, Some(input));
+            // `Write-Error` 는 래퍼 스크립트 전체를 함께 찍는다 — 진짜 사유가 차단 안내 상한 뒤로 밀린다.
+            if cfg!(windows) {
+                if let Some(stderr) = result["stderr"].as_str() {
+                    result["stderr"] = json!(crate::tools::ScriptEchoFilter::apply(&rendered, stderr));
+                }
+            }
+            return (result, aborted);
+        }
         let (outcome, aborted) = crate::tools::run_bash_with_cancel_env(
             &rendered,
             workspace,
@@ -478,7 +501,8 @@ fn looks_like_powershell(command: &str) -> bool {
     static PATTERNS: OnceLock<[regex::Regex; 3]> = OnceLock::new();
     let [quoted, env, syntax] = PATTERNS.get_or_init(|| {
         [
-            r#"'[^']*'|"(?:\\.|[^"\\])*""#,
+            // 앞의 두 갈래: PowerShell 의 `\` 는 이스케이프가 아니다 — `"C:\dir\"` 가 뒤 명령까지 문자열로 삼키지 않게.
+            r#"'[^']*'|"(?:[A-Za-z]:|\.{1,2})\\[^"]*"|"(?:\\.|[^"\\])*""#,
             r"(?i)\$env:[a-z_]",
             r"\$(?:null|true|false|LASTEXITCODE)\b|\[[A-Za-z.]+\]::|(?:^|[;|&={}()\n])\s*(?:Get|Set|Test|Write|Add|New|Remove|Out|Invoke|Start|Stop|Copy|Move|Join|Split|Select|Where|ForEach|ConvertTo|ConvertFrom|Resolve|Measure|Format|Import|Export|Read|Clear|Rename)-[A-Z][A-Za-z]+",
         ]
@@ -668,6 +692,13 @@ fn direct_invocation(hook: &HookDef, workspace: &Path) -> Option<(PathBuf, Vec<S
     Some((resolved, tokens.map(str::to_string).collect()))
 }
 
+const MAX_HOOK_OUTPUT_BYTES: usize = 256 * 1024;
+
+fn unix_bash() -> PathBuf {
+    let bash = PathBuf::from("/bin/bash");
+    if bash.is_file() { bash } else { PathBuf::from("/bin/sh") }
+}
+
 /// 셸 없이 프로그램을 실행한다 — `tools::run_bash_with_cancel_env` 와 같은 결과 모양 · 같은 제한 시간 ·
 /// 중지(취소 신호 · 제어 파일) 규칙 · 자식 트리 종료.
 #[allow(clippy::too_many_arguments)]
@@ -728,7 +759,10 @@ fn run_direct(
                 let _done = done;
                 let mut chunk = [0u8; 8192];
                 while let Ok(n @ 1..) = pipe.read(&mut chunk) {
-                    sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                    // 상한을 넘는 출력은 버린다 — 파이프는 계속 비워 훅이 막히지 않게.
+                    let mut kept = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    let room = MAX_HOOK_OUTPUT_BYTES.saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
                 }
             });
         }
@@ -1257,25 +1291,6 @@ impl MemoryContextHook {
     }
 }
 
-/// ToolOutputTruncatorHook — 원본 `ToolOutputTruncatorHook`.
-/// 큰 도구 출력을 envelope(요약 + 원본 보관)으로 줄인다.
-pub struct ToolOutputTruncatorHook {
-    gate: crate::gate::ToolOutputGate,
-}
-
-impl ToolOutputTruncatorHook {
-    pub fn new(threshold_chars: usize) -> Self {
-        ToolOutputTruncatorHook {
-            gate: crate::gate::ToolOutputGate::new(threshold_chars),
-        }
-    }
-
-    /// 도구 출력에 truncation 게이트를 적용.
-    pub fn truncate(&mut self, tool_name: &str, output: &str) -> crate::gate::GatedOutput {
-        self.gate.process(tool_name, output)
-    }
-}
-
 /// SecondBrainHooks — 원본 `SecondBrainHooks`.
 /// Second Brain vault 의 관련 노트를 쿼리하여 컨텍스트로 주입.
 pub struct SecondBrainHooks;
@@ -1731,25 +1746,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_output_truncator_small() {
-        let mut hook = ToolOutputTruncatorHook::new(100);
-        let out = hook.truncate("bash", "short output");
-        assert!(!out.gate_processed);
-        assert_eq!(out.envelope.as_str(), Some("short output"));
-    }
-
-    #[test]
-    fn tool_output_truncator_large() {
-        let mut hook = ToolOutputTruncatorHook::new(100);
-        let big = "x".repeat(500);
-        let out = hook.truncate("bash", &big);
-        assert!(out.gate_processed);
-        assert!(out.artifact_id.is_some());
-        assert_eq!(out.envelope["truncated"], true);
-        assert_eq!(out.envelope["totalChars"], 500);
-    }
-
-    #[test]
     fn memory_context_hook_with_memory() {
         let dir = std::env::temp_dir().join(format!("connect-mem2-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
@@ -1858,6 +1854,7 @@ mod tests {
             "Write-Host hi",
             "exit $LASTEXITCODE",
             "python \"$env:CLAUDE_PROJECT_DIR/check.py\"",
+            ".\\a.ps1 \"C:\\dir\\\"; Get-Item \"x\"",
         ] {
             assert!(looks_like_powershell(command), "{command}");
         }
@@ -1895,6 +1892,30 @@ mod tests {
         assert_eq!(seen["tool_name"], "Write", "{seen}");
         assert_eq!(seen["hook_event_name"], "PreToolUse");
         assert!(seen["tool_input"]["file_path"].as_str().unwrap().ends_with("a.txt"), "{seen}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/20 P1-5: PowerShell 로 가는 Claude 훅도 stdin JSON 을 받고, 종료 코드 2 는 그대로 남는다.
+    #[cfg(windows)]
+    #[test]
+    fn claude_format_powershell_hooks_get_stdin_and_capped_output() {
+        let dir = std::env::temp_dir().join(format!("cc-hook-ps-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hook = |command: &str| HookDef { event: PRE_TOOL_USE.into(), command: command.into(), claude_format: true, ..Default::default() };
+        let ctx = json!({ "tool": "write_file", "input": { "path": "a.txt" } });
+        let run = |command: &str| HookExecutor::run_one(&hook(command), &ctx, &dir, None, None).0;
+        let seen = run("Write-Output ([Console]::In.ReadToEnd())");
+        assert!(seen["stdout"].as_str().unwrap().contains("\"tool_name\":\"Write\""), "{seen}");
+        assert_eq!(run("Write-Host no; exit 2")["exitCode"], 2);
+        let korean = HookExecutor::run_one(
+            &hook("if (([Console]::In.ReadToEnd()) -match '비밀') { Write-Error '막음: 비밀 파일'; exit 2 }"),
+            &json!({ "tool": "write_file", "input": { "path": "비밀.txt" } }), &dir, None, None,
+        ).0;
+        assert_eq!(korean["exitCode"], 2, "{korean}");
+        let reason = blocking_reason(PRE_TOOL_USE, &korean).unwrap();
+        assert!(reason.contains("막음: 비밀 파일") && reason.len() < 600, "{reason}");
+        let big = run("Write-Output ('x' * 600000)");
+        assert_eq!(big["stdout"].as_str().unwrap().len(), MAX_HOOK_OUTPUT_BYTES, "{}", big["exitCode"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

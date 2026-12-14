@@ -315,6 +315,11 @@ impl McpClient {
         self.transport.abort();
     }
 
+    /// 서버가 도구 목록이 바뀌었다고 알렸는가 — 한 번 읽으면 지운다.
+    pub(crate) fn take_tools_changed(&self) -> bool {
+        self.transport.take_tools_changed()
+    }
+
     /// 상대(서버 프로세스)가 아직 있는가 — `mcp_pool` 이 죽은 연결을 재사용하지 않게 본다.
     pub fn alive(&self) -> bool {
         self.transport.alive()
@@ -466,6 +471,19 @@ fn resolve_launch_command_in(command: &str, path_var: Option<&std::ffi::OsStr>) 
     command.to_string()
 }
 
+/// `./node_modules/.bin/server` 처럼 확장자 없는 상대 경로 — Windows 에는 그 이름의 파일이 없고
+/// `server.cmd` 가 있다.
+fn resolve_relative_script(program: String, cwd: &Path) -> std::path::PathBuf {
+    let path = Path::new(&program);
+    if cfg!(windows) && (program.contains('/') || program.contains('\\')) && path.extension().is_none() {
+        let found = ["exe", "cmd", "bat"].iter().map(|ext| cwd.join(format!("{program}.{ext}"))).find(|c| c.is_file());
+        if let Some(found) = found {
+            return found;
+        }
+    }
+    std::path::PathBuf::from(program)
+}
+
 /// 다시 띄울 때 쓰는 실행 정보.
 struct StdioLaunch {
     command: String,
@@ -508,10 +526,17 @@ fn server_request_reply(method: &str, id: Value, root: &Path) -> Value {
 /// 서버가 보낸 요청에 답한다. 답이 없으면 서버가 기다리다 연결을 끊는다. 읽기 스레드가 막히지
 /// 않게(서버가 stdin 을 안 읽는 순간) 따로 쓴다.
 fn answer_server_request(stdin: &Arc<Mutex<Box<dyn Write + Send>>>, method: &str, id: Value, root: &Path) {
+    static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // 서버가 stdin 을 읽지 않으면 답 스레드가 쌓인다 — 요청을 쏟아내는 서버에는 더 답하지 않는다.
+    if WAITING.load(std::sync::atomic::Ordering::SeqCst) >= 32 {
+        return;
+    }
+    WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let reply = server_request_reply(method, id, root);
     let stdin = Arc::clone(stdin);
     std::thread::spawn(move || {
         let _ = write_json_line(&stdin, &reply);
+        WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     });
 }
 
@@ -561,7 +586,7 @@ impl McpStdioTransport {
     fn launch(launch: &StdioLaunch) -> Result<StdioProcess, McpError> {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (command, args, cwd, env) = (&launch.command, &launch.args, &launch.cwd, &launch.env);
-        let mut cmd = Command::new(resolve_launch_command(command));
+        let mut cmd = Command::new(resolve_relative_script(resolve_launch_command(command), cwd));
         for a in args {
             cmd.arg(a);
         }
@@ -629,9 +654,15 @@ impl McpStdioTransport {
             // 하나에서 `Err` 를 내고 루프를 끝냈다 — 서버는 살아 있어 "ready" 로 보이는데 이후 모든
             // 호출이 타임아웃까지 조용히 멈췄다. bash 쪽 BUG-020 수정과 같은 바이트 단위 읽기를 쓴다:
             // 깨진 줄은 디코딩만 되고(JSON 이 아니면 아래에서 건너뜀) 읽기는 계속된다.
-            crate::tools::read_console_lines(stdout, |line| {
+            crate::tools::read_console_lines_flagged(stdout, |line, cut| {
                 let line = line.trim();
-                if !line.is_empty() {
+                if cut && line.starts_with('{') {
+                    // 상한을 넘는 응답은 읽을 수 없다. id 도 알 수 없으므로 기다리는 호출을 모두 사유와 함께 끝낸다.
+                    let why = format!("mcp response line is larger than {} MiB", crate::tools::MAX_LINE_BYTES / 1024 / 1024);
+                    for (_, tx) in p2.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+                        let _ = tx.send(Err(McpError::Protocol(why.clone())));
+                    }
+                } else if !line.is_empty() {
                     // JSON 이 아닌 줄(로그 등)은 건너뛴다 — 예전 `Err(_) => continue` 와 같다.
                     if let Ok(v) = serde_json::from_str::<Value>(line) {
                         // `method` 가 있으면 서버가 보낸 요청·알림이다 — id 가 우리 요청과 같아도 응답이 아니다.
@@ -643,7 +674,7 @@ impl McpStdioTransport {
                             }
                         } else if let Some(id) = v.get("id").and_then(|i| i.as_u64()) {
                             if let Some(tx) = p2.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
-                                if let Some(err) = v.get("error") {
+                                if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
                                     let _ = tx.send(Err(McpError::Protocol(err.to_string())));
                                 } else {
                                     let _ = tx.send(Ok(v["result"].clone()));
@@ -720,7 +751,14 @@ impl McpStdioTransport {
                     let fresh = Self::launch(&self.launch).map_err(|e| {
                         McpError::Transport(format!("mcp server process exited and could not be restarted: {}", e.msg()))
                     })?;
-                    *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
+                    let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
+                    // 띄우는 사이 `shutdown()` 이 끝났으면 새 프로세스를 남기지 않는다.
+                    if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                        drop(guard);
+                        Self::discard(fresh);
+                        return Err(McpError::Transport("mcp server was shut down".into()));
+                    }
+                    *guard = Some(fresh);
                     false
                 }
             };
@@ -730,7 +768,7 @@ impl McpStdioTransport {
                     init["id"] = json!(RESPAWN_HANDSHAKE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
                     let handshake = self
                         .request(&init, timeout)
-                        .and_then(|_| self.write_line(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })));
+                        .and_then(|_| self.write_line(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), timeout));
                     if let Err(e) = handshake {
                         // 초기화되지 않은 프로세스를 남기면 다음 호출이 그대로 거기에 간다. 버려서 처음부터 다시 하게 한다.
                         // REL-H01: Rust 2021 `if let` 가드 연장을 피해 락을 먼저 해제한 뒤 discard 한다.
@@ -746,37 +784,59 @@ impl McpStdioTransport {
         Ok(())
     }
 
-    fn write_line(&self, msg: &Value) -> Result<(), McpError> {
-        let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(process) = guard.as_mut() else {
-            return Err(McpError::Transport("mcp server process exited".into()));
+    /// stdin 쓰기는 서버가 읽지 않으면 멈춘다 — 프로세스 잠금을 쥔 채 쓰면 중지·종료까지 함께 멈춘다.
+    /// 잠금 밖의 스레드가 쓰고 결과를 `done` 에 넘긴다(막힌 쓰기는 프로세스를 끝낼 때 풀린다).
+    fn write_detached(&self, msg: &Value, done: impl FnOnce(Result<(), McpError>) + Send + 'static) -> Result<(), McpError> {
+        let stdin = match self.process.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(process) => Arc::clone(&process.stdin),
+            None => return Err(McpError::Transport("mcp server process exited".into())),
         };
-        let written = write_json_line(&process.stdin, msg);
-        match written {
-            Ok(()) => Ok(()),
-            // 쓰는 사이에 끝났으면 날 OS 오류(파이프 닫힘 등) 대신 같은 분명한 문구로.
-            Err(e)
-                if !Self::process_alive(process)
-                    || e.kind() == std::io::ErrorKind::BrokenPipe
-                    // Windows: ERROR_BROKEN_PIPE(109) · ERROR_NO_DATA(232, "파이프가 닫히는 중입니다").
-                    || matches!(e.raw_os_error(), Some(109) | Some(232)) =>
-            {
-                Err(McpError::Transport("mcp server process exited".into()))
-            }
-            Err(e) => Err(McpError::Transport(e.to_string())),
-        }
+        let msg = msg.clone();
+        std::thread::spawn(move || {
+            done(write_json_line(&stdin, &msg).map_err(|e| {
+                // Windows: ERROR_BROKEN_PIPE(109) · ERROR_NO_DATA(232, "파이프가 닫히는 중입니다").
+                if e.kind() == std::io::ErrorKind::BrokenPipe || matches!(e.raw_os_error(), Some(109) | Some(232)) {
+                    McpError::Transport("mcp server process exited".into())
+                } else {
+                    McpError::Transport(e.to_string())
+                }
+            }))
+        });
+        Ok(())
+    }
+
+    /// 응답 없는 알림 한 줄.
+    fn write_line(&self, msg: &Value, timeout: Duration) -> Result<(), McpError> {
+        let (tx, rx) = mpsc::channel();
+        self.write_detached(msg, move |result| {
+            let _ = tx.send(result);
+        })?;
+        rx.recv_timeout(timeout).unwrap_or(Err(McpError::Timeout))
     }
 
     /// id 있는 요청 하나 — 응답을 기다린다.
     fn request(&self, msg: &Value, timeout: Duration) -> Result<Value, McpError> {
         let id = msg["id"].as_u64().unwrap_or(0);
-        let pending = match self.process.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            Some(process) => Arc::clone(&process.pending),
+        let (pending, eof) = match self.process.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(process) => (Arc::clone(&process.pending), Arc::clone(&process.eof)),
             None => return Err(McpError::Transport("mcp server process exited".into())),
         };
         let (tx, rx) = mpsc::channel();
         pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-        if let Err(e) = self.write_line(msg) {
+        // 읽기 스레드가 이미 끝났으면 아무도 깨우지 않는다(끝남 표시가 대기열 비우기보다 먼저다).
+        if eof.load(std::sync::atomic::Ordering::SeqCst) {
+            pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            return Err(McpError::Transport(format!("mcp server process exited{}", self.diagnostics())));
+        }
+        let failed = Arc::clone(&pending);
+        let started = self.write_detached(msg, move |result| {
+            if let Err(e) = result {
+                if let Some(tx) = failed.lock().unwrap_or_else(|p| p.into_inner()).remove(&id) {
+                    let _ = tx.send(Err(e));
+                }
+            }
+        });
+        if let Err(e) = started {
             pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(e);
         }
@@ -798,7 +858,7 @@ impl Transport for McpStdioTransport {
         self.ensure_running(timeout)?;
         // 알림(응답 없음) — id 없이.
         if msg.get("id").is_none() {
-            return self.write_line(msg).map(|_| json!(null));
+            return self.write_line(msg, timeout).map(|_| json!(null));
         }
         self.request(msg, timeout)
     }
@@ -1022,11 +1082,12 @@ impl McpHttpTransport {
         timeout: Duration,
         headers: &[(String, String)],
         host: &str,
-        addr: std::net::SocketAddr,
+        addrs: &[std::net::SocketAddr],
     ) -> Result<Self, McpError> {
         let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(timeout);
         if host.parse::<std::net::IpAddr>().is_err() {
-            builder = builder.resolve(host, addr);
+            // 검사를 통과한 주소 전부로 고정한다 — 첫 주소(예: IPv6)만 쓰면 다른 쪽으로 넘어가지 못한다.
+            builder = builder.resolve_to_addrs(host, addrs);
         }
         let client = builder.build().map_err(|e| McpError::Transport(format!("http client: {e}")))?;
         let mut transport = Self::new_unchecked(url, timeout, headers);
@@ -1043,7 +1104,7 @@ async fn mcp_http_call(t: &McpHttpTransport, msg: &Value, timeout: Duration) -> 
     }
     let session = || t.session.lock().unwrap_or_else(|e| e.into_inner());
     let used = session().clone();
-    let result = mcp_http_roundtrip(t, msg, timeout).await;
+    let result = mcp_http_roundtrip(t, msg, timeout, !initializing).await;
     let expired = !initializing && used.is_some() && matches!(&result, Err(McpError::Protocol(m)) if m.starts_with("http 404"));
     let init = t.init_request.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(init) = init.filter(|_| expired) else {
@@ -1051,32 +1112,30 @@ async fn mcp_http_call(t: &McpHttpTransport, msg: &Value, timeout: Duration) -> 
     };
     {
         let _renewing = t.renewing.lock().await;
+        // 세션 머리말 없이 다시 초기화한다. 옛 값은 새 값이 올 때까지 그대로라 도중에 중지해도 오염되지 않는다.
         if *session() == used {
-            *session() = None;
-            if let Err(e) = mcp_http_roundtrip(t, &init, timeout).await {
-                // 다음 호출이 다시 시도할 수 있게 옛 값을 되돌린다.
-                *session() = used.clone();
-                return Err(e);
-            }
-            let _ = mcp_http_roundtrip(t, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), timeout).await;
+            mcp_http_roundtrip(t, &init, timeout, false).await?;
+            let _ = mcp_http_roundtrip(t, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), timeout, true).await;
         }
     }
-    mcp_http_roundtrip(t, msg, timeout).await
+    mcp_http_roundtrip(t, msg, timeout, true).await
 }
 
-/// `McpHttpTransport::send` 의 실제 HTTP 왕복(비동기) — 작업 스레드의 전용 런타임에서 돈다.
-async fn mcp_http_roundtrip(t: &McpHttpTransport, msg: &Value, effective_timeout: Duration) -> Result<Value, McpError> {
+/// 응답 본문 상한 — 끝나지 않는 스트림이나 폭주 응답이 메모리를 채우지 않게.
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+fn mcp_http_request(t: &McpHttpTransport, msg: &Value, timeout: Duration, send_session: bool) -> reqwest::RequestBuilder {
     let client = t.pinned.as_ref().unwrap_or_else(|| crate::http_pool::shared_http_runtime_client());
-    let (session, url, headers) = (&t.session, t.url.as_str(), t.headers.as_slice());
-    let mut req = client.post(url).timeout(effective_timeout).json(msg);
+    let headers = t.headers.as_slice();
+    let mut req = client.post(t.url.as_str()).timeout(timeout).json(msg);
     // 스트리머블 HTTP 스펙(2025-03-26): 클라이언트는 JSON 과 SSE 를 모두 받는다고 밝혀야 한다 —
     // 공식 SDK 서버는 그렇지 않은 POST 를 406 으로 거절한다. 사용자가 같은 헤더를 주었으면 그 값을 쓴다.
     let user_has = |name: &str| headers.iter().any(|(k, _)| k.trim().eq_ignore_ascii_case(name));
     if !user_has("accept") {
         req = req.header("Accept", "application/json, text/event-stream");
     }
-    if !user_has("mcp-session-id") {
-        if let Some(id) = session.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+    if send_session && !user_has("mcp-session-id") {
+        if let Some(id) = t.session.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             req = req.header("Mcp-Session-Id", id);
         }
     }
@@ -1085,30 +1144,49 @@ async fn mcp_http_roundtrip(t: &McpHttpTransport, msg: &Value, effective_timeout
             req = req.header(k.as_str(), v.as_str());
         }
     }
+    req
+}
+
+/// SSE 이벤트 하나(빈 줄로 끝난다)의 길이.
+fn sse_event_end(buf: &[u8]) -> Option<usize> {
+    (0..buf.len()).find_map(|i| match &buf[i..] {
+        [b'\n', b'\n', ..] => Some(i + 2),
+        [b'\n', b'\r', b'\n', ..] => Some(i + 3),
+        _ => None,
+    })
+}
+
+fn sse_event_json(event: &str) -> Option<Value> {
+    let data: Vec<&str> = event.lines().filter_map(|l| l.trim_end_matches('\r').strip_prefix("data:")).map(|d| d.strip_prefix(' ').unwrap_or(d)).collect();
+    serde_json::from_str(&data.join("\n")).ok()
+}
+
+/// `McpHttpTransport::send` 의 실제 HTTP 왕복(비동기) — 작업 스레드의 전용 런타임에서 돈다.
+async fn mcp_http_roundtrip(t: &McpHttpTransport, msg: &Value, effective_timeout: Duration, send_session: bool) -> Result<Value, McpError> {
     // 17차 QA(2026-12-04, CH-03D-SSE): keep-alive `text/event-stream` 응답은 바이트가
     // 꾸준히 들어오므로 "멈춘 것"처럼 보이지 않지만, 실제 JSON-RPC 데이터 이벤트가
-    // 오지 않으면 결국 `effective_timeout` 에서 끊긴다 — 문제는 그때 reqwest 가 내는
-    // 에러가 "error decoding response body" 처럼 시간 초과라고 알아보기 어려운
-    // 문구라, 로그/사용자에게 원인(시간 초과 vs 실제 네트워크 오류)이 가려졌다.
-    // `provider.rs::call_chat_completions_raw` 와 같은 패턴으로 `is_timeout()` 을 먼저
-    // 보고 분명한 문구로 바꾼다 (동작 자체는 이미 유한 시간 안에 끊기고 있었다).
+    // 오지 않으면 결국 `effective_timeout` 에서 끊긴다 — reqwest 의 "error decoding response
+    // body" 대신 `is_timeout()` 을 먼저 보고 분명한 문구로 바꾼다.
     let timeout_err = |e: reqwest::Error| -> McpError {
         if e.is_timeout() {
             McpError::Transport(format!(
                 "timed out after {}s waiting for {} (keep-alive bytes may have kept arriving without a final JSON-RPC response)",
                 effective_timeout.as_secs(),
-                url
+                t.url
             ))
         } else {
             McpError::Transport(e.to_string())
         }
     };
-    let resp = req.send().await.map_err(timeout_err)?;
+    let mut resp = mcp_http_request(t, msg, effective_timeout, send_session).send().await.map_err(timeout_err)?;
     let status = resp.status();
-    if msg["method"].as_str() == Some("initialize") {
-        if let Some(id) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) {
-            *session.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
-        }
+    if status.is_success() && msg["method"].as_str() == Some("initialize") {
+        let id = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()).map(String::from);
+        *t.session.lock().unwrap_or_else(|e| e.into_inner()) = id;
+    }
+    // 알림(id 없음)의 성공 응답은 보통 본문 없는 202 다 — 본문을 기다리지 않는다.
+    if status.is_success() && msg.get("id").is_none() {
+        return Ok(json!(null));
     }
     let content_type = resp
         .headers()
@@ -1116,13 +1194,42 @@ async fn mcp_http_roundtrip(t: &McpHttpTransport, msg: &Value, effective_timeout
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let text = resp.text().await.map_err(timeout_err)?;
-    // 8차 QA(M-RT-03, 2026-12-04): 상태 코드를 먼저 본다 — 전엔 본문을 JSON/SSE 로
-    // 해석(`parse_mcp_http_response_body`)한 결과가 있어야만 상태 코드를 봤다. 4xx/5xx
-    // 가 평문 에러 바디(흔히 HTTP 401/403/500 기본 오류 페이지)를 보내면 그 JSON 파싱
-    // 실패("expected value at line 1 column 1")가 실제 상태 코드를 가려 "무슨 오류인지
-    // 전혀 알 수 없는" 메시지만 남았다. 성공이 아니면 본문을 구조 해석하지 않고 상태
-    // 코드로 바로 실패한다(본문 앞부분은 참고용으로만 덧붙인다).
+    let sse = status.is_success() && content_type.to_ascii_lowercase().contains("text/event-stream");
+    let mut raw: Vec<u8> = Vec::new();
+    let mut seen = 0;
+    let mut answer: Option<Value> = None;
+    'read: while let Some(chunk) = resp.chunk().await.map_err(timeout_err)? {
+        raw.extend_from_slice(&chunk);
+        if raw.len() > MAX_HTTP_BODY_BYTES {
+            return Err(McpError::Transport(format!("mcp http response is larger than {} MiB", MAX_HTTP_BODY_BYTES / 1024 / 1024)));
+        }
+        // 답 이벤트가 오면 서버가 스트림을 닫기를 기다리지 않는다.
+        while let Some(len) = sse.then(|| sse_event_end(&raw[seen..])).flatten() {
+            let event = sse_event_json(&String::from_utf8_lossy(&raw[seen..seen + len]));
+            seen += len;
+            let Some(event) = event else { continue };
+            match (event.get("method").and_then(Value::as_str), event.get("id")) {
+                (Some(method), Some(id)) => {
+                    // 서버가 보낸 요청(`ping` 등) — 답하지 않으면 본 응답을 미룰 수 있다. HTTP 서버에는 띄운 폴더가 없다.
+                    let reply = server_request_reply(method, id.clone(), Path::new(""));
+                    let _ = mcp_http_request(t, &reply, Duration::from_secs(5), true).send().await;
+                }
+                (Some(method), None) => {
+                    if method == TOOLS_CHANGED {
+                        t.tools_changed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                (None, Some(id)) if *id == msg["id"] => {
+                    answer = Some(event);
+                    break 'read;
+                }
+                _ => {}
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    // 8차 QA(M-RT-03, 2026-12-04): 상태 코드를 먼저 본다 — 4xx/5xx 의 평문 오류 본문을 JSON 으로
+    // 해석하면 "expected value at line 1 column 1" 이 실제 상태 코드를 가린다.
     if !status.is_success() {
         let excerpt: String = text.chars().take(200).collect();
         return Err(McpError::Protocol(if excerpt.trim().is_empty() {
@@ -1131,16 +1238,12 @@ async fn mcp_http_roundtrip(t: &McpHttpTransport, msg: &Value, effective_timeout
             format!("http {status}: {excerpt}")
         }));
     }
-    // 알림(id 없음)의 성공 응답은 보통 본문 없는 202 다 — 본문을 해석하지 않는다.
-    if msg.get("id").is_none() {
-        return Ok(json!(null));
-    }
     // shortcut: 서버가 먼저 여는 GET 스트림은 듣지 않는다 — 요청 응답에 실려 온 알림만 본다.
-    if text.contains(TOOLS_CHANGED) {
-        t.tools_changed.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-    let body = parse_mcp_http_response_body(&content_type, &text, &msg["id"]).map_err(McpError::Transport)?;
-    if let Some(err) = body.get("error") {
+    let body = match answer {
+        Some(body) => body,
+        None => parse_mcp_http_response_body(&content_type, &text, &msg["id"]).map_err(McpError::Transport)?,
+    };
+    if let Some(err) = body.get("error").filter(|e| !e.is_null()) {
         return Err(McpError::Protocol(err.to_string()));
     }
     Ok(body["result"].clone())
@@ -1386,7 +1489,7 @@ impl McpLifecycle {
         let Some(client) = &self.client else {
             return false;
         };
-        if !client.transport.take_tools_changed() {
+        if !client.take_tools_changed() {
             return false;
         }
         match client.list_tools() {
@@ -1910,7 +2013,7 @@ impl McpManager {
                         if let Ok(raw) = std::fs::read_to_string(p) {
                             for mut e in crate::claude_compat::parse_claude_mcp_json(
                                 &raw,
-                                p.parent().or(root),
+                                root.or(p.parent()),
                                 cwd,
                                 p,
                                 &format!("plugin:{}", plugin.name),
@@ -1969,46 +2072,32 @@ impl McpManager {
         blocked
     }
 
-    /// 다른 매니저(보통 턴 사이 재읽은 설정으로 새로 만든 임시 매니저)에 있는, 이 매니저엔
-    /// 아직 없는 서버만 합류시킨다 — 이미 연결된 서버는 건드리지 않는다(재연결·재시작 없음).
-    /// 승인 항목(`workspace_items`)도 새로 합류한 서버만큼 같이 넘어와야, 다음 연결 시도가
-    /// 승인 절차를 제대로 탄다. 새로 합류한 서버 이름을 돌려준다.
+    /// 다른 매니저(보통 턴 사이 재읽은 설정으로 새로 만든 임시 매니저)의 설정에 맞춘다. 새 서버는
+    /// 합류시키고, 정의(명령·인자·환경 변수·헤더·전송·주소 등)가 바뀐 서버는 옛 연결을 닫고 새 정의로
+    /// 바꾼다. 정의가 같은 서버는 건드리지 않는다(재연결·재시작 없음). 승인 항목(`workspace_items`)도
+    /// 함께 넘어와야 다음 연결이 승인 절차를 탄다. 새로 붙어야 할 서버 이름을 돌려준다.
     ///
     /// 8차 QA(M-RT-05, 2026-12-04): `--daemon` 모드에서 턴 사이 config.json 에 새로 추가한
-    /// MCP 서버가 데몬 세션 내내 반영되지 않았다 — 데몬의 MCP 매니저는 최초 연결 시점의
-    /// 설정을 영원히 들고 있었고, 설정 핫 리로드는 `model`/`think`/`baseUrl` 류만 반영했다.
+    /// MCP 서버가 데몬 세션 내내 반영되지 않았다.
     pub fn merge_from(&mut self, other: &McpManager) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         let mut new_configs: Vec<McpServerConfig> = Vec::new();
         for c in &other.configs {
-            if let Some(existing) = self
-                .configs
-                .iter_mut()
-                .find(|ex| ex.name.eq_ignore_ascii_case(&c.name))
-            {
-                // REL-M07: 아직 연결되지 않은(실패) 서버의 command/args/url 등이 수정되었으면 설정을 갱신한다.
-                let is_ready = self
-                    .lifecycles
-                    .get(&existing.name)
-                    .map(|lc| lc.is_ready())
-                    .unwrap_or(false);
-                if !is_ready
-                    && (existing.command != c.command
-                        || existing.args != c.args
-                        || existing.url != c.url
-                        || existing.enabled != c.enabled
-                        || existing.request_timeout_ms != c.request_timeout_ms)
-                {
-                    *existing = c.clone();
-                    if let Some(item) = other.workspace_items.get(&c.name) {
-                        self.workspace_items.insert(c.name.clone(), item.clone());
-                    }
-                    names.push(c.name.clone());
-                }
-            } else {
+            let Some(existing) = self.configs.iter_mut().find(|ex| ex.name.eq_ignore_ascii_case(&c.name)) else {
                 names.push(c.name.clone());
                 new_configs.push(c.clone());
+                continue;
+            };
+            if serde_json::to_value(&*existing).ok() == serde_json::to_value(c).ok() {
+                continue;
             }
+            // 이름의 대소문자만 바뀌어도 생명주기·승인 항목의 키를 새 이름에 맞춘다.
+            let old = std::mem::replace(existing, c.clone());
+            if let Some(mut lifecycle) = self.lifecycles.remove(&old.name) {
+                lifecycle.close();
+            }
+            self.workspace_items.remove(&old.name);
+            names.push(c.name.clone());
         }
         self.merge_configs(new_configs);
         for name in &names {
@@ -2016,6 +2105,7 @@ impl McpManager {
                 self.workspace_items.insert(name.clone(), item.clone());
             }
         }
+        self.refresh_states();
         names
     }
 
@@ -2094,6 +2184,15 @@ impl McpManager {
     /// 따로 접속한 결과를 넣는다.
     pub fn finish_connect(&mut self, name: &str, lifecycle: McpLifecycle) {
         self.lifecycles.insert(name.to_string(), lifecycle);
+    }
+
+    /// `connect` 와 같고, `stop` 이 켜지면 서버의 응답을 기다리지 않고 끝낸다.
+    pub(crate) fn connect_abortable(&mut self, name: &str, cwd: &Path, stop: &std::sync::atomic::AtomicBool) -> Result<(), McpError> {
+        let Some(cfg) = self.begin_connect(name)? else {
+            return Ok(());
+        };
+        let lifecycle = self.lifecycles.get_mut(name).ok_or(McpError::NotReady)?;
+        lifecycle.connect_abortable(&cfg, cwd, stop)
     }
 
     /// 접속의 앞부분 — 띄워도 되는지 판정한다. 앱이 띄운 서버는 여기서 붙이고 `None` 을, 그 밖에는
@@ -2369,7 +2468,7 @@ fn json_type(v: &Value) -> &'static str {
 
 /// 모델에 돌려줄 `tools/call` 결과 — 서버 응답을 통째로 다시 싣지 않는다(같은 글이 두 번 들어갔다).
 /// 글은 `content` 하나로 모으고, 글이 아닌 블록은 종류만 알린다.
-fn bridge_result_data(tool_name: &str, result: &Value) -> Value {
+pub(crate) fn bridge_result_data(tool_name: &str, result: &Value) -> Value {
     let Some(blocks) = result["content"].as_array() else {
         return json!({ "tool": tool_name, "content": result.to_string() });
     };
@@ -3274,6 +3373,28 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         let added2 = mgr.merge_from(&fresh);
         assert!(added2.is_empty());
         assert_eq!(mgr.configs().len(), 2);
+    }
+
+    #[test]
+    fn merge_from_replaces_a_server_whose_definition_changed() {
+        let settings = |name: &str, token: &str| {
+            json!({ "integrations": { "mcp": { "servers": [
+                { "name": name, "transport": "stdio", "command": "node", "args": ["a.js"], "env": { "TOKEN": token } }
+            ] } } })
+        };
+        let mut mgr = McpManager::from_settings(&settings("Srv", "one"));
+        mgr.lifecycles.get_mut("Srv").unwrap().attach(Box::new(McpHttpTransport::new("http://127.0.0.1:9/mcp", Duration::from_secs(1)).unwrap()), Vec::new());
+        assert!(mgr.merge_from(&McpManager::from_settings(&settings("Srv", "one"))).is_empty(), "same definition keeps the connection");
+        assert!(mgr.lifecycles["Srv"].is_ready());
+
+        assert_eq!(mgr.merge_from(&McpManager::from_settings(&settings("Srv", "two"))), vec!["Srv".to_string()]);
+        assert!(!mgr.lifecycles["Srv"].is_ready(), "a changed env reconnects even a ready server");
+
+        // 이름의 대소문자만 바뀐 경우 — 생명주기 키가 따라가야 접속이 패닉하지 않는다.
+        assert_eq!(mgr.merge_from(&McpManager::from_settings(&settings("srv", "two"))), vec!["srv".to_string()]);
+        assert_eq!(mgr.configs().len(), 1);
+        assert!(mgr.lifecycles.contains_key("srv") && !mgr.lifecycles.contains_key("Srv"));
+        assert!(mgr.begin_connect("srv").is_ok());
     }
 
     #[test]
@@ -4434,6 +4555,51 @@ while ($null -ne ($line = $reader.ReadLine())) {
             "must not leak the confusing raw reqwest wording, got: {err}"
         );
         assert!(elapsed < Duration::from_secs(5), "must not hang past the configured timeout: {elapsed:?}");
+    }
+
+    #[test]
+    fn a_call_blocked_on_a_server_that_never_reads_stdin_can_be_aborted_and_shut_down() {
+        let args: Vec<String> = ["-NoProfile", "-Command", "Start-Sleep 30"].iter().map(|a| a.to_string()).collect();
+        let transport = Arc::new(McpStdioTransport::spawn("powershell", &args, &std::env::temp_dir(), &[]).unwrap());
+        let t = transport.clone();
+        let started = std::time::Instant::now();
+        let worker = std::thread::spawn(move || {
+            // 파이프 버퍼보다 큰 요청 — 읽지 않는 상대에게는 쓰기가 끝나지 않는다.
+            let msg = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "blob": "x".repeat(4 << 20) } });
+            t.send(&msg, Duration::from_secs(25))
+        });
+        std::thread::sleep(Duration::from_millis(700));
+        transport.abort();
+        let res = worker.join().unwrap();
+        assert!(matches!(res, Err(McpError::Aborted)), "{res:?}");
+        transport.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn an_sse_answer_is_returned_while_the_server_keeps_the_stream_open() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let event = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
+            let _ = stream.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n", event.len()).as_bytes(),
+            );
+            // 스트림을 닫지 않는다 — 상대가 끊을 때까지(최대 20초).
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+            let _ = stream.read(&mut buf);
+        });
+        let t = McpHttpTransport::new(&format!("http://127.0.0.1:{port}/mcp"), Duration::from_secs(15)).unwrap();
+        let started = std::time::Instant::now();
+        let res = t.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), Duration::from_secs(15));
+        assert_eq!(res.unwrap(), json!({ "tools": [] }));
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        drop(t);
+        server.join().unwrap();
     }
 
     #[test]
