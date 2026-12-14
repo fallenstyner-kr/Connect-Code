@@ -487,14 +487,28 @@ fn write_json_line(stdin: &Mutex<Box<dyn Write + Send>>, msg: &Value) -> std::io
     stdin.flush()
 }
 
-/// 서버가 보낸 요청에 답한다 — `ping` 은 빈 결과, 그 밖은 지원하지 않음. 답이 없으면 서버가 기다리다
-/// 연결을 끊는다. 읽기 스레드가 막히지 않게(서버가 stdin 을 안 읽는 순간) 따로 쓴다.
-fn answer_server_request(stdin: &Arc<Mutex<Box<dyn Write + Send>>>, method: &str, id: Value) {
-    let reply = if method == "ping" {
-        json!({ "jsonrpc": "2.0", "id": id, "result": {} })
-    } else {
-        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "method not supported" } })
+/// 서버가 보낸 요청의 답 — `ping` 은 빈 결과, `roots/list` 는 서버를 띄운 폴더, 그 밖은 지원하지 않음.
+/// `roots` 지원은 선언하지 않는다 — 선언하면 공식 filesystem 서버가 설정한 폴더 인자를 이 목록으로 바꾼다.
+/// 동봉 filesystem 서버는 선언과 무관하게 묻는다.
+fn server_request_reply(method: &str, id: Value, root: &Path) -> Value {
+    let result = match method {
+        "ping" => Some(json!({})),
+        "roots/list" => std::path::absolute(root)
+            .ok()
+            .and_then(|path| reqwest::Url::from_file_path(path).ok())
+            .map(|uri| json!({ "roots": [{ "uri": uri.as_str() }] })),
+        _ => None,
     };
+    match result {
+        Some(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        None => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "method not supported" } }),
+    }
+}
+
+/// 서버가 보낸 요청에 답한다. 답이 없으면 서버가 기다리다 연결을 끊는다. 읽기 스레드가 막히지
+/// 않게(서버가 stdin 을 안 읽는 순간) 따로 쓴다.
+fn answer_server_request(stdin: &Arc<Mutex<Box<dyn Write + Send>>>, method: &str, id: Value, root: &Path) {
+    let reply = server_request_reply(method, id, root);
     let stdin = Arc::clone(stdin);
     std::thread::spawn(move || {
         let _ = write_json_line(&stdin, &reply);
@@ -609,6 +623,7 @@ impl McpStdioTransport {
         let reply_to = Arc::clone(&stdin);
         let tools_changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let changed = Arc::clone(&tools_changed);
+        let root = launch.cwd.clone();
         std::thread::spawn(move || {
             // E-2(QA 3차 2026-12-03): 예전 `BufReader::lines()` 는 UTF-8 이 아닌 줄(예: CP949 로그)
             // 하나에서 `Err` 를 내고 루프를 끝냈다 — 서버는 살아 있어 "ready" 로 보이는데 이후 모든
@@ -622,7 +637,7 @@ impl McpStdioTransport {
                         // `method` 가 있으면 서버가 보낸 요청·알림이다 — id 가 우리 요청과 같아도 응답이 아니다.
                         if let Some(method) = v.get("method").and_then(Value::as_str) {
                             if let Some(id) = v.get("id") {
-                                answer_server_request(&reply_to, method, id.clone());
+                                answer_server_request(&reply_to, method, id.clone(), &root);
                             } else if method == TOOLS_CHANGED {
                                 changed.store(true, std::sync::atomic::Ordering::SeqCst);
                             }
@@ -2377,12 +2392,30 @@ fn bridge_result_data(tool_name: &str, result: &Value) -> Value {
     if !omitted.is_empty() {
         data["omitted"] = json!(omitted);
     }
-    // 규격상 글에도 같은 JSON 을 싣는 서버가 많다 — 다를 때만 넘긴다.
+    // 규격상 글에도 같은 값을 싣는 서버가 많다 — 다를 때만 넘긴다.
     let structured = &result["structuredContent"];
-    if !structured.is_null() && serde_json::from_str::<Value>(&text).ok().as_ref() != Some(structured) {
+    if !structured.is_null() && !repeats_text(structured, &texts) {
         data["structuredContent"] = structured.clone();
     }
     data
+}
+
+/// `structuredContent` 가 글과 같은 값인가. 공식 Python SDK 는 객체가 아닌 반환값을
+/// `{"result": 값}` 으로 감싸고, 목록은 항목마다 글 블록 하나로 싣는다.
+fn repeats_text(structured: &Value, texts: &[&str]) -> bool {
+    let same = |value: &Value, text: &str| {
+        value.as_str() == Some(text) || serde_json::from_str::<Value>(text).ok().as_ref() == Some(value)
+    };
+    let joined = texts.join("\n");
+    if same(structured, &joined) {
+        return true;
+    }
+    let Some(inner) = structured.as_object().filter(|o| o.len() == 1).and_then(|o| o.get("result")) else {
+        return false;
+    };
+    !texts.is_empty()
+        && (same(inner, &joined)
+            || inner.as_array().is_some_and(|a| a.len() == texts.len() && a.iter().zip(texts).all(|(v, t)| same(v, t))))
 }
 
 /// `lifecycle.call`의 결과를 계측(`trace`)하고 `ToolOutcome`으로 바꾼다 — 동기·취소 가능 호출이
@@ -3341,6 +3374,28 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         assert!(!data.to_string().contains("QUJD") && data.get("raw").is_none());
         let same = bridge_result_data("t", &json!({ "content": [{ "type": "text", "text": "{\"a\":1}" }], "structuredContent": { "a": 1 } }));
         assert!(same.get("structuredContent").is_none(), "{same}");
+        let wrapped = |texts: &[&str], structured: Value| {
+            let blocks: Vec<Value> = texts.iter().map(|t| json!({ "type": "text", "text": t })).collect();
+            bridge_result_data("t", &json!({ "content": blocks, "structuredContent": structured })).get("structuredContent").is_none()
+        };
+        assert!(wrapped(&["SUM=42"], json!({ "result": "SUM=42" })));
+        assert!(wrapped(&["42"], json!({ "result": 42 })));
+        assert!(wrapped(&["a", "b"], json!({ "result": ["a", "b"] })));
+        assert!(!wrapped(&["a"], json!({ "result": ["a", "b"] })));
+        assert!(!wrapped(&["SUM=42"], json!({ "result": "SUM=42", "unit": "x" })));
+        assert!(!wrapped(&[], json!({ "result": [] })));
+    }
+
+    #[test]
+    fn server_requests_get_the_launch_folder_as_the_only_root() {
+        let dir = std::env::temp_dir().join("cc roots 한글%");
+        let reply = server_request_reply("roots/list", json!("srv-1"), &dir);
+        assert_eq!(reply["id"], "srv-1");
+        let uri = reply["result"]["roots"][0]["uri"].as_str().unwrap();
+        assert!(uri.starts_with("file:///") && uri.contains("cc%20roots%20%ED%95%9C%EA%B8%80%25"), "{uri}");
+        assert_eq!(reqwest::Url::parse(uri).unwrap().to_file_path().unwrap(), dir);
+        assert_eq!(server_request_reply("ping", json!(1), &dir)["result"], json!({}));
+        assert_eq!(server_request_reply("sampling/createMessage", json!(2), &dir)["error"]["code"], -32601);
     }
 
     #[test]
