@@ -9,7 +9,7 @@
 import * as vscode from "vscode";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as readline from "node:readline";
-import { fillInputScript } from "./desktopBridgeSupport.js";
+import { fillInputScript, isWebLink } from "./desktopBridgeSupport.js";
 
 const VIEW_ID = "connectCode.chatView";
 
@@ -41,7 +41,9 @@ class DesktopBridge implements vscode.WebviewViewProvider, vscode.Disposable {
     webview.onDidReceiveMessage((raw) => {
       const message = raw as { __ipc?: unknown };
       if (typeof message?.__ipc !== "string") return;
-      this.host?.stdin.write(`${message.__ipc.replace(/[\r\n]+/g, " ")}\n`);
+      const stdin = this.host?.stdin;
+      // V-10: 호스트가 끝나는 중이면 닫힌 파이프에 쓰지 않는다.
+      if (stdin && (stdin as { writable?: boolean }).writable !== false) stdin.write(`${message.__ipc.replace(/[\r\n]+/g, " ")}\n`);
       if (!this.pageReady) {
         try {
           const parsed = JSON.parse(message.__ipc) as { type?: unknown };
@@ -95,7 +97,7 @@ class DesktopBridge implements vscode.WebviewViewProvider, vscode.Disposable {
     }
     if (message.bridge === "page" && message.html) this.webview.html = message.html;
     else if (message.bridge === "eval" && message.js) void this.webview.postMessage({ __eval: message.js });
-    else if (message.bridge === "openLink" && message.url) void vscode.env.openExternal(vscode.Uri.parse(message.url));
+    else if (message.bridge === "openLink" && isWebLink(message.url)) void vscode.env.openExternal(vscode.Uri.parse(message.url));
   }
 
   private evaluate(script: string): void {

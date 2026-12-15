@@ -817,17 +817,19 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             let enabled = |state: &Value| state["state"].as_str().is_some_and(|s| s != "disabled");
             let mut names = Vec::new();
             if enabled(&crate::integrations::telegram_config_status(&settings.raw)) {
-                names.push("텔레그램");
+                names.push(crate::i18n::tr("텔레그램", "Telegram"));
             }
             if enabled(&crate::p12_auth::oauth_config_status(&settings.raw)) {
-                names.push("OAuth");
+                names.push("OAuth".to_string());
             }
             if !names.is_empty() {
                 renderer.ensure_started();
-                let msg = format!(
+                // V-12: UI 언어에 맞춰 낸다.
+                let msg = crate::i18n::tr(
                     "{} 연동이 설정에서 켜져 있지만 이 버전은 지원하지 않아 동작하지 않습니다. 설정에서 끄거나 무시하세요.",
-                    names.join("·")
-                );
+                    "The {} integration is turned on in settings but this version does not support it, so it does nothing. Turn it off in settings or ignore this.",
+                )
+                .replacen("{}", &names.join("·"), 1);
                 eprintln!("[integrations] {msg}");
                 renderer.event(&json!({ "type": "userMessage", "event": { "message": msg, "level": "warning" } }));
             }
@@ -3613,6 +3615,23 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
                 // ask_user_question 은 질문 흐름.
                 if tc.name == "ask_user_question" {
+                    // A-05: a blank question would raise an empty card and wait out the full timeout.
+                    if input["question"].as_str().map_or(true, |q| q.trim().is_empty()) {
+                        let msg = "question is required";
+                        history.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json!({ "ok": false, "error": msg }).to_string(),
+                        }));
+                        renderer.event(&json!({
+                            "type": "tool-error",
+                            "toolCallId": tc.id,
+                            "name": tc.name,
+                            "input": input,
+                            "message": msg,
+                        }));
+                        continue;
+                    }
                     match ask_user(
                         &mut renderer,
                         &control_file,
@@ -4415,9 +4434,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                 } else if tools::normalize_tool_name(&tc.name) == "worker_task" {
                     let ds = settings_for_delegate(delegate_settings.as_ref().unwrap_or(&settings), args.yes);
-                    run_blocking_safe(|| tools::execute(&tc.name, &input, &cwd, settings.permission_mode, Some(&ds)))
+                    catch_tool_panic(&tc.name, || run_blocking_safe(|| tools::execute(&tc.name, &input, &cwd, settings.permission_mode, Some(&ds))))
                 } else {
-                    run_blocking_safe(|| executor.execute(&tc.name, &input, &cwd, settings.permission_mode))
+                    catch_tool_panic(&tc.name, || run_blocking_safe(|| executor.execute(&tc.name, &input, &cwd, settings.permission_mode)))
                 };
                 if tc.name == "todo_write" && outcome.ok {
                     latest_todos = tools::todo_items(&input).unwrap_or_default();
@@ -7610,6 +7629,19 @@ impl crate::compact::CompactSummarizer for ProviderCompactSummarizer<'_> {
     }
 }
 
+/// A-02: a tool that panics on the sequential path used to unwind the whole agent task. Turn the
+/// panic into an error result the model can read (the read-only worker path already does this).
+fn catch_tool_panic(name: &str, f: impl FnOnce() -> tools::ToolOutcome) -> tools::ToolOutcome {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+        let detail = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        tools::ToolOutcome::err(format!("{name} panicked: {detail}"), json!({}))
+    })
+}
+
 /// 멀티스레드 Tokio 런타임에서는 `block_in_place`로 워커 기아를 막고,
 /// 단일스레드 테스트 런타임(`current_thread`)에서는 패닉 없이 직접 실행한다.
 pub(crate) fn run_blocking_safe<F, R>(f: F) -> R
@@ -8633,7 +8665,7 @@ pub async fn run_subagent(
                                     }
                                 }
                             } else {
-                                executor.execute(&tc.name, &tc.input, cwd, settings.permission_mode)
+                                catch_tool_panic(&tc.name, || executor.execute(&tc.name, &tc.input, cwd, settings.permission_mode))
                             }
                         };
                         if !*cancel_rx.borrow() {
@@ -8760,14 +8792,6 @@ fn describe_restore(redo: bool, outcome: &mut Value) {
     if nothing {
         outcome["ok"] = json!(true);
     }
-}
-
-/// 위험 bash 인지 — 원본 `CriticalActionClassifier`(permissions.rs).
-fn is_critical(name: &str, input: &Value) -> bool {
-    if name != "bash" {
-        return false;
-    }
-    crate::permissions::classify_command(input["command"].as_str().unwrap_or("")).critical
 }
 
 
@@ -12031,6 +12055,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// A-05: a blank question raises no card and does not wait for the control channel; the model
+    /// gets an error result and the run goes on.
+    #[tokio::test]
+    async fn a_blank_question_returns_an_error_without_waiting() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("connect-blank-q-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("q1", "ask_user_question", json!({ "question": "  " })),
+            sse_text_turn("ok", "stop"),
+        ])
+        .await;
+        let mut args = make_test_args(&dir, "ask", &base_url, json!({}));
+        args.interactive_control = true;
+        args.interactive_control_timeout = Some("60000".into());
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(20), run_command(&args))
+            .await
+            .expect("a blank question must not wait")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(15));
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 2);
+        assert!(tool_message_content(&captured[1], "q1").contains("question is required"));
+        drop(captured);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// RC-3 · RC-4(실행 QA 4차): `--queue-control-file` 경로 **자체**에 쓴 메시지가 읽히고(한 번 읽고
     /// 지운다), 문자열형 `"prompts": ["text"]` 가 실제로 다음 턴으로 실행된다.
     #[tokio::test]
@@ -13224,6 +13277,21 @@ mod sub_agent_image_tests {
         assert_eq!(got[0], "C:/a/shot.png");
         assert!(got[1].ends_with("in.png"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod catch_tool_panic_tests {
+    use super::*;
+
+    /// A-02: a panicking tool becomes an error result instead of unwinding the agent task.
+    #[test]
+    fn a_panicking_tool_becomes_an_error_outcome() {
+        let out = catch_tool_panic("glob", || panic!("boom {}", 7));
+        assert!(!out.ok);
+        assert!(out.message.contains("glob panicked: boom 7"), "{}", out.message);
+        let fine = catch_tool_panic("glob", || tools::ToolOutcome::ok("fine", json!({})));
+        assert!(fine.ok);
     }
 }
 

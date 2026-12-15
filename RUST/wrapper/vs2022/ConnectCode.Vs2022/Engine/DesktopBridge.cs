@@ -85,7 +85,19 @@ namespace ConnectCode.Vs2022.Engine
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
-            var host = Process.Start(start);
+            Process host;
+            try { host = Process.Start(start); }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception || ex is InvalidOperationException || ex is IOException)
+            {
+                // V-03: 실행 파일이 없거나 잠겨 있으면 UI 스레드에서 예외가 터지지 않고 실패로 알린다.
+                host = null;
+            }
+            if (host == null)
+            {
+                var failed = Failed;
+                if (failed != null) failed("Connect Code 호스트를 시작하지 못했습니다.");
+                return;
+            }
             _host = host;
             host.ErrorDataReceived += (s, e) => { if (e.Data != null) Debug.WriteLine("[connect-bridge] " + e.Data); };
             host.BeginErrorReadLine();
@@ -156,12 +168,21 @@ namespace ConnectCode.Vs2022.Engine
                 host.StandardInput.BaseStream.Flush();
             }
             catch (IOException) { return; }
-            if (!PageReady && message.Contains("\"ready\""))
+            catch (ObjectDisposedException) { return; } // V-03: StopHost() 와 겹쳐 입력이 닫힌 경우
+            catch (InvalidOperationException) { return; }
+            if (!PageReady && IsReadyMessage(message))
             {
                 PageReady = true;
                 foreach (var script in _waiting) Execute(script);
                 _waiting.Clear();
             }
+        }
+
+        /// <summary>V-10: 문자열에 "ready" 가 들어 있는 일반 메시지가 아니라 `{ "type": "ready" }` 만 준비 신호로 본다.</summary>
+        private static bool IsReadyMessage(string message)
+        {
+            try { return (string)JObject.Parse(message)["type"] == "ready"; }
+            catch (JsonReaderException) { return false; }
         }
 
         /// <summary>화면이 준비됐으면 바로, 아니면 준비된 뒤에 실행한다.</summary>

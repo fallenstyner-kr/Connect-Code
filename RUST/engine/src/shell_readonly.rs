@@ -138,7 +138,7 @@ fn is_segment_readonly(seg: &str) -> bool {
         // PowerShell 읽기 전용 cmdlet(별칭 포함). 스크립트 블록·호출 연산자·치환은 위에서 이미 걸러진다.
         "get-childitem" | "gci" | "get-content" | "gc" | "select-string" | "sls" | "select-object" | "select"
         | "measure-object" | "measure" | "test-path" | "get-location" | "gl" | "sort-object" | "format-table"
-        | "ft" | "format-list" | "fl" | "get-item" | "get-itemproperty" | "where-object" | "where" => true,
+        | "ft" | "format-list" | "fl" | "get-item" | "get-itemproperty" | "where-object" => true,
         "find" => !tokens.iter().any(|t| {
             matches!(
                 *t,

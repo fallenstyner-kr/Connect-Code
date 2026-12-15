@@ -125,11 +125,39 @@ fn escape_inline_script_ci(src: &str) -> String {
     out
 }
 
-fn emit(message: Value) {
+/// 부모 IDE 로 한 줄을 보낸다. 쓰기에 실패하면(파이프가 끊겼다) `false` — 호출한 쪽이 종료한다 (V-11).
+fn emit(message: Value) -> bool {
     let mut out = std::io::stdout().lock();
-    // 받는 쪽이 없으면 stdin 도 곧 닫혀 아래 읽기 스레드가 종료를 시작한다.
-    let _ = writeln!(out, "{message}");
-    let _ = out.flush();
+    writeln!(out, "{message}").is_ok() && out.flush().is_ok()
+}
+
+/// V-11: 화면이 보내는 한 줄(IPC)의 최대 크기. 이보다 긴 줄은 버린다.
+const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+enum StdinLine {
+    Eof,
+    Text(String),
+    TooLong,
+}
+
+/// 줄 하나를 `max` 바이트까지만 읽는다. 넘으면 그 줄의 나머지를 읽어 버리고 `TooLong`.
+fn read_line_capped(reader: &mut impl BufRead, max: usize) -> std::io::Result<StdinLine> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let n = reader.by_ref().take(max as u64 + 1).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(StdinLine::Eof);
+    }
+    if buf.last() == Some(&b'\n') || buf.len() <= max {
+        return Ok(StdinLine::Text(String::from_utf8_lossy(&buf).into_owned()));
+    }
+    loop {
+        let mut sink = Vec::new();
+        let m = reader.by_ref().take(64 * 1024).read_until(b'\n', &mut sink)?;
+        if m == 0 || sink.last() == Some(&b'\n') {
+            return Ok(StdinLine::TooLong);
+        }
+    }
 }
 
 pub fn run_bridge(ctx: &Ctx, ipc_inbox: IpcInbox, host: IdeHost) {
@@ -139,7 +167,9 @@ pub fn run_bridge(ctx: &Ctx, ipc_inbox: IpcInbox, host: IdeHost) {
 
     let html = connect_engine::webview::page_html(&None).expect("webview page html failed");
     match bridge_page(&html, &page_init_script(ctx), host) {
-        Ok(page) => emit(serde_json::json!({ "bridge": "page", "html": page, "version": env!("CARGO_PKG_VERSION") })),
+        Ok(page) => {
+            let _ = emit(serde_json::json!({ "bridge": "page", "html": page, "version": env!("CARGO_PKG_VERSION") }));
+        }
         Err(error) => {
             eprintln!("[bridge] {error}");
             std::process::exit(1);
@@ -151,25 +181,43 @@ pub fn run_bridge(ctx: &Ctx, ipc_inbox: IpcInbox, host: IdeHost) {
     let page = PageInbox::new(ctx, proxy.clone());
     let exit = proxy.clone();
     thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            if let Ok(message) = serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')) {
-                page.accept(message);
+        let mut stdin = std::io::stdin().lock();
+        loop {
+            match read_line_capped(&mut stdin, MAX_IPC_LINE_BYTES) {
+                Ok(StdinLine::Text(line)) => {
+                    if let Ok(message) = serde_json::from_str::<Value>(line.trim().trim_start_matches('\u{feff}')) {
+                        page.accept(message);
+                    }
+                }
+                Ok(StdinLine::TooLong) => eprintln!("[bridge] dropped an IPC line over {MAX_IPC_LINE_BYTES} bytes"),
+                Ok(StdinLine::Eof) | Err(_) => break,
             }
         }
         let _ = exit.send_event(Cmd::Exit);
     });
+    let exit_on_broken_pipe = proxy.clone();
 
     let ctx_exit = ctx.clone();
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(Cmd::Eval(js, reply)) => {
-                emit(serde_json::json!({ "bridge": "eval", "js": js }));
+                let sent = emit(serde_json::json!({ "bridge": "eval", "js": js }));
                 let _ = reply.send("null".to_string());
+                if !sent {
+                    let _ = exit_on_broken_pipe.send_event(Cmd::Exit);
+                }
             }
-            Event::UserEvent(Cmd::EvalFireAndForget(js)) => emit(serde_json::json!({ "bridge": "eval", "js": js })),
-            Event::UserEvent(Cmd::OpenLink(url)) => emit(serde_json::json!({ "bridge": "openLink", "url": url })),
+            Event::UserEvent(Cmd::EvalFireAndForget(js)) => {
+                if !emit(serde_json::json!({ "bridge": "eval", "js": js })) {
+                    let _ = exit_on_broken_pipe.send_event(Cmd::Exit);
+                }
+            }
+            Event::UserEvent(Cmd::OpenLink(url)) => {
+                if !emit(serde_json::json!({ "bridge": "openLink", "url": url })) {
+                    let _ = exit_on_broken_pipe.send_event(Cmd::Exit);
+                }
+            }
             Event::UserEvent(Cmd::SetTitle(_)) => {}
             Event::UserEvent(Cmd::Exit) => {
                 flush_input_drafts();
@@ -198,6 +246,22 @@ pub fn run_bridge(ctx: &Ctx, ipc_inbox: IpcInbox, host: IdeHost) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V-11: 상한을 넘는 줄은 버려지고, 그 줄의 나머지와 뒤따르는 정상 줄은 영향을 받지 않는다.
+    #[test]
+    fn read_line_capped_drops_only_the_oversized_line() {
+        let input = format!("ok1\n{}\nok2\nlast", "x".repeat(300_000));
+        let mut r = std::io::Cursor::new(input.into_bytes());
+        let mut seen = Vec::new();
+        loop {
+            match read_line_capped(&mut r, 1000).unwrap() {
+                StdinLine::Text(t) => seen.push(t.trim().to_string()),
+                StdinLine::TooLong => seen.push("<too long>".to_string()),
+                StdinLine::Eof => break,
+            }
+        }
+        assert_eq!(seen, ["ok1", "<too long>", "ok2", "last"]);
+    }
 
     #[test]
     fn the_bridge_page_is_the_desktop_page_with_the_host_shim_before_the_overlays() {

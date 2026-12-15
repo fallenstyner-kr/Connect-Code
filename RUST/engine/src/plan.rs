@@ -46,10 +46,8 @@ pub struct PlanStore {
 impl PlanStore {
     pub fn load(workspace: &Path) -> Self {
         let path = crate::storage::path(workspace, "plans.json");
-        let plans: Vec<Plan> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        // V-09: 손상된 파일은 `.corrupt-*.bak` 로 보관한 뒤 빈 목록으로 시작한다.
+        let plans: Vec<Plan> = crate::storage::read_json_or_backup(&path);
         PlanStore {
             plans,
             workspace: workspace.to_path_buf(),
@@ -116,11 +114,8 @@ impl PlanStore {
     }
 
     pub fn save(&self) {
-        let dir = crate::storage::root(&self.workspace);
-        if let Ok(_) = std::fs::create_dir_all(&dir) {
-            if let Ok(raw) = serde_json::to_string_pretty(&self.plans) {
-                let _ = std::fs::write(dir.join("plans.json"), raw);
-            }
+        if let Err(e) = crate::storage::save_json_atomic(&crate::storage::path(&self.workspace, "plans.json"), &self.plans) {
+            crate::storage::warn_save_failed_once("plans.json", &e);
         }
     }
 
@@ -267,6 +262,26 @@ impl AmbiguityGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V-09: 손상된 `plans.json` 은 백업된 뒤 빈 목록으로 시작하고, 다음 저장이 원본을 지우지 않는다.
+    #[test]
+    fn a_corrupt_plans_file_is_backed_up_not_silently_overwritten() {
+        let dir = std::env::temp_dir().join(format!("connect-plan-bad-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = crate::storage::path(&dir, "plans.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        let mut store = PlanStore::load(&dir);
+        assert!(store.last().is_none());
+        store.create("t", vec!["a".into()]);
+        let backups = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("plans.json.corrupt-"))
+            .count();
+        assert_eq!(backups, 1, "the unreadable original must be kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn create_and_get_plan() {

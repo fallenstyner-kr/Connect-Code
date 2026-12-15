@@ -2491,8 +2491,16 @@ fn execute_with_options(
                 push_if_match(&search_root, &mut matched);
             } else {
                 let walker = workspace_walk_builder(&search_root).build();
+                let walk_started = std::time::Instant::now();
+                let mut visited = 0usize;
                 for result in walker {
-                    if matched.len() >= WALK_MAX_FILES {
+                    // The match cap alone never fires when nothing matches (A-03):
+                    // also cap visited entries and wall time.
+                    visited += 1;
+                    if matched.len() >= WALK_MAX_FILES
+                        || visited > WALK_MAX_VISITED
+                        || (visited % 256 == 0 && walk_started.elapsed() > WALK_MAX_TIME)
+                    {
                         walk_truncated = true;
                         break;
                     }
@@ -2523,7 +2531,8 @@ fn execute_with_options(
                 }
             });
             let total = matched.len();
-            let end = (offset + limit).min(total);
+            let offset = offset.min(total);
+            let end = offset.saturating_add(limit).min(total);
             let page: Vec<String> = matched[offset..end].iter().map(|(p, _)| p.clone()).collect();
             let is_truncated = walk_truncated || end < total;
             let next_offset: Value = if end < total { json!(end) } else { Value::Null };
@@ -2630,10 +2639,14 @@ fn execute_with_options(
                 Err(e) => ToolOutcome::err(format!("write failed: {}", io_error_reason(&e)), json!({})),
             }
         }
-        "ask_user_question" => ToolOutcome::ok(
-            "question prepared",
-            json!({ "question": input["question"].as_str().unwrap_or("") }),
-        ),
+        "ask_user_question" => {
+            let question = input["question"].as_str().unwrap_or("");
+            // A-05: a blank question would raise an empty card and wait for the full timeout.
+            if question.trim().is_empty() {
+                return ToolOutcome::err("question is required", json!({}));
+            }
+            ToolOutcome::ok("question prepared", json!({ "question": question }))
+        }
         // LSP 도구 — 원본 `lspTools`(lsp.rs).
         "lsp_query" => {
             let r = crate::lsp::lsp_query(input, cwd);
@@ -6088,6 +6101,9 @@ pub fn is_symlink_or_junction(path: &Path) -> bool {
 /// 막혀도) 비정상적으로 깊은 트리나 거대 외부 폴더 링크에 대한 안전망.
 const WALK_MAX_DEPTH: usize = 64;
 const WALK_MAX_FILES: usize = 200_000;
+/// glob: most directory entries visited / wall time before the walk stops (result is marked truncated).
+const WALK_MAX_VISITED: usize = 2_000_000;
+const WALK_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 
 fn workspace_walk_builder(root: &Path) -> ignore::WalkBuilder {
     let mut b = ignore::WalkBuilder::new(root);
@@ -8443,6 +8459,54 @@ pub(crate) mod tests {
         );
         assert_eq!(out.result["truncated"], true);
         assert_eq!(out.result["nextOffset"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-01: an `offset` past the last match used to panic (`matched[offset..end]`); it must give an
+    /// empty last page instead — also for huge values that would overflow `offset + limit`.
+    #[test]
+    fn glob_offset_past_the_end_returns_an_empty_page() {
+        let dir = ws();
+        std::fs::write(dir.join("a.txt"), "1").unwrap();
+        for offset in [1u64, 2, 50, u64::MAX] {
+            let out = execute(
+                "glob",
+                &json!({ "pattern": "*.txt", "offset": offset, "limit": u64::MAX }),
+                &dir,
+                PermissionMode::ReadOnly,
+                None,
+            );
+            assert!(out.ok, "offset {offset}: {}", out.message);
+            assert_eq!(out.result["paths"].as_array().unwrap().len(), 0);
+            assert_eq!(out.result["total"], 1);
+            assert_eq!(out.result["nextOffset"], Value::Null);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-03: a glob that matches nothing still finishes (visited/time caps) and is not marked truncated.
+    #[test]
+    fn glob_without_matches_finishes_and_is_not_truncated() {
+        let dir = ws();
+        std::fs::create_dir_all(dir.join("x").join("y")).unwrap();
+        std::fs::write(dir.join("x").join("y").join("f.txt"), "1").unwrap();
+        let out = execute("glob", &json!({ "pattern": "*.nomatch" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(out.ok);
+        assert_eq!(out.result["total"], 0);
+        assert_eq!(out.result["truncated"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A-05: executor-level guard for a blank question (the agent loop has its own, see agent.rs).
+    #[test]
+    fn ask_user_question_rejects_a_blank_question() {
+        let dir = ws();
+        for q in [json!({}), json!({ "question": "" }), json!({ "question": "  \n" })] {
+            let out = execute("ask_user_question", &q, &dir, PermissionMode::ReadOnly, None);
+            assert!(!out.ok, "{q}");
+        }
+        let ok = execute("ask_user_question", &json!({ "question": "Color?" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(ok.ok);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

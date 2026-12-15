@@ -107,6 +107,10 @@ fn write_zip(path: &Path, entries: &HashMap<String, String>) -> Result<(), Strin
 
 // ---------------------------------------------------------------- 셀 참조
 
+/// Excel 시트 한도(`XFD1048576`).
+const MAX_EXCEL_COL: usize = 16_384;
+const MAX_EXCEL_ROW: usize = 1_048_576;
+
 /// "A1" → (열 1-based, 행 1-based).
 fn parse_ref(ref_: &str) -> Option<(usize, usize)> {
     let ref_ = ref_.trim();
@@ -119,9 +123,16 @@ fn parse_ref(ref_: &str) -> Option<(usize, usize)> {
                 return None;
             }
             col = col * 26 + (c.to_ascii_uppercase() as usize - 'A' as usize + 1);
+            // V-08: Excel 한도(XFD)를 넘으면 곱셈이 넘치기 전에 거절한다.
+            if col > MAX_EXCEL_COL {
+                return None;
+            }
         } else if c.is_ascii_digit() {
             seen_digit = true;
             row = row * 10 + (c as usize - '0' as usize);
+            if row > MAX_EXCEL_ROW {
+                return None;
+            }
         } else {
             return None;
         }
@@ -1143,6 +1154,12 @@ mod tests {
         assert_eq!(parse_ref("AA5"), Some((27, 5)));
         assert_eq!(parse_ref("bad"), None);
         assert_eq!(parse_ref(""), None);
+        // V-08: 과대 입력은 패닉·래핑 없이 None.
+        assert_eq!(parse_ref("XFD1048576"), Some((16_384, 1_048_576)));
+        assert_eq!(parse_ref("XFE1"), None);
+        assert_eq!(parse_ref("A1048577"), None);
+        assert_eq!(parse_ref("AAAAAAAAAAAAAAAAAAAA1"), None);
+        assert_eq!(parse_ref("A999999999999999999999"), None);
     }
 
     #[test]

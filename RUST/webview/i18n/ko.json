@@ -229,5 +229,12 @@
  "level.warning": "주의",
  "level.error": "오류",
  "card.permissionDenied": "권한 거부 - {tool}",
- "render.held": "글 선택 중 · 선택을 풀면(다른 곳을 누르면) 새 출력을 이어서 보입니다"
+ "render.held": "글 선택 중 · 선택을 풀면(다른 곳을 누르면) 새 출력을 이어서 보입니다",
+ "workflow.cancel": "워크플로 취소",
+ "workflow.cancelling": "취소하는 중…",
+ "workflow.resume": "워크플로 이어서 실행",
+ "workflow.resuming": "이어서 실행하는 중…",
+ "workflow.active": "{kind} 워크플로가 실행 중입니다.",
+ "workflow.failed": "{kind} 워크플로가 실패했습니다.",
+ "workflow.cancelled": "{kind} 워크플로가 취소되었습니다."
 }

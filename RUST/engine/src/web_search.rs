@@ -60,8 +60,8 @@ impl DuckDuckGoClient {
             .await
             .map_err(|e| format!("web search request failed: {e}"))?;
         let status = resp.status();
-        let body = resp
-            .text()
+        // V-07: 응답 본문은 4 MiB 까지만 읽는다.
+        let body = crate::http_pool::read_bounded_text(resp, 4 * 1024 * 1024)
             .await
             .map_err(|e| format!("web search read failed: {e}"))?;
         if !status.is_success() {
@@ -121,7 +121,17 @@ pub fn normalize_duckduckgo_results(value: &Value, limit: usize) -> Vec<DuckDuck
 ///
 /// 분류 헤더(자기 `FirstURL` 없음, `Topics` 있음)는 재귀, 리프(`FirstURL` 있음)만 남김.
 pub fn flatten_topics(topics: &[Value]) -> Vec<DuckDuckGoResult> {
+    flatten_topics_depth(topics, 0)
+}
+
+/// V-07: 중첩된 `Topics` 가 너무 깊으면(스택 보호) 그 아래는 버린다.
+const MAX_TOPIC_DEPTH: usize = 16;
+
+fn flatten_topics_depth(topics: &[Value], depth: usize) -> Vec<DuckDuckGoResult> {
     let mut out = Vec::new();
+    if depth > MAX_TOPIC_DEPTH {
+        return out;
+    }
     for t in topics {
         if let Some(url) = t["FirstURL"].as_str() {
             if !url.is_empty() {
@@ -132,7 +142,7 @@ pub fn flatten_topics(topics: &[Value]) -> Vec<DuckDuckGoResult> {
                 });
             }
         } else if let Some(sub) = t["Topics"].as_array() {
-            out.extend(flatten_topics(sub));
+            out.extend(flatten_topics_depth(sub, depth + 1));
         }
     }
     out

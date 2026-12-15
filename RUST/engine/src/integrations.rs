@@ -511,7 +511,30 @@ impl IntegrationFetcherTrait for DefaultIntegrationFetcher {
     }
 }
 
+/// 통합 API 응답 본문 상한.
+const MAX_INTEGRATION_BYTES: u64 = 4 * 1024 * 1024;
+
 impl DefaultIntegrationFetcher {
+    /// URL 의 호스트를 풀어 모든 주소가 허용 대상인지 확인한다(`allow_loopback` 이면 loopback 만 예외).
+    fn resolve_checked(&self, url: &str) -> Result<(String, Vec<std::net::SocketAddr>), String> {
+        use std::net::ToSocketAddrs;
+        let parsed = crate::p10_tools::parse_safe_fetch_url(url).map_err(|e| format!("Failed to parse URL '{url}': {e}"))?;
+        let port = parsed.port.unwrap_or(if parsed.scheme == "https" { 443 } else { 80 });
+        let resolved: Vec<std::net::SocketAddr> = (parsed.host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolution failed for '{}': {e}", parsed.host))?
+            .collect();
+        if resolved.is_empty() {
+            return Err(format!("DNS resolution returned no addresses for '{}'", parsed.host));
+        }
+        for sock in &resolved {
+            if crate::p10_tools::is_blocked_ip(sock.ip()) && !(self.allow_loopback && sock.ip().is_loopback()) {
+                return Err(format!("blocked target {} resolved to {}", parsed.host, sock.ip()));
+            }
+        }
+        Ok((parsed.host, resolved))
+    }
+
     fn send(
         &self,
         url: &str,
@@ -519,10 +542,17 @@ impl DefaultIntegrationFetcher {
         body: Option<&str>,
         bearer: Option<&str>,
     ) -> Result<(u16, String), String> {
+        // V-06: 이름이 사설 주소로 풀리는 도메인(DNS 재바인딩 포함)을 막으려 풀린 주소를 검증하고 그 주소로 고정한다.
+        let (host, resolved) = self.resolve_checked(url)?;
         // Tokio 런타임 스레드에서 호출되어도 reqwest::blocking::Client 생성/해제 패닉이 나지 않게 격리 OS 스레드 사용.
         std::thread::scope(|s| {
             s.spawn(|| {
-                let client = crate::http_pool::shared_blocking_no_redirect_client();
+                let client = reqwest::blocking::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve_to_addrs(&host, &resolved)
+                    .build()
+                    .map_err(|e| format!("HTTP client error: {e}"))?;
                 let mut req = client
                     .request(
                         reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?,
@@ -544,8 +574,16 @@ impl DefaultIntegrationFetcher {
                     }
                 })?;
                 let status = resp.status().as_u16();
-                let text = resp.text().map_err(|e| e.to_string())?;
-                Ok((status, text))
+                // V-06: 응답 본문은 4 MiB 까지만 읽는다.
+                use std::io::Read;
+                let mut buf = Vec::new();
+                resp.take(MAX_INTEGRATION_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("HTTP read failed: {e}"))?;
+                if buf.len() as u64 > MAX_INTEGRATION_BYTES {
+                    return Err(format!("Response exceeded {MAX_INTEGRATION_BYTES} byte limit"));
+                }
+                Ok((status, String::from_utf8_lossy(&buf).into_owned()))
             })
             .join()
             .unwrap_or_else(|_| Err("integration fetch worker thread panicked".to_string()))
@@ -579,6 +617,36 @@ mod tests {
             self.seen.lock().unwrap_or_else(|e| e.into_inner()).push((url.to_string(), Some(bearer.to_string())));
             Ok((200, r#"{"data":[{"url":"https://x.example/a","title":"T","description":"d"}]}"#.to_string()))
         }
+    }
+
+    /// V-06: 이름이 loopback 으로 풀리는 호스트는 `allow_loopback` 가 꺼져 있으면 연결하기 전에 막힌다.
+    #[test]
+    fn a_name_that_resolves_to_loopback_is_blocked_before_connecting() {
+        let strict = DefaultIntegrationFetcher::new(false);
+        let err = strict.resolve_checked("http://localhost:9/x").unwrap_err();
+        assert!(err.contains("blocked target"), "{err}");
+        let lax = DefaultIntegrationFetcher::new(true);
+        assert!(lax.resolve_checked("http://localhost:9/x").is_ok());
+    }
+
+    /// V-06: 응답이 상한(4 MiB)을 넘으면 오류다.
+    #[test]
+    fn an_oversized_response_is_refused() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = vec![b'x'; (MAX_INTEGRATION_BYTES as usize) + 10];
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes());
+                let _ = s.write_all(&body);
+            }
+        });
+        let fetcher = DefaultIntegrationFetcher::new(true);
+        let err = fetcher.get(&format!("http://127.0.0.1:{port}/"), None).unwrap_err();
+        assert!(err.contains("exceeded"), "{err}");
     }
 
     /// B-3: 텔레그램은 토큰이 URL 에 있다 — Authorization 헤더 값은 비어 있어야 한다(종전: "application/json").

@@ -1211,10 +1211,12 @@ pub fn run_tool(
     cwd: &Path,
     fetcher: Option<&crate::integrations::IntegrationFetcher>,
 ) -> CoworkResult {
-    let path = input["path"].as_str().unwrap_or("");
-    let p = if path.is_empty() {
-        cwd.join("out")
-    } else {
+    let path = input["path"].as_str().unwrap_or("").trim();
+    // A-04: an empty path used to fall back to `<cwd>/out` and silently create/read a stray file.
+    if path.is_empty() && name != "image_generate" {
+        return CoworkResult::err(format!("{name}: path is required"));
+    }
+    let p = {
         let pp = Path::new(path);
         if pp.is_absolute() {
             pp.to_path_buf()
@@ -1270,6 +1272,17 @@ mod tests {
         let d = std::env::temp_dir().join(format!("connect-cowork-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn empty_path_is_rejected_instead_of_writing_out() {
+        let d = ws();
+        for name in ["docx_create", "docx_read", "pdf_create", "pdf_read", "image_create", "image_read"] {
+            let r = run_tool(name, &json!({ "path": "  " }), &d, None);
+            assert!(!r.ok, "{name} must reject an empty path");
+        }
+        assert!(!d.join("out").exists(), "no stray `out` file may be created");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

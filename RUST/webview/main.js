@@ -2851,13 +2851,13 @@
         action.className = "continue-output task-output";
         action.innerHTML = `
           <div class="continue-text"></div>
-          <button type="button" class="continue-button">Cancel workflow</button>
+          <button type="button" class="continue-button">${tt("workflow.cancel", "Cancel workflow")}</button>
         `;
-        action.querySelector(".continue-text").textContent = `${outPrefix()}${wf.kind} workflow is active.`;
+        action.querySelector(".continue-text").textContent = `${outPrefix()}${ttFill("workflow.active", "{kind} workflow is active.", { kind: wf.kind })}`;
         action.querySelector(".continue-button").addEventListener("click", () => {
           ConnectMessaging.post("prompt", { value: "/cancel", model: modelSelect.value });
           action.querySelector(".continue-button").disabled = true;
-          action.querySelector(".continue-button").textContent = "Cancelling…";
+          action.querySelector(".continue-button").textContent = tt("workflow.cancelling", "Cancelling…");
         });
         workflowCancelShown.set(wf.id, action);
         outputSequenceEl.appendChild(action);
@@ -2877,13 +2877,13 @@
         resumeEl.className = "continue-output task-output";
         resumeEl.innerHTML = `
           <div class="continue-text"></div>
-          <button type="button" class="continue-button resume-button">Resume workflow</button>
+          <button type="button" class="continue-button resume-button">${tt("workflow.resume", "Resume workflow")}</button>
         `;
-        resumeEl.querySelector(".continue-text").textContent = `${outPrefix()}${wf.kind} workflow ${wf.status}.`;
+        resumeEl.querySelector(".continue-text").textContent = `${outPrefix()}${ttFill(`workflow.${wf.status}`, "{kind} workflow {status}.", { kind: wf.kind, status: wf.status })}`;
         resumeEl.querySelector(".resume-button").addEventListener("click", () => {
           ConnectMessaging.post("prompt", { value: `/workflow resume ${wf.id}`, model: modelSelect.value });
           resumeEl.querySelector(".resume-button").disabled = true;
-          resumeEl.querySelector(".resume-button").textContent = "Resuming…";
+          resumeEl.querySelector(".resume-button").textContent = tt("workflow.resuming", "Resuming…");
         });
         workflowCancelShown.set(`resume-${wf.id}`, resumeEl);
         outputSequenceEl.appendChild(resumeEl);

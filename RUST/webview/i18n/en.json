@@ -229,5 +229,12 @@
  "level.warning": "warning",
  "level.error": "error",
  "card.permissionDenied": "Permission denied - {tool}",
- "render.held": "Selecting text — new output continues once you clear the selection (click elsewhere)"
+ "render.held": "Selecting text — new output continues once you clear the selection (click elsewhere)",
+ "workflow.cancel": "Cancel workflow",
+ "workflow.cancelling": "Cancelling…",
+ "workflow.resume": "Resume workflow",
+ "workflow.resuming": "Resuming…",
+ "workflow.active": "{kind} workflow is active.",
+ "workflow.failed": "{kind} workflow failed.",
+ "workflow.cancelled": "{kind} workflow cancelled."
 }

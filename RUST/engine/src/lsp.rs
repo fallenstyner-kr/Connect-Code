@@ -505,9 +505,39 @@ where
 }
 
 /// LSP 서버(`rust-analyzer`)가 PATH 에 있는가 — 도구 노출 판정용 (plan/09 D-2).
-/// rustup 프록시처럼 파일은 있지만 구성요소가 없는 경우는 첫 호출에서 오류로 알려진다.
+/// V-05: rustup 프록시처럼 파일은 있지만 구성요소가 없는 경우를 걸러내려고 `--version` 을 한 번 실행해 본다
+/// (3초 제한, 결과는 프로세스 안에서 한 번만 구한다 — 도구 목록이 실행 중 흔들리지 않게).
 pub fn server_available() -> bool {
-    crate::ast_grep::which("rust-analyzer").is_some()
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        crate::ast_grep::which("rust-analyzer")
+            .is_some_and(|path| probe_command(&path, &["--version"], Duration::from_secs(3)))
+    })
+}
+
+/// `program args` 가 제한 시간 안에 성공 종료하는가. 시간이 넘으면 죽이고 거짓이다.
+fn probe_command(program: &str, args: &[&str], limit: Duration) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// 이 호출이 언어 서버를 시작하는가 — 아니면 승인을 묻지 않는다.
@@ -836,6 +866,18 @@ impl ToolResult {
 
 #[cfg(test)]
 mod tests {
+    /// V-05: 파일은 있지만 `--version` 이 실패하는 프로그램(구성요소 없는 rustup 프록시)은 쓸 수 없다.
+    #[cfg(windows)]
+    #[test]
+    fn probe_command_reports_failure_and_timeout_as_unavailable() {
+        use super::probe_command;
+        let limit = std::time::Duration::from_secs(5);
+        assert!(probe_command("cmd", &["/c", "exit", "0"], limit));
+        assert!(!probe_command("cmd", &["/c", "exit", "1"], limit));
+        assert!(!probe_command("cmd", &["/c", "ping", "-n", "30", "127.0.0.1", ">", "nul"], std::time::Duration::from_millis(300)));
+        assert!(!probe_command("definitely-not-a-program-xyz", &["--version"], limit));
+    }
+
     use super::*;
 
     #[test]

@@ -189,30 +189,56 @@ impl GrpcHeadlessServer {
         self.listener_stop = Some((stop_flag.clone(), wake_addr));
         // 엔진이 폴링하는 inbox — 워크스페이스 루트의 control.json 기준 (house 규칙).
         let inbox = crate::control::inbox_for(&self.workspace.join("control.json"));
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
                     break; // listener 가 여기서 닫혀 포트가 풀린다.
                 }
-                let Ok(mut stream) = stream else { continue };
-                use std::io::{BufRead, BufReader, Write};
-                let line = match BufReader::new(&stream).lines().next() {
-                    Some(Ok(l)) if !l.trim().is_empty() => l,
-                    _ => continue,
-                };
-                let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
-                let Some(prompt) = req.get("prompt").and_then(|p| p.as_str()) else { continue };
-                let path = inbox.join(format!("connect-grpc-{}.json", uuid::Uuid::new_v4()));
-                // 원본 inbox 형식 (control.rs 상단): { "prompts": [ { "text", "mode" } ] }.
-                let payload = json!({ "prompts": [{ "text": prompt, "mode": "queue", "source": "grpc" }] });
-                let ok = std::fs::create_dir_all(&inbox).and_then(|_| std::fs::write(&path, payload.to_string())).is_ok();
-                let resp = if ok { json!({ "ok": true, "path": path.to_string_lossy() }) } else { json!({ "ok": false }) };
-                let _ = stream.write_all(format!("{}\n", resp).as_bytes());
-                let _ = stream.flush();
+                let Ok(stream) = stream else { continue };
+                // V-01: 한 연결이 accept 루프(와 stop() 의 깨우기)를 붙잡지 못하게 연결마다 스레드로 떼고, 동시 수를 제한한다.
+                if active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= GRPC_MAX_CONNECTIONS {
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    continue; // 초과 연결은 바로 닫는다.
+                }
+                let (inbox, active) = (inbox.clone(), active.clone());
+                std::thread::spawn(move || {
+                    handle_connection(stream, &inbox);
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
             }
         });
         Ok(port)
     }
+}
+
+/// V-01: 연결당 읽기·쓰기 제한 시간과 요청 한 줄의 최대 크기, 동시 연결 수.
+const GRPC_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const GRPC_MAX_LINE_BYTES: u64 = 64 * 1024;
+const GRPC_MAX_CONNECTIONS: usize = 32;
+
+/// 한 줄 JSON 요청을 읽어 inbox 파일로 넘기고 한 줄로 답한다. 개행 없이 멈춘 연결은 시간 제한으로 끝난다.
+fn handle_connection(mut stream: std::net::TcpStream, inbox: &std::path::Path) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let _ = stream.set_read_timeout(Some(GRPC_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(GRPC_IO_TIMEOUT));
+    let mut line = String::new();
+    let read = match stream.try_clone() {
+        Ok(clone) => BufReader::new(clone.take(GRPC_MAX_LINE_BYTES)).read_line(&mut line),
+        Err(_) => return,
+    };
+    if read.is_err() || line.trim().is_empty() {
+        return;
+    }
+    let Ok(req) = serde_json::from_str::<Value>(&line) else { return };
+    let Some(prompt) = req.get("prompt").and_then(|p| p.as_str()) else { return };
+    let path = inbox.join(format!("connect-grpc-{}.json", uuid::Uuid::new_v4()));
+    // 원본 inbox 형식 (control.rs 상단): { "prompts": [ { "text", "mode" } ] }.
+    let payload = json!({ "prompts": [{ "text": prompt, "mode": "queue", "source": "grpc" }] });
+    let ok = std::fs::create_dir_all(inbox).and_then(|_| std::fs::write(&path, payload.to_string())).is_ok();
+    let resp = if ok { json!({ "ok": true, "path": path.to_string_lossy() }) } else { json!({ "ok": false }) };
+    let _ = stream.write_all(format!("{}\n", resp).as_bytes());
+    let _ = stream.flush();
 }
 
 /// 원본 `grpcStatus(settings)` 편의 함수.
@@ -315,6 +341,38 @@ mod tests {
         // 원본 inbox 형식으로 엔진에 전달된다.
         assert_eq!(payload["prompts"][0]["text"], "gRPC 로 들어온 프롬프트");
         s.stop();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// V-01: 개행 없이 멈춘 연결이 있어도 stop() 이 바로 끝나고 포트가 풀리며, 64KiB 를 넘는 한 줄은 거절된다.
+    #[test]
+    fn a_stalled_client_does_not_block_stop_and_oversized_lines_are_refused() {
+        let ws = std::env::temp_dir().join(format!("connect-grpc-stall-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut s = GrpcHeadlessServer::with_options(&settings(true, 0), &ws, ready());
+        let st = s.start();
+        use std::io::Write;
+        let mut stalled = std::net::TcpStream::connect(format!("127.0.0.1:{}", st.port)).unwrap();
+        stalled.write_all(b"{\"prompt\":\"no newline").unwrap();
+        // 큰 줄: 상한을 넘으면 요청이 되지 않아 inbox 파일이 생기지 않는다.
+        let mut big = std::net::TcpStream::connect(format!("127.0.0.1:{}", st.port)).unwrap();
+        let huge = format!("{{\"prompt\":\"{}\"}}\n", "x".repeat(70 * 1024));
+        let _ = big.write_all(huge.as_bytes());
+        let started = std::time::Instant::now();
+        s.stop();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "stop() must not wait for a stalled client");
+        let mut reopened = false;
+        for _ in 0..50 {
+            if std::net::TcpListener::bind(("127.0.0.1", st.port)).is_ok() {
+                reopened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(reopened, "the port must be released while a client is stalled");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!ws.join("control.inbox").exists(), "an oversized line must not reach the inbox");
+        drop(stalled);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

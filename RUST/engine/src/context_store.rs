@@ -314,7 +314,8 @@ impl ContextStore {
                 // 지문과 현재 지문을 비교한다 (한 검색 안에서 같은 파일은 한 번 잰다).
                 let stale = if source == "files" && !file_sha256.is_empty() {
                     // 원본 `source_locator` — 파일 기반 행에는 경로를 넣는다.
-                    let current = crate::tools::file_fingerprint(&self.workspace_root, &tool_name)
+                    // V-04: 4KB 초과 파일 조각의 locator(`<path>#L<시작>-L<끝>`)에서 실제 경로를 뽑는다.
+                    let current = crate::tools::file_fingerprint(&self.workspace_root, strip_chunk_locator(&tool_name))
                         .unwrap_or_default();
                     // 지문 형식은 `sha256:<hex>` — 칼럼에는 hex 만 저장된다. 확인 불가도 노후화다.
                     current != format!("sha256:{file_sha256}")
@@ -540,6 +541,20 @@ pub fn run_tool(name: &str, input: &Value, workspace: &Path) -> (bool, Value) {
     }
 }
 
+/// `store_chunked` 가 붙인 `#L<시작>-L<끝>` 꼬리표를 뗀 파일 경로. 꼬리표 모양이 아니면 그대로 돌려준다.
+fn strip_chunk_locator(tool_name: &str) -> &str {
+    match tool_name.rsplit_once("#L") {
+        Some((path, range))
+            if range.split_once("-L").is_some_and(|(a, b)| {
+                !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())
+            }) =>
+        {
+            path
+        }
+        _ => tool_name,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,6 +729,33 @@ mod tests {
         // 특수 문자는 이스케이프된다 — FTS5 문법 오류로 터지지 않는다 (구문 매칭이라 히트는 0).
         let hits = store.search(&["alpha:beta".to_string()], 5, true).unwrap();
         assert!(hits.is_empty());
+    }
+
+    /// V-04: 4KB 를 넘어 조각으로 저장된 파일도 바뀌지 않았다면 노후하지 않다(조각 locator 가 경로 확인을 깨뜨렸다).
+    #[test]
+    fn chunked_file_hits_are_not_stale_while_the_file_is_unchanged() {
+        let dir = ws();
+        let body: String = (0..400).map(|i| format!("line {i} needle filler text to make it long\n")).collect();
+        assert!(body.len() > 4_000);
+        std::fs::write(dir.join("big.txt"), &body).unwrap();
+        let mut ex = crate::tools::ToolExecutor::new("session:test").with_settings(crate::config::Settings::default());
+        let out = ex.execute("read_file", &json!({ "path": "big.txt" }), &dir, crate::config::PermissionMode::WorkspaceWrite);
+        assert!(out.ok, "{}", out.message);
+        let store = ContextStore::open(&dir).unwrap();
+        let hits = store.search(&["needle".to_string()], 5, false).unwrap();
+        assert!(!hits.is_empty(), "unchanged chunked file must stay searchable with allow_stale=false");
+        assert!(hits.iter().all(|h| !h.stale));
+        std::fs::write(dir.join("big.txt"), format!("{body}edited\n")).unwrap();
+        assert!(store.search(&["needle".to_string()], 5, false).unwrap().is_empty(), "an edited file is stale");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_chunk_locator_only_strips_a_real_range_suffix() {
+        assert_eq!(strip_chunk_locator("src/a.rs#L1-L40"), "src/a.rs");
+        assert_eq!(strip_chunk_locator("src/a.rs"), "src/a.rs");
+        assert_eq!(strip_chunk_locator("docs/C#L1.md"), "docs/C#L1.md");
+        assert_eq!(strip_chunk_locator("a#Lx-Ly"), "a#Lx-Ly");
     }
 
     #[test]

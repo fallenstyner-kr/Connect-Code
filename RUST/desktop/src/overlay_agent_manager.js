@@ -311,7 +311,8 @@
     setTimeout(function () {
       if (state.toast && state.toast.text === text) {
         state.toast = null;
-        render();
+        // V-13: 창이 이미 닫혔으면 지울 필요만 있고 다시 그릴 것은 없다.
+        if (state.open) render();
       }
     }, 3500);
   }

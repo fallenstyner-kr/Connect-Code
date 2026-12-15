@@ -149,7 +149,11 @@ async fn run(argv: Vec<String>) -> anyhow::Result<()> {
             if args.memory_log.is_some() {
                 eprintln!("{}", i18n::localize("--memory-log is accepted for compatibility but has no effect in this build"));
             }
-            let early_settings = config::Settings::load_silent(&args.config).ok();
+            // A-06: loading settings reads the process folder's state, which copies legacy files
+            // (storage::migrate_legacy_once). A run that is about to fail on a missing `--cwd` must
+            // not do that — the check below reports the error (message in the default language).
+            let cwd_missing = args.cwd.as_ref().is_some_and(|c| !c.is_dir());
+            let early_settings = if cwd_missing { None } else { config::Settings::load_silent(&args.config).ok() };
             if let Some(s) = &early_settings {
                 i18n::set_ui_language(s.language, args.host_language.as_deref().unwrap_or(""));
             }

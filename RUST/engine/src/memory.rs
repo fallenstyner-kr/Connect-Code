@@ -44,11 +44,8 @@ pub struct ProjectFact {
 
 impl ProjectMemory {
     pub fn load(workspace: &Path) -> Self {
-        let path = memory_dir(workspace).join("project.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or(ProjectMemory { facts: Vec::new() })
+        // V-09: 손상된 파일은 `.corrupt-*.bak` 로 보관한 뒤 빈 값으로 시작한다(다음 저장이 원본을 덮어쓰지 않게).
+        crate::storage::read_json_or_backup(&memory_dir(workspace).join("project.json"))
     }
 
     pub fn new() -> Self {
@@ -91,11 +88,9 @@ impl ProjectMemory {
     }
 
     pub fn save(&self, workspace: &Path) {
-        let dir = memory_dir(workspace);
-        if let Ok(_) = std::fs::create_dir_all(&dir) {
-            if let Ok(raw) = serde_json::to_string_pretty(self) {
-                let _ = std::fs::write(dir.join("project.json"), raw);
-            }
+        let file = "project.json";
+        if let Err(e) = crate::storage::save_json_atomic(&memory_dir(workspace).join(file), self) {
+            crate::storage::warn_save_failed_once(&format!("memory/{file}"), &e);
         }
     }
 }
@@ -127,11 +122,8 @@ pub struct SharedEntry {
 
 impl SharedMemory {
     pub fn load(workspace: &Path) -> Self {
-        let path = memory_dir(workspace).join("shared.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or(SharedMemory { entries: Vec::new() })
+        // V-09: 손상된 파일은 `.corrupt-*.bak` 로 보관한 뒤 빈 값으로 시작한다(다음 저장이 원본을 덮어쓰지 않게).
+        crate::storage::read_json_or_backup(&memory_dir(workspace).join("shared.json"))
     }
 
     pub fn new() -> Self {
@@ -171,11 +163,9 @@ impl SharedMemory {
     }
 
     pub fn save(&self, workspace: &Path) {
-        let dir = memory_dir(workspace);
-        if let Ok(_) = std::fs::create_dir_all(&dir) {
-            if let Ok(raw) = serde_json::to_string_pretty(self) {
-                let _ = std::fs::write(dir.join("shared.json"), raw);
-            }
+        let file = "shared.json";
+        if let Err(e) = crate::storage::save_json_atomic(&memory_dir(workspace).join(file), self) {
+            crate::storage::warn_save_failed_once(&format!("memory/{file}"), &e);
         }
     }
 }
@@ -208,11 +198,8 @@ pub struct WikiPage {
 
 impl Wiki {
     pub fn load(workspace: &Path) -> Self {
-        let path = memory_dir(workspace).join("wiki.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or(Wiki { pages: Vec::new() })
+        // V-09: 손상된 파일은 `.corrupt-*.bak` 로 보관한 뒤 빈 값으로 시작한다(다음 저장이 원본을 덮어쓰지 않게).
+        crate::storage::read_json_or_backup(&memory_dir(workspace).join("wiki.json"))
     }
 
     pub fn new() -> Self {
@@ -246,11 +233,9 @@ impl Wiki {
     }
 
     pub fn save(&self, workspace: &Path) {
-        let dir = memory_dir(workspace);
-        if let Ok(_) = std::fs::create_dir_all(&dir) {
-            if let Ok(raw) = serde_json::to_string_pretty(self) {
-                let _ = std::fs::write(dir.join("wiki.json"), raw);
-            }
+        let file = "wiki.json";
+        if let Err(e) = crate::storage::save_json_atomic(&memory_dir(workspace).join(file), self) {
+            crate::storage::warn_save_failed_once(&format!("memory/{file}"), &e);
         }
     }
 }
@@ -273,6 +258,24 @@ pub fn stores_json(workspace: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V-09: 손상된 메모리 파일은 백업된 뒤 빈 값으로 시작한다.
+    #[test]
+    fn a_corrupt_memory_file_is_backed_up_not_silently_overwritten() {
+        let dir = std::env::temp_dir().join(format!("connect-mem-bad-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = memory_dir(&dir).join("project.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{ not json").unwrap();
+        assert!(ProjectMemory::load(&dir).all().is_empty());
+        let backups = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("project.json.corrupt-"))
+            .count();
+        assert_eq!(backups, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn project_memory_set_get_roundtrip() {

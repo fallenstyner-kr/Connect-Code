@@ -490,6 +490,8 @@ pub struct McpHost {
     worker_tx: std::sync::mpsc::Sender<HostJob>,
     /// plan/06 §3.2 Phase 2: Named Pipe(Windows) / UDS(Unix) 고속 IPC 엔드포인트.
     ipc_endpoint: Option<String>,
+    /// V-02: IPC 리스너가 죽으면 false — 목록에서 `ipcEndpoint` 를 빼 엔진이 곧바로 파일 IPC 를 쓰게 한다.
+    ipc_alive: Arc<AtomicBool>,
     ipc_stop_tx: tokio::sync::watch::Sender<bool>,
     /// plan/16 SM-2: 연결에 실패했거나 도중에 죽은 서버의 (연속 실패 횟수, 다음 시도 시각).
     retry: Arc<Mutex<std::collections::HashMap<String, (u32, Instant)>>>,
@@ -525,6 +527,27 @@ fn close_entries(entries: impl IntoIterator<Item = Entry>) {
     }
 }
 
+/// V-02: 연결 뒤 요청 한 줄을 기다리는 최대 시간 — 아무것도 보내지 않는 클라이언트가 태스크와 핸들을 붙잡지 못하게 한다.
+#[cfg(not(test))]
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// 리스너 태스크가 끝날 때 정지 요청이 아니었다면 `ipcEndpoint` 를 목록에서 뺀다.
+struct IpcListenerGuard {
+    host: McpHost,
+    stop: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Drop for IpcListenerGuard {
+    fn drop(&mut self) {
+        if !*self.stop.borrow() {
+            self.host.ipc_alive.store(false, Ordering::SeqCst);
+            self.host.publish();
+        }
+    }
+}
+
 impl McpHost {
     /// `dir` 을 비우고 요청 처리 스레드(고정 워커 풀 + Named Pipe/UDS IPC)를 시작한다.
     pub fn start(dir: PathBuf, changed: impl Fn() + Send + Sync + 'static) -> std::io::Result<Self> {
@@ -552,6 +575,7 @@ impl McpHost {
             written: Arc::default(),
             worker_tx,
             ipc_endpoint,
+            ipc_alive: Arc::new(AtomicBool::new(true)),
             ipc_stop_tx,
             retry: Arc::default(),
         };
@@ -650,6 +674,8 @@ impl McpHost {
         let host = self.clone();
         let rt = crate::http_pool::shared_http_runtime();
         rt.spawn(async move {
+            // V-02: 정지 요청 없이 리스너가 끝나면(파이프 생성 실패 등) 죽은 엔드포인트를 목록에서 뺀다.
+            let _alive = IpcListenerGuard { host: host.clone(), stop: stop_rx.clone() };
             #[cfg(windows)]
             {
                 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -686,7 +712,11 @@ impl McpHost {
                                 let (r, mut w) = tokio::io::split(connected);
                                 let mut reader = BufReader::new(r);
                                 let mut line = String::new();
-                                let n = (&mut reader).take(MAX_IPC_LINE_BYTES).read_line(&mut line).await.unwrap_or(0);
+                                let n = tokio::time::timeout(IPC_READ_TIMEOUT, (&mut reader).take(MAX_IPC_LINE_BYTES).read_line(&mut line))
+                                    .await
+                                    .ok()
+                                    .and_then(|r| r.ok())
+                                    .unwrap_or(0);
                                 if n == 0 || (n as u64 >= MAX_IPC_LINE_BYTES && !line.ends_with('\n')) {
                                     let _ = w.write_all(b"{\"ok\":false,\"error\":\"IPC payload too large or empty\"}\n").await;
                                     return;
@@ -755,7 +785,11 @@ impl McpHost {
                                 let (r, mut w) = stream.into_split();
                                 let mut reader = BufReader::new(r);
                                 let mut line = String::new();
-                                let n = (&mut reader).take(MAX_IPC_LINE_BYTES).read_line(&mut line).await.unwrap_or(0);
+                                let n = tokio::time::timeout(IPC_READ_TIMEOUT, (&mut reader).take(MAX_IPC_LINE_BYTES).read_line(&mut line))
+                                    .await
+                                    .ok()
+                                    .and_then(|r| r.ok())
+                                    .unwrap_or(0);
                                 if n == 0 || (n as u64 >= MAX_IPC_LINE_BYTES && !line.ends_with('\n')) {
                                     let _ = w.write_all(b"{\"ok\":false,\"error\":\"IPC payload too large or empty\"}\n").await;
                                     return;
@@ -1031,7 +1065,7 @@ impl McpHost {
                 })
                 .collect();
             let mut cat = json!({ "revision": state.revision, "servers": servers });
-            if let Some(ref ep) = self.ipc_endpoint {
+            if let Some(ep) = self.ipc_endpoint.as_ref().filter(|_| self.ipc_alive.load(Ordering::SeqCst)) {
                 cat["ipcEndpoint"] = json!(ep);
             }
             (state.revision, cat)
@@ -1547,6 +1581,42 @@ while ($null -ne ($line = $reader.ReadLine())) {{
             std::fs::read_dir(host.dir().join(REQUESTS)).unwrap().next().is_none(),
             "pipe IPC must not create files in requests/"
         );
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V-02: 요청을 보내지 않는 클라이언트는 제한 시간 뒤 오류 답과 함께 끊기고, 그동안·그 뒤의 정상 호출은 영향이 없다.
+    #[cfg(windows)]
+    #[test]
+    fn a_silent_ipc_client_is_dropped_after_the_read_timeout() {
+        use std::io::BufRead;
+        let dir = tmp("ipc-silent");
+        let host = McpHost::start(dir.join("host"), || {}).unwrap();
+        host.publish();
+        let ep = host.ipc_endpoint().unwrap().to_string();
+        let silent = std::fs::OpenOptions::new().read(true).write(true).open(&ep).unwrap();
+        let started = Instant::now();
+        let mut line = String::new();
+        std::io::BufReader::new(&silent).read_line(&mut line).unwrap();
+        assert!(line.contains("empty"), "{line}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        let t = HostTransport::new(host.dir(), "missing-srv", Duration::from_secs(5));
+        let res = t.send(&json!({ "method": "tools/call", "params": { "name": "ping", "arguments": {} } }), Duration::from_secs(5));
+        assert!(matches!(res, Err(McpError::Protocol(_))), "{res:?}");
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V-02: 리스너가 죽었다고 표시되면 목록에서 `ipcEndpoint` 가 빠진다(엔진이 곧바로 파일 IPC 를 쓴다).
+    #[test]
+    fn a_dead_ipc_listener_is_removed_from_the_catalog() {
+        let dir = tmp("ipc-dead");
+        let host = McpHost::start(dir.join("host"), || {}).unwrap();
+        host.publish();
+        assert!(read_catalog_cached(host.dir()).unwrap()["ipcEndpoint"].is_string());
+        host.ipc_alive.store(false, Ordering::SeqCst);
+        host.publish();
+        assert!(read_catalog_cached(host.dir()).unwrap().get("ipcEndpoint").is_none());
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

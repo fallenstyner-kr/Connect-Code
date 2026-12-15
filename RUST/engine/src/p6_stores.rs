@@ -45,7 +45,8 @@ const AUTO_END: &str = "<!-- END AUTO LOG -->";
 impl MemoryRecorder {
     pub fn open(workspace: &Path) -> Self {
         MemoryRecorder {
-            path: workspace.join("memory.md"),
+            // V-14: 작업 폴더가 아니라 사용자 폴더(`storage::root`)에 둔다(AGENTS.md §8.3).
+            path: crate::storage::path(workspace, "memory.md"),
         }
     }
 
@@ -66,6 +67,9 @@ impl MemoryRecorder {
         } else {
             format!("# Memory\n\n{AUTO_BEGIN}\n{line}\n{AUTO_END}\n")
         };
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         std::fs::write(&self.path, content)
     }
 
@@ -705,7 +709,7 @@ mod tests {
         let recs = rec.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].run_id, "r1");
-        let raw = std::fs::read_to_string(dir.join("memory.md")).unwrap();
+        let raw = std::fs::read_to_string(crate::storage::path(&dir, "memory.md")).unwrap();
         assert!(raw.contains(AUTO_BEGIN));
         let _ = std::fs::remove_dir_all(&dir);
     }

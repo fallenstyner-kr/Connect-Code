@@ -324,7 +324,12 @@ namespace ConnectCode.Vs2022
         {
             if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return;
             if (MessageBox.Show("이 링크를 브라우저에서 열까요?" + Environment.NewLine + url, "Connect Code", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception || ex is InvalidOperationException)
+            {
+                // V-03: 기본 브라우저를 못 열어도 UI 스레드 예외로 번지지 않게 한다.
+                MessageBox.Show("링크를 열지 못했습니다." + Environment.NewLine + url, "Connect Code", MessageBoxButton.OK);
+            }
         }
 
         private static string LoadHtml()

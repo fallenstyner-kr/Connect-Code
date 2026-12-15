@@ -3730,3 +3730,41 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
   - `graphify update .`: 46,646 nodes · 146,431 edges · 1,026 communities 갱신(커밋 제외).
   - `RUST/wrapper/vscode`: `node --test` 18 통과 · 0 실패.
 - **미확인 경계**: 실제 제3자 OAuth SaaS 로그인(클라이언트 자격 증명 미구성), Visual Studio 2022 IDE 내부 수동 GUI 클릭.
+
+## 2026-12-15 — v1.3.6: 전체 기능 전수 점검(plan/22) 결함 6건 수정 (A-01..A-06)
+
+- **배경**: 도구 57종 × 약 78 입력 퍼징(4,674회) · 슬래시 24종 · CLI 경계값 · 손상 세션/설정 파일(900회) 블랙박스 점검에서 확인된 결함. 영구 정지·크래시(P0)는 없었다.
+- **수정**:
+  - **A-01 `glob` offset 초과 패닉**(`tools.rs`): `offset` 이 결과 수보다 크면 `matched[offset..end]` 가 패닉해 모델이 "worker panicked" 문장을 받았다. `offset.min(total)` · `saturating_add` 로 빈 마지막 페이지를 돌려준다(`u64::MAX` 포함).
+  - **A-02 순차 도구 경로 패닉 방어**(`agent.rs` `catch_tool_panic`): 순차 실행 경로(`executor.execute` · `worker_task` · 서브 에이전트 도구 실행)에서 도구가 패닉하면 에이전트 태스크가 풀리던 것을, 오류 결과(`<tool> panicked: …`)로 바꿔 모델에 돌려준다. 읽기 전용 병렬 경로는 이미 방어돼 있었다.
+  - **A-03 `glob` 순회 예산**(`tools.rs` `WALK_MAX_VISITED=2,000,000` · `WALK_MAX_TIME=20s`): 상한이 일치 수에만 걸려 일치가 없으면 작동하지 않았다. 방문 수·시간 상한을 더하고 넘으면 `truncated:true`.
+  - **A-04 사무 도구 빈 `path`**(`cowork.rs`): 빈 경로가 `<작업공간>/out` 으로 대체돼 엉뚱한 파일을 만들거나 읽던 것을 `path is required` 오류로 바꿨다(`image_generate` 는 경로를 쓰지 않으므로 제외).
+  - **A-05 빈 `ask_user_question`**(`agent.rs` 질문 흐름 · `tools.rs`): 빈/공백 질문이 빈 카드를 띄우고 최대 5분 기다리던 것을, 카드 없이 `question is required` 오류로 돌려 실행을 잇는다. 실제 흐름은 에이전트 루프가 가로채므로 거기에 검사를 두고 실행기에도 같은 검사를 둔다.
+  - **A-06 잘못된 `--cwd` 의 이관 부작용**(`main.rs`): 존재하지 않는 `--cwd` 로 실행해도 설정을 읽으며 프로세스 폴더의 `.connect-code` 가 공용 데이터 루트로 복사되던 것을, 폴더가 없으면 설정 조기 로드를 건너뛰어 막았다. **동작 변화: 이 실패 메시지는 설정의 `language` 를 적용하기 전이라 기본 언어(영어)로 나온다.**
+- **검증**: 회귀 시험 7개 추가(`glob_offset_past_the_end_returns_an_empty_page` · `glob_without_matches_finishes_and_is_not_truncated` · `ask_user_question_rejects_a_blank_question` · `a_blank_question_returns_an_error_without_waiting`(에이전트 루프, 조종 채널 60초 대기가 있어도 즉시 반환) · `empty_path_is_rejected_instead_of_writing_out` · `a_panicking_tool_becomes_an_error_outcome`). `cargo test --workspace`(샌드박스 HOME) 전체 통과(엔진 lib 1,419). 실제 바이너리로 A-06 확인: 이전 빌드는 `[storage] copied 2 file(s)` 후 `Work folder not found`, 새 빌드는 복사 0건으로 같은 오류만 내고, 유효한 `--cwd` 의 이관은 그대로 동작.
+- **버전 갱신**: `Cargo.toml` · `Cargo.lock` · VS Code `package.json` · `version.ts` · VS2022 `vsixmanifest` · `AssemblyInfo.cs` · `ConnectCodePackage.cs` 를 `1.3.6` 으로.
+- **확인 안 함**: `build.ps1` 전체 빌드·`dist/` 갱신(VSIX 산출물은 사용자 요청 전 만들지 않는다 — `dist/` 는 아직 1.3.5), 데스크톱 GUI, 실제 모델 종단 실행, A-03 의 상한 값이 대형 드라이브에서 중지 요청을 얼마나 빨리 반영하는지.
+
+## 2026-12-15 — v1.3.6: 전체 기능 전수 점검(plan/23) 결함 14건 수정 (V-01..V-14)
+
+- **배경**: `plan/23` 전수 점검(V-01..V-14)의 계획대로 구현. 각 항목은 먼저 실제 코드와 대조했다.
+- **P0**:
+  - **V-01 gRPC 서버**(`grpc_server.rs`): 개행 없이 멈춘 연결 하나가 accept 루프와 `stop()` 을 영구히 막고 줄 길이도 무제한이던 것을, 연결마다 스레드(동시 32개)로 떼고 읽기·쓰기 5초 제한 · 한 줄 64KiB 상한(`handle_connection`)으로 고쳤다. **inbox 위치(`<작업 폴더>/control.inbox`)는 바꾸지 않았다** — 엔진 조종 파일을 호스트가 정하는 규칙이고 기존 시험이 그 자리를 기대한다.
+  - **V-02 MCP 호스트 IPC**(`mcp_host.rs`): 아무것도 보내지 않는 클라이언트가 태스크·파이프를 영구 점유하던 것을 읽기 10초 제한(시험에서는 1초)으로, 리스너가 정지 요청 없이 죽으면 `ipcEndpoint` 를 목록에서 빼(`ipc_alive` · `IpcListenerGuard`) 엔진이 곧바로 파일 IPC 를 쓰게 했다.
+  - **V-03 VS 2022**(`DesktopBridge.cs` · `ChatToolWindowControl.cs`): `Process.Start` 의 null/예외를 `Failed` 로 알리고, 화면 메시지 전달의 `ObjectDisposedException`/`InvalidOperationException` 을 잡고, 링크 열기 실패를 안내 상자로 바꿨다.
+- **P1**:
+  - **V-04 ContextStore**(`context_store.rs` `strip_chunk_locator`): 4KB 초과 파일 조각의 `<경로>#L<a>-L<b>` 꼬리표 때문에 지문 확인이 실패해 항상 노후로 판정되던 것.
+  - **V-05 LSP 가용성**(`lsp.rs` `server_available`): `rust-analyzer --version` 을 3초 제한으로 한 번 실행해 구성요소 없는 rustup 프록시를 걸러낸다(프로세스당 1회 캐시).
+  - **V-06 외부 통합**(`integrations.rs`): 이름이 풀린 모든 IP 를 검사하고 그 주소로 고정(`resolve_to_addrs`), 응답 4MiB 상한.
+  - **V-07 웹 검색**(`web_search.rs`): 응답 4MiB 상한, `flatten_topics` 깊이 16.
+  - **V-08 엑셀 셀 참조**(`office.rs` `parse_ref`): 열 16,384 · 행 1,048,576 을 넘으면 `None`(곱셈 넘침 방지).
+  - **V-09 계획·메모리 저장**(`plan.rs` · `memory.rs`): 손상 JSON 을 `.corrupt-*.bak` 로 보관하고, 쓰기를 원자 기록 + 실패 경고로 바꿨다.
+  - **V-10 IDE 브리지**: VS 2022 의 `ready` 판정을 문자열 포함이 아니라 JSON `type` 으로, VS Code 는 `openLink` 를 http(s) 만(`isWebLink`) · `stdin` 쓰기 전 `writable` 확인.
+- **P2**:
+  - **V-11 `bridge.rs`**: `emit` 이 쓰기 실패를 돌려주고, 파이프가 끊기면 종료한다. 화면이 보내는 한 줄은 16MiB 상한(`read_line_capped`).
+  - **V-12 문구**: 연동 미지원 안내(`agent.rs`)와 웹뷰 워크플로 카드(`webview/main.js` + `i18n/{en,ko}.json` 6키)를 UI 언어에 맞췄다.
+  - **V-13 `overlay_agent_manager.js`**: 닫힌 창에서 토스트 소멸이 전체 모달을 다시 그리던 것.
+  - **V-14 정리**: 쓰이지 않는 `is_critical` 삭제, `shell_readonly` 의 도달 불가 `"where"` 중복 제거, `MemoryRecorder::open` 을 `storage::path` 로. **`agent.rs` 의 미사용 변수 4개는 시험 빌드의 경고라 건드리지 않았다.**
+- **검증**: 새 시험 — `a_stalled_client_does_not_block_stop_and_oversized_lines_are_refused` · `a_silent_ipc_client_is_dropped_after_the_read_timeout` · `a_dead_ipc_listener_is_removed_from_the_catalog` · `chunked_file_hits_are_not_stale_while_the_file_is_unchanged` · `strip_chunk_locator_only_strips_a_real_range_suffix` · `probe_command_reports_failure_and_timeout_as_unavailable` · `a_name_that_resolves_to_loopback_is_blocked_before_connecting` · `an_oversized_response_is_refused` · `parse_ref_works`(확장) · `a_corrupt_plans_file_is_backed_up_not_silently_overwritten` · `a_corrupt_memory_file_is_backed_up_not_silently_overwritten` · `read_line_capped_drops_only_the_oversized_line` · VS Code `isWebLink`. `tsc -p .` 오류 0 · `node --test` 19 통과. VS 2022 는 MSBuild 로 **컴파일만**(VSIX 미생성, `-p:CreateVsixContainer=false`, 출력은 임시 폴더) 해 오류 0.
+- **전체 시험**: `cargo test --workspace --no-fail-fast`(샌드박스 HOME) 1,655 통과 · 1 실패 — `p12_auth::otlp_exporter_actually_sends` 가 고정 포트(45832) 충돌(`AddrInUse`)로 한 번 실패했고 단독 3회 통과(이번 변경과 무관한 포트 충돌, 시험이 고정 포트를 쓰는 것이 원인). 처음 실행에서는 `p6_stores` 시험이 `MemoryRecorder::append` 가 새 경로의 폴더를 만들지 않아 실패해 `append` 가 폴더를 만들도록 고쳤다.
+- **확인 안 함**: VS 2022 화면 동작(요청 시에만), 데스크톱 GUI 에서 워크플로 카드 문구, `dist/` 재빌드.

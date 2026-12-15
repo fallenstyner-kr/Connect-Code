@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
-import { bridgeExecutable, fillInputScript } from "../src/desktopBridgeSupport.js";
+import { bridgeExecutable, fillInputScript, isWebLink } from "../src/desktopBridgeSupport.js";
 
 test("the bridge is used only on Windows with both executables present", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-bridge-"));
@@ -23,4 +23,12 @@ test("selected code is inserted as data, not executed as script", () => {
   const input = { value: "", dispatchEvent: () => true, focus: () => undefined };
   new Function("document", "Event", script)({ getElementById: () => input }, class {});
   assert.equal(input.value, nasty);
+});
+
+test("only http(s) links from the host are opened", () => {
+  assert.equal(isWebLink("https://example.com/a"), true);
+  assert.equal(isWebLink("HTTP://example.com"), true);
+  for (const bad of ["file:///c:/windows/system32/calc.exe", "javascript:alert(1)", "vscode://x/y", "", undefined, 3]) {
+    assert.equal(isWebLink(bad), false, String(bad));
+  }
 });

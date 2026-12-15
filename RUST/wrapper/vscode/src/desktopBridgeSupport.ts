@@ -13,3 +13,8 @@ export function bridgeExecutable(extensionPath: string, platform: NodeJS.Platfor
 export function fillInputScript(text: string): string {
   return `(function(){var i=document.getElementById("input");if(!i)return;i.value=${JSON.stringify(text)};i.dispatchEvent(new Event("input",{bubbles:true}));i.focus();})()`;
 }
+
+/** V-10: 호스트가 열라고 한 링크는 http(s) 만 연다 (VS2022 의 `OpenLinkAfterAsking` 과 같은 규칙). */
+export function isWebLink(url: unknown): url is string {
+  return typeof url === "string" && /^https?:\/\//i.test(url);
+}
