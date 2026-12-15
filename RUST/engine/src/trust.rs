@@ -211,14 +211,15 @@ pub fn bash_command_prefix(cmd: &str) -> Option<String> {
 
 /// 도구와 입력 인자(`path` 또는 `bash` 명령 접두사)에서 정밀한 trust scope 를 생성한다 (`BUG-012`).
 pub fn tool_scope_for_input(name: &str, input: &Value) -> String {
-    if name == "bash" {
+    let canonical = crate::tools::normalize_tool_name(name);
+    if canonical == "bash" {
         let cmd = input["command"].as_str().unwrap_or("");
         if let Some(prefix) = bash_command_prefix(cmd) {
             return format!("tool:bash:cmd:{prefix}");
         }
         return format!("tool:bash:exact:{}", cmd.trim());
     }
-    tool_scope(name, input["path"].as_str())
+    tool_scope(&canonical, input["path"].as_str())
 }
 
 fn normalize_path(p: &str) -> String {
@@ -383,5 +384,23 @@ mod tests {
         assert!(s.is_trusted(&tool_scope_for_input("bash", &json!({ "command": "git status -s" }))));
         assert!(!s.is_trusted(&tool_scope_for_input("bash", &json!({ "command": "git push origin main" }))));
         assert!(!s.is_trusted(&tool_scope_for_input("bash", &json!({ "command": "git status && echo hi" }))));
+    }
+
+    #[test]
+    fn shell_and_bash_aliases_map_to_canonical_bash_scope() {
+        for alias in ["shell", "Bash", "bash"] {
+            assert_eq!(
+                tool_scope_for_input(alias, &json!({ "command": "git status -s" })),
+                "tool:bash:cmd:git status"
+            );
+            assert_eq!(
+                tool_scope_for_input(alias, &json!({ "command": "rm -rf /tmp/x && echo done" })),
+                "tool:bash:exact:rm -rf /tmp/x && echo done"
+            );
+        }
+        assert_eq!(
+            tool_scope_for_input("writeFile", &json!({ "path": "src/main.rs" })),
+            "tool:write_file:src/main.rs"
+        );
     }
 }

@@ -215,10 +215,12 @@ impl McpTransportPool {
                 if let Some(candidate_client) = state.entries.get(key).map(|e| e.client.clone()) {
                     drop(state);
                     let is_alive = candidate_client.alive();
-                    // 서버가 도구 목록이 바뀌었다고 알렸으면 다시 받는다 — 역시 잠금 밖에서.
-                    let relisted = (is_alive && candidate_client.take_tools_changed())
-                        .then(|| candidate_client.list_tools().ok())
-                        .flatten();
+                    // 서버가 도구 목록이 바뀌었다고 알렸으면 다시 받는다 — 역시 잠금 밖에서(P2-5).
+                    let relisted = if is_alive && candidate_client.take_tools_changed() {
+                        candidate_client.list_changed_tools().ok()
+                    } else {
+                        None
+                    };
                     state = self.lock();
                     if let Some(entry) = state.entries.get_mut(key) {
                         if Arc::ptr_eq(&entry.client, &candidate_client) {

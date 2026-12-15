@@ -3240,6 +3240,11 @@
       return [fName.value, fTrans.value, fCmd.value, fArgs.value, fUrl.value, fEnv.value, fHeaders.value, fTimeout.value].join("\u0000");
     }
     var openedMcpFormState = mcpFormState();
+    var mcpTestReqSeq = state.mcpTestReqSeq || 0;
+    function confirmDiscardMcpForm() {
+      return mcpFormState() === openedMcpFormState ||
+        window.confirm(ko ? "저장하지 않은 MCP 서버 변경사항이 있습니다. 계속할까요?" : "You have unsaved MCP server changes. Continue anyway?");
+    }
     function showMcpErr(msg) {
       if (!msg) {
         mcpFormErr.style.display = "none";
@@ -3248,6 +3253,9 @@
       }
       mcpFormErr.style.display = "block";
       mcpFormErr.textContent = msg;
+      if (typeof mcpFormErr.scrollIntoView === "function") {
+        mcpFormErr.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
     }
     state.mcpFormErrFn = showMcpErr;
 
@@ -3273,6 +3281,7 @@
       var btns = el("div", { class: "connect-desktop-card-btns" });
       var togBtn = el("button", { type: "button", class: "connect-desktop-btn" }, srv.enabled ? (ko ? "끄기" : "Disable") : (ko ? "켜기" : "Enable"));
       togBtn.addEventListener("click", function () {
+        if (!confirmDiscardMcpForm()) return;
         post({ type: "desktop:toggleMcpServer", name: srv.name, enabled: !srv.enabled });
       });
       var testBtn = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "🧪 연결 테스트" : "🧪 Test");
@@ -3290,26 +3299,31 @@
         testResultBox.textContent = ko ? ("'" + srv.name + "' 연결 테스트를 취소했습니다.") : ("Cancelled testing '" + srv.name + "'.");
       });
       testBtn.addEventListener("click", function () {
+        var reqId = ++mcpTestReqSeq;
+        state.mcpTestReqSeq = mcpTestReqSeq;
         testBtn.disabled = true;
         cancelTestBtn.style.display = "";
         testResultBox.className = "connect-desktop-status";
         testResultBox.textContent = ko ? ("'" + srv.name + "' 서버에 연결하고 도구 목록을 조회하는 중…") : "Testing MCP server…";
-        state.mcpTestCbs[srv.name] = function (res) {
-          delete state.mcpTestCbs[srv.name];
-          testBtn.disabled = false;
-          cancelTestBtn.style.display = "none";
-          if (res && res.ok) {
-            var tnames = (res.tools || []).map(function (t) { return t.name; }).join(", ");
-            testResultBox.style.color = "var(--success-fg,#64d27f)";
-            testResultBox.textContent = "✓ [" + res.name + "] " + (ko ? "연결 성공 (" : "Connected (") + res.elapsedMs + "ms · " +
-              (ko ? "도구 " : "tools: ") + res.toolCount + (ko ? "개)" : ")") + (tnames ? "\n" + tnames : "");
-          } else {
-            testResultBox.style.color = "";
-            testResultBox.className = "connect-desktop-status is-error";
-            testResultBox.textContent = "✗ [" + (res && res.name || srv.name) + "] " + ((res && res.error) || "Failed");
+        state.mcpTestCbs[srv.name] = {
+          reqId: reqId,
+          cb: function (res) {
+            delete state.mcpTestCbs[srv.name];
+            testBtn.disabled = false;
+            cancelTestBtn.style.display = "none";
+            if (res && res.ok) {
+              var tnames = (res.tools || []).map(function (t) { return t.name; }).join(", ");
+              testResultBox.style.color = "var(--success-fg,#64d27f)";
+              testResultBox.textContent = "✓ [" + res.name + "] " + (ko ? "연결 성공 (" : "Connected (") + res.elapsedMs + "ms · " +
+                (ko ? "도구 " : "tools: ") + res.toolCount + (ko ? "개)" : ")") + (tnames ? "\n" + tnames : "");
+            } else {
+              testResultBox.style.color = "";
+              testResultBox.className = "connect-desktop-status is-error";
+              testResultBox.textContent = "✗ [" + (res && res.name || srv.name) + "] " + ((res && res.error) || "Failed");
+            }
           }
         };
-        post({ type: "desktop:testMcpServer", name: srv.name });
+        post({ type: "desktop:testMcpServer", name: srv.name, reqId: reqId });
       });
       var edBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "수정" : "Edit");
       edBtn.addEventListener("click", function () {
@@ -3329,6 +3343,7 @@
       });
       var delBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
       delBtn.addEventListener("click", function () {
+        if (!confirmDiscardMcpForm()) return;
         if (!window.confirm(ko ? "MCP 서버 '" + srv.name + "' 을(를) 삭제할까요?" : "Delete MCP server?")) return;
         post({ type: "desktop:deleteMcpServer", name: srv.name });
       });
@@ -4583,8 +4598,14 @@
     openTrustRules: openTrustRulesModal,
     openMcpDashboard: openMcpDashboard,
     onMcpTestResult: function (res) {
-      var cb = res && state.mcpTestCbs[res.name];
-      if (typeof cb === "function") cb(res);
+      var entry = res && state.mcpTestCbs[res.name];
+      if (!entry) return;
+      if (typeof entry === "function") {
+        entry(res);
+        return;
+      }
+      if (res.reqId != null && entry.reqId !== res.reqId) return;
+      if (typeof entry.cb === "function") entry.cb(res);
     },
     onMcpStatus: onMcpStatus,
     openSecondBrainBrowser: openSecondBrainBrowser,

@@ -413,7 +413,7 @@ impl SkillRecord {
 
 /// 본문 상한 — 원본 `MAX_BODY_BYTES`(16KB).
 pub const MAX_SKILL_BODY_BYTES: usize = 16 * 1024;
-const TRUNCATION_FOOTER: &str = "\n…(skill body truncated)";
+pub const TRUNCATION_FOOTER: &str = "\n…(skill body truncated)";
 const SKILL_PARSE_CACHE_CAP: usize = 256;
 const SKILL_PARSE_CACHE_MAX_BYTES: usize = 16 * 1024;
 
@@ -473,6 +473,42 @@ pub fn parse_skill(raw: &str, file: &str) -> Option<SkillRecord> {
     parse_skill_uncached(raw, file)
 }
 
+/// frontmatter 를 제외한 스킬 본문을 절단 없이 돌려준다(데스크톱 편집기용, P0-3).
+pub fn extract_skill_body(raw: &str) -> String {
+    let raw = raw.trim_start_matches('\u{feff}');
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let body_start = if lines.first().map(|l| l.trim() == "---").unwrap_or(false) {
+        lines[1..]
+            .iter()
+            .position(|l| l.trim() == "---")
+            .map(|end| end + 2)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    lines[body_start..].join("\n").trim().to_string()
+}
+
+/// 본문이 비어 `parse_skill` 이 `None` 을 돌려주더라도 frontmatter 의
+/// `disable-model-invocation: true` 를 놓치지 않도록 직접 검사한다.
+pub fn frontmatter_disables_model_invocation(raw: &str) -> bool {
+    let raw = raw.trim_start_matches('\u{feff}');
+    let lines: Vec<&str> = raw.split('\n').collect();
+    if !lines.first().map(|l| l.trim() == "---").unwrap_or(false) {
+        return false;
+    }
+    let Some(end) = lines[1..].iter().position(|l| l.trim() == "---") else {
+        return false;
+    };
+    lines[1..end + 1].iter().any(|line| {
+        let top_level = !line.starts_with(' ') && !line.starts_with('\t') && !line.trim_start().starts_with('#');
+        top_level
+            && line
+                .split_once(':')
+                .is_some_and(|(k, v)| k.trim() == "disable-model-invocation" && unquote_yaml_scalar(v).eq_ignore_ascii_case("true"))
+    })
+}
+
 fn parse_skill_uncached(raw: &str, file: &str) -> Option<SkillRecord> {
     // 8차 QA(S-RT-01, 2026-12-04): UTF-8 BOM(`\u{feff}`)으로 시작하는 파일은 `read_to_string`이
     // 그대로 디코딩해 첫 줄이 `"\u{feff}---"`가 되고, 그 아래 `.trim() == "---"` 검사가 걸려
@@ -492,6 +528,10 @@ fn parse_skill_uncached(raw: &str, file: &str) -> Option<SkillRecord> {
             let mut i = 1;
             while i < end {
                 let line = lines[i];
+                if line.trim_start().starts_with('#') {
+                    i += 1;
+                    continue;
+                }
                 // 들여쓴 줄은 앞 키의 하위 항목이다 — `metadata:\n  name: x` 의 `name` 을 스킬 이름으로 읽지 않는다
                 // (plan/16 SM-7). 이 키들이 쓰는 연속줄은 각 분기가 직접 소비한다.
                 let top_level = !line.starts_with(' ') && !line.starts_with('\t');
@@ -540,8 +580,7 @@ fn parse_skill_uncached(raw: &str, file: &str) -> Option<SkillRecord> {
                         }
                         // plan/04 §3.3-4: 조건부 스킬 `paths:` (인라인 JSON/YAML 배열 · 쉼표 구분 · 멀티라인 리스트).
                         "paths" => {
-                            if v.starts_with('[') {
-                                let inner = v.trim_start_matches('[').trim_end_matches(']');
+                            if let Some(inner) = v.strip_prefix('[').and_then(|s| s.rsplit_once(']').map(|(i, _)| i)) {
                                 for item in split_outside_braces(inner) {
                                     let p = unquote_yaml_scalar(item);
                                     if !p.is_empty() {
@@ -883,7 +922,7 @@ impl SkillIndex {
         let store = crate::p6_stores::GeneratedSkillStore::load(workspace);
         let mut added = 0;
         for e in store.promoted() {
-            if self.skills.iter().any(|s| s.name == e.name) {
+            if self.skills.iter().any(|s| s.name.trim().eq_ignore_ascii_case(e.name.trim())) {
                 continue; // 기존 스킬 우선.
             }
             // 원본 항목에는 본문이 없으면 설명으로 대체한다 — Rust 포터는 설명만 갖는다.
@@ -912,14 +951,29 @@ impl SkillIndex {
     }
 }
 
-/// `{ts,tsx}` 안의 쉼표는 나누지 않는다.
+/// `{ts,tsx}` 와 따옴표 안의 쉼표는 나누지 않는다.
 fn split_outside_braces(list: &str) -> Vec<&str> {
-    let (mut items, mut depth, mut start) = (Vec::new(), 0i32, 0);
+    let (mut items, mut depth, mut start) = (Vec::new(), 0usize, 0);
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (at, c) in list.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
         match c {
+            '\'' | '"' => quote = Some(c),
             '{' => depth += 1,
-            '}' => depth -= 1,
-            ',' if depth <= 0 => {
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
                 items.push(&list[start..at]);
                 start = at + 1;
             }
@@ -1451,5 +1505,29 @@ mod tests {
         assert!(read_skill_text(&big).unwrap_err().contains("larger"));
         assert!(read_skill_text(&dir.join("nope.md")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_skill_body_preserves_full_content_over_16kib() {
+        let large_body = format!("{}\nTAIL_MARKER", "x".repeat(20 * 1024));
+        let raw = format!("---\nname: big\ndescription: big desc\n---\n\n{large_body}\n");
+        let rec = parse_skill(&raw, "/s/big/SKILL.md").unwrap();
+        assert!(rec.body.ends_with(TRUNCATION_FOOTER));
+        assert!(rec.body.len() <= MAX_SKILL_BODY_BYTES);
+        let full = extract_skill_body(&raw);
+        assert_eq!(full, large_body);
+        assert!(full.ends_with("TAIL_MARKER"));
+    }
+
+    #[test]
+    fn p2_9_and_p2_10_paths_comments_and_empty_disable_guard() {
+        let raw = "---\n# comment\nname: BracesSkill\npaths: [\"src/{a,b}.ts\", \"docs/*.md\"] # trailing\n---\nbody\n";
+        let rec = parse_skill(raw, "/s/braces/SKILL.md").unwrap();
+        assert_eq!(rec.paths, vec!["src/{a,b}.ts", "docs/*.md"]);
+
+        assert!(split_outside_braces("},src/{x,y}.rs,docs/a.md").len() == 3);
+
+        let hidden_empty = "---\nname: HiddenEmpty\ndisable-model-invocation: true\n---\n\n";
+        assert!(frontmatter_disables_model_invocation(hidden_empty));
     }
 }

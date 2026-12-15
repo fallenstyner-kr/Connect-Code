@@ -490,13 +490,19 @@ pub fn slash_skill(workspace: &Path, permission_mode: &str, args: &str) -> Value
                 return json!({ "kind": "error", "message": "Usage: /skill add <name> <description>" });
             }
             let mut store = crate::p6_stores::GeneratedSkillStore::load(workspace);
+            let before = store.entries.len();
             if let Err(e) = store.add(name, &description, "") {
                 return json!({ "kind": "error", "message": e });
             }
             if let Err(e) = store.save(workspace) {
                 return json!({ "kind": "error", "message": e.to_string() });
             }
-            json!({ "kind": "text", "text": format!("skill candidate added (draft): {name}") })
+            let text = if store.entries.len() == before {
+                format!("skill updated and back to draft: {name} — run /skill promote {name} to use it again")
+            } else {
+                format!("skill candidate added (draft): {name}")
+            };
+            json!({ "kind": "text", "text": text })
         }
         "promote" => {
             let Some(name) = rest.first().cloned() else {

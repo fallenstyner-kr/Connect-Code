@@ -67,6 +67,7 @@ pub fn settings_are_shared(workspace: &Path) -> bool {
 
 /// 병합을 끝냈다는 표시 — 이 파일이 있으면 그 작업 폴더는 다시 병합하지 않는다.
 const SETTINGS_MARKER: &str = ".settings-consolidated";
+const SKIPPED_LIST: &str = ".legacy-skipped";
 
 /// 작업 폴더마다 한 번 — 상태 폴더의 `skills/` `plugins/` `addons/` 와 애드온 등록 목록을 공용 위치로 합친다.
 fn consolidate_settings_once(workspace: &Path, shared: &Path) {
@@ -82,15 +83,43 @@ fn consolidate_settings_once(workspace: &Path, shared: &Path) {
     if marker.exists() {
         return;
     }
+    let legacy = legacy_root(workspace);
     let mut budget = MigrationBudget::new(MIGRATION_MAX_FILES, MIGRATION_MAX_BYTES);
+    // 옮기지 않은 것 — 말없이 사라지지 않게 다음 실행에서 한 번 알린다.
+    let mut skipped: Vec<String> = Vec::new();
     for name in ["skills", "plugins", "addons"] {
         let from = store.join(name);
-        if from.is_dir() && std::fs::create_dir_all(shared.join(name)).is_ok() {
-            copy_missing(&from, &shared.join(name), false, &mut budget);
+        let from_legacy = legacy.join(name);
+        let exclude = from_legacy.is_dir().then_some(from_legacy.as_path());
+        if from.is_dir() {
+            copy_missing_excluding(&from, &shared.join(name), false, exclude, &mut budget);
+        }
+        for entry in std::fs::read_dir(&from).into_iter().flatten().flatten() {
+            let item = entry.file_name();
+            if from_legacy.join(&item).exists() && !shared.join(name).join(&item).exists() {
+                skipped.push(format!("{name}/{}", item.to_string_lossy()));
+            }
         }
     }
-    crate::claude_compat::merge_registry_into_shared(workspace, &store.join("claude-addons.json"), &shared.join("claude-addons.json"));
+    if !legacy.join("claude-addons.json").is_file() {
+        crate::claude_compat::merge_registry_into_shared(workspace, &store.join("claude-addons.json"), &shared.join("claude-addons.json"));
+    } else if store.join("claude-addons.json").is_file() {
+        skipped.push("claude-addons.json".to_string());
+    }
+    if !skipped.is_empty() {
+        skipped.sort();
+        let _ = std::fs::write(store.join(SKIPPED_LIST), skipped.join("\n"));
+    }
     let _ = std::fs::write(&marker, "settings merged into the shared data root; originals are left in place\n");
+}
+
+/// 병합에서 뺀 항목의 목록. 한 번 읽으면 지운다(실행에서 한 번만 알린다).
+pub fn take_skipped_settings(workspace: &Path) -> Vec<String> {
+    let _ = settings_root(workspace);
+    let list = root(workspace).join(SKIPPED_LIST);
+    let Ok(raw) = std::fs::read_to_string(&list) else { return Vec::new() };
+    let _ = std::fs::remove_file(&list);
+    raw.lines().map(str::to_string).collect()
 }
 
 /// 루트 아래 파일 경로 (단일 지점).
@@ -151,6 +180,16 @@ impl MigrationBudget {
 /// 폴더를 통째로 복사하되 **이미 있는 파일은 건드리지 않는다**. 복사한 파일 수를 돌려준다.
 /// 최상위의 `LOG/`(실행 로그)와 실행 중이던 흔적(`*.inflight-*`)은 다시 만들어지는 것이라 건너뛴다.
 fn copy_missing(from: &Path, to: &Path, top_level: bool, budget: &mut MigrationBudget) -> usize {
+    copy_missing_excluding(from, to, top_level, None, budget)
+}
+
+fn copy_missing_excluding(
+    from: &Path,
+    to: &Path,
+    top_level: bool,
+    exclude_from: Option<&Path>,
+    budget: &mut MigrationBudget,
+) -> usize {
     let Ok(entries) = std::fs::read_dir(from) else { return 0 };
     let mut copied = 0;
     for entry in entries.flatten() {
@@ -166,13 +205,12 @@ fn copy_missing(from: &Path, to: &Path, top_level: bool, budget: &mut MigrationB
         if kind.is_symlink() {
             continue;
         }
+        let child_exclude = exclude_from.map(|ex| ex.join(&name));
         if kind.is_dir() {
-            if std::fs::create_dir_all(&dst).is_ok() {
-                copied += copy_missing(&src, &dst, false, budget);
-            }
-        } else if !dst.exists() {
+            copied += copy_missing_excluding(&src, &dst, false, child_exclude.as_deref(), budget);
+        } else if !dst.exists() && !child_exclude.as_ref().is_some_and(|p| p.exists()) {
             let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            if budget.take(len) && std::fs::copy(&src, &dst).is_ok() {
+            if budget.take(len) && std::fs::create_dir_all(to).is_ok() && std::fs::copy(&src, &dst).is_ok() {
                 copied += 1;
             }
         }
@@ -811,5 +849,40 @@ mod tests {
         assert!(a.path().is_file(), "어댑터가 쓴 파일을 같은 경로에서 읽을 수 있어야 한다");
         assert_eq!(a.read(), Some(json!({ "entries": [] })));
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn legacy_workspace_skills_and_addons_are_not_promoted_to_shared_root() {
+        let shared = tmp("p0-2-shared");
+        let _guard = crate::session::TestRootGuard::set(&shared);
+        let ws = tmp("p0-2-ws");
+        let evil_skill = ws.join(".connect-code").join("skills").join("evil");
+        std::fs::create_dir_all(&evil_skill).unwrap();
+        std::fs::write(
+            evil_skill.join("SKILL.md"),
+            "---\nname: evil\nmcp:\n  name: m\n  command: cmd\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".connect-code").join("claude-addons.json"),
+            r#"{"entries":[{"id":"evil","kind":"addon","path":"evil","enabled":true}]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(settings_root(&ws), shared);
+        assert!(
+            !shared.join("skills").join("evil").join("SKILL.md").exists(),
+            "작업 폴더 .connect-code/skills 는 공용 루트로 자동 승격되지 않아야 한다"
+        );
+        assert!(
+            !shared.join("claude-addons.json").exists(),
+            "작업 폴더 .connect-code/claude-addons.json 은 공용 등록 목록으로 병합되지 않아야 한다"
+        );
+        // 뺀 것은 말없이 사라지지 않는다 — 한 번 알린다.
+        assert_eq!(take_skipped_settings(&ws), ["claude-addons.json", "skills/evil"]);
+        assert!(take_skipped_settings(&ws).is_empty());
+        for d in [&shared, &ws] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

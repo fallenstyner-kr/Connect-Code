@@ -86,6 +86,14 @@ pub fn steering(ctx: &Ctx, c: &mut Report) {
     c.check("the redirected prompt is answered", !redirected.is_empty(), Some(child.diag()));
     let queued = ctx.wait_dom_alive(&answer_with("대기 지시"), 30_000, &mut child);
     c.check("the queued prompt is not lost", !queued.is_empty(), Some(child.diag()));
+    // 대기 지시는 새 지시와 한 턴으로 묶일 수 있다 — 그때는 답 안에서 순서를 본다.
+    let ordered = ctx.eval(
+        "(function(){var m=Array.prototype.map.call(document.querySelectorAll('#chat .assistant-inline-output'),function(e){return e.textContent;});\
+         var r=-1,q=-1;\
+         for(var i=0;i<m.length;i++){if(r<0&&m[i].indexOf('새 지시')>=0)r=i;if(q<0&&m[i].indexOf('대기 지시')>=0)q=i;}\
+         var o=r>=0&&(q>r||(q===r&&m[r].indexOf('새 지시')<m[r].indexOf('대기 지시')));return o?'ordered':('r='+r+',q='+q);})()",
+    );
+    c.check("redirected prompt answered before queued prompt", ordered == "ordered", Some(ordered));
     let card = ctx.eval(
         "(function(){var all=document.querySelectorAll('.permission-output');\
          return all.length ? all[all.length-1].className : '(카드 없음)';})()",

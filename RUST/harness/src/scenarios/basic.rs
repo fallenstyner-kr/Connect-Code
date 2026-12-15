@@ -12,7 +12,12 @@ pub fn send(ctx: &Ctx, c: &mut Report) {
     let sent = prompt["value"].as_str().unwrap_or("").to_string();
     c.check("prompt carries the typed text", sent == text, Some(sent.clone()));
     match ctx.start_engine(&sent, &ctx.config_file, false) {
-        Ok(_child) => c.check("run started", true, None),
+        Ok(mut child) => {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            // 150ms 안에 성공으로 끝난 것도 시작한 것이다.
+            let started = matches!(child.exit_code(), None | Some(0));
+            c.check("run started", started, (!started).then(|| child.diag()));
+        }
         Err(why) => c.check("run started", false, Some(why)),
     }
 }

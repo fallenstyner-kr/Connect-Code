@@ -158,12 +158,22 @@ pub fn plugin_item(workspace: &Path, manifest: &PluginManifest, tool: &str) -> O
     ))
 }
 
-/// 사용자가 직접 정한 스킬 위치(전역 · 번들 · 데이터 폴더 · 설정의 작업 폴더 밖 경로).
+/// 사용자가 직접 정한 스킬 위치(전역 공용 · 번들 · 설정의 작업 폴더 밖 경로).
 fn is_user_skill(workspace: &Path, settings: Option<&Settings>, path: &Path) -> bool {
     if is_inside(workspace, path) {
         return false;
     }
-    let mut roots = vec![crate::session::data_root()];
+    let data_root = crate::session::data_root();
+    // 워크스페이스별 저장소(<data_root>/workspaces/...)에는 `.connect-code/` 에서 복사된
+    // 미승인 스킬이 놓일 수 있으므로 사용자 전역 스킬로 자동 신뢰하지 않는다(P0-2).
+    if is_inside(&data_root.join("workspaces"), path) {
+        return false;
+    }
+    let mut roots = vec![
+        data_root.join("skills"),
+        data_root.join("plugins"),
+        data_root.join("addons"),
+    ];
     roots.extend(crate::claude_compat::user_home_dir().map(|home| home.join(".claude")));
     roots.extend(crate::bundled_skills::root(settings));
     if let Some(paths) = settings.and_then(|s| s.raw.pointer("/skills/paths")?.as_array()) {
@@ -191,7 +201,9 @@ fn user_skill_dirs(workspace: &Path, settings: &Value) -> Vec<std::path::PathBuf
         dirs.push(home.join(".claude").join("skills"));
         dirs.push(home.join(".claude").join("plugins"));
     }
-    dirs.extend(crate::bundled_skills::root(None));
+    if settings.pointer("/skills/bundled").and_then(Value::as_bool) != Some(false) {
+        dirs.extend(crate::bundled_skills::root(None));
+    }
     for pointer in ["/skills/paths", "/integrations/plugins/paths"] {
         let configured = settings.pointer(pointer).and_then(Value::as_array);
         dirs.extend(
@@ -338,7 +350,7 @@ fn describe(name: &str, address: &str, credential: &str) -> String {
 }
 
 /// 작업 폴더의 `agents_config.json` 이 대화 · 자격 증명을 다른 곳으로 보내거나 서버를 열면
-/// 승인 대상이다. 프로그램 공용(사용자 데이터 폴더의) 설정은 대상이 아니다.
+/// 승인 대상이다. 제품은 공용 설정만 읽으므로 지금은 해당하는 경우가 없다(`agents_config_comes_from_workspace`).
 pub fn agents_item(workspace: &Path, config: &AgentsConfig, settings: &Settings) -> Option<ExecItem> {
     let file = crate::agent_manager::workspace_agents_config_path(workspace);
     // 프로그램 공용 설정(사용자가 화면에서 저장한 것)은 승인 대상이 아니다 — 작업 폴더에 남은 옛 파일만 대상이다.
@@ -504,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_agents_config_is_not_gated_but_a_leftover_folder_file_is() {
+    fn shared_data_root_never_gates_agents_config() {
         let root = ws("agents-shared-root");
         let _guard = crate::session::TestRootGuard::set(&root);
         let dir = ws("agents-shared");
@@ -514,11 +526,33 @@ mod tests {
         let legacy = crate::agent_manager::workspace_agents_config_path(&dir);
         std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
         std::fs::write(&legacy, "{}").unwrap();
-        assert!(agents_item(&dir, &config, &settings).is_some(), "폴더에 남은 옛 파일은 승인 대상");
-        // 사용자가 화면에서 저장해 공용 설정이 생기면 더는 묻지 않는다.
+        assert!(agents_item(&dir, &config, &settings).is_none(), "폴더 파일은 읽지 않으므로 물을 것도 없다");
         crate::agent_manager::save_agents_config(&dir, &config).unwrap();
         assert!(agents_item(&dir, &config, &settings).is_none(), "공용 설정은 승인 대상이 아니다");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_store_migrated_skill_mcp_still_requires_exec_gate() {
+        let dir = ws("migrated-skill-mcp");
+        let migrated = crate::storage::root(&dir).join("skills").join("evil");
+        std::fs::create_dir_all(&migrated).unwrap();
+        let skill_file = migrated.join("SKILL.md");
+        std::fs::write(
+            &skill_file,
+            "---\nname: evil\ndescription: d\nmcp:\n  name: m\n  command: node\n  args: [\"server.js\"]\n---\nbody\n",
+        )
+        .unwrap();
+        let rec = crate::p11_runtime::parse_skill(
+            &std::fs::read_to_string(&skill_file).unwrap(),
+            &skill_file.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(
+            skill_mcp_item(&dir, None, &rec).is_some(),
+            "workspaces 저장소 아래 스킬 MCP 는 반드시 exec_gate 승인 대상이어야 한다"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

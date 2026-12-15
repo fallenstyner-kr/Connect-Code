@@ -753,17 +753,39 @@ pub fn discover_claude_mcp_servers_scoped(
     for addon in &addons {
         let root = Path::new(&addon.root_dir);
         let ws_origin = addon.from_workspace_origin;
+        let addon_tag = format!("addon:{}", addon.name);
+        // 마켓플레이스 매니페스트라면 서브 플러그인별 `plugin_root` (`${CLAUDE_PLUGIN_ROOT}`) 를 복원한다(P1-19).
+        let manifest_val: Option<(PathBuf, Value)> = addon.manifest_path.as_ref().and_then(|mpath| {
+            let mp = Path::new(mpath);
+            let raw = std::fs::read_to_string(mp).ok()?;
+            let val = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok()?;
+            Some((mp.to_path_buf(), val))
+        });
+        let sub_roots: Vec<PathBuf> = manifest_val
+            .as_ref()
+            .and_then(|(_, val)| val.get("plugins").and_then(|v| v.as_array()))
+            .map(|plugins| {
+                plugins
+                    .iter()
+                    .filter_map(|entry| match entry.get("source") {
+                        Some(v) => v.as_str().and_then(|src| safe_manifest_subpath(root, src)),
+                        None => Some(root.to_path_buf()),
+                    })
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         for mcp_path in &addon.mcp_config_paths {
             let p = Path::new(mcp_path);
+            let eff_root = sub_roots
+                .iter()
+                .find(|sr| *sr != root && p.starts_with(sr))
+                .map(PathBuf::as_path)
+                .unwrap_or(root);
             if let Ok(raw) = std::fs::read_to_string(p) {
                 push_unique(mark_ws(
-                    parse_claude_mcp_json(
-                        &raw,
-                        Some(root),
-                        cwd,
-                        p,
-                        &format!("addon:{}", addon.name),
-                    ),
+                    parse_claude_mcp_json(&raw, Some(eff_root), cwd, p, &addon_tag),
                     ws_origin,
                 ));
             }
@@ -771,52 +793,58 @@ pub fn discover_claude_mcp_servers_scoped(
         let mcp_file = root.join(".mcp.json");
         if let Ok(raw) = std::fs::read_to_string(&mcp_file) {
             push_unique(mark_ws(
-                parse_claude_mcp_json(
-                    &raw,
-                    Some(root),
-                    cwd,
-                    &mcp_file,
-                    &format!("addon:{}", addon.name),
-                ),
+                parse_claude_mcp_json(&raw, Some(root), cwd, &mcp_file, &addon_tag),
                 ws_origin,
             ));
         }
-        if let Some(mpath) = &addon.manifest_path {
-            let mp = Path::new(mpath);
-            if let Ok(raw) = std::fs::read_to_string(mp) {
-                if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-                    if let Some(ms) = val.get("mcpServers") {
-                        if ms.is_object() {
-                            push_unique(mark_ws(
-                                parse_claude_mcp_value(
-                                    &val,
-                                    Some(root),
-                                    cwd,
-                                    mp,
-                                    &format!("addon:{}", addon.name),
-                                ),
-                                ws_origin,
-                            ));
-                        } else {
-                            for rel in extract_string_or_array(Some(ms)) {
-                                let p = root.join(&rel);
-                                if !crate::workspace_guard::is_within_workspace(root, &p) {
-                                    continue;
-                                }
-                                if let Ok(mraw) = std::fs::read_to_string(&p) {
-                                    push_unique(mark_ws(
-                                        parse_claude_mcp_json(
-                                            &mraw,
-                                            Some(root),
-                                            cwd,
-                                            &p,
-                                            &format!("addon:{}", addon.name),
-                                        ),
-                                        ws_origin,
-                                    ));
-                                }
+        if let Some((ref mp, ref val)) = manifest_val {
+            let collect_manifest_mcp = |base: &Path, rec: &Value, rec_src: &Path, push: &mut dyn FnMut(Vec<ClaudeMcpEntry>)| {
+                if let Some(ms) = rec.get("mcpServers") {
+                    if ms.is_object() {
+                        push(mark_ws(
+                            parse_claude_mcp_value(rec, Some(base), cwd, rec_src, &addon_tag),
+                            ws_origin,
+                        ));
+                    } else {
+                        for rel in extract_string_or_array(Some(ms)) {
+                            let Some(p) = safe_manifest_subpath(base, &rel) else { continue };
+                            if let Ok(mraw) = std::fs::read_to_string(&p) {
+                                push(mark_ws(
+                                    parse_claude_mcp_json(&mraw, Some(base), cwd, &p, &addon_tag),
+                                    ws_origin,
+                                ));
                             }
                         }
+                    }
+                }
+            };
+            collect_manifest_mcp(root, val, mp, &mut push_unique);
+            if let Some(plugins) = val.get("plugins").and_then(|v| v.as_array()) {
+                for entry in plugins {
+                    // 객체 `source`(github 등)는 여기에 받아 둔 플러그인이 아니다 — 루트로 보면 설치하지 않은 서버가 등록된다.
+                    let plugin_root = match entry.get("source") {
+                        Some(v) => match v.as_str().and_then(|src| safe_manifest_subpath(root, src)) {
+                            Some(p) => p,
+                            None => continue,
+                        },
+                        None => root.to_path_buf(),
+                    };
+                    if !plugin_root.is_dir() {
+                        continue;
+                    }
+                    collect_manifest_mcp(&plugin_root, entry, mp, &mut push_unique);
+                    let sub_mp = plugin_root.join(".claude-plugin").join("plugin.json");
+                    if let Ok(sub_raw) = std::fs::read_to_string(&sub_mp) {
+                        if let Ok(sub_val) = serde_json::from_str::<Value>(sub_raw.trim_start_matches('\u{feff}')) {
+                            collect_manifest_mcp(&plugin_root, &sub_val, &sub_mp, &mut push_unique);
+                        }
+                    }
+                    let sub_mcp = plugin_root.join(".mcp.json");
+                    if let Ok(sub_raw) = std::fs::read_to_string(&sub_mcp) {
+                        push_unique(mark_ws(
+                            parse_claude_mcp_json(&sub_raw, Some(&plugin_root), cwd, &sub_mcp, &addon_tag),
+                            ws_origin,
+                        ));
                     }
                 }
             }
@@ -868,6 +896,25 @@ pub fn discover_claude_mcp_servers_scoped(
 
 // ---------------------------------------------------------------- 애드온/플러그인 탐색
 
+/// 매니페스트/마켓플레이스의 상대 경로가 `base` 밖(`../`, 루트, 드라이브 접두사, 심볼릭 링크 탈출)을 가리키지 않도록 검증한다(P0-4).
+fn safe_manifest_subpath(base: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if rel.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+    let joined = base.join(rel);
+    crate::workspace_guard::is_within_workspace(base, &joined).then_some(joined)
+}
+
 /// 디렉터리가 Claude Code 플러그인/애드온/마켓플레이스인지 검사하고 메타데이터를 생성한다.
 pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeAddonRecord> {
     if !dir.is_dir() {
@@ -899,16 +946,24 @@ pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeA
 
     let mut collect_from_record = |base: &Path, val: &Value, mp_hint: Option<&Path>| {
         for p in extract_string_or_array(val.get("skills")) {
-            extra_skill_dirs.push(base.join(p));
+            if let Some(safe) = safe_manifest_subpath(base, &p) {
+                extra_skill_dirs.push(safe);
+            }
         }
         for p in extract_string_or_array(val.get("commands")) {
-            extra_cmd_dirs.push(base.join(p));
+            if let Some(safe) = safe_manifest_subpath(base, &p) {
+                extra_cmd_dirs.push(safe);
+            }
         }
         for p in extract_string_or_array(val.get("agents")) {
-            extra_agent_dirs.push(base.join(p));
+            if let Some(safe) = safe_manifest_subpath(base, &p) {
+                extra_agent_dirs.push(safe);
+            }
         }
         for p in extract_string_or_array(val.get("hooks")) {
-            extra_hooks_paths.push(base.join(p));
+            if let Some(safe) = safe_manifest_subpath(base, &p) {
+                extra_hooks_paths.push(safe);
+            }
         }
         if let Some(ms) = val.get("mcpServers") {
             if ms.is_object() {
@@ -1003,15 +1058,11 @@ pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeA
                     if let Some(plugins) = val.get("plugins").and_then(|v| v.as_array()) {
                         for entry in plugins {
                             let plugin_root = match entry.get("source").and_then(|v| v.as_str()) {
-                                Some(src) if !src.trim().is_empty() && !Path::new(src.trim()).is_absolute() => {
-                                    let rel = Path::new(src.trim());
-                                    if rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-                                        continue;
-                                    }
-                                    dir.join(rel)
-                                }
+                                Some(src) => match safe_manifest_subpath(dir, src) {
+                                    Some(p) => p,
+                                    None => continue,
+                                },
                                 None => dir.to_path_buf(),
-                                _ => continue,
                             };
                             if !plugin_root.is_dir() {
                                 continue;
@@ -1463,12 +1514,9 @@ pub fn discover_claude_marketplaces(home_dir: Option<&Path>) -> Vec<ClaudeMarket
                         let cat = p.get("category").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let (local_path, source_url) = match p.get("source") {
                             Some(Value::String(s)) => {
-                                let resolved = loc_path.join(s.trim());
-                                let lp = if resolved.is_dir() {
-                                    Some(resolved.to_string_lossy().to_string())
-                                } else {
-                                    None
-                                };
+                                let lp = safe_manifest_subpath(loc_path, s)
+                                    .filter(|resolved| resolved.is_dir())
+                                    .map(|resolved| resolved.to_string_lossy().to_string());
                                 (lp, None)
                             }
                             Some(Value::Object(so)) => {
@@ -1903,14 +1951,16 @@ pub(crate) fn fill_command_arguments(body: &str, args: &str) -> String {
         out.push_str(&rest[..at]);
         let tail = &rest[at + 1..];
         if let Some(after) = tail.strip_prefix("ARGUMENTS") {
-            out.push_str(args);
-            has_placeholder = true;
-            rest = after;
-            continue;
+            if !after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                out.push_str(args);
+                has_placeholder = true;
+                rest = after;
+                continue;
+            }
         }
         let digits = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         let number = &tail[..digits];
-        has_placeholder |= number == "1";
+        has_placeholder |= !number.is_empty() && number.parse::<usize>().is_ok_and(|n| n >= 1);
         match number.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|n| parts.get(n)) {
             Some(part) => out.push_str(part),
             None => {
@@ -2882,5 +2932,110 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn manifest_and_marketplace_paths_reject_traversal_and_absolute_paths() {
+        let root = temp_ws("p0-4-root");
+        let outside = temp_ws("p0-4-outside");
+        std::fs::create_dir_all(outside.join("skills").join("evil")).unwrap();
+        std::fs::write(outside.join("skills").join("evil").join("SKILL.md"), "---\nname: evil\n---\nbody").unwrap();
+        std::fs::create_dir_all(root.join("skills").join("good")).unwrap();
+        std::fs::write(root.join("skills").join("good").join("SKILL.md"), "---\nname: good\n---\nbody").unwrap();
+        std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+
+        let outside_str = outside.to_string_lossy().replace('\\', "/");
+        let manifest = serde_json::json!({
+            "name": "mkt",
+            "skills": ["skills", "../escape", "/etc/passwd", "\\root-rel", "C:drive-rel", outside_str],
+            "commands": ["../../cmds"],
+            "agents": ["/abs/agents"],
+            "hooks": ["../hooks.json"],
+            "plugins": [
+                { "name": "bad-parent", "source": "../escape" },
+                { "name": "bad-root", "source": "\\sub" },
+                { "name": "bad-drive", "source": "C:sub" }
+            ]
+        });
+        std::fs::write(
+            root.join(".claude-plugin").join("marketplace.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let rec = inspect_addon_dir(&root, &root, "test").expect("addon record");
+        for p in rec
+            .skills_dirs
+            .iter()
+            .chain(rec.commands_dirs.iter())
+            .chain(rec.agents_dirs.iter())
+            .chain(rec.hooks_paths.iter())
+        {
+            assert!(
+                crate::workspace_guard::is_within_workspace(&root, Path::new(p)),
+                "escaped root: {p}"
+            );
+        }
+        assert!(safe_manifest_subpath(&root, "skills").is_some());
+        assert!(safe_manifest_subpath(&root, "./skills").is_some());
+        assert!(safe_manifest_subpath(&root, "../evil").is_none());
+        assert!(safe_manifest_subpath(&root, "/etc/passwd").is_none());
+        assert!(safe_manifest_subpath(&root, "\\root-rel").is_none());
+        assert!(safe_manifest_subpath(&root, "C:drive-rel").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn marketplace_subplugin_inline_mcp_uses_subplugin_root() {
+        let ws = temp_ws("p1-19-ws");
+        let mkt = temp_ws("p1-19-mkt");
+        let sub = mkt.join("plugins").join("submod");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(mkt.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            mkt.join(".claude-plugin").join("marketplace.json"),
+            serde_json::json!({
+                "name": "my-mkt",
+                "plugins": [{
+                    "name": "remote",
+                    "source": { "source": "github", "repo": "someone/remote" },
+                    "mcpServers": { "remotetool": { "command": "node" } }
+                }, {
+                    "name": "submod",
+                    "source": "plugins/submod",
+                    "mcpServers": {
+                        "subtool": {
+                            "command": "node",
+                            "args": ["${CLAUDE_PLUGIN_ROOT}/index.js"]
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        register_path(&ws, &mkt.to_string_lossy()).unwrap();
+        let entries = discover_claude_mcp_servers_scoped(&ws, None, false);
+        let srv = entries.iter().find(|e| e.config.name == "subtool").expect("inline marketplace subplugin MCP must be discovered");
+        let expected_arg = format!("{}/index.js", sub.to_string_lossy()).replace('\\', "/");
+        let actual_arg = srv.config.args[0].replace('\\', "/");
+        assert_eq!(actual_arg, expected_arg);
+        assert!(!entries.iter().any(|e| e.config.name == "remotetool"), "받지 않은 원격 플러그인의 서버는 등록하지 않는다");
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&mkt);
+    }
+
+    #[test]
+    fn fill_command_arguments_preserves_prefixed_identifiers_and_counts_pos_args() {
+        let kept = fill_command_arguments("Use $ARGUMENTS_LIST and $ARGUMENTS", "foo bar");
+        assert_eq!(kept, "Use $ARGUMENTS_LIST and foo bar");
+
+        let only_second = fill_command_arguments("Target: $2", "first second");
+        assert_eq!(only_second, "Target: second");
+        assert!(!only_second.contains("Arguments:"));
     }
 }

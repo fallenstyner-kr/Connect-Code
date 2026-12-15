@@ -41,7 +41,11 @@ impl GstackLoader {
         let meta = crate::p11_runtime::parse_skill(&body, &file.to_string_lossy());
         let name = slash_name(dir_name);
         let off = |n: &str| self.disabled.contains(&n.trim().to_lowercase());
-        if off(&name) || off(dir_name) || meta.is_some_and(|m| m.disable_model_invocation || off(&m.name)) {
+        if off(&name)
+            || off(dir_name)
+            || crate::p11_runtime::frontmatter_disables_model_invocation(&body)
+            || meta.is_some_and(|m| m.disable_model_invocation || off(&m.name))
+        {
             return None;
         }
         Some(GstackSkill { name, title: title_from(&body, dir_name), path: file.to_string_lossy().into_owned(), body })
@@ -120,9 +124,21 @@ fn folded_group(value: &str) -> String {
     out
 }
 
-/// 첫 `# ` 제목 — 원본 `titleFrom`.
+/// 첫 `# ` 제목 — frontmatter 안의 YAML `# ` 주석은 건너뛴다.
 fn title_from(body: &str, fallback: &str) -> String {
-    body.lines()
+    let raw = body.trim_start_matches('\u{feff}');
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let start = if lines.first().map(|l| l.trim() == "---").unwrap_or(false) {
+        lines[1..]
+            .iter()
+            .position(|l| l.trim() == "---")
+            .map(|end| end + 2)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    lines[start..]
+        .iter()
         .find(|line| line.starts_with("# "))
         .map(|line| line[2..].trim().to_string())
         .unwrap_or_else(|| fallback.to_string())
@@ -197,6 +213,12 @@ mod tests {
         assert!(GstackLoader::new(&dir).without(&["X".into()]).get("review-code").is_none());
         std::fs::write(base.join("SKILL.md"), "---\ndisable-model-invocation: true\n---\nbody").unwrap();
         assert!(loader.list().is_empty() && loader.get("gstack-review-code").is_none());
+        // 본문이 비어도 disable-model-invocation: true 면 숨겨진다.
+        std::fs::write(base.join("SKILL.md"), "---\n# YAML comment title\ndisable-model-invocation: true\n---\n").unwrap();
+        assert!(loader.list().is_empty() && loader.get("gstack-review-code").is_none());
+        // frontmatter 안의 `# YAML comment` 는 제목으로 잡히지 않는다.
+        std::fs::write(base.join("SKILL.md"), "---\n# YAML comment\nname: y\n---\n# Real Title\nbody").unwrap();
+        assert_eq!(loader.get("gstack-review-code").unwrap().title, "Real Title");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

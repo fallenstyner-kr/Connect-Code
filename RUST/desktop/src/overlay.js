@@ -2741,6 +2741,9 @@
     editorBox.appendChild(edActions);
 
     function openSkillEditor(skill) {
+      if (skillDirty && !window.confirm(ko ? "저장하지 않은 스킬 변경사항이 있습니다. 편집을 닫으시겠습니까?" : "You have unsaved skill changes. Discard them?")) {
+        return;
+      }
       editingSkill = skill || null;
       skillDirty = false;
       editorBox.style.display = "flex";
@@ -2796,7 +2799,7 @@
       // 바뀐 것이 없으면 보내지 않는다 — 목록이 그대로라 창이 다시 그려지지 않아 "저장 안 됨" 이 남는다.
       if (editingSkill && !moved && nm === (editingSkill.name || "")
         && skDesc.value.trim() === (editingSkill.description || "").trim()
-        && skBody.value === (editingSkill.body || "").replace(/\r\n/g, "\n")) {
+        && skBody.value.replace(/\r\n/g, "\n").trimEnd() === (editingSkill.body || "").replace(/\r\n/g, "\n").trimEnd()) {
         skillDirty = false;
         setStatus(ko ? "변경 사항이 없습니다." : "No changes.", false);
         return;
@@ -2877,16 +2880,27 @@
         top.appendChild(info);
 
         var btns = el("div", { class: "connect-desktop-card-btns" });
-        var editSkBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "수정 / 이름변경" : "Edit / Rename");
-        editSkBtn.addEventListener("click", function () { openSkillEditor(sk); });
-        btns.appendChild(editSkBtn);
-        var delSkBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
-        delSkBtn.addEventListener("click", function () {
-          if (!mayRedraw()) return;
-          if (!window.confirm((ko ? "이 스킬을 삭제할까요? 파일은 SKILL.md.deleted 로 남습니다.\n\n" : "Delete this skill? The file is kept as SKILL.md.deleted.\n\n") + (sk.path || sk.name))) return;
-          send({ type: "desktop:deleteSkill", path: sk.path });
-        });
-        btns.appendChild(delSkBtn);
+        if (sk.editable === false && sk.deletable === false) {
+          btns.appendChild(el("span", {
+            class: "connect-desktop-hint",
+            title: sk.path || ""
+          }, ko ? "읽기 전용 (번들/외부)" : "Read-only (bundled/external)"));
+        } else {
+          if (sk.editable !== false) {
+            var editSkBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "수정 / 이름변경" : "Edit / Rename");
+            editSkBtn.addEventListener("click", function () { openSkillEditor(sk); });
+            btns.appendChild(editSkBtn);
+          }
+          if (sk.deletable !== false) {
+            var delSkBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
+            delSkBtn.addEventListener("click", function () {
+              if (!mayRedraw()) return;
+              if (!window.confirm((ko ? "이 스킬을 삭제할까요? 파일은 SKILL.md.deleted 로 남습니다.\n\n" : "Delete this skill? The file is kept as SKILL.md.deleted.\n\n") + (sk.path || sk.name))) return;
+              send({ type: "desktop:deleteSkill", path: sk.path });
+            });
+            btns.appendChild(delSkBtn);
+          }
+        }
         top.appendChild(btns);
         card.appendChild(top);
         wrap.appendChild(card);

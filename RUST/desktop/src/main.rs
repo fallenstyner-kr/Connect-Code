@@ -2367,7 +2367,7 @@ fn handle_normal_ipc(
             spawn_skills_view_after(
                 ctx_w,
                 proxy_w,
-                move || set_all_skills_enabled(&config_file, &workspace, enabled),
+                move |req| set_all_skills_enabled_for_request(&config_file, &workspace, enabled, Some(req)),
                 |proxy, saved| report_skill_save_error(proxy, saved),
             );
         }
@@ -2952,6 +2952,7 @@ fn handle_normal_ipc(
         }
         "desktop:testMcpServer" => {
             let nm = m["name"].as_str().unwrap_or("").to_string();
+            let req_id = m.get("reqId").cloned().filter(|v| !v.is_null());
             let cfg_clone = ctx_w.config_file.clone();
             let ws_clone = ctx_w.workspace.clone();
             let px_clone = proxy_w.clone();
@@ -2960,6 +2961,9 @@ fn handle_normal_ipc(
                 // H-7: 화면이 결과를 서버별로 맞추도록 이름을 항상 싣는다(오류 결과에는 없을 수 있다).
                 if res.get("name").map_or(true, |n| n.as_str().unwrap_or("").is_empty()) {
                     res["name"] = serde_json::json!(nm);
+                }
+                if let Some(id) = req_id {
+                    res["reqId"] = id;
                 }
                 let _ = eval_call(
                     &px_clone,
@@ -7353,12 +7357,22 @@ fn skills_view(config_file: &str, workspace: &str) -> Value {
         .iter()
         .map(|rec| {
             let enabled = !disabled_lower.contains(&rec.name.trim().to_lowercase());
+            let full_body = if rec.body.ends_with(connect_engine::p11_runtime::TRUNCATION_FOOTER) {
+                connect_engine::p11_runtime::read_skill_text(std::path::Path::new(&rec.path))
+                    .map(|raw| connect_engine::p11_runtime::extract_skill_body(&raw))
+                    .unwrap_or_else(|_| rec.body.clone())
+            } else {
+                rec.body.clone()
+            };
+            let editable = editable_skill_file(config_file, workspace, &rec.path).is_ok();
             serde_json::json!({
                 "name": rec.name,
                 "description": rec.description,
-                "body": rec.body,
+                "body": full_body,
                 "path": rec.path,
                 "enabled": enabled,
+                "editable": editable,
+                "deletable": editable,
                 "movable": std::path::Path::new(&rec.path)
                     .parent()
                     .is_some_and(|dir| skill_folder_movable(&cfg, workspace, dir)),
@@ -7508,14 +7522,14 @@ fn spawn_skills_view(
     proxy: &tao::event_loop::EventLoopProxy<Cmd>,
     after: impl FnOnce(&tao::event_loop::EventLoopProxy<Cmd>) + Send + 'static,
 ) {
-    spawn_skills_view_after(ctx, proxy, || (), move |proxy, ()| after(proxy));
+    spawn_skills_view_after(ctx, proxy, |_| (), move |proxy, ()| after(proxy));
 }
 
 /// `spawn_skills_view` 와 같고, 훑기 전에 같은 스레드에서 `before`(저장)를 먼저 한다.
 fn spawn_skills_view_after<T: 'static>(
     ctx: &Ctx,
     proxy: &tao::event_loop::EventLoopProxy<Cmd>,
-    before: impl FnOnce() -> T + Send + 'static,
+    before: impl FnOnce(u64) -> T + Send + 'static,
     after: impl FnOnce(&tao::event_loop::EventLoopProxy<Cmd>, T) + Send + 'static,
 ) {
     let request = SKILLS_VIEW_REQUEST.begin();
@@ -7523,7 +7537,7 @@ fn spawn_skills_view_after<T: 'static>(
     let workspace = ctx.workspace.clone();
     let proxy = proxy.clone();
     thread::spawn(move || {
-        let done = before();
+        let done = before(request);
         let view = skills_view(&config_file, &workspace);
         if SKILLS_VIEW_REQUEST.is_latest(request) {
             let _ = eval_call(&proxy, "window.__connectDesktop && window.__connectDesktop.openSkills", &view);
@@ -7567,9 +7581,24 @@ fn set_skill_enabled(config_file: &str, skill_name: &str, enabled: bool) -> Resu
 
 /// 전체 스킬 일괄 적용 / 일괄 해제.
 fn set_all_skills_enabled(config_file: &str, workspace: &str, enabled: bool) -> Result<(), String> {
+    set_all_skills_enabled_for_request(config_file, workspace, enabled, None)
+}
+
+fn set_all_skills_enabled_for_request(
+    config_file: &str,
+    workspace: &str,
+    enabled: bool,
+    request: Option<u64>,
+) -> Result<(), String> {
+    if request.is_some_and(|r| !SKILLS_VIEW_REQUEST.is_latest(r)) {
+        return Ok(());
+    }
     // 모두 켜기는 이름이 필요 없다 — 훑지 않는다.
     let view = if enabled { Value::Null } else { skills_view(config_file, workspace) };
     let _guard = config_file::lock();
+    if request.is_some_and(|r| !SKILLS_VIEW_REQUEST.is_latest(r)) {
+        return Ok(());
+    }
     ensure_config_writable(config_file)?;
     let mut cfg = read_config_json(config_file);
     if !cfg["skills"].is_object() {
@@ -7654,26 +7683,43 @@ fn editable_skill_file(config_file: &str, workspace: &str, path_str: &str) -> Re
             "Only SKILL.md files can be edited."
         ));
     }
-    if let Some(bundled_root) = connect_engine::bundled_skills::root(None) {
-        let canon_bundled = std::fs::canonicalize(&bundled_root).unwrap_or(bundled_root);
-        if canon_target.starts_with(&canon_bundled) {
-            return Err(tr!(
-                "번들 스킬은 수정할 수 없습니다. 비활성화한 뒤 새 스킬로 만드세요.",
-                "Bundled skills can't be edited. Disable it and create a new skill instead."
-            ));
+    let cfg_json = read_config_json(config_file);
+    let bundled_on = cfg_json.pointer("/skills/bundled").and_then(|v| v.as_bool()) != Some(false);
+    if bundled_on {
+        if let Some(bundled_root) = connect_engine::bundled_skills::root(None) {
+            let canon_bundled = std::fs::canonicalize(&bundled_root).unwrap_or(bundled_root);
+            if canon_target.starts_with(&canon_bundled) {
+                return Err(tr!(
+                    "번들 스킬은 수정할 수 없습니다. 비활성화한 뒤 새 스킬로 만드세요.",
+                    "Bundled skills can't be edited. Disable it and create a new skill instead."
+                ));
+            }
         }
     }
     let ws_p = std::path::Path::new(workspace);
-    let in_workspace_skills = !workspace.trim().is_empty()
-        && [
-            connect_engine::storage::settings_root(ws_p).join("skills"),
-            connect_engine::storage::root(ws_p).join("skills"),
-            ws_p.join(".claude").join("skills"),
-            ws_p.join("skills"),
-        ]
+    let in_ws_root_or_sub = !workspace.trim().is_empty()
+        && std::fs::canonicalize(ws_p).ok().is_some_and(|canon_ws| {
+            canon_target.strip_prefix(&canon_ws).ok().is_some_and(|rel| {
+                let comps: Vec<_> = rel.components().collect();
+                match comps.as_slice() {
+                    [std::path::Component::Normal(_)] => true,
+                    [std::path::Component::Normal(dir), std::path::Component::Normal(_)] => {
+                        !matches!(dir.to_string_lossy().as_ref(), ".git" | "node_modules" | "target")
+                    }
+                    _ => false,
+                }
+            })
+        });
+    let in_workspace_skills = in_ws_root_or_sub
+        || (!workspace.trim().is_empty()
+            && [
+                connect_engine::storage::settings_root(ws_p).join("skills"),
+                connect_engine::storage::root(ws_p).join("skills"),
+                ws_p.join(".claude").join("skills"),
+                ws_p.join("skills"),
+            ]
             .iter()
-            .any(|root| std::fs::canonicalize(root).is_ok_and(|root| canon_target.starts_with(&root)));
-    let cfg_json = read_config_json(config_file);
+            .any(|root| std::fs::canonicalize(root).is_ok_and(|root| canon_target.starts_with(&root))));
     if !in_workspace_skills
         && !connect_engine::workspace_exec::is_in_user_skill_dir(ws_p, &cfg_json, std::path::Path::new(path_str))
     {
@@ -7688,13 +7734,40 @@ fn editable_skill_file(config_file: &str, workspace: &str, path_str: &str) -> Re
 /// 스킬 삭제 — `SKILL.md` 의 이름을 `SKILL.md.deleted` 로 바꾼다(목록에서 사라지고, 되돌리려면 이름만 되돌린다).
 fn delete_skill(config_file: &str, workspace: &str, path_str: &str) -> Result<(), String> {
     let target = editable_skill_file(config_file, workspace, path_str.trim())?;
+    let deleted_skill_name = connect_engine::p11_runtime::read_skill_text(&target)
+        .ok()
+        .and_then(|raw| connect_engine::p11_runtime::parse_skill(&raw, &target.to_string_lossy()))
+        .map(|rec| rec.name)
+        .filter(|n| !n.trim().is_empty());
     let mut removed = target.with_file_name("SKILL.md.deleted");
     if removed.exists() {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
-        removed = target.with_file_name(format!("SKILL.md.{stamp}.deleted"));
+        let dur = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let (secs, millis) = (dur.as_secs(), dur.subsec_millis());
+        removed = target.with_file_name(format!("SKILL.md.{secs}-{millis}.deleted"));
+        let mut seq = 1u32;
+        while removed.exists() {
+            removed = target.with_file_name(format!("SKILL.md.{secs}-{millis}-{seq}.deleted"));
+            seq += 1;
+        }
     }
     std::fs::rename(&target, &removed)
         .map_err(|e| tr!("스킬을 삭제하지 못했습니다: {e}", "Could not delete the skill: {e}"))?;
+    if let Some(ref skill_name) = deleted_skill_name {
+        let target_key = skill_name.trim().to_lowercase();
+        let _guard = config_file::lock();
+        if std::path::Path::new(config_file).is_file() {
+            let mut cfg = read_config_json(config_file);
+            if let Some(arr) = cfg.get_mut("skills").and_then(|s| s.get_mut("disabled")).and_then(|d| d.as_array_mut()) {
+                let before = arr.len();
+                arr.retain(|v| v.as_str().map(|s| s.trim().to_lowercase() != target_key).unwrap_or(true));
+                if arr.len() != before && ensure_config_writable(config_file).is_ok() {
+                    let _ = config_file::replace(config_file, &cfg.to_string());
+                }
+            }
+        }
+    }
     connect_engine::tools::invalidate_skill_index_cache();
     Ok(())
 }
@@ -7723,6 +7796,14 @@ fn update_skill_in_workspace(config_file: &str, workspace: &str, m: &Value) -> R
     // CP949·UTF-16 도 목록과 같은 디코더로 읽는다. 읽지 못하면 머리말을 잃으므로 덮어쓰지 않는다.
     let old_raw = connect_engine::p11_runtime::read_skill_text(&canon_target)
         .map_err(|e| tr!("기존 스킬 파일을 읽지 못해 저장하지 않았습니다: {e}", "Not saved: the existing skill file could not be read: {e}"))?;
+    if body.ends_with(connect_engine::p11_runtime::TRUNCATION_FOOTER)
+        && !connect_engine::p11_runtime::extract_skill_body(&old_raw).ends_with(connect_engine::p11_runtime::TRUNCATION_FOOTER)
+    {
+        return Err(tr!(
+            "잘린 스킬 본문으로는 기존 파일을 덮어쓸 수 없습니다.",
+            "Refusing to overwrite the skill file with a truncated body."
+        ));
+    }
     let extra_frontmatter = extract_extra_frontmatter(&old_raw);
     connect_engine::storage::atomic_write(&canon_target, format_skill_markdown(new_name, desc, &body, &extra_frontmatter).as_bytes())
         .map_err(|e| tr!("스킬 파일을 저장하지 못했습니다: {e}", "Could not save the skill file: {e}"))?;
@@ -7823,7 +7904,8 @@ fn path_starts_with_ci(path: &std::path::Path, base: &std::path::Path) -> bool {
 /// 스킬을 옮기면 그 묶음이 깨지고, `SKILL.md` 파일 하나만 등록한 폴더에는 무관한 파일이 함께 있을 수 있다.
 fn skill_folder_movable(cfg: &Value, workspace: &str, dir: &std::path::Path) -> bool {
     let ws = std::path::Path::new(workspace);
-    let bundled = connect_engine::bundled_skills::root(None).is_some_and(|root| path_starts_with_ci(dir, &root));
+    let bundled_on = cfg.pointer("/skills/bundled").and_then(|v| v.as_bool()) != Some(false);
+    let bundled = bundled_on && connect_engine::bundled_skills::root(None).is_some_and(|root| path_starts_with_ci(dir, &root));
     let listed = skill_roots(cfg, workspace)
         .iter()
         .any(|root| path_strip_prefix_ci(dir, root).is_some_and(|rest| !rest.as_os_str().is_empty()));
@@ -11931,6 +12013,108 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_config_json(cfg.to_str().unwrap())["activeProfile"], "p1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_skill_roundtrips_through_skills_view_and_update_without_truncation() {
+        let dir = tmp("p0-3-large-skill");
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let skill_dir = dir.join(".claude").join("skills").join("huge");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_file = skill_dir.join("SKILL.md");
+        let large_body = format!("{}\nPRESERVED_TAIL", "A".repeat(20 * 1024));
+        std::fs::write(
+            &skill_file,
+            format!("---\nname: huge\ndescription: d\n---\n\n{large_body}\n"),
+        )
+        .unwrap();
+
+        let view = skills_view(cfg.to_str().unwrap(), dir.to_str().unwrap());
+        let entry = view["loaded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "huge")
+            .expect("huge skill loaded");
+        let view_body = entry["body"].as_str().unwrap();
+        assert!(view_body.ends_with("PRESERVED_TAIL"), "skills_view must return untruncated body");
+
+        update_skill_in_workspace(
+            cfg.to_str().unwrap(),
+            dir.to_str().unwrap(),
+            &serde_json::json!({
+                "path": skill_file.to_string_lossy(),
+                "originalName": "huge",
+                "name": "huge",
+                "description": "updated desc",
+                "body": view_body,
+            }),
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(&skill_file).unwrap();
+        assert!(saved.contains("PRESERVED_TAIL"));
+        assert!(!saved.contains("skill body truncated"));
+
+        // 잘린 본문이 직접 들어오면 거부되어야 한다.
+        let truncated_attempt = format!("truncated{}", connect_engine::p11_runtime::TRUNCATION_FOOTER);
+        assert!(update_skill_in_workspace(
+            cfg.to_str().unwrap(),
+            dir.to_str().unwrap(),
+            &serde_json::json!({
+                "path": skill_file.to_string_lossy(),
+                "originalName": "huge",
+                "name": "huge",
+                "description": "updated desc",
+                "body": truncated_attempt,
+            }),
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_skills_edit_delete_and_stale_toggle_guards() {
+        let dir = tmp("b4c-skills");
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, serde_json::json!({ "skills": { "disabled": ["RootSkill"] } }).to_string()).unwrap();
+
+        // cwd/SKILL.md 와 cwd/sub/SKILL.md 도 편집/삭제 가능하고 editable/deletable 플래그가 참이다.
+        let root_skill = dir.join("SKILL.md");
+        std::fs::write(&root_skill, "---\nname: RootSkill\ndescription: d\n---\nbody\n").unwrap();
+        let sub_skill_dir = dir.join("custom-sub");
+        std::fs::create_dir_all(&sub_skill_dir).unwrap();
+        let sub_skill = sub_skill_dir.join("SKILL.md");
+        std::fs::write(&sub_skill, "---\nname: SubSkill\ndescription: d2\n---\nbody2\n").unwrap();
+
+        assert!(editable_skill_file(cfg.to_str().unwrap(), dir.to_str().unwrap(), root_skill.to_str().unwrap()).is_ok());
+        assert!(editable_skill_file(cfg.to_str().unwrap(), dir.to_str().unwrap(), sub_skill.to_str().unwrap()).is_ok());
+
+        let view = skills_view(cfg.to_str().unwrap(), dir.to_str().unwrap());
+        let root_entry = view["loaded"].as_array().unwrap().iter().find(|s| s["name"] == "RootSkill").unwrap();
+        assert_eq!(root_entry["editable"], true);
+        assert_eq!(root_entry["deletable"], true);
+
+        // stale request 번호는 set_all_skills_enabled_for_request 에서 무시된다.
+        let old_req = SKILLS_VIEW_REQUEST.begin();
+        let _newer_req = SKILLS_VIEW_REQUEST.begin();
+        set_all_skills_enabled_for_request(cfg.to_str().unwrap(), dir.to_str().unwrap(), true, Some(old_req)).unwrap();
+        assert_eq!(read_config_json(cfg.to_str().unwrap())["skills"]["disabled"], serde_json::json!(["RootSkill"]));
+
+        // delete_skill 은 disabled 목록 정리와 백업 파일명 충돌 회피를 함께 처리한다.
+        std::fs::write(dir.join("SKILL.md.deleted"), "existing backup").unwrap();
+        delete_skill(cfg.to_str().unwrap(), dir.to_str().unwrap(), root_skill.to_str().unwrap()).unwrap();
+        assert!(!root_skill.exists());
+        assert_eq!(read_config_json(cfg.to_str().unwrap())["skills"]["disabled"], serde_json::json!([]));
+        let deleted_backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".deleted"))
+            .collect();
+        assert_eq!(deleted_backups.len(), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

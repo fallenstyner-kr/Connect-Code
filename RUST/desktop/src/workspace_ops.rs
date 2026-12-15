@@ -448,6 +448,19 @@ fn move_to_recycle_bin(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `explorer.exe` 실행 명령. 탐색기는 Rust 의 인자 따옴표 규칙을 읽지 못한다 — 공백이 있는 경로에서 인자 전체가
+/// `"/select,경로"` 로 감싸지면 대상 대신 문서 폴더를 연다(쉼표는 따옴표가 없어도 그렇다). 따옴표는 경로에만 붙인다
+/// (Windows 경로에는 `"` 를 쓸 수 없다).
+#[cfg(target_os = "windows")]
+fn explorer_command(path: &str, select: bool) -> Command {
+    use std::os::windows::process::CommandExt;
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let explorer = std::path::PathBuf::from(sys_root).join("explorer.exe");
+    let mut cmd = Command::new(if explorer.is_file() { explorer } else { std::path::PathBuf::from("explorer.exe") });
+    cmd.raw_arg(format!("{}\"{path}\"", if select { "/select," } else { "" }));
+    cmd
+}
+
 /// OS 탐색기에서 대상 파일/폴더를 선택해 연다.
 pub fn reveal_in_os_explorer(workspace: &str, target: &str) -> Result<(), String> {
     let canon = if target.trim().is_empty() {
@@ -462,15 +475,7 @@ pub fn reveal_in_os_explorer(workspace: &str, target: &str) -> Result<(), String
         .unwrap_or_else(|| canon.to_string_lossy().into_owned());
     #[cfg(target_os = "windows")]
     {
-        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-        let explorer = std::path::PathBuf::from(sys_root).join("explorer.exe");
-        let mut cmd = Command::new(if explorer.is_file() { explorer } else { std::path::PathBuf::from("explorer.exe") });
-        if canon.is_file() {
-            cmd.arg(format!("/select,{clean}"));
-        } else {
-            cmd.arg(&clean);
-        }
-        cmd.spawn().map_err(|e| tr!("탐색기를 열지 못했습니다: {e}", "Could not open the file explorer: {e}"))?;
+        explorer_command(&clean, canon.is_file()).spawn().map_err(|e| tr!("탐색기를 열지 못했습니다: {e}", "Could not open the file explorer: {e}"))?;
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
@@ -513,11 +518,7 @@ pub fn open_with_default_program(workspace: &str, target: &str) -> Result<(), St
     }
     let clean = strip_verbatim_prefix(&canon).to_string_lossy().into_owned();
     #[cfg(target_os = "windows")]
-    let spawned = {
-        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-        let explorer = std::path::PathBuf::from(sys_root).join("explorer.exe");
-        Command::new(if explorer.is_file() { explorer } else { std::path::PathBuf::from("explorer.exe") }).arg(&clean).spawn()
-    };
+    let spawned = explorer_command(&clean, false).spawn();
     #[cfg(target_os = "macos")]
     let spawned = Command::new("open").arg(&clean).spawn();
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -1266,6 +1267,14 @@ mod climb_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn explorer_arguments_quote_only_the_path() {
+        let args = |select| explorer_command(r"C:\a b\f.txt", select).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(args(true), [r#"/select,"C:\a b\f.txt""#]);
+        assert_eq!(args(false), [r#""C:\a b\f.txt""#]);
+    }
 
     /// "프로그램으로 열기": 실행 파일·스크립트·폴더·작업 폴더 밖·없는 파일은 프로그램을 띄우기 전에 거절한다.
     #[test]

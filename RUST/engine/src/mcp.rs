@@ -225,6 +225,8 @@ pub(crate) trait Transport: Send + Sync {
     fn take_tools_changed(&self) -> bool {
         false
     }
+    /// `tools/list` 가 일시 실패했을 때 다음 번에 다시 받도록 표시를 되돌린다(P2-5).
+    fn mark_tools_changed(&self) {}
 }
 
 const TOOLS_CHANGED: &str = "notifications/tools/list_changed";
@@ -320,6 +322,22 @@ impl McpClient {
         self.transport.take_tools_changed()
     }
 
+    /// 바뀐 도구 목록을 다시 받는다. 곧바로 실패한 것(일시 오류)만 변경 표시를 되돌려 다음에 다시 받는다 —
+    /// 제한 시간을 다 쓴 실패까지 되돌리면 응답 없는 서버를 지시마다 다시 기다린다.
+    pub(crate) fn list_changed_tools(&self) -> Result<Vec<Value>, McpError> {
+        let started = std::time::Instant::now();
+        let result = self.list_tools();
+        if result.is_err() && started.elapsed() < self.timeout {
+            self.mark_tools_changed();
+        }
+        result
+    }
+
+    /// 변경 표시를 되돌린다 — 다시 받기를 중지했을 때.
+    pub(crate) fn mark_tools_changed(&self) {
+        self.transport.mark_tools_changed();
+    }
+
     /// 상대(서버 프로세스)가 아직 있는가 — `mcp_pool` 이 죽은 연결을 재사용하지 않게 본다.
     pub fn alive(&self) -> bool {
         self.transport.alive()
@@ -406,10 +424,16 @@ impl InstallationReport {
 
 type PendingMap = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, McpError>>>>>;
 
+enum StdioWriteJob {
+    Request { msg: Value, id: u64, pending: PendingMap },
+    Notify { msg: Value, done: mpsc::Sender<Result<(), McpError>> },
+    ServerReply { msg: Value },
+}
+
 /// 실행 중인 서버 프로세스 하나 — 죽으면 통째로 바꾼다 (RC5-16).
 struct StdioProcess {
     child: Child,
-    stdin: Arc<Mutex<Box<dyn Write + Send>>>,
+    write_tx: mpsc::SyncSender<StdioWriteJob>,
     tools_changed: Arc<std::sync::atomic::AtomicBool>,
     shutdown_tx: mpsc::Sender<()>,
     /// 이 프로세스에 보낸 요청 — 프로세스마다 따로 둔다. 늦게 끝난 이전 프로세스의 읽기 스레드가
@@ -498,11 +522,18 @@ struct StdioLaunch {
 const RESPAWN_HANDSHAKE_ID_BASE: u64 = 1 << 40;
 static RESPAWN_HANDSHAKE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(RESPAWN_HANDSHAKE_ID_BASE);
 
-fn write_json_line(stdin: &Mutex<Box<dyn Write + Send>>, msg: &Value) -> std::io::Result<()> {
-    let mut stdin = stdin.lock().unwrap_or_else(|e| e.into_inner());
-    stdin.write_all(msg.to_string().as_bytes())?;
-    stdin.write_all(b"\n")?;
-    stdin.flush()
+fn write_json_line_raw(stdin: &mut Box<dyn Write + Send>, msg: &Value) -> Result<(), McpError> {
+    let err = |e: std::io::Error| {
+        // Windows: ERROR_BROKEN_PIPE(109) · ERROR_NO_DATA(232, "파이프가 닫히는 중입니다").
+        if e.kind() == std::io::ErrorKind::BrokenPipe || matches!(e.raw_os_error(), Some(109) | Some(232)) {
+            McpError::Transport("mcp server process exited".into())
+        } else {
+            McpError::Transport(e.to_string())
+        }
+    };
+    stdin.write_all(msg.to_string().as_bytes()).map_err(err)?;
+    stdin.write_all(b"\n").map_err(err)?;
+    stdin.flush().map_err(err)
 }
 
 /// 서버가 보낸 요청의 답 — `ping` 은 빈 결과, `roots/list` 는 서버를 띄운 폴더, 그 밖은 지원하지 않음.
@@ -523,21 +554,33 @@ fn server_request_reply(method: &str, id: Value, root: &Path) -> Value {
     }
 }
 
-/// 서버가 보낸 요청에 답한다. 답이 없으면 서버가 기다리다 연결을 끊는다. 읽기 스레드가 막히지
-/// 않게(서버가 stdin 을 안 읽는 순간) 따로 쓴다.
-fn answer_server_request(stdin: &Arc<Mutex<Box<dyn Write + Send>>>, method: &str, id: Value, root: &Path) {
-    static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    // 서버가 stdin 을 읽지 않으면 답 스레드가 쌓인다 — 요청을 쏟아내는 서버에는 더 답하지 않는다.
-    if WAITING.load(std::sync::atomic::Ordering::SeqCst) >= 32 {
-        return;
-    }
-    WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+/// 서버가 보낸 요청에 답한다(전송 인스턴스별 32개 대기 상한, P2-5).
+fn answer_server_request(
+    write_tx: &mpsc::SyncSender<StdioWriteJob>,
+    waiting: &Arc<std::sync::atomic::AtomicUsize>,
+    method: &str,
+    id: Value,
+    root: &Path,
+) {
+        let mut cur = waiting.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            if cur >= 32 {
+                return;
+            }
+            match waiting.compare_exchange(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     let reply = server_request_reply(method, id, root);
-    let stdin = Arc::clone(stdin);
-    std::thread::spawn(move || {
-        let _ = write_json_line(&stdin, &reply);
-        WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    });
+    if write_tx.try_send(StdioWriteJob::ServerReply { msg: reply }).is_err() {
+        waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// stdio 전송 — 자식 프로세스의 stdin/stdout 으로 JSON Lines.
@@ -644,8 +687,41 @@ impl McpStdioTransport {
         let p2 = Arc::clone(&pending);
         let eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let eof2 = Arc::clone(&eof);
-        let stdin: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(stdin)));
-        let reply_to = Arc::clone(&stdin);
+        let server_waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_waiting_w = Arc::clone(&server_waiting);
+        let (write_tx, write_rx) = mpsc::sync_channel::<StdioWriteJob>(128);
+        std::thread::spawn(move || {
+            let mut stdin_writer: Box<dyn Write + Send> = Box::new(stdin);
+            while let Ok(job) = write_rx.recv() {
+                match job {
+                    StdioWriteJob::Request { msg, id, pending } => {
+                        let res = write_json_line_raw(&mut stdin_writer, &msg);
+                        if let Err(e) = res {
+                            if let Some(tx) = pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id) {
+                                let _ = tx.send(Err(e));
+                            }
+                            break;
+                        }
+                    }
+                    StdioWriteJob::Notify { msg, done } => {
+                        let res = write_json_line_raw(&mut stdin_writer, &msg);
+                        let broken = res.is_err();
+                        let _ = done.send(res);
+                        if broken {
+                            break;
+                        }
+                    }
+                    StdioWriteJob::ServerReply { msg } => {
+                        let res = write_json_line_raw(&mut stdin_writer, &msg);
+                        server_waiting_w.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let reply_tx = write_tx.clone();
         let tools_changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let changed = Arc::clone(&tools_changed);
         let root = launch.cwd.clone();
@@ -665,10 +741,10 @@ impl McpStdioTransport {
                 } else if !line.is_empty() {
                     // JSON 이 아닌 줄(로그 등)은 건너뛴다 — 예전 `Err(_) => continue` 와 같다.
                     if let Ok(v) = serde_json::from_str::<Value>(line) {
-                        // `method` 가 있으면 서버가 보낸 요청·알림이다 — id 가 우리 요청과 같아도 응답이 아니다.
+                        // `method` 가 있으면 서버가 보낸 요청·알림이다 — `"id": null` 알림은 요청이 아니다(P2-4).
                         if let Some(method) = v.get("method").and_then(Value::as_str) {
-                            if let Some(id) = v.get("id") {
-                                answer_server_request(&reply_to, method, id.clone(), &root);
+                            if let Some(id) = v.get("id").filter(|id| !id.is_null()) {
+                                answer_server_request(&reply_tx, &server_waiting, method, id.clone(), &root);
                             } else if method == TOOLS_CHANGED {
                                 changed.store(true, std::sync::atomic::Ordering::SeqCst);
                             }
@@ -705,7 +781,7 @@ impl McpStdioTransport {
             }
         });
 
-        Ok(StdioProcess { child, stdin, tools_changed, shutdown_tx, pending, eof, stderr_tail })
+        Ok(StdioProcess { child, write_tx, tools_changed, shutdown_tx, pending, eof, stderr_tail })
     }
 
     /// 쓰지 않을 프로세스를 자식 트리까지 끝낸다.
@@ -776,6 +852,9 @@ impl McpStdioTransport {
                         if let Some(half) = half {
                             Self::discard(half);
                         }
+                        if matches!(e, McpError::Aborted) {
+                            return Err(McpError::Aborted);
+                        }
                         return Err(McpError::Transport(format!("mcp server process exited; restarting it failed: {}", e.msg())));
                     }
                 }
@@ -784,41 +863,31 @@ impl McpStdioTransport {
         Ok(())
     }
 
-    /// stdin 쓰기는 서버가 읽지 않으면 멈춘다 — 프로세스 잠금을 쥔 채 쓰면 중지·종료까지 함께 멈춘다.
-    /// 잠금 밖의 스레드가 쓰고 결과를 `done` 에 넘긴다(막힌 쓰기는 프로세스를 끝낼 때 풀린다).
-    fn write_detached(&self, msg: &Value, done: impl FnOnce(Result<(), McpError>) + Send + 'static) -> Result<(), McpError> {
-        let stdin = match self.process.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            Some(process) => Arc::clone(&process.stdin),
+    /// 응답 없는 알림 한 줄 — 단일 영구 writer 스레드 채널로 전송.
+    fn write_line(&self, msg: &Value, timeout: Duration) -> Result<(), McpError> {
+        let write_tx = match self.process.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(process) => process.write_tx.clone(),
             None => return Err(McpError::Transport("mcp server process exited".into())),
         };
-        let msg = msg.clone();
-        std::thread::spawn(move || {
-            done(write_json_line(&stdin, &msg).map_err(|e| {
-                // Windows: ERROR_BROKEN_PIPE(109) · ERROR_NO_DATA(232, "파이프가 닫히는 중입니다").
-                if e.kind() == std::io::ErrorKind::BrokenPipe || matches!(e.raw_os_error(), Some(109) | Some(232)) {
-                    McpError::Transport("mcp server process exited".into())
-                } else {
-                    McpError::Transport(e.to_string())
-                }
-            }))
-        });
-        Ok(())
+        let (done_tx, done_rx) = mpsc::channel();
+        write_tx
+            .try_send(StdioWriteJob::Notify { msg: msg.clone(), done: done_tx })
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => McpError::Transport("mcp server stdin queue is full".into()),
+                mpsc::TrySendError::Disconnected(_) => McpError::Transport("mcp server process exited".into()),
+            })?;
+        done_rx.recv_timeout(timeout).unwrap_or(Err(McpError::Timeout))
     }
 
-    /// 응답 없는 알림 한 줄.
-    fn write_line(&self, msg: &Value, timeout: Duration) -> Result<(), McpError> {
-        let (tx, rx) = mpsc::channel();
-        self.write_detached(msg, move |result| {
-            let _ = tx.send(result);
-        })?;
-        rx.recv_timeout(timeout).unwrap_or(Err(McpError::Timeout))
-    }
-
-    /// id 있는 요청 하나 — 응답을 기다린다.
+    /// id 있는 요청 하나 — `pending`·`eof`·`write_tx` 를 한 락에서 함께 얻어 TOCTOU 를 막는다(P1-14).
     fn request(&self, msg: &Value, timeout: Duration) -> Result<Value, McpError> {
         let id = msg["id"].as_u64().unwrap_or(0);
-        let (pending, eof) = match self.process.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            Some(process) => (Arc::clone(&process.pending), Arc::clone(&process.eof)),
+        let (pending, eof, write_tx) = match self.process.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(process) => (
+                Arc::clone(&process.pending),
+                Arc::clone(&process.eof),
+                process.write_tx.clone(),
+            ),
             None => return Err(McpError::Transport("mcp server process exited".into())),
         };
         let (tx, rx) = mpsc::channel();
@@ -828,17 +897,16 @@ impl McpStdioTransport {
             pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(McpError::Transport(format!("mcp server process exited{}", self.diagnostics())));
         }
-        let failed = Arc::clone(&pending);
-        let started = self.write_detached(msg, move |result| {
-            if let Err(e) = result {
-                if let Some(tx) = failed.lock().unwrap_or_else(|p| p.into_inner()).remove(&id) {
-                    let _ = tx.send(Err(e));
-                }
-            }
-        });
-        if let Err(e) = started {
+        if let Err(err) = write_tx.try_send(StdioWriteJob::Request {
+            msg: msg.clone(),
+            id,
+            pending: Arc::clone(&pending),
+        }) {
             pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            return Err(e);
+            return Err(match err {
+                mpsc::TrySendError::Full(_) => McpError::Transport("mcp server stdin queue is full".into()),
+                mpsc::TrySendError::Disconnected(_) => McpError::Transport("mcp server process exited".into()),
+            });
         }
         match rx.recv_timeout(timeout) {
             Ok(res) => res,
@@ -888,6 +956,13 @@ impl Transport for McpStdioTransport {
     fn take_tools_changed(&self) -> bool {
         let guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().is_some_and(|p| p.tools_changed.swap(false, std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn mark_tools_changed(&self) {
+        let guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = guard.as_ref() {
+            p.tools_changed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     fn diagnostics(&self) -> String {
@@ -1089,6 +1164,16 @@ impl McpHttpTransport {
             // 검사를 통과한 주소 전부로 고정한다 — 첫 주소(예: IPv6)만 쓰면 다른 쪽으로 넘어가지 못한다.
             builder = builder.resolve_to_addrs(host, addrs);
         }
+        // P1-18: trailing-dot FQDN(`http://rebind.example./mcp`) 은 reqwest URL 의 host_str() 에 `.` 가 남으므로
+        // 함께 고정해 시스템 DNS 재조회를 차단한다.
+        if let Some(url_host) = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()))
+        {
+            if url_host != host && url_host.parse::<std::net::IpAddr>().is_err() {
+                builder = builder.resolve_to_addrs(&url_host, addrs);
+            }
+        }
         let client = builder.build().map_err(|e| McpError::Transport(format!("http client: {e}")))?;
         let mut transport = Self::new_unchecked(url, timeout, headers);
         transport.pinned = Some(client);
@@ -1180,10 +1265,11 @@ async fn mcp_http_roundtrip(t: &McpHttpTransport, msg: &Value, effective_timeout
     };
     let mut resp = mcp_http_request(t, msg, effective_timeout, send_session).send().await.map_err(timeout_err)?;
     let status = resp.status();
-    if status.is_success() && msg["method"].as_str() == Some("initialize") {
-        let id = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()).map(String::from);
-        *t.session.lock().unwrap_or_else(|e| e.into_inner()) = id;
-    }
+    let new_session_id = if status.is_success() && msg["method"].as_str() == Some("initialize") {
+        resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()).map(String::from)
+    } else {
+        None
+    };
     // 알림(id 없음)의 성공 응답은 보통 본문 없는 202 다 — 본문을 기다리지 않는다.
     if status.is_success() && msg.get("id").is_none() {
         return Ok(json!(null));
@@ -1208,7 +1294,7 @@ async fn mcp_http_roundtrip(t: &McpHttpTransport, msg: &Value, effective_timeout
             let event = sse_event_json(&String::from_utf8_lossy(&raw[seen..seen + len]));
             seen += len;
             let Some(event) = event else { continue };
-            match (event.get("method").and_then(Value::as_str), event.get("id")) {
+            match (event.get("method").and_then(Value::as_str), event.get("id").filter(|id| !id.is_null())) {
                 (Some(method), Some(id)) => {
                     // 서버가 보낸 요청(`ping` 등) — 답하지 않으면 본 응답을 미룰 수 있다. HTTP 서버에는 띄운 폴더가 없다.
                     let reply = server_request_reply(method, id.clone(), Path::new(""));
@@ -1245,6 +1331,9 @@ async fn mcp_http_roundtrip(t: &McpHttpTransport, msg: &Value, effective_timeout
     };
     if let Some(err) = body.get("error").filter(|e| !e.is_null()) {
         return Err(McpError::Protocol(err.to_string()));
+    }
+    if msg["method"].as_str() == Some("initialize") {
+        *t.session.lock().unwrap_or_else(|e| e.into_inner()) = new_session_id;
     }
     Ok(body["result"].clone())
 }
@@ -1293,6 +1382,10 @@ impl Transport for McpHttpTransport {
 
     fn take_tools_changed(&self) -> bool {
         self.tools_changed.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn mark_tools_changed(&self) {
+        self.tools_changed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1390,7 +1483,7 @@ impl McpLifecycle {
     pub fn connect_abortable(&mut self, cfg: &McpServerConfig, cwd: &Path, stop: &std::sync::atomic::AtomicBool) -> Result<(), McpError> {
         let result = self.connect_inner(cfg, cwd, stop);
         // 풀지 못한 `${NAME}` 이 남아 있으면(환경 변수 없음) 연결 실패의 흔한 원인이다 — 사유에 알려 준다(plan/16 SM-16).
-        match result {
+        let formatted = match result {
             Err(McpError::Transport(msg)) => Err(McpError::Transport(format!("{msg}{}", unresolved_placeholder_hint(cfg)))),
             Err(McpError::Protocol(msg)) => Err(McpError::Protocol(format!("{msg}{}", unresolved_placeholder_hint(cfg)))),
             Err(McpError::Timeout) => {
@@ -1398,7 +1491,12 @@ impl McpLifecycle {
                 Err(if hint.is_empty() { McpError::Timeout } else { McpError::Transport(format!("mcp timeout{hint}")) })
             }
             other => other,
+        };
+        if let Err(ref e) = formatted {
+            self.state = McpState::Failed;
+            self.error = Some(e.msg());
         }
+        formatted
     }
 
     fn connect_inner(&mut self, cfg: &McpServerConfig, cwd: &Path, stop: &std::sync::atomic::AtomicBool) -> Result<(), McpError> {
@@ -1492,7 +1590,7 @@ impl McpLifecycle {
         if !client.take_tools_changed() {
             return false;
         }
-        match client.list_tools() {
+        match client.list_changed_tools() {
             Ok(tools) if tools != self.tools => {
                 self.tools = tools;
                 true
@@ -2152,7 +2250,9 @@ impl McpManager {
                 .entry(cfg.name.clone())
                 .or_insert_with(|| McpLifecycle::new(&cfg.name));
             if !cfg.enabled {
+                lc.close();
                 lc.state = McpState::Disabled;
+                lc.error = None;
             } else if lc.state != McpState::Ready {
                 match cfg.validate() {
                     Ok(()) => {
@@ -4722,5 +4822,74 @@ while ($null -ne ($line = $reader.ReadLine())) {
         assert!(!hint.contains("SM16_OPT") && !hint.contains("CLAUDE_PLUGIN_ROOT"), "{hint}");
         assert_eq!(hint.matches("SM16_TOKEN").count(), 1, "each name once");
         assert_eq!(unresolved_placeholder_hint(&McpServerConfig { name: "t".into(), command: "node".into(), ..Default::default() }), "");
+    }
+
+    #[test]
+    fn trailing_dot_fqdn_pins_to_validated_addrs() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let url = format!("http://pinned.invalid.:{}/mcp", addr.port());
+        let transport = McpHttpTransport::new_pinned(&url, Duration::from_secs(5), &[], "pinned.invalid", &[addr]).unwrap();
+        let res = transport
+            .send(
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+                Duration::from_secs(5),
+            )
+            .expect("trailing-dot URL must use pinned 127.0.0.1 addr instead of DNS");
+        assert_eq!(res["protocolVersion"], "2025-03-26");
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn connect_failure_leaves_failed_state_with_error_and_ignores_null_id_notifications() {
+        let mut lc = McpLifecycle::new("bad");
+        let cfg = McpServerConfig {
+            name: "bad".into(),
+            transport: "unknown_kind".into(),
+            ..Default::default()
+        };
+        assert!(lc.connect(&cfg, Path::new(".")).is_err());
+        assert_eq!(lc.state, McpState::Failed);
+        assert!(lc.error.as_deref().is_some_and(|e| e.contains("unknown transport")));
+    }
+}
+
+#[cfg(test)]
+mod list_changed_retry_tests {
+    use super::*;
+
+    struct Failing(Duration, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Transport for Failing {
+        fn send(&self, _msg: &Value, _timeout: Duration) -> Result<Value, McpError> {
+            std::thread::sleep(self.0);
+            Err(McpError::Transport("down".into()))
+        }
+        fn shutdown(&self) {}
+        fn mark_tools_changed(&self) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn only_a_quick_failure_is_retried_on_the_next_turn() {
+        for (takes, retried) in [(0, 1), (60, 0)] {
+            let marks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let client = McpClient::new(Box::new(Failing(Duration::from_millis(takes), marks.clone())), Duration::from_millis(50));
+            assert!(client.list_changed_tools().is_err());
+            assert_eq!(marks.load(std::sync::atomic::Ordering::SeqCst), retried, "{takes}ms");
+        }
     }
 }

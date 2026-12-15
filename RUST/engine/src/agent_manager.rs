@@ -615,22 +615,15 @@ pub fn primary_agents_config_path(cwd: &Path) -> PathBuf {
     shared_agents_config_path().unwrap_or_else(|| workspace_agents_config_path(cwd))
 }
 
-/// 저장된 에이전트 설정이 어디엔가 있는가(공용 · 작업 폴더별 · 옛 위치 어느 쪽이든).
+/// 저장된(읽히는) 에이전트 설정이 있는가.
 pub fn agents_config_saved(cwd: &Path) -> bool {
-    shared_agents_config_path().is_some_and(|p| p.is_file())
-        || workspace_agents_config_path(cwd).is_file()
-        || global_agents_config_path().is_some_and(|p| p.is_file())
+    primary_agents_config_path(cwd).is_file() || global_agents_config_path().is_some_and(|p| p.is_file())
 }
 
-/// 지금 읽히는 설정이 **작업 폴더별 파일**에서 오는가 — 공용 파일이 없거나 읽을 수 없고 폴더 파일이 있을 때만 참이다.
-/// 사용자가 화면에서 저장한 공용 설정은 승인 대상이 아니고, 폴더에 남은 옛 파일만 승인 대상이다.
+/// 지금 읽히는 설정이 작업 폴더별 파일에서 오는가. 제품에서는 공용 파일만 읽으므로 항상 거짓이고,
+/// 데이터 루트가 격리되지 않은 시험에서만 참이 될 수 있다.
 pub fn agents_config_comes_from_workspace(cwd: &Path) -> bool {
-    if let Some(shared) = shared_agents_config_path() {
-        if matches!(try_parse_agents_config_file(&shared), Ok(Some(_))) {
-            return false;
-        }
-    }
-    workspace_agents_config_path(cwd).is_file()
+    shared_agents_config_path().is_none() && workspace_agents_config_path(cwd).is_file()
 }
 
 pub fn global_agents_config_path() -> Option<PathBuf> {
@@ -686,7 +679,7 @@ fn try_parse_agents_config_file(path: &Path) -> Result<Option<AgentsConfig>, Str
     }
 }
 
-/// 사용자 폴더의 작업공간별 `agents_config.json` 우선, 없으면 전역 설정, 없으면 Settings 기반 기본값.
+/// 공용(글로벌) `agents_config.json`, 없으면 Settings 기반 기본값. 작업 폴더의 파일은 읽지 않는다.
 /// 손상된 JSON 이 있으면 경고 문구(`Option<String>`)를 함께 반환한다.
 pub fn load_agents_config_with_warning(
     cwd: &Path,
@@ -711,44 +704,15 @@ fn load_agents_config_unmerged(
     cwd: &Path,
     settings: Option<&Settings>,
 ) -> (AgentsConfig, Option<String>) {
-    let mut warning: Option<String> = None;
-    // 공용 파일이 먼저다 — 한 번 저장하면 모든 작업 폴더가 같은 설정을 쓴다(폴더에 남은 옛 파일은 공용 파일이 없을 때만 쓰인다).
-    if let Some(sp) = shared_agents_config_path() {
-        match try_parse_agents_config_file(&sp) {
-            Ok(Some(cfg)) => return (cfg, None),
-            Ok(None) => {}
-            Err(w) => warning = Some(w),
-        }
-    }
-    let ws_path = workspace_agents_config_path(cwd);
-    match try_parse_agents_config_file(&ws_path) {
-        Ok(Some(cfg)) => return (cfg, warning),
-        Ok(None) => {}
-        Err(w) => {
-            if warning.is_none() {
-                warning = Some(w);
-            }
-        }
-    }
-    if let Some(gp) = global_agents_config_path() {
-        match try_parse_agents_config_file(&gp) {
-            Ok(Some(cfg)) => return (cfg, warning),
-            Ok(None) => {}
-            Err(w) => {
-                if warning.is_none() {
-                    warning = Some(w);
-                }
-            }
-        }
-    }
-    let fallback = match settings {
+    let (cfg, warning) = load_existing_agents_config_with_warning(cwd);
+    let cfg = cfg.unwrap_or_else(|| match settings {
         Some(s) => AgentsConfig::default_from_settings(s),
         None => AgentsConfig::default(),
-    };
-    (fallback, warning)
+    });
+    (cfg, warning)
 }
 
-/// 사용자 폴더의 작업공간별 `agents_config.json` 우선, 없으면 전역 설정, 없으면 Settings 기반 기본값.
+/// [`load_agents_config_with_warning`] 에서 경고를 뺀 것.
 pub fn load_agents_config(cwd: &Path, settings: Option<&Settings>) -> AgentsConfig {
     load_agents_config_with_warning(cwd, settings).0
 }
@@ -757,22 +721,11 @@ pub fn load_agents_config(cwd: &Path, settings: Option<&Settings>) -> AgentsConf
 /// JSON 구문이 깨진 경우 경고 사유도 함께 반환한다(QA-36 BUG-002: Silent Fallback 방지).
 pub fn load_existing_agents_config_with_warning(cwd: &Path) -> (Option<AgentsConfig>, Option<String>) {
     let mut warning: Option<String> = None;
-    if let Some(sp) = shared_agents_config_path() {
-        match try_parse_agents_config_file(&sp) {
-            Ok(Some(cfg)) => return (Some(cfg), None),
-            Ok(None) => {}
-            Err(w) => warning = Some(w),
-        }
-    }
-    let ws_path = workspace_agents_config_path(cwd);
-    match try_parse_agents_config_file(&ws_path) {
-        Ok(Some(cfg)) => return (Some(cfg), warning),
+    // 제품에서 이 경로는 공용 파일이다 — 어느 작업 폴더에서 실행해도 같은 설정을 읽는다.
+    match try_parse_agents_config_file(&primary_agents_config_path(cwd)) {
+        Ok(Some(cfg)) => return (Some(cfg), None),
         Ok(None) => {}
-        Err(w) => {
-            if warning.is_none() {
-                warning = Some(w);
-            }
-        }
+        Err(w) => warning = Some(w),
     }
     if let Some(gp) = global_agents_config_path() {
         match try_parse_agents_config_file(&gp) {
@@ -1020,7 +973,9 @@ pub fn save_agents_config_for(cwd: &Path, cfg: &AgentsConfig, settings: Option<&
     let previous = if bundled_on {
         None
     } else {
-        try_parse_agents_config_file(&primary_agents_config_path(cwd)).ok().flatten()
+        try_parse_agents_config_file(&primary_agents_config_path(cwd))
+            .ok()
+            .flatten()
     };
     crate::skill_agents::record_dismissed_for(&mut normalized, bundled_on, previous.as_ref());
     if let Err(errs) = validate_agents_config(&normalized) {
@@ -1144,7 +1099,8 @@ pub fn parse_agent_skill_md(raw: &str, source_path: &str) -> Option<AgentSkillMe
             let mut i = 1;
             while i < end {
                 let line = lines[i];
-                if let Some((k, v)) = line.split_once(':') {
+                let top_level = !line.starts_with(' ') && !line.starts_with('\t');
+                if let Some((k, v)) = line.split_once(':').filter(|_| top_level) {
                     let key = k.trim().to_lowercase();
                     let val = v.trim();
                     let unquoted = val.trim_matches('"').trim_matches('\'');
@@ -1521,6 +1477,7 @@ fn replace_frontmatter_id(raw: &str, id: &str) -> String {
                 fences += 1;
             }
             let is_id = fences == 1
+                && !line.starts_with([' ', '\t'])
                 && line.split_once(':').is_some_and(|(k, _)| matches!(k.trim().to_lowercase().as_str(), "id" | "skill_id"));
             if is_id {
                 format!("skill_id: {id}{}", &line[line.trim_end_matches(['\r', '\n']).len()..])
@@ -1826,7 +1783,8 @@ pub fn build_sub_agent_system_prompt(sub: &SubAgentConfig, cwd: &Path) -> (Strin
 
 /// 메인 오케스트레이터 에이전트에 설정된 `role`, `description`, `system_prompt`, 바인딩된 `skills` 본문,
 /// 그리고 기능별 `mcp_bindings` 안내를 시스템 프롬프트 부록으로 조립한다.
-pub fn build_main_agent_system_appendix(cfg: &AgentsConfig, cwd: &Path) -> String {
+/// `user_settings` 는 사용자 설정 원본 — `cfg` 는 `apply_runtime_settings` 전이라 스스로는 `skills.paths` 를 모른다.
+pub fn build_main_agent_system_appendix(cfg: &AgentsConfig, cwd: &Path, user_settings: &Value) -> String {
     let main = &cfg.main_agent;
     let mut parts: Vec<String> = Vec::new();
 
@@ -1872,7 +1830,7 @@ pub fn build_main_agent_system_appendix(cfg: &AgentsConfig, cwd: &Path) -> Strin
     let mut bindings: Vec<&SkillBinding> = main.skills.iter().filter(|s| s.enabled).collect();
     bindings.sort_by_key(|s| s.priority);
     for binding in bindings {
-        if let Some(meta) = load_bound_skill_meta(binding, cwd, &main.server.mcp_settings) {
+        if let Some(meta) = load_bound_skill_meta(binding, cwd, user_settings) {
             parts.push(format!(
                 "## Main Agent Skill: {} (v{}, priority {})\n{}",
                 meta.name, meta.version, binding.priority, meta.body
@@ -1889,9 +1847,11 @@ fn load_bound_skill_meta(binding: &SkillBinding, cwd: &Path, user_settings: &Val
     if raw_p.is_empty() {
         return None;
     }
-    if let Some(real) = crate::bundled_skills::resolve_spec(raw_p, None) {
-        let raw = std::fs::read_to_string(&real).ok()?;
-        return parse_agent_skill_md(&raw, &real.to_string_lossy());
+    if user_settings.pointer("/skills/bundled").and_then(Value::as_bool) != Some(false) {
+        if let Some(real) = crate::bundled_skills::resolve_spec(raw_p, None) {
+            let raw = std::fs::read_to_string(&real).ok()?;
+            return parse_agent_skill_md(&raw, &real.to_string_lossy());
+        }
     }
     let candidate = PathBuf::from(raw_p);
     let resolved = if candidate.is_absolute() {
@@ -1950,10 +1910,12 @@ fn warn_skipped_skill(path: &Path) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.iter().any(|p| p == path) {
         seen.push(path.to_path_buf());
-        eprintln!(
-            "[agents] skill skipped (not in the work folder or a skill folder; add its folder to skills.paths): {}",
-            path.display()
-        );
+        let reason = if path.exists() {
+            "not in the work folder or a skill folder; add its folder to skills.paths"
+        } else {
+            "file not found"
+        };
+        eprintln!("[agents] skill skipped ({reason}): {}", path.display());
     }
 }
 
@@ -3574,6 +3536,8 @@ async fn invoke_sub_agent_with_mcp_tools(
     let cwd_buf = cwd.to_path_buf();
     let bindings = sub.mcp_bindings.clone();
     let run_settings = sub.server.mcp_settings.clone();
+    let stop_mcp = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_mcp_w = std::sync::Arc::clone(&stop_mcp);
 
     // Sync MCP setup inside spawn_blocking so Tokio worker threads never block.
     let connecting = tokio::task::spawn_blocking(move || {
@@ -3596,6 +3560,9 @@ async fn invoke_sub_agent_with_mcp_tools(
         let mut leases: HashMap<String, crate::mcp_pool::McpLease> = HashMap::new();
 
         for mb in bindings.iter().filter(|b| b.enabled && !b.server_name.trim().is_empty()) {
+            if stop_mcp_w.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
             let wanted = mb.server_name.trim();
             if blocked.iter().any(|b| b.eq_ignore_ascii_case(wanted)) {
                 problems.push(crate::i18n::tr(
@@ -3615,7 +3582,7 @@ async fn invoke_sub_agent_with_mcp_tools(
             };
             let tools_before = tool_defs.len();
             if !leases.contains_key(&srv_name) {
-                match acquire_pooled_mcp(crate::mcp_pool::shared_pool(), &mut mgr, &srv_name, &cwd_buf) {
+                match acquire_pooled_mcp(crate::mcp_pool::shared_pool(), &mut mgr, &srv_name, &cwd_buf, &stop_mcp_w) {
                     Ok(lease) => {
                         leases.insert(srv_name.clone(), lease);
                     }
@@ -3681,10 +3648,13 @@ async fn invoke_sub_agent_with_mcp_tools(
         mgr.close_all();
         (leases, tool_defs, tool_map, problems)
     });
-    // 중지하면 응답 없는 서버의 접속을 기다리지 않는다 — 뒤늦게 붙은 연결은 대여가 버려지며 풀에 남는다.
+    // 중지하면 응답 없는 서버의 접속을 기다리지 않는다 — `stop_mcp` 로 진행 중 연결도 즉시 깨운다(P1-17).
     let setup = tokio::select! {
         done = connecting => done.map_err(|e| format!("MCP setup task error: {e}"))?,
-        _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
+        _ = wait_cancelled_opt(cancel) => {
+            stop_mcp.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err("cancelled".to_string());
+        }
     };
 
     // `leases` 는 이 함수의 어느 반환 경로에서든(오류의 `?` 포함) drop 되며 풀에 반납된다 — 전엔
@@ -3906,6 +3876,7 @@ fn acquire_pooled_mcp(
     mgr: &mut crate::mcp::McpManager,
     srv_name: &str,
     cwd: &Path,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<crate::mcp_pool::McpLease, crate::mcp::McpError> {
     let cfg = mgr
         .config(srv_name)
@@ -3917,7 +3888,7 @@ fn acquire_pooled_mcp(
     let extra = if crate::mcp_host::hosted() { format!("host:{}", crate::mcp_host::revision()) } else { String::new() };
     let key = crate::mcp_pool::McpPoolKey::for_config(&cfg, cwd, &extra);
     pool.acquire(&key, || {
-        mgr.connect(srv_name, cwd)?;
+        mgr.connect_abortable(srv_name, cwd, stop)?;
         let lc = mgr.lifecycles.get_mut(srv_name).ok_or(crate::mcp::McpError::NotReady)?;
         let tools = lc.tools.clone();
         let client = lc.detach_client().ok_or(crate::mcp::McpError::NotReady)?;
@@ -6210,9 +6181,10 @@ while ($null -ne ($line = $reader.ReadLine())) {
         ] } } });
         let pool = crate::mcp_pool::McpTransportPool::new(Duration::from_secs(30), Duration::from_secs(300));
         let mut answers = HashSet::new();
+        let stop = std::sync::atomic::AtomicBool::new(false);
         for _ in 0..5 {
             let mut mgr = crate::mcp::McpManager::from_settings_and_workspace(&settings, &ws);
-            let lease = acquire_pooled_mcp(&pool, &mut mgr, "echo", &ws).unwrap();
+            let lease = acquire_pooled_mcp(&pool, &mut mgr, "echo", &ws, &stop).unwrap();
             assert_eq!(lease.tools().len(), 1);
             let out = lease.client().call_tool("echo", &json!({})).unwrap();
             answers.insert(out["content"][0]["text"].as_str().unwrap_or("").to_string());
@@ -6227,7 +6199,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         // 꺼진 서버는 풀에서 빌리지 않는다(승인 안 된 작업 폴더 서버를 `block_unapproved` 가 끄는 경로).
         let mut mgr = crate::mcp::McpManager::from_settings_and_workspace(&settings, &ws);
         mgr.block("echo");
-        assert!(acquire_pooled_mcp(&pool, &mut mgr, "echo", &ws).is_err());
+        assert!(acquire_pooled_mcp(&pool, &mut mgr, "echo", &ws, &stop).is_err());
 
         pool.shutdown_idle();
         assert!(pool.is_empty());
@@ -6552,13 +6524,24 @@ while ($null -ne ($line = $reader.ReadLine())) {
         }];
 
         assert!(cfg.has_main_agent_customizations());
-        let appendix = build_main_agent_system_appendix(&cfg, &ws);
+        let appendix = build_main_agent_system_appendix(&cfg, &ws, &Value::Null);
         assert!(appendix.contains("아키텍처 총괄 및 보안 감독"));
         assert!(appendix.contains("Think step by step before answering."));
         assert!(appendix.contains("Always inspect auth boundaries."));
         assert!(appendix.contains("db-mcp"));
         assert!(appendix.contains("스키마 검증"));
         assert!(appendix.contains("query"));
+
+        // 작업 폴더 밖의 스킬: `skills.paths` 에 등록한 폴더의 하위 폴더면 읽고, 아니면 읽지 않는다.
+        let lib = temp_ws("main-custom-lib");
+        std::fs::create_dir_all(lib.join("group").join("ext")).unwrap();
+        let ext = lib.join("group").join("ext").join("SKILL.md");
+        std::fs::write(&ext, "---\nname: ext\ndescription: d\n---\n\nEXTERNAL-BODY").unwrap();
+        cfg.main_agent.skills[0].source_path = ext.to_string_lossy().to_string();
+        let registered = json!({ "skills": { "paths": [lib.to_string_lossy()] } });
+        assert!(build_main_agent_system_appendix(&cfg, &ws, &registered).contains("EXTERNAL-BODY"));
+        assert!(!build_main_agent_system_appendix(&cfg, &ws, &Value::Null).contains("EXTERNAL-BODY"));
+        let _ = std::fs::remove_dir_all(&lib);
 
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -7415,39 +7398,36 @@ while ($null -ne ($line = $reader.ReadLine())) {
         }
     }
 
-    /// 공용 파일이 아직 없으면 작업 폴더에 남은 옛 파일을 쓰고, 저장하는 순간 공용 파일이 그것을 대신한다(옛 파일은 지우지 않는다).
+    /// 작업 폴더에 남은 옛 파일은 공용 파일이 없어도 읽지 않는다(지우지도 않는다).
     #[test]
-    fn shared_a_legacy_folder_file_is_used_until_the_first_save_then_superseded() {
+    fn shared_a_folder_file_is_never_read() {
         let root = temp_ws("shared-root2");
         let _guard = crate::session::TestRootGuard::set(&root);
-        let (ws_a, ws_b) = (temp_ws("shared-la"), temp_ws("shared-lb"));
-        // 시험 격리가 켜진 상태에서 옛 방식 파일을 직접 만든다.
-        let legacy_a = workspace_agents_config_path(&ws_a);
-        std::fs::create_dir_all(legacy_a.parent().unwrap()).unwrap();
-        std::fs::write(&legacy_a, serde_json::to_string(&shared_sub("only_in_a")).unwrap()).unwrap();
-        assert!(load_existing_agents_config(&ws_a).unwrap().sub_agents.iter().any(|s| s.id == "only_in_a"));
-        assert!(load_existing_agents_config(&ws_b).is_none(), "다른 폴더는 옛 파일을 보지 않는다");
-        assert!(agents_config_comes_from_workspace(&ws_a));
-        save_agents_config(&ws_b, &shared_sub("global_one")).unwrap();
-        let cfg = load_existing_agents_config(&ws_a).unwrap();
-        assert!(cfg.sub_agents.iter().any(|s| s.id == "global_one") && !cfg.sub_agents.iter().any(|s| s.id == "only_in_a"));
-        assert!(!agents_config_comes_from_workspace(&ws_a), "공용 설정이 우선하므로 폴더 파일은 더 이상 승인 대상이 아니다");
-        assert!(legacy_a.is_file(), "옛 파일은 지우지 않는다");
-        for d in [&root, &ws_a, &ws_b] {
+        let ws = temp_ws("shared-la");
+        let legacy = workspace_agents_config_path(&ws);
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, serde_json::to_string(&shared_sub("only_in_folder")).unwrap()).unwrap();
+        assert!(load_existing_agents_config(&ws).is_none());
+        assert!(!load_agents_config(&ws, None).sub_agents.iter().any(|s| s.id == "only_in_folder"));
+        assert!(!agents_config_saved(&ws));
+        assert!(!agents_config_comes_from_workspace(&ws));
+        save_agents_config(&ws, &shared_sub("global_one")).unwrap();
+        assert!(load_existing_agents_config(&ws).unwrap().sub_agents.iter().any(|s| s.id == "global_one"));
+        assert!(legacy.is_file(), "옛 파일은 지우지 않는다");
+        for d in [&root, &ws] {
             let _ = std::fs::remove_dir_all(d);
         }
     }
 
-    /// 공용 파일이 깨졌으면 경고를 내고 작업 폴더 파일로 물러선다.
+    /// 공용 파일이 깨졌으면 경고를 내고 설정 없이 실행한다.
     #[test]
-    fn shared_a_corrupt_shared_file_warns_and_falls_back() {
+    fn shared_a_corrupt_shared_file_warns() {
         let root = temp_ws("shared-root3");
         let _guard = crate::session::TestRootGuard::set(&root);
         let ws = temp_ws("shared-c");
         std::fs::write(root.join("agents_config.json"), "{BROKEN").unwrap();
         let (cfg, warn) = load_existing_agents_config_with_warning(&ws);
         assert!(cfg.is_none() && warn.is_some());
-        assert!(agents_config_comes_from_workspace(&ws) == workspace_agents_config_path(&ws).is_file());
         // 저장하면 깨진 파일은 .bak 으로 남고 새 파일이 된다.
         save_agents_config(&ws, &shared_sub("fresh")).unwrap();
         assert!(root.join("agents_config.json.bak").is_file(), "깨진 원본은 .bak 으로 남는다");

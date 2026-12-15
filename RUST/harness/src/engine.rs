@@ -1,7 +1,6 @@
 //! 자식 엔진 — 시작, 출력 전달, 종료 대기, 정리.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, Read};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -149,6 +148,36 @@ fn deliver_script(literals: &[String]) -> String {
     )
 }
 
+/// stdout / stderr 한 줄 버퍼 상한(16 MiB). 비정상 대용량 줄에서 메모리 폭주를 막는다.
+const MAX_LINE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+/// `cap` 바이트까지만 버퍼에 모으고, 초과분은 다음 개행(`\\n`) 또는 EOF 까지 소모해 파이프를 비운다.
+fn read_capped_line<R: std::io::BufRead>(reader: &mut R, buf: &mut Vec<u8>, cap: usize) -> std::io::Result<usize> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let nl = avail.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(avail.len(), |i| i + 1);
+        let space = cap.saturating_sub(buf.len());
+        let copy_n = take.min(space);
+        if copy_n > 0 {
+            buf.extend_from_slice(&avail[..copy_n]);
+        }
+        reader.consume(take);
+        total += take;
+        if nl.is_some() {
+            break;
+        }
+    }
+    Ok(total)
+}
+
 /// 엔진을 띄우고 stdout 을 웹뷰로 전파, stderr 의 끝부분을 모아 둔다.
 pub fn spawn(mut command: Command, proxy: &EventLoopProxy<Cmd>) -> std::io::Result<ChildGuard> {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
@@ -156,23 +185,16 @@ pub fn spawn(mut command: Command, proxy: &EventLoopProxy<Cmd>) -> std::io::Resu
 
     let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
     let readers: Readers = Arc::default();
-    if let Some(mut stderr) = child.stderr.take() {
+    if let Some(stderr) = child.stderr.take() {
         let tail = stderr_tail.clone();
         let done = ReaderDone::new(&readers);
         thread::spawn(move || {
             let _done = done;
+            let mut reader = std::io::BufReader::new(stderr);
             let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while let Ok(n @ 1..) = stderr.read(&mut chunk) {
-                buf.extend_from_slice(&chunk[..n]);
-                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                    let line = String::from_utf8_lossy(&buf[..pos]).trim_end().to_string();
-                    buf.drain(..=pos);
-                    push_tail(&mut lock(&tail), line);
-                }
-            }
-            if !buf.is_empty() {
-                push_tail(&mut lock(&tail), String::from_utf8_lossy(&buf).trim_end().to_string());
+            while matches!(read_capped_line(&mut reader, &mut buf, MAX_LINE_BUFFER_BYTES), Ok(n) if n > 0) {
+                let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                push_tail(&mut lock(&tail), line);
             }
         });
     }
@@ -186,11 +208,9 @@ pub fn spawn(mut command: Command, proxy: &EventLoopProxy<Cmd>) -> std::io::Resu
             let mut buf: Vec<u8> = Vec::new();
             let mut batch: Vec<String> = Vec::new();
             loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
+                match read_capped_line(&mut reader, &mut buf, MAX_LINE_BUFFER_BYTES) {
                     Ok(0) => break,
                     Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
                 // 잘못된 UTF-8 한 줄이 전달을 멈추지 않게 깨진 글자만 바꾸고 계속 읽는다(안 읽으면 엔진이 파이프에서 멈춘다).
@@ -274,5 +294,24 @@ mod tests {
         assert_eq!(tail.front().unwrap(), "line 10");
         push_tail(&mut tail, "x".repeat(1000));
         assert_eq!(tail.back().unwrap().chars().count(), 300);
+    }
+
+    #[test]
+    fn read_capped_line_truncates_oversized_line_and_drains_to_next_newline() {
+        let mut data = vec![b'a'; 128];
+        data.push(b'\n');
+        data.extend_from_slice(b"next-line\n");
+        let mut reader = std::io::BufReader::with_capacity(16, std::io::Cursor::new(data));
+        let mut buf = Vec::new();
+
+        let n1 = read_capped_line(&mut reader, &mut buf, 32).unwrap();
+        assert_eq!(n1, 129);
+        assert_eq!(buf.len(), 32);
+
+        let n2 = read_capped_line(&mut reader, &mut buf, 32).unwrap();
+        assert_eq!(n2, 10);
+        assert_eq!(&buf, b"next-line\n");
+
+        assert_eq!(read_capped_line(&mut reader, &mut buf, 32).unwrap(), 0);
     }
 }

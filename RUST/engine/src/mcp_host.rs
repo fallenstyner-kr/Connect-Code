@@ -441,13 +441,39 @@ type Notify = Arc<dyn Fn() + Send + Sync>;
 struct HostCalls {
     in_flight: std::collections::HashMap<String, Arc<crate::mcp::McpClient>>,
     cancelled: HashSet<String>,
+    cancelled_order: std::collections::VecDeque<String>,
+}
+
+/// 도구 목록 갱신이 `in_flight` 에 거는 키의 머리. 갱신은 중지할 수 있는 "호출"이 아니다.
+const RELIST_KEY: &str = "__relist_";
+
+impl HostCalls {
+    /// 같은 서버 클라이언트를 기다리는 **다른 호출**이 있는가 — 있으면 `abort()` 가 그 호출까지 깬다.
+    fn shared_with_call(&self, id: &str, client: &Arc<crate::mcp::McpClient>) -> bool {
+        self.in_flight.iter().any(|(other, c)| other != id && !other.starts_with(RELIST_KEY) && Arc::ptr_eq(c, client))
+    }
+
+    fn mark_cancelled(&mut self, id: String) {
+        if self.cancelled.insert(id.clone()) {
+            self.cancelled_order.push_back(id);
+            while self.cancelled_order.len() > 1024 {
+                if let Some(old) = self.cancelled_order.pop_front() {
+                    self.cancelled.remove(&old);
+                }
+            }
+        }
+    }
 }
 
 const MCP_HOST_WORKERS: usize = 4;
 
 enum HostJob {
     FileRequest { taken: PathBuf, stem_id: String },
-    IpcRequest { request: Value, reply_tx: tokio::sync::oneshot::Sender<Option<Value>> },
+    IpcRequest {
+        request: Value,
+        reply_tx: tokio::sync::oneshot::Sender<Option<Value>>,
+        done: Arc<AtomicBool>,
+    },
 }
 
 #[derive(Clone)]
@@ -489,6 +515,14 @@ fn host_retry_wait(failures: u32) -> Duration {
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn close_entries(entries: impl IntoIterator<Item = Entry>) {
+    for entry in entries {
+        if let Some(mgr) = entry.manager {
+            mgr.lock().unwrap_or_else(|e| e.into_inner()).close_all();
+        }
+    }
 }
 
 impl McpHost {
@@ -561,13 +595,17 @@ impl McpHost {
                             let _ = std::fs::remove_file(taken);
                             h.calls().cancelled.remove(&stem_id);
                         }
-                        Ok(HostJob::IpcRequest { request, reply_tx }) => {
+                        Ok(HostJob::IpcRequest { request, reply_tx, done }) => {
                             let id = request["id"].as_str().unwrap_or("").to_string();
                             let reply = h.answer_value(&request);
-                            let _ = reply_tx.send(reply);
-                            if !id.is_empty() {
-                                h.calls().cancelled.remove(&id);
+                            {
+                                let mut calls = h.calls();
+                                done.store(true, Ordering::SeqCst);
+                                if !id.is_empty() {
+                                    calls.cancelled.remove(&id);
+                                }
                             }
+                            let _ = reply_tx.send(reply);
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -589,7 +627,7 @@ impl McpHost {
         self.ipc_endpoint.as_deref()
     }
 
-    fn cancel_call_by_id(&self, id: &str) {
+    fn cancel_call_by_id(&self, id: &str, done: Option<&Arc<AtomicBool>>) {
         if id.is_empty() {
             return;
         }
@@ -597,13 +635,11 @@ impl McpHost {
         // 타 호출까지 깨지 않도록 파일 IPC `cancel_request` 와 동일한 `!shared` 검사를 적용한다.
         let client_to_abort = {
             let mut calls = self.calls();
-            calls.cancelled.insert(id.to_string());
-            calls.in_flight.get(id).cloned().filter(|c| {
-                !calls
-                    .in_flight
-                    .iter()
-                    .any(|(other, oc)| other != id && Arc::ptr_eq(oc, c))
-            })
+            if done.is_some_and(|d| d.load(Ordering::SeqCst)) {
+                return;
+            }
+            calls.mark_cancelled(id.to_string());
+            calls.in_flight.get(id).cloned().filter(|c| !calls.shared_with_call(id, c))
         };
         if let Some(client) = client_to_abort {
             client.abort();
@@ -660,8 +696,9 @@ impl McpHost {
                                     return;
                                 };
                                 let id = req["id"].as_str().unwrap_or("").to_string();
+                                let done = Arc::new(AtomicBool::new(false));
                                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                                if h.worker_tx.send(HostJob::IpcRequest { request: req, reply_tx }).is_err() {
+                                if h.worker_tx.send(HostJob::IpcRequest { request: req, reply_tx, done: Arc::clone(&done) }).is_err() {
                                     return;
                                 }
                                 // 클라이언트가 연결을 먼저 끊으면(abort) 진행 중인 MCP 호출도 즉시 취소한다.
@@ -678,8 +715,8 @@ impl McpHost {
                                     }
                                     _ = tokio::io::AsyncReadExt::read(&mut reader, &mut eof_buf) => {
                                         // 이미 답이 나온 호출에 취소 표시를 남기면 지울 곳이 없어 쌓인다.
-                                        if reply_rx.try_recv().is_err() {
-                                            h.cancel_call_by_id(&id);
+                                        if !done.load(Ordering::SeqCst) && reply_rx.try_recv().is_err() {
+                                            h.cancel_call_by_id(&id, Some(&done));
                                         }
                                     }
                                 }
@@ -728,8 +765,9 @@ impl McpHost {
                                     return;
                                 };
                                 let id = req["id"].as_str().unwrap_or("").to_string();
+                                let done = Arc::new(AtomicBool::new(false));
                                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                                if h.worker_tx.send(HostJob::IpcRequest { request: req, reply_tx }).is_err() {
+                                if h.worker_tx.send(HostJob::IpcRequest { request: req, reply_tx, done: Arc::clone(&done) }).is_err() {
                                     return;
                                 }
                                 let mut eof_buf = [0u8; 1];
@@ -745,8 +783,8 @@ impl McpHost {
                                     }
                                     _ = tokio::io::AsyncReadExt::read(&mut reader, &mut eof_buf) => {
                                         // 이미 답이 나온 호출에 취소 표시를 남기면 지울 곳이 없어 쌓인다.
-                                        if reply_rx.try_recv().is_err() {
-                                            h.cancel_call_by_id(&id);
+                                        if !done.load(Ordering::SeqCst) && reply_rx.try_recv().is_err() {
+                                            h.cancel_call_by_id(&id, Some(&done));
                                         }
                                     }
                                 }
@@ -805,6 +843,7 @@ impl McpHost {
         let trust = crate::exec_trust::ExecTrust::load();
         let mut dropped = Vec::new();
         let mut starting = Vec::new();
+        let mut reset_retry = Vec::new();
         let mut changed = false;
         {
             let mut state = lock(&self.state);
@@ -823,12 +862,16 @@ impl McpHost {
                     Status::Connecting
                 };
                 let fingerprint = format!("{}|{}", serde_json::to_string(config).unwrap_or_default(), workspace.display());
+                let prev_fp_diff = state.servers.get(&name).is_some_and(|e| e.fingerprint != fingerprint);
                 let same = state.servers.get(&name).is_some_and(|e| {
                     let live = matches!(e.status, Status::Connecting | Status::Ready | Status::Failed);
                     e.fingerprint == fingerprint && (e.status == wanted || (wanted == Status::Connecting && live))
                 });
                 if same && !force.contains(&name) {
                     continue;
+                }
+                if prev_fp_diff {
+                    reset_retry.push(name.clone());
                 }
                 state.next_epoch += 1;
                 let epoch = state.next_epoch;
@@ -859,12 +902,19 @@ impl McpHost {
             }
             let gone: Vec<String> = state.servers.keys().filter(|n| !kept.contains(*n)).cloned().collect();
             for name in gone {
+                reset_retry.push(name.clone());
                 dropped.extend(state.servers.remove(&name));
                 changed = true;
             }
         }
-        // 서버 종료는 오래 걸릴 수 있다 — 잠금 밖에서.
-        drop(dropped);
+        if !reset_retry.is_empty() {
+            let mut book = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+            for name in reset_retry {
+                book.remove(&name);
+            }
+        }
+        // 서버 종료는 오래 걸릴 수 있다 — 잠금 밖에서 명시적으로 닫아 자식 누수를 막는다(P1-15).
+        close_entries(dropped);
         if changed || lock(&self.state).revision == 0 {
             self.publish();
         }
@@ -1041,7 +1091,7 @@ impl McpHost {
             client.abort();
         }
         let servers = std::mem::take(&mut lock(&self.state).servers);
-        drop(servers);
+        close_entries(servers.into_values());
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 
@@ -1204,7 +1254,19 @@ impl McpHost {
     fn relist(&self, name: String, manager: Arc<Mutex<McpManager>>, client: Arc<McpClient>) {
         let host = self.clone();
         std::thread::spawn(move || {
-            let Ok(tools) = client.list_tools() else { return };
+            let key = format!("{RELIST_KEY}{name}_{}", uuid::Uuid::new_v4().simple());
+            struct InFlightRelist<'a> {
+                host: &'a McpHost,
+                key: String,
+            }
+            impl Drop for InFlightRelist<'_> {
+                fn drop(&mut self) {
+                    self.host.calls().in_flight.remove(&self.key);
+                }
+            }
+            host.calls().in_flight.insert(key.clone(), client.clone());
+            let _guard = InFlightRelist { host: &host, key };
+            let Ok(tools) = client.list_changed_tools() else { return };
             {
                 let mut state = lock(&host.state);
                 let Some(entry) = state.servers.get_mut(&name).filter(|e| {
@@ -1243,12 +1305,12 @@ impl McpHost {
         let to_abort = {
             let mut calls = self.calls();
             if let Some(client) = calls.in_flight.get(&id).cloned() {
-                let shared = calls.in_flight.iter().any(|(other, c)| *other != id && Arc::ptr_eq(c, &client));
-                calls.cancelled.insert(id.clone());
+                let shared = calls.shared_with_call(&id, &client);
+                calls.mark_cancelled(id.clone());
                 (!shared).then_some(client)
             } else {
                 if self.dir.join(REQUESTS).join(format!("{id}.running")).exists() {
-                    calls.cancelled.insert(id.clone());
+                    calls.mark_cancelled(id.clone());
                 }
                 None
             }
@@ -1619,5 +1681,23 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_tool_list_refresh_does_not_stop_a_call_from_being_aborted() {
+        struct Silent;
+        impl crate::mcp::Transport for Silent {
+            fn send(&self, _msg: &serde_json::Value, _timeout: std::time::Duration) -> Result<serde_json::Value, crate::mcp::McpError> {
+                Ok(serde_json::Value::Null)
+            }
+            fn shutdown(&self) {}
+        }
+        let client = Arc::new(McpClient::new(Box::new(Silent), std::time::Duration::from_secs(1)));
+        let mut calls = HostCalls::default();
+        calls.in_flight.insert("call1".into(), client.clone());
+        calls.in_flight.insert(format!("{RELIST_KEY}srv_x"), client.clone());
+        assert!(!calls.shared_with_call("call1", &client));
+        calls.in_flight.insert("call2".into(), client.clone());
+        assert!(calls.shared_with_call("call1", &client));
     }
 }

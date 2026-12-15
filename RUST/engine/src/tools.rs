@@ -1498,6 +1498,14 @@ impl ToolExecutor {
         self.registry.register(crate::mcp::bridge_spec_named(name, server, tool)).is_ok()
     }
 
+    /// 제거된 MCP 도구를 레지스트리에서도 뺀다(P2-6).
+    pub fn unregister_mcp_tool(&mut self, name: &str) {
+        let key = normalize_tool_name(name);
+        if self.registry.tools.get(&key).is_some_and(|spec| spec.permission == "mcp") {
+            self.registry.tools.remove(&key);
+        }
+    }
+
     /// 플러그인 도구 등록 — 원본 `createRuntimeEnvironment`:
     /// `PluginLoader().load(settings.integrations.plugins.paths)` → `createPluginTools` → registerTool.
     /// 설정 경로 목록을 순회하며 manifest 를 찾고, 도구 스펙을 레지스트리에 올리고,
@@ -3107,7 +3115,7 @@ fn collect_skill_root_stamps(root: &Path, depth: usize, out: &mut Vec<(PathBuf, 
                 let (fm, fl) = stat_stamp(&p);
                 out.push((p, fm, fl));
             }
-        } else if p.is_dir() && depth < 3 && !skips_skill_dir(&p) {
+        } else if p.is_dir() && depth < 6 && !skips_skill_dir(&p) {
             collect_skill_root_stamps(&p, depth + 1, out);
         }
     }
@@ -3161,6 +3169,55 @@ fn stamp_addon_sources(cwd: &Path, stamps: &mut Vec<(PathBuf, Option<u128>, u64)
     }
 }
 
+fn stamp_installed_plugin_roots(user_plugins: &Path, stamps: &mut SkillStamps) {
+    let installed_json = user_plugins.join("installed_plugins.json");
+    let Ok(raw) = std::fs::read_to_string(&installed_json) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        return;
+    };
+    let Some(plugins_map) = val.get("plugins").and_then(|v| v.as_object()) else {
+        return;
+    };
+    let mut keys: Vec<&String> = plugins_map.keys().collect();
+    keys.sort();
+    for k in keys {
+        let Some(arr) = plugins_map.get(k).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in arr {
+            if let Some(ip) = item.get("installPath").and_then(|v| v.as_str()) {
+                if !ip.is_empty() {
+                    collect_skill_root_stamps(Path::new(ip), 0, stamps);
+                }
+            }
+        }
+    }
+}
+
+fn stamp_claude_skill_sources(cwd: &Path, home_opt: Option<&Path>, stamps: &mut SkillStamps) {
+    collect_skill_root_stamps(&cwd.join(".claude").join("skills"), 0, stamps);
+    collect_skill_root_stamps(&cwd.join(".claude").join("plugins"), 0, stamps);
+    collect_skill_root_stamps(&cwd.join(".claude-plugin"), 0, stamps);
+    for cfg_file in [
+        cwd.join(".claude").join("settings.json"),
+        cwd.join(".claude").join("settings.local.json"),
+    ] {
+        let (m, l) = stat_stamp(&cfg_file);
+        stamps.push((cfg_file, m, l));
+    }
+    if let Some(home) = home_opt {
+        collect_skill_root_stamps(&home.join(".claude").join("skills"), 0, stamps);
+        let user_plugins = home.join(".claude").join("plugins");
+        collect_skill_root_stamps(&user_plugins, 0, stamps);
+        stamp_installed_plugin_roots(&user_plugins, stamps);
+        let home_settings = home.join(".claude").join("settings.json");
+        let (m, l) = stat_stamp(&home_settings);
+        stamps.push((home_settings, m, l));
+    }
+}
+
 fn compute_skill_index_cache_key(
     cwd: &Path,
     settings: Option<&crate::config::Settings>,
@@ -3169,8 +3226,13 @@ fn compute_skill_index_cache_key(
     stamp_workspace_root_skills(cwd, &mut stamps);
     collect_skill_root_stamps(&crate::storage::settings_root(&cwd).join("skills"), 0, &mut stamps);
     stamp_generated_skills(cwd, &mut stamps);
-    collect_skill_root_stamps(&cwd.join(".claude").join("skills"), 0, &mut stamps);
-    collect_skill_root_stamps(&cwd.join(".claude").join("plugins"), 0, &mut stamps);
+    let include_global = settings.is_some_and(|s| crate::claude_compat::auto_load_global_claude_plugins(&s.raw));
+    let home_opt = if include_global {
+        crate::claude_compat::user_home_dir()
+    } else {
+        None
+    };
+    stamp_claude_skill_sources(cwd, home_opt.as_deref(), &mut stamps);
     stamp_addon_sources(cwd, &mut stamps);
 
     if let Some(s) = settings {
@@ -3182,15 +3244,6 @@ fn compute_skill_index_cache_key(
         if let Some(ppaths) = s.raw.pointer("/integrations/plugins/paths").and_then(|a| a.as_array()) {
             for p in ppaths.iter().filter_map(|v| v.as_str()) {
                 collect_skill_root_stamps(&resolve(cwd, p), 0, &mut stamps);
-            }
-        }
-        if crate::claude_compat::auto_load_global_claude_plugins(&s.raw) {
-            if let Some(home) = std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .map(PathBuf::from)
-            {
-                collect_skill_root_stamps(&home.join(".claude").join("skills"), 0, &mut stamps);
-                collect_skill_root_stamps(&home.join(".claude").join("plugins"), 0, &mut stamps);
             }
         }
     }
@@ -3278,19 +3331,12 @@ pub fn build_desktop_skills_index_cached(
     let include_global = crate::claude_compat::auto_load_global_claude_plugins(cfg);
     if claude_compat_skills_on {
         stamp_addon_sources(cwd, &mut stamps);
-        collect_skill_root_stamps(&cwd.join(".claude").join("skills"), 0, &mut stamps);
-        collect_skill_root_stamps(&cwd.join(".claude").join("plugins"), 0, &mut stamps);
-        if include_global {
-            let home_opt = claude_home.map(PathBuf::from).or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .or_else(|| std::env::var_os("HOME"))
-                    .map(PathBuf::from)
-            });
-            if let Some(home) = home_opt {
-                collect_skill_root_stamps(&home.join(".claude").join("skills"), 0, &mut stamps);
-                collect_skill_root_stamps(&home.join(".claude").join("plugins"), 0, &mut stamps);
-            }
-        }
+        let home_opt = if include_global {
+            claude_home.map(PathBuf::from).or_else(crate::claude_compat::user_home_dir)
+        } else {
+            None
+        };
+        stamp_claude_skill_sources(cwd, home_opt.as_deref(), &mut stamps);
     }
     let bundled_root = if include_bundled && cfg.pointer("/skills/bundled").and_then(|v| v.as_bool()) != Some(false) {
         crate::bundled_skills::root(None)
@@ -3408,13 +3454,20 @@ pub fn build_desktop_skills_index_cached(
     }
     index.add_promoted_generated(cwd);
     if claude_compat_skills_on {
+        let mut existing_names: std::collections::HashSet<String> = index
+            .list()
+            .iter()
+            .map(|r| r.name.trim().to_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect();
         for rec in crate::claude_compat::discover_claude_skills_scoped(cwd, claude_home, include_global) {
             let p = PathBuf::from(&rec.path);
             let canon = std::fs::canonicalize(&p)
                 .unwrap_or(p)
                 .to_string_lossy()
                 .to_lowercase();
-            if seen_paths.insert(canon) {
+            let key = rec.name.trim().to_lowercase();
+            if seen_paths.insert(canon) && (key.is_empty() || existing_names.insert(key)) {
                 index.add(rec);
             }
         }
@@ -9820,5 +9873,75 @@ mod qa35_tool_tests {
         assert!(props.contains_key("range"));
         let req = params["required"].as_array().expect("required");
         assert_eq!(req, &vec![json!("path")]);
+    }
+
+    #[test]
+    fn skill_cache_key_stamps_installed_plugin_paths_settings_and_case_insensitive_dedup() {
+        let dir = ws("p1-12-stamps");
+        let _root = crate::session::TestRootGuard::set(&dir);
+        let home = dir.join("fake-home");
+        let ext_plug = dir.join("external-plugin");
+        let ext_skill_dir = ext_plug.join("skills").join("CustomSkill");
+        std::fs::create_dir_all(&ext_skill_dir).unwrap();
+        std::fs::create_dir_all(home.join(".claude").join("plugins")).unwrap();
+        let ext_skill_file = ext_skill_dir.join("SKILL.md");
+        std::fs::write(&ext_skill_file, "---\nname: CustomSkill\ndescription: v1\n---\nbody v1\n").unwrap();
+        std::fs::write(
+            home.join(".claude").join("plugins").join("installed_plugins.json"),
+            json!({
+                "plugins": {
+                    "custom@mkt": [{ "installPath": ext_plug.to_string_lossy(), "scope": "user" }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude").join("settings.json"),
+            json!({ "enabledPlugins": { "custom@mkt": true } }).to_string(),
+        )
+        .unwrap();
+
+        let cfg = json!({
+            "integrations": {
+                "claudeCompat": { "enabled": true, "loadSkills": true, "autoLoadGlobalPlugins": true }
+            }
+        });
+        let idx1 = build_desktop_skills_index_cached(&dir, &cfg, false, Some(&home));
+        assert!(idx1.list().iter().any(|r| r.name == "CustomSkill"));
+
+        // 대소문자만 다른 Claude 스킬 중복은 데스크톱 인덱스에서도 걸러진다.
+        let ws_skill_dir = dir.join("customskill-ws");
+        std::fs::create_dir_all(&ws_skill_dir).unwrap();
+        std::fs::write(
+            ws_skill_dir.join("SKILL.md"),
+            "---\nname: customskill\ndescription: ws wins\n---\nws body\n",
+        )
+        .unwrap();
+        let idx_dedup = build_desktop_skills_index_cached(&dir, &cfg, false, Some(&home));
+        let matches: Vec<_> = idx_dedup
+            .list()
+            .iter()
+            .filter(|r| r.name.eq_ignore_ascii_case("CustomSkill"))
+            .collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].description, "ws wins");
+
+        // installed_plugins.json 외부 installPath 와 enabledPlugins 변경 시 캐시 키가 바뀐다.
+        let mut stamps_before = Vec::new();
+        stamp_claude_skill_sources(&dir, Some(&home), &mut stamps_before);
+        std::fs::write(&ext_skill_file, "---\nname: CustomSkill\ndescription: v2 longer\n---\nbody v2 longer\n").unwrap();
+        std::fs::write(
+            home.join(".claude").join("settings.json"),
+            json!({ "enabledPlugins": { "custom@mkt": false } }).to_string(),
+        )
+        .unwrap();
+        let mut stamps_after = Vec::new();
+        stamp_claude_skill_sources(&dir, Some(&home), &mut stamps_after);
+        assert_ne!(stamps_before, stamps_after);
+        let idx2 = build_desktop_skills_index_cached(&dir, &cfg, false, Some(&home));
+        assert!(!std::sync::Arc::ptr_eq(&idx_dedup, &idx2));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

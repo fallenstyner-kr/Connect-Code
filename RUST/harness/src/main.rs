@@ -267,6 +267,24 @@ fn run_all(ctx: &Ctx, opts: &Opts, watch: &Watch) -> i32 {
     let mut first_load = true;
     loop {
         let stamps = file_stamps(ctx);
+        if !first_load {
+            if let Err(why) = validate_inputs(&ctx.workspace, &ctx.config_file, ctx.question_config.as_deref()) {
+                log(&format!("FAIL {why}"));
+                let Some(quit) = &quit else { return 2 };
+                log("\n(--watch: 엔진·설정 파일이 바뀌면 다시 돌립니다. q 를 입력하면 끝납니다)");
+                loop {
+                    thread::sleep(Duration::from_millis(300));
+                    if quit.load(Ordering::SeqCst) {
+                        return 2;
+                    }
+                    if file_stamps(ctx) != stamps {
+                        thread::sleep(Duration::from_millis(300));
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
         let mut done: Vec<Iteration> = Vec::new();
         for i in 0..opts.repeat {
             if opts.repeat > 1 {
@@ -354,11 +372,18 @@ fn publish_report(opts: &Opts, done: &[Iteration]) {
     if !opts.json && opts.report.is_none() {
         return;
     }
-    let text = serde_json::to_string_pretty(&report::to_json(done)).unwrap_or_default();
+    let val = report::to_json(done);
     if opts.json {
-        println!("{text}");
+        let out = if opts.watch {
+            serde_json::to_string(&val)
+        } else {
+            serde_json::to_string_pretty(&val)
+        }
+        .unwrap_or_default();
+        println!("{out}");
     }
     if let Some(path) = &opts.report {
+        let text = serde_json::to_string_pretty(&val).unwrap_or_default();
         if let Err(e) = std::fs::write(path, &text) {
             eprintln!("FAIL cannot write the report {}: {e}", path.display());
         }
@@ -374,7 +399,15 @@ fn file_stamps(ctx: &Ctx) -> Vec<Option<(u64, SystemTime)>> {
         .collect()
 }
 
-/// 표준입력에서 `q` 를 읽거나 입력이 닫히면 참이 된다.
+fn watch_stdin_action(read: std::io::Result<usize>, line: &str) -> Option<bool> {
+    match read {
+        Ok(0) | Err(_) => Some(false),
+        Ok(_) if line.trim() == "q" => Some(true),
+        Ok(_) => None,
+    }
+}
+
+/// 표준입력에서 `q` 를 읽으면 참이 된다. EOF/오류로 닫히면 종료 플래그를 세우지 않고 스레드만 끝낸다.
 fn watch_for_quit() -> Arc<AtomicBool> {
     let quit = Arc::new(AtomicBool::new(false));
     let flag = quit.clone();
@@ -382,12 +415,15 @@ fn watch_for_quit() -> Arc<AtomicBool> {
         let mut line = String::new();
         loop {
             line.clear();
-            match std::io::stdin().read_line(&mut line) {
-                Ok(n) if n > 0 && line.trim() != "q" => continue,
-                _ => break,
+            match watch_stdin_action(std::io::stdin().read_line(&mut line), &line) {
+                Some(true) => {
+                    flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                Some(false) => break,
+                None => continue,
             }
         }
-        flag.store(true, Ordering::SeqCst);
     });
     quit
 }
@@ -438,5 +474,12 @@ mod tests {
         let missing = dir.join("nope.json").to_string_lossy().into_owned();
         assert!(validate_inputs(&ws_s, &missing, None).unwrap_err().contains("cannot read"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_stdin_action_ignores_eof_and_only_quits_on_q() {
+        assert_eq!(watch_stdin_action(Ok(0), ""), Some(false));
+        assert_eq!(watch_stdin_action(Ok(4), "abc\n"), None);
+        assert_eq!(watch_stdin_action(Ok(2), "q\n"), Some(true));
     }
 }

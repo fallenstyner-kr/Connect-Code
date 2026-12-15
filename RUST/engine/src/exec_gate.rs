@@ -70,12 +70,22 @@ pub fn refusal(item: &ExecItem) -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    /// 이번 실행에서 허용(`allowForRun` 포함).
+    Approved,
+    /// 사용자가 명시적으로 거절 — 같은 실행 동안 다시 묻지 않는다.
+    Denied,
+    /// Plan/ReadOnly 제한으로 일시 건너뜀 — 권한 모드 전환 시(`revoke_run_approval`) 풀린다(P1-5).
+    Restricted,
+}
+
 /// 한 실행 동안의 승인 상태.
 pub struct ExecGate {
     trust: ExecTrust,
     allow_all_for_run: bool,
-    /// 이번 실행에서 이미 내린 결정(지문 → 실행 여부) — 같은 것을 두 번 묻지 않는다.
-    decided: HashMap<String, bool>,
+    /// 이번 실행에서 이미 내린 결정(지문 → 결정) — 같은 것을 두 번 묻지 않는다.
+    decided: HashMap<String, Decision>,
     announced: HashSet<String>,
 }
 
@@ -100,10 +110,10 @@ impl ExecGate {
         run_approvals().clear();
     }
 
-    /// 권한 모드가 바뀌면 `이번 실행 동안 허용` 을 거둔다 — 도구 승인(`allow_for_run`)과 같은 규칙.
+    /// 권한 모드가 바뀌면 `이번 실행 동안 허용` 과 Plan/ReadOnly 제한 건너뜀 기록을 함께 거둔다(P1-5).
     pub fn revoke_run_approval(&mut self) {
         self.allow_all_for_run = false;
-        self.decided.retain(|_, run| !*run); // 거절 기록은 남긴다.
+        self.decided.retain(|_, decision| matches!(decision, Decision::Denied));
         run_approvals().clear();
     }
 
@@ -139,12 +149,15 @@ impl ExecGate {
         if self.trust.is_trusted(ctx.workspace, item) {
             return Approval::Run;
         }
-        if let Some(run) = self.decided.get(&item.fingerprint) {
-            return if *run { Approval::Run } else { Approval::Skip };
+        if let Some(decision) = self.decided.get(&item.fingerprint) {
+            return match decision {
+                Decision::Approved => Approval::Run,
+                Decision::Denied | Decision::Restricted => Approval::Skip,
+            };
         }
         if let Some(mode) = ctx.restricted {
             let why = tr(&format!("{mode}에서는 새로 승인하지 않습니다"), &format!("nothing new is approved in {mode}"));
-            self.skip(renderer, item, &why);
+            self.skip_with(renderer, item, &why, Decision::Restricted);
             return Approval::Skip;
         }
         if self.allow_all_for_run {
@@ -168,7 +181,11 @@ impl ExecGate {
     }
 
     fn skip(&mut self, renderer: &mut WebviewRenderer, item: &ExecItem, why: &str) {
-        self.decided.insert(item.fingerprint.clone(), false);
+        self.skip_with(renderer, item, why, Decision::Denied);
+    }
+
+    fn skip_with(&mut self, renderer: &mut WebviewRenderer, item: &ExecItem, why: &str, decision: Decision) {
+        self.decided.insert(item.fingerprint.clone(), decision);
         let (kind, label, source, detail) = (kind_name(item.kind), &item.label, &item.source, &item.detail);
         let message = tr(
             &format!("작업 폴더의 {kind} '{label}' 을(를) 실행하지 않았습니다 — {why}.\n정의: {source}\n내용: {detail}"),
@@ -285,7 +302,7 @@ impl ExecGate {
                     if response.answer.remember_for_run.unwrap_or(false) {
                         self.allow_all_for_run = true;
                     }
-                    self.decided.insert(item.fingerprint.clone(), true);
+                    self.decided.insert(item.fingerprint.clone(), Decision::Approved);
                     return Approval::Run;
                 }
             }
@@ -947,6 +964,31 @@ mod tests {
         let texts: Vec<&str> = queue.pending().iter().map(|p| p.text.as_str()).collect();
         assert!(texts.contains(&"do this too"), "{texts:?}");
         assert!(texts.contains(&"new direction"), "{texts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p1_5_revoke_run_approval_clears_restricted_skip_for_mode_switch() {
+        let (dir, mut gate, item) = setup("restricted-switch");
+        let control = dir.join("control.json");
+        let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
+        let mut queue = crate::p16_admission::PromptQueue::new();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+
+        let mut plan_ctx = ctx(&dir, &control, false, Some("plan mode"));
+        assert_eq!(
+            gate.approve(&mut renderer, &plan_ctx, &item, &mut queue, &cancel_tx).await,
+            Approval::Skip
+        );
+        gate.revoke_run_approval();
+        plan_ctx.restricted = None;
+        plan_ctx.host_control = true;
+        crate::control::write_prompt(&control, "abort-to-prove-prompted", "abort-redirect").unwrap();
+        assert_eq!(
+            gate.approve(&mut renderer, &plan_ctx, &item, &mut queue, &cancel_tx).await,
+            Approval::Aborted,
+            "switching from plan/readonly to edit mode must re-prompt instead of keeping restricted skip"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

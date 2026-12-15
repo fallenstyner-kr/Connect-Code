@@ -450,6 +450,19 @@ pub fn sync_aliased_setting_keys(v: &mut serde_json::Value) {
             v["secondBrain"]["path"] = serde_json::json!(bp);
         }
     }
+
+    // 12. 탐색기의 "경로로 복사"는 따옴표를 붙인다 — 붙은 채로는 폴더를 찾지 못한다.
+    if let Some(path) = v.pointer_mut("/secondBrain/path") {
+        if let Some(clean) = path.as_str().map(|p| unquote_path(p).to_string()) {
+            *path = clean.into();
+        }
+    }
+}
+
+fn unquote_path(p: &str) -> &str {
+    // `"` 는 Windows 경로에 쓸 수 없어 한쪽만 있어도 벗기고, `'` 는 폴더 이름일 수 있어 짝일 때만 벗긴다.
+    let p = p.trim().trim_matches('"').trim();
+    p.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')).unwrap_or(p).trim()
 }
 
 fn mirror_object_pair(v: &mut serde_json::Value, a: &str, b: &str) {
@@ -2447,6 +2460,13 @@ mod tests {
         assert_eq!(s.raw["integrations"]["claudeCompat"]["loadSkills"], false);
         assert_eq!(s.raw["integrations"]["claudeCompat"]["skillsPath"], "./custom-skills");
         assert_eq!(s.raw_str("secondBrain.path"), Some("C:/vault/notes"));
+
+        for quoted in ["\"C:/my vault\"", " 'C:/my vault' ", "\"C:/my vault"] {
+            let mut v = serde_json::json!({ "secondBrain.path": quoted });
+            normalize_settings_value(&mut v);
+            assert_eq!(v["secondBrain"]["path"], "C:/my vault", "{quoted}");
+        }
+        assert_eq!(unquote_path("C:/Kim's notes'"), "C:/Kim's notes'");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,6 +1,6 @@
 //! 엔진과 함께 누르는 버튼 시나리오 — 승인 · 중지 · 거부 · 질문.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::Ctx;
 use crate::report::Scenario as Report;
@@ -164,7 +164,7 @@ pub fn stop(ctx: &Ctx, c: &mut Report) {
         c.check("abort request written", false, Some(e.to_string()));
     }
 
-    let code = child.wait_exit(Duration::from_secs(30));
+    let code = child.wait_exit(ctx.clamp(30_000));
     let elapsed = started.elapsed().as_millis() as u64;
     c.check("stop ended the run", code.is_some(), Some(format!("{elapsed}ms; {}", child.diag())));
     c.check("stop was prompt, not a timeout",

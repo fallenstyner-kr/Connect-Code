@@ -3610,3 +3610,97 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 - **검증**: `cargo test --workspace` 1,605 통과 · 1 실패 — 실패한 `shared_data_root_layout_and_paths_work` 는 기존 시험 간 경합이다(`test_data_root_refuses_real_user_home` 가 전역 `CONNECT_CODE_DATA_DIR` 을 잠깐 바꾸고, 홈 폴더를 임시 폴더로 돌린 격리 환경에서만 드러난다. 그 시험을 빼면 5회 통과).
   `dist/` 실행 검증: CLI 5 · 개발 에이전트 6(목록 → 저장 → 위임 → 삭제 유지) · 데스크톱 9(관리 창 목록 포함) · 하네스 58/58, daemon 포함 71/71 · 실제 모델(Qwen4-35B-A3B)의 `dev_coder` 위임 완료.
 - **확인 안 함**: 설치기 `.exe` 실제 설치(설치 함수는 단위 시험만), VS Code·VS2022 화면, Windows 외 플랫폼.
+
+## 2026-12-15 — v1.3.3: 하네스 · 스킬 · MCP 전수 점검(`plan/20` Bundles 1~5) 수정 완료
+
+- **배경**: `plan/20` 전수 점검 리포트의 P0 4건 · P1 19건 · P2 12건 결함 및 미구현 영역을 기존 기능 회귀 없이 순차 보완했다(버전·`dist/`·VSIX 재빌드 제외).
+- **Bundle 1 — 보안 · 신뢰 경계 · 경로/데이터 무결성(`P0-1..4`, `P1-18`)**:
+  - `trust.rs::tool_scope_for_input`: 도구 이름 별칭(`shell`→`bash` 등) 정규화 후 권한/신뢰 범위 판정.
+  - `storage.rs::consolidate_settings_once` · `copy_missing_excluding`: 비신뢰 작업공간의 옛 `.connect-code/{skills,plugins,addons,claude-addons.json}` 이 공용 데이터 루트로 승격되지 않도록 제외.
+  - `workspace_exec.rs::is_user_skill`: `<data_root>/workspaces/` 이관 경로가 `exec_gate` 를 우회하지 않도록 차단.
+  - `p11_runtime.rs::extract_skill_body` · `desktop/src/main.rs`: 16 KiB 초과 스킬 편집 시 `skills_view` 가 잘리지 않은 본문을 읽고, `TRUNCATION_FOOTER` 덮어쓰기 저장을 거부.
+  - `claude_compat.rs::safe_manifest_subpath`: 플러그인 매니페스트 및 마켓플레이스 상대 경로의 `..`·절대 경로 탈출 차단.
+  - `mcp.rs::McpHttpTransport::new_pinned`: trailing-dot FQDN(`host.` 포함) 주소 고정.
+- **Bundle 2 — MCP 코어 · 호스트 · 풀 · 동적 도구 동기화(`P1-14..17`, `P1-19`, `P2-4..7`)**:
+  - `mcp.rs`: stdio 단일 writer 스레드(`StdioWriteJob`) 및 단일 락 `request()` 로 병렬 쓰기 경합 제거, `ensure_running` 의 `Aborted` 보존, `"id": null` 알림 무시, `Mcp-Session-Id` 본문 검증 후 확정, `connect_abortable` 실패 시 `McpState::Failed` + 오류 기록, 프로세스별 `server_waiting` 상한, `refresh_states` 비활성 수명 닫기, `tools/list_changed` 플래그(`take_tools_changed`).
+  - `mcp_host.rs`: `apply()`·`shutdown()` 시 제거/중지 엔트리 즉시 종료, `relist()` 중복 진입 방지(`InFlightRelist`), 지문 변경 시 재시도 백오프 초기화, `HostCalls.done` 및 1024건 FIFO `cancelled_order` 상한.
+  - `mcp_pool.rs` · `agent_manager.rs`: 임대 시 `tools/list` 실패하면 `mark_tools_changed()` 복원, `acquire_pooled_mcp` 에 `stop_mcp` 취소 전달.
+  - `p15_mcp_skill.rs` · `tools.rs` · `agent.rs`: 교체되는 스킬 수명 닫기, stderr 접두 중복 방지, 비블로킹 `tools/list_changed` 재조회 + `ToolExecutor::unregister_mcp_tool` 로 제거된 MCP 도구 정리, 데몬 재로드 시 `shared_pool().shutdown_idle()` · 호스트 이중 연결 방지, 마켓플레이스 서브플러그인 인라인 `mcpServers` 의 개별 `CLAUDE_PLUGIN_ROOT` 적용(`claude_compat.rs`).
+- **Bundle 3 — 메인 에이전트 하네스 · 훅 · ExecGate(`P1-1..8`, `P2-2..3`, `P0-1`)**:
+  - `exec_gate.rs`: `Decision::{Approved, Denied, Restricted}` 도입으로 모드 전환(`revoke_run_approval`) 시 `Restricted` 건너뛰기를 해제.
+  - `p12_auth.rs::OtelWrapper::clear_spans` 및 `agent.rs`: 연속 `user` 노트 병합(`push_or_merge_user_message`), 터미널 Ctrl+C(`cancel_tx`) 구분, `prefetch_readonly_batch` 단순 중단 가드, `run_subagent` 의 `assume_yes`·훅/스킬 MCP 취소·작업공간 승인 반영, 데몬 재로드 `cancel_tx` 초기화 및 `approval_stopped` 이중 카드 차단, `redirected`/데몬 턴별 `exec_log`·`trace`·OTEL span 재초기화, 비데몬 프로바이더 오류 공용 마무리 합류, `SessionStart`/`Stop`/`SessionEnd`·`call_sub_agent` 중단 정합, `GateContext.restricted` 영문 현지화.
+  - 참고: `agent::context_notes_follow_every_tool_result_of_the_turn` 기대값을 `user` 메시지 병합 규약에 맞춰 1건(두 메모 모두 포함)으로 갱신.
+- **Bundle 4 — 스킬 시스템 · 캐시 · 데스크톱 UI(`P1-9..13`, `P2-8..12`)**:
+  - `agent_manager.rs` · `workspace_exec.rs`: `!bundled_on` 시 `save_agents_config_for` 폴백/삭제 기록 보존, frontmatter 최상위 키 가드, `/skills/bundled != false` 준수.
+  - `agent.rs`: `/new` 및 `session_changed` 시 `skill_activation` 재초기화, 활성 스킬 인덱스 변경 시 정적 시스템 프롬프트 재빌드.
+  - `tools.rs` · `p11_runtime.rs` · `p6_stores.rs` · `claude_compat.rs` · `skill.rs`: `collect_skill_root_stamps` 깊이 6 확장 + `stamp_claude_skill_sources`(`.claude-plugin`, `installed_plugins.json` `installPath`, `settings.json` `enabledPlugins`, `user_home_dir()`), 대소문자 무시 스킬 중복 제거 통일, `GeneratedSkillStore` 원자 저장 + 캐시 무효화 + `sanitize_name` 검증, `split_outside_braces` 따옴표·언더플로 보강, `$ARGUMENTS` 경계 검사 및 위치 인자 중복 `Arguments:` 방지, `GstackLoader` YAML `#` 주석 및 빈 본문 `disable-model-invocation` 우회 차단.
+  - `desktop/src/main.rs` · `overlay.js` · `overlay_enhancements.js`: `SKILLS_VIEW_REQUEST` 락 내부 최신성 재검증(`set_all_skills_enabled_for_request`), 번들 스킬 `editable=false`/`deletable=false` UI 숨김, `cwd/SKILL.md` 및 `cwd/<subdir>/SKILL.md` 편집/삭제 허용, `delete_skill` 의 `skills.disabled` 정리 및 백업 파일명 충돌 회피, `skillDirty` 가드 및 `trimEnd()` 비교, MCP 폼 오류 스크롤·미저장 경고·`testMcpServer` `reqId` 일치.
+- **Bundle 5 & 병렬 시험 격리(`P2-1`)**:
+  - `RUST/harness/src/{interactive.rs,main.rs,basic.rs,daemon.rs,engine.rs}`: `ctx.clamp(30_000)` 일관 적용, `watch_stdin_action` EOF 조기 종료 차단, `--watch` 재실행 전 입력 재검증 및 `--watch --json` NDJSON 출력, 기동 직후 `try_wait()` 생존 검사, `daemon::steering` 응답 순서 검증, 16 MiB `read_capped_line` 버퍼 상한.
+  - `p15_mcp_skill.rs`: 병렬 `--workspace` 실행 중 `agent.rs` 데몬 재로드의 `sync_from_index` 가 `p15_mcp_skill::tests` 임시 서버를 조기 정리하지 않도록 `#[cfg(test)] pinned_test_skills` 격리 추가.
+- **검증**: `cargo test --manifest-path RUST\Cargo.toml --workspace --no-fail-fast` 전체 통과 — `connect-engine` (lib 1,401 · bin 2 · drift 1 · end_to_end 1 · qa4_cli 6 · silence 5), `connect-desktop` (171), `connect-difftool` (4), `connect-harness` (15), `connect-installer` (15), `connect-vsixpack` (pack 1 · seam 1, 1 ignored) 총 **1,623 passed / 0 failed / 1 ignored**.
+- **확인 안 함**: 실 외부 MCP 서버/LLM 실서버 왕복, 데스크톱 WebView2/VS Code/VS2022 화면 수동 클릭, `dist/`·VSIX 패키징, `graphify update .`(`graphify` CLI 미설치).
+
+## 2026-12-15 — v1.3.3: 전수 점검 `plan/21` 결함 A~G 수정
+
+사용자 승인: "전부, B는 경고".
+
+- **A(P1)** 승인 대기 중 "중지하고 다시 지시"를 보내면 새 지시와 멈춘 지시가 둘 다 사라졌다(`next_prompt` 가 묶어서 꺼냄).
+  승인을 묻기 전의 대기 id(`agent.rs::about_to_run`)만 버린다. sessionStart 훅 승인과 상주 모드 MCP 승인 두 곳.
+  1회 실행은 새 지시를 이어서 돌린다.
+- **B(P1)** 작업 폴더 `.connect-code` 에서 온 스킬·플러그인·애드온·등록 목록은 지금처럼 공용으로 옮기지 않되,
+  뺀 항목을 다음 실행에서 한 번 경고한다(`storage::take_skipped_settings`, 저장소의 `.legacy-skipped`).
+- **C** 마켓플레이스의 객체 `source`(원격) 항목은 MCP 를 읽지 않는다(`claude_compat.rs`).
+- **D** MCP 호스트의 도구 목록 갱신 항목을 "다른 호출"로 세지 않는다 — 갱신 중에도 중지가 서버 대기를 푼다.
+- **E** 중지와 겹친 `tools/list_changed` 표시를 되돌려 다음 턴에 다시 받는다(메인·스킬 MCP).
+- **F** 하네스 `send`: 150ms 안에 exit 0 으로 끝난 실행은 성공.
+- **G** `/skill add` 로 기존 이름을 갱신하면 초안으로 돌아갔고 다시 승격해야 한다고 알린다.
+- **하네스 검사 정정**(`daemon.rs`): 대기 지시가 새 지시와 한 턴으로 묶이면 순서 검사가 항상 실패했다. HEAD 엔진으로도
+  같은 실패를 확인했고, 한 답 안의 순서를 보게 했다.
+- **검증**: 아래 재확인 항목 참조.
+
+### 2026-12-15 재확인(미검증·위험 지점)
+
+- **E 는 처음 보고 때 적용돼 있지 않았다**(중지 갈래에서 표시를 되돌리는 코드 누락, `unused variable: pending` 경고를
+  걸러 내 놓쳤다). 적용했고, 갱신 대기 중에는 조종 파일 감시(`AbortWatch`)가 없어 중지 갈래가 타지도 않던 것을 함께 고쳤다
+  (응답 없는 서버에서 중지가 약 30초 무시됐다 — 이전 빌드도 같음).
+- **갱신 실패 재시도**: 시간 초과까지 다시 시도 표시를 남겨, 응답 없는 서버가 있으면 **모든 지시가 30초씩** 늦어졌다.
+  `McpClient::list_changed_tools` 하나로 모아, 제한 시간을 다 쓴 실패는 되돌리지 않는다(메인·스킬·풀·호스트).
+- **검증**: `cargo test --workspace` 1,626 통과 · 0 실패, 하네스 `--with-daemon` 72/72. 공식 Python MCP SDK(2.3.0) 서버로
+  A(상주 MCP 승인 중 다시 지시·빈 중지, 도구 중복 없음)·E 확인, D 는 임시 호스트 시험으로 수정 전 24.5초 → 0.0초.
+  데스크톱(CDP)에서 B 경고 1회·느린 MCP 도구 중지 확인. 실제 모델(Qwen4-35B-A3B)로 도구 목록 갱신·다시 지시 확인.
+- 스킬 MCP·HTTP 서버도 확인(갱신 중 중지 0.1~0.2초, 다음 지시에 새 도구).
+- **확인 안 함**: VS Code·VS2022 화면, `dist/` 빌드.
+- **남은 제한(이번에 고치지 않음)**: HTTP MCP 는 호출 응답에 실려 온 `list_changed` 만 받는다 — 서버가 별도
+  스트림(GET)으로 보내면 도구 목록이 갱신되지 않는다. 갱신 대기(최대 30초) 동안 진행 표시가 없다.
+
+## 2026-12-15 — v1.3.3: "OS 탐색기에서 열기"가 문서 폴더를 열던 것
+
+- **증상**: 경로에 공백이 있는 작업 폴더에서 파일의 "OS 탐색기에서 열기"를 누르면 그 폴더가 아니라 문서 폴더가 열렸다.
+  폴더 이름에 쉼표가 있으면 폴더·파일 모두 같았다.
+- **원인**: `explorer.exe` 에 Rust 기본 따옴표 규칙으로 `"/select,경로"` 를 넘겼다. 탐색기는 이 형식을 읽지 못한다.
+- **수정**(`desktop/src/workspace_ops.rs::explorer_command`): 따옴표를 경로에만 붙인다. "프로그램으로 열기"도 같은 함수를 쓴다.
+- **검증**: 인자 형식 단위 시험, 실제 함수로 파일·폴더·루트·쉼표 폴더 6가지를 열어 열린 창의 경로 확인.
+
+## 2026-12-15 — v1.3.3: 메인 에이전트 스킬이 `skills.paths` 아래에 있어도 건너뛰던 것
+
+- **증상**: `main_agent.skills` 의 SKILL.md 가 `skills.paths` 에 등록한 폴더(하위 폴더 포함) 안에 있어도 `skill skipped (not in the work folder or a skill folder …)` 경고가 뜨고 본문이 붙지 않았다.
+- **원인**: 하위 폴더 검사는 정상. 메인 에이전트 부록(`build_main_agent_system_appendix`)은 `apply_runtime_settings` 전의 설정 객체로 만들어져 사용자 설정(`skills.paths`, `skills.bundled`)이 비어 있었다. 하위 에이전트 경로는 영향 없음.
+- **수정**: 함수가 `user_settings` 를 인자로 받고, `agent.rs` 가 `settings.raw` 를 넘긴다. 없는 파일은 경고 사유를 `file not found` 로 구분한다.
+- **검증**: 모의 엔진으로 재현(1.3.3 배포본) → 수정 뒤 경고 사라짐. 기존 시험에 등록 폴더 하위/미등록 두 경우 추가, `cargo test -p connect-engine` 1,417 통과 · 0 실패.
+
+## 2026-12-15 — v1.3.4: Second Brain 폴더 경로의 따옴표
+
+- **증상**: `secondBrain.path` 를 탐색기 "경로로 복사"처럼 따옴표째 넣으면 폴더를 찾지 못했다.
+- **수정**(`engine/src/config.rs`): 설정을 읽을 때 앞뒤 공백·큰따옴표, 짝이 맞는 작은따옴표를 벗긴다. 설정 파일 자체는 바꾸지 않는다.
+
+## 2026-12-15 — v1.3.4: 에이전트 설정은 공용 파일만 읽는다 (사용자 지시)
+
+- **변경**(`engine/src/agent_manager.rs`): 공용 파일이 없거나 깨졌을 때 작업 폴더별 `agents_config.json` 을 읽던 폴백을 없앴다. 읽기 순서는 공용 → `%APPDATA%` 옛 위치 → 기본값.
+- **주의**: 공용 파일이 한 번도 만들어지지 않은 환경에서는 폴더에 남은 설정이 적용되지 않는다. 파일은 지우지 않으므로 공용 위치로 복사하면 된다. 작업 폴더 설정용 승인 절차(`agents_item`)는 이제 해당하는 경우가 없다(코드는 남아 있다).
+- **`config.json` 의 `skills.paths` 변경**: `agents_config.json` 을 고칠 필요가 없다 — `mcp_settings` 는 저장되지 않는 실행 중 값이며 실행마다 `config.json` 에서 채운다.
+
+## 2026-12-15 — v1.3.4: 버전 갱신
+
+- `plan/21` 결함 수정과 재확인, "OS 탐색기에서 열기" 수정, 메인 에이전트 스킬 경로 수정을 1.3.4 로 낸다.
+- 버전 문자열: `Cargo.toml`, VS Code `package.json` · `version.ts`, VS2022 `vsixmanifest` · `AssemblyInfo.cs` · `ConnectCodePackage.cs`.

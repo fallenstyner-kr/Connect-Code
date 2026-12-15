@@ -66,11 +66,18 @@ pub struct SkillMcpEntry {
 pub struct SkillMcpManager {
     configs: HashMap<String, SkillMcpConfig>,
     lifecycles: HashMap<String, McpLifecycle>,
+    #[cfg(test)]
+    pinned_test_skills: std::collections::HashSet<String>,
 }
 
 impl Default for SkillMcpManager {
     fn default() -> Self {
-        SkillMcpManager { configs: HashMap::new(), lifecycles: HashMap::new() }
+        SkillMcpManager {
+            configs: HashMap::new(),
+            lifecycles: HashMap::new(),
+            #[cfg(test)]
+            pinned_test_skills: std::collections::HashSet::new(),
+        }
     }
 }
 
@@ -105,7 +112,7 @@ impl SkillMcpManager {
         let stale: Vec<String> = self
             .configs
             .keys()
-            .filter(|name| !present.contains(name.as_str()))
+            .filter(|name| !present.contains(name.as_str()) && !self.is_test_pinned(name))
             .cloned()
             .collect();
         for name in stale {
@@ -134,9 +141,54 @@ impl SkillMcpManager {
         }
     }
 
+    /// 비블로킹 재조회를 위해 `tools/list_changed` 가 켜진 클라이언트만 꺼낸다(전역 락 밖에서 호출용, P1-16).
+    pub(crate) fn take_tools_changed_clients(&mut self) -> Vec<(String, std::sync::Arc<crate::mcp::McpClient>)> {
+        self.lifecycles
+            .iter()
+            .filter_map(|(name, lc)| {
+                let c = lc.client_handle()?;
+                c.take_tools_changed().then(|| (name.clone(), c))
+            })
+            .collect()
+    }
+
+    /// 락 밖에서 받은 새 도구 목록을 같은 클라이언트가 아직 살아있을 때만 반영한다.
+    pub(crate) fn apply_refreshed_tools(
+        &mut self,
+        skill_name: &str,
+        client: &std::sync::Arc<crate::mcp::McpClient>,
+        tools: Vec<Value>,
+    ) -> bool {
+        if let Some(lc) = self.lifecycles.get_mut(skill_name) {
+            if lc.client_handle().is_some_and(|c| std::sync::Arc::ptr_eq(&c, client)) && lc.tools != tools {
+                lc.tools = tools;
+                return true;
+            }
+        }
+        false
+    }
+
     /// 스킬에 MCP 설정 등록.
     pub fn register(&mut self, skill_name: &str, config: SkillMcpConfig) {
         self.configs.insert(skill_name.to_string(), config);
+    }
+
+    fn is_test_pinned(&self, skill_name: &str) -> bool {
+        #[cfg(test)]
+        {
+            self.pinned_test_skills.contains(skill_name)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = skill_name;
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_pinned(&mut self, skill_name: &str, config: SkillMcpConfig) {
+        self.pinned_test_skills.insert(skill_name.to_string());
+        self.register(skill_name, config);
     }
 
     /// 설정+생명주기 제거 — `shared_manager()`는 프로세스 전체에서 하나뿐이라(테스트도 같은
@@ -145,6 +197,7 @@ impl SkillMcpManager {
     /// 정리용으로 2026-12-04 추가.
     #[cfg(test)]
     pub fn unregister(&mut self, skill_name: &str) {
+        self.pinned_test_skills.remove(skill_name);
         if let Some(mut lifecycle) = self.lifecycles.remove(skill_name) {
             lifecycle.close();
         }
@@ -327,6 +380,13 @@ impl SkillMcpManager {
     /// 핸드셰이크까지 이미 전역 락 밖에서 끝낸 `Arc<McpClient>`를 등록 — `start_cancellable`이
     /// 블로킹 커넥트를 끝낸 뒤 결과만 넣을 때 쓴다(2026-12-04, F-1 수정).
     pub fn insert_ready(&mut self, skill_name: &str, client: std::sync::Arc<crate::mcp::McpClient>, tools: Vec<Value>) {
+        if !self.configs.contains_key(skill_name) {
+            client.shutdown();
+            return;
+        }
+        if let Some(mut old) = self.lifecycles.remove(skill_name) {
+            old.close();
+        }
         let mut lifecycle = McpLifecycle::new(skill_name);
         lifecycle.attach_client(client, tools);
         self.lifecycles.insert(skill_name.to_string(), lifecycle);
@@ -480,11 +540,16 @@ pub async fn start_cancellable(
                     Ok(skill_name.to_string())
                 }
                 Err(e) => {
-                    // 실패 이유는 대개 서버 stderr 에 있다.
-                    let detail = client.diagnostics();
+                    // 실패 이유는 대개 서버 stderr 에 있다(이미 `— stderr:` 가 붙어 있으면 중복하지 않는다, P2-7).
+                    let msg = e.msg();
+                    let detail = if msg.contains("stderr:") {
+                        String::new()
+                    } else {
+                        let d = client.diagnostics();
+                        if d.trim().is_empty() { String::new() } else { format!("\n{}", d.trim()) }
+                    };
                     client.shutdown();
-                    let detail = if detail.trim().is_empty() { String::new() } else { format!("\n{}", detail.trim()) };
-                    Err(format!("Failed to start MCP server '{cmd}': {}{detail}", e.msg()))
+                    Err(format!("Failed to start MCP server '{cmd}': {msg}{detail}"))
                 }
             }
         }
@@ -924,7 +989,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let _manager = super::TEST_SHARED_MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let skill = format!("sleep-{}", uuid::Uuid::new_v4());
         let cfg = stdio_cfg("powershell", &["-NoProfile", "-Command", "Start-Sleep 30"]);
-        shared_manager().lock().unwrap_or_else(|e| e.into_inner()).register(&skill, cfg);
+        shared_manager().lock().unwrap_or_else(|e| e.into_inner()).register_pinned(&skill, cfg);
 
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let cwd = std::env::temp_dir();
@@ -959,7 +1024,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let cwd = std::env::temp_dir();
         {
             let mut mgr = shared_manager().lock().unwrap_or_else(|e| e.into_inner());
-            mgr.register(&skill, cfg);
+            mgr.register_pinned(&skill, cfg);
             // start 는 멀쩡히 응답하니(initialize/tools.list) 정상적으로 빨리 끝난다.
             mgr.start(&skill, &cwd).unwrap();
         }
@@ -995,8 +1060,8 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let cfg = stdio_cfg("powershell", &["-NoProfile", "-Command", "Start-Sleep 30"]);
         {
             let mut mgr = shared_manager().lock().unwrap_or_else(|e| e.into_inner());
-            mgr.register(&skill, cfg);
-            mgr.register(&other, stdio_cfg("node", &["server.js"]));
+            mgr.register_pinned(&skill, cfg);
+            mgr.register_pinned(&other, stdio_cfg("node", &["server.js"]));
         }
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let cwd = std::env::temp_dir();
@@ -1033,7 +1098,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         shared_manager()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .register(&skill, http_cfg(&format!("http://127.0.0.1:{port}/mcp")));
+            .register_pinned(&skill, http_cfg(&format!("http://127.0.0.1:{port}/mcp")));
         let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let cwd = std::env::temp_dir();
         start_cancellable(&skill, &cwd, &cancel_rx).await.expect("start must handshake");
@@ -1059,7 +1124,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let port = listener.local_addr().unwrap().port();
         TEST_ALLOW_LOOPBACK_PORTS.lock().unwrap_or_else(|e| e.into_inner()).push(port);
         let skill = format!("mute-{}", uuid::Uuid::new_v4());
-        shared_manager().lock().unwrap_or_else(|e| e.into_inner()).register(&skill, http_cfg(&format!("http://127.0.0.1:{port}/mcp")));
+        shared_manager().lock().unwrap_or_else(|e| e.into_inner()).register_pinned(&skill, http_cfg(&format!("http://127.0.0.1:{port}/mcp")));
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let cwd = std::env::temp_dir();
         let started = std::time::Instant::now();

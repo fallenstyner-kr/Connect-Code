@@ -1261,6 +1261,11 @@ impl OtelWrapper {
     pub fn recorded_spans(&self) -> Vec<SpanRecord> {
         self.spans.clone()
     }
+
+    /// 전송·턴 경계 뒤 누적된 span 을 비워 메모리 무한 증가 및 중복 전송을 막는다(P1-7).
+    pub fn clear_spans(&mut self) {
+        self.spans.clear();
+    }
 }
 
 fn now_ms_u64() -> u64 {

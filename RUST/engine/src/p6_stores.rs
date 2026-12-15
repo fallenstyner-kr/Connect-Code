@@ -496,40 +496,50 @@ impl GeneratedSkillStore {
 
     pub fn save(&self, workspace: &Path) -> std::io::Result<()> {
         let dir = crate::storage::root(workspace).join("skills-generated");
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(
-            dir.join("index.json"),
-            serde_json::to_string_pretty(self).unwrap_or_default(),
-        )
+        let res = crate::storage::save_json_atomic(&dir.join("index.json"), self)
+            .map_err(std::io::Error::other);
+        if res.is_ok() {
+            crate::tools::invalidate_skill_index_cache();
+        }
+        res
     }
 
-    /// 후보 추가 — `looks_like_secret` 이면 거부(비밀 차단).
+    /// 후보 추가 — `looks_like_secret` 이면 거부(비밀 차단). 빈 정제 이름 거부 · 중복 이름은 최신 항목으로 갱신(P1-12).
     pub fn add(&mut self, name: &str, description: &str, body: &str) -> Result<(), String> {
         if looks_like_secret(body) || looks_like_secret(description) {
             return Err("candidate contains a secret".into());
         }
-        self.entries.push(GeneratedSkillEntry {
-            name: sanitize_name(name),
-            description: description.to_string(),
-            status: GeneratedSkillStatus::Draft,
-            generated: now(),
-        });
+        let clean = sanitize_name(name);
+        if clean.is_empty() {
+            return Err("skill name is empty after sanitization".into());
+        }
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.name == clean) {
+            existing.description = description.to_string();
+            existing.status = GeneratedSkillStatus::Draft;
+            existing.generated = now();
+        } else {
+            self.entries.push(GeneratedSkillEntry {
+                name: clean,
+                description: description.to_string(),
+                status: GeneratedSkillStatus::Draft,
+                generated: now(),
+            });
+        }
         Ok(())
     }
 
     /// 승격 — `promoted`.
     pub fn promote(&mut self, name: &str) -> bool {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.name == name) {
-            e.status = GeneratedSkillStatus::Promoted;
-            true
-        } else {
-            false
-        }
+        self.set_status(name, GeneratedSkillStatus::Promoted)
     }
 
-    /// 상태 변경 — 원본 `setStatus` (promote/disable 둘 다 이 하나).
+    /// 상태 변경 — 원본 `setStatus` (promote/disable 둘 다 이 하나). 정제된 이름으로도 찾는다(P1-12).
     pub fn set_status(&mut self, name: &str, status: GeneratedSkillStatus) -> bool {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.name == name) {
+        let target = sanitize_name(name);
+        if target.is_empty() {
+            return false;
+        }
+        if let Some(e) = self.entries.iter_mut().find(|e| e.name == target) {
             e.status = status;
             true
         } else {
