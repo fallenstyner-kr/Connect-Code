@@ -802,12 +802,16 @@ pub fn visible_definitions(mode: VisibilityMode) -> Vec<Value> {
 /// 설정 상태를 반영해 미구성/비활성 통합 스텁 도구를 스키마에서 숨긴다 (`BUG-027`).
 pub fn visible_definitions_with_settings(mode: VisibilityMode, raw: &Value) -> Vec<Value> {
     let cal_on = raw.pointer("/integrations/calendar/enabled").and_then(|v| v.as_bool()) == Some(true)
+        || raw.pointer("/optional/calendar/enabled").and_then(|v| v.as_bool()) == Some(true)
         || std::env::var("GOOGLE_CALENDAR_TOKEN").map(|s| !s.is_empty()).unwrap_or(false);
     let tg_on = raw.pointer("/integrations/telegram/enabled").and_then(|v| v.as_bool()) == Some(true)
+        || raw.pointer("/optional/telegram/enabled").and_then(|v| v.as_bool()) == Some(true)
         || std::env::var("TELEGRAM_BOT_TOKEN").map(|s| !s.is_empty()).unwrap_or(false);
     let otel_on = raw.pointer("/otel/enabled").and_then(|v| v.as_bool()) == Some(true)
+        || raw.pointer("/optional/otel/enabled").and_then(|v| v.as_bool()) == Some(true)
         || std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").map(|s| !s.is_empty()).unwrap_or(false);
-    let oauth_on = raw.pointer("/oauth/enabled").and_then(|v| v.as_bool()) == Some(true);
+    let oauth_on = raw.pointer("/oauth/enabled").and_then(|v| v.as_bool()) == Some(true)
+        || raw.pointer("/optional/oauth/enabled").and_then(|v| v.as_bool()) == Some(true);
     let mut defs: Vec<Value> = visible_definitions(mode)
         .into_iter()
         .filter(|d| {
@@ -3592,7 +3596,7 @@ fn try_read_file_streaming_slice(
     let truncated = actual_end < total_lines;
     let next_offset: Value = if truncated { json!(actual_end + 1) } else { Value::Null };
     let content = collected.join("\n");
-    let fp = hasher.map(|h| format!("{:x}", h.finalize()));
+    let fp = hasher.map(|h| format!("sha256:{:x}", h.finalize()));
 
     let mut res = json!({
         "path": path,
@@ -6740,11 +6744,16 @@ fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
     // 하단 hunk부터 — 위치 보존.
     for h in hunks.iter().rev() {
         let start = h.old_start.saturating_sub(1);
+        let end = start
+            .checked_add(h.old.len())
+            .ok_or_else(|| format!("hunk at line {} out of range", h.old_start))?;
+        if start > file_lines.len() || end > file_lines.len() {
+            return Err(format!("hunk at line {} does not match file", h.old_start));
+        }
         if h.old.is_empty() {
             file_lines.splice(start..start, h.new.iter().cloned());
         } else {
-            let end = start + h.old.len();
-            if file_lines.len() < end || file_lines[start..end] != h.old {
+            if file_lines[start..end] != h.old {
                 return Err(format!("hunk at line {} does not match file", h.old_start));
             }
             file_lines.splice(start..end, h.new.iter().cloned());
@@ -6897,13 +6906,17 @@ fn apply_patch_preserving_mixed(raw_text: &str, patch: &str) -> Result<String, S
     }
     for h in hunks.iter().rev() {
         let start = h.old_start.saturating_sub(1);
-        let end = start + h.old.len();
+        let end = start
+            .checked_add(h.old.len())
+            .ok_or_else(|| format!("hunk at line {} out of range", h.old_start))?;
+        if start > items.len() || end > items.len() {
+            return Err(format!("hunk at line {} does not match file", h.old_start));
+        }
         if !h.old.is_empty() {
-            if items.len() < end
-                || !items[start..end]
-                    .iter()
-                    .zip(h.old.iter())
-                    .all(|(it, o)| &it.text == o)
+            if !items[start..end]
+                .iter()
+                .zip(h.old.iter())
+                .all(|(it, o)| &it.text == o)
             {
                 return Err(format!("hunk at line {} does not match file", h.old_start));
             }
@@ -9942,6 +9955,60 @@ mod qa35_tool_tests {
         let idx2 = build_desktop_skills_index_cached(&dir, &cfg, false, Some(&home));
         assert!(!std::sync::Arc::ptr_eq(&idx_dedup, &idx2));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f02_patch_out_of_range_pure_addition_hunk_returns_err_without_panic() {
+        let oob_patch = "--- a/x.txt\n+++ b/x.txt\n@@ -99,0 +99,1 @@\n+added\n";
+        assert!(apply_patch("one\ntwo\n", oob_patch).is_err());
+        assert!(apply_patch_preserving_mixed("one\r\ntwo\n", oob_patch).is_err());
+        // 파일 끝 바로 뒤(start == len) 정상 추가는 허용된다.
+        let eof_patch = "--- a/x.txt\n+++ b/x.txt\n@@ -3,0 +3,1 @@\n+three\n";
+        assert_eq!(apply_patch("one\ntwo\n", eof_patch).unwrap(), "one\ntwo\nthree\n");
+        assert_eq!(
+            apply_patch_preserving_mixed("one\r\ntwo\n", eof_patch).unwrap(),
+            "one\r\ntwo\nthree\n"
+        );
+    }
+
+    #[test]
+    fn f06_streaming_read_fingerprint_matches_sha256_prefix_and_f07_optional_paths() {
+        let dir = ws("f06-stream");
+        let p = dir.join("big.txt");
+        let body = format!("{}\n", "hello-line-1234567890".repeat(120_000));
+        std::fs::write(&p, &body).unwrap();
+        let settings = crate::config::Settings::default();
+        let meta = std::fs::metadata(&p).unwrap();
+        let outcome = try_read_file_streaming_slice(
+            &p,
+            "big.txt",
+            1,
+            Some(5),
+            meta.len(),
+            &dir,
+            Some(&settings),
+            false,
+        )
+        .expect("streaming slice");
+        let fp = outcome.result["fingerprint"].as_str().unwrap();
+        assert_eq!(fp, file_fingerprint(&dir, "big.txt").unwrap());
+
+        let opt_cfg = json!({
+            "optional": {
+                "calendar": { "enabled": true },
+                "telegram": { "enabled": true },
+                "otel": { "enabled": true },
+                "oauth": { "enabled": true }
+            }
+        });
+        let names: Vec<String> = visible_definitions_with_settings(VisibilityMode::Full, &opt_cfg)
+            .into_iter()
+            .filter_map(|v| v["function"]["name"].as_str().map(String::from))
+            .collect();
+        for tool in ["calendar_status", "telegram_status", "otel_status", "oauth_status"] {
+            assert!(names.iter().any(|n| n == tool), "missing optional tool {tool}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

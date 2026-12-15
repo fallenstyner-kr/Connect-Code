@@ -430,12 +430,14 @@ pub fn safe_fetch(url: &str) -> Result<String, String> {
     }
 
     let port = parsed.port.unwrap_or(if parsed.scheme == "https" { 443 } else { 80 });
-    let resolved = (parsed.host.as_str(), port)
+    let resolved: Vec<std::net::SocketAddr> = (parsed.host.as_str(), port)
         .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for '{}': {}", parsed.host, e))?;
-    let mut saw_any = false;
-    for sock in resolved {
-        saw_any = true;
+        .map_err(|e| format!("DNS resolution failed for '{}': {}", parsed.host, e))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!("DNS resolution returned no addresses for '{}'", parsed.host));
+    }
+    for sock in &resolved {
         if is_blocked_ip(sock.ip()) {
             return Err(format!(
                 "SSRF blocked: {} resolved to private/blocked IP {}",
@@ -444,17 +446,31 @@ pub fn safe_fetch(url: &str) -> Result<String, String> {
             ));
         }
     }
-    if !saw_any {
-        return Err(format!("DNS resolution returned no addresses for '{}'", parsed.host));
-    }
 
     const MAX_SAFE_FETCH_BYTES: u64 = 4 * 1024 * 1024;
-    let resp = crate::http_pool::shared_blocking_no_redirect_client()
-        .get(url)
+    let url_owned = url.to_string();
+    let host_owned = parsed.host.clone();
+    // 검증된 주소 목록으로 DNS 를 고정해 TOCTOU 재바인딩을 막고, Tokio 스레드 패닉을 피하려 OS 스레드에서 실행.
+    let mut builder = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
-        .header("User-Agent", "connect-code/1.0")
-        .send()
-        .map_err(|e| format!("HTTP fetch failed for '{}': {}", url, e))?;
+        .resolve_to_addrs(&host_owned, &resolved);
+    let stripped_dot = host_owned.trim_end_matches('.');
+    if stripped_dot != host_owned && !stripped_dot.is_empty() {
+        builder = builder.resolve_to_addrs(stripped_dot, &resolved);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("HTTP client error for '{}': {e}", url_owned))?;
+    let resp = std::thread::spawn(move || {
+        client
+            .get(&url_owned)
+            .header("User-Agent", "connect-code/1.0")
+            .send()
+    })
+    .join()
+    .map_err(|_| "HTTP fetch worker panicked".to_string())?
+    .map_err(|e| format!("HTTP fetch failed for '{}': {}", url, e))?;
     if resp.status().is_redirection() {
         return Err(format!(
             "SSRF blocked: redirects are not followed ({})",

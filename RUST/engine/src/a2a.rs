@@ -2010,6 +2010,26 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
     }
 }
 
+fn decode_path_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
 async fn handle_http_conn(
     mut stream: TcpStream,
     bound_port: u16,
@@ -2170,14 +2190,15 @@ async fn handle_http_conn(
         return write_json_response(&mut stream, 200, "OK", &json!(card)).await;
     }
 
-    if method == "GET" && path.starts_with("/agents/") && path.ends_with(WELL_KNOWN_AGENT_CARD_PATH) {
-        let mid = path
-            .trim_start_matches("/agents/")
-            .trim_end_matches(WELL_KNOWN_AGENT_CARD_PATH);
+    if let Some(mid) = (method == "GET")
+        .then(|| path.strip_prefix("/agents/")?.strip_suffix(WELL_KNOWN_AGENT_CARD_PATH))
+        .flatten()
+    {
+        let mid = decode_path_segment(mid);
         let found = cards
             .lock()
             .ok()
-            .and_then(|map| map.get(mid).cloned());
+            .and_then(|map| map.get(&mid).cloned());
         return match found {
             Some(card) => write_json_response(&mut stream, 200, "OK", &json!(card)).await,
             None => write_json_response(&mut stream, 404, "Not Found", &json!({ "error": "agent card not found" })).await,
@@ -2189,19 +2210,20 @@ async fn handle_http_conn(
         return write_json_response(&mut stream, 200, "OK", &json!(list)).await;
     }
 
-    if method == "GET" && path.starts_with("/tasks/") {
-        let tid = path.trim_start_matches("/tasks/");
-        return match store.get_task(tid, None) {
+    if let Some(raw_tid) = (method == "GET").then(|| path.strip_prefix("/tasks/")).flatten() {
+        let tid = decode_path_segment(raw_tid);
+        return match store.get_task(&tid, None) {
             Some(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
             None => write_json_response(&mut stream, 404, "Not Found", &json!({ "error": "task not found" })).await,
         };
     }
 
-    if method == "POST" && path.starts_with("/tasks/") && path.ends_with(":cancel") {
-        let tid = path
-            .trim_start_matches("/tasks/")
-            .trim_end_matches(":cancel");
-        return match store.cancel_task(tid) {
+    if let Some(raw_tid) = (method == "POST")
+        .then(|| path.strip_prefix("/tasks/")?.strip_suffix(":cancel"))
+        .flatten()
+    {
+        let tid = decode_path_segment(raw_tid);
+        return match store.cancel_task(&tid) {
             Ok(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
             Err(e) => write_json_response(&mut stream, 409, "Conflict", &json!({ "error": e })).await,
         };
@@ -2215,16 +2237,19 @@ async fn handle_http_conn(
                 let list = store.list_tasks(&ListTasksRequest::default());
                 return write_json_response(&mut stream, 200, "OK", &json!(list)).await;
             }
-            if method == "GET" && tail.starts_with("tasks/") {
-                let tid = tail.trim_start_matches("tasks/");
-                return match store.get_task(tid, None) {
+            if let Some(raw_tid) = (method == "GET").then(|| tail.strip_prefix("tasks/")).flatten() {
+                let tid = decode_path_segment(raw_tid);
+                return match store.get_task(&tid, None) {
                     Some(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
                     None => write_json_response(&mut stream, 404, "Not Found", &json!({ "error": "task not found" })).await,
                 };
             }
-            if method == "POST" && tail.starts_with("tasks/") && tail.ends_with(":cancel") {
-                let tid = tail.trim_start_matches("tasks/").trim_end_matches(":cancel");
-                return match store.cancel_task(tid) {
+            if let Some(raw_tid) = (method == "POST")
+                .then(|| tail.strip_prefix("tasks/")?.strip_suffix(":cancel"))
+                .flatten()
+            {
+                let tid = decode_path_segment(raw_tid);
+                return match store.cancel_task(&tid) {
                     Ok(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
                     Err(e) => write_json_response(&mut stream, 409, "Conflict", &json!({ "error": e })).await,
                 };
@@ -2245,11 +2270,11 @@ async fn handle_http_conn(
         };
     }
 
-    if method == "POST" && path.starts_with("/agents/") && path.ends_with("/message:send") {
-        let aid = path
-            .trim_start_matches("/agents/")
-            .trim_end_matches("/message:send")
-            .to_string();
+    if let Some(raw_aid) = (method == "POST")
+        .then(|| path.strip_prefix("/agents/")?.strip_suffix("/message:send"))
+        .flatten()
+    {
+        let aid = decode_path_segment(raw_aid);
         let Ok(req) = serde_json::from_slice::<SendMessageRequest>(body_slice) else {
             return write_json_response(&mut stream, 400, "Bad Request", &json!({ "error": "invalid SendMessageRequest" })).await;
         };
@@ -2263,11 +2288,9 @@ async fn handle_http_conn(
     }
 
     if method == "POST" && (path == "/" || path.starts_with("/agents/")) {
-        let agent_id = if path.starts_with("/agents/") {
-            Some(path.trim_start_matches("/agents/").trim_end_matches('/').to_string())
-        } else {
-            None
-        };
+        let agent_id = path
+            .strip_prefix("/agents/")
+            .map(|r| decode_path_segment(r.strip_suffix('/').unwrap_or(r)));
         // M-12: JSON-RPC 오류는 HTTP 200 + 오류 객체로 돌려주고, `id` 없는 요청(알림)은 본문 없이 204 로 답한다.
         let raw_json = serde_json::from_slice::<Value>(body_slice).ok();
         let is_notification = raw_json
@@ -3469,5 +3492,18 @@ mod tests {
         let bad = store.list_tasks(&ListTasksRequest { page_size: Some(3), page_token: Some("zz".into()), ..Default::default() });
         assert_eq!(bad.tasks.len(), 3);
         assert_eq!(bad.next_page_token, "3");
+    }
+
+    #[test]
+    fn f09_decode_path_segment_preserves_affixes_and_percent_encodes() {
+        assert_eq!(decode_path_segment("agent%20one"), "agent one");
+        assert_eq!(decode_path_segment("tasks-123"), "tasks-123");
+        assert_eq!(
+            "/agents/agent%20one/tasks/tasks-1:cancel"
+                .strip_prefix("/agents/")
+                .and_then(|r| r.split_once('/'))
+                .and_then(|(a, t)| Some((decode_path_segment(a), decode_path_segment(t.strip_prefix("tasks/")?.strip_suffix(":cancel")?)))),
+            Some(("agent one".to_string(), "tasks-1".to_string()))
+        );
     }
 }

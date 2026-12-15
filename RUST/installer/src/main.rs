@@ -602,6 +602,21 @@ where
     }
     swap.commit();
 
+    // F-15: 업그레이드 시 이전 매니페스트에만 있던 구버전 파일을 정리해 고아 파일·언인스톨 누락을 막는다.
+    let new_keys: std::collections::HashSet<String> = targets
+        .iter()
+        .map(|rel| rel_key(rel))
+        .chain(std::iter::once(rel_key(Path::new(MANIFEST_NAME))))
+        .collect();
+    for old_rel in &ours {
+        if !new_keys.contains(old_rel) {
+            let old_path = opts.install_dir.join(old_rel);
+            if old_path.is_file() {
+                let _ = remove_file_with_retry(&old_path, 4, 50);
+            }
+        }
+    }
+
     progress(80, "공용 사용자 폴더(Connect Code)를 초기화하는 중...");
     init_shared_user_folder(&opts.data_dir, !opts.custom_data_dir)?;
 
@@ -927,6 +942,58 @@ fn start_menu_dir() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
+fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "installer helper command timed out",
+                ));
+            }
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: out_handle.join().unwrap_or_default(),
+        stderr: err_handle.join().unwrap_or_default(),
+    })
+}
+
+#[cfg(windows)]
 fn ps_create_lnk(lnk: &Path, target: &Path, args: &str, workdir: &Path) -> Result<(), String> {
     if let Some(p) = lnk.parent() {
         fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -944,9 +1011,8 @@ fn ps_create_lnk(lnk: &Path, target: &Path, args: &str, workdir: &Path) -> Resul
         .env("CC_TARGET", target)
         .env("CC_ARGS", args)
         .env("CC_WORKDIR", workdir);
-    let out = cmd
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .output()
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]);
+    let out = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(30))
         .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
@@ -1005,8 +1071,8 @@ fn shortcut_belongs_to(lnk: &Path, dir: &Path) -> bool {
     let mut cmd = std::process::Command::new(system_powershell_exe());
     hide_console(&mut cmd);
     cmd.env("CC_LNK", lnk);
-    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .output()
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]);
+    run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(15))
         .map(|out| out.status.success() && points_into(&String::from_utf8_lossy(&out.stdout), dir))
         .unwrap_or(false)
 }
@@ -1038,7 +1104,9 @@ fn remove_start_menu_shortcuts(install_dir: &Path) {
 fn run_reg(args: &[&str]) -> Result<(), String> {
     let mut cmd = std::process::Command::new(system_reg_exe());
     hide_console(&mut cmd);
-    let out = cmd.args(args).output().map_err(|e| e.to_string())?;
+    cmd.args(args);
+    let out = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(15))
+        .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
@@ -1079,9 +1147,8 @@ fn register_uninstall_entry(install_dir: &Path) -> Result<(), String> {
 fn remove_uninstall_entry(install_dir: &Path) {
     let mut cmd = std::process::Command::new(system_reg_exe());
     hide_console(&mut cmd);
-    let registered_here = cmd
-        .args(["query", UNINSTALL_REG_KEY, "/v", "InstallLocation"])
-        .output()
+    cmd.args(["query", UNINSTALL_REG_KEY, "/v", "InstallLocation"]);
+    let registered_here = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(15))
         .ok()
         .and_then(|out| String::from_utf8_lossy(&out.stdout).split("REG_SZ").nth(1).map(str::to_string))
         // 비ASCII 경로는 reg.exe 출력 코드 페이지 때문에 비교할 수 없다 — 그때는 남기지 않는 쪽(지움)이 종전 동작이다.
@@ -1115,7 +1182,8 @@ pub fn detect_webview2_version() -> Option<String> {
     for key in keys {
         let mut cmd = std::process::Command::new(system_reg_exe());
         hide_console(&mut cmd);
-        if let Ok(out) = cmd.args(["query", key, "/v", "pv"]).output() {
+        cmd.args(["query", key, "/v", "pv"]);
+        if let Ok(out) = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(10)) {
             if out.status.success() {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 for line in txt.lines() {
@@ -2438,6 +2506,52 @@ mod tests {
         fs::write(&un, b"u").unwrap();
         assert_eq!(resolve_uninstall_target_with_exe(&def, false, Some(&un)), app);
         assert_eq!(resolve_uninstall_target_with_exe(&def, true, Some(&un)), def);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f15_upgrade_removes_obsolete_files_from_previous_manifest() {
+        let root = tmp_dir("f15-upgrade-clean");
+        let dir = root.join("app");
+        let data = root.join("data");
+        fs::create_dir_all(&dir).unwrap();
+        let make_zip = |path: &Path, files: &[(&str, &[u8])]| {
+            let f = File::create(path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::FileOptions::default();
+            for (name, body) in files {
+                z.start_file(*name, opts).unwrap();
+                std::io::Write::write_all(&mut z, body).unwrap();
+            }
+            z.finish().unwrap();
+        };
+        let z1 = root.join("v1.zip");
+        let z2 = root.join("v2.zip");
+        make_zip(&z1, &[("app.exe", b"v1"), ("legacy.dll", b"old")]);
+        make_zip(&z2, &[("app.exe", b"v2")]);
+        let mut opts = InstallOptions {
+            action: Action::SilentInstall,
+            install_dir: dir.clone(),
+            data_dir: data.clone(),
+            create_desktop_shortcut: false,
+            create_start_menu_shortcut: false,
+            register_uninstall: false,
+            launch_after_install: false,
+            custom_data_dir: true,
+            explicit_dir: true,
+        };
+        let z1_bytes = fs::read(&z1).unwrap();
+        install_from_zip_bytes(&z1_bytes, None, &opts, |_p, _m| {}).unwrap();
+        assert!(dir.join("legacy.dll").is_file());
+
+        let z2_bytes = fs::read(&z2).unwrap();
+        install_from_zip_bytes(&z2_bytes, None, &opts, |_p, _m| {}).unwrap();
+        assert_eq!(fs::read(dir.join("app.exe")).unwrap(), b"v2");
+        assert!(!dir.join("legacy.dll").exists(), "obsolete file from v1 must be cleaned on upgrade");
+
+        opts.action = Action::Uninstall { silent: true };
+        uninstall_dir(&opts, |_p, _m| {}).unwrap();
+        assert!(!dir.join("app.exe").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

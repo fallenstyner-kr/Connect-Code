@@ -79,31 +79,47 @@ impl ArtifactRepository {
         }
     }
 
+    fn safe_path(&self, id: &str) -> Result<std::path::PathBuf, String> {
+        if id.is_empty()
+            || id.contains('/')
+            || id.contains('\\')
+            || id.contains(':')
+            || id.contains("..")
+            || id.chars().any(|c| c.is_control())
+        {
+            return Err(format!("Invalid artifact id: {id}"));
+        }
+        let mut comps = std::path::Path::new(id).components();
+        if !matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None)) {
+            return Err(format!("Invalid artifact id: {id}"));
+        }
+        Ok(self.artifacts_dir.join(id))
+    }
+
     /// 아티팩트 저장 — id 로 파일 저장.
     pub fn put(&self, id: &str, content: &str) -> Result<(), String> {
+        let path = self.safe_path(id)?;
         std::fs::create_dir_all(&self.artifacts_dir)
             .map_err(|e| format!("Failed to create artifacts dir: {}", e))?;
-        let path = self.artifacts_dir.join(id);
         std::fs::write(&path, content)
             .map_err(|e| format!("Failed to write artifact '{}': {}", id, e))
     }
 
     /// 아티팩트 조회.
     pub fn get(&self, id: &str) -> Result<String, String> {
-        let path = self.artifacts_dir.join(id);
+        let path = self.safe_path(id)?;
         std::fs::read_to_string(&path)
             .map_err(|e| format!("Failed to read artifact '{}': {}", id, e))
     }
 
     /// 아티팩트 존재 확인.
     pub fn exists(&self, id: &str) -> bool {
-        let path = self.artifacts_dir.join(id);
-        path.exists()
+        self.safe_path(id).is_ok_and(|path| path.exists())
     }
 
     /// 아티팩트 삭제.
     pub fn delete(&self, id: &str) -> Result<(), String> {
-        let path = self.artifacts_dir.join(id);
+        let path = self.safe_path(id)?;
         std::fs::remove_file(&path)
             .map_err(|e| format!("Failed to delete artifact '{}': {}", id, e))
     }
@@ -300,6 +316,25 @@ mod tests {
         let ids = repo.list().unwrap();
         assert_eq!(ids.len(), 2);
         assert_eq!(repo.count().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f01_artifact_repository_rejects_traversal_and_absolute_ids() {
+        let dir = std::env::temp_dir().join(format!("connect-art-sec-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "TOP_SECRET").unwrap();
+        let repo = ArtifactRepository::open(&dir);
+        for bad in ["", ".", "..", "../secret.txt", "sub/a", "sub\\a", "C:\\secret.txt", "/etc/passwd"] {
+            assert!(repo.get(bad).is_err(), "get must reject {bad:?}");
+            assert!(repo.put(bad, "x").is_err(), "put must reject {bad:?}");
+            assert!(!repo.exists(bad), "exists must reject {bad:?}");
+            assert!(repo.delete(bad).is_err(), "delete must reject {bad:?}");
+        }
+        assert!(repo.get(&secret.to_string_lossy()).is_err());
+        repo.put("art-read_file-123", "safe").unwrap();
+        assert_eq!(repo.get("art-read_file-123").unwrap(), "safe");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

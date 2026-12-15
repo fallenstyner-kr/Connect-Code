@@ -446,23 +446,32 @@ impl ContextCompactor {
             .map(|(i, m)| {
                 if m["role"] == "tool" && i != last_tool_idx {
                     let content = m["content"].as_str().unwrap_or("").to_string();
-                    if content.len() > self.config.max_tool_result_chars {
-                        let mut out = m.clone();
-                        let head: String = content.chars().take(1000).collect();
+                    let char_count = content.chars().count();
+                    let cap = self.config.max_tool_result_chars;
+                    if char_count > cap {
+                        let head_n = 1000.min((cap * 2 / 3).max(1));
+                        let tail_n = 500.min((cap / 3).max(1));
+                        let head: String = content.chars().take(head_n).collect();
                         let tail: String = content
                             .chars()
                             .rev()
-                            .take(500)
+                            .take(tail_n)
                             .collect::<Vec<_>>()
                             .into_iter()
                             .rev()
                             .collect();
-                        out["content"] = Value::String(format!(
+                        let shrunk = format!(
                             "{head}…[압축: {}자→{}자]…{tail}",
-                            content.len(),
-                            head.len() + tail.len()
-                        ));
-                        out
+                            char_count,
+                            head.chars().count() + tail.chars().count()
+                        );
+                        if shrunk.chars().count() < char_count {
+                            let mut out = m.clone();
+                            out["content"] = Value::String(shrunk);
+                            out
+                        } else {
+                            m.clone()
+                        }
                     } else {
                         m.clone()
                     }
@@ -524,24 +533,32 @@ impl ContextCompactor {
                     continue;
                 }
                 let content = m["content"].as_str().unwrap_or("").to_string();
-                if content.len() <= self.config.max_tool_result_chars || is_artifact_stub(&content) {
+                let char_count = content.chars().count();
+                let cap = self.config.max_tool_result_chars;
+                if char_count <= cap || is_artifact_stub(&content) {
                     continue;
                 }
                 let before_tok = count_value_tokens(m) + 4;
-                let head: String = content.chars().take(1000).collect();
+                let head_n = 1000.min((cap * 2 / 3).max(1));
+                let tail_n = 500.min((cap / 3).max(1));
+                let head: String = content.chars().take(head_n).collect();
                 let tail: String = content
                     .chars()
                     .rev()
-                    .take(500)
+                    .take(tail_n)
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
                     .collect();
-                m["content"] = Value::String(format!(
+                let shrunk = format!(
                     "{head}…[압축: {}자→{}자]…{tail}",
-                    content.len(),
-                    head.len() + tail.len()
-                ));
+                    char_count,
+                    head.chars().count() + tail.chars().count()
+                );
+                if shrunk.chars().count() >= char_count {
+                    continue;
+                }
+                m["content"] = Value::String(shrunk);
                 let after_tok = count_value_tokens(m) + 4;
                 total = total.saturating_sub(before_tok).saturating_add(after_tok);
                 changed = true;
@@ -2865,5 +2882,35 @@ mod tests {
         assert_eq!(compacted.len(), 2, "must not break role alternation by appending a second user turn");
         assert!(compacted[1]["content"].as_str().unwrap().contains("Post-Compact Recent Working Files"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f05_cjk_tool_result_compaction_uses_char_count_and_never_expands() {
+        let comp = ContextCompactor::new(CompactConfig {
+            budget_tokens: 1,
+            max_tool_result_chars: 1800,
+            ..CompactConfig::default()
+        });
+        // 한글 1000자(3000바이트)는 글자 수 기준 상한(1800) 이하이고 head/tail(1500)보다 짧아 팽창하지 않는다.
+        let cjk_1000 = "가".repeat(1000);
+        let msgs = vec![
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "tool", "tool_call_id": "t1", "content": cjk_1000 }),
+            json!({ "role": "tool", "tool_call_id": "t2", "content": "latest" }),
+        ];
+        let shrunk = comp.compact(&msgs);
+        assert_eq!(shrunk[1]["content"].as_str().unwrap().chars().count(), 1000);
+
+        // 한글 3000자는 정상적으로 축소되고 3000자→1500자로 기록된다.
+        let cjk_3000 = "나".repeat(3000);
+        let msgs2 = vec![
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "tool", "tool_call_id": "t1", "content": cjk_3000 }),
+            json!({ "role": "tool", "tool_call_id": "t2", "content": "latest" }),
+        ];
+        let shrunk2 = comp.compact(&msgs2);
+        let out = shrunk2[1]["content"].as_str().unwrap();
+        assert!(out.contains("3000자→1500자"), "{out}");
+        assert!(out.chars().count() < 1600, "{}", out.chars().count());
     }
 }

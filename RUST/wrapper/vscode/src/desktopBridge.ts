@@ -42,9 +42,14 @@ class DesktopBridge implements vscode.WebviewViewProvider, vscode.Disposable {
       const message = raw as { __ipc?: unknown };
       if (typeof message?.__ipc !== "string") return;
       this.host?.stdin.write(`${message.__ipc.replace(/[\r\n]+/g, " ")}\n`);
-      if (!this.pageReady && message.__ipc.includes('"ready"')) {
-        this.pageReady = true;
-        for (const script of this.waiting.splice(0)) this.evaluate(script);
+      if (!this.pageReady) {
+        try {
+          const parsed = JSON.parse(message.__ipc) as { type?: unknown };
+          if (parsed?.type === "ready") {
+            this.pageReady = true;
+            for (const script of this.waiting.splice(0)) this.evaluate(script);
+          }
+        } catch { /* 비JSON 또는 ready 외 메시지 */ }
       }
     });
     this.start();
@@ -62,7 +67,14 @@ class DesktopBridge implements vscode.WebviewViewProvider, vscode.Disposable {
     host.stdin.on("error", () => undefined); // 호스트가 먼저 끝난 경우 — exit 처리가 알린다.
     host.stderr.setEncoding("utf8").on("data", (chunk) => this.output.append(chunk));
     readline.createInterface({ input: host.stdout }).on("line", (line) => this.receive(host, line));
-    host.on("error", (error) => this.output.appendLine(`[bridge] ${error.message}`));
+    host.on("error", (error) => {
+      this.output.appendLine(`[bridge] ${error.message}`);
+      if (this.host !== host) return;
+      this.host = undefined;
+      void vscode.window
+        .showErrorMessage(`Connect Code 호스트 시작에 실패했습니다 (${error.message}).`, "다시 시작")
+        .then((choice) => choice && this.start());
+    });
     host.once("exit", (code: number | null) => {
       if (this.host !== host) return; // 우리가 끝낸 것
       this.host = undefined;
@@ -97,18 +109,23 @@ class DesktopBridge implements vscode.WebviewViewProvider, vscode.Disposable {
     else this.waiting.push(script);
   }
 
-  stop(): void {
+  stop(immediate = false): void {
     const host = this.host;
     if (!host) return;
     this.host = undefined;
     // stdin 을 닫으면 호스트가 데스크톱 창 닫기와 같은 정리를 하고 끝난다.
     host.stdin.end();
+    if (immediate) {
+      host.kill();
+      return;
+    }
     const kill = setTimeout(() => host.kill(), 4000);
+    kill.unref?.();
     host.once("exit", () => clearTimeout(kill));
   }
 
   dispose(): void {
-    this.stop();
+    this.stop(true);
   }
 }
 

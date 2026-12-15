@@ -399,26 +399,85 @@ pub fn path_to_uri(p: &Path) -> String {
 
 // ---------------------------------------------------------------- 전역 어댑터
 
-/// 전역 LSP 어댑터 — 첫 도구 호출에 `rust-analyzer` 를 시작한다.
-/// 서버가 없으면 `None`(도구는 graceful degradation).
-fn global_adapter() -> &'static Arc<Mutex<Option<LspAdapter>>> {
-    static ADAPTER: OnceLock<Arc<Mutex<Option<LspAdapter>>>> = OnceLock::new();
+fn decode_percent_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = if let Some(after) = uri.strip_prefix("file://localhost/") {
+        format!("/{after}")
+    } else if let Some(after) = uri.strip_prefix("file://") {
+        after.to_string()
+    } else {
+        return Some(PathBuf::from(uri));
+    };
+    let decoded = decode_percent_utf8(&rest);
+    #[cfg(windows)]
+    let normalized = {
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = decoded;
+    Some(PathBuf::from(normalized))
+}
+
+fn utf16_col_to_byte_offset(line: &str, utf16_col: usize) -> usize {
+    let mut units = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if units >= utf16_col {
+            return byte_idx;
+        }
+        units += ch.len_utf16();
+    }
+    line.len()
+}
+
+/// 전역 LSP 어댑터 — 첫 도구 호출에 `rust-analyzer` 를 시작한다. 작업 폴더가 바뀌면 새 루트로 다시 띄운다.
+fn global_adapter() -> &'static Arc<Mutex<Option<(PathBuf, LspAdapter)>>> {
+    static ADAPTER: OnceLock<Arc<Mutex<Option<(PathBuf, LspAdapter)>>>> = OnceLock::new();
     ADAPTER.get_or_init(|| Arc::new(Mutex::new(None)))
 }
 
-/// `cwd` 에서 전역 어댑터를 확보한다(없으면 `rust-analyzer` spawn).
+/// `cwd` 에서 전역 어댑터를 확보한다(없거나 작업 폴더가 바뀌면 `rust-analyzer` spawn).
 fn with_adapter<F>(cwd: &Path, f: F) -> Result<Value, String>
 where
     F: FnOnce(&LspAdapter) -> Result<Value, String>,
 {
+    let want_root = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let guard = global_adapter();
     let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
-    let dead = g
-        .as_ref()
-        .and_then(|a| a.child.lock().ok())
-        .and_then(|mut c| c.as_mut().and_then(|ch| ch.try_wait().ok().flatten()))
-        .is_some();
-    if dead {
+    let mismatch_or_dead = g.as_ref().is_some_and(|(root, a)| {
+        if root != &want_root {
+            return true;
+        }
+        a.child
+            .lock()
+            .ok()
+            .and_then(|mut c| c.as_mut().and_then(|ch| ch.try_wait().ok().flatten()))
+            .is_some()
+    });
+    if mismatch_or_dead {
         g.take();
     }
     if g.is_none() {
@@ -433,7 +492,7 @@ where
                 if dead_now {
                     return Err(a.exit_message());
                 }
-                g.replace(a);
+                g.replace((want_root, a));
             }
             Err(e) => {
                 return Err(format!(
@@ -442,7 +501,7 @@ where
             }
         }
     }
-    f(g.as_ref().unwrap())
+    f(&g.as_ref().unwrap().1)
 }
 
 /// LSP 서버(`rust-analyzer`)가 PATH 에 있는가 — 도구 노출 판정용 (plan/09 D-2).
@@ -502,64 +561,82 @@ fn line_start_byte_offsets(content: &str) -> Vec<usize> {
 /// 위에서 뒤(나중 줄)에서부터 차례로 치환해 전부 남긴다 — 아직 처리하지 않은(앞쪽)
 /// 오프셋은 뒤쪽 치환으로 흔들리지 않으므로 다시 계산할 필요가 없다. `lines()`/`join`
 /// 재구성도 걷어내 CRLF 줄바꿈이 파일 전체에서 LF 로 뒤바뀌는 일도 없앴다.
+fn apply_edits_for_uri(
+    uri: &str,
+    edits: &[Value],
+    cwd: &Path,
+    undo: &mut Option<&mut crate::undo::UndoManager>,
+    changed: &mut Vec<String>,
+) {
+    let Some(path) = uri_to_path(uri) else { return };
+    if !crate::workspace_guard::is_within_workspace(cwd, &path) {
+        return;
+    }
+    let mut buf = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let line_starts = line_start_byte_offsets(&buf);
+    let mut sorted: Vec<&Value> = edits.iter().collect();
+    sorted.sort_by(|a, b| {
+        let bl = b["range"]["start"]["line"].as_u64().unwrap_or(0);
+        let al = a["range"]["start"]["line"].as_u64().unwrap_or(0);
+        bl.cmp(&al).then_with(|| {
+            let bc = b["range"]["start"]["character"].as_u64().unwrap_or(0);
+            let ac = a["range"]["start"]["character"].as_u64().unwrap_or(0);
+            bc.cmp(&ac)
+        })
+    });
+    let rel = relative_path_str(&path, cwd);
+    if let Some(u) = undo.as_deref_mut() {
+        u.record_before(&rel);
+    }
+    let mut any_applied = false;
+    for e in sorted {
+        let sl = e["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
+        let sc = e["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
+        let el = e["range"]["end"]["line"].as_u64().unwrap_or(0) as usize;
+        let ec = e["range"]["end"]["character"].as_u64().unwrap_or(0) as usize;
+        let (Some(&line_start_s), Some(&line_start_e)) = (line_starts.get(sl), line_starts.get(el)) else {
+            continue;
+        };
+        let line_end_s = line_starts.get(sl + 1).copied().unwrap_or(buf.len());
+        let line_end_e = line_starts.get(el + 1).copied().unwrap_or(buf.len());
+        let start = line_start_s + utf16_col_to_byte_offset(&buf[line_start_s..line_end_s], sc);
+        let end = line_start_e + utf16_col_to_byte_offset(&buf[line_start_e..line_end_e], ec);
+        let text = e["newText"].as_str().unwrap_or("");
+        if start <= end
+            && end <= buf.len()
+            && buf.is_char_boundary(start)
+            && buf.is_char_boundary(end)
+        {
+            buf.replace_range(start..end, text);
+            any_applied = true;
+        }
+    }
+    if any_applied && std::fs::write(&path, &buf).is_ok() {
+        changed.push(uri.to_string());
+        if let Some(u) = undo.as_deref_mut() {
+            u.record_after(&rel);
+        }
+    } else if let Some(u) = undo.as_deref_mut() {
+        u.discard_file_if_unchanged(&rel);
+    }
+}
+
 fn apply_workspace_edit(edit: &Value, cwd: &Path, mut undo: Option<&mut crate::undo::UndoManager>) -> Vec<String> {
     let mut changed = Vec::new();
     if let Some(changes) = edit["changes"].as_object() {
         for (uri, edits) in changes {
-            let p = uri
-                .strip_prefix("file:///")
-                .or_else(|| uri.strip_prefix("file://"))
-                .unwrap_or(uri);
-            let path = PathBuf::from(p);
-            let mut buf = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let line_starts = line_start_byte_offsets(&buf);
-            let mut sorted: Vec<&Value> = edits.as_array().map(|a| a.iter().collect()).unwrap_or_default();
-            // 위치 내림차순(줄 → 칸) — 뒤쪽 변경을 먼저 적용해 아직 처리하지 않은 앞쪽
-            // 오프셋이 흔들리지 않게 한다.
-            sorted.sort_by(|a, b| {
-                let bl = b["range"]["start"]["line"].as_u64().unwrap_or(0);
-                let al = a["range"]["start"]["line"].as_u64().unwrap_or(0);
-                bl.cmp(&al).then_with(|| {
-                    let bc = b["range"]["start"]["character"].as_u64().unwrap_or(0);
-                    let ac = a["range"]["start"]["character"].as_u64().unwrap_or(0);
-                    bc.cmp(&ac)
-                })
-            });
-            let rel = relative_path_str(&path, cwd);
-            if let Some(u) = undo.as_deref_mut() {
-                u.record_before(&rel);
+            if let Some(arr) = edits.as_array() {
+                apply_edits_for_uri(uri, arr, cwd, &mut undo, &mut changed);
             }
-            let mut any_applied = false;
-            for e in sorted {
-                let sl = e["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
-                let sc = e["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
-                let el = e["range"]["end"]["line"].as_u64().unwrap_or(0) as usize;
-                let ec = e["range"]["end"]["character"].as_u64().unwrap_or(0) as usize;
-                let (Some(&line_start_s), Some(&line_start_e)) = (line_starts.get(sl), line_starts.get(el)) else {
-                    continue;
-                };
-                let start = line_start_s + sc;
-                let end = line_start_e + ec;
-                let text = e["newText"].as_str().unwrap_or("");
-                if start <= end
-                    && end <= buf.len()
-                    && buf.is_char_boundary(start)
-                    && buf.is_char_boundary(end)
-                {
-                    buf.replace_range(start..end, text);
-                    any_applied = true;
-                }
-            }
-            if any_applied && std::fs::write(&path, &buf).is_ok() {
-                changed.push(uri.clone());
-                if let Some(u) = undo.as_deref_mut() {
-                    u.record_after(&rel);
-                }
-            } else if let Some(u) = undo.as_deref_mut() {
-                u.discard_file_if_unchanged(&rel);
+        }
+    }
+    if let Some(doc_changes) = edit["documentChanges"].as_array() {
+        for dc in doc_changes {
+            if let (Some(uri), Some(arr)) = (dc["textDocument"]["uri"].as_str(), dc["edits"].as_array()) {
+                apply_edits_for_uri(uri, arr, cwd, &mut undo, &mut changed);
             }
         }
     }
@@ -1057,5 +1134,43 @@ while ($true) {
         drop(open);
         a.shutdown();
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn f10_workspace_edit_handles_utf16_percent_uri_document_changes_and_boundary() {
+        let root = std::env::temp_dir().join(format!("connect-lsp-f10-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("my dir");
+        let outside = root.join("outside.rs");
+        std::fs::create_dir_all(&ws).unwrap();
+        let rs = ws.join("a b.rs");
+        // "한글" 은 UTF-8 6바이트, UTF-16 2코드단위 -> `old` 시작 UTF-16 col = 7 ("// 한글 " = 3 + 2 + 1? "// "(3) + "한글"(2) + " let "(5) = 10).
+        std::fs::write(&rs, "// 한글 let old = 1;\n").unwrap();
+        std::fs::write(&outside, "let secret = 1;\n").unwrap();
+
+        let encoded_uri = path_to_uri(&rs).replace("a b.rs", "a%20b.rs");
+        let outside_uri = path_to_uri(&outside);
+        let edit = json!({
+            "documentChanges": [
+                {
+                    "textDocument": { "uri": encoded_uri },
+                    "edits": [{
+                        "range": { "start": { "line": 0, "character": 10 }, "end": { "line": 0, "character": 13 } },
+                        "newText": "new_name"
+                    }]
+                },
+                {
+                    "textDocument": { "uri": outside_uri },
+                    "edits": [{
+                        "range": { "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 10 } },
+                        "newText": "pwned"
+                    }]
+                }
+            ]
+        });
+        let changed = apply_workspace_edit(&edit, &ws, None);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(std::fs::read_to_string(&rs).unwrap(), "// 한글 let new_name = 1;\n");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "let secret = 1;\n");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

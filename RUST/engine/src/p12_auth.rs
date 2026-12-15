@@ -366,64 +366,77 @@ impl OAuthFlow {
             .map_err(|e| format!("callback server bind failed on {addr}: {e}"))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        // nonblocking poll — deadline 까지 callback 요청을 기다린다 (원본 timeoutMs 합성).
-        let (mut stream, _) = loop {
-            match listener.accept() {
-                Ok(pair) => break pair,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(format!("callback wait timed out after {timeout_secs}s"));
+        use std::io::{Read, Write};
+        let (code, state_verified) = loop {
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(format!("callback wait timed out after {timeout_secs}s"));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    Err(e) => return Err(format!("callback wait failed: {e}")),
                 }
-                Err(e) => return Err(format!("callback wait failed: {e}")),
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let Ok(n) = stream.read(&mut buf) else { continue };
+            if n == 0 {
+                continue;
+            }
+            let request = String::from_utf8_lossy(&buf[..n]);
+            // 요청 라인: "GET /callback?code=...&state=... HTTP/1.1".
+            let path = request
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("");
+            let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let pairs = form_pairs(query);
+            let has_code_or_error = pairs.iter().any(|(k, _)| k == "code" || k == "error");
+            if !has_code_or_error {
+                // 브라우저 favicon/preconnect 요청은 버리고 본 callback 을 계속 기다린다.
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                continue;
+            }
+            if let Some(expected) = expected_state.filter(|s| !s.is_empty()) {
+                let got = pairs
+                    .iter()
+                    .find(|(k, _)| k == "state")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                let eq = {
+                    let a = got.as_bytes();
+                    let b = expected.as_bytes();
+                    let len_eq = a.len() == b.len();
+                    let max_len = a.len().max(b.len());
+                    let mut diff = 0u8;
+                    for i in 0..max_len {
+                        let ab = if i < a.len() { a[i] } else { 0 };
+                        let bb = if i < b.len() { b[i] } else { 0 };
+                        diff |= ab ^ bb;
+                    }
+                    len_eq && diff == 0
+                };
+                if !eq {
+                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\ninvalid oauth state\n");
+                    return Err("callback state mismatch".to_string());
+                }
+            }
+            if let Some((_, err)) = pairs.iter().find(|(k, _)| k == "error") {
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\noauth error\n");
+                return Err(format!("oauth callback error: {err}"));
+            }
+            if let Some(code) = pairs.into_iter().find(|(k, _)| k == "code").map(|(_, v)| v) {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nyou can close this window\n");
+                break (code, true);
             }
         };
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-        use std::io::{Read, Write};
-        let mut buf = [0u8; 4096];
-        let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
-        let request = String::from_utf8_lossy(&buf[..n]);
-        // 요청 라인: "GET /callback?code=...&state=... HTTP/1.1".
-        let path = request
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .unwrap_or("");
-        let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
-        let pairs = form_pairs(query);
-        if let Some(expected) = expected_state.filter(|s| !s.is_empty()) {
-            let got = pairs
-                .iter()
-                .find(|(k, _)| k == "state")
-                .map(|(_, v)| v.as_str())
-                .unwrap_or("");
-            let eq = {
-                let a = got.as_bytes();
-                let b = expected.as_bytes();
-                let len_eq = a.len() == b.len();
-                let max_len = a.len().max(b.len());
-                let mut diff = 0u8;
-                for i in 0..max_len {
-                    let ab = if i < a.len() { a[i] } else { 0 };
-                    let bb = if i < b.len() { b[i] } else { 0 };
-                    diff |= ab ^ bb;
-                }
-                len_eq && diff == 0
-            };
-            if !eq {
-                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\ninvalid oauth state\n");
-                return Err("callback state mismatch".to_string());
-            }
-        }
-        let code = pairs
-            .into_iter()
-            .find(|(k, _)| k == "code")
-            .map(|(_, v)| v)
-            .ok_or("callback request has no code")?;
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nyou can close this window\n");
+        let _ = state_verified;
         Ok(code)
     }
 
@@ -657,17 +670,29 @@ pub fn default_open_browser(url: &str) -> Result<(), String> {
     } else {
         ("xdg-open".to_string(), vec![parsed.to_string()])
     };
-    let status = std::process::Command::new(&cmd)
+    let mut child = std::process::Command::new(&cmd)
         .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
+        .spawn()
         .map_err(|e| format!("cannot open browser ({cmd}): {e}"))?;
-    if !status.success() {
-        return Err(format!("browser open failed ({cmd})"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if !st.success() {
+                    return Err(format!("browser open failed ({cmd})"));
+                }
+                return Ok(());
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(format!("browser wait failed ({cmd}): {e}")),
+        }
     }
-    Ok(())
 }
 
 // ================================================================ PluginLoader (C13)
@@ -1762,6 +1787,33 @@ mod tests {
         let _ = stream.read(&mut buf); // 200 응답 (브라우저가 받는 것).
         let code = handle.join().unwrap().expect("callback");
         assert_eq!(code, "abc123");
+    }
+
+    #[test]
+    fn f11_oauth_callback_skips_favicon_and_verifies_state() {
+        let port = 45_832u16;
+        let flow = OAuthFlow::new(
+            "c",
+            "s",
+            "https://a.example/auth",
+            "https://t.example/token",
+            &format!("http://localhost:{port}/callback"),
+            &["email"],
+        );
+        let handle = std::thread::spawn(move || flow.wait_for_callback_with_state(10, Some("expected-state")));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        use std::io::{Read, Write};
+        if let Ok(mut fav) = std::net::TcpStream::connect(format!("127.0.0.1:{port}")) {
+            let _ = fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let mut b = [0u8; 128];
+            let _ = fav.read(&mut b);
+        }
+        let mut cb = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        cb.write_all(b"GET /callback?code=good99&state=expected-state HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut b = [0u8; 256];
+        let _ = cb.read(&mut b);
+        assert_eq!(handle.join().unwrap().unwrap(), "good99");
     }
 
     /// G-23 — 기본 fetcher 는 실제 HTTP 이다 (네트워크 없이 결정적으로: 존재하지 않는

@@ -158,7 +158,8 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
       // 그래서 이 실행의 id 를 여기서 한 번 만들고 번역한 이벤트와 summary 에 같이 싣는다 —
       // 인프로세스 런타임처럼 `event.runId === summary.runId` 가 되고, 실행마다 다르다.
       const runId = `${request.sessionId ?? "rust-proxy"}:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-      const promptFile = path.join(workspace, ".connect-code", `prompt-${request.sessionId ?? "run"}.json`);
+      const safeSession = (request.sessionId ?? "run").replace(/[^a-zA-Z0-9_-]/g, "_");
+      const promptFile = path.join(workspace, ".connect-code", `prompt-${safeSession}.json`);
       fs.mkdirSync(path.dirname(promptFile), { recursive: true });
       const attached = promptWithImageMarkers(request.prompt, request.promptImages);
       fs.writeFileSync(promptFile, attached.prompt);
@@ -245,31 +246,43 @@ export function createRustRuntimeProxy(options: RuntimeHostOptions): RustRuntime
         }
       });
 
+      let abortCleanup: (() => void) | undefined;
       if (request.abortSignal) {
         // SH-05(코드감사 2026-12-01): `addEventListener`만 걸면 (1) 이 코드에 닿기 전에
         // 이미 중단된 신호는 다시는 "abort" 이벤트를 내지 않아 영원히 못 보고, (2) 조종
         // 파일에 쓴 뒤에도 유예 시간 뒤 강제 종료가 없어 엔진이 행(hang)이면
         // `child.on("close")`가 영원히 안 온다.
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
         const onAbort = () => {
-          // 중단은 조종 파일 후 프로세스 종료 (계획 §2 그림).
           writeControl({ prompts: [{ text: " ", mode: "abort-redirect" }] });
-          setTimeout(() => {
-            if (!childExited) child.kill();
-          }, 2000);
+          if (!killTimer) {
+            killTimer = setTimeout(() => {
+              if (!childExited) child.kill();
+            }, 2000);
+            killTimer.unref?.();
+          }
         };
         if (request.abortSignal.aborted) {
           onAbort();
         } else {
-          request.abortSignal.addEventListener("abort", onAbort);
+          request.abortSignal.addEventListener("abort", onAbort, { once: true });
+          abortCleanup = () => {
+            request.abortSignal?.removeEventListener("abort", onAbort);
+            if (killTimer) clearTimeout(killTimer);
+          };
         }
       }
 
       drainStderr(child as never);
       // SX-2: 'error'(spawn 실패)만 나고 'close' 가 전혀 오지 않는 경우도 있으므로 둘 다에서 풀어준다.
-      await new Promise<void>((resolve) => {
-        child.on("close", () => resolve());
-        child.on("error", () => resolve());
-      });
+      try {
+        await new Promise<void>((resolve) => {
+          child.on("close", () => resolve());
+          child.on("error", () => resolve());
+        });
+      } finally {
+        abortCleanup?.();
+      }
       if (buffer.trim()) {
         try {
           const last = JSON.parse(buffer.trim()) as Record<string, unknown>;

@@ -337,6 +337,7 @@ pub async fn wait_inbox_event(control_file: &Path, fallback: std::time::Duration
     };
     let notified = notifier.notified();
     tokio::pin!(notified);
+    notified.as_mut().enable();
     // 등록 전에 이미 파일이 생겼을 수 있는 경합을 막기 위해 `notified` 핀 고정 뒤 한 번 확인.
     if !pending_message_files(control_file).is_empty() {
         return true;

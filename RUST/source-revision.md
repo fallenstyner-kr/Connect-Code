@@ -3704,3 +3704,16 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 
 - `plan/21` 결함 수정과 재확인, "OS 탐색기에서 열기" 수정, 메인 에이전트 스킬 경로 수정을 1.3.4 로 낸다.
 - 버전 문자열: `Cargo.toml`, VS Code `package.json` · `version.ts`, VS2022 `vsixmanifest` · `AssemblyInfo.cs` · `ConnectCodePackage.cs`.
+
+## 2026-12-15 — v1.3.4: 전체 기능 전수 점검 결함 19건 수정 (F-01..F-19)
+
+- **배경**: 전체 기능(엔진·도구·프로바이더·압축·A2A/서브에이전트·LSP·OAuth/SafeFetch·데스크톱·인스톨러·IDE 래퍼) 전수 점검에서 확인된 결함 19건(Bundle A~D)을 기존 인터페이스·스키마를 깨지 않는 범위에서 일괄 수정.
+- **주요 수정**:
+  - **Bundle A(경로·경계·메모리 상한)**: `ArtifactRepository::safe_path` 경로 조작 차단(`gate.rs`) · `apply_patch`/`apply_patch_preserving_mixed` `checked_add` 및 `lines.len()` 경계 검사(`tools.rs`) · OpenAI SSE `MAX_STREAM_TOOL_CALLS`(512) 및 `SseLineReader` `MAX_SSE_LINE_BYTES`(16 MiB) 상한(`provider.rs`) · `read_file_preview` 이미지 20 MiB 초과 사전 차단 및 비이미지 `Read::take(512 KiB + 1)` 제한(`desktop/src/main.rs`).
+  - **Bundle B(문자수·지문·설정·프로토콜 일치)**: `compact()`/`shrink_oldest_tool_results_to_watermark()` `chars().count()` 기준 비교·비례 head/tail 상한·비팽창 검사(`compact.rs`) · `try_read_file_streaming_slice` `"sha256:{:x}"` 지문 형식 통일 및 `visible_definitions_with_settings` `/optional/*/enabled` 폴백(`tools.rs`) · `resolve_server_for_probe` 상속 서브에이전트 점검 시 앱 서버 폴백(`agent_manager.rs`) · `a2a.rs` `strip_prefix`/`strip_suffix` + `decode_path_segment`.
+  - **Bundle C(LSP·SSRF·OAuth·Watcher)**: `lsp.rs` 작업공간 루트별 어댑터 교체·`uri_to_path` `%XX`/Unix-Windows 정규화·`utf16_col_to_byte_offset`·`documentChanges`·작업공간 경계 검사 · `safe_fetch` DNS 검증 IP `resolve_to_addrs` 고정 + OS 스레드 실행(`p10_tools.rs`) · `wait_for_callback_with_state` 비콜백 요청 404 루프 및 `default_open_browser` `spawn()`+10초 상한(`p12_auth.rs`) · `wait_inbox_event` `notified.as_mut().enable()`(`control.rs`).
+  - **Bundle D(데스크톱·인스톨러·VS Code 래퍼)**: `Cmd::OpenLink` 백그라운드 오프로딩(`LINK_DIALOG_OPEN` 가드) · `stream_event_type` JSON `"type"` 파싱 · 죽은 `onSecretSaved` `eval_call` 제거(`desktop/src/main.rs`) · `agent.skills.sort` 및 `cfg.routing_policy` 방어 초기화(`overlay_agent_manager.js`) · `install_from_zip_bytes` 구 매니페스트 잔여 파일 정리 및 `run_command_with_timeout`(`installer/src/main.rs`) · `DesktopBridge` JSON `ready` 파싱/`error` 복구/`unref`/`dispose`(`desktopBridge.ts`) · `RustRuntimeProxy` `sessionId` 파일명 정규화·`abortSignal` `{ once: true }`+해제·`killTimer.unref`(`RustRuntimeProxy.ts`).
+- **검증**:
+  - `cargo test --manifest-path RUST\Cargo.toml --workspace --no-fail-fast`: 전체 통과 (`connect-engine` lib 1,413 + bin 2 + `qa4_cli` 6 + `silence` 5 = 1,426 / `connect-desktop` 174 / `connect-difftool` 4+1+1 = 6 / `connect-harness` 15 / `connect-installer` 16 / `connect-vsixpack` 2 통과·1 ignored, 실패 0).
+  - `RUST/wrapper/vscode`: `tsc -p .` (exit 0) 및 `node --test out/test/desktopBridge.test.js out/test/rustRuntimeProxy.qa3.test.js out/test/planModeLock.qa35.test.js` 18 통과 · 0 실패.
+- **확인 안 함**: `dist/`·VSIX 패키징 재빌드, 실제 외부 OAuth/LLM/`rust-analyzer` 프로세스 연동, WebView2/VS 2022 GUI 수동 클릭.

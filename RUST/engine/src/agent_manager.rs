@@ -2357,6 +2357,20 @@ pub fn discover_local_agent_card(cfg: &AgentsConfig, agent_id: &str) -> Option<c
 /// `agents test <id>` 의 연결 확인 — RC5-15(실행 QA 5차): 원격 A2A 에이전트는 실제 실행과 같은
 /// 끝점(`a2a.endpoint_url` 의 Agent Card)을 확인한다. 예전엔 언제나 `server.base_url`(쓰이지 않는
 /// 기본 LLM 서버)을 확인해 엉뚱한 `[unreachable]` 을 냈다. 에이전트가 없으면 `None`.
+fn resolve_server_for_probe(
+    cfg: &AgentsConfig,
+    is_main: bool,
+    server: &AgentServerConfig,
+    settings: &Settings,
+) -> AgentServerConfig {
+    if !is_main && server.inherit_main {
+        let mut adopted = server.clone();
+        adopted.adopt_main_server(&cfg.main_agent.server, settings);
+        return adopted.with_app_server_if_unset(settings, true);
+    }
+    server.with_app_server_if_unset(settings, is_main)
+}
+
 /// 돌려주는 값: (성공, 출력 한 줄). `settings` 는 서버 주소를 비워 둔 메인 에이전트가 따르는 앱 서버다.
 pub async fn test_agent_connection(cfg: &AgentsConfig, id: &str, cwd: &Path, settings: &Settings) -> Option<(bool, String)> {
     let is_main = id == cfg.main_agent.id || id == "main";
@@ -2373,7 +2387,7 @@ pub async fn test_agent_connection(cfg: &AgentsConfig, id: &str, cwd: &Path, set
         let line = format!("[{status}] A2A {} — {} ({}ms)", a2a.endpoint_url.trim(), r.message, r.latency_ms);
         return Some((r.ok, line));
     }
-    let server = server.with_app_server_if_unset(settings, is_main);
+    let server = resolve_server_for_probe(cfg, is_main, &server, settings);
     let r = test_server_connection(&server, cwd).await;
     Some((r.ok, format!("[{}] {} ({}ms)", r.status, r.message, r.latency_ms)))
 }
@@ -2442,8 +2456,8 @@ pub async fn verify_agent_a2a(
         .await
     } else {
         // Local A2A agent: verify AgentCard synthesis + LLM server + configured MCP server names.
-        // 주소를 비워 둔 메인 에이전트는 앱 서버를 따른다 — 실행과 같은 서버를 점검한다.
-        let conn = test_server_connection(&srv_cfg.with_app_server_if_unset(settings, is_main), cwd).await;
+        // 주소를 비워 둔 메인 에이전트와 inherit_main 서브에이전트는 실행과 같은 서버를 점검한다.
+        let conn = test_server_connection(&resolve_server_for_probe(cfg, is_main, &srv_cfg, settings), cwd).await;
         let settings_val = load_settings_json_for_mcp();
         let mgr = crate::mcp::McpManager::from_settings_and_workspace(&settings_val, cwd);
         let missing_mcp: Vec<String> = mcp_bindings
@@ -7435,5 +7449,29 @@ while ($null -ne ($line = $reader.ReadLine())) {
         for d in [&root, &ws] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn f08_inherit_main_probe_uses_main_server_or_app_fallback() {
+        let mut cfg = AgentsConfig::default();
+        cfg.main_agent.server.base_url = "http://127.0.0.1:9001/v1".into();
+        cfg.main_agent.server.model_id = "main-custom".into();
+        let mut sub = SubAgentConfig::default();
+        sub.id = "sub_inh".into();
+        sub.server.inherit_main = true;
+        sub.server.base_url = "http://127.0.0.1:11434/v1".into();
+        sub.server.model_id = "stale-sub".into();
+        let mut settings = Settings::default();
+        settings.base_url = "http://127.0.0.1:8000/v1".into();
+        settings.model = "app-model".into();
+
+        let resolved = resolve_server_for_probe(&cfg, false, &sub.server, &settings);
+        assert_eq!(resolved.base_url, "http://127.0.0.1:9001/v1");
+        assert_eq!(resolved.model_id, "main-custom");
+
+        // 메인이 비어 있으면 앱 서버로 폴백한다.
+        cfg.main_agent.server.base_url.clear();
+        let resolved2 = resolve_server_for_probe(&cfg, false, &sub.server, &settings);
+        assert_eq!(resolved2.base_url, "http://127.0.0.1:8000/v1");
     }
 }

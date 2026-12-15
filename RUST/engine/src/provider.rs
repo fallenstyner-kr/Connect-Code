@@ -921,7 +921,13 @@ impl Provider {
                                 .as_str()
                                 .unwrap_or("");
                             // index 기준 조각 누적 (L-02 + plan/05 §3.1 O(N) 버퍼).
-                            let index = t["index"].as_u64().unwrap_or(0) as usize;
+                            let raw_index = t["index"].as_u64().unwrap_or(0);
+                            if raw_index >= MAX_STREAM_TOOL_CALLS as u64 {
+                                anyhow::bail!(
+                                    "tool call index {raw_index} exceeds stream limit ({MAX_STREAM_TOOL_CALLS})"
+                                );
+                            }
+                            let index = raw_index as usize;
                             // M-6: 새 index 가 처음 오면 그 앞 호출들의 인자는 다 모였다.
                             if index >= tool_calls.len() {
                                 for j in 0..tool_calls.len() {
@@ -1648,6 +1654,9 @@ fn ready_tool_call(
 }
 
 /// M-6: `tool_calls[i]` 가 확정되면 한 번만 `ToolCallReady` 를 보낸다.
+const MAX_STREAM_TOOL_CALLS: usize = 512;
+const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 fn send_ready_tool_call(
     tx: Option<&tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
     index: usize,
@@ -1658,7 +1667,7 @@ fn send_ready_tool_call(
     tools: &[Value],
 ) {
     let Some(tx) = tx else { return };
-    if index >= tool_calls.len() {
+    if index >= MAX_STREAM_TOOL_CALLS || index >= tool_calls.len() {
         return;
     }
     if sent.len() <= index {
@@ -1734,6 +1743,10 @@ impl<B: AsRef<[u8]>, S: futures_util::Stream<Item = anyhow::Result<B>>> SseLineR
             match self.stream.as_mut().next().await {
                 Some(Ok(bytes)) => {
                     self.maybe_compact();
+                    let next_len = self.buf.len().saturating_sub(self.cursor).saturating_add(bytes.as_ref().len());
+                    if next_len > MAX_SSE_LINE_BYTES {
+                        anyhow::bail!("SSE line exceeded {MAX_SSE_LINE_BYTES} byte limit");
+                    }
                     self.buf.extend_from_slice(bytes.as_ref());
                 }
                 Some(Err(e)) => return Err(e),
@@ -3649,5 +3662,26 @@ mod tests {
         let c = read_image_base64_cached(&p, &m2).unwrap();
         assert_ne!(a, c);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f03_rejects_huge_tool_call_index_and_oversized_sse_line() {
+        let addr = spawn_paced_sse(vec![
+            (0, m6_openai_tool_chunk(999_999_999, "c1", "read_file", "{}")),
+            (0, M6_OPENAI_END.to_string()),
+        ])
+        .await;
+        let mut settings = crate::config::Settings::default();
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "mock".into();
+        let provider = Provider::connect(&settings);
+        let (res, _, _) = m6_run(&provider, &m6_read_schema()).await;
+        let msg = res.err().expect("huge tool call index must fail").to_string();
+        assert!(msg.contains("exceeds stream limit"), "{msg}");
+
+        let big = vec![b'x'; MAX_SSE_LINE_BYTES + 1];
+        let mut reader = SseLineReader::new(futures_util::stream::iter(vec![Ok::<Vec<u8>, anyhow::Error>(big)]));
+        let err = reader.next_line().await.expect_err("oversized SSE line must error").to_string();
+        assert!(err.contains("exceeded"), "{err}");
     }
 }

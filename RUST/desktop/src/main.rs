@@ -3150,11 +3150,6 @@ fn handle_normal_ipc(
                 "window.__connectAgentManagerUi && window.__connectAgentManagerUi.onSecretSaved",
                 &res,
             );
-            let _ = eval_call(
-                &proxy_w,
-                "window.__connectDesktopSettingsAgents && window.__connectDesktopSettingsAgents.onSecretSaved",
-                &res,
-            );
         }
         "agentManager:testConnection" => {
             let agent_id = m["agentId"].as_str().unwrap_or("main_agent").to_string();
@@ -3635,9 +3630,21 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
                 window_for_loop.set_title(&title);
             }
             Event::UserEvent(Cmd::OpenLink(url)) => {
-                let owner = *hwnd_on_close.lock().unwrap_or_else(|e| e.into_inner());
-                if confirm_dialog(owner, &link_question(&url)) {
-                    open_in_browser(&url);
+                static LINK_DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LINK_DIALOG_OPEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let owner = *hwnd_on_close.lock().unwrap_or_else(|e| e.into_inner());
+                    thread::spawn(move || {
+                        struct Reset;
+                        impl Drop for Reset {
+                            fn drop(&mut self) {
+                                LINK_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                        let _reset = Reset;
+                        if confirm_dialog(owner, &link_question(&url)) {
+                            open_in_browser(&url);
+                        }
+                    });
                 }
             }
             Event::UserEvent(Cmd::Exit) => {
@@ -4316,10 +4323,19 @@ fn start_engine(
                 };
                 match line {
                     Ok(l) => {
-                        let is_stream_end = l.contains("\"streamEnd\"");
-                        let needs_attention = is_stream_end
+                        let ev_type = if l.contains("\"streamEnd\"")
                             || l.contains("\"permissionRequest\"")
-                            || l.contains("\"userQuestion\"");
+                            || l.contains("\"userQuestion\"")
+                        {
+                            stream_event_type(&l)
+                        } else {
+                            None
+                        };
+                        let is_stream_end = ev_type.as_deref() == Some("streamEnd");
+                        let needs_attention = matches!(
+                            ev_type.as_deref(),
+                            Some("streamEnd" | "permissionRequest" | "userQuestion")
+                        );
                         // BUG-008·110: regenerationId는 이 턴 자신의 안정적인 id(`current_prompt_id`,
                         // `dispatch_prompt_now`가 디스패치 순간 정하고 `regen_prompts`에도 그때 이미
                         // 적어 뒀다) 그대로 쓴다 — `streamEnd`마다 새로 뽑지 않는다. 자동 이어쓰기로
@@ -6544,6 +6560,13 @@ fn active_profile_object(config_file: &str) -> Value {
     })
 }
 
+/// 엔진 stdout 줄의 JSON `"type"` 필드를 정확히 판정한다(`toolEnd` 본문의 오인 차단).
+fn stream_event_type(raw_line: &str) -> Option<String> {
+    serde_json::from_str::<Value>(raw_line)
+        .ok()
+        .and_then(|v| v.get("type").and_then(Value::as_str).map(String::from))
+}
+
 /// 엔진 stdout 의 `streamEnd` 이벤트에 `regenerationId` 를 주입해 웹뷰의 "R" 다시 생성 버튼을 활성화한다.
 fn augment_stream_message(raw_line: &str, regen_id: &str) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(raw_line) else {
@@ -8607,22 +8630,34 @@ fn read_file_preview(workspace: &str, file_path: &str) -> Value {
         .as_ref()
         .map(|m| m.permissions().readonly())
         .unwrap_or(false);
-    let bytes = match std::fs::read(&clean_resolved) {
-        Ok(bytes) => bytes,
-        Err(e) => {
+    if let Some(mime) = image_mime_for(&name) {
+        const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+        if size > MAX_IMAGE_BYTES as u64 {
             return serde_json::json!({
                 "ok": false,
                 "name": name,
                 "path": clean_resolved.to_string_lossy(),
                 "relPath": rel,
                 "size": size,
+                "image": true,
                 "editable": false,
-                "error": tr!("파일을 읽지 못했습니다: {e}", "Could not read the file: {e}"),
+                "error": tr!("이미지가 너무 커서 미리볼 수 없습니다(20MB 초과).", "Image is too large to preview (over 20MB)."),
             });
         }
-    };
-    if let Some(mime) = image_mime_for(&name) {
-        const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+        let bytes = match std::fs::read(&clean_resolved) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return serde_json::json!({
+                    "ok": false,
+                    "name": name,
+                    "path": clean_resolved.to_string_lossy(),
+                    "relPath": rel,
+                    "size": size,
+                    "editable": false,
+                    "error": tr!("파일을 읽지 못했습니다: {e}", "Could not read the file: {e}"),
+                });
+            }
+        };
         if bytes.len() > MAX_IMAGE_BYTES {
             return serde_json::json!({
                 "ok": false,
@@ -8651,6 +8686,28 @@ fn read_file_preview(workspace: &str, file_path: &str) -> Value {
             "editable": false,
         });
     }
+    let max_bytes = 512 * 1024;
+    let bytes = {
+        use std::io::Read;
+        match std::fs::File::open(&clean_resolved).and_then(|f| {
+            let mut buf = Vec::new();
+            f.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+            Ok(buf)
+        }) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return serde_json::json!({
+                    "ok": false,
+                    "name": name,
+                    "path": clean_resolved.to_string_lossy(),
+                    "relPath": rel,
+                    "size": size,
+                    "editable": false,
+                    "error": tr!("파일을 읽지 못했습니다: {e}", "Could not read the file: {e}"),
+                });
+            }
+        }
+    };
     if is_likely_binary(&bytes) {
         return serde_json::json!({
             "ok": false,
@@ -8663,8 +8720,7 @@ fn read_file_preview(workspace: &str, file_path: &str) -> Value {
             "error": tr!("바이너리 파일이거나 텍스트로 미리볼 수 없는 형식입니다.", "This is a binary file or a format that cannot be previewed as text."),
         });
     }
-    let max_bytes = 512 * 1024;
-    let truncated = bytes.len() > max_bytes;
+    let truncated = bytes.len() > max_bytes || size > max_bytes as u64;
     let slice = connect_engine::tools::text_prefix(&bytes, max_bytes);
     let inside_ws = resolve_inside_workspace(workspace, &clean_resolved.to_string_lossy()).is_ok();
     match connect_engine::tools::decode_file_with_meta(slice) {
@@ -12116,5 +12172,34 @@ mod tests {
         assert_eq!(deleted_backups.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f04_preview_caps_large_images_and_text_before_full_read() {
+        let dir = tmp("f04-preview-cap");
+        let big_png = dir.join("huge.png");
+        let f = std::fs::File::create(&big_png).unwrap();
+        f.set_len(21 * 1024 * 1024).unwrap();
+        let img_res = read_file_preview(dir.to_str().unwrap(), "huge.png");
+        assert_eq!(img_res["ok"], false);
+        assert_eq!(img_res["image"], true);
+
+        let big_txt = dir.join("huge.txt");
+        std::fs::write(&big_txt, "A".repeat(600 * 1024)).unwrap();
+        let txt_res = read_file_preview(dir.to_str().unwrap(), "huge.txt");
+        assert_eq!(txt_res["ok"], true);
+        assert_eq!(txt_res["truncated"], true);
+        assert_eq!(txt_res["editable"], false);
+        assert_eq!(txt_res["content"].as_str().unwrap().len(), 512 * 1024);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f13_stream_event_type_ignores_embedded_stream_end_strings_in_tool_end() {
+        let tool_line = r#"{"type":"toolEnd","result":{"ok":true,"content":"{\"type\":\"streamEnd\"}"}}"#;
+        assert_eq!(stream_event_type(tool_line).as_deref(), Some("toolEnd"));
+        assert_ne!(stream_event_type(tool_line).as_deref(), Some("streamEnd"));
+        assert_eq!(stream_event_type(r#"{"type":"streamEnd"}"#).as_deref(), Some("streamEnd"));
     }
 }

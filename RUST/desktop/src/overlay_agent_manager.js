@@ -714,7 +714,10 @@
         '  <button type="button" class="cc-am-btn is-primary" id="ccAmTestConnBtn">⚡ ' + esc(ko ? "연결 테스트" : "Test Connection") + '</button>' +
         '</div>';
     } else if (state.activeTab === "skills") {
-      var bound = (agent.skills || []).slice().sort(function (a, b) { return (a.priority || 0) - (b.priority || 0); });
+      if (Array.isArray(agent.skills)) {
+        agent.skills.sort(function (a, b) { return (a.priority || 0) - (b.priority || 0); });
+      }
+      var bound = agent.skills || [];
       var boundPaths = {};
       bound.forEach(function (b) { boundPaths[(b.source_path || "").toLowerCase()] = true; boundPaths[(b.skill_id || "").toLowerCase()] = true; });
 
@@ -1180,9 +1183,9 @@
     var pPar = bd.querySelector("#ccAmPolPar");
     var pTo = bd.querySelector("#ccAmPolTo");
     var pFb = bd.querySelector("#ccAmPolFb");
-    if (pPar) pPar.addEventListener("change", function () { cfg.routing_policy.max_parallel_sub_agents = Math.max(1, Math.min(16, parseInt(pPar.value, 10) || 3)); state.dirty = true; });
-    if (pTo) pTo.addEventListener("change", function () { cfg.routing_policy.sub_agent_timeout_sec = Math.max(5, Math.min(600, parseInt(pTo.value, 10) || 60)); state.dirty = true; });
-    if (pFb) pFb.addEventListener("change", function () { cfg.routing_policy.fallback_to_main_on_sub_error = !!pFb.checked; state.dirty = true; });
+    if (pPar) pPar.addEventListener("change", function () { cfg.routing_policy = cfg.routing_policy || {}; cfg.routing_policy.max_parallel_sub_agents = Math.max(1, Math.min(16, parseInt(pPar.value, 10) || 3)); state.dirty = true; });
+    if (pTo) pTo.addEventListener("change", function () { cfg.routing_policy = cfg.routing_policy || {}; cfg.routing_policy.sub_agent_timeout_sec = Math.max(5, Math.min(600, parseInt(pTo.value, 10) || 60)); state.dirty = true; });
+    if (pFb) pFb.addEventListener("change", function () { cfg.routing_policy = cfg.routing_policy || {}; cfg.routing_policy.fallback_to_main_on_sub_error = !!pFb.checked; state.dirty = true; });
 
     // 목록 키보드 접근성 — ArrowUp/Down/Home/End 로 이동, Enter/Space 로 선택(role="listbox").
     var kbIds = [cfg.main_agent.id].concat((cfg.sub_agents || []).map(function (s) { return s.id; }));
