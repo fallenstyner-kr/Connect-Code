@@ -3717,3 +3717,16 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
   - `cargo test --manifest-path RUST\Cargo.toml --workspace --no-fail-fast`: 전체 통과 (`connect-engine` lib 1,413 + bin 2 + `qa4_cli` 6 + `silence` 5 = 1,426 / `connect-desktop` 174 / `connect-difftool` 4+1+1 = 6 / `connect-harness` 15 / `connect-installer` 16 / `connect-vsixpack` 2 통과·1 ignored, 실패 0).
   - `RUST/wrapper/vscode`: `tsc -p .` (exit 0) 및 `node --test out/test/desktopBridge.test.js out/test/rustRuntimeProxy.qa3.test.js out/test/planModeLock.qa35.test.js` 18 통과 · 0 실패.
 - **확인 안 함**: `dist/`·VSIX 패키징 재빌드, 실제 외부 OAuth/LLM/`rust-analyzer` 프로세스 연동, WebView2/VS 2022 GUI 수동 클릭.
+
+## 2026-12-15 — v1.3.5: 버전 갱신 및 전체 빌드/실검증
+
+- **버전 갱신**: `RUST/Cargo.toml` · `RUST/Cargo.lock` · `RUST/wrapper/vscode/package.json` · `RUST/wrapper/vscode/src/version.ts` · `RUST/wrapper/vs2022/ConnectCode.Vs2022/{source.extension.vsixmanifest,Properties/AssemblyInfo.cs,ConnectCodePackage.cs}` 를 `1.3.5` 로 통일 (`connect-engine --version` = `connect-code-cli 1.3.5`, `connect-desktop --version` = `Connect Code Desktop 1.3.5`).
+- **전체 빌드 (`build.ps1 -Target all -Configuration Release`)**:
+  - `connect-engine.exe`(31,907 KB), `connect-desktop.exe`(23,439 KB), `connect-harness.exe`(1,726 KB), `connect-installer.exe`(1,673.5 KB), `connect-difftool.exe`(378.5 KB), `connect-rust-wrapper.exe`(244 KB), `connect-vsixpack.exe`(1,079.5 KB)
+  - `ConnectCode-Desktop-Setup-1.3.5.exe`(22,068.9 KB), `connect-code-1.3.5.vsix`(26,786.5 KB), `ConnectCode.Vs2022-1.3.5.vsix`(63,320.5 KB), `dist/webview/index.html` 생성 및 구버전 `1.3.4` 산출물 정리.
+- **실검증 결과**:
+  - `dist\connect-harness.exe --with-daemon`: 9개 시나리오 · 72개 검사 전체 통과 (`ALL PASS`, exit 0).
+  - 로컬 LLM (`127.0.0.1:8000/v1`, `Qwen4-35B-A3B`): `doctor` 도달 확인 (`reachable (1 model)`, exit 0), `run` 종단 실행에서 `[Workspace language server]` 승인 카드 인박스 응답 후 `lsp_symbols` · `oauth_status` 호출 및 종료(exit 0) 확인(`rust-analyzer.exe` 는 현재 `stable-x86_64-pc-windows-msvc` 툴체인에 미설치로 조기 종료 오류 반환, `oauth_status` 는 미구성 안내 반환).
+  - `graphify update .`: 46,646 nodes · 146,431 edges · 1,026 communities 갱신(커밋 제외).
+  - `RUST/wrapper/vscode`: `node --test` 18 통과 · 0 실패.
+- **미확인 경계**: 실제 제3자 OAuth SaaS 로그인(클라이언트 자격 증명 미구성), Visual Studio 2022 IDE 내부 수동 GUI 클릭.
