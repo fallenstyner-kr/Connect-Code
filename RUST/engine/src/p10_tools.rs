@@ -451,36 +451,39 @@ pub fn safe_fetch(url: &str) -> Result<String, String> {
     let url_owned = url.to_string();
     let host_owned = parsed.host.clone();
     // 검증된 주소 목록으로 DNS 를 고정해 TOCTOU 재바인딩을 막고, Tokio 스레드 패닉을 피하려 OS 스레드에서 실행.
-    let mut builder = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .resolve_to_addrs(&host_owned, &resolved);
-    let stripped_dot = host_owned.trim_end_matches('.');
-    if stripped_dot != host_owned && !stripped_dot.is_empty() {
-        builder = builder.resolve_to_addrs(stripped_dot, &resolved);
-    }
-    let client = builder
-        .build()
-        .map_err(|e| format!("HTTP client error for '{}': {e}", url_owned))?;
-    let resp = std::thread::spawn(move || {
-        client
+    // Q-02: 클라이언트 생성 · 전송 · 본문 읽기 · 해제를 모두 이 OS 스레드 안에서 한다 — `reqwest::blocking` 의 클라이언트와
+    // 응답은 Tokio 스레드에서 만들거나 버리면 패닉한다(예전엔 `send` 만 스레드 안이었다).
+    let fetched = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+        let mut builder = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .resolve_to_addrs(&host_owned, &resolved);
+        let stripped_dot = host_owned.trim_end_matches('.');
+        if stripped_dot != host_owned && !stripped_dot.is_empty() {
+            builder = builder.resolve_to_addrs(stripped_dot, &resolved);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("HTTP client error for '{}': {e}", url_owned))?;
+        let resp = client
             .get(&url_owned)
             .header("User-Agent", "connect-code/1.0")
             .send()
+            .map_err(|e| format!("HTTP fetch failed for '{}': {}", url_owned, e))?;
+        if resp.status().is_redirection() {
+            return Err(format!(
+                "SSRF blocked: redirects are not followed ({})",
+                resp.status().as_u16()
+            ));
+        }
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(resp, MAX_SAFE_FETCH_BYTES + 1), &mut buf)
+            .map_err(|e| format!("HTTP read failed: {}", e))?;
+        Ok(buf)
     })
     .join()
-    .map_err(|_| "HTTP fetch worker panicked".to_string())?
-    .map_err(|e| format!("HTTP fetch failed for '{}': {}", url, e))?;
-    if resp.status().is_redirection() {
-        return Err(format!(
-            "SSRF blocked: redirects are not followed ({})",
-            resp.status().as_u16()
-        ));
-    }
-    let mut buf = Vec::new();
-    resp.take(MAX_SAFE_FETCH_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("HTTP read failed: {}", e))?;
+    .map_err(|_| "HTTP fetch worker panicked".to_string())??;
+    let buf = fetched;
     if buf.len() as u64 > MAX_SAFE_FETCH_BYTES {
         return Err(format!(
             "Response exceeded {} byte limit",

@@ -950,7 +950,8 @@ impl Settings {
         }
 
         // 2) SecretStore — 설정 파일에 키가 없으면 시크릿 저장소(`.connect-code/secrets.json` · 공유 `secrets.json`)에서 읽는다.
-        s.resolve_secret_api_key(&resolved_config, &None);
+        // 프로세스의 현재 폴더는 여기서 보지 않는다 — `--cwd` 를 아직 모르는 단계다. `apply_cli` 가 `--cwd` 가 없을 때 본다.
+        s.resolve_secret_api_key_with(&resolved_config, &None, false);
         // 3) 환경변수 — 원본과 같은 우선순위: **설정 파일·시크릿 저장소가 앞, 환경변수(.env 포함)는 폴백**.
         let default_url = Settings::default().base_url;
         let from_file = (s.api_key.clone(), s.base_url.clone(), s.model.clone());
@@ -980,6 +981,9 @@ impl Settings {
         for e in &report.errors {
             eprintln!("connect-engine: 설정 경고 — {e}");
         }
+
+        // N-05: 훅·MCP 승인 되살리기 스위치(기본 꺼짐).
+        crate::exec_trust::sync_require_exec_approval(&s.raw);
 
         Ok(s)
     }
@@ -1185,11 +1189,20 @@ impl Settings {
     /// 1. CLI `--cwd` 경로
     /// 2. 설정 파일의 `"workspace"` 경로 (`connect-desktop` 이 저장한 작업공간)
     /// 3. `--config` 파일의 부모 디렉터리 (`%APPDATA%/connect-code`)
-    /// 4. 현재 프로세스 작업 디렉터리 (`current_dir`)
+    /// 4. 현재 프로세스 작업 디렉터리 (`current_dir`) — `--cwd` 가 없을 때만
     pub fn resolve_secret_api_key(
         &mut self,
         config_file: &Option<std::path::PathBuf>,
         cwd: &Option<std::path::PathBuf>,
+    ) {
+        self.resolve_secret_api_key_with(config_file, cwd, cwd.is_none());
+    }
+
+    fn resolve_secret_api_key_with(
+        &mut self,
+        config_file: &Option<std::path::PathBuf>,
+        cwd: &Option<std::path::PathBuf>,
+        include_process_cwd: bool,
     ) {
         if self
             .api_key
@@ -1220,8 +1233,12 @@ impl Settings {
                 }
             }
         }
-        if let Ok(cur) = std::env::current_dir() {
-            candidates.push(cur);
+        // B-01: `--cwd` 로 작업 폴더를 정했으면 프로세스의 현재 폴더는 그 실행과 무관하다 — 저장소를 읽으면
+        // 그 폴더의 예전 `.connect-code/` 가 사용자 폴더로 복사되고 남의 폴더 키가 쓰일 수 있다.
+        if include_process_cwd {
+            if let Ok(cur) = std::env::current_dir() {
+                candidates.push(cur);
+            }
         }
         let active_profile: Option<String> = self
             .raw
@@ -1362,6 +1379,16 @@ impl SecretStore {
     /// `<데이터 루트>/secrets.json`(`load_shared` 와 같은 파일), 그 밖의 폴더(작업 폴더 등)면
     /// `storage::root(폴더)/secrets.json`. 작업 폴더 안에는 만들지 않는다 — git 에 올라갈 수 있다.
     pub fn file_for(dir: &std::path::Path) -> std::path::PathBuf {
+        Self::locate(dir, true)
+    }
+
+    /// 읽기 전용 경로 — `file_for` 와 같은 곳을 가리키되 예전 `.connect-code/` 를 사용자 폴더로 복사하지 않는다.
+    /// 후보 폴더를 훑어 키를 찾는 읽기(B-01)가 남의 폴더에 부작용을 내지 않게 한다.
+    fn file_for_read(dir: &std::path::Path) -> std::path::PathBuf {
+        Self::locate(dir, false)
+    }
+
+    fn locate(dir: &std::path::Path, migrate: bool) -> std::path::PathBuf {
         let data_root = crate::session::data_root();
         let same = |a: &std::path::Path, b: &std::path::Path| {
             crate::session::normalized_workspace_path(&a.to_string_lossy())
@@ -1369,15 +1396,17 @@ impl SecretStore {
         };
         if same(dir, &data_root) {
             crate::session::shared_secrets_path()
-        } else {
+        } else if migrate {
             crate::storage::path(dir, "secrets.json")
+        } else {
+            crate::session::workspace_dir(&dir.to_string_lossy()).join("secrets.json")
         }
     }
 
     /// 시크릿 파일을 읽는다(없으면 빈 저장소). 사용자 폴더에 없고 예전 위치(`<폴더>/.connect-code/secrets.json`)에만
     /// 있으면 그것을 읽는다 — 다음 저장에서 사용자 폴더로 옮겨 쓴다(원본은 지우지 않는다).
     pub fn load(workspace: &std::path::Path) -> Self {
-        let path = Self::file_for(workspace);
+        let path = Self::file_for_read(workspace);
         if !path.exists() {
             let legacy = workspace.join(".connect-code").join("secrets.json");
             if legacy.is_file() {
@@ -1813,6 +1842,22 @@ impl PortableSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-01: 다른 폴더의 시크릿을 읽는 것만으로 그 폴더의 예전 `.connect-code/` 가 사용자 폴더로 복사되면 안 된다.
+    #[test]
+    fn reading_secrets_of_another_folder_does_not_copy_its_legacy_state() {
+        let root = std::env::temp_dir().join(format!("connect-b01-{}", uuid::Uuid::new_v4()));
+        let foreign = root.join("foreign");
+        std::fs::create_dir_all(foreign.join(".connect-code")).unwrap();
+        std::fs::write(foreign.join(".connect-code").join("hooks.json"), "{}").unwrap();
+        let _guard = crate::session::TestRootGuard::set(&root.join("data"));
+        let _ = SecretStore::load(&foreign);
+        let mut s = Settings::default();
+        s.resolve_secret_api_key_with(&None, &Some(foreign.clone()), false);
+        let state = crate::session::workspace_dir(&foreign.to_string_lossy());
+        assert!(!state.join("hooks.json").exists(), "legacy state must not be migrated by a read: {}", state.display());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// U-1: `--server` 는 `--base-url` 의 별칭 — 값이 적용되고, 둘 다 주면 `--base-url` 이 이긴다.
     #[test]

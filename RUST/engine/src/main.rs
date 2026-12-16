@@ -675,6 +675,10 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
     if !path.exists() {
         anyhow::bail!("attachment not found: {input}");
     }
+    // M-04: 폴더는 "권한 거부" 가 아니라 폴더라고 알린다.
+    if path.is_dir() {
+        anyhow::bail!("attachment is a folder, not a file: {input}");
+    }
     // 원본과 같은 규칙: 첨부는 작업공간 데이터 폴더 아래 `attachments/` 에 복사한다.
     let cwd_str = args
         .cwd
@@ -691,6 +695,7 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
         .map(|e| e.eq_ignore_ascii_case("json"))
         .unwrap_or(false);
     if is_json {
+        check_attachment_size(path, MAX_ATTACH_JSON_BYTES)?;
         let raw = std::fs::read_to_string(path)?;
         let raw = raw.trim_start_matches('\u{feff}');
         let payload: serde_json::Value = serde_json::from_str(raw)
@@ -720,7 +725,17 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
                     Some(idx) => &data_raw[idx + 8..],
                     None => data_raw,
                 };
-                let bytes = decode_base64_bytes_strict(b64.trim()).unwrap_or_default();
+                // M-01: 깨진 base64 를 빈 파일로 바꿔 성공이라 답하지 않는다. 빈 `data` 는 빈 첨부로 알린다.
+                let bytes = match decode_base64_bytes_strict(b64.trim()) {
+                    Some(bytes) => bytes,
+                    None => anyhow::bail!("attachment data is not valid base64: {fname}"),
+                };
+                if bytes.is_empty() {
+                    notices.push(i18n::tr(
+                        &format!("첨부 {fname}: 내용이 비어 있습니다."),
+                        &format!("Attachment {fname}: the content is empty."),
+                    ));
+                }
                 let target = session::attachment_target(&dir, &fname, &bytes);
                 if target.parent() != Some(dir.as_path()) {
                     anyhow::bail!("invalid attachment path: {raw_name}");
@@ -745,9 +760,10 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
                             const ATTACH_CHAR_LIMIT: usize = 65_536;
                             let mut body: String = decoded.text.chars().take(ATTACH_CHAR_LIMIT).collect();
                             if total_chars > ATTACH_CHAR_LIMIT {
-                                notices.push(format!(
-                                    "첨부 {fname}: {total_chars}자 중 앞 {ATTACH_CHAR_LIMIT}자만 모델에 보냅니다. 전체 파일은 {} 에 저장했습니다.",
-                                    target.to_string_lossy()
+                                let saved = target.to_string_lossy();
+                                notices.push(i18n::tr(
+                                    &format!("첨부 {fname}: {total_chars}자 중 앞 {ATTACH_CHAR_LIMIT}자만 모델에 보냅니다. 전체 파일은 {saved} 에 저장했습니다."),
+                                    &format!("Attachment {fname}: only the first {ATTACH_CHAR_LIMIT} of {total_chars} characters are sent to the model. The full file is saved at {saved}."),
                                 ));
                                 body.push_str(&format!(
                                     "\n\n[Truncated: showing {} of {} characters; full file saved at {}]",
@@ -775,8 +791,9 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| fp.to_string());
-            let target = session::attachment_target(&dir, &fname, &std::fs::read(src)?);
-            std::fs::copy(src, &target)?;
+            check_attachment_size(src, MAX_ATTACHMENT_BYTES)?;
+            let target = session::attachment_target_for_file(&dir, &fname, src);
+            copy_attachment_unless_present(src, &target)?;
             attached.push(serde_json::json!({
                 "name": fname,
                 "path": target.to_string_lossy(),
@@ -802,8 +819,9 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| input.to_string());
-    let target = session::attachment_target(&dir, &name, &std::fs::read(input)?);
-    std::fs::copy(input, &target)?;
+    check_attachment_size(path, MAX_ATTACHMENT_BYTES)?;
+    let target = session::attachment_target_for_file(&dir, &name, path);
+    copy_attachment_unless_present(path, &target)?;
     let out = serde_json::json!({
         "type": "attachment",
         "name": name,
@@ -1262,6 +1280,34 @@ fn decode_base64_bytes_strict(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// 첨부 하나의 상한 — 2GiB(M-03). 넘으면 읽거나 복사하기 전에 거절한다.
+const MAX_ATTACHMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 파일 내용이 base64 로 들어 있는 JSON 페이로드 자체의 상한 — 통째로 메모리에 읽으므로 더 작다. 큰 파일은 경로로 넘긴다.
+const MAX_ATTACH_JSON_BYTES: u64 = 256 * 1024 * 1024;
+
+/// R-02: 같은 내용의 첨부가 이미 있으면(`attachment_target_for_file` 이 그 경로를 돌려준다) 다시 복사하지 않는다.
+/// 이미 `attachments/` 안에 있는 파일을 다시 첨부하면 원본과 대상이 같은 파일이라, `fs::copy(src, src)` 가 쓰기로
+/// 열면서 **파일을 0바이트로 잘라 버렸다**.
+fn copy_attachment_unless_present(src: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    if target.exists() {
+        return Ok(());
+    }
+    std::fs::copy(src, target).map(|_| ())
+}
+
+fn check_attachment_size(path: &std::path::Path, limit: u64) -> anyhow::Result<()> {
+    let len = std::fs::metadata(path)?.len();
+    if len > limit {
+        anyhow::bail!(
+            "attachment is too large: {} is {len} bytes ({:.1} MiB), the limit is {limit} bytes ({:.0} MiB)",
+            path.display(),
+            len as f64 / (1024.0 * 1024.0),
+            limit as f64 / (1024.0 * 1024.0)
+        );
+    }
+    Ok(())
+}
+
 /// 첨부 JSON `name` 에서 경로 구분자 · `..` · 드라이브 문자를 차단해 `attachments/` 밖 쓰기를 막는다.
 fn sanitize_attachment_filename(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
@@ -1276,6 +1322,10 @@ fn sanitize_attachment_filename(raw: &str) -> anyhow::Result<String> {
     {
         anyhow::bail!("invalid attachment filename (path traversal not allowed): {raw}");
     }
+    // M-02: Windows 장치 이름(`CON`, `NUL.txt`…)과 끝 점·공백 이름은 일반 도구로 지울 수 없는 파일이 된다.
+    if connect_engine::agent_manager::is_windows_reserved_name(trimmed) || trimmed.ends_with('.') || raw.ends_with(' ') {
+        anyhow::bail!("invalid attachment filename (reserved or ends with a dot/space): {raw}");
+    }
     let mut comps = std::path::Path::new(trimmed).components();
     match (comps.next(), comps.next()) {
         (Some(std::path::Component::Normal(_)), None) => Ok(trimmed.to_string()),
@@ -1286,6 +1336,21 @@ fn sanitize_attachment_filename(raw: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::sanitize_attachment_filename;
+
+    /// R-02 — `attachments/` 안의 파일을 다시 첨부해도(원본 == 대상) 내용이 잘려 나가지 않는다.
+    #[test]
+    fn copying_an_attachment_onto_itself_keeps_its_bytes() {
+        let dir = std::env::temp_dir().join(format!("connect-att-self-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "keep me").unwrap();
+        super::copy_attachment_unless_present(&f, &f).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "keep me");
+        let other = dir.join("b.txt");
+        super::copy_attachment_unless_present(&f, &other).unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep me");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn an_interrupted_run_exits_130_even_when_it_returned_an_error() {
@@ -1298,6 +1363,18 @@ mod tests {
         connect_engine::agent::RUN_INTERRUPTED.store(false, SeqCst);
     }
 
+    /// M-03: 상한을 넘는 첨부는 읽기 전에 거절하고, 사유에 크기와 한도가 들어간다.
+    #[test]
+    fn attachment_size_check_refuses_files_over_the_limit() {
+        let p = std::env::temp_dir().join(format!("connect-attach-size-{}", std::process::id()));
+        std::fs::write(&p, vec![0u8; 3 * 1024 * 1024]).unwrap();
+        assert!(super::check_attachment_size(&p, 4 * 1024 * 1024).is_ok());
+        let err = super::check_attachment_size(&p, 2 * 1024 * 1024).unwrap_err().to_string();
+        assert!(err.contains("too large") && err.contains("3.0 MiB") && err.contains("2 MiB"), "{err}");
+        assert_eq!(super::MAX_ATTACHMENT_BYTES, 2 * 1024 * 1024 * 1024);
+        let _ = std::fs::remove_file(&p);
+    }
+
     #[test]
     fn sanitize_attachment_filename_blocks_traversal_and_allows_plain_names() {
         assert_eq!(sanitize_attachment_filename("").unwrap(), "attachment.bin");
@@ -1307,5 +1384,11 @@ mod tests {
         assert!(sanitize_attachment_filename(r"C:\evil.txt").is_err());
         assert!(sanitize_attachment_filename("/etc/passwd").is_err());
         assert!(sanitize_attachment_filename("..").is_err());
+        for bad in ["CON", "con.txt", "NUL.txt", "LPT1", "a.txt.", "a.txt "] {
+            assert!(sanitize_attachment_filename(bad).is_err(), "{bad}");
+        }
+        for ok in ["console.txt", "한글.txt", ".gitignore", "com10.txt"] {
+            assert_eq!(sanitize_attachment_filename(ok).unwrap(), ok);
+        }
     }
 }

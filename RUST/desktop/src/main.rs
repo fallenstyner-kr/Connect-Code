@@ -2038,11 +2038,40 @@ fn handle_normal_ipc(
             let files_arr = p["files"].as_array().cloned().unwrap_or_default();
             let assembled_text = if !files_arr.is_empty() {
                 // 원본 웹뷰 📎 버튼/이미지 붙여넣기: `files: [{name, type, data}]` 를 `ui-attach` 로 조립.
-                attach_and_notify(&ctx_w, &proxy_w, &raw_text, &files_arr)
-            } else {
-                if !path.is_empty() {
-                    let _ = run_attach(&ctx_w.engine_bin, &ctx_w.workspace, path);
+                match attach_and_notify(&ctx_w, &proxy_w, &raw_text, &files_arr) {
+                    Some(text) => text,
+                    None => {
+                        // 사유는 화면에 알렸다 — 첨부 없는 지시만 보내지 않고, 웹뷰가 이미 켠 "전송 중" · 말풍선을 되돌린다(S-01).
+                        let prompt_id = p["promptId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                        restore_unsent_prompt(&ctx_w, &proxy_w, &raw_text, prompt_id);
+                        return;
+                    }
                 }
+            } else if !path.is_empty() {
+                // Q-06: 단일 `path` 첨부 — 예전엔 결과를 버려 실패해도 알리지 않았고, 성공해도 첨부 경로가 지시에 붙지 않았다.
+                let attached = run_attach(&ctx_w.engine_bin, &ctx_w.workspace, path);
+                match attached_path_line(&attached) {
+                    Ok(line) => {
+                        if raw_text.trim().is_empty() { line } else { format!("{raw_text}\n{line}") }
+                    }
+                    Err(reason) => {
+                        let _ = eval_message(
+                            &proxy_w,
+                            &notice(
+                                &tr!(
+                                    "첨부 파일을 처리하지 못해 보내지 않았습니다: {reason}",
+                                    "The attachment could not be processed, so nothing was sent: {reason}"
+                                ),
+                                "Attachment",
+                                "warning",
+                            ),
+                        );
+                        let prompt_id = p["promptId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                        restore_unsent_prompt(&ctx_w, &proxy_w, &raw_text, prompt_id);
+                        return;
+                    }
+                }
+            } else {
                 raw_text.clone()
             };
             if !assembled_text.trim().is_empty() || !path.is_empty() {
@@ -2064,7 +2093,14 @@ fn handle_normal_ipc(
             let raw_text = qp["value"].as_str().unwrap_or("").to_string();
             let files_arr = qp["files"].as_array().cloned().unwrap_or_default();
             let assembled = if !files_arr.is_empty() {
-                attach_and_notify(&ctx_w, &proxy_w, &raw_text, &files_arr)
+                match attach_and_notify(&ctx_w, &proxy_w, &raw_text, &files_arr) {
+                    Some(text) => text,
+                    None => {
+                        let prompt_id = qp["promptId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                        restore_unsent_prompt(&ctx_w, &proxy_w, &raw_text, prompt_id);
+                        return;
+                    }
+                }
             } else {
                 raw_text.clone()
             };
@@ -5707,7 +5743,8 @@ fn test_profile_connection(
             "apiKey": effective_api_key,
             "workspace": workspace,
         });
-        if std::fs::write(&p, payload.to_string()).is_ok() {
+        // Q-10: 평문 `apiKey` 가 든 임시 파일이다 — 공용 임시 폴더(Linux `/tmp`)에서 다른 사용자가 읽지 못하게 0600 으로 만든다.
+        if connect_engine::storage::atomic_write_secret(&p, payload.to_string().as_bytes()).is_ok() {
             tmp_cfg = Some(p.clone());
             p.to_string_lossy().into_owned()
         } else {
@@ -6952,27 +6989,68 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-/// 첨부를 조립하고, 잘린 첨부가 있으면 화면에도 알린다. 조립에 실패하면 지시만 보낸다.
+/// 첨부를 조립하고, 잘린 첨부가 있으면 화면에도 알린다.
+/// R-08: 조립에 실패하면 `None` — 첨부가 빠진 지시만 보내면 모델이 파일을 본 듯 어림짐작으로 답하므로 보내지 않고,
+/// 엔진이 알려 준 구체적 사유(크기 초과·읽을 수 없음 등)를 화면에 보인다.
 fn attach_and_notify(
     ctx: &Ctx,
     proxy: &tao::event_loop::EventLoopProxy<Cmd>,
     prompt: &str,
     files: &[Value],
-) -> String {
+) -> Option<String> {
     match run_attach_files(&ctx.engine_bin, &ctx.workspace, prompt, files) {
-        Some((assembled, notices)) => {
+        Ok((assembled, notices)) => {
             for message in notices {
                 let _ = eval_message(proxy, &notice(&message, "Attachment", "warning"));
             }
-            assembled
+            Some(assembled)
         }
-        None => {
+        Err(reason) => {
             let _ = eval_message(
                 proxy,
-                &notice(&tr!("첨부 파일을 처리하지 못해 지시만 보냅니다.", "The attachment could not be processed, so only the instruction is sent."), "Attachment", "warning"),
+                &notice(
+                    &tr!(
+                        "첨부 파일을 처리하지 못해 보내지 않았습니다: {reason}\n입력한 글은 입력창에 돌려놓았습니다. 파일을 다시 첨부해 보내세요.",
+                        "The attachment could not be processed, so nothing was sent: {reason}\nYour text was put back in the input box. Attach the files again and resend."
+                    ),
+                    "Attachment",
+                    "warning",
+                ),
             );
-            prompt.to_string()
+            None
         }
+    }
+}
+
+/// `run_attach`(엔진 `ui-attach` 단일 경로) 결과 → 지시에 붙일 `[Attachment: <복사된 경로>]` 줄, 실패면 사유 (Q-06).
+fn attached_path_line(result: &Value) -> Result<String, String> {
+    if result["type"] == "attachment" {
+        if let Some(path) = result["path"].as_str().filter(|p| !p.is_empty()) {
+            return Ok(format!("[Attachment: {path}]"));
+        }
+    }
+    // 실패 — `make_user_message` 꼴의 알림이면 그 글, 아니면 일반 문구.
+    let reason = result["event"]["message"]
+        .as_str()
+        .or_else(|| result["message"].as_str())
+        .filter(|m| !m.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| tr!("첨부 결과를 읽지 못했습니다.", "Could not read the attachment result."));
+    Err(reason)
+}
+
+/// 보내지 못한 지시를 화면에서 되돌린다 — 입력칸에 글을 복원하고, 웹뷰가 보내기 전에 켠 말풍선 · "전송 중" 표시를 거둔다.
+/// 실행이 이미 돌고 있으면(대기열에 넣으려던 지시) 그 실행의 표시는 건드리지 않는다.
+fn restore_unsent_prompt(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>, text: &str, prompt_id: Option<&str>) {
+    let ids: Vec<Value> = prompt_id.map(|id| vec![Value::String(id.to_string())]).unwrap_or_default();
+    let _ = eval_message(
+        proxy,
+        &serde_json::json!({ "type": "focusInput", "restoreText": text, "restoredPromptIds": ids }),
+    );
+    if engine_is_generating(ctx) {
+        sync_pending_queue_ui(ctx, proxy);
+    } else {
+        let _ = eval_message(proxy, &serde_json::json!({ "type": "queue", "running": false, "queued": 0, "driveEnded": true }));
     }
 }
 
@@ -6983,25 +7061,25 @@ fn run_attach_files(
     workspace: &str,
     prompt: &str,
     files: &[Value],
-) -> Option<(String, Vec<String>)> {
+) -> Result<(String, Vec<String>), String> {
     run_attach_files_with_timeout(engine_bin, workspace, prompt, files, ATTACH_FILES_TIMEOUT)
 }
 
 /// QA15-02: `run_session_rename_with_timeout` 과 같은 이유 — 제한 시간 없는 `.output()` 이
-/// 단일 IPC 작업 스레드를 묶을 수 있었다. 초과하면 `None`(호출자는 "지시만 보냅니다" 안내).
+/// 단일 IPC 작업 스레드를 묶을 수 있었다. 초과하거나 실패하면 `Err(사유)`(호출자는 사유를 보이고 보내지 않는다).
 fn run_attach_files_with_timeout(
     engine_bin: &std::path::Path,
     workspace: &str,
     prompt: &str,
     files: &[Value],
     timeout: Duration,
-) -> Option<(String, Vec<String>)> {
+) -> Result<(String, Vec<String>), String> {
     let tmp_path = std::env::temp_dir().join(format!(
         "connect-dt-attach-{}.json",
         uuid::Uuid::new_v4().simple()
     ));
     let payload = serde_json::json!({ "prompt": prompt, "files": files });
-    std::fs::write(&tmp_path, payload.to_string()).ok()?;
+    std::fs::write(&tmp_path, payload.to_string()).map_err(|e| e.to_string())?;
     let mut cmd = engine_command(engine_bin);
     cmd.arg("ui-attach")
         .arg("--attach-input")
@@ -7010,16 +7088,30 @@ fn run_attach_files_with_timeout(
         .arg(workspace);
     let out = workspace_ops::run_command_with_timeout(&mut cmd, timeout);
     let _ = std::fs::remove_file(&tmp_path);
-    let o = out.ok()?;
+    let o = out.map_err(|e| e.to_string())?;
     if !o.status.success() {
-        return None;
+        return Err(last_stderr_line(&o.stderr));
     }
-    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).ok()?;
+    let v: Value = serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).map_err(|e| e.to_string())?;
     let notices = v["notices"]
         .as_array()
         .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    v["prompt"].as_str().map(|p| (p.to_string(), notices))
+    v["prompt"]
+        .as_str()
+        .map(|p| (p.to_string(), notices))
+        .ok_or_else(|| tr!("엔진 응답에 프롬프트가 없습니다.", "The engine reply has no prompt."))
+}
+
+/// 엔진 stderr 의 마지막 비어 있지 않은 줄(오류 사유) — 길면 잘라 화면 알림에 쓴다.
+fn last_stderr_line(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let line = line.trim_start_matches("Error:").trim();
+    if line.is_empty() {
+        return tr!("엔진이 사유를 알리지 않고 종료했습니다.", "The engine exited without a reason.");
+    }
+    line.chars().take(300).collect()
 }
 
 /// 설정 파일에 `profiles` 배열이 비어 있으면 현재 최상위 설정으로 기본 항목 1개를 생성한다.
@@ -8921,7 +9013,7 @@ fn recreate_file(
 }
 
 fn write_saved_file(target: &std::path::Path, bytes: &[u8], file_path: &str, converted: bool) -> Result<Value, String> {
-    std::fs::write(target, bytes)
+    connect_engine::storage::write_user_file(target, bytes)
         .map_err(|e| tr!("파일을 저장하지 못했습니다: {e}", "Could not save the file: {e}"))?;
     let meta = std::fs::metadata(target).ok();
     Ok(serde_json::json!({
@@ -10477,9 +10569,27 @@ mod tests {
         let attached = run_attach_files_with_timeout(&fake_engine, ws, "요약", &files, Duration::from_millis(400));
         let elapsed = t1.elapsed();
         assert!(elapsed < Duration::from_secs(5), "attach must not wait for the hung engine: {elapsed:?}");
-        assert!(attached.is_none(), "a timed-out attach must fall back to the plain prompt");
+        assert!(attached.is_err(), "a timed-out attach must fail (the prompt is not sent without its files)");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Q-06 — 단일 경로 첨부의 결과는 지시에 붙는 줄이 되거나 실패 사유가 된다.
+    #[test]
+    fn q06_single_path_attach_result_becomes_a_prompt_line_or_a_reason() {
+        let ok = serde_json::json!({ "type": "attachment", "name": "a.txt", "path": "C:/data/attachments/a.txt" });
+        assert_eq!(attached_path_line(&ok).unwrap(), "[Attachment: C:/data/attachments/a.txt]");
+        let failed = connect_engine::webview_protocol::make_user_message("", "attachment file not found: x", "첨부", "warning");
+        assert_eq!(attached_path_line(&failed).unwrap_err(), "attachment file not found: x");
+        assert!(attached_path_line(&serde_json::json!({})).is_err());
+    }
+
+    /// R-08 — 첨부 실패 사유는 엔진 stderr 의 마지막 줄을 보인다.
+    #[test]
+    fn attach_failure_reason_is_the_last_stderr_line() {
+        assert_eq!(last_stderr_line(b"warn: x\nError: attachment is too large: a.bin\n\n"), "attachment is too large: a.bin");
+        assert!(!last_stderr_line(b"").is_empty());
+        assert!(last_stderr_line("가".repeat(500).as_bytes()).chars().count() <= 300);
     }
 
     #[test]

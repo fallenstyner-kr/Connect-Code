@@ -646,7 +646,7 @@ fn command_mutates_git_state(command: &str) -> bool {
 }
 
 /// `git status --porcelain=v1 -z -uall` NUL 구분 출력을 `(rel_path, [x, y])` 목록으로 파싱한다.
-fn parse_git_porcelain_z(raw: &[u8]) -> Vec<(String, [u8; 2])> {
+pub fn parse_git_porcelain_z(raw: &[u8]) -> Vec<(String, [u8; 2])> {
     let mut out = Vec::new();
     let mut parts = raw.split(|&b| b == 0);
     while let Some(rec) = parts.next() {
@@ -1767,7 +1767,7 @@ impl UndoManager {
             if before_had_bom || std::str::from_utf8(&body).is_err() {
                 continue;
             }
-            if std::fs::write(crate::tools::resolve(&self.workspace, &rel), &body).is_ok() {
+            if crate::storage::write_user_file(&crate::tools::resolve(&self.workspace, &rel), &body).is_ok() {
                 let side = encode_side_bytes_in(&self.workspace, body);
                 self.put_shell_change(&rel, side.clone(), side);
                 stripped.push(rel);
@@ -2686,7 +2686,7 @@ impl UndoManager {
                 if let Some(parent) = abs.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                if std::fs::write(&abs, target_bytes).is_ok() {
+                if crate::storage::write_user_file(&abs, target_bytes).is_ok() {
                     restored.push(f.path.clone());
                 }
             } else {
@@ -2839,12 +2839,9 @@ impl UndoManager {
                 }
             }
         }
-        let tmp = dir.join(format!("undo.json.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, &raw)?;
-        if std::fs::rename(&tmp, &path).is_err() {
-            std::fs::write(&path, &raw)?;
-            let _ = std::fs::remove_file(&tmp);
-        }
+        // X-05: 호출마다 고유한 임시 이름과 교체 재시도가 있는 공용 기록기 — 같은 프로세스의 동시 저장이 서로의 임시 파일을
+        // 밟지 않고, 끝내 못 바꾸면 부분 기록으로 덮지 않고 오류로 알린다.
+        crate::storage::atomic_write(&path, raw.as_bytes())?;
         let mut referenced = blob_refs(merged_cps.iter().chain(redo.iter()));
         referenced.extend(still_open);
         collect_orphan_blobs(workspace, &referenced, &dropped);
@@ -2949,10 +2946,7 @@ fn outside_ledger_path(workspace: &Path) -> PathBuf {
 const MAX_OUTSIDE_PROOFS: usize = 4_000;
 
 fn read_outside_proofs(workspace: &Path) -> Vec<String> {
-    std::fs::read_to_string(outside_ledger_path(workspace))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    crate::storage::read_json_or_backup(&outside_ledger_path(workspace))
 }
 
 /// "이 경로가 이 상태였다" 의 지문. `bytes` 가 없으면 파일이 없던 상태다.

@@ -570,44 +570,165 @@ fn command_words(cmd: &str) -> impl Iterator<Item = (&str, bool)> {
 /// bash 명령이 작업공간 **밖**에 쓰는 것으로 보이는가 (최선의 추정).
 /// 쓰기 · 삭제 명령일 때, 절대 경로 · `~` · `..` 로 시작하는 인자 중 작업공간 밖인 것이 있으면 참.
 pub fn bash_touches_outside(command: &str, cwd: &Path) -> bool {
-    touches_outside_within(command, cwd, 0)
+    touches_outside_within(command, cwd, 0, true)
 }
 
-fn touches_outside_within(command: &str, cwd: &Path, depth: usize) -> bool {
-    if touches_outside_here(command, cwd) {
+fn touches_outside_within(command: &str, cwd: &Path, depth: usize, trust_env: bool) -> bool {
+    if touches_outside_checked(command, cwd, trust_env) {
         return true;
     }
+    let trust_env = trust_env && !rebinds_env(command);
     depth < MAX_NESTING
         && crate::shell_parse::nested(command)
             .shell
             .iter()
-            .any(|s| touches_outside_within(s, cwd, depth + 1))
+            .any(|s| touches_outside_within(s, cwd, depth + 1, trust_env))
 }
 
-fn touches_outside_here(command: &str, cwd: &Path) -> bool {
+/// `trust_env` 는 바깥 명령이 `HOME` · `USERPROFILE` 같은 변수를 바꾸지 않았다는 뜻이다 — 바꿨다면 `~` · `$HOME`
+/// 이 어디를 가리키는지 알 수 없다.
+fn touches_outside_checked(command: &str, cwd: &Path, trust_env: bool) -> bool {
     let lane = classify_command(command).lane;
     if lane == "safe" && !is_delete_command(command) {
         return false;
     }
-    command
-        .split(|c: char| {
-            c.is_whitespace() || matches!(c, '"' | '\'' | '>' | ';' | '|' | '&' | '(' | ')' | '=' | ',')
+    let trust_env = trust_env && !rebinds_env(command);
+    // 따옴표를 지키는 토큰으로 본다 — 공백이 든 작업 폴더의 경로(`"C:\내 폴더\out"`)가 쪼개져 "밖"으로 오판되지 않게.
+    // 프로그램 자리도 건너뛰지 않는다 — 괄호로 나뉜 토막(`[IO.File]::WriteAllText('../x')`)에서는 인자가 맨 앞에 온다.
+    crate::shell_parse::segments(command).iter().any(|segment| {
+        segment.tokens.iter().enumerate().any(|(i, token)| {
+            // `$env:X = …` 의 왼쪽은 경로가 아니라 변수 이름이다.
+            !segment.tokens.get(i + 1).is_some_and(|next| next.text == "=" && token.text.to_ascii_lowercase().starts_with("$env:"))
+                && word_writes_outside(&token.text, cwd, trust_env)
         })
-        .filter(|t| !t.is_empty())
-        .any(|token| {
-            let t = token.replace('\\', "/");
-            let bytes = t.as_bytes();
-            let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/';
-            if t.starts_with("~/") || t == "~" || t.starts_with("$home") || t.starts_with("$HOME") || t.starts_with("$env:") {
-                return true;
-            }
-            // `/c` · `/f` 같은 cmd 스위치는 경로가 아니다.
-            let unix_abs = t.starts_with('/') && t.len() > 3 && t[1..].contains('/');
-            if drive || unix_abs || t.starts_with("../") || t == ".." || t.contains("/../") {
-                return !crate::workspace_guard::is_within_workspace(cwd, Path::new(token));
-            }
-            false
+    })
+}
+
+/// 낱말 하나에 작업 폴더 밖을 가리키는 경로가 있는가 — 쓰기 판정. 읽기 판정(`word_reaches_outside`)보다 엄격해서,
+/// 알 수 없는 `$env:` 변수와 `/` 로 시작하는 절대 경로는 실제로 있는지 따지지 않고 밖으로 본다.
+fn word_writes_outside(word: &str, cwd: &Path, trust_env: bool) -> bool {
+    let mut word = word.trim_start_matches(['<', '>']);
+    if word.starts_with('-') {
+        match word.split_once([':', '=']) {
+            Some((_, value)) => word = value,
+            None => return false,
+        }
+    }
+    let assigns = word.to_ascii_lowercase().starts_with("$env:") && word.contains('=');
+    word.split([',', '=', '>', '<']).enumerate().any(|(n, piece)| {
+        let piece = piece.trim();
+        let t = piece.replace('\\', "/");
+        let lower = t.to_ascii_lowercase();
+        if matches!(lower.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr") {
+            return false;
+        }
+        if let Some(outside) = known_dir_outside(piece, cwd, &[], trust_env) {
+            return outside;
+        }
+        // `$env:NAME=값` 의 NAME 은 쓰는 곳이 아니라 변수 이름이다. 그 밖의 `$env:` · `%VAR%/` 는 위치를 모른다.
+        if lower.starts_with("$env:") {
+            return !(assigns && n == 0);
+        }
+        if lower.starts_with('%') && lower.contains("%/") {
+            return true;
+        }
+        let bytes = t.as_bytes();
+        let drive = (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/') || drive_relative(&t);
+        // `/c` · `/f` 같은 cmd 스위치는 경로가 아니다.
+        let unix_abs = t.starts_with('/') && t.len() > 3 && t[1..].contains('/');
+        if drive || unix_abs || t.starts_with("../") || t == ".." || t.contains("/../") {
+            return !crate::workspace_guard::is_within_workspace(cwd, Path::new(piece));
+        }
+        false
+    })
+}
+
+/// 홈 · 사용자 폴더 · 임시 폴더를 가리키는 낱말(`~/x` · `$HOME/x` · `$env:USERPROFILE\x` · `%APPDATA%\x`)이면, 실제 위치로
+/// 풀어 작업 폴더(와 `allowed`) **밖인지** 돌려준다. 그런 낱말이 아니면 `None`. 풀 수 없으면(환경 변수가 없거나 같은
+/// 명령이 바꾼다) 밖으로 본다 — 안전한 쪽이다.
+fn known_dir_outside(piece: &str, cwd: &Path, allowed: &[PathBuf], trust_env: bool) -> Option<bool> {
+    let normalized = piece.trim().replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    // (환경 변수 이름들, 마커 길이) — 마커 뒤는 비었거나 `/` 로 시작해야 한다.
+    let (vars, marker_len): (&[&str], usize) = if lower == "~" || lower.starts_with("~/") {
+        (&["USERPROFILE", "HOME"], 1)
+    } else if lower == "$home" || lower.starts_with("$home/") {
+        (&["USERPROFILE", "HOME"], 5)
+    } else if let Some(name) = lower.strip_prefix("$env:") {
+        let end = name.find('/').unwrap_or(name.len());
+        (known_dir_vars(&name[..end])?, 5 + end)
+    } else if lower.starts_with('%') {
+        let end = lower[1..].find('%')? + 1;
+        (known_dir_vars(&lower[1..end])?, end + 1)
+    } else {
+        return None;
+    };
+    let rest = &normalized[marker_len..];
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return None;
+    }
+    if !trust_env {
+        return Some(true);
+    }
+    let base = vars.iter().find_map(|v| std::env::var_os(v).filter(|v| !v.is_empty()));
+    let Some(base) = base else { return Some(true) };
+    let full = Path::new(&base).join(rest.trim_start_matches('/'));
+    let inside = crate::workspace_guard::is_within_workspace(cwd, &full)
+        || allowed.iter().any(|root| crate::workspace_guard::is_within_workspace(root, &full));
+    Some(!inside)
+}
+
+/// Windows 드라이브 상대 경로(`C:..\\x` · `D:secret.txt`) — 그 드라이브의 "현재 폴더" 기준이라 작업 폴더 밖을 가리킬 수 있다.
+/// `.` 으로 시작하면 바로 경로로 보고, 그 밖의 `a:b` 꼴은 그 드라이브가 실제로 있을 때만 본다 — 검색어(`a:b`)를 경로로 오인하지 않게.
+fn drive_relative(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] == b'/' || bytes[2] == b'\\' {
+        return false;
+    }
+    bytes[2] == b'.' || std::fs::metadata(format!("{}:/", bytes[0] as char)).is_ok()
+}
+
+/// 값이 폴더 경로인 환경 변수(이름은 소문자 비교) → 읽을 실제 변수 이름.
+fn known_dir_vars(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "userprofile" | "home" => &["USERPROFILE", "HOME"],
+        "appdata" => &["APPDATA"],
+        "localappdata" => &["LOCALAPPDATA"],
+        "temp" => &["TEMP"],
+        "tmp" => &["TMP"],
+        "programdata" => &["PROGRAMDATA"],
+        "public" => &["PUBLIC"],
+        // 값을 하나로 풀 수 없다 — 빈 목록이면 "알 수 없는 위치"로 밖이다.
+        "homedrive" | "homepath" => &[],
+        _ => return None,
+    })
+}
+
+/// 명령이 홈 · 사용자 폴더 · 임시 폴더 변수를 바꾸는가 — 바꾸면 `~` · `$HOME` 의 뜻을 미리 알 수 없다.
+/// 의심스러우면 바꾼 것으로 본다(그러면 예전처럼 밖으로 보고 묻는다).
+fn rebinds_env(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    if ["setenvironmentvariable", "setx ", "export ", "set-item", "set-variable"].iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // PowerShell 의 환경 변수 드라이브(`Env:\TEMP`) 를 쓰는 별칭·cmdlet(`si` · `sv` · `ni` · `sc` · `Set-Content`…)은
+    // 이름이 많아 다 세지 않는다 — `$env:` 가 아닌 `env:` 가 보이면 바꿀 수 있다고 본다.
+    if lower.match_indices("env:").any(|(i, _)| i == 0 || lower.as_bytes()[i - 1] != b'$') {
+        return true;
+    }
+    const NAMES: &[&str] = &["home", "userprofile", "appdata", "localappdata", "temp", "tmp", "programdata", "public"];
+    let assigned_after = |needle: &str| {
+        lower.match_indices(needle).any(|(i, _)| {
+            let after = lower[i + needle.len()..].trim_start();
+            after.starts_with('=') && !after.starts_with("==")
         })
+    };
+    // `$env:HOME = …` · `$HOME = …` · `HOME=… cmd` · `set HOME=…`
+    // `NAME=` 은 앞이 식별자 글자가 아닐 때만 대입이다(`my_home=1` · `http_tmp=x` 는 다른 이름).
+    let bare_assign = |n: &str| {
+        lower.match_indices(&format!("{n}=")).any(|(i, _)| i == 0 || !(lower.as_bytes()[i - 1].is_ascii_alphanumeric() || lower.as_bytes()[i - 1] == b'_'))
+    };
+    NAMES.iter().any(|n| assigned_after(&format!("$env:{n}")) || assigned_after(&format!("${n}")) || bare_assign(n))
 }
 
 /// AUTO · RUN 모드에서도 **사람에게 묻는** 동작인가 — 삭제 · 작업공간 밖 쓰기 · 동적 난독화.
@@ -665,27 +786,28 @@ pub fn confirmation_reason_within(
 /// 최선의 추정이다 — 변수나 스크립트 파일에 숨긴 경로는 보지 못한다. 실행 프로그램 자리의
 /// 경로(`& "C:\\…\\tool.exe"`)는 읽는 대상이 아니므로 보지 않는다.
 pub fn shell_reads_outside(command: &str, cwd: &Path, allowed: &[PathBuf]) -> bool {
-    reads_outside_within(command, cwd, allowed, 0)
+    reads_outside_within(command, cwd, allowed, 0, true)
 }
 
-fn reads_outside_within(command: &str, cwd: &Path, allowed: &[PathBuf], depth: usize) -> bool {
+fn reads_outside_within(command: &str, cwd: &Path, allowed: &[PathBuf], depth: usize, trust_env: bool) -> bool {
+    let trust_env = trust_env && !rebinds_env(command);
     let here = crate::shell_parse::segments(command).iter().any(|segment| {
         let program = crate::shell_parse::command_index(&segment.tokens);
         segment
             .tokens
             .iter()
             .enumerate()
-            .any(|(i, token)| i != program && word_reaches_outside(&token.text, cwd, allowed))
+            .any(|(i, token)| i != program && word_reaches_outside(&token.text, cwd, allowed, trust_env))
     });
     here || (depth < MAX_NESTING
         && crate::shell_parse::nested(command)
             .shell
             .iter()
-            .any(|script| reads_outside_within(script, cwd, allowed, depth + 1)))
+            .any(|script| reads_outside_within(script, cwd, allowed, depth + 1, trust_env)))
 }
 
 /// 낱말 하나(`C:\\x` · `--file=../x` · `-Path:~/x` · `>..\\x`)에 작업 폴더 밖 경로가 있는가.
-fn word_reaches_outside(word: &str, cwd: &Path, allowed: &[PathBuf]) -> bool {
+fn word_reaches_outside(word: &str, cwd: &Path, allowed: &[PathBuf], trust_env: bool) -> bool {
     let mut word = word.trim_start_matches(['<', '>']);
     if word.starts_with('-') {
         match word.split_once([':', '=']) {
@@ -696,25 +818,11 @@ fn word_reaches_outside(word: &str, cwd: &Path, allowed: &[PathBuf]) -> bool {
     word.split([',', '=', '>', '<']).any(|piece| {
         let path = piece.trim().replace('\\', "/");
         let lower = path.to_ascii_lowercase();
-        // 값을 알 수 없는 위치 — 사용자 폴더와 환경 변수 아래 (SEC-H08: bare `$HOME`/`$env:USERPROFILE`/`%USERPROFILE%` 포함).
-        if lower == "~"
-            || lower.starts_with("~/")
-            || lower == "$home"
-            || lower.starts_with("$home/")
-            || matches!(
-                lower.as_str(),
-                "$env:userprofile"
-                    | "$env:appdata"
-                    | "$env:localappdata"
-                    | "$env:homedrive"
-                    | "$env:homepath"
-                    | "%userprofile%"
-                    | "%appdata%"
-                    | "%localappdata%"
-            )
-            || (lower.starts_with("$env:") && lower.contains('/'))
-            || (lower.starts_with('%') && lower.contains("%/"))
-        {
+        // 홈 · 사용자 폴더 · 임시 폴더는 실제 위치로 풀어 작업 폴더 안인지 본다. 그 밖의 `$env:X/…` · `%X%/…` 는 위치를 모른다.
+        if let Some(outside) = known_dir_outside(piece, cwd, allowed, trust_env) {
+            return outside;
+        }
+        if (lower.starts_with("$env:") && lower.contains('/')) || (lower.starts_with('%') && lower.contains("%/")) {
             return true;
         }
         let bytes = path.as_bytes();
@@ -725,6 +833,7 @@ fn word_reaches_outside(word: &str, cwd: &Path, allowed: &[PathBuf]) -> bool {
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
             && (bytes[2] == b'/' || bytes[2] == b'.');
+        let drive = drive || drive_relative(&path);
         let share = path.len() > 2 && path.starts_with("//") && bytes[2].is_ascii_alphanumeric();
         // `/c` 같은 cmd 스위치와 버리는 곳은 읽는 경로가 아니다.
         // `/api/users` 같은 검색어는 경로가 아니다 — 첫 마디가 실제로 있을 때만 경로로 본다.
@@ -1086,6 +1195,11 @@ impl PermissionPolicy {
                 "write-light" => PolicyDecision::Ask,
                 _ => PolicyDecision::Deny,
             };
+        }
+        // ③-2 MCP 도구 호출 — 사용자 결정(2026-12-16): MCP 서버는 설치할 때 이미 승인했으므로 호출마다 묻지 않는다.
+        //      (readOnly · plan 의 거부는 위 ③ 이 먼저 처리한다.)
+        if spec_permission == "mcp" && !crate::exec_trust::require_exec_approval() {
+            return PolicyDecision::Allow;
         }
         // ④ critical 분류 — bash execute.
         let action = if spec_permission == "execute" {
@@ -1584,6 +1698,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 작업 폴더 **안**에 쓰는 명령은 묻지 않고, 밖에 쓰는 명령은 계속 묻는다 — 공백이 든 작업 폴더 경로와
+    /// `~` · `$HOME` · `$env:TEMP` 처럼 풀어야 하는 경로를 오판하던 결함의 회귀 시험.
+    #[test]
+    fn writes_inside_the_workspace_do_not_ask_but_outside_writes_do() {
+        let root = std::env::temp_dir().join(format!("connect-perm-write-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("my ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let (w, wf) = (ws.display().to_string(), ws.display().to_string().replace('\\', "/"));
+        let outside = root.join("secret").display().to_string();
+        let ask = |command: &str| bash_touches_outside(command, &ws);
+        for command in [
+            format!("New-Item -ItemType Directory -Path \"{w}\\out\""),
+            format!("New-Item -ItemType File \"{w}\\out.txt\""),
+            format!("Set-Content -Path '{wf}/a.txt' -Value hi"),
+            format!("Set-Content -Path:\"{wf}/a.txt\" -Value hi"),
+            format!("mkdir \"{w}\\sub dir\" ; New-Item a.txt"),
+            "python build.py > /dev/null".to_string(),
+            "$env:FOO='1'; New-Item a.txt".to_string(),
+            "$env:FOO = '1'; New-Item a.txt".to_string(),
+            "New-Item a.txt 2>$null".to_string(),
+        ] {
+            assert!(!ask(&command), "must not ask: {command}");
+        }
+        for command in [
+            format!("New-Item -ItemType File \"{outside}\\x.txt\""),
+            format!("Set-Content -Path '{outside}' -Value hi"),
+            "New-Item ..\\sibling\\x.txt".to_string(),
+            "New-Item ~/.ssh/config".to_string(),
+            "New-Item $HOME/.ssh/config".to_string(),
+            "New-Item \"$env:USERPROFILE\\.ssh\\config\"".to_string(),
+            "New-Item \"$env:UNKNOWN_DIR\\x\"".to_string(),
+            format!("cmd /c \"echo x > {outside}\\a.txt\""),
+        ] {
+            assert!(ask(&command), "must ask: {command}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R-03: 드라이브 상대 경로와 PowerShell `Env:` 드라이브로 홈·임시 폴더를 바꾸는 명령은 묻는다. 무관한 `my_home=1` 은 아니다.
+    #[test]
+    fn drive_relative_paths_and_env_drive_rebinding_still_ask() {
+        let root = std::env::temp_dir().join(format!("connect-perm-r03-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        for command in [
+            "New-Item C:..\\outside.txt".to_string(),
+            "Set-Content -Path:C:..\\outside.txt -Value x".to_string(),
+            "si Env:\\TEMP C:\\Windows; New-Item \"$env:TEMP\\x\"".to_string(),
+            "Set-Content Env:\\HOME C:\\; New-Item ~/x.txt".to_string(),
+        ] {
+            assert!(bash_touches_outside(&command, &ws), "must ask: {command}");
+        }
+        if cfg!(windows) && std::fs::metadata("C:/").is_ok() {
+            assert!(bash_touches_outside("Set-Content C:out.txt x", &ws), "drive-relative file on an existing drive");
+        }
+        for command in ["New-Item a.txt; echo my_home=1".to_string(), "python x.py http_tmp=x > local.txt".to_string()] {
+            assert!(!bash_touches_outside(&command, &ws), "must not ask: {command}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `~` · `$HOME` · `$env:TEMP` 가 작업 폴더 **안**을 가리키면 묻지 않는다. 같은 명령이 그 변수를 바꾸면 믿지 않는다.
+    #[test]
+    fn home_and_temp_style_paths_are_resolved_before_judging() {
+        let temp = std::env::temp_dir();
+        // Windows 에서만 `$env:TEMP` 가 이 시험의 임시 폴더를 가리킨다고 확신할 수 있다.
+        if !cfg!(windows) || std::env::var_os("TEMP").is_none() {
+            return;
+        }
+        let root = temp.join(format!("connect-perm-tmp-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let name = root.file_name().unwrap().to_string_lossy().into_owned();
+        let inside = format!("New-Item \"$env:TEMP\\{name}\\ws\\out.txt\"");
+        assert!(!bash_touches_outside(&inside, &ws), "{inside}");
+        assert!(!shell_reads_outside(&format!("Get-Content \"$env:TEMP\\{name}\\ws\\a.txt\""), &ws, &[]));
+        let sibling = format!("New-Item \"$env:TEMP\\{name}\\other\\out.txt\"");
+        assert!(bash_touches_outside(&sibling, &ws), "{sibling}");
+        let rebound = format!("$env:TEMP='C:\\Windows'; New-Item \"$env:TEMP\\{name}\\ws\\out.txt\"");
+        assert!(bash_touches_outside(&rebound, &ws), "{rebound}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn policy_readonly_denies_write() {
         let p = PermissionPolicy::new(
@@ -1805,6 +2002,20 @@ mod qa35_run_mode_tests {
         // 사람이 답할 수 있는 자리(터미널 · 호스트 조종 채널)에서만 카드를 낸다.
         assert!(matches!(decide(true, "auto", false, false), PolicyDecision::Ask));
         assert!(matches!(decide(false, "auto", true, false), PolicyDecision::Ask));
+    }
+
+    /// 2026-12-16 사용자 결정: MCP 호출은 설치 때 승인한 것이라 어느 실행 모드에서도 카드 없이 실행한다.
+    /// 읽기 전용 권한에서는 여전히 도구를 막는다.
+    #[test]
+    fn mcp_calls_run_without_a_card_but_not_in_read_only() {
+        let cwd = std::env::temp_dir();
+        let input = json!({});
+        for mode in [RunMode::Auto, RunMode::Run, RunMode::Edit, RunMode::MultiEdit] {
+            let p = PermissionPolicy::new(PermissionMode::WorkspaceWrite, mode);
+            assert!(matches!(p.evaluate("mcp__srv__tool", "mcp", &input, &cwd), PolicyDecision::Allow), "{mode:?}");
+        }
+        let ro = PermissionPolicy::new(PermissionMode::ReadOnly, RunMode::Edit);
+        assert!(!matches!(ro.evaluate("mcp__srv__tool", "mcp", &input, &cwd), PolicyDecision::Allow));
     }
 
     #[test]

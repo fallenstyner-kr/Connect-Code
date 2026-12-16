@@ -136,20 +136,12 @@ pub struct NotepadStore {
 
 impl NotepadStore {
     pub fn load(workspace: &Path) -> Self {
-        let path = crate::storage::path(workspace, "notepad.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        crate::storage::read_json_or_backup(&crate::storage::path(workspace, "notepad.json"))
     }
 
     pub fn save(&self, workspace: &Path) -> std::io::Result<()> {
-        let dir = crate::storage::root(workspace);
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(
-            dir.join("notepad.json"),
-            serde_json::to_string_pretty(self).unwrap_or_default(),
-        )
+        crate::storage::save_json_atomic(&crate::storage::root(workspace).join("notepad.json"), self)
+            .map_err(std::io::Error::other)
     }
 
     /// 티어에 항목 추가 — cap(기본 50) 초과면 오래된 것 제거.
@@ -320,12 +312,9 @@ impl RateLimitWaitStore {
             waiting_until: (now_ms + wait_ms).to_string(),
             reason: reason.to_string(),
         };
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(
+        let _ = crate::storage::atomic_write(
             &self.path,
-            serde_json::to_string(&state).unwrap_or_default(),
+            serde_json::to_string(&state).unwrap_or_default().as_bytes(),
         );
         state
     }
@@ -395,20 +384,12 @@ pub struct WorkflowStore {
 
 impl WorkflowStore {
     pub fn load(workspace: &Path) -> Self {
-        let path = crate::storage::path(workspace, "workflows.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        crate::storage::read_json_or_backup(&crate::storage::path(workspace, "workflows.json"))
     }
 
     pub fn save(&self, workspace: &Path) -> std::io::Result<()> {
-        let dir = crate::storage::root(workspace);
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(
-            dir.join("workflows.json"),
-            serde_json::to_string_pretty(self).unwrap_or_default(),
-        )
+        crate::storage::save_json_atomic(&crate::storage::root(workspace).join("workflows.json"), self)
+            .map_err(std::io::Error::other)
     }
 
     /// 새 워크플로 — `kind` + `objective`.
@@ -489,13 +470,9 @@ pub struct GeneratedSkillStore {
 
 impl GeneratedSkillStore {
     pub fn load(workspace: &Path) -> Self {
-        let path = crate::storage::root(workspace)
-            .join("skills-generated")
-            .join("index.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        crate::storage::read_json_or_backup(
+            &crate::storage::root(workspace).join("skills-generated").join("index.json"),
+        )
     }
 
     pub fn save(&self, workspace: &Path) -> std::io::Result<()> {

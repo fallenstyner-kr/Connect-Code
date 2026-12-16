@@ -161,7 +161,7 @@ async fn read_error_body(
 ) -> String {
     let limit = std::time::Duration::from_millis(timeout_ms.max(1_000));
     tokio::select! {
-        r = tokio::time::timeout(limit, resp.text()) => r.ok().and_then(|t| t.ok()).unwrap_or_default(),
+        r = tokio::time::timeout(limit, crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES)) => r.ok().and_then(|t| t.ok()).unwrap_or_default(),
         _ = wait_cancelled(cancel) => String::new(),
     }
 }
@@ -316,7 +316,7 @@ impl Provider {
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 if (200..300).contains(&status) {
-                    match resp.json::<Value>().await {
+                    match crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES).await {
                         Ok(v) => crate::doctor::ProbeResult {
                             reachable: true,
                             status: Some(status),
@@ -367,10 +367,10 @@ impl Provider {
         let r = self.get_with_timeout(&url, timeout_ms.max(1_000)).await?;
         if !r.status().is_success() {
             let status = r.status();
-            let text = r.text().await.unwrap_or_default();
+            let text = crate::http_pool::read_bounded_text(r, crate::http_pool::ERROR_BODY_MAX_BYTES).await.unwrap_or_default();
             anyhow::bail!("HTTP {status}: {}", truncate(&text, 300));
         }
-        let v: Value = r.json().await?;
+        let v: Value = crate::http_pool::read_bounded_json(r, crate::http_pool::JSON_BODY_MAX_BYTES).await.map_err(anyhow::Error::msg)?;
         Ok(extract_models(&v).unwrap_or_default())
     }
 
@@ -393,7 +393,7 @@ impl Provider {
         let props_url = format!("{origin}/props");
         if let Ok(resp) = self.client.get(&props_url).timeout(timeout).send().await {
             if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
+                if let Ok(v) = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES).await {
                     let n_ctx = v["default_generation_settings"]["n_ctx"]
                         .as_u64()
                         .or_else(|| v["n_ctx"].as_u64());
@@ -420,7 +420,7 @@ impl Provider {
         }
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
+                if let Ok(v) = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES).await {
                     if let Some(arr) = v["data"].as_array() {
                         let target = self.settings.model.trim().to_ascii_lowercase();
                         let picked = arr
@@ -1883,7 +1883,7 @@ impl Provider {
                 let status = resp.status().as_u16();
                 let reachable = (200..300).contains(&status);
                 let models = if reachable {
-                    resp.json::<Value>().await.ok().and_then(|v| extract_models(&v)).unwrap_or_default()
+                    crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES).await.ok().and_then(|v| extract_models(&v)).unwrap_or_default()
                 } else {
                     Vec::new()
                 };

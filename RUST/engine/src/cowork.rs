@@ -88,7 +88,7 @@ fn write_zip(path: &Path, entries: &HashMap<String, String>) -> Result<(), Strin
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     use std::io::Write;
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let file = crate::storage::create_new_file(path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::FileOptions::default();
     let mut names: Vec<&String> = entries.keys().collect();
@@ -109,7 +109,8 @@ fn xml_escape(s: &str) -> String {
 
 /// 새 파일 도구는 기존 파일을 덮어쓰지 않는다 (excel·ppt 와 같은 규칙, BUG-013).
 fn refuse_existing(path: &Path) -> Option<CoworkResult> {
-    path.exists()
+    // 끊어진 링크도 "이미 있음" 으로 본다(`exists()` 는 링크가 가리키는 곳이 없으면 false).
+    std::fs::symlink_metadata(path).is_ok()
         .then(|| CoworkResult::err(format!("file already exists: {} — choose a new name (existing files are never overwritten)", path.display())))
 }
 
@@ -593,7 +594,7 @@ fn pdf_create_with_fonts(path: &Path, lines: &[Value], candidates: Vec<std::path
             return CoworkResult::err(e.to_string());
         }
     }
-    if let Err(e) = std::fs::write(path, pdf) {
+    if let Err(e) = crate::storage::write_new_file(path, &pdf) {
         return CoworkResult::err(e.to_string());
     }
     let mut result = json!({
@@ -824,6 +825,18 @@ fn extract_mapped_text(objects: &[PdfObject]) -> Option<Vec<String>> {
 /// .pdf 텍스트 읽기 — `%PDF-` 시그니처 검증 후, 글자표(ToUnicode)가 있으면 그것으로, 없으면
 /// `(ascii) Tj` 및 `<utf16be-hex> Tj` 를 읽는다 (`BUG-003` · `BUG-022`).
 pub fn pdf_read(path: &Path) -> CoworkResult {
+    // B-06: 통째로 메모리에 올리므로 크기 상한을 둔다(다른 문서 읽기 도구의 상한과 같은 규모).
+    const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > MAX_PDF_BYTES {
+            return CoworkResult::err(format!(
+                "PDF is too large to read ({} MiB, limit {} MiB): {}",
+                meta.len() / (1024 * 1024),
+                MAX_PDF_BYTES / (1024 * 1024),
+                path.display()
+            ));
+        }
+    }
     let raw = match std::fs::read(path) {
         Ok(r) => r,
         Err(e) => return CoworkResult::err(e.to_string()),
@@ -849,12 +862,19 @@ pub fn pdf_read(path: &Path) -> CoworkResult {
         .filter(|o| page.is_match(&o.dict))
         .count()
         .max(if lines.is_empty() { 0 } else { 1 });
-    CoworkResult::ok(json!({
+    let mut result = json!({
         "path": path.to_string_lossy(),
         "pages": pages,
         // plan2 P2-26: 같은 내용을 "lines" 배열로 또 싣던 것을 뺐다 — 매 호출 토큰이 두 배였다.
         "text": lines.join("\n"),
-    }))
+    });
+    // B-06: 글자를 하나도 못 읽었으면 "빈 문서" 로 오해하지 않게 알린다.
+    if lines.iter().all(|line| line.trim().is_empty()) {
+        result["warning"] = json!(
+            "no text could be extracted — the PDF may be scanned images, encrypted, damaged, or use fonts this reader cannot decode"
+        );
+    }
+    CoworkResult::ok(result)
 }
 
 fn pdf_escape(s: &str) -> String {
@@ -984,7 +1004,7 @@ pub fn image_create(
             return CoworkResult::err(e.to_string());
         }
     }
-    match std::fs::write(path, &png) {
+    match crate::storage::write_new_file(path, &png) {
         Ok(()) => CoworkResult::ok(json!({
             "path": path.to_string_lossy(),
             "width": width,
@@ -1272,6 +1292,18 @@ mod tests {
         let d = std::env::temp_dir().join(format!("connect-cowork-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// B-06: 텍스트를 못 꺼낸 PDF 는 빈 성공이 아니라 경고를 붙인다.
+    #[test]
+    fn pdf_read_warns_when_no_text_can_be_extracted() {
+        let d = ws();
+        let p = d.join("empty.pdf");
+        std::fs::write(&p, b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF").unwrap();
+        let r = pdf_read(&p);
+        assert!(r.ok, "{}", r.message);
+        assert!(r.value["warning"].as_str().unwrap_or("").contains("no text"), "{}", r.value);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

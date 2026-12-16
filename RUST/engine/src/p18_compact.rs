@@ -153,10 +153,8 @@ impl ParallelAgentTaskStore {
     /// `apply_agent_merge` 가 완료된 task 의 브랜치를 여기에서 resolves.
     pub fn load(workspace: &Path) -> Self {
         let path = crate::storage::root(&workspace).join("agents.json");
-        let tasks: Vec<ParallelAgentTask> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        // Q-09: 손상된 파일은 `.corrupt-*.bak` 로 보관하고 빈 목록으로 시작한다.
+        let tasks: Vec<ParallelAgentTask> = crate::storage::read_json_or_backup(&path);
         ParallelAgentTaskStore { tasks }
     }
 
@@ -201,23 +199,10 @@ impl ParallelAgentTaskStore {
 
     /// 잠금은 호출자가 쥔다 (`save` · `update`). std `Mutex` 는 재진입이 안 된다.
     fn write_unlocked(&self, workspace: &Path) {
-        let dir = crate::storage::root(&workspace);
-        if std::fs::create_dir_all(&dir).is_ok() {
-            if let Ok(raw) = serde_json::to_string_pretty(&self.tasks) {
-                let path = dir.join("agents.json");
-                let tmp = path.with_extension(format!(
-                    "tmp.{}.{}",
-                    std::process::id(),
-                    uuid::Uuid::new_v4().simple()
-                ));
-                if std::fs::write(&tmp, &raw).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-                    let _ = std::fs::remove_file(&path);
-                    if std::fs::rename(&tmp, &path).is_err() {
-                        let _ = std::fs::write(&path, &raw);
-                        let _ = std::fs::remove_file(&tmp);
-                    }
-                }
-            }
+        // Q-09: 공용 원자적 쓰기 — 교체가 안 될 때 원본을 먼저 지우던 자체 폴백을 없앴다.
+        let path = crate::storage::root(&workspace).join("agents.json");
+        if let Err(e) = crate::storage::save_json_atomic(&path, &self.tasks) {
+            crate::storage::warn_save_failed_once("agents.json", &e);
         }
     }
 

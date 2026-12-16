@@ -43,13 +43,15 @@ pub fn read_ui_state(config_file: &str) -> Value {
 /// UI 상태 부분 패치를 `config.json["desktopUi"]` 에 병합 저장한다.
 /// 기존 `config.json` 이 존재하지만 손상된 JSON 인 경우 무음 덮어쓰기로 원본이 유실되지 않게 건너뛴다.
 pub fn save_ui_state(config_file: &str, patch: &Value) -> Value {
+    // X-06: 잠금 안에서 검사한다(검사와 쓰기 사이에 다른 저장이 끼지 않게). 손상됐거나 객체가 아닌(`[]` 등) 설정은
+    // `read_cfg` 가 `{}` 로 바꿔 통째로 덮어쓰게 되므로 그대로 둔다.
+    let guard = crate::config_file::lock();
     if let Ok(raw) = std::fs::read_to_string(config_file) {
         let trimmed = raw.trim_start_matches('\u{feff}').trim();
-        if !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_err() {
+        if !trimmed.is_empty() && !serde_json::from_str::<Value>(trimmed).is_ok_and(|v| v.is_object()) {
             return read_ui_state(config_file);
         }
     }
-    let guard = crate::config_file::lock();
     let mut cfg = read_cfg(config_file);
     if !cfg["desktopUi"].is_object() {
         cfg["desktopUi"] = json!({});
@@ -604,6 +606,24 @@ mod tests {
         std::fs::write(&cfg, broken).unwrap();
         let _ = save_ui_state(cfg.to_str().unwrap(), &json!({ "theme": "light" }));
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// X-06: 유효하지만 객체가 아닌 JSON(`[]`)도 `{}` 로 바꿔 덮어쓰지 않는다.
+    #[test]
+    fn x06_save_ui_state_does_not_overwrite_a_non_object_config() {
+        let dir = std::env::temp_dir().join(format!("connect-x06-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "[1, 2]").unwrap();
+        let _ = save_ui_state(cfg.to_str().unwrap(), &json!({ "theme": "light" }));
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "[1, 2]");
+        // 정상 객체 설정과 빈 파일은 그대로 저장된다.
+        std::fs::write(&cfg, "{\"model\":\"m\"}").unwrap();
+        assert_eq!(save_ui_state(cfg.to_str().unwrap(), &json!({ "theme": "light" }))["theme"], "light");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved["model"], "m");
+        assert_eq!(saved["desktopUi"]["theme"], "light");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

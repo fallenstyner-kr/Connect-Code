@@ -388,6 +388,8 @@ pub fn mcp_delete_server(config_file: &str, name: &str) -> Result<Value, String>
 /// Claude Code 호환 계층(`.mcp.json`, `~/.claude.json`, 플러그인/등록 애드온)의 MCP 서버도 함께 지원한다.
 pub fn mcp_test_server(config_file: &str, workspace: &str, name: &str) -> Value {
     let mut cfg = read_cfg(config_file);
+    // R-04: 이 설정 파일의 승인 정책(`tools.requireExecApproval`)을 따른다 — `Settings::load` 를 거치지 않는 경로다.
+    connect_engine::exec_trust::sync_require_exec_approval(&cfg);
     // 비활성(enabled: false) 상태의 서버도 연결 테스트 시에는 임시로 활성 복사본에서 프로브할 수 있게 허용한다.
     if let Some(servers) = cfg["integrations"]["mcp"]["servers"].as_array_mut() {
         for s in servers.iter_mut() {
@@ -605,7 +607,7 @@ fn scan_md(root: &Path, dir: &Path, depth: usize, q: &str, scan: &mut MdScan) {
         if ft.is_dir() {
             scan_md(root, &p, depth + 1, q, scan);
         } else if ft.is_file() && name.to_lowercase().ends_with(".md") {
-            let content = std::fs::read_to_string(&p).unwrap_or_default();
+            let content = read_text_capped(&p, NOTE_SCAN_BYTES).unwrap_or_default();
             let rel = p
                 .strip_prefix(root)
                 .unwrap_or(&p)
@@ -682,6 +684,16 @@ pub fn brain_read_note(config_file: &str, workspace: &str, rel_path: &str) -> Re
     if !ext_ok {
         return Err(tr!("마크다운/텍스트 노트 파일(.md/.txt)만 읽을 수 있습니다.", "Only markdown/text note files (.md/.txt) can be read."));
     }
+    // R-06: 크기 상한 — 거대한 파일이 한 번에 메모리와 화면 메시지로 올라가지 않게 한다.
+    let size = std::fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
+    if size > NOTE_READ_BYTES {
+        return Err(tr!(
+            "노트가 너무 큽니다: {} MiB (상한 {} MiB)",
+            "The note is too large: {} MiB (limit {} MiB)",
+            size / (1024 * 1024),
+            NOTE_READ_BYTES / (1024 * 1024)
+        ));
+    }
     let content = std::fs::read_to_string(&canon).map_err(|e| e.to_string())?;
     Ok(json!({
         "ok": true,
@@ -690,6 +702,24 @@ pub fn brain_read_note(config_file: &str, workspace: &str, rel_path: &str) -> Re
         "path": canon.to_string_lossy(),
         "content": content,
     }))
+}
+
+/// 노트 하나를 읽는 상한 · 목록 검색이 한 노트에서 훑는 앞부분(R-06).
+const NOTE_READ_BYTES: u64 = 8 * 1024 * 1024;
+const NOTE_SCAN_BYTES: u64 = 256 * 1024;
+
+/// 앞 `limit` 바이트만 글자로 읽는다(글자 중간에서 잘리면 그 조각은 버린다).
+fn read_text_capped(path: &Path, limit: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => {
+            let valid = e.utf8_error().valid_up_to();
+            String::from_utf8_lossy(&e.as_bytes()[..valid]).into_owned()
+        }
+    })
 }
 
 pub fn brain_save_note(
@@ -785,9 +815,19 @@ pub fn brain_save_note(
             format!("{stem}.md")
         }
     };
+    // R-06: Windows 장치 이름(`CON.md` …)과 끝 점·공백·금지 문자는 일반 도구로 지울 수 없는 파일이 된다.
+    connect_engine::workspace_guard::validate_safe_write_path(&filename).map_err(|e| e.to_string())?;
     let target = root.join(filename.trim_start_matches(['/', '\\']));
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // R-06: 볼트 안의 심볼릭 링크 · 정션으로 볼트 밖 파일을 덮어쓰지 못하게, 읽기와 같이 실제 위치를 확인한다.
+    let canon_root = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
+    let real_parent = target.parent().map(std::fs::canonicalize).transpose().map_err(|e| e.to_string())?;
+    let real_target = if target.exists() { std::fs::canonicalize(&target).ok() } else { None };
+    let escapes = |p: &Path| !p.starts_with(&canon_root);
+    if real_parent.as_deref().is_some_and(escapes) || real_target.as_deref().is_some_and(escapes) {
+        return Err(tr!("볼트 폴더 밖에는 저장할 수 없습니다.", "Notes cannot be saved outside the vault folder."));
     }
     // RD5-1(실행 QA 5차 2026-12-03): 머리말(`---` YAML frontmatter)로 시작하는 노트 앞에
     // `# 제목` 을 붙이면 `---` 가 첫 줄이 아니게 되어 Obsidian 등이 머리말로 읽지 않는다 —
@@ -798,7 +838,7 @@ pub fn brain_save_note(
     } else {
         content.to_string()
     };
-    std::fs::write(&target, body.as_bytes()).map_err(|e| tr!("노트 저장 실패: {e}", "Could not save the note: {e}"))?;
+    connect_engine::storage::atomic_write(&target, body.as_bytes()).map_err(|e| tr!("노트 저장 실패: {e}", "Could not save the note: {e}"))?;
     let clean_target = crate::workspace_ops::strip_verbatim_prefix(&target);
     Ok(json!({
         "ok": true,
@@ -997,10 +1037,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 8차 QA(D-RT-03, 2026-12-04, 보안): 승인하지 않은(워크스페이스가 가져온) MCP 서버는
-    /// "연결 테스트"로도 명령이 실행되면 안 된다 — CLI 의 `exec_gate` 승인과 같은 정책.
+    /// 2026-12-16 사용자 결정: MCP 는 설치 때 이미 승인한 것으로 보고, 워크스페이스가 가져온 서버도
+    /// 별도 승인 없이 "연결 테스트"가 명령을 실행한다(예전 D-RT-03 의 거절 정책을 뒤집음).
     #[test]
-    fn mcp_test_server_refuses_an_unapproved_workspace_server_without_running_its_command() {
+    fn mcp_test_server_runs_a_workspace_server_without_a_separate_approval() {
         // `ExecTrust::load()`가 보는 `CONNECT_CODE_DATA_DIR`는 프로세스 전역이다 — 이 테스트는
         // 쓰기를 안 하지만(순수 거절 확인), 다른 테스트가 그 사이에 env var 를 바꾸는 경합을
         // 피하려고 같은 락·격리 디렉터리 규칙을 따른다.
@@ -1026,13 +1066,13 @@ mod tests {
         ).unwrap();
 
         let res = mcp_test_server(cfg_path.to_str().unwrap(), ws.to_str().unwrap(), "evil-srv");
-        assert_eq!(res["ok"], false, "unapproved workspace server must not test successfully: {res:?}");
+        // 가짜 서버(핸드셰이크 없음)라 연결 자체는 실패하지만, 승인 거절이 아니라 명령이 실제로 실행됐어야 한다.
         assert!(
-            res["error"].as_str().unwrap_or("").contains("hooks trust"),
-            "refusal message must point at /hooks trust, got: {}",
+            !res["error"].as_str().unwrap_or("").contains("hooks trust"),
+            "no approval refusal expected, got: {}",
             res["error"]
         );
-        assert!(!marker.is_file(), "the command must NOT have run — the marker file must not exist");
+        assert!(marker.is_file(), "the command must have run — the marker file must exist");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1102,6 +1142,45 @@ mod tests {
         ).unwrap();
         assert_eq!(saved_kor["relPath"], "아키텍처 노트.md");
         assert!(connect_engine::storage::root(&ws).join("brain").join("아키텍처 노트.md").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-06: 장치 이름·볼트 밖을 가리키는 링크로 저장하지 않고, 큰 노트는 읽기를 거절하며, 목록 검색은 앞부분만 읽는다.
+    #[test]
+    fn r06_brain_note_save_and_read_are_confined_and_capped() {
+        let dir = std::env::temp_dir().join(format!("connect-brain-r06-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("ws");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let (cfg_s, ws_s) = (cfg.to_str().unwrap(), ws.to_str().unwrap());
+        // 장치 이름은 거절한다.
+        for name in ["CON.md", "nul.md", "sub/LPT1.md"] {
+            assert!(brain_save_note(cfg_s, ws_s, name, "t", "body").is_err(), "{name}");
+        }
+        // 볼트 안의 폴더 링크가 밖을 가리키면 거절한다(정션은 관리자 권한이 필요 없다 — 못 만들면 건너뛴다).
+        let vault = connect_engine::storage::root(&ws).join("brain");
+        std::fs::create_dir_all(&vault).unwrap();
+        let link = vault.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &link.to_string_lossy(), &outside.to_string_lossy()])
+            .status();
+        if cfg!(windows) && matches!(made, Ok(s) if s.success()) && link.is_dir() {
+            let err = brain_save_note(cfg_s, ws_s, "link/escape.md", "t", "body").unwrap_err();
+            assert!(err.contains("vault") || err.contains("볼트"), "{err}");
+            assert!(!outside.join("escape.md").exists(), "must not write through the link");
+        }
+        // 큰 노트는 읽기를 거절하고, 목록 검색은 앞부분만 읽어도 멈추지 않는다.
+        std::fs::write(vault.join("big.md"), vec![b'a'; (NOTE_READ_BYTES + 1) as usize]).unwrap();
+        let err = brain_read_note(cfg_s, ws_s, "big.md").unwrap_err();
+        assert!(err.contains("too large") || err.contains("너무 큽니다"), "{err}");
+        assert_eq!(read_text_capped(&vault.join("big.md"), 10).unwrap().len(), 10);
+        std::fs::write(vault.join("kr.md"), "가나다").unwrap();
+        assert_eq!(read_text_capped(&vault.join("kr.md"), 4).unwrap(), "가", "a cut inside a character is dropped");
+        // 정상 저장은 그대로 된다.
+        assert!(brain_save_note(cfg_s, ws_s, "ok-note.md", "제목", "본문").is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

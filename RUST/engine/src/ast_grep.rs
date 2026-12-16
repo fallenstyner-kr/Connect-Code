@@ -56,6 +56,19 @@ pub struct AstGrepRunOptions {
 /// 작업 폴더에 설치된 ast-grep — 쓰려면 승인이 필요하다 (`workspace_exec`).
 pub const WORKSPACE_BINARY: &str = "node_modules/.bin/ast-grep";
 
+/// 작업 폴더에 설치된 ast-grep 실행 파일(X-03). Windows 의 npm 은 실행할 수 없는 POSIX 셸 심(`ast-grep` — Win32
+/// 오류 193)과 `ast-grep.cmd` 를 함께 만들므로, Windows 에서는 `.cmd` · `.exe` 만 본다.
+pub fn workspace_binary(workspace: &Path) -> Option<PathBuf> {
+    let base = workspace.join(WORKSPACE_BINARY);
+    if !cfg!(windows) {
+        return base.exists().then_some(base);
+    }
+    ["cmd", "exe"]
+        .iter()
+        .map(|ext| PathBuf::from(format!("{}.{ext}", base.display())))
+        .find(|candidate| candidate.exists())
+}
+
 /// ast-grep 러너 — 원본 `AstGrepRunner`.
 pub struct AstGrepRunner {
     /// 설정된 바이너리 경로(원본 `configuredPath`).
@@ -83,14 +96,7 @@ impl AstGrepRunner {
             .configured
             .clone()
             .filter(|p| Path::new(p).exists())
-            .or_else(|| {
-                let p = workspace.join(WORKSPACE_BINARY);
-                if p.exists() {
-                    Some(p.to_string_lossy().into_owned())
-                } else {
-                    None
-                }
-            })
+            .or_else(|| workspace_binary(workspace).map(|p| p.to_string_lossy().into_owned()))
             .or_else(|| which("ast-grep"));
         if let Some(f) = found {
             self.cached = Some(f.clone());
@@ -282,13 +288,16 @@ fn run(binary: &str, args: &[String], cwd: &Path, timeout: Duration) -> Result<S
 
 /// PATH 에서 바이너리 탐색.
 pub(crate) fn which(name: &str) -> Option<String> {
-    let ext = if cfg!(windows) { ".exe" } else { "" };
+    // Windows 의 전역 npm 설치는 `ast-grep.cmd` 로 노출된다(X-03).
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd"] } else { &[""] };
     // `split_paths` 가 운영체제의 구분자(`;` / `:`)를 쓴다 — 예전엔 `;` 만 봐서 macOS · Linux 에서는 못 찾았다.
     let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path).filter(|d| !d.as_os_str().is_empty()) {
-        let p = dir.join(format!("{name}{ext}"));
-        if p.exists() {
-            return Some(p.to_string_lossy().into_owned());
+        for ext in exts {
+            let p = dir.join(format!("{name}{ext}"));
+            if p.exists() {
+                return Some(p.to_string_lossy().into_owned());
+            }
         }
     }
     None
@@ -349,6 +358,24 @@ fn opts_from_input(input: &Value) -> AstGrepRunOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// X-03: Windows 에서 POSIX 셸 심이 아니라 `.cmd` 를 고르고, 그것이 실제로 실행된다.
+    #[cfg(windows)]
+    #[test]
+    fn x03_windows_picks_the_cmd_shim_and_can_run_it() {
+        let dir = std::env::temp_dir().join(format!("connect-x03-{}", uuid::Uuid::new_v4().simple()));
+        let bin = dir.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("ast-grep"), "#!/bin/sh\necho posix\n").unwrap();
+        assert!(workspace_binary(&dir).is_none(), "셸 심만 있으면 쓸 수 없다");
+        std::fs::write(bin.join("ast-grep.cmd"), "@echo off\r\necho cmd-shim\r\n").unwrap();
+        let found = workspace_binary(&dir).unwrap();
+        assert!(found.to_string_lossy().ends_with("ast-grep.cmd"), "{found:?}");
+        assert!(AstGrepRunner::new(None).find_binary(&dir).unwrap().ends_with("ast-grep.cmd"));
+        let out = run(&found.to_string_lossy(), &[], &dir, Duration::from_secs(10)).unwrap();
+        assert_eq!(out.trim(), "cmd-shim");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn model_values_are_never_read_as_flags() {

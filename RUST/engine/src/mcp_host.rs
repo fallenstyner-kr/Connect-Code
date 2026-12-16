@@ -872,6 +872,8 @@ impl McpHost {
     }
 
     fn apply(&self, settings: &Value, workspace: &Path, force: &HashSet<String>) {
+        // R-04: 이 설정이 정한 승인 정책으로 판정한다(`Settings::load` 를 거치지 않는 경로도 있다).
+        crate::exec_trust::sync_require_exec_approval(settings);
         let manager = McpManager::from_settings_and_workspace(settings, workspace);
         let approvals: BTreeMap<String, crate::exec_trust::ExecItem> = manager.workspace_items().into_iter().collect();
         let trust = crate::exec_trust::ExecTrust::load();

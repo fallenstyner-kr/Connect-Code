@@ -207,7 +207,8 @@ pub fn render_recall_block(
             .unwrap_or(0);
         let fence = "`".repeat(std::cmp::max(3, longest_run + 1));
         let entry = format!("{source}\n{fence}\n{text}\n{fence}");
-        let entry = if bytes_of(&entry) + 1 > max_bytes - bytes_of(RECALL_HEADER) {
+        // Q-03: 예산이 헤더보다 작아도(설정값 `recall.maxBytes`) 뺄셈이 넘치지 않게 한다.
+        let entry = if bytes_of(&entry) + 1 > max_bytes.saturating_sub(bytes_of(RECALL_HEADER)) {
             // 한 항목이 예산보다 크다 — 포인터 줄 (ID · 바이트 수).
             format!("{source} {} bytes", text.as_bytes().len())
         } else {
@@ -388,6 +389,16 @@ mod tests {
 
     /// G-08 (p9) — 렌더 규칙 (명세): 고정 헤더 · 출처 줄 · 펜스 (본문 최장 백틱 줄보다 길게) ·
     /// 예산 초과 항목은 포인터 줄.
+    /// Q-03 — 예산이 헤더보다 작아도 패닉하지 않고 빈 블록을 낸다.
+    #[test]
+    fn q03_render_recall_block_with_a_tiny_budget_does_not_underflow() {
+        let items = vec![RecallItem { source_type: "message".into(), source_id: "m_1".into(), score: 0.9, bytes: 40 }];
+        let material = |i: &RecallItem| Some((i.source_id.clone(), "assistant".to_string(), 1u64, "t".to_string(), "본문".to_string()));
+        for budget in [0usize, 10, 69] {
+            assert!(render_recall_block(budget, &items, &material).is_empty(), "{budget}");
+        }
+    }
+
     #[test]
     fn render_recall_block_rules() {
         let items = vec![

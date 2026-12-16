@@ -422,6 +422,85 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic_write: rename failed")))
 }
 
+/// Q-04: 새 파일을 **이미 있으면 실패**하도록 만든다(`create_new`). `exists()` 확인 뒤 `File::create`/`fs::write` 는
+/// (1) 그 사이에 생긴 같은 이름의 파일을 잘라 버리고 (2) 끊어진 심볼릭 링크를 "없음" 으로 보아 링크를 따라 다른 곳에 만든다.
+/// 이미 있는 이름(링크 포함)이면 `AlreadyExists` 를 영어 한 줄로 돌려준다.
+pub fn create_new_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            std::io::Error::new(e.kind(), format!("file already exists: {}", path.display()))
+        } else {
+            e
+        }
+    })
+}
+
+/// `create_new_file` 로 만들고 바이트를 쓴다.
+pub fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = create_new_file(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// S-02: 사용자 파일(소스·문서)을 쓴다 — `fs::write` 는 대상을 먼저 0바이트로 잘라, 디스크가 가득 차거나 도중에 죽으면
+/// 원본이 빈 파일·반쪽이 된다. 같은 폴더의 임시 파일에 **먼저 다 쓴 뒤** 교체하므로 쓰기가 실패하면 원본은 그대로다.
+///
+/// 교체가 맞지 않는 경우는 예전처럼 제자리에 쓴다: 새 파일(잃을 것이 없다) · 읽기 전용 · 다른 이름으로 연결된 하드 링크(Unix) ·
+/// 폴더에 임시 파일을 만들 수 없는 경우 · 다른 프로그램이 열어 둔 파일이라 교체가 거절된 경우(Windows). 링크(심볼릭)는 링크가
+/// 아니라 가리키는 실제 파일에 쓴다. shortcut: Windows 에서는 하드 링크 수를 알 수 없어(표준 라이브러리에 없다) 하드 링크 파일은
+/// 교체되어 링크가 끊어진다 — 필요해지면 Win32 `GetFileInformationByHandle` 로 확인한다.
+pub fn write_user_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    };
+    let meta = match std::fs::metadata(&target) {
+        Ok(m) if m.is_file() => m,
+        _ => return std::fs::write(&target, bytes),
+    };
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::MetadataExt::nlink(&meta) > 1;
+    #[cfg(not(unix))]
+    let linked = false;
+    if meta.permissions().readonly() || linked {
+        return std::fs::write(&target, bytes);
+    }
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp_name = format!(
+        ".{}.cc-tmp-{}-{seq}",
+        target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        std::process::id()
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+    let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+        Ok(f) => f,
+        // 폴더에 새 파일을 못 만들면(권한) 원본은 건드리지 않았으니 제자리 쓰기로 되돌아간다.
+        Err(_) => return std::fs::write(&target, bytes),
+    };
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(e) = written {
+        // 여기서 제자리 쓰기로 가면 안 된다 — 디스크가 가득 찬 경우 원본을 잘라 버린다.
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+    match std::fs::rename(&tmp_path, &target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // 다른 프로그램이 열어 둔 파일 등 — 교체는 거절됐지만 같은 크기의 제자리 쓰기는 되는 환경이 있다.
+            let _ = std::fs::remove_file(&tmp_path);
+            std::fs::write(&target, bytes)
+        }
+    }
+}
+
 /// plan/11 N-2·N-7: 상태 파일(JSON)을 읽는다. 파일이 없으면 기본값, **있는데 읽을 수 없으면 옆에
 /// `<이름>.corrupt-<초>.bak` 로 보관한 뒤** 기본값을 돌려준다 — 예전에는 조용히 빈 값으로 시작해 다음
 /// 저장이 손상된 원본을 덮어썼다. 같은 내용의 백업이 이미 있으면 새로 만들지 않는다.
@@ -614,6 +693,68 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("connect-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("tmpdir");
         dir
+    }
+
+    /// Q-04 — 새 파일은 이미 있는 이름(끊어진 링크 포함)이면 만들지 않고 내용도 지킨다.
+    #[test]
+    fn create_new_file_refuses_existing_names_and_dangling_links() {
+        let dir = tmp("q04");
+        let f = dir.join("a.bin");
+        write_new_file(&f, b"one").unwrap();
+        let err = write_new_file(&f, b"two").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(err.to_string().starts_with("file already exists:"), "{err}");
+        assert_eq!(std::fs::read(&f).unwrap(), b"one");
+        let outside = dir.join("outside.bin");
+        let link = dir.join("link.bin");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&outside, &link).is_ok();
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        if made {
+            assert!(write_new_file(&link, b"x").is_err());
+            assert!(!outside.exists(), "the dangling link must not be followed");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// S-02 — 사용자 파일 쓰기: 내용이 바뀌고, 임시 파일이 남지 않고, 새 파일 · 읽기 전용 · 링크 대상도 예전처럼 동작한다.
+    #[test]
+    fn write_user_file_replaces_content_without_leaving_temp_files() {
+        let dir = tmp("s02");
+        let f = dir.join("a.txt");
+        write_user_file(&f, b"first").unwrap(); // 새 파일
+        assert_eq!(std::fs::read(&f).unwrap(), b"first");
+        write_user_file(&f, "두번째 내용".as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "두번째 내용");
+        write_user_file(&f, b"").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap().len(), 0);
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["a.txt".to_string()], "no temp file may stay behind: {names:?}");
+
+        // 읽기 전용 파일은 예전처럼 거절된다.
+        std::fs::write(&f, "keep").unwrap();
+        let mut perm = std::fs::metadata(&f).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&f, perm.clone()).unwrap();
+        assert!(write_user_file(&f, b"nope").is_err());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "keep");
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&f, perm).unwrap();
+
+        // 심볼릭 링크는 링크가 아니라 실제 파일에 쓴다(링크를 만들 권한이 없으면 건너뛴다).
+        let link = dir.join("link.txt");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&f, &link).is_ok();
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink(&f, &link).is_ok();
+        if made {
+            write_user_file(&link, b"via link").unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays a link");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "via link");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

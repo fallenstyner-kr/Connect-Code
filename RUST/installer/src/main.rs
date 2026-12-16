@@ -324,6 +324,12 @@ fn copy_stub_only_as_uninstaller(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 업그레이드 때 지울 구버전 파일의 실제 경로 — 매니페스트의 상대 경로가 설치 폴더 밖을 가리키면 `None` (Q-05).
+fn upgrade_cleanup_path(install_dir: &Path, old_rel: &str) -> Option<PathBuf> {
+    let clean = sanitize_zip_rel_path(old_rel).ok()?;
+    (!clean.as_os_str().is_empty()).then(|| install_dir.join(clean))
+}
+
 fn sanitize_zip_rel_path(name: &str) -> Result<PathBuf, String> {
     let p = Path::new(name);
     let mut clean = PathBuf::new();
@@ -610,7 +616,8 @@ where
         .collect();
     for old_rel in &ours {
         if !new_keys.contains(old_rel) {
-            let old_path = opts.install_dir.join(old_rel);
+            // Q-05: 매니페스트는 설치 폴더 안의 파일이라 손상·변조될 수 있다 — `..` · 절대 경로 항목은 지우지 않는다(제거 경로와 같은 검사).
+            let Some(old_path) = upgrade_cleanup_path(&opts.install_dir, old_rel) else { continue };
             if old_path.is_file() {
                 let _ = remove_file_with_retry(&old_path, 4, 50);
             }
@@ -618,10 +625,15 @@ where
     }
 
     progress(80, "공용 사용자 폴더(Connect Code)를 초기화하는 중...");
-    init_shared_user_folder(&opts.data_dir, !opts.custom_data_dir)?;
+    // B-04: 파일은 이미 확정했다 — 사용자 폴더를 못 만들어도 설치를 실패로 돌리지 않고(엔진이 처음 실행될 때 만든다)
+    // 바로 가기·제거 정보 등록은 계속한다. 마지막 안내에 실패로 알린다.
+    let mut failed: Vec<&str> = Vec::new();
+    if let Err(error) = init_shared_user_folder(&opts.data_dir, !opts.custom_data_dir) {
+        eprintln!("[installer] {error}");
+        failed.push("공용 사용자 폴더");
+    }
 
     progress(90, "바로 가기 및 제거 정보를 등록하는 중...");
-    let mut failed: Vec<&str> = Vec::new();
     if opts.create_desktop_shortcut && create_desktop_shortcut(&opts.install_dir).is_err() {
         failed.push("바탕 화면 바로 가기");
     }
@@ -731,37 +743,30 @@ where
 
     let mut parent_dirs: Vec<PathBuf> = Vec::new();
     let manifest_path = dir.join(MANIFEST_NAME);
-    if let Ok(raw) = fs::read_to_string(&manifest_path) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(arr) = v["files"].as_array() {
-                for item in arr {
-                    if let Some(rel) = item.as_str() {
-                        if self_inside_target && rel.eq_ignore_ascii_case("Uninstall.exe") {
-                            continue;
-                        }
-                        if let Ok(clean_rel) = sanitize_zip_rel_path(rel) {
-                            let p = dir.join(&clean_rel);
-                            remove_file_with_retry(&p, 8, 150)?;
-                            let mut cur = p.parent();
-                            while let Some(d) = cur {
-                                if d == dir {
-                                    break;
-                                }
-                                parent_dirs.push(d.to_path_buf());
-                                cur = d.parent();
-                            }
-                        }
-                    }
-                }
-            }
+    // B-02: 매니페스트가 읽혀도 JSON 이 깨졌거나 `files` 가 없으면 `manifest_files` 가 `None` 이다 — 그때도
+    // 알려진 앱 파일은 지운다(예전엔 아무것도 안 지우고 매니페스트만 지워 성공으로 끝나, 다시는 제거할 수 없었다).
+    // 사용자 파일은 절대 건드리지 않는다.
+    let to_remove: Vec<String> = match manifest_files(&dir) {
+        Some(files) => files.into_iter().filter(|rel| rel != MANIFEST_NAME).collect(),
+        None => {
+            progress(65, "설치 정보를 읽을 수 없어 알려진 프로그램 파일만 삭제합니다...");
+            ["connect-desktop.exe", "connect-engine.exe", "Uninstall.exe"].map(String::from).to_vec()
         }
-    } else {
-        // 매니페스트가 손상·누락된 경우에도 알려진 앱 파일만 개별 삭제한다(사용자 파일은 절대 건드리지 않음).
-        for rel in ["connect-desktop.exe", "connect-engine.exe", "Uninstall.exe"] {
-            if self_inside_target && rel.eq_ignore_ascii_case("Uninstall.exe") {
-                continue;
+    };
+    for rel in &to_remove {
+        if self_inside_target && rel.eq_ignore_ascii_case("Uninstall.exe") {
+            continue;
+        }
+        let Ok(clean_rel) = sanitize_zip_rel_path(rel) else { continue };
+        let p = dir.join(&clean_rel);
+        remove_file_with_retry(&p, 8, 150)?;
+        let mut cur = p.parent();
+        while let Some(d) = cur {
+            if d == dir {
+                break;
             }
-            remove_file_with_retry(&dir.join(rel), 8, 150)?;
+            parent_dirs.push(d.to_path_buf());
+            cur = d.parent();
         }
     }
     remove_file_with_retry(&manifest_path, 8, 150)?;
@@ -2086,6 +2091,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// Q-05 — 변조된 매니페스트의 `..` · 절대 경로는 업그레이드 정리 대상이 되지 않는다.
+    #[test]
+    fn q05_upgrade_cleanup_ignores_manifest_entries_that_leave_the_install_dir() {
+        let dir = std::path::Path::new("C:/Apps/ConnectCode");
+        assert!(super::upgrade_cleanup_path(dir, "../outside.txt").is_none());
+        assert!(super::upgrade_cleanup_path(dir, "a/../../outside.txt").is_none());
+        assert!(super::upgrade_cleanup_path(dir, "/etc/passwd").is_none());
+        assert!(super::upgrade_cleanup_path(dir, "D:/x/y.txt").is_none());
+        assert!(super::upgrade_cleanup_path(dir, "").is_none());
+        assert_eq!(super::upgrade_cleanup_path(dir, "bin/old.dll").unwrap(), dir.join("bin/old.dll"));
+    }
+
     use super::*;
 
     #[cfg(windows)]
@@ -2269,6 +2286,63 @@ mod tests {
         fs::write(ws.join(connect_engine::agent_manager::AGENTS_CONFIG_FILE), "{}").unwrap();
         init_shared_user_folder(&data_dir, false).unwrap();
         assert!(!data_dir.join(connect_engine::agent_manager::AGENTS_CONFIG_FILE).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn fake_payload(root: &Path) -> (Vec<u8>, PathBuf) {
+        let stub = root.join("stub.exe");
+        let stage = root.join("stage");
+        let setup = root.join("Setup.exe");
+        fs::write(&stub, b"MZ-FAKE").unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("connect-desktop.exe"), b"DESKTOP").unwrap();
+        fs::write(stage.join("connect-engine.exe"), b"ENGINE").unwrap();
+        build_self_extracting_installer(&stub, &stage, &setup).unwrap();
+        (read_embedded_payload(&setup).unwrap().unwrap(), setup)
+    }
+
+    fn silent_opts(install_dir: PathBuf, data_dir: PathBuf) -> InstallOptions {
+        InstallOptions {
+            action: Action::SilentInstall,
+            install_dir,
+            data_dir,
+            create_desktop_shortcut: false,
+            create_start_menu_shortcut: false,
+            register_uninstall: false,
+            launch_after_install: false,
+            custom_data_dir: true,
+            explicit_dir: true,
+        }
+    }
+
+    /// B-02: 매니페스트가 깨져 있어도 알려진 설치 파일은 지우고, 사용자 파일은 남긴다(예전엔 아무것도 안 지우고 성공을 보고했다).
+    #[test]
+    fn uninstall_with_a_corrupt_manifest_still_removes_the_known_files() {
+        let root = tmp_dir("b02-corrupt");
+        let (payload, setup) = fake_payload(&root);
+        let target = root.join("App");
+        let opts = silent_opts(target.clone(), root.join("data"));
+        install_from_zip_bytes(&payload, Some(&setup), &opts, |_p, _m| {}).unwrap();
+        fs::write(target.join("mine.txt"), "keep").unwrap();
+        fs::write(target.join(MANIFEST_NAME), "{ not json").unwrap();
+        uninstall_dir(&opts, |_p, _m| {}).unwrap();
+        assert!(!target.join("connect-desktop.exe").exists(), "known app file must be removed");
+        assert!(!target.join("connect-engine.exe").exists());
+        assert_eq!(fs::read_to_string(target.join("mine.txt")).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// B-04: 공용 사용자 폴더를 못 만들어도(데이터 폴더 자리에 파일이 있음) 이미 풀린 설치를 실패로 되돌리지 않는다.
+    #[test]
+    fn install_survives_an_unwritable_data_folder() {
+        let root = tmp_dir("b04-data");
+        let (payload, setup) = fake_payload(&root);
+        let blocked = root.join("data-is-a-file");
+        fs::write(&blocked, b"x").unwrap();
+        let target = root.join("App");
+        let opts = silent_opts(target.clone(), blocked);
+        install_from_zip_bytes(&payload, Some(&setup), &opts, |_p, _m| {}).unwrap();
+        assert!(target.join("connect-desktop.exe").is_file());
         let _ = fs::remove_dir_all(&root);
     }
 

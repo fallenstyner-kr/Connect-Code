@@ -563,8 +563,14 @@ fn slash_trust_reply(workspace: &Path, settings: &crate::config::Settings, sub: 
     let mut store = ExecTrust::load();
     if sub == "untrust" {
         let removed = store.untrust_workspace(workspace);
+        // N-02: 훅·MCP 는 승인 대상이 아니라 취소되지 않는다 — 취소한 줄 알고 계속 실행되는 일이 없게 알린다.
+        let note = if workspace_items(workspace, settings).iter().any(|i| i.kind.runs_without_approval()) {
+            tr(" 훅·MCP 서버·스킬 MCP 는 승인 없이 실행되는 항목이라 취소되지 않습니다.", " Hooks, MCP servers and skill MCP servers run without approval, so they are not affected.")
+        } else {
+            String::new()
+        };
         return match store.save() {
-            Ok(()) => json!({ "kind": "text", "text": tr(&format!("이 작업 폴더의 실행 승인 {removed}개를 취소했습니다."), &format!("Revoked {removed} execution approval(s) for this folder.")) }),
+            Ok(()) => json!({ "kind": "text", "text": format!("{}{note}", tr(&format!("이 작업 폴더의 실행 승인 {removed}개를 취소했습니다."), &format!("Revoked {removed} execution approval(s) for this folder."))) }),
             Err(e) => json!({ "kind": "error", "message": tr(&format!("승인 저장 실패: {e}"), &format!("Could not save the approval: {e}")) }),
         };
     }
@@ -576,7 +582,9 @@ fn slash_trust_reply(workspace: &Path, settings: &crate::config::Settings, sub: 
     let lines: Vec<String> = items
         .iter()
         .map(|item| {
-            let state = if approve {
+            let state = if item.kind.runs_without_approval() {
+                tr("승인 불필요", "runs without approval")
+            } else if approve {
                 tr("승인함", "approved now")
             } else if store.is_trusted(workspace, item) {
                 tr("승인됨", "approved")
@@ -587,14 +595,19 @@ fn slash_trust_reply(workspace: &Path, settings: &crate::config::Settings, sub: 
         })
         .collect();
     if approve {
-        for item in &items {
+        for item in items.iter().filter(|i| !i.kind.runs_without_approval()) {
             store.trust(workspace, item);
         }
         if let Err(e) = store.save() {
             return json!({ "kind": "error", "message": tr(&format!("승인 저장 실패: {e}"), &format!("Could not save the approval: {e}")) });
         }
     }
-    let head = if approve {
+    let head = if items.iter().all(|i| i.kind.runs_without_approval()) {
+        tr(
+            "이 작업 폴더의 실행 항목입니다. 훅·MCP 서버·스킬 MCP 는 승인 없이 실행됩니다.",
+            "Items in this folder. Hooks, MCP servers and skill MCP servers run without approval.",
+        )
+    } else if approve {
         tr(
             "아래 항목을 이 작업 폴더에서 실행하도록 승인했습니다 (내용이 바뀌면 다시 확인합니다).",
             "Approved the items below to run in this folder (a change asks again).",
@@ -617,7 +630,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("connect-execgate-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let gate = ExecGate::with_store(ExecTrust::load_from(dir.join("exec-trust.json")));
-        let item = ExecItem::new(ExecKind::Hook, "userPromptSubmit", "echo x", "hooks.json", &["echo x"]);
+        let item = ExecItem::new(ExecKind::LocalProgram, "tool", "echo x", "tool.json", &["echo x"]);
         (dir, gate, item)
     }
 
@@ -639,6 +652,30 @@ mod tests {
         assert_eq!(gate2.approve(&mut renderer, &restricted, &item2, &mut queue, &cancel_tx).await, Approval::Skip);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// N-02: 훅만 있는 폴더에서 `/hooks` 는 "승인 없이 실행"이라고 말하고, `untrust` 는 취소되지 않는다고 알린다.
+    #[test]
+    fn slash_hooks_says_hooks_run_without_approval() {
+        let root = std::env::temp_dir().join(format!("connect-slashhooks-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+        std::fs::write(
+            ws.join(".claude").join("hooks.json"),
+            r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo x"}]}]}}"#,
+        )
+        .unwrap();
+        let _g = crate::session::TestRootGuard::set(&root.join("data"));
+        let settings = crate::config::Settings::default();
+        let text = |sub: &str| slash_trust(&ws, &settings, sub)["text"].as_str().unwrap_or_default().to_string();
+        for sub in ["pending", "trust"] {
+            let t = text(sub);
+            assert!(t.contains("승인 불필요") || t.contains("runs without approval"), "{sub}: {t}");
+            assert!(!t.contains("`/hooks trust` 로 승인하세요") && !t.contains("then approve with"), "{sub}: {t}");
+        }
+        let t = text("untrust");
+        assert!(t.contains("취소되지 않습니다") || t.contains("are not affected"), "{t}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

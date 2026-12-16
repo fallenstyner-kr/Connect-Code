@@ -54,7 +54,8 @@ fn main() {
     // 05 의 의사코드는 `args().skip(2)` 인데 그건 **JS 래퍼 기준** (`node out/cli.js [args...]`
     // 에서 argv.slice(2)) 이다. 이 래퍼는 exe 로 직접 실행되니 자기 경로가 argv[1] — skip(1).
     // 계약은 JS 와 같게 (패스스루), 의사코드의 숫자가 아니라 그 의도가 정본.
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Q-11: `args()` 는 유효한 유니코드가 아닌 인자(Windows 의 짝 없는 서로게이트 등)에서 패닉한다 — 그대로 넘기는 래퍼는 `args_os()` 로 받는다.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
     let engine = match engine_path() {
         Ok(p) => p,

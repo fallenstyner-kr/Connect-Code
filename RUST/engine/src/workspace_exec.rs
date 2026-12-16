@@ -94,8 +94,7 @@ fn file_digests(base: &Path, words: &[&str]) -> String {
 }
 
 pub fn ast_grep_item(workspace: &Path) -> Option<ExecItem> {
-    let binary = workspace.join(crate::ast_grep::WORKSPACE_BINARY);
-    let binary = binary.exists().then_some(binary);
+    let binary = crate::ast_grep::workspace_binary(workspace);
     let config = ["sgconfig.yml", "sgconfig.yaml"]
         .iter()
         .map(|name| workspace.join(name))
@@ -478,7 +477,8 @@ mod tests {
         assert!(ast_grep_item(&dir).is_none(), "규칙만 있는 설정은 코드를 싣지 않는다");
         std::fs::write(dir.join("sgconfig.yml"), "customLanguages:\n  x:\n    libraryPath: x.dll\n").unwrap();
         let by_config = ast_grep_item(&dir).unwrap();
-        let binary = dir.join(crate::ast_grep::WORKSPACE_BINARY);
+        // Windows 에서는 실행되는 `.cmd` 심이 승인 대상이다(X-03).
+        let binary = PathBuf::from(format!("{}{}", dir.join(crate::ast_grep::WORKSPACE_BINARY).display(), if cfg!(windows) { ".cmd" } else { "" }));
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         std::fs::write(&binary, "one").unwrap();
         let first = ast_grep_item(&dir).unwrap();

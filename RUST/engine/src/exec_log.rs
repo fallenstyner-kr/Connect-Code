@@ -102,7 +102,11 @@ fn mask_named(text: &str) -> String {
                     if let Some(q) = quote {
                         v += 1;
                         let val_start = v;
+                        // Q-11: `\"` · `\\` 이스케이프는 값의 끝이 아니다 — 예전엔 이스케이프 따옴표에서 멈춰 그 뒤의 비밀이 평문으로 남았다.
                         while v < chars.len() && chars[v] != q {
+                            if chars[v] == '\\' && v + 1 < chars.len() {
+                                v += 1;
+                            }
                             v += 1;
                         }
                         let val: String = chars[val_start..v].iter().collect();
@@ -539,6 +543,14 @@ mod tests {
         assert!(size("run-r1.1.jsonl") > 0, "이전 분량은 백업에 남는다");
         assert!(size("run-r1.jsonl") > 0 && size("run-r1.jsonl") <= 200 + 200, "현재 파일은 한도 근처를 넘지 않는다");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Q-11 — JSON 이스케이프 따옴표가 든 비밀 값도 끝까지 가린다.
+    #[test]
+    fn q11_masks_values_containing_escaped_quotes() {
+        let out = redact_secrets(r#"{"apiKey": "ab\"cd-SECRETTAIL-1234567890", "note": "ok"}"#);
+        assert!(!out.contains("SECRETTAIL"), "{out}");
+        assert!(out.contains("note"), "{out}");
     }
 
     #[test]

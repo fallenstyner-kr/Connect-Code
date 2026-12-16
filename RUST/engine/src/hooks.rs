@@ -437,11 +437,12 @@ impl HookExecutor {
             let (program, args) = if cfg!(windows) {
                 // 창 없는 PowerShell 은 stdin 을 OEM(CP949)으로 읽는다 — 입력 JSON 은 UTF-8 이다.
                 let script = format!("try {{ [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false }} catch {{}}\n{rendered}");
-                ("powershell", vec!["-NoProfile".to_string(), "-Command".to_string(), crate::tools::powershell_script(&script)])
+                // N-03: PATH 에 PowerShell 폴더가 없어도 뜨도록 `bash` 도구와 같은 찾기를 쓴다.
+                (crate::tools::windows_powershell(), vec!["-NoProfile".to_string(), "-Command".to_string(), crate::tools::powershell_script(&script)])
             } else {
-                ("sh", vec!["-c".to_string(), rendered.clone()])
+                (std::path::PathBuf::from("sh"), vec!["-c".to_string(), rendered.clone()])
             };
-            let (mut result, aborted) = run_direct(Path::new(program), &args, &hook.command, workspace, Duration::from_secs(secs), control_file, cancel, &env, Some(input));
+            let (mut result, aborted) = run_direct(&program, &args, &hook.command, workspace, Duration::from_secs(secs), control_file, cancel, &env, Some(input));
             // `Write-Error` 는 래퍼 스크립트 전체를 함께 찍는다 — 진짜 사유가 차단 안내 상한 뒤로 밀린다.
             if cfg!(windows) {
                 if let Some(stderr) = result["stderr"].as_str() {

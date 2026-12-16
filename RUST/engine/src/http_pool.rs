@@ -155,9 +155,53 @@ pub async fn read_bounded_text(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// 실패 응답의 본문 상한 — 사유 한 줄이면 충분하다.
+pub const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
+/// 서버가 돌려주는 JSON(모델 목록·메타데이터·비스트리밍 답)의 상한.
+pub const JSON_BODY_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// `read_bounded_text` 로 읽은 본문을 JSON 으로 해석한다(X-08).
+pub async fn read_bounded_json(resp: reqwest::Response, max_bytes: usize) -> Result<serde_json::Value, String> {
+    let text = read_bounded_text(resp, max_bytes).await?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// X-08: 상한 안의 JSON 은 읽고, 넘는 본문과 JSON 이 아닌 본문은 오류로 돌려준다.
+    #[test]
+    fn x08_bounded_json_reads_small_bodies_and_refuses_oversized_ones() {
+        use std::io::{Read, Write};
+        fn serve(body: Vec<u8>) -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut request = [0u8; 2048];
+                    let _ = stream.read(&mut request);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+            });
+            url
+        }
+        let get = |url: String, max: usize| {
+            shared_http_runtime().block_on(async move {
+                let resp = shared_async_client().get(&url).send().await.unwrap();
+                read_bounded_json(resp, max).await
+            })
+        };
+        assert_eq!(get(serve(br#"{"a":1}"#.to_vec()), 1024).unwrap()["a"], 1);
+        let big = format!("{{\"x\":\"{}\"}}", "y".repeat(5000));
+        assert!(get(serve(big.into_bytes()), 1024).unwrap_err().contains("too large"));
+        assert!(get(serve(b"not json".to_vec()), 1024).is_err());
+    }
 
     #[test]
     fn redirects_are_followed_only_within_the_same_server() {

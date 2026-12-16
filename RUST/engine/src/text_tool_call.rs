@@ -84,50 +84,58 @@ fn extract_call_exprs(text: &str) -> Vec<(String, String)> {
             while j < n && bytes[j].is_whitespace() {
                 j += 1;
             }
+            // R-05: `(` 바로 다음(공백 제외)에 `{` 가 와야 하고, 균형 잡힌 `}` 다음에 `)` 가 와야 호출식이다.
+            // 예전엔 `(` 뒤 어디서든 처음 만난 `{...}` 를 본문으로 삼아, 설명 글 속의 `bash()` 와 뒤쪽 JSON 예시가
+            // 합쳐져 실제 도구 호출로 실행됐다.
             if j < n && bytes[j] == '(' {
-                // 중괄호 균형으로 JSON 본문 추출.
-                let mut depth = 0;
                 let mut k = j + 1;
-                let mut in_str = false;
-                let mut esc = false;
-                let mut body_start = k;
-                let mut found = false;
-                while k < n {
-                    let ch = bytes[k];
-                    if in_str {
-                        if esc {
-                            esc = false;
-                        } else if ch == '\\' {
-                            esc = true;
-                        } else if ch == '"' {
-                            in_str = false;
-                        }
-                    } else {
-                        match ch {
-                            '"' => in_str = true,
-                            '{' => {
-                                if depth == 0 {
-                                    body_start = k;
-                                }
-                                depth += 1;
-                            }
-                            '}' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                while k < n && bytes[k].is_whitespace() {
                     k += 1;
                 }
-                if found {
-                    let body: String = bytes[body_start..=k].iter().collect();
-                    out.push((name, body));
-                    i = k + 1;
-                    continue;
+                if k < n && bytes[k] == '{' {
+                    let body_start = k;
+                    let mut depth = 0usize;
+                    let mut in_str = false;
+                    let mut esc = false;
+                    let mut end = None;
+                    while k < n {
+                        let ch = bytes[k];
+                        if in_str {
+                            if esc {
+                                esc = false;
+                            } else if ch == '\\' {
+                                esc = true;
+                            } else if ch == '"' {
+                                in_str = false;
+                            }
+                        } else {
+                            match ch {
+                                '"' => in_str = true,
+                                '{' => depth += 1,
+                                '}' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        end = Some(k);
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        k += 1;
+                    }
+                    if let Some(end) = end {
+                        let mut close = end + 1;
+                        while close < n && bytes[close].is_whitespace() {
+                            close += 1;
+                        }
+                        if close < n && bytes[close] == ')' {
+                            let body: String = bytes[body_start..=end].iter().collect();
+                            out.push((name, body));
+                            i = close + 1;
+                            continue;
+                        }
+                    }
                 }
             }
         }
@@ -170,6 +178,17 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].input["path"], "b.md");
+    }
+
+    #[test]
+    fn call_expression_must_be_name_paren_json_paren() {
+        // R-05: 설명 글 속의 `bash()` 와 뒤쪽 JSON 예시가 합쳐져 실행되면 안 된다.
+        assert!(parse_text_tool_calls("// see bash() then {\"command\":\"rm\"}").is_empty());
+        assert!(parse_text_tool_calls("bash(x) } {\"command\":\"ls\"})").is_empty());
+        assert!(parse_text_tool_calls("bash({\"command\":\"ls\"}").is_empty());
+        let ok = parse_text_tool_calls("bash( {\"command\":\"ls\"} )");
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].name, "bash");
     }
 
     #[test]

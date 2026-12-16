@@ -68,7 +68,7 @@ pub fn base_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "grep".into(),
-            description: "Search text in workspace files (substring per line).".into(),
+            description: "Regex search (Rust regex syntax) of workspace file lines. To find text literally — e.g. `arr[0]`, `a+b`, `foo(` — escape . [ ] ( ) + * ? $ ^ | \\ or set fixed=true.".into(),
             permission: "read".into(),
             aliases: vec![],
             required: vec!["pattern".into()],
@@ -88,7 +88,7 @@ pub fn base_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "list_dir".into(),
-            description: "List directory entries.".into(),
+            description: "List directory entries (folders first, then by name; `dirs` names the folders; at most 500 per call).".into(),
             permission: "read".into(),
             aliases: vec![],
             required: vec![],
@@ -570,6 +570,7 @@ fn spec_to_definition(spec: &ToolSpec) -> Value {
         "grep" => {
             props.insert("path".into(), json!({ "type": "string" }));
             props.insert("caseSensitive".into(), json!({ "type": "boolean" }));
+            props.insert("fixed".into(), json!({ "type": "boolean", "description": "Treat pattern as plain text, not a regex (default false)." }));
         }
         "excel_read" => {
             props.insert(
@@ -2115,6 +2116,10 @@ fn execute_with_options(
             let path = input["path"].as_str().unwrap_or("");
             let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
             let limit = input["limit"].as_u64().map(|l| l as usize);
+            // B-07: limit 0 은 빈 내용에 `nextOffset` 만 돌려줘 같은 호출을 되풀이하게 만든다.
+            if limit == Some(0) {
+                return ToolOutcome::err("limit must be at least 1", json!({ "path": path }));
+            }
             let p = resolve(cwd, path);
             if p.is_dir() {
                 return ToolOutcome::err(
@@ -2257,7 +2262,7 @@ fn execute_with_options(
             } else {
                 content.as_bytes().to_vec()
             };
-            match std::fs::write(&p, &out_bytes) {
+            match crate::storage::write_user_file(&p, &out_bytes) {
                 Ok(()) => ToolOutcome::ok(
                     format!("wrote {} bytes", out_bytes.len()),
                     json!({ "path": path }),
@@ -2274,6 +2279,12 @@ fn execute_with_options(
                 return ToolOutcome::err(e, json!({ "path": path }));
             }
             let p = resolve(cwd, path);
+            if p.is_dir() {
+                return ToolOutcome::err(
+                    format!("path is a directory, not a file: {path} (use list_dir)"),
+                    json!({ "path": path, "isDir": true }),
+                );
+            }
             let raw_bytes = match std::fs::read(&p) {
                 Ok(b) => b,
                 Err(e) => return ToolOutcome::err(format!("read failed: {e}"), json!({ "path": path })),
@@ -2305,7 +2316,7 @@ fn execute_with_options(
                             Ok(b) => b,
                             Err(refused) => return refused,
                         };
-                        match std::fs::write(&p, out_bytes) {
+                        match crate::storage::write_user_file(&p, &out_bytes) {
                             Ok(()) => ToolOutcome::ok("patch applied", json!({ "path": path })),
                             Err(e) => ToolOutcome::err(format!("write failed: {}", io_error_reason(&e)), json!({ "path": path })),
                         }
@@ -2349,6 +2360,7 @@ fn execute_with_options(
                 //    만든 문장을 다음 편집이 찾는 연쇄 편집은 거짓으로 실패했다. 하나라도 실패하면 파일에는
                 //    아무것도 쓰지 않는다(`working` 은 메모리에만 있다).
                 let mut working: String = if is_mixed { decoded.text.clone() } else { original };
+                let before_edits = working.clone();
                 for (i, (search, replace, replace_all)) in edits.iter().enumerate() {
                     // 빈 검색문은 파일 끝에 덧붙이는 것으로 처리됐다(BUG-003).
                     if search.is_empty() {
@@ -2404,14 +2416,20 @@ fn execute_with_options(
                 }
                 // 2) 원래 인코딩 · BOM · 줄바꿈으로 기록(혼합 줄바꿈은 손대지 않은 줄 보존).
                 let content = working;
+                // B-07: 바꿀 글이 같아 실제 변경이 없으면 알린다(오류는 아니다).
+                let changed = content != before_edits;
                 let out_bytes = match encode_or_refuse(&content, decoded.encoding, decoded.line_ending, path) {
                     Ok(b) => b,
                     Err(refused) => return refused,
                 };
-                match std::fs::write(&p, out_bytes) {
+                match crate::storage::write_user_file(&p, &out_bytes) {
                     Ok(()) => ToolOutcome::ok(
-                        format!("applied {} edit(s)", edits.len()),
-                        json!({ "path": path }),
+                        if changed {
+                            format!("applied {} edit(s)", edits.len())
+                        } else {
+                            format!("applied {} edit(s) — the file content did not change", edits.len())
+                        },
+                        json!({ "path": path, "changed": changed }),
                     ),
                     Err(e) => ToolOutcome::err(format!("write failed: {}", io_error_reason(&e)), json!({ "path": path })),
                 }
@@ -2566,6 +2584,14 @@ fn execute_with_options(
                 .as_bool()
                 .or_else(|| input["caseSensitive"].as_bool())
                 .unwrap_or(true);
+            // B-03: `fixed=true` 면 글자 그대로 찾는다 — 기본은 정규식(기존 동작·시험 유지).
+            let literal;
+            let pattern = if input["fixed"].as_bool().unwrap_or(false) {
+                literal = regex::escape(pattern);
+                literal.as_str()
+            } else {
+                pattern
+            };
             match grep_workspace_in(cwd, &search_root, pattern, case_sensitive) {
                 Ok(found) => {
                     let mut message = format!("{} matches in {} files", found.matches.len(), found.scanned);
@@ -2583,7 +2609,7 @@ fn execute_with_options(
                     }
                     ToolOutcome::ok(message, result)
                 }
-                Err(e) => ToolOutcome::err(format!("invalid regex pattern: {e}"), json!({ "pattern": pattern })),
+                Err(e) => ToolOutcome::err(format!("invalid regex pattern: {e} (to search plain text, set fixed=true)"), json!({ "pattern": pattern })),
             }
         }
         "bash" => {
@@ -2597,15 +2623,37 @@ fn execute_with_options(
         "list_dir" => {
             let path = input["path"].as_str().unwrap_or("");
             let p = resolve(cwd, path);
+            if p.is_file() {
+                return ToolOutcome::err(
+                    format!("path is a file, not a directory: {path} (use read_file)"),
+                    json!({ "path": path, "isFile": true }),
+                );
+            }
             match std::fs::read_dir(&p) {
                 Ok(entries) => {
-                    let names: Vec<String> = entries
+                    // S-04: 폴더를 먼저, 이름순으로 — 폴더 이름은 `dirs` 에 따로 싣고(`entries` 는 예전처럼 이름 배열),
+                    // 항목이 아주 많은 폴더가 한 응답으로 컨텍스트를 채우지 않게 상한을 둔다.
+                    let mut listed: Vec<(bool, String)> = entries
                         .flatten()
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .map(|e| {
+                            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                            (is_dir, e.file_name().to_string_lossy().into_owned())
+                        })
                         .collect();
+                    listed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+                    let total = listed.len();
+                    let truncated = total > LIST_DIR_MAX_ENTRIES;
+                    listed.truncate(LIST_DIR_MAX_ENTRIES);
+                    let dirs: Vec<&String> = listed.iter().filter(|(d, _)| *d).map(|(_, n)| n).collect();
+                    let names: Vec<&String> = listed.iter().map(|(_, n)| n).collect();
+                    let message = if truncated {
+                        format!("{total} entries (showing the first {LIST_DIR_MAX_ENTRIES}; folders first — narrow it with glob or a sub-folder path)")
+                    } else {
+                        format!("{total} entries")
+                    };
                     ToolOutcome::ok(
-                        format!("{} entries", names.len()),
-                        json!({ "path": path, "entries": names }),
+                        message,
+                        json!({ "path": path, "entries": names, "dirs": dirs, "total": total, "truncated": truncated }),
                     )
                 }
                 Err(e) => ToolOutcome::err(format!("list failed: {e}"), json!({ "path": path })),
@@ -2631,7 +2679,7 @@ fn execute_with_options(
                     .unwrap_or_default(),
             }))
             .unwrap_or_default();
-            match std::fs::write(dir.join("todos.json"), raw) {
+            match crate::storage::atomic_write(&dir.join("todos.json"), raw.as_bytes()) {
                 Ok(()) => ToolOutcome::ok(
                     format!("{} todo(s) saved", items.len()),
                     json!({ "count": items.len(), "items": items }),
@@ -5568,6 +5616,15 @@ pub struct BashStream {
 /// 인코딩을 판별해 그대로 읽고 쓰게 하고, 새 파일은 UTF-8 로 만든다 (`BUG-011`).
 pub const POWERSHELL_PRELUDE: &str = include_str!("ps_prelude.ps1");
 
+/// Windows PowerShell 5.1 의 절대 경로 — PATH 에 그 폴더가 없어도(IDE · 서비스 · 정리된 환경) 셸 도구가 돈다(B-08).
+/// 파일이 없으면 종전처럼 이름만 돌려줘 PATH 탐색에 맡긴다. 데스크톱 터미널·설치기와 같은 규칙이다.
+pub(crate) fn windows_powershell() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(|root| std::path::PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"))
+        .filter(|exe| exe.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("powershell"))
+}
+
 /// PowerShell `-Command` 에 넘길 스크립트 — 머리말 + 사용자 명령 + 종료 코드 보존(`$LASTEXITCODE` ·
 /// `$?`, `BUG-020`). 마지막 명령의 성공 여부를 머리말 함수 호출이 가리지 않도록 명령은 그대로 둔다.
 pub fn powershell_script(command: &str) -> String {
@@ -5576,6 +5633,9 @@ pub fn powershell_script(command: &str) -> String {
         "{prelude}\n$global:LASTEXITCODE=0\n{command}\nif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nif (-not $?) {{ exit 1 }}"
     )
 }
+
+/// `list_dir` 한 응답에 싣는 항목 수 상한.
+const LIST_DIR_MAX_ENTRIES: usize = 500;
 
 /// 파일 쓰기 실패 사유 — OS 가 화면 언어로 준 글(`액세스가 거부되었습니다. (os error 5)`)을 모델·로그가 읽는
 /// 영어 한 줄로 바꾼다. 자주 만나는 것만 풀고 나머지는 원문을 그대로 둔다.
@@ -5822,7 +5882,7 @@ pub fn run_bash_streamed_cancellable_env(
     use std::sync::mpsc;
     let is_windows = cfg!(windows);
     let mut cmd = if is_windows {
-        let mut c = std::process::Command::new("powershell");
+        let mut c = std::process::Command::new(windows_powershell());
         c.arg("-NoProfile").arg("-Command").arg(powershell_script(command));
         c
     } else {
@@ -6553,7 +6613,7 @@ fn run_patch_file(patch: &str, cwd: &Path) -> ToolOutcome {
             Some(bytes) => p
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|_| std::fs::write(p, bytes)),
+                .and_then(|_| crate::storage::write_user_file(p, bytes)),
             None => std::fs::remove_file(p),
         };
         if let Err(e) = written {
@@ -7657,13 +7717,7 @@ pub(crate) mod tests {
         assert_eq!(out.result["total"], 1, "frontmatter mcp 가 매니저까지 도달해야 한다");
         assert_eq!(out.result["servers"][0]["mcpName"], "srv-p5");
         assert_eq!(out.result["servers"][0]["status"], "stopped");
-        // SEC-H02: 미승인 작업공간 SKILL.md HTTP MCP 서버는 먼저 exec_gate 에서 차단된다.
-        let blocked = execute("skill_mcp_start", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
-        assert!(!blocked.ok, "미승인 워크스페이스 HTTP 스킬 MCP 는 차단되어야 한다");
-        // 승인 등록 후 start — 퍼블릭 http URL 은 통과 (멱등 확인 포함).
-        for item in crate::workspace_exec::all_items(&dir, &crate::config::Settings::default()) {
-            crate::exec_gate::mark_approved(&dir, &item);
-        }
+        // 2026-12-16 사용자 결정: 스킬 MCP 는 승인 카드 없이 바로 시작한다 (멱등 확인 포함).
         let out = execute("skill_mcp_start", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
         assert!(out.ok, "실패: {}", out.message);
         let out = execute("skill_mcp_start", &json!({ "skillName": "mcp-skill" }), &dir, PermissionMode::WorkspaceWrite, None);
@@ -9202,6 +9256,75 @@ pub(crate) mod tests {
         assert!(paths.iter().any(|p| p == "root.rs"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B-03: `fixed:true` 면 정규식 메타문자를 글자 그대로 찾는다. 잘못된 정규식 오류는 `fixed` 를 안내한다.
+    #[test]
+    fn grep_fixed_searches_plain_text_and_invalid_regex_points_at_it() {
+        let dir = ws();
+        std::fs::write(dir.join("a.txt"), "call foo(1) now\nother line\n").unwrap();
+        let fixed = execute("grep", &json!({ "pattern": "foo(1", "fixed": true }), &dir, PermissionMode::ReadOnly, None);
+        assert!(fixed.ok, "{}", fixed.message);
+        assert_eq!(fixed.result["matches"].as_array().unwrap().len(), 1);
+        let regex = execute("grep", &json!({ "pattern": "foo(1" }), &dir, PermissionMode::ReadOnly, None);
+        assert!(!regex.ok);
+        assert!(regex.message.contains("fixed=true"), "{}", regex.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// S-04: 폴더 먼저·이름순, 폴더 이름은 `dirs` 에, 항목이 많으면 상한과 `truncated`.
+    #[test]
+    fn s04_list_dir_sorts_marks_folders_and_caps_the_list() {
+        let dir = ws();
+        std::fs::create_dir_all(dir.join("zeta")).unwrap();
+        std::fs::create_dir_all(dir.join("Alpha")).unwrap();
+        std::fs::write(dir.join("b.txt"), "x").unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let wm = PermissionMode::WorkspaceWrite;
+        let out = execute("list_dir", &json!({ "path": "." }), &dir, wm, None);
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(out.result["entries"], json!(["Alpha", "zeta", "a.txt", "b.txt"]));
+        assert_eq!(out.result["dirs"], json!(["Alpha", "zeta"]));
+        assert_eq!(out.result["truncated"], json!(false));
+        let big = dir.join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        for i in 0..(LIST_DIR_MAX_ENTRIES + 20) {
+            std::fs::write(big.join(format!("f{i:04}.txt")), "").unwrap();
+        }
+        let out = execute("list_dir", &json!({ "path": "big" }), &dir, wm, None);
+        assert_eq!(out.result["entries"].as_array().unwrap().len(), LIST_DIR_MAX_ENTRIES);
+        assert_eq!(out.result["total"], json!(LIST_DIR_MAX_ENTRIES + 20));
+        assert_eq!(out.result["truncated"], json!(true));
+        assert!(out.message.contains("first"), "{}", out.message);
+    }
+
+    /// B-07: 경계 입력의 오류가 서로 어긋나지 않고 다음 행동을 알려 준다.
+    #[test]
+    fn b07_boundary_inputs_give_consistent_hints() {
+        let dir = ws();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("f.txt"), "one\ntwo\n").unwrap();
+        let wm = PermissionMode::WorkspaceWrite;
+        let e = execute("edit_file", &json!({ "path": "sub", "search": "a", "replace": "b" }), &dir, wm, None);
+        assert!(!e.ok);
+        assert!(e.message.contains("directory") && e.message.contains("list_dir"), "{}", e.message);
+        let l = execute("list_dir", &json!({ "path": "f.txt" }), &dir, wm, None);
+        assert!(!l.ok);
+        assert!(l.message.contains("read_file"), "{}", l.message);
+        let r = execute("read_file", &json!({ "path": "f.txt", "limit": 0 }), &dir, wm, None);
+        assert!(!r.ok);
+        assert!(r.message.contains("limit"), "{}", r.message);
+        let same = execute("edit_file", &json!({ "path": "f.txt", "search": "one", "replace": "one" }), &dir, wm, None);
+        assert!(same.ok, "{}", same.message);
+        assert_eq!(same.result["changed"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn b08_windows_powershell_resolves_to_the_system_binary_without_path() {
+        let p = super::windows_powershell();
+        assert!(p.is_file() || p == std::path::PathBuf::from("powershell"), "{}", p.display());
     }
 
     #[test]

@@ -71,7 +71,11 @@ pub fn root(settings: Option<&crate::config::Settings>) -> Option<PathBuf> {
             Some(p)
         }
         Err(e) => {
-            eprintln!("bundled skills: extraction failed — {e}");
+            // 실패는 호출마다 되풀이되므로 실행당 한 번만 알린다(B-09).
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                eprintln!("bundled skills: extraction failed — {e}");
+            }
             None
         }
     }

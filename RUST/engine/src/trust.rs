@@ -28,10 +28,7 @@ impl TrustStore {
     /// 사용자 데이터 루트의 워크스페이스 `trust.json` 을 읽는다(없으면 빈 저장소).
     pub fn load(workspace: &Path) -> Self {
         let path = Self::store_path(workspace);
-        let entries: Vec<TrustEntry> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let entries: Vec<TrustEntry> = crate::storage::read_json_or_backup(&path);
         TrustStore {
             entries,
             workspace_root: workspace.to_string_lossy().into_owned(),
@@ -75,11 +72,8 @@ impl TrustStore {
     /// 사용자 데이터 루트의 워크스페이스 `trust.json` 에 저장한다.
     pub fn save(&self, workspace: &Path) -> std::io::Result<()> {
         let path = Self::store_path(workspace);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let raw = serde_json::to_string_pretty(&self.entries)?;
-        std::fs::write(&path, raw)
+        crate::storage::atomic_write(&path, raw.as_bytes())
     }
 
     /// 워크스페이스 루트.

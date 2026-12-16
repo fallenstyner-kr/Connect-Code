@@ -177,7 +177,10 @@ pub fn build_merge_plan(tree: &TreeStatus, branches: &[BranchChanges]) -> MergeP
 fn topological_task_order(branches: &[BranchChanges]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
-    while out.len() < branches.len() {
+    // Q-01: 같은 `task_id` 가 둘 이상 들어와도 끝나도록 종료 조건은 슬라이스 길이가 아니라 고유 id 수다
+    // (`done` 은 id 집합이라 길이를 기준으로 하면 `out.len()` 이 영영 못 닿아 무한 루프였다).
+    let unique = branches.iter().map(|b| b.task_id.as_str()).collect::<std::collections::HashSet<_>>().len();
+    while out.len() < unique {
         let mut progressed = false;
         for b in branches {
             if done.contains(&b.task_id) {
@@ -470,6 +473,21 @@ pub fn execute_git_branches() -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q-01 — 같은 task_id 가 둘 이상이어도 (순환이 있어도) 끝난다.
+    #[test]
+    fn q01_topological_order_terminates_with_duplicate_task_ids() {
+        let a1 = branch("b1", "A", &["x"]);
+        let a2 = branch("b2", "A", &["y"]);
+        let mut b = branch("b3", "B", &["z"]);
+        b.depends_on = vec!["A".into()];
+        assert_eq!(topological_task_order(&[a1.clone(), a2.clone(), b.clone()]), vec!["A", "B"]);
+        let mut cyc_a = branch("c1", "A", &["x"]);
+        cyc_a.depends_on = vec!["B".into()];
+        let mut cyc_b = branch("c2", "B", &["y"]);
+        cyc_b.depends_on = vec!["A".into()];
+        assert_eq!(topological_task_order(&[cyc_a, cyc_b, a1]).len(), 2);
+    }
 
     fn branch(branch: &str, task_id: &str, files: &[&str]) -> BranchChanges {
         BranchChanges {

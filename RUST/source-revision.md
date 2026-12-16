@@ -3768,3 +3768,107 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 - **검증**: 새 시험 — `a_stalled_client_does_not_block_stop_and_oversized_lines_are_refused` · `a_silent_ipc_client_is_dropped_after_the_read_timeout` · `a_dead_ipc_listener_is_removed_from_the_catalog` · `chunked_file_hits_are_not_stale_while_the_file_is_unchanged` · `strip_chunk_locator_only_strips_a_real_range_suffix` · `probe_command_reports_failure_and_timeout_as_unavailable` · `a_name_that_resolves_to_loopback_is_blocked_before_connecting` · `an_oversized_response_is_refused` · `parse_ref_works`(확장) · `a_corrupt_plans_file_is_backed_up_not_silently_overwritten` · `a_corrupt_memory_file_is_backed_up_not_silently_overwritten` · `read_line_capped_drops_only_the_oversized_line` · VS Code `isWebLink`. `tsc -p .` 오류 0 · `node --test` 19 통과. VS 2022 는 MSBuild 로 **컴파일만**(VSIX 미생성, `-p:CreateVsixContainer=false`, 출력은 임시 폴더) 해 오류 0.
 - **전체 시험**: `cargo test --workspace --no-fail-fast`(샌드박스 HOME) 1,655 통과 · 1 실패 — `p12_auth::otlp_exporter_actually_sends` 가 고정 포트(45832) 충돌(`AddrInUse`)로 한 번 실패했고 단독 3회 통과(이번 변경과 무관한 포트 충돌, 시험이 고정 포트를 쓰는 것이 원인). 처음 실행에서는 `p6_stores` 시험이 `MemoryRecorder::append` 가 새 경로의 폴더를 만들지 않아 실패해 `append` 가 폴더를 만들도록 고쳤다.
 - **확인 안 함**: VS 2022 화면 동작(요청 시에만), 데스크톱 GUI 에서 워크플로 카드 문구, `dist/` 재빌드.
+
+## 2026-12-16 — 미릴리스(1.3.6 위): MCP·훅 승인 제거(사용자 결정) + 전수 점검(plan/24) 결함 9건 수정 (B-01..B-09)
+
+- **사용자 결정(2026-12-16)**: "MCP·훅 실행 중의 권한은 MCP 설치 때 이미 승인한 것이므로 승인 없이 바로 실행". **보안을 낮추는 결정이다** — 저장소가 들고 온 `.mcp.json`·훅·스킬 MCP 도 카드·`/hooks trust` 없이 실행된다. 대화형 화면의 승인 카드와 `--yes` 의 예외 문구가 바뀌었다.
+  - `exec_trust.rs`: `ExecKind::runs_without_approval()`(`Hook`·`McpServer`·`SkillMcp`) → `ExecTrust::is_trusted` 가 참. `exec_gate`·`mcp.rs`·`mcp_host`·`/hooks`·하위 에이전트가 모두 이 한 곳을 거친다. 파일 실행 도구(`LocalProgram`)·언어 서버·플러그인 어댑터·`AgentServers`(대화·자격 증명을 다른 곳으로 보냄)는 **그대로 승인 대상**.
+  - `permissions.rs` `PermissionPolicy::evaluate`: 읽기 전용·계획 모드 거부 뒤, `mcp` 권한은 `Allow`(모든 실행 모드). 읽기 전용에서는 여전히 막는다. `agent_manager::mcp_needs_approval` 도 따라간다.
+  - `args.rs` `--yes` 도움말에서 훅·MCP 를 "승인 대상" 목록에서 뺐다.
+  - **사용자가 정한 것이므로 되돌리지 않는다.** 되돌리려면 `runs_without_approval` 과 `permissions.rs` 의 `mcp` 분기를 지운다.
+- **B-01**(`config.rs`): `resolve_secret_api_key` 가 프로세스 작업 폴더 저장소를 읽다가 엉뚱한 폴더의 예전 `.connect-code/` 를 사용자 폴더로 복사하던 것 — `--cwd` 가 있으면 프로세스 폴더를 후보에서 빼고, 읽기는 `SecretStore::file_for_read`(이관 없음)로.
+- **B-02**(`installer`): 매니페스트가 깨진 폴더를 제거하면 아무것도 안 지우고 성공을 보고하던 것 — 알려진 파일(`connect-desktop.exe`·`connect-engine.exe`·`Uninstall.exe`)을 지우고 사용자 파일은 남긴다.
+- **B-03**(`tools.rs`): `grep` 설명이 "부분 문자열"이라 했지만 정규식이었다 — 설명을 정규식으로 고치고 `fixed:true` 를 추가, 정규식 오류에 `fixed=true` 안내.
+- **B-04**(`installer`): 파일이 이미 풀린 뒤 공용 사용자 폴더 준비가 실패하면 설치 전체가 실패로 끝나던 것 — 경고로 남기고 바로가기·등록을 계속한다(종료 코드 0, 마지막 안내문에 실패 항목).
+- **B-05**(`desktop/workspace_ops.rs`): 파일 색인 순회가 시간 제한 없이 잠금을 쥐던 것 — 순회는 단일 비행 잠금으로 직렬화, 캐시 잠금은 순회 중 쥐지 않음, 3초·5만 폴더 예산(넘으면 `complete=false`).
+- **B-06**(`cowork.rs`): `pdf_read` 가 64MiB 초과 파일을 통째로 읽고, 텍스트가 없어도 경고가 없던 것.
+- **B-07**(`tools.rs`): 경계 입력 안내 통일 — `edit_file` 의 폴더 경로, `list_dir` 의 파일 경로, 바뀐 것이 없는 `edit_file`(`changed:false`), `read_file limit:0`.
+- **B-08**(`tools.rs`): `Command::new("powershell")` 이 PATH 에 의존하던 것 — `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 우선(`windows_powershell`).
+- **B-09**(`session.rs` · `agent.rs`): 데이터 폴더에 쓸 수 없는 경우 `run` 시작 때 사유와 함께 실패(`check_data_root_writable`).
+- 부수: 번들 스킬 추출 실패 메시지가 실행당 한 번만 나온다.
+- **검증**: 새 시험 — `mcp_calls_run_without_a_card_but_not_in_read_only` · `hooks_and_mcp_run_without_approval_but_other_kinds_still_ask` · `reading_secrets_of_another_folder_does_not_copy_its_legacy_state` · `data_root_writability_check_reports_a_blocked_root_and_leaves_no_probe` · `pdf_read_warns_when_no_text_can_be_extracted` · `grep_fixed_searches_plain_text_and_invalid_regex_points_at_it` · `b07_boundary_inputs_give_consistent_hints` · `b08_windows_powershell_resolves_to_the_system_binary_without_path` · `uninstall_with_a_corrupt_manifest_still_removes_the_known_files` · `install_survives_an_unwritable_data_folder` · `mcp_test_server_runs_a_workspace_server_without_a_separate_approval`. 승인을 전제로 하던 시험(`exec_gate`·`exec_trust`·`agent`·`tools::skill_mcp_tools_pipeline`·데스크톱 `mcp_test_server`)은 새 정책에 맞게 고쳤다(승인이 필요한 `LocalProgram` 항목으로 바꾸거나 기대를 뒤집음).
+- **확인 안 함**: B-05 색인 예산의 단위 시험(시간 의존이라 만들지 않음), `dist/` 재빌드·실제 모델로 MCP 실행, 데스크톱 GUI.
+
+- **plan/25 후속 (같은 날, 미릴리스)**: 점검(`plan/25`)의 N-01~N-03 을 고쳤다. N-04(죽은 MCP 승인 UI)와 N-05(무승인 정책을 끄는 설정)는 **사용자 결정 전이라 구현하지 않았다.**
+  - **N-01**(`desktop/workspace_ops.rs`): 훑기를 `walk_files(root, budget, max_dirs)` 로 떼고, 시간 예산을 폴더 시작 때뿐 아니라 엔트리 256개마다 본다 — 엔트리가 아주 많은 폴더 하나·느린 드라이브에서도 3초 안에 끊고 `complete=false`. 불완전 결과도 5초 캐시는 그대로(매 글자마다 다시 훑지 않게).
+  - **N-02**(`exec_gate.rs` `slash_trust_reply`): 훅·MCP·스킬 MCP 는 `[승인 불필요]` 로 표시하고, 그런 항목뿐이면 머리말도 "승인 없이 실행됩니다" 로 바꿨다. `/hooks trust` 는 이 종류의 지문을 저장하지 않고, `/hooks untrust` 는 이 항목은 취소되지 않는다고 덧붙인다.
+  - **N-03**(`hooks.rs`): stdin 으로 JSON 을 받는 훅의 PowerShell 도 `tools::windows_powershell()`(시스템 폴더 우선) 로 띄운다. `ast_grep.rs:450` 은 시험 코드라 그대로.
+  - 새 시험: `walk_files_stops_at_its_budget_and_reports_incomplete` · `slash_hooks_says_hooks_run_without_approval`.
+
+- **plan/26 (같은 날, 미릴리스)**: 4차 점검 결함 5건 + 이월 N-05 를 구현했다(사용자 지시: "전부 개선, 첨부 상한은 2GB").
+  - **M-01**(`main.rs` `ui_attach`): 깨진 base64 를 빈 파일로 바꿔 `ok:true` 로 답하던 것 → `attachment data is not valid base64` 로 종료 코드 1. 빈 `data` 는 성공하되 `notices` 에 "내용이 비어 있습니다".
+  - **M-02**(`sanitize_attachment_filename`): Windows 장치 이름(`CON`·`NUL.txt`·`LPT1`…, `agent_manager::is_windows_reserved_name` 재사용)과 끝 점·공백 이름을 거절한다. 예전엔 `\\?\` 경로라 파일이 만들어져 일반 도구로 지울 수 없었다.
+  - **M-03**: 첨부 하나 **2GiB**(`MAX_ATTACHMENT_BYTES`) 상한 — 읽기 전에 `metadata` 로 거절(사유에 바이트·MiB). 같은 이름 중복 판정은 통째 읽기 대신 길이 → 64KiB 조각 비교(`session::attachment_target_for_file` · `files_have_same_content`, 기존 `attachment_target` 시그니처는 유지하되 길이가 다르면 읽지 않음). **base64 가 든 JSON 페이로드 자체는 256MiB**(`MAX_ATTACH_JSON_BYTES`) — 통째로 메모리에 읽기 때문이며, 큰 파일은 경로(`files:["C:\\…"]` 또는 단일 경로)로 넘긴다. 2GiB 정확히는 통과(2초), 2GiB+1 바이트는 거절, 재첨부는 같은 경로로 합쳐짐을 실행 확인.
+  - **M-04**: 폴더를 첨부로 주면 "attachment is a folder, not a file".
+  - **T-01**(`p12_auth` 시험): 고정 포트 45832 → 포트 0 으로 묶고 실제 포트를 읽는다(제품 코드 무변경).
+  - **N-05 `tools.requireExecApproval`**(기본 꺼짐): 켜면 훅·MCP·스킬 MCP 가 다시 승인 대상이다. `exec_trust::set_require_exec_approval`(설정 읽을 때 갱신) · `ExecKind::runs_without_approval_unless(require)` · `permissions.rs` 의 `mcp` 분기가 같은 플래그를 본다. 데스크톱 설정 편집기(`overlay.js`)에 항목 추가. 실행 확인: 켜면 훅이 "approval is needed but nobody can be asked" 로 실행되지 않고, 끄면 실행. **N-04(죽은 승인 UI)는 이 스위치가 다시 살리므로 지우지 않는다.**
+  - 새 시험: `attachment_size_check_refuses_files_over_the_limit` · 확장한 `sanitize_attachment_filename_*` · `attachments_do_not_collide_*`(파일 원본 비교) · `require_switch_brings_hooks_and_mcp_back_under_approval`.
+
+- **셸 명령의 "작업공간 밖에 쓰기" 오판 수정 (같은 날, 미릴리스)** (사용자 지적: 작업 폴더 안에 쓰는 명령도 "작업공간 밖 경로에 쓰는 명령" 으로 묻는다): 판정 함수를 호출해 재현한 원인 두 가지.
+  - **공백이 든 작업 폴더**: `permissions.rs` `touches_outside_here` 가 명령을 공백·따옴표로 잘라 보아, `"…\내 폴더\out"` 이 `…\내` 와 `폴더\out` 로 쪼개져 앞 조각이 "밖" 으로 판정됐다(이 저장소의 `Connect Code` 폴더도 해당). 읽기 판정과 같은 따옴표 보존 토큰(`shell_parse::segments`)으로 바꿨다.
+  - **`~` · `$HOME` · `$env:…` 경로**: 실제 위치를 풀지 않고 무조건 "밖" 이었다. `known_dir_outside` 가 홈(`~` · `$HOME` · `$env:USERPROFILE` · `%USERPROFILE%`) · `APPDATA` · `LOCALAPPDATA` · `TEMP` · `TMP` · `PROGRAMDATA` · `PUBLIC` 을 환경 변수 값으로 풀어 작업 폴더(읽기는 허용 폴더 포함) **안인지** 비교한다. 변수가 없거나, 같은 명령이 그 변수를 바꾸면(`rebinds_env`) 풀지 않고 예전처럼 밖으로 본다. `..` 는 그대로 실제 위치로 풀어 비교하므로 `~/../x` 는 밖이다. 읽기 판정(`word_reaches_outside`)도 같은 함수를 쓴다.
+  - 부수: `$env:FOO='1'; …` 의 `$env:FOO` 는 대입 대상이라 경로로 보지 않고, `> /dev/null` · `/dev/stdout` · `/dev/stderr` 는 쓰기로 묻지 않는다.
+  - **안전 쪽으로 유지한 것**: 프로그램 자리 토큰도 계속 검사(괄호로 나뉜 `[IO.File]::WriteAllText('../x')` 때문), 알 수 없는 `$env:X` · `%X%/…` 는 밖, `/` 로 시작하는 절대 경로는 실제 존재와 무관하게 밖. 프로그램 데이터 폴더(`~/Connect Code/…`)는 작업 폴더가 아니므로 쓰기는 계속 묻는다.
+  - 새 시험: `writes_inside_the_workspace_do_not_ask_but_outside_writes_do` · `home_and_temp_style_paths_are_resolved_before_judging`. 별도 적대 말뭉치 19개(밖 쓰기·`..`·UNC·`$HOME` 재정의 등)가 모두 계속 묻는 것을 확인했다.
+
+- **plan/27 전수 점검 결함 구현 (같은 날, 미릴리스)**: 다른 세션이 쓴 `plan/27`(R-01..R-11)을 코드와 대조해 확인한 뒤 고쳤다.
+  - **R-01 플러그인 어댑터**: `run_stdio_adapter` 가 stdout 을 끝까지 읽은 뒤에야 한도를 검사하고 시간 제한도 없었다. 쓰기·읽기 스레드를 분리하고 `take(한도+1)` 로 읽으며 `recv_timeout` 으로 시간 제한을 건다(초과 시 프로세스 트리 종료). 부수 발견: 매니페스트 `timeoutMs` 가 serde 이름 불일치로 **조용히 무시**되던 것(`rename="timeoutMs"`, `alias="timeout_ms"`). 시험 3건.
+  - **R-02 첨부 0바이트화**: `attachments/` 안의 파일을 다시 첨부하면 원본 == 대상이라 `fs::copy(src, src)` 가 파일을 잘라 버렸다 → `copy_attachment_unless_present`. 경로 첨부에는 `sanitize_attachment_filename` 을 넣지 않았다(파일 시스템 이름이라 예약 이름이 존재할 수 없음). 단위 시험 + 실제 엔진으로 재첨부 17바이트 보존 확인.
+  - **R-03 셸 쓰기 판정 우회**: 드라이브 상대 경로(`D:x`)와 PowerShell `Env:` 드라이브 재바인딩(`si Env:\TEMP …`)을 "작업 폴더 안" 으로 오판하던 것. `drive_relative` 추가, `rebinds_env` 가 `$` 없는 `env:` 와 단어 경계 없는 `NAME=`(`my_home=1`)을 구분한다.
+  - **R-04 `tools.requireExecApproval` 동기화**: 전역 스위치가 설정 파일이 아닌 곳에서 읽히면 반영되지 않던 것 → `exec_trust::sync_require_exec_approval` 을 `config::load_inner` · `mcp_host::apply` · 데스크톱 `mcp_test_server` 에서 부른다.
+  - **R-05 텍스트 도구 호출 파서**: `name(` 뒤 어디서든 처음 만난 `{...}` 를 본문으로 삼아, 설명 글 속의 `bash()` 와 뒤의 JSON 예시가 합쳐져 실행될 수 있었다 → `(` 바로 뒤가 `{` 이고 균형 잡힌 `}` 뒤에 `)` 가 있어야만 호출로 본다.
+  - **R-06 두 번째 뇌 노트**: `brain_save_note` 가 예약 이름·볼트 밖(junction 포함)을 막지 않고, `brain_read_note`/`scan_md` 가 무제한 읽던 것 → 안전 경로 검증 + 볼트 하위 정규화 비교 + `atomic_write`, 읽기 8MiB·스캔 256KiB 상한(UTF-8 경계 보존).
+  - **R-07 저장소 5곳 통일**: `exec_trust`(`json.tmp.<pid>` + 비재시도 rename)·`trust`·`claude_compat::load_registry`·`p6_stores`(메모·워크플로·생성 스킬·속도 제한 대기)·`undo::read_outside_proofs` 가 `storage::atomic_write` / `read_json_or_backup` 을 쓴다(깨진 파일은 `.bak` 으로 옮기고 빈 값으로 시작 — 다음 저장이 증거를 덮어쓰지 않는다).
+  - **R-08 데스크톱 첨부 실패**: `ui-attach` 실패 시 사유를 버리고 첨부 없는 지시만 보내던 것 → `Result<_, String>`(엔진 stderr 마지막 줄)로 사유를 화면에 보이고 **보내지 않는다**(`promptWithFile`·`queuePrompt`). 시험 1건 추가, 시간 초과 시험은 `is_err()` 로 바꿨다.
+  - **R-09** `ui-attach` 알림(빈 첨부·잘림)을 `i18n::tr` 로 한/영 분기. **R-10** `reveal_in_os_explorer` 에 macOS(`open -R`)·Linux(`xdg-open` 폴더) 추가 — **macOS/Linux 는 컴파일만 되고 실행은 확인하지 못했다.** **R-11** `config_file::replace` 를 `atomic_write` 로(고유 임시 이름 + 교체 재시도, 끝내 못 바꾸면 오류) — 단 상위 폴더가 없으면 만들지 않고 오류로 남긴다(`qa3_d3` 시험이 잡아낸 회귀).
+  - **검증**: `cargo test --workspace --no-fail-fast` — 엔진 lib 1,447 · 데스크톱 178(재실행 후 전부 통과) · 나머지 스위트 전부 통과.
+  - **확인 안 함**: 데스크톱 창에서 첨부 실패 알림 실화면, macOS/Linux 탐색기 열기, VS2022.
+
+- **plan/28 전수 점검 결함 5건 수정 (같은 날, 미릴리스)**: 6차 점검(`plan/28`)의 S-01..S-05.
+  - **S-01 (plan/27 R-08 의 회귀)**: 첨부 조립이 실패하면 호스트가 그냥 `return` 했는데 웹뷰는 보내기 전에 이미 "전송 중"·말풍선을 켜고 첨부 목록을 비운 뒤라, 화면이 풀리지 않고 입력한 글도 사라졌다. `restore_unsent_prompt` 가 기존 거절 경로와 같은 신호(`focusInput{restoreText, restoredPromptIds}` + 돌고 있지 않을 때 `queue{running:false, driveEnded:true}`)를 보낸다(실행 중이면 대기열 표시만 맞춘다). 알림에 "입력창에 돌려놓았으니 다시 첨부" 안내. **실제 데스크톱 창에서 확인**: 금지 이름(`CON`) 첨부 → 중지 버튼 사라짐·말풍선 0·입력칸에 글 복원·사유 표시.
+  - **S-02 사용자 파일 쓰기**: `write_file`·`edit_file`·`apply_patch`(단일·다중)·데스크톱 편집기 저장이 `fs::write`(대상을 먼저 0바이트로 자름)를 써, 디스크가 가득 차거나 도중에 죽으면 원본이 빈 파일이 됐다. `storage::write_user_file` — 같은 폴더의 임시 파일에 다 쓰고 `sync_all` 한 뒤 교체한다(쓰기 실패는 원본을 건드리지 않고 오류). 새 파일·읽기 전용·(Unix)하드 링크·임시 파일을 못 만드는 폴더·교체가 거절된 경우(Windows 에서 열린 파일)는 예전처럼 제자리 쓰기, 심볼릭 링크는 실제 파일에 쓴다. `todo_write` 는 `atomic_write`. **한계: Windows 는 하드 링크 수를 알 수 없어 하드 링크 파일은 교체되어 링크가 끊어진다**(코드에 `shortcut:` 로 표기). 소유자·ACL·대체 데이터 스트림은 새 파일 기준이 된다.
+  - **S-03 새 파일 만들기**: `exists()` 확인 뒤 `fs::write` 라 (1) 그 사이 생긴 같은 이름 파일이 잘리고 (2) 끊어진 심볼릭 링크를 "없음"으로 봐 링크를 따라 작업 폴더 밖에 파일이 생길 수 있었다. `symlink_metadata` 확인 + `create_new(true)`. 시험 1건(링크 권한이 없으면 링크 부분은 건너뜀).
+  - **S-04 `list_dir`**: 폴더 먼저·이름순, `dirs`·`total`·`truncated` 필드 추가(`entries` 는 그대로 이름 배열), 한 번에 500개 상한. 도구 설명 갱신. 시험 1건.
+  - **S-05 OAuth 토큰 응답**: 본문 크기 제한이 없던 것을 1MiB 로 제한(`take`). 시험 1건(로컬 서버가 2MiB 전송).
+  - **검증**: `cargo test --workspace --no-fail-fast` — 1,685 통과·0 실패. 실제 데스크톱 창(CDP)으로 S-01 확인.
+  - **확인 안 함**: S-02 의 디스크 가득 참 실측(가짜 볼륨 없음 — 쓰기 순서와 시험으로만 확인), Windows 에서 열린 파일의 교체 거절 폴백 실행, Windows 하드 링크 파일, macOS/Linux, VS Code·VS2022 화면.
+
+- **plan/29 타당성 확인과 결함 수정 (같은 날, 미릴리스)**: 보고된 11건(Q-01..Q-11)을 코드로 대조했다. 사실로 확인되어 고친 것과, 사실이지만 도달 경로가 없어 손대지 않은 것, 주장이 맞지 않아 고치지 않은 것을 구분한다.
+  - **고친 것**: **Q-01** `topological_task_order` 가 같은 `task_id` 가 둘 이상이면 영원히 도는 것(종료 조건이 슬라이스 길이라 고유 id 수에 못 닿음 → 고유 id 수). **Q-03** `render_recall_block` 의 `max_bytes - 헤더` 언더플로(설정 `recall.maxBytes` 가 70 미만이면 디버그 패닉·릴리스 래핑 → `saturating_sub`). **Q-02** `safe_fetch` 가 클라이언트 생성·본문 읽기·해제를 호출자 스레드에서 해 Tokio 안에서 패닉할 수 있던 것(전부 OS 스레드 안으로; 현재 호출처는 없다). **Q-04 ①** `workspace_guard::real_path` 가 끊어진 심볼릭 링크를 풀지 못해 작업 폴더 안의 링크가 바깥의 없는 경로를 가리켜도 "안" 으로 판정되던 것(`read_link` 추적, 상한 16, 순환 링크 종료) — 쓰기 권한 판정이 이제 링크 대상 기준. **Q-04 ③** `docx/pdf/image/excel/ppt_create` 의 `exists()` + `File::create`/`fs::write` 를 `storage::create_new_file`/`write_new_file`(`create_new`)로, 존재 확인은 `symlink_metadata`(끊어진 링크도 "있음"). **Q-05** 설치기 업그레이드 정리가 매니페스트의 원시 경로를 검증 없이 지우던 것(`upgrade_cleanup_path` → `sanitize_zip_rel_path`). **Q-06** 데스크톱 `promptWithFile` 의 단일 `path` 첨부가 결과를 버리던 것(성공이면 `[Attachment: …]` 를 지시에 붙이고, 실패면 사유 알림 + `restore_unsent_prompt`). **Q-07** PPTX `find_slides` 가 절대 대상(`/ppt/slides/…`)을 `ppt/ppt/…` 로 깨뜨려 모든 슬라이드가 빈 글이던 것(`resolve_ppt_rel_target`), `ppt_create` 표의 숫자·불리언 셀 소실과 행마다 다른 열 수로 손상된 PPTX 가 나오던 것(최대 열 수로 채움). **Q-08** gRPC 서버: 범위 밖 포트의 `as u16` 접힘, inbox 비원자 쓰기, `Drop` 없음. **Q-09** `workers.json`/`agents.json` 의 손상 파일 무음 폐기·자체 쓰기 폴백(원본을 먼저 지움)·`last-run.json` 비원자 쓰기 → `read_json_or_backup`/`atomic_write`. **Q-10** 프로브 임시 설정(평문 `apiKey`)을 0600 으로(`atomic_write_secret`), `LiveTurn` 스트림 조각을 제자리 덧붙임. **Q-11** VS2022 래퍼 `args_os`, `exec_log::mask_named` 가 `\"` 이스케이프 따옴표에서 값을 끝낸 것.
+  - **고치지 않은 것(근거)**: **Q-04 ②** `write_user_file` — 끊어진 링크 대상에 쓰기는 위 ① 로 이제 "작업 폴더 밖" 판정이라 승인을 거친다(승인 뒤 쓰는 것은 의도된 동작). **Q-08 ①** gRPC inbox 경로 — `control_file` 위치는 호스트가 정하고 이 서버는 어느 호스트에서도 기동되지 않아(`grpc_status` 만 쓰임) 불일치를 입증할 수 없었다. **Q-10 ②** 단일 버퍼 2MiB 상한 — 넘으면 화면 복원이 잘린 글을 보이게 되어 동작이 바뀐다(제자리 덧붙임만 적용). **Q-11 ③·④** `VscodeSecretStore` 의 `vscode_mode=true`(stdout 평문)·`list_keys` 스텁은 호출처가 `vscode_mode=false` 한 곳뿐이라 도달하지 않으며, 죽은 `web_fetch` 스키마 분기 삭제는 별도 승인 대상이라 두었다.
+  - **보고서의 부정확한 점**: Q-02·Q-08 은 호출처가 없는 코드라 "P0 크래시" 가 아니라 잠재 결함이다. Q-04 ① 은 링크를 만들 수 있어야 하는 전제(저장소가 심볼릭 링크를 담은 경우)가 있다. Q-01 은 `task_id` 중복이 있어야 한다.
+  - **새 시험 11건**: `q01_topological_order_terminates_with_duplicate_task_ids` · `q03_render_recall_block_with_a_tiny_budget_does_not_underflow` · `q04_dangling_symlinks_are_judged_by_their_target` · `create_new_file_refuses_existing_names_and_dangling_links` · `q07_ppt_targets_resolve_and_table_cells_survive` · `q08_out_of_range_port_falls_back_and_drop_releases_the_listener` · `q09_corrupt_worker_store_is_backed_up_not_silently_dropped` · `q11_masks_values_containing_escaped_quotes` · `many_chunks_join_in_place_without_losing_text` · `q06_single_path_attach_result_becomes_a_prompt_line_or_a_reason` · `q05_upgrade_cleanup_ignores_manifest_entries_that_leave_the_install_dir`.
+  - **검증**: `cargo test --workspace --no-fail-fast` — 1,696 통과·0 실패. 이 PC 에서 심볼릭 링크 생성이 가능해 링크 시험은 실제로 실행됐다.
+  - **확인 안 함**: Q-02 `safe_fetch` 의 Tokio 안 실호출(외부 망·SSRF 차단 때문에 시험 불가), 설치기 실제 업그레이드, 데스크톱 화면에서 단일 `path` 첨부(웹뷰는 이 키를 보내지 않는다 — 호스트 API 호환 경로), macOS/Linux, VS Code·VS2022.
+
+## plan/30 (8차 전수 점검) 결함 수정 — W-01~W-05 (2026-12-16)
+
+- **W-01 (P1)** 탐색기 Git 배지가 한글 이름 파일에 안 붙던 것: `git status --porcelain` 이 비ASCII 이름을 `"\355\225..."` 로 이스케이프해 키가 어긋났다. `git_workspace_status` 가 `status --porcelain=v1 -z` 를 엔진 `undo::parse_git_porcelain_z`(이제 `pub`)로 읽는다 — 이름 바꾸기 레코드의 원본 경로 건너뛰기도 같은 파서. 한글 하위 폴더를 작업 폴더로 열었을 때의 접두 비교도 맞는다.
+- **W-02 (P1)** 커밋 없는 새 저장소에서 브랜치·배지가 통째로 사라지던 것: `rev-parse --abbrev-ref HEAD` 가 128 로 실패했다. `git_branch_name` 이 `symbolic-ref --short -q HEAD` 를 먼저 쓰고 분리된 HEAD 일 때만 `rev-parse` 로 되돌아간다.
+- **W-03 (P1)** 탐색기에서 링크(심볼릭 링크·정션)를 지우면 가리키는 실제 폴더가 지워지고, 이름을 바꾸면 목표가 바뀌던 것: `resolve_existing_inside` 가 `canonicalize` 로 목표로 바꿨다. 이름 변경·삭제만 새 `resolve_entry_inside` 를 쓴다 — 마지막 구성요소가 링크면 부모만 확인해 링크 자체를 다루고, 삭제는 `remove_link`(휴지통을 거치지 않고 바로, 잃는 내용이 없음). 열기·위치 보기는 목표를 여는 것이 맞아 그대로. **동작 변화(승인됨): 작업 폴더 밖을 가리키는 링크도 링크 자체는 지울 수 있다**(예전엔 거절). 끊어진 링크도 지워진다. 대소문자만 바꾸는 링크 이름 변경은 허용.
+- **W-04 (P2)** 검색이 `src/build/` 같은 소스 폴더를 건너뛰던 것: `is_search_skipped_dir` 가 `build`·`out`·`dist`·`LOG` 는 작업 폴더 직속일 때만, `.git`·`node_modules`·`target` 등은 어느 깊이든 건너뛴다(`walk_files`·`search_in_workspace`). 파일 변경 감시(`workspace_file_snapshot`·`is_watch_relevant`)는 기존 `is_ignored_dir` 그대로.
+- **W-05 (P2)** `p12_auth::parse_iso_secs` 가 비ASCII 문자가 낀 만료 시각을 바이트로 자르다 패닉할 수 있던 것: `is_ascii()` 가 아니면 `None`.
+- **새 시험 4건**: `w01_w02_git_badges_survive_korean_names_and_a_repo_without_commits`(한글 파일·한글 폴더·한글 하위 작업 폴더·커밋 없음·이름 바꾸기) · `w03_deleting_or_renaming_a_link_leaves_its_target_alone`(폴더·파일·끊어진·밖을 가리키는 링크, 이름 변경, 대소문자만 변경, 일반 파일 삭제) · `w04_search_skips_build_output_only_at_the_workspace_root` · `w05_iso_secs_with_non_ascii_does_not_panic`.
+- **검증**: `cargo test --workspace --no-fail-fast` — 1,700 통과·0 실패. 이 PC 에서 링크 생성이 가능해 W-03 시험은 건너뛰지 않고 실제로 돌았다(시험은 링크를 못 만들면 건너뛴다고 출력하는데 그 출력이 없었다).
+- **확인 안 함**: 데스크톱 화면에서의 실제 배지·링크 삭제 조작, 휴지통 경로(시험은 `cfg!(test)` 로 건너뜀 — 링크는 휴지통을 쓰지 않으므로 영향 없음), 정션(시험은 심볼릭 링크만), macOS/Linux.
+
+## plan/31 (9차 전수 점검) 타당성 확인과 결함 수정 — X-01·03·05·06·07·08·09 (2026-12-16)
+
+보고서의 10건을 코드·실행으로 대조해 **7건을 고치고 3건은 고치지 않았다.**
+
+- **X-01 (P1로 조정)** `lsp_rename` 의 `apply_edits_for_uri`: 치환하며 길이가 달라진 버퍼에 **낡은 줄 시작 오프셋**으로 슬라이싱해, 같은 줄의 두 번째 치환에서 범위 밖·글자 중간 패닉(`lsp.rs:635`로 재현). 모든 범위를 원본 버퍼에서 먼저 바이트 위치로 바꾼 뒤 뒤에서부터 적용하고(겹치면 건너뜀, 같은 위치 삽입은 배열 순서 유지), 쓰기는 `storage::write_user_file`. `apply_workspace_edit` 는 LSP 사양대로 `documentChanges` 가 있으면 그것만 쓴다 — 둘 다 보내는 서버에서 이름 변경이 두 번 들어가던 것(시험으로 재현).
+- **X-03** `ast-grep` Windows: npm 이 만드는 POSIX 셸 심(`node_modules/.bin/ast-grep`)은 Win32 오류 193 으로 실행되지 않고 `.cmd` 는 실행된다(실측). 새 `ast_grep::workspace_binary` 가 Windows 에서는 `.cmd`/`.exe` 만 고르고, 전역 설치 탐색(`which`)도 `.cmd` 를 본다. **승인 지문(`workspace_exec::ast_grep_item`)도 같은 함수를 써서 실제로 실행되는 파일이 승인 대상**이다(그렇지 않으면 승인 없는 `.cmd` 가 실행될 수 있다).
+- **X-05** 비원자 쓰기 4곳: `UndoManager::save`(PID 만 붙인 임시 이름 + 실패 시 직접 쓰기 → `storage::atomic_write`), 되돌리기 복원 `apply_snapshots` 와 BOM 정리 `strip_added_boms`(→ `write_user_file`), `TokenCalibration::save`(→ `save_json_atomic`).
+- **X-06** `save_ui_state`: 손상 검사를 잠금 **안**으로, 유효하지만 객체가 아닌 JSON(`[]`)도 덮어쓰지 않는다.
+- **X-07** `create_workspace_dir`: 끊어진 링크 이름을 `symlink_metadata` 로 보아 "이미 존재" 로 거절(`create_workspace_file` 과 같게).
+- **X-08** 본문 상한 없는 `resp.text()`/`json()`: `http_pool::read_bounded_json` + 상수(`ERROR_BODY_MAX_BYTES` 64KiB · `JSON_BODY_MAX_BYTES` 16MiB)를 두고 프로바이더(`read_error_body`·`probe`·`list_models_with_timeout`·`probe_context_window`·`server_capability`)와 서브에이전트 비스트리밍 분기(Ollama·Anthropic·Gemini·OpenAI 호환, 모델 조회)에 적용. 스트리밍 경로는 대상이 아니다.
+- **X-09** `pdf_font::glyph_grouped` 의 `+` 를 `checked_add` 로.
+- **고치지 않은 것(근거)**
+  - **X-02** "Windows 에서 `FileType::is_symlink()` 가 NTFS 정션에 `false`" 는 **사실이 아니다** — `mklink /J` 로 만든 정션에서 `is_symlink()==true`, 경로 끝에 `\` 를 붙여도 `true` 임을 실행으로 확인했다. 정션 삭제·이름 변경이 목표를 건드리지 않음을 보이는 시험(`x02_...`)만 추가했다.
+  - **X-04** `semantic_compact`/`extractive_compact` 는 `compact_by_strategy` 로만 불리고 그것의 호출처가 시험뿐이며 기본 전략은 `Truncate` — 실행 경로에 닿지 않는 코드의 결함이라 고치지 않았다(연결할 때 짝 보존이 필요하다).
+  - **X-10** `[중단됨]` 은 표시 문구가 아니라 **코드가 `contains("[중단됨]")` 로 찾는 이력 표식**(`session.rs` 의 이어쓰기·중복 방지)이고 `agent.rs` 9곳도 같은 문자열을 쓴다. 한 곳만 영문으로 바꾸면 탐지가 어긋난다.
+  - **X-03 의 일부**: 출력 버퍼 상한과 `CREATE_NO_WINDOW` 는 하지 않았다 — 엔진은 데스크톱이 콘솔 숨김으로 띄워 콘솔 창이 새로 뜨지 않으며, 출력은 `--json=compact` 결과라 메모리 폭주를 보인 적이 없다.
+- **보고서의 부정확한 점**: X-01 은 "같은 줄 2회 이상" 에 더해 "버퍼가 줄어 `line_end_s` 가 범위를 넘거나 글자 중간" 일 때 패닉이다(P0 크래시라기보다 도구 한 번의 패닉). X-05 의 `UndoManager::save` 는 PID 만 붙인 임시 이름이라 서로 다른 프로세스는 겹치지 않고 **같은 프로세스의 동시 저장**만 문제다.
+- **새 시험 8건**: `x01_several_shrinking_edits_on_one_line_do_not_panic` · `x01_document_changes_win_over_changes_and_same_position_inserts_keep_order`(수정 전 코드에서 둘 다 실패함을 확인) · `x03_windows_picks_the_cmd_shim_and_can_run_it` · `x06_save_ui_state_does_not_overwrite_a_non_object_config` · `x07_create_dir_refuses_a_dangling_link_name` · `x02_deleting_or_renaming_a_junction_leaves_its_target_alone` · `x08_bounded_json_reads_small_bodies_and_refuses_oversized_ones` · `x09_grouped_cmap_with_a_huge_start_glyph_does_not_overflow`. `workspace_exec` 의 기존 ast-grep 시험은 Windows 에서 `.cmd` 를 쓰도록 맞췄다.
+- **검증**: `cargo test --workspace --no-fail-fast` — 1,708 통과·0 실패. 링크·정션 시험은 건너뛰지 않고 실제로 돌았다.
+- **확인 안 함**: 실제 `ast-grep` 설치로 검색 실행(`.cmd` 심은 모의 파일로만), 실제 LSP 서버(rust-analyzer)의 이름 변경, 휴지통 경로, macOS/Linux. `.cmd` 로 실행하면 패턴에 `&`·`%` 같은 셸 특수문자가 있을 때 Rust 의 `.cmd` 인자 검사가 거절할 수 있다.

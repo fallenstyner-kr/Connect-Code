@@ -2044,7 +2044,7 @@ pub async fn test_server_connection(server: &AgentServerConfig, cwd: &Path) -> C
                     message: crate::i18n::tr(&format!("서버 응답 오류 (HTTP {})", code.as_u16()), &format!("Server error (HTTP {})", code.as_u16())),
                 };
             }
-            let models = match resp.json::<Value>().await {
+            let models = match crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES).await {
                 Ok(v) => extract_models_from_response(&v, is_ollama),
                 Err(_) => Vec::new(),
             };
@@ -3976,13 +3976,13 @@ async fn call_agent_server_once(
                 // 때까지(최악 `timeout_sec`, 최대 600s) 실제 호출이 계속 돌았다 — `req.send()`
                 // 와 같은 패턴으로 본문 읽기도 취소와 경쟁시킨다.
                 let txt = tokio::select! {
-                    r = resp.text() => r.unwrap_or_default(),
+                    r = crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES) => r.unwrap_or_default(),
                     _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
                 };
                 return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
             }
             let val: Value = tokio::select! {
-                r = resp.json() => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
+                r = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
                 _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
             };
             Ok(val["message"]["content"].as_str().unwrap_or("").to_string())
@@ -4019,13 +4019,13 @@ async fn call_agent_server_once(
                 // 때까지(최악 `timeout_sec`, 최대 600s) 실제 호출이 계속 돌았다 — `req.send()`
                 // 와 같은 패턴으로 본문 읽기도 취소와 경쟁시킨다.
                 let txt = tokio::select! {
-                    r = resp.text() => r.unwrap_or_default(),
+                    r = crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES) => r.unwrap_or_default(),
                     _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
                 };
                 return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
             }
             let val: Value = tokio::select! {
-                r = resp.json() => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
+                r = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
                 _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
             };
             let text = val["content"]
@@ -4072,13 +4072,13 @@ async fn call_agent_server_once(
                 // 때까지(최악 `timeout_sec`, 최대 600s) 실제 호출이 계속 돌았다 — `req.send()`
                 // 와 같은 패턴으로 본문 읽기도 취소와 경쟁시킨다.
                 let txt = tokio::select! {
-                    r = resp.text() => r.unwrap_or_default(),
+                    r = crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES) => r.unwrap_or_default(),
                     _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
                 };
                 return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
             }
             let val: Value = tokio::select! {
-                r = resp.json() => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
+                r = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
                 _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
             };
             let text = val["candidates"][0]["content"]["parts"]
@@ -4161,7 +4161,7 @@ async fn send_openai_compat_streamed(
     if !resp.status().is_success() {
         let code = resp.status();
         let txt = tokio::select! {
-            r = tokio::time::timeout(req_timeout, resp.text()) => r.ok().and_then(Result::ok).unwrap_or_default(),
+            r = tokio::time::timeout(req_timeout, crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES)) => r.ok().and_then(Result::ok).unwrap_or_default(),
             _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
         };
         return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
@@ -4175,7 +4175,7 @@ async fn send_openai_compat_streamed(
 
     if !is_sse {
         let raw = tokio::select! {
-            r = tokio::time::timeout(req_timeout, resp.text()) => r
+            r = tokio::time::timeout(req_timeout, crate::http_pool::read_bounded_text(resp, crate::http_pool::JSON_BODY_MAX_BYTES)) => r
                 .map_err(|_| silent_timeout_error(req_timeout))?
                 .map_err(|e| crate::i18n::tr(&format!("응답 읽기 실패: {e}"), &format!("Failed to read response: {e}")))?,
             _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),

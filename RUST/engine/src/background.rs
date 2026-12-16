@@ -171,20 +171,11 @@ fn worker_store_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Q-09: 공용 원자적 쓰기로 — 예전 자체 구현은 교체가 안 되면 원본을 먼저 지운 뒤 비원자 쓰기로 되돌아갔고, 임시 파일 쓰기가
+/// 실패하면 반쪽 임시 파일을 남겼다. 저장 실패는 프로세스당 한 번 stderr 로 알린다.
 fn atomic_write_json(path: &Path, raw: &str) {
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    if std::fs::write(&tmp, raw).is_ok() {
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(path);
-            if std::fs::rename(&tmp, path).is_err() {
-                let _ = std::fs::write(path, raw);
-                let _ = std::fs::remove_file(&tmp);
-            }
-        }
+    if let Err(e) = crate::storage::atomic_write(path, raw.as_bytes()) {
+        crate::storage::warn_save_failed_once(&path.display().to_string(), &e.to_string());
     }
 }
 
@@ -217,10 +208,8 @@ pub struct WorkerTaskStore {
 impl WorkerTaskStore {
     pub fn load(workspace: &Path) -> Self {
         let path = crate::storage::root(&workspace).join("workers.json");
-        let tasks: Vec<WorkerTask> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        // 손상된 파일은 `.corrupt-*.bak` 로 보관하고 빈 목록으로 시작한다(다음 저장이 원본을 덮어 소실되지 않게).
+        let tasks: Vec<WorkerTask> = crate::storage::read_json_or_backup(&path);
         WorkerTaskStore {
             tasks,
             workspace: workspace.to_path_buf(),
@@ -436,6 +425,29 @@ fn run_tool_on(name: &str, input: &Value, store: &mut WorkerTaskStore) -> (bool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q-09 — 손상된 `workers.json` 은 `.corrupt-*.bak` 로 보관되고, 다음 저장이 원본을 덮어 증거를 지우지 않는다.
+    #[test]
+    fn q09_corrupt_worker_store_is_backed_up_not_silently_dropped() {
+        let dir = std::env::temp_dir().join(format!("connect-worker-q09-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = crate::storage::root(&dir).join("workers.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{ this is not json").unwrap();
+        let mut s = WorkerTaskStore::load(&dir);
+        assert!(s.get("none").is_none());
+        let baks = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .count();
+        assert_eq!(baks, 1, "the unreadable file must be kept next to the store");
+        s.create("after", "p");
+        let again = WorkerTaskStore::load(&dir);
+        assert_eq!(again.list()["tasks"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
+    }
 
     #[test]
     fn create_and_list() {

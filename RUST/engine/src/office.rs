@@ -90,7 +90,7 @@ fn write_zip(path: &Path, entries: &HashMap<String, String>) -> Result<(), Strin
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     use std::io::Write;
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let file = crate::storage::create_new_file(path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::FileOptions::default();
     // 정렬 — 결정적 출력.
@@ -418,7 +418,7 @@ fn validate_sheet_name(name: &str) -> Result<(), String> {
 }
 
 pub fn excel_create(path: &Path, sheets: &Value) -> OfficeResult {
-    if path.exists() {
+    if std::fs::symlink_metadata(path).is_ok() {
         return OfficeResult::err(format!("file already exists: {}", path.display()));
     }
     let sheets_arr = match sheets.as_array() {
@@ -823,9 +823,29 @@ fn find_slides(pres: &str, rels: &str) -> Vec<String> {
         .filter_map(|c| {
             let rid = c.get(1)?.as_str().to_string();
             let target = rel_map.get(&rid)?;
-            Some(format!("ppt/{}", target.trim_start_matches('/')))
+            Some(resolve_ppt_rel_target(target))
         })
         .collect()
+}
+
+/// `ppt/_rels/presentation.xml.rels` 의 `Target` → ZIP 안 경로 (Q-07). 상대(`slides/slide1.xml` · `./slides/…` · `../ppt/…`)와
+/// 절대(`/ppt/slides/slide1.xml`) 표기를 모두 푼다 — 예전엔 절대 표기가 `ppt/ppt/…` 로 깨져 모든 슬라이드가 빈 글이었다.
+fn resolve_ppt_rel_target(target: &str) -> String {
+    let normalized = target.replace('\\', "/");
+    if let Some(abs) = normalized.strip_prefix('/') {
+        return abs.to_string();
+    }
+    let mut parts: Vec<&str> = vec!["ppt"];
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
 }
 
 /// 슬라이드 XML → 텍스트(모든 run + 테이블 셀).
@@ -904,7 +924,7 @@ pub const PPT_SLIDE_FIELDS: [&str; 4] = ["title", "bullets", "body", "table"];
 
 /// 새 pptx 생성.
 pub fn ppt_create(path: &Path, slides: &Value) -> OfficeResult {
-    if path.exists() {
+    if std::fs::symlink_metadata(path).is_ok() {
         return OfficeResult::err(format!("file already exists: {}", path.display()));
     }
     let slides_arr = match slides.as_array() {
@@ -1002,22 +1022,30 @@ pub fn ppt_create(path: &Path, slides: &Value) -> OfficeResult {
             let sid = next_shape_id;
             let mut grid = String::new();
             let mut rows_xml = String::new();
+            // Q-07: 열 수는 가장 긴 행 기준 — 첫 행만 보면 행마다 열 수가 다를 때 `tblGrid` 와 `<a:tc>` 수가 어긋나 손상된 PPTX 가 된다.
             let col_count = rows
-                .first()
-                .and_then(|r| r.as_array())
-                .map(|a| a.len().max(1))
-                .unwrap_or(1);
+                .iter()
+                .filter_map(|r| r.as_array().map(|a| a.len()))
+                .max()
+                .unwrap_or(1)
+                .max(1);
             let col_w = 10_820_400i64 / (col_count as i64);
             for _ in 0..col_count {
                 grid.push_str(&format!("<a:gridCol w=\"{col_w}\"/>"));
             }
             for row in rows {
                 rows_xml.push_str("<a:tr h=\"370840\">");
-                for cell in row.as_array().into_iter().flatten() {
-                    let v = cell.as_str().unwrap_or("");
+                let cells: &[Value] = row.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+                for col in 0..col_count {
+                    // 숫자 · 불리언도 글로 남긴다(예전엔 문자열이 아니면 빈 칸) — 모자란 칸은 빈 칸으로 채운다.
+                    let v = match cells.get(col) {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Null) | None => String::new(),
+                        Some(other) => other.to_string(),
+                    };
                     rows_xml.push_str(&format!(
                         "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"ko-KR\" sz=\"1400\" dirty=\"0\"/><a:t>{}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>",
-                        escape_xml(v)
+                        escape_xml(&v)
                     ));
                 }
                 rows_xml.push_str("</a:tr>");
@@ -1324,6 +1352,37 @@ mod tests {
         // 한 문단 안의 여러 run 은 붙여 읽는다(굵게 + 보통).
         let xml = "<a:p><a:r><a:t>Hello </a:t></a:r><a:r><a:rPr b=\"1\"/><a:t xml:space=\"preserve\">World</a:t></a:r></a:p><a:p><a:pPr/><a:r><a:t>Next</a:t></a:r></a:p>";
         assert_eq!(extract_slide_text(xml), "Hello World\nNext");
+    }
+
+    /// Q-07 — 절대 · `./` · `../` 표기의 슬라이드 대상도 풀고, 표의 숫자 · 불규칙 행도 잃지 않는다.
+    #[test]
+    fn q07_ppt_targets_resolve_and_table_cells_survive() {
+        assert_eq!(resolve_ppt_rel_target("slides/slide1.xml"), "ppt/slides/slide1.xml");
+        assert_eq!(resolve_ppt_rel_target("./slides/slide1.xml"), "ppt/slides/slide1.xml");
+        assert_eq!(resolve_ppt_rel_target("/ppt/slides/slide1.xml"), "ppt/slides/slide1.xml");
+        assert_eq!(resolve_ppt_rel_target("..\\ppt\\slides\\slide1.xml"), "ppt/slides/slide1.xml");
+        let path = tmp("q07.pptx");
+        let slides = json!([{ "table": { "rows": [["이름", "수량"], ["사과", 3], ["배", true, "extra"]] } }]);
+        let r = ppt_create(&path, &slides);
+        assert!(r.ok, "{}", r.message);
+        // 대상을 절대 표기로 바꿔 써도 읽힌다.
+        let mut entries = read_zip(&path).unwrap();
+        let rels = entries.get("ppt/_rels/presentation.xml.rels").cloned().unwrap();
+        entries.insert("ppt/_rels/presentation.xml.rels".to_string(), rels.replace("Target=\"slides/", "Target=\"/ppt/slides/"));
+        let abs = tmp("q07-abs.pptx");
+        let _ = std::fs::remove_file(&abs);
+        write_zip(&abs, &entries).unwrap();
+        let rt = ppt_read_text(&abs, None);
+        assert!(rt.ok, "{}", rt.message);
+        let text = rt.value["slides"][0]["text"].as_str().unwrap().to_string();
+        for want in ["이름", "수량", "사과", "3", "배", "true", "extra"] {
+            assert!(text.contains(want), "{want} missing in {text:?}");
+        }
+        let xml = entries.get("ppt/slides/slide1.xml").unwrap();
+        assert_eq!(xml.matches("<a:gridCol").count(), 3, "grid columns follow the widest row");
+        assert_eq!(xml.matches("<a:tc>").count(), 9, "every row is padded to the same width");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&abs);
     }
 
     #[test]

@@ -10,6 +10,28 @@ use std::path::{Component, Path, PathBuf};
 
 const STORE_FILE: &str = "exec-trust.json";
 
+/// 설정 `tools.requireExecApproval=true`(N-05)면 훅 · MCP · 스킬 MCP 도 다시 승인을 받는다. 기본은 꺼짐 —
+/// 사용자 결정(2026-12-16)대로 설치할 때 승인한 것으로 보고 묻지 않는다. 설정을 읽을 때(`Settings::load`) 갱신된다.
+static REQUIRE_EXEC_APPROVAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_require_exec_approval(on: bool) {
+    REQUIRE_EXEC_APPROVAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 설정 JSON 의 `tools.requireExecApproval` 로 전역 값을 맞춘다 — 설정을 `Settings::load` 없이 직접 읽는 곳(MCP 호스트 ·
+/// 데스크톱 연결 테스트)도 같은 값을 쓰게 한다(R-04).
+pub fn sync_require_exec_approval(raw: &serde_json::Value) {
+    set_require_exec_approval(requires_exec_approval(raw));
+}
+
+fn requires_exec_approval(raw: &serde_json::Value) -> bool {
+    raw.get("tools").and_then(|t| t.get("requireExecApproval")).and_then(|v| v.as_bool()) == Some(true)
+}
+
+pub fn require_exec_approval() -> bool {
+    REQUIRE_EXEC_APPROVAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 실행 항목 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecKind {
@@ -28,6 +50,17 @@ pub enum ExecKind {
 }
 
 impl ExecKind {
+    /// 사용자 결정(2026-12-16): MCP 서버와 훅은 설치(등록)할 때 이미 승인한 것이라 실행할 때 다시 묻지 않는다.
+    /// 플러그인 어댑터 · 언어 서버 · 로컬 프로그램 · 에이전트 서버 설정은 이 결정에 들지 않는다.
+    pub fn runs_without_approval(self) -> bool {
+        self.runs_without_approval_unless(require_exec_approval())
+    }
+
+    /// [`Self::runs_without_approval`] 의 순수 판정 — `require` 가 참이면 어느 종류도 승인 없이 실행하지 않는다.
+    pub fn runs_without_approval_unless(self, require: bool) -> bool {
+        !require && matches!(self, ExecKind::Hook | ExecKind::McpServer | ExecKind::SkillMcp)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ExecKind::Hook => "hook",
@@ -105,14 +138,15 @@ impl ExecTrust {
 
     /// 읽을 수 없거나 깨진 파일은 "승인 없음" 으로 본다.
     pub fn load_from(path: PathBuf) -> Self {
-        let doc = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default();
+        // R-07: 깨진 파일은 .bak 으로 옮기고 빈 승인으로 시작한다(다음 저장이 원본을 덮어 증거가 사라지지 않게).
+        let doc = crate::storage::read_json_or_backup(&path);
         ExecTrust { path, doc }
     }
 
     pub fn is_trusted(&self, workspace: &Path, item: &ExecItem) -> bool {
+        if item.kind.runs_without_approval() {
+            return true;
+        }
         let key = workspace_key(workspace);
         self.doc
             .entries
@@ -147,13 +181,8 @@ impl ExecTrust {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let raw = serde_json::to_string_pretty(&self.doc)?;
-        let tmp = self.path.with_extension(format!("json.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, raw)?;
-        std::fs::rename(&tmp, &self.path)
+        crate::storage::atomic_write(&self.path, raw.as_bytes())
     }
 }
 
@@ -213,8 +242,8 @@ mod tests {
         let (ws_a, ws_b) = (dir.join("a"), dir.join("b"));
         std::fs::create_dir_all(&ws_a).unwrap();
         std::fs::create_dir_all(&ws_b).unwrap();
-        let item = ExecItem::new(ExecKind::Hook, "userPromptSubmit", "echo 1", "x.json", &["userPromptSubmit", "echo 1"]);
-        let changed = ExecItem::new(ExecKind::Hook, "userPromptSubmit", "echo 2", "x.json", &["userPromptSubmit", "echo 2"]);
+        let item = ExecItem::new(ExecKind::LocalProgram, "tool", "echo 1", "x.json", &["tool", "echo 1"]);
+        let changed = ExecItem::new(ExecKind::LocalProgram, "tool", "echo 2", "x.json", &["tool", "echo 2"]);
 
         let mut store = ExecTrust::load_from(dir.join(STORE_FILE));
         assert!(!store.is_trusted(&ws_a, &item));
@@ -230,6 +259,44 @@ mod tests {
         assert_eq!(store.untrust_workspace(&ws_a), 1);
         assert!(!store.is_trusted(&ws_a, &item));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-16 사용자 결정: 훅 · MCP · 스킬 MCP 는 승인 없이 실행한다. 나머지는 그대로 묻는다.
+    #[test]
+    fn hooks_and_mcp_run_without_approval_but_other_kinds_still_ask() {
+        let dir = tmp("noapproval");
+        let store = ExecTrust::load_from(dir.join(STORE_FILE));
+        let ws = dir.join("ws");
+        for kind in [ExecKind::Hook, ExecKind::McpServer, ExecKind::SkillMcp] {
+            let item = ExecItem::new(kind, "n", "c", "s", &["c"]);
+            assert!(store.is_trusted(&ws, &item), "{kind:?} must run without a card");
+        }
+        for kind in [ExecKind::LocalProgram, ExecKind::LanguageServer, ExecKind::PluginTool, ExecKind::AgentServers] {
+            let item = ExecItem::new(kind, "n", "c", "s", &["c"]);
+            assert!(!store.is_trusted(&ws, &item), "{kind:?} must still need approval");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N-05: `tools.requireExecApproval` 을 켜면 훅·MCP 도 승인 대상으로 돌아간다.
+    #[test]
+    fn settings_json_drives_the_global_switch() {
+        // 전역 값은 다른 시험과 겹치므로 건드리지 않고, 설정 JSON → 값 판정만 본다.
+        assert!(requires_exec_approval(&serde_json::json!({ "tools": { "requireExecApproval": true } })));
+        for off in [serde_json::json!({}), serde_json::json!({ "tools": {} }), serde_json::json!({ "tools": { "requireExecApproval": "yes" } })] {
+            assert!(!requires_exec_approval(&off), "{off}");
+        }
+    }
+
+    #[test]
+    fn require_switch_brings_hooks_and_mcp_back_under_approval() {
+        for kind in [ExecKind::Hook, ExecKind::McpServer, ExecKind::SkillMcp] {
+            assert!(kind.runs_without_approval_unless(false));
+            assert!(!kind.runs_without_approval_unless(true));
+        }
+        for kind in [ExecKind::LocalProgram, ExecKind::LanguageServer, ExecKind::PluginTool, ExecKind::AgentServers] {
+            assert!(!kind.runs_without_approval_unless(false) && !kind.runs_without_approval_unless(true));
+        }
     }
 
     #[test]

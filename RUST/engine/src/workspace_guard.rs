@@ -27,6 +27,24 @@ pub fn canonical_or_real(p: &Path) -> PathBuf {
 /// `ws/symlink/../escape` 가 `ws/escape` 로 오판될 수 있으므로, 루트부터 컴포넌트 단위로
 /// 존재하는 접두사를 매번 canonicalize 하면서 `..` 를 처리한다.
 fn real_path(p: &Path) -> PathBuf {
+    real_path_hops(p, 0)
+}
+
+/// Q-04: 링크를 따라가는 횟수의 상한 — 순환 링크(`a -> a`)가 끝없이 되풀이되지 않게 한다.
+const MAX_LINK_HOPS: usize = 16;
+
+/// 끊어진(가리키는 곳이 아직 없는) 심볼릭 링크라면 그 대상 경로. `canonicalize` 는 이런 링크를 풀지 못해,
+/// 작업 폴더 안의 링크가 바깥의 아직 없는 경로를 가리켜도 "안" 으로 판정됐다(쓰면 링크를 따라 밖에 파일이 생긴다).
+fn dangling_link_target(p: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    let target = std::fs::read_link(p).ok()?;
+    Some(if target.is_absolute() { target } else { p.parent()?.join(target) })
+}
+
+fn real_path_hops(p: &Path, hops: usize) -> PathBuf {
     if let Ok(found) = p.canonicalize() {
         return found;
     }
@@ -44,6 +62,10 @@ fn real_path(p: &Path) -> PathBuf {
                 cur.push(other.as_os_str());
                 if let Ok(c) = cur.canonicalize() {
                     cur = c;
+                } else if hops < MAX_LINK_HOPS {
+                    if let Some(target) = dangling_link_target(&cur) {
+                        cur = real_path_hops(&target, hops + 1);
+                    }
                 }
             }
         }
@@ -132,6 +154,37 @@ pub fn validate_safe_write_path(path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q-04 — 끊어진 심볼릭 링크는 가리키는 곳으로 판정한다(링크를 만들 권한이 없으면 건너뛴다).
+    #[test]
+    fn q04_dangling_symlinks_are_judged_by_their_target() {
+        let base = std::env::temp_dir().join(format!("connect-ws-q04-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mk = |target: &Path, link: &Path| {
+            #[cfg(windows)]
+            let ok = std::os::windows::fs::symlink_file(target, link).is_ok();
+            #[cfg(not(windows))]
+            let ok = std::os::unix::fs::symlink(target, link).is_ok();
+            ok
+        };
+        let out_link = ws.join("out.txt");
+        let in_link = ws.join("in.txt");
+        let loop_link = ws.join("loop.txt");
+        let ok1 = mk(&base.join("outside-not-yet.txt"), &out_link);
+        let ok2 = mk(&ws.join("inside-not-yet.txt"), &in_link);
+        let ok3 = mk(&loop_link, &loop_link);
+        if ok1 {
+            assert!(!is_within_workspace(&ws, &out_link), "a dangling link to an outside path is outside");
+        }
+        if ok2 {
+            assert!(is_within_workspace(&ws, &in_link), "a dangling link to an inside path stays inside");
+        }
+        if ok3 {
+            let _ = is_within_workspace(&ws, &loop_link); // 순환 링크도 끝난다.
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn missing_paths_are_judged_by_where_they_would_be() {

@@ -366,6 +366,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     }
     let cwd = session::effective_cwd(&args.cwd);
     let _ = std::fs::create_dir_all(&cwd);
+    // B-09: 설정·세션·로그가 놓일 사용자 폴더를 쓸 수 없으면 도구를 하나라도 실행하기 전에 알리고 끝낸다.
+    if let Err(detail) = session::check_data_root_writable() {
+        anyhow::bail!(
+            "{}: {detail}",
+            crate::i18n::tr(
+                "사용자 데이터 폴더에 쓸 수 없어 실행하지 않았습니다 (CONNECT_CODE_DATA_DIR 를 확인하세요)",
+                "Cannot write to the user data folder, so nothing was run (check CONNECT_CODE_DATA_DIR)"
+            )
+        );
+    }
 
     let session_file = args
         .session
@@ -10934,8 +10944,8 @@ pub(crate) mod tests {
         for (mode, expected) in [(crate::config::RunMode::Auto, true), (crate::config::RunMode::Run, true), (crate::config::RunMode::Edit, false), (crate::config::RunMode::MultiEdit, false)] {
             s.mode = mode;
             assert_eq!(shell_runs_without_a_card(&s, &dir), expected, "{mode:?}");
-            // 바인딩 MCP 호출도 같은 판정을 따른다.
-            assert_eq!(runs_without_a_card(&s, &dir, "mcp", "mcp", &json!({})), expected, "mcp {mode:?}");
+            // MCP 호출은 설치 때 승인한 것으로 보고 모드와 무관하게 카드 없이 실행한다(2026-12-16 사용자 결정).
+            assert!(runs_without_a_card(&s, &dir, "mcp", "mcp", &json!({})), "mcp {mode:?}");
         }
         assert!(shell_runs_without_a_card(&settings_for_delegate(&s, true), &dir), "--yes");
         assert!(runs_without_a_card(&settings_for_delegate(&s, true), &dir, "mcp", "mcp", &json!({})), "--yes mcp");

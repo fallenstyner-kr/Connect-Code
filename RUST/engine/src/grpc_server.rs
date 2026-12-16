@@ -70,6 +70,16 @@ pub struct GrpcHeadlessServer {
     listener_stop: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::net::SocketAddr)>,
 }
 
+/// Q-08: `stop()` 없이 버려져도 accept 스레드와 바인딩된 포트가 남지 않게 한다.
+impl Drop for GrpcHeadlessServer {
+    fn drop(&mut self) {
+        if let Some((flag, addr)) = self.listener_stop.take() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500));
+        }
+    }
+}
+
 impl GrpcHeadlessServer {
     pub fn new(settings: &Value, workspace: &std::path::Path) -> Self {
         GrpcHeadlessServer {
@@ -113,7 +123,8 @@ impl GrpcHeadlessServer {
             port: grpc
                 .and_then(|g| g.get("port"))
                 .and_then(|v| v.as_u64())
-                .map(|p| p as u16)
+                // Q-08: 범위를 넘는 포트(70000 등)를 `as u16` 으로 조용히 접어 엉뚱한 포트(4464)에 열지 않는다 — 기본 포트로.
+                .and_then(|p| u16::try_from(p).ok())
                 .unwrap_or(DEFAULT_PORT),
             active_profile_id: self
                 .settings
@@ -235,7 +246,8 @@ fn handle_connection(mut stream: std::net::TcpStream, inbox: &std::path::Path) {
     let path = inbox.join(format!("connect-grpc-{}.json", uuid::Uuid::new_v4()));
     // 원본 inbox 형식 (control.rs 상단): { "prompts": [ { "text", "mode" } ] }.
     let payload = json!({ "prompts": [{ "text": prompt, "mode": "queue", "source": "grpc" }] });
-    let ok = std::fs::create_dir_all(inbox).and_then(|_| std::fs::write(&path, payload.to_string())).is_ok();
+    // Q-08: 엔진이 폴링하는 폴더에 반쪽 JSON 이 보이지 않게 원자적으로 쓴다.
+    let ok = crate::storage::atomic_write(&path, payload.to_string().as_bytes()).is_ok();
     let resp = if ok { json!({ "ok": true, "path": path.to_string_lossy() }) } else { json!({ "ok": false }) };
     let _ = stream.write_all(format!("{}\n", resp).as_bytes());
     let _ = stream.flush();
@@ -378,5 +390,28 @@ mod tests {
 
     fn ready() -> GrpcHeadlessServerOptions {
         GrpcHeadlessServerOptions { dependency_available: Some(Box::new(|| true)) }
+    }
+
+    /// Q-08 — 범위 밖 포트는 접히지 않고 기본 포트가 되며, `stop()` 없이 버려도 포트가 풀린다.
+    #[test]
+    fn q08_out_of_range_port_falls_back_and_drop_releases_the_listener() {
+        let st = GrpcHeadlessServer::new(&json!({ "optional": { "grpc": { "enabled": true, "port": 70000 } } }), std::path::Path::new(".")).status();
+        assert_eq!(st.port, DEFAULT_PORT);
+        let ws = std::env::temp_dir().join(format!("connect-grpc-drop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let port = {
+            let mut s = GrpcHeadlessServer::with_options(&settings(true, 0), &ws, ready());
+            s.start().port
+        };
+        let mut reopened = false;
+        for _ in 0..50 {
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                reopened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(reopened, "dropping the server must release its port");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

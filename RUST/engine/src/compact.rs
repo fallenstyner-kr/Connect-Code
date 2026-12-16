@@ -217,12 +217,9 @@ impl TokenCalibration {
 
     /// 저장.
     pub fn save(&self, workspace: &std::path::Path) {
+        // X-05: 쓰다 끊겨 보정 파일이 잘리지 않게 임시 파일을 거쳐 바꿔 끼운다.
         let dir = crate::storage::root(&workspace);
-        if let Ok(_) = std::fs::create_dir_all(&dir) {
-            if let Ok(raw) = serde_json::to_string_pretty(self) {
-                let _ = std::fs::write(dir.join("token-calibration.json"), raw);
-            }
-        }
+        let _ = crate::storage::save_json_atomic(&dir.join("token-calibration.json"), self);
     }
 
     /// plan/05 §3.3: 직전 저장 대비 비율 변화가 `min_delta` 이상일 때만 디스크에 기록한다.

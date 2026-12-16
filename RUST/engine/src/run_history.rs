@@ -159,10 +159,9 @@ impl RunHistory {
             r.cached_input_tokens = cached_input_tokens;
             r.cache_creation_input_tokens = cache_creation_input_tokens;
             let dir = log_dir(&self.workspace);
-            if std::fs::create_dir_all(&dir).is_ok() {
-                if let Ok(raw) = serde_json::to_string_pretty(&r) {
-                    let _ = std::fs::write(dir.join(LAST_RUN_FILE), raw);
-                }
+            if let Ok(raw) = serde_json::to_string_pretty(&r) {
+                // Q-09: 도중에 죽어도 반쪽 `last-run.json` 이 남지 않게 원자적으로 쓴다.
+                let _ = crate::storage::atomic_write(&dir.join(LAST_RUN_FILE), raw.as_bytes());
             }
             self.upsert(r);
         }
@@ -208,10 +207,8 @@ impl RunHistory {
             });
             // last-run.json — 원본 `last-run.json`(upsert 전에 써야 r 가 move 안 됨).
             let dir = log_dir(&self.workspace);
-            if let Ok(_) = std::fs::create_dir_all(&dir) {
-                if let Ok(raw) = serde_json::to_string_pretty(&r) {
-                    let _ = std::fs::write(dir.join(LAST_RUN_FILE), raw);
-                }
+            if let Ok(raw) = serde_json::to_string_pretty(&r) {
+                let _ = crate::storage::atomic_write(&dir.join(LAST_RUN_FILE), raw.as_bytes());
             }
             self.upsert(r);
         }

@@ -31,12 +31,12 @@ impl LiveTurn {
         }
         if matches!(kind.as_str(), "streamChunk" | "reasoningChunk") {
             if let Some(last) = self.messages.last_mut().filter(|m| m["type"] == kind.as_str()) {
-                let joined = format!(
-                    "{}{}",
-                    last["value"].as_str().unwrap_or(""),
-                    message["value"].as_str().unwrap_or("")
-                );
-                last["value"] = Value::String(joined);
+                // Q-10: 조각마다 누적 문자열 전체를 다시 만들지 않고 제자리에 덧붙인다(긴 답에서 조각 수의 제곱으로 복사하던 것).
+                let chunk = message["value"].as_str().unwrap_or("");
+                match &mut last["value"] {
+                    Value::String(text) => text.push_str(chunk),
+                    other => *other = Value::String(chunk.to_string()),
+                }
                 return;
             }
         }
@@ -67,6 +67,18 @@ mod tests {
             .iter()
             .map(|m| m["type"].as_str().unwrap_or("").to_string())
             .collect()
+    }
+
+    /// Q-10 — 아주 많은 조각도 하나로 이어 붙고 내용이 보존된다.
+    #[test]
+    fn many_chunks_join_in_place_without_losing_text() {
+        let mut turn = LiveTurn::default();
+        turn.record(r#"{"type":"streamStart"}"#);
+        for _ in 0..20_000 {
+            turn.record(r#"{"type":"streamChunk","value":"가나다"}"#);
+        }
+        assert_eq!(types(&turn), ["streamStart", "streamChunk"]);
+        assert_eq!(turn.messages()[1]["value"].as_str().unwrap().chars().count(), 60_000);
     }
 
     #[test]

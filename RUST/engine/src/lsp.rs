@@ -607,22 +607,14 @@ fn apply_edits_for_uri(
         Err(_) => return,
     };
     let line_starts = line_start_byte_offsets(&buf);
-    let mut sorted: Vec<&Value> = edits.iter().collect();
-    sorted.sort_by(|a, b| {
-        let bl = b["range"]["start"]["line"].as_u64().unwrap_or(0);
-        let al = a["range"]["start"]["line"].as_u64().unwrap_or(0);
-        bl.cmp(&al).then_with(|| {
-            let bc = b["range"]["start"]["character"].as_u64().unwrap_or(0);
-            let ac = a["range"]["start"]["character"].as_u64().unwrap_or(0);
-            bc.cmp(&ac)
-        })
-    });
     let rel = relative_path_str(&path, cwd);
     if let Some(u) = undo.as_deref_mut() {
         u.record_before(&rel);
     }
-    let mut any_applied = false;
-    for e in sorted {
+    // X-01: 모든 범위를 **원본** 버퍼에서 바이트 위치로 먼저 바꾼다. 치환하며 길이가 달라진 버퍼에 낡은 줄 시작
+    // 오프셋을 쓰면 같은 줄의 두 번째 치환에서 범위 밖·글자 중간 슬라이싱 패닉이 났다.
+    let mut spans: Vec<(usize, usize, usize, &str)> = Vec::new(); // (시작, 배열 순서, 끝, 새 글)
+    for (order, e) in edits.iter().enumerate() {
         let sl = e["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
         let sc = e["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
         let el = e["range"]["end"]["line"].as_u64().unwrap_or(0) as usize;
@@ -640,11 +632,23 @@ fn apply_edits_for_uri(
             && buf.is_char_boundary(start)
             && buf.is_char_boundary(end)
         {
-            buf.replace_range(start..end, text);
-            any_applied = true;
+            spans.push((start, order, end, text));
         }
     }
-    if any_applied && std::fs::write(&path, &buf).is_ok() {
+    // 뒤에서부터 적용하면 앞쪽 위치가 흔들리지 않는다. 같은 위치의 삽입은 뒤 순서를 먼저 넣어 결과가 배열 순서가 된다.
+    spans.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    let mut any_applied = false;
+    let mut floor = buf.len();
+    for (start, _, end, text) in spans {
+        if end > floor {
+            continue; // 이미 적용한 뒤쪽 치환과 겹친다
+        }
+        buf.replace_range(start..end, text);
+        floor = start;
+        any_applied = true;
+    }
+    // 사용자 파일은 임시 파일을 거쳐 바꿔 끼운다(쓰다 끊겨 0바이트가 되지 않게).
+    if any_applied && crate::storage::write_user_file(&path, buf.as_bytes()).is_ok() {
         changed.push(uri.to_string());
         if let Some(u) = undo.as_deref_mut() {
             u.record_after(&rel);
@@ -656,16 +660,16 @@ fn apply_edits_for_uri(
 
 fn apply_workspace_edit(edit: &Value, cwd: &Path, mut undo: Option<&mut crate::undo::UndoManager>) -> Vec<String> {
     let mut changed = Vec::new();
-    if let Some(changes) = edit["changes"].as_object() {
-        for (uri, edits) in changes {
-            if let Some(arr) = edits.as_array() {
+    // LSP 사양: `documentChanges` 가 있으면 그것만 쓴다. 둘 다 보내는 서버에서 둘 다 적용하면 같은 변경이 두 번 들어간다.
+    if let Some(doc_changes) = edit["documentChanges"].as_array().filter(|d| !d.is_empty()) {
+        for dc in doc_changes {
+            if let (Some(uri), Some(arr)) = (dc["textDocument"]["uri"].as_str(), dc["edits"].as_array()) {
                 apply_edits_for_uri(uri, arr, cwd, &mut undo, &mut changed);
             }
         }
-    }
-    if let Some(doc_changes) = edit["documentChanges"].as_array() {
-        for dc in doc_changes {
-            if let (Some(uri), Some(arr)) = (dc["textDocument"]["uri"].as_str(), dc["edits"].as_array()) {
+    } else if let Some(changes) = edit["changes"].as_object() {
+        for (uri, edits) in changes {
+            if let Some(arr) = edits.as_array() {
                 apply_edits_for_uri(uri, arr, cwd, &mut undo, &mut changed);
             }
         }
@@ -1214,5 +1218,52 @@ while ($true) {
         assert_eq!(std::fs::read_to_string(&rs).unwrap(), "// 한글 let new_name = 1;\n");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "let secret = 1;\n");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// X-01: 같은 줄을 두 번 이상 줄여 치환해도(낡은 줄 시작 오프셋으로 자르던 곳) 패닉 없이 전부 적용된다.
+    #[test]
+    fn x01_several_shrinking_edits_on_one_line_do_not_panic() {
+        let cwd = std::env::temp_dir().join(format!("connect-lsp-x01-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("a.rs");
+        // 첫 줄에 긴 이름이 두 번, 뒤따르는 줄은 짧고 한글이 있다.
+        std::fs::write(&file, "long_name_x(long_name_x);\n한글\n").unwrap();
+        let uri = format!("file:///{}", file.to_string_lossy().replace('\\', "/"));
+        let range = |from: u32, to: u32| json!({ "start": { "line": 0, "character": from }, "end": { "line": 0, "character": to } });
+        let edit = json!({ "changes": { uri.clone(): [
+            { "range": range(0, 11), "newText": "a" },
+            { "range": range(12, 23), "newText": "a" },
+        ] } });
+        let changed = apply_workspace_edit(&edit, &cwd, None);
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a(a);\n한글\n");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// X-01: `changes` 와 `documentChanges` 를 함께 보내는 서버는 `documentChanges` 만 적용한다(LSP 사양) —
+    /// 둘 다 적용하면 같은 이름 변경이 두 번 들어간다. 같은 위치 삽입은 배열 순서대로 남는다.
+    #[test]
+    fn x01_document_changes_win_over_changes_and_same_position_inserts_keep_order() {
+        let cwd = std::env::temp_dir().join(format!("connect-lsp-x01b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("a.rs");
+        std::fs::write(&file, "let old = 1;\n").unwrap();
+        let uri = format!("file:///{}", file.to_string_lossy().replace('\\', "/"));
+        let rename = json!([{ "range": { "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 7 } }, "newText": "newer" }]);
+        let edit = json!({
+            "changes": { uri.clone(): rename.clone() },
+            "documentChanges": [{ "textDocument": { "uri": uri.clone() }, "edits": rename }],
+        });
+        assert_eq!(apply_workspace_edit(&edit, &cwd, None).len(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "let newer = 1;\n");
+
+        let at = json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } });
+        let edit = json!({ "changes": { uri: [
+            { "range": at.clone(), "newText": "A" },
+            { "range": at, "newText": "B" },
+        ] } });
+        apply_workspace_edit(&edit, &cwd, None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ABlet newer = 1;\n");
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

@@ -14,15 +14,17 @@ pub fn lock() -> MutexGuard<'static, ()> {
 }
 
 /// 임시 파일에 쓴 뒤 바꿔 끼운다 — 읽는 쪽은 옛 내용이나 새 내용 전체만 본다.
-/// 바꿔 끼울 수 없는 환경(다른 프로그램이 파일을 잡고 있는 경우)에서는 그대로 덮어쓴다.
+/// 엔진의 `atomic_write` 를 쓴다: 호출마다 고유한 임시 이름(같은 프로세스의 동시 저장이 서로의 임시 파일을 밟지 않는다)과
+/// Windows 에서 잠깐 잡힌 파일을 위한 교체 재시도가 있고, 끝내 못 바꾸면 오류로 알린다(부분 기록으로 덮어쓰지 않는다).
 pub fn replace(path: &str, contents: &str) -> std::io::Result<()> {
-    let temp = format!("{path}.tmp-{}", std::process::id());
-    std::fs::write(&temp, contents)?;
-    if std::fs::rename(&temp, Path::new(path)).is_ok() {
-        return Ok(());
+    let target = Path::new(path);
+    // `atomic_write` 는 없는 폴더를 만들지만, 설정 저장은 상위 폴더가 사라졌으면 실패로 알려야 한다(엉뚱한 곳에 새 설정을 만들지 않는다).
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !parent.is_dir() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("folder not found: {}", parent.display())));
+        }
     }
-    let _ = std::fs::remove_file(&temp);
-    std::fs::write(path, contents)
+    connect_engine::storage::atomic_write(target, contents.as_bytes())
 }
 
 #[cfg(test)]

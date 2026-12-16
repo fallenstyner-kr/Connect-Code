@@ -269,11 +269,7 @@ pub fn merge_registry_into_shared(workspace: &Path, ws_file: &Path, shared_file:
 }
 
 pub fn load_registry(cwd: &Path) -> AddonRegistryFile {
-    let path = registry_file_path(cwd);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return AddonRegistryFile::default();
-    };
-    serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default()
+    crate::storage::read_json_or_backup(&registry_file_path(cwd))
 }
 
 pub fn save_registry(cwd: &Path, reg: &AddonRegistryFile) -> Result<(), String> {

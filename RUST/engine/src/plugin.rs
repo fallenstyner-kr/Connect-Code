@@ -20,7 +20,8 @@ pub struct PluginAdapterConfig {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
+    /// 매니페스트의 키는 `timeoutMs`(검증도 이 이름을 본다) — 예전엔 `timeout_ms` 로만 읽혀 값이 버려졌다(R-01).
+    #[serde(default, rename = "timeoutMs", alias = "timeout_ms")]
     pub timeout_ms: Option<u64>,
 }
 
@@ -563,40 +564,72 @@ fn run_stdio_adapter(adapter: &PluginAdapterConfig, input: &Value, plugin_id: &s
     }
     let mut child = cmd.spawn().map_err(|e| format!("Plugin adapter failed: {e}"))?;
     let request = serde_json::json!({ "plugin": plugin_id, "tool": tool, "input": input });
-    {
-        // 원본은 stdin 에 쓰고 end() 로 닫는다 — 어댑터가 stdin 을 읽으면 EOF 를 기다리므로
-        // 쓰기 후 반드시 닫아야 한다 (여기서 drop ).
-        let mut stdin = child.stdin.take().ok_or("Plugin adapter has no stdin")?;
-        let line = format!("{}\n", request);
-        if let Err(e) = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()) {
-            drop(stdin);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("Plugin adapter failed: {e}"));
-        }
-        drop(stdin);
-    }
-    // SH-07(코드감사 2026-12-01): `DEFAULT_ADAPTER_TIMEOUT_MS`가 선언만 되고 실제로는
-    // 버려져("파싱만, 자식 대기 상한은 미적용") `wait_with_output()`이 무한정 멈출 수
-    // 있었다 — 자식이 응답 없이 떠 있으면(대화형 입력 대기 등) 영원히 행이었다. 이제는
-    // 그 상한을 실제로 적용한다 — stdout 은 배경 스레드가 계속 안전하게 비우고, 여기서는
-    // 그 결과를 `recv_timeout` 으로만 기다린다(타임아웃이면 프로세스 트리를 죽인다).
-    let child_id = child.id();
+    let line = format!("{}\n", request);
+    // R-01: 요청 쓰기와 출력 읽기를 서로 다른 스레드에서 동시에 한다 — 어댑터가 stdin 을 다 읽기 전에 많은 출력을 내도
+    // 파이프 두 개가 서로 기다리며 멈추지 않는다. 쓰기가 끝나면 stdin 을 닫아 EOF 를 알린다(어댑터가 EOF 까지 읽는다).
+    let stdin = child.stdin.take().ok_or("Plugin adapter has no stdin")?;
+    let writer = std::thread::spawn(move || {
+        let mut stdin = stdin;
+        let _ = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush());
+        // 어댑터가 일찍 끝나 파이프가 닫힌 쓰기 오류는 무시한다 — 결과는 출력과 종료로 판단한다.
+    });
+    let stdout_pipe = child.stdout.take().ok_or("Plugin adapter has no stdout")?;
+    // 출력은 상한까지만 읽는다 — 끝없이 쏟는 어댑터가 메모리를 채우지 못한다.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let result = stdout_pipe.take(ADAPTER_MAX_BUFFER as u64 + 1).read_to_end(&mut buf).map(|_| buf);
+        let _ = tx.send(result);
     });
-    let out = match rx.recv_timeout(std::time::Duration::from_millis(DEFAULT_ADAPTER_TIMEOUT_MS)) {
-        Ok(result) => result.map_err(|e| format!("Plugin adapter failed: {e}"))?,
+    // 어댑터 설정의 `timeoutMs` 를 쓴다(없으면 기본값).
+    let timeout_ms = adapter.timeout_ms.unwrap_or(DEFAULT_ADAPTER_TIMEOUT_MS);
+    let child_id = child.id();
+    let raw = match rx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
+        Ok(result) => result,
         Err(_) => {
             crate::tools::kill_process_tree(child_id);
-            return Err(format!("Plugin adapter timed out after {DEFAULT_ADAPTER_TIMEOUT_MS}ms"));
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            return Err(format!("Plugin adapter timed out after {timeout_ms}ms"));
         }
     };
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if stdout.len() > ADAPTER_MAX_BUFFER {
-        return Err("Plugin adapter output exceeded max buffer".to_string());
+    let raw = match raw {
+        Ok(raw) if raw.len() <= ADAPTER_MAX_BUFFER => raw,
+        Ok(_) => {
+            crate::tools::kill_process_tree(child_id);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            return Err("Plugin adapter output exceeded max buffer".to_string());
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            return Err(format!("Plugin adapter failed: {e}"));
+        }
+    };
+    // 출력이 닫혔다 — 종료도 기다린다(출력을 닫고도 안 끝나는 어댑터는 같은 시간 상한으로 끊는다).
+    let waited = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if waited.elapsed() < std::time::Duration::from_millis(timeout_ms) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                crate::tools::kill_process_tree(child_id);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = writer.join();
+                return Err(format!("Plugin adapter timed out after {timeout_ms}ms"));
+            }
+        }
     }
+    let _ = writer.join();
+    let stdout = String::from_utf8_lossy(&raw).trim().to_string();
     let parsed: Value = serde_json::from_str(&stdout)
         .map_err(|e| format!("Plugin adapter returned non-JSON output: {e}"))?;
     if parsed.get("ok").and_then(|v| v.as_bool()) == Some(false) || parsed.get("error").is_some() {
@@ -896,6 +929,64 @@ mod tests {
         assert_eq!(out["message"], "Plugin adapter completed.");
         assert_eq!(out["input"], serde_json::json!({ "q": 1 }));
         let _ = std::fs::remove_file(&script_file);
+    }
+
+    /// R-01 시험 보조 — 셸 한 줄을 어댑터로 쓰는 매니페스트. `timeout_ms` 가 있으면 `timeoutMs` 로 넣는다.
+    fn shell_adapter_manifest(line: &str, timeout_ms: Option<u64>) -> PluginManifest {
+        let (cmd, args) = if cfg!(windows) {
+            (crate::tools::windows_powershell().display().to_string(), serde_json::json!(["-NoProfile", "-Command", line]))
+        } else {
+            ("sh".to_string(), serde_json::json!(["-c", line]))
+        };
+        let mut adapter = serde_json::json!({ "type": "stdio", "command": cmd, "args": args });
+        if let Some(t) = timeout_ms {
+            adapter["timeoutMs"] = serde_json::json!(t);
+        }
+        let manifest = serde_json::json!({
+            "id": "p", "name": "p", "version": "1.0.0",
+            "tools": [{ "name": "t1", "description": "d", "permission": "execute" }],
+            "adapter": adapter,
+        });
+        parse_manifest(&manifest.to_string()).unwrap()
+    }
+
+    /// R-01: 어댑터가 요청(큰 입력)을 읽지 않고 먼저 끝나도 쓰기 오류로 실패하지 않고 출력으로 판단한다.
+    #[test]
+    fn adapter_that_ignores_a_large_request_still_succeeds() {
+        let line = if cfg!(windows) { "Write-Output '{\"ok\":true,\"result\":{\"ran\":true}}'" } else { "echo '{\"ok\":true,\"result\":{\"ran\":true}}'" };
+        let m = shell_adapter_manifest(line, None);
+        let big = "x".repeat(300_000);
+        let (ok, out) = execute_plugin_tool(&m, "t1", &serde_json::json!({ "q": big }));
+        assert!(ok, "{out}");
+        assert_eq!(out["output"], serde_json::json!({ "ran": true }));
+    }
+
+    /// R-01: 상한(4MiB)을 넘게 쏟는 어댑터는 메모리에 다 쌓지 않고 잘라 실패시킨다.
+    #[test]
+    fn adapter_output_over_the_limit_fails_without_buffering_it_all() {
+        let line = if cfg!(windows) {
+            "$s = 'x' * 1048576; for ($i = 0; $i -lt 40; $i++) { [Console]::Out.Write($s) }"
+        } else {
+            "head -c 41943040 /dev/zero | tr '\\0' x"
+        };
+        let m = shell_adapter_manifest(line, Some(20_000));
+        let started = std::time::Instant::now();
+        let (ok, out) = execute_plugin_tool(&m, "t1", &serde_json::json!({}));
+        assert!(!ok);
+        assert!(out["error"].as_str().unwrap_or("").contains("exceeded max buffer"), "{out}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}", started.elapsed());
+    }
+
+    /// R-01: 어댑터 설정의 `timeoutMs` 를 실제로 쓴다(예전엔 항상 30초).
+    #[test]
+    fn adapter_timeout_ms_is_honored() {
+        let line = if cfg!(windows) { "Start-Sleep -Seconds 20" } else { "sleep 20" };
+        let m = shell_adapter_manifest(line, Some(400));
+        let started = std::time::Instant::now();
+        let (ok, out) = execute_plugin_tool(&m, "t1", &serde_json::json!({}));
+        assert!(!ok);
+        assert!(out["error"].as_str().unwrap_or("").contains("timed out after 400ms"), "{out}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
     /// Claude Code 마켓플레이스 저장소(`.claude-plugin/marketplace.json`, 예: `skills-main`) 및

@@ -631,8 +631,15 @@ pub fn default_oauth_fetcher(
                     }
                 })?;
             let status = resp.status().as_u16();
-            let text = resp.text().map_err(|e| e.to_string())?;
-            Ok((status, text))
+            // S-05: 토큰 응답은 수 KB 다 — 제한 시간 동안 끝없이 쏟아 내는 서버가 메모리를 채우지 못하게 1MiB 까지만 읽는다.
+            const MAX_OAUTH_RESPONSE_BYTES: u64 = 1024 * 1024;
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(resp, MAX_OAUTH_RESPONSE_BYTES + 1), &mut raw)
+                .map_err(|e| e.to_string())?;
+            if raw.len() as u64 > MAX_OAUTH_RESPONSE_BYTES {
+                return Err("token endpoint response too large".to_string());
+            }
+            Ok((status, String::from_utf8_lossy(&raw).into_owned()))
         })
         .join()
         .unwrap_or_else(|_| Err("oauth worker thread panicked".to_string()))
@@ -1143,6 +1150,10 @@ fn is_expired_oauth(expires_at: Option<&str>) -> bool {
 /// ISO 문자열 → epoch 초 (chrono 없이 — 파싱 실패 시 None).
 fn parse_iso_secs(s: &str) -> Option<i64> {
     // "YYYY-MM-DDTHH:MM:SSZ" 만 (원본 expiresAt 는 이 형식 — p12 에서도 이렇게 쓴다).
+    // W-05: 아래에서 바이트 위치로 자르므로 비ASCII 문자가 끼면 글자 중간을 자르다 패닉한다.
+    if !s.is_ascii() {
+        return None;
+    }
     let b = s.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[19] != b'Z' {
         return None;
@@ -1859,13 +1870,34 @@ mod tests {
         assert!(exporter.export(&[]).is_ok());
     }
 
+    /// S-05 — 토큰 서버가 1MiB 넘게 보내면 메모리에 쌓지 않고 오류로 끊는다.
+    #[test]
+    fn oauth_response_over_the_limit_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = vec![b'a'; 2 * 1024 * 1024];
+            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        let r = default_oauth_fetcher(&format!("http://127.0.0.1:{port}/token"), &[], std::time::Duration::from_secs(10));
+        let _ = handle.join();
+        assert_eq!(r.unwrap_err(), "token endpoint response too large");
+    }
+
     /// G-24 (p11) — 실제 전송: 로컬 엔드포인트에 세운 서버가 요청을 실제로 받는다.
     /// (원본은 이 파일에 전송 코드가 없는 자리표시자 — 이 빌드는 실제로 보낸다.)
     #[test]
     fn otlp_exporter_actually_sends() {
-        let port = 45_832u16;
+        // T-01: 고정 포트는 다른 프로세스·시험과 겹쳐 가끔 실패했다 — OS 가 빈 포트를 고르게 한다.
+        // 서버는 미리 묶어 두므로 아래의 기다림도 필요 없다.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
         let handle = std::thread::spawn(move || {
-            let listener = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).expect("bind");
             let (mut stream, _) = listener.accept().expect("accept");
             use std::io::{Read, Write};
             let mut buf = [0u8; 8192];
@@ -1876,7 +1908,6 @@ mod tests {
             );
             request
         });
-        std::thread::sleep(std::time::Duration::from_millis(300));
         let exporter = OtlpExporter::new(&format!("http://127.0.0.1:{port}"));
         let mut span = SpanRecord::new("connect.runtime.run", 2000);
         span.attributes = json!({ "run_id": "abc" });
@@ -1978,5 +2009,14 @@ mod tests {
         assert_eq!(resp["method"], "ping");
         assert_eq!(resp["params"]["v"], 1);
         sb.shutdown();
+    }
+
+    /// W-05: 비ASCII 문자가 낀 만료 시각은 패닉 없이 해석 불가(None)로 본다.
+    #[test]
+    fn w05_iso_secs_with_non_ascii_does_not_panic() {
+        assert_eq!(parse_iso_secs("2026-12-16T1é:00:00Z"), None);
+        assert_eq!(parse_iso_secs("2026-12-16T10:00:0é:00Z"), None);
+        assert_eq!(parse_iso_secs("2026-12-16T10:00:00Z"), Some(1_797_415_200));
+        assert!(!is_expired_oauth(Some("2026-12-16T1é:00:00Z")));
     }
 }

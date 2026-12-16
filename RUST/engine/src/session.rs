@@ -96,6 +96,17 @@ impl Drop for TestRootGuard {
 }
 
 /// 데이터 루트. 환경변수 → 설치 때 고른 폴더 → 사용자 홈. 디스크 탐색은 설치 기록 한 번뿐이다.
+/// 사용자 데이터 폴더에 쓸 수 있는지 한 번 확인한다(B-09). 쓸 수 없으면 도구를 실행한 뒤에야
+/// 세션 저장 실패로 끝나는 대신 시작할 때 사유와 함께 알린다.
+pub fn check_data_root_writable() -> Result<(), String> {
+    let root = data_root();
+    let probe = root.join(format!(".write-check-{}", std::process::id()));
+    std::fs::create_dir_all(&root)
+        .and_then(|()| std::fs::write(&probe, b""))
+        .and_then(|()| std::fs::remove_file(&probe))
+        .map_err(|e| format!("{}: {e}", root.display()))
+}
+
 pub fn data_root() -> PathBuf {
     // 시험 전용: 이 스레드에서만 데이터 루트를 바꾼다(환경변수는 프로세스 전체라 동시에 도는 시험의 위치를 흔든다).
     #[cfg(test)]
@@ -366,13 +377,46 @@ pub fn legacy_attachments_dir(workspace_path: &str) -> PathBuf {
 
 /// 첨부를 놓을 경로 — 같은 이름의 **다른** 내용이 있으면 번호를 붙인다.
 pub fn attachment_target(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    pick_attachment_target(dir, name, |existing| {
+        // 길이가 다르면 내용을 읽지 않는다(M-03).
+        std::fs::metadata(existing).is_ok_and(|m| m.len() == bytes.len() as u64)
+            && std::fs::read(existing).ok().as_deref() == Some(bytes)
+    })
+}
+
+/// [`attachment_target`] 과 같되 내용이 파일에 있다 — 통째로 메모리에 올리지 않고 길이 → 조각 단위로 비교한다(M-03).
+pub fn attachment_target_for_file(dir: &Path, name: &str, source: &Path) -> PathBuf {
+    pick_attachment_target(dir, name, |existing| files_have_same_content(existing, source))
+}
+
+/// 두 파일의 내용이 같은가 — 길이가 다르면 바로 아니고, 같으면 64KiB 조각으로 비교한다.
+pub fn files_have_same_content(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let Ok(na) = fa.read(&mut ba) else { return false };
+        if na == 0 {
+            return true;
+        }
+        if fb.read_exact(&mut bb[..na]).is_err() || ba[..na] != bb[..na] {
+            return false;
+        }
+    }
+}
+
+fn pick_attachment_target(dir: &Path, name: &str, same_content: impl Fn(&Path) -> bool) -> PathBuf {
     let (stem, ext) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
         _ => (name, String::new()),
     };
     let mut target = dir.join(name);
     let mut n = 2;
-    while target.exists() && std::fs::read(&target).ok().as_deref() != Some(bytes) {
+    while target.exists() && !same_content(&target) {
         target = dir.join(format!("{stem}-{n}{ext}"));
         n += 1;
     }
@@ -1765,6 +1809,26 @@ pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 mod tests {
     use super::*;
 
+    /// B-09: 데이터 폴더가 파일이면 실행 전에 사유와 함께 실패하고, 쓸 수 있으면 흔적을 남기지 않는다.
+    #[test]
+    fn data_root_writability_check_reports_a_blocked_root_and_leaves_no_probe() {
+        let base = std::env::temp_dir().join(format!("connect-b09-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let ok_root = base.join("ok");
+        {
+            let _g = TestRootGuard::set(&ok_root);
+            assert!(check_data_root_writable().is_ok());
+            let left: Vec<_> = std::fs::read_dir(&ok_root).unwrap().flatten().collect();
+            assert!(left.is_empty(), "probe file must be removed");
+        }
+        let blocked = base.join("blocked");
+        std::fs::write(&blocked, b"x").unwrap();
+        let _g = TestRootGuard::set(&blocked);
+        let err = check_data_root_writable().unwrap_err();
+        assert!(err.contains("blocked"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn command_results_are_stored_and_shown_as_sentences() {
         use crate::config::Language::{En, Ko};
@@ -2443,6 +2507,13 @@ mod qa35_data_tests {
         std::fs::write(root.join("doc.docx"), "one").unwrap();
         assert_eq!(attachment_target(&root, "doc.docx", b"one"), root.join("doc.docx"));
         assert_eq!(attachment_target(&root, "doc.docx", b"two"), root.join("doc-2.docx"));
+        // 파일 원본 — 같은 내용은 같은 경로, 다른 내용(같은 길이 포함)은 번호.
+        std::fs::write(root.join("src-same"), "one").unwrap();
+        std::fs::write(root.join("src-other"), "uno").unwrap();
+        std::fs::write(root.join("src-long"), "one!").unwrap();
+        assert_eq!(attachment_target_for_file(&root, "doc.docx", &root.join("src-same")), root.join("doc.docx"));
+        assert_eq!(attachment_target_for_file(&root, "doc.docx", &root.join("src-other")), root.join("doc-2.docx"));
+        assert_eq!(attachment_target_for_file(&root, "doc.docx", &root.join("src-long")), root.join("doc-2.docx"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

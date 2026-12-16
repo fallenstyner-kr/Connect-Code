@@ -140,7 +140,7 @@ impl TrueType {
             } else if code > end {
                 low = mid + 1;
             } else {
-                return u16::try_from(u32_at(data, group + 8)? + (code - start)).ok();
+                return u32_at(data, group + 8)?.checked_add(code - start).and_then(|glyph| u16::try_from(glyph).ok());
             }
         }
         None
@@ -376,6 +376,29 @@ mod tests {
         system_font_candidates()
             .into_iter()
             .find_map(|p| std::fs::read(p).ok().and_then(TrueType::parse))
+    }
+
+    /// X-09: 시작 글리프가 u32 끝에 가까운 손상 글꼴도 패닉·래핑 없이 `None`.
+    #[test]
+    fn x09_grouped_cmap_with_a_huge_start_glyph_does_not_overflow() {
+        let group = |start: u32, end: u32, glyph: u32| {
+            let mut data = vec![0u8; 12];
+            data.extend(1u32.to_be_bytes()); // 그룹 수
+            for value in [start, end, glyph] {
+                data.extend(value.to_be_bytes());
+            }
+            TrueType {
+                data,
+                tables: HashMap::new(),
+                units_per_em: 1000,
+                num_glyphs: 1,
+                num_hmetrics: 1,
+                long_loca: false,
+                cmap: Cmap::Grouped(0),
+            }
+        };
+        assert_eq!(group(0x10, 0x20, 0xFFFF_FFF0).glyph_grouped(0, 0x20), None);
+        assert_eq!(group(0x10, 0x20, 5).glyph_grouped(0, 0x12), Some(7));
     }
 
     #[test]

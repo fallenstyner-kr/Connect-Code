@@ -232,6 +232,33 @@ pub(crate) fn climbs_up(path: &str) -> bool {
 }
 
 /// 새로 생성될 파일/폴더의 대상 경로가 작업 폴더 내부인지 검증한다.
+/// W-03: 이름 바꾸기·삭제용 경로 해석. 마지막 구성요소가 심볼릭 링크·정션이면 `canonicalize` 로 **목표**로 바꾸지 않고
+/// (부모만 확인해) 링크 자체의 경로를 `true` 와 함께 돌려준다 — 안 그러면 링크를 지울 때 가리키는 실제 폴더가 지워진다.
+/// 링크가 아니면 `resolve_existing_inside` 와 같다.
+fn resolve_entry_inside(workspace: &str, target: &str) -> Result<(PathBuf, bool), String> {
+    let p = Path::new(target);
+    let candidate = if p.is_absolute() { p.to_path_buf() } else { Path::new(workspace).join(p) };
+    let is_link = std::fs::symlink_metadata(&candidate).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    if is_link {
+        if let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) {
+            let ws_root = std::fs::canonicalize(workspace)
+                .map_err(|e| tr!("작업 폴더를 확인할 수 없습니다: {e}", "Could not resolve the work folder: {e}"))?;
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|_| tr!("대상을 찾을 수 없습니다: {}", "Target not found: {}", strip_verbatim_prefix(&candidate).display()))?;
+            if !canon_parent.starts_with(&ws_root) {
+                return Err(tr!("작업 폴더 밖의 경로는 조작할 수 없습니다.", "Paths outside the work folder cannot be changed."));
+            }
+            return Ok((canon_parent.join(name), true));
+        }
+    }
+    resolve_existing_inside(workspace, target).map(|path| (path, false))
+}
+
+/// 링크 항목만 지운다(목표는 건드리지 않는다). 파일 링크는 `remove_file`, 폴더 링크·정션은 `remove_dir`.
+fn remove_link(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path).or_else(|first| std::fs::remove_dir(path).map_err(|_| first))
+}
+
 pub fn resolve_new_inside(workspace: &str, rel_or_abs: &str) -> Result<PathBuf, String> {
     let trimmed = rel_or_abs.trim();
     if trimmed.is_empty() {
@@ -268,17 +295,36 @@ pub fn resolve_new_inside(workspace: &str, rel_or_abs: &str) -> Result<PathBuf, 
 /// 새 파일 생성 (필요 시 중간 디렉터리 포함).
 pub fn create_workspace_file(workspace: &str, rel_path: &str, initial_content: &str) -> Result<Value, String> {
     let target = resolve_new_inside(workspace, rel_path)?;
-    if target.exists() {
-        return Err(tr!("이미 같은 이름의 파일 또는 폴더가 있습니다: {}", "A file or folder with that name already exists: {}",
+    let already_exists = || {
+        tr!("이미 같은 이름의 파일 또는 폴더가 있습니다: {}", "A file or folder with that name already exists: {}",
             strip_verbatim_prefix(&target).display()
-        ));
+        )
+    };
+    // `exists()` 는 끊어진 링크를 "없음" 으로 보므로 링크 자체를 본다(`symlink_metadata`).
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err(already_exists());
     }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| tr!("상위 폴더를 생성하지 못했습니다: {e}", "Could not create the parent folder: {e}"))?;
     }
-    std::fs::write(&target, initial_content.as_bytes())
-        .map_err(|e| tr!("파일을 생성하지 못했습니다: {e}", "Could not create the file: {e}"))?;
+    // S-03: 확인과 쓰기 사이에 같은 이름이 생겨도 기존 파일을 자르지 않고, 링크를 따라 작업 폴더 밖에 만들지도 않는다(`create_new`).
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    already_exists()
+                } else {
+                    tr!("파일을 생성하지 못했습니다: {e}", "Could not create the file: {e}")
+                }
+            })?;
+        file.write_all(initial_content.as_bytes())
+            .map_err(|e| tr!("파일을 생성하지 못했습니다: {e}", "Could not create the file: {e}"))?;
+    }
     let ws_root = std::fs::canonicalize(workspace).unwrap_or_else(|_| PathBuf::from(workspace));
     let clean_target = strip_verbatim_prefix(&target);
     let clean_ws = strip_verbatim_prefix(&ws_root);
@@ -297,7 +343,8 @@ pub fn create_workspace_file(workspace: &str, rel_path: &str, initial_content: &
 /// 새 폴더 생성.
 pub fn create_workspace_dir(workspace: &str, rel_path: &str) -> Result<Value, String> {
     let target = resolve_new_inside(workspace, rel_path)?;
-    if target.exists() {
+    // `exists()` 는 끊어진 링크를 "없음" 으로 본다 — 링크 자체를 본다(X-07).
+    if std::fs::symlink_metadata(&target).is_ok() {
         return Err(tr!("이미 존재하는 경로입니다: {}", "The path already exists: {}", strip_verbatim_prefix(&target).display()));
     }
     std::fs::create_dir_all(&target)
@@ -321,7 +368,7 @@ pub fn create_workspace_dir(workspace: &str, rel_path: &str) -> Result<Value, St
 pub fn rename_workspace_entry(workspace: &str, old_path: &str, new_name_or_rel: &str) -> Result<Value, String> {
     let ws_root = std::fs::canonicalize(workspace)
         .map_err(|e| tr!("작업 폴더를 확인할 수 없습니다: {e}", "Could not resolve the work folder: {e}"))?;
-    let src = resolve_existing_inside(workspace, old_path)?;
+    let (src, is_link) = resolve_entry_inside(workspace, old_path)?;
     if src == ws_root {
         return Err(tr!("작업 폴더 루트 자체의 이름은 바꿀 수 없습니다.", "The work folder itself cannot be renamed."));
     }
@@ -343,7 +390,13 @@ pub fn rename_workspace_entry(workspace: &str, old_path: &str, new_name_or_rel: 
         cand
     };
     // 대소문자만 바꾸는 것은 같은 파일이다.
-    if dst.exists() && std::fs::canonicalize(&dst).ok().as_deref() != Some(src.as_path()) {
+    // 링크는 목표가 아니라 링크 이름으로 비교한다(대소문자만 바꾸는 이름 변경은 Windows 에서 같은 항목).
+    let same_entry = if is_link {
+        cfg!(windows) && dst.to_string_lossy().to_lowercase() == src.to_string_lossy().to_lowercase()
+    } else {
+        std::fs::canonicalize(&dst).ok().as_deref() == Some(src.as_path())
+    };
+    if dst.symlink_metadata().is_ok() && !same_entry {
         return Err(tr!("이미 같은 이름이 존재합니다: {}", "That name already exists: {}", strip_verbatim_prefix(&dst).display()));
     }
     if let Some(parent) = dst.parent() {
@@ -367,7 +420,7 @@ pub fn rename_workspace_entry(workspace: &str, old_path: &str, new_name_or_rel: 
 pub fn delete_workspace_entry(workspace: &str, target: &str) -> Result<Value, String> {
     let ws_root = std::fs::canonicalize(workspace)
         .map_err(|e| tr!("작업 폴더를 확인할 수 없습니다: {e}", "Could not resolve the work folder: {e}"))?;
-    let canon = resolve_existing_inside(workspace, target)?;
+    let (canon, is_link) = resolve_entry_inside(workspace, target)?;
     if canon == ws_root {
         return Err(tr!("작업 폴더 루트는 삭제할 수 없습니다.", "The work folder itself cannot be deleted."));
     }
@@ -378,9 +431,12 @@ pub fn delete_workspace_entry(workspace: &str, target: &str) -> Result<Value, St
         .to_string_lossy()
         .into_owned();
     // 어긋난 이름의 항목은 휴지통이 받지 못한다 — 앱에서 지울 수 있게 바로 지운다.
-    let permanent = cfg!(not(windows)) || validate_new_name(&inside).is_err();
+    // 링크는 지워도 잃는 내용이 없고 휴지통이 정션을 어떻게 다룰지도 보장되지 않아 바로 지운다.
+    let permanent = is_link || cfg!(not(windows)) || validate_new_name(&inside).is_err();
+    if is_link {
+        remove_link(&canon).map_err(|e| tr!("링크를 삭제하지 못했습니다: {e}", "Could not delete the link: {e}"))?;
     // 시험은 사용자의 휴지통에 파일을 쌓지 않는다.
-    if permanent || cfg!(test) {
+    } else if permanent || cfg!(test) {
         if canon.is_dir() {
             std::fs::remove_dir_all(&canon).map_err(|e| tr!("폴더를 삭제하지 못했습니다: {e}", "Could not delete the folder: {e}"))?;
         } else {
@@ -480,8 +536,24 @@ pub fn reveal_in_os_explorer(workspace: &str, target: &str) -> Result<(), String
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = clean;
-        Err(tr!("이 운영체제에서는 탐색기 열기가 지원되지 않습니다.", "Opening the file explorer is not supported on this operating system."))
+        // R-10: macOS 는 Finder 에서 항목을 선택해 보여 주고(`open -R`), Linux 는 표준 방법이 없어 폴더(파일이면 부모)를 연다.
+        #[cfg(target_os = "macos")]
+        let spawned = Command::new("open").arg("-R").arg(&clean).spawn();
+        #[cfg(not(target_os = "macos"))]
+        let spawned = {
+            let folder = if canon.is_file() {
+                canon.parent().map(strip_verbatim_prefix).unwrap_or_else(|| canon.clone())
+            } else {
+                canon.clone()
+            };
+            Command::new("xdg-open").arg(folder).spawn()
+        };
+        let mut child = spawned.map_err(|e| tr!("탐색기를 열지 못했습니다: {e}", "Could not open the file explorer: {e}"))?;
+        // 거둬 가지 않으면 열 때마다 좀비 프로세스가 남는다.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 }
 
@@ -554,6 +626,21 @@ fn norm_git_path(p: &str) -> String {
 /// 작업 폴더의 Git 브랜치 및 파일별 변경 상태(`M`/`A`/`D`/`?`)를 조회한다.
 /// 상위 폴더가 Git 저장소이더라도 현재 폴더가 `.gitignore` 되어 있거나 홈 디렉터리 자체가 저장소인 경우에는
 /// 오탐 배지(`🌿 main`)를 표시하지 않는다.
+/// 현재 브랜치 이름. 커밋이 없는 새 저장소는 `rev-parse HEAD` 가 실패하므로(W-02) 이름만 읽는
+/// `symbolic-ref` 를 먼저 쓰고, 분리된 HEAD 일 때만 `rev-parse` 로 되돌아간다.
+fn git_branch_name(safe_git: &connect_engine::safe_git::SafeGit, timeout: Duration) -> Option<String> {
+    let read = |args: &[&str]| {
+        let mut cmd = safe_git.command();
+        hide_console_window(&mut cmd).args(args);
+        run_command_with_timeout(&mut cmd, timeout)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    read(&["symbolic-ref", "--short", "-q", "HEAD"]).or_else(|| read(&["rev-parse", "--abbrev-ref", "HEAD"]))
+}
+
 pub fn git_workspace_status(workspace: &str) -> (Option<String>, HashMap<String, String>) {
     const GIT_TIMEOUT: Duration = Duration::from_secs(5);
     let mut map = HashMap::new();
@@ -603,33 +690,17 @@ pub fn git_workspace_status(workspace: &str) -> (Option<String>, HashMap<String,
         }
     }
 
-    let mut cmd_branch = safe_git.command();
-    hide_console_window(&mut cmd_branch).args(["rev-parse", "--abbrev-ref", "HEAD"]);
-    let branch = run_command_with_timeout(&mut cmd_branch, GIT_TIMEOUT)
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    let branch = git_branch_name(&safe_git, GIT_TIMEOUT);
     if branch.is_none() {
         return (None, map);
     }
     let mut cmd_status = safe_git.command();
-    hide_console_window(&mut cmd_status).args(["status", "--porcelain", "-uall", "--ignore-submodules=all", "--", "."]);
+    // W-01: `-z` 로 받는다 — 없으면 한글 같은 비ASCII 이름이 `"\355\225..."` 로 이스케이프돼 키가 어긋난다.
+    // 이름 바꾸기 레코드의 원본 경로 건너뛰기도 이 파서가 맡는다.
+    hide_console_window(&mut cmd_status).args(["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=all", "--", "."]);
     if let Ok(out) = run_command_with_timeout(&mut cmd_status, GIT_TIMEOUT) {
         if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if line.len() < 4 {
-                    continue;
-                }
-                let xy = &line[..2];
-                let raw_path = line[3..].trim();
-                // rename 형식("a -> b")이면 새 경로 사용
-                let full_rel = raw_path
-                    .rsplit_once(" -> ")
-                    .map(|(_, b)| b)
-                    .unwrap_or(raw_path)
-                    .trim_matches('"')
-                    .replace('\\', "/");
+            for (full_rel, xy) in connect_engine::undo::parse_git_porcelain_z(&out.stdout) {
                 let path_part = if rel_prefix.is_empty() {
                     full_rel
                 } else if let Some(stripped) = full_rel.strip_prefix(&rel_prefix) {
@@ -637,14 +708,12 @@ pub fn git_workspace_status(workspace: &str) -> (Option<String>, HashMap<String,
                 } else {
                     continue;
                 };
-                let badge = if xy == "??" {
+                let badge = if xy == *b"??" {
                     "?"
-                } else if xy.contains('D') {
+                } else if xy.contains(&b'D') {
                     "D"
-                } else if xy.contains('A') {
+                } else if xy.contains(&b'A') {
                     "A"
-                } else if xy.contains('M') || xy.contains('R') {
-                    "M"
                 } else {
                     "M"
                 };
@@ -674,6 +743,15 @@ fn is_ignored_dir(name: &str) -> bool {
     )
 }
 
+/// W-04: 검색이 건너뛰는 폴더. 빌드 산출물 이름(`build`·`out`·`dist`·`LOG`)은 작업 폴더 **직속**일 때만 건너뛴다 —
+/// `src/build/` 같은 소스 폴더가 탐색기에는 보이는데 검색에서 사라지지 않게. 나머지(`.git`·`node_modules` 등)는 어느 깊이든.
+fn is_search_skipped_dir(name: &str, at_root: bool) -> bool {
+    if matches!(name, "build" | "out" | "dist" | "LOG") {
+        return at_root;
+    }
+    is_ignored_dir(name)
+}
+
 const MAX_INDEXED_FILES: usize = 200_000;
 /// 글자를 칠 때마다 폴더를 다시 훑지 않는 시간.
 const INDEX_TTL: Duration = Duration::from_secs(5);
@@ -687,20 +765,41 @@ struct FileIndex {
 }
 
 static FILE_INDEX: Mutex<Option<FileIndex>> = Mutex::new(None);
+/// 한 번에 한 훑기만 돈다(연달아 친 글자들이 같은 결과를 나눠 쓴다). 캐시 잠금은 훑는 동안 쥐지 않는다.
+static INDEX_WALK: Mutex<()> = Mutex::new(());
+/// 훑기 상한(B-05) — 넘으면 거기까지의 결과를 `complete: false` 로 돌려준다.
+const INDEX_WALK_BUDGET: Duration = Duration::from_secs(3);
+const MAX_INDEXED_DIRS: usize = 50_000;
 
-fn index_files(workspace: &str) -> (Arc<Vec<(String, String, u64)>>, bool) {
-    // 잠금을 쥔 채 훑는다 — 연달아 친 글자들이 같은 훑기를 나눠 쓴다.
-    let mut cache = FILE_INDEX.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(hit) = cache.as_ref().filter(|c| c.workspace == workspace && c.built.elapsed() < INDEX_TTL) {
-        return (hit.files.clone(), hit.complete);
-    }
-    let root = Path::new(workspace);
+fn cached_index(workspace: &str) -> Option<(Arc<Vec<(String, String, u64)>>, bool)> {
+    let cache = FILE_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .as_ref()
+        .filter(|c| c.workspace == workspace && c.built.elapsed() < INDEX_TTL)
+        .map(|hit| (hit.files.clone(), hit.complete))
+}
+
+/// 작업 폴더를 훑어 `(상대 경로, 소문자, 크기)` 목록을 만든다. `budget` 이나 `max_dirs` 를 넘으면 거기까지의
+/// 결과와 `complete=false` 를 돌려준다 — 시간은 폴더를 시작할 때와 엔트리 256개마다 본다(N-01).
+fn walk_files(root: &Path, budget: Duration, max_dirs: usize) -> (Vec<(String, String, u64)>, bool) {
+    let started = Instant::now();
+    let mut dirs_seen = 0usize;
     let mut files = Vec::new();
     let mut complete = true;
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
+        dirs_seen += 1;
+        if dirs_seen > max_dirs || started.elapsed() > budget {
+            complete = false;
+            break;
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
+        for (n, entry) in rd.flatten().enumerate() {
+            if n % 256 == 255 && started.elapsed() > budget {
+                complete = false;
+                pending.clear();
+                break;
+            }
             if files.len() >= MAX_INDEXED_FILES {
                 complete = false;
                 pending.clear();
@@ -708,7 +807,7 @@ fn index_files(workspace: &str) -> (Arc<Vec<(String, String, u64)>>, bool) {
             }
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_dir() {
-                if !is_ignored_dir(&entry.file_name().to_string_lossy()) {
+                if !is_search_skipped_dir(&entry.file_name().to_string_lossy(), dir == root) {
                     pending.push(entry.path());
                 }
             } else if ft.is_file() {
@@ -721,7 +820,21 @@ fn index_files(workspace: &str) -> (Arc<Vec<(String, String, u64)>>, bool) {
             }
         }
     }
+    (files, complete)
+}
+
+fn index_files(workspace: &str) -> (Arc<Vec<(String, String, u64)>>, bool) {
+    if let Some(hit) = cached_index(workspace) {
+        return hit;
+    }
+    let _walking = INDEX_WALK.lock().unwrap_or_else(|e| e.into_inner());
+    // 앞선 훑기가 막 끝났을 수 있다.
+    if let Some(hit) = cached_index(workspace) {
+        return hit;
+    }
+    let (files, complete) = walk_files(Path::new(workspace), INDEX_WALK_BUDGET, MAX_INDEXED_DIRS);
     let files = Arc::new(files);
+    let mut cache = FILE_INDEX.lock().unwrap_or_else(|e| e.into_inner());
     *cache = Some(FileIndex {
         workspace: workspace.to_string(),
         built: Instant::now(),
@@ -825,7 +938,7 @@ pub fn search_in_workspace(
             let mut entries: Vec<_> = rd
                 .flatten()
                 .filter(|e| match e.file_type() {
-                    Ok(t) if t.is_dir() => !is_ignored_dir(&e.file_name().to_string_lossy()),
+                    Ok(t) if t.is_dir() => !is_search_skipped_dir(&e.file_name().to_string_lossy(), path == root),
                     Ok(t) => t.is_file(),
                     Err(_) => false,
                 })
@@ -1268,6 +1381,25 @@ mod climb_tests {
 mod tests {
     use super::*;
 
+    /// N-01: 훑기 예산을 넘으면 거기까지의 결과와 `complete=false` 를 돌려주고, 넉넉하면 전부 찾는다.
+    #[test]
+    fn walk_files_stops_at_its_budget_and_reports_incomplete() {
+        let dir = std::env::temp_dir().join(format!("connect-walk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..600 {
+            std::fs::write(dir.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let (all, complete) = walk_files(&dir, Duration::from_secs(30), 1000);
+        assert!(complete);
+        assert_eq!(all.len(), 600);
+        let (_, by_dirs) = walk_files(&dir, Duration::from_secs(30), 0);
+        assert!(!by_dirs, "directory cap must mark the result incomplete");
+        let (some, by_time) = walk_files(&dir, Duration::ZERO, 1000);
+        assert!(!by_time, "an exhausted time budget must mark the result incomplete");
+        assert!(some.len() < 600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn explorer_arguments_quote_only_the_path() {
@@ -1566,6 +1698,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// S-03 — 이미 있는 파일은 내용을 지키고, 끊어진 링크 위에는 만들지 않는다(작업 폴더 밖에 파일이 생기지 않는다).
+    #[test]
+    fn s03_create_keeps_existing_content_and_refuses_dangling_links() {
+        let base = std::env::temp_dir().join(format!("connect-ws-s03-{}", uuid::Uuid::new_v4().simple()));
+        let ws_dir = base.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ws = ws_dir.to_str().unwrap();
+        std::fs::write(ws_dir.join("keep.txt"), "original").unwrap();
+        assert!(create_workspace_file(ws, "keep.txt", "new").is_err());
+        assert_eq!(std::fs::read_to_string(ws_dir.join("keep.txt")).unwrap(), "original");
+        assert!(create_workspace_file(ws, "sub/fresh.txt", "hi").is_ok());
+        assert_eq!(std::fs::read_to_string(ws_dir.join("sub/fresh.txt")).unwrap(), "hi");
+        // 바깥을 가리키는 끊어진 링크(권한이 없어 못 만들면 이 부분은 건너뛴다).
+        let outside = base.join("outside.txt");
+        let link = ws_dir.join("link.txt");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&outside, &link).is_ok();
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        if made {
+            assert!(create_workspace_file(ws, "link.txt", "x").is_err());
+            assert!(!outside.exists(), "a dangling link must not let a file appear outside the work folder");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn run_command_with_timeout_enforces_deadline() {
         let mut cmd = if cfg!(windows) {
@@ -1582,5 +1740,187 @@ mod tests {
         let err = run_command_with_timeout(&mut cmd, Duration::from_millis(300)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(t0.elapsed() < Duration::from_secs(4), "timeout must return promptly: {:?}", t0.elapsed());
+    }
+
+    fn w_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "user.name=QA", "-c", "user.email=qa@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// W-01·W-02: 한글 이름과 커밋 없는 새 저장소에서도 브랜치와 배지가 나온다.
+    #[test]
+    fn w01_w02_git_badges_survive_korean_names_and_a_repo_without_commits() {
+        let base = std::env::temp_dir().join(format!("connect-w01-{}", uuid::Uuid::new_v4().simple()));
+        let repo = base.join("repo");
+        let sub = repo.join("한글 폴더");
+        std::fs::create_dir_all(&sub).unwrap();
+        w_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("한글 파일.txt"), "a").unwrap();
+        std::fs::write(repo.join("plain.txt"), "b").unwrap();
+        std::fs::write(sub.join("안쪽.txt"), "c").unwrap();
+
+        // 커밋이 없다 — 브랜치 이름과 배지가 모두 나와야 한다.
+        let (branch, map) = git_workspace_status(repo.to_str().unwrap());
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(map.get("한글 파일.txt").map(String::as_str), Some("?"), "{map:?}");
+        assert_eq!(map.get("plain.txt").map(String::as_str), Some("?"));
+        assert_eq!(map.get("한글 폴더/안쪽.txt").map(String::as_str), Some("?"));
+
+        // 한글 하위 폴더를 작업 폴더로 열면 접두가 벗겨진다.
+        let (_, sub_map) = git_workspace_status(sub.to_str().unwrap());
+        assert_eq!(sub_map.get("안쪽.txt").map(String::as_str), Some("?"), "{sub_map:?}");
+
+        // 이름 바꾸기는 새 한글 이름 하나로 나온다(원본 경로 레코드는 건너뛴다).
+        w_git(&repo, &["add", "plain.txt"]);
+        w_git(&repo, &["commit", "-q", "-m", "init"]);
+        w_git(&repo, &["mv", "plain.txt", "새이름.txt"]);
+        let (_, renamed) = git_workspace_status(repo.to_str().unwrap());
+        assert_eq!(renamed.get("새이름.txt").map(String::as_str), Some("M"), "{renamed:?}");
+        assert!(!renamed.contains_key("plain.txt"), "{renamed:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 시험용 링크 — 이 환경에서 만들 수 없으면 `false`.
+    fn w_make_link(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        let made = if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        };
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        made.is_ok()
+    }
+
+    fn w_is_link(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false)
+    }
+
+    /// W-03: 링크를 지우거나 이름을 바꿔도 가리키는 실제 항목은 그대로다.
+    #[test]
+    fn w03_deleting_or_renaming_a_link_leaves_its_target_alone() {
+        let base = std::env::temp_dir().join(format!("connect-w03-{}", uuid::Uuid::new_v4().simple()));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(ws.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("real").join("f.txt"), "keep").unwrap();
+        std::fs::write(outside.join("o.txt"), "keep").unwrap();
+        let w = ws.to_str().unwrap();
+        if !w_make_link(&ws.join("real"), &ws.join("dirlink")) {
+            eprintln!("w03: cannot create links on this machine — skipped");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+
+        // 폴더 링크 삭제: 링크만 사라지고 실제 폴더와 내용은 남는다.
+        let out = delete_workspace_entry(w, "dirlink").unwrap();
+        assert_eq!(out["permanent"], true);
+        assert!(!w_is_link(&ws.join("dirlink")) && !ws.join("dirlink").exists());
+        assert!(ws.join("real").join("f.txt").exists(), "목표가 지워졌다");
+
+        // 폴더 링크 이름 바꾸기: 링크가 새 이름이 되고 목표 폴더 이름은 그대로.
+        assert!(w_make_link(&ws.join("real"), &ws.join("link2")));
+        rename_workspace_entry(w, "link2", "link3").unwrap();
+        assert!(w_is_link(&ws.join("link3")) && !w_is_link(&ws.join("link2")));
+        assert!(ws.join("real").join("f.txt").exists());
+        // 대소문자만 바꾸는 이름 변경도 막히지 않는다.
+        rename_workspace_entry(w, "link3", "LINK3").unwrap();
+
+        // 파일 링크, 끊어진 링크, 작업 폴더 밖을 가리키는 링크도 링크만 지운다.
+        assert!(w_make_link(&ws.join("real").join("f.txt"), &ws.join("filelink")));
+        delete_workspace_entry(w, "filelink").unwrap();
+        assert!(ws.join("real").join("f.txt").exists());
+        assert!(w_make_link(&outside, &ws.join("outlink")));
+        delete_workspace_entry(w, "outlink").unwrap();
+        assert!(outside.join("o.txt").exists(), "밖의 목표가 지워졌다");
+        assert!(w_make_link(&ws.join("real"), &ws.join("gone")));
+        std::fs::remove_dir_all(ws.join("real")).unwrap();
+        delete_workspace_entry(w, "gone").unwrap();
+        assert!(!w_is_link(&ws.join("gone")));
+
+        // 링크가 아닌 항목은 그대로 지워진다.
+        std::fs::write(ws.join("plain.txt"), "x").unwrap();
+        delete_workspace_entry(w, "plain.txt").unwrap();
+        assert!(!ws.join("plain.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// X-02(검증): NTFS 디렉터리 정션도 링크로 다뤄져 가리키는 폴더가 남는다 — 경로 끝에 `\\` 가 붙어도.
+    #[cfg(windows)]
+    #[test]
+    fn x02_deleting_or_renaming_a_junction_leaves_its_target_alone() {
+        let base = std::env::temp_dir().join(format!("connect-x02-{}", uuid::Uuid::new_v4().simple()));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("real")).unwrap();
+        std::fs::write(ws.join("real").join("f.txt"), "keep").unwrap();
+        let junction = |name: &str| {
+            Command::new("cmd")
+                .args(["/C", "mklink", "/J", ws.join(name).to_str().unwrap(), ws.join("real").to_str().unwrap()])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        let w = ws.to_str().unwrap();
+        if !junction("junc") {
+            eprintln!("x02: cannot create junctions here — skipped");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        delete_workspace_entry(w, "junc").unwrap();
+        assert!(!ws.join("junc").exists() && ws.join("real").join("f.txt").exists(), "정션 삭제가 목표를 지웠다");
+
+        assert!(junction("junc"));
+        rename_workspace_entry(w, "junc", "junc2").unwrap();
+        assert!(ws.join("junc2").exists() && !ws.join("junc").exists());
+        assert!(ws.join("real").join("f.txt").exists());
+        // 끝 구분자가 붙은 경로로 지워도 링크만 지워진다.
+        delete_workspace_entry(w, "junc2\\").unwrap();
+        assert!(!ws.join("junc2").exists() && ws.join("real").join("f.txt").exists(), "끝 `\\` 경로가 목표를 지웠다");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// X-07: 끊어진 링크 이름으로 새 폴더를 만들려 하면 "이미 존재" 로 거절한다.
+    #[test]
+    fn x07_create_dir_refuses_a_dangling_link_name() {
+        let base = std::env::temp_dir().join(format!("connect-x07-{}", uuid::Uuid::new_v4().simple()));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("gone")).unwrap();
+        if !w_make_link(&ws.join("gone"), &ws.join("dangling")) {
+            eprintln!("x07: cannot create links here — skipped");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        std::fs::remove_dir_all(ws.join("gone")).unwrap();
+        let err = create_workspace_dir(ws.to_str().unwrap(), "dangling").unwrap_err();
+        assert!(err.contains("dangling"), "{err}");
+        assert!(w_is_link(&ws.join("dangling")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// W-04: 빌드 산출물 이름은 작업 폴더 직속일 때만 검색에서 빠진다.
+    #[test]
+    fn w04_search_skips_build_output_only_at_the_workspace_root() {
+        let base = std::env::temp_dir().join(format!("connect-w04-{}", uuid::Uuid::new_v4().simple()));
+        for dir in ["src/build", "build", "node_modules", "src/node_modules"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+            std::fs::write(base.join(dir).join("hit.txt"), "needle").unwrap();
+        }
+        let (files, complete) = walk_files(&base, Duration::from_secs(5), 1000);
+        assert!(complete);
+        let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(names, ["src/build/hit.txt"], "{names:?}");
+
+        let found = search_in_workspace(base.to_str().unwrap(), "needle", false, false, 50);
+        let rels: Vec<&str> = found["files"].as_array().unwrap().iter().filter_map(|f| f["relPath"].as_str()).collect();
+        assert_eq!(rels, ["src/build/hit.txt"], "{rels:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
