@@ -78,6 +78,8 @@ impl Default for CancellationRegistry {
     }
 }
 
+/// Z-10(plan/33): **시험에서만 쓰이는 큐다.** 실제 백그라운드 위임은 `tools::spawn_background_delegate` 가 자체 구현으로 하며(패닉 격리 `catch_unwind` 포함),
+/// 이 큐의 `spawn` 은 러너가 패닉하면 작업을 `running` 으로 영구히 남긴다(격리 없음). 제품 경로에 연결하려면 먼저 러너 패닉을 격리해 완료로 기록해야 한다.
 /// 백그라운드 작업 큐 — 원본 `BackgroundTaskQueue`.
 /// `worker_task` 저장소 위에 **실행**을 얹는다: 워커 스레드로 `runner` 를 돌리고
 /// 출력을 저장소에 붙인다. 취소는 `CancellationRegistry` 로.

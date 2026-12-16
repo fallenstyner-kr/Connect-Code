@@ -2310,6 +2310,41 @@ pub fn build_all_agent_cards(cfg: &AgentsConfig) -> Value {
     Value::Object(map)
 }
 
+/// Z-08: `a2a-stub://` 는 시험용 가짜 원격이다 — 제품 설정에 남아 있으면 가짜 "완료"가 진짜 답처럼 보이므로 처음 한 번 stderr 로 알린다
+/// (`stub://` 서버 주소의 경고와 같은 취지 · 허용은 그대로 — 시험과 하네스가 쓴다).
+fn warn_a2a_stub_once(endpoint: &str) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if endpoint.starts_with("a2a-stub://") {
+        WARNED.call_once(|| {
+            eprintln!(
+                "{}",
+                crate::i18n::tr(
+                    "[warn] A2A 끝점이 a2a-stub:// 입니다 — 시험용 가짜 원격이 응답합니다(실제 원격 에이전트가 아닙니다).",
+                    "[warn] An A2A endpoint is a2a-stub:// — a fake test remote is answering (not a real remote agent)."
+                )
+            );
+        });
+    }
+}
+
+/// Z-06: 보내는 중에 취소되거나 시간 초과로 끝났을 때, 원격에 남았을 수 있는 작업을 정리하도록 `tasks/cancel` 을 보낸다(응답은 무시).
+/// 작업 id 를 우리가 정해 실어 보낸 `Legacy` 방언일 때만 할 수 있다 — 표준 방언(v0.3/v1.0)은 id 를 서버가 정해 응답 전에는 모른다.
+fn cancel_remote_after_aborted_send(
+    dialect: crate::a2a::Dialect,
+    endpoint: &str,
+    binding: &str,
+    bearer: Option<&str>,
+    task_id: &str,
+) {
+    if dialect != crate::a2a::Dialect::Legacy {
+        return;
+    }
+    let (ep, bind, bearer, tid) = (endpoint.to_string(), binding.to_string(), bearer.map(str::to_string), task_id.to_string());
+    tokio::spawn(async move {
+        let _ = crate::a2a::A2aClient::cancel_task_as(&ep, &bind, bearer.as_deref(), &tid, 5, dialect).await;
+    });
+}
+
 /// 원격 A2A 로 실행되는 에이전트인가 (끝점이 있어야 실제로 원격 경로를 탄다).
 /// 원격 에이전트에 보낼 Bearer. `auth_ref` 가 비었을 때 서버 칸의 키를 대신 쓰는 것은 자기 서버를 따로 둔 하위
 /// 에이전트뿐이다 — 메인 서버를 따르는(`inherit_main`) 칸의 키는 메인 LLM 의 것이라 남의 끝점으로 보내지 않는다.
@@ -2887,6 +2922,7 @@ async fn invoke_sub_agent_inner(
         }
         let endpoint = sub.a2a.endpoint_url.trim();
         let bearer = remote_bearer(&sub.a2a, Some(&sub.server), cwd);
+        warn_a2a_stub_once(endpoint);
 
         if cfg.a2a.verify_cards_before_dispatch && sub.a2a.verify_card_on_call {
             let ver = tokio::select! {
@@ -3050,6 +3086,7 @@ async fn invoke_sub_agent_inner(
                     dialect,
                 ) => r,
                 _ = wait_cancelled_opt(cancel) => {
+                    cancel_remote_after_aborted_send(dialect, rpc_endpoint, &sub.a2a.protocol_binding, bearer.as_deref(), &a2a_task_id);
                     return SubAgentResult {
                         agent_id: sub.id.clone(),
                         name: sub.name.clone(),
@@ -3125,7 +3162,13 @@ async fn invoke_sub_agent_inner(
                                     poll_failures = 0;
                                     let polled = crate::a2a::SendMessageResponse::from_task(task);
                                     remote_state = polled.task_state();
-                                    output = polled.extract_output_text();
+                                    let polled_text = polled.extract_output_text();
+                                    // Z-07: 아직 진행 중인데 이번 응답에 본문이 비면 직전에 받은 부분 출력을 지우지 않는다.
+                                    if !polled_text.trim().is_empty()
+                                        || !matches!(remote_state, crate::a2a::TaskState::Submitted | crate::a2a::TaskState::Working)
+                                    {
+                                        output = polled_text;
+                                    }
                                 }
                                 // 조회가 일시적으로 실패하는 것(네트워크 끊김 한 번)은 견디고, 연속 3회째에 사유를 보존하며 종료한다(REL-H04 · M-8).
                                 Err(err) => {
@@ -3233,6 +3276,10 @@ async fn invoke_sub_agent_inner(
                     // 중복 작업만 만든다. 호출 전체에도 마감(제한 시간의 2배, 최대 600초)을 둔다.
                     let retry = crate::a2a::is_retryable_send_error(&e)
                         && started.elapsed() < Duration::from_secs((timeout_sec * 2).min(600));
+                    if e.starts_with(crate::a2a::TIMEOUT_MARK) {
+                        // 시간 초과 — 원격이 아직 그 작업을 돌리고 있을 수 있다.
+                        cancel_remote_after_aborted_send(dialect, rpc_endpoint, &sub.a2a.protocol_binding, bearer.as_deref(), &a2a_task_id);
+                    }
                     last_err = e;
                     if !retry {
                         break;
@@ -3336,13 +3383,17 @@ async fn invoke_sub_agent_inner(
 
     let mut last_err = String::new();
     let mut was_cancelled = false;
+    // Z-03: 도구를 한 번이라도 실행했는지 — 그랬다면 실패해도 다시 시도하지 않는다(부작용 도구의 중복 실행 방지).
+    let tools_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
     for attempt in 0..max_attempts {
         if is_cancelled_opt(cancel) {
             was_cancelled = true;
             last_err = "cancelled".to_string();
             break;
         }
+        let tools_ran_run = tools_ran.clone();
         let run = |images: Vec<(&'static str, String)>| {
+            let tools_ran_run = tools_ran_run.clone();
             let system_prompt = &system_prompt;
             let user_payload = &user_payload;
             async move {
@@ -3350,7 +3401,7 @@ async fn invoke_sub_agent_inner(
                     && !sub.server.base_url.trim().starts_with("stub://")
                     && sub.server.provider_type == "openai_compatible"
                 {
-                    invoke_sub_agent_with_mcp_tools(sub, system_prompt, user_payload, &images, timeout_sec, cwd, cancel).await
+                    invoke_sub_agent_with_mcp_tools(sub, system_prompt, user_payload, &images, timeout_sec, cwd, cancel, &tools_ran_run).await
                 } else {
                     // MCP 도구 루프는 OpenAI 호환 서버에만 있다.
                     let unsupported: Vec<String> = if has_enabled_mcp && !sub.server.base_url.trim().starts_with("stub://") {
@@ -3380,6 +3431,9 @@ async fn invoke_sub_agent_inner(
         // 답 글자가 없으면 성공이 아니다 (생각에 max_tokens 를 다 쓴 모델 등).
         let call_res = call_res.and_then(|(text, tools, mcp_problems)| {
             if text.trim().is_empty() {
+                if !tools.is_empty() {
+                    tools_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 Err(crate::i18n::tr(
                     &format!("모델 '{}' 이 답 글자 없이 응답을 끝냈습니다. 추론에 토큰을 다 썼다면 이 에이전트의 Max Tokens({})를 늘리세요.", sub.server.model_id, sub.server.max_tokens),
                     &format!("Model '{}' returned no answer text. If it spent its budget on reasoning, raise this agent's Max Tokens ({}).", sub.server.model_id, sub.server.max_tokens),
@@ -3448,7 +3502,11 @@ async fn invoke_sub_agent_inner(
                     last_err = "cancelled".to_string();
                     break;
                 }
+                let retry = local_retry_allowed(&e, tools_ran.load(std::sync::atomic::Ordering::SeqCst));
                 last_err = e;
+                if !retry {
+                    break;
+                }
                 if attempt + 1 < max_attempts {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))) => {}
@@ -3513,6 +3571,19 @@ async fn invoke_sub_agent_inner(
 /// 서브 에이전트에 바인딩된 MCP 서버/도구만 연결해 최대 4라운드 tool-calling 루프를 수행한다.
 const MAX_SUB_AGENT_IMAGES: usize = 8;
 
+/// Z-03: 로컬 하위 에이전트 호출을 다시 시도해도 되는 오류인가.
+/// 도구(MCP)를 이미 실행했다면 다시 돌리면 같은 도구가 한 번 더 실행되므로 다시 시도하지 않는다.
+/// 서버가 영구적으로 거절한 4xx(요청 시간 초과 408 · 한도 429 제외)도 같은 요청을 되풀이할 뿐이다.
+/// 원격 경로의 `a2a::is_retryable_send_error` 와 같은 취지 — 그 밖의 오류(연결 끊김 · 5xx · 응답 해석 실패)는 현행대로 다시 시도한다.
+fn local_retry_allowed(error: &str, tools_ran: bool) -> bool {
+    if tools_ran {
+        return false;
+    }
+    let Some(rest) = error.strip_prefix("HTTP ") else { return true };
+    let code: u16 = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    !((400..500).contains(&code) && code != 408 && code != 429)
+}
+
 /// 서버가 요청 자체를 거절한 오류인가 (연결 실패 · 시간 초과와 구별).
 fn is_request_rejected(error: &str) -> bool {
     ["HTTP 400", "HTTP 415", "HTTP 422", "HTTP 500"].iter().any(|code| error.starts_with(code))
@@ -3542,6 +3613,7 @@ async fn invoke_sub_agent_with_mcp_tools(
     timeout_sec: u64,
     cwd: &Path,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    tools_ran: &std::sync::atomic::AtomicBool,
 ) -> Result<(String, Vec<String>, Vec<String>), String> {
     if sub.server.mcp_blocked {
         let text = call_agent_server_once(&sub.server, system_prompt, user_content, images, timeout_sec, cwd, cancel)
@@ -3772,6 +3844,7 @@ async fn invoke_sub_agent_with_mcp_tools(
                     continue;
                 }
                 used_tools.push(format!("{srv_name}.{real_name}"));
+                tools_ran.store(true, std::sync::atomic::Ordering::SeqCst);
                 live_note("tool", &format!("{srv_name}.{real_name}"));
                 let Some(lease) = leases.get(&srv_name) else {
                     return Err(format!("MCP lease missing for {srv_name}"));
@@ -4045,6 +4118,7 @@ async fn call_agent_server_once(
             Ok(text)
         }
         "gemini" => {
+            // Z-11(plan/33, 바꾸지 않음): 모델 id 는 사용자 설정이고 `models/gemini-…` 처럼 `/` 를 포함한 정상 id 가 있어 경로 인코딩을 하지 않는다.
             let url = format!("{base}/models/{}:generateContent", server.model_id);
             let body = json!({
                 "systemInstruction": { "parts": [{ "text": system_prompt }] },
@@ -4415,6 +4489,21 @@ fn remote_failure_text(state: crate::a2a::TaskState, remote_text: &str) -> Strin
     }
 }
 
+/// Z-01: `armed` 인 채 버려지면(시간 제한으로 future 가 drop 됨) 그 작업을 실패로 마감한다.
+struct FailTaskIfDropped {
+    store: crate::a2a::A2aTaskStore,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for FailTaskIfDropped {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.store.update_status(&self.id, crate::a2a::TaskState::Failed, Some("A2A handler timed out"));
+        }
+    }
+}
+
 /// 로컬 A2A 서버가 받은 `message/send` 를 처리한다 — 엔진 서버(`agent.rs`)와 데스크톱 서버가 같은 동작을 쓰도록 한 곳에 둔다.
 ///
 /// - 대상은 하위 에이전트뿐이다(메인 에이전트는 외부 요청을 받지 않는다 — plan/14 D-8).
@@ -4431,7 +4520,9 @@ pub async fn handle_local_a2a_message(
     use crate::a2a::{Artifact, SendMessageResponse, TaskState};
     let prompt_text = req.message.extract_text();
     let ctx_id = req.message.context_id.clone();
-    let task = store.create_task(None, ctx_id.as_deref(), req.message.clone(), None);
+    // Z-04: 어느 에이전트에게 온 작업인지 기록한다 — 에이전트별 작업 경로가 다른 에이전트의 작업을 보여 주지 않게.
+    let owner_meta = agent_id.as_deref().map(|a| json!({ "agentId": a }));
+    let task = store.create_task(None, ctx_id.as_deref(), req.message.clone(), owner_meta);
     let return_now = req
         .configuration
         .as_ref()
@@ -4487,7 +4578,11 @@ pub async fn handle_local_a2a_message(
                 });
                 return Ok(SendMessageResponse::from_task(working));
             }
+            // Z-01: 호출 쪽 제한 시간(`call_handler`)이 이 future 를 버리면 작업이 `Submitted` 로 영구히 남는다 —
+            // 끝나기 전에 버려지면 `Failed` 로 마감한다(이미 취소된 작업은 `update_status` 가 그대로 둔다).
+            let mut unfinished = FailTaskIfDropped { store: store.clone(), id: task.id.clone(), armed: true };
             let done = run.await.unwrap_or(task);
+            unfinished.armed = false;
             return Ok(SendMessageResponse::from_task(done));
         }
         // REL-M01: 알 수 없거나 비활성화된 agent_id 요청은 가짜 에코로 Completed 처리하지 않는다.
@@ -7244,12 +7339,16 @@ while ($null -ne ($line = $reader.ReadLine())) {
         // 시간 초과: 모의 서버가 응답하지 않는다(최소 제한 5초).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let acc = accepted.clone();
+        // 받은 요청의 첫 덩어리를 기록한다 — Z-06: 시간 초과 뒤에는 원격 작업을 정리하려는 `tasks/cancel` 이 따로 온다.
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reqs = requests.clone();
         let hold = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
             let mut keep = Vec::new();
-            while let Ok((st, _)) = listener.accept().await {
-                acc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            while let Ok((mut st, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let n = st.read(&mut buf).await.unwrap_or(0);
+                reqs.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
                 keep.push(st);
             }
         });
@@ -7261,8 +7360,12 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let res = invoke_sub_agent(&cfg.sub_agents[0], &quick_payload(), &cfg, &ws).await;
         assert!(!res.ok);
         assert!(res.error.unwrap_or_default().contains("may still be working"), "the timeout must be reported");
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1, "a timed-out request is not sent again");
         assert!(started.elapsed() < Duration::from_secs(9), "took {:?}", started.elapsed());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let all = requests.lock().unwrap().clone();
+        let count = |needle: &str| all.iter().filter(|r| r.contains(needle)).count();
+        assert_eq!(count("message/send"), 1, "a timed-out request is not sent again: {all:?}");
+        assert_eq!(count("tasks/cancel"), 1, "Z-06: the possibly still running remote task is canceled once: {all:?}");
         hold.abort();
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -7506,6 +7609,179 @@ while ($null -ne ($line = $reader.ReadLine())) {
         cfg.main_agent.server.base_url.clear();
         let resolved2 = resolve_server_for_probe(&cfg, false, &sub.server, &settings);
         assert_eq!(resolved2.base_url, "http://127.0.0.1:8000/v1");
+    }
+
+    // ───────────── plan/33 ─────────────
+
+    #[test]
+    fn z03_local_retry_skips_permanent_errors_and_anything_after_a_tool_ran() {
+        assert!(local_retry_allowed("HTTP 503 Service Unavailable: busy", false));
+        assert!(local_retry_allowed("HTTP 429 Too Many Requests: slow", false));
+        assert!(local_retry_allowed("HTTP 408 Request Timeout", false));
+        assert!(local_retry_allowed("Ollama 요청 실패: connection reset", false));
+        assert!(local_retry_allowed("JSON 파싱 실패: eof", false));
+        for permanent in ["HTTP 400 Bad Request: x", "HTTP 401 Unauthorized: x", "HTTP 404 Not Found: x", "HTTP 422 Unprocessable Entity: x"] {
+            assert!(!local_retry_allowed(permanent, false), "{permanent}");
+        }
+        // 도구를 이미 실행했다면 어떤 오류든 다시 시도하지 않는다.
+        assert!(!local_retry_allowed("HTTP 503 Service Unavailable: busy", true));
+        assert!(!local_retry_allowed("connection reset", true));
+    }
+
+    /// Z-03: 로컬 하위 에이전트는 영구 오류(4xx)를 다시 보내지 않고, 일시 오류(5xx)는 예전처럼 다시 보낸다.
+    #[tokio::test]
+    async fn z03_local_sub_agent_retries_only_transient_http_errors() {
+        let ws = temp_ws("z03");
+        for (code, retried) in [(400u16, false), (503u16, true)] {
+            let (addr, seen, _bodies, srv) =
+                scripted_a2a_server_full(Arc::new(move |_m, _n, _b| (code, "{\"error\":\"x\"}".to_string()))).await;
+            let mut sub = always_on("loc", ExecutionStage::PreProcess, &format!("http://{addr}/v1"), "m");
+            sub.max_retries = 2;
+            let mut cfg = AgentsConfig::default();
+            cfg.enabled = true;
+            cfg.sub_agents = vec![sub.clone()];
+            let res = invoke_sub_agent(&sub, &quick_payload(), &cfg, &ws).await;
+            assert!(!res.ok, "HTTP {code} must fail the call");
+            let requests = seen.lock().unwrap().len();
+            if retried {
+                assert_eq!(requests, 3, "HTTP {code} is transient: 1 try + 2 retries");
+            } else {
+                assert_eq!(requests, 1, "HTTP {code} is permanent: sent once");
+            }
+            srv.abort();
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Z-01: 끝나기 전에 버려진 작업은 `Failed` 로 마감하고, 끝났거나 이미 취소된 작업은 건드리지 않는다.
+    #[tokio::test]
+    async fn z01_a_dropped_handler_leaves_the_task_failed_not_submitted() {
+        let store = crate::a2a::A2aTaskStore::new();
+        let task = store.create_task(None, None, crate::a2a::Message::user_text("x", None), None);
+        // 시간 제한이 future 를 버리는 것과 같은 상황.
+        let guard_store = store.clone();
+        let id = task.id.clone();
+        let slow = async move {
+            let _unfinished = FailTaskIfDropped { store: guard_store, id, armed: true };
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(50), slow).await.is_err());
+        let after = store.get_task(&task.id, None).unwrap();
+        assert_eq!(after.status.state, crate::a2a::TaskState::Failed);
+
+        // 정상 종료(disarm)면 그대로.
+        let ok = store.create_task(None, None, crate::a2a::Message::user_text("x", None), None);
+        let mut g = FailTaskIfDropped { store: store.clone(), id: ok.id.clone(), armed: true };
+        store.update_status(&ok.id, crate::a2a::TaskState::Completed, Some("done"));
+        g.armed = false;
+        drop(g);
+        assert_eq!(store.get_task(&ok.id, None).unwrap().status.state, crate::a2a::TaskState::Completed);
+
+        // 이미 취소된 작업은 Failed 로 바뀌지 않는다.
+        let canceled = store.create_task(None, None, crate::a2a::Message::user_text("x", None), None);
+        store.cancel_task(&canceled.id).unwrap();
+        drop(FailTaskIfDropped { store: store.clone(), id: canceled.id.clone(), armed: true });
+        assert_eq!(store.get_task(&canceled.id, None).unwrap().status.state, crate::a2a::TaskState::Canceled);
+    }
+
+    /// Z-04: 작업은 어느 에이전트에게 온 것인지 기록된다.
+    #[tokio::test]
+    async fn z04_local_a2a_tasks_record_their_agent() {
+        let ws = temp_ws("z04");
+        let mut sub = always_on("alpha", ExecutionStage::PreProcess, "stub://z", "m");
+        sub.execution_mode = ExecutionMode::Auto;
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.sub_agents = vec![sub];
+        let store = crate::a2a::A2aTaskStore::new();
+        let req = crate::a2a::SendMessageRequest {
+            tenant: None,
+            message: crate::a2a::Message::user_text("hi", None),
+            configuration: None,
+            metadata: None,
+        };
+        let resp = handle_local_a2a_message(store.clone(), cfg, ws.clone(), Some("alpha".into()), req).await.unwrap();
+        let id = resp.task_id().unwrap().to_string();
+        let task = store.get_task(&id, None).unwrap();
+        assert_eq!(task.metadata.as_ref().and_then(|m| m["agentId"].as_str()), Some("alpha"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Z-07: 아직 진행 중인데 본문이 빈 응답이 와도 직전에 받은 부분 출력은 시간 초과 문구에 남는다.
+    #[tokio::test]
+    async fn z07_polling_keeps_the_last_partial_output_through_empty_working_replies() {
+        let ws = temp_ws("z07");
+        let first = rpc_result(&task_json("TASK_STATE_WORKING", "partial answer"));
+        let empty_poll = rpc_task_result(&task_json("TASK_STATE_WORKING", ""));
+        let (addr, _seen, srv) = scripted_a2a_server(Arc::new(move |m, n| match m {
+            "message/send" => (200, first.clone()),
+            "tasks/get" if n <= 2 => (200, empty_poll.clone()),
+            _ => (500, "{}".into()),
+        }))
+        .await;
+        let cfg = remote_cfg(addr, 0);
+        let res = invoke_sub_agent(&cfg.sub_agents[0], &quick_payload(), &cfg, &ws).await;
+        assert!(!res.ok);
+        let err = res.error.unwrap_or_default();
+        assert!(err.contains("partial answer"), "the earlier partial output must survive an empty poll: {err}");
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Z-06: 보내는 중에 취소하면 `Legacy` 상대에게는 우리가 정한 작업 id 로 `tasks/cancel` 을 보내고, 표준 방언 상대에게는 보내지 않는다(id 를 모른다).
+    #[tokio::test]
+    async fn z06_cancel_during_send_cancels_the_remote_task_only_for_legacy_peers() {
+        use tokio::io::AsyncReadExt;
+        let ws = temp_ws("z06");
+        for (dialect, expect_cancel) in [(crate::a2a::Dialect::Legacy, true), (crate::a2a::Dialect::V10, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let reqs = requests.clone();
+            let hold = tokio::spawn(async move {
+                let mut keep = Vec::new();
+                while let Ok((mut st, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 65536];
+                    let n = st.read(&mut buf).await.unwrap_or(0);
+                    reqs.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    keep.push(st); // 응답하지 않는다.
+                }
+            });
+            let cfg = remote_cfg(addr, 0);
+            // 협상 캐시는 전역이라 다른 시험이 비울 수 있다 — 계속 다시 심어 둔다.
+            let (ep, binding) = (format!("http://{addr}"), cfg.sub_agents[0].a2a.protocol_binding.clone());
+            let reseed = tokio::spawn(async move {
+                loop {
+                    crate::a2a::seed_negotiation(&ep, "", &binding, crate::a2a::Negotiated { dialect, url: None });
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let (sub, ws_c, cfg_c) = (cfg.sub_agents[0].clone(), ws.clone(), cfg.clone());
+            let run = tokio::spawn(async move { invoke_sub_agent_with_cancel(&sub, &quick_payload(), &cfg_c, &ws_c, Some(&rx)).await });
+            // 보내기 요청이 서버에 닿은 뒤에 취소한다.
+            let sent_at = Instant::now();
+            while requests.lock().unwrap().is_empty() && sent_at.elapsed() < Duration::from_secs(10) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tx.send(true).unwrap();
+            let res = run.await.unwrap();
+            assert_eq!(res.error.as_deref(), Some("cancelled"));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let all = requests.lock().unwrap().clone();
+            let cancels: Vec<&String> = all.iter().filter(|r| r.contains("tasks/cancel")).collect();
+            if expect_cancel {
+                assert_eq!(cancels.len(), 1, "{dialect:?}: {all:?}");
+                let tid = res.a2a_task_id.clone().unwrap();
+                assert!(cancels[0].contains(&tid), "the cancel must name the task id we sent: {}", cancels[0]);
+            } else {
+                assert!(cancels.is_empty(), "{dialect:?}: the server-assigned task id is unknown, nothing to cancel: {all:?}");
+            }
+            reseed.abort();
+            hold.abort();
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
 

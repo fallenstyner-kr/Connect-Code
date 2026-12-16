@@ -23,6 +23,8 @@ use tokio::net::{TcpListener, TcpStream};
 pub const A2A_PROTOCOL_VERSION: &str = "1.0";
 pub const WELL_KNOWN_AGENT_CARD_PATH: &str = "/.well-known/agent-card.json";
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Z-05: 요청 헤더 상한 — 정상 요청은 수 KB 다. 헤더 끝을 못 찾은 채 이 크기를 넘으면 431 로 거절한다.
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 /// Agent Card 응답 본문 상한.
 const MAX_CARD_BYTES: usize = 1024 * 1024;
 const DEFAULT_LOG_READ_LIMIT: usize = 40;
@@ -843,6 +845,11 @@ impl A2aTaskStore {
     }
 
     pub fn list_tasks(&self, req: &ListTasksRequest) -> ListTasksResponse {
+        self.list_tasks_scoped(req, None)
+    }
+
+    /// Z-04: `agent` 가 있으면 그 에이전트의 작업(과 에이전트 표식이 없는 작업)만 센다 — 쪽 나누기·`total_size` 도 그 기준이다.
+    pub fn list_tasks_scoped(&self, req: &ListTasksRequest, agent: Option<&str>) -> ListTasksResponse {
         let guard = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -861,6 +868,7 @@ impl A2aTaskStore {
             .iter()
             .rev()
             .filter_map(|id| guard.tasks.get(id))
+            .filter(|t| agent.map_or(true, |a| task_agent_matches(t, a)))
             .filter(|t| {
                 req.context_id
                     .as_deref()
@@ -935,6 +943,15 @@ impl A2aTaskStore {
             let _ = tx.send(true);
         }
         Ok(out)
+    }
+}
+
+/// Z-04: 이 작업을 `agent_id` 경로에서 보여 줘도 되는가. 작업은 만들어질 때 `metadata.agentId` 를 기록한다 — 표식이 없는 작업
+/// (이전 버전 · 에이전트를 지정하지 않은 경로로 만든 것)은 예전처럼 어느 경로에서나 보인다.
+pub fn task_agent_matches(task: &Task, agent_id: &str) -> bool {
+    match task.metadata.as_ref().and_then(|m| m.get("agentId")).and_then(Value::as_str) {
+        Some(owner) => owner.eq_ignore_ascii_case(agent_id),
+        None => true,
     }
 }
 
@@ -1509,6 +1526,9 @@ impl A2aClient {
         let req_timeout = Duration::from_secs(timeout_sec.clamp(5, 600));
         let binding = protocol_binding.trim().to_ascii_uppercase();
         if binding == "HTTP+JSON" || binding == "HTTP_JSON" || binding == "REST" {
+            // Z-09(plan/33, 구현하지 않음): 이 분기는 방언과 무관하게 v1.0 본문을 `{base}/message:send` 로 보낸다(방언은 `A2A-Version` 헤더에만 반영).
+            // JSON-RPC 와 달리 v0.3 서버용 본문 변환(`to_v03_params`)·경로를 적용하지 않는다 — v0.3 REST 의 경로·본문 규격을 문서로 확인하기 전에는
+            // 추측해서 바꾸지 않는다. 확인되면 `dialect == Dialect::V03` 일 때만 변환을 적용한다(Legacy/V10 경로는 건드리지 않는다).
             let url = format!("{base}/message:send");
             let mut http_req = client.post(&url).timeout(req_timeout).header(A2A_HOPS_HEADER, outgoing_hops().to_string()).json(req);
             http_req = with_version_header(http_req, dialect);
@@ -1994,10 +2014,25 @@ impl A2aHttpServer {
 /// - `Ok(Some(bytes))`: 종료 청크(`0\r\n\r\n`)까지 완결
 /// - `Ok(None)`: 아직 더 읽어야 함
 /// - `Err(())`: 형식 오류
+#[cfg(test)]
 fn decode_chunked_body(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
+    decode_chunked_step(raw, &mut ChunkProgress::default())
+}
+
+/// Z-05: 청크 해석이 어디까지 끝났는지 — 읽을 때마다 처음부터 다시 해석하지 않고 이어서 한다.
+#[derive(Default)]
+struct ChunkProgress {
+    /// 아직 해석하지 않은 첫 청크의 시작 위치(완결된 청크 경계만 기록한다).
+    pos: usize,
+    /// 지금까지 완결된 청크의 내용.
+    out: Vec<u8>,
+}
+
+/// `decode_chunked_body` 와 같되 `progress` 에 기록된 지점부터 이어서 해석한다. `raw` 는 앞 호출의 `raw` 에 이어 붙기만 해야 한다.
+fn decode_chunked_step(raw: &[u8], progress: &mut ChunkProgress) -> Result<Option<Vec<u8>>, ()> {
     loop {
+        let start = progress.pos;
+        let mut pos = start;
         let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
             return Ok(None);
         };
@@ -2007,26 +2042,22 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
         pos += rel_end + 2;
         if chunk_len == 0 {
             // Optional trailers terminated by \r\n (or empty \r\n right after 0\r\n).
-            if raw[pos..].starts_with(b"\r\n") {
-                return Ok(Some(out));
-            }
-            if let Some(tr_end) = raw[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
-                let _ = tr_end;
-                return Ok(Some(out));
+            if raw[pos..].starts_with(b"\r\n") || raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(Some(std::mem::take(&mut progress.out)));
             }
             return Ok(None);
         }
-        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+        if progress.out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
             return Err(());
         }
         if raw.len() < pos + chunk_len + 2 {
             return Ok(None);
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
         if &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
             return Err(());
         }
-        pos += chunk_len + 2;
+        progress.out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        progress.pos = pos + chunk_len + 2;
     }
 }
 
@@ -2066,6 +2097,9 @@ async fn handle_http_conn(
     let mut content_length: usize = 0;
     let mut is_chunked = false;
     let mut decoded_chunked: Option<Vec<u8>> = None;
+    // Z-05: 헤더 끝 탐색과 청크 해석을 읽을 때마다 처음부터 다시 하지 않는다.
+    let mut header_scanned = 0usize;
+    let mut chunk_progress = ChunkProgress::default();
 
     let read_res = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
@@ -2075,7 +2109,11 @@ async fn handle_http_conn(
             }
             buf.extend_from_slice(&tmp[..n]);
             if header_end.is_none() {
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                // 지난번에 훑은 끝에서 3바이트 겹치게 새로 온 부분만 훑는다(구분자가 읽기 경계에 걸칠 수 있다).
+                let from = header_scanned.saturating_sub(3);
+                header_scanned = buf.len();
+                if let Some(rel) = buf[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let pos = from + rel;
                     header_end = Some(pos + 4);
                     let head_str = String::from_utf8_lossy(&buf[..pos]);
                     let raw_content_length = head_str
@@ -2112,7 +2150,7 @@ async fn handle_http_conn(
             }
             if let Some(he) = header_end {
                 if is_chunked {
-                    match decode_chunked_body(&buf[he..]) {
+                    match decode_chunked_step(&buf[he..], &mut chunk_progress) {
                         Ok(Some(decoded)) => {
                             decoded_chunked = Some(decoded);
                             break;
@@ -2132,6 +2170,16 @@ async fn handle_http_conn(
                 } else if buf.len() >= he + content_length {
                     break;
                 }
+            }
+            if header_end.is_none() && buf.len() > MAX_HTTP_HEADER_BYTES {
+                return write_json_response(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    &json!({ "error": "request headers too large" }),
+                )
+                .await
+                .map(|()| false);
             }
             if buf.len() > MAX_HTTP_BODY_BYTES + 16_384 {
                 return write_json_response(
@@ -2252,14 +2300,16 @@ async fn handle_http_conn(
     // REL-H07: 에이전트별 하위 경로(`/agents/{id}/tasks...`) HTTP+JSON(REST) 라우팅 지원.
     // 전엔 `/agents/{id}/tasks/{tid}` GET 은 404, `:cancel` POST 는 JSON-RPC 폴백으로 떨어져 파싱 에러가 났다.
     if let Some(rest) = path.strip_prefix("/agents/") {
-        if let Some((_aid, tail)) = rest.split_once('/') {
+        if let Some((raw_aid, tail)) = rest.split_once('/') {
+            // Z-04: 에이전트별 경로는 그 에이전트의 작업만 다룬다(다른 에이전트의 작업은 없는 것처럼 404).
+            let scope = decode_path_segment(raw_aid);
             if method == "GET" && tail == "tasks" {
-                let list = store.list_tasks(&ListTasksRequest::default());
+                let list = store.list_tasks_scoped(&ListTasksRequest::default(), Some(&scope));
                 return write_json_response(&mut stream, 200, "OK", &json!(list)).await;
             }
             if let Some(raw_tid) = (method == "GET").then(|| tail.strip_prefix("tasks/")).flatten() {
                 let tid = decode_path_segment(raw_tid);
-                return match store.get_task(&tid, None) {
+                return match store.get_task(&tid, None).filter(|t| task_agent_matches(t, &scope)) {
                     Some(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
                     None => write_json_response(&mut stream, 404, "Not Found", &json!({ "error": "task not found" })).await,
                 };
@@ -2269,6 +2319,9 @@ async fn handle_http_conn(
                 .flatten()
             {
                 let tid = decode_path_segment(raw_tid);
+                if store.get_task(&tid, None).is_some_and(|t| !task_agent_matches(&t, &scope)) {
+                    return write_json_response(&mut stream, 404, "Not Found", &json!({ "error": "task not found" })).await;
+                }
                 return match store.cancel_task(&tid) {
                     Ok(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
                     Err(e) => write_json_response(&mut stream, 409, "Conflict", &json!({ "error": e })).await,
@@ -2366,7 +2419,10 @@ async fn handle_http_conn(
             }
             "tasks/get" | "GetTask" => {
                 match serde_json::from_value::<GetTaskRequest>(rpc.params.clone()) {
-                    Ok(req) => match store.get_task(&req.id, req.history_length) {
+                    Ok(req) => match store
+                        .get_task(&req.id, req.history_length)
+                        .filter(|t| agent_id.as_deref().map_or(true, |a| task_agent_matches(t, a)))
+                    {
                         Some(task) => JsonRpcResponse {
                             jsonrpc: "2.0".to_string(),
                             id: rpc.id,
@@ -2402,13 +2458,20 @@ async fn handle_http_conn(
                 JsonRpcResponse {
                     jsonrpc: "2.0".to_string(),
                     id: rpc.id,
-                    result: Some(json!(store.list_tasks(&req))),
+                    result: Some(json!(store.list_tasks_scoped(&req, agent_id.as_deref()))),
                     error: None,
                 }
             }
             "tasks/cancel" | "CancelTask" => {
                 match serde_json::from_value::<CancelTaskRequest>(rpc.params.clone()) {
-                    Ok(req) => match store.cancel_task(&req.id) {
+                    Ok(req) => match if store
+                        .get_task(&req.id, None)
+                        .is_some_and(|t| agent_id.as_deref().is_some_and(|a| !task_agent_matches(&t, a)))
+                    {
+                        Err(format!("Task '{}' not found", req.id))
+                    } else {
+                        store.cancel_task(&req.id)
+                    } {
                         Ok(task) => JsonRpcResponse {
                             jsonrpc: "2.0".to_string(),
                             id: rpc.id,
@@ -3525,6 +3588,119 @@ mod tests {
                 .and_then(|(a, t)| Some((decode_path_segment(a), decode_path_segment(t.strip_prefix("tasks/")?.strip_suffix(":cancel")?)))),
             Some(("agent one".to_string(), "tasks-1".to_string()))
         );
+    }
+
+    // ───────────── plan/33 (Z-04 · Z-05) ─────────────
+
+    /// Z-04: `/agents/{id}/…` 경로는 그 에이전트의 작업만 보여 주고 취소하게 한다. 표식 없는 작업과 에이전트 없는 경로는 예전 그대로.
+    #[tokio::test]
+    async fn z04_agent_scoped_task_routes_only_see_that_agents_tasks() {
+        let store = A2aTaskStore::new();
+        let mk = |id: &str, owner: Option<&str>| {
+            store.create_task(Some(id), None, Message::user_text("x", None), owner.map(|o| json!({ "agentId": o })));
+        };
+        mk("tid-a", Some("a"));
+        mk("tid-b", Some("b"));
+        mk("tid-none", None);
+        let handler: A2aMessageHandler = Arc::new(|_a, _r| Box::pin(async { Err("unused".to_string()) }));
+        let card = Arc::new(Mutex::new(AgentCard { name: "n".into(), ..Default::default() }));
+        let (addr, server) = A2aHttpServer::bind("127.0.0.1:0", Arc::new(Mutex::new(HashMap::new())), card, store.clone(), handler, Arc::new(Mutex::new(None)))
+            .await
+            .unwrap();
+        let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let w = Duration::from_secs(5);
+
+        let list_a = raw_http(addr, get("/agents/a/tasks"), w).await;
+        assert!(list_a.starts_with("HTTP/1.1 200") && list_a.contains("tid-a") && list_a.contains("tid-none") && !list_a.contains("tid-b"), "{list_a}");
+        assert!(list_a.contains("\"totalSize\":2"), "the count must follow the scope: {list_a}");
+        let other = raw_http(addr, get("/agents/a/tasks/tid-b"), w).await;
+        assert!(other.starts_with("HTTP/1.1 404"), "{other}");
+        assert!(raw_http(addr, get("/agents/b/tasks/tid-b"), w).await.starts_with("HTTP/1.1 200"));
+        assert!(raw_http(addr, get("/agents/A/tasks/tid-a"), w).await.starts_with("HTTP/1.1 200"), "agent ids compare without case");
+        assert!(raw_http(addr, get("/tasks/tid-b"), w).await.starts_with("HTTP/1.1 200"), "the unscoped route stays as it was");
+        assert!(raw_http(addr, get("/agents/a/tasks/tid-none"), w).await.starts_with("HTTP/1.1 200"), "tasks without an owner stay visible");
+
+        let cancel_wrong = raw_http(addr, rpc_post("/agents/a/tasks/tid-b:cancel", "", ""), w).await;
+        assert!(cancel_wrong.starts_with("HTTP/1.1 404"), "{cancel_wrong}");
+        assert!(!store.get_task("tid-b", None).unwrap().status.state.is_terminal(), "the other agent's task must not be canceled");
+        assert!(raw_http(addr, rpc_post("/agents/b/tasks/tid-b:cancel", "", ""), w).await.starts_with("HTTP/1.1 200"));
+
+        // JSON-RPC 도 같다.
+        let rpc = |path: &str, method: &str, params: &str| {
+            rpc_post(path, "", &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#))
+        };
+        let wrong = raw_http(addr, rpc("/agents/a", "tasks/get", r#"{"id":"tid-a2"}"#), w).await;
+        assert!(wrong.contains("-32001"), "an unknown task is still not found: {wrong}");
+        let blocked = raw_http(addr, rpc("/agents/b", "tasks/get", r#"{"id":"tid-a"}"#), w).await;
+        assert!(blocked.contains("-32001") && !blocked.contains("\"status\""), "{blocked}");
+        assert!(raw_http(addr, rpc("/", "tasks/get", r#"{"id":"tid-a"}"#), w).await.contains("TASK_STATE_SUBMITTED"));
+        let list = raw_http(addr, rpc("/agents/b", "tasks/list", "{}"), w).await;
+        assert!(list.contains("tid-b") && list.contains("tid-none") && !list.contains("tid-a\""), "{list}");
+        let cancel = raw_http(addr, rpc("/agents/b", "tasks/cancel", r#"{"id":"tid-a"}"#), w).await;
+        assert!(cancel.contains("-32002"), "{cancel}");
+        assert!(!store.get_task("tid-a", None).unwrap().status.state.is_terminal());
+        server.abort();
+    }
+
+    /// Z-05: 헤더 끝 표지(`\r\n\r\n`)가 읽기 경계에 걸쳐도 찾고, 끝 표지 없이 헤더가 상한을 넘으면 431 로 거절한다.
+    #[tokio::test]
+    async fn z05_split_header_terminator_is_found_and_oversized_headers_are_rejected() {
+        let handler: A2aMessageHandler = Arc::new(|_a, _r| Box::pin(async { Err("unused".to_string()) }));
+        let card = Arc::new(Mutex::new(AgentCard { name: "n".into(), ..Default::default() }));
+        let (addr, server) = A2aHttpServer::bind("127.0.0.1:0", Arc::new(Mutex::new(HashMap::new())), card, A2aTaskStore::new(), handler, Arc::new(Mutex::new(None)))
+            .await
+            .unwrap();
+        // 끝 표지를 세 조각으로 나눠 보낸다.
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        for part in ["GET /.well-known/agent-card.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r", "\n\r", "\n"] {
+            stream.write_all(part.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf)).await;
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&buf));
+
+        let huge = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}", "a".repeat(MAX_HTTP_HEADER_BYTES + 100));
+        let res = raw_http(addr, huge, Duration::from_secs(5)).await;
+        assert!(res.starts_with("HTTP/1.1 431"), "{}", &res[..res.len().min(80)]);
+        server.abort();
+    }
+
+    /// Z-05: 이어서 해석해도 결과가 한 번에 해석한 것과 같다(읽기 경계가 어디든).
+    #[test]
+    fn z05_resumable_chunk_decoder_matches_the_one_shot_decoder() {
+        let raw = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nTrailer: x\r\n\r\n";
+        let one_shot = decode_chunked_body(raw).unwrap().unwrap();
+        assert_eq!(one_shot, b"hello world");
+        let mut progress = ChunkProgress::default();
+        let mut got = None;
+        for end in 1..=raw.len() {
+            match decode_chunked_step(&raw[..end], &mut progress) {
+                Ok(None) => assert!(end < raw.len(), "the complete input must decode"),
+                Ok(Some(body)) => {
+                    got = Some(body);
+                    break;
+                }
+                Err(()) => panic!("valid input rejected at {end}"),
+            }
+        }
+        assert_eq!(got.as_deref(), Some(&b"hello world"[..]));
+        // 잘못된 청크는 이어서 해석해도 거절된다.
+        let mut p = ChunkProgress::default();
+        assert!(decode_chunked_step(b"zz\r\n", &mut p).is_err());
+        let mut p = ChunkProgress::default();
+        assert!(decode_chunked_step(b"3\r\nabcXX", &mut p).is_err());
+    }
+
+    #[test]
+    fn z04_task_agent_matches_handles_missing_owner() {
+        let mut t = A2aTaskStore::new().create_task(Some("t"), None, Message::user_text("x", None), None);
+        assert!(task_agent_matches(&t, "anything"));
+        t.metadata = Some(json!({ "agentId": "Reviewer" }));
+        assert!(task_agent_matches(&t, "reviewer") && !task_agent_matches(&t, "other"));
+        t.metadata = Some(json!({ "other": 1 }));
+        assert!(task_agent_matches(&t, "x"));
     }
 }
 

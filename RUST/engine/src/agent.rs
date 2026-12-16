@@ -661,7 +661,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 데스크톱(별도 프로세스에서 자체 구동)에만 있고 이 CLI/데몬 경로엔 전혀 없어 승인해도
     // 조용히 아무 일도 안 일어났다. 데스크톱이 관리하는 실행(`--host-mcp`)이면 데스크톱이
     // 이미 자기 프로세스에서 띄우므로 중복으로 띄우지 않는다.
-    let mut local_a2a_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut local_a2a_server: Option<DaemonA2aServer> = None;
+    // Z-02: 마지막으로 알린 서버 시작 실패(포트, 사유) — 같은 실패를 프롬프트마다 되풀이해 알리지 않는다.
+    let mut local_a2a_failed: Option<(u16, String)> = None;
 
     // 대기열 — 조종 파일에서 온 후속 프롬프트 (L-05).
     // 원본 `PromptQueue` 를 그대로 쓴다: mode(queue · inject · abort-redirect) ·
@@ -1472,37 +1474,36 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // 전체점검 QA(2026-12-04): 승인된(또는 승인이 필요 없는) `agents_config.json`이 로컬 A2A
         // 서버를 요청하면 실제로 띄운다 — 위 승인 절차를 통과(`existing_am_cfg`가 `Some`으로
         // 남아 있음)했을 때만, 데스크톱이 관리하는 실행(`--host-mcp`, 데스크톱이 자기 프로세스
-        // 에서 이미 띄운다)이 아닐 때만, 아직 안 띄웠을 때만 한 번 띄운다. 이번 데몬 프로세스
-        // 수명 동안만 유지(세션 중 설정 변경 반영은 다음 라운드 과제로 남긴다).
-        if local_a2a_handle.is_none() && !crate::mcp_host::hosted() {
-            if let Some(cfg) = existing_am_cfg.as_ref().filter(|c| c.a2a.local_server_enabled && c.a2a.enabled) {
-                match start_local_a2a_server(cfg, &settings, &cwd).await {
-                    Ok((addr, handle)) => {
-                        local_a2a_handle = Some(handle);
-                        renderer.event(&json!({
-                            "type": "userMessage",
-                            "event": {
-                                "message": crate::i18n::tr(
-                                    &format!("로컬 A2A 서버가 http://{addr} 에서 시작됐습니다."),
-                                    &format!("Local A2A server started at http://{addr}."),
-                                ),
-                                "level": "info",
-                            },
-                        }));
-                    }
-                    Err(e) => {
-                        renderer.event(&json!({
-                            "type": "userMessage",
-                            "event": {
-                                "message": crate::i18n::tr(
-                                    &format!("로컬 A2A 서버를 시작하지 못했습니다: {e}"),
-                                    &format!("Could not start the local A2A server: {e}"),
-                                ),
-                                "level": "warning",
-                            },
-                        }));
-                    }
+        // 에서 이미 띄운다)이 아닐 때만. Z-02: 프롬프트마다 현재 설정에 맞춘다 — 설정을 고치면 카드·핸들러·토큰이
+        // 바뀌고, 서버 사용을 끄면 닫힌다.
+        if !crate::mcp_host::hosted() {
+            let wanted = existing_am_cfg.as_ref().filter(|c| c.a2a.local_server_enabled && c.a2a.enabled);
+            match sync_daemon_a2a_server(&mut local_a2a_server, &mut local_a2a_failed, wanted, &settings, &cwd).await {
+                DaemonA2aSync::Started(addr) => {
+                    renderer.event(&json!({
+                        "type": "userMessage",
+                        "event": {
+                            "message": crate::i18n::tr(
+                                &format!("로컬 A2A 서버가 http://{addr} 에서 시작됐습니다."),
+                                &format!("Local A2A server started at http://{addr}."),
+                            ),
+                            "level": "info",
+                        },
+                    }));
                 }
+                DaemonA2aSync::Failed { error, notify: true } => {
+                    renderer.event(&json!({
+                        "type": "userMessage",
+                        "event": {
+                            "message": crate::i18n::tr(
+                                &format!("로컬 A2A 서버를 시작하지 못했습니다: {error}"),
+                                &format!("Could not start the local A2A server: {error}"),
+                            ),
+                            "level": "warning",
+                        },
+                    }));
+                }
+                DaemonA2aSync::Failed { .. } | DaemonA2aSync::Quiet => {}
             }
         }
         // 큐에 적재된 후속 프롬프트 진입 시(`continue 'outer`), 앞 프롬프트에서
@@ -5749,8 +5750,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     }
     // 전체점검 QA(2026-12-04): 떠 있다면 로컬 A2A 서버를 정리한다 — 프로세스가 곧바로 끝나는 1회성
     // 실행은 어차피 OS 가 정리하지만, 데몬은 이 지점을 지나 상위 호출부로 계속 돌아갈 수 있다.
-    if let Some(h) = local_a2a_handle.take() {
-        h.abort();
+    if let Some(server) = local_a2a_server.take() {
+        server.handle.abort();
     }
     Ok(())
 }
@@ -6781,6 +6782,61 @@ fn aborted_partial(turn_text: &str) -> String {
     }
 }
 
+/// 데몬/CLI 가 띄운 로컬 A2A 서버와, 설정이 바뀌었을 때 그 자리에서 바꿔 끼울 수 있는 공유 값들(Z-02).
+/// 데스크톱의 `LocalA2aInner`(`live_cfg`/`live_token`/`cards`)와 같은 구조다.
+struct DaemonA2aServer {
+    addr: std::net::SocketAddr,
+    handle: tokio::task::JoinHandle<()>,
+    /// 요청 때마다 읽는 현재 설정(런타임 설정이 반영된 것).
+    live_cfg: std::sync::Arc<std::sync::Mutex<crate::agent_manager::AgentsConfig>>,
+    cards: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, crate::a2a::AgentCard>>>,
+    default_card: std::sync::Arc<std::sync::Mutex<crate::a2a::AgentCard>>,
+    token: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// 서버 안내 · 경고를 낼 때 쓰는 동기화 결과.
+enum DaemonA2aSync {
+    /// 새로 띄웠다.
+    Started(std::net::SocketAddr),
+    /// 띄우려다 실패했다 — 같은 (포트, 사유)로 이미 알렸으면 `notify=false`.
+    Failed { error: String, notify: bool },
+    /// 바뀐 것 없음 · 설정만 바꿔 끼움 · 껐음.
+    Quiet,
+}
+
+/// Agent Card 와 기본 카드를 만든다 — 카드 변환이 실패하면 빈 카드 맵으로 서버를 띄우지 않는다(M-13).
+fn build_local_a2a_cards(
+    cfg: &crate::agent_manager::AgentsConfig,
+) -> anyhow::Result<(std::collections::HashMap<String, crate::a2a::AgentCard>, crate::a2a::AgentCard)> {
+    let cards_val = crate::agent_manager::build_all_agent_cards(cfg);
+    // M-13(plan/17): 카드 변환이 실패하면 빈 카드 맵으로 서버를 띄우지 않는다 — 모든 `/agents/<id>/…` 가 원인 모를 404 가 된다.
+    let cards_map: std::collections::HashMap<String, crate::a2a::AgentCard> = serde_json::from_value(cards_val)
+        .map_err(|e| anyhow::anyhow!("local A2A server not started: could not build the Agent Cards ({e})"))?;
+    let main_card = cards_map.get(&cfg.main_agent.id).cloned().unwrap_or_default();
+    Ok((cards_map, main_card))
+}
+
+/// `require_token` 이 켜져 있을 때 쓸 토큰 — 저장된 값이 있으면 그것, 없으면 새로 만들어 저장한다. 꺼져 있으면 `None`.
+fn local_a2a_token(cfg: &crate::agent_manager::AgentsConfig, cwd: &Path) -> Option<String> {
+    if !cfg.a2a.require_token {
+        return None;
+    }
+    let mut store = crate::config::SecretStore::load(cwd);
+    const A2A_LOCAL_TOKEN_KEY: &str = "a2a-local-token";
+    match store.get(A2A_LOCAL_TOKEN_KEY).filter(|s| !s.trim().is_empty()) {
+        Some(existing) => Some(existing),
+        None => {
+            let fresh = uuid::Uuid::new_v4().simple().to_string();
+            store.set(A2A_LOCAL_TOKEN_KEY, &fresh);
+            // M-13: 저장에 실패해도 이번 실행은 이 토큰으로 간다(화면에 알린 값과 같다) — 다만 다시 켜면 토큰이 바뀐다는 것을 알린다.
+            if let Err(e) = store.save(cwd) {
+                eprintln!("[a2a] could not save the local A2A token ({e}); it will change the next time the server starts");
+            }
+            Some(fresh)
+        }
+    }
+}
+
 /// 전체점검 QA(2026-12-04): CLI/데몬 경로에서 `agents_config.json`의 로컬 A2A 서버를 실제로
 /// 띄운다 — 데스크톱의 `sync_local_a2a_server`(desktop/src/main.rs)와 같은 핸들러 로직
 /// (서브에이전트로 위임, 아니면 메인 에이전트 이름으로 에코)을 쓴다. 토큰은 데스크톱과 같은
@@ -6789,56 +6845,95 @@ async fn start_local_a2a_server(
     cfg: &crate::agent_manager::AgentsConfig,
     settings: &Settings,
     cwd: &Path,
-) -> anyhow::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+) -> anyhow::Result<DaemonA2aServer> {
     // REL-H06: 로컬 A2A 핸들러도 런타임 설정(공유 API 키·기본 모델 등)을 반영한 설정을 사용한다.
     let mut cfg_owned = cfg.clone();
     cfg_owned.apply_runtime_settings(settings, cwd);
-    let cards_val = crate::agent_manager::build_all_agent_cards(&cfg_owned);
-    // M-13(plan/17): 카드 변환이 실패하면 빈 카드 맵으로 서버를 띄우지 않는다 — 모든 `/agents/<id>/…` 가 원인 모를 404 가 된다.
-    let cards_map: std::collections::HashMap<String, crate::a2a::AgentCard> = serde_json::from_value(cards_val)
-        .map_err(|e| anyhow::anyhow!("local A2A server not started: could not build the Agent Cards ({e})"))?;
-    let main_card = cards_map.get(&cfg_owned.main_agent.id).cloned().unwrap_or_default();
-
-    let token = if cfg_owned.a2a.require_token {
-        let mut store = crate::config::SecretStore::load(cwd);
-        const A2A_LOCAL_TOKEN_KEY: &str = "a2a-local-token";
-        match store.get(A2A_LOCAL_TOKEN_KEY).filter(|s| !s.trim().is_empty()) {
-            Some(existing) => Some(existing),
-            None => {
-                let fresh = uuid::Uuid::new_v4().simple().to_string();
-                store.set(A2A_LOCAL_TOKEN_KEY, &fresh);
-                // M-13: 저장에 실패해도 이번 실행은 이 토큰으로 간다(화면에 알린 값과 같다) — 다만 다시 켜면 토큰이 바뀐다는 것을 알린다.
-                if let Err(e) = store.save(cwd) {
-                    eprintln!("[a2a] could not save the local A2A token ({e}); it will change the next time the server starts");
-                }
-                Some(fresh)
-            }
-        }
-    } else {
-        None
-    };
+    let (cards_map, main_card) = build_local_a2a_cards(&cfg_owned)?;
+    let token = local_a2a_token(&cfg_owned, cwd);
 
     let store = crate::a2a::A2aTaskStore::new();
     let store_h = store.clone();
     let cwd_owned = cwd.to_path_buf();
+    let desired_port = cfg.a2a.local_server_port.clamp(1024, 65535);
+    let live_cfg = std::sync::Arc::new(std::sync::Mutex::new(cfg_owned));
+    let live_h = live_cfg.clone();
+    // Z-02: 요청마다 현재 설정을 읽는다 — 설정을 바꿔도 서버를 다시 띄우지 않고 반영된다.
     let handler: crate::a2a::A2aMessageHandler = std::sync::Arc::new(move |agent_id, req| {
         let st = store_h.clone();
-        let cfg_now = cfg_owned.clone();
+        let cfg_now = live_h.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let ws_now = cwd_owned.clone();
         Box::pin(crate::agent_manager::handle_local_a2a_message(st, cfg_now, ws_now, agent_id, req))
     });
 
-    let desired_port = cfg.a2a.local_server_port.clamp(1024, 65535);
+    let cards = std::sync::Arc::new(std::sync::Mutex::new(cards_map));
+    let default_card = std::sync::Arc::new(std::sync::Mutex::new(main_card));
+    let token = std::sync::Arc::new(std::sync::Mutex::new(token));
     let (addr, handle) = crate::a2a::A2aHttpServer::bind(
         &format!("127.0.0.1:{desired_port}"),
-        std::sync::Arc::new(std::sync::Mutex::new(cards_map)),
-        std::sync::Arc::new(std::sync::Mutex::new(main_card)),
+        cards.clone(),
+        default_card.clone(),
         store,
         handler,
-        std::sync::Arc::new(std::sync::Mutex::new(token)),
+        token.clone(),
     )
     .await?;
-    Ok((addr, handle))
+    Ok(DaemonA2aServer { addr, handle, live_cfg, cards, default_card, token })
+}
+
+/// Z-02: 프롬프트마다 로컬 A2A 서버를 현재 설정에 맞춘다 — 꺼졌으면 닫고, 같은 포트면 설정·카드·토큰만 바꿔 끼우고, 포트가 달라졌거나
+/// 없으면 띄운다. `wanted` 는 승인을 통과했고 서버 사용이 켜진 설정(없으면 서버가 있어선 안 된다).
+/// 띄우기에 실패하면 같은 (포트, 사유)로는 한 번만 알린다(`failed_memo`) — 포트가 계속 점유돼 있어도 프롬프트마다 경고하지 않는다.
+async fn sync_daemon_a2a_server(
+    server: &mut Option<DaemonA2aServer>,
+    failed_memo: &mut Option<(u16, String)>,
+    wanted: Option<&crate::agent_manager::AgentsConfig>,
+    settings: &Settings,
+    cwd: &Path,
+) -> DaemonA2aSync {
+    let Some(cfg) = wanted else {
+        if let Some(old) = server.take() {
+            old.handle.abort();
+        }
+        *failed_memo = None;
+        return DaemonA2aSync::Quiet;
+    };
+    let desired_port = cfg.a2a.local_server_port.clamp(1024, 65535);
+    if let Some(cur) = server.as_ref() {
+        if cur.addr.port() == desired_port && !cur.handle.is_finished() {
+            let mut cfg_owned = cfg.clone();
+            cfg_owned.apply_runtime_settings(settings, cwd);
+            // 카드를 못 만들면 낡은 카드를 그대로 두고 경고만 남긴다(서버를 닫지 않는다).
+            match build_local_a2a_cards(&cfg_owned) {
+                Ok((cards_map, main_card)) => {
+                    *cur.cards.lock().unwrap_or_else(|e| e.into_inner()) = cards_map;
+                    *cur.default_card.lock().unwrap_or_else(|e| e.into_inner()) = main_card;
+                    *cur.token.lock().unwrap_or_else(|e| e.into_inner()) = local_a2a_token(&cfg_owned, cwd);
+                    *cur.live_cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg_owned;
+                }
+                Err(e) => eprintln!("[a2a] local A2A server keeps its previous settings: {e}"),
+            }
+            return DaemonA2aSync::Quiet;
+        }
+    }
+    // 포트가 바뀌었거나 서버가 스스로 끝났다 — 닫고 새로 띄운다.
+    if let Some(old) = server.take() {
+        old.handle.abort();
+    }
+    match start_local_a2a_server(cfg, settings, cwd).await {
+        Ok(new) => {
+            let addr = new.addr;
+            *server = Some(new);
+            *failed_memo = None;
+            DaemonA2aSync::Started(addr)
+        }
+        Err(e) => {
+            let error = e.to_string();
+            let notify = failed_memo.as_ref() != Some(&(desired_port, error.clone()));
+            *failed_memo = Some((desired_port, error.clone()));
+            DaemonA2aSync::Failed { error, notify }
+        }
+    }
 }
 
 /// 훅 · 작업 폴더 MCP 서버의 승인에 쓰는 실행 환경.
@@ -9779,9 +9874,10 @@ pub(crate) mod tests {
         cfg.a2a.local_server_enabled = true;
         cfg.a2a.local_server_port = free_port;
 
-        let (addr, handle) = start_local_a2a_server(&cfg, &Settings::default(), &ws)
+        let server = start_local_a2a_server(&cfg, &Settings::default(), &ws)
             .await
             .expect("로컬 A2A 서버가 떠야 한다");
+        let (addr, handle) = (server.addr, server.handle);
 
         let req = format!("GET /.well-known/agent-card.json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -9793,6 +9889,73 @@ pub(crate) mod tests {
         assert!(resp.contains(&cfg.main_agent.name), "discovery 응답에 에이전트 카드가 실려야 한다: {resp}");
 
         handle.abort();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Z-02: 데몬의 로컬 A2A 서버는 프롬프트마다 현재 설정을 따른다 — 설정을 고치면 카드가 바뀌고, 끄면 닫히며,
+    /// 같은 이유의 시작 실패는 한 번만 알린다.
+    #[tokio::test]
+    async fn z02_daemon_local_a2a_server_follows_the_current_settings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ws = std::env::temp_dir().join(format!("connect-z02-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut cfg = crate::agent_manager::AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.a2a.local_server_enabled = true;
+        cfg.a2a.local_server_port = free_port;
+        let settings = Settings::default();
+        let (mut server, mut memo) = (None, None);
+
+        async fn card_text(addr: std::net::SocketAddr) -> String {
+            let req = format!("GET /.well-known/agent-card.json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        }
+
+        assert!(matches!(
+            sync_daemon_a2a_server(&mut server, &mut memo, Some(&cfg), &settings, &ws).await,
+            DaemonA2aSync::Started(_)
+        ));
+        let addr = server.as_ref().unwrap().addr;
+        assert!(card_text(addr).await.contains(&cfg.main_agent.name));
+
+        // 설정을 고치면 같은 서버가 새 카드를 낸다(다시 띄우지 않는다).
+        cfg.main_agent.name = "Renamed Z02 Boss".into();
+        assert!(matches!(sync_daemon_a2a_server(&mut server, &mut memo, Some(&cfg), &settings, &ws).await, DaemonA2aSync::Quiet));
+        assert_eq!(server.as_ref().unwrap().addr, addr);
+        assert!(card_text(addr).await.contains("Renamed Z02 Boss"));
+
+        // 끄면 닫힌다.
+        assert!(matches!(sync_daemon_a2a_server(&mut server, &mut memo, None, &settings, &ws).await, DaemonA2aSync::Quiet));
+        assert!(server.is_none());
+        let mut closed = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(addr).await.is_err() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        assert!(closed, "the server must stop accepting after it is turned off");
+
+        // 포트가 점유돼 있으면 처음 한 번만 알린다.
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        cfg.a2a.local_server_port = blocker.local_addr().unwrap().port();
+        match sync_daemon_a2a_server(&mut server, &mut memo, Some(&cfg), &settings, &ws).await {
+            DaemonA2aSync::Failed { notify, .. } => assert!(notify, "the first failure is reported"),
+            _ => panic!("a busy port must fail"),
+        }
+        match sync_daemon_a2a_server(&mut server, &mut memo, Some(&cfg), &settings, &ws).await {
+            DaemonA2aSync::Failed { notify, .. } => assert!(!notify, "the same failure is not repeated"),
+            _ => panic!("a busy port must still fail"),
+        }
+        drop(blocker);
         let _ = std::fs::remove_dir_all(&ws);
     }
 
