@@ -1529,6 +1529,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
             }
         }
+        // Y-15(검토 결과: 의도된 설계 — 바꾸지 않는다): 하위 에이전트가 하나도 켜져 있지 않으면 오케스트레이션(ORCHESTRATE 상태 카드,
+        // 단계별 실행, 위임 도구)을 아예 돌리지 않는다. `main_agent.server` 는 그 오케스트레이션의 일부로 적용되므로 같은 조건을 따른다.
+        // (시스템 프롬프트 덧붙임만 위의 `has_main_agent_customizations` 로 따로 판단한다.) 메인 서버만 바꾸려면 앱 설정의 서버를 쓴다.
         let am_cfg = existing_am_cfg.filter(|c| c.has_active_sub_agents()).map(|mut c| {
             c.apply_runtime_settings(&settings_for_delegate(&settings, args.yes), &cwd);
             c
@@ -1570,6 +1573,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 ms.api_key = cfg.main_agent.server.effective_api_key(&cwd);
                 ms.temperature = cfg.main_agent.server.temperature;
                 ms.top_p = Some(cfg.main_agent.server.top_p);
+                // Y-15: 메인 에이전트 서버에 top_k 를 지정했다면 요청에 싣는다(0 = 서버 기본값이라 앱 설정을 그대로 둔다).
+                if cfg.main_agent.server.top_k > 0 {
+                    ms.top_k = Some(u64::from(cfg.main_agent.server.top_k));
+                }
+                // 참고(Y-15 검토): `max_tokens_explicit` 는 일부러 올리지 않는다 — 에이전트 서버의 max_tokens 는 항상 값이 있는(기본값
+                // 포함) 필드라, 켜면 컨텍스트 창에 맞춘 자동 조정이 항상 꺼진다. 제공자 종류도 `anthropic` 아니면 OpenAI 호환 하나로
+                // 모은다: 엔진이 지원하는 프로토콜이 `EngineId` 두 가지뿐이다(`gemini`·`ollama_native` 는 하위 에이전트 전송에만 있다).
                 ms.max_tokens = cfg.main_agent.server.max_tokens.max(128);
                 base_max_tokens = ms.max_tokens;
                 ms.request_timeout_ms = cfg.main_agent.server.timeout_sec.max(5) * 1000;
@@ -3698,11 +3708,16 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     None => crate::exec_gate::Approval::Run,
                 };
                 if approval == crate::exec_gate::Approval::Skip {
-                    let msg = "작업 폴더의 실행 항목을 승인하지 않아 도구를 실행하지 않았습니다.";
+                    // BUG-004(46차 QA): 모델에게는 영어 원문, 화면·이벤트에는 UI 언어 문구 (사용자 거부 카드와 같은 규칙).
+                    let model_msg = "The workspace program was not approved, so the tool was not run. Do not retry it; ask the user to approve it first.";
+                    let msg = crate::i18n::tr(
+                        "작업 폴더의 실행 항목을 승인하지 않아 도구를 실행하지 않았습니다.",
+                        "The workspace program was not approved, so the tool was not run.",
+                    );
                     history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": json!({ "ok": false, "error": msg }).to_string(),
+                        "content": json!({ "ok": false, "error": model_msg }).to_string(),
                     }));
                     renderer.event(&json!({
                         "type": "tool-error",
@@ -5607,6 +5622,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             undo.commit_open();
                             renderer.ensure_started();
                             renderer.summary("", false, "aborted");
+                            // Y-18: 매니저를 되돌려 놓고 넘어간다 — 그대로 `continue` 하면 `mgr` 이 버려지며 이미 붙어 있던 서버까지 모두 끊긴다.
+                            mcp_opt = Some(mgr);
                             continue;
                         }
                         mcp_opt = Some(mgr);
@@ -7340,10 +7357,7 @@ async fn ask_user(
     // 터미널 모드 — stdin 에서 답변(원본 `CliQuestionHandler`).
     if terminal {
         let question = input["question"].as_str().unwrap_or("");
-        let choices: Vec<String> = input["choices"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect())
-            .unwrap_or_default();
+        let choices: Vec<String> = question_choices(input);
         let default = question_default_answer(input);
         // H-4: 중지나 대기 상한(`card_wait_ms`)이 지나면 기본 답으로 마무리한다(예전엔 영구 대기).
         // 단 Ctrl+C(`cancel_tx`)로 끊겼을 때는 기본 답(`"진행"` 등)을 고르지 않고 중지(`None`)를 돌려준다(P1-2).
@@ -7360,7 +7374,7 @@ async fn ask_user(
         "type": "user-question",
         "questionId": question_id,
         "question": input["question"].as_str().unwrap_or(""),
-        "choices": input.get("choices").cloned().unwrap_or(json!([])),
+        "choices": question_choices(input),
         "defaultAnswer": input.get("defaultAnswer").cloned().unwrap_or(Value::Null),
     }));
     // RC-1: 비대화형(조종 채널 없음 · 터미널 아님) — 아무도 답할 수 없으므로 상한(기본 300초)을
@@ -7470,6 +7484,35 @@ fn question_default_answer(input: &Value) -> String {
         .or_else(|| input["default_answer"].as_str())
         .unwrap_or("")
         .to_string()
+}
+
+/// 질문 도구 입력의 선택지 — 스키마 이름 `choices` 를 우선하고, 모델이 흔히 쓰는 `options` 도 받는다 (BUG-008:
+/// 이름이 달라 선택지가 조용히 사라지면 카드가 자유 입력칸만 보였다). 항목은 문자열이거나 `label`/`value`/`text` 를 가진 객체.
+fn question_choices(input: &Value) -> Vec<String> {
+    let list = ["choices", "options"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(Value::as_array).filter(|a| !a.is_empty()));
+    list.map(|a| {
+        a.iter()
+            .filter_map(|c| {
+                c.as_str()
+                    .or_else(|| ["label", "value", "text"].iter().find_map(|k| c.get(*k).and_then(Value::as_str)))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// `/rename` 인자의 제목 — 앞뒤 공백과 한 쌍의 바깥 따옴표(`"…"` · `'…'` · `“…”`)를 걷어 낸다.
+fn rename_title(raw: &str) -> &str {
+    let t = raw.trim();
+    let inner = [('"', '"'), ('\'', '\''), ('\u{201c}', '\u{201d}')]
+        .iter()
+        .find_map(|(open, close)| t.strip_prefix(*open).and_then(|r| r.strip_suffix(*close)));
+    inner.unwrap_or(t).trim()
 }
 
 /// 이 실행에 질문 · 승인 카드를 받을 조종 채널이 있는가 — `gate_context` 의 `host_control` 과 같은 판정.
@@ -9585,6 +9628,9 @@ async fn run_workflow_with_settings(
             }
         }
         "rename" => {
+            // BUG-006(46차 QA): 셸 습관의 `/rename "내 대화"` 가 따옴표째 제목이 되고 `/rename ""` 이 통과했다.
+            let title = rename_title(raw_args);
+            let raw_args = title;
             if raw_args.is_empty() {
                 json!({
                     "ok": false,
@@ -12018,6 +12064,29 @@ pub(crate) mod tests {
             .and_then(|msgs| msgs.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == tool_call_id))
             .map(|m| m["content"].as_str().map(String::from).unwrap_or_else(|| m["content"].to_string()))
             .unwrap_or_default()
+    }
+
+    /// BUG-006: `/rename` 제목의 바깥 따옴표와 공백을 걷어 낸다. 비면 사용법 오류가 된다.
+    #[test]
+    fn bug006_rename_title_strips_outer_quotes() {
+        assert_eq!(rename_title("My Chat"), "My Chat");
+        assert_eq!(rename_title("  \"My Chat\"  "), "My Chat");
+        assert_eq!(rename_title("'내 대화'"), "내 대화");
+        assert_eq!(rename_title("\u{201c}제목\u{201d}"), "제목");
+        assert_eq!(rename_title("\"\""), "");
+        assert_eq!(rename_title("\"   \""), "");
+        assert_eq!(rename_title("\"it's\""), "it's");
+        assert_eq!(rename_title("say \"hi\""), "say \"hi\"");
+    }
+
+    /// BUG-008: 선택지는 `choices` 뿐 아니라 모델이 흔히 쓰는 `options`(문자열 또는 `{label}` 객체)로도 온다.
+    #[test]
+    fn bug008_question_choices_accept_options_alias() {
+        assert_eq!(question_choices(&json!({ "choices": ["a", "b"] })), vec!["a", "b"]);
+        assert_eq!(question_choices(&json!({ "options": ["A", " B "] })), vec!["A", "B"]);
+        assert_eq!(question_choices(&json!({ "options": [{ "label": "예" }, { "value": "아니오" }, 3, ""] })), vec!["예", "아니오"]);
+        assert_eq!(question_choices(&json!({ "choices": [], "options": ["x"] })), vec!["x"]);
+        assert!(question_choices(&json!({ "question": "q" })).is_empty());
     }
 
     /// RC-1 · RC-5(실행 QA 4차): 답할 통로가 없는 실행의 질문은 상한(기본 300초)을 기다리지 않고

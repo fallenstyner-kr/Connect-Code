@@ -649,9 +649,10 @@ fn pdf_objects(raw: &[u8]) -> Vec<PdfObject> {
                 let declared = regex::Regex::new(r"/Length\s+(\d+)\s*(?:/|>>)")
                     .ok()
                     .and_then(|re| re.captures(&dict).and_then(|c| c[1].parse::<usize>().ok()))
-                    .filter(|n| data_at + n <= raw.len());
+                    // Y-02: 선언 길이가 `usize::MAX` 근처여도 덧셈이 넘치지 않게 한다(넘치면 release 에서 되감겨 슬라이스가 깨진다).
+                    .and_then(|n| data_at.checked_add(n))
+                    .filter(|end| *end <= raw.len());
                 let data_end = declared
-                    .map(|n| data_at + n)
                     .or_else(|| find(data_at, b"endstream"))
                     .unwrap_or(raw.len());
                 let data = &raw[data_at..data_end];
@@ -1733,5 +1734,19 @@ mod tests {
         let bad = pdf_read(&fake_pdf);
         assert!(!bad.ok, "non-PDF must be rejected");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod pdf_length_tests {
+    use super::*;
+
+    /// Y-02: `/Length` 가 `usize::MAX` 라도 덧셈이 넘치지 않고(release 에서 되감겨 슬라이스가 깨지던 것) 끝 표시로 폴백한다.
+    #[test]
+    fn huge_declared_length_falls_back_to_endstream_without_panicking() {
+        let pdf = b"1 0 obj\n<< /Length 18446744073709551615 >>\nstream\nabc\nendstream\nendobj\n";
+        let objects = pdf_objects(pdf);
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].stream.as_deref(), Some(&b"abc\n"[..]));
     }
 }

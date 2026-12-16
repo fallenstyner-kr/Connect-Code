@@ -403,6 +403,8 @@ pub fn run_undo_action_with_options(
             let guard = block["abortedTurnGuard"].as_bool().unwrap_or(false);
             json!({
                 "ok": false,
+                // Y-16: 화면의 충돌 배너가 Undo 용 "건너뛰기 · 강제" 를 Redo 충돌에는 보이지 않게 어느 동작인지 싣는다.
+                "action": if redo { "redo" } else { "undo" },
                 "blocked": !guard,
                 "abortedTurnGuard": guard,
                 "checkpointId": block["checkpointId"],
@@ -593,6 +595,31 @@ mod tests {
         let blocked = run_undo_action_with_options(ws, false, Some(id.as_str()), false, false);
         assert_eq!(blocked["blocked"], true, "{blocked}");
         assert_eq!(blocked["checkpointId"], json!(id));
+        assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "user\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Y-16: Redo 가 외부 변경으로 막히면 응답이 `action: "redo"` 를 싣는다(Undo 막힘은 `"undo"`).
+    #[test]
+    fn y16_blocked_redo_reports_its_action() {
+        let dir = std::env::temp_dir().join(format!("connect-y16-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fpath = dir.join("a.txt");
+        std::fs::write(&fpath, "one\n").unwrap();
+        let mut um = connect_engine::undo::UndoManager::load(&dir);
+        let id = um.start_prompt();
+        um.record_before("a.txt");
+        std::fs::write(&fpath, "two\n").unwrap();
+        um.record_after("a.txt");
+        um.commit(&id);
+        um.save(&dir).unwrap();
+        let ws = dir.to_str().unwrap();
+        assert_eq!(run_undo_action(ws, false)["ok"], true);
+        // 되돌린 파일을 사용자가 직접 고치면 Redo 는 막힌다.
+        std::fs::write(&fpath, "user\n").unwrap();
+        let blocked = run_undo_action(ws, true);
+        assert_eq!(blocked["blocked"], true, "{blocked}");
+        assert_eq!(blocked["action"], "redo", "{blocked}");
         assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "user\n");
         let _ = std::fs::remove_dir_all(&dir);
     }

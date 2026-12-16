@@ -153,6 +153,17 @@ pub fn is_sensitive_write_target(input: &Value, cwd: &Path) -> bool {
 
 // ---------------------------------------------------------------- 확인이 필요한 동작 (AUTO 에서도 묻는다)
 
+/// 따옴표 `q` 안에서 `ch` 가 이스케이프 문자인가 (Y-01).
+/// POSIX 셸의 작은따옴표 안에서는 역슬래시도 그냥 글자다. `echo 'x\' ; rm -rf / ; echo ''` 에서 `\'` 를 이스케이프로
+/// 보면 따옴표 짝이 뒤집혀 뒤의 위험 명령이 따옴표 속 리터럴로 가려져 안전으로 분류된다.
+fn is_quote_escape(q: char, ch: char, windows: bool) -> bool {
+    if windows {
+        q == '"' && ch == '`'
+    } else {
+        q == '"' && ch == '\\'
+    }
+}
+
 /// 따옴표(`'...'`, `"..."`) 내부 리터럴을 공백으로 치환하되 따옴표 기호는 남긴다 (`R-10`).
 fn strip_quoted_literals(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
@@ -162,14 +173,9 @@ fn strip_quoted_literals(command: &str) -> String {
     while i < chars.len() {
         let ch = chars[i];
         if let Some(q) = quote {
-            // PowerShell(Windows)은 `"` 안에서 백틱, 그 밖의 셸은 역슬래시가 이스케이프다. Windows 에서
+            // PowerShell(Windows)은 `"` 안에서 백틱, 그 밖의 셸은 `"` 안에서 역슬래시가 이스케이프다. Windows 에서
             // 역슬래시를 이스케이프로 보면 `"C:\x\"; del y` 의 뒷부분이 따옴표 안으로 가려진다.
-            let next = chars.get(i + 1).copied();
-            let escape = if cfg!(windows) {
-                q == '"' && ch == '`'
-            } else {
-                ch == '\\' && (q == '"' || next == Some('\''))
-            };
+            let escape = is_quote_escape(q, ch, cfg!(windows));
             if escape && i + 1 < chars.len() {
                 out.push(' ');
                 out.push(' ');
@@ -2028,5 +2034,29 @@ mod qa35_run_mode_tests {
         let write = json!({ "path": "a.txt" });
         let run = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Run);
         assert!(matches!(run.evaluate("write_file", "write", &write, &cwd), PolicyDecision::Allow));
+    }
+}
+
+#[cfg(test)]
+mod quote_escape_tests {
+    use super::*;
+
+    /// Y-01: POSIX 작은따옴표 안의 역슬래시는 이스케이프가 아니다 — 큰따옴표 안에서만 이스케이프다.
+    #[test]
+    fn single_quotes_do_not_honor_backslash_escapes() {
+        assert!(!is_quote_escape('\'', '\\', false));
+        assert!(is_quote_escape('"', '\\', false));
+        assert!(!is_quote_escape('"', 'x', false));
+        // Windows(PowerShell): 큰따옴표 안의 백틱만 이스케이프다.
+        assert!(is_quote_escape('"', '`', true));
+        assert!(!is_quote_escape('"', '\\', true));
+        assert!(!is_quote_escape('\'', '`', true));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn backslash_before_closing_single_quote_does_not_hide_a_following_command() {
+        let c = classify_command("echo 'x\\' ; rm -rf / ; echo ''");
+        assert!(c.critical, "the rm after the closed quote must still be seen: {c:?}");
     }
 }

@@ -1279,6 +1279,11 @@ fn without_compaction_preamble(text: &str) -> Option<&str> {
     (!rest.is_empty()).then_some(rest)
 }
 
+/// 화면에 보일 답의 `[중단됨]` 표식을 UI 언어에 맞춘다 (저장 값은 바꾸지 않는다).
+pub(crate) fn localize_interrupt_marker(text: &str, korean: bool) -> String {
+    if korean { text.to_string() } else { text.replace("[중단됨]", "[Interrupted]") }
+}
+
 fn display_messages_of(conv: &Value) -> Vec<Value> {
     let mut shown: Vec<Value> = Vec::new();
     // 길이 제한으로 끊겨 이어 쓴 답은 말풍선 하나다 — 조각 사이의 복구 프롬프트는 숨기고 글을 붙인다.
@@ -1320,6 +1325,12 @@ fn display_messages_of(conv: &Value) -> Vec<Value> {
         continuing = false;
         last_raw = raw.to_string();
         let content = readable.as_deref().unwrap_or(text);
+        // BUG-001(46차 QA): 저장된 `[중단됨]` 은 코드가 찾는 고정 표식이라 그대로 두고, 화면에 보일 때만 UI 언어로 바꾼다.
+        let content = if role == "assistant" {
+            localize_interrupt_marker(content, crate::i18n::ui_language() == crate::config::Language::Ko)
+        } else {
+            content.to_string()
+        };
         shown.push(json!({ "role": role, "content": content }));
     }
     shown
@@ -1900,7 +1911,7 @@ mod tests {
         assert_eq!(roles, ["user", "assistant", "user", "assistant", "tool", "assistant"], "{msgs:?}");
         assert!(msgs[5]["content"].as_str().unwrap().starts_with("[중단됨]"));
         let shown = active_display_messages(&file);
-        assert!(shown.last().unwrap()["content"].as_str().unwrap().contains("[중단됨]"));
+        assert!(shown.last().unwrap()["content"].as_str().map(|c| c.contains("[중단됨]") || c.contains("[Interrupted]")).unwrap());
         // 두 번째 호출은 아무것도 하지 않는다.
         assert!(!close_unfinished_turn(&file));
 
@@ -2238,7 +2249,8 @@ mod tests {
         let messages = active_display_messages(&file);
         let n = messages.len();
         assert_eq!(messages[n - 2]["content"], "killed while running");
-        assert!(messages[n - 1]["content"].as_str().unwrap().contains("[중단됨]"));
+        // 화면에는 UI 언어의 표식이 보인다 (BUG-001) — 저장 값은 `[중단됨]` 그대로.
+        assert!(messages[n - 1]["content"].as_str().map(|c| c.contains("[중단됨]") || c.contains("[Interrupted]")).unwrap());
 
         // 흘러오던 답은 중단 표시와 함께 남는다.
         mark_turn_in_flight(&file, "first of two");
@@ -2250,13 +2262,21 @@ mod tests {
         let messages = active_display_messages(&file);
         let texts: Vec<&str> = messages.iter().filter_map(|m| m["content"].as_str()).collect();
         let tail = &texts[texts.len() - 4..];
-        assert!(!tail[1].contains("half an ans") && tail[3].contains("half an ans") && tail[3].contains("[중단됨]"), "{tail:?}");
+        assert!(!tail[1].contains("half an ans") && tail[3].contains("half an ans") && (tail[3].contains("[중단됨]") || tail[3].contains("[Interrupted]")), "{tail:?}");
 
         // 정상 저장 경로는 흔적을 남기지 않는다.
         mark_turn_in_flight(&file, "saved normally");
         clear_turns_in_flight(&file);
         assert!(!mine.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUG-001: 화면에 보일 때만 영어 UI 의 `[중단됨]` 이 `[Interrupted]` 로 바뀐다 (한국어 UI · 저장 값은 그대로).
+    #[test]
+    fn bug001_interrupt_marker_is_localized_for_display_only() {
+        assert_eq!(localize_interrupt_marker("half\n\n[중단됨]", true), "half\n\n[중단됨]");
+        assert_eq!(localize_interrupt_marker("half\n\n[중단됨]", false), "half\n\n[Interrupted]");
+        assert_eq!(localize_interrupt_marker("no marker", false), "no marker");
     }
 
     #[test]
@@ -2606,7 +2626,7 @@ mod qa35_archive_tests {
         let conv = &read_store(&file)["conversations"][0];
         let shown: Vec<String> = display_messages_of(conv).iter().map(|m| m["content"].as_str().unwrap().to_string()).collect();
         assert_eq!(shown.iter().filter(|t| t.as_str() == "the prompt").count(), 1, "{shown:?}");
-        assert!(shown.last().unwrap().contains("[중단됨]"));
+        assert!(shown.last().map(|c| c.contains("[중단됨]") || c.contains("[Interrupted]")).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

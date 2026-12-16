@@ -309,6 +309,14 @@ namespace ConnectCode.Vs2022
             };
             _vsCodeWebview = true; // 테마 변경이 화면에 반영되게.
             _bridge.Start(SolutionDirectory);
+            // 화면이 뜨기 전에 온 "선택 코드 질문" 을 넘긴다(브리지는 화면이 준비될 때까지 스스로 붙든다). 예전엔 브리지가
+            // 있으면 `OnWebMessage` 가 모든 메시지를 브리지로만 보내 `_pendingInjection` 이 영영 비워지지 않아 첫 요청이 사라졌다.
+            if (_pendingInjection != null)
+            {
+                var pending = _pendingInjection;
+                _pendingInjection = null;
+                _bridge.InjectPrompt(pending);
+            }
             // 솔루션을 바꾸면 그 폴더로 호스트를 다시 띄운다.
             _solutionWatch = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
             _solutionWatch.Tick += (s, e) =>

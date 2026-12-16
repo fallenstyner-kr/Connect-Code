@@ -296,8 +296,9 @@ pub fn resolve_new_inside(workspace: &str, rel_or_abs: &str) -> Result<PathBuf, 
 pub fn create_workspace_file(workspace: &str, rel_path: &str, initial_content: &str) -> Result<Value, String> {
     let target = resolve_new_inside(workspace, rel_path)?;
     let already_exists = || {
+        // BUG-006: 긴 절대 경로 대신 사용자가 입력한 작업 폴더 기준 경로를 보여 준다.
         tr!("이미 같은 이름의 파일 또는 폴더가 있습니다: {}", "A file or folder with that name already exists: {}",
-            strip_verbatim_prefix(&target).display()
+            rel_path.trim()
         )
     };
     // `exists()` 는 끊어진 링크를 "없음" 으로 보므로 링크 자체를 본다(`symlink_metadata`).
@@ -345,7 +346,7 @@ pub fn create_workspace_dir(workspace: &str, rel_path: &str) -> Result<Value, St
     let target = resolve_new_inside(workspace, rel_path)?;
     // `exists()` 는 끊어진 링크를 "없음" 으로 본다 — 링크 자체를 본다(X-07).
     if std::fs::symlink_metadata(&target).is_ok() {
-        return Err(tr!("이미 존재하는 경로입니다: {}", "The path already exists: {}", strip_verbatim_prefix(&target).display()));
+        return Err(tr!("이미 존재하는 경로입니다: {}", "The path already exists: {}", rel_path.trim()));
     }
     std::fs::create_dir_all(&target)
         .map_err(|e| tr!("폴더를 생성하지 못했습니다: {e}", "Could not create the folder: {e}"))?;
@@ -397,7 +398,9 @@ pub fn rename_workspace_entry(workspace: &str, old_path: &str, new_name_or_rel: 
         std::fs::canonicalize(&dst).ok().as_deref() == Some(src.as_path())
     };
     if dst.symlink_metadata().is_ok() && !same_entry {
-        return Err(tr!("이미 같은 이름이 존재합니다: {}", "That name already exists: {}", strip_verbatim_prefix(&dst).display()));
+        // BUG-006: 이름만 보여 준다 (전체 절대 경로는 길고 화면에서 잘린다).
+        let shown = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return Err(tr!("이미 같은 이름이 존재합니다: {}", "That name already exists: {}", shown));
     }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -450,6 +453,8 @@ pub fn delete_workspace_entry(workspace: &str, target: &str) -> Result<Value, St
         "deleted": shown.to_string_lossy(),
         "relPath": inside.replace('\\', "/"),
         "permanent": permanent,
+        // BUG-003: 링크는 이름 문제가 아니라 "링크만 지움" 이라 화면 안내가 달라야 한다.
+        "isLink": is_link,
     }))
 }
 
@@ -881,6 +886,16 @@ const MAX_COUNTED_MATCHES: usize = 10_000;
 const SHOWN_PER_FILE: usize = 25;
 const SEARCH_BUDGET: Duration = Duration::from_secs(8);
 
+/// BUG-004: `regex::Error` 의 여러 줄 표시(패턴·화살표 그림 포함)에서 사유 한 줄(`error: …`)만 꺼낸다.
+fn short_regex_error(e: &regex::Error) -> String {
+    let full = e.to_string();
+    full.lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("error:").map(|r| r.trim().to_string()))
+        .filter(|r| !r.is_empty())
+        .unwrap_or(full)
+}
+
 /// 작업 폴더 전체 텍스트 파일 검색(대소문자 무시 또는 정규식).
 pub fn search_in_workspace(
     workspace: &str,
@@ -905,7 +920,7 @@ pub fn search_in_workspace(
                 return json!({
                     "ok": false,
                     "query": q,
-                    "error": tr!("정규식 오류: {e}", "Regular expression error: {e}"),
+                    "error": tr!("정규식 오류: {}", "Regular expression error: {}", short_regex_error(&e)),
                     "totalMatches": 0,
                     "files": [],
                 });
@@ -1583,6 +1598,23 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// BUG-004 · BUG-006: 잘못된 정규식은 사유 한 줄만, 이름 중복 오류는 전체 절대 경로 없이 알린다.
+    #[test]
+    fn bug004_bug006_errors_are_short_and_do_not_leak_absolute_paths() {
+        let dir = temp_folder("bug0046");
+        let ws = dir.to_str().unwrap();
+        let bad = search_in_workspace(ws, "[a-", true, false, 10);
+        assert_eq!(bad["ok"], false);
+        let msg = bad["error"].as_str().unwrap();
+        assert!(!msg.contains('\n') && !msg.contains('^') && !msg.contains("(?i)"), "{msg}");
+        create_workspace_file(ws, "sub/a.txt", "").unwrap();
+        let dup = create_workspace_file(ws, "sub/a.txt", "").unwrap_err();
+        assert!(dup.contains("sub/a.txt") && !dup.contains(ws), "{dup}");
+        let dir_dup = create_workspace_dir(ws, "sub").unwrap_err();
+        assert!(!dir_dup.contains(ws), "{dir_dup}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn content_search_covers_deep_folders_and_says_what_it_left_out() {
         let dir = temp_folder("search");
@@ -1823,6 +1855,7 @@ mod tests {
         // 폴더 링크 삭제: 링크만 사라지고 실제 폴더와 내용은 남는다.
         let out = delete_workspace_entry(w, "dirlink").unwrap();
         assert_eq!(out["permanent"], true);
+        assert_eq!(out["isLink"], true, "BUG-003: 화면이 링크 삭제를 알아볼 수 있어야 한다");
         assert!(!w_is_link(&ws.join("dirlink")) && !ws.join("dirlink").exists());
         assert!(ws.join("real").join("f.txt").exists(), "목표가 지워졌다");
 

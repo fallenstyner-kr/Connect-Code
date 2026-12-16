@@ -49,26 +49,18 @@ pub fn is_remote_endpoint(base_url: &str) -> bool {
     if u.is_empty() {
         return true; // 판단 불가 → 원격.
     }
-    // 호스트:포트 추출 — scheme://host:port 의 host:port.
-    let hostport = u
-        .split("://")
-        .nth(1)
-        .unwrap_or(u)
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(u)
-        .to_lowercase();
-    // 포트 제거 — `[::1]` 브래킷 IPv6 대응.
-    let host = if let Some(stripped) = hostport.strip_prefix("[") {
-        stripped.split(']').next().unwrap_or(stripped).to_string()
-    } else {
-        hostport.split(':').next().unwrap_or(&hostport).to_string()
+    // Y-10: 문자열 접두사 비교(`starts_with("127.")`)로는 `https://127.attacker.com` · `https://127.0.0.1@attacker.com` 이
+    // 로컬로 읽혔다. 주소를 URL 로 해석해 실제 호스트가 loopback 인지 본다. scheme 없는 `localhost:8000` 은 http 로 본다.
+    let parsed = reqwest::Url::parse(u)
+        .ok()
+        .filter(|p| p.has_host())
+        .or_else(|| reqwest::Url::parse(&format!("http://{u}")).ok());
+    let Some(host) = parsed.as_ref().and_then(|p| p.host_str()) else {
+        return true; // 해석할 수 없으면 원격으로 본다.
     };
-    // loopback → 로컬.
-    if host == "localhost" || host == "::1" || host.starts_with("127.") {
-        return false;
-    }
-    true
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let loopback = host == "localhost" || host.parse::<std::net::IpAddr>().map_or(false, |ip| ip.is_loopback());
+    !loopback
 }
 
 /// 이미지 블록 송신 판정 — 원본 `decideVisionInput`.
@@ -1436,6 +1428,13 @@ mod tests {
         // 원격.
         assert!(is_remote_endpoint("https://api.openai.com/v1"));
         assert!(is_remote_endpoint("http://192.168.1.5:8080"));
+        // Y-10: 접두사만 닮은 이름과 userinfo 로 가장한 주소는 원격이다. scheme 없는 로컬 주소는 로컬이다.
+        assert!(is_remote_endpoint("https://127.attacker.com/v1"));
+        assert!(is_remote_endpoint("https://127.0.0.1@attacker.com/v1"));
+        assert!(is_remote_endpoint("https://localhost.attacker.com/v1"));
+        assert!(!is_remote_endpoint("localhost:8000/v1"));
+        assert!(!is_remote_endpoint("127.0.0.1:8000"));
+        assert!(!is_remote_endpoint("http://LOCALHOST:8000"));
     }
 
     #[test]

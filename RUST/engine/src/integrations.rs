@@ -547,12 +547,21 @@ impl DefaultIntegrationFetcher {
         // Tokio 런타임 스레드에서 호출되어도 reqwest::blocking::Client 생성/해제 패닉이 나지 않게 격리 OS 스레드 사용.
         std::thread::scope(|s| {
             s.spawn(|| {
-                let client = reqwest::blocking::Client::builder()
+                let mut builder = reqwest::blocking::Client::builder()
                     .connect_timeout(std::time::Duration::from_secs(10))
                     .redirect(reqwest::redirect::Policy::none())
-                    .resolve_to_addrs(&host, &resolved)
-                    .build()
-                    .map_err(|e| format!("HTTP client error: {e}"))?;
+                    .resolve_to_addrs(&host, &resolved);
+                // Y-12: 끝 점이 붙은 이름(`https://rebind.example./`)은 요청 URL 의 호스트에 점이 남아 위 고정과 짝이 맞지 않는다 —
+                // 그 이름도 같은 주소로 고정해 시스템 DNS 재조회(재바인딩)를 막는다(`mcp.rs::new_pinned` 와 같은 처리).
+                if let Some(url_host) = reqwest::Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()))
+                {
+                    if url_host != host && url_host.parse::<std::net::IpAddr>().is_err() {
+                        builder = builder.resolve_to_addrs(&url_host, &resolved);
+                    }
+                }
+                let client = builder.build().map_err(|e| format!("HTTP client error: {e}"))?;
                 let mut req = client
                     .request(
                         reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?,

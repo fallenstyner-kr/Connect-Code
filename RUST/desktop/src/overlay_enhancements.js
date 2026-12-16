@@ -400,6 +400,8 @@
       document.body.classList.toggle("vscode-light", isLight);
       document.body.classList.toggle("vscode-dark", !isLight);
     }
+    // BUG-002: 스크롤바 · 입력 컨트롤이 다크 테마에서 흰색으로 남지 않게 브라우저에 현재 테마를 알린다.
+    if (document.documentElement) document.documentElement.style.colorScheme = isLight ? "light" : "dark";
     var btn = document.getElementById("connectEnhThemeBtn");
     if (btn) {
       btn.textContent = theme === "light" ? "☀" : (theme === "system" ? "◐" : "🌙");
@@ -1418,7 +1420,14 @@
       sForm.addEventListener("submit", function (ev) {
         ev.preventDefault();
         var q = sIn.value.trim();
-        if (!q) return;
+        if (!q) {
+          // BUG-005: 빈 검색어는 이전 결과를 그대로 두지 않고 안내한다.
+          state.searchWorkspaceReqId = ++state.searchWorkspaceSeq;
+          sRes.innerHTML = "";
+          sCount.textContent = "";
+          sRes.appendChild(el("div", { class: "connect-desktop-hint", style: "padding:14px;text-align:center", role: "status" }, ko ? "검색할 내용을 입력하세요." : "Type something to search for."));
+          return;
+        }
         sCount.textContent = ko ? "검색 중…" : "Searching…";
         var reqId = ++state.searchWorkspaceSeq;
         state.searchWorkspaceReqId = reqId;
@@ -2575,8 +2584,12 @@
       post({ type: "desktop:runUndo", checkpointId: info.checkpointId || "", force: true, keepDiffOpen: true });
     });
     actRow.appendChild(cancelB);
-    actRow.appendChild(skipB);
-    actRow.appendChild(forceB);
+    // Y-16: "건너뛰기 · 강제" 는 Undo 체크포인트 전용(`desktop:runUndo`)이다 — Redo 충돌에 눌러도 Redo 는 되지 않고
+    // "건너뛰었습니다" 라는 거짓 성공만 나왔다. Redo 충돌은 안내만 하고 닫는다.
+    if (info.action !== "redo") {
+      actRow.appendChild(skipB);
+      actRow.appendChild(forceB);
+    }
     banner.appendChild(txt);
     banner.appendChild(actRow);
     try { cancelB.focus(); } catch (_) {}
@@ -4422,8 +4435,8 @@
     var inp = document.getElementById("input");
     if (!inp || !payload || !payload.workspace) return;
     var switched = Boolean(draft.workspace) && draft.workspace !== payload.workspace;
-    // 폴더를 옮기면 쓰던 글은 앞 폴더의 것으로 마저 적고, 입력칸은 새 폴더의 것으로 바꾼다.
-    if (switched) saveDraft();
+    // 폴더를 옮기면 입력칸을 새 폴더의 초안으로 바꾼다. 앞 폴더의 글은 입력 때와 0.5초 주기 저장으로 이미 적혔다.
+    // (Y-07) 호스트는 이미 새 폴더로 바뀐 상태라, 여기서 앞 폴더 이름으로 다시 보내도 호스트가 버린다 — 보내지 않는다.
     draft.workspace = payload.workspace;
     draft.saved = payload.text || "";
     // 처음 열 때는 이미 치고 있던 글을 덮지 않는다.

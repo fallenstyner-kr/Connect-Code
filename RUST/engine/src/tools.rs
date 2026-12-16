@@ -1772,7 +1772,24 @@ impl ToolExecutor {
         // 성공 후 지문 기록 — 쓰기/읽기 도구.
         if outcome.ok {
             match name.as_str() {
-                "read_file" | "write_file" | "edit_file" | "patch_file" => {
+                // Y-09: `patch_file` 입력에는 `path` 가 없다 — 바뀐 파일은 결과의 `files` 에 있다. 기록하지 않으면
+                // 바로 이어지는 `write_file` 이 방금 자기가 낸 패치를 "읽은 뒤 외부에서 바뀐 것"으로 오인해 막는다.
+                "patch_file" => {
+                    let files: Vec<String> = outcome
+                        .result
+                        .get("files")
+                        .and_then(|v| v.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    for f in files {
+                        if let Some(fp) = file_fingerprint(cwd, &f) {
+                            self.record_freshness(&name, &input, &outcome.result, &f, &fp);
+                        }
+                    }
+                }
+                "read_file" | "write_file" | "edit_file" => {
                     let path = input["path"].as_str().unwrap_or("");
                     if !path.is_empty() {
                         // qwen-code 비교조사(2026-12-05, plan/02 §3 B.1): `read_file`은 이미
@@ -1995,7 +2012,7 @@ fn validate_input(name: &str, input: &Value) -> Option<String> {
     // 문자열이어야 하는 값에 객체·배열 등이 오면 빈 문자열로 읽혀 파일이 비워졌다(BUG-002).
     let strings: &[&str] = match name {
         "write_file" => &["path", "content"],
-        "edit_file" => &["path"],
+        "edit_file" => &["path", "patch"],
         "patch_file" => &["patch"],
         _ => &[],
     };
@@ -2020,8 +2037,10 @@ fn validate_input(name: &str, input: &Value) -> Option<String> {
             .and_then(|v| v.as_array())
             .map(|a| !a.is_empty())
             .unwrap_or(false);
-        if !has_single && !has_batch {
-            return Some("edit_file requires search+replace or a non-empty edits array".into());
+        // Y-09: 실행 쪽(`execute_with_options`)이 구현한 `patch` 모드(한 파일 unified diff)도 통과시킨다.
+        let has_patch = input.get("patch").and_then(|v| v.as_str()).is_some();
+        if !has_single && !has_batch && !has_patch {
+            return Some("edit_file requires search+replace, a non-empty edits array, or a patch".into());
         }
     }
     None
@@ -2137,13 +2156,21 @@ fn execute_with_options(
                 );
             }
             const LARGE_STREAM_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+            // Y-08: 위치·길이 없이 64 MiB 넘는 파일을 읽으면 통째로 메모리에 올렸다 — 앞부분만 줄 단위로 읽고 `nextOffset` 으로 잇게 한다.
+            const WHOLE_READ_MAX_BYTES: u64 = 64 * 1024 * 1024;
+            const WHOLE_READ_FALLBACK_LINES: usize = 2000;
             let file_len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-            if file_len > LARGE_STREAM_THRESHOLD_BYTES && (offset > 1 || limit.is_some()) {
+            let stream_limit = if file_len > WHOLE_READ_MAX_BYTES && limit.is_none() {
+                Some(WHOLE_READ_FALLBACK_LINES)
+            } else {
+                limit
+            };
+            if file_len > LARGE_STREAM_THRESHOLD_BYTES && (offset > 1 || stream_limit.is_some()) {
                 if let Some(streamed) = try_read_file_streaming_slice(
                     &p,
                     path,
                     offset,
-                    limit,
+                    stream_limit,
                     file_len,
                     cwd,
                     settings,
@@ -2159,7 +2186,7 @@ fn execute_with_options(
                     let total = lines.len();
                     let start = (offset - 1).min(total);
                     let end = limit
-                        .map(|l| (start + l).min(total))
+                        .map(|l| start.saturating_add(l).min(total))
                         .unwrap_or(total);
                     let content: String = lines[start..end].join("\n");
                     let truncated = end < total;
@@ -5689,7 +5716,8 @@ impl ScriptEchoFilter {
     pub fn push(&mut self, line: String) -> Option<String> {
         if self.held.is_empty() {
             if Some(line.trim_end()) != POWERSHELL_PRELUDE.lines().next().map(str::trim_end) {
-                return Some(line);
+                // BUG-007: "위치 줄:122 문자:1" 의 줄 번호는 머리말이 붙은 래퍼 스크립트 기준이라 사용자 명령과 무관하다.
+                return if is_ps_position_line(&line) { None } else { Some(line) };
             }
             self.held.push(line);
             return None;
@@ -5714,6 +5742,16 @@ impl ScriptEchoFilter {
         out.extend(filter.finish());
         out.join("\n")
     }
+}
+
+/// PowerShell 오류의 위치 줄 — `위치 줄:122 문자:1` (한국어) · `At line:122 char:1` (영어).
+fn is_ps_position_line(line: &str) -> bool {
+    let t = line.trim();
+    let rest = t.strip_prefix("위치 줄:").or_else(|| t.strip_prefix("At line:"));
+    let Some(rest) = rest else { return false };
+    let Some((n, tail)) = rest.split_once(' ') else { return false };
+    let tail = tail.strip_prefix("문자:").or_else(|| tail.strip_prefix("char:"));
+    n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() && tail.is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// `... | Select-Object -First N` 이 N 개를 받고 앞 프로그램을 끊으면 PowerShell 5.1 은 종료 코드 -1 을
@@ -7223,6 +7261,16 @@ pub(crate) mod tests {
         let head = POWERSHELL_PRELUDE.lines().next().unwrap().trim_end();
         let cut = format!("{head}\nreal error");
         assert_eq!(ScriptEchoFilter::apply("cmd", &cut), cut);
+    }
+
+    /// BUG-007: 래퍼 스크립트 기준의 "위치 줄:N 문자:M" 줄은 지우고, 사용자 명령을 가리키는 줄은 둔다.
+    #[test]
+    fn bug007_position_line_of_the_wrapper_script_is_dropped() {
+        let text = "nope : 'nope' 용어가 인식되지 않습니다.\n위치 줄:122 문자:1\n+ nope\n+ ~~~~\nAt line:5 char:12\n  at line 3: real text";
+        let out = ScriptEchoFilter::apply("nope", text);
+        assert!(!out.contains("위치 줄:122") && !out.contains("At line:5"), "{out}");
+        assert!(out.contains("+ nope") && out.contains("용어가 인식되지") && out.contains("at line 3: real text"), "{out}");
+        assert!(!is_ps_position_line("위치 줄:x 문자:1") && !is_ps_position_line("위치 줄:7"));
     }
 
     /// 43차 QA: `| Select-Object -First` 가 앞 프로그램을 끊어 생기는 -1 만 정상으로 본다.
@@ -10196,6 +10244,62 @@ mod qa35_tool_tests {
         for tool in ["calendar_status", "telegram_status", "otel_status", "oauth_status"] {
             assert!(names.iter().any(|n| n == tool), "missing optional tool {tool}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod plan32_tests {
+    use super::*;
+
+    fn ws(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cc-y32-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run(ex: &mut ToolExecutor, dir: &Path, name: &str, input: Value) -> ToolOutcome {
+        ex.execute(name, &input, dir, PermissionMode::WorkspaceWrite)
+    }
+
+    /// Y-08: 아주 큰 `limit` 이 `start + limit` 덧셈을 넘치게 하지 않는다.
+    #[test]
+    fn read_file_with_a_huge_limit_does_not_overflow() {
+        let dir = ws("limit");
+        std::fs::write(dir.join("a.txt"), "a\nb\nc\n").unwrap();
+        let mut ex = ToolExecutor::new("session:y08");
+        let out = run(&mut ex, &dir, "read_file", json!({ "path": "a.txt", "offset": 2, "limit": u64::MAX }));
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(out.result["content"], "b\nc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Y-09: `edit_file` 의 `patch` 모드가 실행기 경로에서 사전 검증에 막히지 않는다.
+    #[test]
+    fn edit_file_patch_mode_passes_validation() {
+        let dir = ws("editpatch");
+        std::fs::write(dir.join("e.txt"), "one\n").unwrap();
+        let mut ex = ToolExecutor::new("session:y09a");
+        let patch = "--- a/e.txt\n+++ b/e.txt\n@@ -1 +1 @@\n-one\n+uno\n";
+        let out = run(&mut ex, &dir, "edit_file", json!({ "path": "e.txt", "patch": patch }));
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(std::fs::read_to_string(dir.join("e.txt")).unwrap(), "uno\n");
+        // 아무 모드도 없으면 여전히 거절한다.
+        assert!(!run(&mut ex, &dir, "edit_file", json!({ "path": "e.txt" })).ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Y-09: 읽고 → patch_file 로 고치고 → write_file 로 덮어쓰는 순서가 자기 패치 때문에 막히지 않는다.
+    #[test]
+    fn write_file_after_own_patch_file_is_not_treated_as_an_external_change() {
+        let dir = ws("patchfresh");
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let mut ex = ToolExecutor::new("session:y09b");
+        assert!(run(&mut ex, &dir, "read_file", json!({ "path": "a.txt" })).ok);
+        let patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+uno\n";
+        assert!(run(&mut ex, &dir, "patch_file", json!({ "patch": patch })).ok);
+        let out = run(&mut ex, &dir, "write_file", json!({ "path": "a.txt", "content": "final\n" }));
+        assert!(out.ok, "{}", out.message);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

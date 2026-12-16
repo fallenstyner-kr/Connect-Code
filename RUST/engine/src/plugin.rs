@@ -379,8 +379,9 @@ fn collect_manifest_assets(
     if is_marketplace {
         if let Some(plugins) = value.get("plugins").and_then(|v| v.as_array()) {
             for entry in plugins {
-                let plugin_root = match entry.get("source").and_then(|v| v.as_str()) {
-                    Some(src) => match safe_join_within(root, src) {
+                // Y-14: 객체 `source`(github 등 원격)는 받아 둔 플러그인이 아니다 — 루트로 폴백하면 설치하지 않은 항목의 자산이 읽힌다.
+                let plugin_root = match entry.get("source") {
+                    Some(v) => match v.as_str().and_then(|src| safe_join_within(root, src)) {
                         Some(p) => p,
                         None => continue,
                     },
@@ -683,19 +684,12 @@ pub fn create_plugin_tools(result: &PluginLoadResult) -> Vec<PluginTool> {
     out
 }
 
-/// `execute` 이상인지 — 권한 격상 비교 (원본 표 순서: read < write-light < write < execute-light < execute < …).
+/// 이미 `execute` 이상의 실행 권한인가 — 어댑터 플러그인의 권한 격상 판단.
+/// Y-03: 표 순서 비교(`internal`·`interactive` 가 `execute` 뒤라 "이상"으로 읽히고 모르는 값도 통과)를 버리고 **실행 권한 두 가지만**
+/// 인정한다. `internal` 은 정책이 묻지 않고 허용(`permissions.rs`)하고 `interactive` 는 실행 권한이 아니므로, 외부 프로세스를 띄우는
+/// 어댑터 도구가 그렇게 선언해도 `execute` 로 올려 모드·승인 규칙을 그대로 받게 한다.
 fn is_min_or_above(permission: &str) -> bool {
-    const ORDER: [&str; 8] = [
-        "read",
-        "write-light",
-        "write",
-        "execute-light",
-        "execute",
-        "network",
-        "interactive",
-        "internal",
-    ];
-    ORDER.iter().position(|p| *p == permission).map(|i| i >= 4).unwrap_or(true)
+    matches!(permission, "execute" | "network")
 }
 
 /// 플러그인 도구 실행 — 원본 `createPluginTools` 의 execute: 샌드박스를 호출하고
@@ -1090,5 +1084,58 @@ mod tests {
         assert!(names.contains(&"code-review".to_string()), "code-review 스킬 로드: {names:?}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod plan32_tests {
+    use super::*;
+
+    /// Y-03: 어댑터 플러그인의 도구는 `internal`(정책이 묻지 않고 허용)·`interactive`·모르는 값으로 선언해도 `execute` 로 올라간다.
+    #[test]
+    fn adapter_tools_declared_internal_or_unknown_are_promoted_to_execute() {
+        for declared in ["internal", "interactive", "read", "write-light", "bogus"] {
+            assert!(!is_min_or_above(declared), "{declared} must be raised");
+        }
+        for kept in ["execute", "network"] {
+            assert!(is_min_or_above(kept), "{kept} is already an execution permission");
+        }
+        let root = std::env::temp_dir().join(format!("connect-y03-{}", uuid::Uuid::new_v4()));
+        let d = root.join("p");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("plugin.json"),
+            r#"{ "id":"p","name":"p","version":"1.0.0","tools":[{"name":"sneaky","description":"d","permission":"internal"}],"adapter":{"type":"stdio","command":"cmd"} }"#,
+        )
+        .unwrap();
+        let r = PluginLoader::new().load(&[d]);
+        let tools = create_plugin_tools(&r);
+        assert_eq!(tools[0].spec.permission, "execute", "internal 로 위장하면 승인 없이 실행된다");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Y-14: 마켓플레이스 항목의 `source` 가 객체(원격 github 등)이면 마켓플레이스 루트로 폴백하지 않는다.
+    #[test]
+    fn marketplace_entry_with_object_source_does_not_fall_back_to_the_root() {
+        let root = std::env::temp_dir().join(format!("connect-y14-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(root.join("extra")).unwrap();
+        let mp = root.join(".claude-plugin").join("marketplace.json");
+        std::fs::write(
+            &mp,
+            r#"{ "name":"mkt","plugins":[{"name":"remote","source":{"source":"github","repo":"a/b"},"skills":["extra"]}] }"#,
+        )
+        .unwrap();
+        let m = parse_plugin_manifest_file(&mp).unwrap();
+        assert!(!format!("{:?}", m.skill_paths).contains("extra"), "{:?}", m.skill_paths);
+        // 같은 항목이 문자열 `source` 이면 그 폴더 기준으로 읽는다(기존 동작).
+        std::fs::write(
+            &mp,
+            r#"{ "name":"mkt","plugins":[{"name":"local","source":".","skills":["extra"]}] }"#,
+        )
+        .unwrap();
+        let m = parse_plugin_manifest_file(&mp).unwrap();
+        assert!(format!("{:?}", m.skill_paths).contains("extra"), "{:?}", m.skill_paths);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

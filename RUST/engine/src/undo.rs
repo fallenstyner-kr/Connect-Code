@@ -340,16 +340,31 @@ fn collect_orphan_blobs(workspace: &Path, referenced: &HashSet<String>, dropped:
     }
 }
 
+/// 크기가 Undo 상한을 넘은 쪽의 기록 — 내용은 남기지 않고 사유만 적는다.
+fn oversize_side(len: u64) -> SnapshotSideData {
+    let mb = len as f64 / (1024.0 * 1024.0);
+    SnapshotSideData {
+        text: None,
+        b64: None,
+        blob: None,
+        existed: Some(true),
+        unreadable: true,
+        reason: Some(crate::i18n::tr(&format!("파일 크기({mb:.1}MB)가 Undo 상한(10MB)을 초과했습니다."), &format!("File size ({mb:.1}MB) exceeds the 10MB undo limit."))),
+    }
+}
+
+/// 읽기 전에 크기를 본다 — 상한을 넘는 파일을 통째로 RAM 에 올리지 않는다 (Y-08). 넘으면 `InvalidData`.
+fn read_within_snapshot_cap(abs: &Path) -> std::io::Result<Vec<u8>> {
+    let len = std::fs::metadata(abs)?.len();
+    if len > MAX_SNAPSHOT_BYTES as u64 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "larger than the undo snapshot limit"));
+    }
+    std::fs::read(abs)
+}
+
 fn encode_side_bytes_in(workspace: &Path, bytes: Vec<u8>) -> SnapshotSideData {
     if bytes.len() > MAX_SNAPSHOT_BYTES {
-        return SnapshotSideData {
-            text: None,
-            b64: None,
-            blob: None,
-            existed: Some(true),
-            unreadable: true,
-            reason: Some(crate::i18n::tr(&format!("파일 크기({:.1}MB)가 Undo 상한(10MB)을 초과했습니다.", bytes.len() as f64 / (1024.0 * 1024.0)), &format!("File size ({:.1}MB) exceeds the 10MB undo limit.", bytes.len() as f64 / (1024.0 * 1024.0)))),
-        };
+        return oversize_side(bytes.len() as u64);
     }
     if bytes.len() > BLOB_THRESHOLD_BYTES {
         if let Some(blob) = write_blob_side(workspace, &bytes) {
@@ -396,6 +411,12 @@ fn encode_side_bytes_in(workspace: &Path, bytes: Vec<u8>) -> SnapshotSideData {
 }
 
 fn read_snapshot_side_in(abs: &Path, workspace: &Path) -> SnapshotSideData {
+    // Y-08: 상한을 넘는 파일은 읽지 않고 같은 사유로 기록한다.
+    if let Ok(meta) = std::fs::metadata(abs) {
+        if meta.len() > MAX_SNAPSHOT_BYTES as u64 {
+            return oversize_side(meta.len());
+        }
+    }
     match std::fs::read(abs) {
         Ok(bytes) => encode_side_bytes_in(workspace, bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SnapshotSideData {
@@ -2008,7 +2029,7 @@ impl UndoManager {
                             .unwrap_or(0);
                         let meta_changed = prev.len != meta.len() || prev.mtime_nanos != mtime_nanos;
                         let cur_bytes = if meta_changed {
-                            std::fs::read(&abs).ok()
+                            read_within_snapshot_cap(&abs).ok()
                         } else if prev.bytes.is_some()
                             && meta.len() <= BLOB_THRESHOLD_BYTES as u64
                             && started_nanos.saturating_sub(prev.mtime_nanos) < MTIME_AMBIGUITY_NANOS
@@ -2084,7 +2105,7 @@ impl UndoManager {
                         recorded += 1;
                     }
                     Ok(meta) if meta.is_file() => {
-                        if let (Some(old), Ok(now)) = (head_bytes.as_deref(), std::fs::read(&abs)) {
+                        if let (Some(old), Ok(now)) = (head_bytes.as_deref(), read_within_snapshot_cap(&abs)) {
                             if !has_replacement_char(old) && has_replacement_char(&now) {
                                 damaged.push(rel.clone());
                             }
@@ -4219,5 +4240,25 @@ mod tests {
         assert!(touched.is_empty(), "outside workspace target must not be touched: {touched:?}");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "ORIGINAL_OUTSIDE");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod plan32_tests {
+    use super::*;
+
+    /// Y-08: Undo 상한(10 MiB)을 넘는 파일은 읽지 않고 사유만 적는다.
+    #[test]
+    fn oversize_files_are_recorded_without_being_read() {
+        let dir = std::env::temp_dir().join(format!("cc-y08-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![b'x'; MAX_SNAPSHOT_BYTES + 10]).unwrap();
+        assert!(read_within_snapshot_cap(&big).is_err());
+        let side = read_snapshot_side_in(&big, &dir);
+        assert!(side.unreadable && side.existed == Some(true), "{:?}", side.reason);
+        std::fs::write(dir.join("small.txt"), "ok").unwrap();
+        assert_eq!(read_within_snapshot_cap(&dir.join("small.txt")).unwrap(), b"ok");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1053,8 +1053,9 @@ pub fn inspect_addon_dir(dir: &Path, cwd: &Path, source: &str) -> Option<ClaudeA
                 if is_marketplace || val.get("plugins").and_then(|v| v.as_array()).is_some() {
                     if let Some(plugins) = val.get("plugins").and_then(|v| v.as_array()) {
                         for entry in plugins {
-                            let plugin_root = match entry.get("source").and_then(|v| v.as_str()) {
-                                Some(src) => match safe_manifest_subpath(dir, src) {
+                            // Y-14: 객체 `source`(원격 github 등)는 받아 둔 플러그인이 아니다 — 루트로 폴백하지 않는다.
+                            let plugin_root = match entry.get("source") {
+                                Some(v) => match v.as_str().and_then(|src| safe_manifest_subpath(dir, src)) {
                                     Some(p) => p,
                                     None => continue,
                                 },

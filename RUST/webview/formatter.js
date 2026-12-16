@@ -8,13 +8,33 @@ window.ConnectFormatter = (() => {
       .replace(/'/g, "&#039;");
   }
 
+  // 한 번에 훑는다 — 먼저 이스케이프한 HTML 위에 정규식을 여러 번 덧씌우면 `'` 가 만든 `&#039;` 의 `#039;…` 를 주석으로,
+  // `039` 를 숫자로 다시 잘라 작은따옴표가 `&#039;` 글자로 깨져 보이고 복사도 깨졌다(Y-05). 원문에서 토큰을 찾고 토큰마다 이스케이프한다.
+  const HIGHLIGHT_TOKEN = new RegExp(
+    [
+      "(\"(?:\\\\[\\s\\S]|[^\"\\\\\\n])*\"|'(?:\\\\[\\s\\S]|[^'\\\\\\n])*')", // 1: 문자열
+      "(\\/\\/[^\\n]*|#[^\\n]*)", // 2: 주석
+      "\\b(const|let|var|function|return|if|else|for|while|class|import|export|from|async|await|try|catch|throw|new|def|self|with|as|yield)\\b", // 3: 키워드
+      "\\b(true|false|null|undefined|None|True|False|\\d+)\\b", // 4: 상수 · 숫자
+    ].join("|"),
+    "g"
+  );
+  const HIGHLIGHT_COLORS = [null, "#d7c56f", "#7f8da3", "#86b7ff", "#f2b84b"];
+
   function highlight(code) {
-    let html = escapeHtml(code);
-    html = html.replace(/(\/\/[^\n]*|#[^\n]*)/g, '<span style="color:#7f8da3">$1</span>');
-    html = html.replace(/(&quot;[^&]*?&quot;|&#039;[^&]*?&#039;)/g, '<span style="color:#d7c56f">$1</span>');
-    html = html.replace(/\b(const|let|var|function|return|if|else|for|while|class|import|export|from|async|await|try|catch|throw|new|def|self|with|as|yield)\b/g, '<span style="color:#86b7ff">$1</span>');
-    html = html.replace(/\b(true|false|null|undefined|None|True|False|\d+)\b/g, '<span style="color:#f2b84b">$1</span>');
-    return html;
+    const src = String(code ?? "");
+    let out = "";
+    let last = 0;
+    HIGHLIGHT_TOKEN.lastIndex = 0;
+    for (let m = HIGHLIGHT_TOKEN.exec(src); m; m = HIGHLIGHT_TOKEN.exec(src)) {
+      if (m[0] === "") { HIGHLIGHT_TOKEN.lastIndex += 1; continue; }
+      let kind = 1;
+      while (kind < 4 && m[kind] === undefined) kind += 1;
+      out += escapeHtml(src.slice(last, m.index));
+      out += `<span style="color:${HIGHLIGHT_COLORS[kind]}">${escapeHtml(m[0])}</span>`;
+      last = m.index + m[0].length;
+    }
+    return out + escapeHtml(src.slice(last));
   }
 
   function formatMarkdown(text) {

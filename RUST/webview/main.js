@@ -3357,6 +3357,11 @@
     if (questionInput) {
       questionInput.disabled = true;
     }
+    // BUG-008: 답한 뒤에는 쓸 수 없는 입력칸 · "보내기" 단추를 남기지 않는다 (선택지 단추는 고른 것을 보여 주므로 둔다).
+    const settledInputRow = record.card.querySelector(".question-input-row");
+    if (settledInputRow) {
+      settledInputRow.hidden = true;
+    }
     const questionCountdown = record.card.querySelector(".question-countdown");
     if (questionCountdown) {
       questionCountdown.hidden = true;
@@ -3540,6 +3545,10 @@
     if (isShellTool(toolUse.name)) {
       const command = typeof toolUse.input?.command === "string" ? toolUse.input.command : "";
       return `${tt("shell.command", "Command:")} ${command || tt("shell.empty", "(empty)")}`;
+    }
+    // BUG-008: 질문 도구의 입력은 JSON 덩어리 대신 질문 글로 — 선택지는 아래 질문 카드가 단추로 보인다.
+    if (toolUse.name === "ask_user_question" && typeof toolUse.input?.question === "string" && toolUse.input.question.trim()) {
+      return toolUse.input.question;
     }
     return JSON.stringify(toolUse.input, null, 2);
   }
@@ -3936,6 +3945,12 @@
   function send(event) {
     const text = input.value.trim();
     if (!text && pendingFiles.length === 0) {
+      // BUG-005: 빈 입력에 아무 반응이 없으면 고장으로 보인다 — 입력칸에 잠깐 안내한다.
+      const hint = tt("composer.empty", "Type a message first.");
+      const prev = input.getAttribute("placeholder");
+      input.setAttribute("placeholder", hint);
+      input.focus();
+      setTimeout(() => { if (input.getAttribute("placeholder") === hint) input.setAttribute("placeholder", prev || ""); }, 1800);
       return;
     }
     const mode = promptMode(event);

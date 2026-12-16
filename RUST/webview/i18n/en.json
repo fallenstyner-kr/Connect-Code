@@ -236,5 +236,6 @@
  "workflow.resuming": "Resuming…",
  "workflow.active": "{kind} workflow is active.",
  "workflow.failed": "{kind} workflow failed.",
- "workflow.cancelled": "{kind} workflow cancelled."
+ "workflow.cancelled": "{kind} workflow cancelled.",
+ "composer.empty": "Type a message first."
 }

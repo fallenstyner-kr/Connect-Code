@@ -2363,12 +2363,17 @@ fn resolve_server_for_probe(
     server: &AgentServerConfig,
     settings: &Settings,
 ) -> AgentServerConfig {
-    if !is_main && server.inherit_main {
+    // Y-15: 실행(`apply_runtime_settings`)처럼 같은 서버면 앱의 API 키를 이어받는다 — 주소를 직접 적은 칸도 포함.
+    // 빠져 있으면 키가 필요한 서버에서 실제로는 되는 설정이 점검에서만 401 로 실패했다.
+    let mut probe = if !is_main && server.inherit_main {
         let mut adopted = server.clone();
         adopted.adopt_main_server(&cfg.main_agent.server, settings);
-        return adopted.with_app_server_if_unset(settings, true);
-    }
-    server.with_app_server_if_unset(settings, is_main)
+        adopted.with_app_server_if_unset(settings, true)
+    } else {
+        server.with_app_server_if_unset(settings, is_main)
+    };
+    probe.inherit_key_from(&settings.base_url, settings.api_key.as_deref());
+    probe
 }
 
 /// 돌려주는 값: (성공, 출력 한 줄). `settings` 는 서버 주소를 비워 둔 메인 에이전트가 따르는 앱 서버다.
@@ -4221,6 +4226,14 @@ async fn send_openai_compat_streamed(
                 stream_error.get_or_insert(why);
             }
         }
+        // Y-13: 줄바꿈 없이 이어지거나 끝없이 쌓이는 스트림이 메모리를 채우지 못하게 한다(메인 대화 `provider.rs` 와 같은 16 MiB).
+        let held = buf.len() + text_out.len() + tool_slots.values().map(|(_, n, a)| n.len() + a.len()).sum::<usize>();
+        if held > SUB_STREAM_MAX_BYTES {
+            return Err(crate::i18n::tr(
+                "하위 에이전트 응답이 상한(16 MiB)을 넘었습니다.",
+                "The sub-agent response exceeded the 16 MiB limit.",
+            ));
+        }
     }
     let rest = String::from_utf8_lossy(&buf);
     if !rest.trim().is_empty() {
@@ -4233,6 +4246,10 @@ async fn send_openai_compat_streamed(
     }
     Ok((text_out, finalize_streamed_tool_calls(tool_slots)))
 }
+
+/// Y-13: 하위 에이전트 SSE 가 메모리에 쌓아 둘 수 있는 총량(줄 버퍼 + 본문 + 도구 인자)과 도구 호출 칸 수 상한.
+const SUB_STREAM_MAX_BYTES: usize = 16 * 1024 * 1024;
+const SUB_STREAM_MAX_TOOL_CALLS: usize = 512;
 
 /// 스트림·응답 본문에 실린 제공자 오류(`{"error": {"message": …}}` 또는 `{"error": "…"}`)의 글.
 fn stream_error_text(val: &Value) -> Option<String> {
@@ -4272,6 +4289,9 @@ fn apply_openai_sse_line(
     if let Some(tcs) = delta["tool_calls"].as_array() {
         for (fallback_idx, tc) in tcs.iter().enumerate() {
             let idx = tc["index"].as_u64().map(|n| n as usize).unwrap_or(fallback_idx);
+            if idx >= SUB_STREAM_MAX_TOOL_CALLS {
+                return Some(format!("tool call index {idx} exceeds the stream limit ({SUB_STREAM_MAX_TOOL_CALLS})"));
+            }
             let entry = tool_slots.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
             if let Some(id) = tc["id"].as_str() {
                 if !id.is_empty() {
@@ -4448,10 +4468,23 @@ pub async fn handle_local_a2a_message(
                 }
             };
             if return_now {
+                // Y-04: 뒤에서 도는 작업도 동기 호출과 같은 보호를 받는다 — 호출 깊이(순환 차단) 유지, 동시 상한, 제한 시간.
+                let Some(permit) = crate::a2a::try_background_permit() else {
+                    let err_msg = "A2A server is busy; retry later".to_string();
+                    let _ = store.update_status(&task.id, TaskState::Failed, Some(&err_msg));
+                    return Err(err_msg);
+                };
                 let working = store
                     .update_status(&task.id, TaskState::Working, None)
                     .unwrap_or(task);
-                tokio::spawn(run);
+                let bounded = crate::a2a::bounded_in_current_hops(run);
+                let (timeout_store, timeout_id) = (store.clone(), working.id.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if bounded.await.is_none() {
+                        let _ = timeout_store.update_status(&timeout_id, TaskState::Failed, Some("A2A handler timed out"));
+                    }
+                });
                 return Ok(SendMessageResponse::from_task(working));
             }
             let done = run.await.unwrap_or(task);
@@ -7473,5 +7506,41 @@ while ($null -ne ($line = $reader.ReadLine())) {
         cfg.main_agent.server.base_url.clear();
         let resolved2 = resolve_server_for_probe(&cfg, false, &sub.server, &settings);
         assert_eq!(resolved2.base_url, "http://127.0.0.1:8000/v1");
+    }
+}
+
+#[cfg(test)]
+mod plan32_tests {
+    use super::*;
+
+    /// Y-13: 하위 에이전트 SSE 의 도구 호출 칸 번호가 상한을 넘으면 오류로 알린다(칸을 무한히 만들지 않는다).
+    #[test]
+    fn sub_agent_stream_rejects_huge_tool_call_indexes() {
+        let mut text = String::new();
+        let mut slots = std::collections::BTreeMap::new();
+        let line = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":9999,"function":{"name":"x","arguments":"{}"}}]}}]}"#;
+        assert!(apply_openai_sse_line(line, &mut text, &mut slots).is_some());
+        assert!(slots.is_empty());
+        let ok = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"x","arguments":"{}"}}]}}]}"#;
+        assert!(apply_openai_sse_line(ok, &mut text, &mut slots).is_none());
+        assert_eq!(slots.len(), 1);
+    }
+
+    /// Y-15: 점검 경로도 같은 서버면 앱의 API 키를 이어받는다(주소를 직접 적은 서브 에이전트 포함).
+    #[test]
+    fn probe_inherits_the_app_key_for_the_same_server() {
+        let cfg = AgentsConfig::default();
+        let mut settings = Settings::default();
+        settings.base_url = "http://127.0.0.1:8000/v1".into();
+        settings.api_key = Some("app-key".into());
+        let mut server = AgentServerConfig::default();
+        server.base_url = "http://127.0.0.1:8000/v1".into();
+        server.api_key_ref = String::new();
+        let probe = resolve_server_for_probe(&cfg, false, &server, &settings);
+        assert_eq!(probe.effective_api_key(std::path::Path::new(".")).as_deref(), Some("app-key"));
+        // 다른 서버에는 앱의 키를 보내지 않는다.
+        server.base_url = "http://10.9.9.9:8000/v1".into();
+        let other = resolve_server_for_probe(&cfg, false, &server, &settings);
+        assert_eq!(other.effective_api_key(std::path::Path::new(".")), None);
     }
 }

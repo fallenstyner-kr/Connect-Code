@@ -647,7 +647,7 @@ where
     if failed.is_empty() {
         progress(100, "설치가 완료되었습니다.");
     } else {
-        progress(100, &format!("설치는 끝났지만 다음은 만들지 못했습니다: {}", failed.join(", ")));
+        progress(100, &format!("{INSTALL_PARTIAL_PREFIX}{}", failed.join(", ")));
     }
     Ok(())
 }
@@ -684,6 +684,18 @@ fn file_error(action: &str, path: &Path, error: &std::io::Error) -> String {
         )
     } else {
         original
+    }
+}
+
+/// 설치는 끝났지만 일부(바로 가기 · 제거 정보 등)를 만들지 못했을 때 마지막 진행 문구의 앞부분.
+const INSTALL_PARTIAL_PREFIX: &str = "설치는 끝났지만 다음은 만들지 못했습니다: ";
+
+/// Y-20: 마지막 진행 문구가 "만들지 못했습니다" 경고였다면 완료 문구로 덮지 않고 그 경고를 최종 안내로 쓴다.
+fn install_done_message(last_progress: &str) -> String {
+    if last_progress.starts_with(INSTALL_PARTIAL_PREFIX) {
+        last_progress.to_string()
+    } else {
+        "설치가 완료되었습니다.".to_string()
     }
 }
 
@@ -1835,22 +1847,30 @@ mod win_gui {
                 let boxed = Box::into_raw(Box::new(text.to_string()));
                 PostMessageW(hwnd_addr as HWND, WM_APP_PROGRESS, pct as WPARAM, boxed as LPARAM);
             };
+            // Y-20: 마지막(100%) 진행 문구를 기억해 두었다가, 경고였다면 완료 문구가 덮지 않게 한다.
+            let last_final = std::cell::RefCell::new(String::new());
+            let tracked = |pct: u32, text: &str| {
+                if pct >= 100 {
+                    *last_final.borrow_mut() = text.to_string();
+                }
+                post_prog(pct, text);
+            };
             let result = if is_uninstall {
-                uninstall_dir(&opts, post_prog)
+                uninstall_dir(&opts, tracked)
             } else if let Some(bytes) = zip_bytes {
                 let self_exe = std::env::current_exe().ok();
-                install_from_zip_bytes(&bytes, self_exe.as_deref(), &opts, post_prog)
+                install_from_zip_bytes(&bytes, self_exe.as_deref(), &opts, tracked)
             } else {
                 Err("내장 설치 패키지가 없습니다 (--pack 으로 패키징된 Setup 실행 파일을 사용하세요).".into())
             };
             match result {
                 Ok(()) => {
                     let msg = if is_uninstall {
-                        "제거가 완료되었습니다. 공용 사용자 폴더는 유지되었습니다."
+                        "제거가 완료되었습니다. 공용 사용자 폴더는 유지되었습니다.".to_string()
                     } else {
-                        "설치가 완료되었습니다."
+                        install_done_message(&last_final.borrow())
                     };
-                    let boxed = Box::into_raw(Box::new(msg.to_string()));
+                    let boxed = Box::into_raw(Box::new(msg));
                     PostMessageW(hwnd_addr as HWND, WM_APP_DONE, 1, boxed as LPARAM);
                 }
                 Err(e) => {
@@ -2627,5 +2647,19 @@ mod tests {
         uninstall_dir(&opts, |_p, _m| {}).unwrap();
         assert!(!dir.join("app.exe").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod plan32_tests {
+    use super::*;
+
+    /// Y-20: 부분 실패 경고는 완료 문구로 덮이지 않는다.
+    #[test]
+    fn partial_failure_warning_survives_as_the_final_message() {
+        let warn = format!("{INSTALL_PARTIAL_PREFIX}바탕 화면 바로 가기");
+        assert_eq!(install_done_message(&warn), warn);
+        assert_eq!(install_done_message("설치가 완료되었습니다."), "설치가 완료되었습니다.");
+        assert_eq!(install_done_message(""), "설치가 완료되었습니다.");
     }
 }

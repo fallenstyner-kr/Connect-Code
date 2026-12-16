@@ -1806,6 +1806,9 @@
           state.config = ensureConfigShape(state.pendingDraft);
           state.dirty = true;
           state.pendingDraft = null;
+        } else if (state.dirty && state.config) {
+          // Y-19: 편집 중에 늦게 도착한 응답(창을 연 직후 · 다른 화면의 새로고침)이 저장하지 않은 편집을 덮지 않는다.
+          // 아래의 보조 정보(스킬 목록 · 카드 · 서버 상태)만 새로 받는다.
         } else {
           state.config = ensureConfigShape(data.config);
           state.dirty = false;

@@ -51,6 +51,26 @@ pub fn outgoing_hops() -> u32 {
     A2A_HOPS.try_with(|h| *h).unwrap_or(0).saturating_add(1)
 }
 
+/// Y-04: `returnImmediately` 로 응답한 뒤 뒤에서 마저 도는 작업의 동시 상한 — 응답이 나간 뒤에도 자리를 잡고 있는다
+/// (동기 호출은 `call_handler` 의 `work_sem` 이 이 일을 한다).
+static BACKGROUND_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+
+/// 뒤에서 도는 작업 한 자리를 잡는다. 가득 찼으면 `None`.
+pub fn try_background_permit() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    BACKGROUND_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_HANDLERS)))
+        .clone()
+        .try_acquire_owned()
+        .ok()
+}
+
+/// 뒤에서 도는 작업을 호출한 요청의 홉 깊이 안에서, 핸들러 제한 시간과 함께 실행하는 퓨처로 감싼다. 시간이 넘으면 `None`.
+/// `tokio::spawn` 은 task-local(`A2A_HOPS`)을 물려주지 않으므로 spawn 하기 **전에** 이 함수로 감싼다.
+pub fn bounded_in_current_hops<F: Future>(fut: F) -> impl Future<Output = Option<F::Output>> {
+    let hops = A2A_HOPS.try_with(|h| *h).unwrap_or(0);
+    A2A_HOPS.scope(hops, async move { tokio::time::timeout(handler_timeout(), fut).await.ok() })
+}
+
 /// 시간 초과로 끝난 요청의 오류 앞에 붙는 표지 — 원격이 아직 처리 중일 수 있어 다시 보내지 않는다(`is_retryable_send_error`).
 pub const TIMEOUT_MARK: &str = "[timeout] ";
 
@@ -3505,5 +3525,25 @@ mod tests {
                 .and_then(|(a, t)| Some((decode_path_segment(a), decode_path_segment(t.strip_prefix("tasks/")?.strip_suffix(":cancel")?)))),
             Some(("agent one".to_string(), "tasks-1".to_string()))
         );
+    }
+}
+
+#[cfg(test)]
+mod background_hops_tests {
+    use super::*;
+
+    /// Y-04: `returnImmediately` 로 뒤에서 도는 작업도 호출한 쪽의 홉 깊이를 이어받는다 — `tokio::spawn` 만 쓰면 task-local 이
+    /// 사라져 매 홉이 1 로 초기화되고 순환 차단(`MAX_A2A_HOPS`)이 뚫린다.
+    #[tokio::test]
+    async fn background_work_keeps_the_callers_hop_depth() {
+        let seen = A2A_HOPS
+            .scope(2, async {
+                let bounded = bounded_in_current_hops(async { outgoing_hops() });
+                tokio::spawn(bounded).await.unwrap()
+            })
+            .await;
+        assert_eq!(seen, Some(3), "깊이 2 의 요청이 시작한 작업의 바깥 호출은 3 이어야 한다");
+        // 요청 밖(깊이 없음)에서는 예전처럼 1.
+        assert_eq!(tokio::spawn(bounded_in_current_hops(async { outgoing_hops() })).await.unwrap(), Some(1));
     }
 }

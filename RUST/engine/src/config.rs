@@ -1338,7 +1338,20 @@ impl SecretStore {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let bak = path.with_extension(format!("corrupt-{ts}.bak"));
-            let _ = std::fs::write(&bak, &raw);
+            // Y-11: 키가 들어 있는 백업이므로 원본과 같은 비밀 파일 권한(Unix 0600)으로 쓴다. 같은 내용의 백업이 이미 있으면
+            // (읽을 때마다 불리는 경로라) 새로 만들지 않는다.
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let already = path.parent().and_then(|d| std::fs::read_dir(d).ok()).is_some_and(|entries| {
+                entries.flatten().any(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.starts_with(&format!("{stem}.corrupt-")) && std::fs::read_to_string(e.path()).is_ok_and(|c| c == raw)
+                })
+            });
+            if !already {
+                if let Err(e) = crate::storage::atomic_write_secret(&bak, raw.as_bytes()) {
+                    eprintln!("[secrets] could not write the backup {}: {e}", bak.display());
+                }
+            }
             eprintln!(
                 "[secrets] failed to parse secrets file {}; backed up to {} instead of overwriting it with an empty store",
                 path.display(),
@@ -2578,6 +2591,36 @@ mod qa35_config_tests {
         std::fs::write(&bad, utf16("{ not json")).unwrap();
         let err = Settings::load(&Some(bad)).unwrap_err().to_string();
         assert!(err.contains("bad.json"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod plan32_tests {
+    use super::*;
+
+    /// Y-11: 손상 시크릿의 백업은 같은 내용이 이미 있으면 다시 만들지 않는다(읽을 때마다 불리는 경로).
+    #[test]
+    fn corrupt_secrets_backup_is_not_duplicated() {
+        let dir = std::env::temp_dir().join(format!("cc-y11-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        std::fs::write(dir.join("secrets.corrupt-1.bak"), "{ not json").unwrap();
+        let _ = SecretStore::load_at_file(&path);
+        let backups = |dir: &std::path::Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("secrets.corrupt-"))
+                .count()
+        };
+        assert_eq!(backups(&dir), 1, "같은 내용의 백업이 이미 있다");
+        // 다른 내용이면 새 백업을 남기고, 원본은 그대로다.
+        std::fs::write(&path, "{ other broken").unwrap();
+        let _ = SecretStore::load_at_file(&path);
+        assert_eq!(backups(&dir), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ other broken");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

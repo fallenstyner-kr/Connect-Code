@@ -812,6 +812,29 @@ fn physical_to_logical_window_size(width: u32, height: u32, scale_factor: f64) -
     }
 }
 
+/// Y-06: Windows 는 최소화한 창을 화면 밖 (-32000, -32000) 부근으로 옮긴다 — 이 좌표를 저장하면 다음 실행 때 창이 화면 밖에 열린다.
+fn is_minimized_sentinel(x: i32, y: i32) -> bool {
+    x <= -30_000 || y <= -30_000
+}
+
+/// Y-06: 저장된 창 위치(논리 좌표)가 지금 연결된 모니터 안인가. `monitors` 는 모니터마다 논리 좌표 `(x, y, 너비, 높이)`.
+/// 모니터 목록을 얻지 못하면(빈 목록) 막지 않는다. 제목 막대를 잡을 수 있도록 왼쪽 위 모서리만 본다(약간의 여유 포함).
+fn position_on_a_monitor(x: i32, y: i32, monitors: &[(f64, f64, f64, f64)]) -> bool {
+    if monitors.is_empty() {
+        return true;
+    }
+    let (x, y) = (f64::from(x), f64::from(y));
+    monitors
+        .iter()
+        .any(|(mx, my, mw, mh)| x >= mx - 50.0 && x < mx + mw && y >= my - 50.0 && y < my + mh)
+}
+
+/// Y-07: 화면이 초안과 함께 적어 보낸 작업 폴더가 호스트의 현재 폴더와 다르면 폴더를 옮기기 전의 낡은 초안이다 — 버린다.
+/// (적어 보내지 않았으면 호스트의 현재 폴더 것으로 본다.)
+fn draft_belongs_to_workspace(claimed: Option<&str>, current: &str) -> bool {
+    claimed.filter(|c| !c.is_empty()).map_or(true, |c| c == current)
+}
+
 fn shutdown_on_exit_fast(
     size_on_loop: &Arc<Mutex<(u32, u32)>>,
     position_on_loop: &Arc<Mutex<Option<(i32, i32)>>>,
@@ -2743,7 +2766,9 @@ fn handle_normal_ipc(
                             &deleted,
                         );
                         let path = deleted["deleted"].as_str().unwrap_or(&p);
-                        let message = if deleted["permanent"].as_bool().unwrap_or(false) {
+                        let message = if deleted["isLink"].as_bool().unwrap_or(false) {
+                            tr!("링크만 삭제했습니다(가리키던 원본은 그대로입니다): {path}", "Deleted only the link (its target is untouched): {path}")
+                        } else if deleted["permanent"].as_bool().unwrap_or(false) {
                             tr!("휴지통에 담을 수 없는 이름이라 완전히 삭제했습니다: {path}", "Deleted permanently because the recycle bin cannot hold this name: {path}")
                         } else {
                             tr!("휴지통으로 옮겼습니다: {path}", "Moved to the recycle bin: {path}")
@@ -3499,6 +3524,11 @@ impl PageInbox {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
+            // Y-07: 폴더를 옮긴 직후 화면이 앞 폴더의 마지막 글을 적어 보내면(`useDraft`) 호스트는 이미 새 폴더라
+            // 새 폴더의 초안 파일을 앞 폴더의 글로 덮어썼다 — 화면이 적은 폴더가 현재 폴더와 다르면 버린다.
+            if !draft_belongs_to_workspace(v["workspace"].as_str(), &ws_auth) {
+                return;
+            }
             let raw_text = v["text"].as_str().unwrap_or("");
             let capped = if raw_text.len() > MAX_DRAFT_BYTES {
                 let mut end = MAX_DRAFT_BYTES;
@@ -3547,10 +3577,22 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
         .with_resizable(true)
         .with_visible(true);
     // 전체점검 QA item11: 저장된 위치가 있으면 그 자리에 연다 — 없으면(최초 실행 등) OS 기본 배치.
-    if let Some((x, y)) = init_pos {
-        window_builder = window_builder.with_position(tao::dpi::Position::Logical(
-            tao::dpi::LogicalPosition::new(x as f64, y as f64),
-        ));
+    // Y-06: 최소화 센티넬이거나 지금 연결된 모니터 밖(보조 모니터를 뗀 경우 등)이면 OS 기본 배치로 연다.
+    if let Some((x, y)) = init_pos.filter(|&(x, y)| !is_minimized_sentinel(x, y)) {
+        let monitors: Vec<(f64, f64, f64, f64)> = event_loop
+            .available_monitors()
+            .map(|m| {
+                let sf = m.scale_factor();
+                let p = m.position().to_logical::<f64>(sf);
+                let s = m.size().to_logical::<f64>(sf);
+                (p.x, p.y, s.width, s.height)
+            })
+            .collect();
+        if position_on_a_monitor(x, y, &monitors) {
+            window_builder = window_builder.with_position(tao::dpi::Position::Logical(
+                tao::dpi::LogicalPosition::new(x as f64, y as f64),
+            ));
+        }
     }
     let window = Arc::new(window_builder.build(&event_loop).expect("window creation failed"));
     #[cfg(target_os = "windows")]
@@ -3713,8 +3755,11 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
             Event::WindowEvent { event: WindowEvent::Moved(new_pos), .. } => {
                 let sf = window_for_loop.scale_factor();
                 let logical: tao::dpi::LogicalPosition<f64> = new_pos.to_logical(sf);
-                *position_on_loop.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((logical.x.round() as i32, logical.y.round() as i32));
+                let (x, y) = (logical.x.round() as i32, logical.y.round() as i32);
+                // Y-06: 최소화하면서 생기는 화면 밖 좌표는 저장하지 않는다 — 마지막 정상 위치를 남긴다.
+                if !window_for_loop.is_minimized() && !is_minimized_sentinel(x, y) {
+                    *position_on_loop.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y));
+                }
             }
             // D-04 / BUG-006 / BUG-012: 창 닫기 처리 — UI 스레드 블로킹(mutex/child.wait) 없이 즉시 종료.
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
@@ -6243,6 +6288,18 @@ fn adopt_legacy_generation_keys(cfg: &mut Value) {
     }
 }
 
+/// BUG-003: 거절된 최상위 설정이 왜 거절됐는지 한 줄로 — 허용 값을 그대로 보여 준다.
+fn rejected_setting_reason(key: &str) -> String {
+    match key {
+        "baseUrl" => tr!("http://, https:// 로 시작하는 주소여야 합니다", "must start with http:// or https://"),
+        "engine" => tr!("허용 값: {}", "allowed: {}", connect_engine::schema::ENGINES.join(", ")),
+        "permissionMode" => tr!("허용 값: {}", "allowed: {}", connect_engine::schema::PERMISSION_MODES.join(", ")),
+        "mode" => tr!("허용 값: {}", "allowed: {}", connect_engine::schema::OPERATION_MODES.join(", ")),
+        "language" | "outputLanguage" => tr!("허용 값: {}", "allowed: {}", connect_engine::schema::LANGUAGES.join(", ")),
+        _ => tr!("비워 둘 수 없습니다", "must not be empty"),
+    }
+}
+
 /// VS Code 전체 설정 키(`generation.*`, `runtime.*`, `contextWindow.*`, `outputVisibility.*`,
 /// `goal.*`, `plan.*`, `hooks.*`, `integrations.*`, `secondBrain.*`, `skills.*` 등)를 함께 저장한다.
 fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>, Vec<String>) {
@@ -6289,7 +6346,8 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
             cfg[key] = Value::String(v.to_string());
             applied.push(key.to_string());
         } else {
-            rejected.push(format!("{key}={v}"));
+            // BUG-003: 값만 보여 주면 무엇이 틀렸는지 알 수 없다 — 허용 값을 함께 알린다.
+            rejected.push(format!("{key}={v} ({})", rejected_setting_reason(key)));
         }
     }
     // 최상위 숫자 설정 (`requestTimeout`, `requestTimeoutMs`, `maxContextFiles`)
@@ -9308,8 +9366,12 @@ mod tests {
         assert!(applied.contains(&"apiKey".to_string()));
         // 거부 순서는 키 순회를 따라간다 — 집합으로 검증한다.
         assert_eq!(rejected.len(), 2);
-        assert!(rejected.contains(&"mode=telepathy".to_string()));
-        assert!(rejected.contains(&"baseUrl=ftp://nope".to_string()));
+        // BUG-003: 거절 항목은 값 뒤에 사유(허용 값)를 붙여 돌려준다.
+        let reason_of = |prefix: &str| rejected.iter().find(|r| r.starts_with(prefix)).cloned().unwrap_or_default();
+        let mode_msg = reason_of("mode=telepathy");
+        assert!(mode_msg.contains("auto") || mode_msg.contains("allowed") || mode_msg.contains("허용"), "{mode_msg}");
+        let url_msg = reason_of("baseUrl=ftp://nope");
+        assert!(url_msg.contains("http"), "{url_msg}");
 
         let raw = std::fs::read_to_string(&cfg).unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
@@ -11964,6 +12026,28 @@ mod tests {
         std::fs::write(&cfg, "{\"baseUrl\":\"http://127.0.0.1:8000/v1\"}").unwrap();
         assert!(detect_corrupt_config(cfg.to_str().unwrap()).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Y-06: 최소화 센티넬 좌표는 저장하지 않고, 연결된 모니터 밖의 저장 위치는 쓰지 않는다.
+    #[test]
+    fn y06_window_position_rejects_minimized_sentinel_and_offscreen() {
+        assert!(is_minimized_sentinel(-32000, -32000));
+        assert!(!is_minimized_sentinel(-1200, 40), "보조 모니터가 왼쪽에 있는 정상 음수 좌표");
+        let monitors = [(0.0, 0.0, 1920.0, 1080.0), (-1280.0, 0.0, 1280.0, 1024.0)];
+        assert!(position_on_a_monitor(100, 100, &monitors));
+        assert!(position_on_a_monitor(-1200, 40, &monitors), "왼쪽 보조 모니터 위");
+        assert!(!position_on_a_monitor(3000, 100, &monitors), "분리한 모니터 자리");
+        assert!(!position_on_a_monitor(100, 2000, &monitors));
+        assert!(position_on_a_monitor(3000, 100, &[]), "모니터를 못 얻으면 막지 않는다");
+    }
+
+    /// Y-07: 폴더를 옮기기 전 폴더 이름이 붙은 초안은 새 폴더의 것이 아니다.
+    #[test]
+    fn y07_stale_draft_for_another_workspace_is_dropped() {
+        assert!(draft_belongs_to_workspace(Some("D:/b"), "D:/b"));
+        assert!(!draft_belongs_to_workspace(Some("D:/a"), "D:/b"));
+        assert!(draft_belongs_to_workspace(None, "D:/b"), "폴더를 적지 않은 초안은 현재 폴더 것");
+        assert!(draft_belongs_to_workspace(Some(""), "D:/b"));
     }
 
     #[test]

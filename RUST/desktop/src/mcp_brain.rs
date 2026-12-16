@@ -818,16 +818,25 @@ pub fn brain_save_note(
     // R-06: Windows 장치 이름(`CON.md` …)과 끝 점·공백·금지 문자는 일반 도구로 지울 수 없는 파일이 된다.
     connect_engine::workspace_guard::validate_safe_write_path(&filename).map_err(|e| e.to_string())?;
     let target = root.join(filename.trim_start_matches(['/', '\\']));
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     // R-06: 볼트 안의 심볼릭 링크 · 정션으로 볼트 밖 파일을 덮어쓰지 못하게, 읽기와 같이 실제 위치를 확인한다.
     let canon_root = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
+    let escape_msg = || tr!("볼트 폴더 밖에는 저장할 수 없습니다.", "Notes cannot be saved outside the vault folder.");
+    if let Some(parent) = target.parent() {
+        // Y-21: 폴더를 만들기 **전에** 가장 가까운 기존 조상이 볼트 안인지 본다 — 링크 · 정션을 지난 경로면 거절하기 전에
+        // 볼트 밖에 빈 폴더가 생기고 있었다.
+        if let Some(existing) = parent.ancestors().find(|a| a.exists()) {
+            let real = std::fs::canonicalize(existing).map_err(|e| e.to_string())?;
+            if !real.starts_with(&canon_root) {
+                return Err(escape_msg());
+            }
+        }
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     let real_parent = target.parent().map(std::fs::canonicalize).transpose().map_err(|e| e.to_string())?;
     let real_target = if target.exists() { std::fs::canonicalize(&target).ok() } else { None };
     let escapes = |p: &Path| !p.starts_with(&canon_root);
     if real_parent.as_deref().is_some_and(escapes) || real_target.as_deref().is_some_and(escapes) {
-        return Err(tr!("볼트 폴더 밖에는 저장할 수 없습니다.", "Notes cannot be saved outside the vault folder."));
+        return Err(escape_msg());
     }
     // RD5-1(실행 QA 5차 2026-12-03): 머리말(`---` YAML frontmatter)로 시작하는 노트 앞에
     // `# 제목` 을 붙이면 `---` 가 첫 줄이 아니게 되어 Obsidian 등이 머리말로 읽지 않는다 —
@@ -1171,6 +1180,10 @@ mod tests {
             let err = brain_save_note(cfg_s, ws_s, "link/escape.md", "t", "body").unwrap_err();
             assert!(err.contains("vault") || err.contains("볼트"), "{err}");
             assert!(!outside.join("escape.md").exists(), "must not write through the link");
+            // Y-21: 링크 아래의 새 폴더도 거절하기 전에 볼트 밖에 만들지 않는다.
+            let err = brain_save_note(cfg_s, ws_s, "link/newdir/escape.md", "t", "body").unwrap_err();
+            assert!(err.contains("vault") || err.contains("볼트"), "{err}");
+            assert!(!outside.join("newdir").exists(), "must not create folders outside the vault");
         }
         // 큰 노트는 읽기를 거절하고, 목록 검색은 앞부분만 읽어도 멈추지 않는다.
         std::fs::write(vault.join("big.md"), vec![b'a'; (NOTE_READ_BYTES + 1) as usize]).unwrap();

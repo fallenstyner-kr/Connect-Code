@@ -340,7 +340,7 @@
       ".connect-vsc-json-wrap.is-active{display:flex}" +
       ".connect-vsc-json-area{flex:1 1 auto;min-height:0;width:100%;resize:none;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;padding:12px;border-radius:6px;border:1px solid var(--line);background:var(--surface-sunken,#0d1015);color:var(--text)}" +
       ".connect-vsc-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 16px;border-top:1px solid var(--line);background:var(--panel-2);flex:0 0 auto}" +
-      ".connect-desktop-form{display:flex;flex-direction:column;gap:12px;padding:4px 2px 2px;max-height:74vh;overflow-y:auto;overflow-x:hidden}" +
+      ".connect-desktop-form{display:flex;flex-direction:column;gap:12px;padding:4px 2px 2px;max-height:74vh;overflow-y:auto;overflow-x:hidden;scroll-padding-bottom:96px}" +
       ".connect-desktop-field{display:flex;flex-direction:column;gap:5px;min-width:0}" +
       ".connect-desktop-field label{font-size:12.5px;font-weight:500;opacity:.88}" +
       ".connect-desktop-input,.connect-desktop-select{width:100%;min-height:36px;box-sizing:border-box;padding:7px 10px;border-radius:6px;" +
@@ -2347,6 +2347,7 @@
       pApplyCheck.checked = true;
       submitBtn.textContent = ko ? "서버 추가 및 적용" : "Add & Apply";
       cancelEditBtn.style.display = "none";
+      if (typeof refreshKeyHint === "function") refreshKeyHint();
       setStatus("", false);
       openedFormState = formState();
     }
@@ -2362,6 +2363,7 @@
       pApplyCheck.checked = (p.name === active);
       submitBtn.textContent = ko ? "수정 내용 저장" : "Save Changes";
       cancelEditBtn.style.display = "inline-flex";
+      if (typeof refreshKeyHint === "function") refreshKeyHint();
       setStatus(ko ? "이름이나 서버 주소·모델을 수정한 뒤 저장하세요." : "Edit name, URL, or model and save.", false);
       pName.focus();
       pName.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -2549,10 +2551,22 @@
         }
         connStatusEl.textContent = (ko ? "✗ 연결 실패" : "✗ Connection failed") + statusPart + ": " + hint + errMsg;
       }
+      // BUG-002: 결과 줄이 스크롤 영역 아래에 가려지지 않게 보이는 곳으로 옮긴다.
+      if (connStatusEl.scrollIntoView) connStatusEl.scrollIntoView({ block: "nearest" });
     };
 
     gridB.appendChild(modelField);
-    gridB.appendChild(field("connectProfKey", TEXT.apiKey, pKey, ko ? "변경 시에만 입력" : "Only if changing"));
+    // BUG-002: 새 프로필에서 "변경 시에만 입력" 은 무슨 뜻인지 알 수 없다 — 추가/수정에 따라 안내를 바꾼다.
+    var keyHint = el("div", { class: "connect-desktop-hint" }, "");
+    function refreshKeyHint() {
+      keyHint.textContent = editingOriginal
+        ? (ko ? "비워 두면 저장된 키를 그대로 씁니다. 바꿀 때만 입력하세요." : "Leave empty to keep the stored key. Type only to change it.")
+        : (ko ? "서버가 키를 요구할 때만 입력하세요. 로컬 서버는 비워 두어도 됩니다." : "Only needed if the server requires a key. Local servers can leave it empty.");
+    }
+    var keyField = field("connectProfKey", TEXT.apiKey, pKey);
+    keyField.appendChild(keyHint);
+    refreshKeyHint();
+    gridB.appendChild(keyField);
     formSec.appendChild(gridB);
 
     var applyRow = el("label", { class: "connect-desktop-check" });

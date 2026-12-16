@@ -834,11 +834,17 @@ fn ui_attach(args: &args::CliArgs) -> anyhow::Result<()> {
 /// 사람이 쓰는 CLI — `agents [list|test <id>|validate]` (계획서 Phase 3). 호스트용 JSON 브리지는 `ui-agent-manager`.
 async fn agents_cli(args: &args::CliArgs) -> anyhow::Result<()> {
     use connect_engine::agent_manager;
-    let settings = config::Settings::load(&args.config).ok();
+    let mut settings = config::Settings::load(&args.config).ok();
     i18n::set_ui_language(
         settings.as_ref().map(|s| s.language).unwrap_or(config::Language::Auto),
         args.host_language.as_deref().unwrap_or(""),
     );
+    // BUG-002(46차 QA): `--base-url` · `--model` 같은 명령줄 값이 설정 파일을 이긴다 — 다른 명령(run · doctor)과 같다.
+    // 이를 빼면 `agents test <id> --base-url <다른 서버>` 가 설정 파일의 서버를 점검하고 `[ok]` 를 낸다.
+    if let Some(s) = settings.as_mut() {
+        let _ = s.select_profile(args);
+        s.apply_cli(args);
+    }
     let cwd = session::effective_cwd(&args.cwd);
     let action = args.agent_manager_action.as_deref().unwrap_or("list").trim().to_ascii_lowercase();
     match action.as_str() {
