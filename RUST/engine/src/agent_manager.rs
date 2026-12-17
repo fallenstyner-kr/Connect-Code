@@ -15,6 +15,14 @@ pub const SCHEMA_VERSION: &str = "1.0";
 pub const AGENTS_CONFIG_FILE: &str = "agents_config.json";
 /// MCP 도구를 쓰는 하위 에이전트가 한 번 호출에서 도구를 부를 수 있는 라운드 수.
 const MCP_TOOL_ROUNDS: usize = 4;
+/// plan/34 P1: 작업 폴더 읽기 도구가 있으면 파일 몇 개를 읽고 답할 여유를 준다.
+const WORKSPACE_TOOL_ROUNDS: usize = 10;
+/// plan/34 P1: 메인 에이전트에서 불린 로컬 하위 에이전트가 쓰는 읽기 전용 작업 폴더 도구.
+const WORKSPACE_READ_TOOLS: [&str; 4] = ["read_file", "list_dir", "glob", "grep"];
+/// 읽기 도구 결과 하나의 상한(글자) — 하위 에이전트 컨텍스트를 한 파일이 다 쓰지 않게.
+const WORKSPACE_TOOL_RESULT_CHARS: usize = 20_000;
+/// 로컬 A2A 서버로 들어온 외부 요청의 단계 이름 — 이 요청에는 작업 폴더 도구를 주지 않는다.
+const A2A_HTTP_STAGE: &str = "A2A_HTTP";
 const MAX_SKILL_BODY_BYTES: usize = 16 * 1024;
 /// 스킬 본문이 `MAX_SKILL_BODY_BYTES` 로 잘렸을 때 본문 끝에 붙는 꼬리표.
 const SKILL_TRUNCATED_FOOTER: &str = "\n…(skill body truncated)";
@@ -1599,18 +1607,21 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
         } else {
             String::new()
         };
+        let reads_part = if sub_agent_reads_workspace(sub) { " [reads files]" } else { "" };
         catalog_lines.push(format!(
-            "- {} ({}){}: {}{}{}{}",
-            sub.id, sub.name, role_part, sub.description, skills_part, mcp_part, a2a_part
+            "- {} ({}){}{}: {}{}{}{}",
+            sub.id, sub.name, reads_part, role_part, sub.description, skills_part, mcp_part, a2a_part
         ));
     }
 
+    // plan/34 P2·P3: 하지 말라는 신호("Call only when needed")만 있던 설명을, 언제 쓰는지와 병렬 상한으로 바꾼다.
+    let parallel = cfg.routing_policy.max_parallel_sub_agents.clamp(1, 16);
     Some(json!({
         "type": "function",
         "function": {
             "name": "call_sub_agent",
             "description": format!(
-                "Delegate a task to a specialised sub-agent (AUTO mode). Call only when needed. Use this tool, not delegate_task, for the sub-agents listed here. They cannot read workspace files or run commands (only their bound MCP tools), so put every excerpt they need into context_summary.\nAvailable sub-agents:\n{}",
+                "Delegate a task to a specialised sub-agent; it returns its report to you. Delegate when: the request has independent parts (call several sub-agents in the same turn, up to {parallel} run in parallel); you changed code and want an independent review or verification; a large change needs a design or plan first; or a task clearly matches an agent's role below. Do it yourself for a one-line edit or a single lookup. Agents marked [reads files] read workspace files themselves (read_file, list_dir, glob, grep): give them the paths and what to look for instead of pasting file contents. The others see only what you put in context_summary. No sub-agent can edit files or run commands: apply and verify their result yourself, or hand a change that edits files to delegate_task without agent_id. Call the agents listed here with this tool.\nAvailable sub-agents:\n{}",
                 catalog_lines.join("\n")
             ),
             "parameters": {
@@ -1706,6 +1717,43 @@ pub fn delegate_as_sub_agent_call(cfg: &AgentsConfig, tool: &str, input: &Value)
         }
     }
     Some(call)
+}
+
+/// 메인 루프가 실행 전에 도구 호출 하나를 정리한다: 등록 하위 에이전트를 가리키는 `delegate_task` 는 `call_sub_agent` 로,
+/// `call_sub_agent` 는 빈 지시를 채운다.
+///
+/// plan/34 P3: 단, `write_scope` 를 적은 `delegate_task`(파일을 고치려는 위임)가 메인 서버를 그대로 쓰는(`inherit_main`)
+/// 등록 에이전트를 가리키고 워크트리를 만들 수 있으면(커밋이 있는 git) 바꾸지 않는다 — `call_sub_agent` 에이전트는 파일을
+/// 고칠 수 없다. `agent_id` 만 떼어 워크트리 `delegate_task` 로 돌린다. 다른 서버를 지정한 에이전트는 그 서버가 조용히
+/// 안 쓰이면 안 되므로 예전처럼 바꾼다.
+pub fn route_delegate_call(cfg: &AgentsConfig, name: &mut String, input: &mut Value, cwd: &Path) {
+    if name == "delegate_task" && wants_worktree_delegate(cfg, input, cwd) {
+        if let Some(obj) = input.as_object_mut() {
+            obj.remove("agent_id");
+        }
+    } else if let Some(call) = delegate_as_sub_agent_call(cfg, name, input) {
+        *name = "call_sub_agent".to_string();
+        *input = call;
+    }
+    if name == "call_sub_agent" {
+        fill_sub_agent_objective(input);
+    }
+}
+
+fn wants_worktree_delegate(cfg: &AgentsConfig, input: &Value, cwd: &Path) -> bool {
+    if !input["write_scope"].as_array().is_some_and(|a| !a.is_empty()) {
+        return false;
+    }
+    let Some(wanted) = input["agent_id"].as_str().map(|s| s.trim().to_lowercase()) else {
+        return false;
+    };
+    let inherits = cfg.sub_agents.iter().any(|s| {
+        s.execution_mode != ExecutionMode::Disabled
+            && (s.id.to_lowercase() == wanted || s.name.trim().to_lowercase() == wanted)
+            && s.server.inherit_main
+            && !s.a2a.transport.eq_ignore_ascii_case("a2a_remote")
+    });
+    inherits && crate::multiedit::rev_parse(cwd, "HEAD").is_some()
 }
 
 /// 2단계 로딩(실행 단계): 호출된 하위 에이전트에 바인딩된 활성 Skill 본문(`priority` 순)과 `required_tools` 를 주입.
@@ -2348,9 +2396,12 @@ fn cancel_remote_after_aborted_send(
 /// 원격 A2A 로 실행되는 에이전트인가 (끝점이 있어야 실제로 원격 경로를 탄다).
 /// 원격 에이전트에 보낼 Bearer. `auth_ref` 가 비었을 때 서버 칸의 키를 대신 쓰는 것은 자기 서버를 따로 둔 하위
 /// 에이전트뿐이다 — 메인 서버를 따르는(`inherit_main`) 칸의 키는 메인 LLM 의 것이라 남의 끝점으로 보내지 않는다.
+/// 자기 서버의 키도 끝점이 그 서버(스킴·호스트·포트)일 때만 보낸다. 다른 곳의 토큰은 `auth_ref` 에 적는다.
 fn remote_bearer(a2a: &AgentA2aConfig, own_server: Option<&AgentServerConfig>, cwd: &Path) -> Option<String> {
     resolve_api_key(&a2a.auth_ref, cwd).or_else(|| {
-        own_server.filter(|s| !s.inherit_main).and_then(|s| resolve_api_key(&s.api_key_ref, cwd))
+        own_server
+            .filter(|s| !s.inherit_main && same_server(&a2a.endpoint_url, &s.base_url))
+            .and_then(|s| resolve_api_key(&s.api_key_ref, cwd))
     })
 }
 
@@ -3276,7 +3327,7 @@ async fn invoke_sub_agent_inner(
                     // 중복 작업만 만든다. 호출 전체에도 마감(제한 시간의 2배, 최대 600초)을 둔다.
                     let retry = crate::a2a::is_retryable_send_error(&e)
                         && started.elapsed() < Duration::from_secs((timeout_sec * 2).min(600));
-                    if e.starts_with(crate::a2a::TIMEOUT_MARK) {
+                    if e.starts_with(crate::a2a::TIMEOUT_MARK) || e.contains("read error") {
                         // 시간 초과 — 원격이 아직 그 작업을 돌리고 있을 수 있다.
                         cancel_remote_after_aborted_send(dialect, rpc_endpoint, &sub.a2a.protocol_binding, bearer.as_deref(), &a2a_task_id);
                     }
@@ -3366,6 +3417,8 @@ async fn invoke_sub_agent_inner(
         .mcp_bindings
         .iter()
         .any(|m| m.enabled && !m.server_name.trim().is_empty());
+    // plan/34 P1: 메인 에이전트가 부른 호출이면 작업 폴더를 스스로 읽게 한다(외부 A2A 요청은 제외).
+    let workspace_tools = sub_agent_reads_workspace(sub) && payload.stage != A2A_HTTP_STAGE;
 
     let send_images = crate::p12_auth::should_send_images(&sub.server.vision_input, &sub.server.base_url);
     let images: Vec<(&'static str, String)> = if send_images {
@@ -3397,11 +3450,12 @@ async fn invoke_sub_agent_inner(
             let system_prompt = &system_prompt;
             let user_payload = &user_payload;
             async move {
-                if has_enabled_mcp
-                    && !sub.server.base_url.trim().starts_with("stub://")
-                    && sub.server.provider_type == "openai_compatible"
+                if workspace_tools
+                    || (has_enabled_mcp
+                        && !sub.server.base_url.trim().starts_with("stub://")
+                        && sub.server.provider_type == "openai_compatible")
                 {
-                    invoke_sub_agent_with_mcp_tools(sub, system_prompt, user_payload, &images, timeout_sec, cwd, cancel, &tools_ran_run).await
+                    invoke_sub_agent_with_mcp_tools(sub, system_prompt, user_payload, &images, timeout_sec, cwd, cancel, &tools_ran_run, workspace_tools).await
                 } else {
                     // MCP 도구 루프는 OpenAI 호환 서버에만 있다.
                     let unsupported: Vec<String> = if has_enabled_mcp && !sub.server.base_url.trim().starts_with("stub://") {
@@ -3421,7 +3475,11 @@ async fn invoke_sub_agent_inner(
         let mut note = unsent_note.clone();
         let mut call_res = run(images.clone()).await;
         // 이미지를 받지 않는 모델은 요청을 거절한다 — 글자만 다시 보내고 그 사실을 답에 적는다.
-        if !images.is_empty() && call_res.as_ref().err().is_some_and(|e| is_request_rejected(e)) {
+        // 도구가 이미 실행됐으면 처음부터 다시 부르지 않는다 — 부작용이 두 번 난다.
+        if !images.is_empty()
+            && !tools_ran.load(std::sync::atomic::Ordering::SeqCst)
+            && call_res.as_ref().err().is_some_and(|e| is_request_rejected(e))
+        {
             call_res = run(Vec::new()).await;
             note = Some(crate::i18n::tr(
                 "[알림] 이 모델은 이미지를 받지 않아 글자만 보냈습니다. 이미지를 볼 수 있는 모델을 지정하세요.",
@@ -3584,6 +3642,49 @@ fn local_retry_allowed(error: &str, tools_ran: bool) -> bool {
     !((400..500).contains(&code) && code != 408 && code != 429)
 }
 
+/// plan/34 P1: 이 하위 에이전트가 작업 폴더 읽기 도구를 받는가 — 로컬 · OpenAI 호환 서버(도구 루프가 있는 곳)만.
+/// 원격 A2A 에이전트는 그쪽 서버가 일하고, 스텁은 시험용이다. 실제 실행은 외부 A2A 요청(`A2A_HTTP_STAGE`)도 뺀다.
+fn sub_agent_reads_workspace(sub: &SubAgentConfig) -> bool {
+    !sub.a2a.transport.eq_ignore_ascii_case("a2a_remote")
+        && sub.server.provider_type == "openai_compatible"
+        && !sub.server.base_url.trim().starts_with("stub://")
+}
+
+/// 하위 에이전트에게 줄 읽기 도구 정의 — 엔진 도구 스키마 그대로.
+fn workspace_read_tool_defs() -> Vec<Value> {
+    crate::tools::tool_definitions()
+        .into_iter()
+        .filter(|d| WORKSPACE_READ_TOOLS.contains(&d["function"]["name"].as_str().unwrap_or("")))
+        .collect()
+}
+
+/// 읽기 도구 하나를 실행해 모델에게 돌려줄 글을 만든다. 작업 폴더 밖과 민감 경로(키·`.env`·사용자 폴더 상태 파일)는
+/// 메인 에이전트라면 승인을 물을 자리라, 물을 수 없는 하위 에이전트는 거절한다.
+fn run_workspace_read_tool(name: &str, args: &Value, cwd: &Path) -> String {
+    let args = crate::tools::normalize_tool_input(args);
+    if crate::permissions::reads_outside(&args, cwd, &[]) {
+        return json!({ "error": "sub-agents can only read inside the workspace" }).to_string();
+    }
+    if crate::permissions::is_sensitive_write_target(&args, cwd) {
+        return json!({ "error": "protected path (keys, .env, .git or app state): not readable by a sub-agent" }).to_string();
+    }
+    let mut out = crate::tools::execute(name, &args, cwd, crate::config::PermissionMode::ReadOnly, None);
+    // 위의 검사는 넘겨받은 경로만 본다 — 폴더를 뒤지는 `grep` 은 일치한 줄마다 다시 본다(`.env` 의 값이 그대로 나간다).
+    if let Some(matches) = out.result.get_mut("matches").and_then(Value::as_array_mut) {
+        matches.retain(|m| !crate::permissions::is_sensitive_write_target(&json!({ "path": m["path"] }), cwd));
+    }
+    let text = if out.ok {
+        out.result.to_string()
+    } else {
+        json!({ "ok": false, "error": out.message }).to_string()
+    };
+    if text.chars().count() <= WORKSPACE_TOOL_RESULT_CHARS {
+        return text;
+    }
+    let head: String = text.chars().take(WORKSPACE_TOOL_RESULT_CHARS).collect();
+    format!("{head}\n…[truncated at {WORKSPACE_TOOL_RESULT_CHARS} chars — read a smaller range with offset/limit]")
+}
+
 /// 서버가 요청 자체를 거절한 오류인가 (연결 실패 · 시간 초과와 구별).
 fn is_request_rejected(error: &str) -> bool {
     ["HTTP 400", "HTTP 415", "HTTP 422", "HTTP 500"].iter().any(|code| error.starts_with(code))
@@ -3614,18 +3715,23 @@ async fn invoke_sub_agent_with_mcp_tools(
     cwd: &Path,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
     tools_ran: &std::sync::atomic::AtomicBool,
+    workspace_tools: bool,
 ) -> Result<(String, Vec<String>, Vec<String>), String> {
-    if sub.server.mcp_blocked {
-        let text = call_agent_server_once(&sub.server, system_prompt, user_content, images, timeout_sec, cwd, cancel)
-            .await?;
-        let note = crate::i18n::tr(
+    let mcp_blocked_note = || {
+        crate::i18n::tr(
             "계획·읽기 전용 모드라 MCP 도구 없이 실행했습니다",
             "Ran without MCP tools because this is plan or read-only mode",
-        );
-        return Ok((text, Vec::new(), vec![note]));
+        )
+    };
+    if sub.server.mcp_blocked && !workspace_tools {
+        let text = call_agent_server_once(&sub.server, system_prompt, user_content, images, timeout_sec, cwd, cancel)
+            .await?;
+        return Ok((text, Vec::new(), vec![mcp_blocked_note()]));
     }
     let cwd_buf = cwd.to_path_buf();
-    let bindings = sub.mcp_bindings.clone();
+    // 계획·읽기 전용에서도 읽기 도구는 준다 — MCP 만 뺀다.
+    let bindings = if sub.server.mcp_blocked { Vec::new() } else { sub.mcp_bindings.clone() };
+    let had_bindings = sub.mcp_bindings.iter().any(|m| m.enabled && !m.server_name.trim().is_empty());
     let run_settings = sub.server.mcp_settings.clone();
     let stop_mcp = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_mcp_w = std::sync::Arc::clone(&stop_mcp);
@@ -3750,10 +3856,22 @@ async fn invoke_sub_agent_with_mcp_tools(
 
     // `leases` 는 이 함수의 어느 반환 경로에서든(오류의 `?` 포함) drop 되며 풀에 반납된다 — 전엔
     // `?` 로 빠지는 경로에서 `cleanup_mcp_manager` 를 건너뛰어 띄운 프로세스가 남을 수 있었다.
-    let (leases, tool_defs, tool_map, mut problems) = setup;
+    let (leases, mut tool_defs, tool_map, mut problems) = setup;
     if is_cancelled_opt(cancel) {
         return Err("cancelled".to_string());
     }
+    if sub.server.mcp_blocked && had_bindings {
+        problems.push(mcp_blocked_note());
+    }
+    if workspace_tools {
+        // 이름이 같은 MCP 도구가 있으면 그쪽을 둔다(디스패치도 MCP 를 먼저 찾는다).
+        tool_defs.extend(
+            workspace_read_tool_defs()
+                .into_iter()
+                .filter(|d| !tool_map.contains_key(d["function"]["name"].as_str().unwrap_or(""))),
+        );
+    }
+    let rounds = if workspace_tools { WORKSPACE_TOOL_ROUNDS } else { MCP_TOOL_ROUNDS };
     if tool_defs.is_empty() {
         drop(leases);
         let text = call_agent_server_once(&sub.server, system_prompt, user_content, images, timeout_sec, cwd, cancel)
@@ -3774,7 +3892,7 @@ async fn invoke_sub_agent_with_mcp_tools(
     let mut final_text = String::new();
     let mut finished = false;
 
-    for _round in 0..MCP_TOOL_ROUNDS {
+    for _round in 0..rounds {
         // plan/06 §3.4: 서브에이전트 LLM 호출도 `"stream": true` 로 전환해 토큰 단위 스트리밍과
         // 즉각 취소를 지원한다(mock JSON 서버는 응답 헤더/본문 자동 판별로 하위 호환 유지).
         let body = json!({
@@ -3859,6 +3977,14 @@ async fn invoke_sub_agent_with_mcp_tools(
                         .map_err(|e| e.msg());
                     (idx, tc_id, r)
                 });
+            } else if workspace_tools && WORKSPACE_READ_TOOLS.contains(&crate::tools::normalize_tool_name(&fn_name).as_str()) {
+                // 읽기 전용이라 부작용이 없다 — Z-03 재시도 판정(`tools_ran`)에 넣지 않는다.
+                live_note("tool", &fn_name);
+                let (name, cwd_c) = (crate::tools::normalize_tool_name(&fn_name), cwd.to_path_buf());
+                join_set.spawn_blocking(move || {
+                    let out = run_workspace_read_tool(&name, &args_val, &cwd_c);
+                    (idx, tc_id, Ok(out))
+                });
             } else {
                 immediate_results.push((
                     idx,
@@ -3914,8 +4040,8 @@ async fn invoke_sub_agent_with_mcp_tools(
     // "Max Tokens 를 늘리세요"라는 틀린 조치를 안내했고, 오류로 돌려주면 재시도가 도구를 또 실행한다.
     if !finished && !is_cancelled_opt(cancel) {
         problems.push(crate::i18n::tr(
-            &format!("도구 호출 한도({MCP_TOOL_ROUNDS}라운드)에 닿았습니다"),
-            &format!("hit the tool-call limit ({MCP_TOOL_ROUNDS} rounds)"),
+            &format!("도구 호출 한도({rounds}라운드)에 닿았습니다"),
+            &format!("hit the tool-call limit ({rounds} rounds)"),
         ));
         messages.push(json!({
             "role": "user",
@@ -3946,8 +4072,8 @@ async fn invoke_sub_agent_with_mcp_tools(
         }
         if final_text.trim().is_empty() {
             final_text = crate::i18n::tr(
-                &format!("[하위 에이전트가 도구 호출 한도({MCP_TOOL_ROUNDS}라운드)에 닿아 최종 답을 내지 못했습니다]"),
-                &format!("[The sub-agent hit its tool-call limit ({MCP_TOOL_ROUNDS} rounds) without a final answer]"),
+                &format!("[하위 에이전트가 도구 호출 한도({rounds}라운드)에 닿아 최종 답을 내지 못했습니다]"),
+                &format!("[The sub-agent hit its tool-call limit ({rounds} rounds) without a final answer]"),
             );
         }
     }
@@ -4538,7 +4664,7 @@ pub async fn handle_local_a2a_message(
         if let Some(sub) = target_sub {
             let payload = TaskPayload {
                 task_id: task.id.clone(),
-                stage: "A2A_HTTP".to_string(),
+                stage: A2A_HTTP_STAGE.to_string(),
                 objective: prompt_text,
                 context_summary: String::new(),
                 expected_output_format: "markdown".to_string(),
@@ -4901,9 +5027,15 @@ mod tests {
     fn the_main_model_key_is_never_sent_to_a_remote_agent() {
         std::env::set_var("CC_TEST_REMOTE_BEARER", "secret-key");
         let cwd = std::env::temp_dir();
-        let a2a = AgentA2aConfig::default();
-        let mut server = AgentServerConfig { api_key_ref: "env:CC_TEST_REMOTE_BEARER".to_string(), ..Default::default() };
+        let a2a = AgentA2aConfig { endpoint_url: "https://llm.example/a2a".to_string(), ..Default::default() };
+        let mut server = AgentServerConfig {
+            base_url: "https://llm.example/v1".to_string(),
+            api_key_ref: "env:CC_TEST_REMOTE_BEARER".to_string(),
+            ..Default::default()
+        };
         assert_eq!(remote_bearer(&a2a, Some(&server), &cwd).as_deref(), Some("secret-key"));
+        let elsewhere = AgentA2aConfig { endpoint_url: "https://other.example/a2a".to_string(), ..Default::default() };
+        assert_eq!(remote_bearer(&elsewhere, Some(&server), &cwd), None, "a key for one host must not reach another");
         server.inherit_main = true;
         assert_eq!(remote_bearer(&a2a, Some(&server), &cwd), None);
         assert_eq!(remote_bearer(&a2a, None, &cwd), None);
@@ -5407,7 +5539,7 @@ required_tools:
         path.to_string_lossy().into_owned()
     }
 
-    /// MA-03: 계획·읽기 전용에서는 바인딩한 MCP 서버를 띄우지도, 도구를 주지도 않고 그 사실을 알린다.
+    /// MA-03: 계획·읽기 전용에서는 바인딩한 MCP 서버를 띄우지도, MCP 도구를 주지도 않고 그 사실을 알린다.
     #[tokio::test]
     async fn plan_and_read_only_runs_give_sub_agents_no_mcp_tools() {
         for (plan, permission) in [(true, crate::config::PermissionMode::WorkspaceWrite), (false, crate::config::PermissionMode::ReadOnly)] {
@@ -5428,7 +5560,10 @@ required_tools:
             let res = invoke_sub_agent(&cfg.sub_agents[0].clone(), &quick_payload(), &cfg, &ws).await;
             assert!(res.ok, "{:?}", res.error);
             assert!(res.output.contains("MCP"), "{}", res.output);
-            assert!(!seen.lock().unwrap()[0].contains("\"tools\""), "no tools may be offered");
+            // plan/34 P1: 읽기 전용 작업 폴더 도구는 계획·읽기 전용에서도 준다 — MCP 도구만 없어야 한다.
+            let sent = seen.lock().unwrap()[0].clone();
+            assert!(!sent.contains("mcp__"), "no MCP tools may be offered: {sent}");
+            assert!(sent.contains("\"read_file\"") && !sent.contains("\"write_file\""), "{sent}");
         }
     }
 
@@ -5479,6 +5614,66 @@ required_tools:
         assert!(delegate_as_sub_agent_call(&cfg, "delegate_task", &json!({ "title": "t", "prompt": "p" })).is_none());
         cfg.sub_agents[0].execution_mode = ExecutionMode::Disabled;
         assert!(delegate_as_sub_agent_call(&cfg, "delegate_task", &json!({ "agent_id": "vision" })).is_none());
+    }
+
+    /// plan/34 P3: 파일을 고치려는 위임(`write_scope`)은 메인 서버를 쓰는 등록 에이전트를 가리켜도, 커밋이 있는 git 이면
+    /// 워크트리 `delegate_task` 로 남는다(`agent_id` 만 뗀다). 그 밖에는 예전처럼 `call_sub_agent` 로 바뀐다.
+    #[test]
+    fn p34_a_delegation_with_a_write_scope_stays_in_the_worktree_when_it_can() {
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let mut coder = always_on("dev_coder", ExecutionStage::OnDemand, "http://127.0.0.1:1/v1", "m");
+        coder.server.inherit_main = true;
+        let own = always_on("own_server", ExecutionStage::OnDemand, "http://127.0.0.1:2/v1", "m");
+        cfg.sub_agents = vec![coder, own];
+        let route = |agent: &str, scope: Value, ws: &Path| {
+            let (mut name, mut input) = ("delegate_task".to_string(), json!({ "agent_id": agent, "title": "t", "prompt": "fix it", "write_scope": scope }));
+            route_delegate_call(&cfg, &mut name, &mut input, ws);
+            (name, input)
+        };
+        let plain = temp_ws("p34-route-plain");
+        // git 이 아니면 워크트리를 만들 수 없다 — 예전처럼 하위 에이전트 호출.
+        assert_eq!(route("dev_coder", json!(["src/a.rs"]), &plain).0, "call_sub_agent");
+
+        let repo = temp_ws("p34-route-git");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args).current_dir(&repo).output().map(|o| o.status.success()).unwrap_or(false);
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let (name, input) = route("dev_coder", json!(["src/a.rs"]), &repo);
+        assert_eq!(name, "delegate_task");
+        assert!(input.get("agent_id").is_none(), "{input}");
+        assert_eq!(input["write_scope"], json!(["src/a.rs"]));
+        // 쓰기 범위가 없거나, 자기 서버를 지정한 에이전트면 예전처럼 바뀐다.
+        assert_eq!(route("dev_coder", json!([]), &repo).0, "call_sub_agent");
+        assert_eq!(route("own_server", json!(["src/a.rs"]), &repo).0, "call_sub_agent");
+        let _ = std::fs::remove_dir_all(&plain);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// plan/34 P2: 위임 도구 설명은 언제 쓰는지 · 병렬 상한 · 파일을 읽는 에이전트 표시를 담고, 하지 말라는 신호만 주지 않는다.
+    #[test]
+    fn p34_the_sub_agent_tool_says_when_to_delegate() {
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.routing_policy.max_parallel_sub_agents = 4;
+        let mut reader = always_on("reader", ExecutionStage::OnDemand, "http://127.0.0.1:1/v1", "m");
+        reader.execution_mode = ExecutionMode::Auto;
+        let mut remote = reader.clone();
+        remote.id = "remote".into();
+        remote.a2a.transport = "a2a_remote".into();
+        cfg.sub_agents = vec![reader, remote];
+        let def = build_auto_routing_tool_def(&cfg, Path::new(".")).unwrap();
+        let desc = def["function"]["description"].as_str().unwrap();
+        assert!(!desc.contains("Call only when needed"), "{desc}");
+        assert!(desc.contains("up to 4 run in parallel"), "{desc}");
+        assert!(desc.contains("- reader (reader) [reads files]"), "{desc}");
+        assert!(desc.contains("- remote (reader):") && !desc.contains("- remote (reader) [reads files]"), "{desc}");
+        assert!(desc.contains("delegate_task without agent_id"), "{desc}");
     }
 
     #[test]
@@ -6522,7 +6717,8 @@ while ($null -ne ($line = $reader.ReadLine())) {
         ] } } });
         let payload = TaskPayload {
             task_id: "t".into(),
-            stage: "AUTO".into(),
+            // 외부 A2A 요청은 작업 폴더 도구가 없어 MCP 한도(4라운드)를 그대로 쓴다(plan/34).
+            stage: A2A_HTTP_STAGE.into(),
             objective: "ping".into(),
             context_summary: String::new(),
             expected_output_format: "text".into(),
@@ -6539,6 +6735,94 @@ while ($null -ne ($line = $reader.ReadLine())) {
         assert!(last.contains("Tool-call limit reached"), "{last}");
         assert!(!last.contains("\"tools\""), "the wrap-up request must carry no tools");
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    fn read_payload(stage: &str) -> TaskPayload {
+        TaskPayload {
+            task_id: "t".into(),
+            stage: stage.into(),
+            objective: "summarise notes.txt".into(),
+            context_summary: String::new(),
+            expected_output_format: "text".into(),
+            parent_draft: None,
+            image_paths: Vec::new(),
+        }
+    }
+
+    /// plan/34 P1: 메인 에이전트가 부른 로컬 하위 에이전트는 작업 폴더 파일을 스스로 읽는다. 작업 폴더 밖과
+    /// 민감 파일(`.env`)은 거절되고, 그 내용은 서버로 가지 않는다.
+    #[tokio::test]
+    async fn p34_local_sub_agent_reads_workspace_files_but_not_outside_or_secrets() {
+        let ws = temp_ws("p34-read");
+        std::fs::write(ws.join("notes.txt"), "hello-from-the-notes-file").unwrap();
+        std::fs::write(ws.join(".env"), "API_KEY=p34-do-not-leak").unwrap();
+        let outside = ws.parent().unwrap().join(format!("p34-outside-{}.txt", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&outside, "p34-outside-content").unwrap();
+        let call = |id: &str, path: &str| json!({ "index": 0, "id": id, "type": "function",
+            "function": { "name": "read_file", "arguments": json!({ "path": path }).to_string() } });
+        let mut second = call("c2", ".env");
+        second["index"] = json!(1);
+        let mut third = call("c3", &outside.to_string_lossy());
+        third["index"] = json!(2);
+        // 경로를 안 준 `grep` 도 `.env` 의 값을 돌려주면 안 된다.
+        let fourth = json!({ "index": 3, "id": "c4", "type": "function",
+            "function": { "name": "grep", "arguments": json!({ "pattern": "API_KEY|hello-from" }).to_string() } });
+        let (base, seen) = scripted_server(vec![
+            sse_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": [call("c1", "notes.txt"), second, third, fourth] } }] })]),
+            sse_reply(vec![json!({ "choices": [{ "delta": { "content": "notes say hello" } }] })]),
+        ])
+        .await;
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let sub = always_on("reader", ExecutionStage::OnDemand, &base, "m");
+        let res = invoke_sub_agent(&sub, &read_payload("AUTO"), &cfg, &ws).await;
+        assert!(res.ok, "{:?}", res.error);
+        assert_eq!(res.output, "notes say hello");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one tool round + the answer");
+        for name in WORKSPACE_READ_TOOLS {
+            assert!(seen[0].contains(&format!("\"name\":\"{name}\"")), "{name} must be offered");
+        }
+        assert!(!seen[0].contains("\"bash\"") && !seen[0].contains("\"write_file\""), "no write or shell tools");
+        assert!(seen[1].contains("hello-from-the-notes-file"), "the file content must reach the model");
+        assert!(seen[1].contains("protected path"), "{}", seen[1]);
+        assert!(seen[1].contains("only read inside the workspace"), "{}", seen[1]);
+        assert!(!seen[1].contains("p34-do-not-leak") && !seen[1].contains("p34-outside-content"));
+        drop(seen);
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// plan/34 P1: 로컬 A2A 서버로 들어온 외부 요청에는 작업 폴더 도구를 주지 않는다(파일 노출 범위를 넓히지 않는다).
+    #[tokio::test]
+    async fn p34_external_a2a_requests_get_no_workspace_tools() {
+        let ws = temp_ws("p34-a2a");
+        let (base, seen) = scripted_server(vec![sse_reply(vec![json!({ "choices": [{ "delta": { "content": "plain" } }] })])]).await;
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let sub = always_on("reader", ExecutionStage::OnDemand, &base, "m");
+        let res = invoke_sub_agent(&sub, &read_payload(A2A_HTTP_STAGE), &cfg, &ws).await;
+        assert!(res.ok, "{:?}", res.error);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].contains("\"tools\""), "{}", seen[0]);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// plan/34 P1: 원격 A2A · 스텁 · OpenAI 호환이 아닌 서버의 에이전트는 읽기 도구 대상이 아니다.
+    #[test]
+    fn p34_only_local_openai_compatible_agents_read_the_workspace() {
+        let mut sub = always_on("a", ExecutionStage::OnDemand, "http://127.0.0.1:1/v1", "m");
+        assert!(sub_agent_reads_workspace(&sub));
+        sub.server.provider_type = "anthropic".into();
+        assert!(!sub_agent_reads_workspace(&sub));
+        sub.server.provider_type = "openai_compatible".into();
+        sub.a2a.transport = "a2a_remote".into();
+        assert!(!sub_agent_reads_workspace(&sub));
+        sub.a2a.transport = "a2a_local".into();
+        sub.server.base_url = "stub://x".into();
+        assert!(!sub_agent_reads_workspace(&sub));
     }
 
     #[test]

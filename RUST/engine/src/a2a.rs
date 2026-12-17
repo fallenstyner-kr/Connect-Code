@@ -99,7 +99,8 @@ fn send_error(what: &str, e: &reqwest::Error) -> String {
 }
 
 /// 보내기 오류를 다시 시도해 볼 만한가 — 연결 실패 · 429 · 5xx 만. 시간 초과(원격이 아직 처리 중일 수 있어 중복 작업을 만든다) ·
-/// 4xx(인증 · 요청 오류) · 응답 해석 실패는 다시 보내도 같다.
+/// 4xx(인증 · 요청 오류) · 응답 해석 실패는 다시 보내도 같다. 응답 본문을 읽다 실패한 것(시간 초과 · 상한 초과)은 원격이 이미
+/// 요청을 받은 뒤라 다시 보내면 작업이 중복된다.
 pub fn is_retryable_send_error(e: &str) -> bool {
     if e.starts_with(TIMEOUT_MARK) {
         return false;
@@ -108,7 +109,7 @@ pub fn is_retryable_send_error(e: &str) -> bool {
         let code: u16 = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).unwrap_or(0);
         return code == 429 || (500..600).contains(&code);
     }
-    !(e.contains("parse error") || e.contains("decode failed") || e.contains("Unrecognized A2A") || e.contains("JSON-RPC error"))
+    !(e.contains("read error") || e.contains("parse error") || e.contains("decode failed") || e.contains("Unrecognized A2A") || e.contains("JSON-RPC error"))
 }
 
 #[cfg(test)]
@@ -334,6 +335,14 @@ pub struct Part {
 }
 
 impl Part {
+    /// 사람이 읽을 내용 — 글이 있으면 글, 없으면 구조화 데이터(`data`)의 JSON. 둘 다 없으면 `None`.
+    fn readable(&self) -> Option<String> {
+        match self.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => Some(t.to_string()),
+            None => self.data.as_ref().filter(|d| !d.is_null()).map(Value::to_string),
+        }
+    }
+
     pub fn text(text: impl Into<String>) -> Self {
         Part {
             text: Some(text.into()),
@@ -403,9 +412,7 @@ impl Message {
     pub fn extract_text(&self) -> String {
         self.parts
             .iter()
-            .filter_map(|p| p.text.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter_map(Part::readable)
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -469,10 +476,7 @@ impl Task {
             .artifacts
             .iter()
             .flat_map(|a| a.parts.iter())
-            .filter_map(|p| p.text.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
+            .filter_map(Part::readable)
             .collect();
         if !from_artifacts.is_empty() {
             return from_artifacts.join("\n\n");
@@ -775,7 +779,9 @@ impl A2aTaskStore {
             guard.tasks.insert(id, task.clone());
             // REL-M03: 장기 실행 중 A2aTaskStore 메모리 무한 증가를 막는다.
             while guard.order.len() > MAX_STORED_TASKS {
-                let oldest = guard.order.remove(0);
+                // 끝난 작업부터 버린다 — 실행 중인 작업을 버리면 조회도 취소도 못 한다. 전부 실행 중일 때만 가장 오래된 것.
+                let at = guard.order.iter().position(|i| guard.tasks.get(i).map_or(true, |t| t.status.state.is_terminal())).unwrap_or(0);
+                let oldest = guard.order.remove(at);
                 guard.tasks.remove(&oldest);
                 guard.cancels.remove(&oldest);
             }
@@ -1310,13 +1316,39 @@ impl A2aClient {
         format!("{base}{WELL_KNOWN_AGENT_CARD_PATH}")
     }
 
+    /// 카드 주소 칸까지 반영한 (받을 주소, 보낼 Bearer). `/` 로 시작하는 칸은 끝점의 출처에 붙이고,
+    /// 카드가 끝점과 다른 출처에 있으면 Bearer 를 보내지 않는다.
+    fn card_request<'a>(endpoint: &str, card_url_override: &str, bearer: Option<&'a str>) -> (String, Option<&'a str>) {
+        let (ep, ov) = (endpoint.trim(), card_url_override.trim());
+        if ov.is_empty() {
+            return (ep.to_string(), bearer);
+        }
+        let url = if ov.starts_with('/') {
+            reqwest::Url::parse(ep).ok().and_then(|b| b.join(ov).ok()).map(String::from).unwrap_or_else(|| ov.to_string())
+        } else {
+            ov.to_string()
+        };
+        let keep = ep.is_empty() || same_origin(ep, &url);
+        (url, bearer.filter(|_| keep))
+    }
+
     pub async fn discover_agent_card(
         endpoint_or_card_url: &str,
         auth_bearer: Option<&str>,
         timeout_sec: u64,
     ) -> A2aDiscoveryResult {
+        Self::discover_card_at(endpoint_or_card_url, "", auth_bearer, timeout_sec).await
+    }
+
+    pub async fn discover_card_at(
+        endpoint_url: &str,
+        card_url_override: &str,
+        auth_bearer: Option<&str>,
+        timeout_sec: u64,
+    ) -> A2aDiscoveryResult {
         let started = Instant::now();
-        let trimmed = endpoint_or_card_url.trim();
+        let (target, auth_bearer) = Self::card_request(endpoint_url, card_url_override, auth_bearer);
+        let trimmed = target.trim();
         if trimmed.is_empty() {
             return A2aDiscoveryResult {
                 ok: false,
@@ -1375,7 +1407,9 @@ impl A2aClient {
             };
         }
 
-        let card_url = Self::resolve_card_url(trimmed, "");
+        // 카드 주소를 경로까지 적었으면 그대로 받는다 — well-known 경로를 덧붙이지 않는다.
+        let exact = !card_url_override.trim().is_empty() && reqwest::Url::parse(trimmed).is_ok_and(|u| u.path() != "/");
+        let card_url = if exact { trimmed.to_string() } else { Self::resolve_card_url(trimmed, "") };
         let client = match a2a_http_client(timeout_sec, 3, 120) {
             Ok(c) => c,
             Err(e) => {
@@ -1772,7 +1806,14 @@ impl A2aClient {
         if ep.is_empty() || ep.starts_with("a2a-stub://") {
             return Negotiated::legacy();
         }
-        let key = format!("{ep}|{}|{binding}", card_url_override.trim());
+        let mut key = format!("{ep}|{}|{binding}", card_url_override.trim());
+        // 토큰을 바꾸면(예: 401 로 실패한 뒤 고치면) 옛 협상 결과를 쓰지 않는다.
+        if let Some(tok) = auth_bearer {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            tok.hash(&mut h);
+            key.push_str(&format!("|{:x}", h.finish()));
+        }
         if let Ok(g) = negotiation_cache().lock() {
             if let Some((n, ok, at)) = g.get(&key) {
                 let ttl = if *ok { NEGOTIATE_OK_TTL } else { NEGOTIATE_FAIL_TTL };
@@ -1781,8 +1822,7 @@ impl A2aClient {
                 }
             }
         }
-        let target = if card_url_override.trim().is_empty() { ep } else { card_url_override.trim() };
-        let disc = Self::discover_agent_card(target, auth_bearer, timeout_sec.min(5)).await;
+        let disc = Self::discover_card_at(ep, card_url_override, auth_bearer, timeout_sec.min(5)).await;
         let (n, ok) = match disc.card {
             Some(card) if disc.ok => (negotiate_from_card(&card, &binding, ep), true),
             _ => (Negotiated::legacy(), false),
@@ -1804,12 +1844,7 @@ impl A2aClient {
         auth_bearer: Option<&str>,
         timeout_sec: u64,
     ) -> A2aVerifyResult {
-        let target = if !card_url_override.trim().is_empty() {
-            card_url_override.trim()
-        } else {
-            endpoint_url.trim()
-        };
-        let disc = Self::discover_agent_card(target, auth_bearer, timeout_sec).await;
+        let disc = Self::discover_card_at(endpoint_url, card_url_override, auth_bearer, timeout_sec).await;
         let requested_binding = if protocol_binding.trim().is_empty() {
             "JSONRPC".to_string()
         } else {
@@ -2061,6 +2096,33 @@ fn decode_chunked_step(raw: &[u8], progress: &mut ChunkProgress) -> Result<Optio
     }
 }
 
+fn query_of(target: &str) -> Vec<(String, String)> {
+    reqwest::Url::parse("http://localhost")
+        .and_then(|base| base.join(target))
+        .map(|url| url.query_pairs().into_owned().collect())
+        .unwrap_or_default()
+}
+
+/// REST `GET …/tasks` 의 쿼리 — 버리면 `nextPageToken` 을 따라가는 상대가 첫 쪽만 끝없이 받는다. 못 읽는 값은 없는 것으로 본다.
+fn list_request_from_target(target: &str) -> ListTasksRequest {
+    let mut req = ListTasksRequest::default();
+    for (key, value) in query_of(target) {
+        match key.as_str() {
+            "pageToken" => req.page_token = Some(value),
+            "pageSize" => req.page_size = value.parse().ok(),
+            "contextId" => req.context_id = Some(value),
+            "status" => req.status = serde_json::from_value(Value::String(value)).ok(),
+            "includeArtifacts" => req.include_artifacts = value.parse().ok(),
+            _ => {}
+        }
+    }
+    req
+}
+
+fn history_length_from_target(target: &str) -> Option<i32> {
+    query_of(target).into_iter().find(|(k, _)| k == "historyLength").and_then(|(_, v)| v.parse().ok())
+}
+
 fn decode_path_segment(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -2274,13 +2336,13 @@ async fn handle_http_conn(
     }
 
     if method == "GET" && path == "/tasks" {
-        let list = store.list_tasks(&ListTasksRequest::default());
+        let list = store.list_tasks(&list_request_from_target(raw_target));
         return write_json_response(&mut stream, 200, "OK", &json!(list)).await;
     }
 
     if let Some(raw_tid) = (method == "GET").then(|| path.strip_prefix("/tasks/")).flatten() {
         let tid = decode_path_segment(raw_tid);
-        return match store.get_task(&tid, None) {
+        return match store.get_task(&tid, history_length_from_target(raw_target)) {
             Some(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
             None => write_json_response(&mut stream, 404, "Not Found", &json!({ "error": "task not found" })).await,
         };
@@ -2304,12 +2366,12 @@ async fn handle_http_conn(
             // Z-04: 에이전트별 경로는 그 에이전트의 작업만 다룬다(다른 에이전트의 작업은 없는 것처럼 404).
             let scope = decode_path_segment(raw_aid);
             if method == "GET" && tail == "tasks" {
-                let list = store.list_tasks_scoped(&ListTasksRequest::default(), Some(&scope));
+                let list = store.list_tasks_scoped(&list_request_from_target(raw_target), Some(&scope));
                 return write_json_response(&mut stream, 200, "OK", &json!(list)).await;
             }
             if let Some(raw_tid) = (method == "GET").then(|| tail.strip_prefix("tasks/")).flatten() {
                 let tid = decode_path_segment(raw_tid);
-                return match store.get_task(&tid, None).filter(|t| task_agent_matches(t, &scope)) {
+                return match store.get_task(&tid, history_length_from_target(raw_target)).filter(|t| task_agent_matches(t, &scope)) {
                     Some(t) => write_json_response(&mut stream, 200, "OK", &json!(t)).await,
                     None => write_json_response(&mut stream, 404, "Not Found", &json!({ "error": "task not found" })).await,
                 };
@@ -3721,5 +3783,40 @@ mod background_hops_tests {
         assert_eq!(seen, Some(3), "깊이 2 의 요청이 시작한 작업의 바깥 호출은 3 이어야 한다");
         // 요청 밖(깊이 없음)에서는 예전처럼 1.
         assert_eq!(tokio::spawn(bounded_in_current_hops(async { outgoing_hops() })).await.unwrap(), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod plan35_tests {
+    use super::*;
+
+    #[test]
+    fn rest_task_queries_cards_and_data_parts_are_read() {
+        let req = list_request_from_target("/tasks?pageSize=2&pageToken=a%2Fb&contextId=c1&status=nonsense");
+        assert_eq!((req.page_size, req.page_token.as_deref(), req.context_id.as_deref()), (Some(2), Some("a/b"), Some("c1")));
+        assert_eq!(req.status, None, "an unreadable value drops only itself");
+        assert_eq!(history_length_from_target("/tasks/t?historyLength=1"), Some(1));
+
+        // 상대 경로는 끝점의 출처에 붙고, 다른 출처의 카드에는 토큰을 보내지 않는다.
+        let (url, tok) = A2aClient::card_request("https://a.example/a2a", "/.well-known/agent-card.json", Some("t"));
+        assert_eq!((url.as_str(), tok), ("https://a.example/.well-known/agent-card.json", Some("t")));
+        let (_, tok) = A2aClient::card_request("https://a.example/a2a", "https://b.example/card", Some("t"));
+        assert_eq!(tok, None);
+
+        let task = Task { artifacts: vec![Artifact { parts: vec![Part::data(json!({ "ok": true }))], ..Default::default() }], ..Default::default() };
+        assert_eq!(task.extract_output_text(), r#"{"ok":true}"#);
+        assert!(!is_retryable_send_error("A2A JSON-RPC read error: operation timed out"), "the remote already has the request");
+    }
+
+    #[test]
+    fn a_full_task_store_drops_finished_tasks_before_running_ones() {
+        let store = A2aTaskStore::new();
+        let user = || Message { role: Role::User, parts: vec![Part::text("x")], ..Default::default() };
+        let running = store.create_task(None, None, user(), None).id;
+        for _ in 0..600 {
+            let done = store.create_task(None, None, user(), None).id;
+            store.update_status(&done, TaskState::Completed, None);
+        }
+        assert!(store.get_task(&running, None).is_some(), "the oldest task is still running");
     }
 }

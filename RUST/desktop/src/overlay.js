@@ -1487,7 +1487,9 @@
             top_p: 0.9,
             max_tokens: 2048,
             context_window: 32768,
-            timeout_sec: 60
+            timeout_sec: 60,
+            // 관리 창과 같이 새 에이전트는 메인 서버를 따른다.
+            inherit_main: true
           },
           system_prompt: ""
         });

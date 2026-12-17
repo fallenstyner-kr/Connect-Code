@@ -234,7 +234,7 @@ pub fn integration_status_specs() -> Vec<ToolSpec> {
 pub fn delegate_task_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         name: "delegate_task".into(),
-        description: "Delegate a task to a sub-agent that works in an isolated git worktree with file and shell tools, and returns its final report. background=true starts it without blocking and returns ids at once. The worktree starts from the last commit: uncommitted workspace changes are not visible to the sub-agent, and a git repository with at least one commit is required. depends_on (background only): task ids (the `taskId` of earlier delegate_task results) that must COMPLETE first — the new task waits for them and fails if one of them failed; with exactly one, it starts from that task's unmerged result. write_scope: files the task will touch (used to detect merge conflicts; it does not restrict the sub-agent). agent_id must be a known agent id or category; otherwise the call is rejected.".into(),
+        description: "Hand off a self-contained code change to a sub-agent that has file and shell tools. It works in an isolated git worktree and returns its final report; bring its result into the workspace with apply_agent_merge. Good for independent changes you can describe completely; start several at once with background=true. background=true starts it without blocking and returns ids at once. The worktree starts from the last commit: uncommitted workspace changes are not visible to the sub-agent, and a git repository with at least one commit is required. depends_on (background only): task ids (the `taskId` of earlier delegate_task results) that must COMPLETE first — the new task waits for them and fails if one of them failed; with exactly one, it starts from that task's unmerged result. write_scope: files the task will touch (used to detect merge conflicts; it does not restrict the sub-agent). agent_id must be a known agent id or category; otherwise the call is rejected.".into(),
         permission: "write-light".into(),
         aliases: vec!["delegateTask".into()],
         required: vec!["title".into(), "prompt".into()],
@@ -3720,17 +3720,68 @@ fn try_read_file_streaming_slice(
 
 /// plan/01 §3.3: `apply_agent_merge` 실행기 — `spawn_blocking` 워커에서 호출되며 `cancel_rx` 가
 /// 켜지면 최대 20초 백그라운드 위임 대기 루프를 즉시 탈출한다.
+/// 병합할 작업 id. 스키마가 알리는 이름은 `taskIds` 다. `task_ids` 도 받는다.
+fn merge_task_ids(input: &Value) -> Vec<String> {
+    input["taskIds"]
+        .as_array()
+        .or_else(|| input["task_ids"].as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+/// 작업 브랜치가 바꾸는 것 중 확인이 필요한 것 — (민감한 파일, 지우는 파일).
+fn agent_branch_risks(cwd: &Path, task_id: &str) -> (Vec<String>, Vec<String>) {
+    let range = format!("HEAD...connect-medit/{task_id}");
+    let out = crate::safe_git::output_within(
+        crate::safe_git::SafeGit::new(cwd).command().args(["diff", "--name-status", "--no-renames", "-z", range.as_str()]),
+        crate::safe_git::GIT_QUICK_TIMEOUT,
+    );
+    let (mut sensitive, mut deleted) = (Vec::new(), Vec::new());
+    let Ok(out) = out else { return (sensitive, deleted) };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split('\0');
+    while let (Some(status), Some(file)) = (parts.next(), parts.next()) {
+        if status == "D" {
+            deleted.push(file.to_string());
+        }
+        if crate::permissions::is_sensitive_write_target(&json!({ "path": file }), cwd) {
+            sensitive.push(file.to_string());
+        }
+    }
+    (sensitive, deleted)
+}
+
+/// `apply_agent_merge` 의 입력에는 파일이 없어 확인 규칙(삭제 · 민감 파일)이 걸리지 않는다 — 병합될 브랜치의 그런
+/// 파일을 권한 판정(과 승인 카드)용 입력에만 채운다.
+pub fn agent_merge_permission_input(input: &Value, cwd: &Path) -> Value {
+    let mut out = input.clone();
+    if !out.is_object() {
+        return out;
+    }
+    let (ids, all) = (merge_task_ids(input), input["all"].as_bool().unwrap_or(false));
+    let (mut sensitive, mut deleted) = (Vec::new(), Vec::new());
+    for t in crate::p18_compact::ParallelAgentTaskStore::load(cwd).list() {
+        if t.status == "completed" && (all || ids.contains(&t.id)) {
+            let (s, d) = agent_branch_risks(cwd, &t.id);
+            sensitive.extend(s);
+            deleted.extend(d);
+        }
+    }
+    if !sensitive.is_empty() {
+        out["paths"] = json!(sensitive);
+    }
+    if !deleted.is_empty() {
+        out["patch"] = json!(deleted.iter().map(|f| format!("--- a/{f}\n+++ /dev/null\n")).collect::<String>());
+    }
+    out
+}
+
 pub fn dispatch_apply_agent_merge_with_cancel(
     input: &Value,
     cwd: &Path,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> ToolOutcome {
-    // 스키마가 알리는 이름은 `taskIds` 다. `task_ids` 도 받는다.
-    let ids: Vec<String> = input["taskIds"]
-        .as_array()
-        .or_else(|| input["task_ids"].as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-        .unwrap_or_default();
+    let ids = merge_task_ids(input);
     let all = input["all"].as_bool().unwrap_or(false);
     if ids.is_empty() && !all {
         return ToolOutcome::err(
@@ -3748,6 +3799,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
             .collect()
     };
     let mut records = load_records(&ids);
+    let at_approval: Vec<String> = records.iter().map(|t| t.id.clone()).collect();
     let mut pending: Vec<String> = Vec::new();
     if !all {
         pending = ids
@@ -3771,6 +3823,17 @@ pub fn dispatch_apply_agent_merge_with_cancel(
             }
         }
     }
+    // 기다리는 동안 끝난 작업은 승인 때 보지 못했다 — 삭제·민감 파일이 있으면 다음 호출(새 확인)로 미룬다.
+    records.retain(|t| {
+        let seen = at_approval.contains(&t.id) || t.status != "completed" || {
+            let (s, d) = agent_branch_risks(cwd, &t.id);
+            s.is_empty() && d.is_empty()
+        };
+        if !seen {
+            pending.push(t.id.clone());
+        }
+        seen
+    });
     // 병합할 것만 고른다 — 이미 들어간 작업·바꾼 것이 없는 작업·브랜치가 사라진 작업은 충돌 판정에 넣지 않는다.
     let in_repo = crate::p13_merge::is_git_repo_in(cwd);
     let mut branches: Vec<crate::p13_merge::BranchChanges> = Vec::new();
@@ -4965,8 +5028,19 @@ async fn delegate_run_with_meta_async(
         }
         None => match settings {
             Some(st) => {
+                let cancelled = cancel_rx.clone();
+                // `oracle` 은 카탈로그가 "읽기 전용 고문" 으로 알리는 에이전트다 — 파일 쓰기·셸을 주지 않는다.
+                let mut read_only = None;
+                if matches!(agent, "oracle" | "readonly-advisor") {
+                    let mut s = st.clone();
+                    s.permission_mode = PermissionMode::ReadOnly;
+                    read_only = Some(s);
+                }
+                let st = read_only.as_ref().unwrap_or(st);
                 let run = crate::agent::run_subagent(st, &wt_dir, objective, cancel_rx);
                 match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+                    // 중지해도 `Ok` 로 돌아온다 — 완료로 적으면 반쯤 한 작업이 병합·후속 작업 대상이 된다.
+                    Ok(Ok(text)) if cancelled.as_ref().is_some_and(|rx| *rx.borrow()) => (false, format!("stopped by the user before finishing. {text}")),
                     Ok(Ok(text)) => (true, text),
                     Ok(Err(e)) => (false, e.to_string()),
                     Err(_) => (false, "delegate worker thread panicked".to_string()),
@@ -7433,6 +7507,59 @@ pub(crate) mod tests {
         assert_eq!(second.result["content"], "hello");
         assert_ne!(second.result["unchanged"], json!(true), "{:?}", second.result);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MA-05: 병합 입력에는 파일이 없지만, 브랜치가 지우는 파일과 민감 파일은 AUTO 에서도 확인을 받아야 한다.
+    #[test]
+    fn merging_a_branch_that_deletes_or_touches_secrets_is_not_auto_approved() {
+        let base = std::env::temp_dir().join(format!("connect-ma05-{}", uuid::Uuid::new_v4().simple()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let _guard = crate::session::TestRootGuard::set(&base.join("data"));
+        let git = |args: &[&str]| {
+            let mut cmd = crate::safe_git::SafeGit::new(&repo).command();
+            cmd.args(crate::multiedit::commit_config_args(&repo)).args(args);
+            cmd.output().expect("git").status.success()
+        };
+        if !git(&["init", "-q"]) {
+            return; // git 이 없는 환경.
+        }
+        std::fs::write(repo.join("gone.txt"), "x\n").unwrap();
+        assert!(git(&["add", "-A"]) && git(&["commit", "-qm", "init"]));
+        let head = |args: &[&str]| assert!(git(args), "{args:?}");
+        head(&["branch", "start"]);
+        head(&["checkout", "-qb", "connect-medit/plain", "start"]);
+        std::fs::write(repo.join("new.txt"), "n\n").unwrap();
+        head(&["add", "-A"]);
+        head(&["commit", "-qm", "plain"]);
+        head(&["checkout", "-qb", "connect-medit/risky", "start"]);
+        std::fs::remove_file(repo.join("gone.txt")).unwrap();
+        std::fs::write(repo.join(".env"), "K=1\n").unwrap();
+        head(&["add", "-A"]);
+        head(&["commit", "-qm", "risky"]);
+        head(&["checkout", "-q", "start"]);
+        for id in ["plain", "risky"] {
+            crate::p18_compact::ParallelAgentTaskStore::update(&repo, |store| {
+                store.add(crate::p18_compact::ParallelAgentTask {
+                    id: id.to_string(),
+                    title: id.to_string(),
+                    objective: id.to_string(),
+                    status: "completed".to_string(),
+                    write_scope: Vec::new(),
+                    changed_paths: Vec::new(),
+                    depends_on: Vec::new(),
+                    blocked_on_deps: Vec::new(),
+                });
+            });
+        }
+        let policy = crate::permissions::PermissionPolicy::new(PermissionMode::WorkspaceWrite, crate::config::RunMode::Auto);
+        let decide = |input: Value| policy.evaluate("apply_agent_merge", "write", &agent_merge_permission_input(&input, &repo), &repo);
+        assert_eq!(decide(json!({ "taskIds": ["plain"] })), crate::permissions::PolicyDecision::Allow);
+        let risky = agent_merge_permission_input(&json!({ "all": true }), &repo);
+        assert_eq!(risky["paths"], json!([".env"]), "{risky}");
+        assert!(risky["patch"].as_str().is_some_and(|p| p.contains("gone.txt")), "{risky}");
+        assert_ne!(decide(json!({ "all": true })), crate::permissions::PolicyDecision::Allow);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// MA-05·06·07·11: 새 폴더는 파일 단위로 판정하고, 병합한 작업은 다시 대상이 아니며, 실패 사유와 막은 파일을 알린다.

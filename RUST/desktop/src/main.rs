@@ -3218,9 +3218,10 @@ fn handle_normal_ipc(
             let srv_val = m["server"].clone();
             let ws_str = ctx_w.workspace.clone();
             let eng_bin = ctx_w.engine_bin.clone();
+            let cfg_file = ctx_w.config_file.clone();
             let proxy_t = proxy_w.clone();
             thread::spawn(move || {
-                let payload = run_engine_agent_manager_cmd(&eng_bin, &ws_str, "test", &srv_val);
+                let payload = run_engine_agent_manager_cmd(&eng_bin, &ws_str, &cfg_file, "test", &srv_val);
                 let wrapped = serde_json::json!({
                     "agentId": agent_id,
                     "requestSeq": req_seq,
@@ -3253,10 +3254,11 @@ fn handle_normal_ipc(
             let req_seq = m.get("requestSeq").cloned().unwrap_or(Value::Null);
             let ws_str = ctx_w.workspace.clone();
             let eng_bin = ctx_w.engine_bin.clone();
+            let cfg_file = ctx_w.config_file.clone();
             let proxy_t = proxy_w.clone();
             let req_val = m.clone();
             thread::spawn(move || {
-                let payload = run_engine_agent_manager_cmd(&eng_bin, &ws_str, "a2a-discover", &req_val);
+                let payload = run_engine_agent_manager_cmd(&eng_bin, &ws_str, &cfg_file, "a2a-discover", &req_val);
                 let wrapped = serde_json::json!({
                     "agentId": agent_id,
                     "requestSeq": req_seq,
@@ -3280,10 +3282,11 @@ fn handle_normal_ipc(
             let req_seq = m.get("requestSeq").cloned().unwrap_or(Value::Null);
             let ws_str = ctx_w.workspace.clone();
             let eng_bin = ctx_w.engine_bin.clone();
+            let cfg_file = ctx_w.config_file.clone();
             let proxy_t = proxy_w.clone();
             let req_val = m.clone();
             thread::spawn(move || {
-                let payload = run_engine_agent_manager_cmd(&eng_bin, &ws_str, "a2a-verify", &req_val);
+                let payload = run_engine_agent_manager_cmd(&eng_bin, &ws_str, &cfg_file, "a2a-verify", &req_val);
                 let recent_tasks = connect_engine::a2a::read_recent_a2a_tasks(25);
                 let wrapped = serde_json::json!({
                     "agentId": agent_id,
@@ -5451,9 +5454,11 @@ fn save_api_key_secret_for(config_file: &str, workspace: &str, profile: Option<&
 }
 
 /// 멀티에이전트 관리 모드 비동기 명령(연결 테스트 · 모델 조회)을 엔진 CLI `ui-agent-manager` 로 위임 실행.
-fn run_engine_agent_manager_cmd(engine_bin: &std::path::Path, workspace: &str, action: &str, payload: &Value) -> Value {
+fn run_engine_agent_manager_cmd(engine_bin: &std::path::Path, workspace: &str, config_file: &str, action: &str, payload: &Value) -> Value {
     let mut cmd = engine_command(engine_bin);
     cmd.arg("ui-agent-manager").arg(action).arg("-").arg("--cwd").arg(workspace);
+    // 실행(`run`)과 같은 설정 파일·화면 언어를 쓴다.
+    cmd.arg("--config").arg(config_file).arg("--host-language").arg(configured_ui_locale(config_file).unwrap_or("ko-KR"));
     // H-6: 응답 없는 에이전트 서버를 검사하면 `wait_with_output()` 이 끝없이 기다려 이 IPC 워커(와 화면의
     // "검사 중…")가 멈췄다. 제한 시간(연결 검증은 서버 응답을 기다리므로 넉넉히 60초)을 두고 초과하면 프로세스 트리를 정리한다.
     const AGENT_MANAGER_TIMEOUT: Duration = Duration::from_secs(60);

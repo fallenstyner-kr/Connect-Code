@@ -3912,3 +3912,54 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 - **P3** — **Z-10** `background.rs`: `BackgroundTaskQueue` 가 시험에서만 쓰이고 패닉 격리가 없다는 것을 주석으로 등재(삭제는 하지 않음). **Z-11** `agent_manager.rs`: Gemini URL 의 모델 id 는 사용자 설정이고 `/` 를 포함한 정상 id 가 있어 인코딩하지 않고 이유를 주석으로 남겼다.
 - **고치지 않은 것**: Z-09 `a2a.rs` REST 분기는 v1.0 본문만 보낸다(주석으로 한계 명시) — v0.3 REST 의 경로·본문 규격을 확인한 뒤에만 `Dialect::V03` 한정으로 구현. `message.taskId` 무시(우리 `Legacy` 클라이언트가 자기 id 를 싣는다) · 스트리밍 미지원(카드가 `streaming:false`) 등 의도된 설계는 plan/33 §5-2.
 - **시험**: 새 시험 — `a2a`: Z-04 경로 범위(REST·JSON-RPC)·Z-05 쪼개진 헤더 끝/431/이어 해석 일치·`task_agent_matches`; `agent_manager`: Z-01 drop 마감·Z-03 재시도 분류(표 + 모의 서버 400/503)·Z-04 작업 표식·Z-06 취소(Legacy 만 전송)·Z-07 부분 출력 유지·m16 시험을 "message/send 1회 + tasks/cancel 1회"로 강화; `agent`: Z-02 설정 따라가기·끄기·시작 실패 1회 알림.
+
+## plan/34 멀티 에이전트 위임 빈도 개선 (2026-12-17)
+
+메인 에이전트가 하위 에이전트에 일을 거의 나누지 않던 것(실행 기록 101건 중 도구를 쓴 72건에서 위임 4건)의 구조적 원인 3가지를 고쳤다. 계획: `plan/34-멀티에이전트-위임빈도-개선계획.md`.
+
+- **P1** `agent_manager.rs`: `call_sub_agent` 하위 에이전트가 작업 폴더를 읽지 못해 메인이 파일 내용을 `context_summary` 에 옮겨 적어야 했다 → 메인에서 부른 로컬 · OpenAI 호환 하위 에이전트에 읽기 전용 도구 `read_file`·`list_dir`·`glob`·`grep` 을 준다(`sub_agent_reads_workspace`·`workspace_read_tool_defs`·`run_workspace_read_tool`). 작업 폴더 밖(`permissions::reads_outside`)과 민감 경로·사용자 폴더 상태 파일(`permissions::is_sensitive_write_target`)은 거절, 결과는 20,000자에서 자른다. 로컬 A2A 서버로 들어온 외부 요청(`A2A_HTTP_STAGE`)에는 주지 않는다. 읽기 도구가 있으면 도구 라운드 4 → 10. 계획·읽기 전용 모드에서도 읽기 도구는 주고 MCP 만 뺀다(그 전엔 도구를 하나도 주지 않았다). 읽기 도구는 부작용이 없어 Z-03 재시도 판정(`tools_ran`)에 넣지 않는다.
+- **P2** `build_auto_routing_tool_def`: "Call only when needed" 만 있던 설명을 언제 위임하는지(독립된 부분의 같은 턴 병렬 호출·수정 뒤 검토/검증·큰 변경 전 설계·역할이 맞는 일)와 병렬 상한(`max_parallel_sub_agents`), 하지 말 경우(한 줄 수정·한 번 조회)로 바꿨다. 파일을 읽는 에이전트는 목록에 `[reads files]`. 새 설치의 기본 메인 프롬프트(`skill_agents::default_main_orchestrator_prompt`)도 같은 기준으로 — **이미 저장된 설정은 바꾸지 않는다.**
+- **P3** `tools.rs` `delegate_task` 설명 첫머리에 언제 쓰는지(완결된 코드 변경을 격리 워크트리에서, 결과는 `apply_agent_merge`)를 적고, `call_sub_agent` 설명의 "delegate_task 말고 이걸 쓰라"를 "파일을 고치게 하려면 agent_id 없이 delegate_task"로 바꿨다. `route_delegate_call`(새 진입점, `agent.rs` 두 곳이 쓴다): `write_scope` 를 적은 `delegate_task` 가 메인 서버를 그대로 쓰는(`inherit_main`) 등록 에이전트를 가리키고 커밋 있는 git 이면 `call_sub_agent` 로 바꾸지 않고 `agent_id` 만 떼어 워크트리에서 실행한다. 자기 서버를 지정한 에이전트·git 이 아닌 폴더는 예전처럼 바꾼다.
+- **동작 변화**: 로컬 하위 에이전트 요청에 `tools` 가 실린다(같은 OpenAI 호환 서버 — 메인도 도구를 싣는다). 하위 에이전트가 `grep` 으로 작업 폴더 안 파일 내용을 볼 수 있는 범위는 메인 에이전트와 같다.
+- **시험**: `p34_local_sub_agent_reads_workspace_files_but_not_outside_or_secrets`·`p34_external_a2a_requests_get_no_workspace_tools`·`p34_only_local_openai_compatible_agents_read_the_workspace`·`p34_a_delegation_with_a_write_scope_stays_in_the_worktree_when_it_can`·`p34_the_sub_agent_tool_says_when_to_delegate`. 기존 `plan_and_read_only_runs_give_sub_agents_no_mcp_tools` 는 "MCP 도구 없음 + 읽기 도구 있음"으로, `d6_…round_limit…` 은 MCP 전용 한도를 보도록 외부 A2A 단계로 바꿨다.
+- **하지 않은 것**: 메인 스킬과 겹치는 스킬 에이전트 16개의 기본값, 위임 실패 사유의 실행 기록 누락, 사용자 정의 에이전트의 60초 시간 제한 — 승인 범위 밖.
+
+## 애드온 훅 읽기 수정 (2026-12-17)
+
+- **증상**: 실행마다 "지원하지 않는 훅 이벤트라 실행되지 않습니다: AfterTool, BeforeAgent, BeforeTool, PreCompress" 안내. 원인은 등록 애드온 claude-context-mode — 기본 위치 `hooks/hooks.json` 이 Gemini CLI 용 파일이고, Claude Code 용 훅은 `.claude-plugin/plugin.json` 의 `"hooks": "./hooks/claude-code.json"`(경로 글자)로 지정돼 있다.
+- **결함**: `hooks.rs::collect_settings_hooks` 가 매니페스트의 `hooks` 를 객체일 때만 읽어, 경로로 지정한 플러그인의 훅이 **하나도 실행되지 않았다.** 다른 도구용 기본 파일의 이벤트는 매번 안내로 떴다.
+- **수정**: 플러그인 매니페스트의 `hooks` 를 Claude Code 규칙대로 읽는다 — 파일 경로 · 이벤트 객체 · 둘을 섞은 배열, 기본 `hooks/hooks.json` 과 **함께**(대체하지 않음, 같은 훅은 한 번만). 경로는 플러그인 폴더 기준이고 폴더 밖을 가리키면 읽지 않고 경고한다. 플러그인 훅 중 이 앱이 실행하지 않는 이벤트(`BeforeTool`·`PostToolUseFailure` 등)는 담지 않는다(`RUNNABLE_EVENTS`) — 사용자·작업 폴더 훅 파일의 모르는 이벤트는 예전처럼 안내한다(오타 확인용).
+- **동작 변화**: 경로로 훅을 지정한 애드온의 훅이 이제 실제로 읽힌다. 훅은 승인 없이 실행되는 항목이라(`ExecKind::runs_without_approval`, 2026-12-16 사용자 결정 — 설치·등록이 곧 승인) **등록만 해 둔 애드온의 훅이 다음 실행부터 바로 돈다.** 실측(격리 환경 CLI): `sessionStart` 에서 claude-context-mode 의 `node hook.mjs` 실행 확인, 안내 문구는 사라짐.
+- **시험**: `plugin_manifest_hook_paths_are_loaded_and_foreign_events_are_dropped`(경로·배열·객체, 폴더 밖 거절, 사용자 파일 안내 유지).
+
+
+## plan/35 멀티 에이전트 · A2A · 하위 에이전트 권한 점검 MA-01~MA-20 대조와 수정 (2026-12-17)
+
+보고서(`plan/35`)를 소스와 하나씩 대조했다. **전부가 결함은 아니었다.**
+
+- **고침**
+  - **MA-02** `agent.rs`: 하위 에이전트가 `bash git status` 판정 하나로 네트워크 도구까지 쓰던 것(RUN 의 `run.confirmCritical` 우회) → `sub_agent_refused`(셸이 되는 실행이면서 그 호출도 카드 없이 허용될 때만 — 예전보다 느슨해지지 않는다). 하위 에이전트 차단 목록에 `worker_task_stop`·`background_cancel`·`brain_write`·`image_generate`(등록되지 않아 `write` 로 취급되던 외부 API 호출).
+  - **MA-03** `agent_manager.rs::run_workspace_read_tool`: 경로를 안 준 `grep` 이 `.env`·키 파일의 줄을 돌려주던 것 → 일치 결과마다 `is_sensitive_write_target`. **plan/34 항목의 "민감 경로는 거절" 은 직접 지정한 경로에만 맞았다.**
+  - **MA-04(일부)** `tools.rs`: 카탈로그가 "읽기 전용 고문"이라고 알리는 `oracle`(`readonly-advisor`)은 `delegate_task` 에서 읽기 전용 권한으로 돈다.
+  - **MA-05** `tools.rs`·`agent.rs`: `apply_agent_merge` 는 입력에 파일이 없어 AUTO 가 삭제·`.env` 변경을 확인 없이 병합하던 것 → 병합 후보 브랜치의 `git diff --name-status` 에서 삭제·민감 파일을 뽑아 **권한 판정·승인 카드용 입력에만** 채운다(`agent_merge_permission_input`). 승인 뒤 20초 대기 중에 끝난 작업에 그런 파일이 있으면 `pending` 으로 미뤄 다음 호출에서 확인받는다.
+  - **MA-06** `agent_manager.rs::remote_bearer`: 하위 에이전트의 자기 서버 키가 다른 호스트의 A2A 끝점으로 나가던 것 → 끝점이 그 서버(스킴·호스트·포트)일 때만. `a2a.rs`: 끝점과 다른 출처의 카드 주소에는 Bearer 를 보내지 않는다.
+  - **MA-08** `agent.rs`: 하위 에이전트가 전역 스킬 MCP 관리자에 `sync_from_index` 를 불러, 워크트리에 없는(커밋 안 한) 스킬의 서버를 종료하던 것 → 떠 있지 않은 스킬만 등록.
+  - **MA-09** `tools.rs`: 중지한 `delegate_task` 가 `completed` 로 기록돼 병합 대상이 되던 것 → `failed`(작업 내용은 브랜치에 남는다).
+  - **MA-10** `overlay_agent_manager.js::closeOpenRuns`: 중지 뒤 툴바 칩이 "실행 중"으로 남던 것.
+  - **MA-11** `agent_manager.rs`: 도구를 실행한 뒤의 HTTP 400/500 에서 이미지 없이 처음부터 다시 불러 부작용이 두 번 나던 것.
+  - **MA-13①** `desktop/main.rs`: 에이전트 관리 명령에 `--config`·`--host-language` 전달.
+  - **MA-14(일부)** `agent.rs`: PARALLEL/POST_PROCESS 병합이 도구 호출 앞 문장을 이력에 두 번 남기던 것. `overlay.js`: 설정 패널 "+ 에이전트 추가"에 `inherit_main: true`.
+  - **MA-15** `a2a.rs`: REST `GET …/tasks` 가 `pageToken` 등 쿼리를 버려 상대가 첫 쪽만 끝없이 받던 것(`historyLength` 도 반영).
+  - **MA-16** 응답 본문 읽기 실패(시간 초과·크기 초과)를 다시 보내 작업이 중복되던 것 — 재시도하지 않고 원격 취소를 시도한다.
+  - **MA-18** 작업 저장소 500건 초과 시 실행 중인 작업(과 취소 채널)을 버리던 것 → 끝난 작업부터.
+  - **MA-19** 상대 경로 카드 주소(`/.well-known/…`)는 끝점 출처에 붙이고, 경로까지 적은 카드 주소에 well-known 을 덧붙이지 않는다(`discover_card_at`). 로컬 에이전트는 카드 주소 칸이 있어도 로컬 카드. 협상 캐시 키에 토큰 지문.
+  - **MA-20** 글이 없는 `data` 파트를 JSON 문자열로 읽는다.
+- **고치지 않음**
+  - **MA-01** 오탐 — 하위 에이전트의 모든 도구 경로가 `execute_with_options` 를 거치고 거기서 `exec_gate` 를 검사한다.
+  - **MA-07** 정책 결정 필요 — 읽기 전용·계획 모드에서도 사용자가 등록·활성화한 `a2a_remote` 에이전트는 호출된다.
+  - **MA-12** 의도된 두 단계 스위치(전역 + 에이전트별, 기존 시험이 고정).
+  - **MA-13②** 오탐 — 관리 창이 메인 서버를 대입해 보낸다. **MA-14②** `save_agents_config_for` 가 정규화 뒤 다시 검증하고 삭제 기록은 저장마다 다시 계산한다. 개별 `a2a.enabled` 화면 토글은 새 기능.
+  - **MA-17** 재현 경로 없음 — 같은 포트로 살아 있는 서버는 다시 띄우지 않고 값만 바꾼다.
+- **동작 변화**: 원격 에이전트의 토큰을 서버 탭 키 칸에 넣었고 서버 주소가 끝점과 다르면 이제 보내지 않는다(A2A 탭의 인증 칸에 적어야 한다). 카드 주소 칸에 경로가 있는 "기준 URL"을 적었다면 그 주소를 그대로 받는다. RUN 모드의 하위 에이전트는 네트워크 도구를 거절한다. 삭제·민감 파일이 든 병합은 AUTO 에서도 묻고, 터미널 없는 CLI 는 거절한다(삭제만 있는 병합은 `--yes` 로 통과).
+- **시험**: `a2a::plan35_tests`(2) · `agent::plan35_tests` · `tools::…merging_a_branch_that_deletes_or_touches_secrets_is_not_auto_approved` · `p34_local_sub_agent_reads_…` 에 경로 없는 `grep` 추가 · `the_main_model_key_is_never_sent_to_a_remote_agent` 갱신.
+- **검증(1.3.9)**: `cargo test --workspace` 1,749 통과 / 1 실패(`mcp` 시간 제한 시험 — 바꾸지 않은 코드, 단독 3/3 통과) · release 하네스 58/58 · `dist/` 실행 파일 + 모의 모델(격리): CLI 5항목(민감 파일 병합 거절·일반 병합, 하위 에이전트 `grep` 의 `.env` 차단) · 데스크톱 8항목(중지 뒤 칩, 연결 테스트·Card 탐색·A2A 확인, "+ 에이전트 추가"의 `inherit_main`) 통과. 실제 모델·외부 A2A 서버는 확인하지 않았다.

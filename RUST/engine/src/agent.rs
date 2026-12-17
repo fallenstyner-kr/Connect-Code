@@ -2888,13 +2888,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
             if let Some(cfg) = &am_cfg {
                 for tc in turn.tool_calls.iter_mut() {
-                    if let Some(input) = crate::agent_manager::delegate_as_sub_agent_call(cfg, &tc.name, &tc.input) {
-                        tc.name = "call_sub_agent".to_string();
-                        tc.input = input;
-                    }
-                    if tc.name == "call_sub_agent" {
-                        crate::agent_manager::fill_sub_agent_objective(&mut tc.input);
-                    }
+                    crate::agent_manager::route_delegate_call(cfg, &mut tc.name, &mut tc.input, &cwd);
                 }
             }
 
@@ -3235,12 +3229,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     };
                     // 지연 도구 브리지로 부른 `delegate_task` 도 같은 규칙을 따른다.
                     let bridged_tc = bridged_tc.map(|mut tc| {
-                        if let Some(input) = am_cfg.as_ref().and_then(|cfg| crate::agent_manager::delegate_as_sub_agent_call(cfg, &tc.name, &tc.input)) {
-                            tc.name = "call_sub_agent".to_string();
-                            tc.input = input;
-                        }
-                        if tc.name == "call_sub_agent" {
-                            crate::agent_manager::fill_sub_agent_objective(&mut tc.input);
+                        if let Some(cfg) = am_cfg.as_ref() {
+                            crate::agent_manager::route_delegate_call(cfg, &mut tc.name, &mut tc.input, &cwd);
                         }
                         tc
                     });
@@ -4839,7 +4829,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 renderer.event(&json!({ "type": "text-delta", "text": suffix }));
                 turn_text.push_str(&suffix);
                 if let Some(last_msg) = history.last_mut().filter(|m| m["role"] == "assistant") {
-                    last_msg["content"] = json!(turn_text);
+                    // `turn_text` 는 도구 호출 앞 문장까지 모은 것이라 통째로 넣으면 이력에 두 번 남는다.
+                    let merged = format!("{}{suffix}", last_msg["content"].as_str().unwrap_or(""));
+                    last_msg["content"] = json!(merged);
                 }
             }
             // REL-M05: PARALLEL / POST_PROCESS 도중 사용자가 중지했으면 "오케스트레이션 완료"나
@@ -7158,6 +7150,14 @@ async fn check_permission_with_note(
     cancel_tx: &tokio::sync::watch::Sender<bool>,
     note_out: &mut Option<String>,
 ) -> anyhow::Result<PermissionDecision> {
+    // `apply_agent_merge` 는 입력에 파일이 없다 — 병합될 삭제·민감 파일을 채워야 확인 규칙이 걸린다.
+    let merge_input;
+    let input = if tools::normalize_tool_name(&tc.name) == "apply_agent_merge" {
+        merge_input = tools::agent_merge_permission_input(input, cwd);
+        &merge_input
+    } else {
+        input
+    };
     *note_out = None;
     // 권한 정책 — 원본 `PermissionPolicy`(민감 경로 · critical 분류 · 비대화형 · `--yes`).
     let policy = crate::permissions::PermissionPolicy::new_with(
@@ -8340,6 +8340,8 @@ fn disabled_in_sub_agent(name: &str) -> bool {
     matches!(
         tools::normalize_tool_name(name).as_str(),
         "delegate_task" | "ask_user_question" | "worker_task" | "apply_agent_merge"
+            // 다른 작업자의 중지, 워크트리 밖 공용 기억 쓰기, 등록되지 않은 채 실행되는 외부 API 호출.
+            | "worker_task_stop" | "background_cancel" | "brain_write" | "image_generate"
     )
 }
 
@@ -8368,6 +8370,13 @@ pub(crate) fn runs_without_a_card(settings: &Settings, cwd: &Path, tool: &str, p
 /// 하위 에이전트가 승인 없이는 못 하는 호출 — 미리 실행과 본 실행이 같은 판정을 쓴다.
 fn sub_agent_needs_approval(spec_perm: &str, name: &str) -> bool {
     matches!(spec_perm, "execute" | "mcp" | "network") || tools::normalize_tool_name(name).starts_with("skill_mcp_")
+}
+
+/// 승인이 필요한 종류는 셸을 돌릴 수 있는 실행이면서 **그 호출 자체도** 카드 없이 허용될 때만 — 셸이 된다고 네트워크
+/// 도구까지 되는 것은 아니다(RUN 의 `run.confirmCritical`).
+fn sub_agent_refused(settings: &Settings, cwd: &Path, shell_allowed: bool, spec_perm: &str, name: &str, input: &Value) -> bool {
+    sub_agent_needs_approval(spec_perm, name)
+        && !(shell_allowed && runs_without_a_card(settings, cwd, name, spec_perm, input))
 }
 
 /// 하위 에이전트의 도구 훅. 승인할 화면이 없어 이미 승인됐거나 승인이 필요 없는 훅만 돌리고,
@@ -8591,7 +8600,7 @@ pub async fn run_subagent(
                         .get(&tc.name)
                         .map(|s| s.permission.as_str())
                         .unwrap_or("write");
-                    if (sub_agent_needs_approval(spec_perm, &tc.name) && !shell_allowed)
+                    if sub_agent_refused(settings, cwd, shell_allowed, spec_perm, &tc.name, &tc.input)
                         || policy.evaluate(&tc.name, spec_perm, &tc.input, cwd) != crate::permissions::PolicyDecision::Allow
                     {
                         continue;
@@ -8694,7 +8703,7 @@ pub async fn run_subagent(
                 if *cancel_rx.borrow() {
                     break;
                 }
-                if sub_agent_needs_approval(spec_perm, &tc.name) && !shell_allowed {
+                if sub_agent_refused(settings, cwd, shell_allowed, spec_perm, &tc.name, &tc.input) {
                     history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -8753,9 +8762,10 @@ pub async fn run_subagent(
                                 } else {
                                     let index = tools::build_active_skill_index_cached(cwd, Some(settings));
                                     {
+                                        // `sync_from_index` 는 부르지 않는다 — 워크트리에는 커밋하지 않은 스킬이 없어, 부모가 띄운
+                                        // 서버를 "사라진 스킬" 로 보고 종료한다. 떠 있는 서버는 건드리지 않는다.
                                         let mut mgr = crate::p15_mcp_skill::shared_manager().lock().unwrap_or_else(|e| e.into_inner());
-                                        mgr.sync_from_index(&index);
-                                        if normalized_tool == "skill_mcp_start" {
+                                        if normalized_tool == "skill_mcp_start" && !mgr.is_running(&skill) {
                                             if let Some(config) = index.list().iter().find(|r| r.name == skill).and_then(|r| r.model_mcp().cloned()) {
                                                 mgr.register(&skill, config);
                                             }
@@ -8772,7 +8782,10 @@ pub async fn run_subagent(
                                             !crate::exec_gate::is_approved(cwd, item)
                                                 && (project == cwd || !crate::exec_gate::is_approved(&project, item))
                                         });
-                                    if let Some(item) = refused {
+                                    // 꺼졌거나 모델이 부를 수 없는 스킬은 등록이 남아 있어도 쓰지 않는다.
+                                    if !index.list().iter().any(|r| r.name == skill && r.model_mcp().is_some()) {
+                                        tools::ToolOutcome::err(format!("no MCP server for skill '{skill}'"), json!({}))
+                                    } else if let Some(item) = refused {
                                         tools::ToolOutcome::err(crate::exec_gate::refusal(&item), json!({}))
                                     } else if normalized_tool == "skill_mcp_start" {
                                         match crate::p15_mcp_skill::start_cancellable(&skill, cwd, &cancel_rx).await {
@@ -13726,5 +13739,27 @@ mod about_to_run_tests {
         queue.enqueue_front_ids("new", QueuedPromptMode::Queue, None, false, Vec::new());
         queue.take_matching(|p| held.contains(&p.id));
         assert_eq!(queue.pending().iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["new"]);
+    }
+}
+
+#[cfg(test)]
+mod plan35_tests {
+    use super::*;
+
+    /// MA-02: `bash git status` 가 카드 없이 된다고 RUN 의 네트워크 도구까지 되는 것은 아니다.
+    #[test]
+    fn a_sub_agent_checks_each_call_not_only_the_shell() {
+        let cwd = std::env::temp_dir();
+        let mut settings = Settings::default();
+        settings.mode = crate::config::RunMode::Run;
+        assert!(shell_runs_without_a_card(&settings, &cwd));
+        let url = json!({ "url": "https://example.com" });
+        assert!(sub_agent_refused(&settings, &cwd, true, "network", "web_fetch", &url));
+        settings.mode = crate::config::RunMode::Auto;
+        assert!(!sub_agent_refused(&settings, &cwd, true, "network", "web_fetch", &url));
+        assert!(sub_agent_refused(&settings, &cwd, false, "network", "web_fetch", &url), "never looser than before");
+        for name in ["worker_task_stop", "background_cancel", "brain_write", "image_generate"] {
+            assert!(disabled_in_sub_agent(name), "{name}");
+        }
     }
 }

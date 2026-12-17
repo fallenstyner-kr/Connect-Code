@@ -1112,16 +1112,13 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             let v: serde_json::Value = serde_json::from_str(&raw)
                 .map_err(|e| anyhow::anyhow!("a2a-discover JSON 파싱 실패: {e}"))?;
             let card_ov = v["agentCardUrl"].as_str().unwrap_or("").trim();
-            let endpoint = if card_ov.is_empty() {
-                v["endpointUrl"].as_str().unwrap_or("")
-            } else {
-                card_ov
-            };
             let auth_ref = v["authRef"].as_str().unwrap_or("");
             let bearer = agent_manager::resolve_api_key(auth_ref, &cwd);
             let timeout = v["timeoutSec"].as_u64().unwrap_or(15);
             // 끝점이 비어 있는 로컬 A2A 에이전트는 설정에서 합성한 Card 를 보인다(원격 탐색 대상이 아니다).
-            let local = if endpoint.trim().is_empty() {
+            // 카드 주소 칸에 값이 있어도 로컬이면 마찬가지다(`a2a_remote` 는 함수가 `None` 을 돌려준다).
+            let endpoint = v["endpointUrl"].as_str().unwrap_or("").trim();
+            let local = if endpoint.is_empty() {
                 v["agentId"].as_str().and_then(|id| {
                     // D-11(plan/14): 관리 창이 지금 편집 중인 설정(`config`)을 함께 보내면 저장 전의 에이전트도 탐색된다.
                     let inline = v["config"]
@@ -1137,7 +1134,7 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             let res = match local {
                 Some(res) => res,
                 None => {
-                    connect_engine::a2a::A2aClient::discover_agent_card(endpoint, bearer.as_deref(), timeout).await
+                    connect_engine::a2a::A2aClient::discover_card_at(endpoint, card_ov, bearer.as_deref(), timeout).await
                 }
             };
             println!(

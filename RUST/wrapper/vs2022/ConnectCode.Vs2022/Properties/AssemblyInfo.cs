@@ -4,6 +4,6 @@ using System.Reflection;
 // 아래 세 값은 `node scripts/sync-version.mjs` 가 package.json 의 version 에 맞춘다(매니페스트 · ConnectCodePackage.cs 와 같은 줄). 손으로 고치지 않는다.
 [assembly: AssemblyTitle("Connect Code for Visual Studio 2022")]
 [assembly: AssemblyProduct("Connect Code")]
-[assembly: AssemblyVersion("1.3.8.0")]
-[assembly: AssemblyFileVersion("1.3.8.0")]
-[assembly: AssemblyInformationalVersion("1.3.8")]
+[assembly: AssemblyVersion("1.3.9.0")]
+[assembly: AssemblyFileVersion("1.3.9.0")]
+[assembly: AssemblyInformationalVersion("1.3.9")]

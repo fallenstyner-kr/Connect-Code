@@ -23,6 +23,8 @@ pub const POST_TOOL_USE: &str = "postToolUse";
 pub const SESSION_START: &str = "sessionStart";
 pub const STOP: &str = "stop";
 pub const SESSION_END: &str = "sessionEnd";
+/// 이 앱이 실행하는 이벤트 전부 — 그 밖의 이벤트는 사용자 훅 파일이면 안내만 하고, 플러그인이면 담지 않는다.
+const RUNNABLE_EVENTS: [&str; 6] = [USER_PROMPT_SUBMIT, PRE_TOOL_USE, POST_TOOL_USE, SESSION_START, STOP, SESSION_END];
 
 /// 훅 하나의 기본 제한 시간과, 훅 정의로 늘릴 수 있는 상한(초).
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -260,17 +262,40 @@ impl HookExecutor {
             return;
         };
         let mut found = Vec::new();
+        let mut files: Vec<String> = Vec::new();
         let raw = raw.trim_start_matches('\u{feff}');
         match serde_json::from_str::<Value>(raw) {
-            Ok(v) => {
-                if let Some(h) = v.get("hooks") {
-                    Self::parse_claude_hook_map(h, &mut found);
+            Ok(v) => match (v.get("hooks"), plugin_root) {
+                // 플러그인 매니페스트의 `hooks` 는 파일 경로 · 이벤트 객체 · 둘을 섞은 배열이다(Claude Code 규칙).
+                // 예전엔 객체만 읽어, 경로로 적은 플러그인(`"./hooks/claude-code.json"`)의 훅이 하나도 실행되지 않았다.
+                (Some(h), Some(_)) => {
+                    for item in h.as_array().map(|a| a.iter().collect()).unwrap_or_else(|| vec![h]) {
+                        match item {
+                            Value::String(file) => files.push(file.clone()),
+                            other => Self::parse_claude_hook_map(other, &mut found),
+                        }
+                    }
                 }
-            }
+                (Some(h), None) => Self::parse_claude_hook_map(h, &mut found),
+                (None, _) => {}
+            },
             Err(_) if raw.trim().is_empty() => {}
             Err(e) => self.parse_errors.push(format!("{}: {e}", path.to_string_lossy().replace('\\', "/"))),
         }
         self.adopt(found, path, origin, plugin_root);
+        let Some(root) = plugin_root else { return };
+        // 기본 `hooks/hooks.json` 을 대체하지 않고 함께 읽는다 — 같은 훅은 `adopt` 가 한 번만 담는다.
+        for file in files {
+            let target = root.join(file.trim_start_matches("./"));
+            if !crate::workspace_guard::is_within_workspace(root, &target) {
+                self.parse_errors.push(format!(
+                    "{}: hooks path outside the plugin folder is ignored: {file}",
+                    path.to_string_lossy().replace('\\', "/")
+                ));
+                continue;
+            }
+            self.collect_hooks_file(&target, origin, Some(root));
+        }
     }
 
     /// 출처를 붙여 담는다. 같은 (이벤트 · matcher · 명령)은 한 번만 실행한다.
@@ -289,6 +314,11 @@ impl HookExecutor {
                 part == ".claude" || part == ".claude-plugin"
             }) || plugin_root.is_some_and(|root| root.join(".claude-plugin").is_dir());
             hook.event = canonical_event(&hook.event).to_string();
+            // 플러그인은 여러 도구용 훅 파일을 함께 싣는다(예: Gemini CLI 의 `BeforeTool`). 이 앱이 실행하지 않는
+            // 이벤트는 담지 않는다 — 실행되지 않는 건 같고, 사용자가 고칠 수 없는 안내만 매번 뜨던 것을 없앤다.
+            if plugin_root.is_some() && !RUNNABLE_EVENTS.contains(&hook.event.as_str()) {
+                continue;
+            }
             hook.origin = origin;
             hook.source = path.to_string_lossy().replace('\\', "/");
             let known = self.hooks.iter().any(|h| {
@@ -337,10 +367,10 @@ impl HookExecutor {
         HookExecutor { hooks, parse_errors: Vec::new() }
     }
 
-    /// 설정에는 있지만 이 앱이 실행하지 않는 이벤트(`PreCompact`·`Notification` 등) — 경고 표시용.
+    /// 사용자 · 작업 폴더 훅 파일에는 있지만 이 앱이 실행하지 않는 이벤트(`PreCompact`·`Notification` 등) — 경고 표시용.
+    /// 플러그인 훅은 담을 때 걸러져 여기 나오지 않는다(`adopt`).
     pub fn unsupported_events(&self) -> Vec<&str> {
-        const KNOWN: [&str; 6] = [USER_PROMPT_SUBMIT, PRE_TOOL_USE, POST_TOOL_USE, SESSION_START, STOP, SESSION_END];
-        let mut events: Vec<&str> = self.hooks.iter().map(|h| h.event.as_str()).filter(|e| !KNOWN.contains(e)).collect();
+        let mut events: Vec<&str> = self.hooks.iter().map(|h| h.event.as_str()).filter(|e| !RUNNABLE_EVENTS.contains(e)).collect();
         events.sort_unstable();
         events.dedup();
         events
@@ -1893,6 +1923,64 @@ mod tests {
         assert_eq!(seen["tool_name"], "Write", "{seen}");
         assert_eq!(seen["hook_event_name"], "PreToolUse");
         assert!(seen["tool_input"]["file_path"].as_str().unwrap().ends_with("a.txt"), "{seen}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 플러그인 매니페스트의 `hooks` 가 파일 경로(·배열)면 그 파일을 함께 읽고, 기본 `hooks/hooks.json` 에 든
+    /// 다른 도구용 이벤트(Gemini CLI 의 `BeforeTool` 등)는 담지 않아 안내도 뜨지 않는다. 플러그인 밖 경로는 거절한다.
+    #[test]
+    fn plugin_manifest_hook_paths_are_loaded_and_foreign_events_are_dropped() {
+        let dir = std::env::temp_dir().join(format!("cc-hook-manifest-{}", uuid::Uuid::new_v4().simple()));
+        let plugin = dir.join("plug");
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+        // claude-context-mode 와 같은 배치: 기본 파일은 Gemini 용, 매니페스트가 Claude Code 용 파일을 가리킨다.
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            json!({ "hooks": { "BeforeTool": [{ "hooks": [{ "command": "gemini-before" }] }], "PreCompress": [{ "hooks": [{ "command": "gemini-compress" }] }] } }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("claude-code.json"),
+            json!({ "hooks": {
+                "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "command": "claude-pre" }] }],
+                "SessionStart": [{ "hooks": [{ "command": "claude-start" }] }],
+            } })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(plugin.join("extra.json"), json!({ "hooks": { "Stop": [{ "hooks": [{ "command": "extra-stop" }] }] } }).to_string()).unwrap();
+        std::fs::write(dir.join("evil.json"), json!({ "hooks": { "Stop": [{ "hooks": [{ "command": "evil" }] }] } }).to_string()).unwrap();
+        let manifest = |hooks: Value| {
+            std::fs::write(plugin.join(".claude-plugin").join("plugin.json"), json!({ "name": "p", "hooks": hooks }).to_string()).unwrap();
+            let mut ex = HookExecutor::new(Vec::new());
+            ex.collect_plugin_dir(&plugin, HookOrigin::User);
+            ex
+        };
+        let commands = |ex: &HookExecutor| ex.hooks.iter().map(|h| (h.event.clone(), h.command.clone())).collect::<Vec<_>>();
+
+        let ex = manifest(json!("./hooks/claude-code.json"));
+        assert_eq!(
+            commands(&ex),
+            vec![(PRE_TOOL_USE.to_string(), "claude-pre".to_string()), (SESSION_START.to_string(), "claude-start".to_string())]
+        );
+        assert!(ex.unsupported_events().is_empty(), "{:?}", ex.unsupported_events());
+        assert!(ex.hooks.iter().all(|h| h.claude_format && h.origin == HookOrigin::User));
+
+        // 배열: 경로 · 이벤트 객체를 섞을 수 있고, 플러그인 밖을 가리키는 경로는 읽지 않고 알린다.
+        let ex = manifest(json!(["./extra.json", "../evil.json", { "UserPromptSubmit": [{ "hooks": [{ "command": "inline" }] }] }]));
+        let got = commands(&ex);
+        assert!(got.contains(&(STOP.to_string(), "extra-stop".to_string())), "{got:?}");
+        assert!(got.contains(&(USER_PROMPT_SUBMIT.to_string(), "inline".to_string())), "{got:?}");
+        assert!(!got.iter().any(|(_, c)| c == "evil"), "{got:?}");
+        assert!(ex.parse_errors().iter().any(|e| e.contains("outside the plugin folder")), "{:?}", ex.parse_errors());
+
+        // 사용자 훅 파일의 모르는 이벤트는 예전처럼 안내한다(오타를 알 수 있게).
+        let mut user = HookExecutor::new(Vec::new());
+        user.collect_hooks_file(&dir.join("evil.json"), HookOrigin::User, None);
+        std::fs::write(dir.join("user.json"), json!({ "hooks": { "PreCompact": [{ "hooks": [{ "command": "x" }] }] } }).to_string()).unwrap();
+        user.collect_hooks_file(&dir.join("user.json"), HookOrigin::User, None);
+        assert_eq!(user.unsupported_events(), vec!["PreCompact"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

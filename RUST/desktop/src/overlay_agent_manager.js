@@ -1702,6 +1702,15 @@
       if (r.status === "running") { r.status = "cancelled"; r.elapsedMs = Date.now() - r.startedAt; changed = true; }
     });
     if (changed) updateRunsPanel();
+    // 중지·조기 종료에는 'done' 상태도 오지 않는다 — 툴바 칩과 그래프의 running 을 함께 닫는다.
+    var stuck = false;
+    Object.keys(state.nodeStatus).forEach(function (id) {
+      if (state.nodeStatus[id].status === "running") { state.nodeStatus[id].status = "idle"; stuck = true; }
+    });
+    if (stuck) {
+      updateLiveStatusChip();
+      if (state.open) render();
+    }
   }
 
   function runSection(title, text, cls) {
