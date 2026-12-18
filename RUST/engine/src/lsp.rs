@@ -693,7 +693,8 @@ pub fn lsp_query(input: &Value, cwd: &Path) -> ToolResult {
         "diagnostics" => lsp_diagnostics(input, cwd),
         "definition" => lsp_goto_definition(input, cwd),
         "references" => lsp_find_references(input, cwd),
-        "rename" => lsp_rename(input, cwd, None),
+        // `lsp_query` 는 읽기 도구다(승인 · 읽기 전용 검사 · 되돌리기 없이 실행된다) — 파일을 쓰는 rename 은 `lsp_rename` 만.
+        "rename" => Err("lsp_query is read-only: use the lsp_rename tool to rename".to_string()),
         "prepareRename" => lsp_prepare_rename(input, cwd),
         "symbols" => lsp_symbols(input, cwd),
         other => Err(format!("unknown lsp action: {other}")),
@@ -1113,6 +1114,9 @@ while ($true) {
         let r = lsp_query(&json!({ "action": "bogus" }), &cwd);
         assert!(!r.ok);
         assert!(r.message.contains("unknown lsp action"));
+        // 읽기 도구로는 파일을 고칠 수 없다(plan/36 N-01) — 언어 서버를 부르기 전에 거절한다.
+        let r = lsp_query(&json!({ "action": "rename", "path": "nope.rs", "newName": "x" }), &cwd);
+        assert!(!r.ok && r.message.contains("lsp_rename"), "{}", r.message);
         let _ = std::fs::remove_dir_all(&cwd);
     }
 

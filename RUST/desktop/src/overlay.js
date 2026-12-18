@@ -818,6 +818,7 @@
       { cat: "visibility", key: "outputVisibility.hideNonEssentialTasks", type: "boolean", title: ko ? "비핵심 작업 카드 숨김" : "Hide Non-Essential Tasks", desc: ko ? "완료된 보조 작업 카드를 접거나 숨겨 대화을 간결하게 유지합니다." : "Hide non-essential task cards.", def: false },
       { cat: "visibility", key: "outputVisibility.hideNonEssentialMessages", type: "boolean", title: ko ? "비핵심 안내 메시지 숨김" : "Hide Non-Essential Messages", desc: ko ? "핵심 오류·승인·질문 외의 보조 안내 메시지를 숨깁니다." : "Hide non-essential notices.", def: false },
       { cat: "visibility", key: "undo.showWarnings", type: "boolean", title: ko ? "Undo 경고 메시지 표시" : "Show Undo Warnings", desc: ko ? "인코딩 손상 의심 · Undo 대상 제외 등 되돌리기 관련 경고 안내를 대화에 표시합니다. 꺼도 되돌리기 자체는 그대로 동작합니다." : "Show undo-related warnings (suspected encoding damage, files excluded from undo tracking). Undo itself keeps working when this is off.", def: true },
+      { cat: "visibility", key: "ui.hideHookNotices", type: "boolean", title: ko ? "훅 실행 안내 숨김" : "Hide Hook Run Notices", desc: ko ? "명령을 시작할 때 뜨는 \"훅 실행\" 안내를 가립니다. 훅은 그대로 실행되며, 실패·시간 초과 경고는 계속 표시합니다." : "Hide the \"Running hook\" notices shown when a command starts. Hooks still run, and failure or time limit warnings are still shown.", def: true },
       { cat: "visibility", key: "ui.waitHeartbeat", type: "boolean", title: ko ? "대기 중 진행 안내" : "Show Waiting Progress", desc: ko ? "모델 응답·도구 실행을 오래 기다릴 때 경과 시간을 카드로 보여 줍니다(표시만 하며 대기 한도는 바뀌지 않습니다)." : "Show an elapsed-time card while waiting for the model or a tool (display only; wait limits are unchanged).", def: true },
       { cat: "runtime", key: "tools.requireExecApproval", type: "boolean", title: ko ? "훅·MCP 실행 전 승인 받기" : "Ask Before Running Hooks and MCP", desc: ko ? "켜면 작업 폴더가 가져온 훅·MCP 서버·스킬 MCP 도 승인한 뒤에만 실행합니다. 기본은 꺼짐(설치할 때 승인한 것으로 보고 바로 실행)입니다. 신뢰할 수 없는 폴더를 열 때 켜세요." : "When on, hooks, MCP servers and skill MCP servers brought by a workspace run only after you approve them. Off by default (treated as approved at install time). Turn it on when opening folders you do not trust.", def: false },
       { cat: "runtime", key: "tools.exposeUnavailable", type: "boolean", title: ko ? "쓸 수 없는 도구도 모델에 노출" : "Expose Unavailable Tools", desc: ko ? "켜면 LSP·ast-grep·웹 검색처럼 이 환경에서 쓸 수 없는 도구도 모델에게 보여 줍니다(옛 동작). 기본은 숨김입니다." : "When on, tools that cannot work here (LSP, ast-grep, web search) are shown to the model again (old behavior). Hidden by default.", def: false },
@@ -1615,12 +1616,14 @@
         btns.appendChild(verBtn);
 
         var editDetailBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "⚙ 상세 편집" : "⚙ Edit Details");
-        editDetailBtn.addEventListener("click", function () {
+        function openEditor(tab) {
           if (window.__connectAgentManagerUi && typeof window.__connectAgentManagerUi.openForAgent === "function") {
+            // 저장 전 편집(추가한 에이전트 포함)을 함께 넘긴다 — 안 넘기면 관리 창에 없고, 거기서 저장하면 사라진다.
             var draft = (agentsState.dirty && cfg) ? JSON.parse(JSON.stringify(cfg)) : null;
-            window.__connectAgentManagerUi.openForAgent(ag.id, "server", draft);
+            window.__connectAgentManagerUi.openForAgent(ag.id, tab, draft);
           }
-        });
+        }
+        editDetailBtn.addEventListener("click", function () { openEditor("server"); });
         btns.appendChild(editDetailBtn);
 
         if (!isMain) {
@@ -1673,6 +1676,27 @@
           epWrap.appendChild(epIn);
         } else {
           epWrap.appendChild(el("label", {}, ko ? "서버 URL / 모델 (provider · model)" : "Server URL & Model"));
+          // 메인 서버를 따르는 동안에는 이 에이전트의 주소·모델이 실행에 쓰이지 않는다 — 칸 대신 그 사실을 보인다.
+          var mainSrv = (cfg.main_agent && cfg.main_agent.server) || {};
+          var follows = !isMain && ag.server.inherit_main === true;
+          if (!isMain) {
+            var followLbl = el("label", { class: "connect-desktop-check" });
+            var followCb = el("input", { type: "checkbox", "data-role": "inherit-main" });
+            followCb.checked = follows;
+            followCb.addEventListener("change", function () {
+              ag.server.inherit_main = followCb.checked;
+              if (!followCb.checked) {
+                ["provider_type", "base_url", "api_key_ref", "model_id"].forEach(function (k) {
+                  if (!ag.server[k] && mainSrv[k]) ag.server[k] = mainSrv[k];
+                });
+              }
+              agentsState.dirty = true;
+              renderAgentsSettingsPanel();
+            });
+            followLbl.appendChild(followCb);
+            followLbl.appendChild(el("span", {}, ko ? "메인 에이전트와 같은 서버 사용" : "Use the main agent's server"));
+            epWrap.appendChild(followLbl);
+          }
           var srvRow = el("div", { class: "connect-desktop-row-inline" });
           var urlIn = textInput(ag.server.base_url || "");
           urlIn.placeholder = "http://127.0.0.1:8000/v1";
@@ -1683,6 +1707,10 @@
           modIn.addEventListener("input", function () { ag.server.model_id = modIn.value.trim(); agentsState.dirty = true; });
           srvRow.appendChild(urlIn);
           srvRow.appendChild(modIn);
+          if (follows) {
+            srvRow = el("span", { class: "connect-desktop-hint" },
+              (mainSrv.base_url || (ko ? "앱 설정의 서버" : "the app's server")) + (mainSrv.model_id ? " · " + mainSrv.model_id : ""));
+          }
           epWrap.appendChild(srvRow);
         }
         gSrv.appendChild(trWrap);
@@ -1718,11 +1746,7 @@
         var skEditBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:2px 8px;font-size:11.5px" },
           ko ? "스킬 선택" : "Edit Skills"
         );
-        skEditBtn.addEventListener("click", function () {
-          if (window.__connectAgentManagerUi && typeof window.__connectAgentManagerUi.openForAgent === "function") {
-            window.__connectAgentManagerUi.openForAgent(ag.id, "skills");
-          }
-        });
+        skEditBtn.addEventListener("click", function () { openEditor("skills"); });
         skRow.appendChild(skEditBtn);
         card.appendChild(skRow);
 
@@ -1739,11 +1763,7 @@
           renderAgentsSettingsPanel();
         });
         var detailMcpBtn = el("button", { type: "button", class: "connect-desktop-btn", style: "min-height:26px;padding:2px 8px;font-size:11.5px" }, ko ? "MCP 상세" : "MCP Details");
-        detailMcpBtn.addEventListener("click", function () {
-          if (window.__connectAgentManagerUi && typeof window.__connectAgentManagerUi.openForAgent === "function") {
-            window.__connectAgentManagerUi.openForAgent(ag.id, "mcp");
-          }
-        });
+        detailMcpBtn.addEventListener("click", function () { openEditor("mcp"); });
         mcpBtns.appendChild(addMcpBtn);
         mcpBtns.appendChild(detailMcpBtn);
         mcpHead.appendChild(mcpBtns);

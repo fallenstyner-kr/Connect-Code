@@ -8628,11 +8628,11 @@ fn list_workspace_dir(
         let is_dir = ft.is_dir() || (ft.is_symlink() && entry.path().is_dir());
         if is_dir {
             if name != ".git" {
-                dirs.push((name, entry.path()));
+                dirs.push((name, entry.path(), ft.is_symlink()));
             }
         } else if !is_ignored_runtime_file(&name, depth) {
             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            files.push((name, entry.path(), size));
+            files.push((name, entry.path(), size, ft.is_symlink()));
         }
     }
     dirs.sort_by_key(|d| d.0.to_lowercase());
@@ -8642,11 +8642,11 @@ fn list_workspace_dir(
     let rel_of = |p: &std::path::Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
     let mut out: Vec<Value> = dirs
         .into_iter()
-        .map(|(name, p)| serde_json::json!({ "name": name, "path": p.to_string_lossy(), "relPath": rel_of(&p), "kind": "dir" }))
+        .map(|(name, p, link)| serde_json::json!({ "name": name, "path": p.to_string_lossy(), "relPath": rel_of(&p), "kind": "dir", "isLink": link }))
         .collect();
-    out.extend(files.into_iter().map(|(name, p, size)| {
+    out.extend(files.into_iter().map(|(name, p, size, link)| {
         let rel = rel_of(&p);
-        let mut entry = serde_json::json!({ "name": name, "path": p.to_string_lossy(), "relPath": rel, "kind": "file", "size": size });
+        let mut entry = serde_json::json!({ "name": name, "path": p.to_string_lossy(), "relPath": rel, "kind": "file", "size": size, "isLink": link });
         if let Some(gs) = git_map.get(&rel) {
             entry["gitStatus"] = Value::String(gs.clone());
         }

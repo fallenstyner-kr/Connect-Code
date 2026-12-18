@@ -1675,7 +1675,9 @@
     items.push({
       label: ko ? "🗑 삭제" : "🗑 Delete",
       action: function () {
-        var msg = isDir
+        var msg = node.isLink
+          ? (ko ? "링크 '" + node.relPath + "' 만 지울까요? 가리키는 원본은 그대로 남습니다." : "Delete only the link '" + node.relPath + "'? What it points to is kept.")
+          : isDir
           ? (ko ? "폴더 '" + node.relPath + "' 와 내부 파일을 모두 휴지통으로 옮길까요?" : "Move folder '" + node.relPath + "' and all its contents to the recycle bin?")
           : (ko ? "파일 '" + node.relPath + "' 을(를) 휴지통으로 옮길까요?" : "Move file '" + node.relPath + "' to the recycle bin?");
         if (!window.confirm(msg)) return;

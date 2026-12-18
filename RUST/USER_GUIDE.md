@@ -56,7 +56,7 @@ $env:CONNECT_CODE_API_KEY = "<API 키>"   # 키가 필요한 서버만
 ```
 
 - `--cwd <폴더>`: 작업할 폴더를 지정합니다. 생략하면 현재 폴더입니다.
-- 전체 옵션은 `& $cc --help`로 봅니다.
+- 전체 옵션은 `& $cc --help`로 봅니다. 도움말에 나오는 `connect-code-cli`는 `connect-engine.exe`를 말합니다.
 
 API 키를 매번 입력하지 않으려면 `%USERPROFILE%\Connect Code\.env` 파일에 `CONNECT_CODE_API_KEY=<API 키>` 한 줄을 적어 둡니다. 이 파일은 키가 그대로 보이는 텍스트이므로 공유하지 마세요.
 
@@ -101,7 +101,7 @@ AI가 바꾼 파일은 되돌릴 수 있습니다.
 
 - 이전 VS Code 확장에서 나눈 대화(`%USERPROFILE%\.connect-code\sessions`)는 지워지지 않지만 새 화면에는 보이지 않습니다.
 - 데스크톱·CLI의 데이터 폴더는 환경변수 `CONNECT_CODE_DATA_DIR`로 바꿀 수 있습니다.
-- 작업 폴더 안의 `.connect-code` 폴더에는 그 폴더 전용의 보조 정보(허용 규칙 등)가 생깁니다.
+- 작업 폴더에는 설정·상태 파일을 만들지 않습니다. 폴더 전용 정보(허용 규칙 등)도 `%USERPROFILE%\Connect Code\workspaces\…`에 저장합니다. 예전 버전이 만든 작업 폴더의 `.connect-code`는 지우지 않고 그대로 둡니다.
 
 ## 6. 문제가 생기면
 

@@ -1195,9 +1195,13 @@ impl Negotiated {
 }
 
 fn same_origin(a: &str, b: &str) -> bool {
+    // 로컬 서버의 카드는 `127.0.0.1` 을 광고한다 — 설정에 `localhost` 라고 적어도 같은 곳이다.
+    fn host(u: &reqwest::Url) -> Option<&str> {
+        u.host_str().map(|h| if h.eq_ignore_ascii_case("localhost") { "127.0.0.1" } else { h })
+    }
     match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
         (Ok(x), Ok(y)) => {
-            x.scheme() == y.scheme() && x.host_str() == y.host_str() && x.port_or_known_default() == y.port_or_known_default()
+            x.scheme() == y.scheme() && host(&x) == host(&y) && x.port_or_known_default() == y.port_or_known_default()
         }
         _ => false,
     }
@@ -1223,7 +1227,8 @@ pub fn negotiate_from_card(card: &AgentCard, binding: &str, endpoint: &str) -> N
 }
 
 const NEGOTIATE_OK_TTL: Duration = Duration::from_secs(600);
-const NEGOTIATE_FAIL_TTL: Duration = Duration::from_secs(300);
+// 잠깐 내려가 있던 서버가 돌아온 뒤에도 예전 방식으로 보내면 v1.0 서버는 거절한다 — 실패는 짧게만 기억한다.
+const NEGOTIATE_FAIL_TTL: Duration = Duration::from_secs(60);
 
 fn negotiation_cache() -> &'static Mutex<HashMap<String, (Negotiated, bool, Instant)>> {
     static CACHE: OnceLock<Mutex<HashMap<String, (Negotiated, bool, Instant)>>> = OnceLock::new();
@@ -1792,7 +1797,7 @@ impl A2aClient {
             .map_err(|e| format!("Task deserialize error: {e}"))
     }
 
-    /// 보내기 전에 상대의 방언을 알아낸다 — Agent Card 한 번(가볍게 5초 안쪽)으로 정하고 결과를 기억한다(성공 10분 · 실패 5분).
+    /// 보내기 전에 상대의 방언을 알아낸다 — Agent Card 한 번(가볍게 5초 안쪽)으로 정하고 결과를 기억한다(성공 10분 · 실패 1분).
     /// 카드를 못 받거나 해석하지 못하면 `Legacy`(예전 동작 그대로). 스텁 · 빈 주소는 조회하지 않는다. REST 도 조회한다 — v1.0 서버는 `A2A-Version` 없는 요청을 거절한다.
     pub async fn negotiate(
         endpoint_url: &str,
@@ -2422,10 +2427,13 @@ async fn handle_http_conn(
         };
     }
 
-    if method == "POST" && (path == "/" || path.starts_with("/agents/")) {
-        let agent_id = path
-            .strip_prefix("/agents/")
-            .map(|r| decode_path_segment(r.strip_suffix('/').unwrap_or(r)));
+    // `/agents/{id}` 아래의 모르는 REST 경로는 JSON-RPC 로 읽지 않고 404 로 넘긴다.
+    let rpc_agent = path
+        .strip_prefix("/agents/")
+        .map(|r| r.strip_suffix('/').unwrap_or(r))
+        .filter(|r| !r.is_empty() && !r.contains('/'));
+    if method == "POST" && (path == "/" || rpc_agent.is_some()) {
+        let agent_id = rpc_agent.map(decode_path_segment);
         // M-12: JSON-RPC 오류는 HTTP 200 + 오류 객체로 돌려주고, `id` 없는 요청(알림)은 본문 없이 204 로 답한다.
         let raw_json = serde_json::from_slice::<Value>(body_slice).ok();
         let is_notification = raw_json
@@ -2515,13 +2523,25 @@ async fn handle_http_conn(
                 }
             }
             "tasks/list" | "ListTasks" => {
-                let req = serde_json::from_value::<ListTasksRequest>(rpc.params.clone())
-                    .unwrap_or_default();
-                JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: rpc.id,
-                    result: Some(json!(store.list_tasks_scoped(&req, agent_id.as_deref()))),
-                    error: None,
+                // `params` 를 아예 안 보내면 전체. 보냈는데 해석이 안 되면 필터 없는 목록을 돌려주지 않는다.
+                let parsed = if rpc.params.is_null() {
+                    Ok(ListTasksRequest::default())
+                } else {
+                    serde_json::from_value::<ListTasksRequest>(rpc.params.clone())
+                };
+                match parsed {
+                    Ok(req) => JsonRpcResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: rpc.id,
+                        result: Some(json!(store.list_tasks_scoped(&req, agent_id.as_deref()))),
+                        error: None,
+                    },
+                    Err(e) => JsonRpcResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: rpc.id,
+                        result: None,
+                        error: Some(JsonRpcError { code: -32602, message: format!("Invalid params: {e}"), data: None }),
+                    },
                 }
             }
             "tasks/cancel" | "CancelTask" => {
@@ -3369,7 +3389,29 @@ mod tests {
         assert!(broken.starts_with("HTTP/1.1 200") && broken.contains("-32700"), "{broken}");
         let invalid = raw_http(addr, rpc_post("/", auth, r#"{"jsonrpc":"2.0","id":7,"params":{}}"#), Duration::from_secs(3)).await;
         assert!(invalid.contains("-32600") && invalid.contains("\"id\":7"), "{invalid}");
+        // plan/36 N-15: 해석할 수 없는 필터는 버리지 않고 -32602, `params` 가 없으면 전체 목록.
+        let bad = raw_http(addr, rpc_post("/", auth, r#"{"jsonrpc":"2.0","id":8,"method":"tasks/list","params":{"pageSize":"many"}}"#), Duration::from_secs(3)).await;
+        assert!(bad.contains("-32602"), "{bad}");
+        let bare = raw_http(addr, rpc_post("/", auth, r#"{"jsonrpc":"2.0","id":9,"method":"tasks/list"}"#), Duration::from_secs(3)).await;
+        assert!(bare.contains("\"result\""), "{bare}");
+        // plan/36 N-14: `/agents/{id}` 아래의 모르는 경로는 JSON-RPC 가 아니라 404, `/agents/{id}` 자체는 그대로.
+        for path in ["/agents/x/message:stream", "/agents/x/tasks", "/agents/"] {
+            let r = raw_http(addr, rpc_post(path, auth, list), Duration::from_secs(3)).await;
+            assert!(r.starts_with("HTTP/1.1 404"), "{path}: {r}");
+        }
+        for path in ["/agents/x", "/agents/x/"] {
+            let r = raw_http(addr, rpc_post(path, auth, list), Duration::from_secs(3)).await;
+            assert!(r.starts_with("HTTP/1.1 200") && r.contains("\"result\""), "{path}: {r}");
+        }
         server.abort();
+    }
+
+    /// plan/36 N-16: 로컬 카드는 `127.0.0.1` 을 광고한다 — `localhost` 로 적은 끝점과 같은 곳이다(포트·다른 호스트는 다르다).
+    #[test]
+    fn localhost_and_the_loopback_address_are_one_origin() {
+        assert!(same_origin("http://localhost:9/x.json", "http://127.0.0.1:9/agents/a"));
+        assert!(!same_origin("http://localhost:9/x", "http://127.0.0.1:10/x"));
+        assert!(!same_origin("http://localhost:9/x", "http://192.168.0.2:9/x"));
     }
 
     /// M-1: 호출 깊이 — 핸들러 안에서는 깊이가 이어지고(클라이언트가 +1 을 실어 보낸다), 한도를 넘는 요청은 508 / -32010.

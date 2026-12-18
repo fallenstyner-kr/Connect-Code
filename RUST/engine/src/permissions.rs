@@ -124,6 +124,7 @@ pub fn is_sensitive_write_target(input: &Value, cwd: &Path) -> bool {
     };
     let canon_cwd = crate::workspace_guard::canonical_or_real(cwd);
     for target in write_targets_of(input) {
+        let target = if cfg!(windows) { without_stream_names(&target) } else { target };
         let resolved = crate::tools::resolve(cwd, &target);
         let real = crate::workspace_guard::canonical_or_real(&resolved);
         let rel_path = real
@@ -149,6 +150,21 @@ pub fn is_sensitive_write_target(input: &Value, cwd: &Path) -> bool {
         }
     }
     false
+}
+
+/// NTFS 의 `이름:스트림`(`id_rsa::$DATA`)은 `이름` 을 연다 — 판정은 스트림 표기를 뗀 경로로 한다. 드라이브 `C:` 는 남긴다.
+fn without_stream_names(target: &str) -> String {
+    target
+        .split_inclusive(['\\', '/'])
+        .enumerate()
+        .map(|(i, segment)| {
+            let name = segment.trim_end_matches(['\\', '/']);
+            let b = name.as_bytes();
+            let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (i == 0 || b.len() == 2);
+            let (keep, rest) = name.split_at(if drive { 2 } else { 0 });
+            format!("{keep}{}{}", rest.split(':').next().unwrap_or(rest), &segment[name.len()..])
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- 확인이 필요한 동작 (AUTO 에서도 묻는다)
@@ -777,6 +793,11 @@ pub fn confirmation_reason_within(
         "write" | "write-light" if input["patch"].as_str().is_some_and(|p| crate::tools::patch_sections(p).iter().any(|s| s.delete)) => {
             Some(pick("파일 삭제 패치", "patch that deletes a file"))
         }
+        // 병합할 브랜치에 이름만으로는 알 수 없는 것이 있다(`tools::agent_merge_permission_input` 이 채운다).
+        "write" | "write-light" if input["mergeRisks"].is_array() => Some(pick(
+            "심볼릭 링크가 있거나 내용을 확인하지 못한 브랜치 병합",
+            "merge with a symbolic link or a branch that could not be inspected",
+        )),
         "write" | "write-light" => write_targets_of(input)
             .iter()
             .any(|t| !crate::workspace_guard::is_within_workspace(cwd, Path::new(t)))
@@ -1558,6 +1579,29 @@ mod tests {
         assert!(!is_sensitive_write_target(&serde_json::json!({ "path": skill.to_string_lossy() }), &ws));
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// plan/36 N-05: NTFS 는 `파일::$DATA` 와 `폴더::$INDEX_ALLOCATION` 으로도, 끝의 점·공백을 붙여도 같은 것을 연다.
+    #[cfg(windows)]
+    #[test]
+    fn windows_alternate_spellings_of_a_sensitive_path_are_still_sensitive() {
+        let ws = std::env::temp_dir().join(format!("connect-ads-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(ws.join(".env"), "K=1").unwrap();
+        std::fs::write(ws.join(".git").join("config"), "x").unwrap();
+        let hit = |p: &str| is_sensitive_write_target(&serde_json::json!({ "path": p }), &ws);
+        let abs_ads = format!("{}::$DATA", ws.join(".env").display());
+        let mut missed = Vec::new();
+        for p in [".env::$DATA", ".env:other", ".env.", ".env ", ".git::$INDEX_ALLOCATION/config", ".git./config", "new.pem::$DATA", "id_rsa::$DATA", abs_ads.as_str()] {
+            if !hit(p) {
+                missed.push(p.to_string());
+            }
+        }
+        assert!(missed.is_empty(), "missed: {missed:?}");
+        assert!(!hit("src/main.rs") && !hit("src/main.rs::$DATA"));
+        assert_eq!(without_stream_names(r"\\?\C:\a\id_rsa::$DATA"), r"\\?\C:\a\id_rsa");
+        assert_eq!(without_stream_names("C:id_rsa:s"), "C:id_rsa");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

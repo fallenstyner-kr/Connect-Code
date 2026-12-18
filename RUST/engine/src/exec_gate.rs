@@ -35,6 +35,8 @@ pub struct GateContext<'a> {
     pub timeout_ms: u64,
     /// 읽기 전용 · 계획 모드면 그 이름.
     pub restricted: Option<&'static str>,
+    /// 설정 `ui.hideHookNotices`(기본 켬) — "훅 실행" 안내만 숨긴다. 실패·시간 초과 경고는 계속 낸다.
+    pub hide_hook_notices: bool,
 }
 
 /// 이번 프로세스에서 "실행해도 된다" 고 결정된 항목 — (작업 폴더, 지문).
@@ -386,7 +388,7 @@ pub async fn run_hooks(
                 },
             }));
         }
-        if gate.first_notice(&format!("hook-run:{}", hook.command)) {
+        if !ctx.hide_hook_notices && gate.first_notice(&format!("hook-run:{}", hook.command)) {
             renderer.event(&json!({
                 "type": "userMessage",
                 "event": {
@@ -635,7 +637,7 @@ mod tests {
     }
 
     fn ctx<'a>(dir: &'a Path, control: &'a Path, host_control: bool, restricted: Option<&'static str>) -> GateContext<'a> {
-        GateContext { workspace: dir, control_file: control, terminal: false, host_control, timeout_ms: 3_000, restricted }
+        GateContext { workspace: dir, control_file: control, terminal: false, host_control, timeout_ms: 3_000, restricted, hide_hook_notices: false }
     }
 
     #[tokio::test]
@@ -721,6 +723,8 @@ mod tests {
     /// RC5-9(실행 QA 5차): 0 이 아닌 코드로 끝난 훅은 정보가 아니라 경고로 알린다.
     #[tokio::test]
     async fn rc5_9_failing_hook_emits_a_warning_with_its_exit_code() {
+        // 안내를 숨겨도(`ui.hideHookNotices`) 실패 경고는 남는다.
+        for (hide, notices) in [(false, 2), (true, 0)] {
         let (dir, mut gate, _item) = setup("hookfail");
         let control = dir.join("control.json");
         let mut renderer = WebviewRenderer::new_capturing(&crate::config::Settings::default());
@@ -743,7 +747,7 @@ mod tests {
         let run = run_hooks(
             &mut gate,
             &mut renderer,
-            &ctx(&dir, &control, false, None),
+            &GateContext { hide_hook_notices: hide, ..ctx(&dir, &control, false, None) },
             &hooks,
             crate::hooks::USER_PROMPT_SUBMIT,
             None,
@@ -767,7 +771,9 @@ mod tests {
             warnings[0]
         );
         assert!(warnings[0].contains("exit 7"));
+        assert_eq!(events.iter().filter(|e| e["event"]["level"] == "info").count(), notices, "hide={hide}: {events:?}");
         let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// `preToolUse` 훅의 종료 코드 2 만 도구를 막는다 — 다른 코드와 다른 이벤트는 경고로 끝난다.

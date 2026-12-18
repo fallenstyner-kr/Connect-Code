@@ -115,7 +115,7 @@ pub fn lsp_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "lsp_query".into(),
-            description: "LSP query dispatcher (action: diagnostics|definition|references|rename|prepareRename|symbols).".into(),
+            description: "LSP read-only query dispatcher (action: diagnostics|definition|references|prepareRename|symbols). To rename, use lsp_rename.".into(),
             permission: "read".into(),
             aliases: vec!["lspQuery".into()],
             required: vec!["action".into(), "path".into()],
@@ -3080,7 +3080,7 @@ fn execute_with_options(
                 }
             }
         }
-        "apply_agent_merge" => dispatch_apply_agent_merge_with_cancel(input, cwd, None),
+        "apply_agent_merge" => dispatch_apply_agent_merge_with_cancel(input, cwd, None, None),
         "skill_lookup" => {
             // 원본 `RuntimeSkillCatalog` 조립점: 스킬 경로(워크스페이스 + .connect-code/skills + settings.skills.paths)
             // → generated(promoted) → skills.disabled 필터 → 검색.
@@ -3725,30 +3725,72 @@ fn merge_task_ids(input: &Value) -> Vec<String> {
     input["taskIds"]
         .as_array()
         .or_else(|| input["task_ids"].as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(resolve_task_id)).collect())
         .unwrap_or_default()
 }
 
-/// 작업 브랜치가 바꾸는 것 중 확인이 필요한 것 — (민감한 파일, 지우는 파일).
-fn agent_branch_risks(cwd: &Path, task_id: &str) -> (Vec<String>, Vec<String>) {
-    let range = format!("HEAD...connect-medit/{task_id}");
+/// 작업 브랜치가 바꾸는 것 중 확인이 필요한 것.
+#[derive(Default)]
+struct BranchRisks {
+    /// 민감한 이름의 파일.
+    sensitive: Vec<String>,
+    /// 지우는 파일.
+    deleted: Vec<String>,
+    /// 이름으로는 알 수 없는 것 — 심볼릭 링크, 내용을 읽지 못한 브랜치.
+    opaque: Vec<String>,
+}
+
+impl BranchRisks {
+    fn is_empty(&self) -> bool {
+        self.sensitive.is_empty() && self.deleted.is_empty() && self.opaque.is_empty()
+    }
+}
+
+fn agent_branch_risks(cwd: &Path, task_id: &str) -> BranchRisks {
+    let branch = format!("connect-medit/{task_id}");
+    let range = format!("HEAD...{branch}");
     let out = crate::safe_git::output_within(
-        crate::safe_git::SafeGit::new(cwd).command().args(["diff", "--name-status", "--no-renames", "-z", range.as_str()]),
+        crate::safe_git::SafeGit::new(cwd).command().args(["diff", "--raw", "--no-renames", "-z", range.as_str()]),
         crate::safe_git::GIT_QUICK_TIMEOUT,
     );
-    let (mut sensitive, mut deleted) = (Vec::new(), Vec::new());
-    let Ok(out) = out else { return (sensitive, deleted) };
+    let mut risks = BranchRisks::default();
+    let Some(out) = out.ok().filter(|o| o.status.success()) else {
+        // 바뀌는 내용을 읽지 못한 브랜치가 병합될 수 있으면 "위험 없음" 으로 보지 않는다(확인을 받는다).
+        if crate::p13_merge::is_git_repo_in(cwd)
+            && matches!(crate::p13_merge::branch_state(cwd, &branch), crate::p13_merge::BranchState::Open(_))
+        {
+            risks.opaque.push(format!("(could not inspect {branch})"));
+        }
+        return risks;
+    };
     let text = String::from_utf8_lossy(&out.stdout);
     let mut parts = text.split('\0');
-    while let (Some(status), Some(file)) = (parts.next(), parts.next()) {
-        if status == "D" {
-            deleted.push(file.to_string());
+    // 항목 = ":<옛 모드> <새 모드> <옛 id> <새 id> <상태>" 다음에 경로.
+    while let (Some(meta), Some(file)) = (parts.next(), parts.next()) {
+        let mut cols = meta.split(' ');
+        let new_mode = cols.nth(1).unwrap_or("");
+        if cols.last() == Some("D") {
+            risks.deleted.push(file.to_string());
+        }
+        // 심볼릭 링크(120000)는 작업공간 밖을 가리킬 수 있다.
+        if new_mode == "120000" {
+            risks.opaque.push(file.to_string());
         }
         if crate::permissions::is_sensitive_write_target(&json!({ "path": file }), cwd) {
-            sensitive.push(file.to_string());
+            risks.sensitive.push(file.to_string());
         }
     }
-    (sensitive, deleted)
+    risks
+}
+
+/// 지금 "completed" 인 위임 작업 — 승인을 묻기 직전에 찍어 두면, 승인을 기다리는 동안 끝난 작업을 가려낼 수 있다.
+pub fn completed_agent_task_ids(cwd: &Path) -> Vec<String> {
+    crate::p18_compact::ParallelAgentTaskStore::load(cwd)
+        .list()
+        .iter()
+        .filter(|t| t.status == "completed")
+        .map(|t| t.id.clone())
+        .collect()
 }
 
 /// `apply_agent_merge` 의 입력에는 파일이 없어 확인 규칙(삭제 · 민감 파일)이 걸리지 않는다 — 병합될 브랜치의 그런
@@ -3759,13 +3801,21 @@ pub fn agent_merge_permission_input(input: &Value, cwd: &Path) -> Value {
         return out;
     }
     let (ids, all) = (merge_task_ids(input), input["all"].as_bool().unwrap_or(false));
-    let (mut sensitive, mut deleted) = (Vec::new(), Vec::new());
+    let (mut sensitive, mut deleted, mut opaque) = (Vec::new(), Vec::new(), Vec::new());
     for t in crate::p18_compact::ParallelAgentTaskStore::load(cwd).list() {
         if t.status == "completed" && (all || ids.contains(&t.id)) {
-            let (s, d) = agent_branch_risks(cwd, &t.id);
-            sensitive.extend(s);
-            deleted.extend(d);
+            let r = agent_branch_risks(cwd, &t.id);
+            sensitive.extend(r.sensitive);
+            deleted.extend(r.deleted);
+            opaque.extend(r.opaque);
         }
+    }
+    // 모델이 적어 보낸 값은 쓰지 않는다 — 여기서 확인한 것만 판정에 넘긴다.
+    if let Some(o) = out.as_object_mut() {
+        o.remove("mergeRisks");
+    }
+    if !opaque.is_empty() {
+        out["mergeRisks"] = json!(opaque);
     }
     if !sensitive.is_empty() {
         out["paths"] = json!(sensitive);
@@ -3780,6 +3830,8 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     input: &Value,
     cwd: &Path,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+    // 승인을 물을 때 이미 끝나 있던 작업(`completed_agent_task_ids`). `None` 이면 지금 끝난 것 전부.
+    reviewed: Option<&[String]>,
 ) -> ToolOutcome {
     let ids = merge_task_ids(input);
     let all = input["all"].as_bool().unwrap_or(false);
@@ -3799,7 +3851,10 @@ pub fn dispatch_apply_agent_merge_with_cancel(
             .collect()
     };
     let mut records = load_records(&ids);
-    let at_approval: Vec<String> = records.iter().map(|t| t.id.clone()).collect();
+    let at_approval: Vec<String> = match reviewed {
+        Some(seen) => seen.to_vec(),
+        None => records.iter().map(|t| t.id.clone()).collect(),
+    };
     let mut pending: Vec<String> = Vec::new();
     if !all {
         pending = ids
@@ -3824,13 +3879,13 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         }
     }
     // 기다리는 동안 끝난 작업은 승인 때 보지 못했다 — 삭제·민감 파일이 있으면 다음 호출(새 확인)로 미룬다.
+    let mut deferred: Vec<String> = Vec::new();
     records.retain(|t| {
         let seen = at_approval.contains(&t.id) || t.status != "completed" || {
-            let (s, d) = agent_branch_risks(cwd, &t.id);
-            s.is_empty() && d.is_empty()
+            agent_branch_risks(cwd, &t.id).is_empty()
         };
         if !seen {
-            pending.push(t.id.clone());
+            deferred.push(t.id.clone());
         }
         seen
     });
@@ -3871,7 +3926,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     mark_tasks_merged(cwd, &landed);
     if branches.is_empty() {
         let mut result = json!({ "merged": [], "failed": [] });
-        for (key, list) in [("pending", &pending), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
+        for (key, list) in [("pending", &pending), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
             if !list.is_empty() {
                 result[key] = json!(list);
             }
@@ -3881,19 +3936,26 @@ pub fn dispatch_apply_agent_merge_with_cancel(
             return ToolOutcome { ok: false, result, message, policy_denied: None };
         }
         // 대상이 있었는데 남은 게 없으면 "없음"이 아니라 "이미 끝남"이다.
-        if pending.is_empty() && !records.is_empty() {
+        if pending.is_empty() && deferred.is_empty() && !records.is_empty() {
             let message = "apply_agent_merge: nothing to merge — every matching task is already merged or changed no files.";
             // 성공한 도구는 모델에게 `result` 만 간다 — 왜 비었는지 거기에도 적는다.
             result["note"] = json!(message);
             return ToolOutcome::ok(message.to_string(), result);
         }
-        let message = if pending.is_empty() {
+        let mut waiting = Vec::new();
+        if !deferred.is_empty() {
+            waiting.push(format!(
+                "finished after the approval and delete or touch sensitive files: {} — call apply_agent_merge again to confirm",
+                deferred.join(", ")
+            ));
+        }
+        if !pending.is_empty() {
+            waiting.push(format!("still running: {} — call apply_agent_merge again once it finishes", pending.join(", ")));
+        }
+        let message = if waiting.is_empty() {
             "No matching completed agent tasks to merge.".to_string()
         } else {
-            format!(
-                "No matching completed agent tasks to merge yet — still running: {}. Call apply_agent_merge again once it finishes.",
-                pending.join(", ")
-            )
+            format!("No matching completed agent tasks to merge yet. {}.", waiting.join("; "))
         };
         return ToolOutcome::ok(message, result);
     }
@@ -3912,7 +3974,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         .map(|a| a.iter().filter_map(|b| b.as_str()?.strip_prefix("connect-medit/").map(str::to_string)).collect())
         .unwrap_or_default();
     mark_tasks_merged(cwd, &merged_ids);
-    for (key, list) in [("pending", &pending), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
+    for (key, list) in [("pending", &pending), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
         if !list.is_empty() {
             r[key] = json!(list);
         }
@@ -4931,7 +4993,11 @@ fn sandbox_refusal(cwd: &Path, settings: Option<&crate::config::Settings>) -> Op
 /// 의존 id 가 배경 실행 기록 id(`wid`)이면 작업 id 로 바꾼다.
 fn resolve_task_id(dep: &str) -> String {
     let map = background_task_ids().lock().unwrap_or_else(|e| e.into_inner());
-    map.iter().find(|(_, wid)| wid.as_str() == dep).map(|(tid, _)| tid.clone()).unwrap_or_else(|| dep.to_string())
+    if let Some((tid, _)) = map.iter().find(|(_, wid)| wid.as_str() == dep) {
+        return tid.clone();
+    }
+    let finished = finished_task_aliases().lock().unwrap_or_else(|e| e.into_inner());
+    finished.get(dep).cloned().unwrap_or_else(|| dep.to_string())
 }
 
 /// 위임 성공 한 줄 요약 — 하위 에이전트 보고문의 앞부분(한 줄로 접어 400자까지)을 덧붙인다.
@@ -5232,8 +5298,11 @@ impl Drop for BgCancelCleanup {
             map.remove(&self.0);
         }
         // 기록(agents.json)은 이미 써졌으므로 이 항목을 지워도 의존하는 작업이 결과를 놓치지 않는다.
+        // `wid` 는 모델에게 이미 돌려준 id 라 끝난 뒤에도 작업 id 로 바꿀 수 있게 남긴다.
         if let Ok(mut map) = background_task_ids().lock() {
-            map.remove(&self.1);
+            if let Some(wid) = map.remove(&self.1) {
+                finished_task_aliases().lock().unwrap_or_else(|e| e.into_inner()).insert(wid, self.1.clone());
+            }
         }
     }
 }
@@ -5244,6 +5313,12 @@ static BACKGROUND_TASK_IDS: std::sync::OnceLock<std::sync::Mutex<std::collection
 
 fn background_task_ids() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
     BACKGROUND_TASK_IDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 끝난 백그라운드 위임의 `wid → taskId`.
+fn finished_task_aliases() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static ALIASES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    ALIASES.get_or_init(Default::default)
 }
 
 /// 의존하는 작업을 기다리는 최대 시간(밀리초) — 기본 30분. 시험이 줄여 쓴다.
@@ -5272,7 +5347,9 @@ fn dependency_state(cwd: &Path, dep: &str) -> DependencyState {
             map.iter().find(|(_, wid)| wid.as_str() == dep).map(|(tid, _)| tid.clone())
         }
     };
-    let lookup = task_id.as_deref().unwrap_or(dep);
+    // 끝난 배경 실행의 `wid` 는 작업 id 로 바꿔 기록을 찾는다(기록이 없으면 여전히 "모르는 id").
+    let finished = finished_task_aliases().lock().unwrap_or_else(|e| e.into_inner()).get(dep).cloned();
+    let lookup = task_id.as_deref().or(finished.as_deref()).unwrap_or(dep);
     let store = crate::p18_compact::ParallelAgentTaskStore::load(cwd);
     if let Some(rec) = store.get(lookup) {
         return match rec.status.as_str() {
@@ -7538,7 +7615,7 @@ pub(crate) mod tests {
         head(&["add", "-A"]);
         head(&["commit", "-qm", "risky"]);
         head(&["checkout", "-q", "start"]);
-        for id in ["plain", "risky"] {
+        for id in ["plain", "risky", "link", "orphan"] {
             crate::p18_compact::ParallelAgentTaskStore::update(&repo, |store| {
                 store.add(crate::p18_compact::ParallelAgentTask {
                     id: id.to_string(),
@@ -7559,6 +7636,29 @@ pub(crate) mod tests {
         assert_eq!(risky["paths"], json!([".env"]), "{risky}");
         assert!(risky["patch"].as_str().is_some_and(|p| p.contains("gone.txt")), "{risky}");
         assert_ne!(decide(json!({ "all": true })), crate::permissions::PolicyDecision::Allow);
+
+        // plan/36 N-03: 심볼릭 링크는 이름과 무관하게, 비교할 수 없는 브랜치는 "위험 없음" 이 아니라 확인 대상이다.
+        std::fs::write(base.join("target"), "../outside").unwrap();
+        let blob = crate::safe_git::SafeGit::new(&repo).command().args(["hash-object", "-w", "../target"]).output().unwrap();
+        let cacheinfo = format!("120000,{},docs-link", String::from_utf8_lossy(&blob.stdout).trim());
+        head(&["checkout", "-qb", "connect-medit/link", "start"]);
+        head(&["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        head(&["commit", "-qm", "link"]);
+        head(&["checkout", "-qf", "--orphan", "connect-medit/orphan"]);
+        head(&["commit", "-qm", "orphan"]);
+        head(&["checkout", "-qf", "start"]);
+        assert_eq!(agent_branch_risks(&repo, "link").opaque, vec!["docs-link"]);
+        assert_eq!(agent_branch_risks(&repo, "orphan").opaque, vec!["(could not inspect connect-medit/orphan)"]);
+        assert!(agent_branch_risks(&repo, "no-such-branch").is_empty());
+        // 위험 목록에 담기는 것만으로는 부족하다 — 권한 판정이 실제로 물어야 한다(이름이 평범한 링크 · 비교 불가 브랜치).
+        for id in ["link", "orphan"] {
+            assert_ne!(decide(json!({ "taskIds": [id] })), crate::permissions::PolicyDecision::Allow, "{id}");
+        }
+
+        // plan/36 N-03·N-11: 승인 때 끝나 있지 않던 위험한 작업은 병합하지 않고, "실행 중" 이 아니라 확인 대기라고 알린다.
+        let late = dispatch_apply_agent_merge_with_cancel(&json!({ "taskIds": ["risky"] }), &repo, None, Some(&[]));
+        assert_eq!(late.result["needs_confirmation"], json!(["risky"]), "{}", late.result);
+        assert!(late.message.contains("again to confirm") && !late.message.contains("still running"), "{}", late.message);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -7611,7 +7711,7 @@ pub(crate) mod tests {
             });
             changed
         };
-        let merge = |input: Value| dispatch_apply_agent_merge_with_cancel(&input, &repo, None);
+        let merge = |input: Value| dispatch_apply_agent_merge_with_cancel(&input, &repo, None, None);
         let all = || merge(json!({ "all": true }));
         let branches = || git(&["branch", "--list", "connect-medit/*"]).1;
 
@@ -7655,6 +7755,19 @@ pub(crate) mod tests {
         assert!(branches().contains("connect-medit/e"), "실패한 브랜치는 남긴다");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// plan/36 N-09: `background: true` 가 돌려준 id(`wid`)는 작업이 끝난 뒤에도 병합·의존에 쓸 수 있다.
+    #[test]
+    fn a_finished_background_id_still_names_its_task() {
+        let (tid, wid) = (format!("t-{}", uuid::Uuid::new_v4().simple()), format!("w-{}", uuid::Uuid::new_v4().simple()));
+        background_task_ids().lock().unwrap().insert(tid.clone(), wid.clone());
+        assert_eq!(merge_task_ids(&json!({ "taskIds": [wid] })), vec![tid.clone()], "while running");
+        drop(BgCancelCleanup(wid.clone(), tid.clone()));
+        assert_eq!(merge_task_ids(&json!({ "taskIds": [wid] })), vec![tid.clone()], "after it finished");
+        assert_eq!(resolve_task_id(&wid), tid);
+        // 기록이 없으면(작업 전에 죽음) 끝없이 기다리지 않고 "모르는 id" 다.
+        assert_eq!(dependency_state(&std::env::temp_dir(), &wid), DependencyState::Unknown);
     }
 
     /// G-03 — apply_agent_merge 는 도구 디스패치에 등록돼 실제 게이트까지 탄다.

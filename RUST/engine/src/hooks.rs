@@ -63,7 +63,7 @@ pub struct HookDef {
     /// Claude Code 형식 파일에서 온 훅 — `CLAUDE_PROJECT_DIR` 와 도구 JSON(stdin)을 준다.
     #[serde(skip)]
     pub claude_format: bool,
-    /// `${CLAUDE_PLUGIN_ROOT}` 를 바꿔 넣은 경로(bash 로 돌릴 때 `/` 표기로 바꾼다).
+    /// 플러그인 훅의 루트 — `${CLAUDE_PLUGIN_ROOT}` 를 바꿔 넣고(bash 로 돌릴 때 `/` 표기) 같은 이름의 환경 변수로도 준다.
     #[serde(skip)]
     pub plugin_root: String,
     #[serde(skip)]
@@ -304,7 +304,7 @@ impl HookExecutor {
             if hook.command.trim().is_empty() {
                 continue;
             }
-            if let Some(root) = plugin_root.filter(|_| hook.command.contains("${CLAUDE_PLUGIN_ROOT}")) {
+            if let Some(root) = plugin_root {
                 hook.plugin_root = root.to_string_lossy().into_owned();
                 hook.command = hook.command.replace("${CLAUDE_PLUGIN_ROOT}", &hook.plugin_root);
             }
@@ -323,6 +323,8 @@ impl HookExecutor {
             hook.source = path.to_string_lossy().replace('\\', "/");
             let known = self.hooks.iter().any(|h| {
                 h.event == hook.event && h.matcher == hook.matcher && h.command == hook.command && h.args == hook.args
+                    // 루트를 환경 변수로 읽는 명령은 플러그인이 달라도 글자가 같다.
+                    && h.plugin_root == hook.plugin_root
             });
             if !known {
                 self.hooks.push(hook);
@@ -434,6 +436,10 @@ impl HookExecutor {
         // 환경 변수로만 넘기고, 템플릿의 `{{key}}` 는 그 변수를 가리키는 셸 참조로 바뀐다.
         let mut env = hook_env(&hook.event, ctx);
         let stdin = hook.claude_format.then(|| claude_stdin(&hook.event, ctx, workspace));
+        // Claude Code 처럼 플러그인 훅에는 루트를 환경 변수로도 준다 — 스크립트가 `process.env` 로 읽는다.
+        if !hook.plugin_root.is_empty() {
+            env.push(("CLAUDE_PLUGIN_ROOT".to_string(), hook.plugin_root.replace('\\', "/")));
+        }
         if hook.claude_format {
             env.push(("CLAUDE_PROJECT_DIR".to_string(), workspace.to_string_lossy().replace('\\', "/")));
         }
@@ -1924,6 +1930,33 @@ mod tests {
         assert_eq!(seen["hook_event_name"], "PreToolUse");
         assert!(seen["tool_input"]["file_path"].as_str().unwrap().ends_with("a.txt"), "{seen}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 루트를 `process.env.CLAUDE_PLUGIN_ROOT` 로 읽는 플러그인 훅(ponytail)이 종료 코드 1 로 죽던 것.
+    #[test]
+    fn plugin_hooks_get_their_root_in_the_environment() {
+        let base = std::env::temp_dir().join(format!("connect-hook-root-{}", uuid::Uuid::new_v4().simple()));
+        let (program, args) = if cfg!(windows) {
+            ("cmd", vec!["/c", "echo %CLAUDE_PLUGIN_ROOT%"])
+        } else {
+            ("sh", vec!["-c", "echo \"$CLAUDE_PLUGIN_ROOT\""])
+        };
+        let manifest = json!({ "hooks": { "UserPromptSubmit": [{ "command": program, "args": args }] } }).to_string();
+        let mut ex = HookExecutor::new(Vec::new());
+        for name in ["one", "two"] {
+            let dir = base.join(name);
+            std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+            std::fs::write(dir.join(".claude-plugin").join("plugin.json"), &manifest).unwrap();
+            ex.collect_plugin_dir(&dir, HookOrigin::User);
+        }
+        let hooks = ex.matching(USER_PROMPT_SUBMIT, None);
+        assert_eq!(hooks.len(), 2, "the same command text in two plugins is two hooks");
+        for (hook, name) in hooks.iter().zip(["one", "two"]) {
+            let (result, _) = HookExecutor::run_one(hook, &json!({}), &base, None, None);
+            let out = result["stdout"].as_str().unwrap_or("").trim().to_string();
+            assert!(out.ends_with(&format!("/{name}")), "{result}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 플러그인 매니페스트의 `hooks` 가 파일 경로(·배열)면 그 파일을 함께 읽고, 기본 `hooks/hooks.json` 에 든

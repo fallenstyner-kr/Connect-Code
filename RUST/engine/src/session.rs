@@ -1284,6 +1284,18 @@ pub(crate) fn localize_interrupt_marker(text: &str, korean: bool) -> String {
     if korean { text.to_string() } else { text.replace("[중단됨]", "[Interrupted]") }
 }
 
+/// `sessions export` 사본의 답에 있는 `[중단됨]` 표식을 영어로 바꾼다 — 저장 파일은 그대로 둔다.
+pub fn localize_interrupt_markers(record: &mut Value) {
+    for m in record["messages"].as_array_mut().into_iter().flatten() {
+        if m["role"] != "assistant" {
+            continue;
+        }
+        if let Some(text) = m["content"].as_str().map(|t| localize_interrupt_marker(t, false)) {
+            m["content"] = json!(text);
+        }
+    }
+}
+
 fn display_messages_of(conv: &Value) -> Vec<Value> {
     let mut shown: Vec<Value> = Vec::new();
     // 길이 제한으로 끊겨 이어 쓴 답은 말풍선 하나다 — 조각 사이의 복구 프롬프트는 숨기고 글을 붙인다.
@@ -1945,6 +1957,17 @@ mod tests {
     /// 바꾼 title 을 반영하지만, markdown 쪽은 헤더를 직접 조립하며 title 을 전혀 참조하지
     /// 않아 이름을 바꿔도 예전 이름(또는 공백)이 나왔다.
     /// B-6: UTF-8 BOM 이 붙은 세션 파일도 내보낼 수 있다.
+    #[test]
+    fn localize_interrupt_markers_changes_only_the_answers() {
+        let mut rec = json!({ "messages": [
+            { "role": "user", "content": "[중단됨] 이 뭐야?" },
+            { "role": "assistant", "content": "step0\n\n[중단됨]" },
+        ] });
+        localize_interrupt_markers(&mut rec);
+        assert_eq!(rec["messages"][0]["content"], "[중단됨] 이 뭐야?");
+        assert_eq!(rec["messages"][1]["content"], "step0\n\n[Interrupted]");
+    }
+
     #[test]
     fn export_record_tolerates_a_utf8_bom() {
         let file = tmp_session(

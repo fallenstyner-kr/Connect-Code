@@ -3496,6 +3496,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     continue;
                 }
                 // 권한 확인.
+                // 병합은 승인을 묻기 전에 끝나 있던 작업만 "확인받은 것" 으로 친다.
+                let merge_reviewed = (tc.name == "apply_agent_merge").then(|| tools::completed_agent_task_ids(&cwd));
                 let mut permission_note: Option<String> = None;
                 match check_permission_with_note(
                     &mut renderer,
@@ -4214,7 +4216,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     });
                     let out = with_wait_beat(
                         tokio::task::spawn_blocking(move || {
-                            tools::dispatch_apply_agent_merge_with_cancel(&input_c, &cwd_c, Some(&rx_c))
+                            tools::dispatch_apply_agent_merge_with_cancel(&input_c, &cwd_c, Some(&rx_c), merge_reviewed.as_deref())
                         }),
                         &settings,
                         &mut renderer,
@@ -4843,7 +4845,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     "agentId": cfg.main_agent.id,
                     "name": cfg.main_agent.name,
                     "stage": "ORCHESTRATE",
-                    "status": "aborted",
+                    "status": "cancelled",
                     "message": crate::i18n::tr("오케스트레이션이 중단되었습니다", "Orchestration aborted"),
                 }));
                 stop_reason = "aborted".to_string();
@@ -6950,6 +6952,7 @@ fn gate_context<'a>(
         host_control: has_host_control(args),
         timeout_ms: settings.interactive_control_timeout_ms,
         restricted,
+        hide_hook_notices: settings.raw_bool("ui.hideHookNotices", true),
     }
 }
 
@@ -8341,7 +8344,7 @@ fn disabled_in_sub_agent(name: &str) -> bool {
         tools::normalize_tool_name(name).as_str(),
         "delegate_task" | "ask_user_question" | "worker_task" | "apply_agent_merge"
             // 다른 작업자의 중지, 워크트리 밖 공용 기억 쓰기, 등록되지 않은 채 실행되는 외부 API 호출.
-            | "worker_task_stop" | "background_cancel" | "brain_write" | "image_generate"
+            | "worker_task_stop" | "worker_task_output" | "background_cancel" | "brain_write" | "image_generate"
     )
 }
 
@@ -13758,7 +13761,7 @@ mod plan35_tests {
         settings.mode = crate::config::RunMode::Auto;
         assert!(!sub_agent_refused(&settings, &cwd, true, "network", "web_fetch", &url));
         assert!(sub_agent_refused(&settings, &cwd, false, "network", "web_fetch", &url), "never looser than before");
-        for name in ["worker_task_stop", "background_cancel", "brain_write", "image_generate"] {
+        for name in ["worker_task_stop", "worker_task_output", "background_cancel", "brain_write", "image_generate"] {
             assert!(disabled_in_sub_agent(name), "{name}");
         }
     }

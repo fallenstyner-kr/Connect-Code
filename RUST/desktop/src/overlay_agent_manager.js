@@ -913,6 +913,10 @@
         '  </div>' +
         '</div>' +
         '<div class="cc-am-row" style="flex-wrap:wrap">' +
+        // 에이전트별 스위치는 원격 호출만 막는다(엔진) — 로컬·메인에는 두지 않는다.
+        (!isMain && agentA2a.transport === "a2a_remote"
+          ? '  <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="ccAmA2aAgentOn"' + (agentA2a.enabled !== false ? " checked" : "") + '/> ' + esc(ko ? "이 에이전트의 원격 A2A 호출 사용" : "Allow remote A2A calls for this agent") + '</label>'
+          : "") +
         '  <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="ccAmA2aVerifyCall"' + (agentA2a.verify_card_on_call ? " checked" : "") + '/> ' + esc(ko ? "호출 전 AgentCard 검증" : "Verify AgentCard before call") + '</label>' +
         '  <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="ccAmA2aGlobalLog"' + (a2aGlobal.record_task_log !== false ? " checked" : "") + '/> ' + esc(ko ? "A2A 태스크 로그 기록 (a2a-tasks.jsonl)" : "Log A2A tasks") + '</label>' +
         '</div>' +
@@ -1604,6 +1608,8 @@
     if (a2aEp) a2aEp.addEventListener("input", function () { agent.a2a.endpoint_url = a2aEp.value.trim(); state.dirty = true; });
     if (a2aCu) a2aCu.addEventListener("input", function () { agent.a2a.agent_card_url = a2aCu.value.trim(); state.dirty = true; });
     if (a2aAu) a2aAu.addEventListener("input", function () { agent.a2a.auth_ref = a2aAu.value.trim(); state.dirty = true; });
+    var a2aOn = bd.querySelector("#ccAmA2aAgentOn");
+    if (a2aOn) a2aOn.addEventListener("change", function () { agent.a2a.enabled = !!a2aOn.checked; state.dirty = true; });
     if (a2aVc) a2aVc.addEventListener("change", function () { agent.a2a.verify_card_on_call = !!a2aVc.checked; state.dirty = true; });
     if (a2aLog) a2aLog.addEventListener("change", function () { cfg.a2a.record_task_log = !!a2aLog.checked; state.dirty = true; });
 

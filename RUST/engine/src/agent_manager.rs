@@ -3284,6 +3284,8 @@ async fn invoke_sub_agent_inner(
                     let ok = remote_state == crate::a2a::TaskState::Completed;
                     let remote_text = if ok { String::new() } else { output.clone() };
                     let latency = started.elapsed().as_millis() as u64;
+                    // 폴링 중 사용자가 멈춘 것은 원격 실패가 아니다 — 다른 중지 경로처럼 "cancelled" 로, 폴백 없이 돌려준다.
+                    let by_user = remote_state == crate::a2a::TaskState::Canceled && is_cancelled_opt(cancel);
                     if cfg.a2a.record_task_log {
                         crate::a2a::append_a2a_task_log(&crate::a2a::A2aTaskLogEntry {
                             task_id: remote_tid.clone(),
@@ -3312,10 +3314,12 @@ async fn invoke_sub_agent_inner(
                         // M-6(plan/17): 원격이 알려 준 실패 사유 · 되묻는 질문을 오류에 싣는다(예전엔 상태 이름만 남았다).
                         error: if ok {
                             None
+                        } else if by_user {
+                            Some("cancelled".to_string())
                         } else {
                             Some(remote_failure_text(remote_state, &remote_text))
                         },
-                        fallback_used: !ok && cfg.routing_policy.fallback_to_main_on_sub_error,
+                        fallback_used: !ok && !by_user && cfg.routing_policy.fallback_to_main_on_sub_error,
                         a2a_task_id: Some(remote_tid),
                         a2a_state: Some(remote_state.as_str().to_string()),
                         protocol: protocol_label,
@@ -7988,6 +7992,34 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let id = resp.task_id().unwrap().to_string();
         let task = store.get_task(&id, None).unwrap();
         assert_eq!(task.metadata.as_ref().and_then(|m| m["agentId"].as_str()), Some("alpha"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// plan/36 N-13: 폴링 중 중지는 원격 실패가 아니다 — "cancelled" 로, 메인 에이전트 폴백 없이 끝난다.
+    #[tokio::test]
+    async fn cancel_while_polling_is_reported_as_cancelled_without_a_fallback() {
+        let ws = temp_ws("n13");
+        let first = rpc_result(&task_json("TASK_STATE_WORKING", ""));
+        let working = rpc_task_result(&task_json("TASK_STATE_WORKING", ""));
+        let (addr, seen, srv) = scripted_a2a_server(Arc::new(move |m, _| match m {
+            "message/send" => (200, first.clone()),
+            _ => (200, working.clone()),
+        }))
+        .await;
+        let mut cfg = remote_cfg(addr, 0);
+        cfg.routing_policy.fallback_to_main_on_sub_error = true;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let (sub, ws_c, cfg_c) = (cfg.sub_agents[0].clone(), ws.clone(), cfg.clone());
+        let run = tokio::spawn(async move { invoke_sub_agent_with_cancel(&sub, &quick_payload(), &cfg_c, &ws_c, Some(&rx)).await });
+        let started = Instant::now();
+        while !seen.lock().unwrap().iter().any(|r| r.contains("tasks/get")) && started.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tx.send(true).unwrap();
+        let res = run.await.unwrap();
+        assert_eq!(res.error.as_deref(), Some("cancelled"), "{res:?}");
+        assert!(!res.fallback_used && !res.ok, "{res:?}");
+        srv.abort();
         let _ = std::fs::remove_dir_all(&ws);
     }
 

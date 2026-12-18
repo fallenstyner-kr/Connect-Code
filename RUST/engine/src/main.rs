@@ -537,8 +537,16 @@ fn sessions(args: &args::CliArgs) -> anyhow::Result<()> {
                 eprintln!("({detail})");
                 std::process::exit(1);
  };
+            let mut rec = session::export_clean_record(&rec);
+            // BUG-001(47차 QA): 영어를 고른 경우에만 내보내는 사본의 중단 표식을 바꾼다. `auto` 는 저장된 안내 글의
+            // 언어를 알 수 없어 `--host-language` 가 영어일 때만 바꾼다.
+            let language = config::Settings::load_silent(&args.config).map(|s| s.language).unwrap_or(config::Language::Auto);
+            let host = args.host_language.as_deref().unwrap_or("");
+            if language == config::Language::En || (language == config::Language::Auto && host.starts_with("en")) {
+                session::localize_interrupt_markers(&mut rec);
+            }
             match args.format.as_deref().unwrap_or("markdown") {
-                "json" => println!("{}", serde_json::to_string_pretty(&session::export_clean_record(&rec))?),
+                "json" => println!("{}", serde_json::to_string_pretty(&rec)?),
                 _ => print!("{}", session::export_markdown(&rec)),
             }
             Ok(())
@@ -1115,22 +1123,18 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
             let auth_ref = v["authRef"].as_str().unwrap_or("");
             let bearer = agent_manager::resolve_api_key(auth_ref, &cwd);
             let timeout = v["timeoutSec"].as_u64().unwrap_or(15);
-            // 끝점이 비어 있는 로컬 A2A 에이전트는 설정에서 합성한 Card 를 보인다(원격 탐색 대상이 아니다).
-            // 카드 주소 칸에 값이 있어도 로컬이면 마찬가지다(`a2a_remote` 는 함수가 `None` 을 돌려준다).
+            // 로컬 A2A 에이전트는 설정에서 합성한 Card 를 보인다(원격 탐색 대상이 아니다) — 끝점 · 카드 주소 칸에
+            // 원격이던 때의 값이 남아 있어도 마찬가지다(`a2a_remote` 는 함수가 `None` 을 돌려준다).
             let endpoint = v["endpointUrl"].as_str().unwrap_or("").trim();
-            let local = if endpoint.is_empty() {
-                v["agentId"].as_str().and_then(|id| {
-                    // D-11(plan/14): 관리 창이 지금 편집 중인 설정(`config`)을 함께 보내면 저장 전의 에이전트도 탐색된다.
-                    let inline = v["config"]
-                        .is_object()
-                        .then(|| serde_json::from_value::<agent_manager::AgentsConfig>(v["config"].clone()).ok())
-                        .flatten();
-                    let cfg = inline.unwrap_or_else(|| agent_manager::load_agents_config(&cwd, settings.as_ref()));
-                    agent_manager::discover_local_agent_card(&cfg, id)
-                })
-            } else {
-                None
-            };
+            let local = v["agentId"].as_str().and_then(|id| {
+                // D-11(plan/14): 관리 창이 지금 편집 중인 설정(`config`)을 함께 보내면 저장 전의 에이전트도 탐색된다.
+                let inline = v["config"]
+                    .is_object()
+                    .then(|| serde_json::from_value::<agent_manager::AgentsConfig>(v["config"].clone()).ok())
+                    .flatten();
+                let cfg = inline.unwrap_or_else(|| agent_manager::load_agents_config(&cwd, settings.as_ref()));
+                agent_manager::discover_local_agent_card(&cfg, id)
+            });
             let res = match local {
                 Some(res) => res,
                 None => {
