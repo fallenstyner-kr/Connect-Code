@@ -7,6 +7,7 @@ pub mod a2a;
 pub mod agent;
 pub mod agent_manager;
 pub mod skill_agents;
+pub mod sub_agent_tools;
 pub mod agents;
 pub mod args;
 pub mod ast_grep;

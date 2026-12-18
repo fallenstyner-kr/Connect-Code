@@ -2277,10 +2277,14 @@ mod tests {
         assert!(!parsed.enabled);
         assert!(!parsed.main_agent.system_prompt.trim().is_empty());
         assert!(connect_engine::agent_manager::validate_agents_config(&parsed).is_ok());
-        for id in ["dev_architect", "dev_coder", "dev_debugger", "dev_reviewer", "dev_verifier"] {
+        for id in ["dev_architect", "dev_coder", "dev_spec_reviewer", "dev_reviewer", "dev_debugger", "dev_verifier"] {
             assert!(parsed.sub_agents.iter().any(|s| s.id == id), "missing {id}");
         }
-        assert_eq!(parsed.sub_agents.len(), 24);
+        assert_eq!(parsed.sub_agents.len(), 25);
+        // 권한 등급이 설치 시 파일에 그대로 적힌다(기본 에이전트가 읽기 전용으로 떨어지면 워크플로가 깨진다).
+        let access = |id: &str| parsed.sub_agents.iter().find(|s| s.id == id).map(|s| s.tool_access);
+        assert_eq!(access("dev_coder"), Some(connect_engine::agent_manager::ToolAccess::ReadWrite));
+        assert_eq!(access("dev_verifier"), Some(connect_engine::agent_manager::ToolAccess::ReadExec));
         let _ = fs::remove_dir_all(&root);
     }
 

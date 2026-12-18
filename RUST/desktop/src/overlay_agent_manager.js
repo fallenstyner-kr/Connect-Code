@@ -960,8 +960,33 @@
           ? '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "최대 재시도 (Max Retries)" : "Max Retries") + '</span><input class="cc-am-input" id="ccAmRetries" type="number" min="0" max="5" value="' + esc(agent.max_retries != null ? agent.max_retries : 2) + '"/></div>'
           : '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "기본 역할" : "Role") + '</span><input class="cc-am-input" type="text" value="Orchestrator (Main)" disabled/></div>') +
         '</div>' +
-        '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "바인딩 스킬이 선언한 도구 (참고용 — 강제되지 않음, 하위 에이전트는 MCP 바인딩 도구만 씁니다)" : "Tools declared by bound skills (informational, not enforced — a sub-agent only gets tools through MCP bindings)") + '</span>' +
+        (!isMain ? toolAccessFieldHtml(agent, ko) : "") +
+        '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "바인딩 스킬이 선언한 도구 (참고용 — 강제되지 않음. 하위 에이전트의 도구는 위의 작업 권한과 MCP 바인딩이 정합니다)" : "Tools declared by bound skills (informational, not enforced — a sub-agent's tools come from the work access above and its MCP bindings)") + '</span>' +
         '<div class="cc-am-test-box">' + esc(reqTools.length ? reqTools.join(", ") : (ko ? "없음 (순수 텍스트/MCP 위임 실행)" : "None (text / bound MCP execution)")) + '</div></div>';
+    }
+
+    // 하위 에이전트의 작업 폴더 권한 등급 — 엔진이 등급별로 도구를 준다(`ToolAccess`).
+    // 작업 폴더 도구는 로컬 OpenAI 호환 서버의 에이전트만 받는다(엔진 `sub_agent_reads_workspace`). 메인 서버를 따르면 메인의 종류를 모른다.
+    function noWorkspaceTools(agent) {
+      var srv = agent.server || {};
+      var remote = agent.a2a && String(agent.a2a.transport || "").toLowerCase() === "a2a_remote";
+      return remote || (!srv.inherit_main && srv.provider_type && srv.provider_type !== "openai_compatible");
+    }
+
+    function toolAccessFieldHtml(agent, ko) {
+      var cur = agent.tool_access || "READ";
+      var opts = [
+        ["READ", ko ? "읽기 전용 (파일 읽기 · git diff)" : "Read-only (read files, git diff)"],
+        ["READ_DOCS", ko ? "읽기 + 새 문서·계획 파일 쓰기" : "Read + write NEW doc/plan files"],
+        ["READ_EXEC", ko ? "읽기 + 허용된 빌드·테스트 명령 실행" : "Read + run allow-listed build/test commands"],
+        ["READ_WRITE", ko ? "격리 워크트리에서 파일 수정 (메인이 병합해야 반영)" : "Edit files in an isolated worktree (main merges)"]
+      ];
+      return '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "작업 폴더 권한" : "Work access") + '</span>' +
+        '<select class="cc-am-select" id="ccAmToolAccess">' +
+        opts.map(function (o) { return '<option value="' + o[0] + '"' + (cur === o[0] ? " selected" : "") + '>' + esc(o[1]) + '</option>'; }).join("") +
+        '</select>' +
+        (noWorkspaceTools(agent) ? '<span class="cc-am-hint" style="font-size:11px;color:#fbbf24">' + esc(ko ? "이 에이전트의 서버(OpenAI 호환이 아님)에서는 작업 폴더 도구가 없어 위 권한이 적용되지 않습니다." : "This agent's server is not OpenAI-compatible, so it gets no workspace tools and the access above has no effect.") + '</span>' : "") +
+        '<span class="cc-am-hint" style="font-size:11px;opacity:.75">' + esc(ko ? "쓰기·실행은 승인 없이 도는 모드(AUTO·전체 권한)에서만 동작하고, 읽기 전용·계획 모드에서는 읽기만 됩니다. 수정 권한은 메인과 같은 서버를 쓰는 에이전트만 적용됩니다." : "Writing and running only work in modes that run without approval (AUTO / full access); read-only and plan modes allow reading only. Edit access applies to agents that share the main server.") + '</span></div>';
     }
 
     // Mode segment (Sub-agent only)
@@ -1649,6 +1674,8 @@
     if (sysP) sysP.addEventListener("input", function () { agent.system_prompt = sysP.value; state.dirty = true; });
     var toIn = bd.querySelector("#ccAmTimeout");
     if (toIn) toIn.addEventListener("change", function () { agent.server.timeout_sec = parseInt(toIn.value, 10) || 60; state.dirty = true; });
+    var accIn = bd.querySelector("#ccAmToolAccess");
+    if (accIn && !isMain) accIn.addEventListener("change", function () { agent.tool_access = accIn.value; state.dirty = true; });
     var retIn = bd.querySelector("#ccAmRetries");
     if (retIn && !isMain) retIn.addEventListener("change", function () { agent.max_retries = Math.max(0, Math.min(5, parseInt(retIn.value, 10) || 0)); state.dirty = true; });
   }

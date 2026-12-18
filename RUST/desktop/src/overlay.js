@@ -1734,6 +1734,30 @@
           modeRow.appendChild(mWrap);
           modeRow.appendChild(stgWrap);
           card.appendChild(modeRow);
+
+          // 작업 폴더 권한 — 엔진이 등급별로 도구를 준다(읽기 전용 · 새 문서 쓰기 · 허용 명령 실행 · 워크트리 수정).
+          var accWrap = el("div", { class: "connect-desktop-field" });
+          accWrap.appendChild(el("label", {}, ko ? "작업 폴더 권한" : "Work access"));
+          var accLabels = {
+            READ: ko ? "읽기 전용" : "Read-only",
+            READ_DOCS: ko ? "읽기 + 새 문서·계획 쓰기" : "Read + write new docs",
+            READ_EXEC: ko ? "읽기 + 빌드·테스트 실행" : "Read + run build/test",
+            READ_WRITE: ko ? "워크트리에서 수정" : "Edit in worktree"
+          };
+          var accSel = el("select", { class: "connect-desktop-select" });
+          Object.keys(accLabels).forEach(function (k) {
+            var o = el("option", { value: k }, accLabels[k]);
+            if ((ag.tool_access || "READ") === k) o.selected = true;
+            accSel.appendChild(o);
+          });
+          accSel.addEventListener("change", function () { ag.tool_access = accSel.value; agentsState.dirty = true; });
+          accWrap.appendChild(accSel);
+          var srvKind = (ag.server && ag.server.provider_type) || "openai_compatible";
+          if ((ag.a2a && String(ag.a2a.transport || "").toLowerCase() === "a2a_remote") || (!(ag.server && ag.server.inherit_main) && srvKind !== "openai_compatible")) {
+            accWrap.appendChild(el("div", { class: "connect-desktop-hint" },
+              ko ? "이 에이전트의 서버는 OpenAI 호환이 아니라 작업 폴더 도구가 없어 위 권한이 적용되지 않습니다." : "This agent's server is not OpenAI-compatible, so it gets no workspace tools and the access above has no effect."));
+          }
+          card.appendChild(accWrap);
         }
 
         // 스킬 + 기능별 MCP 매핑

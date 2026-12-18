@@ -4840,7 +4840,11 @@ pub async fn dispatch_delegate_task_async(
     cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> ToolOutcome {
     let title = input["title"].as_str().unwrap_or("").to_string();
-    let prompt = input["prompt"].as_str().unwrap_or("").to_string();
+    let mut prompt = input["prompt"].as_str().unwrap_or("").to_string();
+    // 등록 에이전트(구현 · 디버거)의 역할 프롬프트 — 대화 이력에는 남기지 않고 실행할 때만 지시문 앞에 붙는다.
+    if let Some(role) = input[crate::agent_manager::ROLE_PROMPT_KEY].as_str().filter(|r| !r.trim().is_empty()) {
+        prompt = format!("{role}\n\n{prompt}");
+    }
     let background = input["background"].as_bool().unwrap_or(false);
     let write_scope: Vec<String> = input["write_scope"]
         .as_array()
@@ -9186,6 +9190,27 @@ pub(crate) mod tests {
         assert!(out.result["message"].as_str().unwrap().contains("sisyphus did: [T]"));
         set_delegate_runner(None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_role_prompt_input_is_put_in_front_of_the_delegate_objective() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_delegate_runner(Some(Box::new(|_agent, _task_id, objective| (true, objective.to_string()))));
+        let dir = std::env::temp_dir().join(format!("connect-rp-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = execute(
+            "delegate_task",
+            &json!({ "title": "T", "prompt": "do the task", "role_prompt": "ROLE-TEXT-X", "agent_id": "sisyphus" }),
+            &dir,
+            PermissionMode::WorkspaceWrite,
+            None,
+        );
+        set_delegate_runner(None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.ok);
+        let msg = out.result["message"].as_str().unwrap().to_string();
+        let (role_at, task_at) = (msg.find("ROLE-TEXT-X"), msg.find("do the task"));
+        assert!(role_at.is_some() && task_at.is_some() && role_at < task_at, "{msg}");
     }
 
     #[test]

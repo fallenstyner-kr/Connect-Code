@@ -4026,3 +4026,52 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 ## v1.3.10 (2026-12-18)
 
 위의 훅 환경 변수 · 훅 실행 안내 숨김 · 47차 QA 수정 · plan/36 수정을 1.3.10 으로 묶었다.
+
+## 하위 에이전트 6역할 워크플로 · 권한 등급 · 컨텍스트 배분 (2026-12-18, 미릴리스)
+
+**요청**: Main Orchestrator → Architect/Planner → Implementer(TDD) → Spec Reviewer → Code Quality Auditor → Systematic Debugger → Verification Gatekeeper 표(권한·컨텍스트 열)대로 동작하도록 현재 하위 에이전트의 설명과 컨텍스트 배분을 정확히 하고 설계를 바꾼다.
+
+**바뀐 것**
+- **`ToolAccess`(`SubAgentConfig.tool_access`, 기본 `READ` — 예전 설정 파일도 그대로 읽힘)**: `READ`(읽기 4종 + `git_diff`) · `READ_DOCS`(+`write_doc` 새 문서·계획 파일만) · `READ_EXEC`(+`run_check` 허용 목록 명령) · `READ_WRITE`(격리 git 워크트리에서 수정). 도구는 등급이 정하고 모델이 고르지 못한다. 새 모듈 `sub_agent_tools.rs`.
+- **`run_check`**: 셸 없이 한 명령만. 연쇄·리다이렉트·치환·따옴표·`%`·`^` 거절, 프로그램은 이름으로(`cargo test|check|build|clippy|nextest|doc`, `cargo fmt --check`, `npm|pnpm|yarn test`·`run test|build|lint|typecheck|check*`, `pytest`, `python -m pytest|unittest|mypy|ruff|flake8`, `go test|build|vet`, `dotnet test|build`, `git status|diff|log|show|rev-parse|ls-files`). `cargo --config`·`-Z`, `git --output` 등 우회 인자 거절. 제한 시간·취소 시 프로세스 트리 정리, 출력은 앞 2KB + 뒤 10KB, 비밀값 마스킹.
+- **`write_doc`**: 작업 폴더 안의 `.md/.markdown/.txt/.rst/.adoc` 새 파일만. 덮어쓰기(`create_new`)·코드·`.git`·보호 경로·작업 폴더 밖(심볼릭 상위 폴더 포함) 거절.
+- **`git_diff`**: `base`/`head`/`paths`/`names_only`. ref·경로에서 옵션·범위·pathspec 마법 거절(`--literal-pathspecs`), 보호 경로(`.env`·키)의 변경 내용은 가린다, 30,000자 상한.
+- **부작용 도구(`write_doc`·`run_check`)는 승인을 물을 수 없는 하위 에이전트이므로 그 실행이 이미 승인 없이 도는 때(AUTO·전체 권한, `!mcp_needs_approval`)에만 동작**하고 계획·읽기 전용(`mcp_blocked`)에서는 거절 사유를 돌려준다(MCP 와 같은 규칙).
+- **`ReadWrite`(구현·디버거)**: `call_sub_agent`/`delegate_task` 가 가리키면 `route_delegate_call` 이 격리 워크트리 `delegate_task` 로 바꾼다 — 역할 프롬프트·워크트리 안내·(창에 맞게 줄인) 배경이 지시문 앞에 실린다. 서버를 따로 지정한 에이전트(그 서버가 조용히 안 쓰이면 안 됨)와 커밋 없는 git 은 읽기 전용 호출로 남는다.
+- **컨텍스트 배분**: 에이전트 창에서 답(`max_tokens`)·시스템 프롬프트·도구 결과 몫(35%)을 뺀 만큼만 지시+배경으로 쓰고 넘으면 배경을 앞 65%+뒤 35% 로 줄여 답에 알린다(`fit_payload_to_window`). 에이전트별 창: 설계 131,072 / 구현·디버거·품질 감사 65,536 / 스펙 감사·관문 32,768(격리 입력만 받는 쪽이 작다). 모든 로컬 하위 에이전트 시스템 프롬프트 끝에 "할 수 있는 일 · 컨텍스트 규칙" 절이 붙는다.
+- **기본 에이전트 6종 재작성**(`dev_architect`/`dev_coder`/`dev_spec_reviewer`(신규)/`dev_reviewer`/`dev_debugger`/`dev_verifier`): 입력 격리 규약(감사자는 스펙+diff 만, 구현자는 해당 태스크만), TDD red→green→커밋, 판정 줄(`VERDICT: PASS|FAIL`, `APPROVED|REJECTED|BLOCKED`). id 는 그대로 두어 기존 설정이 제자리에서 올라간다.
+- **메인 오케스트레이터 기본 프롬프트**: 흐름 제어·태스크 분배·게이트 판정만, 소스 코드 직접 작성 금지(계획·상태 파일만), 설계→구현(병렬·write_scope)→1차 스펙 감사→2차 품질 감사→(실패 시 디버거, 3회 연속 실패면 중단 보고)→두 감사 PASS 한 브랜치만 `apply_agent_merge`→최종 관문 APPROVED 일 때만 완료.
+- **기존 설정 올리기**(`refresh_legacy_dev_agents`): 프롬프트·온도·최대 토큰·창이 예전 기본값 그대로인 에이전트와 예전 기본 메인 프롬프트만 새 기본값으로 바꾸고(켜짐/꺼짐·서버 지정·스킬/MCP/A2A 바인딩은 보존), 사용자가 고친 것은 건드리지 않는다. **화면(관리 창)에 보이는 목록에만 적용되고 저장해야 실행에 반영된다**(실행 쪽은 파일 그대로 읽는다는 기존 규칙).
+- 화면: 설정 패널 에이전트 카드와 에이전트 관리 창 "프롬프트·제한" 탭에 "작업 폴더 권한" 선택칸.
+
+**알려진 한계(결정 필요한 것 포함)**: `ReadWrite` 에이전트의 온도·창 같은 생성 값은 워크트리 실행(메인 서버·모델 그대로)에 적용되지 않는다. `run_check` 허용 목록은 코드 상수이며 설정으로 늘릴 수 없다. 워크트리 실행의 도구 권한은 메인 에이전트 모드를 따른다(계획·읽기 전용에서는 `delegate_task` 자체가 거절된다).
+
+## 6역할 워크플로 점검(plan/37) 결함 수정 (2026-12-18, 미릴리스)
+
+`plan/37`(14건)을 코드와 대조해 실제 문제인 것만 고쳤다. 같은 날 위 절의 미커밋 작업 위에 얹은 수정이다.
+
+- **T-01** 하위 에이전트의 `write_doc`·`run_check` 는 **bash(실행)와 write_file(쓰기)가 모두 카드 없이 도는 모드**(AUTO·전체 허용 등)에서만 열린다(`AgentServerConfig.mutations_need_approval`, 기본 true=닫힘, `apply_runtime_settings` 가 계산). EDIT 처럼 메인이 묻는 모드에서는 닫힌다. MCP 규칙(`mcp_needs_approval`)은 그대로.
+- **T-02** 컨텍스트 몫 계산이 `usize::MAX` 에서 넘치지 않게 `sub_agent_tools::share`(포화 연산)로 교체.
+- **T-03** `run_check` 출력은 읽는 동안 앞 16KiB + 뒤 48KiB 만 남기고(가운데 생략 표시), 손자 프로세스가 파이프를 쥐어도 3초 뒤 풀려난다.
+- **T-04** `git_diff` 는 `--no-renames --no-textconv --literal-pathspecs` 와 `core.quotepath=false`, 따옴표로 시작하는 헤더나 보호 경로 구간은 가린다. `run_check` 의 git 허용 목록에서 `diff`·`show` 를 빼고 `log` 는 `-p`/`--patch`/`rev:path` 를 거절한다.
+- **T-10** `run_check` 인자에 절대 경로·`..`·UNC·`--opt=값` 형태의 작업 폴더 밖 경로가 있으면 거절(`cargo --manifest-path ../x` 등).
+- **T-12** `run_check` 환경에 `PYTHONIOENCODING=utf-8`·`PYTHONUTF8=1`.
+- **T-05/T-06** 워크트리 위임에서 역할 프롬프트를 `prompt` 에 합치지 않고 별도 입력 키 `role_prompt`(`ROLE_PROMPT_KEY`)로 보낸다. `dispatch_delegate_task_async` 가 목표 앞에 붙이고, `agent.rs` 는 히스토리·세션에 남기는 도구 호출 JSON 에서 이 키를 뺀다. `call_sub_agent` 스키마에 선택 필드 `write_scope`·`depends_on`·`acceptance`·`verify_command` 추가(토큰 예산 2,000 아래 유지).
+- **T-07** 카탈로그의 `[edits files in a worktree]` 표시는 서버 상속·비원격·git 커밋이 있을 때만. 아니면 `[reads files; cannot edit here: …]`.
+- **T-08(일부)** 예전 기본 에이전트 올리기는 사용자가 바꾼 **이름**을 보존한다(이름이 예전 기본값일 때만 새 이름).
+- **T-14(화면)** 원격 A2A 이거나 자체 서버가 OpenAI 호환이 아닌 에이전트의 "작업 폴더 권한" 칸에 "효과 없음" 안내.
+- **시험**: 신규 `t01_…`, `a_renamed_or_quoted_protected_file_is_still_hidden`, `huge_output_is_capped_…`, `an_unlimited_budget_does_not_overflow_…`, `a_role_prompt_input_is_put_in_front_of_the_delegate_objective`; 허용·거절 목록 시험 갱신. engine lib 1,529 · desktop 191(첫 실행에서 `editing_a_skill_can_move_its_folder_…` 1건 실패, 단독·재실행 통과 — 부하 의존으로 보며 원인은 조사하지 않음) · installer 20 전부 통과.
+- **고치지 않은 것**: T-09(`write_doc` 은 새 파일만 만들고 덮어쓰지 않아 되돌릴 데이터가 없음) · T-11(`rev_parse` 동기 호출·`git_diff` 취소 미연결 — `wants_worktree_delegate` 와 같은 기존 패턴) · T-13(접두 조회는 정확 일치 id 만 쓰고 스키마가 id 를 열거) · T-14 후반(plan/34 P3 의 기존 동작) · T-08 후반(사용자가 고친 `dev_coder` 프롬프트는 읽기 등급 기본값과 의도적 설정을 구별할 수 없어 그대로 둔다).
+
+## 멀티 에이전트 38차 점검(plan/38) 결함 수정 (2026-12-18, 미릴리스)
+
+`plan/38` 의 6건을 고쳤다. 앞 절(plan/37 수정)과 같은 미커밋 작업 위에 얹은 수정이다.
+
+- **U-01 도구 루프 컨텍스트 상한**: 도구 결과는 하나만 2만 자로 잘랐고 대화 합계는 보지 않아, 창 32K 에이전트가 큰 읽기 서너 번에 서버 400(컨텍스트 초과)으로 통째로 실패했다. 이제 라운드 시작마다 대화 글자 수가 `창 − 답(max_tokens)`의 90%(`conversation_limit_chars`)를 넘으면 **오래된 도구 결과부터** 표지(`COMPACTED_MARK`)로 바꾼다(최근 2개 유지, 호출 짝 보존). 읽기 도구 결과 하나의 상한은 창의 1/3 토큰(최소 4,000자, 천장 2만 자). 서버가 400+"context/exceed" 로 거절하면 한 번만 절반으로 줄여 다시 보낸다(도구는 다시 실행하지 않는다). 창 미설정(0)이면 모두 예전 그대로.
+- **U-02 설계 문서 ↔ 워크트리 구현자**: 구현자(`ReadWrite`)는 마지막 커밋의 워크트리에서 일해 설계자가 `write_doc` 으로 쓴 커밋 전 문서를 볼 수 없다. 워크트리 역할 프롬프트에 그 사실을 적고, 메인 오케스트레이터 기본 프롬프트를 "구현자에게는 명세 본문을 직접 넣고, 감사·검증자에게만 경로를 준다"로 고쳤다(예전 기본값 비교 상수는 그대로).
+- **U-03 `write_doc` 경로**: 장치 이름(`nul.md`·`con.txt`·`COM1`)·`:` 포함(NTFS 대체 스트림)·끝의 점을 거절(`doc_path_problem`). 장치 이름 검사는 OS 와 무관하게 적용된다.
+- **U-04 `toolAccess` 파싱**: 모르는 값·`null`·글자가 아닌 값이 설정 파일 전체를 "손상"으로 만들던 것을, 가장 좁은 등급 `READ` 로 읽도록 바꿨다(대소문자·`-`·공백 허용, 값별로 stderr 에 한 번만 알림). 저장 형태(`READ_WRITE` 등)는 그대로.
+- **U-05 호출 전체 마감**: 도구 루프에 호출 전체 마감(`sub_agent_call_deadline_secs` = 응답 대기 한도 ×3, 300~1800초)을 뒀다. 넘으면 새 라운드 없이 기존 "한도" 마무리 경로로 답을 받는다(실패가 아님, 안내문은 "시간 한도"). `run_check` 한 번은 남은 시간을 넘지 않는다(최소 5초). 마감은 **라운드 사이에만** 확인한다 — 진행 중인 모델 응답 한 번(최대 1,800초)은 끊지 않는다.
+- **U-06 깨진 인자**: 깨진 JSON 인자를 `{}` 로 실행하던 것을 "도구를 실행하지 않았다, 올바른 JSON 으로 다시 보내라"는 결과로 돌려준다. 빈 글자 인자는 `{}`. 호출 id 가 비면 `call_<번호>`(스트림 조립기는 이미 `sub_tc_<번호>` 를 붙이므로 방어용).
+- **시험**: 신규 11건(`u01_*` 2 · `u04_*` · `u05_*` · `u06_*` · `u02_*` · `old_tool_results_…` · `conversation_limits_…` · `context_overflow_errors_…` · `write_doc_refuses_device_names_…`). engine lib 1,539 · desktop 191 · installer 20 · 통합 전부 통과.
+- **알려진 한계**: 토큰 환산은 글자 2개 = 1토큰의 보수적 추정이라 한국어 비중이 큰 대화는 서버 400 재시도 경로가 마지막 방어선이다. 마감 시험은 상수 계산만 단위 시험하고 시간 경과 분기는 실시간 시험을 하지 않았다.

@@ -21,6 +21,13 @@ const WORKSPACE_TOOL_ROUNDS: usize = 10;
 const WORKSPACE_READ_TOOLS: [&str; 4] = ["read_file", "list_dir", "glob", "grep"];
 /// 읽기 도구 결과 하나의 상한(글자) — 하위 에이전트 컨텍스트를 한 파일이 다 쓰지 않게.
 const WORKSPACE_TOOL_RESULT_CHARS: usize = 20_000;
+/// 하위 에이전트 한 번의 도구 루프 전체 마감의 상한(초).
+const SUB_AGENT_CALL_MAX_SECS: u64 = 1800;
+
+/// 도구 루프 전체의 마감(초) — 응답 대기 한도의 3배, 5분 이상 30분 이하.
+fn sub_agent_call_deadline_secs(timeout_sec: u64) -> u64 {
+    timeout_sec.saturating_mul(3).clamp(300, SUB_AGENT_CALL_MAX_SECS)
+}
 /// 로컬 A2A 서버로 들어온 외부 요청의 단계 이름 — 이 요청에는 작업 폴더 도구를 주지 않는다.
 const A2A_HTTP_STAGE: &str = "A2A_HTTP";
 const MAX_SKILL_BODY_BYTES: usize = 16 * 1024;
@@ -42,6 +49,60 @@ pub enum ExecutionMode {
 impl Default for ExecutionMode {
     fn default() -> Self {
         ExecutionMode::Auto
+    }
+}
+
+/// 하위 에이전트가 작업 폴더에서 할 수 있는 일의 등급. 도구는 등급이 정하고 모델이 고르지 못한다.
+/// - `Read`: 읽기 4종 + `git_diff` (기본값 — 예전 설정 파일도 이렇게 읽힌다)
+/// - `ReadDocs`: `Read` + `write_doc`(새 문서·계획 파일만)
+/// - `ReadExec`: `Read` + `run_check`(허용 목록의 빌드·테스트·린트·읽기 git)
+/// - `ReadWrite`: 격리 git 워크트리에서 파일을 고친다(`delegate_task` 경로) — 메인이 병합해야 반영된다
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub enum ToolAccess {
+    #[default]
+    #[serde(rename = "READ")]
+    Read,
+    #[serde(rename = "READ_DOCS")]
+    ReadDocs,
+    #[serde(rename = "READ_EXEC")]
+    ReadExec,
+    #[serde(rename = "READ_WRITE")]
+    ReadWrite,
+}
+
+impl ToolAccess {
+    /// 대소문자 · `-` · 공백을 가리지 않고 읽는다. 모르는 글자면 `None`.
+    pub fn parse_lenient(raw: &str) -> Option<Self> {
+        let key: String = raw.trim().chars().map(|c| if matches!(c, '-' | ' ') { '_' } else { c.to_ascii_uppercase() }).collect();
+        match key.as_str() {
+            "READ" | "READ_ONLY" => Some(Self::Read),
+            "READ_DOCS" => Some(Self::ReadDocs),
+            "READ_EXEC" => Some(Self::ReadExec),
+            "READ_WRITE" | "READWRITE" => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
+}
+
+/// 손으로 고친 설정의 오타 하나가 파일 전체를 "손상"으로 만들어 멀티 에이전트를 끄지 않게 한다 —
+/// 모르는 값·`null`·글자가 아닌 값은 **가장 좁은 등급(`READ`)** 으로 읽고 한 번 알린다(넓어지는 쪽으로 틀리지 않는다).
+impl<'de> serde::Deserialize<'de> for ToolAccess {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = <Value as serde::Deserialize>::deserialize(d)?;
+        Ok(match v.as_str().and_then(Self::parse_lenient) {
+            Some(a) => a,
+            None => {
+                // 설정은 실행마다 다시 읽는다 — 같은 값은 한 번만 알린다(데스크톱은 stderr 를 경고 카드로 보인다).
+                static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let shown = v.to_string();
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if !v.is_null() && !seen.contains(&shown) {
+                    eprintln!("[agents] unknown toolAccess {shown} — treated as READ");
+                    seen.push(shown);
+                }
+                Self::Read
+            }
+        })
     }
 }
 
@@ -119,6 +180,11 @@ pub struct AgentServerConfig {
     /// 하위 에이전트는 물을 수 없으므로 "항상 허용"한 도구만 부른다.
     #[serde(skip)]
     pub mcp_needs_approval: bool,
+    /// 하위 에이전트의 `write_doc` · `run_check` 를 승인 카드 없이 돌려도 되는 실행이 **아니다**(`apply_runtime_settings` 가 정한다).
+    /// MCP 호출은 EDIT · RUN 에서도 묻지 않는 것이 사용자 결정이라 `mcp_needs_approval` 을 쓸 수 없다 — 셸과 파일 쓰기가 묻는 모드에서
+    /// 하위 에이전트가 대신 실행하면 승인을 우회한다. 계산되기 전에는 닫혀 있다.
+    #[serde(skip)]
+    pub mutations_need_approval: bool,
 }
 
 /// 메인에서 이어받은 API 키. `{:?}` 로 찍혀도 값이 나오지 않는다.
@@ -174,8 +240,12 @@ impl AgentsConfig {
         self.main_agent.server.mcp_settings = settings.raw.clone();
         let main_server = self.main_agent.server.clone();
         let mcp_needs_approval = !crate::agent::runs_without_a_card(settings, cwd, "mcp", "mcp", &json!({}));
+        // 셸 명령과 파일 쓰기 둘 다 카드 없이 도는 실행(AUTO · 전체 권한 등)에서만 하위 에이전트의 `run_check` · `write_doc` 를 연다.
+        let mutations_need_approval = !(crate::agent::runs_without_a_card(settings, cwd, "bash", "execute", &json!({ "command": "git status" }))
+            && crate::agent::runs_without_a_card(settings, cwd, "write_file", "write", &json!({ "path": "docs/plan.md", "content": "x" })));
         for sub in &mut self.sub_agents {
             sub.server.mcp_needs_approval = mcp_needs_approval;
+            sub.server.mutations_need_approval = mutations_need_approval;
             if sub.server.inherit_main {
                 sub.server.adopt_main_server(&main_server, settings);
             }
@@ -218,6 +288,7 @@ impl Default for AgentServerConfig {
             mcp_settings: Value::Null,
             mcp_blocked: false,
             mcp_needs_approval: false,
+            mutations_need_approval: true,
         }
     }
 }
@@ -463,6 +534,9 @@ pub struct SubAgentConfig {
     pub description: String,
     #[serde(alias = "systemPrompt")]
     pub system_prompt: String,
+    /// 작업 폴더에서 할 수 있는 일의 등급(기본 `READ`).
+    #[serde(alias = "toolAccess")]
+    pub tool_access: ToolAccess,
     #[serde(alias = "maxRetries")]
     pub max_retries: u32,
     pub skills: Vec<SkillBinding>,
@@ -482,6 +556,7 @@ impl Default for SubAgentConfig {
             execution_stage: ExecutionStage::OnDemand,
             description: String::new(),
             system_prompt: String::new(),
+            tool_access: ToolAccess::default(),
             max_retries: 1,
             skills: Vec::new(),
             mcp_bindings: Vec::new(),
@@ -696,6 +771,7 @@ pub fn load_agents_config_with_warning(
     let (mut cfg, warning) = load_agents_config_unmerged(cwd, settings);
     // 개발 전담 + 번들 스킬 전담 기본 하위 에이전트 — 관리 창 · 설정 화면에 보이는 목록에만 섞는다.
     // 실행 쪽(`load_existing_*`)은 파일에 있는 그대로라, 사용자가 저장하기 전에는 기존 멀티에이전트 동작이 바뀌지 않는다.
+    crate::skill_agents::refresh_legacy_dev_agents(&mut cfg);
     crate::skill_agents::merge_builtin_dev_agents(&mut cfg);
     if bundled_skill_agents_on(settings) {
         crate::skill_agents::merge_builtin_agents(&mut cfg);
@@ -1558,6 +1634,8 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
         return None;
     }
 
+    // 커밋 있는 git 인가 — 워크트리로 일하는 에이전트가 있을 때만 한 번 확인한다(턴마다 git 을 여러 번 부르지 않는다).
+    let git_head = auto_subs.iter().any(|s| s.tool_access == ToolAccess::ReadWrite).then(|| crate::multiedit::rev_parse(cwd, "HEAD").is_some()).unwrap_or(false);
     let mut catalog_lines = Vec::new();
     let mut id_enum = Vec::new();
     for sub in &auto_subs {
@@ -1607,7 +1685,18 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
         } else {
             String::new()
         };
-        let reads_part = if sub_agent_reads_workspace(sub) { " [reads files]" } else { "" };
+        let reads_part = if !sub_agent_reads_workspace(sub) {
+            ""
+        } else {
+            match sub.tool_access {
+                ToolAccess::Read => " [reads files]",
+                ToolAccess::ReadDocs => " [reads files, writes docs]",
+                ToolAccess::ReadExec => " [reads files, runs checks]",
+                // 메인 서버를 쓰고 커밋 있는 git 일 때만 워크트리로 간다(`as_worktree_writer_call`) — 아니면 읽기 전용으로 돈다.
+                ToolAccess::ReadWrite if worktree_possible(sub, git_head) => " [edits files in a worktree]",
+                ToolAccess::ReadWrite => " [reads files; cannot edit here: needs the main server and a git repo with a commit]",
+            }
+        };
         catalog_lines.push(format!(
             "- {} ({}){}{}: {}{}{}{}",
             sub.id, sub.name, reads_part, role_part, sub.description, skills_part, mcp_part, a2a_part
@@ -1621,7 +1710,7 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
         "function": {
             "name": "call_sub_agent",
             "description": format!(
-                "Delegate a task to a specialised sub-agent; it returns its report to you. Delegate when: the request has independent parts (call several sub-agents in the same turn, up to {parallel} run in parallel); you changed code and want an independent review or verification; a large change needs a design or plan first; or a task clearly matches an agent's role below. Do it yourself for a one-line edit or a single lookup. Agents marked [reads files] read workspace files themselves (read_file, list_dir, glob, grep): give them the paths and what to look for instead of pasting file contents. The others see only what you put in context_summary. No sub-agent can edit files or run commands: apply and verify their result yourself, or hand a change that edits files to delegate_task without agent_id. Call the agents listed here with this tool.\nAvailable sub-agents:\n{}",
+                "Delegate a task to a specialised sub-agent; it returns its report to you. Delegate when: the request has independent parts (call several sub-agents in the same turn, up to {parallel} run in parallel); you changed code and want an independent review or verification; a large change needs a design or plan first; or a task clearly matches an agent's role below. Do it yourself for a one-line edit or a single lookup. Agents marked [reads files] read workspace files themselves (read_file, list_dir, glob, grep, git_diff): give them the paths, the branch or BASE..HEAD to compare, and what to look for instead of pasting file contents. [writes docs] may create new plan/doc files; [runs checks] may run allow-listed build/test/lint commands and report the real output; [edits files in a worktree] works in an isolated git worktree and its branch must be reviewed, then merged with apply_agent_merge. Untagged agents see only what you put in context_summary. An agent without a writes/runs/edits tag cannot edit files or run commands: apply and verify its result yourself. Call the agents listed here with this tool.\nAvailable sub-agents:\n{}",
                 catalog_lines.join("\n")
             ),
             "parameters": {
@@ -1649,7 +1738,11 @@ pub fn build_auto_routing_tool_def(cfg: &AgentsConfig, cwd: &Path) -> Option<Val
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Image files inside the workspace for the sub-agent to look at. Images the user attached to this request are forwarded automatically."
-                    }
+                    },
+                    "write_scope": { "type": "array", "items": { "type": "string" }, "description": "worktree agents: files it may change" },
+                    "depends_on": { "type": "array", "items": { "type": "string" }, "description": "worktree agents: task ids to wait for" },
+                    "acceptance": { "type": "array", "items": { "type": "string" }, "description": "worktree agents: done criteria" },
+                    "verify_command": { "type": "string", "description": "worktree agents: verify command" }
                 },
                 "required": ["agent_id", "objective"]
             }
@@ -1727,6 +1820,9 @@ pub fn delegate_as_sub_agent_call(cfg: &AgentsConfig, tool: &str, input: &Value)
 /// 고칠 수 없다. `agent_id` 만 떼어 워크트리 `delegate_task` 로 돌린다. 다른 서버를 지정한 에이전트는 그 서버가 조용히
 /// 안 쓰이면 안 되므로 예전처럼 바꾼다.
 pub fn route_delegate_call(cfg: &AgentsConfig, name: &mut String, input: &mut Value, cwd: &Path) {
+    if as_worktree_writer_call(cfg, name, input, cwd) {
+        return;
+    }
     if name == "delegate_task" && wants_worktree_delegate(cfg, input, cwd) {
         if let Some(obj) = input.as_object_mut() {
             obj.remove("agent_id");
@@ -1738,6 +1834,74 @@ pub fn route_delegate_call(cfg: &AgentsConfig, name: &mut String, input: &mut Va
     if name == "call_sub_agent" {
         fill_sub_agent_objective(input);
     }
+}
+
+/// 이 `ReadWrite` 에이전트의 호출이 지금 격리 워크트리로 갈 수 있는가.
+fn worktree_possible(sub: &SubAgentConfig, has_head: bool) -> bool {
+    has_head && sub.server.inherit_main && !sub.a2a.transport.eq_ignore_ascii_case("a2a_remote")
+}
+
+/// `ReadWrite` 에이전트(구현 · 디버거)를 부르는 `call_sub_agent` / `delegate_task` 를 격리 워크트리 `delegate_task` 로 바꾼다.
+/// 에이전트의 시스템 프롬프트(역할 · 규칙)와 배경은 지시문 앞에 실린다 — 워크트리 실행은 메인 서버·모델을 그대로 쓴다.
+/// 서버를 따로 지정했거나(그 서버가 조용히 안 쓰이면 안 된다) 커밋 있는 git 이 아니면 바꾸지 않아 읽기 전용 호출로 남는다.
+fn as_worktree_writer_call(cfg: &AgentsConfig, name: &mut String, input: &mut Value, cwd: &Path) -> bool {
+    if name != "call_sub_agent" && name != "delegate_task" {
+        return false;
+    }
+    let Some(wanted) = input["agent_id"].as_str().map(|s| s.trim().to_lowercase()) else {
+        return false;
+    };
+    let Some(sub) = cfg.sub_agents.iter().find(|s| {
+        s.execution_mode != ExecutionMode::Disabled
+            && s.tool_access == ToolAccess::ReadWrite
+            && s.server.inherit_main
+            && !s.a2a.transport.eq_ignore_ascii_case("a2a_remote")
+            && (s.id.to_lowercase() == wanted || s.name.trim().to_lowercase() == wanted)
+    }) else {
+        return false;
+    };
+    if crate::multiedit::rev_parse(cwd, "HEAD").is_none() {
+        return false;
+    }
+    let text = |keys: &[&str]| keys.iter().find_map(|k| input[*k].as_str().filter(|v| !v.trim().is_empty())).unwrap_or("").to_string();
+    let objective = text(&["objective", "prompt", "title"]);
+    if objective.is_empty() {
+        return false;
+    }
+    let (role_prompt, _) = build_sub_agent_system_prompt(sub, cwd);
+    let role_prompt = format!("{role_prompt}\n\n{}", capabilities_section_for_worktree());
+    // 역할 프롬프트는 수천 자라 `prompt` 에 넣으면 메인의 대화 이력 · 세션 파일에 호출마다 쌓인다 — 따로 실어 두고
+    // 이력에는 남기지 않는다(`agent.rs`). 실행할 때 `dispatch_delegate_task_async` 가 지시문 앞에 붙인다.
+    let budget = crate::sub_agent_tools::context_budget_chars(sub.server.context_window, sub.server.max_tokens, role_prompt.chars().count(), true);
+    let (objective, _) = crate::sub_agent_tools::fit_text(&objective, crate::sub_agent_tools::share(budget, 60));
+    let (context, _) = crate::sub_agent_tools::fit_text(
+        &text(&["context_summary"]),
+        budget.saturating_sub(objective.chars().count() + 400),
+    );
+    let mut prompt = format!("## Task\n{objective}");
+    if !context.trim().is_empty() {
+        prompt.push_str(&format!("\n\n## Context from the main agent\n{context}"));
+    }
+    if let Some(fmt) = input["expected_output_format"].as_str().filter(|f| !f.trim().is_empty() && *f != "markdown") {
+        prompt.push_str(&format!("\n\nWrite the final report as {fmt}."));
+    }
+    let mut call = json!({ "title": sub.name, "prompt": prompt, ROLE_PROMPT_KEY: role_prompt });
+    for key in ["write_scope", "acceptance", "verify_command", "depends_on", "background"] {
+        if !input[key].is_null() {
+            call[key] = input[key].clone();
+        }
+    }
+    *name = "delegate_task".to_string();
+    *input = call;
+    true
+}
+
+/// `delegate_task` 입력에서 역할 프롬프트를 따로 싣는 키 — 대화 이력에는 남기지 않고 실행할 때만 지시문 앞에 붙는다.
+pub const ROLE_PROMPT_KEY: &str = "role_prompt";
+
+/// 워크트리에서 일하는 `ReadWrite` 에이전트에게 붙이는 안내 — 읽기 전용 에이전트의 `capabilities_section` 과 달리 파일을 고칠 수 있다.
+fn capabilities_section_for_worktree() -> String {
+    "## Capabilities & context rules\n- You work in an isolated git worktree: edit files and run commands there. Your changes are committed to a branch and reviewed before the main agent merges them.\n- The worktree starts from the last commit: files that are not committed yet (plan or spec documents) do not exist there. Use only the spec written in the task below; if it points to a file you cannot find, say so instead of guessing.\n- Context isolation: you start with only the task and context below, not the main conversation. If something you need is missing, say exactly what is missing instead of guessing.\n- Finish with a short report: what changed (files), the tests you ran with their result, and anything left undone.".to_string()
 }
 
 fn wants_worktree_delegate(cfg: &AgentsConfig, input: &Value, cwd: &Path) -> bool {
@@ -3400,6 +3564,20 @@ async fn invoke_sub_agent_inner(
     }
 
     // ── Local A2A Bus + 독립 LLM 서버 + 바인딩 MCP 도구 실행 경로 ──
+    let (mut system_prompt, _required_tools) = build_sub_agent_system_prompt(sub, cwd);
+    let has_enabled_mcp = sub
+        .mcp_bindings
+        .iter()
+        .any(|m| m.enabled && !m.server_name.trim().is_empty());
+    // plan/34 P1: 메인 에이전트가 부른 호출이면 작업 폴더를 스스로 읽게 한다(외부 A2A 요청은 제외).
+    let workspace_tools = sub_agent_reads_workspace(sub) && payload.stage != A2A_HTTP_STAGE;
+    if workspace_tools {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&capabilities_section(sub));
+    }
+    // 컨텍스트 배분: 지시 · 배경이 이 에이전트의 창(답 · 시스템 프롬프트 · 도구 결과 몫을 뺀)을 넘지 않게 줄인다.
+    let (fitted, trimmed_chars) = fit_payload_to_window(sub, payload, system_prompt.chars().count(), workspace_tools);
+    let payload = &fitted;
     let store = crate::a2a::A2aTaskStore::new();
     let user_payload =
         serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.objective.clone());
@@ -3416,14 +3594,6 @@ async fn invoke_sub_agent_inner(
     );
     store.update_status(&a2a_task_id, crate::a2a::TaskState::Working, None);
 
-    let (system_prompt, _required_tools) = build_sub_agent_system_prompt(sub, cwd);
-    let has_enabled_mcp = sub
-        .mcp_bindings
-        .iter()
-        .any(|m| m.enabled && !m.server_name.trim().is_empty());
-    // plan/34 P1: 메인 에이전트가 부른 호출이면 작업 폴더를 스스로 읽게 한다(외부 A2A 요청은 제외).
-    let workspace_tools = sub_agent_reads_workspace(sub) && payload.stage != A2A_HTTP_STAGE;
-
     let send_images = crate::p12_auth::should_send_images(&sub.server.vision_input, &sub.server.base_url);
     let images: Vec<(&'static str, String)> = if send_images {
         payload.image_paths.iter().take(MAX_SUB_AGENT_IMAGES).filter_map(|p| crate::provider::load_image(Path::new(p))).collect()
@@ -3437,6 +3607,16 @@ async fn invoke_sub_agent_inner(
             "[Notice] Images were not sent: this sub-agent's server is remote (setting visionInput).",
         )
     });
+    let trim_note = (trimmed_chars > 0).then(|| {
+        crate::i18n::tr(
+            &format!("[알림] 전달한 배경 {trimmed_chars}자를 이 에이전트의 컨텍스트 창({} 토큰)에 맞게 줄였습니다. 필요한 부분을 더 좁혀 다시 지시하세요.", sub.server.context_window),
+            &format!("[Notice] {trimmed_chars} chars of the context you passed were cut to fit this agent's context window ({} tokens). Narrow the context and ask again if something needed was lost.", sub.server.context_window),
+        )
+    });
+    let unsent_note = match (unsent_note, trim_note) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (a, b) => a.or(b),
+    };
 
     let mut last_err = String::new();
     let mut was_cancelled = false;
@@ -3654,6 +3834,41 @@ fn sub_agent_reads_workspace(sub: &SubAgentConfig) -> bool {
         && !sub.server.base_url.trim().starts_with("stub://")
 }
 
+/// 부작용이 있는 하위 에이전트 도구(`write_doc` · `run_check`)를 써도 되는가 — 승인을 물을 수 없으므로 그 실행이
+/// 이미 자동 승인(AUTO · 전체 권한)이고 계획 · 읽기 전용이 아닐 때만.
+fn sub_agent_mutations_allowed(sub: &SubAgentConfig) -> bool {
+    !sub.server.mcp_blocked && !sub.server.mutations_need_approval
+}
+
+/// 시스템 프롬프트 끝에 붙는 "할 수 있는 일 · 컨텍스트 규칙" — 모델이 도구 밖의 일을 시도하거나 모자란 정보를 짐작하지 않게.
+fn capabilities_section(sub: &SubAgentConfig) -> String {
+    format!(
+        "## Capabilities & context rules\n- Tools: {}\n- Context isolation: you start with only the task payload below and what you read yourself, not the main conversation. If something you need is missing, say exactly what is missing instead of guessing.\n- Finish with a short report the main agent can use directly: verdict or result first, then evidence (file:line, command output).",
+        crate::sub_agent_tools::access_summary(sub.tool_access, sub_agent_mutations_allowed(sub))
+    )
+}
+
+/// 지시 · 배경 · 초안이 에이전트의 컨텍스트 창을 넘으면 배경(앞 65% + 뒤 35%)부터 줄인다. 줄인 글자 수를 함께 돌려준다.
+fn fit_payload_to_window(sub: &SubAgentConfig, payload: &TaskPayload, system_chars: usize, with_tools: bool) -> (TaskPayload, usize) {
+    let budget = crate::sub_agent_tools::context_budget_chars(sub.server.context_window, sub.server.max_tokens, system_chars, with_tools);
+    let mut out = payload.clone();
+    let mut omitted = 0;
+    // 지시가 예산의 60% 를 넘는 일은 드물다 — 그래도 넘으면 지시도 줄여 배경 몫이 0 이 되지 않게 한다.
+    let (objective, cut) = crate::sub_agent_tools::fit_text(&payload.objective, crate::sub_agent_tools::share(budget, 60));
+    out.objective = objective;
+    omitted += cut;
+    let mut room = budget.saturating_sub(out.objective.chars().count() + payload.expected_output_format.chars().count() + 400);
+    if let Some(draft) = payload.parent_draft.as_deref() {
+        let (text, cut) = crate::sub_agent_tools::fit_text(draft, room / 2);
+        room = room.saturating_sub(text.chars().count());
+        out.parent_draft = Some(text);
+        omitted += cut;
+    }
+    let (ctx, cut) = crate::sub_agent_tools::fit_text(&payload.context_summary, room);
+    out.context_summary = ctx;
+    (out, omitted + cut)
+}
+
 /// 하위 에이전트에게 줄 읽기 도구 정의 — 엔진 도구 스키마 그대로.
 fn workspace_read_tool_defs() -> Vec<Value> {
     crate::tools::tool_definitions()
@@ -3664,7 +3879,7 @@ fn workspace_read_tool_defs() -> Vec<Value> {
 
 /// 읽기 도구 하나를 실행해 모델에게 돌려줄 글을 만든다. 작업 폴더 밖과 민감 경로(키·`.env`·사용자 폴더 상태 파일)는
 /// 메인 에이전트라면 승인을 물을 자리라, 물을 수 없는 하위 에이전트는 거절한다.
-fn run_workspace_read_tool(name: &str, args: &Value, cwd: &Path) -> String {
+fn run_workspace_read_tool(name: &str, args: &Value, cwd: &Path, cap: usize) -> String {
     let args = crate::tools::normalize_tool_input(args);
     if crate::permissions::reads_outside(&args, cwd, &[]) {
         return json!({ "error": "sub-agents can only read inside the workspace" }).to_string();
@@ -3682,11 +3897,11 @@ fn run_workspace_read_tool(name: &str, args: &Value, cwd: &Path) -> String {
     } else {
         json!({ "ok": false, "error": out.message }).to_string()
     };
-    if text.chars().count() <= WORKSPACE_TOOL_RESULT_CHARS {
+    if text.chars().count() <= cap {
         return text;
     }
-    let head: String = text.chars().take(WORKSPACE_TOOL_RESULT_CHARS).collect();
-    format!("{head}\n…[truncated at {WORKSPACE_TOOL_RESULT_CHARS} chars — read a smaller range with offset/limit]")
+    let head: String = text.chars().take(cap).collect();
+    format!("{head}\n…[truncated at {cap} chars — read a smaller range with offset/limit]")
 }
 
 /// 서버가 요청 자체를 거절한 오류인가 (연결 실패 · 시간 초과와 구별).
@@ -3872,6 +4087,7 @@ async fn invoke_sub_agent_with_mcp_tools(
         tool_defs.extend(
             workspace_read_tool_defs()
                 .into_iter()
+                .chain(crate::sub_agent_tools::extra_tool_defs(sub.tool_access))
                 .filter(|d| !tool_map.contains_key(d["function"]["name"].as_str().unwrap_or(""))),
         );
     }
@@ -3895,30 +4111,49 @@ async fn invoke_sub_agent_with_mcp_tools(
     let mut used_tools: Vec<String> = Vec::new();
     let mut final_text = String::new();
     let mut finished = false;
+    // U-01(plan/38): 대화 전체가 창을 넘지 않게 — 오래된 도구 결과부터 표지로 바꾼다(창 미설정이면 제한 없음).
+    let conversation_limit = crate::sub_agent_tools::conversation_limit_chars(sub.server.context_window, sub.server.max_tokens);
+    let result_cap = crate::sub_agent_tools::tool_result_cap(sub.server.context_window, WORKSPACE_TOOL_RESULT_CHARS);
+    let mut overflow_retried = false;
+    // U-05(plan/38): 호출 전체의 마감 — 라운드마다 응답 대기 한도는 있어도 전체 한도가 없었다. 넘으면 새 라운드 없이 마무리한다.
+    let loop_started = Instant::now();
+    let loop_deadline = Duration::from_secs(sub_agent_call_deadline_secs(timeout_sec));
+    let mut hit_deadline = false;
 
-    for _round in 0..rounds {
+    for round in 0..rounds {
+        if round > 0 && loop_started.elapsed() >= loop_deadline {
+            hit_deadline = true;
+            break;
+        }
+        if let Some(limit) = conversation_limit {
+            crate::sub_agent_tools::compact_tool_results(&mut messages, limit, 2);
+        }
         // plan/06 §3.4: 서브에이전트 LLM 호출도 `"stream": true` 로 전환해 토큰 단위 스트리밍과
         // 즉각 취소를 지원한다(mock JSON 서버는 응답 헤더/본문 자동 판별로 하위 호환 유지).
-        let body = json!({
-            "model": sub.server.model_id,
-            "stream": true,
-            "temperature": sub.server.temperature,
-            "top_p": sub.server.top_p,
-            "max_tokens": sub.server.max_tokens,
-            "messages": messages,
-            "tools": tool_defs,
-        });
-        let mut body = body;
-        add_top_k(&mut body, &sub.server);
-        let (msg_text, tool_calls) = send_openai_compat_streamed(
-            client,
-            &url,
-            api_key.as_deref(),
-            &body,
-            Duration::from_secs(timeout_sec),
-            cancel,
-        )
-        .await?;
+        let (msg_text, tool_calls) = loop {
+            let mut body = json!({
+                "model": sub.server.model_id,
+                "stream": true,
+                "temperature": sub.server.temperature,
+                "top_p": sub.server.top_p,
+                "max_tokens": sub.server.max_tokens,
+                "messages": messages,
+                "tools": tool_defs,
+            });
+            add_top_k(&mut body, &sub.server);
+            match send_openai_compat_streamed(client, &url, api_key.as_deref(), &body, Duration::from_secs(timeout_sec), cancel).await {
+                Ok(v) => break v,
+                // 서버가 "대화가 창보다 길다"고 하면 한 번만 더 줄여 다시 보낸다(도구는 다시 실행하지 않는다 — 요청만 다시).
+                Err(e) if !overflow_retried && crate::sub_agent_tools::is_context_overflow(&e) => {
+                    overflow_retried = true;
+                    let half = crate::sub_agent_tools::conversation_chars(&messages) / 2;
+                    if crate::sub_agent_tools::compact_tool_results(&mut messages, half, 1) == 0 {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let mut msg = json!({ "role": "assistant", "content": msg_text });
         if !tool_calls.is_empty() {
             msg["tool_calls"] = Value::Array(tool_calls.clone());
@@ -3938,10 +4173,27 @@ async fn invoke_sub_agent_with_mcp_tools(
         let mut active_servers: Vec<String> = Vec::new();
 
         for (idx, tc) in tool_calls.into_iter().enumerate() {
-            let tc_id = tc["id"].as_str().unwrap_or("call_1").to_string();
+            // 서버가 호출 id 를 생략하면 호출마다 다른 id 를 준다 — 같은 id 면 결과 짝이 어긋난다.
+            let tc_id = tc["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("call_{idx}"));
             let fn_name = tc["function"]["name"].as_str().unwrap_or("").to_string();
             let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
-            let args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+            // 인자가 없는 도구는 빈 글자를 보내기도 한다 — 그건 `{}`. 깨진 JSON 은 빈 인자로 실행하지 않고 모델에게 알린다.
+            let args_val: Value = if raw_args.trim().is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_str(raw_args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let head: String = raw_args.chars().take(120).collect();
+                        immediate_results.push((
+                            idx,
+                            tc_id,
+                            json!({ "error": format!("The arguments of '{fn_name}' are not valid JSON ({e}); the tool was not run. Send the call again with valid JSON arguments. Got: {head}") }).to_string(),
+                        ));
+                        continue;
+                    }
+                }
+            };
 
             if let Some((srv_name, real_name)) = tool_map.get(&fn_name).cloned() {
                 let refused = leases
@@ -3986,7 +4238,22 @@ async fn invoke_sub_agent_with_mcp_tools(
                 live_note("tool", &fn_name);
                 let (name, cwd_c) = (crate::tools::normalize_tool_name(&fn_name), cwd.to_path_buf());
                 join_set.spawn_blocking(move || {
-                    let out = run_workspace_read_tool(&name, &args_val, &cwd_c);
+                    let out = run_workspace_read_tool(&name, &args_val, &cwd_c, result_cap);
+                    (idx, tc_id, Ok(out))
+                });
+            } else if workspace_tools && crate::sub_agent_tools::handles(&crate::tools::normalize_tool_name(&fn_name), sub.tool_access) {
+                let name = crate::tools::normalize_tool_name(&fn_name);
+                let allowed = sub_agent_mutations_allowed(sub);
+                // 부작용이 있는 도구를 실제로 돌렸다면 실패해도 처음부터 다시 부르지 않는다(Z-03).
+                if allowed && crate::sub_agent_tools::is_mutating(&name) {
+                    tools_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                live_note("tool", &name);
+                let (cwd_c, cancel_c) = (cwd.to_path_buf(), cancel.cloned());
+                // 명령 하나가 호출 전체의 남은 시간을 넘지 않게(최소 5초).
+                let check_secs = timeout_sec.min(loop_deadline.saturating_sub(loop_started.elapsed()).as_secs().max(5));
+                join_set.spawn_blocking(move || {
+                    let out = crate::sub_agent_tools::run(&name, &args_val, &cwd_c, allowed, check_secs, cancel_c.as_ref());
                     (idx, tc_id, Ok(out))
                 });
             } else {
@@ -4043,14 +4310,24 @@ async fn invoke_sub_agent_with_mcp_tools(
     // 한 번 더 물어 답을 받고, 그래도 비면 "한도에 닿았다"는 표지를 답으로 올린다 — 호출자의 빈 답 오류는
     // "Max Tokens 를 늘리세요"라는 틀린 조치를 안내했고, 오류로 돌려주면 재시도가 도구를 또 실행한다.
     if !finished && !is_cancelled_opt(cancel) {
-        problems.push(crate::i18n::tr(
-            &format!("도구 호출 한도({rounds}라운드)에 닿았습니다"),
-            &format!("hit the tool-call limit ({rounds} rounds)"),
-        ));
+        problems.push(if hit_deadline {
+            crate::i18n::tr(
+                &format!("하위 에이전트 실행 시간 한도({}초)에 닿았습니다", loop_deadline.as_secs()),
+                &format!("hit the sub-agent time limit ({} s)", loop_deadline.as_secs()),
+            )
+        } else {
+            crate::i18n::tr(
+                &format!("도구 호출 한도({rounds}라운드)에 닿았습니다"),
+                &format!("hit the tool-call limit ({rounds} rounds)"),
+            )
+        });
         messages.push(json!({
             "role": "user",
             "content": "[Tool-call limit reached] You cannot call any more tools. Answer now in plain text with what you have, and say what is still missing.",
         }));
+        if let Some(limit) = conversation_limit {
+            crate::sub_agent_tools::compact_tool_results(&mut messages, limit, 1);
+        }
         let mut body = json!({
             "model": sub.server.model_id,
             "stream": true,
@@ -4076,8 +4353,8 @@ async fn invoke_sub_agent_with_mcp_tools(
         }
         if final_text.trim().is_empty() {
             final_text = crate::i18n::tr(
-                &format!("[하위 에이전트가 도구 호출 한도({rounds}라운드)에 닿아 최종 답을 내지 못했습니다]"),
-                &format!("[The sub-agent hit its tool-call limit ({rounds} rounds) without a final answer]"),
+                &format!("[하위 에이전트가 {}에 닿아 최종 답을 내지 못했습니다]", if hit_deadline { format!("시간 한도({}초)", loop_deadline.as_secs()) } else { format!("도구 호출 한도({rounds}라운드)") }),
+                &format!("[The sub-agent hit its {} without a final answer]", if hit_deadline { format!("time limit ({} s)", loop_deadline.as_secs()) } else { format!("tool-call limit ({rounds} rounds)") }),
             );
         }
     }
@@ -5677,7 +5954,136 @@ required_tools:
         assert!(desc.contains("up to 4 run in parallel"), "{desc}");
         assert!(desc.contains("- reader (reader) [reads files]"), "{desc}");
         assert!(desc.contains("- remote (reader):") && !desc.contains("- remote (reader) [reads files]"), "{desc}");
-        assert!(desc.contains("delegate_task without agent_id"), "{desc}");
+        assert!(desc.contains("apply_agent_merge") && desc.contains("[runs checks]"), "{desc}");
+    }
+
+    /// T-01: 하위 에이전트의 쓰기·실행은 셸과 파일 쓰기가 카드 없이 도는 실행에서만 열린다 — MCP 는 EDIT 에서도 묻지 않지만
+    /// (2026-12-16 결정) 그것을 따라가면 EDIT 에서 승인 없이 명령이 돈다.
+    #[test]
+    fn t01_sub_agent_writes_and_runs_open_only_where_the_main_agent_would_not_ask() {
+        use crate::config::{PermissionMode, RunMode};
+        let ws = temp_ws("t01");
+        let state = |mode: RunMode, perm: PermissionMode| {
+            let mut settings = Settings::default();
+            settings.mode = mode;
+            settings.permission_mode = perm;
+            let mut cfg = AgentsConfig::default();
+            cfg.sub_agents.push(always_on("g", ExecutionStage::OnDemand, "http://127.0.0.1:1/v1", "m"));
+            cfg.apply_runtime_settings(&settings, &ws);
+            let sub = &cfg.sub_agents[0];
+            (sub_agent_mutations_allowed(sub), sub.server.mcp_needs_approval)
+        };
+        assert_eq!(state(RunMode::Auto, PermissionMode::WorkspaceWrite), (true, false), "AUTO 는 연다");
+        assert_eq!(state(RunMode::Edit, PermissionMode::WorkspaceWrite), (false, false), "EDIT 는 MCP 는 묻지 않지만 쓰기·실행은 닫는다");
+        assert!(!state(RunMode::Plan, PermissionMode::WorkspaceWrite).0, "계획 모드");
+        assert!(!state(RunMode::Auto, PermissionMode::ReadOnly).0, "읽기 전용");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 권한 등급은 카탈로그 표시에 그대로 드러난다 — 메인이 어느 에이전트가 파일을 쓰고 명령을 돌리는지 알아야 한다.
+    #[test]
+    fn the_catalog_tags_each_access_level() {
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let mk = |id: &str, access: ToolAccess| {
+            let mut a = always_on(id, ExecutionStage::OnDemand, "http://127.0.0.1:1/v1", "m");
+            a.execution_mode = ExecutionMode::Auto;
+            a.tool_access = access;
+            a
+        };
+        cfg.sub_agents = vec![
+            mk("a_read", ToolAccess::Read),
+            mk("b_docs", ToolAccess::ReadDocs),
+            mk("c_exec", ToolAccess::ReadExec),
+            mk("d_write", ToolAccess::ReadWrite),
+        ];
+        cfg.sub_agents[3].server.inherit_main = true;
+        let repo = git_repo("tags-git");
+        let desc = build_auto_routing_tool_def(&cfg, &repo).unwrap()["function"]["description"].as_str().unwrap().to_string();
+        for (id, tag) in [("a_read", "[reads files]"), ("b_docs", "[reads files, writes docs]"), ("c_exec", "[reads files, runs checks]"), ("d_write", "[edits files in a worktree]")] {
+            assert!(desc.contains(&format!("- {id} ({id}) {tag}")), "{id}: {desc}");
+        }
+        // 워크트리로 갈 수 없으면(git 이 아니거나 서버를 따로 지정) 편집한다고 표시하지 않는다.
+        let plain = temp_ws("tags-plain");
+        let no_git = build_auto_routing_tool_def(&cfg, &plain).unwrap()["function"]["description"].as_str().unwrap().to_string();
+        assert!(!no_git.contains("- d_write (d_write) [edits files in a worktree]") && no_git.contains("cannot edit here"), "{no_git}");
+        cfg.sub_agents[3].server.inherit_main = false;
+        let own = build_auto_routing_tool_def(&cfg, &repo).unwrap()["function"]["description"].as_str().unwrap().to_string();
+        assert!(own.contains("cannot edit here"), "{own}");
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    /// 구현·디버거(`ReadWrite`)를 `call_sub_agent` 로 불러도 격리 워크트리 `delegate_task` 로 간다 —
+    /// 역할 프롬프트와 배경은 지시문에 실리고, 커밋 있는 git 이 아니거나 서버를 따로 지정했으면 읽기 전용 호출로 남는다.
+    #[test]
+    fn a_read_write_agent_is_routed_to_a_worktree_with_its_role_prompt() {
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let mut coder = always_on("dev_coder", ExecutionStage::OnDemand, "http://127.0.0.1:1/v1", "m");
+        coder.server.inherit_main = true;
+        coder.tool_access = ToolAccess::ReadWrite;
+        coder.system_prompt = "ROLE: implement one task with TDD.".into();
+        let mut own = always_on("own_writer", ExecutionStage::OnDemand, "http://127.0.0.1:2/v1", "m");
+        own.tool_access = ToolAccess::ReadWrite;
+        let mut reader = always_on("rev", ExecutionStage::OnDemand, "http://127.0.0.1:3/v1", "m");
+        reader.server.inherit_main = true;
+        cfg.sub_agents = vec![coder, own, reader];
+        let route = |agent: &str, ws: &Path| {
+            let (mut name, mut input) = ("call_sub_agent".to_string(), json!({ "agent_id": agent, "objective": "add login", "context_summary": "spec: POST /login", "write_scope": ["src/login.rs"] }));
+            route_delegate_call(&cfg, &mut name, &mut input, ws);
+            (name, input)
+        };
+        let plain = temp_ws("rw-route-plain");
+        assert_eq!(route("dev_coder", &plain).0, "call_sub_agent", "git 이 아니면 워크트리를 못 만든다");
+        let repo = temp_ws("rw-route-git");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args).current_dir(&repo).output().map(|o| o.status.success()).unwrap_or(false);
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let (name, input) = route("dev_coder", &repo);
+        assert_eq!(name, "delegate_task");
+        assert!(input.get("agent_id").is_none() && input["write_scope"] == json!(["src/login.rs"]), "{input}");
+        let prompt = input["prompt"].as_str().unwrap();
+        assert!(prompt.contains("add login") && prompt.contains("spec: POST /login"), "{prompt}");
+        assert!(!prompt.contains("ROLE: implement"), "역할 프롬프트는 이력에 남는 prompt 에 섞지 않는다: {prompt}");
+        let role = input[ROLE_PROMPT_KEY].as_str().unwrap();
+        assert!(role.contains("ROLE: implement one task with TDD.") && role.contains("isolated git worktree"), "{role}");
+        assert_eq!(route("own_writer", &repo).0, "call_sub_agent", "서버를 따로 지정한 에이전트는 그 서버가 쓰이도록 그대로");
+        assert_eq!(route("rev", &repo).0, "call_sub_agent", "읽기 전용 에이전트는 바뀌지 않는다");
+        let _ = std::fs::remove_dir_all(&plain);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// 컨텍스트 배분: 창을 넘는 배경은 줄이고(앞 · 뒤 유지) 지시는 보존하며, 창에 들어가면 그대로 둔다.
+    #[test]
+    fn the_context_you_pass_is_fitted_to_the_agent_window() {
+        let mut sub = always_on("small", ExecutionStage::OnDemand, "http://127.0.0.1:1/v1", "m");
+        sub.server.context_window = 8192;
+        sub.server.max_tokens = 2048;
+        let big = format!("{}MIDDLE{}", "H".repeat(60_000), "T".repeat(60_000));
+        let payload = TaskPayload {
+            task_id: "t".into(),
+            stage: "AUTO".into(),
+            objective: "review this".into(),
+            context_summary: big,
+            expected_output_format: "markdown".into(),
+            parent_draft: None,
+            image_paths: Vec::new(),
+        };
+        let (fit, cut) = fit_payload_to_window(&sub, &payload, 2_000, true);
+        assert!(cut > 100_000 - 20_000, "{cut}");
+        assert_eq!(fit.objective, "review this", "지시는 줄이지 않는다");
+        assert!(fit.context_summary.starts_with('H') && fit.context_summary.ends_with('T') && fit.context_summary.contains("chars omitted"));
+        assert!(!fit.context_summary.contains("MIDDLE"));
+        assert!(fit.context_summary.chars().count() < 8192 * 2, "창(토큰) × 2 글자를 넘지 않는다");
+        sub.server.context_window = 131_072;
+        let (same, none) = fit_payload_to_window(&sub, &payload, 2_000, true);
+        assert_eq!((none, same.context_summary == payload.context_summary), (0, true));
     }
 
     #[test]
@@ -6795,6 +7201,217 @@ while ($null -ne ($line = $reader.ReadLine())) {
         drop(seen);
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    fn tool_call(index: usize, id: &str, name: &str, args: Value) -> Value {
+        json!({ "index": index, "id": id, "type": "function", "function": { "name": name, "arguments": args.to_string() } })
+    }
+
+    fn git_repo(label: &str) -> PathBuf {
+        let repo = temp_ws(label);
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args).current_dir(&repo).output().map(|o| o.status.success()).unwrap_or(false);
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(repo.join("a.txt"), "one\ntwo-changed\n").unwrap();
+        repo
+    }
+
+    /// 권한 등급: 게이트키퍼(`ReadExec`)는 허용 목록 명령을 실제로 실행하고 다른 명령은 거절한다. 읽기 전용 에이전트는 실행 · 쓰기
+    /// 도구를 받지 않고, 승인이 필요한 실행에서는 `ReadExec` 라도 실행하지 못한다.
+    #[tokio::test]
+    async fn access_levels_decide_which_tools_a_sub_agent_gets_and_can_use() {
+        let repo = git_repo("access-exec");
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let calls = || vec![
+            tool_call(0, "c1", "run_check", json!({ "command": "git rev-parse --is-inside-work-tree" })),
+            tool_call(1, "c2", "run_check", json!({ "command": "rm -rf a.txt" })),
+            tool_call(2, "c3", "git_diff", json!({})),
+            tool_call(3, "c4", "write_doc", json!({ "path": "x.md", "content": "no" })),
+        ];
+        let turn = |c: Vec<Value>| sse_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": c } }] })]);
+        let done = || sse_reply(vec![json!({ "choices": [{ "delta": { "content": "VERDICT: APPROVED" } }] })]);
+
+        // ① 자동 승인 실행의 ReadExec
+        let (base, seen) = scripted_server(vec![turn(calls()), done()]).await;
+        let mut gate = always_on("gate", ExecutionStage::OnDemand, &base, "m");
+        gate.tool_access = ToolAccess::ReadExec;
+        gate.server.mutations_need_approval = false;
+        let res = invoke_sub_agent(&gate, &read_payload("AUTO"), &cfg, &repo).await;
+        assert!(res.ok, "{:?}", res.error);
+        {
+            let seen = seen.lock().unwrap();
+            assert!(seen[0].contains("\"name\":\"run_check\"") && seen[0].contains("\"name\":\"git_diff\""), "{}", seen[0]);
+            assert!(!seen[0].contains("\"name\":\"write_doc\""), "ReadExec 는 문서 쓰기 도구가 없다");
+            assert!(seen[0].contains("Capabilities & context rules"), "권한 안내가 시스템 프롬프트에 실린다");
+            assert!(seen[1].contains("true"), "git 이 실제로 실행되어 결과가 간다: {}", seen[1]);
+            assert!(seen[1].contains("not an allowed check command"), "{}", seen[1]);
+            assert!(seen[1].contains("two-changed"), "git_diff 가 작업 폴더 변경을 돌려준다: {}", seen[1]);
+            assert!(seen[1].contains("not allowed for this agent"), "{}", seen[1]);
+        }
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\ntwo-changed\n", "거절된 rm 은 실행되지 않았다");
+
+        // ② 승인이 필요한 실행 — 실행 도구는 거절하고 사유를 돌려준다
+        let (base, seen) = scripted_server(vec![turn(vec![tool_call(0, "c1", "run_check", json!({ "command": "git status" }))]), done()]).await;
+        let mut gate = always_on("gate2", ExecutionStage::OnDemand, &base, "m");
+        gate.tool_access = ToolAccess::ReadExec;
+        assert!(gate.server.mutations_need_approval, "계산되기 전에는 닫혀 있다");
+        let res = invoke_sub_agent(&gate, &read_payload("AUTO"), &cfg, &repo).await;
+        assert!(res.ok, "{:?}", res.error);
+        assert!(seen.lock().unwrap()[1].contains("cannot ask for it"), "{}", seen.lock().unwrap()[1]);
+
+        // ③ ReadDocs 는 새 문서만 만든다 — 코드 · 덮어쓰기는 거절
+        let (base, seen) = scripted_server(vec![
+            turn(vec![
+                tool_call(0, "d1", "write_doc", json!({ "path": "docs/plan.md", "content": "# plan" })),
+                tool_call(1, "d2", "write_doc", json!({ "path": "src/evil.rs", "content": "fn main(){}" })),
+                tool_call(2, "d3", "run_check", json!({ "command": "git status" })),
+            ]),
+            sse_reply(vec![json!({ "choices": [{ "delta": { "content": "plan written: docs/plan.md" } }] })]),
+        ])
+        .await;
+        let mut arch = always_on("arch", ExecutionStage::OnDemand, &base, "m");
+        arch.tool_access = ToolAccess::ReadDocs;
+        arch.server.mutations_need_approval = false;
+        let res = invoke_sub_agent(&arch, &read_payload("AUTO"), &cfg, &repo).await;
+        assert!(res.ok, "{:?}", res.error);
+        assert_eq!(std::fs::read_to_string(repo.join("docs/plan.md")).unwrap(), "# plan");
+        assert!(!repo.join("src/evil.rs").exists());
+        let seen = seen.lock().unwrap();
+        assert!(seen[1].contains("only documentation files may be written"), "{}", seen[1]);
+        assert!(seen[1].contains("not allowed for this agent"), "ReadDocs 에는 run_check 가 없다: {}", seen[1]);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&repo);
+
+        // ④ 읽기 전용(기본)은 실행 · 쓰기 도구 정의를 아예 받지 않는다
+        let ws = temp_ws("access-read");
+        let (base, seen) = scripted_server(vec![sse_reply(vec![json!({ "choices": [{ "delta": { "content": "ok" } }] })])]).await;
+        let reader = always_on("reader2", ExecutionStage::OnDemand, &base, "m");
+        assert_eq!(reader.tool_access, ToolAccess::Read);
+        assert!(invoke_sub_agent(&reader, &read_payload("AUTO"), &cfg, &ws).await.ok);
+        let first = seen.lock().unwrap()[0].clone();
+        assert!(first.contains("\"name\":\"git_diff\"") && !first.contains("run_check") && !first.contains("write_doc"), "{first}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    fn read_big_turn(i: usize) -> (u16, &'static str, Vec<Vec<u8>>) {
+        sse_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": [tool_call(0, &format!("c{i}"), "read_file", json!({ "path": "big.txt" }))] } }] })])
+    }
+
+    /// U-01(plan/38): 도구 루프의 대화가 창을 넘지 않는다 — 작은 창에서 큰 읽기를 반복해도 오래된 결과는 표지로 바뀐다.
+    #[tokio::test]
+    async fn u01_old_tool_results_are_compacted_so_the_conversation_stays_inside_the_window() {
+        let ws = temp_ws("u01-compact");
+        std::fs::write(ws.join("big.txt"), "line of text\n".repeat(3000)).unwrap();
+        let mut replies: Vec<_> = (0..5).map(read_big_turn).collect();
+        replies.push(sse_reply(vec![json!({ "choices": [{ "delta": { "content": "done reading" } }] })]));
+        let (base, seen) = scripted_server(replies).await;
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let mut sub = always_on("reader", ExecutionStage::OnDemand, &base, "m");
+        sub.server.context_window = 8192;
+        sub.server.max_tokens = 2048;
+        let res = invoke_sub_agent(&sub, &read_payload("AUTO"), &cfg, &ws).await;
+        assert!(res.ok, "{:?}", res.error);
+        assert_eq!(res.output, "done reading");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        assert!(!seen[1].contains(crate::sub_agent_tools::COMPACTED_MARK), "처음엔 줄일 것이 없다");
+        let last = &seen[5];
+        assert!(last.contains(crate::sub_agent_tools::COMPACTED_MARK), "오래된 결과는 표지로 바뀐다");
+        // 한도는 창 8192 − 답 2048 = 6144 토큰 → 글자 약 11,000. 마지막 요청 본문도 그 근처(JSON 포장 여유 포함)에 머문다.
+        assert!(last.len() < 16_000, "요청이 창을 넘지 않는다: {} bytes", last.len());
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// U-01: 서버가 "컨텍스트가 길다"고 거절하면 한 번만 더 줄여 다시 보내고, 도구는 다시 실행하지 않는다.
+    #[tokio::test]
+    async fn u01_a_context_overflow_error_is_retried_once_with_less_history() {
+        let ws = temp_ws("u01-overflow");
+        std::fs::write(ws.join("big.txt"), "x".repeat(15_000)).unwrap();
+        let mut replies: Vec<_> = (0..3).map(read_big_turn).collect();
+        replies.push((400, "application/json", vec![json!({ "error": { "message": "context length exceeded: 9000 > 4096" } }).to_string().into_bytes()]));
+        replies.push(sse_reply(vec![json!({ "choices": [{ "delta": { "content": "answer after compaction" } }] })]));
+        let (base, seen) = scripted_server(replies).await;
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let sub = always_on("reader", ExecutionStage::OnDemand, &base, "m"); // 창 미설정 → 먼저 줄이지 않는다
+        let res = invoke_sub_agent(&sub, &read_payload("AUTO"), &cfg, &ws).await;
+        assert!(res.ok, "{:?}", res.error);
+        assert_eq!(res.output, "answer after compaction");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 5, "도구 3라운드 + 거절 1 + 다시 보낸 1");
+        assert!(!seen[3].contains(crate::sub_agent_tools::COMPACTED_MARK));
+        assert!(seen[4].contains(crate::sub_agent_tools::COMPACTED_MARK), "다시 보낸 요청은 줄어 있다");
+        assert!(seen[4].len() < seen[3].len(), "{} < {}", seen[4].len(), seen[3].len());
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// U-06(plan/38): 깨진 JSON 인자는 빈 인자로 실행하지 않고 모델에게 알린다. 인자가 빈 글자인 도구는 `{}` 로 부른다.
+    #[tokio::test]
+    async fn u06_malformed_tool_arguments_are_reported_not_run_as_empty() {
+        let ws = temp_ws("u06-args");
+        std::fs::write(ws.join("a.txt"), "alpha").unwrap();
+        let broken = json!({ "index": 0, "id": "", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\": \"a.txt\"" } });
+        let empty = json!({ "index": 1, "id": "", "type": "function", "function": { "name": "list_dir", "arguments": "" } });
+        let (base, seen) = scripted_server(vec![
+            sse_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": [broken, empty] } }] })]),
+            sse_reply(vec![json!({ "choices": [{ "delta": { "content": "ok" } }] })]),
+        ])
+        .await;
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        let sub = always_on("reader", ExecutionStage::OnDemand, &base, "m");
+        let res = invoke_sub_agent(&sub, &read_payload("AUTO"), &cfg, &ws).await;
+        assert!(res.ok, "{:?}", res.error);
+        let second = seen.lock().unwrap()[1].clone();
+        assert!(second.contains("not valid JSON") && second.contains("the tool was not run"), "{second}");
+        assert!(second.contains("a.txt"), "빈 인자 list_dir 은 실행되어 목록이 간다: {second}");
+        // 스트림 조립기가 빈 id 에 `sub_tc_<번호>` 를 붙인다 — 호출마다 달라 결과 짝이 어긋나지 않는다.
+        assert!(second.contains("sub_tc_0") && second.contains("sub_tc_1"), "{second}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// U-05(plan/38): 호출 전체의 마감은 응답 대기 한도의 3배, 5분~30분 안이다.
+    #[test]
+    fn u05_the_whole_call_has_a_deadline_between_five_and_thirty_minutes() {
+        assert_eq!(sub_agent_call_deadline_secs(10), 300);
+        assert_eq!(sub_agent_call_deadline_secs(180), 540);
+        assert_eq!(sub_agent_call_deadline_secs(600), 1800);
+        assert_eq!(sub_agent_call_deadline_secs(u64::MAX), 1800, "넘치지 않는다");
+    }
+
+    /// U-02(plan/38): 워크트리 구현자는 커밋 전 파일이 안 보인다는 안내를 역할 프롬프트로 받는다 — 이력에 쌓이는 `prompt` 가 아니라.
+    #[test]
+    fn u02_the_worktree_role_prompt_says_uncommitted_files_are_invisible() {
+        let note = capabilities_section_for_worktree();
+        assert!(note.contains("last commit") && note.contains("not committed yet"), "{note}");
+    }
+
+    /// U-04(plan/38): 손으로 고친 `toolAccess` 의 오타가 설정 파일 전체를 손상으로 만들지 않는다. 모르는 값은 가장 좁은 등급.
+    #[test]
+    fn u04_a_mistyped_tool_access_does_not_break_the_whole_config() {
+        let parse = |v: Value| -> ToolAccess {
+            let cfg: AgentsConfig = serde_json::from_value(json!({ "enabled": true, "subAgents": [{ "id": "a", "toolAccess": v }] })).expect("the file must still parse");
+            cfg.sub_agents[0].tool_access
+        };
+        assert_eq!(parse(json!("Read_Write")), ToolAccess::ReadWrite);
+        assert_eq!(parse(json!("read-exec")), ToolAccess::ReadExec);
+        assert_eq!(parse(json!(" READ_DOCS ")), ToolAccess::ReadDocs);
+        assert_eq!(parse(json!("bogus")), ToolAccess::Read);
+        assert_eq!(parse(json!(null)), ToolAccess::Read);
+        assert_eq!(parse(json!(7)), ToolAccess::Read);
+        // 저장 형태는 그대로
+        assert_eq!(serde_json::to_value(ToolAccess::ReadWrite).unwrap(), json!("READ_WRITE"));
+        let cfg: AgentsConfig = serde_json::from_value(json!({ "enabled": true, "subAgents": [{ "id": "a" }] })).unwrap();
+        assert_eq!(cfg.sub_agents[0].tool_access, ToolAccess::Read, "필드가 없으면 기본값");
     }
 
     /// plan/34 P1: 로컬 A2A 서버로 들어온 외부 요청에는 작업 폴더 도구를 주지 않는다(파일 노출 범위를 넓히지 않는다).

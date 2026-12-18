@@ -2896,7 +2896,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             let tool_calls_json: Vec<serde_json::Value> = turn
                 .tool_calls
                 .iter()
-                .map(|tc| json!({ "id": tc.id, "type": "function", "function": { "name": tc.name, "arguments": tc.input.to_string() } }))
+                .map(|tc| {
+                    // 역할 프롬프트(수천 자)는 실행할 때만 붙는다 — 이력 · 세션 파일에 호출마다 쌓이지 않게 뺀다.
+                    let mut input = tc.input.clone();
+                    if let Some(obj) = input.as_object_mut() {
+                        obj.remove(crate::agent_manager::ROLE_PROMPT_KEY);
+                    }
+                    json!({ "id": tc.id, "type": "function", "function": { "name": tc.name, "arguments": input.to_string() } })
+                })
                 .collect();
             history.push(json!({
                 "role": "assistant",
