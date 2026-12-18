@@ -4075,3 +4075,7 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 - **U-06 깨진 인자**: 깨진 JSON 인자를 `{}` 로 실행하던 것을 "도구를 실행하지 않았다, 올바른 JSON 으로 다시 보내라"는 결과로 돌려준다. 빈 글자 인자는 `{}`. 호출 id 가 비면 `call_<번호>`(스트림 조립기는 이미 `sub_tc_<번호>` 를 붙이므로 방어용).
 - **시험**: 신규 11건(`u01_*` 2 · `u04_*` · `u05_*` · `u06_*` · `u02_*` · `old_tool_results_…` · `conversation_limits_…` · `context_overflow_errors_…` · `write_doc_refuses_device_names_…`). engine lib 1,539 · desktop 191 · installer 20 · 통합 전부 통과.
 - **알려진 한계**: 토큰 환산은 글자 2개 = 1토큰의 보수적 추정이라 한국어 비중이 큰 대화는 서버 400 재시도 경로가 마지막 방어선이다. 마감 시험은 상수 계산만 단위 시험하고 시간 경과 분기는 실시간 시험을 하지 않았다.
+
+## v1.3.11 (2026-12-18)
+
+위의 하위 에이전트 6역할 워크플로·권한 등급·컨텍스트 배분(plan/37·38 점검 수정 포함)을 1.3.11 로 묶었다(커밋 38dc636). 버전 문자열 6곳(`Cargo.toml` · VS Code `package.json`/`version.ts` · VS2022 `AssemblyInfo.cs`(3줄)/`ConnectCodePackage.cs`/`source.extension.vsixmanifest`)을 올리고 `build.ps1 all` 로 전체 재빌드했다.
