@@ -3128,6 +3128,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                         s.id == target_id
                                             && s.execution_mode != crate::agent_manager::ExecutionMode::Disabled
                                     })?;
+                                    // 쓸 수 없는 입력 그림이 있는 이미지 서버 호출은 미리 실행하지 않는다 — 아래 순차 경로가 사유와 함께 실패시킨다.
+                                    if image_request_rejected(sub, &history, &tc.input, &cwd, &settings).is_some() {
+                                        return None;
+                                    }
                                     let payload = crate::agent_manager::TaskPayload {
                                         task_id: tc.id.clone(),
                                         stage: "AUTO".to_string(),
@@ -3346,6 +3350,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         Err(crate::i18n::tr(
                             "call_sub_agent 에는 비어 있지 않은 objective 가 필요합니다 — 하위 에이전트에게 시킬 일을 objective 에 적어 다시 부르세요.",
                             "call_sub_agent needs a non-empty 'objective' — put the task for the sub-agent in 'objective' and call it again.",
+                        ))
+                    } else if let Some(bad) = am_cfg.as_ref().and_then(|cfg| cfg.sub_agents.iter().find(|s| s.id == target_id && s.execution_mode != crate::agent_manager::ExecutionMode::Disabled)).and_then(|sub| image_request_rejected(sub, &history, &input, &cwd, &settings)) {
+                        Err(crate::i18n::tr(
+                            &format!("입력 이미지를 쓸 수 없어 이미지 서버를 부르지 않았습니다 — 없는 파일이거나 작업 폴더 밖입니다: {}. 글자만으로 새로 그리지 않았습니다. 경로를 확인해 다시 부르세요.", bad.join(", ")),
+                            &format!("The image server was not called because an input image cannot be used (missing file or outside the workspace): {}. Nothing was drawn from the text alone. Check the path and call again.", bad.join(", ")),
                         ))
                     } else if let Some(cfg) = &am_cfg {
                         if let Some(sub) = cfg.sub_agents.iter().find(|s| {
@@ -9271,6 +9280,28 @@ fn sub_agent_images(history: &[Value], input: &Value, cwd: &std::path::Path, set
     out
 }
 
+/// 모델이 `image_paths` 로 지정했는데 `sub_agent_images` 가 걸러 낸 경로(없는 파일 · 작업 폴더 밖).
+fn rejected_image_paths(history: &[Value], input: &Value, cwd: &std::path::Path, settings: &Settings) -> Vec<String> {
+    let kept = sub_agent_images(history, input, cwd, settings);
+    input["image_paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|raw| !kept.contains(&cwd.join(raw).to_string_lossy().into_owned()))
+        .map(String::from)
+        .collect()
+}
+
+/// 이미지 서버에 "이 그림을 고쳐 줘"를 보냈는데 그림이 걸러졌다면 호출하지 않는다 — 글자만으로 새로 그린 그림이 성공처럼 돌아온다.
+/// 걸러진 경로가 있고 대상이 이미지 서버 에이전트일 때 그 경로 목록.
+fn image_request_rejected(sub: &crate::agent_manager::SubAgentConfig, history: &[Value], input: &Value, cwd: &std::path::Path, settings: &Settings) -> Option<Vec<String>> {
+    if sub.server.provider_type != crate::sub_agent_image::PROVIDER {
+        return None;
+    }
+    Some(rejected_image_paths(history, input, cwd, settings)).filter(|v| !v.is_empty())
+}
+
 /// `/status` — 지금 실행에 실제로 적용되는 값. 키는 있고 없음만, 서버 주소의 계정 정보는 뺀다.
 /// 문구는 UI 언어를 따른다 (39차 QA BUG-005 — 영문 UI 에서도 한국어였다).
 fn status_text(cwd: &Path, settings: &Settings, session_file: &Path) -> String {
@@ -13538,6 +13569,7 @@ mod sub_agent_image_tests {
         ];
         let input = json!({ "image_paths": ["in.png", "../outside.png", "missing.png"] });
         let got = sub_agent_images(&history, &input, &ws, &Settings::default());
+        assert_eq!(rejected_image_paths(&history, &input, &ws, &Settings::default()), vec!["../outside.png".to_string(), "missing.png".to_string()]);
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[0], "C:/a/shot.png");
         assert!(got[1].ends_with("in.png"));
