@@ -24,6 +24,19 @@ const WORKSPACE_TOOL_RESULT_CHARS: usize = 20_000;
 /// 하위 에이전트 한 번의 도구 루프 전체 마감의 상한(초).
 const SUB_AGENT_CALL_MAX_SECS: u64 = 1800;
 
+/// 하위 에이전트 호출의 응답 대기 한도(초). 에이전트가 기본값(60)이 아닌 값을 정했으면 그것, 아니면 전역 정책(이미지 서버는 최소 5분).
+fn sub_agent_timeout_sec(sub: &SubAgentConfig, cfg: &AgentsConfig) -> u64 {
+    if sub.server.timeout_sec > 0 && sub.server.timeout_sec != DEFAULT_SERVER_TIMEOUT_SEC {
+        sub.server.timeout_sec
+    } else if sub.server.provider_type == crate::sub_agent_image::PROVIDER {
+        // 이미지 생성은 한 장에 몇 분이 걸린다(실서버 256x256 이 72~235초). 60초 기본값이면 늘 시간 초과다 — 정하지 않았으면 넉넉히.
+        cfg.routing_policy.sub_agent_timeout_sec.max(crate::sub_agent_image::DEFAULT_TIMEOUT_SEC)
+    } else {
+        cfg.routing_policy.sub_agent_timeout_sec
+    }
+    .clamp(5, 600)
+}
+
 /// 도구 루프 전체의 마감(초) — 응답 대기 한도의 3배, 5분 이상 30분 이하.
 fn sub_agent_call_deadline_secs(timeout_sec: u64) -> u64 {
     timeout_sec.saturating_mul(3).clamp(300, SUB_AGENT_CALL_MAX_SECS)
@@ -139,7 +152,7 @@ impl ExecutionStage {
 #[serde(default)]
 pub struct AgentServerConfig {
     #[serde(alias = "providerType")]
-    pub provider_type: String, // "openai_compatible" | "ollama_native" | "anthropic" | "gemini"
+    pub provider_type: String, // "openai_compatible" | "ollama_native" | "anthropic" | "gemini" | "openai_images"
     #[serde(alias = "baseUrl")]
     pub base_url: String,
     #[serde(alias = "apiKeyRef")]
@@ -163,6 +176,9 @@ pub struct AgentServerConfig {
     /// 없어 `false` 로 읽혀 지정해 둔 서버가 그대로 유지된다.
     #[serde(alias = "inheritMain")]
     pub inherit_main: bool,
+    /// 이미지 생성 서버(`openai_images`)가 만들 그림의 크기 `가로x세로`. 비었거나 맞지 않으면 512x512.
+    #[serde(alias = "imageSize")]
+    pub image_size: String,
     /// 실행할 때만 채운다(저장 · 화면 전송 안 함) — `apply_runtime_settings` 참조.
     #[serde(skip)]
     pub inherited_api_key: InheritedKey,
@@ -283,6 +299,7 @@ impl Default for AgentServerConfig {
             context_window: 32768,
             timeout_sec: DEFAULT_SERVER_TIMEOUT_SEC,
             inherit_main: false,
+            image_size: String::new(),
             inherited_api_key: InheritedKey::default(),
             vision_input: Value::Null,
             mcp_settings: Value::Null,
@@ -311,6 +328,10 @@ impl AgentServerConfig {
     /// 모델)를 맞춘다. 메인이 서버를 지정하지 않았으면(빈 주소) 메인 대화가 쓰는 앱 설정의 서버를 따른다.
     /// 온도 · top-p · top-k · 최대 토큰 · 컨텍스트 창 · 시간 제한은 하위 에이전트 자신의 값을 유지한다.
     pub fn adopt_main_server(&mut self, main: &AgentServerConfig, settings: &Settings) {
+        // 이미지 서버는 채팅 서버와 API 가 달라 메인 서버로 바꿔치면 안 된다 — 이 에이전트는 자기 서버를 쓴다.
+        if self.provider_type == crate::sub_agent_image::PROVIDER {
+            return;
+        }
         if main.is_base_url_configured() {
             self.provider_type = main.provider_type.clone();
             self.base_url = main.base_url.clone();
@@ -1015,7 +1036,7 @@ fn validate_a2a_config(
 }
 
 fn validate_server(agent_id: &str, srv: &AgentServerConfig, allow_empty: bool, errors: &mut Vec<String>) {
-    let allowed = ["openai_compatible", "ollama_native", "anthropic", "gemini"];
+    let allowed = ["openai_compatible", "ollama_native", "anthropic", "gemini", crate::sub_agent_image::PROVIDER];
     if !allowed.contains(&srv.provider_type.as_str()) {
         errors.push(crate::i18n::tr(
             &format!("{agent_id}: 알 수 없는 provider_type '{}'", srv.provider_type),
@@ -2138,7 +2159,7 @@ pub fn is_cancelled_opt(cancel: Option<&tokio::sync::watch::Receiver<bool>>) -> 
 
 /// Wait until optional `watch::Receiver<bool>` observes `true`.
 /// Never fires on initial `false` or sender drop without `true`.
-async fn wait_cancelled_opt(cancel: Option<&tokio::sync::watch::Receiver<bool>>) {
+pub(crate) async fn wait_cancelled_opt(cancel: Option<&tokio::sync::watch::Receiver<bool>>) {
     let Some(rx_src) = cancel else {
         std::future::pending::<()>().await;
         return;
@@ -2283,6 +2304,30 @@ pub async fn test_server_connection(server: &AgentServerConfig, cwd: &Path) -> C
                     ),
                 )
             };
+            // `/models` 만 되고 채팅 API 가 없는 서버(이미지 생성 전용 등)는 위 점검을 통과해도 에이전트 호출이 404 로 실패한다.
+            // 빈 본문으로 채팅 주소를 한 번 찔러 본다 — 채팅 서버는 400·422 등 "본문이 틀렸다"로 답하고(생성하지 않는다), 없는 서버만 404·405.
+            if status == "ok" && !is_ollama && !matches!(server.provider_type.as_str(), "anthropic" | "gemini" | crate::sub_agent_image::PROVIDER) {
+                let chat_url = format!("{base}/chat/completions");
+                let mut probe = client.post(&chat_url).timeout(Duration::from_secs(timeout_sec)).json(&json!({}));
+                if let Some(ref key) = api_key {
+                    probe = probe.header("Authorization", format!("Bearer {key}"));
+                }
+                if let Ok(r) = probe.send().await {
+                    if matches!(r.status().as_u16(), 404 | 405) {
+                        return ConnectionTestResult {
+                            ok: false,
+                            status: "unreachable".to_string(),
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            models,
+                            model_found,
+                            message: crate::i18n::tr(
+                                &format!("모델 목록은 받았지만 채팅 API({}) 가 없습니다(HTTP {}). 이미지 생성 전용 서버 등 채팅을 받지 않는 서버는 에이전트 서버로 쓸 수 없습니다.", display_url(&chat_url), r.status().as_u16()),
+                                &format!("The model list was returned, but the chat API ({}) does not exist (HTTP {}). Servers that do not take chat calls, such as image-generation-only servers, cannot be an agent server.", display_url(&chat_url), r.status().as_u16()),
+                            ),
+                        };
+                    }
+                }
+            }
             ConnectionTestResult {
                 ok: status == "ok",
                 status,
@@ -3103,13 +3148,9 @@ async fn invoke_sub_agent_inner(
     // 타임아웃을 전혀 설정하지 않았어도(= 기본값 그대로) 항상 그 60초를 썼고,
     // `routing_policy.sub_agent_timeout_sec`(전역 설정, 예: 8초로 낮춤)는 조용히 무시됐다.
     // 기본값과 같을 때만 "설정 안 됨"으로 보고 전역 정책값을 쓴다.
-    let timeout_sec = if sub.server.timeout_sec > 0 && sub.server.timeout_sec != DEFAULT_SERVER_TIMEOUT_SEC {
-        sub.server.timeout_sec
-    } else {
-        cfg.routing_policy.sub_agent_timeout_sec
-    }
-    .clamp(5, 600);
-    let max_attempts = sub.max_retries.saturating_add(1).clamp(1, 4);
+    let timeout_sec = sub_agent_timeout_sec(sub, cfg);
+    // 이미지 서버는 한 번에 한 장씩 차례로 처리하고 끊긴 요청도 끝까지 만든다 — 시간 초과 뒤 다시 보내면 같은 일이 대기열에 쌓인다.
+    let max_attempts = if sub.server.provider_type == crate::sub_agent_image::PROVIDER { 1 } else { sub.max_retries.saturating_add(1).clamp(1, 4) };
 
     // ── A2A Remote Transport 경로 ──
     if sub.a2a.transport.eq_ignore_ascii_case("a2a_remote") {
@@ -3594,6 +3635,7 @@ async fn invoke_sub_agent_inner(
     );
     store.update_status(&a2a_task_id, crate::a2a::TaskState::Working, None);
 
+    let image_server = sub.server.provider_type == crate::sub_agent_image::PROVIDER;
     let send_images = crate::p12_auth::should_send_images(&sub.server.vision_input, &sub.server.base_url);
     let images: Vec<(&'static str, String)> = if send_images {
         payload.image_paths.iter().take(MAX_SUB_AGENT_IMAGES).filter_map(|p| crate::provider::load_image(Path::new(p))).collect()
@@ -3607,6 +3649,8 @@ async fn invoke_sub_agent_inner(
             "[Notice] Images were not sent: this sub-agent's server is remote (setting visionInput).",
         )
     });
+    // 이미지 서버에 "이 그림을 고쳐 줘"를 보냈는데 그림이 하나도 못 갔다면 글자만으로 새로 그리지 않고 실패로 알린다(엉뚱한 그림이 성공처럼 돌아온다).
+    let missing_input = image_server && !payload.image_paths.is_empty() && images.is_empty();
     let trim_note = (trimmed_chars > 0).then(|| {
         crate::i18n::tr(
             &format!("[알림] 전달한 배경 {trimmed_chars}자를 이 에이전트의 컨텍스트 창({} 토큰)에 맞게 줄였습니다. 필요한 부분을 더 좁혀 다시 지시하세요.", sub.server.context_window),
@@ -3619,6 +3663,13 @@ async fn invoke_sub_agent_inner(
     };
 
     let mut last_err = String::new();
+    if missing_input {
+        last_err = crate::i18n::tr(
+            "입력 이미지를 이미지 서버로 보내지 못했습니다 — 원격 서버라면 이 에이전트의 visionInput 을 on 으로 하고, 이미지는 10 MiB 이하의 png/jpg/webp 여야 합니다. 글자만으로 새로 그리지 않았습니다.",
+            "The input image could not be sent to the image server — for a remote server set this agent's visionInput to on, and use a png/jpg/webp of at most 10 MiB. Nothing was drawn from the text alone.",
+        );
+    }
+    let max_attempts = if missing_input { 0 } else { max_attempts };
     let mut was_cancelled = false;
     // Z-03: 도구를 한 번이라도 실행했는지 — 그랬다면 실패해도 다시 시도하지 않는다(부작용 도구의 중복 실행 방지).
     let tools_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3661,6 +3712,7 @@ async fn invoke_sub_agent_inner(
         // 이미지를 받지 않는 모델은 요청을 거절한다 — 글자만 다시 보내고 그 사실을 답에 적는다.
         // 도구가 이미 실행됐으면 처음부터 다시 부르지 않는다 — 부작용이 두 번 난다.
         if !images.is_empty()
+            && !image_server
             && !tools_ran.load(std::sync::atomic::Ordering::SeqCst)
             && call_res.as_ref().err().is_some_and(|e| is_request_rejected(e))
         {
@@ -4425,6 +4477,7 @@ async fn call_agent_server_once(
     let api_key = server.effective_api_key(cwd);
 
     match server.provider_type.as_str() {
+        crate::sub_agent_image::PROVIDER => crate::sub_agent_image::generate(server, user_content, images, timeout_sec, cwd, cancel).await,
         "ollama_native" => {
             let root = base.strip_suffix("/v1").unwrap_or(base);
             let url = format!("{root}/api/chat");
@@ -4464,7 +4517,7 @@ async fn call_agent_server_once(
                     r = crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES) => r.unwrap_or_default(),
                     _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
                 };
-                return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
+                return Err(http_failure_message(code, &url, &txt));
             }
             let val: Value = tokio::select! {
                 r = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
@@ -4507,7 +4560,7 @@ async fn call_agent_server_once(
                     r = crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES) => r.unwrap_or_default(),
                     _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
                 };
-                return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
+                return Err(http_failure_message(code, &url, &txt));
             }
             let val: Value = tokio::select! {
                 r = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
@@ -4561,7 +4614,7 @@ async fn call_agent_server_once(
                     r = crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES) => r.unwrap_or_default(),
                     _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
                 };
-                return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
+                return Err(http_failure_message(code, &url, &txt));
             }
             let val: Value = tokio::select! {
                 r = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
@@ -4650,7 +4703,7 @@ async fn send_openai_compat_streamed(
             r = tokio::time::timeout(req_timeout, crate::http_pool::read_bounded_text(resp, crate::http_pool::ERROR_BODY_MAX_BYTES)) => r.ok().and_then(Result::ok).unwrap_or_default(),
             _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
         };
-        return Err(format!("HTTP {code}: {}", truncate_utf8(&txt, 300)));
+        return Err(http_failure_message(code, &url, &txt));
     }
     let is_sse = resp
         .headers()
@@ -4737,6 +4790,48 @@ fn stream_error_text(val: &Value) -> Option<String> {
     let e = val.get("error").filter(|e| !e.is_null())?;
     let text = e["message"].as_str().or_else(|| e.as_str()).map(str::to_string).unwrap_or_else(|| e.to_string());
     Some(truncate_utf8(text.trim(), 400))
+}
+
+/// 요청 주소를 오류 문구에 싣기 좋게 줄인다 — 계정·비밀번호·쿼리(키가 들어 있을 수 있다)는 뺀다.
+fn display_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => url.split(['?', '#']).next().unwrap_or("").to_string(),
+    }
+}
+
+/// 서버가 돌려준 실패 응답을 원인을 알 수 있는 문구로 만든다. 맨 앞은 예전 그대로 `HTTP <코드>: <본문>`이고,
+/// 404 · 405 는 요청 주소와 안내를 덧붙인다 — 이전엔 본문이 빈 `HTTP 404 Not Found:` 한 줄만 남아, 채팅 API 가 없는
+/// 서버(이미지 생성 전용 등)를 쓰는 에이전트의 실패를 모델·사용자가 "A2A 끝점이 죽었다"로 오해했다.
+pub(crate) fn http_failure_message(code: reqwest::StatusCode, url: &str, body: &str) -> String {
+    let mut msg = format!("HTTP {code}: {}", truncate_utf8(body, 300));
+    if matches!(code.as_u16(), 404 | 405) {
+        let shown = display_url(url);
+        let path = shown.trim_end_matches('/');
+        msg.push_str(&if path.ends_with("/chat/completions") {
+            crate::i18n::tr(
+                &format!(" — 요청 주소 {shown} 가 서버에 없습니다. 이 서버가 채팅 API(/chat/completions)를 지원하는지, 서버 주소(…/v1)가 맞는지 확인하세요. 이미지 생성 전용 서버라면 이 에이전트의 프로바이더를 \"이미지 생성 서버\"로 바꾸세요(A2A 끝점 문제가 아닙니다)."),
+                &format!(" — {shown} does not exist on the server. Check that this server supports the chat API (/chat/completions) and that the server address (…/v1) is right. For an image-generation-only server, set this agent's provider to \"Image generation server\" (this is not an A2A endpoint problem)."),
+            )
+        } else if path.ends_with("/images/edits") {
+            crate::i18n::tr(
+                &format!(" — 요청 주소 {shown} 가 서버에 없습니다. 이 서버는 입력 이미지로 고치는 API(/images/edits)를 지원하지 않는 듯합니다. 이미지 없이 글자만으로 새로 만들거나, 편집을 지원하는 서버를 쓰세요."),
+                &format!(" — {shown} does not exist on the server. This server seems not to support editing from an input image (/images/edits). Generate from text only, or use a server that supports editing."),
+            )
+        } else {
+            crate::i18n::tr(
+                &format!(" — 요청 주소 {shown} 가 서버에 없습니다. 서버 주소와 API 경로를 확인하세요."),
+                &format!(" — {shown} does not exist on the server. Check the server address and the API path."),
+            )
+        });
+    }
+    msg
 }
 
 fn server_error_message(why: &str) -> String {
@@ -6276,6 +6371,258 @@ required_tools:
         let r = test_server_connection(&srv, &ws).await;
         assert_eq!(r.status, "unreachable");
         assert!(!r.ok);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// `/models` 만 있고 채팅 API 가 없는 서버(이미지 생성 전용 등) — 연결 점검이 "정상"이라고 하면 에이전트 호출이 404 로 실패한다.
+    async fn models_only_server() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut tmp = [0u8; 4096];
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&tmp[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let (status, body) = if path.ends_with("/models") {
+                        ("200 OK", r#"{"data":[{"id":"sd-cpp-local"}]}"#)
+                    } else {
+                        ("404 Not Found", "")
+                    };
+                    let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn connection_test_fails_for_a_server_without_a_chat_api() {
+        let ws = temp_ws("conn-nochat");
+        let base = models_only_server().await;
+        let srv = AgentServerConfig { base_url: base, model_id: "sd-cpp-local".into(), ..Default::default() };
+        let r = test_server_connection(&srv, &ws).await;
+        assert!(!r.ok && r.status == "unreachable", "{r:?}");
+        assert!(r.message.contains("/chat/completions") && r.message.contains("404"), "{}", r.message);
+        assert_eq!(r.models, vec!["sd-cpp-local".to_string()]);
+        // 채팅 서버(본문이 비었다고 400 으로 답하는 것도 포함)는 그대로 통과한다.
+        let (ok_url, _) = fake_server(200, 0).await;
+        let ok = AgentServerConfig { base_url: ok_url, model_id: "m-present".into(), ..Default::default() };
+        assert_eq!(test_server_connection(&ok, &ws).await.status, "ok");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_404_from_the_chat_api_names_the_address_and_hides_credentials() {
+        let nf = reqwest::StatusCode::NOT_FOUND;
+        let m = http_failure_message(nf, "http://user:pw@127.0.0.1:1234/v1/chat/completions?key=SECRET", "");
+        assert!(m.starts_with("HTTP 404 Not Found: "), "{m}");
+        assert!(m.contains("http://127.0.0.1:1234/v1/chat/completions"), "{m}");
+        assert!(!m.contains("pw") && !m.contains("SECRET") && !m.contains("user:"), "{m}");
+        assert!(m.contains("A2A"), "{m}");
+        // 다른 경로의 404 는 일반 안내, 404 가 아닌 코드는 예전 그대로.
+        assert!(http_failure_message(nf, "http://h/v1/messages", "x").contains("API"), "generic hint");
+        assert!(http_failure_message(nf, "http://h/v1/images/edits", "").contains("/images/edits"), "edit hint");
+        assert_eq!(http_failure_message(reqwest::StatusCode::BAD_REQUEST, "http://h/v1/chat/completions", "bad"), "HTTP 400 Bad Request: bad");
+    }
+
+    /// 이미지 생성 서버 흉내: `POST /v1/images/generations` 만 있고 받은 요청 본문을 돌려준다.
+    async fn image_server(png: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen_c = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let seen = seen_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            let want = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                            if buf.len() >= pos + 4 + want { break; }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body_in = req.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_string();
+                    let (status, body) = if path.ends_with("/models") {
+                        ("200 OK", r#"{"data":[{"id":"sd-cpp-local"}]}"#.to_string())
+                    } else if path.ends_with("/images/generations") || path.ends_with("/images/edits") {
+                        seen.lock().unwrap().push(if path.ends_with("/edits") { format!("EDITS {body_in}") } else { body_in });
+                        use base64::Engine as _;
+                        let bytes: &[u8] = if png { b"\x89PNG\r\n\x1a\nPIXELS" } else { b"not an image at all" };
+                        ("200 OK", format!(r#"{{"data":[{{"b64_json":"{}"}}]}}"#, base64::engine::general_purpose::STANDARD.encode(bytes)))
+                    } else {
+                        ("404 Not Found", String::new())
+                    };
+                    let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), seen)
+    }
+
+    fn image_agent(base: &str) -> SubAgentConfig {
+        let mut sub = always_on("img", ExecutionStage::OnDemand, base, "sd-cpp-local");
+        sub.server.provider_type = crate::sub_agent_image::PROVIDER.into();
+        sub.server.image_size = "256x256".into();
+        sub
+    }
+
+    fn payload(objective: &str) -> TaskPayload {
+        TaskPayload {
+            task_id: "t1".into(),
+            stage: "ON_DEMAND".into(),
+            objective: objective.into(),
+            context_summary: String::new(),
+            expected_output_format: "markdown".into(),
+            parent_draft: None,
+            image_paths: Vec::new(),
+        }
+    }
+
+    /// 이미지 생성 서버를 하위 에이전트 서버로: 채팅 호출 없이 `/images/generations` 로 가고, 파일이 데이터 폴더에 저장되며 경로가 답으로 온다.
+    #[tokio::test]
+    async fn an_image_server_agent_calls_images_generations_and_saves_the_file() {
+        let ws = temp_ws("img-agent");
+        let _root = crate::session::TestRootGuard::set(&ws.join("data"));
+        let (base, seen) = image_server(true).await;
+        let sub = image_agent(&base);
+        let cfg = AgentsConfig::default();
+        let r = invoke_sub_agent(&sub, &payload("a red fox"), &cfg, &ws).await;
+        assert!(r.ok, "{:?}", r.error);
+        let body: Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
+        assert_eq!(body["prompt"], "a red fox");
+        assert_eq!(body["size"], "256x256");
+        assert_eq!(body["model"], "sd-cpp-local");
+        assert_eq!(body["response_format"], "b64_json");
+        let saved = r.output.lines().find_map(|l| l.strip_prefix("- ")).unwrap().trim().to_string();
+        assert!(saved.contains("generated-images") && saved.ends_with(".png"), "{}", r.output);
+        assert_eq!(std::fs::read(&saved).unwrap(), b"\x89PNG\r\n\x1a\nPIXELS");
+        assert!(!saved.starts_with(ws.join("img").to_string_lossy().as_ref()));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 입력 이미지가 있으면 `/images/edits` 로 multipart(`image[]` 파일 + `prompt`)를 보낸다. 크기 칸이 비면 `size` 를 보내지 않는다(입력 크기를 따른다).
+    #[tokio::test]
+    async fn an_image_server_agent_edits_the_input_image_through_images_edits() {
+        let ws = temp_ws("img-edit");
+        let _root = crate::session::TestRootGuard::set(&ws.join("data"));
+        std::fs::write(ws.join("in.png"), b"\x89PNG\r\n\x1a\nINPUT").unwrap();
+        let (base, seen) = image_server(true).await;
+        let mut sub = image_agent(&base);
+        let mut p = payload("make it a red apple");
+        p.image_paths = vec![ws.join("in.png").to_string_lossy().to_string()];
+        let r = invoke_sub_agent(&sub, &p, &AgentsConfig::default(), &ws).await;
+        assert!(r.ok, "{:?}", r.error);
+        let sent = seen.lock().unwrap()[0].clone();
+        assert!(sent.starts_with("EDITS "), "{sent}");
+        assert!(sent.contains("name=\"image[]\"; filename=\"image-1.png\""), "{sent}");
+        assert!(sent.contains("Content-Type: image/png") && sent.contains("INPUT"), "{sent}");
+        assert!(sent.contains("name=\"prompt\"\r\n\r\nmake it a red apple"), "{sent}");
+        assert!(sent.contains("name=\"size\"\r\n\r\n256x256") && sent.contains("name=\"model\"\r\n\r\nsd-cpp-local"), "{sent}");
+        assert!(r.output.contains("입력 이미지 1장") || r.output.contains("1 input image"), "{}", r.output);
+        // 크기 칸이 비면 size 를 보내지 않는다.
+        sub.server.image_size = String::new();
+        let r = invoke_sub_agent(&sub, &p, &AgentsConfig::default(), &ws).await;
+        assert!(r.ok, "{:?}", r.error);
+        assert!(!seen.lock().unwrap()[1].contains("name=\"size\""), "{}", seen.lock().unwrap()[1]);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 고쳐 달라고 한 그림이 못 갔으면(없는 파일 등) 글자만으로 새로 그리지 않고 실패로 알린다.
+    #[tokio::test]
+    async fn an_image_server_agent_fails_instead_of_drawing_from_text_when_the_input_image_is_missing() {
+        let ws = temp_ws("img-edit-missing");
+        let _root = crate::session::TestRootGuard::set(&ws.join("data"));
+        let (base, seen) = image_server(true).await;
+        let mut p = payload("make it a red apple");
+        p.image_paths = vec![ws.join("nope.png").to_string_lossy().to_string()];
+        let r = invoke_sub_agent(&image_agent(&base), &p, &AgentsConfig::default(), &ws).await;
+        assert!(!r.ok && seen.lock().unwrap().is_empty(), "{:?}", r.error);
+        assert!(r.error.as_deref().is_some_and(|e| e.contains("입력 이미지") || e.contains("input image")), "{:?}", r.error);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn an_image_server_agent_refuses_plan_mode_and_reports_a_non_image_answer() {
+        let ws = temp_ws("img-agent-bad");
+        let _root = crate::session::TestRootGuard::set(&ws.join("data"));
+        let (base, seen) = image_server(true).await;
+        let mut sub = image_agent(&base);
+        sub.server.mcp_blocked = true;
+        let r = invoke_sub_agent(&sub, &payload("x"), &AgentsConfig::default(), &ws).await;
+        assert!(!r.ok && seen.lock().unwrap().is_empty(), "plan mode must not call the server: {:?}", r.error);
+        let (bad, _) = image_server(false).await;
+        let r = invoke_sub_agent(&image_agent(&bad), &payload("x"), &AgentsConfig::default(), &ws).await;
+        assert!(!r.ok && r.error.as_deref().is_some_and(|e| e.contains("image") || e.contains("이미지")), "{:?}", r.error);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 이미지 서버는 기본 한도 60초면 늘 시간 초과라 5분을 기본으로 하고, 정한 값은 따른다. 실패해도 다시 보내지 않는다(서버 대기열에 쌓인다).
+    #[tokio::test]
+    async fn an_image_server_gets_a_long_default_timeout_and_is_never_resent() {
+        let ws = temp_ws("img-timeout");
+        let _root = crate::session::TestRootGuard::set(&ws.join("data"));
+        let cfg = AgentsConfig::default();
+        let mut sub = image_agent("http://127.0.0.1:1/v1");
+        sub.server.timeout_sec = DEFAULT_SERVER_TIMEOUT_SEC;
+        assert_eq!(sub_agent_timeout_sec(&sub, &cfg), 300);
+        sub.server.timeout_sec = 120;
+        assert_eq!(sub_agent_timeout_sec(&sub, &cfg), 120, "explicit value wins");
+        let mut chat = always_on("c", ExecutionStage::OnDemand, "http://127.0.0.1:1/v1", "m");
+        chat.server.provider_type = "openai_compatible".into();
+        chat.server.timeout_sec = DEFAULT_SERVER_TIMEOUT_SEC;
+        assert_eq!(sub_agent_timeout_sec(&chat, &cfg), 60, "other providers unchanged");
+        let (bad, seen) = image_server(false).await;
+        let mut sub = image_agent(&bad);
+        sub.max_retries = 2;
+        let r = invoke_sub_agent(&sub, &payload("x"), &cfg, &ws).await;
+        assert!(!r.ok);
+        assert_eq!(seen.lock().unwrap().len(), 1, "one request, no retries");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 메인 서버를 따르는 설정이 켜져 있어도 이미지 서버 에이전트는 자기 서버를 지킨다(채팅 서버로 바꿔치면 `/chat/completions` 404 로 되돌아간다).
+    #[test]
+    fn an_image_server_agent_keeps_its_own_server_even_when_inherit_main_is_set() {
+        let mut img = image_agent("http://127.0.0.1:1234/v1");
+        img.server.inherit_main = true;
+        let main = AgentServerConfig { base_url: "http://127.0.0.1:8000/v1".into(), model_id: "chat-model".into(), ..Default::default() };
+        img.server.adopt_main_server(&main, &Settings::default());
+        assert_eq!((img.server.provider_type.as_str(), img.server.base_url.as_str(), img.server.model_id.as_str()), (crate::sub_agent_image::PROVIDER, "http://127.0.0.1:1234/v1", "sd-cpp-local"));
+        let mut chat = always_on("c", ExecutionStage::OnDemand, "http://x/v1", "m");
+        chat.server.inherit_main = true;
+        chat.server.adopt_main_server(&main, &Settings::default());
+        assert_eq!(chat.server.model_id, "chat-model", "other providers still follow the main server");
+    }
+
+    /// 이미지 서버는 채팅 점검(빈 본문 POST)을 받지 않는다 — `/models` 만 되면 정상이다.
+    #[tokio::test]
+    async fn connection_test_of_an_image_server_does_not_demand_a_chat_api() {
+        let ws = temp_ws("conn-img");
+        let (base, _) = image_server(true).await;
+        let srv = AgentServerConfig { base_url: base, model_id: "sd-cpp-local".into(), provider_type: crate::sub_agent_image::PROVIDER.into(), ..Default::default() };
+        let r = test_server_connection(&srv, &ws).await;
+        assert!(r.ok, "{r:?}");
+        let mut errors = Vec::new();
+        validate_server("img", &srv, false, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

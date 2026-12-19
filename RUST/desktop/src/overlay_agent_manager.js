@@ -640,7 +640,7 @@
         : "";
 
       // 하위 에이전트는 기본으로 메인 에이전트와 같은 서버를 쓴다. 체크를 끄면 아래 연결 칸으로 따로 지정한다.
-      var inherit = !isMain && srv.inherit_main === true;
+      var inherit = !isMain && srv.inherit_main === true && srv.provider_type !== "openai_images";
       var mainSrvInfo = (state.config.main_agent && state.config.main_agent.server) || {};
       var mainSrvText = (mainSrvInfo.base_url ? mainSrvInfo.base_url : (ko ? "앱 설정의 서버" : "the app's server")) +
         (mainSrvInfo.model_id ? " · " + mainSrvInfo.model_id : "");
@@ -675,6 +675,7 @@
         '    <option value="ollama_native"' + (srv.provider_type === "ollama_native" ? " selected" : "") + '>Ollama Native (/api/chat · /api/tags)</option>' +
         '    <option value="anthropic"' + (srv.provider_type === "anthropic" ? " selected" : "") + '>Anthropic (/v1/messages)</option>' +
         '    <option value="gemini"' + (srv.provider_type === "gemini" ? " selected" : "") + '>Google Gemini</option>' +
+        '    <option value="openai_images"' + (srv.provider_type === "openai_images" ? " selected" : "") + '>' + esc(ko ? "이미지 생성 서버 (OpenAI Images · /images/generations · /images/edits)" : "Image generation server (OpenAI Images · /images/generations · /images/edits)") + '</option>' +
         '  </select>' +
         '</div>' +
         '<div class="cc-am-field">' +
@@ -709,6 +710,7 @@
         '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "Top K (0 = 서버 기본)" : "Top K (0 = server default)") + '</span><input class="cc-am-input" id="ccAmTopK" type="number" step="1" min="0" max="1000" value="' + esc(srv.top_k != null ? srv.top_k : 0) + '"/></div>' +
         '  <div class="cc-am-field"><span class="cc-am-label">Max Tokens</span><input class="cc-am-input" id="ccAmMaxTok" type="number" min="64" max="200000" value="' + esc(srv.max_tokens != null ? srv.max_tokens : 2048) + '"/></div>' +
         '  <div class="cc-am-field"><span class="cc-am-label">Context Window</span><input class="cc-am-input" id="ccAmCtxWin" type="number" min="1024" max="2000000" value="' + esc(srv.context_window != null ? srv.context_window : 32768) + '"/></div>' +
+        '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "이미지 크기 (이미지 서버 전용 · 비우면 새로 그릴 땐 512x512, 이미지를 고칠 땐 입력 크기)" : "Image size (image server only; empty = 512x512 for new pictures, the input size when editing)") + '</span><input class="cc-am-input" id="ccAmImgSize" type="text" placeholder="512x512" value="' + esc(srv.image_size || "") + '"/></div>' +
         '</div>' +
         '<div class="cc-am-test-box">' +
         '  <div style="flex:1;min-width:140px">' + testBadge + '</div>' +
@@ -1336,9 +1338,11 @@
     var maxt = bd.querySelector("#ccAmMaxTok");
     var ctxw = bd.querySelector("#ccAmCtxWin");
     var topk = bd.querySelector("#ccAmTopK");
+    var imgsz = bd.querySelector("#ccAmImgSize");
     var inh = bd.querySelector("#ccAmInherit");
     if (inh) inh.addEventListener("change", function () {
-      agent.server.inherit_main = inh.checked;
+      // 이미지 생성 서버는 채팅 서버를 따를 수 없다 — 켜도 엔진이 무시하므로 화면에서도 끈 채로 둔다.
+      agent.server.inherit_main = inh.checked && agent.server.provider_type !== "openai_images";
       if (!inh.checked) {
         // 끄는 순간의 메인 서버 값을 시작점으로 채워 둔다 — 빈 주소로 저장되지 않게.
         var m = (state.config.main_agent && state.config.main_agent.server) || {};
@@ -1387,6 +1391,7 @@
     if (maxt) maxt.addEventListener("change", function () { agent.server.max_tokens = parseInt(maxt.value, 10) || 2048; state.dirty = true; });
     if (topk) topk.addEventListener("change", function () { agent.server.top_k = Math.max(0, parseInt(topk.value, 10) || 0); state.dirty = true; });
     if (ctxw) ctxw.addEventListener("change", function () { agent.server.context_window = parseInt(ctxw.value, 10) || 32768; state.dirty = true; });
+    if (imgsz) imgsz.addEventListener("input", function () { agent.server.image_size = imgsz.value.trim(); state.dirty = true; });
 
     function triggerProbe() {
       var seq = ++state.reqSeq;
