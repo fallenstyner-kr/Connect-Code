@@ -54,10 +54,10 @@ pub fn stopped_detail(stop: &Stop, ran: usize) -> String {
     match stop {
         Stop::Cancelled => "Stopped by the user. Nothing more was sent.".into(),
         Stop::UserTookOver => "Paused: the user took control. Nothing more was sent. Ask the user before continuing.".into(),
-        Stop::TargetChanged => format!("The target changed before step {}. Nothing more was sent. Take a new look and ask again.", ran + 1),
+        Stop::TargetChanged => format!("The target changed before step {}. Nothing more was sent. Take a new look and ask again. If the pointer or the target is on another display, take a screenshot of that display first (display=N).", ran + 1),
         Stop::OwnWindow => "That point is inside Connect Code itself. Click the target app's window first, or ask the user to move Connect Code.".into(),
         Stop::ElevatedWindow => "That window runs as administrator. Windows blocks input to it. Ask the user to do this step.".into(),
-        Stop::DisplayChanged => "The display changed. Nothing more was sent.".into(),
+        Stop::DisplayChanged => "The display setup changed (a display was added, removed or rearranged). Nothing more was sent. Take a new screenshot.".into(),
         Stop::NeedsApproval { .. } => "The next step needs the user's approval again. Nothing more was sent.".into(),
         Stop::Uncertain => "The control did not change to the expected state. Inspect the new image. Do not click it again.".into(),
         Stop::Os(why) => os_detail(why),

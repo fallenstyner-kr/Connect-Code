@@ -465,6 +465,36 @@ fn auto_mode_runs_desktop_input_without_any_card() {
     assert_no_typed_text_leaked(&out);
 }
 
+/// P4-5: 둘째 모니터를 본 뒤의 클릭은 그 모니터 한가운데로 간다 — 화면 전체(첫 모니터)가 아니다.
+#[test]
+fn click_after_looking_at_the_second_display_lands_on_it() {
+    const TWO_MONITORS: &str = r#"{
+  "display": { "primary": [0, 0, 64, 32], "monitors": [
+    { "rect": [0, 0, 64, 32], "primary": true, "color": [10, 10, 10] },
+    { "rect": [64, 0, 32, 32], "color": [10, 10, 10] } ] },
+  "frames_after_input": [{ "color": [200, 10, 10] }],
+  "windows": [{ "hwnd": 2, "pid": 4242, "exe": "notepad.exe", "title": "Untitled - Notepad", "rect": [0, 0, 96, 32] }],
+  "foreground": [{ "at": 0, "value": 2 }]
+}"#;
+    let turns = vec![
+        Turn::Tools(vec![("desktop_screenshot", json!({ "display": 2 }))]),
+        Turn::Tools(vec![("desktop_act", json!({ "steps": [{ "action": "click", "x": 500, "y": 500, "effect": "none" }] }))]),
+        Turn::Text("done"),
+    ];
+    let out = run("t-monitor2", Scenario::new(turns, TWO_MONITORS, vec![Reply::Allow { remember_run: false }]));
+    assert_eq!(out.code, Some(0), "stderr: {}\nstdout: {:#?}", out.stderr, out.stdout);
+    let moves: Vec<(i64, i64)> = out
+        .calls
+        .iter()
+        .filter(|c| c["op"] == "move")
+        .map(|c| (c["to"]["x"].as_i64().unwrap_or(-1), c["to"]["y"].as_i64().unwrap_or(-1)))
+        .collect();
+    assert!(moves.contains(&(80, 16)), "둘째 모니터 중앙(80,16)이어야 한다: {moves:?}");
+    assert!(!moves.contains(&(32, 16)), "첫 모니터로 가면 안 된다: {moves:?}");
+    let result = out.last_act_result().expect("desktop_act result");
+    assert_eq!(result["ok"], true, "{result}");
+}
+
 /// 2. 거부하면 입력이 한 번도 가지 않고, 메모가 모델에게 간다.
 #[test]
 fn deny_sends_nothing() {

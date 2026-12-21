@@ -619,6 +619,25 @@ mod tests {
     }
 
     #[test]
+    fn monitor_list_has_a_primary_and_fits_the_virtual_desktop() {
+        ensure_dpi_awareness();
+        let monitors = list_monitors();
+        if monitors.is_empty() {
+            eprintln!("SKIPPED monitor_list_has_a_primary_and_fits_the_virtual_desktop: no display in this session");
+            return;
+        }
+        assert_eq!(monitors.iter().filter(|m| m.primary).count(), 1, "{monitors:?}");
+        let (vx, vy) = (metric(SM_XVIRTUALSCREEN), metric(SM_YVIRTUALSCREEN));
+        let (vw, vh) = (metric(SM_CXVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN));
+        for m in &monitors {
+            assert!(m.x >= vx && m.y >= vy && m.x + m.width <= vx + vw && m.y + m.height <= vy + vh, "{m:?}");
+            assert!(m.dpi >= 48, "{m:?}");
+        }
+        let primary = monitors.iter().find(|m| m.primary).unwrap();
+        assert_eq!((primary.width, primary.height), (metric(SM_CXSCREEN), metric(SM_CYSCREEN)));
+    }
+
+    #[test]
     fn metrics_are_positive() {
         ensure_dpi_awareness();
         if metric(SM_CXSCREEN) <= 0 {
@@ -695,6 +714,85 @@ extern "system" fn collect_top_window(hwnd: HWND, lparam: isize) -> i32 {
         });
     }
     1
+}
+
+// ── 모니터 열거 (plan_skydive P4-5) ──
+
+#[repr(C)]
+struct MONITORINFO {
+    cbSize: u32,
+    rcMonitor: RECT,
+    rcWork: RECT,
+    dwFlags: u32,
+}
+
+const MONITORINFOF_PRIMARY: u32 = 1;
+/// `MDT_EFFECTIVE_DPI`
+const MDT_EFFECTIVE_DPI: i32 = 0;
+/// 한 번에 다루는 모니터 수 상한.
+pub const MAX_MONITORS: usize = 8;
+
+type MonitorEnumProc = unsafe extern "system" fn(hmon: isize, hdc: HDC, rect: *mut RECT, data: isize) -> i32;
+
+#[link(name = "user32")]
+extern "system" {
+    fn EnumDisplayMonitors(hdc: HDC, clip: *const RECT, proc_: MonitorEnumProc, data: isize) -> i32;
+    fn GetMonitorInfoW(hmon: isize, info: *mut MONITORINFO) -> i32;
+}
+
+#[link(name = "shcore")]
+extern "system" {
+    fn GetDpiForMonitor(hmon: isize, kind: i32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32;
+}
+
+/// 운영체제가 알려 준 모니터 하나 — 가상 데스크톱 물리 픽셀.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawMonitor {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub primary: bool,
+    /// 실효 DPI. 읽지 못하면 시스템 DPI.
+    pub dpi: u32,
+}
+
+unsafe extern "system" fn collect_monitor(hmon: isize, _hdc: HDC, _rect: *mut RECT, data: isize) -> i32 {
+    // SAFETY: `data` 는 `list_monitors` 가 넘긴 살아 있는 `Vec<RawMonitor>` 다.
+    let out = &mut *(data as *mut Vec<RawMonitor>);
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        rcWork: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        dwFlags: 0,
+    };
+    if GetMonitorInfoW(hmon, &mut info) == 0 {
+        return 1;
+    }
+    let (mut dx, mut dy) = (0u32, 0u32);
+    let dpi = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 { dx } else { GetDpiForSystem() };
+    let r = info.rcMonitor;
+    out.push(RawMonitor {
+        x: r.left,
+        y: r.top,
+        width: r.right - r.left,
+        height: r.bottom - r.top,
+        primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+        dpi,
+    });
+    // 상한을 넘으면 더 모으지 않는다.
+    i32::from(out.len() < MAX_MONITORS * 2)
+}
+
+/// 연결된 모니터 목록 — 순서는 운영체제가 준 그대로다(번호는 위쪽 `arrange` 가 정한다).
+pub fn list_monitors() -> Vec<RawMonitor> {
+    let mut out: Vec<RawMonitor> = Vec::new();
+    // SAFETY: 콜백은 `out` 만 쓰고 `EnumDisplayMonitors` 가 반환하기 전에 끝난다.
+    unsafe {
+        EnumDisplayMonitors(0, std::ptr::null(), collect_monitor, &mut out as *mut Vec<RawMonitor> as isize);
+    }
+    out.retain(|m| m.width > 0 && m.height > 0);
+    out
 }
 
 /// 보이고 최소화되지 않은 최상위 창들 — 위(앞)에서 아래(뒤) 순서(`EnumWindows`).

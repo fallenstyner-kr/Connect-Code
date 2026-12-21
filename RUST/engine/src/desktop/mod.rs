@@ -6,6 +6,7 @@ pub mod effect;
 pub mod geometry;
 pub mod guard;
 pub mod image_store;
+pub mod monitors;
 pub mod report;
 pub mod review;
 pub mod runner;
@@ -238,7 +239,7 @@ fn act_definition() -> Value {
         "type": "function",
         "function": {
             "name": ACT,
-            "description": "Perform 1–8 ordered desktop actions on the primary display. Positions use 0–1000 on each axis of the latest screenshot. Look at the new screenshot before the next batch. The user approves anything that matters before it is sent.",
+            "description": "Perform 1–8 ordered desktop actions on the display shown in the latest screenshot (the primary display if you have not taken one). Positions use 0–1000 on each axis of that screenshot. Look at the new screenshot before the next batch. The user approves anything that matters before it is sent.",
             "parameters": {
                 "type": "object",
                 "required": ["steps"],
@@ -270,8 +271,14 @@ fn screenshot_definition() -> Value {
         "type": "function",
         "function": {
             "name": SCREENSHOT,
-            "description": "Capture the primary display and look at it. Returns the screen size and an image. Positions in later desktop actions use 0–1000 on each axis of this image.",
-            "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
+            "description": "Capture one display and look at it. Without `display`, the display you last looked at in this run is used (the primary display at first). Returns the display size and an image. Positions in later desktop actions use 0–1000 on each axis of the displayed image. If the window you need is not visible, look at another display. A window opened by an action may appear on a different display.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "display": { "type": "integer", "minimum": 1, "description": "1-based display number from the `displays` list of a previous result (left-to-right, top-to-bottom)." }
+                },
+                "additionalProperties": false
+            }
         }
     })
 }
@@ -326,6 +333,8 @@ pub struct RunState {
     pub screen_consented: bool,
     /// 이번 실행에서 화면 제어 표시(`desktop-session`)를 이미 켰는가 — 끝날 때 한 번 끈다.
     pub session_started: bool,
+    /// 이번 실행에서 마지막으로 본 모니터 — 다음 스크린샷(`display` 생략)과 `desktop_act` 가 이 모니터를 쓴다. 없으면 주 모니터.
+    pub grid: Option<driver::GridSel>,
 }
 
 #[cfg(test)]

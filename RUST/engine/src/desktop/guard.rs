@@ -162,10 +162,10 @@ pub fn bind_from(batch: &Batch, driver: &dyn DesktopDriver, from: usize) -> Resu
             continue;
         }
         let point = match step.at {
-            Some((gx, gy)) => geometry::to_screen(&display.primary, gx, gy),
+            Some((gx, gy)) => geometry::to_screen(&display.grid, gx, gy),
             // 위치 없는 scroll — 커서가 대상이다. 화면 밖이면 시작하지 않는다.
             None => {
-                geometry::to_grid(&display.primary, cursor).ok_or(Stop::TargetChanged)?;
+                geometry::to_grid(&display.grid, cursor).ok_or(Stop::TargetChanged)?;
                 cursor
             }
         };
@@ -173,7 +173,7 @@ pub fn bind_from(batch: &Batch, driver: &dyn DesktopDriver, from: usize) -> Resu
         if let Some(w) = &window {
             check_window(driver, w)?;
         }
-        let patch = geometry::patch_around(&display.primary, point);
+        let patch = geometry::patch_around(&display.grid, point);
         let pixels = driver.capture(Some(patch))?.bgra;
         // 이름은 클릭·더블클릭만 읽는다(오른쪽 클릭은 메뉴를 여는 동작이라 다음 단계에서 판정한다).
         let control = match (&window, step.action) {

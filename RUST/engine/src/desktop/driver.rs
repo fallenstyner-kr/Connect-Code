@@ -17,13 +17,37 @@ pub struct Rect {
     pub height: i32,
 }
 
-/// 주 모니터 — 물리 픽셀(Per-Monitor DPI V2). 다중 모니터에서 원점이 음수일 수 있는 것은 가상 데스크톱이고,
+/// 화면 구성 — 물리 픽셀(Per-Monitor DPI V2). 다중 모니터에서 원점이 음수일 수 있는 것은 가상 데스크톱이고,
 /// 주 모니터는 항상 (0,0) 에서 시작한다(Windows 규약). 그래도 Rect 로 들고 다닌다.
+///
+/// 0..1000 격자는 `grid`(마지막 스크린샷의 모니터, 처음에는 주 모니터)에 대응한다 — `primary` 가 아니다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Display {
+    /// 실제 주 모니터.
     pub primary: Rect,
+    /// 격자가 대응하는 모니터. 좌표 변환·캡처·대상 고정은 모두 이 사각형을 쓴다.
+    pub grid: Rect,
     pub virtual_desk: Rect,
+    /// 격자 모니터의 실효 DPI.
     pub dpi: u32,
+    /// 모니터 구성 지문(`monitors::layout_hash`) — 모니터를 끄거나 꽂거나 배열·배율을 바꾸면 달라진다.
+    pub layout: u64,
+}
+
+/// 모니터 하나 — 번호는 왼쪽→오른쪽, 위→아래로 1부터(`monitors::arrange`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub index: u32,
+    pub rect: Rect,
+    pub primary: bool,
+    pub dpi: u32,
+}
+
+/// 격자 모니터 선택 — 사각형과 구성 지문이 모두 지금과 맞아야 유효하다(맞지 않으면 `DisplayChanged`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridSel {
+    pub rect: Rect,
+    pub layout: u64,
 }
 
 /// 캡처 결과 — 위에서 아래로, BGRA 8bit.
@@ -188,6 +212,11 @@ pub trait DesktopDriver: Send + Sync {
         let _ = (control, window);
         Ok(None)
     }
+    /// 연결된 모니터 목록(번호 순). 기본 구현은 `display()` 의 격자 모니터 하나다.
+    fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+        let d = self.display()?;
+        Ok(vec![MonitorInfo { index: 1, rect: d.primary, primary: true, dpi: d.dpi }])
+    }
     // ── P2b: 입력 (실제 입력은 실기 절차에서만 — 시험은 FakeDriver)
     fn move_to(&self, p: Point) -> Result<(), DesktopError>;
     /// 현재 커서 위치에서. 누름·뗌 쌍을 `count` 번 한 번에 보낸다.
@@ -208,16 +237,23 @@ pub trait DesktopDriver: Send + Sync {
 /// `CONNECT_DESKTOP_FAKE`(시험용 가짜 드라이버)는 **디버그 빌드에서만** 읽는다 — 릴리스 산출물은 이 변수를
 /// 무시한다. 사용자 환경의 환경 변수로 입력 경로를 바꿀 수 없게 하려는 것이다.
 pub fn current() -> Result<Box<dyn DesktopDriver>, DesktopError> {
+    current_with(None)
+}
+
+/// `current` 와 같되 격자 모니터를 정한다. `display()` 는 그 모니터를 `grid` 로 채우고, `capture(None)` 은 그 모니터 전체를 찍는다.
+/// 선택이 지금 구성과 맞지 않으면(모니터가 빠짐·배열 변경) `display()` 가 `DisplayChanged` 를 돌려준다.
+pub fn current_with(grid: Option<GridSel>) -> Result<Box<dyn DesktopDriver>, DesktopError> {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("CONNECT_DESKTOP_FAKE") {
-        return Ok(Box::new(fake::FakeDriver::from_script(std::path::Path::new(&path))?));
+        return Ok(Box::new(fake::FakeDriver::from_script(std::path::Path::new(&path))?.with_grid(grid)));
     }
     #[cfg(windows)]
     {
-        Ok(Box::new(crate::desktop::windows::WindowsDriver::new()?))
+        Ok(Box::new(crate::desktop::windows::WindowsDriver::with_grid(grid)?))
     }
     #[cfg(not(windows))]
     {
+        let _ = grid;
         Err(DesktopError::Unsupported)
     }
 }

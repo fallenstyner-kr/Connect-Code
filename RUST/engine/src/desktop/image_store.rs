@@ -10,11 +10,34 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// 살아 있는 표지의 머리. 뒤에 `<id> <w>x<h>]` 가 온다 (id 는 `ss_` 를 뗀 값).
 pub const LIVE_PREFIX: &str = "[Desktop Screenshot ss_";
+/// 도구(MCP)가 돌려준 이미지의 표지 머리 — 스크린샷 표지와 따로 둬서 모델이 둘을 헷갈리지 않게 한다 (P4-3).
+pub const TOOL_PREFIX: &str = "[Tool Image ti_";
 /// 표지·생략 문구 공통 머리 — 화면 복원에서 엔진이 붙인 글을 가를 때 쓴다.
 pub const ANY_PREFIX: &str = "[Desktop Screenshot ";
+/// `ANY_PREFIX` 의 도구 이미지 짝.
+pub const ANY_TOOL_PREFIX: &str = "[Tool Image ";
 /// 오래되어 원본을 보내지 않는 표지. 모델에게 "다시 찍으라"고 알린다.
 pub const RETIRED: &str =
     "[Desktop Screenshot omitted — an earlier screen. Take a new screenshot if you need it.]";
+
+/// 오래되어 원본을 보내지 않는 도구 이미지 표지. 도구를 다시 부르라고 알린다.
+pub const RETIRED_TOOL: &str = "[Tool Image omitted — an earlier image. Call the tool again if you need it.]";
+
+/// 표지의 종류 — 이미지를 만든 쪽. 보관소는 종류를 모른다(같은 풀을 나눠 쓴다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerKind {
+    Screenshot,
+    ToolImage,
+}
+
+impl MarkerKind {
+    fn retired_text(self) -> &'static str {
+        match self {
+            MarkerKind::Screenshot => RETIRED,
+            MarkerKind::ToolImage => RETIRED_TOOL,
+        }
+    }
+}
 
 const MAX_ENTRIES: usize = 4;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -66,22 +89,41 @@ pub fn marker(id: &str, width: u32, height: u32) -> String {
     format!("{LIVE_PREFIX}{id} {width}x{height}]")
 }
 
-/// 글에 든 살아 있는 표지의 `(시작, 끝, id)` — 끝은 `]` 다음 위치.
-fn live_spans(text: &str) -> Vec<(usize, usize, String)> {
-    if !text.contains(LIVE_PREFIX) {
+/// 기록에 넣을 도구 이미지 표지: `[Tool Image ti_<id> <w>x<h>]`.
+pub fn tool_marker(id: &str, width: u32, height: u32) -> String {
+    format!("{TOOL_PREFIX}{id} {width}x{height}]")
+}
+
+/// 글에 살아 있는 표지(어느 종류든)가 있는가.
+pub fn has_live_marker(text: &str) -> bool {
+    text.contains(LIVE_PREFIX) || text.contains(TOOL_PREFIX)
+}
+
+/// 엔진이 붙인 표지·생략 문구로 시작하는 글인가 — 사용자가 쓴 말과 가를 때 쓴다.
+pub fn starts_with_marker(text: &str) -> bool {
+    text.starts_with(ANY_PREFIX) || text.starts_with(ANY_TOOL_PREFIX)
+}
+
+/// 글에 든 살아 있는 표지의 `(시작, 끝, id, 종류)` — 끝은 `]` 다음 위치. 나온 순서.
+fn live_spans(text: &str) -> Vec<(usize, usize, String, MarkerKind)> {
+    if !has_live_marker(text) {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut from = 0;
-    while let Some(rel) = text[from..].find(LIVE_PREFIX) {
-        let start = from + rel;
-        let body = start + LIVE_PREFIX.len();
+    while from < text.len() {
+        let hit = [(LIVE_PREFIX, MarkerKind::Screenshot), (TOOL_PREFIX, MarkerKind::ToolImage)]
+            .into_iter()
+            .filter_map(|(prefix, kind)| text[from..].find(prefix).map(|rel| (from + rel, prefix, kind)))
+            .min_by_key(|(start, _, _)| *start);
+        let Some((start, prefix, kind)) = hit else { break };
+        let body = start + prefix.len();
         let Some(close_rel) = text[body..].find(']') else { break };
         let end = body + close_rel + 1;
         let inner = &text[body..body + close_rel];
         let id = inner.split(' ').next().unwrap_or("").to_string();
         if !id.is_empty() {
-            out.push((start, end, id));
+            out.push((start, end, id, kind));
         }
         from = end;
     }
@@ -90,7 +132,7 @@ fn live_spans(text: &str) -> Vec<(usize, usize, String)> {
 
 /// 글에 든 살아 있는 표지의 id 목록(나온 순서). `ss_` 접두 없이 돌려준다.
 pub fn live_ids(text: &str) -> Vec<String> {
-    live_spans(text).into_iter().map(|(_, _, id)| id).collect()
+    live_spans(text).into_iter().map(|(_, _, id, _)| id).collect()
 }
 
 /// 살아 있는 표지 개수 — 토큰 추정용.
@@ -113,11 +155,11 @@ pub fn retire_older_markers(history: &mut [Value], keep: usize) -> usize {
             continue;
         }
         // 한 메시지 안에서는 뒤쪽 표지가 더 최근이다.
-        let mut kill: Vec<(usize, usize)> = Vec::new();
-        for (start, end, _) in spans.iter().rev() {
+        let mut kill: Vec<(usize, usize, MarkerKind)> = Vec::new();
+        for (start, end, _, kind) in spans.iter().rev() {
             seen += 1;
             if seen > keep {
-                kill.push((*start, *end));
+                kill.push((*start, *end, *kind));
             }
         }
         if kill.is_empty() {
@@ -125,8 +167,8 @@ pub fn retire_older_markers(history: &mut [Value], keep: usize) -> usize {
         }
         let mut s = text.to_string();
         // kill 은 뒤에서 앞 순서 — 앞쪽 위치가 밀리지 않는다.
-        for (start, end) in &kill {
-            s.replace_range(*start..*end, RETIRED);
+        for (start, end, kind) in &kill {
+            s.replace_range(*start..*end, kind.retired_text());
         }
         retired += kill.len();
         msg["content"] = Value::String(s);
@@ -136,12 +178,12 @@ pub fn retire_older_markers(history: &mut [Value], keep: usize) -> usize {
 
 /// 표지와 생략 문구를 글에서 지운다 — 화면 복원·제목·검색용.
 pub fn strip_markers(text: &str) -> String {
-    if !text.contains(ANY_PREFIX) {
+    if !text.contains(ANY_PREFIX) && !text.contains(ANY_TOOL_PREFIX) {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(pos) = rest.find(ANY_PREFIX) {
+    while let Some(pos) = [rest.find(ANY_PREFIX), rest.find(ANY_TOOL_PREFIX)].into_iter().flatten().min() {
         out.push_str(&rest[..pos]);
         match rest[pos..].find(']') {
             Some(close) => rest = &rest[pos + close + 1..],
@@ -276,6 +318,49 @@ mod tests {
         assert_eq!(retire_older_markers(&mut h, 0), 1);
         assert_eq!(h[0]["content"], m);
         assert_eq!(h[1]["content"], m);
+    }
+
+    #[test]
+    fn tool_marker_roundtrip_and_old_markers_still_parse() {
+        let t = tool_marker("abc123", 812, 600);
+        assert_eq!(t, "[Tool Image ti_abc123 812x600]");
+        assert_eq!(live_ids(&t), vec!["abc123".to_string()]);
+        assert_eq!(live_count(&t), 1);
+        // 한 글에 두 종류가 섞여도 나온 순서대로 센다.
+        let mixed = format!("{}\n\n{}", marker("old", 10, 10), t);
+        assert_eq!(live_ids(&mixed), vec!["old".to_string(), "abc123".to_string()]);
+        assert!(has_live_marker(&mixed) && has_live_marker(&t) && !has_live_marker("plain"));
+        assert!(starts_with_marker(&t) && starts_with_marker(RETIRED) && starts_with_marker(RETIRED_TOOL));
+        assert!(!starts_with_marker("hello [Tool Image ti_x 1x1]"));
+    }
+
+    #[test]
+    fn screenshots_and_tool_images_share_one_keep_pool() {
+        let mut h = vec![user(&marker("shot", 1, 1)), user(&tool_marker("img", 1, 1))];
+        assert_eq!(retire_older_markers(&mut h, 1), 1);
+        assert_eq!(h[0]["content"], RETIRED, "스크린샷이 밀려난다");
+        assert_eq!(h[1]["content"], tool_marker("img", 1, 1));
+        let mut h = vec![user(&tool_marker("img", 1, 1)), user(&marker("shot", 1, 1))];
+        assert_eq!(retire_older_markers(&mut h, 1), 1);
+        assert_eq!(h[0]["content"], RETIRED_TOOL, "도구 이미지가 밀려난다");
+        assert_eq!(h[1]["content"], marker("shot", 1, 1));
+    }
+
+    #[test]
+    fn retired_text_matches_the_marker_kind() {
+        assert!(RETIRED_TOOL.contains("Call the tool again") && !RETIRED_TOOL.contains("screenshot"));
+        assert!(RETIRED.contains("Take a new screenshot"));
+        let mut h = vec![user(&format!("{}\n\n{}", tool_marker("a", 1, 1), marker("b", 1, 1)))];
+        assert_eq!(retire_older_markers(&mut h, 0), 2);
+        let s = h[0]["content"].as_str().unwrap();
+        assert!(s.contains(RETIRED_TOOL) && s.contains(RETIRED));
+    }
+
+    #[test]
+    fn strip_markers_removes_tool_markers_and_their_retired_text() {
+        let t = format!("note\n\n{}\n\n{}", tool_marker("x", 1, 1), RETIRED_TOOL);
+        assert_eq!(strip_markers(&t), "note");
+        assert_eq!(strip_markers(RETIRED_TOOL), "");
     }
 
     #[test]

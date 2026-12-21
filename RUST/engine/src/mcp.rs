@@ -2635,10 +2635,42 @@ fn json_type(v: &Value) -> &'static str {
 /// 모델에 돌려줄 `tools/call` 결과 — 서버 응답을 통째로 다시 싣지 않는다(같은 글이 두 번 들어갔다).
 /// 글은 `content` 하나로 모으고, 글이 아닌 블록은 종류만 알린다.
 pub(crate) fn bridge_result_data(tool_name: &str, result: &Value) -> Value {
+    bridge_result_data_with_images(tool_name, result, &ImagePolicy::off()).0
+}
+
+/// MCP 결과의 이미지를 모델에 넘기는 정책 (plan_skydive P4-3) — 메인 에이전트가 호출마다 만든다.
+/// `limits` 가 `None` 이면 지금까지처럼 이미지는 이름만 `omitted` 에 남는다(서브 에이전트·스킬 MCP 는 늘 이 상태).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ImagePolicy {
+    pub limits: Option<crate::image_sniff::ImageLimits>,
+    /// 이미지를 받지 않는 사정(원격 서버 등) — 있으면 `omitted` 에 그 사유를 적는다.
+    pub withheld: Option<&'static str>,
+}
+
+impl ImagePolicy {
+    pub fn off() -> Self {
+        ImagePolicy::default()
+    }
+
+    pub fn pass(limits: crate::image_sniff::ImageLimits) -> Self {
+        ImagePolicy { limits: Some(limits), withheld: None }
+    }
+}
+
+/// `bridge_result_data` + 받아들인 이미지. 이미지 본문(base64)은 반환 JSON 에 넣지 않는다 —
+/// 크기·형식 메타(`images`)만 남기고 본문은 `ToolImage` 로만 나간다(세션·로그·이벤트에 쓰이지 않는다).
+pub(crate) fn bridge_result_data_with_images(
+    tool_name: &str,
+    result: &Value,
+    policy: &ImagePolicy,
+) -> (Value, Vec<crate::tools::ToolImage>) {
     let Some(blocks) = result["content"].as_array() else {
-        return json!({ "tool": tool_name, "content": result.to_string() });
+        return (json!({ "tool": tool_name, "content": result.to_string() }), Vec::new());
     };
+    let pass = policy.limits.filter(|_| result["isError"] != json!(true));
     let (mut texts, mut omitted) = (Vec::new(), Vec::new());
+    let (mut images, mut metas): (Vec<crate::tools::ToolImage>, Vec<Value>) = (Vec::new(), Vec::new());
+    let mut image_no = 0usize;
     for block in blocks {
         match block["text"].as_str().or_else(|| block["resource"]["text"].as_str()) {
             Some(text) => texts.push(text),
@@ -2648,7 +2680,37 @@ pub(crate) fn bridge_result_data(tool_name: &str, result: &Value) -> Value {
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
                     .join(" ");
-                omitted.push(format!("{} {about}", block["type"].as_str().unwrap_or("block")).trim_end().to_string());
+                let name = format!("{} {about}", block["type"].as_str().unwrap_or("block")).trim_end().to_string();
+                let Some(b64) = block["data"].as_str().filter(|_| block["type"] == "image") else {
+                    omitted.push(name);
+                    continue;
+                };
+                image_no += 1;
+                if let Some(why) = policy.withheld {
+                    omitted.push(format!("{name} (not sent: {why})"));
+                    continue;
+                }
+                let Some(limits) = pass else {
+                    omitted.push(name);
+                    continue;
+                };
+                if images.len() >= limits.max_per_result {
+                    omitted.push(format!("{name} (more than {} images in one result)", limits.max_per_result));
+                    continue;
+                }
+                match crate::image_sniff::accept(b64, &limits) {
+                    Ok((meta, clean, _)) => {
+                        metas.push(json!({ "index": image_no, "format": meta.format(), "width": meta.width, "height": meta.height }));
+                        images.push(crate::tools::ToolImage {
+                            mime: meta.mime,
+                            b64: clean,
+                            width: meta.width,
+                            height: meta.height,
+                            kind: crate::desktop::image_store::MarkerKind::ToolImage,
+                        });
+                    }
+                    Err(why) => omitted.push(format!("{name} ({})", why.describe())),
+                }
             }
         }
     }
@@ -2657,12 +2719,15 @@ pub(crate) fn bridge_result_data(tool_name: &str, result: &Value) -> Value {
     if !omitted.is_empty() {
         data["omitted"] = json!(omitted);
     }
+    if !metas.is_empty() {
+        data["images"] = json!(metas);
+    }
     // 규격상 글에도 같은 값을 싣는 서버가 많다 — 다를 때만 넘긴다.
     let structured = &result["structuredContent"];
     if !structured.is_null() && !repeats_text(structured, &texts) {
         data["structuredContent"] = structured.clone();
     }
-    data
+    (data, images)
 }
 
 /// `structuredContent` 가 글과 같은 값인가. 공식 Python SDK 는 객체가 아닌 반환값을
@@ -2692,16 +2757,19 @@ fn outcome_from_call_result(
     trace: &mut crate::trace::ExecutionTrace,
     turn: u32,
     called_at: std::time::Instant,
+    policy: &ImagePolicy,
 ) -> ToolOutcome {
     match result {
         Ok(result) => {
-            let data = bridge_result_data(tool_name, &result);
+            let (data, images) = bridge_result_data_with_images(tool_name, &result, policy);
             trace.step(
                 server_name,
                 &format!("{tool_name} ok {}ms", called_at.elapsed().as_millis()),
                 turn,
             );
-            ToolOutcome::ok(format!("mcp tool {} ok", tool_name), data)
+            let mut outcome = ToolOutcome::ok(format!("mcp tool {} ok", tool_name), data);
+            outcome.images = images;
+            outcome
         }
         Err(e) => {
             // 메시지만 — 원본과 같은 규율 (에러 메시지는 서버가 만든 문장이고 인자를 담지 않는다).
@@ -2727,7 +2795,7 @@ pub fn execute_bridge_tool(
     }
     let called_at = std::time::Instant::now();
     let result = lifecycle.call(tool_name, args);
-    outcome_from_call_result(result, tool_name, &lifecycle.name, trace, turn, called_at)
+    outcome_from_call_result(result, tool_name, &lifecycle.name, trace, turn, called_at, &ImagePolicy::off())
 }
 
 /// BUG-111: `execute_bridge_tool`과 같되, `cancel_rx`가 신호를 보내면 서버 응답을 더 기다리지
@@ -2742,6 +2810,7 @@ pub async fn execute_bridge_tool_cancellable(
     trace: &mut crate::trace::ExecutionTrace,
     turn: u32,
     cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    images: &ImagePolicy,
 ) -> ToolOutcome {
     let tool_name = tool_name.to_string();
     let server_name = lifecycle.name.clone();
@@ -2750,7 +2819,7 @@ pub async fn execute_bridge_tool_cancellable(
     }
     let called_at = std::time::Instant::now();
     let Some(client) = lifecycle.client_handle() else {
-        return outcome_from_call_result(Err(McpError::NotReady), &tool_name, &server_name, trace, turn, called_at);
+        return outcome_from_call_result(Err(McpError::NotReady), &tool_name, &server_name, trace, turn, called_at, &ImagePolicy::off());
     };
     let args_owned = args.clone();
     let tool_for_call = tool_name.clone();
@@ -2765,12 +2834,12 @@ pub async fn execute_bridge_tool_cancellable(
     if *cancel_rx.borrow_and_update() {
         // 정말로 지금 중지된 상태로 들어온 경우(드문 경합) — 기다리지 않고 바로 끝낸다.
         lifecycle.abort_call();
-        return outcome_from_call_result(Err(McpError::Aborted), &tool_name, &server_name, trace, turn, called_at);
+        return outcome_from_call_result(Err(McpError::Aborted), &tool_name, &server_name, trace, turn, called_at, &ImagePolicy::off());
     }
     tokio::select! {
         joined = handle => {
             let result = joined.unwrap_or_else(|e| Err(McpError::Transport(format!("mcp worker panicked: {e}"))));
-            outcome_from_call_result(result, &tool_name, &server_name, trace, turn, called_at)
+            outcome_from_call_result(result, &tool_name, &server_name, trace, turn, called_at, images)
         }
         _ = async {
             if cancel_rx.wait_for(|v| *v).await.is_err() {
@@ -2778,7 +2847,7 @@ pub async fn execute_bridge_tool_cancellable(
             }
         } => {
             lifecycle.abort_call();
-            outcome_from_call_result(Err(McpError::Aborted), &tool_name, &server_name, trace, turn, called_at)
+            outcome_from_call_result(Err(McpError::Aborted), &tool_name, &server_name, trace, turn, called_at, &ImagePolicy::off())
         }
     }
 }
@@ -3344,6 +3413,7 @@ while ($null -ne ($line = $reader.ReadLine())) {{
             &mut trace,
             1,
             &cancel_rx,
+            &ImagePolicy::off(),
         )
         .await;
         let elapsed = started.elapsed();
@@ -3456,6 +3526,7 @@ while ($null -ne ($line = $reader.ReadLine())) {{
             &mut trace,
             1,
             &cancel_rx,
+            &ImagePolicy::off(),
         )
         .await;
         assert!(out.ok, "{}", out.message);
@@ -3663,6 +3734,95 @@ while ($null -ne ($line = $reader.ReadLine())) {{
         let first = bridge_tool_names("a_b", &[json!({ "name": "c" })]);
         let second = bridge_tool_names_avoiding(|n| first.iter().any(|f| f == n), "a", &[json!({ "name": "b_c" })]);
         assert_eq!((first[0].as_str(), second[0].as_str()), ("mcp_a_b_c", "mcp_a_b_c_2"));
+    }
+
+    /// 헤더만 있는 PNG 의 base64 — 이미지 검사는 헤더만 본다.
+    fn png_b64(w: u32, h: u32) -> String {
+        use base64::Engine as _;
+        let mut v = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        v.extend_from_slice(b"IHDR");
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&h.to_be_bytes());
+        v.extend_from_slice(&[8, 2, 0, 0, 0]);
+        base64::engine::general_purpose::STANDARD.encode(v)
+    }
+
+    fn image_policy() -> ImagePolicy {
+        ImagePolicy::pass(crate::image_sniff::ImageLimits::default())
+    }
+
+    #[test]
+    fn image_blocks_are_passed_when_the_policy_allows() {
+        let b64 = png_b64(812, 600);
+        let result = json!({ "content": [
+            { "type": "text", "text": "shot taken" },
+            { "type": "image", "mimeType": "image/png", "data": b64 },
+        ]});
+        let (data, images) = bridge_result_data_with_images("t", &result, &image_policy());
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].mime, images[0].width, images[0].height), ("image/png", 812, 600));
+        assert_eq!(images[0].kind, crate::desktop::image_store::MarkerKind::ToolImage);
+        assert_eq!(data["images"], json!([{ "index": 1, "format": "png", "width": 812, "height": 600 }]));
+        assert_eq!(data["content"], "shot taken");
+        assert!(data.get("omitted").is_none());
+        // 본문(base64)은 결과 JSON 어디에도 없다.
+        assert!(!data.to_string().contains(&b64));
+    }
+
+    #[test]
+    fn declared_mime_is_not_trusted() {
+        use base64::Engine as _;
+        let gif = base64::engine::general_purpose::STANDARD.encode(b"GIF89a\x01\x00\x01\x00\x00\x00\x00;");
+        let result = json!({ "content": [{ "type": "image", "mimeType": "image/png", "data": gif }] });
+        let (data, images) = bridge_result_data_with_images("t", &result, &image_policy());
+        assert!(images.is_empty());
+        assert_eq!(data["omitted"], json!(["image image/png (unsupported format; only png and jpeg are passed)"]));
+        assert!(data.get("images").is_none());
+    }
+
+    #[test]
+    fn policy_off_keeps_todays_behaviour_exactly() {
+        let result = json!({ "content": [
+            { "type": "text", "text": "a" },
+            { "type": "image", "mimeType": "image/png", "data": png_b64(4, 4) },
+            { "type": "resource", "resource": { "uri": "file:///x", "text": "body" } },
+        ], "structuredContent": { "a": 2 }});
+        let (with_off, images) = bridge_result_data_with_images("t", &result, &ImagePolicy::off());
+        assert!(images.is_empty());
+        assert_eq!(with_off, bridge_result_data("t", &result));
+        assert_eq!(with_off["omitted"], json!(["image image/png"]), "이름만 — 사유 문구가 붙지 않는다");
+        assert!(with_off.get("images").is_none());
+    }
+
+    #[test]
+    fn error_results_never_carry_images() {
+        let result = json!({ "isError": true, "content": [{ "type": "image", "mimeType": "image/png", "data": png_b64(4, 4) }] });
+        let (data, images) = bridge_result_data_with_images("t", &result, &image_policy());
+        assert!(images.is_empty());
+        assert_eq!(data["omitted"], json!(["image image/png"]));
+    }
+
+    #[test]
+    fn image_limits_apply_per_image_and_per_result() {
+        let mut blocks: Vec<Value> = (0..6).map(|_| json!({ "type": "image", "mimeType": "image/png", "data": png_b64(10, 10) })).collect();
+        blocks.insert(1, json!({ "type": "image", "mimeType": "image/png", "data": png_b64(9000, 10) }));
+        let (data, images) = bridge_result_data_with_images("t", &json!({ "content": blocks }), &image_policy());
+        assert_eq!(images.len(), 4, "한 결과에서 4장까지");
+        let omitted = data["omitted"].as_array().unwrap();
+        assert_eq!(omitted.len(), 3, "큰 것 1장 + 넘친 2장");
+        assert!(omitted[0].as_str().unwrap().contains("9000x10 exceeds the size limit"));
+        assert!(omitted[1].as_str().unwrap().contains("more than 4 images in one result"));
+        // 번호는 이미지 블록 순서다 — 거절된 둘째도 번호를 차지한다.
+        assert_eq!(data["images"][1]["index"], 3);
+    }
+
+    #[test]
+    fn withheld_images_say_why_and_are_not_stored() {
+        let policy = ImagePolicy { limits: None, withheld: Some("this server does not receive images") };
+        let result = json!({ "content": [{ "type": "image", "mimeType": "image/png", "data": png_b64(4, 4) }] });
+        let (data, images) = bridge_result_data_with_images("t", &result, &policy);
+        assert!(images.is_empty());
+        assert_eq!(data["omitted"], json!(["image image/png (not sent: this server does not receive images)"]));
     }
 
     #[test]

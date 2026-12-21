@@ -74,7 +74,7 @@ pub fn click_is_safe(step: &Step, binding: &Binding, index: usize) -> bool {
         return false;
     }
     let (Some(control), Some((gx, gy))) = (target.and_then(|t| t.control.as_ref()), step.at) else { return false };
-    centered_on_button(control, &binding.display.primary, (gx, gy))
+    centered_on_button(control, &binding.display.grid, (gx, gy))
 }
 
 fn centered_on_button(control: &Control, display: &super::driver::Rect, at: (f64, f64)) -> bool {

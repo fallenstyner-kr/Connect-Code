@@ -2100,6 +2100,8 @@ pub struct ToolImage {
     pub b64: String,
     pub width: u32,
     pub height: u32,
+    /// 이미지를 만든 쪽 — 기록에 남는 표지의 이름이 달라진다(스크린샷 / 도구 이미지).
+    pub kind: crate::desktop::image_store::MarkerKind,
 }
 
 /// 도구 실행 결과.

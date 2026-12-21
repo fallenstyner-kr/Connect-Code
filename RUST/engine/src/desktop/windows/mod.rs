@@ -8,33 +8,59 @@ mod uia;
 
 use super::contract::KnownApp;
 use super::driver::{
-    Button, Control, DesktopDriver, DesktopError, Display, FieldRef, FocusRef, Frame, InputState, Integrity, Key, OpenResult, Point,
-    Rect, TypeUnit, WindowRef,
+    Button, Control, DesktopDriver, DesktopError, Display, FieldRef, FocusRef, Frame, GridSel, InputState, Integrity, Key, MonitorInfo,
+    OpenResult, Point, Rect, TypeUnit, WindowRef,
 };
-use super::geometry;
+use super::{geometry, monitors};
 
-pub struct WindowsDriver;
+pub struct WindowsDriver {
+    /// 격자 모니터 선택 — 없으면 주 모니터.
+    grid: Option<GridSel>,
+}
 
 impl WindowsDriver {
     pub fn new() -> Result<Self, DesktopError> {
+        Self::with_grid(None)
+    }
+
+    pub fn with_grid(grid: Option<GridSel>) -> Result<Self, DesktopError> {
         ffi::ensure_dpi_awareness();
-        Ok(WindowsDriver)
+        Ok(WindowsDriver { grid })
+    }
+
+    /// 운영체제의 모니터 목록을 번호 순으로. 열거가 비면(드문 세션) 주 모니터 하나로 대신한다.
+    fn monitor_list(&self) -> Vec<MonitorInfo> {
+        let raw: Vec<monitors::RawMonitor> = ffi::list_monitors()
+            .into_iter()
+            .map(|m| monitors::RawMonitor { rect: Rect { x: m.x, y: m.y, width: m.width, height: m.height }, primary: m.primary, dpi: m.dpi })
+            .collect();
+        let list = monitors::arrange(&raw);
+        if !list.is_empty() {
+            return list;
+        }
+        let primary = Rect { x: 0, y: 0, width: ffi::metric(ffi::SM_CXSCREEN), height: ffi::metric(ffi::SM_CYSCREEN) };
+        monitors::arrange(&[monitors::RawMonitor { rect: primary, primary: true, dpi: ffi::system_dpi() }])
     }
 }
 
 impl DesktopDriver for WindowsDriver {
     fn display(&self) -> Result<Display, DesktopError> {
-        let primary = Rect { x: 0, y: 0, width: ffi::metric(ffi::SM_CXSCREEN), height: ffi::metric(ffi::SM_CYSCREEN) };
+        let list = self.monitor_list();
         let virtual_desk = Rect {
             x: ffi::metric(ffi::SM_XVIRTUALSCREEN),
             y: ffi::metric(ffi::SM_YVIRTUALSCREEN),
             width: ffi::metric(ffi::SM_CXVIRTUALSCREEN),
             height: ffi::metric(ffi::SM_CYVIRTUALSCREEN),
         };
-        if primary.width <= 0 || primary.height <= 0 {
+        monitors::build_display(&list, virtual_desk, self.grid)
+    }
+
+    fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+        let list = self.monitor_list();
+        if list.is_empty() {
             return Err(DesktopError::CaptureUnavailable("no display".into()));
         }
-        Ok(Display { primary, virtual_desk, dpi: ffi::system_dpi() })
+        Ok(list)
     }
 
     fn capture(&self, region: Option<Rect>) -> Result<Frame, DesktopError> {

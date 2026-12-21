@@ -150,7 +150,7 @@ impl Runtime<'_> {
 
     fn pointer_of(&self, step: &Step) -> Point {
         match step.at {
-            Some((gx, gy)) => geometry::to_screen(&self.binding.display.primary, gx, gy),
+            Some((gx, gy)) => geometry::to_screen(&self.binding.display.grid, gx, gy),
             None => self.pointer,
         }
     }

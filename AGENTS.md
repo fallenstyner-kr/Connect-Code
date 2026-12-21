@@ -5,7 +5,7 @@
 - 프로젝트 이름: `connect-code`
 - 목적: 로컬 LLM과 OpenAI-compatible 서버를 중심으로 동작하는 프라이빗 AI 코딩 에이전트
 - 현재 워크스페이스는 **Rust 재구현**(`RUST/`)이다. 원본(TypeScript/Node 엔진 + C# 호스트 + Electron)은 `D:\0.Mac_backup\Connect-Code_GUI` (커밋 `32965b8`, `v8.1.0-330`)에 있다 — `RUST/source-revision.md` 참조.
-- 호스트는 **셋**: CLI 엔진(`RUST/engine`) · WebView2 검증 하네스(`RUST/harness`) · 데스크톱 앱(`RUST/dektop`, tao/wry). 세 호스트가 `connect-engine` 하나를 공유한다.
+- 호스트는 **셋**: CLI 엔진(`RUST/engine`) · WebView2 검증 하네스(`RUST/harness`) · 데스크톱 앱(`RUST/desktop`, tao/wry). 세 호스트가 `connect-engine` 하나를 공유한다.
 - 주요 언어/스택: Rust 2021 (serde · tokio · reqwest · tao/wry)
 - 실행 환경:
   - OS: macOS / Linux / Windows (개발: Windows)
@@ -172,8 +172,9 @@
 - 실제로 에이전트가 따라야 하는 명령만 남긴다.
 - 루트 규칙과 하위 폴더 규칙이 충돌하지 않도록 관리한다.
 
-## 15. Recent Major Changes (2026-11-15)
+## 15. Recent Major Changes (최신 2026-12-21, 아래로 갈수록 오래됨)
 
+- **v1.4.3 / P4-3·P4-5 (2026-12-21)**: **MCP 도구 이미지를 모델에 전달**(`integrations.mcp.passImages` 기본 꺼짐·PNG/JPEG 만·6 MiB/4096px/1600만 화소/결과당 4장·화면 캡처와 `desktop.keepImages` 한 풀·저장 안 함, `image_sniff.rs`) + **다중 모니터**(`desktop_screenshot` 의 `display` 인자·마지막으로 본 모니터가 `desktop_act` 대상·구성이 바뀌면 `display-changed`, `desktop/monitors.rs`). 새 의존성 없음. **이 PC 는 모니터 1대라 실기 다중 모니터 확인은 하지 못했다(가짜 드라이버 시험만).** `RUST/source-revision.md` 참조.
 - **v1.4.2 / plan/44 (2026-12-21)**: **하네스·멀티에이전트 전수 점검 결함 수정** — 새 의존성 없음. Ollama·Anthropic·Gemini 하위 에이전트가 응답 대기 한도(60초)를 요청 전체에 걸어 느린 로컬 모델이 매번 끊기던 것(S-06, 도구 루프 마감으로) · 하네스가 질문 설정 없이 `--only question` 을 성공으로 끝내던 것(S-01)·감시 한도/부분 리포트(S-02)·멀티에이전트 시나리오 `agents` 추가(66/66, `--with-daemon` 80/80)·IPC 상한 · 끝난 작업을 중지가 덮던 것(S-07)·`workers.json`/`agents.json`/별칭표 보존 상한(S-08)·의존 대기 작업이 실행 한도를 차지하던 것과 풀린 작업의 한도 초과(S-09)·하위 에이전트 느린 읽기 도구의 중지 지연(S-10) · **외부 A2A 호출은 서버당 1개 에이전트만 대응, 나머지는 바쁨 503(S-11, 사용자 결정)**. S-06 의 Ollama 스트리밍 전환·실서버 확인은 하지 않았다. `RUST/source-revision.md` 참조.
 - **v1.4.1 (2026-12-21)**: **plan/43 전수 점검 결함 수정**: R-01~R-33 중 실제 결함만 수정(UTF-16 큰 파일 읽기 상한·`base_registry` 도구 누락·`RunMode` 기본값 `Run`·되돌리기 스냅샷 누락 차단·`apply_agent_merge` 실패 보고·플러그인 인라인 MCP·MCP 풀 키 확장·화면 제어 표시 고착/세션 경합(R-06·07)·설치기 상대경로·`--mode` 대소문자·하네스 G-15 실검증 등). R-04·11·13·17·24 는 결함이 아니라 적용하지 않았고 사유는 `RUST/source-revision.md`.
 - **v1.4.0 (2026-12-21)**: plan/41 미적용 항목·48차 QA 발견 중 **실제 결함만** 수정 + 버전 1.4.0 — 잘못된 `mode`/`permissionMode` 값(대소문자·공백 허용, 오류에 허용값 목록)·`git push --force` 카드의 "삭제 명령" 오표기·`run.confirmCritical` 설정 노출/저장·AUTO 경고에 되돌리기 한계 명시·`desktop_act` 둘째 묶음 거부의 `ran:0` 오보·창 닫기 확인 상자의 이벤트 루프 점유·키 입력 대상 창의 권한 수준 불명 안내·difftool 경로 격리·MCP 카드 배지·첨부 부분 실패, **`config.json` MCP 서버·스킬 MCP 의 `${VAR}`/`${WORKSPACE_ROOT}` 미치환(Q-21)**·새 노트 빈 제목 줄(Q-27)·화면 제어 표시 고착(Q-34)·Esc 훅 스레드 잔존 경합(Q-35)·설치 정보 손상 시 잠금 검사 누락(Q-50)·서버 5xx 오류·"멈춘 이유: error" 원문 노출과 빈 말풍선 대기 표시·설정 오류 배너 겹침. Q-26·C#/IDE·Q-12·Q-22 등은 적용하지 않았고 사유는 `RUST/source-revision.md`.
@@ -218,7 +219,7 @@
 - **explan 기준 실행 대상 14건 구현 완료 (2026-11-16, p2~p16)**: 부분구현 8 + 미구현 6 — 각 항목의 원본 규칙 구현 + 실행 경로 배선. 상세 이력은 `RUST/source-revision.md` 2026-11-16 항목, 인벤토리는 `Report/QA-비교-2026-11-16-explan-실제구현.gaps.md`. 최종 실측: build EXIT=0 · engine 653 lib + 통합 14 스위트 0 실패 · 하네스 46/46 ALL PASS. **잔여 1건 = p3(G-02)** — 아래 "미수령" 항목 그대로. 백로그 14건은 계획 phase 수를 넘겨 미실행 (잔여 사유는 인벤토리 §C).
 - **G-04 (2026-11-16, p5) skill_mcp_* 3종 배선**: 도구 스펙+디스패치 등록 (48→51종). `SkillRecord.mcp` 필드 + frontmatter `mcp:` 블록 파서(`parse_mcp_block` — name 없으면 mcp 만 버림, args 인라인 JSON/YAML 리스트 둘 다), `SkillMcpManager::from_skill_index`/`sync_from_index`(매니저 생명주기 보존 — 원본은 생성자에서 SkillIndex 를 받는다), 호출 경로에서 shared_manager. start 는 stdio 는 실제 spawn, http 는 SSRF 검증만 (원본 그대로). 테스트 3건 (mcp 블록 파싱 / index→manager 파이프라인 / 도구 3종 디스패치 실경로). engine 613 lib + 통합 13 스위트 0 실패, 하네스 46/46.
 - **G-03 (2026-11-16, p4) apply_agent_merge 배선**: 스펙+디스패치 등록, `merge_order`(의존 순서), 원본 `applyAgentBranchMerges` 규칙(저장소 확인 → ref 검증 → merge → 충돌 시 abort → merged/failed/missing), 게이트 거절은 skipped·blocked:true. `ParallelAgentTaskStore::load`(agents.json) 추가. 테스트 4건.
-- **미수령 (p3 G-02)**: agent.rs 의 ContextInjectionHook·MemoryContextHook·SafeFetch 호출자는 여전히 0건 — p3 phase 는 완료로 표시됐지만 코드 배선이 확인되지 않았다 (아래 G-02 재실행 필요).
+- **p3 G-02 (2026-12-22 정정)**: 당시에는 호출자가 0건이었으나 지금은 `agent.rs` 가 `ContextInjectionHook`(파일 도구 경로의 AGENTS.md 중복 주입 방지)·`MemoryContextHook::inject` 를 호출한다. **`SafeFetch` 만 호출처가 없다**(`plan/29` Q-02 — 호출처가 생기면 스레드 안에서 쓰도록 이미 고쳐 둠).
 
 - **G-01 (2026-11-16, p2) SkillIndex 를 명세 규칙으로**: `SkillIndex.search_input`(이름×3/설명×2/본문×1 가중치 정렬, 이름 전용 기본 1·그 외 5, 이름 정확 일치 1건일 때만 전체 본문·그 외 4KB 발췌) + `add_promoted_generated`(promoted 만, 기존 스킬 우선) 구현, `tools.rs::skill_lookup` 의 하드코딩 빈 응답을 실제 로더 경로(워크스페이스 SKILL.md + generated)로 교체. 테스트 4건. engine 606 lib + 통합 13 스위트 0 실패, 하네스 46/46. 인벤토리: `Report/QA-비교-2026-11-16-explan-실제구현.gaps.md`
 

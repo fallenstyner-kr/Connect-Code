@@ -1273,11 +1273,12 @@ fn without_compaction_preamble(text: &str) -> Option<&str> {
     rest = rest.split("\n\n<system-reminder>").next().unwrap_or(rest);
     rest = rest.split("\n\n[Sub-Agent Pre-Process Results]\n").next().unwrap_or(rest);
     // plan_skydive P0: 스크린샷 표지·생략 문구는 엔진이 붙인 것 — 사용자 글이 아니다. 표지는 병합 메시지의 끝 쪽에 붙는다.
-    let screenshot = crate::desktop::image_store::ANY_PREFIX;
-    if rest.starts_with(screenshot) {
+    // P4-3: 도구 이미지 표지(`[Tool Image …]`)도 같다.
+    let prefixes = [crate::desktop::image_store::ANY_PREFIX, crate::desktop::image_store::ANY_TOOL_PREFIX];
+    if prefixes.iter().any(|p| rest.starts_with(p)) {
         return None;
     }
-    if let Some(pos) = rest.find(&format!("\n\n{screenshot}")) {
+    if let Some(pos) = prefixes.iter().filter_map(|p| rest.find(&format!("\n\n{p}"))).min() {
         rest = &rest[..pos];
     }
     if rest.starts_with("[Sub-Agent Pre-Process Results]\n") || rest == "[Sub-Agent Pre-Process Results]" {

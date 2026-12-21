@@ -3,9 +3,10 @@
 //!
 //! 시각은 `pause` 로만 진행한다 — 실행기의 대기(5초 버튼 대기, 15초 재일치, 400ms 앞 창 유예)를 실제로 기다리지 않고 시험한다.
 use super::{
-    Button, Control, DesktopDriver, DesktopError, Display, FieldRef, FocusRef, Frame, InputState, Integrity, Key, OpenResult,
-    Point, Rect, Role, TypeUnit, WindowRef,
+    Button, Control, DesktopDriver, DesktopError, Display, FieldRef, FocusRef, Frame, GridSel, InputState, Integrity, Key, MonitorInfo,
+    OpenResult, Point, Rect, Role, TypeUnit, WindowRef,
 };
+use crate::desktop::monitors::{self, RawMonitor};
 use crate::desktop::contract::KnownApp;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,23 @@ pub struct FakeDisplay {
     pub virtual_desk: Option<[i32; 4]>,
     #[serde(default = "default_dpi")]
     pub dpi: u32,
+    /// 모니터 여러 대(P4-5). 비어 있으면 `primary` 하나다 — 기존 대본은 그대로 동작한다.
+    #[serde(default)]
+    pub monitors: Vec<FakeMonitor>,
+}
+
+/// 가짜 모니터 하나.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FakeMonitor {
+    /// [x, y, w, h]
+    pub rect: [i32; 4],
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default)]
+    pub dpi: Option<u32>,
+    /// 이 모니터를 찍으면 이 색으로 채운다(없으면 `frames` 의 색) — 어느 모니터를 찍었는지 시험이 알아볼 수 있다.
+    #[serde(default)]
+    pub color: Option<[u8; 3]>,
 }
 
 fn default_dpi() -> u32 {
@@ -226,12 +244,46 @@ pub struct FakeDriver {
     state: Mutex<State>,
     calls: Mutex<Vec<FakeCall>>,
     log_path: Option<PathBuf>,
+    /// 격자 모니터 선택(P4-5).
+    grid: Option<GridSel>,
 }
 
 impl FakeDriver {
     /// 단위 시험용 — 호출 기록 파일이 없다.
     pub fn new(script: FakeScript) -> Self {
-        FakeDriver { script, state: Mutex::new(State::default()), calls: Mutex::new(Vec::new()), log_path: None }
+        FakeDriver { script, state: Mutex::new(State::default()), calls: Mutex::new(Vec::new()), log_path: None, grid: None }
+    }
+
+    /// 격자 모니터를 정한다 — `driver::current_with` 가 쓴다.
+    pub fn with_grid(mut self, grid: Option<GridSel>) -> Self {
+        self.grid = grid;
+        self
+    }
+
+    /// 지금 시각의 모니터 목록 — `display_after` 가 일어났으면 그 주 모니터 하나로 바뀐다(모니터가 빠진 것을 흉내).
+    fn monitor_list(&self) -> Vec<MonitorInfo> {
+        let d = &self.script.display;
+        let now = self.st().now;
+        let changed = self.script.display_after.iter().filter(|c| c.at_ms <= now).max_by_key(|c| c.at_ms);
+        let raw: Vec<RawMonitor> = if let Some(c) = changed {
+            vec![RawMonitor { rect: rect_of(c.primary), primary: true, dpi: d.dpi }]
+        } else if d.monitors.is_empty() {
+            vec![RawMonitor { rect: rect_of(d.primary), primary: true, dpi: d.dpi }]
+        } else {
+            d.monitors.iter().map(|m| RawMonitor { rect: rect_of(m.rect), primary: m.primary, dpi: m.dpi.unwrap_or(d.dpi) }).collect()
+        };
+        monitors::arrange(&raw)
+    }
+
+    /// 호출 기록 없이 화면 구성을 만든다 — `display` 와 `capture` 가 같이 쓴다.
+    fn display_unrecorded(&self) -> Result<Display, DesktopError> {
+        let list = self.monitor_list();
+        let changed = self.script.display_after.iter().any(|c| c.at_ms <= self.st().now);
+        let virtual_desk = match (changed, self.script.display.virtual_desk) {
+            (false, Some(v)) => rect_of(v),
+            _ => monitors::bounding_box(&list).unwrap_or(Rect { x: 0, y: 0, width: 0, height: 0 }),
+        };
+        monitors::build_display(&list, virtual_desk, self.grid)
     }
 
     /// 대본 파일을 읽는다. 호출은 `<대본>.calls.jsonl` 에 한 줄씩 덧붙인다(통합 시험이 프로세스 밖에서 읽는다).
@@ -340,15 +392,11 @@ impl FakeDriver {
 impl DesktopDriver for FakeDriver {
     fn display(&self) -> Result<Display, DesktopError> {
         self.record(FakeCall::Display);
-        let d = &self.script.display;
-        let now = self.st().now;
-        let changed = self.script.display_after.iter().filter(|c| c.at_ms <= now).max_by_key(|c| c.at_ms);
-        if let Some(c) = changed {
-            let primary = rect_of(c.primary);
-            return Ok(Display { primary, virtual_desk: primary, dpi: d.dpi });
-        }
-        let primary = rect_of(d.primary);
-        Ok(Display { primary, virtual_desk: d.virtual_desk.map(rect_of).unwrap_or(primary), dpi: d.dpi })
+        self.display_unrecorded()
+    }
+
+    fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+        Ok(self.monitor_list())
     }
 
     fn capture(&self, region: Option<Rect>) -> Result<Frame, DesktopError> {
@@ -361,9 +409,11 @@ impl DesktopDriver for FakeDriver {
                 return Err(DesktopError::CaptureUnavailable(why.clone()));
             }
         }
-        let primary = rect_of(self.script.display.primary);
-        let area = region.unwrap_or(primary);
+        let display = self.display_unrecorded()?;
+        let area = region.unwrap_or(display.grid);
         let (w, h) = (area.width.max(0) as u32, area.height.max(0) as u32);
+        // 모니터마다 색이 정해져 있으면(다중 모니터 시험) 격자 모니터의 색으로 채운다.
+        let monitor_color = self.script.display.monitors.iter().find(|m| rect_of(m.rect) == display.grid).and_then(|m| m.color);
         let color = {
             let mut st = self.st();
             let after = st.input_seen.then_some(()).and(self.script.frames_after_input.as_ref());
@@ -373,7 +423,7 @@ impl DesktopDriver for FakeDriver {
             };
             let c = if frames.is_empty() { [128, 128, 128] } else { frames[(*n).min(frames.len() - 1)].color };
             *n += 1;
-            c
+            monitor_color.unwrap_or(c)
         };
         let mut bgra = Vec::with_capacity(w as usize * h as usize * 4);
         for _ in 0..(w as usize * h as usize) {

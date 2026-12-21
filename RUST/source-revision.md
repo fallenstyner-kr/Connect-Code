@@ -4418,3 +4418,34 @@ plan/41 중 v1.3.16 에서 적용하지 않은 항목과 plan/42 의 부작용(4
 **사이드 이펙트 점검에서 고친 것.** S-09 의 첫 구현은 대기 작업을 한도에서 빼기만 해서, 의존이 한꺼번에 풀리면 한도를 넘어 동시에 돌 수 있었다 — 풀린 뒤의 자리 대기(`wait_for_execution_slot`)와 시험으로 막았다.
 
 **하지 않은 것(사유).** Ollama 스트리밍 전환(S-06 확장안) · 보존 상한의 설정 노출(상수로 둠) · 하네스 `stubMode:"agent"`(AUTO `call_sub_agent` 시나리오 — ALWAYS_ON 선행 경로로 하위 에이전트의 화면 도달을 확인) · 실서버(Ollama/Anthropic/Gemini)·외부 A2A 서버와의 실제 통신 확인.
+
+## plan_skydive P4-3 MCP 이미지 전달 · P4-5 다중 모니터 (2026-12-21, v1.4.3)
+
+새 의존성 없음. 상세 설계: `plan/plan_skydive/10-P4-3-MCP-이미지-전달.md`·`11-P4-5-다중-모니터.md`.
+
+**P4-3 — MCP 도구가 돌려준 이미지를 모델에 보낸다.** 결정: M-1 설정 `integrations.mcp.passImages` 기본 꺼짐(꺼져 있으면 지금까지와 바이트 단위로 같다) · M-2 마커 둘째 종류 `[Tool Image ti_<id> WxH]` · M-3 큰 이미지는 줄이지 않고 거절(사유를 `omitted` 에) · M-4 화면 캡처와 MCP 이미지가 `desktop.keepImages` 한 풀을 나눠 쓴다 · M-5 한도 디코딩 6 MiB·긴 변 4096·1600만 화소·결과당 4장.
+- `image_sniff.rs`(신규): PNG IHDR·JPEG SOF 만 읽어 형식·크기를 확인(`sniff`/`accept`). 선언된 MIME 은 믿지 않고, base64 길이를 디코딩 전에 본다.
+- `mcp.rs`: `ImagePolicy{off,pass}`·`bridge_result_data_with_images`. 통과한 이미지는 `ToolImage{kind: ToolImage}` 로 P0 채널(`stage_tool_images` → `image_store`)에 들어가고 결과 JSON 에는 `images:[{index,format,width,height}]` 만 남는다. `isError` 결과·하위 에이전트·스킬 MCP 호출은 글자만. 서버가 이미지를 받지 않는 설정(`visionInput`·서버 주소 판정 `should_send_images`)이면 저장하지 않고 "(not sent: …)" 로 알린다.
+- `image_store.rs`: `MarkerKind{Screenshot,ToolImage}`, 두 종류가 한 풀로 `retire_older_markers`·`strip_markers`; `provider.rs`·`session.rs`·`agent.rs` 의 마커 판정이 두 종류를 안다.
+- `agent.rs::mcp_image_policy` + `overlay.js` 카탈로그 항목.
+
+**P4-5 — 모니터 여러 대.** 결정: N-1 `display` 생략 시 이 실행에서 마지막으로 본 모니터(처음엔 주 모니터) · N-2 번호는 왼쪽→오른쪽, 위→아래 1부터 · N-3 이미지는 모니터 하나씩 · N-4 `desktop_act` 에는 `display` 인자가 없다(마지막으로 본 모니터가 대상).
+- `desktop/monitors.rs`(신규, 순수): `arrange`·`layout_hash`(FNV-1a)·`build_display`·`choose`·`select`. `ffi.rs::list_monitors`(EnumDisplayMonitors·GetMonitorInfoW·GetDpiForMonitor). 모니터는 8대까지만 목록에 넣는다(`truncated` 표시는 만들지 않았다).
+- `driver.rs`: `Display{primary, grid, virtual_desk, dpi, layout}`, `MonitorInfo`, `GridSel`, `current_with(grid)`. 0..1000 격자·클릭 대상·캡처 영역·대상 고정이 `primary` 가 아니라 `grid`(고른 모니터)를 기준으로 한다. 선택이 지금 구성과 맞지 않으면(모니터 빠짐·배열·해상도·배율 변경) `display-changed`.
+- `agent.rs::desktop_screenshot`: `display` 정수 인자 — 범위 밖·정수 아님은 **동의 질문과 캡처 전에** `{reason:"invalid-display", displays}` 로 돌려준다. 기억해 둔 모니터가 사라졌으면 주 모니터로 몰래 돌아가지 않고 `display-changed`+새 목록. 결과 `display{index,primary,width,height}`, 모니터가 둘 이상일 때만 `displays:[{index,primary,width,height,current}]`(이름·모델명·장치 경로 없음). 자기 창 가림의 원점은 그 모니터 왼쪽 위. `desktop_act` 는 `RunState.grid` 로 드라이버를 만든다(스크린샷 없이 먼저 불리면 주 모니터 — 지금과 같다). 화면 전송 동의는 모니터가 달라져도 다시 묻지 않는다.
+- 문구: `desktop_act` 설명·`TargetChanged`/`DisplayChanged` 안내에 "다른 모니터면 먼저 그 모니터를 찍으라" 추가, `USER_GUIDE.md` §7·§8.
+
+**시험.** 신규: `image_sniff` 11 · `image_store` 마커 4 · `mcp::` 정책 6 · `agent` passImages 3 · `provider` 1 · `monitors` 11(`choose` 3 포함) · `ffi` 모니터 열거 1 · `agent::desktop_tool_tests` 다중 모니터 7(`display` 순서·기억·범위 밖 거절·목록 키·동의 1회·사라진 모니터·자기 창 원점·클릭이 고른 모니터로·스크린샷 없이 주 모니터) · 통합 `tests/mcp_images.rs` 5(Windows, PowerShell 가짜 MCP 서버+모의 모델 서버) · `tests/desktop_control.rs` 1(`click_after_looking_at_the_second_display_lands_on_it`). 전체 `cargo test --workspace --no-fail-fast`: 2,235 통과 · 실패 1(`mcp::tests::a_failed_restart_handshake_does_not_leave_an_uninitialized_server_behind` — 전체 병렬 부하에서 `mcp timeout`, 단독 2회 통과·이번 변경과 무관한 PowerShell 서버 시간 제한) · 무시 1(기존). 새 컴파일러 경고 없음.
+
+**실서버(8000, 이미지 입력 모델) 확인.** 새 `desktop_screenshot` 정의(`display` 정수 인자)가 담긴 `tools` 와 PNG `image_url` 블록을 직접 보내 거절 없이 "red" 라고 답함 — **요청 형식 확인이며 엔진 전체 경로를 실서버로 돌린 것은 아니다.**
+
+**미확인(사유).** 이 PC 는 모니터가 **1대**(`\\.\DISPLAY1`)라 실기 확인 M-1~M-5(둘째 모니터 캡처 색·클릭 위치·모니터 뽑기·배율이 다른 모니터·음수 원점 배열)는 하지 못했다 — 가짜 드라이버 시험만 통과. 모니터 열거 FFI 는 1대 구성에서만 실행됨. **알려진 한계**: 이미지를 못 받는 모델에 `passImages` 를 켜면 서버가 400 을 낼 수 있다(이유는 안내하지 않음) · 이미지 한 장의 토큰 추정은 2,000 으로 고정 · 9대 이상 모니터는 목록에서 빠진다 · MCP 이미지를 줄이는 기능(S4-3-9)은 하지 않았다.
+
+## 문서 갱신 — 낡은 계획 문서 표기 정리 (2026-12-22, 코드 변경 없음)
+
+- `Report/계획-대비-구현-현황-2026-12-21.html` 5절에서 지적한 낡은 표기를 고쳤다. **코드는 바꾸지 않았다.** `plan/` 은 git 추적 대상이 아니라 이 저장소의 변경은 `AGENTS.md` 한 파일이다.
+- `plan/11·13·18·22~29·31~33·35~37·42~44`: 머리에 '문서 갱신' 안내를 넣어 실제 처리 결과(구현 버전·고치지 않은 항목)를 적었다. `plan/18` 은 **일부 구현**(allow-for-run 시나리오·E-2/E-3/E-4 제외), `plan/25`·`29`·`31`·`33` 도 일부만 고쳤다고 적었다.
+- `plan/02~06`: 본문의 '미구현(진짜 남은 항목)' 표시(Undo porcelain·압축 서킷 브레이커·`paths:` 지연 활성화·`DaemonReloadStamp`/`notify`·Named Pipe IPC·`call_deferred_tool`)를 `plan/08` 의 구현 기록에 맞춰 정정했다. 코드에 각 이름이 있음을 확인했다. append-only 세션 저장은 의도적으로 하지 않은 것이라 그대로 두었다.
+- `plan/plan_skydive` 00~07: 구현 전 체크리스트 50개를 `[x]`·`[~]`·`[ ]` 로 표시(항목마다 다시 시험하지는 않음). `[~]`: 계산기로 대체한 실기·물리 Esc·UAC 관리자 창. `[ ]`: 추적표 대조·실모델 기록. `08`·`plan_skydive.md`·`05`·`06`·`14` 에 P4-3·P4-5 상태, 다중 모니터, Esc 변경 영향, 계산기 실기 안내를 넣었다.
+- `AGENTS.md`: §1 `RUST/dektop` 오타, §15 제목, p3 G-02 '미수령' 문장을 정정했다(`SafeFetch` 만 호출처 없음).
+- **하지 않은 것**: `plan/12` 문서는 만들지 않았다(파일이 없는 이유를 알 수 없다). ID 충돌(M-1·P2-n 등)과 같은 제목 문서는 그대로다. `vsix_plan` 문서는 항목별 재확인 없이는 고칠 수 없어 건드리지 않았다.

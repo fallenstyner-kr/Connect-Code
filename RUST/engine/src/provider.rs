@@ -2489,12 +2489,12 @@ pub fn maybe_expand_desktop_images(
 }
 
 fn message_has_live_marker(m: &Value) -> bool {
-    use crate::desktop::image_store::LIVE_PREFIX;
+    use crate::desktop::image_store::has_live_marker;
     match &m["content"] {
-        Value::String(s) => s.contains(LIVE_PREFIX),
+        Value::String(s) => has_live_marker(s),
         Value::Array(blocks) => blocks
             .iter()
-            .any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| t.contains(LIVE_PREFIX))),
+            .any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(has_live_marker)),
         _ => false,
     }
 }
@@ -3092,6 +3092,21 @@ mod tests {
         assert_eq!(blocks[0]["type"], "text");
         assert_eq!(blocks[1]["type"], "image_url");
         assert_eq!(blocks[1]["image_url"]["url"], "data:image/png;base64,QUJD");
+    }
+
+    #[test]
+    fn provider_expands_tool_markers_like_screenshots() {
+        let _g = crate::desktop::image_store::test_lock();
+        let id = crate::desktop::image_store::put("image/jpeg", "QUJD".to_string(), 4, 2);
+        let m = crate::desktop::image_store::tool_marker(&id, 4, 2);
+        let openai = expand_desktop_images(vec![json!({ "role": "user", "content": m.clone() })], false);
+        assert_eq!(openai[0]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,QUJD");
+        let anthropic = expand_desktop_images(vec![json!({ "role": "user", "content": m })], true);
+        assert_eq!(anthropic[0]["content"][0]["source"]["data"], "QUJD");
+        assert_eq!(anthropic[0]["content"][0]["source"]["media_type"], "image/jpeg");
+        // 표지가 없는 대화는 입력 그대로다(요청 바이트 불변).
+        let plain = vec![json!({ "role": "user", "content": "[Tool Image omitted — x]" })];
+        assert_eq!(expand_desktop_images(plain.clone(), false), plain);
     }
 
     #[test]

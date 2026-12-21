@@ -1,12 +1,12 @@
-//! GDI 화면 캡처 — 주 모니터(또는 그 안의 영역).
+//! GDI 화면 캡처 — 격자 모니터(또는 그 안의 영역). 모니터를 고르지 않았으면 주 모니터다.
 use super::ffi;
 use crate::desktop::driver::{DesktopError, Display, Frame, Rect};
 
-/// `region` 이 없으면 주 모니터 전체. 있으면 주 모니터 안으로 잘라 넣는다(교집합이 비면 오류).
+/// `region` 이 없으면 격자 모니터 전체. 있으면 격자 모니터 안으로 잘라 넣는다(교집합이 비면 오류).
 pub fn capture(display: Display, region: Option<Rect>) -> Result<Frame, DesktopError> {
     let area = match region {
-        None => display.primary,
-        Some(r) => clip(r, display.primary)
+        None => display.grid,
+        Some(r) => clip(r, display.grid)
             .ok_or_else(|| DesktopError::CaptureUnavailable("the requested region is outside the display".into()))?,
     };
     let bgra = ffi::blit_screen(area.x, area.y, area.width, area.height).map_err(DesktopError::CaptureUnavailable)?;

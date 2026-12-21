@@ -27,6 +27,7 @@ pub mod contract;
 pub mod control;
 pub mod cowork;
 pub mod desktop;
+pub mod image_sniff;
 pub mod doctor;
 pub mod exec_gate;
 pub mod exec_log;

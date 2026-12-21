@@ -4009,7 +4009,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 }
                             });
                             let out = with_wait_beat(
-                                crate::mcp::execute_bridge_tool_cancellable(&tool_name, &input, lc, &mut trace, iterations, &cancel_rx),
+                                crate::mcp::execute_bridge_tool_cancellable(&tool_name, &input, lc, &mut trace, iterations, &cancel_rx, &mcp_image_policy(&settings)),
                                 &settings,
                                 &mut renderer,
                                 format!("MCP 도구 {} 응답을 기다리는 중", tc.name),
@@ -6914,13 +6914,35 @@ fn tools_schema_key(
     (vis_tag, effective_window, mcp_len, auto_routing, unlocked_len, desktop_len)
 }
 
+/// MCP 도구가 돌려준 이미지를 모델에 보일지 (plan_skydive P4-3).
+///
+/// 기본은 꺼짐(`mcp.passImages`) — 켜는 것이 곧 "이 도구의 그림을 모델 서버로 보낸다"는 동의다
+/// (RUN 모드에서는 MCP 호출에 승인 카드가 없다). 켜도 비전 전송 판정(`visionInput`)을 통과하지 못하면
+/// 이미지를 보관소에 넣지 않는다 — 원격 서버로 표지 문자열이 글자 그대로 나가는 것도 막는다.
+fn mcp_image_policy(settings: &Settings) -> crate::mcp::ImagePolicy {
+    // 설정 편집기가 저장하는 이름(`integrations.mcp.*`)이 정본이고, 짧은 `mcp.passImages` 도 받는다.
+    if !settings.raw_bool("integrations.mcp.passImages", settings.raw_bool("mcp.passImages", false)) {
+        return crate::mcp::ImagePolicy::off();
+    }
+    if !crate::p12_auth::should_send_images(&settings.raw["visionInput"], &settings.base_url) {
+        return crate::mcp::ImagePolicy {
+            limits: None,
+            withheld: Some("this server does not receive images; see the visionInput setting"),
+        };
+    }
+    crate::mcp::ImagePolicy::pass(crate::image_sniff::ImageLimits::default())
+}
+
 /// 도구 이미지 → 보관소 + 표지 (plan_skydive P0). 표지는 그 턴의 도구 결과가 모두 쌓인 뒤
 /// 하나의 user 메시지로 병합된다(`deferred_context`).
 fn stage_tool_images(images: Vec<tools::ToolImage>, deferred: &mut Vec<String>) {
     for image in images {
         let (w, h) = (image.width, image.height);
         let id = crate::desktop::image_store::put(image.mime, image.b64, w, h);
-        deferred.push(crate::desktop::image_store::marker(&id, w, h));
+        deferred.push(match image.kind {
+            crate::desktop::image_store::MarkerKind::Screenshot => crate::desktop::image_store::marker(&id, w, h),
+            crate::desktop::image_store::MarkerKind::ToolImage => crate::desktop::image_store::tool_marker(&id, w, h),
+        });
     }
 }
 
@@ -7707,7 +7729,7 @@ async fn run_desktop_tool(
         return DesktopRun::Done(tools::ToolOutcome::denied(why.message()));
     }
     match tools::normalize_tool_name(&tc.name).as_str() {
-        crate::desktop::SCREENSHOT => desktop_screenshot(ctx, state).await,
+        crate::desktop::SCREENSHOT => desktop_screenshot(ctx, state, input).await,
         // 노출 상수가 꺼져 있으면 모델이 이름을 불러도 거부한다 (plan_skydive 00 §3 규칙 4).
         crate::desktop::ACT => desktop_act(ctx, state, input, crate::desktop::act_exposed()).await,
         _ => DesktopRun::Done(tools::ToolOutcome::denied("Unknown desktop tool.")),
@@ -7816,9 +7838,47 @@ async fn ask_screen_consent_card(
     }
 }
 
-/// `desktop_screenshot` — 주 모니터를 캡처해 줄이고 PNG 로 P0 이미지 채널에 싣는다.
-async fn desktop_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::RunState) -> DesktopRun {
+/// 모니터 목록의 JSON — 번호·주 모니터 여부·크기만(이름·모델명·장치 경로는 넣지 않는다).
+fn displays_json(list: &[crate::desktop::driver::MonitorInfo], current: Option<u32>) -> Value {
+    Value::Array(
+        list.iter()
+            .map(|m| {
+                let mut e = json!({ "index": m.index, "primary": m.primary, "width": m.rect.width, "height": m.rect.height });
+                if current == Some(m.index) {
+                    e["current"] = json!(true);
+                }
+                e
+            })
+            .collect(),
+    )
+}
+
+/// `desktop_screenshot` — 고른 모니터(기본: 마지막으로 본 모니터, 처음엔 주 모니터)를 캡처해 줄이고 PNG 로 P0 이미지 채널에 싣는다.
+async fn desktop_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::RunState, input: &Value) -> DesktopRun {
     use base64::Engine as _;
+    use crate::desktop::monitors::{self, Choice};
+    // 모니터 목록은 화면 내용이 아니므로 동의 전에 읽는다 — 잘못된 `display` 는 동의 질문도 캡처도 하기 전에 돌려보낸다.
+    let list = match desktop_blocking(|| crate::desktop::driver::current().and_then(|d| d.monitors())).await {
+        Ok(Ok(list)) => list,
+        Ok(Err(e)) => return DesktopRun::Done(screenshot_failure(e.to_string())),
+        Err(e) => return DesktopRun::Done(screenshot_failure(e)),
+    };
+    let (sel, index) = match monitors::choose(&list, input.get("display"), state.grid) {
+        Choice::Picked(sel, index) => (sel, index),
+        Choice::InvalidArg => {
+            let n = list.len();
+            return DesktopRun::Done(tools::ToolOutcome::err(
+                format!("`display` must be a whole number from 1 to {n}."),
+                json!({ "reason": "invalid-display", "displays": displays_json(&list, None) }),
+            ));
+        }
+        Choice::Stale => {
+            return DesktopRun::Done(tools::ToolOutcome::err(
+                "The display setup changed (a display was added, removed or rearranged). Choose a display again.",
+                json!({ "reason": "display-changed", "displays": displays_json(&list, None) }),
+            ));
+        }
+    };
     match ensure_screen_consent(&mut ctx, state, SCREEN_CONSENT_WAIT).await {
         PermissionDecision::Allowed => {}
         PermissionDecision::Aborted => return DesktopRun::Aborted,
@@ -7830,11 +7890,11 @@ async fn desktop_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desk
     let max_edge = crate::desktop::DesktopSettings::from_settings(ctx.settings).max_image_edge;
     // 캡처는 수십~수백 ms 다 — 기다리는 동안에도 중지를 듣는다.
     let mut work = tokio::task::spawn_blocking(move || {
-        let driver = crate::desktop::driver::current()?;
+        let driver = crate::desktop::driver::current_with(Some(sel))?;
         let mut frame = driver.capture(None)?;
         let display = driver.display()?;
-        // 화면에 찍힌 Connect Code 자기 창은 모델에 보내지 않는다 — 검게 칠한다.
-        let masked = crate::desktop::scale::mask_rects(&mut frame, (0, 0), &driver.own_window_rects());
+        // 화면에 찍힌 Connect Code 자기 창은 모델에 보내지 않는다 — 검게 칠한다. 캡처 원점은 고른 모니터의 왼쪽 위다.
+        let masked = crate::desktop::scale::mask_rects(&mut frame, (display.grid.x, display.grid.y), &driver.own_window_rects());
         crate::desktop::scale::to_png(&frame, max_edge).map(|(png, w, h)| (png, w, h, display, masked))
     });
     let mut stop = ctx.cancel_rx.clone();
@@ -7842,35 +7902,41 @@ async fn desktop_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desk
         joined = &mut work => joined,
         _ = stop.wait_for(|stopped| *stopped) => return DesktopRun::Aborted,
     };
-    let fail = |why: String| {
-        DesktopRun::Done(tools::ToolOutcome::err(
-            format!("Screen capture failed: {why}"),
-            json!({ "reason": "capture-unavailable", "detail": why }),
-        ))
-    };
+    let fail = |why: String| DesktopRun::Done(screenshot_failure(why));
     match joined {
         Err(e) => fail(format!("capture worker panicked: {e}")),
         Ok(Err(e)) => fail(e.to_string()),
         Ok(Ok((png, w, h, display, masked))) => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+            // 이 모니터를 이번 실행의 기본으로 기억한다 — 다음 스크린샷과 `desktop_act` 가 같은 모니터를 쓴다.
+            state.grid = Some(sel);
+            let primary = list.iter().any(|m| m.index == index && m.primary);
             let mut result = json!({
-                "display": { "width": display.primary.width, "height": display.primary.height },
+                "display": { "index": index, "primary": primary, "width": display.grid.width, "height": display.grid.height },
                 "image": { "width": w, "height": h },
                 "coordinates": "Positions in desktop actions use 0-1000 on each axis of this image."
             });
+            if list.len() > 1 {
+                result["displays"] = displays_json(&list, Some(index));
+            }
             if masked {
                 result["maskedOwnWindow"] = json!(true);
                 result["note"] = json!(crate::desktop::report::MASKED_NOTE);
             }
             DesktopRun::Done(
                 tools::ToolOutcome::ok(
-                    format!("Primary display {}x{} (sent as {w}x{h}).", display.primary.width, display.primary.height),
+                    format!("Display {index} of {}, {}x{} (sent as {w}x{h}).", list.len(), display.grid.width, display.grid.height),
                     result,
                 )
-                .with_image(tools::ToolImage { mime: "image/png", b64, width: w, height: h }),
+                .with_image(tools::ToolImage { mime: "image/png", b64, width: w, height: h, kind: crate::desktop::image_store::MarkerKind::Screenshot }),
             )
         }
     }
+}
+
+/// 화면을 찍지 못했다는 오류 결과.
+fn screenshot_failure(why: String) -> tools::ToolOutcome {
+    tools::ToolOutcome::err(format!("Screen capture failed: {why}"), json!({ "reason": "capture-unavailable", "detail": why }))
 }
 
 /// 시험 전용 — 다음 입력 카드의 id (응답을 미리 쓰려고).
@@ -7904,12 +7970,19 @@ fn desktop_act_failure(stopped: &str, detail: impl Into<String>) -> tools::ToolO
 fn desktop_image(
     mut frame: crate::desktop::driver::Frame,
     masks: &[crate::desktop::driver::Rect],
+    origin: (i32, i32),
     max_edge: u32,
 ) -> Option<(tools::ToolImage, bool)> {
     use base64::Engine as _;
-    let masked = crate::desktop::scale::mask_rects(&mut frame, (0, 0), masks);
+    let masked = crate::desktop::scale::mask_rects(&mut frame, origin, masks);
     let (png, width, height) = crate::desktop::scale::to_png(&frame, max_edge).ok()?;
-    let image = tools::ToolImage { mime: "image/png", b64: base64::engine::general_purpose::STANDARD.encode(&png), width, height };
+    let image = tools::ToolImage {
+        mime: "image/png",
+        b64: base64::engine::general_purpose::STANDARD.encode(&png),
+        width,
+        height,
+        kind: crate::desktop::image_store::MarkerKind::Screenshot,
+    };
     Some((image, masked))
 }
 
@@ -7992,7 +8065,10 @@ async fn desktop_act_inner(
     };
 
     // 드라이버는 한 번만 만든다(가짜 드라이버는 만들 때마다 대본을 처음부터 읽는다).
-    let driver: Arc<dyn DesktopDriver> = match desktop_blocking(crate::desktop::driver::current).await {
+    // 마지막으로 본 모니터(없으면 주 모니터)를 대상으로 한다 — 캡처·좌표·대상 고정이 모두 그 모니터 기준이다.
+    let grid = state.grid;
+    let origin = grid.map_or((0, 0), |g| (g.rect.x, g.rect.y));
+    let driver: Arc<dyn DesktopDriver> = match desktop_blocking(move || crate::desktop::driver::current_with(grid)).await {
         Ok(Ok(driver)) => Arc::from(driver),
         Ok(Err(e)) => return DesktopRun::Done(desktop_act_failure("os-error", format!("Desktop input is unavailable: {e}"))),
         Err(why) => return DesktopRun::Done(desktop_act_failure("os-error", why)),
@@ -8166,7 +8242,7 @@ async fn desktop_act_inner(
         }
     };
     let image = match frame {
-        Some((frame, masks)) => desktop_blocking(move || desktop_image(frame, &masks, max_edge)).await.ok().flatten(),
+        Some((frame, masks)) => desktop_blocking(move || desktop_image(frame, &masks, origin, max_edge)).await.ok().flatten(),
         None => None,
     };
     let masked = image.as_ref().is_some_and(|(_, masked)| *masked);
@@ -10030,7 +10106,7 @@ fn is_engine_added_user_text(text: &str) -> bool {
     let t = text.trim_start();
     t.starts_with(crate::session::PERMISSION_NOTE_PREFIX)
         || t.starts_with("<system-reminder>")
-        || t.starts_with(crate::desktop::image_store::LIVE_PREFIX)
+        || crate::desktop::image_store::starts_with_marker(t)
         || crate::session::is_internal_synthetic_prompt(t)
 }
 
@@ -14665,9 +14741,53 @@ mod abort_watch_tests {
         assert_eq!(multi[0]["content"].as_array().unwrap().len(), 2);
     }
 
+    // ── plan_skydive P4-3: MCP 이미지 정책 ──
+    fn policy_settings(raw: Value, base_url: &str) -> Settings {
+        let mut s = Settings::default();
+        s.raw = raw;
+        s.base_url = base_url.to_string();
+        s
+    }
+
+    #[test]
+    fn pass_images_defaults_to_off() {
+        let s = policy_settings(json!({}), "http://127.0.0.1:8000/v1");
+        let p = super::mcp_image_policy(&s);
+        assert!(p.limits.is_none() && p.withheld.is_none(), "설정이 없으면 예전 동작(이름만 omitted)");
+        let off = policy_settings(json!({ "mcp": { "passImages": false } }), "http://127.0.0.1:8000/v1");
+        assert!(super::mcp_image_policy(&off).limits.is_none());
+        // 설정 편집기가 저장하는 이름도 같은 효과다.
+        let editor = policy_settings(json!({ "integrations": { "mcp": { "passImages": true } } }), "http://127.0.0.1:8000/v1");
+        assert!(super::mcp_image_policy(&editor).limits.is_some());
+    }
+
+    #[test]
+    fn pass_images_on_a_local_server_passes_with_default_limits() {
+        let s = policy_settings(json!({ "mcp": { "passImages": true } }), "http://127.0.0.1:8000/v1");
+        let p = super::mcp_image_policy(&s);
+        assert_eq!(p.limits, Some(crate::image_sniff::ImageLimits::default()));
+        assert!(p.withheld.is_none());
+    }
+
+    #[test]
+    fn remote_server_with_auto_vision_never_stores_the_image() {
+        let s = policy_settings(json!({ "mcp": { "passImages": true } }), "https://api.example.com/v1");
+        let p = super::mcp_image_policy(&s);
+        assert!(p.limits.is_none() && p.withheld.is_some());
+        let result = json!({ "content": [{ "type": "image", "mimeType": "image/png", "data": "QUJD" }] });
+        let (data, images) = crate::mcp::bridge_result_data_with_images("t", &result, &p);
+        assert!(images.is_empty(), "보관소에 넣을 이미지가 없다");
+        assert!(data["omitted"][0].as_str().unwrap().contains("not sent: this server does not receive images"));
+        // 사용자가 `visionInput: on` 으로 허용하면 원격이어도 통과한다.
+        let on = policy_settings(json!({ "mcp": { "passImages": true }, "visionInput": "on" }), "https://api.example.com/v1");
+        assert!(super::mcp_image_policy(&on).limits.is_some());
+        let off = policy_settings(json!({ "mcp": { "passImages": true }, "visionInput": "off" }), "http://127.0.0.1:8000/v1");
+        assert!(super::mcp_image_policy(&off).withheld.is_some());
+    }
+
     // ── plan_skydive P0: 도구 이미지 → 표지 ──
     fn fake_image(tag: &str) -> tools::ToolImage {
-        tools::ToolImage { mime: "image/png", b64: tag.to_string(), width: 4, height: 2 }
+        tools::ToolImage { mime: "image/png", b64: tag.to_string(), width: 4, height: 2, kind: crate::desktop::image_store::MarkerKind::Screenshot }
     }
 
     /// 한 턴의 흐름: assistant(tool_calls 2) + tool 2 → 표지 병합.
@@ -15449,6 +15569,197 @@ mod desktop_tool_tests {
         let DesktopRun::Done(outcome) = run else { panic!("aborted") };
         assert!(!outcome.ok && outcome.images.is_empty());
         assert!(!fx.dir.join("fake.json.calls.jsonl").exists(), "capture must not run without consent");
+    }
+
+    // ---- P4-5 다중 모니터 ----
+
+    const TWO_DISPLAYS: &str = r#"{"display":{"primary":[0,0,64,32],"monitors":[
+        {"rect":[0,0,64,32],"primary":true,"color":[200,0,0]},
+        {"rect":[64,0,32,32],"color":[0,200,0]}]}}"#;
+
+    /// 가짜 드라이버 대본으로 `desktop_screenshot` 을 한 번 부른다.
+    async fn shoot(fx: &mut Fixture, state: &mut crate::desktop::RunState, script: &str, input: Value, yes: bool) -> tools::ToolOutcome {
+        fx.settings.raw["desktop"] = json!({ "enabled": true });
+        fx.settings.base_url = "http://127.0.0.1:8000/v1".into();
+        let path = fx.dir.join("fake.json");
+        std::fs::write(&path, script).unwrap();
+        std::env::set_var("CONNECT_DESKTOP_FAKE", &path);
+        let tc = ToolCall { id: "s".into(), name: "desktop_screenshot".into(), input: input.clone() };
+        let run = run_desktop_tool(fx.ctx(yes, yes), state, &tc, &input).await;
+        std::env::remove_var("CONNECT_DESKTOP_FAKE");
+        done(run)
+    }
+
+    #[tokio::test]
+    async fn screenshot_without_display_uses_the_primary_first_and_remembers_the_last_one() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let mut state = crate::desktop::RunState::default();
+        let first = shoot(&mut fx, &mut state, TWO_DISPLAYS, json!({}), true).await;
+        assert!(first.ok, "{}", first.message);
+        assert_eq!(first.result["display"]["index"], 1);
+        assert_eq!(first.result["display"]["primary"], true);
+        assert_eq!(first.result["display"]["width"], 64);
+        let second = shoot(&mut fx, &mut state, TWO_DISPLAYS, json!({ "display": 2 }), true).await;
+        assert!(second.ok, "{}", second.message);
+        assert_eq!(second.result["display"]["index"], 2);
+        assert_eq!(second.result["display"]["primary"], false);
+        assert_eq!(second.result["display"]["width"], 32);
+        assert!(second.message.starts_with("Display 2 of 2, 32x32"), "{}", second.message);
+        // `display` 를 생략하면 마지막으로 본 모니터다.
+        let third = shoot(&mut fx, &mut state, TWO_DISPLAYS, json!({}), true).await;
+        assert_eq!(third.result["display"]["index"], 2, "{}", third.result);
+        assert!(state.grid.is_some());
+    }
+
+    #[tokio::test]
+    async fn screenshot_rejects_out_of_range_display_before_capture_or_consent() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for bad in [json!({ "display": 3 }), json!({ "display": 0 }), json!({ "display": "2" }), json!({ "display": 1.5 }), json!({ "display": -1 })] {
+            let mut fx = Fixture::new();
+            let mut state = crate::desktop::RunState::default();
+            // yes=false·host 없음 — 질문이 필요한 길로 들어가면 "동의 거부" 로 끝나므로 사유가 다르게 나온다.
+            let out = shoot(&mut fx, &mut state, TWO_DISPLAYS, bad.clone(), false).await;
+            assert!(!out.ok, "{bad}");
+            assert_eq!(out.result["reason"], "invalid-display", "{bad}: {}", out.result);
+            assert_eq!(out.result["displays"].as_array().map(|a| a.len()), Some(2));
+            assert!(out.images.is_empty());
+            assert!(!state.screen_consented, "{bad}");
+            let log = std::fs::read_to_string(fx.dir.join("fake.json.calls.jsonl")).unwrap_or_default();
+            assert!(!log.contains("capture") && !log.contains("Capture"), "캡처가 일어났다: {log}");
+        }
+    }
+
+    #[tokio::test]
+    async fn result_lists_displays_only_when_there_are_several_and_never_names_them() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let mut state = crate::desktop::RunState::default();
+        let single = shoot(&mut fx, &mut state, r#"{"display":{"primary":[0,0,64,32]}}"#, json!({}), true).await;
+        assert!(single.ok, "{}", single.message);
+        assert!(single.result.get("displays").is_none(), "한 대일 때는 목록 키가 없다: {}", single.result);
+        assert_eq!(single.result["display"]["index"], 1);
+        assert!(single.message.starts_with("Display 1 of 1, 64x32"), "{}", single.message);
+
+        let mut state = crate::desktop::RunState::default();
+        let many = shoot(&mut fx, &mut state, TWO_DISPLAYS, json!({}), true).await;
+        let list = many.result["displays"].as_array().expect("목록");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["current"], true);
+        assert!(list[1].get("current").is_none());
+        for entry in list {
+            let mut keys: Vec<&str> = entry.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+            keys.sort();
+            assert!(keys == ["current", "height", "index", "primary", "width"] || keys == ["height", "index", "primary", "width"], "{keys:?}");
+        }
+        let text = many.result.to_string().to_lowercase();
+        assert!(!text.contains("\\\\.\\display") && !text.contains("name") && !text.contains("model"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn consent_is_asked_once_across_displays() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let mut state = crate::desktop::RunState::default();
+        let first = shoot(&mut fx, &mut state, TWO_DISPLAYS, json!({}), true).await;
+        assert!(first.ok);
+        assert!(state.screen_consented);
+        // 질문할 방법이 없는 환경(yes=false, host 없음)이어도 이미 한 동의가 이어진다.
+        let other = shoot(&mut fx, &mut state, TWO_DISPLAYS, json!({ "display": 2 }), false).await;
+        assert!(other.ok, "{}", other.message);
+        assert_eq!(other.result["display"]["index"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_remembered_display_that_disappeared_is_an_error_not_a_silent_fallback() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let mut state = crate::desktop::RunState::default();
+        let ok = shoot(&mut fx, &mut state, TWO_DISPLAYS, json!({ "display": 2 }), true).await;
+        assert!(ok.ok);
+        // 보조 모니터가 빠졌다 — 주 모니터로 몰래 돌아가지 않고 새 목록과 함께 오류를 준다.
+        let gone = shoot(&mut fx, &mut state, r#"{"display":{"primary":[0,0,64,32]}}"#, json!({}), true).await;
+        assert!(!gone.ok);
+        assert_eq!(gone.result["reason"], "display-changed", "{}", gone.result);
+        assert!(gone.images.is_empty());
+        // 모델이 번호를 다시 고르면 복구된다.
+        let again = shoot(&mut fx, &mut state, r#"{"display":{"primary":[0,0,64,32]}}"#, json!({ "display": 1 }), true).await;
+        assert!(again.ok, "{}", again.message);
+    }
+
+    #[tokio::test]
+    async fn own_window_mask_uses_the_monitor_origin() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 자기 창은 화면 좌표 [64,0,32,32] — 둘째 모니터 전체다.
+        let script = r#"{"display":{"primary":[0,0,64,32],"monitors":[
+            {"rect":[0,0,64,32],"primary":true,"color":[250,250,250]},
+            {"rect":[64,0,32,32],"color":[250,250,250]}]},"own_rects":[[64,0,32,32]]}"#;
+        let mut fx = Fixture::new();
+        let mut state = crate::desktop::RunState::default();
+        let second = shoot(&mut fx, &mut state, script, json!({ "display": 2 }), true).await;
+        assert_eq!(second.result["maskedOwnWindow"], true, "{}", second.result);
+        use base64::Engine as _;
+        let png = base64::engine::general_purpose::STANDARD.decode(&second.images[0].b64).unwrap();
+        assert!(image_is_all_black(&png), "둘째 모니터의 자기 창이 가려져야 한다");
+        let first = shoot(&mut fx, &mut state, script, json!({ "display": 1 }), true).await;
+        assert!(first.result.get("maskedOwnWindow").is_none(), "첫 모니터에는 자기 창이 없다: {}", first.result);
+    }
+
+    /// 입력 시험용 두 모니터 대본 — 창 하나가 두 모니터에 걸쳐 있다.
+    const TWO_DISPLAYS_WITH_WINDOW: &str = r#"{"display":{"primary":[0,0,64,32],"monitors":[
+        {"rect":[0,0,64,32],"primary":true,"color":[10,10,10]},
+        {"rect":[64,0,32,32],"color":[10,10,10]}]},
+        "frames_after_input":[{"color":[200,10,10]}],
+        "windows":[{"hwnd":2,"pid":4242,"exe":"notepad.exe","title":"Untitled","rect":[0,0,96,32]}],
+        "foreground":[{"at":0,"value":2}]}"#;
+
+    fn move_targets(env: &ActEnv) -> Vec<(i64, i64)> {
+        let mut log = env.script.as_os_str().to_owned();
+        log.push(".calls.jsonl");
+        std::fs::read_to_string(PathBuf::from(log))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["op"] == "move")
+            .map(|v| (v["to"]["x"].as_i64().unwrap_or(-1), v["to"]["y"].as_i64().unwrap_or(-1)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn act_clicks_land_on_the_selected_monitor() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = ActEnv::new(&mut fx);
+        std::fs::write(&env.script, TWO_DISPLAYS_WITH_WINDOW).unwrap();
+        let input = json!({ "steps": [{ "action": "click", "x": 500, "y": 500, "effect": "none" }] });
+        // 스크린샷으로 둘째 모니터를 본다 → 이어지는 클릭은 그 모니터의 정중앙(64+16, 16)이다.
+        let mut state = crate::desktop::RunState::default();
+        let shot = shoot(&mut fx, &mut state, TWO_DISPLAYS_WITH_WINDOW, json!({ "display": 2 }), true).await;
+        assert!(shot.ok, "{}", shot.message);
+        force_card_id("card-mon");
+        crate::control::write_permission_decision(&fx.control_file, "card-mon", true, "", false, false).unwrap();
+        std::env::set_var("CONNECT_DESKTOP_FAKE", &env.script);
+        std::env::set_var(crate::desktop::HOST_ENV, "1");
+        let outcome = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
+        assert!(outcome.ok, "{} {}", outcome.message, outcome.result);
+        let targets = move_targets(&env);
+        assert!(targets.contains(&(80, 16)), "둘째 모니터 중앙이어야 한다: {targets:?}");
+    }
+
+    #[tokio::test]
+    async fn act_without_a_screenshot_uses_the_primary_display_as_before() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = ActEnv::new(&mut fx);
+        std::fs::write(&env.script, TWO_DISPLAYS_WITH_WINDOW).unwrap();
+        let input = json!({ "steps": [{ "action": "click", "x": 500, "y": 500, "effect": "none" }] });
+        force_card_id("card-prim");
+        crate::control::write_permission_decision(&fx.control_file, "card-prim", true, "", false, false).unwrap();
+        let mut state = crate::desktop::RunState::default();
+        let outcome = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
+        assert!(outcome.ok, "{} {}", outcome.message, outcome.result);
+        let targets = move_targets(&env);
+        assert!(targets.contains(&(32, 16)), "주 모니터 중앙이어야 한다: {targets:?}");
     }
 
     /// D-02: 꺼져 있는(기본) 기능은 모델이 이름을 불러도 실행되지 않는다 — `--yes` 여도 동의 카드·캡처가 없다.
