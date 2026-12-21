@@ -12,6 +12,7 @@ options:
   --fail-fast               stop after the first scenario that fails
   --scenario-timeout <sec>  time limit per scenario (default 90, 0 = none)
   --with-daemon             also run the --daemon scenarios
+  --strict-skip             count a skipped scenario (e.g. question without a question config) as a failure
   --json                    print a JSON report on stdout (progress goes to stderr)
   --report <path>           also write the JSON report to a file
   --watch                   run again when the engine or a config file changes (type q to quit)";
@@ -32,6 +33,8 @@ pub struct Opts {
     pub report: Option<PathBuf>,
     pub watch: bool,
     pub with_daemon: bool,
+    /// 건너뛴 시나리오를 실패로 친다(기본은 요약에 보이기만 한다).
+    pub strict_skip: bool,
 }
 
 #[derive(Debug)]
@@ -56,6 +59,7 @@ pub fn parse(args: &[String], known: &[&str]) -> Result<Parsed, String> {
         report: None,
         watch: false,
         with_daemon: false,
+        strict_skip: false,
     };
     let mut it = args.iter();
     let ids = |value: &str| -> Result<Vec<String>, String> {
@@ -87,6 +91,7 @@ pub fn parse(args: &[String], known: &[&str]) -> Result<Parsed, String> {
             "--json" => opts.json = true,
             "--watch" => opts.watch = true,
             "--with-daemon" => opts.with_daemon = true,
+            "--strict-skip" => opts.strict_skip = true,
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -119,6 +124,10 @@ mod tests {
         let Ok(Parsed::Run(o)) = parse(&args("ws c.json --only deny,send --repeat 5 --json --scenario-timeout 0 --fail-fast"), &known) else { panic!() };
         assert_eq!(o.only, ["deny", "send"]);
         assert!(o.json && o.fail_fast && o.repeat == 5 && o.scenario_timeout == 0 && o.question_config.is_none());
+        let Ok(Parsed::Run(o)) = parse(&args("ws c --strict-skip"), &known) else { panic!() };
+        assert!(o.strict_skip);
+        let Ok(Parsed::Run(o)) = parse(&args("ws c"), &known) else { panic!() };
+        assert!(!o.strict_skip, "기본은 꺼짐 — 기존 호출은 그대로");
         assert!(matches!(parse(&args("--list"), &known), Ok(Parsed::List)));
         for bad in ["ws", "ws c --only nope", "ws c --repeat 0", "ws c --repeat", "ws c --what", "ws c q extra"] {
             assert!(parse(&args(bad), &known).is_err(), "{bad}");

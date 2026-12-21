@@ -128,6 +128,14 @@ impl ParallelAgentTask {
     }
 }
 
+/// `agents.json` 에 남기는 끝난(merged·failed·cancelled) 기록의 수(plan/44 S-08). 병합 대기(`completed`·`worktree_ready`)와
+/// 진행 중·대기 중, 그리고 아직 끝나지 않은 다른 작업이 의존하는 기록은 자르지 않는다.
+const MAX_FINISHED_TASKS: usize = 500;
+
+fn is_prunable_status(status: &str) -> bool {
+    matches!(status, "merged" | "failed" | "cancelled" | "canceled")
+}
+
 /// `agents.json` 읽기-수정-저장 전체를 감싸는 프로세스 내 잠금 (RC-8).
 static AGENTS_STORE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
@@ -201,9 +209,41 @@ impl ParallelAgentTaskStore {
     fn write_unlocked(&self, workspace: &Path) {
         // Q-09: 공용 원자적 쓰기 — 교체가 안 될 때 원본을 먼저 지우던 자체 폴백을 없앴다.
         let path = crate::storage::root(&workspace).join("agents.json");
-        if let Err(e) = crate::storage::save_json_atomic(&path, &self.tasks) {
+        let pruned = self.pruned();
+        if let Err(e) = crate::storage::save_json_atomic(&path, pruned.as_deref().unwrap_or(&self.tasks)) {
             crate::storage::warn_save_failed_once("agents.json", &e);
         }
+    }
+
+    /// 보존 상한을 넘으면 오래된 끝난 기록을 뺀 사본(없으면 `None`).
+    fn pruned(&self) -> Option<Vec<ParallelAgentTask>> {
+        let prunable = self.tasks.iter().filter(|t| is_prunable_status(&t.status)).count();
+        if prunable <= MAX_FINISHED_TASKS {
+            return None;
+        }
+        // 아직 끝나지 않은 작업이 기다리는 id 는 남긴다 — 지우면 기다리던 작업이 "모르는 id" 로 실패한다.
+        let needed: std::collections::HashSet<&str> = self
+            .tasks
+            .iter()
+            .filter(|t| !is_prunable_status(&t.status))
+            .flat_map(|t| t.depends_on.iter().chain(t.blocked_on_deps.iter()))
+            .map(String::as_str)
+            .collect();
+        let mut to_drop = prunable - MAX_FINISHED_TASKS;
+        let kept = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                if to_drop > 0 && is_prunable_status(&t.status) && !needed.contains(t.id.as_str()) {
+                    to_drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        Some(kept)
     }
 
     /// 상태 변경.
@@ -506,6 +546,40 @@ mod tests {
         assert!(store.get("a").is_some(), "first record was lost: {:?}", store.list());
         assert!(store.get("b").is_some(), "second record was lost: {:?}", store.list());
         assert_eq!(store.list().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/44 S-08: 끝난 기록만 상한으로 자르고, 병합 대기·진행 중·누군가 기다리는 기록은 남긴다.
+    #[test]
+    fn agents_json_prunes_only_old_finished_records() {
+        let task = |id: String, status: &str, deps: Vec<String>| ParallelAgentTask {
+            id,
+            title: String::new(),
+            objective: String::new(),
+            status: status.into(),
+            write_scope: vec![],
+            changed_paths: vec![],
+            depends_on: deps,
+            blocked_on_deps: vec![],
+        };
+        let dir = std::env::temp_dir().join(format!("connect-agents-s08-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        ParallelAgentTaskStore::update(&dir, |store| {
+            store.add(task("old-waited-on".into(), "failed", vec![])); // 가장 오래됐지만 아래 작업이 기다린다.
+            store.add(task("old-ready".into(), "completed", vec![])); // 병합 대기 — 자르지 않는다.
+            for i in 0..(MAX_FINISHED_TASKS + 20) {
+                store.add(task(format!("m{i}"), "merged", vec![]));
+            }
+            store.add(task("waiter".into(), "pending", vec!["old-waited-on".into()]));
+        });
+        let loaded = ParallelAgentTaskStore::load(&dir);
+        let prunable = loaded.list().iter().filter(|t| is_prunable_status(&t.status)).count();
+        assert_eq!(prunable, MAX_FINISHED_TASKS, "끝난 것은 상한까지(기다리는 쪽이 필요로 하는 1건 포함)");
+        assert!(loaded.get("old-waited-on").is_some(), "기다리는 작업이 있는 의존 기록은 남는다");
+        assert!(loaded.get("old-ready").is_some() && loaded.get("waiter").is_some());
+        assert!(loaded.get("m0").is_none() && loaded.get("m20").is_none(), "오래된 병합 완료는 사라진다");
+        assert!(loaded.get("m21").is_some());
+        assert!(loaded.get(&format!("m{}", MAX_FINISHED_TASKS + 19)).is_some(), "최근 것은 남는다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

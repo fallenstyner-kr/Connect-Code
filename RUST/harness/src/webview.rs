@@ -31,11 +31,25 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct IpcBus {
     queue: Mutex<VecDeque<Value>>,
     arrived: Condvar,
+    /// 상한을 넘어 버린 적이 있는지 — 알림은 한 번만.
+    overflowed: std::sync::atomic::AtomicBool,
 }
+
+/// 화면→호스트 대기열의 상한(plan/44 S-04) — 정상 시나리오는 수백 건이다. 넘으면 가장 오래된 것부터 버린다.
+const MAX_QUEUED_IPC: usize = 4096;
 
 impl IpcBus {
     pub fn push(&self, msg: Value) {
-        lock(&self.queue).push_back(msg);
+        {
+            let mut queue = lock(&self.queue);
+            if queue.len() >= MAX_QUEUED_IPC {
+                queue.pop_front();
+                if !self.overflowed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    crate::report::log(&format!("       (화면 메시지가 {MAX_QUEUED_IPC}건을 넘어 오래된 것부터 버립니다)"));
+                }
+            }
+            queue.push_back(msg);
+        }
         self.arrived.notify_all();
     }
 
@@ -194,6 +208,17 @@ fn sweep_stale_webview_dirs(temp: &Path, max_age: Duration) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn ipcbus_drops_the_oldest_messages_past_its_cap() {
+        let bus = IpcBus::default();
+        for i in 0..(MAX_QUEUED_IPC + 10) {
+            bus.push(serde_json::json!({ "type": "m", "i": i }));
+        }
+        assert_eq!(lock(&bus.queue).len(), MAX_QUEUED_IPC);
+        assert!(bus.wait(Duration::from_millis(10), |m| m["i"] == 0).is_none(), "가장 오래된 것은 버려졌다");
+        assert!(bus.wait(Duration::from_millis(10), |m| m["i"] == (MAX_QUEUED_IPC + 9) as u64).is_some(), "최근 것은 남는다");
+    }
 
     #[test]
     fn ipcbus_wakes_immediately_on_push_and_keeps_other_messages() {

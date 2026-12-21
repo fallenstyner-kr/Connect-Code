@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +20,35 @@ pub fn kill_live_children() {
     let pids: Vec<u32> = lock(&LIVE_CHILDREN).drain(..).collect();
     for pid in pids {
         connect_engine::tools::kill_process_tree(pid);
+    }
+}
+
+/// 엔진 출력 때문에 이벤트 루프에 쌓인 `Fire` 수 — 화면이 못 따라가면 엔진 출력 읽기를 늦춘다(plan/44 S-04).
+static QUEUED_FIRES: AtomicUsize = AtomicUsize::new(0);
+/// 이 수를 넘게 쌓이면 리더가 잠시 쉰다. 정상 시나리오에서는 한 자리 수다.
+const MAX_QUEUED_FIRES: usize = 512;
+/// 역압으로 쉬는 시간의 상한 — 화면이 멈춰 있어도 리더가 영원히 멈추지 않는다.
+const FIRE_BACKPRESSURE_MAX: Duration = Duration::from_secs(5);
+
+/// 이벤트 루프가 `Fire` 하나를 처리했다 — 세어 둔 수를 내린다(세지 않은 `Fire` 는 0 아래로 내리지 않는다).
+pub fn fire_delivered() {
+    loop {
+        let n = QUEUED_FIRES.load(Ordering::SeqCst);
+        if n == 0 || QUEUED_FIRES.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            break;
+        }
+    }
+}
+
+/// 엔진 출력 묶음을 이벤트 루프로 보낸다. 화면이 못 따라가 쌓였으면 잠시 기다린다(파이프를 안 읽으면 엔진이 스스로 느려진다).
+fn send_fire(proxy: &EventLoopProxy<Cmd>, script: String) {
+    let started = Instant::now();
+    while QUEUED_FIRES.load(Ordering::SeqCst) >= MAX_QUEUED_FIRES && started.elapsed() < FIRE_BACKPRESSURE_MAX {
+        thread::sleep(Duration::from_millis(2));
+    }
+    QUEUED_FIRES.fetch_add(1, Ordering::SeqCst);
+    if proxy.send_event(Cmd::Fire(script)).is_err() {
+        fire_delivered();
     }
 }
 
@@ -229,12 +259,12 @@ pub fn spawn(mut command: Command, proxy: &EventLoopProxy<Cmd>) -> std::io::Resu
                 }
                 if !batch.is_empty() {
                     // 이벤트 루프가 끝났어도 파이프는 계속 비운다.
-                    let _ = proxy.send_event(Cmd::Fire(deliver_script(&batch)));
+                    send_fire(&proxy, deliver_script(&batch));
                     batch.clear();
                 }
             }
             if !batch.is_empty() {
-                let _ = proxy.send_event(Cmd::Fire(deliver_script(&batch)));
+                send_fire(&proxy, deliver_script(&batch));
             }
             flush(&proxy);
         });
@@ -255,6 +285,15 @@ pub fn decision_flags(decision: &str) -> (bool, bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fire_counter_never_goes_below_zero() {
+        // 다른 시험과 같은 전역 수를 쓰므로 절대값이 아니라 "0 아래로 내려가지 않는다"만 본다.
+        for _ in 0..(MAX_QUEUED_FIRES + 5) {
+            fire_delivered();
+        }
+        assert!(QUEUED_FIRES.load(Ordering::SeqCst) < MAX_QUEUED_FIRES, "세지 않은 처리가 수를 감아 올리면 안 된다");
+    }
 
     #[test]
     fn wait_drained_returns_when_both_readers_finish_and_times_out_otherwise() {

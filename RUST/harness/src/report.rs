@@ -73,6 +73,11 @@ impl Iteration {
     pub fn failed(&self) -> u32 {
         self.scenarios.iter().map(|s| s.failed).sum()
     }
+
+    /// 건너뛴 시나리오 id (plan/44 S-01 — 건너뜀은 검사 수에 안 들어가 통과처럼 보이던 것).
+    pub fn skipped_ids(&self) -> Vec<String> {
+        self.scenarios.iter().filter(|s| s.skipped).map(|s| s.id.clone()).collect()
+    }
 }
 
 pub fn to_json(iterations: &[Iteration]) -> Value {
@@ -82,11 +87,13 @@ pub fn to_json(iterations: &[Iteration]) -> Value {
         "total_checks": passed + failed,
         "total_passed": passed,
         "total_failed": failed,
+        "total_skipped": iterations.iter().map(|it| it.skipped_ids().len()).sum::<usize>(),
         "iterations": iterations.iter().enumerate().map(|(i, it)| json!({
             "iteration": i + 1,
             "total_checks": it.passed() + it.failed(),
             "total_passed": it.passed(),
             "total_failed": it.failed(),
+            "total_skipped": it.skipped_ids().len(),
             "elapsed_ms": it.elapsed_ms,
             "scenarios": it.scenarios.iter().map(Scenario::to_json).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
@@ -107,5 +114,18 @@ mod tests {
         assert_eq!(report["total_failed"], 2);
         assert_eq!(report["iterations"][1]["iteration"], 2);
         assert_eq!(report["iterations"][0]["scenarios"][0]["checks"][1]["detail"], "why");
+        assert_eq!(report["total_skipped"], 0);
+    }
+
+    #[test]
+    fn skipped_scenarios_are_counted_in_the_report() {
+        let mut skipped = Scenario::new("question", "5");
+        skipped.skipped = true;
+        let it = Iteration { elapsed_ms: 1, scenarios: vec![Scenario::new("send", "1"), skipped] };
+        assert_eq!(it.skipped_ids(), ["question"]);
+        let report = to_json(&[it]);
+        assert_eq!(report["total_skipped"], 1);
+        assert_eq!(report["iterations"][0]["total_skipped"], 1);
+        assert_eq!(report["total_failed"], 0, "건너뜀은 실패 수에 넣지 않는다 — --strict-skip 가 따로 센다");
     }
 }

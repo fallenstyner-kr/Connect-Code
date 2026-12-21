@@ -14,6 +14,7 @@ use crate::engine::{self, ChildGuard};
 use crate::report::Scenario as Report;
 use crate::webview::{self, lock, Cmd, IpcBus};
 
+mod agents;
 mod basic;
 mod daemon;
 mod interactive;
@@ -41,6 +42,7 @@ pub const ALL: &[Def] = &[
     Def { needs_question: true, ..def("question", "5 질문 버튼", interactive::question) },
     def("header", "6 헤더 select", basic::header),
     def("render", "7 렌더 디테일", basic::render),
+    def("agents", "10 에이전트 카드", agents::agents),
     Def { daemon: true, ..def("daemon-multiturn", "8 데몬 다중 턴", daemon::multiturn) },
     Def { daemon: true, ..def("daemon-steering", "9 데몬 조향", daemon::steering) },
 ];
@@ -150,6 +152,11 @@ impl Ctx {
 
     /// 실행마다 고유한 조종·세션 파일로 엔진을 띄운다.
     pub fn start_engine(&self, prompt: &str, config_file: &str, daemon: bool) -> Result<ChildGuard, String> {
+        self.start_engine_env(prompt, config_file, daemon, &[])
+    }
+
+    /// `start_engine` + 자식 엔진에만 주는 환경 변수(이 프로세스의 환경은 바꾸지 않는다).
+    pub fn start_engine_env(&self, prompt: &str, config_file: &str, daemon: bool, env: &[(&str, &str)]) -> Result<ChildGuard, String> {
         self.run_seq.fetch_add(1, Ordering::SeqCst);
         let session_file = self.session_file();
         let control_file = self.control_file();
@@ -173,6 +180,7 @@ impl Ctx {
         if daemon {
             command.arg("--daemon");
         }
+        command.envs(env.iter().copied());
         engine::spawn(command, &self.proxy).map_err(|e| format!("cannot start {}: {e}", self.engine_bin.display()))
     }
 
@@ -207,7 +215,9 @@ pub fn cleanup_run_files(workspace: &str) {
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let is_run_file = (name.starts_with("control-") && (name.ends_with(".json") || name.ends_with(".inbox")))
-            || (name.starts_with("session-") && name.ends_with(".json"));
+            || (name.starts_with("session-") && name.ends_with(".json"))
+            // 멀티에이전트 시나리오가 만든 별도 데이터 루트.
+            || name == "agents-data";
         if !is_run_file {
             continue;
         }
@@ -232,10 +242,10 @@ mod tests {
             let Ok(crate::cli::Parsed::Run(o)) = crate::cli::parse(&args, &known) else { panic!("{line}") };
             select(&o).iter().map(|d| d.id).collect::<Vec<_>>()
         };
-        assert_eq!(ids(""), ["send", "permission", "stop", "deny", "question", "header", "render"]);
-        assert_eq!(ids("--with-daemon").len(), 9);
+        assert_eq!(ids(""), ["send", "permission", "stop", "deny", "question", "header", "render", "agents"]);
+        assert_eq!(ids("--with-daemon").len(), 10);
         assert_eq!(ids("--only question,header,send"), ["question", "header", "send"]);
         assert_eq!(ids("--only daemon-steering"), ["daemon-steering"]);
-        assert_eq!(ids("--skip send,permission,stop,deny,question"), ["header", "render"]);
+        assert_eq!(ids("--skip send,permission,stop,deny,question"), ["header", "render", "agents"]);
     }
 }

@@ -22,6 +22,16 @@ pub const COMPLETED: &str = "completed";
 /// 실패 — 워커가 오류로 종료.
 pub const FAILED: &str = "failed";
 
+/// `workers.json` 에 남기는 끝난 작업의 수 — 상주 엔진에서 파일이 끝없이 커지지 않게(plan/44 S-08). 진행 중·대기 중은 자르지 않는다.
+const MAX_FINISHED_WORKERS: usize = 200;
+/// 한 작업의 출력에 남기는 줄 수(최근 것). 넘으면 맨 앞 줄이 잘렸음을 알린다.
+const MAX_OUTPUT_LINES: usize = 200;
+const OUTPUT_TRIMMED_MARK: &str = "…(earlier output trimmed)";
+
+fn is_finished_status(status: &str) -> bool {
+    matches!(status, COMPLETED | FAILED | STOPPED)
+}
+
 /// 취소 등록소 — 원본 `CancellationRegistry`.
 /// `id` → 취소 플래그. 워커가 매 출력에서 확인한다.
 pub struct CancellationRegistry {
@@ -270,9 +280,14 @@ impl WorkerTaskStore {
         }
     }
 
-    /// 중지 — `worker_task_stop`.
+    /// 중지 — `worker_task_stop`. **이미 끝난**(completed/failed/stopped) 작업은 상태를 바꾸지 않는다 —
+    /// 끝난 기록을 "stopped" 로 덮으면 결과를 확인하는 모델이 완료된 작업을 중단된 것으로 오인한다(plan/44 S-07).
+    /// 알 수 없는 id 만 `false`. 실제 상태는 `get(id)` 로 본다.
     pub fn stop(&mut self, id: &str) -> bool {
         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            if is_finished_status(&t.status) {
+                return true;
+            }
             t.status = STOPPED.into();
             self.save();
             true
@@ -315,12 +330,39 @@ impl WorkerTaskStore {
         self.get(id).map(|t| t.output.clone()).unwrap_or_default()
     }
 
+    /// 보존 상한을 넘으면 자른 사본(없으면 `None`) — 끝난 작업은 최근 `MAX_FINISHED_WORKERS` 개, 출력은 최근 `MAX_OUTPUT_LINES` 줄.
+    fn pruned(&self) -> Option<Vec<WorkerTask>> {
+        let finished = self.tasks.iter().filter(|t| is_finished_status(&t.status)).count();
+        let too_long = self.tasks.iter().any(|t| t.output.len() > MAX_OUTPUT_LINES);
+        if finished <= MAX_FINISHED_WORKERS && !too_long {
+            return None;
+        }
+        let mut drop_finished = finished.saturating_sub(MAX_FINISHED_WORKERS);
+        let mut out = Vec::with_capacity(self.tasks.len());
+        for t in &self.tasks {
+            // 앞(오래된) 것부터 끝난 작업을 버린다.
+            if drop_finished > 0 && is_finished_status(&t.status) {
+                drop_finished -= 1;
+                continue;
+            }
+            let mut t = t.clone();
+            if t.output.len() > MAX_OUTPUT_LINES {
+                let cut = t.output.len() - (MAX_OUTPUT_LINES - 1);
+                t.output.drain(..cut);
+                t.output.insert(0, OUTPUT_TRIMMED_MARK.to_string());
+            }
+            out.push(t);
+        }
+        Some(out)
+    }
+
     pub fn save(&self) {
         // `update` 안이면 잠금을 이미 쥐고 있다.
         let _guard = (!self.lock_held).then(worker_store_lock);
         let dir = crate::storage::root(&self.workspace);
         if std::fs::create_dir_all(&dir).is_ok() {
-            if let Ok(raw) = serde_json::to_string_pretty(&self.tasks) {
+            let pruned = self.pruned();
+            if let Ok(raw) = serde_json::to_string_pretty(pruned.as_deref().unwrap_or(&self.tasks)) {
                 atomic_write_json(&dir.join("workers.json"), &raw);
             }
         }
@@ -332,6 +374,16 @@ impl WorkerTaskStore {
 pub fn run_tool(name: &str, input: &Value, workspace: &Path) -> (bool, Value, String) {
     // E-5: 도구 하나의 읽기·수정·저장을 한 잠금 안에서 (`WorkerTaskStore::update`).
     WorkerTaskStore::update(workspace, |store| run_tool_on(name, input, store))
+}
+
+/// 중지 응답 — 실제 상태를 알린다. 이미 끝난 작업이면 끝난 그대로라고 알린다(`stop` 이 바꾸지 않았다).
+fn stop_reply(store: &WorkerTaskStore, id: &str, stopped_message: &str) -> (bool, Value, String) {
+    let status = store.get(id).map(|t| t.status.clone()).unwrap_or_else(|| STOPPED.to_string());
+    if status == STOPPED {
+        (true, json!({ "id": id, "status": status }), stopped_message.into())
+    } else {
+        (true, json!({ "id": id, "status": status, "alreadyFinished": true }), format!("task already finished ({status}); nothing to stop"))
+    }
 }
 
 fn run_tool_on(name: &str, input: &Value, store: &mut WorkerTaskStore) -> (bool, Value, String) {
@@ -390,7 +442,7 @@ fn run_tool_on(name: &str, input: &Value, store: &mut WorkerTaskStore) -> (bool,
         "worker_task_stop" => {
             let id = input["id"].as_str().unwrap_or("");
             if store.stop(id) {
-                (true, json!({ "id": id, "status": STOPPED }), "worker task stopped".into())
+                stop_reply(store, id, "worker task stopped")
             } else {
                 (false, json!({}), format!("unknown worker task: {id}"))
             }
@@ -415,7 +467,7 @@ fn run_tool_on(name: &str, input: &Value, store: &mut WorkerTaskStore) -> (bool,
         "background_cancel" => {
             let id = input["id"].as_str().unwrap_or("");
             if store.stop(id) {
-                (true, json!({ "id": id, "status": STOPPED }), "background task cancelled".into())
+                stop_reply(store, id, "background task cancelled")
             } else {
                 (false, json!({}), format!("unknown background task: {id}"))
             }
@@ -483,6 +535,68 @@ mod tests {
         let id = s.create("t", "p");
         assert!(s.stop(&id));
         assert_eq!(s.get(&id).unwrap().status, STOPPED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/44 S-07: 끝난 작업에 중지를 불러도 완료·실패 기록이 "stopped" 로 덮이지 않는다.
+    #[test]
+    fn stop_does_not_overwrite_a_finished_task() {
+        let dir = std::env::temp_dir().join(format!("connect-worker-s07-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut s = WorkerTaskStore::new(&dir);
+        let (done, failed) = (s.create("a", "p"), s.create("b", "p"));
+        s.complete(&done, true, "result");
+        s.complete(&failed, false, "boom");
+        assert!(s.stop(&done) && s.stop(&failed), "알려진 id 는 성공 응답");
+        assert_eq!(s.get(&done).unwrap().status, COMPLETED);
+        assert_eq!(s.get(&failed).unwrap().status, FAILED);
+        let _ = std::fs::remove_dir_all(&dir);
+        // 도구 응답도 실제 상태를 말한다.
+        let dir = std::env::temp_dir().join(format!("connect-worker-s07b-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let id = WorkerTaskStore::update(&dir, |s| {
+            let id = s.create("a", "p");
+            s.complete(&id, true, "result");
+            id
+        });
+        for tool in ["worker_task_stop", "background_cancel"] {
+            let (ok, r, msg) = run_tool(tool, &json!({ "id": id }), &dir);
+            assert!(ok);
+            assert_eq!(r["status"], COMPLETED, "{tool}");
+            assert_eq!(r["alreadyFinished"], true);
+            assert!(msg.contains("already finished"), "{msg}");
+        }
+        assert_eq!(WorkerTaskStore::load(&dir).get(&id).unwrap().status, COMPLETED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/44 S-08: 끝난 작업·출력 줄 수에 상한 — 진행 중인 것은 자르지 않는다.
+    #[test]
+    fn workers_json_is_capped_but_never_drops_running_tasks() {
+        let dir = std::env::temp_dir().join(format!("connect-worker-s08-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let running = WorkerTaskStore::update(&dir, |s| {
+            let running = s.create("running-one", "p");
+            s.append_output(&running, "first line");
+            for i in 0..(MAX_FINISHED_WORKERS + 30) {
+                let id = s.create(&format!("t{i}"), "p");
+                s.complete(&id, true, "ok");
+            }
+            for i in 0..(MAX_OUTPUT_LINES + 50) {
+                s.append_output(&running, &format!("line {i}"));
+            }
+            running
+        });
+        let loaded = WorkerTaskStore::load(&dir);
+        let finished = loaded.tasks.iter().filter(|t| is_finished_status(&t.status)).count();
+        assert_eq!(finished, MAX_FINISHED_WORKERS, "끝난 작업은 최근 {MAX_FINISHED_WORKERS}개");
+        assert!(loaded.tasks.iter().any(|t| t.title == "t229"), "가장 최근 것은 남는다");
+        assert!(!loaded.tasks.iter().any(|t| t.title == "t0"), "가장 오래된 끝난 것은 사라진다");
+        let r = loaded.get(&running).expect("진행 중인 작업은 자르지 않는다");
+        assert_eq!(r.status, RUNNING);
+        assert_eq!(r.output.len(), MAX_OUTPUT_LINES);
+        assert_eq!(r.output[0], OUTPUT_TRIMMED_MARK);
+        assert_eq!(r.output.last().unwrap(), &format!("line {}", MAX_OUTPUT_LINES + 49), "최근 줄이 남는다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

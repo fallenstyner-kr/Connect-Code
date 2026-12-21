@@ -53,6 +53,9 @@ const DEFAULT_TIMEOUT_SEC: u64 = 600;
 struct Watch {
     deadline: Mutex<Option<Instant>>,
     current: Mutex<String>,
+    /// 끝난 회차들과 지금 도는 회차의 지금까지 결과 — 감시가 끊을 때 부분 리포트를 쓰는 데 쓴다(plan/44 S-02).
+    finished: Mutex<Vec<Iteration>>,
+    running: Mutex<Iteration>,
 }
 
 fn main() {
@@ -77,6 +80,10 @@ fn main() {
         std::process::exit(2);
     }
     if let Err(why) = validate_inputs(&opts.workspace, &opts.config_file, opts.question_config.as_deref()) {
+        eprintln!("FAIL {why}");
+        std::process::exit(2);
+    }
+    if let Some(why) = unrunnable_selection(&opts) {
         eprintln!("FAIL {why}");
         std::process::exit(2);
     }
@@ -123,13 +130,44 @@ fn exit_code_for(failed: u32) -> i32 {
     failed.min(100) as i32
 }
 
-/// 환경 변수의 전체 제한 시간(초). 비었거나 0·숫자가 아니면 기본값.
-fn watchdog_limit(raw: Option<&str>) -> Duration {
-    let secs = raw
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .unwrap_or(DEFAULT_TIMEOUT_SEC);
+/// `--only` 로 직접 고른 시나리오가 질문 설정이 없어 실행될 수 없으면 사유(plan/44 S-01).
+/// 직접 고른 시나리오를 조용히 건너뛰고 "통과"로 끝내면 아무것도 확인하지 않은 채 성공 종료 코드가 나온다.
+fn unrunnable_selection(opts: &Opts) -> Option<String> {
+    if opts.only.is_empty() || opts.question_config.is_some() {
+        return None;
+    }
+    scenarios::select(opts)
+        .iter()
+        .find(|d| d.needs_question)
+        .map(|d| format!("scenario '{}' needs the question config (3rd argument) — it would be skipped and the run would pass without checking it", d.id))
+}
+
+/// 한 회차의 전체 제한 시간. 환경 변수 값이 있으면 그대로, 없거나 0·숫자가 아니면
+/// `max(기본 600초, 시나리오 수 × 시나리오 제한 + 60초)` — 시나리오 제한이 먼저 걸려 어느 시나리오가 느렸는지 남게 한다(plan/44 S-02).
+fn watchdog_limit(raw: Option<&str>, scenarios: usize, scenario_timeout: u64) -> Duration {
+    if let Some(secs) = raw.and_then(|v| v.trim().parse::<u64>().ok()).filter(|s| *s > 0) {
+        return Duration::from_secs(secs);
+    }
+    let secs = if scenario_timeout == 0 {
+        DEFAULT_TIMEOUT_SEC
+    } else {
+        (scenarios as u64).saturating_mul(scenario_timeout).saturating_add(60).max(DEFAULT_TIMEOUT_SEC)
+    };
     Duration::from_secs(secs)
+}
+
+/// 감시가 회차를 끊을 때 남길 부분 결과 — 끝난 회차 + 지금까지의 현재 회차 + 멈춘 시나리오 한 줄.
+fn timeout_iterations(watch: &Watch, current: &str) -> Vec<Iteration> {
+    let mut all = lock(&watch.finished).clone();
+    let mut running = lock(&watch.running).clone();
+    if !current.is_empty() {
+        let mut stuck = Scenario::new("watchdog", current);
+        stuck.timed_out = true;
+        stuck.check("finished within the overall time limit", false, Some(format!("TIMEOUT during: {current}")));
+        running.scenarios.push(stuck);
+    }
+    all.push(running);
+    all
 }
 
 /// 하네스를 끝낸다 — 자식 정리 + 웹뷰 데이터 폴더 정리를 한 뒤 종료 코드로 나간다.
@@ -174,12 +212,13 @@ fn run_harness(opts: Opts, engine_bin: PathBuf) {
 
     // 감시 스레드 — 워커가 죽거나 멈춰도 하네스가 영원히 매달리지 않게 한다(plan/15 H-1).
     {
-        let (watch, proxy, workspace) = (watch.clone(), proxy.clone(), opts.workspace.clone());
+        let (watch, proxy, workspace, opts) = (watch.clone(), proxy.clone(), opts.workspace.clone(), opts.clone());
         thread::spawn(move || loop {
             thread::sleep(Duration::from_millis(200));
             if lock(&watch.deadline).is_some_and(|d| Instant::now() >= d) {
                 let scenario = lock(&watch.current).clone();
                 log(&format!("\nTIMEOUT during: {}", if scenario.is_empty() { "(start)" } else { &scenario }));
+                publish_report(&opts, &timeout_iterations(&watch, &scenario));
                 shutdown(&workspace, &proxy, 124);
             }
         });
@@ -240,6 +279,7 @@ fn run_harness(opts: Opts, engine_bin: PathBuf) {
                 });
             }
             Cmd::Fire(js) => {
+                engine::fire_delivered();
                 let _ = wv.evaluate_script(&js);
             }
             Cmd::Flush(ack) => {
@@ -262,7 +302,7 @@ fn run_harness(opts: Opts, engine_bin: PathBuf) {
 /// 회차 반복과 `--watch`. 돌려주는 값은 종료 코드.
 fn run_all(ctx: &Ctx, opts: &Opts, watch: &Watch) -> i32 {
     let selected = scenarios::select(opts);
-    let limit = watchdog_limit(std::env::var("CONNECT_HARNESS_TIMEOUT_SEC").ok().as_deref());
+    let limit = watchdog_limit(std::env::var("CONNECT_HARNESS_TIMEOUT_SEC").ok().as_deref(), selected.len() + 1, opts.scenario_timeout);
     let quit = opts.watch.then(watch_for_quit);
     let mut first_load = true;
     loop {
@@ -286,12 +326,15 @@ fn run_all(ctx: &Ctx, opts: &Opts, watch: &Watch) -> i32 {
             }
         }
         let mut done: Vec<Iteration> = Vec::new();
+        lock(&watch.finished).clear();
         for i in 0..opts.repeat {
             if opts.repeat > 1 {
                 log(&format!("== 반복 {}/{} ==", i + 1, opts.repeat));
             }
             *lock(&watch.deadline) = Some(Instant::now() + limit);
             done.push(run_iteration(ctx, opts, watch, &selected, first_load));
+            lock(&watch.finished).push(done.last().cloned().unwrap_or_default());
+            *lock(&watch.running) = Iteration::default();
             first_load = false;
             if opts.fail_fast && done.last().is_some_and(|it| it.failed() > 0) {
                 break;
@@ -300,7 +343,19 @@ fn run_all(ctx: &Ctx, opts: &Opts, watch: &Watch) -> i32 {
         *lock(&watch.deadline) = None;
         let failed: u32 = done.iter().map(Iteration::failed).sum();
         log(&format!("\n       검사 {}개", done.iter().map(|it| it.passed() + it.failed()).sum::<u32>()));
-        log(&if failed == 0 { "ALL PASS".to_string() } else { format!("{failed} FAILED") });
+        // 건너뜀은 검사 수에 안 들어가 통과처럼 보였다 — 숨기지 않고 보인다(plan/44 S-01). `--strict-skip` 면 실패로 센다.
+        let skipped: Vec<String> = done.iter().flat_map(Iteration::skipped_ids).collect();
+        let failed = failed + if opts.strict_skip { skipped.len() as u32 } else { 0 };
+        if !skipped.is_empty() {
+            let mut unique = skipped.clone();
+            unique.dedup();
+            log(&format!("       건너뜀 {}개 ({}) — 실행하지 않았다", skipped.len(), unique.join(", ")));
+        }
+        log(&match (failed, skipped.len()) {
+            (0, 0) => "ALL PASS".to_string(),
+            (0, n) => format!("ALL PASS (건너뜀 {n}개 제외)"),
+            (n, _) => format!("{n} FAILED"),
+        });
         publish_report(opts, &done);
         let code = exit_code_for(failed);
         let Some(quit) = &quit else { return code };
@@ -321,12 +376,14 @@ fn run_all(ctx: &Ctx, opts: &Opts, watch: &Watch) -> i32 {
 fn run_iteration(ctx: &Ctx, opts: &Opts, watch: &Watch, selected: &[&Def], first_load: bool) -> Iteration {
     let started = Instant::now();
     let mut it = Iteration::default();
+    *lock(&watch.running) = Iteration::default();
     let mut prep = Scenario::new("ready", "0 준비");
     log("[0 준비]");
     *lock(&watch.current) = prep.name.clone();
     let ready = if first_load { ctx.wait_ipc("ready", 20_000).is_some() } else { ctx.reset_webview() };
     prep.check("webview says ready", ready, None);
     it.scenarios.push(prep);
+    *lock(&watch.running) = it.clone();
     if !ready {
         // 화면이 없으면 뒤 시나리오는 모두 각자의 대기 한도를 채우며 실패한다 — 바로 끝낸다.
         log("       (화면이 준비되지 않아 나머지 시나리오를 건너뜁니다)");
@@ -339,6 +396,7 @@ fn run_iteration(ctx: &Ctx, opts: &Opts, watch: &Watch, selected: &[&Def], first
             log(&format!("       ({} 시나리오 건너뜀 — question-config.json 을 주지 않았다)", def.id));
             scenario.skipped = true;
             it.scenarios.push(scenario);
+            *lock(&watch.running) = it.clone();
             continue;
         }
         log(&format!("[{}]", def.name));
@@ -359,6 +417,7 @@ fn run_iteration(ctx: &Ctx, opts: &Opts, watch: &Watch, selected: &[&Def], first
         scenario.elapsed_ms = begun.elapsed().as_millis() as u64;
         let failed = scenario.failed;
         it.scenarios.push(scenario);
+        *lock(&watch.running) = it.clone();
         if opts.fail_fast && failed > 0 {
             break;
         }
@@ -443,10 +502,60 @@ mod tests {
 
     #[test]
     fn watchdog_limit_falls_back_to_the_default_for_missing_zero_or_garbage() {
-        assert_eq!(watchdog_limit(None), Duration::from_secs(DEFAULT_TIMEOUT_SEC));
-        assert_eq!(watchdog_limit(Some("0")), Duration::from_secs(DEFAULT_TIMEOUT_SEC));
-        assert_eq!(watchdog_limit(Some("abc")), Duration::from_secs(DEFAULT_TIMEOUT_SEC));
-        assert_eq!(watchdog_limit(Some(" 45 ")), Duration::from_secs(45));
+        assert_eq!(watchdog_limit(None, 1, 90), Duration::from_secs(DEFAULT_TIMEOUT_SEC));
+        assert_eq!(watchdog_limit(Some("0"), 1, 90), Duration::from_secs(DEFAULT_TIMEOUT_SEC));
+        assert_eq!(watchdog_limit(Some("abc"), 1, 90), Duration::from_secs(DEFAULT_TIMEOUT_SEC));
+        assert_eq!(watchdog_limit(Some(" 45 "), 99, 90), Duration::from_secs(45), "명시한 값이 우선");
+    }
+
+    #[test]
+    fn watchdog_limit_outlasts_every_scenario_limit_combined() {
+        // 기본 7개(+준비 1) × 90초 = 720 + 60 → 600 을 넘으므로 시나리오 제한이 먼저 걸린다.
+        assert_eq!(watchdog_limit(None, 8, 90), Duration::from_secs(780));
+        assert_eq!(watchdog_limit(None, 10, 90), Duration::from_secs(960));
+        assert_eq!(watchdog_limit(None, 2, 10), Duration::from_secs(DEFAULT_TIMEOUT_SEC), "짧으면 기본값 이하로 내려가지 않는다");
+        assert_eq!(watchdog_limit(None, 8, 0), Duration::from_secs(DEFAULT_TIMEOUT_SEC), "시나리오 제한 없음 → 기본값");
+    }
+
+    #[test]
+    fn an_explicit_only_that_would_be_skipped_is_refused() {
+        let base = |only: &[&str], question: Option<&str>| Opts {
+            workspace: "w".into(),
+            config_file: "c".into(),
+            question_config: question.map(String::from),
+            only: only.iter().map(|s| s.to_string()).collect(),
+            skip: Vec::new(),
+            repeat: 1,
+            fail_fast: false,
+            scenario_timeout: 90,
+            json: false,
+            report: None,
+            watch: false,
+            with_daemon: false,
+            strict_skip: false,
+        };
+        assert!(unrunnable_selection(&base(&["question"], None)).unwrap().contains("question"));
+        assert!(unrunnable_selection(&base(&["send", "question"], None)).is_some());
+        assert!(unrunnable_selection(&base(&["question"], Some("q.json"))).is_none(), "설정이 있으면 통과");
+        assert!(unrunnable_selection(&base(&["send"], None)).is_none());
+        assert!(unrunnable_selection(&base(&[], None)).is_none(), "기본 실행은 건너뛰고 요약에 보인다");
+    }
+
+    #[test]
+    fn the_watchdog_leaves_a_partial_report() {
+        let watch = Watch::default();
+        let mut done = Iteration::default();
+        done.scenarios.push(Scenario::new("send", "1"));
+        lock(&watch.finished).push(done);
+        let mut running = Iteration::default();
+        running.scenarios.push(Scenario::new("stop", "3"));
+        *lock(&watch.running) = running;
+        let parts = timeout_iterations(&watch, "4 거부 버튼");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].scenarios[0].id, "send");
+        let last = parts[1].scenarios.last().unwrap();
+        assert!(last.timed_out && last.failed == 1, "멈춘 시나리오가 실패로 남는다");
+        assert_eq!(last.name, "4 거부 버튼");
     }
 
     #[test]

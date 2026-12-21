@@ -126,6 +126,9 @@ fn handler_timeout() -> Duration {
     Duration::from_secs(HANDLER_TIMEOUT_SECS)
 }
 
+/// 동시 처리 한도에 걸렸을 때의 문구 — 핸들러가 이 문구로 거절하면 503 으로 바뀐다.
+pub const A2A_BUSY_MESSAGE: &str = "A2A server is busy; retry later";
+
 /// 핸들러를 부르지 못했거나 끝내지 못한 이유.
 enum HandlerFailure {
     /// 동시 처리 한도 초과.
@@ -159,7 +162,7 @@ impl HandlerFailure {
 
     fn message(&self) -> String {
         match self {
-            HandlerFailure::Busy => "A2A server is busy; retry later".to_string(),
+            HandlerFailure::Busy => A2A_BUSY_MESSAGE.to_string(),
             HandlerFailure::Timeout => "A2A handler timed out".to_string(),
             HandlerFailure::Loop => format!("A2A loop detected (more than {MAX_A2A_HOPS} nested calls)"),
             HandlerFailure::Failed(e) => e.clone(),
@@ -184,6 +187,8 @@ async fn call_handler(
     let fut = A2A_HOPS.scope(hops, handler(agent_id, req));
     match tokio::time::timeout(handler_timeout(), fut).await {
         Ok(Ok(resp)) => Ok(resp),
+        // 핸들러가 "바쁨" 문구로 거절하면 503(다시 시도)으로 알린다 — 500 으로 보이면 호출자가 고장으로 오해한다.
+        Ok(Err(e)) if e == A2A_BUSY_MESSAGE => Err(HandlerFailure::Busy),
         Ok(Err(e)) => Err(HandlerFailure::Failed(e)),
         Err(_) => Err(HandlerFailure::Timeout),
     }
@@ -718,9 +723,24 @@ pub struct JsonRpcResponse {
 
 // ================================================================ Task Store & Audit Log
 
-#[derive(Clone, Default)]
+/// 외부에서 A2A 로 들어온 요청이 하위 에이전트를 부르는 동시 수 — **하나**(plan/44 S-11, 사용자 결정).
+/// 로컬 LLM 서버 하나를 여러 외부 호출이 동시에 두드리거나 메인 에이전트의 호출을 줄 세우지 않게 한다.
+pub const EXTERNAL_AGENT_CONCURRENCY: usize = 1;
+
+#[derive(Clone)]
 pub struct A2aTaskStore {
     inner: Arc<Mutex<TaskStoreState>>,
+    /// 외부 요청이 에이전트를 돌리는 자리(서버·저장소당 하나). 복제본은 같은 자리를 나눠 쓴다.
+    external_agent: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for A2aTaskStore {
+    fn default() -> Self {
+        A2aTaskStore {
+            inner: Arc::default(),
+            external_agent: Arc::new(tokio::sync::Semaphore::new(EXTERNAL_AGENT_CONCURRENCY)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -734,6 +754,12 @@ struct TaskStoreState {
 impl A2aTaskStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 외부 요청이 에이전트를 돌릴 자리 하나를 잡는다. 이미 다른 외부 요청이 돌고 있으면 `None`(호출자는 바쁨으로 답한다).
+    /// 돌려받은 자리는 놓을 때(작업이 끝나거나 호출이 버려질 때) 자동으로 돌아온다.
+    pub fn try_external_agent_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.external_agent.clone().try_acquire_owned().ok()
     }
 
     pub fn create_task(

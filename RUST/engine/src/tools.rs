@@ -5429,7 +5429,7 @@ impl Drop for BgCancelCleanup {
         // `wid` 는 모델에게 이미 돌려준 id 라 끝난 뒤에도 작업 id 로 바꿀 수 있게 남긴다.
         if let Ok(mut map) = background_task_ids().lock() {
             if let Some(wid) = map.remove(&self.1) {
-                finished_task_aliases().lock().unwrap_or_else(|e| e.into_inner()).insert(wid, self.1.clone());
+                remember_finished_alias(wid, self.1.clone());
             }
         }
     }
@@ -5447,6 +5447,24 @@ fn background_task_ids() -> &'static std::sync::Mutex<std::collections::HashMap<
 fn finished_task_aliases() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
     static ALIASES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
     ALIASES.get_or_init(Default::default)
+}
+
+/// 끝난 배경 위임의 `wid → taskId` 별칭을 기억한다. 상주 엔진에서 끝없이 쌓이지 않게 가장 오래된 것부터 잊는다(plan/44 S-08) —
+/// 별칭은 "방금 끝난 작업의 id 로 의존을 건 작업"이 쓰는 것이라 최근 것만 있으면 된다.
+const MAX_FINISHED_ALIASES: usize = 1000;
+
+fn remember_finished_alias(wid: String, task_id: String) {
+    static ORDER: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<String>>> = std::sync::OnceLock::new();
+    let mut order = ORDER.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = finished_task_aliases().lock().unwrap_or_else(|e| e.into_inner());
+    if map.insert(wid.clone(), task_id).is_none() {
+        order.push_back(wid);
+    }
+    while order.len() > MAX_FINISHED_ALIASES {
+        if let Some(oldest) = order.pop_front() {
+            map.remove(&oldest);
+        }
+    }
 }
 
 /// 의존하는 작업을 기다리는 최대 시간(밀리초) — 기본 30분. 시험이 줄여 쓴다.
@@ -5566,12 +5584,24 @@ fn spawn_background_delegate(
     depends_on: &[String],
 ) -> Result<String, String> {
     prune_finished_background_jobs();
+    // 한도 검사부터 등록(`BACKGROUND_JOBS`)까지 한 잠금 — 동시에 들어온 두 호출이 같은 빈 자리를 보고 한도를 넘지 않게(plan/44 S-09).
+    let _spawn_guard = BACKGROUND_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let max_concurrency = settings
         .map(|s| s.raw_u64("backgroundTasks.defaultConcurrency", 2).clamp(1, 16) as usize)
         .unwrap_or(4);
-    if running_background_jobs() >= max_concurrency {
+    // 의존하는 작업을 기다리는 중인 스레드는 아직 일을 하지 않는다 — 실행 한도에 세지 않는다(plan/44 S-09).
+    // 기다리는 작업이 실행 자리를 차지하면 의존 사슬(A→B)만으로 한도가 차 독립 작업 C 가 거절됐다.
+    let waiting = BACKGROUND_WAITING.load(std::sync::atomic::Ordering::SeqCst);
+    // 의존하는 작업은 자리가 없어도 접수한다 — 의존이 풀린 뒤 자리가 날 때까지 `wait_for_execution_slot` 이 기다린다.
+    if depends_on.is_empty() && running_background_jobs().saturating_sub(waiting) >= max_concurrency {
         return Err(format!(
             "backgroundTasks.defaultConcurrency limit ({max_concurrency}) reached"
+        ));
+    }
+    // 기다리는 스레드가 끝없이 쌓이지 않게 따로 상한을 둔다(각자 최대 30분 동안 0.5초마다 기록을 읽는다).
+    if !depends_on.is_empty() && waiting >= MAX_WAITING_BACKGROUND_JOBS {
+        return Err(format!(
+            "too many background tasks are waiting for dependencies ({waiting}); wait for some to finish"
         ));
     }
     // E-5(QA 3차): 읽기·수정·저장을 한 잠금 안에서 — 동시에 끝나는 다른 위임의 기록을 덮지 않는다.
@@ -5595,7 +5625,10 @@ fn spawn_background_delegate(
     let (cwd_bg, settings_bg) = (cwd.to_path_buf(), settings.cloned());
     let (agent_bg, objective_bg) = (agent.to_string(), objective.to_string());
     let (wid_bg, task_bg) = (wid.clone(), task_id.to_string());
+    let max_bg = max_concurrency;
     let (scope_bg, deps_bg) = (write_scope.to_vec(), depends_on.to_vec());
+    // 스레드가 시작하기 전에 센다 — 시작 직후의 틈에 다른 호출이 이 작업을 "실행 중"으로 세지 않게.
+    let mut waiting_slot = (!depends_on.is_empty()).then(WaitingSlot::new);
     let handle = std::thread::spawn(move || {
         let _cleanup = BgCancelCleanup(wid_bg.clone(), task_bg.clone());
         // SX-5(코드감사 2026-12-02 2차): `delegate_run_with_meta` 가 패닉하면 아래 `store.complete`
@@ -5610,7 +5643,14 @@ fn spawn_background_delegate(
                 // 이 작업에 의존하는 다음 작업도 연쇄로 실패하게 한다.
                 if !deps_bg.is_empty() {
                     let mut wait_rx = cancel_rx.clone();
-                    if let Err(why) = wait_for_dependencies(&cwd_bg, &deps_bg, &mut wait_rx).await {
+                    let mut waited = wait_for_dependencies(&cwd_bg, &deps_bg, &mut wait_rx).await;
+                    if waited.is_ok() {
+                        // 의존이 풀렸다 — 실행 한도에 자리가 날 때까지 더 기다린 뒤 시작한다. 한도는 새로 들어오는 호출만이 아니라
+                        // 풀려 나오는 작업에도 적용돼야 한다(안 그러면 한꺼번에 풀린 작업이 한도를 넘어 동시에 돈다).
+                        waited = wait_for_execution_slot(max_bg, &mut waiting_slot, &mut wait_rx).await;
+                    }
+                    drop(waiting_slot.take()); // 어떤 경로로든 기다림이 끝났다.
+                    if let Err(why) = waited {
                         crate::p18_compact::ParallelAgentTaskStore::update(&cwd_bg, |store| {
                             store.add(crate::p18_compact::ParallelAgentTask {
                                 id: task_bg.clone(),
@@ -5670,6 +5710,53 @@ fn spawn_background_delegate(
         jobs.push((wid.clone(), handle, cwd.to_path_buf()));
     }
     Ok(wid)
+}
+
+/// 한도 검사 → 등록 사이를 직렬화한다(S-09).
+static BACKGROUND_SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 의존하는 작업을 기다리는 중인 백그라운드 위임 스레드 수.
+static BACKGROUND_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 기다리는 백그라운드 위임의 동시 상한.
+const MAX_WAITING_BACKGROUND_JOBS: usize = 16;
+
+/// `BACKGROUND_WAITING` 에 한 자리 — 놓으면(drop, 패닉 포함) 자동으로 돌려준다.
+struct WaitingSlot;
+impl WaitingSlot {
+    fn new() -> Self {
+        BACKGROUND_WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        WaitingSlot
+    }
+}
+impl Drop for WaitingSlot {
+    fn drop(&mut self) {
+        BACKGROUND_WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 의존이 풀린 작업이 실행 자리가 날 때까지 기다린다. 자리가 나면(= 나를 뺀 실행 중 작업 수가 한도 미만) 대기 자리를 놓고 `Ok`.
+/// 한도 검사와 자리 이동은 `BACKGROUND_SPAWN_LOCK` 안에서 해, 새 작업의 한도 검사와 엇갈리지 않는다.
+async fn wait_for_execution_slot(
+    max_concurrency: usize,
+    slot: &mut Option<WaitingSlot>,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    loop {
+        {
+            let _guard = BACKGROUND_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // `running` 과 `waiting` 모두 나 자신을 포함한다 — 빼면 나를 뺀 실행 중 수다.
+            let executing = running_background_jobs().saturating_sub(BACKGROUND_WAITING.load(std::sync::atomic::Ordering::SeqCst));
+            if executing < max_concurrency {
+                drop(slot.take());
+                return Ok(());
+            }
+        }
+        if *cancel.borrow() {
+            return Err("cancelled while waiting for a free execution slot; this task was not started".to_string());
+        }
+        if let Ok(Err(_)) = tokio::time::timeout(Duration::from_millis(200), cancel.changed()).await {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
 }
 
 /// 아직 끝나지 않은 백그라운드 위임 수.
@@ -7357,6 +7444,19 @@ fn apply_patch_preserving_mixed(raw_text: &str, patch: &str) -> Result<String, S
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// plan/44 S-08: 끝난 배경 위임 별칭표는 상한을 넘으면 가장 오래된 것부터 잊는다.
+    #[test]
+    fn finished_aliases_are_capped_oldest_first() {
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        for i in 0..(MAX_FINISHED_ALIASES + 5) {
+            remember_finished_alias(format!("{tag}-{i}"), format!("task-{i}"));
+        }
+        let map = finished_task_aliases().lock().unwrap();
+        assert!(!map.contains_key(&format!("{tag}-0")), "가장 오래된 별칭은 잊는다");
+        assert!(map.contains_key(&format!("{tag}-{}", MAX_FINISHED_ALIASES + 4)), "최근 별칭은 남는다");
+        assert!(map.len() <= MAX_FINISHED_ALIASES, "{}", map.len());
+    }
 
     #[test]
     fn d12_delegate_success_summary_carries_a_one_line_report_excerpt() {
@@ -10387,6 +10487,83 @@ pub(crate) mod tests {
         let unfinished = finish_background_jobs(Duration::from_millis(0), &|| true);
         assert_eq!(unfinished, 1);
         assert!(*watcher.borrow(), "the unfinished job must have been told to stop");
+        set_delegate_runner(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/44 S-09: 의존하는 작업을 기다리는 스레드는 실행 한도(`defaultConcurrency`)를 차지하지 않는다 ·
+    /// 기다리는 작업이 너무 많이 쌓이지는 않는다.
+    #[test]
+    fn s09_waiting_jobs_do_not_take_execution_slots() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bg_dir("s09");
+        set_delegate_runner(Some(Box::new(|_a, _t, o| {
+            if o.contains("[A]") {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            (true, "ok".into())
+        })));
+        let limit = |n: u64| {
+            let mut s = crate::config::Settings::default();
+            s.raw = json!({ "backgroundTasks": { "defaultConcurrency": n } });
+            s
+        };
+        let two = limit(2);
+        let obj = |t: &str| crate::multiedit::SubagentRunner::build_objective(t, "p", &[], &[], "");
+        // A 실행 중, B 는 A 를 기다림 → 예전엔 한도 2 가 A·B 로 차 독립 작업 C 가 거절됐다.
+        spawn_background_delegate(&dir, Some(&two), "A", "executor", "s09-a", &obj("A"), &[], &[]).expect("A");
+        spawn_background_delegate(&dir, Some(&two), "B", "executor", "s09-b", &obj("B"), &[], &["s09-a".to_string()]).expect("B");
+        let c = spawn_background_delegate(&dir, Some(&two), "C", "executor", "s09-c", &obj("C"), &[], &[]);
+        assert!(c.is_ok(), "독립 작업 C 는 기다리는 B 때문에 거절되면 안 된다: {c:?}");
+        // 기다리는 작업의 동시 상한.
+        let wide = limit(16);
+        let mut rejected = false;
+        for i in 0..(MAX_WAITING_BACKGROUND_JOBS + 2) {
+            let r = spawn_background_delegate(&dir, Some(&wide), &format!("W{i}"), "executor", &format!("s09-w{i}"), &obj("W"), &[], &["s09-a".to_string()]);
+            if let Err(why) = &r {
+                assert!(why.contains("waiting for dependencies"), "{why}");
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected, "기다리는 작업에는 상한이 있다");
+        // 모두 끝나면 자리를 돌려준다.
+        assert!(wait_until(Duration::from_secs(30), || BACKGROUND_WAITING.load(std::sync::atomic::Ordering::SeqCst) == 0));
+        assert!(wait_until(Duration::from_secs(30), || running_background_jobs() == 0));
+        set_delegate_runner(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/44 S-09 후속: 의존이 한꺼번에 풀려도 실행 한도(`defaultConcurrency`)를 넘어 동시에 돌지 않는다.
+    #[test]
+    fn s09_released_waiters_still_respect_the_execution_limit() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bg_dir("s09b");
+        let (now, peak): (std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>) = Default::default();
+        let (now_c, peak_c) = (now.clone(), peak.clone());
+        set_delegate_runner(Some(Box::new(move |_a, _t, o| {
+            if o.contains("[A]") {
+                std::thread::sleep(Duration::from_millis(800));
+                return (true, "ok".into());
+            }
+            let n = now_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            peak_c.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(500));
+            now_c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            (true, "ok".into())
+        })));
+        let mut one = crate::config::Settings::default();
+        one.raw = json!({ "backgroundTasks": { "defaultConcurrency": 1 } });
+        let obj = |t: &str| crate::multiedit::SubagentRunner::build_objective(t, "p", &[], &[], "");
+        spawn_background_delegate(&dir, Some(&one), "A", "executor", "s09b-a", &obj("A"), &[], &[]).expect("A");
+        for (title, tid) in [("B", "s09b-b"), ("C", "s09b-c"), ("D", "s09b-d")] {
+            spawn_background_delegate(&dir, Some(&one), title, "executor", tid, &obj(title), &[], &["s09b-a".to_string()]).expect(title);
+        }
+        for tid in ["s09b-b", "s09b-c", "s09b-d"] {
+            assert!(wait_until(Duration::from_secs(40), || task_status(&dir, tid).as_deref() == Some("completed")), "{tid} must finish");
+        }
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 1, "한도 1 인데 풀려 나온 작업이 동시에 돌았다");
+        assert!(wait_until(Duration::from_secs(10), || running_background_jobs() == 0));
         set_delegate_runner(None);
         let _ = std::fs::remove_dir_all(&dir);
     }

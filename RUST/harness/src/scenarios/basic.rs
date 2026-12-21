@@ -17,6 +17,15 @@ pub fn send(ctx: &Ctx, c: &mut Report) {
             // 150ms 안에 성공으로 끝난 것도 시작한 것이다.
             let started = matches!(child.exit_code(), None | Some(0));
             c.check("run started", started, (!started).then(|| child.diag()));
+            // 시작했다는 것만으로는 첫 이벤트가 화면에 닿는지 모른다 — 엔진의 첫 승인 카드가 화면에 나타날 때까지 본다(plan/44 S-05).
+            if started {
+                let reason = ctx.wait_dom_alive("(function(){var c=document.querySelector('.permission-output .permission-reason');\
+                     return c ? c.textContent : '';})()",
+                    60_000,
+                    &mut child,
+                );
+                c.check("the engine's first event reaches the screen", !reason.trim().is_empty(), Some(child.diag()));
+            }
         }
         Err(why) => c.check("run started", false, Some(why)),
     }

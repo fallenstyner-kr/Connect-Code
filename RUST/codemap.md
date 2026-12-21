@@ -90,16 +90,17 @@ WebView2 하네스. 화면은 데스크톱과 같은 `connect_engine::webview::p
 | 파일 | 책임 |
 |------|------|
 | `main.rs` | 창·이벤트 루프, 감시 스레드와 종료 절차(`shutdown`), 반복 실행(`--repeat`·`--fail-fast`)·`--watch`(재실행 전 입력 재검증·EOF 비종료 `watch_stdin_action`), 보고서 출력(`--watch --json` NDJSON) |
-| `cli.rs` | 명령줄 옵션 해석(`--only`·`--skip`·`--list`·`--scenario-timeout`·`--with-daemon`·`--json`·`--report`) |
-| `report.rs` | 검사·시나리오·반복 결과와 JSON 보고 |
+| `cli.rs` | 명령줄 옵션 해석(`--only`·`--skip`·`--list`·`--scenario-timeout`·`--with-daemon`·`--strict-skip`·`--json`·`--report`) |
+| `report.rs` | 검사·시나리오·반복 결과와 JSON 보고(`total_skipped` 포함) |
 | `webview.rs` | 화면과의 통신(`eval`·IPC 수신함·DOM 대기), WebView2 데이터 임시 폴더 |
 | `engine.rs` | 엔진 자식 프로세스(`ChildGuard`)와 출력 전달(`read_capped_line` 16 MiB 버퍼 상한), stderr 진단 |
 | `scenarios/mod.rs` | 시나리오 등록표와 공용 문맥 `Ctx`(실행별 조종·세션 파일) |
 | `scenarios/basic.rs` | 보내기(기동 직후 `try_wait()` 생존 확인) · 헤더 select · 렌더 |
 | `scenarios/interactive.rs` | 승인 · 중지(`ctx.clamp(30_000)` 일관 적용) · 거부 · 질문 |
 | `scenarios/daemon.rs` | `--with-daemon`: 상주 엔진 다중 턴 · 실행 중 조향(응답 순서 검증) |
+| `scenarios/agents.rs` | 에이전트 카드 — 화면 메시지로 끝 이벤트·`streamEnd`/중지의 카드 정리 + `stub://` ALWAYS_ON 하위 에이전트를 가진 별도 데이터 루트(자식 엔진 환경에만)로 엔진을 띄워 화면 도달·완료 확인 |
 
-기본 실행은 7개 시나리오 58개 검사(question-config 없이 47개), `--with-daemon` 은 9개 시나리오 71개.
+기본 실행은 8개 시나리오 66개 검사(question-config 없이 55개 + 건너뜀 1개를 요약에 표시, `--only` 로 고른 `question` 을 설정 없이 부르면 입력 오류 2), `--with-daemon` 은 10개 시나리오 80개. 감시 한도 기본값은 `max(600초, (시나리오 수+1)×시나리오 제한+60초)` 이며 감시가 끊을 때 부분 리포트를 남긴다. IPC 대기열은 4,096건 상한, 엔진 출력 전달에는 역압이 있다.
 
 ### desktop/src/ — connect-desktop
 
@@ -172,7 +173,7 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 | `src/agent.rs` | `src/engine/agent/` + `vs2022/.../Engine/` | 에이전트 루프 — 도구 · 권한 · 질문 · 조종 파일 폴링 · AGENTS.md 시스템 주입 · **사전 창 크기 탐지(`effective_window <= 16_384` 시 코어 도구 축약 및 시스템 프롬프트 슬림화)** · `run_subagent` · **툴 루프 가드**(동일 지문 3회 반복 중단) · **실행 로그 배선** · slash 워크플로(/plan-execute · /goal · /ultrawork) |
 | `src/exec_log.rs` | `src/engine/runtime` `RunExecutionLog`/`LogRedaction` | 실행 로그 — `LOG/` JSONL(run-start/end · tool · event) + 비밀 마스킹(이름 1차 · 형태 2차) · `retain()` 이 `run_start` 에서 실행 로그 `run-*.jsonl` 만 `max_files` 까지 정리(이력 파일·자기 로그 제외) · 한 실행의 로그가 10MB 를 넘으면 `run-<id>.1.jsonl` 하나로 회전 |
 | `src/tty.rs` | `src/cli` `StdinArbiter`/`CliPermissionPrompter`/`CliQuestionHandler`/`ttyRenderer` | CLI 터미널 인터랙션 — stdin 줄 중재(권한 y/n · 질문 · 조향, 제한 시간이 있는 대기는 `stdin_lines_until`), tool-error 접기 |
-| `src/background.rs` | `src/engine/runtime` `WorkerTaskStore`/`InProcessTeammateTask` | 워커 작업 저장소 — `worker_task`·`worker_task_output`·`worker_task_stop` 도구 3종(pending→running→stopped) |
+| `src/background.rs` | `src/engine/runtime` `WorkerTaskStore`/`InProcessTeammateTask` | 워커 작업 저장소 — `worker_task`·`worker_task_output`·`worker_task_stop` 도구 3종(pending→running→stopped). 이미 끝난 작업은 중지로 덮지 않고, 저장 때 끝난 작업 최근 200개·출력 200줄로 자른다(plan/44) |
 | `src/brain.rs` | `src/engine/runtime` `OkfVaultStore`/`VaultIndexRetriever` | Second Brain — 개념 vault(사용자 폴더 `brain/`) + `secondBrain.retrievalMode`(`vectorless`/`vector`/`hybrid`) 기반 키워드·`BrainVectorStore` 코사인 유사도·`BrainGraph` 하이브리드 검색, `brain_write`·`brain_query`·`brain_read` 도구 3종 |
 | `src/run_history.rs` | `src/engine/runtime` `RunHistoryService` | 실행 이력 — `LOG/run-history.jsonl` + `LOG/last-run.json` (`model`·토큰·`ttftMs`·`elapsedMs`·`tokensPerSec` 포함), 타임라인 + `run_log_lookup` 도구(비밀 마스킹) · 보관 상한 `MAX_HISTORY_RECORDS`(2000) |
 | `src/stable.rs` | `src/engine/runtime` `StableStringify`/`DuplicateReadShadow` | 안정 직렬화(JSON 키 순서) + 중복 읽기 지문 감지 |
@@ -209,7 +210,7 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 | `src/p15_mcp_skill.rs` | `src/features` `SkillMcpManager`(+ `skill_mcp_call`은 원본에 없는 2026-12-04 신규 기능) | skill_mcp_* — 스킬 MCP 설정·상태 추적·SSRF 체크 + (신규) `mcp.rs::McpLifecycle` 재사용 실제 JSON-RPC 통신. **배선**: 도구 4종 디스패치 등록 (p5 list/start/stop, 2026-12-04 call), shared_manager |
 | `src/p16_admission.rs` | `src/engine/runtime` `RunAdmissionCoordinator`/`PromptQueue`/`PendingInteractions`/`ControlDirectives` | C11·C12 실행 제어 — 승인 게이트·프롬프트 큐·대기소·조종 응답 파싱(`rememberForRun` 과 `remember` 분리 파싱) |
 | `src/p17_recovery.rs` | `src/engine/runtime` `KnownWindowBounds`/`RuntimeContinuation`/`RecoveryLedger`/`DriveRecoveryLedger` | C5·C3 복구·창·계속 — 창 조회·무진행 힌트·지문 원장·드라이브 shadow |
-| `src/p18_compact.rs` | `src/engine/runtime` `AutoCompact`/`ParallelAgentCoordinator` | C5·C8 압축·병렬 — tool-pair-safe·retain 경계·과대 tool 절단·task store·충돌 감지·의존성 스케줄러·실패 전파 |
+| `src/p18_compact.rs` | `src/engine/runtime` `AutoCompact`/`ParallelAgentCoordinator` | C5·C8 압축·병렬 — tool-pair-safe·retain 경계·과대 tool 절단·task store(저장 때 끝난 기록 최근 500개 상한, 병합 대기·의존 대상은 유지)·충돌 감지·의존성 스케줄러·실패 전파 |
 | `src/p19_undo.rs` | `src/engine/runtime` `RunUndoManager` + `src/engine/contextStore` `TurnRecall` | C4.4·C4.3 실행 되돌리기·턴 회상 — 중단 판정·plan_restore·충돌·예산 기반 회상. **배선**: undo.rs rewind/redo 가 plan_restore 경유 (p9), agent.rs 새 프롬프트 지점 → turn_recall_block |
 | `src/schema.rs` | `src/config` `schema.ts` | C5·D1 설정 스키마·검증기 — 전체 스키마·기본값·camelCase alias·열거/범위 검증 |
 | `src/tool_name.rs` | `src/engine/tools` `ToolName.ts` | C9 toolMapping — ALIASES·to_snake_case·normalize_tool_name·normalize_tool_input·restore_schema_key_casing |
@@ -239,7 +240,7 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 
 | Rust 파일 | 원본 | 내용 |
 |---|---|---|
-| `src/main.rs` | `vs2022/ConnectCode.Vs2022.Harness/Program.cs` | 7개 시나리오 · 58개 검사 — send · permission · stop · deny · question · header · render + 감시 스레드(`CONNECT_HARNESS_TIMEOUT_SEC`)·입력 검증·실행별 조종 파일 + `ChildGuard` 타임아웃/Drop 시 `kill_process_tree` 로 하위 `connect-engine` 즉시 정리 |
+| `src/main.rs` | `vs2022/ConnectCode.Vs2022.Harness/Program.cs` | 8개 시나리오 · 66개 검사 — send · permission · stop · deny · question · header · render · agents + 감시 스레드(`CONNECT_HARNESS_TIMEOUT_SEC`)·입력 검증·실행별 조종 파일 + `ChildGuard` 타임아웃/Drop 시 `kill_process_tree` 로 하위 `connect-engine` 즉시 정리 |
 
 ## desktop/ — 데스크톱 앱
 

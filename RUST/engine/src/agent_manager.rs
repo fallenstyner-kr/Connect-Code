@@ -41,6 +41,10 @@ fn sub_agent_timeout_sec(sub: &SubAgentConfig, cfg: &AgentsConfig) -> u64 {
 fn sub_agent_call_deadline_secs(timeout_sec: u64) -> u64 {
     timeout_sec.saturating_mul(3).clamp(300, SUB_AGENT_CALL_MAX_SECS)
 }
+/// 비스트리밍 공급자 한 번의 HTTP 요청 전체 한도 — 도구 루프 마감과 같다(`sub_agent_call_deadline_secs`).
+fn non_streaming_request_timeout(timeout_sec: u64) -> Duration {
+    Duration::from_secs(sub_agent_call_deadline_secs(timeout_sec))
+}
 /// 로컬 A2A 서버로 들어온 외부 요청의 단계 이름 — 이 요청에는 작업 폴더 도구를 주지 않는다.
 const A2A_HTTP_STAGE: &str = "A2A_HTTP";
 const MAX_SKILL_BODY_BYTES: usize = 16 * 1024;
@@ -4483,6 +4487,11 @@ async fn call_agent_server_once(
 
     let client = crate::http_pool::shared_async_client();
     let req_timeout = Duration::from_secs(timeout_sec);
+    // plan/44 S-06: 비스트리밍 공급자(Ollama `stream:false`·Anthropic·Gemini)는 답이 다 만들어질 때까지
+    // 헤더도 오지 않아 "무응답 시간"을 잴 수 없다. 응답 대기 한도(`timeout_sec`)를 요청 전체에 걸면
+    // 느린 로컬 모델이 매번 끊기고 재시도가 같은 생성을 되풀이하므로, 도구 루프와 같은 마감(3배, 5~30분)을 쓴다.
+    // 연결은 공용 클라이언트의 `connect_timeout`(15초)이, 중지는 아래 `cancel` 경쟁이 따로 막는다.
+    let whole_request_timeout = non_streaming_request_timeout(timeout_sec);
     let api_key = server.effective_api_key(cwd);
 
     match server.provider_type.as_str() {
@@ -4508,7 +4517,7 @@ async fn call_agent_server_once(
             if server.top_k > 0 {
                 body["options"]["top_k"] = json!(server.top_k);
             }
-            let mut req = client.post(&url).timeout(req_timeout).json(&body);
+            let mut req = client.post(&url).timeout(whole_request_timeout).json(&body);
             if let Some(key) = api_key {
                 req = req.header("Authorization", format!("Bearer {key}"));
             }
@@ -4549,7 +4558,7 @@ async fn call_agent_server_once(
             add_top_k(&mut body, server);
             let mut req = client
                 .post(&url)
-                .timeout(req_timeout)
+                .timeout(whole_request_timeout)
                 .header("anthropic-version", "2023-06-01")
                 .json(&body);
             if let Some(key) = api_key {
@@ -4604,7 +4613,7 @@ async fn call_agent_server_once(
             if server.top_k > 0 {
                 body["generationConfig"]["topK"] = json!(server.top_k);
             }
-            let mut req = client.post(&url).timeout(req_timeout);
+            let mut req = client.post(&url).timeout(whole_request_timeout);
             if let Some(ref key) = api_key {
                 // SEC-H01: URL 쿼리(`?key=`) 대신 `x-goog-api-key` 헤더로 전달.
                 req = req.header("x-goog-api-key", key);
@@ -5047,6 +5056,12 @@ pub async fn handle_local_a2a_message(
             .find(|s| s.id.eq_ignore_ascii_case(aid) && s.execution_mode != ExecutionMode::Disabled)
             .cloned();
         if let Some(sub) = target_sub {
+            // plan/44 S-11(사용자 결정): 외부 A2A 요청은 한 번에 하나의 에이전트만 대응한다. 이미 하나가 돌고 있으면
+            // 기다리게 두지 않고 바쁨(503)으로 돌려보낸다 — 호출자가 다시 시도한다. 자리는 작업이 끝나거나 버려질 때 돌아온다.
+            let Some(external_slot) = store.try_external_agent_slot() else {
+                let _ = store.update_status(&task.id, TaskState::Failed, Some(crate::a2a::A2A_BUSY_MESSAGE));
+                return Err(crate::a2a::A2A_BUSY_MESSAGE.to_string());
+            };
             let payload = TaskPayload {
                 task_id: task.id.clone(),
                 stage: A2A_HTTP_STAGE.to_string(),
@@ -5060,6 +5075,7 @@ pub async fn handle_local_a2a_message(
             let st = store.clone();
             let task_id = task.id.clone();
             let run = async move {
+                let _external_slot = external_slot; // 끝나거나 버려질 때까지 쥔다.
                 let res = invoke_sub_agent_with_cancel(&sub, &payload, &cfg, &workspace, Some(&cancel_rx)).await;
                 if res.ok {
                     st.add_artifact(&task_id, Artifact::text("result", &res.output));
@@ -5072,7 +5088,7 @@ pub async fn handle_local_a2a_message(
             if return_now {
                 // Y-04: 뒤에서 도는 작업도 동기 호출과 같은 보호를 받는다 — 호출 깊이(순환 차단) 유지, 동시 상한, 제한 시간.
                 let Some(permit) = crate::a2a::try_background_permit() else {
-                    let err_msg = "A2A server is busy; retry later".to_string();
+                    let err_msg = crate::a2a::A2A_BUSY_MESSAGE.to_string();
                     let _ = store.update_status(&task.id, TaskState::Failed, Some(&err_msg));
                     return Err(err_msg);
                 };
@@ -6273,6 +6289,28 @@ required_tools:
         let url = format!("http://{}/v1/chat/completions", silent.local_addr().unwrap());
         let err = send_openai_compat_streamed(crate::http_pool::shared_async_client(), &url, None, &json!({}), idle, None).await.unwrap_err();
         assert!(err.contains("No data") || err.contains("아무 응답이 없어"), "{err}");
+    }
+
+    /// plan/44 S-06: 비스트리밍 공급자는 응답 대기 한도(`timeout_sec`)보다 오래 걸려도 끊기지 않는다.
+    #[tokio::test]
+    async fn non_streaming_providers_are_not_cut_at_the_idle_timeout() {
+        assert_eq!(non_streaming_request_timeout(1), Duration::from_secs(300));
+        assert_eq!(non_streaming_request_timeout(600), Duration::from_secs(1800));
+        let ws = temp_ws("s06");
+        // 응답에 1.5초가 걸리는 서버를 한도 1초로 부른다 — 예전엔 세 공급자 모두 `timed out` 으로 실패했다.
+        let (base, _) = fake_server(200, 1500).await;
+        for provider in ["ollama_native", "anthropic", "gemini"] {
+            let server = AgentServerConfig {
+                base_url: base.clone(),
+                model_id: "m".into(),
+                provider_type: provider.into(),
+                ..Default::default()
+            };
+            let started = Instant::now();
+            let res = call_agent_server_once(&server, "sys", "hi", &[], 1, &ws, None).await;
+            assert!(res.is_ok(), "{provider}: {res:?}");
+            assert!(started.elapsed() >= Duration::from_millis(1400), "{provider} 가 느린 응답을 기다렸다");
+        }
     }
 
     #[tokio::test]
@@ -8279,6 +8317,57 @@ while ($null -ne ($line = $reader.ReadLine())) {
             .unwrap();
         assert_eq!(done.task.unwrap().status.state, crate::a2a::TaskState::Canceled);
         slow_srv.abort();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// plan/44 S-11(사용자 결정): 외부 A2A 요청은 한 번에 하나의 에이전트만 대응한다 — 둘째는 바쁨으로 거절되고,
+    /// 첫째가 끝나면 자리가 돌아와 다시 받는다(`returnImmediately` 경로도 같은 자리를 쓴다).
+    #[tokio::test]
+    async fn s11_only_one_external_a2a_call_is_served_at_a_time() {
+        let ws = temp_ws("a2a-single");
+        let remote_handler: crate::a2a::A2aMessageHandler = Arc::new(|_a, req| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                Ok(crate::a2a::SendMessageResponse::from_message(crate::a2a::Message::agent_text("ok", None, req.message.context_id)))
+            })
+        });
+        let (remote_addr, remote_srv) = crate::a2a::A2aHttpServer::bind(
+            "127.0.0.1:0",
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(crate::a2a::AgentCard::default())),
+            crate::a2a::A2aTaskStore::new(),
+            remote_handler,
+            Arc::new(Mutex::new(None)),
+        )
+        .await
+        .unwrap();
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.a2a.verify_cards_before_dispatch = false;
+        cfg.a2a.record_task_log = false;
+        cfg.sub_agents = vec![remote_sub("peer", &format!("http://{remote_addr}"))];
+        let store = crate::a2a::A2aTaskStore::new();
+        let req = |immediate: bool| crate::a2a::SendMessageRequest {
+            message: crate::a2a::Message::user_text("do it", None),
+            configuration: immediate.then(|| crate::a2a::SendMessageConfiguration { return_immediately: Some(true), ..Default::default() }),
+            ..Default::default()
+        };
+        let first = tokio::spawn(handle_local_a2a_message(store.clone(), cfg.clone(), ws.clone(), Some("peer".into()), req(false)));
+        tokio::time::sleep(Duration::from_millis(300)).await; // 첫 호출이 자리를 잡고 원격을 기다리는 중
+        for immediate in [false, true] {
+            let err = handle_local_a2a_message(store.clone(), cfg.clone(), ws.clone(), Some("peer".into()), req(immediate))
+                .await
+                .expect_err("둘째 외부 호출은 거절돼야 한다");
+            assert_eq!(err, crate::a2a::A2A_BUSY_MESSAGE, "immediate={immediate}");
+        }
+        let done = first.await.unwrap().unwrap();
+        assert_eq!(done.task.unwrap().status.state, crate::a2a::TaskState::Completed);
+        // 자리가 돌아왔다 — 이제는 받는다.
+        let again = handle_local_a2a_message(store.clone(), cfg.clone(), ws.clone(), Some("peer".into()), req(true)).await.unwrap();
+        assert_eq!(again.task.unwrap().status.state, crate::a2a::TaskState::Working);
+        // 뒤에서 도는 동안에도 자리는 잡혀 있다.
+        assert!(store.try_external_agent_slot().is_none(), "returnImmediately 작업이 도는 동안은 자리가 차 있다");
+        remote_srv.abort();
         let _ = std::fs::remove_dir_all(&ws);
     }
 

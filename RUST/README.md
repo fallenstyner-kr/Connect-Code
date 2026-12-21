@@ -23,7 +23,7 @@ cargo build
 ## 테스트
 
 ```powershell
-cargo test --workspace   # engine 596 lib + desktop + 통합 13개 스위트 (streaming_sse 13 포함) 0 실패 · 하네스 58/58
+cargo test --workspace   # engine 596 lib + desktop + 통합 13개 스위트 (streaming_sse 13 포함) 0 실패 · 하네스 66/66
 ```
 
 ### A-1 차분 시험 (원본 CLI ↔ 이 엔진, 같은 입력)
@@ -48,10 +48,10 @@ New-Item -ItemType Directory -Path $ws | Out-Null
 [System.IO.File]::WriteAllText("$ws\config.json", '{"engine":"openai-compat","baseUrl":"stub://default","model":"stub-model","mode":"edit","permissionMode":"workspaceWrite"}')
 [System.IO.File]::WriteAllText("$ws\question-config.json", '{"engine":"openai-compat","baseUrl":"stub://default","model":"stub-model","mode":"edit","permissionMode":"workspaceWrite","stubMode":"ask"}')
 .\target\debug\connect-harness.exe $ws "$ws\config.json" "$ws\question-config.json"
-# 종료 코드 0 = 전부 통과(실패 시 1~100, 시간 초과 124, 입력 오류 2). 질문 시나리오를 빼면 47개 검사.
+# 종료 코드 0 = 전부 통과(실패 시 1~100, 시간 초과 124, 입력 오류 2). 질문 시나리오를 빼면 55개 검사(건너뛴 시나리오는 요약에 "건너뜀 N개"로 표시되고, `--only question` 을 설정 없이 주면 입력 오류 2, `--strict-skip` 이면 건너뜀도 실패로 센다).
 ```
 
-7개 시나리오 · **58개 검사**(실측: **58/58 ALL PASS**, 릴리스 빌드 약 6초(고정 대기를 엔진 출력 반영 신호로 바꾼 뒤; 이전 약 9초)):
+8개 시나리오 · **66개 검사**(질문 설정 없이 55개 · 실측: **66/66 ALL PASS**, `--with-daemon` 80/80, 릴리스 빌드 약 6초(고정 대기를 엔진 출력 반영 신호로 바꾼 뒤; 이전 약 9초)):
 1. **보내기 버튼** — 입력 → 클릭 → prompt IPC → 엔진 실행
 2. **승인 버튼** — 카드 렌더 → Allow Once 클릭 → permissionDecision → 조종 파일
 3. **중지 버튼** — 새 카드 → 중지 클릭 → stopGeneration → 조종 파일 → 신속 종료
@@ -61,8 +61,9 @@ New-Item -ItemType Directory -Path $ws | Out-Null
    **마크다운 코드 블록** · **게이지 원형 호** · **도구 카드 stdout/stderr/exit + 접기** ·
    **질문 자유입력 + 카운트다운** · **카드 수 상한(460개 이벤트 → DOM ≤400)** ·
    **Allow Always: 비critical 은 뜨고 critical 은 안 뜬다**(원본 규칙)
+7. **에이전트 카드**(plan/44) — 끝 이벤트가 같은 카드를 완료로 바꿈 · 턴 종료·중지가 열린 카드를 닫음 · `stub://` ALWAYS_ON 하위 에이전트(별도 데이터 루트)가 화면에 닿아 완료로 끝남
 
-질문 시나리오를 빼면 47개 검사. `question-config.json` 을 주면 11개가 추가된다.
+질문 시나리오를 빼면 55개 검사. `question-config.json` 을 주면 11개가 추가된다.
 
 2026-12-10 plan/15 로 하네스 자체의 결함을 고쳤다 — 검사 수는 46 → 58(승인한 도구가 실제로 실행됐는지, 거부한 도구가 실행되지 않았는지, 엔진 종료 코드, critical 카드의 Allow Always 숨김을 실제 카드로 확인).
 - **종료 코드는 실패 검사 수를 따른다**(이전엔 보내기 시나리오의 실패가 코드에 반영되지 않았다). 256건이 0 으로 돌아가지 않는다.

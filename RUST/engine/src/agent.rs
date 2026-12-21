@@ -9597,6 +9597,18 @@ pub async fn run_subagent(
                                         }
                                     }
                                 }
+                            } else if let Some(job) = executor.detach_slow_readonly(&tc.name, &tc.input, cwd, settings.permission_mode) {
+                                // plan/44 S-10: 네트워크·검색을 기다리는 읽기 도구를 이 워커 스레드에서 그대로 돌리면 중지가 도구가
+                                // 끝날 때까지(웹 요청·큰 저장소 검색) 늦어진다. 메인 루프(H-1)와 같이 별도 스레드로 떼어 중지와 경주시킨다.
+                                // 떼어 낸 작업은 중지돼도 도구별 제한 시간 안에 스스로 끝나고 결과는 버려진다.
+                                let mut worker = tokio::task::spawn_blocking(job);
+                                let mut stop_watch = cancel_rx.clone();
+                                tokio::select! {
+                                    joined = &mut worker => joined.unwrap_or_else(|e| tools::ToolOutcome::err(format!("{} worker panicked: {e}", tc.name), json!({}))),
+                                    _ = stop_watch.wait_for(|stopped| *stopped) => {
+                                        tools::ToolOutcome::err("stopped by the user", json!({ "aborted": true }))
+                                    }
+                                }
                             } else {
                                 catch_tool_panic(&tc.name, || executor.execute(&tc.name, &tc.input, cwd, settings.permission_mode))
                             }
@@ -11915,6 +11927,30 @@ pub(crate) mod tests {
         assert_eq!(result, "[중단됨]");
         assert_eq!(reqs.lock().await.len(), 0, "cancelled before the first turn must never reach the LLM");
         assert!(elapsed < std::time::Duration::from_secs(2), "took {elapsed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/44 S-10: 하위 에이전트의 느린 읽기 도구(grep·web_fetch 등)는 별도 스레드로 떼어 돌리되 결과는 그대로 모델에 돌아간다.
+    #[tokio::test]
+    async fn s10_a_sub_agent_runs_slow_read_tools_detached_and_still_gets_the_result() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-subagent-s10-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "alpha\nneedle-in-the-haystack\nomega\n").unwrap();
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("g", "grep", json!({ "pattern": "needle-in", "path": "." })),
+            sse_text_turn("found it", "stop"),
+        ])
+        .await;
+        let mut settings = Settings::default();
+        settings.engine = crate::config::EngineId::OpenaiCompat;
+        settings.base_url = base_url;
+        settings.model = "mock-gpt".into();
+        assert_eq!(run_subagent(&settings, &dir, "find the needle", None).await.unwrap(), "found it");
+        let reqs = reqs.lock().await;
+        assert_eq!(reqs.len(), 2);
+        let second = reqs[1]["messages"].to_string();
+        assert!(second.contains("needle-in-the-haystack"), "grep 결과가 모델에 전달돼야 한다: {second}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
