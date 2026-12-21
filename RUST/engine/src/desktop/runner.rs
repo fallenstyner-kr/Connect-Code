@@ -106,6 +106,10 @@ pub fn run(batch: &Batch, binding: &Binding, from: usize, driver: &dyn DesktopDr
         field_note_added: false,
         integrity_note_added: false,
     };
+    // 묶음 시작 때 고정된 키 대상 창도 권한 수준을 못 읽었다면 알린다(plan/41 Q-37).
+    if let Some(target) = rt.key_target.clone() {
+        rt.note_unknown_integrity(&target.window);
+    }
     let mut index = from;
     while index < of {
         if let Err(stop) = rt.step(index) {
@@ -155,12 +159,17 @@ impl Runtime<'_> {
     fn check_point(&mut self, p: Point) -> Result<(), Stop> {
         let Some(window) = self.driver.window_at(p) else { return Ok(()) };
         check_window(self.driver, &window)?;
-        // 권한 수준을 못 읽은 창은 막지 않되(일반 앱은 모두 읽힌다) 결과에 알린다 — 입력이 조용히 버려졌을 수 있다.
-        if !self.integrity_note_added && self.driver.integrity(&window) == Integrity::Unknown {
+        self.note_unknown_integrity(&window);
+        Ok(())
+    }
+
+    /// 권한 수준을 못 읽은 창은 막지 않되(일반 앱은 모두 읽힌다) 결과에 알린다 — 입력이 조용히 버려졌을 수 있다.
+    /// 마우스뿐 아니라 키 입력(`type` · `press`)이 가는 창에도 같다(plan/41 Q-37).
+    fn note_unknown_integrity(&mut self, window: &WindowRef) {
+        if !self.integrity_note_added && self.driver.integrity(window) == Integrity::Unknown {
             self.integrity_note_added = true;
             self.notes.push(INTEGRITY_UNKNOWN_NOTE.to_string());
         }
-        Ok(())
     }
 
     /// 커서를 점으로 옮기고 정확히 그 점인지 확인한다. 마우스 버튼이 눌려 있으면(끌기가 될 수 있다) 먼저 기다린다.
@@ -312,6 +321,7 @@ impl Runtime<'_> {
             }
             let window = self.driver.foreground().ok_or(Stop::TargetChanged)?;
             check_window(self.driver, &window)?;
+            self.note_unknown_integrity(&window);
             let focus = self.driver.focused_control(&window);
             let field = self.driver.focused_field(&window);
             self.key_target = Some(KeyTarget { window, focus, field });
@@ -899,6 +909,20 @@ mod tests {
         // 읽힌 일반 창에서는 안내가 없다.
         let d = FakeDriver::new(script(""));
         let r = go(&d, &batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }])));
+        assert!(!r.notes.iter().any(|n| n == INTEGRITY_UNKNOWN_NOTE), "{:?}", r.notes);
+    }
+
+    #[test]
+    fn keystrokes_into_a_window_with_unknown_integrity_say_so_too() {
+        // 키 입력(`type`)이 가는 창도 마우스와 같다 — 막지 않되 한 번 알린다(plan/41 Q-37).
+        let mut s = script("");
+        s.windows[1].integrity = "unknown".into();
+        let d = FakeDriver::new(s);
+        let r = go(&d, &batch(json!([{ "action": "type", "text": "abc", "effect": "none" }])));
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert_eq!(r.notes.iter().filter(|n| n.as_str() == INTEGRITY_UNKNOWN_NOTE).count(), 1, "{:?}", r.notes);
+        let d = FakeDriver::new(script(""));
+        let r = go(&d, &batch(json!([{ "action": "type", "text": "abc", "effect": "none" }])));
         assert!(!r.notes.iter().any(|n| n == INTEGRITY_UNKNOWN_NOTE), "{:?}", r.notes);
     }
 

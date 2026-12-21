@@ -258,7 +258,7 @@
       "body.vscode-light .connect-onboard-banner{background:#fff8eb;border-color:#e0a136}" +
       ".connect-onboard-msg{display:flex;flex-direction:column;gap:2px;flex:1 1 260px;min-width:0}" +
       ".connect-onboard-msg strong{font-size:12.5px;font-weight:700}" +
-      ".connect-onboard-msg span{font-size:11.5px;color:var(--muted)}" +
+      ".connect-onboard-msg span{font-size:11.5px;color:var(--muted);overflow-wrap:anywhere;word-break:break-word}" +
       ".connect-onboard-actions{display:flex;align-items:center;gap:6px;flex:0 0 auto}" +
       ".connect-onboard-btn{font:inherit;font-size:12px;font-weight:600;padding:5px 10px;border-radius:7px;border:1px solid var(--border);background:var(--panel);color:var(--text);cursor:pointer}" +
       ".connect-onboard-btn:hover{border-color:var(--accent,#28b6a6)}" +
@@ -3294,8 +3294,11 @@
       var trow = el("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" });
       trow.appendChild(el("strong", {}, srv.name));
       trow.appendChild(el("span", { class: "connect-desktop-badge is-muted" }, srv.transport || "stdio"));
+      // plan/41 Q-46: 실시간 연결 상태는 설정 보고서의 `state` 가 아니라 앱이 관리하는 연결(`live`)에 있다.
+      var liveEntry = (state.mcpLive || []).filter(function (l) { return l && l.name === srv.name; })[0];
+      var isConnected = srv.state === "connected" || (liveEntry && (liveEntry.state === "ready" || liveEntry.state === "connected"));
       var stateBadgeText = srv.enabled
-        ? (srv.state === "connected" ? (ko ? "연결됨" : "connected") : (ko ? "활성" : "enabled"))
+        ? (isConnected ? (ko ? "연결됨" : "connected") : (ko ? "활성" : "enabled"))
         : (ko ? "비활성" : "disabled");
       trow.appendChild(el("span", { class: "connect-desktop-badge" + (srv.enabled ? "" : " is-muted") }, stateBadgeText));
       info.appendChild(trow);
@@ -4199,6 +4202,8 @@
           state.lastUsageMetrics = obj.value || obj;
           setTimeout(function () { attachSpeedBadgeToLastAssistant(state.lastUsageMetrics); }, 60);
         } else if (obj && obj.type === "streamEnd") {
+          // 실행이 끝났으면 화면을 제어하는 쪽은 없다 — Esc·중지로 끝나 `desktopSession:false` 를 못 받았어도 표시를 끈다(plan/41 Q-34).
+          setDesktopSession(false);
           setRunningIndicator((state.pendingQueue || []).length > 0);
           setTimeout(enhanceRegenButtons, 0);
           if (state.lastUsageMetrics) {

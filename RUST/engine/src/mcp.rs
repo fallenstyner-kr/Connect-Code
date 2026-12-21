@@ -1427,6 +1427,19 @@ fn unresolved_placeholder_hint(cfg: &McpServerConfig) -> String {
     )
 }
 
+/// 서버 설정의 명령·인자·주소·환경 변수·헤더 값에 있는 `${VAR}`·`${VAR:-기본값}`·`${WORKSPACE_ROOT}` 를 푼다.
+/// 풀지 못한 변수는 글자 그대로 남는다(`unresolved_placeholder_hint` 가 사유에 알린다). 승인 지문은 원문으로 만든다.
+pub(crate) fn expand_server_placeholders(cfg: &McpServerConfig, workspace: &Path) -> McpServerConfig {
+    let ex = |text: &str| crate::claude_compat::expand_placeholders(text, None, workspace);
+    let mut out = cfg.clone();
+    out.command = ex(&cfg.command);
+    out.url = ex(&cfg.url);
+    out.args = cfg.args.iter().map(|a| ex(a)).collect();
+    out.env = cfg.env.iter().map(|(k, v)| (k.clone(), ex(v))).collect();
+    out.headers = cfg.headers.iter().map(|(k, v)| (k.clone(), ex(v))).collect();
+    out
+}
+
 /// 서버 상태.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpState {
@@ -1482,6 +1495,9 @@ impl McpLifecycle {
     /// `connect` 와 같고, `stop` 이 켜지면 서버의 응답을 기다리는 요청을 깨운다.
     pub fn connect_abortable(&mut self, cfg: &McpServerConfig, cwd: &Path, stop: &std::sync::atomic::AtomicBool) -> Result<(), McpError> {
         let result = self.connect_inner(cfg, cwd, stop);
+        // 안내는 푼 뒤의 설정으로 만든다 — 원문으로 만들면 이미 풀린 변수도 "설정되어 있지 않다" 고 알린다.
+        let expanded = expand_server_placeholders(cfg, cwd);
+        let cfg = &expanded;
         // 풀지 못한 `${NAME}` 이 남아 있으면(환경 변수 없음) 연결 실패의 흔한 원인이다 — 사유에 알려 준다(plan/16 SM-16).
         let formatted = match result {
             Err(McpError::Transport(msg)) => Err(McpError::Transport(format!("{msg}{}", unresolved_placeholder_hint(cfg)))),
@@ -1500,6 +1516,9 @@ impl McpLifecycle {
     }
 
     fn connect_inner(&mut self, cfg: &McpServerConfig, cwd: &Path, stop: &std::sync::atomic::AtomicBool) -> Result<(), McpError> {
+        // `config.json` 의 서버는 `${VAR}`·`${WORKSPACE_ROOT}` 가 글자 그대로 남아 있다 — 띄우기 직전에 푼다(plan/41 Q-21).
+        let expanded = expand_server_placeholders(cfg, cwd);
+        let cfg = &expanded;
         self.state = McpState::Connecting;
         self.error = None;
         let transport: Box<dyn Transport> = match cfg.transport.as_str() {
@@ -4848,6 +4867,34 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let long = json!({ "isError": true, "content": [{ "type": "text", "text": "가".repeat(3000) }] });
         let cut = error_text_of(&long);
         assert!(cut.len() <= 2048 + 4 && cut.ends_with('…'), "{}", cut.len());
+    }
+
+    #[test]
+    fn q21_config_json_servers_get_their_placeholders_expanded_before_launch() {
+        std::env::set_var("Q21_HOST_VAR", "from-env");
+        let cfg = McpServerConfig {
+            name: "s".into(),
+            command: "${Q21_HOST_VAR}-bin".into(),
+            args: vec!["${WORKSPACE_ROOT}/srv.js".into(), "${Q21_MISSING:-dflt}".into(), "${Q21_NOT_SET}".into()],
+            env: vec![("TOKEN".into(), "t-${Q21_HOST_VAR}".into())],
+            headers: vec![("Authorization".into(), "Bearer ${Q21_HOST_VAR}".into())],
+            url: "http://127.0.0.1:1/${Q21_HOST_VAR}".into(),
+            ..Default::default()
+        };
+        let ws = Path::new("C:/work/space");
+        let out = expand_server_placeholders(&cfg, ws);
+        assert_eq!(out.command, "from-env-bin");
+        assert_eq!(out.args[0], format!("{}/srv.js", ws.to_string_lossy()));
+        assert_eq!(out.args[1], "dflt");
+        assert_eq!(out.args[2], "${Q21_NOT_SET}", "unset variables stay as written so the hint can name them");
+        assert_eq!(out.env[0].1, "t-from-env");
+        assert_eq!(out.headers[0].1, "Bearer from-env");
+        assert_eq!(out.url, "http://127.0.0.1:1/from-env");
+        assert_eq!(cfg.command, "${Q21_HOST_VAR}-bin", "the original (used for the approval fingerprint) is untouched");
+        // 연결 실패 안내는 푼 뒤의 설정으로 만든다 — 풀린 변수는 빠지고 못 푼 것만 이름이 나온다.
+        let hint = unresolved_placeholder_hint(&out);
+        assert!(hint.contains("Q21_NOT_SET") && !hint.contains("Q21_HOST_VAR"), "{hint}");
+        std::env::remove_var("Q21_HOST_VAR");
     }
 
     #[test]

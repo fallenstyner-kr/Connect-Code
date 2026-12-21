@@ -62,11 +62,17 @@ impl PermissionMode {
 impl std::str::FromStr for PermissionMode {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "readOnly" => Ok(PermissionMode::ReadOnly),
-            "workspaceWrite" => Ok(PermissionMode::WorkspaceWrite),
-            "dangerFullAccess" => Ok(PermissionMode::DangerFullAccess),
-            other => Err(format!("unknown permission mode: {other}")),
+        // 손으로 고친 설정 파일을 위해 앞뒤 공백·대소문자는 봐준다(`"AUTO"`, `"ReadOnly"`).
+        let t = s.trim();
+        let is = |name: &str| t.eq_ignore_ascii_case(name);
+        if is("readOnly") {
+            Ok(PermissionMode::ReadOnly)
+        } else if is("workspaceWrite") {
+            Ok(PermissionMode::WorkspaceWrite)
+        } else if is("dangerFullAccess") {
+            Ok(PermissionMode::DangerFullAccess)
+        } else {
+            Err(format!("unknown permission mode: {s} (expected one of: readOnly, workspaceWrite, dangerFullAccess)"))
         }
     }
 }
@@ -107,13 +113,14 @@ impl RunMode {
 impl std::str::FromStr for RunMode {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+        // 손으로 고친 설정 파일을 위해 앞뒤 공백·대소문자는 봐준다(`"AUTO"`, `" run "`).
+        match s.trim().to_ascii_lowercase().as_str() {
             "plan" => Ok(RunMode::Plan),
             "edit" => Ok(RunMode::Edit),
             "multi-edit" => Ok(RunMode::MultiEdit),
             "run" => Ok(RunMode::Run),
             "auto" => Ok(RunMode::Auto),
-            other => Err(format!("unknown run mode: {other}")),
+            _ => Err(format!("unknown run mode: {s} (expected one of: plan, edit, multi-edit, run, auto)")),
         }
     }
 }
@@ -1868,6 +1875,20 @@ impl PortableSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 48차 BUG-003: 손으로 고친 설정(`"AUTO"`, `" run "`)을 거부하지 않고, 틀린 값이면 허용값을 알려 준다.
+    #[test]
+    fn run_and_permission_modes_parse_leniently_and_list_the_allowed_values() {
+        assert_eq!("AUTO".parse::<RunMode>(), Ok(RunMode::Auto));
+        assert_eq!(" Run ".parse::<RunMode>(), Ok(RunMode::Run));
+        assert_eq!("Multi-Edit".parse::<RunMode>(), Ok(RunMode::MultiEdit));
+        assert_eq!("READONLY".parse::<PermissionMode>(), Ok(PermissionMode::ReadOnly));
+        assert_eq!("workspacewrite".parse::<PermissionMode>(), Ok(PermissionMode::WorkspaceWrite));
+        let e = "turbo".parse::<RunMode>().unwrap_err();
+        assert!(e.contains("turbo") && e.contains("multi-edit") && e.contains("auto"), "{e}");
+        let e = "foo".parse::<PermissionMode>().unwrap_err();
+        assert!(e.contains("foo") && e.contains("workspaceWrite"), "{e}");
+    }
 
     /// B-01: 다른 폴더의 시크릿을 읽는 것만으로 그 폴더의 예전 `.connect-code/` 가 사용자 폴더로 복사되면 안 된다.
     #[test]

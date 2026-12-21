@@ -4346,3 +4346,45 @@ plan/41(v1.3.15 읽기 전용 점검, 결함 Q-01~Q-51)의 항목을 하나씩 �
 **시험.** 옛 AUTO 전제 시험을 RUN 으로 옮기고(`permissions.rs` 7개, `tools.rs` 병합 위험 확인), 네트워크 확인 시험 3건은 `run.confirmCritical: true` 명시 설정 기준으로 바꿨다. 새 시험: `auto_mode_allows_critical_sensitive_guarded_and_outside_access` · `auto_mode_still_respects_read_only_plan_and_questions` · `run_mode_does_not_ask_before_network_tools_unless_configured_to` · `run_settings_default_to_the_old_auto_contract` · `default_mode_is_run` · `only_yes_danger_full_access_and_auto_skip_the_screen_consent_question` · 데스크톱 `the_default_mode_is_run_and_an_explicit_auto_is_kept` · 통합 `auto_mode_runs_desktop_input_without_any_card`(카드 시험의 기본 모드는 RUN 으로 변경).
 
 **주의.** AUTO 에서는 `rm -rf /` 같은 `critical` 명령도 카드 없이 허용된다(사용자 결정). 이전에 `--yes` 로도 막히던 critical 은 AUTO 에서 더 이상 막히지 않는다. VS Code 확장의 TS 폴백(`PermissionPolicy.ts` 등)과 VS2022 확장은 동기화하지 않았다(Windows 는 데스크톱 호스트 브리지를 쓴다).
+
+
+## plan/41·42 후속 결함 수정 + 48차 QA 발견 수정 (2026-12-21, v1.4.0)
+
+**버전을 1.3.17 → 1.4.0 으로 올렸다**(사용자 결정 — 미적용 항목 분석·수정 묶음). 미러 파일(VS Code `package.json`·`version.ts`, VS2022 `vsixmanifest`·`AssemblyInfo.cs`×3·`ConnectCodePackage.cs`)도 같이 올렸고 VSIX 는 만들지 않았다. `dist` 는 `build.ps1 -Target desktop` 으로 다시 빌드했다(`ConnectCode-Desktop-Setup-1.4.0.exe`).
+
+plan/41 중 v1.3.16 에서 적용하지 않은 항목과 plan/42 의 부작용(48차 자율 블랙박스 BUG-001~010)을 코드로 다시 확인해 **실제 결함인 것만** 고쳤다. 새 의존성 없음.
+
+**48차 발견 수정.**
+- **BUG-003** `config.rs`: `RunMode`·`PermissionMode` 의 `from_str` 가 공백·대소문자를 허용하고(`"AUTO"` → auto) 오류에 허용값 목록을 적는다. 데스크톱 `main.rs::configured_mode` 도 같은 파서를 써서 화면의 모드 표시가 엔진이 실제로 돌리는 값과 같다.
+- **BUG-005** `permissions.rs::is_destructive_git_only` 신설 — `git push --force`·`reset --hard` 만 있는 명령 카드의 사유가 "삭제 명령" 이 아니라 "되돌리기 어려운 git 작업" 으로 나온다.
+- **BUG-006** `overlay.js`: `run.confirmCritical` 을 설정 편집기에 노출, 데스크톱 설정 설명(`desktop.enabled`·`askBefore`·`approvalTimeoutMs`)이 AUTO 에서는 묻지 않음을 말한다. 데스크톱 `save_settings`·`import_settings_json` 이 최상위 `run` 섹션을 받는다(이전에는 저장 거부).
+- **BUG-002** AUTO 경고 문구(`webview_state.rs`·`webview/index.html`·`i18n/{ko,en}.json`·`overlay.js`)에 "작업 폴더 밖의 변경은 되돌리기로 복구되지 않을 수 있습니다" 를 덧붙였다.
+- **BUG-007** `agent.rs`: 비대화형 거절 시 모델에 주는 안내에 `--yes`/AUTO/대화형 세션을 적고, `tool-error` 의 사용자용 메시지를 현재 언어로 낸다.
+- **BUG-001** 기존 `mode:auto` 사용자의 일회성 알림은 만들지 않았다 — GUI 는 AUTO 경고 배너가 상시 보이고 CLI 도 AUTO 경고를 낸다. BUG-004·008·009·010 은 화면 정리 성격이라 이번에 건드리지 않았다.
+
+**plan/41 항목.**
+- **Q-15** `desktop/report.rs::not_sent_result_after` 신설, `agent.rs` — 둘째 이후 묶음에서 승인 거부·시간 초과가 나면 `ran:0` 으로 보고하던 것을 이미 보낸 단계 수(`ran: from`)와 "새 스크린샷을 찍고 이어가라" 안내로 보고한다.
+- **Q-10** 데스크톱 `main.rs`: 창 닫기 확인 상자(저장 안 한 파일·실행 중 작업)가 이벤트 루프를 붙잡던 것을 별도 스레드로 옮기고 모두 "예" 면 `Cmd::Exit` 로 닫는다(중복 상자 방지 `CLOSE_DIALOG_OPEN`).
+- **Q-37** `desktop/runner.rs::note_unknown_integrity` — 권한 수준을 못 읽은 창에 `type`·`press` 가 갈 때도 마우스와 같이 한 번 알린다(묶음 시작 때 고정된 대상 포함).
+- **Q-49** `tools/difftool`: `controlFileWrites` 경로가 격리 폴더 밖(절대·`..`)을 가리키면 시나리오를 거부한다(`is_contained_relative`).
+- **Q-46** `overlay_enhancements.js`: MCP 카드 배지가 실시간 상태(`mcpLive`)의 ready/connected 도 반영.
+- **Q-47** `webview/main.js::readAttachments` — 첨부 여러 개 중 하나를 못 읽어도 나머지는 붙이고 실패한 것만 경고(`Promise.allSettled`).
+
+**이번에 추가로 분석해 고친 것(plan/41 후속).**
+- **Q-21** `mcp.rs::expand_server_placeholders` 신설 — `config.json` 의 MCP 서버가 `${VAR}`·`${VAR:-기본값}`·`${WORKSPACE_ROOT}` 를 풀지 않고 글자 그대로 띄우던 것(연결 실패 안내는 "환경 변수가 없다"고 하면서 풀지는 않았다)을 `connect_inner` 에서 명령·인자·주소·환경 변수·헤더에 푼다. 승인 지문은 원문으로 만들어 그대로다. 스킬 MCP(`p15_mcp_skill.rs`)는 `env`/`headers` 만 풀던 것을 `command`·`args`·`url`·`cwd` 까지 푼다(`expand_one`, `stdio_cwd`).
+- **Q-27** `mcp_brain.rs::note_body` — "+ 새 노트" 가 채워 둔 빈 제목 줄(`# `)이 `starts_with("# ")` 검사에 걸려 입력한 제목이 본문에 반영되지 않던 것. 빈 제목 줄은 걷어 내고 제목을 붙인다. (①비-vault 노트 제목 변경 = 다른 이름으로 저장이라는 설계라 삭제를 더하지 않았고, ③ `sanitize_name` 의 앞 점 제거는 노트 이름에 영향이 없어 그대로 둔다.)
+- **Q-34** `overlay_enhancements.js`: 중지로 끝나 `desktopSession:false` 를 못 받아도 `streamEnd` 에서 "화면 제어 중" 표시를 끈다.
+- **Q-35** `desktop_control.rs::EscHook::start`: 2초 시간 초과 직전에 스레드가 "준비됨" 을 보낸 경우 전역 키보드 훅 스레드가 남던 경합 — 보낸 응답을 거두어 끝낸다(경합이라 단위 시험 없음).
+- **Q-50** `installer/src/main.rs`: 설치 정보가 깨졌을 때 잠금 검사 목록에 `Uninstall.exe` 가 빠져 일부만 지운 채 실패할 수 있던 것 — 검사와 삭제가 같은 `KNOWN_APP_FILES` 를 쓴다. (비ASCII `InstallLocation` 이면 레지스트리 키를 지우는 동작은 `reg.exe` 출력 코드 페이지 때문에 비교할 수 없어 종전부터 의도한 것이라 그대로 둔다.)
+- **Q-36** 은 결함이 아니다 — 승인 카드 위에서 Esc 를 누르면 카드가 거부하고 전역 Esc 가 실행을 멈추는데, 둘 다 아무것도 보내지 않는 안전한 쪽이라 바꾸지 않았다.
+
+- **설정 검증·안내 보정**: `schema.rs` 가 `mode`·`permissionMode` 를 읽는 쪽처럼 대소문자·공백을 받아들인다(이전에는 `"AUTO"` 가 동작은 하는데 "설정 경고" 가 떴다). MCP 연결 실패 안내(`unresolved_placeholder_hint`)는 푼 뒤의 설정으로 만든다 — 원문으로 만들면 이미 풀린 변수도 "설정되어 있지 않다" 고 알렸다. 둘 다 `dist/connect-engine.exe` 로 확인했다.
+
+**48차 화면 항목.**
+- **BUG-008** `webview.rs::server_error_status` — `provider 5xx` 오류를 "모델 서버가 오류(HTTP 500)를 돌려줬습니다…" 로 현재 언어로 먼저 알리고 원문은 괄호로 남긴다. 이어가기 카드의 "멈춘 이유: error" 는 `continue.error` 문구로.
+- **BUG-009** `main.js`·`main.css`: 첫 글이 오기 전 빈 말풍선에 1.2초 뒤 "모델의 응답을 기다리는 중…" 을 보인다(`body.is-running`, `--cc-waiting-text`).
+- **BUG-004** `overlay_enhancements.js`: 설정 오류 배너의 긴 경로가 줄바꿈되어 버튼과 겹치지 않는다. **BUG-010**(480px 가로 스크롤)은 원인 요소를 화면에서 확인하지 못해 건드리지 않았다.
+
+**시험.** 이번 묶음의 새 시험은 아래 6건에 `q21`×2(mcp·p15)·`q27`·`q50`·`describe_stop_…server_error…` 와 Q-34 소스 검사를 더한 것이다. 이전 묶음의 새 시험 6건: `config::run_and_permission_modes_parse_leniently_and_list_the_allowed_values`·`permissions::a_force_push_card_is_not_labelled_as_a_delete_command`·`report::a_denial_after_an_earlier_round_reports_what_already_ran`·`runner::keystrokes_into_a_window_with_unknown_integrity_say_so_too`·difftool `control_file_paths_must_stay_inside_the_isolated_folder`·데스크톱 `save_settings_persists_the_desktop_and_ui_sections`(확장). `cargo test --workspace --no-fail-fast`: 엔진 lib 1868/1868(앞서 전체 병렬 실행에서 한 번 실패한 MCP 시험 2건도 이번엔 통과), 데스크톱 209, desktop_control 14, qa4_cli 6, silence 5, 하네스 15, difftool 포함 나머지 통과. **MCP 시험 2건(`mcp_host::...states_are_published...`·`mcp::...a_configured_per_server_timeout...`)은 전체 병렬 실행의 부하에서 가끔 시간이 어긋나며 단독 실행에서는 통과한다.** `dist/connect-harness.exe`(편집 모드 설정·`stub://`)는 **58/58**.
+
+**적용하지 않은 것(사유).** Q-03·Q-04·Q-05·Q-38(v1.3.16 에서 결함 아님 확인) · Q-26(PARALLEL 배지 — 38곳의 `break 'outer` 를 구조부터 바꿔야 해서 보류) · Q-28~32·Q-51(C#/IDE — 요청 때만 빌드·검증) · `RUST/vs2022/` 삭제(승인 대기) · Q-41·Q-45(기능·정리 결정) · Q-12·Q-22·Q-09(설계 변경 필요). (Q-21·27·34·35·36·50 은 위에서 분석을 마쳤다.) 화면 변경(BUG-004·008·009)은 하네스 58/58 로만 확인했고 실제 창에서의 모양은 보지 못했다.

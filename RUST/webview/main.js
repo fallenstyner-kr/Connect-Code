@@ -584,6 +584,9 @@
     input.disabled = false;
     stopButton.classList.toggle("is-visible", value);
     statusBar.classList.toggle("is-active", value);
+    // 첫 글이 오기 전의 빈 말풍선에 "기다리는 중" 을 보인다 (48차 BUG-009) — CSS 가 `body.is-running` 일 때만, 1.2 초 뒤에 그린다.
+    document.body.classList.toggle("is-running", value);
+    if (value) document.documentElement.style.setProperty("--cc-waiting-text", JSON.stringify(tt("status.waitingForModel", "Waiting for the model…")));
     sendButton.classList.toggle("queue-mode", value);
     input.setAttribute("placeholder", value ? tt("placeholder.running", "Add follow-up instructions while the task is running...") : t("placeholder.input"));
     // 실행 중일 때만 의미가 있는 선택이다 (49회차 QA). 데스크톱도 같은 조건이다.
@@ -2044,6 +2047,9 @@
       case "provider_error":
         // 이 실행(마지막 묶음)의 provider 실패만 근거로 쓴다 — 앞 실행의 429 를 다음 실행의 끝 안내에 끌어오지 않는다.
         return providerStopReason(lastProviderFailure && lastProviderFailure.sequence === outputSequenceEl ? lastProviderFailure : null, t);
+      // 엔진의 일반 오류 종료 — 원문 "Stop reason: error" 대신 위의 오류 카드를 보라고 알린다 (48차 BUG-008).
+      case "error":
+        return tt("continue.error", "Stopped by an error. See the message above, then continue.");
       case "tool_error":
         return tt("continue.toolError", "Task failed: tool execution error. Continue after reviewing the tool output.");
       case "permission_denied":
@@ -4543,10 +4549,24 @@
       appendInputWarning("Voice input could not start in this webview.");
     }
   });
+  // plan/41 Q-47: 파일 하나가 읽히지 않아도 나머지 첨부는 살리고, 못 읽은 파일만 알린다
+  // (예전에는 하나만 실패해도 전체 첨부가 소리 없이 사라졌다).
+  async function readAttachments(files) {
+    const settled = await Promise.allSettled(files.map(readFile));
+    const loaded = [];
+    settled.forEach((result, index) => {
+      if (result.status === "fulfilled" && result.value) {
+        loaded.push(result.value);
+      } else {
+        appendInputWarning(`Could not read attachment: ${(files[index] && files[index].name) || "(unnamed)"}`);
+      }
+    });
+    return loaded;
+  }
   attachButton.addEventListener("click", () => fileInput.click());
   fileInput.addEventListener("change", async () => {
     const files = Array.from(fileInput.files || []);
-    const loaded = await Promise.all(files.map(readFile)).catch(() => []);
+    const loaded = await readAttachments(files);
     pendingFiles.push(...loaded);
     fileInput.value = "";
     renderAttachments();
@@ -4563,7 +4583,7 @@
       return;
     }
     event.preventDefault();
-    const loaded = await Promise.all(clipboardFiles.map(readFile)).catch(() => []);
+    const loaded = await readAttachments(clipboardFiles);
     pendingFiles.push(...loaded);
     renderAttachments();
   });

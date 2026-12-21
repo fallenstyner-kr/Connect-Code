@@ -40,7 +40,7 @@
           save: "저장", cancel: "취소", close: "닫기", saving: "저장하는 중…",
           saved: "저장했습니다.", rejected: "저장하지 못한 항목: ",
           restart: "작업 폴더를 변경하면 선택·저장 즉시 적용됩니다.",
-          modeAuto: "RUN: 일반 파일 변경·명령·네트워크는 묻지 않고 진행(삭제 · 민감 파일 · 작업공간 밖 읽기/쓰기 · 위험 명령은 확인). AUTO ⚠: 이것들까지 포함해 모든 권한(화면 제어 포함)을 묻지 않고 진행합니다.",
+          modeAuto: "RUN: 일반 파일 변경·명령·네트워크는 묻지 않고 진행(삭제 · 민감 파일 · 작업공간 밖 읽기/쓰기 · 위험 명령은 확인). AUTO ⚠: 이것들까지 포함해 모든 권한(화면 제어 포함)을 묻지 않고 진행합니다. 작업 폴더 밖의 변경은 되돌리기로 복구되지 않을 수 있습니다.",
           noHost: "호스트에 연결되어 있지 않습니다."
         }
       : {
@@ -50,7 +50,7 @@
           save: "Save", cancel: "Cancel", close: "Close", saving: "Saving…",
           saved: "Saved.", rejected: "Could not save: ",
           restart: "Workspace folder changes apply immediately when selected or saved.",
-          modeAuto: "RUN runs normal edits/commands/network without asking (deletes, sensitive files, outside-workspace reads/writes and risky commands ask). AUTO ⚠ runs EVERY permission without asking, including those and screen control.",
+          modeAuto: "RUN runs normal edits/commands/network without asking (deletes, sensitive files, outside-workspace reads/writes and risky commands ask). AUTO ⚠ runs EVERY permission without asking, including those and screen control. Changes outside the work folder may not be recoverable with Undo.",
           noHost: "Not connected to the host."
         };
   }
@@ -781,6 +781,7 @@
       { cat: "generation", key: "smartRouter.enabled", type: "boolean", title: ko ? "Smart Router 활성화" : "Enable Smart Router", desc: ko ? "프롬프트 복잡도에 따라 모델을 자동 라우팅합니다." : "Route requests by complexity.", def: false },
 
       // 3) 런타임 · 도구 제한
+      { cat: "runtime", key: "run.confirmCritical", type: "boolean", title: ko ? "RUN 에서 네트워크·MCP 도구도 확인" : "RUN: Also Confirm Network / MCP Tools", desc: ko ? "켜면 RUN 모드가 웹 요청·MCP 도구 호출 전에도 승인 카드를 띄웁니다. 끄면(기본) 삭제·민감 파일·작업 폴더 밖·위험 명령만 묻습니다. AUTO 모드에서는 적용되지 않습니다." : "When on, RUN mode also asks before web requests and MCP tool calls. Off (default): only deletions, sensitive files, paths outside the workspace and risky commands ask. Not used in AUTO mode.", def: false },
       { cat: "runtime", key: "runtime.maxIterations", type: "number", min: 1, max: 999, step: 1, title: ko ? "최대 에이전트 반복 횟수" : "Max Iterations", desc: ko ? "프롬프트 1회 실행 시 허용되는 최대 LLM-도구 루프 반복 수입니다." : "Max agent iterations per run.", def: 198 },
       { cat: "runtime", key: "runtime.autoContinueUntilComplete", type: "boolean", title: ko ? "완료될 때까지 자동 이어가기" : "Auto Continue Until Complete", desc: ko ? "중간 중단 시 목표 완료까지 자동으로 이어서 실행합니다." : "Automatically continue incomplete runs.", def: true },
       { cat: "runtime", key: "runtime.maxAutoContinues", type: "number", min: 0, max: 999, step: 1, title: ko ? "최대 자동 이어가기 횟수" : "Max Auto Continues", desc: ko ? "자동 이어가기 최대 횟수입니다." : "Maximum auto-continue rounds.", def: 99 },
@@ -890,11 +891,11 @@
       { cat: "brain", key: "skills.gstack.upgradeEnabled", type: "boolean", inert: true, title: ko ? "gstack 스킬 업그레이드 허용" : "gstack Upgrade Enabled", desc: ko ? "번들 gstack 워크플로 스킬 업그레이드 확인을 허용합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Allow gstack skill upgrades. (VS Code compatibility only — not applied in Desktop)", def: true },
 
       // 11) 데스크톱 제어 (plan_skydive) — 화면을 읽는다. 켜기 전까지 도구는 모델에 보이지 않는다.
-      { cat: "desktop", key: "desktop.enabled", type: "boolean", title: ko ? "데스크톱 제어 사용" : "Enable Desktop Control", desc: ko ? "켜면 모델이 화면을 캡처해 볼 수 있습니다(실행당 한 번 동의를 묻습니다). 화면이 서버로 전송되므로 로컬 서버를 권장합니다. Windows 전용입니다." : "Lets the model take screenshots of your screen (asks once per run). The screen is sent to the model server — a local server is recommended. Windows only.", def: false },
+      { cat: "desktop", key: "desktop.enabled", type: "boolean", title: ko ? "데스크톱 제어 사용" : "Enable Desktop Control", desc: ko ? "켜면 모델이 화면을 캡처해 볼 수 있습니다(실행당 한 번 동의를 묻습니다. 단 AUTO 모드에서는 묻지 않습니다). 화면이 서버로 전송되므로 로컬 서버를 권장합니다. Windows 전용입니다." : "Lets the model take screenshots of your screen (asks once per run, except in AUTO mode which never asks). The screen is sent to the model server — a local server is recommended. Windows only.", def: false },
       { cat: "desktop", key: "desktop.keepImages", type: "number", min: 1, max: 3, step: 1, title: ko ? "유지할 화면 이미지 수" : "Screenshots Kept in Context", desc: ko ? "대화에 이미지로 남길 최근 화면 수입니다. 늘릴수록 토큰을 더 씁니다." : "How many recent screenshots stay as images in the conversation. More costs more tokens.", def: 1 },
       { cat: "desktop", key: "desktop.maxImageEdge", type: "number", min: 768, max: 2048, step: 64, title: ko ? "화면 이미지 최대 변 (px)" : "Max Screenshot Edge (px)", desc: ko ? "모델에 보내는 화면 이미지의 긴 변 상한입니다." : "Upper bound for the long edge of the screenshot sent to the model.", def: 1440 },
-      { cat: "desktop", key: "desktop.askBefore", type: "enum", choices: ["matters", "every"], title: ko ? "입력 전에 묻는 정도" : "Ask Before Input", desc: ko ? "matters: 글자 입력, 읽을 수 없는 컨트롤의 클릭, 위험해 보이는 이름의 클릭 등 중요한 입력만 묻습니다(이름이 읽히는 일반 버튼의 중심 클릭은 묻지 않습니다). every: 이동·대기·스크롤을 뺀 거의 모든 입력 전에 묻습니다. 어느 쪽이든 묶음마다 새로 묻고, 한 번 허용했다고 기억하지 않습니다." : "matters: ask before typing, clicks on controls that cannot be read, and clicks whose name looks risky (a click on the center of a readable plain button is not asked). every: ask before nearly every input except moves, waits and scrolls. Either way each batch asks again — approvals are never remembered.", def: "matters" },
-      { cat: "desktop", key: "desktop.approvalTimeoutMs", type: "number", min: 5000, max: 120000, step: 1000, title: ko ? "입력 승인 대기 시간 (ms)" : "Input Approval Wait (ms)", desc: ko ? "이 시간 안에 답이 없으면 거부로 처리하고 아무것도 보내지 않습니다." : "If nobody answers in this time the request is denied and nothing is sent.", def: 24000 },
+      { cat: "desktop", key: "desktop.askBefore", type: "enum", choices: ["matters", "every"], title: ko ? "입력 전에 묻는 정도" : "Ask Before Input", desc: ko ? "matters: 글자 입력, 읽을 수 없는 컨트롤의 클릭, 위험해 보이는 이름의 클릭 등 중요한 입력만 묻습니다(이름이 읽히는 일반 버튼의 중심 클릭은 묻지 않습니다). every: 이동·대기·스크롤을 뺀 거의 모든 입력 전에 묻습니다. 어느 쪽이든 묶음마다 새로 묻고, 한 번 허용했다고 기억하지 않습니다. AUTO 모드에서는 어느 쪽이든 묻지 않습니다." : "matters: ask before typing, clicks on controls that cannot be read, and clicks whose name looks risky (a click on the center of a readable plain button is not asked). every: ask before nearly every input except moves, waits and scrolls. Either way each batch asks again — approvals are never remembered.", def: "matters" },
+      { cat: "desktop", key: "desktop.approvalTimeoutMs", type: "number", min: 5000, max: 120000, step: 1000, title: ko ? "입력 승인 대기 시간 (ms)" : "Input Approval Wait (ms)", desc: ko ? "이 시간 안에 답이 없으면 거부로 처리하고 아무것도 보내지 않습니다. (AUTO 모드에서는 입력 승인을 묻지 않으므로 적용되지 않습니다.)" : "If nobody answers in this time the request is denied and nothing is sent. (Not used in AUTO mode, which does not ask.)", def: 24000 },
       { cat: "desktop", key: "desktop.shareControlNames", type: "boolean", title: ko ? "컨트롤 이름을 모델에 보내기" : "Share Control Names", desc: ko ? "누른 버튼·메뉴의 이름을 모델에 알려 줍니다. 승인 카드에는 이 설정과 상관없이 이름이 보입니다. 입력 칸·비밀번호 칸의 내용은 켜도 읽지 않습니다." : "Tells the model the names of the buttons and menu items it clicked. The approval card always shows the name. Text and password field contents are never read.", def: false }
     ];
     // plan/09 D-1: 엔진이 한 곳도 읽지 않는 설정(`inert: true`)은 편집기에서 숨긴다 — 켜 두면 동작할 것처럼 보이는데

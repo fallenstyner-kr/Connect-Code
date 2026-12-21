@@ -118,6 +118,13 @@ fn run_side(
     })
 }
 
+/// 격리 폴더 안의 상대 경로인가 — 빈 값 · 절대 경로 · 드라이브 접두사 · `..` 는 아니다.
+fn is_contained_relative(rel: &str) -> bool {
+    use std::path::Component;
+    let path = Path::new(rel);
+    !rel.is_empty() && path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
 fn split_lines(s: &str) -> Vec<String> {
     s.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect()
 }
@@ -305,7 +312,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // controlFileWrites: 실행 전에 시나리오가 준 파일을 쓴다 (조종 파일 경로).
         if let Some(writes) = v["controlFileWrites"].as_array() {
             for w in writes {
-                let p = cwd.join(w["path"].as_str().unwrap_or("control.json"));
+                let rel = w["path"].as_str().unwrap_or("control.json");
+                // plan/41 Q-49: 시나리오 파일이 격리 폴더 밖(`..` · 절대 경로)에 쓰지 못하게 한다.
+                if !is_contained_relative(rel) {
+                    return Err(format!("시나리오 {name}: controlFileWrites 경로가 격리 폴더 밖을 가리킵니다 ({rel})").into());
+                }
+                let p = cwd.join(rel);
                 let content = w["content"].as_str().unwrap_or("{}");
                 std::fs::write(&p, content)?;
             }
@@ -378,6 +390,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// plan/41 Q-49: 시나리오의 `controlFileWrites` 는 격리 폴더 밖으로 나가지 못한다.
+    #[test]
+    fn control_file_paths_must_stay_inside_the_isolated_folder() {
+        assert!(is_contained_relative("control.json"));
+        assert!(is_contained_relative("data/control.json"));
+        assert!(!is_contained_relative(""));
+        assert!(!is_contained_relative("../outside.txt"));
+        assert!(!is_contained_relative("data/../../x"));
+        assert!(!is_contained_relative("/etc/passwd"));
+        assert!(!is_contained_relative("C:\\Windows\\x.txt") || cfg!(not(windows)));
+    }
 
     #[test]
     fn json_lines_compare_by_fields_not_text() {

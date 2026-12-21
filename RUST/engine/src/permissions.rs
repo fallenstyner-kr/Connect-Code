@@ -437,6 +437,24 @@ fn deletes_within(command: &str, depth: usize) -> bool {
         })
 }
 
+/// 삭제가 아니라 **위험한 git 작업만**(`git push --force` · `git reset --hard` …) 때문에 삭제 명령으로 분류됐는가 —
+/// 확인 카드의 사유를 "삭제 명령" 대신 정확히 쓰기 위한 것이다(48차 BUG-005).
+pub fn is_destructive_git_only(command: &str) -> bool {
+    let stripped = strip_quoted_literals(command).to_lowercase();
+    if DELETE_CALLS.iter().any(|c| stripped.contains(c))
+        || command_words(&stripped).any(|(word, at_start)| at_start && DELETE_WORDS.contains(&word))
+    {
+        return false;
+    }
+    crate::shell_parse::segments(command).iter().any(|seg| {
+        let words: Vec<&str> = seg.tokens.iter().map(|t| t.text.as_str()).collect();
+        is_destructive_git_segment(&words)
+    }) && !crate::shell_parse::segments(command).iter().any(|seg| {
+        let at = crate::shell_parse::command_index(&seg.tokens);
+        seg.tokens.get(at).is_some_and(|c| names_delete_cmdlet(c) || crate::shell_parse::program_name(c).is_some_and(|n| DELETE_WORDS.contains(&n.as_str())))
+    })
+}
+
 /// 이 단계의 글자만 본다 (따옴표 안 글은 제외).
 fn deletes_here(command: &str) -> bool {
     let stripped = strip_quoted_literals(command).to_lowercase();
@@ -778,7 +796,11 @@ pub fn confirmation_reason_within(
         "execute" => {
             let cmd = input["command"].as_str().unwrap_or("");
             if is_delete_command(cmd) {
-                Some(pick("삭제 명령", "delete command"))
+                if is_destructive_git_only(cmd) {
+                    Some(pick("되돌리기 어려운 git 작업(강제 push · reset --hard 등)", "hard-to-undo git operation (force push, reset --hard, …)"))
+                } else {
+                    Some(pick("삭제 명령", "delete command"))
+                }
             } else if bash_touches_outside(cmd, cwd) {
                 Some(pick("작업공간 밖 경로에 쓰는 명령", "command that writes outside the workspace"))
             } else if has_dynamic_shell_obfuscation(cmd) {
@@ -2163,6 +2185,20 @@ mod qa35_run_mode_tests {
     }
 
     /// plan/42 D-1: 기본 실행 모드는 RUN 이다.
+    #[test]
+    fn a_force_push_card_is_not_labelled_as_a_delete_command() {
+        let cwd = std::env::temp_dir();
+        let reason = |cmd: &str| confirmation_reason("execute", &json!({ "command": cmd }), &cwd).unwrap_or("");
+        let delete = pick("삭제 명령", "delete command");
+        assert_eq!(reason("Remove-Item x.txt"), delete);
+        assert_eq!(reason("rm -rf build"), delete);
+        assert_ne!(reason("git push --force origin main"), delete, "force push 는 삭제가 아니다");
+        assert_ne!(reason("git reset --hard HEAD~1"), delete);
+        assert!(!reason("git push --force origin main").is_empty(), "그래도 확인은 한다");
+        // 삭제와 git 이 함께 있으면 삭제 사유를 앞세운다.
+        assert_eq!(reason("rm a.txt; git push --force"), delete);
+    }
+
     #[test]
     fn default_mode_is_run() {
         assert_eq!(crate::config::Settings::default().mode, RunMode::Run);

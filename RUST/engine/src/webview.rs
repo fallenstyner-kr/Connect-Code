@@ -682,6 +682,15 @@ fn http_status_hint(err: &str, is_en: bool) -> &'static str {
     }
 }
 
+/// `provider 500 Internal Server Error: …` 처럼 모델 서버가 5xx 를 돌려준 오류의 상태 코드.
+fn server_error_status(err: &str) -> Option<u16> {
+    let rest = err.to_lowercase();
+    let at = rest.find("provider ")? + "provider ".len();
+    let digits: String = rest[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let code: u16 = digits.parse().ok()?;
+    (digits.len() == 3 && (500..600).contains(&code)).then_some(code)
+}
+
 /// 원본 `describeRunStop` 의 핵심 — 설정 오류와 연결 오류를 가른다.
 fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language) -> Option<String> {
     let err = last_error.unwrap_or("");
@@ -740,6 +749,16 @@ fn describe_run_stop(stop_reason: &str, last_error: Option<&str>, lang: Language
             ("사용자가 실행을 중지했습니다.", "")
         }
     } else if stop_reason == "error" {
+        // 서버가 5xx 를 돌려줬다 — 영어 원문만 보이지 않게 현재 언어로 먼저 알리고 원문은 괄호로 남긴다(48차 BUG-008).
+        if let Some(status) = server_error_status(err) {
+            let lead = if is_en {
+                format!("The model server returned an error (HTTP {status}). Check the server log, then continue.")
+            } else {
+                format!("모델 서버가 오류(HTTP {status})를 돌려줬습니다. 서버 로그를 확인한 뒤 이어서 진행하세요.")
+            };
+            let hint = http_status_hint(err, is_en);
+            return Some(if hint.is_empty() { format!("{lead}\n({err})") } else { format!("{lead}\n{hint}\n({err})") });
+        }
         (
             if err.is_empty() {
                 if is_en { "An error occurred during the run." } else { "실행 중 오류가 발생했습니다." }
@@ -1149,6 +1168,19 @@ mod tests {
         assert!(d("provider 503 Service Unavailable: x").contains("바빴"));
         // 토큰 수 속 숫자(40413)나 다른 상태(400)에는 안내를 붙이지 않는다.
         assert_eq!(d("provider 400 Bad Request: 40413 tokens"), "provider 400 Bad Request: 40413 tokens");
+    }
+
+    #[test]
+    fn describe_stop_explains_a_server_error_in_the_ui_language_and_keeps_the_original() {
+        let ko = describe_run_stop("error", Some("provider 500 Internal Server Error: boom"), Language::Ko).unwrap();
+        assert!(ko.starts_with("모델 서버가 오류(HTTP 500)"), "{ko}");
+        assert!(ko.ends_with("(provider 500 Internal Server Error: boom)"), "{ko}");
+        let en = describe_run_stop("error", Some("provider 502 Bad Gateway: x"), Language::En).unwrap();
+        assert!(en.starts_with("The model server returned an error (HTTP 502)"), "{en}");
+        // 400 번대는 그대로 둔다(기존 시험) — 5xx 만 바꾼다.
+        assert_eq!(server_error_status("provider 400 Bad Request: x"), None);
+        assert_eq!(server_error_status("provider 5000 x"), None);
+        assert_eq!(server_error_status("no status here"), None);
     }
 
     #[test]

@@ -1938,3 +1938,13 @@ body.vscode-light span[style="color:#f2b84b"] { color: #8a4b00 !important; }
 .md-table th, .md-table td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; vertical-align: top; }
 .md-table th { background: var(--panel-2); font-weight: 600; }
 .md-table tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--panel-2) 45%, transparent); }
+
+/* 첫 글이 오기 전 빈 말풍선 — 서버가 느리거나 꺼져 있어도 멈춘 것처럼 보이지 않게 한다 (48차 BUG-009). 1.2 초 뒤에 나타난다. */
+body.is-running #chat > article.msg:last-child .output-sequence:empty::before {
+  content: var(--cc-waiting-text, "…");
+  color: var(--muted, #8a8f98);
+  font-style: italic;
+  opacity: 0;
+  animation: cc-waiting-in 0s linear 1.2s forwards;
+}
+@keyframes cc-waiting-in { to { opacity: 1; } }

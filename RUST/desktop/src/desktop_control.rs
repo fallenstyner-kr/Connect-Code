@@ -147,6 +147,12 @@ impl EscHook {
             Ok(Some(thread_id)) => Some(EscHook { thread_id, stopped, join: Some(join) }),
             _ => {
                 stopped.store(true, Ordering::SeqCst);
+                // 시간 초과 직전에 스레드가 "준비됨" 을 보내고 `stopped` 를 보기 전이었다면, 스레드는 이미 훅을 걸고 메시지 루프에 있다 —
+                // 아무도 끝내 주지 않으면 전역 키보드 훅이 호스트가 사는 동안 남는다. 보낸 응답이 있으면 거두어 끝낸다(plan/41 Q-35).
+                if let Ok(Some(thread_id)) = ready_rx.try_recv() {
+                    platform::quit_thread(thread_id);
+                    let _ = join.join();
+                }
                 None
             }
         }

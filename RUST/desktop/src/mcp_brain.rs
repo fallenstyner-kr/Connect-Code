@@ -841,12 +841,7 @@ pub fn brain_save_note(
     // RD5-1(실행 QA 5차 2026-12-03): 머리말(`---` YAML frontmatter)로 시작하는 노트 앞에
     // `# 제목` 을 붙이면 `---` 가 첫 줄이 아니게 되어 Obsidian 등이 머리말로 읽지 않는다 —
     // 저장할 때마다 태그·속성이 본문 글자로 바뀌었다. 머리말이 있으면 손대지 않는다.
-    let has_frontmatter = starts_with_frontmatter(content);
-    let body = if !has_frontmatter && !title.trim().is_empty() && !content.trim_start().starts_with("# ") {
-        format!("# {}\n\n{}\n", title.trim(), content.trim_end())
-    } else {
-        content.to_string()
-    };
+    let body = note_body(title, content);
     connect_engine::storage::atomic_write(&target, body.as_bytes()).map_err(|e| tr!("노트 저장 실패: {e}", "Could not save the note: {e}"))?;
     let clean_target = crate::workspace_ops::strip_verbatim_prefix(&target);
     Ok(json!({
@@ -854,6 +849,26 @@ pub fn brain_save_note(
         "relPath": filename.replace('\\', "/"),
         "path": clean_target.to_string_lossy(),
     }))
+}
+
+/// 저장할 노트 본문 — 머리말이 있으면 그대로, 없으면 제목을 `# 제목` 으로 앞에 붙인다.
+/// 화면의 "+ 새 노트" 가 채워 두는 빈 제목 줄(`# `)은 제목이 없는 것으로 보고 걷어 낸다 —
+/// 남겨 두면 `starts_with("# ")` 때문에 입력한 제목이 본문에 반영되지 않았다(plan/41 Q-27).
+fn note_body(title: &str, content: &str) -> String {
+    if starts_with_frontmatter(content) {
+        return content.to_string();
+    }
+    let trimmed = content.trim_start();
+    let content = match trimmed.split_once('\n') {
+        Some((first, rest)) if first.trim() == "#" => rest.trim_start_matches(['\r', '\n']),
+        None if trimmed.trim() == "#" => "",
+        _ => content,
+    };
+    if !title.trim().is_empty() && !content.trim_start().starts_with("# ") {
+        format!("# {}\n\n{}\n", title.trim(), content.trim_end())
+    } else {
+        content.to_string()
+    }
 }
 
 /// 내용이 YAML 머리말(`---` 줄)로 시작하는가 — BOM · 앞 공백은 건너뛴다.
@@ -1195,6 +1210,20 @@ mod tests {
         // 정상 저장은 그대로 된다.
         assert!(brain_save_note(cfg_s, ws_s, "ok-note.md", "제목", "본문").is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q27_the_empty_heading_of_a_new_note_does_not_swallow_the_typed_title() {
+        // "+ 새 노트" 가 본문을 `# \n\n` 로 채워 둔다 — 제목을 입력해도 빈 제목 줄이 그대로 저장되던 것.
+        assert_eq!(note_body("My Note", "# \n\nhello"), "# My Note\n\nhello\n");
+        assert_eq!(note_body("My Note", "# \n\n"), "# My Note\n\n\n");
+        assert_eq!(note_body("My Note", "#"), "# My Note\n\n\n");
+        // 쓴 제목 줄·머리말은 손대지 않는다.
+        assert_eq!(note_body("My Note", "# Own\n\nx"), "# Own\n\nx");
+        assert_eq!(note_body("My Note", "---\ntags: a\n---\nx"), "---\ntags: a\n---\nx");
+        assert_eq!(note_body("", "plain"), "plain");
+        // 제목이 없으면 빈 제목 줄만 걷어 낸다.
+        assert_eq!(note_body("", "# \n\nbody"), "body");
     }
 
     #[test]

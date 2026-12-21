@@ -141,6 +141,27 @@ pub fn not_sent_result(batch: &Batch, stopped: &str, detail: String) -> Value {
     })
 }
 
+/// 앞 라운드에서 이미 `from` 단계를 보낸 뒤, 다음 라운드의 승인이 거부되거나 시간 초과된 결과(plan/41 Q-15).
+/// 처음부터 거부된 것(`from == 0`)과 달리 **앞 단계는 실제로 실행됐다** — `ran: 0`·`screenChanged: false` 로
+/// 말하면 모델이 아무 일도 없었다고 믿고 같은 클릭·입력을 되풀이한다. 입력한 글자는 길이만 싣는다.
+pub fn not_sent_result_after(batch: &Batch, from: usize, stopped: &str, detail: String, changed: bool, notes: &[String]) -> Value {
+    if from == 0 {
+        return not_sent_result(batch, stopped, detail);
+    }
+    json!({
+        "ok": false,
+        "ran": from,
+        "of": batch.steps.len(),
+        "stopped": stopped,
+        "detail": format!(
+            "{detail} Steps 1-{from} had already been sent in earlier rounds of this batch; the rest was not sent. Take a new screenshot before continuing."
+        ),
+        "screenChanged": changed,
+        "typed": typed_lengths(batch, 0, from),
+        "notes": notes,
+    })
+}
+
 /// 사람이 읽는 한 줄 요약(도구 카드 제목 옆) — UI 언어를 따른다.
 pub fn summary(report: &RunReport) -> String {
     use crate::i18n::tr;
@@ -261,5 +282,25 @@ mod tests {
         assert_eq!(v["ran"], 0);
         assert_eq!(v["screenChanged"], false);
         assert_eq!(v["stopped"], "denied");
+    }
+
+    /// plan/41 Q-15: 앞 라운드가 이미 실행된 뒤의 거부는 "아무것도 보내지 않았다"가 아니다.
+    #[test]
+    fn a_denial_after_an_earlier_round_reports_what_already_ran() {
+        let b = batch(json!({ "steps": [
+            { "action": "click", "x": 10, "y": 10, "effect": "none" },
+            { "action": "type", "text": "비밀번호", "effect": "none" },
+            { "action": "type", "text": "abc", "effect": "none" },
+        ] }));
+        let v = not_sent_result_after(&b, 2, "denied", "The user declined.".into(), true, &["note".to_string()]);
+        assert_eq!(v["ran"], 2);
+        assert_eq!(v["screenChanged"], true);
+        assert_eq!(v["typed"], json!([{ "step": 2, "chars": 4 }]), "입력한 글자는 길이만");
+        assert!(v["detail"].as_str().unwrap().contains("Steps 1-2 had already been sent"));
+        assert!(!v.to_string().contains("비밀번호"));
+        // 처음부터 거부된 묶음은 예전 그대로다.
+        let first = not_sent_result_after(&b, 0, "denied", "x".into(), false, &[]);
+        assert_eq!(first["ran"], 0);
+        assert_eq!(first["typed"], json!([]));
     }
 }

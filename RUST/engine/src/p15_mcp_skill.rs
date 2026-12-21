@@ -250,6 +250,7 @@ impl SkillMcpManager {
                 .url
                 .clone()
                 .ok_or_else(|| format!("http transport requires url for skill '{skill_name}'"))?;
+            let url = expand_one(&url, cwd);
             let transport = build_http_transport(&url, &expand_pairs(&config.headers, cwd))?;
             // 스트리머블 HTTP 서버는 `initialize` 를 먼저 받아야 한다 — 핸드셰이크까지 하고 도구 목록을 얻는다.
             let client = McpClient::new(transport, std::time::Duration::from_secs(30));
@@ -268,8 +269,8 @@ impl SkillMcpManager {
         let mcp_cfg = McpServerConfig {
             name: config.name.clone(),
             transport: "stdio".into(),
-            command: cmd.clone(),
-            args: config.args.clone(),
+            command: expand_one(cmd, cwd),
+            args: config.args.iter().map(|a| expand_one(a, cwd)).collect(),
             env: expand_pairs(&config.env, cwd),
             ..Default::default()
         };
@@ -400,11 +401,17 @@ fn expand_pairs(map: &std::collections::BTreeMap<String, String>, workspace: &Pa
         .collect()
 }
 
+/// 값 하나의 `${VAR}`·`${WORKSPACE_ROOT}` 를 푼다 — 풀지 못한 변수는 그대로 둔다(plan/41 Q-21: 명령·인자·주소·cwd 도 푼다).
+fn expand_one(value: &str, workspace: &Path) -> String {
+    crate::claude_compat::expand_placeholders(value, None, workspace)
+}
+
 /// stdio 서버를 띄울 작업 폴더 — 설정의 `cwd`(상대 경로는 작업공간 기준), 없으면 작업공간.
 pub(crate) fn stdio_cwd(config: &SkillMcpConfig, workspace: &Path) -> std::path::PathBuf {
     match config.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         Some(c) => {
-            let p = Path::new(c);
+            let c = expand_one(c, workspace);
+            let p = Path::new(&c);
             if p.is_absolute() { p.to_path_buf() } else { workspace.join(p) }
         }
         None => workspace.to_path_buf(),
@@ -486,6 +493,7 @@ pub async fn start_cancellable(
             .url
             .clone()
             .ok_or_else(|| format!("http transport requires url for skill '{skill_name}'"))?;
+        let url = expand_one(&url, cwd);
         let headers = expand_pairs(&config.headers, cwd);
         // DNS 조회·SSRF 검사는 블로킹이다 — 전역 락 밖에서, 중지 신호와 경합시킨다(plan/16 SM-12).
         let prepare = tokio::task::spawn_blocking(move || build_http_transport(&url, &headers));
@@ -508,7 +516,8 @@ pub async fn start_cancellable(
             return Err(format!("stdio transport requires command for skill '{skill_name}'"));
         };
         // 프로세스 스폰 자체는 빠르다(네트워크 대기 없음) — 전역 락 밖에서 바로 한다.
-        match crate::mcp::McpStdioTransport::spawn(&cmd, &config.args, &stdio_cwd(&config, cwd), &expand_pairs(&config.env, cwd)) {
+        let (cmd_x, args_x) = (expand_one(&cmd, cwd), config.args.iter().map(|a| expand_one(a, cwd)).collect::<Vec<_>>());
+        match crate::mcp::McpStdioTransport::spawn(&cmd_x, &args_x, &stdio_cwd(&config, cwd), &expand_pairs(&config.env, cwd)) {
             Ok(t) => Box::new(t),
             Err(e) => return Err(format!("Failed to start MCP server '{cmd}': {}", e.msg())),
         }
@@ -742,6 +751,18 @@ mod tests {
             cwd: None,
             ignored_keys: Vec::new(),
         }
+    }
+
+    #[test]
+    fn q21_skill_mcp_cwd_and_values_expand_workspace_placeholders() {
+        let ws = Path::new("C:/work/space");
+        let mut c = stdio_cfg("node", &[]);
+        c.cwd = Some("${WORKSPACE_ROOT}/tools".into());
+        assert_eq!(stdio_cwd(&c, ws), Path::new(&format!("{}/tools", ws.to_string_lossy())).to_path_buf());
+        c.cwd = Some("sub".into());
+        assert_eq!(stdio_cwd(&c, ws), ws.join("sub"));
+        assert_eq!(expand_one("${WORKSPACE_ROOT}/a.js", ws), format!("{}/a.js", ws.to_string_lossy()));
+        assert_eq!(expand_one("${Q21_SKILL_UNSET}", ws), "${Q21_SKILL_UNSET}");
     }
 
     fn http_cfg(url: &str) -> SkillMcpConfig {

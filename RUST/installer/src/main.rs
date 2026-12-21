@@ -8,6 +8,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const MAGIC: &[u8; 8] = b"CCINST01";
 const MANIFEST_NAME: &str = ".connect-desktop-install.json";
+/// 설치 정보를 읽을 수 없을 때 제거 대상이 되는 알려진 앱 파일 — 잠금 검사와 삭제가 같은 목록을 쓴다(plan/41 Q-50).
+const KNOWN_APP_FILES: [&str; 3] = ["connect-desktop.exe", "connect-engine.exe", "Uninstall.exe"];
 const APP_DISPLAY_NAME: &str = "Connect Code Desktop";
 const UNINSTALL_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\ConnectCodeDesktop";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -741,7 +743,7 @@ where
         && manifest.get("registered").and_then(|v| v.as_bool()).unwrap_or(true);
 
     // 실행 중인 파일이 있으면 아무것도 지우지 않는다 — 반쪽 제거를 만들지 않는다 (BUG-025).
-    let listed = manifest_files(&dir).unwrap_or_else(|| vec!["connect-desktop.exe".into(), "connect-engine.exe".into()]);
+    let listed = manifest_files(&dir).unwrap_or_else(|| KNOWN_APP_FILES.map(String::from).to_vec());
     ensure_not_locked(
         "remove",
         listed
@@ -762,7 +764,7 @@ where
         Some(files) => files.into_iter().filter(|rel| rel != MANIFEST_NAME).collect(),
         None => {
             progress(65, "설치 정보를 읽을 수 없어 알려진 프로그램 파일만 삭제합니다...");
-            ["connect-desktop.exe", "connect-engine.exe", "Uninstall.exe"].map(String::from).to_vec()
+            KNOWN_APP_FILES.map(String::from).to_vec()
         }
     };
     for rel in &to_remove {
@@ -2111,6 +2113,13 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn q50_the_fallback_lock_check_covers_every_file_the_fallback_removes() {
+        // 설치 정보가 깨졌을 때 잠금 검사 목록에 `Uninstall.exe` 가 빠져 있으면 일부만 지운 채 실패할 수 있다.
+        assert!(super::KNOWN_APP_FILES.iter().any(|f| f.eq_ignore_ascii_case("Uninstall.exe")));
+        assert!(super::KNOWN_APP_FILES.contains(&"connect-desktop.exe") && super::KNOWN_APP_FILES.contains(&"connect-engine.exe"));
+    }
+
     /// Q-05 — 변조된 매니페스트의 `..` · 절대 경로는 업그레이드 정리 대상이 되지 않는다.
     #[test]
     fn q05_upgrade_cleanup_ignores_manifest_entries_that_leave_the_install_dir() {

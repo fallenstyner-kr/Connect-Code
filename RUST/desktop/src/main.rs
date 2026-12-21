@@ -3704,6 +3704,8 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
     let unsaved_on_close = ctx.unsaved.clone();
     let windows_on_close = ctx.unsaved_windows.clone();
     let hwnd_on_close = ctx.window_hwnd.clone();
+    // plan/41 Q-10: 닫기 확인 창은 이벤트 루프 밖 스레드에서 띄운다 — 모달 창이 떠 있는 동안에도 엔진 출력(`Cmd::Eval`)이 화면에 계속 반영된다.
+    let proxy_for_close = proxy.clone();
 
     // D-06: ControlFlow::Wait — 유휴 상태에서는 CPU 사용하지 않음.
     event_loop.run(move |event, _el, cf| {
@@ -3778,27 +3780,32 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 let mut files = unsaved_on_close.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 files.extend(windows_on_close.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+                let mut questions: Vec<String> = Vec::new();
                 if !files.is_empty() {
-                    let owner = *hwnd_on_close.lock().unwrap_or_else(|e| e.into_inner());
-                    let text = tr!("저장하지 않은 내용이 있습니다:\n{}\n\n저장하지 않고 종료할까요?", "Some changes are not saved:\n{}\n\nQuit without saving?", unsaved_list(&files));
-                    if !confirm_dialog(owner, &text) {
-                        return;
-                    }
+                    questions.push(tr!("저장하지 않은 내용이 있습니다:\n{}\n\n저장하지 않고 종료할까요?", "Some changes are not saved:\n{}\n\nQuit without saving?", unsaved_list(&files)));
                 }
                 // 작업이 도는 중이면 한 번 묻는다 — 대화는 남지만 진행 중이던 실행은 끊긴다 (35차 QA 개선).
                 if close_needs_run_confirmation(busy_on_exit.load(Ordering::SeqCst), engine_is_running(&engine_on_exit)) {
-                    let owner = *hwnd_on_close.lock().unwrap_or_else(|e| e.into_inner());
-                    let text = tr!(
-                        "작업이 실행 중입니다. 지금 종료하면 진행 중인 작업이 중단됩니다 (대화 내용은 보존됩니다).
-
-종료할까요?",
-                        "A task is still running. Quitting now stops it (the conversation is kept).
-
-Quit?"
-                    );
-                    if !confirm_dialog(owner, &text) {
-                        return;
+                    questions.push(tr!(
+                        "작업이 실행 중입니다. 지금 종료하면 진행 중인 작업이 중단됩니다 (대화 내용은 보존됩니다).\n\n종료할까요?",
+                        "A task is still running. Quitting now stops it (the conversation is kept).\n\nQuit?"
+                    ));
+                }
+                if !questions.is_empty() {
+                    static CLOSE_DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    // 이미 확인 창이 떠 있으면 같은 요청이 겹쳐 창이 쌓이지 않게 한다.
+                    if !CLOSE_DIALOG_OPEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let owner = *hwnd_on_close.lock().unwrap_or_else(|e| e.into_inner());
+                        let proxy = proxy_for_close.clone();
+                        thread::spawn(move || {
+                            let all_yes = questions.iter().all(|q| confirm_dialog(owner, q));
+                            CLOSE_DIALOG_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+                            if all_yes {
+                                let _ = proxy.send_event(Cmd::Exit);
+                            }
+                        });
                     }
+                    return;
                 }
                 // 디바운스 중인 마지막 입력 초안을 잃지 않는다 (plan/07 §3.2-3).
                 flush_input_drafts();
@@ -4630,9 +4637,11 @@ fn desktop_control_file(workspace: &str) -> std::path::PathBuf {
 
 /// 설정의 실행 모드 — 없거나 모르는 값이면 `run`.
 fn configured_mode(config_file: &str) -> String {
+    // 엔진이 읽는 규칙(`RunMode::from_str` — 공백·대소문자 허용)과 같아야 화면 표시와 실제 모드가 어긋나지 않는다.
     read_config_json(config_file)["mode"]
         .as_str()
-        .filter(|m| connect_engine::schema::OPERATION_MODES.contains(m))
+        .and_then(|m| m.parse::<connect_engine::config::RunMode>().ok())
+        .map(|m| m.as_str())
         .unwrap_or("run")
         .to_string()
 }
@@ -5303,14 +5312,8 @@ fn send_header(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) -> Vec<S
     let (models, fetch_err) = fetch_models_detailed(&ctx.engine_bin, &ctx.config_file, &ctx.workspace);
     *ctx.last_models_fetch_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     let selected = resolve_and_sync_model(&ctx.config_file, &models);
-    let cfg: Value = std::fs::read_to_string(&ctx.config_file)
-        .ok()
-        .and_then(|r| serde_json::from_str(&r).ok())
-        .unwrap_or(Value::Null);
-    let mode = cfg["mode"]
-        .as_str()
-        .filter(|m| connect_engine::schema::OPERATION_MODES.contains(m))
-        .unwrap_or("run");
+    let mode = configured_mode(&ctx.config_file);
+    let mode = mode.as_str();
     let profile = active_profile_object(&ctx.config_file);
     let think = current_think_mode(&ctx.config_file);
     let _ = eval_message(
@@ -6427,6 +6430,8 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
         // plan/41 Q-08: 설정 화면에 있는 항목(`desktop.*` 데스크톱 제어, `ui.*` 표시)도 저장된다.
         "desktop",
         "ui",
+        // 48차 BUG-006: `run.confirmCritical`(RUN 의 네트워크·MCP 확인)도 설정 화면에서 저장된다.
+        "run",
     ];
     for sec in ALLOWED_SECTIONS {
         if let Some(val) = incoming.get(*sec) {
@@ -6885,7 +6890,7 @@ fn import_settings_json(
             "ambiguityGate", "contextWindow", "contextStore", "toolOutput", "retry",
             "compaction", "outputVisibility", "goal", "plan", "planFirst", "backgroundTasks",
             "parallelAgents", "multiEdit", "hooks", "integrations", "secondBrain", "skills", "tools",
-            "undo", "desktop", "ui",
+            "undo", "desktop", "ui", "run",
         ];
         for k in obj.keys() {
             let top = k.split('.').next().unwrap_or(k.as_str());
@@ -9517,7 +9522,7 @@ mod tests {
         let m = serde_json::json!({
             "type": "desktop:saveSettings",
             "workspace": ws.to_string_lossy(),
-            "advanced": { "desktop.enabled": true, "desktop.askBefore": "always", "ui.hideHookNotices": false }
+            "advanced": { "desktop.enabled": true, "desktop.askBefore": "always", "ui.hideHookNotices": false, "run.confirmCritical": true }
         });
         let (applied, rejected) = save_settings(cfg.to_str().unwrap(), ws.to_str().unwrap(), &m);
         assert!(applied.contains(&"desktop".to_string()) && applied.contains(&"ui".to_string()), "applied={applied:?}");
@@ -9525,6 +9530,9 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(v["desktop"]["enabled"], true);
         assert_eq!(v["ui"]["hideHookNotices"], false);
+        // 48차 BUG-006: RUN 의 네트워크·MCP 확인 키도 화면에서 저장된다.
+        assert!(applied.contains(&"run".to_string()), "applied={applied:?}");
+        assert_eq!(v["run"]["confirmCritical"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10513,6 +10521,9 @@ mod tests {
         let enh = include_str!("overlay_enhancements.js");
         assert!(enh.contains("connectEnhDesktopChip"));
         assert!(enh.contains("obj.type === \"desktopSession\""));
+        // Q-34: 실행이 끝나면(`streamEnd`) 표시도 꺼진다 — 중지로 끝나 `desktopSession:false` 를 못 받아도 고착하지 않는다.
+        let end = enh.find("obj.type === \"streamEnd\"").expect("streamEnd branch");
+        assert!(enh[end..end + 400].contains("setDesktopSession(false)"));
         let src = include_str!("main.rs");
         assert!(src.contains("connect_engine::desktop::HOST_ENV, \"1\""), "엔진에게 데스크톱 호스트임을 알린다");
         assert!(src.contains("connect_engine::desktop::BRIDGE_ENV"), "IDE 브리지면 입력 도구를 숨기도록 알린다");

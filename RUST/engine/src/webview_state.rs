@@ -58,16 +58,16 @@ impl AutoModeWarning {
                 show: true,
                 // 39차 QA BUG-005 — 영어 환경의 CLI 에서도 한국어였다.
                 text: crate::i18n::tr(
-                    "AUTO 모드 + 비대화형 환경 — 삭제·민감 파일·작업공간 밖·위험 명령을 포함한 모든 권한이 승인 없이 실행됩니다.",
-                    "AUTO mode in a non-interactive environment — every permission, including deletions, sensitive files, paths outside the workspace and risky commands, runs without approval.",
+                    "AUTO 모드 + 비대화형 환경 — 삭제·민감 파일·작업공간 밖·위험 명령을 포함한 모든 권한이 승인 없이 실행됩니다. 작업공간 밖의 변경은 되돌리기로 복구되지 않을 수 있습니다.",
+                    "AUTO mode in a non-interactive environment — every permission, including deletions, sensitive files, paths outside the workspace and risky commands, runs without approval. Changes outside the workspace may not be recoverable with Undo.",
                 ),
             }
         } else if auto_mode {
             AutoModeWarning {
                 show: true,
                 text: crate::i18n::tr(
-                    "AUTO 모드 — 삭제·민감 파일·작업공간 밖·위험 명령을 포함한 모든 권한이 승인 없이 실행됩니다.",
-                    "AUTO mode — every permission, including deletions, sensitive files, paths outside the workspace and risky commands, runs without approval.",
+                    "AUTO 모드 — 삭제·민감 파일·작업공간 밖·위험 명령을 포함한 모든 권한이 승인 없이 실행됩니다. 작업공간 밖의 변경은 되돌리기로 복구되지 않을 수 있습니다.",
+                    "AUTO mode — every permission, including deletions, sensitive files, paths outside the workspace and risky commands, runs without approval. Changes outside the workspace may not be recoverable with Undo.",
                 ),
             }
         } else {

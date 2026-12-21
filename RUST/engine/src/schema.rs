@@ -295,14 +295,21 @@ fn enum_check(errors: &mut Vec<String>, field: &str, value: &str, allowed: &[&st
     }
 }
 
+/// 대소문자·앞뒤 공백만 다른 값은 허용값의 표기로 바꿔 돌려준다(없으면 원래 값).
+fn canonical_enum(value: &str, allowed: &[&str]) -> String {
+    let v = value.trim();
+    allowed.iter().find(|a| a.eq_ignore_ascii_case(v)).map(|a| (*a).to_string()).unwrap_or_else(|| value.to_string())
+}
+
 /// 스키마 검증 — 원본 `SchemaValidator` 정밀도(타입·범위·열거).
 pub fn validate(schema: &SettingsSchema) -> ValidationResult {
     let mut errors = Vec::new();
 
     // 열거.
     enum_check(&mut errors, "engine", &schema.engine, &ENGINES);
-    enum_check(&mut errors, "permission_mode", &schema.permission_mode, &PERMISSION_MODES);
-    enum_check(&mut errors, "mode", &schema.mode, &OPERATION_MODES);
+    // `mode`·`permissionMode` 는 읽는 쪽(`RunMode`/`PermissionMode::from_str`)이 대소문자·공백을 받아들인다 — 검증도 같게 한다.
+    enum_check(&mut errors, "permission_mode", &canonical_enum(&schema.permission_mode, &PERMISSION_MODES), &PERMISSION_MODES);
+    enum_check(&mut errors, "mode", &canonical_enum(&schema.mode, &OPERATION_MODES), &OPERATION_MODES);
     enum_check(&mut errors, "output_language", &schema.output_language, &LANGUAGES);
     enum_check(&mut errors, "language", &schema.language, &LANGUAGES);
 
@@ -538,6 +545,17 @@ mod tests {
         let r = validate(&s);
         assert!(!r.is_valid());
         assert!(r.errors.iter().any(|e| e.starts_with("runtime.max_auto_continues")));
+    }
+
+    #[test]
+    fn mode_and_permission_mode_validate_case_insensitively_like_they_are_read() {
+        let mut s = SettingsSchema::default();
+        s.mode = " AUTO ".into();
+        s.permission_mode = "ReadOnly".into();
+        assert!(validate(&s).is_valid(), "{:?}", validate(&s).errors);
+        s.mode = "turbo".into();
+        let r = validate(&s);
+        assert!(r.errors.iter().any(|e| e.contains("mode") && e.contains("turbo")), "{:?}", r.errors);
     }
 
     #[test]

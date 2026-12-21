@@ -3659,19 +3659,32 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "readOnly" => "Permission denied by readOnly mode.",
                             "plan" => "Permission denied in plan mode.",
                             "outsideRead" => "Permission denied: reading outside the workspace needs approval.",
-                            _ => "Permission denied by non-interactive safety policy.",
+                            _ => "Permission denied by non-interactive safety policy. This action needs approval and nobody can answer; it runs only with --yes, in AUTO mode, or in an interactive session.",
                         };
                         history.push(json!({
                             "role": "tool",
                             "tool_call_id": tc.id,
                             "content": msg
                         }));
+                        // 모델에게는 위 영어 원문, 화면에는 UI 언어 문구 (48차 BUG-007).
+                        let for_user = match why {
+                            "readOnly" => crate::i18n::tr("읽기 전용 모드라 실행하지 않았습니다.", "Not run: read-only mode blocks this."),
+                            "plan" => crate::i18n::tr("PLAN 모드라 실행하지 않았습니다.", "Not run: plan mode blocks this."),
+                            "outsideRead" => crate::i18n::tr(
+                                "작업 폴더 밖을 읽으려면 승인이 필요해 실행하지 않았습니다.",
+                                "Not run: reading outside the workspace needs approval.",
+                            ),
+                            _ => crate::i18n::tr(
+                                "승인이 필요한 작업인데 물어볼 수 없는 실행이라 실행하지 않았습니다. 허용하려면 --yes 를 쓰거나 AUTO 모드·대화형으로 실행하세요.",
+                                "Not run: this needs approval and nobody can answer. Use --yes, AUTO mode, or run interactively.",
+                            ),
+                        };
                         renderer.event(&json!({
                             "type": "tool-error",
                             "toolCallId": tc.id,
                             "name": tc.name,
                             "input": event_input,
-                            "message": msg,
+                            "message": for_user,
                             "policyDenied": why
                         }));
                         continue;
@@ -8059,10 +8072,13 @@ async fn desktop_act_inner(
                     let secs = desk.approval_timeout_ms / 1000;
                     return DesktopRun::Done(tools::ToolOutcome::err(
                         format!("No answer within {secs} seconds, so nothing was sent."),
-                        report::not_sent_result(
+                        report::not_sent_result_after(
                             &batch,
+                            from,
                             "unanswered",
-                            format!("No answer within {secs} seconds, so nothing was sent."),
+                            format!("No answer within {secs} seconds, so nothing {}was sent.", if from == 0 { "" } else { "more " }),
+                            changed_any,
+                            &notes,
                         ),
                     ));
                 }
@@ -8077,7 +8093,7 @@ async fn desktop_act_inner(
                         }
                         return DesktopRun::Done(tools::ToolOutcome::err(
                             detail.clone(),
-                            report::not_sent_result(&batch, "denied", detail),
+                            report::not_sent_result_after(&batch, from, "denied", detail, changed_any, &notes),
                         ));
                     }
                 }
