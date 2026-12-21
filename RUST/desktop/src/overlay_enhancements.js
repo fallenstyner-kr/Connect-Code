@@ -4248,9 +4248,12 @@
     var rid = String((request && request.requestId) || "");
     var desk = (request && request.desktop) || {};
     var escRid = rid.replace(/"/g, '\\"');
-    var attempts = 0;
-    // 공용 카드가 늦게 그려져도(무거운 대화·느린 PC) 놓치지 않는다 — 50 ms 간격으로 최대 2 초.
-    var MAX_ATTEMPTS = 40;
+    // 공용 카드가 늦게 그려져도(무거운 대화·느린 PC) 놓치지 않는다 — 시간 제한 있는 재시도가 아니라 화면 변화를 지켜본다(MutationObserver).
+    // 끝내 못 찾으면(상한: 카드 대기 시간, 최대 30 초) 입력 내용을 못 보여 준 채 허용되는 길을 닫으려고 거부로 답한다.
+    var GIVE_UP_MS = Math.min(30000, Number(request && request.timeoutMs) || 30000);
+    var finished = false;
+    var observer = null;
+    var giveUpTimer = null;
     // 보강이 실패하면 허용 버튼을 잠근 채 둔다(fail-closed): 입력 내용을 못 본 채 허용되는 길을 열어 두지 않는다.
     function failClosed(card, once, dump) {
       if (once) {
@@ -4267,17 +4270,35 @@
       var deny = card.querySelector(".deny");
       if (deny) { try { deny.focus(); } catch (_f) {} }
     }
+    // 이 요청의 공용 카드 — 표식이 있으면 그것, 없으면 표식 없는 카드 중 **사유 문구가 같은** 것(여러 카드가 동시에 있어도 섞이지 않게).
+    function findCard() {
+      var stamped = document.querySelector('.permission-output[data-cc-rid="' + escRid + '"]');
+      if (stamped) return stamped;
+      var unstamped = document.querySelectorAll(".permission-output:not([data-cc-rid]):not([data-request-id])");
+      var reason = String((request && request.reason) || "");
+      for (var i = unstamped.length - 1; i >= 0; i--) {
+        if (!reason) return unstamped[i];
+        var r = unstamped[i].querySelector(".permission-reason");
+        if (r && r.textContent === reason) return unstamped[i];
+      }
+      return null;
+    }
+    function stopWatching() {
+      finished = true;
+      if (observer) { try { observer.disconnect(); } catch (_o) {} observer = null; }
+      if (giveUpTimer) { clearTimeout(giveUpTimer); giveUpTimer = null; }
+    }
+    function giveUp() {
+      if (finished) return;
+      stopWatching();
+      post({ type: "permissionDecision", requestId: rid, decision: "deny",
+        note: ko ? "승인 카드를 표시하지 못해 거부했습니다." : "The approval card could not be shown, so it was denied." });
+    }
     function attach() {
-      var card = document.querySelector('.permission-output[data-cc-rid="' + escRid + '"]');
-      if (!card) {
-        var unstamped = document.querySelectorAll(".permission-output:not([data-cc-rid]):not([data-request-id])");
-        if (unstamped.length > 0) card = unstamped[unstamped.length - 1];
-      }
-      if (!card) {
-        attempts += 1;
-        if (attempts < MAX_ATTEMPTS) setTimeout(attach, attempts === 1 ? 0 : 50);
-        return;
-      }
+      if (finished) return;
+      var card = findCard();
+      if (!card) return;
+      stopWatching();
       card.setAttribute("data-cc-rid", rid);
       if (card.querySelector(".cc-desktop-card")) return;
       // 보강이 끝나기 전에는 허용을 누를 수 없다. 끝까지 잘 되면 아래에서 0.4초 뒤 풀린다.
@@ -4288,6 +4309,18 @@
       } catch (_e) {
         failClosed(card, card.querySelector(".allow-once"), card.querySelector(".permission-detail"));
       }
+    }
+    function start() {
+      attach();
+      if (finished) return;
+      if (typeof MutationObserver === "function" && document.body) {
+        observer = new MutationObserver(attach);
+        observer.observe(document.body, { childList: true, subtree: true });
+      } else {
+        // 관찰할 수 없는 화면이면 50 ms 간격으로 상한까지 다시 본다.
+        var poll = setInterval(function () { if (finished) { clearInterval(poll); } else { attach(); } }, 50);
+      }
+      giveUpTimer = setTimeout(giveUp, GIVE_UP_MS);
     }
     function build(card) {
       card.classList.add("cc-desktop-permission");
@@ -4348,7 +4381,7 @@
         }
       });
     }
-    attach();
+    start();
   }
 
   // critical/외부 경로 승인 카드에서도 "이번 실행만 허용" (force-all) 버튼을 보장한다.

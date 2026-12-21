@@ -93,8 +93,14 @@ impl RunMode {
         }
     }
     /// AUTO · RUN 은 non-critical 승인 카드를 건너뛴다(원본 `SkipsNonCriticalCards`).
+    /// RUN 은 삭제·민감 파일·작업공간 밖·위험 명령은 여전히 묻는다. 전부 건너뛰는 것은 [`Self::grants_all_permissions`].
     pub fn skips_non_critical_cards(self) -> bool {
         matches!(self, RunMode::Auto | RunMode::Run)
+    }
+    /// AUTO 는 모든 권한을 묻지 않고 허용한다 — 삭제·민감 파일·작업공간 밖·위험 명령·네트워크·MCP·화면 제어 포함
+    /// (plan/42). 읽기 전용·계획 모드의 차단과 `ask_user_question` 질문은 이 모드에서도 유지된다.
+    pub fn grants_all_permissions(self) -> bool {
+        matches!(self, RunMode::Auto)
     }
 }
 
@@ -188,25 +194,33 @@ pub fn normalize_settings_value(v: &mut serde_json::Value) {
         }
     }
     expand_dotted_keys(v);
-    if v.get("connectCode").and_then(|c| c.as_object()).is_some() {
-        let only_wrapper = v
-            .as_object()
-            .map(|m| m.len() == 1 && m.contains_key("connectCode"))
-            .unwrap_or(false);
-        if only_wrapper {
-            if let Some(inner) = v.get("connectCode").cloned() {
-                *v = inner;
-            }
-        } else if let Some(serde_json::Value::Object(cc)) = v.as_object_mut().and_then(|m| m.remove("connectCode")) {
-            if let Some(root) = v.as_object_mut() {
-                for (k, val) in cc {
-                    root.entry(k).or_insert(val);
-                }
+    unwrap_connect_code(v);
+    sync_aliased_setting_keys(v);
+}
+
+/// `connectCode` 객체를 벗긴다 — 그것만 있으면 안쪽이 설정 전체이고, 형제 키가 함께 있으면(VS Code 가 점 표기 키
+/// `"connectCode.maxIterations"` 를 `baseUrl`·`model` 과 나란히 두는 경우) 형제를 **지우지 않고** 합친다.
+/// 같은 키는 형제(최상위) 쪽이 이긴다 (plan/41 Q-07).
+fn unwrap_connect_code(v: &mut serde_json::Value) {
+    if v.get("connectCode").and_then(|c| c.as_object()).is_none() {
+        return;
+    }
+    let only_wrapper = v
+        .as_object()
+        .map(|m| m.len() == 1 && m.contains_key("connectCode"))
+        .unwrap_or(false);
+    if only_wrapper {
+        if let Some(inner) = v.get("connectCode").cloned() {
+            *v = inner;
+        }
+    } else if let Some(serde_json::Value::Object(cc)) = v.as_object_mut().and_then(|m| m.remove("connectCode")) {
+        if let Some(root) = v.as_object_mut() {
+            for (k, val) in cc {
+                root.entry(k).or_insert(val);
             }
         }
-        expand_dotted_keys(v);
     }
-    sync_aliased_setting_keys(v);
+    expand_dotted_keys(v);
 }
 
 /// 설정 파일의 수치 값 중 타입이 틀리거나 범위를 벗어난 것을 말로 돌려준다 (F-5). 값은 고치지 않는다 —
@@ -595,7 +609,7 @@ impl Default for Settings {
             model: String::new(),
             api_key: None,
             permission_mode: PermissionMode::WorkspaceWrite,
-            mode: RunMode::Auto,
+            mode: RunMode::Run,
             output_language: Language::Auto,
             language: Language::Auto,
             max_iterations: 198,
@@ -777,10 +791,7 @@ impl Settings {
                 // `connectCode.` 접두사 벗기기 — 원본과 같은 규칙. 펼치기 **뒤**에 한다:
                 // VS Code 는 접두사를 점 표기 키의 일부로 쓴(`"connectCode.maxIterations": 30`)며,
                 // 펼치기 전에는 그 키가 최상위 `connectCode` 객체가 아니어서 get() 이 못 잡는다.
-                let json: serde_json::Value = match json.get("connectCode").and_then(|v| v.as_object()) {
-                    Some(obj) => serde_json::to_value(obj)?,
-                    None => json,
-                };
+                unwrap_connect_code(&mut json);
                 let fs: FileSettings = serde_json::from_value(json.clone()).map_err(|e| {
                     anyhow::anyhow!("설정 파일의 키가 설정 스키마와 맞지 않습니다: {}\n  ({})", path.display(), e)
                 })?;
@@ -1007,7 +1018,7 @@ impl Settings {
             "baseUrl": s.base_url,
             "model": s.model,
             "permissionMode": s.permission_mode.as_str(),
-            "mode": "auto",
+            "mode": s.mode.as_str(),
             "maxIterations": s.max_iterations,
             "temperature": s.temperature,
             "maxTokens": s.max_tokens,
@@ -2095,6 +2106,34 @@ mod tests {
         assert_eq!(s.max_iterations, 30, "점 표기 키가 기본값으로 조용히 넘어갔다");
         assert!((s.temperature - 0.3).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/41 Q-07: 점 표기 `connectCode.*` 키와 나란히 있는 최상위 설정(`model`·`baseUrl` 등)이 지워지면 안 된다.
+    #[test]
+    fn connect_code_prefix_keeps_sibling_top_level_settings() {
+        let dir = std::env::temp_dir().join(format!("connect-sibling-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{ "connectCode.maxIterations": 30, "model": "model-keep", "baseUrl": "http://127.0.0.1:9/v1" }"#,
+        )
+        .expect("write");
+        let s = Settings::load(&Some(path)).expect("읽혀야 한다");
+        assert_eq!(s.max_iterations, 30);
+        assert_eq!(s.model, "model-keep", "형제 최상위 설정이 조용히 사라졌다");
+        assert_eq!(s.base_url, "http://127.0.0.1:9/v1");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 래퍼만 있는 파일은 예전처럼 안쪽이 전체다.
+        let mut only = serde_json::json!({ "connectCode": { "model": "inner" } });
+        unwrap_connect_code(&mut only);
+        assert_eq!(only["model"], "inner");
+        // 같은 키는 최상위(형제)가 이긴다.
+        let mut both = serde_json::json!({ "connectCode": { "model": "inner", "temperature": 0.2 }, "model": "outer" });
+        unwrap_connect_code(&mut both);
+        assert_eq!(both["model"], "outer");
+        assert_eq!(both["temperature"], 0.2);
     }
 
     #[test]

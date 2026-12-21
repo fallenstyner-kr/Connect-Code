@@ -457,6 +457,7 @@ pub fn run_tool(
             // 저장 → 컴파일 파이프라인 (원본 규약: 저장된 노트는 배치로 컴파일된다 —
             // 여기선 저장 시점에 그 배치 진입점을 탄다. 게이트 꺼져 있으면 아무것도 안 한다).
             let brain = brain_settings(settings);
+            let mut compile_error: Option<String> = None;
             let compiled = if brain
                 .get("enabled")
                 .and_then(|v| v.as_bool())
@@ -467,17 +468,19 @@ pub fn run_tool(
                     &[(id.clone(), format!("# {title}\n\n{body}"))],
                     &brain_dir(workspace).join("concepts"),
                 );
+                compile_error = out.get("error").and_then(|v| v.as_str()).map(str::to_string);
                 out.get("built")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0)
             } else {
                 0
             };
-            (
-                true,
-                json!({ "id": id, "compiledPages": compiled }),
-                format!("concept saved: {id}"),
-            )
+            let mut result = json!({ "id": id, "compiledPages": compiled });
+            // Q-42: 노트는 저장됐지만 컴파일 페이지를 쓰지 못했다면 숨기지 않는다.
+            if let Some(error) = compile_error {
+                result["compileError"] = json!(error);
+            }
+            (true, result, format!("concept saved: {id}"))
         }
         "brain_query" => {
             let text = input["query"].as_str().unwrap_or("");

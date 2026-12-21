@@ -7,7 +7,7 @@
     "type": "git",
     "url": "https://github.com/fallenstyner-kr/Connect-Code.git"
   },
-  "version": "1.3.13",
+  "version": "1.3.17",
   "coworkVersion": "1.0.14",
   "description": "%connectCode.description%",
   "license": "MIT",
@@ -268,7 +268,7 @@
               "%connectCode.config.mode.run%",
               "%connectCode.config.mode.auto%"
             ],
-            "default": "auto",
+            "default": "run",
             "markdownDescription": "%connectCode.config.mode%"
           },
           "connectCode.language": {

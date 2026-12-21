@@ -365,7 +365,12 @@ pub fn mouse_move_abs(ax: i32, ay: i32) -> Result<(), String> {
 pub fn mouse_buttons(right: bool, count: u8) -> Result<(), String> {
     let (down, up) = if right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) } else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
     let events: Vec<INPUT> = (0..count).flat_map(|_| [mouse_event(down, 0, 0, 0), mouse_event(up, 0, 0, 0)]).collect();
-    send_inputs(&events)
+    let result = send_inputs(&events);
+    if result.is_err() {
+        // 일부만 들어갔다면 누름만 가고 뗌이 빠졌을 수 있다 — 눌린 채 남지 않게 뗌을 한 번 더 보낸다(입력을 다시 보내는 것이 아니다).
+        let _ = send_inputs(&[mouse_event(up, 0, 0, 0)]);
+    }
+    result
 }
 
 pub fn mouse_wheel(delta: i32) -> Result<(), String> {
@@ -388,7 +393,26 @@ pub fn key(vk: u16, extended: bool, up: bool) -> Result<(), String> {
 
 /// 유니코드 코드 유닛 하나를 누르고 뗀다 (키보드 배열과 무관하게 글자가 들어간다).
 pub fn unicode_unit(unit: u16) -> Result<(), String> {
-    send_inputs(&[key_event(0, unit, KEYEVENTF_UNICODE), key_event(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)])
+    unicode_units(&[unit])
+}
+
+/// 글자 하나를 이루는 코드 유닛들(서로게이트 쌍은 둘)을 **한 번의** `SendInput` 으로 보낸다 — 둘째가 실패해 반쪽 글자가 들어가지 않게.
+/// 실패하면 누른 채 남은 키가 없도록 뗌을 한 번 더 보낸다(입력을 다시 보내는 것이 아니다).
+pub fn unicode_units(units: &[u16]) -> Result<(), String> {
+    let result = send_inputs(&unicode_events(units));
+    if result.is_err() {
+        let releases: Vec<INPUT> = units.iter().map(|u| key_event(0, *u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)).collect();
+        let _ = send_inputs(&releases);
+    }
+    result
+}
+
+/// 유닛마다 (누름, 뗌) 한 쌍 — 순수 함수라 시험할 수 있다.
+fn unicode_events(units: &[u16]) -> Vec<INPUT> {
+    units
+        .iter()
+        .flat_map(|u| [key_event(0, *u, KEYEVENTF_UNICODE), key_event(0, *u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)])
+        .collect()
 }
 
 pub fn async_key_down(vk: i32) -> bool {
@@ -539,6 +563,18 @@ pub fn package_installed(family: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_surrogate_pair_goes_out_as_one_batch_of_press_release_pairs() {
+        // 😀 = D83D DE00 — 둘이 한 번에 나가야 반쪽 글자가 들어가지 않는다.
+        let events = unicode_events(&[0xD83D, 0xDE00]);
+        assert_eq!(events.len(), 4);
+        // SAFETY: `unicode_events` 는 키보드 입력만 만든다.
+        let flags: Vec<u32> = events.iter().map(|e| unsafe { e.u.ki.dwFlags }).collect();
+        assert_eq!(flags, vec![KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP]);
+        let scans: Vec<u16> = events.iter().map(|e| unsafe { e.u.ki.wScan }).collect();
+        assert_eq!(scans, vec![0xD83D, 0xD83D, 0xDE00, 0xDE00]);
+    }
 
     #[test]
     fn struct_sizes_match_win32() {

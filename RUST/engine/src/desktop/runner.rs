@@ -38,6 +38,9 @@ pub const FIELD_UNVERIFIED_NOTE: &str =
 pub const INTEGRITY_UNKNOWN_NOTE: &str =
     "Could not tell whether that window runs as administrator. If the screen did not change, it may be blocking input.";
 pub const OPEN_UNVERIFIED_NOTE: &str = "Could not verify that the app opened. Check the new image.";
+/// 토글을 눌렀지만 앱이 제때 상태를 알려 주지 않아 바뀌었는지 확인하지 못했다.
+pub const STATE_UNVERIFIED_NOTE: &str =
+    "The control state could not be read in time, so the toggle was not verified. Check the new image before repeating the click.";
 const FIELD_CHECK_SLOWDOWN: u64 = 4;
 
 /// 클릭하면 이 상태가 되어야 한다 — 상태를 모르면 `None`(확인하지 않는다).
@@ -241,9 +244,14 @@ impl Runtime<'_> {
     }
 
     /// 클릭 뒤 최대 1초(100ms 간격) 컨트롤 상태가 기대대로 바뀌길 기다린다. **다시 누르지 않는다** — 토글을 두 번 누르면 원래대로 돌아간다.
+    ///
+    /// "사라졌다"(`ControlGone`)와 "제때 읽지 못했다"(그 밖의 오류)는 다르다. 느린 앱은 읽기가 시간 초과로 실패할 수 있는데,
+    /// 그것을 사라짐으로 보고 검증을 건너뛰면 안 바뀐 토글이 성공으로 나간다 — 읽지 못하면 끝까지 다시 읽어 보고,
+    /// 끝내 못 읽으면 검증하지 못했다고 알린다(눌린 토글은 되돌리지 않는다).
     fn await_state(&mut self, control: &Control, window: &WindowRef, expected: bool) -> Result<(), Stop> {
         let start = self.driver.now_ms();
         loop {
+            let mut unreadable = false;
             match self.driver.control_state(control, window) {
                 Ok(Some(now)) if now == expected => return Ok(()),
                 Ok(_) => {}
@@ -252,15 +260,16 @@ impl Runtime<'_> {
                     self.notes.push("the clicked control is no longer on screen".into());
                     return Ok(());
                 }
-                Err(error) => {
-                    self.notes.push(format!("control state unavailable: {error}"));
-                    return Ok(());
-                }
+                Err(_) => unreadable = true,
             }
             if (self.cancel)() {
                 return Err(Stop::Cancelled);
             }
             if self.driver.now_ms().saturating_sub(start) >= STATE_WAIT_MS {
+                if unreadable {
+                    self.notes.push(STATE_UNVERIFIED_NOTE.to_string());
+                    return Ok(());
+                }
                 return Err(Stop::Uncertain);
             }
             self.driver.pause(STATE_POLL_MS);
@@ -538,6 +547,31 @@ mod tests {
         // 일반 버튼은 상태가 없다.
         let d = with_control("button", "null", "");
         assert_eq!(go(&d, &b).stopped, None);
+    }
+
+    #[test]
+    fn a_slow_state_read_is_retried_and_then_verified() {
+        // 처음 두 번은 제때 읽지 못하지만(느린 앱) 곧 읽히고 상태가 바뀌어 있다 — 건너뛰지 않고 확인한다.
+        let d = with_control("checkbox", "false", r#","flips_on_click":true,"unreadable_polls":2"#);
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r, RunReport { ran: 1, of: 1, stopped: None, notes: vec![] });
+    }
+
+    #[test]
+    fn a_slow_state_read_still_catches_an_unchanged_toggle() {
+        let d = with_control("checkbox", "false", r#","unreadable_polls":2"#);
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        assert_eq!(go(&d, &b).stopped, Some(Stop::Uncertain), "읽을 수 있게 된 뒤 안 바뀌었으면 불확실이다");
+    }
+
+    #[test]
+    fn a_state_that_never_becomes_readable_is_reported_as_unverified_not_gone() {
+        let d = with_control("checkbox", "false", r#","flips_on_click":true,"unreadable_polls":9999"#);
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None);
+        assert_eq!(r.notes, vec![STATE_UNVERIFIED_NOTE.to_string()], "사라졌다는 문구가 아니라 검증하지 못했다는 안내");
     }
 
     #[test]

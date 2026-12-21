@@ -176,7 +176,10 @@ impl ToolOutputGate {
     /// - 작으면 그대로(`gate_processed=false`).
     /// - 크면 envelope(앞/뒤 일부 + 원본 id + sha256)로 줄이고 원본을 sink 에.
     pub fn process(&mut self, tool_name: &str, output: &str) -> GatedOutput {
-        if output.len() <= self.threshold_chars {
+        // 한도는 **문자** 수다 — 바이트로 재면 한글·CJK(글자당 3바이트)가 한도보다 훨씬 짧은데도 걸려
+        // head/tail 이 서로 겹쳐 원본보다 커진다 (plan/41 Q-02).
+        let total_chars = if output.len() <= self.threshold_chars { 0 } else { output.chars().count() };
+        if output.len() <= self.threshold_chars || total_chars <= self.threshold_chars {
             return GatedOutput {
                 envelope: json!(output),
                 artifact_id: None,
@@ -202,12 +205,12 @@ impl ToolOutputGate {
         let full_sha256 = crate::p8_context::sha256_hex(output);
         let envelope = json!({
             "truncated": true,
-            "totalChars": output.len(),
+            "totalChars": total_chars,
             "head": head,
             "tail": tail,
             "artifactId": id,
             "fullSha256": full_sha256,
-            "note": format!("전체 원본은 artifactId 로 복원 가능. Full output sha256: {full_sha256}"),
+            "note": truncation_note(tool_name, &id, &full_sha256),
         });
         GatedOutput {
             envelope,
@@ -215,6 +218,22 @@ impl ToolOutputGate {
             gate_processed: true,
         }
     }
+}
+
+/// 잘린 결과에 붙는 안내 — 모델이 "전체를 어떻게 다시 얻는지"를 알 수 있어야 같은 호출을 되풀이하지 않는다.
+/// (`read_file` 은 이미 읽은 것으로 단축 응답을 받으므로, 범위를 좁혀 읽거나 원본을 복원하라고 알려야 한다.)
+fn truncation_note(tool_name: &str, artifact_id: &str, full_sha256: &str) -> String {
+    let how_ko = if tool_name == "read_file" {
+        format!("가운데가 생략됐다. 같은 파일을 그대로 다시 읽지 말고 read_file 에 offset/limit 으로 필요한 구간만 읽거나, context_restore(artifactId=\"{artifact_id}\", lineStart=…)로 원본을 구간별로 복원하라.")
+    } else {
+        format!("가운데가 생략됐다. context_restore(artifactId=\"{artifact_id}\", lineStart=…)로 원본을 구간별로 복원하라.")
+    };
+    let how_en = if tool_name == "read_file" {
+        format!("The middle was omitted. Do not re-read the same file unchanged: read only the range you need with read_file offset/limit, or restore the original in pieces with context_restore(artifactId=\"{artifact_id}\", lineStart=...).")
+    } else {
+        format!("The middle was omitted. Restore the original in pieces with context_restore(artifactId=\"{artifact_id}\", lineStart=...).")
+    };
+    format!("{} Full output sha256: {full_sha256}", crate::i18n::tr(&how_ko, &how_en))
 }
 
 #[cfg(test)]
@@ -336,5 +355,47 @@ mod tests {
         repo.put("art-read_file-123", "safe").unwrap();
         assert_eq!(repo.get("art-read_file-123").unwrap(), "safe");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_truncated_read_file_note_says_how_to_get_the_rest() {
+        let mut g = ToolOutputGate::new(100);
+        let out = g.process("read_file", &"x".repeat(1000));
+        let note = out.envelope["note"].as_str().unwrap();
+        let id = out.artifact_id.as_deref().unwrap();
+        assert!(note.contains("context_restore"), "복원 도구 이름이 있어야 한다: {note}");
+        assert!(note.contains("offset"), "read_file 은 구간 읽기도 안내한다: {note}");
+        assert!(note.contains(id), "artifactId 가 안내문에 있어야 한다: {note}");
+        assert!(note.contains("sha256"));
+    }
+
+    #[test]
+    fn a_truncated_non_read_tool_note_points_only_at_restore() {
+        let mut g = ToolOutputGate::new(100);
+        let out = g.process("bash", &"x".repeat(1000));
+        let note = out.envelope["note"].as_str().unwrap();
+        assert!(note.contains("context_restore"));
+        assert!(!note.contains("offset"), "read_file 이 아니면 offset 안내는 없다: {note}");
+    }
+
+    /// plan/41 Q-02: 한도는 문자 수다. 한글 10,000자(30,000바이트)는 한도 20,000자 안이라 그대로 지나가야 하고,
+    /// 한도를 넘는 한글은 head+tail 이 원본보다 커지지 않아야 한다.
+    #[test]
+    fn multibyte_text_is_measured_in_characters_not_bytes() {
+        let mut g = ToolOutputGate::new(20_000);
+        let korean = "가".repeat(10_000);
+        assert!(korean.len() > 20_000, "시험 전제: 바이트로는 한도 초과");
+        let out = g.process("read_file", &korean);
+        assert!(!out.gate_processed && out.artifact_id.is_none(), "한도 안의 한글이 잘렸다");
+        assert_eq!(out.envelope.as_str(), Some(korean.as_str()));
+
+        let longer = "가".repeat(30_000);
+        let out = g.process("read_file", &longer);
+        assert!(out.gate_processed);
+        let head = out.envelope["head"].as_str().unwrap().chars().count();
+        let tail = out.envelope["tail"].as_str().unwrap().chars().count();
+        assert_eq!(head + tail, 20_000, "남기는 양은 한도 그대로");
+        assert!(head + tail < 30_000, "원본보다 작아야 한다");
+        assert_eq!(out.envelope["totalChars"], 30_000);
     }
 }

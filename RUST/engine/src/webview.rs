@@ -364,7 +364,18 @@ impl WebviewRenderer {
                     }
                     "contextWindow" => crate::webview_protocol::make_context_window(&v),
                     "promptDelivery" => crate::webview_protocol::make_prompt_delivery(&v),
-                    "taskState" => crate::webview_protocol::make_task_state("", "", "", "", ""),
+                    // Q-33: 다섯 칸을 모두 빈 문자열로 버리지 않고 이벤트의 값을 싣는다.
+                    "taskState" => {
+                        let e = payload(event);
+                        let field = |k: &str| e[k].as_str().unwrap_or("").to_string();
+                        crate::webview_protocol::make_task_state(
+                            &field("itemType"),
+                            &field("id"),
+                            &field("action"),
+                            &field("status"),
+                            &field("detail"),
+                        )
+                    }
                     "agentStatus" => crate::webview_protocol::make_agent_status(&v),
                     "laneEvent" => crate::webview_protocol::make_lane_event(&v),
                     // 내용을 버리지 않는다 — 빈 값으로 채우면 안내가 빈 카드가 된다 (QA BUG-021).
@@ -1180,6 +1191,22 @@ mod tests {
         assert_eq!(usage.len(), 2);
         assert_eq!(usage[0]["maxTokens"], 128000, "{:?}", usage[0]);
         assert_eq!(usage[1]["maxTokens"], 128000, "{:?}", usage[1]);
+    }
+
+    /// Q-33: `taskState` 의 다섯 칸이 빈 문자열로 버려지지 않는다.
+    #[test]
+    fn task_state_event_keeps_its_fields() {
+        let settings = Settings::default();
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        renderer.event(&json!({
+            "type": "taskState",
+            "event": { "itemType": "worker", "id": "w1", "action": "stop", "status": "failed", "detail": "boom" },
+        }));
+        let out = renderer.captured.expect("capture enabled");
+        let msg = out.iter().find(|m| m["type"] == "taskState").expect("taskState emitted");
+        assert_eq!(msg["event"]["id"], "w1", "{msg}");
+        assert_eq!(msg["event"]["status"], "failed", "{msg}");
+        assert_eq!(msg["event"]["detail"], "boom", "{msg}");
     }
 
     #[test]

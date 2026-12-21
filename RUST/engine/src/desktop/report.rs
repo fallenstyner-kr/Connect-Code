@@ -10,6 +10,14 @@ use serde_json::{json, Value};
 pub const MASKED_NOTE: &str = "Black boxes are Connect Code's own window, hidden from you.";
 
 /// 새 스크린샷을 만들지 못했을 때 모델에게 알리는 문장 — 조용히 이미지가 빠지면 모델이 눈 없이 다음 입력을 낸다.
+/// 마지막 입력 뒤 화면을 찍지 못해 첨부한 이미지가 앞 단계의 것이다.
+pub const STALE_IMAGE_NOTE: &str = "The attached image is from an earlier step, not the current screen. Call desktop_screenshot before the next input.";
+
+/// 첨부할 이미지가 옛 것인가 — 앞 라운드에서 찍어 둔 화면(`have_earlier_frame`)을 쓰는데 마지막 라운드의 실행 뒤 화면은 못 찍었다.
+pub fn image_is_stale(have_earlier_frame: bool, last_round_after_ok: bool) -> bool {
+    have_earlier_frame && !last_round_after_ok
+}
+
 pub const NO_IMAGE_NOTE: &str = "The new screenshot could not be captured. Call desktop_screenshot before the next input.";
 
 /// 앞뒤 화면 비교를 못 했을 때의 안내 — "변화 없음"이라 말하면 거짓이다.
@@ -147,6 +155,15 @@ pub fn summary(report: &RunReport) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_earlier_frame_is_old_only_when_the_last_round_could_not_capture() {
+        use super::image_is_stale;
+        assert!(image_is_stale(true, false), "앞 라운드 화면을 쓰는데 마지막 실행 뒤 화면은 못 찍었다");
+        assert!(!image_is_stale(true, true), "마지막 라운드 화면이면 옛 것이 아니다");
+        assert!(!image_is_stale(false, false), "찍어 둔 화면이 없으면 지금 새로 찍는다");
+        assert!(!image_is_stale(false, true));
+    }
+
     use super::*;
     use crate::desktop::contract::parse;
 

@@ -1482,6 +1482,33 @@ impl ToolExecutor {
         &self.registry
     }
 
+    /// 등록된 플러그인 도구를 모델에게 보일 스키마로 — Q-19. `register_plugin_tools` 는 레지스트리와 실행 경로만
+    /// 채워서, 이 목록을 `defs` 에 섞지 않으면 모델은 플러그인 도구를 알 수 없었다. 플러그인 매니페스트는 입력
+    /// 스키마를 싣지 않으므로 속성 없는 객체(`additionalProperties`)로 알린다. 읽기 전용 모드는 `read` 권한만 보인다.
+    pub fn plugin_definitions(&self, mode: VisibilityMode) -> Vec<Value> {
+        let mut names: Vec<&String> = self.plugin_tools.keys().collect();
+        names.sort();
+        names
+            .into_iter()
+            .filter_map(|name| self.registry.get(name))
+            .filter(|spec| mode == VisibilityMode::Full || spec.permission == "read")
+            .map(|spec| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": true,
+                        }
+                    }
+                })
+            })
+            .collect()
+    }
+
     /// `delegate_task` 가 실제 sub-agent 을 돌리도록 설정을 준다.
     pub fn with_settings(mut self, settings: crate::config::Settings) -> Self {
         self.settings = Some(settings);
@@ -2921,6 +2948,10 @@ fn execute_with_options(
                 let (ok, result, message) = crate::background::run_tool(name, input, cwd);
                 return ToolOutcome { ok, result, message, policy_denied: None, images: Vec::new() };
             }
+            // Q-18: 읽기 전용 모드는 새 작업을 만들지 않는다 (목록 조회는 위에서 이미 끝났다).
+            if permission == PermissionMode::ReadOnly {
+                return ToolOutcome::denied("readOnly mode: starting a worker task is disabled");
+            }
             if prompt.is_empty() {
                 return ToolOutcome::err("worker_task requires a prompt with the title", json!({}));
             }
@@ -2947,6 +2978,9 @@ fn execute_with_options(
         }
         "worker_task_output" | "worker_task_stop" | "background_output" | "background_cancel" => {
             if matches!(name, "worker_task_stop" | "background_cancel") {
+                if permission == PermissionMode::ReadOnly {
+                    return ToolOutcome::denied("readOnly mode: cancelling a background job is disabled");
+                }
                 let id = input["id"].as_str().unwrap_or("");
                 cancel_background_job(id);
             }
@@ -2954,6 +2988,9 @@ fn execute_with_options(
             ToolOutcome { ok, result, message, policy_denied: None, images: Vec::new() }
         }
         "brain_write" | "brain_query" | "brain_read" => {
+            if name == "brain_write" && permission == PermissionMode::ReadOnly {
+                return ToolOutcome::denied("readOnly mode: writes are disabled");
+            }
             let (ok, result, message) = crate::brain::run_tool(name, input, cwd, settings);
             ToolOutcome { ok, result, message, policy_denied: None, images: Vec::new() }
         }
@@ -3011,6 +3048,9 @@ fn execute_with_options(
             )
         }
         "skill_mcp_list" | "skill_mcp_start" | "skill_mcp_stop" | "skill_mcp_call" => {
+            if name == "skill_mcp_stop" && permission == PermissionMode::ReadOnly {
+                return ToolOutcome::denied("readOnly mode: stopping a skill MCP server is disabled");
+            }
             // G-04 (p5) — 원본 파이프라인: SKILL.md → SkillRecord.mcp → SkillIndex
             // → SkillMcpManager → 도구. 매니저는 원본처럼 생명주기 동안 살아있다.
             // 입력 키는 snake_case 로 정규화되므로 두 형태 다 읽는다.
@@ -4208,6 +4248,8 @@ pub fn outside_read_roots(cwd: &Path, settings: &crate::config::Settings) -> Vec
         crate::session::legacy_attachments_dir(&cwd.to_string_lossy()),
     ];
     roots.extend(worktree_project(cwd));
+    // 이미지 서버가 만든 그림 — 다음 요청의 `image_paths` 로 다시 고칠 수 있어야 한다 (plan/41 Q-23).
+    roots.push(crate::storage::root(cwd).join("generated-images"));
     // SEC-H06: 작업 폴더의 `.connect-code/claude-addons.json` 이 임의 외부 경로를 읽기 루트에 끼워 넣지
     // 못하도록, 작업 폴더 밖 스킬은 사용자 스킬 폴더 · 데이터 폴더 · `~/.claude` 의 것만 연다.
     let mut own_bases: Vec<PathBuf> = vec![crate::session::data_root()];
@@ -4970,6 +5012,18 @@ pub async fn dispatch_delegate_task_async(
         }
         return ToolOutcome::ok(format!("background delegate started: {wid}"), value);
     }
+    // Q-25: 앞에서 돌린(또는 돌고 있는) 작업에 기대는 전경 위임도 배경 위임과 같은 규칙을 따른다 — 모르는 id 는 되돌려 보내고,
+    // 아직 도는 의존은 끝날 때까지 기다리며, 실패한 의존 위에서는 시작하지 않는다. 예전엔 검사 없이 바로 시작해
+    // 끝나지 않은·실패한 작업의 결과를 바탕으로 일하곤 했다.
+    if !depends_on.is_empty() {
+        if let Err(msg) = validate_background_dependencies(cwd, &depends_on) {
+            return ToolOutcome::err(&msg, json!({ "depends_on": depends_on }));
+        }
+        let mut wait_rx = cancel_rx.clone().unwrap_or_else(|| tokio::sync::watch::channel(false).1);
+        if let Err(why) = wait_for_dependencies(cwd, &depends_on, &mut wait_rx).await {
+            return ToolOutcome::err(&why, json!({ "depends_on": depends_on }));
+        }
+    }
     match delegate_run_with_meta_async(
         cwd,
         settings,
@@ -5600,6 +5654,9 @@ pub fn finish_background_jobs(limit: Duration, stop: &dyn Fn() -> bool) -> usize
             let _ = handle.join();
         } else {
             unfinished += 1;
+            // Q-40: 기록만 실패로 바꾸고 스레드를 그냥 두면 하위 에이전트가 계속 돌며 워크트리·프로세스를 붙잡는다 —
+            // 먼저 중지 신호를 보내 스스로 정리하며 끝나게 한다.
+            cancel_background_job(&id);
             crate::background::WorkerTaskStore::update(&workspace, |store| {
                 let _ = store.complete(&id, false, "실행이 끝나 작업을 마치지 못하고 중단했습니다.");
             });
@@ -7662,7 +7719,8 @@ pub(crate) mod tests {
                 });
             });
         }
-        let policy = crate::permissions::PermissionPolicy::new(PermissionMode::WorkspaceWrite, crate::config::RunMode::Auto);
+        // plan/42: 위험 병합(삭제·민감 파일)을 묻는 쪽은 RUN 이다 — AUTO 는 모두 허용한다.
+        let policy = crate::permissions::PermissionPolicy::new(PermissionMode::WorkspaceWrite, crate::config::RunMode::Run);
         let decide = |input: Value| policy.evaluate("apply_agent_merge", "write", &agent_merge_permission_input(&input, &repo), &repo);
         assert_eq!(decide(json!({ "taskIds": ["plain"] })), crate::permissions::PolicyDecision::Allow);
         let risky = agent_merge_permission_input(&json!({ "all": true }), &repo);
@@ -7965,6 +8023,15 @@ pub(crate) mod tests {
         assert_eq!(exec.register_plugin_tools(&dir), 1, "설정 경로에서 도구가 등록돼야 한다");
         // 어댑터 플러그인은 최소 execute 로 격상된다 (원본 ADAPTER_MIN_PERMISSION).
         assert_eq!(exec.registry.get("plug_tool").unwrap().permission, "execute");
+        // Q-19: 등록된 플러그인 도구는 모델에게 보일 스키마로도 나온다 (예전엔 레지스트리에만 있어 모델이 알 수 없었다).
+        let shown: Vec<String> = exec
+            .plugin_definitions(VisibilityMode::Full)
+            .iter()
+            .map(|d| d["function"]["name"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(shown, vec!["plug_tool".to_string()]);
+        // 어댑터는 execute 로 격상되므로 읽기 전용 모드에서는 보이지 않는다.
+        assert!(exec.plugin_definitions(VisibilityMode::ReadOnly).is_empty());
         // 작업 폴더의 어댑터는 승인 전에는 어떤 권한 모드에서도 실행하지 않는다.
         let refused = exec.execute("plug_tool", &json!({ "q": 1 }), &dir, PermissionMode::DangerFullAccess);
         assert!(!refused.ok && refused.message.contains("/hooks trust"), "{}", refused.message);
@@ -7984,6 +8051,7 @@ pub(crate) mod tests {
         // 꺼져 있으면 아무것도 등록되지 않는다 (원본 기본값 enabled=false).
         let mut off = ToolExecutor::new("t2").with_settings(crate::config::Settings::default());
         assert_eq!(off.register_plugin_tools(&dir), 0);
+        assert!(off.plugin_definitions(VisibilityMode::Full).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9028,6 +9096,28 @@ pub(crate) mod tests {
 
     /// qwen-code 비교조사(2026-12-05, plan/03 §3.2 점1) — 도구 스키마 배열이 이름순으로
     /// 안정 정렬돼야 KV-캐시/Prompt-Cache 프리픽스가 MCP 연결 순서 변동에 안 깨진다.
+    /// Q-18: 읽기 전용 모드는 상태를 바꾸는 write-light 도구(작업 생성·취소, 두뇌 쓰기, 스킬 MCP 정지)도 실행하지 않는다.
+    /// 정책은 write-light 를 `Ask` 로 두므로(BUG-010) 승인되면 여기까지 오는데, 예전엔 `todo_write` 만 막고 있었다.
+    #[test]
+    fn read_only_mode_refuses_state_changing_light_tools() {
+        let dir = ws();
+        for (name, input) in [
+            ("worker_task", json!({ "title": "T", "prompt": "P" })),
+            ("worker_task_stop", json!({ "id": "x" })),
+            ("background_cancel", json!({ "id": "x" })),
+            ("brain_write", json!({ "title": "n", "content": "c" })),
+            ("skill_mcp_stop", json!({ "skillName": "s" })),
+        ] {
+            let out = execute(name, &input, &dir, PermissionMode::ReadOnly, None);
+            assert!(!out.ok && out.policy_denied.is_some(), "{name}: {}", out.message);
+            assert!(out.message.contains("readOnly"), "{name}: {}", out.message);
+        }
+        // 읽기 쪽은 그대로 — 작업 목록(제목 없는 worker_task)과 brain_query 는 막지 않는다.
+        let list = execute("worker_task", &json!({}), &dir, PermissionMode::ReadOnly, None);
+        assert!(list.policy_denied.is_none(), "{}", list.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn visible_definitions_with_settings_is_sorted_by_name() {
         let defs = visible_definitions_with_settings(VisibilityMode::Full, &json!({}));
@@ -10153,6 +10243,74 @@ pub(crate) mod tests {
         assert!(started.elapsed() < Duration::from_millis(1800), "the wait must end at once, took {:?}", started.elapsed());
         assert!(!ran.lock().unwrap().iter().any(|o| o.contains("[B]")), "B must not have started");
         assert!(wait_until(Duration::from_secs(20), || task_status(&dir, &a_task).as_deref() == Some("completed")));
+        set_delegate_runner(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Q-25: 전경 위임도 `depends_on` 을 지킨다 — 모르는 id 는 거절, 도는 의존은 끝날 때까지 기다림, 실패한 의존 위에서는 시작하지 않음.
+    #[test]
+    fn f6_a_foreground_delegate_honours_depends_on() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bg_dir("f6");
+        let log: std::sync::Arc<std::sync::Mutex<Vec<(String, &'static str, Instant)>>> = Default::default();
+        let log_c = log.clone();
+        set_delegate_runner(Some(Box::new(move |_agent, _t, o| {
+            log_c.lock().unwrap().push((o.to_string(), "start", Instant::now()));
+            let fail = o.contains("[BAD]");
+            std::thread::sleep(Duration::from_millis(if o.contains("[A]") { 700 } else { 50 }));
+            log_c.lock().unwrap().push((o.to_string(), "end", Instant::now()));
+            if fail { (false, "boom".into()) } else { (true, "ok".into()) }
+        })));
+        let fg = |title: &str, deps: &[String]| {
+            execute(
+                "delegate_task",
+                &json!({ "title": title, "prompt": "p", "agent_id": "executor", "depends_on": deps }),
+                &dir,
+                PermissionMode::WorkspaceWrite,
+                None,
+            )
+        };
+        // 모르는 id — 시작하지 않고 되돌려 보낸다.
+        let unknown = fg("F", &["no-such-task".to_string()]);
+        assert!(!unknown.ok && unknown.message.contains("unknown task id 'no-such-task'"), "{}", unknown.message);
+        assert!(log.lock().unwrap().is_empty(), "an unknown dependency must not start the sub-agent");
+        // 도는 의존 — 끝난 뒤에 시작한다.
+        let a = bg_call(&dir, "A", &[]);
+        let a_task = a.result["taskId"].as_str().unwrap().to_string();
+        let f = fg("F", &[a_task.clone()]);
+        assert!(f.ok, "{}", f.message);
+        let log_now = log.lock().unwrap().clone();
+        let a_end = log_now.iter().find(|(o, k, _)| o.contains("[A]") && *k == "end").expect("A ended").2;
+        let f_start = log_now.iter().find(|(o, k, _)| o.contains("[F]") && *k == "start").expect("F started").2;
+        assert!(f_start >= a_end, "the foreground task must wait for its dependency");
+        // 실패한 의존 — 그 위에서는 시작하지 않는다.
+        let bad = bg_call(&dir, "BAD", &[]);
+        let bad_task = bad.result["taskId"].as_str().unwrap().to_string();
+        assert!(wait_until(Duration::from_secs(20), || task_status(&dir, &bad_task).as_deref() == Some("failed")));
+        let on_bad = fg("G", &[bad_task]);
+        assert!(!on_bad.ok && on_bad.message.contains("failed"), "{}", on_bad.message);
+        assert!(!log.lock().unwrap().iter().any(|(o, _, _)| o.contains("[G]")), "G must not have started");
+        set_delegate_runner(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Q-40: 마무리 때 끝나지 않은 백그라운드 위임에는 중지 신호를 보낸다 (기록만 실패로 바꾸고 스레드를 두지 않는다).
+    #[test]
+    fn f7_finishing_with_a_zero_limit_cancels_the_unfinished_jobs() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bg_dir("f7");
+        set_delegate_runner(Some(Box::new(|_a, _t, _o| {
+            std::thread::sleep(Duration::from_millis(1500));
+            (true, "ok".into())
+        })));
+        let a = bg_call(&dir, "A", &[]);
+        assert!(a.ok, "{}", a.message);
+        let wid = a.result["id"].as_str().unwrap().to_string();
+        let watcher = background_cancels().lock().unwrap().get(&wid).expect("cancel sender").subscribe();
+        assert!(!*watcher.borrow());
+        let unfinished = finish_background_jobs(Duration::from_millis(0), &|| true);
+        assert_eq!(unfinished, 1);
+        assert!(*watcher.borrow(), "the unfinished job must have been told to stop");
         set_delegate_runner(None);
         let _ = std::fs::remove_dir_all(&dir);
     }

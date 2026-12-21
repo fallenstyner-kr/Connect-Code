@@ -133,6 +133,35 @@ pub fn visible_text(text: &str) -> String {
     out
 }
 
+/// 카드에 보일 창 제목 — 창 제목은 앱·웹 페이지가 정한다. 줄바꿈·탭·제어문자는 공백 하나로, 폭 없는 문자와
+/// 양방향 제어문자는 `⟨U+XXXX⟩` 로 바꿔 `제목 (exe)` 줄의 순서와 내용을 속이지 못하게 하고, 120자로 줄인다.
+pub fn visible_title(title: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let mut out = String::with_capacity(title.len().min(MAX_CHARS * 4));
+    let mut pending_space = false;
+    for c in title.chars() {
+        if c.is_control() || c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        if is_hidden_format(c) {
+            out.push_str(&format!("⟨U+{:04X}⟩", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    if out.chars().count() > MAX_CHARS {
+        let mut cut: String = out.chars().take(MAX_CHARS).collect();
+        cut.push('…');
+        return cut;
+    }
+    out
+}
+
 fn is_invisible(c: char) -> bool {
     c == '\u{00A0}' || is_hidden_format(c)
 }
@@ -233,7 +262,7 @@ fn step_detail(lang: Language, step: &Step, window: Option<&str>, control: Optio
             let dy = step.dy.unwrap_or(0);
             let direction = if dy >= 0 { pick(lang, "아래로", "down") } else { pick(lang, "위로", "up") };
             let amount = dy.unsigned_abs();
-            let base = if lang == Language::Ko { format!("{direction} {amount}") } else { format!("{direction} {amount}") };
+            let base = format!("{direction} {amount}");
             match at {
                 Some(at) => with_window(format!("{base} @ {at}")),
                 None => base,
@@ -285,7 +314,7 @@ pub fn build_card(batch: &Batch, kinds: &[Option<Kind>], binding: &Binding, from
         .and_then(|t| patch_png_b64(t.patch.width, t.patch.height, &t.pixels));
     Card {
         request_id: uuid::Uuid::new_v4().simple().to_string(),
-        window_title: first_window.map(|w| w.title.clone()).unwrap_or_default(),
+        window_title: first_window.map(|w| visible_title(&w.title)).unwrap_or_default(),
         window_exe: first_window.map(|w| w.exe.clone()).unwrap_or_default(),
         steps,
         preview_png_b64,
@@ -412,6 +441,18 @@ mod tests {
             assert!(step_needs_review(&step(action, None), Some(Kind::Delete), AskBefore::Matters, true), "위험 이름은 묻는다");
         }
         assert!(step_needs_review(&step(Action::RightClick, None), None, AskBefore::Matters, true), "오른쪽 클릭은 읽혀도 묻는다");
+    }
+
+    #[test]
+    fn window_titles_cannot_reorder_or_hide_the_card_line() {
+        assert_eq!(visible_title("Inbox\n(notepad.exe)\tmail"), "Inbox (notepad.exe) mail", "줄바꿈·탭은 공백 하나");
+        assert_eq!(visible_title("A\u{202E}evil\u{200B}B"), "A⟨U+202E⟩evil⟨U+200B⟩B", "방향 제어·폭 없는 문자는 눈에 보이게");
+        assert_eq!(visible_title("   padded   "), "padded");
+        let long = "x".repeat(300);
+        let shown = visible_title(&long);
+        assert_eq!(shown.chars().count(), 121, "120자 + 줄임표");
+        assert!(shown.ends_with('…'));
+        assert_eq!(visible_title(""), "");
     }
 
     #[test]

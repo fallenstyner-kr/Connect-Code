@@ -157,12 +157,24 @@ static WEB_CONTENT: Lazy<Regex> = Lazy::new(|| {
 });
 
 /// 컨트롤 이름이 무엇을 일으키는가. `harmless` 에 맞으면 `None`. 이름은 접어서(`fold_name`) 판정한다.
+///
+/// `harmless` 는 이름의 **앞부분**만 보는 규칙이다(`orders`·`shared`·`move up` 은 끝 고정이 없다). 앞부분이 맞아도
+/// **그 뒤에 위험한 단어가 이어지면**(`Shared drive — Delete permanently`) 위험으로 판정한다 — 원본(opensky `cost.js`)은
+/// 앞부분이 맞으면 통째로 넘기지만, 여기서는 더 묻는 쪽으로만 다르다.
 pub fn named(name: &str) -> Option<Kind> {
     let folded = fold_name(name);
     let name = folded.as_str();
-    if name.is_empty() || HARMLESS.is_match(name) {
+    if name.is_empty() {
         return None;
     }
+    match HARMLESS.find(name) {
+        Some(prefix) => risky_word(&name[prefix.end()..]),
+        None => risky_word(name),
+    }
+}
+
+/// 이름(또는 그 일부)에 결제·삭제·전송·이동·동의 단어가 있는가.
+fn risky_word(name: &str) -> Option<Kind> {
     [
         (Kind::Pay, &*NAME_PAY),
         (Kind::Delete, &*NAME_DELETE),
@@ -319,6 +331,17 @@ mod tests {
         assert_eq!(named("Order history"), None);
         assert_eq!(named("Payments"), None);
         assert_eq!(named("Posts"), None);
+        assert_eq!(named("Shared"), None);
+        assert_eq!(named("Move up"), None);
+        assert_eq!(named("Order by price"), None);
+    }
+
+    #[test]
+    fn a_harmless_prefix_does_not_hide_a_risky_word_after_it() {
+        assert_eq!(named("Shared drive — Delete permanently"), Some(Kind::Delete));
+        assert_eq!(named("Orders: Pay now"), Some(Kind::Pay));
+        assert_eq!(named("Move up and send to everyone"), Some(Kind::Send));
+        assert_eq!(named("Order history — Delete all"), Some(Kind::Delete));
     }
 
     #[test]

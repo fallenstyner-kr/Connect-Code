@@ -4255,3 +4255,94 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 - **실기(디버그 빌드, 계산기·자체 WinForms 창만 — 사용자 창은 건드리지 않음)**: V-8 순검정 패널 클릭 실행 · V-4 `Delete` 버튼 → 카드에 삭제 칩·`‘Delete’ 버튼` · V-3 체크박스 카드에 "꺼짐 → 켜짐" 후 상태 검증 통과 · 정중앙 `Save` 는 카드 없이 실행 · V-5 비밀번호 칸은 읽지 않고(`controls: []`) 입력은 길이만(8) · V-6 600자 입력 정상 · U2(계산기 5·5 → 55, 어긋난 클릭은 카드) · U5(비활성 창에 `hello world`).
 - **검증**: 엔진 lib 1,829(데스크톱 220) · `desktop_control` 통합 13 · `connect-desktop` 203 · `connect-harness` 15 통과.
 - **아직 못 한 것**: V-1 물리 Esc(사람이 직접 눌러야 함), V-2 UAC 관리자 창에 실제 입력, V-7 Electron·UWP 입력(VS Code 는 사용자 창이라 쓰지 않음). D-15(UIA 가 Chromium 접근성을 켜는 부작용)는 측정하지 않았다. D-16(P4·P5)은 범위 밖.
+
+## plan_skydive 2차 점검 — plan/40 재점검 결함 수정 (2026-12-21, v1.3.14)
+
+v1.3.13 을 다시 읽어 찾은 결함(`plan/40-OPENSKY-데스크톱제어-재점검-v1.3.13-결함리포트-및-구현계획.md`)을 권장안대로 고쳤다. 새 의존성 없음. 외부 계약(도구 이름·스키마·`desktopSession`·`permission-request` 필드)은 바꾸지 않았고 `notes[]` 문구만 늘렸다.
+
+- **E-01 Esc 문이 영구히 닫히던 것** (`desktop_control.rs`): 중지 함수가 패닉하거나 멈추면 `ESC_GATE` 가 닫힌 채 남아 물리 Esc 가 호스트가 사는 동안 영구히 죽었다. 문이 닫힌 시각을 들고(`GATE_STUCK_MS`=30 초 뒤 새 Esc 가 다시 연다), 표(`GateLease`)를 드롭하면 열리며, 중지 함수는 `catch_unwind` 로 돌린다(`run_stop_guarded`). 시험 3건.
+- **E-03 토글 검증이 "사라짐"으로 오인되어 건너뛰던 것** (`uia.rs`·`windows/mod.rs`·`runner.rs`): UIA 읽기 시간 초과·적체를 `ControlGone` 으로 바꿔 `await_state` 가 검증을 생략하고 "컨트롤이 사라졌다"고 알렸다. `uia::state_of` 가 `StateRead::{Now, Gone, Unavailable}` 를 돌려주고, 읽지 못하면 1 초(`STATE_WAIT_MS`) 동안 다시 읽어 본다. 끝내 못 읽으면 `STATE_UNVERIFIED_NOTE`(눌린 토글은 되돌리지 않음), 읽을 수 있게 된 뒤 안 바뀌었으면 기존대로 `Uncertain`. 가짜 드라이버에 `unreadable_polls` 추가. 시험 3건.
+- **E-04 UIA 단일 큐 적체** (`uia.rs`): 포기한 요청이 큐에 남아 뒤따르는 요청이 모두 줄을 섰다. 처리 중 표(`InFlight`/`Ticket`)로 한 번에 하나만 처리하고, 앞의 요청이 아직 처리 중이면 새 요청은 줄을 서지 않고 바로 `Timeout`(= 읽을 수 없음 → 더 묻는 쪽)을 받는다. 작업 스레드가 요청을 끝내거나 버리면(패닉 포함) 표가 풀린다. 시험 2건.
+- **E-05 창 제목 위장** (`review.rs`): 카드의 창 제목(`reason`·`desktop.window.title`)이 앱·웹 페이지가 정한 글 그대로였다. `visible_title` — 줄바꿈·탭·제어문자는 공백 하나, 폭 없는 문자·양방향 제어는 `⟨U+XXXX⟩`, 120자 상한. 시험 1건.
+- **E-06 `HARMLESS` 앞부분 일치** (`effect.rs`): 원본(opensky `cost.js:128`)도 같은 정규식이라 `Shared drive — Delete permanently`·`Orders: Pay now` 가 통째로 무해로 판정됐다. 앞부분이 맞아도 **그 뒤 글**에서 결제·삭제·전송 단어를 다시 찾는다(원본과 다른 점 — 더 묻는 쪽으로만). 시험 1건.
+- **E-07 스크린샷이 메모리에 남던 것** (`image_store.rs`·`agent.rs`): 보관소는 프로세스 전역인데 비우는 곳이 없어 상주 엔진에 마지막 4 장(최대 32 MiB)이 남았다. 새 대화로 시작하거나 대화가 바뀌어 기록의 표지를 모두 "생략됨"으로 바꾼 직후 `release_all()` 로 비운다(시험에서는 병렬 시험을 위해 무동작, 동작은 `drop_all` 시험이 확인). 같은 대화를 이어 가는 동안은 최근 화면을 계속 둔다.
+- **E-08 옛 화면을 현재 화면으로 보고** (`agent.rs`·`report.rs`): 마지막 라운드의 실행 뒤 화면을 못 찍으면 앞 라운드의 화면이 첨부됐다. `STALE_IMAGE_NOTE` 를 `notes` 에 넣는다(`image_is_stale`). 시험 1건.
+- **E-09 확인 결과 결함 아님**: 루프 안의 `?` 로 나가면 `run_command` 가 `Err` 를 돌려주고 `main.rs:226` 이 그대로 프로세스를 끝낸다 — 호스트는 엔진 출력이 끊기면 `end_session()`(`main.rs:4515`)을 부른다. 코드 변경 없음.
+- **E-10 부분 성공 뒤 정리** (`ffi.rs`·`windows/mod.rs`): `mouse_buttons` 가 실패하면 같은 버튼의 뗌을 한 번 더 보내고(입력을 다시 보내는 것이 아니라 눌림을 푼다 — ACT-1 과 충돌하지 않음), 유니코드 입력은 서로게이트 쌍을 **한 번의 `SendInput`**(`unicode_units`)으로 보낸다(반쪽 글자 방지). 시험 1건.
+- **E-11 카드 보강이 끝내 안 붙던 경우** (`overlay_enhancements.js`): 고정 2 초 재시도를 `MutationObserver` 로 바꿨다(카드가 3.5 초 늦게 그려져도 보강). 표식 없는 카드는 **사유 문구가 같은 것**만 쓴다(일반 카드와 섞이지 않음). 끝내 못 찾으면(상한 = 카드 대기, 최대 30 초) 같은 요청에 `permissionDecision` **deny** 로 답한다 — 새 메시지 종류 없음, 호스트 변경 없음.
+- **E-02 Esc 의 범위** (결정 D-C = 권장안): `desktop-session` 을 `desktop_act` 호출이 도는 동안(카드 대기 포함)만 켠다(`desktop_act` → `desktop_act_inner` 래퍼가 끝나면 끈다). 모델이 생각하는 시간·다른 도구를 쓰는 동안 사용자가 다른 앱에서 누른 Esc 가 실행을 끊지 않는다. 실행 끝의 기존 해제는 안전망으로 남긴다.
+- **E-12**: `review.rs` 의 같은 두 분기(`if lang == Ko { 같은 식 } else { 같은 식 }`) 정리.
+- **시험 부채**: `screenshot_definition_is_exposed_when_available_and_in_read_only_too` 가 다른 시험이 잠깐 켜 두는 `CONNECT_DESKTOP_HOST` 때문에 간헐 실패 — 개수가 아니라 이름으로 본다.
+- **버전**: 1.3.13 → 1.3.14 (`Cargo.toml` · VS Code · VS2022 동기화).
+- **검증**: 엔진 lib 1,839(데스크톱 229) · `desktop_control` 통합 13 · `connect-desktop` 206 · `connect-harness` 15. 실기(디버그 빌드, 계산기·자체 WinForms 창만): V-3 토글(꺼짐 → 켜짐, 카드·상태 검증) · V-4 `Delete` 카드 · V-5 비밀번호 칸 비읽기 · V-8 순검정 클릭 · 중앙 `Save` 무카드 클릭 · U2 계산기 `5,5 → 55` · U5 배경 창 `hello world` 입력 · V-6 600 자 입력(사용자가 마우스를 움직이면 `user-took-over` 로 멈추는 것은 의도 — 샘플러로 사람의 이동을 확인했고, 손대지 않은 실행은 600 자 완료). CDP: 승인 카드 16/16, 실패 시 잠김·늦은 카드 보강, **3.5 초 늦은 카드 보강 · 카드 둘이 섞이지 않음 · 끝내 안 뜨면 거부 응답**.
+- **아직 못 한 것**: V-1 물리 Esc(이번 수정 E-01·E-02 와 직접 관련 — 사람이 직접 눌러야 함), V-2 UAC 관리자 창, V-7 Electron·UWP 입력, D-15(UIA 의 Chromium 접근성 부작용 미측정), D-11①(한 턴의 둘째 `desktop_act` 거절 — 결정 D-B 기본값).
+
+## tool loop 반복 중단 원인 수정 — 잘린 `read_file` 결과에 "이미 컨텍스트에 있음"을 답하던 결함 (2026-12-21, v1.3.15)
+
+**증상.** 모델이 같은 파일(`lsp.rs`, `ponytail-statusline.*` 등)을 되풀이해 읽다가 `[Tool Loop Recovery]` 두 번 뒤 `stop_reason = "tool-loop"` 로 중단됐다(실행 이력 392건 중 9건, 세션 `df126e` 에서 12회 확인).
+
+**원인.** 출력 게이트(`gate.rs`)가 큰 `read_file` 결과를 앞 1/5·뒤 4/5 봉투(`artifactId`)로 줄이면 모델은 가운데를 못 본다. 그런데 재읽기 단축 캐시(`file_read_cache.rs`)는 읽은 직후 "히스토리에 남아 있음"으로 기록돼 있었고, 퇴거는 **압축**이 결과를 지울 때만 걸렸다 — 게이트가 자른 경우는 처리되지 않았다. 모델이 같은 파일을 다시 읽으면 `file_unchanged: previously read content is still in context`(148자)만 돌아와 새 정보가 없었고, 같은 호출 3회에서 반복 가드가 걸렸다. 봉투 안내문도 "전체 원본은 artifactId 로 복원 가능"뿐이라 복원 도구(`context_restore`)를 알려 주지 않았다. 구버전 `dist` 엔진으로 모의 서버를 돌려 재현했다(같은 큰 파일을 두 번 읽으면 둘째가 `file_unchanged`).
+
+**수정.**
+- `agent.rs`: 도구 결과를 게이트에 건 직후, `read_file` 이고 결과가 게이트 봉투(`gate_truncated`: 최상위 `truncated:true` + `artifactId`)이면 `executor.mark_file_evicted(path)` — 다음 읽기가 실제로 일어난다. `read_file` 자신의 `truncated`(줄 수 한도) 필드는 봉투가 아니다.
+- `gate.rs`: 봉투 `note` 를 `truncation_note` 로 — "가운데가 생략됐다. `read_file` 에 `offset`/`limit` 으로 필요한 구간만 읽거나 `context_restore(artifactId=…, lineStart=…)` 로 구간별 복원"(`read_file` 이 아닌 도구는 `context_restore` 만, 영문 UI 는 영문). `Full output sha256` 은 그대로.
+- 시험 3건: `a_truncated_read_file_note_says_how_to_get_the_rest` · `a_truncated_non_read_tool_note_points_only_at_restore`(gate) · `only_a_gate_envelope_counts_as_truncated`(agent).
+
+**실측.** 같은 큰 파일을 두 번 읽는 모의 서버 대본: 구버전(`dist`)은 둘째 읽기가 `file_unchanged`, 새 빌드는 둘째도 봉투(실제 읽기)를 받는다.
+
+**확인하지 못한 것(추정).** HEX_TTD 의 `run-1c11957…`(58회 반복)은 `read_file` 이 아니라 `bash` 였다. 명령 자체는 정상(`ok:true`)이었고, 직전에 "LLM 요약 실패(120000ms 시간 초과) — 추출 폴백 / 196K→27K 압축"이 있었다 — 압축으로 앞선 조회 결과가 사라져 같은 조회를 되풀이했을 가능성이 크지만 도구 출력이 저장돼 있지 않아 직접 확인하지 못했다. 요약 시간 제한(120초)을 늘릴지는 사용자 결정 대기. 반복 가드(3회)와 복구 안내(2회) 자체는 바꾸지 않았다.
+
+
+## 전체 기능 전수 점검 — plan/41 결함 검증 후 타당한 것만 수정 (2026-12-21, v1.3.16)
+
+plan/41(v1.3.15 읽기 전용 점검, 결함 Q-01~Q-51)의 항목을 하나씩 실제 코드로 확인해 **타당한 것만** 고쳤다. 틀린 주장(Q-03·Q-04·Q-05·Q-38)은 바꾸지 않았다.
+
+**수정한 것(시험 동반).**
+- **Q-01(P0)** `agent.rs`: `desktop_act` 의 입력한 글자가 `tool-call`·`tool-error` 이벤트와 `PRE_TOOL_USE`/`POST_TOOL_USE` 훅 페이로드에 평문으로 나가던 것 — 이벤트용 `event_input`(`report::masked_input`)으로 통일. 통합 시험 `assert_no_typed_text_leaked` 를 `permissionRequest` 외 모든 stdout 줄로 강화(고리 하나를 되돌리면 시험이 실패함을 확인).
+- **Q-02** `gate.rs`·`agent.rs::gated_display`: 한글 등 다바이트 글자를 바이트로 재서 짧은 출력도 자르던 것 — 글자 수 기준.
+- **Q-06** `permissions.rs`: `exec-trust.json` 을 사용자 상태 파일(쓰기 보호)에 추가.
+- **Q-07** `config.rs`: `connectCode` 래퍼와 같은 단계의 다른 최상위 키(`baseUrl` 등)가 버려지던 것 — 형제 키 보존(`unwrap_connect_code`).
+- **Q-08** 데스크톱 `main.rs`: 설정 저장·가져오기가 `desktop`·`ui` 섹션(및 `undo`)을 거부하던 것.
+- **Q-11** `compact.rs`: 압축 뒤 파일 복원 예산이 창 여유분(1/4)을 넘지 않게(`post_compact_restore_budget`).
+- **Q-13** `agent.rs`: 데몬에서 한 번 눌린 Ctrl+C 가 이후 모든 턴의 큐 이어받기를 막던 것 — 새 턴에서 초기화, 데몬은 3초 안의 두 번째 Ctrl+C 만 강제 종료. **실제 Ctrl+C 로는 확인하지 못했다.**
+- **Q-14** `provider.rs`: `set_model` 이 에코 범위를 다시 계산하지 않던 것 · Anthropic 요청에 `reasoning_effort` 가 섞이던 것 · `message_delta` 에 `usage` 가 없으면 출력 토큰을 0 으로 덮던 것. **토큰 집계 쪽은 실서버로 확인하지 못했다.**
+- **Q-16** `agent.rs`: 상주 엔진의 다음 실행에서 화면 전송 동의가 남던 것 — 새 턴마다 초기화(저장하지 않는다는 규칙 유지).
+- **Q-17** `agent.rs`: `ast_grep_replace` 의 되돌리기 — 경로 생략·폴더 지정이면 빈 목록 또는 `unreadable` 로 기록돼 복구가 안 되던 것을 셸처럼 작업 폴더 스냅샷+차이 기록으로.
+- **Q-18** `tools.rs`: 읽기 전용 모드에서 `worker_task`(생성)·`worker_task_stop`·`background_cancel`·`brain_write`·`skill_mcp_stop` 이 실행기에서 막히지 않던 것(`todo_write` 만 막혀 있었음). 정책(`write-light`=Ask, BUG-010)은 바꾸지 않았다.
+- **Q-19** `tools.rs::plugin_definitions`·`agent.rs`: 등록된 플러그인 도구가 모델의 도구 목록(`defs`)과 `tool_search` 카탈로그에 없어 모델이 부를 수 없던 것. 입력 스키마는 매니페스트에 없어 속성 없는 객체로 알린다.
+- **Q-20** `hooks.rs`: `${CLAUDE_PLUGIN_ROOT}` 가 훅 `args` 에서는 치환되지 않던 것.
+- **Q-23** `tools.rs`: 하위 에이전트가 만든 이미지(`<저장소>/generated-images/`)를 후속 편집 입력으로 읽을 수 없던 것.
+- **Q-24** `agent.rs::sub_agent_images`: 엔진이 덧붙인 user 메시지(권한 안내·시스템 알림·이미지 표지)가 사용자 첨부 이미지를 가리던 것.
+- **Q-25** `tools.rs`: 전경 `delegate_task` 가 `depends_on` 을 검증·대기하지 않던 것 — 배경 위임과 같은 규칙.
+- **Q-33** `webview.rs`: `taskState` 의 다섯 칸을 빈 문자열로 버리던 것.
+- **Q-39** `office.rs`: 읽을 수 없는 `excel_read` 범위(`A1:INVALID`)를 `A1` 로 바꿔 성공시키던 것 — 오류로.
+- **Q-40** `tools.rs::finish_background_jobs`: 끝나지 않은 배경 위임을 기록만 실패로 바꾸고 중지 신호를 보내지 않던 것.
+- **Q-42** `p14_kb.rs`·`brain.rs`: 컴파일 페이지 쓰기 실패를 `unwrap_or(0)` 으로 삼키던 것 — 결과에 `error`/`compileError` 로 실는다. 저장 위치(`secondBrain.path` 와의 불일치)는 의도가 모호해 바꾸지 않았다.
+- **Q-43** `p12_auth.rs`: 최상위 `otel` 설정이 `otel_status` 에서 "disabled" 로 보이던 것.
+- **Q-44** `session_view.rs`: BOM 이 있는 `session.json` 이 빈 대화로 읽히던 것.
+- **Q-48** 데스크톱 `main.rs`: 작업 폴더 밖의 없는 경로 저장이 "다시 만들 수 있음" 으로 답하던 것 — 거절.
+
+**타당하지 않아 바꾸지 않은 것.** Q-03·Q-04(도구 이름·입력 키는 `provider.rs::normalize_turn` 이 모든 출력에서 이미 정규화한다) · Q-05(`ToolExecutor::execute` 가 미승인 작업 폴더 실행을 이미 거절한다 — 고정 시험 `a_sub_agent_does_not_run_an_unapproved_workspace_program` 추가) · Q-38(`ast_grep_preview` 는 검색만 하는 시험 실행으로 문서화돼 있다).
+
+**적용하지 않은 것(사유).** Q-12(데몬 재로드 승인 중단 — 설계를 다시 해야 한다) · Q-22(워크트리 스킬 MCP — 승인 판정이 작업 폴더 기준이라 인덱스만 바꾸면 승인을 건너뛸 수 있어 워크트리 통합 시험이 필요) · Q-09·Q-10·Q-15·Q-21·Q-26·Q-27·Q-34~Q-37·Q-41·Q-46·Q-47·Q-49·Q-50(확인·시험을 마치지 못했다) · Q-45·`RUST/vs2022/` 삭제(사용자 승인 대기) · Q-28~Q-32·Q-51(C#·IDE 래퍼 — VS2022 빌드·화면 검증은 요청 때만).
+
+
+## RUN / AUTO 권한 모드 재정의 — plan/42 (2026-12-21, v1.3.17)
+
+사용자 결정 `D-1`~`D-5`(plan/42 §3)에 따라 두 모드의 뜻을 바꿨다. 새 의존성 없음.
+
+**바뀐 계약.**
+- **RUN** — 예전 AUTO 의 정책을 이어받는다: 일반 읽기·쓰기·명령·**네트워크**·MCP 는 묻지 않고, 삭제·민감 파일·작업공간 밖 쓰기·밖 읽기·위험 명령(`critical`)은 묻는다(사람이 없으면 거부, `--yes` 면 `guarded` 만 허용). `run.confirmCritical` 기본값을 `true` → `false` 로 바꿔 네트워크를 기본으로 묻지 않는다. `run.autoApprove: false`·`run.confirmCritical: true` 를 명시한 사용자는 그대로 확인을 받는다(`D-5`).
+- **AUTO** — **모든 권한을 묻지 않고 허용**한다: `guarded`·`critical`·`sensitive`·작업공간 밖 읽기/쓰기·네트워크·MCP(`requireExecApproval` 포함)·`desktop_screenshot` 화면 전송 동의·`desktop_act` 입력 승인 카드까지(`D-2`). 단 읽기 전용 권한과 PLAN 의 차단(`D-3`), `ask_user_question` 질문(`D-4`), `exec_gate`(미승인 저장소 프로그램·LSP·플러그인·훅, `D-5`)는 그대로다. `desktop_act` 의 대상 고정(`guard`)·`desktop-session` 표시·물리 Esc 중지도 AUTO 에서 유지된다.
+- **기본 실행 모드**는 `auto` → `run`(`D-1`): `Settings::default().mode`·`SettingsSchema` 기본·`ensure_installed` 가 쓰는 첫 설정 파일(이제 `s.mode`)·데스크톱 초기 설정 두 곳·`configured_mode`·`init` 폴백·설정 편집기 기본값·VS Code `connectCode.mode` 기본. 이미 `"mode": "auto"` 를 저장한 사용자는 그대로 AUTO 이므로 시작 때 경고 문구(아래)로 알린다.
+
+**코드.**
+- `config.rs`: `RunMode::grants_all_permissions()`(AUTO 만 참) 신설, 기본 모드 `Run`.
+- `permissions.rs::PermissionPolicy::evaluate`: 읽기 분기에 AUTO 면 밖 읽기도 허용, ③(읽기 전용·계획) 직후 `③-1` 로 AUTO 면 모두 `Allow`(질문 ②와 가드 ③이 먼저). `run_confirm_critical` 기본값 3곳을 `false` 로.
+- `agent.rs`: `screen_consent_shortcut` 에 `grants_all_permissions()` 추가, `desktop_act` 의 `asked` 는 AUTO 면 `false`. 하위 에이전트 판정(`runs_without_a_card`)은 같은 정책을 쓰므로 기본 RUN 이 하위 에이전트의 네트워크 도구도 막지 않는다(명시 `run.confirmCritical: true` 면 거부).
+- `webview_state.rs`: AUTO 경고 문구를 사실에 맞게 교체("삭제·민감 파일·작업공간 밖·위험 명령을 포함한 모든 권한이 승인 없이 실행됩니다"). `args.rs`: `--mode` 도움말에 run/auto 차이. `agent_manager.rs`·`sub_agent_tools.rs`: 문구.
+- 웹뷰: `index.html`(RUN 옵션 설명 `mode.run.desc` 신설, AUTO 경고 교체)·`i18n/{ko,en}.json`·`overlay.js`. VS Code `package.json` 기본값·`USER_GUIDE.md` 모드 표.
+
+**시험.** 옛 AUTO 전제 시험을 RUN 으로 옮기고(`permissions.rs` 7개, `tools.rs` 병합 위험 확인), 네트워크 확인 시험 3건은 `run.confirmCritical: true` 명시 설정 기준으로 바꿨다. 새 시험: `auto_mode_allows_critical_sensitive_guarded_and_outside_access` · `auto_mode_still_respects_read_only_plan_and_questions` · `run_mode_does_not_ask_before_network_tools_unless_configured_to` · `run_settings_default_to_the_old_auto_contract` · `default_mode_is_run` · `only_yes_danger_full_access_and_auto_skip_the_screen_consent_question` · 데스크톱 `the_default_mode_is_run_and_an_explicit_auto_is_kept` · 통합 `auto_mode_runs_desktop_input_without_any_card`(카드 시험의 기본 모드는 RUN 으로 변경).
+
+**주의.** AUTO 에서는 `rm -rf /` 같은 `critical` 명령도 카드 없이 허용된다(사용자 결정). 이전에 `--yes` 로도 막히던 critical 은 AUTO 에서 더 이상 막히지 않는다. VS Code 확장의 TS 폴백(`PermissionPolicy.ts` 등)과 VS2022 확장은 동기화하지 않았다(Windows 는 데스크톱 호스트 브리지를 쓴다).

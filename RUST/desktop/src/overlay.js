@@ -40,7 +40,7 @@
           save: "저장", cancel: "취소", close: "닫기", saving: "저장하는 중…",
           saved: "저장했습니다.", rejected: "저장하지 못한 항목: ",
           restart: "작업 폴더를 변경하면 선택·저장 즉시 적용됩니다.",
-          modeAuto: "AUTO 는 일반 파일 변경과 명령을 묻지 않고 진행합니다 (삭제 · 작업공간 밖 읽기/쓰기는 확인).",
+          modeAuto: "RUN: 일반 파일 변경·명령·네트워크는 묻지 않고 진행(삭제 · 민감 파일 · 작업공간 밖 읽기/쓰기 · 위험 명령은 확인). AUTO ⚠: 이것들까지 포함해 모든 권한(화면 제어 포함)을 묻지 않고 진행합니다.",
           noHost: "호스트에 연결되어 있지 않습니다."
         }
       : {
@@ -50,7 +50,7 @@
           save: "Save", cancel: "Cancel", close: "Close", saving: "Saving…",
           saved: "Saved.", rejected: "Could not save: ",
           restart: "Workspace folder changes apply immediately when selected or saved.",
-          modeAuto: "AUTO runs normal edits/commands without asking (deletes & outside-workspace reads/writes ask).",
+          modeAuto: "RUN runs normal edits/commands/network without asking (deletes, sensitive files, outside-workspace reads/writes and risky commands ask). AUTO ⚠ runs EVERY permission without asking, including those and screen control.",
           noHost: "Not connected to the host."
         };
   }
@@ -761,7 +761,7 @@
       { cat: "general", key: "engine", type: "enum", choices: enums.engine || ["openai-compat", "anthropic"], title: ko ? "엔진 종류" : "Engine", desc: ko ? "사용할 LLM 프로토콜 어댑터를 선택합니다." : "LLM protocol engine.", def: "openai-compat" },
       { cat: "general", key: "model", type: "model", title: ko ? "모델 이름" : "Model", desc: ko ? "요청에 사용할 모델 ID입니다. 비워 두면 서버 기본 모델을 사용합니다." : "Model identifier.", def: "" },
       { cat: "general", key: "apiKey", type: "password", title: ko ? "API 키 (시크릿 저장소)" : "API Key (Secret Store)", desc: TEXT.apiKeyHint, def: "" },
-      { cat: "general", key: "mode", type: "enum", choices: enums.mode || ["plan", "edit", "multi-edit", "run", "auto"], title: ko ? "실행 모드" : "Operation Mode", desc: TEXT.modeAuto, def: "auto" },
+      { cat: "general", key: "mode", type: "enum", choices: enums.mode || ["plan", "edit", "multi-edit", "run", "auto"], title: ko ? "실행 모드" : "Operation Mode", desc: TEXT.modeAuto, def: "run" },
       { cat: "general", key: "permissionMode", type: "enum", choices: enums.permissionMode || ["readOnly", "workspaceWrite", "dangerFullAccess"], title: ko ? "권한 모드" : "Permission Mode", desc: ko ? "파일 쓰기 및 명령 실행의 기본 권한 범위입니다." : "Default permission scope.", def: "workspaceWrite" },
       { cat: "general", key: "permissions.nonInteractive.defaultAction", type: "enum", choices: enums.nonInteractiveAction || ["auto", "deny", "fail-fast"], title: ko ? "비대화형 기본 권한 동작" : "Non-interactive Default Action", desc: ko ? "사용자 입력을 받을 수 없는 환경에서 일반 권한 요청을 처리하는 방식입니다." : "Action when non-interactive.", def: "auto" },
       { cat: "general", key: "language", type: "enum", choices: enums.language || ["auto", "ko", "en"], title: ko ? "UI 언어" : "UI Language", desc: ko ? "인터페이스 표시 언어입니다." : "Interface language.", def: "auto" },

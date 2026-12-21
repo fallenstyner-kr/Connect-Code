@@ -1050,7 +1050,7 @@ pub(crate) fn is_internal_synthetic_prompt_for_tests(text: &str) -> bool {
     is_internal_synthetic_prompt(text)
 }
 
-fn is_internal_synthetic_prompt(text: &str) -> bool {
+pub(crate) fn is_internal_synthetic_prompt(text: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "[Incomplete Response Recovery]",
         "[Empty Response Recovery]",

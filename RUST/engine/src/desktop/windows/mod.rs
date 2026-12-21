@@ -89,7 +89,12 @@ impl DesktopDriver for WindowsDriver {
 
     fn control_state(&self, control: &Control, window: &WindowRef) -> Result<Option<bool>, DesktopError> {
         let _ = window;
-        uia::state_of(control, ffi::current_pid()).ok_or(DesktopError::ControlGone)
+        match uia::state_of(control, ffi::current_pid()) {
+            uia::StateRead::Now(state) => Ok(state),
+            uia::StateRead::Gone => Err(DesktopError::ControlGone),
+            // 사라진 것이 아니라 제때 읽지 못한 것이다 — 호출한 쪽이 다시 읽어 본다.
+            uia::StateRead::Unavailable => Err(DesktopError::Os("control state was not readable in time".into())),
+        }
     }
 
     fn move_to(&self, p: Point) -> Result<(), DesktopError> {
@@ -115,7 +120,7 @@ impl DesktopDriver for WindowsDriver {
 
     fn type_char(&self, unit: &TypeUnit) -> Result<(), DesktopError> {
         let result = match unit {
-            TypeUnit::Units(units) => units.iter().try_for_each(|u| ffi::unicode_unit(*u)),
+            TypeUnit::Units(units) => ffi::unicode_units(units),
             TypeUnit::Enter => ffi::key(0x0D, false, false).and_then(|_| ffi::key(0x0D, false, true)),
             TypeUnit::Tab => ffi::key(0x09, false, false).and_then(|_| ffi::key(0x09, false, true)),
         };

@@ -58,16 +58,16 @@ impl AutoModeWarning {
                 show: true,
                 // 39차 QA BUG-005 — 영어 환경의 CLI 에서도 한국어였다.
                 text: crate::i18n::tr(
-                    "AUTO 모드 + 비대화형 환경 — 승인 카드 없이 실행됩니다. 민감 작업은 주의하세요.",
-                    "AUTO mode in a non-interactive environment — actions run without approval cards. Take care with sensitive work.",
+                    "AUTO 모드 + 비대화형 환경 — 삭제·민감 파일·작업공간 밖·위험 명령을 포함한 모든 권한이 승인 없이 실행됩니다.",
+                    "AUTO mode in a non-interactive environment — every permission, including deletions, sensitive files, paths outside the workspace and risky commands, runs without approval.",
                 ),
             }
         } else if auto_mode {
             AutoModeWarning {
                 show: true,
                 text: crate::i18n::tr(
-                    "AUTO 모드 — 비비평적·비민감 작업은 승인 없이 실행됩니다.",
-                    "AUTO mode — non-critical, non-sensitive actions run without approval.",
+                    "AUTO 모드 — 삭제·민감 파일·작업공간 밖·위험 명령을 포함한 모든 권한이 승인 없이 실행됩니다.",
+                    "AUTO mode — every permission, including deletions, sensitive files, paths outside the workspace and risky commands, runs without approval.",
                 ),
             }
         } else {
@@ -171,6 +171,13 @@ mod tests {
         assert!(both.to_event().is_some());
         let auto_only = AutoModeWarning::evaluate(true, false);
         assert!(auto_only.show);
+        // plan/42: AUTO 는 모든 권한을 묻지 않는다 — 예전의 "비민감 작업만" 문구는 거짓이 됐다.
+        let all_ko = "모든 권한";
+        let all_en = "every permission";
+        for w in [&both, &auto_only] {
+            assert!(w.text.contains(all_ko) || w.text.contains(all_en), "{}", w.text);
+            assert!(!w.text.contains("비비평적") && !w.text.contains("non-critical"), "{}", w.text);
+        }
         let none = AutoModeWarning::evaluate(false, false);
         assert!(!none.show);
         assert!(none.to_event().is_none());

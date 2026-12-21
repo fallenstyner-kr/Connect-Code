@@ -106,6 +106,9 @@ pub struct FakeControl {
     /// 클릭하면 컨트롤이 화면에서 사라진다(메뉴가 닫힘).
     #[serde(default)]
     pub gone_after_click: bool,
+    /// 상태 확인(`control_state`)이 처음 이 횟수만큼 "제때 읽지 못함"으로 실패한다(느린 앱). 큰 값 = 끝까지.
+    #[serde(default)]
+    pub unreadable_polls: u32,
 }
 
 /// 시각 `at` 부터 키보드 포커스가 있는 칸의 id. 빈 글 = 칸을 읽을 수 없음.
@@ -214,6 +217,8 @@ struct State {
     flipped: Vec<String>,
     /// 클릭으로 사라진 컨트롤 id.
     gone: Vec<String>,
+    /// `control_state` 호출 수.
+    state_polls: u32,
 }
 
 pub struct FakeDriver {
@@ -506,6 +511,14 @@ impl DesktopDriver for FakeDriver {
         let c = self.script.controls.iter().find(|c| c.id == control.id).ok_or(DesktopError::ControlGone)?;
         if self.st().gone.contains(&c.id) {
             return Err(DesktopError::ControlGone);
+        }
+        let polls = {
+            let mut st = self.st();
+            st.state_polls += 1;
+            st.state_polls
+        };
+        if polls <= c.unreadable_polls {
+            return Err(DesktopError::Os("control state was not readable in time".into()));
         }
         Ok(self.state_of(c))
     }

@@ -307,6 +307,10 @@ impl HookExecutor {
             if let Some(root) = plugin_root {
                 hook.plugin_root = root.to_string_lossy().into_owned();
                 hook.command = hook.command.replace("${CLAUDE_PLUGIN_ROOT}", &hook.plugin_root);
+                // 셸 없이 실행하는 훅(`args`)은 셸이 `${…}` 를 풀어 주지 않는다 — 인자도 같이 바꾼다 (plan/41 Q-20).
+                for arg in hook.args.iter_mut() {
+                    *arg = arg.replace("${CLAUDE_PLUGIN_ROOT}", &hook.plugin_root);
+                }
             }
             // Claude Code 는 Windows 에서도 훅을 bash 로 돌린다 — 그 형식의 파일은 bash 문법으로 쓰여 있다.
             hook.claude_format = path.components().any(|c| {
@@ -2118,7 +2122,7 @@ mod tests {
         std::fs::create_dir_all(crate::storage::root(&ws)).unwrap();
         std::fs::write(
             plugin.join("hooks").join("hooks.json"),
-            r#"{"hooks":{"UserPromptSubmit":[{"command":"echo ${CLAUDE_PLUGIN_ROOT}"}]}}"#,
+            r#"{"hooks":{"UserPromptSubmit":[{"command":"echo ${CLAUDE_PLUGIN_ROOT}"},{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/hook.js","--x"]}]}}"#,
         )
         .unwrap();
         let registry = serde_json::json!({ "entries": [
@@ -2127,8 +2131,12 @@ mod tests {
         std::fs::write(crate::storage::root(&ws).join("claude-addons.json"), registry.to_string()).unwrap();
         let ex = HookExecutor::load(&ws);
         let hooks = ex.matching(USER_PROMPT_SUBMIT, None);
-        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks.len(), 2);
         assert!(!hooks[0].command.contains("CLAUDE_PLUGIN_ROOT"), "플러그인 루트가 전개된다");
+        // plan/41 Q-20: `args` 의 `${CLAUDE_PLUGIN_ROOT}` 도 전개된다.
+        let direct = hooks.iter().find(|h| !h.args.is_empty()).expect("args 훅");
+        assert!(direct.args.iter().all(|a| !a.contains("CLAUDE_PLUGIN_ROOT")), "{:?}", direct.args);
+        assert!(direct.args[0].ends_with("/hook.js") || direct.args[0].ends_with("\\hook.js"), "{:?}", direct.args);
         assert!(HookExecutor::exec_item(&hooks[0]).is_some(), "등록 목록은 작업 폴더 파일이므로 승인 대상");
 
         let mut settings = crate::config::Settings::default();

@@ -101,7 +101,7 @@ pub fn write_targets_of(input: &Value) -> Vec<String> {
 /// plan/12 로 `.connect-code/` 밖으로 나온 뒤에는 위의 `.connect-code` 세그먼트 규칙에 걸리지 않으므로 따로 지킨다(N-5).
 /// 이름만으로 넓게 막지 않도록 **데이터 루트 아래** 의 이 이름들로 좁힌다.
 const USER_STATE_FILES: &[&str] =
-    &["trust.json", "agents_config.json", "hooks.json", "claude-addons.json", "secrets.json", "config.json", ".env"];
+    &["trust.json", "exec-trust.json", "agents_config.json", "hooks.json", "claude-addons.json", "secrets.json", "config.json", ".env"];
 
 fn is_user_state_file(real: &Path, opts: SensitivePathOptions) -> bool {
     let Some(name) = real.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
@@ -1135,7 +1135,7 @@ impl PermissionPolicy {
             yes: false,
             read_roots: Vec::new(),
             run_auto_approve: true,
-            run_confirm_critical: true,
+            run_confirm_critical: false,
         }
     }
 
@@ -1158,7 +1158,7 @@ impl PermissionPolicy {
             yes: false,
             read_roots: Vec::new(),
             run_auto_approve: true,
-            run_confirm_critical: true,
+            run_confirm_critical: false,
         }
     }
 
@@ -1172,7 +1172,8 @@ impl PermissionPolicy {
     /// RUN 모드 설정(`run.autoApprove` · `run.confirmCritical`)을 읽는다.
     pub fn with_run_settings(mut self, settings: &crate::config::Settings) -> Self {
         self.run_auto_approve = settings.raw_bool("run.autoApprove", true);
-        self.run_confirm_critical = settings.raw_bool("run.confirmCritical", true);
+        // plan/42 D-5: RUN 이 예전 AUTO 의 권한(네트워크 포함 무승인)을 기본으로 쓴다 — 확인을 원하면 `run.confirmCritical: true`.
+        self.run_confirm_critical = settings.raw_bool("run.confirmCritical", false);
         self
     }
 
@@ -1199,7 +1200,9 @@ impl PermissionPolicy {
             return PolicyDecision::Allow;
         }
         if spec_permission == "read" {
-            let free = self.permission_mode == crate::config::PermissionMode::DangerFullAccess
+            // AUTO 는 작업공간 밖 읽기도 묻지 않는다 (plan/42 D-2 — 읽기 전용·계획 가드는 읽기 도구에 걸리지 않는다).
+            let free = self.run_mode.grants_all_permissions()
+                || self.permission_mode == crate::config::PermissionMode::DangerFullAccess
                 || self.yes
                 || !reads_outside(input, cwd, &self.read_roots);
             return if free {
@@ -1223,6 +1226,12 @@ impl PermissionPolicy {
                 _ => PolicyDecision::Deny,
             };
         }
+        // ③-1 AUTO — 모든 권한 허락 (plan/42 D-2·D-3·D-4): 읽기 전용·계획 가드(③)와 질문(②)을 지난 뒤에는
+        //      삭제·민감 파일·작업공간 밖·위험 명령·네트워크·MCP 를 모두 카드 없이 허용한다.
+        //      `exec_gate`(미승인 저장소 프로그램)는 이 정책 밖의 별도 경계라 그대로다 (D-5).
+        if self.run_mode.grants_all_permissions() {
+            return PolicyDecision::Allow;
+        }
         // ③-2 MCP 도구 호출 — 사용자 결정(2026-12-16): MCP 서버는 설치할 때 이미 승인했으므로 호출마다 묻지 않는다.
         //      (readOnly · plan 의 거부는 위 ③ 이 먼저 처리한다.)
         if spec_permission == "mcp" && !crate::exec_trust::require_exec_approval() {
@@ -1239,12 +1248,13 @@ impl PermissionPolicy {
         // ⑤ 민감 쓰기 대상 — write/execute.
         let sensitive = matches!(spec_permission, "write" | "execute")
             && is_sensitive_write_target(input, cwd);
-        // ⑥ AUTO · RUN — non-critical · non-sensitive 는 allow.
-        //    단, 삭제와 작업공간 밖 쓰기는 AUTO 에서도 묻는다 (QA BUG-007).
+        // ⑥ RUN — non-critical · non-sensitive 는 allow. (AUTO 는 ③-1 에서 이미 모두 허용했다.)
+        //    단, 삭제와 작업공간 밖 쓰기는 RUN 에서 묻는다 (QA BUG-007).
         //    (`--yes` 지정 시 critical/sensitive 가 아닌 guarded 동작은 자동 승인 — `R-09`).
         let guarded =
             confirmation_reason_within(spec_permission, input, cwd, &self.read_roots).is_some();
-        // RUN 과 AUTO 의 차이(원본): RUN 은 네트워크 도구를 확인받고, `run.autoApprove` 를 끄면 카드를 낸다.
+        // RUN 의 설정(plan/42): 기본은 예전 AUTO 와 같다(일반·네트워크 무승인). `run.confirmCritical: true` 면 네트워크 도구를,
+        // `run.autoApprove: false` 면 일반 작업도 확인받는다. 모든 것을 묻지 않는 것은 AUTO(위 ③-1)다.
         let is_run = self.run_mode == crate::config::RunMode::Run;
         let run_asks = is_run && (!self.run_auto_approve || (self.run_confirm_critical && spec_permission == "network"));
         if ((self.run_mode.skips_non_critical_cards() && !run_asks) || self.yes)
@@ -1478,13 +1488,13 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_asks_for_delete_and_outside_writes_only() {
+    fn run_mode_asks_for_delete_and_outside_writes_only() {
         let dir = std::env::temp_dir().join(format!("connect-perm-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let outside = std::env::temp_dir().join("connect-outside.txt");
         let policy = PermissionPolicy::new(
             crate::config::PermissionMode::WorkspaceWrite,
-            crate::config::RunMode::Auto,
+            crate::config::RunMode::Run,
         );
         let eval = |spec: &str, input: Value| policy.evaluate("t", spec, &input, &dir);
         // 평소 동작은 그대로 통과.
@@ -1564,7 +1574,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let state_dir = crate::storage::root(&ws);
         std::fs::create_dir_all(&state_dir).unwrap();
-        for name in ["trust.json", "agents_config.json", "hooks.json", "secrets.json", "config.json"] {
+        for name in ["trust.json", "exec-trust.json", "agents_config.json", "hooks.json", "secrets.json", "config.json"] {
             let target = state_dir.join(name);
             assert!(
                 is_sensitive_write_target(&serde_json::json!({ "path": target.to_string_lossy() }), &ws),
@@ -1658,20 +1668,20 @@ mod tests {
         };
         let outside = "../secret.txt";
         for mode in [PermissionMode::WorkspaceWrite, PermissionMode::ReadOnly] {
-            let policy = PermissionPolicy::new(mode, RunMode::Auto);
+            let policy = PermissionPolicy::new(mode, RunMode::Run);
             assert_eq!(read(&policy, "notes.txt"), PolicyDecision::Allow);
             assert_eq!(read(&policy, "not/yet/there.txt"), PolicyDecision::Allow);
             assert_eq!(read(&policy, outside), PolicyDecision::Ask);
-            let nobody = PermissionPolicy::new_with(mode, RunMode::Auto, false, true, "auto", false);
+            let nobody = PermissionPolicy::new_with(mode, RunMode::Run, false, true, "auto", false);
             assert_eq!(read(&nobody, outside), PolicyDecision::Deny);
             assert_eq!(read(&nobody.with_yes(true), outside), PolicyDecision::Allow);
             let host = PermissionPolicy::new_with(mode, RunMode::Edit, false, true, "auto", true);
             assert_eq!(read(&host, outside), PolicyDecision::Ask);
         }
-        let full = PermissionPolicy::new(PermissionMode::DangerFullAccess, RunMode::Auto);
+        let full = PermissionPolicy::new(PermissionMode::DangerFullAccess, RunMode::Run);
         assert_eq!(read(&full, outside), PolicyDecision::Allow);
         // 허용 폴더(첨부 · 스킬) 안은 묻지 않는다. 형제 폴더로 빠지는 것은 아니다.
-        let policy = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Auto)
+        let policy = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Run)
             .with_read_roots(vec![allowed.clone()]);
         let inside_allowed = allowed.join("ref.md").to_string_lossy().into_owned();
         assert_eq!(read(&policy, &inside_allowed), PolicyDecision::Allow);
@@ -1850,20 +1860,20 @@ mod tests {
     }
 
     #[test]
-    fn policy_auto_denies_critical() {
+    fn policy_run_denies_critical() {
         let p = PermissionPolicy::new(
             crate::config::PermissionMode::WorkspaceWrite,
-            crate::config::RunMode::Auto,
+            crate::config::RunMode::Run,
         );
         let input = serde_json::json!({ "command": "rm -rf /" });
         assert_eq!(p.evaluate("bash", "execute", &input, Path::new("/tmp")), PolicyDecision::Ask);
     }
 
     #[test]
-    fn policy_auto_asks_sensitive_write() {
+    fn policy_run_asks_sensitive_write() {
         let p = PermissionPolicy::new(
             crate::config::PermissionMode::WorkspaceWrite,
-            crate::config::RunMode::Auto,
+            crate::config::RunMode::Run,
         );
         let input = serde_json::json!({ "path": ".env" });
         assert_eq!(p.evaluate("write_file", "write", &input, Path::new("/tmp")), PolicyDecision::Ask);
@@ -1884,13 +1894,13 @@ mod tests {
     }
 
     #[test]
-    fn noninteractive_auto_denies_sensitive_delete_and_outside_writes() {
+    fn noninteractive_run_denies_sensitive_delete_and_outside_writes() {
         let dir = std::env::temp_dir().join(format!("connect-perm-ni-{}", uuid::Uuid::new_v4()));
         let outside = std::env::temp_dir().join("outside-target.txt");
         let _ = std::fs::create_dir_all(&dir);
         let p = PermissionPolicy::new_with(
             crate::config::PermissionMode::WorkspaceWrite,
-            crate::config::RunMode::Auto,
+            crate::config::RunMode::Run,
             false,
             true,
             "auto",
@@ -1934,7 +1944,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let p = PermissionPolicy::new(
             crate::config::PermissionMode::WorkspaceWrite,
-            crate::config::RunMode::Auto,
+            crate::config::RunMode::Run,
         );
         let bypasses = [
             r#"cmd /c del a.txt"#,
@@ -1968,7 +1978,7 @@ mod tests {
 
         let p_yes = PermissionPolicy::new(
             crate::config::PermissionMode::WorkspaceWrite,
-            crate::config::RunMode::Auto,
+            crate::config::RunMode::Run,
         )
         .with_yes(true);
 
@@ -1990,7 +2000,7 @@ mod tests {
 
         let p_ro = PermissionPolicy::new(
             crate::config::PermissionMode::ReadOnly,
-            crate::config::RunMode::Auto,
+            crate::config::RunMode::Run,
         )
         .with_yes(true);
         assert_eq!(
@@ -2040,10 +2050,12 @@ mod qa35_run_mode_tests {
     fn run_mode_network_tools_never_wait_when_nobody_can_answer() {
         let cwd = std::env::temp_dir();
         let input = json!({ "url": "https://example.com" });
+        // plan/42 D-5: 기본은 네트워크도 묻지 않는다. 확인을 원하는 사용자(`run.confirmCritical: true`)에게만 카드를 낸다.
         let decide = |terminal: bool, default_action: &str, host: bool, yes: bool| {
-            PermissionPolicy::new_with(PermissionMode::WorkspaceWrite, RunMode::Run, terminal, !terminal, default_action, host)
-                .with_yes(yes)
-                .evaluate("web_fetch", "network", &input, &cwd)
+            let mut policy =
+                PermissionPolicy::new_with(PermissionMode::WorkspaceWrite, RunMode::Run, terminal, !terminal, default_action, host).with_yes(yes);
+            policy.run_confirm_critical = true;
+            policy.evaluate("web_fetch", "network", &input, &cwd)
         };
         // 비대화형(터미널 없음 · 호스트 없음): 기본 동작이 정한다 — 기다리지 않는다.
         assert!(matches!(decide(false, "auto", false, false), PolicyDecision::Allow));
@@ -2068,16 +2080,94 @@ mod qa35_run_mode_tests {
         assert!(!matches!(ro.evaluate("mcp__srv__tool", "mcp", &input, &cwd), PolicyDecision::Allow));
     }
 
+    /// plan/42 D-5: RUN 의 기본은 예전 AUTO 와 같다(네트워크 무승인). `run.confirmCritical: true` 와 `run.autoApprove: false` 는 존중한다.
     #[test]
-    fn run_asks_before_network_tools_and_auto_does_not() {
+    fn run_mode_does_not_ask_before_network_tools_unless_configured_to() {
         let cwd = std::env::temp_dir();
         let input = json!({ "url": "https://example.com" });
         let decide = |mode| PermissionPolicy::new(PermissionMode::WorkspaceWrite, mode).evaluate("web_fetch", "network", &input, &cwd);
         assert!(matches!(decide(RunMode::Auto), PolicyDecision::Allow));
-        assert!(matches!(decide(RunMode::Run), PolicyDecision::Ask));
+        assert!(matches!(decide(RunMode::Run), PolicyDecision::Allow));
         let write = json!({ "path": "a.txt" });
         let run = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Run);
         assert!(matches!(run.evaluate("write_file", "write", &write, &cwd), PolicyDecision::Allow));
+        // 명시 설정은 존중한다.
+        let mut confirm = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Run);
+        confirm.run_confirm_critical = true;
+        assert!(matches!(confirm.evaluate("web_fetch", "network", &input, &cwd), PolicyDecision::Ask));
+        let mut manual = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Run);
+        manual.run_auto_approve = false;
+        assert!(matches!(manual.evaluate("write_file", "write", &write, &cwd), PolicyDecision::Ask));
+    }
+
+    /// `run.*` 설정 키를 실제로 읽는다 — 기본(`false`)과 명시값.
+    #[test]
+    fn run_settings_default_to_the_old_auto_contract() {
+        let mut settings = crate::config::Settings::default();
+        let p = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Run).with_run_settings(&settings);
+        assert!(p.run_auto_approve && !p.run_confirm_critical);
+        settings.raw["run"] = json!({ "autoApprove": false, "confirmCritical": true });
+        let p = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Run).with_run_settings(&settings);
+        assert!(!p.run_auto_approve && p.run_confirm_critical);
+    }
+
+    /// plan/42 D-2: AUTO 는 삭제·민감 파일·작업공간 밖·위험 명령·네트워크·MCP 를 모두 카드 없이 허용한다.
+    #[test]
+    fn auto_mode_allows_critical_sensitive_guarded_and_outside_access() {
+        let dir = std::env::temp_dir().join(format!("connect-perm-auto-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = std::env::temp_dir().join("connect-auto-outside.txt").to_string_lossy().into_owned();
+        // 사용자 상태 파일은 데이터 루트 아래의 것만 민감하다(N-5).
+        let exec_trust_file = crate::session::data_root().join("exec-trust.json").to_string_lossy().into_owned();
+        let auto = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Auto);
+        let run = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Run);
+        let cases: Vec<(&str, &str, Value)> = vec![
+            ("bash", "execute", json!({ "command": "rm -rf build" })),
+            ("bash", "execute", json!({ "command": "format c:" })),
+            ("write_file", "write", json!({ "path": ".env", "content": "x" })),
+            ("write_file", "write", json!({ "path": ".git/config", "content": "x" })),
+            ("write_file", "write", json!({ "path": exec_trust_file, "content": "x" })),
+            ("write_file", "write", json!({ "path": outside, "content": "x" })),
+            ("read_file", "read", json!({ "path": outside })),
+            ("web_fetch", "network", json!({ "url": "https://example.com" })),
+            ("mcp__srv__tool", "mcp", json!({})),
+        ];
+        for (tool, spec, input) in &cases {
+            assert_eq!(auto.evaluate(tool, spec, input, &dir), PolicyDecision::Allow, "AUTO must allow {tool} {input}");
+        }
+        // 같은 호출을 RUN 은 여전히 묻거나 거부한다 (읽기·네트워크·MCP 는 RUN 도 허용).
+        for (tool, spec, input) in cases.iter().take(6) {
+            assert_ne!(run.evaluate(tool, spec, input, &dir), PolicyDecision::Allow, "RUN must not allow {tool} {input}");
+        }
+        assert_ne!(run.evaluate("read_file", "read", &cases[6].2, &dir), PolicyDecision::Allow, "RUN asks before reading outside");
+        // 사람이 없어도(비대화형) AUTO 는 거부하지 않는다 — `--yes` 없이도.
+        let nobody = PermissionPolicy::new_with(PermissionMode::WorkspaceWrite, RunMode::Auto, false, true, "deny", false);
+        assert_eq!(nobody.evaluate("bash", "execute", &cases[0].2, &dir), PolicyDecision::Allow);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/42 D-3·D-4: AUTO 여도 읽기 전용 권한·계획 모드는 막고, 사용자에게 묻는 질문은 항상 묻는다.
+    #[test]
+    fn auto_mode_still_respects_read_only_plan_and_questions() {
+        let cwd = std::env::temp_dir();
+        let write = json!({ "path": "a.txt", "content": "x" });
+        let ro = PermissionPolicy::new(PermissionMode::ReadOnly, RunMode::Auto);
+        assert_eq!(ro.evaluate("write_file", "write", &write, &cwd), PolicyDecision::Deny);
+        assert_eq!(ro.evaluate("bash", "execute", &json!({ "command": "ls" }), &cwd), PolicyDecision::Deny);
+        assert_eq!(ro.evaluate("mcp__srv__tool", "mcp", &json!({}), &cwd), PolicyDecision::Deny);
+        let auto = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Auto);
+        assert_eq!(auto.evaluate("ask_user_question", "interactive", &json!({}), &cwd), PolicyDecision::Ask);
+        // 계획 모드는 AUTO 와 같은 필드가 아니라 다른 모드지만, 가드 순서를 고정한다: 계획은 쓰기를 막는다.
+        let plan = PermissionPolicy::new(PermissionMode::WorkspaceWrite, RunMode::Plan);
+        assert_eq!(plan.evaluate("write_file", "write", &write, &cwd), PolicyDecision::Deny);
+    }
+
+    /// plan/42 D-1: 기본 실행 모드는 RUN 이다.
+    #[test]
+    fn default_mode_is_run() {
+        assert_eq!(crate::config::Settings::default().mode, RunMode::Run);
+        assert!(!RunMode::Run.grants_all_permissions());
+        assert!(RunMode::Auto.grants_all_permissions());
     }
 }
 

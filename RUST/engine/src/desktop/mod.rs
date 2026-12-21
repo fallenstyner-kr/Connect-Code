@@ -372,8 +372,8 @@ mod tests {
         if cfg!(windows) {
             for mode in [crate::tools::VisibilityMode::Full, crate::tools::VisibilityMode::ReadOnly] {
                 let defs = definitions(&s, 200_000, mode, false, true);
-                assert_eq!(defs.len(), 1);
-                assert_eq!(defs[0]["function"]["name"], SCREENSHOT);
+                // 입력 도구는 환경 변수(`CONNECT_DESKTOP_HOST`)에 따라 함께 나올 수 있다 — 다른 시험이 그것을 잠깐 켜 두므로 개수가 아니라 이름으로 본다.
+                assert!(defs.iter().any(|d| d["function"]["name"] == SCREENSHOT), "{mode:?}");
             }
         }
     }

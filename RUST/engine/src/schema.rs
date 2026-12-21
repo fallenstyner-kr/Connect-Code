@@ -237,7 +237,7 @@ impl Default for SettingsSchema {
             model: String::new(),
             base_url: "http://127.0.0.1:8000/v1".into(),
             permission_mode: PERMISSION_MODES[1].into(),
-            mode: OPERATION_MODES[4].into(),
+            mode: OPERATION_MODES[3].into(),
             output_language: LANGUAGES[0].into(),
             language: LANGUAGES[0].into(),
             max_iterations: 198,
@@ -463,7 +463,7 @@ mod tests {
         let s = SettingsSchema::default();
         assert_eq!(s.engine, "openai-compat");
         assert_eq!(s.permission_mode, "workspaceWrite");
-        assert_eq!(s.mode, "auto");
+        assert_eq!(s.mode, "run");
         assert_eq!(s.max_iterations, 198);
         assert!((s.temperature - 0.7).abs() < f64::EPSILON);
         assert_eq!(s.max_tokens, 8_192);

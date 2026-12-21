@@ -1451,6 +1451,16 @@ pub fn collect_recent_touched_files(history: &[Value], max_files: usize) -> Vec<
     out
 }
 
+/// 압축 직후 복원할 최근 파일에 쓸 토큰 예산 `(파일당, 합계)` — 창의 **남은 여유의 4분의 1** 까지만, 그리고 예전
+/// 상한(5,000 / 50,000)을 넘지 않는다. 고정 50,000 이면 8K~32K 창에서 복원만으로 다음 요청이 창을 넘는다 (plan/41 Q-11).
+pub fn post_compact_restore_budget(window: u32, max_output: Option<u32>, used_tokens: u64) -> (u64, u64) {
+    let free = (window as u64)
+        .saturating_sub(max_output.unwrap_or(0) as u64)
+        .saturating_sub(used_tokens);
+    let total = (free / 4).min(50_000);
+    (total.min(5_000), total)
+}
+
 /// plan/03 §3.5-2: 최근 작업 파일들을 디스크에서 최신 상태로 읽어 `<system-reminder>` 텍스트로
 /// 조립한다(파일당 최대 `per_file_max_tokens`, 합계 최대 `total_max_tokens`, 바이너리/부재 제외).
 pub fn build_post_compact_file_restore_text(
@@ -2849,6 +2859,23 @@ mod tests {
         let user = msgs[1]["content"].as_str().unwrap();
         assert!(user.chars().count() < 10_200, "transcript must be capped: {}", user.chars().count());
         assert!(user.contains("GOAL_HEAD") && user.contains("LAST_STEP"), "head and tail are kept");
+    }
+
+    /// plan/41 Q-11: 복원 예산은 창의 남은 여유 안에 있고, 넓은 창에서는 예전 상한 그대로다.
+    #[test]
+    fn post_compact_restore_budget_stays_inside_the_free_window() {
+        // 8K 창: 답 예약 2K, 이미 5K → 남은 약 1.1K 의 4분의 1.
+        let (per, total) = post_compact_restore_budget(8_192, Some(2_048), 5_000);
+        assert!(total <= (8_192 - 2_048 - 5_000) / 4 && per <= total, "{per} {total}");
+        // 이미 창을 넘었으면 0 — 복원하지 않는다.
+        assert_eq!(post_compact_restore_budget(8_192, Some(2_048), 9_000), (0, 0));
+        // 16K 창에 5K 사용 중이어도 합계는 남은 여유(≈ 9K)의 4분의 1 안.
+        let (_, total) = post_compact_restore_budget(16_384, Some(2_048), 5_000);
+        assert!(total <= (16_384 - 2_048 - 5_000) / 4);
+        // 넓은 창은 예전 상한(5,000 / 50,000).
+        assert_eq!(post_compact_restore_budget(261_744, Some(20_000), 10_000), (5_000, 50_000));
+        // 답 예약을 모르면(None) 0 으로 본다.
+        assert_eq!(post_compact_restore_budget(100_000, None, 0), (5_000, 25_000));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! 윈도우 호출은 모두 이 파일에 있다. 다른 OS 에서는 아무 일도 하지 않는다.
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 카드 요청 id → 대상 창. 카드가 풀리면(허용·거부·실행 끝) 지운다.
@@ -165,21 +165,62 @@ impl Drop for EscHook {
 
 /// 중지 처리를 한 번에 하나만 돌린다 — Esc 를 누르고 있으면 키 반복이 훅 콜백을 계속 부르는데,
 /// 그때마다 스레드를 만들면 스레드가 쌓이고 생성 실패는 훅 경계에서 패닉이 된다.
-struct EscGate(AtomicBool);
+///
+/// 문은 **닫힌 시각**(ms, 0 = 열림)을 들고 있다. 중지 함수가 영원히 끝나지 않아도(파일·락 정지) 물리 Esc 가
+/// 호스트가 사는 동안 영구히 죽지 않도록, `GATE_STUCK_MS` 가 지나면 다음 Esc 가 문을 다시 연다.
+struct EscGate(AtomicU64);
+
+/// 이만큼 닫혀 있으면 멈춘 것으로 보고 새 Esc 를 받는다 — 중지는 최대 2초 대기라 정상은 이보다 훨씬 짧다.
+const GATE_STUCK_MS: u64 = 30_000;
 
 impl EscGate {
     const fn new() -> Self {
-        EscGate(AtomicBool::new(false))
+        EscGate(AtomicU64::new(0))
     }
 
     /// 처리 중이 아니면 들어간다(`true`). 이미 처리 중이면 이번 키는 버린다(`false`).
     fn try_enter(&self) -> bool {
-        !self.0.swap(true, Ordering::SeqCst)
+        self.try_enter_at(monotonic_ms())
+    }
+
+    /// `now` 는 1 이상이어야 한다(0 은 "열림"을 뜻한다).
+    fn try_enter_at(&self, now: u64) -> bool {
+        let mut current = self.0.load(Ordering::SeqCst);
+        loop {
+            if current != 0 && now.saturating_sub(current) < GATE_STUCK_MS {
+                return false;
+            }
+            match self.0.compare_exchange(current, now.max(1), Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(seen) => current = seen,
+            }
+        }
     }
 
     fn leave(&self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.store(0, Ordering::SeqCst);
     }
+}
+
+/// 프로세스가 시작한 뒤 흐른 ms + 1 (항상 1 이상).
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// 문에 들어온 동안 쥐는 표 — 드롭하면(패닉으로 풀리는 경우 포함) 문을 연다.
+struct GateLease<'a>(&'a EscGate);
+
+impl Drop for GateLease<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
+/// 중지 함수를 돌리고 문을 반드시 연다 — 함수가 패닉해도 다음 Esc 가 막히지 않는다.
+fn run_stop_guarded(gate: &EscGate, stop: impl FnOnce()) {
+    let _lease = GateLease(gate);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(stop));
 }
 
 static ESC_GATE: EscGate = EscGate::new();
@@ -309,10 +350,9 @@ mod platform {
                     // 중지는 느릴 수 있다 — 훅 콜백(시간 제한 있음)에서는 스레드만 띄운다.
                     // 한 번에 하나만, 그리고 스레드를 못 만들어도 패닉하지 않는다(이 함수는 `extern "system"` 경계다).
                     if super::ESC_GATE.try_enter() {
-                        let spawned = std::thread::Builder::new().name("desktop-esc-stop".into()).spawn(move || {
-                            sink();
-                            super::ESC_GATE.leave();
-                        });
+                        let spawned = std::thread::Builder::new()
+                            .name("desktop-esc-stop".into())
+                            .spawn(move || super::run_stop_guarded(&super::ESC_GATE, || sink()));
                         if spawned.is_err() {
                             super::ESC_GATE.leave();
                         }
@@ -406,6 +446,33 @@ mod tests {
         assert!(!gate.try_enter());
         gate.leave();
         assert!(gate.try_enter(), "끝나면 다음 Esc 를 받는다");
+    }
+
+    #[test]
+    fn esc_gate_reopens_after_a_panicking_stop() {
+        let gate = EscGate::new();
+        assert!(gate.try_enter());
+        run_stop_guarded(&gate, || panic!("중지 함수가 패닉"));
+        assert!(gate.try_enter(), "패닉해도 문은 열린다 — 다음 Esc 가 먹는다");
+    }
+
+    #[test]
+    fn esc_gate_reopens_when_a_stop_never_finishes() {
+        let gate = EscGate::new();
+        assert!(gate.try_enter_at(1_000));
+        assert!(!gate.try_enter_at(1_000 + GATE_STUCK_MS - 1), "아직 처리 중으로 본다");
+        assert!(gate.try_enter_at(1_000 + GATE_STUCK_MS), "멈춘 것으로 보고 새 Esc 를 받는다");
+        assert!(!gate.try_enter_at(1_000 + GATE_STUCK_MS + 5), "새로 닫은 문은 다시 닫혀 있다");
+    }
+
+    #[test]
+    fn esc_gate_runs_the_stop_once_and_releases() {
+        let gate = EscGate::new();
+        assert!(gate.try_enter());
+        let mut ran = 0;
+        run_stop_guarded(&gate, || ran += 1);
+        assert_eq!(ran, 1);
+        assert!(gate.try_enter());
     }
 
     #[test]

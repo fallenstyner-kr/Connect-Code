@@ -255,7 +255,15 @@ pub fn excel_read(path: &Path, sheet: &str, range: &str) -> OfficeResult {
     } else {
         range.trim().to_string()
     };
-    let (start, end) = parse_range(&effective_range);
+    // 읽을 수 없는 범위는 오류로 알린다 — 조용히 A1 로 바꾸면 엉뚱한 값이 `ok:true` 로 돌아간다 (plan/41 Q-39).
+    let (start, end) = match parse_range(&effective_range) {
+        Ok(r) => r,
+        Err(bad) => {
+            return OfficeResult::err(format!(
+                "invalid range '{bad}' — use a cell like A1 or a block like A1:C50 (no sheet name; pass it as `sheet`)"
+            ))
+        }
+    };
     let (sc, sr) = start;
     let (ec, er) = end;
     let mut out: Vec<Value> = Vec::new();
@@ -320,16 +328,17 @@ fn load_shared_strings(entries: &HashMap<String, String>) -> Result<Vec<String>,
     }
 }
 
-/// "A1" 또는 "A1:C50" → ((열,행), (열,행)).
-fn parse_range(range: &str) -> ((usize, usize), (usize, usize)) {
+/// "A1" 또는 "A1:C50" → ((열,행), (열,행)). 읽을 수 없으면 입력 그대로를 `Err` 로 돌려준다.
+fn parse_range(range: &str) -> Result<((usize, usize), (usize, usize)), String> {
     let range = range.trim();
+    let bad = || range.to_string();
     if let Some((a, b)) = range.split_once(':') {
-        let start = parse_ref(a).unwrap_or((1, 1));
-        let end = parse_ref(b).unwrap_or((1, 1));
-        (start, end)
+        let start = parse_ref(a).ok_or_else(bad)?;
+        let end = parse_ref(b).ok_or_else(bad)?;
+        Ok((start, end))
     } else {
-        let r = parse_ref(range).unwrap_or((1, 1));
-        (r, r)
+        let r = parse_ref(range).ok_or_else(bad)?;
+        Ok((r, r))
     }
 }
 
@@ -1173,6 +1182,16 @@ mod tests {
         assert_eq!(col_letter(27), "AA");
         assert_eq!(col_letter(702), "ZZ");
         assert_eq!(col_letter(703), "AAA");
+    }
+
+    /// plan/41 Q-39: 읽을 수 없는 범위는 오류다 — A1 값을 `ok:true` 로 돌려주지 않는다.
+    #[test]
+    fn parse_range_rejects_what_it_cannot_read() {
+        assert_eq!(parse_range("A1"), Ok(((1, 1), (1, 1))));
+        assert_eq!(parse_range(" B2:C4 "), Ok(((2, 2), (3, 4))));
+        assert!(parse_range("A1:INVALID").is_err());
+        assert!(parse_range("Sheet1!A1:B5").is_err());
+        assert!(parse_range("nonsense").is_err());
     }
 
     #[test]

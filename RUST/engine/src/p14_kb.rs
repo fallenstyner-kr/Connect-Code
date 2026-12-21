@@ -292,16 +292,24 @@ pub fn compile_pending(
             compiler.extract_entities_from(text, Some(raw_id))
         })
         .collect();
-    let built = compiler.save_compiled(&results, output_dir).unwrap_or(0);
+    // Q-42: 쓰기 실패를 `unwrap_or(0)` 으로 삼키면 "completed, built 0" 만 남아 원인을 알 수 없다 — 사유를 결과에 싣는다.
+    let (built, write_error) = match compiler.save_compiled(&results, output_dir) {
+        Ok(n) => (n, None),
+        Err(e) => (0, Some(e)),
+    };
     let skipped = results.iter().filter(|r| r.status == "skipped").count();
-    write_compile_diagnostic(
+    let mut diag = write_compile_diagnostic(
         brain,
         CompileDiagnosticOutcome::Completed,
         notes.len(),
         built,
         0,
         skipped,
-    )
+    );
+    if let Some(error) = write_error {
+        diag["error"] = serde_json::json!(error);
+    }
+    diag
 }
 
 /// 진단 기록 — 원본 `writeCompileDiagnostic` + `readCompileDiagnostic`.
@@ -450,6 +458,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(page.contains("중요한 본문 문장"), "본문이 사라지면 안 된다: {page} / {r}");
         assert!(page.contains("(raw raw-77)"), "{page}");
+    }
+
+    /// Q-42: 컴파일 페이지를 쓰지 못하면 사유가 결과에 남는다 (예전엔 `unwrap_or(0)` 으로 삼켰다).
+    #[test]
+    fn compile_pending_reports_why_it_could_not_write() {
+        let dir = std::env::temp_dir().join(format!("connect-kb-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let brain = serde_json::json!({ "enabled": true, "path": dir.join("brain").to_string_lossy() });
+        // 출력 폴더 자리에 파일을 둬 폴더를 만들 수 없게 한다.
+        let blocked = dir.join("concepts");
+        std::fs::write(&blocked, "not a folder").unwrap();
+        let notes = vec![("raw-1".to_string(), "# Idea\n\n- body\n".to_string())];
+        let r = compile_pending(&brain, &notes, &blocked);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r["built"], 0, "{r}");
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("Failed")), "{r}");
     }
 
     /// B-5: 기호뿐인 제목도 빈 파일 이름(`.md`)이 되지 않는다.

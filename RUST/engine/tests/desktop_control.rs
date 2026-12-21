@@ -243,7 +243,8 @@ fn run(tag: &str, sc: Scenario) -> Outcome {
         &config,
         json!({
             "engine": "openai-compat", "baseUrl": mock.url, "model": "mock-model",
-            "mode": sc.mode.unwrap_or("auto"), "permissionMode": "workspaceWrite",
+            // plan/42: 기본 실행 모드는 RUN 이다 — AUTO 는 승인 카드를 모두 건너뛰므로 카드 시험은 RUN 으로 돌린다.
+            "mode": sc.mode.unwrap_or("run"), "permissionMode": "workspaceWrite",
             "desktop": desktop,
         })
         .to_string(),
@@ -414,6 +415,11 @@ fn assert_no_typed_text_leaked(out: &Outcome) {
             assert!(!line.contains(TYPED), "도구 결과 이벤트에 입력한 글자가 있다: {line}");
         }
     }
+    // plan/41 Q-01: 도구 호출 표시(`tool-call`)·`tool-error`·훅 페이로드도 마찬가지다 — 승인 카드(사람이 확인하는 자리)를 뺀 모든 출력 줄에 글자가 없어야 한다.
+    for line in &out.stdout {
+        let is_card = line.contains("\"permissionRequest\"") || line.contains("\"permission-request\"");
+        assert!(is_card || !line.contains(TYPED), "승인 카드 밖의 출력 줄에 입력한 글자가 있다: {line}");
+    }
     let result = out.last_tool_text();
     assert!(!result.contains(TYPED), "모델에게 돌려준 결과에 입력한 글자가 있다: {result}");
 }
@@ -434,6 +440,28 @@ fn click_and_type_after_approval() {
     assert_eq!(result["typed"], json!([{ "step": 2, "chars": 5 }]));
     assert!(out.bodies.last().unwrap().contains("image_url"), "결과 화면이 이미지로 가야 한다");
     assert_eq!(out.desktop_cards, 1);
+    assert_no_typed_text_leaked(&out);
+}
+
+/// plan/42 D-2: AUTO(모든 권한 허용)는 화면 전송 동의와 입력 승인 카드를 내지 않고 바로 실행한다. 글자는 여전히 길이만 남는다.
+#[test]
+fn auto_mode_runs_desktop_input_without_any_card() {
+    let mut sc = Scenario::new(act_turns(), FAKE_NOTEPAD, vec![Reply::Silence]);
+    sc.mode = Some("auto");
+    let out = run("t1-auto", sc);
+    assert_eq!(out.code, Some(0), "stderr: {}\nstdout: {:#?}", out.stderr, out.stdout);
+    assert_eq!(out.desktop_cards, 0, "AUTO must not ask for the input: {:#?}", out.stdout);
+    assert!(
+        !out.stdout.iter().any(|l| l.contains("\"permissionRequest\"")),
+        "AUTO must not ask for the screen consent either: {:#?}",
+        out.stdout
+    );
+    let ops = out.input_ops();
+    assert!(ops.iter().any(|o| o == "click"), "{ops:?}");
+    assert_eq!(ops.iter().filter(|o| *o == "type").count(), TYPED.chars().count(), "{ops:?}");
+    let result = out.last_act_result().expect("desktop_act result in the last request");
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["typed"], json!([{ "step": 2, "chars": 5 }]));
     assert_no_typed_text_leaked(&out);
 }
 

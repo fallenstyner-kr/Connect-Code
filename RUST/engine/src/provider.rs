@@ -218,6 +218,12 @@ impl Provider {
         let m = model.trim();
         if !m.is_empty() {
             self.settings.model = m.to_string();
+            // 에코 범위(와 `prompt_cache_key`)는 모델에 묶여 있다 — 모델이 바뀌면 다시 계산한다 (plan/41 Q-14).
+            self.echo_scope = crate::reasoning_echo::echo_scope(
+                self.settings.base_url.trim_end_matches('/'),
+                &self.settings.model,
+                self.settings.api_key.as_deref().unwrap_or(""),
+            );
         }
     }
 
@@ -560,8 +566,11 @@ impl Provider {
                 None => disable_thinking(body),
             }
         }
-        if let Some(v) = &self.settings.reasoning_effort {
-            body["reasoning_effort"] = json!(v);
+        // `reasoning_effort` 는 OpenAI 호환 요청의 필드다 — Anthropic `/v1/messages` 는 모르는 필드를 400 으로 거절한다 (plan/41 Q-14).
+        if !anthropic {
+            if let Some(v) = &self.settings.reasoning_effort {
+                body["reasoning_effort"] = json!(v);
+            }
         }
         // 이 모델이 거부한 값은 `low` 로, `low` 도 거부했으면 끔으로 바꿔 보낸다.
         while let Some(sent) = body["reasoning_effort"].as_str().map(str::to_string) {
@@ -1324,7 +1333,10 @@ impl Provider {
                         saw_stop_reason = true;
                         finish_reason = Some(reason.to_string());
                     }
-                    output_tokens = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                    // 이 이벤트에 usage 가 없으면 앞에서 받은 값을 지우지 않는다 (plan/41 Q-14).
+                    if let Some(n) = v["usage"]["output_tokens"].as_u64() {
+                        output_tokens = n;
+                    }
                 }
                 Some("message_start") => {
                     if served_model.is_none() {
@@ -2683,6 +2695,30 @@ mod tests {
         let mut body = json!({});
         Provider::connect(&stub_settings()).apply_generation_params(&mut body, true);
         assert!(body.get("thinking").is_none() && body.get("reasoning_effort").is_none());
+    }
+
+    /// plan/41 Q-14: Anthropic 요청에는 `reasoning_effort` 를 싣지 않고, 모델을 바꾸면 에코 범위가 새로 계산된다.
+    #[test]
+    fn anthropic_body_has_no_reasoning_effort_and_set_model_rescopes_the_echo() {
+        let mut s = stub_settings();
+        s.reasoning_effort = Some("high".into());
+        let mut body = json!({});
+        Provider::connect(&s).apply_generation_params(&mut body, true);
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+        let mut body = json!({});
+        Provider::connect(&s).apply_generation_params(&mut body, false);
+        assert_eq!(body["reasoning_effort"], json!("high"), "OpenAI 호환 요청은 그대로");
+
+        let mut p = Provider::connect(&stub_settings());
+        let before = p.echo_scope().to_string();
+        p.set_model("another-model");
+        assert_ne!(p.echo_scope(), before, "모델이 바뀌었는데 에코 범위가 그대로다");
+        let expected = crate::reasoning_echo::echo_scope(
+            stub_settings().base_url.trim_end_matches('/'),
+            "another-model",
+            stub_settings().api_key.as_deref().unwrap_or(""),
+        );
+        assert_eq!(p.echo_scope(), expected);
     }
 
     /// 거부된 값은 low 로, low 도 거부되면 끔으로.

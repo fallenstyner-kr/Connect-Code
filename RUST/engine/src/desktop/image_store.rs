@@ -1,5 +1,9 @@
-//! 도구가 만든 이미지(스크린샷)를 실행 중 메모리에만 둔다 — 디스크·세션·로그에 쓰지 않는다 (opensky SEE-4).
+//! 도구가 만든 이미지(스크린샷)를 메모리에만 둔다 — 디스크·세션·로그에 쓰지 않는다 (opensky SEE-4).
 //! 대화 기록에는 표지 문자열만 남고, 요청을 조립할 때 표지를 이미지 블록으로 바꾼다.
+//!
+//! 보관소는 프로세스 전역이다. 같은 대화를 이어 가는 동안은 최근 화면을 모델이 계속 볼 수 있게 남겨 두고(`desktop.keepImages`),
+//! **대화가 바뀌거나 새로 시작하는 때**(`release_all`) 모두 비운다 — 그때는 어떤 표지도 더 이상 살아 있지 않아 이미지를
+//! 가리키는 것이 없다. 프로세스가 끝나면 물론 사라진다.
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -151,6 +155,25 @@ pub fn strip_markers(text: &str) -> String {
     out.trim_end().to_string()
 }
 
+/// 모든 이미지를 버린다 — 기록의 표지를 전부 "생략됨"으로 바꾼 직후에만 부른다(가리키는 표지가 없다).
+///
+/// 시험에서는 아무 일도 하지 않는다: 보관소가 프로세스 전역이라 병렬로 도는 다른 시험의 이미지를 지우면 안 된다.
+/// 이 함수의 동작은 `drop_all` 시험이 직접 확인한다.
+pub fn release_all() {
+    #[cfg(not(test))]
+    drop_all();
+}
+
+fn drop_all() {
+    lock().clear();
+}
+
+/// 보관 중인 이미지 수.
+#[cfg(test)]
+pub fn len() -> usize {
+    lock().len()
+}
+
 #[cfg(test)]
 pub fn clear_for_test() {
     lock().clear();
@@ -170,6 +193,18 @@ mod tests {
 
     fn serial() -> MutexGuard<'static, ()> {
         test_lock()
+    }
+
+    #[test]
+    fn release_all_drops_every_stored_image() {
+        let _g = serial();
+        clear_for_test();
+        let id = put("image/png", "AAAA".into(), 1, 1);
+        assert_eq!(len(), 1);
+        assert!(get(&id).is_some());
+        drop_all();
+        assert_eq!(len(), 0);
+        assert!(get(&id).is_none(), "비운 뒤에는 표지가 가리키는 것이 없다");
     }
 
     #[test]

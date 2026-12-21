@@ -96,9 +96,52 @@ pub fn state_from_expand(state: i32) -> Option<bool> {
 // ─────────────────────────── COM 스레드 ───────────────────────────
 
 enum Request {
-    ControlAt { x: i32, y: i32, self_pid: u32, reply: Sender<Option<Control>> },
-    Focus { hwnd_pid: u32, reply: Sender<Option<FieldRef>> },
+    ControlAt { x: i32, y: i32, self_pid: u32, reply: Sender<Option<Control>>, _ticket: Ticket },
+    Focus { hwnd_pid: u32, reply: Sender<Option<FieldRef>>, _ticket: Ticket },
 }
+
+/// 읽기 요청의 결과 — "아무것도 없다"와 "제때 못 읽었다"를 가른다.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Read<T> {
+    Got(T),
+    /// UI Automation 이 답했지만 읽을 것이 없다(읽지 않는 종류·가려짐·다른 요소).
+    Nothing,
+    /// 답이 제때 오지 않았거나 앞의 요청이 아직 끝나지 않았다.
+    Timeout,
+}
+
+/// 처리 중인 요청 수 — UIA 스레드는 하나라서, 멈춘 앱에 걸린 요청 뒤로 다른 요청이 줄을 서면 낡은 요청이 쌓인다.
+/// 하나라도 처리 중이면 새 요청은 줄을 서지 않고 바로 `Timeout` 을 받는다.
+pub struct InFlight(std::sync::atomic::AtomicUsize);
+
+/// 처리 중 표 — 작업 스레드가 요청을 끝내거나 버릴 때(패닉 포함) 드롭되어 풀린다.
+pub struct Ticket(&'static InFlight);
+
+impl InFlight {
+    pub const fn new() -> Self {
+        InFlight(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    /// 처리 중인 요청이 없을 때만 표를 준다.
+    pub fn try_begin(&'static self) -> Option<Ticket> {
+        self.0
+            .compare_exchange(0, 1, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+            .ok()
+            .map(|_| Ticket(self))
+    }
+
+    pub fn busy(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) != 0
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        (self.0).0.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+static IN_FLIGHT: InFlight = InFlight::new();
 
 fn worker() -> Option<&'static Sender<Request>> {
     static WORKER: OnceLock<Option<Sender<Request>>> = OnceLock::new();
@@ -117,10 +160,10 @@ fn worker() -> Option<&'static Sender<Request>> {
                 };
                 while let Ok(request) = rx.recv() {
                     match request {
-                        Request::ControlAt { x, y, self_pid, reply } => {
+                        Request::ControlAt { x, y, self_pid, reply, _ticket } => {
                             let _ = reply.send(read_control(&automation, x, y, self_pid));
                         }
-                        Request::Focus { hwnd_pid, reply } => {
+                        Request::Focus { hwnd_pid, reply, _ticket } => {
                             let _ = reply.send(read_field(&automation, hwnd_pid));
                         }
                     }
@@ -131,24 +174,64 @@ fn worker() -> Option<&'static Sender<Request>> {
         .as_ref()
 }
 
+/// 요청 하나를 보내고 `REPLY_TIMEOUT` 안에 답을 받는다. 앞의 요청이 아직 처리 중이면 보내지 않고 `Timeout`.
+fn ask<T>(make: impl FnOnce(Sender<Option<T>>, Ticket) -> Request) -> Read<T> {
+    let Some(ticket) = IN_FLIGHT.try_begin() else { return Read::Timeout };
+    let Some(tx) = worker() else { return Read::Nothing };
+    let (reply, answer) = channel();
+    if tx.send(make(reply, ticket)).is_err() {
+        return Read::Nothing;
+    }
+    match answer.recv_timeout(REPLY_TIMEOUT) {
+        Ok(Some(value)) => Read::Got(value),
+        Ok(None) => Read::Nothing,
+        Err(_) => Read::Timeout,
+    }
+}
+
+fn read_control_at(p: Point, self_pid: u32) -> Read<Control> {
+    ask(|reply, ticket| Request::ControlAt { x: p.x, y: p.y, self_pid, reply, _ticket: ticket })
+}
+
 /// 화면 점의 컨트롤. 읽을 수 없으면(권한·앱 미지원·읽지 않는 종류·시간 초과) `None`.
 pub fn control_at(p: Point, self_pid: u32) -> Option<Control> {
-    let (reply, answer) = channel();
-    worker()?.send(Request::ControlAt { x: p.x, y: p.y, self_pid, reply }).ok()?;
-    answer.recv_timeout(REPLY_TIMEOUT).ok().flatten()
+    match read_control_at(p, self_pid) {
+        Read::Got(control) => Some(control),
+        Read::Nothing | Read::Timeout => None,
+    }
 }
 
 /// 키보드 포커스 칸(이름·종류·내용은 읽지 않는다).
 pub fn focused_field(window_pid: u32) -> Option<FieldRef> {
-    let (reply, answer) = channel();
-    worker()?.send(Request::Focus { hwnd_pid: window_pid, reply }).ok()?;
-    answer.recv_timeout(REPLY_TIMEOUT).ok().flatten()
+    match ask(|reply, ticket| Request::Focus { hwnd_pid: window_pid, reply, _ticket: ticket }) {
+        Read::Got(field) => Some(field),
+        Read::Nothing | Read::Timeout => None,
+    }
 }
 
-/// 같은 컨트롤의 지금 상태. 다시 찾을 수 없거나 다른 컨트롤이 되었으면 `None`(= 사라짐).
-pub fn state_of(control: &Control, self_pid: u32) -> Option<Option<bool>> {
-    let now = control_at(control.center, self_pid)?;
-    (now.id == control.id).then_some(now.state)
+/// 컨트롤 상태 확인의 결과.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StateRead {
+    /// 같은 컨트롤이고 지금 상태(모르면 `None`).
+    Now(Option<bool>),
+    /// 그 자리에 같은 컨트롤이 없다 — 사라졌거나 다른 것으로 바뀌었다.
+    Gone,
+    /// 제때 읽지 못했다 — 사라진 것이 아니라 모르는 것이다.
+    Unavailable,
+}
+
+/// 읽은 결과를 기록한 컨트롤 id 와 맞춘다.
+pub fn classify_state(read: Read<Control>, bound_id: &str) -> StateRead {
+    match read {
+        Read::Got(now) if now.id == bound_id => StateRead::Now(now.state),
+        Read::Got(_) | Read::Nothing => StateRead::Gone,
+        Read::Timeout => StateRead::Unavailable,
+    }
+}
+
+/// 같은 컨트롤의 지금 상태.
+pub fn state_of(control: &Control, self_pid: u32) -> StateRead {
+    classify_state(read_control_at(control.center, self_pid), &control.id)
 }
 
 // ─────────────────────────── 읽기 ───────────────────────────
@@ -248,6 +331,37 @@ fn read_field(automation: &IUIAutomation, window_pid: u32) -> Option<FieldRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn control(id: &str, state: Option<bool>) -> Control {
+        Control {
+            id: id.into(),
+            role: Role::Checkbox,
+            name: "Dark".into(),
+            center: Point { x: 10, y: 10 },
+            rect: Rect { x: 0, y: 0, width: 20, height: 20 },
+            state,
+        }
+    }
+
+    #[test]
+    fn a_timeout_is_not_reported_as_a_gone_control() {
+        assert_eq!(classify_state(Read::Timeout, "a"), StateRead::Unavailable, "시간 초과는 사라짐이 아니다");
+        assert_eq!(classify_state(Read::Nothing, "a"), StateRead::Gone);
+        assert_eq!(classify_state(Read::Got(control("b", Some(true))), "a"), StateRead::Gone, "다른 컨트롤이 되었다");
+        assert_eq!(classify_state(Read::Got(control("a", Some(true))), "a"), StateRead::Now(Some(true)));
+        assert_eq!(classify_state(Read::Got(control("a", None)), "a"), StateRead::Now(None));
+    }
+
+    #[test]
+    fn only_one_request_is_in_flight_until_the_worker_finishes_it() {
+        static GATE: InFlight = InFlight::new();
+        let first = GATE.try_begin().expect("처음엔 표를 준다");
+        assert!(GATE.busy());
+        assert!(GATE.try_begin().is_none(), "처리 중이면 줄을 세우지 않는다");
+        drop(first);
+        assert!(!GATE.busy());
+        assert!(GATE.try_begin().is_some(), "끝나면 다시 받는다");
+    }
 
     fn info(control_type: i32) -> Info {
         Info { pid: 200, self_pid: 100, enabled: true, password: false, offscreen: false, control_type, toggle_available: false }

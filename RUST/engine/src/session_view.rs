@@ -97,7 +97,8 @@ impl SessionView {
             Ok(r) => r,
             Err(_) => return vec![],
         };
-        let v: Value = match serde_json::from_str(&raw) {
+        // 메모장 등이 붙인 BOM 때문에 빈 대화로 읽히지 않게 한다 — `session.rs` 와 같은 규칙 (plan/41 Q-44).
+        let v: Value = match serde_json::from_str(raw.trim_start_matches('\u{feff}')) {
             Ok(v) => v,
             Err(_) => return vec![],
         };
@@ -112,6 +113,24 @@ impl SessionView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// plan/41 Q-44: BOM 이 붙은 세션 파일도 빈 대화로 읽히지 않는다.
+    #[test]
+    fn a_session_file_with_a_bom_is_not_read_as_empty() {
+        let root = std::env::temp_dir().join(format!("connect-sv-bom-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("session.json");
+        let id = crate::session::start_new_conversation(&file).unwrap();
+        let body = json!({
+            "active": id,
+            "conversations": [ { "id": id, "messages": [ { "role": "user", "content": "hello" } ] } ]
+        })
+        .to_string();
+        std::fs::write(&file, format!("\u{feff}{body}")).unwrap();
+        let lines = SessionView::new(&file).switch_messages("new");
+        assert_eq!(lines[1]["value"].as_array().map(|a| a.len()), Some(1), "BOM 파일이 빈 대화로 읽혔다: {lines:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// 배선 검증 — 전환 메시지는 세 줄(화면이 `sessionRestored` 를 처리하고 있다).
     #[test]

@@ -1189,7 +1189,12 @@ fn redact_secret_text(value: &str) -> String {
 /// 원본 `otelStatus(settings)` — disabled → missing_endpoint → configured.
 /// 설정 경로는 `optional.otel.{enabled,endpoint}`.
 pub fn otel_status(settings: &Value) -> OtelStatus {
-    let otel = settings.get("optional").and_then(|o| o.get("otel"));
+    // Q-43: 내보내기(`agent.rs::otlp_endpoint`)·도구 노출(`tools.rs`)과 같이 최상위 `otel` 도 읽는다 —
+    // 예전엔 `optional.otel` 만 봐서 `otel.enabled` 로 켠 사용자에게 "disabled" 로 보였다.
+    let otel = settings
+        .get("optional")
+        .and_then(|o| o.get("otel"))
+        .or_else(|| settings.get("otel"));
     let enabled = otel
         .and_then(|o| o.get("enabled"))
         .and_then(|v| v.as_bool())
@@ -1948,6 +1953,11 @@ mod tests {
         assert_eq!(otel_status(&no_ep).state, OtelStatusState::MissingEndpoint);
         assert!(otel_status(&no_ep).enabled);
         let on = json!({ "optional": { "otel": { "enabled": true, "endpoint": "http://localhost:4318" } } });
+        // Q-43: 최상위 `otel` 로 켠 설정도 같은 판정을 받는다 (`optional.otel` 이 있으면 그쪽이 우선).
+        let top = json!({ "otel": { "enabled": true, "endpoint": "http://localhost:4318" } });
+        assert_eq!(otel_status(&top).state, OtelStatusState::Configured);
+        let both = json!({ "optional": { "otel": { "enabled": false } }, "otel": { "enabled": true, "endpoint": "http://x" } });
+        assert_eq!(otel_status(&both).state, OtelStatusState::Disabled);
         assert_eq!(otel_status(&on).state, OtelStatusState::Configured);
         assert_eq!(
             otel_status_text(&otel_status(&on)),

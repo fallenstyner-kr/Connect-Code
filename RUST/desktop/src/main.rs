@@ -1765,7 +1765,7 @@ fn handle_normal_ipc(
                 "baseUrl": "http://127.0.0.1:8000/v1",
                 "model": "",
                 "apiKey": "",
-                "mode": "auto",
+                "mode": "run",
                 "permissionMode": "workspaceWrite",
                 "think": "auto",
             });
@@ -3358,7 +3358,7 @@ fn start_host_threads(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>, i
                 "baseUrl": "http://127.0.0.1:8000/v1",
                 "model": "",
                 "apiKey": "",
-                "mode": "auto",
+                "mode": "run",
                 "permissionMode": "workspaceWrite",
                 "think": "auto",
             });
@@ -4628,12 +4628,12 @@ fn desktop_control_file(workspace: &str) -> std::path::PathBuf {
     dir.join(format!("control-{}.json", std::process::id()))
 }
 
-/// 설정의 실행 모드 — 없거나 모르는 값이면 `auto`.
+/// 설정의 실행 모드 — 없거나 모르는 값이면 `run`.
 fn configured_mode(config_file: &str) -> String {
     read_config_json(config_file)["mode"]
         .as_str()
         .filter(|m| connect_engine::schema::OPERATION_MODES.contains(m))
-        .unwrap_or("auto")
+        .unwrap_or("run")
         .to_string()
 }
 
@@ -5310,7 +5310,7 @@ fn send_header(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) -> Vec<S
     let mode = cfg["mode"]
         .as_str()
         .filter(|m| connect_engine::schema::OPERATION_MODES.contains(m))
-        .unwrap_or("auto");
+        .unwrap_or("run");
     let profile = active_profile_object(&ctx.config_file);
     let think = current_think_mode(&ctx.config_file);
     let _ = eval_message(
@@ -6424,6 +6424,9 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
         "skills",
         "tools",
         "undo",
+        // plan/41 Q-08: 설정 화면에 있는 항목(`desktop.*` 데스크톱 제어, `ui.*` 표시)도 저장된다.
+        "desktop",
+        "ui",
     ];
     for sec in ALLOWED_SECTIONS {
         if let Some(val) = incoming.get(*sec) {
@@ -6882,6 +6885,7 @@ fn import_settings_json(
             "ambiguityGate", "contextWindow", "contextStore", "toolOutput", "retry",
             "compaction", "outputVisibility", "goal", "plan", "planFirst", "backgroundTasks",
             "parallelAgents", "multiEdit", "hooks", "integrations", "secondBrain", "skills", "tools",
+            "undo", "desktop", "ui",
         ];
         for k in obj.keys() {
             let top = k.split('.').next().unwrap_or(k.as_str());
@@ -8970,6 +8974,8 @@ fn save_workspace_file(
             if target.exists() {
                 return Err(error);
             }
+            // Q-48: 작업 폴더 밖의 없는 경로(`../x.txt` 등)는 "다시 만들 수 있다" 가 아니라 거절이다.
+            workspace_ops::resolve_new_inside(workspace, file_path)?;
             let Some((encoding, line_ending)) = &options.recreate else {
                 return Ok(serde_json::json!({
                     "ok": false,
@@ -9379,6 +9385,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// plan/42 D-1: 설정에 모드가 없거나 모르는 값이면 RUN 이다(AUTO 는 모든 권한을 묻지 않으므로 기본이 아니다).
+    /// 명시한 `auto` 는 그대로 존중한다.
+    #[test]
+    fn the_default_mode_is_run_and_an_explicit_auto_is_kept() {
+        let dir = tmp("defmode");
+        let cfg = dir.join("config.json");
+        let path = cfg.to_str().unwrap();
+        std::fs::write(&cfg, serde_json::json!({ "model": "m1" }).to_string()).unwrap();
+        assert_eq!(configured_mode(path), "run");
+        std::fs::write(&cfg, serde_json::json!({ "mode": "nonsense" }).to_string()).unwrap();
+        assert_eq!(configured_mode(path), "run");
+        std::fs::write(&cfg, serde_json::json!({ "mode": "auto" }).to_string()).unwrap();
+        assert_eq!(configured_mode(path), "auto");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn save_settings_rejects_unknown_enum_and_keeps_api_key_out_of_config() {
         let dir = tmp("save1");
@@ -9481,6 +9503,28 @@ mod tests {
         assert!(applied.contains(&"undo".to_string()), "applied={applied:?}");
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(v["undo"]["showWarnings"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/41 Q-08: `desktop.*`·`ui.*` 설정은 "저장했습니다" 로 끝나지 않고 실제로 파일에 남는다.
+    #[test]
+    fn save_settings_persists_the_desktop_and_ui_sections() {
+        let dir = tmp("save-desktop-ui");
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, serde_json::json!({}).to_string()).unwrap();
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let m = serde_json::json!({
+            "type": "desktop:saveSettings",
+            "workspace": ws.to_string_lossy(),
+            "advanced": { "desktop.enabled": true, "desktop.askBefore": "always", "ui.hideHookNotices": false }
+        });
+        let (applied, rejected) = save_settings(cfg.to_str().unwrap(), ws.to_str().unwrap(), &m);
+        assert!(applied.contains(&"desktop".to_string()) && applied.contains(&"ui".to_string()), "applied={applied:?}");
+        assert!(rejected.is_empty(), "{rejected:?}");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(v["desktop"]["enabled"], true);
+        assert_eq!(v["ui"]["hideHookNotices"], false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10451,9 +10495,16 @@ mod tests {
         assert!(card.contains("} catch (_e) {") && card.contains("failClosed(card,"), "build errors close the card");
         assert!(card.contains("data-cc-locked"), "a locked button is never re-enabled by the 400ms timer");
         assert!(card.contains("!once.getAttribute(\"data-cc-locked\")"));
-        // 늦게 그려지는 카드도 기다린다(예전 4회·80ms → 2초).
-        assert!(card.contains("MAX_ATTEMPTS = 40"));
+        // 늦게 그려지는 카드도 기다린다 — 시간 제한 있는 재시도(4회·80ms → 2초)가 아니라 화면 변화를 지켜본다.
+        assert!(card.contains("new MutationObserver(attach)"));
+        assert!(!card.contains("MAX_ATTEMPTS"), "the fixed retry cap is gone");
         assert!(!card.contains("attempts < 4"), "the old 80ms give-up is gone");
+        // 끝내 못 찾으면 입력 내용을 못 보여 준 채 허용되지 않도록 거부로 답한다.
+        let give_up = card.find("function giveUp()").expect("give-up path exists");
+        let denied = card[give_up..].find("decision: \"deny\"").expect("a card that never showed is denied");
+        assert!(denied < 400, "the deny is sent from giveUp itself");
+        // 카드를 섞지 않는다 — 표식 없는 카드는 사유 문구가 같은 것만 쓴다.
+        assert!(card.contains("r.textContent === reason"));
     }
 
     /// 화면 제어 표시줄과 호스트 → 엔진 환경 표시.
@@ -11655,6 +11706,8 @@ mod tests {
         // 없어진 파일은 알리고, 요청하면 원래 형식으로 다시 만든다.
         let gone = save_workspace_file(ws_s, "sub/gone.txt", "kept\n", Some(1), &plain).unwrap();
         assert_eq!(gone["missing"], true, "{gone}");
+        // Q-48: 작업 폴더 밖의 없는 경로는 "없어짐" 이 아니라 거절이다.
+        assert!(save_workspace_file(ws_s, "../never-existed.txt", "x", None, &plain).is_err());
         assert!(!ws.join("sub").exists());
         let recreate = SaveOptions { recreate: Some(("utf-8-bom".into(), "crlf".into())), ..Default::default() };
         assert_eq!(save_workspace_file(ws_s, "sub/gone.txt", "kept\n", Some(1), &recreate).unwrap()["ok"], true);

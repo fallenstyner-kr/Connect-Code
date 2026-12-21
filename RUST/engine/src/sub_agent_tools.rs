@@ -6,7 +6,7 @@
 //! - `run_check` — `ReadExec`. 허용 목록의 빌드·테스트·린트·읽기 git 명령만 셸 없이 실행한다.
 //!
 //! 하위 에이전트는 승인을 물을 수 없으므로 부작용이 있는 두 도구(`write_doc` · `run_check`)는 그 실행이 이미 자동 승인인
-//! 때(AUTO · 전체 권한)에만 동작한다. 아니면 거절 사유를 돌려주고, 메인 에이전트가 대신 한다.
+//! 때(RUN · AUTO · 전체 권한)에만 동작한다. 아니면 거절 사유를 돌려주고, 메인 에이전트가 대신 한다.
 //! `ReadWrite` 는 여기 도구가 아니라 격리 git 워크트리 위임(`delegate_task`)으로 일한다 — `agent_manager::route_delegate_call`.
 
 use crate::agent_manager::ToolAccess;

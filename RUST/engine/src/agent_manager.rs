@@ -4257,8 +4257,8 @@ async fn invoke_sub_agent_with_mcp_tools(
                             return None;
                         }
                         let why = crate::i18n::tr(
-                            &format!("'{srv_name}.{real_name}': 승인이 필요한 MCP 호출인데 하위 에이전트는 승인을 물을 수 없어 부르지 않았습니다 (AUTO 모드로 실행하거나, 메인 에이전트에서 \"항상 허용\"한 도구만 부를 수 있습니다)"),
-                            &format!("'{srv_name}.{real_name}': this MCP call needs approval and a sub-agent cannot ask for it, so it was not made (run in AUTO mode, or allow the tool \"always\" in the main agent)"),
+                            &format!("'{srv_name}.{real_name}': 승인이 필요한 MCP 호출인데 하위 에이전트는 승인을 물을 수 없어 부르지 않았습니다 (RUN/AUTO 모드로 실행하거나, 메인 에이전트에서 \"항상 허용\"한 도구만 부를 수 있습니다)"),
+                            &format!("'{srv_name}.{real_name}': this MCP call needs approval and a sub-agent cannot ask for it, so it was not made (run in RUN/AUTO mode, or allow the tool \"always\" in the main agent)"),
                         );
                         if !problems.contains(&why) {
                             problems.push(why.clone());
@@ -6069,6 +6069,7 @@ required_tools:
             (sub_agent_mutations_allowed(sub), sub.server.mcp_needs_approval)
         };
         assert_eq!(state(RunMode::Auto, PermissionMode::WorkspaceWrite), (true, false), "AUTO 는 연다");
+        assert_eq!(state(RunMode::Run, PermissionMode::WorkspaceWrite), (true, false), "RUN 도 연다 (plan/42)");
         assert_eq!(state(RunMode::Edit, PermissionMode::WorkspaceWrite), (false, false), "EDIT 는 MCP 는 묻지 않지만 쓰기·실행은 닫는다");
         assert!(!state(RunMode::Plan, PermissionMode::WorkspaceWrite).0, "계획 모드");
         assert!(!state(RunMode::Auto, PermissionMode::ReadOnly).0, "읽기 전용");

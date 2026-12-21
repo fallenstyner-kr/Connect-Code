@@ -509,14 +509,25 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 바꿔 정리하게 하고, 두 번째는 즉시 끝낸다.
     {
         let ctrl_tx = cancel_tx.clone();
+        let daemon = args.daemon;
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
+            // 상주 데몬은 여러 번 중지될 수 있다 — 두 번째 누름이 3초 안에 오지 않으면 그 중지는 끝난 것으로 보고
+            // 다음 Ctrl+C 를 다시 첫 번째로 받는다 (plan/41 Q-13). 한 번 쓰고 끝나는 CLI 는 예전 그대로다.
+            while tokio::signal::ctrl_c().await.is_ok() {
                 RUN_INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = ctrl_tx.send(true);
-                if tokio::signal::ctrl_c().await.is_ok() {
+                let second = if daemon {
+                    matches!(tokio::time::timeout(Duration::from_secs(3), tokio::signal::ctrl_c()).await, Ok(Ok(())))
+                } else {
+                    tokio::signal::ctrl_c().await.is_ok()
+                };
+                if second {
                     // 두 번째 Ctrl+C — 세션 파일 쓰기는 임시 파일 + 이름 바꾸기(원자적)라 어느 시점에 끊어도
                     // 이전 내용 아니면 새 내용이다. 자식 프로세스(MCP)는 남기지 않고 끝낸다.
                     force_exit_after_interrupt();
+                }
+                if !daemon {
+                    break;
                 }
             }
         });
@@ -529,6 +540,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut history: Vec<Value> = load_history(&session_file);
     // plan_skydive P0: 이전 실행의 스크린샷은 이어 가기 전에 모두 "생략됨"으로 — 화면부터 다시 본다.
     crate::desktop::image_store::retire_older_markers(&mut history, 0);
+    // 이전 대화의 화면은 어떤 표지도 가리키지 않는다 — 메모리에서도 내려놓는다.
+    crate::desktop::image_store::release_all();
     let mut corrupt_session_notice = crate::session::take_corrupt_notice(&session_file);
     let mut unsupported_integration_notice_shown = false;
     // AGG-001: 동시 실행 프로세스 간 덮어쓰기 방지를 위해 이번 런에서 새로 추가된 메시지 시작점 추적.
@@ -2045,10 +2058,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 args.terminal,
                 args.interactive_control && matches!(args.output_format.as_str(), "json" | "webview"),
             );
+            let plugin_defs = executor.plugin_definitions(visibility);
             let schema_cache_key = tools_schema_key(
                 vis_tag,
                 effective_window,
-                mcp_defs.len(),
+                mcp_defs.len() + plugin_defs.len(),
                 auto_routing_tool_def.is_some(),
                 unlocked_tools.len(),
                 desktop_defs.len(),
@@ -2060,6 +2074,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     let mut defs = tools::visible_definitions_for_workspace(visibility, &settings.raw, &cwd);
                     defs.extend(desktop_defs.iter().cloned());
                     defs.extend(mcp_defs.iter().cloned());
+                    defs.extend(plugin_defs.iter().cloned());
                     defs.extend(skill_defs.iter().cloned());
                     if let Some(ref sub_tool) = auto_routing_tool_def {
                         defs.push(sub_tool.clone());
@@ -2090,6 +2105,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 let mut defs = tools::visible_definitions_for_workspace(visibility, &settings.raw, &cwd);
                 defs.extend(desktop_defs.iter().cloned());
                 defs.extend(mcp_defs.iter().cloned());
+                defs.extend(plugin_defs.iter().cloned());
                 defs.extend(skill_defs.iter().cloned());
                 if let Some(ref sub_tool) = auto_routing_tool_def {
                     defs.push(sub_tool.clone());
@@ -2234,11 +2250,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
             }
             if pre.full_compacted && !recent_files_before_compact.is_empty() {
+                let (per_file_budget, total_budget) =
+                    crate::compact::post_compact_restore_budget(pre.window, pre.max_output, pre.total_tokens);
                 if let Some(restore_txt) = crate::compact::build_post_compact_file_restore_text(
                     &cwd,
                     &recent_files_before_compact,
-                    5_000,
-                    50_000,
+                    per_file_budget,
+                    total_budget,
                 ) {
                     let _ = crate::compact::inject_post_compact_files_into_history(&mut history, &restore_txt);
                 }
@@ -3264,6 +3282,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     });
                     let tc = bridged_tc.as_ref().unwrap_or(&turn.tool_calls[tc_idx]);
                 let input = tc.input.clone();
+                // 데스크톱 입력은 입력한 글자를 이벤트·훅·오류 어디로도 내보내지 않는다 — 길이만 (plan/41 Q-01).
+                let masked_event_input;
+                let event_input: &Value = if crate::desktop::is_desktop_tool(&tc.name) {
+                    masked_event_input = crate::desktop::report::masked_input(&input);
+                    &masked_event_input
+                } else {
+                    &input
+                };
                 // 멀티에이전트 AUTO 2단계 로딩: 선택된 하위 에이전트를 독립 컨텍스트·전용 Skill 본문으로 실행.
                 if tc.name == "call_sub_agent" {
                     let prefetched_sub = prefetched_sub_agents.remove(&tc_idx);
@@ -3272,7 +3298,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "type": "tool-call",
                             "toolCallId": tc.id,
                             "name": tc.name,
-                            "input": input,
+                            "input": event_input,
                         }));
                     }
                     let pre = match sub_agent_hooks.remove(&tc_idx) {
@@ -3303,7 +3329,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "type": "tool-error",
                             "toolCallId": tc.id,
                             "name": tc.name,
-                            "input": input,
+                            "input": event_input,
                             "message": msg,
                             "policyDenied": "hook",
                         }));
@@ -3510,7 +3536,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 "type": "tool-error",
                                 "toolCallId": tc.id,
                                 "name": tc.name,
-                                "input": input,
+                                "input": event_input,
                                 "message": err_msg,
                             }));
                         }
@@ -3593,7 +3619,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "type": "tool-error",
                             "toolCallId": tc.id,
                             "name": tc.name,
-                            "input": input,
+                            "input": event_input,
                             "message": crate::i18n::tr("사용자가 거부했습니다.", "Permission denied by user."),
                             "policyDenied": "user"
                         }));
@@ -3622,7 +3648,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "type": "tool-error",
                             "toolCallId": tc.id,
                             "name": tc.name,
-                            "input": input,
+                            "input": event_input,
                             "message": for_user,
                             "policyDenied": "unanswered"
                         }));
@@ -3644,7 +3670,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "type": "tool-error",
                             "toolCallId": tc.id,
                             "name": tc.name,
-                            "input": input,
+                            "input": event_input,
                             "message": msg,
                             "policyDenied": why
                         }));
@@ -3663,7 +3689,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     "type": "tool-call",
                     "toolCallId": tc.id,
                     "name": tc.name,
-                    "input": input,
+                    "input": event_input,
                 }));
 
                 // ask_user_question 은 질문 흐름.
@@ -3680,7 +3706,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "type": "tool-error",
                             "toolCallId": tc.id,
                             "name": tc.name,
-                            "input": input,
+                            "input": event_input,
                             "message": msg,
                         }));
                         continue;
@@ -3756,7 +3782,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "type": "tool-error",
                         "toolCallId": tc.id,
                         "name": tc.name,
-                        "input": input,
+                        "input": event_input,
                         "message": msg,
                         "policyDenied": "workspaceExec",
                     }));
@@ -3774,7 +3800,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         crate::hooks::PRE_TOOL_USE,
                         Some(&tc.name),
                         // 훅이 없으면 큰 도구 입력(write_file 본문 등)을 복제하지 않는다.
-                        &if hooks.has_event(crate::hooks::PRE_TOOL_USE) { json!({ "tool": tc.name, "input": input }) } else { Value::Null },
+                        &if hooks.has_event(crate::hooks::PRE_TOOL_USE) { json!({ "tool": tc.name, "input": event_input }) } else { Value::Null },
                         &cancel_rx,
                         &mut queue,
                         &cancel_tx,
@@ -3793,7 +3819,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "type": "tool-error",
                         "toolCallId": tc.id,
                         "name": tc.name,
-                        "input": input,
+                        "input": event_input,
                         "message": crate::i18n::tr("사용자가 실행을 중지했습니다.", "You stopped the run."),
                     }));
                     stop_reason = "aborted".to_string();
@@ -3812,18 +3838,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "type": "tool-error",
                         "toolCallId": tc.id,
                         "name": tc.name,
-                        "input": input,
+                        "input": event_input,
                         "message": msg,
                         "policyDenied": "hook",
                     }));
                     continue;
                 }
                 // undo — 쓰기/패치/오피스/변환 도구의 모든 대상 경로에 before 스냅샷 (BUG-007).
-                let undo_targets: Vec<String> = if is_undo_tracked_tool(&tc.name) {
-                    crate::permissions::write_targets_of(&input)
-                } else {
-                    Vec::new()
-                };
+                let undo_targets: Vec<String> = undo_target_paths(&tc.name, &input);
                 for p in &undo_targets {
                     undo.record_before(p);
                 }
@@ -3839,7 +3861,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 let bash_cmd_str = input["command"].as_str().unwrap_or("");
                 let bash_is_readonly =
                     tools::normalize_tool_name(&tc.name) == "bash" && crate::shell_readonly::is_shell_command_readonly(bash_cmd_str);
-                let bash_pre_snap = if tools::normalize_tool_name(&tc.name) == "bash" && !bash_is_readonly {
+                let bash_pre_snap = if (tools::normalize_tool_name(&tc.name) == "bash" && !bash_is_readonly)
+                    || undo_uses_workspace_snapshot(&tc.name)
+                {
                     save_undo_or_warn(&undo, &cwd);
                     // 큰 작업 폴더에서는 이 단계가 수십 초 걸린다 — 한 번 느렸으면 다음부터 시작 전에 알린다(35차 BUG-015).
                     let announced_snapshot = SLOW_UNDO_SNAPSHOT.load(std::sync::atomic::Ordering::Relaxed);
@@ -3927,7 +3951,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "type": "tool-error",
                             "toolCallId": tc.id,
                             "name": tc.name,
-                            "input": input,
+                            "input": event_input,
                             "message": prefetched.message,
                             "result": prefetched.result,
                         }));
@@ -3990,7 +4014,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     "type": "tool-error",
                                     "toolCallId": tc.id,
                                     "name": tc.name,
-                                    "input": input,
+                                    "input": event_input,
                                     "message": out.message,
                                     "result": out.result,
                                 }));
@@ -4125,7 +4149,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     "type": "tool-error",
                                     "toolCallId": tc.id,
                                     "name": tc.name,
-                                    "input": input,
+                                    "input": event_input,
                                     "message": reason,
                                     "result": json!({ "aborted": true }),
                                 }));
@@ -4194,7 +4218,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 "type": "tool-error",
                                 "toolCallId": tc.id,
                                 "name": tc.name,
-                                "input": input,
+                                "input": event_input,
                                 "message": out.message,
                                 "result": out.result,
                             }));
@@ -4286,7 +4310,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "type": "tool-error",
                             "toolCallId": tc.id,
                             "name": tc.name,
-                            "input": input,
+                            "input": event_input,
                             "message": message,
                             "result": out.result,
                         }));
@@ -4367,7 +4391,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "type": "tool-error",
                             "toolCallId": tc.id,
                             "name": tc.name,
-                            "input": input,
+                            "input": event_input,
                             "message": message,
                             "result": delegated.result,
                         }));
@@ -4388,6 +4412,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     let query = input["query"].as_str().unwrap_or("").trim().to_lowercase();
                     let mut full_catalog = tools::visible_definitions_for_workspace(visibility, &settings.raw, &cwd);
                     full_catalog.extend(mcp_defs.iter().cloned());
+                    full_catalog.extend(executor.plugin_definitions(visibility));
                     full_catalog.extend(skill_defs.iter().cloned());
                     if let Some(ref sub_tool) = auto_routing_tool_def {
                         full_catalog.push(sub_tool.clone());
@@ -4480,7 +4505,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 "type": "tool-error",
                                 "toolCallId": tc.id,
                                 "name": tc.name,
-                                "input": input,
+                                "input": event_input,
                                 "message": message,
                                 "result": json!({ "aborted": true }),
                             }));
@@ -4520,7 +4545,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 "type": "tool-error",
                                 "toolCallId": tc.id,
                                 "name": tc.name,
-                                "input": input,
+                                "input": event_input,
                                 "message": message,
                                 "result": json!({ "aborted": true }),
                             }));
@@ -4605,7 +4630,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     crate::hooks::POST_TOOL_USE,
                     Some(&tc.name),
                     // 훅이 없으면 큰 입력·결과를 복제하지 않는다.
-                    &if hooks.has_event(crate::hooks::POST_TOOL_USE) { json!({ "tool": tc.name, "ok": outcome.ok, "input": input, "tool_response": outcome.result }) } else { Value::Null },
+                    &if hooks.has_event(crate::hooks::POST_TOOL_USE) { json!({ "tool": tc.name, "ok": outcome.ok, "input": event_input, "tool_response": outcome.result }) } else { Value::Null },
                     &cancel_rx,
                     &mut queue,
                     &cancel_tx,
@@ -4625,6 +4650,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 // 복원 결과(`context_restore`)는 게이트에 다시 걸지 않는다 (`N-05`).
                 let restores = tools::normalize_tool_name(&tc.name) == "context_restore";
                 let display = if restores { outcome.result.clone() } else { gated_display(&tc.name, &outcome.result, &mut gate, gate_enabled, &cwd) };
+                // 게이트가 `read_file` 결과의 가운데를 잘랐으면 그 내용은 "대화에 남아 있다"고 할 수 없다 —
+                // 재읽기 단축 캐시를 퇴거해 다음 읽기가 실제로 일어나게 한다(같은 호출 반복 방지).
+                if outcome.ok && tools::normalize_tool_name(&tc.name) == "read_file" && gate_truncated(&display) {
+                    if let Some(p) = input["path"].as_str() {
+                        executor.mark_file_evicted(p);
+                    }
+                }
                 // 실패 시 `outcome.message` 가 모델에 반드시 전달되게 보장 (`BUG-005`).
                 let tool_content = if outcome.ok {
                     display.clone()
@@ -4688,7 +4720,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "type": "tool-error",
                         "toolCallId": tc.id,
                         "name": tc.name,
-                        "input": input,
+                        "input": event_input,
                         "message": outcome.message,
                         "result": display,
                         "policyDenied": outcome.policy_denied
@@ -5570,6 +5602,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         if !queue.is_empty() {
             // 직전 턴에서 멈춘 cancel_tx 나 미설정 turn_prompt_ids 가 데몬 리로드 승인/MCP 연결에 남지 않게 초기화(P1-6).
             let _ = cancel_tx.send(false);
+            // 이전 턴의 Ctrl+C 표시를 지운다 — 남아 있으면 이후 큐 리다이렉트가 모두 무시되고 정상 종료도 130 이 된다 (plan/41 Q-13).
+            RUN_INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+            // Q-16: 화면 전송 동의는 "실행당 1회" 다 — 상주 엔진의 다음 실행은 새로 묻는다 (동의는 저장하지 않는다).
+            if args.daemon {
+                desktop_state.screen_consented = false;
+            }
             if ids_aware {
                 let next_ids = queue.pending().first().map(|p| p.client_ids.clone());
                 renderer.set_turn_prompt_ids(next_ids);
@@ -5740,6 +5778,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 crate::session::repair_unanswered_tool_calls(&session_file);
                 history = load_history(&session_file);
                 crate::desktop::image_store::retire_older_markers(&mut history, 0);
+                crate::desktop::image_store::release_all();
                 saved_cursor = history.len();
                 let refreshed_static = build_static_system_prompt(&cwd, &settings, args);
                 if refreshed_static != cached_static_system_prompt {
@@ -5988,10 +6027,16 @@ fn deferred_target_name(target: &str) -> String {
 }
 
 /// 과대한 도구 결과는 보관함에 넣고 머리·꼬리만 돌려준다.
+/// 게이트가 원본을 보관함으로 보내고 앞·뒤 일부만 남긴 결과인가.
+fn gate_truncated(display: &Value) -> bool {
+    display.get("truncated").and_then(Value::as_bool) == Some(true) && display.get("artifactId").is_some()
+}
+
 fn gated_display(tool: &str, result: &Value, gate: &mut ToolOutputGate, enabled: bool, cwd: &Path) -> Value {
     let s = result.to_string();
     let limit = if enabled { gate.threshold_chars } else { 32_000 };
-    if s.len() <= limit {
+    // 한도는 문자 수 — 한글 같은 다바이트 글자가 바이트로 재어 잘리지 않게 한다 (plan/41 Q-02).
+    if s.len() <= limit || s.chars().count() <= limit {
         return result.clone();
     }
     let gated = if enabled { gate.process(tool, &s) } else { ToolOutputGate::new(32_000).process(tool, &s) };
@@ -6859,6 +6904,22 @@ fn stage_tool_images(images: Vec<tools::ToolImage>, deferred: &mut Vec<String>) 
     }
 }
 
+/// 대상 파일을 미리 알 수 없는 쓰기 도구 — 셸처럼 작업 폴더 상태를 찍어 두고 실행 뒤 달라진 파일을 기록한다(Q-17).
+/// `ast_grep_replace` 는 `paths` 를 생략하면 작업 폴더 전체를, 폴더를 주면 그 아래 모든 파일을 바꾼다.
+/// 입력의 경로를 파일 하나씩의 스냅샷으로 쓰면 빈 목록이거나 폴더를 읽다 `unreadable` 로 남아 `/undo` 가 막혔다.
+fn undo_uses_workspace_snapshot(name: &str) -> bool {
+    tools::normalize_tool_name(name) == "ast_grep_replace"
+}
+
+/// 실행 전에 파일 단위로 before 스냅샷을 남길 경로 — 작업 폴더 스냅샷을 쓰는 도구는 비운다.
+fn undo_target_paths(name: &str, input: &Value) -> Vec<String> {
+    if is_undo_tracked_tool(name) && !undo_uses_workspace_snapshot(name) {
+        crate::permissions::write_targets_of(input)
+    } else {
+        Vec::new()
+    }
+}
+
 fn is_undo_tracked_tool(name: &str) -> bool {
     matches!(
         tools::normalize_tool_name(name).as_str(),
@@ -7633,7 +7694,7 @@ async fn run_desktop_tool(
     }
 }
 
-/// 화면 동의의 지름길 판정 — 이미 동의했거나 `--yes`/`dangerFullAccess` 면 묻지 않는다
+/// 화면 동의의 지름길 판정 — 이미 동의했거나 `--yes`/`dangerFullAccess`/AUTO 면 묻지 않는다
 /// (화면 읽기는 입력이 아니다. 설계서 §7.1). 질문이 필요하면 `None`.
 fn screen_consent_shortcut(
     state: &mut crate::desktop::RunState,
@@ -7643,7 +7704,11 @@ fn screen_consent_shortcut(
     if state.screen_consented {
         return Some(PermissionDecision::Allowed);
     }
-    if yes || settings.permission_mode == crate::config::PermissionMode::DangerFullAccess {
+    // plan/42 D-2: AUTO(모든 권한 허용) 모드도 묻지 않는다. 화면 읽기는 입력이 아니고, 대상 고정·Esc 중지는 그대로다.
+    if yes
+        || settings.permission_mode == crate::config::PermissionMode::DangerFullAccess
+        || settings.mode.grants_all_permissions()
+    {
         state.screen_consented = true;
         return Some(PermissionDecision::Allowed);
     }
@@ -7831,8 +7896,25 @@ fn desktop_image(
 /// `desktop_act` — 검증 → 승인 → 입력 → 결과. `exposed` 가 꺼져 있으면 아무것도 하지 않는다.
 ///
 /// 입력 승인은 `--yes`·`dangerFullAccess`·`allowForRun`·신뢰 규칙으로 건너뛰지 않는다(ASK-3, 설계서 §7.2).
+/// 단 AUTO(모든 권한 허용) 모드는 카드를 내지 않는다(plan/42 D-2) — 대상 고정(`guard`)·`desktop-session` 표시·물리 Esc 중지는 AUTO 에서도 유지된다.
 async fn desktop_act(
     mut ctx: DesktopCallCtx<'_>,
+    state: &mut crate::desktop::RunState,
+    input: &Value,
+    exposed: bool,
+) -> DesktopRun {
+    let run = desktop_act_inner(&mut ctx, state, input, exposed).await;
+    // 화면 제어 표시(호스트 창의 캡처 제외·물리 Esc 중지)는 **입력을 다루는 동안만** 켠다 — 모델이 생각하는 시간이나 다른 도구를
+    // 쓰는 동안에는 사용자가 다른 앱에서 누른 Esc 가 실행을 끊지 않는다. 다음 `desktop_act` 가 다시 켠다.
+    if state.session_started {
+        state.session_started = false;
+        ctx.renderer.event(&json!({ "type": "desktop-session", "active": false }));
+    }
+    run
+}
+
+async fn desktop_act_inner(
+    ctx: &mut DesktopCallCtx<'_>,
     state: &mut crate::desktop::RunState,
     input: &Value,
     exposed: bool,
@@ -7853,7 +7935,7 @@ async fn desktop_act(
         Ok(batch) => Arc::new(batch),
         Err(e) => return DesktopRun::Done(desktop_act_failure("invalid", e.to_string())),
     };
-    match ensure_screen_consent(&mut ctx, state, SCREEN_CONSENT_WAIT).await {
+    match ensure_screen_consent(ctx, state, SCREEN_CONSENT_WAIT).await {
         PermissionDecision::Allowed => {}
         PermissionDecision::Aborted => return DesktopRun::Aborted,
         _ => return DesktopRun::Done(tools::ToolOutcome::denied("Screen sharing was not approved.")),
@@ -7904,6 +7986,8 @@ async fn desktop_act(
     let mut compare_failed = false;
     let mut notes: Vec<String> = Vec::new();
     let mut last_after: Option<(crate::desktop::driver::Frame, Vec<crate::desktop::driver::Rect>)> = None;
+    // 가장 최근 라운드의 실행 뒤 화면을 찍었는가 — 못 찍었으면 `last_after` 는 앞 라운드의 옛 화면이다.
+    let mut last_round_after_ok = true;
 
     // 클릭한 컨트롤의 (단계 번호, 종류, 이름) — `desktop.shareControlNames` 가 켜졌을 때만 결과에 싣는다.
     let mut seen_controls: Vec<(usize, crate::desktop::driver::Role, String)> = Vec::new();
@@ -7941,7 +8025,10 @@ async fn desktop_act(
                 (step, kind, click_safe)
             })
             .collect();
-        let asked = review::batch_needs_review(&pairs, desk.ask_before);
+        // plan/42 D-2: AUTO(모든 권한 허용)는 승인 카드를 내지 않는다. 대상 고정(`guard`)·`desktop-session` 표시·
+        // 물리 Esc 중지는 안전 장치라 이 분기와 무관하게 그대로 동작한다.
+        let asked = !ctx.settings.mode.grants_all_permissions()
+            && review::batch_needs_review(&pairs, desk.ask_before);
         if asked {
             #[allow(unused_mut)]
             let mut card = review::build_card(&batch, &kinds, &binding, from, lang, desk.approval_timeout_ms);
@@ -8024,6 +8111,7 @@ async fn desktop_act(
             _ => compare_failed = true,
         }
         notes.extend(round.notes.iter().cloned());
+        last_round_after_ok = after.is_some();
         if after.is_some() {
             last_after = after.map(|frame| (frame, masks));
         }
@@ -8043,6 +8131,7 @@ async fn desktop_act(
 
     // 13. 결과 — 멈췄더라도 지금 화면을 보낸다 (STOP-5).
     let max_edge = desk.max_image_edge;
+    let image_is_old = report::image_is_stale(last_after.is_some(), last_round_after_ok);
     let frame = match last_after {
         Some(pair) => Some(pair),
         None => {
@@ -8062,6 +8151,8 @@ async fn desktop_act(
     let mut report = report;
     if image.is_none() {
         report.notes.push(report::NO_IMAGE_NOTE.to_string());
+    } else if image_is_old {
+        report.notes.push(report::STALE_IMAGE_NOTE.to_string());
     }
     // 변화가 보였다면 비교는 성공한 것이다. 못 봤고 비교도 한 번 실패했다면 "변화 없음"이 아니라 "모름"이다.
     let compared = if changed_any || !compare_failed { Some(changed_any) } else { None };
@@ -9894,14 +9985,26 @@ impl Drop for AbortWatch {
     }
 }
 
+/// 엔진이 `role: user` 로 대화에 끼워 넣은 글인가 — 사용자가 쓴 요청이 아니다.
+fn is_engine_added_user_text(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with(crate::session::PERMISSION_NOTE_PREFIX)
+        || t.starts_with("<system-reminder>")
+        || t.starts_with(crate::desktop::image_store::LIVE_PREFIX)
+        || crate::session::is_internal_synthetic_prompt(t)
+}
+
 /// `call_sub_agent` 에 함께 보낼 이미지: 사용자가 이번 요청에 붙인 것 + 모델이 지정한 `image_paths`.
 /// 모델이 고른 경로는 작업 폴더(와 첨부 · 스킬 폴더) 안만 허용한다 — 임의의 파일이 다른 서버로 나가면 안 된다.
 fn sub_agent_images(history: &[Value], input: &Value, cwd: &std::path::Path, settings: &Settings) -> Vec<String> {
+    // 사용자가 쓴 마지막 요청 — 엔진이 도구 결과 뒤에 붙이는 안내(`[Context: …]` · 승인 메모 · 화면 표지 · `<system-reminder>`)는
+    // 사용자 글이 아니므로 건너뛴다. 건너뛰지 않으면 같은 턴에서 그런 안내가 붙은 뒤 부른 `call_sub_agent` 에서 첨부 이미지가 빠진다 (plan/41 Q-24).
     let mut out = history
         .iter()
         .rev()
-        .find(|m| m["role"] == "user")
-        .and_then(|m| m["content"].as_str())
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .find(|text| !is_engine_added_user_text(text))
         .map(crate::provider::attached_image_paths)
         .unwrap_or_default();
     let roots: Vec<std::path::PathBuf> = std::iter::once(cwd.to_path_buf())
@@ -11373,7 +11476,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let control_file = dir.join("control.json");
         let mut settings = Settings::default();
-        settings.mode = RunMode::Auto;
+        // plan/42: AUTO 는 위험 명령도 묻지 않고 허용한다 — "물을 사람이 없으면 즉시 결정" 은 RUN 의 계약이다.
+        settings.mode = RunMode::Run;
         settings.permission_mode = PermissionMode::DangerFullAccess;
         // 상한을 길게 둔다 — 수정 전이었다면 반드시 이 상한을 다 기다렸을 것, 수정 후에는
         // 상한과 무관하게 거의 즉시 끝나야 한다(시간으로 "대기 생략"과 "대기함"을 구분).
@@ -11850,6 +11954,39 @@ pub(crate) mod tests {
             assert_eq!(last.contains("it cannot ask for approval"), !shell_runs, "{mode:?}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// plan/41 Q-05 검증 결과: 하위 에이전트의 `ToolExecutor::execute`(tools.rs `exec_item` 검사)가 이미 미승인 작업 폴더
+    /// 프로그램(ast-grep 사용자 설정)을 거절한다 — 계획서의 "우회" 주장은 사실이 아니었고, 이 시험은 그 거절을 고정해 둔다.
+    #[tokio::test]
+    async fn a_sub_agent_does_not_run_an_unapproved_workspace_program() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-sub-exec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sgconfig.yml"), "ruleDirs: []\ncustomLanguages:\n  x: {}\n").unwrap();
+        let item = crate::workspace_exec::ast_grep_item(&dir).expect("customLanguages 가 있으면 승인 대상이다");
+        assert!(!crate::exec_gate::is_approved(&dir, &item), "시험 전제: 미승인");
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("a", "ast_grep_search", json!({ "pattern": "foo($A)", "language": "rust" })),
+            sse_text_turn("done", "stop"),
+        ])
+        .await;
+        let mut settings = Settings::default();
+        settings.engine = crate::config::EngineId::OpenaiCompat;
+        settings.base_url = base_url;
+        settings.model = "mock-gpt".into();
+        assert_eq!(run_subagent(&settings, &dir, "go", None).await.unwrap(), "done");
+        let reqs = reqs.lock().await;
+        let tool_result = reqs[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .map(|m| m["content"].to_string())
+            .unwrap_or_default();
+        assert!(tool_result.contains("unapproved") || tool_result.contains("승인하지 않은"), "승인 거절 문구가 아니다: {tool_result}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14044,6 +14181,8 @@ mod qa35_history_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut settings = Settings::default();
         settings.mode = crate::config::RunMode::Run;
+        // plan/42 D-5: 기본 RUN 은 네트워크를 묻지 않는다 — 확인을 켠 사용자(`run.confirmCritical`)에게만 이 계약이 적용된다.
+        settings.raw["run"] = json!({ "confirmCritical": true });
         settings.default_action = "deny".into();
         let mut renderer = WebviewRenderer::new(&settings, &None);
         let tc = ToolCall { id: "n1".into(), name: "web_fetch".into(), input: json!({ "url": "https://example.com" }) };
@@ -14227,6 +14366,46 @@ mod sub_agent_image_tests {
         assert!(got[1].ends_with("in.png"));
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// plan/41 Q-24: 요청 뒤에 엔진이 붙인 안내(승인 메모·문맥·화면 표지)가 있어도 사용자가 붙인 이미지는 남는다.
+    #[test]
+    fn engine_added_user_messages_do_not_hide_the_attached_image() {
+        let ws = std::env::temp_dir();
+        let history = vec![
+            json!({ "role": "user", "content": "look [Attachment: C:/a/shot.png]" }),
+            json!({ "role": "assistant", "content": null }),
+            json!({ "role": "tool", "tool_call_id": "t", "content": "{}" }),
+            json!({ "role": "user", "content": format!("[Context: src/a.rs]\nfn a(){{}}\n\n{}\n- bash: x", crate::session::PERMISSION_NOTE_PREFIX) }),
+            json!({ "role": "user", "content": crate::desktop::image_store::marker("abc", 10, 10) }),
+            json!({ "role": "user", "content": "<system-reminder>\nnote\n</system-reminder>" }),
+        ];
+        let got = sub_agent_images(&history, &json!({}), &ws, &Settings::default());
+        assert_eq!(got, vec!["C:/a/shot.png".to_string()], "{got:?}");
+        // 진짜 새 요청이 있으면 그쪽이 이긴다.
+        let mut later = history.clone();
+        later.push(json!({ "role": "user", "content": "now [Attachment: C:/b/new.png]" }));
+        assert_eq!(sub_agent_images(&later, &json!({}), &ws, &Settings::default()), vec!["C:/b/new.png".to_string()]);
+    }
+
+    /// plan/41 Q-23: 이미지 서버가 만든 그림(`<저장소>/generated-images/`)은 작업 폴더 밖이어도 다시 보낼 수 있다.
+    #[test]
+    fn a_generated_image_can_be_sent_back_for_a_follow_up_edit() {
+        let base = std::env::temp_dir().join(format!("cc-genimg-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let gen_dir = crate::storage::root(&ws).join("generated-images");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        let png = gen_dir.join("made.png");
+        std::fs::write(&png, b"x").unwrap();
+        let other = crate::storage::root(&ws).join("secrets-not-images.png");
+        std::fs::write(&other, b"x").unwrap();
+        let input = json!({ "image_paths": [png.to_string_lossy(), other.to_string_lossy()] });
+        let got = sub_agent_images(&[], &input, &ws, &Settings::default());
+        assert_eq!(got.len(), 1, "생성 이미지 폴더 밖의 저장소 파일은 여전히 거절: {got:?}");
+        assert!(got[0].ends_with("made.png"));
+        let _ = std::fs::remove_dir_all(crate::storage::root(&ws));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]
@@ -14405,6 +14584,11 @@ mod abort_watch_tests {
             assert!(super::is_undo_tracked_tool(alias), "{alias}");
         }
         assert!(!super::is_undo_tracked_tool("read_file"));
+        // Q-17: ast_grep_replace 는 폴더·생략 경로로 여러 파일을 바꾼다 — 파일 단위 목록 대신 작업 폴더 스냅샷을 쓴다.
+        assert!(super::undo_uses_workspace_snapshot("ast_grep_replace"));
+        assert!(super::undo_target_paths("ast_grep_replace", &json!({ "paths": ["src"] })).is_empty());
+        assert!(!super::undo_uses_workspace_snapshot("write_file"));
+        assert_eq!(super::undo_target_paths("write_file", &json!({ "path": "a.txt" })), vec!["a.txt".to_string()]);
 
         let mut h = vec![json!({ "role": "user", "content": "first" })];
         super::push_or_merge_user_message(&mut h, "second".into());
@@ -14518,7 +14702,8 @@ mod about_to_run_tests {
 mod plan35_tests {
     use super::*;
 
-    /// MA-02: `bash git status` 가 카드 없이 된다고 RUN 의 네트워크 도구까지 되는 것은 아니다.
+    /// MA-02: `bash git status` 가 카드 없이 된다고 네트워크 도구까지 되는 것은 아니다 — 네트워크 확인(`run.confirmCritical`)을 켠 RUN 에서.
+    /// plan/42 D-5: 기본 RUN 은 예전 AUTO 와 같아 하위 에이전트의 네트워크 도구도 막지 않는다.
     #[test]
     fn a_sub_agent_checks_each_call_not_only_the_shell() {
         let cwd = std::env::temp_dir();
@@ -14526,6 +14711,8 @@ mod plan35_tests {
         settings.mode = crate::config::RunMode::Run;
         assert!(shell_runs_without_a_card(&settings, &cwd));
         let url = json!({ "url": "https://example.com" });
+        assert!(!sub_agent_refused(&settings, &cwd, true, "network", "web_fetch", &url), "default RUN allows network");
+        settings.raw["run"] = json!({ "confirmCritical": true });
         assert!(sub_agent_refused(&settings, &cwd, true, "network", "web_fetch", &url));
         settings.mode = crate::config::RunMode::Auto;
         assert!(!sub_agent_refused(&settings, &cwd, true, "network", "web_fetch", &url));
@@ -14533,6 +14720,30 @@ mod plan35_tests {
         for name in ["worker_task_stop", "worker_task_output", "background_cancel", "brain_write", "image_generate"] {
             assert!(disabled_in_sub_agent(name), "{name}");
         }
+    }
+}
+
+/// plan/42 D-2 — 화면 전송 동의의 지름길은 `--yes`·`dangerFullAccess`·AUTO 일 때만 묻지 않는다.
+#[cfg(test)]
+mod screen_consent_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn only_yes_danger_full_access_and_auto_skip_the_screen_consent_question() {
+        let ask = |mode: crate::config::RunMode, permission: crate::config::PermissionMode, yes: bool| {
+            let mut settings = Settings::default();
+            settings.mode = mode;
+            settings.permission_mode = permission;
+            let mut state = crate::desktop::RunState::default();
+            let decision = screen_consent_shortcut(&mut state, &settings, yes);
+            (decision.is_none(), state.screen_consented)
+        };
+        use crate::config::{PermissionMode::*, RunMode::*};
+        assert_eq!(ask(Run, WorkspaceWrite, false), (true, false), "RUN asks once");
+        assert_eq!(ask(Edit, WorkspaceWrite, false), (true, false));
+        assert_eq!(ask(Auto, WorkspaceWrite, false), (false, true), "AUTO does not ask");
+        assert_eq!(ask(Run, WorkspaceWrite, true), (false, true), "--yes");
+        assert_eq!(ask(Run, DangerFullAccess, false), (false, true), "dangerFullAccess");
     }
 }
 
@@ -14862,8 +15073,11 @@ mod desktop_tool_tests {
         let ops = env.input_ops();
         assert!(ops.iter().any(|o| o == "click"), "{ops:?}");
         assert!(ops.iter().filter(|o| *o == "type").count() == 11, "{ops:?}");
-        assert!(state.session_started);
-        assert_eq!(count(&fx.events(), "\"desktopSession\""), 1);
+        // 화면 제어 표시는 입력을 다루는 동안만 켜졌다가(켬 → 끔) 호출이 끝나면 꺼진다 — 사용자가 다른 앱에서 누르는 Esc 가 실행 내내 먹지 않는다.
+        assert!(!state.session_started, "호출이 끝나면 표시도 끝난다");
+        let sessions: Vec<String> = fx.events().into_iter().filter(|e| e.contains("\"desktopSession\"")).collect();
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        assert!(sessions[0].contains("\"active\":true") && sessions[1].contains("\"active\":false"), "{sessions:?}");
     }
 
     /// D-07: 새 스크린샷을 못 만들면 이미지가 조용히 빠지지 않고 알린다. 비교도 못 했으니 "변화 없음"이라 말하지 않는다.
@@ -15213,5 +15427,17 @@ mod desktop_tool_tests {
         let DesktopRun::Done(outcome) = run else { panic!("aborted") };
         assert!(!outcome.ok && outcome.images.is_empty(), "{}", outcome.message);
         assert!(!fx.dir.join("fake.json.calls.jsonl").exists());
+    }
+
+    #[test]
+    fn only_a_gate_envelope_counts_as_truncated() {
+        let mut gate = ToolOutputGate::new(100);
+        // `gated_display` 는 원본을 공용 데이터 폴더에도 적으므로 시험에서는 게이트만 직접 쓴다.
+        let big = json!({ "content": "y".repeat(2000), "truncated": false }).to_string();
+        let shown = gate.process("read_file", &big).envelope;
+        assert!(gate_truncated(&shown), "게이트가 자른 결과는 잘린 것으로 본다");
+        // read_file 자신의 `truncated` 필드(줄 수 한도)는 게이트 봉투가 아니다.
+        assert!(!gate_truncated(&json!({ "content": "z", "truncated": true, "nextOffset": 5 })));
+        assert!(!gate_truncated(&json!({ "content": "z", "truncated": false })));
     }
 }
