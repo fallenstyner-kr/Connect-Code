@@ -515,6 +515,15 @@ pub fn server_available() -> bool {
     })
 }
 
+/// 실행 시작 때 백그라운드에서 `server_available` 을 미리 구한다 — rustup 프록시만 있고 구성요소가 없는 PC 에서는 프로브가
+/// 제한 시간(3초)을 다 쓰는데, 첫 도구 목록을 만들 때 그 시간을 처음부터 기다리지 않게 다른 시작 작업과 겹친다(plan/43 R-02).
+/// 결과는 같은 `OnceLock` 이라 늦게 부른 쪽은 끝나기를 기다릴 뿐 값이 달라지지 않는다.
+pub fn warm_up() {
+    let _ = std::thread::Builder::new().name("lsp-probe".into()).spawn(|| {
+        let _ = server_available();
+    });
+}
+
 /// `program args` 가 제한 시간 안에 성공 종료하는가. 시간이 넘으면 죽이고 거짓이다.
 fn probe_command(program: &str, args: &[&str], limit: Duration) -> bool {
     let mut cmd = Command::new(program);
@@ -871,6 +880,15 @@ impl ToolResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn warming_up_the_probe_does_not_change_its_answer() {
+        // plan/43 R-02: 미리 구해 두어도 값은 한 번만 정해지고 그대로다.
+        let before = server_available();
+        warm_up();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(server_available(), before);
+    }
+
     /// V-05: 파일은 있지만 `--version` 이 실패하는 프로그램(구성요소 없는 rustup 프록시)은 쓸 수 없다.
     #[cfg(windows)]
     #[test]

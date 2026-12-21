@@ -592,8 +592,13 @@ fn callback_port(redirect_uri: &str) -> Result<u16, String> {
         .map(|(_, r)| r)
         .ok_or("redirect_uri is not a URL")?;
     let hostport = after.split('/').next().unwrap_or("");
-    match hostport.split_once(':') {
-        Some((_, p)) => p
+    // `http://[::1]:8080/cb` — 대괄호 안의 콜론은 포트 구분자가 아니다(plan/43 R-27).
+    let port_part = match hostport.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map(|(_, tail)| tail).and_then(|tail| tail.strip_prefix(':')),
+        None => hostport.split_once(':').map(|(_, p)| p),
+    };
+    match port_part {
+        Some(p) => p
             .parse::<u16>()
             .map_err(|_| format!("redirect_uri port is not valid: {p}")),
         None => Ok(80),
@@ -1410,6 +1415,16 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_port_handles_ipv6_hosts_and_defaults() {
+        // plan/43 R-27
+        assert_eq!(callback_port("http://[::1]:8080/cb").unwrap(), 8080);
+        assert_eq!(callback_port("http://localhost:9000/cb").unwrap(), 9000);
+        assert_eq!(callback_port("http://[::1]/cb").unwrap(), 80);
+        assert_eq!(callback_port("http://127.0.0.1/cb").unwrap(), 80);
+        assert!(callback_port("http://[::1]:notaport/cb").is_err());
+    }
     use serde_json::json;
     use std::cell::RefCell;
 

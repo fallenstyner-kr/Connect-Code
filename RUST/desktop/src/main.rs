@@ -4519,7 +4519,11 @@ fn start_engine(
                 }
             }
             // 엔진이 끝났다 — 켜 둔 화면 제어 표시를 남기지 않는다.
-            ctx_for_tree.desktop_ctl.end_session();
+            // plan/43 R-07: 중지·전환으로 세대가 바뀐 낡은 읽기 스레드는 건드리지 않는다 — 그 사이 시작한 새 턴의
+            // Esc 감시·캡처 제외를 풀어 버리기 때문이다(중지 경로가 이미 `end_session` 을 불렀다).
+            if ctx_for_tree.stop_epoch.load(Ordering::SeqCst) == my_epoch {
+                ctx_for_tree.desktop_ctl.end_session();
+            }
             // SH-01(코드감사 2026-12-01): 예전엔 `saw_stream_end` 가 "이 자식 프로세스가 사는 동안
             // 한 번이라도 streamEnd 를 봤는가" 였다 — 상주 데몬이라 1번째 턴만 성공하면 그 뒤로
             // 영구히 `true` 로 남아, 2번째 턴부터는 도중에 죽어도 전부 이 분기로 빠져
@@ -6372,6 +6376,13 @@ fn save_settings(config_file: &str, workspace: &str, m: &Value) -> (Vec<String>,
     let mut rejected = drop_invalid_settings(&mut incoming);
     for key in ["engine", "baseUrl", "model", "permissionMode", "mode", "language", "outputLanguage"] {
         let Some(v) = incoming[key].as_str() else { continue };
+        // `mode`·`permissionMode` 는 읽는 쪽처럼 대소문자·공백만 다른 값을 허용값 표기로 바꿔 저장한다(plan/43 R-23).
+        let canonical;
+        let v = match key {
+            "permissionMode" => { canonical = connect_engine::schema::canonical_enum(v, &connect_engine::schema::PERMISSION_MODES); canonical.as_str() }
+            "mode" => { canonical = connect_engine::schema::canonical_enum(v, &connect_engine::schema::OPERATION_MODES); canonical.as_str() }
+            _ => v,
+        };
         let ok = match key {
             "engine" => connect_engine::schema::ENGINES.contains(&v),
             "permissionMode" => connect_engine::schema::PERMISSION_MODES.contains(&v),
@@ -10513,6 +10524,54 @@ mod tests {
         assert!(denied < 400, "the deny is sent from giveUp itself");
         // 카드를 섞지 않는다 — 표식 없는 카드는 사유 문구가 같은 것만 쓴다.
         assert!(card.contains("r.textContent === reason"));
+    }
+
+    /// plan/43 R-20: 손상 설정 배너는 채팅창 바로 위에 들어간다(첫 자식 뒤가 아니다).
+    #[test]
+    fn the_corrupt_config_banner_is_inserted_above_the_chat() {
+        let enh = include_str!("overlay_enhancements.js");
+        let start = enh.find("function renderCorruptConfigBanner()").expect("function");
+        let body = &enh[start..start + 3000];
+        assert!(body.contains("host.insertBefore(wrap, chatEl"), "must anchor on #chat");
+        assert!(!body.contains("firstChild.nextSibling"), "the old first-child anchor pushed it below the chat");
+    }
+
+    /// plan/43 R-06: 중지 버튼·새 대화·유휴 알림이 화면 제어 표시를 끈다(중지 뒤 `streamEnd` 는 게이트가 삼킨다).
+    #[test]
+    fn the_desktop_chip_is_cleared_by_stop_clear_and_idle() {
+        let enh = include_str!("overlay_enhancements.js");
+        let stop = enh.find("t.closest(\"#stopButton\")").expect("stop branch");
+        assert!(enh[stop..stop + 400].contains("setDesktopSession(false)"));
+        let clear = enh.find("peek.type === \"clearChat\"").expect("clearChat branch");
+        assert!(enh[clear..clear + 900].contains("setDesktopSession(false)"));
+        let queue = enh.find("peek.type === \"queue\"").expect("queue branch");
+        assert!(enh[queue..queue + 1200].contains("setDesktopSession(false)"));
+    }
+
+    /// plan/43 R-07: 낡은 엔진 읽기 스레드가 새 턴의 화면 제어 세션을 끝내지 않는다(세대 확인).
+    #[test]
+    fn a_stale_reader_does_not_end_the_new_turns_desktop_session() {
+        let src = include_str!("main.rs");
+        let at = src.find("plan/43 R-07").expect("marker");
+        let tail: String = src[at..].chars().take(500).collect();
+        assert!(tail.contains("stop_epoch.load(Ordering::SeqCst) == my_epoch"));
+        assert!(tail.contains("desktop_ctl.end_session()"));
+    }
+
+    /// plan/43 R-29: MCP 연결 수 배지는 28px 단추 안에서 흐름을 차지하지 않는다(좁은 창에서 단추 밖으로 넘치던 것).
+    #[test]
+    fn the_mcp_count_badge_is_positioned_out_of_the_flow() {
+        let enh = include_str!("overlay_enhancements.js");
+        let at = enh.find("class: \"connect-mcp-count\"").expect("badge");
+        assert!(enh[at..at + 300].contains("position:absolute"));
+    }
+
+    /// plan/43 R-28: 모델 목록 메시지는 `value` 배열로 온다 — 개수를 `models` 로만 읽으면 항상 0 이다.
+    #[test]
+    fn the_models_count_is_read_from_the_value_array() {
+        let enh = include_str!("overlay_enhancements.js");
+        let at = enh.find("obj.type === \"modelsList\"").expect("modelsList branch");
+        assert!(enh[at..at + 300].contains("obj.value"), "modelsList carries the list in `value`");
     }
 
     /// 화면 제어 표시줄과 호스트 → 엔진 환경 표시.

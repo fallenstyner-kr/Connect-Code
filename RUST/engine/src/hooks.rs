@@ -199,10 +199,13 @@ impl HookExecutor {
             return HookExecutor { hooks: Vec::new(), parse_errors: Vec::new() };
         }
         let mut ex = Self::load(workspace);
+        // `integrations.plugins.enabled: false` 는 스킬·MCP 와 같이 설정 경로의 플러그인 훅도 끈다(plan/43 R-14).
+        let plugins_off = settings.raw.pointer("/integrations/plugins/enabled").and_then(|v| v.as_bool()) == Some(false);
         if let Some(paths) = settings
             .raw
             .pointer("/integrations/plugins/paths")
             .and_then(|v| v.as_array())
+            .filter(|_| !plugins_off)
         {
             for p in paths.iter().filter_map(|v| v.as_str()) {
                 let base = crate::tools::resolve(workspace, p);
@@ -2157,6 +2160,23 @@ mod tests {
         assert!(!aborted);
         assert_eq!(result["ok"], false);
         assert_eq!(result["timedOut"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugins_enabled_false_also_turns_off_the_hooks_of_configured_plugin_paths() {
+        // plan/43 R-14: 스킬·MCP 는 `enabled:false` 를 따르는데 훅은 무조건 읽던 것.
+        let dir = std::env::temp_dir().join(format!("connect-plug-off-{}", uuid::Uuid::new_v4()));
+        let plug = dir.join("outside-plug");
+        std::fs::create_dir_all(&plug).unwrap();
+        std::fs::write(plug.join("plugin.json"), r#"{"name":"demo","hooks":{"PreToolUse":[{"matcher":"bash","command":"echo plug-off"}]}}"#).unwrap();
+        let mut settings = crate::config::Settings::default();
+        settings.raw = serde_json::json!({ "integrations": { "plugins": { "paths": [plug.to_string_lossy()] } } });
+        let on = HookExecutor::load_with_settings(&dir, &settings);
+        assert!(on.hooks.iter().any(|h| h.command.contains("plug-off")), "default (enabled unset) keeps loading");
+        settings.raw = serde_json::json!({ "integrations": { "plugins": { "enabled": false, "paths": [plug.to_string_lossy()] } } });
+        let off = HookExecutor::load_with_settings(&dir, &settings);
+        assert!(!off.hooks.iter().any(|h| h.command.contains("plug-off")), "enabled:false must not load plugin hooks");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

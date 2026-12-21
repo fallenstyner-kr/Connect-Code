@@ -3544,7 +3544,7 @@
     var trouble = used.some(function (s) { return s.state === "failed" || s.state === "approval"; });
     var badge = btn.querySelector(".connect-mcp-count");
     if (!badge) {
-      badge = el("span", { class: "connect-mcp-count", style: "margin-left:3px;font-size:10px;font-weight:700" }, "");
+      badge = el("span", { class: "connect-mcp-count", style: "position:absolute;top:-6px;right:-6px;padding:0 3px;border-radius:7px;border:1px solid var(--line);background:var(--panel-2);font-size:9px;line-height:13px;font-weight:700;pointer-events:none" }, "");
       btn.appendChild(badge);
     }
     badge.textContent = used.length ? ready + "/" + used.length : "";
@@ -3952,6 +3952,8 @@
     if (!t || !t.closest) return;
     if (t.closest("#stopButton")) {
       state.dropStreamAfterStop = true;
+      // plan/43 R-06: 중지 뒤의 `streamEnd` 는 아래 게이트가 삼키므로 화면 제어 표시를 여기서 끈다.
+      setDesktopSession(false);
       setRunningIndicator(false);
     } else if (t.closest("#sendButton")) {
       var inp = document.getElementById("input");
@@ -4019,9 +4021,9 @@
     btns.appendChild(disBtn);
     wrap.appendChild(msg);
     wrap.appendChild(btns);
-    var firstChild = host.firstElementChild;
-    if (firstChild && firstChild.nextSibling) host.insertBefore(wrap, firstChild.nextSibling);
-    else host.insertBefore(wrap, host.firstChild);
+    // 채팅창 바로 위에 둔다 — 첫 자식 뒤에 넣으면 온보딩 배너가 없을 때 `#chat` 아래(입력창 위)로 밀렸다(plan/43 R-20).
+    var chatEl = document.getElementById("chat");
+    host.insertBefore(wrap, chatEl && chatEl.parentNode === host ? chatEl : host.firstChild);
   }
 
   var lastEnhLocale = null;
@@ -4144,6 +4146,7 @@
           // 있을 수 있다.
           state.dropStreamAfterStop = false;
           state.pendingQueue = [];
+          setDesktopSession(false);
           setRunningIndicator(false);
           setTimeout(renderPendingQueueBar, 0);
         } else if (peek.type === "queue") {
@@ -4153,7 +4156,7 @@
           // 안 오는 경로(복구는 "queue" 로만 idle을 알린다)에서는 영원히 켜진 채로 남아
           // 다음 턴의 정상 조각까지 계속 삼켰다. 호스트가 "아무것도 안 돈다"(running:false)
           // 고 말하면 그 자체가 진실이므로 여기서도 같이 꺼 둔다(`runInFlight`와 같은 규칙).
-          if (!qRunning) state.dropStreamAfterStop = false;
+          if (!qRunning) { state.dropStreamAfterStop = false; setDesktopSession(false); }
           setRunningIndicator(qRunning);
         } else if (state.dropStreamAfterStop && STALE_AFTER_STOP[peek.type]) {
           return undefined;
@@ -4211,7 +4214,7 @@
             setTimeout(function () { attachSpeedBadgeToLastAssistant(m); }, 60);
           }
         } else if (obj && obj.type === "modelsList") {
-          var mcount = Array.isArray(obj.models) ? obj.models.length : 0;
+          var mcount = Array.isArray(obj.value) ? obj.value.length : (Array.isArray(obj.models) ? obj.models.length : 0);
           state.connection.modelsCount = mcount;
           if (mcount > 0) state.connection.ok = true;
           syncEmptyModelPlaceholder();

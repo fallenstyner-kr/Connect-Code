@@ -42,6 +42,8 @@ struct Row {
     /// 픽스처가 기대한 출력 앵커와 그 결손 (expect.stdoutContains).
     expect_anchors: Vec<String>,
     anchor_misses: Vec<String>,
+    /// `expect.exitCode` 와 다른 Rust 종료 코드가 나왔으면 기대값.
+    exit_expect_miss: Option<i64>,
 }
 
 /// 픽스처 앵커가 우측(Rust) 출력에 있나 — 없으면 이름대로 결손으로 남긴다.
@@ -164,6 +166,7 @@ fn compare(name: &str, orig: Side, rust: Side, expect_exit: Option<i64>) -> Row 
         // 픽스처 앵커는 호출자(main) 가 채운다 — compare 는 그 정보를 모른다.
         expect_anchors: vec![],
         anchor_misses: vec![],
+        exit_expect_miss: None,
     }
 }
 
@@ -357,6 +360,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if row.rust.exit_code != Some(e as i32) {
                 row.notes
                     .push(format!("Rust 종료코드가 expect.exitCode {} 와 다르다", e));
+                // plan/43 R-30: 노트로만 남기면 종료 코드가 0 이라 CI 가 놓친다 — 아래에서 실패로 센다.
+                row.exit_expect_miss = Some(e);
             }
         }
         rows.push(row);
@@ -378,6 +383,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for m in &r.anchor_misses {
             anchor_failures += 1;
             println!("    {} : 픽스처 앵커 누락 — {}", r.name, m);
+        }
+        if let Some(e) = r.exit_expect_miss {
+            anchor_failures += 1;
+            println!("    {} : 종료 코드가 expect.exitCode {} 와 다르다 ({:?})", r.name, e, r.rust.exit_code);
         }
     }
     // 종료 코드 — 픽스처가 기대한 앵커가 하나라도 없으면 1 (표가 아니라 코드가 잡는다).

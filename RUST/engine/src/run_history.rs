@@ -271,11 +271,19 @@ impl RunHistory {
             return self.records.iter().find(|r| r.run_id == run_id);
         }
         // shortcut: 같은 폴더에서 두 실행이 동시에 돌면 다른 쪽이 잡힐 수 있다. 정확히 하려면 도구에 현재 run_id 를 넘긴다.
-        let workspace = self.workspace.to_string_lossy();
-        let mut mine = self.records.iter().rev().filter(|r| r.workspace == workspace).peekable();
+        let workspace = workspace_key(&self.workspace.to_string_lossy());
+        let mut mine = self.records.iter().rev().filter(|r| workspace_key(&r.workspace) == workspace).peekable();
         mine.next_if(|r| r.stop_reason.is_empty());
         mine.next()
     }
+}
+
+/// 작업 폴더 문자열을 비교용으로 맞춘다 — `\\?\` 접두사 · 구분자 방향 · 끝 구분자, Windows 에서는 대소문자(드라이브 글자)가 달라도
+/// 같은 폴더로 본다. 원문 비교는 한 번은 `D:\x`, 다음엔 `d:/x/` 로 실행한 같은 폴더의 이전 기록을 놓쳤다(plan/43 R-26).
+fn workspace_key(path: &str) -> String {
+    let p = path.trim().trim_start_matches(r"\\?\").replace('/', "\\");
+    let p = p.trim_end_matches('\\');
+    if cfg!(windows) { p.to_lowercase() } else { p.to_string() }
 }
 
 fn with_entry(mut r: RunRecord, kind: &str, text: &str, turn: u32) -> RunRecord {
@@ -335,6 +343,17 @@ pub fn run_tool(input: &Value, workspace: &Path) -> (bool, Value, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_keys_ignore_prefix_separator_direction_and_trailing_slash() {
+        // plan/43 R-26
+        assert_eq!(workspace_key(r"\\?\D:\work\proj"), workspace_key("D:/work/proj/"));
+        assert_eq!(workspace_key(r"D:\work\proj\"), workspace_key(r"D:\work\proj"));
+        assert_ne!(workspace_key(r"D:\work\proj"), workspace_key(r"D:\work\other"));
+        if cfg!(windows) {
+            assert_eq!(workspace_key(r"d:\Work\Proj"), workspace_key(r"D:\work\proj"));
+        }
+    }
 
     /// plan/11 N-6: 이력 파일은 상한을 넘으면 오래된 것부터 버리고, 진행 중인 실행은 남긴다.
     #[test]

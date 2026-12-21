@@ -2570,6 +2570,14 @@ impl UndoManager {
             "undo" => (f.after_bytes_in(&self.workspace), f.had_after(), f.before_bytes_in(&self.workspace)),
             _ => (f.before_bytes_in(&self.workspace), f.had_before(), f.after_bytes_in(&self.workspace)),
         };
+        // 되돌릴 쪽 내용이 외부 blob 에 있다고 적혀 있는데 blob 파일이 없다 — 복원을 조용히 건너뛰고 체크포인트만 쓰지 않게 막는다(plan/43 R-08).
+        let target_blob = if action == "undo" { &f.before_blob } else { &f.after_blob };
+        if target_bytes.is_none() && target_blob.is_some() {
+            return Some(format!(
+                "보관해 둔 파일 내용(스냅샷)을 찾을 수 없어 되돌릴 수 없습니다 — 현재 내용을 그대로 둡니다 (cannot {action} — the saved snapshot is missing): {}",
+                f.path
+            ));
+        }
         let current = crate::tools::file_fingerprint(&self.workspace, &f.path);
         if action == "undo" && target_bytes.is_none() && f.before_existed.is_none() && current.is_some() {
             return Some(format!(
@@ -3538,6 +3546,32 @@ mod tests {
         assert!(last_file.unreadable);
         assert!(last_file.unreadable_reason.is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_is_refused_when_the_saved_blob_is_missing() {
+        // plan/43 R-08: 외부 blob 이 사라졌는데 "되돌렸다" 고 하며 체크포인트만 쓰던 것.
+        let dir = std::env::temp_dir().join(format!("connect-undo-blobgone-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let before_big = vec![b'A'; 600 * 1024];
+        let after_big = vec![b'B'; 600 * 1024];
+        std::fs::write(dir.join("big.bin"), &before_big).unwrap();
+        let mut um = UndoManager::new(&dir);
+        let id1 = um.start_prompt();
+        um.record_before("big.bin");
+        std::fs::write(dir.join("big.bin"), &after_big).unwrap();
+        um.record_after("big.bin");
+        um.commit(&id1);
+        let blobs = crate::storage::root(&dir).join("undo-blobs");
+        for entry in std::fs::read_dir(&blobs).unwrap().flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+        let before_count = um.checkpoints().len();
+        let err = um.rewind_last(None).expect_err("a missing snapshot must not look like a successful undo");
+        assert!(err.to_string().contains("snapshot") || err.to_string().contains("스냅샷"), "{err}");
+        assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), after_big, "the file is left as it is");
+        assert_eq!(um.checkpoints().len(), before_count, "the checkpoint is kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

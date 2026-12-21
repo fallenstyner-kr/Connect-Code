@@ -68,6 +68,9 @@ pub struct PluginManifest {
     /// 플러그인/마켓플레이스가 제공하는 로컬 MCP 설정 파일 경로 목록(`.mcp.json` 등).
     #[serde(default)]
     pub mcp_config_paths: Vec<String>,
+    /// 매니페스트 안에 바로 적힌 `"mcpServers": { … }` 객체들(파일 경로가 아닌 인라인 정의, plan/43 R-15).
+    #[serde(default)]
+    pub inline_mcp_servers: Vec<Value>,
     /// 진입점(스크립트 경로) — 원본 필드이므로 파싱은 된다 (파이어 바깥 키는 버려짐).
     #[serde(default)]
     pub entry: String,
@@ -88,6 +91,7 @@ impl Default for PluginManifest {
             command_paths: Vec::new(),
             agent_paths: Vec::new(),
             mcp_config_paths: Vec::new(),
+            inline_mcp_servers: Vec::new(),
             entry: String::new(),
         }
     }
@@ -367,6 +371,10 @@ fn collect_manifest_assets(
             if let Some(p) = safe_join_within(base, &rel) {
                 push_unique_existing(&mut manifest.mcp_config_paths, &mut seen_mcps, &p, Some(false));
             }
+        }
+        // 문자열 경로가 아니라 서버 정의 객체가 그대로 적힌 경우(Claude Code 플러그인 규격) — 무시하지 않고 모은다.
+        if let Some(obj) = rec.get("mcpServers").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
+            manifest.inline_mcp_servers.push(obj.clone());
         }
         push_unique_existing(&mut manifest.skill_paths, &mut seen_skills, &base.join("skills"), Some(true));
         push_unique_existing(&mut manifest.command_paths, &mut seen_cmds, &base.join("commands"), Some(true));

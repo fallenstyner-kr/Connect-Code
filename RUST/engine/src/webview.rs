@@ -85,6 +85,18 @@ impl WebviewRenderer {
         r
     }
 
+    /// 상주 엔진이 설정을 다시 읽었을 때 — 카드 문구의 언어와 토큰 한도를 새 설정에 맞춘다.
+    pub fn refresh_settings(&mut self, settings: &Settings, host_language: &Option<String>) {
+        let locale: String = host_language
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| std::env::var("LANG").unwrap_or_default());
+        self.language = i18n::resolve_language(settings.language, &locale);
+        self.max_tokens = settings.max_tokens;
+    }
+
     /// 이번 차례의 호스트 화면 지시 id — `None` 이면 `streamStart` 에 싣지 않는다.
     pub fn set_turn_prompt_ids(&mut self, ids: Option<Vec<String>>) {
         self.turn_prompt_ids = ids;
@@ -952,7 +964,7 @@ pub fn init_message(settings: &Settings) -> Value {
             "maxIterations": settings.max_iterations,
             "maxTokens": settings.max_tokens,
         },
-        "modes": ["plan", "edit", "multi-edit", "run"],
+        "modes": crate::schema::OPERATION_MODES, // plan/43 R-22: 하드코딩 목록에는 `auto` 가 빠져 있었다
         "permissionModes": ["readOnly", "workspaceWrite", "dangerFullAccess"],
         "engines": ["openai-compat", "anthropic"],
         "slashCommands": crate::slash::SlashCommandRegistry::new().quickpicks(),
@@ -1083,7 +1095,8 @@ mod tests {
         let m = init_message(&s);
         assert_eq!(m["type"], "init");
         assert_eq!(m["settings"]["engine"], "openai-compat");
-        assert!(m["modes"].as_array().unwrap().len() == 4);
+        assert!(m["modes"].as_array().unwrap().len() == 5);
+        assert!(m["modes"].as_array().unwrap().iter().any(|v| v == "auto"), "plan/43 R-22");
     }
 
     #[test]
@@ -1168,6 +1181,21 @@ mod tests {
         assert!(d("provider 503 Service Unavailable: x").contains("바빴"));
         // 토큰 수 속 숫자(40413)나 다른 상태(400)에는 안내를 붙이지 않는다.
         assert_eq!(d("provider 400 Bad Request: 40413 tokens"), "provider 400 Bad Request: 40413 tokens");
+    }
+
+    #[test]
+    fn a_reloaded_setting_changes_the_language_the_renderer_uses() {
+        // plan/43 R-10: 상주 엔진이 설정을 다시 읽어도 렌더러는 시작 때의 언어에 고정돼 있었다.
+        let mut settings = Settings::default();
+        settings.language = Language::En;
+        let mut r = WebviewRenderer::new(&settings, &Some("ko".into()));
+        assert_eq!(r.language, Language::En);
+        settings.language = Language::Ko;
+        r.refresh_settings(&settings, &Some("ko".into()));
+        assert_eq!(r.language, Language::Ko);
+        settings.max_tokens = 1234;
+        r.refresh_settings(&settings, &None);
+        assert_eq!(r.max_tokens, 1234);
     }
 
     #[test]

@@ -296,7 +296,7 @@ fn enum_check(errors: &mut Vec<String>, field: &str, value: &str, allowed: &[&st
 }
 
 /// 대소문자·앞뒤 공백만 다른 값은 허용값의 표기로 바꿔 돌려준다(없으면 원래 값).
-fn canonical_enum(value: &str, allowed: &[&str]) -> String {
+pub fn canonical_enum(value: &str, allowed: &[&str]) -> String {
     let v = value.trim();
     allowed.iter().find(|a| a.eq_ignore_ascii_case(v)).map(|a| (*a).to_string()).unwrap_or_else(|| value.to_string())
 }

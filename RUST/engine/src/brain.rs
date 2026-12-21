@@ -392,7 +392,13 @@ impl BrainVault {
     /// 최근 노트 — `brain_read`.
     pub fn recent(&self, limit: usize) -> Vec<&BrainNote> {
         // `notes` 는 뒤에 쌓이므로 거꾸로 읽어야 최신이 먼저다.
-        self.notes.iter().rev().chain(self.external.iter()).take(limit.max(1)).collect()
+        // 외부 `.md` 노트는 파일 이름 순으로 들어 있다 — 수정 시각(`created`, 초) 내림차순으로 바꿔 "최근" 이 되게 한다(plan/43 R-25).
+        let mut external: Vec<&BrainNote> = self.external.iter().collect();
+        external.sort_by(|a, b| {
+            let secs = |n: &BrainNote| n.created.parse::<u64>().unwrap_or(0);
+            secs(b).cmp(&secs(a))
+        });
+        self.notes.iter().rev().chain(external).take(limit.max(1)).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -615,6 +621,16 @@ pub fn run_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_lists_external_markdown_notes_newest_first_not_alphabetically() {
+        // plan/43 R-25: 파일 이름 순으로 들어 있던 외부 노트가 "최근" 으로 나오던 것.
+        let mut vault = BrainVault::new(Path::new("."));
+        let note = |id: &str, secs: &str| BrainNote { id: id.into(), title: id.into(), tags: Vec::new(), body: String::new(), created: secs.into() };
+        vault.external = vec![note("md:a.md", "100"), note("md:b.md", "300"), note("md:c.md", "200")];
+        let ids: Vec<&str> = vault.recent(3).iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["md:b.md", "md:c.md", "md:a.md"]);
+    }
 
     /// plan/11 N-2: 저장이 실패하면 도구가 "저장됨" 이라고 하지 않는다.
     #[test]

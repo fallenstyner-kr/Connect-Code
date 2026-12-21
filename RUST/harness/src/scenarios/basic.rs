@@ -170,11 +170,17 @@ pub fn render(ctx: &Ctx, c: &mut Report) {
     );
 
     // G-15: 카드 수 상한 — 긴 실행에서 DOM 이 무한히 늘지 않는다.
-    let cap = ctx.eval("(function(){for(var i=0;i<460;i++){window.__onMessage(JSON.stringify({type:'userMessage',event:{message:'m'+i}}));}\
-         return String(document.getElementById('chat').children.length);})()",
+    // plan/43 R-31: 예전엔 같은 밀리초의 `userMessage` 460개(중복 키로 대부분 버려짐)를 `#chat.children` 으로 세어 상한과
+    // 상관없이 통과했다. 이제 고유 id 의 끝난 도구 카드 650개(상한 500 초과)를 넣고 실제 활동 카드(`.task-entry`)를 센다.
+    let cap = ctx.eval("(function(){var before=document.querySelectorAll('.task-entry').length;\
+         for(var i=0;i<650;i++){var u={id:'cap'+i,name:'read_file',input:{path:'f'+i}};\
+         window.__onMessage(JSON.stringify({type:'toolStart',toolUse:u}));\
+         window.__onMessage(JSON.stringify({type:'toolEnd',toolUse:u,result:{ok:true,output:'x'}}));}\
+         return before+'|'+document.querySelectorAll('.task-entry').length;})()",
     );
-    c.check("card cap bounds the chat DOM",
-        cap.parse::<u32>().map(|n| n <= 400).unwrap_or(false),
+    let counted: Vec<u32> = cap.split('|').filter_map(|n| n.parse().ok()).collect();
+    c.check("card cap bounds the activity cards",
+        counted.len() == 2 && counted[1] <= 500 && counted[1] > 0 && counted[0] + 650 > 500,
         Some(cap.clone()),
     );
 }

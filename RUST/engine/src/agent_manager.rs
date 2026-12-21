@@ -4361,6 +4361,7 @@ async fn invoke_sub_agent_with_mcp_tools(
     // D-6(plan/14): 마지막 라운드까지 도구만 불렀다면 `final_text` 는 그 라운드의 (빈) 곁말이다. 도구 없이
     // 한 번 더 물어 답을 받고, 그래도 비면 "한도에 닿았다"는 표지를 답으로 올린다 — 호출자의 빈 답 오류는
     // "Max Tokens 를 늘리세요"라는 틀린 조치를 안내했고, 오류로 돌려주면 재시도가 도구를 또 실행한다.
+    let mut cancelled_in_wrap_up = false;
     if !finished && !is_cancelled_opt(cancel) {
         problems.push(if hit_deadline {
             crate::i18n::tr(
@@ -4389,7 +4390,7 @@ async fn invoke_sub_agent_with_mcp_tools(
             "messages": messages,
         });
         add_top_k(&mut body, &sub.server);
-        if let Ok((wrap_text, _)) = send_openai_compat_streamed(
+        match send_openai_compat_streamed(
             client,
             &url,
             api_key.as_deref(),
@@ -4399,9 +4400,12 @@ async fn invoke_sub_agent_with_mcp_tools(
         )
         .await
         {
-            if !wrap_text.trim().is_empty() {
-                final_text = wrap_text;
+            Ok((wrap_text, _)) => {
+                if !wrap_text.trim().is_empty() {
+                    final_text = wrap_text;
+                }
             }
+            Err(_) => cancelled_in_wrap_up = is_cancelled_opt(cancel),
         }
         if final_text.trim().is_empty() {
             final_text = crate::i18n::tr(
@@ -4414,6 +4418,10 @@ async fn invoke_sub_agent_with_mcp_tools(
     // 반납은 참조 수만 줄인다(프로세스 종료는 풀의 정리 스레드가 유휴 30초 뒤에). 드물게 풀에서
     // 빠진(`max_idle`) 연결의 마지막 대여면 여기서 종료가 일어나므로 블로킹 스레드에서 반납한다.
     let _ = tokio::task::spawn_blocking(move || drop(leases)).await;
+    // 마무리 요청 중에 중지됐다면 한도 안내 문구로 채워 "완료" 로 보고하지 않는다 — 호출부가 취소로 다룬다(plan/43 R-19).
+    if cancelled_in_wrap_up {
+        return Err("cancelled".to_string());
+    }
     Ok((final_text, used_tools, problems))
 }
 
@@ -4437,7 +4445,8 @@ fn acquire_pooled_mcp(
         return Err(crate::mcp::McpError::Protocol(format!("mcp server disabled: {srv_name}")));
     }
     let extra = if crate::mcp_host::hosted() { format!("host:{}", crate::mcp_host::revision()) } else { String::new() };
-    let key = crate::mcp_pool::McpPoolKey::for_config(&cfg, cwd, &extra);
+    // 지문은 `${VAR}` 를 푼 뒤의 설정으로 만든다 — 원문으로 만들면 환경 변수가 바뀐 뒤에도 옛 값으로 연 연결을 다시 쓴다(plan/43 R-16).
+    let key = crate::mcp_pool::McpPoolKey::for_config(&crate::mcp::expand_server_placeholders(&cfg, cwd), cwd, &extra);
     pool.acquire(&key, || {
         mgr.connect_abortable(srv_name, cwd, stop)?;
         let lc = mgr.lifecycles.get_mut(srv_name).ok_or(crate::mcp::McpError::NotReady)?;

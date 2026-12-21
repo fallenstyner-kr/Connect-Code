@@ -87,6 +87,13 @@ fn enum_value(name: &str, value: &str, allowed: &[&str], shown: Option<&[&str]>)
     if allowed.contains(&value) {
         return Ok(value.to_string());
     }
+    // `--mode`·`--permission-mode` 는 설정 파일과 같이 대소문자·앞뒤 공백을 받아들인다(plan/43 R-23). 다른 값은 원본대로 엄격하다.
+    if matches!(name, "mode" | "permission-mode") {
+        let canonical = crate::schema::canonical_enum(value, allowed);
+        if allowed.contains(&canonical.as_str()) {
+            return Ok(canonical);
+        }
+    }
     let options = shown.unwrap_or(allowed).join(", ");
     Err(CliArgumentError(format!(
         "Invalid value for --{name}: {value} (expected one of: {options})"
@@ -715,6 +722,16 @@ mod tests {
     fn bad_enum_value_is_rejected() {
         let e = CliArgs::parse(&s(&["run", "hi", "--mode", "banana"])).unwrap_err();
         assert!(e.0.contains("Invalid value for --mode: banana"));
+    }
+
+    #[test]
+    fn mode_flags_accept_case_and_spacing_like_the_config_file_does() {
+        // plan/43 R-23: 설정 파일은 "AUTO"·" Run " 을 받는데 명령줄만 거부하던 것.
+        let a = CliArgs::parse(&s(&["run", "hi", "--mode", "AUTO", "--permission-mode", "ReadOnly"])).unwrap();
+        assert_eq!(a.mode.as_deref(), Some("auto"));
+        assert_eq!(a.permission_mode.as_deref(), Some("readOnly"));
+        // 다른 열거 옵션은 그대로 엄격하다.
+        assert!(CliArgs::parse(&s(&["run", "hi", "--engine", "OPENAI-COMPAT"])).is_err());
     }
 
     #[test]

@@ -2143,6 +2143,31 @@ impl McpManager {
                             }
                         }
                     }
+                    // 매니페스트에 인라인으로 적힌 서버 정의도 같은 규칙으로 합친다(plan/43 R-15).
+                    if !plugin.inline_mcp_servers.is_empty() {
+                        let manifest_path = root
+                            .map(|r| {
+                                let meta = r.join(".claude-plugin").join("plugin.json");
+                                if meta.is_file() { meta } else { r.join("plugin.json") }
+                            })
+                            .unwrap_or_else(|| std::path::PathBuf::from("plugin.json"));
+                        let from_workspace = crate::exec_trust::is_inside(cwd, &manifest_path);
+                        for obj in &plugin.inline_mcp_servers {
+                            let wrapped = json!({ "mcpServers": obj });
+                            for mut e in crate::claude_compat::parse_claude_mcp_value(
+                                &wrapped,
+                                root,
+                                cwd,
+                                &manifest_path,
+                                &format!("plugin:{}", plugin.name),
+                            ) {
+                                if e.config.request_timeout_ms.is_none() {
+                                    e.config.request_timeout_ms = default_timeout;
+                                }
+                                extra.push((e.config, manifest_path.to_string_lossy().into_owned(), from_workspace));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4867,6 +4892,23 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let long = json!({ "isError": true, "content": [{ "type": "text", "text": "가".repeat(3000) }] });
         let cut = error_text_of(&long);
         assert!(cut.len() <= 2048 + 4 && cut.ends_with('…'), "{}", cut.len());
+    }
+
+    #[test]
+    fn r15_inline_mcp_servers_in_a_plugin_manifest_are_loaded() {
+        // plan/43 R-15: `plugin.json` 에 서버 정의 객체가 그대로 적혀 있으면 무시되던 것.
+        let dir = std::env::temp_dir().join(format!("connect-inline-mcp-{}", uuid::Uuid::new_v4()));
+        let plug = dir.join("plug");
+        std::fs::create_dir_all(plug.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            plug.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"inl","version":"1.0.0","mcpServers":{"inline-srv":{"command":"node","args":["srv.js"]}}}"#,
+        )
+        .unwrap();
+        let settings = json!({ "integrations": { "plugins": { "enabled": true, "paths": [plug.to_string_lossy()] } } });
+        let mgr = McpManager::from_settings_and_workspace(&settings, &dir);
+        assert!(mgr.configs.iter().any(|c| c.name == "inline-srv" && c.command == "node"), "{:?}", mgr.configs.iter().map(|c| &c.name).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

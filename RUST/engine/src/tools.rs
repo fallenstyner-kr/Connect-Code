@@ -1248,6 +1248,10 @@ pub fn base_registry() -> ToolRegistry {
         .chain(worker_specs())
         .chain(brain_specs())
         .chain(run_log_specs())
+        // `tool_definitions()` 에 있는 두 묶음도 레지스트리가 알아야 한다 — 빠져 있으면 읽기 전용·계획 모드의 도구 목록에서
+        // `skill_lookup`·`skill`·`sandbox_probe`(모두 읽기)가 사라진다(plan/43 R-03).
+        .chain(sandbox_specs())
+        .chain(skill_specs())
     {
         // 기본 스펙은 충돌 없음 — 실패하면 버그.
         r.register(spec).expect("base spec conflict");
@@ -1507,6 +1511,16 @@ impl ToolExecutor {
                 })
             })
             .collect()
+    }
+
+    /// 설정을 다시 읽어 실행기를 새로 만들 때, 이 대화가 쌓은 상태 — 읽은 파일의 신선도 기억 · 재읽기 캐시 · 색인 연결 ·
+    /// 쓰기 신선도의 범위 이름 — 를 `old` 에서 넘겨받는다. 넘기지 않으면 상주 엔진이 설정을 바꿀 때마다 모델이 이미 읽은
+    /// 파일을 "읽은 적 없음" 으로 거절당한다(plan/43 R-10).
+    pub fn carry_over_session_state(&mut self, old: ToolExecutor) {
+        self.freshness = old.freshness;
+        self.file_read_cache = old.file_read_cache;
+        self.context_store = old.context_store;
+        self.scope = old.scope;
     }
 
     /// `delegate_task` 가 실제 sub-agent 을 돌리도록 설정을 준다.
@@ -2026,6 +2040,10 @@ fn validate_input(name: &str, input: &Value) -> Option<String> {
     // W-3(plan/09): 빈 셸 명령은 `exitCode: 0` 성공으로 끝났다 — 모델이 명령을 만들지 못한 사실이 가려졌다.
     if name == "bash" {
         let cmd = input.get("command").or_else(|| input.get("cmd"));
+        // 배열·숫자·객체는 `as_str()` 이 `None` 이라 위 검사를 빠져나가 빈 명령으로 실행돼 `exitCode: 0` 성공이 됐다(plan/43 R-18).
+        if cmd.is_some_and(|v| !v.is_string() && !v.is_null()) {
+            return Some("parameter command must be a string (give the shell command as text); nothing was run".to_string());
+        }
         if cmd.and_then(Value::as_str).is_some_and(|c| c.trim().is_empty()) {
             return Some("command is empty — give the shell command to run".to_string());
         }
@@ -2224,6 +2242,17 @@ fn execute_with_options(
                 ) {
                     return streamed;
                 }
+            }
+            // 여기까지 왔는데 64 MiB 를 넘는다면 스트리밍이 못 읽는 UTF-16 BOM 파일이다 — 통째로 올리지 않고 거절한다(plan/43 R-01).
+            if file_len > WHOLE_READ_MAX_BYTES {
+                return ToolOutcome::err(
+                    format!(
+                        "file too large to read as UTF-16 text: {path} ({} MiB, limit {} MiB). Convert it to UTF-8 first, or read a smaller file.",
+                        file_len / (1024 * 1024),
+                        WHOLE_READ_MAX_BYTES / (1024 * 1024)
+                    ),
+                    json!({ "path": path, "tooLarge": true, "bytes": file_len }),
+                );
             }
             match std::fs::read(&p) {
                 Ok(raw) => match decode_file_with_meta(&raw) {
@@ -3918,6 +3947,16 @@ pub fn dispatch_apply_agent_merge_with_cancel(
             .cloned()
             .collect()
     };
+    // 실패로 끝난 작업은 "아직 실행 중" 이 아니다 — 기다리거나 `still running` 으로 알리지 않고 따로 알린다(plan/43 R-09).
+    let failed_of = |ids: &[String]| -> Vec<String> {
+        crate::p18_compact::ParallelAgentTaskStore::load(cwd)
+            .list()
+            .iter()
+            .filter(|t| t.status == "failed" && ids.iter().any(|i| i == &t.id))
+            .map(|t| t.id.clone())
+            .collect()
+    };
+    let failed_tasks: Vec<String> = if all { Vec::new() } else { failed_of(&ids) };
     let mut records = load_records(&ids);
     let at_approval: Vec<String> = match reviewed {
         Some(seen) => seen.to_vec(),
@@ -3927,7 +3966,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     if !all {
         pending = ids
             .iter()
-            .filter(|i| !records.iter().any(|t| &t.id == *i))
+            .filter(|i| !records.iter().any(|t| &t.id == *i) && !failed_tasks.contains(*i))
             .cloned()
             .collect();
         if !pending.is_empty() && running_background_jobs() > 0 {
@@ -3940,7 +3979,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
                 records = load_records(&ids);
                 pending = ids
                     .iter()
-                    .filter(|i| !records.iter().any(|t| &t.id == *i))
+                    .filter(|i| !records.iter().any(|t| &t.id == *i) && !failed_tasks.contains(*i))
                     .cloned()
                     .collect();
             }
@@ -3994,7 +4033,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     mark_tasks_merged(cwd, &landed);
     if branches.is_empty() {
         let mut result = json!({ "merged": [], "failed": [] });
-        for (key, list) in [("pending", &pending), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
+        for (key, list) in [("pending", &pending), ("failed_tasks", &failed_tasks), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
             if !list.is_empty() {
                 result[key] = json!(list);
             }
@@ -4020,6 +4059,9 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         if !pending.is_empty() {
             waiting.push(format!("still running: {} — call apply_agent_merge again once it finishes", pending.join(", ")));
         }
+        if !failed_tasks.is_empty() {
+            waiting.push(format!("failed, so there is nothing to merge: {}", failed_tasks.join(", ")));
+        }
         let message = if waiting.is_empty() {
             "No matching completed agent tasks to merge.".to_string()
         } else {
@@ -4042,7 +4084,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         .map(|a| a.iter().filter_map(|b| b.as_str()?.strip_prefix("connect-medit/").map(str::to_string)).collect())
         .unwrap_or_default();
     mark_tasks_merged(cwd, &merged_ids);
-    for (key, list) in [("pending", &pending), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
+    for (key, list) in [("pending", &pending), ("failed_tasks", &failed_tasks), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
         if !list.is_empty() {
             r[key] = json!(list);
         }
@@ -7903,6 +7945,23 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// plan/43 R-09: 실패로 끝난 작업을 "아직 실행 중" 으로 오보고하지 않는다.
+    #[test]
+    fn apply_agent_merge_reports_a_failed_task_as_failed_not_as_still_running() {
+        let dir = ws();
+        std::fs::create_dir_all(crate::storage::root(&dir)).unwrap();
+        std::fs::write(
+            crate::storage::root(&dir).join("agents.json"),
+            json!([{ "id": "tf", "title": "a", "objective": "o", "status": "failed", "write_scope": ["a.rs"], "depends_on": [] }]).to_string(),
+        )
+        .unwrap();
+        let out = execute("apply_agent_merge", &json!({ "task_ids": ["tf"] }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert_eq!(out.result["failed_tasks"], json!(["tf"]), "{}", out.result);
+        assert!(out.result.get("pending").is_none(), "{}", out.result);
+        assert!(out.message.contains("failed") && !out.message.contains("still running"), "{}", out.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 전체점검 QA item8: delegate_task(background:true) 가 아직 agents.json 에 완료를 기록하기 전에
     /// apply_agent_merge(task_ids=[그 id]) 를 부르면, 수정 전에는 그 순간 "없음"으로 보여
     /// `{merged:[],failed:[]}` 로 조용히 끝나고 — 완료 후 자동으로 다시 병합되지 않았다. 지금은
@@ -9086,6 +9145,15 @@ pub(crate) mod tests {
         assert!(validate_tool_input("bash", &json!({ "command": "echo hi" })).is_none());
     }
 
+    /// plan/43 R-18: 문자열이 아닌 `command` 는 빈 명령으로 실행돼 성공하지 않고 거절된다.
+    #[test]
+    fn bash_with_a_non_string_command_is_refused() {
+        for cmd in [json!(["echo", "hi"]), json!(42), json!({ "run": "echo hi" }), json!(true)] {
+            let msg = validate_tool_input("bash", &json!({ "command": cmd.clone() }));
+            assert!(msg.is_some_and(|m| m.contains("must be a string")), "{cmd}");
+        }
+    }
+
     #[test]
     fn to_snake_case_works() {
         assert_eq!(to_snake_case("readFile"), "read_file");
@@ -9223,8 +9291,16 @@ pub(crate) mod tests {
     fn base_registry_has_all_tools() {
         let r = base_registry();
         // 기본 10 + LSP 7 + ast-grep 3 + web_search 1 + 통합 상태 5 + delegate 1 + office 7 +
-        // cowork 6 + context 3 + worker 5 + brain 3 + run_log 6 (skill_mcp 4·apply_agent_merge 포함) = 57.
-        assert_eq!(r.names().len(), 57);
+        // cowork 6 + context 3 + worker 5 + brain 3 + run_log 6 (skill_mcp 4·apply_agent_merge 포함) + sandbox 1 + skill 2 = 60.
+        assert_eq!(r.names().len(), 60);
+        // plan/43 R-03: 읽기 도구인 스킬·샌드박스 도구가 읽기 전용 목록에서 사라지지 않는다.
+        for name in ["skill_lookup", "skill", "sandbox_probe"] {
+            assert_eq!(r.get(name).map(|s| s.permission.as_str()), Some("read"), "{name}");
+            assert!(
+                visible_definitions(VisibilityMode::ReadOnly).iter().any(|d| d["function"]["name"] == name),
+                "{name} must stay visible in read-only mode"
+            );
+        }
         assert!(r.get("todo_write").is_some());
         assert!(r.get("askUserQuestion").is_some());
         assert!(r.get("lsp_query").is_some());
@@ -10723,6 +10799,28 @@ mod plan32_tests {
         let out = run(&mut ex, &dir, "read_file", json!({ "path": "a.txt", "offset": 2, "limit": u64::MAX }));
         assert!(out.ok, "{}", out.message);
         assert_eq!(out.result["content"], "b\nc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/43 R-01: 64 MiB 넘는 UTF-16(BOM) 파일은 스트리밍이 못 읽어 `std::fs::read` 로 통째로 올라가던 것 — 거절한다.
+    #[test]
+    fn a_huge_utf16_file_is_refused_instead_of_loaded_whole() {
+        use std::io::Write;
+        let dir = ws("utf16huge");
+        let mut f = std::fs::File::create(dir.join("big16.txt")).unwrap();
+        f.write_all(&[0xFF, 0xFE, b'a', 0]).unwrap();
+        f.set_len(65 * 1024 * 1024).unwrap();
+        drop(f);
+        let mut ex = ToolExecutor::new("session:r01");
+        let out = run(&mut ex, &dir, "read_file", json!({ "path": "big16.txt" }));
+        assert!(!out.ok, "{}", out.message);
+        assert_eq!(out.result["tooLarge"], true);
+        assert!(out.message.contains("UTF-16"), "{}", out.message);
+        // 작은 UTF-16 파일은 그대로 읽힌다.
+        std::fs::write(dir.join("small16.txt"), [0xFF, 0xFE, b'h', 0, b'i', 0]).unwrap();
+        let ok = run(&mut ex, &dir, "read_file", json!({ "path": "small16.txt" }));
+        assert!(ok.ok, "{}", ok.message);
+        assert_eq!(ok.result["content"], "hi");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

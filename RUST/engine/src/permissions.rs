@@ -2202,6 +2202,8 @@ mod qa35_run_mode_tests {
     #[test]
     fn default_mode_is_run() {
         assert_eq!(crate::config::Settings::default().mode, RunMode::Run);
+        // plan/43 R-05: 타입의 기본값도 Run 이다(모든 권한을 허용하는 Auto 가 default() 로 새지 않는다).
+        assert_eq!(RunMode::default(), RunMode::Run);
         assert!(!RunMode::Run.grants_all_permissions());
         assert!(RunMode::Auto.grants_all_permissions());
     }

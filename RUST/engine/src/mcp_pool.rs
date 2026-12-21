@@ -490,6 +490,20 @@ mod tests {
     }
 
     #[test]
+    fn r16_the_key_follows_the_expanded_value_of_an_environment_variable() {
+        // plan/43 R-16: 원문(`${VAR}`)으로 지문을 만들면 변수 값이 바뀌어도 같은 키라 옛 연결을 다시 썼다.
+        let ws = Path::new("/ws");
+        let mut c = cfg("fs");
+        c.env = vec![("TOKEN".into(), "${R16_POOL_VAR}".into())];
+        std::env::set_var("R16_POOL_VAR", "one");
+        let first = McpPoolKey::for_config(&crate::mcp::expand_server_placeholders(&c, ws), ws, "");
+        std::env::set_var("R16_POOL_VAR", "two");
+        let second = McpPoolKey::for_config(&crate::mcp::expand_server_placeholders(&c, ws), ws, "");
+        std::env::remove_var("R16_POOL_VAR");
+        assert_ne!(first, second);
+    }
+
+    #[test]
     fn the_key_ignores_env_and_header_order_but_changes_with_anything_that_changes_the_launch() {
         let ws = Path::new("/ws");
         let mut a = cfg("fs");

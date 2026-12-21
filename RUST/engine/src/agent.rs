@@ -348,6 +348,8 @@ fn finalize_running_goal_if_any(
 
 /// `run` 명령.
 pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
+    // LSP 서버 프로브(최대 3초)를 시작 작업과 겹쳐 돌린다 — 첫 도구 목록이 그 시간을 처음부터 기다리지 않게 (plan/43 R-02).
+    crate::lsp::warm_up();
     RUN_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
     RUN_MODEL_MISMATCH.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut settings = Settings::load(&args.config)?;
@@ -5663,6 +5665,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     // 상주 엔진은 시작할 때 한 번만 언어를 고정했다 — 설정에서 언어를 바꾸면
                     // `/status`·진행 카드 제목이 이전 언어로 남았다(39차 QA). 재로드마다 다시 적용한다.
                     crate::i18n::set_ui_language(settings.language, args.host_language.as_deref().unwrap_or(""));
+                    // 화면 카드 문구의 언어·토큰 한도도 새 설정을 따른다 — 갱신하지 않으면 혼합 언어가 된다(plan/43 R-10).
+                    renderer.refresh_settings(&settings, &args.host_language);
                     last_main_server_fp = None;
                     if reconnect_needed {
                         provider = Provider::connect(&settings);
@@ -5850,11 +5854,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }),
             );
             if config_changed || mcp_rev_changed {
-                executor = ToolExecutor::new(format!("session:{run_id}")).with_settings(settings.clone());
-                executor.register_plugin_tools(&cwd);
+                // 새 설정·도구 등록으로 다시 만들되, 이 대화가 쌓은 읽기 기억은 넘겨받는다(plan/43 R-10).
+                let mut fresh = ToolExecutor::new(format!("session:{run_id}")).with_settings(settings.clone());
+                fresh.register_plugin_tools(&cwd);
                 for (name, (server, tool)) in &mcp_routes {
-                    executor.register_mcp_tool(name, server, tool);
+                    fresh.register_mcp_tool(name, server, tool);
                 }
+                fresh.carry_over_session_state(std::mem::replace(&mut executor, ToolExecutor::new("session:replaced")));
+                executor = fresh;
             }
             // 상주 중에 스킬 파일을 고치면 조건부 목록과 정적 시스템 프롬프트(스킬 카탈로그)도 따라간다(P1-11).
             let active_skills = tools::build_active_skill_index_cached(&cwd, Some(&settings));
@@ -9623,6 +9630,11 @@ pub async fn run_subagent(
                 }
             }
         }
+    }
+    // 마지막(12번째) 턴의 도구 실행 중에 중지되면 반복이 그대로 끝나 `final_text` 가 비어 있다 — 턴 한도로 오보고하지 않고
+    // 앞쪽 취소 검사와 같이 중단으로 돌려준다(plan/43 R-12).
+    if final_text.is_empty() && *cancel_rx.borrow() {
+        final_text = "[중단됨]".to_string();
     }
     if final_text.is_empty() {
         // D-1(plan/14): 12턴을 도구 호출로만 다 쓰면 `final_text` 는 비어 있다. 예전에는 이 빈 문자열이

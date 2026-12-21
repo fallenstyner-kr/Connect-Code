@@ -49,7 +49,7 @@
   "connectCode.config.outputLanguage": "모델 응답에 선호되는 언어입니다. \"auto\" 는 UI 언어 설정을 따릅니다. UI 언어도 \"auto\" 이면 지시를 보내지 않고 모델이 고릅니다.",
   "connectCode.config.permissions.defaultMode": "도구의 기본 권한 모드입니다.",
   "connectCode.config.run.autoApprove": "RUN(자율) 모드: write/edit/patch/bash/network 액션을 매번 권한 묻지 않고 자동 승인하여 에이전트가 자율적으로 코딩합니다. readOnly 권한 모드는 절대 오버라이드하지 않으며, 변경은 /undo로 되돌릴 수 있습니다. 기본 on.",
-  "connectCode.config.run.confirmCritical": "RUN 자동 승인 중에도 critical 액션(rm -rf 같은 파괴적 bash, 시크릿 위험, 워크스페이스 외부)은 확인을 받습니다. off로 두면 완전 무프롬프트 실행(더 위험). 기본 on.",
+  "connectCode.config.run.confirmCritical": "RUN 자동 승인 중에도 critical 액션(rm -rf 같은 파괴적 bash, 시크릿 위험, 워크스페이스 외부)은 확인을 받습니다. 켜면 확인을 받습니다(RUN 은 기본으로 묻지 않고, AUTO 는 켜도 묻지 않습니다). 기본 off.",
   "connectCode.config.run.confirmScriptExecution": "엄격 모드. RUN 자동 승인에서 run.confirmCritical 이 켜져 있으면, 스크립트 파일을 실행하는 명령(node build.js, python gen.py, python -m mypkg, pwsh -File x.ps1, bash x.sh, ./build.sh, build.bat, source x.sh)도 확인을 받습니다. env·time·xargs·Start-Process 로 감싸거나 npx·pnpm exec·uv run 같은 실행기를 거쳐도 같습니다. npm run·make·deno task 등 빌드 도구가 이름으로 돌리는 스크립트와 시험 실행기(npm test, node --test, python -m pytest)는 제외합니다. 스크립트 파일 안의 동작은 판정하지 않으므로, 끄면 인라인 코드·변수 경로만 묻습니다. dangerFullAccess 와 AUTO 모드는 켜도 묻지 않습니다. 기본 off.",
   "connectCode.config.permissions.toolAccess.disabledTools": "모든 모드(dangerFullAccess 포함)에서 거부할 도구 이름 목록입니다.",
   "connectCode.config.permissions.toolAccess.protectedTools": "모드나 RUN 자동 승인과 무관하게 언제나 확인을 요구할 도구 이름 목록입니다.",

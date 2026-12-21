@@ -77,14 +77,14 @@ impl std::str::FromStr for PermissionMode {
     }
 }
 
-/// 실행 모드 — 원본 `mode`.
+/// 실행 모드 — 원본 `mode`. 기본값은 `Run` 이다(plan/42 — 모든 권한을 허용하는 `Auto` 가 `default()` 로 새어 나오지 않게, plan/43 R-05).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RunMode {
     Plan,
     Edit,
     MultiEdit,
-    Run,
     #[default]
+    Run,
     Auto,
 }
 

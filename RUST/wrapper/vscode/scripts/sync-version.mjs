@@ -112,7 +112,7 @@ async function syncOne({ label, target, pattern, version, describe, suffix = "" 
 }
 
 async function syncVs2022Versions(version) {
-  const vs2022 = join(root, "vs2022", "ConnectCode.Vs2022");
+  const vs2022 = join(root, "..", "vs2022", "ConnectCode.Vs2022");
   await syncOne({
     label: "vs2022 source.extension.vsixmanifest",
     target: join(vs2022, "source.extension.vsixmanifest"),

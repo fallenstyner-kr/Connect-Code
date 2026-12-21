@@ -174,6 +174,15 @@ pub fn parse_args(args: &[String], exe_name_hint: Option<&str>) -> Result<Instal
         return Ok(opts);
     }
 
+    // 상대 경로·빈 경로를 그대로 두면 바로가기·레지스트리·`CONNECT_CODE_DATA_DIR` 에 상대 경로가 기록되고, 실행 위치가
+    // 설치 폴더로 바뀌는 순간 제거·바로가기·데이터 폴더가 깨진다 — 여기서 절대 경로로 고정한다(plan/43 R-21).
+    if opts.explicit_dir {
+        opts.install_dir = absolute_dir_arg("--dir", &opts.install_dir)?;
+    }
+    if opts.custom_data_dir {
+        opts.data_dir = absolute_dir_arg("--data-dir", &opts.data_dir)?;
+    }
+
     if uninstall || is_uninstall_exe {
         opts.action = Action::Uninstall { silent };
         if !silent && !uninstall && is_uninstall_exe {
@@ -193,6 +202,14 @@ pub fn parse_args(args: &[String], exe_name_hint: Option<&str>) -> Result<Instal
     }
 
     Ok(opts)
+}
+
+/// 명령줄로 받은 폴더 인자를 절대 경로로 — 비었으면 오류, 상대 경로는 현재 폴더 기준으로 푼다.
+fn absolute_dir_arg(flag: &str, value: &Path) -> Result<PathBuf, String> {
+    if value.as_os_str().is_empty() || value.to_string_lossy().trim().is_empty() {
+        return Err(format!("{flag} requires a path"));
+    }
+    std::path::absolute(value).map_err(|e| format!("{flag}: cannot resolve {}: {e}", value.display()))
 }
 
 pub fn pack_directory_to_zip_bytes(source_dir: &Path) -> Result<Vec<u8>, String> {
@@ -2113,6 +2130,19 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn r21_relative_and_empty_directory_arguments_are_made_absolute_or_refused() {
+        let rel = parse_args(&["--silent".into(), "--dir".into(), "rel-install".into(), "--data-dir=rel-data".into()], None).unwrap();
+        assert!(rel.install_dir.is_absolute() && rel.install_dir.ends_with("rel-install"), "{:?}", rel.install_dir);
+        assert!(rel.data_dir.is_absolute() && rel.data_dir.ends_with("rel-data"), "{:?}", rel.data_dir);
+        // 공백으로 나눈 빈 값도 `--dir=` 와 같이 거절한다.
+        assert!(parse_args(&["--silent".into(), "--dir".into(), "".into()], None).is_err());
+        assert!(parse_args(&["--silent".into(), "--data-dir".into(), "  ".into()], None).is_err());
+        // 이미 절대인 경로는 그대로다.
+        let abs = parse_args(&["--silent".into(), "--dir".into(), r"C:\X".into()], None).unwrap();
+        assert!(abs.install_dir.to_string_lossy().starts_with(r"C:"), "{:?}", abs.install_dir);
+    }
+
     #[test]
     fn q50_the_fallback_lock_check_covers_every_file_the_fallback_removes() {
         // 설치 정보가 깨졌을 때 잠금 검사 목록에 `Uninstall.exe` 가 빠져 있으면 일부만 지운 채 실패할 수 있다.

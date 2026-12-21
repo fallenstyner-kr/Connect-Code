@@ -7,7 +7,7 @@
     "type": "git",
     "url": "https://github.com/fallenstyner-kr/Connect-Code.git"
   },
-  "version": "1.4.0",
+  "version": "1.4.1",
   "coworkVersion": "1.0.14",
   "description": "%connectCode.description%",
   "license": "MIT",
@@ -467,7 +467,7 @@
           },
           "connectCode.run.confirmCritical": {
             "type": "boolean",
-            "default": true,
+            "default": false,
             "markdownDescription": "%connectCode.config.run.confirmCritical%"
           },
           "connectCode.run.confirmScriptExecution": {
