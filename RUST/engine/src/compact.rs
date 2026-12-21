@@ -82,7 +82,10 @@ pub fn count_value_tokens(v: &Value) -> u64 {
         Value::Bool(_) => 1,
         Value::Number(_) => 2,
         Value::String(s) if s.starts_with("data:image/") && s.contains(";base64,") => IMAGE_BLOCK_TOKENS,
-        Value::String(s) => estimate_tokens(s) + 1,
+        // plan_skydive P0: 살아 있는 스크린샷 표지는 요청에서 이미지 한 장이 된다.
+        Value::String(s) => {
+            estimate_tokens(s) + 1 + crate::desktop::image_store::live_count(s) as u64 * IMAGE_BLOCK_TOKENS
+        }
         Value::Array(arr) => 1 + arr.iter().map(count_value_tokens).sum::<u64>(),
         // plan2 P2-17: Base64 이미지·문서 블록은 문자열 길이로 세면 1MB 가 25만 토큰이 되어 한 턴 만에
         // 압축이 걸린다. 비전 입력은 실제로 수천 토큰이므로 고정값으로 센다.
@@ -2061,6 +2064,19 @@ mod tests {
         assert!(count_value_tokens(&text_doc) > 50_000);
         let b64_doc = json!({ "type": "document", "source": { "type": "base64", "data": b64 } });
         assert_eq!(count_value_tokens(&b64_doc), IMAGE_BLOCK_TOKENS);
+    }
+
+    // plan_skydive P0: 살아 있는 스크린샷 표지는 이미지 한 장으로, 생략된 표지는 글자로만 센다.
+    #[test]
+    fn live_screenshot_marker_counts_as_an_image() {
+        let msg = json!({ "role": "user", "content": crate::desktop::image_store::marker("abc", 1440, 810) });
+        assert!(count_value_tokens(&msg) >= IMAGE_BLOCK_TOKENS);
+    }
+
+    #[test]
+    fn retired_marker_counts_as_text_only() {
+        let msg = json!({ "role": "user", "content": crate::desktop::image_store::RETIRED });
+        assert!(count_value_tokens(&msg) < IMAGE_BLOCK_TOKENS);
     }
 
     #[test]

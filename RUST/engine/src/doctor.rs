@@ -71,7 +71,11 @@ pub fn doctor_report(settings: &Settings, probe: &ProbeResult) -> Value {
         .collect();
     // 관리 .gitignore 줄 — 원본 보고.
     let gitignore_lines = managed_gitignore_lines();
-    json!({
+    // plan_skydive: 데스크톱 제어는 켠 사람에게만 상태를 보인다 — 꺼져 있으면 출력이 그대로다.
+    let desktop = crate::desktop::DesktopSettings::from_settings(settings)
+        .enabled
+        .then(|| crate::desktop::status_line(settings, crate::compact::DEFAULT_WINDOW_TOKENS));
+    let mut report = json!({
         // 서버가 응답해도 설정한 모델이 목록에 없으면 정상이 아니다 — `--strict` 가 놓치던 경우(35차 BUG-040).
         "reachable": probe.reachable,
         "ok": probe.reachable && !(probe.model_not_in_list(&model) && !probe.models.is_empty()),
@@ -90,7 +94,11 @@ pub fn doctor_report(settings: &Settings, probe: &ProbeResult) -> Value {
             "managed": true,
             "lines": gitignore_lines,
         },
-    })
+    });
+    if let Some(line) = desktop {
+        report["desktop"] = json!(line);
+    }
+    report
 }
 
 /// 26차 QA(2026-12-06, UX-01): `--output-format tty` 로 받을 사람이 읽을 요약 — 원본
@@ -149,6 +157,10 @@ pub fn doctor_text_summary(out: &Value) -> String {
         "preSendGate: {}\n",
         out["preSendGate"].as_str().unwrap_or("")
     ));
+    if let Some(line) = out["desktop"].as_str() {
+        text.push_str(line);
+        text.push('\n');
+    }
     if let Some(a) = out.get("toolAvailability").filter(|a| a.is_object()) {
         let yn = |k: &str| if a[k].as_bool().unwrap_or(false) { "available" } else { "not available" };
         text.push_str(&format!(

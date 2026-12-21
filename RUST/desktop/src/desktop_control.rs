@@ -1,0 +1,460 @@
+//! 데스크톱 제어 호스트 쪽 — plan_skydive P2c.
+//!
+//! 엔진이 화면·입력을 다루는 동안 이 호스트가 맡는 일:
+//!   1. 승인 카드의 대상 창(`targetHwnd`)을 기억했다가, 사용자가 허용하면 그 창을 앞으로 되돌린다.
+//!      카드를 누르려고 호스트 창이 앞으로 와 있으므로, 엔진이 입력을 보내기 전에 포커스를 돌려줘야 한다 (ASK-10).
+//!   2. 화면 제어 중에는 호스트 창을 화면 캡처에서 뺀다(`WDA_EXCLUDEFROMCAPTURE`) — 모델이 Connect Code 자신을 보지 않게.
+//!   3. 화면 제어 중에는 어디서든 **물리** Esc 키가 실행을 멈춘다 (D-7). 소프트웨어가 보낸 키(`SendInput`)는 무시하고,
+//!      키는 삼키지 않는다(다른 앱도 Esc 를 그대로 받는다).
+//!
+//! 윈도우 호출은 모두 이 파일에 있다. 다른 OS 에서는 아무 일도 하지 않는다.
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// 카드 요청 id → 대상 창. 카드가 풀리면(허용·거부·실행 끝) 지운다.
+#[derive(Default)]
+pub struct DesktopControl {
+    targets: Mutex<HashMap<String, isize>>,
+    session: Mutex<Option<SessionGuard>>,
+}
+
+impl DesktopControl {
+    pub fn new() -> Arc<Self> {
+        Arc::new(DesktopControl::default())
+    }
+
+    /// 엔진 출력 한 줄이 데스크톱 입력 카드면 (요청 id → 대상 창) 을 기억한다.
+    pub fn remember_from_line(&self, line: &str) {
+        if let Some((id, hwnd)) = parse_target(line) {
+            self.targets.lock().unwrap_or_else(|e| e.into_inner()).insert(id, hwnd);
+        }
+    }
+
+    /// 이 요청 id 의 대상 창을 꺼낸다(한 번만).
+    pub fn take_target(&self, request_id: &str) -> Option<isize> {
+        self.targets.lock().unwrap_or_else(|e| e.into_inner()).remove(request_id)
+    }
+
+    /// 실행이 끝나거나 중지되면 남은 카드 기억을 모두 버린다.
+    pub fn clear_targets(&self) {
+        self.targets.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// 화면 응답(`permissionDecision`)을 조종 파일에 쓰기 직전 — 허용이면 대상 창을 앞으로 되돌린다.
+    /// 거부·중지면 기억만 버린다. 호스트 자신의 창은 건드리지 않는다.
+    pub fn before_reply(&self, message: &Value) {
+        if message["type"] != "permissionDecision" {
+            return;
+        }
+        let Some(id) = message["requestId"].as_str() else { return };
+        let Some(hwnd) = self.take_target(id) else { return };
+        if matches!(message["decision"].as_str(), Some("allowOnce" | "allowForRun" | "allowAlways")) {
+            restore_foreground(hwnd);
+        }
+    }
+
+    /// 엔진의 `desktopSession` 줄 — 켜면 호스트 창을 캡처에서 빼고 Esc 감시를 시작, 끄면 되돌린다.
+    /// `on_esc` 는 물리 Esc 가 눌렸을 때 별도 스레드에서 불린다.
+    pub fn set_session(&self, active: bool, host_hwnd: isize, on_esc: Arc<dyn Fn() + Send + Sync>) {
+        let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if active {
+            if slot.is_none() {
+                *slot = Some(SessionGuard::start(host_hwnd, on_esc));
+            }
+        } else {
+            // 드롭이 캡처 제외와 훅을 풀어 준다.
+            *slot = None;
+        }
+    }
+
+    /// 엔진이 끝났을 때 — 표시를 켜 둔 채 남지 않게 한다.
+    pub fn end_session(&self) {
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_targets();
+    }
+
+    pub fn session_active(&self) -> bool {
+        self.session.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+}
+
+/// `permissionRequest` 줄에서 (requestId, targetHwnd) 를 읽는다. 데스크톱 카드가 아니면 `None`.
+pub fn parse_target(line: &str) -> Option<(String, isize)> {
+    if !line.contains("\"targetHwnd\"") {
+        return None;
+    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value["type"] != "permissionRequest" {
+        return None;
+    }
+    let request = &value["request"];
+    let id = request["requestId"].as_str()?.to_string();
+    let hwnd = request["desktop"]["targetHwnd"].as_i64()? as isize;
+    (hwnd != 0).then_some((id, hwnd))
+}
+
+/// 엔진 출력 한 줄이 `desktopSession` 이면 그 값.
+pub fn parse_session(line: &str) -> Option<bool> {
+    if !line.contains("\"desktopSession\"") {
+        return None;
+    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    (value["type"] == "desktopSession").then(|| value["active"].as_bool().unwrap_or(false))
+}
+
+/// 화면 제어 중 유지하는 것들 — 드롭하면 모두 풀린다.
+struct SessionGuard {
+    host_hwnd: isize,
+    excluded: bool,
+    hook: Option<EscHook>,
+}
+
+impl SessionGuard {
+    fn start(host_hwnd: isize, on_esc: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let excluded = host_hwnd != 0 && platform::set_capture_exclusion(host_hwnd, true);
+        SessionGuard { host_hwnd, excluded, hook: EscHook::start(on_esc) }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if self.excluded {
+            platform::set_capture_exclusion(self.host_hwnd, false);
+        }
+        drop(self.hook.take());
+    }
+}
+
+/// 전역 물리 Esc 감시 스레드.
+struct EscHook {
+    thread_id: u32,
+    stopped: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EscHook {
+    fn start(on_esc: Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Option<u32>>();
+        let flag = stopped.clone();
+        let join = std::thread::Builder::new()
+            .name("desktop-esc-hook".into())
+            .spawn(move || platform::run_esc_hook(on_esc, flag, ready_tx))
+            .ok()?;
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Some(thread_id)) => Some(EscHook { thread_id, stopped, join: Some(join) }),
+            _ => {
+                stopped.store(true, Ordering::SeqCst);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for EscHook {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        platform::quit_thread(self.thread_id);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// 중지 처리를 한 번에 하나만 돌린다 — Esc 를 누르고 있으면 키 반복이 훅 콜백을 계속 부르는데,
+/// 그때마다 스레드를 만들면 스레드가 쌓이고 생성 실패는 훅 경계에서 패닉이 된다.
+struct EscGate(AtomicBool);
+
+impl EscGate {
+    const fn new() -> Self {
+        EscGate(AtomicBool::new(false))
+    }
+
+    /// 처리 중이 아니면 들어간다(`true`). 이미 처리 중이면 이번 키는 버린다(`false`).
+    fn try_enter(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+
+    fn leave(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+static ESC_GATE: EscGate = EscGate::new();
+
+/// 승인 직후 대상 창을 앞으로 — 호스트 자신의 창이면 건드리지 않는다.
+pub fn restore_foreground(hwnd: isize) {
+    platform::restore_foreground(hwnd);
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
+
+    type Hwnd = isize;
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+    }
+
+    #[repr(C)]
+    struct KbdLlHookStruct {
+        vk_code: u32,
+        scan_code: u32,
+        flags: u32,
+        time: u32,
+        extra_info: usize,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn GetForegroundWindow() -> Hwnd;
+        fn BringWindowToTop(hwnd: Hwnd) -> i32;
+        fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        fn SetWindowDisplayAffinity(hwnd: Hwnd, affinity: u32) -> i32;
+        fn SetWindowsHookExW(id: i32, proc_: unsafe extern "system" fn(i32, usize, isize) -> isize, module: isize, thread: u32) -> isize;
+        fn UnhookWindowsHookEx(hook: isize) -> i32;
+        fn CallNextHookEx(hook: isize, code: i32, wparam: usize, lparam: isize) -> isize;
+        fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+        fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
+        fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn GetCurrentThreadId() -> u32;
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
+    const SW_RESTORE: i32 = 9;
+    const WM_QUIT: u32 = 0x0012;
+    const WH_KEYBOARD_LL: i32 = 13;
+    const WM_KEYDOWN: usize = 0x0100;
+    const WM_SYSKEYDOWN: usize = 0x0104;
+    const VK_ESCAPE: u32 = 0x1B;
+    /// `LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED` — 소프트웨어가 보낸 키.
+    const LLKHF_INJECTED_ANY: u32 = 0x10 | 0x02;
+    const WDA_NONE: u32 = 0;
+    const WDA_MONITOR: u32 = 0x01;
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
+
+    /// 훅 콜백이 쓰는 전역 — 훅 스레드는 한 번에 하나만 돈다.
+    static ESC_SINK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+    pub fn restore_foreground(hwnd: Hwnd) {
+        // SAFETY: 창 핸들은 검사만 하고(`IsWindow`), 나머지 호출은 값 인자뿐이다. 읽기 전용 지역 변수를 쓴다.
+        unsafe {
+            if hwnd == 0 || IsWindow(hwnd) == 0 {
+                return;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == GetCurrentProcessId() {
+                return;
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            if SetForegroundWindow(hwnd) != 0 && GetForegroundWindow() == hwnd {
+                return;
+            }
+            // 윈도우가 전경 전환을 거절했다(눈에 보이는 입력 없이 응답이 들어온 경우 등) —
+            // 지금 전경 창의 입력 큐에 잠깐 붙어서 다시 시도한다. 키 입력은 보내지 않는다(메뉴 줄이 열리는 부작용).
+            let fg = GetForegroundWindow();
+            let fg_thread = if fg == 0 { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
+            let me = GetCurrentThreadId();
+            let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, 1) != 0;
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            if attached {
+                AttachThreadInput(me, fg_thread, 0);
+            }
+        }
+    }
+
+    /// 창을 화면 캡처에서 뺀다(`on`) 또는 되돌린다. 성공 여부. 구형 Windows 는 `WDA_MONITOR` 로 물러선다.
+    pub fn set_capture_exclusion(hwnd: Hwnd, on: bool) -> bool {
+        // SAFETY: 값 인자만 쓴다.
+        unsafe {
+            if !on {
+                return SetWindowDisplayAffinity(hwnd, WDA_NONE) != 0;
+            }
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0 || SetWindowDisplayAffinity(hwnd, WDA_MONITOR) != 0
+        }
+    }
+
+    unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+        if code >= 0 && (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN) && lparam != 0 {
+            // SAFETY: `code >= 0` 이면 `lparam` 은 시스템이 넘긴 유효한 `KBDLLHOOKSTRUCT` 를 가리킨다.
+            let info = &*(lparam as *const KbdLlHookStruct);
+            if info.vk_code == VK_ESCAPE && info.flags & LLKHF_INJECTED_ANY == 0 {
+                if let Some(sink) = ESC_SINK.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    // 중지는 느릴 수 있다 — 훅 콜백(시간 제한 있음)에서는 스레드만 띄운다.
+                    // 한 번에 하나만, 그리고 스레드를 못 만들어도 패닉하지 않는다(이 함수는 `extern "system"` 경계다).
+                    if super::ESC_GATE.try_enter() {
+                        let spawned = std::thread::Builder::new().name("desktop-esc-stop".into()).spawn(move || {
+                            sink();
+                            super::ESC_GATE.leave();
+                        });
+                        if spawned.is_err() {
+                            super::ESC_GATE.leave();
+                        }
+                    }
+                }
+            }
+        }
+        // 키는 절대 삼키지 않는다.
+        CallNextHookEx(0, code, wparam, lparam)
+    }
+
+    /// 훅 스레드 본체 — 훅을 걸고 메시지 루프를 돈다. `ready` 로 스레드 id 를 알린다(실패하면 `None`).
+    pub fn run_esc_hook(on_esc: Arc<dyn Fn() + Send + Sync>, stopped: Arc<AtomicBool>, ready: Sender<Option<u32>>) {
+        // SAFETY: 이 스레드가 훅과 메시지 큐를 소유한다. 훅 콜백은 위 `keyboard_proc` 이고 모듈 핸들은 NULL 이름의 현재 모듈이다.
+        unsafe {
+            // 메시지 큐를 먼저 만든다(`PostThreadMessageW` 가 닿도록).
+            let mut msg = Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt_x: 0, pt_y: 0 };
+            PeekMessageW(&mut msg, 0, 0, 0, 0);
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, GetModuleHandleW(std::ptr::null()), 0);
+            if hook == 0 {
+                let _ = ready.send(None);
+                return;
+            }
+            // 준비 응답을 받을 쪽이 이미 포기했다면(2초 시간 초과) 아무도 이 스레드를 끝내 주지 않는다 — 훅을 풀고 바로 끝낸다.
+            // 이때 전역 수신자(`ESC_SINK`)는 건드리지 않는다: 그 사이 새 세션이 자기 것을 걸었을 수 있다.
+            if ready.send(Some(GetCurrentThreadId())).is_err() || stopped.load(Ordering::SeqCst) {
+                UnhookWindowsHookEx(hook);
+                return;
+            }
+            *ESC_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_esc);
+            while !stopped.load(Ordering::SeqCst) {
+                // `WM_QUIT` 이면 0, 오류면 -1.
+                if GetMessageW(&mut msg, 0, 0, 0) <= 0 {
+                    break;
+                }
+            }
+            UnhookWindowsHookEx(hook);
+            *ESC_SINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub fn quit_thread(thread_id: u32) {
+        // SAFETY: 값 인자뿐이다. 이미 끝난 스레드면 실패하고 아무 일도 없다.
+        unsafe {
+            PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod platform {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::Sender;
+    use std::sync::Arc;
+
+    pub fn restore_foreground(_hwnd: isize) {}
+    pub fn set_capture_exclusion(_hwnd: isize, _on: bool) -> bool {
+        false
+    }
+    pub fn run_esc_hook(_on_esc: Arc<dyn Fn() + Send + Sync>, _stopped: Arc<AtomicBool>, ready: Sender<Option<u32>>) {
+        let _ = ready.send(None);
+    }
+    pub fn quit_thread(_thread_id: u32) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn card_line(id: &str, hwnd: i64) -> String {
+        json!({ "type": "permissionRequest", "request": { "requestId": id, "desktop": { "targetHwnd": hwnd } } }).to_string()
+    }
+
+    #[test]
+    fn parse_target_reads_only_desktop_cards() {
+        assert_eq!(parse_target(&card_line("r1", 4242)), Some(("r1".to_string(), 4242)));
+        let ordinary = json!({ "type": "permissionRequest", "request": { "requestId": "r2" } }).to_string();
+        assert_eq!(parse_target(&ordinary), None);
+        assert_eq!(parse_target(&card_line("r3", 0)), None, "창이 없으면 되돌릴 것도 없다");
+        assert_eq!(parse_target("not json {\"targetHwnd\""), None);
+        let other_type = json!({ "type": "toolStart", "request": { "requestId": "r4", "desktop": { "targetHwnd": 7 } } }).to_string();
+        assert_eq!(parse_target(&other_type), None);
+    }
+
+    #[test]
+    fn esc_gate_lets_only_one_stop_run_at_a_time() {
+        let gate = EscGate::new();
+        assert!(gate.try_enter(), "첫 Esc 는 처리한다");
+        assert!(!gate.try_enter(), "처리 중에 오는 키 반복은 버린다");
+        assert!(!gate.try_enter());
+        gate.leave();
+        assert!(gate.try_enter(), "끝나면 다음 Esc 를 받는다");
+    }
+
+    #[test]
+    fn parse_session_reads_both_states() {
+        assert_eq!(parse_session(r#"{"active":true,"type":"desktopSession"}"#), Some(true));
+        assert_eq!(parse_session(r#"{"type":"desktopSession","active":false}"#), Some(false));
+        assert_eq!(parse_session(r#"{"type":"streamStart"}"#), None);
+        assert_eq!(parse_session("garbage desktopSession"), None);
+    }
+
+    #[test]
+    fn targets_are_taken_once_and_cleared() {
+        let ctl = DesktopControl::new();
+        ctl.remember_from_line(&card_line("a", 11));
+        ctl.remember_from_line(&card_line("b", 22));
+        assert_eq!(ctl.take_target("a"), Some(11));
+        assert_eq!(ctl.take_target("a"), None, "한 번만");
+        ctl.clear_targets();
+        assert_eq!(ctl.take_target("b"), None);
+    }
+
+    #[test]
+    fn a_denial_forgets_the_target_without_restoring() {
+        // 거부는 창을 건드리지 않고 기억만 버린다 — 호스트 창 핸들이 아닌 임의 값이라 복원 호출이 일어나면 해롭지 않지만
+        // 여기서는 기억이 사라졌는지만 본다.
+        let ctl = DesktopControl::new();
+        ctl.remember_from_line(&card_line("d", 999_999));
+        ctl.before_reply(&json!({ "type": "permissionDecision", "requestId": "d", "decision": "deny" }));
+        assert_eq!(ctl.take_target("d"), None);
+        // 데스크톱 카드가 아닌 응답은 아무것도 건드리지 않는다.
+        ctl.remember_from_line(&card_line("e", 5));
+        ctl.before_reply(&json!({ "type": "userQuestionDecision", "requestId": "e" }));
+        assert_eq!(ctl.take_target("e"), Some(5));
+    }
+
+    #[test]
+    fn session_can_start_and_end_without_a_window_and_never_leaks_the_hook() {
+        let ctl = DesktopControl::new();
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = fired.clone();
+        ctl.set_session(true, 0, Arc::new(move || flag.store(true, Ordering::SeqCst)));
+        // 시험에서는 물리 Esc 를 누르지 않는다. 훅이 설치됐다가 정상적으로 풀리는지만 본다.
+        ctl.set_session(false, 0, Arc::new(|| {}));
+        assert!(!ctl.session_active());
+        assert!(!fired.load(Ordering::SeqCst), "자동 시험은 키를 보내지 않는다");
+        // 두 번째 시작도 정상이다(전역 슬롯이 정리됐다).
+        ctl.set_session(true, 0, Arc::new(|| {}));
+        assert!(ctl.session_active());
+        ctl.end_session();
+        assert!(!ctl.session_active());
+    }
+}

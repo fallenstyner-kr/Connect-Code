@@ -622,6 +622,8 @@ impl Provider {
         );
         let original = messages;
         let messages = expand_vision_messages(&single_leading_system(messages), &self.settings.base_url, &self.settings.raw["visionInput"], false);
+        // plan_skydive P0: 도구가 낸 스크린샷 표지 → 이미지 블록 (표지가 없으면 그대로).
+        let messages = maybe_expand_desktop_images(messages, &self.settings.base_url, &self.settings.raw["visionInput"], false);
         // 원본 `toOpenAiMessages(request.messages, echoReasoning ? { reasoningFor } : undefined)` —
         // 이 (origin, 모델) 이 `strict-reasoning-echo` 로 기록됐을 때만 assistant 메시지에
         // `reasoning_content` 를 싣는다. 실을 사고가 없으면 본문은 종전과 바이트 동일하다.
@@ -1055,6 +1057,8 @@ impl Provider {
             self.settings.base_url.trim_end_matches('/')
         );
         let vision_messages = expand_vision_messages(messages, &self.settings.base_url, &self.settings.raw["visionInput"], true);
+        // plan_skydive P0: 도구가 낸 스크린샷 표지 → 이미지 블록 (표지가 없으면 그대로).
+        let vision_messages = maybe_expand_desktop_images(vision_messages, &self.settings.base_url, &self.settings.raw["visionInput"], true);
         let (system_text, mut anthropic_messages, mut anthropic_tools) =
             build_anthropic_payload(&vision_messages, tools);
         let prompt_cache_on = self.settings.raw_bool("anthropic.promptCache.enabled", false);
@@ -1625,6 +1629,10 @@ fn normalize_call_with(
     // 실패) 통짜 문자열("local_mcp_readfile" 같은)을 그대로 보내버렸다. 스키마 조회도
     // 이름이 깨져 실패해 `restore_schema_key_casing`이 camelCase 인자 키를 되돌리지
     // 못했다(`filePath`가 `file_path`로 영구 손상). 이름·인자 모두 그대로 통과시킨다.
+    // Claude Code 식 이름(`mcp__plugin_x_x__tool`)은 광고한 이름으로 풀어 준다 — 플러그인 훅의 안내문이 그 이름을 말한다.
+    if let Some(real) = crate::mcp::resolve_claude_mcp_name(name, schemas.keys().map(String::as_str)) {
+        return (real, input);
+    }
     if name.starts_with("mcp_") {
         return (name.to_string(), input);
     }
@@ -2453,6 +2461,96 @@ pub fn expand_vision_messages(
         .collect()
 }
 
+/// plan_skydive P0: 비전 전송 판정(`should_send_images`)을 지날 때만 스크린샷 표지를 이미지 블록으로 바꾼다.
+/// 원격 서버 + `visionInput=auto` 면 표지는 글자로 남는다 — 화면이 동의 없이 나가지 않는다.
+pub fn maybe_expand_desktop_images(
+    messages: Vec<Value>,
+    base_url: &str,
+    vision_setting: &Value,
+    anthropic: bool,
+) -> Vec<Value> {
+    if crate::p12_auth::should_send_images(vision_setting, base_url) {
+        expand_desktop_images(messages, anthropic)
+    } else {
+        messages
+    }
+}
+
+fn message_has_live_marker(m: &Value) -> bool {
+    use crate::desktop::image_store::LIVE_PREFIX;
+    match &m["content"] {
+        Value::String(s) => s.contains(LIVE_PREFIX),
+        Value::Array(blocks) => blocks
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| t.contains(LIVE_PREFIX))),
+        _ => false,
+    }
+}
+
+fn desktop_image_block(mime: &str, b64: &str, anthropic: bool) -> Value {
+    if anthropic {
+        json!({ "type": "image", "source": { "type": "base64", "media_type": mime, "data": b64 } })
+    } else {
+        json!({ "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{b64}") } })
+    }
+}
+
+/// plan_skydive P0: user 메시지의 살아 있는 스크린샷 표지를 이미지 블록으로 바꾼다.
+/// 보관소에서 밀려난 id 는 글자 그대로 둔다. 표지가 없으면 입력을 그대로 돌려준다(요청 바이트 불변).
+pub fn expand_desktop_images(messages: Vec<Value>, anthropic: bool) -> Vec<Value> {
+    if !messages.iter().any(|m| m["role"] == "user" && message_has_live_marker(m)) {
+        return messages;
+    }
+    messages.into_iter().map(|m| expand_one_desktop_message(m, anthropic)).collect()
+}
+
+fn expand_one_desktop_message(m: Value, anthropic: bool) -> Value {
+    if m["role"] != "user" || !message_has_live_marker(&m) {
+        return m;
+    }
+    // 표지에 해당하는 이미지(보관소에 남은 것만) — 나온 순서.
+    let mut texts: Vec<&str> = Vec::new();
+    match &m["content"] {
+        Value::String(s) => texts.push(s.as_str()),
+        Value::Array(blocks) => {
+            for b in blocks {
+                if b["type"] == "text" {
+                    if let Some(t) = b["text"].as_str() {
+                        texts.push(t);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut images: Vec<Value> = Vec::new();
+    for t in texts {
+        for id in crate::desktop::image_store::live_ids(t) {
+            if let Some((mime, b64)) = crate::desktop::image_store::get(&id) {
+                images.push(desktop_image_block(mime, &b64, anthropic));
+            }
+        }
+    }
+    if images.is_empty() {
+        return m;
+    }
+    let mut out = m.clone();
+    let mut blocks: Vec<Value> = match &m["content"] {
+        Value::String(s) => vec![json!({ "type": "text", "text": s })],
+        Value::Array(a) => a.clone(),
+        _ => return m,
+    };
+    if anthropic && m["content"].is_string() {
+        // 기존 첨부 확장과 같은 모양 — Anthropic 은 이미지 블록이 글보다 앞선다.
+        images.push(blocks.remove(0));
+        blocks = images;
+    } else {
+        blocks.extend(images);
+    }
+    out["content"] = Value::Array(blocks);
+    out
+}
+
 fn image_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
@@ -2678,6 +2776,32 @@ mod tests {
         let normalized = p.normalize_turn(turn, &tools);
         assert_eq!(normalized.tool_calls[0].name, "mcp_local-mcp_readfile", "the hyphenated server name must survive untouched");
         assert_eq!(normalized.tool_calls[0].input, json!({ "filePath": "hello.txt" }), "camelCase arg keys must not be snake_cased for mcp bridge calls");
+    }
+
+    /// 플러그인 훅 안내문의 Claude Code 식 이름(`mcp__plugin_…__tool`)으로 낸 호출이 광고한 이름으로 실행되고,
+    /// 인자 키는 그대로 보존된다. 광고하지 않은 이름은 건드리지 않는다.
+    #[test]
+    fn normalize_turn_resolves_claude_style_mcp_names() {
+        let p = Provider::connect(&stub_settings());
+        let call = |name: &str| ToolCall { id: "tc".into(), name: name.into(), input: json!({ "filePath": "a.txt" }) };
+        let turn = Turn {
+            text: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            tool_calls: vec![call("mcp__plugin_context-mode_context-mode__ctx_resume"), call("mcp__nobody__nothing")],
+            served_model: None,
+            finish_reason: Some("tool_calls".into()),
+        };
+        let tools = vec![json!({
+            "type": "function",
+            "function": { "name": "mcp_context-mode_ctx_resume", "description": "", "parameters": { "type": "object" } }
+        })];
+        let normalized = p.normalize_turn(turn, &tools);
+        assert_eq!(normalized.tool_calls[0].name, "mcp_context-mode_ctx_resume");
+        assert_eq!(normalized.tool_calls[0].input, json!({ "filePath": "a.txt" }));
+        assert_eq!(normalized.tool_calls[1].name, "mcp__nobody__nothing", "not advertised: left as is for the unknown-tool message");
     }
 
     /// 배선 검증 — 원본 규칙 (F-15): 학습(400) 전에는 게이트가 닫혀 본문이 바이트 동일하고,
@@ -2914,6 +3038,97 @@ mod tests {
         assert!(off[0]["content"].is_string());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── plan_skydive P0: 스크린샷 표지 → 이미지 블록 ──
+    fn staged_marker(tag: &str) -> String {
+        let id = crate::desktop::image_store::put("image/png", tag.to_string(), 4, 2);
+        crate::desktop::image_store::marker(&id, 4, 2)
+    }
+
+    #[test]
+    fn desktop_marker_becomes_openai_image_block() {
+        let _g = crate::desktop::image_store::test_lock();
+        let m = staged_marker("QUJD");
+        let out = expand_desktop_images(vec![json!({ "role": "user", "content": m })], false);
+        let blocks = out[0]["content"].as_array().expect("multimodal array");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "image_url");
+        assert_eq!(blocks[1]["image_url"]["url"], "data:image/png;base64,QUJD");
+    }
+
+    #[test]
+    fn desktop_marker_becomes_anthropic_image_block() {
+        let _g = crate::desktop::image_store::test_lock();
+        let m = staged_marker("QUJD");
+        let out = expand_desktop_images(vec![json!({ "role": "user", "content": m })], true);
+        let blocks = out[0]["content"].as_array().expect("multimodal array");
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["source"]["type"], "base64");
+        assert_eq!(blocks[0]["source"]["data"], "QUJD");
+        assert_eq!(blocks[1]["type"], "text");
+    }
+
+    #[test]
+    fn evicted_marker_stays_text() {
+        let _g = crate::desktop::image_store::test_lock();
+        crate::desktop::image_store::clear_for_test();
+        let m = staged_marker("QUJD");
+        crate::desktop::image_store::clear_for_test();
+        let msgs = vec![json!({ "role": "user", "content": m })];
+        assert_eq!(expand_desktop_images(msgs.clone(), false), msgs);
+    }
+
+    #[test]
+    fn anthropic_payload_keeps_image_after_tool_result() {
+        let _g = crate::desktop::image_store::test_lock();
+        let m = staged_marker("QUJD");
+        let msgs = vec![
+            json!({ "role": "user", "content": "look at the screen" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [
+                { "id": "call_1", "type": "function", "function": { "name": "desktop_screenshot", "arguments": "{}" } }
+            ] }),
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": "{\"ok\":true}" }),
+            json!({ "role": "user", "content": m }),
+        ];
+        let expanded = expand_desktop_images(msgs, true);
+        let (_system, out, _tools) = build_anthropic_payload(&expanded, &[]);
+        let text = serde_json::to_string(&out).unwrap();
+        assert!(text.contains("\"tool_result\""), "tool_result 짝이 유지된다: {text}");
+        assert!(text.contains("\"type\":\"image\""), "image 블록이 남는다: {text}");
+        assert!(text.contains("QUJD"));
+    }
+
+    #[test]
+    fn no_marker_means_identical_messages() {
+        let msgs = vec![
+            json!({ "role": "system", "content": "s" }),
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [
+                { "id": "c", "type": "function", "function": { "name": "bash", "arguments": "{}" } } ] }),
+            json!({ "role": "tool", "tool_call_id": "c", "content": "{}" }),
+            json!({ "role": "user", "content": [{ "type": "text", "text": "multi" }] }),
+        ];
+        for anthropic in [false, true] {
+            let out = expand_desktop_images(msgs.clone(), anthropic);
+            assert_eq!(out, msgs);
+            // 요청 본문이 바이트 단위로 같다 (S0-7).
+            assert_eq!(serde_json::to_string(&out).unwrap(), serde_json::to_string(&msgs).unwrap());
+        }
+    }
+
+    #[test]
+    fn remote_auto_vision_leaves_marker_as_text() {
+        let _g = crate::desktop::image_store::test_lock();
+        let m = staged_marker("QUJD");
+        let msgs = vec![json!({ "role": "user", "content": m })];
+        let remote = maybe_expand_desktop_images(msgs.clone(), "https://api.example.com/v1", &json!("auto"), false);
+        assert_eq!(remote, msgs, "원격 + auto 면 화면이 나가지 않는다");
+        let local = maybe_expand_desktop_images(msgs.clone(), "http://127.0.0.1:8000/v1", &json!("auto"), false);
+        assert!(local[0]["content"].is_array());
+        let off = maybe_expand_desktop_images(msgs.clone(), "http://127.0.0.1:8000/v1", &json!("off"), false);
+        assert_eq!(off, msgs);
     }
 
     async fn spawn_http_once(raw_response: &'static str) -> String {

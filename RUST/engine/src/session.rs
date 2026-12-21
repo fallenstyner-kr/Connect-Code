@@ -1272,6 +1272,14 @@ fn without_compaction_preamble(text: &str) -> Option<&str> {
     // 뒤에 붙은 `<system-reminder>` 및 `[Sub-Agent Pre-Process Results]` 블록 제거 (UX-002)
     rest = rest.split("\n\n<system-reminder>").next().unwrap_or(rest);
     rest = rest.split("\n\n[Sub-Agent Pre-Process Results]\n").next().unwrap_or(rest);
+    // plan_skydive P0: 스크린샷 표지·생략 문구는 엔진이 붙인 것 — 사용자 글이 아니다. 표지는 병합 메시지의 끝 쪽에 붙는다.
+    let screenshot = crate::desktop::image_store::ANY_PREFIX;
+    if rest.starts_with(screenshot) {
+        return None;
+    }
+    if let Some(pos) = rest.find(&format!("\n\n{screenshot}")) {
+        rest = &rest[..pos];
+    }
     if rest.starts_with("[Sub-Agent Pre-Process Results]\n") || rest == "[Sub-Agent Pre-Process Results]" {
         return None;
     }
@@ -2703,6 +2711,66 @@ mod qa35_archive_tests {
         let saved = read_store(&file);
         let hist = saved["conversations"][0]["messages"].as_array().unwrap();
         assert!(hist[0]["content"].as_str().unwrap().contains("[Sub-Agent Pre-Process Results]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── plan_skydive P0: 스크린샷 표지는 화면·제목·검색·내보내기에 보이지 않고, 모델 컨텍스트에는 남는다 ──
+    fn screenshot_session(user_after_tool: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("cc-skydive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let store = json!({
+            "active": "c1",
+            "conversations": [{
+                "id": "c1",
+                "createdAt": "1700000000",
+                "updatedAt": "1700000001",
+                "messages": [
+                    { "role": "user", "content": "화면을 보고 알려줘" },
+                    { "role": "assistant", "content": null, "tool_calls": [
+                        { "id": "t1", "type": "function", "function": { "name": "desktop_screenshot", "arguments": "{}" } } ] },
+                    { "role": "tool", "tool_call_id": "t1", "content": "{\"ok\":true}" },
+                    { "role": "user", "content": user_after_tool },
+                    { "role": "assistant", "content": "보입니다." }
+                ]
+            }]
+        });
+        std::fs::write(&file, store.to_string()).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn screenshot_marker_only_message_is_hidden() {
+        let marker = crate::desktop::image_store::marker("abc123", 1440, 810);
+        let (dir, file) = screenshot_session(&marker);
+        let shown = active_display_messages(&file);
+        let all = serde_json::to_string(&shown).unwrap();
+        assert!(!all.contains("Desktop Screenshot"), "{all}");
+        assert!(all.contains("보입니다."), "답은 그대로 보인다: {all}");
+        assert!(search_conversations(&file, "Desktop Screenshot").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retired_marker_only_message_is_hidden() {
+        let (dir, file) = screenshot_session(crate::desktop::image_store::RETIRED);
+        let all = serde_json::to_string(&active_display_messages(&file)).unwrap();
+        assert!(!all.contains("Desktop Screenshot"), "{all}");
+        assert!(search_conversations(&file, "omitted").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_export_has_no_screenshot_marker_and_model_history_keeps_it() {
+        let marker = crate::desktop::image_store::marker("abc123", 1440, 810);
+        let (dir, file) = screenshot_session(&format!("body\n\n{marker}"));
+        let md = export_markdown(&export_record(&file).unwrap());
+        assert!(!md.contains("Desktop Screenshot"), "{md}");
+        assert!(md.contains("body"), "{md}");
+        // 모델 컨텍스트(원본 messages 저장소)에는 표지가 그대로 남는다.
+        let saved = read_store(&file);
+        let msgs = saved["conversations"][0]["messages"].as_array().unwrap();
+        assert!(msgs[3]["content"].as_str().unwrap().contains(&marker));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

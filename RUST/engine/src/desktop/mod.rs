@@ -1,0 +1,488 @@
+//! 데스크톱 제어 (plan/plan_skydive). 모델이 화면을 보고(P1) 입력을 보낸다(P2).
+//! 규칙 출처: opensky 0.9.6 PRODUCT.md (ASK·ACT·STOP·SEE) — 대응표는 plan/plan_skydive.md §7.2.
+pub mod contract;
+pub mod driver;
+pub mod effect;
+pub mod geometry;
+pub mod guard;
+pub mod image_store;
+pub mod report;
+pub mod review;
+pub mod runner;
+pub mod scale;
+#[cfg(windows)]
+pub mod windows;
+
+use serde_json::{json, Value};
+
+pub const SCREENSHOT: &str = "desktop_screenshot";
+pub const ACT: &str = "desktop_act";
+
+/// `desktop_act` 를 모델에 노출하는가. 통합 시험이 모두 통과한 뒤에만 `true` 로 한다(plan_skydive S2c-12).
+/// 상수 한 줄로 켜고 끄며, 이 값을 확인하는 시험이 있다.
+pub const ACT_EXPOSED: bool = true;
+
+/// 통합 시험이 노출 상수를 바꾸지 않고 입력 도구를 켜는 길 — **디버그 빌드에서만** 읽는다.
+/// 릴리스 산출물은 이 변수를 무시한다(`CONNECT_DESKTOP_FAKE` 와 같은 규칙).
+pub const EXPOSE_ACT_ENV: &str = "CONNECT_DESKTOP_EXPOSE_ACT";
+
+/// 이번 프로세스에서 `desktop_act` 를 모델에 노출하는가.
+pub fn act_exposed() -> bool {
+    ACT_EXPOSED || (cfg!(debug_assertions) && std::env::var(EXPOSE_ACT_ENV).as_deref() == Ok("1"))
+}
+
+/// 호스트가 엔진을 띄울 때 넣는 환경 변수.
+/// `"1"` 이면 데스크톱 호스트가 승인 카드와 승인 직후 포커스 복원을 맡는다.
+pub const HOST_ENV: &str = "CONNECT_DESKTOP_HOST";
+/// 호스트 프로세스 id(쉼표 구분) — 호스트 창도 자기 창이다.
+pub const HOST_PID_ENV: &str = "CONNECT_DESKTOP_HOST_PID";
+/// `"vscode"` | `"vs2022"` — 있으면 IDE 브리지 모드(입력 도구를 숨긴다).
+pub const BRIDGE_ENV: &str = "CONNECT_DESKTOP_BRIDGE";
+
+/// 이 이름이 데스크톱 도구인가. 별칭은 두지 않는다(오인 호출 방지).
+pub fn is_desktop_tool(name: &str) -> bool {
+    matches!(crate::tools::normalize_tool_name(name).as_str(), SCREENSHOT | ACT)
+}
+
+/// 소형 창으로 보는 컨텍스트 크기 — 스크린샷 한 장이 2,000 토큰이라 이 이하에서는 쓰지 않는다.
+/// `agent.rs` 의 소형 창 경량 도구 모드 기준과 같은 값이다.
+pub const SMALL_WINDOW_TOKENS: u32 = 16_384;
+
+/// 설정 묶음 — 읽는 곳은 여기 한 곳.
+#[derive(Debug, Clone)]
+pub struct DesktopSettings {
+    pub enabled: bool,
+    /// 대화에 이미지로 남겨 둘 최근 스크린샷 수 (1..=3).
+    pub keep_images: usize,
+    /// 스크린샷 긴 변 상한 px (768..=2048).
+    pub max_image_edge: u32,
+    /// 입력 승인 카드 대기 상한 ms (5,000..=120,000). 넘으면 거부로 처리한다 (ASK-2).
+    pub approval_timeout_ms: u64,
+    /// 입력 전에 묻는 정도 — 모르는 값은 더 많이 묻는 쪽이다.
+    pub ask_before: review::AskBefore,
+    /// 컨트롤 이름(버튼·메뉴 글자)을 모델 결과에 싣는가 — 기본 끔(SEE-7). 승인 카드에는 설정과 상관없이 보인다.
+    pub share_control_names: bool,
+}
+
+impl DesktopSettings {
+    pub fn from_settings(s: &crate::config::Settings) -> Self {
+        DesktopSettings {
+            enabled: s.raw_bool("desktop.enabled", false),
+            keep_images: s.raw_u64("desktop.keepImages", 1).clamp(1, 3) as usize,
+            max_image_edge: s.raw_u64("desktop.maxImageEdge", 1440).clamp(768, 2048) as u32,
+            approval_timeout_ms: s.raw_u64("desktop.approvalTimeoutMs", 24_000).clamp(5_000, 120_000),
+            ask_before: review::AskBefore::from_setting(s.raw_str("desktop.askBefore").unwrap_or("matters")),
+            share_control_names: s.raw_bool("desktop.shareControlNames", false),
+        }
+    }
+}
+
+/// 왜 도구가 보이지 않는가 — `doctor`·`/status` 에 그대로 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    Disabled,
+    NotWindows,
+    VisionBlocked,
+    SmallWindow,
+}
+
+impl Unavailable {
+    /// 모델에게 돌려주는 거절 사유(영어).
+    pub fn message(self) -> &'static str {
+        match self {
+            Unavailable::Disabled => "Desktop control is turned off in settings.",
+            Unavailable::NotWindows => "Desktop control is only available on Windows.",
+            Unavailable::VisionBlocked => "Desktop control is off because this server is remote, so the screen would not be sent.",
+            Unavailable::SmallWindow => "Desktop control is off because the context window is small.",
+        }
+    }
+
+    /// `/status`·`doctor` 한 줄 — UI 언어를 따른다.
+    pub fn label(self) -> String {
+        match self {
+            Unavailable::Disabled => crate::i18n::tr("꺼짐", "off"),
+            Unavailable::NotWindows => crate::i18n::tr("Windows 전용", "Windows only"),
+            Unavailable::VisionBlocked => {
+                crate::i18n::tr("원격 서버라 화면을 보내지 않음", "remote server — the screen is not sent")
+            }
+            Unavailable::SmallWindow => crate::i18n::tr("컨텍스트 창이 작음", "context window is small"),
+        }
+    }
+}
+
+/// 메인 에이전트의 이번 요청에서 데스크톱 도구를 노출할지 — 처음 걸리는 사유를 돌려준다.
+pub fn availability(s: &crate::config::Settings, effective_window: u32) -> Result<(), Unavailable> {
+    availability_on(s, effective_window, cfg!(windows))
+}
+
+fn availability_on(s: &crate::config::Settings, effective_window: u32, windows: bool) -> Result<(), Unavailable> {
+    if !DesktopSettings::from_settings(s).enabled {
+        return Err(Unavailable::Disabled);
+    }
+    if !windows {
+        return Err(Unavailable::NotWindows);
+    }
+    if !crate::p12_auth::should_send_images(&s.raw["visionInput"], &s.base_url) {
+        return Err(Unavailable::VisionBlocked);
+    }
+    if effective_window <= SMALL_WINDOW_TOKENS {
+        return Err(Unavailable::SmallWindow);
+    }
+    Ok(())
+}
+
+/// 도구를 **실행**해도 되는가 — 노출 조건(`availability`)에서 컨텍스트 크기(휴리스틱)만 뺀 것.
+/// 모델이 목록에 없는 도구 이름을 불러도(`desktop.enabled=false` 인데 `desktop_screenshot` 등) 실행하지 않게 하는 마지막 문이다.
+pub fn execution_allowed(s: &crate::config::Settings) -> Result<(), Unavailable> {
+    availability(s, u32::MAX)
+}
+
+/// `/status`·`doctor` 한 줄 — `데스크톱 제어: 꺼짐 | 사용 가능 | …`.
+pub fn status_line(s: &crate::config::Settings, effective_window: u32) -> String {
+    let state = match availability(s, effective_window) {
+        Ok(()) => crate::i18n::tr("사용 가능", "available"),
+        Err(why) => why.label(),
+    };
+    format!("{}: {state}", crate::i18n::tr("데스크톱 제어", "Desktop control"))
+}
+
+/// `desktop_act` 가 이번 요청에서 막히는 이유.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActUnavailable {
+    /// 데스크톱 호스트가 아니다(CLI·하네스·다른 호스트).
+    NoDesktopHost,
+    /// IDE 브리지 (D-6).
+    Bridge,
+    /// CLI 터미널 (D-8).
+    Terminal,
+    ReadOnlyOrPlan,
+    /// 승인 카드에 답할 사람이 없다(비대화형).
+    NoHostControl,
+}
+
+impl ActUnavailable {
+    /// 모델이 읽는 영어 사유.
+    pub fn message(self) -> &'static str {
+        match self {
+            ActUnavailable::NoDesktopHost => "Desktop input is only available in the Connect Code desktop app.",
+            ActUnavailable::Bridge => "Desktop input is not available in an IDE bridge.",
+            ActUnavailable::Terminal => "Desktop input is not available in the terminal.",
+            ActUnavailable::ReadOnlyOrPlan => "Desktop input is not allowed in plan or read-only mode.",
+            ActUnavailable::NoHostControl => "Desktop input needs someone to approve it, and this run cannot ask.",
+        }
+    }
+}
+
+/// `desktop_act` 를 이번 요청에 노출할지 — 화면 사용 조건(`availability`)을 통과한 뒤에 본다. 처음 걸리는 사유를 돌려준다.
+pub fn act_availability(s: &crate::config::Settings, terminal: bool, host_control: bool) -> Result<(), ActUnavailable> {
+    act_availability_with(
+        s,
+        terminal,
+        host_control,
+        std::env::var(HOST_ENV).as_deref() == Ok("1"),
+        std::env::var_os(BRIDGE_ENV).is_some(),
+    )
+}
+
+fn act_availability_with(
+    s: &crate::config::Settings,
+    terminal: bool,
+    host_control: bool,
+    desktop_host: bool,
+    bridge: bool,
+) -> Result<(), ActUnavailable> {
+    use crate::config::{PermissionMode, RunMode};
+    if !desktop_host {
+        return Err(ActUnavailable::NoDesktopHost);
+    }
+    if bridge {
+        return Err(ActUnavailable::Bridge);
+    }
+    if terminal {
+        return Err(ActUnavailable::Terminal);
+    }
+    if s.permission_mode == PermissionMode::ReadOnly || s.mode == RunMode::Plan {
+        return Err(ActUnavailable::ReadOnlyOrPlan);
+    }
+    if !host_control {
+        return Err(ActUnavailable::NoHostControl);
+    }
+    Ok(())
+}
+
+/// 모델에게 줄 도구 정의. `desktop_screenshot` 은 읽기라 `ReadOnly` 가시성에서도 보이고,
+/// `desktop_act` 는 `ACT_EXPOSED` 이고 `act_availability` 를 통과할 때만 더해진다.
+pub fn definitions(
+    s: &crate::config::Settings,
+    effective_window: u32,
+    mode: crate::tools::VisibilityMode,
+    terminal: bool,
+    host_control: bool,
+) -> Vec<Value> {
+    definitions_with(s, effective_window, mode, act_exposed() && act_availability(s, terminal, host_control).is_ok())
+}
+
+fn definitions_with(s: &crate::config::Settings, effective_window: u32, mode: crate::tools::VisibilityMode, act: bool) -> Vec<Value> {
+    if availability(s, effective_window).is_err() {
+        return Vec::new();
+    }
+    let mut defs = vec![screenshot_definition()];
+    if act && mode != crate::tools::VisibilityMode::ReadOnly {
+        defs.push(act_definition());
+    }
+    defs
+}
+
+fn act_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": ACT,
+            "description": "Perform 1–8 ordered desktop actions on the primary display. Positions use 0–1000 on each axis of the latest screenshot. Look at the new screenshot before the next batch. The user approves anything that matters before it is sent.",
+            "parameters": {
+                "type": "object",
+                "required": ["steps"],
+                "properties": {
+                    "steps": {
+                        "type": "array", "minItems": 1, "maxItems": 8,
+                        "items": {
+                            "type": "object",
+                            "required": ["action", "effect"],
+                            "properties": {
+                                "action": { "enum": ["open", "move", "click", "double_click", "right_click", "scroll", "press", "type", "wait"] },
+                                "x": { "type": "number", "minimum": 0, "maximum": 1000 },
+                                "y": { "type": "number", "minimum": 0, "maximum": 1000 },
+                                "text": { "type": "string", "description": "Literal text to type, a key chord such as ctrl+s, or an app name from the allowed list." },
+                                "dy": { "type": "integer", "description": "Scroll amount. Positive is down." },
+                                "seconds": { "type": "number", "description": "wait only, 0.1–5." },
+                                "effect": { "enum": ["none", "pay", "delete", "run", "send", "move", "agree"], "description": "What this step may cause. Say none only if it only changes the view or text." }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn screenshot_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": SCREENSHOT,
+            "description": "Capture the primary display and look at it. Returns the screen size and an image. Positions in later desktop actions use 0–1000 on each axis of this image.",
+            "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
+        }
+    })
+}
+
+/// 입력 실행이 멈춘 이유. `guard.rs` 와 `runner.rs` 가 함께 쓴다(부록 09 §4 의 `stopped` 코드).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    Cancelled,
+    UserTookOver,
+    TargetChanged,
+    DisplayChanged,
+    ElevatedWindow,
+    OwnWindow,
+    /// 앞 단계(클릭·실행)가 화면을 바꿔 이 단계(0부터)의 대상을 다시 승인받아야 한다.
+    NeedsApproval { from: usize },
+    /// 토글 컨트롤을 눌렀는데 기대한 상태가 되지 않았다 — 다시 누르면 원래대로 돌아가므로 **재시도하지 않는다**(ACT-11).
+    Uncertain,
+    /// `SendInput` 실패 등 — 영어 사유.
+    Os(String),
+}
+
+impl Stop {
+    /// 결과 JSON 의 `stopped` 코드.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Stop::Cancelled => "cancelled",
+            Stop::UserTookOver => "user-took-over",
+            Stop::TargetChanged => "target-changed",
+            Stop::DisplayChanged => "display-changed",
+            Stop::ElevatedWindow => "elevated-window",
+            Stop::OwnWindow => "own-window",
+            Stop::NeedsApproval { .. } => "needs-approval",
+            Stop::Uncertain => "uncertain",
+            Stop::Os(_) => "os-error",
+        }
+    }
+}
+
+impl From<driver::DesktopError> for Stop {
+    fn from(error: driver::DesktopError) -> Stop {
+        match error {
+            driver::DesktopError::DisplayChanged => Stop::DisplayChanged,
+            other => Stop::Os(other.to_string()),
+        }
+    }
+}
+
+/// 한 번의 `run` 동안 유지되는 데스크톱 상태 — 디스크에 저장하지 않는다.
+#[derive(Debug, Default)]
+pub struct RunState {
+    /// 이번 실행에서 화면 전송에 동의했는가 (실행당 1회 질문).
+    pub screen_consented: bool,
+    /// 이번 실행에서 화면 제어 표시(`desktop-session`)를 이미 켰는가 — 끝날 때 한 번 끈다.
+    pub session_started: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+
+    /// `ACT_EXPOSED` 의 기대값 — 노출을 켜는 커밋에서 함께 바꾼다.
+    const ACT_EXPOSED_EXPECTED: bool = true;
+
+    fn enabled_local() -> Settings {
+        let mut s = Settings::default();
+        s.raw["desktop"] = json!({ "enabled": true });
+        s.base_url = "http://127.0.0.1:8000/v1".into();
+        s
+    }
+
+    #[test]
+    fn desktop_tools_hidden_by_default() {
+        let s = Settings::default();
+        assert_eq!(availability_on(&s, 200_000, true), Err(Unavailable::Disabled));
+        assert!(definitions(&s, 200_000, crate::tools::VisibilityMode::Full, false, true).is_empty());
+    }
+
+    #[test]
+    fn desktop_tools_hidden_for_remote_auto_vision() {
+        let mut s = enabled_local();
+        s.base_url = "https://api.example.com/v1".into();
+        s.raw["visionInput"] = json!("auto");
+        assert_eq!(availability_on(&s, 200_000, true), Err(Unavailable::VisionBlocked));
+    }
+
+    #[test]
+    fn desktop_tools_hidden_in_small_windows_and_off_windows() {
+        let s = enabled_local();
+        assert_eq!(availability_on(&s, SMALL_WINDOW_TOKENS, true), Err(Unavailable::SmallWindow));
+        assert_eq!(availability_on(&s, 200_000, false), Err(Unavailable::NotWindows));
+        assert_eq!(availability_on(&s, 200_000, true), Ok(()));
+    }
+
+    #[test]
+    fn screenshot_definition_is_exposed_when_available_and_in_read_only_too() {
+        let s = enabled_local();
+        if cfg!(windows) {
+            for mode in [crate::tools::VisibilityMode::Full, crate::tools::VisibilityMode::ReadOnly] {
+                let defs = definitions(&s, 200_000, mode, false, true);
+                assert_eq!(defs.len(), 1);
+                assert_eq!(defs[0]["function"]["name"], SCREENSHOT);
+            }
+        }
+    }
+
+    #[test]
+    fn act_exposure_constant_matches_the_released_state() {
+        // `desktop_act` 노출은 이 상수 하나다. 바꿀 때는 이 시험도 함께 바꾼다(plan_skydive S2c-12).
+        assert_eq!(ACT_EXPOSED, ACT_EXPOSED_EXPECTED);
+    }
+
+    fn host_ok(s: &Settings) -> Result<(), ActUnavailable> {
+        act_availability_with(s, false, true, true, false)
+    }
+
+    #[test]
+    fn act_needs_the_desktop_host_and_no_bridge_terminal_plan_or_missing_host_control() {
+        use crate::config::{PermissionMode, RunMode};
+        let s = enabled_local();
+        assert_eq!(host_ok(&s), Ok(()));
+        assert_eq!(act_availability_with(&s, false, true, false, false), Err(ActUnavailable::NoDesktopHost));
+        assert_eq!(act_availability_with(&s, false, true, true, true), Err(ActUnavailable::Bridge));
+        assert_eq!(act_availability_with(&s, true, true, true, false), Err(ActUnavailable::Terminal));
+        assert_eq!(act_availability_with(&s, false, false, true, false), Err(ActUnavailable::NoHostControl));
+        let mut plan = s.clone();
+        plan.mode = RunMode::Plan;
+        assert_eq!(host_ok(&plan), Err(ActUnavailable::ReadOnlyOrPlan));
+        let mut ro = s.clone();
+        ro.permission_mode = PermissionMode::ReadOnly;
+        assert_eq!(host_ok(&ro), Err(ActUnavailable::ReadOnlyOrPlan));
+    }
+
+    #[test]
+    fn act_definition_is_added_only_when_exposed_and_never_in_read_only_visibility() {
+        let s = enabled_local();
+        if !cfg!(windows) {
+            return;
+        }
+        let names = |defs: Vec<Value>| defs.iter().map(|d| d["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let full = crate::tools::VisibilityMode::Full;
+        assert_eq!(names(definitions_with(&s, 200_000, full, false)), vec!["desktop_screenshot"]);
+        assert_eq!(names(definitions_with(&s, 200_000, full, true)), vec!["desktop_screenshot", "desktop_act"]);
+        assert_eq!(names(definitions_with(&s, 200_000, crate::tools::VisibilityMode::ReadOnly, true)), vec!["desktop_screenshot"]);
+        // 정의 모양: effect 는 필수이고 행동 9종이 모두 있다.
+        let def = act_definition();
+        assert_eq!(def["function"]["parameters"]["properties"]["steps"]["items"]["required"], json!(["action", "effect"]));
+        assert_eq!(def["function"]["parameters"]["properties"]["steps"]["items"]["properties"]["action"]["enum"].as_array().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn approval_settings_are_clamped_and_unknown_ask_values_ask_more() {
+        let mut s = Settings::default();
+        s.raw["desktop"] = json!({ "approvalTimeoutMs": 10, "askBefore": "never" });
+        let d = DesktopSettings::from_settings(&s);
+        assert_eq!(d.approval_timeout_ms, 5_000);
+        assert_eq!(d.ask_before, review::AskBefore::Every);
+        s.raw["desktop"] = json!({ "approvalTimeoutMs": 9_999_999 });
+        let d = DesktopSettings::from_settings(&s);
+        assert_eq!((d.approval_timeout_ms, d.ask_before), (120_000, review::AskBefore::Matters));
+        assert_eq!(DesktopSettings::from_settings(&Settings::default()).approval_timeout_ms, 24_000);
+    }
+
+    /// 노출 상수(`ACT_EXPOSED`)와 실제 목록이 짝이다 — 데스크톱 호스트 안에서 조건이 모두 맞으면 `desktop_act` 가 **있어야** 하고,
+    /// 호스트가 아니면(`HOST_ENV` 없음) 숨겨져야 한다. (예전 시험은 후자만 검사하고 이름은 노출 전 단계를 말해 상수와 어긋났다.)
+    #[test]
+    fn act_exposure_matches_the_constant_and_the_host() {
+        if !cfg!(windows) {
+            return;
+        }
+        let s = enabled_local();
+        let full = crate::tools::VisibilityMode::Full;
+        let in_host = act_availability_with(&s, false, true, true, false).is_ok();
+        assert!(in_host, "in the desktop host with approval control, desktop_act must be available");
+        let names = |act: bool| {
+            definitions_with(&s, 200_000, full, act).iter().map(|d| d["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(ACT_EXPOSED && in_host).contains(&ACT.to_string()), ACT_EXPOSED);
+        // 호스트 밖(CLI)에서는 상수와 상관없이 숨는다.
+        assert_eq!(act_availability_with(&s, false, true, false, false), Err(ActUnavailable::NoDesktopHost));
+        assert_eq!(act_availability_with(&s, true, true, true, false), Err(ActUnavailable::Terminal));
+        assert_eq!(act_availability_with(&s, false, true, true, true), Err(ActUnavailable::Bridge));
+    }
+
+    #[test]
+    fn execution_is_refused_when_the_feature_is_off_but_not_for_a_small_window() {
+        let off = Settings::default();
+        assert_eq!(execution_allowed(&off), Err(Unavailable::Disabled));
+        if cfg!(windows) {
+            assert_eq!(execution_allowed(&enabled_local()), Ok(()), "작은 창은 노출 휴리스틱일 뿐 실행 거부 사유가 아니다");
+            let mut remote = enabled_local();
+            remote.base_url = "https://api.example.com/v1".into();
+            assert_eq!(execution_allowed(&remote), Err(Unavailable::VisionBlocked));
+        }
+        assert!(Unavailable::Disabled.message().contains("turned off"));
+    }
+
+    #[test]
+    fn desktop_tool_names_are_recognised_without_aliases() {
+        assert!(is_desktop_tool("desktop_screenshot"));
+        assert!(is_desktop_tool("desktop_act"));
+        assert!(!is_desktop_tool("screenshot"));
+        assert!(!is_desktop_tool("bash"));
+    }
+
+    #[test]
+    fn settings_are_clamped() {
+        let mut s = Settings::default();
+        s.raw["desktop"] = json!({ "enabled": true, "keepImages": 9, "maxImageEdge": 100 });
+        let d = DesktopSettings::from_settings(&s);
+        assert_eq!((d.keep_images, d.max_image_edge), (3, 768));
+        assert!(!DesktopSettings::from_settings(&Settings::default()).enabled);
+    }
+}

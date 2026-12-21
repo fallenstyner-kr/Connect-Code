@@ -2048,6 +2048,15 @@ fn validate_input(name: &str, input: &Value) -> Option<String> {
 
 // ---------------------------------------------------------------- 실행
 
+/// 도구가 결과와 함께 내는 이미지 — 메모리에만 있고 직렬화하지 않는다 (plan_skydive P0).
+#[derive(Debug, Clone)]
+pub struct ToolImage {
+    pub mime: &'static str,
+    pub b64: String,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// 도구 실행 결과.
 pub struct ToolOutcome {
     pub ok: bool,
@@ -2057,15 +2066,23 @@ pub struct ToolOutcome {
     pub message: String,
     /// 정책 거부 사유 — 있으면 `refused` 로 번역된다.
     pub policy_denied: Option<String>,
+    /// 모델에 이미지로 보낼 것 (plan_skydive P0). 대부분의 도구는 비어 있다.
+    pub images: Vec<ToolImage>,
 }
 
 impl ToolOutcome {
+    /// 이미지를 결과에 붙인다 — 결과 JSON 에는 base64 를 넣지 않는다.
+    pub fn with_image(mut self, image: ToolImage) -> Self {
+        self.images.push(image);
+        self
+    }
     pub fn ok(message: impl Into<String>, result: Value) -> Self {
         ToolOutcome {
             ok: true,
             result,
             message: message.into(),
             policy_denied: None,
+            images: Vec::new(),
         }
     }
     pub fn denied(reason: impl Into<String>) -> Self {
@@ -2075,6 +2092,7 @@ impl ToolOutcome {
             result: json!({}),
             message: reason.clone(),
             policy_denied: Some(reason),
+            images: Vec::new(),
         }
     }
     pub fn err(message: impl Into<String>, result: Value) -> Self {
@@ -2083,6 +2101,7 @@ impl ToolOutcome {
             result,
             message: message.into(),
             policy_denied: None,
+            images: Vec::new(),
         }
     }
 }
@@ -2730,6 +2749,7 @@ fn execute_with_options(
                 result: r.result,
                 message: r.message,
                 policy_denied: None,
+                images: Vec::new(),
             }
         }
         "lsp_diagnostics" => match crate::lsp::lsp_diagnostics(input, cwd) {
@@ -2769,6 +2789,7 @@ fn execute_with_options(
                 result: v,
                 message: if ok { "search ok".into() } else { "ast-grep search failed".into() },
                 policy_denied: None,
+                images: Vec::new(),
             }
         }
         "ast_grep_preview" => {
@@ -2778,6 +2799,7 @@ fn execute_with_options(
                 result: v,
                 message: if ok { "preview ok".into() } else { "ast-grep preview failed".into() },
                 policy_denied: None,
+                images: Vec::new(),
             }
         }
         "ast_grep_replace" => {
@@ -2790,6 +2812,7 @@ fn execute_with_options(
                 result: v,
                 message: if ok { "replace ok".into() } else { "ast-grep replace failed".into() },
                 policy_denied: None,
+                images: Vec::new(),
             }
         }
         // 통합 상태 도구 — 원본 `extraTools` 디스패치 (settings + secrets 조회).
@@ -2820,6 +2843,7 @@ fn execute_with_options(
                 result: v,
                 message,
                 policy_denied: None,
+                images: Vec::new(),
             }
         }
         // 웹 검색 — 원본 `runWebSearch`(provider 분기: duckduckgo/firecrawl). settings+secrets.
@@ -2837,6 +2861,7 @@ fn execute_with_options(
                 result: v,
                 message: if ok { "web search ok".into() } else { "web search failed".into() },
                 policy_denied: None,
+                images: Vec::new(),
             }
         }
         // 작업 위임 — 원본 `delegateTaskTool` + `SubagentRunner`(multiedit.rs).
@@ -2884,6 +2909,7 @@ fn execute_with_options(
                 result: r.value,
                 message: r.message,
                 policy_denied: None,
+                images: Vec::new(),
             }
         }
         // 컨텍스트 저장소 — 원본 `contextStore`(context_store.rs).
@@ -2893,7 +2919,7 @@ fn execute_with_options(
             // 제목이 없으면 목록.
             if title.is_empty() {
                 let (ok, result, message) = crate::background::run_tool(name, input, cwd);
-                return ToolOutcome { ok, result, message, policy_denied: None };
+                return ToolOutcome { ok, result, message, policy_denied: None, images: Vec::new() };
             }
             if prompt.is_empty() {
                 return ToolOutcome::err("worker_task requires a prompt with the title", json!({}));
@@ -2925,15 +2951,15 @@ fn execute_with_options(
                 cancel_background_job(id);
             }
             let (ok, result, message) = crate::background::run_tool(name, input, cwd);
-            ToolOutcome { ok, result, message, policy_denied: None }
+            ToolOutcome { ok, result, message, policy_denied: None, images: Vec::new() }
         }
         "brain_write" | "brain_query" | "brain_read" => {
             let (ok, result, message) = crate::brain::run_tool(name, input, cwd, settings);
-            ToolOutcome { ok, result, message, policy_denied: None }
+            ToolOutcome { ok, result, message, policy_denied: None, images: Vec::new() }
         }
         "run_log_lookup" => {
             let (ok, result, message) = crate::run_history::run_tool(input, cwd);
-            ToolOutcome { ok, result, message, policy_denied: None }
+            ToolOutcome { ok, result, message, policy_denied: None, images: Vec::new() }
         }
         "docx_create" | "docx_read" | "pdf_create" | "pdf_read" | "image_create" | "image_read" | "image_generate" => {
             if matches!(name, "docx_create" | "pdf_create" | "image_create" | "image_generate") {
@@ -2956,6 +2982,7 @@ fn execute_with_options(
                 result: r.value,
                 message: r.message,
                 policy_denied: None,
+                images: Vec::new(),
             }
         }
         "context_search" | "context_restore" | "context_status" => {
@@ -2970,6 +2997,7 @@ fn execute_with_options(
                 result: v,
                 message,
                 policy_denied: None,
+                images: Vec::new(),
             }
         }
         "sandbox_probe" => {
@@ -3933,7 +3961,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         }
         if !missing.is_empty() {
             let message = format!("apply_agent_merge: nothing merged — branch not found: {}", missing.join(", "));
-            return ToolOutcome { ok: false, result, message, policy_denied: None };
+            return ToolOutcome { ok: false, result, message, policy_denied: None, images: Vec::new() };
         }
         // 대상이 있었는데 남은 게 없으면 "없음"이 아니라 "이미 끝남"이다.
         if pending.is_empty() && deferred.is_empty() && !records.is_empty() {
@@ -4016,7 +4044,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     } else {
         format!("apply_agent_merge 거절: {}", r["reason"].as_str().unwrap_or(""))
     };
-    ToolOutcome { ok, result: r, message, policy_denied: None }
+    ToolOutcome { ok, result: r, message, policy_denied: None, images: Vec::new() }
 }
 
 /// 병합이 끝난 작업을 `merged` 로 기록하고 브랜치를 지운다 — 다음 `all:true` 가 다시 대상으로 삼지 않는다.
@@ -6315,6 +6343,7 @@ pub fn run_bash_with_cancel_env(
             format!("exit {code}")
         },
         policy_denied: None,
+        images: Vec::new(),
     };
     (outcome, stream.aborted)
 }

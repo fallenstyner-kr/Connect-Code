@@ -2427,6 +2427,28 @@ pub fn bridge_tool_name(server: &str, tool: &str) -> String {
     base.chars().take(64).collect()
 }
 
+/// Claude Code 식 MCP 도구 이름(`mcp__<server>__<tool>`, 플러그인이면 `mcp__plugin_<plugin>_<server>__<tool>`)을
+/// 이 엔진이 광고한 이름(`mcp_<server>_<tool>`)으로 풀어 준다. 플러그인(context-mode 등)의 훅·안내문이
+/// 앞의 이름을 말하기 때문에 모델이 그대로 부른다.
+///
+/// 광고한 이름(`advertised`) 중 **정확히 하나**와 맞을 때만 돌려준다 — 짐작으로 다른 도구를 실행하면
+/// 승인 카드와 실행되는 도구가 달라진다. 맞는 것이 없거나 둘 이상이면 `None`(호출부가 예전처럼 오류 안내).
+pub(crate) fn resolve_claude_mcp_name<'a>(called: &str, advertised: impl Iterator<Item = &'a str>) -> Option<String> {
+    let rest = called.strip_prefix("mcp__")?;
+    let (server_part, tool) = rest.rsplit_once("__")?;
+    if server_part.is_empty() || tool.is_empty() {
+        return None;
+    }
+    let server_part = server_part.strip_prefix("plugin_").unwrap_or(server_part);
+    // `<plugin>_<server>` 에서 서버만 남은 꼴도 후보 — 밑줄 뒤의 모든 꼬리를 시험한다.
+    let mut candidates = vec![server_part];
+    candidates.extend(server_part.match_indices('_').map(|(i, _)| &server_part[i + 1..]));
+    let wanted: std::collections::HashSet<String> = candidates.into_iter().map(|s| bridge_tool_name(s, tool)).collect();
+    let mut hits = advertised.filter(|name| wanted.contains(*name));
+    let first = hits.next()?;
+    hits.next().is_none().then(|| first.to_string())
+}
+
 /// 서버 하나의 도구 목록 전체를 한 번에 — 이름이 같은 것으로 뭉개지는 도구가 있으면 번호를 붙여
 /// 구분한다(`_2`·`_3`, BUG-105).
 pub fn bridge_tool_names(server: &str, tools: &[Value]) -> Vec<String> {
@@ -2720,6 +2742,26 @@ pub async fn execute_bridge_tool_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// context-mode 훅이 모델에게 `mcp__plugin_context-mode_context-mode__ctx_resume` 를 부르라고 하는데
+    /// 이 엔진이 광고한 이름은 `mcp_context-mode_ctx_resume` 였다(2026-12-19 실사용 점검).
+    #[test]
+    fn claude_style_mcp_names_resolve_to_the_advertised_name_only_when_unambiguous() {
+        let advertised = ["bash", "mcp_context-mode_ctx_resume", "mcp_context-mode_ctx_search", "mcp_fs_read_file", "mcp_a_b_c", "mcp_b_c"];
+        let resolve = |called: &str| resolve_claude_mcp_name(called, advertised.iter().copied());
+        // 플러그인 꼴과 서버 꼴 모두.
+        assert_eq!(resolve("mcp__plugin_context-mode_context-mode__ctx_resume").as_deref(), Some("mcp_context-mode_ctx_resume"));
+        assert_eq!(resolve("mcp__context-mode__ctx_search").as_deref(), Some("mcp_context-mode_ctx_search"));
+        assert_eq!(resolve("mcp__fs__read_file").as_deref(), Some("mcp_fs_read_file"));
+        // 광고하지 않은 도구 · 서버, 이름 꼴이 아닌 것은 풀지 않는다.
+        assert_eq!(resolve("mcp__context-mode__ctx_purge"), None);
+        assert_eq!(resolve("mcp__other__read_file"), None);
+        assert_eq!(resolve("mcp_context-mode_ctx_resume"), None, "엔진 이름은 그대로 둔다");
+        assert_eq!(resolve("bash"), None);
+        assert_eq!(resolve("mcp____"), None);
+        // 후보가 둘 이상이면 짐작하지 않는다(`a_b`/`c` 와 `b`/`c`).
+        assert_eq!(resolve("mcp__plugin_a_b__c"), None);
+    }
 
     /// F-7: 필수 키 누락·타입 불일치는 서버에 보내기 전에 막고, 맞는 인자와 스키마 없는 도구는 통과시킨다.
     #[test]

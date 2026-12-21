@@ -979,27 +979,15 @@ pub fn image_create(
     if let Some(refused) = refuse_existing(path) {
         return refused;
     }
-    // 스캔라인 — 각 줄에 filter byte(0) + width*3 바이트.
-    let mut raw = Vec::with_capacity((width * 3 + 1) as usize * height as usize);
-    for _ in 0..height {
-        raw.push(0u8); // filter: None
-        for _ in 0..width {
-            raw.extend_from_slice(&rgb);
-        }
+    // 단색 RGB 픽셀을 펼쳐 공용 인코더로 — 필터 없음(0) · 기본 압축은 예전과 바이트 동일하다.
+    let mut pixels = Vec::with_capacity(width as usize * height as usize * 3);
+    for _ in 0..(u64::from(width) * u64::from(height)) {
+        pixels.extend_from_slice(&rgb);
     }
-    // IDAT — zlib 압축.
-    use std::io::Write;
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    let idat = match encoder.write_all(&raw).and_then(|_| encoder.finish()) {
+    let png = match encode_png_rgb(width, height, &pixels, PngFilter::None, flate2::Compression::default()) {
         Ok(b) => b,
         Err(e) => return CoworkResult::err(e.to_string()),
     };
-    // PNG 조립.
-    let mut png = Vec::new();
-    png.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-    png.extend_from_slice(&png_chunk(b"IHDR", &png_ihdr(width, height)));
-    png.extend_from_slice(&png_chunk(b"IDAT", &idat));
-    png.extend_from_slice(&png_chunk(b"IEND", &[]));
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             return CoworkResult::err(e.to_string());
@@ -1042,6 +1030,60 @@ pub fn image_read(path: &Path) -> CoworkResult {
         "bitDepth": bit_depth,
         "colorType": color_type,
     }))
+}
+
+/// PNG 스캔라인 필터 — `Sub` 는 화면 이미지처럼 가로로 매끄러운 그림에서 크기를 크게 줄인다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PngFilter {
+    None,
+    Sub,
+}
+
+/// RGB 8bit 를 PNG 로 — `rgb.len() == width*height*3`. `image_create` 와 데스크톱 스크린샷이 함께 쓴다.
+pub fn encode_png_rgb(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    filter: PngFilter,
+    level: flate2::Compression,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Write;
+    let row = width as usize * 3;
+    if width == 0 || height == 0 || rgb.len() != row * height as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("PNG pixel buffer is {} bytes, expected {}x{}x3", rgb.len(), width, height),
+        ));
+    }
+    // 스캔라인 — 각 줄에 filter byte + width*3 바이트.
+    let mut raw = Vec::with_capacity((row + 1) * height as usize);
+    for line in rgb.chunks_exact(row) {
+        match filter {
+            PngFilter::None => {
+                raw.push(0u8);
+                raw.extend_from_slice(line);
+            }
+            PngFilter::Sub => {
+                raw.push(1u8);
+                for (i, &b) in line.iter().enumerate() {
+                    // 같은 줄 왼쪽 픽셀의 같은 채널(3바이트 앞)을 뺀다. 줄 첫 픽셀은 그대로.
+                    let left = if i >= 3 { line[i - 3] } else { 0 };
+                    raw.push(b.wrapping_sub(left));
+                }
+            }
+        }
+    }
+    // IDAT — zlib 압축.
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), level);
+    encoder.write_all(&raw)?;
+    let idat = encoder.finish()?;
+    // PNG 조립.
+    let mut png = Vec::with_capacity(idat.len() + 64);
+    png.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    png.extend_from_slice(&png_chunk(b"IHDR", &png_ihdr(width, height)));
+    png.extend_from_slice(&png_chunk(b"IDAT", &idat));
+    png.extend_from_slice(&png_chunk(b"IEND", &[]));
+    Ok(png)
 }
 
 fn png_ihdr(width: u32, height: u32) -> Vec<u8> {
@@ -1579,6 +1621,73 @@ mod tests {
         assert!(r2.ok);
         assert_eq!(r2.value["paragraphs"][0].as_str().unwrap(), "x");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// plan_skydive P1: 공용 인코더로 뺀 뒤에도 `image_create` 출력은 예전과 바이트 단위로 같다.
+    /// 아래는 리팩터 전의 조립 루프를 그대로 옮긴 기준이다.
+    #[test]
+    fn image_create_output_unchanged() {
+        use std::io::Write;
+        let d = ws();
+        let p = d.join("same.png");
+        let (w, h, rgb) = (7u32, 5u32, [10u8, 200, 33]);
+        assert!(image_create(&p, w, h, rgb).ok);
+        let mut raw = Vec::new();
+        for _ in 0..h {
+            raw.push(0u8);
+            for _ in 0..w {
+                raw.extend_from_slice(&rgb);
+            }
+        }
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&raw).unwrap();
+        let idat = enc.finish().unwrap();
+        let mut expected = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        expected.extend_from_slice(&png_chunk(b"IHDR", &png_ihdr(w, h)));
+        expected.extend_from_slice(&png_chunk(b"IDAT", &idat));
+        expected.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert_eq!(std::fs::read(&p).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `Sub` 필터로 만든 PNG 의 IDAT 를 풀어 필터를 되돌리면 원래 픽셀이 나온다.
+    #[test]
+    fn encode_png_rgb_sub_filter_round_trips() {
+        use std::io::Read;
+        let (w, h) = (5u32, 3u32);
+        let rgb: Vec<u8> = (0..(w * h * 3)).map(|i| (i * 37 % 251) as u8).collect();
+        let png = encode_png_rgb(w, h, &rgb, PngFilter::Sub, flate2::Compression::fast()).unwrap();
+        // IDAT 청크를 찾아 zlib 을 푼다.
+        let mut pos = 8;
+        let mut idat = Vec::new();
+        while pos + 8 <= png.len() {
+            let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+            if &png[pos + 4..pos + 8] == b"IDAT" {
+                idat.extend_from_slice(&png[pos + 8..pos + 8 + len]);
+            }
+            pos += 12 + len;
+        }
+        let mut raw = Vec::new();
+        flate2::read::ZlibDecoder::new(&idat[..]).read_to_end(&mut raw).unwrap();
+        let row = w as usize * 3;
+        assert_eq!(raw.len(), (row + 1) * h as usize);
+        let mut back = Vec::new();
+        for line in raw.chunks_exact(row + 1) {
+            assert_eq!(line[0], 1, "Sub filter byte");
+            let mut out: Vec<u8> = Vec::with_capacity(row);
+            for (i, &b) in line[1..].iter().enumerate() {
+                let left = if i >= 3 { out[i - 3] } else { 0 };
+                out.push(b.wrapping_add(left));
+            }
+            back.extend_from_slice(&out);
+        }
+        assert_eq!(back, rgb);
+    }
+
+    #[test]
+    fn encode_png_rgb_rejects_wrong_buffer_size() {
+        assert!(encode_png_rgb(2, 2, &[0u8; 5], PngFilter::None, flate2::Compression::fast()).is_err());
+        assert!(encode_png_rgb(0, 2, &[], PngFilter::None, flate2::Compression::fast()).is_err());
     }
 
     #[test]

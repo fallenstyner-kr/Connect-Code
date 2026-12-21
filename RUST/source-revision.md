@@ -4141,3 +4141,117 @@ RD-1·RD-2(데스크톱 이미지 뷰어·프롬프트 라이브러리)와 RC-1~
 
 - **없는 입력 그림이 새로 그리기로 바뀌어 성공했다**: 모델이 `delegate_task` 에 없는 파일(`missing.png`)을 `image_paths` 로 주면 호출부(`agent.rs::sub_agent_images`)가 그 경로를 조용히 걸러 `TaskPayload.image_paths` 가 빈 채로 이미지 서버에 갔고, "입력 이미지 누락은 실패" 검사(`agent_manager`)는 걸리지 않아 512x512 새 그림이 성공으로 돌아왔다(단위 시험은 `TaskPayload` 를 직접 만들어 이 경로를 지나치지 못했다). → 호출부에서 걸러진 경로가 있고 대상이 이미지 서버 에이전트면 **서버를 부르지 않고** 사유(`없는 파일이거나 작업 폴더 밖: …`)와 함께 도구 실패로 끝낸다(`image_request_rejected`). 병렬 미리 실행 경로에서는 그 호출을 제외해 순차 경로가 같은 실패를 낸다. 작업 폴더 밖 경로 차단 규칙은 그대로.
 - 확인: `dist/` 재빌드(`build.ps1 desktop`) 후 샌드박스·모의 메인 모델 — 일반 대화 · 이미지 위임(실서버, 31초) · 없는 그림(서버 호출 없이 실패, 파일 생성 없음) · 데스크톱 화면(프로바이더 선택·크기 저장·상속 방지, `dist/connect-desktop.exe`) 통과. 사용자 폴더 파일 수·최신 시각 변화 없음(5,862개).
+
+## 스킬 경로 경고 제거 + context-mode 애드온 점검 (2026-12-19, 미릴리스)
+
+사용자 요청: `[agents] skill skipped (file not found)` 원인 제거와 context-mode 실행 확인.
+
+- **원인(경고)** — 사용자 `agents_config.json` 의 `sub_agent_8q6s9` 가 스킬 3개(canvas-design · frontend-design · webapp-testing)를 옛 위치 `D:\0.Github\skills-main\skills\…` 로 가리켰는데 폴더가 `D:\0.Github\Coding\skills-main` 으로 옮겨져 매 실행마다 `skill skipped (file not found)` 가 났다(제품 결함 아님 — 사용자 데이터).
+- **조치** — 세 항목을 앱에 내장된 같은 스킬 `bundled:<이름>/SKILL.md` 로 바꿨다(옮긴 경로로 고치면 `skills.paths` 밖이라 `not in the work folder or a skill folder` 로 다시 막힌다). 백업 `agents_config.json.bak-skillpath-20261219`.
+- **context-mode 점검(샌드박스 + 모의 모델, `dist` 1.3.11)** — 애드온 등록 → MCP 서버 연결 → `mcp_context-mode_ctx_*` 9종 노출 → `ctx_execute` 실행(`42`) → 프롬프트·`bash` 뒤 훅이 이벤트 기록까지 정상.
+- **결함 1건 수정** — Claude 형식 훅 stdin 에 `session_id` 가 없어 context-mode 이벤트가 모두 빈 세션(`''`)으로 쌓였다(`ctx_resume` · 세션 타임라인이 세션을 못 가른다). `hooks::set_session_file`(실행이 세션 파일을 정한 직후 `agent.rs` 가 호출)과 `claude_stdin` 이 `session_id`(`<작업공간 폴더>-<파일명>`, 같은 세션 파일이면 실행이 달라도 같다)·`transcript_path` 를 싣는다. 호출자가 정한 `session_id` 는 덮어쓰지 않는다. 시험 `claude_hook_input_carries_a_stable_session_id` · hooks 41/41.
+- **도구 이름 불일치 수정** — 훅·안내문이 모델에게 Claude Code 식 이름(`mcp__plugin_context-mode_context-mode__ctx_resume` · `mcp__<server>__<tool>`)을 부르라고 하는데 이 엔진이 광고한 이름은 `mcp_<server>_<tool>` 이라 "unknown MCP tool" 이 났다. `mcp::resolve_claude_mcp_name` 이 그 이름을 이번 요청이 광고한 이름으로 풀고(`plugin_` 접두 · `<plugin>_<server>` 꼬리 후보 시험), `provider::normalize_call_with` 가 호출한다 — 정규화 한 곳이라 승인 카드·권한·실행이 모두 풀린 이름을 본다. **광고한 이름 중 정확히 하나와 맞을 때만** 풀고(0개·2개 이상이면 그대로 두어 예전 오류 안내), 인자 키는 건드리지 않는다. 시험 `claude_style_mcp_names_resolve_to_the_advertised_name_only_when_unambiguous` · `normalize_turn_resolves_claude_style_mcp_names`, mcp·provider 123/123, 샌드박스에서 모델이 `mcp__plugin_context-mode_context-mode__ctx_execute` 로 불러 `mcp_context-mode_ctx_execute` 가 실행돼 `42` 를 받았다.
+- **남은 것(미수정)** — SessionStart·UserPromptSubmit 훅의 `/hooks` 승인 흐름은 `run` 비대화형에서 슬래시가 모델로 넘어가 확인하지 못했다.
+
+## plan_skydive P0 — 도구 결과 이미지 채널 (2026-12-20, 미릴리스)
+
+- **왜**: 도구가 만든 이미지가 모델에 가지 않던 공백(설계서 G-1). 이미지는 `[Attachment: 경로]` 가 든 user 메시지로만 갔고, MCP 결과의 image 블록은 버려졌다. 데스크톱 제어(스크린샷)의 선행 단계다. 이 단계만으로 모델이 볼 수 있는 새 기능은 없다 — P1 의 스크린샷 도구가 이 경로를 처음 쓴다.
+- **무엇**
+  - `desktop/image_store.rs`(새): 이미지를 **메모리에만** 4장·32MiB 상한으로 둔다. 기록에는 표지 문자열 `[Desktop Screenshot ss_<id> <w>x<h>]` 만 남는다. `put`·`get`·`marker`·`live_ids`·`live_count`·`retire_older_markers`·`strip_markers`.
+  - `tools.rs`: `ToolImage`, `ToolOutcome.images`(기본 빈 값), `with_image`. **`ToolOutcome` 리터럴은 계획서가 말한 3곳이 아니라 19곳**(전부 `tools.rs`)이라 모두 `images: Vec::new()` 를 채웠다.
+  - `agent.rs`: 도구 결과를 쌓은 직후 `stage_tool_images` 가 이미지를 보관소에 넣고 표지를 `deferred_context` 에 넣는다 — tool 메시지 사이에 user 메시지를 끼우지 않고, 그 턴의 도구 결과가 모두 쌓인 뒤 하나로 병합된다(기존 `push_or_merge_user_message`). 병합 직후 `retire_older_markers(history, desktop.keepImages)` 로 오래된 표지를 "생략됨" 문구로 바꾼다(기본 1장, 1~3). **실행 시작과 세션 전환 재적재에서는 `keep=0`** — 이어 가기는 화면부터 다시 본다.
+  - `compact.rs`: 살아 있는 표지 하나를 이미지 한 장(`IMAGE_BLOCK_TOKENS` 2,000)으로 센다.
+  - `provider.rs`: `expand_desktop_images`(표지 → OpenAI `image_url` / Anthropic `image` 블록, 보관소에서 밀려난 id 는 글자 그대로, 표지가 없으면 입력 그대로)와 `maybe_expand_desktop_images`(`p12_auth::should_send_images` 판정을 지날 때만 — **원격 서버 + `visionInput=auto` 면 화면이 나가지 않는다**). OpenAI·Anthropic 두 요청 조립 지점에 배선.
+  - `session.rs`: `without_compaction_preamble` 이 표지·생략 문구를 숨긴다(복원 화면·제목·검색·Markdown 내보내기). 모델 컨텍스트(저장소 원본)에는 남는다.
+- **디스크 비저장**: 이미지 본문(base64)은 세션·로그·실행 이력 어디에도 쓰이지 않는다. 세션에는 표지 문자열만 저장된다.
+- **기본 꺼짐 불변**: 표지가 없는 대화는 `expand_desktop_images` 가 입력을 그대로 돌려줘 요청 본문이 바이트 단위로 같다(시험 `no_marker_means_identical_messages`).
+- **시험**(새 22개): `desktop::image_store` 7 · `agent` 4(`tool_images_become_one_marker_each_in_deferred_context` · `marker_message_comes_after_all_tool_results` · `only_latest_marker_stays_live_across_turns` · `new_run_retires_all_previous_markers`) · `compact` 2 · `provider` 6 · `session` 3. 엔진 lib 1582/1582 · 통합 `qa4_cli` 6 · `silence` 5 · 워크스페이스 빌드 통과.
+- **계획서와 달랐던 점**: ① `ToolOutcome` 리터럴 수(3 → 19). ② `strict_template_server.rs`·`streaming_sse.rs` 통합 시험은 저장소에 없다 — 요청 본문 불변은 provider 단위 시험(바이트 비교)으로 대신했다. ③ 모델 컨텍스트 시험은 `load_history`(agent) 와 `read_store`(session) 로 나눴다. ④ 보관소가 프로세스 전역이라 이를 만지는 시험은 `image_store::test_lock()` 으로 직렬화한다.
+
+
+## plan_skydive P1 — 화면 읽기 `desktop_screenshot` (2026-12-20, 미릴리스)
+
+- **왜**: 모델이 화면을 볼 수 있게 한다(입력은 P2). `desktop.enabled` 를 켠 사람에게만 도구가 보이고, 실행당 한 번 화면 전송 동의를 받는다. **기본은 꺼짐이라 켜지 않은 사용자의 동작·요청 본문은 그대로다.**
+- **무엇**
+  - `desktop/driver.rs`(새): `DesktopDriver` 트레이트(`display`·`capture`·`cursor`), `Point`·`Rect`·`Display`·`Frame`·`DesktopError`. `current()` 는 `CONNECT_DESKTOP_FAKE`(가짜 드라이버 대본)를 **디버그 빌드에서만** 읽는다 — 릴리스는 이 변수를 무시한다. `driver/fake.rs` 는 JSON 대본대로 화면을 흉내 내고 받은 호출을 `<대본>.calls.jsonl` 로 남긴다.
+  - `desktop/windows/`(새): `ffi.rs`(user32/gdi32 선언 — 모든 `unsafe` 가 이 파일에만 있다. `blit_screen` 은 Drop 가드로 DC·비트맵을 정리), `capture.rs`(주 모니터로 영역 자르기, 1/16 표본이 전부 검으면 `CaptureUnavailable` — 잠금 화면·보호 콘텐츠), `mod.rs`(`WindowsDriver`). 그 밖의 OS 는 `Unsupported`.
+  - `desktop/scale.rs`(새): 긴 변을 `desktop.maxImageEdge`(기본 1440, 768~2048)로 줄이고(박스 필터) PNG(Sub 필터·빠른 압축)로 부호화.
+  - `cowork.rs`: `encode_png_rgb`·`PngFilter` 를 공용으로 분리. `image_create` 의 출력 바이트는 그대로(시험 `image_create_output_unchanged`).
+  - `desktop/mod.rs`: `DesktopSettings`·`availability`(꺼짐·비Windows·비전 차단·작은 컨텍스트 창 16,384 미만)·`status_line`·`definitions`(`desktop_screenshot` 하나)·`RunState{screen_consented}`.
+  - `agent.rs`: 도구 정의에 데스크톱 도구를 더하고 스키마 캐시 키에 개수를 넣었다(`tools_schema_key`). `tool_search` 카탈로그에는 넣지 않는다. 하위 에이전트에게는 주지 않는다(`disabled_in_sub_agent`). **일반 승인 경로(`check_permission`)를 지나지 않고** `run_desktop_tool` 이 직접 처리한다 — 화면 동의는 실행당 1회(60초 카드, `cannotRemember`, **`trust.json` 에 쓰지 않는다**, `--yes`·`dangerFullAccess` 는 건너뜀, 호스트 응답자가 없으면 `Unanswered("nobody")`, 터미널은 y/n). 캡처는 `spawn_blocking` 으로 돌리고 중지와 경주시킨다. 결과 JSON 에는 base64 가 없고 이미지는 P0 채널(`ToolOutcome.images`)로만 간다. `desktop_act` 는 P2c 전까지 항상 거부.
+  - `check_permission_with_note` 의 응답 대기 루프를 `await_card_answer`/`CardWait` 로 **그대로 옮겨** 화면 동의 카드가 같은 대기 규칙을 쓴다(동작 불변 — 기존 권한 시험 전부 통과).
+  - `/status`·`doctor`: 켠 사람에게만 "데스크톱 제어: 사용 가능/꺼짐 사유" 줄이 나온다(꺼져 있으면 출력 불변).
+  - `config.rs`: 알 수 없는 최상위 키 경고 목록에 `desktop`·`visionInput` 추가 — 설정 파일에 넣으면 "알 수 없는 설정 키(무시됨)" 라고 거짓으로 경고하던 것(실제로는 읽힌다).
+  - 설정 편집기(`desktop/src/overlay.js`): "데스크톱 제어" 범주 — `desktop.enabled`·`desktop.keepImages`(1~3)·`desktop.maxImageEdge`(768~2048). `approvalTimeoutMs`·`askBefore` 는 P2c 에서.
+- **시험**: 엔진 lib **1,620 통과 / 0 실패**(P0 시점 1,582 → P1 에서 새로 늘어난 38개 — `desktop::*`·`cowork` PNG·`agent::desktop_tool_tests` 13 등), 통합(`qa4_cli` 6·`silence` 5·기타) 통과, `connect-desktop` 191 통과(설정 카탈로그 시험 포함), 하네스 15 통과. 실행 확인: 모의 OpenAI 서버 + 가짜 화면으로 `connect-engine run … --yes` 를 돌려 도구 호출 → 두 번째 요청에 `[Desktop Screenshot …]` 표지와 PNG `image_url` 1장이 실리고, 데이터 루트·로그 어디에도 PNG base64 가 없음을 확인.
+- **실제 화면·실제 모델로는 확인하지 않았다**: 실제 GDI 캡처는 단위 시험(`blit_screen`)에서만 돌렸고, 실모델(8000)에 사용자의 실제 화면을 보내는 시험은 동의가 필요해 하지 않았다. D-2(PNG vs JPEG)는 이 측정 뒤에 다시 판단한다.
+
+
+## plan_skydive P2 — 데스크톱 입력 `desktop_act` (2026-12-20, v1.3.12 · `ACT_EXPOSED=true`, 기본은 `desktop.enabled=false`)
+
+- **왜**: 모델이 본 화면(P1)에 마우스·키보드 입력을 보낼 수 있게 한다. **기본은 꺼짐이고, 켜도 입력 도구는 상수 `desktop::ACT_EXPOSED`(false)가 켜질 때까지 모델에 보이지 않는다.** 상수를 켜는 것은 실기 검증(R1~R6) 뒤 사용자 결정이다.
+- **규칙(건너뛸 수 없는 것)**: 입력 승인은 `--yes`·`dangerFullAccess`·`allowForRun`·신뢰 규칙으로 건너뛰지 않고 묶음마다 새로 묻는다(카드 응답의 기억 플래그는 무시, `trust.json` 불기록). 무응답·시간 초과(기본 24초, 5~120초)는 거부다. 입력한 글자는 결과·실행 로그에 길이만 남는다(`report::masked_input`). 자기 창·관리자 창에는 보내지 않는다. 사용자가 마우스·키를 건드리면 멈춘다. 계획·읽기 전용 모드, 데스크톱 호스트가 아닌 실행(CLI·하네스), IDE 브리지, CLI 터미널, 하위 에이전트에서는 도구가 보이지 않고 억지로 불러도 거부된다.
+- **무엇**
+  - P2a 순수 규칙(`desktop/`): `contract.rs`(모델 입력 검증 — 단계 1~8·글자 5,000·스크롤 정수 1~3,000·대기 0.1~5초·위치 쌍 0~1000, 숨은 제어 문자 거부, 앱·조합키 정규화, 글자 단위 변환) · `effect.rs`(opensky 의 비용 분류 이식 — 선언·컨트롤 이름·키·앱 → Pay<Delete<Run<Send<Record<Move<Agree) · `review.rs`(`AskBefore` — 모르는 값은 더 많이 묻는 쪽, `batch_needs_review`) · `geometry.rs`(격자↔화면↔절대 좌표, 정수 올림 왕복 검증).
+  - P2b 입력·가드·실행기: `driver.rs` 트레이트 확장(앞 창·포커스·창 소속·무결성·사용자 입력 상태·이동·클릭·휠·키·글자·앱 열기·시계) · `driver/fake.rs`(가상 시계 — 대기를 실제로 기다리지 않는다) · `windows/{ffi,focus,input,apps}.rs`(`SendInput`·창/무결성 판정·고정 설치 경로 앱 실행, `unsafe` 는 `ffi.rs` 에만) · `guard.rs`(`Watch`·`bind_from`·`rematch` 15초) · `runner.rs`(입력 직전마다 중지→개입→디스플레이, **자동 재시도 없음**, 클릭 뒤에는 `NeedsApproval{from}` 으로 새 승인).
+  - P2c 승인 경로: `review.rs` 카드(`build_card`·`card_event` — 입력 글자는 `desktop.steps[].detail` 한 곳에만, 눈에 안 보이는 글자는 `⟨U+XXXX⟩` 로 보임) · `agent.rs::desktop_act`(화면 동의 → 검증 → `desktop-session` → 50ms 중지 감시 → 대상 기록 → 위험 판정 → 카드 → 재일치 → 실행 → 앞뒤 화면 비교 → 결과+화면 이미지, 최대 라운드=단계 수) · `desktop/report.rs`(결과 JSON·영어 사유) · `webview.rs`(카드의 `desktop` 전달·`allowForRunLabel` 제거·`desktopSession` 전달) · **자기 창 가림**(`own_window_rects` → `scale::mask_rects`, 표시 제외가 이미 걸린 창은 제외 — 가렸으면 모델에 "검은 상자는 Connect Code 자신의 창" 이라고 알림, `desktop_screenshot` 에도 적용).
+  - 호스트(`desktop/src/desktop_control.rs`, 새): 카드의 대상 창을 기억했다가 **허용 응답을 쓰기 전에** 앞으로 되돌림(호스트 창 제외) · 화면 제어 중 호스트 창을 캡처에서 뺌(`WDA_EXCLUDEFROMCAPTURE`, 구형은 `WDA_MONITOR`) · 전역 **물리** Esc 후크(`WH_KEYBOARD_LL`, 주입 키 무시·키는 삼키지 않음)가 중지 버튼과 같은 경로로 멈춘다. 엔진 시작 시 `CONNECT_DESKTOP_HOST`·`HOST_PID`(IDE 브리지는 `BRIDGE`)를 넣는다. 화면(`overlay_enhancements.js`): 단계 목록·대상 창·위험 칩·미리보기 카드(모든 글자 `textContent`, `innerHTML` 없음), "이 입력 허용" 은 400ms 뒤에 켜지고 처음 초점·Esc 는 거부, "항상/이번 실행 허용" 은 만들지 않음, 상단 "화면 제어 중 · Esc로 중지" 칩.
+  - 설정: `desktop.askBefore`(`matters`|`every`) · `desktop.approvalTimeoutMs`(5,000~120,000).
+  - 디버그 전용 통합 시험 길: `CONNECT_DESKTOP_EXPOSE_ACT=1`(`act_exposed()`) 은 디버그 빌드에서만 읽는다(릴리스는 무시 — `release_ignores_*` 시험).
+- **시험**: 엔진 lib **1,776** 통과(P1 의 1,620 에서 +156 — `desktop::*`·`agent::desktop_tool_tests` 21·`webview` 3 등) · **통합 `desktop_control` 13개**(실제 바이너리+모의 모델+가짜 드라이버: 승인 후 실행·거부 메모·`--yes` 로 못 건너뜀·무응답=거부·단발 허용·재일치 실패·사용자 개입·카드 중 중지·자기 창/관리자 창·숨김 3종과 대조군·기능 꺼짐) · `connect-desktop` **201** 통과(+10: `desktop_control` 5·카드 정적 시험 5) · 하네스 15. **실제 마우스·키보드는 어떤 자동 시험에서도 움직이지 않았다.**
+- **계획서와 달랐던 점**: ① 승인 대기 상한 설정은 5,000ms 이상으로 고정되어(계획의 1,500ms 는 불가) 무응답 시험이 5초 걸린다. ② `strict_template_server.rs` 가 저장소에 없다. ③ `RightClick` 도 화면을 바꾸는 단계로 센다. ④ `OpenResult.expect_exe` 는 목록(계산기는 `ApplicationFrameHost.exe` 도). ⑤ 접근 거부된 프로세스 토큰은 "더 높은 무결성"으로 본다. ⑥ 호스트는 `Cmd::StopFromEsc` 를 따로 두지 않고 Esc 스레드가 `stop_current_and_return_queue` 를 직접 부른다. ⑦ 설정 값 검증은 엔진이 범위를 자르고 모르는 값은 안전한 쪽으로 처리하므로 호스트 스키마에 규칙을 더하지 않았다. ⑧ 입력 글자는 카드(`desktop.steps`)와 모델 자신의 도구 호출 표시에는 보인다 — 사용자가 승인하려면 봐야 하기 때문이다. 훅(`PRE/POST_TOOL_USE`)은 사용자가 설치한 것이라 입력 원문을 받는다(기본은 로그만 가림).
+- **추가로 확인한 것**: ① 실제 WebView2 화면(CDP, 디버그 데스크톱+가짜 드라이버+모의 모델) **16/16** — 동의 카드 → 입력 카드, "항상/이번 실행 허용" 없음, 허용 버튼 400ms 비활성, 기본 초점 거부, 창 제목 `<img …>` 가 글자로만 표시, `·a⇥b` 표시, 클릭 미리보기, "화면 제어 중 · Esc로 중지" 칩이 뜨고 실행이 끝나면 사라짐, Esc=거부, 입력 호출 0건. ② 릴리스 시험 `release_ignores_*` 2개 통과(`cargo test --release`), 릴리스 `connect-engine.exe` 에 `CONNECT_DESKTOP_FAKE`·`CONNECT_DESKTOP_EXPOSE_ACT` 문자열 없음.
+- **실기 검증(2026-12-20, 사용자 동의)**: 디버그 데스크톱(실제 드라이버) + 모의 모델 + 샌드박스 데이터, 대상은 **계산기**(사용자의 메모장에 저장 안 된 글이 있어 메모장 대신). 상세 `Report/QA-skydive-P2-실기-2026-12-20.md`.
+  - **R1·R2 통과(결함 1건 수정 후)**: 허용 직전 Connect Code 가 전경이면 `SetForegroundWindow` 가 0 을 돌려 대상 창이 앞으로 오지 않았고 엔진은 `own-window` 로 멈췄다(입력 0건 — 안전하게 실패). 거절되면 전경 창 스레드 입력 큐에 잠깐 붙어(`AttachThreadInput`, 키 입력 없음) 재시도하도록 고쳤다 → 허용 뒤 39~62ms 에 계산기가 전경, UIA 로 읽은 표시 `표시는 42`.
+  - **R3 통과 + 결함 1건 수정**: GDI(`CopyFromScreen`)는 `WDA_EXCLUDEFROMCAPTURE` 창을 찍지 않는다(프로브로 확인) — 세션 중 호스트 창은 마스킹 없이 가려진다. 그러나 마스킹은 창 사각형 전체를 칠해서, 뒤에 가려진 *다른 인스턴스의* Connect Code(전체 화면)가 있으면 앞의 앱까지 통째로 검게 되어 모델이 아무것도 보지 못했다(첫 실기: 전부 검정). 이제 앞 창이 덮은 부분은 칠하지 않는다(`windows/focus.rs::own_window_rects` — 투명 덧씌움·cloaked·표시 제외 창은 가림으로 치지 않고, 가림 창은 12px 줄여 계산: 불확실하면 칠한다). 시험 5개 추가.
+  - **R4 통과**: 150자 입력 중 커서를 옮기자 `user-took-over` 로 멈추고 도구 결과에 "Paused: the user took control".
+  - **R5 일부**: 소프트웨어가 보낸 Esc 는 실행을 멈추지 못했다(150자 모두 입력, `ok:true`). **물리 Esc 는 사람이 눌러야 해 확인하지 못했다.**
+  - **R6 미확인**: 관리자 권한 창을 UAC 없이 띄울 수 없다 — 통합 시험(`elevated_window_is_refused`)까지만.
+- **노출(v1.3.12)**: `ACT_EXPOSED=true`(시험 기대값 포함). 사용자가 보는 기능은 여전히 `desktop.enabled`(기본 꺼짐) 뒤에 있고, 입력은 매번 승인 카드(건너뛰기 없음). USER_GUIDE 7절 추가. 버전 1.3.12(`Cargo.toml`·`wrapper/vscode/package.json`+`src/version.ts`·VS2022 manifest·`AssemblyInfo.cs`·`ConnectCodePackage.cs`).
+- **알려진 한계**: UI Automation 이 없어 클릭은 대부분 카드로 확인한다 · 주 모니터 하나 · IDE 브리지·터미널에서는 입력 없음 · 물리 Esc 와 관리자 창은 실기 미확인.
+
+
+## plan_skydive P3 — UI Automation 읽기 전용 (2026-12-20, v1.3.12 · `windows` crate 도입)
+
+**결정(D-3)**: 사용자 "권장안 대로 구현하고 다음 시작해" 를 선택지 ①(`windows` crate) 승인으로 받아 진행했다. `engine/Cargo.toml` 에 `[target.'cfg(windows)'.dependencies] windows = 0.62`(features `Win32_Foundation`·`Win32_System_Com`·`Win32_System_Variant`·`Win32_System_Ole`·`Win32_UI_Accessibility`). `Cargo.lock` 에는 connect-engine 항목만 늘었다(wry 가 이미 쓰는 0.62.2 — 새로 받은 것 없음). **새 의존성이므로 버전을 1.4.0 으로 올릴지는 사용자 결정으로 남긴다(지금 1.3.12).**
+
+**하는 일.** 클릭·더블클릭 지점의 컨트롤(역할·이름·켜짐/꺼짐)을 UI Automation 으로 읽는다.
+- `engine/src/desktop/windows/uia.rs`(신규): 전용 COM 스레드(MTA) + 800ms 응답 한도. 읽는 것은 역할(Button·Switch·Link·Checkbox·Tab·Radio·MenuItem)·이름(96자 이하)·토글/펼침 상태뿐. **Value·Text 패턴은 부르지 않는다**(칸의 내용을 읽지 않음). Edit·ComboBox·Spinner·Window·비밀번호·비활성·화면 밖·자기 프로세스 요소는 읽지 않는다. 지점을 다시 두드려(`CompareElements`) 같은 요소인지 확인하고 Text/Image 위로 최대 4단계 올라간다.
+- `driver.rs`: `Role`·`Control`·`FieldRef`·`DesktopError::ControlGone` 와 기본 `None` 인 `control_at`·`focused_field`·`control_state`. `driver/fake.rs` 에 `FakeControl`·`FakeField`.
+- `guard.rs`: `BoundTarget.control`(클릭·더블클릭에서 기록), `Binding.field`(키가 클릭보다 앞설 때 칸 식별).
+- `runner.rs`: 키 입력 직전 칸이 묶을 때와 같은 UIA 요소인지 확인(읽을 수 없던 칸은 계속 읽을 수 없어야 통과) · **토글 검증**: 왼쪽 클릭 뒤 상태가 기대(체크박스·스위치·메뉴 항목은 반대, 라디오·탭은 켜짐)대로 바뀌었는지 100ms 간격 최대 1초 확인, 어긋나면 재시도 없이 `Stop::Uncertain`("uncertain") · `ControlGone` 은 메모만.
+- `review.rs`: **카드 완화** — 읽을 수 있는 일반 버튼의 **정중앙(±1 격자) 클릭**은 `desktop.askBefore=matters` 에서 카드를 묻지 않는다(`click_is_safe`). 이름이 위험 판정(`effect`)에 걸리거나 읽을 수 없거나 가장자리면 묻는다. 오른쪽 클릭은 항상 묻는다. 카드에는 `‘저장’ 버튼 (켜짐 → 꺼짐) · exe` 처럼 이름이 항상 보인다.
+- 설정 `desktop.shareControlNames`(기본 **꺼짐**): 켜야만 결과 JSON 의 `controls` 로 컨트롤 이름이 모델에 간다. 꺼져 있으면 이름은 카드와 판정에만 쓰인다. 편집기(`overlay.js`)에 항목 추가.
+
+**실기에서 찾아 고친 결함 (모두 시험 추가)**
+1. **패치 비교 순서**: 포인터를 옮기면 버튼이 hover 로 강조되어 같은 자리인데도 픽셀이 달라졌다 → `click`·`scroll` 이 **포인터를 옮기기 전에** 패치를 비교한다. 캐럿 깜박임 때문에 1200ms 동안 60ms 간격으로 다시 찍어 **한 번이라도 정확히 같으면** 통과(허용 오차 없음). 가짜 드라이버의 `frames_after_input` 은 변한 프레임 하나(`[{"color":[200,10,10]}]`)로 바뀌었다.
+2. **배경 창 재일치 실패**: 사용자가 호스트 창에 있고 모델이 다른 앱을 조작하는 일반적인 경우, 승인 뒤 호스트가 대상 창을 앞으로 되돌리면 제목 줄·캐럿 같은 활성화 효과가 패치 안에서 달라져 `rematch` 가 15초를 기다린 뒤 `target-changed` 로 끝났다(계산기는 이미 앞이라 통과해서 가려졌다). → `BoundTarget.inactive`(묶을 때 앞 창이 아니었다)를 기록하고, `guard::rematch` 가 `Result<Binding, Stop>` 을 돌려주도록 바꿨다. **정확 일치를 400ms 먼저 기다린 뒤**, `inactive` 대상에 한해 ① 그 창이 지금 앞 창 ② 지점의 창(hwnd·pid·exe)이 같음 ③ 읽은 컨트롤이 있었다면 지금도 완전히 같음 ④ 100ms 간격 두 캡처가 같음(안정)을 모두 만족하면 그 대상의 기준 화면을 지금 것으로 바꾼다(`try_refresh`). 묶을 때 이미 앞이던 대상은 끝까지 정확 일치만 통과한다. `agent.rs` 가 돌려받은 기록으로 `binding` 을 바꾼다. **감수하는 점**: 이런 대상은 카드를 본 시각~실행 사이의 픽셀 변화를 잡지 못하고, 그 구간의 보호는 창·컨트롤 신원 일치와 새 기준과의 실행 직전 비교다.
+
+**시험**: `guard` +4(refresh 허용·활성 대상 거부·다른 창이 앞이면 거부·계속 변하면 거부), `runner`·`review`·`uia`·`agent`·`desktop_control` 통합 추가. 엔진 lib 1,809 · 통합(`desktop_control`) 13 · connect-desktop 201 · harness 15 · release 시험 2, 모두 통과.
+
+**실기(디버그 데스크톱·실제 드라이버·모의 모델)**
+- 계산기 "5": UIA 읽기 따뜻한 상태 7~9ms, 처음 50~90ms. Electron(VS Code)·작업 표시줄은 읽히지 않아 카드로 간다.
+- **U2 통과**: 정중앙 클릭은 카드 없이 실행, +6 격자 어긋난 클릭은 `‘5’ 버튼 · ApplicationFrameHost.exe` 카드 후 승인 실행 → 표시 "55".
+- **U5 통과**: 자체 WinForms 입력칸("UIA TEST FORM", 호스트가 앞 창인 채)에 `hello world` 가 실제로 들어갔다 — 위 2번 수정 전에는 `target-changed`. UIA 가 읽을 수 없는 칸을 묶은 뒤에도 읽을 수 없는 칸으로 확인.
+- **미확인**: U3(실제 앱 토글 검증)·U4(삭제 버튼)·U6(느린 앱)은 가짜 드라이버 시험만, 비밀번호 칸 실물·**물리 Esc**·관리자 창 실기 미확인.
+- 하지 않은 것(설계상): 스크린샷 도구가 컨트롤 이름을 돌려주기 · UIA Invoke(P4) · 전체 컨트롤 지도(P4).
+- **빌드 주의**: 데스크톱은 별도 `connect-engine.exe` 를 띄우므로 실기 전에 `cargo build -p connect-engine -p connect-desktop` 둘 다 빌드한다(`-p connect-desktop` 만 하면 낡은 엔진으로 도는 것을 이번에 겪었다).
+
+## plan_skydive 점검 보강 — plan/39 전수 점검 (2026-12-21, v1.3.13)
+
+- **왜**: `plan/39-OPENSKY-데스크톱제어-전수점검-결함리포트-및-구현계획.md` 의 결함 D-01~D-14 와 검증 부채를 승인(권장안)대로 고쳤다. 코드 근거로 확정한 결함은 시험을 먼저 만들고 고쳤고, 가설이던 D-05 는 실측으로 범위를 좁혔다. 새 의존성 없음 — 버전은 결함 수정이라 1.3.12 → 1.3.13.
+- **결정(사용자 "권장안")**: D-A 브라우저·Electron 의 "정중앙 버튼 클릭은 카드 생략" **끈다**. D-B 한 턴의 둘째 `desktop_act` 거절은 **적용하지 않는다**(기본). 버전 1.3.13.
+- **D-01 순검정 패치에서 `desktop_act` 가 시작도 못 하던 결함** (`windows/capture.rs`): 빈 화면 거부를 전체 화면 캡처에만 적용한다(`rejects_blank`). 클릭 지점 주변 영역이 순검정이어도 정상이다. 실기: 검은 패널 클릭이 `os-error` 대신 실행됨.
+- **D-02 `desktop.enabled=false`(기본) 인데 `desktop_screenshot` 이 실행되던 결함** (`desktop/mod.rs::execution_allowed`, `agent.rs::run_desktop_tool`): 모델이 이름을 불러도 꺼짐·Windows 아님·원격 서버(이미지 자동)이면 거절하고 동의 카드·캡처가 없다(`--yes` 도). 작은 컨텍스트 창은 노출 휴리스틱이라 실행 거절 사유에서 뺐다. 기본 설정으로 이미지를 받아 통과하던 기존 시험은 설정을 켜도록 고쳤다.
+- **D-03 승인 카드 보강이 열린 채 실패하던 결함** (`overlay_enhancements.js`): 공용 카드를 찾으면 곧바로 허용 버튼을 잠그고, 보강이 예외로 실패하면 잠긴 채 "표시하지 못했습니다 — 거부하세요" 안내를 보인다(fail-closed). 찾기는 80ms 4회 → 50ms 간격 최대 2초. 공용 `webview/main.js` 는 건드리지 않았다. 실기(CDP): 정상 16/16, 보강 실패 시 허용 잠김·거부 가능, 300ms 늦게 그려진 카드도 보강됨.
+- **D-04 컨트롤 이름 위장으로 카드가 생략되던 결함** (`uia.rs::name_ok`, `effect.rs::fold_name`·`names_come_from_content`, `review.rs`): 제어문자·폭 없는 문자·양방향 제어·줄/문단 구분자가 든 이름은 읽지 않은 것(→ 카드로 묻는 안전한 방향), 전각 ASCII·전각 공백·NBSP 는 접어서 판정, 카드 문구의 이름에 `visible_text` 적용, 브라우저·Electron 은 `click_is_safe` 항상 거짓. **한계: 키릴·그리스 유사 문자는 접지 못하고, Electron 목록은 알려진 앱의 휴리스틱이다.**
+- **D-05 관리자 창 — 가설 부분 기각**: 실측으로 `process_integrity` 가 권한 높은 프로세스(작업 관리자·cua-driver)에서 `0x3000`(Higher), 일반 앱 전부 `0x2000`(Same) 이다 — 열 수 없을 때 `OpenProcessToken` 거부가 Higher 로 판정된다(`ffi.rs`). `Unknown` 은 프로세스를 열 수 없는 보호 프로세스(pid 4 등)뿐이다. 그래서 "Unknown 거부"(정상 앱 차단 위험)는 하지 않고, **판정할 수 없는 창에 입력하면 결과 `notes` 에 안내**를 남긴다(`INTEGRITY_UNKNOWN_NOTE`, 한 번). `send_inputs` 주석을 실제 동작(UIPI 는 반환값으로 알 수 없을 수 있음 — 그래서 보내기 전에 거부)으로 고쳤다. **UAC 로 띄운 관리자 창에 실제 입력을 보내는 실기는 하지 않았다.**
+- **D-06 글자 입력이 글자마다 UI Automation 을 부르던 지연** (`runner.rs::type_text`): 창·포커스 HWND 확인은 글자마다, UIA 칸 읽기는 첫 글자와 150ms 주기(읽기가 느리면 그 4배)로만 한다. 5,000자 가짜 시계 시험에서 읽기 횟수가 5,000 → 수백, 읽기 800ms 인 느린 앱도 입력 시간의 약 20%. 칸 바뀜 감지가 최대 한 주기 늦다(감수).
+- **D-07·D-11②·D-12 결과가 거짓말하던 것** (`agent.rs`, `report.rs`): 앞뒤 화면 비교나 새 스크린샷이 실패하면 "No visible change" 대신 "알 수 없다"고 말하고 `NO_IMAGE_NOTE` 를 남긴다(`screenChanged` 는 bool 유지). `contract::parse` 를 화면 동의보다 먼저 한다(틀린 호출이 동의 카드를 띄우지 않음). `Stop::Os` 문구를 캡처 실패 / `SendInput` 거부 / 그 밖으로 가른다.
+- **D-08 Esc 훅** (`desktop/src/desktop_control.rs`): 훅 콜백이 `Builder::spawn`(실패해도 패닉 없음) + `EscGate` 로 한 번에 하나만 중지를 돌린다. 준비 응답을 2초 안에 못 받아 포기된 스레드는 늦게 훅이 걸려도 스스로 풀고 끝난다(전역 수신자도 건드리지 않음).
+- **D-09 라벨** (`effect.rs`, `review.rs`): `powershell_ise`·ConEmu·Cmder·WSL 배포판을 터미널로, `open` 뒤 키 단계는 연 앱 기준 라벨(`opened_exe`). 묻는지 여부는 그대로(Press·Type 은 항상 묻는다).
+- **D-10·D-13 한계 안내** (`runner.rs`): 칸을 읽을 수 없는 앱에 글자를 칠면 묶음당 한 번, 기준 프로그램이 없는 `open` 은 매번 `notes` 로 알린다. **D-11①(한 턴 둘째 `desktop_act` 거절)은 적용하지 않았다.**
+- **D-14 시험**: `act_is_not_exposed_before_p2c`(이름과 달리 노출을 보지 않던 시험)를 `act_exposure_matches_the_constant_and_the_host` 로 교체. 가짜 드라이버에 `capture_error_after_input`·`field_cost_ms`·`field_reads()` 추가. **하네스(`connect-harness`)에 데스크톱 카드·Esc 시나리오는 넣지 않았다** — 가짜 드라이버는 디버그 빌드에서만 읽혀 릴리스 산출물로는 만들 수 없다. 대신 CDP 로 카드 화면을 직접 확인했다(자체 임시 스크립트, 저장소에 두지 않음).
+- **실기(디버그 빌드, 계산기·자체 WinForms 창만 — 사용자 창은 건드리지 않음)**: V-8 순검정 패널 클릭 실행 · V-4 `Delete` 버튼 → 카드에 삭제 칩·`‘Delete’ 버튼` · V-3 체크박스 카드에 "꺼짐 → 켜짐" 후 상태 검증 통과 · 정중앙 `Save` 는 카드 없이 실행 · V-5 비밀번호 칸은 읽지 않고(`controls: []`) 입력은 길이만(8) · V-6 600자 입력 정상 · U2(계산기 5·5 → 55, 어긋난 클릭은 카드) · U5(비활성 창에 `hello world`).
+- **검증**: 엔진 lib 1,829(데스크톱 220) · `desktop_control` 통합 13 · `connect-desktop` 203 · `connect-harness` 15 통과.
+- **아직 못 한 것**: V-1 물리 Esc(사람이 직접 눌러야 함), V-2 UAC 관리자 창에 실제 입력, V-7 Electron·UWP 입력(VS Code 는 사용자 창이라 쓰지 않음). D-15(UIA 가 Chromium 접근성을 켜는 부작용)는 측정하지 않았다. D-16(P4·P5)은 범위 밖.

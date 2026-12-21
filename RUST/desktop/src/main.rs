@@ -28,6 +28,7 @@ mod mcp_brain;
 mod live_turn;
 mod bridge;
 mod config_file;
+mod desktop_control;
 #[cfg(target_os = "windows")]
 mod close_forward;
 
@@ -216,6 +217,8 @@ struct Ctx {
     /// 설정된 작업 폴더가 없어 기본 폴더를 연 경우의 그 경로.
     missing_workspace: Arc<Mutex<Option<String>>>,
     terminal: Arc<Mutex<TerminalState>>,
+    /// plan_skydive: 데스크톱 제어 — 카드 대상 창 기억·포커스 복원·캡처 제외·Esc 중지.
+    desktop_ctl: Arc<desktop_control::DesktopControl>,
 }
 
 #[derive(Default)]
@@ -1257,6 +1260,10 @@ fn main() {
                 std::process::exit(2);
             })
         });
+    // IDE 브리지에서는 엔진이 입력 도구(`desktop_act`)를 숨긴다 (D-6).
+    if let Some(raw) = ide_host.and(arg_after("--bridge")) {
+        std::env::set_var(connect_engine::desktop::BRIDGE_ENV, raw);
+    }
     let ide_workspace = ide_host.and(arg_after("--workspace")).filter(|w| std::path::Path::new(w).is_dir());
     let given_workspace = match ide_host {
         Some(_) => ide_workspace,
@@ -1314,6 +1321,7 @@ fn main() {
         mcp_host: Arc::default(),
         missing_workspace: Arc::new(Mutex::new(missing_workspace)),
         terminal: Arc::new(Mutex::new(TerminalState::default())),
+        desktop_ctl: desktop_control::DesktopControl::new(),
     };
 
     match ide_host {
@@ -1495,6 +1503,8 @@ fn handle_priority_ipc(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>, 
         let control = desktop_control_file(&ctx.workspace);
         // D-6(QA 3차): 화면은 카드를 이미 닫았다 — 쓰기 실패를 버리면 엔진은 응답 대기 시간
         // (기본 5분)이 끝날 때까지 아무 안내 없이 기다린다.
+        // plan_skydive: 허용이면 대상 창을 앞으로 되돌린 뒤 응답을 쓴다 — 엔진이 입력 전에 같은 화면을 다시 확인한다.
+        ctx.desktop_ctl.before_reply(r);
         if let Err(e) = dispatch_reply(&control, r) {
             let _ = eval_message(proxy, &reply_failure_notice(&e.to_string()));
         }
@@ -4184,6 +4194,8 @@ fn recover_from_unexpected_engine_exit(ctx: &Ctx, proxy: &tao::event_loop::Event
 }
 
 fn stop_current_and_return_queue(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
+    // 화면 제어 표시와 남은 카드 기억을 먼저 푼다 — 중지가 오래 걸려도 Esc 감시·캡처 제외가 남지 않는다.
+    ctx.desktop_ctl.end_session();
     // R-02: 먼저 조종 파일로 abort 를 보내 엔진이 부분 응답 + `[중단됨]` 을 session.json 에 저장하고
     // streamEnd 를 내보낼 수 있게 최대 2000ms 기다린 뒤, 아직 살아 있거나 미저장일 때만 강제 종료한다.
     let _ = write_abort(&ctx.workspace);
@@ -4347,6 +4359,9 @@ fn start_engine(
     if let Some(host) = ctx.mcp_host.get() {
         cmd.arg("--host-mcp").arg(host.dir());
     }
+    // plan_skydive: 데스크톱 입력의 승인 카드·포커스 복원·Esc 중지는 이 호스트가 맡는다. 호스트 창도 엔진에게는 자기 창이다.
+    cmd.env(connect_engine::desktop::HOST_ENV, "1")
+        .env(connect_engine::desktop::HOST_PID_ENV, std::process::id().to_string());
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -4407,6 +4422,20 @@ fn start_engine(
                 };
                 match line {
                     Ok(l) => {
+                        // plan_skydive: 데스크톱 입력 카드의 대상 창 기억, 화면 제어 표시(캡처 제외·Esc 중지) 켜고 끄기.
+                        ctx_for_tree.desktop_ctl.remember_from_line(&l);
+                        if let Some(active) = desktop_control::parse_session(&l) {
+                            let hwnd = *ctx_for_tree.window_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+                            let (stop_ctx, stop_proxy) = (ctx_for_tree.clone(), Mutex::new(proxy.clone()));
+                            ctx_for_tree.desktop_ctl.set_session(
+                                active,
+                                hwnd,
+                                Arc::new(move || {
+                                    let proxy = stop_proxy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    stop_current_and_return_queue(&stop_ctx, &proxy);
+                                }),
+                            );
+                        }
                         let ev_type = if l.contains("\"streamEnd\"")
                             || l.contains("\"permissionRequest\"")
                             || l.contains("\"userQuestion\"")
@@ -4482,6 +4511,8 @@ fn start_engine(
                     Err(_) => break,
                 }
             }
+            // 엔진이 끝났다 — 켜 둔 화면 제어 표시를 남기지 않는다.
+            ctx_for_tree.desktop_ctl.end_session();
             // SH-01(코드감사 2026-12-01): 예전엔 `saw_stream_end` 가 "이 자식 프로세스가 사는 동안
             // 한 번이라도 streamEnd 를 봤는가" 였다 — 상주 데몬이라 1번째 턴만 성공하면 그 뒤로
             // 영구히 `true` 로 남아, 2번째 턴부터는 도중에 죽어도 전부 이 분기로 빠져
@@ -9489,6 +9520,7 @@ mod tests {
             mcp_host: Arc::default(),
             missing_workspace: Arc::new(Mutex::new(None)),
             terminal: Arc::new(Mutex::new(TerminalState::default())),
+        desktop_ctl: desktop_control::DesktopControl::new(),
         };
 
         // 정상적인 유휴 상태: 프로세스도 없고 busy 도 꺼져 있다 — 디스패치해도 된다.
@@ -10361,6 +10393,88 @@ mod tests {
         assert!(enh.contains("onSecondBrainPathError: function"), "JS side must expose the handler");
         assert!(enh.contains("state.brainPathErrCb = function (err)"), "browser must register where to show it");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `enhanceDesktopPermissionCard` 본문 — 함수 시작부터 다음 최상위 함수 주석까지.
+    fn desktop_card_source() -> &'static str {
+        let enh = include_str!("overlay_enhancements.js");
+        let start = enh.find("function enhanceDesktopPermissionCard(").expect("desktop card enhancer exists");
+        let end = enh[start..].find("// critical/외부 경로 승인 카드에서도").map(|i| start + i).expect("end marker");
+        &enh[start..end]
+    }
+
+    /// plan_skydive S2c-8: 데스크톱 입력 카드에는 "이번 실행만 허용"이 절대 생기지 않는다.
+    #[test]
+    fn desktop_card_never_adds_allow_for_run() {
+        let enh = include_str!("overlay_enhancements.js");
+        let ensure = enh.find("function ensurePermissionAllowForRunButton(").unwrap();
+        let branch = enh[ensure..].find("enhanceDesktopPermissionCard(request);").map(|i| ensure + i).expect("desktop branch");
+        let creates = enh[ensure..].find("permission-button allow-run").map(|i| ensure + i).expect("ordinary path still adds it");
+        assert!(branch < creates, "the desktop branch must return before the ordinary allow-run button is created");
+        let card = desktop_card_source();
+        assert!(!card.contains("permission-button allow-run"), "desktop card must not create an allow-run button");
+        assert!(!card.contains("allowForRun"), "desktop card must not send allowForRun");
+        assert!(card.contains(".allow-run, .allow-always"), "stray remember buttons are removed");
+    }
+
+    /// 창 제목·입력 글자는 신뢰할 수 없는 문자열이다 — HTML 로 해석하지 않는다.
+    #[test]
+    fn desktop_card_uses_text_content_for_window_title() {
+        let card = desktop_card_source();
+        for banned in ["innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"] {
+            assert!(!card.contains(banned), "desktop card must not use {banned}");
+        }
+        assert!(card.contains("String(win.title"), "the title goes through String() into el(..., text)");
+        // 미리보기는 PNG 데이터 주소만 받는다.
+        assert!(card.contains("data:image/png;base64,"));
+    }
+
+    /// 카드가 뜨자마자 눌리는 것을 막는다.
+    #[test]
+    fn desktop_card_delays_buttons_400ms() {
+        let card = desktop_card_source();
+        assert!(card.contains("once.disabled = true"));
+        assert!(card.contains("}, 400);"), "허용 버튼은 400ms 뒤에 켜진다");
+        assert!(card.contains("deny.focus()"), "처음 초점은 거부에 있다");
+        assert!(card.contains("ev.key === \"Escape\""), "Esc 는 거부다");
+    }
+
+    /// D-03: 카드 보강이 끝나기 전·실패했을 때 "허용"이 눌리지 않는다(fail-closed) — 입력 내용을 못 본 채 허용되는 길이 없다.
+    #[test]
+    fn desktop_card_fails_closed_when_the_enhancement_cannot_finish() {
+        let card = desktop_card_source();
+        // 카드를 찾자마자 보강 전에 허용을 잠근다.
+        let lock = card.find("onceEarly.disabled = true").expect("allow is locked before the enhancement runs");
+        let build = card.find("build(card);").expect("enhancement runs after the lock");
+        assert!(lock < build, "lock first, then build");
+        assert!(card.contains("function failClosed("), "failure path exists");
+        assert!(card.contains("} catch (_e) {") && card.contains("failClosed(card,"), "build errors close the card");
+        assert!(card.contains("data-cc-locked"), "a locked button is never re-enabled by the 400ms timer");
+        assert!(card.contains("!once.getAttribute(\"data-cc-locked\")"));
+        // 늦게 그려지는 카드도 기다린다(예전 4회·80ms → 2초).
+        assert!(card.contains("MAX_ATTEMPTS = 40"));
+        assert!(!card.contains("attempts < 4"), "the old 80ms give-up is gone");
+    }
+
+    /// 화면 제어 표시줄과 호스트 → 엔진 환경 표시.
+    #[test]
+    fn desktop_session_chip_and_host_markers_exist() {
+        let enh = include_str!("overlay_enhancements.js");
+        assert!(enh.contains("connectEnhDesktopChip"));
+        assert!(enh.contains("obj.type === \"desktopSession\""));
+        let src = include_str!("main.rs");
+        assert!(src.contains("connect_engine::desktop::HOST_ENV, \"1\""), "엔진에게 데스크톱 호스트임을 알린다");
+        assert!(src.contains("connect_engine::desktop::BRIDGE_ENV"), "IDE 브리지면 입력 도구를 숨기도록 알린다");
+    }
+
+    /// 허용 응답은 조종 파일에 쓰기 **전에** 대상 창을 되돌린다 (ASK-10).
+    #[test]
+    fn approval_restores_focus_before_the_reply_is_written() {
+        let src = include_str!("main.rs");
+        let handler = src.find("fn handle_priority_ipc(").unwrap();
+        let restore = src[handler..].find("ctx.desktop_ctl.before_reply(r)").map(|i| handler + i).expect("before_reply call");
+        let write = src[handler..].find("dispatch_reply(&control, r)").map(|i| handler + i).expect("dispatch call");
+        assert!(restore < write);
     }
 
     /// RD5-2 · RD5-3 · RD5-7 — 화면 쪽 수정이 남아 있는지 확인한다(이 JS 들은 단위 시험 틀이 없다).
@@ -12090,6 +12204,7 @@ mod tests {
             mcp_host: Arc::default(),
             missing_workspace: Arc::new(Mutex::new(None)),
             terminal: Arc::new(Mutex::new(TerminalState::default())),
+        desktop_ctl: desktop_control::DesktopControl::new(),
         }
     }
 

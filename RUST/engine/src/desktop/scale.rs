@@ -1,0 +1,180 @@
+//! 스크린샷 축소(박스 필터)와 PNG 인코딩 연결. opensky `capture.js` 의 `fit` 과 같은 비율 규칙이다.
+use super::driver::{DesktopError, Frame, Rect};
+
+/// 긴 변을 `max_edge` 이하로 맞춘 새 크기. 이미 작거나 같으면 그대로다 (`k = min(1, max_edge / long)`).
+pub fn fit_size(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let long = width.max(height);
+    if long == 0 || long <= max_edge || max_edge == 0 {
+        return (width, height);
+    }
+    let scale = |v: u32| -> u32 { (((u64::from(v) * u64::from(max_edge)) + u64::from(long) / 2) / u64::from(long)).max(1) as u32 };
+    (scale(width), scale(height))
+}
+
+/// BGRA 프레임을 긴 변 ≤ `max_edge` 로 줄여 RGB 로 돌려준다. 이미 작으면 채널 순서만 바꾼다.
+pub fn downscale_to_rgb(frame: &Frame, max_edge: u32) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let (nw, nh) = fit_size(frame.width, frame.height, max_edge);
+    if (nw, nh) == (frame.width, frame.height) {
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for px in frame.bgra.chunks_exact(4) {
+            rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+        }
+        return (nw, nh, rgb);
+    }
+    let (nw_us, nh_us) = (nw as usize, nh as usize);
+    let mut rgb = Vec::with_capacity(nw_us * nh_us * 3);
+    for v in 0..nh_us {
+        // 대상 행 v 가 덮는 원본 행 범위 [y0, y1) — 최소 한 줄.
+        let y0 = v * h / nh_us;
+        let y1 = (((v + 1) * h) / nh_us).max(y0 + 1).min(h);
+        for u in 0..nw_us {
+            let x0 = u * w / nw_us;
+            let x1 = (((u + 1) * w) / nw_us).max(x0 + 1).min(w);
+            let (mut sb, mut sg, mut sr) = (0u64, 0u64, 0u64);
+            for y in y0..y1 {
+                let row = &frame.bgra[(y * w + x0) * 4..(y * w + x1) * 4];
+                for px in row.chunks_exact(4) {
+                    sb += u64::from(px[0]);
+                    sg += u64::from(px[1]);
+                    sr += u64::from(px[2]);
+                }
+            }
+            let area = ((y1 - y0) * (x1 - x0)) as u64;
+            rgb.extend_from_slice(&[(sr / area) as u8, (sg / area) as u8, (sb / area) as u8]);
+        }
+    }
+    (nw, nh, rgb)
+}
+
+/// 프레임 → PNG(축소 포함). 반환: (png 바이트, 너비, 높이).
+pub fn to_png(frame: &Frame, max_edge: u32) -> Result<(Vec<u8>, u32, u32), DesktopError> {
+    if frame.width == 0 || frame.height == 0 || frame.bgra.len() != frame.width as usize * frame.height as usize * 4 {
+        return Err(DesktopError::CaptureUnavailable("the captured frame has an invalid size".into()));
+    }
+    let (w, h, rgb) = downscale_to_rgb(frame, max_edge);
+    // 화면 이미지는 가로로 매끄러워 Sub 필터가 크기를 크게 줄인다.
+    let png = crate::cowork::encode_png_rgb(w, h, &rgb, crate::cowork::PngFilter::Sub, flate2::Compression::fast())
+        .map_err(|e| DesktopError::Os(e.to_string()))?;
+    Ok((png, w, h))
+}
+
+/// 모델이 볼 필요 없는 영역(Connect Code 자기 창)을 검게 칠한다. `origin` 은 프레임 왼쪽 위가 놓인 화면 좌표다.
+/// 프레임 밖은 잘라 내고, 칠한 사각형이 하나라도 있었는지 돌려준다.
+pub fn mask_rects(frame: &mut Frame, origin: (i32, i32), rects: &[Rect]) -> bool {
+    if frame.bgra.len() != frame.width as usize * frame.height as usize * 4 {
+        return false;
+    }
+    let mut painted = false;
+    for r in rects {
+        let x0 = (r.x - origin.0).clamp(0, frame.width as i32);
+        let y0 = (r.y - origin.1).clamp(0, frame.height as i32);
+        let x1 = (r.x + r.width - origin.0).clamp(0, frame.width as i32);
+        let y1 = (r.y + r.height - origin.1).clamp(0, frame.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        painted = true;
+        for y in y0..y1 {
+            let row = y as usize * frame.width as usize;
+            for px in frame.bgra[(row + x0 as usize) * 4..(row + x1 as usize) * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+    painted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid(w: u32, h: u32, bgra: [u8; 4]) -> Frame {
+        Frame { width: w, height: h, bgra: bgra.iter().copied().cycle().take(w as usize * h as usize * 4).collect() }
+    }
+
+    #[test]
+    fn small_frame_keeps_size() {
+        let f = solid(100, 50, [1, 2, 3, 255]);
+        let (w, h, rgb) = downscale_to_rgb(&f, 1440);
+        assert_eq!((w, h), (100, 50));
+        assert_eq!(&rgb[0..3], &[3, 2, 1], "BGRA → RGB");
+    }
+
+    #[test]
+    fn wide_frame_fits_max_edge() {
+        assert_eq!(fit_size(2560, 1440, 1440), (1440, 810));
+        assert_eq!(fit_size(1440, 2560, 1440), (810, 1440), "세로가 긴 화면도 긴 변 기준");
+        assert_eq!(fit_size(1920, 1080, 1440), (1440, 810));
+        assert_eq!(fit_size(10, 1, 4), (4, 1), "최소 1px");
+    }
+
+    #[test]
+    fn box_filter_averages_two_by_two() {
+        // 위 줄 검정 · 아래 줄 흰색
+        let mut f = solid(2, 2, [0, 0, 0, 255]);
+        for i in 8..16 {
+            f.bgra[i] = 255;
+        }
+        let (w, h, rgb) = downscale_to_rgb(&f, 1);
+        assert_eq!((w, h), (1, 1));
+        assert!((127..=128).contains(&rgb[0]), "{rgb:?}");
+        assert_eq!(rgb[0], rgb[1]);
+        assert_eq!(rgb[1], rgb[2]);
+    }
+
+    #[test]
+    fn solid_color_stays_the_same_color_after_scaling() {
+        let f = solid(300, 200, [40, 90, 200, 255]); // B G R
+        let (w, h, rgb) = downscale_to_rgb(&f, 100);
+        assert_eq!((w, h), (100, 67));
+        assert!(rgb.chunks_exact(3).all(|p| p == [200, 90, 40]));
+    }
+
+    #[test]
+    fn png_has_signature_and_dimensions() {
+        let f = solid(300, 200, [10, 20, 30, 255]);
+        let (png, w, h) = to_png(&f, 150).unwrap();
+        assert_eq!((w, h), (150, 100));
+        assert_eq!(&png[0..8], &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 150);
+        assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 100);
+    }
+
+    #[test]
+    fn invalid_frame_is_an_error_not_an_image() {
+        let bad = Frame { width: 4, height: 4, bgra: vec![0; 10] };
+        assert!(to_png(&bad, 100).is_err());
+    }
+
+    #[test]
+    fn mask_paints_only_the_given_rectangles_and_clips_to_the_frame() {
+        let mut f = solid(10, 10, [200, 100, 50, 255]);
+        let painted = mask_rects(&mut f, (0, 0), &[Rect { x: 8, y: 8, width: 10, height: 10 }, Rect { x: 2, y: 2, width: 2, height: 1 }]);
+        assert!(painted);
+        let px = |x: usize, y: usize| &f.bgra[(y * 10 + x) * 4..(y * 10 + x) * 4 + 4];
+        assert_eq!(px(9, 9), &[0, 0, 0, 255], "밖으로 나간 사각형도 안쪽은 칠한다");
+        assert_eq!(px(2, 2), &[0, 0, 0, 255]);
+        assert_eq!(px(3, 2), &[0, 0, 0, 255]);
+        assert_eq!(px(4, 2), &[200, 100, 50, 255], "사각형 밖은 그대로");
+        assert_eq!(px(0, 0), &[200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn mask_ignores_rects_outside_and_empty_input() {
+        let mut f = solid(4, 4, [9, 9, 9, 255]);
+        let before = f.bgra.clone();
+        assert!(!mask_rects(&mut f, (0, 0), &[]));
+        assert!(!mask_rects(&mut f, (0, 0), &[Rect { x: 100, y: 100, width: 5, height: 5 }, Rect { x: 0, y: 0, width: 0, height: 5 }]));
+        assert_eq!(f.bgra, before);
+    }
+
+    #[test]
+    fn mask_respects_the_frame_origin() {
+        let mut f = solid(4, 4, [9, 9, 9, 255]);
+        // 프레임이 화면 (100,50) 에서 시작한다.
+        assert!(mask_rects(&mut f, (100, 50), &[Rect { x: 101, y: 51, width: 1, height: 1 }]));
+        assert_eq!(&f.bgra[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4], &[0, 0, 0, 255]);
+        assert_eq!(&f.bgra[0..4], &[9, 9, 9, 255]);
+    }
+}

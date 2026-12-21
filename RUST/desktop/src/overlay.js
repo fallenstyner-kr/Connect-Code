@@ -749,7 +749,8 @@
       { id: "plan", label: ko ? "Plan · 모호성 · 병렬" : "Plan & Parallel" },
       { id: "hooks", label: ko ? "훅 · Think 예산" : "Hooks & Think" },
       { id: "mcp", label: ko ? "통합 · MCP 서버" : "Integrations & MCP" },
-      { id: "brain", label: ko ? "Second Brain · 스킬" : "Second Brain & Skills" }
+      { id: "brain", label: ko ? "Second Brain · 스킬" : "Second Brain & Skills" },
+      { id: "desktop", label: ko ? "데스크톱 제어" : "Desktop Control" }
     ];
 
     // ── VS Code 전체 설정 스키마 (connect-code-settings-2026-10-26T12-51-05.json 100% 대응) ──
@@ -886,7 +887,15 @@
       { cat: "brain", key: "secondBrain.compile.extractEntities", type: "boolean", title: ko ? "컴파일 시 엔티티 자동 추출" : "Compile Extract Entities", desc: ko ? "OpenKbCompiler 컴파일 시 엔티티 추출을 활성화합니다." : "Extract entities during KB compilation.", def: false },
       { cat: "brain", key: "secondBrain.obsidian.writeObsidianConfig", type: "boolean", title: ko ? "Obsidian 설정 파일 기록" : "Write Obsidian Config", desc: ko ? "볼트 초기화 시 .obsidian 설정을 함께 기록합니다." : "Write Obsidian config metadata.", def: true },
       { cat: "brain", key: "skills.paths", type: "stringArray", title: ko ? "추가 스킬 경로 목록 (skills.paths)" : "Skill Paths (skills.paths)", desc: ko ? "한 줄에 하나씩 SKILL.md 파일 또는 스킬 폴더 경로를 입력합니다." : "One skill file/directory path per line.", def: [] },
-      { cat: "brain", key: "skills.gstack.upgradeEnabled", type: "boolean", inert: true, title: ko ? "gstack 스킬 업그레이드 허용" : "gstack Upgrade Enabled", desc: ko ? "번들 gstack 워크플로 스킬 업그레이드 확인을 허용합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Allow gstack skill upgrades. (VS Code compatibility only — not applied in Desktop)", def: true }
+      { cat: "brain", key: "skills.gstack.upgradeEnabled", type: "boolean", inert: true, title: ko ? "gstack 스킬 업그레이드 허용" : "gstack Upgrade Enabled", desc: ko ? "번들 gstack 워크플로 스킬 업그레이드 확인을 허용합니다. (VS Code 호환 전용 · 데스크톱 미적용)" : "Allow gstack skill upgrades. (VS Code compatibility only — not applied in Desktop)", def: true },
+
+      // 11) 데스크톱 제어 (plan_skydive) — 화면을 읽는다. 켜기 전까지 도구는 모델에 보이지 않는다.
+      { cat: "desktop", key: "desktop.enabled", type: "boolean", title: ko ? "데스크톱 제어 사용" : "Enable Desktop Control", desc: ko ? "켜면 모델이 화면을 캡처해 볼 수 있습니다(실행당 한 번 동의를 묻습니다). 화면이 서버로 전송되므로 로컬 서버를 권장합니다. Windows 전용입니다." : "Lets the model take screenshots of your screen (asks once per run). The screen is sent to the model server — a local server is recommended. Windows only.", def: false },
+      { cat: "desktop", key: "desktop.keepImages", type: "number", min: 1, max: 3, step: 1, title: ko ? "유지할 화면 이미지 수" : "Screenshots Kept in Context", desc: ko ? "대화에 이미지로 남길 최근 화면 수입니다. 늘릴수록 토큰을 더 씁니다." : "How many recent screenshots stay as images in the conversation. More costs more tokens.", def: 1 },
+      { cat: "desktop", key: "desktop.maxImageEdge", type: "number", min: 768, max: 2048, step: 64, title: ko ? "화면 이미지 최대 변 (px)" : "Max Screenshot Edge (px)", desc: ko ? "모델에 보내는 화면 이미지의 긴 변 상한입니다." : "Upper bound for the long edge of the screenshot sent to the model.", def: 1440 },
+      { cat: "desktop", key: "desktop.askBefore", type: "enum", choices: ["matters", "every"], title: ko ? "입력 전에 묻는 정도" : "Ask Before Input", desc: ko ? "matters: 글자 입력, 읽을 수 없는 컨트롤의 클릭, 위험해 보이는 이름의 클릭 등 중요한 입력만 묻습니다(이름이 읽히는 일반 버튼의 중심 클릭은 묻지 않습니다). every: 이동·대기·스크롤을 뺀 거의 모든 입력 전에 묻습니다. 어느 쪽이든 묶음마다 새로 묻고, 한 번 허용했다고 기억하지 않습니다." : "matters: ask before typing, clicks on controls that cannot be read, and clicks whose name looks risky (a click on the center of a readable plain button is not asked). every: ask before nearly every input except moves, waits and scrolls. Either way each batch asks again — approvals are never remembered.", def: "matters" },
+      { cat: "desktop", key: "desktop.approvalTimeoutMs", type: "number", min: 5000, max: 120000, step: 1000, title: ko ? "입력 승인 대기 시간 (ms)" : "Input Approval Wait (ms)", desc: ko ? "이 시간 안에 답이 없으면 거부로 처리하고 아무것도 보내지 않습니다." : "If nobody answers in this time the request is denied and nothing is sent.", def: 24000 },
+      { cat: "desktop", key: "desktop.shareControlNames", type: "boolean", title: ko ? "컨트롤 이름을 모델에 보내기" : "Share Control Names", desc: ko ? "누른 버튼·메뉴의 이름을 모델에 알려 줍니다. 승인 카드에는 이 설정과 상관없이 이름이 보입니다. 입력 칸·비밀번호 칸의 내용은 켜도 읽지 않습니다." : "Tells the model the names of the buttons and menu items it clicked. The approval card always shows the name. Text and password field contents are never read.", def: false }
     ];
     // plan/09 D-1: 엔진이 한 곳도 읽지 않는 설정(`inert: true`)은 편집기에서 숨긴다 — 켜 두면 동작할 것처럼 보이는데
     // 아무 일도 하지 않기 때문이다. 이미 저장된 값은 건드리지 않는다(저장은 바뀐 항목만 보낸다).

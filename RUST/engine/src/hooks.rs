@@ -552,9 +552,32 @@ fn looks_like_powershell(command: &str) -> bool {
     env.is_match(&expandable) || syntax.is_match(&quoted.replace_all(command, "\"\""))
 }
 
+/// 이 실행의 세션 파일 — Claude 형식 훅의 `session_id`·`transcript_path` 로 쓴다.
+static SESSION_FILE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// 실행이 세션 파일을 정한 직후 한 번 부른다. 세션 파일은 작업공간별 폴더 안의 `session.json` 이라
+/// 파일 이름만으로는 작업공간끼리 구별되지 않아, 폴더 이름을 앞에 붙여 id 를 만든다.
+pub fn set_session_file(path: &Path) {
+    *SESSION_FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+}
+
+/// Claude Code 훅 입력의 `session_id` — 같은 세션 파일이면 실행이 달라도 같다(재개 때 이어 붙일 수 있게).
+fn claude_session_id(path: &Path) -> String {
+    let dir = path.parent().and_then(Path::file_name).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    [dir, stem].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-")
+}
+
 /// Claude Code 훅이 stdin 으로 받는 JSON — 도구 이름 · 입력 키를 Claude 표기로도 싣는다.
 fn claude_stdin(event: &str, ctx: &Value, workspace: &Path) -> String {
     let mut body = ctx.as_object().cloned().unwrap_or_default();
+    // context-mode 같은 플러그인은 `session_id` 로 이벤트를 세션별로 묶는다 — 비어 있으면 모두 한 덩어리가 된다.
+    if !body.contains_key("session_id") {
+        if let Some(file) = SESSION_FILE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            body.insert("session_id".into(), json!(claude_session_id(&file)));
+            body.entry("transcript_path").or_insert(json!(file.to_string_lossy()));
+        }
+    }
     let name = match event {
         USER_PROMPT_SUBMIT => "UserPromptSubmit",
         PRE_TOOL_USE => "PreToolUse",
@@ -2039,6 +2062,22 @@ mod tests {
         let big = run("Write-Output ('x' * 600000)");
         assert_eq!(big["stdout"].as_str().unwrap().len(), MAX_HOOK_OUTPUT_BYTES, "{}", big["exitCode"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// context-mode 플러그인 실사용(2026-12-19): 훅 입력에 `session_id` 가 없어 모든 이벤트가 빈 세션으로 쌓였다.
+    #[test]
+    fn claude_hook_input_carries_a_stable_session_id() {
+        let file = Path::new("C:/data/workspaces/proj-abc123/session.json");
+        assert_eq!(claude_session_id(file), "proj-abc123-session");
+        assert_ne!(claude_session_id(file), claude_session_id(Path::new("C:/data/workspaces/other-def456/session.json")));
+        set_session_file(file);
+        let ws = std::env::temp_dir();
+        let seen: Value = serde_json::from_str(&claude_stdin(PRE_TOOL_USE, &json!({ "tool": "bash", "input": { "command": "ls" } }), &ws)).unwrap();
+        assert_eq!(seen["session_id"], "proj-abc123-session");
+        assert!(seen["transcript_path"].as_str().unwrap().ends_with("session.json"), "{seen}");
+        // 호출한 쪽이 이미 정한 값은 덮어쓰지 않는다.
+        let kept: Value = serde_json::from_str(&claude_stdin(PRE_TOOL_USE, &json!({ "session_id": "mine" }), &ws)).unwrap();
+        assert_eq!(kept["session_id"], "mine");
     }
 
     #[test]

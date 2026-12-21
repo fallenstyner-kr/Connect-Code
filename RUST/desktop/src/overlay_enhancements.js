@@ -76,6 +76,17 @@
       "border:1px solid rgba(40,182,166,.65);background:rgba(40,182,166,.14);color:var(--accent-fg,#2dd4bf);" +
       "font:inherit;font-size:11.5px;font-weight:700;white-space:nowrap;flex:0 0 auto;user-select:none}" +
       ".connect-enh-run-chip.is-running{display:inline-flex}" +
+      ".connect-enh-desktop-chip{display:none;align-items:center;height:28px;padding:0 10px;border-radius:14px;font-size:12px;font-weight:600;color:#7c2d12;background:#fed7aa;border:1px solid #fb923c}" +
+      ".connect-enh-desktop-chip.is-active{display:inline-flex}" +
+      ".cc-desktop-card{margin:8px 0;padding:8px 10px;border:1px solid var(--vscode-focusBorder,#fb923c);border-radius:6px}" +
+      ".cc-desktop-window{font-weight:600;margin-bottom:6px;word-break:break-all}" +
+      ".cc-desktop-why{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px}" +
+      ".cc-desktop-chip{padding:1px 8px;border-radius:10px;background:#fecaca;color:#7f1d1d;font-size:11px;font-weight:600}" +
+      ".cc-desktop-failed{margin:8px 0;padding:6px 10px;border:1px solid #b91c1c;border-radius:6px;color:#b91c1c;font-weight:600}" +
+      ".cc-desktop-steps{margin:0;padding-left:22px}" +
+      ".cc-desktop-steps li.is-risky strong{color:#b91c1c}" +
+      ".cc-desktop-detail{margin:2px 0 6px;white-space:pre-wrap;word-break:break-all;font-family:inherit;font-size:12px;opacity:.9}" +
+      ".cc-desktop-preview{display:block;margin-top:6px;max-width:100%;image-rendering:pixelated;border:1px solid rgba(128,128,128,.5)}" +
       ".connect-enh-sq-spinner{display:grid;grid-template-columns:repeat(2,4px);grid-template-rows:repeat(2,4px);gap:2px;width:10px;height:10px;flex:0 0 10px;animation:connectSqSpin 1.6s linear infinite}" +
       ".connect-enh-sq-dot{width:4px;height:4px;border-radius:1px;background:currentColor;opacity:.25;animation:connectSqPulse 1s ease-in-out infinite}" +
       ".connect-enh-sq-dot.d1{animation-delay:0s}" +
@@ -461,6 +472,8 @@
     runChip.appendChild(sqSpin);
     runChip.appendChild(el("span", { id: "connectEnhRunText", class: "connect-enh-run-text" }, ko ? "실행 중" : "Running"));
     toolbar.appendChild(runChip);
+    // plan_skydive: 화면 제어 중 표시 — 평소에는 숨겨져 있다.
+    toolbar.appendChild(el("div", { id: "connectEnhDesktopChip", class: "connect-enh-desktop-chip", role: "status", "aria-live": "polite" }));
 
     // 2) B-1: Undo / Redo / Diff 버튼
     var undoBtn = el("button", {
@@ -4197,6 +4210,8 @@
           state.connection.modelsCount = mcount;
           if (mcount > 0) state.connection.ok = true;
           syncEmptyModelPlaceholder();
+        } else if (obj && obj.type === "desktopSession") {
+          setDesktopSession(Boolean(obj.active));
         } else if (obj && obj.type === "permissionRequest" && obj.request && obj.request.requestId) {
           ensurePermissionAllowForRunButton(obj.request);
         } else if (obj && obj.type === "permissionResolved" && obj.requestId) {
@@ -4213,12 +4228,140 @@
     window.__onMessage = wrapped;
   }
 
+  // ── 데스크톱 제어 (plan_skydive P2c) ─────────────────────────────────────────
+  // 화면 제어 중 표시 — 엔진이 `desktopSession` 을 보낸다. 호스트는 같은 때 창을 캡처에서 빼고 Esc 중지를 켠다.
+  function setDesktopSession(active) {
+    var chip = document.getElementById("connectEnhDesktopChip");
+    if (!chip) return;
+    if (active) {
+      chip.textContent = ko ? "화면 제어 중 · Esc로 중지" : "Controlling the screen · Esc to stop";
+      chip.classList.add("is-active");
+    } else {
+      chip.textContent = "";
+      chip.classList.remove("is-active");
+    }
+  }
+
+  // 데스크톱 입력 승인 카드 — 공용 카드(JSON 덤프)를 단계 목록·대상 창·미리보기로 바꾼다.
+  // 모든 글자는 textContent 로만 넣는다(창 제목·입력 글자는 신뢰할 수 없는 문자열이다). innerHTML 은 쓰지 않는다.
+  function enhanceDesktopPermissionCard(request) {
+    var rid = String((request && request.requestId) || "");
+    var desk = (request && request.desktop) || {};
+    var escRid = rid.replace(/"/g, '\\"');
+    var attempts = 0;
+    // 공용 카드가 늦게 그려져도(무거운 대화·느린 PC) 놓치지 않는다 — 50 ms 간격으로 최대 2 초.
+    var MAX_ATTEMPTS = 40;
+    // 보강이 실패하면 허용 버튼을 잠근 채 둔다(fail-closed): 입력 내용을 못 본 채 허용되는 길을 열어 두지 않는다.
+    function failClosed(card, once, dump) {
+      if (once) {
+        once.disabled = true;
+        once.setAttribute("data-cc-locked", "1");
+      }
+      if (dump) dump.style.display = "";
+      if (!card.querySelector(".cc-desktop-failed")) {
+        var msg = el("div", { class: "cc-desktop-failed", role: "alert" },
+          ko ? "입력 내용을 표시하지 못했습니다 — 안전을 위해 허용할 수 없습니다. 거부하세요." : "Could not show what would be sent, so this cannot be allowed. Deny it.");
+        var anchor = card.querySelector(".permission-actions");
+        if (anchor) card.insertBefore(msg, anchor); else card.appendChild(msg);
+      }
+      var deny = card.querySelector(".deny");
+      if (deny) { try { deny.focus(); } catch (_f) {} }
+    }
+    function attach() {
+      var card = document.querySelector('.permission-output[data-cc-rid="' + escRid + '"]');
+      if (!card) {
+        var unstamped = document.querySelectorAll(".permission-output:not([data-cc-rid]):not([data-request-id])");
+        if (unstamped.length > 0) card = unstamped[unstamped.length - 1];
+      }
+      if (!card) {
+        attempts += 1;
+        if (attempts < MAX_ATTEMPTS) setTimeout(attach, attempts === 1 ? 0 : 50);
+        return;
+      }
+      card.setAttribute("data-cc-rid", rid);
+      if (card.querySelector(".cc-desktop-card")) return;
+      // 보강이 끝나기 전에는 허용을 누를 수 없다. 끝까지 잘 되면 아래에서 0.4초 뒤 풀린다.
+      var onceEarly = card.querySelector(".allow-once");
+      if (onceEarly) onceEarly.disabled = true;
+      try {
+        build(card);
+      } catch (_e) {
+        failClosed(card, card.querySelector(".allow-once"), card.querySelector(".permission-detail"));
+      }
+    }
+    function build(card) {
+      card.classList.add("cc-desktop-permission");
+      card.setAttribute("role", "group");
+      card.setAttribute("aria-label", ko ? "데스크톱 입력 승인" : "Approve desktop input");
+      var dump = card.querySelector(".permission-detail");
+      if (dump) dump.style.display = "none";
+      Array.prototype.forEach.call(card.querySelectorAll(".allow-run, .allow-always, .permission-scope"), function (n) { n.remove(); });
+
+      var box = el("div", { class: "cc-desktop-card" });
+      var win = desk.window || {};
+      var winText = String(win.title || "") + (win.exe ? " (" + String(win.exe) + ")" : "");
+      box.appendChild(el("div", { class: "cc-desktop-window" }, (ko ? "대상 창: " : "Target window: ") + (winText || (ko ? "없음" : "none"))));
+      if (Array.isArray(desk.why) && desk.why.length) {
+        var why = el("div", { class: "cc-desktop-why", role: "note" });
+        desk.why.forEach(function (w) { why.appendChild(el("span", { class: "cc-desktop-chip" }, String(w))); });
+        box.appendChild(why);
+      }
+      var list = el("ol", { class: "cc-desktop-steps" });
+      (Array.isArray(desk.steps) ? desk.steps : []).forEach(function (st) {
+        var li = el("li", { value: String(Number(st.index) || 0) });
+        li.appendChild(el("strong", {}, String(st.label || "")));
+        // 입력할 글은 줄바꿈을 유지해 그대로 보인다 — `<pre>` 에 textContent 로만.
+        li.appendChild(el("pre", { class: "cc-desktop-detail" }, String(st.detail || "")));
+        if (st.kind) li.classList.add("is-risky");
+        list.appendChild(li);
+      });
+      box.appendChild(list);
+      // 미리보기는 엔진이 만든 PNG 데이터 주소만 받는다.
+      if (typeof desk.preview === "string" && desk.preview.indexOf("data:image/png;base64,") === 0) {
+        var img = el("img", { class: "cc-desktop-preview", alt: ko ? "누를 위치 주변 미리보기" : "Preview around the click point" });
+        img.src = desk.preview;
+        box.appendChild(img);
+      }
+      var note = card.querySelector(".permission-note");
+      if (note) card.insertBefore(box, note); else card.appendChild(box);
+
+      var once = card.querySelector(".allow-once");
+      var deny = card.querySelector(".deny");
+      if (once) {
+        once.textContent = ko ? "이 입력 허용" : "Allow this input";
+        once.setAttribute("aria-label", (ko ? "이 입력만 허용 — 다음 입력은 다시 묻습니다" : "Allow only this input — the next one asks again"));
+        // 카드가 뜨자마자 눌리는 것을 막는다 (400ms).
+        once.disabled = true;
+        setTimeout(function () {
+          if (card.classList.contains("paused") && !once.getAttribute("data-cc-locked")) once.disabled = false;
+        }, 400);
+      }
+      if (deny) {
+        deny.setAttribute("aria-label", ko ? "거부 — 아무것도 보내지 않습니다" : "Deny — nothing is sent");
+        try { deny.focus(); } catch (_f) {}
+      }
+      // Esc 는 거부다.
+      card.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape" && deny && !deny.disabled) {
+          ev.preventDefault();
+          deny.click();
+        }
+      });
+    }
+    attach();
+  }
+
   // critical/외부 경로 승인 카드에서도 "이번 실행만 허용" (force-all) 버튼을 보장한다.
   // 참고: 공용 webview/main.js 는 `.permission-output` 에 `data-request-id` 를 붙이지 않으므로
   // `data-cc-rid` 로 최근 미표식 카드를 식별하고 DOM 비동기 렌더를 고려해 재시도한다.
   function ensurePermissionAllowForRunButton(request) {
     var rid = String((request && request.requestId) || "");
     if (!rid) return;
+    // plan_skydive: 데스크톱 입력 카드는 "이번 실행만 허용"을 절대 만들지 않는다 — 묶음마다 새로 묻는다.
+    if (request && request.desktop) {
+      enhanceDesktopPermissionCard(request);
+      return;
+    }
     var escRid = rid.replace(/"/g, '\\"');
     var attempts = 0;
 

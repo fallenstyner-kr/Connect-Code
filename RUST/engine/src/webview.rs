@@ -276,7 +276,18 @@ impl WebviewRenderer {
                     let t = i18n::translate(label, self.language);
                     msg["request"]["allowForRunLabel"] = json!(t);
                 }
+                // plan_skydive: 데스크톱 입력 카드 — 화면이 단계·창·미리보기를 그린다. "이번 실행 허용" 라벨은 지운다.
+                if let Some(desktop) = event.get("desktop") {
+                    msg["request"]["desktop"] = desktop.clone();
+                    if let Some(obj) = msg["request"].as_object_mut() {
+                        obj.remove("allowForRunLabel");
+                    }
+                }
                 self.write(msg);
+            }
+            // plan_skydive: 화면 제어 중 표시 — 호스트가 캡처 제외·Esc 중지를 켜고 끈다.
+            "desktop-session" => {
+                self.write(json!({ "type": "desktopSession", "active": event["active"].as_bool().unwrap_or(false) }));
             }
             "permission-result" => {
                 let request_id = event["requestId"].as_str().unwrap_or("").to_string();
@@ -1234,5 +1245,54 @@ mod tests {
         assert!(out.iter().all(|m| m["type"] != "userQuestion"), "answered ack must not be re-asked as a fresh question");
         let settle = out.iter().find(|m| m["type"] == "userQuestionCanceled").expect("settle event emitted");
         assert_eq!(settle["requestId"], "q-w1");
+    }
+
+    #[test]
+    fn desktop_card_carries_desktop_payload_and_no_allow_for_run() {
+        let settings = Settings::default();
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        renderer.event(&json!({
+            "type": "permission-request",
+            "requestId": "card-1",
+            "tool": "desktop_act",
+            "reason": "Desktop input, 1 step(s)",
+            "input": { "steps": 1 },
+            "critical": true,
+            "cannotRemember": true,
+            "timeoutMs": 24000,
+            "desktop": { "window": { "title": "Untitled", "exe": "notepad.exe" }, "steps": [{ "index": 1, "label": "Click", "detail": "(10, 20)", "kind": null }] },
+        }));
+        let out = renderer.captured.expect("capture enabled");
+        let card = out.iter().find(|m| m["type"] == "permissionRequest").expect("card emitted");
+        assert_eq!(card["request"]["desktop"]["window"]["exe"], "notepad.exe");
+        assert_eq!(card["request"]["desktop"]["steps"][0]["label"], "Click");
+        assert!(card["request"].get("allowForRunLabel").is_none(), "{card}");
+        assert_eq!(card["request"]["cannotRemember"], true);
+    }
+
+    #[test]
+    fn ordinary_permission_card_has_no_desktop_payload() {
+        let settings = Settings::default();
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        renderer.event(&json!({
+            "type": "permission-request", "requestId": "c", "tool": "bash", "reason": "run",
+            "input": { "command": "ls" }, "critical": false,
+        }));
+        let out = renderer.captured.expect("capture enabled");
+        let card = out.iter().find(|m| m["type"] == "permissionRequest").expect("card emitted");
+        assert!(card["request"].get("desktop").is_none(), "{card}");
+    }
+
+    #[test]
+    fn desktop_session_event_is_forwarded() {
+        let settings = Settings::default();
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        renderer.event(&json!({ "type": "desktop-session", "active": true }));
+        renderer.event(&json!({ "type": "desktop-session", "active": false }));
+        let out = renderer.captured.expect("capture enabled");
+        let sessions: Vec<&Value> = out.iter().filter(|m| m["type"] == "desktopSession").collect();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["active"], true);
+        assert_eq!(sessions[1]["active"], false);
     }
 }

@@ -1,0 +1,1060 @@
+//! 단계 실행기 — 검증된 묶음을 한 단계씩 입력으로 바꾼다. 플랫폼과 무관하다(`DesktopDriver` 트레이트만 안다).
+//!
+//! 규칙: **모든 입력 직전** 중지·개입·디스플레이를 확인한다. 자동 재시도는 없다(ACT-1) — 입력 호출이 실패하면
+//! 그 자리에서 멈추고 같은 입력을 다시 보내지 않는다. 커서 이동을 한 번 더 하는 것만 허용한다(클릭이 아니다).
+use super::contract::{chord_keys, normalize_app, type_units, Action, Batch, Step};
+use super::driver::{Button, Control, DesktopDriver, DesktopError, FieldRef, FocusRef, Frame, Integrity, Key, Point, Role, WindowRef};
+use super::geometry;
+use super::guard::{check_window, Binding, Watch};
+use super::Stop;
+
+/// 글자 사이 간격 — opensky `typeWindowsText`.
+const TYPE_GAP_MS: u64 = 15;
+/// 키를 보낼 창이 잠시 앞에서 사라지는 것을 봐주는 시간 (창 전환 중·작업 표시줄) — opensky `foreground`.
+const FOREGROUND_GRACE_MS: u64 = 400;
+const FOREGROUND_POLL_MS: u64 = 5;
+/// 클릭·실행 뒤 앞 창이 자리 잡길 기다리는 시간 (키 대상을 정하기 직전).
+const SETTLE_MS: u64 = 120;
+/// `open` 뒤 기대한 앞 창을 기다리는 상한과 간격 (ACT-12).
+const OPEN_WAIT_MS: u64 = 5_000;
+const OPEN_POLL_MS: u64 = 50;
+/// 기대하지 않은 프로그램이 이만큼 앞에 머물면 멈춘다.
+const OPEN_OTHER_MS: u64 = 400;
+/// 클릭 직전 패치 비교를 다시 시도하는 상한과 간격 — 캐럿 깜박임 한 주기보다 길게.
+const PATCH_RETRY_MS: u64 = 1_200;
+const PATCH_RETRY_STEP_MS: u64 = 60;
+/// 토글 컨트롤 클릭 뒤 상태가 바뀌길 기다리는 상한과 간격 (ACT-11).
+const STATE_WAIT_MS: u64 = 1_000;
+const STATE_POLL_MS: u64 = 100;
+/// 글자를 치는 동안 UI Automation 칸 확인(프로세스 간 호출이라 느릴 수 있다)의 최소 간격.
+/// 창·포커스 HWND 확인은 글자마다 한다 — 칸 읽기만 솎는다. 읽기가 느리면 간격을 그 시간의 `FIELD_CHECK_SLOWDOWN` 배로 늘려
+/// 입력 시간의 대부분이 칸 읽기가 되지 않게 한다.
+const FIELD_CHECK_MS: u64 = 150;
+/// 칸을 읽을 수 없는 앱(UWP·Chromium·Electron 등)에 글자를 칠 때 결과에 남기는 안내 — 칸이 바뀌어도 막지 못한다.
+pub const FIELD_UNVERIFIED_NOTE: &str =
+    "The input field could not be read, so a focus change inside the app would not have been detected. Check the new image.";
+/// 실행했는지 확인할 기준 프로그램이 없는 `open` 의 안내.
+/// 창의 권한 수준을 알 수 없을 때(프로세스를 열 수 없는 보호 프로세스 등)의 안내. 권한이 높다고 확인된 창은 이미 거부된다.
+pub const INTEGRITY_UNKNOWN_NOTE: &str =
+    "Could not tell whether that window runs as administrator. If the screen did not change, it may be blocking input.";
+pub const OPEN_UNVERIFIED_NOTE: &str = "Could not verify that the app opened. Check the new image.";
+const FIELD_CHECK_SLOWDOWN: u64 = 4;
+
+/// 클릭하면 이 상태가 되어야 한다 — 상태를 모르면 `None`(확인하지 않는다).
+/// opensky `guard.js expectedState`: 라디오·탭은 선택됨, 체크박스·스위치·메뉴는 지금의 반대.
+pub fn expected_state(control: &Control) -> Option<bool> {
+    let now = control.state?;
+    match control.role {
+        Role::Radio | Role::Tab => Some(true),
+        Role::Checkbox | Role::Switch | Role::MenuItem => Some(!now),
+        Role::Button | Role::Link => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunReport {
+    /// 끝낸 단계의 끝 위치(0부터 센 다음 단계 번호). `NeedsApproval { from }` 이면 `from` 과 같다.
+    pub ran: usize,
+    pub of: usize,
+    pub stopped: Option<Stop>,
+    /// 멈추지 않는 사실 ("앱이 앞으로 오지 않았다" 등).
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone)]
+struct KeyTarget {
+    window: WindowRef,
+    focus: Option<FocusRef>,
+    /// UIA 로 본 칸(P3) — 읽을 수 없으면 `None`.
+    field: Option<FieldRef>,
+}
+
+struct Runtime<'a> {
+    batch: &'a Batch,
+    binding: &'a Binding,
+    driver: &'a dyn DesktopDriver,
+    cancel: &'a dyn Fn() -> bool,
+    watch: Watch,
+    key_target: Option<KeyTarget>,
+    /// 엔진이 마지막으로 포인터를 둔 곳 — 위치 없는 scroll 이 쓴다.
+    pointer: Point,
+    /// 방금 화면을 바꿀 수 있는 단계(클릭·실행)를 했다 — 키 대상을 정하기 전에 잠시 기다린다.
+    settle: bool,
+    notes: Vec<String>,
+    /// 칸을 읽을 수 없다는 안내를 이미 남겼는가(묶음당 한 번).
+    field_note_added: bool,
+    /// 권한 수준을 알 수 없다는 안내를 이미 남겼는가.
+    integrity_note_added: bool,
+}
+
+/// `from` 단계부터 끝까지 실행한다. 멈추면 그 이유와 끝낸 단계 수를 돌려준다.
+pub fn run(batch: &Batch, binding: &Binding, from: usize, driver: &dyn DesktopDriver, cancel: &dyn Fn() -> bool) -> RunReport {
+    let of = batch.steps.len();
+    let mut rt = Runtime {
+        batch,
+        binding,
+        driver,
+        cancel,
+        watch: Watch::begin(driver),
+        key_target: binding.foreground.clone().map(|window| KeyTarget { window, focus: binding.focus, field: binding.field.clone() }),
+        pointer: binding.cursor,
+        settle: false,
+        notes: Vec::new(),
+        field_note_added: false,
+        integrity_note_added: false,
+    };
+    let mut index = from;
+    while index < of {
+        if let Err(stop) = rt.step(index) {
+            return RunReport { ran: index, of, stopped: Some(stop), notes: rt.notes };
+        }
+        index += 1;
+    }
+    RunReport { ran: of, of, stopped: None, notes: rt.notes }
+}
+
+impl Runtime<'_> {
+    fn step(&mut self, index: usize) -> Result<(), Stop> {
+        let step = &self.batch.steps[index];
+        match step.action {
+            Action::Move => self.mouse_move(step),
+            Action::Click => self.click(index, step, Button::Left, 1),
+            Action::DoubleClick => self.click(index, step, Button::Left, 2),
+            Action::RightClick => self.click(index, step, Button::Right, 1),
+            Action::Scroll => self.scroll(index, step),
+            Action::Press => self.press(step),
+            Action::Type => self.type_text(step),
+            Action::Open => self.open(step),
+            Action::Wait => self.wait(step),
+        }
+    }
+
+    /// 모든 입력 직전 — 순서 고정: 중지 → 개입 → 디스플레이 (STOP-1, ACT-7).
+    fn preflight(&mut self) -> Result<(), Stop> {
+        if (self.cancel)() {
+            return Err(Stop::Cancelled);
+        }
+        self.watch.check(self.driver)?;
+        if self.driver.display()? != self.binding.display {
+            return Err(Stop::DisplayChanged);
+        }
+        Ok(())
+    }
+
+    fn pointer_of(&self, step: &Step) -> Point {
+        match step.at {
+            Some((gx, gy)) => geometry::to_screen(&self.binding.display.primary, gx, gy),
+            None => self.pointer,
+        }
+    }
+
+    /// 점 위의 창이 자기 창·관리자 창이면 거부한다.
+    fn check_point(&mut self, p: Point) -> Result<(), Stop> {
+        let Some(window) = self.driver.window_at(p) else { return Ok(()) };
+        check_window(self.driver, &window)?;
+        // 권한 수준을 못 읽은 창은 막지 않되(일반 앱은 모두 읽힌다) 결과에 알린다 — 입력이 조용히 버려졌을 수 있다.
+        if !self.integrity_note_added && self.driver.integrity(&window) == Integrity::Unknown {
+            self.integrity_note_added = true;
+            self.notes.push(INTEGRITY_UNKNOWN_NOTE.to_string());
+        }
+        Ok(())
+    }
+
+    /// 커서를 점으로 옮기고 정확히 그 점인지 확인한다. 마우스 버튼이 눌려 있으면(끌기가 될 수 있다) 먼저 기다린다.
+    fn approach(&mut self, p: Point) -> Result<(), Stop> {
+        self.watch.wait_mouse_released(self.driver, self.cancel)?;
+        self.check_point(p)?;
+        self.preflight()?;
+        self.driver.move_to(p)?;
+        self.driver.pause(10);
+        if self.driver.cursor()? != p {
+            // 커서 이동은 한 번 더 해도 된다 — 클릭이 아니다.
+            self.driver.move_to(p)?;
+            self.driver.pause(10);
+            if self.driver.cursor()? != p {
+                return Err(Stop::UserTookOver);
+            }
+        }
+        self.watch.moved_to(p);
+        self.pointer = p;
+        Ok(())
+    }
+
+    fn mouse_move(&mut self, step: &Step) -> Result<(), Stop> {
+        let p = self.pointer_of(step);
+        self.approach(p)
+    }
+
+    /// 고정된 대상이면 패치를 다시 찍어 기록과 비교한다 (ACT-2).
+    ///
+    /// 글자 입력 칸의 캐럿처럼 깜박이는 것이 패치 안에 있으면 한 번 찍어서는 위상이 맞지 않을 수 있다 —
+    /// 깜박임 한 주기(약 1초)보다 조금 긴 시간 동안 다시 찍어 **한 번이라도 똑같으면** 같은 자리로 본다.
+    /// 허용 오차는 두지 않는다(라벨 한 글자 바뀐 정도를 걸러내야 한다).
+    fn patch_unchanged(&self, index: usize) -> Result<(), Stop> {
+        let target = self.binding.targets.iter().find(|t| t.step == index).ok_or(Stop::TargetChanged)?;
+        let start = self.driver.now_ms();
+        loop {
+            if self.driver.capture(Some(target.patch))?.bgra == target.pixels {
+                return Ok(());
+            }
+            if (self.cancel)() {
+                return Err(Stop::Cancelled);
+            }
+            if self.driver.now_ms().saturating_sub(start) >= PATCH_RETRY_MS {
+                return Err(Stop::TargetChanged);
+            }
+            self.driver.pause(PATCH_RETRY_STEP_MS);
+        }
+    }
+
+    /// 이 단계의 대상이 승인 때 기록한 화면에 고정되어 있는가 — 첫 화면 변화 단계까지는 고정, 그 뒤는 다시 승인받는다.
+    fn is_pinned(&self, index: usize) -> bool {
+        self.binding.first_change.is_some_and(|first| index <= first)
+    }
+
+    fn click(&mut self, index: usize, step: &Step, button: Button, count: u8) -> Result<(), Stop> {
+        let p = self.pointer_of(step);
+        if !self.is_pinned(index) {
+            // 앞 단계가 화면을 바꿨다 — 커서를 움직이기 전에 새 승인을 요청한다.
+            self.check_point(p)?;
+            return Err(Stop::NeedsApproval { from: index });
+        }
+        // 패치는 포인터를 옮기기 **전에** 비교한다 — 포인터가 올라가면 버튼이 강조(hover)되어 같은 자리인데도
+        // 픽셀이 달라진다. 승인 때 기록한 것과 포인터가 오기 전의 화면이 같으면 같은 자리다(ACT-2).
+        self.patch_unchanged(index)?;
+        self.approach(p)?;
+        self.watch.wait_mouse_released(self.driver, self.cancel)?;
+        self.preflight()?;
+        // 토글류 컨트롤이면 누르기 전에 기대 상태를 정해 둔다(ACT-11).
+        let toggle = (button == Button::Left && count == 1)
+            .then(|| self.binding.targets.iter().find(|t| t.step == index))
+            .flatten()
+            .and_then(|t| Some((t.control.as_ref()?, t.window.as_ref()?)))
+            .and_then(|(control, window)| Some((control.clone(), window.clone(), expected_state(control)?)));
+        self.driver.click(button, count)?;
+        self.key_target = None;
+        self.settle = true;
+        if let Some((control, window, expected)) = toggle {
+            self.await_state(&control, &window, expected)?;
+        }
+        Ok(())
+    }
+
+    /// 클릭 뒤 최대 1초(100ms 간격) 컨트롤 상태가 기대대로 바뀌길 기다린다. **다시 누르지 않는다** — 토글을 두 번 누르면 원래대로 돌아간다.
+    fn await_state(&mut self, control: &Control, window: &WindowRef, expected: bool) -> Result<(), Stop> {
+        let start = self.driver.now_ms();
+        loop {
+            match self.driver.control_state(control, window) {
+                Ok(Some(now)) if now == expected => return Ok(()),
+                Ok(_) => {}
+                // 메뉴가 닫히는 등 정상일 수 있다 — 알리고 계속한다.
+                Err(DesktopError::ControlGone) => {
+                    self.notes.push("the clicked control is no longer on screen".into());
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.notes.push(format!("control state unavailable: {error}"));
+                    return Ok(());
+                }
+            }
+            if (self.cancel)() {
+                return Err(Stop::Cancelled);
+            }
+            if self.driver.now_ms().saturating_sub(start) >= STATE_WAIT_MS {
+                return Err(Stop::Uncertain);
+            }
+            self.driver.pause(STATE_POLL_MS);
+        }
+    }
+
+    fn scroll(&mut self, index: usize, step: &Step) -> Result<(), Stop> {
+        let dy = step.dy.unwrap_or(0);
+        if step.at.is_some() {
+            let p = self.pointer_of(step);
+            if self.is_pinned(index) {
+                self.patch_unchanged(index)?;
+            }
+            self.approach(p)?;
+        } else {
+            // 위치 없는 스크롤은 승인 때의 커서 위치(또는 앞 단계가 둔 포인터)에서만 한다.
+            let pointer = self.pointer;
+            if self.driver.cursor()? != pointer {
+                return Err(Stop::UserTookOver);
+            }
+            self.check_point(pointer)?;
+            self.watch.moved_to(pointer);
+        }
+        self.preflight()?;
+        self.driver.wheel(wheel_delta(dy))?;
+        Ok(())
+    }
+
+    /// 키는 고정된 창·칸에만 간다 (ACT-3). 대상은 묶음 시작 때, 또는 화면을 바꾸는 단계 직후에 한 번 정한다.
+    fn keys_target_ok(&mut self) -> Result<(), Stop> {
+        self.keys_target_ok_with(true)
+    }
+
+    /// `check_field` 가 거짓이면 UI Automation 칸 확인만 건너뛴다(창·포커스 확인은 그대로).
+    fn keys_target_ok_with(&mut self, check_field: bool) -> Result<(), Stop> {
+        let Some(target) = self.key_target.clone() else {
+            if self.settle {
+                self.driver.pause(SETTLE_MS);
+                self.settle = false;
+            }
+            let window = self.driver.foreground().ok_or(Stop::TargetChanged)?;
+            check_window(self.driver, &window)?;
+            let focus = self.driver.focused_control(&window);
+            let field = self.driver.focused_field(&window);
+            self.key_target = Some(KeyTarget { window, focus, field });
+            return Ok(());
+        };
+        // 창 전환 중에는 앞 창이 순간적으로 없거나 다른 창일 수 있다 — 짧게 다시 본다.
+        let start = self.driver.now_ms();
+        let current = loop {
+            match self.driver.foreground() {
+                Some(window) if window.hwnd == target.window.hwnd => break window,
+                _ if self.driver.now_ms().saturating_sub(start) >= FOREGROUND_GRACE_MS => return Err(Stop::TargetChanged),
+                _ => self.driver.pause(FOREGROUND_POLL_MS),
+            }
+        };
+        check_window(self.driver, &current)?;
+        // 앱이 포커스를 알려 주지 않으면(None) 기록도 None 이어야 통과한다 — 약하게 하지 않는다.
+        if self.driver.focused_control(&current) != target.focus {
+            return Err(Stop::TargetChanged);
+        }
+        // UIA 로 같은 칸인지도 본다(P3) — 읽을 수 없어 `None` 이었다면 지금도 `None` 이어야 한다.
+        if check_field && self.driver.focused_field(&current) != target.field {
+            return Err(Stop::TargetChanged);
+        }
+        Ok(())
+    }
+
+    fn press(&mut self, step: &Step) -> Result<(), Stop> {
+        self.keys_target_ok()?;
+        self.preflight()?;
+        let chord = step.text.as_deref().unwrap_or("");
+        let keys = chord_keys(chord).ok_or_else(|| Stop::Os("unsupported shortcut".into()))?;
+        let mut pressed: Vec<Key> = Vec::new();
+        let mut failure = None;
+        for key in keys {
+            match self.driver.key_down(key) {
+                Ok(()) => pressed.push(key),
+                Err(error) => {
+                    failure = Some(Stop::from(error));
+                    break;
+                }
+            }
+        }
+        // 성공해도 실패해도 누른 키는 역순으로 모두 뗀다 (ACT-10).
+        for key in pressed.iter().rev() {
+            if let Err(error) = self.driver.key_up(*key) {
+                self.notes.push(format!("key release failed: {error}"));
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn type_text(&mut self, step: &Step) -> Result<(), Stop> {
+        // 칸 읽기는 첫 글자와 주기마다만 한다(D-06) — 5,000자를 글자마다 읽으면 느린 앱에서 한 시간이 걸린다.
+        let mut next_field_check = 0u64;
+        for unit in type_units(step.text.as_deref().unwrap_or("")) {
+            let before = self.driver.now_ms();
+            let check = before >= next_field_check;
+            self.keys_target_ok_with(check)?;
+            if check {
+                let spent = self.driver.now_ms().saturating_sub(before);
+                next_field_check = self.driver.now_ms() + FIELD_CHECK_MS.max(spent.saturating_mul(FIELD_CHECK_SLOWDOWN));
+            }
+            if !self.field_note_added && self.key_target.as_ref().is_some_and(|t| t.field.is_none()) {
+                self.field_note_added = true;
+                self.notes.push(FIELD_UNVERIFIED_NOTE.to_string());
+            }
+            self.preflight()?;
+            self.driver.type_char(&unit)?;
+            self.driver.pause(TYPE_GAP_MS);
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, step: &Step) -> Result<(), Stop> {
+        let (_, app) = normalize_app(step.text.as_deref().unwrap_or("")).ok_or_else(|| Stop::Os("unknown app".into()))?;
+        self.preflight()?;
+        let before = self.driver.foreground().map(|w| w.exe.to_lowercase());
+        let opened = self.driver.open(app)?;
+        self.key_target = None;
+        self.settle = true;
+        if opened.expect_exe.is_empty() {
+            self.notes.push(OPEN_UNVERIFIED_NOTE.to_string());
+            return Ok(());
+        }
+        let expected: Vec<String> = opened.expect_exe.iter().map(|e| e.to_lowercase()).collect();
+        let start = self.driver.now_ms();
+        let mut other_since: Option<u64> = None;
+        loop {
+            if (self.cancel)() {
+                return Err(Stop::Cancelled);
+            }
+            let now = self.driver.now_ms();
+            let front = self.driver.foreground().map(|w| w.exe.to_lowercase());
+            match front {
+                Some(exe) if expected.contains(&exe) => return Ok(()),
+                // 열기 전부터 앞에 있던 프로그램은 새 앱이 뜨는 동안 계속 앞에 있어도 된다.
+                Some(exe) if Some(&exe) != before.as_ref() => {
+                    let since = *other_since.get_or_insert(now);
+                    if now.saturating_sub(since) >= OPEN_OTHER_MS {
+                        return Err(Stop::TargetChanged);
+                    }
+                }
+                _ => other_since = None,
+            }
+            if now.saturating_sub(start) >= OPEN_WAIT_MS {
+                self.notes.push("the app did not come to the front in time".into());
+                return Ok(());
+            }
+            self.driver.pause(OPEN_POLL_MS);
+        }
+    }
+
+    fn wait(&mut self, step: &Step) -> Result<(), Stop> {
+        let mut left = (step.seconds.unwrap_or(0.0) * 1000.0).round() as u64;
+        while left > 0 {
+            if (self.cancel)() {
+                return Err(Stop::Cancelled);
+            }
+            self.watch.check(self.driver)?;
+            let slice = left.min(50);
+            self.driver.pause(slice);
+            left -= slice;
+        }
+        Ok(())
+    }
+}
+
+/// `dy`(양수 = 아래, 화면 px 기준 요청)를 `WHEEL_DELTA`(120 = 한 칸, 양수 = 위) 단위로 — 부호가 반대다. 0 이 되지 않게 올린다.
+pub fn wheel_delta(dy: i32) -> i32 {
+    let scaled = (dy as i64 * 120 + 50 * dy.signum() as i64) / 100;
+    let scaled = if scaled == 0 { dy.signum() as i64 } else { scaled };
+    (-scaled) as i32
+}
+
+/// 실행 전후 화면이 눈에 띄게 바뀌었는가 (ACT-4). 긴 변 256 으로 줄인 프레임의 픽셀 차이 비율로 본다 —
+/// 캐럿 깜박임(몇 픽셀)은 걸리지 않고 메뉴 열림·글자 입력은 걸린다.
+pub fn screen_changed(before: &Frame, after: &Frame) -> bool {
+    if (before.width, before.height) != (after.width, after.height) {
+        return true;
+    }
+    let (w, h, a) = super::scale::downscale_to_rgb(before, 256);
+    let (w2, h2, b) = super::scale::downscale_to_rgb(after, 256);
+    if (w, h) != (w2, h2) {
+        return true;
+    }
+    let total = (w as usize * h as usize).max(1);
+    let differing = a
+        .chunks_exact(3)
+        .zip(b.chunks_exact(3))
+        .filter(|(x, y)| x.iter().zip(y.iter()).map(|(p, q)| (*p as i32 - *q as i32).abs()).sum::<i32>() > 24)
+        .count();
+    differing as f64 / total as f64 >= 0.002
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::contract::parse;
+    use crate::desktop::driver::fake::{FakeCall, FakeDriver, FakeScript};
+    use crate::desktop::driver::TypeUnit;
+    use crate::desktop::guard::bind;
+    use serde_json::json;
+
+    /// 1000×1000 화면, 자기 창(왼쪽 절반)·메모장(오른쪽 위)·관리자 창(오른쪽 아래).
+    fn script(extra: &str) -> FakeScript {
+        let base = r#""display":{"primary":[0,0,1000,1000]},
+            "windows":[
+              {"hwnd":1,"pid":10,"exe":"connect-desktop.exe","own":true,"rect":[0,0,500,1000]},
+              {"hwnd":2,"pid":20,"exe":"notepad.exe","rect":[500,0,500,500]},
+              {"hwnd":3,"pid":30,"exe":"admin.exe","integrity":"higher","rect":[500,500,500,500]},
+              {"hwnd":4,"pid":40,"exe":"WindowsTerminal.exe","rect":[0,0,0,0]}
+            ],
+            "foreground":[{"at":0,"value":2}],"focus":[{"at":0,"value":22}]"#;
+        serde_json::from_str(&format!("{{{base}{}}}", if extra.is_empty() { String::new() } else { format!(",{extra}") })).unwrap()
+    }
+
+    fn batch(steps: serde_json::Value) -> Batch {
+        parse(&json!({ "steps": steps })).unwrap()
+    }
+
+    fn go(driver: &FakeDriver, batch: &Batch) -> RunReport {
+        let binding = bind(batch, driver).unwrap();
+        run(batch, &binding, 0, driver, &|| false)
+    }
+
+    fn types(driver: &FakeDriver) -> Vec<TypeUnit> {
+        driver.calls().into_iter().filter_map(|c| if let FakeCall::Type { unit } = c { Some(unit) } else { None }).collect()
+    }
+
+    fn clicks(driver: &FakeDriver) -> usize {
+        driver.count(|c| matches!(c, FakeCall::Click { .. }))
+    }
+
+    /// 오른쪽 위 메모장 안에 컨트롤 하나 — (700,200) 이 중심.
+    fn with_control(role: &str, state: &str, extra: &str) -> FakeDriver {
+        let control = format!(
+            r#""controls":[{{"id":"c1","rect":[650,150,100,100],"role":"{role}","name":"Dark mode","state":{state}{extra}}}]"#
+        );
+        FakeDriver::new(script(&control))
+    }
+
+    #[test]
+    fn checkbox_click_waits_for_toggle() {
+        let d = with_control("checkbox", "false", r#","flips_on_click":true"#);
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r, RunReport { ran: 1, of: 1, stopped: None, notes: vec![] });
+        assert_eq!(clicks(&d), 1);
+    }
+
+    #[test]
+    fn checkbox_unchanged_stops_without_retry() {
+        let d = with_control("checkbox", "false", "");
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }, { "action": "type", "text": "x", "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, Some(Stop::Uncertain));
+        assert_eq!(r.ran, 0);
+        assert_eq!(clicks(&d), 1, "토글을 두 번 누르면 원래대로 돌아간다 — 다시 누르지 않는다");
+        assert!(types(&d).is_empty(), "다음 단계는 보내지 않는다");
+    }
+
+    #[test]
+    fn radio_and_tab_expect_selected_and_unknown_state_is_not_checked() {
+        let d = with_control("radio", "false", r#","flips_on_click":true"#);
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        assert_eq!(go(&d, &b).stopped, None);
+        // 이미 선택된 라디오를 눌러도 기대 상태는 "선택됨" — 그대로라서 통과한다.
+        let d = with_control("radio", "true", "");
+        assert_eq!(go(&d, &b).stopped, None);
+        // 상태를 알 수 없으면(패턴 없음) 확인하지 않는다 — 추정하지 않는다.
+        let d = with_control("checkbox", "null", "");
+        assert_eq!(go(&d, &b).stopped, None);
+        // 일반 버튼은 상태가 없다.
+        let d = with_control("button", "null", "");
+        assert_eq!(go(&d, &b).stopped, None);
+    }
+
+    #[test]
+    fn a_control_that_vanishes_after_the_click_is_only_a_note() {
+        let d = with_control("menu", "false", r#","gone_after_click":true"#);
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None);
+        assert_eq!(r.notes, vec!["the clicked control is no longer on screen".to_string()]);
+    }
+
+    #[test]
+    fn double_and_right_clicks_do_not_wait_for_a_toggle() {
+        let d = with_control("checkbox", "false", "");
+        let b = batch(json!([{ "action": "double_click", "x": 700, "y": 200, "effect": "none" }]));
+        assert_eq!(go(&d, &b).stopped, None);
+    }
+
+    #[test]
+    fn type_stops_when_focused_field_changes() {
+        // 글자마다 15ms — 40ms 에 칸이 바뀐다. 칸 확인은 150ms 주기라 그 뒤 첫 확인에서 멈춘다.
+        let d = FakeDriver::new(script(r#""fields":[{"at":0,"id":"f1"},{"at":40,"id":"f2"}]"#));
+        let b = batch(json!([{ "action": "type", "text": "a".repeat(40), "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, Some(Stop::TargetChanged));
+        let typed = types(&d).len();
+        assert!(typed > 0 && typed < 40, "{typed}");
+        // 지연 한도: 바뀐 뒤 150ms(글자 약 10개) 안에 멈춘다.
+        assert!(typed <= 14, "한 주기 안에 멈춰야 한다: {typed}");
+    }
+
+    #[test]
+    fn type_after_click_rebinds_field() {
+        // 클릭 때문에 포커스 칸이 f1 → f2 로 바뀐다 — 클릭 뒤에 새로 기록한 칸을 기준으로 끝까지 친다.
+        let d = FakeDriver::new(script(r#""fields":[{"at":0,"id":"f1"},{"at":50,"id":"f2"}]"#));
+        let b = batch(json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "type", "text": "abcdefghij", "effect": "none" }
+        ]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert_eq!(types(&d).len(), 10);
+    }
+
+    #[test]
+    fn an_unreadable_field_must_stay_unreadable() {
+        // 처음엔 읽을 수 없었는데(빈 id) 도중에 읽히기 시작해도 같은 칸이라고 볼 수 없다.
+        let d = FakeDriver::new(script(r#""fields":[{"at":0,"id":""},{"at":40,"id":"f2"}]"#));
+        let b = batch(json!([{ "action": "type", "text": "a".repeat(40), "effect": "none" }]));
+        assert_eq!(go(&d, &b).stopped, Some(Stop::TargetChanged));
+    }
+
+    #[test]
+    fn typing_into_an_unreadable_field_leaves_one_note() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([
+            { "action": "type", "text": "abc", "effect": "none" },
+            { "action": "type", "text": "def", "effect": "none" }
+        ]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert_eq!(r.notes.iter().filter(|n| n.as_str() == FIELD_UNVERIFIED_NOTE).count(), 1, "{:?}", r.notes);
+        // 읽을 수 있는 칸이면 안내가 없다.
+        let d = FakeDriver::new(script(r#""fields":[{"at":0,"id":"f1"}]"#));
+        let r = go(&d, &batch(json!([{ "action": "type", "text": "abc", "effect": "none" }])));
+        assert!(!r.notes.iter().any(|n| n == FIELD_UNVERIFIED_NOTE), "{:?}", r.notes);
+    }
+
+    #[test]
+    fn typing_reads_the_field_by_time_not_per_character() {
+        // 5,000자 — 글자마다 읽으면 5,000번이다. 15ms 간격이면 약 75초(가짜 시계) ÷ 150ms ≈ 500번.
+        let d = FakeDriver::new(script(r#""fields":[{"at":0,"id":"f1"}]"#));
+        let b = batch(json!([{ "action": "type", "text": "x".repeat(5000), "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert_eq!(types(&d).len(), 5000);
+        let reads = d.field_reads();
+        assert!(reads > 100 && reads < 700, "글자 수(5000)가 아니라 시간에 비례해야 한다: {reads}");
+    }
+
+    #[test]
+    fn a_slow_field_read_backs_off_so_typing_is_not_dominated_by_it() {
+        // 칸 읽기 한 번이 800ms 라면 글자마다 읽는 것은 5,000자 × 0.8s ≈ 67분이다. 간격이 4배로 늘어 오버헤드는 약 20%.
+        let d = FakeDriver::new(script(r#""fields":[{"at":0,"id":"f1"}],"field_cost_ms":800"#));
+        let b = batch(json!([{ "action": "type", "text": "x".repeat(1000), "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert!(d.now_ms() < 40_000, "1000자가 가짜 시계로 {}ms — 칸 읽기가 지배한다", d.now_ms());
+        assert!(d.field_reads() < 30, "{}", d.field_reads());
+    }
+
+    #[test]
+    fn a_plain_batch_runs_to_the_end() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "type", "text": "hi", "effect": "none" },
+            { "action": "press", "text": "tab", "effect": "none" },
+            { "action": "scroll", "dy": 300, "effect": "none" },
+            { "action": "wait", "seconds": 0.2, "effect": "none" }
+        ]));
+        let r = go(&d, &b);
+        // 칸을 읽을 수 없는 대본이라 그 사실만 안내로 남는다.
+        assert_eq!(r, RunReport { ran: 5, of: 5, stopped: None, notes: vec![FIELD_UNVERIFIED_NOTE.to_string()] });
+        assert_eq!(clicks(&d), 1);
+        assert_eq!(types(&d).len(), 2);
+    }
+
+    #[test]
+    fn cancel_before_first_step_sends_nothing() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        let binding = bind(&b, &d).unwrap();
+        let r = run(&b, &binding, 0, &d, &|| true);
+        assert_eq!(r.stopped, Some(Stop::Cancelled));
+        assert_eq!(r.ran, 0);
+        assert_eq!(d.input_calls(), 0);
+    }
+
+    #[test]
+    fn cancel_between_characters_stops_typing() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([{ "action": "type", "text": "abcd", "effect": "none" }]));
+        let binding = bind(&b, &d).unwrap();
+        // 세 번째 글자 앞(시각 30ms)에서 중지
+        let r = run(&b, &binding, 0, &d, &|| d.now_ms() >= 30);
+        assert_eq!(r.stopped, Some(Stop::Cancelled));
+        assert_eq!(types(&d).len(), 2);
+    }
+
+    #[test]
+    fn user_key_mid_typing_stops() {
+        let d = FakeDriver::new(script(r#""user":[{"at_ms":20,"kind":"key","vk":65}]"#));
+        let b = batch(json!([{ "action": "type", "text": "abcd", "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, Some(Stop::UserTookOver));
+        assert_eq!(types(&d).len(), 2);
+    }
+
+    #[test]
+    fn display_change_stops() {
+        let d = FakeDriver::new(script(r#""display_after":[{"at_ms":10,"primary":[0,0,800,600]}]"#));
+        let b = batch(json!([
+            { "action": "move", "x": 700, "y": 200, "effect": "none" },
+            { "action": "move", "x": 710, "y": 210, "effect": "none" }
+        ]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, Some(Stop::DisplayChanged));
+        assert_eq!(r.ran, 1);
+    }
+
+    #[test]
+    fn click_target_changed_stops_before_click() {
+        // bind 가 A 를 찍고, 클릭 직전 재확인이 B 를 본다.
+        let d = FakeDriver::new(script(r#""frames":[{"color":[1,1,1]},{"color":[9,9,9]}]"#));
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, Some(Stop::TargetChanged));
+        assert_eq!(clicks(&d), 0);
+        assert_eq!(d.count(|c| matches!(c, FakeCall::Move { .. })), 0, "화면이 달라졌으면 포인터도 옮기지 않는다(비교는 이동 전에 한다)");
+    }
+
+    #[test]
+    fn a_blinking_patch_is_compared_again_until_it_matches() {
+        // 캐럿이 깜박이듯 기록(A)과 다른 화면(B)이 한 번 보이고 곧 A 로 돌아온다.
+        let d = FakeDriver::new(script(r#""frames":[{"color":[1,1,1]},{"color":[9,9,9]},{"color":[1,1,1]}]"#));
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert_eq!(clicks(&d), 1);
+    }
+
+    #[test]
+    fn a_patch_that_never_matches_stops_after_the_retry_window() {
+        let d = FakeDriver::new(script(r#""frames":[{"color":[1,1,1]},{"color":[9,9,9]}]"#));
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        let start = d.now_ms();
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, Some(Stop::TargetChanged));
+        assert!(d.now_ms() - start >= PATCH_RETRY_MS, "다시 시도하는 시간을 채운 뒤에 멈춘다");
+        assert_eq!(clicks(&d), 0);
+    }
+
+    #[test]
+    fn later_click_needs_new_approval() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "click", "x": 800, "y": 300, "effect": "none" }
+        ]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, Some(Stop::NeedsApproval { from: 1 }));
+        assert_eq!(r.ran, 1);
+        assert_eq!(clicks(&d), 1);
+    }
+
+    #[test]
+    fn a_reapproved_click_runs_against_its_own_fresh_binding() {
+        use crate::desktop::guard::bind_from;
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "click", "x": 800, "y": 300, "effect": "none" }
+        ]));
+        let fresh = bind_from(&b, &d, 1).unwrap();
+        let r = run(&b, &fresh, 1, &d, &|| false);
+        assert_eq!(r, RunReport { ran: 2, of: 2, stopped: None, notes: vec![] });
+        assert_eq!(clicks(&d), 1, "두 번째 클릭만 나갔다");
+    }
+
+    #[test]
+    fn keys_go_only_to_bound_window() {
+        // 20ms 부터 앞 창이 터미널(4)로 바뀌어 머문다.
+        let mut s = script("");
+        s.foreground = serde_json::from_str(r#"[{"at":0,"value":2},{"at":20,"value":4}]"#).unwrap();
+        let d = FakeDriver::new(s);
+        let b = batch(json!([{ "action": "type", "text": "abcdef", "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, Some(Stop::TargetChanged));
+        assert!(types(&d).len() < 6);
+    }
+
+    #[test]
+    fn brief_foreground_gap_is_tolerated() {
+        // 30ms~130ms 동안 앞 창이 없다가 돌아온다 (400ms 유예 안).
+        let mut s = script("");
+        s.foreground = serde_json::from_str(r#"[{"at":0,"value":2},{"at":30,"value":0},{"at":130,"value":2}]"#).unwrap();
+        let d = FakeDriver::new(s);
+        let b = batch(json!([{ "action": "type", "text": "abcdefgh", "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert_eq!(types(&d).len(), 8);
+    }
+
+    #[test]
+    fn a_long_foreground_gap_stops() {
+        let mut s = script("");
+        s.foreground = serde_json::from_str(r#"[{"at":0,"value":2},{"at":30,"value":0},{"at":1000,"value":2}]"#).unwrap();
+        let d = FakeDriver::new(s);
+        let b = batch(json!([{ "action": "type", "text": "abcdefgh", "effect": "none" }]));
+        assert_eq!(go(&d, &b).stopped, Some(Stop::TargetChanged));
+    }
+
+    #[test]
+    fn focus_none_must_stay_none() {
+        let mut s = script("");
+        s.focus = serde_json::from_str(r#"[{"at":50,"value":22}]"#).unwrap();
+        let d = FakeDriver::new(s);
+        let b = batch(json!([{ "action": "type", "text": "abcdef", "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, Some(Stop::TargetChanged));
+    }
+
+    #[test]
+    fn chord_releases_in_reverse_on_success() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([{ "action": "press", "text": "primary+shift+s", "effect": "none" }]));
+        assert_eq!(go(&d, &b).stopped, None);
+        let keys: Vec<(bool, u16)> = d
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                FakeCall::KeyDown { key } => Some((true, key.vk)),
+                FakeCall::KeyUp { key } => Some((false, key.vk)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, vec![(true, 0x11), (true, 0x10), (true, 0x53), (false, 0x53), (false, 0x10), (false, 0x11)]);
+    }
+
+    #[test]
+    fn chord_releases_pressed_keys_on_failure() {
+        let d = FakeDriver::new(script(r#""fail_key_down_at":2"#));
+        let b = batch(json!([{ "action": "press", "text": "primary+shift+s", "effect": "none" }]));
+        let r = go(&d, &b);
+        assert!(matches!(r.stopped, Some(Stop::Os(_))));
+        let ups: Vec<u16> = d.calls().into_iter().filter_map(|c| if let FakeCall::KeyUp { key } = c { Some(key.vk) } else { None }).collect();
+        assert_eq!(ups, vec![0x10, 0x11], "누른 둘만, 역순");
+    }
+
+    #[test]
+    fn no_retry_after_send_failure() {
+        // 이동은 통과하고 클릭만 막힌다 — 클릭은 정확히 한 번 시도되고 멈춘다.
+        let d = FakeDriver::new(script(r#""fail_click":true"#));
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        let r = go(&d, &b);
+        assert!(matches!(r.stopped, Some(Stop::Os(ref m)) if m.contains("administrator")), "{r:?}");
+        assert_eq!(clicks(&d), 1);
+        assert_eq!(r.ran, 0);
+    }
+
+    #[test]
+    fn a_blocked_mouse_move_stops_without_clicking() {
+        let d = FakeDriver::new(script(r#""fail_send":true"#));
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        let r = go(&d, &b);
+        assert!(matches!(r.stopped, Some(Stop::Os(_))), "{r:?}");
+        assert_eq!(clicks(&d), 0);
+        assert_eq!(d.count(|c| matches!(c, FakeCall::Move { .. })), 1, "실패한 이동을 되풀이하지 않는다");
+    }
+
+    #[test]
+    fn elevated_window_stops_before_click() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 800, "effect": "none" }]));
+        // bind 가 이미 거부한다 — 입력은 0.
+        assert_eq!(bind(&b, &d), Err(Stop::ElevatedWindow));
+        assert_eq!(d.input_calls(), 0);
+    }
+
+    #[test]
+    fn a_window_with_unknown_integrity_is_not_blocked_but_the_result_says_so() {
+        // 일반 앱은 모두 권한 수준이 읽힌다. 못 읽은(보호 프로세스 등) 창은 정상 앱을 막지 않으려 통과시키되 결과에 알린다.
+        let mut s = script("");
+        s.windows[1].integrity = "unknown".into();
+        let d = FakeDriver::new(s);
+        let b = batch(json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "scroll", "dy": 3, "effect": "none" },
+            { "action": "scroll", "dy": 3, "effect": "none" }
+        ]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert_eq!(r.notes.iter().filter(|n| n.as_str() == INTEGRITY_UNKNOWN_NOTE).count(), 1, "한 번만 알린다: {:?}", r.notes);
+        // 읽힌 일반 창에서는 안내가 없다.
+        let d = FakeDriver::new(script(""));
+        let r = go(&d, &batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }])));
+        assert!(!r.notes.iter().any(|n| n == INTEGRITY_UNKNOWN_NOTE), "{:?}", r.notes);
+    }
+
+    #[test]
+    fn own_window_click_is_refused() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([{ "action": "click", "x": 100, "y": 100, "effect": "none" }]));
+        assert_eq!(bind(&b, &d), Err(Stop::OwnWindow));
+        assert_eq!(d.input_calls(), 0);
+    }
+
+    #[test]
+    fn a_window_that_turns_elevated_after_bind_still_stops_the_click() {
+        // 승인 뒤 같은 자리에 관리자 창이 뜬 경우 — 실행기가 입력 전에 다시 본다.
+        let calm = FakeDriver::new(script(""));
+        let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
+        let binding = bind(&b, &calm).unwrap();
+        let mut s = script("");
+        s.windows[1].integrity = "higher".into();
+        let d = FakeDriver::new(s);
+        let r = run(&b, &binding, 0, &d, &|| false);
+        assert_eq!(r.stopped, Some(Stop::ElevatedWindow));
+        assert_eq!(d.input_calls(), 0);
+    }
+
+    #[test]
+    fn open_waits_for_expected_app() {
+        // 열기 전 앞 창은 터미널(4) — 300ms 뒤 메모장이 앞으로 온다.
+        let mut s = script(r#""open_brings":{"exe":"notepad.exe","after_ms":300},"open_expect":["notepad.exe"]"#);
+        s.foreground = serde_json::from_str(r#"[{"at":0,"value":4}]"#).unwrap();
+        let d = FakeDriver::new(s);
+        let b = batch(json!([{ "action": "open", "text": "notepad", "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert_eq!(d.count(|c| matches!(c, FakeCall::Open { .. })), 1);
+        assert!(r.notes.is_empty());
+        assert!(d.now_ms() >= 300);
+    }
+
+    #[test]
+    fn open_other_app_in_front_stops() {
+        // 열기 전 앞 창은 터미널(4). 기대는 메모장인데 관리자 아닌 다른 프로그램(admin.exe 대신 notepad 아님)이 500ms 앞에 선다.
+        let mut s = script(r#""open_brings":{"exe":"admin.exe","after_ms":10},"open_expect":["notepad.exe"]"#);
+        s.foreground = serde_json::from_str(r#"[{"at":0,"value":4}]"#).unwrap();
+        let d = FakeDriver::new(s);
+        let b = batch(json!([{ "action": "open", "text": "notepad", "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, Some(Stop::TargetChanged));
+    }
+
+    #[test]
+    fn open_without_an_expected_program_says_it_could_not_verify() {
+        let d = FakeDriver::new(script(""));
+        let r = go(&d, &batch(json!([{ "action": "open", "text": "notepad", "effect": "none" }])));
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert_eq!(r.notes, vec![OPEN_UNVERIFIED_NOTE.to_string()]);
+    }
+
+    #[test]
+    fn open_that_never_arrives_continues_with_a_note() {
+        let mut s = script(r#""open_expect":["notepad.exe"]"#);
+        s.foreground = serde_json::from_str(r#"[{"at":0,"value":4}]"#).unwrap();
+        let d = FakeDriver::new(s);
+        let b = batch(json!([{ "action": "open", "text": "notepad", "effect": "none" }]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None);
+        assert_eq!(r.notes.len(), 1);
+    }
+
+    #[test]
+    fn crlf_types_one_enter() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([{ "action": "type", "text": "a\r\nb", "effect": "none" }]));
+        assert_eq!(go(&d, &b).stopped, None);
+        assert_eq!(types(&d), vec![TypeUnit::Units(vec![0x61]), TypeUnit::Enter, TypeUnit::Units(vec![0x62])]);
+    }
+
+    #[test]
+    fn surrogate_pair_is_one_type_call() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([{ "action": "type", "text": "😀", "effect": "none" }]));
+        assert_eq!(go(&d, &b).stopped, None);
+        assert_eq!(types(&d), vec![TypeUnit::Units(vec![0xD83D, 0xDE00])]);
+    }
+
+    #[test]
+    fn keys_after_a_click_never_go_to_an_own_window_in_front() {
+        // 클릭 뒤에도 앞 창이 자기 창(1)이면 입력이 나가면 안 된다 — 키 대상 확정 때 OwnWindow.
+        let mut s = script("");
+        s.foreground = serde_json::from_str(r#"[{"at":0,"value":1}]"#).unwrap();
+        let d = FakeDriver::new(s);
+        let b = batch(json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "type", "text": "x", "effect": "none" }
+        ]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, Some(Stop::OwnWindow));
+        assert_eq!(types(&d).len(), 0);
+        assert_eq!(clicks(&d), 1);
+    }
+
+    #[test]
+    fn keys_after_a_click_follow_the_window_that_comes_to_the_front() {
+        // 클릭 전 앞 창은 자기 창(1) — 클릭 뒤 메모장(2)이 앞에 온다. 키 대상은 클릭 뒤 앞 창이다.
+        let mut s = script("");
+        s.foreground = serde_json::from_str(r#"[{"at":0,"value":1},{"at":5,"value":2}]"#).unwrap();
+        let d = FakeDriver::new(s);
+        let b = batch(json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "type", "text": "xy", "effect": "none" }
+        ]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert_eq!(types(&d).len(), 2);
+    }
+
+    #[test]
+    fn positionless_scroll_after_a_click_scrolls_where_the_click_left_the_pointer() {
+        let d = FakeDriver::new(script(""));
+        let b = batch(json!([
+            { "action": "click", "x": 700, "y": 200, "effect": "none" },
+            { "action": "scroll", "dy": 120, "effect": "none" }
+        ]));
+        let r = go(&d, &b);
+        assert_eq!(r.stopped, None, "{r:?}");
+        assert_eq!(d.count(|c| matches!(c, FakeCall::Wheel { delta: -144 })), 1);
+    }
+
+    #[test]
+    fn positionless_scroll_requires_the_approved_cursor_position() {
+        let mut s = script("");
+        s.cursor = [700, 200];
+        let calm = FakeDriver::new(s.clone());
+        let b = batch(json!([{ "action": "scroll", "dy": 300, "effect": "none" }]));
+        let binding = bind(&b, &calm).unwrap();
+        // 승인 뒤 사용자가 커서를 옮겼다.
+        let mut moved = s;
+        moved.cursor = [720, 220];
+        let d = FakeDriver::new(moved);
+        let r = run(&b, &binding, 0, &d, &|| false);
+        assert_eq!(r.stopped, Some(Stop::UserTookOver));
+        assert_eq!(d.input_calls(), 0);
+        let ok = run(&b, &binding, 0, &calm, &|| false);
+        assert_eq!(ok.stopped, None);
+        assert_eq!(calm.count(|c| matches!(c, FakeCall::Wheel { delta: -360 })), 1);
+    }
+
+    #[test]
+    fn wheel_delta_flips_the_sign_and_never_rounds_to_zero() {
+        assert_eq!(wheel_delta(300), -360);
+        assert_eq!(wheel_delta(-300), 360);
+        assert_eq!(wheel_delta(1), -1);
+        assert_eq!(wheel_delta(-1), 1);
+        assert_eq!(wheel_delta(3000), -3600);
+    }
+
+    fn frame(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> Frame {
+        let mut bgra = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let [r, g, b] = f(x, y);
+                bgra.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+        Frame { width: w, height: h, bgra }
+    }
+
+    #[test]
+    fn same_frame_is_unchanged() {
+        let a = frame(256, 128, |_, _| [30, 40, 50]);
+        let b = frame(256, 128, |_, _| [30, 40, 50]);
+        assert!(!screen_changed(&a, &b));
+    }
+
+    #[test]
+    fn caret_blink_is_unchanged() {
+        let a = frame(512, 256, |_, _| [240, 240, 240]);
+        let b = frame(512, 256, |x, y| if (100..103).contains(&x) && (100..112).contains(&y) { [0, 0, 0] } else { [240, 240, 240] });
+        assert!(!screen_changed(&a, &b));
+    }
+
+    #[test]
+    fn menu_open_is_changed() {
+        let a = frame(512, 256, |_, _| [240, 240, 240]);
+        let b = frame(512, 256, |x, y| if x < 160 && y < 160 { [20, 20, 20] } else { [240, 240, 240] });
+        assert!(screen_changed(&a, &b));
+    }
+
+    #[test]
+    fn different_sizes_count_as_changed() {
+        assert!(screen_changed(&frame(10, 10, |_, _| [0, 0, 0]), &frame(20, 10, |_, _| [0, 0, 0])));
+    }
+}

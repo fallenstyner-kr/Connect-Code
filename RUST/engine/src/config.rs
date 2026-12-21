@@ -805,6 +805,8 @@ impl Settings {
                     "memory", "cowork", "secondBrain", "vision", "interactiveControlTimeoutMs",
                     "sessions", "optional", "connectCode", "desktopUi", "promptLibrary",
                     "compatibility", "agents", "brainPath", "logging", "run", "undo", "theme", "ui",
+                    // plan_skydive: 데스크톱 제어 설정과, 그 도구가 읽는 이미지 전송 정책.
+                    "desktop", "visionInput",
                 ];
                 if warn_unknown {
                     if let Some(obj) = json.as_object() {
