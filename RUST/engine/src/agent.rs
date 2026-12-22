@@ -266,6 +266,48 @@ fn attach_turn_reminders_to_user_prompt(effective_prompt: &str, reminders: &[Str
     format!("<system-reminder>\n{body}\n</system-reminder>\n\n{effective_prompt}")
 }
 
+/// 모델에 실을 도구 목록을 창에 맞춘다. 창이 작거나 도구가 창의 45% 를 넘으면 경량 목록으로, 그보다 넉넉해도
+/// MCP·플러그인 도구만으로 창의 `toolSearch.autoThresholdPercent`(10)% 를 넘으면 그것들만 `tool_search` 뒤로
+/// 미룬다(plan2 P2-4). 이미 찾은 도구(`unlocked`)는 계속 싣는다.
+fn fit_tool_schemas(
+    mut defs: Vec<Value>,
+    external: &std::collections::HashSet<&str>,
+    unlocked: impl Fn(&str) -> bool,
+    settings: &Settings,
+    window: u32,
+    visibility: tools::VisibilityMode,
+) -> (Vec<Value>, u64) {
+    let name_of = |d: &Value| d["function"]["name"].as_str().unwrap_or("").to_string();
+    let tokens = crate::compact::estimate_tools_tokens(&defs);
+    if window <= 16_384 || tokens > u64::from(window) * 45 / 100 {
+        let full_catalog = std::mem::replace(&mut defs, tools::visible_definitions_compact(visibility));
+        defs.push(tools::tool_search_definition());
+        let have: std::collections::HashSet<String> = defs.iter().map(name_of).collect();
+        defs.extend(full_catalog.into_iter().filter(|d| unlocked(&name_of(d)) && !have.contains(&name_of(d))));
+        let tokens = crate::compact::estimate_tools_tokens(&defs);
+        return (defs, tokens);
+    }
+    let mode = settings.raw_str("toolSearch.enabled").unwrap_or("auto");
+    let is_hidden = |d: &Value| external.contains(name_of(d).as_str()) && !unlocked(&name_of(d));
+    let hidden: Vec<Value> = defs.iter().filter(|d| is_hidden(d)).cloned().collect();
+    // 넘침 판정은 찾은 것까지 포함해서 — 하나를 찾았다고 나머지가 도로 실리면 안 된다.
+    let all_external: Vec<Value> = defs.iter().filter(|d| external.contains(name_of(d).as_str())).cloned().collect();
+    let percent = settings.raw_u64("toolSearch.autoThresholdPercent", 10).clamp(1, 100);
+    let over = crate::compact::estimate_tools_tokens(&all_external) > u64::from(window) * percent / 100;
+    if hidden.is_empty() || mode == "never" || !(mode == "always" || over) {
+        return (defs, tokens);
+    }
+    defs.retain(|d| !is_hidden(d));
+    // 이름을 적어 두지 않으면 모델은 그런 도구가 있는지 모른다.
+    let names: Vec<String> = hidden.iter().map(name_of).collect();
+    let mut search = tools::tool_search_definition();
+    let description = format!("{} Hidden external tools: {}.", search["function"]["description"].as_str().unwrap_or(""), names.join(", "));
+    search["function"]["description"] = json!(description);
+    defs.push(search);
+    let tokens = crate::compact::estimate_tools_tokens(&defs);
+    (defs, tokens)
+}
+
 /// plan2 P2-15 — 대화 도중에는 `history[0]` 를 덮어쓰지 않는다(서버의 대화 캐시가 통째로 버려진다).
 /// 바뀐 문단만 다음 user 메시지의 `<system-reminder>` 로 알린다. `before` 는 모델이 지금 알고 있는 글.
 fn system_prompt_delta(before: &str, after: &str) -> Option<String> {
@@ -2238,41 +2280,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 names_digest(unlocked_tools.iter().cloned()),
                 desktop_defs.len(),
             );
-            let (tools_schema, tools_tokens) = if let Some((ref k, ref defs, toks)) = cached_tools_entry {
-                if *k == schema_cache_key {
-                    (defs.clone(), toks)
-                } else {
-                    let mut defs = tools::visible_definitions_for_workspace(visibility, &settings.raw, &cwd);
-                    defs.extend(desktop_defs.iter().cloned());
-                    defs.extend(mcp_defs.iter().cloned());
-                    defs.extend(plugin_defs.iter().cloned());
-                    defs.extend(skill_defs.iter().cloned());
-                    if let Some(ref sub_tool) = auto_routing_tool_def {
-                        defs.push(sub_tool.clone());
-                    }
-                    let mut toks = crate::compact::estimate_tools_tokens(&defs);
-                    if effective_window <= 16_384 || toks > ((effective_window as u64) * 45) / 100 {
-                        let full_catalog = defs.clone();
-                        defs = tools::visible_definitions_compact(visibility);
-                        defs.push(tools::tool_search_definition());
-                        if !unlocked_tools.is_empty() {
-                            let have: std::collections::HashSet<String> = defs
-                                .iter()
-                                .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
-                                .collect();
-                            for def in &full_catalog {
-                                let name = def["function"]["name"].as_str().unwrap_or("");
-                                if unlocked_tools.contains(name) && !have.contains(name) {
-                                    defs.push(def.clone());
-                                }
-                            }
-                        }
-                        toks = crate::compact::estimate_tools_tokens(&defs);
-                    }
-                    cached_tools_entry = Some((schema_cache_key, defs.clone(), toks));
-                    (defs, toks)
-                }
-            } else {
+            let cached = cached_tools_entry.as_ref().filter(|(k, _, _)| *k == schema_cache_key).map(|(_, defs, toks)| (defs.clone(), *toks));
+            let (tools_schema, tools_tokens) = cached.unwrap_or_else(|| {
                 let mut defs = tools::visible_definitions_for_workspace(visibility, &settings.raw, &cwd);
                 defs.extend(desktop_defs.iter().cloned());
                 defs.extend(mcp_defs.iter().cloned());
@@ -2281,28 +2290,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 if let Some(ref sub_tool) = auto_routing_tool_def {
                     defs.push(sub_tool.clone());
                 }
-                let mut toks = crate::compact::estimate_tools_tokens(&defs);
-                if effective_window <= 16_384 || toks > ((effective_window as u64) * 45) / 100 {
-                    let full_catalog = defs.clone();
-                    defs = tools::visible_definitions_compact(visibility);
-                    defs.push(tools::tool_search_definition());
-                    if !unlocked_tools.is_empty() {
-                        let have: std::collections::HashSet<String> = defs
-                            .iter()
-                            .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
-                            .collect();
-                        for def in &full_catalog {
-                            let name = def["function"]["name"].as_str().unwrap_or("");
-                            if unlocked_tools.contains(name) && !have.contains(name) {
-                                defs.push(def.clone());
-                            }
-                        }
-                    }
-                    toks = crate::compact::estimate_tools_tokens(&defs);
-                }
+                let external: std::collections::HashSet<&str> =
+                    mcp_defs.iter().chain(plugin_defs.iter()).filter_map(|d| d["function"]["name"].as_str()).collect();
+                let (defs, toks) = fit_tool_schemas(defs, &external, |name| unlocked_tools.contains(name), &settings, effective_window, visibility);
                 cached_tools_entry = Some((schema_cache_key, defs.clone(), toks));
                 (defs, toks)
-            };
+            });
             let sys_cnt = leading_system_count(&history);
             let max_sys_tokens = ((effective_window as u64) * 35) / 100;
             // plan/03 §3.1: 시스템 프롬프트 상한 절단은 대화 첫 턴 진입 시(또는 시스템 자체가
@@ -17741,6 +17734,22 @@ mod desktop_tool_tests {
         let DesktopRun::Done(outcome) = run else { panic!("aborted") };
         assert!(!outcome.ok && outcome.images.is_empty(), "{}", outcome.message);
         assert!(!fx.dir.join("fake.json.calls.jsonl").exists());
+    }
+
+    #[test]
+    fn bulky_external_tools_move_behind_tool_search() {
+        let def = |name: &str, size: usize| json!({ "type": "function", "function": { "name": name, "description": "d".repeat(size), "parameters": {} } });
+        let external: std::collections::HashSet<&str> = ["mcp_a", "mcp_b"].into_iter().collect();
+        let defs = vec![def("read_file", 100), def("mcp_a", 40_000), def("mcp_b", 40_000)];
+        let mut settings = Settings::default();
+        let fit = |settings: &Settings, unlocked: &str| {
+            let (defs, _) = fit_tool_schemas(defs.clone(), &external, |n| n == unlocked, settings, 128_000, tools::VisibilityMode::Full);
+            defs.iter().map(|d| d["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(fit(&settings, ""), ["read_file", "tool_search"]);
+        assert_eq!(fit(&settings, "mcp_b"), ["read_file", "mcp_b", "tool_search"]);
+        settings.raw = json!({ "toolSearch": { "enabled": "never" } });
+        assert_eq!(fit(&settings, ""), ["read_file", "mcp_a", "mcp_b"]);
     }
 
     #[test]

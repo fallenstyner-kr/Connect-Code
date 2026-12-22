@@ -1,9 +1,11 @@
-//! WIC 로 화면을 JPEG 로 바꾼다(P4-10). 메모리 안에서만 — 파일을 만들지 않는다.
-use windows::core::PWSTR;
+//! WIC 로 화면을 JPEG 로 바꾸고(P4-10), 첨부 이미지를 읽는다(plan2 P2-25). 메모리 안에서만 — 파일을 만들지 않는다.
+use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, IWICBitmapFrameEncode,
-    IWICImagingFactory, WICBitmapEncoderNoCache,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
+    IWICBitmapFrameEncode, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
+    WICBitmapPaletteTypeCustom, WICBitmapTransformRotate180, WICBitmapTransformRotate270, WICBitmapTransformRotate90,
+    WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, IPropertyBag2, PROPBAG2};
 use windows::Win32::System::Com::{
@@ -20,6 +22,54 @@ pub fn jpeg(width: u32, height: u32, rgb: &[u8], quality: f32) -> windows::core:
         unsafe { CoUninitialize() };
     }
     encoded
+}
+
+/// 이미지 파일 바이트를 BGRA 로 — 투명한 곳은 흰 바탕에 얹는다(JPEG 에는 알파가 없다).
+/// `turns` 는 시계 방향 90° 회전 횟수. 5천만 화소를 넘으면 `None`(압축 폭탄).
+pub fn decode(bytes: &[u8], turns: u8) -> Option<(u32, u32, Vec<u8>)> {
+    let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let decoded = unsafe { decode_pixels(bytes, turns) };
+    if initialized {
+        unsafe { CoUninitialize() };
+    }
+    decoded.ok().flatten()
+}
+
+/// # Safety
+/// COM 이 열린 스레드에서 부른다.
+unsafe fn decode_pixels(bytes: &[u8], turns: u8) -> windows::core::Result<Option<(u32, u32, Vec<u8>)>> {
+    let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+    let stream = factory.CreateStream()?;
+    stream.InitializeFromMemory(bytes)?;
+    let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+    let frame = decoder.GetFrame(0)?;
+    let (mut width, mut height) = (0u32, 0u32);
+    frame.GetSize(&mut width, &mut height)?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 50_000_000 {
+        return Ok(None);
+    }
+    let converter = factory.CreateFormatConverter()?;
+    converter.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+    let mut source: IWICBitmapSource = converter.cast()?;
+    if turns % 4 != 0 {
+        let rotator = factory.CreateBitmapFlipRotator()?;
+        let turn = [WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270][usize::from(turns % 4 - 1)];
+        rotator.Initialize(&source, turn)?;
+        source = rotator.cast()?;
+        source.GetSize(&mut width, &mut height)?;
+    }
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    source.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+    for px in pixels.chunks_exact_mut(4) {
+        let alpha = u32::from(px[3]);
+        if alpha < 255 {
+            for channel in &mut px[..3] {
+                *channel = ((u32::from(*channel) * alpha + 255 * (255 - alpha)) / 255) as u8;
+            }
+            px[3] = 255;
+        }
+    }
+    Ok(Some((width, height, pixels)))
 }
 
 /// # Safety

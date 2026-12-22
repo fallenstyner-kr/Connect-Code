@@ -5269,9 +5269,15 @@ async fn delegate_run_with_meta_async(
                 let cancelled = cancel_rx.clone();
                 // `oracle` 은 카탈로그가 "읽기 전용 고문" 으로 알리는 에이전트다 — 파일 쓰기·셸을 주지 않는다.
                 let mut read_only = None;
-                if matches!(agent, "oracle" | "readonly-advisor") {
+                let explore = matches!(agent, "explore" | "explore-high");
+                if explore || matches!(agent, "oracle" | "readonly-advisor") {
                     let mut s = st.clone();
                     s.permission_mode = PermissionMode::ReadOnly;
+                    // plan2 P2-20: 가벼운 탐색은 추론을 낮춰 빠르게 돌린다(`subagents.slimExplore`).
+                    if agent == "explore" && st.raw_bool("subagents.slimExplore", true) {
+                        s.think = "low".into();
+                        s.reasoning_effort = Some("low".into());
+                    }
                     read_only = Some(s);
                 }
                 let st = read_only.as_ref().unwrap_or(st);

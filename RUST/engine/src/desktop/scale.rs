@@ -67,6 +67,69 @@ pub fn encode(frame: &Frame, max_edge: u32, quality: Option<f32>) -> Result<(&'s
     to_png(frame, max_edge).map(|(png, w, h)| ("image/png", png, w, h))
 }
 
+/// plan2 P2-25: 첨부 이미지의 긴 변 한도와 크기 목표. 이 안이면 원본을 그대로 보낸다.
+const ATTACH_MAX_EDGE: u32 = 1_568;
+const ATTACH_MAX_BYTES: usize = 1_500_000;
+
+/// 큰 첨부 이미지를 줄인 JPEG — 줄일 필요가 없거나, 읽지 못하면 `None`(원본 사용). 화소가 한도 안이면
+/// 바이트가 줄어들 때만 바꾼다(화소가 넘으면 비전 토큰이 문제라 크기와 무관하게 줄인다).
+/// Windows 밖에서는 항상 `None`.
+pub fn shrink_for_model(bytes: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        // 다시 인코딩하면 EXIF 가 사라진다 — 방향 표지는 미리 돌리고, 뒤집힌 방향은 손대지 않는다.
+        let turns = match exif_orientation(bytes) {
+            0 | 1 => 0,
+            3 => 2,
+            6 => 1,
+            8 => 3,
+            _ => return None,
+        };
+        let wide = crate::image_sniff::sniff(bytes).is_some_and(|m| m.width.max(m.height) > ATTACH_MAX_EDGE);
+        if !wide && bytes.len() <= ATTACH_MAX_BYTES {
+            return None;
+        }
+        let (width, height, bgra) = super::windows::wic::decode(bytes, turns)?;
+        let (w, h, rgb) = downscale_to_rgb(&Frame { width, height, bgra }, ATTACH_MAX_EDGE);
+        let mut jpeg = super::windows::wic::jpeg(w, h, &rgb, 0.8).ok()?;
+        if jpeg.len() > ATTACH_MAX_BYTES {
+            jpeg = super::windows::wic::jpeg(w, h, &rgb, 0.6).ok()?;
+        }
+        (wide || jpeg.len() < bytes.len()).then_some(jpeg)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// JPEG 의 EXIF 방향값(1~8). JPEG 가 아니거나 표지가 없으면 0.
+fn exif_orientation(bytes: &[u8]) -> u16 {
+    let Some(at) = bytes.get(..bytes.len().min(65_536)).and_then(|head| head.windows(6).position(|w| w == b"Exif\0\0")) else {
+        return 0;
+    };
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return 0;
+    }
+    let tiff = &bytes[at + 6..];
+    let little = tiff.starts_with(b"II");
+    let u16_at = |i: usize| tiff.get(i..i + 2).map(|b| if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
+    let u32_at = |i: usize| {
+        tiff.get(i..i + 4).map(|b| {
+            let raw = [b[0], b[1], b[2], b[3]];
+            if little { u32::from_le_bytes(raw) } else { u32::from_be_bytes(raw) }
+        })
+    };
+    let Some(ifd) = u32_at(4).map(|v| v as usize) else { return 0 };
+    let count = u16_at(ifd).unwrap_or(0).min(64);
+    (0..usize::from(count))
+        .map(|n| ifd + 2 + n * 12)
+        .find(|&entry| u16_at(entry) == Some(0x0112))
+        .and_then(|entry| u16_at(entry + 8))
+        .unwrap_or(0)
+}
+
 /// 프레임 → PNG(축소 포함). 반환: (png 바이트, 너비, 높이).
 pub fn to_png(frame: &Frame, max_edge: u32) -> Result<(Vec<u8>, u32, u32), DesktopError> {
     if frame.width == 0 || frame.height == 0 || frame.bgra.len() != frame.width as usize * frame.height as usize * 4 {
@@ -196,5 +259,25 @@ mod tests {
         assert!(mask_rects(&mut f, (100, 50), &[Rect { x: 101, y: 51, width: 1, height: 1 }]));
         assert_eq!(&f.bgra[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4], &[0, 0, 0, 255]);
         assert_eq!(&f.bgra[0..4], &[9, 9, 9, 255]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_large_attachment_is_shrunk_and_a_small_one_is_left_alone() {
+        let (png, _, _) = to_png(&solid(2000, 1000, [10, 200, 30, 255]), 4096).unwrap();
+        let meta = crate::image_sniff::sniff(&shrink_for_model(&png).expect("too wide")).unwrap();
+        assert_eq!((meta.mime, meta.width, meta.height), ("image/jpeg", 1568, 784));
+        let (small, _, _) = to_png(&solid(40, 20, [1, 2, 3, 255]), 4096).unwrap();
+        assert!(shrink_for_model(&small).is_none());
+    }
+
+    #[test]
+    fn the_exif_orientation_is_read_from_either_byte_order() {
+        let jpeg = |tiff: &[u8]| [&[0xFF, 0xD8, 0xFF, 0xE1, 0, 40][..], b"Exif\0\0", tiff].concat();
+        let little = jpeg(&[b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+        let big = jpeg(&[b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 8, 0, 0]);
+        assert_eq!((exif_orientation(&little), exif_orientation(&big)), (6, 8));
+        assert_eq!(exif_orientation(&jpeg(b"II")), 0);
+        assert_eq!(exif_orientation(b"\x89PNG"), 0);
     }
 }

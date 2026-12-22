@@ -2661,6 +2661,8 @@ const VISION_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 struct VisionCacheEntry {
     key: (std::path::PathBuf, u128, u64),
+    /// plan2 P2-25: 줄여서 JPEG 로 다시 만든 항목.
+    shrunk: bool,
     b64: std::sync::Arc<String>,
 }
 
@@ -2670,7 +2672,7 @@ fn vision_b64_cache() -> &'static std::sync::Mutex<Vec<VisionCacheEntry>> {
     CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-fn read_image_base64_cached(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<String> {
+fn read_image_base64_cached(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<(bool, String)> {
     use base64::Engine as _;
     let mtime = meta
         .modified()
@@ -2682,24 +2684,26 @@ fn read_image_base64_cached(path: &std::path::Path, meta: &std::fs::Metadata) ->
     if let Ok(mut guard) = vision_b64_cache().lock() {
         if let Some(pos) = guard.iter().position(|e| e.key == key) {
             let hit = guard.remove(pos);
-            let out = (*hit.b64).clone();
+            let out = (hit.shrunk, (*hit.b64).clone());
             guard.push(hit);
             return Some(out);
         }
     }
     let bytes = std::fs::read(path).ok()?;
-    let encoded = std::sync::Arc::new(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    let smaller = crate::desktop::scale::shrink_for_model(&bytes);
+    let shrunk = smaller.is_some();
+    let encoded = std::sync::Arc::new(base64::engine::general_purpose::STANDARD.encode(smaller.unwrap_or(bytes)));
     let out = (*encoded).clone();
     if let Ok(mut guard) = vision_b64_cache().lock() {
         guard.retain(|e| e.key.0 != key.0);
-        guard.push(VisionCacheEntry { key, b64: encoded });
+        guard.push(VisionCacheEntry { key, shrunk, b64: encoded });
         let mut total: usize = guard.iter().map(|e| e.b64.len()).sum();
         while guard.len() > VISION_CACHE_MAX_ENTRIES || (guard.len() > 1 && total > VISION_CACHE_MAX_BYTES) {
             let removed = guard.remove(0);
             total = total.saturating_sub(removed.b64.len());
         }
     }
-    Some(out)
+    Some((shrunk, out))
 }
 
 /// 이미지 파일 하나를 (MIME, Base64) 로 — 이미지가 아니거나 10 MiB 를 넘으면 `None`.
@@ -2709,7 +2713,7 @@ pub(crate) fn load_image(path: &std::path::Path) -> Option<(&'static str, String
     if meta.len() == 0 || meta.len() > 10 * 1024 * 1024 {
         return None;
     }
-    read_image_base64_cached(path, &meta).map(|b64| (mime, b64))
+    read_image_base64_cached(path, &meta).map(|(shrunk, b64)| (if shrunk { "image/jpeg" } else { mime }, b64))
 }
 
 /// 글에 든 `[Attachment: <path>]` 중 이미지 파일의 경로.
