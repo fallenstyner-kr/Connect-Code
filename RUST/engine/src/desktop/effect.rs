@@ -269,7 +269,7 @@ mod tests {
     use super::*;
 
     fn step(action: Action, text: Option<&str>, declared: Declared) -> Step {
-        Step { action, at: None, text: text.map(str::to_string), dy: None, seconds: None, declared }
+        Step { action, at: None, text: text.map(str::to_string), dy: None, seconds: None, size: None, declared }
     }
 
     fn press(chord: &str, app: Option<&str>, declared: Declared) -> Option<Kind> {

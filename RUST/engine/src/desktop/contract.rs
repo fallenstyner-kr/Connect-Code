@@ -24,7 +24,14 @@ pub enum Action {
     Press,
     Type,
     Wait,
+    /// 화면 표시(P4-1) — 입력을 보내지 않는다.
+    Label,
+    Box,
+    Line,
 }
+
+/// `label` 글의 상한.
+pub const MAX_LABEL_CHARS: usize = 120;
 
 impl Action {
     pub fn name(self) -> &'static str {
@@ -38,6 +45,9 @@ impl Action {
             Action::Press => "press",
             Action::Type => "type",
             Action::Wait => "wait",
+            Action::Label => "label",
+            Action::Box => "box",
+            Action::Line => "line",
         }
     }
 
@@ -52,13 +62,16 @@ impl Action {
             "press" => Action::Press,
             "type" => Action::Type,
             "wait" => Action::Wait,
+            "label" => Action::Label,
+            "box" => Action::Box,
+            "line" => Action::Line,
             _ => return None,
         })
     }
 
     /// 위치(`x`,`y`)가 필수인가.
     fn needs_position(self) -> bool {
-        matches!(self, Action::Move | Action::Click | Action::DoubleClick | Action::RightClick)
+        matches!(self, Action::Move | Action::Click | Action::DoubleClick | Action::RightClick | Action::Label | Action::Box | Action::Line)
     }
 
     /// 위치가 있으면 안 되는가 — 있으면 모델의 의도가 어긋난 신호라 거부한다.
@@ -103,6 +116,8 @@ pub struct Step {
     pub text: Option<String>,
     pub dy: Option<i32>,
     pub seconds: Option<f64>,
+    /// box·line: 격자 단위 [너비, 높이]. line 은 음수면 왼쪽·위로 간다.
+    pub size: Option<(f64, f64)>,
     pub declared: Declared,
 }
 
@@ -136,7 +151,7 @@ pub enum ContractError {
 }
 
 /// 이 버전에는 없는 opensky 액션 — 모르는 이름과 구분해 알려 준다.
-const LATER_ACTIONS: &[&str] = &["label", "box", "line", "copy_region", "record"];
+const LATER_ACTIONS: &[&str] = &["copy_region", "record"];
 
 /// 모델 입력 → 검증된 묶음. 첫 실패에서 멈추고 그 오류만 돌려준다. 단계 번호는 1부터.
 pub fn parse(input: &Value) -> Result<Batch, ContractError> {
@@ -164,7 +179,28 @@ fn parse_step(n: usize, value: &Value) -> Result<Step, ContractError> {
         .and_then(Declared::parse)
         .ok_or(ContractError::Effect(n))?;
 
-    let mut step = Step { action, at: None, text: None, dy: None, seconds: None, declared };
+    let mut step = Step { action, at: None, text: None, dy: None, seconds: None, size: None, declared };
+    // 표시는 아무것도 바꾸지 않는다 — 다른 effect 를 붙이면 의도가 어긋난 신호라 거부한다.
+    if matches!(action, Action::Label | Action::Box | Action::Line) && declared != Declared::None {
+        return Err(ContractError::Effect(n));
+    }
+    if action == Action::Label {
+        let text = value.get("text").and_then(Value::as_str).unwrap_or("").trim();
+        if text.is_empty() || text.chars().count() > MAX_LABEL_CHARS || text.chars().any(char::is_control) {
+            return Err(ContractError::Text(n));
+        }
+        step.text = Some(text.to_string());
+    }
+    if matches!(action, Action::Box | Action::Line) {
+        let size = value.get("size").and_then(Value::as_array).filter(|s| s.len() == 2);
+        let part = |i: usize| size.and_then(|s| s[i].as_f64()).filter(|v| v.is_finite() && v.abs() <= 1000.0);
+        let (w, h) = (part(0).ok_or(ContractError::Position(n))?, part(1).ok_or(ContractError::Position(n))?);
+        let ok = if action == Action::Box { w > 0.0 && h > 0.0 } else { w != 0.0 || h != 0.0 };
+        if !ok {
+            return Err(ContractError::Position(n));
+        }
+        step.size = Some((w, h));
+    }
 
     if matches!(action, Action::Open | Action::Type | Action::Press) {
         let text = value.get("text").and_then(Value::as_str).unwrap_or("");
@@ -530,7 +566,7 @@ mod tests {
 
     #[test]
     fn opensky_only_actions_say_not_available_yet() {
-        for name in ["label", "box", "line", "copy_region", "record"] {
+        for name in ["copy_region", "record"] {
             assert_eq!(one(json!({ "action": name, "effect": "none" })), Err(ContractError::Later(name.into())));
         }
     }

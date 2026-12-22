@@ -106,6 +106,20 @@ pub fn parse_session(line: &str) -> Option<bool> {
     (value["type"] == "desktopSession").then(|| value["active"].as_bool().unwrap_or(false))
 }
 
+/// 이 엔진 출력 뒤에 화면 표시(P4-1)를 어떻게 할지 — `Some(Some(자료))` 는 새로 그리기, `Some(None)` 은 지우기.
+/// 다음 실행의 시작과 비상 정지에서 지운다(실행이 끝난 뒤에는 사용자가 볼 수 있게 남긴다).
+pub fn marks_after(line: &str) -> Option<Option<Value>> {
+    if !["desktopMark", "streamStart", "desktopEmergencyStop"].iter().any(|t| line.contains(t)) {
+        return None;
+    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    match value["type"].as_str()? {
+        "desktopMark" => Some(Some(value)),
+        "streamStart" | "desktopEmergencyStop" => Some(None),
+        _ => None,
+    }
+}
+
 /// 접기(P4-7)를 켠 화면 제어에서, 이 엔진 출력 뒤에 창이 접혀 있어야 하는가. `None` 이면 그대로 둔다.
 /// 답해야 하는 카드 · 질문이 오면 펼친다(카드를 못 보면 승인할 수 없다).
 pub fn fold_after(line: &str, folding: &mut bool) -> Option<bool> {
@@ -296,6 +310,11 @@ pub fn spawn_stop(stop: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// 덧씌움 창(P4-1)을 `(x, y, 너비, 높이)` 물리 픽셀에 초점 없이 띄운다. 캡처에서 뺄 수 없으면 띄우지 않고 `false`.
+pub fn present_overlay(hwnd: isize, rect: (i32, i32, i32, i32)) -> bool {
+    platform::present_overlay(hwnd, rect)
+}
+
 /// 승인 직후 대상 창을 앞으로 — 호스트 자신의 창이면 건드리지 않는다.
 pub fn restore_foreground(hwnd: isize) {
     platform::restore_foreground(hwnd);
@@ -340,6 +359,9 @@ mod platform {
         fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
         fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
         fn SetWindowDisplayAffinity(hwnd: Hwnd, affinity: u32) -> i32;
+        fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+        fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
         fn SetWindowsHookExW(id: i32, proc_: unsafe extern "system" fn(i32, usize, isize) -> isize, module: isize, thread: u32) -> isize;
         fn UnhookWindowsHookEx(hook: isize) -> i32;
         fn CallNextHookEx(hook: isize, code: i32, wparam: usize, lparam: isize) -> isize;
@@ -397,6 +419,31 @@ mod platform {
             if attached {
                 AttachThreadInput(me, fg_thread, 0);
             }
+        }
+    }
+
+    const GWL_EXSTYLE: i32 = -20;
+    const GWLP_HWNDPARENT: i32 = -8;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+    const HWND_TOPMOST: Hwnd = -1;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+
+    pub fn present_overlay(hwnd: Hwnd, rect: (i32, i32, i32, i32)) -> bool {
+        // SAFETY: 값 인자만 쓴다. `hwnd` 는 방금 만든 자기 창이다.
+        unsafe {
+            // `WDA_MONITOR`(구형)는 캡처에 검게 찍히므로 여기서는 쓰지 않는다.
+            if hwnd == 0 || SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
+                return false;
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+            // 등록 전에 종료 신호 가드가 소유자를 붙였을 수 있다.
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+            let place = || SetWindowPos(hwnd, HWND_TOPMOST, rect.0, rect.1, rect.2, rect.3, SWP_NOACTIVATE | SWP_SHOWWINDOW) != 0;
+            // 배율이 다른 모니터로 옮기면 첫 배치 뒤에 크기가 다시 조정된다 — 한 번 더 놓는다.
+            place() && place()
         }
     }
 
@@ -476,6 +523,9 @@ mod platform {
     use std::sync::Arc;
 
     pub fn restore_foreground(_hwnd: isize) {}
+    pub fn present_overlay(_hwnd: isize, _rect: (i32, i32, i32, i32)) -> bool {
+        false
+    }
     pub fn set_capture_exclusion(_hwnd: isize, _on: bool) -> bool {
         false
     }
@@ -566,6 +616,16 @@ mod tests {
         assert_eq!(parse_session("garbage desktopSession"), None);
         assert!(is_emergency_stop(r#"{"type":"desktopEmergencyStop","hooksLost":false}"#));
         assert!(!is_emergency_stop(r#"{"type":"streamDelta","text":"\"desktopEmergencyStop\""}"#), "본문에 적힌 글자는 알림이 아니다");
+    }
+
+    #[test]
+    fn marks_are_drawn_and_cleared_by_message_type_only() {
+        let drawn = marks_after(r#"{"type":"desktopMark","marks":[]}"#).flatten().expect("그리기");
+        assert_eq!(drawn["type"], "desktopMark");
+        assert_eq!(marks_after(r#"{"type":"streamStart"}"#), Some(None));
+        assert_eq!(marks_after(r#"{"type":"desktopEmergencyStop"}"#), Some(None));
+        assert_eq!(marks_after(r#"{"type":"streamDelta","text":"desktopMark"}"#), None);
+        assert_eq!(marks_after(r#"{"type":"streamEnd"}"#), None, "끝난 뒤에는 남긴다");
     }
 
     #[test]

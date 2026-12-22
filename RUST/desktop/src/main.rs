@@ -29,6 +29,7 @@ mod live_turn;
 mod bridge;
 mod config_file;
 mod desktop_control;
+mod mark_overlay;
 #[cfg(target_os = "windows")]
 mod close_forward;
 
@@ -59,6 +60,10 @@ enum Cmd {
     OpenLink(String),
     /// 화면 제어 중 창을 작은 띠로 접거나(`true`) 되돌린다(P4-7).
     DesktopFold(bool),
+    /// 화면 표시(P4-1) — 자료가 있으면 새로 그리고, 없으면 지운다.
+    DesktopMarks(Option<Value>),
+    /// 표시의 수명이 끝났다(그 사이 새로 그렸으면 무시).
+    DesktopMarksExpired(u64),
     Exit,
 }
 
@@ -3751,8 +3756,14 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
     // 접혀 있으면 접기 전 모습 — 접힌 크기·위치는 저장하지 않는다.
     let mut unfolded: Option<Unfolded> = None;
 
+    // 덧씌움 창의 이벤트를 본 창의 것으로 다루지 않는다.
+    let main_window_id = window_for_loop.id();
+    let mut _mark_window: Option<mark_overlay::MarkOverlay> = None;
+    let mut marks_generation = 0u64;
+    let proxy_for_marks = proxy.clone();
+
     // D-06: ControlFlow::Wait — 유휴 상태에서는 CPU 사용하지 않음.
-    event_loop.run(move |event, _el, cf| {
+    event_loop.run(move |event, el, cf| {
         *cf = ControlFlow::Wait;
         match event {
             Event::UserEvent(Cmd::Eval(js, reply)) => {
@@ -3804,6 +3815,26 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
                     ));
                 }
             }
+            Event::UserEvent(Cmd::DesktopMarks(payload)) => {
+                marks_generation += 1;
+                // 옛 창을 먼저 닫는다.
+                _mark_window = None;
+                if let Some(payload) = payload {
+                    _mark_window = mark_overlay::MarkOverlay::show(el, &payload);
+                    if _mark_window.is_some() {
+                        let (proxy, generation) = (proxy_for_marks.clone(), marks_generation);
+                        thread::spawn(move || {
+                            thread::sleep(mark_overlay::MARK_LIFETIME);
+                            let _ = proxy.send_event(Cmd::DesktopMarksExpired(generation));
+                        });
+                    }
+                }
+            }
+            Event::UserEvent(Cmd::DesktopMarksExpired(generation)) => {
+                if generation == marks_generation {
+                    _mark_window = None;
+                }
+            }
             Event::UserEvent(Cmd::Exit) => {
                 // 디바운스 중인 마지막 입력 초안을 잃지 않는다 (plan/07 §3.2-3).
                 flush_input_drafts();
@@ -3823,7 +3854,7 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
                 std::process::exit(0);
             }
             // A-4 / R-18: 창 크기 변경 추적 — 물리 픽셀이 아닌 논리 픽셀로 저장해 고DPI(125% 등)에서 배율 증폭을 막는다.
-            Event::WindowEvent { event: WindowEvent::Resized(new_size), .. } if unfolded.is_none() => {
+            Event::WindowEvent { window_id, event: WindowEvent::Resized(new_size), .. } if window_id == main_window_id && unfolded.is_none() => {
                 let sf = window_for_loop.scale_factor();
                 if let Some((lw, lh)) = physical_to_logical_window_size(new_size.width, new_size.height, sf) {
                     *size_on_loop.lock().unwrap_or_else(|e| e.into_inner()) = (lw, lh);
@@ -3831,7 +3862,7 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
             }
             // 전체점검 QA item11: 창 위치 변경 추적 — Resized 와 같은 이유로 논리 픽셀로 저장한다.
             // 이 핸들러가 없어 창 크기만 기억하고 위치는 매번 OS 기본 배치로 열리던 결함.
-            Event::WindowEvent { event: WindowEvent::Moved(new_pos), .. } if unfolded.is_none() => {
+            Event::WindowEvent { window_id, event: WindowEvent::Moved(new_pos), .. } if window_id == main_window_id && unfolded.is_none() => {
                 let sf = window_for_loop.scale_factor();
                 let logical: tao::dpi::LogicalPosition<f64> = new_pos.to_logical(sf);
                 let (x, y) = (logical.x.round() as i32, logical.y.round() as i32);
@@ -4268,6 +4299,7 @@ fn stop_current_and_return_queue(ctx: &Ctx, proxy: &tao::event_loop::EventLoopPr
     // 화면 제어 표시와 남은 카드 기억을 먼저 푼다 — 중지가 오래 걸려도 Esc 감시·캡처 제외가 남지 않는다.
     ctx.desktop_ctl.end_session();
     let _ = proxy.send_event(Cmd::DesktopFold(false));
+    let _ = proxy.send_event(Cmd::DesktopMarks(None));
     // R-02: 먼저 조종 파일로 abort 를 보내 엔진이 부분 응답 + `[중단됨]` 을 session.json 에 저장하고
     // streamEnd 를 내보낼 수 있게 최대 2000ms 기다린 뒤, 아직 살아 있거나 미저장일 때만 강제 종료한다.
     let _ = write_abort(&ctx.workspace);
@@ -4502,6 +4534,9 @@ fn start_engine(
                     Ok(l) => {
                         // plan_skydive: 데스크톱 입력 카드의 대상 창 기억, 화면 제어 표시(캡처 제외·Esc 중지) 켜고 끄기.
                         ctx_for_tree.desktop_ctl.remember_from_line(&l);
+                        if let Some(change) = desktop_control::marks_after(&l) {
+                            let _ = proxy.send_event(Cmd::DesktopMarks(change));
+                        }
                         if let Some(fold) = desktop_control::fold_after(&l, &mut folding) {
                             let _ = proxy.send_event(Cmd::DesktopFold(fold));
                         }

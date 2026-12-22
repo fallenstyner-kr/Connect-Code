@@ -327,7 +327,7 @@ mod tests {
     }
 
     fn step(action: Action, at: Option<(f64, f64)>, text: Option<&str>) -> Step {
-        Step { action, at, text: text.map(str::to_string), dy: None, seconds: None, declared: Declared::None }
+        Step { action, at, text: text.map(str::to_string), dy: None, seconds: None, size: None, declared: Declared::None }
     }
 
     fn batch(steps: Vec<Step>) -> Batch {

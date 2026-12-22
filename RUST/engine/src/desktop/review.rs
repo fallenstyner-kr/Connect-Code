@@ -45,14 +45,14 @@ pub fn step_needs_review(step: &Step, kind: Option<Kind>, ask: AskBefore, click_
         return true;
     }
     match ask {
-        AskBefore::Every => !matches!(step.action, Action::Move | Action::Wait | Action::Scroll),
+        AskBefore::Every => !matches!(step.action, Action::Move | Action::Wait | Action::Scroll | Action::Label | Action::Box | Action::Line),
         AskBefore::Matters => match step.action {
             Action::Click | Action::DoubleClick => !click_safe,
             Action::RightClick => true,
             Action::Type => true,
             Action::Press => !SAFE_KEY.is_match(step.text.as_deref().unwrap_or("")),
             // `open` 은 허용 목록 앱만 실행하고, 실행 뒤 연 앱을 기다린다(ACT-12).
-            Action::Open | Action::Move | Action::Wait | Action::Scroll => false,
+            Action::Open | Action::Move | Action::Wait | Action::Scroll | Action::Label | Action::Box | Action::Line => false,
         },
     }
 }
@@ -218,6 +218,9 @@ fn step_label(lang: Language, action: Action) -> String {
         Action::Type => pick(lang, "입력", "Type"),
         Action::Open => pick(lang, "앱 열기", "Open"),
         Action::Wait => pick(lang, "대기", "Wait"),
+        Action::Label => pick(lang, "화면에 글 표시", "Show label"),
+        Action::Box => pick(lang, "화면에 상자 표시", "Show box"),
+        Action::Line => pick(lang, "화면에 선 표시", "Show line"),
     }
 }
 
@@ -272,6 +275,8 @@ fn step_detail(lang: Language, step: &Step, window: Option<&str>, control: Optio
         // 입력할 글은 줄이지 않는다 — 사람이 승인하는 것은 실제로 나갈 글이다.
         Action::Type => visible_text(step.text.as_deref().unwrap_or("")),
         Action::Open => step.text.clone().unwrap_or_default(),
+        Action::Label => visible_text(step.text.as_deref().unwrap_or("")),
+        Action::Box | Action::Line => with_window(at.unwrap_or_default()),
         Action::Wait => format!("{}{}", step.seconds.unwrap_or(0.0), pick(lang, "초", " s")),
     }
 }
@@ -427,7 +432,7 @@ mod tests {
     use crate::desktop::contract::Declared;
 
     fn step(action: Action, text: Option<&str>) -> Step {
-        Step { action, at: None, text: text.map(str::to_string), dy: Some(3), seconds: Some(1.0), declared: Declared::None }
+        Step { action, at: None, text: text.map(str::to_string), dy: Some(3), seconds: Some(1.0), size: None, declared: Declared::None }
     }
 
     #[test]

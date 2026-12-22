@@ -7,6 +7,7 @@ pub mod geometry;
 pub mod guard;
 pub mod image_store;
 pub mod interrupt;
+pub mod marks;
 pub mod monitors;
 pub mod report;
 pub mod review;
@@ -291,12 +292,13 @@ fn act_definition(dry_run: bool) -> Value {
                             "type": "object",
                             "required": ["action", "effect"],
                             "properties": {
-                                "action": { "enum": ["open", "move", "click", "double_click", "right_click", "scroll", "press", "type", "wait"] },
+                                "action": { "enum": ["open", "move", "click", "double_click", "right_click", "scroll", "press", "type", "wait", "label", "box", "line"] },
                                 "x": { "type": "number", "minimum": 0, "maximum": 1000 },
                                 "y": { "type": "number", "minimum": 0, "maximum": 1000 },
                                 "text": { "type": "string", "description": "Literal text to type, a key chord such as ctrl+s, or an app name from the allowed list." },
                                 "dy": { "type": "integer", "description": "Scroll amount. Positive is down." },
                                 "seconds": { "type": "number", "description": "wait only, 0.1–5." },
+                                "size": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "box and line only: [width, height] on the same 0–1000 grid. label, box and line only draw on the user's screen to point something out; they never click." },
                                 "effect": { "enum": ["none", "pay", "delete", "run", "send", "move", "agree"], "description": "What this step may cause. Say none only if it only changes the view or text." }
                             }
                         }
@@ -526,10 +528,10 @@ mod tests {
         assert_eq!(names(definitions_with(&s, 200_000, full, false)), vec!["desktop_screenshot"]);
         assert_eq!(names(definitions_with(&s, 200_000, full, true)), vec!["desktop_screenshot", "desktop_act"]);
         assert_eq!(names(definitions_with(&s, 200_000, crate::tools::VisibilityMode::ReadOnly, true)), vec!["desktop_screenshot"]);
-        // 정의 모양: effect 는 필수이고 행동 9종이 모두 있다.
+        // 정의 모양: effect 는 필수이고 행동 12종이 모두 있다.
         let def = act_definition(false);
         assert_eq!(def["function"]["parameters"]["properties"]["steps"]["items"]["required"], json!(["action", "effect"]));
-        assert_eq!(def["function"]["parameters"]["properties"]["steps"]["items"]["properties"]["action"]["enum"].as_array().unwrap().len(), 9);
+        assert_eq!(def["function"]["parameters"]["properties"]["steps"]["items"]["properties"]["action"]["enum"].as_array().unwrap().len(), 12);
     }
 
     #[test]

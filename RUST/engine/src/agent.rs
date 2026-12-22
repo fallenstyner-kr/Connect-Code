@@ -8007,6 +8007,17 @@ fn desktop_image(
     Some((image, masked))
 }
 
+/// 화면 표시를 호스트의 덧씌움 창으로 보낸다. 터미널·비대화형에는 그릴 곳이 없어 내지 않는다.
+fn emit_desktop_marks(ctx: &mut DesktopCallCtx<'_>, marks: Vec<Value>, display: crate::desktop::driver::Rect) {
+    if ctx.host_control && !ctx.terminal {
+        ctx.renderer.event(&json!({
+            "type": "desktop-mark",
+            "marks": marks,
+            "display": { "x": display.x, "y": display.y, "width": display.width, "height": display.height },
+        }));
+    }
+}
+
 /// 입력 승인 카드를 띄우고 답을 기다린다. 카드의 결과 표시까지 낸다.
 async fn ask_input_approval(
     ctx: &mut DesktopCallCtx<'_>,
@@ -8071,6 +8082,14 @@ async fn desktop_dry_run(
             _ => return failure("denied", "Dry-run: the user did not approve the preview card. Nothing was sent.".into()),
         }
     } else if ctx.host_control && !ctx.terminal {
+        // 덧씌움 창에 누를 자리를 고리로 보인다(P4-9 미리보기).
+        let mut marks = crate::desktop::marks::of(&batch, &binding.display.grid);
+        marks.extend(steps.iter().filter(|s| s["action"].as_str().is_some_and(|a| a.ends_with("click"))).filter_map(|s| {
+            Some(json!({ "kind": "pointer", "x": s["at"][0].as_i64()?, "y": s["at"][1].as_i64()? }))
+        }));
+        if !marks.is_empty() {
+            emit_desktop_marks(ctx, marks, binding.display.grid);
+        }
         // 화면 전용 미리보기 — 입력할 글이 들어 있으므로 표준 출력이 기록이 되는 터미널·비대화형에는 내지 않는다.
         let mut preview = review::card_event(&card, lang);
         ctx.renderer.event(&json!({
@@ -8144,6 +8163,28 @@ async fn desktop_act_inner(
         Ok(batch) => Arc::new(batch),
         Err(e) => return DesktopRun::Done(desktop_act_failure("invalid", e.to_string())),
     };
+    // 표시만 하는 묶음(P4-1)은 입력이 없다 — 동의·대상 고정·승인 없이 그린다.
+    if batch.steps.iter().all(|s| crate::desktop::marks::is_mark(s.action)) {
+        let grid = state.grid;
+        let shown = desktop_blocking(move || {
+            crate::desktop::driver::current_with(grid)
+                .and_then(|d| d.display())
+                .map(|display| (crate::desktop::marks::of(&batch, &display.grid), display.grid))
+        })
+        .await;
+        return DesktopRun::Done(match shown {
+            Ok(Ok((marks, rect))) => {
+                let count = marks.len();
+                emit_desktop_marks(ctx, marks, rect);
+                tools::ToolOutcome::ok(
+                    format!("Showed {count} mark(s) on the user's screen. Nothing was clicked."),
+                    json!({ "ok": true, "ran": 0, "shown": count, "screenChanged": false }),
+                )
+            }
+            Ok(Err(e)) => desktop_act_failure("os-error", format!("Could not read the display: {e}")),
+            Err(why) => desktop_act_failure("os-error", why),
+        });
+    }
     match ensure_screen_consent(ctx, state, SCREEN_CONSENT_WAIT).await {
         PermissionDecision::Allowed => {}
         PermissionDecision::Aborted => return DesktopRun::Aborted,
@@ -8316,6 +8357,12 @@ async fn desktop_act_inner(
         }
 
         // 11. 실행 — 앞뒤 화면을 비교한다.
+        if from == 0 {
+            let marks = crate::desktop::marks::of(&batch, &binding.display.grid);
+            if !marks.is_empty() {
+                emit_desktop_marks(ctx, marks, binding.display.grid);
+            }
+        }
         let (b, bind, d, s, from_now, k) = (batch.clone(), binding.clone(), driver.clone(), stop.clone(), from, bus.clone());
         let job = move || {
             let before = d.capture(None).ok();
@@ -15443,6 +15490,25 @@ mod desktop_tool_tests {
         let forced = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
         assert_eq!(forced.result["dryRun"], true, "인자로는 끌 수 없다");
         assert!(env.input_ops().is_empty(), "{:?}", env.input_ops());
+    }
+
+    #[tokio::test]
+    async fn marks_alone_are_drawn_without_a_card_or_any_input() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = ActEnv::new(&mut fx);
+        let input = json!({ "steps": [
+            { "action": "label", "x": 500, "y": 500, "text": "여기", "effect": "none" },
+            { "action": "box", "x": 100, "y": 100, "size": [200, 100], "effect": "none" }
+        ]});
+        let mut state = crate::desktop::RunState::default();
+        let outcome = done(desktop_act(fx.ctx(false, true), &mut state, &input, true).await);
+        assert!(outcome.ok, "{}", outcome.message);
+        assert!(env.input_ops().is_empty(), "표시는 입력이 아니다: {:?}", env.input_ops());
+        assert!(state.monitor.is_none() && !state.session_started);
+        let events = fx.events();
+        assert!(events.iter().any(|e| e.contains("desktopMark")), "{events:?}");
+        assert!(!events.iter().any(|e| e.contains("permissionRequest")), "{events:?}");
     }
 
     #[tokio::test]

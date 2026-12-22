@@ -309,6 +309,10 @@ impl WebviewRenderer {
             "desktop-emergency-stop" => {
                 self.write(json!({ "type": "desktopEmergencyStop", "hooksLost": event["hooksLost"].as_bool().unwrap_or(false) }));
             }
+            // P4-1: 화면 표시 — 호스트의 덧씌움 창이 그린다.
+            "desktop-mark" => {
+                self.write(json!({ "type": "desktopMark", "marks": event["marks"].clone(), "display": event["display"].clone() }));
+            }
             // P4-9: Dry-run 미리보기 — 화면에만 그린다(누를 것이 없다).
             "desktop-dry-run-preview" => {
                 self.write(json!({

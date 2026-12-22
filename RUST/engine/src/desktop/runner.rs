@@ -151,6 +151,9 @@ pub fn simulate(
             let click = |button: &str, count: u8| json!({ "op": "mouse_click", "button": button, "count": count });
             match step.action {
                 Action::Move => {}
+                Action::Label | Action::Box | Action::Line => {
+                    events = vec![json!({ "op": "show_mark", "kind": step.action.name() })];
+                }
                 Action::Click => events.push(click("left", 1)),
                 Action::DoubleClick => events.push(click("left", 2)),
                 Action::RightClick => events.push(click("right", 1)),
@@ -252,6 +255,8 @@ impl Runtime<'_> {
             Action::Type => self.type_text(step),
             Action::Open => self.open(step),
             Action::Wait => self.wait(step),
+            // 표시는 호출 쪽이 그린다(`marks.rs`) — 입력이 없다.
+            Action::Label | Action::Box | Action::Line => Ok(()),
         }
     }
 

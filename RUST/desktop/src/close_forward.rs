@@ -105,7 +105,8 @@ pub fn hook(main_window: Arc<Mutex<isize>>) -> impl FnMut(*const c_void) -> bool
 /// 후보로 남는다. 그래서 "이름이 뭐든, 본 창이 아니고 같은 프로세스의 소유자 없는 최상위
 /// 창이면 전부 뺀다"로 넓혔다 — 결과적으로 본 창만 유일한 후보가 된다.
 extern "system" fn disown_if_stray_top_level(hwnd: isize, main: isize) -> i32 {
-    if hwnd == main {
+    // 화면 표시 창(P4-1)은 소유자를 두지 않는다. 닫기 신호가 그리로 가도 앱이 종료한다.
+    if hwnd == main || hwnd == crate::mark_overlay::overlay_hwnd() {
         return 1; // 계속 열거한다.
     }
     let mut pid: u32 = 0;

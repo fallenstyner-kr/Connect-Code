@@ -174,6 +174,7 @@
 
 ## 15. Recent Major Changes (최신 2026-12-22, 아래로 갈수록 오래됨)
 
+- **P4-1 화면 표시 (2026-12-22, v1.4.3 위)**: `desktop_act` 의 `label`·`box`·`line`(입력 아님·승인 없음)을 데스크톱 앱의 클릭 통과 덧씌움 창(`desktop/src/mark_overlay.rs`)이 그린다. 캡처에서 뺄 수 없으면 띄우지 않는다. **이 창은 `close_forward` 소유자 가드의 예외다 — 최상위 창을 더 만들면 그 가드를 함께 본다.** 다중 모니터·배율 혼합은 실기 미확인. `RUST/source-revision.md` 참조.
 - **P4-7 제어 중 창 접기 (2026-12-22, v1.4.3 위)**: `desktop.foldHostWindow`(기본 꺼짐). 접을지는 `desktop_control::fold_after` 한 곳에서 엔진 출력으로 정한다 — **답해야 하는 카드를 새로 만들면 여기에 펼침 신호를 더한다.** `RUST/source-revision.md` 참조.
 - **P4-9 Dry-run (2026-12-22, v1.4.3 위)**: `desktop.executionMode: "dry-run"` · `/desktop dry-run <요청>` · 도구 인자 `dry_run` — 화면 읽기·대상 고정·위험 판정까지 하고 입력은 0. 드라이버를 `DryRunDriver`(쓰기 전부 거절)로 감싼다. **화면 제어에 새 입력 경로를 더하면 `DryRunDriver` 도 함께 막는다.** `RUST/source-revision.md` 참조.
 - **P4-4 긴급 중단 (2026-12-22, v1.4.3 위)**: 화면 제어 중 **Esc 두 번(1초)·길게 누르기 = 비상 정지**(실행 전체·대기 명령까지), **Esc 한 번·키·마우스 = 입력 보내는 중일 때만 그 묶음 중단**(예전 "Esc 한 번 중지"를 바꿨다). 엔진 저수준 훅(`desktop/interrupt.rs`·`windows/input_watch.rs`)이 주 감시이고 호스트 훅은 예비다. 훅을 못 걸면 입력하지 않는다. **물리 Esc 는 실기 미확인.** `RUST/source-revision.md` 참조.
