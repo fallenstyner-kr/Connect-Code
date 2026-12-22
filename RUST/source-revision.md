@@ -4550,3 +4550,13 @@ context-mode 의 `PreToolUse` 훅은 16KB 넘는 파일의 `offset`·`limit` 없
 `agent.rs::hook_block_for_call`: 차단 사유의 `mcp__…` 이름을 이 실행의 이름으로 바꾸고, 도구 목록이 줄어 숨겨져 있으면 `tool_search` 의 `call` 로 부르라고, 아예 없으면 없다고 알린다. `read_file` 을 통째로 불렀고 사유가 크기 제한을 말하면 `offset`·`limit` 안내를 붙인다. 훅의 판정은 바꾸지 않는다. 세션 시작·프롬프트 훅이 넣는 안내문의 이름은 바꾸지 않았다.
 
 검증: 시험 1건 추가, 전체 2244건 통과. 실제 context-mode 2.2.20(훅+MCP 서버)을 격리 환경에 붙이고 모의 모델로 CLI 를 돌려 모델이 받는 문구와 `offset`·`limit` 읽기의 통과를 확인. 실제 모델이 새 문구를 따르는지는 확인하지 못했다.
+
+### plan2 1묶음: P2-1·P2-5·P2-6·P2-7·P2-10 (2026-12-22)
+
+- **P2-1 사전 연결**: 원격(https 또는 루프백이 아닌 http) 서버면 설정을 읽은 직후 `HEAD` 로 TCP·TLS 를 연다(`http_pool::preconnect`). 로컬 평문 서버는 건너뛴다.
+- **P2-5 출력 상한 초과**: "입력 + max_tokens > 창" 오류면 압축하지 않고 남은 자리로 `max_tokens` 를 줄여 다시 보낸다(실행당 1회, 압축하면 해제). 답 하나 담을 자리가 없으면 기존 압축 경로. 오류 문구 `exceed context limit` 를 넘침으로 인식.
+- **P2-6 리셋 헤더**: 429·503·529 에서 `retry-after` 가 없으면 `x-ratelimit-reset-*`(Go duration)·`anthropic-ratelimit-unified-reset` 을 읽는다. **서버가 말한 대기는 최대 2분**(예전 `Retry-After` 는 상한이 없었다).
+- **P2-10 분류**: `x-should-retry: false` 면 재시도하지 않고, 408·409 와 "overloaded" 는 재시도한다. 호출 출처(전경/배경) 구분은 배경 LLM 호출이 없어 만들지 않았고, 무인 장기 재시도(`persistentRetry`)도 만들지 않았다.
+- **P2-7 계측**: `--profile-startup`(`doctor` 의 `--profile` 과 별개). 단계: `config_loaded`·`system_prompt_built`·`first_token`·`run_end`.
+
+검증: 시험 4건 추가, 전체 2248건 통과. 실제 실행 파일 + 모의 서버로 상한 초과(400) → 4000 으로 재시도 → 429(`x-ratelimit-reset-requests: 20s`) → 23초 대기 → 성공, 계측 파일 생성 확인. 실제 Anthropic·OpenAI 서버의 헤더로는 확인하지 않았다.

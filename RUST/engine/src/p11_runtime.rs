@@ -100,6 +100,34 @@ pub fn parse_context_overflow_limit(message: &str) -> Option<u32> {
     None
 }
 
+/// 입력은 창에 들어가는데 `max_tokens` 까지 더하면 넘친다는 오류에서 `(입력 토큰, 창 한계)`.
+/// Anthropic: `... exceed context limit: 190000 + 16000 > 200000`,
+/// OpenAI 호환: `maximum context length is 128000 tokens. ... (120000 in the messages, 10000 in the completion)`.
+pub fn parse_context_overflow_components(message: &str) -> Option<(u32, u32)> {
+    let lower = message.to_lowercase();
+    let number = |text: &str| -> Option<u32> { text.chars().filter(char::is_ascii_digit).collect::<String>().parse().ok() };
+    let plausible = |input: u32, limit: u32| {
+        (MIN_PLAUSIBLE_TOKENS..=MAX_PLAUSIBLE_TOKENS).contains(&limit) && input > 0 && input < limit
+    };
+    if let Some(rest) = lower.split_once("exceed context limit:").map(|(_, r)| r) {
+        let (input, after) = rest.split_once('+')?;
+        let (_, limit) = after.split_once('>')?;
+        let limit: String = limit.trim_start().chars().take_while(char::is_ascii_digit).collect();
+        let (input, limit) = (number(input)?, limit.parse().ok()?);
+        return plausible(input, limit).then_some((input, limit));
+    }
+    let (before, _) = lower.split_once(" in the messages")?;
+    let input = number(before.rsplit('(').next()?)?;
+    let limit = parse_context_overflow_limit(message)?;
+    plausible(input, limit).then_some((input, limit))
+}
+
+/// 위 오류 뒤에 다시 보낼 `max_tokens`. 남은 자리가 답 하나도 못 담으면 `None`(압축 경로로).
+pub fn output_room(input: u32, limit: u32) -> Option<u32> {
+    let room = limit.saturating_sub(input).saturating_sub((limit / 50).min(1_000));
+    (room >= (limit / 4).min(3_000)).then_some(room)
+}
+
 /// 서버 응답 오류가 컨텍스트/프롬프트 길이 초과인지 판정한다.
 pub fn is_context_overflow_error(message: &str) -> bool {
     if parse_context_overflow_limit(message).is_some() {
@@ -115,6 +143,7 @@ pub fn is_context_overflow_error(message: &str) -> bool {
         "prompt is too long",
         "too many tokens",
         "exceed_context_size_error",
+        "exceed context limit",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
@@ -1529,5 +1558,23 @@ mod tests {
 
         let hidden_empty = "---\nname: HiddenEmpty\ndisable-model-invocation: true\n---\n\n";
         assert!(frontmatter_disables_model_invocation(hidden_empty));
+    }
+}
+
+#[cfg(test)]
+mod overflow_room_tests {
+    use super::*;
+
+    #[test]
+    fn output_only_overflow_is_shrunk_not_compacted() {
+        let anthropic = "input length and max_tokens exceed context limit: 190000 + 16000 > 200000";
+        assert_eq!(parse_context_overflow_components(anthropic), Some((190_000, 200_000)));
+        assert!(is_context_overflow_error(anthropic));
+        let openai = "This model's maximum context length is 128000 tokens. However, you requested 130000 tokens (120000 in the messages, 10000 in the completion).";
+        assert_eq!(parse_context_overflow_components(openai), Some((120_000, 128_000)));
+        assert_eq!(output_room(190_000, 200_000), Some(9_000));
+        assert_eq!(output_room(199_500, 200_000), None, "답을 담을 자리가 없으면 압축한다");
+        // 입력 자체가 창을 넘는 오류는 여기서 다루지 않는다.
+        assert_eq!(parse_context_overflow_components("prompt is too long: 210000 tokens > 200000 maximum"), None);
     }
 }

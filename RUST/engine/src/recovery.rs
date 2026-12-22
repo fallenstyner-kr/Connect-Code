@@ -49,13 +49,17 @@ impl FailureKind {
         // 상태 코드는 `provider 503`·`HTTP 503`·`status 503` 처럼 접두어와 함께 볼 때만 믿는다 — 숫자만 찾으면
         // "you requested 40503 tokens" 같은 영구 오류(또는 JSON 본문의 토큰 수)까지 재시도 루프에 들어간다.
         let status = |code: &str| ["provider ", "http ", "status "].iter().any(|p| m.contains(&format!("{p}{code}")));
+        // plan2 P2-10: 서버가 `x-should-retry: false` 로 다시 보내지 말라고 하면 따른다.
+        if m.contains("[should-retry=false]") {
+            return FailureKind::Permanent;
+        }
         // plan2 P2-10: Anthropic 과부하(529 · overloaded_error)는 Permanent 로 떨어져 재시도 0회였다.
         if status("429")
             || status("503")
             || status("529")
             || m.contains("rate limit")
             || m.contains("too many requests")
-            || m.contains("overloaded_error")
+            || m.contains("overloaded")
         {
             return FailureKind::RateLimited;
         }
@@ -78,6 +82,8 @@ impl FailureKind {
             || status("504")
             || status("502")
             || status("500")
+            || status("408")
+            || status("409")
         {
             FailureKind::Transient
         } else {
@@ -94,6 +100,38 @@ pub fn parse_retry_after_secs(msg: &str) -> Option<u64> {
     let start = msg.find(marker)? + marker.len();
     let end = msg[start..].find(']')? + start;
     msg[start..end].trim().parse().ok()
+}
+
+/// 서버가 말한 대기 시간의 상한 — 그보다 길면 대화형 화면에서는 멈춘 것처럼 보인다(plan2 P2-6).
+pub const MAX_SERVER_WAIT_MS: u64 = 120_000;
+
+/// `provider.rs` 가 리셋 헤더에서 계산해 붙인 `" [retry-after-ms=N]"`.
+pub fn parse_retry_after_ms_tag(msg: &str) -> Option<u64> {
+    let marker = "[retry-after-ms=";
+    let start = msg.find(marker)? + marker.len();
+    let end = msg[start..].find(']')? + start;
+    msg[start..end].trim().parse().ok()
+}
+
+/// Go `time.Duration` 표기(`250ms`, `6m0s`, `1h2m3.5s`)를 밀리초로. 다른 형식은 `None`.
+pub fn parse_go_duration_ms(text: &str) -> Option<u64> {
+    let mut rest = text.trim();
+    let mut total = 0f64;
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+        let value: f64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        // `ms` 는 `m` 보다 먼저 본다.
+        let (unit, scale) = [("ms", 1.0), ("h", 3_600_000.0), ("m", 60_000.0), ("s", 1_000.0)]
+            .into_iter()
+            .find(|(unit, _)| rest.starts_with(unit))?;
+        rest = &rest[unit.len()..];
+        total += value * scale;
+    }
+    Some(total.min(u64::MAX as f64) as u64)
 }
 
 /// 재시도 지연에 `±jitter_ratio` 무작위 흔들림을 준다 — 동시에 실패한 여러
@@ -174,7 +212,7 @@ impl RetryPolicy {
         } else {
             self.delay_for(attempt)
         };
-        let base = backoff.max(retry_after_secs.unwrap_or(0).saturating_mul(1000));
+        let base = backoff.max(retry_after_secs.unwrap_or(0).saturating_mul(1000).min(MAX_SERVER_WAIT_MS));
         let adjusted = (base as f64) * (1.0 + jitter_ratio());
         adjusted.round().max(0.0) as u64
     }
@@ -395,5 +433,27 @@ mod tests {
         assert!(!l.can_retry("p1", &p));
         l.record("p2", "denied", FailureKind::Permanent, 1);
         assert!(!l.can_retry("p2", &p));
+    }
+}
+
+#[cfg(test)]
+mod reset_header_tests {
+    use super::*;
+
+    #[test]
+    fn go_durations_and_server_hints_are_read() {
+        assert_eq!(parse_go_duration_ms("250ms"), Some(250));
+        assert_eq!(parse_go_duration_ms("6m0s"), Some(360_000));
+        assert_eq!(parse_go_duration_ms("1h2m3.5s"), Some(3_723_500));
+        for bad in ["", "12", "soon", "5d"] {
+            assert_eq!(parse_go_duration_ms(bad), None, "{bad}");
+        }
+        assert_eq!(parse_retry_after_ms_tag("provider 429: x [retry-after-ms=2000]"), Some(2000));
+        assert_eq!(FailureKind::from_error("provider 503: busy [should-retry=false]"), FailureKind::Permanent);
+        assert_eq!(FailureKind::from_error("provider 409: conflict"), FailureKind::Transient);
+        assert_eq!(FailureKind::from_error("the model is overloaded"), FailureKind::RateLimited);
+        // 서버가 한 시간을 말해도 2분(±30%) 넘게 기다리지 않는다.
+        let delay = RetryPolicy::default().jittered_delay_ms_for(1, FailureKind::RateLimited, Some(3600));
+        assert!(delay <= 156_000, "{delay}");
     }
 }

@@ -57,6 +57,7 @@ $env:CONNECT_CODE_API_KEY = "<API 키>"   # 키가 필요한 서버만
 
 - `--cwd <폴더>`: 작업할 폴더를 지정합니다. 생략하면 현재 폴더입니다.
 - 전체 옵션은 `& $cc --help`로 봅니다. 도움말에 나오는 `connect-code-cli`는 `connect-engine.exe`를 말합니다.
+- `--profile-startup`: 시작이 느릴 때 단계별 시간을 `로그 폴더\startup-perf-*.txt` 에 남깁니다(환경 변수 `CONNECT_CODE_PROFILE_STARTUP=1` 도 같습니다).
 
 API 키를 매번 입력하지 않으려면 `%USERPROFILE%\Connect Code\.env` 파일에 `CONNECT_CODE_API_KEY=<API 키>` 한 줄을 적어 둡니다. 이 파일은 키가 그대로 보이는 텍스트이므로 공유하지 마세요.
 

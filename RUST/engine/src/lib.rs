@@ -86,6 +86,7 @@ pub mod session;
 pub mod skill;
 pub mod smart_routing;
 pub mod slash;
+pub mod startup_prof;
 pub mod stable;
 pub mod storage;
 pub mod text_tool_call;

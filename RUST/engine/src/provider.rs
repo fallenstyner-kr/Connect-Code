@@ -732,7 +732,7 @@ impl Provider {
         };
         if !resp.status().is_success() {
             let status = resp.status();
-            let retry_after = retry_after_secs(&resp);
+            let retry_after = retry_after_secs(&resp); let hints = retry_hint_tags(status.as_u16(), resp.headers());
             let text = read_error_body(resp, cancel, self.settings.request_timeout_ms).await;
             // 원본 규칙 (F-15): 서버가 400 으로 도구 호출 턴의 사고 재전송을 요구하면
             // 그 모델을 기억한다 — 이 run 에서 같은 400 을 한 번 더 받지 않는다.
@@ -763,7 +763,7 @@ impl Provider {
                     return Box::pin(self.openai_chat(original, tools, cancel, tx)).await;
                 }
             }
-            anyhow::bail!("{}", format_provider_http_error(status, &text, retry_after));
+            anyhow::bail!("{}{hints}", format_provider_http_error(status, &text, retry_after));
         }
         let mut reader = SseLineReader::new(
             resp.bytes_stream()
@@ -1157,9 +1157,9 @@ impl Provider {
         };
         if !resp.status().is_success() {
             let status = resp.status();
-            let retry_after = retry_after_secs(&resp);
+            let retry_after = retry_after_secs(&resp); let hints = retry_hint_tags(status.as_u16(), resp.headers());
             let text = read_error_body(resp, cancel, self.settings.request_timeout_ms).await;
-            anyhow::bail!("{}", format_provider_http_error(status, &text, retry_after));
+            anyhow::bail!("{}{hints}", format_provider_http_error(status, &text, retry_after));
         }
         let mut reader = SseLineReader::new(
             resp.bytes_stream()
@@ -2005,6 +2005,30 @@ fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
         return None;
     }
     resp.headers().get("retry-after")?.to_str().ok()?.trim().parse().ok()
+}
+
+/// 오류 응답의 재시도 힌트를 문자열 꼬리표로(헤더는 본문을 읽기 전에만 있다) — `recovery.rs` 가 읽는다.
+fn retry_hint_tags(status: u16, headers: &reqwest::header::HeaderMap) -> String {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    let mut tags = String::new();
+    if text("x-should-retry").is_some_and(|v| v.eq_ignore_ascii_case("false")) {
+        tags.push_str(" [should-retry=false]");
+    }
+    if matches!(status, 429 | 503 | 529) && text("retry-after").is_none() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let unified = text("anthropic-ratelimit-unified-reset")
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|epoch| epoch.saturating_sub(now).saturating_mul(1000));
+        let wait = ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"]
+            .iter()
+            .filter_map(|name| text(name).and_then(crate::recovery::parse_go_duration_ms))
+            .chain(unified)
+            .max();
+        if let Some(ms) = wait.filter(|ms| *ms > 0) {
+            tags.push_str(&format!(" [retry-after-ms={ms}]"));
+        }
+    }
+    tags
 }
 
 pub fn format_provider_http_error(status: reqwest::StatusCode, text: &str, retry_after_secs: Option<u64>) -> String {

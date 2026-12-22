@@ -45,6 +45,33 @@ fn build_async_client(connect_timeout: Duration) -> reqwest::Client {
         .expect("shared async http client")
 }
 
+/// 미리 연결할 주소인가 — 평문 루프백(로컬 서버·시험용 모의 서버)은 얻는 것이 없고 로그만 남긴다.
+fn should_preconnect(base_url: &str) -> bool {
+    let base = base_url.trim();
+    let Ok(parsed) = reqwest::Url::parse(base) else { return false };
+    let loopback = parsed.host_str().is_some_and(|h| {
+        h.eq_ignore_ascii_case("localhost") || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    });
+    match parsed.scheme() {
+        "https" => true,
+        "http" => !loopback,
+        _ => false,
+    }
+}
+
+/// API 서버의 TCP·TLS 연결을 시작 때 미리 연다(plan2 P2-1). 결과는 버린다 — 실패하면 실제 요청이 새로 연결한다.
+pub fn preconnect(base_url: &str) {
+    if cfg!(test) || !should_preconnect(base_url) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+    let url = format!("{}/", base_url.trim().trim_end_matches('/'));
+    let client = shared_async_client().clone();
+    handle.spawn(async move {
+        let _ = client.head(&url).timeout(std::time::Duration::from_secs(10)).send().await;
+    });
+}
+
 /// 공용 비동기 HTTP 클라이언트 (`connect_timeout = 15s`, 전체 timeout 없음 — 스트리밍 안전).
 /// 개별 짧은 요청은 `RequestBuilder::timeout(...)` 으로 제한한다.
 pub fn shared_async_client() -> &'static reqwest::Client {
@@ -241,5 +268,18 @@ mod tests {
         let r1 = shared_http_runtime() as *const tokio::runtime::Runtime;
         let r2 = shared_http_runtime() as *const tokio::runtime::Runtime;
         assert_eq!(r1, r2);
+    }
+}
+
+#[cfg(test)]
+mod preconnect_tests {
+    #[test]
+    fn only_remote_or_tls_servers_are_warmed() {
+        for skip in ["", "stub://local", "http://127.0.0.1:8000/v1", "http://localhost:11434/v1", "http://[::1]:1/v1", "ftp://x"] {
+            assert!(!super::should_preconnect(skip), "{skip}");
+        }
+        for warm in ["https://api.anthropic.com", "https://remote.example/v1", "http://192.168.0.9:8000/v1"] {
+            assert!(super::should_preconnect(warm), "{warm}");
+        }
     }
 }

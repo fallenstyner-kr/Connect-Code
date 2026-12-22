@@ -355,6 +355,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     let mut settings = Settings::load(&args.config)?;
     settings.select_profile(args)?;
     settings.apply_cli(args);
+    crate::startup_prof::enable(args.profile_startup);
+    crate::startup_prof::mark("config_loaded");
+    // plan2 P2-1: 원격 서버면 TCP·TLS 연결을 디스크 작업과 겹쳐 미리 연다.
+    crate::http_pool::preconnect(&settings.base_url);
 
     // BUG-009: 명시된 --cwd 경로가 실제로 존재하지 않으면 즉시 오류로 알린다.
     if let Some(explicit_cwd) = &args.cwd {
@@ -492,6 +496,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             anyhow::bail!("system prompt assembly task was cancelled unexpectedly");
         }
     };
+    crate::startup_prof::mark("system_prompt_built");
 
     crate::i18n::set_ui_language(settings.language, args.host_language.as_deref().unwrap_or(""));
     let mut renderer = WebviewRenderer::new(&settings, &args.host_language);
@@ -1882,6 +1887,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let mut no_progress_attempts = 0usize;
         let mut last_auto_text = String::new();
         let mut overflow_retries = 0u32;
+        // plan2 P2-5: 입력은 들어가고 출력 상한만 넘칠 때의 상한(실행당 1회, 압축하면 푼다).
+        let mut overflow_output_cap: Option<u32> = None;
+        let mut overflow_output_capped = false;
         let mut had_tool_calls_in_prompt = false;
         let mut latest_todos: Vec<Value> = Vec::new();
         verified_in_loop = false;
@@ -2402,7 +2410,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
             // 판정이 준 출력 상한을 요청에 반영하되, 이전 턴에서 일시 축소된 상한이
             // 영구 고착되지 않도록 기본 설정(`base_max_tokens`)에서 매 턴 복원한다.
-            let turn_max_tokens = pre.max_output.unwrap_or(base_max_tokens).max(128);
+            let mut turn_max_tokens = pre.max_output.unwrap_or(base_max_tokens).max(128);
+            if let Some(cap) = overflow_output_cap {
+                turn_max_tokens = turn_max_tokens.min(cap);
+                // 기본값 8192 는 요청에 싣지 않는다(서버 기본값이 더 크면 또 넘친다).
+                if turn_max_tokens == 8_192 {
+                    turn_max_tokens -= 1;
+                }
+            }
             provider.set_max_tokens(turn_max_tokens);
             renderer.set_window(pre.window);
             let raw_req_est = compactor.total_tokens(&history).saturating_add(tools_tokens);
@@ -2529,7 +2544,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         }
                         // 창 크기 학습 (Phase 4-1) — 서버가 넘침 한계를 알려주면 그 창을 기억한다
                         // (원본 `parseContextOverflowLimit` → `ContextWindowRegistry.observe`).
-                        let overflow_limit = crate::p11_runtime::parse_context_overflow_limit(&msg);
+                        let components = crate::p11_runtime::parse_context_overflow_components(&msg);
+                        let overflow_limit = components
+                            .map(|(_, limit)| limit)
+                            .or_else(|| crate::p11_runtime::parse_context_overflow_limit(&msg));
                         if let Some(w) = overflow_limit {
                             if window_registry.observe(&window_key, w, now_ms()) {
                                 window_registry.save(&cwd);
@@ -2539,6 +2557,18 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     iterations,
                                 );
                             }
+                        }
+                        let room = components.and_then(|(input, limit)| crate::p11_runtime::output_room(input, limit));
+                        if let Some(room) = room.filter(|_| !overflow_output_capped) {
+                            overflow_output_capped = true;
+                            overflow_output_cap = Some(room);
+                            renderer.discard_attempt();
+                            renderer.event(&json!({
+                                "type": "status",
+                                "message": crate::i18n::tr(&format!("출력 상한이 창을 넘어 {room} 토큰으로 줄여 다시 보냅니다."), &format!("The output limit overflowed the window — retrying with {room} tokens.")),
+                            }));
+                            journal.record(crate::journal::RULE, &format!("overflow max_tokens={room}"), iterations);
+                            continue 'turn_loop;
                         }
                         if overflow_retries < 2 && crate::p11_runtime::is_context_overflow_error(&msg) {
                             overflow_retries += 1;
@@ -2561,6 +2591,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 );
                             if did_shrink || overflow_limit.is_some() {
                                 if did_shrink {
+                                    overflow_output_cap = None;
                                     compact_breaker.record_success();
                                     token_anchor = None;
                                     cache_break.notify_compaction();
@@ -2612,7 +2643,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         // QA21-추가조사(2026-12-05, plan/05 §1.5/§3.5): 서버의 `Retry-After`를
                         // 존중하고(`provider.rs`가 꼬리표로 실어 보낸다) ±30% 지터를 더한다 —
                         // 동시 실패한 여러 호출이 같은 타이밍에 몰려 재시도하지 않게 한다.
-                        let retry_after = crate::recovery::parse_retry_after_secs(&msg);
+                        let retry_after = crate::recovery::parse_retry_after_secs(&msg)
+                            .or_else(|| crate::recovery::parse_retry_after_ms_tag(&msg).map(|ms| ms.div_ceil(1000)));
                         let delay = retry_policy.jittered_delay_ms_for(attempt, kind, retry_after);
                         let in_time = request_deadline
                             .map_or(true, |deadline| tokio::time::Instant::now() + Duration::from_millis(delay) < deadline);
@@ -6469,6 +6501,7 @@ async fn stream_turn(
                 }
             }
             Some(ev) = rx.recv() => {
+                crate::startup_prof::mark("first_token");
                 if first_token_ms.is_none() {
                     first_token_ms = Some(started.elapsed().as_millis() as u64);
                 }
@@ -6514,6 +6547,7 @@ async fn stream_turn(
     let turn = done.expect("stream turn completes with a Turn");
     // 완결 직후 남은 조각을 전부 소진한다 (채널에 마지막 조각이 남을 수 있다).
     while let Ok(ev) = rx.try_recv() {
+        crate::startup_prof::mark("first_token");
         if first_token_ms.is_none() {
             first_token_ms = Some(started.elapsed().as_millis() as u64);
         }

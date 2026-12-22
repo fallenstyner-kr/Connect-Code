@@ -12,9 +12,10 @@
 //! 출력은 stdout 에 JSON Lines. `--output-format webview` 면 웹뷰 프로토콜 메시지,
 //! `json` 면 런타임 이벤트 원문. stderr 는 진단 전용.
 
-use connect_engine::{agent, args, config, doctor, i18n, provider, session, webview};
+use connect_engine::{agent, args, config, doctor, i18n, provider, session, startup_prof, webview};
 
 fn main() {
+    startup_prof::begin();
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -27,6 +28,9 @@ fn main() {
         eprintln!("{}", i18n::localize(&e.to_string()));
     }
     let code = exit_code_of(result.is_ok());
+    if let Some(path) = startup_prof::finish() {
+        eprintln!("connect-engine: startup profile: {}", path.display());
+    }
     // 25차 QA(2026-12-06, TEST-M1): 그냥 `rt` 를 드롭하면(스코프를 벗어나며) tokio 기본 동작상
     // 블로킹 풀의 미완료 작업(`"async":true` 훅 — `exec_gate.rs` 참조)이 끝나길 **무기한** 기다려,
     // 느린 비동기 훅만큼 CLI 프로세스 종료 자체가 늦어졌다(실측: 15초 훅 → 종료까지 17초).
