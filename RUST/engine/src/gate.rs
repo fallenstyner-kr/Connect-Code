@@ -222,6 +222,90 @@ impl ToolOutputGate {
 
 /// 잘린 결과에 붙는 안내 — 모델이 "전체를 어떻게 다시 얻는지"를 알 수 있어야 같은 호출을 되풀이하지 않는다.
 /// (`read_file` 은 이미 읽은 것으로 단축 응답을 받으므로, 범위를 좁혀 읽거나 원본을 복원하라고 알려야 한다.)
+/// plan2 P2-2 — 한 턴의 도구 결과를 모두 더한 예산(문자): 창의 20% 를 문자로 환산, 게이트 한도보다 작지 않게.
+pub fn turn_budget_chars(window_tokens: u32, gate_threshold: usize) -> usize {
+    ((window_tokens as usize).saturating_mul(4) / 5).max(gate_threshold)
+}
+
+impl ToolOutputGate {
+    /// plan2 P2-2 — 하나씩은 게이트 한도 아래여도 합이 `budget` 을 넘으면, `eligible` 인 도구 결과를
+    /// 큰 것부터 미리보기로 줄인다. 원본은 `save(artifact_id, 원본)` 으로 보관한다 — 보관하지 못하면
+    /// 그 결과는 건드리지 않는다. 줄인 메시지의 위치를 돌려준다.
+    pub fn fit_turn_results(
+        &mut self,
+        messages: &mut [Value],
+        budget: usize,
+        eligible: &dyn Fn(&str) -> Option<String>,
+        save: &dyn Fn(&str, &str) -> bool,
+    ) -> Vec<usize> {
+        let mut sized: Vec<(usize, usize)> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m["role"] == "tool")
+            .filter_map(|(i, m)| Some((i, m["content"].as_str()?.chars().count())))
+            .collect();
+        let mut total: usize = sized.iter().map(|(_, n)| n).sum();
+        if total <= budget || sized.is_empty() {
+            return Vec::new();
+        }
+        // 결과마다 남길 미리보기 — 몫을 고르게 나누되 읽을 수 있을 만큼은 남긴다.
+        let preview = (budget / sized.len())
+            .saturating_sub(TURN_ENVELOPE_CHARS)
+            .clamp(TURN_PREVIEW_MIN, self.threshold_chars.max(TURN_PREVIEW_MIN));
+        sized.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut changed = Vec::new();
+        for (i, len) in sized {
+            if total <= budget {
+                break;
+            }
+            // 미리보기에 봉투(안내·지문)가 붙으므로 그보다 작은 결과는 줄여도 이득이 없다.
+            if len <= preview + TURN_ENVELOPE_CHARS {
+                continue;
+            }
+            let Some(tool) = messages[i]["tool_call_id"].as_str().and_then(eligible) else { continue };
+            let Some(content) = messages[i]["content"].as_str().map(str::to_string) else { continue };
+            let replaced = match serde_json::from_str::<Value>(&content) {
+                Ok(mut v) if v["truncated"] == true && v["artifactId"].is_string() => {
+                    shrink_envelope(&mut v, preview).then(|| v.to_string())
+                }
+                _ => {
+                    let saved = std::mem::replace(&mut self.threshold_chars, preview);
+                    let gated = self.process(&tool, &content);
+                    self.threshold_chars = saved;
+                    match gated.artifact_id {
+                        Some(id) if save(&id, &content) => Some(gated.envelope.to_string()),
+                        _ => None,
+                    }
+                }
+            };
+            let Some(replaced) = replaced else { continue };
+            total = total.saturating_sub(len) + replaced.chars().count();
+            messages[i]["content"] = json!(replaced);
+            changed.push(i);
+        }
+        changed
+    }
+}
+
+const TURN_PREVIEW_MIN: usize = 1_000;
+const TURN_ENVELOPE_CHARS: usize = 800;
+
+/// 이미 게이트된 봉투의 앞·뒤를 더 줄인다 — `artifactId` 는 그대로라 원본은 계속 복원된다.
+fn shrink_envelope(v: &mut Value, preview: usize) -> bool {
+    let head_keep = (preview / 5).max(1);
+    let tail_keep = preview.saturating_sub(head_keep).max(1);
+    let (Some(head), Some(tail)) = (v["head"].as_str(), v["tail"].as_str()) else { return false };
+    let (head_len, tail_len) = (head.chars().count(), tail.chars().count());
+    if head_len <= head_keep && tail_len <= tail_keep {
+        return false;
+    }
+    let head: String = head.chars().take(head_keep).collect();
+    let tail: String = tail.chars().skip(tail_len.saturating_sub(tail_keep)).collect();
+    v["head"] = json!(head);
+    v["tail"] = json!(tail);
+    true
+}
+
 fn truncation_note(tool_name: &str, artifact_id: &str, full_sha256: &str) -> String {
     let how_ko = if tool_name == "read_file" {
         format!("가운데가 생략됐다. 같은 파일을 그대로 다시 읽지 말고 read_file 에 offset/limit 으로 필요한 구간만 읽거나, context_restore(artifactId=\"{artifact_id}\", lineStart=…)로 원본을 구간별로 복원하라.")
@@ -239,6 +323,64 @@ fn truncation_note(tool_name: &str, artifact_id: &str, full_sha256: &str) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_over_budget_shrinks_the_biggest_results_first_and_keeps_them_restorable() {
+        let mut g = ToolOutputGate::new(20_000);
+        let saved = std::cell::RefCell::new(Vec::<(String, usize)>::new());
+        let tool = |id: &str, n: usize| json!({ "role": "tool", "tool_call_id": id, "content": "x".repeat(n) });
+        let mut msgs = vec![
+            json!({ "role": "assistant", "content": "" }),
+            tool("small", 500),
+            tool("big", 15_000),
+            tool("mid", 9_000),
+            tool("kept", 18_000),
+        ];
+        let changed = g.fit_turn_results(
+            &mut msgs,
+            30_000,
+            &|id| (id != "kept").then(|| "bash".to_string()),
+            &|id, s| {
+                saved.borrow_mut().push((id.to_string(), s.len()));
+                true
+            },
+        );
+        assert_eq!(changed, vec![2, 3], "큰 것부터, 제외한 것은 건드리지 않는다");
+        // 제외한 것이 없으면 봉투까지 더한 합이 예산 안에 든다.
+        let mut all: Vec<Value> = (0..8).map(|i| tool(&i.to_string(), 13_000)).collect();
+        g.fit_turn_results(&mut all, 52_428, &|_| Some("read_file".into()), &|_, _| true);
+        let total: usize = all.iter().map(|m| m["content"].as_str().unwrap().chars().count()).sum();
+        assert!(total <= 52_428, "{total}");
+        saved.borrow_mut().truncate(2);
+        assert_eq!(saved.borrow().iter().map(|(_, n)| *n).collect::<Vec<_>>(), vec![15_000, 9_000]);
+        assert_eq!(msgs[1]["content"].as_str().unwrap().len(), 500);
+        assert_eq!(msgs[4]["content"].as_str().unwrap().len(), 18_000);
+        let env: Value = serde_json::from_str(msgs[2]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(env["totalChars"], 15_000);
+        assert!(env["artifactId"].is_string());
+        assert_eq!(g.threshold_chars, 20_000, "게이트 한도는 되돌린다");
+    }
+
+    #[test]
+    fn a_turn_within_budget_is_left_alone_and_envelopes_shrink_without_a_new_artifact() {
+        let mut g = ToolOutputGate::new(1_000);
+        let env = g.process("bash", &"y".repeat(9_000)).envelope.to_string();
+        g.threshold_chars = 20_000;
+        let big = g.process("bash", &"z".repeat(50_000)).envelope;
+        let id = big["artifactId"].clone();
+        let mut msgs = vec![
+            json!({ "role": "tool", "tool_call_id": "a", "content": big.to_string() }),
+            json!({ "role": "tool", "tool_call_id": "b", "content": env.clone() }),
+        ];
+        assert!(g.fit_turn_results(&mut msgs, 100_000, &|_| Some("bash".into()), &|_, _| true).is_empty());
+        let changed = g.fit_turn_results(&mut msgs, 5_000, &|_| Some("bash".into()), &|_, _| {
+            panic!("이미 보관한 결과는 다시 보관하지 않는다")
+        });
+        assert_eq!(changed, vec![0]);
+        let v: Value = serde_json::from_str(msgs[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(v["artifactId"], id);
+        assert!(v["head"].as_str().unwrap().len() + v["tail"].as_str().unwrap().len() <= 2_500);
+    }
 
     #[test]
     fn small_output_passthrough() {

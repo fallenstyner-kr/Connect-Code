@@ -1811,6 +1811,14 @@ fn epoch_field(conv: &Value, key: &str) -> Option<u64> {
     }
 }
 
+/// 활성 대화를 마지막으로 저장한 시각(에포크 초). 모르면 0.
+pub fn active_updated_at(session_file: &Path) -> u64 {
+    let store = read_store(session_file);
+    active_index(&store)
+        .and_then(|i| epoch_field(&store["conversations"][i], "updatedAt"))
+        .unwrap_or(0)
+}
+
 pub fn epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -540,6 +540,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         });
     }
 
+    // plan2 P2-3: 이 대화를 마지막으로 쓴 시각 — 아래 복구가 저장 시각을 바꾸기 전에 읽는다.
+    let mut last_assistant_at = crate::session::active_updated_at(&session_file);
     // 강제 종료로 저장되지 못한 턴이 있으면 먼저 이력에 넣는다.
     crate::session::recover_interrupted_turns(&session_file);
     crate::session::repair_unanswered_tool_calls(&session_file);
@@ -1890,6 +1892,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // plan2 P2-5: 입력은 들어가고 출력 상한만 넘칠 때의 상한(실행당 1회, 압축하면 푼다).
         let mut overflow_output_cap: Option<u32> = None;
         let mut overflow_output_capped = false;
+        // plan2 P2-11: 지시에 적은 출력 토큰 예산 — 다 쓰기 전에 끝내면 이어서 시킨다.
+        let token_budget = crate::p11_runtime::parse_prompt_token_budget(&prompt);
+        let budget_output_start = usage_output;
+        let (mut budget_checks, mut budget_last_used, mut budget_last_delta) = (0u32, 0u64, 0u64);
         let mut had_tool_calls_in_prompt = false;
         let mut latest_todos: Vec<Value> = Vec::new();
         verified_in_loop = false;
@@ -2219,6 +2225,36 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     .unwrap_or(0.55),
                 summary_circuit_open: compact_breaker.is_open(),
             };
+            // plan2 P2-3: 오래 쉬었다 이어 가면 서버 캐시는 이미 없다 — 옛 도구 결과를 비워 다시 보내는
+            // 양을 줄인다(원본은 보관해 `context_restore` 로 되살린다).
+            let now_secs = crate::session::epoch_secs();
+            if settings.raw_bool("compaction.timeBased.enabled", true)
+                && crate::compact::evaluate_time_based_trigger(
+                    last_assistant_at,
+                    now_secs,
+                    settings.raw_u64("compaction.timeBased.gapMinutes", 60),
+                )
+            {
+                last_assistant_at = now_secs;
+                if history.len().saturating_sub(leading_system_count(&history)) > saved_cursor {
+                    let _ = save_history_delta(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
+                }
+                let repo = crate::gate::ArtifactRepository::open(&cwd);
+                let keep = settings.raw_u64("compaction.timeBased.keepRecent", 5).min(100) as usize;
+                let (changed, evicted) = crate::compact::time_based_microcompact(&mut history, keep, &mut |tool, text| {
+                    let id = format!("art-{tool}-{}", uuid::Uuid::new_v4().simple());
+                    repo.put(&id, text).ok().map(|_| id)
+                });
+                if changed {
+                    for path in &evicted {
+                        executor.mark_file_evicted(path);
+                    }
+                    token_anchor = None;
+                    cache_break.notify_compaction();
+                    journal.record(crate::journal::RULE, "time-based microcompaction: old tool results cleared", iterations);
+                    let _ = compact_session_history(&session_file, &run_id, &history, &mut saved_cursor, Some(&cwd)).await;
+                }
+            }
             // plan/03 §3.4: 직전 프로바이더 실측 앵커가 유효하면 새로 추가된 tail 만 O(1) 합산한다.
             let est_now = if let Some((anchor_len, anchor_tok)) = token_anchor {
                 if history.len() >= anchor_len {
@@ -2724,6 +2760,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 let _ = token_calibration.save_if_shifted(&cwd, 0.05);
             }
             usage_output += turn.output_tokens;
+            last_assistant_at = crate::session::epoch_secs();
             if run_ttft_ms.is_none() {
                 run_ttft_ms = turn_ttft;
             }
@@ -2983,6 +3020,35 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                 }
 
+                if let Some(budget) = token_budget.filter(|_| can_continue) {
+                    let used = usage_output.saturating_add(turn.output_tokens).saturating_sub(budget_output_start);
+                    let delta = used.saturating_sub(budget_last_used);
+                    if crate::p11_runtime::token_budget_continues(budget, used, budget_checks, delta, budget_last_delta) {
+                        match drain_control(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await {
+                            ControlDrain::None => {}
+                            other => {
+                                pre_drained = Some(other);
+                                break;
+                            }
+                        }
+                        budget_checks += 1;
+                        budget_last_used = used;
+                        budget_last_delta = delta;
+                        auto_continues += 1;
+                        history.push(json!({
+                            "role": "user",
+                            "content": format!(
+                                "[Token Budget] {used} of {budget} output tokens used ({}%). Keep working on the request with the remaining budget: deepen or verify the work. Do not repeat what you already wrote.",
+                                used.saturating_mul(100) / budget.max(1)
+                            ),
+                        }));
+                        renderer.event(&json!({ "type": "text-delta", "text": "\n\n" }));
+                        turn_text.push_str("\n\n");
+                        journal.record(crate::journal::RULE, &format!("token budget continue {used}/{budget}"), iterations);
+                        continue;
+                    }
+                }
+
                 break;
             }
 
@@ -3133,6 +3199,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 stream_outcomes = map;
             }
+            let turn_tools_start = history.len();
             for batch in tool_batches {
                 let batch_indices: Vec<usize> = match batch {
                     tools::ExecutionBatch::Parallel(idxs) => idxs,
@@ -4919,6 +4986,34 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 }
             }
+            // plan2 P2-2: 하나씩은 작아도 한 턴의 도구 결과 합이 창을 크게 차지하면 큰 것부터 줄인다.
+            if gate_enabled && turn_tools_start < history.len() {
+                let repo = crate::gate::ArtifactRepository::open(&cwd);
+                let budget = crate::gate::turn_budget_chars(effective_window, gate.threshold_chars);
+                let call_of = |id: &str| turn.tool_calls.iter().find(|tc| tc.id == id);
+                let turn_messages = &mut history[turn_tools_start..];
+                let shrunk = gate.fit_turn_results(
+                    turn_messages,
+                    budget,
+                    &|id| call_of(id).map(|tc| tools::normalize_tool_name(&tc.name)).filter(|n| n != "context_restore"),
+                    &|id, text| repo.put(id, text).is_ok(),
+                );
+                for &i in &shrunk {
+                    let call = turn_messages[i]["tool_call_id"].as_str().and_then(call_of);
+                    if let Some(tc) = call.filter(|tc| tools::normalize_tool_name(&tc.name) == "read_file") {
+                        if let Some(p) = tc.input["path"].as_str() {
+                            executor.mark_file_evicted(p);
+                        }
+                    }
+                }
+                if !shrunk.is_empty() {
+                    journal.record(
+                        crate::journal::RULE,
+                        &format!("turn tool budget {budget}: shrunk {} result(s)", shrunk.len()),
+                        iterations,
+                    );
+                }
+            }
             // tool 메시지 사이에 user 메시지를 끼우면 tool_call 짝이 깨지며,
             // 연속 user 메시지는 엄격한 템플릿에서 거부되므로 하나로 병합해 싣는다(P1-1).
             let mut combined_user_notes = deferred_context;
@@ -5877,6 +5972,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 if desktop_state.bound.is_some() && crate::session::active_id(&session_file) != own_session {
                     desktop_state.bound = None;
                 }
+                last_assistant_at = crate::session::active_updated_at(&session_file);
                 crate::session::repair_unanswered_tool_calls(&session_file);
                 history = load_history(&session_file);
                 crate::desktop::image_store::retire_older_markers(&mut history, 0);

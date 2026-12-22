@@ -1407,6 +1407,68 @@ pub async fn preflight_gate_async(
 
 /// plan/03 §3.5-2: 압축 전 히스토리에서 가장 최근에 성공적으로 읽거나 편집한 파일 경로 최대
 /// `max_files` 개를 최신순 중복 제거하여 수집한다(실패 호출 제외).
+/// plan2 P2-3 — 비운 도구 결과 자리에 남기는 표시.
+const CLEARED_NOTE: &str = "Old tool result content cleared";
+/// 이보다 짧은 결과는 비워도 줄지 않는다.
+const CLEAR_MIN_CHARS: usize = 600;
+
+/// 마지막 어시스턴트 응답 뒤로 `gap_minutes` 이상 지났는가 — 서버 캐시가 이미 사라졌을 시간.
+/// 시각을 모르거나(0) 간격이 0 이면 발동하지 않는다.
+pub fn evaluate_time_based_trigger(last_assistant_at: u64, now: u64, gap_minutes: u64) -> bool {
+    last_assistant_at > 0 && gap_minutes > 0 && now > last_assistant_at && (now - last_assistant_at) / 60 >= gap_minutes
+}
+
+/// 최근 `keep_recent` 개를 뺀 오래된 도구 결과의 내용을 비운다(메시지와 호출 짝은 그대로).
+/// 원본은 `save(도구 이름, 원본)` 이 돌려준 artifactId 로 복원할 수 있고, 보관하지 못하면 비우지 않는다.
+/// 바뀌었는지와, 내용이 비워진 `read_file` 경로(읽기 캐시에서 퇴거할 것)를 돌려준다.
+pub fn time_based_microcompact(
+    history: &mut [Value],
+    keep_recent: usize,
+    save: &mut dyn FnMut(&str, &str) -> Option<String>,
+) -> (bool, Vec<String>) {
+    let mut calls = std::collections::HashMap::new();
+    for msg in history.iter().filter(|m| m["role"] == "assistant") {
+        for tc in msg["tool_calls"].as_array().into_iter().flatten() {
+            let name = crate::tools::normalize_tool_name(tc["function"]["name"].as_str().unwrap_or(""));
+            let path = serde_json::from_str::<Value>(tc["function"]["arguments"].as_str().unwrap_or(""))
+                .ok()
+                .and_then(|a| a["path"].as_str().map(str::to_string));
+            calls.insert(tc["id"].as_str().unwrap_or("").to_string(), (name, path));
+        }
+    }
+    let tools: Vec<usize> = (0..history.len()).filter(|&i| history[i]["role"] == "tool").collect();
+    let old = &tools[..tools.len().saturating_sub(keep_recent)];
+    let mut changed = false;
+    let mut evicted = Vec::new();
+    for &i in old {
+        let Some(content) = history[i]["content"].as_str() else { continue };
+        if content.len() <= CLEAR_MIN_CHARS || content.contains(CLEARED_NOTE) {
+            continue;
+        }
+        let (name, path) = history[i]["tool_call_id"]
+            .as_str()
+            .and_then(|id| calls.get(id))
+            .cloned()
+            .unwrap_or_else(|| ("tool".to_string(), None));
+        // 이미 게이트된 봉투면 그 보관분을 가리킨다 — 원본이 거기 있다.
+        let kept = serde_json::from_str::<Value>(content)
+            .ok()
+            .and_then(|v| v["artifactId"].as_str().map(str::to_string));
+        let Some(id) = kept.or_else(|| save(&name, content)) else { continue };
+        history[i]["content"] = json!(json!({
+            "cleared": true,
+            "artifactId": id,
+            "note": format!("{CLEARED_NOTE} after a long pause. Restore it with context_restore(artifactId=\"{id}\") if needed."),
+        })
+        .to_string());
+        changed = true;
+        if name == "read_file" {
+            evicted.extend(path);
+        }
+    }
+    (changed, evicted)
+}
+
 pub fn collect_recent_touched_files(history: &[Value], max_files: usize) -> Vec<String> {
     if max_files == 0 {
         return Vec::new();
@@ -2952,5 +3014,53 @@ mod tests {
         let out = shrunk2[1]["content"].as_str().unwrap();
         assert!(out.contains("3000자→1500자"), "{out}");
         assert!(out.chars().count() < 1600, "{}", out.chars().count());
+    }
+
+    #[test]
+    fn the_time_trigger_needs_a_known_time_and_a_long_enough_gap() {
+        assert!(!evaluate_time_based_trigger(0, 100_000, 60), "시각을 모르면 발동하지 않는다");
+        assert!(!evaluate_time_based_trigger(1, 100_000, 0), "간격 0 은 끔");
+        assert!(!evaluate_time_based_trigger(100_000, 100_000 + 59 * 60, 60));
+        assert!(evaluate_time_based_trigger(100_000, 100_000 + 60 * 60, 60));
+        assert!(!evaluate_time_based_trigger(200_000, 100_000, 60), "시계가 뒤로 간 경우");
+    }
+
+    #[test]
+    fn a_long_pause_clears_old_tool_results_but_keeps_the_pairs_and_the_originals() {
+        let call = |id: &str, name: &str, args: &str| json!({ "role": "assistant", "content": "", "tool_calls": [ { "id": id, "type": "function", "function": { "name": name, "arguments": args } } ] });
+        let result = |id: &str, content: String| json!({ "role": "tool", "tool_call_id": id, "content": content });
+        let mut history = vec![
+            json!({ "role": "system", "content": "s" }),
+            call("a", "read_file", "{\"path\":\"src/a.rs\"}"),
+            result("a", "x".repeat(2_000)),
+            call("b", "bash", "{}"),
+            result("b", json!({ "truncated": true, "artifactId": "art-bash-1", "head": "y".repeat(900) }).to_string()),
+            call("c", "bash", "{}"),
+            result("c", "short".into()),
+            call("d", "bash", "{}"),
+            result("d", "z".repeat(2_000)),
+        ];
+        let mut saved = Vec::new();
+        let (changed, evicted) = time_based_microcompact(&mut history, 1, &mut |tool, text| {
+            saved.push((tool.to_string(), text.len()));
+            Some("art-new".to_string())
+        });
+        assert!(changed);
+        assert_eq!(evicted, vec!["src/a.rs".to_string()]);
+        assert_eq!(saved, vec![("read_file".to_string(), 2_000)], "이미 보관한 봉투와 짧은 결과는 다시 보관하지 않는다");
+        assert!(history[2]["content"].as_str().unwrap().contains("art-new"));
+        assert!(history[4]["content"].as_str().unwrap().contains("art-bash-1"));
+        assert_eq!(history[6]["content"], "short");
+        assert_eq!(history[8]["content"].as_str().unwrap().len(), 2_000, "최근 것은 남긴다");
+        assert_eq!(history[2]["tool_call_id"], "a");
+        let again = time_based_microcompact(&mut history, 1, &mut |_, _| panic!("이미 비운 것은 다시 만지지 않는다"));
+        assert!(!again.0);
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_saved_is_not_cleared() {
+        let mut history = vec![json!({ "role": "tool", "tool_call_id": "a", "content": "x".repeat(2_000) })];
+        assert!(!time_based_microcompact(&mut history, 0, &mut |_, _| None).0);
+        assert_eq!(history[0]["content"].as_str().unwrap().len(), 2_000);
     }
 }

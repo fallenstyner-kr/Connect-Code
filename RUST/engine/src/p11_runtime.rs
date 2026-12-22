@@ -122,6 +122,37 @@ pub fn parse_context_overflow_components(message: &str) -> Option<(u32, u32)> {
     plausible(input, limit).then_some((input, limit))
 }
 
+/// plan2 P2-11 — 지시에 적은 출력 토큰 예산(`+500k`, `+1.5M`, `use 2M tokens`). 짧은 표기는 글의
+/// 처음이나 끝에 있을 때만 — 본문의 "+5m" 같은 말을 예산으로 읽지 않는다.
+pub fn parse_prompt_token_budget(prompt: &str) -> Option<u64> {
+    static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            r"(?i)^\s*\+(\d+(?:\.\d+)?)\s*(k|m|b)\b",
+            r"(?i)\s\+(\d+(?:\.\d+)?)\s*(k|m|b)\s*[.!?]?\s*$",
+            r"(?i)\b(?:use|spend)\s+(\d+(?:\.\d+)?)\s*(k|m|b)\s*tokens?\b",
+        ]
+        .iter()
+        .filter_map(|p| regex::Regex::new(p).ok())
+        .collect()
+    });
+    let found = patterns.iter().find_map(|re| re.captures(prompt))?;
+    let scale = match found[2].to_ascii_lowercase().as_str() {
+        "k" => 1e3,
+        "m" => 1e6,
+        _ => 1e9,
+    };
+    let budget = found[1].parse::<f64>().ok()? * scale;
+    (budget >= 1.0).then_some(budget as u64)
+}
+
+/// 예산이 있는 지시를 더 이어 가게 할지. 예산의 90% 를 썼으면 멈추고, 3번 넘게 이어 갔는데 두 번 연속
+/// 500 토큰도 늘지 않았으면 헛도는 것으로 본다.
+pub fn token_budget_continues(budget: u64, used: u64, continuations: u32, delta: u64, prev_delta: u64) -> bool {
+    let stalled = continuations >= 3 && delta < 500 && prev_delta < 500;
+    used < budget / 10 * 9 && !stalled
+}
+
 /// 위 오류 뒤에 다시 보낼 `max_tokens`. 남은 자리가 답 하나도 못 담으면 `None`(압축 경로로).
 pub fn output_room(input: u32, limit: u32) -> Option<u32> {
     let room = limit.saturating_sub(input).saturating_sub((limit / 50).min(1_000));
@@ -1576,5 +1607,24 @@ mod overflow_room_tests {
         assert_eq!(output_room(199_500, 200_000), None, "답을 담을 자리가 없으면 압축한다");
         // 입력 자체가 창을 넘는 오류는 여기서 다루지 않는다.
         assert_eq!(parse_context_overflow_components("prompt is too long: 210000 tokens > 200000 maximum"), None);
+    }
+
+    #[test]
+    fn a_token_budget_is_read_only_where_it_is_written_as_one() {
+        assert_eq!(parse_prompt_token_budget("+500k 전체를 점검해"), Some(500_000));
+        assert_eq!(parse_prompt_token_budget("refactor this +1.5M."), Some(1_500_000));
+        assert_eq!(parse_prompt_token_budget("please use 2M tokens on it"), Some(2_000_000));
+        assert_eq!(parse_prompt_token_budget("Spend 30k token here"), Some(30_000));
+        assert_eq!(parse_prompt_token_budget("the offset is +5m from the start of the file"), None);
+        assert_eq!(parse_prompt_token_budget("500k 줄짜리 파일"), None);
+    }
+
+    #[test]
+    fn a_budget_stops_near_its_end_or_when_continuing_adds_nothing() {
+        assert!(token_budget_continues(10_000, 2_000, 0, 2_000, 0));
+        assert!(!token_budget_continues(10_000, 9_000, 1, 3_000, 3_000), "90% 를 썼다");
+        assert!(token_budget_continues(100_000, 3_000, 2, 100, 100), "3번까지는 본다");
+        assert!(!token_budget_continues(100_000, 3_000, 3, 100, 100));
+        assert!(token_budget_continues(100_000, 9_000, 3, 4_000, 100), "한 번 적었던 것만으로는 멈추지 않는다");
     }
 }
