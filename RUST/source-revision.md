@@ -4542,3 +4542,11 @@ plan_skydive P5-1·P5-2. `desktop/unix/` 에 `DesktopDriver` 구현 셋(X11·Hyp
 - macOS: CoreGraphics 직접 호출. 주 모니터만, 좌표는 물리 픽셀. 비상 정지는 Esc 상태 15ms 확인(우리가 보낸 Esc 는 250ms 동안 제외), 그 밖의 개입은 실행기의 눌린 키·커서 확인. `CGDisplayCreateImage` 는 macOS 14 에서 폐기 예정이라 15 이상에서는 캡처가 안 될 수 있다.
 
 검증: Windows 전체 빌드와 시험(해석·변환 시험 포함), 드라이버 모듈만 묶은 임시 크레이트를 `x86_64-unknown-linux-gnu`·`x86_64-apple-darwin` 으로 타입 검사(통과). **엔진 전체의 Linux·macOS 빌드는 확인하지 못했다**(C 컴파일러가 필요한 의존성). **macOS·Linux 에서 실행한 적이 없다.**
+
+### 플러그인 훅의 차단 문구가 없는 도구 이름을 말하던 것 (2026-12-22)
+
+context-mode 의 `PreToolUse` 훅은 16KB 넘는 파일의 `offset`·`limit` 없는 읽기를 막고 `mcp__plugin_context-mode_context-mode__ctx_execute` 를 쓰라고 한다. 이 엔진의 이름은 `mcp_context-mode_ctx_execute` 라 모델이 찾지 못하고 같은 읽기를 반복해 `Tool Loop Recovery` 까지 갔다(실사용 세션). 모델이 그 이름으로 **부르면** 풀어 주는 처리는 이미 있었지만 부르지 않았다.
+
+`agent.rs::hook_block_for_call`: 차단 사유의 `mcp__…` 이름을 이 실행의 이름으로 바꾸고, 도구 목록이 줄어 숨겨져 있으면 `tool_search` 의 `call` 로 부르라고, 아예 없으면 없다고 알린다. `read_file` 을 통째로 불렀고 사유가 크기 제한을 말하면 `offset`·`limit` 안내를 붙인다. 훅의 판정은 바꾸지 않는다. 세션 시작·프롬프트 훅이 넣는 안내문의 이름은 바꾸지 않았다.
+
+검증: 시험 1건 추가, 전체 2244건 통과. 실제 context-mode 2.2.20(훅+MCP 서버)을 격리 환경에 붙이고 모의 모델로 CLI 를 돌려 모델이 받는 문구와 `offset`·`limit` 읽기의 통과를 확인. 실제 모델이 새 문구를 따르는지는 확인하지 못했다.

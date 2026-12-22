@@ -3354,7 +3354,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         break 'outer;
                     }
                     if let Some(reason) = pre.blocked {
-                        let msg = hook_block_message(&reason);
+                        let catalog = [mcp_defs.as_slice(), &skill_defs, &plugin_defs].concat();
+                        let msg = hook_block_for_call(&reason, &tc.name, &input, &tools_schema, &catalog);
                         history.push(json!({
                             "role": "tool",
                             "tool_call_id": tc.id,
@@ -3876,7 +3877,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     break 'outer;
                 }
                 if let Some(reason) = pre_hooks.blocked {
-                    let msg = hook_block_message(&reason);
+                    let catalog = [mcp_defs.as_slice(), &skill_defs, &plugin_defs].concat();
+                    let msg = hook_block_for_call(&reason, &tc.name, &input, &tools_schema, &catalog);
                     history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -10288,6 +10290,56 @@ fn hook_block_message(reason: &str) -> String {
     )
 }
 
+/// 플러그인 훅은 Claude Code 식 MCP 이름(`mcp__plugin_x_x__tool`)을 쓰라며 막는다. 모델의 도구 목록에는
+/// 그 이름이 없어 막힌 호출을 되풀이했다(2026-12-22 실사용, context-mode 의 큰 파일 읽기) — 이 실행의
+/// 이름으로 바꾸고, 목록에서 숨겨졌거나 없으면 그렇게 알린다. `visible` 은 이번 요청의 도구, `catalog` 는 숨은 것까지.
+fn hook_block_for_call(reason: &str, tool: &str, input: &Value, visible: &[Value], catalog: &[Value]) -> String {
+    fn names(defs: &[Value]) -> impl Iterator<Item = &str> {
+        defs.iter().filter_map(|d| d["function"]["name"].as_str())
+    }
+    let shown: std::collections::BTreeSet<&str> = names(visible).collect();
+    let all: std::collections::BTreeSet<&str> = names(visible).chain(names(catalog)).collect();
+    let mut mentioned: Vec<&str> = reason
+        .match_indices("mcp__")
+        .map(|(at, _)| {
+            let rest = &reason[at..];
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(rest.len());
+            &rest[..end]
+        })
+        .collect();
+    // 긴 것부터 바꿔야 한 이름이 다른 이름의 앞부분이어도 깨지지 않는다.
+    mentioned.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    mentioned.dedup();
+    let mut text = reason.to_string();
+    let mut notes = Vec::new();
+    for called in mentioned {
+        match crate::mcp::resolve_claude_mcp_name(called, all.iter().copied()) {
+            Some(real) => {
+                text = text.replace(called, &real);
+                if !shown.contains(real.as_str()) {
+                    notes.push(crate::i18n::tr(
+                        &format!("`{real}` 는 지금 도구 목록에 없습니다 — tool_search 에 call=\"{real}\" 와 arguments 를 주어 부르세요."),
+                        &format!("`{real}` is not in your tool list right now — call it through tool_search with call=\"{real}\" and arguments."),
+                    ));
+                }
+            }
+            None => notes.push(crate::i18n::tr(
+                &format!("`{called}` 도구는 이 실행에서 쓸 수 없습니다."),
+                &format!("The tool `{called}` is not available in this run."),
+            )),
+        }
+    }
+    let lower = reason.to_lowercase();
+    let whole_read = tool == "read_file" && input["offset"].is_null() && input["limit"].is_null();
+    if whole_read && (lower.contains("limit") || lower.contains("large")) {
+        notes.push(crate::i18n::tr(
+            "read_file 에 offset 과 limit 를 주면 필요한 부분만 나눠 읽을 수 있습니다. 같은 호출을 되풀이하지 마세요.",
+            "read_file with offset and limit reads just the part you need. Do not repeat the same call.",
+        ));
+    }
+    std::iter::once(hook_block_message(&text)).chain(notes).collect::<Vec<_>>().join("\n")
+}
+
 /// 단일 sub-agent 실행 — 원본 `SubagentRunner`(delegate_task, `BUG-026`).
 ///
 /// 작업공간 도구를 최대 12턴 실행하고 `PermissionPolicy`를 준수한 뒤 최종 텍스트를 반환한다.
@@ -10556,7 +10608,7 @@ pub async fn run_subagent(
                             history.push(json!({
                                 "role": "tool",
                                 "tool_call_id": tc.id,
-                                "content": json!({ "ok": false, "error": hook_block_message(&reason) }).to_string(),
+                                "content": json!({ "ok": false, "error": hook_block_for_call(&reason, &tc.name, &tc.input, &sub_tools, &[]) }).to_string(),
                             }));
                             continue;
                         }
@@ -15994,6 +16046,31 @@ mod desktop_tool_tests {
 
     fn count(events: &[String], needle: &str) -> usize {
         events.iter().filter(|e| e.contains(needle)).count()
+    }
+
+    #[test]
+    fn a_hook_block_names_the_tools_the_model_actually_has() {
+        let def = |name: &str| serde_json::json!({ "function": { "name": name } });
+        let shown = [def("read_file"), def("tool_search")];
+        let hidden = [def("mcp_context-mode_ctx_execute")];
+        let reason = "context-mode: 170280-byte file, over the one-read limit. Run mcp__plugin_context-mode_context-mode__ctx_execute(language, code)";
+        let block = |input, catalog: &[serde_json::Value]| super::hook_block_for_call(reason, "read_file", &input, &shown, catalog);
+
+        let msg = block(serde_json::json!({ "path": "a.rs" }), &hidden);
+        assert!(msg.contains("mcp_context-mode_ctx_execute(language") && !msg.contains("mcp__plugin"), "{msg}");
+        assert!(msg.contains("call=\"mcp_context-mode_ctx_execute\"") && msg.contains("offset"), "{msg}");
+
+        // 이 실행에 없는 도구는 없다고 알리고, 나눠 읽는 호출에는 읽기 안내를 붙이지 않는다.
+        let msg = block(serde_json::json!({ "path": "a.rs", "offset": 1, "limit": 50 }), &[]);
+        assert!(msg.contains("mcp__plugin_context-mode_context-mode__ctx_execute"), "{msg}");
+        assert_eq!(msg.lines().count(), 2, "{msg}");
+
+        // 목록에 보이면 이름만 바꾼다. 이름이 없는 사유는 그대로다.
+        let both = [def("mcp_context-mode_ctx_execute")];
+        let visible = super::hook_block_for_call(reason, "bash", &serde_json::json!({}), &both, &both);
+        assert_eq!(visible.lines().count(), 1, "{visible}");
+        let plain = super::hook_block_for_call("no", "bash", &serde_json::json!({}), &shown, &[]);
+        assert_eq!(plain, super::hook_block_message("no"));
     }
 
     #[test]
