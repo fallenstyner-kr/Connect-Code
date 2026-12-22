@@ -455,7 +455,7 @@ pub fn is_chord(chord: &str) -> bool {
 }
 
 /// 정규화된 조합(`primary+shift+s`)을 누를 순서의 키 목록으로. 마지막 조각이 주 키, 앞 조각은 수식키.
-/// `primary` 는 Windows 에서 Ctrl 이다. 모르는 조각이 있으면 `None`.
+/// `primary` 는 Windows·Linux 에서 Ctrl, macOS 에서 Command 다. 모르는 조각이 있으면 `None`.
 pub fn chord_keys(chord: &str) -> Option<Vec<Key>> {
     chord.split('+').map(vk_of).collect()
 }
@@ -464,6 +464,7 @@ fn vk_of(name: &str) -> Option<Key> {
     let plain = |vk: u16| Some(Key { vk, extended: false });
     let ext = |vk: u16| Some(Key { vk, extended: true });
     match name {
+        "primary" if cfg!(target_os = "macos") => ext(0x5B),
         "ctrl" | "primary" => plain(0x11),
         "shift" => plain(0x10),
         "alt" => plain(0x12),

@@ -395,7 +395,16 @@ pub fn current_with(grid: Option<GridSel>) -> Result<Box<dyn DesktopDriver>, Des
     {
         Ok(Box::new(crate::desktop::windows::WindowsDriver::with_grid(grid)?))
     }
-    #[cfg(not(windows))]
+    // macOS·Linux 는 `desktop.experimentalUnix` 를 켠 때만 여기까지 온다(`mod.rs::platform_supported`).
+    #[cfg(target_os = "linux")]
+    {
+        crate::desktop::unix::linux_driver(grid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(crate::desktop::unix::mac::MacDriver::new(grid)))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = grid;
         Err(DesktopError::Unsupported)

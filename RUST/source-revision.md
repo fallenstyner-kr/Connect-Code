@@ -4532,3 +4532,13 @@ plan/41 중 v1.3.16 에서 적용하지 않은 항목과 plan/42 의 부작용(4
 ### P4-10 WGC 캡처 (2026-12-22)
 
 모니터 전체 캡처를 Windows.Graphics.Capture 로 읽고(`windows/wgc.rs`), 안 되면 GDI. 영역 캡처(클릭 직전 바이트 비교)는 그대로 GDI 다. 세션을 처음 여는 데 637ms 가 걸려, 준비 전의 요청은 기다리지 않고 GDI 로 읽고 뒤에서 연다. 실행이 끝나거나 30초 동안 요청이 없으면 닫는다(노란 테두리 해제). 2초 넘게 새 프레임이 없으면 마지막 프레임을 쓰지 않는다. **실측(1920×1080, release)**: GDI 19~36ms, WGC 1~9ms, 화면 차이 0.1% 미만(움직이는 부분). **확인하지 못한 것**: 다중 모니터, 배율 100% 아닌 화면, HDR, 잠금·원격 데스크톱 전환, 노란 테두리 표시.
+
+### P5 macOS·Linux 드라이버 (2026-12-22)
+
+plan_skydive P5-1·P5-2. `desktop/unix/` 에 `DesktopDriver` 구현 셋(X11·Hyprland·macOS)을 더했다. 새 의존성 없음. 설정 `desktop.experimentalUnix`(기본 꺼짐)를 켜야 Windows 밖에서 화면 도구가 보인다. `primary` 수식키는 macOS 에서 Command.
+
+- X11: `xdotool`·`xprop`·`xwd`·`xinput`(고정 경로, 셸 없음, 5초 한도). 비상 정지는 `xinput test-xi2 --root` 의 원시 사건 — XTEST 장치에서 온 것은 우리 입력으로 본다(다른 프로그램의 XTEST 주입도 사용자 입력으로 세지 않는 점이 Windows 와 다르다). 자동 반복이 없어 Esc 길게 누르기는 안 된다.
+- Hyprland: 전역 키를 감시할 수 없어 `start_input_monitor` 가 오류 — 읽기만.
+- macOS: CoreGraphics 직접 호출. 주 모니터만, 좌표는 물리 픽셀. 비상 정지는 Esc 상태 15ms 확인(우리가 보낸 Esc 는 250ms 동안 제외), 그 밖의 개입은 실행기의 눌린 키·커서 확인. `CGDisplayCreateImage` 는 macOS 14 에서 폐기 예정이라 15 이상에서는 캡처가 안 될 수 있다.
+
+검증: Windows 전체 빌드와 시험(해석·변환 시험 포함), 드라이버 모듈만 묶은 임시 크레이트를 `x86_64-unknown-linux-gnu`·`x86_64-apple-darwin` 으로 타입 검사(통과). **엔진 전체의 Linux·macOS 빌드는 확인하지 못했다**(C 컴파일러가 필요한 의존성). **macOS·Linux 에서 실행한 적이 없다.**

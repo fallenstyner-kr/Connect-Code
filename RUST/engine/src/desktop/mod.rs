@@ -16,6 +16,10 @@ pub fn close_capture() {
     windows::wgc::close();
 }
 pub mod marks;
+/// macOS·Linux 드라이버(P5, 실기 미확인). Windows 에서는 순수 부분을 시험할 때만 컴파일한다.
+#[cfg(any(test, not(windows)))]
+#[cfg_attr(windows, allow(dead_code))]
+pub mod unix;
 pub mod numbers;
 pub mod monitors;
 pub mod report;
@@ -152,7 +156,7 @@ impl Unavailable {
     pub fn message(self) -> &'static str {
         match self {
             Unavailable::Disabled => "Desktop control is turned off in settings.",
-            Unavailable::NotWindows => "Desktop control is only available on Windows.",
+            Unavailable::NotWindows => "Desktop control is only available on Windows (the macOS and Linux drivers are experimental and off: desktop.experimentalUnix).",
             Unavailable::VisionBlocked => "Desktop control is off because this server is remote, so the screen would not be sent.",
             Unavailable::SmallWindow => "Desktop control is off because the context window is small.",
         }
@@ -173,7 +177,12 @@ impl Unavailable {
 
 /// 메인 에이전트의 이번 요청에서 데스크톱 도구를 노출할지 — 처음 걸리는 사유를 돌려준다.
 pub fn availability(s: &crate::config::Settings, effective_window: u32) -> Result<(), Unavailable> {
-    availability_on(s, effective_window, cfg!(windows))
+    availability_on(s, effective_window, platform_supported(s))
+}
+
+/// Windows, 또는 실험 설정 `desktop.experimentalUnix` 를 켠 macOS·Linux(P5 — 실기에서 돌리지 않았다).
+fn platform_supported(s: &crate::config::Settings) -> bool {
+    cfg!(windows) || (cfg!(any(target_os = "macos", target_os = "linux")) && s.raw_bool("desktop.experimentalUnix", false))
 }
 
 fn availability_on(s: &crate::config::Settings, effective_window: u32, windows: bool) -> Result<(), Unavailable> {
