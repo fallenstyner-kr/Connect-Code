@@ -84,7 +84,7 @@ pub fn count_value_tokens(v: &Value) -> u64 {
         Value::String(s) if s.starts_with("data:image/") && s.contains(";base64,") => IMAGE_BLOCK_TOKENS,
         // plan_skydive P0: 살아 있는 스크린샷 표지는 요청에서 이미지 한 장이 된다.
         Value::String(s) => {
-            estimate_tokens(s) + 1 + crate::desktop::image_store::live_count(s) as u64 * IMAGE_BLOCK_TOKENS
+            estimate_tokens(s) + 1 + crate::desktop::image_store::live_tokens(s, IMAGE_BLOCK_TOKENS)
         }
         Value::Array(arr) => 1 + arr.iter().map(count_value_tokens).sum::<u64>(),
         // plan2 P2-17: Base64 이미지·문서 블록은 문자열 길이로 세면 1MB 가 25만 토큰이 되어 한 턴 만에

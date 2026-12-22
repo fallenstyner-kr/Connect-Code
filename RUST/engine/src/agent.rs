@@ -5668,6 +5668,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             // Q-16: 화면 전송 동의는 "실행당 1회" 다 — 상주 엔진의 다음 실행은 새로 묻는다 (동의는 저장하지 않는다).
             if args.daemon {
                 desktop_state.screen_consented = false;
+                desktop_state.seen = None;
             }
             if ids_aware {
                 let next_ids = queue.pending().first().map(|p| p.client_ids.clone());
@@ -6988,10 +6989,16 @@ fn stage_tool_images(images: Vec<tools::ToolImage>, deferred: &mut Vec<String>) 
     for image in images {
         let (w, h) = (image.width, image.height);
         let id = crate::desktop::image_store::put(image.mime, image.b64, w, h);
-        deferred.push(match image.kind {
-            crate::desktop::image_store::MarkerKind::Screenshot => crate::desktop::image_store::marker(&id, w, h),
-            crate::desktop::image_store::MarkerKind::ToolImage => crate::desktop::image_store::tool_marker(&id, w, h),
-        });
+        use crate::desktop::image_store::{marker, tool_marker, MarkerKind};
+        match (image.kind, deferred.last_mut()) {
+            // 연속 화면은 앞 장에 `+` 로 잇는다.
+            (MarkerKind::Sequence, Some(last)) => {
+                last.push('+');
+                last.push_str(&marker(&id, w, h));
+            }
+            (MarkerKind::Screenshot | MarkerKind::Sequence, _) => deferred.push(marker(&id, w, h)),
+            (MarkerKind::ToolImage, _) => deferred.push(tool_marker(&id, w, h)),
+        }
     }
 }
 
@@ -7780,6 +7787,7 @@ async fn run_desktop_tool(
     match tools::normalize_tool_name(&tc.name).as_str() {
         crate::desktop::SCREENSHOT => desktop_screenshot(ctx, state, input).await,
         crate::desktop::BIND => desktop_bind(ctx, state, input).await,
+        crate::desktop::WATCH => desktop_watch(ctx, state, input).await,
         // 노출 상수가 꺼져 있으면 모델이 이름을 불러도 거부한다 (plan_skydive 00 §3 규칙 4).
         crate::desktop::ACT => desktop_act(ctx, state, input, crate::desktop::act_exposed()).await,
         _ => DesktopRun::Done(tools::ToolOutcome::denied("Unknown desktop tool.")),
@@ -8070,6 +8078,118 @@ async fn desktop_bind(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::R
     done(tools::ToolOutcome::ok(format!("Connected to {app}. Take a screenshot to see it."), json!({ "bound": app })))
 }
 
+/// 첫 단계가 클릭인데 그 자리가 모델이 마지막으로 본 화면과 크게 다른가.
+fn screen_moved_since_seen(state: &crate::desktop::RunState, binding: &crate::desktop::guard::Binding) -> bool {
+    let Some((rect, frame)) = &state.seen else { return false };
+    if *rect != binding.display.grid {
+        return false;
+    }
+    binding
+        .targets
+        .iter()
+        .find(|t| t.step == 0)
+        .is_some_and(|t| crate::desktop::watch::looks_different(&crate::desktop::background::crop(frame, *rect, t.patch), &t.pixels))
+}
+
+/// `desktop_watch` (P4-10) — 잠깐 지켜보고 바뀐 화면을 시간순으로 돌려준다. 읽기 전용.
+async fn desktop_watch(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::RunState, input: &Value) -> DesktopRun {
+    use crate::desktop::watch;
+    let background = in_background(ctx.settings);
+    let bound = state.bound.clone();
+    if background && bound.is_none() {
+        return DesktopRun::Done(not_bound());
+    }
+    match ensure_screen_consent(&mut ctx, state, SCREEN_CONSENT_WAIT).await {
+        PermissionDecision::Allowed => {}
+        PermissionDecision::Aborted => return DesktopRun::Aborted,
+        _ => return DesktopRun::Done(tools::ToolOutcome::denied("Screen sharing was not approved.")),
+    }
+    let desk = crate::desktop::DesktopSettings::from_settings(ctx.settings);
+    let delta_crop = ctx.settings.raw_bool("desktop.deltaCrop", true);
+    let params = watch::Params::from_input(input);
+    let grid = state.grid;
+    let (stop, _poller) = watch_stop(&ctx);
+    let job_stop = stop.clone();
+    let bound_target = bound.filter(|_| background).map(|b| (b.window.pid, b.start));
+    let watched = desktop_blocking(move || {
+        use std::sync::atomic::Ordering;
+        let driver = crate::desktop::driver::current_with(grid)?;
+        let origin = match bound_target {
+            Some(_) => (0, 0),
+            None => {
+                let d = driver.display()?;
+                (d.grid.x, d.grid.y)
+            }
+        };
+        let capture = || match bound_target {
+            // 백그라운드는 연결한 앱의 창만. 창이 바뀌어 크기가 달라지면 그대로 변화로 잡힌다.
+            Some((pid, start)) => driver.bg_capture(pid, start).map(|(frame, _)| frame),
+            None => {
+                let mut frame = driver.capture(None)?;
+                crate::desktop::scale::mask_rects(&mut frame, origin, &driver.own_window_rects());
+                Ok(frame)
+            }
+        };
+        let shots = watch::collect(params, capture, |ms| driver.pause(ms), || driver.now_ms(), || job_stop.load(Ordering::SeqCst))?;
+        let display = driver.display()?;
+        // 여러 장이라 전체 화면도 1280px 를 넘기지 않는다.
+        let edge = desk.max_image_edge.min(1280);
+        let mut images = Vec::new();
+        let mut frames = Vec::new();
+        for (i, shot) in shots.iter().enumerate() {
+            let (w, h) = (shot.frame.width, shot.frame.height);
+            let (sent_w, sent_h) = crate::desktop::scale::fit_size(w, h, edge);
+            let scale = f64::from(sent_w) / f64::from(w.max(1));
+            let at = (shot.at_ms as f64 / 1000.0 * 100.0).round() / 100.0;
+            let scaled = |v: i32| (f64::from(v) * scale).round() as i64;
+            let (picture, info) = match watch::crop_of(&shots, i, delta_crop) {
+                Some(r) => (
+                    desktop_image(watch::cut(&shot.frame, r), &[], (0, 0), (f64::from(r.width.max(r.height)) * scale).ceil() as u32, desk.jpeg_quality),
+                    json!({ "frame": i + 1, "t": at, "kind": "crop", "x": scaled(r.x), "y": scaled(r.y), "width": scaled(r.width), "height": scaled(r.height), "of": [sent_w, sent_h] }),
+                ),
+                None => (
+                    desktop_image(shot.frame.clone(), &[], (0, 0), edge, desk.jpeg_quality),
+                    json!({ "frame": i + 1, "t": at, "kind": "full" }),
+                ),
+            };
+            let Some((mut image, _)) = picture else { continue };
+            if !images.is_empty() {
+                image.kind = crate::desktop::image_store::MarkerKind::Sequence;
+            }
+            images.push(image);
+            frames.push(info);
+        }
+        let last = shots.into_iter().next_back().map(|s| (display.grid, s.frame));
+        Ok::<_, crate::desktop::driver::DesktopError>((images, frames, last))
+    })
+    .await;
+    if *ctx.cancel_rx.borrow() {
+        return DesktopRun::Aborted;
+    }
+    let (images, frames, last) = match watched {
+        Ok(Ok(done)) if !done.0.is_empty() => done,
+        Ok(Ok(_)) => return DesktopRun::Done(screenshot_failure("no image could be made".into())),
+        Ok(Err(e)) => return DesktopRun::Done(screenshot_failure(e.to_string())),
+        Err(why) => return DesktopRun::Done(screenshot_failure(why)),
+    };
+    if !background {
+        state.seen = last;
+    }
+    let count = images.len();
+    let mut outcome = tools::ToolOutcome::ok(
+        format!("Watched for up to {} ms: {count} image(s), in order.", params.duration_ms),
+        json!({
+            "frames": frames,
+            "changed": count > 1,
+            "coordinates": "Positions in desktop actions use 0-1000 on each axis of a full image, not of a crop."
+        }),
+    );
+    for image in images {
+        outcome = outcome.with_image(image);
+    }
+    DesktopRun::Done(outcome)
+}
+
 fn not_bound() -> tools::ToolOutcome {
     desktop_act_failure("no-target-app", "No app is connected. Use desktop_bind (list, then bind) first.")
 }
@@ -8082,7 +8202,8 @@ async fn background_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::d
         PermissionDecision::Aborted => return DesktopRun::Aborted,
         _ => return DesktopRun::Done(tools::ToolOutcome::denied("Screen sharing was not approved.")),
     }
-    let max_edge = crate::desktop::DesktopSettings::from_settings(ctx.settings).max_image_edge;
+    let desk = crate::desktop::DesktopSettings::from_settings(ctx.settings);
+    let (max_edge, quality) = (desk.max_image_edge, desk.jpeg_quality);
     let (pid, start) = (bound.window.pid, bound.start);
     let shot = desktop_blocking(move || {
         let driver = crate::desktop::driver::current()?;
@@ -8090,7 +8211,7 @@ async fn background_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::d
             return Ok(None);
         }
         let (frame, region) = driver.bg_capture(pid, start)?;
-        Ok::<_, crate::desktop::driver::DesktopError>(desktop_image(frame, &[], (region.x, region.y), max_edge).map(|(image, _)| (image, region)))
+        Ok::<_, crate::desktop::driver::DesktopError>(desktop_image(frame, &[], (region.x, region.y), max_edge, quality).map(|(image, _)| (image, region)))
     })
     .await;
     DesktopRun::Done(match shot {
@@ -8373,7 +8494,7 @@ async fn desktop_bg_act(
         state.session_started = true;
         ctx.renderer.event(&json!({ "type": "desktop-session", "active": true, "background": bound.window.exe }));
     }
-    let max_edge = desk.max_image_edge;
+    let (max_edge, quality) = (desk.max_image_edge, desk.jpeg_quality);
     let worker = {
         let (d, b, t, stop, bus) = (driver.clone(), batch.clone(), bound.clone(), stop.clone(), bus.clone());
         desktop_blocking(move || {
@@ -8403,7 +8524,7 @@ async fn desktop_bg_act(
         if let Some(bound) = state.bound.as_mut() {
             bound.region = Some(region);
         }
-        desktop_image(frame, &[], (region.x, region.y), max_edge)
+        desktop_image(frame, &[], (region.x, region.y), max_edge, quality)
     });
     let result = report::result_json_compared(&batch, &run, changed, 0);
     let summary = report::summary(&run);
@@ -8589,7 +8710,8 @@ async fn desktop_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desk
     if *ctx.cancel_rx.borrow() {
         return DesktopRun::Aborted;
     }
-    let max_edge = crate::desktop::DesktopSettings::from_settings(ctx.settings).max_image_edge;
+    let desk = crate::desktop::DesktopSettings::from_settings(ctx.settings);
+    let (max_edge, quality) = (desk.max_image_edge, desk.jpeg_quality);
     // 캡처는 수십~수백 ms 다 — 기다리는 동안에도 중지를 듣는다.
     let mut work = tokio::task::spawn_blocking(move || {
         let driver = crate::desktop::driver::current_with(Some(sel))?;
@@ -8597,7 +8719,7 @@ async fn desktop_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desk
         let display = driver.display()?;
         // 화면에 찍힌 Connect Code 자기 창은 모델에 보내지 않는다 — 검게 칠한다. 캡처 원점은 고른 모니터의 왼쪽 위다.
         let masked = crate::desktop::scale::mask_rects(&mut frame, (display.grid.x, display.grid.y), &driver.own_window_rects());
-        crate::desktop::scale::to_png(&frame, max_edge).map(|(png, w, h)| (png, w, h, display, masked))
+        crate::desktop::scale::encode(&frame, max_edge, quality).map(|(mime, bytes, w, h)| (mime, bytes, w, h, display, masked, frame))
     });
     let mut stop = ctx.cancel_rx.clone();
     let joined = tokio::select! {
@@ -8608,8 +8730,9 @@ async fn desktop_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desk
     match joined {
         Err(e) => fail(format!("capture worker panicked: {e}")),
         Ok(Err(e)) => fail(e.to_string()),
-        Ok(Ok((png, w, h, display, masked))) => {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        Ok(Ok((mime, bytes, w, h, display, masked, frame))) => {
+            state.seen = Some((display.grid, frame));
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             // 이 모니터를 이번 실행의 기본으로 기억한다 — 다음 스크린샷과 `desktop_act` 가 같은 모니터를 쓴다.
             state.grid = Some(sel);
             let primary = list.iter().any(|m| m.index == index && m.primary);
@@ -8630,7 +8753,7 @@ async fn desktop_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desk
                     format!("Display {index} of {}, {}x{} (sent as {w}x{h}).", list.len(), display.grid.width, display.grid.height),
                     result,
                 )
-                .with_image(tools::ToolImage { mime: "image/png", b64, width: w, height: h, kind: crate::desktop::image_store::MarkerKind::Screenshot }),
+                .with_image(tools::ToolImage { mime, b64, width: w, height: h, kind: crate::desktop::image_store::MarkerKind::Screenshot }),
             )
         }
     }
@@ -8668,19 +8791,20 @@ fn desktop_act_failure(stopped: &str, detail: impl Into<String>) -> tools::ToolO
     )
 }
 
-/// 화면을 PNG 이미지로 — 호출 쪽이 `to_png` 와 인코딩을 블로킹에서 돌린다.
+/// 화면을 모델에 보낼 이미지로 — 호출 쪽이 블로킹에서 돌린다.
 fn desktop_image(
     mut frame: crate::desktop::driver::Frame,
     masks: &[crate::desktop::driver::Rect],
     origin: (i32, i32),
     max_edge: u32,
+    quality: Option<f32>,
 ) -> Option<(tools::ToolImage, bool)> {
     use base64::Engine as _;
     let masked = crate::desktop::scale::mask_rects(&mut frame, origin, masks);
-    let (png, width, height) = crate::desktop::scale::to_png(&frame, max_edge).ok()?;
+    let (mime, bytes, width, height) = crate::desktop::scale::encode(&frame, max_edge, quality).ok()?;
     let image = tools::ToolImage {
-        mime: "image/png",
-        b64: base64::engine::general_purpose::STANDARD.encode(&png),
+        mime,
+        b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
         width,
         height,
         kind: crate::desktop::image_store::MarkerKind::Screenshot,
@@ -9029,11 +9153,33 @@ async fn desktop_act_inner(
             }
         }
         let (b, bind, d, s, from_now, k) = (batch.clone(), binding.clone(), driver.clone(), stop.clone(), from, bus.clone());
+        // 모델이 본 화면과 지금 첫 클릭 자리가 다르면 누르지 않는다(P4-10).
+        if from == 0 && screen_moved_since_seen(state, &binding) {
+            let frame = driver.clone();
+            let (max_edge, quality) = (desk.max_image_edge, desk.jpeg_quality);
+            let shot = desktop_blocking(move || {
+                frame.capture(None).ok().map(|f| (desktop_image(f.clone(), &frame.own_window_rects(), origin, max_edge, quality), f))
+            })
+            .await
+            .ok()
+            .flatten();
+            let outcome = desktop_act_failure(
+                "screen-changed-since-screenshot",
+                "The place you were about to click looks different from the last image you saw, so nothing was sent. Look at the new image and plan again.",
+            );
+            return DesktopRun::Done(match shot {
+                Some((Some((image, _)), raw)) => {
+                    state.seen = Some((binding.display.grid, raw));
+                    outcome.with_image(image)
+                }
+                _ => outcome,
+            });
+        }
         let job = move || {
             let before = d.capture(None).ok();
             let report = runner::run_with(&b, &bind, from_now, &*d, &|| s.load(Ordering::SeqCst), Some(&k));
-            d.pause(300);
-            let after = d.capture(None).ok();
+            let cancel = || s.load(Ordering::SeqCst);
+            let after = crate::desktop::watch::settled(before.as_ref(), || d.capture(None).ok(), |ms| d.pause(ms), cancel);
             let masks = d.own_window_rects();
             (report, before, after, masks)
         };
@@ -9070,7 +9216,7 @@ async fn desktop_act_inner(
     }
 
     // 13. 결과 — 멈췄더라도 지금 화면을 보낸다 (STOP-5).
-    let max_edge = desk.max_image_edge;
+    let (max_edge, quality) = (desk.max_image_edge, desk.jpeg_quality);
     let image_is_old = report::image_is_stale(last_after.is_some(), last_round_after_ok);
     let frame = match last_after {
         Some(pair) => Some(pair),
@@ -9082,8 +9228,10 @@ async fn desktop_act_inner(
                 .flatten()
         }
     };
+    // 다음 묶음이 이 화면을 기준으로 한다.
+    state.seen = frame.as_ref().and_then(|(f, _)| grid.map(|g| (g.rect, f.clone())));
     let image = match frame {
-        Some((frame, masks)) => desktop_blocking(move || desktop_image(frame, &masks, origin, max_edge)).await.ok().flatten(),
+        Some((frame, masks)) => desktop_blocking(move || desktop_image(frame, &masks, origin, max_edge, quality)).await.ok().flatten(),
         None => None,
     };
     let masked = image.as_ref().is_some_and(|(_, masked)| *masked);
@@ -15868,8 +16016,8 @@ mod desktop_tool_tests {
         assert!(crate::desktop::definitions(&s, 65_536, vis, false, true).is_empty(), "off by default");
         s.raw["desktop"] = json!({ "enabled": true });
         let on = crate::desktop::definitions(&s, 65_536, vis, false, true);
-        // 플랫폼·비전 설정에 따라 비어 있을 수 있다 — 보이는 경우는 화면 읽기와 입력, 그 둘뿐이다.
-        assert!(on.len() <= 2);
+        // 플랫폼·비전 설정에 따라 비어 있을 수 있다 — 보이는 경우는 화면 읽기 둘(스크린샷·지켜보기)과 입력뿐이다.
+        assert!(on.len() <= 3);
         assert!(crate::desktop::definitions(&s, 4_096, vis, false, true).is_empty(), "small window hides it");
     }
 
@@ -16512,14 +16660,15 @@ mod desktop_tool_tests {
         assert!(!b64.is_empty());
         assert!(!outcome.result.to_string().contains(b64.as_str()));
         assert!(!outcome.message.contains(b64.as_str()));
-        assert_eq!(outcome.images[0].mime, "image/png");
+        // 기본은 JPEG — Windows 가 아니면 PNG.
+        assert_eq!(outcome.images[0].mime, if cfg!(windows) { "image/jpeg" } else { "image/png" });
     }
 
     #[tokio::test]
     async fn screenshot_hides_connect_codes_own_window_and_says_so() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut fx = Fixture::new();
-        fx.settings.raw["desktop"] = json!({ "enabled": true });
+        fx.settings.raw["desktop"] = json!({ "enabled": true, "imageFormat": "png" });
         fx.settings.base_url = "http://127.0.0.1:8000/v1".into();
         let script = fx.dir.join("fake.json");
         std::fs::write(
@@ -16619,7 +16768,7 @@ mod desktop_tool_tests {
 
     /// 가짜 드라이버 대본으로 `desktop_screenshot` 을 한 번 부른다.
     async fn shoot(fx: &mut Fixture, state: &mut crate::desktop::RunState, script: &str, input: Value, yes: bool) -> tools::ToolOutcome {
-        fx.settings.raw["desktop"] = json!({ "enabled": true });
+        fx.settings.raw["desktop"] = json!({ "enabled": true, "imageFormat": "png" });
         fx.settings.base_url = "http://127.0.0.1:8000/v1".into();
         let path = fx.dir.join("fake.json");
         std::fs::write(&path, script).unwrap();
@@ -16800,6 +16949,51 @@ mod desktop_tool_tests {
         assert!(outcome.ok, "{} {}", outcome.message, outcome.result);
         let targets = move_targets(&env);
         assert!(targets.contains(&(32, 16)), "주 모니터 중앙이어야 한다: {targets:?}");
+    }
+
+    #[tokio::test]
+    async fn watch_returns_the_changed_frames_in_order_as_one_group() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let mut state = crate::desktop::RunState::default();
+        fx.settings.raw["desktop"] = json!({ "enabled": true });
+        fx.settings.base_url = "http://127.0.0.1:8000/v1".into();
+        let path = fx.dir.join("fake.json");
+        std::fs::write(&path, r#"{"display":{"primary":[0,0,64,32]},
+            "frames":[{"color":[10,10,10]},{"color":[200,10,10]},{"color":[10,200,10]}]}"#).unwrap();
+        std::env::set_var("CONNECT_DESKTOP_FAKE", &path);
+        let tc = ToolCall { id: "w".into(), name: "desktop_watch".into(), input: json!({}) };
+        let outcome = done(run_desktop_tool(fx.ctx(true, true), &mut state, &tc, &json!({ "duration_ms": 2000, "fps": 2 })).await);
+        std::env::remove_var("CONNECT_DESKTOP_FAKE");
+        assert!(outcome.ok, "{}", outcome.message);
+        assert_eq!(outcome.images.len(), 3, "{}", outcome.result);
+        assert_eq!(outcome.result["frames"][2]["t"], 1.0, "{}", outcome.result);
+        let mut deferred = Vec::new();
+        stage_tool_images(outcome.images, &mut deferred);
+        assert_eq!(deferred.len(), 1, "{deferred:?}");
+        assert_eq!(crate::desktop::image_store::live_count(&deferred[0]), 3);
+        assert!(state.seen.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_click_is_not_sent_when_its_target_changed_since_the_model_saw_it() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = ActEnv::new(&mut fx);
+        fx.settings.mode = crate::config::RunMode::Auto;
+        let mut state = crate::desktop::RunState::default();
+        let tc = ToolCall { id: "s".into(), name: "desktop_screenshot".into(), input: json!({}) };
+        assert!(done(run_desktop_tool(fx.ctx(false, true), &mut state, &tc, &json!({})).await).ok);
+        // 모델이 답을 만드는 사이에 화면이 통째로 바뀌었다.
+        let script = std::fs::read_to_string(&env.script).unwrap().replace("[10,10,10]", "[240,240,240]");
+        std::fs::write(&env.script, script).unwrap();
+        let input = json!({ "steps": [{ "action": "click", "x": 500, "y": 500, "effect": "none" }] });
+        let outcome = done(desktop_act(fx.ctx(false, true), &mut state, &input, true).await);
+        assert_eq!(outcome.result["stopped"], "screen-changed-since-screenshot", "{}", outcome.result);
+        assert!(env.input_ops().is_empty() && outcome.images.len() == 1, "{:?}", env.input_ops());
+        // 새 화면을 본 뒤에는 누른다.
+        let outcome = done(desktop_act(fx.ctx(false, true), &mut state, &input, true).await);
+        assert!(outcome.ok, "{} {}", outcome.message, outcome.result);
     }
 
     // ── 백그라운드 모드(P4-8) ────────────────────────────────────────────

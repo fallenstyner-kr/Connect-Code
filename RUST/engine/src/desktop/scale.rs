@@ -24,27 +24,47 @@ pub fn downscale_to_rgb(frame: &Frame, max_edge: u32) -> (u32, u32, Vec<u8>) {
     }
     let (nw_us, nh_us) = (nw as usize, nh as usize);
     let mut rgb = Vec::with_capacity(nw_us * nh_us * 3);
+    // 대상 열 u 가 덮는 원본 열 범위 [x0, x1) — 최소 한 칸.
+    let columns: Vec<(usize, usize)> =
+        (0..nw_us).map(|u| (u * w / nw_us, (((u + 1) * w) / nw_us).max(u * w / nw_us + 1).min(w))).collect();
+    let mut sums = vec![[0u32; 3]; nw_us];
     for v in 0..nh_us {
-        // 대상 행 v 가 덮는 원본 행 범위 [y0, y1) — 최소 한 줄.
         let y0 = v * h / nh_us;
         let y1 = (((v + 1) * h) / nh_us).max(y0 + 1).min(h);
-        for u in 0..nw_us {
-            let x0 = u * w / nw_us;
-            let x1 = (((u + 1) * w) / nw_us).max(x0 + 1).min(w);
-            let (mut sb, mut sg, mut sr) = (0u64, 0u64, 0u64);
-            for y in y0..y1 {
-                let row = &frame.bgra[(y * w + x0) * 4..(y * w + x1) * 4];
-                for px in row.chunks_exact(4) {
-                    sb += u64::from(px[0]);
-                    sg += u64::from(px[1]);
-                    sr += u64::from(px[2]);
+        sums.fill([0; 3]);
+        // 원본 행을 한 번씩 앞에서부터 읽는다(캐시).
+        for y in y0..y1 {
+            let row = &frame.bgra[y * w * 4..(y + 1) * w * 4];
+            for (sum, &(x0, x1)) in sums.iter_mut().zip(&columns) {
+                for px in row[x0 * 4..x1 * 4].chunks_exact(4) {
+                    sum[0] += u32::from(px[0]);
+                    sum[1] += u32::from(px[1]);
+                    sum[2] += u32::from(px[2]);
                 }
             }
-            let area = ((y1 - y0) * (x1 - x0)) as u64;
-            rgb.extend_from_slice(&[(sr / area) as u8, (sg / area) as u8, (sb / area) as u8]);
+        }
+        for (sum, &(x0, x1)) in sums.iter().zip(&columns) {
+            let area = ((y1 - y0) * (x1 - x0)) as u32;
+            rgb.extend_from_slice(&[(sum[2] / area) as u8, (sum[1] / area) as u8, (sum[0] / area) as u8]);
         }
     }
     (nw, nh, rgb)
+}
+
+/// 모델에 보낼 이미지 — `quality` 가 있으면 JPEG(Windows), 없거나 만들지 못하면 PNG.
+/// 반환: (MIME, 바이트, 너비, 높이).
+pub fn encode(frame: &Frame, max_edge: u32, quality: Option<f32>) -> Result<(&'static str, Vec<u8>, u32, u32), DesktopError> {
+    #[cfg(windows)]
+    if let Some(quality) = quality {
+        if frame.width != 0 && frame.height != 0 && frame.bgra.len() == frame.width as usize * frame.height as usize * 4 {
+            let (w, h, rgb) = downscale_to_rgb(frame, max_edge);
+            if let Ok(jpeg) = super::windows::wic::jpeg(w, h, &rgb, quality) {
+                return Ok(("image/jpeg", jpeg, w, h));
+            }
+        }
+    }
+    let _ = quality;
+    to_png(frame, max_edge).map(|(png, w, h)| ("image/png", png, w, h))
 }
 
 /// 프레임 → PNG(축소 포함). 반환: (png 바이트, 너비, 높이).

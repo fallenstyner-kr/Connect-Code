@@ -28,18 +28,20 @@ pub const RETIRED_TOOL: &str = "[Tool Image omitted — an earlier image. Call t
 pub enum MarkerKind {
     Screenshot,
     ToolImage,
+    /// 앞 화면에 이어지는 연속 화면(P4-10) — 표지는 스크린샷과 같고 `+` 로 이어 붙는다.
+    Sequence,
 }
 
 impl MarkerKind {
     fn retired_text(self) -> &'static str {
         match self {
-            MarkerKind::Screenshot => RETIRED,
+            MarkerKind::Screenshot | MarkerKind::Sequence => RETIRED,
             MarkerKind::ToolImage => RETIRED_TOOL,
         }
     }
 }
 
-const MAX_ENTRIES: usize = 4;
+const MAX_ENTRIES: usize = 12;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct StoredImage {
@@ -140,6 +142,19 @@ pub fn live_count(text: &str) -> usize {
     live_spans(text).len()
 }
 
+/// 살아 있는 표지들의 토큰 추정 — 작은 이미지(바뀐 부분 크롭)는 면적만큼, 큰 것은 `most`.
+pub fn live_tokens(text: &str, most: u64) -> u64 {
+    live_spans(text)
+        .iter()
+        .map(|(start, end, _, _)| {
+            let size = text[*start..*end].rsplit(' ').next().unwrap_or_default().trim_end_matches(']');
+            size.split_once('x')
+                .and_then(|(w, h)| Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()? / 500))
+                .map_or(most, |t| t.clamp(200.min(most), most))
+        })
+        .sum()
+}
+
 /// 기록 전체에서 살아 있는 표지를 뒤에서부터 `keep` 개만 남기고 나머지를 RETIRED 로 바꾼다.
 /// user 메시지의 문자열 content 만 본다. 바뀐 표지 수를 돌려준다.
 pub fn retire_older_markers(history: &mut [Value], keep: usize) -> usize {
@@ -156,8 +171,13 @@ pub fn retire_older_markers(history: &mut [Value], keep: usize) -> usize {
         }
         // 한 메시지 안에서는 뒤쪽 표지가 더 최근이다.
         let mut kill: Vec<(usize, usize, MarkerKind)> = Vec::new();
+        let mut newer_start: Option<usize> = None;
         for (start, end, _, kind) in spans.iter().rev() {
-            seen += 1;
+            // `+` 로 이어 붙은 표지(연속 화면)는 한 장으로 센다 — 함께 남고 함께 지워진다.
+            if newer_start.is_none_or(|next| text.get(*end..next) != Some("+")) {
+                seen += 1;
+            }
+            newer_start = Some(*start);
             if seen > keep {
                 kill.push((*start, *end, *kind));
             }
@@ -260,15 +280,26 @@ mod tests {
     }
 
     #[test]
-    fn store_keeps_at_most_four_and_evicts_oldest() {
+    fn store_keeps_a_bounded_number_and_evicts_oldest() {
         let _g = serial();
         clear_for_test();
         let first = put("image/png", "a".into(), 1, 1);
-        for _ in 0..4 {
+        for _ in 0..MAX_ENTRIES {
             put("image/png", "b".into(), 1, 1);
         }
         assert!(get(&first).is_none());
-        assert_eq!(lock().len(), 4);
+        assert_eq!(lock().len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn a_frame_sequence_counts_as_one_image_and_small_crops_cost_less() {
+        let seq = format!("{}+{}+{}", marker("a", 1280, 720), marker("b", 300, 100), marker("c", 1280, 720));
+        let mut history = vec![user(&marker("old", 1280, 720)), user(&seq)];
+        assert_eq!(retire_older_markers(&mut history, 1), 1, "앞 메시지의 한 장만 지운다");
+        assert_eq!(live_count(history[1]["content"].as_str().unwrap()), 3);
+        assert_eq!(live_tokens(&seq, 2000), 1843 + 200 + 1843);
+        let mut history = vec![user(&seq), user(&marker("new", 1280, 720))];
+        assert_eq!(retire_older_markers(&mut history, 1), 3, "묶음은 함께 지워진다");
     }
 
     #[test]

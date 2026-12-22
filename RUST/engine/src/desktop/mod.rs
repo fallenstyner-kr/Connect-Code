@@ -8,6 +8,7 @@ pub mod guard;
 pub mod image_store;
 pub mod interrupt;
 pub mod background;
+pub mod watch;
 pub mod marks;
 pub mod numbers;
 pub mod monitors;
@@ -24,6 +25,8 @@ pub const SCREENSHOT: &str = "desktop_screenshot";
 pub const ACT: &str = "desktop_act";
 /// 백그라운드 모드(P4-8)에서 대상 앱을 고르는 도구.
 pub const BIND: &str = "desktop_bind";
+/// 화면이 바뀌는 과정을 몇 장으로 보는 읽기 도구(P4-10).
+pub const WATCH: &str = "desktop_watch";
 
 /// `desktop_act` 를 모델에 노출하는가. 통합 시험이 모두 통과한 뒤에만 `true` 로 한다(plan_skydive S2c-12).
 /// 상수 한 줄로 켜고 끄며, 이 값을 확인하는 시험이 있다.
@@ -48,7 +51,7 @@ pub const BRIDGE_ENV: &str = "CONNECT_DESKTOP_BRIDGE";
 
 /// 이 이름이 데스크톱 도구인가. 별칭은 두지 않는다(오인 호출 방지).
 pub fn is_desktop_tool(name: &str) -> bool {
-    matches!(crate::tools::normalize_tool_name(name).as_str(), SCREENSHOT | ACT | BIND)
+    matches!(crate::tools::normalize_tool_name(name).as_str(), SCREENSHOT | ACT | BIND | WATCH)
 }
 
 /// 소형 창으로 보는 컨텍스트 크기 — 스크린샷 한 장이 2,000 토큰이라 이 이하에서는 쓰지 않는다.
@@ -89,6 +92,8 @@ pub struct DesktopSettings {
     pub keep_images: usize,
     /// 스크린샷 긴 변 상한 px (768..=2048).
     pub max_image_edge: u32,
+    /// JPEG 품질(0~1). 없으면 PNG (`desktop.imageFormat: "png"`).
+    pub jpeg_quality: Option<f32>,
     /// 입력 승인 카드 대기 상한 ms (5,000..=120,000). 넘으면 거부로 처리한다 (ASK-2).
     pub approval_timeout_ms: u64,
     /// 입력 전에 묻는 정도 — 모르는 값은 더 많이 묻는 쪽이다.
@@ -104,10 +109,19 @@ pub struct DesktopSettings {
 
 impl DesktopSettings {
     pub fn from_settings(s: &crate::config::Settings) -> Self {
+        let edge = s.raw_u64("desktop.maxImageEdge", 1440).clamp(768, 2048) as u32;
+        // `visionSpeed`: 빠름은 작게, 정밀은 크게. 모르는 값은 balanced.
+        let (edge, quality) = match s.raw_str("desktop.visionSpeed").map(str::trim) {
+            Some("fast") => (edge.min(1024), 0.68),
+            Some("detail") => (edge.max(1920), 0.82),
+            _ => (edge, 0.75),
+        };
+        let png = s.raw_str("desktop.imageFormat").is_some_and(|f| f.trim().eq_ignore_ascii_case("png"));
         DesktopSettings {
             enabled: s.raw_bool("desktop.enabled", false),
             keep_images: s.raw_u64("desktop.keepImages", 1).clamp(1, 3) as usize,
-            max_image_edge: s.raw_u64("desktop.maxImageEdge", 1440).clamp(768, 2048) as u32,
+            max_image_edge: edge,
+            jpeg_quality: (!png).then_some(quality),
             approval_timeout_ms: s.raw_u64("desktop.approvalTimeoutMs", 24_000).clamp(5_000, 120_000),
             ask_before: review::AskBefore::from_setting(s.raw_str("desktop.askBefore").unwrap_or("matters")),
             share_control_names: s.raw_bool("desktop.shareControlNames", false),
@@ -276,7 +290,7 @@ fn definitions_with(s: &crate::config::Settings, effective_window: u32, mode: cr
     if availability(s, effective_window).is_err() {
         return Vec::new();
     }
-    let mut defs = vec![screenshot_definition()];
+    let mut defs = vec![screenshot_definition(), watch_definition()];
     if act && mode != crate::tools::VisibilityMode::ReadOnly {
         let execution = DesktopSettings::from_settings(s).execution_mode;
         let mut act = act_definition(execution == ExecutionMode::DryRun);
@@ -358,6 +372,26 @@ fn screenshot_definition() -> Value {
                 "type": "object",
                 "properties": {
                     "display": { "type": "integer", "minimum": 1, "description": "1-based display number from the `displays` list of a previous result (left-to-right, top-to-bottom)." }
+                },
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+fn watch_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": WATCH,
+            "description": "Watch the screen for a short time and get the frames that changed, in order (like a short clip). Use it for loading progress, animations or anything that changes over time; use desktop_screenshot for a single look. The first and last images are the whole screen; images in between may be only the changed area, described in `frames`.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "duration_ms": { "type": "integer", "minimum": 300, "maximum": 5000, "description": "How long to watch (default 1500)." },
+                    "fps": { "type": "number", "minimum": 1, "maximum": 6, "description": "Looks per second (default 2)." },
+                    "max_frames": { "type": "integer", "minimum": 2, "maximum": 6, "description": "Most images returned (default 4)." },
+                    "stop_on_stable_ms": { "type": "integer", "minimum": 200, "maximum": 2000, "description": "Return early once nothing changes for this long." }
                 },
                 "additionalProperties": false
             }
@@ -450,6 +484,8 @@ pub struct RunState {
     pub user_click: Option<UserClick>,
     /// 백그라운드 모드에서 연결한 앱(P4-8) — 지시를 넘어 남는다. 디스크에 저장하지 않는다.
     pub bound: Option<background::Bound>,
+    /// 모델에 마지막으로 보낸 화면(모니터 좌표, 원본 프레임) — 그 뒤 클릭 자리가 달라졌는지 본다(P4-10). 메모리에만.
+    pub seen: Option<(driver::Rect, driver::Frame)>,
 }
 
 /// 사용자가 직접 고른 클릭(P4-2).
@@ -585,9 +621,9 @@ mod tests {
         }
         let names = |defs: Vec<Value>| defs.iter().map(|d| d["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let full = crate::tools::VisibilityMode::Full;
-        assert_eq!(names(definitions_with(&s, 200_000, full, false)), vec!["desktop_screenshot"]);
-        assert_eq!(names(definitions_with(&s, 200_000, full, true)), vec!["desktop_screenshot", "desktop_act"]);
-        assert_eq!(names(definitions_with(&s, 200_000, crate::tools::VisibilityMode::ReadOnly, true)), vec!["desktop_screenshot"]);
+        assert_eq!(names(definitions_with(&s, 200_000, full, false)), vec!["desktop_screenshot", "desktop_watch"]);
+        assert_eq!(names(definitions_with(&s, 200_000, full, true)), vec!["desktop_screenshot", "desktop_watch", "desktop_act"]);
+        assert_eq!(names(definitions_with(&s, 200_000, crate::tools::VisibilityMode::ReadOnly, true)), vec!["desktop_screenshot", "desktop_watch"]);
         // 정의 모양: effect 는 필수이고 행동 12종이 모두 있다.
         let def = act_definition(false);
         assert_eq!(def["function"]["parameters"]["properties"]["steps"]["items"]["required"], json!(["action", "effect"]));

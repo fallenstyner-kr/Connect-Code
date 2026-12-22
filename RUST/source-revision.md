@@ -4515,3 +4515,16 @@ plan/41 중 v1.3.16 에서 적용하지 않은 항목과 plan/42 의 부작용(4
 만들며 고친 것(실제 창에서 확인): UI Automation Invoke 뒤 대상 창이 앞으로 나왔다 → 단계마다 앞 창이 대상 앱이 되면 원래 창을 다시 올린다.
 
 **검증**: `connect-engine`·`connect-desktop` 시험 2,226건 통과. 디버그 앱 + 모의 모델 + **실제 드라이버**, 직접 띄운 WinForms 창: 연결 카드 → 대상 창만 담긴 캡처 → 노출된 입력 칸 클릭 + `hello`·backspace 전달(앞 창 그대로) → 가려진 버튼 Invoke 동작(앞으로 나온 창이 약 0.2초 뒤 원복) → 가려진 입력 칸 클릭은 `off-target-window` → 비밀번호 칸에 `secret-field`. **확인하지 못한 것**: Chrome·Electron·UWP(계산기·메모장)·관리자 창, 휠·더블클릭·오른쪽 클릭의 실제 앱 반응, 다중 모니터·배율 혼합, 물리 Esc 두 번, 사용자가 실제로 타자 치는 중의 동시 사용. 몇 글자 입력은 `screenChanged:false` 로 보고될 수 있다(변화 판정 임계값).
+
+## plan_skydive P4-10 연속 화면 — 인코딩·지켜보기 (2026-12-22, v1.4.3 위)
+
+- 화면 기본 형식을 PNG 에서 JPEG(Windows WIC, `windows` crate 기능만 추가)로 바꿨다. `desktop.imageFormat: "png"` 로 되돌린다. `desktop.visionSpeed` `fast`/`balanced`/`detail`. 축소 필터는 원본 행을 한 번씩 읽도록 바꿨다(출력 동일).
+- 읽기 도구 `desktop_watch`: 정한 시간 동안 바뀐 장면만 최대 6장, 첫 장·마지막 장은 전체, 중간은 바뀐 영역 크롭(30% 미만, `desktop.deltaCrop`). 여러 장의 표지는 `+` 로 이어 `keepImages` 에서 한 장으로 센다. 작은 크롭의 토큰 추정은 면적 비례.
+- 입력 뒤 고정 300ms 대기를 "바뀌고 그대로면 바로, 안 바뀌면 300ms, 계속 바뀌면 900ms"로 바꿨다.
+- 모델이 마지막으로 본 화면과 첫 클릭 자리가 30% 넘게 다르면 보내지 않고 `screen-changed-since-screenshot` 과 새 화면을 돌려준다(계획의 `PlanningWatch` 100ms 감시 대신).
+
+계획(plan_skydive 15)에서 하지 않은 것: `FrameRing`/`VisualStream` 상시 샘플러와 반복 애니메이션 억제, `desktop.actStreamFrames`·`streamFrames` 설정, 웹뷰 라이브 미리보기, **Phase B(Gemini Live·OpenAI Realtime 등 WebSocket)** — 붙일 실시간 모델 세션이 없다.
+
+**실측(이 PC, 1920×1080, release)**: 캡처 19~33ms · 축소 7~8ms · 예전 PNG 합계 15ms/296KB → JPEG 13ms/118KB. 계획서가 전제한 70~200ms 는 이 PC 에서 나오지 않았다.
+
+**검증**: `connect-engine`·`connect-desktop` 시험 통과(MCP 시간 의존 1건은 전체 실행에서 실패, 단독 통과). 디버그 앱 + 모의 모델 + 직접 띄운 창(숫자가 바뀌는 WinForms): `desktop_watch` 가 전체 → 크롭 2장 → 전체 JPEG 를 순서대로 보냄. **확인하지 못한 것**: 실제 모델이 연속 장면을 읽는지, 전경 모드의 입력 뒤 대기와 "화면이 달라짐" 거절이 실제 앱에서 과하게 걸리지 않는지(애니메이션이 있는 자리).

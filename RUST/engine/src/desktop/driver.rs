@@ -52,10 +52,18 @@ pub struct GridSel {
 }
 
 /// 캡처 결과 — 위에서 아래로, BGRA 8bit.
+#[derive(Clone)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 픽셀은 화면 내용이라 로그에 싣지 않는다.
+        write!(f, "Frame {}x{}", self.width, self.height)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
