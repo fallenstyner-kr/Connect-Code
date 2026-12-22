@@ -1349,8 +1349,8 @@ pub struct MemoryContextHook;
 impl MemoryContextHook {
     /// 작업공간에서 메모리 컨텍스트를 수집하여 시스템 메시지로 변환.
     /// 메모리가 없으면 None.
-    pub fn inject(workspace: &Path) -> Option<Value> {
-        let memory = crate::p10_tools::build_memory_inject(workspace)?;
+    pub fn inject(workspace: &Path, max_bytes: usize) -> Option<Value> {
+        let memory = crate::p10_tools::build_memory_inject(workspace, max_bytes)?;
         Some(json!({
             "role": "system",
             "content": format!("[Memory Context]\n{}", memory)
@@ -1807,7 +1807,7 @@ mod tests {
     fn memory_context_hook_no_memory() {
         let dir = std::env::temp_dir().join(format!("connect-mem-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
-        let injected = MemoryContextHook::inject(&dir);
+        let injected = MemoryContextHook::inject(&dir, 16_000);
         assert!(injected.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1820,7 +1820,7 @@ mod tests {
         let mut notepad = crate::p6_stores::NotepadStore::load(&dir);
         notepad.add(crate::p6_stores::NotepadTier::Priority, "Test task");
         notepad.save(&dir).unwrap();
-        let injected = MemoryContextHook::inject(&dir);
+        let injected = MemoryContextHook::inject(&dir, 16_000);
         assert!(injected.is_some());
         let msg = injected.unwrap();
         assert_eq!(msg["role"], "system");

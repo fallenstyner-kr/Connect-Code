@@ -797,6 +797,27 @@ about {target_words} words. Output only the summary."
     ]
 }
 
+/// plan2 P2-13: 캐시 공유 압축 — 직전 요청(`history`)을 **그대로** 두고 지시 한 개만 끝에 붙인다.
+/// 서버는 앞부분을 다시 읽지 않으므로 긴 대화의 요약이 훨씬 빨리 끝난다. 도구 목록도 호출부가 그대로 싣는다.
+pub fn fork_summary_request(history: &[Value], target_words: usize) -> Vec<Value> {
+    let instruction = format!(
+        "{LLM_SUMMARY_SYSTEM_HEAD} Stop working on the task and do not call any tool. Summarize the conversation \
+above so a coding agent can continue without it. Keep: the user's goals and constraints, decisions made, files \
+read or changed and what was learned about them, errors and how they were resolved, and unfinished next steps. \
+Do not invent anything. Write in the user's language, at most about {target_words} words. Output only the summary."
+    );
+    let mut messages = history.to_vec();
+    // user 메시지가 두 번 이어지면 거절하는 채팅 템플릿이 있다 — 마지막이 user 면 거기에 덧붙인다.
+    match messages.last_mut().filter(|m| m["role"] == "user" && m["content"].is_string()) {
+        Some(last) => {
+            let joined = format!("{}\n\n{instruction}", last["content"].as_str().unwrap_or(""));
+            last["content"] = json!(joined);
+        }
+        None => messages.push(json!({ "role": "user", "content": instruction })),
+    }
+    messages
+}
+
 /// 압축 구간의 원 요청 원문 — 이전 압축이 옮겨 온 블록이 있으면 그것, 없으면 첫 실제 user 메시지.
 fn original_request_text(messages: &[Value], max_chars: usize) -> Option<String> {
     carried_original_request(messages).or_else(|| {
@@ -1469,6 +1490,45 @@ pub fn time_based_microcompact(
     (changed, evicted)
 }
 
+/// plan2 P2-17: 대화에 **파일 전체**를 읽은 결과가 그대로 남아 있는 경로들. 압축 뒤 복원에서 빼야 같은
+/// 파일이 두 번 실리지 않는다. 경로마다 가장 최근에 손댄 호출만 본다(뒤에 편집했으면 옛 읽기는 낡았다).
+pub fn intact_full_read_paths(history: &[Value]) -> std::collections::HashSet<String> {
+    let results = tool_result_contents(history);
+    let mut seen = std::collections::HashSet::new();
+    let mut intact = std::collections::HashSet::new();
+    let calls = history.iter().rev().filter(|m| m["role"] == "assistant").filter_map(|m| m["tool_calls"].as_array());
+    for tc in calls.flat_map(|c| c.iter().rev()) {
+        let name = crate::tools::normalize_tool_name(tc["function"]["name"].as_str().unwrap_or(""));
+        if !matches!(name.as_str(), "read_file" | "edit_file" | "write_file" | "patch_file") {
+            continue;
+        }
+        let args: Value = serde_json::from_str(tc["function"]["arguments"].as_str().unwrap_or("")).unwrap_or(Value::Null);
+        let Some(path) = args["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        let result: Value = results
+            .get(tc["id"].as_str().unwrap_or(""))
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        // "바뀌지 않음" 응답은 내용이 없다 — 앞선 실제 읽기를 본다.
+        if name == "read_file" && result["note"].as_str().is_some_and(|n| n.starts_with("file_unchanged")) {
+            continue;
+        }
+        let key = path.replace('\\', "/").to_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let whole = args["offset"].as_u64().unwrap_or(0) <= 1 && args["limit"].is_null();
+        if name == "read_file"
+            && whole
+            && result["content"].is_string()
+            && result["truncated"] == false
+            && result["artifactId"].is_null()
+        {
+            intact.insert(key);
+        }
+    }
+    intact
+}
+
 pub fn collect_recent_touched_files(history: &[Value], max_files: usize) -> Vec<String> {
     if max_files == 0 {
         return Vec::new();
@@ -1578,6 +1638,91 @@ pub fn build_post_compact_file_restore_text(
         "<system-reminder>\n[Post-Compact Recent Working Files — restored from disk so you do not need to re-read them]\n\n{}\n</system-reminder>",
         sections.join("\n\n")
     ))
+}
+
+/// plan2 P2-17: 요약으로 사라지면 모델이 다시 알아낼 수 없는 것 — 읽어 둔 스킬 본문과 맡겨 둔 작업 id.
+/// 압축 **전에** 모은다. 값은 `(tool_call_id, 내용)`.
+#[derive(Default)]
+pub struct CarryState {
+    skills: Vec<(String, String)>,
+    workers: Vec<(String, String)>,
+}
+
+const CARRY_SKILL_CHARS: usize = 5_000;
+
+pub fn collect_carry_state(history: &[Value]) -> CarryState {
+    let skill_calls: std::collections::HashSet<&str> = history
+        .iter()
+        .filter_map(|m| m["tool_calls"].as_array())
+        .flatten()
+        .filter(|tc| crate::tools::normalize_tool_name(tc["function"]["name"].as_str().unwrap_or("")) == "skill_lookup")
+        .filter_map(|tc| tc["id"].as_str())
+        .collect();
+    let mut state = CarryState::default();
+    for message in history.iter().filter(|m| m["role"] == "tool") {
+        let (Some(call), Some(content)) = (message["tool_call_id"].as_str(), message["content"].as_str()) else { continue };
+        if skill_calls.contains(call) {
+            state.skills.push((call.to_string(), content.to_string()));
+        } else if content.contains("\"running\"") {
+            let result: Value = serde_json::from_str(content).unwrap_or(Value::Null);
+            if let (Some(id), Some("running")) = (result["id"].as_str(), result["status"].as_str()) {
+                state.workers.push((call.to_string(), id.to_string()));
+            }
+        }
+    }
+    state
+}
+
+/// 압축 뒤 대화에서 **없어진 것만** 다시 싣는 글. `worker_line` 은 지금의 작업 상태 한 줄(모르는 id 는 `None`).
+pub fn carry_state_text(
+    state: &CarryState,
+    history: &[Value],
+    todos: &[Value],
+    worker_line: impl Fn(&str) -> Option<String>,
+    max_chars: usize,
+) -> Option<String> {
+    let kept = tool_result_contents(history);
+    let lost = |call: &str, content: Option<&str>| match (kept.get(call), content) {
+        (Some(now), Some(before)) => now != before,
+        (now, _) => now.is_none(),
+    };
+    let mut sections = Vec::new();
+    let todo_call_kept = history
+        .iter()
+        .filter_map(|m| m["tool_calls"].as_array())
+        .flatten()
+        .any(|tc| tc["function"]["name"].as_str() == Some("todo_write"));
+    if !todo_call_kept && todos.iter().any(|t| t["status"] != "completed") {
+        let lines: Vec<String> = todos
+            .iter()
+            .map(|t| format!("- [{}] {}", t["status"].as_str().unwrap_or("pending"), t["title"].as_str().unwrap_or("")))
+            .collect();
+        sections.push(format!("### Todo list\n{}", lines.join("\n")));
+    }
+    let workers: Vec<String> = state
+        .workers
+        .iter()
+        .filter(|(call, _)| lost(call, None))
+        .filter_map(|(_, id)| worker_line(id))
+        .collect();
+    if !workers.is_empty() {
+        sections.push(format!("### Tasks you delegated (read results with background_output; do not start them again)\n{}", workers.join("\n")));
+    }
+    let mut used: usize = sections.iter().map(|s| s.chars().count()).sum();
+    // 최근에 읽은 스킬부터.
+    for (_, content) in state.skills.iter().rev().filter(|(call, content)| lost(call, Some(content))) {
+        let room = max_chars.saturating_sub(used).min(CARRY_SKILL_CHARS);
+        if room < 200 {
+            break;
+        }
+        let body: String = content.chars().take(room).collect();
+        used += body.chars().count();
+        sections.push(format!("### Skill loaded earlier\n{body}"));
+    }
+    if sections.is_empty() {
+        return None;
+    }
+    Some(format!("<system-reminder>\n[Post-Compact State — kept across the summary]\n\n{}\n</system-reminder>", sections.join("\n\n")))
 }
 
 /// 압축 직후 `history`의 첫 비-시스템 `user` 메시지에 최근 파일 복원 `<system-reminder>`를
@@ -3062,5 +3207,61 @@ mod tests {
         let mut history = vec![json!({ "role": "tool", "tool_call_id": "a", "content": "x".repeat(2_000) })];
         assert!(!time_based_microcompact(&mut history, 0, &mut |_, _| None).0);
         assert_eq!(history[0]["content"].as_str().unwrap().len(), 2_000);
+    }
+
+    #[test]
+    fn only_a_whole_and_still_current_read_counts_as_kept() {
+        let call = |id: &str, name: &str, args: &str| json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": id, "function": { "name": name, "arguments": args } }] });
+        let result = |id: &str, body: &str| json!({ "role": "tool", "tool_call_id": id, "content": body });
+        let whole = r#"{"content":"x","truncated":false}"#;
+        let history = vec![
+            call("1", "read_file", r#"{"path":"a.rs"}"#),
+            result("1", whole),
+            call("2", "read_file", r#"{"path":"b.rs","offset":5}"#),
+            result("2", whole),
+            call("3", "read_file", r#"{"path":"c.rs"}"#),
+            result("3", whole),
+            call("4", "edit_file", r#"{"path":"c.rs"}"#),
+            result("4", r#"{"ok":true}"#),
+            call("5", "read_file", r#"{"path":"d.rs"}"#),
+            result("5", r#"{"truncated":true,"artifactId":"z"}"#),
+            call("6", "read_file", r#"{"path":"a.rs"}"#),
+            result("6", r#"{"note":"file_unchanged: previously read content is still in context"}"#),
+        ];
+        let kept = intact_full_read_paths(&history);
+        assert_eq!(kept.into_iter().collect::<Vec<_>>(), ["a.rs"]);
+    }
+
+    #[test]
+    fn state_lost_to_the_summary_is_carried_over_once() {
+        let before = vec![
+            json!({ "role": "assistant", "content": "", "tool_calls": [
+                { "id": "s1", "function": { "name": "skill_lookup", "arguments": "{}" } },
+                { "id": "w1", "function": { "name": "worker_task", "arguments": "{}" } },
+            ] }),
+            json!({ "role": "tool", "tool_call_id": "s1", "content": "SKILL BODY" }),
+            json!({ "role": "tool", "tool_call_id": "w1", "content": r#"{"id":"abc","status":"running"}"# }),
+        ];
+        let state = collect_carry_state(&before);
+        let todos = [json!({ "title": "ship it", "status": "in_progress" })];
+        let line = |id: &str| Some(format!("- {id} [completed] job"));
+        // 그대로 남아 있으면 할 일 목록만(그 호출은 여기 없다).
+        let kept = carry_state_text(&state, &before, &todos, line, 10_000).unwrap();
+        assert!(kept.contains("ship it") && !kept.contains("SKILL BODY") && !kept.contains("abc"));
+        let lost = carry_state_text(&state, &[json!({ "role": "user", "content": "요약" })], &todos, line, 10_000).unwrap();
+        assert!(lost.contains("SKILL BODY") && lost.contains("abc [completed]"));
+        assert!(carry_state_text(&CarryState::default(), &before, &[], line, 10_000).is_none());
+    }
+
+    #[test]
+    fn the_fork_summary_keeps_the_prefix_and_never_doubles_a_user_turn() {
+        let history = vec![json!({ "role": "system", "content": "s" }), json!({ "role": "tool", "tool_call_id": "t", "content": "r" })];
+        let forked = fork_summary_request(&history, 300);
+        assert_eq!(&forked[..2], &history[..]);
+        assert!(forked[2]["content"].as_str().unwrap().starts_with(LLM_SUMMARY_SYSTEM_HEAD));
+        let history = vec![json!({ "role": "system", "content": "s" }), json!({ "role": "user", "content": "do it" })];
+        let forked = fork_summary_request(&history, 300);
+        assert_eq!(forked.len(), 2);
+        assert!(forked[1]["content"].as_str().unwrap().starts_with("do it\n\n"));
     }
 }

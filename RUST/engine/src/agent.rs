@@ -217,20 +217,11 @@ fn build_static_system_prompt(
         }
     }
     if !args.memory_log_disabled {
-        if let Some(mem_msg) = crate::hooks::MemoryContextHook::inject(cwd) {
+        let max_bytes = settings.raw_u64("memory.recall.maxInjectBytes", 16_000) as usize;
+        if let Some(mem_msg) = crate::hooks::MemoryContextHook::inject(cwd, max_bytes) {
             if let Some(mem) = mem_msg["content"].as_str() {
-                let max_bytes = settings.raw_u64("memory.recall.maxInjectBytes", 16_000) as usize;
-                let mem_slice = if mem.len() > max_bytes {
-                    let mut end = max_bytes;
-                    while end > 0 && !mem.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    &mem[..end]
-                } else {
-                    mem
-                };
                 system_prompt.push_str("\n\n");
-                system_prompt.push_str(mem_slice);
+                system_prompt.push_str(mem);
             }
         }
     }
@@ -2412,10 +2403,21 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
             // plan/03 §3.5-2: 전체 대화 압축이 일어날 경우 복원할 최근 작업 파일 5개를 압축 전 스냅샷에서 추출.
             let recent_files_before_compact = crate::compact::collect_recent_touched_files(&history, 5);
+            let carry_before_compact = crate::compact::collect_carry_state(&history);
             // plan/03 §3.5-2: Stage 2 는 LLM 요약을 먼저 시도한다(`compaction.llmSummary`, 기본 켜짐).
             let mut llm_summarizer = settings.raw_bool("compaction.llmSummary", true).then(|| {
                 let cal = token_calibration.ratio.clamp(0.5, 6.0);
+                let target_words = ((compactor.summary_max_tokens as usize) / 2).clamp(150, 1_500);
+                // plan2 P2-13: 곧 압축할 만하고 지시를 덧붙일 자리가 있으면 지금 대화를 그대로 떠 둔다.
+                // 압축은 문자 예산과 서버 창 중 먼저 닿는 쪽에서 일어난다 — 절반을 넘으면 떠 둔다.
+                let near_budget = compactor.over_budget(&history)
+                    || est_now.saturating_mul(2) >= compactor.config.budget_tokens.min(effective_window as u64);
+                let fork = (near_budget
+                    && settings.raw_bool("compaction.forkSummary", true)
+                    && est_now + (target_words as u64) * 2 + 1_000 < effective_window as u64)
+                    .then(|| (history.clone(), tools_schema.clone()));
                 ProviderCompactSummarizer {
+                    fork,
                     provider: &provider,
                     renderer: &mut renderer,
                     cancel: cancel_rx.clone(),
@@ -2423,7 +2425,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         settings.raw_u64("contextWindow.compaction.timeoutMs", 120_000).clamp(5_000, 600_000),
                     ),
                     max_input_chars: ((effective_window as f64) * 0.45 * 4.0 / cal) as usize,
-                    target_words: ((compactor.summary_max_tokens as usize) / 2).clamp(150, 1_500),
+                    target_words,
                 }
             });
             let pre = crate::compact::preflight_gate_async(
@@ -2459,9 +2461,28 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     }
                 }
             }
-            if pre.full_compacted && !recent_files_before_compact.is_empty() {
-                let (per_file_budget, total_budget) =
+            // plan2 P2-17: 남겨 둔 구간에 전체 내용이 그대로 있는 파일은 다시 싣지 않는다.
+            let mut recent_files_before_compact = recent_files_before_compact;
+            if pre.full_compacted {
+                let kept = crate::compact::intact_full_read_paths(&history);
+                recent_files_before_compact.retain(|p| !kept.contains(&p.replace('\\', "/").to_lowercase()));
+            }
+            if pre.full_compacted {
+                let (per_file_budget, mut total_budget) =
                     crate::compact::post_compact_restore_budget(pre.window, pre.max_output, pre.total_tokens);
+                // 상태(할 일·맡긴 작업·스킬)는 복원 예산의 절반까지만 쓴다.
+                let workers = crate::background::WorkerTaskStore::load(&cwd);
+                let worker_line = |id: &str| workers.get(id).map(|t| format!("- {} [{}] {}", t.id, t.status, t.title));
+                if let Some(state_txt) = crate::compact::carry_state_text(
+                    &carry_before_compact,
+                    &history,
+                    &latest_todos,
+                    worker_line,
+                    (total_budget * 2).min(25_000) as usize,
+                ) {
+                    total_budget = total_budget.saturating_sub(crate::compact::estimate_tokens(&state_txt));
+                    let _ = crate::compact::inject_post_compact_files_into_history(&mut history, &state_txt);
+                }
                 if let Some(restore_txt) = crate::compact::build_post_compact_file_restore_text(
                     &cwd,
                     &recent_files_before_compact,
@@ -9948,6 +9969,8 @@ struct ProviderCompactSummarizer<'a> {
     timeout: Duration,
     max_input_chars: usize,
     target_words: usize,
+    /// plan2 P2-13: 직전 요청의 `(메시지, 도구)` — 있으면 이 앞부분을 재사용해 요약한다.
+    fork: Option<(Vec<Value>, Vec<Value>)>,
 }
 
 impl crate::compact::CompactSummarizer for ProviderCompactSummarizer<'_> {
@@ -9968,13 +9991,43 @@ impl crate::compact::CompactSummarizer for ProviderCompactSummarizer<'_> {
                     "level": "info",
                 },
             }));
-            let msgs = crate::compact::llm_summary_request(dropped, self.max_input_chars, self.target_words);
+            let mut max_input_chars = self.max_input_chars;
+            let fork = self.fork.take();
             // 요약은 실서버에서 1~2분 걸린다 — 그동안 화면이 멈춘 것처럼 보이지 않게 진행 상태를 낸다.
             self.renderer.event(&crate::webview_protocol::make_progress(
                 "compact-summary", "compact-summary", &crate::i18n::tr("컨텍스트 요약 중… (모델 응답을 기다리는 중입니다)", "Summarising the context… (waiting for the model)"), "running", Some("compact-summary"),
             ));
             let started = std::time::Instant::now();
-            let outcome = tokio::time::timeout(self.timeout, self.provider.chat(&msgs, &[], &self.cancel)).await;
+            // plan2 P2-13: 먼저 앞부분을 공유하는 요청을 쓰고, 거절되거나 도구만 부르면 따로 요약한다.
+            let mut forked = None;
+            if let Some((history, tools)) = fork {
+                let request = crate::compact::fork_summary_request(&history, self.target_words);
+                let first = tokio::time::timeout(self.timeout, self.provider.chat(&request, &tools, &self.cancel)).await;
+                let usable = match &first {
+                    Err(_) => true, // 시간 초과 — 한 번 더 기다리게 하지 않는다.
+                    Ok(Ok(turn)) => turn.tool_calls.is_empty() && !turn.text.trim().is_empty(),
+                    Ok(Err(_)) => *self.cancel.borrow(),
+                };
+                if usable {
+                    forked = Some(first);
+                }
+            }
+            let used_fork = forked.is_some();
+            let mut msgs = crate::compact::llm_summary_request(dropped, max_input_chars, self.target_words);
+            let mut outcome = match forked {
+                Some(outcome) => outcome,
+                None => tokio::time::timeout(self.timeout, self.provider.chat(&msgs, &[], &self.cancel)).await,
+            };
+            // plan2 P2-17: 요약 요청 자체가 창을 넘으면 대본을 절반으로 줄여 두 번까지 다시 묻는다.
+            for _ in 0..2 {
+                let too_long = matches!(&outcome, Ok(Err(e)) if crate::p11_runtime::is_context_overflow_error(&e.to_string()));
+                if used_fork || !too_long || *self.cancel.borrow() {
+                    break;
+                }
+                max_input_chars /= 2;
+                msgs = crate::compact::llm_summary_request(dropped, max_input_chars, self.target_words);
+                outcome = tokio::time::timeout(self.timeout, self.provider.chat(&msgs, &[], &self.cancel)).await;
+            }
             let ok = matches!(&outcome, Ok(Ok(turn)) if !turn.text.trim().is_empty());
             let cancelled = *self.cancel.borrow();
             self.renderer.event(&compact_summary_closing(ok, cancelled, started.elapsed()));

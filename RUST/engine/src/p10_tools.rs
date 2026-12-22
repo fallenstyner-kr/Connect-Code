@@ -256,9 +256,9 @@ pub fn collect_context(
 
 // ================================================================ MemoryContextHook (C11)
 
-/// 메모리 주입 — 원본 `buildMemoryInject`. Notepad + ProjectMemory, 4KB 상한, 빈 스토어 제외.
-pub fn build_memory_inject(workspace: &Path) -> Option<String> {
-    const MAX_INJECT_BYTES: usize = 4000;
+/// 메모리 주입 — 원본 `buildMemoryInject`. Notepad + ProjectMemory, 빈 스토어 제외.
+/// `max_bytes` 는 설정 `memory.recall.maxInjectBytes` — 예전에는 4,000 으로 고정돼 설정이 먹지 않았다(plan2 P2-18).
+pub fn build_memory_inject(workspace: &Path, max_bytes: usize) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
 
     // Notepad — 실제 항목이 하나라도 있을 때만.
@@ -283,11 +283,12 @@ pub fn build_memory_inject(workspace: &Path) -> Option<String> {
         return None;
     }
     let joined = parts.join("\n\n");
-    if joined.len() > MAX_INJECT_BYTES {
-        Some(format!(
-            "{}\n…(memory truncated)",
-            joined.chars().take(MAX_INJECT_BYTES).collect::<String>()
-        ))
+    if joined.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(format!("{}\n…(memory truncated)", &joined[..end]))
     } else {
         Some(joined)
     }
@@ -623,7 +624,7 @@ mod tests {
     fn build_memory_inject_empty_is_none() {
         let root = std::env::temp_dir().join(format!("connect-meminj-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&root);
-        assert!(build_memory_inject(&root).is_none());
+        assert!(build_memory_inject(&root, 16_000).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -637,7 +638,7 @@ mod tests {
         let mut mem = crate::memory::ProjectMemory::new();
         mem.set("fact", "value");
         mem.save(&root);
-        let inject = build_memory_inject(&root).unwrap();
+        let inject = build_memory_inject(&root, 16_000).unwrap();
         assert!(inject.contains("## Notepad"));
         assert!(inject.contains("- important"));
         assert!(inject.contains("- fact: value"));
