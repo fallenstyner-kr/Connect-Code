@@ -5977,6 +5977,8 @@ impl Drop for ChildJobGuard {
 /// 셸 실행 최대 수집 바이트(스트림당 머리 128KB + 꼬리 128KB) (`BUG-007`).
 const MAX_BASH_STREAM_COLLECT_BYTES: usize = 256 * 1024;
 const MAX_BASH_HALF_BYTES: usize = MAX_BASH_STREAM_COLLECT_BYTES / 2;
+/// plan2 P2-23: 잘린 출력의 전체를 보관하는 상한.
+const MAX_BASH_SPILL_BYTES: usize = 8 * 1024 * 1024;
 
 struct BoundedLineCollector {
     head: Vec<String>,
@@ -6054,6 +6056,8 @@ pub struct BashStream {
     pub timed_out: bool,
     /// 사용자/제어 채널 중지 요청으로 kill 여부 (`BUG-001`).
     pub aborted: bool,
+    /// 가운데가 잘렸을 때의 전체 출력(stdout·stderr 도착 순서, 최대 8 MiB).
+    pub full_output: Option<String>,
 }
 
 /// Windows PowerShell 5.1 의 파일 cmdlet 은 인코딩을 **파일마다 보지 않는다**(읽기·쓰기는 ANSI,
@@ -6379,6 +6383,7 @@ pub fn run_bash_streamed_cancellable_env(
                 exit_code: -1,
                 timed_out: false,
                 aborted: false,
+                full_output: None,
             };
         }
     };
@@ -6412,6 +6417,15 @@ pub fn run_bash_streamed_cancellable_env(
     let deadline = Instant::now() + timeout;
     let mut stdout_col = BoundedLineCollector::new();
     let mut stderr_col = BoundedLineCollector::new();
+    // 가운데를 버리더라도 다시 실행하지 않고 읽을 수 있게 전체를 따로 모은다.
+    let mut full = String::new();
+    let mut on_line = |stream: &str, line: &str| {
+        on_line(stream, line);
+        if full.len() + line.len() < MAX_BASH_SPILL_BYTES {
+            full.push_str(line);
+            full.push('\n');
+        }
+    };
     let mut timed_out = false;
     let mut aborted = false;
     let mut status: Option<std::process::ExitStatus> = None;
@@ -6516,6 +6530,7 @@ pub fn run_bash_streamed_cancellable_env(
     } else {
         status.and_then(|s| s.code()).unwrap_or(-1)
     };
+    let full_output = (stdout_col.truncated || stderr_col.truncated).then_some(full);
     let stdout = stdout_col.into_vec();
     let stderr = stderr_col.into_vec();
     let early_stop = !timed_out && !aborted && stopped_by_select_first(command, code, stdout.len(), stderr.is_empty());
@@ -6526,6 +6541,7 @@ pub fn run_bash_streamed_cancellable_env(
         exit_code: code,
         timed_out,
         aborted,
+        full_output,
     }
 }
 
@@ -6559,7 +6575,11 @@ pub fn run_bash_with_cancel_env(
     let stdout = stream.stdout.join("\n");
     let stderr = stream.stderr.join("\n");
     let code = stream.exit_code;
-    let outcome = ToolOutcome {
+    let saved = stream.full_output.as_deref().and_then(|text| {
+        let id = format!("art-bash-{}", uuid::Uuid::new_v4().simple());
+        crate::gate::ArtifactRepository::open(cwd).put(&id, text).ok().map(|_| id)
+    });
+    let mut outcome = ToolOutcome {
         ok: code == 0 && !stream.timed_out && !stream.aborted,
         result: json!({
             "command": command,
@@ -6581,6 +6601,10 @@ pub fn run_bash_with_cancel_env(
         policy_denied: None,
         images: Vec::new(),
     };
+    if let Some(id) = saved {
+        outcome.result["fullOutputArtifactId"] = json!(id);
+        outcome.result["fullOutputNote"] = json!("The middle was cut. Read it with context_restore(artifactId, lineStart, lineEnd) instead of running the command again.");
+    }
     (outcome, stream.aborted)
 }
 
@@ -11247,6 +11271,24 @@ mod plan32_tests {
         assert!(run(&mut ex, &dir, "patch_file", json!({ "patch": patch })).ok);
         let out = run(&mut ex, &dir, "write_file", json!({ "path": "a.txt", "content": "final\n" }));
         assert!(out.ok, "{}", out.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cut_shell_output_is_kept_whole_for_context_restore() {
+        let dir = std::env::temp_dir().join(format!("cc-spill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let command = if cfg!(windows) {
+            "1..6000 | ForEach-Object { \"row $_ \" + ('x' * 80) }"
+        } else {
+            "i=1; while [ $i -le 6000 ]; do printf 'row %s %080d\\n' $i 0; i=$((i+1)); done"
+        };
+        let (outcome, _) = run_bash_with_cancel(command, &dir, Duration::from_secs(120), None, None);
+        assert!(outcome.result["stdout"].as_str().unwrap().contains("output truncated"));
+        let id = outcome.result["fullOutputArtifactId"].as_str().expect("saved");
+        let full = crate::gate::ArtifactRepository::open(&dir).get(id).expect("artifact");
+        assert!(full.contains("row 3000 ") && full.lines().count() >= 6000);
+        let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
