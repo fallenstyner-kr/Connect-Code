@@ -90,6 +90,8 @@ pub struct DesktopSettings {
     pub execution_mode: ExecutionMode,
     /// Dry-run 에서도 승인 카드를 실제로 띄워 볼 것인가.
     pub dry_run_ask_card: bool,
+    /// 화면 제어 중 앱 창을 작은 띠로 접는가(P4-7, 호스트가 한다).
+    pub fold_host_window: bool,
 }
 
 impl DesktopSettings {
@@ -103,6 +105,7 @@ impl DesktopSettings {
             share_control_names: s.raw_bool("desktop.shareControlNames", false),
             execution_mode: ExecutionMode::from_setting(s.raw_str("desktop.executionMode")),
             dry_run_ask_card: s.raw_bool("desktop.dryRunAskCard", false),
+            fold_host_window: s.raw_bool("desktop.foldHostWindow", false),
         }
     }
 }

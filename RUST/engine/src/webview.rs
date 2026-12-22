@@ -299,7 +299,11 @@ impl WebviewRenderer {
             }
             // plan_skydive: 화면 제어 중 표시 — 호스트가 캡처 제외·Esc 중지를 켜고 끈다.
             "desktop-session" => {
-                self.write(json!({ "type": "desktopSession", "active": event["active"].as_bool().unwrap_or(false) }));
+                let mut message = json!({ "type": "desktopSession", "active": event["active"].as_bool().unwrap_or(false) });
+                if event["fold"] == true {
+                    message["fold"] = json!(true);
+                }
+                self.write(message);
             }
             // P4-4: 비상 정지 — 화면이 배너를 띄우고 호스트가 대기 중인 지시를 입력칸으로 되돌린다.
             "desktop-emergency-stop" => {

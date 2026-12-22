@@ -78,6 +78,7 @@
       ".connect-enh-run-chip.is-running{display:inline-flex}" +
       ".connect-enh-desktop-chip{display:none;align-items:center;height:28px;padding:0 10px;border-radius:14px;font-size:12px;font-weight:600;color:#7c2d12;background:#fed7aa;border:1px solid #fb923c}" +
       ".connect-enh-desktop-chip.is-active{display:inline-flex}" +
+      ".connect-enh-compact{position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;gap:12px;font-size:12px;font-weight:600;color:#7c2d12;background:#fed7aa}" +
       ".cc-desktop-dryrun{margin:6px 10px;padding:8px 12px;border:1px dashed #60a5fa;border-radius:8px}" +
       ".cc-desktop-dryrun-badge{font-size:12px;font-weight:700;color:#2563eb;margin-bottom:4px}" +
       ".cc-desktop-dryrun-note{font-size:12px;opacity:.85;margin-top:4px}" +
@@ -4757,6 +4758,24 @@
 
   // ── 외부 공개 API (Rust → WebView eval_call) ────────────────────────────────
   window.__connectDesktopEnhancements = {
+    // 화면 제어 중 접힌 띠(P4-7) — 창 크기는 호스트가 바꾼다.
+    setCompact: function (on) {
+      var strip = document.getElementById("connectEnhCompactStrip");
+      if (!on) {
+        if (strip && strip.parentNode) strip.parentNode.removeChild(strip);
+        return;
+      }
+      if (strip) return;
+      strip = el("div", { id: "connectEnhCompactStrip", class: "connect-enh-compact", role: "status" });
+      strip.appendChild(el("span", {}, ko ? "화면 제어 중 · Esc 두 번 비상 정지" : "Controlling the screen · Esc twice to stop"));
+      var stop = el("button", { type: "button" }, ko ? "중지" : "Stop");
+      stop.addEventListener("click", function () {
+        var button = document.getElementById("stopButton");
+        if (button) button.click();
+      });
+      strip.appendChild(stop);
+      document.body.appendChild(strip);
+    },
     setSlashCommands: function (cmds) {
       // BUG-005: SlashCommandRegistry::quickpicks() 는 { commands: [...] } 객체를 반환하므로 배열과 객체 둘 다 수용한다.
       if (Array.isArray(cmds)) {

@@ -57,7 +57,48 @@ enum Cmd {
     SetTitle(String),
     /// 화면에서 누른 외부 링크 — 확인을 받고 기본 브라우저로 넘긴다.
     OpenLink(String),
+    /// 화면 제어 중 창을 작은 띠로 접거나(`true`) 되돌린다(P4-7).
+    DesktopFold(bool),
     Exit,
+}
+
+/// 접기 전 창의 모습 — 되돌릴 때 쓴다.
+struct Unfolded {
+    position: Option<tao::dpi::PhysicalPosition<i32>>,
+    size: tao::dpi::PhysicalSize<u32>,
+    maximized: bool,
+}
+
+/// 접힌 띠의 크기(논리 픽셀).
+const FOLDED_SIZE: (f64, f64) = (420.0, 48.0);
+
+/// 창을 지금 모니터 위쪽 가운데의 작은 띠로 접는다. 최소화돼 있거나 모니터를 알 수 없으면 그대로 둔다.
+fn fold_window(window: &tao::window::Window) -> Option<Unfolded> {
+    if window.is_minimized() {
+        return None;
+    }
+    let monitor = window.current_monitor()?;
+    let saved = Unfolded { position: window.outer_position().ok(), size: window.inner_size(), maximized: window.is_maximized() };
+    window.set_maximized(false);
+    window.set_min_inner_size(None::<Size>);
+    window.set_inner_size(LogicalSize::new(FOLDED_SIZE.0, FOLDED_SIZE.1));
+    let spare = monitor.size().width as f64 - FOLDED_SIZE.0 * monitor.scale_factor();
+    let x = monitor.position().x + (spare / 2.0).max(0.0).round() as i32;
+    window.set_outer_position(tao::dpi::PhysicalPosition::new(x, monitor.position().y));
+    window.set_always_on_top(true);
+    Some(saved)
+}
+
+fn unfold_window(window: &tao::window::Window, saved: Unfolded) {
+    window.set_always_on_top(false);
+    window.set_min_inner_size(Some(Size::Logical(LogicalSize::new(720.0, 520.0))));
+    window.set_inner_size(saved.size);
+    if let Some(position) = saved.position {
+        window.set_outer_position(position);
+    }
+    if saved.maximized {
+        window.set_maximized(true);
+    }
 }
 
 /// 화면 → 호스트 메시지 중 우선 통로로 보내는 종류 (plan/07 §3.2-1). 워커는 이 통로를
@@ -3707,6 +3748,9 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
     // plan/41 Q-10: 닫기 확인 창은 이벤트 루프 밖 스레드에서 띄운다 — 모달 창이 떠 있는 동안에도 엔진 출력(`Cmd::Eval`)이 화면에 계속 반영된다.
     let proxy_for_close = proxy.clone();
 
+    // 접혀 있으면 접기 전 모습 — 접힌 크기·위치는 저장하지 않는다.
+    let mut unfolded: Option<Unfolded> = None;
+
     // D-06: ControlFlow::Wait — 유휴 상태에서는 CPU 사용하지 않음.
     event_loop.run(move |event, _el, cf| {
         *cf = ControlFlow::Wait;
@@ -3740,6 +3784,26 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
                     });
                 }
             }
+            Event::UserEvent(Cmd::DesktopFold(fold)) => {
+                let changed = match (fold, unfolded.is_some()) {
+                    (true, false) => {
+                        unfolded = fold_window(&window_for_loop);
+                        unfolded.is_some()
+                    }
+                    (false, true) => {
+                        if let Some(saved) = unfolded.take() {
+                            unfold_window(&window_for_loop, saved);
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if changed {
+                    let _ = webview.evaluate_script(&format!(
+                        "window.__connectDesktopEnhancements && window.__connectDesktopEnhancements.setCompact({fold})"
+                    ));
+                }
+            }
             Event::UserEvent(Cmd::Exit) => {
                 // 디바운스 중인 마지막 입력 초안을 잃지 않는다 (plan/07 §3.2-3).
                 flush_input_drafts();
@@ -3759,7 +3823,7 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
                 std::process::exit(0);
             }
             // A-4 / R-18: 창 크기 변경 추적 — 물리 픽셀이 아닌 논리 픽셀로 저장해 고DPI(125% 등)에서 배율 증폭을 막는다.
-            Event::WindowEvent { event: WindowEvent::Resized(new_size), .. } => {
+            Event::WindowEvent { event: WindowEvent::Resized(new_size), .. } if unfolded.is_none() => {
                 let sf = window_for_loop.scale_factor();
                 if let Some((lw, lh)) = physical_to_logical_window_size(new_size.width, new_size.height, sf) {
                     *size_on_loop.lock().unwrap_or_else(|e| e.into_inner()) = (lw, lh);
@@ -3767,7 +3831,7 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
             }
             // 전체점검 QA item11: 창 위치 변경 추적 — Resized 와 같은 이유로 논리 픽셀로 저장한다.
             // 이 핸들러가 없어 창 크기만 기억하고 위치는 매번 OS 기본 배치로 열리던 결함.
-            Event::WindowEvent { event: WindowEvent::Moved(new_pos), .. } => {
+            Event::WindowEvent { event: WindowEvent::Moved(new_pos), .. } if unfolded.is_none() => {
                 let sf = window_for_loop.scale_factor();
                 let logical: tao::dpi::LogicalPosition<f64> = new_pos.to_logical(sf);
                 let (x, y) = (logical.x.round() as i32, logical.y.round() as i32);
@@ -4203,6 +4267,7 @@ fn recover_from_unexpected_engine_exit(ctx: &Ctx, proxy: &tao::event_loop::Event
 fn stop_current_and_return_queue(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
     // 화면 제어 표시와 남은 카드 기억을 먼저 푼다 — 중지가 오래 걸려도 Esc 감시·캡처 제외가 남지 않는다.
     ctx.desktop_ctl.end_session();
+    let _ = proxy.send_event(Cmd::DesktopFold(false));
     // R-02: 먼저 조종 파일로 abort 를 보내 엔진이 부분 응답 + `[중단됨]` 을 session.json 에 저장하고
     // streamEnd 를 내보낼 수 있게 최대 2000ms 기다린 뒤, 아직 살아 있거나 미저장일 때만 강제 종료한다.
     let _ = write_abort(&ctx.workspace);
@@ -4412,6 +4477,7 @@ fn start_engine(
                 }
             });
             let mut batch = StreamBatch::default();
+            let mut folding = false;
             loop {
                 let next = match batch.deadline() {
                     Some(deadline) => line_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())),
@@ -4436,6 +4502,9 @@ fn start_engine(
                     Ok(l) => {
                         // plan_skydive: 데스크톱 입력 카드의 대상 창 기억, 화면 제어 표시(캡처 제외·Esc 중지) 켜고 끄기.
                         ctx_for_tree.desktop_ctl.remember_from_line(&l);
+                        if let Some(fold) = desktop_control::fold_after(&l, &mut folding) {
+                            let _ = proxy.send_event(Cmd::DesktopFold(fold));
+                        }
                         if let Some(active) = desktop_control::parse_session(&l) {
                             let hwnd = *ctx_for_tree.window_hwnd.lock().unwrap_or_else(|e| e.into_inner());
                             let (stop_ctx, stop_proxy) = (ctx_for_tree.clone(), Mutex::new(proxy.clone()));
@@ -4534,6 +4603,7 @@ fn start_engine(
             // Esc 감시·캡처 제외를 풀어 버리기 때문이다(중지 경로가 이미 `end_session` 을 불렀다).
             if ctx_for_tree.stop_epoch.load(Ordering::SeqCst) == my_epoch {
                 ctx_for_tree.desktop_ctl.end_session();
+                let _ = proxy.send_event(Cmd::DesktopFold(false));
             }
             // SH-01(코드감사 2026-12-01): 예전엔 `saw_stream_end` 가 "이 자식 프로세스가 사는 동안
             // 한 번이라도 streamEnd 를 봤는가" 였다 — 상주 데몬이라 1번째 턴만 성공하면 그 뒤로

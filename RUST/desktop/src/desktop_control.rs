@@ -106,6 +106,41 @@ pub fn parse_session(line: &str) -> Option<bool> {
     (value["type"] == "desktopSession").then(|| value["active"].as_bool().unwrap_or(false))
 }
 
+/// 접기(P4-7)를 켠 화면 제어에서, 이 엔진 출력 뒤에 창이 접혀 있어야 하는가. `None` 이면 그대로 둔다.
+/// 답해야 하는 카드 · 질문이 오면 펼친다(카드를 못 보면 승인할 수 없다).
+pub fn fold_after(line: &str, folding: &mut bool) -> Option<bool> {
+    const TYPES: [&str; 7] = [
+        "desktopSession",
+        "permissionRequest",
+        "userQuestion",
+        "permissionResolved",
+        "userQuestionCanceled",
+        "desktopEmergencyStop",
+        "streamEnd",
+    ];
+    if !TYPES.iter().any(|t| line.contains(t)) {
+        return None;
+    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    let kind = value["type"].as_str()?;
+    if kind == "desktopSession" {
+        *folding = value["active"] == true && value["fold"] == true;
+        return Some(*folding);
+    }
+    if !*folding {
+        return None;
+    }
+    match kind {
+        "permissionRequest" | "userQuestion" => Some(false),
+        "permissionResolved" | "userQuestionCanceled" => Some(true),
+        "desktopEmergencyStop" | "streamEnd" => {
+            *folding = false;
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 /// 엔진 출력 한 줄이 비상 정지 알림인가.
 pub fn is_emergency_stop(line: &str) -> bool {
     line.contains("\"desktopEmergencyStop\"")
@@ -531,6 +566,20 @@ mod tests {
         assert_eq!(parse_session("garbage desktopSession"), None);
         assert!(is_emergency_stop(r#"{"type":"desktopEmergencyStop","hooksLost":false}"#));
         assert!(!is_emergency_stop(r#"{"type":"streamDelta","text":"\"desktopEmergencyStop\""}"#), "본문에 적힌 글자는 알림이 아니다");
+    }
+
+    #[test]
+    fn the_window_folds_only_when_asked_and_opens_for_every_card() {
+        let mut folding = false;
+        assert_eq!(fold_after(r#"{"type":"permissionRequest"}"#, &mut folding), None);
+        assert_eq!(fold_after(r#"{"type":"desktopSession","active":true}"#, &mut folding), Some(false), "설정이 꺼져 있으면 접지 않는다");
+        assert_eq!(fold_after(r#"{"type":"desktopSession","active":true,"fold":true}"#, &mut folding), Some(true));
+        assert_eq!(fold_after(r#"{"type":"streamDelta","text":"streamEnd"}"#, &mut folding), None, "본문의 글자는 신호가 아니다");
+        assert_eq!(fold_after(r#"{"type":"permissionRequest"}"#, &mut folding), Some(false));
+        assert_eq!(fold_after(r#"{"type":"permissionResolved"}"#, &mut folding), Some(true));
+        assert_eq!(fold_after(r#"{"type":"userQuestion"}"#, &mut folding), Some(false));
+        assert_eq!(fold_after(r#"{"type":"streamEnd"}"#, &mut folding), Some(false));
+        assert_eq!(fold_after(r#"{"type":"permissionResolved"}"#, &mut folding), None, "끝난 뒤에는 다시 접지 않는다");
     }
 
     #[test]

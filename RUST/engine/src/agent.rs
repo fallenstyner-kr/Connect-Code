@@ -8158,7 +8158,7 @@ async fn desktop_act_inner(
         || input["dry_run"].as_bool() == Some(true);
     if !dry_run && !state.session_started {
         state.session_started = true;
-        ctx.renderer.event(&json!({ "type": "desktop-session", "active": true }));
+        ctx.renderer.event(&json!({ "type": "desktop-session", "active": true, "fold": desk.fold_host_window }));
     }
 
     // 중지 감시 — 블로킹 작업은 이 플래그를 취소 함수로 받아 다음 입력 직전에 스스로 멈춘다 (STOP-1).

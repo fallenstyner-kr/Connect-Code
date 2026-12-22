@@ -174,6 +174,7 @@
 
 ## 15. Recent Major Changes (최신 2026-12-22, 아래로 갈수록 오래됨)
 
+- **P4-7 제어 중 창 접기 (2026-12-22, v1.4.3 위)**: `desktop.foldHostWindow`(기본 꺼짐). 접을지는 `desktop_control::fold_after` 한 곳에서 엔진 출력으로 정한다 — **답해야 하는 카드를 새로 만들면 여기에 펼침 신호를 더한다.** `RUST/source-revision.md` 참조.
 - **P4-9 Dry-run (2026-12-22, v1.4.3 위)**: `desktop.executionMode: "dry-run"` · `/desktop dry-run <요청>` · 도구 인자 `dry_run` — 화면 읽기·대상 고정·위험 판정까지 하고 입력은 0. 드라이버를 `DryRunDriver`(쓰기 전부 거절)로 감싼다. **화면 제어에 새 입력 경로를 더하면 `DryRunDriver` 도 함께 막는다.** `RUST/source-revision.md` 참조.
 - **P4-4 긴급 중단 (2026-12-22, v1.4.3 위)**: 화면 제어 중 **Esc 두 번(1초)·길게 누르기 = 비상 정지**(실행 전체·대기 명령까지), **Esc 한 번·키·마우스 = 입력 보내는 중일 때만 그 묶음 중단**(예전 "Esc 한 번 중지"를 바꿨다). 엔진 저수준 훅(`desktop/interrupt.rs`·`windows/input_watch.rs`)이 주 감시이고 호스트 훅은 예비다. 훅을 못 걸면 입력하지 않는다. **물리 Esc 는 실기 미확인.** `RUST/source-revision.md` 참조.
 - **v1.4.3 / P4-3·P4-5 (2026-12-21)**: **MCP 도구 이미지를 모델에 전달**(`integrations.mcp.passImages` 기본 꺼짐·PNG/JPEG 만·6 MiB/4096px/1600만 화소/결과당 4장·화면 캡처와 `desktop.keepImages` 한 풀·저장 안 함, `image_sniff.rs`) + **다중 모니터**(`desktop_screenshot` 의 `display` 인자·마지막으로 본 모니터가 `desktop_act` 대상·구성이 바뀌면 `display-changed`, `desktop/monitors.rs`). 새 의존성 없음. **이 PC 는 모니터 1대라 실기 다중 모니터 확인은 하지 못했다(가짜 드라이버 시험만).** `RUST/source-revision.md` 참조.
