@@ -9,8 +9,13 @@ pub fn capture(display: Display, region: Option<Rect>) -> Result<Frame, DesktopE
         Some(r) => clip(r, display.grid)
             .ok_or_else(|| DesktopError::CaptureUnavailable("the requested region is outside the display".into()))?,
     };
-    let bgra = ffi::blit_screen(area.x, area.y, area.width, area.height).map_err(DesktopError::CaptureUnavailable)?;
     let (width, height) = (area.width as u32, area.height as u32);
+    // 전체 화면은 WGC 가 빠르다. 영역은 늘 GDI — 클릭 직전의 바이트 비교가 같은 경로끼리 이뤄진다.
+    let fast = region.is_none().then(|| super::wgc::capture(area)).flatten().filter(|f| !is_blank(&f.bgra, f.width, f.height));
+    let bgra = match fast {
+        Some(frame) => frame.bgra,
+        None => ffi::blit_screen(area.x, area.y, area.width, area.height).map_err(DesktopError::CaptureUnavailable)?,
+    };
     if rejects_blank(region.is_some(), &bgra, width, height) {
         // 잠금 화면·최소화된 원격 세션에서 BitBlt 가 성공하고 검은 화면을 주는 경우가 있다 —
         // 빈 이미지를 성공으로 돌려주지 않는다. **전체 화면에만** 적용한다: 클릭 지점 주변의 작은 영역이

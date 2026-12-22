@@ -9,6 +9,12 @@ pub mod image_store;
 pub mod interrupt;
 pub mod background;
 pub mod watch;
+
+/// 열어 둔 화면 캡처 세션을 닫는다 — 실행이 끝날 때.
+pub fn close_capture() {
+    #[cfg(windows)]
+    windows::wgc::close();
+}
 pub mod marks;
 pub mod numbers;
 pub mod monitors;

@@ -5332,6 +5332,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             while queue.dequeue().is_some() {}
         }
     }
+    crate::desktop::close_capture();
     // 화면 제어 표시를 끈다(실행이 어떻게 끝났든 한 번).
     if desktop_state.session_started {
         desktop_state.session_started = false;

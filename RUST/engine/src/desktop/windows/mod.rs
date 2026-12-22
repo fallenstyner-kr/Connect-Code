@@ -3,6 +3,7 @@ pub mod ffi;
 mod apps;
 mod bg;
 pub mod wic;
+pub mod wgc;
 mod capture;
 mod focus;
 mod input;
