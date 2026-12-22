@@ -1036,6 +1036,29 @@
   }
 
   // ── B-5: 프롬프트 라이브러리 칩 바 & 관리 모달 ──────────────────────────────
+  var BUILTIN_EN = {
+    "builtin-review": {
+      title: "Code Review",
+      prompt: "Analyze recent changes or key files in this workspace and summarize bug risks and improvements."
+    },
+    "builtin-test": {
+      title: "Write Tests",
+      prompt: "Write unit tests for the core logic and run them to verify they pass."
+    },
+    "builtin-explain": {
+      title: "Explain Structure",
+      prompt: "Summarize this project's directory structure and core data flow clearly."
+    },
+    "builtin-fix": {
+      title: "Fix Build Errors",
+      prompt: "Run the build or tests, diagnose failures, fix them with minimal scope, and re-verify."
+    }
+  };
+  // 화면에 보이는 제목·본문 — 영어 화면에서는 손대지 않은 내장 템플릿을 영어로 보인다.
+  function shownTemplate(it) {
+    return (!ko && it && it.id && BUILTIN_EN[it.id]) ? BUILTIN_EN[it.id] : it;
+  }
+
   function renderPromptLibraryBar() {
     var box = document.querySelector(".composer-box");
     if (!box || !box.parentNode) return;
@@ -1046,28 +1069,9 @@
       box.parentNode.insertBefore(bar, box);
     }
     bar.innerHTML = "";
-    var BUILTIN_EN = {
-      "builtin-review": {
-        title: "Code Review",
-        prompt: "Analyze recent changes or key files in this workspace and summarize bug risks and improvements."
-      },
-      "builtin-test": {
-        title: "Write Tests",
-        prompt: "Write unit tests for the core logic and run them to verify they pass."
-      },
-      "builtin-explain": {
-        title: "Explain Structure",
-        prompt: "Summarize this project's directory structure and core data flow clearly."
-      },
-      "builtin-fix": {
-        title: "Fix Build Errors",
-        prompt: "Run the build or tests, diagnose failures, fix them with minimal scope, and re-verify."
-      }
-    };
     (state.promptLibrary || []).forEach(function (it) {
-      var enOver = (!ko && it && it.id && BUILTIN_EN[it.id]) ? BUILTIN_EN[it.id] : null;
-      var chipTitle = enOver ? enOver.title : it.title;
-      var chipPrompt = enOver ? enOver.prompt : it.prompt;
+      var chipTitle = shownTemplate(it).title;
+      var chipPrompt = shownTemplate(it).prompt;
       var chip = el("button", {
         type: "button",
         class: "connect-enh-pchip",
@@ -1110,6 +1114,52 @@
       return { id: x.id, title: x.title, prompt: x.prompt };
     });
     var listEl = el("div", { style: "display:flex;flex-direction:column;gap:8px" });
+    var editing = null; // 고치는 중인 카드: { id, title, prompt, wasTitle, wasPrompt }
+    var sent = null; // 저장을 보낸 수정 — 저장에 실패하면 편집 칸을 다시 연다.
+
+    function editDirty() {
+      return !!editing && (editing.title !== editing.wasTitle || editing.prompt !== editing.wasPrompt);
+    }
+
+    function editorCard(it) {
+      var form = el("form", { class: "connect-desktop-card" });
+      var titleIn = textInput(editing.title);
+      titleIn.required = true;
+      var bodyIn = el("textarea", { class: "connect-desktop-input", rows: "5" });
+      bodyIn.value = editing.prompt;
+      bodyIn.required = true;
+      titleIn.addEventListener("input", function () { editing.title = titleIn.value; });
+      bodyIn.addEventListener("input", function () { editing.prompt = bodyIn.value; });
+      form.appendChild(field("connectPromptEditTitle", ko ? "제목" : "Title", titleIn));
+      form.appendChild(field("connectPromptEditBody", ko ? "프롬프트 내용" : "Prompt Text", bodyIn));
+      var acts = el("div", { class: "connect-desktop-actions" });
+      var cancelBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "취소" : "Cancel");
+      cancelBtn.addEventListener("click", function () {
+        editing = null;
+        redraw();
+      });
+      acts.appendChild(cancelBtn);
+      acts.appendChild(el("button", { type: "submit", class: "connect-desktop-btn primary" }, ko ? "저장" : "Save"));
+      form.appendChild(acts);
+      form.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var title = editing.title.trim();
+        var prompt = editing.prompt.trim();
+        if (!title || !prompt) return;
+        if (editDirty()) {
+          // 내장 템플릿은 영어 화면에서 고정 문구로 덮어 보이므로, 고치면 내 템플릿(새 id)이 된다.
+          var id = /^builtin-/.test(it.id) ? "p-" + Date.now() : it.id;
+          sent = { from: it.id, id: id, title: title, prompt: prompt, wasTitle: editing.wasTitle, wasPrompt: editing.wasPrompt };
+          it.id = id;
+          it.title = title;
+          it.prompt = prompt;
+          post({ type: "desktop:savePromptLibrary", items: items });
+        }
+        editing = null;
+        redraw();
+      });
+      return form;
+    }
 
     // 저장이 실패하면 호스트가 디스크의 목록을 다시 보낸다 — 낙관적으로 바꾼 화면을 그 목록으로 되돌린다.
     state.promptLibraryResync = function () {
@@ -1117,37 +1167,62 @@
       items = (state.promptLibrary || []).map(function (x) {
         return { id: x.id, title: x.title, prompt: x.prompt };
       });
+      if (sent && !items.some(function (x) { return x.id === sent.id && x.title === sent.title && x.prompt === sent.prompt; })) {
+        if (items.some(function (x) { return x.id === sent.from; })) {
+          editing = { id: sent.from, title: sent.title, prompt: sent.prompt, wasTitle: sent.wasTitle, wasPrompt: sent.wasPrompt };
+        } else {
+          // 돌아온 목록에 그 항목이 없다(설정 파일 손상 등) — 친 글은 추가 칸에 남긴다.
+          tIn.value = sent.title;
+          pIn.value = sent.prompt;
+        }
+      }
+      sent = null;
       redraw();
     };
 
     function redraw() {
       listEl.innerHTML = "";
       items.forEach(function (it, idx) {
+        if (editing && editing.id === it.id) {
+          listEl.appendChild(editorCard(it));
+          return;
+        }
+        var shown = shownTemplate(it);
         var card = el("div", { class: "connect-desktop-card" });
         var top = el("div", { class: "connect-desktop-card-top" });
         var info = el("div", { class: "connect-desktop-card-info" });
-        info.appendChild(el("strong", {}, it.title));
-        info.appendChild(el("div", { class: "connect-desktop-hint" }, it.prompt));
+        info.appendChild(el("strong", {}, shown.title));
+        info.appendChild(el("div", { class: "connect-desktop-hint" }, shown.prompt));
         top.appendChild(info);
         var btns = el("div", { class: "connect-desktop-card-btns" });
         var useBtn = el("button", { type: "button", class: "connect-desktop-btn primary" }, ko ? "입력창에 넣기" : "Use");
         useBtn.addEventListener("click", function () {
+          if (promptDraft() && !window.confirm(ko ? "저장하지 않은 내용을 버리고 입력창에 넣을까요?" : "Discard your unsaved text and use this template?")) return;
           var inp = document.getElementById("input");
           if (inp) {
-            inp.value = it.prompt;
+            inp.value = shown.prompt;
             inp.dispatchEvent(new Event("input", { bubbles: true }));
             inp.focus();
           }
           I.closeModal();
         });
+        var editBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "수정" : "Edit");
+        editBtn.addEventListener("click", function () {
+          if (editDirty() && !window.confirm(ko ? "고치던 템플릿을 저장하지 않고 다른 것을 고칠까요?" : "Discard your changes to the other template?")) return;
+          editing = { id: it.id, title: shown.title, prompt: shown.prompt, wasTitle: shown.title, wasPrompt: shown.prompt };
+          redraw();
+          var first = document.getElementById("connectPromptEditTitle");
+          if (first) first.focus();
+        });
         var delBtn = el("button", { type: "button", class: "connect-desktop-btn danger" }, ko ? "삭제" : "Delete");
         delBtn.addEventListener("click", function () {
-          if (!window.confirm(ko ? "템플릿 '" + it.title + "' 을(를) 삭제할까요?" : "Delete the template '" + it.title + "'?")) return;
+          if (!window.confirm(ko ? "템플릿 '" + shown.title + "' 을(를) 삭제할까요?" : "Delete the template '" + shown.title + "'?")) return;
           items.splice(idx, 1);
           post({ type: "desktop:savePromptLibrary", items: items });
           redraw();
         });
         btns.appendChild(useBtn);
+        btns.appendChild(editBtn);
         btns.appendChild(delBtn);
         top.appendChild(btns);
         card.appendChild(top);
@@ -1176,7 +1251,9 @@
     acts.appendChild(addBtn);
     addSec.appendChild(acts);
     promptDraft = function () {
-      return tIn.isConnected && (tIn.value.trim() || pIn.value.trim()) ? (ko ? "프롬프트 템플릿 (추가하지 않음)" : "Prompt template (not added)") : "";
+      if (!tIn.isConnected) return "";
+      if (editDirty()) return ko ? "프롬프트 템플릿 (수정 저장 안 함)" : "Prompt template (changes not saved)";
+      return tIn.value.trim() || pIn.value.trim() ? (ko ? "프롬프트 템플릿 (추가하지 않음)" : "Prompt template (not added)") : "";
     };
     addSec.addEventListener("submit", function (ev) {
       ev.preventDefault();

@@ -174,6 +174,7 @@
 
 ## 15. Recent Major Changes (최신 2026-12-22, 아래로 갈수록 오래됨)
 
+- **plan2 성능·복원력 묶음 + 템플릿 수정 (2026-12-22, v1.4.3 위)**: 캐시 공유 압축·압축 뒤 상태 복원·턴 결과 합산 예산·재시도 폴백·대체 모델·MCP 병렬 접속·큰 MCP 도구 지연·첨부 이미지 축소·잘린 셸 출력 보관, 템플릿 창의 수정. **동작 변화: `explore` 위임은 읽기 전용.** 만들지 않은 항목(P2-12·19·22·24·35 등)과 이유는 `RUST/source-revision.md`. `RUST/source-revision.md` 참조.
 - **P5 macOS·Linux 드라이버 (2026-12-22, v1.4.3 위)**: `desktop/unix/`(X11·Hyprland·macOS). 설정 `desktop.experimentalUnix`(기본 꺼짐)를 켜야 쓰인다. **실기에서 돌리지 않았고 타입 검사만 했다.** Hyprland 는 비상 정지를 볼 수 없어 읽기 전용. `DesktopDriver` 를 바꾸면 이 구현들은 Windows 빌드에서 일부만 컴파일되니(`mac.rs` 는 전혀) 따로 확인한다. `RUST/source-revision.md` 참조.
 - **P4-10 연속 화면 Phase A 1차 (2026-12-22, v1.4.3 위)**: `desktop_watch`(바뀐 장면 최대 6장) · 화면 기본 형식 **JPEG**(`desktop.imageFormat`·`visionSpeed`) · 입력 뒤 고정 300ms 대신 화면이 가라앉을 때까지 · 모델이 본 화면과 첫 클릭 자리가 다르면 누르지 않음. **연속 화면 표지는 `+` 로 이어 붙어 `keepImages` 에서 한 장으로 센다.** Phase B(실시간 WebSocket)는 붙일 세션이 없어 만들지 않았다. `RUST/source-revision.md` 참조.
 - **P4-8·P4-6 백그라운드 모드 (2026-12-22, v1.4.3 위)**: `desktop.executionMode: "background"` + `desktop_bind` — 승인한 앱 하나의 창만 보고 포인터·앞 창 없이 누른다(UI Automation Invoke, 그 밖은 창 메시지). **UI Automation 실행은 대상 창을 앞으로 가져온다(실기 확인)** — `run_background` 가 원래 창을 되돌리니 새 입력 경로를 더하면 같은 처리를 거친다. 화면 전체로 물러서지 않는다. **UWP·Electron·Chrome·관리자 창은 실기 미확인.** `RUST/source-revision.md` 참조.
