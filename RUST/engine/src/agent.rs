@@ -313,6 +313,27 @@ fn refresh_system_message(history: &mut [Value], latest: Option<&str>) {
     }
 }
 
+/// plan2 P2-33 — 8K 상한을 켰을 때 첫 요청이 예약하는 출력 토큰.
+const ADAPTIVE_FIRST_MAX_TOKENS: u32 = 8_000;
+
+/// 잘린 답 뒤에 쓸 출력 상한. 올릴 것이 없으면 None.
+fn escalated_output_limit(base: u32, explicit: bool, adaptive: bool) -> Option<u32> {
+    if adaptive && base > ADAPTIVE_FIRST_MAX_TOKENS {
+        return Some(base);
+    }
+    if explicit {
+        return None;
+    }
+    let doubled = base.saturating_mul(2).clamp(base, 32_768.max(base));
+    (doubled > base).then_some(doubled)
+}
+
+/// 서버가 지금 바빠서 거절한 오류(429 · 503 · 529 · overloaded).
+fn is_overload_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("overloaded") || lower.contains("rate limit") || ["429", "503", "529"].iter().any(|code| lower.contains(&format!("http {code}")) || lower.contains(&format!("{code} ")))
+}
+
 /// plan2 P2-9 — 이어 온 대화에서 이미 쓴(또는 `tool_search` 로 찾은) 도구 이름. 다시 찾는 턴을 아낀다.
 fn discovered_tools_in(history: &[Value]) -> std::collections::HashSet<String> {
     let mut search_calls = std::collections::HashSet::new();
@@ -1437,25 +1458,30 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
             let mcp_names: Vec<(String, bool)> =
                 manager.configs().iter().map(|c| (c.name.clone(), c.enabled)).collect();
-            let mut pending = mcp_names.into_iter();
-            while let Some((name, enabled)) = pending.next() {
-                if enabled && !hosted {
+            for (name, enabled) in &mcp_names {
+                if *enabled && !hosted {
                     renderer.event(&json!({
                         "type": "userMessage",
                         "event": { "message": crate::i18n::tr(&format!("MCP 서버 '{name}' 에 연결하는 중입니다…"), &format!("Connecting to MCP server '{name}'…")), "level": "info" },
                     }));
                 }
-                let started = std::time::Instant::now();
-                let (manager_back, conn_res) = connect_mcp(manager, &name, &cwd, &control_file, &cancel_tx).await;
-                manager = manager_back;
+            }
+            // plan2 P2-32: 서버들을 함께 접속한다 — 기다리는 시간이 합이 아니라 가장 느린 것 하나가 된다.
+            let names: Vec<String> = mcp_names.iter().map(|(name, _)| name.clone()).collect();
+            let (manager_back, connected) = connect_mcp_many(manager, &names, &cwd, &control_file, &cancel_tx).await;
+            manager = manager_back;
+            for ((name, conn_res, elapsed), enabled) in connected.into_iter().zip(mcp_names.iter().map(|(_, on)| *on)) {
                 if matches!(conn_res, Err(crate::mcp::McpError::Aborted)) {
-                    connect_stopped = true;
-                    mcp_retry.stopped(&name, mcp_turn);
-                    // 아직 시도하지 않은 서버는 다음 지시에서 접속한다.
-                    for (rest, _) in pending.by_ref().filter(|(_, on)| *on) {
-                        mcp_retry.failed(&rest, mcp_turn);
+                    // 중지로 끝내지 못한 서버는 다음 지시에서 접속한다.
+                    if connect_stopped {
+                        if enabled {
+                            mcp_retry.failed(&name, mcp_turn);
+                        }
+                    } else {
+                        connect_stopped = true;
+                        mcp_retry.stopped(&name, mcp_turn);
                     }
-                    break;
+                    continue;
                 }
                 if enabled && !hosted && conn_res.is_err() {
                     mcp_retry.failed(&name, mcp_turn);
@@ -1487,12 +1513,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 "message": crate::i18n::tr(
                                     &format!(
                                         "MCP 서버 '{name}' 연결 실패({}초): {} — 이 서버의 도구 없이 계속합니다. 쓰지 않는 서버는 MCP 설정에서 끄세요.",
-                                        started.elapsed().as_secs(),
+                                        elapsed.as_secs(),
                                         e.msg()
                                     ),
                                     &format!(
                                         "MCP server '{name}' failed to connect ({}s): {} — continuing without this server's tools. Turn off servers you do not use in the MCP settings.",
-                                        started.elapsed().as_secs(),
+                                        elapsed.as_secs(),
                                         e.msg()
                                     ),
                                 ),
@@ -1980,11 +2006,15 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             .min(10) as u32;
         let mut auto_continues = 0u32;
         let mut incomplete_attempts = 0u32;
+        let mut escalated_max_tokens: Option<u32> = None;
+        let adaptive_cap = settings.raw_bool("runtime.adaptiveMaxTokensCap", false);
         let mut empty_attempts = 0u32;
         let mut todo_attempts = 0u32;
         let mut promise_attempts = 0u32;
         let mut verify_retries = 0u32;
         let mut tool_loop_recoveries = 0u32;
+        let mut overload_streak = 0u32;
+        let mut fallback_used = false;
         let mut invalid_args_recoveries = 0u32;
         let mut no_progress_attempts = 0usize;
         let mut last_auto_text = String::new();
@@ -2550,6 +2580,14 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             // 판정이 준 출력 상한을 요청에 반영하되, 이전 턴에서 일시 축소된 상한이
             // 영구 고착되지 않도록 기본 설정(`base_max_tokens`)에서 매 턴 복원한다.
             let mut turn_max_tokens = pre.max_output.unwrap_or(base_max_tokens).max(128);
+            // 잘린 답을 잇는 동안은 올린 상한을 쓴다 — 창에 맞춰 이미 줄인 경우는 그대로.
+            match escalated_max_tokens {
+                Some(escalated) if turn_max_tokens >= base_max_tokens => turn_max_tokens = escalated,
+                Some(_) => {}
+                // plan2 P2-33: 처음에는 8K 만 예약하고, 잘리면 설정값까지 올린다(`runtime.adaptiveMaxTokensCap`).
+                None if adaptive_cap => turn_max_tokens = turn_max_tokens.min(ADAPTIVE_FIRST_MAX_TOKENS),
+                None => {}
+            }
             if let Some(cap) = overflow_output_cap {
                 turn_max_tokens = turn_max_tokens.min(cap);
                 // 기본값 8192 는 요청에 싣지 않는다(서버 기본값이 더 크면 또 넘친다).
@@ -2640,6 +2678,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 match outcome {
                     Ok((t, prefetched)) => {
                         provider.set_retry_after_silence(false);
+                        provider.prepare_retry("");
+                        overload_streak = 0;
                         break (t, prefetched);
                     }
                     Err(e) => {
@@ -2766,6 +2806,21 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             crate::recovery::FailureKind::from_error(&msg)
                         };
                         recovery.record(&run_id, &msg, kind, attempt);
+                        provider.prepare_retry(&msg);
+                        // plan2 P2-34: 같은 모델이 과부하로 3번 연속 실패하면 `runtime.fallbackModel` 로 바꾼다(실행당 1회).
+                        overload_streak = if is_overload_error(&msg) { overload_streak + 1 } else { 0 };
+                        let fallback = settings.raw_str("runtime.fallbackModel").map(|m| m.trim().to_string()).filter(|m| !m.is_empty() && m != provider.model());
+                        if let Some(fallback) = fallback.filter(|_| overload_streak >= 3 && !fallback_used) {
+                            fallback_used = true;
+                            renderer.discard_attempt();
+                            renderer.event(&json!({
+                                "type": "userMessage",
+                                "event": { "message": crate::i18n::tr(&format!("모델 '{}' 이 계속 과부하라 이번 실행은 '{fallback}' 로 이어 갑니다.", provider.model()), &format!("Model '{}' stays overloaded — continuing this run with '{fallback}'.", provider.model())), "level": "warning" },
+                            }));
+                            journal.record(crate::journal::RULE, &format!("fallback model: {fallback}"), iterations);
+                            provider.set_model(&fallback);
+                            continue;
+                        }
                         // 원본 `recordDriveRun` — 이번 run 에서 라우터가 후보를 넘겼으면
                         // 그 수를 원장에 남긴다 (consume 하면 카운터는 0 으로 돌아간다).
                         let failovers = smart_router.consume_router_failovers();
@@ -2898,6 +2953,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
 
                 // 1) 길이/토큰 상한으로 중간에 잘린 응답 (`finish_reason == "length" | "max_tokens"`).
                 if turn.is_truncated() {
+                    // plan2 P2-33: 8K 안에서 보이는 글이 하나도 안 나왔으면(사고만) 기록 없이 올려서 다시 보낸다.
+                    if adaptive_cap && escalated_max_tokens.is_none() && turn.text.trim().is_empty() && base_max_tokens > ADAPTIVE_FIRST_MAX_TOKENS {
+                        escalated_max_tokens = Some(base_max_tokens);
+                        journal.record(crate::journal::RULE, "adaptive max_tokens: empty at the first limit, retrying", iterations);
+                        continue;
+                    }
                     break_segment(&mut turn_text, &mut segment_break, &turn.text);
                     append_dedup_overlap(&mut turn_text, &turn.text);
                     history.push(json!({ "role": "assistant", "content": turn.text }));
@@ -2909,12 +2970,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 break;
                             }
                         }
-                        // plan/05 §3.1: 사용자가 명시 상한을 고정하지 않았으면 첫 잘림 시 max_tokens 를 1회 2배(최대 32,768) 상향한다.
-                        if incomplete_attempts == 0 && !settings.max_tokens_explicit {
-                            let escalated = base_max_tokens.saturating_mul(2).clamp(base_max_tokens, 32_768);
-                            if escalated > base_max_tokens {
-                                provider.set_max_tokens(escalated);
-                            }
+                        // plan/05 §3.1: 첫 잘림 시 상한을 올린다. 8K 로 시작했으면 설정값까지, 아니면 사용자가
+                        // 고정하지 않았을 때만 2배(최대 32,768).
+                        if escalated_max_tokens.is_none() {
+                            escalated_max_tokens = escalated_output_limit(base_max_tokens, settings.max_tokens_explicit, adaptive_cap);
                         }
                         incomplete_attempts += 1;
                         auto_continues += 1;
@@ -7118,6 +7177,93 @@ async fn connect_mcp(
             (manager, Err(crate::mcp::McpError::Aborted))
         }
     }
+}
+
+/// 한꺼번에 접속할 때의 상한 — 프로세스를 띄우는 서버는 몰아 띄우지 않는다.
+const MCP_PARALLEL_STDIO: usize = 3;
+const MCP_PARALLEL_HTTP: usize = 16;
+
+/// 여러 MCP 서버를 함께 접속한다. 결과는 요청한 순서이고, 중지하면 끝나지 않은 서버는 `Aborted`.
+async fn connect_mcp_many(
+    mut manager: McpManager,
+    names: &[String],
+    cwd: &Path,
+    control_file: &Path,
+    cancel_tx: &tokio::sync::watch::Sender<bool>,
+) -> (McpManager, Vec<(String, Result<(), crate::mcp::McpError>, Duration)>) {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stdio = std::sync::Arc::new(tokio::sync::Semaphore::new(MCP_PARALLEL_STDIO));
+    let http = std::sync::Arc::new(tokio::sync::Semaphore::new(MCP_PARALLEL_HTTP));
+    let mut results: Vec<Option<(Result<(), crate::mcp::McpError>, Duration)>> = names.iter().map(|_| None).collect();
+    let mut tasks = tokio::task::JoinSet::new();
+    for (at, name) in names.iter().enumerate() {
+        let cfg = match manager.begin_connect(name) {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => {
+                results[at] = Some((Ok(()), Duration::ZERO));
+                continue;
+            }
+            Err(e) => {
+                results[at] = Some((Err(e), Duration::ZERO));
+                continue;
+            }
+        };
+        let slots = if cfg.url.trim().is_empty() { stdio.clone() } else { http.clone() };
+        let (name, cwd, stop) = (name.clone(), cwd.to_path_buf(), stop.clone());
+        tasks.spawn(async move {
+            let _slot = slots.acquire_owned().await.ok();
+            let started = std::time::Instant::now();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            // 런타임의 블로킹 작업이 아니라 따로 띄운 스레드다 — 중지한 뒤 프로세스가 끝날 때 기다리지 않는다.
+            std::thread::spawn(move || {
+                let mut lifecycle = crate::mcp::McpLifecycle::new(&name);
+                let result = lifecycle.connect_abortable(&cfg, &cwd, &stop);
+                let _ = tx.send((lifecycle, result));
+            });
+            (at, rx.await.ok(), started.elapsed())
+        });
+    }
+    let _watch = AbortWatch::spawn(control_file, cancel_tx);
+    let mut cancelled = cancel_tx.subscribe();
+    let mut finish = |manager: &mut McpManager, done: (usize, Option<(crate::mcp::McpLifecycle, Result<(), crate::mcp::McpError>)>, Duration)| {
+        let (at, outcome, elapsed) = done;
+        let result = match outcome {
+            Some((lifecycle, result)) => {
+                manager.finish_connect(&names[at], lifecycle);
+                result
+            }
+            None => Err(crate::mcp::McpError::Transport("mcp connect thread ended without a result".into())),
+        };
+        results[at] = Some((result, elapsed));
+    };
+    loop {
+        tokio::select! {
+            done = tasks.join_next() => match done {
+                Some(Ok(done)) => finish(&mut manager, done),
+                Some(Err(_)) => {}
+                None => break,
+            },
+            _ = cancelled.wait_for(|stopped| *stopped) => {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                // 깨울 수 있는 전송(stdio)은 곧 끝난다 — 서버 프로세스를 정리할 틈만 준다.
+                let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                    while tasks.join_next().await.is_some() {}
+                })
+                .await;
+                break;
+            }
+        }
+    }
+    let results = names
+        .iter()
+        .cloned()
+        .zip(results)
+        .map(|(name, done)| {
+            let (result, elapsed) = done.unwrap_or((Err(crate::mcp::McpError::Aborted), Duration::ZERO));
+            (name, result, elapsed)
+        })
+        .collect();
+    (manager, results)
 }
 
 /// 부를 수 없는 MCP 도구 — 설정한 서버의 이름 꼴이면 그 서버가 준비되지 않은 것이고, 아니면 이름이
@@ -16307,6 +16453,25 @@ mod desktop_tool_tests {
         assert!(disabled_in_sub_agent("desktop_screenshot"));
         assert!(disabled_in_sub_agent("desktop_act"));
         assert!(!disabled_in_sub_agent("read_file"));
+    }
+
+    #[test]
+    fn a_cut_answer_raises_the_output_limit_only_where_it_may() {
+        assert_eq!(escalated_output_limit(8_192, false, false), Some(16_384));
+        assert_eq!(escalated_output_limit(8_192, true, false), None, "사용자가 고정한 값은 올리지 않는다");
+        assert_eq!(escalated_output_limit(64_000, true, true), Some(64_000), "8K 로 시작했으면 설정값까지");
+        assert_eq!(escalated_output_limit(4_000, true, true), None);
+        assert_eq!(escalated_output_limit(40_000, false, false), None);
+    }
+
+    #[test]
+    fn overload_errors_are_told_apart_from_other_failures() {
+        for yes in ["HTTP 429 Too Many Requests", "HTTP 503 Service Unavailable", "529 overloaded", "rate limit reached", "Overloaded"] {
+            assert!(is_overload_error(yes), "{yes}");
+        }
+        for no in ["HTTP 400 bad request", "connection reset by peer", "provider stream truncated: connection closed"] {
+            assert!(!is_overload_error(no), "{no}");
+        }
     }
 
     #[test]

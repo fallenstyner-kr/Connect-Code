@@ -476,6 +476,33 @@ enum HostJob {
     },
 }
 
+/// 동시에 띄우는 stdio 서버 수의 상한. 앱이 끝나면 기다림을 그만둔다.
+struct StartSlot;
+
+const START_SLOTS: usize = 3;
+static STARTING: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+impl StartSlot {
+    fn acquire(stop: &AtomicBool) -> StartSlot {
+        let (count, freed) = &STARTING;
+        let mut busy = count.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy >= START_SLOTS && !stop.load(Ordering::SeqCst) {
+            busy = freed.wait_timeout(busy, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *busy += 1;
+        StartSlot
+    }
+}
+
+impl Drop for StartSlot {
+    fn drop(&mut self) {
+        let (count, freed) = &STARTING;
+        let mut busy = count.lock().unwrap_or_else(|e| e.into_inner());
+        *busy = busy.saturating_sub(1);
+        freed.notify_one();
+    }
+}
+
 #[derive(Clone)]
 pub struct McpHost {
     dir: PathBuf,
@@ -1011,9 +1038,15 @@ impl McpHost {
     fn connect(&self, name: String, epoch: u64, settings: Value, workspace: PathBuf) {
         let host = self.clone();
         std::thread::spawn(move || {
-            let started = Instant::now();
             let mut succeeded = false;
             let mut manager = McpManager::from_settings_and_workspace(&settings, &workspace);
+            // plan2 P2-32: 프로세스를 띄우는 서버는 동시에 3개까지만 — `npx`·`uvx` 가 한꺼번에 몰리지 않게.
+            let _slot = manager
+                .configs()
+                .iter()
+                .any(|c| c.name == name && c.url.trim().is_empty())
+                .then(|| StartSlot::acquire(&host.stop));
+            let started = Instant::now();
             // 앱이 끝나면 응답 없는 서버의 접속을 붙들지 않는다.
             let result = manager.connect_abortable(&name, &workspace, &host.stop);
             {

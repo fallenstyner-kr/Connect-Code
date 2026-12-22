@@ -181,6 +181,10 @@ pub struct Provider {
     persisted_echo: std::cell::RefCell<std::collections::HashMap<String, String>>,
     /// RC-13: 이번 요청이 "응답 헤더 없음" 실패 뒤의 재시도인가 — 재시도 루프(`agent.rs`)가 정한다.
     retry_after_silence: std::cell::Cell<bool>,
+    /// plan2 P2-34: 전송 오류 뒤의 재시도 — 풀에 남은 반쯤 끊긴 연결을 다시 쓰지 않는다.
+    fresh_connection: std::cell::Cell<bool>,
+    /// plan2 P2-34: 스트림이 끊긴 뒤의 재시도 1회는 스트리밍 없이 받는다(OpenAI 호환).
+    plain_response: std::cell::Cell<bool>,
     /// QA21-CLI-001: `--timeout` 처럼 이 호출 바깥에서 거는 전체 한도 — [`note_waiting_for_first_response`]
     /// 가 표시할 숫자를 실제로 적용될 한도에 맞추는 용도일 뿐, 대기 동작 자체는 바꾸지 않는다
     /// (바깥 한도는 `agent.rs`의 `tokio::time::timeout_at`이 이미 따로 집행한다).
@@ -194,6 +198,16 @@ impl Provider {
     /// 참이면 헤더 대기를 [`SILENT_RETRY_HEADER_TIMEOUT_MS`] 로 줄인다(첫 시도 · 다른 실패 뒤는 그대로).
     pub fn set_retry_after_silence(&self, on: bool) {
         self.retry_after_silence.set(on);
+    }
+
+    /// plan2 P2-34: 방금 실패한 오류를 보고 다음 시도의 연결·응답 방식을 정한다. `""` 는 해제.
+    pub fn prepare_retry(&self, error: &str) {
+        let lower = error.to_ascii_lowercase();
+        let transport = ["connection reset", "broken pipe", "early eof", "connection closed", "error sending request", "incompletemessage", "unexpected eof"]
+            .iter()
+            .any(|needle| lower.contains(needle));
+        self.fresh_connection.set(transport);
+        self.plain_response.set(lower.contains("provider stream truncated"));
     }
 
     /// QA21-CLI-001: 이번 요청에 걸린 바깥쪽(`--timeout`) 전체 한도. `None` 이면 없음.
@@ -253,6 +267,8 @@ impl Provider {
             reasoning_memory: std::cell::RefCell::new(Vec::new()),
             persisted_echo: std::cell::RefCell::new(std::collections::HashMap::new()),
             retry_after_silence: std::cell::Cell::new(false),
+            fresh_connection: std::cell::Cell::new(false),
+            plain_response: std::cell::Cell::new(false),
             external_deadline: std::cell::Cell::new(None),
             effort_rejected: std::cell::RefCell::new(Vec::new()),
         }
@@ -395,9 +411,15 @@ impl Provider {
             .unwrap_or(base);
         let timeout = std::time::Duration::from_millis(1_500);
 
-        // 1) llama.cpp `/props` (실제 구동 중인 슬롯의 `n_ctx`)
+        // 1) llama.cpp `/props` (실제 구동 중인 슬롯의 `n_ctx`) — 2) 와 함께 보낸다(plan2 P2-30).
         let props_url = format!("{origin}/props");
-        if let Ok(resp) = self.client.get(&props_url).timeout(timeout).send().await {
+        let models_url = format!("{base}/models");
+        let mut models_req = self.client.get(&models_url).timeout(timeout);
+        if let Some(k) = self.settings.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            models_req = models_req.bearer_auth(k);
+        }
+        let (props, models) = tokio::join!(self.client.get(&props_url).timeout(timeout).send(), models_req.send());
+        if let Ok(resp) = props {
             if resp.status().is_success() {
                 if let Ok(v) = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES).await {
                     let n_ctx = v["default_generation_settings"]["n_ctx"]
@@ -413,18 +435,7 @@ impl Provider {
         }
 
         // 2) OpenAI 호환 `/models` 메타데이터 (`context_length`, `max_model_len`, `context_window`, `n_ctx`)
-        let models_url = format!("{base}/models");
-        let mut req = self.client.get(&models_url).timeout(timeout);
-        if let Some(k) = self
-            .settings
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-        {
-            req = req.bearer_auth(k);
-        }
-        if let Ok(resp) = req.send().await {
+        if let Ok(resp) = models {
             if resp.status().is_success() {
                 if let Ok(v) = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES).await {
                     if let Some(arr) = v["data"].as_array() {
@@ -672,7 +683,17 @@ impl Provider {
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
+        let plain = self.plain_response.get();
+        if plain {
+            body["stream"] = json!(false);
+            if let Some(fields) = body.as_object_mut() {
+                fields.remove("stream_options");
+            }
+        }
         let mut req = self.client.post(&url).json(&body);
+        if self.fresh_connection.get() {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
         if let Some(k) = self
             .settings
             .api_key
@@ -765,10 +786,24 @@ impl Provider {
             }
             anyhow::bail!("{}{hints}", format_provider_http_error(status, &text, retry_after));
         }
-        let mut reader = SseLineReader::new(
-            resp.bytes_stream()
-                .map(|r| r.map_err(anyhow::Error::from)),
-        );
+        type BodyStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = anyhow::Result<Vec<u8>>> + Send>>;
+        // 서버가 `stream: false` 를 무시하고 SSE 를 보내면 그대로 스트림으로 읽는다.
+        let is_json = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("json"));
+        let stream: BodyStream = if plain && is_json {
+            // 스트리밍 없이 받은 답은 같은 해석기를 타도록 SSE 한 덩어리로 바꾼다.
+            let value = tokio::select! {
+                v = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => v.map_err(|e| anyhow::anyhow!("provider response: {e}"))?,
+                _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
+            };
+            Box::pin(futures_util::stream::once(async move { Ok(sse_from_plain_response(&value).into_bytes()) }))
+        } else {
+            Box::pin(resp.bytes_stream().map(|r| r.map(|b| b.to_vec()).map_err(anyhow::Error::from)))
+        };
+        let mut reader = SseLineReader::new(stream);
         let mut text = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         // plan/05 §3.1: 조각 인자를 별도 `Vec<String>` 에 O(N) 직접 누적하고 끝에서 1회 파싱한다.
@@ -1105,6 +1140,9 @@ impl Provider {
             .json(&body)
             .header("x-api-key", self.settings.api_key.as_deref().unwrap_or(""))
             .header("anthropic-version", "2023-06-01");
+        if self.fresh_connection.get() {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
         if prompt_cache_on {
             req = req.header("anthropic-beta", "prompt-caching-2024-07-31");
         }
@@ -1721,6 +1759,23 @@ fn chunk_text(s: &str) -> Vec<String> {
 ///
 /// 커서(`cursor`)를 전진시켜 매 줄마다 `Vec::drain` memmove 하는 비용을 제거하고,
 /// 소비 영역이 64KB 이상이면서 전체 버퍼의 절반 이상일 때만 1회 압축한다.
+/// 비스트리밍 응답(`choices[0].message`)을 스트리밍 조각 모양의 SSE 글로 바꾼다.
+fn sse_from_plain_response(v: &Value) -> String {
+    if v.get("error").is_some_and(|e| !e.is_null()) || !v["choices"].is_array() {
+        return format!("data: {v}\n\n");
+    }
+    let choice = &v["choices"][0];
+    let mut delta = choice["message"].clone();
+    if let Some(calls) = delta["tool_calls"].as_array_mut() {
+        for (index, call) in calls.iter_mut().enumerate() {
+            call["index"] = json!(index);
+        }
+    }
+    let mut chunk = v.clone();
+    chunk["choices"] = json!([{ "delta": delta, "finish_reason": choice["finish_reason"].as_str().unwrap_or("stop") }]);
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
 pub struct SseLineReader<B: AsRef<[u8]>, S: futures_util::Stream<Item = anyhow::Result<B>>> {
     stream: std::pin::Pin<Box<S>>,
     buf: Vec<u8>,
@@ -3668,6 +3723,19 @@ mod tests {
 
     /// RC-13(실행 QA 4차): 헤더가 한 바이트도 오지 않았던 시도의 재시도는 헤더를 30초만 기다린다.
     /// 첫 시도 · 무제한(0) · 더 짧은 설정은 그대로.
+    #[test]
+    fn a_plain_response_is_read_like_a_stream() {
+        let v = json!({ "model": "m", "usage": { "prompt_tokens": 3 }, "choices": [ { "finish_reason": "tool_calls", "message": { "content": "hi", "tool_calls": [ { "id": "a", "function": { "name": "bash", "arguments": "{}" } } ] } } ] });
+        let sse = sse_from_plain_response(&v);
+        assert!(sse.ends_with("data: [DONE]\n\n"));
+        let chunk: Value = serde_json::from_str(sse.lines().next().unwrap().trim_start_matches("data: ")).unwrap();
+        assert_eq!(chunk["choices"][0]["delta"]["content"], "hi");
+        assert_eq!(chunk["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
+        assert_eq!(chunk["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(chunk["usage"]["prompt_tokens"], 3);
+        assert!(sse_from_plain_response(&json!({ "error": { "message": "x" } })).contains("\"error\""));
+    }
+
     #[test]
     fn rc13_header_wait_shrinks_only_on_a_retry_after_silence() {
         assert_eq!(header_wait_limit_ms(300_000, false), 300_000);
