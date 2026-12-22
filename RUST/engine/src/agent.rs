@@ -275,6 +275,84 @@ fn attach_turn_reminders_to_user_prompt(effective_prompt: &str, reminders: &[Str
     format!("<system-reminder>\n{body}\n</system-reminder>\n\n{effective_prompt}")
 }
 
+/// plan2 P2-15 — 대화 도중에는 `history[0]` 를 덮어쓰지 않는다(서버의 대화 캐시가 통째로 버려진다).
+/// 바뀐 문단만 다음 user 메시지의 `<system-reminder>` 로 알린다. `before` 는 모델이 지금 알고 있는 글.
+fn system_prompt_delta(before: &str, after: &str) -> Option<String> {
+    const MAX_CHARS: usize = 20_000;
+    let blocks = |s: &str| s.split("\n\n").map(str::trim).filter(|b| !b.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let (old, new) = (blocks(before), blocks(after));
+    let added: Vec<&str> = new.iter().filter(|b| !old.contains(b)).map(String::as_str).collect();
+    let removed: Vec<String> = old
+        .iter()
+        .filter(|b| !new.contains(b))
+        .map(|b| format!("- {}", b.lines().next().unwrap_or("").chars().take(120).collect::<String>()))
+        .collect();
+    if added.is_empty() && removed.is_empty() {
+        return None;
+    }
+    let mut out = String::from("[Session context update] The instructions in the system prompt changed after this conversation started. Where they differ, follow the newer ones below.");
+    if !added.is_empty() {
+        out.push_str("\n\n");
+        out.extend(added.join("\n\n").chars().take(MAX_CHARS));
+    }
+    if !removed.is_empty() {
+        out.push_str("\n\nReplaced or no longer in effect (first line of each section):\n");
+        out.push_str(&removed.join("\n"));
+    }
+    Some(out)
+}
+
+/// 압축 뒤 시스템 메시지를 모델이 알고 있는 최신 지시로 바꾼다. 창에 맞춰 잘라 둔 것은 그대로 둔다.
+fn refresh_system_message(history: &mut [Value], latest: Option<&str>) {
+    let Some(latest) = latest else { return };
+    if let Some(system) = history.first_mut().filter(|m| m["role"] == "system") {
+        let current = system["content"].as_str().unwrap_or("");
+        if current != latest && !current.ends_with("...[system rules truncated to fit context window]") {
+            system["content"] = json!(latest);
+        }
+    }
+}
+
+/// plan2 P2-9 — 이어 온 대화에서 이미 쓴(또는 `tool_search` 로 찾은) 도구 이름. 다시 찾는 턴을 아낀다.
+fn discovered_tools_in(history: &[Value]) -> std::collections::HashSet<String> {
+    let mut search_calls = std::collections::HashSet::new();
+    let mut found = std::collections::HashSet::new();
+    for msg in history {
+        for tc in msg["tool_calls"].as_array().into_iter().flatten() {
+            let name = tc["function"]["name"].as_str().unwrap_or("");
+            if name == "tool_search" {
+                search_calls.insert(tc["id"].as_str().unwrap_or("").to_string());
+            } else if !name.is_empty() {
+                found.insert(name.to_string());
+            }
+        }
+        if msg["role"] == "tool" && search_calls.contains(msg["tool_call_id"].as_str().unwrap_or("")) {
+            let result: Value = msg["content"].as_str().and_then(|c| serde_json::from_str(c).ok()).unwrap_or(Value::Null);
+            for m in result["matches"].as_array().into_iter().flatten() {
+                if let Some(name) = m["name"].as_str() {
+                    found.insert(name.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// plan2 P2-16 — MCP 도구 목록의 바이트를 붙잡는다: 이름순(서버가 다시 붙어도 순서가 같게)이고,
+/// 인자 정의가 그대로면 처음 본 설명을 계속 쓴다.
+fn freeze_tool_schemas(seen: &mut std::collections::HashMap<String, Value>, defs: &mut [Value]) {
+    defs.sort_by(|a, b| a["function"]["name"].as_str().cmp(&b["function"]["name"].as_str()));
+    for def in defs.iter_mut() {
+        let Some(name) = def["function"]["name"].as_str().map(str::to_string) else { continue };
+        match seen.get(&name) {
+            Some(first) if first["function"]["parameters"] == def["function"]["parameters"] => *def = first.clone(),
+            _ => {
+                seen.insert(name, def.clone());
+            }
+        }
+    }
+}
+
 /// 시스템 프롬프트 조립 — 초기 실행과 `--daemon` 2턴차+ 경계가 공유한다 (`QA14-01`, plan/03 §3.1).
 fn build_system_prompt(
     cwd: &Path,
@@ -755,7 +833,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 작은 창에서 `tool_search` 로 찾아 "풀어 준" 도구 이름 — 이번 실행 내내 유지된다
     // (사용자 지시, 2026-12-03: 창이 작아 도구를 줄였다는 안내를 매번 띄우는 대신,
     // 모델이 필요할 때 `tool_search` 로 찾아 쓰게 한다).
-    let mut unlocked_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut unlocked_tools: std::collections::HashSet<String> = discovered_tools_in(&history);
+    let mut frozen_mcp_schemas: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    // plan2 P2-15: 모델이 지금 알고 있는 시스템 지시(`history[0]` + 이후 알린 변경). 아직 보낸 것이 없으면 None.
+    let mut announced_system: Option<String> = None;
+    let mut system_delta: Option<String> = None;
     // plan/03 §3.5-2: 요약 압축 3연속 실패 서킷 브레이커.
     let mut compact_breaker = crate::compact::CompactCircuitBreaker::default();
     // plan/03 §3.4: 직전 프로바이더 실측(`input_tokens + output_tokens`) 앵커 — O(1) 증분 토큰 체크.
@@ -932,6 +1014,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     compact_breaker.record_success();
                     token_anchor = None;
                     cache_break.notify_compaction();
+                    refresh_system_message(&mut history, announced_system.as_deref());
                     executor.mark_all_files_evicted();
                     journal.record_compacted_out(iterations);
                     let _ = compact_session_history(
@@ -1260,6 +1343,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     history.truncate(keep);
                     saved_cursor = 0;
                     token_anchor = None;
+                    announced_system = None;
+                    unlocked_tools.clear();
+                    frozen_mcp_schemas.clear();
                     skill_activation = crate::p11_runtime::SkillActivationRegistry::from_skills(activation_index.list());
                     continue;
                 }
@@ -1581,14 +1667,27 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
             }
             cached_static_system_prompt = latest_static;
-            if let Some(sys) = history.first_mut().filter(|m| m["role"] == "system") {
-                let existing = sys["content"].as_str().unwrap_or("");
-                if existing != desired_sys
-                    && !existing.ends_with("...[system rules truncated to fit context window]")
-                {
-                    sys["content"] = json!(desired_sys);
+            // plan2 P2-15: 대화 도중이면 시스템 메시지는 두고 바뀐 것만 알린다.
+            let answered = history.iter().any(|m| m["role"] == "assistant");
+            match announced_system.as_deref() {
+                Some(before) if answered => {
+                    if let Some(delta) = system_prompt_delta(before, &desired_sys) {
+                        system_delta = Some(delta);
+                    }
+                }
+                _ => {
+                    system_delta = None;
+                    if let Some(sys) = history.first_mut().filter(|m| m["role"] == "system") {
+                        let existing = sys["content"].as_str().unwrap_or("");
+                        if existing != desired_sys
+                            && !existing.ends_with("...[system rules truncated to fit context window]")
+                        {
+                            sys["content"] = json!(desired_sys);
+                        }
+                    }
                 }
             }
+            announced_system = Some(desired_sys);
         }
         // Y-15(검토 결과: 의도된 설계 — 바꾸지 않는다): 하위 에이전트가 하나도 켜져 있지 않으면 오케스트레이션(ORCHESTRATE 상태 카드,
         // 단계별 실행, 위임 도구)을 아예 돌리지 않는다. `main_agent.server` 는 그 오케스트레이션의 일부로 적용되므로 같은 조건을 따른다.
@@ -1811,7 +1910,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         crate::session::mark_turn_in_flight(&session_file, &prompt);
         // plan/03 §3.1: 턴마다 바뀌는 SecondBrain 검색 결과 등은 `history[0]`(system)가 아니라
         // 해당 `user` 메시지 직전 `<system-reminder>` 로 배치해 KV-캐시 프리픽스를 보존한다.
-        let dynamic_reminders = build_dynamic_turn_reminders(&cwd, &settings, &prompt);
+        let mut dynamic_reminders = build_dynamic_turn_reminders(&cwd, &settings, &prompt);
+        dynamic_reminders.extend(system_delta.take());
         let user_msg_content = attach_turn_reminders_to_user_prompt(&effective_prompt, &dynamic_reminders);
         history.push(json!({ "role": "user", "content": user_msg_content }));
 
@@ -2108,12 +2208,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 args.interactive_control && matches!(args.output_format.as_str(), "json" | "webview"),
             );
             let plugin_defs = executor.plugin_definitions(visibility);
+            freeze_tool_schemas(&mut frozen_mcp_schemas, &mut mcp_defs);
             let schema_cache_key = tools_schema_key(
                 vis_tag,
                 effective_window,
-                mcp_defs.len() + plugin_defs.len(),
+                names_digest(mcp_defs.iter().chain(plugin_defs.iter()).map(|d| d.to_string())),
                 auto_routing_tool_def.is_some(),
-                unlocked_tools.len(),
+                names_digest(unlocked_tools.iter().cloned()),
                 desktop_defs.len(),
             );
             let (tools_schema, tools_tokens) = if let Some((ref k, ref defs, toks)) = cached_tools_entry {
@@ -2343,6 +2444,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if pre.compacted {
                 token_anchor = None;
                 cache_break.notify_compaction();
+                // plan2 P2-15: 캐시가 어차피 새로 시작하고 변경 알림이 요약에 묻힐 수 있다 — 시스템 지시를 최신으로.
+                refresh_system_message(&mut history, announced_system.as_deref());
             }
             // plan/02 §B.3(2026-12-06): 압축이 지운 `read_file` 결과는 캐시에서도 퇴거해야
             // 한다 — 안 하면 모델이 다시 읽으려 할 때 디스크 대신 캐시가 거짓으로 "안 바뀜"을
@@ -5984,17 +6087,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 history.insert(0, json!({ "role": "system", "content": cached_static_system_prompt.clone() }));
                 token_anchor = None;
+                announced_system = None;
+                unlocked_tools = discovered_tools_in(&history);
                 skill_activation = crate::p11_runtime::SkillActivationRegistry::from_skills(activation_index.list());
-            } else if config_changed {
-                let refreshed_static = build_static_system_prompt(&cwd, &settings, args);
-                if refreshed_static != cached_static_system_prompt {
-                    cached_static_system_prompt = refreshed_static;
-                    if !history.is_empty() && history[0]["role"] == "system" {
-                        history[0]["content"] = json!(cached_static_system_prompt.clone());
-                    }
-                    token_anchor = None;
-                }
             }
+            // 설정·스킬이 바뀐 시스템 지시는 다음 지시에 들어설 때 반영한다(P2-15) — 여기서 덮어쓰지 않는다.
             if journal_changed {
                 journal = EventJournal::load(&cwd);
             }
@@ -6049,14 +6146,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             if !std::sync::Arc::ptr_eq(&active_skills, &activation_index) {
                 skill_activation.refresh(active_skills.list());
                 activation_index = active_skills;
-                let refreshed_static = build_static_system_prompt(&cwd, &settings, args);
-                if refreshed_static != cached_static_system_prompt {
-                    cached_static_system_prompt = refreshed_static;
-                    if !history.is_empty() && history[0]["role"] == "system" {
-                        history[0]["content"] = json!(cached_static_system_prompt.clone());
-                    }
-                    token_anchor = None;
-                }
             }
             break;
         }
@@ -7082,19 +7171,29 @@ fn push_or_merge_user_message(history: &mut Vec<Value>, text: String) {
     }
 }
 
+/// 순서와 무관한 지문 — 개수가 같아도 내용이 바뀌면 달라진다(plan2 P2-9).
+fn names_digest(items: impl Iterator<Item = String>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut items: Vec<String> = items.collect();
+    items.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    items.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// 도구 스키마 캐시 키 — 이 중 하나라도 바뀌면 도구 목록을 다시 만든다.
-/// (가시성, 유효 창, MCP 도구 수, 자동 라우팅 도구 유무, 해금한 도구 수, 데스크톱 도구 수)
-type ToolsSchemaKey = (u8, u32, usize, bool, usize, usize);
+/// (가시성, 유효 창, MCP·플러그인 도구 지문, 자동 라우팅 도구 유무, 해금한 도구 지문, 데스크톱 도구 수)
+type ToolsSchemaKey = (u8, u32, u64, bool, u64, usize);
 
 fn tools_schema_key(
     vis_tag: u8,
     effective_window: u32,
-    mcp_len: usize,
+    mcp_digest: u64,
     auto_routing: bool,
-    unlocked_len: usize,
+    unlocked_digest: u64,
     desktop_len: usize,
 ) -> ToolsSchemaKey {
-    (vis_tag, effective_window, mcp_len, auto_routing, unlocked_len, desktop_len)
+    (vis_tag, effective_window, mcp_digest, auto_routing, unlocked_digest, desktop_len)
 }
 
 /// MCP 도구가 돌려준 이미지를 모델에 보일지 (plan_skydive P4-3).
@@ -16208,6 +16307,42 @@ mod desktop_tool_tests {
         assert!(disabled_in_sub_agent("desktop_screenshot"));
         assert!(disabled_in_sub_agent("desktop_act"));
         assert!(!disabled_in_sub_agent("read_file"));
+    }
+
+    #[test]
+    fn a_changed_system_prompt_is_told_as_only_what_changed() {
+        let before = "You are an agent.\n\nMode: run\n\nRule A\nmore\n\nRule B";
+        assert_eq!(system_prompt_delta(before, before), None);
+        let delta = system_prompt_delta(before, "You are an agent.\n\nMode: plan\n\nRule B\n\nRule C").unwrap();
+        assert!(delta.contains("Mode: plan") && delta.contains("Rule C"), "{delta}");
+        assert!(!delta.contains("You are an agent.") && !delta.contains("Rule B"), "그대로인 문단은 보내지 않는다: {delta}");
+        assert!(delta.contains("- Mode: run") && delta.contains("- Rule A"), "{delta}");
+    }
+
+    #[test]
+    fn tools_used_or_found_earlier_in_a_conversation_are_restored() {
+        let history = vec![
+            json!({ "role": "assistant", "tool_calls": [ { "id": "1", "function": { "name": "tool_search", "arguments": "{}" } }, { "id": "2", "function": { "name": "mcp_a_b", "arguments": "{}" } } ] }),
+            json!({ "role": "tool", "tool_call_id": "1", "content": "{\"matches\":[{\"name\":\"skill_lookup\"}]}" }),
+            json!({ "role": "tool", "tool_call_id": "2", "content": "{\"matches\":[{\"name\":\"not_from_search\"}]}" }),
+        ];
+        let mut found: Vec<String> = discovered_tools_in(&history).into_iter().collect();
+        found.sort();
+        assert_eq!(found, vec!["mcp_a_b", "skill_lookup"]);
+    }
+
+    #[test]
+    fn mcp_schemas_keep_their_order_and_wording_until_the_arguments_change() {
+        let def = |name: &str, desc: &str, params: &str| json!({ "type": "function", "function": { "name": name, "description": desc, "parameters": { "type": params } } });
+        let mut seen = std::collections::HashMap::new();
+        let mut first = vec![def("b", "B", "object"), def("a", "A", "object")];
+        freeze_tool_schemas(&mut seen, &mut first);
+        assert_eq!(first[0]["function"]["name"], "a");
+        let mut again = vec![def("a", "A changed", "object"), def("b", "B new args", "string")];
+        freeze_tool_schemas(&mut seen, &mut again);
+        assert_eq!(again[0], first[0], "설명만 바뀌면 처음 것을 쓴다");
+        assert_eq!(again[1]["function"]["description"], "B new args");
+        assert_ne!(names_digest(first.iter().map(Value::to_string)), names_digest(again.iter().map(Value::to_string)));
     }
 
     #[test]
