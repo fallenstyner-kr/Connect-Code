@@ -1,5 +1,6 @@
 //! 플랫폼 경계. 위쪽 모듈(contract·effect·guard·runner·review)은 이 트레이트만 안다.
 
+use super::background::{BgMsg, Candidate, Invoked};
 use super::contract::KnownApp;
 use serde::Serialize;
 
@@ -329,6 +330,38 @@ pub trait DesktopDriver: Send + Sync {
     fn controls_in(&self, window: &WindowRef) -> Option<Vec<Rect>> {
         let _ = window;
         None
+    }
+    // ── P4-8: 백그라운드 모드. 기본 구현은 "할 수 없음"이다.
+    /// 연결할 수 있는 앱 창들.
+    fn bg_candidates(&self) -> Vec<Candidate> {
+        Vec::new()
+    }
+    /// 대상 프로세스의 보이는 창들(앞에서 뒤). 프로세스가 바뀌었으면 비어 있다.
+    fn bg_windows(&self, pid: u32, start: u64) -> Vec<(WindowRef, Rect)> {
+        let _ = (pid, start);
+        Vec::new()
+    }
+    /// 대상 창만 그린 화면과 그 영역.
+    fn bg_capture(&self, pid: u32, start: u64) -> Result<(Frame, Rect), DesktopError> {
+        let _ = (pid, start);
+        Err(DesktopError::Unsupported)
+    }
+    fn bg_control(&self, window: &WindowRef, p: Point) -> Option<Control> {
+        let _ = (window, p);
+        None
+    }
+    fn bg_invoke(&self, window: &WindowRef, p: Point) -> Invoked {
+        let _ = (window, p);
+        Invoked::Unsupported
+    }
+    fn bg_post(&self, window: &WindowRef, message: &BgMsg) -> Result<(), DesktopError> {
+        let _ = (window, message);
+        Err(DesktopError::Unsupported)
+    }
+    /// 이 창에 글을 넣어도 되는가(비밀번호 칸이 아니다). 모르면 `false`.
+    fn bg_typing_safe(&self, window: &WindowRef) -> bool {
+        let _ = window;
+        false
     }
     // ── 시계: 실행기의 대기를 FakeDriver 에서 실제로 기다리지 않고 시험하려고 드라이버에 둔다.
     fn pause(&self, ms: u64);

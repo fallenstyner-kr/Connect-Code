@@ -9,6 +9,7 @@ use super::{
 use crate::desktop::interrupt::{Input, InterruptBus, VK_ESCAPE};
 use crate::desktop::monitors::{self, RawMonitor};
 use crate::desktop::contract::KnownApp;
+use crate::desktop::background::{BgMsg, Candidate, Invoked};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -41,6 +42,10 @@ pub struct FakeMonitor {
     pub color: Option<[u8; 3]>,
 }
 
+fn default_start() -> u64 {
+    1
+}
+
 fn default_dpi() -> u32 {
     96
 }
@@ -70,6 +75,12 @@ pub struct FakeWindow {
     /// Connect Code 자신의 창인가.
     #[serde(default)]
     pub own: bool,
+    /// 프로세스 생성 시각(P4-8) — 바꾸면 PID 가 재사용된 것처럼 보인다.
+    #[serde(default = "default_start")]
+    pub start: u64,
+    /// 비밀번호 칸이 있는 창인가.
+    #[serde(default)]
+    pub password: bool,
     /// [x, y, w, h] — `window_at` 이 이 사각형으로 찾는다.
     #[serde(default)]
     pub rect: [i32; 4],
@@ -159,6 +170,9 @@ pub struct FakeScript {
     pub capture_error_after_input: Option<String>,
     #[serde(default)]
     pub windows: Vec<FakeWindow>,
+    /// UI Automation 실행이 대상 창을 앞으로 가져오는가(P4-8).
+    #[serde(default)]
+    pub invoke_takes_focus: bool,
     #[serde(default)]
     pub foreground: Vec<FakeTimed>,
     #[serde(default)]
@@ -226,6 +240,9 @@ pub enum FakeCall {
     Type { unit: TypeUnit },
     Open { app: KnownApp },
     Activate { hwnd: isize },
+    /// 백그라운드: UI Automation 누르기 · 창 메시지.
+    Invoke { id: String },
+    Post { hwnd: isize, message: String },
 }
 
 impl FakeCall {
@@ -614,6 +631,62 @@ impl DesktopDriver for FakeDriver {
                 .filter(|r| r.x >= frame.x && r.y >= frame.y && r.x < frame.x + frame.width && r.y < frame.y + frame.height)
                 .collect(),
         )
+    }
+
+    fn bg_candidates(&self) -> Vec<Candidate> {
+        self.script
+            .windows
+            .iter()
+            .filter(|w| !w.own)
+            .filter_map(|w| Some(Candidate { window: self.window_ref(w.hwnd)?, start: w.start }))
+            .collect()
+    }
+
+    fn bg_windows(&self, pid: u32, start: u64) -> Vec<(WindowRef, Rect)> {
+        self.script
+            .windows
+            .iter()
+            .filter(|w| !w.own && w.pid == pid && w.start == start)
+            .filter_map(|w| Some((self.window_ref(w.hwnd)?, rect_of(w.rect))))
+            .collect()
+    }
+
+    fn bg_capture(&self, pid: u32, start: u64) -> Result<(Frame, Rect), DesktopError> {
+        let windows = self.bg_windows(pid, start);
+        let region = crate::desktop::background::union(windows.iter().map(|(_, r)| *r))
+            .ok_or_else(|| DesktopError::CaptureUnavailable("the target app has no window on screen".into()))?;
+        let color = self.script.frames.first().map_or([128, 128, 128], |f| f.color);
+        let changed = self.st().input_seen;
+        let color = if changed { self.script.frames_after_input.as_ref().and_then(|f| f.first()).map_or(color, |f| f.color) } else { color };
+        let bgra = [color[2], color[1], color[0], 255].repeat(region.width as usize * region.height as usize);
+        Ok((Frame { width: region.width as u32, height: region.height as u32, bgra }, region))
+    }
+
+    fn bg_control(&self, _window: &WindowRef, p: Point) -> Option<Control> {
+        self.control_at(p, _window)
+    }
+
+    fn bg_invoke(&self, window: &WindowRef, p: Point) -> Invoked {
+        match self.control_at(p, window) {
+            Some(control) => {
+                self.record(FakeCall::Invoke { id: control.id });
+                if self.script.invoke_takes_focus {
+                    let mut st = self.st();
+                    st.foreground_override = Some((st.now, window.hwnd));
+                }
+                Invoked::Done
+            }
+            None => Invoked::Unsupported,
+        }
+    }
+
+    fn bg_post(&self, window: &WindowRef, message: &BgMsg) -> Result<(), DesktopError> {
+        self.record(FakeCall::Post { hwnd: window.hwnd, message: format!("{message:?}") });
+        self.send_blocked()
+    }
+
+    fn bg_typing_safe(&self, window: &WindowRef) -> bool {
+        self.script.windows.iter().any(|w| w.hwnd == window.hwnd && !w.password)
     }
 
     fn focused_field(&self, _window: &WindowRef) -> Option<FieldRef> {

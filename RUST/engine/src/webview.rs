@@ -303,6 +303,10 @@ impl WebviewRenderer {
                 if event["fold"] == true {
                     message["fold"] = json!(true);
                 }
+                // P4-8: 백그라운드면 대상 앱 이름 — 표시 문구가 달라진다.
+                if let Some(app) = event["background"].as_str() {
+                    message["background"] = json!(app);
+                }
                 self.write(message);
             }
             // P4-4: 비상 정지 — 화면이 배너를 띄우고 호스트가 대기 중인 지시를 입력칸으로 되돌린다.

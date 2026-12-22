@@ -1,12 +1,14 @@
 //! Windows 드라이버 — 캡처·커서·디스플레이(P1), 포커스·입력·앱 실행(P2b), 컨트롤 읽기(P3 `uia`).
 pub mod ffi;
 mod apps;
+mod bg;
 mod capture;
 mod focus;
 mod input;
 mod input_watch;
 mod uia;
 
+use super::background::{BgMsg, Candidate, Invoked};
 use super::contract::KnownApp;
 use super::driver::{
     Button, Control, DesktopDriver, DesktopError, Display, FieldRef, FocusRef, Frame, GridSel, InputState, Integrity, Key, MonitorInfo,
@@ -120,6 +122,34 @@ impl DesktopDriver for WindowsDriver {
 
     fn controls_in(&self, window: &WindowRef) -> Option<Vec<Rect>> {
         uia::controls_in(window.hwnd, ffi::current_pid())
+    }
+
+    fn bg_candidates(&self) -> Vec<Candidate> {
+        bg::candidates()
+    }
+
+    fn bg_windows(&self, pid: u32, start: u64) -> Vec<(WindowRef, Rect)> {
+        bg::windows_of(pid, start)
+    }
+
+    fn bg_capture(&self, pid: u32, start: u64) -> Result<(Frame, Rect), DesktopError> {
+        bg::capture(pid, start)
+    }
+
+    fn bg_control(&self, window: &WindowRef, p: Point) -> Option<Control> {
+        uia::control_in(window.hwnd, p, ffi::current_pid())
+    }
+
+    fn bg_invoke(&self, window: &WindowRef, p: Point) -> Invoked {
+        uia::invoke_in(window.hwnd, p, ffi::current_pid())
+    }
+
+    fn bg_post(&self, window: &WindowRef, message: &BgMsg) -> Result<(), DesktopError> {
+        bg::post(window.hwnd, message)
+    }
+
+    fn bg_typing_safe(&self, window: &WindowRef) -> bool {
+        bg::typing_safe(window.hwnd)
     }
 
     fn focused_field(&self, window: &WindowRef) -> Option<FieldRef> {

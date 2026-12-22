@@ -1040,6 +1040,12 @@ pub fn active_index(store: &Value) -> Option<usize> {
     Some(by_id.unwrap_or(convs.len() - 1))
 }
 
+/// 활성 대화의 id — 다른 대화로 바뀌었는지 알아보는 데 쓴다.
+pub fn active_id(session_file: &Path) -> Option<String> {
+    let store = read_store(session_file);
+    store["conversations"][active_index(&store)?]["id"].as_str().map(str::to_string)
+}
+
 /// 승인 카드에 사용자가 적은 메모를 모델에게 전달하는 user 메시지의 머리말 (BUG-001).
 /// 사용자의 말이므로 화면 복원에서 숨기지 않는다.
 pub const PERMISSION_NOTE_PREFIX: &str = "[User note attached to tool approval]";

@@ -4,6 +4,7 @@
 //! 엔진을 붙잡지 못하게 하는 장치다. 시간이 넘으면 `None` 이며, 호출하는 쪽은 그것을 "읽을 수 없음 → 묻는다"로 다룬다.
 //!
 //! 읽지 않는 것: `ValuePattern`·`TextPattern`(입력 칸의 내용), 비밀번호 칸·입력 칸·콤보·스피너·창 컨트롤 자체.
+use crate::desktop::background::Invoked;
 use crate::desktop::driver::{Control, FieldRef, Point, Rect, Role};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::OnceLock;
@@ -12,7 +13,7 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    IUIAutomationInvokePattern, IUIAutomationTogglePattern, TreeScope_Descendants, UIA_InvokePatternId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_ExpandCollapsePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
     UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
 };
@@ -102,6 +103,9 @@ pub fn state_from_expand(state: i32) -> Option<bool> {
 // ─────────────────────────── COM 스레드 ───────────────────────────
 
 enum Request {
+    /// 창 안(가려져 있어도)에서 점을 덮는 컨트롤을 읽거나(`act == false`) 한 번 실행한다.
+    In { hwnd: isize, p: Point, act: bool, self_pid: u32, reply: Sender<Option<Inside>>, _ticket: Ticket },
+    Password { hwnd: isize, self_pid: u32, reply: Sender<Option<bool>>, _ticket: Ticket },
     Map { hwnd: isize, self_pid: u32, reply: Sender<Option<Vec<Rect>>>, _ticket: Ticket },
     ControlAt { x: i32, y: i32, self_pid: u32, reply: Sender<Option<Control>>, _ticket: Ticket },
     Focus { hwnd_pid: u32, reply: Sender<Option<FieldRef>>, _ticket: Ticket },
@@ -167,6 +171,13 @@ fn worker() -> Option<&'static Sender<Request>> {
                 };
                 while let Ok(request) = rx.recv() {
                     match request {
+                        Request::In { hwnd, p, act, self_pid, reply, _ticket } => {
+                            let _ = reply.send(inside(&automation, hwnd, p, act, self_pid));
+                        }
+                        Request::Password { hwnd, self_pid, reply, _ticket } => {
+                            let found = scan(&automation, hwnd, self_pid).map(|s| s.password);
+                            let _ = reply.send(found);
+                        }
                         Request::Map { hwnd, self_pid, reply, _ticket } => {
                             let _ = reply.send(read_map(&automation, hwnd, self_pid));
                         }
@@ -224,6 +235,67 @@ pub fn controls_in(hwnd: isize, self_pid: u32) -> Option<Vec<Rect>> {
 }
 
 fn read_map(automation: &IUIAutomation, hwnd: isize, self_pid: u32) -> Option<Vec<Rect>> {
+    Some(scan(automation, hwnd, self_pid)?.found.into_iter().map(|f| f.rect).collect())
+}
+
+/// 창 안의 요소 하나를 읽거나 실행한 결과.
+pub enum Inside {
+    Read(Control),
+    Acted(Invoked),
+}
+
+/// 점을 덮는 컨트롤 가운데 가장 작은 것. `act` 면 패턴을 **한 번만** 부른다(실패해도 다른 방법으로 다시 누르지 않는다).
+fn inside(automation: &IUIAutomation, hwnd: isize, p: Point, act: bool, self_pid: u32) -> Option<Inside> {
+    let found = scan(automation, hwnd, self_pid)?.found;
+    let hit = found
+        .into_iter()
+        .filter(|f| p.x >= f.rect.x && p.y >= f.rect.y && p.x < f.rect.x + f.rect.width && p.y < f.rect.y + f.rect.height)
+        .min_by_key(|f| i64::from(f.rect.width) * i64::from(f.rect.height))?;
+    if act {
+        return Some(Inside::Acted(perform(&hit.element)));
+    }
+    // SAFETY: 유효한 요소의 읽기 전용 속성 조회. 값·텍스트는 읽지 않는다.
+    let name = name_ok(&unsafe { hit.element.CurrentName() }.ok()?.to_string())?;
+    let automation_id = unsafe { hit.element.CurrentAutomationId() }.map(|s| s.to_string()).unwrap_or_default();
+    let id = format!("{}:{}:{},{},{},{}:{}", hit.pid, hit.control_type, hit.rect.x, hit.rect.y, hit.rect.width, hit.rect.height, automation_id);
+    let center = Point { x: hit.rect.x + hit.rect.width / 2, y: hit.rect.y + hit.rect.height / 2 };
+    let state = state_of_element(&hit.element, hit.role);
+    Some(Inside::Read(Control { id, role: hit.role, name, center, rect: hit.rect, state }))
+}
+
+/// 누르기 → 켜고 끄기 → 고르기 순으로 있는 패턴 하나만 부른다. 부른 뒤 실패하면 "갔는지 모름"이다.
+fn perform(element: &IUIAutomationElement) -> Invoked {
+    // SAFETY: 유효한 요소의 패턴 조회와 호출이다.
+    unsafe {
+        let outcome = |r: windows::core::Result<()>| if r.is_ok() { Invoked::Done } else { Invoked::Unknown };
+        if let Ok(p) = element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+            return outcome(p.Invoke());
+        }
+        if let Ok(p) = element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+            return outcome(p.Toggle());
+        }
+        if let Ok(p) = element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+            return outcome(p.Select());
+        }
+        Invoked::Unsupported
+    }
+}
+
+struct Found {
+    element: IUIAutomationElement,
+    rect: Rect,
+    role: Role,
+    pid: i32,
+    control_type: i32,
+}
+
+struct Scan {
+    found: Vec<Found>,
+    /// 비밀번호 칸이 하나라도 있었는가.
+    password: bool,
+}
+
+fn scan(automation: &IUIAutomation, hwnd: isize, self_pid: u32) -> Option<Scan> {
     // SAFETY: 아래는 모두 유효한 COM 포인터의 읽기 전용 호출이다. 값·텍스트·이름은 가져오지 않는다.
     unsafe {
         let root = automation.ElementFromHandle(HWND(hwnd as *mut std::ffi::c_void)).ok()?;
@@ -240,7 +312,8 @@ fn read_map(automation: &IUIAutomation, hwnd: isize, self_pid: u32) -> Option<Ve
         }
         let condition = automation.ControlViewCondition().ok()?;
         let all = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache).ok()?;
-        let mut rects = Vec::new();
+        let mut found = Vec::new();
+        let mut secret = false;
         for i in 0..all.Length().ok()?.min(MAP_SCAN) {
             let Ok(element) = all.GetElement(i) else { continue };
             let (Ok(control_type), Ok(pid), Ok(enabled), Ok(password), Ok(offscreen), Ok(r)) = (
@@ -262,15 +335,38 @@ fn read_map(automation: &IUIAutomation, hwnd: isize, self_pid: u32) -> Option<Ve
                 control_type: control_type.0,
                 toggle_available: false,
             };
+            secret |= password.as_bool() && !offscreen.as_bool();
             let (width, height) = (r.right - r.left, r.bottom - r.top);
-            if accept(&info).is_some() && width >= 1 && height >= 1 {
-                rects.push(Rect { x: r.left, y: r.top, width, height });
-                if rects.len() == MAP_LIMIT {
-                    break;
-                }
+            if let Some(role) = accept(&info).filter(|_| width >= 1 && height >= 1 && found.len() < MAP_LIMIT) {
+                found.push(Found { element, rect: Rect { x: r.left, y: r.top, width, height }, role, pid, control_type: control_type.0 });
             }
         }
-        Some(rects)
+        Some(Scan { found, password: secret })
+    }
+}
+
+/// 창 `hwnd` 안에서 점을 덮는 컨트롤(P4-8) — 가려져 있어도 읽는다.
+pub fn control_in(hwnd: isize, p: Point, self_pid: u32) -> Option<Control> {
+    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::In { hwnd, p, act: false, self_pid, reply, _ticket: ticket }) {
+        Read::Got(Inside::Read(control)) => Some(control),
+        _ => None,
+    }
+}
+
+/// 그 컨트롤을 패턴으로 한 번 누른다. 제때 답이 없으면 눌렸는지 모른다.
+pub fn invoke_in(hwnd: isize, p: Point, self_pid: u32) -> Invoked {
+    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::In { hwnd, p, act: true, self_pid, reply, _ticket: ticket }) {
+        Read::Got(Inside::Acted(outcome)) => outcome,
+        Read::Timeout => Invoked::Unknown,
+        _ => Invoked::Unsupported,
+    }
+}
+
+/// 창에 비밀번호 칸이 있는가. 읽지 못하면 `None`.
+pub fn has_password(hwnd: isize, self_pid: u32) -> Option<bool> {
+    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::Password { hwnd, self_pid, reply, _ticket: ticket }) {
+        Read::Got(found) => Some(found),
+        _ => None,
     }
 }
 

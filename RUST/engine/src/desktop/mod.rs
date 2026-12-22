@@ -7,6 +7,7 @@ pub mod geometry;
 pub mod guard;
 pub mod image_store;
 pub mod interrupt;
+pub mod background;
 pub mod marks;
 pub mod numbers;
 pub mod monitors;
@@ -21,6 +22,8 @@ use serde_json::{json, Value};
 
 pub const SCREENSHOT: &str = "desktop_screenshot";
 pub const ACT: &str = "desktop_act";
+/// 백그라운드 모드(P4-8)에서 대상 앱을 고르는 도구.
+pub const BIND: &str = "desktop_bind";
 
 /// `desktop_act` 를 모델에 노출하는가. 통합 시험이 모두 통과한 뒤에만 `true` 로 한다(plan_skydive S2c-12).
 /// 상수 한 줄로 켜고 끄며, 이 값을 확인하는 시험이 있다.
@@ -45,7 +48,7 @@ pub const BRIDGE_ENV: &str = "CONNECT_DESKTOP_BRIDGE";
 
 /// 이 이름이 데스크톱 도구인가. 별칭은 두지 않는다(오인 호출 방지).
 pub fn is_desktop_tool(name: &str) -> bool {
-    matches!(crate::tools::normalize_tool_name(name).as_str(), SCREENSHOT | ACT)
+    matches!(crate::tools::normalize_tool_name(name).as_str(), SCREENSHOT | ACT | BIND)
 }
 
 /// 소형 창으로 보는 컨텍스트 크기 — 스크린샷 한 장이 2,000 토큰이라 이 이하에서는 쓰지 않는다.
@@ -58,12 +61,15 @@ pub enum ExecutionMode {
     Drive,
     /// 계획과 검사만 하고 아무것도 보내지 않는다.
     DryRun,
+    /// 연결한 앱 하나에만, 포인터와 앞 창을 건드리지 않고(P4-8).
+    Background,
 }
 
 impl ExecutionMode {
     fn from_setting(value: Option<&str>) -> Self {
         match value.map(str::trim) {
             None | Some("") | Some("drive") => ExecutionMode::Drive,
+            Some("background") => ExecutionMode::Background,
             _ => ExecutionMode::DryRun,
         }
     }
@@ -272,9 +278,34 @@ fn definitions_with(s: &crate::config::Settings, effective_window: u32, mode: cr
     }
     let mut defs = vec![screenshot_definition()];
     if act && mode != crate::tools::VisibilityMode::ReadOnly {
-        defs.push(act_definition(DesktopSettings::from_settings(s).execution_mode == ExecutionMode::DryRun));
+        let execution = DesktopSettings::from_settings(s).execution_mode;
+        let mut act = act_definition(execution == ExecutionMode::DryRun);
+        if execution == ExecutionMode::Background {
+            let text = act["function"]["description"].as_str().unwrap_or_default().to_string();
+            act["function"]["description"] = json!(format!("Background mode is ON: bind one app with desktop_bind first, then take a screenshot of it. Only click, double_click, right_click, scroll, press (a single key, no ctrl/alt/shift), type and wait work, and the user's pointer and foreground window are not touched. {text}"));
+            defs.push(bind_definition());
+        }
+        defs.push(act);
     }
     defs
+}
+
+fn bind_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": BIND,
+            "description": "Background mode: choose the one app that desktop_screenshot and desktop_act may see and control. `list` shows the apps with windows; `bind` asks the user to approve one app; `unbind` releases it.",
+            "parameters": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "enum": ["list", "bind", "unbind"] },
+                    "app": { "type": "string", "description": "bind only: the program name (notepad) or part of the window title." }
+                }
+            }
+        }
+    })
 }
 
 fn act_definition(dry_run: bool) -> Value {
@@ -351,6 +382,16 @@ pub enum Stop {
     EmergencyStop,
     /// 입력 감시 훅이 죽었다 — 비상 정지를 볼 수 없으므로 멈춘다.
     HooksLost,
+    /// 백그라운드(P4-8): 수식키 조합은 창 메시지로 보낼 수 없다.
+    ModifierNeedsDrive,
+    /// 백그라운드에서 할 수 없는 행동(열기·포인터 이동·표시).
+    NotInBackground,
+    /// 그 지점이 가려졌거나 대상 앱의 창이 아니다.
+    OffTargetWindow,
+    /// 비밀번호 칸이 있을 수 있다 — 글을 넣지 않는다.
+    SecretField,
+    /// 연결한 앱이 끝났거나 창이 다른 프로세스의 것이 됐다 — 연결을 끊는다.
+    TargetGone,
     /// `SendInput` 실패 등 — 영어 사유.
     Os(String),
 }
@@ -369,6 +410,11 @@ impl Stop {
             Stop::Uncertain => "uncertain",
             Stop::EmergencyStop => "emergency-stop",
             Stop::HooksLost => "hooks-lost",
+            Stop::ModifierNeedsDrive => "modifier-needs-drive",
+            Stop::NotInBackground => "not-in-background",
+            Stop::OffTargetWindow => "off-target-window",
+            Stop::SecretField => "secret-field",
+            Stop::TargetGone => "target-gone",
             Stop::Os(_) => "os-error",
         }
     }
@@ -402,6 +448,8 @@ pub struct RunState {
     pub numbers: Option<numbers::Shown>,
     /// 사용자가 `/click N` 으로 고른 클릭을 실행하는 중 — 승인 카드를 반드시 낸다(AUTO 제외).
     pub user_click: Option<UserClick>,
+    /// 백그라운드 모드에서 연결한 앱(P4-8) — 지시를 넘어 남는다. 디스크에 저장하지 않는다.
+    pub bound: Option<background::Bound>,
 }
 
 /// 사용자가 직접 고른 클릭(P4-2).

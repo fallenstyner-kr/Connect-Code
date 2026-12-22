@@ -4226,7 +4226,7 @@
           if (mcount > 0) state.connection.ok = true;
           syncEmptyModelPlaceholder();
         } else if (obj && obj.type === "desktopSession") {
-          setDesktopSession(Boolean(obj.active));
+          setDesktopSession(Boolean(obj.active), obj.background);
         } else if (obj && obj.type === "desktopDryRunPreview") {
           showDryRunPreview(obj);
         } else if (obj && obj.type === "desktopEmergencyStop") {
@@ -4249,11 +4249,13 @@
 
   // ── 데스크톱 제어 (plan_skydive P2c) ─────────────────────────────────────────
   // 화면 제어 중 표시 — 엔진이 `desktopSession` 을 보낸다. 호스트는 같은 때 창을 캡처에서 빼고 Esc 중지를 켠다.
-  function setDesktopSession(active) {
+  function setDesktopSession(active, background) {
     var chip = document.getElementById("connectEnhDesktopChip");
     if (!chip) return;
     if (active) {
-      chip.textContent = ko ? "화면 제어 중 · Esc 1회 중단 / Esc 두 번 비상 정지" : "Controlling the screen · Esc: stop this step / Esc twice: emergency stop";
+      chip.textContent = background
+        ? (ko ? "백그라운드 제어 중: " + background + " · Esc 두 번 비상 정지" : "Controlling in the background: " + background + " · Esc twice: emergency stop")
+        : (ko ? "화면 제어 중 · Esc 1회 중단 / Esc 두 번 비상 정지" : "Controlling the screen · Esc: stop this step / Esc twice: emergency stop");
       chip.classList.add("is-active");
     } else {
       chip.textContent = "";

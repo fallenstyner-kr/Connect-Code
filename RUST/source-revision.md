@@ -4503,3 +4503,15 @@ plan/41 중 v1.3.16 에서 적용하지 않은 항목과 plan/42 의 부작용(4
 만들며 고친 것: 엔진 작업 스레드에는 메시지 큐가 없어 `AttachThreadInput` 이 실패하고 대상 창을 앞으로 올리지 못했다 → 큐를 만든 뒤 붙는다(실기에서 확인).
 
 **검증**: `connect-engine`·`connect-desktop` 시험 2,216건 통과. 디버그 앱 — 가짜 드라이버: 번호 표시 → `/click 1` 카드 → 허용 → 클릭 1회, 모델 호출 0. 실제 드라이버(읽기만): 직접 띄운 WinForms 창에 번호 7개, 20초 뒤 사라짐. **확인하지 못한 것**: 실제 클릭, Chrome·Electron·UWP 앱의 컨트롤 읽기, 모니터 여러 대.
+
+## plan_skydive P4-8·P4-6 백그라운드 모드 (2026-12-22, v1.4.3 위)
+
+`desktop.executionMode: "background"` 를 더했다. 새 도구 `desktop_bind`(list·bind·unbind)로 앱 하나를 승인받아 연결하면, `desktop_screenshot` 은 그 프로세스의 창만 `PrintWindow` 로 읽어 검정 바탕에 합치고 `desktop_act` 는 포인터와 앞 창을 쓰지 않고 그 창에만 보낸다. 왼쪽 클릭은 UI Automation Invoke·Toggle·Select(한 번, 결과를 모르면 `uncertain`), 그 밖은 `PostMessageW`. 승인 카드·Dry-run·중지·Esc 두 번은 그대로이고, 사용자의 평소 키·마우스는 개입으로 보지 않는다. 연결은 대화 전환·`/new`·대상 종료(`target-gone`)에 풀린다. `/click N` 은 일반 경로를 쓴다. 새 의존성 없음.
+
+계획(plan_skydive 12)과 다른 점: WGC 대신 `PrintWindow`, 요소 표 없이 좌표 기준, "Guide" 모드 없음.
+
+거절하는 것(아무것도 보내기 전): 수식키 조합 `modifier-needs-drive`, 열기·이동·표시 `not-in-background`. 보내지 않고 멈추는 것: 가려진 지점 `off-target-window`, 입력 칸을 확신할 수 없고 비밀번호 칸이 있는 창 `secret-field`. Windows Terminal·ApplicationFrameHost·자기 창·권한이 높은 창은 연결하지 않는다.
+
+만들며 고친 것(실제 창에서 확인): UI Automation Invoke 뒤 대상 창이 앞으로 나왔다 → 단계마다 앞 창이 대상 앱이 되면 원래 창을 다시 올린다.
+
+**검증**: `connect-engine`·`connect-desktop` 시험 2,226건 통과. 디버그 앱 + 모의 모델 + **실제 드라이버**, 직접 띄운 WinForms 창: 연결 카드 → 대상 창만 담긴 캡처 → 노출된 입력 칸 클릭 + `hello`·backspace 전달(앞 창 그대로) → 가려진 버튼 Invoke 동작(앞으로 나온 창이 약 0.2초 뒤 원복) → 가려진 입력 칸 클릭은 `off-target-window` → 비밀번호 칸에 `secret-field`. **확인하지 못한 것**: Chrome·Electron·UWP(계산기·메모장)·관리자 창, 휠·더블클릭·오른쪽 클릭의 실제 앱 반응, 다중 모니터·배율 혼합, 물리 Esc 두 번, 사용자가 실제로 타자 치는 중의 동시 사용. 몇 글자 입력은 `screenChanged:false` 로 보고될 수 있다(변화 판정 임계값).

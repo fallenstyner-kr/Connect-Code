@@ -136,6 +136,12 @@ impl Drop for Bitmap {
 
 /// 화면 DC 에서 (x,y,w,h) 를 BGRA top-down 으로 복사한다.
 pub fn blit_screen(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, String> {
+    // SAFETY: 두 DC 는 `draw_to_bgra` 가 이 호출 동안 살려 둔다. 원격 데스크톱 최소화·보안 데스크톱에서 여기서 실패한다.
+    draw_to_bgra(w, h, |memory, screen| unsafe { BitBlt(memory, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0 }, "BitBlt failed")
+}
+
+/// `w`×`h` 비트맵을 만들어 `draw(메모리 DC, 화면 DC)` 로 그리고 위→아래 BGRA 로 읽는다.
+fn draw_to_bgra(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> bool, failed: &str) -> Result<Vec<u8>, String> {
     if w <= 0 || h <= 0 {
         return Err("capture region is empty".into());
     }
@@ -158,9 +164,8 @@ pub fn blit_screen(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, String> {
         let previous = SelectObject(mem.0, bmp);
         // 가드는 선언 역순으로 Drop 된다: 비트맵(되돌림+삭제) → 메모리 DC → 화면 DC.
         let bitmap = Bitmap { bmp, dc: mem.0, previous };
-        if BitBlt(mem.0, 0, 0, w, h, screen.0, x, y, SRCCOPY | CAPTUREBLT) == 0 {
-            // 원격 데스크톱 최소화·보안 데스크톱에서 여기서 실패한다.
-            return Err("BitBlt failed".into());
+        if !draw(mem.0, screen.0) {
+            return Err(failed.into());
         }
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -275,6 +280,12 @@ extern "system" {
     fn SendInput(count: u32, inputs: *const INPUT, size: i32) -> u32;
     fn GetAsyncKeyState(vk: i32) -> i16;
     fn GetForegroundWindow() -> HWND;
+    fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
+    fn IsHungAppWindow(hwnd: HWND) -> i32;
+    fn PostMessageW(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> i32;
+    fn ScreenToClient(hwnd: HWND, point: *mut POINT) -> i32;
+    fn GetClassNameW(hwnd: HWND, name: *mut u16, max: i32) -> i32;
+    fn EnumChildWindows(parent: HWND, callback: extern "system" fn(HWND, isize) -> i32, lparam: isize) -> i32;
     fn SetForegroundWindow(hwnd: HWND) -> i32;
     fn BringWindowToTop(hwnd: HWND) -> i32;
     fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
@@ -301,6 +312,8 @@ extern "system" {
 extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     fn CloseHandle(h: isize) -> i32;
+    fn WaitForSingleObject(h: isize, milliseconds: u32) -> u32;
+    fn GetProcessTimes(h: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     fn QueryFullProcessImageNameW(h: isize, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
     fn GetCurrentProcess() -> isize;
     fn GetCurrentProcessId() -> u32;
@@ -449,6 +462,105 @@ pub fn activate_window(hwnd: HWND) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     false
+}
+
+// ── 백그라운드 모드(P4-8) ──
+
+/// 살아 있는 프로세스의 생성 시각(FILETIME). PID 재사용을 거르는 신원이다.
+pub fn process_start(pid: u32) -> Option<u64> {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x102;
+    // SAFETY: 핸들은 가드가 닫고, 네 시각 칸은 지역 값이다.
+    unsafe {
+        let handle = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid));
+        if handle.0 == 0 || WaitForSingleObject(handle.0, 0) != WAIT_TIMEOUT {
+            return None;
+        }
+        let (mut created, mut exited, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+        (GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user) != 0 && created != 0).then_some(created)
+    }
+}
+
+pub fn class_name(hwnd: HWND) -> String {
+    let mut name = [0u16; 128];
+    // SAFETY: 길이를 함께 넘긴 지역 버퍼.
+    let length = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
+    String::from_utf16_lossy(&name[..length.max(0) as usize])
+}
+
+extern "system" fn collect_child(hwnd: HWND, lparam: isize) -> i32 {
+    // SAFETY: `lparam` 은 `child_windows` 의 살아 있는 벡터다.
+    let out = unsafe { &mut *(lparam as *mut Vec<HWND>) };
+    out.push(hwnd);
+    i32::from(out.len() < 256)
+}
+
+pub fn child_windows(hwnd: HWND) -> Vec<HWND> {
+    let mut out: Vec<HWND> = Vec::new();
+    // SAFETY: 콜백은 `out` 만 쓰고 호출이 끝나기 전에 끝난다.
+    unsafe { EnumChildWindows(hwnd, collect_child, &mut out as *mut Vec<HWND> as isize) };
+    out
+}
+
+pub fn window_from_point(x: i32, y: i32) -> Option<HWND> {
+    // SAFETY: 값만 넘긴다.
+    let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    (hwnd != 0).then_some(hwnd)
+}
+
+pub fn root_of(hwnd: HWND) -> HWND {
+    // SAFETY: 창 핸들 값만 넘긴다. 없는 창이면 0 이 온다.
+    unsafe { GetAncestor(hwnd, GA_ROOT) }
+}
+
+/// 스레드의 키 입력 후보: 포커스 → 캐럿 → 활성 창.
+pub fn thread_windows(thread: u32) -> [HWND; 3] {
+    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: cbSize 를 채운 지역 구조체.
+    if unsafe { GetGUIThreadInfo(thread, &mut info) } == 0 {
+        return [0; 3];
+    }
+    [info.hwndFocus, info.hwndCaret, info.hwndActive]
+}
+
+pub fn window_style(hwnd: HWND, index: i32) -> u32 {
+    // SAFETY: 값만 넘긴다.
+    unsafe { GetWindowLongW(hwnd, index) as u32 }
+}
+
+pub fn scan_code(vk: u16) -> u32 {
+    // SAFETY: 값만 넘긴다.
+    unsafe { MapVirtualKeyW(vk as u32, 0) }
+}
+
+pub fn post(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> Result<(), String> {
+    // SAFETY: 값만 넘긴다. 없는 창이면 실패한다.
+    if unsafe { PostMessageW(hwnd, message, wparam, lparam) } == 0 {
+        Err("PostMessageW failed".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// 화면 좌표를 그 창의 클라이언트 좌표로 바꿔 보낸다.
+pub fn post_at_client(hwnd: HWND, message: u32, wparam: usize, x: i32, y: i32) -> Result<(), String> {
+    let mut point = POINT { x, y };
+    // SAFETY: 지역 좌표의 쓰기 가능한 주소.
+    if unsafe { ScreenToClient(hwnd, &mut point) } == 0 {
+        return Err("ScreenToClient failed".into());
+    }
+    post(hwnd, message, wparam, crate::desktop::background::point_lparam(point.x, point.y))
+}
+
+/// 창 하나를 가려져 있어도 그려 BGRA 로 — 다른 창의 픽셀은 섞이지 않는다.
+pub fn print_window(hwnd: HWND, w: i32, h: i32) -> Result<Vec<u8>, String> {
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    // SAFETY: 창 핸들 값만 넘긴다.
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return Err("the target window is not responding".into());
+    }
+    // SAFETY: `draw_to_bgra` 가 넘기는 메모리 DC 는 이 호출 동안 유효하다.
+    draw_to_bgra(w, h, |memory, _| unsafe { PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT) != 0 }, "PrintWindow failed")
 }
 
 pub fn foreground_root() -> Option<HWND> {
