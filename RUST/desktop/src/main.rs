@@ -4251,6 +4251,11 @@ fn stop_current_and_return_queue(ctx: &Ctx, proxy: &tao::event_loop::EventLoopPr
             );
         }
     }
+    return_queued_to_input(ctx, proxy);
+}
+
+/// 대기 중인 명령을 비우고 입력칸으로 되돌린다(중지 · 비상 정지).
+fn return_queued_to_input(ctx: &Ctx, proxy: &tao::event_loop::EventLoopProxy<Cmd>) {
     let returned = remove_pending_items(&ctx.pending_queue, None);
     if !returned.is_empty() {
         let restore_text = returned
@@ -4439,9 +4444,15 @@ fn start_engine(
                                 hwnd,
                                 Arc::new(move || {
                                     let proxy = stop_proxy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    let _ = eval_message(&proxy, &serde_json::json!({ "type": "desktopEmergencyStop" }));
                                     stop_current_and_return_queue(&stop_ctx, &proxy);
                                 }),
                             );
+                        }
+                        // P4-4: 엔진이 스스로 비상 정지를 알렸으면 대기 중인 명령을 입력칸으로 되돌린다 — 뒤따르는
+                        // `streamEnd` 가 다음 명령을 보내기 **전에**(이 스레드가 순서대로 처리한다).
+                        if desktop_control::is_emergency_stop(&l) && ctx_for_tree.stop_epoch.load(Ordering::SeqCst) == my_epoch {
+                            return_queued_to_input(&ctx_for_tree, &proxy);
                         }
                         let ev_type = if l.contains("\"streamEnd\"")
                             || l.contains("\"permissionRequest\"")
@@ -10541,11 +10552,13 @@ mod tests {
     fn the_desktop_chip_is_cleared_by_stop_clear_and_idle() {
         let enh = include_str!("overlay_enhancements.js");
         let stop = enh.find("t.closest(\"#stopButton\")").expect("stop branch");
-        assert!(enh[stop..stop + 400].contains("setDesktopSession(false)"));
+        // 바이트 위치로 자르면 한글 중간에 걸려 패닉한다 — 글자 수로 자른다.
+        let near = |at: usize, chars: usize| enh[at..].chars().take(chars).collect::<String>();
+        assert!(near(stop, 400).contains("setDesktopSession(false)"));
         let clear = enh.find("peek.type === \"clearChat\"").expect("clearChat branch");
-        assert!(enh[clear..clear + 900].contains("setDesktopSession(false)"));
+        assert!(near(clear, 900).contains("setDesktopSession(false)"));
         let queue = enh.find("peek.type === \"queue\"").expect("queue branch");
-        assert!(enh[queue..queue + 1200].contains("setDesktopSession(false)"));
+        assert!(near(queue, 1200).contains("setDesktopSession(false)"));
     }
 
     /// plan/43 R-07: 낡은 엔진 읽기 스레드가 새 턴의 화면 제어 세션을 끝내지 않는다(세대 확인).

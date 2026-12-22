@@ -78,6 +78,7 @@
       ".connect-enh-run-chip.is-running{display:inline-flex}" +
       ".connect-enh-desktop-chip{display:none;align-items:center;height:28px;padding:0 10px;border-radius:14px;font-size:12px;font-weight:600;color:#7c2d12;background:#fed7aa;border:1px solid #fb923c}" +
       ".connect-enh-desktop-chip.is-active{display:inline-flex}" +
+      ".connect-enh-emergency{margin:6px 10px;padding:8px 12px;border-radius:8px;font-size:12px;font-weight:600;color:#fff;background:#b91c1c;cursor:pointer}" +
       ".cc-desktop-card{margin:8px 0;padding:8px 10px;border:1px solid var(--vscode-focusBorder,#fb923c);border-radius:6px}" +
       ".cc-desktop-window{font-weight:600;margin-bottom:6px;word-break:break-all}" +
       ".cc-desktop-why{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px}" +
@@ -4139,6 +4140,7 @@
           hideUsageCheckCards();
         } else if (peek.type === "streamStart") {
           state.dropStreamAfterStop = false;
+          hideEmergencyBanner();
           setRunningIndicator(true);
         } else if (peek.type === "clearChat" || peek.type === "sessionRestored" || peek.type === "restoreMessages") {
           // SH-11: `restoreMessages`(작업공간 전환·새 세션 등)도 "이전 스트림은 끝났다"는
@@ -4147,6 +4149,7 @@
           state.dropStreamAfterStop = false;
           state.pendingQueue = [];
           setDesktopSession(false);
+          hideEmergencyBanner();
           setRunningIndicator(false);
           setTimeout(renderPendingQueueBar, 0);
         } else if (peek.type === "queue") {
@@ -4220,6 +4223,8 @@
           syncEmptyModelPlaceholder();
         } else if (obj && obj.type === "desktopSession") {
           setDesktopSession(Boolean(obj.active));
+        } else if (obj && obj.type === "desktopEmergencyStop") {
+          showEmergencyBanner(Boolean(obj.hooksLost));
         } else if (obj && obj.type === "permissionRequest" && obj.request && obj.request.requestId) {
           ensurePermissionAllowForRunButton(obj.request);
         } else if (obj && obj.type === "permissionResolved" && obj.requestId) {
@@ -4242,12 +4247,34 @@
     var chip = document.getElementById("connectEnhDesktopChip");
     if (!chip) return;
     if (active) {
-      chip.textContent = ko ? "화면 제어 중 · Esc로 중지" : "Controlling the screen · Esc to stop";
+      chip.textContent = ko ? "화면 제어 중 · Esc 1회 중단 / Esc 두 번 비상 정지" : "Controlling the screen · Esc: stop this step / Esc twice: emergency stop";
       chip.classList.add("is-active");
     } else {
       chip.textContent = "";
       chip.classList.remove("is-active");
     }
+  }
+
+  // 비상 정지 알림(P4-4) — 다음 실행이 시작되면 사라진다. 열려 있던 승인 카드는 누를 수 없게 한다.
+  function showEmergencyBanner(hooksLost) {
+    setDesktopSession(false);
+    Array.prototype.forEach.call(document.querySelectorAll(".permission-output button"), function (b) { b.disabled = true; });
+    var chat = document.getElementById("chat");
+    if (!chat || !chat.parentNode) return;
+    var banner = document.getElementById("connectEnhEmergencyBanner");
+    if (!banner) {
+      banner = el("div", { id: "connectEnhEmergencyBanner", class: "connect-enh-emergency", role: "alert" });
+      banner.addEventListener("click", hideEmergencyBanner);
+      chat.parentNode.insertBefore(banner, chat);
+    }
+    banner.textContent = hooksLost
+      ? (ko ? "비상 정지를 감시할 수 없게 되어 화면 제어를 중단했습니다. 더 보내는 입력은 없습니다." : "The emergency stop could no longer be watched, so screen control was stopped. No more input is sent.")
+      : (ko ? "비상 정지되었습니다 (Esc 두 번). 모든 입력과 화면 공유를 중단했습니다." : "Emergency stop (Esc twice). All input and screen sharing have stopped.");
+  }
+
+  function hideEmergencyBanner() {
+    var banner = document.getElementById("connectEnhEmergencyBanner");
+    if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
   }
 
   // 데스크톱 입력 승인 카드 — 공용 카드(JSON 덤프)를 단계 목록·대상 창·미리보기로 바꾼다.

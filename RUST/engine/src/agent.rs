@@ -801,6 +801,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         None
     } else if args.daemon && control::shutdown_requested(&control_file) {
         None
+    } else if desktop_state.monitor.as_ref().is_some_and(|m| m.bus.killed()) {
+        // 비상 정지(Esc 두 번) 뒤에는 남은 지시를 시작하지 않는다(P4-4).
+        None
     } else {
         next_prompt(&mut queue)
     } {
@@ -5288,6 +5291,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         }
     }
 
+    // 긴급 중단 감시를 끝낸다 — 다음 사용자 메시지의 실행은 새로 시작한다(결정 E-5).
+    let mut emergency_stopped = false;
+    if let Some(monitor) = desktop_state.monitor.take() {
+        if monitor.bus.killed() {
+            let lost = monitor.bus.stop_reason(0) == Some(crate::desktop::Stop::HooksLost);
+            renderer.event(&json!({ "type": "desktop-emergency-stop", "hooksLost": lost }));
+            // 비상 정지는 대기 중인 지시까지 끊는다(E-5) — 남겨 두면 곧바로 이어서 실행된다.
+            emergency_stopped = true;
+            while queue.dequeue().is_some() {}
+        }
+    }
     // 화면 제어 표시를 끈다(실행이 어떻게 끝났든 한 번).
     if desktop_state.session_started {
         desktop_state.session_started = false;
@@ -5297,7 +5311,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // 프롬프트도 누락·무한 대기하지 않도록 `!queue.is_empty()` 를 함께 확인한다.
     // 종료 요청이 와 있으면 남은 지시로 이어 가지 않는다 — 이어 가면 위 `'outer` 가 지시를 꺼내지 않아
     // 빈 실행이 끝없이 돌았다(37차 QA BUG-1210-003 수정 중 발견). 유휴 루프가 종료를 처리한다.
-    let redirected = (take_leftover_abort(&control_file, &mut queue) || !queue.is_empty())
+    let redirected = !emergency_stopped
+        && (take_leftover_abort(&control_file, &mut queue) || !queue.is_empty())
         && !RUN_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
         && !(args.daemon && control::shutdown_requested(&control_file));
     if redirected {
@@ -7996,14 +8011,9 @@ async fn desktop_act(
     input: &Value,
     exposed: bool,
 ) -> DesktopRun {
-    let run = desktop_act_inner(&mut ctx, state, input, exposed).await;
-    // 화면 제어 표시(호스트 창의 캡처 제외·물리 Esc 중지)는 **입력을 다루는 동안만** 켠다 — 모델이 생각하는 시간이나 다른 도구를
-    // 쓰는 동안에는 사용자가 다른 앱에서 누른 Esc 가 실행을 끊지 않는다. 다음 `desktop_act` 가 다시 켠다.
-    if state.session_started {
-        state.session_started = false;
-        ctx.renderer.event(&json!({ "type": "desktop-session", "active": false }));
-    }
-    run
+    // 화면 제어 표시와 긴급 중단 감시는 첫 입력부터 **실행이 끝날 때까지** 유지한다(P4-4) — `Esc` 한 번은 입력을 보내는 동안에만
+    // 듣고 두 번만 실행을 끊으므로, 모델이 생각하는 동안에도 켜 둘 수 있다.
+    desktop_act_inner(&mut ctx, state, input, exposed).await
 }
 
 async fn desktop_act_inner(
@@ -8073,6 +8083,30 @@ async fn desktop_act_inner(
         Ok(Err(e)) => return DesktopRun::Done(desktop_act_failure("os-error", format!("Desktop input is unavailable: {e}"))),
         Err(why) => return DesktopRun::Done(desktop_act_failure("os-error", why)),
     };
+    // 긴급 중단 감시 — 볼 수 없으면 아무것도 보내지 않는다(결정 E-4). 비상 정지 뒤에 늦게 온 호출은 거절한다(STOP-3).
+    let bus = match &state.monitor {
+        Some(monitor) => monitor.bus.clone(),
+        None => {
+            let control_file = ctx.control_file.to_path_buf();
+            let bus = crate::desktop::interrupt::InterruptBus::new(move || {
+                let _ = control::write_abort(&control_file);
+            });
+            match driver.start_input_monitor(bus.clone()) {
+                Ok(guard) => state.monitor = Some(crate::desktop::InputMonitor { bus: bus.clone(), guard }),
+                Err(e) => {
+                    return DesktopRun::Done(desktop_act_failure(
+                        "hooks-unavailable",
+                        format!("The emergency stop (Esc twice) cannot be watched, so nothing was sent: {e}"),
+                    ))
+                }
+            }
+            bus
+        }
+    };
+    driver.attach_interrupts(&bus);
+    if bus.killed() {
+        return DesktopRun::Aborted;
+    }
     let lang = crate::i18n::ui_language();
     let of = batch.steps.len();
     let mut from = 0usize;
@@ -8183,8 +8217,8 @@ async fn desktop_act_inner(
             }
             // 10. 호스트가 포커스를 되돌린 화면이 기록과 같아질 때까지 기다린다 (ASK-10).
             let upto = binding.first_change.unwrap_or(usize::MAX);
-            let (b, d, s) = (binding.clone(), driver.clone(), stop.clone());
-            match desktop_blocking(move || guard::rematch(&b, upto, &*d, &|| s.load(Ordering::SeqCst))).await {
+            let (b, d, s, k) = (binding.clone(), driver.clone(), stop.clone(), bus.clone());
+            match desktop_blocking(move || guard::rematch(&b, upto, &*d, &|| s.load(Ordering::SeqCst) || k.killed())).await {
                 Ok(Ok(fresh)) => binding = Arc::new(fresh),
                 Ok(Err(stopped)) => break halt(stopped, &notes),
                 Err(why) => return DesktopRun::Done(desktop_act_failure("os-error", why)),
@@ -8192,10 +8226,10 @@ async fn desktop_act_inner(
         }
 
         // 11. 실행 — 앞뒤 화면을 비교한다.
-        let (b, bind, d, s, from_now) = (batch.clone(), binding.clone(), driver.clone(), stop.clone(), from);
+        let (b, bind, d, s, from_now, k) = (batch.clone(), binding.clone(), driver.clone(), stop.clone(), from, bus.clone());
         let job = move || {
             let before = d.capture(None).ok();
-            let report = runner::run(&b, &bind, from_now, &*d, &|| s.load(Ordering::SeqCst));
+            let report = runner::run_with(&b, &bind, from_now, &*d, &|| s.load(Ordering::SeqCst), Some(&k));
             d.pause(300);
             let after = d.capture(None).ok();
             let masks = d.own_window_rects();
@@ -8224,6 +8258,11 @@ async fn desktop_act_inner(
         break runner::RunReport { notes: notes.clone(), ..round };
     };
 
+    if bus.killed() {
+        // 감시 스레드의 중지 기록을 기다리지 않는다 — 지금 여기서도 남겨 두면 호출자의 중지 처리가 바로 읽는다.
+        let _ = control::write_abort(ctx.control_file);
+        return DesktopRun::Aborted;
+    }
     if matches!(report.stopped, Some(Stop::Cancelled)) {
         return DesktopRun::Aborted;
     }
@@ -15191,6 +15230,82 @@ mod desktop_tool_tests {
         }
     }
 
+    /// 가짜 훅 입력이 섞인 입력 시나리오 — 카드 없이 돌도록 AUTO 로 둔다. 타이핑은 가짜 시각 130ms 부터 15ms 간격이다.
+    fn hook_env(fx: &mut Fixture, extra: &str) -> ActEnv {
+        let env = ActEnv::new(fx);
+        fx.settings.mode = crate::config::RunMode::Auto;
+        std::fs::write(
+            &env.script,
+            format!(
+                r#"{{"display":{{"primary":[0,0,64,32]}},"frames":[{{"color":[10,10,10]}}],
+                    "windows":[{{"hwnd":2,"pid":4242,"exe":"notepad.exe","title":"Untitled","rect":[0,0,64,32]}}],
+                    "foreground":[{{"at":0,"value":2}}],{extra}}}"#
+            ),
+        )
+        .unwrap();
+        env
+    }
+
+    fn typed(env: &ActEnv) -> usize {
+        env.input_ops().iter().filter(|o| *o == "type").count()
+    }
+
+    #[tokio::test]
+    async fn double_escape_mid_typing_stops_the_run_and_blocks_a_late_call() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = hook_env(&mut fx, r#""hook":[{"at_ms":170,"kind":"esc"},{"at_ms":175,"kind":"esc"}]"#);
+        let input: Value = serde_json::from_str(CLICK_TYPE).unwrap();
+        let mut state = crate::desktop::RunState::default();
+        let run = desktop_act(fx.ctx(true, true), &mut state, &input, true).await;
+        assert!(matches!(run, DesktopRun::Aborted), "비상 정지는 실행을 중지한다");
+        let sent = typed(&env);
+        assert!((1..11).contains(&sent), "타이핑 도중에 멈춘다: {sent}");
+        assert!(crate::control::has_pending_abort(&fx.control_file), "중지 요청이 남아야 호출자가 실행을 끝낸다");
+        let before = env.input_ops().len();
+        let late = desktop_act(fx.ctx(true, true), &mut state, &input, true).await;
+        assert!(matches!(late, DesktopRun::Aborted), "같은 실행의 늦은 호출은 거절");
+        assert_eq!(env.input_ops().len(), before, "늦은 호출은 아무것도 보내지 않는다");
+    }
+
+    #[tokio::test]
+    async fn one_escape_mid_typing_stops_only_that_batch() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = hook_env(&mut fx, r#""hook":[{"at_ms":170,"kind":"esc"}]"#);
+        let input: Value = serde_json::from_str(CLICK_TYPE).unwrap();
+        let mut state = crate::desktop::RunState::default();
+        let outcome = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
+        assert_eq!(outcome.result["stopped"], "user-took-over", "{}", outcome.result);
+        assert!((1..11).contains(&typed(&env)));
+        assert!(!crate::control::has_pending_abort(&fx.control_file), "한 번은 실행을 끊지 않는다");
+    }
+
+    #[tokio::test]
+    async fn without_the_emergency_stop_watcher_nothing_is_sent() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = hook_env(&mut fx, r#""hook_install_fails":true"#);
+        let input: Value = serde_json::from_str(CLICK_TYPE).unwrap();
+        let mut state = crate::desktop::RunState::default();
+        let outcome = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
+        assert_eq!(outcome.result["stopped"], "hooks-unavailable", "{}", outcome.result);
+        assert!(env.input_ops().is_empty());
+        assert!(state.monitor.is_none());
+    }
+
+    #[tokio::test]
+    async fn lost_hooks_stop_the_run() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = hook_env(&mut fx, r#""hook":[{"at_ms":170,"kind":"lost"}]"#);
+        let input: Value = serde_json::from_str(CLICK_TYPE).unwrap();
+        let mut state = crate::desktop::RunState::default();
+        let run = desktop_act(fx.ctx(true, true), &mut state, &input, true).await;
+        assert!(matches!(run, DesktopRun::Aborted));
+        assert!(typed(&env) < 11);
+    }
+
     const CLICK_TYPE: &str = r#"{"steps":[
         {"action":"click","x":500,"y":500,"effect":"none"},
         {"action":"type","text":"secret-text","effect":"none"}]}"#;
@@ -15257,11 +15372,12 @@ mod desktop_tool_tests {
         let ops = env.input_ops();
         assert!(ops.iter().any(|o| o == "click"), "{ops:?}");
         assert!(ops.iter().filter(|o| *o == "type").count() == 11, "{ops:?}");
-        // 화면 제어 표시는 입력을 다루는 동안만 켜졌다가(켬 → 끔) 호출이 끝나면 꺼진다 — 사용자가 다른 앱에서 누르는 Esc 가 실행 내내 먹지 않는다.
-        assert!(!state.session_started, "호출이 끝나면 표시도 끝난다");
+        // 화면 제어 표시와 긴급 중단 감시는 실행이 끝날 때까지 유지된다 — `Esc` 두 번만 실행을 끊는다.
+        assert!(state.session_started, "표시는 실행이 끝날 때까지 유지한다(P4-4)");
+        assert!(state.monitor.is_some(), "긴급 중단 감시도 유지한다");
         let sessions: Vec<String> = fx.events().into_iter().filter(|e| e.contains("\"desktopSession\"")).collect();
-        assert_eq!(sessions.len(), 2, "{sessions:?}");
-        assert!(sessions[0].contains("\"active\":true") && sessions[1].contains("\"active\":false"), "{sessions:?}");
+        assert_eq!(sessions.len(), 1, "끄는 것은 실행이 끝날 때다 — {sessions:?}");
+        assert!(sessions[0].contains("\"active\":true"), "{sessions:?}");
     }
 
     /// D-07: 새 스크린샷을 못 만들면 이미지가 조용히 빠지지 않고 알린다. 비교도 못 했으니 "변화 없음"이라 말하지 않는다.

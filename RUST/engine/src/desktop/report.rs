@@ -60,6 +60,8 @@ pub fn stopped_detail(stop: &Stop, ran: usize) -> String {
         Stop::DisplayChanged => "The display setup changed (a display was added, removed or rearranged). Nothing more was sent. Take a new screenshot.".into(),
         Stop::NeedsApproval { .. } => "The next step needs the user's approval again. Nothing more was sent.".into(),
         Stop::Uncertain => "The control did not change to the expected state. Inspect the new image. Do not click it again.".into(),
+        Stop::EmergencyStop => "Emergency stop: the user pressed Esc twice. Nothing more was sent. Do not continue; wait for the user.".into(),
+        Stop::HooksLost => "The emergency stop could no longer be watched, so input was stopped. Nothing more was sent. Do not continue; tell the user.".into(),
         Stop::Os(why) => os_detail(why),
     }
 }

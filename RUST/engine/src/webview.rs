@@ -301,6 +301,10 @@ impl WebviewRenderer {
             "desktop-session" => {
                 self.write(json!({ "type": "desktopSession", "active": event["active"].as_bool().unwrap_or(false) }));
             }
+            // P4-4: 비상 정지 — 화면이 배너를 띄우고 호스트가 대기 중인 지시를 입력칸으로 되돌린다.
+            "desktop-emergency-stop" => {
+                self.write(json!({ "type": "desktopEmergencyStop", "hooksLost": event["hooksLost"].as_bool().unwrap_or(false) }));
+            }
             "permission-result" => {
                 let request_id = event["requestId"].as_str().unwrap_or("").to_string();
                 let decision = if event["approved"].as_bool().unwrap_or(false) {
@@ -1376,6 +1380,7 @@ mod tests {
         let mut renderer = WebviewRenderer::new_capturing(&settings);
         renderer.event(&json!({ "type": "desktop-session", "active": true }));
         renderer.event(&json!({ "type": "desktop-session", "active": false }));
+        renderer.event(&json!({ "type": "desktop-emergency-stop", "hooksLost": true }));
         let out = renderer.captured.expect("capture enabled");
         let sessions: Vec<&Value> = out.iter().filter(|m| m["type"] == "desktopSession").collect();
         assert_eq!(sessions.len(), 2);

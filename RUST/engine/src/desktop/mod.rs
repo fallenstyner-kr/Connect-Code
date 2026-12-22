@@ -6,6 +6,7 @@ pub mod effect;
 pub mod geometry;
 pub mod guard;
 pub mod image_store;
+pub mod interrupt;
 pub mod monitors;
 pub mod report;
 pub mod review;
@@ -296,6 +297,10 @@ pub enum Stop {
     NeedsApproval { from: usize },
     /// 토글 컨트롤을 눌렀는데 기대한 상태가 되지 않았다 — 다시 누르면 원래대로 돌아가므로 **재시도하지 않는다**(ACT-11).
     Uncertain,
+    /// `Esc` 두 번(P4-4) — 실행 전체를 멈춘다.
+    EmergencyStop,
+    /// 입력 감시 훅이 죽었다 — 비상 정지를 볼 수 없으므로 멈춘다.
+    HooksLost,
     /// `SendInput` 실패 등 — 영어 사유.
     Os(String),
 }
@@ -312,6 +317,8 @@ impl Stop {
             Stop::OwnWindow => "own-window",
             Stop::NeedsApproval { .. } => "needs-approval",
             Stop::Uncertain => "uncertain",
+            Stop::EmergencyStop => "emergency-stop",
+            Stop::HooksLost => "hooks-lost",
             Stop::Os(_) => "os-error",
         }
     }
@@ -335,6 +342,20 @@ pub struct RunState {
     pub session_started: bool,
     /// 이번 실행에서 마지막으로 본 모니터 — 다음 스크린샷(`display` 생략)과 `desktop_act` 가 이 모니터를 쓴다. 없으면 주 모니터.
     pub grid: Option<driver::GridSel>,
+    /// 입력 감시(P4-4) — 이번 실행의 첫 `desktop_act` 에서 시작해 실행이 끝날 때까지 유지한다. 다음 실행은 새로 만든다(결정 E-5).
+    pub monitor: Option<InputMonitor>,
+}
+
+/// 실행 중인 입력 감시 — 드롭하면 훅이 풀린다.
+pub struct InputMonitor {
+    pub bus: std::sync::Arc<interrupt::InterruptBus>,
+    pub guard: Box<dyn std::any::Any + Send>,
+}
+
+impl std::fmt::Debug for InputMonitor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputMonitor").field("bus", &self.bus).finish()
+    }
 }
 
 #[cfg(test)]

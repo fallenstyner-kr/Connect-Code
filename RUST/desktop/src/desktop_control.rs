@@ -4,10 +4,12 @@
 //!   1. 승인 카드의 대상 창(`targetHwnd`)을 기억했다가, 사용자가 허용하면 그 창을 앞으로 되돌린다.
 //!      카드를 누르려고 호스트 창이 앞으로 와 있으므로, 엔진이 입력을 보내기 전에 포커스를 돌려줘야 한다 (ASK-10).
 //!   2. 화면 제어 중에는 호스트 창을 화면 캡처에서 뺀다(`WDA_EXCLUDEFROMCAPTURE`) — 모델이 Connect Code 자신을 보지 않게.
-//!   3. 화면 제어 중에는 어디서든 **물리** Esc 키가 실행을 멈춘다 (D-7). 소프트웨어가 보낸 키(`SendInput`)는 무시하고,
-//!      키는 삼키지 않는다(다른 앱도 Esc 를 그대로 받는다).
+//!   3. 화면 제어 중에는 어디서든 `Esc` **두 번**(또는 길게 누르기)이 실행 전체를 멈춘다 (P4-4). 엔진의 감시와 따로 도는
+//!      예비 장치다 — 엔진이 멈춰 있어도 동작한다. Connect Code 가 보낸 키는 표시(`CONNECT_INPUT_TAG`)로 가려 무시하고,
+//!      키는 삼키지 않는다(다른 앱도 Esc 를 그대로 받는다). `Esc` 한 번은 여기서는 아무 일도 하지 않는다.
 //!
 //! 윈도우 호출은 모두 이 파일에 있다. 다른 OS 에서는 아무 일도 하지 않는다.
+use connect_engine::desktop::interrupt::{KillSwitch, CONNECT_INPUT_TAG, VK_ESCAPE};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,7 +58,7 @@ impl DesktopControl {
     }
 
     /// 엔진의 `desktopSession` 줄 — 켜면 호스트 창을 캡처에서 빼고 Esc 감시를 시작, 끄면 되돌린다.
-    /// `on_esc` 는 물리 Esc 가 눌렸을 때 별도 스레드에서 불린다.
+    /// `on_esc` 는 `Esc` 두 번(비상 정지)일 때 별도 스레드에서 불린다.
     pub fn set_session(&self, active: bool, host_hwnd: isize, on_esc: Arc<dyn Fn() + Send + Sync>) {
         let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if active {
@@ -104,6 +106,12 @@ pub fn parse_session(line: &str) -> Option<bool> {
     (value["type"] == "desktopSession").then(|| value["active"].as_bool().unwrap_or(false))
 }
 
+/// 엔진 출력 한 줄이 비상 정지 알림인가.
+pub fn is_emergency_stop(line: &str) -> bool {
+    line.contains("\"desktopEmergencyStop\"")
+        && serde_json::from_str::<Value>(line).is_ok_and(|v| v["type"] == "desktopEmergencyStop")
+}
+
 /// 화면 제어 중 유지하는 것들 — 드롭하면 모두 풀린다.
 struct SessionGuard {
     host_hwnd: isize,
@@ -139,6 +147,8 @@ impl EscHook {
         let stopped = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Option<u32>>();
         let flag = stopped.clone();
+        // 지난 세션에서 본 첫 번째 `Esc` 가 이번 세션의 두 번째로 이어지지 않게 한다.
+        *ESC_SWITCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let join = std::thread::Builder::new()
             .name("desktop-esc-hook".into())
             .spawn(move || platform::run_esc_hook(on_esc, flag, ready_tx))
@@ -230,6 +240,26 @@ fn run_stop_guarded(gate: &EscGate, stop: impl FnOnce()) {
 }
 
 static ESC_GATE: EscGate = EscGate::new();
+static ESC_SWITCH: Mutex<Option<KillSwitch>> = Mutex::new(None);
+
+/// 훅이 본 키 하나 — 비상 정지 조건이 되면 `true`. 자기가 보낸 키와 `Esc` 가 아닌 키는 보지 않는다.
+fn esc_event(switch: &mut KillSwitch, vk: u32, down: bool, extra_info: usize, at_ms: u64) -> bool {
+    vk == VK_ESCAPE && extra_info != CONNECT_INPUT_TAG && switch.escape(down, at_ms)
+}
+
+/// 비상 정지 처리를 별도 스레드에서 돌린다 — 이미 처리 중이면 버린다. 훅 콜백(시간 제한 있음)에서 불러도 된다.
+pub fn spawn_stop(stop: impl FnOnce() + Send + 'static) {
+    if !ESC_GATE.try_enter() {
+        return;
+    }
+    // 스레드를 못 만들어도 패닉하지 않는다(`extern "system"` 경계에서 불린다).
+    let spawned = std::thread::Builder::new()
+        .name("desktop-esc-stop".into())
+        .spawn(move || run_stop_guarded(&ESC_GATE, stop));
+    if spawned.is_err() {
+        ESC_GATE.leave();
+    }
+}
 
 /// 승인 직후 대상 창을 앞으로 — 호스트 자신의 창이면 건드리지 않는다.
 pub fn restore_foreground(hwnd: isize) {
@@ -295,9 +325,8 @@ mod platform {
     const WH_KEYBOARD_LL: i32 = 13;
     const WM_KEYDOWN: usize = 0x0100;
     const WM_SYSKEYDOWN: usize = 0x0104;
-    const VK_ESCAPE: u32 = 0x1B;
-    /// `LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED` — 소프트웨어가 보낸 키.
-    const LLKHF_INJECTED_ANY: u32 = 0x10 | 0x02;
+    const WM_KEYUP: usize = 0x0101;
+    const WM_SYSKEYUP: usize = 0x0105;
     const WDA_NONE: u32 = 0;
     const WDA_MONITOR: u32 = 0x01;
     const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
@@ -348,21 +377,18 @@ mod platform {
     }
 
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize, lparam: isize) -> isize {
-        if code >= 0 && (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN) && lparam != 0 {
+        let down = wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN;
+        if code >= 0 && (down || wparam == WM_KEYUP || wparam == WM_SYSKEYUP) && lparam != 0 {
             // SAFETY: `code >= 0` 이면 `lparam` 은 시스템이 넘긴 유효한 `KBDLLHOOKSTRUCT` 를 가리킨다.
             let info = &*(lparam as *const KbdLlHookStruct);
-            if info.vk_code == VK_ESCAPE && info.flags & LLKHF_INJECTED_ANY == 0 {
+            let stop = {
+                let mut slot = super::ESC_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+                let switch = slot.get_or_insert_with(Default::default);
+                super::esc_event(switch, info.vk_code, down, info.extra_info, super::monotonic_ms())
+            };
+            if stop {
                 if let Some(sink) = ESC_SINK.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                    // 중지는 느릴 수 있다 — 훅 콜백(시간 제한 있음)에서는 스레드만 띄운다.
-                    // 한 번에 하나만, 그리고 스레드를 못 만들어도 패닉하지 않는다(이 함수는 `extern "system"` 경계다).
-                    if super::ESC_GATE.try_enter() {
-                        let spawned = std::thread::Builder::new()
-                            .name("desktop-esc-stop".into())
-                            .spawn(move || super::run_stop_guarded(&super::ESC_GATE, || sink()));
-                        if spawned.is_err() {
-                            super::ESC_GATE.leave();
-                        }
-                    }
+                    super::spawn_stop(move || sink());
                 }
             }
         }
@@ -445,6 +471,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_double_escape_from_elsewhere_stops_the_run() {
+        let mut switch = KillSwitch::default();
+        let tap = |s: &mut KillSwitch, tag: usize, at: u64| {
+            let hit = esc_event(s, VK_ESCAPE, true, tag, at);
+            esc_event(s, VK_ESCAPE, false, tag, at + 10);
+            hit
+        };
+        assert!(!tap(&mut switch, 0, 0), "한 번은 멈추지 않는다");
+        assert!(!tap(&mut switch, 0, 2_000), "1초를 넘긴 두 번은 따로 센다");
+        assert!(tap(&mut switch, 0, 2_300), "1초 안의 두 번은 멈춘다");
+        assert!(!tap(&mut switch, CONNECT_INPUT_TAG, 5_000));
+        assert!(!tap(&mut switch, CONNECT_INPUT_TAG, 5_100), "자기가 보낸 키는 세지 않는다");
+        assert!(!esc_event(&mut switch, 0x41, true, 0, 6_000), "다른 키는 보지 않는다");
+    }
+
+    #[test]
     fn esc_gate_lets_only_one_stop_run_at_a_time() {
         let gate = EscGate::new();
         assert!(gate.try_enter(), "첫 Esc 는 처리한다");
@@ -487,6 +529,8 @@ mod tests {
         assert_eq!(parse_session(r#"{"type":"desktopSession","active":false}"#), Some(false));
         assert_eq!(parse_session(r#"{"type":"streamStart"}"#), None);
         assert_eq!(parse_session("garbage desktopSession"), None);
+        assert!(is_emergency_stop(r#"{"type":"desktopEmergencyStop","hooksLost":false}"#));
+        assert!(!is_emergency_stop(r#"{"type":"streamDelta","text":"\"desktopEmergencyStop\""}"#), "본문에 적힌 글자는 알림이 아니다");
     }
 
     #[test]

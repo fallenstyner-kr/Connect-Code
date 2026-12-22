@@ -6,7 +6,9 @@ use super::contract::{chord_keys, normalize_app, type_units, Action, Batch, Step
 use super::driver::{Button, Control, DesktopDriver, DesktopError, FieldRef, FocusRef, Frame, Integrity, Key, Point, Role, WindowRef};
 use super::geometry;
 use super::guard::{check_window, Binding, Watch};
+use super::interrupt::InterruptBus;
 use super::Stop;
+use std::sync::Arc;
 
 /// 글자 사이 간격 — opensky `typeWindowsText`.
 const TYPE_GAP_MS: u64 = 15;
@@ -90,15 +92,67 @@ struct Runtime<'a> {
     integrity_note_added: bool,
 }
 
+/// 눌러 둔 키 — 정상 종료·오류·패닉 어느 쪽으로 나가도 역순으로 뗀다. 마우스 누름·뗌은 한 번의 호출이라 따로 추적하지 않는다.
+struct HeldKeys<'a> {
+    driver: &'a dyn DesktopDriver,
+    keys: Vec<Key>,
+}
+
+impl HeldKeys<'_> {
+    /// 모두 떼고 실패 안내를 돌려준다. 하나가 실패해도 나머지를 계속 뗀다.
+    fn release(&mut self) -> Vec<String> {
+        let mut failures = Vec::new();
+        while let Some(key) = self.keys.pop() {
+            if let Err(error) = self.driver.key_up(key) {
+                failures.push(format!("key release failed: {error}"));
+            }
+        }
+        failures
+    }
+}
+
+impl Drop for HeldKeys<'_> {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
 /// `from` 단계부터 끝까지 실행한다. 멈추면 그 이유와 끝낸 단계 수를 돌려준다.
 pub fn run(batch: &Batch, binding: &Binding, from: usize, driver: &dyn DesktopDriver, cancel: &dyn Fn() -> bool) -> RunReport {
+    run_with(batch, binding, from, driver, cancel, None)
+}
+
+/// 입력을 보내는 동안임을 훅에 알린다 — 드롭(패닉 포함)하면 내린다.
+struct Busy<'a>(&'a InterruptBus);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.set_busy(false);
+    }
+}
+
+/// `run` 과 같되 저수준 훅의 중단 판정(P4-4)도 본다.
+pub fn run_with(
+    batch: &Batch,
+    binding: &Binding,
+    from: usize,
+    driver: &dyn DesktopDriver,
+    cancel: &dyn Fn() -> bool,
+    interrupts: Option<&Arc<InterruptBus>>,
+) -> RunReport {
     let of = batch.steps.len();
+    let mut watch = Watch::begin(driver);
+    let _busy = interrupts.map(|bus| {
+        watch.attach(bus.clone());
+        bus.set_busy(true);
+        Busy(bus)
+    });
     let mut rt = Runtime {
         batch,
         binding,
         driver,
         cancel,
-        watch: Watch::begin(driver),
+        watch,
         key_target: binding.foreground.clone().map(|window| KeyTarget { window, focus: binding.focus, field: binding.field.clone() }),
         pointer: binding.cursor,
         settle: false,
@@ -353,11 +407,11 @@ impl Runtime<'_> {
         self.preflight()?;
         let chord = step.text.as_deref().unwrap_or("");
         let keys = chord_keys(chord).ok_or_else(|| Stop::Os("unsupported shortcut".into()))?;
-        let mut pressed: Vec<Key> = Vec::new();
+        let mut held = HeldKeys { driver: self.driver, keys: Vec::new() };
         let mut failure = None;
         for key in keys {
             match self.driver.key_down(key) {
-                Ok(()) => pressed.push(key),
+                Ok(()) => held.keys.push(key),
                 Err(error) => {
                     failure = Some(Stop::from(error));
                     break;
@@ -365,11 +419,7 @@ impl Runtime<'_> {
             }
         }
         // 성공해도 실패해도 누른 키는 역순으로 모두 뗀다 (ACT-10).
-        for key in pressed.iter().rev() {
-            if let Err(error) = self.driver.key_up(*key) {
-                self.notes.push(format!("key release failed: {error}"));
-            }
-        }
+        self.notes.extend(held.release());
         failure.map_or(Ok(()), Err)
     }
 

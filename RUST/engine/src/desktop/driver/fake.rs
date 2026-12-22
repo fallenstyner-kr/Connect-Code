@@ -6,6 +6,7 @@ use super::{
     Button, Control, DesktopDriver, DesktopError, Display, FieldRef, FocusRef, Frame, GridSel, InputState, Integrity, Key, MonitorInfo,
     OpenResult, Point, Rect, Role, TypeUnit, WindowRef,
 };
+use crate::desktop::interrupt::{Input, InterruptBus, VK_ESCAPE};
 use crate::desktop::monitors::{self, RawMonitor};
 use crate::desktop::contract::KnownApp;
 use serde::{Deserialize, Serialize};
@@ -195,6 +196,20 @@ pub struct FakeScript {
     /// `focused_field` 한 번이 걸리는 가짜 시간(ms) — 느린 UI Automation 을 흉내 낸다.
     #[serde(default)]
     pub field_cost_ms: u64,
+    /// 저수준 훅이 보는 사용자 입력(P4-4). `input_state` 폴링에는 나타나지 않는다 — 폴링 사이의 짧은 입력을 흉내 낸다.
+    #[serde(default)]
+    pub hook: Vec<FakeHookEvent>,
+    /// 입력 감시를 시작할 수 없다(훅 설치 실패).
+    #[serde(default)]
+    pub hook_install_fails: bool,
+}
+
+/// 가짜 시각 `at_ms` 가 지나면 `InterruptBus` 에 한 번 넣는다.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FakeHookEvent {
+    pub at_ms: u64,
+    /// "esc"(눌렀다 뗌) | "key" | "button" | "lost"(훅 사망)
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -237,6 +252,9 @@ struct State {
     gone: Vec<String>,
     /// `control_state` 호출 수.
     state_polls: u32,
+    /// 이미 넣은 훅 이벤트 수(대본 순서대로).
+    hooks_delivered: usize,
+    interrupts: Option<std::sync::Arc<InterruptBus>>,
 }
 
 pub struct FakeDriver {
@@ -316,6 +334,32 @@ impl FakeDriver {
     /// 특정 입력 호출이 몇 번 있었는가.
     pub fn count(&self, pick: impl Fn(&FakeCall) -> bool) -> usize {
         self.calls().iter().filter(|c| pick(c)).count()
+    }
+
+    /// 시각이 지난 훅 이벤트를 순서대로 넣는다.
+    fn deliver_hooks(&self) {
+        let (bus, due) = {
+            let mut st = self.st();
+            let Some(bus) = st.interrupts.clone() else { return };
+            let now = st.now;
+            let due: Vec<FakeHookEvent> =
+                self.script.hook.iter().skip(st.hooks_delivered).take_while(|e| e.at_ms <= now).cloned().collect();
+            st.hooks_delivered += due.len();
+            (bus, due)
+        };
+        for event in due {
+            let at = event.at_ms;
+            match event.kind.as_str() {
+                "esc" => {
+                    bus.observe_at(Input::Key { vk: VK_ESCAPE, down: true }, false, at);
+                    bus.observe_at(Input::Key { vk: VK_ESCAPE, down: false }, false, at);
+                }
+                "key" => bus.observe_at(Input::Key { vk: 0x41, down: true }, false, at),
+                "button" => bus.observe_at(Input::Button, false, at),
+                "lost" => bus.lose_hooks(),
+                _ => {}
+            }
+        }
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, State> {
@@ -613,8 +657,22 @@ impl DesktopDriver for FakeDriver {
         Ok(OpenResult { expect_exe: self.script.open_expect.clone() })
     }
 
+    fn start_input_monitor(&self, bus: std::sync::Arc<InterruptBus>) -> Result<Box<dyn std::any::Any + Send>, DesktopError> {
+        if self.script.hook_install_fails {
+            return Err(DesktopError::Os("could not install the emergency stop watcher".into()));
+        }
+        self.attach_interrupts(&bus);
+        Ok(Box::new(()))
+    }
+
+    fn attach_interrupts(&self, bus: &std::sync::Arc<InterruptBus>) {
+        self.st().interrupts = Some(bus.clone());
+        self.deliver_hooks();
+    }
+
     fn pause(&self, ms: u64) {
         self.st().now += ms;
+        self.deliver_hooks();
     }
 
     fn now_ms(&self) -> u64 {

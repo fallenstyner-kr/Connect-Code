@@ -4449,3 +4449,25 @@ plan/41 중 v1.3.16 에서 적용하지 않은 항목과 plan/42 의 부작용(4
 - `plan/plan_skydive` 00~07: 구현 전 체크리스트 50개를 `[x]`·`[~]`·`[ ]` 로 표시(항목마다 다시 시험하지는 않음). `[~]`: 계산기로 대체한 실기·물리 Esc·UAC 관리자 창. `[ ]`: 추적표 대조·실모델 기록. `08`·`plan_skydive.md`·`05`·`06`·`14` 에 P4-3·P4-5 상태, 다중 모니터, Esc 변경 영향, 계산기 실기 안내를 넣었다.
 - `AGENTS.md`: §1 `RUST/dektop` 오타, §15 제목, p3 G-02 '미수령' 문장을 정정했다(`SafeFetch` 만 호출처 없음).
 - **하지 않은 것**: `plan/12` 문서는 만들지 않았다(파일이 없는 이유를 알 수 없다). ID 충돌(M-1·P2-n 등)과 같은 제목 문서는 그대로다. `vsix_plan` 문서는 항목별 재확인 없이는 고칠 수 없어 건드리지 않았다.
+
+## plan_skydive P4-4 긴급 중단 — Esc 두 번 · 저수준 훅 (2026-12-22, v1.4.3 위)
+
+**바뀐 동작** (결정 E-1~E-6, 전부 권장안)
+
+- 예전: 화면 제어 중 물리 `Esc` 한 번이면 실행 전체가 멈췄고, 감시는 `desktop_act` 가 도는 동안만 켜졌다(v1.3.14 D-C).
+- 지금: `Esc` 두 번(1초, 사이에 한 번 뗌) 또는 0.7초 누르기 = 비상 정지. `Esc` 한 번·키·버튼·휠·마우스 이동 = 입력을 보내는 중일 때만 그 묶음 중단(`user-took-over`). 감시와 화면 제어 표시는 첫 `desktop_act` 부터 실행 끝까지.
+- 훅 설치 실패 → 아무것도 보내지 않음(`hooks-unavailable`). 훅 스레드 오류 → `hooks-lost` 로 정지.
+- 비상 정지 뒤에는 대기 중인 지시를 이어 돌리지 않는다. 호스트는 대기 명령을 입력칸으로 되돌리고 빨간 배너를 띄우며 승인 카드 버튼을 잠근다.
+
+**구현**: `desktop/interrupt.rs`(신규) · `desktop/windows/input_watch.rs`(신규) · `ffi.rs` 저수준 훅 · `guard.rs`/`runner.rs`(매 입력 전 확인, 누른 키 자동 해제 `HeldKeys`) · `agent.rs` · `webview.rs`(`desktopEmergencyStop`) · `desktop_control.rs`(호스트 훅을 `KillSwitch` 로) · `main.rs` · `overlay_enhancements.js`. 새 의존성 없음.
+
+**설계서(14)와 다르게 한 것**
+
+- `arbiter.rs`·`held.rs`·`interrupt.rs` 를 `interrupt.rs` 하나로 뒀다.
+- 설정 `desktop.pointerTolerance` 를 만들지 않았다 — 커서 정확 일치(1px) 확인이 이미 더 엄격해 읽히지 않는 설정이 된다.
+- `Condvar` `pause_interruptible` 없음(대기는 이미 50ms 이하로 쪼개지고 입력마다 원자값을 본다), 합성 이동 기록 없음(태그와 떨림 필터), 마우스 버튼 추적 없음(누름·뗌이 `SendInput` 한 번).
+- 백그라운드·Dry-run 모드의 개입 규칙은 P4-8·P4-9 에서 더한다.
+
+**검증**: `connect-engine`·`connect-desktop` 시험 2,199건 통과, 1건은 고친 뒤 재실행 통과(시험이 바이트 위치로 잘라 한글 중간에 걸리던 것). `mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default` 는 전체 실행에서 한 번 실패했고 단독·재실행은 통과(부하 의존). 디버그 빌드 앱 + 가짜 드라이버 + 모의 모델: `Esc` 두 번 → 칩·배너 표시, 모델 추가 호출 없음, 대기 명령 입력칸 복귀 / 한 번 → 배너 없음, 모델에 `user-took-over`, 대기 명령 이어 실행.
+
+**확인하지 못한 것**: 물리 `Esc`·물리 마우스로 하는 실기(실제 저수준 훅의 반응). Windows 가 훅 시간 초과로 조용히 떼어 내는 경우는 감지하지 못한다(호스트 훅이 예비).

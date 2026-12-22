@@ -3,8 +3,10 @@
 use super::contract::{Action, Batch};
 use super::driver::{Control, DesktopDriver, Display, FieldRef, FocusRef, Integrity, Point, Rect, WindowRef};
 use super::geometry;
+use super::interrupt::InterruptBus;
 use super::Stop;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// 한/영(`VK_HANGUL`)·재생(`VK_MEDIA_PLAY_PAUSE`) 키는 눌린 채 남아 있는 경우가 있다 — 시작 때 눌려 있었다면 개입으로 세지 않는다(STOP-6).
 const LATCHED_KEYS: [u8; 2] = [0x15, 0xB3];
@@ -23,13 +25,21 @@ pub const REFRESH_STABLE_MS: u64 = 100;
 pub struct Watch {
     latched: HashSet<u8>,
     expected_cursor: Option<Point>,
+    /// 저수준 훅의 판정(P4-4)과 시작할 때의 개입 횟수.
+    interrupts: Option<(Arc<InterruptBus>, u64)>,
 }
 
 impl Watch {
     pub fn begin(driver: &dyn DesktopDriver) -> Self {
         let state = driver.input_state();
         let latched = state.keys.iter().copied().filter(|k| LATCHED_KEYS.contains(k)).collect();
-        Watch { latched, expected_cursor: None }
+        Watch { latched, expected_cursor: None, interrupts: None }
+    }
+
+    /// 훅 판정을 함께 본다 — 폴링이 놓치는 짧은 입력도 잡는다.
+    pub fn attach(&mut self, bus: Arc<InterruptBus>) {
+        let since = bus.takeovers();
+        self.interrupts = Some((bus, since));
     }
 
     /// 엔진이 커서를 옮긴 뒤 기대 위치를 갱신한다.
@@ -39,9 +49,11 @@ impl Watch {
 
     /// 입력 직전마다 부른다. 개입이 보이면 `UserTookOver`.
     ///
-    /// 한계: `GetAsyncKeyState` 폴링은 두 확인 사이의 아주 짧은 키 입력을 놓칠 수 있다(글자 입력 중에는 15ms 마다 본다).
-    /// 저수준 후크로 보강하는 것은 P4 후보다.
+    /// `GetAsyncKeyState` 폴링은 두 확인 사이의 아주 짧은 키 입력을 놓칠 수 있다 — `attach` 한 훅 판정이 그것을 잡는다.
     pub fn check(&mut self, driver: &dyn DesktopDriver) -> Result<(), Stop> {
+        if let Some(stop) = self.interrupts.as_ref().and_then(|(bus, since)| bus.stop_reason(*since)) {
+            return Err(stop);
+        }
         let state = driver.input_state();
         // 눌려 있다 뗀 걸린 키는 목록에서 뺀다 — 그 뒤 다시 누르면 개입이다.
         self.latched.retain(|k| state.keys.contains(k));

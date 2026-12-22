@@ -227,6 +227,16 @@ pub trait DesktopDriver: Send + Sync {
     fn key_up(&self, key: Key) -> Result<(), DesktopError>;
     fn type_char(&self, unit: &TypeUnit) -> Result<(), DesktopError>;
     fn open(&self, app: KnownApp) -> Result<OpenResult, DesktopError>;
+    // ── P4-4: 긴급 중단 감시
+    /// 사용자 입력 감시를 시작한다. 돌려준 값을 드롭하면 끝난다. 시작할 수 없으면 오류 — 비상 정지 없이는 입력을 보내지 않는다(결정 E-4).
+    fn start_input_monitor(&self, bus: std::sync::Arc<super::interrupt::InterruptBus>) -> Result<Box<dyn std::any::Any + Send>, DesktopError> {
+        let _ = bus;
+        Ok(Box::new(()))
+    }
+    /// 이 드라이버가 감시 상태를 알아야 할 때(시험용 대본이 사용자 입력을 흉내 낸다).
+    fn attach_interrupts(&self, bus: &std::sync::Arc<super::interrupt::InterruptBus>) {
+        let _ = bus;
+    }
     // ── 시계: 실행기의 대기를 FakeDriver 에서 실제로 기다리지 않고 시험하려고 드라이버에 둔다.
     fn pause(&self, ms: u64);
     fn now_ms(&self) -> u64;

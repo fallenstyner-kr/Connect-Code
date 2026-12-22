@@ -266,7 +266,7 @@ pub const SW_SHOWNORMAL: i32 = 1;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 /// 우리가 보낸 입력의 표지 ("CCDC") — 저수준 후크(P4)에서 자기 입력을 구분할 때 쓴다.
-pub const CONNECT_INPUT_TAG: usize = 0x4343_4443;
+pub use crate::desktop::interrupt::CONNECT_INPUT_TAG;
 /// `GetTokenInformation` 이 접근 거부된 프로세스 — 우리보다 높은 무결성으로 본다.
 pub const INTEGRITY_ASSUMED_HIGHER: u32 = u32::MAX;
 
@@ -803,4 +803,164 @@ pub fn top_level_windows() -> Vec<TopWindow> {
         EnumWindows(collect_top_window, &mut out as *mut Vec<TopWindow> as isize);
     }
     out
+}
+
+// ── P4-4: 저수준 키보드·마우스 훅 (긴급 중단 감시) ─────────────────────────────────
+
+#[repr(C)]
+struct HookMsg {
+    hwnd: isize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt_x: i32,
+    pt_y: i32,
+}
+
+#[repr(C)]
+struct KbdHook {
+    vk_code: u32,
+    scan_code: u32,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+#[repr(C)]
+struct MouseHook {
+    x: i32,
+    y: i32,
+    mouse_data: u32,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetWindowsHookExW(id: i32, proc_: HookProc, module: isize, thread: u32) -> isize;
+    fn UnhookWindowsHookEx(hook: isize) -> i32;
+    fn CallNextHookEx(hook: isize, code: i32, wparam: usize, lparam: isize) -> isize;
+    fn GetMessageW(msg: *mut HookMsg, hwnd: isize, min: u32, max: u32) -> i32;
+    fn PeekMessageW(msg: *mut HookMsg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+    fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThreadId() -> u32;
+    fn GetModuleHandleW(name: *const u16) -> isize;
+}
+
+const WH_KEYBOARD_LL: i32 = 13;
+const WH_MOUSE_LL: i32 = 14;
+const WM_QUIT: u32 = 0x0012;
+
+/// 훅이 본 입력 하나 — 값과 태그 여부.
+pub enum HookInput {
+    Key { vk: u32, down: bool },
+    Button,
+    Wheel,
+    Move { x: i32, y: i32 },
+}
+
+type HookSink = std::sync::Arc<dyn Fn(HookInput, bool) + Send + Sync>;
+
+/// 훅 콜백이 넘길 곳 — 감시 스레드는 한 번에 하나만 돈다(`run_input_hooks` 가 지킨다).
+static HOOK_SINK: std::sync::Mutex<Option<(u64, HookSink)>> = std::sync::Mutex::new(None);
+
+fn hook_sink() -> Option<HookSink> {
+    HOOK_SINK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, sink)| sink.clone())
+}
+
+unsafe extern "system" fn input_keyboard_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+    // WM_KEYDOWN/WM_SYSKEYDOWN, WM_KEYUP/WM_SYSKEYUP
+    let down = matches!(wparam, 0x0100 | 0x0104);
+    if code >= 0 && lparam != 0 && (down || matches!(wparam, 0x0101 | 0x0105)) {
+        // SAFETY: `code >= 0` 이면 `lparam` 은 시스템이 넘긴 유효한 `KBDLLHOOKSTRUCT` 를 가리킨다.
+        let info = &*(lparam as *const KbdHook);
+        if let Some(sink) = hook_sink() {
+            sink(HookInput::Key { vk: info.vk_code, down }, info.extra_info == CONNECT_INPUT_TAG);
+        }
+    }
+    // 키는 절대 삼키지 않는다.
+    CallNextHookEx(0, code, wparam, lparam)
+}
+
+unsafe extern "system" fn input_mouse_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+    if code >= 0 && lparam != 0 {
+        // SAFETY: `code >= 0` 이면 `lparam` 은 시스템이 넘긴 유효한 `MSLLHOOKSTRUCT` 를 가리킨다.
+        let info = &*(lparam as *const MouseHook);
+        let input = match wparam {
+            0x0200 => Some(HookInput::Move { x: info.x, y: info.y }),
+            // L·R·M·X 버튼 누름
+            0x0201 | 0x0204 | 0x0207 | 0x020B => Some(HookInput::Button),
+            0x020A | 0x020E => Some(HookInput::Wheel),
+            _ => None,
+        };
+        if let (Some(input), Some(sink)) = (input, hook_sink()) {
+            sink(input, info.extra_info == CONNECT_INPUT_TAG);
+        }
+    }
+    CallNextHookEx(0, code, wparam, lparam)
+}
+
+/// 감시 스레드 본체 — 두 훅을 걸고 메시지 루프를 돈다. `ready` 로 스레드 id(실패하면 `None`)를 알린다.
+/// 메시지 루프가 오류로 끝나면 `lost` 를 부른다.
+pub fn run_input_hooks(token: u64, sink: HookSink, lost: impl FnOnce(), ready: std::sync::mpsc::Sender<Option<u32>>) {
+    // SAFETY: 이 스레드가 두 훅과 메시지 큐를 소유한다. 콜백은 위의 두 함수이고 모듈 핸들은 현재 모듈이다.
+    unsafe {
+        let mut msg = HookMsg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt_x: 0, pt_y: 0 };
+        // 메시지 큐를 먼저 만든다(`PostThreadMessageW` 가 닿도록).
+        PeekMessageW(&mut msg, 0, 0, 0, 0);
+        let module = GetModuleHandleW(std::ptr::null());
+        let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, input_keyboard_proc, module, 0);
+        let mouse = SetWindowsHookExW(WH_MOUSE_LL, input_mouse_proc, module, 0);
+        let unhook = || {
+            if keyboard != 0 {
+                UnhookWindowsHookEx(keyboard);
+            }
+            if mouse != 0 {
+                UnhookWindowsHookEx(mouse);
+            }
+        };
+        if keyboard == 0 || mouse == 0 {
+            unhook();
+            let _ = ready.send(None);
+            return;
+        }
+        *HOOK_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some((token, sink));
+        let failed = if ready.send(Some(GetCurrentThreadId())).is_ok() {
+            loop {
+                match GetMessageW(&mut msg, 0, 0, 0) {
+                    0 => break false,
+                    // 오류에서 다시 돌지 않는다 — 볼 수 없게 됐다고 알린다.
+                    -1 => break true,
+                    _ => {}
+                }
+            }
+        } else {
+            false
+        };
+        unhook();
+        let mut slot = HOOK_SINK.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(owner, _)| *owner == token) {
+            *slot = None;
+        }
+        drop(slot);
+        if failed {
+            lost();
+        }
+    }
+}
+
+/// 감시 스레드의 메시지 루프를 끝낸다.
+pub fn quit_input_hooks(thread_id: u32) {
+    // SAFETY: 값 인자뿐이다. 이미 끝난 스레드면 실패하고 아무 일도 없다.
+    unsafe {
+        PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+    }
 }

@@ -4,6 +4,7 @@ mod apps;
 mod capture;
 mod focus;
 mod input;
+mod input_watch;
 mod uia;
 
 use super::contract::KnownApp;
@@ -155,6 +156,13 @@ impl DesktopDriver for WindowsDriver {
 
     fn open(&self, app: KnownApp) -> Result<OpenResult, DesktopError> {
         apps::open(app)
+    }
+
+    fn start_input_monitor(
+        &self,
+        bus: std::sync::Arc<super::interrupt::InterruptBus>,
+    ) -> Result<Box<dyn std::any::Any + Send>, DesktopError> {
+        Ok(Box::new(input_watch::InputWatch::start(bus)?))
     }
 
     fn pause(&self, ms: u64) {
