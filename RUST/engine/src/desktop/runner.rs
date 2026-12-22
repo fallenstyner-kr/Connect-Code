@@ -3,6 +3,9 @@
 //! 규칙: **모든 입력 직전** 중지·개입·디스플레이를 확인한다. 자동 재시도는 없다(ACT-1) — 입력 호출이 실패하면
 //! 그 자리에서 멈추고 같은 입력을 다시 보내지 않는다. 커서 이동을 한 번 더 하는 것만 허용한다(클릭이 아니다).
 use super::contract::{chord_keys, normalize_app, type_units, Action, Batch, Step};
+use super::effect::Kind;
+use super::review::{self, AskBefore};
+use serde_json::{json, Value};
 use super::driver::{Button, Control, DesktopDriver, DesktopError, FieldRef, FocusRef, Frame, Integrity, Key, Point, Role, WindowRef};
 use super::geometry;
 use super::guard::{check_window, Binding, Watch};
@@ -115,6 +118,68 @@ impl Drop for HeldKeys<'_> {
     fn drop(&mut self) {
         let _ = self.release();
     }
+}
+
+/// Dry-run(P4-9) — 실제 실행과 같은 좌표 변환·창 검사·위험 판정을 거쳐 "무엇을 보낼지"만 만든다. 입력 호출은 없다.
+/// 입력할 글의 원문은 싣지 않고 길이만 남긴다.
+pub fn simulate(
+    batch: &Batch,
+    binding: &Binding,
+    kinds: &[Option<Kind>],
+    ask: AskBefore,
+    driver: &dyn DesktopDriver,
+) -> Vec<Value> {
+    batch
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            let at = step.at.map(|(x, y)| geometry::to_screen(&binding.display.grid, x, y));
+            let window = match at {
+                Some(p) => driver.window_at(p),
+                None => binding.foreground.clone(),
+            };
+            let blocked = window.as_ref().and_then(|w| check_window(driver, w).err());
+            let kind = kinds.get(index).copied().flatten();
+            let click_safe = review::click_is_safe(step, binding, index);
+            let needs_approval = review::batch_needs_review(&[(step.clone(), kind, click_safe)], ask);
+            let text = step.text.as_deref().unwrap_or("");
+            let mut events = Vec::new();
+            if let Some(p) = at {
+                events.push(json!({ "op": "mouse_move", "x": p.x, "y": p.y }));
+            }
+            let click = |button: &str, count: u8| json!({ "op": "mouse_click", "button": button, "count": count });
+            match step.action {
+                Action::Move => {}
+                Action::Click => events.push(click("left", 1)),
+                Action::DoubleClick => events.push(click("left", 2)),
+                Action::RightClick => events.push(click("right", 1)),
+                Action::Scroll => events.push(json!({ "op": "mouse_wheel", "delta": wheel_delta(step.dy.unwrap_or(0)) })),
+                Action::Press => events.push(json!({ "op": "key_chord", "keys": text })),
+                Action::Type => events.push(json!({
+                    "op": "type",
+                    "chars": text.chars().count(),
+                    "utf16Units": text.encode_utf16().count(),
+                    "hasNewline": text.contains('\n'),
+                })),
+                Action::Open => events.push(json!({ "op": "open_app", "app": text })),
+                Action::Wait => events.push(json!({ "op": "wait", "seconds": step.seconds })),
+            }
+            // 앞 단계가 화면을 바꾸면 실제 실행은 여기서 다시 승인을 받는다.
+            let reapproval = binding.first_change.is_some_and(|first| index > first) && at.is_some();
+            json!({
+                "index": index + 1,
+                "action": step.action.name(),
+                "at": at.map(|p| [p.x, p.y]),
+                "window": window.map(|w| w.exe),
+                "effect": kind.map(Kind::name),
+                "needsApproval": needs_approval,
+                "reapproval": reapproval,
+                "blockedBy": blocked.map(|stop| stop.code()),
+                "events": events,
+            })
+        })
+        .collect()
 }
 
 /// `from` 단계부터 끝까지 실행한다. 멈추면 그 이유와 끝낸 단계 수를 돌려준다.

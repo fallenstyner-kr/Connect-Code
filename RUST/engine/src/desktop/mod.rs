@@ -50,6 +50,29 @@ pub fn is_desktop_tool(name: &str) -> bool {
 /// `agent.rs` 의 소형 창 경량 도구 모드 기준과 같은 값이다.
 pub const SMALL_WINDOW_TOKENS: u32 = 16_384;
 
+/// 입력을 실제로 보내는가(P4-9). 모르는 값은 더 안전한 쪽(Dry-run)이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionMode {
+    Drive,
+    /// 계획과 검사만 하고 아무것도 보내지 않는다.
+    DryRun,
+}
+
+impl ExecutionMode {
+    fn from_setting(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            None | Some("") | Some("drive") => ExecutionMode::Drive,
+            _ => ExecutionMode::DryRun,
+        }
+    }
+}
+
+/// `/desktop dry-run <요청>` 이면 `<요청>` — 그 지시 한 번만 Dry-run 이다.
+pub fn dry_run_command(prompt: &str) -> Option<&str> {
+    let rest = prompt.trim_start().strip_prefix("/desktop dry-run")?;
+    rest.starts_with(char::is_whitespace).then(|| rest.trim()).filter(|r| !r.is_empty())
+}
+
 /// 설정 묶음 — 읽는 곳은 여기 한 곳.
 #[derive(Debug, Clone)]
 pub struct DesktopSettings {
@@ -64,6 +87,9 @@ pub struct DesktopSettings {
     pub ask_before: review::AskBefore,
     /// 컨트롤 이름(버튼·메뉴 글자)을 모델 결과에 싣는가 — 기본 끔(SEE-7). 승인 카드에는 설정과 상관없이 보인다.
     pub share_control_names: bool,
+    pub execution_mode: ExecutionMode,
+    /// Dry-run 에서도 승인 카드를 실제로 띄워 볼 것인가.
+    pub dry_run_ask_card: bool,
 }
 
 impl DesktopSettings {
@@ -75,6 +101,8 @@ impl DesktopSettings {
             approval_timeout_ms: s.raw_u64("desktop.approvalTimeoutMs", 24_000).clamp(5_000, 120_000),
             ask_before: review::AskBefore::from_setting(s.raw_str("desktop.askBefore").unwrap_or("matters")),
             share_control_names: s.raw_bool("desktop.shareControlNames", false),
+            execution_mode: ExecutionMode::from_setting(s.raw_str("desktop.executionMode")),
+            dry_run_ask_card: s.raw_bool("desktop.dryRunAskCard", false),
         }
     }
 }
@@ -145,7 +173,9 @@ pub fn status_line(s: &crate::config::Settings, effective_window: u32) -> String
         Ok(()) => crate::i18n::tr("사용 가능", "available"),
         Err(why) => why.label(),
     };
-    format!("{}: {state}", crate::i18n::tr("데스크톱 제어", "Desktop control"))
+    let dry = DesktopSettings::from_settings(s).execution_mode == ExecutionMode::DryRun;
+    let suffix = if dry { " (Dry-run)" } else { "" };
+    format!("{}: {state}{suffix}", crate::i18n::tr("데스크톱 제어", "Desktop control"))
 }
 
 /// `desktop_act` 가 이번 요청에서 막히는 이유.
@@ -194,6 +224,13 @@ fn act_availability_with(
     bridge: bool,
 ) -> Result<(), ActUnavailable> {
     use crate::config::{PermissionMode, RunMode};
+    // Dry-run 은 아무것도 보내지 않으므로 호스트·터미널·승인 조건이 필요 없다(결정 R-4). 읽기 전용·PLAN 은 그대로 막는다.
+    if DesktopSettings::from_settings(s).execution_mode == ExecutionMode::DryRun {
+        return match s.permission_mode == PermissionMode::ReadOnly || s.mode == RunMode::Plan {
+            true => Err(ActUnavailable::ReadOnlyOrPlan),
+            false => Ok(()),
+        };
+    }
     if !desktop_host {
         return Err(ActUnavailable::NoDesktopHost);
     }
@@ -230,13 +267,13 @@ fn definitions_with(s: &crate::config::Settings, effective_window: u32, mode: cr
     }
     let mut defs = vec![screenshot_definition()];
     if act && mode != crate::tools::VisibilityMode::ReadOnly {
-        defs.push(act_definition());
+        defs.push(act_definition(DesktopSettings::from_settings(s).execution_mode == ExecutionMode::DryRun));
     }
     defs
 }
 
-fn act_definition() -> Value {
-    json!({
+fn act_definition(dry_run: bool) -> Value {
+    let mut definition = json!({
         "type": "function",
         "function": {
             "name": ACT,
@@ -260,11 +297,18 @@ fn act_definition() -> Value {
                                 "effect": { "enum": ["none", "pay", "delete", "run", "send", "move", "agree"], "description": "What this step may cause. Say none only if it only changes the view or text." }
                             }
                         }
-                    }
+                    },
+                    "dry_run": { "type": "boolean", "description": "true plans and checks the batch without sending any input." }
                 }
             }
         }
-    })
+    });
+    if dry_run {
+        let text = definition["function"]["description"].as_str().unwrap_or_default().to_string();
+        definition["function"]["description"] =
+            json!(format!("Dry-run mode is ON: the batch is planned and checked but no input is sent. {text}"));
+    }
+    definition
 }
 
 fn screenshot_definition() -> Value {
@@ -344,6 +388,18 @@ pub struct RunState {
     pub grid: Option<driver::GridSel>,
     /// 입력 감시(P4-4) — 이번 실행의 첫 `desktop_act` 에서 시작해 실행이 끝날 때까지 유지한다. 다음 실행은 새로 만든다(결정 E-5).
     pub monitor: Option<InputMonitor>,
+    /// 이번 지시가 `/desktop dry-run` 으로 시작했는가.
+    pub force_dry_run: bool,
+    /// 이번 지시에서 마지막으로 시뮬레이션한 묶음 — 똑같은 것을 되풀이하면 멈춘다.
+    pub last_dry_run: Option<String>,
+}
+
+impl RunState {
+    /// 새 지시를 시작한다 — 지시 단위 상태를 지운다.
+    pub fn start_prompt(&mut self) {
+        self.force_dry_run = false;
+        self.last_dry_run = None;
+    }
 }
 
 /// 실행 중인 입력 감시 — 드롭하면 훅이 풀린다.
@@ -355,6 +411,27 @@ pub struct InputMonitor {
 impl std::fmt::Debug for InputMonitor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InputMonitor").field("bus", &self.bus).finish()
+    }
+}
+
+#[cfg(test)]
+mod dry_run_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_execution_mode_falls_back_to_dry_run() {
+        assert_eq!(ExecutionMode::from_setting(None), ExecutionMode::Drive);
+        assert_eq!(ExecutionMode::from_setting(Some("drive")), ExecutionMode::Drive);
+        assert_eq!(ExecutionMode::from_setting(Some("dry-run")), ExecutionMode::DryRun);
+        assert_eq!(ExecutionMode::from_setting(Some("Drvie")), ExecutionMode::DryRun);
+    }
+
+    #[test]
+    fn dry_run_command_needs_a_request() {
+        assert_eq!(dry_run_command("/desktop dry-run 메모장에 입력"), Some("메모장에 입력"));
+        assert_eq!(dry_run_command("/desktop dry-run"), None);
+        assert_eq!(dry_run_command("/desktop dry-runs x"), None);
+        assert_eq!(dry_run_command("dry-run x"), None);
     }
 }
 
@@ -447,7 +524,7 @@ mod tests {
         assert_eq!(names(definitions_with(&s, 200_000, full, true)), vec!["desktop_screenshot", "desktop_act"]);
         assert_eq!(names(definitions_with(&s, 200_000, crate::tools::VisibilityMode::ReadOnly, true)), vec!["desktop_screenshot"]);
         // 정의 모양: effect 는 필수이고 행동 9종이 모두 있다.
-        let def = act_definition();
+        let def = act_definition(false);
         assert_eq!(def["function"]["parameters"]["properties"]["steps"]["items"]["required"], json!(["action", "effect"]));
         assert_eq!(def["function"]["parameters"]["properties"]["steps"]["items"]["properties"]["action"]["enum"].as_array().unwrap().len(), 9);
     }

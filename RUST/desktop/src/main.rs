@@ -10472,7 +10472,8 @@ mod tests {
     /// `enhanceDesktopPermissionCard` 본문 — 함수 시작부터 다음 최상위 함수 주석까지.
     fn desktop_card_source() -> &'static str {
         let enh = include_str!("overlay_enhancements.js");
-        let start = enh.find("function enhanceDesktopPermissionCard(").expect("desktop card enhancer exists");
+        // 대상 창·단계를 그리는 공용 함수부터 본다(승인 카드와 Dry-run 미리보기가 같이 쓴다).
+        let start = enh.find("function desktopPlanBox(").expect("desktop card enhancer exists");
         let end = enh[start..].find("// critical/외부 경로 승인 카드에서도").map(|i| start + i).expect("end marker");
         &enh[start..end]
     }

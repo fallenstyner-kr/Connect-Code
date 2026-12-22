@@ -4471,3 +4471,13 @@ plan/41 중 v1.3.16 에서 적용하지 않은 항목과 plan/42 의 부작용(4
 **검증**: `connect-engine`·`connect-desktop` 시험 2,199건 통과, 1건은 고친 뒤 재실행 통과(시험이 바이트 위치로 잘라 한글 중간에 걸리던 것). `mcp::tests::a_configured_per_server_timeout_is_honored_instead_of_the_hardcoded_default` 는 전체 실행에서 한 번 실패했고 단독·재실행은 통과(부하 의존). 디버그 빌드 앱 + 가짜 드라이버 + 모의 모델: `Esc` 두 번 → 칩·배너 표시, 모델 추가 호출 없음, 대기 명령 입력칸 복귀 / 한 번 → 배너 없음, 모델에 `user-took-over`, 대기 명령 이어 실행.
 
 **확인하지 못한 것**: 물리 `Esc`·물리 마우스로 하는 실기(실제 저수준 훅의 반응). Windows 가 훅 시간 초과로 조용히 떼어 내는 경우는 감지하지 못한다(호스트 훅이 예비).
+
+## plan_skydive P4-9 Dry-run 모드 (2026-12-22, v1.4.3 위)
+
+**추가된 것** (결정 R-1~R-5 권장안): 설정 `desktop.executionMode`(`drive`|`dry-run`, 모르는 값은 `dry-run`)·`desktop.dryRunAskCard`, 도구 인자 `dry_run`, 채팅 `/desktop dry-run <요청>`(그 지시만). 셋 중 하나만 켜도 Dry-run 이고 모델 인자로 끌 수 없다. 실행기 대신 계획(`runner::simulate`)을 돌려주고 화면에는 미리보기 카드를 그린다. 새 의존성 없음.
+
+**입력 차단**: Dry-run 경로에는 `DryRunDriver` 로 감싼 드라이버만 넘어간다(쓰기 메서드는 모두 `DryRunBlocked`). 긴급 중단 감시와 화면 제어 표시는 켜지 않는다. 설정이 `dry-run` 이면 CLI·IDE 브리지에서도 `desktop_act` 가 보인다(읽기 전용·PLAN 은 그대로 차단).
+
+**설계서(13)와 다르게 한 것**: CLI 인자 `--desktop-mode` 는 만들지 않았다(설정으로 충분, 설계서에도 선택). `PlannedEvent` 열거형 대신 JSON 을 바로 만든다. `DriverCapabilities` 매트릭스는 만들지 않았다 — 쓰는 곳이 없다. 오버레이 표시는 P4-1 에서.
+
+**검증**: `connect-engine`·`connect-desktop` 시험 통과(Dry-run 4건 추가). 디버그 앱 + 가짜 드라이버 + 모의 모델로 `/desktop dry-run` 한 턴: 동의 카드만 뜨고 미리보기 카드 1장, 모델에 `ran: 0` 계획. 실기 화면·실모델은 확인하지 않았다.

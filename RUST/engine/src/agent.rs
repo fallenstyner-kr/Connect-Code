@@ -819,6 +819,12 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             Some(t) if !t.trim().is_empty() => format!("{t}\n{prompt}"),
             _ => prompt,
         };
+        // `/desktop dry-run <요청>` — 이번 지시만 입력 없이 계획만 만든다(P4-9).
+        desktop_state.start_prompt();
+        if let Some(rest) = crate::desktop::dry_run_command(&prompt).map(str::to_string) {
+            desktop_state.force_dry_run = true;
+            prompt = rest;
+        }
         run_history.start(&run_id, &prompt);
         let is_goal_cont = std::mem::take(&mut next_is_goal_continuation);
         if is_goal_cont {
@@ -8001,6 +8007,106 @@ fn desktop_image(
     Some((image, masked))
 }
 
+/// 입력 승인 카드를 띄우고 답을 기다린다. 카드의 결과 표시까지 낸다.
+async fn ask_input_approval(
+    ctx: &mut DesktopCallCtx<'_>,
+    #[allow(unused_mut)] mut card: crate::desktop::review::Card,
+    lang: crate::config::Language,
+) -> CardWait {
+    // 시험이 응답을 미리 써 둘 수 있게 카드 id 를 고정한다.
+    #[cfg(test)]
+    if let Some(id) = FORCED_CARD_ID.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        card.request_id = id;
+    }
+    ctx.renderer.event(&crate::desktop::review::card_event(&card, lang));
+    let wait = Duration::from_millis(card.timeout_ms);
+    let answer = await_card_answer(ctx.control_file, &card.request_id, wait, ctx.queue, ctx.cancel_tx).await;
+    let approved = matches!(&answer, CardWait::Answered(a) if crate::desktop::review::decide(a));
+    ctx.renderer.event(&json!({ "type": "permission-result", "requestId": card.request_id, "approved": approved }));
+    answer
+}
+
+/// Dry-run(P4-9) — 대상 고정과 위험 판정까지는 실제와 같고, 입력 대신 계획을 돌려준다. `driver` 는 `DryRunDriver` 다.
+async fn desktop_dry_run(
+    ctx: &mut DesktopCallCtx<'_>,
+    state: &mut crate::desktop::RunState,
+    desk: &crate::desktop::DesktopSettings,
+    batch: std::sync::Arc<crate::desktop::contract::Batch>,
+    driver: std::sync::Arc<dyn crate::desktop::driver::DesktopDriver>,
+    input: &Value,
+) -> DesktopRun {
+    use crate::desktop::{guard, review, runner};
+    let of = batch.steps.len();
+    let failure = |stopped: &str, detail: String| {
+        DesktopRun::Done(tools::ToolOutcome::err(
+            detail.clone(),
+            json!({ "ok": false, "dryRun": true, "ran": 0, "of": of, "stopped": stopped, "detail": detail, "screenChanged": false }),
+        ))
+    };
+    let fingerprint = input["steps"].to_string();
+    if state.last_dry_run.as_deref() == Some(fingerprint.as_str()) {
+        return failure("dry-run-loop", "This exact batch was already dry-run. Do not repeat it; tell the user the plan.".into());
+    }
+    let lang = crate::i18n::ui_language();
+    let (b, d, ask) = (batch.clone(), driver.clone(), desk.ask_before);
+    let planned = desktop_blocking(move || {
+        guard::bind_from(&b, &*d, 0).map(|binding| {
+            let kinds = review::classify_batch(&b, &binding);
+            let steps = runner::simulate(&b, &binding, &kinds, ask, &*d);
+            (binding, kinds, steps)
+        })
+    })
+    .await;
+    let (binding, kinds, steps) = match planned {
+        Ok(Ok(planned)) => planned,
+        Ok(Err(stopped)) => return failure(stopped.code(), format!("Dry-run: a real run would stop here ({}).", stopped.code())),
+        Err(why) => return failure("os-error", why),
+    };
+    let would_ask = steps.iter().any(|s| s["needsApproval"] == true);
+    let card = review::build_card(&batch, &kinds, &binding, 0, lang, desk.approval_timeout_ms);
+    if desk.dry_run_ask_card && ctx.host_control && !ctx.terminal {
+        match ask_input_approval(ctx, card, lang).await {
+            CardWait::Aborted => return DesktopRun::Aborted,
+            CardWait::Answered(answer) if review::decide(&answer) => {}
+            _ => return failure("denied", "Dry-run: the user did not approve the preview card. Nothing was sent.".into()),
+        }
+    } else if ctx.host_control && !ctx.terminal {
+        // 화면 전용 미리보기 — 입력할 글이 들어 있으므로 표준 출력이 기록이 되는 터미널·비대화형에는 내지 않는다.
+        let mut preview = review::card_event(&card, lang);
+        ctx.renderer.event(&json!({
+            "type": "desktop-dry-run-preview",
+            "desktop": preview["desktop"].take(),
+            "wouldNeedApproval": would_ask,
+        }));
+    }
+    state.last_dry_run = Some(fingerprint);
+    let blocked = steps.iter().find(|s| !s["blockedBy"].is_null()).map(|s| (s["index"].clone(), s["blockedBy"].clone()));
+    let mut result = json!({
+        "ok": blocked.is_none(),
+        "dryRun": true,
+        "ran": 0,
+        "simulated": of,
+        "of": of,
+        "screenChanged": false,
+        "wouldNeedApproval": would_ask,
+        "wouldSkipCardInAuto": would_ask && ctx.settings.mode.grants_all_permissions(),
+        "steps": steps,
+        "note": "Dry-run: planned and checked only. No input was sent and the screen did not change. Do not repeat this batch; tell the user the plan.",
+    });
+    let message = match &blocked {
+        Some((index, why)) => {
+            result["firstBlockedStep"] = index.clone();
+            result["stopped"] = why.clone();
+            format!("Dry-run: a real run would be blocked at step {index}. Nothing was sent.")
+        }
+        None => format!("Dry-run: {of} step(s) planned, nothing was sent."),
+    };
+    DesktopRun::Done(match blocked {
+        Some(_) => tools::ToolOutcome::err(message, result),
+        None => tools::ToolOutcome::ok(message, result),
+    })
+}
+
 /// `desktop_act` — 검증 → 승인 → 입력 → 결과. `exposed` 가 꺼져 있으면 아무것도 하지 않는다.
 ///
 /// 입력 승인은 `--yes`·`dangerFullAccess`·`allowForRun`·신뢰 규칙으로 건너뛰지 않는다(ASK-3, 설계서 §7.2).
@@ -8046,7 +8152,11 @@ async fn desktop_act_inner(
     if *ctx.cancel_rx.borrow() {
         return DesktopRun::Aborted;
     }
-    if !state.session_started {
+    // Dry-run 은 설정 · 도구 인자 · 슬래시 명령 가운데 하나만 켜도 적용된다 — 모델 인자로 끌 수는 없다(결정 R-1).
+    let dry_run = desk.execution_mode == crate::desktop::ExecutionMode::DryRun
+        || state.force_dry_run
+        || input["dry_run"].as_bool() == Some(true);
+    if !dry_run && !state.session_started {
         state.session_started = true;
         ctx.renderer.event(&json!({ "type": "desktop-session", "active": true }));
     }
@@ -8083,6 +8193,10 @@ async fn desktop_act_inner(
         Ok(Err(e)) => return DesktopRun::Done(desktop_act_failure("os-error", format!("Desktop input is unavailable: {e}"))),
         Err(why) => return DesktopRun::Done(desktop_act_failure("os-error", why)),
     };
+    if dry_run {
+        let driver: Arc<dyn DesktopDriver> = Arc::new(crate::desktop::driver::DryRunDriver(driver));
+        return desktop_dry_run(ctx, state, &desk, batch, driver, input).await;
+    }
     // 긴급 중단 감시 — 볼 수 없으면 아무것도 보내지 않는다(결정 E-4). 비상 정지 뒤에 늦게 온 호출은 거절한다(STOP-3).
     let bus = match &state.monitor {
         Some(monitor) => monitor.bus.clone(),
@@ -8160,32 +8274,10 @@ async fn desktop_act_inner(
         let asked = !ctx.settings.mode.grants_all_permissions()
             && review::batch_needs_review(&pairs, desk.ask_before);
         if asked {
-            #[allow(unused_mut)]
-            let mut card = review::build_card(&batch, &kinds, &binding, from, lang, desk.approval_timeout_ms);
-            // 시험이 응답을 미리 써 둘 수 있게 카드 id 를 고정한다.
-            #[cfg(test)]
-            if let Some(id) = FORCED_CARD_ID.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                card.request_id = id;
-            }
-            ctx.renderer.event(&review::card_event(&card, lang));
-            let answer = await_card_answer(
-                ctx.control_file,
-                &card.request_id,
-                Duration::from_millis(desk.approval_timeout_ms),
-                ctx.queue,
-                ctx.cancel_tx,
-            )
-            .await;
-            let result = |renderer: &mut WebviewRenderer, approved: bool| {
-                renderer.event(&json!({ "type": "permission-result", "requestId": card.request_id, "approved": approved }));
-            };
-            match answer {
-                CardWait::Aborted => {
-                    result(ctx.renderer, false);
-                    return DesktopRun::Aborted;
-                }
+            let card = review::build_card(&batch, &kinds, &binding, from, lang, desk.approval_timeout_ms);
+            match ask_input_approval(ctx, card, lang).await {
+                CardWait::Aborted => return DesktopRun::Aborted,
                 CardWait::TimedOut => {
-                    result(ctx.renderer, false);
                     let secs = desk.approval_timeout_ms / 1000;
                     return DesktopRun::Done(tools::ToolOutcome::err(
                         format!("No answer within {secs} seconds, so nothing was sent."),
@@ -8200,9 +8292,7 @@ async fn desktop_act_inner(
                     ));
                 }
                 CardWait::Answered(answer) => {
-                    let approved = review::decide(&answer);
-                    result(ctx.renderer, approved);
-                    if !approved {
+                    if !review::decide(&answer) {
                         let mut detail = "The user declined. Nothing was sent.".to_string();
                         if let Some(note) = answer.reason.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
                             let note: String = note.chars().take(500).collect();
@@ -15309,6 +15399,51 @@ mod desktop_tool_tests {
     const CLICK_TYPE: &str = r#"{"steps":[
         {"action":"click","x":500,"y":500,"effect":"none"},
         {"action":"type","text":"secret-text","effect":"none"}]}"#;
+
+    #[tokio::test]
+    async fn dry_run_setting_plans_everything_and_sends_nothing_even_in_auto() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = hook_env(&mut fx, r#""hook":[]"#);
+        fx.settings.raw["desktop"]["executionMode"] = json!("dry-run");
+        let input: Value = serde_json::from_str(CLICK_TYPE).unwrap();
+        let mut state = crate::desktop::RunState::default();
+        let outcome = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
+        assert!(outcome.ok, "{}", outcome.message);
+        assert_eq!(outcome.result["dryRun"], true);
+        assert_eq!(outcome.result["ran"], 0);
+        assert_eq!(outcome.result["simulated"], 2);
+        assert_eq!(outcome.result["wouldNeedApproval"], true, "{}", outcome.result);
+        assert_eq!(outcome.result["wouldSkipCardInAuto"], true);
+        assert_eq!(outcome.result["steps"][1]["events"][0]["chars"], 11);
+        assert!(!outcome.result.to_string().contains("secret-text"), "입력할 글은 결과에 없다");
+        assert!(env.input_ops().is_empty(), "아무것도 보내지 않는다: {:?}", env.input_ops());
+        assert!(state.monitor.is_none() && !state.session_started);
+        let again = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
+        assert_eq!(again.result["stopped"], "dry-run-loop");
+        state.start_prompt();
+        let next = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
+        assert_eq!(next.result["dryRun"], true, "새 지시에서는 다시 시뮬레이션한다");
+        assert!(next.ok);
+    }
+
+    #[tokio::test]
+    async fn the_dry_run_argument_and_slash_flag_send_nothing_and_cannot_be_turned_off() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = hook_env(&mut fx, r#""hook":[]"#);
+        let mut input: Value = serde_json::from_str(CLICK_TYPE).unwrap();
+        input["dry_run"] = json!(true);
+        let mut state = crate::desktop::RunState::default();
+        let outcome = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
+        assert_eq!(outcome.result["dryRun"], true);
+        input["dry_run"] = json!(false);
+        state.start_prompt();
+        state.force_dry_run = true;
+        let forced = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
+        assert_eq!(forced.result["dryRun"], true, "인자로는 끌 수 없다");
+        assert!(env.input_ops().is_empty(), "{:?}", env.input_ops());
+    }
 
     #[tokio::test]
     async fn desktop_act_is_denied_while_not_exposed() {

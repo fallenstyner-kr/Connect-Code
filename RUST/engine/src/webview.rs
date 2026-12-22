@@ -305,6 +305,14 @@ impl WebviewRenderer {
             "desktop-emergency-stop" => {
                 self.write(json!({ "type": "desktopEmergencyStop", "hooksLost": event["hooksLost"].as_bool().unwrap_or(false) }));
             }
+            // P4-9: Dry-run 미리보기 — 화면에만 그린다(누를 것이 없다).
+            "desktop-dry-run-preview" => {
+                self.write(json!({
+                    "type": "desktopDryRunPreview",
+                    "desktop": event["desktop"].clone(),
+                    "wouldNeedApproval": event["wouldNeedApproval"].as_bool().unwrap_or(false),
+                }));
+            }
             "permission-result" => {
                 let request_id = event["requestId"].as_str().unwrap_or("").to_string();
                 let decision = if event["approved"].as_bool().unwrap_or(false) {

@@ -78,6 +78,9 @@
       ".connect-enh-run-chip.is-running{display:inline-flex}" +
       ".connect-enh-desktop-chip{display:none;align-items:center;height:28px;padding:0 10px;border-radius:14px;font-size:12px;font-weight:600;color:#7c2d12;background:#fed7aa;border:1px solid #fb923c}" +
       ".connect-enh-desktop-chip.is-active{display:inline-flex}" +
+      ".cc-desktop-dryrun{margin:6px 10px;padding:8px 12px;border:1px dashed #60a5fa;border-radius:8px}" +
+      ".cc-desktop-dryrun-badge{font-size:12px;font-weight:700;color:#2563eb;margin-bottom:4px}" +
+      ".cc-desktop-dryrun-note{font-size:12px;opacity:.85;margin-top:4px}" +
       ".connect-enh-emergency{margin:6px 10px;padding:8px 12px;border-radius:8px;font-size:12px;font-weight:600;color:#fff;background:#b91c1c;cursor:pointer}" +
       ".cc-desktop-card{margin:8px 0;padding:8px 10px;border:1px solid var(--vscode-focusBorder,#fb923c);border-radius:6px}" +
       ".cc-desktop-window{font-weight:600;margin-bottom:6px;word-break:break-all}" +
@@ -4223,6 +4226,8 @@
           syncEmptyModelPlaceholder();
         } else if (obj && obj.type === "desktopSession") {
           setDesktopSession(Boolean(obj.active));
+        } else if (obj && obj.type === "desktopDryRunPreview") {
+          showDryRunPreview(obj);
         } else if (obj && obj.type === "desktopEmergencyStop") {
           showEmergencyBanner(Boolean(obj.hooksLost));
         } else if (obj && obj.type === "permissionRequest" && obj.request && obj.request.requestId) {
@@ -4277,8 +4282,52 @@
     if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
   }
 
+  // 대상 창 · 단계 목록 · 미리보기 — 승인 카드와 Dry-run 미리보기가 같이 쓴다. 모든 글자는 textContent 로만 넣는다.
+  function desktopPlanBox(desk) {
+    var box = el("div", { class: "cc-desktop-card" });
+    var win = desk.window || {};
+    var winText = String(win.title || "") + (win.exe ? " (" + String(win.exe) + ")" : "");
+    box.appendChild(el("div", { class: "cc-desktop-window" }, (ko ? "대상 창: " : "Target window: ") + (winText || (ko ? "없음" : "none"))));
+    if (Array.isArray(desk.why) && desk.why.length) {
+      var why = el("div", { class: "cc-desktop-why", role: "note" });
+      desk.why.forEach(function (w) { why.appendChild(el("span", { class: "cc-desktop-chip" }, String(w))); });
+      box.appendChild(why);
+    }
+    var list = el("ol", { class: "cc-desktop-steps" });
+    (Array.isArray(desk.steps) ? desk.steps : []).forEach(function (st) {
+      var li = el("li", { value: String(Number(st.index) || 0) });
+      li.appendChild(el("strong", {}, String(st.label || "")));
+      // 입력할 글은 줄바꿈을 유지해 그대로 보인다 — `<pre>` 에 textContent 로만.
+      li.appendChild(el("pre", { class: "cc-desktop-detail" }, String(st.detail || "")));
+      if (st.kind) li.classList.add("is-risky");
+      list.appendChild(li);
+    });
+    box.appendChild(list);
+    // 미리보기는 엔진이 만든 PNG 데이터 주소만 받는다.
+    if (typeof desk.preview === "string" && desk.preview.indexOf("data:image/png;base64,") === 0) {
+      var img = el("img", { class: "cc-desktop-preview", alt: ko ? "누를 위치 주변 미리보기" : "Preview around the click point" });
+      img.src = desk.preview;
+      box.appendChild(img);
+    }
+    return box;
+  }
+
+  // Dry-run 미리보기(P4-9) — 누를 것이 없는 읽기 전용 카드.
+  function showDryRunPreview(obj) {
+    var chat = document.getElementById("chat");
+    if (!chat) return;
+    var card = el("div", { class: "cc-desktop-dryrun", role: "group", "aria-label": ko ? "Dry-run 미리보기" : "Dry-run preview" });
+    card.appendChild(el("div", { class: "cc-desktop-dryrun-badge" }, ko ? "Dry-run · 입력을 보내지 않았습니다" : "Dry-run · nothing was sent"));
+    card.appendChild(desktopPlanBox((obj && obj.desktop) || {}));
+    if (obj && obj.wouldNeedApproval) {
+      card.appendChild(el("div", { class: "cc-desktop-dryrun-note" }, ko ? "실제 모드였다면 승인이 필요합니다." : "A real run would ask for approval."));
+    }
+    chat.appendChild(card);
+    chat.scrollTop = chat.scrollHeight;
+  }
+
   // 데스크톱 입력 승인 카드 — 공용 카드(JSON 덤프)를 단계 목록·대상 창·미리보기로 바꾼다.
-  // 모든 글자는 textContent 로만 넣는다(창 제목·입력 글자는 신뢰할 수 없는 문자열이다). innerHTML 은 쓰지 않는다.
+  // 모든 글자는 textContent 로만 넣는다(창 제목·입력 글자는 신뢰할 수 없는 문자열이다). HTML 로 해석하지 않는다.
   function enhanceDesktopPermissionCard(request) {
     var rid = String((request && request.requestId) || "");
     var desk = (request && request.desktop) || {};
@@ -4365,31 +4414,7 @@
       if (dump) dump.style.display = "none";
       Array.prototype.forEach.call(card.querySelectorAll(".allow-run, .allow-always, .permission-scope"), function (n) { n.remove(); });
 
-      var box = el("div", { class: "cc-desktop-card" });
-      var win = desk.window || {};
-      var winText = String(win.title || "") + (win.exe ? " (" + String(win.exe) + ")" : "");
-      box.appendChild(el("div", { class: "cc-desktop-window" }, (ko ? "대상 창: " : "Target window: ") + (winText || (ko ? "없음" : "none"))));
-      if (Array.isArray(desk.why) && desk.why.length) {
-        var why = el("div", { class: "cc-desktop-why", role: "note" });
-        desk.why.forEach(function (w) { why.appendChild(el("span", { class: "cc-desktop-chip" }, String(w))); });
-        box.appendChild(why);
-      }
-      var list = el("ol", { class: "cc-desktop-steps" });
-      (Array.isArray(desk.steps) ? desk.steps : []).forEach(function (st) {
-        var li = el("li", { value: String(Number(st.index) || 0) });
-        li.appendChild(el("strong", {}, String(st.label || "")));
-        // 입력할 글은 줄바꿈을 유지해 그대로 보인다 — `<pre>` 에 textContent 로만.
-        li.appendChild(el("pre", { class: "cc-desktop-detail" }, String(st.detail || "")));
-        if (st.kind) li.classList.add("is-risky");
-        list.appendChild(li);
-      });
-      box.appendChild(list);
-      // 미리보기는 엔진이 만든 PNG 데이터 주소만 받는다.
-      if (typeof desk.preview === "string" && desk.preview.indexOf("data:image/png;base64,") === 0) {
-        var img = el("img", { class: "cc-desktop-preview", alt: ko ? "누를 위치 주변 미리보기" : "Preview around the click point" });
-        img.src = desk.preview;
-        box.appendChild(img);
-      }
+      var box = desktopPlanBox(desk);
       var note = card.querySelector(".permission-note");
       if (note) card.insertBefore(box, note); else card.appendChild(box);
 

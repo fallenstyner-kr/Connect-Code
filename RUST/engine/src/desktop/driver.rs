@@ -70,6 +70,84 @@ pub enum DesktopError {
     /// 컨트롤을 다시 찾을 수 없다(사라졌거나 다른 것으로 바뀜) — 상태 확인(P3)이 쓴다.
     #[error("the control is gone")]
     ControlGone,
+    #[error("dry run: input is blocked")]
+    DryRunBlocked,
+}
+
+/// 읽기만 안쪽 드라이버에 맡기고 모든 입력·실행을 거절한다(P4-9). Dry-run 경로에는 이 드라이버만 넘어간다 —
+/// 새 코드가 실수로 `click` 을 불러도 OS 에 닿지 않는다.
+pub struct DryRunDriver(pub std::sync::Arc<dyn DesktopDriver>);
+
+impl DesktopDriver for DryRunDriver {
+    fn display(&self) -> Result<Display, DesktopError> {
+        self.0.display()
+    }
+    fn capture(&self, region: Option<Rect>) -> Result<Frame, DesktopError> {
+        self.0.capture(region)
+    }
+    fn cursor(&self) -> Result<Point, DesktopError> {
+        self.0.cursor()
+    }
+    fn foreground(&self) -> Option<WindowRef> {
+        self.0.foreground()
+    }
+    fn focused_control(&self, window: &WindowRef) -> Option<FocusRef> {
+        self.0.focused_control(window)
+    }
+    fn window_at(&self, p: Point) -> Option<WindowRef> {
+        self.0.window_at(p)
+    }
+    fn integrity(&self, window: &WindowRef) -> Integrity {
+        self.0.integrity(window)
+    }
+    fn is_own_window(&self, window: &WindowRef) -> bool {
+        self.0.is_own_window(window)
+    }
+    fn own_window_rects(&self) -> Vec<Rect> {
+        self.0.own_window_rects()
+    }
+    fn input_state(&self) -> InputState {
+        self.0.input_state()
+    }
+    fn control_at(&self, p: Point, expect_window: &WindowRef) -> Option<Control> {
+        self.0.control_at(p, expect_window)
+    }
+    fn focused_field(&self, window: &WindowRef) -> Option<FieldRef> {
+        self.0.focused_field(window)
+    }
+    fn control_state(&self, control: &Control, window: &WindowRef) -> Result<Option<bool>, DesktopError> {
+        self.0.control_state(control, window)
+    }
+    fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+        self.0.monitors()
+    }
+    fn move_to(&self, _: Point) -> Result<(), DesktopError> {
+        Err(DesktopError::DryRunBlocked)
+    }
+    fn click(&self, _: Button, _: u8) -> Result<(), DesktopError> {
+        Err(DesktopError::DryRunBlocked)
+    }
+    fn wheel(&self, _: i32) -> Result<(), DesktopError> {
+        Err(DesktopError::DryRunBlocked)
+    }
+    fn key_down(&self, _: Key) -> Result<(), DesktopError> {
+        Err(DesktopError::DryRunBlocked)
+    }
+    fn key_up(&self, _: Key) -> Result<(), DesktopError> {
+        Err(DesktopError::DryRunBlocked)
+    }
+    fn type_char(&self, _: &TypeUnit) -> Result<(), DesktopError> {
+        Err(DesktopError::DryRunBlocked)
+    }
+    fn open(&self, _: KnownApp) -> Result<OpenResult, DesktopError> {
+        Err(DesktopError::DryRunBlocked)
+    }
+    fn pause(&self, ms: u64) {
+        self.0.pause(ms)
+    }
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
 }
 
 /// 최상위 창. `exe` 는 파일 이름만 — 전체 경로(사용자 폴더)는 들고 다니지 않는다.
