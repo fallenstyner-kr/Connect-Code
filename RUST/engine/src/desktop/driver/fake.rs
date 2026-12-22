@@ -173,6 +173,9 @@ pub struct FakeScript {
     /// UI Automation 실행이 대상 창을 앞으로 가져오는가(P4-8).
     #[serde(default)]
     pub invoke_takes_focus: bool,
+    /// UI Automation 스레드가 앞 요청으로 바빠 누르기를 보내지 못한다(plan/45 F-08).
+    #[serde(default)]
+    pub invoke_busy: bool,
     #[serde(default)]
     pub foreground: Vec<FakeTimed>,
     #[serde(default)]
@@ -667,6 +670,9 @@ impl DesktopDriver for FakeDriver {
     }
 
     fn bg_invoke(&self, window: &WindowRef, p: Point) -> Invoked {
+        if self.script.invoke_busy {
+            return Invoked::NotSent;
+        }
         match self.control_at(p, window) {
             Some(control) => {
                 self.record(FakeCall::Invoke { id: control.id });

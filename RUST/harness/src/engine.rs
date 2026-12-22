@@ -1,6 +1,7 @@
 //! 자식 엔진 — 시작, 출력 전달, 종료 대기, 정리.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,6 +12,23 @@ use serde_json::Value;
 use tao::event_loop::EventLoopProxy;
 
 use crate::webview::{flush, js_literal, lock, Cmd};
+
+/// 자식 엔진이 쓰는 데이터 폴더(임시, 하네스 프로세스마다 하나).
+pub fn data_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("connect-harness-data-{}", std::process::id()))
+}
+
+/// 자식 엔진을 사용자의 데이터 폴더에서 떼어 놓는다. 그대로 두면 사용자의 훅과 하위 에이전트가 함께 돌아
+/// (하네스 지시가 사용자의 서버로 나간다) 결과가 달라지고, 실행 기록이 사용자 폴더에 쌓인다.
+/// `APPDATA` 는 예전 위치의 `agents_config.json`, `CONNECT_CLAUDE_HOME` 은 `~/.claude` 를 가린다.
+pub fn isolate(command: &mut Command) {
+    let root = data_dir();
+    command
+        .env("CONNECT_CODE_DATA_DIR", &root)
+        .env("CONNECT_CODE_LOG_DIR", root.join("logs"))
+        .env("CONNECT_CLAUDE_HOME", root.join("claude-home"))
+        .env("APPDATA", root.join("appdata"));
+}
 
 /// 살아 있는 자식 엔진 pid — 감시·패닉 종료가 `Drop` 없이 끝나도 고아 프로세스를 남기지 않게 한다.
 static LIVE_CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -285,6 +303,19 @@ pub fn decision_flags(decision: &str) -> (bool, bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_engines_are_kept_out_of_the_user_data_folder() {
+        let mut command = Command::new("unused");
+        isolate(&mut command);
+        let envs: std::collections::HashMap<_, _> = command.get_envs().collect();
+        for key in ["CONNECT_CODE_DATA_DIR", "CONNECT_CODE_LOG_DIR", "CONNECT_CLAUDE_HOME", "APPDATA"] {
+            let value = envs.get(std::ffi::OsStr::new(key)).copied().flatten().expect(key);
+            let path = std::path::Path::new(value);
+            assert!(path.is_absolute() && path.starts_with(data_dir()), "{key}={path:?}");
+        }
+        assert!(data_dir().starts_with(std::env::temp_dir()));
+    }
 
     #[test]
     fn fire_counter_never_goes_below_zero() {

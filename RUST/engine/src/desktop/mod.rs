@@ -243,6 +243,17 @@ impl ActUnavailable {
             ActUnavailable::NoHostControl => "Desktop input needs someone to approve it, and this run cannot ask.",
         }
     }
+
+    /// 사용자에게 보이는 한 줄 — UI 언어를 따른다(`/numbers`·`/click`).
+    pub fn label(self) -> String {
+        match self {
+            ActUnavailable::NoDesktopHost => crate::i18n::tr("데스크톱 앱 전용", "desktop app only"),
+            ActUnavailable::Bridge => crate::i18n::tr("IDE 브리지에서는 입력할 수 없음", "no input in an IDE bridge"),
+            ActUnavailable::Terminal => crate::i18n::tr("터미널에서는 입력할 수 없음", "no input in the terminal"),
+            ActUnavailable::ReadOnlyOrPlan => crate::i18n::tr("계획·읽기 전용 모드", "plan or read-only mode"),
+            ActUnavailable::NoHostControl => crate::i18n::tr("승인할 사람이 없는 실행", "nobody can approve in this run"),
+        }
+    }
 }
 
 /// `desktop_act` 를 이번 요청에 노출할지 — 화면 사용 조건(`availability`)을 통과한 뒤에 본다. 처음 걸리는 사유를 돌려준다.
@@ -441,6 +452,8 @@ pub enum Stop {
     SecretField,
     /// 연결한 앱이 끝났거나 창이 다른 프로세스의 것이 됐다 — 연결을 끊는다.
     TargetGone,
+    /// 백그라운드(P4-8): 앱이 앞의 동작을 아직 처리 중이라 보내지 않았다.
+    Busy,
     /// `SendInput` 실패 등 — 영어 사유.
     Os(String),
 }
@@ -464,6 +477,7 @@ impl Stop {
             Stop::OffTargetWindow => "off-target-window",
             Stop::SecretField => "secret-field",
             Stop::TargetGone => "target-gone",
+            Stop::Busy => "busy",
             Stop::Os(_) => "os-error",
         }
     }

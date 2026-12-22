@@ -361,10 +361,12 @@ fn escalated_output_limit(base: u32, explicit: bool, adaptive: bool) -> Option<u
     (doubled > base).then_some(doubled)
 }
 
-/// 서버가 지금 바빠서 거절한 오류(429 · 503 · 529 · overloaded).
+/// 서버가 지금 바빠서 거절한 오류(429 · 503 · 529 · overloaded). 상태 코드는 `provider `·`http `·`status `
+/// 뒤의 것만 본다(`recovery.rs` 와 같다) — 문장 속 숫자(`15429 tokens`)는 상태가 아니다.
 fn is_overload_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("overloaded") || lower.contains("rate limit") || ["429", "503", "529"].iter().any(|code| lower.contains(&format!("http {code}")) || lower.contains(&format!("{code} ")))
+    let status = |code: &str| ["provider ", "http ", "status "].iter().any(|prefix| lower.contains(&format!("{prefix}{code}")));
+    lower.contains("overloaded") || lower.contains("rate limit") || ["429", "503", "529"].iter().any(|code| status(code))
 }
 
 /// plan2 P2-9 — 이어 온 대화에서 이미 쓴(또는 `tool_search` 로 찾은) 도구 이름. 다시 찾는 턴을 아낀다.
@@ -938,6 +940,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     }
 
     'daemon_session: loop {
+    // 대체 모델로 바꿨으면 원래 모델 — 그 지시에만 쓴다(provider 는 상주 엔진에서 계속 쓴다). 되돌리는 곳은
+    // 둘: 다음 지시 시작, 그리고 `'outer` 를 중간에 나온 경우까지 거치는 실행 기록 뒤.
+    let mut fallback_from: Option<String> = None;
     // 종료 요청이 와 있으면 대기열의 다음 지시를 시작하지 않는다 — 지금 답은 마치고 유휴 루프에서
     // 끝난다 (37차 QA BUG-1210-003).
     'outer: while let Some((prompt, prompt_ids)) = if session_start_aborted {
@@ -953,6 +958,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         next_prompt(&mut queue)
     } {
         stop_reason = "completed".to_string();
+        if let Some(model) = fallback_from.take() {
+            provider.set_model(&model);
+        }
         if ids_aware {
             renderer.set_turn_prompt_ids(Some(prompt_ids));
         }
@@ -1132,6 +1140,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 let mut lines = vec![crate::i18n::tr("사용 가능한 슬래시 명령어:", "Available slash commands:")];
                 for c in &reg.commands {
                     lines.push(format!("  {} — {}", c.name, c.description));
+                }
+                for (name, description) in crate::slash::DIRECT_COMMANDS {
+                    lines.push(format!("  {name} — {description}"));
                 }
                 let msg = lines.join("\n");
                 renderer.command_reply(&msg, false);
@@ -1436,6 +1447,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     .commands
                     .iter()
                     .map(|c| c.name)
+                    .chain(crate::slash::DIRECT_COMMANDS.iter().map(|(name, _)| *name))
                     .collect();
                 let list = valid_cmds.join(", ");
                 let msg = crate::i18n::tr(
@@ -2047,7 +2059,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let mut verify_retries = 0u32;
         let mut tool_loop_recoveries = 0u32;
         let mut overload_streak = 0u32;
-        let mut fallback_used = false;
+        // 앞 지시가 실패로 끝났어도 그 재시도 방식(새 연결·스트리밍 없음)은 넘기지 않는다(plan/45 F-07).
+        provider.prepare_retry("");
         let mut invalid_args_recoveries = 0u32;
         let mut no_progress_attempts = 0usize;
         let mut last_auto_text = String::new();
@@ -2824,8 +2837,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         // plan2 P2-34: 같은 모델이 과부하로 3번 연속 실패하면 `runtime.fallbackModel` 로 바꾼다(실행당 1회).
                         overload_streak = if is_overload_error(&msg) { overload_streak + 1 } else { 0 };
                         let fallback = settings.raw_str("runtime.fallbackModel").map(|m| m.trim().to_string()).filter(|m| !m.is_empty() && m != provider.model());
-                        if let Some(fallback) = fallback.filter(|_| overload_streak >= 3 && !fallback_used) {
-                            fallback_used = true;
+                        if let Some(fallback) = fallback.filter(|_| overload_streak >= 3 && fallback_from.is_none()) {
+                            fallback_from = Some(provider.model().to_string());
                             renderer.discard_attempt();
                             renderer.event(&json!({
                                 "type": "userMessage",
@@ -3197,7 +3210,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
 
                 if let Some(budget) = token_budget.filter(|_| can_continue) {
-                    let used = usage_output.saturating_add(turn.output_tokens).saturating_sub(budget_output_start);
+                    let used = usage_output.saturating_sub(budget_output_start);
                     let delta = used.saturating_sub(budget_last_used);
                     if crate::p11_runtime::token_budget_continues(budget, used, budget_checks, delta, budget_last_delta) {
                         match drain_control(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await {
@@ -5878,6 +5891,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         Some(run_elapsed_ms),
         tokens_per_sec,
     );
+    // 위의 사용량·이력은 실제로 답한 모델로 남긴 뒤에 되돌린다.
+    if let Some(model) = fallback_from.take() {
+        provider.set_model(&model);
+    }
     run_history.record_cache_metrics(
         &run_id,
         usage_cached_input_tokens,
@@ -8197,11 +8214,16 @@ async fn desktop_numbers(
     if command == Command::Usage {
         return tr("사용법: /numbers · /numbers off · /click <번호>", "Usage: /numbers · /numbers off · /click <number>");
     }
+    let unavailable = |why: String| tr(&format!("화면 제어를 쓸 수 없습니다: {why}"), &format!("Desktop control is not available: {why}"));
     if let Err(why) = crate::desktop::execution_allowed(ctx.settings) {
-        return why.message().to_string();
+        // 꺼져 있을 때는 어디서 켜는지 함께 알린다.
+        return match why {
+            crate::desktop::Unavailable::Disabled => tr("화면 제어가 설정에서 꺼져 있습니다(desktop.enabled).", "Desktop control is turned off in settings (desktop.enabled)."),
+            other => unavailable(other.label()),
+        };
     }
     if let Err(why) = crate::desktop::act_availability(ctx.settings, ctx.terminal, ctx.host_control) {
-        return why.message().to_string();
+        return unavailable(why.label());
     }
     match command {
         Command::Usage => unreachable!("위에서 처리했다"),
@@ -8263,9 +8285,24 @@ async fn desktop_numbers(
                     tr(&format!("Dry-run: {number}번을 누르지 않았습니다."), &format!("Dry run: number {number} was not clicked."))
                 }
                 DesktopRun::Done(outcome) if outcome.ok => tr(&format!("{number}번을 눌렀습니다."), &format!("Clicked number {number}.")),
-                DesktopRun::Done(outcome) => outcome.message,
+                DesktopRun::Done(outcome) => number_click_failure(number, &outcome),
             }
         }
+    }
+}
+
+/// 끝내지 못한 누르기를 사용자에게 할 말로 — 도구 결과의 영어 설명은 모델용이다.
+fn number_click_failure(number: impl std::fmt::Display, outcome: &tools::ToolOutcome) -> String {
+    let tr = |ko: &str, en: &str| crate::i18n::tr(ko, en);
+    match outcome.result["stopped"].as_str() {
+        Some("denied") => tr(&format!("승인하지 않아 {number}번을 누르지 않았습니다."), &format!("Not approved, so number {number} was not clicked.")),
+        // 보낸 뒤의 확인 실패다 — "누르지 않았다"고 말하면 안 된다.
+        Some("uncertain") => tr(&format!("{number}번을 눌렀지만 바뀐 것을 확인하지 못했습니다. 화면을 확인하세요."), &format!("Number {number} was clicked, but no change was confirmed. Check the screen.")),
+        Some("target-changed" | "display-changed") => tr("화면이 바뀌어 누르지 않았습니다. /numbers 를 다시 입력하세요.", "The screen changed, so nothing was clicked. Type /numbers again."),
+        Some("elevated-window") => tr("이 창은 조작할 수 없습니다(관리자 권한으로 실행 중).", "This window cannot be controlled (it runs as administrator)."),
+        Some("cancelled" | "emergency-stop") => tr("중지했습니다.", "Stopped."),
+        Some(code) => tr(&format!("{number}번 누르기를 끝내지 못했습니다({code}). 화면을 확인하세요."), &format!("Clicking number {number} did not finish ({code}). Check the screen.")),
+        None => tr(&format!("{number}번을 누르지 못했습니다: {}", outcome.message), &format!("Number {number} was not clicked: {}", outcome.message)),
     }
 }
 
@@ -8758,6 +8795,8 @@ fn run_background(
                     give_back();
                     return report(i, Some(Stop::Uncertain));
                 }
+                // 창 메시지로 대신 누르지 않는다 — 앞 요청이 뒤늦게 눌리면 두 번이 된다(plan/45 F-08).
+                Invoked::NotSent => return report(i, Some(Stop::Busy)),
                 Invoked::Unsupported => {}
             }
         }
@@ -9023,6 +9062,8 @@ async fn ask_screen_card_with(
         "input": {},
         "critical": false,
         "cannotRemember": true,
+        // 승인은 이번 실행 동안 유지된다 — 화면이 "한 번 허용" 대신 그렇게 적는다.
+        "runScoped": true,
         "timeoutMs": wait.as_millis() as u64,
     }));
     let result = |renderer: &mut WebviewRenderer, approved: bool| {
@@ -14166,6 +14207,127 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// plan/45 F-02: 과부하로 바꾼 대체 모델은 그 지시에만 쓴다 — 다음 지시는 원래 모델이다.
+    #[tokio::test]
+    async fn the_fallback_model_is_used_for_that_prompt_only() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let busy = || vec![PacedStep::Send("data: {\"error\":{\"message\":\"Overloaded\"}}\n\n".into())];
+        let queued = r#"{"prompts":[{"text":"Second","mode":"queue"}]}"#;
+        let (base_url, reqs) = spawn_paced_sse_server(vec![
+            busy(),
+            busy(),
+            busy(),
+            vec![PacedStep::Write(dir.join("control.json"), queued.into()), PacedStep::Send(sse_text_turn("first done.", "stop"))],
+            vec![PacedStep::Send(sse_text_turn("second done.", "stop"))],
+        ])
+        .await;
+        let args = make_test_args(&dir, "First", &base_url, json!({ "runtime": { "fallbackModel": "backup-model" } }));
+        run_command(&args).await.unwrap();
+
+        let models: Vec<String> = reqs.lock().await.iter().map(|r| r["model"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(models, ["mock-gpt", "mock-gpt", "mock-gpt", "backup-model", "mock-gpt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 상주 엔진에서 첫 지시가 끝나길 기다려 "Second" 를 넣고 종료한다. 첫 지시가 보낸 요청 수를 돌려준다.
+    async fn run_two_daemon_prompts(
+        args: &crate::args::CliArgs,
+        ctl_path: &std::path::Path,
+        reqs: &std::sync::Arc<tokio::sync::Mutex<Vec<Value>>>,
+        at_least: usize,
+    ) -> usize {
+        let (ctl, seen) = (ctl_path.to_path_buf(), reqs.clone());
+        let driver = tokio::spawn(async move {
+            // 요청이 3초 동안 늘지 않으면 앞 지시가 끝난 것이다(재시도 간격보다 길다).
+            let quiet = |seen: std::sync::Arc<tokio::sync::Mutex<Vec<Value>>>, at_least: usize| async move {
+                let (mut last, mut still) = (0usize, 0u32);
+                while still < 30 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let now = seen.lock().await.len();
+                    still = if now >= at_least && now == last { still + 1 } else { 0 };
+                    last = now;
+                }
+                last
+            };
+            let first = quiet(seen.clone(), at_least).await;
+            std::fs::write(&ctl, r#"{"prompts":["Second"]}"#).unwrap();
+            quiet(seen.clone(), first + 1).await;
+            std::fs::write(&ctl, r#"{"shutdown":true}"#).unwrap();
+            first
+        });
+        tokio::time::timeout(Duration::from_secs(90), run_command(args)).await.expect("daemon ends").unwrap();
+        driver.await.unwrap()
+    }
+
+    /// plan/45 F-07: 스트림이 끊겨 끝난 지시의 "스트리밍 없이" 재시도 방식은 다음 지시에 남지 않는다.
+    #[tokio::test]
+    async fn a_failed_run_does_not_leave_the_next_prompt_without_streaming() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-plain-reset-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cut = || vec![PacedStep::Send("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}\n\n".into())];
+        let (base_url, reqs) = spawn_paced_sse_server((0..12).map(|_| cut()).collect()).await;
+        let ctl_path = dir.join("ctl.json");
+        let mut args = make_test_args(&dir, "First", &base_url, json!({}));
+        args.daemon = true;
+        args.control_file = Some(ctl_path.clone());
+        let first = run_two_daemon_prompts(&args, &ctl_path, &reqs, 2).await;
+
+        let streams: Vec<bool> = reqs.lock().await.iter().map(|r| r["stream"].as_bool().unwrap_or(false)).collect();
+        assert!(streams[..first].contains(&false), "첫 지시는 스트리밍 없이 다시 시도했어야 한다: {streams:?}");
+        assert!(streams[first], "{streams:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/45 F-02: 대체 모델까지 실패해 지시가 중간에 끝나도, 상주 엔진의 다음 지시는 원래 모델이다.
+    #[tokio::test]
+    async fn a_failed_run_on_the_fallback_model_does_not_keep_it() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-fallback-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = |message: &str| vec![PacedStep::Send(format!("data: {{\"error\":{{\"message\":\"{message}\"}}}}\n\n"))];
+        let (base_url, reqs) = spawn_paced_sse_server(vec![
+            error("Overloaded"),
+            error("Overloaded"),
+            error("Overloaded"),
+            error("provider 401: invalid api key"),
+        ])
+        .await;
+        let ctl_path = dir.join("ctl.json");
+        let mut args = make_test_args(&dir, "First", &base_url, json!({ "runtime": { "fallbackModel": "backup-model" } }));
+        args.daemon = true;
+        args.control_file = Some(ctl_path.clone());
+        let first = run_two_daemon_prompts(&args, &ctl_path, &reqs, 4).await;
+
+        let models: Vec<String> = reqs.lock().await.iter().map(|r| r["model"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(models[first - 1], "backup-model", "{models:?}");
+        assert_eq!(models[first], "mock-gpt", "{models:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/45 F-03: 출력 토큰 예산은 턴의 출력을 한 번만 센다.
+    #[tokio::test]
+    async fn the_output_token_budget_counts_each_turn_once() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-budget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let turn = |text: &str| {
+            let usage = json!({ "id": "1", "choices": [], "usage": { "prompt_tokens": 100, "completion_tokens": 5000 } });
+            sse_text_turn(text, "stop").replace("data: [DONE]", &format!("data: {usage}\n\ndata: [DONE]"))
+        };
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![turn("part one."), turn("part two."), turn("part three.")]).await;
+        let args = make_test_args(&dir, "+10k Review everything", &base_url, json!({}));
+        run_command(&args).await.unwrap();
+
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), 2, "5,000 토큰 뒤에는 이어 가고 10,000 토큰에서 멈춘다");
+        let note = captured[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(note.starts_with("[Token Budget] 5000 of 10000"), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn auto_continue_triggers_on_pending_todos_and_unfinished_promise() {
         let _guard = AGENT_RUN_MUTEX.lock().await;
@@ -16515,7 +16677,11 @@ mod desktop_tool_tests {
         for yes in ["HTTP 429 Too Many Requests", "HTTP 503 Service Unavailable", "529 overloaded", "rate limit reached", "Overloaded"] {
             assert!(is_overload_error(yes), "{yes}");
         }
-        for no in ["HTTP 400 bad request", "connection reset by peer", "provider stream truncated: connection closed"] {
+        for yes in ["provider 429: slow down", "provider 529 (overloaded_error): busy"] {
+            assert!(is_overload_error(yes), "{yes}");
+        }
+        // plan/45 F-04: 문장 속 숫자는 상태 코드가 아니다.
+        for no in ["provider 400: this request has 15429 tokens", "limit is 503 tokens per message", "HTTP 400 bad request", "connection reset by peer", "provider stream truncated: connection closed"] {
             assert!(!is_overload_error(no), "{no}");
         }
     }
@@ -16934,6 +17100,29 @@ mod desktop_tool_tests {
         // 조종할 수 없는 호스트(터미널 등)에서는 띄우지도 않는다.
         desktop_numbers(fx.ctx(false, false), &mut state, Command::Show).await;
         assert!(state.numbers.is_none());
+    }
+
+    /// `/numbers`·`/click` 의 답은 사용자가 읽는다 — 모델용 영어 설명을 그대로 내지 않는다.
+    #[tokio::test]
+    async fn number_command_replies_are_written_for_the_user() {
+        use crate::desktop::numbers::Command;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = ActEnv::new(&mut fx);
+        std::fs::write(&env.script, NUMBER_SCREEN).unwrap();
+        let mut state = crate::desktop::RunState::default();
+        desktop_numbers(fx.ctx(false, true), &mut state, Command::Show).await;
+        force_card_id("card-declined");
+        crate::control::write_permission_decision(&fx.control_file, "card-declined", false, "", false, false).unwrap();
+        let declined = desktop_numbers(fx.ctx(false, true), &mut state, Command::Click(1)).await;
+        assert_eq!(clicks(&env), 0);
+        assert!(declined.contains('1') && !declined.contains("Nothing was sent"), "{declined}");
+
+        let no_host = desktop_numbers(fx.ctx(false, false), &mut state, Command::Show).await;
+        assert!(!no_host.contains("Desktop input needs"), "{no_host}");
+        fx.settings.raw["desktop"] = json!({ "enabled": false });
+        let off = desktop_numbers(fx.ctx(false, true), &mut state, Command::Show).await;
+        assert!(off.contains("desktop.enabled"), "{off}");
     }
 
     #[tokio::test]
@@ -17626,6 +17815,21 @@ mod desktop_tool_tests {
         log.push(".calls.jsonl");
         let log = std::fs::read_to_string(PathBuf::from(log)).unwrap();
         assert!(log.contains(r#""op":"activate","hwnd":9"#), "원래 창(9)을 되돌린다: {log}");
+    }
+
+    /// plan/45 F-08: 앞 요청이 끝나지 않아 보내지 않은 것을 "눌렸는지 모름"으로 알리지 않는다.
+    #[tokio::test]
+    async fn a_busy_ui_automation_reports_that_nothing_was_sent() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = background_env(&mut fx, crate::config::RunMode::Auto);
+        let script = std::fs::read_to_string(&env.script).unwrap().replacen('{', r#"{"invoke_busy":true,"#, 1);
+        std::fs::write(&env.script, script).unwrap();
+        let mut state = crate::desktop::RunState::default();
+        bound_and_seen(&mut fx, &mut state).await;
+        let outcome = tool(&mut fx, &mut state, "desktop_act", button_click("click")).await;
+        assert_eq!(outcome.result["stopped"], "busy", "{}", outcome.result);
+        assert!(env.input_ops().is_empty(), "창 메시지로 대신 누르지도 않는다: {:?}", env.input_ops());
     }
 
     #[tokio::test]

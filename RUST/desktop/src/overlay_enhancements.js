@@ -788,7 +788,7 @@
   var acTokenStart = 0;
 
   var ZERO_ARG_SLASH = {
-    "/status": 1, "/compact": 1, "/undo": 1, "/redo": 1, "/new": 1, "/help": 1, "/version": 1
+    "/status": 1, "/compact": 1, "/undo": 1, "/redo": 1, "/new": 1, "/help": 1, "/version": 1, "/numbers": 1
   };
   var SLASH_KO_DESC = {
     "/autopilot": "자율 실행 (계획 분해 + 목표 실행 + 검증)",
@@ -814,7 +814,10 @@
     "/compact": "대화 컨텍스트 메모리 즉시 요약·압축",
     "/help": "사용 가능한 슬래시 명령 목록 보기",
     "/status": "현재 모델·서버·모드·권한·작업 폴더 상태 보기",
-    "/version": "엔진 버전 정보 보기"
+    "/version": "엔진 버전 정보 보기",
+    "/numbers": "앞 앱의 컨트롤에 번호 표시 (/numbers off 로 지움, Windows 데스크톱 앱)",
+    "/click": "표시한 번호의 컨트롤 누르기 (/click <번호>)",
+    "/desktop dry-run": "입력 없이 화면 조작 계획만 보기 (/desktop dry-run <요청>)"
   };
   function slashDescForUi(cmd) {
     if (!cmd) return "";
@@ -4362,6 +4365,29 @@
     if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
   }
 
+  // 화면 전송 동의 카드 — 허용은 이번 실행 동안 유지되므로 버튼 하나에 그렇게 적고, 내용이 없는 입력 상자(`{}`)는 감춘다.
+  function relabelRunScopedCard(rid) {
+    var escRid = rid.replace(/"/g, '\\"');
+    var attempts = 0;
+    (function attach() {
+      var card = document.querySelector('.permission-output[data-cc-rid="' + escRid + '"]');
+      if (!card) {
+        var unstamped = document.querySelectorAll(".permission-output:not([data-cc-rid]):not([data-request-id])");
+        card = unstamped.length ? unstamped[unstamped.length - 1] : null;
+      }
+      if (!card) {
+        attempts += 1;
+        if (attempts < 4) setTimeout(attach, attempts === 1 ? 0 : 40);
+        return;
+      }
+      card.setAttribute("data-cc-rid", rid);
+      var detail = card.querySelector(".permission-detail");
+      if (detail && detail.textContent.trim() === "{}") detail.style.display = "none";
+      var once = card.querySelector(".allow-once");
+      if (once) once.textContent = ko ? "이번 실행 동안 허용" : "Allow for this run";
+    })();
+  }
+
   // 대상 창 · 단계 목록 · 미리보기 — 승인 카드와 Dry-run 미리보기가 같이 쓴다. 모든 글자는 textContent 로만 넣는다.
   function desktopPlanBox(desk) {
     var box = el("div", { class: "cc-desktop-card" });
@@ -4533,6 +4559,10 @@
     // plan_skydive: 데스크톱 입력 카드는 "이번 실행만 허용"을 절대 만들지 않는다 — 묶음마다 새로 묻는다.
     if (request && request.desktop) {
       enhanceDesktopPermissionCard(request);
+      return;
+    }
+    if (request && request.runScoped) {
+      relabelRunScopedCard(rid);
       return;
     }
     var escRid = rid.replace(/"/g, '\\"');

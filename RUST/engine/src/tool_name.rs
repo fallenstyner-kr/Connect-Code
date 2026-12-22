@@ -68,9 +68,32 @@ pub fn normalize_tool_input(input: &serde_json::Value) -> serde_json::Value {
     };
     let mut out = serde_json::Map::new();
     for (k, v) in obj {
-        out.insert(to_snake_case(k), v.clone());
+        out.insert(to_snake_case(k), integral_numbers(v));
     }
     serde_json::Value::Object(out)
+}
+
+/// 소수점만 붙은 정수(`600.0`)를 정수로 바꾼다. 일부 서버·모델은 숫자를 늘 소수로 보내는데, 도구는
+/// `as_u64` 로 읽어 값이 있는데도 기본값을 썼다(`timeout` 600 이 60초가 됨).
+pub fn integral_numbers(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    /// 소수로 정확히 담을 수 있는 정수의 한계(2^53).
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    match value {
+        Value::Number(n) if n.is_f64() => match n.as_f64() {
+            Some(f) if f.fract() == 0.0 && f.abs() <= EXACT => {
+                if f >= 0.0 {
+                    Value::from(f as u64)
+                } else {
+                    Value::from(f as i64)
+                }
+            }
+            _ => value.clone(),
+        },
+        Value::Array(items) => Value::Array(items.iter().map(integral_numbers).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), integral_numbers(v))).collect()),
+        other => other.clone(),
+    }
 }
 
 /// 스키마 키 casing 복원 — 원본 `restoreSchemaKeyCasing`.
@@ -104,6 +127,14 @@ pub fn restore_schema_key_casing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 모델이 보낸 `600.0` 이 도구에 600 으로 닿는다 (provider 가 쓰는 경로).
+    #[test]
+    fn whole_floats_reach_tools_as_integers() {
+        let input = normalize_tool_input(&serde_json::json!({ "timeout": 600.0, "ratio": 0.5 }));
+        assert_eq!(input["timeout"].as_u64(), Some(600));
+        assert_eq!(input["ratio"].as_f64(), Some(0.5));
+    }
     use serde_json::json;
 
     #[test]

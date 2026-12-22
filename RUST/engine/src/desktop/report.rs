@@ -67,6 +67,7 @@ pub fn stopped_detail(stop: &Stop, ran: usize) -> String {
         Stop::OffTargetWindow => "That point is covered by another window or is not part of the bound app, so it was not sent. Ask the user to uncover it.".into(),
         Stop::SecretField => "No text was typed: the focused text box could not be identified and the bound window has a password field (or cannot be read). Click the target text box first (a background window may have no keyboard focus), or ask the user to type it.".into(),
         Stop::TargetGone => "The bound app closed or its window changed owner. The binding was released. Nothing more was sent.".into(),
+        Stop::Busy => "The app is still processing an earlier action, so this step was not sent. Wait a moment, take a screenshot and try again.".into(),
         Stop::Os(why) => os_detail(why),
     }
 }

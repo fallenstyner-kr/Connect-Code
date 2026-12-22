@@ -83,8 +83,10 @@ fn fold_window(window: &tao::window::Window) -> Option<Unfolded> {
         return None;
     }
     let monitor = window.current_monitor()?;
-    let saved = Unfolded { position: window.outer_position().ok(), size: window.inner_size(), maximized: window.is_maximized() };
+    // 최대화를 먼저 풀고 읽는다 — 최대화 크기를 저장하면 펼친 뒤 최대화를 풀 때 화면만 한 창이 남는다.
+    let maximized = window.is_maximized();
     window.set_maximized(false);
+    let saved = Unfolded { position: window.outer_position().ok(), size: window.inner_size(), maximized };
     window.set_min_inner_size(None::<Size>);
     window.set_inner_size(LogicalSize::new(FOLDED_SIZE.0, FOLDED_SIZE.1));
     let spare = monitor.size().width as f64 - FOLDED_SIZE.0 * monitor.scale_factor();
@@ -4640,6 +4642,8 @@ fn start_engine(
             if ctx_for_tree.stop_epoch.load(Ordering::SeqCst) == my_epoch {
                 ctx_for_tree.desktop_ctl.end_session();
                 let _ = proxy.send_event(Cmd::DesktopFold(false));
+                // 번호·표시는 끝난 엔진의 것이라 더는 고를 수 없다.
+                let _ = proxy.send_event(Cmd::DesktopMarks(None));
             }
             // SH-01(코드감사 2026-12-01): 예전엔 `saw_stream_end` 가 "이 자식 프로세스가 사는 동안
             // 한 번이라도 streamEnd 를 봤는가" 였다 — 상주 데몬이라 1번째 턴만 성공하면 그 뒤로
@@ -10596,6 +10600,19 @@ mod tests {
         assert!(!card.contains("permission-button allow-run"), "desktop card must not create an allow-run button");
         assert!(!card.contains("allowForRun"), "desktop card must not send allowForRun");
         assert!(card.contains(".allow-run, .allow-always"), "stray remember buttons are removed");
+    }
+
+    /// 화면 전송 동의 카드: 버튼은 하나("이번 실행 동안 허용")이고 빈 입력 상자는 감춘다.
+    #[test]
+    fn run_scoped_consent_card_is_relabelled_without_a_second_allow_button() {
+        let enh = include_str!("overlay_enhancements.js");
+        let ensure = enh.find("function ensurePermissionAllowForRunButton(").unwrap();
+        let branch = enh[ensure..].find("relabelRunScopedCard(rid);").expect("run-scoped branch");
+        let creates = enh[ensure..].find("permission-button allow-run").expect("ordinary path still adds it");
+        assert!(branch < creates, "the run-scoped branch must return before the ordinary allow-run button");
+        let start = enh.find("function relabelRunScopedCard(").unwrap();
+        let body = &enh[start..enh.find("function desktopPlanBox(").unwrap()];
+        assert!(body.contains("Allow for this run") && body.contains("=== \"{}\""), "{body}");
     }
 
     /// 창 제목·입력 글자는 신뢰할 수 없는 문자열이다 — HTML 로 해석하지 않는다.

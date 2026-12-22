@@ -175,21 +175,25 @@ pub fn remove_webview_data_dir() {
     if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").map(PathBuf::from).as_deref() != Some(dir.as_path()) {
         return; // 우리가 만든 폴더가 아니다.
     }
-    // 웹뷰를 닫은 직후에는 WebView2 프로세스가 아직 파일을 쥐고 있을 수 있다 — 잠깐 기다리며 다시 시도한다.
+    remove_dir_retrying(&dir);
+}
+
+/// 임시 폴더를 지운다. 웹뷰나 엔진을 끝낸 직후에는 아직 파일을 쥐고 있을 수 있어 잠깐 기다리며 다시 시도한다.
+pub fn remove_dir_retrying(dir: &Path) {
     for _ in 0..30 {
-        if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+        if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
             return;
         }
         thread::sleep(Duration::from_millis(100));
     }
 }
 
-/// 이전 실행이 남긴 `connect-harness-wv-*` 폴더 중 `max_age` 이상 된 것을 지운다(지금 실행 중인 다른 하네스의 것은 건드리지 않는다).
+/// 이전 실행이 남긴 `connect-harness-wv-*` · `connect-harness-data-*` 폴더 중 `max_age` 이상 된 것을 지운다(지금 실행 중인 다른 하네스의 것은 건드리지 않는다).
 fn sweep_stale_webview_dirs(temp: &Path, max_age: Duration) {
     let Ok(entries) = std::fs::read_dir(temp) else { return };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("connect-harness-wv-") {
+        if !["connect-harness-wv-", "connect-harness-data-"].iter().any(|prefix| name.starts_with(prefix)) {
             continue;
         }
         let old = e
@@ -265,12 +269,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("connect-harness-sweep-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mine = dir.join("connect-harness-wv-111");
+        let data = dir.join("connect-harness-data-111");
+        std::fs::create_dir_all(&data).unwrap();
         let other = dir.join("unrelated-folder");
         std::fs::create_dir_all(&mine).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         // 한도가 0 이면 방금 만든 것도 "오래된" 것 — 이름이 맞는 것만 지운다.
         sweep_stale_webview_dirs(&dir, Duration::from_secs(0));
-        assert!(!mine.exists(), "a matching old folder is removed");
+        assert!(!mine.exists() && !data.exists(), "matching old folders are removed");
         assert!(other.exists(), "an unrelated folder is never touched");
         // 한도가 길면 아무것도 지우지 않는다.
         std::fs::create_dir_all(&mine).unwrap();

@@ -180,6 +180,8 @@ impl Ctx {
         if daemon {
             command.arg("--daemon");
         }
+        engine::isolate(&mut command);
+        // 시나리오가 주는 값이 뒤에 와서 이긴다(`agents` 는 설정을 둔 자기 데이터 폴더를 쓴다).
         command.envs(env.iter().copied());
         engine::spawn(command, &self.proxy).map_err(|e| format!("cannot start {}: {e}", self.engine_bin.display()))
     }
@@ -204,7 +206,10 @@ impl Ctx {
     /// 엔진이 스스로 끝나길 기다려 종료 코드를 검사한다. 끝나지 않으면(시간 초과로 강제 종료) 실패.
     pub fn finish_run(&self, c: &mut Report, name: &str, child: &mut ChildGuard, expect: i32) {
         let code = child.wait_exit(self.clamp(RUN_EXIT_WAIT.as_millis() as u64));
-        let detail = format!("exit code {code:?}, expected {expect}; {}", child.diag());
+        let detail = match code {
+            Some(code) => format!("exit code {code}, expected {expect}; {}", child.diag()),
+            None => format!("did not exit in time and was stopped; {}", child.diag()),
+        };
         c.check(name, code == Some(expect), Some(detail));
     }
 }

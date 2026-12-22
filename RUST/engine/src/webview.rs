@@ -288,6 +288,13 @@ impl WebviewRenderer {
                     let t = i18n::translate(label, self.language);
                     msg["request"]["allowForRunLabel"] = json!(t);
                 }
+                // 화면 전송 동의 카드 — 허용은 곧 "이번 실행 동안"이라 화면이 버튼 하나를 그렇게 적는다.
+                if event["runScoped"] == true {
+                    msg["request"]["runScoped"] = json!(true);
+                    if let Some(obj) = msg["request"].as_object_mut() {
+                        obj.remove("allowForRunLabel");
+                    }
+                }
                 // plan_skydive: 데스크톱 입력 카드 — 화면이 단계·창·미리보기를 그린다. "이번 실행 허용" 라벨은 지운다.
                 if let Some(desktop) = event.get("desktop") {
                     msg["request"]["desktop"] = desktop.clone();
@@ -1379,6 +1386,20 @@ mod tests {
         assert_eq!(card["request"]["desktop"]["steps"][0]["label"], "Click");
         assert!(card["request"].get("allowForRunLabel").is_none(), "{card}");
         assert_eq!(card["request"]["cannotRemember"], true);
+    }
+
+    #[test]
+    fn a_run_scoped_consent_card_says_so_and_has_one_allow_button() {
+        let settings = Settings::default();
+        let mut renderer = WebviewRenderer::new_capturing(&settings);
+        renderer.event(&json!({
+            "type": "permission-request", "requestId": "s", "tool": "desktop_screenshot", "reason": "screen",
+            "input": {}, "critical": false, "cannotRemember": true, "runScoped": true,
+        }));
+        let out = renderer.captured.expect("capture enabled");
+        let card = out.iter().find(|m| m["type"] == "permissionRequest").expect("card emitted");
+        assert_eq!(card["request"]["runScoped"], true, "{card}");
+        assert!(card["request"].get("allowForRunLabel").is_none(), "{card}");
     }
 
     #[test]

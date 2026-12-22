@@ -61,7 +61,7 @@ struct Watch {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let known: Vec<&str> = scenarios::ALL.iter().map(|d| d.id).collect();
-    let opts = match cli::parse(&args, &known) {
+    let mut opts = match cli::parse(&args, &known) {
         Ok(Parsed::Run(opts)) => *opts,
         Ok(Parsed::List) => {
             for d in scenarios::ALL {
@@ -82,6 +82,11 @@ fn main() {
     if let Err(why) = validate_inputs(&opts.workspace, &opts.config_file, opts.question_config.as_deref()) {
         eprintln!("FAIL {why}");
         std::process::exit(2);
+    }
+    // 작업 폴더는 절대 경로로 쓴다 — 여기서 만든 경로를 환경 변수로도 넘기는데, 엔진은 상대 경로의
+    // `CONNECT_CODE_DATA_DIR` 을 무시한다(`agents` 시나리오가 상대 경로에서만 실패했다).
+    if let Ok(absolute) = std::path::absolute(&opts.workspace) {
+        opts.workspace = absolute.to_string_lossy().into_owned();
     }
     if let Some(why) = unrunnable_selection(&opts) {
         eprintln!("FAIL {why}");
@@ -174,6 +179,7 @@ fn timeout_iterations(watch: &Watch, current: &str) -> Vec<Iteration> {
 fn finish(code: i32) -> ! {
     engine::kill_live_children();
     webview::remove_webview_data_dir();
+    webview::remove_dir_retrying(&engine::data_dir());
     std::process::exit(code)
 }
 

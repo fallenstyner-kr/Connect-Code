@@ -122,15 +122,17 @@ pub fn parse_context_overflow_components(message: &str) -> Option<(u32, u32)> {
     plausible(input, limit).then_some((input, limit))
 }
 
-/// plan2 P2-11 — 지시에 적은 출력 토큰 예산(`+500k`, `+1.5M`, `use 2M tokens`). 짧은 표기는 글의
-/// 처음이나 끝에 있을 때만 — 본문의 "+5m" 같은 말을 예산으로 읽지 않는다.
+/// plan2 P2-11 — 지시에 적은 출력 토큰 예산(`+500k`, `+1.5M`, `use 2M tokens`). `+` 표기는 글의
+/// 처음이나 끝, `use` 표기는 줄의 처음(`please` 허용)이나 끝에 있을 때만 — 본문의 "+5m"·
+/// "will use 2k tokens per request" 같은 말을 예산으로 읽지 않는다.
 pub fn parse_prompt_token_budget(prompt: &str) -> Option<u64> {
     static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
         [
             r"(?i)^\s*\+(\d+(?:\.\d+)?)\s*(k|m|b)\b",
             r"(?i)\s\+(\d+(?:\.\d+)?)\s*(k|m|b)\s*[.!?]?\s*$",
-            r"(?i)\b(?:use|spend)\s+(\d+(?:\.\d+)?)\s*(k|m|b)\s*tokens?\b",
+            r"(?im)^\s*(?:please\s+)?(?:use|spend)\s+(\d+(?:\.\d+)?)\s*(k|m|b)\s*tokens?\b",
+            r"(?im)\b(?:use|spend)\s+(\d+(?:\.\d+)?)\s*(k|m|b)\s*tokens?\s*[.!?]?\s*$",
         ]
         .iter()
         .filter_map(|p| regex::Regex::new(p).ok())
@@ -1617,6 +1619,9 @@ mod overflow_room_tests {
         assert_eq!(parse_prompt_token_budget("Spend 30k token here"), Some(30_000));
         assert_eq!(parse_prompt_token_budget("the offset is +5m from the start of the file"), None);
         assert_eq!(parse_prompt_token_budget("500k 줄짜리 파일"), None);
+        assert_eq!(parse_prompt_token_budget("this module will use 2k tokens per request"), None);
+        assert_eq!(parse_prompt_token_budget("전부 점검해. use 2M tokens"), Some(2_000_000));
+        assert_eq!(parse_prompt_token_budget("코드를 고쳐\nuse 500k tokens 로"), Some(500_000));
     }
 
     #[test]

@@ -917,8 +917,10 @@ pub fn pdf_read_pages(path: &Path, wanted: Option<&str>) -> CoworkResult {
                 .flat_map(|stream| extract_pdf_text(&String::from_utf8_lossy(stream)))
                 .collect()
         });
-        // 쪽의 글이 다른 객체(Form)에 있으면 아무것도 안 나온다 — 그때는 전체를 읽는다.
-        if lines.iter().any(|line| !line.trim().is_empty()) {
+        // 쪽의 글이 다른 객체(Form)에 있으면 아무것도 안 나온다 — 쪽을 지정하지 않았을 때만 전체를 읽는다.
+        // 일부 쪽만 지정했을 때 전체를 돌려주면 다른 쪽의 글이 그 쪽의 글처럼 보인다(전 쪽 지정은 섞일 것이 없다).
+        let some_pages = wanted.is_some() && (from, to) != (1, by_page.len());
+        if some_pages || lines.iter().any(|line| !line.trim().is_empty()) {
             selected = Some((from, to, lines));
         }
     }
@@ -960,9 +962,13 @@ pub fn pdf_read_pages(path: &Path, wanted: Option<&str>) -> CoworkResult {
     }
     // B-06: 글자를 하나도 못 읽었으면 "빈 문서" 로 오해하지 않게 알린다.
     if lines.iter().all(|line| line.trim().is_empty()) {
-        result["warning"] = json!(
-            "no text could be extracted — the PDF may be scanned images, encrypted, damaged, or use fonts this reader cannot decode"
-        );
+        result["warning"] = json!(match range {
+            Some(_) if wanted.is_some() && by_page.len() <= PDF_PAGES_PER_READ =>
+                "no text could be extracted from these pages; omit `pages` to read the whole document",
+            Some(_) if wanted.is_some() =>
+                "no text could be extracted from these pages — they may be blank, scanned images, or keep their text where it cannot be placed on a page",
+            _ => "no text could be extracted — the PDF may be scanned images, encrypted, damaged, or use fonts this reader cannot decode",
+        });
     }
     CoworkResult::ok(result)
 }
@@ -1457,6 +1463,50 @@ mod tests {
         assert_eq!(some.value["text"], "page-22\npage-23");
         assert!(!pdf_read_pages(&p, Some("31")).ok);
         assert!(!pdf_read_pages(&p, Some("a-b")).ok);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_requested_page_without_text_does_not_return_the_other_pages() {
+        let d = ws();
+        let p = d.join("blank-page.pdf");
+        let mut pdf = String::from("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        pdf.push_str("2 0 obj\n<< /Type /Pages /Kids [10 0 R 12 0 R] /Count 2 >>\nendobj\n");
+        for (page, body) in [(10, "BT (page-one) Tj ET"), (12, "q Q")] {
+            let content = page + 1;
+            pdf.push_str(&format!("{page} 0 obj\n<< /Type /Page /Parent 2 0 R /Contents {content} 0 R >>\nendobj\n"));
+            pdf.push_str(&format!("{content} 0 obj\n<< /Length {} >>\nstream\n{body}\nendstream\nendobj\n", body.len()));
+        }
+        pdf.push_str("%%EOF");
+        std::fs::write(&p, pdf).unwrap();
+
+        let blank = pdf_read_pages(&p, Some("2"));
+        assert!(blank.ok, "{}", blank.message);
+        assert_eq!(blank.value["text"], "", "{}", blank.value);
+        assert_eq!(blank.value["pagesRead"], "2-2");
+        assert!(blank.value["warning"].as_str().unwrap_or("").contains("omit `pages`"), "{}", blank.value);
+        assert!(blank.value.get("note").is_none(), "{}", blank.value);
+        assert_eq!(pdf_read_pages(&p, Some("1")).value["text"], "page-one");
+        assert_eq!(pdf_read(&p).value["text"], "page-one");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn asking_for_every_page_still_reads_text_kept_outside_the_pages() {
+        let d = ws();
+        let p = d.join("form.pdf");
+        let mut pdf = String::from("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        pdf.push_str("2 0 obj\n<< /Type /Pages /Kids [10 0 R] /Count 1 >>\nendobj\n");
+        pdf.push_str("10 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 11 0 R >>\nendobj\n");
+        for (id, dict, body) in [(11, "", "/Fm0 Do"), (12, "/Subtype /Form ", "BT (form-text) Tj ET")] {
+            pdf.push_str(&format!("{id} 0 obj\n<< {dict}/Length {} >>\nstream\n{body}\nendstream\nendobj\n", body.len()));
+        }
+        pdf.push_str("%%EOF");
+        std::fs::write(&p, pdf).unwrap();
+
+        assert_eq!(pdf_read(&p).value["text"], "form-text");
+        let all = pdf_read_pages(&p, Some("1"));
+        assert_eq!(all.value["text"], "form-text", "{}", all.value);
         let _ = std::fs::remove_dir_all(&d);
     }
 

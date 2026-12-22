@@ -71,6 +71,7 @@ pub mod schema;
 pub mod tool_name;
 pub mod permissions;
 mod shell_parse;
+mod self_guard;
 pub mod plan;
 pub mod plugin;
 #[cfg(windows)]

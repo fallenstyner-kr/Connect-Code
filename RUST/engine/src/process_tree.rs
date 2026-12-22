@@ -50,6 +50,30 @@ extern "system" {
 
 /// 지금 있는 프로세스의 `(pid, 부모 pid)`.
 fn snapshot() -> Vec<(u32, u32)> {
+    entries().into_iter().map(|(pid, parent, _)| (pid, parent)).collect()
+}
+
+/// 지금 프로세스의 조상 가운데 실행 파일 이름이 `prefix` 로 시작하는 것의 pid.
+pub fn ancestors_starting_with(prefix: &str) -> Vec<u32> {
+    let processes: HashMap<u32, (u32, String)> = entries().into_iter().map(|(pid, parent, exe)| (pid, (parent, exe))).collect();
+    let mut pid = std::process::id();
+    let mut seen = vec![pid];
+    let mut found = Vec::new();
+    while let Some(&(parent, _)) = processes.get(&pid) {
+        let Some((_, exe)) = processes.get(&parent) else { break };
+        if parent == 0 || seen.contains(&parent) {
+            break;
+        }
+        if exe.to_ascii_lowercase().starts_with(prefix) {
+            found.push(parent);
+        }
+        seen.push(parent);
+        pid = parent;
+    }
+    found
+}
+
+fn entries() -> Vec<(u32, u32, String)> {
     let mut out = Vec::new();
     // SAFETY: 스냅샷 핸들은 아래에서 닫고, 항목 버퍼는 크기를 적어 넘기는 지역 값이다.
     unsafe {
@@ -61,7 +85,8 @@ fn snapshot() -> Vec<(u32, u32)> {
         entry.size = std::mem::size_of::<ProcessEntry>() as u32;
         let mut more = Process32FirstW(handle, &mut entry);
         while more != 0 {
-            out.push((entry.pid, entry.parent));
+            let length = entry.exe.iter().position(|&c| c == 0).unwrap_or(entry.exe.len());
+            out.push((entry.pid, entry.parent, String::from_utf16_lossy(&entry.exe[..length])));
             more = Process32NextW(handle, &mut entry);
         }
         CloseHandle(handle);

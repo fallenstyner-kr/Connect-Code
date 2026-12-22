@@ -148,6 +148,21 @@ fn header_wait_limit_ms(first_token_ms: u64, retry_after_silence: bool) -> u64 {
     }
 }
 
+/// 청크 사이 유휴 한도 — `runtime.streamIdleTimeoutMs`, 없으면 `request_timeout_ms`.
+fn stream_idle_timeout_ms(settings: &Settings) -> u64 {
+    settings
+        .raw
+        .pointer("/runtime/streamIdleTimeoutMs")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v >= 1_000)
+        .unwrap_or_else(|| settings.request_timeout_ms.max(1_000))
+}
+
+/// 응답 하나를 기다리는 전체 상한 — `runtime.streamMaxLifetimeMs`, 없으면 30분.
+fn stream_max_lifetime_ms(settings: &Settings) -> u64 {
+    settings.raw.pointer("/runtime/streamMaxLifetimeMs").and_then(|v| v.as_u64()).filter(|&v| v >= 1_000).unwrap_or(1_800_000)
+}
+
 /// 헤더 대기 시간 초과 오류에 붙는 표식 — 호출자(재시도 루프)가 "응답 없음" 을 가려낸다.
 pub const NO_RESPONSE_HEADERS: &str = "no response headers";
 
@@ -711,10 +726,15 @@ impl Provider {
         }
         let first_token_ms = first_token_timeout_ms(&self.settings);
         let first_token_limit = (first_token_ms > 0).then(|| std::time::Duration::from_millis(first_token_ms.max(1_000)));
-        let first_token_deadline = first_token_limit.map(|d| tokio::time::Instant::now() + d);
+        // 스트리밍 없는 답은 통째로 받은 뒤라 첫 토큰 한도를 다시 재지 않는다.
+        let first_token_deadline = first_token_limit.filter(|_| !plain).map(|d| tokio::time::Instant::now() + d);
         let mut received_first_token = false;
         // RC-13: 직전 시도가 응답 헤더 없이 끝났으면 이번 헤더 대기만 짧게 (`header_wait_limit_ms`).
+        // plan/45 F-07: 스트리밍 없는 답은 생성이 끝나야 헤더가 온다 — 첫 토큰 한도가 아니라 응답 전체 상한까지.
         let header_limit = first_token_limit.map(|d| {
+            if plain {
+                return d.max(std::time::Duration::from_millis(stream_max_lifetime_ms(&self.settings)));
+            }
             std::time::Duration::from_millis(header_wait_limit_ms(d.as_millis() as u64, self.retry_after_silence.get()))
         });
         let resp = match header_limit {
@@ -795,8 +815,12 @@ impl Provider {
             .is_some_and(|v| v.to_ascii_lowercase().contains("json"));
         let stream: BodyStream = if plain && is_json {
             // 스트리밍 없이 받은 답은 같은 해석기를 타도록 SSE 한 덩어리로 바꾼다.
+            // 헤더 뒤에 본문이 멈추면 끝없이 기다리지 않는다 — 본문은 생성이 끝난 뒤라 청크 유휴 한도면 된다.
+            let body_limit = std::time::Duration::from_millis(stream_idle_timeout_ms(&self.settings));
             let value = tokio::select! {
-                v = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => v.map_err(|e| anyhow::anyhow!("provider response: {e}"))?,
+                v = tokio::time::timeout(body_limit, crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES)) => v
+                    .map_err(|_| anyhow::anyhow!("provider response body timeout after {}ms", body_limit.as_millis()))?
+                    .map_err(|e| anyhow::anyhow!("provider response: {e}"))?,
                 _ = wait_cancelled(cancel) => anyhow::bail!("cancelled while waiting for the response"),
             };
             Box::pin(futures_util::stream::once(async move { Ok(sse_from_plain_response(&value).into_bytes()) }))
@@ -824,21 +848,9 @@ impl Provider {
         let mut served_model: Option<String> = None;
         // plan/05 §3.1: 청크 간 유휴 타임아웃(`runtime.streamIdleTimeoutMs`) 및 업스트림 누적
         // 대기 수명 상한(`runtime.streamMaxLifetimeMs`). 미설정 시 기존 `request_timeout_ms` 유지.
-        let idle_timeout_ms = self
-            .settings
-            .raw
-            .pointer("/runtime/streamIdleTimeoutMs")
-            .and_then(|v| v.as_u64())
-            .filter(|&v| v >= 1_000)
-            .unwrap_or_else(|| self.settings.request_timeout_ms.max(1_000));
+        let idle_timeout_ms = stream_idle_timeout_ms(&self.settings);
         // REL-M08: SSE keep-alive 주석이 stream_timeout 을 무한 연장하지 않도록 기본 상한(30분) 적용.
-        let max_lifetime_ms = self
-            .settings
-            .raw
-            .pointer("/runtime/streamMaxLifetimeMs")
-            .and_then(|v| v.as_u64())
-            .filter(|&v| v >= 1_000)
-            .or(Some(1_800_000));
+        let max_lifetime_ms = Some(stream_max_lifetime_ms(&self.settings));
         let mut upstream_wait_elapsed = std::time::Duration::ZERO;
         // SSE 를 **바이트 스트림**으로 읽는다 (L-03) — 줄이 오면 즉시 처리하고
         // 텍스트 조각은 렌더러로 바로 넘긴다.
@@ -1219,21 +1231,9 @@ impl Provider {
         let mut finish_reason: Option<String> = None;
         let mut malformed_data_lines = 0usize;
         let mut served_model: Option<String> = None;
-        let idle_timeout_ms = self
-            .settings
-            .raw
-            .pointer("/runtime/streamIdleTimeoutMs")
-            .and_then(|v| v.as_u64())
-            .filter(|&v| v >= 1_000)
-            .unwrap_or_else(|| self.settings.request_timeout_ms.max(1_000));
+        let idle_timeout_ms = stream_idle_timeout_ms(&self.settings);
         // REL-M08: SSE keep-alive 주석이 stream_timeout 을 무한 연장하지 않도록 기본 상한(30분) 적용.
-        let max_lifetime_ms = self
-            .settings
-            .raw
-            .pointer("/runtime/streamMaxLifetimeMs")
-            .and_then(|v| v.as_u64())
-            .filter(|&v| v >= 1_000)
-            .or(Some(1_800_000));
+        let max_lifetime_ms = Some(stream_max_lifetime_ms(&self.settings));
         let mut upstream_wait_elapsed = std::time::Duration::ZERO;
         loop {
             if *cancel.borrow() {
@@ -3633,6 +3633,59 @@ mod tests {
             .await
             .expect("send(true) must resolve wait_cancelled promptly")
             .unwrap();
+    }
+
+    /// 한 요청을 받아 `headers_after` 뒤에 JSON 헤더를 보내는 서버. `body` 가 비면 본문을 멈춘다.
+    async fn spawn_plain_json_server(headers_after: std::time::Duration, body: &'static str) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            tokio::time::sleep(headers_after).await;
+            let length = if body.is_empty() { 100 } else { body.len() };
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.flush().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        addr
+    }
+
+    /// plan/45 F-07: 스트리밍 없는 다시 시도는 생성이 끝나야 헤더가 온다 — 첫 토큰 한도로 끊지 않는다.
+    #[tokio::test]
+    async fn a_non_streaming_retry_may_answer_later_than_the_first_token_limit() {
+        let answer = r#"{"choices":[{"message":{"role":"assistant","content":"slow answer"},"finish_reason":"stop"}]}"#;
+        let addr = spawn_plain_json_server(std::time::Duration::from_millis(2_500), answer).await;
+        let mut settings = crate::config::Settings::default();
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "mock".into();
+        settings.raw["runtime"]["firstTokenTimeoutMs"] = json!(1000);
+        let provider = Provider::connect(&settings);
+        provider.prepare_retry("provider stream truncated: connection closed");
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let turn = provider.chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None).await.expect("answer");
+        assert_eq!(turn.text, "slow answer");
+    }
+
+    /// plan/45 F-07: 헤더만 보내고 본문을 멈춘 서버에서 끝없이 기다리지 않는다.
+    #[tokio::test]
+    async fn a_non_streaming_body_that_stalls_times_out() {
+        let addr = spawn_plain_json_server(std::time::Duration::ZERO, "").await;
+        let mut settings = crate::config::Settings::default();
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "mock".into();
+        settings.request_timeout_ms = 1_000;
+        let provider = Provider::connect(&settings);
+        provider.prepare_retry("provider stream truncated: connection closed");
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let messages = [json!({ "role": "user", "content": "hi" })];
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), provider.chat_stream(&messages, &[], &rx, None))
+            .await
+            .expect("a stalled body must not hang the request");
+        assert!(res.err().expect("error").to_string().contains("response body timeout"));
     }
 
     #[tokio::test]

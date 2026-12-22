@@ -26,6 +26,13 @@ pub struct SlashCommandRegistry {
     pub commands: Vec<SlashCommand>,
 }
 
+/// 목록에만 보이는 명령 — 워크플로가 아니라 `agent.rs` 가 먼저 가로채 처리한다(`parse` 대상이 아니다).
+pub const DIRECT_COMMANDS: [(&str, &str); 3] = [
+    ("/numbers", "Windows desktop app: show numbers on the front app's controls (/numbers off hides them)."),
+    ("/click", "Windows desktop app: click the numbered control: /click <number>."),
+    ("/desktop dry-run", "Windows desktop app: plan screen actions without any input: /desktop dry-run <request>."),
+];
+
 impl SlashCommandRegistry {
     pub fn new() -> Self {
         SlashCommandRegistry {
@@ -204,11 +211,13 @@ impl SlashCommandRegistry {
 
     /// UI quickpicks — 명령 목록(이름·설명).
     pub fn quickpicks(&self) -> Value {
+        let workflows = self.commands.iter().map(|c| (c.name, c.description, c.workflow));
+        let direct = DIRECT_COMMANDS.iter().map(|(name, description)| (*name, *description, "direct"));
         json!({
-            "commands": self.commands.iter().map(|c| json!({
-                "name": c.name,
-                "description": c.description,
-                "workflow": c.workflow,
+            "commands": workflows.chain(direct).map(|(name, description, workflow)| json!({
+                "name": name,
+                "description": description,
+                "workflow": workflow,
             })).collect::<Vec<_>>(),
         })
     }
@@ -268,7 +277,12 @@ mod tests {
         let q = r.quickpicks();
         let cmds = q["commands"].as_array().unwrap();
         // 9 + G-07 (OMC 4종) + v1.8.5 (/rename · /storage · /addons 3종) + /plugin + /agent-manager + /agents-config + /compact + /help + /version + /new + /status = 24.
-        assert_eq!(cmds.len(), 24);
+        // 워크플로 24 + 목록에만 있는 직접 처리 명령 3.
+        assert_eq!(cmds.len(), 27);
+        for (name, _) in DIRECT_COMMANDS {
+            assert!(cmds.iter().any(|c| c["name"] == name), "{name}");
+            assert_eq!(r.parse(name), None, "{name}");
+        }
         assert!(cmds.iter().any(|c| c["name"] == "/help"));
         assert!(cmds.iter().any(|c| c["name"] == "/version"));
         assert!(cmds.iter().any(|c| c["name"] == "/autopilot"));

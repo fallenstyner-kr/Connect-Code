@@ -39,7 +39,7 @@ cargo run -p connect-difftool -- tools/difftool/scenarios/doctor-stub.json tools
 `engine` 의 단위 시험은 병렬 스레드로 돈다. `env_vars` 시험은 프로세스 전역 환경변수를
 만지므로 모듈 안에서 직렬화되어 있다(`ENV_LOCK`) — 시험 순서를 손으로 맞추지 않아도 된다.
 
-## 하네스 실행 (5 시나리오 검증)
+## 하네스 실행 (8 시나리오 검증)
 
 ```powershell
 $ws = "$env:TEMP\harness-ws"
@@ -59,7 +59,7 @@ New-Item -ItemType Directory -Path $ws | Out-Null
 5. **헤더 select** — modelsList 라벨 렌더 → modelSelected{model} · modeSelected{mode}
 6. **렌더 디테일** — reasoning 누적 1블록 · 게이지(입력+출력/창) · 승인 버튼 한국어 라벨 ·
    **마크다운 코드 블록** · **게이지 원형 호** · **도구 카드 stdout/stderr/exit + 접기** ·
-   **질문 자유입력 + 카운트다운** · **카드 수 상한(460개 이벤트 → DOM ≤400)** ·
+   **질문 자유입력 + 카운트다운** · **카드 수 상한(도구 카드 650개 → 활동 카드 ≤500)** ·
    **Allow Always: 비critical 은 뜨고 critical 은 안 뜬다**(원본 규칙)
 7. **에이전트 카드**(plan/44) — 끝 이벤트가 같은 카드를 완료로 바꿈 · 턴 종료·중지가 열린 카드를 닫음 · `stub://` ALWAYS_ON 하위 에이전트(별도 데이터 루트)가 화면에 닿아 완료로 끝남
 
@@ -71,6 +71,8 @@ New-Item -ItemType Directory -Path $ws | Out-Null
 - **입력을 먼저 검사한다** — 설정 파일이 없거나 JSON 이 깨졌거나 BOM 이 있으면 시작 전에 사유와 함께 종료 코드 2.
 - **실행마다 조종·세션 파일이 따로**(`control-N.json` · `session-N.json`) — 앞 엔진과 파일을 나눠 갖지 않고, 끝나면 지운다. 조종 파일 기록은 엔진의 `control::*` 원자 기록기를 그대로 쓴다.
 - WebView2 데이터 폴더는 exe 옆이 아니라 임시 폴더(`connect-harness-wv-<pid>`)이며 끝나면 지운다(남은 것은 6시간 뒤 다음 실행이 정리).
+- **자식 엔진은 사용자 데이터 폴더를 쓰지 않는다**(2026-12-22) — 데이터·로그·Claude 홈·`APPDATA` 를 임시 폴더(`connect-harness-data-<pid>`)로 돌리고 끝나면 지운다. 사용자의 공용 훅·하위 에이전트·MCP 설정이 검증 결과를 바꾸지 않고, 검증 기록이 사용자 폴더에 남지 않는다.
+- 작업 폴더 인자는 상대 경로여도 된다(시작할 때 절대 경로로 바꾼다).
 
 과거에 "시나리오 3·4 가 엔진 자식을 거두지 않아 멈는다", "시나리오 3의 잔여 1건은 하네스
 순서 문제이고 엔진·웹뷰 결함이 아니다" 라고 적혀 있었으나 **둘 다 엔진 결함**이었다

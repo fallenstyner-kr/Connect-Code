@@ -1170,7 +1170,7 @@ pub fn normalize_tool_input(input: &Value) -> Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                out.insert(to_snake_case(k), v.clone());
+                out.insert(to_snake_case(k), crate::tool_name::integral_numbers(v));
             }
             Value::Object(out)
         }
@@ -5851,9 +5851,12 @@ pub fn set_delegate_runner(f: Option<DelegateFn>) {
 
 // ---------------------------------------------------------------- 헬퍼
 
+/// 셸 명령 하나가 기다리는 최대 시간(초).
+const MAX_BASH_TIMEOUT_SECS: u64 = 600;
+
 /// bash timeout — `None` 은 60초, 값은 1~600초로 고정.
 pub fn clamp_timeout(v: Option<u64>) -> u64 {
-    v.map(|t| t.clamp(1, 600)).unwrap_or(60)
+    v.map(|t| t.clamp(1, MAX_BASH_TIMEOUT_SECS)).unwrap_or(60)
 }
 
 /// 셸 명령을 실행할 때 프로세스 트리를 함께 종료할 수 있도록 자식과 손자 프로세스를 정리한다 (`BUG-001` · `BUG-007`).
@@ -5947,6 +5950,50 @@ impl ChildJobGuard {
         }
     }
 
+    /// 직접 띄운 셸이 끝난 뒤에도 작업 객체에 살아 있는 프로세스 수.
+    fn lingering(&self) -> u32 {
+        /// 막 끝나는 중인 프로세스를 남은 것으로 세지 않기 위한 여유.
+        const SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+        if self.active_processes() == 0 {
+            return 0;
+        }
+        std::thread::sleep(SETTLE);
+        self.active_processes()
+    }
+
+    fn active_processes(&self) -> u32 {
+        /// `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION`.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Accounting {
+            times: [i64; 4],
+            page_faults: u32,
+            total_processes: u32,
+            active_processes: u32,
+            terminated_processes: u32,
+        }
+        extern "system" {
+            fn QueryInformationJobObject(job: isize, class: i32, info: *mut core::ffi::c_void, length: u32, returned: *mut u32) -> i32;
+        }
+        const BASIC_ACCOUNTING: i32 = 1;
+        let mut info = Accounting::default();
+        // SAFETY: 살아 있는 작업 핸들과 크기를 적어 넘기는 지역 버퍼.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0,
+                BASIC_ACCOUNTING,
+                &mut info as *mut _ as *mut core::ffi::c_void,
+                core::mem::size_of::<Accounting>() as u32,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            0
+        } else {
+            info.active_processes
+        }
+    }
+
     fn terminate(&self) {
         extern "system" {
             fn TerminateJobObject(job: isize, exit_code: u32) -> i32;
@@ -5979,6 +6026,8 @@ const MAX_BASH_STREAM_COLLECT_BYTES: usize = 256 * 1024;
 const MAX_BASH_HALF_BYTES: usize = MAX_BASH_STREAM_COLLECT_BYTES / 2;
 /// plan2 P2-23: 잘린 출력의 전체를 보관하는 상한.
 const MAX_BASH_SPILL_BYTES: usize = 8 * 1024 * 1024;
+/// 보관본이 상한에서 끊겼다는 표시 — 뒤에는 아무것도 붙이지 않는다.
+const BASH_SPILL_CUT_MARK: &str = "[output cut at 8 MiB]";
 
 struct BoundedLineCollector {
     head: Vec<String>,
@@ -6058,6 +6107,8 @@ pub struct BashStream {
     pub aborted: bool,
     /// 가운데가 잘렸을 때의 전체 출력(stdout·stderr 도착 순서, 최대 8 MiB).
     pub full_output: Option<String>,
+    /// 셸이 끝났는데도 남아 있어 함께 종료한 프로세스 수 (Windows 작업 객체).
+    pub background_processes: u32,
 }
 
 /// Windows PowerShell 5.1 의 파일 cmdlet 은 인코딩을 **파일마다 보지 않는다**(읽기·쓰기는 ANSI,
@@ -6384,6 +6435,7 @@ pub fn run_bash_streamed_cancellable_env(
                 timed_out: false,
                 aborted: false,
                 full_output: None,
+                background_processes: 0,
             };
         }
     };
@@ -6419,12 +6471,16 @@ pub fn run_bash_streamed_cancellable_env(
     let mut stderr_col = BoundedLineCollector::new();
     // 가운데를 버리더라도 다시 실행하지 않고 읽을 수 있게 전체를 따로 모은다.
     let mut full = String::new();
+    let mut full_cut = false;
     let mut on_line = |stream: &str, line: &str| {
         on_line(stream, line);
-        if full.len() + line.len() < MAX_BASH_SPILL_BYTES {
-            full.push_str(line);
-            full.push('\n');
+        if full_cut {
+            return;
         }
+        // 넘친 줄만 빼고 뒤의 짧은 줄을 이으면 빠진 자리가 드러나지 않는다.
+        full_cut = full.len() + line.len() >= MAX_BASH_SPILL_BYTES;
+        full.push_str(if full_cut { BASH_SPILL_CUT_MARK } else { line });
+        full.push('\n');
     };
     let mut timed_out = false;
     let mut aborted = false;
@@ -6531,6 +6587,14 @@ pub fn run_bash_streamed_cancellable_env(
         status.and_then(|s| s.code()).unwrap_or(-1)
     };
     let full_output = (stdout_col.truncated || stderr_col.truncated).then_some(full);
+    // 작업 객체를 닫기 전에 센다 — 닫으면 남은 프로세스가 함께 끝난다.
+    #[cfg(target_os = "windows")]
+    let background_processes = match &job_guard {
+        Some(job) if !timed_out && !aborted => job.lingering(),
+        _ => 0,
+    };
+    #[cfg(not(target_os = "windows"))]
+    let background_processes = 0;
     let stdout = stdout_col.into_vec();
     let stderr = stderr_col.into_vec();
     let early_stop = !timed_out && !aborted && stopped_by_select_first(command, code, stdout.len(), stderr.is_empty());
@@ -6542,6 +6606,7 @@ pub fn run_bash_streamed_cancellable_env(
         timed_out,
         aborted,
         full_output,
+        background_processes,
     }
 }
 
@@ -6558,6 +6623,14 @@ pub fn run_bash_with_cancel(
     control_file: Option<&Path>,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> (ToolOutcome, bool) {
+    // 모델이 쓰는 셸 입구 — 자기 엔진·앱을 끝내는 명령은 권한 모드와 무관하게 실행하지 않는다.
+    // 사용자가 적은 훅(`run_bash_with_cancel_env`)은 검사하지 않는다.
+    let protected = crate::self_guard::protected_pids();
+    if crate::self_guard::targets_self(command, protected) {
+        let reason = crate::self_guard::refusal(protected);
+        let result = json!({ "command": command, "exitCode": -1, "stdout": "", "stderr": reason, "blocked": true });
+        return (ToolOutcome::err(reason, result), false);
+    }
     run_bash_with_cancel_env(command, cwd, timeout, control_file, cancel, &[])
 }
 
@@ -6601,9 +6674,25 @@ pub fn run_bash_with_cancel_env(
         policy_denied: None,
         images: Vec::new(),
     };
+    if stream.background_processes > 0 {
+        outcome.result["backgroundProcessesStopped"] = json!(stream.background_processes);
+        outcome.result["note"] = json!(crate::i18n::tr(
+            "이 명령이 뒤에 띄운 프로세스는 호출이 끝나면서 종료했습니다. 오래 걸리는 작업은 백그라운드로 띄우지 말고 timeout(초, 최대 600)을 지정해 끝날 때까지 실행하세요.",
+            "Processes this command left running in the background were stopped when the call ended. Do not start long work in the background; run it in the foreground with timeout (seconds, up to 600).",
+        ));
+    } else if stream.timed_out && timeout.as_secs() < MAX_BASH_TIMEOUT_SECS {
+        outcome.result["note"] = json!(crate::i18n::tr(
+            "시간 제한을 넘겨 종료했습니다. 더 걸리는 작업은 timeout(초)을 최대 600 까지 지정하세요.",
+            "Stopped at the time limit. For longer work set timeout (seconds) up to 600.",
+        ));
+    }
     if let Some(id) = saved {
         outcome.result["fullOutputArtifactId"] = json!(id);
-        outcome.result["fullOutputNote"] = json!("The middle was cut. Read it with context_restore(artifactId, lineStart, lineEnd) instead of running the command again.");
+        let mut note = "The middle was cut. Read it with context_restore(artifactId, lineStart, lineEnd) instead of running the command again.".to_string();
+        if stream.full_output.as_deref().is_some_and(|text| text.trim_end().ends_with(BASH_SPILL_CUT_MARK)) {
+            note.push_str(" The saved copy stops at 8 MiB; later output was not kept.");
+        }
+        outcome.result["fullOutputNote"] = json!(note);
     }
     (outcome, stream.aborted)
 }
@@ -6695,7 +6784,17 @@ fn compile_glob_set(pattern: &str) -> Result<globset::GlobSet, String> {
     builder.build().map_err(|e| e.to_string())
 }
 
-/// 패턴에서 첫 메타문자 앞의 고정 폴더. 순회에서 늘 빼는 폴더·`..`·링크가 끼면 좁히지 않는다.
+/// 평소 순회가 `dir` 까지 내려가는가 — `.gitignore`·`.connectignore` 로 빠지는 폴더를 가린다.
+fn walk_reaches(cwd: &Path, dir: &Path) -> bool {
+    let target = dir.to_path_buf();
+    workspace_walk_builder(cwd)
+        .filter_entry(move |e| target.starts_with(e.path()))
+        .build()
+        .flatten()
+        .any(|e| e.path() == dir)
+}
+
+/// 패턴에서 첫 메타문자 앞의 고정 폴더. 순회에서 늘 빼는 폴더·`..`·링크·무시된 폴더면 좁히지 않는다.
 fn glob_base_dir(cwd: &Path, pattern: &str) -> Option<PathBuf> {
     let pat = pattern.trim().replace('\\', "/");
     let pat = pat.trim_start_matches("./");
@@ -6711,7 +6810,7 @@ fn glob_base_dir(cwd: &Path, pattern: &str) -> Option<PathBuf> {
             return None;
         }
     }
-    dir.is_dir().then_some(dir)
+    (dir.is_dir() && walk_reaches(cwd, &dir)).then_some(dir)
 }
 
 const REGEX_CACHE_CAP: usize = 64;
@@ -6906,8 +7005,8 @@ fn grep_workspace_in(
     let max_matches = options.offset.saturating_add(options.limit);
     let re = cached_regex(pattern, case_sensitive)?;
     let prefilter = grep_prefilter(pattern, case_sensitive);
-    let page = |mut hits: Vec<GrepHit>| -> (Vec<Value>, bool) {
-        hits.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+    // 받은 순서 그대로 자른다 — 정렬은 순서가 정해지지 않은 결과에만 부른 쪽에서 한다.
+    let page = |hits: Vec<GrepHit>| -> (Vec<Value>, bool) {
         let over = hits.len() > max_matches;
         let rows = hits
             .into_iter()
@@ -6943,6 +7042,11 @@ fn grep_workspace_in(
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().min(4))
         .unwrap_or(2);
+    // plan/45 F-01: 병렬 순회는 상한에 닿으면 끝나 어느 일치가 모일지 정해지지 않는다. 잘리지 않는
+    // 검색에만 쓰고, 잘리거나 `offset` 이 있으면 아래 순서 고정 순회로 찾는다.
+    if options.offset > 0 {
+        return Ok(grep_in_path_order(cwd, root, &re, prefilter.as_ref(), options, max_matches, threads, page));
+    }
     let mut builder = workspace_walk_builder(root);
     builder.threads(threads);
 
@@ -6969,27 +7073,10 @@ fn grep_workspace_in(
             let Ok(entry) = entry_res else {
                 return ignore::WalkState::Continue;
             };
-            if entry.depth() == 0 {
+            if !grep_wants(&entry, &cwd, root, options) {
                 return ignore::WalkState::Continue;
             }
             let path = entry.path();
-            if entry.path_is_symlink() || is_symlink_or_junction(path) {
-                return ignore::WalkState::Continue;
-            }
-            let Some(ft) = entry.file_type() else {
-                return ignore::WalkState::Continue;
-            };
-            if !ft.is_file() {
-                return ignore::WalkState::Continue;
-            }
-            // 이름으로 거를 수 있으면 파일을 열기 전에.
-            if let Some(glob) = &options.glob {
-                let from_root = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
-                let from_cwd = path.strip_prefix(&cwd).unwrap_or(path).to_string_lossy().replace('\\', "/");
-                if !glob.is_match(&from_root) && !glob.is_match(&from_cwd) {
-                    return ignore::WalkState::Continue;
-                }
-            }
             let cur = match_count.load(Ordering::Relaxed);
             if cur > max_matches {
                 truncated.store(true, Ordering::Relaxed);
@@ -7023,11 +7110,93 @@ fn grep_workspace_in(
         })
     });
 
-    let (matches, over) = page(collected.into_inner().unwrap_or_else(|e| e.into_inner()));
-    let is_trunc = truncated.load(Ordering::Relaxed) || over;
+    let mut hits = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+    if truncated.load(Ordering::Relaxed) || hits.len() > max_matches {
+        return Ok(grep_in_path_order(cwd, root, &re, prefilter.as_ref(), options, max_matches, threads, page));
+    }
+    hits.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+    let (matches, is_trunc) = page(hits);
     let mut skipped_large = skipped.into_inner().unwrap_or_else(|e| e.into_inner());
     skipped_large.sort();
     Ok(GrepOutcome { matches, scanned: scanned.load(Ordering::Relaxed), truncated: is_trunc, skipped_large })
+}
+
+/// 검색할 파일인가 — 폴더·링크와 `glob` 에 맞지 않는 이름은 열지 않는다.
+fn grep_wants(entry: &ignore::DirEntry, cwd: &Path, root: &Path, options: &GrepOptions) -> bool {
+    let path = entry.path();
+    if entry.depth() == 0 || entry.path_is_symlink() || is_symlink_or_junction(path) || !entry.file_type().is_some_and(|t| t.is_file()) {
+        return false;
+    }
+    let Some(glob) = &options.glob else { return true };
+    let relative = |base: &Path| path.strip_prefix(base).unwrap_or(path).to_string_lossy().replace('\\', "/");
+    glob.is_match(relative(root)) || glob.is_match(relative(cwd))
+}
+
+/// 한 번에 나눠 읽는 파일 수 — 상한에 닿아 멈출 때 더 읽는 양의 한도이기도 하다.
+const GREP_ORDERED_BATCH: usize = 64;
+
+/// 경로 순서로 찾는다 — 같은 검색은 늘 같은 순서라 `offset` 쪽 나눔이 빠지거나 겹치지 않는다.
+/// 파일은 묶음마다 나눠 읽고 결과는 경로 순서로 잇는다.
+#[allow(clippy::too_many_arguments)]
+fn grep_in_path_order(
+    cwd: &Path,
+    root: &Path,
+    re: &regex::Regex,
+    prefilter: Option<&regex::Regex>,
+    options: &GrepOptions,
+    max_matches: usize,
+    threads: usize,
+    page: impl Fn(Vec<GrepHit>) -> (Vec<Value>, bool),
+) -> GrepOutcome {
+    let mut files = workspace_walk_builder(root)
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .build()
+        .flatten()
+        .filter(|entry| grep_wants(entry, cwd, root, options));
+    let mut hits = Vec::new();
+    let mut scanned = 0usize;
+    let mut skipped_large = Vec::new();
+    'batches: loop {
+        let batch: Vec<ignore::DirEntry> = files.by_ref().take(GREP_ORDERED_BATCH).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let remain = max_matches + 1 - hits.len();
+        // `Err` 는 너무 커서 건너뛴 파일이다.
+        let search = |entry: &ignore::DirEntry, re: &regex::Regex| {
+            let path = entry.path();
+            if entry.metadata().map(|m| m.len()).unwrap_or(0) > GREP_WALK_MAX_BYTES {
+                return Err(path.strip_prefix(cwd).unwrap_or(path).to_string_lossy().replace('\\', "/"));
+            }
+            Ok(grep_single_file(cwd, path, re, prefilter, options, remain))
+        };
+        let found = std::thread::scope(|scope| {
+            let parts: Vec<_> = batch
+                .chunks(batch.len().div_ceil(threads.max(1)))
+                .map(|part| {
+                    let (re, search) = (re.clone(), &search);
+                    scope.spawn(move || part.iter().map(|entry| search(entry, &re)).collect::<Vec<_>>())
+                })
+                .collect();
+            parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect::<Vec<_>>()
+        });
+        for result in found {
+            match result {
+                Err(path) => skipped_large.push(path),
+                Ok(Some(found)) => {
+                    scanned += 1;
+                    hits.extend(found);
+                }
+                Ok(None) => {}
+            }
+            if hits.len() > max_matches {
+                break 'batches;
+            }
+        }
+    }
+    skipped_large.sort();
+    let (matches, truncated) = page(hits);
+    GrepOutcome { matches, scanned, truncated, skipped_large }
 }
 
 /// 패치 안의 파일 하나.
@@ -8729,6 +8898,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_float_timeout_is_honoured() {
+        let input = normalize_tool_input(&json!({ "command": "x", "timeout": 600.0, "edits": [{ "startLine": 3.0 }] }));
+        assert_eq!(clamp_timeout(input["timeout"].as_u64()), 600);
+        assert_eq!(input["edits"][0]["startLine"].as_u64(), Some(3));
+        let other = normalize_tool_input(&json!({ "timeout": 1.5, "x": -2.0 }));
+        assert_eq!(other["timeout"].as_f64(), Some(1.5));
+        assert_eq!(other["x"].as_i64(), Some(-2));
+    }
+
+    #[test]
+    fn a_command_that_would_end_this_process_is_not_run() {
+        let dir = std::env::temp_dir();
+        // `-WhatIf` — 차단이 빠져도 아무것도 종료하지 않는다.
+        for command in [
+            format!("Stop-Process -Id {} -WhatIf; Write-Output ran", std::process::id()),
+            "Get-Process connect-engine -ErrorAction SilentlyContinue | Stop-Process -WhatIf; Write-Output ran".to_string(),
+        ] {
+            let (outcome, aborted) = run_bash_with_cancel(&command, &dir, Duration::from_secs(30), None, None);
+            assert!(!outcome.ok && !aborted, "{command}");
+            assert_eq!(outcome.result["blocked"], json!(true), "{command}");
+            assert_eq!(outcome.result["stdout"], json!(""), "{command}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stopped_background_processes_and_time_limits_are_reported() {
+        let dir = std::env::temp_dir();
+        let run = |command: &str, seconds: u64| run_bash_with_cancel(command, &dir, Duration::from_secs(seconds), None, None).0;
+
+        let left = run("Start-Process -FilePath ping -ArgumentList '-n','60','127.0.0.1' -WindowStyle Hidden; Start-Sleep -Seconds 1", 60);
+        assert!(left.ok, "{}", left.result);
+        assert!(left.result["backgroundProcessesStopped"].as_u64() >= Some(1), "{}", left.result);
+        assert!(left.result["note"].is_string(), "{}", left.result);
+
+        for command in ["Write-Output ok", "cmd /c echo ok", "ping -n 1 127.0.0.1"] {
+            let done = run(command, 60);
+            assert!(done.result.get("note").is_none(), "{command}: {}", done.result);
+        }
+
+        let slow = run("Start-Sleep -Seconds 20", 1);
+        assert_eq!(slow.message, "timeout after 1s");
+        assert!(slow.result["note"].as_str().is_some_and(|n| n.contains("600")), "{}", slow.result);
+    }
+
+    #[test]
     fn bash_timeout_clamped() {
         assert_eq!(clamp_timeout(None), 60);
         assert_eq!(clamp_timeout(Some(0)), 1);
@@ -9266,6 +9481,29 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// plan/45 F-01: 잘리는 검색을 `offset` 으로 이어 읽으면 빠지거나 겹치지 않아야 한다.
+    #[test]
+    fn grep_pages_neither_skip_nor_repeat_matches() {
+        let dir = std::env::temp_dir().join(format!("connect-greppage-{}", uuid::Uuid::new_v4().simple()));
+        for i in 0..200 {
+            let sub = dir.join(format!("m{i:03}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("a.txt"), "needle\nneedle\n").unwrap();
+        }
+        let page = |mode: &str, key: &str, offset: usize| -> Vec<Value> {
+            let input = json!({ "pattern": "needle", "output_mode": mode, "head_limit": 30, "offset": offset });
+            let out = execute("grep", &input, &dir, PermissionMode::ReadOnly, None);
+            out.result[key].as_array().cloned().unwrap_or_default()
+        };
+        for (mode, key, total) in [("content", "matches", 400), ("files_with_matches", "files", 200)] {
+            let all: Vec<String> = (0..total).step_by(30).flat_map(|o| page(mode, key, o)).map(|v| v.to_string()).collect();
+            assert_eq!(all.len(), total, "{mode}");
+            assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), total, "{mode}");
+            assert_eq!(page(mode, key, 0), page(mode, key, 0), "{mode}: 같은 호출은 같은 결과");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_glob_with_a_fixed_folder_walks_only_that_folder() {
         let dir = std::env::temp_dir().join(format!("connect-globdir-{}", uuid::Uuid::new_v4().simple()));
@@ -9280,6 +9518,27 @@ pub(crate) mod tests {
         }
         let found = execute("glob", &json!({ "pattern": "a/b/**/*.rs" }), &dir, PermissionMode::ReadOnly, None);
         assert_eq!(found.result["paths"], json!(["a/b/c/one.rs"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fixed_folder_that_the_walk_ignores_is_not_searched() {
+        let dir = std::env::temp_dir().join(format!("connect-globignore-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("build/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+        std::fs::write(dir.join("build/sub/gen.js"), "").unwrap();
+        std::fs::write(dir.join("src/app.js"), "").unwrap();
+        for pattern in ["build/**/*.js", "build/sub/*.js"] {
+            let found = execute("glob", &json!({ "pattern": pattern }), &dir, PermissionMode::ReadOnly, None);
+            assert_eq!(found.result["paths"], json!([]), "{pattern}");
+        }
+        let found = execute("glob", &json!({ "pattern": "src/*.js" }), &dir, PermissionMode::ReadOnly, None);
+        assert_eq!(found.result["paths"], json!(["src/app.js"]));
+        assert_eq!(glob_base_dir(&dir, "src/*.js"), Some(dir.join("src")));
+        // 폴더를 직접 준 요청은 그대로 그 안을 본다.
+        let found = execute("glob", &json!({ "pattern": "**/*.js", "path": "build" }), &dir, PermissionMode::ReadOnly, None);
+        assert_eq!(found.result["paths"].as_array().unwrap().len(), 1, "{}", found.result);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11271,6 +11530,25 @@ mod plan32_tests {
         assert!(run(&mut ex, &dir, "patch_file", json!({ "patch": patch })).ok);
         let out = run(&mut ex, &dir, "write_file", json!({ "path": "a.txt", "content": "final\n" }));
         assert!(out.ok, "{}", out.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shell_output_over_the_kept_size_ends_with_a_mark_and_has_no_gap() {
+        let dir = std::env::temp_dir().join(format!("cc-spill-max-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let command = if cfg!(windows) {
+            "$a = 'x' * 1048576; 1..9 | ForEach-Object { $a }; 'tail-line'"
+        } else {
+            "a=$(head -c 1048576 /dev/zero | tr '\\0' x); for i in 1 2 3 4 5 6 7 8 9; do printf '%s\\n' \"$a\"; done; echo tail-line"
+        };
+        let (outcome, _) = run_bash_with_cancel(command, &dir, Duration::from_secs(120), None, None);
+        let id = outcome.result["fullOutputArtifactId"].as_str().expect("saved");
+        let full = crate::gate::ArtifactRepository::open(&dir).get(id).expect("artifact");
+        assert!(full.trim_end().ends_with("[output cut at 8 MiB]"), "{} bytes", full.len());
+        assert!(!full.contains("tail-line"), "a later line must not be joined on after the cut");
+        assert!(outcome.result["fullOutputNote"].as_str().unwrap().contains("8 MiB"));
+        let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

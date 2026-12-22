@@ -117,12 +117,14 @@ pub enum Read<T> {
     Got(T),
     /// UI Automation 이 답했지만 읽을 것이 없다(읽지 않는 종류·가려짐·다른 요소).
     Nothing,
-    /// 답이 제때 오지 않았거나 앞의 요청이 아직 끝나지 않았다.
+    /// 답이 제때 오지 않았다.
     Timeout,
+    /// 앞의 요청이 아직 끝나지 않아 보내지 않았다.
+    Busy,
 }
 
 /// 처리 중인 요청 수 — UIA 스레드는 하나라서, 멈춘 앱에 걸린 요청 뒤로 다른 요청이 줄을 서면 낡은 요청이 쌓인다.
-/// 하나라도 처리 중이면 새 요청은 줄을 서지 않고 바로 `Timeout` 을 받는다.
+/// 하나라도 처리 중이면 새 요청은 줄을 서지 않고 바로 `Busy` 를 받는다.
 pub struct InFlight(std::sync::atomic::AtomicUsize);
 
 /// 처리 중 표 — 작업 스레드가 요청을 끝내거나 버릴 때(패닉 포함) 드롭되어 풀린다.
@@ -195,13 +197,13 @@ fn worker() -> Option<&'static Sender<Request>> {
         .as_ref()
 }
 
-/// 요청 하나를 보내고 `REPLY_TIMEOUT` 안에 답을 받는다. 앞의 요청이 아직 처리 중이면 보내지 않고 `Timeout`.
+/// 요청 하나를 보내고 `REPLY_TIMEOUT` 안에 답을 받는다. 앞의 요청이 아직 처리 중이면 보내지 않고 `Busy`.
 fn ask<T>(make: impl FnOnce(Sender<Option<T>>, Ticket) -> Request) -> Read<T> {
     ask_within(REPLY_TIMEOUT, make)
 }
 
 fn ask_within<T>(limit: Duration, make: impl FnOnce(Sender<Option<T>>, Ticket) -> Request) -> Read<T> {
-    let Some(ticket) = IN_FLIGHT.try_begin() else { return Read::Timeout };
+    let Some(ticket) = IN_FLIGHT.try_begin() else { return Read::Busy };
     let Some(tx) = worker() else { return Read::Nothing };
     let (reply, answer) = channel();
     if tx.send(make(reply, ticket)).is_err() {
@@ -222,7 +224,7 @@ fn read_control_at(p: Point, self_pid: u32) -> Read<Control> {
 pub fn control_at(p: Point, self_pid: u32) -> Option<Control> {
     match read_control_at(p, self_pid) {
         Read::Got(control) => Some(control),
-        Read::Nothing | Read::Timeout => None,
+        Read::Nothing | Read::Timeout | Read::Busy => None,
     }
 }
 
@@ -230,7 +232,7 @@ pub fn control_at(p: Point, self_pid: u32) -> Option<Control> {
 pub fn controls_in(hwnd: isize, self_pid: u32) -> Option<Vec<Rect>> {
     match ask_within(MAP_TIMEOUT, |reply, ticket| Request::Map { hwnd, self_pid, reply, _ticket: ticket }) {
         Read::Got(rects) => Some(rects),
-        Read::Nothing | Read::Timeout => None,
+        Read::Nothing | Read::Timeout | Read::Busy => None,
     }
 }
 
@@ -358,6 +360,7 @@ pub fn invoke_in(hwnd: isize, p: Point, self_pid: u32) -> Invoked {
     match ask_within(MAP_TIMEOUT, |reply, ticket| Request::In { hwnd, p, act: true, self_pid, reply, _ticket: ticket }) {
         Read::Got(Inside::Acted(outcome)) => outcome,
         Read::Timeout => Invoked::Unknown,
+        Read::Busy => Invoked::NotSent,
         _ => Invoked::Unsupported,
     }
 }
@@ -374,7 +377,7 @@ pub fn has_password(hwnd: isize, self_pid: u32) -> Option<bool> {
 pub fn focused_field(window_pid: u32) -> Option<FieldRef> {
     match ask(|reply, ticket| Request::Focus { hwnd_pid: window_pid, reply, _ticket: ticket }) {
         Read::Got(field) => Some(field),
-        Read::Nothing | Read::Timeout => None,
+        Read::Nothing | Read::Timeout | Read::Busy => None,
     }
 }
 
@@ -394,7 +397,7 @@ pub fn classify_state(read: Read<Control>, bound_id: &str) -> StateRead {
     match read {
         Read::Got(now) if now.id == bound_id => StateRead::Now(now.state),
         Read::Got(_) | Read::Nothing => StateRead::Gone,
-        Read::Timeout => StateRead::Unavailable,
+        Read::Timeout | Read::Busy => StateRead::Unavailable,
     }
 }
 
