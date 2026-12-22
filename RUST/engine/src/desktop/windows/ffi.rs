@@ -275,6 +275,9 @@ extern "system" {
     fn SendInput(count: u32, inputs: *const INPUT, size: i32) -> u32;
     fn GetAsyncKeyState(vk: i32) -> i16;
     fn GetForegroundWindow() -> HWND;
+    fn SetForegroundWindow(hwnd: HWND) -> i32;
+    fn BringWindowToTop(hwnd: HWND) -> i32;
+    fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
     fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
     fn GetGUIThreadInfo(thread: u32, info: *mut GUITHREADINFO) -> i32;
     fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
@@ -418,6 +421,34 @@ fn unicode_events(units: &[u16]) -> Vec<INPUT> {
 pub fn async_key_down(vk: i32) -> bool {
     // SAFETY: 값만 넘기는 호출이다.
     unsafe { GetAsyncKeyState(vk) < 0 }
+}
+
+/// 창을 앞으로 가져온다(P4-2). `SetForegroundWindow` 가 거절되면 지금 앞 창의 입력 큐에 잠깐 붙어 다시 시도한다.
+pub fn activate_window(hwnd: HWND) -> bool {
+    // SAFETY: 값 인자만 쓴다(`msg` 는 지역 구조체). 붙인 입력 큐는 같은 블록에서 뗀다.
+    unsafe {
+        // 작업 스레드에는 메시지 큐가 없다 — 없으면 `AttachThreadInput` 이 실패한다.
+        let mut msg = HookMsg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt_x: 0, pt_y: 0 };
+        PeekMessageW(&mut msg, 0, 0, 0, 0);
+        if SetForegroundWindow(hwnd) == 0 || foreground_root() != Some(hwnd) {
+            let other = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+            let own = GetCurrentThreadId();
+            let attached = other != 0 && other != own && AttachThreadInput(own, other, 1) != 0;
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            if attached {
+                AttachThreadInput(own, other, 0);
+            }
+        }
+    }
+    // 창이 실제로 앞에 오기까지 잠깐 기다린다.
+    for _ in 0..10 {
+        if foreground_root() == Some(hwnd) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    false
 }
 
 pub fn foreground_root() -> Option<HWND> {
@@ -673,6 +704,7 @@ mod tests {
 /// 보이는 최상위 창 하나 — 가림 처리에 쓴다.
 #[derive(Debug, Clone, Copy)]
 pub struct TopWindow {
+    pub hwnd: HWND,
     pub pid: u32,
     /// (x, y, width, height)
     pub rect: (i32, i32, i32, i32),
@@ -706,6 +738,7 @@ extern "system" fn collect_top_window(hwnd: HWND, lparam: isize) -> i32 {
         let mut cloak = 0u32;
         let cloaked = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloak, 4) == 0 && cloak != 0;
         out.push(TopWindow {
+            hwnd,
             pid,
             rect: (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
             affinity,

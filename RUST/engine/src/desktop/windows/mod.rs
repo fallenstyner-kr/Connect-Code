@@ -110,6 +110,18 @@ impl DesktopDriver for WindowsDriver {
         uia::control_at(p, ffi::current_pid())
     }
 
+    fn front_app_window(&self) -> Option<WindowRef> {
+        focus::front_app_window()
+    }
+
+    fn activate(&self, window: &WindowRef) -> bool {
+        ffi::activate_window(window.hwnd)
+    }
+
+    fn controls_in(&self, window: &WindowRef) -> Option<Vec<Rect>> {
+        uia::controls_in(window.hwnd, ffi::current_pid())
+    }
+
     fn focused_field(&self, window: &WindowRef) -> Option<FieldRef> {
         uia::focused_field(window.pid)
     }

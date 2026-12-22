@@ -3820,11 +3820,12 @@ fn run_desktop(ctx: &Ctx, ipc_inbox: IpcInbox) {
                 // 옛 창을 먼저 닫는다.
                 _mark_window = None;
                 if let Some(payload) = payload {
+                    let lifetime = mark_overlay::lifetime(&payload);
                     _mark_window = mark_overlay::MarkOverlay::show(el, &payload);
                     if _mark_window.is_some() {
                         let (proxy, generation) = (proxy_for_marks.clone(), marks_generation);
                         thread::spawn(move || {
-                            thread::sleep(mark_overlay::MARK_LIFETIME);
+                            thread::sleep(lifetime);
                             let _ = proxy.send_event(Cmd::DesktopMarksExpired(generation));
                         });
                     }

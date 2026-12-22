@@ -311,7 +311,7 @@ impl WebviewRenderer {
             }
             // P4-1: 화면 표시 — 호스트의 덧씌움 창이 그린다.
             "desktop-mark" => {
-                self.write(json!({ "type": "desktopMark", "marks": event["marks"].clone(), "display": event["display"].clone() }));
+                self.write(json!({ "type": "desktopMark", "marks": event["marks"].clone(), "display": event["display"].clone(), "ttlMs": event["ttlMs"].clone() }));
             }
             // P4-9: Dry-run 미리보기 — 화면에만 그린다(누를 것이 없다).
             "desktop-dry-run-preview" => {

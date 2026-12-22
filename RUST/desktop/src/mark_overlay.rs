@@ -16,8 +16,12 @@ pub fn overlay_hwnd() -> isize {
     OVERLAY.load(Ordering::SeqCst)
 }
 
-/// 표시가 저절로 사라지는 시간.
-pub const MARK_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
+/// 표시가 저절로 사라지는 시간(엔진이 더 짧게 정할 수 있다).
+const MARK_LIFETIME_MS: u64 = 60_000;
+
+pub fn lifetime(payload: &Value) -> std::time::Duration {
+    std::time::Duration::from_millis(payload["ttlMs"].as_u64().unwrap_or(MARK_LIFETIME_MS).min(MARK_LIFETIME_MS))
+}
 
 pub struct MarkOverlay {
     // 필드 순서대로 드롭한다 — 웹뷰가 창보다 먼저 닫혀야 한다.
@@ -88,6 +92,7 @@ html,body{margin:0;padding:0;overflow:hidden;background:transparent;font-family:
 .label{padding:4px 10px;border-radius:6px;background:#1d4ed8;color:#fff;font-size:15px;font-weight:600;white-space:nowrap;box-shadow:0 1px 6px rgba(0,0,0,.45)}
 .box{border:3px solid #f97316;border-radius:8px;box-shadow:0 0 0 1px #fff}
 .pointer{width:56px;height:56px;border-radius:50%;border:4px solid #2563eb;box-shadow:0 0 0 2px #fff}
+.number{width:28px;height:28px;border-radius:50%;background:#1d4ed8;color:#fff;border:2px solid #fff;font-size:14px;font-weight:700;line-height:24px;text-align:center;box-shadow:0 1px 4px rgba(0,0,0,.5)}
 svg{position:absolute;left:0;top:0;width:100%;height:100%}
 </style><body><script>
 function draw(){
@@ -106,7 +111,8 @@ function draw(){
       return;
     }
     var e=document.createElement("div"); e.className="m "+String(k.kind);
-    if(k.kind==="label"){ e.textContent=String(k.text||""); }
+    if(k.kind==="label"||k.kind==="number"){ e.textContent=String(k.text||""); }
+    if(k.kind==="number"){ x-=14; y-=14; }
     if(k.kind==="box"){ x-=10; y-=10; e.style.width=(w+20)+"px"; e.style.height=(h+20)+"px"; }
     if(k.kind==="pointer"){ x-=28; y-=28; }
     e.style.left=Math.max(0,x)+"px"; e.style.top=Math.max(0,y)+"px";
@@ -134,5 +140,12 @@ mod tests {
     fn the_overlay_page_never_parses_model_text_as_html() {
         assert!(!PAGE.contains("innerHTML") && !PAGE.contains("insertAdjacentHTML") && !PAGE.contains("document.write"));
         assert!(PAGE.contains("e.textContent=String(k.text"));
+    }
+
+    #[test]
+    fn a_shorter_lifetime_is_honored_but_never_a_longer_one() {
+        assert_eq!(lifetime(&json!({ "ttlMs": 20_000 })).as_secs(), 20);
+        assert_eq!(lifetime(&json!({ "ttlMs": null })).as_secs(), 60);
+        assert_eq!(lifetime(&json!({ "ttlMs": 999_999 })).as_secs(), 60);
     }
 }

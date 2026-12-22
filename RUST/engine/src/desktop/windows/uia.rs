@@ -8,17 +8,23 @@ use crate::desktop::driver::{Control, FieldRef, Point, Rect, Role};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::OnceLock;
 use std::time::Duration;
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, UIA_ExpandCollapsePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    IUIAutomationTogglePattern, TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
 };
 
 /// 한 번의 읽기에 기다리는 상한.
 const REPLY_TIMEOUT: Duration = Duration::from_millis(800);
 /// 맨 안쪽 요소가 글자·그림이면 위로 올라가는 최대 단계 (버튼 글자·아이콘이 가장 안쪽일 수 있다).
 const MAX_CLIMB: usize = 4;
+/// 창 전체 읽기(P4-2)의 시간·개수 한도.
+const MAP_TIMEOUT: Duration = Duration::from_millis(1500);
+const MAP_SCAN: i32 = 3000;
+const MAP_LIMIT: usize = 200;
 const NAME_MAX_CHARS: usize = 96;
 
 // UIA_CONTROLTYPE_ID 값 (UIAutomationClient.h).
@@ -96,6 +102,7 @@ pub fn state_from_expand(state: i32) -> Option<bool> {
 // ─────────────────────────── COM 스레드 ───────────────────────────
 
 enum Request {
+    Map { hwnd: isize, self_pid: u32, reply: Sender<Option<Vec<Rect>>>, _ticket: Ticket },
     ControlAt { x: i32, y: i32, self_pid: u32, reply: Sender<Option<Control>>, _ticket: Ticket },
     Focus { hwnd_pid: u32, reply: Sender<Option<FieldRef>>, _ticket: Ticket },
 }
@@ -160,6 +167,9 @@ fn worker() -> Option<&'static Sender<Request>> {
                 };
                 while let Ok(request) = rx.recv() {
                     match request {
+                        Request::Map { hwnd, self_pid, reply, _ticket } => {
+                            let _ = reply.send(read_map(&automation, hwnd, self_pid));
+                        }
                         Request::ControlAt { x, y, self_pid, reply, _ticket } => {
                             let _ = reply.send(read_control(&automation, x, y, self_pid));
                         }
@@ -176,13 +186,17 @@ fn worker() -> Option<&'static Sender<Request>> {
 
 /// 요청 하나를 보내고 `REPLY_TIMEOUT` 안에 답을 받는다. 앞의 요청이 아직 처리 중이면 보내지 않고 `Timeout`.
 fn ask<T>(make: impl FnOnce(Sender<Option<T>>, Ticket) -> Request) -> Read<T> {
+    ask_within(REPLY_TIMEOUT, make)
+}
+
+fn ask_within<T>(limit: Duration, make: impl FnOnce(Sender<Option<T>>, Ticket) -> Request) -> Read<T> {
     let Some(ticket) = IN_FLIGHT.try_begin() else { return Read::Timeout };
     let Some(tx) = worker() else { return Read::Nothing };
     let (reply, answer) = channel();
     if tx.send(make(reply, ticket)).is_err() {
         return Read::Nothing;
     }
-    match answer.recv_timeout(REPLY_TIMEOUT) {
+    match answer.recv_timeout(limit) {
         Ok(Some(value)) => Read::Got(value),
         Ok(None) => Read::Nothing,
         Err(_) => Read::Timeout,
@@ -198,6 +212,65 @@ pub fn control_at(p: Point, self_pid: u32) -> Option<Control> {
     match read_control_at(p, self_pid) {
         Read::Got(control) => Some(control),
         Read::Nothing | Read::Timeout => None,
+    }
+}
+
+/// 창 안의 누를 수 있는 컨트롤 사각형(P4-2). 이름·값은 읽지 않는다.
+pub fn controls_in(hwnd: isize, self_pid: u32) -> Option<Vec<Rect>> {
+    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::Map { hwnd, self_pid, reply, _ticket: ticket }) {
+        Read::Got(rects) => Some(rects),
+        Read::Nothing | Read::Timeout => None,
+    }
+}
+
+fn read_map(automation: &IUIAutomation, hwnd: isize, self_pid: u32) -> Option<Vec<Rect>> {
+    // SAFETY: 아래는 모두 유효한 COM 포인터의 읽기 전용 호출이다. 값·텍스트·이름은 가져오지 않는다.
+    unsafe {
+        let root = automation.ElementFromHandle(HWND(hwnd as *mut std::ffi::c_void)).ok()?;
+        let cache = automation.CreateCacheRequest().ok()?;
+        for property in [
+            UIA_ControlTypePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_ProcessIdPropertyId,
+        ] {
+            cache.AddProperty(property).ok()?;
+        }
+        let condition = automation.ControlViewCondition().ok()?;
+        let all = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache).ok()?;
+        let mut rects = Vec::new();
+        for i in 0..all.Length().ok()?.min(MAP_SCAN) {
+            let Ok(element) = all.GetElement(i) else { continue };
+            let (Ok(control_type), Ok(pid), Ok(enabled), Ok(password), Ok(offscreen), Ok(r)) = (
+                element.CachedControlType(),
+                element.CachedProcessId(),
+                element.CachedIsEnabled(),
+                element.CachedIsPassword(),
+                element.CachedIsOffscreen(),
+                element.CachedBoundingRectangle(),
+            ) else {
+                continue;
+            };
+            let info = Info {
+                pid,
+                self_pid,
+                enabled: enabled.as_bool(),
+                password: password.as_bool(),
+                offscreen: offscreen.as_bool(),
+                control_type: control_type.0,
+                toggle_available: false,
+            };
+            let (width, height) = (r.right - r.left, r.bottom - r.top);
+            if accept(&info).is_some() && width >= 1 && height >= 1 {
+                rects.push(Rect { x: r.left, y: r.top, width, height });
+                if rects.len() == MAP_LIMIT {
+                    break;
+                }
+            }
+        }
+        Some(rects)
     }
 }
 

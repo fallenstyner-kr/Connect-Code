@@ -12,6 +12,28 @@ pub fn foreground() -> Option<WindowRef> {
     ffi::foreground_root().map(window_ref)
 }
 
+/// 사용자가 보던 앱 창(P4-2): Z 순서에서 Connect Code·도구 창·덧씌움 창·작은 창·바탕 화면이 아닌 첫 창.
+/// 항상 위 창(시계·위젯 따위)은 다른 후보가 없을 때만 고른다.
+pub fn front_app_window() -> Option<WindowRef> {
+    const WS_EX_TOPMOST: u32 = 0x8;
+    const WS_EX_TOOLWINDOW: u32 = 0x80;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    let usable = |w: &ffi::TopWindow| {
+        if w.cloaked || w.ex_style & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) != 0 || w.rect.2 < 100 || w.rect.3 < 60 {
+            return None;
+        }
+        let window = window_ref(w.hwnd);
+        let desktop = window.title == "Program Manager" && window.exe.eq_ignore_ascii_case("explorer.exe");
+        (!window.title.is_empty() && !desktop && !is_own_window(&window)).then_some(window)
+    };
+    let windows = ffi::top_level_windows();
+    windows
+        .iter()
+        .filter(|w| w.ex_style & WS_EX_TOPMOST == 0)
+        .find_map(usable)
+        .or_else(|| windows.iter().find_map(usable))
+}
+
 pub fn focused_control(window: &WindowRef) -> Option<FocusRef> {
     let (thread, _) = ffi::window_pid(window.hwnd);
     ffi::focus_of(thread).map(|hwnd| FocusRef { hwnd })
@@ -147,7 +169,7 @@ mod tests {
     }
 
     fn win(rect: (i32, i32, i32, i32)) -> ffi::TopWindow {
-        ffi::TopWindow { pid: 1, rect, affinity: 0, cloaked: false, ex_style: 0 }
+        ffi::TopWindow { hwnd: 0, pid: 1, rect, affinity: 0, cloaked: false, ex_style: 0 }
     }
     fn intersects(a: &Rect, b: &Rect) -> bool {
         a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y

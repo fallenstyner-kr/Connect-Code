@@ -225,12 +225,13 @@ pub enum FakeCall {
     KeyUp { key: Key },
     Type { unit: TypeUnit },
     Open { app: KnownApp },
+    Activate { hwnd: isize },
 }
 
 impl FakeCall {
     /// 실제 입력을 보내는 호출인가 — "입력 0" 단언의 기준.
     fn is_input(&self) -> bool {
-        !matches!(self, FakeCall::Display | FakeCall::Capture { .. } | FakeCall::Cursor)
+        !matches!(self, FakeCall::Display | FakeCall::Capture { .. } | FakeCall::Cursor | FakeCall::Activate { .. })
     }
 }
 
@@ -588,6 +589,31 @@ impl DesktopDriver for FakeDriver {
             rect: r,
             state: self.state_of(c),
         })
+    }
+
+    fn front_app_window(&self) -> Option<WindowRef> {
+        self.script.windows.iter().find(|w| !w.own).and_then(|w| self.window_ref(w.hwnd))
+    }
+
+    fn activate(&self, window: &WindowRef) -> bool {
+        self.record(FakeCall::Activate { hwnd: window.hwnd });
+        let mut st = self.st();
+        st.foreground_override = Some((st.now, window.hwnd));
+        true
+    }
+
+    fn controls_in(&self, window: &WindowRef) -> Option<Vec<Rect>> {
+        let frame = rect_of(self.script.windows.iter().find(|w| w.hwnd == window.hwnd)?.rect);
+        let gone = self.st().gone.clone();
+        Some(
+            self.script
+                .controls
+                .iter()
+                .filter(|c| !gone.contains(&c.id) && role_of(&c.role).is_some())
+                .map(|c| rect_of(c.rect))
+                .filter(|r| r.x >= frame.x && r.y >= frame.y && r.x < frame.x + frame.width && r.y < frame.y + frame.height)
+                .collect(),
+        )
     }
 
     fn focused_field(&self, _window: &WindowRef) -> Option<FieldRef> {

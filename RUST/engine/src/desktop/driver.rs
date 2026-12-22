@@ -315,6 +315,21 @@ pub trait DesktopDriver: Send + Sync {
     fn attach_interrupts(&self, bus: &std::sync::Arc<super::interrupt::InterruptBus>) {
         let _ = bus;
     }
+    // ── P4-2: 번호 선택
+    /// 사용자가 보던 앱 창 — Connect Code 가 아닌 맨 앞 창.
+    fn front_app_window(&self) -> Option<WindowRef> {
+        None
+    }
+    /// 창을 앞으로. 입력은 보내지 않는다. 실패하면 `false`.
+    fn activate(&self, window: &WindowRef) -> bool {
+        let _ = window;
+        false
+    }
+    /// 창 안의 누를 수 있는 컨트롤 사각형(물리 픽셀). 읽지 못하면 `None`.
+    fn controls_in(&self, window: &WindowRef) -> Option<Vec<Rect>> {
+        let _ = window;
+        None
+    }
     // ── 시계: 실행기의 대기를 FakeDriver 에서 실제로 기다리지 않고 시험하려고 드라이버에 둔다.
     fn pause(&self, ms: u64);
     fn now_ms(&self) -> u64;

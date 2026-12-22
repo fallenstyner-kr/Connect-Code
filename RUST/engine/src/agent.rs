@@ -876,6 +876,27 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
         }
 
+        // `/numbers` · `/click N` (P4-2) — 모델을 거치지 않는다.
+        if let Some(command) = crate::desktop::numbers::command(&prompt) {
+            undo.drop_last_checkpoint();
+            renderer.ensure_started();
+            let ctx = DesktopCallCtx {
+                renderer: &mut renderer,
+                control_file: &control_file,
+                settings: &settings,
+                terminal: args.terminal,
+                yes: args.yes,
+                host_control: has_host_control(args),
+                queue: &mut queue,
+                cancel_tx: &cancel_tx,
+                cancel_rx: cancel_rx.clone(),
+            };
+            let reply = desktop_numbers(ctx, &mut desktop_state, command).await;
+            renderer.command_reply(&reply, false);
+            final_text = reply;
+            continue;
+        }
+
         // slash command 워크플로 — /plan-execute · /goal · /ultrawork · /help · /version.
         // 자율 루프 7종은 가짜 완료 클로저 대신 실제 LLM + 도구 루프로 진입한다 (BUG-003).
         if let Some((workflow, objective)) =
@@ -7757,6 +7778,149 @@ async fn run_desktop_tool(
     }
 }
 
+/// `/numbers` · `/click N` (P4-2) — 모델을 거치지 않는다. 사용자에게 답할 글을 돌려준다.
+async fn desktop_numbers(
+    mut ctx: DesktopCallCtx<'_>,
+    state: &mut crate::desktop::RunState,
+    command: crate::desktop::numbers::Command,
+) -> String {
+    use crate::desktop::numbers::{Command, Shown};
+    let tr = |ko: &str, en: &str| crate::i18n::tr(ko, en);
+    if command == Command::Usage {
+        return tr("사용법: /numbers · /numbers off · /click <번호>", "Usage: /numbers · /numbers off · /click <number>");
+    }
+    if let Err(why) = crate::desktop::execution_allowed(ctx.settings) {
+        return why.message().to_string();
+    }
+    if let Err(why) = crate::desktop::act_availability(ctx.settings, ctx.terminal, ctx.host_control) {
+        return why.message().to_string();
+    }
+    match command {
+        Command::Usage => unreachable!("위에서 처리했다"),
+        Command::Off => {
+            state.numbers = None;
+            tr("번호를 지웠습니다.", "Numbers cleared.")
+        }
+        Command::Show => {
+            state.numbers = None;
+            match desktop_blocking(read_numbers).await {
+                Ok(Ok((shown, placed, screen))) => {
+                    let count = placed.len();
+                    let title = crate::desktop::review::visible_title(&shown.window.title);
+                    emit_desktop_marks_for(&mut ctx, crate::desktop::numbers::marks(&placed), screen, Some(crate::desktop::numbers::LIFETIME));
+                    state.numbers = Some(Shown { at: std::time::Instant::now(), ..shown });
+                    tr(
+                        &format!("‘{title}’ 에 번호 {count}개를 표시했습니다. 20초 안에 /click <번호> 로 고르세요."),
+                        &format!("Showing {count} number(s) on '{title}'. Choose one with /click <number> within 20 seconds."),
+                    )
+                }
+                Ok(Err(why)) | Err(why) => why,
+            }
+        }
+        Command::Click(number) => {
+            let Some(shown) = state.numbers.clone() else {
+                return tr("표시한 번호가 없습니다. 먼저 /numbers 를 입력하세요.", "No numbers are showing. Type /numbers first.");
+            };
+            if shown.expired(std::time::Instant::now()) {
+                state.numbers = None;
+                return tr("번호가 만료됐습니다. /numbers 를 다시 입력하세요.", "The numbers expired. Type /numbers again.");
+            }
+            let Some(target) = shown.target(number) else {
+                return tr(
+                    &format!("{number}번은 없습니다(1~{}). 아무것도 누르지 않았습니다.", shown.targets.len()),
+                    &format!("There is no number {number} (1-{}). Nothing was clicked.", shown.targets.len()),
+                );
+            };
+            // 한 번 고르면 화면이 바뀐다 — 번호는 다시 쓰지 않는다.
+            state.numbers = None;
+            let (window, grid) = (shown.window.clone(), shown.grid);
+            let prepared = desktop_blocking(move || prepare_number_click(&window, grid, target)).await;
+            let (x, y, host) = match prepared {
+                Ok(Ok(ready)) => ready,
+                Ok(Err(why)) | Err(why) => return why,
+            };
+            let input = json!({ "steps": [{ "action": "click", "x": x, "y": y, "effect": "none" }] });
+            // 화면을 모델에 보내지 않으므로 전송 동의는 묻지 않는다.
+            let consented = std::mem::replace(&mut state.screen_consented, true);
+            let kept_grid = std::mem::replace(&mut state.grid, shown.grid);
+            state.user_click = Some(crate::desktop::UserClick { card_window: host });
+            let exposed = crate::desktop::act_exposed();
+            let run = desktop_act(ctx, state, &input, exposed).await;
+            state.user_click = None;
+            state.screen_consented = consented;
+            state.grid = kept_grid;
+            match run {
+                DesktopRun::Aborted => tr("중지했습니다.", "Stopped."),
+                DesktopRun::Done(outcome) if outcome.ok && outcome.result["dryRun"] == true => {
+                    tr(&format!("Dry-run: {number}번을 누르지 않았습니다."), &format!("Dry run: number {number} was not clicked."))
+                }
+                DesktopRun::Done(outcome) if outcome.ok => tr(&format!("{number}번을 눌렀습니다."), &format!("Clicked number {number}.")),
+                DesktopRun::Done(outcome) => outcome.message,
+            }
+        }
+    }
+}
+
+type NumberScreen = (crate::desktop::numbers::Shown, Vec<crate::desktop::numbers::Placed>, crate::desktop::driver::Rect);
+
+/// 앞 앱 창을 앞으로 올리고 그 컨트롤에 번호 자리를 정한다(블로킹).
+fn read_numbers() -> Result<NumberScreen, String> {
+    use crate::desktop::{driver, guard, monitors, numbers};
+    let tr = |ko: &str, en: &str| crate::i18n::tr(ko, en);
+    let first = driver::current_with(None).map_err(|e| e.to_string())?;
+    let window = first.front_app_window().ok_or_else(|| tr("번호를 표시할 앱 창이 없습니다.", "There is no app window to number."))?;
+    if guard::check_window(&*first, &window).is_err() {
+        return Err(tr("이 창은 조작할 수 없습니다(관리자 권한으로 실행 중).", "This window cannot be controlled (it runs as administrator)."));
+    }
+    first.activate(&window);
+    let controls = first
+        .controls_in(&window)
+        .ok_or_else(|| tr("이 앱의 컨트롤을 읽을 수 없습니다.", "The controls of this app cannot be read."))?;
+    // 다른 창에 가려진 것은 뺀다.
+    let visible: Vec<driver::Rect> = controls
+        .into_iter()
+        .filter(|r| {
+            let p = driver::Point { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+            first.window_at(p).is_some_and(|w| w.hwnd == window.hwnd)
+        })
+        .collect();
+    // 첫 컨트롤이 있는 모니터에서 고른다(모니터가 여럿일 때).
+    let list = first.monitors().map_err(|e| e.to_string())?;
+    let grid = visible.first().and_then(|r| {
+        let (x, y) = (r.x + r.width / 2, r.y + r.height / 2);
+        let on = list.iter().find(|m| x >= m.rect.x && y >= m.rect.y && x < m.rect.x + m.rect.width && y < m.rect.y + m.rect.height)?;
+        monitors::select(&list, on.index)
+    });
+    let screen = driver::current_with(grid).and_then(|d| d.display()).map_err(|e| e.to_string())?.grid;
+    let placed = numbers::layout(&visible, &screen);
+    if placed.is_empty() {
+        return Err(tr("누를 수 있는 컨트롤을 찾지 못했습니다.", "No clickable controls were found."));
+    }
+    let shown = numbers::Shown { window, targets: placed.iter().map(|p| p.target).collect(), grid, at: std::time::Instant::now() };
+    Ok((shown, placed, screen))
+}
+
+/// 고른 컨트롤이 그대로 있는지 확인하고 (격자 x, y, 카드를 볼 창)을 돌려준다(블로킹).
+fn prepare_number_click(
+    window: &crate::desktop::driver::WindowRef,
+    grid: Option<crate::desktop::driver::GridSel>,
+    target: crate::desktop::driver::Rect,
+) -> Result<(f64, f64, Option<crate::desktop::driver::WindowRef>), String> {
+    use crate::desktop::{driver, geometry};
+    let tr = |ko: &str, en: &str| crate::i18n::tr(ko, en);
+    let driver = driver::current_with(grid).map_err(|e| e.to_string())?;
+    let screen = driver.display().map_err(|e| e.to_string())?.grid;
+    let host = driver.foreground().filter(|w| driver.is_own_window(w));
+    let changed = || tr("화면이 바뀌어 누르지 않았습니다. /numbers 를 다시 입력하세요.", "The screen changed, so nothing was clicked. Type /numbers again.");
+    let center = driver::Point { x: target.x + target.width / 2, y: target.y + target.height / 2 };
+    driver.activate(window);
+    if !driver.controls_in(window).is_some_and(|c| c.contains(&target)) || driver.window_at(center).map(|w| w.hwnd) != Some(window.hwnd) {
+        return Err(changed());
+    }
+    let (x, y) = geometry::to_grid(&screen, center).ok_or_else(changed)?;
+    Ok((x, y, host))
+}
+
 /// 화면 동의의 지름길 판정 — 이미 동의했거나 `--yes`/`dangerFullAccess`/AUTO 면 묻지 않는다
 /// (화면 읽기는 입력이 아니다. 설계서 §7.1). 질문이 필요하면 `None`.
 fn screen_consent_shortcut(
@@ -8009,11 +8173,22 @@ fn desktop_image(
 
 /// 화면 표시를 호스트의 덧씌움 창으로 보낸다. 터미널·비대화형에는 그릴 곳이 없어 내지 않는다.
 fn emit_desktop_marks(ctx: &mut DesktopCallCtx<'_>, marks: Vec<Value>, display: crate::desktop::driver::Rect) {
+    emit_desktop_marks_for(ctx, marks, display, None);
+}
+
+/// `lifetime` 이 있으면 그만큼만 띄운다(없으면 호스트 기본값).
+fn emit_desktop_marks_for(
+    ctx: &mut DesktopCallCtx<'_>,
+    marks: Vec<Value>,
+    display: crate::desktop::driver::Rect,
+    lifetime: Option<Duration>,
+) {
     if ctx.host_control && !ctx.terminal {
         ctx.renderer.event(&json!({
             "type": "desktop-mark",
             "marks": marks,
             "display": { "x": display.x, "y": display.y, "width": display.width, "height": display.height },
+            "ttlMs": lifetime.map(|d| d.as_millis() as u64),
         }));
     }
 }
@@ -8313,8 +8488,13 @@ async fn desktop_act_inner(
         // plan/42 D-2: AUTO(모든 권한 허용)는 승인 카드를 내지 않는다. 대상 고정(`guard`)·`desktop-session` 표시·
         // 물리 Esc 중지는 안전 장치라 이 분기와 무관하게 그대로 동작한다.
         let asked = !ctx.settings.mode.grants_all_permissions()
-            && review::batch_needs_review(&pairs, desk.ask_before);
+            && (state.user_click.is_some() || review::batch_needs_review(&pairs, desk.ask_before));
         if asked {
+            // `/click N`: 대상 창을 기록한 뒤 카드를 볼 수 있게 Connect Code 를 다시 앞으로. 허용하면 호스트가 대상 창을 되돌린다.
+            if let Some(window) = state.user_click.as_ref().and_then(|c| c.card_window.clone()) {
+                let d = driver.clone();
+                let _ = desktop_blocking(move || d.activate(&window)).await;
+            }
             let card = review::build_card(&batch, &kinds, &binding, from, lang, desk.approval_timeout_ms);
             match ask_input_approval(ctx, card, lang).await {
                 CardWait::Aborted => return DesktopRun::Aborted,
@@ -15509,6 +15689,64 @@ mod desktop_tool_tests {
         let events = fx.events();
         assert!(events.iter().any(|e| e.contains("desktopMark")), "{events:?}");
         assert!(!events.iter().any(|e| e.contains("permissionRequest")), "{events:?}");
+    }
+
+    /// 앞에는 Connect Code(입력 중), 뒤에는 버튼 하나가 있는 메모장.
+    const NUMBER_SCREEN: &str = r#"{"display":{"primary":[0,0,640,320]},"frames":[{"color":[10,10,10]}],
+        "frames_after_input":[{"color":[200,10,10]}],
+        "windows":[{"hwnd":2,"pid":4242,"exe":"notepad.exe","title":"Untitled","rect":[0,0,640,320]},
+                   {"hwnd":9,"pid":1,"exe":"connect-desktop.exe","title":"Connect Code","own":true}],
+        "foreground":[{"at":0,"value":9}],
+        "controls":[{"id":"b","rect":[100,100,80,30],"role":"button","name":"OK"}]}"#;
+
+    fn clicks(env: &ActEnv) -> usize {
+        env.input_ops().iter().filter(|o| *o == "click").count()
+    }
+
+    #[tokio::test]
+    async fn numbers_are_shown_then_a_chosen_number_always_asks_before_clicking() {
+        use crate::desktop::numbers::Command;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = ActEnv::new(&mut fx);
+        std::fs::write(&env.script, NUMBER_SCREEN).unwrap();
+        // 일반 버튼 정중앙 — 모델의 클릭이라면 `matters` 에서 카드를 건너뛰는 경우다.
+        fx.settings.raw["desktop"] = json!({ "enabled": true, "askBefore": "matters" });
+        let mut state = crate::desktop::RunState::default();
+        let shown = desktop_numbers(fx.ctx(false, true), &mut state, Command::Show).await;
+        assert!(shown.contains('1') && state.numbers.is_some(), "{shown}");
+        assert!(fx.events().iter().any(|e| e.contains("desktopMark") && e.contains("20000")), "{:?}", fx.events());
+        assert_eq!(clicks(&env), 0, "표시만으로는 누르지 않는다");
+
+        let wrong = desktop_numbers(fx.ctx(false, true), &mut state, Command::Click(7)).await;
+        assert!(state.numbers.is_some() && clicks(&env) == 0, "없는 번호는 추측하지 않는다: {wrong}");
+
+        force_card_id("card-num");
+        crate::control::write_permission_decision(&fx.control_file, "card-num", true, "", false, false).unwrap();
+        let done = desktop_numbers(fx.ctx(false, true), &mut state, Command::Click(1)).await;
+        assert!(fx.events().iter().any(|e| e.contains("permissionRequest")), "{:?}", fx.events());
+        assert_eq!(clicks(&env), 1, "{done}");
+        assert!(state.numbers.is_none() && state.user_click.is_none() && !state.screen_consented);
+        let again = desktop_numbers(fx.ctx(false, true), &mut state, Command::Click(1)).await;
+        assert_eq!(clicks(&env), 1, "번호는 한 번만: {again}");
+    }
+
+    #[tokio::test]
+    async fn expired_numbers_and_unavailable_hosts_click_nothing() {
+        use crate::desktop::numbers::Command;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = ActEnv::new(&mut fx);
+        std::fs::write(&env.script, NUMBER_SCREEN).unwrap();
+        let mut state = crate::desktop::RunState::default();
+        desktop_numbers(fx.ctx(false, true), &mut state, Command::Show).await;
+        let old = std::time::Instant::now().checked_sub(Duration::from_secs(30)).expect("부팅 30초 뒤");
+        state.numbers.as_mut().unwrap().at = old;
+        desktop_numbers(fx.ctx(false, true), &mut state, Command::Click(1)).await;
+        assert!(state.numbers.is_none() && clicks(&env) == 0);
+        // 조종할 수 없는 호스트(터미널 등)에서는 띄우지도 않는다.
+        desktop_numbers(fx.ctx(false, false), &mut state, Command::Show).await;
+        assert!(state.numbers.is_none());
     }
 
     #[tokio::test]

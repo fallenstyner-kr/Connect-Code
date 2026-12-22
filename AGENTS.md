@@ -174,6 +174,7 @@
 
 ## 15. Recent Major Changes (최신 2026-12-22, 아래로 갈수록 오래됨)
 
+- **P4-2 번호 선택 (2026-12-22, v1.4.3 위)**: `/numbers`·`/click N`·`/numbers off` — 모델 없이 앞 앱 컨트롤에 번호를 띄우고 고른다. 누르기는 `desktop_act` 와 같은 경로이고 **카드를 반드시 낸다**(AUTO 제외). 없는·만료된 번호는 추측하지 않는다. `RUST/source-revision.md` 참조.
 - **P4-1 화면 표시 (2026-12-22, v1.4.3 위)**: `desktop_act` 의 `label`·`box`·`line`(입력 아님·승인 없음)을 데스크톱 앱의 클릭 통과 덧씌움 창(`desktop/src/mark_overlay.rs`)이 그린다. 캡처에서 뺄 수 없으면 띄우지 않는다. **이 창은 `close_forward` 소유자 가드의 예외다 — 최상위 창을 더 만들면 그 가드를 함께 본다.** 다중 모니터·배율 혼합은 실기 미확인. `RUST/source-revision.md` 참조.
 - **P4-7 제어 중 창 접기 (2026-12-22, v1.4.3 위)**: `desktop.foldHostWindow`(기본 꺼짐). 접을지는 `desktop_control::fold_after` 한 곳에서 엔진 출력으로 정한다 — **답해야 하는 카드를 새로 만들면 여기에 펼침 신호를 더한다.** `RUST/source-revision.md` 참조.
 - **P4-9 Dry-run (2026-12-22, v1.4.3 위)**: `desktop.executionMode: "dry-run"` · `/desktop dry-run <요청>` · 도구 인자 `dry_run` — 화면 읽기·대상 고정·위험 판정까지 하고 입력은 0. 드라이버를 `DryRunDriver`(쓰기 전부 거절)로 감싼다. **화면 제어에 새 입력 경로를 더하면 `DryRunDriver` 도 함께 막는다.** `RUST/source-revision.md` 참조.

@@ -8,6 +8,7 @@ pub mod guard;
 pub mod image_store;
 pub mod interrupt;
 pub mod marks;
+pub mod numbers;
 pub mod monitors;
 pub mod report;
 pub mod review;
@@ -397,6 +398,17 @@ pub struct RunState {
     pub force_dry_run: bool,
     /// 이번 지시에서 마지막으로 시뮬레이션한 묶음 — 똑같은 것을 되풀이하면 멈춘다.
     pub last_dry_run: Option<String>,
+    /// `/numbers` 로 띄워 둔 번호(P4-2). 지시를 넘어 남고 20초 뒤 만료한다.
+    pub numbers: Option<numbers::Shown>,
+    /// 사용자가 `/click N` 으로 고른 클릭을 실행하는 중 — 승인 카드를 반드시 낸다(AUTO 제외).
+    pub user_click: Option<UserClick>,
+}
+
+/// 사용자가 직접 고른 클릭(P4-2).
+#[derive(Debug, Clone, Default)]
+pub struct UserClick {
+    /// 카드를 내기 전에 다시 앞에 올릴 창(Connect Code) — 대상 창이 카드를 가릴 수 있다.
+    pub card_window: Option<driver::WindowRef>,
 }
 
 impl RunState {
