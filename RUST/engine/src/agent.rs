@@ -4313,7 +4313,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         // 원본: 매니저는 스킬 인덱스를 "본다" — start 시점엔 지금 스킬 파일의
                         // 설정을 다시 등록한다(승인한 내용과 실행하는 내용이 같아야 한다).
                         {
-                            let index = tools::build_active_skill_index(&cwd, Some(&settings));
+                            let index = tools::build_active_skill_index_cached(&cwd, Some(&settings));
                             let mut mgr = crate::p15_mcp_skill::shared_manager().lock().unwrap_or_else(|e| e.into_inner());
                             mgr.sync_from_index(&index);
                             if normalized == "skill_mcp_start" {
@@ -4345,7 +4345,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                         .unwrap_or_else(|e| e.into_inner())
                                         .tools_for(&skill);
                                     // 모델이 받는 것은 이 데이터뿐이다 — 도구 목록에 오른 이름(등록과 같은 계산)을 함께 알려 준다.
-                                    let index = tools::build_active_skill_index(&cwd, Some(&settings));
+                                    let index = tools::build_active_skill_index_cached(&cwd, Some(&settings));
                                     let (listed, targets) = crate::p15_mcp_skill::shared_manager()
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -5970,7 +5970,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     hooks = HookExecutor::load_with_settings(&cwd, &settings);
                     // 설정에서 끈 스킬의 MCP 서버를 내린다(다음 스킬 MCP 호출까지 떠 있었다).
                     {
-                        let index = tools::build_active_skill_index(&cwd, Some(&settings));
+                        let index = tools::build_active_skill_index_cached(&cwd, Some(&settings));
                         crate::p15_mcp_skill::shared_manager().lock().unwrap_or_else(|e| e.into_inner()).sync_from_index(&index);
                     }
                     // 서브 에이전트가 쓰던 유휴 풀 연결을 정리해 설정/작업공간 변경이 남지 않게 한다(P2-5).

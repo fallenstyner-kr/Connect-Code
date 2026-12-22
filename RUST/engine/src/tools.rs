@@ -468,7 +468,7 @@ pub fn cowork_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "pdf_read".into(),
-            description: "Read the text of a workspace .pdf file.".into(),
+            description: "Read the text of a workspace .pdf file. Long documents come 20 pages at a time (pass pages like \"21-40\").".into(),
             permission: "read".into(),
             aliases: vec!["pdfRead".into()],
             required: vec!["path".into()],
@@ -571,6 +571,11 @@ fn spec_to_definition(spec: &ToolSpec) -> Value {
             props.insert("path".into(), json!({ "type": "string" }));
             props.insert("caseSensitive".into(), json!({ "type": "boolean" }));
             props.insert("fixed".into(), json!({ "type": "boolean", "description": "Treat pattern as plain text, not a regex (default false)." }));
+            props.insert("output_mode".into(), json!({ "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "files_with_matches is the cheapest way to find which files mention something (default content)." }));
+            props.insert("glob".into(), json!({ "type": "string", "description": "Only search files matching this glob, e.g. *.rs" }));
+            props.insert("context".into(), json!({ "type": "number", "description": "Lines to show before and after each match (0-10)." }));
+            props.insert("head_limit".into(), json!({ "type": "number", "description": "Maximum results (default 200)." }));
+            props.insert("offset".into(), json!({ "type": "number", "description": "Skip this many results." }));
         }
         "excel_read" => {
             props.insert(
@@ -694,8 +699,12 @@ fn spec_to_definition(spec: &ToolSpec) -> Value {
             props.insert("taskIds".into(), json!({ "type": "array", "items": { "type": "string" } }));
             props.insert("all".into(), json!({ "type": "boolean" }));
         }
-        "list_dir" | "docx_read" | "pdf_read" | "image_read" => {
+        "list_dir" | "docx_read" | "image_read" => {
             props.insert("path".into(), json!({ "type": "string" }));
+        }
+        "pdf_read" => {
+            props.insert("path".into(), json!({ "type": "string" }));
+            props.insert("pages".into(), json!({ "type": "string", "description": "Page range such as \"3\" or \"2-5\" (at most 20 pages)." }));
         }
         "web_fetch" => {
             props.insert("maxChars".into(), json!({ "type": "number" }));
@@ -2581,7 +2590,7 @@ fn execute_with_options(
             let recent_cutoff = now_nanos.saturating_sub(24 * 3600 * 1_000_000_000);
             let mut matched: Vec<(String, u128)> = Vec::new();
             let mut walk_truncated = false;
-            let push_if_match = |f: &Path, matched: &mut Vec<(String, u128)>| {
+            let push_if_match = |f: &Path, meta: Option<std::fs::Metadata>, matched: &mut Vec<(String, u128)>| {
                 let rel_from_cwd = f
                     .strip_prefix(cwd)
                     .unwrap_or(f)
@@ -2600,8 +2609,8 @@ fn execute_with_options(
                     glob_set.is_match(rel_from_cwd_norm)
                 };
                 if rel_match {
-                    let mtime = std::fs::metadata(f)
-                        .ok()
+                    let mtime = meta
+                        .or_else(|| std::fs::metadata(f).ok())
                         .and_then(|m| m.modified().ok())
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_nanos())
@@ -2609,10 +2618,15 @@ fn execute_with_options(
                     matched.push((rel_from_cwd, mtime));
                 }
             };
+            // plan2 P2-28: `a/b/**/*.rs` 는 `a/b` 만 돌면 된다 — 일치 규칙은 그대로, 순회 범위만 줄인다.
+            let walk_root = match sub_path {
+                Some(_) => search_root.clone(),
+                None => glob_base_dir(cwd, pattern).unwrap_or_else(|| search_root.clone()),
+            };
             if search_root.is_file() {
-                push_if_match(&search_root, &mut matched);
+                push_if_match(&search_root, None, &mut matched);
             } else {
-                let walker = workspace_walk_builder(&search_root).build();
+                let walker = workspace_walk_builder(&walk_root).build();
                 let walk_started = std::time::Instant::now();
                 let mut visited = 0usize;
                 for result in walker {
@@ -2638,7 +2652,7 @@ fn execute_with_options(
                     if !ft.is_file() {
                         continue;
                     }
-                    push_if_match(path, &mut matched);
+                    push_if_match(path, entry.metadata().ok(), &mut matched);
                 }
             }
             // plan/04 §3.1: 최근 24시간 내 수정 파일을 최신순으로 우선 정렬, 나머지는 사전순.
@@ -2696,10 +2710,38 @@ fn execute_with_options(
             } else {
                 pattern
             };
-            match grep_workspace_in(cwd, &search_root, pattern, case_sensitive) {
+            let number = |key: &str| input[key].as_u64().map(|n| n.min(usize::MAX as u64) as usize);
+            let glob = match input["glob"].as_str().or_else(|| input["include"].as_str()).map(str::trim).filter(|g| !g.is_empty()) {
+                Some(g) => match compile_glob_set(g) {
+                    Ok(set) => Some(set),
+                    Err(e) => return ToolOutcome::err(format!("invalid glob pattern: {e}"), json!({ "glob": g })),
+                },
+                None => None,
+            };
+            let mode = match input["output_mode"].as_str().unwrap_or("content") {
+                "content" => GrepMode::Content,
+                "files_with_matches" => GrepMode::Files,
+                "count" => GrepMode::Count,
+                other => return ToolOutcome::err(format!("unknown output_mode: {other} (content, files_with_matches or count)"), json!({})),
+            };
+            let options = GrepOptions {
+                mode,
+                context: number("context").unwrap_or(0).min(GREP_MAX_CONTEXT),
+                offset: number("offset").unwrap_or(0).min(100_000),
+                limit: number("head_limit").unwrap_or(GREP_DEFAULT_LIMIT).clamp(1, GREP_MAX_LIMIT),
+                glob,
+            };
+            match grep_workspace_in(cwd, &search_root, pattern, case_sensitive, &options) {
                 Ok(found) => {
-                    let mut message = format!("{} matches in {} files", found.matches.len(), found.scanned);
-                    let mut result = json!({ "matches": found.matches, "scannedFiles": found.scanned, "truncated": found.truncated });
+                    let key = match options.mode {
+                        GrepMode::Content => "matches",
+                        GrepMode::Files => "files",
+                        GrepMode::Count => "counts",
+                    };
+                    let noun = if options.mode == GrepMode::Content { "matches" } else { "matching files" };
+                    let mut message = format!("{} {noun} in {} files", found.matches.len(), found.scanned);
+                    let mut result = json!({ "scannedFiles": found.scanned, "truncated": found.truncated });
+                    result[key] = json!(found.matches);
                     if !found.skipped_large.is_empty() {
                         let shown: Vec<&String> = found.skipped_large.iter().take(20).collect();
                         let note = format!(
@@ -6623,6 +6665,25 @@ fn compile_glob_set(pattern: &str) -> Result<globset::GlobSet, String> {
     builder.build().map_err(|e| e.to_string())
 }
 
+/// 패턴에서 첫 메타문자 앞의 고정 폴더. 순회에서 늘 빼는 폴더·`..`·링크가 끼면 좁히지 않는다.
+fn glob_base_dir(cwd: &Path, pattern: &str) -> Option<PathBuf> {
+    let pat = pattern.trim().replace('\\', "/");
+    let pat = pat.trim_start_matches("./");
+    let meta = pat.find(|c| matches!(c, '*' | '?' | '[' | '{'))?;
+    let fixed = &pat[..pat[..meta].rfind('/')?];
+    let mut dir = cwd.to_path_buf();
+    for part in fixed.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains(':') || matches!(part, ".git" | "target" | "node_modules" | "dist" | "out" | ".connect-code") {
+            return None;
+        }
+        dir.push(part);
+        if is_symlink_or_junction(&dir) {
+            return None;
+        }
+    }
+    dir.is_dir().then_some(dir)
+}
+
 const REGEX_CACHE_CAP: usize = 64;
 
 fn cached_regex(pattern: &str, case_sensitive: bool) -> Result<regex::Regex, String> {
@@ -6672,13 +6733,80 @@ struct GrepOutcome {
     skipped_large: Vec<String>,
 }
 
+/// `grep` 이 무엇을 돌려줄지 (plan2 P2-27).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrepMode {
+    Content,
+    Files,
+    Count,
+}
+
+struct GrepOptions {
+    mode: GrepMode,
+    /// 일치한 줄 앞뒤로 함께 보일 줄 수.
+    context: usize,
+    offset: usize,
+    limit: usize,
+    glob: Option<globset::GlobSet>,
+}
+
+impl Default for GrepOptions {
+    fn default() -> Self {
+        GrepOptions { mode: GrepMode::Content, context: 0, offset: 0, limit: GREP_DEFAULT_LIMIT, glob: None }
+    }
+}
+
+const GREP_DEFAULT_LIMIT: usize = 200;
+const GREP_MAX_LIMIT: usize = 1_000;
+const GREP_MAX_CONTEXT: usize = 10;
+/// 한 줄에서 보이는 글자 수 — 압축된 `.min.js` 한 줄이 컨텍스트를 채우지 않게.
+const GREP_MAX_COLUMNS: usize = 500;
+
+struct GrepHit {
+    path: String,
+    line: usize,
+    text: String,
+    before: Vec<String>,
+    after: Vec<String>,
+    /// `count` 모드의 파일별 일치 줄 수.
+    count: usize,
+}
+
+/// 긴 줄은 일치한 자리 둘레만 남긴다.
+fn clip_line(line: &str, at: usize) -> String {
+    if line.len() <= GREP_MAX_COLUMNS || line.chars().count() <= GREP_MAX_COLUMNS {
+        return line.to_string();
+    }
+    let at_char = line.get(..at).map(|h| h.chars().count()).unwrap_or(0);
+    let from = at_char.saturating_sub(GREP_MAX_COLUMNS / 5);
+    let body: String = line.chars().skip(from).take(GREP_MAX_COLUMNS).collect();
+    let head = if from > 0 { "... " } else { "" };
+    format!("{head}{body} ... [line truncated]")
+}
+
+/// 파일 전체를 먼저 한 번 훑어 일치가 없으면 줄을 나누지 않는다. 줄 단위 판정과 결과가 달라질 수 있는
+/// 패턴(`\A`·`\z`·인라인 플래그)은 선검사하지 않는다.
+fn grep_prefilter(pattern: &str, case_sensitive: bool) -> Option<regex::Regex> {
+    if pattern.contains("\\A") || pattern.contains("\\z") || pattern.contains("(?") {
+        return None;
+    }
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .multi_line(true)
+        .crlf(true)
+        .build()
+        .ok()
+}
+
 /// 단일 파일 grep 헬퍼 — `grep_workspace_in` 의 단일 파일 및 병렬 워커 공용.
 fn grep_single_file(
     cwd: &Path,
     f: &Path,
     re: &regex::Regex,
+    prefilter: Option<&regex::Regex>,
+    options: &GrepOptions,
     remaining: usize,
-) -> Option<Vec<(String, usize, String)>> {
+) -> Option<Vec<GrepHit>> {
     let data = std::fs::read(f).ok()?;
     // UTF-16 BOM이 없는 파일에서만 null-byte 바이너리 스킵.
     let is_u16 = data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]);
@@ -6698,49 +6826,86 @@ fn grep_single_file(
             Err(_) => String::from_utf8_lossy(&data).into_owned(),
         }
     };
+    if prefilter.is_some_and(|p| !p.is_match(&text)) {
+        return Some(Vec::new());
+    }
     let rel = f
         .strip_prefix(cwd)
         .unwrap_or(f)
         .to_string_lossy()
         .replace('\\', "/");
-    let mut hits = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        if re.is_match(line) {
-            hits.push((rel.clone(), i + 1, line.to_string()));
-            if hits.len() >= remaining {
-                break;
-            }
+    let lines: Vec<&str> = text.lines().collect();
+    let around = |from: usize, to: usize| lines[from..to].iter().map(|l| clip_line(l, 0)).collect::<Vec<_>>();
+    let mut hits: Vec<GrepHit> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let Some(found) = re.find(line) else { continue };
+        match options.mode {
+            GrepMode::Content => hits.push(GrepHit {
+                path: rel.clone(),
+                line: i + 1,
+                text: clip_line(line, found.start()),
+                before: around(i.saturating_sub(options.context), i),
+                after: around(i + 1, (i + 1 + options.context).min(lines.len())),
+                count: 1,
+            }),
+            GrepMode::Files | GrepMode::Count => match hits.first_mut() {
+                Some(first) => first.count += 1,
+                None => hits.push(GrepHit { path: rel.clone(), line: i + 1, text: String::new(), before: Vec::new(), after: Vec::new(), count: 1 }),
+            },
+        }
+        let done = match options.mode {
+            GrepMode::Content => hits.len() >= remaining,
+            GrepMode::Files => true,
+            GrepMode::Count => false,
+        };
+        if done {
+            break;
         }
     }
     Some(hits)
 }
 
-/// 워크스페이스 정규식 텍스트 검색 (`BUG-011` + plan/04 §3.1) — 병렬 워커 + 200개 상한 조기 종료 + 정규식 캐시.
+/// 워크스페이스 정규식 텍스트 검색 (`BUG-011` + plan/04 §3.1) — 병렬 워커 + 상한 조기 종료 + 정규식 캐시.
 fn grep_workspace_in(
     cwd: &Path,
     root: &Path,
     pattern: &str,
     case_sensitive: bool,
+    options: &GrepOptions,
 ) -> Result<GrepOutcome, String> {
-    const MAX_MATCHES: usize = 200;
+    let max_matches = options.offset.saturating_add(options.limit);
     let re = cached_regex(pattern, case_sensitive)?;
+    let prefilter = grep_prefilter(pattern, case_sensitive);
+    let page = |mut hits: Vec<GrepHit>| -> (Vec<Value>, bool) {
+        hits.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+        let over = hits.len() > max_matches;
+        let rows = hits
+            .into_iter()
+            .take(max_matches)
+            .skip(options.offset)
+            .map(|h| match options.mode {
+                GrepMode::Content if options.context > 0 => {
+                    json!({ "path": h.path, "line": h.line, "text": h.text, "before": h.before, "after": h.after })
+                }
+                GrepMode::Content => json!({ "path": h.path, "line": h.line, "text": h.text }),
+                GrepMode::Files => json!(h.path),
+                GrepMode::Count => json!({ "path": h.path, "count": h.count }),
+            })
+            .collect();
+        (rows, over)
+    };
     if root.is_file() {
-        let mut matches = Vec::new();
+        let mut hits = Vec::new();
         let mut scanned = 0usize;
-        let mut truncated = false;
         let len = std::fs::metadata(root).map(|m| m.len()).unwrap_or(0);
         let mut skipped_large = Vec::new();
         if len > GREP_DIRECT_MAX_BYTES {
             skipped_large.push(root.strip_prefix(cwd).unwrap_or(root).to_string_lossy().replace('\\', "/"));
-        } else if let Some(hits) = grep_single_file(cwd, root, &re, MAX_MATCHES + 1) {
+        } else if let Some(found) = grep_single_file(cwd, root, &re, prefilter.as_ref(), options, max_matches + 1) {
             scanned = 1;
-            if hits.len() > MAX_MATCHES {
-                truncated = true;
-            }
-            for (rel, line_no, text) in hits.into_iter().take(MAX_MATCHES) {
-                matches.push(json!({ "path": rel, "line": line_no, "text": text }));
-            }
+            hits = found;
         }
+        let (matches, truncated) = page(hits);
         return Ok(GrepOutcome { matches, scanned, truncated, skipped_large });
     }
 
@@ -6755,10 +6920,11 @@ fn grep_workspace_in(
     let scanned = AtomicUsize::new(0);
     let truncated = AtomicBool::new(false);
     let skipped: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let collected: std::sync::Mutex<Vec<(String, usize, String)>> = std::sync::Mutex::new(Vec::new());
+    let collected: std::sync::Mutex<Vec<GrepHit>> = std::sync::Mutex::new(Vec::new());
 
     builder.build_parallel().run(|| {
         let re = re.clone();
+        let prefilter = prefilter.clone();
         let cwd = cwd.to_path_buf();
         let match_count = &match_count;
         let scanned = &scanned;
@@ -6766,7 +6932,7 @@ fn grep_workspace_in(
         let collected = &collected;
         let skipped = &skipped;
         Box::new(move |entry_res| {
-            if match_count.load(Ordering::Relaxed) > MAX_MATCHES {
+            if match_count.load(Ordering::Relaxed) > max_matches {
                 truncated.store(true, Ordering::Relaxed);
                 return ignore::WalkState::Quit;
             }
@@ -6786,31 +6952,39 @@ fn grep_workspace_in(
             if !ft.is_file() {
                 return ignore::WalkState::Continue;
             }
+            // 이름으로 거를 수 있으면 파일을 열기 전에.
+            if let Some(glob) = &options.glob {
+                let from_root = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+                let from_cwd = path.strip_prefix(&cwd).unwrap_or(path).to_string_lossy().replace('\\', "/");
+                if !glob.is_match(&from_root) && !glob.is_match(&from_cwd) {
+                    return ignore::WalkState::Continue;
+                }
+            }
             let cur = match_count.load(Ordering::Relaxed);
-            if cur > MAX_MATCHES {
+            if cur > max_matches {
                 truncated.store(true, Ordering::Relaxed);
                 return ignore::WalkState::Quit;
             }
-            // 정확히 MAX_MATCHES 건일 때 `truncated: false`를 보장하기 위해 +1 까지 한 건 더 탐색한다.
-            let remain = (MAX_MATCHES + 1).saturating_sub(cur);
+            // 정확히 상한만큼일 때 `truncated: false`를 보장하기 위해 +1 까지 한 건 더 탐색한다.
+            let remain = (max_matches + 1).saturating_sub(cur);
             if entry.metadata().map(|m| m.len()).unwrap_or(0) > GREP_WALK_MAX_BYTES {
                 if let Ok(mut guard) = skipped.lock() {
                     guard.push(path.strip_prefix(&cwd).unwrap_or(path).to_string_lossy().replace('\\', "/"));
                 }
                 return ignore::WalkState::Continue;
             }
-            if let Some(hits) = grep_single_file(&cwd, path, &re, remain) {
+            if let Some(hits) = grep_single_file(&cwd, path, &re, prefilter.as_ref(), options, remain) {
                 scanned.fetch_add(1, Ordering::Relaxed);
                 let hits_len = hits.len();
                 if hits_len > 0 {
                     let prev = match_count.fetch_add(hits_len, Ordering::Relaxed);
-                    if prev + hits_len > MAX_MATCHES {
+                    if prev + hits_len > max_matches {
                         truncated.store(true, Ordering::Relaxed);
                     }
                     if let Ok(mut guard) = collected.lock() {
                         guard.extend(hits);
                     }
-                    if prev + hits_len > MAX_MATCHES {
+                    if prev + hits_len > max_matches {
                         return ignore::WalkState::Quit;
                     }
                 }
@@ -6819,14 +6993,8 @@ fn grep_workspace_in(
         })
     });
 
-    let mut rows = collected.into_inner().unwrap_or_else(|e| e.into_inner());
-    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let is_trunc = truncated.load(Ordering::Relaxed) || rows.len() > MAX_MATCHES;
-    let matches: Vec<Value> = rows
-        .into_iter()
-        .take(MAX_MATCHES)
-        .map(|(rel, line_no, text)| json!({ "path": rel, "line": line_no, "text": text }))
-        .collect();
+    let (matches, over) = page(collected.into_inner().unwrap_or_else(|e| e.into_inner()));
+    let is_trunc = truncated.load(Ordering::Relaxed) || over;
     let mut skipped_large = skipped.into_inner().unwrap_or_else(|e| e.into_inner());
     skipped_large.sort();
     Ok(GrepOutcome { matches, scanned: scanned.load(Ordering::Relaxed), truncated: is_trunc, skipped_large })
@@ -9038,6 +9206,50 @@ pub(crate) mod tests {
         assert!(out.ok, "{}", out.message);
         // 새 파일은 끝 개행을 붙인다(unified diff 의 뜻) — 없다고 명시한 패치만 예외.
         assert_eq!(std::fs::read_to_string(dir.join("n.txt")).unwrap(), "hello\nworld\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_modes_filters_context_and_long_lines() {
+        let dir = std::env::temp_dir().join(format!("connect-grep-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.rs"), "one\r\nfn needle()\r\nthree\r\nfn needle()\r\n").unwrap();
+        std::fs::write(dir.join("sub/b.md"), "needle in prose\n").unwrap();
+        std::fs::write(dir.join("min.js"), format!("{}needle{}", "x".repeat(5_000), "y".repeat(5_000))).unwrap();
+        let grep = |input: Value| execute("grep", &input, &dir, PermissionMode::ReadOnly, None);
+
+        let files = grep(json!({ "pattern": "needle", "output_mode": "files_with_matches" }));
+        assert_eq!(files.result["files"], json!(["a.rs", "min.js", "sub/b.md"]));
+        let counts = grep(json!({ "pattern": "needle", "output_mode": "count", "glob": "*.rs" }));
+        assert_eq!(counts.result["counts"], json!([{ "path": "a.rs", "count": 2 }]));
+        // CRLF 줄끝에서도 `$` 가 맞는다(선검사 포함).
+        let ctx = grep(json!({ "pattern": "needle\\(\\)$", "context": 1, "head_limit": 1 }));
+        assert_eq!(ctx.result["matches"], json!([{ "path": "a.rs", "line": 2, "text": "fn needle()", "before": ["one"], "after": ["three"] }]));
+        assert_eq!(ctx.result["truncated"], true);
+        let next = grep(json!({ "pattern": "needle\\(\\)$", "offset": 1 }));
+        assert_eq!(next.result["matches"][0]["line"], 4);
+        assert_eq!(next.result["truncated"], false);
+        let long = grep(json!({ "pattern": "needle", "glob": "*.js" }));
+        let text = long.result["matches"][0]["text"].as_str().unwrap();
+        assert!(text.len() < 560 && text.contains("needle") && text.ends_with("[line truncated]"), "{text}");
+        assert!(!grep(json!({ "pattern": "x", "output_mode": "nope" })).ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_glob_with_a_fixed_folder_walks_only_that_folder() {
+        let dir = std::env::temp_dir().join(format!("connect-globdir-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        std::fs::create_dir_all(dir.join("target/x")).unwrap();
+        std::fs::write(dir.join("a/b/c/one.rs"), "").unwrap();
+        std::fs::write(dir.join("a/two.rs"), "").unwrap();
+        std::fs::write(dir.join("target/x/built.rs"), "").unwrap();
+        assert_eq!(glob_base_dir(&dir, "a/b/**/*.rs"), Some(dir.join("a").join("b")));
+        for none in ["*.rs", "**/*.rs", "a/two.rs", "target/**/*.rs", "../**/*.rs", "nope/*.rs"] {
+            assert_eq!(glob_base_dir(&dir, none), None, "{none}");
+        }
+        let found = execute("glob", &json!({ "pattern": "a/b/**/*.rs" }), &dir, PermissionMode::ReadOnly, None);
+        assert_eq!(found.result["paths"], json!(["a/b/c/one.rs"]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

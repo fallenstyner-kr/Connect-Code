@@ -766,7 +766,51 @@ fn parse_to_unicode(cmap: &str) -> std::collections::HashMap<u16, String> {
 }
 
 /// ToUnicode 가 있는 PDF 의 글 — `Tm` 하나가 한 줄이고, 글꼴마다 다른 표로 해석한다.
-fn extract_mapped_text(objects: &[PdfObject]) -> Option<Vec<String>> {
+/// 한 번에 읽는 쪽 수 — 이보다 긴 문서는 나눠 읽는다(plan2 P2-26).
+const PDF_PAGES_PER_READ: usize = 20;
+
+/// 쪽 순서대로 각 쪽의 내용 객체 번호. `/Pages` 나무를 따라가고, 뿌리를 못 찾으면 비운다.
+fn pdf_page_contents(objects: &[PdfObject]) -> Vec<Vec<u32>> {
+    let is_tree = regex::Regex::new(r"/Type\s*/Pages\b").expect("고정 정규식");
+    let is_page = regex::Regex::new(r"/Type\s*/Page\b").expect("고정 정규식");
+    let kids = regex::Regex::new(r"/Kids\s*\[([^\]]*)\]").expect("고정 정규식");
+    let contents = regex::Regex::new(r"/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)").expect("고정 정규식");
+    let refs = regex::Regex::new(r"(\d+)\s+\d+\s+R").expect("고정 정규식");
+    let numbers = |text: &str| refs.captures_iter(text).filter_map(|c| c[1].parse::<u32>().ok()).collect::<Vec<_>>();
+    let by_id: std::collections::HashMap<u32, &PdfObject> = objects.iter().map(|o| (o.id, o)).collect();
+    let Some(root) = objects.iter().find(|o| is_tree.is_match(&o.dict) && !o.dict.contains("/Parent")) else {
+        return Vec::new();
+    };
+    let mut pages = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![root.id];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(object) = by_id.get(&id) else { continue };
+        if is_page.is_match(&object.dict) {
+            pages.push(contents.captures(&object.dict).map(|c| numbers(&c[1])).unwrap_or_default());
+        } else if let Some(found) = kids.captures(&object.dict) {
+            stack.extend(numbers(&found[1]).into_iter().rev());
+        }
+    }
+    pages
+}
+
+/// `"3"` 또는 `"2-5"` — 1부터 세는 쪽 범위.
+fn parse_page_range(text: &str, total: usize) -> Result<(usize, usize), String> {
+    let bad = || format!("pages must look like \"3\" or \"2-5\" (this PDF has {total} pages)");
+    let (from, to) = text.split_once('-').unwrap_or((text, text));
+    let from: usize = from.trim().parse().map_err(|_| bad())?;
+    let to: usize = to.trim().parse().map_err(|_| bad())?;
+    if from == 0 || to < from || from > total {
+        return Err(bad());
+    }
+    Ok((from, to.min(total).min(from + PDF_PAGES_PER_READ - 1)))
+}
+
+fn extract_mapped_text(objects: &[PdfObject], only: Option<&[u32]>) -> Option<Vec<String>> {
     let reference = regex::Regex::new(r"/ToUnicode\s+(\d+)\s+\d+\s+R").expect("고정 정규식");
     let mut tables = std::collections::HashMap::new();
     for object in objects {
@@ -792,7 +836,11 @@ fn extract_mapped_text(objects: &[PdfObject]) -> Option<Vec<String>> {
     let operator = regex::Regex::new(r"/([A-Za-z0-9_.+-]+)\s+[\d.]+\s+Tf|<([0-9A-Fa-f\s]*)>\s*Tj|\sTm\b|\sT[dD]\b|T\*")
         .expect("고정 정규식");
     let mut lines = Vec::new();
-    for object in objects {
+    let chosen: Vec<&PdfObject> = match only {
+        Some(ids) => ids.iter().filter_map(|id| objects.iter().find(|o| o.id == *id)).collect(),
+        None => objects.iter().collect(),
+    };
+    for object in chosen {
         let Some(stream) = &object.stream else { continue };
         let content = String::from_utf8_lossy(stream);
         if !content.contains("BT") || content.contains("begincmap") {
@@ -826,6 +874,11 @@ fn extract_mapped_text(objects: &[PdfObject]) -> Option<Vec<String>> {
 /// .pdf 텍스트 읽기 — `%PDF-` 시그니처 검증 후, 글자표(ToUnicode)가 있으면 그것으로, 없으면
 /// `(ascii) Tj` 및 `<utf16be-hex> Tj` 를 읽는다 (`BUG-003` · `BUG-022`).
 pub fn pdf_read(path: &Path) -> CoworkResult {
+    pdf_read_pages(path, None)
+}
+
+/// `pages` 를 주거나 문서가 20쪽을 넘으면 그 쪽들만 읽는다. 쪽을 가를 수 없는 문서는 전체를 돌려준다.
+pub fn pdf_read_pages(path: &Path, wanted: Option<&str>) -> CoworkResult {
     // B-06: 통째로 메모리에 올리므로 크기 상한을 둔다(다른 문서 읽기 도구의 상한과 같은 규모).
     const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
     if let Ok(meta) = std::fs::metadata(path) {
@@ -847,7 +900,30 @@ pub fn pdf_read(path: &Path) -> CoworkResult {
         return CoworkResult::err(format!("not a valid PDF file (missing %PDF- header): {}", path.display()));
     }
     let objects = pdf_objects(&raw);
-    let lines = extract_mapped_text(&objects).unwrap_or_else(|| {
+    let by_page = pdf_page_contents(&objects);
+    let mut selected: Option<(usize, usize, Vec<String>)> = None;
+    if !by_page.is_empty() && (wanted.is_some() || by_page.len() > PDF_PAGES_PER_READ) {
+        let (from, to) = match wanted {
+            Some(text) => match parse_page_range(text, by_page.len()) {
+                Ok(range) => range,
+                Err(e) => return CoworkResult::err(e),
+            },
+            None => (1, PDF_PAGES_PER_READ),
+        };
+        let ids: Vec<u32> = by_page[from - 1..to].iter().flatten().copied().collect();
+        let lines = extract_mapped_text(&objects, Some(&ids)).unwrap_or_else(|| {
+            ids.iter()
+                .filter_map(|id| objects.iter().find(|o| o.id == *id)?.stream.as_ref())
+                .flat_map(|stream| extract_pdf_text(&String::from_utf8_lossy(stream)))
+                .collect()
+        });
+        // 쪽의 글이 다른 객체(Form)에 있으면 아무것도 안 나온다 — 그때는 전체를 읽는다.
+        if lines.iter().any(|line| !line.trim().is_empty()) {
+            selected = Some((from, to, lines));
+        }
+    }
+    let range = selected.as_ref().map(|(from, to, _)| (*from, *to));
+    let lines = selected.map(|(_, _, lines)| lines).or_else(|| extract_mapped_text(&objects, None)).unwrap_or_else(|| {
         let mut lines = extract_pdf_text(&String::from_utf8_lossy(&raw));
         // 압축된 스트림은 푼 뒤에 읽는다.
         for object in objects.iter().filter(|o| o.dict.contains("/FlateDecode")) {
@@ -862,6 +938,7 @@ pub fn pdf_read(path: &Path) -> CoworkResult {
         .iter()
         .filter(|o| page.is_match(&o.dict))
         .count()
+        .max(by_page.len())
         .max(if lines.is_empty() { 0 } else { 1 });
     let mut result = json!({
         "path": path.to_string_lossy(),
@@ -869,6 +946,18 @@ pub fn pdf_read(path: &Path) -> CoworkResult {
         // plan2 P2-26: 같은 내용을 "lines" 배열로 또 싣던 것을 뺐다 — 매 호출 토큰이 두 배였다.
         "text": lines.join("\n"),
     });
+    match range {
+        Some((from, to)) => {
+            result["pagesRead"] = json!(format!("{from}-{to}"));
+            if to < pages {
+                result["note"] = json!(format!("pages {from}-{to} of {pages}; read more with pages=\"{}-{}\"", to + 1, (to + PDF_PAGES_PER_READ).min(pages)));
+            }
+        }
+        None if wanted.is_some() => {
+            result["note"] = json!("this PDF could not be split into pages, so the whole text is returned");
+        }
+        None => {}
+    }
     // B-06: 글자를 하나도 못 읽었으면 "빈 문서" 로 오해하지 않게 알린다.
     if lines.iter().all(|line| line.trim().is_empty()) {
         result["warning"] = json!(
@@ -1297,7 +1386,11 @@ pub fn run_tool(
             let lines = input["lines"].as_array().cloned().unwrap_or_default();
             pdf_create(&p, &lines)
         }
-        "pdf_read" => pdf_read(&p),
+        "pdf_read" => match &input["pages"] {
+            Value::Null => pdf_read(&p),
+            Value::String(text) => pdf_read_pages(&p, Some(text)),
+            other => pdf_read_pages(&p, Some(&other.to_string())),
+        },
         "image_create" => {
             let side = |k: &str| u32::try_from(input[k].as_u64().unwrap_or(1)).unwrap_or(u32::MAX);
             let w = side("width");
@@ -1338,6 +1431,35 @@ mod tests {
     }
 
     /// B-06: 텍스트를 못 꺼낸 PDF 는 빈 성공이 아니라 경고를 붙인다.
+    #[test]
+    fn a_long_pdf_is_read_twenty_pages_at_a_time() {
+        let d = ws();
+        let p = d.join("long.pdf");
+        let mut pdf = String::from("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let kids: String = (0..30).map(|i| format!("{} 0 R ", 10 + i * 2)).collect();
+        pdf.push_str(&format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count 30 >>\nendobj\n"));
+        for i in 0..30 {
+            let (page, content) = (10 + i * 2, 11 + i * 2);
+            let body = format!("BT (page-{:02}) Tj ET", i + 1);
+            pdf.push_str(&format!("{page} 0 obj\n<< /Type /Page /Parent 2 0 R /Contents {content} 0 R >>\nendobj\n"));
+            pdf.push_str(&format!("{content} 0 obj\n<< /Length {} >>\nstream\n{body}\nendstream\nendobj\n", body.len()));
+        }
+        pdf.push_str("%%EOF");
+        std::fs::write(&p, pdf).unwrap();
+
+        let first = pdf_read(&p);
+        let text = first.value["text"].as_str().unwrap();
+        assert!(text.contains("page-01") && text.contains("page-20") && !text.contains("page-21"), "{text}");
+        assert_eq!(first.value["pages"], 30);
+        assert_eq!(first.value["pagesRead"], "1-20");
+        assert!(first.value["note"].as_str().unwrap().contains("21-30"));
+        let some = pdf_read_pages(&p, Some("22-23"));
+        assert_eq!(some.value["text"], "page-22\npage-23");
+        assert!(!pdf_read_pages(&p, Some("31")).ok);
+        assert!(!pdf_read_pages(&p, Some("a-b")).ok);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn pdf_read_warns_when_no_text_can_be_extracted() {
         let d = ws();
