@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 pub const VK_ESCAPE: u32 = 0x1B;
 /// Connect Code 가 `SendInput` 에 싣는 표시("CCDC"). 이 값이 붙은 입력만 자기 것으로 보고 무시한다.
 pub const CONNECT_INPUT_TAG: usize = 0x4343_4443;
-/// 한/영·재생 키는 눌린 채 남는 일이 있다 — 개입으로 세지 않는다(`guard.rs` 의 STOP-6 과 같다).
-const LATCHED_VKS: [u32; 2] = [0x15, 0xB3];
+/// 한/영·한자·재생 키는 눌린 채 남는 일이 있다 — 개입으로 세지 않는다(`guard.rs` 의 STOP-6 과 같다).
+const LATCHED_VKS: [u32; 3] = [0x15, 0x19, 0xB3];
 /// 두 번째 `Esc` 를 기다리는 시간. 설정으로 바꾸지 않는다(예측 가능한 안전 계약).
 pub const DOUBLE_ESC_WINDOW_MS: u64 = 1_000;
 /// 이만큼 누르고 있으면 비상 정지.
@@ -277,9 +277,11 @@ mod tests {
             b.observe_at(Input::Key { vk, down: true }, false, 4_000);
             assert_eq!(b.stop_reason(since), Some(Stop::UserTookOver), "vk {vk}");
         }
-        let since = b.takeovers();
-        b.observe_at(Input::Key { vk: 0x15, down: true }, false, 4_100);
-        assert_eq!(b.stop_reason(since), None, "걸린 키");
+        for vk in [0x15u32, 0x19, 0xB3] {
+            let since = b.takeovers();
+            b.observe_at(Input::Key { vk, down: true }, false, 4_100);
+            assert_eq!(b.stop_reason(since), None, "걸린 키 {vk}");
+        }
     }
 
     #[test]

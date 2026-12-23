@@ -8,8 +8,9 @@ use super::Stop;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// 한/영(`VK_HANGUL`)·재생(`VK_MEDIA_PLAY_PAUSE`) 키는 눌린 채 남아 있는 경우가 있다 — 시작 때 눌려 있었다면 개입으로 세지 않는다(STOP-6).
-const LATCHED_KEYS: [u8; 2] = [0x15, 0xB3];
+/// 한/영(`VK_HANGUL`)·한자(`VK_HANJA`)·재생(`VK_MEDIA_PLAY_PAUSE`) 키는 눌린 채 남아 있는 경우가 있다 — 시작 때 눌려 있었다면 개입으로 세지 않는다(STOP-6).
+/// 한글 자판의 한/영·한자 키는 뗌 신호를 보내지 않는 일이 있어, 빠진 키가 있으면 그 PC 에서는 모든 입력이 거절된다.
+const LATCHED_KEYS: [u8; 3] = [0x15, 0x19, 0xB3];
 
 /// 마우스 버튼 대기 상한 (ACT-5).
 pub const MOUSE_WAIT_MS: u64 = 5_000;
@@ -351,6 +352,17 @@ mod tests {
         assert!(watch.check(&d).is_ok(), "뗀 상태 — 걸린 키 목록에서 빠진다");
         d.pause(100);
         assert_eq!(watch.check(&d), Err(Stop::UserTookOver));
+    }
+
+    #[test]
+    fn latched_hanja_key_is_not_takeover_but_a_new_press_is() {
+        let d = FakeDriver::new(script(r#""user":[{"at_ms":0,"kind":"key","vk":25,"hold_ms":100},{"at_ms":200,"kind":"key","vk":25}]"#));
+        let mut watch = Watch::begin(&d);
+        assert!(watch.check(&d).is_ok(), "시작 때 걸려 있던 한자 키");
+        d.pause(150);
+        assert!(watch.check(&d).is_ok());
+        d.pause(100);
+        assert_eq!(watch.check(&d), Err(Stop::UserTookOver), "뗀 뒤 다시 누르면 개입");
     }
 
     #[test]
