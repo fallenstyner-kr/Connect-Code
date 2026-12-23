@@ -200,6 +200,52 @@ pub fn key_lparam(msg: u32, scan: u32, extended: bool) -> isize {
     value as i32 as isize
 }
 
+/// 대상 앱의 답을 기다려야 하는 창 호출(`PrintWindow`)의 시간 제한.
+pub const WINDOW_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// 제한 시간을 넘겨 아직 끝나지 않은 호출을 이만큼까지만 둔다 — 막힌 스레드가 끝없이 쌓이지 않게.
+const MAX_STUCK_CALLS: usize = 4;
+/// 지금 돌고 있는(또는 막혀 있는) 창 호출의 창 핸들.
+static WINDOW_CALLS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+struct WindowCall(isize);
+
+impl Drop for WindowCall {
+    fn drop(&mut self) {
+        let mut calls = WINDOW_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = calls.iter().position(|k| *k == self.0) {
+            calls.swap_remove(at);
+        }
+    }
+}
+
+/// `job` 을 별도 스레드에서 돌리고 `timeout` 안에 끝나지 않으면 `None`.
+/// Windows 는 창이 멈춘 지 몇 초가 지나야 "응답 없음"으로 치므로, 그 전에 부른 `PrintWindow` 는 앱이 풀릴 때까지
+/// 돌아오지 않는다. 앞의 호출이 아직 막혀 있는 창은 다시 부르지 않고 바로 `None`.
+pub fn bounded_window_call<T: Send + 'static>(
+    window: isize,
+    timeout: std::time::Duration,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let call = {
+        let mut calls = WINDOW_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        if calls.len() >= MAX_STUCK_CALLS || calls.contains(&window) {
+            return None;
+        }
+        calls.push(window);
+        WindowCall(window)
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("desktop-window-call".into())
+        .spawn(move || {
+            let out = job();
+            drop(call);
+            let _ = tx.send(out);
+        })
+        .ok()?;
+    rx.recv_timeout(timeout).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +318,23 @@ mod tests {
         assert_eq!(point_lparam(-1, 0), 0x0000_FFFF);
         assert_eq!(key_lparam(WM_KEYDOWN, 0x1C, false), 0x001C_0001);
         assert_eq!(key_lparam(WM_KEYUP, 0x1C, true) as u32, 0xC11C_0001);
+    }
+
+    #[test]
+    fn a_window_call_that_hangs_is_given_up_and_not_repeated_on_the_same_window() {
+        use std::time::{Duration, Instant};
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        assert_eq!(bounded_window_call(-7001, Duration::from_millis(100), move || gate.recv().is_ok()), None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // 막혀 있는 창은 바로 거절하고, 다른 창은 그대로 부른다.
+        assert_eq!(bounded_window_call(-7001, Duration::from_secs(5), || 1), None);
+        assert_eq!(bounded_window_call(-7002, Duration::from_secs(5), || 2), Some(2));
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while bounded_window_call(-7001, Duration::from_secs(1), || 3).is_none() {
+            assert!(Instant::now() < until, "풀린 창은 다시 부를 수 있어야 한다");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

@@ -3,7 +3,7 @@
 //!
 //! 시각은 `pause` 로만 진행한다 — 실행기의 대기(5초 버튼 대기, 15초 재일치, 400ms 앞 창 유예)를 실제로 기다리지 않고 시험한다.
 use super::{
-    Button, Control, DesktopDriver, DesktopError, Display, FieldRef, FocusRef, Frame, GridSel, InputState, Integrity, Key, MonitorInfo,
+    Button, Control, DesktopDriver, DesktopError, Display, FieldRead, FieldRef, FocusRef, Frame, GridSel, InputState, Integrity, Key, MonitorInfo,
     OpenResult, Point, Rect, Role, TypeUnit, WindowRef,
 };
 use crate::desktop::interrupt::{Input, InterruptBus, VK_ESCAPE};
@@ -145,7 +145,11 @@ pub struct FakeControl {
 #[derive(Debug, Clone, Deserialize)]
 pub struct FakeField {
     pub at: u64,
+    /// 빈 문자열은 "칸 없음", "?" 는 "제때 못 읽음".
     pub id: String,
+    /// `[x, y, width, height]` — 없으면 크기 0.
+    #[serde(default)]
+    pub rect: Option<[i32; 4]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -695,15 +699,29 @@ impl DesktopDriver for FakeDriver {
         self.script.windows.iter().any(|w| w.hwnd == window.hwnd && !w.password)
     }
 
-    fn focused_field(&self, _window: &WindowRef) -> Option<FieldRef> {
+    fn focused_field(&self, window: &WindowRef) -> Option<FieldRef> {
+        match self.field_read(window) {
+            FieldRead::Field(field) => Some(field),
+            _ => None,
+        }
+    }
+
+    fn field_read(&self, _window: &WindowRef) -> FieldRead {
         let now = {
             let mut st = self.st();
             st.field_reads += 1;
             st.now += self.script.field_cost_ms;
             st.now
         };
-        let id = self.script.fields.iter().filter(|f| f.at <= now).max_by_key(|f| f.at).map(|f| f.id.clone())?;
-        (!id.is_empty()).then(|| FieldRef { id, rect: Rect { x: 0, y: 0, width: 0, height: 0 } })
+        let Some(field) = self.script.fields.iter().filter(|f| f.at <= now).max_by_key(|f| f.at) else { return FieldRead::Absent };
+        match field.id.as_str() {
+            "" => FieldRead::Absent,
+            "?" => FieldRead::Unavailable,
+            id => {
+                let [x, y, width, height] = field.rect.unwrap_or_default();
+                FieldRead::Field(FieldRef { id: id.to_string(), rect: Rect { x, y, width, height } })
+            }
+        }
     }
 
     fn control_state(&self, control: &Control, _window: &WindowRef) -> Result<Option<bool>, DesktopError> {

@@ -3039,6 +3039,9 @@ fn execute_with_options(
                 return ToolOutcome::err(why, json!({}));
             }
             let agent = input["agent"].as_str().unwrap_or("executor").to_string();
+            if let Some(refused) = unknown_agent_name("agent", &agent) {
+                return refused;
+            }
             let task_id = uuid::Uuid::new_v4().simple().to_string();
             let objective = crate::multiedit::SubagentRunner::build_objective(title, prompt, &[], &[], "");
             match spawn_background_delegate(cwd, settings, title, &agent, &task_id, &objective, &[], &[]) {
@@ -3967,6 +3970,10 @@ pub fn agent_merge_permission_input(input: &Value, cwd: &Path) -> Value {
     out
 }
 
+fn unknown_task_note(ids: &[String]) -> String {
+    format!("unknown task id(s), no such delegated task: {}. Use the taskId that delegate_task returned; do not retry these ids", ids.join(", "))
+}
+
 pub fn dispatch_apply_agent_merge_with_cancel(
     input: &Value,
     cwd: &Path,
@@ -4007,12 +4014,16 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         None => records.iter().map(|t| t.id.clone()).collect(),
     };
     let mut pending: Vec<String> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
     if !all {
         pending = ids
             .iter()
             .filter(|i| !records.iter().any(|t| &t.id == *i) && !failed_tasks.contains(*i))
             .cloned()
             .collect();
+        // 기록도 없고 돌고 있지도 않은 id 는 "아직 실행 중" 이 아니다(plan/46 K-10).
+        unknown = pending.iter().filter(|i| dependency_state(cwd, i) == DependencyState::Unknown).cloned().collect();
+        pending.retain(|i| !unknown.contains(i));
         if !pending.is_empty() && running_background_jobs() > 0 {
             let deadline = Instant::now() + Duration::from_secs(20);
             while !pending.is_empty() && running_background_jobs() > 0 && Instant::now() < deadline {
@@ -4023,7 +4034,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
                 records = load_records(&ids);
                 pending = ids
                     .iter()
-                    .filter(|i| !records.iter().any(|t| &t.id == *i) && !failed_tasks.contains(*i))
+                    .filter(|i| !records.iter().any(|t| &t.id == *i) && !failed_tasks.contains(*i) && !unknown.contains(*i))
                     .cloned()
                     .collect();
             }
@@ -4077,7 +4088,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
     mark_tasks_merged(cwd, &landed);
     if branches.is_empty() {
         let mut result = json!({ "merged": [], "failed": [] });
-        for (key, list) in [("pending", &pending), ("failed_tasks", &failed_tasks), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
+        for (key, list) in [("unknown", &unknown), ("pending", &pending), ("failed_tasks", &failed_tasks), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
             if !list.is_empty() {
                 result[key] = json!(list);
             }
@@ -4086,8 +4097,12 @@ pub fn dispatch_apply_agent_merge_with_cancel(
             let message = format!("apply_agent_merge: nothing merged — branch not found: {}", missing.join(", "));
             return ToolOutcome { ok: false, result, message, policy_denied: None, images: Vec::new() };
         }
+        if !unknown.is_empty() && records.is_empty() && pending.is_empty() && deferred.is_empty() && failed_tasks.is_empty() {
+            let message = format!("apply_agent_merge: {}", unknown_task_note(&unknown));
+            return ToolOutcome { ok: false, result, message, policy_denied: None, images: Vec::new() };
+        }
         // 대상이 있었는데 남은 게 없으면 "없음"이 아니라 "이미 끝남"이다.
-        if pending.is_empty() && deferred.is_empty() && !records.is_empty() {
+        if pending.is_empty() && deferred.is_empty() && unknown.is_empty() && !records.is_empty() {
             let message = "apply_agent_merge: nothing to merge — every matching task is already merged or changed no files.";
             // 성공한 도구는 모델에게 `result` 만 간다 — 왜 비었는지 거기에도 적는다.
             result["note"] = json!(message);
@@ -4105,6 +4120,9 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         }
         if !failed_tasks.is_empty() {
             waiting.push(format!("failed, so there is nothing to merge: {}", failed_tasks.join(", ")));
+        }
+        if !unknown.is_empty() {
+            waiting.push(unknown_task_note(&unknown));
         }
         let message = if waiting.is_empty() {
             "No matching completed agent tasks to merge.".to_string()
@@ -4128,7 +4146,7 @@ pub fn dispatch_apply_agent_merge_with_cancel(
         .map(|a| a.iter().filter_map(|b| b.as_str()?.strip_prefix("connect-medit/").map(str::to_string)).collect())
         .unwrap_or_default();
     mark_tasks_merged(cwd, &merged_ids);
-    for (key, list) in [("pending", &pending), ("failed_tasks", &failed_tasks), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
+    for (key, list) in [("unknown", &unknown), ("pending", &pending), ("failed_tasks", &failed_tasks), ("needs_confirmation", &deferred), ("already_merged", &already), ("no_changes", &no_changes), ("missing", &missing)] {
         if !list.is_empty() {
             r[key] = json!(list);
         }
@@ -5001,6 +5019,21 @@ pub async fn dispatch_delegate_task_async(
     if let Some(role) = input[crate::agent_manager::ROLE_PROMPT_KEY].as_str().filter(|r| !r.trim().is_empty()) {
         prompt = format!("{role}\n\n{prompt}");
     }
+    // 등록 에이전트에 따로 정한 온도·최대 토큰이 있으면 이 위임에만 적용한다.
+    let generation = &input[crate::agent_manager::GENERATION_KEY];
+    let mut own_settings = None;
+    if let Some(st) = settings.filter(|_| generation.is_object()) {
+        let mut s = st.clone();
+        if let Some(t) = generation["temperature"].as_f64() {
+            s.temperature = t;
+        }
+        if let Some(n) = generation["max_tokens"].as_u64().and_then(|n| u32::try_from(n).ok()) {
+            s.max_tokens = n;
+            s.max_tokens_explicit = true;
+        }
+        own_settings = Some(s);
+    }
+    let settings = own_settings.as_ref().or(settings);
     let background = input["background"].as_bool().unwrap_or(false);
     let write_scope: Vec<String> = input["write_scope"]
         .as_array()
@@ -5032,10 +5065,13 @@ pub async fn dispatch_delegate_task_async(
                 json!({ "agent_id": id }),
             );
         }
-        None => input["category"]
-            .as_str()
-            .unwrap_or("executor")
-            .to_string(),
+        None => {
+            let category = input["category"].as_str().unwrap_or("executor");
+            if let Some(refused) = unknown_agent_name("category", category) {
+                return refused;
+            }
+            category.to_string()
+        }
     };
     // 배경 실행 기록 id 로 적은 의존도 작업 id 로 맞춘다 — 병합 순서·시작점이 작업 id 를 쓴다.
     let depends_on: Vec<String> = depends_on.iter().map(|d| resolve_task_id(d)).collect();
@@ -5269,12 +5305,13 @@ async fn delegate_run_with_meta_async(
                 let cancelled = cancel_rx.clone();
                 // `oracle` 은 카탈로그가 "읽기 전용 고문" 으로 알리는 에이전트다 — 파일 쓰기·셸을 주지 않는다.
                 let mut read_only = None;
-                let explore = matches!(agent, "explore" | "explore-high");
+                // `search` 는 카탈로그가 탐색자(`explore`)에 붙인 분류 이름이다.
+                let explore = matches!(agent, "explore" | "explore-high" | "search");
                 if explore || matches!(agent, "oracle" | "readonly-advisor") {
                     let mut s = st.clone();
                     s.permission_mode = PermissionMode::ReadOnly;
                     // plan2 P2-20: 가벼운 탐색은 추론을 낮춰 빠르게 돌린다(`subagents.slimExplore`).
-                    if agent == "explore" && st.raw_bool("subagents.slimExplore", true) {
+                    if matches!(agent, "explore" | "search") && st.raw_bool("subagents.slimExplore", true) {
                         s.think = "low".into();
                         s.reasoning_effort = Some("low".into());
                     }
@@ -5621,6 +5658,21 @@ async fn wait_for_dependencies(
     }
 }
 
+/// 카탈로그에 없는 에이전트·분류 이름이면 거절 — 오타가 쓰기 가능한 위임으로 조용히 실행되지 않게(plan/46 K-12).
+fn unknown_agent_name(field: &str, name: &str) -> Option<ToolOutcome> {
+    let catalog = crate::agents::AgentCatalog::default_catalog();
+    if catalog.is_valid(name) || catalog.resolve(name).is_some() || name == "explore-high" {
+        return None;
+    }
+    Some(ToolOutcome::err(
+        &format!(
+            "unknown {field} '{name}'. Known agent ids: {}; known categories: executor, readonly-advisor, research, search, media, planner, reviewer, orchestrator.",
+            catalog.ids().join(", ")
+        ),
+        json!({ field: name }),
+    ))
+}
+
 /// 작업 기록을 만들고 별도 스레드에서 하위 에이전트를 돌린다. 기록 id 를 돌려준다.
 #[allow(clippy::too_many_arguments)]
 fn spawn_background_delegate(
@@ -5657,6 +5709,7 @@ fn spawn_background_delegate(
     // E-5(QA 3차): 읽기·수정·저장을 한 잠금 안에서 — 동시에 끝나는 다른 위임의 기록을 덮지 않는다.
     let wid = crate::background::WorkerTaskStore::update(cwd, |store| {
         let wid = store.create(title, objective);
+        store.claim(&wid);
         let _ = store.append_output(&wid, &format!("started delegate agent '{agent}' ({task_id})"));
         wid
     });
@@ -8411,6 +8464,22 @@ pub(crate) mod tests {
         // task_ids 없으면 거부.
         let out2 = execute("apply_agent_merge", &json!({}), &dir, PermissionMode::WorkspaceWrite, None);
         assert!(!out2.ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/46 K-10·K-12: 없는 작업 id 는 "실행 중"이 아니고, 없는 분류 이름은 실행하지 않는다.
+    #[test]
+    fn unknown_merge_ids_and_delegate_names_are_refused() {
+        let dir = ws();
+        let out = execute("apply_agent_merge", &json!({ "task_ids": ["nope"] }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(!out.ok && out.result["unknown"] == json!(["nope"]), "{} {}", out.message, out.result);
+        assert!(out.result.get("pending").is_none() && !out.message.contains("still running"), "{}", out.message);
+        assert!(unknown_agent_name("category", "no-such-agent").is_some());
+        for known in ["executor", "search", "explore", "explore-high", "oracle", "sisyphus"] {
+            assert!(unknown_agent_name("category", known).is_none(), "{known}");
+        }
+        let out = execute("worker_task", &json!({ "title": "t", "prompt": "p", "agent": "no-such-agent" }), &dir, PermissionMode::WorkspaceWrite, None);
+        assert!(!out.ok, "{}", out.message);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

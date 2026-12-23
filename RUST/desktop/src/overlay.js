@@ -1007,6 +1007,8 @@
           agentsState.loadWarning = data.loadWarning || null;
           agentsState.localA2aServer = data.localA2aServer || null;
           agentsState.availableSkills = Array.isArray(data.availableSkills) ? data.availableSkills : [];
+          agentsState.profiles = Array.isArray(data.profiles) ? data.profiles : [];
+          agentsState.appServer = data.appServer || {};
           agentsState.availableMcpServers = Array.isArray(data.availableMcpServers) ? data.availableMcpServers : [];
           agentsState.agentCards = (data.agentCards && typeof data.agentCards === "object") ? data.agentCards : {};
           agentsState.recentA2aTasks = Array.isArray(data.recentA2aTasks) ? data.recentA2aTasks : [];
@@ -1485,7 +1487,7 @@
       var addBtn = el("button", { type: "button", class: "connect-desktop-btn" }, ko ? "+ 에이전트 추가" : "+ Add Agent");
       addBtn.addEventListener("click", function () {
         var n = subs.length + 1;
-        var mainSrv = (cfg.main_agent && cfg.main_agent.server) || {};
+        var appSrv = agentsState.appServer || {};
         subs.push({
           id: "sub_agent_" + Date.now().toString(36).slice(-5),
           name: (ko ? "전문 에이전트 " : "Sub-Agent ") + n,
@@ -1498,10 +1500,10 @@
           mcp_bindings: [],
           a2a: { enabled: true, transport: "a2a_local", endpoint_url: "", protocol_binding: "JSONRPC", agent_card_url: "", auth_ref: "", verify_card_on_call: false },
           server: {
-            provider_type: mainSrv.provider_type || "openai_compatible",
-            base_url: mainSrv.base_url || "http://127.0.0.1:8000/v1",
+            provider_type: appSrv.provider || "openai_compatible",
+            base_url: appSrv.baseUrl || "http://127.0.0.1:8000/v1",
             api_key_ref: "",
-            model_id: mainSrv.model_id || "",
+            model_id: appSrv.model || "",
             temperature: 0.2,
             top_p: 0.9,
             max_tokens: 2048,
@@ -1694,9 +1696,23 @@
           epWrap.appendChild(epIn);
         } else {
           epWrap.appendChild(el("label", {}, ko ? "서버 URL / 모델 (provider · model)" : "Server URL & Model"));
-          // 메인 서버를 따르는 동안에는 이 에이전트의 주소·모델이 실행에 쓰이지 않는다 — 칸 대신 그 사실을 보인다.
-          var mainSrv = (cfg.main_agent && cfg.main_agent.server) || {};
+          // 메인은 항상 앱의 활성 프로필, 하위 에이전트는 메인 · 프로필 · 직접 입력 중 하나 — 쓰이지 않는 칸은 보이지 않는다.
+          var app = agentsState.appServer || {};
+          var appText = [app.model, app.baseUrl].filter(Boolean).join(" · ") || (ko ? "앱 설정의 서버" : "the app's server");
+          var profiles = agentsState.profiles || [];
           var follows = !isMain && ag.server.inherit_main === true;
+          var profileOf = function (name) { return profiles.filter(function (p) { return p.name === name; })[0]; };
+          var isImage = ag.server.provider_type === "openai_images";
+          var useProfile = function (name) {
+            if (isImage) return;
+            ag.server.profile = name;
+            var p = name ? profileOf(name) : null;
+            if (!p) return;
+            ag.server.provider_type = p.engine === "anthropic" ? "anthropic" : "openai_compatible";
+            if (p.baseUrl) ag.server.base_url = p.baseUrl;
+            if (p.model) ag.server.model_id = p.model;
+            ag.server.api_key_ref = "";
+          };
           if (!isMain) {
             var followLbl = el("label", { class: "connect-desktop-check" });
             var followCb = el("input", { type: "checkbox", "data-role": "inherit-main" });
@@ -1704,30 +1720,56 @@
             followCb.addEventListener("change", function () {
               ag.server.inherit_main = followCb.checked;
               if (!followCb.checked) {
-                ["provider_type", "base_url", "api_key_ref", "model_id"].forEach(function (k) {
-                  if (!ag.server[k] && mainSrv[k]) ag.server[k] = mainSrv[k];
-                });
+                if (app.profile && profileOf(app.profile) && profileOf(app.profile).model) {
+                  useProfile(app.profile);
+                } else if (!ag.server.base_url) {
+                  ag.server.base_url = app.baseUrl || "";
+                  ag.server.model_id = app.model || ag.server.model_id;
+                }
               }
               agentsState.dirty = true;
               renderAgentsSettingsPanel();
             });
             followLbl.appendChild(followCb);
-            followLbl.appendChild(el("span", {}, ko ? "메인 에이전트와 같은 서버 사용" : "Use the main agent's server"));
+            followLbl.appendChild(el("span", {}, ko ? "메인 에이전트와 같은 서버 · 모델 사용" : "Use the main agent's server and model"));
             epWrap.appendChild(followLbl);
           }
-          var srvRow = el("div", { class: "connect-desktop-row-inline" });
-          var urlIn = textInput(ag.server.base_url || "");
-          urlIn.placeholder = "http://127.0.0.1:8000/v1";
-          urlIn.addEventListener("input", function () { ag.server.base_url = urlIn.value.trim(); agentsState.dirty = true; });
-          var modIn = textInput(ag.server.model_id || "");
-          modIn.placeholder = "model-id";
-          modIn.style.maxWidth = "170px";
-          modIn.addEventListener("input", function () { ag.server.model_id = modIn.value.trim(); agentsState.dirty = true; });
-          srvRow.appendChild(urlIn);
-          srvRow.appendChild(modIn);
-          if (follows) {
-            srvRow = el("span", { class: "connect-desktop-hint" },
-              (mainSrv.base_url || (ko ? "앱 설정의 서버" : "the app's server")) + (mainSrv.model_id ? " · " + mainSrv.model_id : ""));
+          var picked = (!isMain && !follows && !isImage && ag.server.profile) ? profileOf(ag.server.profile) : null;
+          if (!isMain && !follows && !isImage) {
+            var profSel = el("select", { class: "connect-desktop-select", "data-role": "agent-profile" });
+            profSel.appendChild(el("option", { value: "" }, ko ? "직접 입력" : "Enter manually"));
+            profiles.forEach(function (p) {
+              var o = el("option", { value: p.name }, p.name + " — " + (p.model || (ko ? "모델 없음" : "no model")));
+              if (!p.model) o.disabled = true;
+              if (ag.server.profile === p.name) o.selected = true;
+              profSel.appendChild(o);
+            });
+            if (ag.server.profile && !picked) {
+              var gone = el("option", { value: ag.server.profile }, (ko ? "없는 프로필: " : "Missing profile: ") + ag.server.profile);
+              gone.selected = true;
+              profSel.appendChild(gone);
+            }
+            profSel.addEventListener("change", function () { useProfile(profSel.value); agentsState.dirty = true; renderAgentsSettingsPanel(); });
+            epWrap.appendChild(profSel);
+          }
+          var srvRow;
+          if (isMain) {
+            srvRow = el("span", { class: "connect-desktop-hint" }, (ko ? "항상 앱의 활성 프로필을 씁니다: " : "Always the app's active profile: ") + appText);
+          } else if (follows) {
+            srvRow = el("span", { class: "connect-desktop-hint" }, appText);
+          } else if (picked) {
+            srvRow = el("span", { class: "connect-desktop-hint" }, [picked.model, picked.baseUrl].filter(Boolean).join(" · "));
+          } else {
+            srvRow = el("div", { class: "connect-desktop-row-inline" });
+            var urlIn = textInput(ag.server.base_url || "");
+            urlIn.placeholder = "http://127.0.0.1:8000/v1";
+            urlIn.addEventListener("input", function () { ag.server.base_url = urlIn.value.trim(); agentsState.dirty = true; });
+            var modIn = textInput(ag.server.model_id || "");
+            modIn.placeholder = "model-id";
+            modIn.style.maxWidth = "170px";
+            modIn.addEventListener("input", function () { ag.server.model_id = modIn.value.trim(); agentsState.dirty = true; });
+            srvRow.appendChild(urlIn);
+            srvRow.appendChild(modIn);
           }
           epWrap.appendChild(srvRow);
         }

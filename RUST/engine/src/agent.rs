@@ -1763,6 +1763,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // Y-15(검토 결과: 의도된 설계 — 바꾸지 않는다): 하위 에이전트가 하나도 켜져 있지 않으면 오케스트레이션(ORCHESTRATE 상태 카드,
         // 단계별 실행, 위임 도구)을 아예 돌리지 않는다. `main_agent.server` 는 그 오케스트레이션의 일부로 적용되므로 같은 조건을 따른다.
         // (시스템 프롬프트 덧붙임만 위의 `has_main_agent_customizations` 로 따로 판단한다.) 메인 서버만 바꾸려면 앱 설정의 서버를 쓴다.
+        // 메인 에이전트의 생성 값(온도 · 최대 토큰 등)을 따로 정했는가 — 저장해 둔 서버 주소가 그 표시다.
+        // `apply_runtime_settings` 가 연결 칸을 앱 서버로 바꾸므로 그 전에 본다.
+        let main_params_set = existing_am_cfg.as_ref().is_some_and(|c| c.main_agent.server.is_base_url_configured());
         let am_cfg = existing_am_cfg.filter(|c| c.has_active_sub_agents()).map(|mut c| {
             c.apply_runtime_settings(&settings_for_delegate(&settings, args.yes), &cwd);
             c
@@ -1789,19 +1792,11 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         // 위임(`delegate_task`·`worker_task`)도 메인 에이전트 서버로 보낸다 — 지정이 없으면 `None`(앱 설정).
         let mut delegate_settings: Option<Settings> = None;
         if let Some(cfg) = &am_cfg {
-            // 메인 에이전트 개별 서버 설정이 지정돼 있고 스텁 테스트가 아니면 프로바이더에 반영.
-            // 전체점검 QA(2026-12-04): 빈 문자열뿐 아니라 서브에이전트용 최후 수단 기본값(ollama)도
-            // "설정 안 됨"으로 본다 — `is_base_url_configured()` 참조.
-            if !settings.base_url.starts_with("stub://")
-                && cfg.main_agent.server.is_base_url_configured()
-            {
+            // 메인 에이전트의 연결(프로바이더 · 주소 · 키 · 모델)은 앱의 활성 프로필 그대로다. 생성 값을 따로
+            // 정해 둔 설정이면 그 값만 얹는다.
+            if !settings.base_url.starts_with("stub://") && main_params_set {
                 main_server_applied = true;
                 let mut ms = settings.clone();
-                ms.base_url = cfg.main_agent.server.base_url.trim().to_string();
-                if !cfg.main_agent.server.model_id.trim().is_empty() {
-                    ms.model = cfg.main_agent.server.model_id.trim().to_string();
-                }
-                ms.api_key = cfg.main_agent.server.effective_api_key(&cwd);
                 ms.temperature = cfg.main_agent.server.temperature;
                 ms.top_p = Some(cfg.main_agent.server.top_p);
                 // Y-15: 메인 에이전트 서버에 top_k 를 지정했다면 요청에 싣는다(0 = 서버 기본값이라 앱 설정을 그대로 둔다).
@@ -1809,16 +1804,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     ms.top_k = Some(u64::from(cfg.main_agent.server.top_k));
                 }
                 // 참고(Y-15 검토): `max_tokens_explicit` 는 일부러 올리지 않는다 — 에이전트 서버의 max_tokens 는 항상 값이 있는(기본값
-                // 포함) 필드라, 켜면 컨텍스트 창에 맞춘 자동 조정이 항상 꺼진다. 제공자 종류도 `anthropic` 아니면 OpenAI 호환 하나로
-                // 모은다: 엔진이 지원하는 프로토콜이 `EngineId` 두 가지뿐이다(`gemini`·`ollama_native` 는 하위 에이전트 전송에만 있다).
+                // 포함) 필드라, 켜면 컨텍스트 창에 맞춘 자동 조정이 항상 꺼진다.
                 ms.max_tokens = cfg.main_agent.server.max_tokens.max(128);
                 base_max_tokens = ms.max_tokens;
                 ms.request_timeout_ms = cfg.main_agent.server.timeout_sec.max(5) * 1000;
-                if cfg.main_agent.server.provider_type == "anthropic" {
-                    ms.engine = crate::config::EngineId::Anthropic;
-                } else {
-                    ms.engine = crate::config::EngineId::OpenaiCompat;
-                }
                 let ms_fp = format!(
                     "{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}",
                     ms.engine.as_str(),
@@ -3258,6 +3247,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     let mut input = tc.input.clone();
                     if let Some(obj) = input.as_object_mut() {
                         obj.remove(crate::agent_manager::ROLE_PROMPT_KEY);
+                        obj.remove(crate::agent_manager::GENERATION_KEY);
                     }
                     json!({ "id": tc.id, "type": "function", "function": { "name": tc.name, "arguments": input.to_string() } })
                 })
@@ -3697,7 +3687,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                 "a2a_task_id": res.a2a_task_id,
                                 "a2a_state": res.a2a_state,
                                 "mcp_tools_used": res.mcp_tools_used,
-                                "output": res.output,
+                                "output": with_rejected_images(res.output, &rejected_image_paths(&history, &input, &cwd, &settings)),
                             }))
                         } else if res.fallback_used {
                             Ok(json!({
@@ -3789,7 +3779,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                                     "a2a_task_id": res.a2a_task_id,
                                     "a2a_state": res.a2a_state,
                                     "mcp_tools_used": res.mcp_tools_used,
-                                    "output": res.output,
+                                    "output": with_rejected_images(res.output, &rejected_image_paths(&history, &input, &cwd, &settings)),
                                 }))
                             } else if res.fallback_used {
                                 Ok(json!({
@@ -4759,38 +4749,13 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         .iter()
                         .filter_map(|d| d["function"]["name"].as_str())
                         .collect();
-                    let matches: Vec<Value> = full_catalog
-                        .iter()
-                        .filter(|d| {
-                            let name = d["function"]["name"].as_str().unwrap_or("");
-                            if already_visible.contains(name) {
-                                return false;
-                            }
-                            if query.is_empty() {
-                                return true;
-                            }
-                            let desc = d["function"]["description"].as_str().unwrap_or("").to_lowercase();
-                            name.to_lowercase().contains(&query) || desc.contains(&query)
-                        })
-                        .take(12)
-                        .map(|d| json!({ "name": d["function"]["name"], "description": d["function"]["description"] }))
-                        .collect();
+                    let (matches, available) = search_tools(&full_catalog, &already_visible, &query);
                     for m in &matches {
                         if let Some(n) = m["name"].as_str() {
                             unlocked_tools.insert(n.to_string());
                         }
                     }
-                    if matches.is_empty() {
-                        tools::ToolOutcome::ok(
-                            "no matching hidden tool found",
-                            json!({ "matches": [], "note": "no hidden tool matched this query — try a different keyword" }),
-                        )
-                    } else {
-                        tools::ToolOutcome::ok(
-                            format!("{} tool(s) found — now callable starting next turn", matches.len()),
-                            json!({ "matches": matches }),
-                        )
-                    }
+                    tool_search_outcome(matches, available)
                 } else if let Some(job) = executor.detach_slow_readonly(&tc.name, &input, &cwd, settings.permission_mode) {
                     // H-1: 네트워크 · 언어 서버를 기다리는 읽기 전용 도구는 이 Tokio 워커를 묶지 않고 별도
                     // 스레드로 돌리며, 중지 신호(조종 파일 50ms 폴링)와 경주하고 10초마다 대기 안내를 낸다.
@@ -5232,7 +5197,17 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     None
                 } else {
                     tokio::select! {
-                        r = handle => r.ok(),
+                        r = handle => match r {
+                            Ok(results) => Some(results),
+                            Err(e) => {
+                                // 단계 작업 자체가 패닉했다 — 상태 카드와 필수 에이전트 실패를 남긴다(plan/46 K-15). 취소는 조용히 끝난다.
+                                if e.is_panic() {
+                                    Some(failed_stage_results(cfg, crate::agent_manager::ExecutionStage::Parallel))
+                                } else {
+                                    None
+                                }
+                            }
+                        },
                         res = rx.wait_for(|v| *v) => {
                             if res.is_ok() {
                                 abort_handle.abort();
@@ -8225,6 +8200,10 @@ async fn desktop_numbers(
     if let Err(why) = crate::desktop::act_availability(ctx.settings, ctx.terminal, ctx.host_control) {
         return unavailable(why.label());
     }
+    // 번호는 화면에 그려야 고를 수 있다 — 그릴 곳이 없으면 표시했다고 말하지 않는다(dry-run 도 마찬가지, plan/46 K-25).
+    if !ctx.host_control || ctx.terminal {
+        return unavailable(crate::desktop::ActUnavailable::NoDesktopHost.label());
+    }
     match command {
         Command::Usage => unreachable!("위에서 처리했다"),
         Command::Off => {
@@ -8507,17 +8486,31 @@ async fn desktop_bind(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::R
     done(tools::ToolOutcome::ok(format!("Connected to {app}. Take a screenshot to see it."), json!({ "bound": app })))
 }
 
-/// 첫 단계가 클릭인데 그 자리가 모델이 마지막으로 본 화면과 크게 다른가.
-fn screen_moved_since_seen(state: &crate::desktop::RunState, binding: &crate::desktop::guard::Binding) -> bool {
+/// 화면을 바꾸는 첫 단계가 클릭인데 그 자리가 모델이 마지막으로 본 화면과 크게 다른가. 그 앞의 기다림·표시·이동은
+/// 화면을 바꾸지 않는다. `own`(Connect Code 창)은 양쪽에 똑같이 가린다 — 본 화면에는 검게 칠해져 있었다(plan/46 K-22·K-23).
+fn screen_moved_since_seen(
+    state: &crate::desktop::RunState,
+    batch: &crate::desktop::contract::Batch,
+    binding: &crate::desktop::guard::Binding,
+    own: &[crate::desktop::driver::Rect],
+) -> bool {
+    use crate::desktop::contract::Action;
     let Some((rect, frame)) = &state.seen else { return false };
     if *rect != binding.display.grid {
         return false;
     }
-    binding
-        .targets
-        .iter()
-        .find(|t| t.step == 0)
-        .is_some_and(|t| crate::desktop::watch::looks_different(&crate::desktop::background::crop(frame, *rect, t.patch), &t.pixels))
+    let first = batch.steps.iter().position(|s| !matches!(s.action, Action::Wait | Action::Label | Action::Box | Action::Line | Action::Move));
+    let Some(first) = first.filter(|&i| matches!(batch.steps[i].action, Action::Click | Action::DoubleClick | Action::RightClick)) else {
+        return false;
+    };
+    binding.targets.iter().find(|t| t.step == first).is_some_and(|t| {
+        let hide = |bgra: Vec<u8>| {
+            let mut patch = crate::desktop::driver::Frame { width: t.patch.width.max(0) as u32, height: t.patch.height.max(0) as u32, bgra };
+            crate::desktop::scale::mask_rects(&mut patch, (t.patch.x, t.patch.y), own);
+            patch.bgra
+        };
+        crate::desktop::watch::looks_different(&hide(crate::desktop::background::crop(frame, *rect, t.patch)), &hide(t.pixels.clone()))
+    })
 }
 
 /// `desktop_watch` (P4-10) — 잠깐 지켜보고 바뀐 화면을 시간순으로 돌려준다. 읽기 전용.
@@ -8540,7 +8533,7 @@ async fn desktop_watch(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::
     let (stop, _poller) = watch_stop(&ctx);
     let job_stop = stop.clone();
     let bound_target = bound.filter(|_| background).map(|b| (b.window.pid, b.start));
-    let watched = desktop_blocking(move || {
+    let watched = desktop_blocking_or_stop(&ctx.cancel_rx, move || {
         use std::sync::atomic::Ordering;
         let driver = crate::desktop::driver::current_with(grid)?;
         let origin = match bound_target {
@@ -8592,6 +8585,7 @@ async fn desktop_watch(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::
         Ok::<_, crate::desktop::driver::DesktopError>((images, frames, last))
     })
     .await;
+    let Some(watched) = watched else { return DesktopRun::Aborted };
     if *ctx.cancel_rx.borrow() {
         return DesktopRun::Aborted;
     }
@@ -8634,7 +8628,9 @@ async fn background_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::d
     let desk = crate::desktop::DesktopSettings::from_settings(ctx.settings);
     let (max_edge, quality) = (desk.max_image_edge, desk.jpeg_quality);
     let (pid, start) = (bound.window.pid, bound.start);
-    let shot = desktop_blocking(move || {
+    // 연결한 앱이 답하지 않으면 캡처가 늦어진다 — 기다리는 동안에도 중지를 듣는다.
+    let (_stop, _poller) = watch_stop(&ctx);
+    let shot = desktop_blocking_or_stop(&ctx.cancel_rx, move || {
         let driver = crate::desktop::driver::current()?;
         if driver.bg_windows(pid, start).is_empty() {
             return Ok(None);
@@ -8643,6 +8639,7 @@ async fn background_screenshot(mut ctx: DesktopCallCtx<'_>, state: &mut crate::d
         Ok::<_, crate::desktop::driver::DesktopError>(desktop_image(frame, &[], (region.x, region.y), max_edge, quality).map(|(image, _)| (image, region)))
     })
     .await;
+    let Some(shot) = shot else { return DesktopRun::Aborted };
     DesktopRun::Done(match shot {
         Ok(Ok(Some((image, region)))) => {
             if let Some(bound) = state.bound.as_mut() {
@@ -8742,13 +8739,16 @@ fn run_background(
             }
         }
     };
+    // 글자를 치던 중 멈춘 단계에서 이미 보낸 글자 수.
+    let typed = std::cell::Cell::new(None);
     let report = |ran: usize, stopped: Option<Stop>| {
         let notes = restored
             .get()
             .then(|| "The app brought itself to the front; the window the user was in was put back.".to_string())
             .into_iter()
             .collect();
-        crate::desktop::runner::RunReport { ran, of, stopped, notes }
+        let partial = if stopped.is_some() { typed.get() } else { None };
+        crate::desktop::runner::RunReport { ran, of, stopped, notes, partial }
     };
     // 승인하는 동안 바뀌었으면 보내지 않는다.
     match driver.bg_capture(pid, start) {
@@ -8807,7 +8807,10 @@ fn run_background(
         if step.action == Action::Type && !driver.bg_typing_safe(window) {
             return report(i, Some(Stop::SecretField));
         }
-        for message in background::messages(step, at) {
+        let messages = background::messages(step, at);
+        let chars = messages.iter().filter(|m| matches!(m, BgMsg::Char { .. })).count();
+        let mut sent = 0;
+        for message in messages {
             if cancel() {
                 return report(i, Some(Stop::Cancelled));
             }
@@ -8816,9 +8819,12 @@ fn run_background(
                 return report(i, Some(e.into()));
             }
             if matches!(message, BgMsg::Char { .. }) {
+                sent += 1;
+                typed.set(Some(crate::desktop::runner::Partial { step: i + 1, sent, of: chars }));
                 driver.pause(15);
             }
         }
+        typed.set(None);
         give_back();
     }
     report(of, None)
@@ -9215,6 +9221,24 @@ async fn desktop_blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 's
     tokio::task::spawn_blocking(job).await.map_err(|e| format!("desktop worker panicked: {e}"))
 }
 
+/// `desktop_blocking` 이되 기다리는 동안에도 중지를 듣는다 — `None` 이면 중지(작업은 버린다). 읽기 작업에만 쓴다.
+async fn desktop_blocking_or_stop<T: Send + 'static>(
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Option<Result<T, String>> {
+    let mut stop = cancel_rx.clone();
+    tokio::select! {
+        done = desktop_blocking(job) => Some(done),
+        stopped = stop.wait_for(|v| *v) => {
+            if stopped.is_ok() {
+                None
+            } else {
+                Some(Err("desktop run was closed".into()))
+            }
+        }
+    }
+}
+
 /// 입력을 보내기 전에 끝난 실패 — 화면은 바뀌지 않았다.
 fn desktop_act_failure(stopped: &str, detail: impl Into<String>) -> tools::ToolOutcome {
     let detail = detail.into();
@@ -9495,7 +9519,7 @@ async fn desktop_act_inner(
     let mut seen_controls: Vec<(usize, crate::desktop::driver::Role, String)> = Vec::new();
     let report = loop {
         rounds += 1;
-        let halt = |stopped: Stop, notes: &Vec<String>| runner::RunReport { ran: from, of, stopped: Some(stopped), notes: notes.clone() };
+        let halt = |stopped: Stop, notes: &Vec<String>| runner::RunReport { ran: from, of, stopped: Some(stopped), notes: notes.clone(), partial: None };
 
         // 5. 대상 고정
         let mut binding = {
@@ -9507,6 +9531,28 @@ async fn desktop_act_inner(
             }
         };
 
+        // 모델이 본 화면과 지금 첫 클릭 자리가 다르면 누르지 않는다(P4-10). 승인 카드를 내기 전에 본다 — 허용받은 뒤 거절하지 않는다.
+        if from == 0 && screen_moved_since_seen(state, &batch, &binding, &driver.own_window_rects()) {
+            let frame = driver.clone();
+            let (max_edge, quality) = (desk.max_image_edge, desk.jpeg_quality);
+            let shot = desktop_blocking(move || {
+                frame.capture(None).ok().map(|f| (desktop_image(f.clone(), &frame.own_window_rects(), origin, max_edge, quality), f))
+            })
+            .await
+            .ok()
+            .flatten();
+            let outcome = desktop_act_failure(
+                "screen-changed-since-screenshot",
+                "The place you were about to click looks different from the last image you saw, so nothing was sent. Look at the new image and plan again.",
+            );
+            return DesktopRun::Done(match shot {
+                Some((Some((image, _)), raw)) => {
+                    state.seen = Some((binding.display.grid, raw));
+                    outcome.with_image(image)
+                }
+                _ => outcome,
+            });
+        }
         // 6~9. 위험 판정과 승인 카드
         let kinds = review::classify_batch(&batch, &binding);
         for target in &binding.targets {
@@ -9586,28 +9632,6 @@ async fn desktop_act_inner(
             }
         }
         let (b, bind, d, s, from_now, k) = (batch.clone(), binding.clone(), driver.clone(), stop.clone(), from, bus.clone());
-        // 모델이 본 화면과 지금 첫 클릭 자리가 다르면 누르지 않는다(P4-10).
-        if from == 0 && screen_moved_since_seen(state, &binding) {
-            let frame = driver.clone();
-            let (max_edge, quality) = (desk.max_image_edge, desk.jpeg_quality);
-            let shot = desktop_blocking(move || {
-                frame.capture(None).ok().map(|f| (desktop_image(f.clone(), &frame.own_window_rects(), origin, max_edge, quality), f))
-            })
-            .await
-            .ok()
-            .flatten();
-            let outcome = desktop_act_failure(
-                "screen-changed-since-screenshot",
-                "The place you were about to click looks different from the last image you saw, so nothing was sent. Look at the new image and plan again.",
-            );
-            return DesktopRun::Done(match shot {
-                Some((Some((image, _)), raw)) => {
-                    state.seen = Some((binding.display.grid, raw));
-                    outcome.with_image(image)
-                }
-                _ => outcome,
-            });
-        }
         let job = move || {
             let before = d.capture(None).ok();
             let report = runner::run_with(&b, &bind, from_now, &*d, &|| s.load(Ordering::SeqCst), Some(&k));
@@ -10870,12 +10894,47 @@ pub async fn run_subagent(
     let mut final_text = String::new();
     let mut hook_blocks: Vec<String> = Vec::new();
     let mut empty_recoveries = 0u32;
+    let mut gave_up_empty = false;
+    // 위임 대화도 컨텍스트 창을 넘지 않게 한다(plan/46 K-03): 결과 하나는 창의 일부까지만 싣고, 넘치면 오래된 도구 결과부터 덜어 낸다.
+    let window = sub_agent_window(settings, &provider).await;
+    let result_cap = crate::sub_agent_tools::tool_result_cap(window, settings.raw_u64("hooks.toolOutputTruncator.maxOutputChars", 20_000).max(1_000) as usize);
+    let tool_tokens = u32::try_from(crate::compact::estimate_tools_tokens(&sub_tools)).unwrap_or(u32::MAX);
+    let mut limit = crate::sub_agent_tools::conversation_limit_chars(window.saturating_sub(tool_tokens).max(2_048), settings.max_tokens);
+    let mut overflow_retried = false;
+    // 실패를 올릴 때 함께 싣는 진행 상황(K-21) — 이게 없으면 메인은 무엇이 이미 바뀌었는지 모른다.
+    let mut ran_tools: Vec<String> = Vec::new();
+    let mut last_said = String::new();
     for _ in 0..12 {
         if *cancel_rx.borrow() {
             final_text = "[중단됨]".to_string();
             break;
         }
-        let turn = provider.chat(&history, &sub_tools, &cancel_rx).await?;
+        if let Some(limit) = limit {
+            if crate::sub_agent_tools::compact_tool_results(&mut history, limit, 2) > 0 {
+                executor.mark_all_files_evicted();
+            }
+        }
+        let turn = match provider.chat(&history, &sub_tools, &cancel_rx).await {
+            Ok(turn) => turn,
+            Err(e) => {
+                if !overflow_retried && !*cancel_rx.borrow() && crate::p11_runtime::is_context_overflow_error(&e.to_string()) {
+                    overflow_retried = true;
+                    let half = crate::sub_agent_tools::conversation_chars(&history) / 2;
+                    if crate::sub_agent_tools::compact_tool_results(&mut history, half, 1) > 0 {
+                        executor.mark_all_files_evicted();
+                        limit = Some(half);
+                        continue;
+                    }
+                }
+                if *cancel_rx.borrow() {
+                    return Err(e);
+                }
+                return Err(anyhow::anyhow!(subagent_failure_message(&e.to_string(), &ran_tools, &last_said)));
+            }
+        };
+        if !turn.text.trim().is_empty() {
+            last_said = turn.text.clone();
+        }
         if turn.tool_calls.is_empty() {
             // 사고(reasoning)만 내고 본문을 비운 응답 — 메인 루프의 "Empty Response Recovery" 와 같은 규칙으로
             // 다시 요청한다. 그대로 두면 빈 문자열이 `completed` 로 상위에 올라가 위임 결과가 사라진다.
@@ -10893,10 +10952,11 @@ pub async fn run_subagent(
                     }));
                     continue;
                 }
-                final_text = SUBAGENT_EMPTY_REPORT.to_string();
+                gave_up_empty = true;
                 break;
             }
-            final_text = turn.text;
+            let truncated = turn.is_truncated();
+            final_text = crate::agent_manager::mark_truncated(turn.text, truncated, settings.max_tokens);
             break;
         }
         let tc_json: Vec<Value> = turn
@@ -11201,11 +11261,21 @@ pub async fn run_subagent(
                             };
                             run_sub_agent_hooks(settings, &hooks, &project, cwd, crate::hooks::POST_TOOL_USE, &tc.name, post_vars, &cancel_rx).await;
                         }
-                        let content = if outcome.ok {
+                        let mut content = if outcome.ok {
                             outcome.result.to_string()
                         } else {
                             json!({ "ok": false, "error": outcome.message, "result": outcome.result }).to_string()
                         };
+                        if content.chars().count() > result_cap {
+                            content = crate::sub_agent_tools::fit_text(&content, result_cap).0;
+                            content.push_str("\n[The result was shortened. Read the rest with offset/limit or a narrower search.]");
+                            if tools::normalize_tool_name(&tc.name) == "read_file" {
+                                if let Some(path) = tools::normalize_tool_input(&tc.input)["path"].as_str() {
+                                    executor.mark_file_evicted(path);
+                                }
+                            }
+                        }
+                        ran_tools.push(tc.name.clone());
                         history.push(json!({
                             "role": "tool",
                             "tool_call_id": tc.id,
@@ -11228,7 +11298,7 @@ pub async fn run_subagent(
     if final_text.is_empty() && *cancel_rx.borrow() {
         final_text = "[중단됨]".to_string();
     }
-    if final_text.is_empty() {
+    if final_text.is_empty() && !gave_up_empty {
         // D-1(plan/14): 12턴을 도구 호출로만 다 쓰면 `final_text` 는 비어 있다. 예전에는 이 빈 문자열이
         // `Ok` 로 올라가 잘린 일이 "완료 + 빈 보고"가 됐다. 메인 루프(`iteration_limit_wrap_up`)처럼 도구
         // 없는 마무리 턴으로 진행 상황을 받고, 어떤 경우에도 성공으로 돌려주지 않는다.
@@ -11237,6 +11307,9 @@ pub async fn run_subagent(
         )));
     }
     // 하위 에이전트에는 화면이 없다 — 훅이 막은 것은 보고에 붙여 사용자와 메인이 알게 한다.
+    if gave_up_empty && !*cancel_rx.borrow() {
+        final_text = subagent_failure_message(SUBAGENT_EMPTY_REPORT, &ran_tools, "");
+    }
     if !hook_blocks.is_empty() {
         let (count, shown) = (hook_blocks.len(), hook_blocks[..hook_blocks.len().min(5)].join("\n"));
         final_text.push_str(&crate::i18n::tr(
@@ -11244,7 +11317,112 @@ pub async fn run_subagent(
             &format!("\n\n[A preToolUse hook blocked {count} sub-agent tool call(s)]\n{shown}"),
         ));
     }
+    // 끝내 답이 없으면 성공이 아니다(K-09) — `completed` 로 적으면 병합·후속 작업 대상이 된다.
+    if gave_up_empty && !*cancel_rx.borrow() {
+        return Err(anyhow::anyhow!(final_text));
+    }
     Ok(final_text)
+}
+
+/// 위임 하위 에이전트가 쓸 컨텍스트 창 — 메인 루프와 같은 규칙(설정 → 서버 탐색 → 기본값)이다.
+async fn sub_agent_window(settings: &Settings, provider: &Provider) -> u32 {
+    let explicit = settings
+        .raw
+        .get("contextWindow")
+        .and_then(|c| c.get("maxTokens"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n >= 2_048)
+        .map(|n| n.clamp(2_048, 2_000_000) as u32);
+    let probe = explicit.is_none()
+        && !settings.base_url.starts_with("stub://")
+        && (!cfg!(test) || settings.raw_bool("contextWindow.probeServer", false));
+    let server = if probe { provider.probe_context_window().await } else { None };
+    explicit.or(server).unwrap_or(crate::compact::DEFAULT_WINDOW_TOKENS)
+}
+
+/// 하위 에이전트 실패 문구 — 이미 실행한 도구와 마지막으로 쓴 글을 함께 싣는다.
+fn subagent_failure_message(reason: &str, ran_tools: &[String], last_said: &str) -> String {
+    let mut out = reason.to_string();
+    if !ran_tools.is_empty() {
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for name in ran_tools {
+            match counts.iter_mut().find(|(n, _)| *n == name.as_str()) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((name.as_str(), 1)),
+            }
+        }
+        let list = counts.iter().map(|(name, count)| format!("{name}×{count}")).collect::<Vec<_>>().join(", ");
+        out.push('\n');
+        out.push_str(&crate::i18n::tr(
+            &format!("실패하기 전에 실행한 도구: {list}. 파일이 이미 바뀌었을 수 있습니다."),
+            &format!("Tools run before the failure: {list}. Files may already have changed."),
+        ));
+    }
+    let said: String = last_said.trim().chars().take(2_000).collect();
+    if !said.is_empty() {
+        out.push('\n');
+        out.push_str(&crate::i18n::tr("마지막으로 쓴 글:", "Last text written:"));
+        out.push('\n');
+        out.push_str(&said);
+    }
+    out
+}
+
+/// `tool_search` 의 검색 — (다음 턴에 공개할 숨은 도구, 질의에 맞지만 이미 쓸 수 있는 도구 이름).
+/// 질의 전체가 들어 있는 도구를 먼저 고르고, 하나도 없을 때만 구분 문자를 무시한 일치 → 낱말 전부 일치 순으로 넓힌다.
+fn search_tools(catalog: &[Value], visible: &std::collections::HashSet<&str>, query: &str) -> (Vec<Value>, Vec<String>) {
+    let squash = |text: &str| text.chars().filter(|c| !matches!(c, ' ' | '_' | '-')).collect::<String>();
+    let squashed = squash(query);
+    let words: Vec<&str> = query.split([' ', '_', '-']).filter(|w| w.chars().count() >= 2).collect();
+    let texts: Vec<(&str, String)> = catalog
+        .iter()
+        .map(|d| {
+            let name = d["function"]["name"].as_str().unwrap_or("");
+            let desc = d["function"]["description"].as_str().unwrap_or("");
+            (name, format!("{name}\n{desc}").to_lowercase())
+        })
+        .collect();
+    let pick = |matches: &dyn Fn(&str) -> bool| -> Vec<usize> { (0..texts.len()).filter(|&i| matches(&texts[i].1)).collect() };
+    let mut found = pick(&|text| text.contains(query));
+    if found.is_empty() && squashed.chars().count() >= 3 {
+        found = pick(&|text| squash(text).contains(&squashed));
+    }
+    if found.is_empty() && words.len() >= 2 {
+        found = pick(&|text| words.iter().all(|w| text.contains(w)));
+    }
+    let hidden = found
+        .iter()
+        .filter(|&&i| !visible.contains(texts[i].0))
+        .take(12)
+        .map(|&i| json!({ "name": catalog[i]["function"]["name"], "description": catalog[i]["function"]["description"] }))
+        .collect();
+    let mut available: Vec<String> = Vec::new();
+    if !query.is_empty() {
+        for &i in &found {
+            let name = texts[i].0;
+            if name != "tool_search" && visible.contains(name) && !available.iter().any(|n| n == name) && available.len() < 8 {
+                available.push(name.to_string());
+            }
+        }
+    }
+    (hidden, available)
+}
+
+/// `tool_search` 결과 — 이미 쓸 수 있는 도구는 따로 알려 "도구가 없다"로 읽히지 않게 한다(plan/46 K-02).
+fn tool_search_outcome(matches: Vec<Value>, available: Vec<String>) -> tools::ToolOutcome {
+    let summary = match (matches.len(), available.len()) {
+        (0, 0) => "no matching hidden tool found".to_string(),
+        (0, n) => format!("{n} matching tool(s) are already in your tool list — call them directly"),
+        (n, _) => format!("{n} tool(s) found — now callable starting next turn"),
+    };
+    let mut result = json!({ "matches": matches });
+    if !available.is_empty() {
+        result["alreadyAvailable"] = json!(available);
+        result["note"] = json!("The tools in alreadyAvailable are in your tool list now — call them directly.");
+    } else if matches.is_empty() {
+        result["note"] = json!("No hidden tool matched. This searches only hidden tools: check the tools already in your list (sub-agents are called with call_sub_agent or delegate_task when listed), or try another keyword.");
+    }
+    tools::ToolOutcome::ok(summary, result)
 }
 
 /// 하위 에이전트가 턴 한도에 닿았을 때의 실패 문구. `progress` 가 있으면 그 정리를 함께 싣는다.
@@ -11640,6 +11818,42 @@ fn sub_agent_images(history: &[Value], input: &Value, cwd: &std::path::Path, set
         }
     }
     out
+}
+
+/// 비정상 종료한 단계의 `ALWAYS_ON` 에이전트를 모두 실패 결과로 만든다.
+fn failed_stage_results(cfg: &crate::agent_manager::AgentsConfig, stage: crate::agent_manager::ExecutionStage) -> Vec<crate::agent_manager::SubAgentResult> {
+    cfg.sub_agents
+        .iter()
+        .filter(|s| s.execution_mode == crate::agent_manager::ExecutionMode::AlwaysOn && s.execution_stage == stage)
+        .map(|s| crate::agent_manager::SubAgentResult {
+            agent_id: s.id.clone(),
+            name: s.name.clone(),
+            stage: "PARALLEL".to_string(),
+            ok: false,
+            output: String::new(),
+            latency_ms: 0,
+            model_id: s.server.model_id.clone(),
+            error: Some(crate::i18n::tr("하위 에이전트 실행이 비정상 종료했습니다.", "The sub-agent run ended abnormally.")),
+            fallback_used: cfg.routing_policy.fallback_to_main_on_sub_error,
+            a2a_task_id: None,
+            a2a_state: None,
+            protocol: s.a2a.transport.clone(),
+            mcp_tools_used: Vec::new(),
+        })
+        .collect()
+}
+
+/// 걸러 낸 `image_paths` 를 보고 앞에 적는다 — 없는 파일이나 작업 폴더 밖 그림은 하위 에이전트가 보지 못했다(plan/46 K-13).
+fn with_rejected_images(output: String, rejected: &[String]) -> String {
+    if rejected.is_empty() {
+        return output;
+    }
+    let list = rejected.join(", ");
+    let note = crate::i18n::tr(
+        &format!("[알림] 보내지 않은 이미지(없는 파일이거나 작업 폴더 밖): {list}"),
+        &format!("[Notice] Images not sent (missing file or outside the workspace): {list}"),
+    );
+    format!("{note}\n\n{output}")
 }
 
 /// 모델이 `image_paths` 로 지정했는데 `sub_agent_images` 가 걸러 낸 경로(없는 파일 · 작업 폴더 밖).
@@ -13693,6 +13907,67 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// plan/46 K-03·K-04·K-21: 작은 창에서는 결과를 줄여 싣고, 잘린 답은 표시하고, 실패에는 한 일을 싣는다.
+    #[tokio::test]
+    async fn a_delegated_run_stays_inside_its_window_and_says_what_was_cut_or_done() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-subagent-window-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("big.txt"), "0123456789\n".repeat(4_000)).unwrap();
+        let mut settings = Settings::default();
+        settings.engine = crate::config::EngineId::OpenaiCompat;
+        settings.model = "mock-gpt".into();
+        settings.max_tokens = 1_000;
+        settings.raw = json!({ "contextWindow": { "maxTokens": 8_192 } });
+
+        let (base_url, reqs) = spawn_scripted_sse_server(vec![
+            sse_tool_turn("a", "read_file", json!({ "path": "big.txt" })),
+            sse_text_turn("half an answer", "length"),
+        ])
+        .await;
+        settings.base_url = base_url;
+        let out = run_subagent(&settings, &dir, "read it", None).await.unwrap();
+        assert!(out.starts_with("half an answer") && out.contains("Max Tokens"), "{out}");
+        let sent = reqs.lock().await[1]["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().len();
+        let cap = crate::sub_agent_tools::tool_result_cap(8_192, 20_000);
+        assert!(sent < cap + 300, "{sent} > {cap}");
+
+        // 도구를 돌린 뒤 서버가 죽으면 실패에 무엇을 했는지 남는다.
+        let cut = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n".to_string();
+        let mut script = vec![sse_tool_turn("w", "write_file", json!({ "path": "w.txt", "content": "x" }))];
+        script.extend(std::iter::repeat(cut).take(6));
+        let (base_url, _reqs) = spawn_scripted_sse_server(script).await;
+        settings.base_url = base_url;
+        settings.mode = crate::config::RunMode::Auto;
+        let err = run_subagent(&settings, &dir, "write", None).await.expect_err("no second answer");
+        assert!(err.to_string().contains("write_file×1"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// plan/46 K-02: 이미 쓸 수 있는 도구를 "없다"고 답하지 않고, 여러 낱말·붙여 쓴 질의도 찾는다.
+    #[test]
+    fn tool_search_names_visible_tools_and_loosens_only_when_nothing_matches() {
+        let def = |name: &str, desc: &str| json!({ "type": "function", "function": { "name": name, "description": desc } });
+        let catalog = [
+            def("call_sub_agent", "Delegate a task to a specialised sub-agent. Available: dev_architect"),
+            def("excel_read", "Read cells from a spreadsheet file"),
+            def("pdf_read", "Read text from a PDF file"),
+        ];
+        let visible: std::collections::HashSet<&str> = ["call_sub_agent"].into();
+        for query in ["subagent", "sub agent delegate", "call_sub_agent", "dev_architect", "delegate sub task"] {
+            let (hidden, available) = search_tools(&catalog, &visible, query);
+            assert!(hidden.is_empty(), "{query}");
+            assert_eq!(available, ["call_sub_agent"], "{query}");
+        }
+        let names = |q: &str| -> Vec<String> { search_tools(&catalog, &visible, q).0.iter().map(|m| m["name"].as_str().unwrap().to_string()).collect() };
+        assert_eq!(names("spreadsheet"), ["excel_read"]);
+        assert_eq!(names("read pdf"), ["pdf_read"]);
+        assert_eq!(names(""), ["excel_read", "pdf_read"]);
+        assert!(names("telegram").is_empty());
+        let none = tool_search_outcome(Vec::new(), Vec::new()).result.to_string();
+        assert!(none.contains("call_sub_agent"), "{none}");
+    }
+
     #[tokio::test]
     async fn qa34_run_subagent_reports_an_explicit_marker_when_every_recovery_stays_empty() {
         let _guard = AGENT_RUN_MUTEX.lock().await;
@@ -13709,8 +13984,8 @@ pub(crate) mod tests {
         settings.engine = crate::config::EngineId::OpenaiCompat;
         settings.base_url = base_url;
         settings.model = "mock-gpt".into();
-        let result = run_subagent(&settings, &dir, "read note.txt", None).await.unwrap();
-        assert_eq!(result, SUBAGENT_EMPTY_REPORT);
+        let err = run_subagent(&settings, &dir, "read note.txt", None).await.expect_err("an empty report is not a success");
+        assert!(err.to_string().starts_with(SUBAGENT_EMPTY_REPORT), "{err}");
         assert_eq!(reqs.lock().await.len(), 4, "1 original request + 3 recoveries, never more");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -17731,6 +18006,12 @@ mod desktop_tool_tests {
         let script = std::fs::read_to_string(&env.script).unwrap().replace("[10,10,10]", "[240,240,240]");
         std::fs::write(&env.script, script).unwrap();
         let input = json!({ "steps": [{ "action": "click", "x": 500, "y": 500, "effect": "none" }] });
+        // plan/46 K-22: 기다림 뒤의 첫 클릭도 비교한다.
+        let waited = json!({ "steps": [{ "action": "wait", "seconds": 0.1, "effect": "none" }, { "action": "click", "x": 500, "y": 500, "effect": "none" }] });
+        let outcome = done(desktop_act(fx.ctx(false, true), &mut state, &waited, true).await);
+        assert_eq!(outcome.result["stopped"], "screen-changed-since-screenshot", "{}", outcome.result);
+        assert!(env.input_ops().is_empty(), "{:?}", env.input_ops());
+        std::fs::write(&env.script, std::fs::read_to_string(&env.script).unwrap().replace("[240,240,240]", "[90,90,90]")).unwrap();
         let outcome = done(desktop_act(fx.ctx(false, true), &mut state, &input, true).await);
         assert_eq!(outcome.result["stopped"], "screen-changed-since-screenshot", "{}", outcome.result);
         assert!(env.input_ops().is_empty() && outcome.images.len() == 1, "{:?}", env.input_ops());

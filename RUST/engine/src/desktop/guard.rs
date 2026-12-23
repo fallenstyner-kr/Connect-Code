@@ -156,7 +156,7 @@ pub fn bind_from(batch: &Batch, driver: &dyn DesktopDriver, from: usize) -> Resu
         let window = driver.foreground().ok_or(Stop::TargetChanged)?;
         check_window(driver, &window)?;
         focus = driver.focused_control(&window);
-        field = driver.focused_field(&window);
+        field = super::runner::settled_field(driver, &window);
         foreground = Some(window);
     }
 

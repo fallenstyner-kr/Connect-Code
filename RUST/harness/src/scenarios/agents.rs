@@ -89,7 +89,9 @@ fn engine_pre_process(ctx: &Ctx, c: &mut Report) {
         return c.check("send button posts prompt", false, None);
     };
     let root = data_root.to_string_lossy().into_owned();
-    let mut child = match ctx.start_engine_env(prompt["value"].as_str().unwrap_or(""), &ctx.config_file, false, &[("CONNECT_CODE_DATA_DIR", &root)]) {
+    // 메인 모델은 답만 한다 — 기본 대본은 bash 승인 카드를 띄워 실행이 끝나지 않는다.
+    let env = [("CONNECT_CODE_DATA_DIR", root.as_str()), ("CONNECT_STUB_DEFAULT", r#"{"text":"PRE-DONE","finish_reason":"stop"}"#)];
+    let mut child = match ctx.start_engine_env(prompt["value"].as_str().unwrap_or(""), &ctx.config_file, false, &env) {
         Ok(child) => child,
         Err(why) => return c.check("engine started", false, Some(why)),
     };
@@ -114,4 +116,5 @@ fn engine_pre_process(ctx: &Ctx, c: &mut Report) {
         &mut child,
     );
     c.check("the sub-agent card ends as completed, not stuck running", settled == "completed", Some(card));
+    ctx.finish_run(c, "the pre-process run exits 0", &mut child, 0);
 }

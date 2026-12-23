@@ -21,6 +21,8 @@ pub const STOPPED: &str = "stopped";
 pub const COMPLETED: &str = "completed";
 /// 실패 — 워커가 오류로 종료.
 pub const FAILED: &str = "failed";
+/// 실행하던 프로세스가 사라져 끝을 알 수 없는 작업.
+pub const INTERRUPTED: &str = "interrupted";
 
 /// `workers.json` 에 남기는 끝난 작업의 수 — 상주 엔진에서 파일이 끝없이 커지지 않게(plan/44 S-08). 진행 중·대기 중은 자르지 않는다.
 const MAX_FINISHED_WORKERS: usize = 200;
@@ -29,7 +31,7 @@ const MAX_OUTPUT_LINES: usize = 200;
 const OUTPUT_TRIMMED_MARK: &str = "…(earlier output trimmed)";
 
 fn is_finished_status(status: &str) -> bool {
-    matches!(status, COMPLETED | FAILED | STOPPED)
+    matches!(status, COMPLETED | FAILED | STOPPED | INTERRUPTED)
 }
 
 /// 취소 등록소 — 원본 `CancellationRegistry`.
@@ -126,6 +128,7 @@ impl BackgroundTaskQueue {
         // 저장소 상태 running.
         if let Some(t) = self.store.tasks.iter_mut().find(|t| &t.id == id) {
             t.status = RUNNING.into();
+            t.owner_pid = Some(std::process::id());
         }
         self.store.save();
         let workspace = self.store.workspace.clone();
@@ -203,6 +206,9 @@ pub struct WorkerTask {
     /// 누적 출력.
     #[serde(default)]
     pub output: Vec<String>,
+    /// 이 작업을 실행 중인 엔진 프로세스 — 실행한 작업에만 있다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
 }
 
 fn default_wt_status() -> String {
@@ -221,7 +227,13 @@ impl WorkerTaskStore {
     pub fn load(workspace: &Path) -> Self {
         let path = crate::storage::root(&workspace).join("workers.json");
         // 손상된 파일은 `.corrupt-*.bak` 로 보관하고 빈 목록으로 시작한다(다음 저장이 원본을 덮어 소실되지 않게).
-        let tasks: Vec<WorkerTask> = crate::storage::read_json_or_backup(&path);
+        let mut tasks: Vec<WorkerTask> = crate::storage::read_json_or_backup(&path);
+        // 실행하던 프로세스가 끝났으면 `running` 이 아니다(plan/46 K-11). 주인이 적히지 않은 예전 기록은 건드리지 않는다.
+        for t in &mut tasks {
+            if matches!(t.status.as_str(), PENDING | RUNNING) && t.owner_pid.is_some_and(|pid| !crate::p18_compact::is_os_pid_alive(pid)) {
+                t.status = INTERRUPTED.into();
+            }
+        }
         WorkerTaskStore {
             tasks,
             workspace: workspace.to_path_buf(),
@@ -257,9 +269,18 @@ impl WorkerTaskStore {
             prompt: prompt.to_string(),
             status: PENDING.into(),
             output: Vec::new(),
+            owner_pid: None,
         });
         self.save();
         id
+    }
+
+    /// 이 프로세스가 `id` 를 실행한다고 적는다.
+    pub fn claim(&mut self, id: &str) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.owner_pid = Some(std::process::id());
+            self.save();
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<&WorkerTask> {
@@ -501,6 +522,24 @@ mod tests {
         assert_eq!(again.list()["tasks"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(crate::storage::root(&dir));
+    }
+
+    /// plan/46 K-11: 주인 프로세스가 사라진 작업은 `interrupted`, 주인이 없는 기록은 그대로.
+    #[test]
+    fn a_task_whose_engine_is_gone_reads_as_interrupted() {
+        let dir = std::env::temp_dir().join(format!("connect-bg-owner-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(crate::storage::root(&dir)).unwrap();
+        let task = |id: &str, owner: Option<u32>| json!({ "id": id, "title": id, "status": "running", "owner_pid": owner });
+        std::fs::write(
+            crate::storage::root(&dir).join("workers.json"),
+            json!([task("dead", Some(0)), task("mine", Some(std::process::id())), task("old", None)]).to_string(),
+        )
+        .unwrap();
+        let store = WorkerTaskStore::load(&dir);
+        for (id, status) in [("dead", INTERRUPTED), ("mine", RUNNING), ("old", RUNNING)] {
+            assert_eq!(store.get(id).unwrap().status, status, "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

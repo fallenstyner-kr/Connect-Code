@@ -41,7 +41,8 @@ impl MarkerKind {
     }
 }
 
-const MAX_ENTRIES: usize = 12;
+/// 살아 있을 수 있는 최대 장수(`desktop.keepImages` 3 × 연속 화면 6장)를 담는다 — 덜 담으면 표지만 남고 그림이 빠진다.
+const MAX_ENTRIES: usize = 18;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct StoredImage {

@@ -6,7 +6,7 @@ use super::contract::{chord_keys, normalize_app, type_units, Action, Batch, Step
 use super::effect::Kind;
 use super::review::{self, AskBefore};
 use serde_json::{json, Value};
-use super::driver::{Button, Control, DesktopDriver, DesktopError, FieldRef, FocusRef, Frame, Integrity, Key, Point, Role, WindowRef};
+use super::driver::{Button, Control, DesktopDriver, DesktopError, FieldRead, FieldRef, FocusRef, Frame, Integrity, Key, Point, Role, WindowRef};
 use super::geometry;
 use super::guard::{check_window, Binding, Watch};
 use super::interrupt::InterruptBus;
@@ -47,6 +47,42 @@ pub const OPEN_UNVERIFIED_NOTE: &str = "Could not verify that the app opened. Ch
 pub const STATE_UNVERIFIED_NOTE: &str =
     "The control state could not be read in time, so the toggle was not verified. Check the new image before repeating the click.";
 const FIELD_CHECK_SLOWDOWN: u64 = 4;
+/// 칸 읽기가 제때 오지 않았을 때 다시 읽는 횟수와 간격.
+const FIELD_RETRIES: u32 = 3;
+const FIELD_RETRY_MS: u64 = 150;
+
+fn read_field_settled(driver: &dyn DesktopDriver, window: &WindowRef) -> FieldRead {
+    let mut read = driver.field_read(window);
+    for _ in 0..FIELD_RETRIES {
+        if read != FieldRead::Unavailable {
+            break;
+        }
+        driver.pause(FIELD_RETRY_MS);
+        read = driver.field_read(window);
+    }
+    read
+}
+
+/// 키를 보낼 칸을 정할 때의 읽기 — 끝내 못 읽으면 `None`(읽을 수 없는 칸).
+pub(super) fn settled_field(driver: &dyn DesktopDriver, window: &WindowRef) -> Option<FieldRef> {
+    match read_field_settled(driver, window) {
+        FieldRead::Field(field) => Some(field),
+        FieldRead::Absent | FieldRead::Unavailable => None,
+    }
+}
+
+/// 같은 칸인가 — 입력할수록 커지거나 밀리는 칸(채팅 입력칸 등)은 식별자가 같고 자리가 겹치면 같은 칸이다.
+/// 앱이 식별자(automation id)를 주지 않으면 크기·자리까지 같아야 한다.
+fn same_field(seen: &FieldRef, now: &FieldRef) -> bool {
+    let (a, b) = (seen.rect, now.rect);
+    seen == now
+        || (seen.id == now.id
+            && !seen.id.ends_with(':')
+            && a.x < b.x + b.width
+            && b.x < a.x + a.width
+            && a.y < b.y + b.height
+            && b.y < a.y + a.height)
+}
 
 /// 클릭하면 이 상태가 되어야 한다 — 상태를 모르면 `None`(확인하지 않는다).
 /// opensky `guard.js expectedState`: 라디오·탭은 선택됨, 체크박스·스위치·메뉴는 지금의 반대.
@@ -67,6 +103,16 @@ pub struct RunReport {
     pub stopped: Option<Stop>,
     /// 멈추지 않는 사실 ("앱이 앞으로 오지 않았다" 등).
     pub notes: Vec<String>,
+    /// 글자를 치던 중에 멈췄으면 그 단계에서 이미 보낸 양.
+    pub partial: Option<Partial>,
+}
+
+/// 글자를 치던 중 멈춘 단계 — 단계 번호(1부터)·보낸 글자 수·전체 글자 수.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Partial {
+    pub step: usize,
+    pub sent: usize,
+    pub of: usize,
 }
 
 #[derive(Clone)]
@@ -89,6 +135,7 @@ struct Runtime<'a> {
     /// 방금 화면을 바꿀 수 있는 단계(클릭·실행)를 했다 — 키 대상을 정하기 전에 잠시 기다린다.
     settle: bool,
     notes: Vec<String>,
+    partial: Option<Partial>,
     /// 칸을 읽을 수 없다는 안내를 이미 남겼는가(묶음당 한 번).
     field_note_added: bool,
     /// 권한 수준을 알 수 없다는 안내를 이미 남겼는가.
@@ -225,6 +272,7 @@ pub fn run_with(
         pointer: binding.cursor,
         settle: false,
         notes: Vec::new(),
+        partial: None,
         field_note_added: false,
         integrity_note_added: false,
     };
@@ -235,11 +283,11 @@ pub fn run_with(
     let mut index = from;
     while index < of {
         if let Err(stop) = rt.step(index) {
-            return RunReport { ran: index, of, stopped: Some(stop), notes: rt.notes };
+            return RunReport { ran: index, of, stopped: Some(stop), notes: rt.notes, partial: rt.partial };
         }
         index += 1;
     }
-    RunReport { ran: of, of, stopped: None, notes: rt.notes }
+    RunReport { ran: of, of, stopped: None, notes: rt.notes, partial: None }
 }
 
 impl Runtime<'_> {
@@ -252,7 +300,7 @@ impl Runtime<'_> {
             Action::RightClick => self.click(index, step, Button::Right, 1),
             Action::Scroll => self.scroll(index, step),
             Action::Press => self.press(step),
-            Action::Type => self.type_text(step),
+            Action::Type => self.type_text(index, step),
             Action::Open => self.open(step),
             Action::Wait => self.wait(step),
             // 표시는 호출 쪽이 그린다(`marks.rs`) — 입력이 없다.
@@ -447,7 +495,7 @@ impl Runtime<'_> {
             check_window(self.driver, &window)?;
             self.note_unknown_integrity(&window);
             let focus = self.driver.focused_control(&window);
-            let field = self.driver.focused_field(&window);
+            let field = settled_field(self.driver, &window);
             self.key_target = Some(KeyTarget { window, focus, field });
             return Ok(());
         };
@@ -466,8 +514,15 @@ impl Runtime<'_> {
             return Err(Stop::TargetChanged);
         }
         // UIA 로 같은 칸인지도 본다(P3) — 읽을 수 없어 `None` 이었다면 지금도 `None` 이어야 한다.
-        if check_field && self.driver.focused_field(&current) != target.field {
-            return Err(Stop::TargetChanged);
+        if check_field {
+            let same = match (&target.field, read_field_settled(self.driver, &current)) {
+                (Some(seen), FieldRead::Field(now)) => same_field(seen, &now),
+                (None, FieldRead::Absent | FieldRead::Unavailable) => true,
+                _ => false,
+            };
+            if !same {
+                return Err(Stop::TargetChanged);
+            }
         }
         Ok(())
     }
@@ -493,10 +548,21 @@ impl Runtime<'_> {
         failure.map_or(Ok(()), Err)
     }
 
-    fn type_text(&mut self, step: &Step) -> Result<(), Stop> {
+    fn type_text(&mut self, index: usize, step: &Step) -> Result<(), Stop> {
+        let units = type_units(step.text.as_deref().unwrap_or(""));
+        let of = units.len();
+        let mut sent = 0;
+        let outcome = self.type_each(units, &mut sent);
+        if outcome.is_err() && sent > 0 {
+            self.partial = Some(Partial { step: index + 1, sent, of });
+        }
+        outcome
+    }
+
+    fn type_each(&mut self, units: Vec<super::driver::TypeUnit>, sent: &mut usize) -> Result<(), Stop> {
         // 칸 읽기는 첫 글자와 주기마다만 한다(D-06) — 5,000자를 글자마다 읽으면 느린 앱에서 한 시간이 걸린다.
         let mut next_field_check = 0u64;
-        for unit in type_units(step.text.as_deref().unwrap_or("")) {
+        for unit in units {
             let before = self.driver.now_ms();
             let check = before >= next_field_check;
             self.keys_target_ok_with(check)?;
@@ -510,6 +576,7 @@ impl Runtime<'_> {
             }
             self.preflight()?;
             self.driver.type_char(&unit)?;
+            *sent += 1;
             self.driver.pause(TYPE_GAP_MS);
         }
         Ok(())
@@ -648,7 +715,7 @@ mod tests {
         let d = with_control("checkbox", "false", r#","flips_on_click":true"#);
         let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
         let r = go(&d, &b);
-        assert_eq!(r, RunReport { ran: 1, of: 1, stopped: None, notes: vec![] });
+        assert_eq!(r, RunReport { ran: 1, of: 1, stopped: None, notes: vec![], partial: None });
         assert_eq!(clicks(&d), 1);
     }
 
@@ -685,7 +752,7 @@ mod tests {
         let d = with_control("checkbox", "false", r#","flips_on_click":true,"unreadable_polls":2"#);
         let b = batch(json!([{ "action": "click", "x": 700, "y": 200, "effect": "none" }]));
         let r = go(&d, &b);
-        assert_eq!(r, RunReport { ran: 1, of: 1, stopped: None, notes: vec![] });
+        assert_eq!(r, RunReport { ran: 1, of: 1, stopped: None, notes: vec![], partial: None });
     }
 
     #[test]
@@ -731,6 +798,41 @@ mod tests {
         assert!(typed > 0 && typed < 40, "{typed}");
         // 지연 한도: 바뀐 뒤 150ms(글자 약 10개) 안에 멈춘다.
         assert!(typed <= 14, "한 주기 안에 멈춰야 한다: {typed}");
+    }
+
+    /// plan/46 K-06: 입력할수록 커지는 칸과 잠깐 못 읽는 칸은 같은 칸이다.
+    #[test]
+    fn a_growing_or_briefly_unreadable_field_does_not_stop_typing() {
+        let typing = batch(json!([{ "action": "type", "text": "a".repeat(40), "effect": "none" }]));
+        for later in [r#"{"at":40,"id":"f1","rect":[10,80,300,60]}"#, r#"{"at":40,"id":"?"},{"at":250,"id":"f1","rect":[10,100,300,40]}"#] {
+            let d = FakeDriver::new(script(&format!(r#""fields":[{{"at":0,"id":"f1","rect":[10,100,300,40]}},{later}]"#)));
+            let r = go(&d, &typing);
+            assert_eq!(r.stopped, None, "{later} {r:?}");
+            assert_eq!(types(&d).len(), 40);
+        }
+        // 식별자 없는 칸(`…:`)은 자리까지 같아야 하고, 떨어진 자리의 같은 식별자는 다른 칸이다.
+        for (id, rect) in [("7:1:", "[10,80,300,60]"), ("f1", "[10,500,300,40]")] {
+            let d = FakeDriver::new(script(&format!(r#""fields":[{{"at":0,"id":"{id}","rect":[10,100,300,40]}},{{"at":40,"id":"{id}","rect":{rect}}}]"#)));
+            assert_eq!(go(&d, &typing).stopped, Some(Stop::TargetChanged), "{id} {rect}");
+        }
+    }
+
+    /// plan/46 K-07: 치던 중 멈추면 이미 보낸 글자 수를 알린다.
+    #[test]
+    fn a_stop_in_the_middle_of_typing_reports_what_was_already_sent() {
+        let d = FakeDriver::new(script(r#""fields":[{"at":0,"id":"f1"},{"at":40,"id":"f2"}]"#));
+        let b = batch(json!([{ "action": "type", "text": "a".repeat(40), "effect": "none" }]));
+        let r = go(&d, &b);
+        let sent = types(&d).len();
+        assert_eq!(r.partial, Some(Partial { step: 1, sent, of: 40 }));
+        let out = crate::desktop::report::result_json(&b, &r, true, 0);
+        assert_eq!(out["partial"]["charsSent"], sent);
+        let detail = out["detail"].as_str().unwrap();
+        assert!(detail.contains("during step 1") && detail.contains("type only the rest") && !detail.contains("before step 1"), "{detail}");
+        // 한 글자도 보내기 전에 멈추면 부분 입력이 아니다.
+        let d = FakeDriver::new(script(r#""fields":[{"at":0,"id":""},{"at":1,"id":"f2"}]"#));
+        let r = run(&b, &crate::desktop::guard::bind_from(&b, &d, 0).unwrap(), 0, &d, &|| true);
+        assert_eq!((r.partial, types(&d).len()), (None, 0));
     }
 
     #[test]
@@ -805,7 +907,7 @@ mod tests {
         ]));
         let r = go(&d, &b);
         // 칸을 읽을 수 없는 대본이라 그 사실만 안내로 남는다.
-        assert_eq!(r, RunReport { ran: 5, of: 5, stopped: None, notes: vec![FIELD_UNVERIFIED_NOTE.to_string()] });
+        assert_eq!(r, RunReport { ran: 5, of: 5, stopped: None, notes: vec![FIELD_UNVERIFIED_NOTE.to_string()], partial: None });
         assert_eq!(clicks(&d), 1);
         assert_eq!(types(&d).len(), 2);
     }
@@ -908,7 +1010,7 @@ mod tests {
         ]));
         let fresh = bind_from(&b, &d, 1).unwrap();
         let r = run(&b, &fresh, 1, &d, &|| false);
-        assert_eq!(r, RunReport { ran: 2, of: 2, stopped: None, notes: vec![] });
+        assert_eq!(r, RunReport { ran: 2, of: 2, stopped: None, notes: vec![], partial: None });
         assert_eq!(clicks(&d), 1, "두 번째 클릭만 나갔다");
     }
 

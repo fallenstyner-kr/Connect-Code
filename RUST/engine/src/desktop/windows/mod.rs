@@ -158,6 +158,10 @@ impl DesktopDriver for WindowsDriver {
         uia::focused_field(window.pid)
     }
 
+    fn field_read(&self, window: &WindowRef) -> super::driver::FieldRead {
+        uia::field_read(window.pid)
+    }
+
     fn control_state(&self, control: &Control, window: &WindowRef) -> Result<Option<bool>, DesktopError> {
         let _ = window;
         match uia::state_of(control, ffi::current_pid()) {

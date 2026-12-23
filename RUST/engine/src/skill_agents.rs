@@ -135,6 +135,7 @@ fn build(p: &Preset) -> SubAgentConfig {
         system_prompt,
         tool_access: ToolAccess::Read,
         max_retries: 1,
+        max_tool_rounds: 0,
         skills: vec![SkillBinding {
             skill_id: p.skill.to_string(),
             source_path: format!("{}{}/SKILL.md", crate::bundled_skills::SPEC_PREFIX, p.skill),
@@ -323,6 +324,7 @@ fn build_dev(p: &DevPreset) -> SubAgentConfig {
         system_prompt: tr(p.system_prompt.0, p.system_prompt.1),
         tool_access: p.tool_access,
         max_retries: 1,
+        max_tool_rounds: 0,
         skills: Vec::new(),
         mcp_bindings: Vec::new(),
         a2a: Default::default(),
@@ -345,12 +347,20 @@ pub fn builtin_dev_agents() -> Vec<SubAgentConfig> {
     DEV_PRESETS.iter().map(build_dev).collect()
 }
 
+/// 도구 이름과 에이전트 id 를 헷갈리지 않게 하는 문장(plan/46 K-17). 이 문장이 없는 것만 다른 예전 기본 지시문은 올린다.
+const CALL_HINT: (&str, &str) = (
+    " 위의 이름(dev_…)은 도구 이름이 아니라 에이전트 id 입니다 — 도구 목록의 call_sub_agent(agent_id=\"dev_architect\", objective=…)로 부르세요(tool_search 로 찾지 않습니다).",
+    " The names (dev_…) are agent ids, not tool names: call them with the call_sub_agent tool in your list, e.g. call_sub_agent(agent_id=\"dev_architect\", objective=…) - do not look them up with tool_search.",
+);
+
+const MAIN_PROMPT: (&str, &str) = (
+    "## 개발 작업 워크플로 (Main Orchestrator)\n당신은 오케스트레이터입니다: 흐름 제어, 태스크 분배, 게이트 판정만 합니다. 소스 코드는 직접 작성·수정하지 않습니다 — 코드 변경은 한 줄이라도 dev_coder(새 구현) 또는 dev_debugger(수정)에게 맡기세요. 직접 쓰는 것은 계획·상태 파일(.md 계획 문서, todo_write)뿐입니다. 단순 질문·조회는 위임하지 않고 직접 답합니다. 하위 에이전트를 쓸 수 없을 때(꺼짐·실패·fallback 안내)만 직접 처리하고 그 사실을 사용자에게 알리세요. 위의 이름(dev_…)은 도구 이름이 아니라 에이전트 id 입니다 — 도구 목록의 call_sub_agent(agent_id=\"dev_architect\", objective=…)로 부르세요(tool_search 로 찾지 않습니다).\n흐름:\n1. 설계: dev_architect 에게 요구사항과 관련 경로를 주어 스펙·태스크 목록(과 계획 파일)을 받습니다. 요구사항이 모호하면 사용자에게 먼저 묻습니다.\n2. 구현: 태스크마다 dev_coder 를 호출합니다. 서로 독립인 태스크는 같은 턴에 병렬로(write_scope 로 파일 범위를 나눔), 선행이 있으면 depends_on. dev_coder 에는 그 태스크의 스펙만 전달합니다(전체 계획·다른 태스크·대화 이력 금지).\n3. 1차 스펙 감사: dev_spec_reviewer 에게 태스크 스펙과 구현 결과(브랜치 connect-medit/<taskId> — base=HEAD, head=그 브랜치)만 전달합니다. 구현자의 설명은 넘기지 않습니다. VERDICT: FAIL 이면 5로.\n4. 2차 품질 감사: 3이 PASS 한 뒤에만 dev_reviewer 에게 BASE..HEAD diff 만 전달합니다. VERDICT: FAIL(P0/P1)이면 5로.\n5. 수정: 테스트 실패·감사 지적은 dev_debugger 에게 에러 로그 + 관련 파일 경로 + 리뷰 피드백을 전달해 고치게 하고 3부터 다시 합니다. 같은 태스크가 3번 연속 실패하면 멈추고 사용자에게 보고합니다.\n6. 병합: 두 감사가 모두 PASS 한 브랜치만 apply_agent_merge 로 병합합니다.\n7. 최종 관문: 모든 태스크를 병합한 뒤 dev_verifier 에게 완료 조건과 검증 명령을 주어 실행하게 합니다. VERDICT: APPROVED 일 때만 완료로 보고합니다. REJECTED 는 5로, BLOCKED 는 필요한 명령을 직접 실행해 결과를 다시 넘기거나 사용자에게 보고합니다.\n게이트는 하위 에이전트의 VERDICT 줄과 근거로 판정합니다 — 증거 없는 PASS/APPROVED 는 받아들이지 않습니다. 감사·검증 에이전트는 작업 폴더 파일을 스스로 읽으므로 파일 내용 대신 경로를 알려 주세요. 단 dev_coder 는 마지막 커밋의 워크트리에서 일해 커밋하지 않은 파일(계획·명세 문서)을 볼 수 없으니, 구현 작업에는 그 작업의 명세 본문을 지시문에 직접 넣으세요.",
+    "## Development workflow (Main Orchestrator)\nYou are the orchestrator: you only control the flow, distribute tasks and rule on gates. You do not write or edit source code yourself - hand any code change, even one line, to dev_coder (new implementation) or dev_debugger (fixes). What you write yourself is limited to plan/state files (.md plan documents, todo_write). Answer simple questions and lookups directly without delegating. Only when sub-agents are unavailable (off, failed, fallback notice) do the work yourself, and tell the user so. The names (dev_…) are agent ids, not tool names: call them with the call_sub_agent tool in your list, e.g. call_sub_agent(agent_id=\"dev_architect\", objective=…) - do not look them up with tool_search.\nFlow:\n1. Design: give dev_architect the requirements and relevant paths and get the spec and task list (and a plan file). If the requirements are vague, ask the user first.\n2. Implement: call dev_coder per task. Run independent tasks in the same turn in parallel (split file scope with write_scope); use depends_on for prerequisites. Give dev_coder only that task's spec (no overall plan, other tasks or conversation history).\n3. 1st audit (spec): give dev_spec_reviewer only the task spec and the implementation result (branch connect-medit/<taskId> - base=HEAD, head=that branch). Do not pass the implementer's explanation. VERDICT: FAIL goes to 5.\n4. 2nd audit (quality): only after 3 passes, give dev_reviewer only the BASE..HEAD diff. VERDICT: FAIL (P0/P1) goes to 5.\n5. Fix: give dev_debugger the error log + related file paths + review feedback for test failures and audit findings, then repeat from 3. If the same task fails 3 times in a row, stop and report to the user.\n6. Merge: merge with apply_agent_merge only branches that passed both audits.\n7. Final gate: after merging all tasks, have dev_verifier run the acceptance criteria and verify commands. Report completion only on VERDICT: APPROVED. REJECTED goes to 5; on BLOCKED run the needed commands yourself and hand the result back, or report to the user.\nRule gates from the sub-agents' VERDICT lines and their evidence - never accept a PASS/APPROVED without evidence. Auditors and the verifier read workspace files themselves, so give them paths instead of file contents. dev_coder, however, works in a worktree made from the last commit and cannot see uncommitted files (plan or spec documents): put that task's spec text directly in its instruction.",
+);
+
 /// 기본 메인 오케스트레이터 시스템 프롬프트(설치 초기 `agents_config.json` 용) — 흐름 제어 · 태스크 분배 · 게이트 판정만 한다.
 pub fn default_main_orchestrator_prompt() -> String {
-    tr(
-        "## 개발 작업 워크플로 (Main Orchestrator)\n당신은 오케스트레이터입니다: 흐름 제어, 태스크 분배, 게이트 판정만 합니다. 소스 코드는 직접 작성·수정하지 않습니다 — 코드 변경은 한 줄이라도 dev_coder(새 구현) 또는 dev_debugger(수정)에게 맡기세요. 직접 쓰는 것은 계획·상태 파일(.md 계획 문서, todo_write)뿐입니다. 단순 질문·조회는 위임하지 않고 직접 답합니다. 하위 에이전트를 쓸 수 없을 때(꺼짐·실패·fallback 안내)만 직접 처리하고 그 사실을 사용자에게 알리세요.\n흐름:\n1. 설계: dev_architect 에게 요구사항과 관련 경로를 주어 스펙·태스크 목록(과 계획 파일)을 받습니다. 요구사항이 모호하면 사용자에게 먼저 묻습니다.\n2. 구현: 태스크마다 dev_coder 를 호출합니다. 서로 독립인 태스크는 같은 턴에 병렬로(write_scope 로 파일 범위를 나눔), 선행이 있으면 depends_on. dev_coder 에는 그 태스크의 스펙만 전달합니다(전체 계획·다른 태스크·대화 이력 금지).\n3. 1차 스펙 감사: dev_spec_reviewer 에게 태스크 스펙과 구현 결과(브랜치 connect-medit/<taskId> — base=HEAD, head=그 브랜치)만 전달합니다. 구현자의 설명은 넘기지 않습니다. VERDICT: FAIL 이면 5로.\n4. 2차 품질 감사: 3이 PASS 한 뒤에만 dev_reviewer 에게 BASE..HEAD diff 만 전달합니다. VERDICT: FAIL(P0/P1)이면 5로.\n5. 수정: 테스트 실패·감사 지적은 dev_debugger 에게 에러 로그 + 관련 파일 경로 + 리뷰 피드백을 전달해 고치게 하고 3부터 다시 합니다. 같은 태스크가 3번 연속 실패하면 멈추고 사용자에게 보고합니다.\n6. 병합: 두 감사가 모두 PASS 한 브랜치만 apply_agent_merge 로 병합합니다.\n7. 최종 관문: 모든 태스크를 병합한 뒤 dev_verifier 에게 완료 조건과 검증 명령을 주어 실행하게 합니다. VERDICT: APPROVED 일 때만 완료로 보고합니다. REJECTED 는 5로, BLOCKED 는 필요한 명령을 직접 실행해 결과를 다시 넘기거나 사용자에게 보고합니다.\n게이트는 하위 에이전트의 VERDICT 줄과 근거로 판정합니다 — 증거 없는 PASS/APPROVED 는 받아들이지 않습니다. 감사·검증 에이전트는 작업 폴더 파일을 스스로 읽으므로 파일 내용 대신 경로를 알려 주세요. 단 dev_coder 는 마지막 커밋의 워크트리에서 일해 커밋하지 않은 파일(계획·명세 문서)을 볼 수 없으니, 구현 작업에는 그 작업의 명세 본문을 지시문에 직접 넣으세요.",
-        "## Development workflow (Main Orchestrator)\nYou are the orchestrator: you only control the flow, distribute tasks and rule on gates. You do not write or edit source code yourself - hand any code change, even one line, to dev_coder (new implementation) or dev_debugger (fixes). What you write yourself is limited to plan/state files (.md plan documents, todo_write). Answer simple questions and lookups directly without delegating. Only when sub-agents are unavailable (off, failed, fallback notice) do the work yourself, and tell the user so.\nFlow:\n1. Design: give dev_architect the requirements and relevant paths and get the spec and task list (and a plan file). If the requirements are vague, ask the user first.\n2. Implement: call dev_coder per task. Run independent tasks in the same turn in parallel (split file scope with write_scope); use depends_on for prerequisites. Give dev_coder only that task's spec (no overall plan, other tasks or conversation history).\n3. 1st audit (spec): give dev_spec_reviewer only the task spec and the implementation result (branch connect-medit/<taskId> - base=HEAD, head=that branch). Do not pass the implementer's explanation. VERDICT: FAIL goes to 5.\n4. 2nd audit (quality): only after 3 passes, give dev_reviewer only the BASE..HEAD diff. VERDICT: FAIL (P0/P1) goes to 5.\n5. Fix: give dev_debugger the error log + related file paths + review feedback for test failures and audit findings, then repeat from 3. If the same task fails 3 times in a row, stop and report to the user.\n6. Merge: merge with apply_agent_merge only branches that passed both audits.\n7. Final gate: after merging all tasks, have dev_verifier run the acceptance criteria and verify commands. Report completion only on VERDICT: APPROVED. REJECTED goes to 5; on BLOCKED run the needed commands yourself and hand the result back, or report to the user.\nRule gates from the sub-agents' VERDICT lines and their evidence - never accept a PASS/APPROVED without evidence. Auditors and the verifier read workspace files themselves, so give them paths instead of file contents. dev_coder, however, works in a worktree made from the last commit and cannot see uncommitted files (plan or spec documents): put that task's spec text directly in its instruction.",
-    )
+    tr(MAIN_PROMPT.0, MAIN_PROMPT.1)
 }
 
 /// 이전 버전의 기본값 — 사용자가 고치지 않은 에이전트만 새 기본값으로 올리기 위한 비교용(id, 한국어 프롬프트, 영어 프롬프트, 온도, 최대 토큰, 컨텍스트 창).
@@ -436,6 +446,7 @@ pub fn refresh_legacy_dev_agents(cfg: &mut AgentsConfig) -> usize {
         new.execution_mode = sub.execution_mode;
         new.execution_stage = sub.execution_stage;
         new.max_retries = sub.max_retries;
+        new.max_tool_rounds = sub.max_tool_rounds;
         new.skills = std::mem::take(&mut sub.skills);
         new.mcp_bindings = std::mem::take(&mut sub.mcp_bindings);
         new.a2a = sub.a2a.clone();
@@ -447,12 +458,18 @@ pub fn refresh_legacy_dev_agents(cfg: &mut AgentsConfig) -> usize {
             new.server.base_url = own.base_url.clone();
             new.server.api_key_ref = own.api_key_ref.clone();
             new.server.model_id = own.model_id.clone();
+            new.server.profile = own.profile.clone();
         }
         *sub = new;
         upgraded += 1;
     }
     let main = cfg.main_agent.system_prompt.as_str();
-    if main == LEGACY_MAIN_PROMPT.0 || main == LEGACY_MAIN_PROMPT.1 {
+    let before_hint = |text: &str, hint: &str| main == text.replace(hint, "");
+    if main == LEGACY_MAIN_PROMPT.0
+        || main == LEGACY_MAIN_PROMPT.1
+        || before_hint(MAIN_PROMPT.0, CALL_HINT.0)
+        || before_hint(MAIN_PROMPT.1, CALL_HINT.1)
+    {
         cfg.main_agent.system_prompt = default_main_orchestrator_prompt();
         upgraded += 1;
     }
@@ -678,6 +695,19 @@ mod tests {
             }
             assert!(lang_prompt.contains("apply_agent_merge"));
             assert!(lang_prompt.contains("VERDICT"));
+        }
+    }
+
+    #[test]
+    fn the_main_prompt_without_the_call_hint_is_upgraded_and_an_edited_one_is_not() {
+        for (prompt, hint) in [(MAIN_PROMPT.0, CALL_HINT.0), (MAIN_PROMPT.1, CALL_HINT.1)] {
+            assert!(prompt.contains(hint) && prompt.contains("call_sub_agent(agent_id="));
+            let mut cfg = AgentsConfig::default();
+            cfg.main_agent.system_prompt = prompt.replace(hint, "");
+            assert_eq!(refresh_legacy_dev_agents(&mut cfg), 1);
+            assert_eq!(cfg.main_agent.system_prompt, default_main_orchestrator_prompt());
+            cfg.main_agent.system_prompt = format!("{} 우리 규칙", prompt.replace(hint, ""));
+            assert_eq!(refresh_legacy_dev_agents(&mut cfg), 0);
         }
     }
 

@@ -119,6 +119,7 @@ const PRIORITY_IPC_TYPES: &[&str] = &["stopGeneration", "permissionDecision", "u
 fn app_server_json(settings: Option<&connect_engine::config::Settings>) -> Value {
     let Some(s) = settings else { return Value::Null };
     serde_json::json!({
+        "profile": s.raw["activeProfile"].as_str().unwrap_or(""),
         "baseUrl": s.base_url,
         "model": s.model,
         "provider": match s.engine {
@@ -3184,6 +3185,8 @@ fn handle_normal_ipc(
                     "configPath": cfg_path.to_string_lossy(),
                     // N-10: 메인 서버를 비워 두면 따르는 앱 설정의 서버 — 화면 안내·연결 시험에 쓴다.
                     "appServer": app_server_json(settings.as_ref()),
+                    // 하위 에이전트의 모델을 고를 때 보여 주는 서버 프로필(키는 싣지 않는다).
+                    "profiles": profile_choices(&cfg_clone, settings.as_ref()),
                 });
                 let _ = eval_call(
                     &px_clone,
@@ -3206,6 +3209,9 @@ fn handle_normal_ipc(
             let px_t = proxy_w.clone();
             let config_val = m["config"].clone();
             thread::spawn(move || {
+                // 저장은 한 번에 하나씩 — 두 번 눌러도 파일과 로컬 서버가 엇갈리지 않게.
+                static SAVE_ORDER: Mutex<()> = Mutex::new(());
+                let _order = SAVE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 sync_engine_ui_language(&cfg_t);
                 let ws_path = std::path::Path::new(&ws_t);
                 let res = match serde_json::from_value::<connect_engine::agent_manager::AgentsConfig>(config_val.clone()) {
@@ -3298,7 +3304,7 @@ fn handle_normal_ipc(
             let fname = m["fileName"].as_str().unwrap_or("SKILL.md");
             let content = m["content"].as_str().unwrap_or("");
             let res = match connect_engine::agent_manager::import_skill_markdown(ws_path, fname, content) {
-                Ok(skill) => serde_json::json!({ "ok": true, "skill": skill }),
+                Ok(skill) => serde_json::json!({ "ok": true, "skill": skill, "agentId": m["agentId"] }),
                 Err(e) => serde_json::json!({ "ok": false, "message": e }),
             };
             let _ = eval_call(
@@ -7386,6 +7392,18 @@ fn ensure_profile_list(cfg: &Value) -> Vec<Value> {
     list
 }
 
+/// 에이전트 관리 창이 모델을 고를 때 쓰는 프로필 목록 — 이름 · 엔진 · 주소 · 모델만.
+/// 활성 프로필 항목은 저장해 둔 값이 아니라 지금의 유효 설정을 보인다(엔진 `apply_profile` 과 같은 규칙).
+fn profile_choices(config_file: &str, settings: Option<&connect_engine::config::Settings>) -> Value {
+    ensure_profile_list(&read_config_json(config_file))
+        .iter()
+        .map(|p| match settings.filter(|s| s.is_active_profile(p["name"].as_str().unwrap_or(""))) {
+            Some(s) => serde_json::json!({ "name": p["name"], "engine": s.engine.as_str(), "baseUrl": s.base_url, "model": s.model }),
+            None => serde_json::json!({ "name": p["name"], "engine": p["engine"], "baseUrl": p["baseUrl"], "model": p["model"] }),
+        })
+        .collect()
+}
+
 /// 프로필 목록 조회 (`pickEngine` / `pickProfile`) — A-2: 각 프로필별 API 키 저장 여부 포함.
 fn profiles_view(config_file: &str, workspace: &str) -> Value {
     let cfg = read_config_json(config_file);
@@ -10438,6 +10456,33 @@ mod tests {
         let msg = make_restore_messages(ws.to_str().unwrap(), restored);
         assert_eq!(msg["type"], "restoreMessages");
         assert!(msg["estimatedTokens"].as_u64().unwrap_or(0) > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_window_gets_the_profiles_without_keys_and_the_active_one() {
+        let dir = tmp("agent-profiles");
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, serde_json::json!({
+            "activeProfile": "b",
+            "profiles": [
+                { "name": "a", "engine": "openai-compat", "baseUrl": "http://a/v1", "model": "ma", "apiKey": "must-not-travel" },
+                { "label": "b", "engine": "anthropic", "baseUrl": "http://b/v1", "model": "mb" }
+            ]
+        }).to_string()).unwrap();
+        let list = profile_choices(cfg.to_str().unwrap(), None);
+        assert_eq!(list[0], serde_json::json!({ "name": "a", "engine": "openai-compat", "baseUrl": "http://a/v1", "model": "ma" }));
+        assert_eq!(list[1]["name"], "b");
+        assert!(!list.to_string().contains("must-not-travel"));
+        let settings = connect_engine::config::Settings::load(&Some(cfg.clone())).unwrap();
+        assert_eq!(app_server_json(Some(&settings))["profile"], "b");
+        // 화면에서 고른 모델이 최상위에만 남아 있으면 활성 프로필은 그 값을 보인다.
+        let mut raw: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        raw["model"] = serde_json::json!("picked-now");
+        std::fs::write(&cfg, raw.to_string()).unwrap();
+        let settings = connect_engine::config::Settings::load(&Some(cfg.clone())).unwrap();
+        let list = profile_choices(cfg.to_str().unwrap(), Some(&settings));
+        assert_eq!((list[0]["model"].as_str(), list[1]["model"].as_str()), (Some("ma"), Some("picked-now")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

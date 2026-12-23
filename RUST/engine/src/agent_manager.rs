@@ -13,10 +13,18 @@ use std::time::{Duration, Instant};
 pub const SCHEMA_VERSION: &str = "1.0";
 /// 작업공간 에이전트 설정 파일 이름 — 사용자 폴더의 작업공간 저장소(`storage::root`) 안에 둔다.
 pub const AGENTS_CONFIG_FILE: &str = "agents_config.json";
-/// MCP 도구를 쓰는 하위 에이전트가 한 번 호출에서 도구를 부를 수 있는 라운드 수.
-const MCP_TOOL_ROUNDS: usize = 4;
-/// plan/34 P1: 작업 폴더 읽기 도구가 있으면 파일 몇 개를 읽고 답할 여유를 준다.
-const WORKSPACE_TOOL_ROUNDS: usize = 10;
+/// MCP 도구만 쓰는 하위 에이전트(외부 A2A 요청)가 한 번 호출에서 도구를 부를 수 있는 기본 라운드 수.
+const MCP_TOOL_ROUNDS: usize = 10;
+/// 작업 폴더 도구를 쓰는 하위 에이전트의 기본 라운드 수 — 읽고 · 고치고 · 확인하는 작업에 10 은 빠듯했다.
+const WORKSPACE_TOOL_ROUNDS: usize = 30;
+/// 설정으로 정할 수 있는 라운드 수의 상한 — 무제한은 두지 않는다(같은 일을 되풀이하는 모델을 멈출 장치).
+const MAX_TOOL_ROUNDS_SETTING: u32 = 100;
+/// 작업 폴더 도구 루프의 시간 한도는 라운드당 이만큼을 보장한다(느린 로컬 모델이 라운드를 다 못 쓰지 않게).
+const SECS_PER_TOOL_ROUND: u64 = 30;
+/// 남은 라운드가 이만큼일 때 모델에게 마무리하라고 알린다.
+const TOOL_ROUNDS_WARNING_LEFT: usize = 3;
+/// 결과가 남아 있는 같은 읽기 호출은 이 횟수까지만 실행한다.
+const MAX_SAME_READ_CALLS: usize = 2;
 /// plan/34 P1: 메인 에이전트에서 불린 로컬 하위 에이전트가 쓰는 읽기 전용 작업 폴더 도구.
 const WORKSPACE_READ_TOOLS: [&str; 4] = ["read_file", "list_dir", "glob", "grep"];
 /// 읽기 도구 결과 하나의 상한(글자) — 하위 에이전트 컨텍스트를 한 파일이 다 쓰지 않게.
@@ -40,6 +48,69 @@ fn sub_agent_timeout_sec(sub: &SubAgentConfig, cfg: &AgentsConfig) -> u64 {
 /// 도구 루프 전체의 마감(초) — 응답 대기 한도의 3배, 5분 이상 30분 이하.
 fn sub_agent_call_deadline_secs(timeout_sec: u64) -> u64 {
     timeout_sec.saturating_mul(3).clamp(300, SUB_AGENT_CALL_MAX_SECS)
+}
+/// 도구 루프의 라운드 수: 에이전트 설정 → 공통 설정 → 기본값 순. 0 은 "정하지 않음".
+fn sub_agent_tool_rounds(own: u32, common: u32, workspace_tools: bool) -> usize {
+    match if own > 0 { own } else { common } {
+        0 if workspace_tools => WORKSPACE_TOOL_ROUNDS,
+        0 => MCP_TOOL_ROUNDS,
+        n => n.min(MAX_TOOL_ROUNDS_SETTING) as usize,
+    }
+}
+/// 도구 루프의 시간 한도(초). 작업 폴더 도구가 있으면 라운드 수에 맞춰 늘린다(상한은 그대로 30분).
+/// 외부 A2A 요청은 늘리지 않는다 — A2A 서버가 핸들러를 660초에 끊는다.
+fn sub_agent_loop_deadline_secs(timeout_sec: u64, rounds: usize, workspace_tools: bool) -> u64 {
+    let base = sub_agent_call_deadline_secs(timeout_sec);
+    if !workspace_tools {
+        return base;
+    }
+    base.max((rounds as u64).saturating_mul(SECS_PER_TOOL_ROUND)).min(SUB_AGENT_CALL_MAX_SECS)
+}
+
+/// 같은 읽기를 또 불렀을 때 실행 대신 돌려주는 결과.
+fn repeated_call_reply() -> String {
+    json!({ "error": "This exact call already ran and its result is still above, so it was not run again. Use that result, call with different arguments, or answer now." }).to_string()
+}
+
+/// 한 번의 도구 루프에서 같은 읽기가 되풀이되는 것을 막는다. 결과가 창에 맞춰 지워졌으면(`COMPACTED_MARK`)
+/// 다시 읽게 한다 — 볼 수 없는 결과를 "이미 있다"고 답하면 모델이 같은 요청을 되풀이한다.
+#[derive(Default)]
+struct RepeatGuard {
+    /// 호출(이름 + 인자) → 결과 메시지의 위치들.
+    done: HashMap<String, Vec<usize>>,
+    /// 이번 라운드에서 실행하기로 한 호출(호출 순번, 키) — 결과 메시지가 아직 없다.
+    pending: Vec<(usize, String)>,
+}
+
+impl RepeatGuard {
+    /// `true` 면 실행하고 기록한다. `false` 면 같은 호출의 결과가 이미 `MAX_SAME_READ_CALLS` 개 남아 있다.
+    fn admit(&mut self, idx: usize, name: &str, args: &Value, messages: &[Value]) -> bool {
+        let key = format!("{name} {args}");
+        let live = self.done.get(&key).map_or(0, |at| {
+            at.iter()
+                .filter(|&&i| messages.get(i).is_some_and(|m| m["content"].as_str() != Some(crate::sub_agent_tools::COMPACTED_MARK)))
+                .count()
+        }) + self.pending.iter().filter(|(_, k)| *k == key).count();
+        if live >= MAX_SAME_READ_CALLS {
+            return false;
+        }
+        self.pending.push((idx, key));
+        true
+    }
+
+    /// 호출 `idx` 의 결과가 `messages[at]` 에 들어간다.
+    fn record(&mut self, idx: usize, at: usize) {
+        if let Some(pos) = self.pending.iter().position(|(i, _)| *i == idx) {
+            let (_, key) = self.pending.swap_remove(pos);
+            self.done.entry(key).or_default().push(at);
+        }
+    }
+
+    /// 파일이나 바깥 상태가 바뀌었을 수 있다 — 다시 읽는 것은 정상이다.
+    fn reset(&mut self) {
+        self.done.clear();
+        self.pending.clear();
+    }
 }
 /// 비스트리밍 공급자 한 번의 HTTP 요청 전체 한도 — 도구 루프 마감과 같다(`sub_agent_call_deadline_secs`).
 fn non_streaming_request_timeout(timeout_sec: u64) -> Duration {
@@ -180,6 +251,10 @@ pub struct AgentServerConfig {
     /// 없어 `false` 로 읽혀 지정해 둔 서버가 그대로 유지된다.
     #[serde(alias = "inheritMain")]
     pub inherit_main: bool,
+    /// 하위 에이전트만: 설정의 서버 프로필 이름. 비어 있지 않고 `inherit_main` 이 꺼져 있으면 실행할 때 그 프로필의
+    /// 프로바이더 · 주소 · 모델(과 전용 API 키)을 쓴다. 프로필이 없어졌으면 저장해 둔 연결 칸을 그대로 쓴다.
+    #[serde(alias = "profileName", skip_serializing_if = "String::is_empty")]
+    pub profile: String,
     /// 이미지 생성 서버(`openai_images`)가 만들 그림의 크기 `가로x세로`. 비었거나 맞지 않으면 512x512.
     #[serde(alias = "imageSize")]
     pub image_size: String,
@@ -256,6 +331,7 @@ impl AgentsConfig {
         let main_key = resolve_api_key(&self.main_agent.server.api_key_ref, cwd);
         let own_url = settings.base_url.clone();
         let own_key = settings.api_key.clone();
+        self.main_agent.server.follow_app_server(settings);
         self.main_agent.server.inherit_key_from(&own_url, own_key.as_deref());
         self.main_agent.server.mcp_settings = settings.raw.clone();
         let main_server = self.main_agent.server.clone();
@@ -268,6 +344,8 @@ impl AgentsConfig {
             sub.server.mutations_need_approval = mutations_need_approval;
             if sub.server.inherit_main {
                 sub.server.adopt_main_server(&main_server, settings);
+            } else {
+                sub.server.apply_profile(settings, cwd);
             }
             sub.server.inherit_key_from(&main_url, main_key.as_deref());
             sub.server.inherit_key_from(&own_url, own_key.as_deref());
@@ -303,6 +381,7 @@ impl Default for AgentServerConfig {
             context_window: 32768,
             timeout_sec: DEFAULT_SERVER_TIMEOUT_SEC,
             inherit_main: false,
+            profile: String::new(),
             image_size: String::new(),
             inherited_api_key: InheritedKey::default(),
             vision_input: Value::Null,
@@ -362,6 +441,47 @@ impl AgentServerConfig {
         out.adopt_app_server(settings, &self.model_id);
         out.inherit_key_from(&settings.base_url, settings.api_key.as_deref());
         out
+    }
+
+    /// 메인 에이전트의 연결(프로바이더 · 주소 · 키 · 모델)은 항상 앱의 활성 프로필이다 — 저장된 값은 쓰지 않는다.
+    /// 생성 값(온도 · 최대 토큰 등)은 건드리지 않는다.
+    pub fn follow_app_server(&mut self, settings: &Settings) {
+        if !settings.base_url.trim().is_empty() {
+            self.adopt_app_server(settings, "");
+        }
+    }
+
+    /// 고른 서버 프로필의 연결 정보를 쓴다. 프로필을 고르지 않았거나 메인을 따르는 에이전트, 이미지 서버,
+    /// 없어진 프로필은 그대로 둔다. 키는 그 프로필에 전용으로 저장한 것만 붙인다(같은 서버의 앱 키는 호출부가 잇는다).
+    pub fn apply_profile(&mut self, settings: &Settings, cwd: &Path) {
+        let wanted = self.profile.trim().to_string();
+        if wanted.is_empty() || self.inherit_main || self.provider_type == crate::sub_agent_image::PROVIDER {
+            return;
+        }
+        // 활성 프로필은 메인 에이전트 · 대화와 같은 서버 · 모델이다.
+        if settings.is_active_profile(&wanted) {
+            self.follow_app_server(settings);
+            self.inherited_api_key = InheritedKey(settings.api_key.clone().filter(|k| !k.trim().is_empty()));
+            return;
+        }
+        let Some(profile) = settings.raw.get("profiles").and_then(Value::as_array).and_then(|list| {
+            list.iter().find(|p| ["name", "id", "label"].iter().any(|k| p[*k].as_str() == Some(wanted.as_str())))
+        }) else {
+            return;
+        };
+        let text = |key: &str| profile[key].as_str().map(str::trim).filter(|v| !v.is_empty());
+        if let Some(url) = text("baseUrl") {
+            self.base_url = url.to_string();
+        }
+        if let Some(model) = text("model") {
+            self.model_id = model.to_string();
+        }
+        self.provider_type = match text("engine").and_then(|e| e.parse::<crate::config::EngineId>().ok()) {
+            Some(crate::config::EngineId::Anthropic) => "anthropic".to_string(),
+            _ => "openai_compatible".to_string(),
+        };
+        self.api_key_ref = String::new();
+        self.inherited_api_key = InheritedKey(settings.profile_api_key(&wanted, cwd));
     }
 
     /// 연결 정보를 앱 설정의 서버로 맞춘다. `model_hint` 가 비어 있으면 앱 설정의 모델을 쓴다.
@@ -493,6 +613,9 @@ pub struct RoutingPolicy {
     pub fallback_to_main_on_sub_error: bool,
     #[serde(alias = "subAgentTimeoutSec")]
     pub sub_agent_timeout_sec: u64,
+    /// 모든 하위 에이전트의 도구 라운드 수(1~100, 0 이면 기본값). 에이전트가 정한 값이 앞선다.
+    #[serde(alias = "subAgentMaxToolRounds")]
+    pub sub_agent_max_tool_rounds: u32,
 }
 
 impl Default for RoutingPolicy {
@@ -501,6 +624,7 @@ impl Default for RoutingPolicy {
             max_parallel_sub_agents: 3,
             fallback_to_main_on_sub_error: true,
             sub_agent_timeout_sec: 60,
+            sub_agent_max_tool_rounds: 0,
         }
     }
 }
@@ -564,6 +688,9 @@ pub struct SubAgentConfig {
     pub tool_access: ToolAccess,
     #[serde(alias = "maxRetries")]
     pub max_retries: u32,
+    /// 한 번 호출에서 도구를 부를 수 있는 라운드 수(1~100). 0 이면 공통 설정, 그것도 0 이면 기본값.
+    #[serde(alias = "maxToolRounds")]
+    pub max_tool_rounds: u32,
     pub skills: Vec<SkillBinding>,
     #[serde(alias = "mcpBindings")]
     pub mcp_bindings: Vec<McpBinding>,
@@ -583,6 +710,7 @@ impl Default for SubAgentConfig {
             system_prompt: String::new(),
             tool_access: ToolAccess::default(),
             max_retries: 1,
+            max_tool_rounds: 0,
             skills: Vec::new(),
             mcp_bindings: Vec::new(),
             a2a: AgentA2aConfig::default(),
@@ -871,7 +999,10 @@ pub fn normalize_agents_config(cfg: &mut AgentsConfig) {
         cfg.routing_policy.max_parallel_sub_agents.clamp(1, 16);
     cfg.routing_policy.sub_agent_timeout_sec =
         cfg.routing_policy.sub_agent_timeout_sec.clamp(5, 600);
+    cfg.routing_policy.sub_agent_max_tool_rounds =
+        cfg.routing_policy.sub_agent_max_tool_rounds.min(MAX_TOOL_ROUNDS_SETTING);
     for sub in &mut cfg.sub_agents {
+        sub.max_tool_rounds = sub.max_tool_rounds.min(MAX_TOOL_ROUNDS_SETTING);
         match sub.execution_mode {
             ExecutionMode::Auto | ExecutionMode::Disabled => {
                 sub.execution_stage = ExecutionStage::OnDemand;
@@ -1893,7 +2024,10 @@ fn as_worktree_writer_call(cfg: &AgentsConfig, name: &mut String, input: &mut Va
     if objective.is_empty() {
         return false;
     }
-    let (role_prompt, _) = build_sub_agent_system_prompt(sub, cwd);
+    // 워크트리 실행에는 이 에이전트의 MCP 도구가 없다 — 쓸 수 있다는 안내를 붙이지 않는다(plan/46 K-14).
+    let mut without_mcp = sub.clone();
+    without_mcp.mcp_bindings.clear();
+    let (role_prompt, _) = build_sub_agent_system_prompt(&without_mcp, cwd);
     let role_prompt = format!("{role_prompt}\n\n{}", capabilities_section_for_worktree());
     // 역할 프롬프트는 수천 자라 `prompt` 에 넣으면 메인의 대화 이력 · 세션 파일에 호출마다 쌓인다 — 따로 실어 두고
     // 이력에는 남기지 않는다(`agent.rs`). 실행할 때 `dispatch_delegate_task_async` 가 지시문 앞에 붙인다.
@@ -1911,6 +2045,14 @@ fn as_worktree_writer_call(cfg: &AgentsConfig, name: &mut String, input: &mut Va
         prompt.push_str(&format!("\n\nWrite the final report as {fmt}."));
     }
     let mut call = json!({ "title": sub.name, "prompt": prompt, ROLE_PROMPT_KEY: role_prompt });
+    // 에이전트에 따로 정한 생성 값만 싣는다 — 기본값 그대로면 메인 설정을 쓴다.
+    let default_server = AgentServerConfig::default();
+    if sub.server.temperature != default_server.temperature {
+        call[GENERATION_KEY]["temperature"] = json!(sub.server.temperature);
+    }
+    if sub.server.max_tokens != default_server.max_tokens {
+        call[GENERATION_KEY]["max_tokens"] = json!(sub.server.max_tokens);
+    }
     for key in ["write_scope", "acceptance", "verify_command", "depends_on", "background"] {
         if !input[key].is_null() {
             call[key] = input[key].clone();
@@ -1923,6 +2065,8 @@ fn as_worktree_writer_call(cfg: &AgentsConfig, name: &mut String, input: &mut Va
 
 /// `delegate_task` 입력에서 역할 프롬프트를 따로 싣는 키 — 대화 이력에는 남기지 않고 실행할 때만 지시문 앞에 붙는다.
 pub const ROLE_PROMPT_KEY: &str = "role_prompt";
+/// 등록 에이전트에 따로 정한 생성 값을 싣는 키 — 역할 프롬프트처럼 이력에는 남기지 않는다.
+pub const GENERATION_KEY: &str = "agent_generation";
 
 /// 워크트리에서 일하는 `ReadWrite` 에이전트에게 붙이는 안내 — 읽기 전용 에이전트의 `capabilities_section` 과 달리 파일을 고칠 수 있다.
 fn capabilities_section_for_worktree() -> String {
@@ -2661,15 +2805,24 @@ fn resolve_server_for_probe(
     is_main: bool,
     server: &AgentServerConfig,
     settings: &Settings,
+    cwd: &Path,
 ) -> AgentServerConfig {
     // Y-15: 실행(`apply_runtime_settings`)처럼 같은 서버면 앱의 API 키를 이어받는다 — 주소를 직접 적은 칸도 포함.
     // 빠져 있으면 키가 필요한 서버에서 실제로는 되는 설정이 점검에서만 401 로 실패했다.
-    let mut probe = if !is_main && server.inherit_main {
+    let mut probe = if is_main {
+        let mut main = server.clone();
+        main.follow_app_server(settings);
+        main
+    } else if server.inherit_main {
+        let mut main = cfg.main_agent.server.clone();
+        main.follow_app_server(settings);
         let mut adopted = server.clone();
-        adopted.adopt_main_server(&cfg.main_agent.server, settings);
+        adopted.adopt_main_server(&main, settings);
         adopted.with_app_server_if_unset(settings, true)
     } else {
-        server.with_app_server_if_unset(settings, is_main)
+        let mut own = server.clone();
+        own.apply_profile(settings, cwd);
+        own.with_app_server_if_unset(settings, false)
     };
     probe.inherit_key_from(&settings.base_url, settings.api_key.as_deref());
     probe
@@ -2691,7 +2844,7 @@ pub async fn test_agent_connection(cfg: &AgentsConfig, id: &str, cwd: &Path, set
         let line = format!("[{status}] A2A {} — {} ({}ms)", a2a.endpoint_url.trim(), r.message, r.latency_ms);
         return Some((r.ok, line));
     }
-    let server = resolve_server_for_probe(cfg, is_main, &server, settings);
+    let server = resolve_server_for_probe(cfg, is_main, &server, settings, cwd);
     let r = test_server_connection(&server, cwd).await;
     Some((r.ok, format!("[{}] {} ({}ms)", r.status, r.message, r.latency_ms)))
 }
@@ -2761,7 +2914,7 @@ pub async fn verify_agent_a2a(
     } else {
         // Local A2A agent: verify AgentCard synthesis + LLM server + configured MCP server names.
         // 주소를 비워 둔 메인 에이전트와 inherit_main 서브에이전트는 실행과 같은 서버를 점검한다.
-        let conn = test_server_connection(&resolve_server_for_probe(cfg, is_main, &srv_cfg, settings), cwd).await;
+        let conn = test_server_connection(&resolve_server_for_probe(cfg, is_main, &srv_cfg, settings, cwd), cwd).await;
         let settings_val = load_settings_json_for_mcp();
         let mgr = crate::mcp::McpManager::from_settings_and_workspace(&settings_val, cwd);
         let missing_mcp: Vec<String> = mcp_bindings
@@ -2951,7 +3104,14 @@ pub async fn invoke_sub_agent_with_cancel(
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> SubAgentResult {
     let run = Arc::new(LiveRun::start(sub, payload));
-    let result = LIVE_RUN.scope(run.clone(), invoke_sub_agent_inner(sub, payload, cfg, cwd, cancel)).await;
+    let mut result = LIVE_RUN.scope(run.clone(), invoke_sub_agent_inner(sub, payload, cfg, cwd, cancel)).await;
+    if result.ok && !payload.image_paths.is_empty() && sub.a2a.transport.eq_ignore_ascii_case("a2a_remote") {
+        let note = crate::i18n::tr(
+            "[알림] 원격 A2A 에이전트에는 이미지를 보내지 않습니다 — 이 답은 글만 보고 쓴 것입니다.",
+            "[Notice] Images are not sent to remote A2A agents — this answer was written from text only.",
+        );
+        result.output = format!("{note}\n\n{}", result.output);
+    }
     run.finish(&result);
     result
 }
@@ -2966,6 +3126,11 @@ const RUN_OUTPUT_CHARS: usize = 20_000;
 /// 호스트가 JSON Lines 를 읽는 실행에서만 켠다 — 사람이 보는 터미널에는 내지 않는다.
 pub fn enable_run_events(on: bool) {
     RUN_EVENTS_ON.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 긴 지시는 앞(무엇을 시켰는지)을 남긴다.
+fn head_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
 }
 
 fn tail_chars(text: &str, max: usize) -> String {
@@ -3009,7 +3174,7 @@ impl LiveRun {
                 "stage": payload.stage,
                 "model": sub.server.model_id,
                 "server": server,
-                "objective": tail_chars(&payload.objective, RUN_TAIL_CHARS),
+                "objective": head_chars(&payload.objective, RUN_TAIL_CHARS),
                 "context": tail_chars(&payload.context_summary, RUN_TAIL_CHARS),
                 "images": payload.image_paths.len(),
             }),
@@ -3665,6 +3830,10 @@ async fn invoke_sub_agent_inner(
         (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
         (a, b) => a.or(b),
     };
+    let unsent_note = match (unsent_note, send_images.then(|| dropped_images_note(&payload.image_paths)).flatten()) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (a, b) => a.or(b),
+    };
 
     let mut last_err = String::new();
     if missing_input {
@@ -3674,10 +3843,12 @@ async fn invoke_sub_agent_inner(
         );
     }
     let max_attempts = if missing_input { 0 } else { max_attempts };
+    // 무응답 시간 초과는 2번까지 다시 보낸다(plan/46 K-18). 재시도를 끈 에이전트(`max_retries` 0 · 이미지 서버)는 보내지 않는다.
+    let silent_attempts = if max_attempts > 1 { 1 + SILENT_TIMEOUT_RETRIES } else { max_attempts };
     let mut was_cancelled = false;
     // Z-03: 도구를 한 번이라도 실행했는지 — 그랬다면 실패해도 다시 시도하지 않는다(부작용 도구의 중복 실행 방지).
     let tools_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    for attempt in 0..max_attempts {
+    for attempt in 0..max_attempts.max(silent_attempts) {
         if is_cancelled_opt(cancel) {
             was_cancelled = true;
             last_err = "cancelled".to_string();
@@ -3694,7 +3865,7 @@ async fn invoke_sub_agent_inner(
                         && !sub.server.base_url.trim().starts_with("stub://")
                         && sub.server.provider_type == "openai_compatible")
                 {
-                    invoke_sub_agent_with_mcp_tools(sub, system_prompt, user_payload, &images, timeout_sec, cwd, cancel, &tools_ran_run, workspace_tools).await
+                    invoke_sub_agent_with_mcp_tools(sub, system_prompt, user_payload, &images, timeout_sec, cwd, cancel, &tools_ran_run, workspace_tools, cfg.routing_policy.sub_agent_max_tool_rounds).await
                 } else {
                     // MCP 도구 루프는 OpenAI 호환 서버에만 있다.
                     let unsupported: Vec<String> = if has_enabled_mcp && !sub.server.base_url.trim().starts_with("stub://") {
@@ -3707,7 +3878,7 @@ async fn invoke_sub_agent_inner(
                     };
                     call_agent_server_once(&sub.server, system_prompt, user_payload, &images, timeout_sec, cwd, cancel)
                         .await
-                        .map(|t| (t, Vec::new(), unsupported))
+                        .map(|t| (t, Vec::new(), unsupported, None))
                 }
             }
         };
@@ -3727,7 +3898,7 @@ async fn invoke_sub_agent_inner(
             ));
         }
         // 답 글자가 없으면 성공이 아니다 (생각에 max_tokens 를 다 쓴 모델 등).
-        let call_res = call_res.and_then(|(text, tools, mcp_problems)| {
+        let call_res = call_res.and_then(|(text, tools, mcp_problems, limit_note)| {
             if text.trim().is_empty() {
                 if !tools.is_empty() {
                     tools_ran.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3746,6 +3917,12 @@ async fn invoke_sub_agent_inner(
                         &format!("[알림] 바인딩한 MCP 도구를 쓰지 못한 채 답한 내용입니다 — {list}"),
                         &format!("[Notice] Answered without some bound MCP tools — {list}"),
                     ));
+                }
+                // 한도 알림은 MCP 와 상관없다 — 따로 적는다.
+                if let Some(limit) = limit_note {
+                    live_note("tool", &format!("⚠ {limit}"));
+                    eprintln!("[sub-agent {}] {limit}", sub.id);
+                    notes.push(crate::i18n::tr(&format!("[알림] {limit}"), &format!("[Notice] {limit}")));
                 }
                 notes.push(text);
                 Ok((notes.join("\n\n"), tools))
@@ -3801,11 +3978,12 @@ async fn invoke_sub_agent_inner(
                     break;
                 }
                 let retry = local_retry_allowed(&e, tools_ran.load(std::sync::atomic::Ordering::SeqCst));
+                let limit = if e == silent_timeout_error(Duration::from_secs(timeout_sec)) { silent_attempts } else { max_attempts };
                 last_err = e;
-                if !retry {
+                if !retry || attempt + 1 >= limit {
                     break;
                 }
-                if attempt + 1 < max_attempts {
+                {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))) => {}
                         _ = wait_cancelled_opt(cancel) => {
@@ -3866,8 +4044,39 @@ async fn invoke_sub_agent_inner(
     }
 }
 
-/// 서브 에이전트에 바인딩된 MCP 서버/도구만 연결해 최대 4라운드 tool-calling 루프를 수행한다.
+/// 읽기 도구 하나의 패닉은 그 도구의 오류다 — 하위 에이전트 전체를 실패시키지 않는다(plan/46 K-15).
+fn catch_sub_tool(name: &str, run: impl FnOnce() -> String) -> Result<String, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).map_err(|_| format!("{name} panicked"))
+}
+
 const MAX_SUB_AGENT_IMAGES: usize = 8;
+
+/// 보내지 못하는 이미지를 이름과 이유로 알린다 — 조용히 빠지면 안 본 그림에 대해 답한 것처럼 보인다(plan/46 K-13).
+fn dropped_images_note(paths: &[String]) -> Option<String> {
+    let dropped: Vec<String> = paths
+        .iter()
+        .enumerate()
+        .filter_map(|(i, path)| {
+            let name = Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+            if i >= MAX_SUB_AGENT_IMAGES {
+                Some(crate::i18n::tr(&format!("{name}(한 번에 {MAX_SUB_AGENT_IMAGES}장까지)"), &format!("{name} (at most {MAX_SUB_AGENT_IMAGES} per call)")))
+            } else if crate::provider::load_image(Path::new(path)).is_none() {
+                Some(crate::i18n::tr(
+                    &format!("{name}(없거나 비었거나 10 MiB 초과이거나 png·jpg·webp·gif 가 아님)"),
+                    &format!("{name} (missing, empty, over 10 MiB, or not png/jpg/webp/gif)"),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    (!dropped.is_empty()).then(|| {
+        crate::i18n::tr(
+            &format!("[알림] 보내지 못한 이미지: {}", dropped.join(", ")),
+            &format!("[Notice] Images that were not sent: {}", dropped.join(", ")),
+        )
+    })
+}
 
 /// Z-03: 로컬 하위 에이전트 호출을 다시 시도해도 되는 오류인가.
 /// 도구(MCP)를 이미 실행했다면 다시 돌리면 같은 도구가 한 번 더 실행되므로 다시 시도하지 않는다.
@@ -3981,6 +4190,7 @@ fn user_content_with_images(text: &str, images: &[(&'static str, String)], anthr
     Value::Array(blocks)
 }
 
+/// 서브 에이전트에 바인딩된 MCP 도구와 작업 폴더 도구로 tool-calling 루프를 수행한다.
 async fn invoke_sub_agent_with_mcp_tools(
     sub: &SubAgentConfig,
     system_prompt: &str,
@@ -3991,7 +4201,8 @@ async fn invoke_sub_agent_with_mcp_tools(
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
     tools_ran: &std::sync::atomic::AtomicBool,
     workspace_tools: bool,
-) -> Result<(String, Vec<String>, Vec<String>), String> {
+    common_tool_rounds: u32,
+) -> Result<(String, Vec<String>, Vec<String>, Option<String>), String> {
     let mcp_blocked_note = || {
         crate::i18n::tr(
             "계획·읽기 전용 모드라 MCP 도구 없이 실행했습니다",
@@ -4001,7 +4212,7 @@ async fn invoke_sub_agent_with_mcp_tools(
     if sub.server.mcp_blocked && !workspace_tools {
         let text = call_agent_server_once(&sub.server, system_prompt, user_content, images, timeout_sec, cwd, cancel)
             .await?;
-        return Ok((text, Vec::new(), vec![mcp_blocked_note()]));
+        return Ok((text, Vec::new(), vec![mcp_blocked_note()], None));
     }
     let cwd_buf = cwd.to_path_buf();
     // 계획·읽기 전용에서도 읽기 도구는 준다 — MCP 만 뺀다.
@@ -4147,12 +4358,12 @@ async fn invoke_sub_agent_with_mcp_tools(
                 .filter(|d| !tool_map.contains_key(d["function"]["name"].as_str().unwrap_or(""))),
         );
     }
-    let rounds = if workspace_tools { WORKSPACE_TOOL_ROUNDS } else { MCP_TOOL_ROUNDS };
+    let rounds = sub_agent_tool_rounds(sub.max_tool_rounds, common_tool_rounds, workspace_tools);
     if tool_defs.is_empty() {
         drop(leases);
         let text = call_agent_server_once(&sub.server, system_prompt, user_content, images, timeout_sec, cwd, cancel)
             .await?;
-        return Ok((text, Vec::new(), problems));
+        return Ok((text, Vec::new(), problems, None));
     }
 
     let base = sub.server.base_url.trim().trim_end_matches('/');
@@ -4167,14 +4378,16 @@ async fn invoke_sub_agent_with_mcp_tools(
     let mut used_tools: Vec<String> = Vec::new();
     let mut final_text = String::new();
     let mut finished = false;
+    let mut final_truncated = false;
     // U-01(plan/38): 대화 전체가 창을 넘지 않게 — 오래된 도구 결과부터 표지로 바꾼다(창 미설정이면 제한 없음).
     let conversation_limit = crate::sub_agent_tools::conversation_limit_chars(sub.server.context_window, sub.server.max_tokens);
     let result_cap = crate::sub_agent_tools::tool_result_cap(sub.server.context_window, WORKSPACE_TOOL_RESULT_CHARS);
     let mut overflow_retried = false;
     // U-05(plan/38): 호출 전체의 마감 — 라운드마다 응답 대기 한도는 있어도 전체 한도가 없었다. 넘으면 새 라운드 없이 마무리한다.
     let loop_started = Instant::now();
-    let loop_deadline = Duration::from_secs(sub_agent_call_deadline_secs(timeout_sec));
+    let loop_deadline = Duration::from_secs(sub_agent_loop_deadline_secs(timeout_sec, rounds, workspace_tools));
     let mut hit_deadline = false;
+    let mut repeats = RepeatGuard::default();
 
     for round in 0..rounds {
         if round > 0 && loop_started.elapsed() >= loop_deadline {
@@ -4186,7 +4399,7 @@ async fn invoke_sub_agent_with_mcp_tools(
         }
         // plan/06 §3.4: 서브에이전트 LLM 호출도 `"stream": true` 로 전환해 토큰 단위 스트리밍과
         // 즉각 취소를 지원한다(mock JSON 서버는 응답 헤더/본문 자동 판별로 하위 호환 유지).
-        let (msg_text, tool_calls) = loop {
+        let (msg_text, tool_calls, msg_truncated) = loop {
             let mut body = json!({
                 "model": sub.server.model_id,
                 "stream": true,
@@ -4217,6 +4430,7 @@ async fn invoke_sub_agent_with_mcp_tools(
         final_text = msg_text;
         if tool_calls.is_empty() {
             finished = true;
+            final_truncated = msg_truncated;
             break;
         }
         messages.push(msg);
@@ -4275,6 +4489,7 @@ async fn invoke_sub_agent_with_mcp_tools(
                 }
                 used_tools.push(format!("{srv_name}.{real_name}"));
                 tools_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                repeats.reset();
                 live_note("tool", &format!("{srv_name}.{real_name}"));
                 let Some(lease) = leases.get(&srv_name) else {
                     return Err(format!("MCP lease missing for {srv_name}"));
@@ -4291,11 +4506,15 @@ async fn invoke_sub_agent_with_mcp_tools(
                 });
             } else if workspace_tools && WORKSPACE_READ_TOOLS.contains(&crate::tools::normalize_tool_name(&fn_name).as_str()) {
                 // 읽기 전용이라 부작용이 없다 — Z-03 재시도 판정(`tools_ran`)에 넣지 않는다.
-                live_note("tool", &fn_name);
                 let (name, cwd_c) = (crate::tools::normalize_tool_name(&fn_name), cwd.to_path_buf());
+                if !repeats.admit(idx, &name, &args_val, &messages) {
+                    immediate_results.push((idx, tc_id, repeated_call_reply()));
+                    continue;
+                }
+                live_note("tool", &fn_name);
                 join_set.spawn_blocking(move || {
-                    let out = run_workspace_read_tool(&name, &args_val, &cwd_c, result_cap);
-                    (idx, tc_id, Ok(out))
+                    let out = catch_sub_tool(&name, || run_workspace_read_tool(&name, &args_val, &cwd_c, result_cap));
+                    (idx, tc_id, out)
                 });
             } else if workspace_tools && crate::sub_agent_tools::handles(&crate::tools::normalize_tool_name(&fn_name), sub.tool_access) {
                 let name = crate::tools::normalize_tool_name(&fn_name);
@@ -4303,14 +4522,18 @@ async fn invoke_sub_agent_with_mcp_tools(
                 // 부작용이 있는 도구를 실제로 돌렸다면 실패해도 처음부터 다시 부르지 않는다(Z-03).
                 if allowed && crate::sub_agent_tools::is_mutating(&name) {
                     tools_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                    repeats.reset();
+                } else if !crate::sub_agent_tools::is_mutating(&name) && !repeats.admit(idx, &name, &args_val, &messages) {
+                    immediate_results.push((idx, tc_id, repeated_call_reply()));
+                    continue;
                 }
                 live_note("tool", &name);
                 let (cwd_c, cancel_c) = (cwd.to_path_buf(), cancel.cloned());
                 // 명령 하나가 호출 전체의 남은 시간을 넘지 않게(최소 5초).
                 let check_secs = timeout_sec.min(loop_deadline.saturating_sub(loop_started.elapsed()).as_secs().max(5));
                 join_set.spawn_blocking(move || {
-                    let out = crate::sub_agent_tools::run(&name, &args_val, &cwd_c, allowed, check_secs, cancel_c.as_ref());
-                    (idx, tc_id, Ok(out))
+                    let out = catch_sub_tool(&name, || crate::sub_agent_tools::run(&name, &args_val, &cwd_c, allowed, check_secs, cancel_c.as_ref()));
+                    (idx, tc_id, out)
                 });
             } else {
                 immediate_results.push((
@@ -4353,12 +4576,23 @@ async fn invoke_sub_agent_with_mcp_tools(
             }
         }
         immediate_results.sort_by_key(|(idx, _, _)| *idx);
-        for (_, tc_id, tool_out) in immediate_results {
+        for (idx, tc_id, tool_out) in immediate_results {
+            repeats.record(idx, messages.len());
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": tc_id,
                 "content": tool_out,
             }));
+        }
+        // 한도가 가까우면 마지막 도구 결과에 덧붙인다 — 새 메시지를 끼우면 역할 순서를 따지는 서버가 있다.
+        if rounds > TOOL_ROUNDS_WARNING_LEFT && round + 1 + TOOL_ROUNDS_WARNING_LEFT == rounds {
+            if let Some(last) = messages.last_mut().filter(|m| m["role"] == "tool") {
+                let note = format!(
+                    "{}\n\n[Note: {TOOL_ROUNDS_WARNING_LEFT} tool-call rounds left. Gather only what is essential, then answer in plain text.]",
+                    last["content"].as_str().unwrap_or("")
+                );
+                last["content"] = Value::String(note);
+            }
         }
     }
 
@@ -4366,16 +4600,17 @@ async fn invoke_sub_agent_with_mcp_tools(
     // 한 번 더 물어 답을 받고, 그래도 비면 "한도에 닿았다"는 표지를 답으로 올린다 — 호출자의 빈 답 오류는
     // "Max Tokens 를 늘리세요"라는 틀린 조치를 안내했고, 오류로 돌려주면 재시도가 도구를 또 실행한다.
     let mut cancelled_in_wrap_up = false;
+    let mut limit_note = None;
     if !finished && !is_cancelled_opt(cancel) {
-        problems.push(if hit_deadline {
+        limit_note = Some(if hit_deadline {
             crate::i18n::tr(
-                &format!("하위 에이전트 실행 시간 한도({}초)에 닿았습니다", loop_deadline.as_secs()),
-                &format!("hit the sub-agent time limit ({} s)", loop_deadline.as_secs()),
+                &format!("실행 시간 한도({}초)에 닿아 중간까지의 결과입니다. 에이전트의 타임아웃이나 최대 도구 라운드를 늘리면 시간 한도도 늘어납니다(최대 30분).", loop_deadline.as_secs()),
+                &format!("Hit the time limit ({} s), so this is a partial result. Raising the agent's timeout or max tool rounds raises it (30 minutes at most).", loop_deadline.as_secs()),
             )
         } else {
             crate::i18n::tr(
-                &format!("도구 호출 한도({rounds}라운드)에 닿았습니다"),
-                &format!("hit the tool-call limit ({rounds} rounds)"),
+                &format!("도구 호출 한도({rounds}라운드)에 닿아 중간까지의 결과입니다. 에이전트 관리의 '최대 도구 라운드'에서 늘릴 수 있습니다."),
+                &format!("Hit the tool-call limit ({rounds} rounds), so this is a partial result. You can raise 'Max tool rounds' in Agent Management."),
             )
         });
         messages.push(json!({
@@ -4404,9 +4639,10 @@ async fn invoke_sub_agent_with_mcp_tools(
         )
         .await
         {
-            Ok((wrap_text, _)) => {
+            Ok((wrap_text, _, truncated)) => {
                 if !wrap_text.trim().is_empty() {
                     final_text = wrap_text;
+                    final_truncated = truncated;
                 }
             }
             Err(_) => cancelled_in_wrap_up = is_cancelled_opt(cancel),
@@ -4426,7 +4662,7 @@ async fn invoke_sub_agent_with_mcp_tools(
     if cancelled_in_wrap_up {
         return Err("cancelled".to_string());
     }
-    Ok((final_text, used_tools, problems))
+    Ok((mark_truncated(final_text, final_truncated, sub.server.max_tokens), used_tools, problems, limit_note))
 }
 
 /// plan/06 §3.3(2026-12-05): `srv_name` 서버의 연결을 공유 풀에서 빌린다. 풀에 없으면 `mgr.connect`
@@ -4541,7 +4777,8 @@ async fn call_agent_server_once(
                 r = crate::http_pool::read_bounded_json(resp, crate::http_pool::JSON_BODY_MAX_BYTES) => r.map_err(|e| crate::i18n::tr(&format!("JSON 파싱 실패: {e}"), &format!("Failed to parse JSON: {e}")))?,
                 _ = wait_cancelled_opt(cancel) => return Err("cancelled".to_string()),
             };
-            Ok(val["message"]["content"].as_str().unwrap_or("").to_string())
+            let text = val["message"]["content"].as_str().unwrap_or("").to_string();
+            Ok(mark_truncated(text, is_length_stop(val["done_reason"].as_str()), server.max_tokens))
         }
         "anthropic" => {
             let url = format!("{base}/messages");
@@ -4593,7 +4830,7 @@ async fn call_agent_server_once(
                         .join("")
                 })
                 .unwrap_or_default();
-            Ok(text)
+            Ok(mark_truncated(text, is_length_stop(val["stop_reason"].as_str()), server.max_tokens))
         }
         "gemini" => {
             // Z-11(plan/33, 바꾸지 않음): 모델 id 는 사용자 설정이고 `models/gemini-…` 처럼 `/` 를 포함한 정상 id 가 있어 경로 인코딩을 하지 않는다.
@@ -4647,7 +4884,7 @@ async fn call_agent_server_once(
                         .join("")
                 })
                 .unwrap_or_default();
-            Ok(text)
+            Ok(mark_truncated(text, is_length_stop(val["candidates"][0]["finishReason"].as_str()), server.max_tokens))
         }
         _ => {
             // openai_compatible (`/v1/chat/completions`, plan/06 §3.4: `"stream": true` + SSE 파싱)
@@ -4665,7 +4902,7 @@ async fn call_agent_server_once(
             });
             let mut body = body;
             add_top_k(&mut body, server);
-            let (text, _tool_calls) = send_openai_compat_streamed(
+            let (text, _tool_calls, truncated) = send_openai_compat_streamed(
                 client,
                 &url,
                 api_key.as_deref(),
@@ -4674,8 +4911,61 @@ async fn call_agent_server_once(
                 cancel,
             )
             .await?;
-            Ok(text)
+            Ok(mark_truncated(text, truncated, server.max_tokens))
         }
+    }
+}
+
+/// 서버가 아무것도 보내지 않아 끊은 요청을 다시 보내는 횟수.
+const SILENT_TIMEOUT_RETRIES: u32 = 2;
+
+/// 답이 길이 한도에서 끊겼을 때 뒤에 붙이는 안내.
+pub(crate) fn mark_truncated(text: String, truncated: bool, max_tokens: u32) -> String {
+    if !truncated || text.trim().is_empty() {
+        return text;
+    }
+    let note = crate::i18n::tr(
+        &format!("[알림] 이 답은 길이 한도(Max Tokens {max_tokens})에서 잘렸습니다. 뒷부분이 없습니다."),
+        &format!("[Notice] This answer was cut off at the length limit (Max Tokens {max_tokens}). The rest is missing."),
+    );
+    format!("{text}\n\n{note}")
+}
+
+/// 공급자가 알려 주는 종료 사유가 "길이 한도"인가.
+fn is_length_stop(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| r.eq_ignore_ascii_case("length") || r.eq_ignore_ascii_case("max_tokens"))
+}
+
+/// SSE 스트림이 끝을 알렸는가(`[DONE]` 또는 `finish_reason`) — 둘 다 없이 닫힌 스트림은 끊긴 것이다.
+#[derive(Debug, Default)]
+struct SseEnd {
+    done: bool,
+    finish_reason: Option<String>,
+}
+
+impl SseEnd {
+    fn see(&mut self, line: &str) {
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else { return };
+        if data == "[DONE]" {
+            self.done = true;
+        } else if data.contains("finish_reason") {
+            if let Ok(val) = serde_json::from_str::<Value>(data) {
+                if let Some(reason) = val["choices"][0]["finish_reason"].as_str().filter(|r| !r.is_empty()) {
+                    self.finish_reason = Some(reason.to_string());
+                }
+            }
+        }
+    }
+
+    /// 끊긴 스트림이면 오류, 끝까지 왔으면 길이 한도에서 잘렸는지.
+    fn finish(&self) -> Result<bool, String> {
+        if !self.done && self.finish_reason.is_none() {
+            return Err(crate::i18n::tr(
+                "서버 응답이 끝나기 전에 끊겼습니다([DONE]·finish_reason 없음).",
+                "The server response was cut off before it finished (no [DONE] or finish_reason).",
+            ));
+        }
+        Ok(is_length_stop(self.finish_reason.as_deref()))
     }
 }
 
@@ -4700,7 +4990,7 @@ async fn send_openai_compat_streamed(
     body: &Value,
     req_timeout: Duration,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
-) -> Result<(String, Vec<Value>), String> {
+) -> Result<(String, Vec<Value>, bool), String> {
     use futures_util::StreamExt;
 
     // `req_timeout` 은 **응답이 없는 시간**의 한도다. 요청 전체의 제한으로 쓰면 답을 쓰고 있는 느린
@@ -4747,10 +5037,13 @@ async fn send_openai_compat_streamed(
             let msg = &val["choices"][0]["message"];
             let text = msg["content"].as_str().unwrap_or("").to_string();
             let tcs = msg["tool_calls"].as_array().cloned().unwrap_or_default();
-            return Ok((text, tcs));
+            return Ok((text, tcs, is_length_stop(val["choices"][0]["finish_reason"].as_str())));
         }
         // Content-Type 이 text/event-stream 이 아니어도 `data:` SSE 포맷이면 파싱 시도
-        return parse_openai_sse_lines(&raw);
+        let (text, tcs) = parse_openai_sse_lines(&raw)?;
+        let mut end = SseEnd::default();
+        raw.lines().for_each(|line| end.see(line.trim_end_matches('\r')));
+        return Ok((text, tcs, end.finish()?));
     }
 
     let mut stream = resp.bytes_stream();
@@ -4759,6 +5052,7 @@ async fn send_openai_compat_streamed(
     // 바이트로 모아 줄 단위로 해석한다 — 조각마다 글자로 바꾸면 한글이 경계에서 깨진다.
     let mut buf: Vec<u8> = Vec::new();
     let mut stream_error: Option<String> = None;
+    let mut end = SseEnd::default();
 
     loop {
         let next_chunk = tokio::select! {
@@ -4774,6 +5068,7 @@ async fn send_openai_compat_streamed(
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&buf[..pos]).trim_end_matches('\r').to_string();
             buf.drain(..=pos);
+            end.see(&line);
             if let Some(why) = apply_openai_sse_line(&line, &mut text_out, &mut tool_slots) {
                 stream_error.get_or_insert(why);
             }
@@ -4789,6 +5084,7 @@ async fn send_openai_compat_streamed(
     }
     let rest = String::from_utf8_lossy(&buf);
     if !rest.trim().is_empty() {
+        end.see(rest.trim_end_matches('\r'));
         if let Some(why) = apply_openai_sse_line(rest.trim_end_matches('\r'), &mut text_out, &mut tool_slots) {
             stream_error.get_or_insert(why);
         }
@@ -4796,7 +5092,8 @@ async fn send_openai_compat_streamed(
     if let Some(why) = stream_error {
         return Err(server_error_message(&why));
     }
-    Ok((text_out, finalize_streamed_tool_calls(tool_slots)))
+    let truncated = end.finish()?;
+    Ok((text_out, finalize_streamed_tool_calls(tool_slots), truncated))
 }
 
 /// Y-13: 하위 에이전트 SSE 가 메모리에 쌓아 둘 수 있는 총량(줄 버퍼 + 본문 + 도구 인자)과 도구 호출 칸 수 상한.
@@ -4892,7 +5189,8 @@ fn apply_openai_sse_line(
                     entry.0 = id.to_string();
                 }
             }
-            if let Some(name) = tc["function"]["name"].as_str() {
+            // 조각마다 전체 이름을 다시 보내는 서버가 있다 — 지금까지와 같은 이름은 더하지 않는다(나눠 보낸 조각은 잇는다).
+            if let Some(name) = tc["function"]["name"].as_str().filter(|n| *n != entry.1) {
                 entry.1.push_str(name);
             }
             if let Some(args) = tc["function"]["arguments"].as_str() {
@@ -5324,11 +5622,7 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
                 "Agent Management Mode (enabled={}) — Main: {} ({}) | Sub-Agents: {} (ALWAYS_ON:{always_n}, AUTO:{auto_n}, DISABLED:{off_n})",
                 cfg.enabled,
                 cfg.main_agent.name,
-                if cfg.main_agent.server.model_id.trim().is_empty() {
-                    crate::i18n::tr("앱 설정의 모델", "the app's model")
-                } else {
-                    cfg.main_agent.server.model_id.clone()
-                },
+                crate::i18n::tr("활성 프로필의 모델", "the active profile's model"),
                 cfg.sub_agents.len()
             )];
             for s in &cfg.sub_agents {
@@ -5339,23 +5633,17 @@ pub fn slash_agent_manager(cwd: &Path, raw_args: &str) -> Value {
                 } else {
                     // N-6: 메인 서버를 따르는 에이전트는 저장 값이 비어 있다 — 빈 칸 대신 무엇을 따르는지 보인다.
                     if s.server.inherit_main {
-                        let main = &cfg.main_agent.server;
-                        let url = if main.base_url.trim().is_empty() {
-                            crate::i18n::tr("메인 에이전트와 같은 서버", "same server as the main agent")
-                        } else {
-                            format!("{} ({})", main.base_url, crate::i18n::tr("메인과 같음", "same as main"))
-                        };
-                        format!("server={url}")
+                        format!("server={}", crate::i18n::tr("메인 에이전트와 같은 서버", "same server as the main agent"))
+                    } else if !s.server.profile.is_empty() {
+                        format!("profile={}", s.server.profile)
                     } else {
                         format!("server={}", s.server.base_url)
                     }
                 };
-                let model = if s.server.inherit_main && s.server.model_id.trim().is_empty() {
-                    if cfg.main_agent.server.model_id.trim().is_empty() {
-                        crate::i18n::tr("(메인 따름)", "(follows main)")
-                    } else {
-                        cfg.main_agent.server.model_id.clone()
-                    }
+                let model = if s.server.inherit_main {
+                    crate::i18n::tr("(메인 따름)", "(follows main)")
+                } else if !s.server.profile.is_empty() && !is_remote_a2a(&s.a2a) {
+                    crate::i18n::tr("(프로필의 모델)", "(the profile's model)")
                 } else {
                     s.server.model_id.clone()
                 };
@@ -5456,7 +5744,8 @@ mod tests {
         sub
     }
 
-    /// `inherit_main` 하위 에이전트는 메인 서버의 연결 정보를 받고, 자기 샘플링 값은 지킨다.
+    /// `inherit_main` 하위 에이전트는 메인(=앱의 활성 프로필)의 연결 정보를 받고, 자기 샘플링 값은 지킨다.
+    /// 메인 칸에 적혀 있던 다른 서버는 쓰이지 않는다.
     #[test]
     fn inherit_main_adopts_the_main_server_but_keeps_own_sampling() {
         let mut cfg = AgentsConfig::default();
@@ -5468,10 +5757,12 @@ mod tests {
         own.server.inherit_main = false;
         own.server.base_url = "http://192.168.0.9:1234/v1".into();
         cfg.sub_agents.push(own);
-        cfg.apply_runtime_settings(&Settings::default(), Path::new("."));
+        cfg.apply_runtime_settings(&app_settings("http://10.3.3.3:7000/v1", "profile-model"), Path::new("."));
+        assert_eq!(cfg.main_agent.server.base_url, "http://10.3.3.3:7000/v1");
+        assert_eq!(cfg.main_agent.server.model_id, "profile-model");
         let s1 = &cfg.sub_agents[0].server;
-        assert_eq!(s1.base_url, "http://10.0.0.5:9000/v1");
-        assert_eq!(s1.model_id, "main-model");
+        assert_eq!(s1.base_url, "http://10.3.3.3:7000/v1");
+        assert_eq!(s1.model_id, "profile-model");
         assert_eq!(s1.top_k, 20);
         assert!((s1.temperature - 0.1).abs() < 1e-9);
         assert_eq!(cfg.sub_agents[1].server.base_url, "http://192.168.0.9:1234/v1", "a separate server stays separate");
@@ -6174,6 +6465,15 @@ required_tools:
         assert!(!prompt.contains("ROLE: implement"), "역할 프롬프트는 이력에 남는 prompt 에 섞지 않는다: {prompt}");
         let role = input[ROLE_PROMPT_KEY].as_str().unwrap();
         assert!(role.contains("ROLE: implement one task with TDD.") && role.contains("isolated git worktree"), "{role}");
+        // plan/46 K-14: 기본값 그대로면 생성 값을 싣지 않고, 정한 값만 싣는다. MCP 안내는 붙지 않는다.
+        assert!(input.get(GENERATION_KEY).is_none(), "{input}");
+        let mut tuned = cfg.clone();
+        tuned.sub_agents[0].server.temperature = 0.9;
+        tuned.sub_agents[0].mcp_bindings = vec![McpBinding { server_name: "tracker".into(), enabled: true, ..Default::default() }];
+        let (mut name, mut call) = ("call_sub_agent".to_string(), json!({ "agent_id": "dev_coder", "objective": "add login" }));
+        route_delegate_call(&tuned, &mut name, &mut call, &repo);
+        assert_eq!(call[GENERATION_KEY], json!({ "temperature": 0.9 }), "{call}");
+        assert!(!call[ROLE_PROMPT_KEY].as_str().unwrap().contains("tracker"), "{call}");
         assert_eq!(route("own_writer", &repo).0, "call_sub_agent", "서버를 따로 지정한 에이전트는 그 서버가 쓰이도록 그대로");
         assert_eq!(route("rev", &repo).0, "call_sub_agent", "읽기 전용 에이전트는 바뀌지 않는다");
         let _ = std::fs::remove_dir_all(&plain);
@@ -6259,6 +6559,87 @@ required_tools:
         assert!(res.error.unwrap().contains("Max Tokens"));
     }
 
+    /// plan/46 K-05: 끝 표시 없이 닫힌 스트림은 성공이 아니다. K-04: 길이 한도에서 끊긴 답은 그렇게 표시한다.
+    #[tokio::test]
+    async fn a_cut_stream_fails_and_a_length_limited_answer_is_marked() {
+        let sse = |lines: &str| (200u16, "text/event-stream", vec![lines.as_bytes().to_vec()]);
+        let cut = sse("data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n");
+        let (base, _) = scripted_server(vec![cut.clone(), cut]).await;
+        let res = run_one(&base, Vec::new()).await;
+        assert!(!res.ok, "{}", res.output);
+
+        let long = sse("data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n");
+        let (base, _) = scripted_server(vec![long]).await;
+        let res = run_one(&base, Vec::new()).await;
+        assert!(res.ok, "{:?}", res.error);
+        assert!(res.output.starts_with("half") && res.output.contains("Max Tokens"), "{}", res.output);
+
+        let json_long = (200u16, "application/json", vec![json!({ "choices": [{ "finish_reason": "length", "message": { "content": "half" } }] }).to_string().into_bytes()]);
+        let (base, _) = scripted_server(vec![json_long]).await;
+        assert!(run_one(&base, Vec::new()).await.output.contains("Max Tokens"));
+
+        let done = sse("data: {\"choices\":[{\"delta\":{\"content\":\"all\"}}]}\n\ndata: [DONE]\n\n");
+        let (base, _) = scripted_server(vec![done]).await;
+        assert_eq!(run_one(&base, Vec::new()).await.output, "all");
+    }
+
+    /// plan/46 K-13·K-15: 못 보내는 그림은 이름을 알리고, 도구 패닉은 그 도구의 오류다.
+    #[test]
+    fn dropped_images_are_named_and_a_panicking_tool_is_an_error() {
+        let ok = png_file();
+        assert!(dropped_images_note(std::slice::from_ref(&ok)).is_none());
+        let note = dropped_images_note(&["no-such-picture.png".to_string()]).unwrap();
+        assert!(note.contains("no-such-picture.png"), "{note}");
+        let note = dropped_images_note(&vec![ok; MAX_SUB_AGENT_IMAGES + 1]).unwrap();
+        assert!(note.contains("pic.png"), "{note}");
+        assert_eq!(catch_sub_tool("grep", || "hit".to_string()), Ok("hit".to_string()));
+        assert_eq!(catch_sub_tool("grep", || panic!("boom")), Err("grep panicked".to_string()));
+    }
+
+    /// plan/46 K-08: 조각마다 이름을 다시 보내는 서버에서 도구 이름이 `globglob` 이 되지 않는다.
+    #[test]
+    fn a_repeated_tool_name_is_not_appended() {
+        let line = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"glob\",\"arguments\":\"\"}}]}}]}\n\n";
+        let (_, calls) = parse_openai_sse_lines(&format!("{line}{line}data: [DONE]\n\n")).unwrap();
+        assert_eq!(calls[0]["function"]["name"], "glob");
+    }
+
+    /// plan/46 K-18: 아무것도 보내지 않는 서버에는 2번 다시 보내고(총 3번), 재시도를 끈 에이전트는 한 번만 보낸다.
+    #[tokio::test]
+    async fn a_silent_server_is_retried_twice() {
+        for (max_retries, sent) in [(1u32, 3usize), (0, 1)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let seen: Arc<std::sync::atomic::AtomicUsize> = Default::default();
+            let seen_c = seen.clone();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((sock, _)) = listener.accept().await {
+                    seen_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    held.push(sock);
+                }
+            });
+            let ws = temp_ws("sub-silent");
+            let mut cfg = AgentsConfig::default();
+            cfg.enabled = true;
+            let mut sub = always_on("s1", ExecutionStage::PreProcess, &base, "m");
+            sub.max_retries = max_retries;
+            sub.server.timeout_sec = 5;
+            let payload = TaskPayload {
+                task_id: "t".into(),
+                stage: "AUTO".into(),
+                objective: "look".into(),
+                context_summary: String::new(),
+                expected_output_format: "text".into(),
+                parent_draft: None,
+                image_paths: Vec::new(),
+            };
+            let res = invoke_sub_agent(&sub, &payload, &cfg, &ws).await;
+            assert!(!res.ok);
+            assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), sent, "max_retries={max_retries}: {:?}", res.error);
+        }
+    }
+
     #[tokio::test]
     async fn attached_images_reach_the_sub_agent_and_a_rejection_is_reported() {
         let (base, seen) = scripted_server(vec![json_reply("saw it")]).await;
@@ -6279,10 +6660,12 @@ required_tools:
         let piece = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}
 
 ".to_vec();
-        let (base, _) = scripted_server(vec![(200, "text/event-stream", vec![piece; 40])]).await;
+        let mut chunks = vec![piece; 40];
+        chunks.push(b"data: [DONE]\n\n".to_vec());
+        let (base, _) = scripted_server(vec![(200, "text/event-stream", chunks)]).await;
         let url = format!("{base}/chat/completions");
         let idle = Duration::from_millis(200);
-        let (text, _) = send_openai_compat_streamed(crate::http_pool::shared_async_client(), &url, None, &json!({}), idle, None).await.unwrap();
+        let (text, _, _) = send_openai_compat_streamed(crate::http_pool::shared_async_client(), &url, None, &json!({}), idle, None).await.unwrap();
         assert_eq!(text.len(), 40);
 
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7534,6 +7917,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
         assert!(res.ok, "{:?}", res.error);
         assert!(res.output.contains("partial answer: pong x4"), "{}", res.output);
         assert!(res.output.contains(&MCP_TOOL_ROUNDS.to_string()), "the limit must be disclosed: {}", res.output);
+        assert!(!res.output.contains("MCP"), "the limit is not an MCP problem: {}", res.output);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), MCP_TOOL_ROUNDS + 1, "tool rounds + one wrap-up");
         let last = seen.last().unwrap();
@@ -7600,6 +7984,86 @@ while ($null -ne ($line = $reader.ReadLine())) {
 
     fn tool_call(index: usize, id: &str, name: &str, args: Value) -> Value {
         json!({ "index": index, "id": id, "type": "function", "function": { "name": name, "arguments": args.to_string() } })
+    }
+
+    #[test]
+    fn tool_rounds_come_from_the_agent_then_the_common_setting_then_the_default() {
+        assert_eq!(sub_agent_tool_rounds(0, 0, true), WORKSPACE_TOOL_ROUNDS);
+        assert_eq!(sub_agent_tool_rounds(0, 0, false), MCP_TOOL_ROUNDS);
+        assert_eq!(sub_agent_tool_rounds(0, 12, true), 12);
+        assert_eq!(sub_agent_tool_rounds(7, 12, true), 7);
+        assert_eq!(sub_agent_tool_rounds(5000, 0, true), MAX_TOOL_ROUNDS_SETTING as usize);
+        // 라운드가 늘면 시간 한도도 늘되 30분을 넘지 않고, 외부 A2A 요청은 그대로다.
+        assert_eq!(sub_agent_loop_deadline_secs(60, 30, true), 900);
+        assert_eq!(sub_agent_loop_deadline_secs(300, 30, true), 900);
+        assert_eq!(sub_agent_loop_deadline_secs(60, 5, true), 300);
+        assert_eq!(sub_agent_loop_deadline_secs(60, 100, true), 1800);
+        assert_eq!(sub_agent_loop_deadline_secs(60, 100, false), 300);
+
+        let old: AgentsConfig = serde_json::from_str(r#"{"sub_agents":[{"id":"s1"}]}"#).unwrap();
+        assert_eq!(old.sub_agents[0].max_tool_rounds, 0, "예전 설정 파일은 기본값");
+        let mut set: AgentsConfig = serde_json::from_str(
+            r#"{"routingPolicy":{"subAgentMaxToolRounds":500},"sub_agents":[{"id":"s1","maxToolRounds":40}]}"#,
+        )
+        .unwrap();
+        normalize_agents_config(&mut set);
+        assert_eq!(set.sub_agents[0].max_tool_rounds, 40);
+        assert_eq!(set.routing_policy.sub_agent_max_tool_rounds, MAX_TOOL_ROUNDS_SETTING);
+    }
+
+    #[test]
+    fn repeat_guard_refuses_only_while_the_earlier_results_are_still_visible() {
+        let args = json!({ "path": "a.txt" });
+        let mut guard = RepeatGuard::default();
+        let mut messages: Vec<Value> = Vec::new();
+        for turn in 0..2 {
+            assert!(guard.admit(0, "read_file", &args, &messages), "turn {turn}");
+            guard.record(0, messages.len());
+            messages.push(json!({ "role": "tool", "content": "body" }));
+        }
+        assert!(!guard.admit(0, "read_file", &args, &messages), "third identical read");
+        assert!(guard.admit(0, "read_file", &json!({ "path": "b.txt" }), &messages), "other arguments");
+        // 결과 하나가 창에 맞춰 지워지면 다시 읽을 수 있다.
+        messages[0]["content"] = json!(crate::sub_agent_tools::COMPACTED_MARK);
+        assert!(guard.admit(1, "read_file", &args, &messages));
+        // 같은 라운드 안에서 결과가 아직 없어도 센다.
+        let mut fresh = RepeatGuard::default();
+        assert!(fresh.admit(0, "glob", &args, &[]));
+        assert!(fresh.admit(1, "glob", &args, &[]));
+        assert!(!fresh.admit(2, "glob", &args, &[]));
+        fresh.reset();
+        assert!(fresh.admit(0, "glob", &args, &[]), "after a write");
+    }
+
+    /// 설정한 라운드에서 멈추고, 같은 읽기의 3번째는 실행하지 않으며, 3라운드 남았을 때 알리고, 한도를 MCP 문제로 적지 않는다.
+    #[tokio::test]
+    async fn a_set_round_limit_stops_the_loop_skips_repeated_reads_and_warns_before_the_end() {
+        let ws = temp_ws("rounds");
+        std::fs::write(ws.join("notes.txt"), "rounds-file-body").unwrap();
+        let read = |i: usize| {
+            sse_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": [
+                tool_call(0, &format!("c{i}"), "read_file", json!({ "path": "notes.txt" }))
+            ] } }] })])
+        };
+        let mut replies: Vec<_> = (0..5).map(read).collect();
+        replies.push(sse_reply(vec![json!({ "choices": [{ "delta": { "content": "partial" } }] })]));
+        let (base, seen) = scripted_server(replies).await;
+        let mut cfg = AgentsConfig::default();
+        cfg.enabled = true;
+        cfg.routing_policy.sub_agent_max_tool_rounds = 9;
+        let mut sub = always_on("looper", ExecutionStage::OnDemand, &base, "m");
+        sub.max_tool_rounds = 5;
+        let res = invoke_sub_agent(&sub, &read_payload("AUTO"), &cfg, &ws).await;
+        assert!(res.ok, "{:?}", res.error);
+        assert!(res.output.ends_with("partial"), "{}", res.output);
+        assert!(res.output.contains('5') && !res.output.contains("MCP"), "{}", res.output);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 6, "five tool rounds + one wrap-up");
+        assert!(!seen[2].contains("was not run again"), "the second identical read still runs");
+        assert!(seen[3].contains("was not run again"), "the third does not: {}", seen[3]);
+        assert!(!seen[1].contains("rounds left"), "no warning yet");
+        assert!(seen[2].contains("3 tool-call rounds left"), "warned with 3 rounds left: {}", seen[2]);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     fn git_repo(label: &str) -> PathBuf {
@@ -7694,8 +8158,9 @@ while ($null -ne ($line = $reader.ReadLine())) {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    /// 매번 다른 위치를 읽는다 — 결과가 남아 있는 같은 읽기의 3번째는 실행되지 않기 때문(`RepeatGuard`).
     fn read_big_turn(i: usize) -> (u16, &'static str, Vec<Vec<u8>>) {
-        sse_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": [tool_call(0, &format!("c{i}"), "read_file", json!({ "path": "big.txt" }))] } }] })])
+        sse_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": [tool_call(0, &format!("c{i}"), "read_file", json!({ "path": "big.txt", "offset": i + 1 }))] } }] })])
     }
 
     /// U-01(plan/38): 도구 루프의 대화가 창을 넘지 않는다 — 작은 창에서 큰 읽기를 반복해도 오래된 결과는 표지로 바뀐다.
@@ -8938,6 +9403,51 @@ while ($null -ne ($line = $reader.ReadLine())) {
         }
     }
 
+    /// 프로필을 고른 하위 에이전트는 실행 때 그 프로필의 주소 · 모델 · 전용 키를 쓴다. 없어진 프로필은 적어 둔 값을 쓰고,
+    /// 다른 서버에는 앱 키를 보내지 않는다.
+    #[test]
+    fn a_sub_agent_with_a_profile_uses_that_profiles_server_model_and_own_key() {
+        let ws = temp_ws("profile-pick");
+        let mut store = crate::config::SecretStore::load(&ws);
+        store.set_profile_api_key("remote", "remote-only-key");
+        store.save(&ws).unwrap();
+        let mut settings = app_settings("http://127.0.0.1:8000/v1", "active-model");
+        settings.api_key = Some("app-key".into());
+        settings.raw = json!({ "activeProfile": "app", "profiles": [
+            { "name": "app", "engine": "openai-compat", "baseUrl": "http://127.0.0.1:8000/v1", "model": "stale-entry-model" },
+            { "name": "remote", "engine": "openai-compat", "baseUrl": "http://10.4.4.4:9000/v1", "model": "remote-model" },
+            { "name": "claude", "engine": "anthropic", "baseUrl": "http://10.5.5.5/v1", "model": "claude-x" },
+            { "name": "local2", "engine": "openai-compat", "baseUrl": "http://127.0.0.1:8000/v1", "model": "second-model" },
+        ] });
+        let mut cfg = AgentsConfig::default();
+        for name in ["remote", "claude", "local2", "gone", "app"] {
+            let mut sub = always_on(name, ExecutionStage::OnDemand, "http://stored:1/v1", "stored-model");
+            sub.server.profile = name.into();
+            cfg.sub_agents.push(sub);
+        }
+        let mut following = sub_inheriting("follows");
+        following.server.profile = "remote".into();
+        cfg.sub_agents.push(following);
+        cfg.apply_runtime_settings(&settings, &ws);
+        let server = |i: usize| &cfg.sub_agents[i].server;
+        let seen = |i: usize| (server(i).base_url.as_str(), server(i).model_id.as_str(), server(i).provider_type.as_str());
+        assert_eq!(seen(0), ("http://10.4.4.4:9000/v1", "remote-model", "openai_compatible"));
+        assert_eq!(server(0).effective_api_key(&ws).as_deref(), Some("remote-only-key"));
+        assert_eq!(seen(1), ("http://10.5.5.5/v1", "claude-x", "anthropic"));
+        assert_eq!(server(1).effective_api_key(&ws), None, "no key of its own, another server: the app key stays home");
+        assert_eq!(seen(2), ("http://127.0.0.1:8000/v1", "second-model", "openai_compatible"));
+        assert_eq!(server(2).effective_api_key(&ws).as_deref(), Some("app-key"));
+        assert_eq!(seen(3), ("http://stored:1/v1", "stored-model", "openai_compatible"), "a removed profile");
+        assert_eq!(seen(4).1, "active-model", "the active profile is what the app uses now, not its stored entry");
+        assert_eq!(server(4).effective_api_key(&ws).as_deref(), Some("app-key"));
+        assert_eq!(seen(5).1, "active-model", "following the main agent wins over a leftover profile name");
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(saved.contains("\"profile\":\"remote\"") && !saved.contains("remote-only-key"), "{saved}");
+        assert!(!serde_json::to_string(&AgentServerConfig::default()).unwrap().contains("profile"), "old files stay as they were");
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(crate::storage::root(&ws));
+    }
+
     #[test]
     fn f08_inherit_main_probe_uses_main_server_or_app_fallback() {
         let mut cfg = AgentsConfig::default();
@@ -8952,13 +9462,13 @@ while ($null -ne ($line = $reader.ReadLine())) {
         settings.base_url = "http://127.0.0.1:8000/v1".into();
         settings.model = "app-model".into();
 
-        let resolved = resolve_server_for_probe(&cfg, false, &sub.server, &settings);
-        assert_eq!(resolved.base_url, "http://127.0.0.1:9001/v1");
-        assert_eq!(resolved.model_id, "main-custom");
+        let resolved = resolve_server_for_probe(&cfg, false, &sub.server, &settings, Path::new("."));
+        assert_eq!(resolved.base_url, "http://127.0.0.1:8000/v1", "the main agent is always the active profile");
+        assert_eq!(resolved.model_id, "app-model");
 
-        // 메인이 비어 있으면 앱 서버로 폴백한다.
+        // 메인이 비어 있어도 같다.
         cfg.main_agent.server.base_url.clear();
-        let resolved2 = resolve_server_for_probe(&cfg, false, &sub.server, &settings);
+        let resolved2 = resolve_server_for_probe(&cfg, false, &sub.server, &settings, Path::new("."));
         assert_eq!(resolved2.base_url, "http://127.0.0.1:8000/v1");
     }
 
@@ -9191,11 +9701,11 @@ mod plan32_tests {
         let mut server = AgentServerConfig::default();
         server.base_url = "http://127.0.0.1:8000/v1".into();
         server.api_key_ref = String::new();
-        let probe = resolve_server_for_probe(&cfg, false, &server, &settings);
+        let probe = resolve_server_for_probe(&cfg, false, &server, &settings, Path::new("."));
         assert_eq!(probe.effective_api_key(std::path::Path::new(".")).as_deref(), Some("app-key"));
         // 다른 서버에는 앱의 키를 보내지 않는다.
         server.base_url = "http://10.9.9.9:8000/v1".into();
-        let other = resolve_server_for_probe(&cfg, false, &server, &settings);
+        let other = resolve_server_for_probe(&cfg, false, &server, &settings, Path::new("."));
         assert_eq!(other.effective_api_key(std::path::Path::new(".")), None);
     }
 }

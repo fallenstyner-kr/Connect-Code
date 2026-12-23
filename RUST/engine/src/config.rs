@@ -605,6 +605,8 @@ pub struct Settings {
     /// 원본 설정 JSON — MCP(`integrations.mcp`)·검증(`verification`) 등 핵심 키 밖 설정을
     /// 모듈이 그대로 읽는다.
     pub raw: serde_json::Value,
+    /// 설정 파일이 있는 폴더 — 프로필 전용 API 키를 나중에 찾을 때 본다(`profile_api_key`).
+    pub secret_config_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Settings {
@@ -633,6 +635,7 @@ impl Default for Settings {
             interactive_control_timeout_ms: 300_000,
             stub_mode: String::new(),
             raw: serde_json::Value::Null,
+            secret_config_dir: None,
         }
     }
 }
@@ -686,6 +689,33 @@ impl FilePinned {
         if let Some(v) = self.max_context_files { s.max_context_files = v; }
     }
 }
+
+/// 설정 파일의 최상위 키 중 코드가 읽는 것. 여기에 없으면 "알 수 없는 설정 키(무시됨)"라고 알린다 —
+/// 읽는 키를 빠뜨리면 맞는 설정을 지우라고 안내하게 되므로 `every_top_key_the_code_reads_is_known` 이 지킨다.
+const KNOWN_TOP_KEYS: &[&str] = &[
+    "engine", "baseUrl", "base_url", "server", "model", "apiKey", "api_key",
+    "permissionMode", "permission_mode", "permissions", "mode",
+    "outputLanguage", "output_language", "language",
+    "requestTimeout", "requestTimeoutMs",
+    "maxIterations", "max_iterations", "temperature", "maxTokens", "max_tokens",
+    "maxContextFiles", "max_context_files", "topP", "top_p", "topK", "top_k",
+    "reasoningEffort", "reasoning_effort", "think", "stubMode", "stub_mode",
+    "generation", "anthropic", "smartRouter", "smartRouting",
+    "runtime", "completionVerification", "ambiguityGate",
+    "contextWindow", "compaction", "contextStore", "toolOutput", "retry",
+    "outputVisibility", "goal", "plan", "planFirst",
+    "backgroundTasks", "parallelAgents", "multiEdit",
+    "integrations", "verification", "profiles", "activeProfile", "activeProfileId",
+    "workspace", "recentWorkspaces",
+    "telemetry", "otel", "mcp", "mcpServers", "plugins", "skills", "hooks", "tools", "lsp",
+    "contextTokens", "grpc", "oauth", "calendar", "telegram", "firecrawl",
+    "memory", "cowork", "secondBrain", "vision", "interactiveControlTimeoutMs",
+    "sessions", "optional", "connectCode", "desktopUi", "promptLibrary",
+    "compatibility", "agents", "brainPath", "logging", "run", "undo", "theme", "ui",
+    // plan_skydive: 데스크톱 제어 설정과, 그 도구가 읽는 이미지 전송 정책.
+    "desktop", "visionInput",
+    "toolSearch", "subagents", "profile",
+];
 
 impl Settings {
     /// 점 표기 경로(예: `"contextWindow.maxTokens"`)로 `self.raw` 안의 값을 조회한다.
@@ -803,29 +833,6 @@ impl Settings {
                     anyhow::anyhow!("설정 파일의 키가 설정 스키마와 맞지 않습니다: {}\n  ({})", path.display(), e)
                 })?;
                 // AGG-003: help 명세("Unread top-level keys are reported on stderr") — 오타 등 알 수 없는 최상위 키 경고.
-                const KNOWN_TOP_KEYS: &[&str] = &[
-                    "engine", "baseUrl", "base_url", "server", "model", "apiKey", "api_key",
-                    "permissionMode", "permission_mode", "permissions", "mode",
-                    "outputLanguage", "output_language", "language",
-                    "requestTimeout", "requestTimeoutMs",
-                    "maxIterations", "max_iterations", "temperature", "maxTokens", "max_tokens",
-                    "maxContextFiles", "max_context_files", "topP", "top_p", "topK", "top_k",
-                    "reasoningEffort", "reasoning_effort", "think", "stubMode", "stub_mode",
-                    "generation", "anthropic", "smartRouter", "smartRouting",
-                    "runtime", "completionVerification", "ambiguityGate",
-                    "contextWindow", "compaction", "contextStore", "toolOutput", "retry",
-                    "outputVisibility", "goal", "plan", "planFirst",
-                    "backgroundTasks", "parallelAgents", "multiEdit",
-                    "integrations", "verification", "profiles", "activeProfile", "activeProfileId",
-                    "workspace", "recentWorkspaces",
-                    "telemetry", "otel", "mcp", "mcpServers", "plugins", "skills", "hooks", "tools", "lsp",
-                    "contextTokens", "grpc", "oauth", "calendar", "telegram", "firecrawl",
-                    "memory", "cowork", "secondBrain", "vision", "interactiveControlTimeoutMs",
-                    "sessions", "optional", "connectCode", "desktopUi", "promptLibrary",
-                    "compatibility", "agents", "brainPath", "logging", "run", "undo", "theme", "ui",
-                    // plan_skydive: 데스크톱 제어 설정과, 그 도구가 읽는 이미지 전송 정책.
-                    "desktop", "visionInput",
-                ];
                 if warn_unknown {
                     if let Some(obj) = json.as_object() {
                         for k in obj.keys() {
@@ -1204,6 +1211,45 @@ impl Settings {
         self.resolve_secret_api_key(&a.config, &a.cwd);
     }
 
+    /// `name` 이 지금 쓰는(활성) 서버 프로필을 가리키는가 — `load` 와 같은 규칙(id·이름·라벨, 없으면 첫 항목).
+    /// 활성 프로필은 저장해 둔 항목이 아니라 지금의 유효 설정(`engine`·`base_url`·`model`)이 정본이다: 화면에서
+    /// 고른 모델은 최상위 키에만 남을 수 있다.
+    pub fn is_active_profile(&self, name: &str) -> bool {
+        let text = |v: &'_ serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        let named = |p: &serde_json::Value, want: &str| ["id", "name", "label"].iter().any(|k| p[*k].as_str() == Some(want));
+        let active = text(&self.raw, "activeProfileId").or_else(|| text(&self.raw, "activeProfile"));
+        match self.raw.get("profiles").and_then(|v| v.as_array()).filter(|list| !list.is_empty()) {
+            Some(list) => active
+                .and_then(|a| list.iter().find(|p| named(p, &a)))
+                .or_else(|| list.first())
+                .is_some_and(|p| named(p, name)),
+            // 프로필 목록이 없으면 화면이 만들어 보이는 항목 하나뿐이다.
+            None => name == active.as_deref().unwrap_or("default"),
+        }
+    }
+
+    /// 프로필 `name` 에 **전용으로** 저장한 API 키(`apiKey:<name>`). 공용 키는 돌려주지 않는다 — 다른 서버로
+    /// 보내지 않기 위해서다. 하위 에이전트가 프로필을 골랐을 때 쓴다.
+    pub fn profile_api_key(&self, name: &str, cwd: &std::path::Path) -> Option<String> {
+        if name.trim().is_empty() {
+            return None;
+        }
+        let workspace = self.raw.get("workspace").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+        let mut stores: Vec<SecretStore> = [Some(cwd.to_path_buf()), workspace.map(std::path::PathBuf::from), self.secret_config_dir.clone()]
+            .iter()
+            .flatten()
+            .map(|d| SecretStore::load(d))
+            .collect();
+        // 시험은 데이터 루트가 격리돼 있을 때만 공용 저장소를 본다(`resolve_secret_api_key_with` 와 같은 조건).
+        if !cfg!(test)
+            || std::env::var(crate::session::DATA_DIR_VAR).ok().is_some_and(|v| !v.trim().is_empty())
+        {
+            stores.push(SecretStore::load_shared());
+        }
+        let key = profile_api_key_name(name);
+        stores.iter().find_map(|s| s.get(&key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+    }
+
     /// 설정 파일에 평문 `apiKey` 가 없을 때 `.connect-code/secrets.json`(`SecretStore`)에서 API 키를 찾는다.
     /// 탐색 순서:
     /// 1. CLI `--cwd` 경로
@@ -1224,6 +1270,9 @@ impl Settings {
         cwd: &Option<std::path::PathBuf>,
         include_process_cwd: bool,
     ) {
+        if let Some(parent) = config_file.as_ref().and_then(|c| c.parent()).filter(|p| !p.as_os_str().is_empty()) {
+            self.secret_config_dir = Some(parent.to_path_buf());
+        }
         if self
             .api_key
             .as_deref()
@@ -2684,5 +2733,47 @@ mod plan32_tests {
         assert_eq!(backups(&dir), 2);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ other broken");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod known_keys_tests {
+    use super::KNOWN_TOP_KEYS;
+
+    fn sources(dir: &std::path::Path, out: &mut String) {
+        for entry in std::fs::read_dir(dir).expect("source folder").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push_str(&std::fs::read_to_string(&path).expect("source file"));
+            }
+        }
+    }
+
+    /// 코드가 설정에서 읽는 최상위 키는 모두 경고 대상에서 빠져 있어야 한다.
+    #[test]
+    fn every_top_key_the_code_reads_is_known() {
+        let mut code = String::new();
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut code);
+        let read = regex::Regex::new(
+            r#"\braw(?:_(?:get|bool|u64|f64|str)\(\s*"|\s*\.\s*get\(\s*"|\s*\.\s*pointer\(\s*"/|\[")([A-Za-z_]+)"#,
+        )
+        .expect("pattern");
+        // 설정 파일이 아니라 A2A 카드 원문에서 읽는 키.
+        const NOT_SETTINGS: &[&str] =
+            &["defaultInputModes", "supportedInterfaces", "preferredTransport", "protocolVersion", "url"];
+        let mut seen = 0;
+        let mut missing = std::collections::BTreeSet::new();
+        for found in read.captures_iter(&code) {
+            seen += 1;
+            let key = found.get(1).expect("key").as_str();
+            if !KNOWN_TOP_KEYS.contains(&key) && !NOT_SETTINGS.contains(&key) {
+                missing.insert(key.to_string());
+            }
+        }
+        assert!(seen > 50, "the scan no longer finds the setting reads ({seen})");
+        assert!(missing.is_empty(), "read but not listed: {missing:?}");
+        assert!(!KNOWN_TOP_KEYS.contains(&"toolSerch"), "a typo stays unknown");
     }
 }

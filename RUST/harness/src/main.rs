@@ -138,6 +138,14 @@ fn exit_code_for(failed: u32) -> i32 {
 /// `--only` 로 직접 고른 시나리오가 질문 설정이 없어 실행될 수 없으면 사유(plan/44 S-01).
 /// 직접 고른 시나리오를 조용히 건너뛰고 "통과"로 끝내면 아무것도 확인하지 않은 채 성공 종료 코드가 나온다.
 fn unrunnable_selection(opts: &Opts) -> Option<String> {
+    // 아무것도 돌지 않는 선택은 확인한 것 없이 "통과"가 된다(plan/46 K-19).
+    let runs_something = |d: &&scenarios::Def| opts.question_config.is_some() || !d.needs_question;
+    if opts.only.is_empty() && !scenarios::select(opts).iter().any(runs_something) {
+        return Some("no scenario would run — --skip leaves nothing that can run with these arguments".to_string());
+    }
+    if !opts.only.is_empty() && scenarios::select(opts).is_empty() {
+        return Some("no scenario would run — --only and --skip cancel each other out".to_string());
+    }
     if opts.only.is_empty() || opts.question_config.is_some() {
         return None;
     }
@@ -545,6 +553,13 @@ mod tests {
         assert!(unrunnable_selection(&base(&["question"], Some("q.json"))).is_none(), "설정이 있으면 통과");
         assert!(unrunnable_selection(&base(&["send"], None)).is_none());
         assert!(unrunnable_selection(&base(&[], None)).is_none(), "기본 실행은 건너뛰고 요약에 보인다");
+        // 고른 것이 하나도 남지 않으면 오류(plan/46 K-19).
+        let mut emptied = base(&["send"], None);
+        emptied.skip = vec!["send".to_string()];
+        assert!(unrunnable_selection(&emptied).is_some());
+        let mut only_question_left = base(&[], None);
+        only_question_left.skip = scenarios::ALL.iter().filter(|d| d.id != "question").map(|d| d.id.to_string()).collect();
+        assert!(unrunnable_selection(&only_question_left).is_some(), "질문 설정 없이는 남은 것이 돌지 않는다");
     }
 
     #[test]

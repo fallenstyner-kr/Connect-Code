@@ -1031,6 +1031,7 @@ async fn ui_agent_manager(args: &args::CliArgs) -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("AgentServerConfig 파싱 실패: {e}"))?;
             // 연결 테스트도 실행과 같은 서버·키를 쓴다 — 주소를 비워 둔 칸(메인 · 서버 상속)은 앱 서버를 따른다.
             if let Some(own) = settings.as_ref() {
+                srv.apply_profile(own, &cwd);
                 srv = srv.with_app_server_if_unset(own, false);
                 srv.inherit_key_from(&own.base_url, own.api_key.as_deref());
             }

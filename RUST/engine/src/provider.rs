@@ -2615,15 +2615,34 @@ fn expand_one_desktop_message(m: Value, anthropic: bool) -> Value {
         _ => {}
     }
     let mut images: Vec<Value> = Vec::new();
+    let mut missing = false;
     for t in texts {
         for id in crate::desktop::image_store::live_ids(t) {
-            if let Some((mime, b64)) = crate::desktop::image_store::get(&id) {
-                images.push(desktop_image_block(mime, &b64, anthropic));
+            match crate::desktop::image_store::get(&id) {
+                Some((mime, b64)) => images.push(desktop_image_block(mime, &b64, anthropic)),
+                None => missing = true,
             }
         }
     }
+    // 보관에서 밀려난 그림 — 표지만 남으면 모델이 본 것처럼 답한다.
+    const GONE: &str = "(An earlier screen image is no longer available. Take a new screenshot before relying on it.)";
     if images.is_empty() {
-        return m;
+        // 실을 그림이 없으면 글의 모양(문자열·배열)은 그대로 두고 안내만 덧붙인다 — 배열을 받지 않는 서버가 있다.
+        let mut out = m.clone();
+        if missing {
+            match &mut out["content"] {
+                Value::String(s) => {
+                    s.push('\n');
+                    s.push_str(GONE);
+                }
+                Value::Array(blocks) => blocks.push(json!({ "type": "text", "text": GONE })),
+                _ => {}
+            }
+        }
+        return out;
+    }
+    if missing {
+        images.push(json!({ "type": "text", "text": GONE }));
     }
     let mut out = m.clone();
     let mut blocks: Vec<Value> = match &m["content"] {
@@ -3210,8 +3229,13 @@ mod tests {
         crate::desktop::image_store::clear_for_test();
         let m = staged_marker("QUJD");
         crate::desktop::image_store::clear_for_test();
-        let msgs = vec![json!({ "role": "user", "content": m })];
-        assert_eq!(expand_desktop_images(msgs.clone(), false), msgs);
+        let msgs = vec![json!({ "role": "user", "content": m.clone() })];
+        for anthropic in [false, true] {
+            let out = expand_desktop_images(msgs.clone(), anthropic);
+            // 글자 메시지 그대로이고, 그림이 없다는 안내만 뒤에 붙는다.
+            let text = out[0]["content"].as_str().expect("stays a string");
+            assert!(text.starts_with(&m) && text.contains("no longer available"), "{text}");
+        }
     }
 
     #[test]

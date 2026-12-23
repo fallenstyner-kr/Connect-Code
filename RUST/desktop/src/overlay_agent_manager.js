@@ -82,6 +82,7 @@
     config: null,
     availableSkills: [],
     appServer: null,
+    profiles: [],
     availableMcpServers: [],
     loadWarning: null,
     localA2aServer: null,
@@ -104,6 +105,7 @@
     focusSel: false,      // 키보드 이동 뒤 다시 그린 목록에서 선택 카드에 포커스를 돌려준다
     pendingDraft: null,
     reqSeq: 0,
+    saving: null,         // 저장을 보낸 순간의 설정(JSON 글) — 응답 전에는 다시 저장하지 않는다
     latestConnSeq: {},
     latestDiscoverSeq: {},
     latestVerifySeq: {}
@@ -290,6 +292,41 @@
     document.head.appendChild(s);
   }
 
+  // 도구 라운드 칸: 빈 칸 · 0 · 글자는 "정하지 않음"(0).
+  function toolRounds(value) {
+    return Math.max(0, Math.min(100, parseInt(value, 10) || 0));
+  }
+
+  // 메인 에이전트는 항상 앱의 활성 프로필을 쓴다. 하위 에이전트는 메인 · 프로필 · 직접 입력 중 하나다.
+  function findProfile(name) {
+    return (state.profiles || []).filter(function (p) { return p.name === name; })[0] || null;
+  }
+  function appModel() { return (state.appServer && state.appServer.model) || ""; }
+  function appServerText() {
+    var a = state.appServer || {};
+    return [a.model, a.baseUrl].filter(Boolean).join(" · ") || (ko ? "앱 설정의 서버" : "the app's server");
+  }
+  // 프로필은 채팅 서버다 — 이미지 생성 서버 에이전트에는 적용하지 않는다(엔진과 같은 규칙).
+  function isImageServer(server) { return !!server && server.provider_type === "openai_images"; }
+  function shownModel(agent, isMain) {
+    if (isMain) return appModel();
+    var server = agent.server || {};
+    if (server.inherit_main) return appModel();
+    var p = (server.profile && !isImageServer(server)) ? findProfile(server.profile) : null;
+    return (p && p.model) || server.model_id || "";
+  }
+  // 고른 프로필의 연결 정보를 칸에도 적어 둔다 — 프로필이 지워지면 이 값이 쓰인다.
+  function applyProfile(server, name) {
+    if (isImageServer(server)) return;
+    server.profile = name || "";
+    var p = name ? findProfile(name) : null;
+    if (!p) return;
+    server.provider_type = p.engine === "anthropic" ? "anthropic" : "openai_compatible";
+    if (p.baseUrl) server.base_url = p.baseUrl;
+    if (p.model) server.model_id = p.model;
+    server.api_key_ref = "";
+  }
+
   function getSelectedAgent() {
     if (!state.config) return null;
     if (state.selectedId === state.config.main_agent.id || state.selectedId === "main_agent") {
@@ -321,7 +358,7 @@
     if (!state.config) return;
     var n = (state.config.sub_agents || []).length + 1;
     var id = "sub_agent_" + Date.now().toString(36).slice(-5);
-    var mainSrv = state.config.main_agent && state.config.main_agent.server ? state.config.main_agent.server : {};
+    var app = state.appServer || {};
     var sub = {
       id: id,
       name: (ko ? "서브 에이전트 " : "Sub-Agent ") + n,
@@ -330,10 +367,10 @@
       execution_mode: "AUTO",
       execution_stage: "PARALLEL",
       server: {
-        provider_type: mainSrv.provider_type || "openai_compatible",
-        base_url: mainSrv.base_url || "http://127.0.0.1:8000/v1",
+        provider_type: app.provider || "openai_compatible",
+        base_url: app.baseUrl || "http://127.0.0.1:8000/v1",
         api_key_ref: "",
-        model_id: mainSrv.model_id || "",
+        model_id: app.model || "",
         temperature: 0.2,
         top_p: 0.9,
         top_k: 0,
@@ -485,7 +522,7 @@
       '" stroke="' + mainRing + '" stroke-width="' + (mainSelected ? "2.4" : "1.5") + '"/>' +
       '<circle cx="' + (mainX - 96) + '" cy="' + (mainY - 8) + '" r="5" fill="' + mainRing + '"/>' +
       '<text x="' + (mainX - 84) + '" y="' + (mainY - 4) + '" fill="currentColor" font-size="12" font-weight="700">' + esc((main.name || "Main").slice(0, 22)) + '</text>' +
-      '<text x="' + (mainX - 96) + '" y="' + (mainY + 15) + '" fill="' + subTextColor + '" font-size="10">' + esc((main.server && main.server.model_id) || "Default Model") + ' · ' + esc(mainSt) + '</text>' +
+      '<text x="' + (mainX - 96) + '" y="' + (mainY + 15) + '" fill="' + subTextColor + '" font-size="10">' + esc(shownModel(main, true) || "Default Model") + ' · ' + esc(mainSt) + '</text>' +
       '</g>'
     );
 
@@ -527,7 +564,7 @@
           '" stroke="' + stColor + '" stroke-width="' + (isSel ? "2.4" : "1.5") + '"/>' +
           '<circle cx="' + (nx - 76) + '" cy="' + (ny - 8) + '" r="4.5" fill="' + stColor + '"/>' +
           '<text x="' + (nx - 66) + '" y="' + (ny - 4) + '" fill="currentColor" font-size="11.5" font-weight="700">' + esc((sub.name || sub.id).slice(0, 18)) + '</text>' +
-          '<text x="' + (nx - 76) + '" y="' + (ny + 14) + '" fill="' + subTextColor + '" font-size="9.5">' + esc(((sub.server && sub.server.model_id) || "model").slice(0, 18)) + ' · ' + esc(stName + stSuffix) + '</text>' +
+          '<text x="' + (nx - 76) + '" y="' + (ny + 14) + '" fill="' + subTextColor + '" font-size="9.5">' + esc((shownModel(sub, false) || "model").slice(0, 18)) + ' · ' + esc(stName + stSuffix) + '</text>' +
           '</g>'
         );
       });
@@ -583,7 +620,7 @@
       '    <span class="cc-am-badge m-main">MAIN</span>' +
       '  </div>' +
       (cfg.main_agent.role ? '<div style="font-size:10.5px;color:#2dd4bf;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(cfg.main_agent.role) + '</div>' : "") +
-      '  <div class="cc-am-card-meta"><span>' + esc((cfg.main_agent.server && cfg.main_agent.server.model_id) || (ko ? "기본 모델" : "Default")) + '</span><span>S:' + mainSkCount + ' · M:' + mainMcpCount + '</span></div>' +
+      '  <div class="cc-am-card-meta"><span>' + esc(shownModel(cfg.main_agent, true) || (ko ? "기본 모델" : "Default")) + '</span><span>S:' + mainSkCount + ' · M:' + mainMcpCount + '</span></div>' +
       '</div>' +
       '<div class="cc-am-div" role="presentation">' + esc(ko ? ("하위 에이전트 (" + cfg.sub_agents.length + ")") : ("Sub-Agents (" + cfg.sub_agents.length + ")")) + '</div>';
 
@@ -598,7 +635,7 @@
       var stageTag = mode === "ALWAYS_ON" ? (" · " + (sub.execution_stage || "PRE_PROCESS").replace("_PROCESS", "")) : "";
       var modelOrEp = (sub.a2a && sub.a2a.transport === "a2a_remote")
         ? (sub.a2a.endpoint_url || "remote-a2a")
-        : ((sub.server && sub.server.inherit_main) ? (ko ? "메인 서버" : "main server") : ((sub.server && sub.server.model_id) || "-"));
+        : ((sub.server && sub.server.inherit_main) ? (ko ? "메인 서버" : "main server") : (shownModel(sub, false) || "-"));
       leftHtml +=
         '<div class="cc-am-card' + (state.selectedId === sub.id ? " is-sel" : "") + (mode === "DISABLED" ? " is-disabled" : "") + '" data-select-id="' + esc(sub.id) + '" role="option" tabindex="' + (state.selectedId === sub.id ? "0" : "-1") + '" aria-selected="' + (state.selectedId === sub.id ? "true" : "false") + '">' +
         '  <div class="cc-am-card-top">' +
@@ -641,33 +678,54 @@
 
       // 하위 에이전트는 기본으로 메인 에이전트와 같은 서버를 쓴다. 체크를 끄면 아래 연결 칸으로 따로 지정한다.
       var inherit = !isMain && srv.inherit_main === true && srv.provider_type !== "openai_images";
-      var mainSrvInfo = (state.config.main_agent && state.config.main_agent.server) || {};
-      var mainSrvText = (mainSrvInfo.base_url ? mainSrvInfo.base_url : (ko ? "앱 설정의 서버" : "the app's server")) +
-        (mainSrvInfo.model_id ? " · " + mainSrvInfo.model_id : "");
       var inheritBox = isMain ? "" :
         '<label class="cc-am-field" style="flex-direction:row;align-items:center;gap:8px;cursor:pointer">' +
         '  <input type="checkbox" id="ccAmInherit"' + (inherit ? " checked" : "") + '/>' +
-        '  <span class="cc-am-label" style="margin:0">' + esc(ko ? "메인 에이전트와 같은 서버 사용" : "Use the main agent's server") + '</span>' +
+        '  <span class="cc-am-label" style="margin:0">' + esc(ko ? "메인 에이전트와 같은 서버 · 모델 사용" : "Use the main agent's server and model") + '</span>' +
         '</label>';
-      var inheritNote = '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:#93c5fd">' +
-        esc((ko ? "메인 에이전트의 서버를 그대로 씁니다: " : "Uses the main agent's server: ") + mainSrvText + (ko ? ". 다른 서버가 필요하면 위 체크를 끄세요. 아래 값(온도·Top P·Top K·최대 토큰·컨텍스트)은 이 에이전트 전용입니다." : ". Uncheck above to pick another server. The values below (temperature, Top P, Top K, max tokens, context) belong to this agent.")) +
-        '</div>';
+      var blueNote = function (text) {
+        return '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:#93c5fd">' + esc(text) + '</div>';
+      };
+      var inheritNote = blueNote((ko ? "메인 에이전트(활성 프로필)의 서버를 그대로 씁니다: " : "Uses the main agent's (active profile's) server: ") + appServerText() +
+        (ko ? ". 다른 모델이 필요하면 위 체크를 끄세요. 아래 값(온도·Top P·Top K·최대 토큰·컨텍스트)은 이 에이전트 전용입니다." : ". Uncheck above to pick another model. The values below (temperature, Top P, Top K, max tokens, context) belong to this agent."));
 
-      // 메인 에이전트의 서버 칸이 비어 있으면 앱 설정의 서버를 따른다(저장 때 앱 기본값 그대로면 비워 둔다).
-      var followsApp = isMain && !String(srv.base_url || "").trim();
-      var appSrv = state.appServer || {};
-      var followNote = !followsApp ? "" :
-        '<div class="cc-am-warn" style="border-color:rgba(59,130,246,.5);background:rgba(59,130,246,.12);color:#93c5fd">' +
-        esc((ko ? "앱 설정의 서버를 따릅니다" : "Follows the app's server") +
-          (appSrv.baseUrl ? ": " + appSrv.baseUrl + (appSrv.model ? " · " + appSrv.model : "") : "") +
-          (ko ? ". 아래 칸을 직접 채우면 그 값으로 고정됩니다." : ". Filling in the fields below pins this agent to that server.")) +
+      // 메인 에이전트: 연결은 고를 수 없다 — 앱의 활성 프로필을 그대로 보여 준다.
+      var mainNote = !isMain ? "" : blueNote(
+        (ko ? "메인 에이전트는 항상 앱의 활성 프로필을 씁니다" : "The main agent always uses the app's active profile") +
+        ((state.appServer && state.appServer.profile) ? " (" + state.appServer.profile + ")" : "") + ": " + appServerText() +
+        (ko ? ". 바꾸려면 설정의 서버 프로필에서 고르세요." : ". Change it in the server profile settings."));
+
+      // 하위 에이전트: 프로필의 모델 중에서 고르거나 직접 적는다.
+      var picked = (!isMain && srv.profile && !isImageServer(srv)) ? findProfile(srv.profile) : null;
+      var profileSelect = (isMain || inherit || isImageServer(srv)) ? "" :
+        '<div class="cc-am-field">' +
+        '  <span class="cc-am-label">' + esc(ko ? "모델 (서버 프로필에서 선택)" : "Model (from a server profile)") + '</span>' +
+        '  <select class="cc-am-select" id="ccAmProfile">' +
+        '    <option value="">' + esc(ko ? "직접 입력" : "Enter manually") + '</option>' +
+        (state.profiles || []).map(function (p) {
+          var label = p.name + " — " + (p.model || (ko ? "모델 없음" : "no model")) + (p.baseUrl ? " · " + p.baseUrl : "");
+          return '<option value="' + esc(p.name) + '"' + (srv.profile === p.name ? " selected" : "") + (p.model ? "" : " disabled") + '>' + esc(label) + '</option>';
+        }).join("") +
+        ((srv.profile && !picked) ? '<option value="' + esc(srv.profile) + '" selected>' + esc((ko ? "없는 프로필: " : "Missing profile: ") + srv.profile) + '</option>' : "") +
+        '  </select>' +
         '</div>';
+      var profileNote = !picked ? "" : blueNote((ko ? "프로필의 값을 실행 때마다 따라갑니다: " : "Follows the profile at run time: ") +
+        [picked.model, picked.baseUrl].filter(Boolean).join(" · ") +
+        (ko ? ". 다른 서버의 프로필은 그 프로필에 저장한 전용 API 키를 씁니다." : ". A profile on another server uses the API key saved for that profile."));
+      var missingNote = (!isMain && !inherit && !isImageServer(srv) && srv.profile && !picked)
+        ? '<div class="cc-am-warn">' + esc(ko ? "고른 프로필이 없어졌습니다. 아래에 저장해 둔 연결 정보를 씁니다." : "The chosen profile no longer exists. The connection fields below are used.") + '</div>'
+        : "";
+      var connectionHidden = isMain || inherit || !!picked;
 
       rightTabBody =
         remoteBanner +
-        followNote +
+        mainNote +
         inheritBox +
-        (inherit ? inheritNote : (
+        (inherit ? inheritNote : "") +
+        profileSelect +
+        profileNote +
+        missingNote +
+        (connectionHidden ? "" : (
         '<div class="cc-am-field">' +
         '  <span class="cc-am-label">' + esc(ko ? "프로바이더 (Provider Type)" : "Provider Type") + '</span>' +
         '  <select class="cc-am-select" id="ccAmProvider">' +
@@ -963,6 +1021,7 @@
           : '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "기본 역할" : "Role") + '</span><input class="cc-am-input" type="text" value="Orchestrator (Main)" disabled/></div>') +
         '</div>' +
         (!isMain ? toolAccessFieldHtml(agent, ko) : "") +
+        (!isMain ? '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "최대 도구 라운드 (1~100, 비우면 공통값)" : "Max tool rounds (1-100, empty = common value)") + '</span><input class="cc-am-input" id="ccAmRounds" type="number" min="1" max="100" placeholder="' + esc(String((cfg.routing_policy || {}).sub_agent_max_tool_rounds || 30)) + '" value="' + esc(agent.max_tool_rounds ? agent.max_tool_rounds : "") + '"/></div>' : "") +
         '<div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "바인딩 스킬이 선언한 도구 (참고용 — 강제되지 않음. 하위 에이전트의 도구는 위의 작업 권한과 MCP 바인딩이 정합니다)" : "Tools declared by bound skills (informational, not enforced — a sub-agent's tools come from the work access above and its MCP bindings)") + '</span>' +
         '<div class="cc-am-test-box">' + esc(reqTools.length ? reqTools.join(", ") : (ko ? "없음 (순수 텍스트/MCP 위임 실행)" : "None (text / bound MCP execution)")) + '</div></div>';
     }
@@ -1031,13 +1090,14 @@
       '      <button type="button" class="cc-am-btn" id="ccAmImportBtn">' + esc(ko ? "불러오기" : "Import") + '</button>' +
       '      <input type="file" id="ccAmImportInput" accept=".json,application/json" style="display:none"/>' +
       '      <button type="button" class="cc-am-btn" id="ccAmExportBtn">' + esc(ko ? "내보내기" : "Export") + '</button>' +
-      '      <button type="button" class="cc-am-btn is-primary" id="ccAmSaveBtn">💾 ' + esc(ko ? "저장" : "Save") + '</button>' +
+      '      <button type="button" class="cc-am-btn is-primary" id="ccAmSaveBtn"' + (state.saving ? " disabled" : "") + '>💾 ' + esc(ko ? "저장" : "Save") + '</button>' +
       '      <button type="button" class="cc-am-btn" id="ccAmCloseBtn" title="ESC">✕</button>' +
       '    </div>' +
       '  </div>' +
       '  <div class="cc-am-policy">' +
       '    <label>' + esc(ko ? "최대 병렬" : "Max Parallel") + ' <input type="number" id="ccAmPolPar" min="1" max="16" value="' + esc(pol.max_parallel_sub_agents || 3) + '"/></label>' +
       '    <label>' + esc(ko ? "기본 타임아웃(초)" : "Default Timeout(s)") + ' <input type="number" id="ccAmPolTo" min="5" max="600" value="' + esc(pol.sub_agent_timeout_sec || 60) + '"/></label>' +
+      '    <label>' + esc(ko ? "도구 라운드" : "Tool rounds") + ' <input type="number" id="ccAmPolRounds" min="1" max="100" placeholder="30" value="' + esc(pol.sub_agent_max_tool_rounds || "") + '" style="width:64px"/></label>' +
       '    <label><input type="checkbox" id="ccAmPolFb"' + (pol.fallback_to_main_on_sub_error !== false ? " checked" : "") + '/> ' + esc(ko ? "서브 오류 시 메인 폴백" : "Fallback to Main") + '</label>' +
       '    <label><input type="checkbox" id="ccAmPolA2aVerify"' + (a2aGlobal.verify_cards_before_dispatch ? " checked" : "") + '/> ' + esc(ko ? "A2A 사전 검증" : "A2A Pre-Verify") + '</label>' +
       '    <label><input type="checkbox" id="ccAmPolLocalSrv"' + (a2aGlobal.local_server_enabled ? " checked" : "") + '/> ' + esc(ko ? "로컬 A2A HTTP 서버 (하위 에이전트 id 로만 호출 가능)" : "Local A2A HTTP Server (sub-agents only, addressed by id)") + '</label>' +
@@ -1170,7 +1230,15 @@
 
     var saveBtn = bd.querySelector("#ccAmSaveBtn");
     if (saveBtn) saveBtn.addEventListener("click", function () {
+      if (state.saving) return;
+      var sent = JSON.stringify(cfg);
+      state.saving = sent;
+      saveBtn.disabled = true;
       postHost({ type: "agentManager:save", config: cfg });
+      // 응답이 끝내 오지 않아도 단추는 다시 눌려야 한다.
+      setTimeout(function () {
+        if (state.saving === sent) { state.saving = null; if (state.open) render(); }
+      }, 15000);
     });
 
     var exportBtn = bd.querySelector("#ccAmExportBtn");
@@ -1215,6 +1283,8 @@
     var pPar = bd.querySelector("#ccAmPolPar");
     var pTo = bd.querySelector("#ccAmPolTo");
     var pFb = bd.querySelector("#ccAmPolFb");
+    var pRounds = bd.querySelector("#ccAmPolRounds");
+    if (pRounds) pRounds.addEventListener("change", function () { cfg.routing_policy = cfg.routing_policy || {}; cfg.routing_policy.sub_agent_max_tool_rounds = toolRounds(pRounds.value); pRounds.value = cfg.routing_policy.sub_agent_max_tool_rounds || ""; state.dirty = true; });
     if (pPar) pPar.addEventListener("change", function () { cfg.routing_policy = cfg.routing_policy || {}; cfg.routing_policy.max_parallel_sub_agents = Math.max(1, Math.min(16, parseInt(pPar.value, 10) || 3)); state.dirty = true; });
     if (pTo) pTo.addEventListener("change", function () { cfg.routing_policy = cfg.routing_policy || {}; cfg.routing_policy.sub_agent_timeout_sec = Math.max(5, Math.min(600, parseInt(pTo.value, 10) || 60)); state.dirty = true; });
     if (pFb) pFb.addEventListener("change", function () { cfg.routing_policy = cfg.routing_policy || {}; cfg.routing_policy.fallback_to_main_on_sub_error = !!pFb.checked; state.dirty = true; });
@@ -1344,12 +1414,24 @@
       // 이미지 생성 서버는 채팅 서버를 따를 수 없다 — 켜도 엔진이 무시하므로 화면에서도 끈 채로 둔다.
       agent.server.inherit_main = inh.checked && agent.server.provider_type !== "openai_images";
       if (!inh.checked) {
-        // 끄는 순간의 메인 서버 값을 시작점으로 채워 둔다 — 빈 주소로 저장되지 않게.
-        var m = (state.config.main_agent && state.config.main_agent.server) || {};
-        ["provider_type", "base_url", "api_key_ref", "model_id"].forEach(function (k) {
-          if (!agent.server[k] && m[k]) agent.server[k] = m[k];
-        });
+        // 끄는 순간에는 메인이 쓰는 활성 프로필을 고른 상태로 시작한다. 프로필 목록에 없으면 앱 서버 값을 채워 둔다.
+        var app = state.appServer || {};
+        if (app.profile && findProfile(app.profile) && findProfile(app.profile).model) {
+          applyProfile(agent.server, app.profile);
+        } else if (!agent.server.base_url) {
+          agent.server.provider_type = app.provider || agent.server.provider_type;
+          agent.server.base_url = app.baseUrl || "";
+          agent.server.model_id = app.model || agent.server.model_id;
+        }
       }
+      state.dirty = true;
+      render();
+    });
+    var profSel = bd.querySelector("#ccAmProfile");
+    if (profSel && !isMain) profSel.addEventListener("change", function () {
+      applyProfile(agent.server, profSel.value);
+      delete state.modelsCache[agent.id];
+      delete state.connTest[agent.id];
       state.dirty = true;
       render();
     });
@@ -1382,15 +1464,24 @@
     }
     // RD5-7(실행 QA 5차 2026-12-03): `parseFloat(...) || 기본값` 은 올바른 값 0 도 거짓으로 보고
     // 기본값(0.2 · 0.9)으로 바꿔 저장했다. 숫자가 아닐 때(NaN)만 기본값을 쓴다.
+    // 메인의 생성 값을 고치면 "따로 정한 값" 표시(서버 주소)를 남긴다 — 연결 자체는 항상 활성 프로필이다.
+    function markMainEdited() {
+      var app = state.appServer;
+      if (!isMain || !app || !app.baseUrl) return;
+      agent.server.provider_type = app.provider || agent.server.provider_type;
+      agent.server.base_url = app.baseUrl;
+      agent.server.model_id = app.model || "";
+      agent.server.api_key_ref = "";
+    }
     function numberOr(raw, fallback) {
       var v = parseFloat(raw);
       return Number.isNaN(v) ? fallback : v;
     }
-    if (temp) temp.addEventListener("change", function () { agent.server.temperature = numberOr(temp.value, 0.2); state.dirty = true; });
-    if (topp) topp.addEventListener("change", function () { agent.server.top_p = numberOr(topp.value, 0.9); state.dirty = true; });
-    if (maxt) maxt.addEventListener("change", function () { agent.server.max_tokens = parseInt(maxt.value, 10) || 2048; state.dirty = true; });
-    if (topk) topk.addEventListener("change", function () { agent.server.top_k = Math.max(0, parseInt(topk.value, 10) || 0); state.dirty = true; });
-    if (ctxw) ctxw.addEventListener("change", function () { agent.server.context_window = parseInt(ctxw.value, 10) || 32768; state.dirty = true; });
+    if (temp) temp.addEventListener("change", function () { agent.server.temperature = numberOr(temp.value, 0.2); markMainEdited(); state.dirty = true; });
+    if (topp) topp.addEventListener("change", function () { agent.server.top_p = numberOr(topp.value, 0.9); markMainEdited(); state.dirty = true; });
+    if (maxt) maxt.addEventListener("change", function () { agent.server.max_tokens = parseInt(maxt.value, 10) || 2048; markMainEdited(); state.dirty = true; });
+    if (topk) topk.addEventListener("change", function () { agent.server.top_k = Math.max(0, parseInt(topk.value, 10) || 0); markMainEdited(); state.dirty = true; });
+    if (ctxw) ctxw.addEventListener("change", function () { agent.server.context_window = parseInt(ctxw.value, 10) || 32768; markMainEdited(); state.dirty = true; });
     if (imgsz) imgsz.addEventListener("input", function () { agent.server.image_size = imgsz.value.trim(); state.dirty = true; });
 
     function triggerProbe() {
@@ -1399,24 +1490,14 @@
       state.connTest[agent.id] = { testing: true, seq: seq };
       render();
       var probeServer = agent.server;
-      if (isMain && agent.server && !String(agent.server.base_url || "").trim() && state.appServer) {
-        // 비워 둔 메인 서버는 앱 설정의 서버를 따른다 — 그 서버로 시험한다.
+      var app = state.appServer || {};
+      if (isMain || (agent.server && agent.server.inherit_main === true)) {
+        // 메인과, 메인을 따르는 에이전트는 활성 프로필의 서버로 시험한다.
         probeServer = Object.assign({}, agent.server, {
-          provider_type: state.appServer.provider || agent.server.provider_type,
-          base_url: state.appServer.baseUrl || "",
-          model_id: agent.server.model_id || state.appServer.model || ""
-        });
-      }
-      if (!isMain && agent.server && agent.server.inherit_main === true) {
-        // 메인 서버를 따르는 에이전트는 메인의 연결 정보로 시험한다.
-        var ms = (state.config.main_agent && state.config.main_agent.server) || {};
-        var app = state.appServer || {};
-        var mainPinned = !!String(ms.base_url || "").trim();
-        probeServer = Object.assign({}, agent.server, {
-          provider_type: (mainPinned ? ms.provider_type : app.provider) || ms.provider_type || agent.server.provider_type,
-          base_url: (mainPinned ? ms.base_url : app.baseUrl) || agent.server.base_url,
-          api_key_ref: mainPinned ? (ms.api_key_ref || "") : "",
-          model_id: (mainPinned ? ms.model_id : "") || app.model || agent.server.model_id
+          provider_type: app.provider || agent.server.provider_type,
+          base_url: app.baseUrl || agent.server.base_url,
+          api_key_ref: "",
+          model_id: app.model || agent.server.model_id
         });
       }
       postHost({ type: "agentManager:testConnection", agentId: agent.id, server: probeServer, requestSeq: seq });
@@ -1678,10 +1759,12 @@
     var sysP = bd.querySelector("#ccAmSysPrompt");
     if (sysP) sysP.addEventListener("input", function () { agent.system_prompt = sysP.value; state.dirty = true; });
     var toIn = bd.querySelector("#ccAmTimeout");
-    if (toIn) toIn.addEventListener("change", function () { agent.server.timeout_sec = parseInt(toIn.value, 10) || 60; state.dirty = true; });
+    if (toIn) toIn.addEventListener("change", function () { agent.server.timeout_sec = parseInt(toIn.value, 10) || 60; markMainEdited(); state.dirty = true; });
     var accIn = bd.querySelector("#ccAmToolAccess");
     if (accIn && !isMain) accIn.addEventListener("change", function () { agent.tool_access = accIn.value; state.dirty = true; });
     var retIn = bd.querySelector("#ccAmRetries");
+    var roundsIn = bd.querySelector("#ccAmRounds");
+    if (roundsIn && !isMain) roundsIn.addEventListener("change", function () { agent.max_tool_rounds = toolRounds(roundsIn.value); roundsIn.value = agent.max_tool_rounds || ""; state.dirty = true; });
     if (retIn && !isMain) retIn.addEventListener("change", function () { agent.max_retries = Math.max(0, Math.min(5, parseInt(retIn.value, 10) || 0)); state.dirty = true; });
   }
 
@@ -1862,6 +1945,7 @@
         }
         state.availableSkills = Array.isArray(data.availableSkills) ? data.availableSkills : [];
         state.appServer = data.appServer && typeof data.appServer === "object" ? data.appServer : null;
+        state.profiles = Array.isArray(data.profiles) ? data.profiles : [];
         state.availableMcpServers = Array.isArray(data.availableMcpServers) ? data.availableMcpServers : [];
         state.loadWarning = data.loadWarning || null;
         state.localA2aServer = data.localA2aServer || null;
@@ -1873,13 +1957,18 @@
       render();
     },
     onConfigSaved: function (res) {
+      // 응답을 기다리는 동안 고친 내용이 있으면 화면을 덮지 않는다.
+      var edited = !!state.saving && !!state.config && JSON.stringify(state.config) !== state.saving;
+      state.saving = null;
       if (res && res.ok) {
-        if (res.config) state.config = ensureConfigShape(res.config);
+        if (res.config && !edited) state.config = ensureConfigShape(res.config);
         if (res.agentCards && typeof res.agentCards === "object") state.agentCards = res.agentCards;
         if (res.localA2aServer !== undefined) state.localA2aServer = res.localA2aServer;
         state.loadWarning = null;
-        state.dirty = false;
-        if (!state.config.enabled && (state.config.sub_agents || []).length) {
+        state.dirty = edited;
+        if (edited) {
+          showToast(ko ? "저장했습니다. 저장을 누른 뒤에 고친 내용은 아직 저장되지 않았습니다." : "Saved. Changes made after you pressed Save are not saved yet.", true);
+        } else if (!state.config.enabled && (state.config.sub_agents || []).length) {
           showToast(ko ? "저장했지만 멀티에이전트가 꺼져 있어 하위 에이전트는 실행되지 않습니다. 왼쪽 위 스위치를 켜고 다시 저장하세요." : "Saved, but Multi-Agent is off, so sub-agents will not run. Turn the switch on and save again.", true);
         } else {
           showToast(ko ? "에이전트 · MCP · A2A 설정이 저장되었습니다." : "Agents & A2A configuration saved.", false);
@@ -1927,7 +2016,12 @@
     onSkillImported: function (res) {
       if (res && res.ok && res.skill) {
         state.availableSkills.push(res.skill);
-        var sel = getSelectedAgent();
+        // 가져오기를 누른 에이전트에 붙인다 — 그 사이 다른 에이전트를 골라도 바뀌지 않는다.
+        var target = res.agentId && state.config
+          ? (res.agentId === state.config.main_agent.id ? state.config.main_agent
+            : (state.config.sub_agents || []).find(function (a) { return a.id === res.agentId; }))
+          : null;
+        var sel = res.agentId ? (target ? { agent: target } : null) : getSelectedAgent();
         if (sel) {
           if (!Array.isArray(sel.agent.skills)) sel.agent.skills = [];
           sel.agent.skills.push({

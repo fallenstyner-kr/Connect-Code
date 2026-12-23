@@ -17,7 +17,9 @@ use crate::webview::{self, lock, Cmd, IpcBus};
 mod agents;
 mod basic;
 mod daemon;
+mod delegation;
 mod interactive;
+mod mock;
 
 /// 엔진이 스스로 끝나길 기다리는 시간.
 const RUN_EXIT_WAIT: Duration = Duration::from_secs(15);
@@ -43,6 +45,11 @@ pub const ALL: &[Def] = &[
     def("header", "6 헤더 select", basic::header),
     def("render", "7 렌더 디테일", basic::render),
     def("agents", "10 에이전트 카드", agents::agents),
+    def("sub-agent", "11 하위 에이전트 호출", delegation::sub_agent_call),
+    def("delegate", "12 작업 위임", delegation::delegate_task),
+    def("tool-search", "13 도구 검색", delegation::tool_search),
+    def("tool-limit", "14 도구 호출 한도", delegation::tool_limit),
+    def("profile-model", "15 프로필 모델", delegation::profile_model),
     Def { daemon: true, ..def("daemon-multiturn", "8 데몬 다중 턴", daemon::multiturn) },
     Def { daemon: true, ..def("daemon-steering", "9 데몬 조향", daemon::steering) },
 ];
@@ -222,7 +229,8 @@ pub fn cleanup_run_files(workspace: &str) {
         let is_run_file = (name.starts_with("control-") && (name.ends_with(".json") || name.ends_with(".inbox")))
             || (name.starts_with("session-") && name.ends_with(".json"))
             // 멀티에이전트 시나리오가 만든 별도 데이터 루트.
-            || name == "agents-data";
+            || name == "agents-data"
+            || delegation::is_scenario_data(&name);
         if !is_run_file {
             continue;
         }
@@ -247,10 +255,13 @@ mod tests {
             let Ok(crate::cli::Parsed::Run(o)) = crate::cli::parse(&args, &known) else { panic!("{line}") };
             select(&o).iter().map(|d| d.id).collect::<Vec<_>>()
         };
-        assert_eq!(ids(""), ["send", "permission", "stop", "deny", "question", "header", "render", "agents"]);
-        assert_eq!(ids("--with-daemon").len(), 10);
+        assert_eq!(ids(""), ["send", "permission", "stop", "deny", "question", "header", "render", "agents", "sub-agent", "delegate", "tool-search", "tool-limit", "profile-model"]);
+        assert_eq!(ids("--with-daemon").len(), 15);
         assert_eq!(ids("--only question,header,send"), ["question", "header", "send"]);
         assert_eq!(ids("--only daemon-steering"), ["daemon-steering"]);
-        assert_eq!(ids("--skip send,permission,stop,deny,question"), ["header", "render", "agents"]);
+        assert_eq!(
+            ids("--skip send,permission,stop,deny,question"),
+            ["header", "render", "agents", "sub-agent", "delegate", "tool-search", "tool-limit", "profile-model"]
+        );
     }
 }

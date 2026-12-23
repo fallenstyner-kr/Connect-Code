@@ -5,7 +5,7 @@
 //!
 //! 읽지 않는 것: `ValuePattern`·`TextPattern`(입력 칸의 내용), 비밀번호 칸·입력 칸·콤보·스피너·창 컨트롤 자체.
 use crate::desktop::background::Invoked;
-use crate::desktop::driver::{Control, FieldRef, Point, Rect, Role};
+use crate::desktop::driver::{Control, FieldRead, FieldRef, Point, Rect, Role};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -261,8 +261,12 @@ fn inside(automation: &IUIAutomation, hwnd: isize, p: Point, act: bool, self_pid
     let automation_id = unsafe { hit.element.CurrentAutomationId() }.map(|s| s.to_string()).unwrap_or_default();
     let id = format!("{}:{}:{},{},{},{}:{}", hit.pid, hit.control_type, hit.rect.x, hit.rect.y, hit.rect.width, hit.rect.height, automation_id);
     let center = Point { x: hit.rect.x + hit.rect.width / 2, y: hit.rect.y + hit.rect.height / 2 };
-    let state = state_of_element(&hit.element, hit.role);
-    Some(Inside::Read(Control { id, role: hit.role, name, center, rect: hit.rect, state }))
+    // 켜고 끄는 단추는 스위치다 — 일반 단추로 읽으면 승인 카드가 생략된다(plan/46 K-26).
+    // SAFETY: 유효한 요소의 패턴 조회. 부르지 않는다.
+    let toggles = hit.control_type == BUTTON && unsafe { hit.element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }.is_ok();
+    let role = if toggles { Role::Switch } else { hit.role };
+    let state = state_of_element(&hit.element, role);
+    Some(Inside::Read(Control { id, role, name, center, rect: hit.rect, state }))
 }
 
 /// 누르기 → 켜고 끄기 → 고르기 순으로 있는 패턴 하나만 부른다. 부른 뒤 실패하면 "갔는지 모름"이다.
@@ -375,9 +379,18 @@ pub fn has_password(hwnd: isize, self_pid: u32) -> Option<bool> {
 
 /// 키보드 포커스 칸(이름·종류·내용은 읽지 않는다).
 pub fn focused_field(window_pid: u32) -> Option<FieldRef> {
+    match field_read(window_pid) {
+        FieldRead::Field(field) => Some(field),
+        FieldRead::Absent | FieldRead::Unavailable => None,
+    }
+}
+
+/// 포커스 칸 — 제때 못 읽은 것(`Unavailable`)은 "칸이 없다"가 아니다.
+pub fn field_read(window_pid: u32) -> FieldRead {
     match ask(|reply, ticket| Request::Focus { hwnd_pid: window_pid, reply, _ticket: ticket }) {
-        Read::Got(field) => Some(field),
-        Read::Nothing | Read::Timeout | Read::Busy => None,
+        Read::Got(field) => FieldRead::Field(field),
+        Read::Nothing => FieldRead::Absent,
+        Read::Timeout | Read::Busy => FieldRead::Unavailable,
     }
 }
 

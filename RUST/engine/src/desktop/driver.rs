@@ -124,6 +124,9 @@ impl DesktopDriver for DryRunDriver {
     fn focused_field(&self, window: &WindowRef) -> Option<FieldRef> {
         self.0.focused_field(window)
     }
+    fn field_read(&self, window: &WindowRef) -> FieldRead {
+        self.0.field_read(window)
+    }
     fn control_state(&self, control: &Control, window: &WindowRef) -> Result<Option<bool>, DesktopError> {
         self.0.control_state(control, window)
     }
@@ -225,6 +228,14 @@ pub struct FieldRef {
     pub rect: Rect,
 }
 
+/// 포커스 칸 읽기의 결과 — "칸이 없다"와 "제때 못 읽었다"를 가른다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldRead {
+    Field(FieldRef),
+    Absent,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Button {
     Left,
@@ -293,6 +304,10 @@ pub trait DesktopDriver: Send + Sync {
     fn focused_field(&self, window: &WindowRef) -> Option<FieldRef> {
         let _ = window;
         None
+    }
+    /// `focused_field` 와 같되, 제때 못 읽은 것을 따로 알린다.
+    fn field_read(&self, window: &WindowRef) -> FieldRead {
+        self.focused_field(window).map_or(FieldRead::Absent, FieldRead::Field)
     }
     /// 같은 컨트롤의 지금 상태. 컨트롤을 다시 찾을 수 없으면 `Err(ControlGone)`.
     fn control_state(&self, control: &Control, window: &WindowRef) -> Result<Option<bool>, DesktopError> {

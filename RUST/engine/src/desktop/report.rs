@@ -115,7 +115,17 @@ pub fn result_json_compared(batch: &Batch, report: &RunReport, changed: Option<b
         (None, None) => COMPARE_UNAVAILABLE.to_string(),
     };
     let changed = changed.unwrap_or(false);
-    json!({
+    let detail = match report.partial {
+        Some(p) => format!(
+            "{} Step {} had already typed {} of {} characters before it stopped and they are still there. Look at the field and type only the rest.",
+            detail.replace(&format!("before step {}", p.step), &format!("during step {}", p.step)),
+            p.step,
+            p.sent,
+            p.of
+        ),
+        None => detail,
+    };
+    let mut out = json!({
         "ok": report.stopped.is_none(),
         "ran": report.ran,
         "of": report.of,
@@ -124,7 +134,11 @@ pub fn result_json_compared(batch: &Batch, report: &RunReport, changed: Option<b
         "screenChanged": changed,
         "typed": typed_lengths(batch, typed_from, report.ran),
         "notes": report.notes,
-    })
+    });
+    if let Some(p) = report.partial {
+        out["partial"] = json!({ "step": p.step, "charsSent": p.sent, "ofChars": p.of });
+    }
+    out
 }
 
 /// 클릭한 컨트롤의 종류·이름 — `desktop.shareControlNames` 가 켜졌을 때만 결과에 싣는다(SEE-7). 실제로 실행한 단계(`ran` 미만)만.
@@ -245,7 +259,7 @@ mod tests {
     #[test]
     fn an_unknown_comparison_is_not_reported_as_no_change() {
         let b = batch(json!({ "steps": [{ "action": "click", "x": 10, "y": 10, "effect": "none" }] }));
-        let done = RunReport { ran: 1, of: 1, stopped: None, notes: vec![] };
+        let done = RunReport { ran: 1, of: 1, stopped: None, notes: vec![], partial: None };
         let v = result_json_compared(&b, &done, None, 0);
         assert_eq!(v["ok"], true);
         assert_eq!(v["screenChanged"], false, "키 타입은 bool 그대로");
@@ -270,13 +284,13 @@ mod tests {
             { "action": "click", "x": 10, "y": 10, "effect": "none" },
             { "action": "type", "text": "abc", "effect": "none" },
         ] }));
-        let report = RunReport { ran: 1, of: 2, stopped: Some(Stop::TargetChanged), notes: vec![] };
+        let report = RunReport { ran: 1, of: 2, stopped: Some(Stop::TargetChanged), notes: vec![], partial: None };
         let v = result_json(&b, &report, true, 0);
         assert_eq!(v["ok"], false);
         assert_eq!(v["stopped"], "target-changed");
         assert_eq!(v["ran"], 1);
         assert_eq!(v["typed"], json!([]), "실행하지 않은 type 단계는 적지 않는다");
-        let done = RunReport { ran: 2, of: 2, stopped: None, notes: vec![] };
+        let done = RunReport { ran: 2, of: 2, stopped: None, notes: vec![], partial: None };
         let v = result_json(&b, &done, false, 0);
         assert_eq!(v["ok"], true);
         assert_eq!(v["stopped"], Value::Null);

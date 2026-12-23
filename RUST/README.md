@@ -39,7 +39,7 @@ cargo run -p connect-difftool -- tools/difftool/scenarios/doctor-stub.json tools
 `engine` 의 단위 시험은 병렬 스레드로 돈다. `env_vars` 시험은 프로세스 전역 환경변수를
 만지므로 모듈 안에서 직렬화되어 있다(`ENV_LOCK`) — 시험 순서를 손으로 맞추지 않아도 된다.
 
-## 하네스 실행 (8 시나리오 검증)
+## 하네스 실행 (13 시나리오 검증)
 
 ```powershell
 $ws = "$env:TEMP\harness-ws"
@@ -48,10 +48,10 @@ New-Item -ItemType Directory -Path $ws | Out-Null
 [System.IO.File]::WriteAllText("$ws\config.json", '{"engine":"openai-compat","baseUrl":"stub://default","model":"stub-model","mode":"edit","permissionMode":"workspaceWrite"}')
 [System.IO.File]::WriteAllText("$ws\question-config.json", '{"engine":"openai-compat","baseUrl":"stub://default","model":"stub-model","mode":"edit","permissionMode":"workspaceWrite","stubMode":"ask"}')
 .\target\debug\connect-harness.exe $ws "$ws\config.json" "$ws\question-config.json"
-# 종료 코드 0 = 전부 통과(실패 시 1~100, 시간 초과 124, 입력 오류 2). 질문 시나리오를 빼면 55개 검사(건너뛴 시나리오는 요약에 "건너뜀 N개"로 표시되고, `--only question` 을 설정 없이 주면 입력 오류 2, `--strict-skip` 이면 건너뜀도 실패로 센다).
+# 종료 코드 0 = 전부 통과(실패 시 1~100, 시간 초과 124, 입력 오류 2). 질문 시나리오를 빼면 82개 검사(건너뛴 시나리오는 요약에 "건너뜀 N개"로 표시되고, `--only question` 을 설정 없이 주면 입력 오류 2, `--strict-skip` 이면 건너뜀도 실패로 센다).
 ```
 
-8개 시나리오 · **66개 검사**(질문 설정 없이 55개 · 실측: **66/66 ALL PASS**, `--with-daemon` 80/80, 릴리스 빌드 약 6초(고정 대기를 엔진 출력 반영 신호로 바꾼 뒤; 이전 약 9초)):
+13개 시나리오 · **93개 검사**(질문 설정 없이 82개 · `--with-daemon` 15개 시나리오 107개):
 1. **보내기 버튼** — 입력 → 클릭 → prompt IPC → 엔진 실행
 2. **승인 버튼** — 카드 렌더 → Allow Once 클릭 → permissionDecision → 조종 파일
 3. **중지 버튼** — 새 카드 → 중지 클릭 → stopGeneration → 조종 파일 → 신속 종료
@@ -62,8 +62,13 @@ New-Item -ItemType Directory -Path $ws | Out-Null
    **질문 자유입력 + 카운트다운** · **카드 수 상한(도구 카드 650개 → 활동 카드 ≤500)** ·
    **Allow Always: 비critical 은 뜨고 critical 은 안 뜬다**(원본 규칙)
 7. **에이전트 카드**(plan/44) — 끝 이벤트가 같은 카드를 완료로 바꿈 · 턴 종료·중지가 열린 카드를 닫음 · `stub://` ALWAYS_ON 하위 에이전트(별도 데이터 루트)가 화면에 닿아 완료로 끝남
+8. **하위 에이전트 호출**(plan/46) — 모의 서버 · AUTO `call_sub_agent` 의 답이 메인에 돌아오고 길이 한도로 잘린 답은 표시됨
+9. **작업 위임** — `delegate_task` 의 보고가 메인에 돌아옴(전용 git 저장소)
+10. **도구 검색** — 축약 도구 목록에서 `subagent` 검색으로 `call_sub_agent` 가 열림
+11. **도구 호출 한도** — 정한 라운드에서 멈추고 `[알림]` 으로 알림 · 같은 읽기 반복 거절 · 끝나기 전 안내
+12. **프로필 모델** — 프로필을 고른 하위 에이전트는 그 모델로, 메인 에이전트는 저장된 서버 대신 앱 서버로 요청
 
-질문 시나리오를 빼면 55개 검사. `question-config.json` 을 주면 11개가 추가된다.
+질문 시나리오를 빼면 82개 검사. `question-config.json` 을 주면 11개가 추가된다.
 
 2026-12-10 plan/15 로 하네스 자체의 결함을 고쳤다 — 검사 수는 46 → 58(승인한 도구가 실제로 실행됐는지, 거부한 도구가 실행되지 않았는지, 엔진 종료 코드, critical 카드의 Allow Always 숨김을 실제 카드로 확인).
 - **종료 코드는 실패 검사 수를 따른다**(이전엔 보내기 시나리오의 실패가 코드에 반영되지 않았다). 256건이 0 으로 돌아가지 않는다.

@@ -67,7 +67,12 @@ pub fn capture(pid: u32, start: u64) -> Result<(Frame, Rect), DesktopError> {
     frame.bgra.chunks_exact_mut(4).for_each(|p| p[3] = 255);
     // 뒤에 있는 창부터 — 앞 창이 덮는다.
     for (window, rect) in windows.iter().rev() {
-        let pixels = ffi::print_window(window.hwnd, rect.width, rect.height).map_err(DesktopError::CaptureUnavailable)?;
+        let (hwnd, width, height) = (window.hwnd, rect.width, rect.height);
+        let pixels = crate::desktop::background::bounded_window_call(hwnd, crate::desktop::background::WINDOW_CALL_TIMEOUT, move || {
+            ffi::print_window(hwnd, width, height)
+        })
+        .ok_or_else(|| fail("the target window is not responding"))?
+        .map_err(DesktopError::CaptureUnavailable)?;
         // 그리는 사이에 창이 다른 앱의 것이 됐으면(프레임 재사용) 버린다.
         if owner(window.hwnd, ffi::window_pid(window.hwnd).1).0 != pid || ffi::process_start(pid) != Some(start) {
             return Err(fail("the target window changed owner while it was being read"));

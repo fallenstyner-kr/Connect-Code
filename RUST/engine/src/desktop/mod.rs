@@ -209,9 +209,13 @@ pub fn execution_allowed(s: &crate::config::Settings) -> Result<(), Unavailable>
 
 /// `/status`·`doctor` 한 줄 — `데스크톱 제어: 꺼짐 | 사용 가능 | …`.
 pub fn status_line(s: &crate::config::Settings, effective_window: u32) -> String {
+    let background = DesktopSettings::from_settings(s).execution_mode == ExecutionMode::Background;
     let state = match availability(s, effective_window) {
-        Ok(()) => crate::i18n::tr("사용 가능", "available"),
         Err(why) => why.label(),
+        Ok(()) => match act_availability(s, false, true).err().filter(|_| background) {
+            Some(why) => format!("{} ({})", crate::i18n::tr("백그라운드 모드를 쓸 수 없음", "background mode unavailable"), why.label()),
+            None => crate::i18n::tr("사용 가능", "available"),
+        },
     };
     let dry = DesktopSettings::from_settings(s).execution_mode == ExecutionMode::DryRun;
     let suffix = if dry { " (Dry-run)" } else { "" };
@@ -314,6 +318,10 @@ pub fn definitions(
 
 fn definitions_with(s: &crate::config::Settings, effective_window: u32, mode: crate::tools::VisibilityMode, act: bool) -> Vec<Value> {
     if availability(s, effective_window).is_err() {
+        return Vec::new();
+    }
+    // 백그라운드의 화면 읽기는 `desktop_bind` 로 연결한 앱만 본다 — 연결할 수 없는 실행(계획·읽기 전용·CLI·IDE)에는 내지 않는다.
+    if DesktopSettings::from_settings(s).execution_mode == ExecutionMode::Background && !(act && mode != crate::tools::VisibilityMode::ReadOnly) {
         return Vec::new();
     }
     let mut defs = vec![screenshot_definition(), watch_definition()];
@@ -691,6 +699,20 @@ mod tests {
         assert_eq!(act_availability_with(&s, false, true, false, false), Err(ActUnavailable::NoDesktopHost));
         assert_eq!(act_availability_with(&s, true, true, true, false), Err(ActUnavailable::Terminal));
         assert_eq!(act_availability_with(&s, false, true, true, true), Err(ActUnavailable::Bridge));
+    }
+
+    /// plan/46 K-24: 연결할 수 없는 실행의 백그라운드 모드에는 화면 도구를 내지 않는다.
+    #[test]
+    fn background_mode_offers_nothing_when_an_app_cannot_be_bound() {
+        if !cfg!(windows) {
+            return;
+        }
+        let mut s = enabled_local();
+        s.raw["desktop"]["executionMode"] = json!("background");
+        let names = |mode, act| definitions_with(&s, 200_000, mode, act).iter().map(|d| d["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert!(names(crate::tools::VisibilityMode::ReadOnly, true).is_empty());
+        assert!(names(crate::tools::VisibilityMode::Full, false).is_empty());
+        assert!(names(crate::tools::VisibilityMode::Full, true).contains(&BIND.to_string()));
     }
 
     #[test]
