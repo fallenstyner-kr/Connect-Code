@@ -443,10 +443,16 @@ pub fn activate_window(hwnd: HWND) -> bool {
         // 작업 스레드에는 메시지 큐가 없다 — 없으면 `AttachThreadInput` 이 실패한다.
         let mut msg = HookMsg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt_x: 0, pt_y: 0 };
         PeekMessageW(&mut msg, 0, 0, 0, 0);
+        // 응답 없는 창에는 손대지 않는다 — `BringWindowToTop` 은 그 창의 답을 기다려 돌아오지 않을 수 있다(plan/47 D-07).
+        if IsHungAppWindow(hwnd) != 0 {
+            return false;
+        }
         if SetForegroundWindow(hwnd) == 0 || foreground_root() != Some(hwnd) {
-            let other = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+            let front = GetForegroundWindow();
+            let other = GetWindowThreadProcessId(front, std::ptr::null_mut());
             let own = GetCurrentThreadId();
-            let attached = other != 0 && other != own && AttachThreadInput(own, other, 1) != 0;
+            // 멈춘 앞 창의 입력 큐에도 붙지 않는다.
+            let attached = other != 0 && other != own && IsHungAppWindow(front) == 0 && AttachThreadInput(own, other, 1) != 0;
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
             if attached {

@@ -25,12 +25,18 @@ fn owner(hwnd: isize, pid: u32) -> (u32, isize) {
     (pid, hwnd)
 }
 
+/// 목록·화면에 넣는 창인가. 도구 창은 빼지만 기본 Win32 메뉴(`#32768`)는 도구 창이어도 대상 앱 화면의 일부다
+/// (plan/47 D-06). 제목이 없어 연결 후보에는 들지 않는다. `class` 는 도구 창일 때만 읽는다.
+fn listed(ex_style: u32, class: impl FnOnce() -> String) -> bool {
+    ex_style & WS_EX_TOOLWINDOW == 0 || ex_style & WS_EX_APPWINDOW != 0 || class() == "#32768"
+}
+
 /// 화면에 보이는 앱 창들(앞에서 뒤 순서) — (창, 실제 앱 창, 사각형).
 fn app_windows() -> Vec<(WindowRef, isize, Rect)> {
     ffi::top_level_windows()
         .into_iter()
         .filter(|w| !w.cloaked && w.rect.2 > 0 && w.rect.3 > 0)
-        .filter(|w| w.ex_style & WS_EX_TOOLWINDOW == 0 || w.ex_style & WS_EX_APPWINDOW != 0)
+        .filter(|w| listed(w.ex_style, || ffi::class_name(w.hwnd)))
         .filter_map(|w| {
             let (pid, inner) = owner(w.hwnd, w.pid);
             let window = WindowRef { hwnd: w.hwnd, pid, exe: ffi::process_exe_name(pid).unwrap_or_default(), title: ffi::window_title(w.hwnd) };
@@ -122,4 +128,17 @@ pub fn typing_safe(root: isize) -> bool {
         return ffi::window_style(target, GWL_STYLE) & ES_PASSWORD == 0;
     }
     uia::has_password(root, ffi::current_pid()) == Some(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menus_are_listed_although_they_are_tool_windows() {
+        assert!(listed(0, || unreachable!("보통 창은 클래스를 읽지 않는다")));
+        assert!(listed(WS_EX_TOOLWINDOW, || "#32768".into()));
+        assert!(listed(WS_EX_TOOLWINDOW | WS_EX_APPWINDOW, || "x".into()));
+        assert!(!listed(WS_EX_TOOLWINDOW, || "SysShadow".into()));
+    }
 }

@@ -8228,10 +8228,7 @@ async fn desktop_numbers(
                     let title = crate::desktop::review::visible_title(&shown.window.title);
                     emit_desktop_marks_for(&mut ctx, crate::desktop::numbers::marks(&placed), screen, Some(crate::desktop::numbers::LIFETIME));
                     state.numbers = Some(Shown { at: std::time::Instant::now(), ..shown });
-                    tr(
-                        &format!("‘{title}’ 에 번호 {count}개를 표시했습니다. 20초 안에 /click <번호> 로 고르세요."),
-                        &format!("Showing {count} number(s) on '{title}'. Choose one with /click <number> within 20 seconds."),
-                    )
+                    numbers_shown_message(&title, count)
                 }
                 Ok(Err(why)) | Err(why) => why,
             }
@@ -8278,6 +8275,23 @@ async fn desktop_numbers(
             }
         }
     }
+}
+
+/// `/numbers` 가 번호를 띄운 뒤의 안내. 상한에 닿았으면 일부가 빠졌을 수 있다고 함께 알린다(plan/47 D-08).
+fn numbers_shown_message(title: &str, count: usize) -> String {
+    let max = crate::desktop::numbers::MAX_NUMBERS;
+    let (ko_more, en_more) = if count >= max {
+        (
+            format!(" 번호는 {max}개까지라 일부 컨트롤에는 붙지 않았을 수 있습니다."),
+            format!(" Only {max} numbers can be shown, so some controls may have none."),
+        )
+    } else {
+        Default::default()
+    };
+    crate::i18n::tr(
+        &format!("‘{title}’ 에 번호 {count}개를 표시했습니다. 20초 안에 /click <번호> 로 고르세요.{ko_more}"),
+        &format!("Showing {count} number(s) on '{title}'. Choose one with /click <number> within 20 seconds.{en_more}"),
+    )
 }
 
 /// 끝내지 못한 누르기를 사용자에게 할 말로 — 도구 결과의 영어 설명은 모델용이다.
@@ -8814,7 +8828,7 @@ fn run_background(
         if target.is_some() && driver.window_at(at).map(|w| w.hwnd) != Some(window.hwnd) {
             return report(i, Some(Stop::OffTargetWindow));
         }
-        if step.action == Action::Type && !driver.bg_typing_safe(window) {
+        if background::enters_text(step) && !driver.bg_typing_safe(window) {
             return report(i, Some(Stop::SecretField));
         }
         let messages = background::messages(step, at);
@@ -8888,14 +8902,27 @@ async fn desktop_bg_act(
         }
         Err(why) => return DesktopRun::Done(desktop_act_failure("os-error", why)),
     };
-    if state.force_dry_run || input["dry_run"].as_bool() == Some(true) {
-        return DesktopRun::Done(tools::ToolOutcome::ok(
-            "Dry run: the batch was checked against the bound app and nothing was sent.",
-            json!({ "ok": true, "dryRun": true, "ran": 0, "of": of, "screenChanged": false }),
-        ));
-    }
     let lang = crate::i18n::ui_language();
     let kinds = review::classify_batch(&batch, &binding);
+    if state.force_dry_run || input["dry_run"].as_bool() == Some(true) {
+        if let Some(repeated) = dry_run_repeated(state, input, of) {
+            return repeated;
+        }
+        let mut card = review::build_card(&batch, &kinds, &binding, 0, lang, desk.approval_timeout_ms);
+        // 허용해도 대상 창을 앞으로 가져오지 않는다.
+        card.target_hwnd = None;
+        let binding = Arc::new(binding);
+        let planned = {
+            let (d, b, bind, k, ask) = (driver.clone(), batch.clone(), binding.clone(), kinds.clone(), desk.ask_before);
+            desktop_blocking(move || simulate_background(&*d, &b, &bind, &k, ask)).await
+        };
+        let steps = match planned {
+            Ok(steps) => steps,
+            Err(why) => return DesktopRun::Done(desktop_act_failure("os-error", why)),
+        };
+        // 덧씌움 고리는 그리지 않는다 — 대상 창이 다른 창 뒤에 있을 수 있다.
+        return finish_dry_run(ctx, state, desk, input, card, steps, None).await;
+    }
     let pairs: Vec<_> = batch
         .steps
         .iter()
@@ -9331,15 +9358,9 @@ async fn desktop_dry_run(
 ) -> DesktopRun {
     use crate::desktop::{guard, review, runner};
     let of = batch.steps.len();
-    let failure = |stopped: &str, detail: String| {
-        DesktopRun::Done(tools::ToolOutcome::err(
-            detail.clone(),
-            json!({ "ok": false, "dryRun": true, "ran": 0, "of": of, "stopped": stopped, "detail": detail, "screenChanged": false }),
-        ))
-    };
-    let fingerprint = input["steps"].to_string();
-    if state.last_dry_run.as_deref() == Some(fingerprint.as_str()) {
-        return failure("dry-run-loop", "This exact batch was already dry-run. Do not repeat it; tell the user the plan.".into());
+    let failure = |stopped: &str, detail: String| dry_run_failure(of, stopped, detail);
+    if let Some(repeated) = dry_run_repeated(state, input, of) {
+        return repeated;
     }
     let lang = crate::i18n::ui_language();
     let (b, d, ask) = (batch.clone(), driver.clone(), desk.ask_before);
@@ -9356,22 +9377,75 @@ async fn desktop_dry_run(
         Ok(Err(stopped)) => return failure(stopped.code(), format!("Dry-run: a real run would stop here ({}).", stopped.code())),
         Err(why) => return failure("os-error", why),
     };
-    let would_ask = steps.iter().any(|s| s["needsApproval"] == true);
     let card = review::build_card(&batch, &kinds, &binding, 0, lang, desk.approval_timeout_ms);
+    // 덧씌움 창에 누를 자리를 고리로 보인다(P4-9 미리보기).
+    let mut marks = crate::desktop::marks::of(&batch, &binding.display.grid);
+    marks.extend(steps.iter().filter(|s| s["action"].as_str().is_some_and(|a| a.ends_with("click"))).filter_map(|s| {
+        Some(json!({ "kind": "pointer", "x": s["at"][0].as_i64()?, "y": s["at"][1].as_i64()? }))
+    }));
+    finish_dry_run(ctx, state, desk, input, card, steps, Some((marks, binding.display.grid))).await
+}
+
+fn dry_run_failure(of: usize, stopped: &str, detail: String) -> DesktopRun {
+    DesktopRun::Done(tools::ToolOutcome::err(
+        detail.clone(),
+        json!({ "ok": false, "dryRun": true, "ran": 0, "of": of, "stopped": stopped, "detail": detail, "screenChanged": false }),
+    ))
+}
+
+/// 같은 묶음을 또 Dry-run 하면 멈춘다 — 결과가 달라지지 않는다.
+fn dry_run_repeated(state: &crate::desktop::RunState, input: &Value, of: usize) -> Option<DesktopRun> {
+    let repeated = state.last_dry_run.as_deref() == Some(input["steps"].to_string().as_str());
+    repeated.then(|| dry_run_failure(of, "dry-run-loop", "This exact batch was already dry-run. Do not repeat it; tell the user the plan.".into()))
+}
+
+/// 백그라운드의 Dry-run 단계 목록. 포인터를 옮기지 않고, 대상은 연결한 앱의 창이며, 막히는 사유는 비밀번호 칸이다
+/// (다른 창에 가려졌는지는 `UI Automation` 으로 눌리는지에 달려 있어 미리 말하지 않는다).
+fn simulate_background(
+    driver: &dyn crate::desktop::driver::DesktopDriver,
+    batch: &crate::desktop::contract::Batch,
+    binding: &crate::desktop::guard::Binding,
+    kinds: &[Option<crate::desktop::effect::Kind>],
+    ask: crate::desktop::review::AskBefore,
+) -> Vec<Value> {
+    let mut steps = crate::desktop::runner::simulate(batch, binding, kinds, ask, driver);
+    for (i, (step, shown)) in batch.steps.iter().zip(steps.iter_mut()).enumerate() {
+        let target = binding.targets.iter().find(|t| t.step == i);
+        let window = target.and_then(|t| t.window.as_ref()).or(binding.foreground.as_ref());
+        let secret = crate::desktop::background::enters_text(step) && window.is_some_and(|w| !driver.bg_typing_safe(w));
+        shown["window"] = json!(window.map(|w| w.exe.as_str()));
+        shown["blockedBy"] = json!(secret.then(|| crate::desktop::Stop::SecretField.code()));
+        if let Some(events) = shown["events"].as_array_mut() {
+            events.retain(|e| e["op"] != "mouse_move");
+        }
+    }
+    steps
+}
+
+/// Dry-run 의 뒷부분 — 연습 카드나 미리보기를 내고 결과를 만든다. 일반·백그라운드가 같이 쓴다.
+/// `overlay` 는 화면에 그릴 표시와 그 모니터.
+async fn finish_dry_run(
+    ctx: &mut DesktopCallCtx<'_>,
+    state: &mut crate::desktop::RunState,
+    desk: &crate::desktop::DesktopSettings,
+    input: &Value,
+    card: crate::desktop::review::Card,
+    steps: Vec<Value>,
+    overlay: Option<(Vec<Value>, crate::desktop::driver::Rect)>,
+) -> DesktopRun {
+    use crate::desktop::review;
+    let of = steps.len();
+    let lang = crate::i18n::ui_language();
+    let would_ask = steps.iter().any(|s| s["needsApproval"] == true);
     if desk.dry_run_ask_card && ctx.host_control && !ctx.terminal {
         match ask_input_approval(ctx, card, lang).await {
             CardWait::Aborted => return DesktopRun::Aborted,
             CardWait::Answered(answer) if review::decide(&answer) => {}
-            _ => return failure("denied", "Dry-run: the user did not approve the preview card. Nothing was sent.".into()),
+            _ => return dry_run_failure(of, "denied", "Dry-run: the user did not approve the preview card. Nothing was sent.".into()),
         }
     } else if ctx.host_control && !ctx.terminal {
-        // 덧씌움 창에 누를 자리를 고리로 보인다(P4-9 미리보기).
-        let mut marks = crate::desktop::marks::of(&batch, &binding.display.grid);
-        marks.extend(steps.iter().filter(|s| s["action"].as_str().is_some_and(|a| a.ends_with("click"))).filter_map(|s| {
-            Some(json!({ "kind": "pointer", "x": s["at"][0].as_i64()?, "y": s["at"][1].as_i64()? }))
-        }));
-        if !marks.is_empty() {
-            emit_desktop_marks(ctx, marks, binding.display.grid);
+        if let Some((marks, grid)) = overlay.filter(|(marks, _)| !marks.is_empty()) {
+            emit_desktop_marks(ctx, marks, grid);
         }
         // 화면 전용 미리보기 — 입력할 글이 들어 있으므로 표준 출력이 기록이 되는 터미널·비대화형에는 내지 않는다.
         let mut preview = review::card_event(&card, lang);
@@ -9381,7 +9455,7 @@ async fn desktop_dry_run(
             "wouldNeedApproval": would_ask,
         }));
     }
-    state.last_dry_run = Some(fingerprint);
+    state.last_dry_run = Some(input["steps"].to_string());
     let blocked = steps.iter().find(|s| !s["blockedBy"].is_null()).map(|s| (s["index"].clone(), s["blockedBy"].clone()));
     let mut result = json!({
         "ok": blocked.is_none(),
@@ -9695,8 +9769,13 @@ async fn desktop_act_inner(
                 .flatten()
         }
     };
-    // 다음 묶음이 이 화면을 기준으로 한다.
-    state.seen = frame.as_ref().and_then(|(f, _)| grid.map(|g| (g.rect, f.clone())));
+    // 다음 묶음이 이 화면을 기준으로 한다. 스크린샷 없이 시작하면 `state.grid` 가 비어 있으므로 사각형은 드라이버에서
+    // 읽는다 — 그러지 않으면 결과 이미지를 보내고도 "본 화면과 달라졌는가" 검사가 꺼진다(plan/47 D-02).
+    let shown = {
+        let d = driver.clone();
+        desktop_blocking(move || d.display().ok().map(|display| display.grid)).await.ok().flatten()
+    };
+    state.seen = frame.as_ref().and_then(|(f, _)| shown.map(|rect| (rect, f.clone())));
     let image = match frame {
         Some((frame, masks)) => desktop_blocking(move || desktop_image(frame, &masks, origin, max_edge, quality)).await.ok().flatten(),
         None => None,
@@ -17551,6 +17630,8 @@ mod desktop_tool_tests {
             force_card_id(id);
             // "이번 실행 허용"·"항상 허용" 으로 답해도 이번 묶음 하나만 허용한다.
             crate::control::write_permission_decision(&fx.control_file, id, true, "", true, true).unwrap();
+            // 가짜 드라이버는 호출마다 첫 화면으로 돌아간다 — 이 시험은 카드만 본다.
+            state.seen = None;
             let outcome = done(desktop_act(fx.ctx(true, true), &mut state, &input, true).await);
             assert!(outcome.ok, "{} {}", outcome.message, outcome.result);
         }
@@ -18033,6 +18114,32 @@ mod desktop_tool_tests {
         assert!(outcome.ok, "{} {}", outcome.message, outcome.result);
     }
 
+    #[test]
+    fn the_numbers_notice_says_when_the_limit_was_reached() {
+        let max = crate::desktop::numbers::MAX_NUMBERS;
+        assert!(!numbers_shown_message("t", max - 1).contains(&format!("{max}")));
+        assert!(numbers_shown_message("t", max).matches(&format!("{max}")).count() >= 2);
+    }
+
+    /// plan/47 D-02: 스크린샷 없이 시작해도 결과 화면이 다음 묶음의 기준이 된다.
+    #[tokio::test]
+    async fn the_result_image_of_a_first_action_is_what_the_next_click_is_checked_against() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fx = Fixture::new();
+        let env = ActEnv::new(&mut fx);
+        fx.settings.mode = crate::config::RunMode::Auto;
+        let mut state = crate::desktop::RunState::default();
+        let typed = json!({ "steps": [{ "action": "type", "text": "a", "effect": "none" }] });
+        let first = done(desktop_act(fx.ctx(false, true), &mut state, &typed, true).await);
+        assert!(first.ok && first.images.len() == 1 && state.seen.is_some(), "{} {}", first.message, first.result);
+        // 가짜 드라이버는 만들 때마다 처음 화면이다 — 방금 본 결과 화면과 다르다.
+        let sent = env.input_ops();
+        let click = json!({ "steps": [{ "action": "click", "x": 500, "y": 500, "effect": "none" }] });
+        let second = done(desktop_act(fx.ctx(false, true), &mut state, &click, true).await);
+        assert_eq!(second.result["stopped"], "screen-changed-since-screenshot", "{}", second.result);
+        assert_eq!(env.input_ops(), sent, "클릭은 보내지 않는다");
+    }
+
     // ── 백그라운드 모드(P4-8) ────────────────────────────────────────────
 
     /// 앞에는 다른 앱(`cover` 가 있으면 메모장 왼쪽 위를 덮는다), 대상 메모장에는 버튼 하나.
@@ -18167,6 +18274,18 @@ mod desktop_tool_tests {
         background_screen(&env, 1, true, false);
         let typed = tool(&mut fx, &mut state, "desktop_act", json!({ "steps": [{ "action": "type", "text": "ab", "effect": "none" }] })).await;
         assert_eq!(typed.result["stopped"], "secret-field", "{}", typed.result);
+        // plan/47 D-04: 글자 하나짜리 `press` 로도 넣지 않는다. `enter` 는 제출이라 보낸다.
+        for key in ["a", "1", "space", "."] {
+            let pressed = tool(&mut fx, &mut state, "desktop_act", json!({ "steps": [{ "action": "press", "text": key, "effect": "none" }] })).await;
+            assert_eq!(pressed.result["stopped"], "secret-field", "{key}: {}", pressed.result);
+        }
+        assert!(env.input_ops().is_empty(), "{:?}", env.input_ops());
+        let entered = tool(&mut fx, &mut state, "desktop_act", json!({ "steps": [{ "action": "press", "text": "enter", "effect": "none" }] })).await;
+        assert!(entered.ok, "{} {}", entered.message, entered.result);
+        assert_eq!(env.input_ops(), ["post", "post"]);
+        let mut log = env.script.as_os_str().to_owned();
+        log.push(".calls.jsonl");
+        std::fs::remove_file(PathBuf::from(log)).unwrap();
         // 가려진 지점에는 좌표 메시지를 보내지 않는다.
         background_screen(&env, 1, false, true);
         let covered = tool(&mut fx, &mut state, "desktop_act", button_click("right_click")).await;
@@ -18190,6 +18309,15 @@ mod desktop_tool_tests {
         let outcome = tool(&mut fx, &mut state, "desktop_act", button_click("click")).await;
         assert!(outcome.ok && outcome.result["dryRun"] == true, "{} {}", outcome.message, outcome.result);
         assert!(env.input_ops().is_empty() && !state.session_started);
+        // plan/47 D-03: 단계 목록과 미리보기가 나오고, 같은 묶음을 되풀이하면 멈춘다.
+        let step = &outcome.result["steps"][0];
+        assert_eq!((step["action"].as_str(), step["window"].as_str()), (Some("click"), Some("notepad.exe")), "{}", outcome.result);
+        assert!(!step["events"].to_string().contains("mouse_move"), "{}", outcome.result);
+        assert!(outcome.result["wouldNeedApproval"].is_boolean(), "{}", outcome.result);
+        assert!(fx.events().iter().any(|e| e.contains("desktopDryRunPreview")), "{:?}", fx.events());
+        let again = tool(&mut fx, &mut state, "desktop_act", button_click("click")).await;
+        assert_eq!(again.result["stopped"], "dry-run-loop", "{}", again.result);
+        assert!(env.input_ops().is_empty());
     }
 
     /// D-02: 꺼져 있는(기본) 기능은 모델이 이름을 불러도 실행되지 않는다 — `--yes` 여도 동의 카드·캡처가 없다.

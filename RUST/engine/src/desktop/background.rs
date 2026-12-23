@@ -159,6 +159,19 @@ fn key(vk: u16, extended: bool) -> [BgMsg; 2] {
     [BgMsg::Key { msg: WM_KEYDOWN, vk, extended }, BgMsg::Key { msg: WM_KEYUP, vk, extended }]
 }
 
+/// 이 단계가 대상 칸에 글자를 넣는가 — 비밀번호 칸 거절의 대상이다. 글자 하나짜리 `press` 도 넣는 것이다(plan/47 D-04).
+/// `enter`·`tab`·방향키·지우기는 아니다(입력해 둔 로그인 창을 제출할 수 있어야 한다).
+pub fn enters_text(step: &Step) -> bool {
+    match step.action {
+        Action::Type => true,
+        Action::Press => chord_keys(step.text.as_deref().unwrap_or_default())
+            .and_then(|keys| keys.first().copied())
+            // space · 숫자 · 영문 · `=` `,` `-` `.` `/` · `[` · `]`
+            .is_some_and(|k| matches!(k.vk, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0xBB..=0xBF | 0xDB | 0xDD)),
+        _ => false,
+    }
+}
+
 /// 한 단계를 메시지로. `at` 은 포인터 행동의 화면 좌표(없는 scroll 은 대상 가운데를 넘긴다).
 pub fn messages(step: &Step, at: Point) -> Vec<BgMsg> {
     let mouse = |msg, wparam| BgMsg::Mouse { msg, at, wparam };

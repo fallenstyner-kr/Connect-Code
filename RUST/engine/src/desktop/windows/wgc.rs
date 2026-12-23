@@ -32,6 +32,8 @@ const REPLY: Duration = Duration::from_millis(100);
 const STALE: Duration = Duration::from_secs(2);
 /// 새 세션의 첫 프레임을 기다리는 한도.
 const FIRST_FRAME: Duration = Duration::from_millis(500);
+/// 세션이 열린 동안 이 간격으로 풀을 비운다 — 풀이 차면 새 프레임이 버려져 옛 화면이 "지금"으로 남는다(plan/47 D-01).
+const DRAIN: Duration = Duration::from_millis(15);
 
 enum Request {
     Capture(Rect, SyncSender<Option<Frame>>),
@@ -67,12 +69,17 @@ fn serve(rx: Receiver<Request>) {
         return;
     }
     let mut stream: Option<Stream> = None;
+    let mut asked = Instant::now();
     loop {
-        let request = if stream.is_some() {
-            match rx.recv_timeout(IDLE) {
+        let request = if let Some(open) = stream.as_mut() {
+            match rx.recv_timeout(DRAIN) {
                 Ok(request) => request,
                 Err(RecvTimeoutError::Timeout) => {
-                    stream = None;
+                    if asked.elapsed() >= IDLE {
+                        stream = None;
+                    } else {
+                        open.drain();
+                    }
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -83,6 +90,9 @@ fn serve(rx: Receiver<Request>) {
                 Err(_) => break,
             }
         };
+        if matches!(request, Request::Capture(..)) {
+            asked = Instant::now();
+        }
         match request {
             Request::Close => stream = None,
             Request::Capture(rect, reply) => match stream.as_mut().filter(|s| s.rect == rect) {
@@ -116,10 +126,15 @@ struct Stream {
     staging: Option<ID3D11Texture2D>,
     /// 화면이 그대로면 새 프레임이 오지 않는다 — 마지막 것을 잠깐([`STALE`]) 지금 화면으로 본다.
     last: Option<(Instant, Frame)>,
+    /// 아직 읽지 않은 가장 새 프레임과 그것을 풀에서 꺼낸 때.
+    pending: Option<(Instant, Direct3D11CaptureFrame)>,
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        if let Some((_, frame)) = self.pending.take() {
+            let _ = frame.Close();
+        }
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -160,29 +175,34 @@ impl Stream {
         let (Some(device), Some(context)) = (device, context) else { return Err(fail()) };
         let dxgi: IDXGIDevice = device.cast()?;
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+        // 하나는 `pending` 이 들고 있으므로 빈 칸이 둘 남게 3.
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         // GDI 와 같게 커서는 담지 않는다. 테두리 끄기는 지원하는 Windows 에서만 된다.
         session.SetIsCursorCaptureEnabled(false)?;
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture()?;
-        Ok(Stream { rect, device, context, pool, session, item, staging: None, last: None })
+        Ok(Stream { rect, device, context, pool, session, item, staging: None, last: None, pending: None })
     }
 
-    /// 밀린 프레임은 버리고 가장 새것. 첫 프레임은 잠깐 기다린다.
+    /// 풀에 온 프레임 가운데 가장 새것만 들고 나머지는 돌려준다. 여기서는 CPU 로 읽지 않는다.
+    fn drain(&mut self) {
+        while let Ok(frame) = self.pool.TryGetNextFrame() {
+            if let Some((_, old)) = self.pending.replace((Instant::now(), frame)) {
+                let _ = old.Close();
+            }
+        }
+    }
+
+    /// 가장 새 프레임. 첫 프레임은 잠깐 기다린다.
     fn latest(&mut self) -> windows::core::Result<Option<Frame>> {
         let started = Instant::now();
         loop {
-            let mut newest: Option<Direct3D11CaptureFrame> = None;
-            while let Ok(frame) = self.pool.TryGetNextFrame() {
-                if let Some(old) = newest.replace(frame) {
-                    let _ = old.Close();
-                }
-            }
-            if let Some(frame) = newest {
+            self.drain();
+            if let Some((at, frame)) = self.pending.take() {
                 let read = self.read(&frame);
                 let _ = frame.Close();
-                self.last = Some((Instant::now(), read?));
+                self.last = Some((at, read?));
             }
             // 모니터가 사라지면 크기를 못 읽는다.
             self.item.Size()?;
