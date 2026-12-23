@@ -5905,9 +5905,9 @@ pub fn set_delegate_runner(f: Option<DelegateFn>) {
 // ---------------------------------------------------------------- 헬퍼
 
 /// 셸 명령 하나가 기다리는 최대 시간(초).
-const MAX_BASH_TIMEOUT_SECS: u64 = 600;
+const MAX_BASH_TIMEOUT_SECS: u64 = crate::shell_timeouts::EXTENDED_MAX_SECS;
 
-/// bash timeout — `None` 은 60초, 값은 1~600초로 고정.
+/// bash timeout — `None` 은 60초. 600초를 넘는 값은 시간 초과 뒤 허락받은 명령에만 남는다(`shell_timeouts::admit`).
 pub fn clamp_timeout(v: Option<u64>) -> u64 {
     v.map(|t| t.clamp(1, MAX_BASH_TIMEOUT_SECS)).unwrap_or(60)
 }
@@ -5931,6 +5931,17 @@ pub fn kill_process_tree(pid: u32) {
 
 #[cfg(target_os = "windows")]
 pub(crate) struct ChildJobGuard(isize);
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct JobAccounting {
+    times: [i64; 4],
+    page_faults: u32,
+    total_processes: u32,
+    active_processes: u32,
+    terminated_processes: u32,
+}
 
 #[cfg(target_os = "windows")]
 impl ChildJobGuard {
@@ -6015,36 +6026,34 @@ impl ChildJobGuard {
     }
 
     fn active_processes(&self) -> u32 {
-        /// `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION`.
-        #[repr(C)]
-        #[derive(Default)]
-        struct Accounting {
-            times: [i64; 4],
-            page_faults: u32,
-            total_processes: u32,
-            active_processes: u32,
-            terminated_processes: u32,
-        }
+        self.accounting().map_or(0, |a| a.active_processes)
+    }
+
+    /// 작업에 속한 프로세스(끝난 것 포함)가 쓴 사용자+커널 CPU 시간.
+    fn cpu_time(&self) -> Option<std::time::Duration> {
+        let a = self.accounting()?;
+        // 100ns 단위.
+        Some(std::time::Duration::from_nanos((a.times[0].max(0) as u64).saturating_add(a.times[1].max(0) as u64).saturating_mul(100)))
+    }
+
+    fn accounting(&self) -> Option<JobAccounting> {
+        // `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION`.
         extern "system" {
             fn QueryInformationJobObject(job: isize, class: i32, info: *mut core::ffi::c_void, length: u32, returned: *mut u32) -> i32;
         }
         const BASIC_ACCOUNTING: i32 = 1;
-        let mut info = Accounting::default();
+        let mut info = JobAccounting::default();
         // SAFETY: 살아 있는 작업 핸들과 크기를 적어 넘기는 지역 버퍼.
         let ok = unsafe {
             QueryInformationJobObject(
                 self.0,
                 BASIC_ACCOUNTING,
                 &mut info as *mut _ as *mut core::ffi::c_void,
-                core::mem::size_of::<Accounting>() as u32,
+                core::mem::size_of::<JobAccounting>() as u32,
                 core::ptr::null_mut(),
             )
         };
-        if ok == 0 {
-            0
-        } else {
-            info.active_processes
-        }
+        (ok != 0).then_some(info)
     }
 
     fn terminate(&self) {
@@ -6156,6 +6165,8 @@ pub struct BashStream {
     pub exit_code: i32,
     /// `timeout` 초과로 kill 여부.
     pub timed_out: bool,
+    /// 시간 초과로 끊었을 때 그 직전의 활동.
+    pub activity: Option<crate::shell_timeouts::Activity>,
     /// 사용자/제어 채널 중지 요청으로 kill 여부 (`BUG-001`).
     pub aborted: bool,
     /// 가운데가 잘렸을 때의 전체 출력(stdout·stderr 도착 순서, 최대 8 MiB).
@@ -6486,6 +6497,7 @@ pub fn run_bash_streamed_cancellable_env(
                 stderr: vec![msg],
                 exit_code: -1,
                 timed_out: false,
+                activity: None,
                 aborted: false,
                 full_output: None,
                 background_processes: 0,
@@ -6519,13 +6531,19 @@ pub fn run_bash_streamed_cancellable_env(
         });
     }
     drop(tx);
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let window = crate::shell_timeouts::recent_window(timeout);
+    let mut cpu = crate::shell_timeouts::CpuSampler::new(window, started);
+    let last_output = std::cell::Cell::new(None::<Instant>);
+    let mut activity = None;
     let mut stdout_col = BoundedLineCollector::new();
     let mut stderr_col = BoundedLineCollector::new();
     // 가운데를 버리더라도 다시 실행하지 않고 읽을 수 있게 전체를 따로 모은다.
     let mut full = String::new();
     let mut full_cut = false;
     let mut on_line = |stream: &str, line: &str| {
+        last_output.set(Some(Instant::now()));
         on_line(stream, line);
         if full_cut {
             return;
@@ -6540,6 +6558,16 @@ pub fn run_bash_streamed_cancellable_env(
     let mut status: Option<std::process::ExitStatus> = None;
     let mut last_abort_probe = Instant::now() - Duration::from_millis(100);
 
+    #[cfg(target_os = "windows")]
+    let cpu_now = || job_guard.as_ref().and_then(ChildJobGuard::cpu_time);
+    #[cfg(not(target_os = "windows"))]
+    let cpu_now = || None::<Duration>;
+    // 끊기 직전에 적는다 — 끊은 뒤에는 무엇을 하고 있었는지 알 수 없다.
+    let snapshot = |cpu: &crate::shell_timeouts::CpuSampler| crate::shell_timeouts::Activity {
+        since_output: last_output.get().map(|at| at.elapsed()),
+        recent_cpu: cpu_now().map(|total| cpu.recent(total)),
+        window,
+    };
     let kill_all = |ch: &mut std::process::Child| {
         #[cfg(target_os = "windows")]
         if let Some(ref j) = job_guard {
@@ -6564,8 +6592,14 @@ pub fn run_bash_streamed_cancellable_env(
             kill_all(&mut child);
             break;
         }
+        if cpu.due(Instant::now()) {
+            if let Some(total) = cpu_now() {
+                cpu.push(Instant::now(), total);
+            }
+        }
         if Instant::now() > deadline {
             timed_out = true;
+            activity = Some(snapshot(&cpu));
             kill_all(&mut child);
             break;
         }
@@ -6623,8 +6657,14 @@ pub fn run_bash_streamed_cancellable_env(
                         kill_all(&mut child);
                         break;
                     }
+                    if cpu.due(Instant::now()) {
+                        if let Some(total) = cpu_now() {
+                            cpu.push(Instant::now(), total);
+                        }
+                    }
                     if Instant::now() > deadline {
                         timed_out = true;
+                        activity = Some(snapshot(&cpu));
                         kill_all(&mut child);
                         break;
                     }
@@ -6657,6 +6697,7 @@ pub fn run_bash_streamed_cancellable_env(
         stderr,
         exit_code: code,
         timed_out,
+        activity,
         aborted,
         full_output,
         background_processes,
@@ -6684,7 +6725,25 @@ pub fn run_bash_with_cancel(
         let result = json!({ "command": command, "exitCode": -1, "stdout": "", "stderr": reason, "blocked": true });
         return (ToolOutcome::err(reason, result), false);
     }
-    run_bash_with_cancel_env(command, cwd, timeout, control_file, cancel, &[])
+    let limit = match crate::shell_timeouts::admit(cwd, command, timeout) {
+        Ok(limit) => limit,
+        Err(refusal) => {
+            let reason = crate::shell_timeouts::refusal_text(&refusal);
+            let result = json!({ "command": command, "exitCode": -1, "stdout": "", "stderr": reason, "blocked": true });
+            return (ToolOutcome::err(reason, result), false);
+        }
+    };
+    let (mut outcome, aborted, activity) = run_bash_collected(command, cwd, limit, control_file, cancel, &[]);
+    if let Some(activity) = activity {
+        let verdict = crate::shell_timeouts::judge(&activity);
+        let (advice, report) = crate::shell_timeouts::timed_out(cwd, command, limit, verdict);
+        outcome.result["note"] = json!(crate::shell_timeouts::advice_text(advice, report));
+        outcome.result["secondsSinceLastOutput"] = json!(activity.since_output.map(|d| d.as_secs()));
+        outcome.result["recentCpuSeconds"] = json!(activity.recent_cpu.map(|d| (d.as_secs_f64() * 10.0).round() / 10.0));
+    } else if !aborted {
+        crate::shell_timeouts::finished(cwd, command);
+    }
+    (outcome, aborted)
 }
 
 /// `run_bash_with_cancel` + 자식 프로세스 환경 변수 (`RC5-1`).
@@ -6696,6 +6755,18 @@ pub fn run_bash_with_cancel_env(
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
     env: &[(String, String)],
 ) -> (ToolOutcome, bool) {
+    let (outcome, aborted, _) = run_bash_collected(command, cwd, timeout, control_file, cancel, env);
+    (outcome, aborted)
+}
+
+fn run_bash_collected(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    control_file: Option<&Path>,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+    env: &[(String, String)],
+) -> (ToolOutcome, bool, Option<crate::shell_timeouts::Activity>) {
     let stream =
         run_bash_streamed_cancellable_env(command, cwd, timeout, control_file, cancel, env, &mut |_, _| {});
     let stdout = stream.stdout.join("\n");
@@ -6733,11 +6804,6 @@ pub fn run_bash_with_cancel_env(
             "이 명령이 뒤에 띄운 프로세스는 호출이 끝나면서 종료했습니다. 오래 걸리는 작업은 백그라운드로 띄우지 말고 timeout(초, 최대 600)을 지정해 끝날 때까지 실행하세요.",
             "Processes this command left running in the background were stopped when the call ended. Do not start long work in the background; run it in the foreground with timeout (seconds, up to 600).",
         ));
-    } else if stream.timed_out && timeout.as_secs() < MAX_BASH_TIMEOUT_SECS {
-        outcome.result["note"] = json!(crate::i18n::tr(
-            "시간 제한을 넘겨 종료했습니다. 더 걸리는 작업은 timeout(초)을 최대 600 까지 지정하세요.",
-            "Stopped at the time limit. For longer work set timeout (seconds) up to 600.",
-        ));
     }
     if let Some(id) = saved {
         outcome.result["fullOutputArtifactId"] = json!(id);
@@ -6747,7 +6813,7 @@ pub fn run_bash_with_cancel_env(
         }
         outcome.result["fullOutputNote"] = json!(note);
     }
-    (outcome, stream.aborted)
+    (outcome, stream.aborted, stream.activity)
 }
 
 /// `cwd` 기준 상대 경로 해석 — 절대 경로는 그대로.
@@ -9012,13 +9078,55 @@ pub(crate) mod tests {
         assert!(slow.result["note"].as_str().is_some_and(|n| n.contains("600")), "{}", slow.result);
     }
 
+    /// 시간 초과 직전의 활동으로 "일하는 중"과 "멈춤"을 가른다 — 실제 셸로 확인한다.
+    #[cfg(windows)]
+    #[test]
+    fn a_timed_out_command_is_judged_by_what_it_was_doing() {
+        use crate::shell_timeouts::{judge, Verdict};
+        let verdict = |command: &str, seconds: u64| {
+            let stream = run_bash_streamed(command, &std::env::temp_dir(), Duration::from_secs(seconds), &mut |_, _| {});
+            assert!(stream.timed_out, "{command}");
+            let activity = stream.activity.expect("시간 초과면 활동을 적는다");
+            (judge(&activity), activity)
+        };
+        let (v, a) = verdict("Start-Sleep -Seconds 60", 10);
+        assert_eq!(v, Verdict::Stalled, "{a:?}");
+        let (v, a) = verdict("while ($true) { 'tick'; Start-Sleep -Milliseconds 200 }", 8);
+        assert_eq!(v, Verdict::Working, "출력이 있다 {a:?}");
+        let (v, a) = verdict("while ($true) { }", 8);
+        assert_eq!(v, Verdict::Working, "출력은 없어도 CPU 를 쓴다 {a:?}");
+    }
+
+    /// 멈춘 명령은 두 번째 시간 초과 뒤 실행 전에 거절하고, 파일을 고치면 다시 실행한다.
+    #[cfg(windows)]
+    #[test]
+    fn a_stuck_command_is_refused_until_files_change() {
+        let dir = std::env::temp_dir().join(format!("connect-shell-timeouts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let command = "Add-Content ran.txt x; Start-Sleep -Seconds 60";
+        let run = || run_bash_with_cancel(command, &dir, Duration::from_secs(10), None, None).0;
+        let ran = || std::fs::read_to_string(dir.join("ran.txt")).unwrap_or_default().lines().count();
+        for round in 1..=2 {
+            let out = run();
+            assert_eq!(out.result["timedOut"], true, "{round} {}", out.result);
+            assert!(out.result["note"].as_str().is_some(), "{}", out.result);
+        }
+        let refused = run();
+        assert_eq!(refused.result["blocked"], true, "{}", refused.result);
+        assert_eq!(ran(), 2, "거절한 호출은 실행하지 않는다");
+        crate::shell_timeouts::files_changed(&dir);
+        assert_eq!(run().result["timedOut"], true);
+        assert_eq!(ran(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn bash_timeout_clamped() {
         assert_eq!(clamp_timeout(None), 60);
         assert_eq!(clamp_timeout(Some(0)), 1);
         assert_eq!(clamp_timeout(Some(5)), 5);
         assert_eq!(clamp_timeout(Some(300)), 300);
-        assert_eq!(clamp_timeout(Some(9999)), 600);
+        assert_eq!(clamp_timeout(Some(9999)), 1200);
     }
 
     #[test]

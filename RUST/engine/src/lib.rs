@@ -72,6 +72,7 @@ pub mod tool_name;
 pub mod permissions;
 mod shell_parse;
 mod self_guard;
+mod shell_timeouts;
 pub mod plan;
 pub mod plugin;
 #[cfg(windows)]

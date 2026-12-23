@@ -681,6 +681,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     crate::session::repair_unanswered_tool_calls(&session_file);
     // 대화 이력 — 세션 파일에서 이 작업공간의 대화를 계속한다.
     let mut history: Vec<Value> = load_history(&session_file);
+    // 셸 시간 초과의 기억은 요청 하나 동안만이다.
+    crate::shell_timeouts::new_run(&cwd);
     // plan_skydive P0: 이전 실행의 스크린샷은 이어 가기 전에 모두 "생략됨"으로 — 화면부터 다시 본다.
     crate::desktop::image_store::retire_older_markers(&mut history, 0);
     // 이전 대화의 화면은 어떤 표지도 가리키지 않는다 — 메모리에서도 내려놓는다.
@@ -4867,6 +4869,9 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 if tc.name == "todo_write" && outcome.ok {
                     latest_todos = tools::todo_items(&input).unwrap_or_default();
                 }
+                if outcome.ok && changes_files(&tc.name) {
+                    crate::shell_timeouts::files_changed(&cwd);
+                }
                 // undo — after 스냅샷 + 즉시 디스크 반영 (BUG-007 · BUG-016 · BUG-015).
                 if is_undo_tracked_tool(&tc.name) && !undo_targets.is_empty() {
                     for p in &undo_targets {
@@ -7416,6 +7421,11 @@ fn is_undo_tracked_tool(name: &str) -> bool {
             | "image_create"
             | "ast_grep_replace"
     )
+}
+
+/// 파일을 바꿨을 수 있는 도구인가 — 시간 초과로 막았던 셸 명령을 다시 실행할 수 있게 한다.
+fn changes_files(name: &str) -> bool {
+    is_undo_tracked_tool(name) || tools::normalize_tool_name(name) == "apply_agent_merge"
 }
 
 fn close_remaining_subagent_cards(
@@ -11253,6 +11263,9 @@ pub async fn run_subagent(
                                 catch_tool_panic(&tc.name, || executor.execute(&tc.name, &tc.input, cwd, settings.permission_mode))
                             }
                         };
+                        if outcome.ok && changes_files(&tc.name) {
+                            crate::shell_timeouts::files_changed(cwd);
+                        }
                         if !*cancel_rx.borrow() {
                             let post_vars = if hooks.has_event(crate::hooks::POST_TOOL_USE) {
                                 json!({ "tool": tc.name, "ok": outcome.ok, "input": tc.input, "tool_response": outcome.result })
