@@ -177,6 +177,9 @@ pub struct FakeScript {
     /// UI Automation 실행이 대상 창을 앞으로 가져오는가(P4-8).
     #[serde(default)]
     pub invoke_takes_focus: bool,
+    /// 이 이름(`role`)의 컨트롤을 누르면 메뉴가 열리고, 다른 컨트롤을 누르면 닫힌다(P4-8).
+    #[serde(default)]
+    pub invoke_opens_menu: bool,
     /// UI Automation 스레드가 앞 요청으로 바빠 누르기를 보내지 못한다(plan/45 F-08).
     #[serde(default)]
     pub invoke_busy: bool,
@@ -271,6 +274,8 @@ struct State {
     field_reads: usize,
     /// open 뒤 앞 창이 바뀌는 시각과 창.
     foreground_override: Option<(u64, isize)>,
+    /// 지금 메뉴가 열려 있는가(`invoke_opens_menu`).
+    menu_open: bool,
     /// 클릭으로 상태가 뒤집힌 컨트롤 id.
     flipped: Vec<String>,
     /// 클릭으로 사라진 컨트롤 id.
@@ -673,12 +678,19 @@ impl DesktopDriver for FakeDriver {
         self.control_at(p, _window)
     }
 
+    fn bg_popups(&self, _pid: u32, _start: u64) -> usize {
+        usize::from(self.st().menu_open)
+    }
+
     fn bg_invoke(&self, window: &WindowRef, p: Point) -> Invoked {
         if self.script.invoke_busy {
             return Invoked::NotSent;
         }
         match self.control_at(p, window) {
             Some(control) => {
+                if self.script.invoke_opens_menu {
+                    self.st().menu_open = control.role == Role::MenuItem;
+                }
                 self.record(FakeCall::Invoke { id: control.id });
                 if self.script.invoke_takes_focus {
                     let mut st = self.st();

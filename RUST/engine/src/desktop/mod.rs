@@ -523,6 +523,24 @@ pub struct RunState {
     pub bound: Option<background::Bound>,
     /// 모델에 마지막으로 보낸 화면(모니터 좌표, 원본 프레임) — 그 뒤 클릭 자리가 달라졌는지 본다(P4-10). 메모리에만.
     pub seen: Option<(driver::Rect, driver::Frame)>,
+    /// 백그라운드(P4-8): 대상 앱의 메뉴·펼침 목록이 열려 있어 앞에 둔 동안, 되돌릴 사용자의 창.
+    pub bg_held: Option<HeldFront>,
+}
+
+/// 메뉴가 닫히거나 실행이 끝나면 되돌릴 창.
+pub struct HeldFront {
+    pub user: driver::WindowRef,
+    /// 대상 앱.
+    pub pid: u32,
+    /// 메뉴를 열기 전의 수 — 이보다 많으면 아직 열려 있다.
+    pub popups: usize,
+    pub driver: std::sync::Arc<dyn driver::DesktopDriver>,
+}
+
+impl std::fmt::Debug for HeldFront {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldFront").field("pid", &self.pid).field("popups", &self.popups).finish()
+    }
 }
 
 /// 사용자가 직접 고른 클릭(P4-2).
@@ -533,6 +551,15 @@ pub struct UserClick {
 }
 
 impl RunState {
+    /// 메뉴 때문에 앞에 둔 앱이 아직 앞이면 사용자의 창으로 되돌린다.
+    pub fn release_front(&mut self) {
+        if let Some(held) = self.bg_held.take() {
+            if held.driver.foreground().is_some_and(|w| w.pid == held.pid) {
+                held.driver.activate(&held.user);
+            }
+        }
+    }
+
     /// 새 지시를 시작한다 — 지시 단위 상태를 지운다.
     pub fn start_prompt(&mut self) {
         self.force_dry_run = false;

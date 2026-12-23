@@ -5631,6 +5631,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         }
     }
     crate::desktop::close_capture();
+    // 메뉴 때문에 앞에 둔 앱이 있으면 사용자의 창을 돌려준다(P4-8).
+    desktop_state.release_front();
     // 화면 제어 표시를 끈다(실행이 어떻게 끝났든 한 번).
     if desktop_state.session_started {
         desktop_state.session_started = false;
@@ -8434,6 +8436,7 @@ async fn desktop_bind(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::R
     }
     let action = input["action"].as_str().unwrap_or_default();
     if action == "unbind" {
+        state.release_front();
         state.bound = None;
         return done(tools::ToolOutcome::ok("Released the bound app.", json!({ "bound": Value::Null })));
     }
@@ -8506,6 +8509,7 @@ async fn desktop_bind(mut ctx: DesktopCallCtx<'_>, state: &mut crate::desktop::R
         }
     }
     state.screen_consented = true;
+    state.release_front();
     state.bound = Some(background::Bound { window: target.window, start: target.start, region: None });
     done(tools::ToolOutcome::ok(format!("Connected to {app}. Take a screenshot to see it."), json!({ "bound": app })))
 }
@@ -8745,6 +8749,7 @@ fn run_background(
     bound: &crate::desktop::background::Bound,
     binding: &crate::desktop::guard::Binding,
     cancel: &dyn Fn() -> bool,
+    held: &mut Option<(crate::desktop::driver::WindowRef, usize)>,
 ) -> crate::desktop::runner::RunReport {
     use crate::desktop::background::{self, BgMsg, Invoked};
     use crate::desktop::contract::Action;
@@ -8752,25 +8757,48 @@ fn run_background(
     let of = batch.steps.len();
     let (pid, start) = (bound.window.pid, bound.start);
     // 사용자가 보던 창. UI Automation 실행처럼 대상 앱이 스스로 앞으로 나오면 되돌린다 — 앞 창을 뺏지 않는 것이 이 모드의 약속이다.
-    let user_front = driver.foreground().filter(|w| w.pid != pid);
+    // 예외: 동작이 메뉴·펼침 목록을 열었으면 앞 창을 바꾸는 순간 닫히므로, 닫힐 때까지 앱을 앞에 둔다(`held`).
+    let front = driver.foreground();
+    if !front.as_ref().is_some_and(|w| w.pid == pid) {
+        *held = None;
+    }
+    let (user_front, open_before) = match held.clone() {
+        Some((user, popups)) => (Some(user), popups),
+        None => {
+            let user = front.filter(|w| w.pid != pid);
+            let popups = if user.is_some() { driver.bg_popups(pid, start) } else { 0 };
+            (user, popups)
+        }
+    };
     let restored = std::cell::Cell::new(false);
-    let give_back = || {
+    let kept = std::cell::Cell::new(false);
+    let mut give_back = || {
         // 앱이 처리할 틈.
         driver.pause(120);
-        if let Some(front) = &user_front {
-            if driver.foreground().is_some_and(|w| w.pid == pid) && driver.activate(front) {
+        let Some(user) = &user_front else { return };
+        kept.set(false);
+        if driver.foreground().is_some_and(|w| w.pid == pid) {
+            // 메뉴는 조금 늦게 나타나고, 닫히는 데도 조금 걸린다.
+            driver.pause(250);
+            if driver.bg_popups(pid, start) > open_before {
+                kept.set(true);
+                restored.set(false);
+            } else if driver.activate(user) {
                 restored.set(true);
             }
         }
+        *held = kept.get().then(|| (user.clone(), open_before));
     };
     // 글자를 치던 중 멈춘 단계에서 이미 보낸 글자 수.
     let typed = std::cell::Cell::new(None);
     let report = |ran: usize, stopped: Option<Stop>| {
-        let notes = restored
-            .get()
-            .then(|| "The app brought itself to the front; the window the user was in was put back.".to_string())
-            .into_iter()
-            .collect();
+        let mut notes = Vec::new();
+        if restored.get() {
+            notes.push("The app brought itself to the front; the window the user was in was put back.".to_string());
+        }
+        if kept.get() {
+            notes.push("A menu or list is open, so the app was left in front (switching back would close it). The user's window is put back when it closes or this run ends.".to_string());
+        }
         let partial = if stopped.is_some() { typed.get() } else { None };
         crate::desktop::runner::RunReport { ran, of, stopped, notes, partial }
     };
@@ -8969,21 +8997,23 @@ async fn desktop_bg_act(
         ctx.renderer.event(&json!({ "type": "desktop-session", "active": true, "background": bound.window.exe }));
     }
     let (max_edge, quality) = (desk.max_image_edge, desk.jpeg_quality);
+    let mut held = state.bg_held.take().map(|h| (h.user, h.popups));
     let worker = {
         let (d, b, t, stop, bus) = (driver.clone(), batch.clone(), bound.clone(), stop.clone(), bus.clone());
         desktop_blocking(move || {
             // 백그라운드에서는 사용자의 키·마우스는 개입이 아니다 — Esc 두 번과 중지만 본다(`busy` 를 켜지 않는다).
             let cancel = || stop.load(Ordering::SeqCst) || bus.killed();
-            let report = run_background(&*d, &b, &t, &binding, &cancel);
+            let report = run_background(&*d, &b, &t, &binding, &cancel, &mut held);
             let after = d.bg_capture(t.window.pid, t.start).ok();
-            (report, after)
+            (report, after, held)
         })
         .await
     };
-    let (mut run, after) = match worker {
+    let (mut run, after, held) = match worker {
         Ok(done) => done,
         Err(why) => return DesktopRun::Done(desktop_act_failure("os-error", why)),
     };
+    state.bg_held = held.map(|(user, popups)| crate::desktop::HeldFront { user, pid: bound.window.pid, popups, driver: driver.clone() });
     if run.stopped == Some(Stop::Cancelled) || bus.killed() {
         return DesktopRun::Aborted;
     }
@@ -18216,6 +18246,41 @@ mod desktop_tool_tests {
         log.push(".calls.jsonl");
         let log = std::fs::read_to_string(PathBuf::from(log)).unwrap();
         assert!(log.contains(r#""op":"activate","hwnd":9"#), "원래 창(9)을 되돌린다: {log}");
+    }
+
+    /// 동작이 메뉴를 열었으면 앞 창을 바로 되돌리지 않고(되돌리면 닫힌다), 닫힌 뒤에 되돌린다.
+    #[test]
+    fn a_menu_the_action_opened_keeps_the_app_in_front_until_it_closes() {
+        use crate::desktop::driver::{DesktopDriver, WindowRef};
+        let script = serde_json::from_str(
+            r#"{"display":{"primary":[0,0,640,320]},"frames":[{"color":[10,10,10]}],
+                "invoke_takes_focus":true,"invoke_opens_menu":true,
+                "windows":[{"hwnd":2,"pid":4242,"exe":"notepad.exe","title":"Untitled","rect":[0,0,640,320],"start":1},
+                           {"hwnd":9,"pid":1,"exe":"other.exe","title":"Other"}],
+                "foreground":[{"at":0,"value":9}],
+                "controls":[{"id":"file","rect":[0,0,80,30],"role":"menu","name":"File"},
+                            {"id":"ok","rect":[100,40,80,30],"role":"button","name":"OK"}]}"#,
+        )
+        .unwrap();
+        let driver = crate::desktop::driver::fake::FakeDriver::new(script);
+        let window = WindowRef { hwnd: 2, pid: 4242, exe: "notepad.exe".into(), title: "Untitled".into() };
+        let region = driver.bg_capture(4242, 1).unwrap().1;
+        let bound = crate::desktop::background::Bound { window, start: 1, region: Some(region) };
+        let mut held = None;
+        let mut click = |x: f64, y: f64| {
+            let batch = crate::desktop::contract::parse(&json!({ "steps": [{ "action": "click", "x": x, "y": y, "effect": "none" }] })).unwrap();
+            let plan = plan_background(&driver, &batch, &bound).unwrap();
+            let report = run_background(&driver, &batch, &bound, &plan.binding, &|| false, &mut held);
+            (report, held.clone(), driver.foreground().map(|w| w.hwnd))
+        };
+        // 메뉴(40,15)를 연다 — 앱이 앞에 남는다.
+        let (opened, kept, front) = click(62.0, 47.0);
+        assert!(opened.stopped.is_none() && opened.notes.join(" ").contains("left in front"), "{:?}", opened.notes);
+        assert_eq!((kept.map(|(w, n)| (w.hwnd, n)), front), (Some((9, 0)), Some(2)));
+        // 항목(140,55)을 눌러 닫는다 — 처음 사용자의 창으로 되돌린다.
+        let (closed, kept, front) = click(219.0, 172.0);
+        assert!(closed.notes.join(" ").contains("put back"), "{:?}", closed.notes);
+        assert_eq!((kept, front), (None, Some(9)));
     }
 
     /// plan/45 F-08: 앞 요청이 끝나지 않아 보내지 않은 것을 "눌렸는지 모름"으로 알리지 않는다.

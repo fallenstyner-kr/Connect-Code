@@ -172,8 +172,9 @@
 - 실제로 에이전트가 따라야 하는 명령만 남긴다.
 - 루트 규칙과 하위 폴더 규칙이 충돌하지 않도록 관리한다.
 
-## 15. Recent Major Changes (최신 2026-12-22, 아래로 갈수록 오래됨)
+## 15. Recent Major Changes (최신 2026-12-23, 아래로 갈수록 오래됨)
 
+- **백그라운드 모드의 메뉴·펼침 목록 (2026-12-23, v1.4.3 위)**: **원래 창 되돌리기의 예외 — 이번 입력이 메뉴·목록을 열었으면 대상 앱을 앞에 둔 채**, 닫히거나 실행이 끝날 때 되돌린다(`RunState.bg_held`·`release_front`). UWP 목록 항목은 UI Automation 으로 누르고 콤보 상자 목록도 캡처한다. VS Code 명령 팔레트·RUN 모드 카드가 끼는 경우는 남은 한계. `RUST/source-revision.md` 참조.
 - **plan2 성능·복원력 묶음 + 템플릿 수정 (2026-12-22, v1.4.3 위)**: 캐시 공유 압축·압축 뒤 상태 복원·턴 결과 합산 예산·재시도 폴백·대체 모델·MCP 병렬 접속·큰 MCP 도구 지연·첨부 이미지 축소·잘린 셸 출력 보관, 템플릿 창의 수정. **동작 변화: `explore` 위임은 읽기 전용.** 만들지 않은 항목(P2-12·19·22·24·35 등)과 이유는 `RUST/source-revision.md`. `RUST/source-revision.md` 참조.
 - **P5 macOS·Linux 드라이버 (2026-12-22, v1.4.3 위)**: `desktop/unix/`(X11·Hyprland·macOS). 설정 `desktop.experimentalUnix`(기본 꺼짐)를 켜야 쓰인다. **실기에서 돌리지 않았고 타입 검사만 했다.** Hyprland 는 비상 정지를 볼 수 없어 읽기 전용. `DesktopDriver` 를 바꾸면 이 구현들은 Windows 빌드에서 일부만 컴파일되니(`mac.rs` 는 전혀) 따로 확인한다. `RUST/source-revision.md` 참조.
 - **P4-10 연속 화면 Phase A 1차 (2026-12-22, v1.4.3 위)**: `desktop_watch`(바뀐 장면 최대 6장) · 화면 기본 형식 **JPEG**(`desktop.imageFormat`·`visionSpeed`) · 입력 뒤 고정 300ms 대신 화면이 가라앉을 때까지 · 모델이 본 화면과 첫 클릭 자리가 다르면 누르지 않음. **연속 화면 표지는 `+` 로 이어 붙어 `keepImages` 에서 한 장으로 센다.** Phase B(실시간 WebSocket)는 붙일 세션이 없어 만들지 않았다. `RUST/source-revision.md` 참조.

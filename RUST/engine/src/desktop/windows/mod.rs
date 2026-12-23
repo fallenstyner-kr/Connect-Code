@@ -138,6 +138,10 @@ impl DesktopDriver for WindowsDriver {
         bg::capture(pid, start)
     }
 
+    fn bg_popups(&self, pid: u32, start: u64) -> usize {
+        bg::popups(pid, start)
+    }
+
     fn bg_control(&self, window: &WindowRef, p: Point) -> Option<Control> {
         uia::control_in(window.hwnd, p, ffi::current_pid())
     }

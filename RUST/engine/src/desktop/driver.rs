@@ -377,6 +377,11 @@ pub trait DesktopDriver: Send + Sync {
         let _ = (window, p);
         Invoked::Unsupported
     }
+    /// 대상 앱에 열려 있는 메뉴·펼침 목록의 수. 앞 창을 바꾸면 닫히므로, 늘었으면 원래 창을 바로 되돌리지 않는다.
+    fn bg_popups(&self, pid: u32, start: u64) -> usize {
+        let _ = (pid, start);
+        0
+    }
     fn bg_post(&self, window: &WindowRef, message: &BgMsg) -> Result<(), DesktopError> {
         let _ = (window, message);
         Err(DesktopError::Unsupported)

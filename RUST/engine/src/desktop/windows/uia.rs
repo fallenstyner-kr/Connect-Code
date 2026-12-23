@@ -14,7 +14,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPRO
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationSelectionItemPattern,
     IUIAutomationInvokePattern, IUIAutomationTogglePattern, TreeScope_Descendants, UIA_InvokePatternId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_ExpandCollapsePatternId, UIA_FrameworkIdPropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
     UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
 };
 
@@ -37,6 +37,10 @@ const MENU_ITEM: i32 = 50011;
 const RADIO_BUTTON: i32 = 50013;
 const TAB_ITEM: i32 = 50019;
 const TEXT: i32 = 50020;
+const LIST_ITEM: i32 = 50007;
+const MENU: i32 = 50009;
+/// 메뉴를 셀 때 훑는 요소 상한.
+const MENU_SCAN: i32 = 20000;
 
 // ─────────────────────────── 순수 규칙 (시험 대상) ───────────────────────────
 
@@ -54,10 +58,15 @@ pub struct Info {
 
 /// 이 요소를 읽어도 되는가 — 되면 그 종류. 입력 칸·콤보·스피너·창은 종류 매핑이 없으므로 자연히 `None` 이다.
 pub fn accept(info: &Info) -> Option<Role> {
-    if info.pid <= 0 || info.pid as u32 == info.self_pid || !info.enabled || info.password || info.offscreen {
+    if !usable(info) {
         return None;
     }
     role_of(info.control_type, info.toggle_available)
+}
+
+/// 자기 창·꺼진 것·비밀번호 칸·화면 밖이 아닌가.
+fn usable(info: &Info) -> bool {
+    info.pid > 0 && info.pid as u32 != info.self_pid && info.enabled && !info.password && !info.offscreen
 }
 
 pub fn role_of(control_type: i32, toggle_available: bool) -> Option<Role> {
@@ -71,6 +80,12 @@ pub fn role_of(control_type: i32, toggle_available: bool) -> Option<Role> {
         MENU_ITEM => Some(Role::MenuItem),
         _ => None,
     }
+}
+
+/// 누를 때만 후보로 넣는 목록 항목인가. XAML(UWP·WinUI) 항목은 창 메시지를 무시해 패턴으로만 눌린다.
+/// 읽기·번호 표시·승인 카드 판정에는 쓰지 않고, 네이티브·웹 목록은 지금처럼 창 메시지를 쓴다.
+pub fn presses_item(control_type: i32, framework: &str, invoke: bool, selection: bool) -> bool {
+    control_type == LIST_ITEM && matches!(framework, "XAML" | "WinUI") && (invoke || selection)
 }
 
 /// 이름이 쓸 만한가 — 공백뿐이거나 96자를 넘으면 읽지 않은 것으로 친다(긴 글은 이름이 아니라 내용일 수 있다).
@@ -107,6 +122,7 @@ enum Request {
     In { hwnd: isize, p: Point, act: bool, self_pid: u32, reply: Sender<Option<Inside>>, _ticket: Ticket },
     Password { hwnd: isize, self_pid: u32, reply: Sender<Option<bool>>, _ticket: Ticket },
     Map { hwnd: isize, self_pid: u32, reply: Sender<Option<Vec<Rect>>>, _ticket: Ticket },
+    Menus { hwnd: isize, reply: Sender<Option<usize>>, _ticket: Ticket },
     ControlAt { x: i32, y: i32, self_pid: u32, reply: Sender<Option<Control>>, _ticket: Ticket },
     Focus { hwnd_pid: u32, reply: Sender<Option<FieldRef>>, _ticket: Ticket },
 }
@@ -176,8 +192,11 @@ fn worker() -> Option<&'static Sender<Request>> {
                         Request::In { hwnd, p, act, self_pid, reply, _ticket } => {
                             let _ = reply.send(inside(&automation, hwnd, p, act, self_pid));
                         }
+                        Request::Menus { hwnd, reply, _ticket } => {
+                            let _ = reply.send(count_menus(&automation, hwnd));
+                        }
                         Request::Password { hwnd, self_pid, reply, _ticket } => {
-                            let found = scan(&automation, hwnd, self_pid).map(|s| s.password);
+                            let found = scan(&automation, hwnd, self_pid, false).map(|s| s.password);
                             let _ = reply.send(found);
                         }
                         Request::Map { hwnd, self_pid, reply, _ticket } => {
@@ -237,7 +256,7 @@ pub fn controls_in(hwnd: isize, self_pid: u32) -> Option<Vec<Rect>> {
 }
 
 fn read_map(automation: &IUIAutomation, hwnd: isize, self_pid: u32) -> Option<Vec<Rect>> {
-    Some(scan(automation, hwnd, self_pid)?.found.into_iter().map(|f| f.rect).collect())
+    Some(scan(automation, hwnd, self_pid, false)?.found.into_iter().map(|f| f.rect).collect())
 }
 
 /// 창 안의 요소 하나를 읽거나 실행한 결과.
@@ -246,16 +265,36 @@ pub enum Inside {
     Acted(Invoked),
 }
 
+/// 화면에 보이는 메뉴(UI Automation `Menu`)의 수 — 메뉴 막대는 `MenuBar` 라 세지 않는다.
+fn count_menus(automation: &IUIAutomation, hwnd: isize) -> Option<usize> {
+    // SAFETY: 유효한 COM 포인터의 읽기 전용 호출이다. 이름·값은 가져오지 않는다.
+    unsafe {
+        let root = automation.ElementFromHandle(HWND(hwnd as *mut std::ffi::c_void)).ok()?;
+        let cache = automation.CreateCacheRequest().ok()?;
+        cache.AddProperty(UIA_ControlTypePropertyId).ok()?;
+        cache.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
+        let condition = automation.ControlViewCondition().ok()?;
+        let all = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache).ok()?;
+        let menus = (0..all.Length().ok()?.min(MENU_SCAN))
+            .filter_map(|i| all.GetElement(i).ok())
+            .filter(|e| e.CachedControlType().is_ok_and(|t| t.0 == MENU) && e.CachedIsOffscreen().is_ok_and(|o| !o.as_bool()))
+            .count();
+        Some(menus)
+    }
+}
+
 /// 점을 덮는 컨트롤 가운데 가장 작은 것. `act` 면 패턴을 **한 번만** 부른다(실패해도 다른 방법으로 다시 누르지 않는다).
 fn inside(automation: &IUIAutomation, hwnd: isize, p: Point, act: bool, self_pid: u32) -> Option<Inside> {
-    let found = scan(automation, hwnd, self_pid)?.found;
+    let found = scan(automation, hwnd, self_pid, act)?.found;
     let hit = found
         .into_iter()
         .filter(|f| p.x >= f.rect.x && p.y >= f.rect.y && p.x < f.rect.x + f.rect.width && p.y < f.rect.y + f.rect.height)
         .min_by_key(|f| i64::from(f.rect.width) * i64::from(f.rect.height))?;
     if act {
-        return Some(Inside::Acted(perform(&hit.element)));
+        return Some(Inside::Acted(perform(&hit.element, hit.role.is_none())));
     }
+    // 목록 항목(`role` 없음)은 누를 때만 들어온다.
+    let role = hit.role?;
     // SAFETY: 유효한 요소의 읽기 전용 속성 조회. 값·텍스트는 읽지 않는다.
     let name = name_ok(&unsafe { hit.element.CurrentName() }.ok()?.to_string())?;
     let automation_id = unsafe { hit.element.CurrentAutomationId() }.map(|s| s.to_string()).unwrap_or_default();
@@ -264,20 +303,22 @@ fn inside(automation: &IUIAutomation, hwnd: isize, p: Point, act: bool, self_pid
     // 켜고 끄는 단추는 스위치다 — 일반 단추로 읽으면 승인 카드가 생략된다(plan/46 K-26).
     // SAFETY: 유효한 요소의 패턴 조회. 부르지 않는다.
     let toggles = hit.control_type == BUTTON && unsafe { hit.element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }.is_ok();
-    let role = if toggles { Role::Switch } else { hit.role };
+    let role = if toggles { Role::Switch } else { role };
     let state = state_of_element(&hit.element, role);
     Some(Inside::Read(Control { id, role, name, center, rect: hit.rect, state }))
 }
 
 /// 누르기 → 켜고 끄기 → 고르기 순으로 있는 패턴 하나만 부른다. 부른 뒤 실패하면 "갔는지 모름"이다.
-fn perform(element: &IUIAutomationElement) -> Invoked {
+/// 목록 항목(`item`)은 켜고 끄지 않는다 — 항목을 누른 것이지 그 안의 체크를 바꾼 것이 아니다.
+fn perform(element: &IUIAutomationElement, item: bool) -> Invoked {
     // SAFETY: 유효한 요소의 패턴 조회와 호출이다.
     unsafe {
         let outcome = |r: windows::core::Result<()>| if r.is_ok() { Invoked::Done } else { Invoked::Unknown };
         if let Ok(p) = element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
             return outcome(p.Invoke());
         }
-        if let Ok(p) = element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+        let toggle = element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).ok().filter(|_| !item);
+        if let Some(p) = toggle {
             return outcome(p.Toggle());
         }
         if let Ok(p) = element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
@@ -290,9 +331,22 @@ fn perform(element: &IUIAutomationElement) -> Invoked {
 struct Found {
     element: IUIAutomationElement,
     rect: Rect,
-    role: Role,
+    /// `None` 은 누를 때만 후보인 목록 항목([`presses_item`]).
+    role: Option<Role>,
     pid: i32,
     control_type: i32,
+}
+
+/// 캐시에 프레임워크 이름이 있는 목록 항목을 [`presses_item`] 로 가른다.
+fn item_presses(element: &IUIAutomationElement) -> bool {
+    // SAFETY: 유효한 요소의 캐시 속성·패턴 조회. 부르지 않는다.
+    unsafe {
+        let Ok(framework) = element.CachedFrameworkId() else { return false };
+        let framework = framework.to_string();
+        let invoke = element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok();
+        let selection = element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok();
+        presses_item(LIST_ITEM, &framework, invoke, selection)
+    }
 }
 
 struct Scan {
@@ -301,7 +355,7 @@ struct Scan {
     password: bool,
 }
 
-fn scan(automation: &IUIAutomation, hwnd: isize, self_pid: u32) -> Option<Scan> {
+fn scan(automation: &IUIAutomation, hwnd: isize, self_pid: u32, act: bool) -> Option<Scan> {
     // SAFETY: 아래는 모두 유효한 COM 포인터의 읽기 전용 호출이다. 값·텍스트·이름은 가져오지 않는다.
     unsafe {
         let root = automation.ElementFromHandle(HWND(hwnd as *mut std::ffi::c_void)).ok()?;
@@ -316,10 +370,15 @@ fn scan(automation: &IUIAutomation, hwnd: isize, self_pid: u32) -> Option<Scan> 
         ] {
             cache.AddProperty(property).ok()?;
         }
+        if act {
+            cache.AddProperty(UIA_FrameworkIdPropertyId).ok()?;
+        }
         let condition = automation.ControlViewCondition().ok()?;
         let all = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache).ok()?;
         let mut found = Vec::new();
         let mut secret = false;
+        // 목록 항목은 따로 센다 — 긴 목록이 뒤에 오는 단추를 상한 밖으로 밀어내지 않게.
+        let (mut controls, mut items) = (0, 0);
         for i in 0..all.Length().ok()?.min(MAP_SCAN) {
             let Ok(element) = all.GetElement(i) else { continue };
             let (Ok(control_type), Ok(pid), Ok(enabled), Ok(password), Ok(offscreen), Ok(r)) = (
@@ -343,8 +402,16 @@ fn scan(automation: &IUIAutomation, hwnd: isize, self_pid: u32) -> Option<Scan> 
             };
             secret |= password.as_bool() && !offscreen.as_bool();
             let (width, height) = (r.right - r.left, r.bottom - r.top);
-            if let Some(role) = accept(&info).filter(|_| width >= 1 && height >= 1 && found.len() < MAP_LIMIT) {
-                found.push(Found { element, rect: Rect { x: r.left, y: r.top, width, height }, role, pid, control_type: control_type.0 });
+            if width < 1 || height < 1 {
+                continue;
+            }
+            let rect = Rect { x: r.left, y: r.top, width, height };
+            if let Some(role) = accept(&info).filter(|_| controls < MAP_LIMIT) {
+                controls += 1;
+                found.push(Found { element, rect, role: Some(role), pid, control_type: control_type.0 });
+            } else if act && control_type.0 == LIST_ITEM && items < MAP_LIMIT && usable(&info) && item_presses(&element) {
+                items += 1;
+                found.push(Found { element, rect, role: None, pid, control_type: control_type.0 });
             }
         }
         Some(Scan { found, password: secret })
@@ -366,6 +433,14 @@ pub fn invoke_in(hwnd: isize, p: Point, self_pid: u32) -> Invoked {
         Read::Timeout => Invoked::Unknown,
         Read::Busy => Invoked::NotSent,
         _ => Invoked::Unsupported,
+    }
+}
+
+/// 창 안에 보이는 메뉴 수. 읽지 못하면 0.
+pub fn menus_in(hwnd: isize) -> usize {
+    match ask_within(MAP_TIMEOUT, |reply, ticket| Request::Menus { hwnd, reply, _ticket: ticket }) {
+        Read::Got(count) => count,
+        _ => 0,
     }
 }
 
@@ -560,6 +635,12 @@ mod tests {
         assert_eq!(accept(&info(TAB_ITEM)), Some(Role::Tab));
         assert_eq!(accept(&info(RADIO_BUTTON)), Some(Role::Radio));
         assert_eq!(accept(&info(MENU_ITEM)), Some(Role::MenuItem));
+        // 목록 항목은 읽지 않는다 — XAML 항목만 누를 때 후보가 된다.
+        assert_eq!(accept(&info(LIST_ITEM)), None);
+        assert!(presses_item(LIST_ITEM, "XAML", false, true) && presses_item(LIST_ITEM, "WinUI", true, false));
+        assert!(!presses_item(LIST_ITEM, "Win32", true, true), "네이티브 목록은 창 메시지를 쓴다");
+        assert!(!presses_item(LIST_ITEM, "Chrome", true, true));
+        assert!(!presses_item(LIST_ITEM, "XAML", false, false) && !presses_item(BUTTON, "XAML", true, true));
         // Edit 50004 · ComboBox 50003 · Spinner 50016 · Window 50032 · Document 50030 · List 50008
         for kind in [50004, 50003, 50016, 50032, 50030, 50008, TEXT, IMAGE] {
             assert_eq!(accept(&info(kind)), None, "{kind}");

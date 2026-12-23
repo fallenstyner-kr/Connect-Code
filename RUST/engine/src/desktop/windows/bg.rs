@@ -9,6 +9,10 @@ const GWL_STYLE: i32 = -16;
 const ES_PASSWORD: u32 = 0x20;
 /// 합성 화면의 긴 변 상한 — 비정상적으로 큰 창이 메모리를 잡아먹지 않게.
 const MAX_EDGE: i32 = 8192;
+/// 콤보 상자 펼침 목록·기본 메뉴 — 도구 창이지만 대상 앱 화면의 일부다. 제목이 없어 연결 후보에는 들지 않는다.
+const DROP_CLASSES: [&str; 2] = ["#32768", "ComboLBox"];
+/// 앞 창을 바꾸면 닫히는 창들 — 새로 열렸으면 원래 창을 바로 되돌리지 않는다.
+const POPUP_CLASSES: [&str; 4] = ["#32768", "ComboLBox", "Microsoft.UI.Content.PopupWindowSiteBridge", "Xaml_WindowedPopupClass"];
 
 /// Store 앱은 프레임 호스트의 창 안에 산다 — 실제 앱 프로세스와 그 창을 찾는다. 일반 창은 그대로다.
 fn owner(hwnd: isize, pid: u32) -> (u32, isize) {
@@ -25,10 +29,23 @@ fn owner(hwnd: isize, pid: u32) -> (u32, isize) {
     (pid, hwnd)
 }
 
-/// 목록·화면에 넣는 창인가. 도구 창은 빼지만 기본 Win32 메뉴(`#32768`)는 도구 창이어도 대상 앱 화면의 일부다
-/// (plan/47 D-06). 제목이 없어 연결 후보에는 들지 않는다. `class` 는 도구 창일 때만 읽는다.
+/// 목록·화면에 넣는 창인가. 도구 창은 빼지만 [`DROP_CLASSES`] 는 넣는다(plan/47 D-06). `class` 는 도구 창일 때만 읽는다.
 fn listed(ex_style: u32, class: impl FnOnce() -> String) -> bool {
-    ex_style & WS_EX_TOOLWINDOW == 0 || ex_style & WS_EX_APPWINDOW != 0 || class() == "#32768"
+    ex_style & WS_EX_TOOLWINDOW == 0 || ex_style & WS_EX_APPWINDOW != 0 || DROP_CLASSES.contains(&class().as_str())
+}
+
+/// 대상 앱에 열려 있는 메뉴·펼침 목록의 수 — 팝업 창과, 창 안에 그려지는 메뉴(웹·XAML)를 함께 센다.
+pub fn popups(pid: u32, start: u64) -> usize {
+    windows_of(pid, start)
+        .iter()
+        .map(|(window, _)| {
+            if POPUP_CLASSES.contains(&ffi::class_name(window.hwnd).as_str()) {
+                1
+            } else {
+                uia::menus_in(window.hwnd)
+            }
+        })
+        .sum()
 }
 
 /// 화면에 보이는 앱 창들(앞에서 뒤 순서) — (창, 실제 앱 창, 사각형).
@@ -138,6 +155,7 @@ mod tests {
     fn menus_are_listed_although_they_are_tool_windows() {
         assert!(listed(0, || unreachable!("보통 창은 클래스를 읽지 않는다")));
         assert!(listed(WS_EX_TOOLWINDOW, || "#32768".into()));
+        assert!(listed(WS_EX_TOOLWINDOW, || "ComboLBox".into()), "콤보 상자 펼침 목록도 화면의 일부다");
         assert!(listed(WS_EX_TOOLWINDOW | WS_EX_APPWINDOW, || "x".into()));
         assert!(!listed(WS_EX_TOOLWINDOW, || "SysShadow".into()));
     }
