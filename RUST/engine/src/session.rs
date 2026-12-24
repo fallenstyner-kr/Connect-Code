@@ -1409,8 +1409,12 @@ pub fn mirror_to_original(session_file: &Path) -> std::io::Result<()> {
 
 /// 작업공간 경로를 명시해 원본 규약(`sessions/latest-<key>.json`)으로 복사 (C-5).
 pub fn mirror_to_original_for(session_file: &Path, workspace_root: Option<&Path>) -> std::io::Result<()> {
-    let store = read_store(session_file);
-    let Some(i) = active_index(&store) else {
+    mirror_store_to_original(&read_store(session_file), session_file, workspace_root)
+}
+
+/// 방금 쓴 내용을 들고 있을 때의 미러 — 세션 파일을 다시 읽지 않는다.
+pub fn mirror_store_to_original(store: &Value, session_file: &Path, workspace_root: Option<&Path>) -> std::io::Result<()> {
+    let Some(i) = active_index(store) else {
         return Ok(()); // 미러할 대화가 없다
     };
     let conv = &store["conversations"][i];
@@ -1433,17 +1437,27 @@ pub fn mirror_to_original_for(session_file: &Path, workspace_root: Option<&Path>
         };
         (folder, dest)
     };
-    let record = json!({
-        "id": conv["id"],
-        "createdAt": conv.get("createdAt").cloned().unwrap_or(Value::Null),
-        "updatedAt": conv.get("updatedAt").cloned().unwrap_or(Value::Null),
-        "workspaceRoot": workspace_label,
-        "messages": conv["messages"].clone(),
-    });
+    /// 대화 본문을 복사하지 않고 빌려 쓴다.
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Mirror<'a> {
+        created_at: &'a Value,
+        id: &'a Value,
+        messages: &'a Value,
+        updated_at: &'a Value,
+        workspace_root: String,
+    }
+    let record = Mirror {
+        created_at: &conv["createdAt"],
+        id: &conv["id"],
+        messages: &conv["messages"],
+        updated_at: &conv["updatedAt"],
+        workspace_root: workspace_label,
+    };
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).ok();
     }
-    crate::storage::JsonFile::at(dest).write(&record)
+    crate::storage::atomic_write_with(&dest, |w| Ok(serde_json::to_writer_pretty(w, &record)?)).map(|_| ())
 }
 
 /// 활성 대화에 남은 캐시 항목 — 시작 시 프로바이더에 준다 (원본 `persistedReasoning`).

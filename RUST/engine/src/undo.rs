@@ -1138,6 +1138,87 @@ pub struct UndoManager {
     dirty: bool,
     /// 마지막 셸 명령이 바꾼 것으로 기록한 파일.
     last_shell_changes: Vec<String>,
+    /// 이 인스턴스가 마지막으로 저장한 것 — 바뀐 것이 없으면 다시 쓰지 않고, 파일이 그대로면 다시 읽지 않는다.
+    saved: std::sync::Mutex<Option<SavedUndo>>,
+}
+
+/// 마지막 저장의 지문.
+struct SavedUndo {
+    path: PathBuf,
+    /// 쓴 직후 파일의 (수정 시각, 크기). 다르면 다른 프로세스가 쓴 것이다.
+    stamp: crate::storage::FileStamp,
+    /// 저장한 메모리 상태의 지문.
+    digest: (u64, u64),
+    /// 다른 프로세스의 체크포인트를 합쳐 썼는가 — 그러면 다음 저장도 파일에서 그것을 읽어 와야 한다.
+    merged_others: bool,
+    /// 그 파일이 가리키던 blob 과, 그중 열린 체크포인트의 것.
+    refs: HashSet<String>,
+    open_refs: HashSet<String>,
+    /// 상한에 걸려 그 파일에 들어가지 못한 우리 체크포인트의 id.
+    left_out: HashSet<String>,
+}
+
+/// `undo.json` 을 `Value` 를 거치지 않고 바로 읽는 모양. 어느 칸이든 어긋나면 호출자가 느슨한 옛 경로로 읽는다.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct UndoDocOwned {
+    checkpoints: Option<Vec<Checkpoint>>,
+    redo: Option<Vec<Checkpoint>>,
+    #[serde(rename = "lastAbortedNote")]
+    last_aborted_note: Option<String>,
+}
+
+/// `undo.json` 에 쓰는 모양 — 스냅샷 본문을 복사하지 않고 빌려서 쓴다.
+#[derive(serde::Serialize)]
+struct UndoDocRef<'a> {
+    checkpoints: &'a [&'a Checkpoint],
+    redo: &'a [&'a Checkpoint],
+    #[serde(rename = "lastAbortedNote", skip_serializing_if = "Option::is_none")]
+    last_aborted_note: Option<&'a str>,
+}
+
+/// 쓰지 않고 지문과 길이만 재는 기록기.
+#[derive(Default)]
+struct DigestWriter {
+    hasher: std::collections::hash_map::DefaultHasher,
+    len: u64,
+}
+
+impl std::io::Write for DigestWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::hash::Hasher::write(&mut self.hasher, buf);
+        self.len += buf.len() as u64;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 직렬화한 내용의 (해시, 바이트 수).
+fn json_digest(value: &impl serde::Serialize) -> std::io::Result<(u64, u64)> {
+    let mut w = DigestWriter::default();
+    serde_json::to_writer(&mut w, value)?;
+    Ok((std::hash::Hasher::finish(&w.hasher), w.len))
+}
+
+/// 뒤에서부터 최대 `max` 개.
+fn newest<T>(items: &[T], max: usize) -> &[T] {
+    &items[items.len().saturating_sub(max)..]
+}
+
+/// 디스크의 (체크포인트, redo). 읽을 수 없는 칸은 빈 목록.
+fn read_undo_lists(path: &Path) -> (Vec<Checkpoint>, Vec<Checkpoint>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Default::default();
+    };
+    let raw = raw.trim_start_matches('\u{feff}');
+    if let Ok(doc) = serde_json::from_str::<UndoDocOwned>(raw) {
+        return (doc.checkpoints.unwrap_or_default(), doc.redo.unwrap_or_default());
+    }
+    let mut v = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
+    let mut take = |key: &str| v.get_mut(key).and_then(|x| serde_json::from_value(x.take()).ok()).unwrap_or_default();
+    (take("checkpoints"), take("redo"))
 }
 
 impl UndoManager {
@@ -1153,6 +1234,7 @@ impl UndoManager {
             last_aborted_note: None,
             recovered_interrupted: false,
             dirty: false,
+            saved: std::sync::Mutex::new(None),
         }
     }
 
@@ -1299,7 +1381,13 @@ impl UndoManager {
             return um;
         }
         let mut parsed_ok = false;
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        // 정상 파일은 `Value` 를 거치지 않고 바로 읽는다 — 본문이 몇 MB 라 거치면 그만큼을 두 벌 더 만든다.
+        if let Some(UndoDocOwned { checkpoints: Some(cps), redo, last_aborted_note }) = serde_json::from_str(trimmed).ok() {
+            um.checkpoints = cps;
+            um.redo_stack = redo.unwrap_or_default();
+            um.last_aborted_note = last_aborted_note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            parsed_ok = true;
+        } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
             if v.is_object() {
                 for (key, target) in [
                     ("checkpoints", &mut um.checkpoints),
@@ -1427,6 +1515,7 @@ impl UndoManager {
 
     /// 체크포인트를 연다(새 실행 시작) — 소유 pid 를 함께 기록해 비정상 종료 시에도 복구 대상으로 판정한다.
     pub fn start_prompt(&mut self) -> String {
+        self.forget_left_out();
         let id = uuid::Uuid::new_v4().simple().to_string();
         self.checkpoints.push(Checkpoint {
             id: id.clone(),
@@ -1440,6 +1529,19 @@ impl UndoManager {
             abandoned: false,
         });
         id
+    }
+
+    /// 파일에서 상한에 걸려 빠진 기록을 메모리에서도 놓는다. 상주 엔진은 관리자를 다시 읽지 않고 계속 쓰므로, 놓지 않으면
+    /// 실행할 때마다 그때 고친 파일의 앞뒤 본문이 끝없이 쌓인다. 남는 것은 엔진을 다시 켰을 때 읽힐 것과 같다.
+    fn forget_left_out(&mut self) {
+        if let Some(saved) = self.saved.get_mut().unwrap_or_else(|e| e.into_inner()) {
+            let left_out = std::mem::take(&mut saved.left_out);
+            self.checkpoints.retain(|c| !left_out.contains(&c.id));
+        }
+        // 저장이 계속 실패하는 폴더에서도 개수 상한은 지킨다.
+        for list in [&mut self.checkpoints, &mut self.redo_stack] {
+            list.drain(..list.len().saturating_sub(MAX_CHECKPOINTS_KEPT));
+        }
     }
 
     /// `path` 의 before 스냅샷을 바이트 단위로 기록한다(쓰기 직전).
@@ -2796,84 +2898,88 @@ impl UndoManager {
     }
 
     /// `.connect-code/undo.json` 에 병합 · 용량 제한 적용 · 원자적 저장한다 (BUG-020 · BUG-050).
+    ///
+    /// 도구를 하나 쓸 때마다 두세 번 불린다. 저장한 뒤 바뀐 것이 없고 파일도 그대로면 아무것도 하지 않으며,
+    /// 쓸 때도 스냅샷 본문을 복사하지 않고 파일로 흘려 쓴다 — 예전엔 부를 때마다 본문을 일곱 벌 만들었다(8MB 기록이면 56MB).
     pub fn save(&self, workspace: &Path) -> std::io::Result<()> {
         let dir = crate::storage::root(workspace);
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("undo.json");
+        let own: Vec<&Checkpoint> = self.checkpoints.iter().collect();
+        let redo: Vec<&Checkpoint> = self.redo_stack.iter().collect();
+        let mut redo = newest(&redo, MAX_CHECKPOINTS_KEPT);
+        let note = self.last_aborted_note.as_deref();
+        // 버린 체크포인트도 지문에 넣는다 — 다른 프로세스가 되살려 둔 것을 이번 저장이 걷어내야 할 수 있다.
+        let state = UndoDocRef { checkpoints: newest(&own, MAX_CHECKPOINTS_KEPT), redo, last_aborted_note: note };
+        let digest = json_digest(&(&state, self.removed_ids.len()))?;
+
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        // 우리가 쓴 파일이 그대로인가. 아니면(다른 프로세스가 썼거나 사라졌으면) 아래에서 다시 읽어 합친다.
+        let ours = saved.take().filter(|s| s.path == path && crate::storage::file_stamp(&path) == Some(s.stamp));
+        if ours.as_ref().is_some_and(|s| s.digest == digest) {
+            *saved = ours;
+            return Ok(());
+        }
 
         // 동시 실행 프로세스가 먼저 저장한 체크포인트를 보존한다(우리 스택/삭제 목록에 없는 id 만 앞세워 병합).
-        let mut merged_cps = self.checkpoints.clone();
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if let Ok(disk_cps) = serde_json::from_value::<Vec<Checkpoint>>(v["checkpoints"].clone()) {
-                    let mut known_ids: std::collections::HashSet<String> = self
-                        .checkpoints
-                        .iter()
-                        .chain(self.redo_stack.iter())
-                        .map(|c| c.id.clone())
-                        .collect();
-                    known_ids.extend(self.removed_ids.iter().cloned());
-                    let mut extra: Vec<Checkpoint> = disk_cps
-                        .into_iter()
-                        .filter(|c| !known_ids.contains(&c.id) && !c.files.is_empty())
-                        .collect();
-                    if !extra.is_empty() {
-                        extra.extend(merged_cps);
-                        merged_cps = extra;
-                    }
-                }
-            }
-        }
-
-        // 체크포인트 수/전체 JSON 크기 상한 (BUG-050).
-        if merged_cps.len() > MAX_CHECKPOINTS_KEPT {
-            let drain_end = merged_cps.len() - MAX_CHECKPOINTS_KEPT;
-            merged_cps.drain(..drain_end);
-        }
-        let mut redo = self.redo_stack.clone();
-        if redo.len() > MAX_CHECKPOINTS_KEPT {
-            let drain_end = redo.len() - MAX_CHECKPOINTS_KEPT;
-            redo.drain(..drain_end);
-        }
-        let mut doc = json!({ "checkpoints": merged_cps, "redo": redo });
-        if let Some(ref note) = self.last_aborted_note {
-            doc["lastAbortedNote"] = json!(note);
-        }
-        let mut raw = serde_json::to_string_pretty(&doc)?;
-        while raw.len() > MAX_UNDO_JSON_BYTES && (!redo.is_empty() || merged_cps.len() > 1) {
-            if !redo.is_empty() {
-                redo.remove(0);
-            } else if merged_cps.len() > 1 {
-                merged_cps.remove(0);
-            }
-            doc = json!({ "checkpoints": merged_cps, "redo": redo });
-            if let Some(ref note) = self.last_aborted_note {
-                doc["lastAbortedNote"] = json!(note);
-            }
-            raw = serde_json::to_string_pretty(&doc)?;
-        }
-
-        // 이번 저장으로 참조가 끊기는 blob (`N-06`).
         let open = crate::p19_undo::UndoStatus::Open.as_str();
-        let mut dropped = blob_refs(self.checkpoints.iter().chain(self.redo_stack.iter()));
-        // 아직 열려 있는 체크포인트(다른 프로세스가 실행 중일 수 있다)가 가리키는 것은 남긴다.
-        let mut still_open = blob_refs(self.checkpoints.iter().filter(|c| c.status == open));
-        if let Ok(old) = std::fs::read_to_string(&path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&old) {
-                for key in ["checkpoints", "redo"] {
-                    if let Ok(cps) = serde_json::from_value::<Vec<Checkpoint>>(v[key].clone()) {
-                        dropped.extend(blob_refs(cps.iter()));
-                        still_open.extend(blob_refs(cps.iter().filter(|c| c.status == open)));
-                    }
-                }
+        let (others, disk_refs, disk_open_refs) = match ours {
+            Some(s) if !s.merged_others => (Vec::new(), s.refs, s.open_refs),
+            _ => {
+                let (disk_cps, disk_redo) = read_undo_lists(&path);
+                let refs = blob_refs(disk_cps.iter().chain(disk_redo.iter()));
+                let open_refs = blob_refs(disk_cps.iter().chain(disk_redo.iter()).filter(|c| c.status == open));
+                let known: HashSet<&str> = self.checkpoints.iter().chain(self.redo_stack.iter()).map(|c| c.id.as_str()).collect();
+                let others: Vec<Checkpoint> = disk_cps
+                    .into_iter()
+                    .filter(|c| !known.contains(c.id.as_str()) && !self.removed_ids.contains(&c.id) && !c.files.is_empty())
+                    .collect();
+                (others, refs, open_refs)
             }
+        };
+        let merged: Vec<&Checkpoint> = others.iter().chain(own.iter().copied()).collect();
+
+        // 체크포인트 수/전체 JSON 크기 상한 (BUG-050) — 오래된 redo 부터, 그다음 오래된 체크포인트를 뺀다.
+        let mut cps = newest(&merged, MAX_CHECKPOINTS_KEPT);
+        let limit = MAX_UNDO_JSON_BYTES as u64;
+        // 합친 것이 없으면 지문을 잴 때의 길이가 곧 상한이다 — 넉넉하면 다시 재지 않는다.
+        let mut size = if others.is_empty() && digest.1 <= limit {
+            digest.1
+        } else {
+            json_digest(&UndoDocRef { checkpoints: cps, redo, last_aborted_note: note })?.1
+        };
+        while size > limit && (!redo.is_empty() || cps.len() > 1) {
+            let list = if redo.is_empty() { &mut cps } else { &mut redo };
+            // 항목과 그 뒤의 쉼표만큼 준다(마지막 하나는 쉼표가 없다).
+            size -= json_digest(list[0])?.1 + u64::from(list.len() > 1);
+            *list = &list[1..];
         }
+
         // X-05: 호출마다 고유한 임시 이름과 교체 재시도가 있는 공용 기록기 — 같은 프로세스의 동시 저장이 서로의 임시 파일을
         // 밟지 않고, 끝내 못 바꾸면 부분 기록으로 덮지 않고 오류로 알린다.
-        crate::storage::atomic_write(&path, raw.as_bytes())?;
-        let mut referenced = blob_refs(merged_cps.iter().chain(redo.iter()));
-        referenced.extend(still_open);
+        let doc = UndoDocRef { checkpoints: cps, redo, last_aborted_note: note };
+        let stamp = crate::storage::atomic_write_with(&path, |w| Ok(serde_json::to_writer(w, &doc)?))?;
+
+        // 이번 저장으로 참조가 끊기는 blob (`N-06`).
+        let written = || cps.iter().chain(redo.iter()).copied();
+        let refs = blob_refs(written());
+        let mut dropped = blob_refs(self.checkpoints.iter().chain(self.redo_stack.iter()));
+        dropped.extend(disk_refs);
+        // 아직 열려 있는 체크포인트(다른 프로세스가 실행 중일 수 있다)가 가리키는 것은 남긴다.
+        let mut referenced = blob_refs(self.checkpoints.iter().filter(|c| c.status == open));
+        referenced.extend(disk_open_refs);
+        referenced.extend(refs.iter().cloned());
         collect_orphan_blobs(workspace, &referenced, &dropped);
+        *saved = stamp.map(|stamp| SavedUndo {
+            path,
+            stamp,
+            digest,
+            merged_others: !others.is_empty(),
+            open_refs: blob_refs(written().filter(|c| c.status == open)),
+            refs,
+            // 남의 것이 앞, 우리 것이 뒤라 우리 것 중 마지막 `cps.len()` 개까지가 들어갔다.
+            left_out: own[..own.len().saturating_sub(cps.len())].iter().map(|c| c.id.clone()).collect(),
+        });
         Ok(())
     }
 
@@ -3275,6 +3381,155 @@ mod tests {
         let reloaded_cap = UndoManager::load(&dir);
         assert!(reloaded_cap.checkpoints.len() <= MAX_CHECKPOINTS_KEPT);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 파일 하나를 바꾸고 커밋한 체크포인트를 더한다.
+    fn add_change(um: &mut UndoManager, dir: &Path, file: &str, content: &str) -> String {
+        let id = um.start_prompt();
+        um.record_before(file);
+        std::fs::write(dir.join(file), content).unwrap();
+        um.record_after(file);
+        um.commit(&id);
+        id
+    }
+
+    fn save_test_dir(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("connect-undo-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = crate::storage::path(&dir, "undo.json");
+        (dir, file)
+    }
+
+    fn saved_ids(dir: &Path) -> Vec<String> {
+        UndoManager::load(dir).checkpoints.iter().map(|c| c.id.clone()).collect()
+    }
+
+    #[test]
+    fn an_unchanged_save_leaves_the_file_alone_but_restores_a_missing_one() {
+        let (dir, file) = save_test_dir("skip");
+        let mut um = UndoManager::new(&dir);
+        let first = add_change(&mut um, &dir, "a.txt", "1");
+        um.save(&dir).unwrap();
+        // 파일을 다시 쓰면 이 표식(수정 시각)이 사라진다.
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+        um.saved.lock().unwrap().as_mut().unwrap().stamp = crate::storage::file_stamp(&file).unwrap();
+        um.save(&dir).unwrap();
+        assert!(file.metadata().unwrap().modified().unwrap() < SystemTime::now() - Duration::from_secs(1800), "nothing changed, so nothing is written");
+
+        // 상태가 바뀌면 쓴다 — 체크포인트, 중지 안내 모두.
+        um.mark_aborted_without_changes("stopped");
+        um.save(&dir).unwrap();
+        assert_eq!(UndoManager::load(&dir).last_aborted_note.as_deref(), Some("stopped"));
+        let second = add_change(&mut um, &dir, "a.txt", "2");
+        um.save(&dir).unwrap();
+        assert_eq!(saved_ids(&dir), [first.clone(), second.clone()]);
+
+        std::fs::remove_file(&file).unwrap();
+        um.save(&dir).unwrap();
+        assert_eq!(saved_ids(&dir), [first, second], "a file that disappeared is written again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoints_of_another_window_survive_every_later_save() {
+        let (dir, _) = save_test_dir("windows");
+        let mut mine = UndoManager::new(&dir);
+        let mut other = UndoManager::new(&dir);
+        let m1 = add_change(&mut mine, &dir, "a.txt", "m1");
+        mine.save(&dir).unwrap();
+        let o1 = add_change(&mut other, &dir, "b.txt", "o1");
+        other.save(&dir).unwrap();
+        // 내 상태는 그대로지만 파일은 다른 창이 바꿨다 — 덮어써도, 건너뛰어도 둘 다 남아야 한다.
+        mine.save(&dir).unwrap();
+        assert_eq!(HashSet::from_iter(saved_ids(&dir)), HashSet::from([m1.clone(), o1.clone()]));
+        // 남의 기록을 합쳐 쓴 뒤 이어지는 저장들.
+        let m2 = add_change(&mut mine, &dir, "a.txt", "m2");
+        mine.save(&dir).unwrap();
+        let m3 = add_change(&mut mine, &dir, "a.txt", "m3");
+        mine.save(&dir).unwrap();
+        let o2 = add_change(&mut other, &dir, "b.txt", "o2");
+        other.save(&dir).unwrap();
+        assert_eq!(HashSet::from_iter(saved_ids(&dir)), HashSet::from([m1, m2, m3, o1, o2]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_oversized_history_drops_the_oldest_until_it_fits() {
+        let (dir, file) = save_test_dir("size");
+        let mut um = UndoManager::new(&dir);
+        // 한 번에 400KB × 2(전·후) — 12개면 9MB 를 넘고 16개면 10MB 상한을 넘는다. 이스케이프로 길이가 달라지는 글자도 섞는다.
+        let ids: Vec<String> = (0..16).map(|i| add_change(&mut um, &dir, "big.txt", &format!("{i}\"\n한{}", "y".repeat(400_000)))).collect();
+        um.save(&dir).unwrap();
+        let len = file.metadata().unwrap().len() as usize;
+        assert!(len <= MAX_UNDO_JSON_BYTES && len + 820_000 > MAX_UNDO_JSON_BYTES, "kept as many as fit: {len}");
+        let kept = saved_ids(&dir);
+        assert!(kept.len() > 1 && kept == ids[ids.len() - kept.len()..], "the newest are kept, in order");
+        // 되감은 것이 있으면 redo 부터 뺀다.
+        let last = um.checkpoints.pop().unwrap();
+        um.redo_stack.push(last);
+        um.save(&dir).unwrap();
+        assert!(file.metadata().unwrap().len() as usize <= MAX_UNDO_JSON_BYTES);
+        assert!(UndoManager::load(&dir).redo_stack.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_lived_manager_keeps_only_what_the_file_keeps() {
+        let (dir, _) = save_test_dir("bounded");
+        let mut um = UndoManager::new(&dir);
+        // 개수 상한.
+        for i in 0..MAX_CHECKPOINTS_KEPT + 8 {
+            add_change(&mut um, &dir, "a.txt", &format!("v{i}"));
+            um.save(&dir).unwrap();
+        }
+        assert!(um.checkpoints.len() <= MAX_CHECKPOINTS_KEPT + 1, "{}", um.checkpoints.len());
+        // 크기 상한 — 앞뒤 본문을 합쳐 한 건이 약 1MB 라 파일에는 열 건이 못 들어간다.
+        for i in 0..20 {
+            add_change(&mut um, &dir, "big.txt", &format!("{i:02}").repeat(250 * 1024));
+            um.save(&dir).unwrap();
+        }
+        let on_disk = saved_ids(&dir);
+        assert!(on_disk.len() < 20, "the size limit applies: {}", on_disk.len());
+        assert!(um.checkpoints.len() <= on_disk.len() + 1, "{} kept, {} on disk", um.checkpoints.len(), on_disk.len());
+        // 남은 것은 파일의 것과 같고, 최근 것부터 차례로 되돌려진다.
+        let newest_content = std::fs::read_to_string(dir.join("big.txt")).unwrap();
+        assert!(newest_content.starts_with("19"));
+        um.rewind_last(None).unwrap();
+        assert!(std::fs::read_to_string(dir.join("big.txt")).unwrap().starts_with("18"));
+        um.save(&dir).unwrap();
+        // 되돌린 것은 다음 실행이 시작돼도 다시 적용할 수 있다.
+        um.start_prompt();
+        um.drop_last_checkpoint();
+        um.redo_last(None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("big.txt")).unwrap(), newest_content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_and_partly_damaged_files_are_still_read_and_merged() {
+        let (dir, file) = save_test_dir("legacy");
+        let mut um = UndoManager::new(&dir);
+        let id = add_change(&mut um, &dir, "a.txt", "1");
+        let list = serde_json::to_value(&um.checkpoints).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (name, doc) in [
+            ("array", list.clone()),
+            ("pretty object", json!({ "checkpoints": list, "redo": [], "lastAbortedNote": "  " })),
+            ("bad redo", json!({ "checkpoints": list, "redo": "?" })),
+            ("bad note", json!({ "checkpoints": list, "lastAbortedNote": 3 })),
+        ] {
+            std::fs::write(&file, format!("\u{feff}{}", serde_json::to_string_pretty(&doc).unwrap())).unwrap();
+            let loaded = UndoManager::load(&dir);
+            assert_eq!(loaded.checkpoints.len(), 1, "{name}");
+            assert!(loaded.last_aborted_note.is_none(), "{name}");
+        }
+        std::fs::write(&file, json!({ "checkpoints": list, "redo": "?" }).to_string()).unwrap();
+        let mut fresh = UndoManager::new(&dir);
+        let mine = add_change(&mut fresh, &dir, "a.txt", "2");
+        fresh.save(&dir).unwrap();
+        assert_eq!(saved_ids(&dir), [id, mine]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

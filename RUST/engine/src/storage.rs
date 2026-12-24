@@ -315,7 +315,7 @@ impl StorageAdapter for JsonFile {
     /// 바꿔 치운다(Windows 에서도 대상이 있으면 교체한다) — 어느 시점에 봐도 이전 내용
     /// 아니면 새 내용이지, 빈 파일은 없다.
     fn write(&self, value: &Value) -> std::io::Result<()> {
-        atomic_write(&self.path, serde_json::to_string_pretty(value).map_err(std::io::Error::other)?.as_bytes())
+        atomic_write_with(&self.path, |w| Ok(serde_json::to_writer_pretty(w, value)?)).map(|_| ())
     }
     fn delete(&self) -> std::io::Result<()> {
         delete_if_present(&self.path)
@@ -379,6 +379,24 @@ pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `rename` 으로 원자적으로 바꿔 치운다 — 쓰는 도중 죽거나 다른 프로세스가 동시에 읽어도
 /// 0바이트/반쪽 내용을 볼 수 없다.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_with(path, |f| std::io::Write::write_all(f, bytes)).map(|_| ())
+}
+
+/// 쓴 파일의 (수정 시각, 크기) — 다음에 볼 때 그 파일이 아직 내가 쓴 그것인지 가린다.
+pub type FileStamp = (std::time::SystemTime, u64);
+
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// `atomic_write` 와 같지만 내용을 한 덩어리로 모으지 않고 `fill` 이 파일에 바로 흘려 쓴다 — 몇 MB 짜리 JSON 을
+/// 저장할 때마다 같은 크기의 문자열을 하나 더 만들지 않는다. 돌려주는 지문은 **바꿔 치우기 전** 임시 파일의 것이라,
+/// 그 직후 다른 프로세스가 덮어쓴 파일을 내가 쓴 것으로 착각하지 않는다.
+pub fn atomic_write_with(
+    path: &Path,
+    fill: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
+) -> std::io::Result<Option<FileStamp>> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
@@ -393,23 +411,22 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     );
     let tmp_path = path.with_file_name(tmp_name);
     let write_result = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp_path)?;
-        use std::io::Write;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
+        let mut w = std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(&tmp_path)?);
+        fill(&mut w)?;
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()
     })();
     if let Err(e) = write_result {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
+    let stamp = file_stamp(&tmp_path);
     // Windows 에서도 대상이 이미 있으면 `rename` 이 바꿔 치운다. 공유 잠금 등으로 잠깐
     // 실패할 수 있어 몇 번 재시도한다 — 끝까지 실패하면 임시 파일을 지우고 그대로 전파한다
     // (여기서 비원자적 `fs::write` 로 되돌아가면 이 함수를 만든 이유가 없어진다).
     let mut last_err = None;
     for attempt in 0..5 {
         match std::fs::rename(&tmp_path, path) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(stamp),
             Err(e) => {
                 last_err = Some(e);
                 if attempt < 4 {

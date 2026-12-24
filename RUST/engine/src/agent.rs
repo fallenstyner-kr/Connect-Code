@@ -5945,6 +5945,10 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         break 'daemon_session;
     }
 
+    // 이제 다음 지시를 기다린다 — 실행하는 동안 늘어난 빈 힙을 돌려준다(대기 중인 지시가 있으면 곧 다시 쓴다).
+    if queue.is_empty() {
+        crate::heap_trim::release_unused();
+    }
     // D-2 + plan/05 §3.3: 상주 데몬 모드 — OS `notify` 이벤트 대기로 유휴 CPU/디스크 폴링 제거.
     loop {
         let msgs = read_inbox(&control_file);
@@ -11751,17 +11755,10 @@ async fn save_history_delta(
     // 메모리에 들고 있던 그 내용을 그대로 재사용해 디스크 재읽기+재파싱을 건너뛴다. 외부에서
     // 바뀌었으면(mtime 불일치) 기존처럼 그대로 다시 읽는다 — `foreign_write` 감지(QA20-CLI-002)는
     // 이 캐시를 쓰든 안 쓰든 아래에서 항상 똑같이 `v`(디스크의 실제 최신 상태와 같은 값)를 보고 돈다.
-    let disk_sig = std::fs::metadata(session_file)
-        .ok()
-        .and_then(|m| Some((m.modified().ok()?, m.len())));
-    let cache_hit = disk_sig.and_then(|(mt, len)| {
-        session_read_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_file)
-            .filter(|(_, cached_mt, cached_len)| *cached_mt == mt && *cached_len == len)
-            .map(|(cached_v, _, _)| cached_v.clone())
-    });
+    // 복제하지 않고 꺼내 쓴다(잠금을 쥔 채이고, 쓰고 나면 `store_session` 이 도로 넣는다) — 대화 전체가 몇 MB 다.
+    let disk_sig = crate::storage::file_stamp(session_file);
+    let cached = session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
+    let cache_hit = cached.filter(|(_, mt, len)| disk_sig == Some((*mt, *len))).map(|(v, _, _)| v);
     let mut v: Value = match cache_hit {
         Some(cached) => cached,
         None => {
@@ -11841,25 +11838,25 @@ async fn save_history_delta(
         }
         convs.push(rec);
     }
-    let s = serde_json::to_string_pretty(&v)?;
-    if let Err(e) = crate::storage::atomic_write(session_file, s.as_bytes()) {
+    if let Err(e) = store_session(session_file, v, workspace) {
         eprintln!("connect-engine: 세션 저장 실패 ({}): {e}", session_file.display());
-        session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
         anyhow::bail!("세션 저장 실패 ({}): {e}", session_file.display());
     }
-    // 방금 쓴 내용 + 그 시점의 (mtime, len)을 다음 호출(이 프로세스 안)이 재사용할 수 있게 적어 둔다.
-    if let Some((mt, len)) = std::fs::metadata(session_file).ok().and_then(|m| Some((m.modified().ok()?, m.len()))) {
-        session_read_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_file.to_path_buf(), (v, mt, len));
-    } else {
-        session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
-    }
     *saved_cursor = body.len();
+    Ok(())
+}
+
+/// 세션 파일을 쓰고 뒤처리까지 한다 — 진행 중 표시를 지우고, 원본 확장(C#/TS)이 읽는 `sessions/latest-<key>.json` 에도
+/// 미러하고(C-5), 방금 쓴 내용을 다음 저장(이 프로세스 안)이 다시 읽지 않게 지문과 함께 적어 둔다.
+/// 실패하면 적어 둔 것이 없으므로 다음 저장은 파일을 다시 읽는다.
+fn store_session(session_file: &Path, v: Value, workspace: Option<&Path>) -> std::io::Result<()> {
+    session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
+    let stamp = crate::storage::atomic_write_with(session_file, |w| Ok(serde_json::to_writer_pretty(w, &v)?))?;
     crate::session::clear_turns_in_flight(session_file);
-    // C-5: 원본 확장(C#/TS)이 읽는 `sessions/latest-<key>.json` 에도 미러한다.
-    let _ = crate::session::mirror_to_original_for(session_file, workspace);
+    let _ = crate::session::mirror_store_to_original(&v, session_file, workspace);
+    if let Some((mt, len)) = stamp {
+        session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(session_file.to_path_buf(), (v, mt, len));
+    }
     Ok(())
 }
 
@@ -12118,8 +12115,10 @@ async fn write_session_history(
         let _ = std::fs::create_dir_all(parent);
     }
     let _lock = SessionFileLock::acquire(session_file).await;
-    let raw = std::fs::read_to_string(session_file).ok();
-    let parsed: Option<Value> = raw.as_ref().and_then(|r| serde_json::from_str(r.trim_start_matches('\u{feff}')).ok());
+    // 통째로 다시 읽어 바꿔 쓰므로, 들고 있던 옛 사본은 먼저 놓는다.
+    session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
+    let parsed: Option<Value> =
+        std::fs::read_to_string(session_file).ok().and_then(|r| serde_json::from_str(r.trim_start_matches('\u{feff}')).ok());
     let mut v: Value = parsed.filter(|x| x.is_object()).unwrap_or_else(|| json!({ "conversations": [] }));
     let body = &history[leading_system_count(history)..];
     let ws_str = workspace.map(|p| p.to_string_lossy().into_owned());
@@ -12155,22 +12154,8 @@ async fn write_session_history(
         }
         convs.push(rec);
     }
-    let s = serde_json::to_string_pretty(&v)?;
-    if let Err(e) = crate::storage::atomic_write(session_file, s.as_bytes()) {
-        session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
-        return Err(e.into());
-    }
-    if let Some((mt, len)) = std::fs::metadata(session_file).ok().and_then(|m| Some((m.modified().ok()?, m.len()))) {
-        session_read_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_file.to_path_buf(), (v, mt, len));
-    } else {
-        session_read_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(session_file);
-    }
+    store_session(session_file, v, workspace)?;
     *saved_cursor = body.len();
-    crate::session::clear_turns_in_flight(session_file);
-    let _ = crate::session::mirror_to_original_for(session_file, workspace);
     Ok(())
 }
 
@@ -16229,6 +16214,27 @@ pub(crate) mod tests {
         assert_eq!(loaded.len(), 2, "must not resurrect pre-compaction messages: {loaded:?}");
         assert_eq!(loaded[0]["content"], "[summary]");
         assert_eq!(loaded[1]["content"], "after compact");
+
+        // 원본 확장용 미러는 방금 저장한 활성 대화와 같다.
+        let read = |p: &Path| serde_json::from_str::<Value>(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let mirror = crate::session::original_session_file(&dir.to_string_lossy());
+        let (m, saved) = (read(&mirror), read(&sess));
+        let conv = &saved["conversations"][0];
+        for key in ["id", "createdAt", "updatedAt", "messages"] {
+            assert_eq!(m[key], conv[key], "{key}");
+        }
+        assert_eq!(m["workspaceRoot"], json!(dir.to_string_lossy()));
+
+        // 저장과 저장 사이에 다른 프로세스가 제목을 바꿨다 — 들고 있던 내용으로 덮지 않는다.
+        let mut edited = saved.clone();
+        edited["conversations"][0]["title"] = json!("renamed elsewhere");
+        std::fs::write(&sess, edited.to_string()).unwrap();
+        h2.push(json!({ "role": "user", "content": "next" }));
+        save_history_delta(&sess, "r1", &h2, &mut cursor, Some(&dir)).await.unwrap();
+        let after = read(&sess);
+        assert_eq!(after["conversations"][0]["title"], "renamed elsewhere");
+        assert_eq!(after["conversations"][0]["messages"].as_array().unwrap().len(), 3);
+        let _ = std::fs::remove_file(&mirror);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

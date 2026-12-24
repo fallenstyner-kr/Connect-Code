@@ -35,6 +35,7 @@ pub mod exec_trust;
 pub mod file_read_cache;
 pub mod gate;
 pub mod goal;
+pub mod heap_trim;
 pub mod hooks;
 pub mod http_pool;
 pub mod i18n;
