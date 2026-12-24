@@ -174,6 +174,7 @@
 
 ## 15. Recent Major Changes (최신 2026-12-24, 아래로 갈수록 오래됨)
 
+- **긴 실행의 엔진 메모리 증가 (2026-12-24, v1.4.5 위)**: 누수가 아니라 NT 힙 단편화였다 — `connect-engine.exe` 를 세그먼트 힙으로 돌린다(`engine/engine.manifest`, `engine/build.rs` 의 링크 인자). **메모리를 잴 때는 실행 여러 번이 아니라 한 실행을 수백 단계로 늘려 본다.** `RUST/source-revision.md` 참조.
 - **되돌리기·대화 저장의 메모리 줄이기 (2026-12-24, v1.4.4 위)**: `undo.json` 은 바뀐 것이 없으면 다시 쓰지 않고 다른 창이 바꿨을 때만 다시 읽는다(`UndoManager.saved`) — **체크포인트에 새 상태를 더하면 직렬화에 포함돼야 저장된다.** 파일 상한(30개·10MB)에서 빠진 기록은 다음 실행 시작 때 메모리에서도 놓는다. 큰 파일은 `storage::atomic_write_with` 로 흘려 쓴다. 실행이 끝나면 `heap_trim` 이 빈 힙을 돌려준다(Windows 만). `RUST/source-revision.md` 참조.
 - **백그라운드 모드의 메뉴·펼침 목록 (2026-12-23, v1.4.3 위)**: **원래 창 되돌리기의 예외 — 이번 입력이 메뉴·목록을 열었으면 대상 앱을 앞에 둔 채**, 닫히거나 실행이 끝날 때 되돌린다(`RunState.bg_held`·`release_front`). UWP 목록 항목은 UI Automation 으로 누르고 콤보 상자 목록도 캡처한다. VS Code 명령 팔레트·RUN 모드 카드가 끼는 경우는 남은 한계. `RUST/source-revision.md` 참조.
 - **plan2 성능·복원력 묶음 + 템플릿 수정 (2026-12-22, v1.4.3 위)**: 캐시 공유 압축·압축 뒤 상태 복원·턴 결과 합산 예산·재시도 폴백·대체 모델·MCP 병렬 접속·큰 MCP 도구 지연·첨부 이미지 축소·잘린 셸 출력 보관, 템플릿 창의 수정. **동작 변화: `explore` 위임은 읽기 전용.** 만들지 않은 항목(P2-12·19·22·24·35 등)과 이유는 `RUST/source-revision.md`. `RUST/source-revision.md` 참조.

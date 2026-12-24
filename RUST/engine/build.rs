@@ -55,6 +55,23 @@ fn main() {
 
     let mut f = fs::File::create(&out).expect("create bundled_skills.rs");
     f.write_all(src.as_bytes()).expect("write bundled_skills.rs");
+
+    embed_windows_manifest(&manifest);
+}
+
+/// Puts the engine on the Windows segment heap (`engine.manifest`).
+///
+/// A run rebuilds the conversation JSON — tens of thousands of small blocks — on every step. The
+/// default NT heap cannot give the holes back, so a run of hundreds of steps keeps growing although
+/// little is alive. Windows versions without the segment heap (before 10 2004) ignore the setting.
+fn embed_windows_manifest(crate_dir: &Path) {
+    let file = crate_dir.join("engine.manifest");
+    println!("cargo:rerun-if-changed={}", file.display());
+    let target = |key: &str| std::env::var(key).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_OS") == "windows" && target("CARGO_CFG_TARGET_ENV") == "msvc" {
+        println!("cargo:rustc-link-arg-bin=connect-engine=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=connect-engine=/MANIFESTINPUT:{}", file.display());
+    }
 }
 
 fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
