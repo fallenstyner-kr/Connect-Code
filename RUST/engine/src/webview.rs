@@ -46,6 +46,7 @@ pub struct WebviewRenderer {
 fn cleanup_before_forced_exit() {
     crate::tools::cancel_all_background_jobs();
     crate::mcp_pool::shared_pool().shutdown_all();
+    crate::model_server::shutdown_all();
     if let Ok(mut mgr) = crate::p15_mcp_skill::shared_manager().try_lock() {
         mgr.stop_all();
     }

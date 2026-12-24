@@ -6025,7 +6025,7 @@ impl ChildJobGuard {
         self.active_processes()
     }
 
-    fn active_processes(&self) -> u32 {
+    pub(crate) fn active_processes(&self) -> u32 {
         self.accounting().map_or(0, |a| a.active_processes)
     }
 
@@ -6056,7 +6056,7 @@ impl ChildJobGuard {
         (ok != 0).then_some(info)
     }
 
-    fn terminate(&self) {
+    pub(crate) fn terminate(&self) {
         extern "system" {
             fn TerminateJobObject(job: isize, exit_code: u32) -> i32;
         }

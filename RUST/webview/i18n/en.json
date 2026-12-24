@@ -156,6 +156,7 @@
  "permission.scope.path": "Allow Always: {tool} on \"{value}\" (and below) in this folder.",
  "permission.scope.tool": "Allow Always: every {tool} call in this folder.",
  "permission.scope.exec": "Allow Always: run this in this folder until its content changes.",
+ "permission.scope.execAll": "Allow Always: run this in every folder until its content changes.",
  "permission.deny": "Deny",
  "permission.sending": "Selection sent. Waiting for the paused task to resume.",
  "permission.deniedContinue": "Permission denied. The task will continue with a denied tool result.",

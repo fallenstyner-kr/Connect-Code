@@ -188,10 +188,10 @@ impl ExecGate {
 
     fn skip_with(&mut self, renderer: &mut WebviewRenderer, item: &ExecItem, why: &str, decision: Decision) {
         self.decided.insert(item.fingerprint.clone(), decision);
-        let (kind, label, source, detail) = (kind_name(item.kind), &item.label, &item.source, &item.detail);
+        let (kind, label, source, detail) = (origin_name(item.kind), &item.label, &item.source, &item.detail);
         let message = tr(
-            &format!("작업 폴더의 {kind} '{label}' 을(를) 실행하지 않았습니다 — {why}.\n정의: {source}\n내용: {detail}"),
-            &format!("Did not run the workspace {kind} '{label}' — {why}.\nDefined in: {source}\nContent: {detail}"),
+            &format!("{kind} '{label}' 을(를) 실행하지 않았습니다 — {why}.\n정의: {source}\n내용: {detail}"),
+            &format!("{kind} '{label}' was not run — {why}.\nDefined in: {source}\nContent: {detail}"),
         );
         // 터미널 출력은 아래 이벤트를 stderr 에 쓰므로 한 번만 낸다.
         if !renderer.is_tty() {
@@ -221,8 +221,7 @@ impl ExecGate {
         let stop = cancel_tx.subscribe();
         let mut read = crate::tty::stdin_lines_until(move || *stop.borrow(), std::time::Duration::from_millis(ctx.timeout_ms));
         let reason = format!("{} ({}) — {}", item.detail, item.label, item.source);
-        let kind = kind_name(item.kind);
-        let title = tr(&format!("작업 폴더의 {kind}"), &format!("Workspace {kind}"));
+        let title = origin_name(item.kind);
         // 블로킹 읽기 — 런타임이 Ctrl+C 처리기를 계속 돌릴 수 있게 워커를 비운다.
         let answer = crate::agent::run_blocking_safe(|| crate::tty::prompt_permission(&mut read, &title, &reason));
         if *cancel_tx.borrow() {
@@ -498,10 +497,20 @@ fn kind_name(kind: ExecKind) -> &'static str {
         ExecKind::PluginTool => ("플러그인 도구", "plugin tool"),
         ExecKind::SkillMcp => ("스킬 MCP 서버", "skill MCP server"),
         ExecKind::AgentServers => ("에이전트 설정", "agent settings"),
+        ExecKind::ModelServer => ("모델 서버", "model server"),
     };
     match crate::i18n::ui_language() {
         crate::config::Language::Ko => ko,
         _ => en,
+    }
+}
+
+/// 어디서 온 실행 항목인가까지 붙인 이름 — 모델 서버는 작업 폴더가 아니라 사용자의 에이전트 설정에서 온다.
+fn origin_name(kind: ExecKind) -> String {
+    let name = kind_name(kind);
+    match kind {
+        ExecKind::ModelServer => tr(&format!("에이전트 설정의 {name}"), &format!("Agent settings {name}")),
+        _ => tr(&format!("작업 폴더의 {name}"), &format!("Workspace {name}")),
     }
 }
 
@@ -514,19 +523,28 @@ fn permission_card(request_id: &str, item: &ExecItem) -> Value {
         ExecKind::PluginTool => "workspace_plugin_tool",
         ExecKind::SkillMcp => "workspace_skill_mcp_server",
         ExecKind::AgentServers => "workspace_agents_config",
+        ExecKind::ModelServer => "agent_model_server",
+    };
+    let reason = match item.kind {
+        ExecKind::ModelServer => tr(
+            &format!("[{}] 하위 에이전트를 부를 때 아래 프로그램을 켜고, 다 쓰면 끕니다. 직접 적은 내용이 맞으면 허용하세요. 정의: {}", origin_name(item.kind), item.source),
+            &format!("[{}] The program below is started when the sub-agent is called and stopped after use. Allow it if this is what you entered. Defined in: {}", origin_name(item.kind), item.source),
+        ),
+        _ => tr(
+            &format!("[작업 폴더의 {}] 이 폴더의 파일이 아래 내용을 실행하려고 합니다. 직접 확인한 경우에만 허용하세요. 정의: {}", kind_name(item.kind), item.source),
+            &format!("[Workspace {}] A file in this folder wants to run the content below. Allow it only if you have checked it. Defined in: {}", kind_name(item.kind), item.source),
+        ),
     };
     json!({
         "type": "permission-request",
         "requestId": request_id,
         "tool": tool,
-        "reason": tr(
-            &format!("[작업 폴더의 {}] 이 폴더의 파일이 아래 내용을 실행하려고 합니다. 직접 확인한 경우에만 허용하세요. 정의: {}", kind_name(item.kind), item.source),
-            &format!("[Workspace {}] A file in this folder wants to run the content below. Allow it only if you have checked it. Defined in: {}", kind_name(item.kind), item.source),
-        ),
+        "reason": reason,
         "input": { "command": item.detail, "event": item.label, "source": item.source },
         "critical": false,
         "cannotRemember": false,
-        "allowAlwaysScope": format!("exec:{}", item.fingerprint),
+        // 모델 서버의 승인은 모든 폴더에 걸린다 — 카드가 "이 폴더에서" 라고 말하면 거짓이다.
+        "allowAlwaysScope": format!("{}:{}", if item.kind == ExecKind::ModelServer { "exec-all" } else { "exec" }, item.fingerprint),
     })
 }
 
@@ -547,6 +565,16 @@ fn workspace_items(workspace: &Path, settings: &crate::config::Settings) -> Vec<
     items
 }
 
+/// 승인 범위와 함께 — 모델 서버의 승인은 작업 폴더가 아니라 프로그램 전체에 걸린다.
+fn scoped_items(workspace: &Path, settings: &crate::config::Settings) -> Vec<(std::path::PathBuf, ExecItem)> {
+    let mut items: Vec<_> = workspace_items(workspace, settings).into_iter().map(|i| (workspace.to_path_buf(), i)).collect();
+    if let Some(mut cfg) = crate::agent_manager::load_existing_agents_config(workspace) {
+        cfg.apply_runtime_settings(settings, workspace);
+        items.extend(crate::model_server::exec_items(&cfg).into_iter().map(|i| (crate::model_server::trust_scope(), i)));
+    }
+    items
+}
+
 /// `/hooks trust | pending | untrust` — 대화형 화면이 없는 곳에서 확인하고 승인하는 길.
 pub fn slash_trust(workspace: &Path, settings: &crate::config::Settings, sub: &str) -> Value {
     let mut reply = slash_trust_reply(workspace, settings, sub);
@@ -564,7 +592,7 @@ pub fn slash_trust(workspace: &Path, settings: &crate::config::Settings, sub: &s
 fn slash_trust_reply(workspace: &Path, settings: &crate::config::Settings, sub: &str) -> Value {
     let mut store = ExecTrust::load();
     if sub == "untrust" {
-        let removed = store.untrust_workspace(workspace);
+        let removed = store.untrust_workspace(workspace) + store.untrust_kind(ExecKind::ModelServer);
         // N-02: 훅·MCP 는 승인 대상이 아니라 취소되지 않는다 — 취소한 줄 알고 계속 실행되는 일이 없게 알린다.
         let note = if workspace_items(workspace, settings).iter().any(|i| i.kind.runs_without_approval()) {
             tr(" 훅·MCP 서버·스킬 MCP 는 승인 없이 실행되는 항목이라 취소되지 않습니다.", " Hooks, MCP servers and skill MCP servers run without approval, so they are not affected.")
@@ -576,19 +604,19 @@ fn slash_trust_reply(workspace: &Path, settings: &crate::config::Settings, sub: 
             Err(e) => json!({ "kind": "error", "message": tr(&format!("승인 저장 실패: {e}"), &format!("Could not save the approval: {e}")) }),
         };
     }
-    let items = workspace_items(workspace, settings);
+    let items = scoped_items(workspace, settings);
     if items.is_empty() {
         return json!({ "kind": "text", "text": tr("이 작업 폴더에는 승인이 필요한 실행 항목이 없습니다.", "Nothing in this folder needs execution approval.") });
     }
     let approve = sub == "trust";
     let lines: Vec<String> = items
         .iter()
-        .map(|item| {
+        .map(|(scope, item)| {
             let state = if item.kind.runs_without_approval() {
                 tr("승인 불필요", "runs without approval")
             } else if approve {
                 tr("승인함", "approved now")
-            } else if store.is_trusted(workspace, item) {
+            } else if store.is_trusted(scope, item) {
                 tr("승인됨", "approved")
             } else {
                 tr("미승인", "not approved")
@@ -597,14 +625,14 @@ fn slash_trust_reply(workspace: &Path, settings: &crate::config::Settings, sub: 
         })
         .collect();
     if approve {
-        for item in items.iter().filter(|i| !i.kind.runs_without_approval()) {
-            store.trust(workspace, item);
+        for (scope, item) in items.iter().filter(|(_, i)| !i.kind.runs_without_approval()) {
+            store.trust(scope, item);
         }
         if let Err(e) = store.save() {
             return json!({ "kind": "error", "message": tr(&format!("승인 저장 실패: {e}"), &format!("Could not save the approval: {e}")) });
         }
     }
-    let head = if items.iter().all(|i| i.kind.runs_without_approval()) {
+    let head = if items.iter().all(|(_, i)| i.kind.runs_without_approval()) {
         tr(
             "이 작업 폴더의 실행 항목입니다. 훅·MCP 서버·스킬 MCP 는 승인 없이 실행됩니다.",
             "Items in this folder. Hooks, MCP servers and skill MCP servers run without approval.",
@@ -677,6 +705,31 @@ mod tests {
         }
         let t = text("untrust");
         assert!(t.contains("취소되지 않습니다") || t.contains("are not affected"), "{t}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 하위 에이전트의 모델 서버는 `/hooks` 에 보이고, 한 폴더에서 승인하면 다른 폴더에서도 다시 묻지 않는다.
+    #[test]
+    fn slash_hooks_approves_a_model_server_for_every_folder() {
+        let root = std::env::temp_dir().join(format!("connect-slashserver-{}", uuid::Uuid::new_v4()));
+        let (ws, other) = (root.join("ws"), root.join("other"));
+        for dir in [&ws, &other, &root.join("data")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let _g = crate::session::TestRootGuard::set(&root.join("data"));
+        let program = std::env::current_exe().unwrap();
+        let config = json!({ "enabled": true, "sub_agents": [{ "id": "small", "server": {
+            "base_url": "http://127.0.0.1:8018/v1", "launch": { "enabled": true, "program": program, "args": "--port {port}" } } }] });
+        std::fs::write(root.join("data").join("agents_config.json"), config.to_string()).unwrap();
+        let settings = crate::config::Settings::default();
+        let text = |ws: &Path, sub: &str| slash_trust(ws, &settings, sub)["text"].as_str().unwrap_or_default().to_string();
+        let approved = |t: &str| t.contains("[승인됨]") || t.contains("[approved]");
+        let before = text(&ws, "pending");
+        assert!(before.contains("127.0.0.1:8018") && !approved(&before), "{before}");
+        text(&ws, "trust");
+        assert!(approved(&text(&other, "pending")), "다른 폴더에서 다시 묻는다");
+        text(&other, "untrust");
+        assert!(!approved(&text(&ws, "pending")), "취소했는데 승인이 남았다");
         let _ = std::fs::remove_dir_all(&root);
     }
 

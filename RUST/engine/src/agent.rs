@@ -1690,6 +1690,21 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
             }
         }
+        // 하위 에이전트가 필요할 때 켜는 모델 서버 — 부르는 곳은 화면이 없는 태스크라 여기서 미리 한 번 묻는다.
+        // 거절하면 그 에이전트를 부를 때 사유와 함께 실패한다(`model_server`).
+        if let Some(cfg) = existing_am_cfg.as_ref() {
+            let mut cfg = cfg.clone();
+            cfg.apply_runtime_settings(&settings, &cwd);
+            let scope = crate::model_server::trust_scope();
+            for item in crate::model_server::exec_items(&cfg) {
+                let gate_ctx = crate::exec_gate::GateContext { workspace: &scope, ..gate_context(&settings, args, &cwd, &control_file) };
+                if exec_gate.approve(&mut renderer, &gate_ctx, &item, &mut queue, &cancel_tx).await == crate::exec_gate::Approval::Aborted {
+                    let _ = consume_abort(&control_file, &mut queue, &mut aborted_text, &mut aborted_ids, &cancel_tx).await;
+                    stop_reason = "aborted".to_string();
+                    break 'outer;
+                }
+            }
+        }
         // 전체점검 QA(2026-12-04): 승인된(또는 승인이 필요 없는) `agents_config.json`이 로컬 A2A
         // 서버를 요청하면 실제로 띄운다 — 위 승인 절차를 통과(`existing_am_cfg`가 `Some`으로
         // 남아 있음)했을 때만, 데스크톱이 관리하는 실행(`--host-mcp`, 데스크톱이 자기 프로세스

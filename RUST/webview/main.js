@@ -3672,6 +3672,9 @@
     const text = String(scope || "");
     const fill = (key, fallback, values) => Object.entries(values || {})
       .reduce((out, [name, value]) => out.split(`{${name}}`).join(value), tt(key, fallback));
+    if (text.startsWith("exec-all:")) {
+      return tt("permission.scope.execAll", "Allow Always: run this in every folder until its content changes.");
+    }
     if (text.startsWith("exec:")) {
       return tt("permission.scope.exec", "Allow Always: run this in this folder until its content changes.");
     }

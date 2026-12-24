@@ -258,6 +258,9 @@ pub struct AgentServerConfig {
     /// 이미지 생성 서버(`openai_images`)가 만들 그림의 크기 `가로x세로`. 비었거나 맞지 않으면 512x512.
     #[serde(alias = "imageSize")]
     pub image_size: String,
+    /// 하위 에이전트만: 이 서버를 필요할 때 켜고 다 쓰면 끈다(`model_server`).
+    #[serde(skip_serializing_if = "crate::model_server::ModelServerLaunch::is_default")]
+    pub launch: crate::model_server::ModelServerLaunch,
     /// 실행할 때만 채운다(저장 · 화면 전송 안 함) — `apply_runtime_settings` 참조.
     #[serde(skip)]
     pub inherited_api_key: InheritedKey,
@@ -383,6 +386,7 @@ impl Default for AgentServerConfig {
             inherit_main: false,
             profile: String::new(),
             image_size: String::new(),
+            launch: Default::default(),
             inherited_api_key: InheritedKey::default(),
             vision_input: Value::Null,
             mcp_settings: Value::Null,
@@ -1084,6 +1088,12 @@ pub fn validate_agents_config(cfg: &AgentsConfig) -> Result<(), Vec<String>> {
             // `inherit_main` 은 실행할 때 메인 에이전트의 서버로 채워지므로 이 칸의 주소 · 키를 검사하지 않는다.
             if !is_remote_a2a && !sub.server.inherit_main {
                 validate_server(&sub.id, &sub.server, false, &mut errors);
+            }
+            // 프로필을 고른 에이전트의 주소는 실행할 때 정해진다 — 그때 다시 검사한다.
+            if !is_remote_a2a && sub.server.profile.trim().is_empty() {
+                if let Some(Err(why)) = crate::model_server::launch_spec(&sub.server) {
+                    errors.push(format!("{}: {why}", sub.id));
+                }
             }
             validate_mcp_bindings(&sub.id, &sub.mcp_bindings, &mut errors);
             validate_a2a_config(&sub.id, &sub.a2a, true, &mut errors);
@@ -2372,6 +2382,21 @@ pub async fn test_server_connection(server: &AgentServerConfig, cwd: &Path) -> C
         };
     }
 
+    // 필요할 때 켜는 서버는 켜서 시험하고 끈다. 승인하지 않은 프로그램은 시험 단추로도 켜지 않는다.
+    // 데스크톱이 시험을 60초에 끊으므로 그 안에 답한다.
+    let _server_lease = match hold_model_server(server, Some(Duration::from_secs(40)), None).await {
+        Ok(lease) => lease,
+        Err(message) => {
+            return ConnectionTestResult {
+                ok: false,
+                status: "unreachable".to_string(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                models: Vec::new(),
+                model_found: None,
+                message,
+            };
+        }
+    };
     let timeout_sec = server.timeout_sec.clamp(3, 30);
     let client = crate::http_pool::shared_async_client();
 
@@ -3846,6 +3871,8 @@ async fn invoke_sub_agent_inner(
     // 무응답 시간 초과는 2번까지 다시 보낸다(plan/46 K-18). 재시도를 끈 에이전트(`max_retries` 0 · 이미지 서버)는 보내지 않는다.
     let silent_attempts = if max_attempts > 1 { 1 + SILENT_TIMEOUT_RETRIES } else { max_attempts };
     let mut was_cancelled = false;
+    // 필요할 때 켜는 서버 — 도구 루프와 재시도가 모두 끝날 때까지 쥐고 있는다. 켜는 시간은 응답 대기 한도와 따로 잰다.
+    let mut server_lease: Option<crate::model_server::Lease> = None;
     // Z-03: 도구를 한 번이라도 실행했는지 — 그랬다면 실패해도 다시 시도하지 않는다(부작용 도구의 중복 실행 방지).
     let tools_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
     for attempt in 0..max_attempts.max(silent_attempts) {
@@ -3853,6 +3880,15 @@ async fn invoke_sub_agent_inner(
             was_cancelled = true;
             last_err = "cancelled".to_string();
             break;
+        }
+        // 재시도마다 확인한다 — 서버가 중간에 죽었으면 다시 켠다.
+        match hold_model_server(&sub.server, None, cancel).await {
+            Ok(lease) => server_lease = lease.or(server_lease),
+            Err(why) => {
+                was_cancelled = why == "cancelled";
+                last_err = why;
+                break;
+            }
         }
         let tools_ran_run = tools_ran.clone();
         let run = |images: Vec<(&'static str, String)>| {
@@ -3997,6 +4033,7 @@ async fn invoke_sub_agent_inner(
         }
     }
 
+    drop(server_lease);
     let final_state = if was_cancelled {
         crate::a2a::TaskState::Canceled
     } else {
@@ -4041,6 +4078,30 @@ async fn invoke_sub_agent_inner(
         a2a_state: Some(final_state_str.to_string()),
         protocol: protocol_label,
         mcp_tools_used: Vec::new(),
+    }
+}
+
+/// "필요할 때 켜기" 서버면 켜서(또는 이미 켜진 것에 붙어) 표를 돌려준다. 그 밖의 서버는 `None`.
+async fn hold_model_server(
+    server: &AgentServerConfig,
+    startup_limit: Option<Duration>,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Result<Option<crate::model_server::Lease>, String> {
+    let mut spec = match crate::model_server::launch_spec(server) {
+        None => return Ok(None),
+        Some(spec) => spec?,
+    };
+    if let Some(limit) = startup_limit {
+        spec = spec.with_startup_at_most(limit);
+    }
+    let item = spec.exec_item();
+    if !crate::exec_gate::is_approved(&crate::model_server::trust_scope(), &item) {
+        return Err(crate::exec_gate::refusal(&item));
+    }
+    let note = |text: &str| live_note("tool", &format!("⏻ {text}"));
+    tokio::select! {
+        lease = crate::model_server::acquire(&spec, &note) => lease.map(Some),
+        _ = wait_cancelled_opt(cancel) => Err("cancelled".to_string()),
     }
 }
 

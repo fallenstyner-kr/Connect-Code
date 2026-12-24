@@ -142,6 +142,9 @@
       if (sub.server && typeof sub.server === "object") {
         if (sub.server.top_k == null) sub.server.top_k = 0;
         sub.server.inherit_main = sub.server.inherit_main === true;
+        sub.server.launch = Object.assign({
+          enabled: false, program: "", args: "", env: "", idle_sec: 60, startup_timeout_sec: 180
+        }, sub.server.launch || {});
       }
       if (!Array.isArray(sub.skills)) sub.skills = [];
       if (!Array.isArray(sub.mcp_bindings)) sub.mcp_bindings = [];
@@ -717,6 +720,34 @@
         : "";
       var connectionHidden = isMain || inherit || !!picked;
 
+      // 필요할 때 켜고 다 쓰면 끄는 서버 — 메인 서버를 따르는 에이전트에는 해당하지 않는다.
+      var launch = srv.launch || {};
+      var launchBox = (isMain || inherit) ? "" :
+        '<label class="cc-am-field" style="flex-direction:row;align-items:center;gap:8px;cursor:pointer">' +
+        '  <input type="checkbox" id="ccAmLaunchOn"' + (launch.enabled ? " checked" : "") + '/>' +
+        '  <span class="cc-am-label" style="margin:0">' + esc(ko ? "이 서버를 필요할 때 켜고 다 쓰면 끄기" : "Start this server when needed and stop it after use") + '</span>' +
+        '</label>' +
+        (!launch.enabled ? "" :
+          blueNote(ko
+            ? "이 에이전트를 부를 때 아래 프로그램을 켜고, 마지막 사용 뒤 유휴 시간이 지나면 끕니다. Base URL 은 이 PC 주소(예: http://127.0.0.1:8018/v1)여야 합니다. 이미 켜져 있는 서버는 그대로 쓰고 끄지 않습니다. 처음 한 번 실행 승인을 묻습니다."
+            : "The program below is started when this agent is called and stopped once it has been idle. The Base URL must be on this PC (for example http://127.0.0.1:8018/v1). A server that is already running is used as is and never stopped. You are asked to approve it once.") +
+          '<div class="cc-am-field">' +
+          '  <span class="cc-am-label">' + esc(ko ? "실행 파일 (전체 경로)" : "Program (full path)") + '</span>' +
+          '  <input class="cc-am-input" id="ccAmLaunchProgram" type="text" spellcheck="false" placeholder="D:\\llama.cpp\\llama-server.exe" value="' + esc(launch.program || "") + '"/>' +
+          '</div>' +
+          '<div class="cc-am-field">' +
+          '  <span class="cc-am-label">' + esc(ko ? "실행 인자 (공백이 든 값은 \"…\" 로, {port} 는 Base URL 의 포트)" : "Arguments (quote values with spaces; {port} is the Base URL port)") + '</span>' +
+          '  <textarea class="cc-am-input" id="ccAmLaunchArgs" rows="3" spellcheck="false" placeholder="-m &quot;D:\\models\\small.gguf&quot; --host 127.0.0.1 --port {port} -c 16384">' + esc(launch.args || "") + '</textarea>' +
+          '</div>' +
+          '<div class="cc-am-field">' +
+          '  <span class="cc-am-label">' + esc(ko ? "환경 변수 (한 줄에 하나씩 이름=값, 비워도 됨)" : "Environment variables (NAME=value, one per line; optional)") + '</span>' +
+          '  <textarea class="cc-am-input" id="ccAmLaunchEnv" rows="2" spellcheck="false" placeholder="GGML_VK_VISIBLE_DEVICES=0">' + esc(launch.env || "") + '</textarea>' +
+          '</div>' +
+          '<div class="cc-am-grid2">' +
+          '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "유휴 후 끄기 (초, 0 = 바로)" : "Stop after idle (sec, 0 = at once)") + '</span><input class="cc-am-input" id="ccAmLaunchIdle" type="number" min="0" max="86400" value="' + esc(launch.idle_sec != null ? launch.idle_sec : 60) + '"/></div>' +
+          '  <div class="cc-am-field"><span class="cc-am-label">' + esc(ko ? "켜기 제한 시간 (초)" : "Startup limit (sec)") + '</span><input class="cc-am-input" id="ccAmLaunchStart" type="number" min="5" max="1800" value="' + esc(launch.startup_timeout_sec != null ? launch.startup_timeout_sec : 180) + '"/></div>' +
+          '</div>');
+
       rightTabBody =
         remoteBanner +
         mainNote +
@@ -762,6 +793,7 @@
         '  <input class="cc-am-input" id="ccAmModelInput" type="text" placeholder="qwen2.5-coder:14b / gpt-4o" value="' + esc(srv.model_id || "") + '"/>' +
         '</div>' +
         '')) +
+        launchBox +
         '<div class="cc-am-grid2">' +
         '  <div class="cc-am-field"><span class="cc-am-label">Temperature (0~2)</span><input class="cc-am-input" id="ccAmTemp" type="number" step="0.05" min="0" max="2" value="' + esc(srv.temperature != null ? srv.temperature : 0.2) + '"/></div>' +
         '  <div class="cc-am-field"><span class="cc-am-label">Top P (0~1)</span><input class="cc-am-input" id="ccAmTopP" type="number" step="0.05" min="0" max="1" value="' + esc(srv.top_p != null ? srv.top_p : 0.9) + '"/></div>' +
@@ -1482,6 +1514,22 @@
     if (maxt) maxt.addEventListener("change", function () { agent.server.max_tokens = parseInt(maxt.value, 10) || 2048; markMainEdited(); state.dirty = true; });
     if (topk) topk.addEventListener("change", function () { agent.server.top_k = Math.max(0, parseInt(topk.value, 10) || 0); markMainEdited(); state.dirty = true; });
     if (ctxw) ctxw.addEventListener("change", function () { agent.server.context_window = parseInt(ctxw.value, 10) || 32768; markMainEdited(); state.dirty = true; });
+    var launchOn = bd.querySelector("#ccAmLaunchOn");
+    if (launchOn) {
+      var launchCfg = agent.server.launch = agent.server.launch || {};
+      launchOn.addEventListener("change", function () { launchCfg.enabled = launchOn.checked; state.dirty = true; render(); });
+      [["#ccAmLaunchProgram", "program"], ["#ccAmLaunchArgs", "args"], ["#ccAmLaunchEnv", "env"]].forEach(function (f) {
+        var el = bd.querySelector(f[0]);
+        if (el) el.addEventListener("input", function () { launchCfg[f[1]] = el.value.trim(); state.dirty = true; });
+      });
+      [["#ccAmLaunchIdle", "idle_sec", 0, 86400, 60], ["#ccAmLaunchStart", "startup_timeout_sec", 5, 1800, 180]].forEach(function (f) {
+        var el = bd.querySelector(f[0]);
+        if (el) el.addEventListener("change", function () {
+          launchCfg[f[1]] = Math.round(Math.max(f[2], Math.min(f[3], numberOr(el.value, f[4]))));
+          state.dirty = true;
+        });
+      });
+    }
     if (imgsz) imgsz.addEventListener("input", function () { agent.server.image_size = imgsz.value.trim(); state.dirty = true; });
 
     function triggerProbe() {

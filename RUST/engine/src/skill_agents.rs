@@ -459,6 +459,7 @@ pub fn refresh_legacy_dev_agents(cfg: &mut AgentsConfig) -> usize {
             new.server.api_key_ref = own.api_key_ref.clone();
             new.server.model_id = own.model_id.clone();
             new.server.profile = own.profile.clone();
+            new.server.launch = own.launch.clone();
         }
         *sub = new;
         upgraded += 1;

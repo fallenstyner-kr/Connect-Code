@@ -896,6 +896,8 @@ fn shutdown_on_exit_fast(
     busy_on_exit: &Arc<AtomicBool>,
     local_a2a_on_exit: &Arc<Mutex<LocalA2aInner>>,
 ) {
+    // 이 프로세스의 로컬 A2A 서버가 켠 모델 서버(엔진이 켠 것은 엔진이 끈다).
+    connect_engine::model_server::shutdown_all();
     if let Ok(g) = size_on_loop.try_lock() {
         let (w, h) = *g;
         // 전체점검 QA item11: 크기와 같은 저장 호출에 위치(windowX/windowY)도 함께 싣는다 —

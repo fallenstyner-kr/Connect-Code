@@ -44,6 +44,7 @@ fn main() {
     // 자동으로 거두지 않는다) — 종료 전에 정리한다.
     // 서브 에이전트가 빌려 쓰던 풀의 MCP 서버도 함께 끝낸다.
     connect_engine::mcp_pool::shared_pool().shutdown_all();
+    connect_engine::model_server::shutdown_all();
     // 스킬 MCP 호출이 락을 쥔 채 멈춰 있으면 종료까지 멈춘다 — 잠깐만 기다린다.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {

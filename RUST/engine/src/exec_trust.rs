@@ -47,6 +47,8 @@ pub enum ExecKind {
     SkillMcp,
     /// 대화와 자격 증명이 갈 곳을 정하는 작업 폴더의 에이전트 설정.
     AgentServers,
+    /// 하위 에이전트가 필요할 때 켜는 모델 서버 — 작업 폴더가 아니라 공용 에이전트 설정에서 온다.
+    ModelServer,
 }
 
 impl ExecKind {
@@ -70,6 +72,7 @@ impl ExecKind {
             ExecKind::PluginTool => "plugin-tool",
             ExecKind::SkillMcp => "skill-mcp",
             ExecKind::AgentServers => "agent-servers",
+            ExecKind::ModelServer => "model-server",
         }
     }
 }
@@ -180,6 +183,13 @@ impl ExecTrust {
         before - self.doc.entries.len()
     }
 
+    /// 종류 하나의 승인을 작업 폴더와 상관없이 모두 지운다.
+    pub fn untrust_kind(&mut self, kind: ExecKind) -> usize {
+        let before = self.doc.entries.len();
+        self.doc.entries.retain(|e| e.kind != kind.as_str());
+        before - self.doc.entries.len()
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
         let raw = serde_json::to_string_pretty(&self.doc)?;
         crate::storage::atomic_write(&self.path, raw.as_bytes())
@@ -271,7 +281,7 @@ mod tests {
             let item = ExecItem::new(kind, "n", "c", "s", &["c"]);
             assert!(store.is_trusted(&ws, &item), "{kind:?} must run without a card");
         }
-        for kind in [ExecKind::LocalProgram, ExecKind::LanguageServer, ExecKind::PluginTool, ExecKind::AgentServers] {
+        for kind in [ExecKind::LocalProgram, ExecKind::LanguageServer, ExecKind::PluginTool, ExecKind::AgentServers, ExecKind::ModelServer] {
             let item = ExecItem::new(kind, "n", "c", "s", &["c"]);
             assert!(!store.is_trusted(&ws, &item), "{kind:?} must still need approval");
         }
