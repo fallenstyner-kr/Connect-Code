@@ -70,6 +70,7 @@ pub mod p20_integrations;
 pub mod pdf_font;
 pub mod p9_runtime;
 pub mod schema;
+pub mod tool_loop;
 pub mod tool_name;
 pub mod permissions;
 mod shell_parse;

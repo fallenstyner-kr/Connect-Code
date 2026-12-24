@@ -29,6 +29,15 @@ struct Entry {
     offset: usize,
     limit: Option<usize>,
     resident_in_history: bool,
+    /// "바뀌지 않음" 짧은 답을 이미 준 읽기 — 그래도 다시 읽으면 내용을 준다. 안 그러면 내용을 찾지 못한
+    /// 모델이 같은 읽기를 되풀이하다 도구 반복으로 멈춘다.
+    shortcut_used: bool,
+}
+
+impl Entry {
+    fn is_same_read(&self, len: u64, mtime_nanos: u128, offset: usize, limit: Option<usize>) -> bool {
+        self.resident_in_history && self.len == len && self.mtime_nanos == mtime_nanos && self.offset == offset && self.limit == limit
+    }
 }
 
 /// 경로 정규화 — Windows는 대소문자를 구분하지 않으므로 소문자로 통일하고, 구분자를 `/`로 맞춘다.
@@ -66,11 +75,14 @@ impl FileReadCache {
         let Some(e) = self.entries.get(&cache_key(path)) else {
             return false;
         };
-        e.resident_in_history
-            && e.len == len
-            && e.mtime_nanos == mtime_nanos
-            && e.offset == offset
-            && e.limit == limit
+        !e.shortcut_used && e.is_same_read(len, mtime_nanos, offset, limit)
+    }
+
+    /// 이 파일의 짧은 답을 모델에게 줬다 — 같은 읽기가 또 오면 [`Self::is_unchanged`] 가 거짓이 된다.
+    pub fn mark_shortcut_used(&mut self, path: &str) {
+        if let Some(e) = self.entries.get_mut(&cache_key(path)) {
+            e.shortcut_used = true;
+        }
     }
 
     /// `read_file` 성공 직후 호출 — 이 범위가 지금부터 히스토리에 남아 있다고 기록한다.
@@ -84,9 +96,11 @@ impl FileReadCache {
                 self.entries.remove(&oldest);
             }
         }
+        // 짧은 답을 무시하고 다시 읽은 것이면 그 사실을 이어 간다.
+        let shortcut_used = self.entries.get(&key).is_some_and(|e| e.shortcut_used && e.is_same_read(len, mtime_nanos, offset, limit));
         self.entries.insert(
             key,
-            Entry { len, mtime_nanos, offset, limit, resident_in_history: true },
+            Entry { len, mtime_nanos, offset, limit, resident_in_history: true, shortcut_used },
         );
     }
 
@@ -138,6 +152,22 @@ mod tests {
 
         c.mark_read("a.txt", 10, 1, 1, None);
         assert!(c.is_unchanged("a.txt", 10, 1, 1, None), "다시 읽으면 단축 응답이 복구된다");
+    }
+
+    #[test]
+    fn the_shortcut_is_given_once_until_the_file_or_history_changes() {
+        let mut c = FileReadCache::new();
+        c.mark_read("a.txt", 10, 1, 1, None);
+        c.mark_shortcut_used("a.txt");
+        assert!(!c.is_unchanged("a.txt", 10, 1, 1, None));
+        c.mark_read("a.txt", 10, 1, 1, None);
+        assert!(!c.is_unchanged("a.txt", 10, 1, 1, None), "무시하고 다시 읽은 파일은 계속 내용을 준다");
+        c.mark_read("a.txt", 11, 2, 1, None);
+        assert!(c.is_unchanged("a.txt", 11, 2, 1, None), "파일이 바뀌면 처음부터");
+        c.mark_shortcut_used("a.txt");
+        c.mark_all_evicted();
+        c.mark_read("a.txt", 11, 2, 1, None);
+        assert!(c.is_unchanged("a.txt", 11, 2, 1, None), "압축으로 지운 뒤에도 처음부터");
     }
 
     #[test]

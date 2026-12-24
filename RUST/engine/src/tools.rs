@@ -1799,14 +1799,8 @@ impl ToolExecutor {
             if !path.is_empty() {
                 if let Some((len, mtime_nanos)) = stat_signature(cwd, path) {
                     if self.file_read_cache.is_unchanged(path, len, mtime_nanos, offset, limit) {
-                        return ToolOutcome::ok(
-                            "file_unchanged: previously read content is still in context",
-                            json!({
-                                "path": path,
-                                "unchanged": true,
-                                "note": "file_unchanged: previously read content is still in context",
-                            }),
-                        );
+                        self.file_read_cache.mark_shortcut_used(path);
+                        return unchanged_read(path);
                     }
                 }
             }
@@ -1897,14 +1891,7 @@ impl ToolExecutor {
         }
         let (len, mtime_nanos) = stat_signature(cwd, path)?;
         if self.file_read_cache.is_unchanged(path, len, mtime_nanos, offset, limit) {
-            return Some(ToolOutcome::ok(
-                "file_unchanged: previously read content is still in context",
-                json!({
-                    "path": path,
-                    "unchanged": true,
-                    "note": "file_unchanged: previously read content is still in context",
-                }),
-            ));
+            return Some(unchanged_read(path));
         }
         None
     }
@@ -1914,10 +1901,11 @@ impl ToolExecutor {
         if !outcome.ok {
             return;
         }
+        let input = normalize_tool_input(raw_input);
         if outcome.result.get("unchanged").and_then(|v| v.as_bool()) == Some(true) {
+            self.file_read_cache.mark_shortcut_used(input["path"].as_str().unwrap_or(""));
             return;
         }
-        let input = normalize_tool_input(raw_input);
         let path = input["path"].as_str().unwrap_or("");
         if path.is_empty() {
             return;
@@ -1949,6 +1937,12 @@ impl ToolExecutor {
             self.file_read_cache.mark_read(path, len, mtime_nanos, offset, limit);
         }
     }
+}
+
+/// 같은 범위를 다시 읽었을 때의 짧은 답. 한 번만 준다 — 모델이 그래도 다시 읽으면 내용을 돌려준다.
+fn unchanged_read(path: &str) -> ToolOutcome {
+    let note = "file_unchanged: this file has not changed since you last read this range, and that read_file result is still in the conversation. Use it and go on with the next step. If you cannot find it, call read_file again and the content will be returned.";
+    ToolOutcome::ok(note, json!({ "path": path, "unchanged": true, "note": note }))
 }
 
 /// plan/01 §3.2: `ToolExecutor` 의 가변 상태를 건드리지 않는 순수 읽기 전용 도구 실행기.
@@ -8243,6 +8237,12 @@ pub(crate) mod tests {
         let second = exec.execute("read_file", &json!({ "path": "a.txt" }), &dir, PermissionMode::WorkspaceWrite);
         assert!(second.ok);
         assert_eq!(second.result["unchanged"], json!(true), "{:?}", second.result);
+        // 짧은 답을 받고도 또 읽으면 내용을 준다 — 병렬 배치 경로도 같다.
+        assert!(exec.try_read_file_cached(&dir, &json!({ "path": "a.txt" })).is_none());
+        for _ in 0..2 {
+            let again = exec.execute("read_file", &json!({ "path": "a.txt" }), &dir, PermissionMode::WorkspaceWrite);
+            assert_eq!(again.result["content"], "hello", "{:?}", again.result);
+        }
 
         // 파일이 바뀌면(mtime 도 함께 바뀜) 캐시를 믿지 않고 실제로 다시 읽어야 한다.
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -8252,6 +8252,21 @@ pub(crate) mod tests {
         assert_eq!(third.result["content"], "hello world");
         assert_ne!(third.result["unchanged"], json!(true), "{:?}", third.result);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 병렬 배치에서 받은 짧은 답도 "이미 한 번 줬다"로 남는다.
+    #[test]
+    fn a_prefetched_unchanged_reply_is_given_only_once() {
+        let dir = ws();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let mut exec = ToolExecutor::new("s");
+        let input = json!({ "path": "a.txt" });
+        assert!(exec.execute("read_file", &input, &dir, PermissionMode::WorkspaceWrite).ok);
+        let hit = exec.try_read_file_cached(&dir, &input).expect("첫 재읽기는 짧은 답");
+        assert_eq!(hit.result["unchanged"], true);
+        exec.record_read_file_outcome(&dir, &input, &hit);
+        assert!(exec.try_read_file_cached(&dir, &input).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

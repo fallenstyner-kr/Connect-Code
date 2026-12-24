@@ -881,11 +881,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
     // RC5-7: `--phase-max-iterations` — (계획 시작 시 iterations, 계획 전체 턴 상한 = 단계당 상한 × 단계 수).
     let mut plan_iteration_cap: Option<(u32, u32)> = None;
     let mut warned_large_undo: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // 툴 루프 가드 — 원본 `ConversationRuntime` 의 동일 fingerprint 반복 감지.
-    // 같은 도구 호출 세트가 연속 3회면 무한 루프로 보고 중단.
-    let mut last_tool_fp: Option<String> = None;
-    let mut tool_fp_streak = 0u32;
-    const TOOL_LOOP_LIMIT: u32 = 3;
     // plan(진행) 이벤트 중복 제거 — 원본 `ttyRenderer`(터미널 렌더러).
     let mut plan_dedup = crate::tty::PlanDeduper::new();
     // 작은 창에서 `tool_search` 로 찾아 "풀어 준" 도구 이름 — 이번 실행 내내 유지된다
@@ -2031,8 +2026,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let mut turn_text = String::new();
         // 도구 호출 앞의 말 다음에 오는 글은 빈 줄로 나눈다 — 길이 이어쓰기 조각은 그대로 붙인다.
         let mut segment_break = false;
-        let mut tool_fp_streak = 0u32;
-        let mut last_tool_fp: Option<String> = None;
+        // 툴 루프 가드 — 원본 `ConversationRuntime` 의 동일 fingerprint 반복 감지(`tool_loop.rs`).
+        let mut loop_guard = crate::tool_loop::ToolLoopGuard::default();
         let auto_continue_enabled = settings.raw_bool("runtime.autoContinueUntilComplete", true);
         let max_auto_continues = settings
             .raw_u64("runtime.maxAutoContinues", 99)
@@ -2063,7 +2058,6 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
         let mut todo_attempts = 0u32;
         let mut promise_attempts = 0u32;
         let mut verify_retries = 0u32;
-        let mut tool_loop_recoveries = 0u32;
         let mut overload_streak = 0u32;
         // 앞 지시가 실패로 끝났어도 그 재시도 방식(새 연결·스트리밍 없음)은 넘기지 않는다(plan/45 F-07).
         provider.prepare_retry("");
@@ -3281,74 +3275,50 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
             }
             note_progress(&session_file, &history, saved_cursor);
 
-            // 툴 루프 가드 — 이번 턴의 도구 호출 지문을 센다.
-            let fp: String = turn
-                .tool_calls
-                .iter()
-                .map(|tc| {
-                    use sha2::{Digest, Sha256};
-                    let mut h = Sha256::new();
-                    h.update(tc.name.as_bytes());
-                    h.update(tc.input.to_string().as_bytes());
-                    let digest = h.finalize();
-                    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-                    let name = &tc.name;
-                    format!("{name}:{hex}")
-                })
-                .collect::<Vec<_>>()
-                .join("|");
-            if Some(fp.clone()) == last_tool_fp {
-                tool_fp_streak += 1;
-            } else {
-                tool_fp_streak = 1;
-                last_tool_fp = Some(fp.clone());
-            }
-            if tool_fp_streak >= TOOL_LOOP_LIMIT {
-                if auto_continue_enabled
-                    && tool_loop_recoveries < 2
-                    && auto_continues < max_auto_continues
-                {
-                    tool_loop_recoveries += 1;
+            // 툴 루프 가드 — 같은 호출 묶음이 이어지면 실행하지 않는다.
+            match loop_guard.observe(&turn.tool_calls, auto_continue_enabled && auto_continues < max_auto_continues) {
+                crate::tool_loop::Verdict::Run => {}
+                crate::tool_loop::Verdict::Recover(attempt) => {
                     auto_continues += 1;
-                    tool_fp_streak = 0;
-                    last_tool_fp = None;
-                    let nudge = format!(
-                        "[Tool Loop Recovery] attempt {tool_loop_recoveries}/2: Identical tool call repeated {} times. Change your parameters or approach, verify what is missing, and move on to the next step.",
-                        TOOL_LOOP_LIMIT
-                    );
-                    for tc in &turn.tool_calls {
-                        history.push(json!({
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "content": json!({ "ok": false, "error": nudge }).to_string(),
-                        }));
+                    let results = crate::tool_loop::recovery_results(&history, &turn.tool_calls, attempt);
+                    let turn_start = history.len();
+                    for (tc, result) in turn.tool_calls.iter().zip(results) {
+                        history.push(json!({ "role": "tool", "tool_call_id": tc.id, "content": result.to_string() }));
                     }
+                    crate::tool_loop::log_unlogged_calls(&mut exec_log, &turn.tool_calls, &Default::default(), &history[turn_start..], iterations);
+                    let limit = crate::tool_loop::MAX_RECOVERIES;
                     renderer.event(&json!({
                         "type": "status",
-                        "message": crate::i18n::tr(&format!("동일 도구 반복 감지로 다른 접근 유도 ({tool_loop_recoveries}/2)"), &format!("Same tool call repeated; asking for another approach ({tool_loop_recoveries}/2)")),
+                        "message": crate::i18n::tr(&format!("동일 도구 반복 감지로 다른 접근 유도 ({attempt}/{limit})"), &format!("Same tool call repeated; asking for another approach ({attempt}/{limit})")),
                     }));
                     journal.record(
                         crate::journal::RULE,
-                        &format!("tool-loop recovery {tool_loop_recoveries}/2"),
+                        &format!("tool-loop recovery {attempt}/{limit}"),
                         iterations,
                     );
                     continue;
                 }
-                // 응답 없는 호출을 남기면 이 대화의 다음 요청을 서버가 거절한다.
-                let stopped = "[Tool Loop] Stopped: this identical call was repeated too many times and was not run.";
-                for tc in &turn.tool_calls {
-                    history.push(json!({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": json!({ "ok": false, "error": stopped }).to_string(),
+                crate::tool_loop::Verdict::Stop(times) => {
+                    // 응답 없는 호출을 남기면 이 대화의 다음 요청을 서버가 거절한다.
+                    let stopped = "[Tool Loop] Stopped: this identical call was repeated too many times and was not run.";
+                    let turn_start = history.len();
+                    for tc in &turn.tool_calls {
+                        history.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json!({ "ok": false, "error": stopped }).to_string(),
+                        }));
+                    }
+                    crate::tool_loop::log_unlogged_calls(&mut exec_log, &turn.tool_calls, &Default::default(), &history[turn_start..], iterations);
+                    // 이어 가는 지시가 "바뀌지 않음" 만 돌려받고 곧바로 다시 멈추지 않게 한다.
+                    executor.mark_all_files_evicted();
+                    stop_reason = "tool-loop".to_string();
+                    renderer.event(&json!({
+                        "type": "userMessage",
+                        "event": { "message": crate::i18n::tr(&format!("동일 도구 호출이 {times}회 반복되어 중단했습니다. 지시를 바꿔 주세요."), &format!("Stopped: the same tool call repeated {times} times. Try rephrasing the request.")), "level": "warning" },
                     }));
+                    break 'outer;
                 }
-                stop_reason = "tool-loop".to_string();
-                renderer.event(&json!({
-                    "type": "userMessage",
-                    "event": { "message": crate::i18n::tr(&format!("동일 도구 호출이 {tool_fp_streak}회 반복되어 중단했습니다. 지시를 바꿔 주세요."), &format!("Stopped: the same tool call repeated {tool_fp_streak} times. Try rephrasing the request.")), "level": "warning" },
-                }));
-                break 'outer;
             }
 
             // 도구 호출 — plan/01 §3.2: 연속된 순수 읽기 전용 호출은 `partition_tool_calls`로
@@ -3396,6 +3366,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 stream_outcomes = map;
             }
             let turn_tools_start = history.len();
+            // 실행 로그에 적은 호출의 순번 — 실행 전에 막힌 나머지는 턴 끝에 한 번에 적는다.
+            let mut logged_calls: std::collections::HashSet<usize> = std::collections::HashSet::new();
             for batch in tool_batches {
                 let batch_indices: Vec<usize> = match batch {
                     tools::ExecutionBatch::Parallel(idxs) => idxs,
@@ -3573,36 +3545,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     // plan/03 §3.2: 고정 스키마 브리지(`call_deferred_tool` 또는 `tool_search`의 `call` 인자)로
                     // 지연 도구를 호출한 경우, 실제 대상 도구와 인자로 풀어 기존 권한 게이트·실행·훅 경로를
                     // 그대로 통과시킨다(루트 `tools_schema` 변이 없이 KV-캐시 보존).
-                    let bridged_tc = {
-                        let orig = &turn.tool_calls[tc_idx];
-                        if orig.name == "call_deferred_tool" {
-                            let target = orig.input["name"].as_str().unwrap_or("").trim();
-                            if !target.is_empty() {
-                                let args_val = orig.input.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                                Some(crate::provider::ToolCall {
-                                    id: orig.id.clone(),
-                                    name: deferred_target_name(target),
-                                    input: args_val,
-                                })
-                            } else {
-                                None
-                            }
-                        } else if orig.name == "tool_search" {
-                            let target = orig.input["call"].as_str().unwrap_or("").trim();
-                            if !target.is_empty() {
-                                let args_val = orig.input.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                                Some(crate::provider::ToolCall {
-                                    id: orig.id.clone(),
-                                    name: deferred_target_name(target),
-                                    input: args_val,
-                                })
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    };
+                    let bridged_tc = bridged_call(&turn.tool_calls[tc_idx]);
                     // 지연 도구 브리지로 부른 `delegate_task` 도 같은 규칙을 따른다.
                     let bridged_tc = bridged_tc.map(|mut tc| {
                         if let Some(cfg) = am_cfg.as_ref() {
@@ -3825,6 +3768,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         val
                     });
                     plan_tool_calls = plan_tool_calls.saturating_add(1);
+                    logged_calls.insert(tc_idx);
                     match &tool_output {
                         Ok(val) => exec_log.tool(&tc.name, &input, val["ok"] != false, "", iterations),
                         Err(msg) => exec_log.tool(&tc.name, &input, false, msg, iterations),
@@ -4969,6 +4913,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                     &input
                 };
                 exec_log.tool(&tc.name, log_input, outcome.ok, &outcome.message, iterations);
+                logged_calls.insert(tc_idx);
                 // 도구 출력 게이트 — 성공/실패/타임아웃 구분 없이 과대 출력을 보관함으로 격리한다 (`BUG-006` · `BUG-014`).
                 // 복원 결과(`context_restore`)는 게이트에 다시 걸지 않는다 (`N-05`).
                 let restores = tools::normalize_tool_name(&tc.name) == "context_restore";
@@ -5160,6 +5105,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                 }
                 }
             }
+            crate::tool_loop::log_unlogged_calls(&mut exec_log, &turn.tool_calls, &logged_calls, &history[turn_tools_start..], iterations);
             // plan2 P2-2: 하나씩은 작아도 한 턴의 도구 결과 합이 창을 크게 차지하면 큰 것부터 줄인다.
             if gate_enabled && turn_tools_start < history.len() {
                 let repo = crate::gate::ArtifactRepository::open(&cwd);
@@ -6405,6 +6351,21 @@ fn request_budget(flag: Option<&str>) -> Option<Duration> {
 /// 지연 도구 브리지의 대상 이름 — 내장 도구는 별칭을 받지만 MCP 이름은 글자 그대로여야 찾는다.
 fn deferred_target_name(target: &str) -> String {
     if target.starts_with("mcp_") { target.to_string() } else { tools::normalize_tool_name(target) }
+}
+
+/// 지연 도구 브리지(`call_deferred_tool`, `tool_search` 의 `call`)로 부른 호출을 실제 대상으로 푼다.
+pub(crate) fn bridged_call(orig: &crate::provider::ToolCall) -> Option<crate::provider::ToolCall> {
+    let target = match orig.name.as_str() {
+        "call_deferred_tool" => &orig.input["name"],
+        "tool_search" => &orig.input["call"],
+        _ => return None,
+    };
+    let target = target.as_str().unwrap_or("").trim();
+    (!target.is_empty()).then(|| crate::provider::ToolCall {
+        id: orig.id.clone(),
+        name: deferred_target_name(target),
+        input: orig.input.get("arguments").cloned().unwrap_or_else(|| json!({})),
+    })
 }
 
 /// 과대한 도구 결과는 보관함에 넣고 머리·꼬리만 돌려준다.
@@ -14795,12 +14756,46 @@ pub(crate) mod tests {
             last_msgs.iter().any(|m| m["role"] == "tool" && m["tool_call_id"] == "l3"),
             "tool-loop recovery must pair tool_call_id l3"
         );
+        let recovered = last_msgs.iter().find(|m| m["tool_call_id"] == "l3").unwrap()["content"].as_str().unwrap();
+        assert!(recovered.contains("`read_file`") && recovered.contains("hello world"), "반복된 호출과 그 결과를 알려야 한다: {recovered}");
         for pair in last_msgs.windows(2) {
             assert!(
                 !(pair[0]["role"] == "user" && pair[1]["role"] == "user"),
                 "consecutive user roles after tool-loop recovery: {last_msgs:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 진행이 있으면 안내 횟수가 다시 차서, 띄엄띄엄 생긴 반복 세 번으로 긴 실행이 멈추지 않는다.
+    /// 짧은 "바뀌지 않음" 답은 한 번만 나가고, 그 뒤 같은 읽기에는 내용이 온다.
+    #[tokio::test]
+    async fn separate_loops_in_a_long_run_do_not_stop_it() {
+        let _guard = AGENT_RUN_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("connect-loop-refill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "hello world").unwrap();
+        let mut turns = Vec::new();
+        for lap in 0..4 {
+            for i in 0..3 {
+                turns.push(sse_tool_turn(&format!("l{lap}-{i}"), "read_file", json!({ "path": "note.txt" })));
+            }
+            for i in 0..10 {
+                std::fs::write(dir.join(format!("f{lap}-{i}.txt")), "other").unwrap();
+                turns.push(sse_tool_turn(&format!("f{lap}-{i}"), "read_file", json!({ "path": format!("f{lap}-{i}.txt") })));
+            }
+        }
+        let expected = turns.len() + 1;
+        turns.push(sse_text_turn("완료했습니다.", "stop"));
+        let (base_url, reqs) = spawn_scripted_sse_server(turns).await;
+        run_command(&make_test_args(&dir, "read the notes", &base_url, json!({}))).await.unwrap();
+
+        let captured = reqs.lock().await;
+        assert_eq!(captured.len(), expected, "네 번째 반복까지 멈추지 않아야 한다");
+        let sent = captured.last().unwrap()["messages"].to_string();
+        assert_eq!(sent.matches("[Tool Loop Recovery] attempt 1/2").count(), 4);
+        assert!(!sent.contains("attempt 2/2"));
+        assert_eq!(sent.matches("file_unchanged").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
