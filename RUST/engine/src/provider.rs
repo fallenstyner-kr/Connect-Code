@@ -166,6 +166,100 @@ fn stream_max_lifetime_ms(settings: &Settings) -> u64 {
 /// 헤더 대기 시간 초과 오류에 붙는 표식 — 호출자(재시도 루프)가 "응답 없음" 을 가려낸다.
 pub const NO_RESPONSE_HEADERS: &str = "no response headers";
 
+/// 서버가 요청을 받은(응답 헤더가 온) 뒤의 첫 토큰 시간 초과에 붙는 표식 — 같은 요청을 다시 보내면 서버가
+/// 대화를 처음부터 다시 읽으므로, 재시도 루프가 이 경우를 가려내 한 번만 다시 보낸다.
+pub const SERVER_CONNECTED: &str = "server connected";
+
+/// 긴 대화를 다시 읽는 서버에 주는 여유를 정하는 속도(토큰/초). 다른 요청과 겹친 로컬 서버의 실측이 약 195 였다.
+const PREFILL_FLOOR_TOKENS_PER_SEC: u64 = 150;
+
+/// 응답 헤더가 온 뒤 첫 토큰까지의 상한(ms) — 설정값에 프롬프트를 읽는 시간을 더하고 `lifetime_ms` 로 막는다.
+/// 기본값보다 짧게 정한 한도와 `0`(무제한)은 사용자가 고른 것이라 그대로 둔다.
+fn first_token_body_limit_ms(first_token_ms: u64, prompt_tokens: u64, lifetime_ms: u64) -> u64 {
+    if first_token_ms < DEFAULT_FIRST_TOKEN_TIMEOUT_MS {
+        return first_token_ms;
+    }
+    let reading = prompt_tokens.saturating_mul(1_000) / PREFILL_FLOOR_TOKENS_PER_SEC;
+    first_token_ms.saturating_add(reading).min(lifetime_ms.max(first_token_ms))
+}
+
+/// 어느 한도가 먼저 닿는가 — 시간 초과 문구를 정한다.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum WaitCap {
+    /// 첫 토큰 상한.
+    FirstToken,
+    /// 첫 토큰 전에 서버가 신호(keep-alive 포함)조차 보내지 않는다.
+    Silent,
+    /// 답을 쓰던 중 조각 사이가 비었다.
+    Idle,
+    /// 응답 하나의 전체 상한.
+    Lifetime,
+}
+
+/// 스트림의 다음 줄을 얼마나 기다릴지 — 첫 토큰 전과 후의 한도가 다르다.
+///
+/// 첫 토큰 전: 서버가 신호를 보내는 동안은 프롬프트 크기에 맞춘 상한까지 기다린다. 신호가 없으면
+/// 설정한 첫 토큰 한도까지만 — 더 짧은 조각 유휴 한도가 먼저 끊지는 않는다(원본 `resolveProviderIdleTimeout`).
+struct StreamWait {
+    idle: std::time::Duration,
+    lifetime: std::time::Duration,
+    waited: std::time::Duration,
+    /// 첫 토큰 상한 `(끝나는 시각, 길이, 신호 없이 기다리는 한도)`. 첫 토큰이 왔거나 무제한이면 `None`.
+    first: Option<(tokio::time::Instant, std::time::Duration, std::time::Duration)>,
+    prompt_tokens: u64,
+}
+
+impl StreamWait {
+    /// `first_token_limit` 은 설정한 한도(무제한이면 `None`), `sent_at` 은 요청을 보낸 시각.
+    fn new(settings: &Settings, first_token_limit: Option<std::time::Duration>, sent_at: tokio::time::Instant, body: &Value) -> Self {
+        let idle = std::time::Duration::from_millis(stream_idle_timeout_ms(settings));
+        let lifetime_ms = stream_max_lifetime_ms(settings);
+        let prompt_tokens = crate::compact::count_value_tokens(&body["messages"])
+            + crate::compact::count_value_tokens(&body["system"])
+            + crate::compact::count_value_tokens(&body["tools"]);
+        let first = first_token_limit.map(|base| {
+            let limit = std::time::Duration::from_millis(first_token_body_limit_ms(base.as_millis() as u64, prompt_tokens, lifetime_ms));
+            (sent_at + limit, limit, base.max(idle))
+        });
+        StreamWait { idle, lifetime: std::time::Duration::from_millis(lifetime_ms), waited: std::time::Duration::ZERO, first, prompt_tokens }
+    }
+
+    /// 다음 줄을 기다릴 시간과, 그 시간이 다 됐을 때의 이유.
+    fn next(&self) -> anyhow::Result<(std::time::Duration, WaitCap)> {
+        if self.waited >= self.lifetime {
+            return Err(self.error(WaitCap::Lifetime));
+        }
+        let (limit, cap) = match self.first {
+            Some((deadline, _, silent)) => {
+                let rest = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rest <= silent { (rest, WaitCap::FirstToken) } else { (silent, WaitCap::Silent) }
+            }
+            None => (self.idle, WaitCap::Idle),
+        };
+        let life = self.lifetime - self.waited;
+        // 첫 토큰 상한은 수명 안쪽으로 정해 두었다 — 거의 같은 순간이면 이유가 분명한 쪽으로 알린다.
+        Ok(if life < limit && cap != WaitCap::FirstToken { (life, WaitCap::Lifetime) } else { (limit, cap) })
+    }
+
+    /// 첫 토큰이 왔다 — 이제 조각 유휴 한도로 재고, 전체 상한도 답을 쓰는 시간만 센다.
+    fn got_token(&mut self) {
+        if self.first.take().is_some() {
+            self.waited = std::time::Duration::ZERO;
+        }
+    }
+
+    fn error(&self, cap: WaitCap) -> anyhow::Error {
+        let (limit, silent) = self.first.map_or((self.idle, self.idle), |(_, limit, silent)| (limit, silent));
+        let prompt = self.prompt_tokens;
+        match cap {
+            WaitCap::FirstToken => anyhow::anyhow!("first token timeout after {}ms ({SERVER_CONNECTED}, prompt ~{prompt} tokens)", limit.as_millis()),
+            WaitCap::Silent => anyhow::anyhow!("first token timeout after {}ms ({SERVER_CONNECTED}, no data, prompt ~{prompt} tokens)", silent.as_millis()),
+            WaitCap::Idle => anyhow::anyhow!("provider stream timeout after {}ms", self.idle.as_millis()),
+            WaitCap::Lifetime => anyhow::anyhow!("provider stream lifetime exceeded after {}ms", self.lifetime.as_millis()),
+        }
+    }
+}
+
 /// 실패 응답(비-2xx)의 본문 읽기 — 취소 신호 · 시간 제한과 경쟁시킨다 (E-1).
 /// 헤더만 보내고 본문을 멈춘 서버 때문에 오류 보고 단계에서 실행이 멈추지 않게 한다.
 /// 시간 초과 · 취소 · 읽기 실패면 빈 문자열(상태 코드만으로 오류를 보고한다).
@@ -726,9 +820,7 @@ impl Provider {
         }
         let first_token_ms = first_token_timeout_ms(&self.settings);
         let first_token_limit = (first_token_ms > 0).then(|| std::time::Duration::from_millis(first_token_ms.max(1_000)));
-        // 스트리밍 없는 답은 통째로 받은 뒤라 첫 토큰 한도를 다시 재지 않는다.
-        let first_token_deadline = first_token_limit.filter(|_| !plain).map(|d| tokio::time::Instant::now() + d);
-        let mut received_first_token = false;
+        let sent_at = tokio::time::Instant::now();
         // RC-13: 직전 시도가 응답 헤더 없이 끝났으면 이번 헤더 대기만 짧게 (`header_wait_limit_ms`).
         // plan/45 F-07: 스트리밍 없는 답은 생성이 끝나야 헤더가 온다 — 첫 토큰 한도가 아니라 응답 전체 상한까지.
         let header_limit = first_token_limit.map(|d| {
@@ -846,60 +938,21 @@ impl Provider {
         let mut finish_reason: Option<String> = None;
         let mut malformed_data_lines = 0usize;
         let mut served_model: Option<String> = None;
-        // plan/05 §3.1: 청크 간 유휴 타임아웃(`runtime.streamIdleTimeoutMs`) 및 업스트림 누적
-        // 대기 수명 상한(`runtime.streamMaxLifetimeMs`). 미설정 시 기존 `request_timeout_ms` 유지.
-        let idle_timeout_ms = stream_idle_timeout_ms(&self.settings);
-        // REL-M08: SSE keep-alive 주석이 stream_timeout 을 무한 연장하지 않도록 기본 상한(30분) 적용.
-        let max_lifetime_ms = Some(stream_max_lifetime_ms(&self.settings));
-        let mut upstream_wait_elapsed = std::time::Duration::ZERO;
+        // 줄 사이 대기 한도 — 첫 토큰 전에는 프롬프트 크기에 맞추고, 그 뒤에는 `runtime.streamIdleTimeoutMs`.
+        // 스트리밍 없는 답은 통째로 받은 뒤라 첫 토큰 한도를 다시 재지 않는다.
+        let mut wait = StreamWait::new(&self.settings, first_token_limit.filter(|_| !plain), sent_at, &body);
         // SSE 를 **바이트 스트림**으로 읽는다 (L-03) — 줄이 오면 즉시 처리하고
         // 텍스트 조각은 렌더러로 바로 넘긴다.
         loop {
             if *cancel.borrow() {
                 break;
             }
-            let stream_timeout = std::time::Duration::from_millis(idle_timeout_ms);
-            let mut is_lifetime_cap = false;
-            let (mut wait_limit, mut is_first_token_cap) = if !received_first_token {
-                if let Some(deadline) = first_token_deadline {
-                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if rem <= stream_timeout {
-                        (rem, true)
-                    } else {
-                        (stream_timeout, false)
-                    }
-                } else {
-                    (stream_timeout, false)
-                }
-            } else {
-                (stream_timeout, false)
-            };
-            if let Some(max_ms) = max_lifetime_ms {
-                let max_dur = std::time::Duration::from_millis(max_ms);
-                if upstream_wait_elapsed >= max_dur {
-                    anyhow::bail!("provider stream lifetime exceeded after {}ms", max_ms);
-                }
-                let rem_life = max_dur.saturating_sub(upstream_wait_elapsed);
-                if rem_life < wait_limit {
-                    wait_limit = rem_life;
-                    is_first_token_cap = false;
-                    is_lifetime_cap = true;
-                }
-            }
+            let (limit, cap) = wait.next()?;
             let wait_started = std::time::Instant::now();
             let next = tokio::select! {
-                r = tokio::time::timeout(wait_limit, reader.next_line()) => {
-                    upstream_wait_elapsed += wait_started.elapsed();
-                    r.map_err(|_| {
-                        if is_lifetime_cap {
-                            anyhow::anyhow!("provider stream lifetime exceeded after {}ms", max_lifetime_ms.unwrap_or(0))
-                        } else if is_first_token_cap {
-                            let ms = first_token_limit.map(|d| d.as_millis()).unwrap_or(wait_limit.as_millis());
-                            anyhow::anyhow!("first token timeout after {}ms", ms)
-                        } else {
-                            anyhow::anyhow!("provider stream timeout after {}ms", stream_timeout.as_millis())
-                        }
-                    })??
+                r = tokio::time::timeout(limit, reader.next_line()) => {
+                    wait.waited += wait_started.elapsed();
+                    r.map_err(|_| wait.error(cap))??
                 }
                 _ = wait_cancelled(cancel) => break,
             };
@@ -946,7 +999,7 @@ impl Provider {
                     }
                     if let Some(delta) = c["delta"]["content"].as_str() {
                         if !delta.is_empty() {
-                            received_first_token = true;
+                            wait.got_token();
                             text.push_str(delta);
                             if let Some(tx) = tx {
                                 let _ = tx.send(StreamEvent::TextDelta(delta.to_string()));
@@ -955,7 +1008,7 @@ impl Provider {
                     }
                     if let Some(r) = c["delta"]["reasoning_content"].as_str() {
                         if !r.is_empty() {
-                            received_first_token = true;
+                            wait.got_token();
                             if reasoning_chars < crate::reasoning_echo::ECHO_MAX_TEXT_CHARS {
                                 reasoning.push_str(r);
                                 reasoning_chars += r.chars().count();
@@ -967,7 +1020,7 @@ impl Provider {
                     }
                     if let Some(tc) = c["delta"]["tool_calls"].as_array() {
                         if !tc.is_empty() {
-                            received_first_token = true;
+                            wait.got_token();
                         }
                         for t in tc {
                             let id = t["id"].as_str().unwrap_or("").to_string();
@@ -1165,8 +1218,7 @@ impl Provider {
         }
         let first_token_ms = first_token_timeout_ms(&self.settings);
         let first_token_limit = (first_token_ms > 0).then(|| std::time::Duration::from_millis(first_token_ms.max(1_000)));
-        let first_token_deadline = first_token_limit.map(|d| tokio::time::Instant::now() + d);
-        let mut received_first_token = false;
+        let sent_at = tokio::time::Instant::now();
         // RC-13: 직전 시도가 응답 헤더 없이 끝났으면 이번 헤더 대기만 짧게 (`header_wait_limit_ms`).
         let header_limit = first_token_limit.map(|d| {
             std::time::Duration::from_millis(header_wait_limit_ms(d.as_millis() as u64, self.retry_after_silence.get()))
@@ -1231,56 +1283,17 @@ impl Provider {
         let mut finish_reason: Option<String> = None;
         let mut malformed_data_lines = 0usize;
         let mut served_model: Option<String> = None;
-        let idle_timeout_ms = stream_idle_timeout_ms(&self.settings);
-        // REL-M08: SSE keep-alive 주석이 stream_timeout 을 무한 연장하지 않도록 기본 상한(30분) 적용.
-        let max_lifetime_ms = Some(stream_max_lifetime_ms(&self.settings));
-        let mut upstream_wait_elapsed = std::time::Duration::ZERO;
+        let mut wait = StreamWait::new(&self.settings, first_token_limit, sent_at, &body);
         loop {
             if *cancel.borrow() {
                 break;
             }
-            let stream_timeout = std::time::Duration::from_millis(idle_timeout_ms);
-            let mut is_lifetime_cap = false;
-            let (mut wait_limit, mut is_first_token_cap) = if !received_first_token {
-                if let Some(deadline) = first_token_deadline {
-                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if rem <= stream_timeout {
-                        (rem, true)
-                    } else {
-                        (stream_timeout, false)
-                    }
-                } else {
-                    (stream_timeout, false)
-                }
-            } else {
-                (stream_timeout, false)
-            };
-            if let Some(max_ms) = max_lifetime_ms {
-                let max_dur = std::time::Duration::from_millis(max_ms);
-                if upstream_wait_elapsed >= max_dur {
-                    anyhow::bail!("provider stream lifetime exceeded after {}ms", max_ms);
-                }
-                let rem_life = max_dur.saturating_sub(upstream_wait_elapsed);
-                if rem_life < wait_limit {
-                    wait_limit = rem_life;
-                    is_first_token_cap = false;
-                    is_lifetime_cap = true;
-                }
-            }
+            let (limit, cap) = wait.next()?;
             let wait_started = std::time::Instant::now();
             let next = tokio::select! {
-                r = tokio::time::timeout(wait_limit, reader.next_line()) => {
-                    upstream_wait_elapsed += wait_started.elapsed();
-                    r.map_err(|_| {
-                        if is_lifetime_cap {
-                            anyhow::anyhow!("provider stream lifetime exceeded after {}ms", max_lifetime_ms.unwrap_or(0))
-                        } else if is_first_token_cap {
-                            let ms = first_token_limit.map(|d| d.as_millis()).unwrap_or(wait_limit.as_millis());
-                            anyhow::anyhow!("first token timeout after {}ms", ms)
-                        } else {
-                            anyhow::anyhow!("provider stream timeout after {}ms", stream_timeout.as_millis())
-                        }
-                    })??
+                r = tokio::time::timeout(limit, reader.next_line()) => {
+                    wait.waited += wait_started.elapsed();
+                    r.map_err(|_| wait.error(cap))??
                 }
                 _ = wait_cancelled(cancel) => break,
             };
@@ -1306,7 +1319,7 @@ impl Provider {
                 Some("content_block_delta") => {
                     if let Some(t) = v["delta"]["text"].as_str() {
                         if !t.is_empty() {
-                            received_first_token = true;
+                            wait.got_token();
                             text.push_str(t);
                             if let Some(tx) = tx {
                                 let _ = tx.send(StreamEvent::TextDelta(t.to_string()));
@@ -1315,7 +1328,7 @@ impl Provider {
                     }
                     if let Some(r) = v["delta"]["thinking"].as_str() {
                         if !r.is_empty() {
-                            received_first_token = true;
+                            wait.got_token();
                             if let Some(tx) = tx {
                                 let _ = tx.send(StreamEvent::ReasoningDelta(r.to_string()));
                             }
@@ -1323,7 +1336,7 @@ impl Provider {
                     }
                     if let Some(p) = v["delta"]["partial_json"].as_str() {
                         if !p.is_empty() {
-                            received_first_token = true;
+                            wait.got_token();
                             if let Some(buf) = raw_tool_args.last_mut() {
                                 buf.push_str(p);
                             }
@@ -3757,6 +3770,95 @@ mod tests {
         assert_eq!(first_token_timeout_ms(&settings), 0, "explicit 0 keeps meaning unlimited");
         settings.raw["runtime"]["firstTokenTimeoutMs"] = json!(1234);
         assert_eq!(first_token_timeout_ms(&settings), 1234);
+    }
+
+    /// 긴 대화를 읽는 서버에는 프롬프트 크기만큼 더 준다. 짧게 정한 한도와 무제한은 그대로다.
+    #[test]
+    fn first_token_limit_grows_with_the_prompt_but_never_past_the_lifetime() {
+        let limit = |base, tokens| first_token_body_limit_ms(base, tokens, 1_800_000);
+        assert_eq!(limit(300_000, 0), 300_000);
+        assert_eq!(limit(300_000, 187_500), 1_550_000);
+        assert_eq!(limit(300_000, 1_000_000), 1_800_000);
+        assert_eq!(limit(3_600_000, 1_000_000), 3_600_000, "a longer explicit limit wins");
+        assert_eq!(limit(60_000, 187_500), 60_000, "a shorter explicit limit wins");
+        assert_eq!(limit(0, 187_500), 0);
+    }
+
+    /// 실사용(2026-12-24): 서버는 5초마다 keep-alive 를 보내며 18만 토큰을 읽고 있었는데 300초에 끊고 세 번 다시 보냈다.
+    #[tokio::test(start_paused = true)]
+    async fn an_alive_server_is_waited_for_and_a_silent_one_is_not() {
+        let settings = crate::config::Settings::default();
+        let body = json!({ "messages": [{ "role": "user", "content": "a".repeat(600_000) }] });
+        let sent_at = tokio::time::Instant::now();
+        let base = Some(std::time::Duration::from_secs(300));
+        let mut wait = StreamWait::new(&settings, base, sent_at, &body);
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(wait.next().unwrap(), (secs(300), WaitCap::Silent), "silence is cut at the configured limit, not at the 120s idle limit");
+        // 신호가 이어지는 동안 300초를 넘겨도 끊지 않는다.
+        for _ in 0..80 {
+            tokio::time::advance(secs(5)).await;
+            wait.waited += secs(5);
+            assert!(wait.next().unwrap().0 > secs(5));
+        }
+        // 약 15만 토큰 → 300 + 1,000초.
+        tokio::time::advance(secs(880)).await;
+        let (left, cap) = wait.next().unwrap();
+        assert!(cap == WaitCap::FirstToken && left < secs(30), "{left:?} {cap:?}");
+        let message = wait.error(cap).to_string();
+        assert!(message.starts_with("first token timeout after 1300") && message.contains(SERVER_CONNECTED) && message.contains("prompt ~150"), "{message}");
+        // 첫 토큰이 오면 조각 유휴 한도로 바뀌고, 전체 상한은 다시 센다.
+        wait.got_token();
+        assert_eq!((wait.next().unwrap(), wait.waited), ((secs(120), WaitCap::Idle), secs(0)));
+        wait.waited = secs(1_800);
+        assert!(wait.next().unwrap_err().to_string().contains("lifetime exceeded"));
+    }
+
+    /// 헤더를 바로 보내고 `quiet` 뒤에 답하는 스트리밍 서버. `keep_alive` 면 그동안 신호를 보낸다.
+    async fn spawn_slow_stream(quiet: std::time::Duration, keep_alive: bool) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await;
+                    let until = tokio::time::Instant::now() + quiet;
+                    while tokio::time::Instant::now() < until {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        if keep_alive && s.write_all(b": keep-alive\n\n").await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = s.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn ask_slow_stream(quiet_ms: u64, keep_alive: bool, first_token_ms: u64) -> anyhow::Result<Turn> {
+        let addr = spawn_slow_stream(std::time::Duration::from_millis(quiet_ms), keep_alive).await;
+        let mut settings = crate::config::Settings::default();
+        settings.base_url = format!("http://{addr}/v1");
+        settings.model = "mock".into();
+        settings.request_timeout_ms = 1_000;
+        settings.raw["runtime"]["firstTokenTimeoutMs"] = json!(first_token_ms);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        Provider::connect(&settings).chat_stream(&[json!({ "role": "user", "content": "hi" })], &[], &rx, None).await
+    }
+
+    /// 원본 Plan 113 (F-1): 첫 토큰 한도 안의 느린 답을 더 짧은 유휴 한도(여기서는 1초)가 끊지 않는다.
+    #[tokio::test]
+    async fn a_slow_first_token_is_not_cut_by_the_shorter_idle_limit() {
+        assert_eq!(ask_slow_stream(2_000, false, 5_000).await.expect("answer").text, "late");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_short_first_token_limit_still_cuts_an_alive_server() {
+        let err = ask_slow_stream(8_000, true, 1_500).await.err().expect("must time out").to_string();
+        assert!(err.contains("first token timeout after 1500ms") && err.contains(SERVER_CONNECTED), "{err}");
     }
 
     /// 연결은 받고 아무것도 보내지 않는 서버 — `hold` 동안 연결을 쥐고 있는다.

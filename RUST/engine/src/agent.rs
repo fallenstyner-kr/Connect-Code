@@ -2690,7 +2690,8 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                             "model-wait",
                             "모델 응답을 기다리는 중",
                             "Waiting for the model",
-                        ),
+                        )
+                        .map(|beat| beat.reading_prompt(pre.total_tokens as u64, pre.compacted)),
                         overlap_source(&turn_text, segment_break),
                     )
                     .await;
@@ -2869,19 +2870,24 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         let delay = retry_policy.jittered_delay_ms_for(attempt, kind, retry_after);
                         let in_time = request_deadline
                             .map_or(true, |deadline| tokio::time::Instant::now() + Duration::from_millis(delay) < deadline);
-                        if in_time && recovery.can_retry(&run_id, &retry_policy) {
+                        // 연결된 서버가 첫 토큰을 못 낸 요청은 다시 보내도 대화를 처음부터 다시 읽는다 — 한 번만 더 해 본다.
+                        let max_attempts = match retry_policy.max_attempts_for(kind) {
+                            max if msg.contains(crate::provider::SERVER_CONNECTED) => max.min(2),
+                            max => max,
+                        };
+                        if in_time && attempt < max_attempts && recovery.can_retry(&run_id, &retry_policy) {
                             // 재시도 안내도 UI 언어를 따른다 (39차 QA BUG-005).
                             let retry_secs = delay as f64 / 1000.0;
                             let error_summary = crate::i18n::tr(
-                                &format!("{e} ({retry_secs:.1}s 후 재시도)"),
-                                &format!("{e} (retrying in {retry_secs:.1}s)"),
+                                &format!("{} ({retry_secs:.1}s 후 재시도)", first_token_timeout_text(&msg).unwrap_or_else(|| msg.clone())),
+                                &format!("{} (retrying in {retry_secs:.1}s)", first_token_timeout_text(&msg).unwrap_or_else(|| msg.clone())),
                             );
                             renderer.discard_attempt();
                             renderer.event(&json!({
                                 "type": "retry",
                                 "event": {
                                     "attempt": attempt,
-                                    "total": retry_policy.max_attempts_for(kind),
+                                    "total": max_attempts,
                                     "errorSummary": error_summary,
                                 },
                             }));
@@ -6308,7 +6314,60 @@ fn friendly_run_error(msg: &str) -> String {
         );
         return format!("{text}\n({msg})");
     }
+    if let Some(text) = first_token_timeout_text(msg) {
+        if !msg.contains(crate::provider::SERVER_CONNECTED) {
+            let advice = crate::i18n::tr("모델을 올리는 중이거나 멈췄는지 서버를 확인하세요.", "Check whether the server is still loading the model or has stopped.");
+            return format!("{text} {advice}\n({msg})");
+        }
+        let advice = crate::i18n::tr(
+            "같은 모델 서버를 쓰는 다른 앱을 멈추거나, `/compact` 로 대화를 줄이거나, 설정의 '첫 토큰 타임아웃'을 늘린 뒤 다시 시도하세요.",
+            "Stop other apps using the same model server, shorten the conversation with `/compact`, or raise 'First Token Timeout' in settings, then try again.",
+        );
+        return format!("{text} {advice}\n({msg})");
+    }
     msg.to_string()
+}
+
+/// 첫 토큰 시간 초과(`provider::StreamWait`)를 사람이 읽는 이유로. 다른 오류면 `None`.
+fn first_token_timeout_text(msg: &str) -> Option<String> {
+    let number_after = |marker: &str| -> Option<u64> {
+        let rest = &msg[msg.find(marker)? + marker.len()..];
+        rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+    };
+    let secs = number_after("first token timeout after ")? / 1_000;
+    if !msg.contains(crate::provider::SERVER_CONNECTED) {
+        return Some(crate::i18n::tr(
+            &format!("모델 서버가 {secs}초 동안 응답하지 않았습니다."),
+            &format!("The model server did not respond for {secs}s."),
+        ));
+    }
+    let prompt = number_after("prompt ~").unwrap_or(0);
+    let tokens = approx_tokens(prompt);
+    Some(if msg.contains("no data") {
+        crate::i18n::tr(
+            &format!("모델 서버가 요청을 받은 뒤 {secs}초 동안 아무 신호도 보내지 않았습니다(대화 약 {tokens} 토큰)."),
+            &format!("The model server accepted the request but sent nothing for {secs}s (conversation about {tokens} tokens)."),
+        )
+    } else if prompt < LONG_PROMPT_TOKENS {
+        crate::i18n::tr(
+            &format!("모델 서버가 {secs}초 안에 답을 시작하지 못했습니다. 서버는 살아 있고, 다른 앱의 요청과 겹쳐 느려졌을 수 있습니다."),
+            &format!("The model server did not start answering within {secs}s. It is alive — another app's request may be slowing it down."),
+        )
+    } else {
+        crate::i18n::tr(
+            &format!("모델 서버가 {secs}초 안에 답을 시작하지 못했습니다. 서버는 살아 있고, 긴 대화(약 {tokens} 토큰)를 다시 읽고 있거나 다른 앱의 요청과 겹쳐 느려진 것으로 보입니다."),
+            &format!("The model server did not start answering within {secs}s. It is alive — probably re-reading the long conversation (about {tokens} tokens) or slowed down by another app's request."),
+        )
+    })
+}
+
+/// 토큰 수를 천 단위로 어림해 쉼표를 넣는다 (`188238` → `188,000`). 천보다 작으면 그대로.
+fn approx_tokens(tokens: u64) -> String {
+    match (tokens + 500) / 1_000 {
+        0 => tokens.to_string(),
+        k if k < 1_000 => format!("{k},000"),
+        k => format!("{},{:03},000", k / 1_000, k % 1_000),
+    }
 }
 
 /// 보관분에서 막힌 입력을 뺀다 — 다른 프로세스와 겹치지 않게 세션 파일 잠금을 잡고.
@@ -6429,7 +6488,12 @@ pub(crate) struct WaitBeat {
     key: &'static str,
     label_ko: String,
     label_en: String,
+    /// 첫 활동 뒤에 쓸 이름표 — 첫 토큰 전에만 맞는 설명(`reading_prompt`)을 답을 쓰는 동안까지 끌고 가지 않는다.
+    after_first: Option<(String, String)>,
 }
+
+/// 이보다 긴 대화면 첫 토큰을 기다리는 이유(서버가 대화를 읽는 중)를 적는다.
+const LONG_PROMPT_TOKENS: u64 = 30_000;
 
 /// 기다리는 비동기 작업(도구 실행 등)에 대기 안내를 붙인다 — `fut` 가 끝날 때까지 `tick` 으로
 /// 카드를 갱신하고, 끝나면 닫는다. 꺼져 있으면 `fut` 만 기다린다. 결과·타임아웃·중지에는 영향이 없다.
@@ -6476,7 +6540,26 @@ impl WaitBeat {
             key,
             label_ko: label_ko.to_string(),
             label_en: label_en.to_string(),
+            after_first: None,
         })
+    }
+
+    /// 긴 대화를 보냈으면 첫 토큰까지는 "서버가 대화를 읽는 중" 이라고 말한다.
+    fn reading_prompt(mut self, prompt_tokens: u64, compacted: bool) -> Self {
+        if prompt_tokens < LONG_PROMPT_TOKENS {
+            return self;
+        }
+        let tokens = approx_tokens(prompt_tokens);
+        let (ko, en) = if compacted {
+            (
+                format!("대화를 압축해 서버가 처음부터 다시 읽는 중(약 {tokens} 토큰)"),
+                format!("The conversation was compacted — the server is re-reading it (about {tokens} tokens)"),
+            )
+        } else {
+            (format!("서버가 긴 대화(약 {tokens} 토큰)를 읽는 중"), format!("The server is reading a long conversation (about {tokens} tokens)"))
+        };
+        self.after_first = Some((std::mem::replace(&mut self.label_ko, ko), std::mem::replace(&mut self.label_en, en)));
+        self
     }
 
     /// 검사 주기 — 간격보다 촘촘하게(최대 1초) 본다.
@@ -6509,6 +6592,10 @@ impl WaitBeat {
             );
             renderer.event(&crate::webview_protocol::make_progress(self.key, self.key, &title, "done", Some(self.key)));
             self.shown = false;
+        }
+        if let Some((ko, en)) = self.after_first.take() {
+            self.label_ko = ko;
+            self.label_en = en;
         }
         self.since = std::time::Instant::now();
     }
@@ -16477,6 +16564,33 @@ mod qa35_history_tests {
         assert!(shown.contains("올바른 JSON") || shown.contains("valid JSON"), "{shown}");
         assert!(shown.contains("invalid tool call arguments JSON for 'write_file'"), "{shown}");
         assert_eq!(friendly_run_error("HTTP 500"), "HTTP 500");
+        // 첫 토큰 시간 초과는 이유·대화 크기·할 일을 말하고, 원문은 괄호에 남긴다.
+        let slow = friendly_run_error("first token timeout after 1548000ms (server connected, prompt ~188238 tokens)");
+        assert!(slow.contains("1548") && slow.contains("188,000") && slow.contains("/compact") && slow.contains("first token timeout"), "{slow}");
+        let short = friendly_run_error("first token timeout after 60000ms (server connected, prompt ~900 tokens)");
+        assert!(short.contains("60") && !short.contains("900 토큰") && !short.contains("900 tokens)."), "{short}");
+        let hung = friendly_run_error("first token timeout after 300000ms (server connected, no data, prompt ~900 tokens)");
+        assert!(hung.contains("300") && hung.contains("900") && !hung.contains("188"), "{hung}");
+        let silent = friendly_run_error("first token timeout after 300000ms (no response headers)");
+        assert!(silent.contains("300") && !silent.contains("/compact"), "{silent}");
+    }
+
+    #[test]
+    fn approx_tokens_rounds_to_thousands() {
+        let shown: Vec<String> = [0, 499, 500, 30_400, 188_238, 1_048_576].into_iter().map(approx_tokens).collect();
+        assert_eq!(shown, ["0", "499", "1,000", "30,000", "188,000", "1,049,000"]);
+    }
+
+    /// 긴 대화의 대기 이름표는 첫 토큰 전까지만 쓴다 — 답을 쓰는 동안 "읽는 중" 이라고 하지 않는다.
+    #[test]
+    fn the_reading_label_is_only_used_until_the_first_activity() {
+        let beat = |tokens, compacted| WaitBeat::from_settings(&Settings::default(), "model-wait", "기다리는 중", "Waiting").unwrap().reading_prompt(tokens, compacted);
+        assert_eq!(beat(29_999, true).label_ko, "기다리는 중");
+        assert!(beat(188_238, false).label_ko.contains("188,000"));
+        let mut long = beat(188_238, true);
+        assert!(long.label_ko.contains("압축") && long.label_en.contains("188,000"));
+        long.activity(&mut WebviewRenderer::new(&Settings::default(), &None));
+        assert_eq!((long.label_ko.as_str(), long.label_en.as_str()), ("기다리는 중", "Waiting"));
     }
 }
 

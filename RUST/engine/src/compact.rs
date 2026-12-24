@@ -1208,6 +1208,11 @@ pub async fn preflight_gate_async(
     };
     let target_total = ((resolved.tokens as f64) * opts.target_ratio.clamp(0.25, 0.85)) as u64;
     let target_msg_tokens = target_total.saturating_sub(opts.tools_tokens).max(512);
+    // 도구 결과를 조금만 덜어 내도 서버의 프롬프트 캐시는 앞에서부터 깨져 대화 전체를 다시 읽는다. 그러니
+    // 절단이 목표치까지 못 줄이면 거기서 멈추지 않고 요약까지 간다 — 안 그러면 몇 턴 뒤에 또 깨진다.
+    // 모델 요약을 쓸 수 없으면 추출 요약의 손실이 커서, 여유가 절반도 안 생겼을 때만 넘어간다.
+    let summary_usable = summarizer.is_some() && !opts.summary_circuit_open;
+    let keep_trimmed_below = if summary_usable { target_total } else { (target_total + trigger_tokens) / 2 }.min(trigger_tokens);
 
     let verdict = pre_send_verdict(&PreSendInput {
         window_tokens: resolved.tokens,
@@ -1252,8 +1257,9 @@ pub async fn preflight_gate_async(
         let mut stage1_cand = history[..sys_count].to_vec();
         stage1_cand.extend(truncated_body);
         let after_stage1_tokens = calc_total(&stage1_cand);
+        let mut before_trim: Option<Vec<Value>> = None;
         if stage1_changed && after_stage1_tokens < total {
-            *history = stage1_cand;
+            before_trim = Some(std::mem::replace(history, stage1_cand));
             compacted = true;
             notes.push(crate::i18n::tr(&format!("도구 출력 절단 ({total}→{after_stage1_tokens} tok)"), &format!("Trimmed tool output ({total}→{after_stage1_tokens} tok)")));
         }
@@ -1271,7 +1277,9 @@ pub async fn preflight_gate_async(
             optional_injects_remaining: false,
             compaction_attempted: false,
         });
-        if matches!(verdict_after_s1, PreSendVerdict::Compact { .. }) || total_after_s1 >= trigger_tokens {
+        let trimmed_too_little = compacted && total_after_s1 > keep_trimmed_below;
+        let must_shrink = matches!(verdict_after_s1, PreSendVerdict::Compact { .. }) || total_after_s1 >= trigger_tokens;
+        if must_shrink || trimmed_too_little {
             let body = &history[sys_count..];
             if body.len() > 2 {
                 let min_retain = if body.len() > 8 {
@@ -1286,8 +1294,15 @@ pub async fn preflight_gate_async(
                 if retain < body.len() && can_compact_safely(&msgs, retain) {
                     let split_at = body.len().saturating_sub(retain);
                     let dropped: Vec<Value> = body[..split_at].to_vec();
-                    let kept: Vec<Value> = body[split_at..].to_vec();
                     let sys_prefix: Vec<Value> = history[..sys_count].to_vec();
+                    let mut kept: Vec<Value> = body[split_at..].to_vec();
+                    // 요약이 자리를 넉넉히 비우므로 남기는 최근 결과는 자르기 전 것으로 되돌린다(절단은 메시지 수를 바꾸지 않는다).
+                    if let Some(original) = before_trim.as_ref().map(|h| &h[sys_count + split_at..]) {
+                        let room = target_total.saturating_sub(compactor.summary_max_tokens);
+                        if calc_total(&sys_prefix) + calc_total(original) <= room {
+                            kept = original.to_vec();
+                        }
+                    }
                     let mut stage2_done = false;
 
                     // 2-a: LLM 요약 — 브레이커가 닫혀 있고 요약기가 있을 때만.
@@ -1295,6 +1310,8 @@ pub async fn preflight_gate_async(
                         notes.push(crate::i18n::tr("요약 압축 서킷 브레이커 열림 — LLM 요약 생략, 추출 폴백", "Summary circuit breaker open — skipped the model summary, used extraction"));
                     } else if let Some(s) = summarizer.as_deref_mut() {
                         match s.summarize(&dropped).await {
+                            // 사용자가 멈췄고 자른 대화로도 보낼 수 있으면 그대로 둔다 — 추출 요약은 잃는 것이 더 많다.
+                            Err(SummaryError::Cancelled) if !must_shrink => stage2_done = true,
                             Err(SummaryError::Cancelled) => {
                                 notes.push(crate::i18n::tr("LLM 요약 중단됨 — 추출 폴백", "Model summary interrupted — used extraction"));
                             }
@@ -2830,6 +2847,82 @@ mod tests {
         let g = preflight_gate_with_options(&c, &mut h, &mut reg, &key(), 1, 8_192, 2_048, &opts);
         assert_eq!(g.window_source, "server");
         assert_eq!(g.verdict, "send");
+    }
+
+    /// 큰 창에서 옛 도구 결과를 덜어 내는 상황 — `old_chars` 짜리 결과 하나와 줄지 않는 긴 글, 최근 결과 6개.
+    fn trim_case(old_chars: usize, text_chars: usize) -> Vec<Value> {
+        let mut h = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "ORIGINAL_GOAL_MARKER: fix the parser" }),
+            json!({ "role": "assistant", "content": "a", "tool_calls": [{ "id": "old", "function": { "name": "bash", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "old", "content": "z".repeat(old_chars) }),
+            json!({ "role": "assistant", "content": "t".repeat(text_chars) }),
+            json!({ "role": "user", "content": "go on" }),
+        ];
+        for i in 0..6 {
+            h.push(json!({ "role": "assistant", "content": "r", "tool_calls": [{ "id": format!("r{i}"), "function": { "name": "bash", "arguments": "{}" } }] }));
+            h.push(json!({ "role": "tool", "tool_call_id": format!("r{i}"), "content": "k".repeat(3_000) }));
+        }
+        h
+    }
+
+    fn trim_round(h: &mut Vec<Value>, summarizer: Option<&mut dyn CompactSummarizer>) -> PreflightGate {
+        let c = ContextCompactor::new(CompactConfig { budget_tokens: 0, max_tool_result_chars: 1_500 });
+        let mut reg = crate::p11_runtime::ContextWindowRegistry::new();
+        let opts = PreflightOptions { window_configured: true, ..Default::default() };
+        // 창 100,000 · 시작 78,000 · 목표 55,000.
+        complete_without_waiting(preflight_gate_async(&c, h, &mut reg, &key(), 1, 100_000, 8_192, &opts, summarizer))
+    }
+
+    fn good_summary() -> ScriptedSummarizer {
+        scripted(vec![Ok("The parser module was inspected and the failing tokenizer branch was found; the next step is the fix.".to_string())])
+    }
+
+    /// 실사용(2026-12-24): 202,327 → 188,238 처럼 조금만 자르면 캐시만 깨져 서버가 18만 토큰을 다시 읽었고,
+    /// 몇 턴 뒤 또 깨졌다. 목표까지 못 줄이면 요약까지 간다 — 이때 최근 도구 결과는 자르기 전 그대로 남는다.
+    #[test]
+    fn a_trim_that_misses_the_target_goes_on_to_the_summary_and_keeps_recent_results_whole() {
+        let mut h = trim_case(60_000, 260_000);
+        let mut s = good_summary();
+        let g = trim_round(&mut h, Some(&mut s));
+        assert_eq!(s.calls, 1, "{}", g.note);
+        assert!(g.full_compacted && g.summary_succeeded, "{}", g.note);
+        assert!(g.total_tokens < 55_000, "{}", g.total_tokens);
+        let recent: Vec<usize> = h.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap().len()).collect();
+        assert!(!recent.is_empty() && recent.iter().all(|&n| n == 3_000), "{recent:?}");
+    }
+
+    #[test]
+    fn a_trim_that_reaches_the_target_stops_there() {
+        let mut h = trim_case(200_000, 120_000);
+        let mut s = good_summary();
+        let g = trim_round(&mut h, Some(&mut s));
+        assert!(g.compacted && !g.full_compacted, "{}", g.note);
+        assert_eq!(s.calls, 0);
+        assert!(g.total_tokens <= 55_000);
+    }
+
+    /// 모델 요약을 못 쓰면 추출 요약은 손실이 크다 — 여유가 절반 이상 생겼으면 자른 채로 두고, 거의 못 줄였을 때만 넘어간다.
+    #[test]
+    fn without_a_model_summary_only_a_poor_trim_falls_through_to_extraction() {
+        let mut roomy = trim_case(100_000, 235_000); // → 약 6만
+        let g = trim_round(&mut roomy, None);
+        assert!(g.compacted && !g.full_compacted, "{} ({})", g.note, g.total_tokens);
+        let mut poor = trim_case(40_000, 280_000); // → 약 7만 1천
+        let g = trim_round(&mut poor, None);
+        assert!(g.full_compacted, "{} ({})", g.note, g.total_tokens);
+    }
+
+    /// 요약 중에 사용자가 멈추면, 자른 대화로도 보낼 수 있는 한 추출 요약으로 바꾸지 않는다.
+    #[test]
+    fn stopping_an_optional_summary_keeps_the_trimmed_conversation() {
+        let mut h = trim_case(60_000, 260_000);
+        let count = h.len();
+        let mut s = scripted(vec![Err(SummaryError::Cancelled)]);
+        let g = trim_round(&mut h, Some(&mut s));
+        assert_eq!(s.calls, 1);
+        assert!(g.compacted && !g.full_compacted && !g.summary_attempted, "{}", g.note);
+        assert_eq!(h.len(), count);
     }
 
     #[test]
