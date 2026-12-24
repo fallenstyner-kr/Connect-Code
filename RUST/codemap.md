@@ -228,7 +228,7 @@ TypeScript/C# 원본과 Rust 재구현의 파일 대응.
 | `src/context_store.rs` | `src/engine/contextStore/` | 컨텍스트 저장소 — SQLite(rusqlite bundled) + FTS5, context_search · context_restore · context_status. `context_restore` 는 게이트 보관본을 본문으로 되돌려 `RESTORE_MAX_CHARS`(20,000자) 단위로 나눠 준다 (출력 게이트 제외). `store_file_fact`(전체점검 QA 2026-12-04) 는 저장 전 `remove_file_fact()` 로 같은 경로의 기존 단일/청크 행을 지운다 — "현재 상태" 추적용이라 과거 버전이 누적되면 안 된다(FTS5 트리거가 인덱스도 함께 정리). **단일 커넥션 재사용 및 SHA-256 중복 색인 단축**: `workspace_root()` 공개 + `store_file_fact()`가 동일 `file_sha256` 및 기존 `SUM(length(content)) >= content.chars().count()`이면 즉시 기존 ID 반환(부분 슬라이스→전체 업그레이드 허용) |
 | `src/control.rs` | `vs2022/.../Engine/ControlFile.cs` | 조종 파일 쓰기 — prompts · responses · inbox |
 | `src/webview.rs` | `src/cli/webviewRenderer.ts` + `src/ui/host/RuntimeEventForwarder.ts` | 웹뷰 렌더러 — 에이전트 이벤트 → 웹뷰 메시지 번역 (`summary` 실패 시 `last_error` 를 `"cause"` 로 첨부해 중복 오류 카드 방지) |
-| `src/session.rs` | `src/engine/session/` · `runtime/Session.ts` · 화면 복원(`display_messages_of`)은 길이 제한으로 이어 쓴 조각을 말풍선 하나로 합친다 |
+| `src/session.rs` | `src/engine/session/` · `runtime/Session.ts` · 화면 복원(`display_messages_of`)은 길이 제한으로 이어 쓴 조각을 말풍선 하나로 합친다 · 시험 실행 파일은 자리와 이름으로 가려(`is_cargo_test_process`) 데이터 루트를 임시 폴더로 돌린다 |
 | `src/i18n.rs` | `src/i18n/` | 다국어 — ko · en |
 | `src/agents.rs` | `src/engine/runtime` `AgentCatalog` | 에이전트 카탈로그 — 9종 + `delegate_task` 유효성 |
 | `src/brain_vec.rs` | `src/engine/runtime` `BrainEmbedder`/`BrainVectorStore`/`BrainGraph` | Second Brain 벡터 — 토큰 빈도 임베딩 + 코사인 + 태그 그래프 |

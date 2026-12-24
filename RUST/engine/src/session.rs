@@ -14,13 +14,19 @@ pub const LOG_DIR_VAR: &str = "CONNECT_CODE_LOG_DIR";
 const DATA_FOLDER: &str = "Connect Code";
 const LEGACY_DATA_FOLDER: &str = ".connect-code";
 
+/// 이 프로세스가 시험 실행 파일인가 — 시험은 사용자의 실제 폴더를 쓰지 않는다.
+/// 이 crate 를 쓰는 쪽(데스크톱·통합 시험)에서는 `cfg!(test)` 가 거짓이라 실행 파일로 가린다. `CARGO_*` 환경 변수는
+/// `cargo test` 로 돌릴 때만 있어서 믿지 않는다 — 시험 파일을 직접 실행하면 실제 폴더에 썼다(2026-12-24).
 pub(crate) fn is_cargo_test_process() -> bool {
-    cfg!(test)
-        || (std::env::var_os("CARGO_PKG_NAME").is_some()
-            && std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().and_then(|d| d.file_name()).map(|n| n == "deps"))
-                .unwrap_or(false))
+    static TEST_EXE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(test) || *TEST_EXE.get_or_init(|| std::env::current_exe().is_ok_and(|p| is_cargo_test_exe(&p)))
+}
+
+/// cargo 가 시험 실행 파일을 두는 자리와 이름: `<target>/<profile>/deps/<이름>-<16자리 hex>[.exe]`.
+fn is_cargo_test_exe(exe: &Path) -> bool {
+    let in_deps = exe.parent().and_then(Path::file_name).is_some_and(|dir| dir == "deps");
+    let hash = exe.file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit_once('-')).map_or("", |(_, hash)| hash);
+    in_deps && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub(crate) fn is_under_temp_dir(p: &Path) -> bool {
@@ -2223,6 +2229,28 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "전역 데이터 폴더 환경변수를 바꾸는 코드: {offenders:?} — session::TestRootGuard 를 쓰세요");
+    }
+
+    /// 시험 실행 파일만 가려낸다 — 배포한 앱을 시험으로 오인하면 대화와 설정이 임시 폴더로 가 버린다.
+    #[test]
+    fn only_cargo_test_executables_count_as_tests() {
+        let yes = ["target/debug/deps/connect_desktop-74b13346d212a009.exe", "target/release/deps/qa4_cli-f9c5edf233771a27"];
+        let no = [
+            "Programs/Connect Code/connect-desktop.exe",
+            "target/debug/connect-engine.exe",
+            "target/debug/deps/connect_engine.exe",
+            "target/debug/deps/connect-engine-1.4.8.exe",
+            "dist/connect_desktop-74b13346d212a009.exe",
+            "connect-desktop.exe",
+        ];
+        for p in yes {
+            assert!(is_cargo_test_exe(Path::new(p)), "{p}");
+        }
+        for p in no {
+            assert!(!is_cargo_test_exe(Path::new(p)), "{p}");
+        }
+        let me = std::env::current_exe().unwrap();
+        assert!(is_cargo_test_exe(&me), "cargo 의 시험 파일 자리나 이름이 바뀌었다: {}", me.display());
     }
 
     #[test]

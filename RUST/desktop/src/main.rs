@@ -9285,6 +9285,25 @@ fn write_saved_file(target: &std::path::Path, bytes: &[u8], file_path: &str, con
 
 #[cfg(test)]
 mod tests {
+    /// 시험은 cargo 없이 실행 파일을 직접 돌려도 실제 데이터 폴더를 쓰지 않는다 — 엔진은 이 crate 의 시험에서
+    /// `cfg!(test)` 가 아니라, 실행 파일을 보고 알아채야 한다. cargo 가 넣는 변수를 지우고 이 시험만 다시 돌려 본다.
+    #[test]
+    fn a_directly_started_test_binary_stays_out_of_the_real_data_folder() {
+        let root = connect_engine::session::data_root();
+        assert!(super::is_desktop_test_temp_path(&root), "{}", root.display());
+        if std::env::var_os("CARGO_PKG_NAME").is_none() {
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::a_directly_started_test_binary_stays_out_of_the_real_data_folder"])
+            .env_remove("CARGO_PKG_NAME")
+            .env_remove(connect_engine::session::DATA_DIR_VAR)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
     /// 37차 QA BUG-1210-002: 같은 작업 폴더를 다른 창이 잡고 있으면 알아채고, 놓으면 다시 잡는다.
     #[test]
     fn a_second_window_on_the_same_folder_is_detected() {
