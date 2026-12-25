@@ -243,12 +243,16 @@ impl WebviewRenderer {
                 let msg = i18n::translate(event["message"].as_str().unwrap_or(""), self.language);
                 let result = event.get("result").cloned().unwrap_or(json!({ "message": msg }));
                 let refused = tool_error_was_not_run(event);
+                // 엔진이 붙인 안내(큰 파일 나눠 읽기) — 카드에는 이것을 오류 색 없이 보이고, 원문은 `data.message` 에 남긴다.
+                let notice = event["notice"].as_str();
                 let mut r = json!({
                     "ok": false,
-                    "content": msg,
+                    "content": notice.unwrap_or(&msg),
                     "data": result,
                 });
-                if refused {
+                if notice.is_some() {
+                    r["guided"] = json!(true);
+                } else if refused {
                     r["refused"] = json!(true);
                 }
                 let mut msg = crate::webview_protocol::make_tool_end(&id, false, &r);
@@ -1318,6 +1322,33 @@ mod tests {
         assert_eq!(end_msg["toolUse"]["id"], "call_r21");
         assert_eq!(end_msg["toolUse"]["name"], "bash");
         assert_eq!(end_msg["toolUse"]["input"]["command"], "rm foo");
+    }
+
+    /// 큰 파일 읽기를 막은 훅은 카드에 안내로 보인다 — 거절 표시(🚫)를 붙이지 않고 원문은 `data` 에 남긴다.
+    #[test]
+    fn a_guided_tool_error_shows_the_notice_instead_of_a_refusal() {
+        let settings = Settings::default();
+        let end = |notice: Value| {
+            let mut renderer = WebviewRenderer::new_capturing(&settings);
+            renderer.event(&json!({
+                "type": "tool-error",
+                "toolCallId": "call_big",
+                "name": "read_file",
+                "input": { "path": "PLAN.md" },
+                "message": "blocked: over the one-read limit",
+                "notice": notice,
+                "policyDenied": "hook",
+            }));
+            let out = renderer.captured.expect("capture enabled");
+            out.into_iter().find(|m| m["type"] == "toolEnd").expect("toolEnd emitted")["result"].clone()
+        };
+        let guided = end(json!("read it in parts: PLAN.md"));
+        assert_eq!((&guided["content"], &guided["guided"]), (&json!("read it in parts: PLAN.md"), &json!(true)));
+        assert!(guided["refused"].is_null() && guided["ok"] == false);
+        assert_eq!(guided["data"]["message"], "blocked: over the one-read limit");
+        let refused = end(Value::Null);
+        assert_eq!((&refused["content"], &refused["refused"]), (&json!("blocked: over the one-read limit"), &json!(true)));
+        assert!(refused["guided"].is_null());
     }
 
     #[test]

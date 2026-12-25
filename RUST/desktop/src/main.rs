@@ -10645,6 +10645,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 공용 `main.css` 의 `textarea{max-height:150px}` 는 채팅 입력칸용이다 — 창을 채우거나 끌어 늘리는 편집 칸은 풀어야 한다.
+    #[test]
+    fn editor_text_areas_lift_the_chat_input_height_cap() {
+        for (src, rule) in [
+            (include_str!("overlay_enhancements.js"), ".connect-mt-textarea{"),
+            (include_str!("overlay.js"), ".connect-vsc-json-area{"),
+            (include_str!("overlay.js"), ".connect-dt-float-editor{"),
+            (include_str!("overlay.js"), "textarea.connect-desktop-input{"),
+            (include_str!("overlay_agent_manager.js"), "\".cc-am-textarea{"),
+        ] {
+            let body = src.split(rule).nth(1).and_then(|s| s.split('}').next()).expect(rule);
+            assert!(body.contains("max-height:none"), "{rule} {body}");
+        }
+    }
+
     /// `enhanceDesktopPermissionCard` 본문 — 함수 시작부터 다음 최상위 함수 주석까지.
     fn desktop_card_source() -> &'static str {
         let enh = include_str!("overlay_enhancements.js");

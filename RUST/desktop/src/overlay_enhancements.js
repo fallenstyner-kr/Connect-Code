@@ -183,8 +183,10 @@
       ".connect-mt-findbar.is-open{display:flex}" +
       ".connect-mt-findbar input{min-height:26px;padding:2px 7px;font-size:12px;width:150px}" +
       ".connect-mt-editor-wrap{display:flex;flex:1 1 auto;min-height:0;overflow:hidden;border:1px solid var(--line);border-radius:6px;background:var(--surface-sunken,#0d1015)}" +
-      ".connect-mt-gutter{width:46px;flex:0 0 46px;padding:10px 6px 10px 4px;text-align:right;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;color:var(--muted);user-select:none;overflow:hidden;border-right:1px solid var(--line);background:rgba(128,128,128,.05);white-space:pre}" +
-      ".connect-mt-textarea{flex:1 1 auto;min-width:0;min-height:0;border:none!important;border-radius:0!important;outline:none;resize:none;padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;background:transparent;color:var(--text);tab-size:2;white-space:pre;overflow:auto}" +
+      /* 아래 여백: 편집 칸의 가로 스크롤 막대만큼 더 굴러야 맨 아래에서도 줄 번호가 맞는다. */
+      ".connect-mt-gutter{width:46px;flex:0 0 46px;padding:10px 6px 40px 4px;text-align:right;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;color:var(--muted);user-select:none;overflow:hidden;border-right:1px solid var(--line);background:rgba(128,128,128,.05);white-space:pre}" +
+      /* 공용 main.css 의 `textarea{max-height:150px}` 는 채팅 입력칸용이다 — 창을 채우는 편집 칸은 푼다. */
+      ".connect-mt-textarea{flex:1 1 auto;min-width:0;min-height:0;max-height:none;border:none!important;border-radius:0!important;outline:none;resize:none;padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;background:transparent;color:var(--text);tab-size:2;white-space:pre;overflow:auto}" +
       ".connect-mt-highlight{flex:1 1 auto;min-width:0;min-height:0;margin:0;padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;overflow:auto;color:var(--text);white-space:pre;display:none}" +
       ".connect-mt-hl-kw{color:#c084fc;font-weight:600}.connect-mt-hl-str{color:#86efac}.connect-mt-hl-com{color:#6b7280;font-style:italic}.connect-mt-hl-num{color:#fbbf24}" +
       "body.vscode-light .connect-mt-hl-kw{color:#7c3aed}body.vscode-light .connect-mt-hl-str{color:#15803d}body.vscode-light .connect-mt-hl-com{color:#64748b}body.vscode-light .connect-mt-hl-num{color:#b45309}" +
@@ -2132,20 +2134,41 @@
       return mtTabs[0] || null;
     }
 
+    // 지금 보이는 본문 — 강조 미리보기(<pre>) 아니면 텍스트 칸.
+    function visibleView() {
+      return hlPre.style.display === "block" ? hlPre : ta;
+    }
+
+    // 초점을 줄 때 화면이 커서 자리로 튀지 않게, 커서가 보이는 줄 밖이면 맨 위에 보이는 줄로 옮긴다.
+    function focusEditor() {
+      var first = Math.ceil(Math.max(0, ta.scrollTop - 10) / 18.75);
+      var last = first + Math.max(1, Math.floor(ta.clientHeight / 18.75)) - 1;
+      var val = ta.value || "";
+      var line = val.substring(0, ta.selectionStart).split("\n").length - 1;
+      if (line < first || line > last) {
+        var pos = val.split("\n").slice(0, first).join("\n").length + (first ? 1 : 0);
+        ta.setSelectionRange(pos, pos);
+      }
+      ta.focus({ preventScroll: true });
+      updateGutterAndCursor();
+    }
+
     function updateGutterAndCursor() {
       var val = ta.value || "";
       var lineCount = val.split("\n").length;
       var nums = [];
       for (var i = 1; i <= lineCount; i++) nums.push(String(i));
       gutter.textContent = nums.join("\n");
-      gutter.scrollTop = ta.scrollTop;
+      gutter.scrollTop = visibleView().scrollTop;
       var pos = typeof ta.selectionStart === "number" ? ta.selectionStart : 0;
       var before = val.substring(0, pos);
       var ls = before.split("\n");
       cursorInfo.textContent = "Ln " + ls.length + ", Col " + (ls[ls.length - 1].length + 1) + " · " + lineCount + (ko ? "줄" : " lines");
     }
 
-    ta.addEventListener("scroll", function () { gutter.scrollTop = ta.scrollTop; });
+    [ta, hlPre].forEach(function (view) {
+      view.addEventListener("scroll", function () { if (view === visibleView()) gutter.scrollTop = view.scrollTop; });
+    });
     ta.addEventListener("keyup", updateGutterAndCursor);
     ta.addEventListener("click", updateGutterAndCursor);
     ta.addEventListener("input", function () {
@@ -2279,9 +2302,7 @@
       t.content = t.origContent;
       t.dirty = false;
       t.conflict = false;
-      ta.value = t.content;
       setMtStatus("원래 내용으로 되돌렸습니다.", "Reverted.");
-      updateGutterAndCursor();
       renderActiveTabUi();
     });
     modeBtn.addEventListener("click", function () {
@@ -2295,7 +2316,7 @@
       t.editing = !t.editing;
       if (t.editing) t.highlight = false;
       renderActiveTabUi();
-      if (t.editing) ta.focus();
+      if (t.editing) focusEditor();
     });
     saveBtn.addEventListener("click", function () { doSave(false); });
     forceBtn.addEventListener("click", function () { doSave(true); });
@@ -2371,7 +2392,12 @@
     }
 
     var tabNotice = false;
+    var shownTab = null; // 본문에 그려져 있는 탭 — 다시 그리기 전에 보던 자리와 커서를 여기 적어 둔다.
     function renderActiveTabUi() {
+      // 최소화한 동안에는 스크롤 자리가 0 으로 읽힌다 — 보일 때만 적는다.
+      if (shownTab && visibleView().offsetParent) shownTab.viewTop = visibleView().scrollTop;
+      if (shownTab) shownTab.caret = ta.selectionStart;
+      shownTab = null;
       reportUnsaved();
       relabelEditor();
       tabBar.innerHTML = "";
@@ -2437,7 +2463,11 @@
       edWrap.style.display = "";
       findBtn.style.display = "inline-flex";
 
-      if (ta.value !== t.content) ta.value = t.content;
+      // 글을 통째로 넣으면 커서가 파일 끝으로 간다 — 이 탭에서 쓰던 자리로 되돌린다.
+      if (ta.value !== t.content) {
+        ta.value = t.content;
+        ta.setSelectionRange(t.caret || 0, t.caret || 0);
+      }
       ta.readOnly = !t.editing;
       ta.classList.toggle("is-editing", t.editing);
       var why = "";
@@ -2487,12 +2517,15 @@
         ta.style.display = "block";
         hlPre.style.display = "none";
       }
+      // 미리보기 ↔ 편집, 탭을 오가도 보던 줄을 지킨다.
+      if (visibleView().scrollTop !== (t.viewTop || 0)) visibleView().scrollTop = t.viewTop || 0;
+      shownTab = t;
       updateGutterAndCursor();
     }
 
     mtUi = {
       render: renderActiveTabUi,
-      ta: ta,
+      focusEditor: focusEditor,
       statusEl: statusEl,
       jumpToLine: function (lineNo) {
         if (!lineNo || lineNo < 1) return;
@@ -2594,7 +2627,7 @@
         state.pendingJumpLine = null;
         setTimeout(function () { mtUi && mtUi.jumpToLine(ln); }, 30);
       } else if (editable && report.startEdit) {
-        mtUi.ta.focus();
+        mtUi.focusEditor();
       }
     }
   }

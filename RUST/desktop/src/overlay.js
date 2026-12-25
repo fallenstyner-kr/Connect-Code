@@ -338,7 +338,7 @@
       ".connect-vsc-control.is-wide{max-width:100%}" +
       ".connect-vsc-json-wrap{display:none;flex:1 1 auto;min-height:0;flex-direction:column;gap:10px;padding:14px 18px}" +
       ".connect-vsc-json-wrap.is-active{display:flex}" +
-      ".connect-vsc-json-area{flex:1 1 auto;min-height:0;width:100%;resize:none;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;padding:12px;border-radius:6px;border:1px solid var(--line);background:var(--surface-sunken,#0d1015);color:var(--text)}" +
+      ".connect-vsc-json-area{flex:1 1 auto;min-height:0;max-height:none;width:100%;resize:none;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;padding:12px;border-radius:6px;border:1px solid var(--line);background:var(--surface-sunken,#0d1015);color:var(--text)}" +
       ".connect-vsc-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 16px;border-top:1px solid var(--line);background:var(--panel-2);flex:0 0 auto}" +
       ".connect-desktop-form{display:flex;flex-direction:column;gap:12px;padding:4px 2px 2px;max-height:74vh;overflow-y:auto;overflow-x:hidden;scroll-padding-bottom:96px}" +
       ".connect-desktop-field{display:flex;flex-direction:column;gap:5px;min-width:0}" +
@@ -346,7 +346,7 @@
       ".connect-desktop-input,.connect-desktop-select{width:100%;min-height:36px;box-sizing:border-box;padding:7px 10px;border-radius:6px;" +
       "border:1px solid var(--line,rgba(128,128,128,.45));background:var(--panel-2,rgba(128,128,128,.12));" +
       "color:var(--text,inherit);font:inherit;font-size:13px;line-height:1.4}" +
-      "textarea.connect-desktop-input{min-height:92px;resize:vertical;font-family:ui-monospace,Consolas,monospace;font-size:12.5px}" +
+      "textarea.connect-desktop-input{min-height:92px;max-height:none;resize:vertical;font-family:ui-monospace,Consolas,monospace;font-size:12.5px}" +
       ".connect-desktop-hint{font-size:11.5px;opacity:.72;line-height:1.4;word-break:break-word}" +
       ".connect-desktop-recent{display:flex;flex-wrap:wrap;gap:6px}" +
       ".connect-desktop-recent button{font:inherit;font-size:12px;padding:4px 10px;border-radius:10px;cursor:pointer;" +
@@ -445,7 +445,7 @@
       ".connect-dt-float-grip{color:var(--muted);font-size:14px;line-height:1;flex:0 0 auto}" +
       ".connect-dt-float-title{font-size:13px;font-weight:700;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
       ".connect-dt-float-body{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:8px;padding:10px 12px;overflow:hidden}" +
-      ".connect-dt-float-editor{flex:1 1 auto;min-height:120px;width:100%;box-sizing:border-box;resize:none;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;padding:10px;border-radius:6px;border:1px solid var(--line);background:var(--surface-sunken,#0d1015);color:var(--text);white-space:pre;overflow:auto;tab-size:2}" +
+      ".connect-dt-float-editor{flex:1 1 auto;min-height:120px;max-height:none;width:100%;box-sizing:border-box;resize:none;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;line-height:1.5;padding:10px;border-radius:6px;border:1px solid var(--line);background:var(--surface-sunken,#0d1015);color:var(--text);white-space:pre;overflow:auto;tab-size:2}" +
       ".connect-dt-float-editor.is-editing{border-color:var(--accent,#28b6a6)!important;box-shadow:0 0 0 1px rgba(40,182,166,.35)}" +
       ".connect-dt-float-imgwrap{flex:1 1 auto;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;overflow:auto;border-radius:6px;border:1px solid var(--line);background-color:var(--surface-sunken,#0d1015);background-image:linear-gradient(45deg,rgba(255,255,255,.06) 25%,transparent 25%,transparent 75%,rgba(255,255,255,.06) 75%),linear-gradient(45deg,rgba(255,255,255,.06) 25%,transparent 25%,transparent 75%,rgba(255,255,255,.06) 75%);background-size:16px 16px;background-position:0 0,8px 8px}" +
       ".connect-dt-float-img{max-width:100%;max-height:100%;object-fit:contain}" +

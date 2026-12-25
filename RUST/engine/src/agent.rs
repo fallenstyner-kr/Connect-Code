@@ -4135,6 +4135,7 @@ pub async fn run_command(args: &crate::args::CliArgs) -> anyhow::Result<()> {
                         "name": tc.name,
                         "input": event_input,
                         "message": msg,
+                        "notice": oversized_read_notice(&reason, &tc.name, &input),
                         "policyDenied": "hook",
                     }));
                     continue;
@@ -11012,6 +11013,28 @@ fn hook_block_for_call(reason: &str, tool: &str, input: &Value, visible: &[Value
     std::iter::once(hook_block_message(&text)).chain(notes).collect::<Vec<_>>().join("\n")
 }
 
+/// 훅이 큰 파일의 통째 읽기를 크기 때문에 막았으면 카드에 보일 안내 — 나눠 읽으면 되는 일이라 오류로 보이지 않게 한다.
+/// 모델이 받는 글(`hook_block_for_call`)은 그대로다. 다른 이유의 차단을 가리지 않도록 크기와 한도를 함께 말하는 사유만 받는다.
+fn oversized_read_notice(reason: &str, tool: &str, input: &Value) -> Option<String> {
+    let input = tools::normalize_tool_input(input);
+    if tools::normalize_tool_name(tool) != "read_file" || !input["offset"].is_null() || !input["limit"].is_null() {
+        return None;
+    }
+    let lower = reason.to_lowercase();
+    // `73685-byte` · `80KB` · `16384 byte limit`. 낱말로 봐야 `number` 의 "mb" 를 크기로 읽지 않는다.
+    let names_size = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w.trim_start_matches(|c: char| c.is_ascii_digit()), "byte" | "bytes" | "kb" | "kib" | "mb" | "mib"));
+    if !(names_size && lower.contains("limit") || lower.contains("too large")) {
+        return None;
+    }
+    let path = input["path"].as_str().unwrap_or("");
+    Some(crate::i18n::tr(
+        &format!("큰 파일이라 나눠 읽도록 안내했습니다: {path}"),
+        &format!("Large file — asked the model to read it in parts: {path}"),
+    ))
+}
+
 /// 단일 sub-agent 실행 — 원본 `SubagentRunner`(delegate_task, `BUG-026`).
 ///
 /// 작업공간 도구를 최대 12턴 실행하고 `PermissionPolicy`를 준수한 뒤 최종 텍스트를 반환한다.
@@ -17181,6 +17204,23 @@ mod desktop_tool_tests {
         assert_eq!(visible.lines().count(), 1, "{visible}");
         let plain = super::hook_block_for_call("no", "bash", &serde_json::json!({}), &shown, &[]);
         assert_eq!(plain, super::hook_block_message("no"));
+    }
+
+    /// 크기 때문에 막힌 통째 읽기만 안내로 보인다 — 진짜 차단을 "나눠 읽기" 로 가리면 안 된다.
+    #[test]
+    fn only_a_size_blocked_whole_read_is_shown_as_guidance() {
+        let whole = serde_json::json!({ "path": "PLAN.md" });
+        let notice = |reason: &str, tool: &str, input: &serde_json::Value| super::oversized_read_notice(reason, tool, input);
+        let size = "context-mode: 73685-byte file, over the one-read limit. Run ctx_execute(language, code)";
+        for reason in [size, "16384 byte limit", "file is 80KB (limit 32KB)", "File too large to read at once"] {
+            assert!(notice(reason, "read_file", &whole).is_some_and(|n| n.contains("PLAN.md")), "{reason}");
+        }
+        for reason in ["secrets are off limits", "too many reads: the number of calls is over the limit", "blocked: binary file with NUL bytes", "no"] {
+            assert_eq!(notice(reason, "read_file", &whole), None, "{reason}");
+        }
+        assert_eq!(notice(size, "write_file", &whole), None);
+        assert_eq!(notice(size, "bash", &serde_json::json!({ "command": "cat PLAN.md" })), None);
+        assert_eq!(notice(size, "read_file", &serde_json::json!({ "path": "PLAN.md", "offset": 1, "limit": 50 })), None);
     }
 
     #[test]

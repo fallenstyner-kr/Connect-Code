@@ -106,7 +106,8 @@ impl TtyOutput {
                     format!("[tool] {name} ok")
                 } else {
                     let reason = first_line(text_of(&message["result"]["content"]));
-                    format!("[tool] {name} failed: {reason}")
+                    let failed = if message["result"]["guided"] == true { "" } else { " failed" };
+                    format!("[tool] {name}{failed}: {reason}")
                 };
                 self.note(&line, err)?;
             }
@@ -286,6 +287,13 @@ mod tests {
         ]);
         assert_eq!(out, "reading\ndone\n");
         assert_eq!(err, "[tool] read_file\n[tool] read_file ok\n");
+    }
+
+    #[test]
+    fn a_guided_read_is_not_called_a_failure() {
+        let end = |guided: bool| json!({"type": "toolEnd", "toolUse": {"name": "read_file"}, "ok": false, "result": {"content": "read it in parts", "guided": guided}});
+        assert_eq!(run(&[end(true)]).1, "[tool] read_file: read it in parts\n");
+        assert_eq!(run(&[end(false)]).1, "[tool] read_file failed: read it in parts\n");
     }
 
     #[test]

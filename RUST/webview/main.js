@@ -3401,26 +3401,28 @@
   function renderToolEnd(toolUse, result) {
     toolUse = toolUsesById.get(toolUse.id) || toolUse;
     const kind = toolUse.name === "bash" ? "bash" : "tool-call";
+    // 엔진이 안내로 표시한 결과(큰 파일을 나눠 읽도록 돌려보냄)는 실패 색으로 그리지 않는다.
+    const status = result.ok ? "completed" : result.guided === true ? "paused" : "failed";
     // Plan 122 RC-01: transition the start task entry out of `running` and drop the ref (idempotent —
     // a re-received toolEnd finds nothing left to flip).
     const startEntry = toolTaskEls.get(toolUse.id);
     if (startEntry) {
-      startEntry.className = `task-entry ${result.ok ? "completed" : "failed"}`;
+      startEntry.className = `task-entry ${status}`;
       toolTaskEls.delete(toolUse.id);
     }
     const existing = toolOutputEls.get(toolUse.id);
     const text = formatToolResult(toolUse, result);
     const stored = storedArtifactOf(result);
     if (existing) {
-      existing.className = `tool-output ${isShellTool(toolUse.name) ? "command-output " : ""}${result.ok ? "completed" : "failed"}`.trim();
+      existing.className = `tool-output ${isShellTool(toolUse.name) ? "command-output " : ""}${status}`.trim();
       setToolOutputText(existing, text);
       syncArtifactCopyButton(existing, stored);
       toolOutputEls.set(toolUse.id, renderContextStoreOutput(existing, toolUse, result));
       scrollToBottom();
       return;
     }
-    appendTaskEntry(tt("card.toolResult", "Tool result - {0}").replace("{0}", () => toolUse.name), { key: `tool-end-${toolUse.id}`, status: result.ok ? "completed" : "failed", kind });
-    const output = appendTaskOutput(text, { className: `tool-output ${isShellTool(toolUse.name) ? "command-output" : ""}`, status: result.ok ? "completed" : "failed", kind, pre: true, allowEmpty: true });
+    appendTaskEntry(tt("card.toolResult", "Tool result - {0}").replace("{0}", () => toolUse.name), { key: `tool-end-${toolUse.id}`, status, kind });
+    const output = appendTaskOutput(text, { className: `tool-output ${isShellTool(toolUse.name) ? "command-output" : ""}`, status, kind, pre: true, allowEmpty: true });
     if (output) syncArtifactCopyButton(output, stored);
     if (output) toolOutputEls.set(toolUse.id, renderContextStoreOutput(output, toolUse, result));
   }
